@@ -482,7 +482,12 @@ if command -v nasm > /dev/null; then
 	# (mutable direct) its write goes back into the collection when the
 	# guest powers itself off -- by VirtualBox's ACPI, which pc_boot.asm
 	# also tries -- so a second boot reads it. Nothing of the image left.
-	"$hull" media import "$root/pcvb/raw.img" "$root/pcvb/coll" > /dev/null 2>&1
+	# A fresh collection: an import into one already there is refused,
+	# and a failed run before this one leaves its, already written.
+	rm -rf "${root:?}/pcvb/coll"
+	cases=$((cases + 1))
+	out=$("$hull" media import "$root/pcvb/raw.img" "$root/pcvb/coll" 2>&1) ||
+		fail 'the boot sector could not be imported as a collection' "$out"
 	for want in fresh written; do
 		printf '(machine (backend virtualbox) (hostname "pcvb") (source "media:disk") %s %s)\n' \
 			'(mutable direct) (stop_grace "3s")' \

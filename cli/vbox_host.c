@@ -471,9 +471,24 @@ static const char pc_script[] =
     "	i=0; while [ $i -lt $key ]; do sleep 1; i=$((i + 1))\n"
     "		$manage controlvm hull keyboardputscancode 1c 9c >/dev/null 2>&1; done ) &\n"
     "fi\n"
+    /* The machine started paused and resumed once the relay holds COM1's
+     * socket: a guest's first words to a port nobody is on are dropped,
+     * and the relay's `hull exec` into this vm takes a second or two --
+     * measured, a boot sector's whole output lost in check-virtualbox.
+     * A minute at most, then resumed whatever. */
+    "heard() {\n"
+    "	i=0\n"
+    "	until ss -x 2>/dev/null | grep -q 'ESTAB.*/tmp/uart.sock' || [ $i -ge 600 ]; do\n"
+    "		sleep 0.1; i=$((i + 1)); done\n"
+    "	$manage controlvm hull resume >/dev/null 2>&1\n"
+    "}\n"
     "if [ \"$screen\" = none ]; then\n"
     "	touch /share/up\n"
-    "	exec /usr/lib/virtualbox/VBoxHeadless --startvm hull\n"
+    "	/usr/lib/virtualbox/VBoxHeadless --startvm hull --start-paused &\n"
+    "	vm=$!\n"
+    "	heard\n"
+    "	wait $vm\n"
+    "	exit $?\n"
     "fi\n"
     /* A screen: X on the outer vm's own, the devices named, there being
      * no udev to find them, and VirtualBox's window filling it. */
@@ -517,8 +532,9 @@ static const char pc_script[] =
      * which nobody may be at: seen twice in the suite, the run then waiting
      * on it until stopped. So the machine must be running within two
      * minutes, or VirtualBox's own words are said and the run fails. */
-    "/usr/lib/virtualbox/VirtualBoxVM --startvm hull --fullscreen &\n"
+    "/usr/lib/virtualbox/VirtualBoxVM --startvm hull --fullscreen --start-paused &\n"
     "vm=$!\n"
+    "heard\n"
     "i=0\n"
     "until $manage showvminfo hull --machinereadable 2>/dev/null | grep -q '^VMState=\"running\"'; do\n"
     "	kill -0 $vm 2>/dev/null || { wait $vm; exit $?; }\n"
