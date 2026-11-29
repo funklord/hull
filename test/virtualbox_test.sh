@@ -477,6 +477,27 @@ if command -v nasm > /dev/null; then
 	cases=$((cases + 1))
 	printf '%s\n' "$out" | grep -q 'word: written' ||
 		fail 'a VDI under (mutable direct) kept no write' "$out"
+	# A collection, `hull media import`'s, reassembled for VirtualBox into
+	# a named file it reaches by the outer vm's share: it boots, and under
+	# (mutable direct) its write goes back into the collection when the
+	# guest powers itself off -- by VirtualBox's ACPI, which pc_boot.asm
+	# also tries -- so a second boot reads it. Nothing of the image left.
+	"$hull" media import "$root/pcvb/raw.img" "$root/pcvb/coll" > /dev/null 2>&1
+	for want in fresh written; do
+		printf '(machine (backend virtualbox) (hostname "pcvb") (source "media:disk") %s %s)\n' \
+			'(mutable direct) (stop_grace "3s")' \
+			'(media (medium (type disk) (source "dir:./coll")))' > "$root/pcvb/hull.conf"
+		out=$(cd "$root/pcvb" && timeout 300 "$hull" run -f hull.conf 2>&1)
+		got=$?
+		cases=$((cases + 1))
+		[ "$got" -eq 0 ] && printf '%s\n' "$out" | grep -q "word: $want" ||
+			fail "a collection on VirtualBox did not boot to 'word: $want', or did not power off" \
+				"exit $got; $(printf '%s\n' "$out" | tail -4)"
+	done
+	cases=$((cases + 1))
+	[ -z "$(left)" ] && ! ls -d "$XDG_CACHE_HOME"/hull/vbox-medium-* > /dev/null 2>&1 ||
+		fail "a collection's image for VirtualBox was left" \
+			"$(left; ls -d "$XDG_CACHE_HOME"/hull/vbox-medium-* 2>&1)"
 	# A screen for hull-gui, (display local): VirtualBox's window on X in
 	# the outer vm, the outer vm's screen linked by this machine's address
 	# as a pc's own is. An empty disk, whose BIOS says so on the screen:

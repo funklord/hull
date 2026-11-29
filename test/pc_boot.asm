@@ -104,6 +104,9 @@ off:
 	mov dx, 0x604		; the power off of pc's and q35's ACPI, as
 	mov ax, 0x2000		; SeaBIOS places it
 	out dx, ax
+	mov dx, 0x4004		; and VirtualBox's: its PM1a control block,
+	mov ax, 0x3400		; S5 with SLP_EN, nothing on qemu's
+	out dx, ax
 	hlt
 	jmp off
 

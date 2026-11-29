@@ -96,6 +96,7 @@ typedef struct medium {
 	char *collection;    /* its directory, until then */
 	int   exact;         /* `hull media import`'s, or a tree alone */
 	int   write_back;    /* (mutable direct): taken apart into the collection again */
+	int   named;         /* reassembled into `path`, a directory of its own, for VirtualBox */
 	int   nbd;           /* a disk collection served by NBD, qemu's end; 0 for none */
 	hull_media_map  *map;      /* a served collection's, kept where its writes are */
 	hull_nbd_writes  writes;   /* under (mutable direct): the blocks the guest wrote */
@@ -348,6 +349,17 @@ static hull_status fail(hull_error *error, hull_status code, const char *detail)
 static void release(hull_machine *m)
 {
 	for (unsigned i = 0u; i < m->media_count; i++) {
+		/* A reassembled image VirtualBox was given by name, taken away with
+		 * its directory. */
+		if (m->media[i].named && m->media[i].path != NULL) {
+			char *slash = strrchr(m->media[i].path, '/');
+
+			unlink(m->media[i].path);
+			if (slash != NULL) {
+				*slash = '\0';
+				rmdir(m->media[i].path);
+			}
+		}
 		free(m->media[i].path);
 		free(m->media[i].collection);
 		if (m->media[i].fd >= 0)
@@ -1170,6 +1182,56 @@ static int make_image(hull_machine *m, medium *d)
 	return 0;
 }
 
+/* virtualbox-pc's: VirtualBox, in its outer vm, reaches a medium only as a
+ * file in a folder shared to it, so a collection is reassembled into a
+ * named one, in a directory of the cache's of its own, rather than an
+ * unnamed file or an NBD server; its fd is kept, as an unnamed one's is,
+ * for write_back to read what the guest wrote under (mutable direct).
+ * Grown to (size ...) where that is larger. 0, or -1 with m->why. */
+static int make_named_image(hull_machine *m, medium *d)
+{
+	char        dir[4200];
+	char        path[4300];
+	char        files[4200];
+	char        detail[512];
+	struct stat st;
+
+	if (m->cache[0] == '\0' && make_cache(m) != NULL) {
+		snprintf(m->why, sizeof m->why, "the cache directory cannot be made\n");
+		return -1;
+	}
+	snprintf(dir, sizeof dir, "%s/vbox-medium-XXXXXX", m->cache);
+	if (mkdtemp(dir) == NULL) {
+		snprintf(m->why, sizeof m->why, "a medium's directory cannot be made: %s\n", strerror(errno));
+		return -1;
+	}
+	snprintf(path, sizeof path, "%s/%s", dir, d->type == 'c' ? "disc.iso" :
+	         d->type == 'f' ? "floppy.img" : d->type == 'u' ? "stick.img" : "disk.img");
+	if ((d->path = strdup(path)) == NULL) {
+		rmdir(dir);
+		snprintf(m->why, sizeof m->why, "out of memory\n");
+		return -1;
+	}
+	d->named = 1;
+	if ((d->fd = open(path, O_CREAT | O_EXCL | O_RDWR | O_CLOEXEC, 0600)) < 0) {
+		snprintf(m->why, sizeof m->why, "an image cannot be made in the cache directory: %s\n",
+		         strerror(errno));
+		return -1;
+	}
+	snprintf(files, sizeof files, "%s/files", d->collection);
+	if ((d->exact ? hull_media_write(d->collection, d->fd, detail, sizeof detail) :
+	     hull_iso_write(files, "", d->fd, detail, sizeof detail)) != 0) {
+		snprintf(m->why, sizeof m->why, "a medium's image cannot be made: %s\n", detail);
+		return -1;
+	}
+	if (d->size != 0u && fstat(d->fd, &st) == 0 && (uint64_t)st.st_size < d->size &&
+	    ftruncate(d->fd, (off_t)d->size) != 0) {
+		snprintf(m->why, sizeof m->why, "a medium's disk cannot be grown: %s\n", strerror(errno));
+		return -1;
+	}
+	return 0;
+}
+
 /* A medium of `type` from the image file `path`, next in the list: NULL,
  * or why not. */
 static const char *add_image(hull_machine *m, int type, const char *path)
@@ -1606,9 +1668,11 @@ static const char *read_plan(hull_machine *m, const hull_sexpr_doc *doc,
 			uint8_t head[4] = { 0 };
 			int     fd;
 
-			if (m->media[i].path == NULL || m->media[i].path[0] != '/')
-				return "VirtualBox takes a medium as an image: file; a collection is not "
-				       "reassembled for it";
+			/* A collection is reassembled for it as it starts. */
+			if (m->media[i].path == NULL)
+				continue;
+			if (m->media[i].path[0] != '/')
+				return "VirtualBox takes a medium by its absolute path";
 			if (m->media[i].type == 'd' && (fd = open(m->media[i].path, O_RDONLY | O_CLOEXEC)) >= 0) {
 				ssize_t got = read(fd, head, sizeof head);
 
@@ -2937,7 +3001,9 @@ static void *run_machine(void *arg)
 	int           pressing;
 
 	for (unsigned i = 0u; i < m->media_count && !failed; i++)
-		if (m->media[i].collection != NULL) {
+		if (m->media[i].collection != NULL && m->box == 2) {
+			failed = make_named_image(m, &m->media[i]) != 0;
+		} else if (m->media[i].collection != NULL) {
 			int served = serve_collection(m, &m->media[i]);
 
 			failed = served < 0 || (served == 0 && make_image(m, &m->media[i]) != 0);
@@ -4564,6 +4630,16 @@ static const hull_cap_entry vbox_pc_entries[] = {
 	  "image: files", NULL },
 	{ "projection.bind",    HULL_SUP_NATIVE,   "nothing projected: the media are the machine's",
 	  NULL },
+	{ "media.dir",          HULL_SUP_EMULATED,
+	  "the collection reassembled into a named file of the cache's, VirtualBox reaching media "
+	  "only by a folder shared into its outer vm, a whole copy each start; under (mutable "
+	  "direct) taken apart into the collection again at power-off", NULL },
+	{ "media.size",         HULL_SUP_EMULATED,
+	  "the reassembled disk grown that large, zeros after its files", NULL },
+	{ "media.tar",          HULL_SUP_EMULATED,
+	  "committed to the store as a tar: source is, its checkout taken as a dir: collection", NULL },
+	{ "media.pack",         HULL_SUP_EMULATED,
+	  "read into the store as a pack: source is, its checkout taken as a dir: collection", NULL },
 	{ "writeback.none",     HULL_SUP_NATIVE,   NULL, NULL },
 	{ "media",              HULL_SUP_NATIVE,
 	  "disks and discs on IDE, or SATA on a q35, a floppy drive, and USB sticks on its USB "
