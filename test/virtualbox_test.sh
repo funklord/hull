@@ -780,6 +780,82 @@ CONF
 		grep -q 'impair (vbwire' "$root/pcvb/cut.conf" && ! printf '%s\n' "$out" | grep -q 'over the vbox wire' ||
 			fail "a VirtualBox PC's cut link still carried its line" \
 				"$(grep two "$root/pcvb/cut.conf"; printf '%s\n' "$out" | tail -4)"
+		# The serial bridge: a shell on COM1, VirtualBox's relayed out of
+		# its outer vm, driven through `hull exec ... console`; and under
+		# (ssh true) the door, real ssh by `hull proxy-ssh` to the host's
+		# OpenSSH in front of it, the machine's host key pinned strictly.
+		cat > "$tree/init.sh" <<'INIT'
+#!/bin/busybox sh
+/bin/busybox mount -t proc proc /proc
+/bin/busybox mount -t devtmpfs none /dev
+/bin/busybox --install -s /bin
+echo console-ready
+while :; do sh < /dev/ttyS0 > /dev/ttyS0 2>&1; done
+INIT
+		cases=$((cases + 1))
+		out=$(timeout 120 "$hull" export --bootable "$tree" "$root/pcvb/shell.img" --init /init.sh 2>&1) ||
+			fail 'a bootable export with a shell on its serial port failed' "$out"
+		shell_conf() { # EXTRA
+			printf '(machine (backend virtualbox) (hostname "pcvb") (source "media:disk") %s %s %s)\n' \
+				'(memory "512M") (stop_grace "3s")' "$1" \
+				'(media (medium (type disk) (source "image:./shell.img"))) (tuning (pc (firmware uefi)))' \
+				> "$root/pcvb/hull.conf"
+		}
+		# ready_shell OUT: the run started, until its shell says so.
+		ready_shell() {
+			(cd "$root/pcvb" && exec timeout 200 "$hull" run -f hull.conf > "$1" 2>&1) &
+			pcvb_pid=$!
+			tries=0
+			until grep -qa console-ready "$1" 2>/dev/null || [ "$tries" -ge 150 ]; do
+				tries=$((tries + 1))
+				sleep 1
+			done
+		}
+		shell_conf ''
+		ready_shell "$root/pcvb/shell.out"
+		out=$( { sleep 1; printf 'echo marker-$((40 + 2))\n'; sleep 3; printf 'poweroff -f\n'; sleep 20; } |
+			timeout 40 "$hull" exec pcvb -- console 2>&1)
+		wait "$pcvb_pid"
+		got=$?
+		cases=$((cases + 1))
+		[ "$got" -eq 0 ] && printf '%s\n' "$out" | grep -q 'marker-42' ||
+			fail "VirtualBox's serial console did not run what was typed, or its poweroff" \
+				"exit $got; $(printf '%s\n' "$out" | tail -3)"
+		if [ -x /usr/sbin/sshd ] && command -v ssh > /dev/null; then
+			saved_run=$XDG_RUNTIME_DIR
+			# The core keeps a host key in memory only, so a tmpfs of the
+			# user's, and a home and data of the case's own.
+			XDG_RUNTIME_DIR=$(mktemp -d /dev/shm/hull-vbox.XXXXXX)
+			door_run=$XDG_RUNTIME_DIR
+			mkdir -p "$root/doorhome/.ssh" "$root/doordata"
+			chmod 700 "$root/doorhome" "$root/doorhome/.ssh"
+			rm -f "$root/doorhome/.ssh/id_ed25519" "$root/doorhome/.ssh/id_ed25519.pub"
+			ssh-keygen -q -t ed25519 -N '' -f "$root/doorhome/.ssh/id_ed25519" < /dev/null
+			shell_conf '(ssh true)'
+			saved_home=$HOME
+			HOME=$root/doorhome
+			XDG_DATA_HOME=$root/doordata
+			export HOME XDG_DATA_HOME
+			ready_shell "$root/pcvb/door.out"
+			pub=$(find "$root/doordata/hull/machines/pcvb" -name host_key.pub 2> /dev/null)
+			printf 'pcvb.hull %s\n' "$(cut -d' ' -f1,2 "$pub" 2> /dev/null)" > "$root/pcvb/known"
+			out=$( { sleep 4; printf 'echo door-$((40 + 3))\n'; sleep 3; printf 'poweroff -f\n'; sleep 15; } |
+				timeout 40 ssh -F /dev/null \
+					-i "$root/doorhome/.ssh/id_ed25519" -o IdentitiesOnly=yes -o BatchMode=yes \
+					-o StrictHostKeyChecking=yes -o UserKnownHostsFile="$root/pcvb/known" \
+					-o ProxyCommand="$hull proxy-ssh %h" -tt "$(id -un)@pcvb.hull" 2>&1)
+			wait "$pcvb_pid"
+			got=$?
+			cases=$((cases + 1))
+			[ -n "$pub" ] && [ "$got" -eq 0 ] && printf '%s\n' "$out" | grep -q 'door-43' ||
+				fail "ssh through a VirtualBox PC's door did not run what was typed" \
+					"exit $got, key ${pub:-none}; $(printf '%s\n' "$out" | tail -3)"
+			XDG_RUNTIME_DIR=$saved_run
+			HOME=$saved_home
+			unset XDG_DATA_HOME
+			sleep 2
+			rm -rf "${door_run:?}"
+		fi
 	fi
 	# 3D: VirtualBox's VMSVGA 3D by its DXVK on the outer vm's Vulkan --
 	# the host's GPU by Venus where the host gives Venus (/dev/udmabuf the

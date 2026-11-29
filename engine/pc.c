@@ -4688,6 +4688,12 @@ static const hull_cap_entry vbox_pc_entries[] = {
 	  "through the outer vm to the core's switch; its address the guest's own to set", NULL },
 	{ "impair",             HULL_SUP_NATIVE,   "in the core's switch", NULL },
 	{ "tamper",             HULL_SUP_NATIVE,   "in the core's switch", NULL },
+	{ "ssh",                HULL_SUP_EMULATED,
+	  "the host's OpenSSH in front of the machine's first serial port, VirtualBox's relayed "
+	  "out of its outer vm: a terminal on whatever console the system has there, the "
+	  "machine's name and host key the same; no sftp, no forwarding, one at a time, the user "
+	  "logged in as the host's user. A port forwarded to the guest's own sshd goes first. "
+	  "Refused where the host has no sshd", NULL },
 	{ "pc.vga.vmware",      HULL_SUP_NATIVE,
 	  "VirtualBox's VMSVGA, VMware's card, which Linux's vmwgfx drives", NULL },
 	{ "pc.vga.vbox",        HULL_SUP_NATIVE,
@@ -4720,6 +4726,7 @@ static const hull_engine_ops vbox_pc_ops = {
 	.destroy     = pc_destroy,
 	.signal      = pc_signal,
 	.exec         = pc_exec,
+	.dial         = pc_dial,
 	.stream_write = pc_stream_write,
 	.stream_eof   = pc_stream_eof,
 	.stream_close = pc_stream_close,
