@@ -638,6 +638,56 @@ INIT
 				"$(tail -8 "$root/pcvb/out")"
 		cases=$((cases + 1))
 		[ -z "$(left)" ] || fail 'a VirtualBox PC with a port left something' "$(left)"
+		# On a wire of hull's with a machine of another engine: qemu-pc
+		# listening, a VirtualBox PC pinging it and saying a line, each
+		# setting its own address. VirtualBox's card is a UDP tunnel in
+		# the outer vm, `hull-agent tunnel` joining it to the segment.
+		cat > "$tree/init.sh" <<'INIT'
+#!/bin/busybox sh
+/bin/busybox mount -t proc proc /proc
+/bin/busybox --install -s /bin
+insmod /e1000.ko
+ip link set eth0 up
+ip addr add 10.77.0.1/24 dev eth0
+nc -l -p 7001
+echo served on the wire
+poweroff -f
+INIT
+		cases=$((cases + 1))
+		out=$(timeout 120 "$hull" export --bootable "$tree" "$root/pcvb/one.img" --init /init.sh 2>&1) ||
+			fail 'a bootable export for the wire failed' "$out"
+		cat > "$tree/init.sh" <<'INIT'
+#!/bin/busybox sh
+/bin/busybox mount -t proc proc /proc
+/bin/busybox --install -s /bin
+insmod /e1000.ko
+ip link set eth0 up
+ip addr add 10.77.0.2/24 dev eth0
+n=0
+until ping -c 1 -W 1 10.77.0.1 > /dev/null 2>&1 || [ "$n" = 60 ]; do n=$((n + 1)); done
+sleep 2
+echo over the vbox wire | nc -w 2 10.77.0.1 7001
+poweroff -f
+INIT
+		cases=$((cases + 1))
+		out=$(timeout 120 "$hull" export --bootable "$tree" "$root/pcvb/two.img" --init /init.sh 2>&1) ||
+			fail 'a second bootable export for the wire failed' "$out"
+		cat > "$root/pcvb/wire.conf" <<'CONF'
+(machines
+  (one (backend pc) (source "image:./one.img") (memory "512M") (segments "vbwire")
+    (tuning (pc (nic e1000) (firmware uefi))))
+  (two (backend virtualbox) (source "media:disk") (memory "512M") (segments "vbwire")
+    (stop_grace "2s") (media (medium (type disk) (source "image:./two.img")))
+    (tuning (pc (nic e1000) (firmware uefi)))))
+CONF
+		out=$(cd "$root/pcvb" && timeout 400 "$hull" run -f wire.conf 2>&1)
+		got=$?
+		cases=$((cases + 1))
+		[ "$got" -eq 0 ] && printf '%s\n' "$out" | grep -q 'over the vbox wire' ||
+			fail "a VirtualBox PC on a segment did not reach a qemu-pc one" \
+				"exit $got; $(printf '%s\n' "$out" | tail -6)"
+		cases=$((cases + 1))
+		[ -z "$(left)" ] || fail 'VirtualBox PCs on a wire left something' "$(left)"
 	fi
 	# 3D: VirtualBox's VMSVGA 3D by its DXVK on the outer vm's Vulkan --
 	# the host's GPU by Venus where the host gives Venus (/dev/udmabuf the

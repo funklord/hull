@@ -611,6 +611,32 @@ static void forward_ports(const char *self, const char *address, const char *por
 	}
 }
 
+/* A wire's ports in the outer vm, its card's UDP tunnel of VirtualBox's:
+ * `hull-agent tunnel` listens on WIRE_PORT + 2i, where the card sends,
+ * and sends to WIRE_PORT + 2i + 1, where the card listens. */
+#define WIRE_PORT 41000u
+#define MAX_WIRES 4u
+
+/* Each wire's tunnel, `hull-agent tunnel` in the outer vm by `hull exec`
+ * as the serial port's relay is, the segment's port of the core's switch
+ * its stdin and stdout: the switch's framing, a frame after its length,
+ * is the agent's relay's own. Each a child of this process, going with
+ * it. */
+static void start_tunnels(const char *self, const int *fds, unsigned count, pid_t *pids)
+{
+	for (unsigned i = 0u; i < count; i++) {
+		char listen_port[16];
+		char peer_port[16];
+		const char *const argv[] = { self, "exec", "share", "--", "/share/hull-agent", "tunnel",
+		                             listen_port, peer_port, NULL };
+
+		snprintf(listen_port, sizeof listen_port, "%u", WIRE_PORT + 2u * i);
+		snprintf(peer_port, sizeof peer_port, "%u", WIRE_PORT + 2u * i + 1u);
+		if ((pids[i] = start(argv, fds[i], fds[i])) < 0)
+			say("a segment's tunnel could not be started");
+	}
+}
+
 int hull_vbox_pc(const char *work, const char *agent, const char *const *settings,
                  const char *mode, char *const *media, unsigned media_count)
 {
@@ -625,6 +651,10 @@ int hull_vbox_pc(const char *work, const char *agent, const char *const *setting
 	const char *given_ports = getenv("HULL_VBOX_PORTS");
 	const char *address = getenv("HULL_VBOX_ADDRESS");
 	char        ports[512] = "";
+	int         wire_fd[MAX_WIRES];
+	pid_t       tunnels[MAX_WIRES] = { 0 };
+	char        wire_mac[MAX_WIRES][13];
+	unsigned    wire_count = 0u;
 	ssize_t     n = readlink("/proc/self/exe", self, sizeof self - 1u);
 	pid_t       outer;
 	pid_t       link;
@@ -643,6 +673,27 @@ int hull_vbox_pc(const char *work, const char *agent, const char *const *setting
 	self[n] = '\0';
 	if (given_ports != NULL && strspn(given_ports, "0123456789:,") == strlen(given_ports))
 		snprintf(ports, sizeof ports, "%s", given_ports);
+	/* Its wires, FD:MAC each, from the engine (engine/pc.c): a card for
+	 * each, tunnelled to the segment's port by start_tunnels. */
+	{
+		const char *given = getenv("HULL_VBOX_SEGMENTS");
+		char        copy[256];
+		char       *save = NULL;
+
+		snprintf(copy, sizeof copy, "%s", given != NULL ? given : "");
+		for (char *each = strtok_r(copy, ",", &save); each != NULL && wire_count < MAX_WIRES;
+		     each = strtok_r(NULL, ",", &save)) {
+			int  fd = -1;
+			char mac[13] = "";
+
+			if (sscanf(each, "%d:%12[0-9a-f]", &fd, mac) != 2 || strlen(mac) != 12u || fd < 3)
+				continue;
+			fcntl(fd, F_SETFD, FD_CLOEXEC);
+			wire_fd[wire_count] = fd;
+			memcpy(wire_mac[wire_count], mac, sizeof mac);
+			wire_count++;
+		}
+	}
 	snprintf(path, sizeof path, "%s/%s", vbox, HULL_VBOX_HEADLESS);
 	if (access(path, X_OK) != 0) {
 		say("no VirtualBox has been fetched: `hull virtualbox fetch` downloads it, once");
@@ -821,7 +872,7 @@ int hull_vbox_pc(const char *work, const char *agent, const char *const *setting
 	fprintf(file, " )\n");
 	/* Each of the machine's ports the outer vm's own, at its address, and
 	 * VirtualBox's NAT forwarding it on to the guest's. */
-	if (ports[0] != '\0') {
+	if (ports[0] != '\0' || wire_count > 0u) {
 		char        copy[sizeof ports];
 		char       *save = NULL;
 		FILE       *forward;
@@ -833,7 +884,8 @@ int hull_vbox_pc(const char *work, const char *agent, const char *const *setting
 			fclose(file);
 			goto done;
 		}
-		fprintf(file, " (ports");
+		if (ports[0] != '\0')
+			fprintf(file, " (ports");
 		snprintf(copy, sizeof copy, "%s", ports);
 		for (char *each = strtok_r(copy, ",", &save); each != NULL; each = strtok_r(NULL, ",", &save)) {
 			unsigned host = 0u;
@@ -845,7 +897,17 @@ int hull_vbox_pc(const char *work, const char *agent, const char *const *setting
 			fprintf(forward, "$manage modifyvm hull --natpf1 'p%u,tcp,,%u,,%u' || exit 1\n",
 			        count++, host, guest);
 		}
-		fprintf(file, ")\n");
+		/* And each wire's card, a tunnel of VirtualBox's: the next card
+		 * after the NAT's, its MAC the one hull gives the machine there. */
+		for (unsigned i = 0u; i < wire_count; i++)
+			fprintf(forward, "$manage modifyvm hull --nic%u generic --nic-generic-drv%u UDPTunnel "
+			        "--nic-property%u dest=127.0.0.1 --nic-property%u sport=%u "
+			        "--nic-property%u dport=%u --nic-type%u $nic --mac-address%u %s "
+			        "--cable-connected%u on || exit 1\n", i + 2u, i + 2u, i + 2u, i + 2u,
+			        WIRE_PORT + 2u * i + 1u, i + 2u, WIRE_PORT + 2u * i, i + 2u, i + 2u,
+			        wire_mac[i], i + 2u);
+		if (ports[0] != '\0')
+			fprintf(file, ")\n");
 		fclose(forward);
 	}
 	fprintf(file, " (command \"/bin/sh\" \"/share/run.sh\"");
@@ -908,6 +970,7 @@ int hull_vbox_pc(const char *work, const char *agent, const char *const *setting
 	/* The ports at the machine's own address, each to the outer vm's. */
 	if (ports[0] != '\0' && address != NULL && address[0] != '\0')
 		forward_ports(self, address, ports);
+	start_tunnels(self, wire_fd, wire_count, tunnels);
 	/* A stop presses the machine's power button, as qemu-pc's does; the
 	 * engine's KILL after its grace takes everything else with this. */
 	{
@@ -951,6 +1014,13 @@ int hull_vbox_pc(const char *work, const char *agent, const char *const *setting
 	kill(link, SIGTERM);
 	finish(link);
 done:
+	for (unsigned i = 0u; i < wire_count; i++) {
+		if (tunnels[i] > 0) {
+			kill(tunnels[i], SIGTERM);
+			finish(tunnels[i]);
+		}
+		close(wire_fd[i]);
+	}
 	nftw(runtime, remove_entry, 16, FTW_DEPTH | FTW_PHYS);
 	nftw(work, remove_entry, 16, FTW_DEPTH | FTW_PHYS);
 	return status;

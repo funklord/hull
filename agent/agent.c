@@ -3147,6 +3147,39 @@ static int nic_stdio(const char *routed, const char *spec)
 	return 0;
 }
 
+/* `hull-agent tunnel LISTEN PEER`, in a virtualbox-pc machine's outer vm:
+ * a card's UDP tunnel of VirtualBox's, a frame to each datagram, which
+ * sends to 127.0.0.1:LISTEN from PEER, relayed over stdin and stdout,
+ * which `hull virtualbox pc` joins to the segment's port on the core's
+ * switch -- a connected UDP socket reading and writing a frame at a time
+ * as a tap does. Until stdin ends. */
+static int tunnel(const char *listen_port, const char *peer_port)
+{
+	struct sockaddr_in here = { .sin_family = AF_INET, .sin_addr.s_addr = htonl(INADDR_LOOPBACK) };
+	struct sockaddr_in peer = here;
+	unsigned long      from = strtoul(listen_port, NULL, 10);
+	unsigned long      to = strtoul(peer_port, NULL, 10);
+	int                in = 0;
+	int                out = 1;
+	int                udp;
+
+	signal(SIGPIPE, SIG_IGN);
+	if (from == 0ul || from > 65535ul || to == 0ul || to > 65535ul) {
+		fprintf(stderr, "hull agent: tunnel: a port is 1 to 65535\n");
+		return 2;
+	}
+	here.sin_port = htons((uint16_t)from);
+	peer.sin_port = htons((uint16_t)to);
+	if ((udp = socket(AF_INET, SOCK_DGRAM | SOCK_CLOEXEC, 0)) < 0 ||
+	    bind(udp, (struct sockaddr *)&here, sizeof here) != 0 ||
+	    connect(udp, (struct sockaddr *)&peer, sizeof peer) != 0) {
+		fprintf(stderr, "hull agent: tunnel: %s\n", strerror(errno));
+		return 1;
+	}
+	hull_nic_relay_io(&udp, &in, &out, 1u);
+	return 0;
+}
+
 /* `hull-agent wait-nics FIRST COUNT -- COMMAND...`, a container's
  * entrypoint ahead of its own, as its user: ethFIRST and the COUNT-1
  * after it waited for, which `hull-agent nics` makes as its root, so that
@@ -3589,6 +3622,8 @@ int main(int argc, char **argv)
 		return relay(argv[2]);
 	if (argc == 4 && strcmp(argv[1], "nic-stdio") == 0)
 		return nic_stdio(argv[2], argv[3]);
+	if (argc == 4 && strcmp(argv[1], "tunnel") == 0)
+		return tunnel(argv[2], argv[3]);
 	if (argc >= 5 && strcmp(argv[1], "nics") == 0)
 		return nics(argv[2], argv[3], argc - 4, argv + 4);
 	if (argc >= 5 && strcmp(argv[1], "wait-nics") == 0 && strcmp(argv[4], "--") == 0)

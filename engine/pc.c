@@ -2506,6 +2506,26 @@ static void exec_vbox(const hull_machine *m)
 		/* And its display card, (vga ...), VMSVGA where it names none. */
 		setenv("HULL_VBOX_VGA", m->vga != NULL ? m->vga : "vmware", 1);
 	}
+	/* Its wires: each segment's port of the core's switch kept open
+	 * across the exec, `FD:MAC` each, comma between, for `hull virtualbox
+	 * pc` to carry to a card of VirtualBox's (cli/vbox_host.c). */
+	{
+		static char wires[PC_MAX_SEGMENTS * 32u + 1u];
+		size_t      at = 0u;
+
+		for (unsigned i = 0u; i < m->segment_count; i++) {
+			unsigned char mac[6];
+			int           fd = fcntl(m->segment_fd[i], F_DUPFD, 3);
+
+			if (fd < 0)
+				continue;
+			hull_access_segment_mac(m->address, m->segment[i], i, mac);
+			at += (size_t)snprintf(wires + at, sizeof wires - at,
+			                       "%s%d:%02x%02x%02x%02x%02x%02x", at > 0u ? "," : "", fd,
+			                       mac[0], mac[1], mac[2], mac[3], mac[4], mac[5]);
+		}
+		setenv("HULL_VBOX_SEGMENTS", wires, 1);
+	}
 	for (unsigned i = 0u; i < m->media_count; i++) {
 		argv[n++] = m->media[i].type == 'c' ? "cdrom" : m->media[i].type == 'f' ? "floppy" :
 		            m->media[i].type == 'u' ? "usb" : "disk";
@@ -4586,6 +4606,9 @@ static const hull_cap_entry vbox_pc_entries[] = {
 	{ "pc.nic.e1000",       HULL_SUP_NATIVE,   "VirtualBox's Intel PRO/1000 MT, 82540EM", NULL },
 	{ "pc.nic.pcnet",       HULL_SUP_NATIVE,   "VirtualBox's PCnet-FAST III", NULL },
 	{ "pc.nic.virtio",      HULL_SUP_NATIVE,   "VirtualBox's virtio-net", NULL },
+	{ "segments",           HULL_SUP_EMULATED,
+	  "a card of VirtualBox's on each, of (tuning (pc (nic ...))), its frames tunnelled by UDP "
+	  "through the outer vm to the core's switch; its address the guest's own to set", NULL },
 	{ "pc.vga.vmware",      HULL_SUP_NATIVE,
 	  "VirtualBox's VMSVGA, VMware's card, which Linux's vmwgfx drives", NULL },
 	{ "pc.vga.vbox",        HULL_SUP_NATIVE,
