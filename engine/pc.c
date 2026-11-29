@@ -3000,7 +3000,7 @@ static void *run_machine(void *arg)
 	int           stopped;
 	int           pressing;
 
-	for (unsigned i = 0u; i < m->media_count && !failed; i++)
+	for (unsigned i = 0u; i < m->media_count && !failed; i++) {
 		if (m->media[i].collection != NULL && m->box == 2) {
 			failed = make_named_image(m, &m->media[i]) != 0;
 		} else if (m->media[i].collection != NULL) {
@@ -3008,6 +3008,7 @@ static void *run_machine(void *arg)
 
 			failed = served < 0 || (served == 0 && make_image(m, &m->media[i]) != 0);
 		}
+	}
 	pthread_mutex_lock(&m->lock);
 	stopped = m->stopping;
 	pthread_mutex_unlock(&m->lock);
