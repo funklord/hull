@@ -513,7 +513,26 @@ static const char pc_script[] =
     "	[ -d $qt/plugins/$kind ] && chown -R 0:0 $qt/plugins/$kind\n"
     "done\n"
     "export DISPLAY=:0 XDG_RUNTIME_DIR=/tmp\n"
-    "exec /usr/lib/virtualbox/VirtualBoxVM --startvm hull --fullscreen\n";
+    /* Its window's failure to start the machine is a dialog on that screen,
+     * which nobody may be at: seen twice in the suite, the run then waiting
+     * on it until stopped. So the machine must be running within two
+     * minutes, or VirtualBox's own words are said and the run fails. */
+    "/usr/lib/virtualbox/VirtualBoxVM --startvm hull --fullscreen &\n"
+    "vm=$!\n"
+    "i=0\n"
+    "until $manage showvminfo hull --machinereadable 2>/dev/null | grep -q '^VMState=\"running\"'; do\n"
+    "	kill -0 $vm 2>/dev/null || { wait $vm; exit $?; }\n"
+    "	i=$((i + 1))\n"
+    "	if [ $i -ge 120 ]; then\n"
+    "		echo 'hull: VirtualBox did not start the machine in two minutes; it said:'\n"
+    "		grep -a -h -i 'error\\|failed' $VBOX_USER_HOME/VBoxSVC.log /share/vbox/hull/Logs/VBox.log \\\n"
+    "			2>/dev/null | tail -12\n"
+    "		kill $vm 2>/dev/null\n"
+    "		exit 1\n"
+    "	fi\n"
+    "	sleep 1\n"
+    "done\n"
+    "wait $vm\n";
 
 static volatile sig_atomic_t pc_stopping;
 
