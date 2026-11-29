@@ -736,6 +736,24 @@ CONF
 				"exit $got; $(printf '%s\n' "$out" | tail -6)"
 		cases=$((cases + 1))
 		[ -z "$(left)" ] || fail 'VirtualBox PCs on a wire left something' "$(left)"
+		# And its link cut by (impair ...), the core's switch's: nothing
+		# of the VirtualBox PC's reaches the other, which hears nothing.
+		sed '/(two (backend virtualbox)/s/(segments "vbwire")/(segments "vbwire") (impair (vbwire (out (down true))))/' \
+			"$root/pcvb/wire.conf" > "$root/pcvb/cut.conf"
+		(cd "$root/pcvb" && exec timeout 400 "$hull" run -f cut.conf > cut.out 2>&1) &
+		cut_pid=$!
+		tries=0
+		until grep -qa '^two .*Power down' "$root/pcvb/cut.out" 2>/dev/null || [ "$tries" -ge 300 ]; do
+			tries=$((tries + 1))
+			sleep 1
+		done
+		timeout 60 "$hull" stop one > /dev/null 2>&1
+		wait "$cut_pid"
+		out=$(cat "$root/pcvb/cut.out")
+		cases=$((cases + 1))
+		grep -q 'impair (vbwire' "$root/pcvb/cut.conf" && ! printf '%s\n' "$out" | grep -q 'over the vbox wire' ||
+			fail "a VirtualBox PC's cut link still carried its line" \
+				"$(grep two "$root/pcvb/cut.conf"; printf '%s\n' "$out" | tail -4)"
 	fi
 	# 3D: VirtualBox's VMSVGA 3D by its DXVK on the outer vm's Vulkan --
 	# the host's GPU by Venus where the host gives Venus (/dev/udmabuf the

@@ -4609,6 +4609,8 @@ static const hull_cap_entry vbox_pc_entries[] = {
 	{ "segments",           HULL_SUP_EMULATED,
 	  "a card of VirtualBox's on each, of (tuning (pc (nic ...))), its frames tunnelled by UDP "
 	  "through the outer vm to the core's switch; its address the guest's own to set", NULL },
+	{ "impair",             HULL_SUP_NATIVE,   "in the core's switch", NULL },
+	{ "tamper",             HULL_SUP_NATIVE,   "in the core's switch", NULL },
 	{ "pc.vga.vmware",      HULL_SUP_NATIVE,
 	  "VirtualBox's VMSVGA, VMware's card, which Linux's vmwgfx drives", NULL },
 	{ "pc.vga.vbox",        HULL_SUP_NATIVE,
