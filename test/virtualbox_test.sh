@@ -159,6 +159,36 @@ lines "$root/virtualbox.out" > "$root/virtualbox.lines"
 	fail 'the two engines said different things' \
 		"$(diff "$root/vm.lines" "$root/virtualbox.lines" 2>&1; cat "$root/virtualbox.out")"
 
+# --- a segment ----------------------------------------------------------------
+
+# Appendix D's segments on VirtualBox: a virtio card after the NAT's,
+# tunnelled to the core's switch through the outer vm. A qemu vm hears,
+# a VirtualBox one shouts and is answered, its own MAC the source the
+# hearer is given. The hearer listens over and over, VirtualBox's boot
+# being a minute and more nested.
+wire="vbwire-$$"
+conf hearer "(backend vm) (hostname \"hearer\") (memory \"256M\") (segments \"$wire\")" \
+	'(command "/probe" "link" "eth1" "hear" "eth1" "hear" "eth1" "hear" "eth1" "hear" "eth1"' \
+	'"hear" "eth1" "hear" "eth1" "hear" "eth1" "hear" "eth1")'
+conf shouter "(backend virtualbox) (hostname \"shouter\") (memory \"256M\") (segments \"$wire\")" \
+	'(command "/probe" "list" "/sys/class/net" "read" "/sys/class/net/eth1/address" "link" "eth1"' \
+	'"shout" "eth1" "over the wire")'
+(cd / && exec timeout 300 "$hull" run -f "$root/hearer/hull.conf" > "$root/hearer.out" 2>&1) &
+hearing=$!
+(cd / && timeout -k 2 300 "$hull" run -f "$root/shouter/hull.conf" > "$root/shouter.out" 2>&1)
+wait "$hearing"
+shouter_mac=$(sed -n 's/^read=//p' "$root/shouter.out")
+cases=$((cases + 1))
+grep -q '^list= eth0 eth1 lo$' "$root/shouter.out" && grep -q '^shout=answered$' "$root/shouter.out" ||
+	fail "a VirtualBox machine on a segment shouted unanswered, or its NICs were not eth0 and eth1" \
+		"$(cat "$root/shouter.out")"
+cases=$((cases + 1))
+[ -n "$shouter_mac" ] && grep -q "^hear=over the wire from $shouter_mac\$" "$root/hearer.out" ||
+	fail "a qemu vm on the segment did not hear the VirtualBox one from its own MAC" \
+		"shouter ${shouter_mac:-none}: $(grep '^hear=' "$root/hearer.out" | tail -3)"
+cases=$((cases + 1))
+[ -z "$(left)" ] || fail 'a VirtualBox machine on a segment left something' "$(left)"
+
 # --- a port, an exec and a stop ---------------------------------------------
 
 address=$(python3 -c '

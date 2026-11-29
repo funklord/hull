@@ -4535,9 +4535,11 @@ static hull_status hosted_start(hull_core *core, hull_machine *m, hull_error *er
 			return fail(error, HULL_ERR_RUNTIME, "no VirtualBox has been fetched: `hull "
 			            "virtualbox fetch` downloads it, once");
 	}
-	if ((reason = make_dir(m)) != NULL || (reason = open_listeners(m)) != NULL) {
+	if ((reason = make_dir(m)) != NULL || (reason = open_listeners(m)) != NULL ||
+	    (reason = open_segments(m)) != NULL) {
 		if (reason != m->detail)
 			snprintf(m->detail, sizeof m->detail, "%s", reason);
+		close_segments(m);
 		remove_dir(m);
 		return fail(error, HULL_ERR_RUNTIME, m->detail);
 	}
@@ -4579,9 +4581,28 @@ static hull_status hosted_start(hull_core *core, hull_machine *m, hull_error *er
 		dup2(pair[1], 1);
 		if (fd >= 0)
 			dup2(fd, 2);
+		/* Its wires: each segment's port kept open across the exec,
+		 * FD:MAC, for a card of VirtualBox's (cli/vbox_host.c). */
+		{
+			char   wires[MAX_SEGMENTS * 32u + 1u] = "";
+			size_t at = 0u;
+
+			for (unsigned i = 0u; i < m->segment_count; i++) {
+				char mac[24];
+				int  kept = fcntl(m->segment_fd[i], F_DUPFD, 3);
+
+				if (kept < 0)
+					_exit(126);
+				segment_mac(m, i, mac, sizeof mac);
+				at += (size_t)snprintf(wires + at, sizeof wires - at, "%s%d:%s",
+				                       at > 0u ? "," : "", kept, mac);
+			}
+			setenv("HULL_VBOX_SEGMENTS", wires, 1);
+		}
 		execv(self, (char *const *)argv);
 		_exit(127);
 	}
+	close_segments(m);
 	close(pair[1]);
 	if (m->qemu < 0) {
 		close(pair[0]);
@@ -6587,6 +6608,11 @@ static const hull_cap_entry vbox_entries[] = {
 	  "a hard allocation, in an outer vm given 1.5 GiB more", NULL },
 	{ "ports",              HULL_SUP_EMULATED,
 	  "tcp and udp, forwarded over the UART from the machine's address, at its speed", NULL },
+	{ "segments",           HULL_SUP_EMULATED,
+	  "a virtio card of VirtualBox's on each after the NAT's, its frames tunnelled by UDP to "
+	  "hull-agent in the outer vm and on to the core's switch; addressed by the agent", NULL },
+	{ "impair",             HULL_SUP_NATIVE,   "in the core's switch", NULL },
+	{ "tamper",             HULL_SUP_NATIVE,   "in the core's switch", NULL },
 	{ "network.nat",        HULL_SUP_NATIVE,
 	  "VirtualBox's NAT, out through the outer vm's passt", NULL },
 	{ "network.none",       HULL_SUP_NATIVE, "no NIC: lo alone in the guest", NULL },

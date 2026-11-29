@@ -147,6 +147,94 @@ static int copy_file(const char *source, const char *target)
 	return status;
 }
 
+/* A wire's ports in the outer vm, its card's UDP tunnel of VirtualBox's:
+ * `hull-agent tunnel` listens on WIRE_PORT + 2i, where the card sends,
+ * and sends to WIRE_PORT + 2i + 1, where the card listens. */
+#define WIRE_PORT 41000u
+#define MAX_WIRES 4u
+
+/* Each wire's tunnel, `hull-agent tunnel` in the outer vm by `hull exec`
+ * as the serial port's relay is, the segment's port of the core's switch
+ * its stdin and stdout: the switch's framing, a frame after its length,
+ * is the agent's relay's own. Each a child of this process, going with
+ * it. */
+static void start_tunnels(const char *self, const int *fds, unsigned count, pid_t *pids)
+{
+	for (unsigned i = 0u; i < count; i++) {
+		char listen_port[16];
+		char peer_port[16];
+		const char *const argv[] = { self, "exec", "share", "--", "/share/hull-agent", "tunnel",
+		                             listen_port, peer_port, NULL };
+
+		snprintf(listen_port, sizeof listen_port, "%u", WIRE_PORT + 2u * i);
+		snprintf(peer_port, sizeof peer_port, "%u", WIRE_PORT + 2u * i + 1u);
+		if ((pids[i] = start(argv, fds[i], fds[i])) < 0)
+			say("a segment's tunnel could not be started");
+	}
+}
+
+/* The machine's wires, FD:MAC each in HULL_VBOX_SEGMENTS, from the engine
+ * (engine/pc.c, engine/qemu.c): the segment's port of the core's switch,
+ * kept open across the exec, and the card's MAC, its colons or none. */
+static unsigned read_wires(int *fds, char (*macs)[13])
+{
+	const char *given = getenv("HULL_VBOX_SEGMENTS");
+	char        copy[256];
+	char       *save = NULL;
+	unsigned    count = 0u;
+
+	snprintf(copy, sizeof copy, "%s", given != NULL ? given : "");
+	for (char *each = strtok_r(copy, ",", &save); each != NULL && count < MAX_WIRES;
+	     each = strtok_r(NULL, ",", &save)) {
+		char  *colon = strchr(each, ':');
+		char  *end = NULL;
+		long   fd = colon != NULL ? strtol(each, &end, 10) : -1;
+		size_t at = 0u;
+
+		if (colon == NULL || end != colon || fd < 3)
+			continue;
+		for (const char *c = colon + 1; *c != '\0' && at < 12u; c++)
+			if (*c != ':')
+				macs[count][at++] = *c;
+		macs[count][at] = '\0';
+		if (at != 12u || strspn(macs[count], "0123456789abcdef") != 12u)
+			continue;
+		fcntl((int)fd, F_SETFD, FD_CLOEXEC);
+		fds[count++] = (int)fd;
+	}
+	return count;
+}
+
+/* A card of VirtualBox's for each wire, written as VBoxManage lines into
+ * `file`, from card `first` on, of `type`: its UDP tunnel to the wire's
+ * `hull-agent tunnel` on the outer vm's loopback, and its MAC. */
+static void wire_cards(FILE *file, const char (*macs)[13], unsigned count, unsigned first,
+                       const char *type)
+{
+	for (unsigned i = 0u; i < count; i++) {
+		unsigned card = first + i;
+
+		fprintf(file, "$manage modifyvm hull --nic%u generic --nic-generic-drv%u UDPTunnel "
+		        "--nic-property%u dest=127.0.0.1 --nic-property%u sport=%u "
+		        "--nic-property%u dport=%u --nic-type%u %s --mac-address%u %s "
+		        "--cable-connected%u on || exit 1\n", card, card, card, card,
+		        WIRE_PORT + 2u * i + 1u, card, WIRE_PORT + 2u * i, card, type, card, macs[i],
+		        card);
+	}
+}
+
+/* The tunnels ended and the wires closed. */
+static void end_tunnels(const int *fds, unsigned count, const pid_t *pids)
+{
+	for (unsigned i = 0u; i < count; i++) {
+		if (pids[i] > 0) {
+			kill(pids[i], SIGTERM);
+			finish(pids[i]);
+		}
+		close(fds[i]);
+	}
+}
+
 int hull_vbox_host(const char *work, const char *root, const char *agent, const char *memory,
                    const char *cpus, const char *network, const char *ssh,
                    char *const *volumes, unsigned volume_count)
@@ -166,6 +254,10 @@ int hull_vbox_host(const char *work, const char *root, const char *agent, const 
 	FILE       *file;
 	FILE       *folders;
 	int         status;
+	int         wire_fd[MAX_WIRES];
+	char        wire_mac[MAX_WIRES][13];
+	pid_t       tunnels[MAX_WIRES] = { 0 };
+	unsigned    wire_count = read_wires(wire_fd, wire_mac);
 
 	signal(SIGPIPE, SIG_IGN);
 	prctl(PR_SET_PDEATHSIG, SIGKILL);
@@ -269,6 +361,9 @@ int hull_vbox_host(const char *work, const char *root, const char *agent, const 
 	}
 	fprintf(file, " )\n (command \"/bin/sh\" \"/share/run.sh\" \"%s\" \"%s\" \"%s\" \"%s\"))\n",
 	        memory, cpus, network, HULL_VBOX_VERSION);
+	/* A virtio card on each wire after the NAT's, so that eth0 is passt's
+	 * and each segment the next, as the agent addresses them on qemu. */
+	wire_cards(folders, (const char (*)[13])wire_mac, wire_count, 2u, "virtio");
 	if (fclose(folders) != 0 || fclose(file) != 0) {
 		say("the outer vm's spec cannot be written");
 		return 1;
@@ -301,7 +396,9 @@ int hull_vbox_host(const char *work, const char *root, const char *agent, const 
 		if ((link = start(argv, 0, 1)) < 0)
 			return 1;
 	}
+	start_tunnels(self, wire_fd, wire_count, tunnels);
 	status = finish(link);
+	end_tunnels(wire_fd, wire_count, tunnels);
 	finish(outer);
 	return status;
 }
@@ -611,32 +708,6 @@ static void forward_ports(const char *self, const char *address, const char *por
 	}
 }
 
-/* A wire's ports in the outer vm, its card's UDP tunnel of VirtualBox's:
- * `hull-agent tunnel` listens on WIRE_PORT + 2i, where the card sends,
- * and sends to WIRE_PORT + 2i + 1, where the card listens. */
-#define WIRE_PORT 41000u
-#define MAX_WIRES 4u
-
-/* Each wire's tunnel, `hull-agent tunnel` in the outer vm by `hull exec`
- * as the serial port's relay is, the segment's port of the core's switch
- * its stdin and stdout: the switch's framing, a frame after its length,
- * is the agent's relay's own. Each a child of this process, going with
- * it. */
-static void start_tunnels(const char *self, const int *fds, unsigned count, pid_t *pids)
-{
-	for (unsigned i = 0u; i < count; i++) {
-		char listen_port[16];
-		char peer_port[16];
-		const char *const argv[] = { self, "exec", "share", "--", "/share/hull-agent", "tunnel",
-		                             listen_port, peer_port, NULL };
-
-		snprintf(listen_port, sizeof listen_port, "%u", WIRE_PORT + 2u * i);
-		snprintf(peer_port, sizeof peer_port, "%u", WIRE_PORT + 2u * i + 1u);
-		if ((pids[i] = start(argv, fds[i], fds[i])) < 0)
-			say("a segment's tunnel could not be started");
-	}
-}
-
 int hull_vbox_pc(const char *work, const char *agent, const char *const *settings,
                  const char *mode, char *const *media, unsigned media_count)
 {
@@ -673,27 +744,8 @@ int hull_vbox_pc(const char *work, const char *agent, const char *const *setting
 	self[n] = '\0';
 	if (given_ports != NULL && strspn(given_ports, "0123456789:,") == strlen(given_ports))
 		snprintf(ports, sizeof ports, "%s", given_ports);
-	/* Its wires, FD:MAC each, from the engine (engine/pc.c): a card for
-	 * each, tunnelled to the segment's port by start_tunnels. */
-	{
-		const char *given = getenv("HULL_VBOX_SEGMENTS");
-		char        copy[256];
-		char       *save = NULL;
-
-		snprintf(copy, sizeof copy, "%s", given != NULL ? given : "");
-		for (char *each = strtok_r(copy, ",", &save); each != NULL && wire_count < MAX_WIRES;
-		     each = strtok_r(NULL, ",", &save)) {
-			int  fd = -1;
-			char mac[13] = "";
-
-			if (sscanf(each, "%d:%12[0-9a-f]", &fd, mac) != 2 || strlen(mac) != 12u || fd < 3)
-				continue;
-			fcntl(fd, F_SETFD, FD_CLOEXEC);
-			wire_fd[wire_count] = fd;
-			memcpy(wire_mac[wire_count], mac, sizeof mac);
-			wire_count++;
-		}
-	}
+	/* Its wires: a card for each, tunnelled to the segment's port. */
+	wire_count = read_wires(wire_fd, wire_mac);
 	snprintf(path, sizeof path, "%s/%s", vbox, HULL_VBOX_HEADLESS);
 	if (access(path, X_OK) != 0) {
 		say("no VirtualBox has been fetched: `hull virtualbox fetch` downloads it, once");
@@ -899,13 +951,7 @@ int hull_vbox_pc(const char *work, const char *agent, const char *const *setting
 		}
 		/* And each wire's card, a tunnel of VirtualBox's: the next card
 		 * after the NAT's, its MAC the one hull gives the machine there. */
-		for (unsigned i = 0u; i < wire_count; i++)
-			fprintf(forward, "$manage modifyvm hull --nic%u generic --nic-generic-drv%u UDPTunnel "
-			        "--nic-property%u dest=127.0.0.1 --nic-property%u sport=%u "
-			        "--nic-property%u dport=%u --nic-type%u $nic --mac-address%u %s "
-			        "--cable-connected%u on || exit 1\n", i + 2u, i + 2u, i + 2u, i + 2u,
-			        WIRE_PORT + 2u * i + 1u, i + 2u, WIRE_PORT + 2u * i, i + 2u, i + 2u,
-			        wire_mac[i], i + 2u);
+		wire_cards(forward, (const char (*)[13])wire_mac, wire_count, 2u, "$nic");
 		if (ports[0] != '\0')
 			fprintf(file, ")\n");
 		fclose(forward);
@@ -1014,13 +1060,7 @@ int hull_vbox_pc(const char *work, const char *agent, const char *const *setting
 	kill(link, SIGTERM);
 	finish(link);
 done:
-	for (unsigned i = 0u; i < wire_count; i++) {
-		if (tunnels[i] > 0) {
-			kill(tunnels[i], SIGTERM);
-			finish(tunnels[i]);
-		}
-		close(wire_fd[i]);
-	}
+	end_tunnels(wire_fd, wire_count, tunnels);
 	nftw(runtime, remove_entry, 16, FTW_DEPTH | FTW_PHYS);
 	nftw(work, remove_entry, 16, FTW_DEPTH | FTW_PHYS);
 	return status;
