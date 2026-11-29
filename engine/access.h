@@ -146,7 +146,8 @@ int hull_access_machine(hull_sexpr_doc *doc, const uint8_t *plan, size_t length,
 int hull_access_signal(const char *name);
 
 /* `key`'s strings in `record`, each owned by the caller: their count, or -1
- * where there are more than `cap`. */
+ * where there are more than `cap` or one is not text, nothing then left
+ * for the caller to free. */
 int hull_access_strings(const hull_sexpr_doc *doc, const hull_sexpr_form *record, const char *key,
                         char **out, unsigned cap);
 

@@ -738,10 +738,18 @@ int hull_access_strings(const hull_sexpr_doc *doc, const hull_sexpr_form *record
 	if (!hull_access_find(doc, record, key, &entry) || !hull_sexpr_child(doc, &entry, &item))
 		return 0;
 	while (hull_sexpr_next(doc, &item, &item)) {
-		if (n == cap)
+		/* Refused, too many or one not text: what was taken already is
+		 * freed here, no caller holding a count to free it by (the
+		 * analyzer's find, 2026-11-29: the core kept them for each such
+		 * spec). */
+		if (n == cap || (out[n] = hull_access_text(doc, &item)) == NULL) {
+			while (n > 0u) {
+				n--;
+				free(out[n]);
+				out[n] = NULL;
+			}
 			return -1;
-		if ((out[n] = hull_access_text(doc, &item)) == NULL)
-			return -1;
+		}
 		n++;
 	}
 	return (int)n;
