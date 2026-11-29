@@ -189,6 +189,24 @@ cases=$((cases + 1))
 cases=$((cases + 1))
 [ -z "$(left)" ] || fail 'a VirtualBox machine on a segment left something' "$(left)"
 
+# (init PATH) on VirtualBox, the agent's doing as on qemu: PID 1 the
+# image's init, here the probe as one, the workload not PID 1, and the
+# image's /sbin/poweroff ending the machine.
+mkdir -p "$root/initroot/sbin" "$root/initroot/proc" "$root/initroot/dev" "$root/initroot/sys" \
+	"$root/initroot/run"
+cp "$probe" "$root/initroot/probe"
+cp "$probe" "$root/initroot/sbin/init"
+cp "$probe" "$root/initroot/sbin/poweroff"
+printf '(machine (source "dir:%s/initroot") (backend virtualbox) (mutable overlay) %s %s)\n' \
+	"$root" '(init "/sbin/init") (memory "512M")' \
+	'(command "/probe" "target" "/proc/1/exe" "pid")' > "$root/inited.conf"
+out=$(cd / && timeout -k 2 300 "$hull" run -f "$root/inited.conf" 2>&1)
+got=$?
+cases=$((cases + 1))
+[ "$got" -eq 0 ] && printf '%s\n' "$out" | grep -q '^target=/sbin/init$' &&
+	printf '%s\n' "$out" | grep -Eq '^pid=([2-9]|[1-9][0-9]+)$' ||
+	fail "VirtualBox's PID 1 was not the image's init, or the workload was" "exit $got; $out"
+
 # --- a port, an exec and a stop ---------------------------------------------
 
 address=$(python3 -c '
