@@ -202,7 +202,6 @@ reason, and where one exists, the `--accept` token that takes it anyway).
 | `dosbox` | dos | full PC emulation | DOS | dosbox | written |
 | `dosemu` | dos | DOS on the host's CPU | FreeDOS (fdpp) | dosemu2 | written |
 | `qemu-pc` | pc | a whole PC, by KVM or emulated | the guest's own | qemu | written |
-| crun | ns | namespaces | the host's | user namespaces | designed |
 | `virtualbox` | vm | hardware virtualization, inside a qemu vm | its own | VirtualBox's `vboxdrv`, `/dev/kvm`, `hull virtualbox fetch` | written |
 | `virtualbox-pc` | pc | a whole PC under VirtualBox, inside a qemu vm | the guest's own | as `virtualbox`; `(backend virtualbox)` with a PC's media | written |
 | vmware | vm | hardware virtualization | its own | the hypervisor | designed |
@@ -686,9 +685,6 @@ Specs and commands stay as they were: `(pool "bench")`, `hull reserve`,
 
 ## Designed, not written
 
-- **crun**, ns: crun under user namespaces, with idmapped mounts for
-  volume ownership, cgroup v2 limits and pasta networking, starting in
-  tens of milliseconds.
 - **vmware**: a full-profile vm engine for hosts where that hypervisor is
   what is there, through a block image built from the tree.
 - **hyperv**: the Windows-host slot, reserved so that Windows support
