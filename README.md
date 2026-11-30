@@ -377,8 +377,9 @@ here unchanged.
 
 **When you want it:** a host with no `/dev/kvm`, as many CI runners and
 nested environments are; a check that a machine behaves the same
-without acceleration; and, once foreign architectures are in, an ARM or
-RISC-V tree on an x86 laptop.
+without acceleration; and a tree of another architecture -- arm64,
+32-bit arm, riscv64, ppc64le or s390x -- booted whole on an x86 laptop,
+`(arch arm64)` being the one line that asks for it.
 
 **Pros**
 - No KVM needed: it runs wherever qemu does.
@@ -391,8 +392,10 @@ RISC-V tree on an x86 laptop.
   cost, since one emulated core does less than a real one.
 
 **Caveats**
-- The host's architecture only, so far: a foreign kernel and rootfs
-  under emu are designed, not written.
+- A foreign architecture needs that architecture's qemu, kernel and
+  agent: hull's own kernel for arm64 where `make kernel` built it,
+  Debian's fetched one otherwise; the agent cross-built where the cross
+  compiler is.
 - Everything in vm's caveats applies.
 
 ## docker — an adapter for a daemon you already have
