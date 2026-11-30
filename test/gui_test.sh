@@ -114,6 +114,8 @@ out=$(snapshot a.conf)
 has "$out" 'gui-a +stopped +chroot \(ns\)' "no core: the added machine"
 has "$out" 'core: not running' "no core: the status"
 has "$out" 'on_disconnect.stop: native' "no core: the plan in the details"
+has "$out" 'Engine +chroot \(ns\)' "no core: the details' General, from the plan"
+has "$out" 'Command +/probe ticks 600' "no core: the details' System, from the spec"
 
 # refute TEXT PATTERN WHAT: no line of TEXT matches PATTERN.
 refute() {
@@ -161,9 +163,9 @@ keys "$dir" "b'\\x1bOR'" "b'\\r'"
 cases=$((cases + 1))
 [ "$(stat -c %Y "$dir/settings.conf")" = "$(date -d '2020-01-01' +%s)" ] ||
 	fail "Settings untouched wrote the file" "$(cat "$dir/settings.conf")"
-# And a pc's disks and discs: the first record, selected as the page
-# opens, removed by Tab to Remove and Space, then OK past the ports' and
-# folders' lists, the disc kept.
+# And a pc's disks and discs, on the Storage page -- Shift+Tab to the
+# page tabs, Right twice -- the first record selected as the page opens,
+# removed by Tab to Remove and Space, then Tab to OK, the disc kept.
 printf '(machine (backend pc) (hostname "gui-media") (source "media:disk")\n  (media\n    (medium (type disk) (source "image:./a.img"))\n    (medium (type cdrom) (source "image:./b.iso"))))\n' \
 	> "$dir/settings.conf"
 rm -rf "${dir:?}/settings/config"
@@ -171,19 +173,16 @@ mkdir -p "$dir/settings/config"
 truncate -s 1M "$dir/settings/a.img" "$dir/settings/b.iso"
 ln -sf settings/a.img "$dir/a.img"
 ln -sf settings/b.iso "$dir/b.iso"
-keys "$dir" "b'\\x1bOR'" "b'\\t'" "b'\\t'" "b'\\t'" "b'\\t'" "b'\\t'" "b'\\t'" "b'\\t'" "b'\\t'" "b'\\t'" "b'\\t'" "b'\\t'" "b'\\t'" "b'\\t'" "b'\\t'" \
-	"b'\\t'" "b'\\t'" "b' '" "b'\\t'" "b'\\t'" "b'\\t'" "b'\\t'" "b'\\t'" "b'\\t'" "b'\\t'" \
-	"b' '" -- "$dir/settings.conf"
+keys "$dir" "b'\\x1bOR'" "b'\\x1b[Z'" "b'\\x1b[C'" "b'\\x1b[C'" "b'\\t'" "b'\\t'" "b'\\t'" "b'\\t'" "b'\\t'" "b' '" "b'\\t'" "b' '" -- "$dir/settings.conf"
 has "$(cat "$dir/settings.conf")" '^  \(media \(medium \(type cdrom\) \(source "image:\./b\.iso"\)\)\)\)$' \
 	"Settings removed a disk and kept the disc"
-# A PC's firmware, VirtualBox's Enable EFI: the eighth Tab from Memory,
+# A PC's firmware, VirtualBox's Enable EFI: the fourth Tab from Memory,
 # Down past Default and bios to uefi, written into its (tuning (pc ...)).
 printf '(machine (backend pc) (hostname "gui-efi") (source "media:disk")\n  (media (medium (type disk) (source "image:./a.img"))))\n' \
 	> "$dir/settings.conf"
 rm -rf "${dir:?}/settings/config"
 mkdir -p "$dir/settings/config"
-keys "$dir" "b'\\x1bOR'" "b'\\t'" "b'\\t'" "b'\\t'" "b'\\t'" "b'\\t'" "b'\\t'" "b'\\t'" "b'\\t'" \
-	"b'\\x1b[B'" "b'\\x1b[B'" "b'\\r'" -- "$dir/settings.conf"
+keys "$dir" "b'\\x1bOR'" "b'\\t'" "b'\\t'" "b'\\t'" "b'\\t'" "b'\\x1b[B'" "b'\\x1b[B'" "b'\\r'" -- "$dir/settings.conf"
 has "$(cat "$dir/settings.conf")" '\(tuning \(pc \(firmware uefi\)\)\)' "Settings set a PC's firmware"
 # The same form for a PC on VirtualBox, (backend virtualbox), its class
 # read from its plan's lines rather than from the backend's name.
@@ -191,38 +190,34 @@ printf '(machine (backend virtualbox) (hostname "gui-vbs") (source "media:disk")
 	> "$dir/settings.conf"
 rm -rf "${dir:?}/settings/config"
 mkdir -p "$dir/settings/config"
-keys "$dir" "b'\\x1bOR'" "b'\\t'" "b'\\t'" "b'\\t'" "b'\\t'" "b'\\t'" "b'\\t'" "b'\\t'" "b'\\t'" \
-	"b'\\x1b[B'" "b'\\x1b[B'" "b'\\r'" -- "$dir/settings.conf"
+keys "$dir" "b'\\x1bOR'" "b'\\t'" "b'\\t'" "b'\\t'" "b'\\t'" "b'\\x1b[B'" "b'\\x1b[B'" "b'\\r'" -- "$dir/settings.conf"
 has "$(cat "$dir/settings.conf")" '\(tuning \(pc \(firmware uefi\)\)\)' "Settings set a VirtualBox PC's firmware"
 printf '(machine (backend pc) (hostname "gui-efi") (source "media:disk")\n  (media (medium (type disk) (source "image:./a.img"))) (tuning (pc (firmware uefi))))\n' \
 	> "$dir/settings.conf"
-# Boot from, VirtualBox's Boot Order, the eleventh Tab: the installer's
+# Boot from, VirtualBox's Boot Order, the sixth Tab on System: the installer's
 # disc chosen with Down, written as the machine's source.
-keys "$dir" "b'\\x1bOR'" "b'\\t'" "b'\\t'" "b'\\t'" "b'\\t'" "b'\\t'" "b'\\t'" "b'\\t'" "b'\\t'" \
-	"b'\\t'" "b'\\t'" "b'\\t'" "b'\\x1b[B'" "b'\\r'" -- "$dir/settings.conf"
+keys "$dir" "b'\\x1bOR'" "b'\\t'" "b'\\t'" "b'\\t'" "b'\\t'" "b'\\t'" "b'\\t'" "b'\\x1b[B'" "b'\\r'" -- "$dir/settings.conf"
 has "$(cat "$dir/settings.conf")" '\(source "media:cdrom"\)' "Settings set what a PC boots from"
-# Resize, VirtualBox's Media Manager's size: the disk row the twelfth
-# Tab, Resize three more, Up from 1 GiB to 2, Enter; then past Remove and
-# the ports' and folders' lists to OK, which grows the qcow2.
+# Resize, VirtualBox's Media Manager's size: on the Storage page, the disk
+# row the first Tab, Resize three more, Up from 1 GiB to 2, Enter; then
+# past Remove to OK, which grows the qcow2.
 if command -v qemu-img > /dev/null; then
 	qemu-img create -q -f qcow2 "$dir/settings/grow.qcow2" 1G
 	printf '(machine (backend pc) (hostname "gui-grow") (source "media:disk")\n  (media (medium (type disk) (source "image:./settings/grow.qcow2"))))\n' \
 		> "$dir/settings.conf"
 	rm -rf "${dir:?}/settings/config"
 	mkdir -p "$dir/settings/config"
-	keys "$dir" "b'\\x1bOR'" "b'\\t'" "b'\\t'" "b'\\t'" "b'\\t'" "b'\\t'" "b'\\t'" "b'\\t'" "b'\\t'" \
-		"b'\\t'" "b'\\t'" "b'\\t'" "b'\\t'" "b'\\t'" "b'\\t'" "b'\\t'" "b' '" "b'\\x1b[A'" "b'\\r'" \
-		"b'\\t'" "b'\\t'" "b'\\t'" "b'\\t'" "b'\\t'" "b'\\t'" "b'\\t'" "b'\\t'" "b' '" -- "$dir/settings.conf"
+	keys "$dir" "b'\\x1bOR'" "b'\\x1b[Z'" "b'\\x1b[C'" "b'\\x1b[C'" "b'\\t'" "b'\\t'" "b'\\t'" "b'\\t'" "b' '" "b'\\x1b[A'" "b'\\r'" "b'\\t'" "b'\\t'" "b' '" -- "$dir/settings.conf"
 	has "$(qemu-img info "$dir/settings/grow.qcow2" 2>&1)" '^virtual size: 2 GiB' "Settings grew the disk"
 fi
-# Every class's ports and shared folders: on a chroot machine the port's
-# Remove is the sixth Tab from Memory, the folder kept.
+# Every class's ports and shared folders: on a chroot machine's Network
+# page, the second after System and Display, the port's Remove the fourth
+# Tab, OK the next, the folder kept.
 printf '(machine (hostname "gui-ports") (source "dir:./rootfs")\n  (ports (port (host 8080) (guest 80)))\n  (volumes (volume (host "./rootfs") (guest "/data") (mode ro))))\n' \
 	> "$dir/settings.conf"
 rm -rf "${dir:?}/settings/config"
 mkdir -p "$dir/settings/config"
-keys "$dir" "b'\\x1bOR'" "b'\\t'" "b'\\t'" "b'\\t'" "b'\\t'" "b'\\t'" "b'\\t'" "b' '" \
-	"b'\\t'" "b'\\t'" "b'\\t'" "b'\\t'" "b' '" -- "$dir/settings.conf"
+keys "$dir" "b'\\x1bOR'" "b'\\x1b[Z'" "b'\\x1b[C'" "b'\\x1b[C'" "b'\\t'" "b'\\t'" "b'\\t'" "b'\\t'" "b' '" "b'\\t'" "b' '" -- "$dir/settings.conf"
 cases=$((cases + 1))
 if grep -q '(ports' "$dir/settings.conf" || ! grep -q '(volume (host "./rootfs") (guest "/data") (mode ro))' \
 	"$dir/settings.conf"; then
@@ -476,7 +471,7 @@ if command -v qemu-system-i386 > /dev/null 2>&1; then
 	# machine stopped well inside its minute's grace, which only Power Off
 	# could do.
 	keys "$dir" "b'gui-pc'" "b'\\x14'" "b''" "b'\\r'" -- pc.conf
-	has "$out" 'gui-pc is still stopping' "Stop says it waits on the guest"
+	has "$out" 'is still stopping: its guest has' "Stop says it waits on the guest"
 	has "$out" 'gui-pc +(stopped|exited) +qemu-pc' "and Power Off, offered, ends it"
 	timeout 70 "$hull" stop gui-pc > /dev/null 2>&1
 	wait "$run_pid" 2>/dev/null

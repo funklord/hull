@@ -22,6 +22,7 @@
 #include <QLabel>
 #include <QRegularExpression>
 #include <QSaveFile>
+#include <QTabWidget>
 #include <QVBoxLayout>
 
 #include "machine_list.h"
@@ -45,11 +46,15 @@ settings_dialog::settings_dialog(const QString &file_path, bool pc, QWidget *par
 	ok = true;
 
 	auto *layout = new QVBoxLayout(this);
-	auto *form = new QFormLayout;
 
-	layout->addLayout(form);
+	pages = new QTabWidget;
+	layout->addWidget(pages);
 	setLayout(layout);
-	/* The form is filled by add(), which needs it as the layout's first. */
+	/* VirtualBox's pages, in its order; those a machine has nothing on
+	 * are taken out once filled. */
+	for (const char *title : { "System", "Display", "Storage", "Audio", "Network", "Shared Folders" })
+		page(QString::fromLatin1(title));
+	page(QStringLiteral("System"));
 	add(QStringLiteral("&Memory:"), { QStringLiteral("memory") },
 	    { QStringLiteral("256M"), QStringLiteral("512M"), QStringLiteral("1G"), QStringLiteral("2G"),
 	      QStringLiteral("4G"), QStringLiteral("8G"), QStringLiteral("16G") },
@@ -58,23 +63,28 @@ settings_dialog::settings_dialog(const QString &file_path, bool pc, QWidget *par
 	    { QStringLiteral("1"), QStringLiteral("2"), QStringLiteral("4"), QStringLiteral("6"),
 	      QStringLiteral("8") },
 	    true, false);
+	page(QStringLiteral("Network"));
 	add(QStringLiteral("&Network:"), { QStringLiteral("network") },
 	    { QStringLiteral("nat"), QStringLiteral("none") }, false, false);
+	page(QStringLiteral("Display"));
 	add(QStringLiteral("&Screen:"), { QStringLiteral("display") },
 	    { QStringLiteral("window"), QStringLiteral("vnc"), QStringLiteral("local") }, false, false);
 	if (pc) {
+		page(QStringLiteral("Network"));
 		add(QStringLiteral("Network &card:"),
 		    { QStringLiteral("tuning"), QStringLiteral("pc"), QStringLiteral("nic") },
 		    { QStringLiteral("e1000"), QStringLiteral("e1000e"), QStringLiteral("rtl8139"),
 		      QStringLiteral("pcnet"), QStringLiteral("ne2k_pci"), QStringLiteral("ne2k_isa"),
 		      QStringLiteral("virtio"), QStringLiteral("vmxnet3") },
 		    false, false);
+		page(QStringLiteral("Audio"));
 		add(QStringLiteral("S&ound:"),
 		    { QStringLiteral("tuning"), QStringLiteral("pc"), QStringLiteral("sound") },
 		    { QStringLiteral("ac97"), QStringLiteral("hda"), QStringLiteral("sb16"),
 		      QStringLiteral("es1370"), QStringLiteral("adlib"), QStringLiteral("gus"),
 		      QStringLiteral("none") },
 		    false, false);
+		page(QStringLiteral("System"));
 		add(QStringLiteral("&Pointer:"),
 		    { QStringLiteral("tuning"), QStringLiteral("pc"), QStringLiteral("pointer") },
 		    { QStringLiteral("tablet"), QStringLiteral("ps2") }, false, false);
@@ -97,6 +107,7 @@ settings_dialog::settings_dialog(const QString &file_path, bool pc, QWidget *par
 			add(QStringLiteral("&TPM:"),
 			    { QStringLiteral("tuning"), QStringLiteral("pc"), QStringLiteral("tpm") },
 			    { QStringLiteral("true"), QStringLiteral("false") }, false, false);
+			page(QStringLiteral("Display"));
 			add(QStringLiteral("&Graphics:"),
 			    { QStringLiteral("tuning"), QStringLiteral("pc"), QStringLiteral("vga") },
 			    { QStringLiteral("std"), QStringLiteral("cirrus"), QStringLiteral("vmware"),
@@ -107,6 +118,7 @@ settings_dialog::settings_dialog(const QString &file_path, bool pc, QWidget *par
 		 * the installer's disc or the disk it installed on. A source is
 		 * required, so it has no Default to fall back on. */
 		if (spec_value(text, { QStringLiteral("source") }).startsWith(QStringLiteral("\"media:"))) {
+			page(QStringLiteral("System"));
 			add(QStringLiteral("&Boot from:"), { QStringLiteral("source") },
 			    { QStringLiteral("media:disk"), QStringLiteral("media:cdrom"),
 			      QStringLiteral("media:floppy") },
@@ -121,6 +133,7 @@ settings_dialog::settings_dialog(const QString &file_path, bool pc, QWidget *par
 		/* VirtualBox's Media Manager's size: a disk grown, on OK. */
 		auto *resize_disk = new QPushButton(QStringLiteral("Resi&ze..."));
 
+		page(QStringLiteral("Storage"));
 		media = record_list(QStringLiteral("Disks and discs:"), QStringLiteral("media"),
 		                    [](const QString &record) {
 			                    const QString w = QStringLiteral("(machine ") + record + QLatin1Char(')');
@@ -142,6 +155,7 @@ settings_dialog::settings_dialog(const QString &file_path, bool pc, QWidget *par
 		auto *add_port_button = new QPushButton(QStringLiteral("Add P&ort..."));
 		auto *add_folder_button = new QPushButton(QStringLiteral("Add &Folder..."));
 
+		page(QStringLiteral("Network"));
 		ports = record_list(QStringLiteral("Forwarded ports:"), QStringLiteral("ports"),
 		                    [](const QString &record) {
 			                    const QString w = QStringLiteral("(machine ") + record + QLatin1Char(')');
@@ -156,6 +170,7 @@ settings_dialog::settings_dialog(const QString &file_path, bool pc, QWidget *par
 		                    },
 		                    { add_port_button });
 		connect(add_port_button, &QPushButton::clicked, this, &settings_dialog::add_port);
+		page(QStringLiteral("Shared Folders"));
 		folders = record_list(QStringLiteral("Shared folders:"), QStringLiteral("volumes"),
 		                      [](const QString &record) {
 			                      const QString w = QStringLiteral("(machine ") + record +
@@ -175,6 +190,13 @@ settings_dialog::settings_dialog(const QString &file_path, bool pc, QWidget *par
 		                      { add_folder_button });
 		connect(add_folder_button, &QPushButton::clicked, this, &settings_dialog::add_folder);
 	}
+	for (int i = pages->count() - 1; i >= 0; i--)
+		if (pages->widget(i)->findChildren<QWidget *>().isEmpty())
+			delete pages->widget(i);
+	pages->setCurrentIndex(0);
+	/* Memory first, as the form had it, not the page tabs. */
+	if (!fields.isEmpty())
+		fields.first().box->setFocus();
 	error = new QLabel;
 	error->setWordWrap(true);
 	layout->addWidget(error);
@@ -186,10 +208,22 @@ settings_dialog::settings_dialog(const QString &file_path, bool pc, QWidget *par
 	layout->addWidget(buttons);
 }
 
+void settings_dialog::page(const QString &title)
+{
+	for (int i = 0; i < pages->count(); i++)
+		if (pages->tabText(i) == title) {
+			form = static_cast<QFormLayout *>(pages->widget(i)->layout());
+			return;
+		}
+	auto *widget = new QWidget;
+
+	form = new QFormLayout(widget);
+	pages->addTab(widget, title);
+}
+
 void settings_dialog::add(const QString &label, const QStringList &path, const QStringList &choices,
                           bool editable, bool quoted)
 {
-	auto   *form = static_cast<QFormLayout *>(layout()->itemAt(0)->layout());
 	auto   *box = new QComboBox;
 	field   f{ path, box, spec_value(text, path), quoted };
 	QString shown = f.was;
@@ -214,7 +248,6 @@ QListWidget *settings_dialog::record_list(const QString &label, const QString &k
                                           const std::function<QString(const QString &)> &describe,
                                           const QList<QPushButton *> &adds)
 {
-	auto *form = static_cast<QFormLayout *>(layout()->itemAt(0)->layout());
 	auto *list = new QListWidget;
 	auto *row = new QHBoxLayout;
 	auto *remove = new QPushButton(QStringLiteral("&Remove"));

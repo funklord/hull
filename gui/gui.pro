@@ -70,7 +70,8 @@ SOURCES += \
 	src/pools_dialog.cpp \
 	src/settings_dialog.cpp \
 	src/screen_window.cpp \
-	src/dmabuf_view.cpp
+	src/dmabuf_view.cpp \
+	src/icons.cpp
 
 HEADERS += \
 	src/core_link.h \
@@ -82,4 +83,5 @@ HEADERS += \
 	src/pools_dialog.h \
 	src/settings_dialog.h \
 	src/screen_window.h \
-	src/dmabuf_view.h
+	src/dmabuf_view.h \
+	src/icons.h

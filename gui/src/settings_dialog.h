@@ -1,7 +1,8 @@
 /*
- * settings_dialog.h -- Settings, as VirtualBox's: a machine's hardware in
- * a form -- memory, processors, network, screen, and a PC's card, sound
- * and pointer -- written back into its hull.conf in place. Each field
+ * settings_dialog.h -- Settings, as VirtualBox's: a machine's hardware on
+ * its pages -- System, Display, Storage, Audio, Network, Shared Folders,
+ * those it has nothing on left out -- written back into its hull.conf in
+ * place. Each field
  * offers Default, which follows the spec's default and is written as the
  * key's absence; only what was changed is written, so a choice the file
  * did not make stays unmade (working-practice.md, a config file records
@@ -19,9 +20,11 @@
 #include <functional>
 
 class QComboBox;
+class QFormLayout;
 class QLabel;
 class QListWidget;
 class QPushButton;
+class QTabWidget;
 
 class settings_dialog : public QDialog {
 	Q_OBJECT
@@ -45,6 +48,10 @@ private:
 		bool        quoted;   /* a string in the file, "2G" */
 	};
 
+	/* The page `title` the rows after it go on, as VirtualBox's Settings
+	 * groups them: System, Display, Storage, Audio, Network, Shared
+	 * Folders. */
+	void page(const QString &title);
 	void add(const QString &label, const QStringList &path, const QStringList &choices,
 	         bool editable, bool quoted);
 	/* A form of records, `key`'s -- (media ...), (ports ...), (volumes
@@ -62,6 +69,8 @@ private:
 
 	QString      file;
 	QString      text;
+	QTabWidget  *pages = nullptr;
+	QFormLayout *form = nullptr;      /* the page being filled */
 	QList<field> fields;
 	struct records {
 		QString      key;

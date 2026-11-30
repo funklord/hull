@@ -18,6 +18,7 @@
 #include "settings_dialog.h"
 #include "snapshots_dialog.h"
 #include "screen_window.h"
+#include "icons.h"
 
 #include <QAction>
 #include <QApplication>
@@ -38,6 +39,7 @@
 #include <QHeaderView>
 #include <QInputDialog>
 #include <QLabel>
+#include <QMenu>
 #include <QMenuBar>
 #include <QMessageBox>
 #include <QPlainTextEdit>
@@ -213,10 +215,12 @@ main_window::~main_window()
 void main_window::build_actions()
 {
 	new_action = new QAction(QStringLiteral("New..."), this);
+	new_action->setIcon(themed_icon(QStringLiteral("document-new"), QStringLiteral("new")));
 	new_action->setShortcut(QKeySequence(QStringLiteral("Ctrl+N")));
 	new_action->setToolTip(QStringLiteral("Write a new machine's hull.conf and add it"));
 	connect(new_action, &QAction::triggered, this, [this]() { ask_new(); });
 	add_action = new QAction(QStringLiteral("Add..."), this);
+	add_action->setIcon(themed_icon(QStringLiteral("list-add"), QStringLiteral("add")));
 	add_action->setShortcut(QKeySequence(QStringLiteral("Ctrl+O")));
 	add_action->setToolTip(QStringLiteral("Add a machine's hull.conf to the list"));
 	connect(add_action, &QAction::triggered, this, &main_window::ask_add);
@@ -235,6 +239,7 @@ void main_window::build_actions()
 	edit_action->setToolTip(QStringLiteral("The machine's file in an editor, planned again after"));
 	connect(edit_action, &QAction::triggered, this, &main_window::edit_spec);
 	settings_action = new QAction(QStringLiteral("Settings..."), this);
+	settings_action->setIcon(themed_icon(QStringLiteral("configure"), QStringLiteral("settings")));
 	settings_action->setShortcut(QKeySequence(QStringLiteral("F3")));
 	settings_action->setToolTip(QStringLiteral("The machine's hardware in a form, written back "
 	                                           "into its hull.conf"));
@@ -251,9 +256,11 @@ void main_window::build_actions()
 	remove_action = new QAction(QStringLiteral("Remove..."), this);
 	connect(remove_action, &QAction::triggered, this, &main_window::remove_machine);
 	start_action = new QAction(QStringLiteral("Start"), this);
+	start_action->setIcon(themed_icon(QStringLiteral("media-playback-start"), QStringLiteral("start")));
 	start_action->setShortcut(QKeySequence(QStringLiteral("Ctrl+S")));
 	connect(start_action, &QAction::triggered, this, &main_window::start);
 	stop_action = new QAction(QStringLiteral("Stop"), this);
+	stop_action->setIcon(themed_icon(QStringLiteral("media-playback-stop"), QStringLiteral("stop")));
 	stop_action->setShortcut(QKeySequence(QStringLiteral("Ctrl+T")));
 	stop_action->setToolTip(QStringLiteral("Stop: TERM, then KILL after the machine's grace"));
 	connect(stop_action, &QAction::triggered, this, &main_window::stop);
@@ -266,16 +273,20 @@ void main_window::build_actions()
 	kill_action->setToolTip(QStringLiteral("KILL the workload at once"));
 	connect(kill_action, &QAction::triggered, this, &main_window::kill_machine);
 	pause_action = new QAction(QStringLiteral("Pause"), this);
+	pause_action->setIcon(themed_icon(QStringLiteral("media-playback-pause"), QStringLiteral("pause")));
 	pause_action->setShortcut(QKeySequence(QStringLiteral("Ctrl+P")));
 	connect(pause_action, &QAction::triggered, this, [this]() { pause_machine(true); });
 	resume_action = new QAction(QStringLiteral("Resume"), this);
+	resume_action->setIcon(themed_icon(QStringLiteral("media-playback-start"), QStringLiteral("start")));
 	resume_action->setShortcut(QKeySequence(QStringLiteral("Ctrl+R")));
 	connect(resume_action, &QAction::triggered, this, [this]() { pause_machine(false); });
 	terminal_action = new QAction(QStringLiteral("Terminal"), this);
+	terminal_action->setIcon(themed_icon(QStringLiteral("utilities-terminal"), QStringLiteral("terminal")));
 	terminal_action->setShortcut(QKeySequence(QStringLiteral("F7")));
 	terminal_action->setToolTip(QStringLiteral("A shell in the machine: hull exec -t ID /bin/sh"));
 	connect(terminal_action, &QAction::triggered, this, &main_window::open_terminal);
 	screen_action = new QAction(QStringLiteral("Screen"), this);
+	screen_action->setIcon(themed_icon(QStringLiteral("video-display"), QStringLiteral("screen")));
 	screen_action->setShortcut(QKeySequence(QStringLiteral("F8")));
 	screen_action->setToolTip(QStringLiteral("The machine's screen, where (display vnc) gives "
 	                                         "one, in a VNC client"));
@@ -343,6 +354,40 @@ void main_window::build_actions()
 	machine->addSeparator();
 	machine->addAction(quit);
 
+	/* The list's own menu and its double-click, as VirtualBox's: the
+	 * selected machine's actions on a right click; a stopped machine
+	 * started, a running one's screen shown, by a double click or Enter. */
+	QMenu *context = new QMenu(this);
+
+	context->addAction(start_action);
+	context->addAction(stop_action);
+	context->addAction(save_action);
+	context->addAction(kill_action);
+	context->addAction(pause_action);
+	context->addAction(resume_action);
+	context->addSeparator();
+	context->addAction(terminal_action);
+	context->addAction(screen_action);
+	context->addSeparator();
+	context->addAction(settings_action);
+	context->addAction(edit_action);
+	context->addAction(snapshots_action);
+	context->addAction(clone_action);
+	context->addAction(remove_action);
+	context->addSeparator();
+	context->addAction(refresh_action);
+	tree->setContextMenuPolicy(Qt::CustomContextMenu);
+	connect(tree, &QWidget::customContextMenuRequested, this, [this, context](const QPoint &at) {
+		if (tree->itemAt(at) != nullptr)
+			context->popup(tree->viewport()->mapToGlobal(at));
+	});
+	connect(tree, &QTreeWidget::itemActivated, this, [this]() {
+		if (start_action->isEnabled())
+			start_action->trigger();
+		else if (screen_action->isEnabled())
+			screen_action->trigger();
+	});
+
 	QMenu   *store = menuBar()->addMenu(QStringLiteral("&Store"));
 	QAction *images = store->addAction(QStringLiteral("Images..."));
 
@@ -378,10 +423,15 @@ void main_window::build_actions()
 
 	QToolBar *bar = addToolBar(QStringLiteral("Machine"));
 	bar->setObjectName(QStringLiteral("machine"));
-	bar->setToolButtonStyle(Qt::ToolButtonTextOnly);
+	/* As VirtualBox's manager: each action its icon with its word under
+	 * it, Settings beside New and Add. */
+	bar->setToolButtonStyle(Qt::ToolButtonTextUnderIcon);
+	bar->setIconSize(QSize(24, 24));
 	bar->setMovable(false);
 	bar->addAction(new_action);
 	bar->addAction(add_action);
+	bar->addAction(settings_action);
+	bar->addSeparator();
 	bar->addAction(start_action);
 	bar->addAction(stop_action);
 	bar->addAction(pause_action);
@@ -444,6 +494,20 @@ void main_window::rebuild()
 		QTreeWidgetItem *item = new QTreeWidgetItem(
 		    { r.id.isEmpty() ? QFileInfo(r.added.file).fileName() : r.id, state, backend });
 		item->setData(0, Qt::UserRole, i);
+		/* Its kind by its class, its state as a dot, as VirtualBox's list
+		 * marks each machine running, paused or off. On a desktop: a
+		 * terminal's cell is worth more than a picture. */
+		if (!qApp->property("hull_tui").toBool()) {
+			const QString kind = backend.endsWith(QStringLiteral("(ns)"))    ? QStringLiteral("container") :
+			                     backend.endsWith(QStringLiteral("(board)")) ? QStringLiteral("board") :
+			                                                                   QStringLiteral("computer");
+
+			item->setIcon(0, themed_icon(kind == QStringLiteral("container") ? QStringLiteral("package-x-generic") :
+			                             kind == QStringLiteral("board") ? QStringLiteral("cpu") :
+			                             QStringLiteral("computer"),
+			                             kind));
+			item->setIcon(1, state_icon(state));
+		}
 		item->setToolTip(0, r.added.file.isEmpty() ? QStringLiteral("held by the core")
 		                                          : r.added.file);
 		tree->addTopLevelItem(item);
@@ -788,11 +852,72 @@ void main_window::show_details()
 		return;
 	}
 	const row &r = rows[i];
+	/* As VirtualBox's Details: the machine in sections, what it is and
+	 * what it has, read from the plan's form -- or its file before one --
+	 * each line only where the machine says something; the plan's
+	 * verdicts after, the way hull reads it. */
 	auto line = [&text](const char *key, const QString &value) {
 		if (!value.isEmpty())
-			text += QStringLiteral("%1 %2\n").arg(QString::fromLatin1(key), -10).arg(value);
+			text += QStringLiteral("  %1 %2\n").arg(QString::fromLatin1(key), -12).arg(value);
 	};
-	line("Id", r.id);
+	auto section = [&text](const char *title) {
+		text += (text.isEmpty() ? QString() : QStringLiteral("\n")) + QString::fromLatin1(title) +
+		        QLatin1Char('\n');
+	};
+	QString spec = r.resolved;
+	if (spec.isEmpty() && !r.added.file.isEmpty()) {
+		QFile file(r.added.file);
+
+		if (file.open(QIODevice::ReadOnly))
+			spec = QString::fromUtf8(file.readAll());
+	}
+	auto value = [&spec](const QStringList &path) {
+		QString v = spec_value(spec, path);
+
+		if (v.size() >= 2 && v.startsWith(QLatin1Char('"')) && v.endsWith(QLatin1Char('"')))
+			v = v.mid(1, v.size() - 2);
+		return v;
+	};
+	/* A record's field -- a (medium ...)'s (type ...) -- read as its
+	 * machine's, spec_value reading from a machine down. */
+	auto of = [](const QString &form, const QStringList &path) {
+		const QString head = form.mid(1).section(QLatin1Char(' '), 0, 0).section(QLatin1Char('('), 0, 0);
+		QString       v = spec_value(QStringLiteral("(machine ") + form + QLatin1Char(')'),
+		                             QStringList{ head } + path);
+
+		if (v.size() >= 2 && v.startsWith(QLatin1Char('"')) && v.endsWith(QLatin1Char('"')))
+			v = v.mid(1, v.size() - 2);
+		return v;
+	};
+	/* The engine and class the plan chose, from its last line. */
+	QString engine;
+	{
+		static const QRegularExpression summary(
+		    QStringLiteral("^.*: \\S+ on (\\S+ \\(\\S+\\)): \\S.*$"));
+
+		for (const QString &l : r.explain.split(QLatin1Char('\n'))) {
+			QRegularExpressionMatch m = summary.match(l);
+
+			if (m.hasMatch() && !l.contains(QStringLiteral(": native")) &&
+			    !l.contains(QStringLiteral(": emulated")) && !l.contains(QStringLiteral(": rejected")))
+				engine = m.captured(1);
+		}
+	}
+	section("General");
+	line("Name", r.id);
+	if (r.is_held)
+		line("Engine", r.held.engine + QStringLiteral(" (") + r.held.machine_class +
+		               QLatin1Char(')'));
+	else
+		line("Engine", engine);
+	{
+		const QString source = value({ QStringLiteral("source") });
+		const QString mutability = value({ QStringLiteral("mutable") });
+
+		line("Source", source.isEmpty() || mutability.isEmpty() ? source
+		                                                        : source + QStringLiteral(", ") +
+		                                                              mutability);
+	}
 	/* Under the home, as ~/..., the way a person names it. */
 	{
 		const QString home = QDir::homePath() + QLatin1Char('/');
@@ -800,20 +925,84 @@ void main_window::show_details()
 		line("File", r.added.file.startsWith(home) ? QStringLiteral("~/") + r.added.file.mid(home.size())
 		                                           : r.added.file);
 	}
-	line("Name", r.added.name);
 	line("State", r.is_held ? r.held.state : QStringLiteral("stopped"));
 	if (r.is_held) {
-		line("Engine", r.held.engine);
-		line("Class", r.held.machine_class);
 		line("Address", r.held.address);
 		line("Arch", r.held.arch);
 		if (r.held.root)
 			line("Root", QStringLiteral("yes: root mode granted this machine (section 7)"));
 	}
-	if (!r.accepted.isEmpty())
-		line("Accepted", r.accepted.join(QLatin1Char(' ')));
-	if (!r.resolved.isEmpty())
-		text += QStringLiteral("\nAs planned:\n%1\n").arg(r.resolved);
+	section("System");
+	line("Memory", value({ QStringLiteral("memory") }));
+	line("Processors", value({ QStringLiteral("cpus") }));
+	line("Chipset", value({ QStringLiteral("tuning"), QStringLiteral("pc"), QStringLiteral("machine") }));
+	line("Firmware", value({ QStringLiteral("tuning"), QStringLiteral("pc"), QStringLiteral("firmware") }));
+	line("TPM", value({ QStringLiteral("tuning"), QStringLiteral("pc"), QStringLiteral("tpm") }));
+	{
+		/* Its words, each a string as written, shown as a shell line. */
+		static const QRegularExpression word(QStringLiteral("\"((?:[^\"\\\\]|\\\\.)*)\""));
+		QStringList words;
+		auto        it = word.globalMatch(spec_value(spec, { QStringLiteral("command") }));
+
+		while (it.hasNext())
+			words << it.next().captured(1);
+		line("Command", words.join(QLatin1Char(' ')));
+	}
+	{
+		const QString screen = value({ QStringLiteral("display") });
+		const QString vga = value({ QStringLiteral("tuning"), QStringLiteral("pc"), QStringLiteral("vga") });
+		QString       gpu = value({ QStringLiteral("tuning"), QStringLiteral("pc"), QStringLiteral("gpu") });
+
+		if (gpu.isEmpty())
+			gpu = value({ QStringLiteral("tuning"), QStringLiteral("qemu"), QStringLiteral("gpu") });
+		if (!screen.isEmpty() || !vga.isEmpty() || !gpu.isEmpty()) {
+			section("Display");
+			line("Screen", screen);
+			line("Graphics", vga);
+			line("3D", gpu);
+		}
+	}
+	{
+		const QStringList media = spec_forms(spec, { QStringLiteral("media") });
+
+		if (!media.isEmpty()) {
+			section("Storage");
+			for (const QString &m : media) {
+				const QString type = of(m, { QStringLiteral("type") });
+
+				line(type == QStringLiteral("cdrom") ? "Optical" : type == QStringLiteral("floppy") ?
+				     "Floppy" : type == QStringLiteral("usb") ? "USB stick" : "Disk",
+				     of(m, { QStringLiteral("source") }));
+			}
+		}
+	}
+	{
+		const QString     network = value({ QStringLiteral("network") });
+		const QString     nic = value({ QStringLiteral("tuning"), QStringLiteral("pc"), QStringLiteral("nic") });
+		const QStringList ports = spec_forms(spec, { QStringLiteral("ports") });
+		const QStringList segments = segments_in(spec);
+		QStringList       shown;
+
+		for (const QString &p : ports) {
+			const QString proto = of(p, { QStringLiteral("proto") });
+
+			shown << QStringLiteral("%1 -> %2%3").arg(of(p, { QStringLiteral("host") }),
+			                                          of(p, { QStringLiteral("guest") }),
+			                                          proto.isEmpty() ? QString()
+			                                                          : QLatin1Char('/') + proto);
+		}
+		if (!network.isEmpty() || !nic.isEmpty() || !shown.isEmpty() || !segments.isEmpty()) {
+			section("Network");
+			line("Network", network);
+			line("Card", nic);
+			line("Ports", shown.join(QStringLiteral(", ")));
+			line("Segments", segments.join(QStringLiteral(", ")));
+		}
+	}
+	if (!r.accepted.isEmpty()) {
+		section("Accepted");
+		line("Tokens", r.accepted.join(QLatin1Char(' ')));
+	}
 	if (!r.explain.isEmpty()) {
 		/* "FILE:LINE:COL: NAME on ENGINE (CLASS): FIELD: VERDICT" as
 		 * "LINE:COL  FIELD: VERDICT": the file and the machine are above. */
@@ -835,7 +1024,10 @@ void main_window::show_details()
 			else
 				explain += l + QLatin1Char('\n');
 		}
-		text += QStringLiteral("\nPlan:\n") + explain.trimmed() + QLatin1Char('\n');
+		/* hull's own reading, after the machine's: each field's verdict. */
+		text += QStringLiteral("\nPlan\n");
+		for (const QString &l : explain.trimmed().split(QLatin1Char('\n')))
+			text += QStringLiteral("  ") + l + QLatin1Char('\n');
 	}
 	if (r.added.file.isEmpty())
 		text += QStringLiteral("\nStarted outside this window; add its hull.conf to start it "

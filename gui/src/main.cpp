@@ -23,6 +23,7 @@
 #include <qtkit/theme.h>
 
 #include "main_window.h"
+#include "icons.h"
 
 #ifdef HULL_QTTY
 #include <qtty/qtty.h>
@@ -109,8 +110,13 @@ int main(int argc, char **argv)
 	QApplication::setWindowIcon(QIcon(QStringLiteral(":/se.vibes.hull-gui.svg")));
 	/* The desktop's dark or light, followed; HULL_THEME=dark|light
 	 * overrides. A terminal has its own colours. */
-	if (!tui)
+	if (!tui) {
 		qtkit_follow_desktop(application, "HULL_THEME");
+		icons_follow_desktop();
+	}
+	/* Whether qtty draws the window: offscreen alone does not say, as
+	 * --picture draws on it too. Read by what a cell cannot show. */
+	application.setProperty("hull_tui", tui);
 
 	QCommandLineParser parser;
 	parser.setApplicationDescription(
