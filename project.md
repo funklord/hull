@@ -1754,7 +1754,7 @@ Its capability declaration is honest about a board: no overlay unless deploy can
   - F4 handing the file to `xdg-open`;
   - Ctrl+O taking a path from the desktop's file dialog.
 
-  `$TERMINAL` and `xdg-open` are recording stand-ins, so nothing opens for real. The row is found by the list's selection colour in a picture, not by a fixed coordinate, so a font of another height moves nothing. A sabotaged double-click failed its case.
+  `$TERMINAL` and `xdg-open` are recording stand-ins, so nothing opens for real. The row is found by the list's selection colour in a picture, not by a fixed coordinate, so a font of another height moves nothing. A sabotaged double-click failed its case. **The icon theme kdeglobals names is followed**, measured the same day by a toolbar pictured under a home naming oxygen and one with none (crystalsvg): 3907 pixels differ, and none with `kdeglobals_theme()` sabotaged; the comparison is a case.
 
 ## 5. Engines
 

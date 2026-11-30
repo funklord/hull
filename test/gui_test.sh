@@ -692,6 +692,27 @@ if command -v xvfb-run > /dev/null && command -v xdotool > /dev/null &&
 		esac
 	done < "$dir/dsk.out"
 	rm -f "$dir/dsk.conf" "$dir/dsk.out"
+	# The icon theme TDE's kdeglobals names, which Qt does not read: a home
+	# naming oxygen draws a toolbar unlike one with no kdeglobals, whose
+	# icons come from crystalsvg, the first installed that draws.
+	if [ -d /usr/share/icons/oxygen ] && [ -d /opt/trinity/share/icons/crystalsvg ]; then
+		mkdir -p "$dir/ic-a/.trinity/share/config" "$dir/ic-b"
+		printf '[Icons]\nTheme=oxygen\n' > "$dir/ic-a/.trinity/share/config/kdeglobals"
+		for h in ic-a ic-b; do
+			HOME=$dir/$h XDG_CONFIG_HOME=$dir/$h/config XDG_CURRENT_DESKTOP=TDE HULL_THEME=light \
+				timeout 60 xvfb-run -a -s '-screen 0 1280x800x24' env QT_QPA_PLATFORM=xcb \
+				"$gui" --hull "$hull" --gui --picture "$dir/$h.png" > /dev/null 2>&1
+		done
+		differ=$(python3 -I -c 'import sys
+from PIL import Image, ImageChops
+a, b = (Image.open(f).convert("RGB").crop((0, 22, 470, 82)) for f in sys.argv[1:3])
+print(sum(1 for p in ImageChops.difference(a, b).getdata() if p != (0, 0, 0)))' \
+			"$dir/ic-a.png" "$dir/ic-b.png" 2>&1)
+		cases=$((cases + 1))
+		[ "$differ" -gt 500 ] 2> /dev/null ||
+			fail "the icon theme kdeglobals names is not followed (pixels differing: $differ)" ""
+		rm -rf "${dir:?}/ic-a" "${dir:?}/ic-b" "${dir:?}/ic-a.png" "${dir:?}/ic-b.png"
+	fi
 else
 	printf 'gui_test: no xvfb-run, xdotool, import or PIL, the desktop not tried\n'
 fi
