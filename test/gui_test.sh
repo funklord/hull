@@ -672,6 +672,30 @@ else
 	printf 'gui_test: no xvfb-run, qemu-system-x86_64 or PIL, the Screen tab not pictured\n'
 fi
 
+# On a desktop, the paths qtty never takes (test/gui_desktop.sh): a
+# double-click and a right-click on the row by xdotool's mouse, Terminal
+# starting $TERMINAL, Edit handing the file to xdg-open, Add by the
+# desktop's file dialog -- each line of its output a case.
+if command -v xvfb-run > /dev/null && command -v xdotool > /dev/null &&
+   command -v import > /dev/null && python3 -I -c 'import PIL' 2> /dev/null; then
+	printf '%s\n' '(machine (hostname "gui-dsk") (source "dir:./rootfs") (command "/probe" "ticks" "3000"))' \
+		> "$dir/dsk.conf"
+	timeout 300 xvfb-run -a -s '-screen 0 1280x800x24' \
+		sh "$here/gui_desktop.sh" "$hull" "$gui" "$dir" gui-dsk "$dir/dsk.conf" "$dir/dsk.out" \
+		> /dev/null 2>&1
+	cases=$((cases + 1))
+	[ -s "$dir/dsk.out" ] || fail "gui_desktop.sh said nothing" ""
+	while IFS= read -r line; do
+		case $line in
+		ok\ *) cases=$((cases + 1)) ;;
+		*) cases=$((cases + 1)); fail "desktop: ${line#FAIL }" "" ;;
+		esac
+	done < "$dir/dsk.out"
+	rm -f "$dir/dsk.conf" "$dir/dsk.out"
+else
+	printf 'gui_test: no xvfb-run, xdotool, import or PIL, the desktop not tried\n'
+fi
+
 rm -rf "${dir:?}/config" "${dir:?}/new" "${dir:?}/newm" "${dir:?}/data" "${dir:?}/screen.txt" \
 	"${dir:?}/wire.pcap" "${dir:?}/spin.img" "${dir:?}/swap.img" "${dir:?}/pc.conf" \
 	"${dir:?}/pc.out" "${dir:?}/gui-pc-screen.png" "${dir:?}/add.conf"

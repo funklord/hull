@@ -1740,6 +1740,21 @@ Its capability declaration is honest about a board: no overlay unless deploy can
   - **Settings was one long form**, a PC's eleven fields and three lists in a column taller than a 26-row terminal. It is now VirtualBox's pages: System, Display, Storage, Audio, Network, Shared Folders. A page a machine has nothing on is left out, and focus opens on Memory. By keys: Shift+Tab to the page tabs, then Left and Right. qtty's Ctrl+PageDown does not reach the tabs from a combo box, which accepts the key. That went to qtty's inbox as 20261130T1206Z, its decision.
   - **Rejected:** VirtualBox's preview thumbnail in Details. The Screen tab shows the live screen in the same window, and a second, smaller copy would cost a listener for a picture already one tab away.
 - **The whole window, tried, since 2026-11-30, at the holder's question "did you test the entire GUI?" -- it had not been.** Ten of the window's actions were never pressed by the suite, and the Usage and Output tabs were never opened: Add, Import, Clone, Remove, Pause, Resume, Terminal, Insert Ctrl-Alt-Del, Images' Pull and New Machine, and the list's own menu. Each is now a case in `test/gui_test.sh`, by keys under qtty, its effect read back from the CLI or the files: the core listing the machine paused, the clone's folder, the removed list in the saved settings, the imported disk converted to qcow2. Left untried on purpose: Refresh, Quit and About, each one Qt call with nothing of hull's behind it. **It found one fault:** a key's context menu (Menu, Shift+F10) opens at the list's centre, below its last row, and showed nothing; it opens on the selected row now. Import's Ctrl+I is Tab on a terminal, so under qtty Import is reached by F10 and the Machine menu, which its case does.
+- **And on a desktop, since 2026-11-30, at the holder's asking "test the GUI on the desktop too".** Tried by hand first on an Xvfb of its own -- the holder's `DISPLAY` and session bus left alone -- through xdotool and pictures. Each worked:
+  - a double-click and a right-click;
+  - Settings' pages, and Add Disk's file dialog;
+  - Terminal, in qterminal: a busybox shell in the machine, `inside-42`;
+  - Edit, opening kwrite through `xdg-open`, which on TDE starts tdeinit and its daemons;
+  - New, Images, Pools and About.
+
+  The paths qtty never takes are now held by `test/gui_desktop.sh`, which `gui_test.sh` runs under `xvfb-run`:
+  - a double-click starting the machine;
+  - the right-click menu pausing it;
+  - F7 running `$TERMINAL` with `hull exec -t`;
+  - F4 handing the file to `xdg-open`;
+  - Ctrl+O taking a path from the desktop's file dialog.
+
+  `$TERMINAL` and `xdg-open` are recording stand-ins, so nothing opens for real. The row is found by the list's selection colour in a picture, not by a fixed coordinate, so a font of another height moves nothing. A sabotaged double-click failed its case.
 
 ## 5. Engines
 
