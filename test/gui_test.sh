@@ -248,6 +248,17 @@ mkdir -p "$dir/settings/config"
 keys "$dir" "b'\\x18'" "b'\\r'" -- "$dir/settings.conf"
 has "$(tar tf "$dir/home/gui-export.ova" 2>&1)" '^gui-export\.ovf$' "Export Appliance wrote the .ova"
 has "$(tar tf "$dir/home/gui-export.ova" 2>&1)" '^gui-export-disk1\.vmdk$' "with the machine's disk"
+# Import, VirtualBox's Import Appliance, of that .ova: by the menu bar
+# (F10, Machine, the third item down), Ctrl+I being Tab on a terminal;
+# the path typed, its folder in ~/hull offered and taken. hull import
+# converts the disk to qcow2 there, and the machine is added.
+keys "$dir" "b'\\x1b[21~'" "b'\\x1b[B'" "b'\\x1b[B'" "b'\\x1b[B'" "b'\\r'" \
+	"b'$dir/home/gui-export.ova'" "b'\\r'" "b'\\r'" -- "$dir/settings.conf"
+has "$out" 'imported into .*/hull/gui-export' "Import brings the appliance into ~/hull"
+has "$(ls "$dir/home/hull/gui-export" 2>&1)" '^gui-export-disk1\.qcow2$' "its disk converted"
+# Gone again, so the cases after find ~/hull as they did: empty, their
+# own file the list's one row.
+rm -rf "${dir:?}/home/hull/gui-export"
 rm -f "$dir/home/gui-export.ova"
 # Snapshots (F2) on a pc machine of a qcow2: Tab to Take, Space, the
 # name offered taken with Enter, and `hull snapshot ls` then lists it.
@@ -335,6 +346,15 @@ has "$out" 'gui/two' "Images kept the other"
 keys "$dir" "b'\\x1bs'" "b'\\x1b[B'" "b'\\r'" "b'\\x1bu'" "b'127.0.0.1:1/gui/two:1'" "b'\\r'"
 has "$out" 'hull push gui/two 127\.0\.0\.1:1/gui/two:1' "Push ran hull push REF IMAGE"
 has "$out" 'exited [1-9]' "Push showed the refusal"
+# Pull (Alt+P), to an address no registry answers at: the command formed
+# and its refusal shown, as Push's.
+keys "$dir" "b'\\x1bs'" "b'\\x1b[B'" "b'\\r'" "b'\\x1bp'" "b'127.0.0.1:1/gui/three:1'" "b'\\r'"
+has "$out" 'hull pull 127\.0\.0\.1:1/gui/three:1' "Pull ran hull pull IMAGE"
+# New Machine (Alt+N) on the ref left: New opened with the ref as its
+# source, a name typed and Enter, the file written in ~/hull.
+keys "$dir" "b'\\x1bs'" "b'\\x1b[B'" "b'\\r'" "b'\\x1bn'" "b'gui-fromimg'" "b'\\r'"
+has "$(cat "$dir/home/hull/gui-fromimg/hull.conf" 2>&1)" '\(source "gui/two"\)' \
+	"New Machine on an image makes a machine of it"
 
 # Edit: $EDITOR on the window's terminal, the file planned again after.
 # The editor is a script that renames the machine.
@@ -455,6 +475,10 @@ if [ "$magic" != "4d3cb2a1" ] || [ "$frames" -lt $((24 + 3 * (16 + 60))) ]; then
 fi
 out=$(timeout 10 "$hull" segment gui-wire 2>&1)
 has "$out" 'gui-db +in .*injected=3' "inject puts three frames toward gui-db"
+# Tamper, typed into the Action box as the others: its words, a rule
+# dropping every frame, set on gui-db's way as hull segment tamper does.
+keys "$dir" "b'gui-db'" "b'\\x1bn'" "b'\\x1bt'" "b't'" "b'\\x1br'" "b'drop=1'" "b'\\x1ba'" -- d.conf
+has "$out" "gui-db on gui-wire: tamper done" "Apply sets a tamper rule"
 
 # Commit to Image: F6 on gui-da and Enter on the ref offered, its name
 # and the time; the store then holds gui-da's tree under it.
@@ -528,6 +552,10 @@ if command -v qemu-system-i386 > /dev/null 2>&1; then
 	cases=$((cases + 1))
 	[ "$(od -An -tx1 -N4 "$dir/gui-pc-screen.png" 2>/dev/null | tr -d ' ')" = 89504e47 ] ||
 		fail "F12's screenshot is not a PNG"
+	# Insert Ctrl-Alt-Del (Ctrl+Alt+End, as VirtualBox's Host+Del): the
+	# chord sent to the PC by hull key, said once qemu took it.
+	keys "$dir" "b'gui-pc'" "b'\\x1b[1;7F'" -- pc.conf
+	has "$out" 'Ctrl-Alt-Del pressed on gui-pc' "Ctrl+Alt+End presses Ctrl-Alt-Del"
 	# Stop (Ctrl+T) on a guest spinning in its boot sector, which never
 	# acts on the power button: after a moment the window says it is
 	# still stopping and offers Power Off, which Enter takes -- the
