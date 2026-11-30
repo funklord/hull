@@ -239,6 +239,13 @@ if grep -q '(ports' "$dir/settings.conf" || ! grep -q '(volume (host "./rootfs")
 	"$dir/settings.conf"; then
 	fail "Settings did not remove the port and keep the folder" "$(cat "$dir/settings.conf")"
 fi
+# The Display page, the second: Screen moved from Default down to
+# window, written as the machine's (display window).
+printf '(machine (hostname "gui-disp") (source "dir:./rootfs"))\n' > "$dir/settings.conf"
+rm -rf "${dir:?}/settings/config"
+mkdir -p "$dir/settings/config"
+keys "$dir" "b'\\x1bOR'" "b'\\x1b[Z'" "b'\\x1b[C'" "b'\\t'" "b'\\x1b[B'" "b'\\r'" -- "$dir/settings.conf"
+has "$(cat "$dir/settings.conf")" '\(display window\)' "Settings' Display page writes the screen"
 # Export Appliance (Ctrl+X): a pc machine's disk as ~/NAME.ova, the path
 # offered taken with Enter, its descriptor first.
 printf '(machine (backend pc) (hostname "gui-export") (source "media:disk")\n  (media (medium (type disk) (source "image:./a.img"))))\n' \
@@ -515,6 +522,10 @@ if [ -n "$busybox" ]; then
 else
 	printf 'gui: Terminal not tried: no busybox for the shell\n'
 fi
+# Power Off from the list's menu, the second action enabled on a
+# running chroot machine, after Stop: the core told to kill gui-db.
+keys "$dir" "b'gui-db'" "b'\\x1b[21;2~'" "b'\\x1b[B'" "b'\\x1b[B'" "b'\\r'" -- d.conf
+has "$out" 'gui-db powered off' "Power Off kills the machine"
 timeout 30 "$hull" stop gui-da > /dev/null 2>&1
 timeout 30 "$hull" stop gui-db > /dev/null 2>&1
 wait "$run_pid" 2>/dev/null
