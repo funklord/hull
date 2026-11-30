@@ -36,6 +36,22 @@ rm -rf "${dir:?}/config" "${dir:?}/rootfs" "${dir:?}/data" "${dir:?}/newm" "${di
 mkdir -p "$XDG_RUNTIME_DIR" "$XDG_CONFIG_HOME" "$dir/rootfs"
 chmod 700 "$XDG_RUNTIME_DIR"
 cp "$probe" "$dir/rootfs/probe"
+# A shell for Terminal (F7), busybox's with the libraries it links, as
+# flip_test.sh gives its ssh machine one; without busybox that case is
+# said and skipped.
+busybox=$(command -v busybox 2>/dev/null)
+shell_files=
+if [ -n "$busybox" ]; then
+	mkdir -p "$dir/rootfs/bin"
+	cp "$busybox" "$dir/rootfs/bin/busybox"
+	ln -s busybox "$dir/rootfs/bin/sh"
+	shell_files="$dir/rootfs/bin/busybox $dir/rootfs/bin/sh"
+	for lib in $(ldd "$busybox" | sed -n 's/.*=> \(\/[^ ]*\) .*/\1/p; s/^[[:space:]]*\(\/[^ ]*\) .*/\1/p'); do
+		mkdir -p "$dir/rootfs$(dirname "$lib")"
+		cp -L "$lib" "$dir/rootfs$lib"
+		shell_files="$shell_files $dir/rootfs$lib"
+	done
+fi
 printf '%s\n' '(machine (hostname "gui-a") (source "dir:./rootfs") (command "/probe" "ticks" "600"))' \
 	> "$dir/a.conf"
 printf '%s\n' '(machine (hostname "gui-b") (source "dir:./rootfs") (command "/probe" "say" "gui-hello" "ticks" "600"))' \
@@ -44,8 +60,8 @@ printf '%s\n' '(machine (hostname "gui-b") (source "dir:./rootfs") (command "/pr
 # Refused on a vm unless --accept: one machine, though plan names it on
 # the refused field's line as well as on its own.
 printf '%s\n' '(machines' \
-	'  (gui-da (source "dir:./rootfs") (segments "gui-wire") (command "/probe" "ticks" "1500"))' \
-	'  (gui-db (source "dir:./rootfs") (segments "gui-wire") (command "/probe" "ticks" "1500")))' \
+	'  (gui-da (source "dir:./rootfs") (segments "gui-wire") (command "/probe" "ticks" "4000"))' \
+	'  (gui-db (source "dir:./rootfs") (segments "gui-wire") (command "/probe" "ticks" "4000")))' \
 	> "$dir/d.conf"
 printf '%s\n' '(machine (hostname "gui-c") (backend vm) (source "dir:./rootfs") (fidelity inotify))' \
 	> "$dir/c.conf"
@@ -266,6 +282,24 @@ if ! grep -q '(command "/probe" "say" "made-by-new")' "$dir/home/hull/gui-n/hull
 	fail "New wrote no such command in ~/hull/gui-n" "$(ls -R "$dir/home" "$dir/newm" 2>&1)"
 fi
 has "$out" 'gui-n' "New's machine listed"
+# Clone, from the list's own menu (Shift+F10), the fourth action down
+# past Start, Settings and Edit: gui-n's folder copied whole beside it as
+# gui-n-clone, the name offered taken with Enter. Then Remove, the fifth,
+# Enter taking Remove Only: the clone off the list and remembered so,
+# its folder kept, as VirtualBox's Remove asks.
+keys "$dir/newm" "b'gui-n'" "b'\\x1b[21;2~'" "b'\\x1b[B'" "b'\\x1b[B'" "b'\\x1b[B'" "b'\\x1b[B'" "b'\\r'" "b'\\r'"
+has "$out" 'cloned into .*/hull/gui-n-clone' "Clone copies the machine's folder"
+keys "$dir/newm" "b'gui-n-clone'" "b'\\x1b[21;2~'" "b'\\x1b[B'" "b'\\x1b[B'" "b'\\x1b[B'" "b'\\x1b[B'" "b'\\x1b[B'" "b'\\r'" "b'\\r'"
+has "$(cat "$XDG_CONFIG_HOME/hull/hull-gui.conf" 2>&1)" '^removed=.*/gui-n-clone/hull\.conf' \
+	"Remove takes the clone off the list"
+cases=$((cases + 1))
+[ -f "$dir/home/hull/gui-n-clone/hull.conf" ] ||
+	fail "Remove Only deleted the clone's folder" "$(ls "$dir/home/hull" 2>&1)"
+# Add (Ctrl+O): on a terminal a path asked for, the file then listed.
+printf '%s\n' '(machine (hostname "gui-add") (source "dir:./rootfs") (command "/probe" "say" "added"))' \
+	> "$dir/add.conf"
+keys "$dir" "b'\\x0f'" "b'$dir/add.conf'" "b'\\r'"
+has "$out" 'gui-add +stopped' "Add lists the file given"
 # New for a pc, as VirtualBox's New: the backend moved down to pc, which
 # offers a new disk of 32 GiB and a screen here; Enter makes the disk
 # beside the file it writes.
@@ -389,7 +423,7 @@ fi
 # Two machines on a wire of hull's: the Network tab lists the wire's
 # ports, and Link Down sets the selected machine's link, as hull segment
 # does.
-(cd "$dir" && exec timeout 200 "$hull" run -f d.conf > "$dir/wire.out" 2>&1) &
+(cd "$dir" && exec timeout 500 "$hull" run -f d.conf > "$dir/wire.out" 2>&1) &
 run_pid=$!
 tries=0
 until [ "$(timeout 10 "$hull" ps 2>/dev/null | grep -c 'gui-d. .*running')" = 2 ]; do
@@ -428,6 +462,35 @@ keys "$dir" "b'gui-da'" "b'\\x1b[17~'" "b'\\r'" -- d.conf
 has "$out" 'gui-da committed as gui-da/[0-9]{8}-[0-9]{6}' "F6 commits the machine"
 out=$(timeout 10 "$hull" images 2>&1)
 has "$out" 'gui-da/[0-9]{8}-[0-9]{6}' "the store holds the commit"
+# The run actions on a running machine, by keys, as VirtualBox's Pause
+# and Resume: Ctrl+P pauses gui-da, which the core then lists paused;
+# Ctrl+R resumes it.
+keys "$dir" "b'gui-da'" "b'\\x10'" -- d.conf
+has "$out" 'gui-da paused' "Ctrl+P pauses the machine"
+has "$(timeout 10 "$hull" ps 2>&1)" 'gui-da .*paused' "the core holds it paused"
+keys "$dir" "b'gui-da'" "b'\\x12'" -- d.conf
+has "$out" 'gui-da resumed' "Ctrl+R resumes it"
+has "$(timeout 10 "$hull" ps 2>&1)" 'gui-da .*running' "the core runs it again"
+# Usage (Alt+U): its CPU time and resident memory, from the core's stats.
+keys "$dir" "b'gui-da'" "b'\\x1bu'" -- d.conf
+has "$out" 'CPU +[0-9]+\.[0-9]+ s' "the Usage tab says the CPU time"
+has "$out" 'Memory +[0-9]+ bytes resident' "and the memory"
+# Output (Alt+O): the core's log of a machine started outside the window,
+# followed.
+keys "$dir" "b'gui-da'" "b'\\x1bo'" -- d.conf
+has "$out" 'tick=[0-9]+' "the Output tab follows the machine's log"
+# The list's own menu by key, Shift+F10: the selected machine's actions,
+# Clone among them, which no other menu open here shows.
+keys "$dir" "b'gui-da'" "b'\\x1b[21;2~'" -- d.conf
+has "$out" 'Clone\.\.\.' "the list's menu holds the machine's actions"
+# Terminal (F7): a shell in the machine on the window's own terminal,
+# the window back when it exits.
+if [ -n "$busybox" ]; then
+	keys "$dir" "b'gui-da'" "b'\\x1b[18~'" "b'echo inside-\$((6*7))\\r'" "b'exit\\r'" -- d.conf
+	has "$out" 'inside-42' "F7 opens a shell in the machine"
+else
+	printf 'gui: Terminal not tried: no busybox for the shell\n'
+fi
 timeout 30 "$hull" stop gui-da > /dev/null 2>&1
 timeout 30 "$hull" stop gui-db > /dev/null 2>&1
 wait "$run_pid" 2>/dev/null
@@ -572,6 +635,12 @@ fi
 
 rm -rf "${dir:?}/config" "${dir:?}/new" "${dir:?}/newm" "${dir:?}/data" "${dir:?}/screen.txt" \
 	"${dir:?}/wire.pcap" "${dir:?}/spin.img" "${dir:?}/swap.img" "${dir:?}/pc.conf" \
-	"${dir:?}/pc.out" "${dir:?}/gui-pc-screen.png"
+	"${dir:?}/pc.out" "${dir:?}/gui-pc-screen.png" "${dir:?}/add.conf"
+# The shell's files by the names copied; their directories after, each
+# only where it is empty.
+for f in $shell_files; do
+	rm -f "$f"
+	rmdir -p --ignore-fail-on-non-empty "$(dirname "$f")" 2> /dev/null
+done
 printf 'gui_test: %d cases, %d failed\n' "$((cases))" "$failures"
 [ "$failures" = 0 ]

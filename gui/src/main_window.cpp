@@ -378,8 +378,17 @@ void main_window::build_actions()
 	context->addAction(refresh_action);
 	tree->setContextMenuPolicy(Qt::CustomContextMenu);
 	connect(tree, &QWidget::customContextMenuRequested, this, [this, context](const QPoint &at) {
-		if (tree->itemAt(at) != nullptr)
-			context->popup(tree->viewport()->mapToGlobal(at));
+		/* A click's row; a key's (Menu, Shift+F10) comes at the list's
+		 * centre, often below its last row, so the selected row's. */
+		QTreeWidgetItem *item = tree->itemAt(at);
+		QPoint           where = at;
+
+		if (item == nullptr && tree->currentItem() != nullptr) {
+			item = tree->currentItem();
+			where = tree->visualItemRect(item).center();
+		}
+		if (item != nullptr)
+			context->popup(tree->viewport()->mapToGlobal(where));
 	});
 	connect(tree, &QTreeWidget::itemActivated, this, [this]() {
 		if (start_action->isEnabled())

@@ -539,7 +539,7 @@ $(GUI_BIN): $(BUILD_DIR)/gui/Makefile $(CLIENT_LIB) $(GUI_QTTY) $(GUI_SOURCES)
 # qtty: the snapshot is qtty's.
 LINK_TEST = $(BUILD_DIR)/test/gui/core_link_test
 # What test/gui_test.sh writes, for clean; it removes the rest itself.
-GUI_TEST_FILES = $(addprefix $(BUILD_DIR)/test/gui/, a.conf b.conf c.conf d.conf e.conf edit.sh \
+GUI_TEST_FILES = $(addprefix $(BUILD_DIR)/test/gui/, a.conf b.conf c.conf d.conf e.conf add.conf edit.sh \
                    run.out wire.out wire.pcap spin.img swap.img pc.conf pc.out gui-pc-screen.png rootfs/probe run/hull/core.log run/hull/core.lock)
 LIST_TEST = $(BUILD_DIR)/test/gui/machine_list_test
 
