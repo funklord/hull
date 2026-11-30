@@ -342,9 +342,10 @@ for testing network software against real layer 2.
   the guest, so `(fidelity inotify)` is refused unless accepted as
   polling, and under virtiofs can take a second to show at all;
   `(tuning (qemu (share 9p)))` pins 9p.
-- x86_64 hosts only, so far.
+- x86_64, arm64, riscv64, s390x and ppc64le hosts, all but x86_64
+  measured under emu rather than on their hardware.
 - Needs `/dev/kvm` and `/dev/vhost-vsock` open to the user, and passt and
-  `qemu-system-x86_64` installed; virtiofsd, its package of that name, is
+  the host arch's `qemu-system-*` installed; virtiofsd, its package of that name, is
   worth installing. `hull doctor` checks each.
 
 **Caveats**
