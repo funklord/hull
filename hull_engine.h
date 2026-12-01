@@ -3,9 +3,9 @@
  *
  * Status: planning draft. Field names and the encoding of cross-ABI payloads
  * are expected to be regenerated from situ descriptions once the situ repo
- * review lands (project.md section 3.12, Handoff notes #1). The *shape* -- what
- * crosses the boundary, who owns what, how versioning works -- is the part
- * this draft pins down.
+ * review lands (project.md section 3.12; doc/journal.md, Handoff notes #1).
+ * The *shape* -- what crosses the boundary, who owns what, how versioning
+ * works -- is the part this draft pins down.
  *
  * An engine is either:
  *   (a) a shared object exporting hull_engine_register()  (in-process), or

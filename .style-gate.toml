@@ -25,3 +25,7 @@ floor = 0.42
 # writes, so they get the whitespace, final-newline and ASCII checks.
 # `.map` is in the defaults already; naming the list replaces it.
 text_suffixes = [".md", ".json", ".toml", ".cfg", ".map", ".situ", ".wire", ".vectors"]
+
+# What was true once, moved out of project.md (working-practice.md): a
+# citation of a section that moved there must resolve there.
+doc_extra = ["doc/journal.md"]
