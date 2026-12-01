@@ -668,6 +668,38 @@ print(sum(1 for p in Image.open(sys.argv[1]).convert("RGB").getdata() if p == (1
 	wait "$scr_pid" 2>/dev/null
 	rm -rf "${dir:?}/scr-config" "${dir:?}/scr-home" "${dir:?}/blank.img" "${dir:?}/scr.conf" \
 		"${dir:?}/scr.out" "${dir:?}/scr.png"
+	# A screen by VNC alone, as a Cuttlefish phone's is: the same pc
+	# under (display vnc), its D-Bus display's link taken away, drawn in
+	# the Screen tab by hull-gui's own VNC client.
+	truncate -s 1M "$dir/blank.img"
+	printf '(machine (hostname "gui-vnc") (backend pc) (source "media:disk") (display vnc) %s)\n' \
+		'(media (medium (type disk) (source "image:./blank.img")))' > "$dir/vnc.conf"
+	(cd "$dir" && exec timeout 120 "$hull" run -f vnc.conf > "$dir/vnc.out" 2>&1) &
+	vnc_pid=$!
+	tries=0
+	until timeout 10 "$hull" ps 2>/dev/null | grep -q 'gui-vnc .*running' || [ "$tries" -ge 30 ]; do
+		tries=$((tries + 1))
+		sleep 1
+	done
+	sleep 6
+	vnc_address=$(timeout 10 "$hull" ps 2>/dev/null | awk '$1 == "gui-vnc" { print $2 }')
+	rm -f "$XDG_RUNTIME_DIR/hull/display/$vnc_address"
+	mkdir -p "$dir/scr-config" "$dir/scr-home"
+	(cd "$dir" && HOME=$dir/scr-home XDG_CONFIG_HOME=$dir/scr-config timeout 60 \
+		xvfb-run -a -s '-screen 0 1280x800x24' env QT_QPA_PLATFORM=xcb \
+		"$gui" --hull "$hull" --gui --select gui-vnc --tab Screen --picture "$dir/vnc.png" \
+		> /dev/null 2>&1)
+	grey=$(python3 -I -c 'import sys
+from PIL import Image
+print(sum(1 for p in Image.open(sys.argv[1]).convert("RGB").getdata() if p == (168, 168, 168)))' \
+		"$dir/vnc.png" 2>&1)
+	cases=$((cases + 1))
+	[ "$grey" -gt 200 ] 2>/dev/null ||
+		fail "the Screen tab by VNC shows no SeaBIOS text (grey pixels: $grey)" "$(cat "$dir/vnc.out")"
+	timeout 30 "$hull" stop gui-vnc > /dev/null 2>&1
+	wait "$vnc_pid" 2>/dev/null
+	rm -rf "${dir:?}/scr-config" "${dir:?}/scr-home" "${dir:?}/blank.img" "${dir:?}/vnc.conf" \
+		"${dir:?}/vnc.out" "${dir:?}/vnc.png"
 else
 	printf 'gui_test: no xvfb-run, qemu-system-x86_64 or PIL, the Screen tab not pictured\n'
 fi
@@ -724,7 +756,51 @@ if command -v xvfb-run > /dev/null && command -v xdotool > /dev/null &&
 		fi
 		timeout 30 "$hull" stop gui-key > /dev/null 2>&1
 		wait "$key_pid" 2> /dev/null
-		rm -f "$dir/key.bin" "$dir/key.conf" "$dir/key.out" "$dir/key.res"
+		rm -f "$dir/key.conf" "$dir/key.out" "$dir/key.res"
+		# Keys by VNC: the same guest under (display vnc), its D-Bus
+		# display's link taken away, typed into hull-gui's VNC view after a
+		# click gives it the keyboard; COM1 says what the guest read.
+		printf '%s\n' '(machine (hostname "gui-vkey") (backend pc) (source "media:floppy") (display vnc)' \
+			'  (stop_grace "1s") (media (medium (type floppy) (source "image:./key.bin"))))' \
+			> "$dir/vkey.conf"
+		(cd "$dir" && exec timeout 300 "$hull" run -f vkey.conf > "$dir/vkey.out" 2>&1) &
+		vkey_pid=$!
+		tries=0
+		until grep -q ready-to-type "$dir/vkey.out" 2> /dev/null || [ "$tries" -ge 60 ]; do
+			tries=$((tries + 1))
+			sleep 1
+		done
+		vkey_address=$(timeout 10 "$hull" ps 2>/dev/null | awk '$1 == "gui-vkey" { print $2 }')
+		rm -f "$XDG_RUNTIME_DIR/hull/display/$vkey_address"
+		cat > "$dir/vkey.sh" <<'VKEY'
+#!/bin/sh
+# inside xvfb-run: the Screen tab by VNC, a click in it, "hi" and Enter.
+gui=$1 hull=$2 dir=$3
+export HOME="$dir/vkey-home" XDG_CONFIG_HOME="$dir/vkey-config" QT_QPA_PLATFORM=xcb
+mkdir -p "$HOME" "$XDG_CONFIG_HOME"
+timeout 90 "$gui" --hull "$hull" --gui --select gui-vkey --tab Screen > "$dir/vkey-gui.log" 2>&1 &
+pid=$!
+sleep 6
+w=$(xdotool search --sync --limit 1 --name '^hull$')
+xdotool windowmove "$w" 0 0 windowsize "$w" 900 560
+sleep 3
+xdotool mousemove 560 330 click 1
+sleep 1
+xdotool type --delay 120 'hi'
+xdotool key Return
+sleep 4
+kill "$pid"
+VKEY
+		timeout 150 xvfb-run -a -s '-screen 0 1280x800x24' sh "$dir/vkey.sh" "$gui" "$hull" "$dir" \
+			> /dev/null 2>&1
+		cases=$((cases + 1))
+		grep -q 'typed=hi' "$dir/vkey.out" 2> /dev/null ||
+			fail "keys typed in the Screen tab by VNC reach the guest" \
+				"$(grep typed= "$dir/vkey.out" | cat -v; cat "$dir/vkey-gui.log" 2>/dev/null)"
+		timeout 30 "$hull" stop gui-vkey > /dev/null 2>&1
+		wait "$vkey_pid" 2> /dev/null
+		rm -rf "${dir:?}/key.bin" "${dir:?}/vkey.conf" "${dir:?}/vkey.out" "${dir:?}/vkey.sh" \
+			"${dir:?}/vkey-gui.log" "${dir:?}/vkey-home" "${dir:?}/vkey-config"
 	else
 		printf 'gui_test: no nasm or qemu-system-i386, the Screen tab not tried on a desktop\n'
 	fi

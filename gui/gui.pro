@@ -72,7 +72,8 @@ SOURCES += \
 	src/screen_window.cpp \
 	src/dmabuf_view.cpp \
 	src/icons.cpp \
-	src/phone_view.cpp
+	src/phone_view.cpp \
+	src/vnc_view.cpp
 
 HEADERS += \
 	src/core_link.h \
@@ -86,4 +87,5 @@ HEADERS += \
 	src/screen_window.h \
 	src/dmabuf_view.h \
 	src/icons.h \
-	src/phone_view.h
+	src/phone_view.h \
+	src/vnc_view.h

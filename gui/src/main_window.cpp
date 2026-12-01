@@ -19,6 +19,7 @@
 #include "snapshots_dialog.h"
 #include "screen_window.h"
 #include "phone_view.h"
+#include "vnc_view.h"
 #include "icons.h"
 
 #include <QAction>
@@ -768,6 +769,8 @@ bool main_window::show_tab(const QString &name)
 
 /* The Screen tab follows the selection while it is the tab shown; any
  * other time it holds no screen, its listener dropped with it. */
+static bool answers(const QString &address, quint16 port);
+
 void main_window::update_screen_tab()
 {
 	const int     i = current();
@@ -803,6 +806,25 @@ void main_window::update_screen_tab()
 		embedded = view;
 		embedded_id = id;
 		screen_note->setText(QStringLiteral("%1 -- a click is a tap, a drag a swipe").arg(id));
+		static_cast<QVBoxLayout *>(screen_tab->layout())->addWidget(view, 1);
+		view->show();
+		return;
+	}
+	/* A screen by VNC alone -- (display vnc) on an engine with no local
+	 * display, a Cuttlefish phone's -- drawn here as a client of it. */
+	if ((runtime.isEmpty() || !QFileInfo::exists(local)) && answers(rows[i].held.address, 5900)) {
+		auto   *view = new vnc_view(rows[i].held.address, 5900, screen_tab);
+		QString why;
+
+		if (!view->open(&why)) {
+			delete view;
+			screen_note->setText(QStringLiteral("%1's screen cannot be shown: %2").arg(id, why));
+			return;
+		}
+		embedded = view;
+		embedded_id = id;
+		screen_note->setText(QStringLiteral("%1 -- by VNC at %2:5900; a click gives it the keyboard")
+		                         .arg(id, rows[i].held.address));
 		static_cast<QVBoxLayout *>(screen_tab->layout())->addWidget(view, 1);
 		view->show();
 		return;
@@ -2177,6 +2199,22 @@ void main_window::open_screen()
 	if (on_terminal()) {
 		say(QStringLiteral("%1's screen is at %2, for a VNC client").arg(id, at));
 		return;
+	}
+	/* A window of hull-gui's own on it, as for a D-Bus display; another
+	 * VNC client where that cannot connect. */
+	{
+		auto   *window = new vnc_view(address, 5900);
+		QString why;
+
+		if (window->open(&why)) {
+			window->setAttribute(Qt::WA_DeleteOnClose);
+			window->setWindowTitle(QStringLiteral("%1 -- hull").arg(id));
+			window->resize(800, 600);
+			window->show();
+			say(QStringLiteral("%1's screen, here, by VNC").arg(id));
+			return;
+		}
+		delete window;
 	}
 	const QList<QStringList> clients = {
 		{ QStringLiteral("vncviewer"), address + QStringLiteral("::5900") },
