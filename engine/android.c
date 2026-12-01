@@ -55,6 +55,7 @@ struct hull_machine {
 	char           *workdir;
 	unsigned long   memory_mib;
 	unsigned long   cpus;
+	const char     *gpu;             /* the emulator's -gpu: auto, host, swiftshader_indirect */
 	char           *display;         /* (display window): the run's X display */
 	char           *xauthority;
 	int             console_port;    /* the emulator's console; its adb is the next */
@@ -195,6 +196,31 @@ static const char *read_plan(hull_machine *m, const hull_sexpr_doc *doc,
 	if (why != NULL)
 		return why;
 	m->workdir = hull_access_value(doc, machine, "workdir");
+	/* (tuning (mobile (gpu ...))): the plan writes auto in where it is
+	 * left out. The emulator's host GPU renders through an X display --
+	 * with none it fails, "Could not start renderer", measured 2026-12-01
+	 * -- so auto is the host's GPU for a phone with (display window) on a
+	 * host with a render node open to the user, else software; and host
+	 * without a display is refused below. */
+	int gpu_host = 0;
+
+	m->gpu = "auto";
+	{
+		hull_sexpr_form tuning;
+		hull_sexpr_form section;
+
+		if (hull_access_find(doc, machine, "tuning", &tuning) &&
+		    hull_access_find(doc, &tuning, "mobile", &section)) {
+			char *gpu = hull_access_value(doc, &section, "gpu");
+
+			if (gpu != NULL && strcmp(gpu, "host") == 0)
+				m->gpu = "host";
+			else if (gpu != NULL && strcmp(gpu, "software") == 0)
+				m->gpu = "swiftshader_indirect";
+			free(gpu);
+		}
+	}
+	gpu_host = strcmp(m->gpu, "host") == 0;
 	{
 		char           *display = hull_access_value(doc, machine, "display");
 		hull_sexpr_form top;
@@ -211,6 +237,12 @@ static const char *read_plan(hull_machine *m, const hull_sexpr_doc *doc,
 		}
 		free(display);
 	}
+	if (strcmp(m->gpu, "auto") == 0)
+		m->gpu = m->display != NULL && access("/dev/dri/renderD128", R_OK | W_OK) == 0 ?
+		         "host" : "swiftshader_indirect";
+	else if (gpu_host && m->display == NULL)
+		return "(gpu host) renders through an X display, and this phone has none: "
+		       "(display window) gives one, or (gpu software) renders on the CPU";
 	{
 		char *memory = hull_access_value(doc, machine, "memory");
 
@@ -318,14 +350,14 @@ static const char *make_dir(hull_machine *m)
 	         "abi.type=%s\nhw.cpu.arch=%s\nimage.sysdir.1=%s\ntag.id=%s\n"
 	         "hw.lcd.width=1080\nhw.lcd.height=2400\nhw.lcd.density=420\n"
 	         "hw.ramSize=%lu\nhw.cpu.ncore=%lu\nhw.keyboard=yes\nhw.mainKeys=no\n"
-	         "hw.gpu.enabled=yes\nhw.gpu.mode=swiftshader_indirect\n"
+	         "hw.gpu.enabled=yes\nhw.gpu.mode=%s\n"
 	         "disk.dataPartition.size=4G\nPlayStore.enabled=false\n"
 	         "hw.accelerometer=yes\nhw.gyroscope=yes\nhw.sensors.orientation=yes\n"
 	         "hw.sensors.proximity=yes\nhw.sensors.light=yes\nhw.sensors.magnetic_field=yes\n"
 	         "hw.gps=yes\nhw.battery=yes\nhw.camera.back=emulated\nhw.camera.front=emulated\n"
 	         "fastboot.forceColdBoot=yes\n",
 	         m->abi, m->abi, m->image, m->tag,
-	         m->memory_mib != 0u ? m->memory_mib : 2048u, m->cpus != 0u ? m->cpus : 2u);
+	         m->memory_mib != 0u ? m->memory_mib : 2048u, m->cpus != 0u ? m->cpus : 2u, m->gpu);
 	snprintf(path, sizeof path, "%s/avd/hull.avd/config.ini", m->dir);
 	if (write_file(path, text) != 0)
 		return "the machine's device cannot be written";
@@ -793,7 +825,7 @@ static hull_status android_start(hull_core *core, hull_machine *m, hull_error *e
 		argv[n++] = "-no-boot-anim";
 		argv[n++] = "-no-audio";
 		argv[n++] = "-gpu";
-		argv[n++] = "swiftshader_indirect";
+		argv[n++] = m->gpu;
 		if (m->display == NULL)
 			argv[n++] = "-no-window";
 		argv[n] = NULL;
@@ -1169,6 +1201,13 @@ static const hull_cap_entry entries[] = {
 	  NULL },
 	{ "memory",             HULL_SUP_NATIVE,   "the device's RAM, hw.ramSize, at least 1G", NULL },
 	{ "cpus",               HULL_SUP_NATIVE,   "the device's cores, hw.cpu.ncore", NULL },
+	{ "mobile.gpu.auto",    HULL_SUP_NATIVE,
+	  "the host's GPU for a phone with (display window) where a render node is open to the "
+	  "user, else software", NULL },
+	{ "mobile.gpu.host",    HULL_SUP_NATIVE,
+	  "the host's GPU, by the emulator's OpenGL ES and Vulkan translators, through the "
+	  "window's X display: refused without (display window)", NULL },
+	{ "mobile.gpu.software", HULL_SUP_NATIVE, "SwiftShader, on the host's CPU", NULL },
 	{ "network.nat",        HULL_SUP_NATIVE,
 	  "the emulator's own user network: the phone reaches out, the host is 10.0.2.2", NULL },
 	{ "display.window",     HULL_SUP_NATIVE,

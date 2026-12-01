@@ -45,6 +45,7 @@ static const fallback emu_defaults[]        = { { "cores_scale", "(cores_scale 1
 static const fallback ns_defaults[]         = { { "binfmt", "(binfmt false)" } };
 static const fallback qemu_defaults[]       = { { "accel", "(accel auto)" } };
 static const fallback virtualbox_defaults[] = { { "gui", "(gui false)" } };
+static const fallback mobile_defaults[]     = { { "gpu", "(gpu auto)" } };
 
 typedef struct section {
 	const char     *name;
@@ -60,6 +61,7 @@ static const section sections[] = {
 	SECTION("ns", ns_defaults),
 	SECTION("qemu", qemu_defaults),
 	SECTION("virtualbox", virtualbox_defaults),
+	SECTION("mobile", mobile_defaults),
 };
 
 #define COUNT(list) ((unsigned)(sizeof list / sizeof list[0]))

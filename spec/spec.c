@@ -434,6 +434,8 @@ static const char *const expose_values[]     = { "env", NULL };
 static const char *const profile_values[]    = { "micro", "full", NULL };
 static const char *const cpu_values[]        = { "host", "migratable", NULL };
 static const char *const accel_values[]      = { "auto", "kvm", "tcg", NULL };
+/* A phone's GPU (section 5.4): the host's where there is one, or software. */
+static const char *const phone_gpu_values[]  = { "auto", "host", "software", NULL };
 static const char *const transport_values[]  = { "auto", "vsock", "serial", "uart", NULL };
 static const char *const gpu_values[]        = { "2d", "virgl", "venus", NULL };
 static const char *const sound_values[]      = { "none", "virtio", NULL };
@@ -637,6 +639,11 @@ static const key box86_keys[] = {
 };
 static const schema box86 = TABLE(box86_keys);
 
+static const key mobile_keys[] = {
+	{ .name = "gpu", .type = CHOICE, .choices = phone_gpu_values },
+};
+static const schema mobile = TABLE(mobile_keys);
+
 static const key virtualbox_keys[] = {
 	{ .name = "gui", .type = BOOLEAN },
 };
@@ -650,6 +657,7 @@ static const key tuning_keys[] = {
 	{ .name = "qemu",       .type = RECORD, .record = &qemu },
 	{ .name = "virtualbox", .type = RECORD, .record = &virtualbox },
 	{ .name = "pc",         .type = RECORD, .record = &pc },
+	{ .name = "mobile",     .type = RECORD, .record = &mobile },
 	{ .name = "docker",     .type = RESERVED },
 	{ .name = "vmware",     .type = RESERVED },
 	{ .name = "hyperv",     .type = RESERVED },

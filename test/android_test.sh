@@ -83,6 +83,18 @@ out=$(timeout 60 "$hull" plan --explain -f plan.conf 2>&1)
 says "the plan is the emulator's" "$out" 'machine on android-emulator (mobile): ok'
 says "the source is the SDK's image" "$out" 'source.android.overlay: native'
 
+# The GPU: auto written in where left out; host and software each the
+# emulator's own; a word of no such choice refused at the spec.
+says "the plan writes the GPU's default in" "$(timeout 60 "$hull" plan --resolved -f plan.conf 2>&1)" '(mobile (gpu auto))'
+printf '(machine (backend mobile) (source "%s") (tuning (mobile (gpu host))) (command "true"))\n' "$source" \
+	> "$root/gpu.conf"
+says "gpu host is native" "$(timeout 60 "$hull" plan --explain -f gpu.conf 2>&1)" 'mobile.gpu.host: native'
+says "gpu host with no window is refused at start, saying why" \
+	"$(timeout 60 "$hull" run -f gpu.conf 2>&1)" '(gpu host) renders through an X display'
+printf '(machine (backend mobile) (source "%s") (tuning (mobile (gpu quantum))) (command "true"))\n' "$source" \
+	> "$root/badgpu.conf"
+says "a GPU of no such kind is refused" "$(timeout 60 "$hull" plan -f badgpu.conf 2>&1)" 'gpu'
+
 # A run: Android boots, the command's output is the run's, its exit status
 # the run's end; env and workdir reach the shell.
 printf '%s\n' "(machine (backend mobile) (source \"$source\") (memory \"3G\")" \
@@ -135,6 +147,9 @@ says "the console's battery level is Android's" "$out" 'level: 42'
 timeout 30 "$hull" exec "$id" -- emu sensor set acceleration 0:9.81:0 > /dev/null 2>&1
 out=$(timeout 30 "$hull" exec "$id" -- emu sensor get acceleration 2>&1)
 says "a sensor set by the console reads back" "$out" 'acceleration = 0:9.81:0'
+# The GPU, auto, headless: software, the host's needing an X display.
+out=$(timeout 30 "$hull" exec "$id" -- sh -c 'dumpsys SurfaceFlinger | grep -m1 "^GLES"' 2>&1)
+says "gpu auto headless renders in software" "$out" 'SwiftShader'
 timeout 60 "$hull" stop "$id" > /dev/null 2>&1
 wait "$keep" 2> /dev/null
 cases=$((cases + 1))

@@ -592,6 +592,10 @@ exit status the run's end.
   `~/.android` is touched, and runs an adb server of its own, so it
   never meets yours.
 - Booted fresh each run, its data gone with it.
+- The host's GPU in a window: `(tuning (mobile (gpu host)))` renders
+  on it through the emulator's translators, which need an X display, so
+  with `(display window)`; `software` renders on the CPU, headless; the
+  default `auto` takes the GPU wherever there is a window to render in.
 - `env` and `workdir` reach the shell the command runs in; with no
   command the phone runs until `hull stop`.
 
