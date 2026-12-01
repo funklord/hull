@@ -1766,7 +1766,7 @@ Its capability declaration is honest about a board: no overlay unless deploy can
   - **Relative:** a pc of `(pointer ps2)` booting `test/mouse_boot.asm`. That boot sector enables the PS/2 mouse by the BIOS's int 15h C2xx services and prints each packet on COM1 as `m=SSXXYY`.
   - **Absolute:** a vm's virtio tablet, its `/dev/input` event node read by `hull exec` with busybox's `od`.
 
-  Both work. A captured move of +60, +30 arrives as one packet, `m=283ce2`: X 60, Y −30 with its sign bit, since PS/2 counts up. A click arrives as a press and a release, and after Right Ctrl the pointer is not the guest's. Two tablet positions arrive as ABS_X/ABS_Y in proportion to where they sit in the screen widget, about 10% and 85% across, and a tablet's click is the guest's from the first.
+  Both work. A captured move of +60, +30 arrives as one packet, `m=283ce2`: X 60, Y −30 with its sign bit, since PS/2 counts up. A click arrives as a press and a release, and after Right Ctrl the pointer is not the guest's. Two tablet positions arrive as ABS_X/ABS_Y in proportion to where they sit in the screen widget, about 10% and 85% across, and a tablet's click is the guest's from the first. The wheel reaches the guest by the tablet, REL_WHEEL +1 for a notch up and −1 for one down; a 3-byte PS/2 packet carries no wheel.
 
   **One fault, fixed:** the click that captures a relative mouse was withheld from the guest, but its release was not, so the guest saw a bare release packet. `test/gui_mouse.sh` holds the six cases. With the release swallow sabotaged, the first fails.
 

@@ -102,6 +102,14 @@ if [ -n "$vm" ]; then
 			sleep 1
 			xdotool click 1
 			sleep 1
+			# The wheel: two notches up, one down -- REL_WHEEL (type 2,
+			# code 8) +1 twice and -1, the value's high word 65535.
+			xdotool click 4
+			sleep 0.3
+			xdotool click 4
+			sleep 0.3
+			xdotool click 5
+			sleep 1
 			events=$(timeout 20 "$hull" exec "$vm" /bin/busybox od -An -tu2 -w24 /tmp/events 2>/dev/null)
 			xs=$(printf '%s\n' "$events" | awk '$9 == 3 && $10 == 0 { print $11 }' | tr '\n' ' ')
 			ys=$(printf '%s\n' "$events" | awk '$9 == 3 && $10 == 1 { print $11 }' | tr '\n' ' ')
@@ -119,6 +127,13 @@ if [ -n "$vm" ]; then
 				say "ok a tablet's click is the guest's"
 			else
 				say "FAIL a tablet's click is the guest's"
+			fi
+			up=$(printf '%s\n' "$events" | awk '$9 == 2 && $10 == 8 && $11 == 1 && $12 == 0' | wc -l)
+			down=$(printf '%s\n' "$events" | awk '$9 == 2 && $10 == 8 && $11 == 65535 && $12 == 65535' | wc -l)
+			if [ "$up" = 2 ] && [ "$down" = 1 ]; then
+				say "ok the wheel reaches the guest, each notch its way"
+			else
+				say "FAIL the wheel reaches the guest, each notch its way: up $up, down $down"
 			fi
 		else
 			say "FAIL the window on the vm: none named hull appeared"
