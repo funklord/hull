@@ -9985,6 +9985,7 @@ int main(int argc, char **argv)
 	    hull_registry_add(&registry, hull_engine_86box(NULL), &reason) != HULL_REGISTRY_OK ||
 	    hull_registry_add(&registry, hull_engine_virtualbox_pc(NULL), &reason) != HULL_REGISTRY_OK ||
 	    hull_registry_add(&registry, hull_engine_android_emulator(NULL), &reason) != HULL_REGISTRY_OK ||
+	    hull_registry_add(&registry, hull_engine_cuttlefish(NULL), &reason) != HULL_REGISTRY_OK ||
 	    hull_registry_set_default(&registry, "ns", "chroot") != HULL_REGISTRY_OK ||
 	    hull_registry_set_default(&registry, "pc", "qemu-pc") != HULL_REGISTRY_OK) {
 		fprintf(stderr, "hull: a built-in engine is refused: %s\n", reason);

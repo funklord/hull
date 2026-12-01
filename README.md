@@ -205,7 +205,7 @@ reason, and where one exists, the `--accept` token that takes it anyway).
 | `virtualbox` | vm | hardware virtualization, inside a qemu vm | its own | VirtualBox's `vboxdrv`, `/dev/kvm`, `hull virtualbox fetch` | written |
 | `virtualbox-pc` | pc | a whole PC under VirtualBox, inside a qemu vm | the guest's own | as `virtualbox`; `(backend virtualbox)` with a PC's media | written |
 | `android-emulator` | mobile | an Android phone, Google's emulator | Android's | your Android SDK's emulator and a system image, `/dev/kvm` | written |
-| cuttlefish | mobile | an Android phone, AOSP's virtual device | Android's | AOSP's images and host tools | designed |
+| `cuttlefish` | mobile | an Android phone, AOSP's virtual device, its keys in a TPM | Android's | a Cuttlefish host package and its images, `/dev/kvm`, passt | written |
 | vmware | vm | hardware virtualization | its own | the hypervisor | designed |
 | hyperv | vm | hardware virtualization | its own | Windows | reserved |
 | `board` | hw | anything hull reaches by ssh | its own | a pool of boards in `pools.conf`, each its sshd, `unshare` and `tar` | written |
@@ -623,8 +623,49 @@ exit status the run's end.
   naming the `sdkmanager` line that installs it.
 - x86_64 images only on an x86_64 host; they run an app's ARM code
   themselves. No emulator image passes Play Integrity's device check,
-  and its KeyMint is software: Cuttlefish, designed next, keeps its keys
-  in a simulated TPM.
+  and its KeyMint is software: Cuttlefish, below, keeps its keys in a
+  simulated TPM.
+
+## cuttlefish — an Android phone with a security chip
+
+Cuttlefish is AOSP's own virtual phone. hull runs it for what the
+emulator lacks: KeyMint, Gatekeeper and the OEM lock on the TPM 2.0 its
+`secure_env` simulates, so an app's keys live in a TEE and are used
+there, as on a phone.
+
+```scheme
+(machine
+  (backend mobile)
+  (source "cuttlefish:./cuttlefish")   ; host package and images, unpacked together
+  (memory "4G")
+  (command "am" "instrument" "-w" "com.example.app.test/androidx.test.runner.AndroidJUnitRunner"))
+```
+
+**When you want it:** an app's tests that touch the keystore, a PIN or a
+lock screen, and should meet a TEE rather than software.
+
+**Pros**
+- No root, where Cuttlefish's own packages install bridges and a group
+  as root: hull gives it a namespace of its own with the taps it asks
+  for, and passt behind its cellular data.
+- Its keys: generated, used and checked in the TPM; a PIN enrolled and
+  verified by Gatekeeper there.
+- The same `hull run`, `hull exec`, ports and volumes as the emulator.
+
+**Cons**
+- No screen in hull yet: its display is WebRTC's.
+- Each run assembles a 17 GB disk in `~/.cache/hull`, and a boot is a
+  few minutes; on a CPU older than x86-64-v3 (before about 2013) qemu
+  emulates one, and a boot is a quarter of an hour.
+
+**Caveats**
+- hull fetches nothing: download a `*_cf_x86_64*_phone` build's image zip
+  and `cvd-host_package.tar.gz` from ci.android.com and unpack both into
+  one directory. `launch_cvd` says that using the device is agreeing to
+  Google's Terms of Service; hull passes that on into the run's log.
+- No key is attested on the build measured (16968706): Android takes
+  attestation keys only from Google's provisioning server, and that
+  build's TEE refuses to sign the request for them.
 
 ## board — a machine that is a computer of yours
 
@@ -754,10 +795,6 @@ Specs and commands stay as they were: `(pool "bench")`, `hull reserve`,
   what is there, through a block image built from the tree.
 - **hyperv**: the Windows-host slot, reserved so that Windows support
   arrives as an engine.
-- **cuttlefish**, mobile: AOSP's virtual device, for the phone's
-  security stack -- KeyMint and Gatekeeper on a simulated TPM 2.0 --
-  and gfxstream, GNSS, Wi-Fi and NFC; waiting on networking it can do
-  without root.
 ## Choosing one
 
 | You need | Use |

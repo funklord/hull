@@ -1,0 +1,212 @@
+#!/bin/sh
+# cuttlefish_test.sh -- the mobile class's Cuttlefish engine (project.md
+# section 5.4): AOSP's virtual device, rootless, its KeyMint, Gatekeeper
+# and OEM lock on the TPM secure_env simulates. Not part of `make check`:
+# `make check-cuttlefish` runs it, and says so and passes where there is no
+# Cuttlefish directory -- CUTTLEFISH_DIR, else the newest
+# ~/.cache/hull/cuttlefish-*/cf holding bin/launch_cvd. Its argument is
+# build/hull. It writes only under $BUILD_DIR/test/cuttlefish, removed at
+# its start and left on failure, and the phone's working tree -- 17 GB
+# assembled by launch_cvd -- under its cache/. One phone is booted, held,
+# reached by `hull exec` and stopped: under TCG, on a CPU without
+# x86-64-v3, that boot takes a quarter of an hour.
+
+set -u
+
+hull=$(cd "$(dirname "$1")" && pwd)/$(basename "$1")
+dir=${BUILD_DIR:?}/test/cuttlefish
+case $dir in
+*/test/cuttlefish) ;;
+*) printf 'cuttlefish: refusing to clear %s\n' "$dir"; exit 1 ;;
+esac
+rm -rf "$dir"
+mkdir -p "$dir/run" "$dir/cache"
+chmod 700 "$dir/run"
+root=$(cd "$dir" && pwd)
+XDG_RUNTIME_DIR=$root/run
+XDG_CACHE_HOME=$root/cache
+HULL_CORE_IDLE=1
+export XDG_RUNTIME_DIR XDG_CACHE_HOME HULL_CORE_IDLE
+unset DISPLAY
+
+cases=0
+failures=0
+fail() {
+	failures=$((failures + 1))
+	printf 'FAIL: %s\n' "$1"
+	printf '%s\n' "$2" | sed 's/^/    /'
+}
+# says NAME OUT WORD: OUT holds WORD.
+says() {
+	cases=$((cases + 1))
+	printf '%s\n' "$2" | grep -qF -- "$3" || fail "$1" "$2"
+}
+status() {
+	cases=$((cases + 1))
+	[ "$2" = "$3" ] || fail "$1: exited $2, wanted $3" "$4"
+}
+
+cvd=${CUTTLEFISH_DIR:-}
+if [ -z "$cvd" ]; then
+	for try in "$HOME"/.cache/hull/cuttlefish-*/cf; do
+		[ -x "$try/bin/launch_cvd" ] && cvd=$try
+	done
+fi
+if [ -z "$cvd" ] || [ ! -x "$cvd/bin/launch_cvd" ] || [ ! -w /dev/kvm ] || ! command -v passt > /dev/null; then
+	printf 'cuttlefish: no Cuttlefish directory (CUTTLEFISH_DIR), no /dev/kvm or no passt: not tried\n'
+	exit 0
+fi
+source="cuttlefish:$cvd"
+
+# What a run can leave: its directory in the cache, its instance's file,
+# its short TMPDIR in /tmp -- named for the test's own core, whose pid its
+# log gives -- and processes of its working tree, whose HOME is the test's.
+leftovers() {
+	n=$(find "$root/cache/hull" "$root/run/hull" -maxdepth 1 -name 'cvd-*' 2>/dev/null | wc -l)
+	for core in $(sed -n 's/^hull core \([0-9]*\): started$/\1/p' "$root/run/hull/core.log" 2>/dev/null); do
+		n=$((n + $(find /tmp -maxdepth 1 -name "hull-cvd-$core-*" 2>/dev/null | wc -l)))
+	done
+	for p in $(pgrep -u "$(id -u)" 2>/dev/null); do
+		[ "$p" = "$$" ] && continue
+		{ tr '\0' '\n' < "/proc/$p/environ"; } 2>/dev/null | grep -q "^HOME=$root/" && n=$((n + 1))
+	done
+	printf '%s\n' "$n"
+}
+
+cd "$root" || exit 1
+
+# The plan: the class chooses the engine that takes the source.
+printf '(machine (backend mobile) (source "%s") (command "true"))\n' "$source" > "$root/plan.conf"
+out=$(timeout 60 "$hull" plan --explain -f plan.conf 2>&1)
+says "a cuttlefish: source plans on the cuttlefish engine" "$out" 'machine on cuttlefish (mobile): ok'
+says "the source is the directory's" "$out" 'source.cuttlefish.overlay: native'
+printf '(machine (backend mobile) (source "%s") (tuning (mobile (gpu host))) (command "true"))\n' "$source" \
+	> "$root/gpu.conf"
+says "gpu host is refused, saying why" "$(timeout 60 "$hull" plan --explain -f gpu.conf 2>&1)" \
+	'mobile.gpu.host: rejected'
+mkdir -p "$root/empty"
+printf '(machine (backend mobile) (source "cuttlefish:./empty") (command "true"))\n' > "$root/empty.conf"
+says "a directory with no host package is refused at start, saying why" \
+	"$(timeout 60 "$hull" run -f empty.conf 2>&1)" 'unpack cvd-host_package.tar.gz'
+printf '(machine (backend mobile) (source "android:36/google_apis/x86_64") (command "true"))\n' \
+	> "$root/android.conf"
+says "an android: source stays the emulator's" "$(timeout 60 "$hull" plan --explain -f android.conf 2>&1)" \
+	'machine on android-emulator (mobile)'
+
+# A phone held running: booted, then reached by hull exec.
+printf '(machine (backend mobile) (source "%s") (memory "4G"))\n' "$source" > "$root/keep.conf"
+timeout 4000 "$hull" run -f keep.conf > "$root/keep.out" 2>&1 &
+keep=$!
+tries=0
+until timeout 10 "$hull" ps 2>/dev/null | grep -q 'cuttlefish' || [ "$tries" -ge 60 ]; do
+	tries=$((tries + 1))
+	sleep 1
+done
+out=$(timeout 10 "$hull" ps 2>&1)
+says "a phone with no command is held running" "$out" 'cuttlefish'
+id=$(printf '%s\n' "$out" | awk '/cuttlefish/ { print $1; exit }')
+# Boot, as long as the engine's own limit: an hour under TCG.
+tries=0
+until timeout 30 "$hull" exec "$id" -- getprop sys.boot_completed 2>/dev/null | grep -q 1 ||
+      [ "$tries" -ge 360 ] || ! kill -0 "$keep" 2> /dev/null; do
+	tries=$((tries + 1))
+	sleep 10
+done
+out=$(timeout 30 "$hull" exec "$id" -- getprop ro.product.model 2>&1)
+says "hull exec runs a command in the phone" "$out" 'Cuttlefish'
+timeout 30 "$hull" exec "$id" -- sh -c 'exit 3' > /dev/null 2>&1
+status "hull exec ends with the phone's command's status" "$?" 3 ""
+out=$(printf 'piped in\n' | timeout 30 "$hull" exec "$id" -- cat 2>&1)
+says "hull exec gives the command its stdin" "$out" 'piped in'
+says "launch_cvd's notice is in the run's log" "$(cat "$root/run/hull/core.log")" 'agree to Google Terms of Service'
+
+# The security chip: secure_env serves KeyMint, Gatekeeper and the OEM
+# lock from its TPM, and Android takes the remote HALs that reach it.
+impls=
+for p in $(pgrep -x secure_env); do
+	{ tr '\0' '\n' < "/proc/$p/environ"; } 2>/dev/null | grep -q "^HOME=$root/" &&
+		impls=$(tr '\0' ' ' < "/proc/$p/cmdline")
+done
+says "secure_env's KeyMint is the TPM's" "$impls" '-keymint_impl=tpm'
+says "secure_env's Gatekeeper is the TPM's" "$impls" '-gatekeeper_impl=tpm'
+says "secure_env's OEM lock is the TPM's" "$impls" '-oemlock_impl=tpm'
+out=$(timeout 30 "$hull" exec "$id" -- sh -c 'service list | grep -E "keymint.IKeyMintDevice/default|IGatekeeper/default"' 2>&1)
+says "Android has KeyMint" "$out" 'IKeyMintDevice/default'
+says "Android has Gatekeeper" "$out" 'IGatekeeper/default'
+# KeyMint: a key made in the TEE, signing and verifying -- and the TPM's
+# non-volatile memory, NVChip in the instance's directory, written by a
+# signature, as an idle interval leaves it.
+nvchip=$(find "$root/cache/hull" -path '*/cuttlefish/instances/cvd-*/NVChip' 2>/dev/null | head -1)
+out=$(timeout 60 "$hull" exec "$id" -- su 0 keystore_cli_v2 generate --name=hull --seclevel=tee 2>&1)
+says "KeyMint makes a key in the TEE" "$out" 'GenerateKey: success'
+says "the key's characteristics are the hardware's" "$out" 'Hardware:'
+touch "$root/mark"
+sleep 8
+cases=$((cases + 1))
+[ -n "$nvchip" ] && [ ! "$nvchip" -nt "$root/mark" ] || fail "the TPM's NVChip changed while idle, or is not there" "$nvchip"
+touch "$root/mark"
+sleep 1
+out=$(timeout 60 "$hull" exec "$id" -- su 0 keystore_cli_v2 sign-verify --name=hull 2>&1)
+says "the key signs and verifies" "$out" 'Verify: OK'
+sleep 6
+cases=$((cases + 1))
+[ -n "$nvchip" ] && [ "$nvchip" -nt "$root/mark" ] || fail "a signature did not reach the TPM's NVChip" "$nvchip"
+# Gatekeeper: a PIN enrolled, verified, a wrong one refused -- after
+# KeyMint's control, as the PIN's derivation, minutes under TCG, goes on
+# writing the TPM in system_server after its command is gone.
+out=$(timeout 600 "$hull" exec "$id" -- locksettings set-pin 1234 2>&1)
+says "a PIN is enrolled with Gatekeeper" "$out" "Pin set to '1234'"
+out=$(timeout 600 "$hull" exec "$id" -- locksettings verify --old 1234 2>&1)
+says "the PIN verifies" "$out" 'verified successfully'
+timeout 600 "$hull" exec "$id" -- locksettings verify --old 9999 > /dev/null 2>&1
+wrong=$?
+cases=$((cases + 1))
+[ "$wrong" != 0 ] || fail "a wrong PIN verified" ""
+
+# (network nat): passt behind the mobile tap. The phone's data call has
+# the modem's address on buried_eth0, waited for as the call comes up --
+# five minutes after the boot under TCG, measured 2026-12-01; and
+# the phone reaches the host, whose loopback passt maps to the gateway,
+# the address before the phone's -- asked again while Android has the
+# address and not yet its routes, "Network is unreachable".
+tries=0
+until address=$(timeout 30 "$hull" exec "$id" -- ip -4 -o addr show buried_eth0 2>&1) &&
+      printf '%s' "$address" | grep -q 'inet ' || [ "$tries" -ge 120 ]; do
+	tries=$((tries + 1))
+	sleep 5
+done
+says "the phone's data call has the modem's address" "$address" 'inet 192.168.97.'
+gateway=$(printf '%s\n' "$address" | sed -n 's|.*inet \([0-9.]*\)\.\([0-9]*\)/30.*|\1.\2|p' |
+	awk -F. '{ printf "%s.%s.%s.%d", $1, $2, $3, $4 - 1 }')
+python3 -I -c 'import socket
+s = socket.socket()
+s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+s.bind(("127.0.0.1", 0))
+s.listen(1)
+print(s.getsockname()[1], flush=True)
+s.settimeout(300)
+c, _ = s.accept()
+c.sendall(b"host-says-hello\n")
+c.close()' > "$root/listen.out" 2>&1 &
+listener=$!
+sleep 1
+port=$(head -1 "$root/listen.out")
+tries=0
+until out=$(timeout 60 "$hull" exec "$id" -- sh -c "nc $gateway $port < /dev/null" 2>&1) &&
+      printf '%s' "$out" | grep -q 'host-says-hello' || [ "$tries" -ge 24 ]; do
+	tries=$((tries + 1))
+	sleep 5
+done
+says "the phone reaches the host through passt" "$out" 'host-says-hello'
+kill "$listener" 2> /dev/null
+wait "$listener" 2> /dev/null
+
+timeout 300 "$hull" stop "$id" > /dev/null 2>&1
+wait "$keep" 2> /dev/null
+cases=$((cases + 1))
+[ "$(leftovers)" = 0 ] || fail "a stopped phone left its directory or processes" \
+	"$(ls "$root/cache/hull" "$root/run/hull" 2>&1)"
+
+printf 'cuttlefish: %d cases, %d failed\n' "$cases" "$failures"
+[ "$failures" = 0 ] || { cat "$root/run/hull/core.log" 2> /dev/null | tail -20; exit 1; }
+rm -rf "$root"

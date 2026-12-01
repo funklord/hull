@@ -16,10 +16,15 @@
 
 #define _GNU_SOURCE
 
+#include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <ftw.h>
+#include <sched.h>
 #include <arpa/inet.h>
+#include <linux/if_tun.h>
+#include <linux/vhost.h>
+#include <net/if.h>
 #include <netinet/in.h>
 #include <poll.h>
 #include <pthread.h>
@@ -27,9 +32,12 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/ioctl.h>
+#include <sys/mount.h>
 #include <sys/prctl.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
+#include <sys/un.h>
 #include <sys/wait.h>
 #include <time.h>
 #include <unistd.h>
@@ -92,6 +100,25 @@ struct hull_machine {
 	pthread_t       acceptor;
 	int             accepting;
 	int             ending;          /* the machine's thread is ending it: ports close */
+	char            adb_bin[4200];   /* the adb it is reached by */
+	char            serial[40];      /* and the device's name to it */
+	int             boot_limit;      /* seconds for Android to say it booted */
+	/* Cuttlefish (section 5.4): launch_cvd in namespaces of the machine's
+	 * own, which `pid` is the first process of. */
+	int             cuttlefish;
+	char            cvd[4096];       /* its host package and images, unpacked together */
+	char            home[4300];      /* the device's working tree: dir/home, or the state */
+	int             instance;        /* launch_cvd's; its vsock CID is this and 2 */
+	char            instance_lock[4300];
+	int             tcg;             /* the CPU lacks x86-64-v3: qemu's TCG, not KVM */
+	int             nat;             /* (network nat): passt behind its ethernet */
+	pid_t           passt;
+	int             relay_listener;  /* adb's way in: loopback here, to dir/adb.sock */
+	int             relay_port;
+	pthread_t       relay_thread;
+	int             relaying;
+	char            netns[64];       /* its network namespace, as /proc names it */
+	char            tmp[64];         /* launch_cvd's TMPDIR, /tmp/hull-cvd-PID-N */
 };
 
 /* `hull exec`'s command in the phone: adb's process, its input a pipe,
@@ -197,12 +224,90 @@ static const char *read_source(hull_machine *m, const char *source)
 	if (find_sdk(m) != 0)
 		return "no Android SDK with its emulator: set ANDROID_SDK_ROOT, or install it in "
 		       "~/Android/Sdk (hull fetches none, its licence being yours to accept)";
+	snprintf(m->adb_bin, sizeof m->adb_bin, "%s/platform-tools/adb", m->sdk);
+	m->boot_limit = BOOT_LIMIT;
 	snprintf(path, sizeof path, "%s/%s", m->sdk, m->image);
 	if (stat(path, &st) != 0 || !S_ISDIR(st.st_mode)) {
 		snprintf(why, sizeof why, "the SDK has no %s: sdkmanager \"system-images;android-%s;%s;%s\"",
 		         m->image, m->api, m->tag, abi + 1);
 		return why;
 	}
+	return NULL;
+}
+
+/* Whether the CPU runs what current Android builds are compiled for,
+ * x86-64-v3: Android 16's init traps on MOVBE on a CPU without it, and the
+ * device boot-loops between its A and B slots, measured 2026-12-01 on a
+ * Xeon X5675. Read from /proc/cpuinfo's flags. */
+static int has_x86_64_v3(void)
+{
+	static const char *const needed[] = { " avx2", " bmi2", " fma", " movbe", " f16c" };
+	char  line[8192];
+	FILE *in = fopen("/proc/cpuinfo", "re");
+	int   found = 0;
+
+	if (in == NULL)
+		return 0;
+	while (fgets(line, sizeof line, in) != NULL) {
+		if (strncmp(line, "flags", 5u) != 0)
+			continue;
+		found = 1;
+		for (unsigned i = 0u; i < sizeof needed / sizeof needed[0]; i++) {
+			const char *at = strstr(line, needed[i]);
+			size_t      n = strlen(needed[i]);
+
+			if (at == NULL || (at[n] != ' ' && at[n] != '\n'))
+				found = 0;
+		}
+		break;
+	}
+	fclose(in);
+	return found;
+}
+
+/* A path the engine writes into a script, a mount's options or a socket:
+ * nothing that would end or split one. */
+static int plain_path(const char *s)
+{
+	return s[0] == '/' && strpbrk(s, "',:\\\n\"$`") == NULL;
+}
+
+/* `cuttlefish:DIR`: a Cuttlefish host package and its device's images,
+ * unpacked into one directory as ci.android.com gives them -- bin/launch_cvd
+ * beside super.img. Relative to the spec. Its adb is its own. */
+static const char *read_cuttlefish(hull_machine *m, const hull_sexpr_doc *doc, const char *source)
+{
+	static const char *const needed[] = { "bin/launch_cvd", "bin/stop_cvd", "bin/adb",
+	                                      "bin/x86_64-linux-gnu/qemu/qemu-system-x86_64" };
+	char *dir = hull_access_path(doc, source + 11);
+	char  path[4400];
+
+	if (dir == NULL || strlen(dir) >= sizeof m->cvd)
+		return "a Cuttlefish source is cuttlefish:DIR, the directory its host package and images "
+		       "were unpacked into";
+	snprintf(m->cvd, sizeof m->cvd, "%s", dir);
+	free(dir);
+	if (!plain_path(m->cvd))
+		return "a Cuttlefish directory's path holds none of ' , : \\ \" $ `, which the engine "
+		       "writes into a mount's options and a script";
+	for (unsigned i = 0u; i < sizeof needed / sizeof needed[0]; i++) {
+		snprintf(path, sizeof path, "%s/%s", m->cvd, needed[i]);
+		if (access(path, X_OK) != 0)
+			return "the Cuttlefish directory has no bin/launch_cvd, bin/stop_cvd, bin/adb and its "
+			       "qemu: unpack cvd-host_package.tar.gz into it (hull fetches none, the terms "
+			       "being yours to accept)";
+	}
+	snprintf(path, sizeof path, "%s/super.img", m->cvd);
+	if (access(path, R_OK | W_OK) != 0)
+		return "the Cuttlefish directory has no super.img it may write -- unzip the device's "
+		       "*-img-*.zip into it; launch_cvd unpacks its sparse images there in place the first "
+		       "time";
+	snprintf(m->adb_bin, sizeof m->adb_bin, "%s/bin/adb", m->cvd);
+	m->cuttlefish = 1;
+	m->tcg        = !has_x86_64_v3() || access("/dev/kvm", R_OK | W_OK) != 0;
+	/* Android's own boot, plus launch_cvd's 17 GB disk assembly; under TCG
+	 * 13 minutes were measured, so an hour is the ceiling there. */
+	m->boot_limit = m->tcg ? 3600 : 900;
 	return NULL;
 }
 
@@ -217,7 +322,8 @@ static const char *read_plan(hull_machine *m, const hull_sexpr_doc *doc,
 
 	if (source == NULL)
 		return "the plan names no source";
-	why = read_source(m, source);
+	why = strncmp(source, "cuttlefish:", 11u) == 0 ? read_cuttlefish(m, doc, source) :
+	      read_source(m, source);
 	free(source);
 	if (why != NULL)
 		return why;
@@ -281,7 +387,15 @@ static const char *read_plan(hull_machine *m, const hull_sexpr_doc *doc,
 		}
 		free(display);
 	}
-	if (strcmp(m->gpu, "auto") == 0)
+	if (m->cuttlefish) {
+		/* launch_cvd's --gpu_mode: its own auto, which finds gfxstream or
+		 * a guest's SwiftShader; (gpu host) the plan refuses here. */
+		char *network = hull_access_value(doc, machine, "network");
+
+		m->gpu = strcmp(m->gpu, "swiftshader_indirect") == 0 ? "guest_swiftshader" : "auto";
+		m->nat = network == NULL || strcmp(network, "nat") == 0;
+		free(network);
+	} else if (strcmp(m->gpu, "auto") == 0)
 		m->gpu = m->display != NULL && access("/dev/dri/renderD128", R_OK | W_OK) == 0 ?
 		         "host" : "swiftshader_indirect";
 	else if (gpu_host && m->display == NULL)
@@ -427,6 +541,192 @@ static int write_file(const char *path, const char *text)
 	return ok ? 0 : -1;
 }
 
+/* What assemble_cvd asks of the cuttlefish-base package it expects at
+ * /usr/lib/cuttlefish-common, which a user cannot install: the VM manager
+ * and vsock it has. Exit status the count asked for and missing, the
+ * names with no argument -- as the package's own answers. */
+static const char capability_script[] = "#!/bin/sh\n"
+                                        "# hull's answer for Cuttlefish's capability_query (project.md section 5.4)\n"
+                                        "caps=\"capability_check qemu_cli vsock\"\n"
+                                        "if [ $# -eq 0 ]; then\n"
+                                        "\tfor c in $caps; do echo \"$c\"; done\n"
+                                        "\texit 0\n"
+                                        "fi\n"
+                                        "missing=0\n"
+                                        "for q in \"$@\"; do\n"
+                                        "\tcase \" $caps \" in\n"
+                                        "\t*\" $q \"*) ;;\n"
+                                        "\t*) missing=$((missing + 1)) ;;\n"
+                                        "\tesac\n"
+                                        "done\n"
+                                        "exit \"$missing\"\n";
+
+/* qemu as launch_cvd runs it, given what this host needs: TCG with qemu's
+ * own CPU where the host's lacks x86-64-v3, and the mobile tap swapped for
+ * passt's socket under (network nat). The phone's way out is its cellular
+ * data, the modem's call on that tap: its ethernet is a restricted network
+ * Android's default request does not take, and its Wi-Fi's access point is
+ * OpenWrt under crosvm alone, measured 2026-12-01. Bound over the
+ * package's qemu in the machine's mount namespace, the real one beside. */
+static void wrapper_script(const hull_machine *m, char *out, size_t cap)
+{
+	size_t at = 0u;
+
+	at += (size_t)snprintf(out + at, cap - at,
+	                       "#!/bin/sh\n"
+	                       "# qemu for launch_cvd, by hull's cuttlefish engine (project.md 5.4)\n"
+	                       "n=$#\nprev=\n"
+	                       "while [ \"$n\" -gt 0 ]; do\n"
+	                       "\ta=$1\n\tshift\n\tn=$((n - 1))\n\tb=$a\n"
+	                       "\tcase \"$prev\" in\n");
+	if (m->tcg)
+		at += (size_t)snprintf(out + at, cap - at,
+		                       "\t-accel) [ \"$a\" = kvm ] && b=tcg,thread=multi,tb-size=1024 ;;\n"
+		                       "\t-cpu) [ \"$a\" = host ] && b=max ;;\n");
+	if (m->nat)
+		at += (size_t)snprintf(out + at, cap - at,
+		                       "\t-netdev)\n"
+		                       "\t\tcase \"$a\" in\n"
+		                       "\t\ttap,id=*,ifname=cvd-mtap-*)\n"
+		                       "\t\t\tid=${a#tap,id=}\n\t\t\tid=${id%%%%,*}\n"
+		                       "\t\t\tb=\"stream,id=$id,server=off,addr.type=unix,"
+		                       "addr.path=%s/passt.sock\" ;;\n"
+		                       "\t\tesac ;;\n",
+		                       m->dir);
+	snprintf(out + at, cap - at,
+	         "\tesac\n\tset -- \"$@\" \"$b\"\n\tprev=$a\n"
+	         "done\n"
+	         "export LD_LIBRARY_PATH='%s/bin/x86_64-linux-gnu/qemu'\n"
+	         "exec '%s/qemu-real' \"$@\"\n",
+	         m->cvd, m->dir);
+}
+
+/* /etc/group as the machine sees it: the host's, and cvdnetwork -- the
+ * group cuttlefish-base makes, which launch_cvd gives its files to -- the
+ * user's own group. */
+static const char *write_group(const hull_machine *m)
+{
+	char    path[4400];
+	char    line[1024];
+	FILE   *in = fopen("/etc/group", "re");
+	FILE   *out;
+	int     has = 0;
+
+	snprintf(path, sizeof path, "%s/group", m->dir);
+	if ((out = fopen(path, "we")) == NULL) {
+		if (in != NULL)
+			fclose(in);
+		return "the machine's /etc/group cannot be written";
+	}
+	while (in != NULL && fgets(line, sizeof line, in) != NULL) {
+		if (strncmp(line, "cvdnetwork:", 11u) == 0)
+			has = 1;
+		fputs(line, out);
+	}
+	if (in != NULL)
+		fclose(in);
+	if (!has)
+		fprintf(out, "cvdnetwork:x:%ld:\n", (long)getgid());
+	return fclose(out) == 0 ? NULL : "the machine's /etc/group cannot be written";
+}
+
+/* The cache directory a Cuttlefish machine's lives in: on disk, as
+ * launch_cvd assembles a 17 GB disk for qemu in its working tree on every
+ * launch, measured 2026-12-01 -- too large for the runtime directory's
+ * memory. Made; NULL, or why not. */
+static const char *cache_dir(char *out, size_t cap)
+{
+	const char *cache = getenv("XDG_CACHE_HOME");
+	const char *home = getenv("HOME");
+	char        parent[4000];
+
+	if (cache != NULL && cache[0] == '/')
+		snprintf(parent, sizeof parent, "%s", cache);
+	else if (home != NULL && home[0] == '/')
+		snprintf(parent, sizeof parent, "%s/.cache", home);
+	else
+		return "neither XDG_CACHE_HOME nor HOME names a place for the phone's disks";
+	snprintf(out, cap, "%s/hull", parent);
+	if ((mkdir(parent, 0700) != 0 && errno != EEXIST) || (mkdir(out, 0700) != 0 && errno != EEXIST))
+		return "the cache directory for the phone's disks cannot be made";
+	return NULL;
+}
+
+/* A Cuttlefish machine's directory, cvd-PID-N in the cache: home/ the
+ * device's working tree (or the state), tmp/, the overlay for
+ * /usr/lib/cuttlefish-common, /etc/group, and qemu's wrapper. */
+static const char *make_cuttlefish_dir(hull_machine *m)
+{
+	static unsigned counter;
+	char            parent[4000];
+	char            path[4400];
+	char            text[8192];
+	const char     *why = cache_dir(parent, sizeof parent);
+
+	if (why != NULL)
+		return why;
+	unsigned        number = __atomic_add_fetch(&counter, 1u, __ATOMIC_RELAXED);
+
+	snprintf(m->dir, sizeof m->dir, "%s/cvd-%ld-%u", parent, (long)getpid(), number);
+	if (!plain_path(m->dir) || strlen(m->dir) > 80u) {
+		m->dir[0] = '\0';
+		return "the cache directory's path is too long for the phone's sockets, or holds ' , : "
+		       "\\ \" $ `";
+	}
+	if (mkdir(m->dir, 0700) != 0) {
+		m->dir[0] = '\0';
+		return "the machine's directory cannot be made";
+	}
+	/* The user's own group, not one a set-group-ID parent hands down: the
+	 * phone's user namespace maps the user's group alone, and overlayfs
+	 * there refuses an upper directory whose files would be another's,
+	 * EACCES -- measured 2026-12-01 under a directory of group users. */
+	if (chown(m->dir, (uid_t)-1, getgid()) != 0 || chmod(m->dir, 0700) != 0)
+		return "the machine's directory cannot be given the user's own group";
+	static const char *const subdirs[] = { "home", "tmp", "ovl", "ovl/upper",
+	                                       "ovl/upper/cuttlefish-common",
+	                                       "ovl/upper/cuttlefish-common/bin", "ovl/work" };
+	for (unsigned i = 0u; i < sizeof subdirs / sizeof subdirs[0]; i++) {
+		snprintf(path, sizeof path, "%s/%s", m->dir, subdirs[i]);
+		if (mkdir(path, 0700) != 0)
+			return "the machine's directory cannot be made";
+	}
+	/* launch_cvd's TMPDIR, short: its sockets are made there, as deep as
+	 * cf_avd_UID/cvd-N/internal/confui_sign.sock, and a socket's path is
+	 * 108 bytes at most -- a machine directory under a build tree passed
+	 * it, measured 2026-12-01. Only sockets and small files are there. */
+	snprintf(m->tmp, sizeof m->tmp, "/tmp/hull-cvd-%ld-%u", (long)getpid(), number);
+	if (mkdir(m->tmp, 0700) != 0) {
+		m->tmp[0] = '\0';
+		return "the phone's directory in /tmp cannot be made";
+	}
+	snprintf(m->home, sizeof m->home, "%s/home", m->dir);
+	if (m->direct) {
+		struct stat st;
+
+		if (mkdir(m->state, 0700) != 0 && errno != EEXIST)
+			return "the phone's state directory cannot be made";
+		if (stat(m->state, &st) != 0 || !S_ISDIR(st.st_mode))
+			return "the phone's state is not a directory";
+		if (!plain_path(m->state) || strlen(m->state) >= sizeof m->home)
+			return "the phone's state directory's path holds ' , : \\ \" $ `";
+		snprintf(m->home, sizeof m->home, "%s", m->state);
+	}
+	snprintf(path, sizeof path, "%s/ovl/upper/cuttlefish-common/bin/capability_query.py", m->dir);
+	if (write_file(path, capability_script) != 0 || chmod(path, 0700) != 0)
+		return "the machine's capability_query cannot be written";
+	if ((why = write_group(m)) != NULL)
+		return why;
+	wrapper_script(m, text, sizeof text);
+	snprintf(path, sizeof path, "%s/qemu-wrap", m->dir);
+	if (write_file(path, text) != 0 || chmod(path, 0700) != 0)
+		return "the machine's qemu wrapper cannot be written";
+	snprintf(path, sizeof path, "%s/qemu-real", m->dir);
+	if (write_file(path, "") != 0)
+		return "the machine's qemu wrapper cannot be written";
+	return NULL;
+}
+
 /* The machine's directory under the user's runtime directory: home/,
  * tmp/ and the AVD, avd/hull.ini and avd/hull.avd/config.ini. */
 static const char *make_dir(hull_machine *m)
@@ -436,6 +736,8 @@ static const char *make_dir(hull_machine *m)
 	char            path[4400];
 	char            text[8192];
 
+	if (m->cuttlefish)
+		return make_cuttlefish_dir(m);
 	if (runtime == NULL || runtime[0] != '/')
 		return "XDG_RUNTIME_DIR is not set";
 	snprintf(path, sizeof path, "%s/hull", runtime);
@@ -495,6 +797,13 @@ static int remove_one(const char *path, const struct stat *st, int kind, struct 
 {
 	(void)st;
 	(void)at;
+	/* overlayfs leaves its workdir's work/ unreadable to its owner; it is
+	 * empty once unmounted. */
+	if (kind == FTW_DNR) {
+		chmod(path, 0700);
+		rmdir(path);
+		return 0;
+	}
 	return kind == FTW_DP ? rmdir(path) : unlink(path);
 }
 
@@ -507,7 +816,24 @@ static void remove_dir(hull_machine *m)
 	const char *runtime = getenv("XDG_RUNTIME_DIR");
 	char        mine[4200];
 
-	if (m->dir[0] == '\0' || runtime == NULL || runtime[0] != '/')
+	if (m->cuttlefish && strncmp(m->tmp, "/tmp/hull-cvd-", 14u) == 0 && strstr(m->tmp, "/..") == NULL) {
+		nftw(m->tmp, remove_one, 16, FTW_DEPTH | FTW_PHYS);
+		m->tmp[0] = '\0';
+	}
+	if (m->dir[0] == '\0')
+		return;
+	if (m->cuttlefish) {
+		char parent[4100];
+
+		if (cache_dir(parent, sizeof parent) == NULL) {
+			snprintf(mine, sizeof mine, "%s/cvd-", parent);
+			if (strncmp(m->dir, mine, strlen(mine)) == 0 && strstr(m->dir, "/..") == NULL)
+				nftw(m->dir, remove_one, 16, FTW_DEPTH | FTW_PHYS);
+		}
+		m->dir[0] = '\0';
+		return;
+	}
+	if (runtime == NULL || runtime[0] != '/')
 		return;
 	snprintf(mine, sizeof mine, "%s/hull/android-", runtime);
 	if (strncmp(m->dir, mine, strlen(mine)) == 0 && strstr(m->dir, "/..") == NULL)
@@ -578,8 +904,8 @@ static int adb(const hull_machine *m, char *out, size_t cap, const char *const *
 	int         status;
 	size_t      at = 0u;
 
-	snprintf(bin, sizeof bin, "%s/platform-tools/adb", m->sdk);
-	snprintf(serial, sizeof serial, "emulator-%d", m->console_port);
+	snprintf(bin, sizeof bin, "%s", m->adb_bin);
+	snprintf(serial, sizeof serial, "%s", m->serial);
 	argv[n++] = "adb";
 	argv[n++] = "-s";
 	argv[n++] = serial;
@@ -672,7 +998,9 @@ static int emulator_gone(hull_machine *m)
 	int   status;
 	pid_t got;
 
-	if (m->reaped)
+	/* No pid is no process: waitpid(-1) would reap another machine's
+	 * child, and a kill of -1 reach every process of the user. */
+	if (m->reaped || m->pid <= 0)
 		return 1;
 	got = waitpid(m->pid, &status, WNOHANG);
 	if (got == m->pid || (got < 0 && errno == ECHILD))
@@ -694,8 +1022,8 @@ static int run_command(hull_machine *m)
 	int         status;
 	pid_t       pid;
 
-	snprintf(bin, sizeof bin, "%s/platform-tools/adb", m->sdk);
-	snprintf(serial, sizeof serial, "emulator-%d", m->console_port);
+	snprintf(bin, sizeof bin, "%s", m->adb_bin);
+	snprintf(serial, sizeof serial, "%s", m->serial);
 	shell_line(m, line, sizeof line);
 	child_env(m, envp, env_store);
 	if (pipe2(out, O_CLOEXEC) != 0)
@@ -791,7 +1119,8 @@ static void end_emulator(hull_machine *m)
 	 * watchdog it starts, `emulator -kill PID -sleep 20`, outlived it by
 	 * a second, measured 2026-12-01. A group's id is not reused while a
 	 * member lives, so this reaches this machine's processes alone. */
-	kill(-m->pid, SIGKILL);
+	if (m->pid > 0)
+		kill(-m->pid, SIGKILL);
 }
 
 static void end_server(hull_machine *m)
@@ -801,7 +1130,7 @@ static void end_server(hull_machine *m)
 	char        bin[4200];
 	pid_t       pid;
 
-	snprintf(bin, sizeof bin, "%s/platform-tools/adb", m->sdk);
+	snprintf(bin, sizeof bin, "%s", m->adb_bin);
 	child_env(m, envp, env_store);
 	if ((pid = fork()) == 0) {
 		char *const argv[] = { "adb", "kill-server", NULL };
@@ -1000,6 +1329,163 @@ static void pull_volumes(hull_machine *m)
 	}
 }
 
+/* The phone's network namespace, read once its first process has made
+ * it: until then that process is in the core's. */
+static void read_netns(hull_machine *m)
+{
+	char path[64];
+	char mine[64] = "";
+	char its[64] = "";
+
+	/* A reaped pid may be somebody else's by now. */
+	if (m->netns[0] != '\0' || m->pid <= 0 || m->reaped)
+		return;
+	snprintf(path, sizeof path, "/proc/%ld/ns/net", (long)m->pid);
+	if (readlink("/proc/self/ns/net", mine, sizeof mine - 1u) > 0 &&
+	    readlink(path, its, sizeof its - 1u) > 0 && strcmp(mine, its) != 0)
+		snprintf(m->netns, sizeof m->netns, "%s", its);
+}
+
+/* Each process in the phone's network namespace -- launch_cvd, run_cvd,
+ * secure_env, qemu and the rest, which no process group holds together --
+ * given to `each`. The namespace is the phone's alone, so a process found
+ * in it is one of the phone's at the moment it is read. */
+static void each_in_namespace(const hull_machine *m, void (*each)(pid_t, void *), void *arg)
+{
+	DIR           *proc;
+	struct dirent *entry;
+
+	if (m->netns[0] == '\0' || (proc = opendir("/proc")) == NULL)
+		return;
+	while ((entry = readdir(proc)) != NULL) {
+		char  path[300];
+		char  its[64] = "";
+		char *end;
+		long  pid = strtol(entry->d_name, &end, 10);
+
+		if (*end != '\0' || pid <= 0)
+			continue;
+		snprintf(path, sizeof path, "/proc/%ld/ns/net", pid);
+		if (readlink(path, its, sizeof its - 1u) > 0 && strcmp(its, m->netns) == 0)
+			each((pid_t)pid, arg);
+	}
+	closedir(proc);
+}
+
+static void signal_one(pid_t pid, void *arg)
+{
+	kill(pid, *(int *)arg);
+}
+
+static void count_one(pid_t pid, void *arg)
+{
+	hull_usage_add(pid, arg);
+}
+
+static void found_one(pid_t pid, void *arg)
+{
+	(void)pid;
+	(*(int *)arg)++;
+}
+
+static void end_passt(hull_machine *m);
+
+/* stop_cvd, which ends the device as launch_cvd's own stop does; then
+ * TERM and KILL for what is left in the namespace. */
+static void end_cuttlefish(hull_machine *m)
+{
+	struct timespec tick = { 0, 100000000L };
+	pid_t           stopper;
+
+	read_netns(m);
+	if ((stopper = fork()) == 0) {
+		char        home[4400];
+		char        tmp[4400];
+		char        bin[4200];
+		const char *path_env = getenv("PATH");
+		char        path[4200];
+		char        host_out[4300];
+		char       *envp[] = { home, tmp, path, host_out, NULL };
+		char *const argv[] = { "stop_cvd", NULL };
+		int         null = open("/dev/null", O_RDWR);
+
+		snprintf(home, sizeof home, "HOME=%s", m->home);
+		snprintf(tmp, sizeof tmp, "TMPDIR=%s", m->tmp);
+		snprintf(path, sizeof path, "PATH=%s", path_env != NULL ? path_env : "/usr/bin:/bin");
+		snprintf(bin, sizeof bin, "%s/bin/stop_cvd", m->cvd);
+		snprintf(host_out, sizeof host_out, "ANDROID_HOST_OUT=%s", m->cvd);
+		dup2(null, 0);
+		dup2(null, 1);
+		dup2(null, 2);
+		close_range(3u, ~0u, 0);
+		execve(bin, argv, envp);
+		_exit(127);
+	}
+	for (int i = 0; stopper > 0 && i < 600; i++) {
+		if (waitpid(stopper, NULL, WNOHANG) == stopper) {
+			stopper = 0;
+			break;
+		}
+		nanosleep(&tick, NULL);
+	}
+	if (stopper > 0) {
+		kill(stopper, SIGKILL);
+		waitpid(stopper, NULL, 0);
+	}
+	for (int i = 0; i < 300 && !emulator_gone(m); i++)
+		nanosleep(&tick, NULL);
+	for (int round = 0; round < 2; round++) {
+		int sig = round == 0 ? SIGTERM : SIGKILL;
+		int left = 0;
+
+		each_in_namespace(m, found_one, &left);
+		if (left == 0)
+			break;
+		each_in_namespace(m, signal_one, &sig);
+		for (int i = 0; i < 50 && left > 0; i++) {
+			nanosleep(&tick, NULL);
+			emulator_gone(m);
+			left = 0;
+			each_in_namespace(m, found_one, &left);
+		}
+	}
+	if (m->pid > 0 && !emulator_gone(m)) {
+		kill(m->pid, SIGKILL);
+		waitpid(m->pid, NULL, 0);
+		m->reaped = 1;
+	}
+	end_passt(m);
+	if (m->instance_lock[0] != '\0') {
+		unlink(m->instance_lock);
+		m->instance_lock[0] = '\0';
+	}
+}
+
+/* The last lines of the machine's log into the run's, where a boot
+ * failed: the directory holding the log goes with the machine. */
+static void relay_log_tail(hull_machine *m, const char *name)
+{
+	char  path[4400];
+	char  lines[12][340];
+	char  line[300];
+	FILE *in;
+	unsigned n = 0u;
+
+	snprintf(path, sizeof path, "%s/%s", m->dir, name);
+	if ((in = fopen(path, "re")) == NULL)
+		return;
+	while (fgets(line, sizeof line, in) != NULL) {
+		line[strcspn(line, "\n")] = '\0';
+		if (line[0] == '\0')
+			continue;
+		snprintf(lines[n % 12u], sizeof lines[0], "%s: %s", name, line);
+		n++;
+	}
+	fclose(in);
+	for (unsigned i = n > 12u ? n - 12u : 0u; i < n; i++)
+		host->log(m->core, 3, lines[i % 12u]);
+}
+
 /* Boot, then the command, then the end: the machine's life on a thread
  * of its own. */
 static void *run_machine(void *arg)
@@ -1021,6 +1507,12 @@ static void *run_machine(void *arg)
 
 		if (stopping || emulator_gone(m))
 			break;
+		if (m->cuttlefish) {
+			const char *const connect_args[] = { "connect", m->serial, NULL };
+
+			read_netns(m);
+			adb(m, NULL, 0u, connect_args);
+		}
 		if (adb(m, said, sizeof said, boot_args) == 0 && said[0] == '1') {
 			booted = 1;
 			pthread_mutex_lock(&m->lock);
@@ -1029,11 +1521,11 @@ static void *run_machine(void *arg)
 			break;
 		}
 		clock_gettime(CLOCK_MONOTONIC, &now);
-		if (now.tv_sec - started.tv_sec > BOOT_LIMIT)
+		if (now.tv_sec - started.tv_sec > m->boot_limit)
 			break;
 		nanosleep(&tick, NULL);
 	}
-	if (booted && m->address[0] != '\0') {
+	if (booted && m->address[0] != '\0' && !m->cuttlefish) {
 		const char *runtime = getenv("XDG_RUNTIME_DIR");
 		char        frame[64];
 		char        parent[4200];
@@ -1076,9 +1568,18 @@ static void *run_machine(void *arg)
 			}
 			code = 0;
 		}
+	} else if (!m->stopping && m->cuttlefish) {
+		char line[300];
+
+		snprintf(line, sizeof line, "the Cuttlefish phone did not boot within %d minutes, or ended "
+		         "before it did; its log ends%s:",
+		         m->boot_limit / 60, m->tcg ? " (its CPU lacks x86-64-v3, so qemu emulates one)" : "");
+		host->log(m->core, 3, line);
+		relay_log_tail(m, "cuttlefish.log");
 	} else if (!m->stopping) {
 		host->log(m->core, 3, "the Android emulator did not boot within five minutes, or ended "
-		          "before it did: its log is emulator.log in the machine's directory");
+		          "before it did; its log ends:");
+		relay_log_tail(m, "emulator.log");
 	}
 	pthread_mutex_lock(&m->lock);
 	m->ending = 1;
@@ -1091,7 +1592,10 @@ static void *run_machine(void *arg)
 
 		adb(m, NULL, 0u, sync_args);
 	}
-	end_emulator(m);
+	if (m->cuttlefish)
+		end_cuttlefish(m);
+	else
+		end_emulator(m);
 	end_server(m);
 	/* Its frame by its own name, which a killed emulator leaves, and the
 	 * link to it. */
@@ -1099,7 +1603,8 @@ static void *run_machine(void *arg)
 		char frame[64];
 
 		snprintf(frame, sizeof frame, "/dev/shm/videmulator%d", m->console_port);
-		unlink(frame);
+		if (!m->cuttlefish)
+			unlink(frame);
 		if (m->screen_link[0] != '\0')
 			unlink(m->screen_link);
 	}
@@ -1112,8 +1617,8 @@ static void *run_machine(void *arg)
 	return NULL;
 }
 
-static hull_status android_create(hull_core *core, hull_buf plan, hull_machine **out,
-                                  hull_error *error)
+static hull_status create_machine(hull_core *core, hull_buf plan, hull_machine **out,
+                                  hull_error *error, int cuttlefish)
 {
 	static char     said[512];
 	hull_sexpr_doc  doc;
@@ -1128,11 +1633,15 @@ static hull_status android_create(hull_core *core, hull_buf plan, hull_machine *
 		return fail(error, HULL_ERR_INTERNAL, "out of memory");
 	m->core = core;
 	m->pid  = -1;
+	m->relay_listener = -1;
 	for (unsigned i = 0u; i < MAX_PORTS; i++)
 		m->listener[i] = -1;
 	pthread_mutex_init(&m->lock, NULL);
 	pthread_cond_init(&m->done_cond, NULL);
-	if ((reason = read_plan(m, &doc, &machine)) == NULL)
+	if ((reason = read_plan(m, &doc, &machine)) == NULL && m->cuttlefish != cuttlefish)
+		reason = cuttlefish ? "the cuttlefish engine runs a cuttlefish:DIR source" :
+		         "the android-emulator engine runs an android:API/TAG/ABI source";
+	if (reason == NULL)
 		reason = make_dir(m);
 	if (reason != NULL) {
 		snprintf(said, sizeof said, "%s", reason);
@@ -1144,17 +1653,534 @@ static hull_status android_create(hull_core *core, hull_buf plan, hull_machine *
 	return HULL_OK;
 }
 
+/* Whether a guest holds vsock CID `cid` now: vhost-vsock refuses a second
+ * guest the same one, EADDRINUSE, and frees the probe's as it closes. */
+static int cid_taken(int cid)
+{
+	int      fd = open("/dev/vhost-vsock", O_RDWR | O_CLOEXEC);
+	uint64_t value = (uint64_t)cid;
+	int      taken;
+
+	if (fd < 0)
+		return 0;
+	taken = ioctl(fd, VHOST_SET_OWNER) == 0 && ioctl(fd, VHOST_VSOCK_SET_GUEST_CID, &value) != 0 &&
+	        errno == EADDRINUSE;
+	close(fd);
+	return taken;
+}
+
+/* An instance number nobody on the host holds: vsock is not namespaced,
+ * and launch_cvd's guest takes the CID instance + 2. A file per number
+ * under the runtime directory names its holder's pid, one whose holder is
+ * gone taken back; and a CID some other guest holds -- another user's, a
+ * Cuttlefish hull did not start -- is passed over. 0, or -1. */
+static int take_instance(hull_machine *m)
+{
+	const char *runtime = getenv("XDG_RUNTIME_DIR");
+	char        text[32];
+
+	if (runtime == NULL || runtime[0] != '/')
+		return -1;
+	snprintf(m->instance_lock, sizeof m->instance_lock, "%s/hull", runtime);
+	mkdir(m->instance_lock, 0700);
+	for (int n = 1; n <= 64; n++) {
+		int fd;
+
+		snprintf(m->instance_lock, sizeof m->instance_lock, "%s/hull/cvd-instance-%d", runtime, n);
+		for (int attempt = 0; attempt < 2; attempt++) {
+			fd = open(m->instance_lock, O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0600);
+			if (fd >= 0)
+				break;
+			/* Held: by a live process, or a dead one's file to take back. */
+			int  in = open(m->instance_lock, O_RDONLY | O_CLOEXEC);
+			char held[32] = "";
+			char proc[64];
+
+			if (in >= 0) {
+				if (read(in, held, sizeof held - 1u) < 0)
+					held[0] = '\0';
+				close(in);
+			}
+			snprintf(proc, sizeof proc, "/proc/%ld", strtol(held, NULL, 10));
+			if (held[0] == '\0' || access(proc, F_OK) == 0)
+				break;
+			unlink(m->instance_lock);
+		}
+		if (fd < 0)
+			continue;
+		if (cid_taken(n + 2)) {
+			close(fd);
+			unlink(m->instance_lock);
+			continue;
+		}
+		snprintf(text, sizeof text, "%ld\n", (long)getpid());
+		if (write(fd, text, strlen(text)) < 0) {
+			close(fd);
+			unlink(m->instance_lock);
+			continue;
+		}
+		close(fd);
+		m->instance = n;
+		return 0;
+	}
+	m->instance_lock[0] = '\0';
+	return -1;
+}
+
+/* adb's way into the phone's namespace: each connection to the loopback
+ * port relayed to the unix socket the helper inside listens on -- a path
+ * on the filesystem, which a network namespace does not divide. */
+static void *relay_adb(void *arg)
+{
+	hull_machine *m = arg;
+	char          path[4400];
+
+	snprintf(path, sizeof path, "%s/adb.sock", m->dir);
+	for (;;) {
+		struct pollfd      fds = { m->relay_listener, POLLIN, 0 };
+		struct sockaddr_un at = { .sun_family = AF_UNIX };
+		int                client;
+		int                phone;
+		relay             *rl;
+		pthread_t          thread;
+
+		/* Until the machine is done, not when it starts ending: a kept
+		 * phone's sync goes this way after. */
+		pthread_mutex_lock(&m->lock);
+		int over = m->done;
+		pthread_mutex_unlock(&m->lock);
+
+		if (over)
+			break;
+		if (poll(&fds, 1, 200) <= 0 || !(fds.revents & POLLIN))
+			continue;
+		if ((client = accept4(m->relay_listener, NULL, NULL, SOCK_CLOEXEC)) < 0)
+			continue;
+		snprintf(at.sun_path, sizeof at.sun_path, "%.98s", path);
+		phone = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
+		if (phone < 0 || connect(phone, (struct sockaddr *)&at, sizeof at) != 0 ||
+		    (rl = malloc(sizeof *rl)) == NULL) {
+			close(client);
+			if (phone >= 0)
+				close(phone);
+			continue;
+		}
+		rl->from = client;
+		rl->to   = phone;
+		if (pthread_create(&thread, NULL, copy_both, rl) != 0) {
+			close(client);
+			close(phone);
+			free(rl);
+			continue;
+		}
+		pthread_detach(thread);
+	}
+	return NULL;
+}
+
+static int write_proc(const char *path, const char *text)
+{
+	int    fd = open(path, O_WRONLY | O_CLOEXEC);
+	size_t n = strlen(text);
+	int    ok = fd >= 0 && write(fd, text, n) == (ssize_t)n;
+
+	if (fd >= 0)
+		close(fd);
+	return ok ? 0 : -1;
+}
+
+/* The mobile tap's /30, as Cuttlefish's own host package gives instance N
+ * one: its gateway 192.168.97.(4N-3), the phone's modem the next address,
+ * its broadcast the last. launch_cvd reads the tap's address and broadcast
+ * for the modem's data call, and refuses a broadcast that is the gateway
+ * -- "Gateway and Broadcast addresses are the same", measured 2026-12-01 --
+ * leaving the phone no network. */
+static void mobile_net(int instance, int last_octet_offset, char *out, size_t cap)
+{
+	snprintf(out, cap, "192.168.97.%d", 4 * instance - 3 + last_octet_offset);
+}
+
+static int set_address(int sock, const char *name, unsigned long request, const char *address)
+{
+	struct ifreq        ifr;
+	struct sockaddr_in *at = (struct sockaddr_in *)&ifr.ifr_addr;
+
+	memset(&ifr, 0, sizeof ifr);
+	snprintf(ifr.ifr_name, sizeof ifr.ifr_name, "%s", name);
+	at->sin_family = AF_INET;
+	if (inet_pton(AF_INET, address, &at->sin_addr) != 1)
+		return -1;
+	return ioctl(sock, request, &ifr);
+}
+
+/* A persistent tap the user owns, up: launch_cvd asks for its three by
+ * name, and qemu opens those it is not given another way for. The mobile
+ * one is given its /30 (`instance` nonzero). */
+static int make_tap(const char *name, int instance)
+{
+	struct ifreq ifr;
+	int          fd = open("/dev/net/tun", O_RDWR | O_CLOEXEC);
+	int          sock;
+	int          ok;
+
+	if (fd < 0)
+		return -1;
+	memset(&ifr, 0, sizeof ifr);
+	snprintf(ifr.ifr_name, sizeof ifr.ifr_name, "%s", name);
+	ifr.ifr_flags = IFF_TAP | IFF_NO_PI;
+	ok = ioctl(fd, TUNSETIFF, &ifr) == 0 && ioctl(fd, TUNSETOWNER, 0L) == 0 &&
+	     ioctl(fd, TUNSETPERSIST, 1L) == 0;
+	close(fd);
+	if (!ok || (sock = socket(AF_INET, SOCK_DGRAM | SOCK_CLOEXEC, 0)) < 0)
+		return -1;
+	if (instance > 0) {
+		char gateway[32];
+		char broadcast[32];
+
+		mobile_net(instance, 0, gateway, sizeof gateway);
+		mobile_net(instance, 2, broadcast, sizeof broadcast);
+		ok = set_address(sock, name, SIOCSIFADDR, gateway) == 0 &&
+		     set_address(sock, name, SIOCSIFNETMASK, "255.255.255.252") == 0 &&
+		     set_address(sock, name, SIOCSIFBRDADDR, broadcast) == 0;
+	}
+	memset(&ifr, 0, sizeof ifr);
+	snprintf(ifr.ifr_name, sizeof ifr.ifr_name, "%s", name);
+	ok = ok && ioctl(sock, SIOCGIFFLAGS, &ifr) == 0;
+	ifr.ifr_flags |= IFF_UP;
+	ok = ok && ioctl(sock, SIOCSIFFLAGS, &ifr) == 0;
+	close(sock);
+	return ok ? 0 : -1;
+}
+
+static int link_up(const char *name)
+{
+	struct ifreq ifr;
+	int          sock = socket(AF_INET, SOCK_DGRAM | SOCK_CLOEXEC, 0);
+	int          ok;
+
+	if (sock < 0)
+		return -1;
+	memset(&ifr, 0, sizeof ifr);
+	snprintf(ifr.ifr_name, sizeof ifr.ifr_name, "%s", name);
+	ok = ioctl(sock, SIOCGIFFLAGS, &ifr) == 0;
+	ifr.ifr_flags |= IFF_UP;
+	ok = ok && ioctl(sock, SIOCSIFFLAGS, &ifr) == 0;
+	close(sock);
+	return ok ? 0 : -1;
+}
+
+/* Inside the phone's namespace: relayed from adb.sock to launch_cvd's adb
+ * at 127.0.0.1:6520 and the instance, each connection a process of its
+ * own, until the launcher this is a child of ends. */
+static void serve_adb(int listener, int instance, pid_t launcher)
+{
+	signal(SIGCHLD, SIG_IGN);
+	if (prctl(PR_SET_PDEATHSIG, SIGKILL, 0L, 0L, 0L) != 0 || getppid() != launcher)
+		_exit(0);
+	for (;;) {
+		int                client = accept4(listener, NULL, NULL, SOCK_CLOEXEC);
+		struct sockaddr_in at = { .sin_family = AF_INET,
+		                          .sin_addr.s_addr = htonl(INADDR_LOOPBACK),
+		                          .sin_port = htons((uint16_t)(6520 + instance - 1)) };
+		pid_t              one;
+
+		if (client < 0)
+			continue;
+		if ((one = fork()) == 0) {
+			relay *rl = malloc(sizeof *rl);
+			int    phone = socket(AF_INET, SOCK_STREAM | SOCK_CLOEXEC, 0);
+
+			close(listener);
+			if (rl == NULL || phone < 0 || connect(phone, (struct sockaddr *)&at, sizeof at) != 0)
+				_exit(1);
+			rl->from = client;
+			rl->to   = phone;
+			copy_both(rl);
+			_exit(0);
+		}
+		close(client);
+	}
+}
+
+/* The phone's first process, never returning: its own user, mount and
+ * network namespaces; /usr/lib/cuttlefish-common, /etc/group and qemu as
+ * launch_cvd needs them; the taps; adb's relay; then back to the user's
+ * own uid in a user namespace inside, and launch_cvd in the foreground. */
+static void cuttlefish_child(hull_machine *m)
+{
+	long        uid = (long)getuid();
+	long        gid = (long)getgid();
+	char        text[8800];
+	char        from[4400];
+	char        to[4400];
+	char        bin[4200];
+	char        name[IFNAMSIZ];
+	static const char *const taps[] = { "cvd-etap-%02d", "cvd-mtap-%02d", "cvd-wtap-%02d" };
+	pid_t       self = getpid();
+	int         listener;
+
+#define DIE(what) do { dprintf(2, "hull: %s: %s\n", what, strerror(errno)); _exit(126); } while (0)
+	if (unshare(CLONE_NEWUSER | CLONE_NEWNS | CLONE_NEWNET) != 0)
+		DIE("namespaces for the phone");
+	snprintf(text, sizeof text, "0 %ld 1\n", uid);
+	if (write_proc("/proc/self/setgroups", "deny") != 0 || write_proc("/proc/self/uid_map", text) != 0)
+		DIE("the phone's user namespace");
+	snprintf(text, sizeof text, "0 %ld 1\n", gid);
+	if (write_proc("/proc/self/gid_map", text) != 0)
+		DIE("the phone's user namespace");
+	if (mount(NULL, "/", NULL, MS_REC | MS_PRIVATE, NULL) != 0)
+		DIE("the phone's mount namespace");
+	snprintf(text, sizeof text, "lowerdir=/usr/lib,upperdir=%s/ovl/upper,workdir=%s/ovl/work",
+	         m->dir, m->dir);
+	if (mount("overlay", "/usr/lib", "overlay", 0, text) != 0)
+		DIE("/usr/lib/cuttlefish-common");
+	snprintf(from, sizeof from, "%s/group", m->dir);
+	if (mount(from, "/etc/group", NULL, MS_BIND, NULL) != 0)
+		DIE("the phone's /etc/group");
+	snprintf(from, sizeof from, "%s/bin/x86_64-linux-gnu/qemu/qemu-system-x86_64", m->cvd);
+	snprintf(to, sizeof to, "%s/qemu-real", m->dir);
+	if (mount(from, to, NULL, MS_BIND, NULL) != 0)
+		DIE("qemu, beside its wrapper");
+	snprintf(to, sizeof to, "%s/qemu-wrap", m->dir);
+	if (mount(to, from, NULL, MS_BIND, NULL) != 0)
+		DIE("qemu's wrapper");
+	if (link_up("lo") != 0)
+		DIE("the phone's loopback");
+	for (unsigned i = 0u; i < sizeof taps / sizeof taps[0]; i++) {
+		snprintf(name, sizeof name, taps[i], m->instance);
+		if (make_tap(name, i == 1u ? m->instance : 0) != 0)
+			DIE("a tap for the phone");
+	}
+	{
+		struct sockaddr_un at = { .sun_family = AF_UNIX };
+
+		snprintf(at.sun_path, sizeof at.sun_path, "%.90s/adb.sock", m->dir);
+		unlink(at.sun_path);
+		listener = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
+		if (listener < 0 || bind(listener, (struct sockaddr *)&at, sizeof at) != 0 ||
+		    listen(listener, 16) != 0)
+			DIE("adb's socket into the phone");
+	}
+	pid_t helper = fork();
+
+	if (helper == 0)
+		serve_adb(listener, m->instance, self);
+	if (helper < 0)
+		DIE("adb's relay into the phone");
+	close(listener);
+	if (unshare(CLONE_NEWUSER) != 0)
+		DIE("the user's own uid in the phone's namespace");
+	snprintf(text, sizeof text, "%ld 0 1\n", uid);
+	if (write_proc("/proc/self/setgroups", "deny") != 0 || write_proc("/proc/self/uid_map", text) != 0)
+		DIE("the user's own uid in the phone's namespace");
+	snprintf(text, sizeof text, "%ld 0 1\n", gid);
+	if (write_proc("/proc/self/gid_map", text) != 0)
+		DIE("the user's own gid in the phone's namespace");
+	if (chdir(m->cvd) != 0)
+		DIE("the Cuttlefish directory");
+	{
+		char        home[4400];
+		char        tmp[4400];
+		char        path[4200];
+		char        user[300];
+		char        instance[48];
+		char        images[4200];
+		char        gpu[64];
+		char        memory[48];
+		char        cpus[48];
+		const char *path_env = getenv("PATH");
+		const char *user_env = getenv("USER");
+		char        host_out[4300];
+		/* ANDROID_HOST_OUT the package: launch_cvd finds its host files
+		 * there, and in HOME without it. */
+		char       *envp[] = { home, tmp, path, user, host_out, NULL };
+		const char *argv[24];
+		unsigned    n = 0u;
+
+		snprintf(home, sizeof home, "HOME=%s", m->home);
+		snprintf(tmp, sizeof tmp, "TMPDIR=%s", m->tmp);
+		snprintf(path, sizeof path, "PATH=%s", path_env != NULL ? path_env : "/usr/bin:/bin");
+		snprintf(user, sizeof user, "USER=%s", user_env != NULL ? user_env : "user");
+		snprintf(host_out, sizeof host_out, "ANDROID_HOST_OUT=%s", m->cvd);
+		snprintf(bin, sizeof bin, "%s/bin/launch_cvd", m->cvd);
+		snprintf(instance, sizeof instance, "--base_instance_num=%d", m->instance);
+		snprintf(images, sizeof images, "--system_image_dir=%s", m->cvd);
+		snprintf(gpu, sizeof gpu, "--gpu_mode=%s", m->gpu);
+		argv[n++] = "launch_cvd";
+		argv[n++] = "--daemon=false";
+		argv[n++] = "--vm_manager=qemu_cli";
+		argv[n++] = "--report_anonymous_usage_stats=n";
+		argv[n++] = "--start_webrtc=false";
+		/* The security chip: KeyMint, Gatekeeper and the OEM lock on the
+		 * TPM 2.0 secure_env simulates, ms-tpm-20-ref, where launch_cvd
+		 * would put KeyMint and Gatekeeper in software. Neither can attest
+		 * a key on build 16968706: its remotely provisioned component
+		 * refuses every certificate request, "HAL info not available",
+		 * whichever KeyMint is chosen (project.md section 5.4). */
+		argv[n++] = "--secure_hals=keymint,gatekeeper,oemlock";
+		argv[n++] = m->direct ? "--resume=true" : "--resume=false";
+		/* Under TCG the guest's own boot check gives up on a slow service
+		 * -- "Dependencies not ready after 10 checks: Bluetooth", measured
+		 * 2026-12-01 -- and launch_cvd stops a boot that would finish; the
+		 * engine's boot limit judges instead. */
+		if (m->tcg)
+			argv[n++] = "--fail_fast=false";
+		argv[n++] = instance;
+		argv[n++] = images;
+		argv[n++] = gpu;
+		if (m->memory_mib != 0u) {
+			snprintf(memory, sizeof memory, "--memory_mb=%lu", m->memory_mib);
+			argv[n++] = memory;
+		}
+		if (m->cpus != 0u) {
+			snprintf(cpus, sizeof cpus, "--cpus=%lu", m->cpus);
+			argv[n++] = cpus;
+		}
+		argv[n] = NULL;
+		execve(bin, (char *const *)argv, envp);
+		DIE("launch_cvd");
+	}
+#undef DIE
+}
+
+/* passt behind the phone's mobile tap, for (network nat): in the host's
+ * namespace, for the one qemu that connects; the phone's address and its
+ * gateway the modem's, so passt's NAT and its map of the gateway to the
+ * host's loopback are the phone's. 0, or -1. */
+static int start_passt(hull_machine *m)
+{
+	char  sock[4400];
+	char  log[4400];
+	char  phone[32];
+	char  gateway[32];
+	pid_t parent = getpid();
+
+	mobile_net(m->instance, 1, phone, sizeof phone);
+	mobile_net(m->instance, 0, gateway, sizeof gateway);
+	snprintf(sock, sizeof sock, "%s/passt.sock", m->dir);
+	snprintf(log, sizeof log, "%s/passt.log", m->dir);
+	m->passt = fork();
+	if (m->passt < 0)
+		return -1;
+	if (m->passt == 0) {
+		int         null = open("/dev/null", O_RDONLY);
+		int         out = open(log, O_WRONLY | O_CREAT | O_TRUNC, 0600);
+		const char *argv[] = { "passt", "-f", "-1", "-q", "-s", sock, "-a", phone, "-n", "30",
+		                       "-g", gateway, NULL };
+
+		if (null < 0 || out < 0 || dup2(null, 0) < 0 || dup2(out, 1) < 0 || dup2(out, 2) < 0 ||
+		    prctl(PR_SET_PDEATHSIG, SIGKILL, 0L, 0L, 0L) != 0 || getppid() != parent)
+			_exit(126);
+		close_range(3u, ~0u, 0);
+		execvp("passt", (char *const *)argv);
+		_exit(127);
+	}
+	for (int i = 0; i < 100; i++) {
+		struct timespec tick = { 0, 50000000L };
+		struct stat     st;
+
+		if (stat(sock, &st) == 0 && S_ISSOCK(st.st_mode))
+			return 0;
+		if (waitpid(m->passt, NULL, WNOHANG) == m->passt) {
+			m->passt = 0;
+			return -1;
+		}
+		nanosleep(&tick, NULL);
+	}
+	return -1;
+}
+
+static void end_passt(hull_machine *m)
+{
+	if (m->passt > 0) {
+		kill(m->passt, SIGTERM);
+		waitpid(m->passt, NULL, 0);
+		m->passt = 0;
+	}
+}
+
+static hull_status cuttlefish_start(hull_core *core, hull_machine *m, hull_error *error)
+{
+	char               log[4400];
+	pid_t              parent = getpid();
+	struct sockaddr_in at = { .sin_family = AF_INET, .sin_addr.s_addr = htonl(INADDR_LOOPBACK) };
+	socklen_t          length = sizeof at;
+
+	(void)core;
+	m->server_port = free_port(15037, 15999, 1, 0);
+	if (m->server_port < 0)
+		return fail(error, HULL_ERR_RUNTIME, "no free port for the phone's adb");
+	if (take_instance(m) != 0)
+		return fail(error, HULL_ERR_RUNTIME, "no Cuttlefish instance number is free: 64 phones "
+		            "run, or their files under the runtime directory say so");
+	m->relay_listener = socket(AF_INET, SOCK_STREAM | SOCK_CLOEXEC, 0);
+	if (m->relay_listener < 0 || bind(m->relay_listener, (struct sockaddr *)&at, sizeof at) != 0 ||
+	    listen(m->relay_listener, 16) != 0 ||
+	    getsockname(m->relay_listener, (struct sockaddr *)&at, &length) != 0)
+		return fail(error, HULL_ERR_RUNTIME, "no loopback port for adb's way into the phone");
+	m->relay_port = ntohs(at.sin_port);
+	snprintf(m->serial, sizeof m->serial, "127.0.0.1:%d", m->relay_port);
+	if (m->nat && start_passt(m) != 0)
+		return fail(error, HULL_ERR_RUNTIME, "passt, the phone's way out under (network nat), "
+		            "could not be started: is it installed?");
+	/* launch_cvd's notice, in its own words, before the device starts: it
+	 * prints it to a stdout that is a file here, so it would reach its log
+	 * only as launch_cvd exits. */
+	host->log(m->core, 2, "Cuttlefish's launch_cvd says: By using this Android Virtual Device, "
+	          "you agree to Google Terms of Service (https://policies.google.com/terms). The "
+	          "Google Privacy Policy (https://policies.google.com/privacy) describes how Google "
+	          "handles information generated as you use Google Services.");
+	snprintf(log, sizeof log, "%s/cuttlefish.log", m->dir);
+	m->pid = fork();
+	if (m->pid < 0)
+		return fail(error, HULL_ERR_RUNTIME, "the phone could not be started");
+	if (m->pid == 0) {
+		int null = open("/dev/null", O_RDONLY);
+		int out = open(log, O_WRONLY | O_CREAT | O_TRUNC, 0600);
+
+		if (null < 0 || out < 0 || dup2(null, 0) < 0 || dup2(out, 1) < 0 || dup2(out, 2) < 0 ||
+		    setsid() < 0 || prctl(PR_SET_PDEATHSIG, SIGKILL, 0L, 0L, 0L) != 0 ||
+		    getppid() != parent || prctl(PR_SET_NO_NEW_PRIVS, 1L, 0L, 0L, 0L) != 0)
+			_exit(126);
+		close_range(3u, ~0u, 0);
+		cuttlefish_child(m);
+		_exit(126);
+	}
+	if (pthread_create(&m->relay_thread, NULL, relay_adb, m) != 0)
+		return fail(error, HULL_ERR_INTERNAL, "adb's relay could not start");
+	m->relaying = 1;
+	if (pthread_create(&m->reader, NULL, run_machine, m) != 0)
+		return fail(error, HULL_ERR_INTERNAL, "the machine's thread could not start");
+	m->reading = 1;
+	host->on_state(m->core, m, "running");
+	return HULL_OK;
+}
+
+static hull_status android_create(hull_core *core, hull_buf plan, hull_machine **out,
+                                  hull_error *error)
+{
+	return create_machine(core, plan, out, error, 0);
+}
+
+static hull_status cuttlefish_create(hull_core *core, hull_buf plan, hull_machine **out,
+                                     hull_error *error)
+{
+	return create_machine(core, plan, out, error, 1);
+}
+
 static hull_status android_start(hull_core *core, hull_machine *m, hull_error *error)
 {
 	char  log[4300];
 	pid_t parent = getpid();
 
-	(void)core;
+	if (m->cuttlefish)
+		return cuttlefish_start(core, m, error);
 	/* The console port even, its adb the next, in the emulator's range. */
 	m->console_port = free_port(5554, 5682, 2, 1);
 	m->server_port  = free_port(15037, 15999, 1, 0);
 	if (m->console_port < 0 || m->server_port < 0)
 		return fail(error, HULL_ERR_RUNTIME, "no free port for the emulator or its adb");
+	snprintf(m->serial, sizeof m->serial, "emulator-%d", m->console_port);
 	snprintf(log, sizeof log, "%s/emulator.log", m->dir);
 	m->pid = fork();
 	if (m->pid < 0)
@@ -1239,7 +2265,11 @@ static hull_status android_stop(hull_core *core, hull_machine *m, int timeout_ms
 	pthread_mutex_lock(&m->lock);
 	m->stopping = 1;
 	if (!m->done) {
-		if (m->paused && m->pid > 0)
+		if (m->paused && m->cuttlefish) {
+			int sig = SIGCONT;
+
+			each_in_namespace(m, signal_one, &sig);
+		} else if (m->paused && m->pid > 0)
 			kill(m->pid, SIGCONT);
 		if (m->shell > 0)
 			kill(m->shell, SIGTERM);
@@ -1262,10 +2292,22 @@ static hull_status android_destroy(hull_core *core, hull_machine *m, hull_error 
 	if (m->reading) {
 		android_stop(core, m, 0, error);
 		pthread_join(m->reader, NULL);
+	} else if (m->cuttlefish && m->pid > 0) {
+		end_cuttlefish(m);
 	} else if (m->pid > 0) {
 		kill(m->pid, SIGKILL);
 		waitpid(m->pid, NULL, 0);
 	}
+	if (m->relaying) {
+		set_done(m);
+		pthread_join(m->relay_thread, NULL);
+		m->relaying = 0;
+	}
+	if (m->relay_listener >= 0)
+		close(m->relay_listener);
+	end_passt(m);
+	if (m->instance_lock[0] != '\0')
+		unlink(m->instance_lock);
 	remove_dir(m);
 	release(m);
 	return HULL_OK;
@@ -1297,6 +2339,14 @@ static hull_status android_pause(hull_core *core, hull_machine *m, int paused, h
 
 	(void)core;
 	pthread_mutex_lock(&m->lock);
+	if (m->cuttlefish && !m->done && m->netns[0] != '\0') {
+		int sig = paused ? SIGSTOP : SIGCONT;
+
+		each_in_namespace(m, signal_one, &sig);
+		m->paused = paused;
+		pthread_mutex_unlock(&m->lock);
+		return HULL_OK;
+	}
 	gone = m->done || m->pid <= 0 || kill(m->pid, paused ? SIGSTOP : SIGCONT) != 0;
 	if (!gone)
 		m->paused = paused;
@@ -1409,11 +2459,17 @@ static hull_status android_exec(hull_core *core, hull_machine *m, hull_buf spec,
 		return count == 0u ? fail(error, HULL_ERR_UNSUPPORTED, "nothing was given to run") :
 		       fail(error, HULL_ERR_BUSY, "the phone has not finished booting");
 	}
-	snprintf(bin, sizeof bin, "%s/platform-tools/adb", m->sdk);
-	snprintf(serial, sizeof serial, "emulator-%d", m->console_port);
+	snprintf(bin, sizeof bin, "%s", m->adb_bin);
+	snprintf(serial, sizeof serial, "%s", m->serial);
 	argv[n++] = "adb";
 	argv[n++] = "-s";
 	argv[n++] = serial;
+	if (strcmp(words[0], "emu") == 0 && m->cuttlefish) {
+		for (unsigned i = 0u; i < count; i++)
+			free(words[i]);
+		return fail(error, HULL_ERR_UNSUPPORTED, "`emu` is the Android emulator's console, which "
+		            "a Cuttlefish phone has none of");
+	}
 	if (strcmp(words[0], "emu") == 0) {
 		argv[n++] = "emu";
 		for (unsigned i = 1u; i < count; i++)
@@ -1539,7 +2595,12 @@ static hull_status android_stats(hull_core *core, hull_machine *m, hull_buf *out
 	(void)core;
 	memset(&usage, 0, sizeof usage);
 	pthread_mutex_lock(&m->lock);
-	ok = !m->done && m->pid > 0 && hull_usage_add(m->pid, &usage) != 0;
+	if (m->cuttlefish && !m->done && m->netns[0] != '\0') {
+		each_in_namespace(m, count_one, &usage);
+		ok = 1;
+	} else {
+		ok = !m->done && m->pid > 0 && hull_usage_add(m->pid, &usage) != 0;
+	}
 	pthread_mutex_unlock(&m->lock);
 	if (!ok)
 		return fail(error, HULL_ERR_GONE, "the machine is not running");
@@ -1636,4 +2697,93 @@ const hull_engine *hull_engine_android_emulator(const hull_host_ops *host_ops)
 	if (host_ops != NULL)
 		host = host_ops;
 	return &engine;
+}
+
+/* Cuttlefish, AOSP's virtual device: the mobile class's second engine. */
+static const hull_cap_entry cuttlefish_entries[] = {
+	{ "source.cuttlefish.overlay", HULL_SUP_NATIVE,
+	  "a Cuttlefish host package and its device's images unpacked into one directory, "
+	  "cuttlefish:DIR; the phone's data is its machine's, gone with it", NULL },
+	{ "source.cuttlefish.direct",  HULL_SUP_NATIVE,
+	  "the phone's data kept between runs in (tuning (mobile (state DIR))), launch_cvd's "
+	  "working tree, resumed", NULL },
+	{ "projection.bind",    HULL_SUP_NATIVE,   "nothing projected: the images are the source's",
+	  NULL },
+	{ "writeback.none",     HULL_SUP_NATIVE,   NULL, NULL },
+	{ "command",            HULL_SUP_NATIVE,
+	  "by adb shell once Android has booted, its stdout and stderr the run's, its exit status "
+	  "the run's end; with none, the phone runs until it is stopped", NULL },
+	{ "workdir",            HULL_SUP_EMULATED, "a cd in the shell line, as adb shell starts in /",
+	  NULL },
+	{ "env",                HULL_SUP_EMULATED, "NAME=value before the command in the shell line",
+	  NULL },
+	{ "memory",             HULL_SUP_NATIVE,   "launch_cvd's --memory_mb, at least 1G", NULL },
+	{ "cpus",               HULL_SUP_NATIVE,   "launch_cvd's --cpus", NULL },
+	{ "mobile.gpu.auto",    HULL_SUP_NATIVE,   "launch_cvd's own --gpu_mode=auto", NULL },
+	{ "mobile.gpu.host",    HULL_SUP_REJECTED,
+	  "not yet: Cuttlefish's host GPU modes draw for its WebRTC display, which hull does not "
+	  "show", NULL },
+	{ "mobile.gpu.software", HULL_SUP_NATIVE,  "SwiftShader in the guest, --gpu_mode=guest_swiftshader",
+	  NULL },
+	{ "mobile.state.path",  HULL_SUP_NATIVE,
+	  "launch_cvd's working tree, its data kept there under (mutable direct)", NULL },
+	{ "volumes",            HULL_SUP_EMULATED,
+	  "copies, not shares: pushed into the phone once it has booted, a rw volume's guest "
+	  "pulled back over its host when the command ends; nothing deleted in either", NULL },
+	{ "ports",              HULL_SUP_EMULATED,
+	  "TCP at the machine's address, relayed to adb's forward into the phone once it has "
+	  "booted; UDP refused", NULL },
+	{ "network.nat",        HULL_SUP_NATIVE,
+	  "passt behind the phone's cellular data, the modem's call on its mobile tap; the gateway "
+	  "is the host's loopback", NULL },
+	{ "network.none",       HULL_SUP_NATIVE,
+	  "its taps in a network namespace of its own, leading nowhere", NULL },
+	{ "security.no_new_privs", HULL_SUP_NATIVE, "set on launch_cvd", NULL },
+	{ "on_disconnect.stop", HULL_SUP_NATIVE,   NULL, NULL },
+	{ "on_disconnect.keep", HULL_SUP_REJECTED,
+	  "not yet: launch_cvd is a child of the core, and dies with it", NULL },
+	{ "hostname",           HULL_SUP_REJECTED, "a phone's name is its build's", NULL },
+	{ NULL,                 HULL_SUP_NATIVE,   NULL, NULL },
+};
+
+static const hull_capabilities cuttlefish_caps = {
+	.struct_size    = sizeof (hull_capabilities),
+	.engine_name    = "cuttlefish",
+	.engine_version = "0.1",
+	.classes        = classes,
+	.entries        = cuttlefish_entries,
+	.media_types    = NULL,
+	.migration      = HULL_MIG_PINNED,
+	.arches         = arches,
+	.requires_root  = 0,
+};
+
+static const hull_engine_ops cuttlefish_ops = {
+	.struct_size = sizeof (hull_engine_ops),
+	.create      = cuttlefish_create,
+	.start       = android_start,
+	.stop        = android_stop,
+	.destroy     = android_destroy,
+	.signal      = android_signal,
+	.exec        = android_exec,
+	.stream_write = android_stream_write,
+	.stream_eof  = android_stream_eof,
+	.stream_close = android_stream_close,
+	.stats       = android_stats,
+	.pause       = android_pause,
+};
+
+static const hull_engine cuttlefish_engine = {
+	.struct_size = sizeof (hull_engine),
+	.abi_major   = HULL_ABI_MAJOR,
+	.abi_minor   = HULL_ABI_MINOR,
+	.caps        = &cuttlefish_caps,
+	.ops         = &cuttlefish_ops,
+};
+
+const hull_engine *hull_engine_cuttlefish(const hull_host_ops *host_ops)
+{
+	if (host_ops != NULL)
+		host = host_ops;
+	return &cuttlefish_engine;
 }
