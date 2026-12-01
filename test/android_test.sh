@@ -1,0 +1,134 @@
+#!/bin/sh
+# android_test.sh -- the mobile class (project.md section 5.4): an Android
+# phone run by the emulator of the user's own SDK. Not part of `make
+# check`, which needs no SDK: `make check-android` runs it, and says so
+# and passes where there is no SDK or no image to run. Its argument is
+# build/hull. It writes only under $BUILD_DIR/test/android, removed at its
+# start and left on failure; every run is under `timeout`, and the core is
+# the test's own, whose idle clock is a second.
+
+set -u
+
+hull=$(cd "$(dirname "$1")" && pwd)/$(basename "$1")
+dir=${BUILD_DIR:?}/test/android
+case $dir in
+*/test/android) ;;
+*) printf 'android: refusing to clear %s\n' "$dir"; exit 1 ;;
+esac
+rm -rf "$dir"
+mkdir -p "$dir/run"
+chmod 700 "$dir/run"
+root=$(cd "$dir" && pwd)
+XDG_RUNTIME_DIR=$root/run
+HULL_CORE_IDLE=1
+export XDG_RUNTIME_DIR HULL_CORE_IDLE
+unset DISPLAY
+
+cases=0
+failures=0
+fail() {
+	failures=$((failures + 1))
+	printf 'FAIL: %s\n' "$1"
+	printf '%s\n' "$2" | sed 's/^/    /'
+}
+# says NAME OUT WORD: OUT holds WORD.
+says() {
+	cases=$((cases + 1))
+	printf '%s\n' "$2" | grep -qF -- "$3" || fail "$1" "$2"
+}
+status() {
+	cases=$((cases + 1))
+	[ "$2" = "$3" ] || fail "$1: exited $2, wanted $3" "$4"
+}
+
+# The SDK the engine finds, and an x86_64 image in it.
+sdk=
+for try in "${ANDROID_SDK_ROOT:-}" "${ANDROID_HOME:-}" "$HOME/Android/Sdk"; do
+	if [ -n "$try" ] && [ -x "$try/emulator/emulator" ]; then
+		sdk=$try
+		break
+	fi
+done
+image=
+if [ -n "$sdk" ]; then
+	for d in "$sdk"/system-images/android-*/google_apis/x86_64; do
+		[ -d "$d" ] && image=$d
+	done
+fi
+if [ -z "$sdk" ] || [ -z "$image" ] || [ ! -w /dev/kvm ]; then
+	printf 'android: no SDK with an emulator, no x86_64 Google APIs image, or no /dev/kvm: not tried\n'
+	exit 0
+fi
+api=$(basename "$(dirname "$(dirname "$image")")" | sed 's/^android-//')
+source="android:$api/google_apis/x86_64"
+
+# The machine's directories and the emulator's processes, counted, so a
+# case can say nothing was left: the engine's directory under the run's
+# runtime dir, and an emulator whose AVD home is in it.
+leftovers() {
+	n=$(find "$root/run/hull" -maxdepth 1 -name 'android-*' 2>/dev/null | wc -l)
+	for p in $(pgrep -f 'qemu-system-x86_64-headless|emulator/emulator|adb.*fork-server' 2>/dev/null); do
+		tr '\0' '\n' < "/proc/$p/environ" 2>/dev/null | grep -q "^ANDROID_AVD_HOME=$root/" &&
+			n=$((n + 1))
+	done
+	printf '%s\n' "$n"
+}
+
+cd "$root" || exit 1
+
+# The plan: the class, its engine, the source of the user's SDK.
+printf '(machine (backend mobile) (source "%s") (memory "3G") (command "true"))\n' "$source" \
+	> "$root/plan.conf"
+out=$(timeout 60 "$hull" plan --explain -f plan.conf 2>&1)
+says "the plan is the emulator's" "$out" 'machine on android-emulator (mobile): ok'
+says "the source is the SDK's image" "$out" 'source.android.overlay: native'
+
+# A run: Android boots, the command's output is the run's, its exit status
+# the run's end; env and workdir reach the shell.
+printf '%s\n' "(machine (backend mobile) (source \"$source\") (memory \"3G\")" \
+	'  (workdir "/data/local/tmp") (env (GREETING "hello from"))' \
+	'  (command "sh" "-c" "echo $GREETING $(getprop ro.product.model) in $(pwd); echo err >&2; exit 7"))' \
+	> "$root/run.conf"
+out=$(timeout 400 "$hull" run -f run.conf 2> "$root/run.err")
+code=$?
+status "a phone's command ends the run with its status" "$code" 7 "$out $(cat "$root/run.err")"
+says "its stdout is the run's, env and workdir reaching the shell" "$out" \
+	'hello from sdk_gphone64_x86_64 in /data/local/tmp'
+says "its stderr is the run's stderr" "$(cat "$root/run.err")" 'err'
+cases=$((cases + 1))
+[ "$(leftovers)" = 0 ] || fail "the run left its directory or emulator" "$(ls "$root/run/hull")"
+
+# A phone with no command runs until it is stopped.
+printf '(machine (backend mobile) (source "%s") (memory "3G"))\n' "$source" \
+	> "$root/keep.conf"
+timeout 400 "$hull" run -f keep.conf > "$root/keep.out" 2>&1 &
+keep=$!
+tries=0
+until timeout 10 "$hull" ps 2>/dev/null | grep -q 'running' || [ "$tries" -ge 60 ]; do
+	tries=$((tries + 1))
+	sleep 1
+done
+out=$(timeout 10 "$hull" ps 2>&1)
+says "a phone with no command is held running" "$out" 'android-emulator'
+id=$(printf '%s\n' "$out" | awk '/android-emulator/ { print $1; exit }')
+timeout 60 "$hull" stop "$id" > /dev/null 2>&1
+wait "$keep" 2> /dev/null
+cases=$((cases + 1))
+[ "$(leftovers)" = 0 ] || fail "a stopped phone left its directory or emulator" "$(ls "$root/run/hull")"
+
+# Refusals, each naming what to do.
+printf '(machine (backend mobile) (source "android:999/google_apis/x86_64") (command "true"))\n' \
+	> "$root/missing.conf"
+out=$(timeout 60 "$hull" run -f missing.conf 2>&1)
+says "a missing image names the sdkmanager line" "$out" 'sdkmanager "system-images;android-999;google_apis;x86_64"'
+printf '(machine (backend mobile) (source "android:%s/google_apis/arm64-v8a") (command "true"))\n' \
+	"$api" > "$root/arm.conf"
+out=$(timeout 60 "$hull" run -f arm.conf 2>&1)
+says "an arm64 image is refused, saying why" "$out" 'arm64 one it refuses'
+printf '(machine (backend mobile) (source "android:../../etc/x86_64") (command "true"))\n' \
+	> "$root/escape.conf"
+out=$(timeout 60 "$hull" run -f escape.conf 2>&1)
+says "a source that climbs out of the SDK is refused" "$out" 'android:API/TAG/ABI'
+
+printf 'android: %d cases, %d failed\n' "$cases" "$failures"
+[ "$failures" = 0 ]

@@ -1,0 +1,976 @@
+/*
+ * android.c -- the mobile class's first engine: an Android phone run by
+ * Google's emulator from the user's own SDK (project.md section 5.4).
+ *
+ * The machine's directory, under the user's runtime directory, holds an
+ * AVD hull writes itself -- a config.ini naming the SDK's system image --
+ * and the HOME and TMPDIR the emulator and adb are given, so nothing of
+ * the user's ~/.android is read or written. The emulator runs headless
+ * (or in its own window under (display window)); an adb server of the
+ * machine's own, on a port of its own, reaches it, since the server on
+ * 5037 is whoever else's on the host. Once Android says
+ * sys.boot_completed, the command runs by `adb shell`: its stdout and
+ * stderr are the machine's, its exit status the machine's end. With no
+ * command the phone runs until it is stopped.
+ */
+
+#define _GNU_SOURCE
+
+#include <errno.h>
+#include <fcntl.h>
+#include <ftw.h>
+#include <netinet/in.h>
+#include <pthread.h>
+#include <signal.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/prctl.h>
+#include <sys/socket.h>
+#include <sys/stat.h>
+#include <sys/wait.h>
+#include <time.h>
+#include <unistd.h>
+
+#include "access.h"
+#include "builtin.h"
+#include "usage.h"
+
+#define MAX_ARGS   64u
+#define MAX_ENV    64u
+#define BOOT_LIMIT 300   /* seconds for Android to say it booted */
+
+static const hull_host_ops *host;
+
+struct hull_machine {
+	hull_core      *core;
+	char            dir[4096];       /* the machine's own, made here */
+	char            sdk[4096];       /* the user's SDK */
+	char            image[600];      /* system-images/android-API/TAG/ABI/, under sdk */
+	char            api[16];
+	char            tag[64];
+	char            abi[16];
+	char           *argv[MAX_ARGS + 1u];   /* the command; none: a phone kept running */
+	char           *envp[MAX_ENV + 1u];
+	char           *workdir;
+	unsigned long   memory_mib;
+	unsigned long   cpus;
+	char           *display;         /* (display window): the run's X display */
+	char           *xauthority;
+	int             console_port;    /* the emulator's console; its adb is the next */
+	int             server_port;     /* the adb server of this machine's own */
+	pid_t           pid;             /* the emulator */
+	int             reaped;          /* and it has been waited for */
+	pid_t           shell;           /* `adb shell`, while the command runs */
+	pthread_t       reader;
+	int             reading;
+	pthread_mutex_t lock;
+	pthread_cond_t  done_cond;
+	int             done;
+	int             stopping;
+	int             paused;
+};
+
+static hull_status fail(hull_error *error, hull_status code, const char *detail)
+{
+	if (error != NULL) {
+		error->code   = code;
+		error->detail = detail;
+	}
+	return code;
+}
+
+static void release(hull_machine *m)
+{
+	for (unsigned i = 0u; i < MAX_ARGS && m->argv[i] != NULL; i++)
+		free(m->argv[i]);
+	for (unsigned i = 0u; i < MAX_ENV && m->envp[i] != NULL; i++)
+		free(m->envp[i]);
+	free(m->workdir);
+	free(m->display);
+	free(m->xauthority);
+	pthread_mutex_destroy(&m->lock);
+	pthread_cond_destroy(&m->done_cond);
+	free(m);
+}
+
+/* The user's SDK: $ANDROID_SDK_ROOT, else $ANDROID_HOME, else ~/Android/Sdk,
+ * the first that holds an emulator. 0, or -1. */
+static int find_sdk(hull_machine *m)
+{
+	const char *home = getenv("HOME");
+	const char *tries[] = { getenv("ANDROID_SDK_ROOT"), getenv("ANDROID_HOME"), NULL };
+	char        fallback[4096];
+	char        emulator[4200];
+
+	if (home != NULL) {
+		snprintf(fallback, sizeof fallback, "%s/Android/Sdk", home);
+		tries[2] = fallback;
+	}
+	for (unsigned i = 0u; i < 3u; i++) {
+		if (tries[i] == NULL || tries[i][0] != '/')
+			continue;
+		snprintf(emulator, sizeof emulator, "%s/emulator/emulator", tries[i]);
+		if (access(emulator, X_OK) == 0) {
+			snprintf(m->sdk, sizeof m->sdk, "%s", tries[i]);
+			return 0;
+		}
+	}
+	return -1;
+}
+
+/* A word of the source: letters, digits, '_' and '-' alone, so it names a
+ * directory of the SDK and nothing above it. */
+static int plain_word(const char *s, size_t n)
+{
+	if (n == 0u)
+		return 0;
+	for (size_t i = 0u; i < n; i++)
+		if (!((s[i] >= 'a' && s[i] <= 'z') || (s[i] >= 'A' && s[i] <= 'Z') ||
+		      (s[i] >= '0' && s[i] <= '9') || s[i] == '_' || s[i] == '-' || s[i] == '.'))
+			return 0;
+	return s[0] != '.';
+}
+
+/* `android:API/TAG/ABI`, the SDK's system-images/android-API/TAG/ABI. */
+static const char *read_source(hull_machine *m, const char *source)
+{
+	static char why[1024];
+	const char *api = source + 8;
+	const char *tag = strchr(api, '/');
+	const char *abi = tag != NULL ? strchr(tag + 1, '/') : NULL;
+	char        path[4800];
+	struct stat st;
+
+	if (strncmp(source, "android:", 8u) != 0 || tag == NULL || abi == NULL ||
+	    !plain_word(api, (size_t)(tag - api)) || !plain_word(tag + 1, (size_t)(abi - tag - 1)) ||
+	    !plain_word(abi + 1, strlen(abi + 1)) || (size_t)(tag - api) >= sizeof m->api ||
+	    (size_t)(abi - tag - 1) >= sizeof m->tag)
+		return "an Android source is android:API/TAG/ABI, as android:36/google_apis/x86_64";
+	if (strcmp(abi + 1, "x86_64") != 0 && strcmp(abi + 1, "x86") != 0)
+		return "the emulator runs an x86_64 or x86 system image on this host; an arm64 one it "
+		       "refuses, and an x86_64 image runs an app's ARM code itself";
+	memcpy(m->api, api, (size_t)(tag - api));
+	memcpy(m->tag, tag + 1, (size_t)(abi - tag - 1));
+	snprintf(m->abi, sizeof m->abi, "%s", abi + 1);
+	snprintf(m->image, sizeof m->image, "system-images/android-%s/%s/%s/", m->api, m->tag, abi + 1);
+	if (find_sdk(m) != 0)
+		return "no Android SDK with its emulator: set ANDROID_SDK_ROOT, or install it in "
+		       "~/Android/Sdk (hull fetches none, its licence being yours to accept)";
+	snprintf(path, sizeof path, "%s/%s", m->sdk, m->image);
+	if (stat(path, &st) != 0 || !S_ISDIR(st.st_mode)) {
+		snprintf(why, sizeof why, "the SDK has no %s: sdkmanager \"system-images;android-%s;%s;%s\"",
+		         m->image, m->api, m->tag, abi + 1);
+		return why;
+	}
+	return NULL;
+}
+
+static const char *read_plan(hull_machine *m, const hull_sexpr_doc *doc,
+                             const hull_sexpr_form *machine)
+{
+	hull_sexpr_form entry;
+	hull_sexpr_form item;
+	char           *source = hull_access_value(doc, machine, "source");
+	const char     *why;
+	unsigned        n = 0u;
+
+	if (source == NULL)
+		return "the plan names no source";
+	why = read_source(m, source);
+	free(source);
+	if (why != NULL)
+		return why;
+	m->workdir = hull_access_value(doc, machine, "workdir");
+	{
+		char           *display = hull_access_value(doc, machine, "display");
+		hull_sexpr_form top;
+		hull_sexpr_form screen;
+
+		if (display != NULL && strcmp(display, "window") == 0) {
+			if (!hull_sexpr_first(doc, &top) || !hull_access_find(doc, &top, "screen", &screen) ||
+			    (m->display = hull_access_value(doc, &screen, "display")) == NULL) {
+				free(display);
+				return "(display window) needs an X display, and the run gave none: DISPLAY is "
+				       "not set where hull ran";
+			}
+			m->xauthority = hull_access_value(doc, &screen, "xauthority");
+		}
+		free(display);
+	}
+	{
+		char *memory = hull_access_value(doc, machine, "memory");
+
+		if (memory != NULL) {
+			char         *end;
+			unsigned long v = strtoul(memory, &end, 10);
+
+			m->memory_mib = *end == 'G' || *end == 'g' ? v * 1024u :
+			                *end == 'M' || *end == 'm' ? v :
+			                *end == '\0' ? v / (1024u * 1024u) : 0u;
+			free(memory);
+			if (m->memory_mib < 1024u)
+				return "an Android phone here is given at least 1G of memory";
+		}
+	}
+	{
+		char *cpus = hull_access_value(doc, machine, "cpus");
+
+		if (cpus != NULL) {
+			m->cpus = strtoul(cpus, NULL, 10);
+			free(cpus);
+		}
+	}
+	if (hull_access_find(doc, machine, "command", &entry)) {
+		hull_sexpr_child(doc, &entry, &item);
+		while (hull_sexpr_next(doc, &item, &item)) {
+			if (n == MAX_ARGS)
+				return "the command has too many arguments";
+			if ((m->argv[n++] = hull_access_text(doc, &item)) == NULL)
+				return "an argument holds a NUL byte";
+		}
+	}
+	n = 0u;
+	if (hull_access_find(doc, machine, "env", &entry)) {
+		hull_sexpr_child(doc, &entry, &item);
+		while (hull_sexpr_next(doc, &item, &item)) {
+			hull_sexpr_form name;
+			hull_sexpr_form value;
+			char           *key;
+			char           *text;
+
+			if (n == MAX_ENV)
+				return "env has too many names";
+			hull_sexpr_child(doc, &item, &name);
+			hull_sexpr_next(doc, &name, &value);
+			key  = hull_access_text(doc, &name);
+			text = hull_access_text(doc, &value);
+			if (key != NULL && text != NULL && plain_word(key, strlen(key)) &&
+			    strchr(key, '.') == NULL &&
+			    (m->envp[n] = malloc(strlen(key) + strlen(text) + 2u)) != NULL)
+				sprintf(m->envp[n], "%s=%s", key, text);
+			free(key);
+			free(text);
+			if (m->envp[n++] == NULL)
+				return "an env name is not a shell variable's name";
+		}
+	}
+	return NULL;
+}
+
+static int write_file(const char *path, const char *text)
+{
+	int    fd = open(path, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0600);
+	size_t length = strlen(text);
+	int    ok = fd >= 0 && write(fd, text, length) == (ssize_t)length;
+
+	if (fd >= 0 && close(fd) != 0)
+		ok = 0;
+	return ok ? 0 : -1;
+}
+
+/* The machine's directory under the user's runtime directory: home/,
+ * tmp/ and the AVD, avd/hull.ini and avd/hull.avd/config.ini. */
+static const char *make_dir(hull_machine *m)
+{
+	const char     *runtime = getenv("XDG_RUNTIME_DIR");
+	static unsigned counter;
+	char            path[4300];
+	char            text[8192];
+
+	if (runtime == NULL || runtime[0] != '/')
+		return "XDG_RUNTIME_DIR is not set";
+	snprintf(path, sizeof path, "%s/hull", runtime);
+	mkdir(path, 0700);
+	snprintf(m->dir, sizeof m->dir, "%s/hull/android-%ld-%u", runtime, (long)getpid(),
+	         __atomic_add_fetch(&counter, 1u, __ATOMIC_RELAXED));
+	if (mkdir(m->dir, 0700) != 0) {
+		m->dir[0] = '\0';
+		return "the machine's directory cannot be made";
+	}
+	static const char *const subdirs[] = { "home", "tmp", "avd", "avd/hull.avd" };
+	for (unsigned i = 0u; i < sizeof subdirs / sizeof subdirs[0]; i++) {
+		snprintf(path, sizeof path, "%s/%s", m->dir, subdirs[i]);
+		if (mkdir(path, 0700) != 0)
+			return "the machine's directory cannot be made";
+	}
+	snprintf(path, sizeof path, "%s/avd/hull.ini", m->dir);
+	snprintf(text, sizeof text, "avd.ini.encoding=UTF-8\npath=%s/avd/hull.avd\ntarget=android-%s\n",
+	         m->dir, m->api);
+	if (write_file(path, text) != 0)
+		return "the machine's device cannot be written";
+	/* A phone's shape: a 1080x2400 screen at 420 dpi, its sensors and
+	 * radios, as an emulator's default phone has them. */
+	snprintf(text, sizeof text,
+	         "abi.type=%s\nhw.cpu.arch=%s\nimage.sysdir.1=%s\ntag.id=%s\n"
+	         "hw.lcd.width=1080\nhw.lcd.height=2400\nhw.lcd.density=420\n"
+	         "hw.ramSize=%lu\nhw.cpu.ncore=%lu\nhw.keyboard=yes\nhw.mainKeys=no\n"
+	         "hw.gpu.enabled=yes\nhw.gpu.mode=swiftshader_indirect\n"
+	         "disk.dataPartition.size=4G\nPlayStore.enabled=false\n"
+	         "hw.accelerometer=yes\nhw.gyroscope=yes\nhw.sensors.orientation=yes\n"
+	         "hw.sensors.proximity=yes\nhw.sensors.light=yes\nhw.sensors.magnetic_field=yes\n"
+	         "hw.gps=yes\nhw.battery=yes\nhw.camera.back=emulated\nhw.camera.front=emulated\n"
+	         "fastboot.forceColdBoot=yes\n",
+	         m->abi, m->abi, m->image, m->tag,
+	         m->memory_mib != 0u ? m->memory_mib : 2048u, m->cpus != 0u ? m->cpus : 2u);
+	snprintf(path, sizeof path, "%s/avd/hull.avd/config.ini", m->dir);
+	if (write_file(path, text) != 0)
+		return "the machine's device cannot be written";
+	return NULL;
+}
+
+static int remove_one(const char *path, const struct stat *st, int kind, struct FTW *at)
+{
+	(void)st;
+	(void)at;
+	return kind == FTW_DP ? rmdir(path) : unlink(path);
+}
+
+/* The directory this engine made, whole: the emulator writes files there
+ * (its data, its caches, its locks) whose names no one lists, so the
+ * directory is vouched for instead -- made here, under the runtime
+ * directory, its name this engine's. */
+static void remove_dir(hull_machine *m)
+{
+	const char *runtime = getenv("XDG_RUNTIME_DIR");
+	char        mine[4200];
+
+	if (m->dir[0] == '\0' || runtime == NULL || runtime[0] != '/')
+		return;
+	snprintf(mine, sizeof mine, "%s/hull/android-", runtime);
+	if (strncmp(m->dir, mine, strlen(mine)) == 0 && strstr(m->dir, "/..") == NULL)
+		nftw(m->dir, remove_one, 16, FTW_DEPTH | FTW_PHYS);
+	m->dir[0] = '\0';
+}
+
+/* A local TCP port nobody holds now, from `from` up, stepping `step`. */
+static int free_port(int from, int to, int step, int pair)
+{
+	for (int port = from; port <= to; port += step) {
+		int ok = 1;
+
+		for (int k = 0; k <= pair && ok; k++) {
+			int                fd = socket(AF_INET, SOCK_STREAM | SOCK_CLOEXEC, 0);
+			struct sockaddr_in at = { .sin_family = AF_INET,
+			                          .sin_addr.s_addr = htonl(INADDR_LOOPBACK),
+			                          .sin_port = htons((uint16_t)(port + k)) };
+
+			ok = fd >= 0 && bind(fd, (struct sockaddr *)&at, sizeof at) == 0;
+			if (fd >= 0)
+				close(fd);
+		}
+		if (ok)
+			return port;
+	}
+	return -1;
+}
+
+/* The environment the emulator and adb run in: the machine's own HOME,
+ * TMPDIR, AVD home and adb server, the SDK's; DISPLAY for a window. */
+static void child_env(const hull_machine *m, char **envp, char store[8][4400])
+{
+	const char *path = getenv("PATH");
+	unsigned    n = 0u;
+
+	snprintf(store[0], sizeof store[0], "HOME=%s/home", m->dir);
+	snprintf(store[1], sizeof store[1], "TMPDIR=%s/tmp", m->dir);
+	snprintf(store[2], sizeof store[2], "ANDROID_AVD_HOME=%s/avd", m->dir);
+	snprintf(store[3], sizeof store[3], "ANDROID_SDK_ROOT=%s", m->sdk);
+	snprintf(store[4], sizeof store[4], "ANDROID_ADB_SERVER_PORT=%d", m->server_port);
+	snprintf(store[5], sizeof store[5], "PATH=%s", path != NULL ? path : "/usr/bin:/bin");
+	for (; n < 6u; n++)
+		envp[n] = store[n];
+	if (m->display != NULL) {
+		snprintf(store[6], sizeof store[6], "DISPLAY=%s", m->display);
+		envp[n++] = store[6];
+		if (m->xauthority != NULL) {
+			snprintf(store[7], sizeof store[7], "XAUTHORITY=%s", m->xauthority);
+			envp[n++] = store[7];
+		}
+	}
+	envp[n] = NULL;
+}
+
+/* adb with the machine's server and device, argv after the serial; its
+ * stdout into `out` (NULL: discarded). Its exit status, or -1. */
+static int adb(const hull_machine *m, char *out, size_t cap, const char *const *args)
+{
+	char        env_store[8][4400];
+	char       *envp[10];
+	char        bin[4200];
+	char        serial[40];
+	const char *argv[16];
+	unsigned    n = 0u;
+	int         pipe_fds[2];
+	pid_t       pid;
+	int         status;
+	size_t      at = 0u;
+
+	snprintf(bin, sizeof bin, "%s/platform-tools/adb", m->sdk);
+	snprintf(serial, sizeof serial, "emulator-%d", m->console_port);
+	argv[n++] = "adb";
+	argv[n++] = "-s";
+	argv[n++] = serial;
+	for (; *args != NULL && n < 15u; args++)
+		argv[n++] = *args;
+	argv[n] = NULL;
+	child_env(m, envp, env_store);
+	if (pipe2(pipe_fds, O_CLOEXEC) != 0)
+		return -1;
+	if ((pid = fork()) == 0) {
+		int null = open("/dev/null", O_RDWR);
+
+		dup2(null, 0);
+		dup2(out != NULL ? pipe_fds[1] : null, 1);
+		dup2(null, 2);
+		execve(bin, (char *const *)argv, envp);
+		_exit(127);
+	}
+	close(pipe_fds[1]);
+	if (pid < 0) {
+		close(pipe_fds[0]);
+		return -1;
+	}
+	for (ssize_t got; out != NULL && at + 1u < cap &&
+	                  (got = read(pipe_fds[0], out + at, cap - 1u - at)) > 0;)
+		at += (size_t)got;
+	if (out != NULL)
+		out[at] = '\0';
+	close(pipe_fds[0]);
+	while (waitpid(pid, &status, 0) < 0 && errno == EINTR)
+		;
+	return WIFEXITED(status) ? WEXITSTATUS(status) : -1;
+}
+
+/* `s` single-quoted for Android's shell. */
+static void quote(char *out, size_t cap, size_t *at, const char *s)
+{
+	if (*at + 1u < cap)
+		out[(*at)++] = '\'';
+	for (; *s != '\0' && *at + 5u < cap; s++) {
+		if (*s == '\'') {
+			memcpy(out + *at, "'\\''", 4u);
+			*at += 4u;
+		} else {
+			out[(*at)++] = *s;
+		}
+	}
+	if (*at + 1u < cap)
+		out[(*at)++] = '\'';
+	out[*at] = '\0';
+}
+
+/* The command as one line of Android's shell: cd to the workdir, the env,
+ * the words each quoted. */
+static void shell_line(const hull_machine *m, char *out, size_t cap)
+{
+	size_t at = 0u;
+
+	out[0] = '\0';
+	at += (size_t)snprintf(out, cap, "cd ");
+	quote(out, cap, &at, m->workdir != NULL ? m->workdir : "/");
+	at += (size_t)snprintf(out + at, cap - at, " && ");
+	for (unsigned i = 0u; i < MAX_ENV && m->envp[i] != NULL; i++) {
+		const char *eq = strchr(m->envp[i], '=');
+
+		at += (size_t)snprintf(out + at, cap - at, "%.*s=", (int)(eq - m->envp[i]), m->envp[i]);
+		quote(out, cap, &at, eq + 1);
+		at += (size_t)snprintf(out + at, cap - at, " ");
+	}
+	at += (size_t)snprintf(out + at, cap - at, "exec ");
+	for (unsigned i = 0u; i < MAX_ARGS && m->argv[i] != NULL; i++) {
+		if (i > 0u && at + 1u < cap)
+			out[at++] = ' ';
+		quote(out, cap, &at, m->argv[i]);
+	}
+}
+
+static void set_done(hull_machine *m)
+{
+	pthread_mutex_lock(&m->lock);
+	m->done = 1;
+	pthread_cond_broadcast(&m->done_cond);
+	pthread_mutex_unlock(&m->lock);
+}
+
+/* Whether the emulator has ended, reaping it once: a pid waited for is
+ * not asked again, nor signalled. */
+static int emulator_gone(hull_machine *m)
+{
+	int   status;
+	pid_t got;
+
+	if (m->reaped)
+		return 1;
+	got = waitpid(m->pid, &status, WNOHANG);
+	if (got == m->pid || (got < 0 && errno == ECHILD))
+		m->reaped = 1;
+	return m->reaped;
+}
+
+/* The command by `adb shell`, its stdout and stderr handed on as the
+ * machine's. Its exit status, or -1. */
+static int run_command(hull_machine *m)
+{
+	char        env_store[8][4400];
+	char       *envp[10];
+	char        bin[4200];
+	char        serial[40];
+	char        line[65536];
+	int         out[2];
+	int         err[2];
+	int         status;
+	pid_t       pid;
+
+	snprintf(bin, sizeof bin, "%s/platform-tools/adb", m->sdk);
+	snprintf(serial, sizeof serial, "emulator-%d", m->console_port);
+	shell_line(m, line, sizeof line);
+	child_env(m, envp, env_store);
+	if (pipe2(out, O_CLOEXEC) != 0)
+		return -1;
+	if (pipe2(err, O_CLOEXEC) != 0) {
+		close(out[0]);
+		close(out[1]);
+		return -1;
+	}
+	pid = fork();
+	if (pid == 0) {
+		int null = open("/dev/null", O_RDONLY);
+		char *const argv[] = { "adb", "-s", serial, "shell", "-T", "--", line, NULL };
+
+		dup2(null, 0);
+		dup2(out[1], 1);
+		dup2(err[1], 2);
+		execve(bin, argv, envp);
+		_exit(127);
+	}
+	close(out[1]);
+	close(err[1]);
+	if (pid < 0) {
+		close(out[0]);
+		close(err[0]);
+		return -1;
+	}
+	pthread_mutex_lock(&m->lock);
+	m->shell = pid;
+	pthread_mutex_unlock(&m->lock);
+	/* Both pipes drained as they fill, by poll-free alternation: each read
+	 * is a pipe's whole buffer or nothing waiting, so neither fills. */
+	{
+		int open_fds = 2;
+		int fds[2] = { out[0], err[0] };
+
+		for (int i = 0; i < 2; i++)
+			fcntl(fds[i], F_SETFL, O_NONBLOCK);
+		while (open_fds > 0) {
+			int any = 0;
+
+			for (int i = 0; i < 2; i++) {
+				uint8_t buffer[16384];
+				ssize_t got;
+
+				if (fds[i] < 0)
+					continue;
+				got = read(fds[i], buffer, sizeof buffer);
+				if (got > 0) {
+					host->on_data(m->core, NULL, i + 1, buffer, (size_t)got);
+					any = 1;
+				} else if (got == 0) {
+					close(fds[i]);
+					fds[i] = -1;
+					open_fds--;
+				}
+			}
+			if (!any && open_fds > 0) {
+				struct timespec pause = { 0, 20000000L };
+
+				nanosleep(&pause, NULL);
+			}
+		}
+	}
+	while (waitpid(pid, &status, 0) < 0 && errno == EINTR)
+		;
+	pthread_mutex_lock(&m->lock);
+	m->shell = 0;
+	pthread_mutex_unlock(&m->lock);
+	return WIFEXITED(status) ? WEXITSTATUS(status) : -1;
+}
+
+/* The emulator ended by the console's kill, else TERM, else KILL. */
+static void end_emulator(hull_machine *m)
+{
+	const char *const kill_args[] = { "emu", "kill", NULL };
+	struct timespec   tick = { 0, 100000000L };
+
+	adb(m, NULL, 0u, kill_args);
+	for (int i = 0; i < 100 && !emulator_gone(m); i++)
+		nanosleep(&tick, NULL);
+	if (!emulator_gone(m)) {
+		kill(m->pid, SIGTERM);
+		for (int i = 0; i < 50 && !emulator_gone(m); i++)
+			nanosleep(&tick, NULL);
+		if (!emulator_gone(m)) {
+			kill(m->pid, SIGKILL);
+			waitpid(m->pid, NULL, 0);
+			m->reaped = 1;
+		}
+	}
+	/* What it left in its process group, its own since its setsid: the
+	 * watchdog it starts, `emulator -kill PID -sleep 20`, outlived it by
+	 * a second, measured 2026-12-01. A group's id is not reused while a
+	 * member lives, so this reaches this machine's processes alone. */
+	kill(-m->pid, SIGKILL);
+}
+
+static void end_server(hull_machine *m)
+{
+	char        env_store[8][4400];
+	char       *envp[10];
+	char        bin[4200];
+	pid_t       pid;
+
+	snprintf(bin, sizeof bin, "%s/platform-tools/adb", m->sdk);
+	child_env(m, envp, env_store);
+	if ((pid = fork()) == 0) {
+		char *const argv[] = { "adb", "kill-server", NULL };
+		int         null = open("/dev/null", O_RDWR);
+
+		dup2(null, 0);
+		dup2(null, 1);
+		dup2(null, 2);
+		execve(bin, argv, envp);
+		_exit(127);
+	}
+	if (pid > 0)
+		waitpid(pid, NULL, 0);
+}
+
+/* Boot, then the command, then the end: the machine's life on a thread
+ * of its own. */
+static void *run_machine(void *arg)
+{
+	hull_machine     *m = arg;
+	const char *const boot_args[] = { "shell", "getprop", "sys.boot_completed", NULL };
+	struct timespec   started;
+	struct timespec   now;
+	struct timespec   tick = { 1, 0 };
+	char              said[64];
+	int               booted = 0;
+	int               code = -1;
+
+	clock_gettime(CLOCK_MONOTONIC, &started);
+	for (;;) {
+		pthread_mutex_lock(&m->lock);
+		int stopping = m->stopping;
+		pthread_mutex_unlock(&m->lock);
+
+		if (stopping || emulator_gone(m))
+			break;
+		if (adb(m, said, sizeof said, boot_args) == 0 && said[0] == '1') {
+			booted = 1;
+			break;
+		}
+		clock_gettime(CLOCK_MONOTONIC, &now);
+		if (now.tv_sec - started.tv_sec > BOOT_LIMIT)
+			break;
+		nanosleep(&tick, NULL);
+	}
+	if (booted) {
+		if (m->argv[0] != NULL) {
+			code = run_command(m);
+		} else {
+			/* A phone kept running: until it is stopped or ends. */
+			for (;;) {
+				pthread_mutex_lock(&m->lock);
+				int stopping = m->stopping;
+				pthread_mutex_unlock(&m->lock);
+
+				if (stopping || emulator_gone(m))
+					break;
+				nanosleep(&tick, NULL);
+			}
+			code = 0;
+		}
+	} else if (!m->stopping) {
+		host->log(m->core, 3, "the Android emulator did not boot within five minutes, or ended "
+		          "before it did: its log is emulator.log in the machine's directory");
+	}
+	end_emulator(m);
+	end_server(m);
+	set_done(m);
+	if (code >= 0)
+		host->on_exit(m->core, m, NULL, code, 0);
+	else
+		host->on_exit(m->core, m, NULL, -1, m->stopping ? SIGTERM : SIGKILL);
+	host->on_state(m->core, m, "stopped");
+	return NULL;
+}
+
+static hull_status android_create(hull_core *core, hull_buf plan, hull_machine **out,
+                                  hull_error *error)
+{
+	static char     said[512];
+	hull_sexpr_doc  doc;
+	hull_sexpr_form machine;
+	hull_machine   *m;
+	const char     *reason;
+
+	*out = NULL;
+	if (!hull_access_machine(&doc, plan.data, plan.len, &machine))
+		return fail(error, HULL_ERR_UNSUPPORTED, "the plan is not canonical");
+	if ((m = calloc(1u, sizeof *m)) == NULL)
+		return fail(error, HULL_ERR_INTERNAL, "out of memory");
+	m->core = core;
+	m->pid  = -1;
+	pthread_mutex_init(&m->lock, NULL);
+	pthread_cond_init(&m->done_cond, NULL);
+	if ((reason = read_plan(m, &doc, &machine)) == NULL)
+		reason = make_dir(m);
+	if (reason != NULL) {
+		snprintf(said, sizeof said, "%s", reason);
+		remove_dir(m);
+		release(m);
+		return fail(error, HULL_ERR_RUNTIME, said);
+	}
+	*out = m;
+	return HULL_OK;
+}
+
+static hull_status android_start(hull_core *core, hull_machine *m, hull_error *error)
+{
+	char  log[4300];
+	pid_t parent = getpid();
+
+	(void)core;
+	/* The console port even, its adb the next, in the emulator's range. */
+	m->console_port = free_port(5554, 5682, 2, 1);
+	m->server_port  = free_port(15037, 15999, 1, 0);
+	if (m->console_port < 0 || m->server_port < 0)
+		return fail(error, HULL_ERR_RUNTIME, "no free port for the emulator or its adb");
+	snprintf(log, sizeof log, "%s/emulator.log", m->dir);
+	m->pid = fork();
+	if (m->pid < 0)
+		return fail(error, HULL_ERR_RUNTIME, "the emulator could not be started");
+	if (m->pid == 0) {
+		char        env_store[8][4400];
+		char       *envp[10];
+		char        bin[4200];
+		char        ports[32];
+		int         null = open("/dev/null", O_RDONLY);
+		int         out = open(log, O_WRONLY | O_CREAT | O_TRUNC, 0600);
+		const char *argv[24];
+		unsigned    n = 0u;
+
+		if (null < 0 || out < 0 || dup2(null, 0) < 0 || dup2(out, 1) < 0 || dup2(out, 2) < 0 ||
+		    setsid() < 0 || prctl(PR_SET_PDEATHSIG, SIGKILL, 0L, 0L, 0L) != 0 ||
+		    getppid() != parent || prctl(PR_SET_NO_NEW_PRIVS, 1L, 0L, 0L, 0L) != 0)
+			_exit(126);
+		close_range(3u, ~0u, 0);
+		snprintf(bin, sizeof bin, "%s/emulator/emulator", m->sdk);
+		snprintf(ports, sizeof ports, "%d,%d", m->console_port, m->console_port + 1);
+		argv[n++] = "emulator";
+		argv[n++] = "-avd";
+		argv[n++] = "hull";
+		argv[n++] = "-ports";
+		argv[n++] = ports;
+		argv[n++] = "-no-snapshot";
+		argv[n++] = "-no-boot-anim";
+		argv[n++] = "-no-audio";
+		argv[n++] = "-gpu";
+		argv[n++] = "swiftshader_indirect";
+		if (m->display == NULL)
+			argv[n++] = "-no-window";
+		argv[n] = NULL;
+		child_env(m, envp, env_store);
+		execve(bin, (char *const *)argv, envp);
+		dprintf(2, "the Android emulator, %s: %s\n", bin, strerror(errno));
+		_exit(127);
+	}
+	if (pthread_create(&m->reader, NULL, run_machine, m) != 0) {
+		kill(m->pid, SIGKILL);
+		waitpid(m->pid, NULL, 0);
+		return fail(error, HULL_ERR_INTERNAL, "the machine's thread could not start");
+	}
+	m->reading = 1;
+	host->on_state(m->core, m, "running");
+	return HULL_OK;
+}
+
+/* Until the machine's thread is done or `ms` pass: 1 if it was. */
+static int wait_done(hull_machine *m, int ms)
+{
+	struct timespec until;
+	int             done;
+
+	clock_gettime(CLOCK_REALTIME, &until);
+	until.tv_sec  += ms / 1000;
+	until.tv_nsec += (long)(ms % 1000) * 1000000L;
+	if (until.tv_nsec >= 1000000000L) {
+		until.tv_sec++;
+		until.tv_nsec -= 1000000000L;
+	}
+	pthread_mutex_lock(&m->lock);
+	while (!m->done && pthread_cond_timedwait(&m->done_cond, &m->lock, &until) == 0)
+		;
+	done = m->done;
+	pthread_mutex_unlock(&m->lock);
+	return done;
+}
+
+/* The command's shell ended, then the thread ends the emulator; KILL if
+ * that has not happened within `timeout_ms`. */
+static hull_status android_stop(hull_core *core, hull_machine *m, int timeout_ms,
+                                hull_error *error)
+{
+	(void)core;
+	(void)error;
+	pthread_mutex_lock(&m->lock);
+	m->stopping = 1;
+	if (!m->done) {
+		if (m->paused && m->pid > 0)
+			kill(m->pid, SIGCONT);
+		if (m->shell > 0)
+			kill(m->shell, SIGTERM);
+	}
+	pthread_mutex_unlock(&m->lock);
+	if (!wait_done(m, timeout_ms > 0 ? timeout_ms + 20000 : 20000)) {
+		pthread_mutex_lock(&m->lock);
+		if (!m->done && m->pid > 0)
+			kill(m->pid, SIGKILL);
+		pthread_mutex_unlock(&m->lock);
+		wait_done(m, 10000);
+	}
+	return HULL_OK;
+}
+
+static hull_status android_destroy(hull_core *core, hull_machine *m, hull_error *error)
+{
+	if (m == NULL)
+		return HULL_OK;
+	if (m->reading) {
+		android_stop(core, m, 0, error);
+		pthread_join(m->reader, NULL);
+	} else if (m->pid > 0) {
+		kill(m->pid, SIGKILL);
+		waitpid(m->pid, NULL, 0);
+	}
+	remove_dir(m);
+	release(m);
+	return HULL_OK;
+}
+
+static hull_status android_signal(hull_core *core, hull_machine *m, hull_stream *stream,
+                                  int signum, hull_error *error)
+{
+	(void)core;
+	if (stream != NULL)
+		return fail(error, HULL_ERR_UNSUPPORTED, "an Android machine has no commands but its own");
+	pthread_mutex_lock(&m->lock);
+	if (!m->done && m->shell > 0)
+		kill(m->shell, signum);
+	pthread_mutex_unlock(&m->lock);
+	return HULL_OK;
+}
+
+/* The emulator stopped where it is, and let go on. */
+static hull_status android_pause(hull_core *core, hull_machine *m, int paused, hull_error *error)
+{
+	int gone;
+
+	(void)core;
+	pthread_mutex_lock(&m->lock);
+	gone = m->done || m->pid <= 0 || kill(m->pid, paused ? SIGSTOP : SIGCONT) != 0;
+	if (!gone)
+		m->paused = paused;
+	pthread_mutex_unlock(&m->lock);
+	return gone ? fail(error, HULL_ERR_GONE, "the machine is not running") : HULL_OK;
+}
+
+static hull_status android_stats(hull_core *core, hull_machine *m, hull_buf *out,
+                                 hull_error *error)
+{
+	static unsigned char encoded[128];
+	hull_usage           usage;
+	int                  ok;
+
+	(void)core;
+	memset(&usage, 0, sizeof usage);
+	pthread_mutex_lock(&m->lock);
+	ok = !m->done && m->pid > 0 && hull_usage_add(m->pid, &usage) == 0;
+	pthread_mutex_unlock(&m->lock);
+	if (!ok)
+		return fail(error, HULL_ERR_GONE, "the machine is not running");
+	out->data = encoded;
+	out->len  = hull_usage_encode(&usage, encoded, sizeof encoded);
+	return out->len == 0u ? fail(error, HULL_ERR_INTERNAL, "stats do not fit") : HULL_OK;
+}
+
+static const hull_cap_entry entries[] = {
+	{ "source.android.overlay", HULL_SUP_NATIVE,
+	  "a system image of the user's own SDK, android:API/TAG/ABI; the phone's data is its "
+	  "machine's, gone with it", NULL },
+	{ "source.android.direct",  HULL_SUP_REJECTED,
+	  "not yet: a phone whose data outlives the run", NULL },
+	{ "projection.bind",    HULL_SUP_NATIVE,   "nothing projected: the image is the SDK's", NULL },
+	{ "writeback.none",     HULL_SUP_NATIVE,   NULL, NULL },
+	{ "command",            HULL_SUP_NATIVE,
+	  "by adb shell once Android has booted, its stdout and stderr the run's, its exit status "
+	  "the run's end; with none, the phone runs until it is stopped", NULL },
+	{ "workdir",            HULL_SUP_EMULATED, "a cd in the shell line, as adb shell starts in /",
+	  NULL },
+	{ "env",                HULL_SUP_EMULATED, "NAME=value before the command in the shell line",
+	  NULL },
+	{ "memory",             HULL_SUP_NATIVE,   "the device's RAM, hw.ramSize, at least 1G", NULL },
+	{ "cpus",               HULL_SUP_NATIVE,   "the device's cores, hw.cpu.ncore", NULL },
+	{ "network.nat",        HULL_SUP_NATIVE,
+	  "the emulator's own user network: the phone reaches out, the host is 10.0.2.2", NULL },
+	{ "display.window",     HULL_SUP_NATIVE,
+	  "the emulator's own window on the run's X display, its touch the mouse's", NULL },
+	{ "security.no_new_privs", HULL_SUP_NATIVE, "set on the emulator", NULL },
+	{ "on_disconnect.stop", HULL_SUP_NATIVE,   NULL, NULL },
+	{ "on_disconnect.keep", HULL_SUP_REJECTED,
+	  "not yet: the emulator is a child of the core, and dies with it", NULL },
+	{ "hostname",           HULL_SUP_REJECTED, "a phone's name is its build's", NULL },
+	{ NULL,                 HULL_SUP_NATIVE,   NULL, NULL },
+};
+
+static const char *const classes[] = { "mobile", NULL };
+static const char *const arches[]  = { "amd64", NULL };
+
+static const hull_capabilities caps = {
+	.struct_size    = sizeof (hull_capabilities),
+	.engine_name    = "android-emulator",
+	.engine_version = "0.1",
+	.classes        = classes,
+	.entries        = entries,
+	.media_types    = NULL,
+	.migration      = HULL_MIG_PINNED,
+	.arches         = arches,
+	.requires_root  = 0,
+};
+
+static const hull_engine_ops ops = {
+	.struct_size = sizeof (hull_engine_ops),
+	.create      = android_create,
+	.start       = android_start,
+	.stop        = android_stop,
+	.destroy     = android_destroy,
+	.signal      = android_signal,
+	.stats       = android_stats,
+	.pause       = android_pause,
+};
+
+static const hull_engine engine = {
+	.struct_size = sizeof (hull_engine),
+	.abi_major   = HULL_ABI_MAJOR,
+	.abi_minor   = HULL_ABI_MINOR,
+	.caps        = &caps,
+	.ops         = &ops,
+};
+
+const hull_engine *hull_engine_android_emulator(const hull_host_ops *host_ops)
+{
+	if (host_ops != NULL)
+		host = host_ops;
+	return &engine;
+}

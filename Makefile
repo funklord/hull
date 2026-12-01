@@ -108,7 +108,7 @@ PLAN_OBJS = $(BUILD_DIR)/plan/matrix.o $(BUILD_DIR)/plan/registry.o \
 # lives; `hull --version` prints it.
 ENGINE_OBJS = $(BUILD_DIR)/engine/docker.o $(BUILD_DIR)/engine/qemu.o \
               $(BUILD_DIR)/engine/chroot.o $(BUILD_DIR)/engine/dos.o \
-              $(BUILD_DIR)/engine/dosbox.o $(BUILD_DIR)/engine/dosemu.o $(BUILD_DIR)/engine/pc.o $(BUILD_DIR)/engine/nbd.o \
+              $(BUILD_DIR)/engine/dosbox.o $(BUILD_DIR)/engine/dosemu.o $(BUILD_DIR)/engine/android.o $(BUILD_DIR)/engine/pc.o $(BUILD_DIR)/engine/nbd.o \
               $(BUILD_DIR)/engine/hw.o \
               $(BUILD_DIR)/engine/iso.o \
               $(BUILD_DIR)/engine/media.o \
@@ -446,7 +446,7 @@ TEST_BINS = $(BUILD_DIR)/test/sexpr_test $(BUILD_DIR)/test/framing_test \
 CPPFLAGS += -I. -Isexpr -Iagent -Ispec -Iplan -Iengine -Istore -Ioci -Icli -Icore -I$(GEN_DIR) -I$(SITU_DIR)/runtime/c
 
 .PHONY: esp-qemu-lora check-tsan
-.PHONY: all install uninstall deb deb-clean screenshots gui check-gui kernel limine nss root install-root check check-docker check-pc check-hw check-broker check-broker-wire check-virtiofs check-images check-legacy check-windows kernel-check kernel-cves check-remote check-qemu check-screen check-86box check-arm64-host check-riscv64-host check-s390x-host check-ppc64le-host check-root check-systemd check-vfio check-disk check-usb check-usbredir check-vhost vhost-device dosemu2 cross-ppc64le qemu-ppc check-board check-sanitize sanitize-run check-fuzz check-flip test vectors style style-source style-tool style-docs contract hooks clean help install-nss install-apparmor FORCE
+.PHONY: all install uninstall deb deb-clean screenshots gui check-gui kernel limine nss root install-root check check-docker check-pc check-android check-hw check-broker check-broker-wire check-virtiofs check-images check-legacy check-windows kernel-check kernel-cves check-remote check-qemu check-screen check-86box check-arm64-host check-riscv64-host check-s390x-host check-ppc64le-host check-root check-systemd check-vfio check-disk check-usb check-usbredir check-vhost vhost-device dosemu2 cross-ppc64le qemu-ppc check-board check-sanitize sanitize-run check-fuzz check-flip test vectors style style-source style-tool style-docs contract hooks clean help install-nss install-apparmor FORCE
 
 # The software: hull, and the agent its vm and emu engines boot. The NSS
 # module is a helper beside it, which nothing in hull needs to run and
@@ -595,6 +595,7 @@ help:
 	@echo '  check-s390x-host  hull built and make test run on s390x, big-endian, under emu'
 	@echo '  check-ppc64le-host  hull built and make test run on ppc64le (POWER), under emu'
 	@echo '  check-pc      a whole PC booting its own media, as the user'
+	@echo '  check-android an Android phone, by the emulator of your own SDK'
 	@echo '  check-legacy  FreeDOS, fetched and pinned, on a pc: screen and ssh door'
 	@echo '  check-windows Windows 11'"'"'s evaluation installed by hull setup windows, then ssh'
 	@echo '  check-images  published images and a compose project, on chroot and a vm'
@@ -1192,6 +1193,11 @@ check-remote: $(HULL) $(AGENT_BIN) $(PROBE)
 
 check-pc: $(HULL) $(AGENT_BIN) $(PROBE)
 	BUILD_DIR='$(BUILD_DIR)' sh test/pc_test.sh '$(HULL)' '$(PROBE)'
+
+# An Android phone (project.md section 5.4), by the emulator of the user's
+# own SDK; says so and passes where there is none.
+check-android: $(HULL)
+	BUILD_DIR='$(BUILD_DIR)' sh test/android_test.sh '$(HULL)'
 
 check-hw: $(HULL) $(AGENT_BIN) $(PROBE)
 	BUILD_DIR='$(BUILD_DIR)' sh test/hw_test.sh '$(HULL)' '$(PROBE)'

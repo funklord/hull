@@ -204,6 +204,8 @@ reason, and where one exists, the `--accept` token that takes it anyway).
 | `qemu-pc` | pc | a whole PC, by KVM or emulated | the guest's own | qemu | written |
 | `virtualbox` | vm | hardware virtualization, inside a qemu vm | its own | VirtualBox's `vboxdrv`, `/dev/kvm`, `hull virtualbox fetch` | written |
 | `virtualbox-pc` | pc | a whole PC under VirtualBox, inside a qemu vm | the guest's own | as `virtualbox`; `(backend virtualbox)` with a PC's media | written |
+| `android-emulator` | mobile | an Android phone, Google's emulator | Android's | your Android SDK's emulator and a system image, `/dev/kvm` | written |
+| cuttlefish | mobile | an Android phone, AOSP's virtual device | Android's | AOSP's images and host tools | designed |
 | vmware | vm | hardware virtualization | its own | the hypervisor | designed |
 | hyperv | vm | hardware virtualization | its own | Windows | reserved |
 | `board` | hw | anything hull reaches by ssh | its own | a pool of boards in `pools.conf`, each its sshd, `unshare` and `tar` | written |
@@ -565,6 +567,48 @@ from a directory and scripted like any other machine.
   its audio tracks played from beside it, on DOSBox. Its copy-protection
   quirks are not replayed by either emulator, so such a disc is refused.
 
+## android-emulator — an Android phone
+
+The mobile class is a phone: no agent of hull's, but a device reached by
+adb, with a touch screen, sensors and radios. Its first engine is
+Google's Android emulator from your own SDK, run as you, headless or in
+its own window.
+
+```scheme
+(machine
+  (backend mobile)
+  (source "android:36/google_apis/x86_64")   ; the SDK's system image
+  (memory "3G")
+  (command "am" "instrument" "-w" "com.example.app.test/androidx.test.runner.AndroidJUnitRunner"))
+```
+
+**When you want it:** an Android app's tests run like any other
+machine's: the same `hull run`, the command's output the run's and its
+exit status the run's end.
+
+**Pros**
+- No root: `/dev/kvm` and the SDK you already have. hull writes the
+  device itself into the machine's own directory, so nothing in your
+  `~/.android` is touched, and runs an adb server of its own, so it
+  never meets yours.
+- Booted fresh each run, its data gone with it.
+- `env` and `workdir` reach the shell the command runs in; with no
+  command the phone runs until `hull stop`.
+
+**Cons**
+- Ports, files in and out, and the emulator's touch, sensor, battery,
+  GPS, SMS and fingerprint controls are not yet hull's verbs.
+- A boot is about a minute.
+
+**Caveats**
+- hull fetches no SDK and no image: they come under Google's SDK
+  licence, which is yours to accept, and a missing image is refused
+  naming the `sdkmanager` line that installs it.
+- x86_64 images only on an x86_64 host; they run an app's ARM code
+  themselves. No emulator image passes Play Integrity's device check,
+  and its KeyMint is software: Cuttlefish, designed next, keeps its keys
+  in a simulated TPM.
+
 ## board — a machine that is a computer of yours
 
 The hw class runs a machine on anything hull can reach by ssh: a dev board
@@ -693,6 +737,10 @@ Specs and commands stay as they were: `(pool "bench")`, `hull reserve`,
   what is there, through a block image built from the tree.
 - **hyperv**: the Windows-host slot, reserved so that Windows support
   arrives as an engine.
+- **cuttlefish**, mobile: AOSP's virtual device, for the phone's
+  security stack -- KeyMint and Gatekeeper on a simulated TPM 2.0 --
+  and gfxstream, GNSS, Wi-Fi and NFC; waiting on networking it can do
+  without root.
 ## Choosing one
 
 | You need | Use |

@@ -209,7 +209,7 @@ static void resolve_source(resolver *r, const hull_sexpr_form *machine,
                            const hull_sexpr_form *entry)
 {
 	static const char *const schemes[] = { "dir", "tar", "pack", "image", "composefs", "media",
-	                                     NULL };
+	                                     "android", NULL };
 	hull_sexpr_form          head;
 	hull_sexpr_form          value;
 	hull_sexpr_form          mutable_entry;

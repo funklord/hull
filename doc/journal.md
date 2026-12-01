@@ -1496,3 +1496,26 @@ Cross-file/segment communication is out of scope: publish a port. That rule is w
 
 Multi-machine files can also arrive via the **compose dialect** (§9): a `docker-compose.yml` compiles to exactly these segment semantics — services become machines, compose networks become segments — so entrenched compose setups get mixed-backend segments and ingress identity without rewriting their file.
 
+## 2026-12-01: Android emulation surveyed
+
+Asked by the holder: Android "fully simulated including gfx, touch, security chips ... similar to actual mobiles". A survey of the field, by a research agent of a /go run, with its sources; what it could not verify is marked so. project.md §5.4 holds what was decided from it.
+
+| | Android Emulator (ranchu) | Cuttlefish | Android-x86 / BlissOS on qemu | Waydroid |
+|---|---|---|---|---|
+| Source | Google's qemu fork, `external/qemu` | host tools Apache-2.0 (with MIT, ISC, BSD parts); the guest AOSP | community AOSP fork | a container on the host's kernel |
+| Images | the SDK manager, under the Android SDK License Agreement | AOSP builds from ci.android.com (terms not found; unverified) | BlissOS 16 (Android 13) newest ISO | -- |
+| Host setup | `/dev/kvm` only | root installs `cuttlefish-base` (bridges); the user joins `kvm`, `cvdnetwork`, `render` | `/dev/kvm` | a root container service (unverified) |
+| Headless | `-no-window`; gRPC for frames and input | WebRTC (`https://localhost:8443`) | any qemu display | -- |
+| GPU | `-gpu host`, or swiftshader/lavapipe | gfxstream (GL and Vulkan forwarded), drm_virgl, guest_swiftshader | virgl | the host's |
+| Touch, sensors | multi-touch and fingerprint by gRPC; console for SMS, calls, network; extended controls for accelerometer, magnetometer, rotation, proximity, light, pressure, humidity, battery, camera scene, GPS routes, up to 2 more displays | accelerometer, magnetometer by WebRTC; `cvd env` for GNSS, Wi-Fi, NFC (Android 15+) | a PC's mouse and keyboard | -- |
+| Radios | netsim: Wi-Fi, calls and SMS (API 30+), Bluetooth Classic and LE (API 31+), UWB (API 36) | Wi-Fi (OpenWrt, wmediumd), NFC (Casimir); modem simulator unverified | none | -- |
+| Security | software KeyMint; attestation unverified | `secure_env`: KeyMint, Gatekeeper, OEM lock on a TPM (ms-tpm-20-ref, in memory) or software; AVB | none | -- |
+| arm64 on x86 | refused; x86 images translate ARM apps per process (Android 11+) | qemu maps arm64 to `qemu-system-aarch64`, TCG; unmeasured | x86 only | -- |
+
+- Trusty TEE has an official qemu target, `qemu-generic-arm64`; Android with Trusty boots only as an arm64 guest, so under TCG on x86.
+- StrongBox: in neither, as far as found.
+- Play Integrity: `MEETS_DEVICE_INTEGRITY` needs a physical device or a certified emulator; `MEETS_VIRTUAL_INTEGRITY` is for Google's own emulator under Google Play Games for PC. A self-run emulator or Cuttlefish gets no device verdict.
+- Fit with hull's own qemu: the emulator's guest needs goldfish/ranchu devices only Google's fork has, so it is driven whole; Cuttlefish already runs under qemu (`--vm_manager=qemu_cli`) with a plain virtio guest, but expects a constellation of host daemons over vsock (`secure_env`, GNSS, modem, Casimir, wmediumd, WebRTC).
+- Terms: Google's ARM-translation x86 images may be used "for application development and debug purposes" on desktops, on-premises servers and customer-procured cloud.
+
+Sources: android.googlesource.com/platform/external/qemu (emu-master-dev, DEVELOPMENT.md); github.com/google/android-cuttlefish and its LICENSE; developer.android.com/sdk/terms; source.android.com/docs/devices/cuttlefish/get-started, /gpu, /control-environment, /nfc; developer.android.com/studio/run/emulator-acceleration, emulator-extended-controls, emulator-console, emulator-networking-advanced; the emulator's emulator_controller.proto; source.android.com/docs/security/features/trusty/download-and-build; developer.android.com/google/play/integrity/verdict; developer.android.com/topic/generic-system-image/releases; android-developers.googleblog.com, 2020-03, "Run ARM apps on the Android Emulator".
