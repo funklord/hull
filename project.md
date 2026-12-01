@@ -1755,6 +1755,13 @@ Its capability declaration is honest about a board: no overlay unless deploy can
   - Ctrl+O taking a path from the desktop's file dialog.
 
   `$TERMINAL` and `xdg-open` are recording stand-ins, so nothing opens for real. The row is found by the list's selection colour in a picture, not by a fixed coordinate, so a font of another height moves nothing. A sabotaged double-click failed its case. **The icon theme kdeglobals names is followed**, measured the same day by a toolbar pictured under a home naming oxygen and one with none (crystalsvg): 3907 pixels differ, and none with `kdeglobals_theme()` sabotaged; the comparison is a case.
+- **The Screen tab and window on a desktop, since 2026-12-01, at the holder's asking.** `make check-screen` drives the screen widget alone, by its own Qt test. The manager around it had never been tried. The guest for it is `test/key_boot.asm` as a floppy on a pc of `(display local)`: it spells on COM1 the keys it was typed, so whether a key went to the guest or to the manager is read from the guest itself. The first try found four faults, all fixed:
+  - **Right Ctrl gave nothing back.** It released the grab, but the keys still went to the guest: `ab`, Right Ctrl, `cd`, a click, `ef` spelled `abcdef`. Keys are now the host's after Right Ctrl until a click captures again, as VirtualBox's uncaptured keys are, and in the tab the focus goes back to the manager. Before any click, keys still reach the guest, which `check-screen`'s test relies on.
+  - **A captured Ctrl+P paused the machine.** The manager's shortcut took it, so a guest program printing with Ctrl+P would have paused its own machine. While its keys are the guest's, the screen now claims every shortcut. Measured: the guest spelled `ab^Pef` and the machine kept running.
+  - **The selection could move to another machine.** The core's list replaces `rows` and then rebuilds, and the rebuild read the selection as an index into `rows`, so it named whatever machine sat at that position now. `--select scr-k` showed `scr-v` every time. Each item now carries its machine's file, name and id.
+  - **Alt+D was both `&Details` and `&Detach`**, and the tab won. The button is `De&tach`.
+
+  `test/gui_screen.sh` holds the five cases under `xvfb-run`: Right Ctrl, the captured Ctrl+P, the keys spelled, Detach, and the detached window closing when its machine ends. With the shortcut claim sabotaged, three of them fail. F8 on a `(display vnc)` pc opens hull's own window rather than a VNC client, the display being local too. krdc and the other VNC clients are for a machine whose display is not.
 
 ## 5. Engines
 

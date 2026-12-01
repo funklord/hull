@@ -683,15 +683,51 @@ if command -v xvfb-run > /dev/null && command -v xdotool > /dev/null &&
 	timeout 300 xvfb-run -a -s '-screen 0 1280x800x24' \
 		sh "$here/gui_desktop.sh" "$hull" "$gui" "$dir" gui-dsk "$dir/dsk.conf" "$dir/dsk.out" \
 		> /dev/null 2>&1
-	cases=$((cases + 1))
-	[ -s "$dir/dsk.out" ] || fail "gui_desktop.sh said nothing" ""
-	while IFS= read -r line; do
-		case $line in
-		ok\ *) cases=$((cases + 1)) ;;
-		*) cases=$((cases + 1)); fail "desktop: ${line#FAIL }" "" ;;
-		esac
-	done < "$dir/dsk.out"
+	# Each line a driver wrote a case, and a driver that wrote none one too.
+	count_lines() {
+		cases=$((cases + 1))
+		[ -s "$1" ] || fail "$2 said nothing" ""
+		while IFS= read -r line; do
+			case $line in
+			ok\ *) cases=$((cases + 1)) ;;
+			*) cases=$((cases + 1)); fail "desktop: ${line#FAIL }" "" ;;
+			esac
+		done < "$1"
+	}
+	count_lines "$dir/dsk.out" gui_desktop.sh
 	rm -f "$dir/dsk.conf" "$dir/dsk.out"
+	# The Screen tab and its window (test/gui_screen.sh): a pc of (display
+	# local) booting test/key_boot.asm, which spells on COM1 the keys it
+	# was typed -- so whether a key was the guest's or the manager's is
+	# read from the guest, Right Ctrl, a captured Ctrl+P and Detach among
+	# them.
+	if command -v nasm > /dev/null && command -v qemu-system-i386 > /dev/null; then
+		nasm -f bin -o "$dir/key.bin" "$here/key_boot.asm" && truncate -s 1440K "$dir/key.bin"
+		printf '%s\n' '(machine (hostname "gui-key") (backend pc) (source "media:floppy") (display local)' \
+			'  (stop_grace "1s") (media (medium (type floppy) (source "image:./key.bin"))))' \
+			> "$dir/key.conf"
+		(cd "$dir" && exec timeout 300 "$hull" run -f key.conf > "$dir/key.out" 2>&1) &
+		key_pid=$!
+		tries=0
+		until grep -q ready-to-type "$dir/key.out" 2> /dev/null || [ "$tries" -ge 60 ]; do
+			tries=$((tries + 1))
+			sleep 1
+		done
+		timeout 300 xvfb-run -a -s '-screen 0 1280x800x24' \
+			sh "$here/gui_screen.sh" "$hull" "$gui" "$dir" gui-key "$dir/key.conf" "$dir/key.out" \
+			"$dir/key.res" > /dev/null 2>&1
+		count_lines "$dir/key.res" gui_screen.sh
+		# A failure says what the machine's run said, its COM1 among it.
+		if grep -q '^FAIL' "$dir/key.res" 2> /dev/null; then
+			printf 'gui_test: gui-key ran as: %s\n' "$(timeout 10 "$hull" ps 2>&1 | grep gui-key)"
+			sed 's/^/    gui-key: /' "$dir/key.out"
+		fi
+		timeout 30 "$hull" stop gui-key > /dev/null 2>&1
+		wait "$key_pid" 2> /dev/null
+		rm -f "$dir/key.bin" "$dir/key.conf" "$dir/key.out" "$dir/key.res"
+	else
+		printf 'gui_test: no nasm or qemu-system-i386, the Screen tab not tried on a desktop\n'
+	fi
 	# The icon theme TDE's kdeglobals names, which Qt does not read: a home
 	# naming oxygen draws a toolbar unlike one with no kdeglobals, whose
 	# icons come from crystalsvg, the first installed that draws.
@@ -719,7 +755,7 @@ fi
 
 rm -rf "${dir:?}/config" "${dir:?}/new" "${dir:?}/newm" "${dir:?}/data" "${dir:?}/screen.txt" \
 	"${dir:?}/wire.pcap" "${dir:?}/spin.img" "${dir:?}/swap.img" "${dir:?}/pc.conf" \
-	"${dir:?}/pc.out" "${dir:?}/gui-pc-screen.png" "${dir:?}/add.conf"
+	"${dir:?}/pc.out" "${dir:?}/gui-pc-screen.png" "${dir:?}/add.conf" "${dir:?}/dsk-home"
 # The shell's files by the names copied; their directories after, each
 # only where it is empty.
 for f in $shell_files; do

@@ -133,7 +133,11 @@ fi
 timeout 30 "$hull" stop "$machine" > /dev/null 2>&1
 kill "$gui_pid" 2> /dev/null
 wait "$gui_pid" 2> /dev/null
-rm -rf "${dir:?}/dsk-home" "${dir:?}/dsk-config" "${dir:?}/dsk-bin"
+# The home stays: the double-click's run started the core with it, and
+# the core keeps its starter's environment, its machines' disks cached
+# under that home's .cache -- removed, the next pc's cache could not be
+# made. gui_test.sh removes it at its end.
+rm -rf "${dir:?}/dsk-config" "${dir:?}/dsk-bin"
 rm -f "$dir/dsk-terminal" "$dir/dsk-opened" "$dir/dsk-shot.png" "$dir/dsk-added.conf" \
 	"$dir/dsk-gui.log"
 exit 0
