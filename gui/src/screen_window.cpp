@@ -765,8 +765,13 @@ void screen_window::mousePressEvent(QMouseEvent *event)
 	 * VirtualBox; a tablet's is, its pointer already where it was. */
 	if (!captured && link != nullptr) {
 		capture();
-		if (relative)
+		if (relative) {
+			/* Its release is not the guest's either: half a click
+			 * the guest never saw pressed, measured as a bare PS/2
+			 * packet 2026-12-01. */
+			swallow_release = true;
 			return;
+		}
 	} else if (captured && relative && absolute()) {
 		/* The guest took a tablet since: its pointer follows ours now,
 		 * so the mouse goes back, the keyboard staying captured. */
@@ -857,6 +862,10 @@ void screen_window::changeEvent(QEvent *event)
 
 void screen_window::mouseReleaseEvent(QMouseEvent *event)
 {
+	if (swallow_release) {
+		swallow_release = false;
+		return;
+	}
 	button(event, false);
 }
 

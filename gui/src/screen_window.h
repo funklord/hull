@@ -94,6 +94,7 @@ private:
 	QTimer      *resized = nullptr;  /* the size told once it settles */
 	bool         captured = false;   /* the keyboard, and a relative mouse, grabbed */
 	bool         relative = false;   /* the mouse grabbed too, moved by deltas */
+	bool         swallow_release = false;  /* the capturing click's, not the guest's */
 	bool         released = false;   /* given back by Right Ctrl: keys the host's
 	                                  * until a click captures again */
 };
