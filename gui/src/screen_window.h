@@ -70,6 +70,7 @@ protected:
 	void focusOutEvent(QFocusEvent *event) override;
 	void hideEvent(QHideEvent *event) override;
 	void changeEvent(QEvent *event) override;
+	bool event(QEvent *event) override;
 
 private:
 	bool  absolute() const;
@@ -93,6 +94,8 @@ private:
 	QTimer      *resized = nullptr;  /* the size told once it settles */
 	bool         captured = false;   /* the keyboard, and a relative mouse, grabbed */
 	bool         relative = false;   /* the mouse grabbed too, moved by deltas */
+	bool         released = false;   /* given back by Right Ctrl: keys the host's
+	                                  * until a click captures again */
 };
 
 #endif

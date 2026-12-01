@@ -126,7 +126,8 @@ main_window::main_window(const QString &hull_program, QWidget *parent)
 	{
 		auto *layout = new QVBoxLayout(screen_tab);
 		auto *row = new QHBoxLayout;
-		auto *detach = new QPushButton(QStringLiteral("&Detach"));
+		auto *detach = new QPushButton(QStringLiteral("De&tach"));
+		/* Alt+T: &Details, the first tab, holds Alt+D. */
 
 		screen_note = new QLabel;
 		screen_note->setWordWrap(true);

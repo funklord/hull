@@ -654,8 +654,20 @@ void screen_window::key(QKeyEvent *event, bool down)
 	/* Right Ctrl is the host key, VirtualBox's: it gives the keyboard and
 	 * mouse back and is never the guest's. evdev's KEY_RIGHTCTRL, 97. */
 	if (event->nativeScanCode() == 97u + 8u) {
-		if (down && captured)
+		if (down) {
 			release();
+			released = true;
+			/* In the manager's Screen tab, focus back to the manager, so
+			 * its keys and its list are the keyboard's again. */
+			if (!isWindow())
+				clearFocus();
+		}
+		return;
+	}
+	/* Given back: the key is the host's, the window's shortcuts and
+	 * whatever holds the focus next, as VirtualBox's uncaptured keys. */
+	if (released) {
+		event->ignore();
 		return;
 	}
 	/* xcb's and Wayland's codes are evdev's plus 8. */
@@ -664,6 +676,18 @@ void screen_window::key(QKeyEvent *event, bool down)
 		return;
 	g_dbus_proxy_call(link->keyboard, down ? "Press" : "Release", g_variant_new("(u)", code),
 	                  G_DBUS_CALL_FLAGS_NONE, -1, link->cancel, nullptr, nullptr);
+}
+
+/* While its keys are the guest's, the manager's shortcuts are not
+ * theirs: Ctrl+P in a captured guest paused the machine, measured on
+ * the desktop 2026-12-01. Given back by Right Ctrl, they are again. */
+bool screen_window::event(QEvent *event)
+{
+	if (event->type() == QEvent::ShortcutOverride && !released && link != nullptr) {
+		event->accept();
+		return true;
+	}
+	return QWidget::event(event);
 }
 
 void screen_window::keyPressEvent(QKeyEvent *event)
@@ -796,6 +820,7 @@ void screen_window::capture()
 		QCursor::setPos(mapToGlobal(rect().center()));
 	}
 	captured = true;
+	released = false;
 	setWindowTitle(QStringLiteral("%1 -- hull -- captured: Right Ctrl releases").arg(id));
 }
 
