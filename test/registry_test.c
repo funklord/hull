@@ -46,6 +46,26 @@ static const hull_engine       crun       = ENGINE(crun_caps);
 static const hull_engine       qemu       = ENGINE(qemu_caps);
 static const hull_engine       virtualbox = ENGINE(virtualbox_caps);
 
+/* Two engines of one class that take different sources, as the mobile
+ * class's do; the second declares the first's scheme refused. */
+static const char *const       mobile_only[] = { "mobile", NULL };
+static const hull_cap_entry    emulator_entries[] = {
+	{ "source.android.overlay", HULL_SUP_NATIVE, NULL, NULL },
+	{ NULL, HULL_SUP_NATIVE, NULL, NULL } };
+static const hull_cap_entry    cuttlefish_entries[] = {
+	{ "source.cuttlefish.overlay", HULL_SUP_NATIVE, NULL, NULL },
+	{ "source.android.overlay", HULL_SUP_REJECTED, "not this one's", NULL },
+	{ NULL, HULL_SUP_NATIVE, NULL, NULL } };
+static const hull_capabilities emulator_caps = { .struct_size = sizeof (hull_capabilities),
+                                                 .engine_name = "emulator", .classes = mobile_only,
+                                                 .entries = emulator_entries };
+static const hull_capabilities cuttlefish_caps = { .struct_size = sizeof (hull_capabilities),
+                                                   .engine_name = "cuttlefish",
+                                                   .classes = mobile_only,
+                                                   .entries = cuttlefish_entries };
+static const hull_engine       emulator   = ENGINE(emulator_caps);
+static const hull_engine       cuttlefish = ENGINE(cuttlefish_caps);
+
 static void expect_add(int line, hull_registry *registry, const hull_engine *engine,
                        hull_registry_status want)
 {
@@ -215,6 +235,19 @@ static void only_docker(hull_registry *registry)
 	registry->count = 1u;
 }
 
+static void phones(hull_registry *registry)
+{
+	hull_registry_add(registry, &emulator, NULL);
+	hull_registry_add(registry, &cuttlefish, NULL);
+}
+
+static void phones_cuttlefish_default(hull_registry *registry)
+{
+	phones(registry);
+	if (hull_registry_set_default(registry, "mobile", "cuttlefish") != HULL_REGISTRY_OK)
+		FAIL("cuttlefish could not be made mobile's default");
+}
+
 static void test_choose(void)
 {
 	/* A class gets the first engine registered that implements it. */
@@ -254,6 +287,26 @@ static void test_choose(void)
 	REFUSE("(machine (source \"a\") (backend dockers))", ERR_UNKNOWN);
 	expect_choice(__LINE__, "(machine (source \"a\") (backend vm))", NULL, "amd64",
 	              HULL_REGISTRY_ERR_NO_ENGINE, NULL, NULL, only_docker);
+
+	/* A class whose engines take different sources runs the source on
+	 * one that takes it, where the default would refuse it... */
+	expect_choice(__LINE__, "(machine (source \"android:36/g/x86_64\") (backend mobile))", NULL,
+	              "amd64", HULL_REGISTRY_OK, &emulator, "mobile", phones);
+	expect_choice(__LINE__, "(machine (source \"cuttlefish:./cf\") (backend mobile))", NULL,
+	              "amd64", HULL_REGISTRY_OK, &cuttlefish, "mobile", phones);
+	/* ...a refused entry not counting as taking it, the default kept
+	 * where it does... */
+	expect_choice(__LINE__, "(machine (source \"android:36/g/x86_64\") (backend mobile))", NULL,
+	              "amd64", HULL_REGISTRY_OK, &emulator, "mobile", phones_cuttlefish_default);
+	expect_choice(__LINE__, "(machine (source \"cuttlefish:./cf\") (backend mobile))", NULL,
+	              "amd64", HULL_REGISTRY_OK, &cuttlefish, "mobile", phones_cuttlefish_default);
+	/* ...and a source no engine takes left to the default, for the matrix
+	 * to refuse. */
+	expect_choice(__LINE__, "(machine (source \"dir:./r\") (backend mobile))", NULL, "amd64",
+	              HULL_REGISTRY_OK, &emulator, "mobile", phones);
+	/* An engine named outright is not second-guessed. */
+	expect_choice(__LINE__, "(machine (source \"android:36/g/x86_64\") (backend cuttlefish))",
+	              NULL, "amd64", HULL_REGISTRY_OK, &cuttlefish, "mobile", phones);
 }
 
 static void test_set_default(void)

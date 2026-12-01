@@ -7,6 +7,7 @@
  * empty.
  */
 
+#include <stdio.h>
 #include <string.h>
 
 #include "registry.h"
@@ -177,6 +178,31 @@ static int of_media(const hull_spec *spec, const hull_sexpr_form *machine)
 	       memcmp(spec->doc.data + source.content, "media:", 6u) == 0;
 }
 
+/* Whether `engine` declares a field of the machine's source's scheme,
+ * source.SCHEME.*: a source written with none, a bare ref, is the default
+ * engine's to judge, so it counts as declared. */
+static int takes_source(const hull_engine *engine, const hull_spec *spec,
+                        const hull_sexpr_form *machine)
+{
+	hull_sexpr_form source;
+	const char     *text;
+	const char     *colon;
+	char            prefix[48];
+	size_t          n;
+
+	if (!value_of(spec, machine, "source", &source))
+		return 1;
+	text  = (const char *)spec->doc.data + source.content;
+	colon = memchr(text, ':', source.content_length);
+	if (colon == NULL || (size_t)(colon - text) > 32u)
+		return 1;
+	n = (size_t)snprintf(prefix, sizeof prefix, "source.%.*s.", (int)(colon - text), text);
+	for (const hull_cap_entry *e = engine->caps->entries; e->field != NULL; e++)
+		if (strncmp(e->field, prefix, n) == 0 && e->support != HULL_SUP_REJECTED)
+			return 1;
+	return 0;
+}
+
 hull_registry_status hull_registry_choose(const hull_registry *registry,
                                           const hull_spec *spec,
                                           const hull_sexpr_form *machine,
@@ -206,6 +232,16 @@ hull_registry_status hull_registry_choose(const hull_registry *registry,
 			set_reason(reason, "no engine on this host implements that class");
 			return HULL_REGISTRY_ERR_NO_ENGINE;
 		}
+		/* A class whose engines take different sources -- the mobile
+		 * class's android: and cuttlefish: -- runs the source on an engine
+		 * that takes it, where the default would refuse it. */
+		if (!takes_source(engine, spec, machine))
+			for (uint32_t e = 0u; e < registry->count; e++)
+				if (implements(registry->engines[e], classes[i]) &&
+				    takes_source(registry->engines[e], spec, machine)) {
+					engine = registry->engines[e];
+					break;
+				}
 		choice->engine     = engine;
 		choice->class_name = classes[i];
 		return HULL_REGISTRY_OK;
