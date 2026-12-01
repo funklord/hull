@@ -611,7 +611,9 @@ exit status the run's end.
 **Cons**
 - Volumes are copies, not shares: pushed in once the phone has
   booted, a `rw` one pulled back when the command ends, nothing
-  deleted on either side. hull-gui shows no phone's screen yet.
+  deleted on either side.
+- hull-gui's Screen tab shows the phone live, a click a tap and a drag
+  a swipe.
 - Ports are TCP only, adb forwarding no UDP.
 - A boot is about a minute.
 

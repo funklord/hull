@@ -120,6 +120,12 @@ static QIcon painted(const QString &kind)
 		p.setBrush(Qt::transparent);
 		p.setCompositionMode(QPainter::CompositionMode_Clear);
 		p.drawEllipse(QRectF(12, 12, 8, 8));
+	} else if (kind == QStringLiteral("phone")) {
+		/* A phone: a tall body, its screen lit. */
+		p.setBrush(QColor(0x50, 0x50, 0x50));
+		p.drawRoundedRect(QRectF(9, 3, 14, 26), 3, 3);
+		p.setBrush(QColor(0x3d, 0x7e, 0xb8));
+		p.drawRect(QRectF(11, 6, 10, 18));
 	} else if (kind == QStringLiteral("container")) {
 		/* A crate, its lid a darker band. */
 		p.setBrush(QColor(0xc8, 0x8a, 0x3c));

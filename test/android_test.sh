@@ -10,6 +10,8 @@
 set -u
 
 hull=$(cd "$(dirname "$1")" && pwd)/$(basename "$1")
+gui=
+[ -n "${2:-}" ] && gui=$(cd "$(dirname "$2")" && pwd)/$(basename "$2")
 dir=${BUILD_DIR:?}/test/android
 case $dir in
 */test/android) ;;
@@ -188,6 +190,62 @@ says "a sensor set by the console reads back" "$out" 'acceleration = 0:9.81:0'
 # The GPU, auto, headless: software, the host's needing an X display.
 out=$(timeout 30 "$hull" exec "$id" -- sh -c 'dumpsys SurfaceFlinger | grep -m1 "^GLES"' 2>&1)
 says "gpu auto headless renders in software" "$out" 'SwiftShader'
+# hull-gui's Screen tab on that phone, on an Xvfb of its own: its frame
+# drawn, and a click on the launcher's Phone icon a tap that brings the
+# dialer forward. The icon's place is this image's launcher's, in a 900
+# by 560 window; a launcher that moves it fails here, saying so.
+if [ -n "$gui" ] && command -v xvfb-run > /dev/null && command -v xdotool > /dev/null &&
+   command -v import > /dev/null && python3 -I -c 'import PIL' 2> /dev/null; then
+	# The launcher home and holding the focus, then a while for its icons,
+	# which software rendering draws slowly after a boot.
+	timeout 30 "$hull" exec "$id" -- input keyevent KEYCODE_HOME > /dev/null 2>&1
+	tries=0
+	until timeout 20 "$hull" exec "$id" -- sh -c 'dumpsys window | grep -m1 mCurrentFocus' 2>/dev/null |
+	      grep -q -i launcher || [ "$tries" -ge 45 ]; do
+		tries=$((tries + 1))
+		sleep 2
+	done
+	sleep 20
+	mkdir -p "$root/gui-home" "$root/gui-config"
+	cat > "$root/gui.sh" <<'GUI'
+#!/bin/sh
+# run inside xvfb-run: the window on the phone's Screen tab, a picture,
+# the click, the window ended.
+gui=$1 hull=$2 id=$3 root=$4
+cd "$root" || exit 1
+HOME=$root/gui-home XDG_CONFIG_HOME=$root/gui-config QT_QPA_PLATFORM=xcb \
+	timeout 120 "$gui" --hull "$hull" --gui --select "$id" --tab Screen > "$root/gui.log" 2>&1 &
+pid=$!
+sleep 6
+w=$(xdotool search --sync --limit 1 --name '^hull$')
+xdotool windowmove "$w" 0 0 windowsize "$w" 900 560
+xdotool windowfocus --sync "$w"
+sleep 4
+import -window root "$root/phone-tab.png"
+xdotool mousemove 504 465 click 1
+sleep 5
+kill "$pid"
+GUI
+	timeout 200 xvfb-run -a -s '-screen 0 1280x900x24' sh "$root/gui.sh" "$gui" "$hull" "$id" "$root" \
+		> /dev/null 2>&1
+	lit=$(python3 -I -c 'import sys
+from PIL import Image
+im = Image.open(sys.argv[1]).convert("L").crop((480, 145, 650, 535))
+print(sum(1 for p in im.getdata() if p > 40))' "$root/phone-tab.png" 2>&1)
+	cases=$((cases + 1))
+	[ "$lit" -gt 5000 ] 2> /dev/null || fail "hull-gui's Screen tab shows no phone (lit pixels: $lit)" "$(cat "$root/gui.log")"
+	# The dialer may take a while to come up on software rendering, the
+	# focus null between windows: asked until it holds or 30 s pass.
+	tries=0
+	until focus=$(timeout 20 "$hull" exec "$id" -- sh -c 'dumpsys window | grep -m1 mCurrentFocus' 2>&1) &&
+	      printf '%s' "$focus" | grep -q dialer || [ "$tries" -ge 15 ]; do
+		tries=$((tries + 1))
+		sleep 2
+	done
+	says "a click on the phone's screen is a tap: the dialer comes forward" "$focus" 'dialer'
+else
+	printf 'android: no hull-gui, xvfb-run, xdotool, import or PIL: the Screen tab not tried\n'
+fi
 timeout 60 "$hull" stop "$id" > /dev/null 2>&1
 wait "$keep" 2> /dev/null
 cases=$((cases + 1))

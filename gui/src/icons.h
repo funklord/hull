@@ -15,7 +15,7 @@ void icons_follow_desktop();
 
 /* A freedesktop icon by `name`, else a painted `fallback`: "start",
  * "stop", "pause", "new", "add", "settings", "terminal", "screen",
- * "container", "computer", "board". */
+ * "container", "computer", "board", "phone". */
 QIcon themed_icon(const QString &name, const QString &fallback);
 
 /* A machine's state as a dot: running green, paused or starting amber,

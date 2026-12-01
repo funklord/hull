@@ -112,7 +112,7 @@ private:
 	QTabWidget     *tabs;
 	QWidget        *screen_tab;   /* the selected machine's screen, here */
 	QLabel         *screen_note;  /* what the tab says when it shows none */
-	QPointer<class screen_window> embedded;  /* the screen in it, while shown */
+	QPointer<QWidget> embedded;  /* the screen in it, while shown: a machine's or a phone's */
 	QString         embedded_id;
 	QString         wanted;       /* select_machine()'s, until it is listed */
 	QPlainTextEdit *details;

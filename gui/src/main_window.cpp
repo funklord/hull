@@ -18,6 +18,7 @@
 #include "settings_dialog.h"
 #include "snapshots_dialog.h"
 #include "screen_window.h"
+#include "phone_view.h"
 #include "icons.h"
 
 #include <QAction>
@@ -512,12 +513,14 @@ void main_window::rebuild()
 		 * marks each machine running, paused or off. On a desktop: a
 		 * terminal's cell is worth more than a picture. */
 		if (!qApp->property("hull_tui").toBool()) {
-			const QString kind = backend.endsWith(QStringLiteral("(ns)"))    ? QStringLiteral("container") :
-			                     backend.endsWith(QStringLiteral("(board)")) ? QStringLiteral("board") :
-			                                                                   QStringLiteral("computer");
+			const QString kind = backend.endsWith(QStringLiteral("(ns)"))     ? QStringLiteral("container") :
+			                     backend.endsWith(QStringLiteral("(board)"))  ? QStringLiteral("board") :
+			                     backend.endsWith(QStringLiteral("(mobile)")) ? QStringLiteral("phone") :
+			                                                                    QStringLiteral("computer");
 
 			item->setIcon(0, themed_icon(kind == QStringLiteral("container") ? QStringLiteral("package-x-generic") :
 			                             kind == QStringLiteral("board") ? QStringLiteral("cpu") :
+			                             kind == QStringLiteral("phone") ? QStringLiteral("phone") :
 			                             QStringLiteral("computer"),
 			                             kind));
 			item->setIcon(1, state_icon(state));
@@ -785,7 +788,25 @@ void main_window::update_screen_tab()
 	}
 	const QString runtime = QString::fromLocal8Bit(qgetenv("XDG_RUNTIME_DIR"));
 	const QString local = runtime + QStringLiteral("/hull/display/") + rows[i].held.address;
+	const QString phone = runtime + QStringLiteral("/hull/phone/") + rows[i].held.address;
 
+	/* A phone's screen: its frame in shared memory, touched by input. */
+	if (!runtime.isEmpty() && QFileInfo::exists(phone)) {
+		auto   *view = new phone_view(hull, id, phone, screen_tab);
+		QString why;
+
+		if (!view->open(&why)) {
+			delete view;
+			screen_note->setText(QStringLiteral("%1's screen cannot be shown: %2").arg(id, why));
+			return;
+		}
+		embedded = view;
+		embedded_id = id;
+		screen_note->setText(QStringLiteral("%1 -- a click is a tap, a drag a swipe").arg(id));
+		static_cast<QVBoxLayout *>(screen_tab->layout())->addWidget(view, 1);
+		view->show();
+		return;
+	}
 	if (runtime.isEmpty() || !QFileInfo::exists(local)) {
 		screen_note->setText(QStringLiteral("%1 has no screen shown here: (display local) or "
 		                                    "(display window) gives one; (display vnc) is a VNC "

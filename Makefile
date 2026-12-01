@@ -1196,8 +1196,8 @@ check-pc: $(HULL) $(AGENT_BIN) $(PROBE)
 
 # An Android phone (project.md section 5.4), by the emulator of the user's
 # own SDK; says so and passes where there is none.
-check-android: $(HULL)
-	BUILD_DIR='$(BUILD_DIR)' sh test/android_test.sh '$(HULL)'
+check-android: $(HULL) $(GUI_BIN)
+	BUILD_DIR='$(BUILD_DIR)' sh test/android_test.sh '$(HULL)' '$(GUI_BIN)'
 
 check-hw: $(HULL) $(AGENT_BIN) $(PROBE)
 	BUILD_DIR='$(BUILD_DIR)' sh test/hw_test.sh '$(HULL)' '$(PROBE)'

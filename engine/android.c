@@ -78,6 +78,7 @@ struct hull_machine {
 	int             booted;          /* Android said sys.boot_completed */
 	int             direct;          /* (mutable direct): its data kept in `state` */
 	char            address[64];     /* the machine's, section 8.1 */
+	char            screen_link[4300]; /* hull/phone/ADDRESS, linked to the frame, or "" */
 	unsigned        port_count;
 	unsigned        port_host[MAX_PORTS];
 	unsigned        port_guest[MAX_PORTS];
@@ -320,18 +321,20 @@ static const char *read_plan(hull_machine *m, const hull_sexpr_doc *doc,
 	}
 	/* (ports ...): TCP from the machine's address, relayed to adb's
 	 * forward into the phone. */
-	if (hull_access_find(doc, machine, "ports", &entry)) {
+	{
 		hull_sexpr_form top;
 		char           *address = NULL;
 
 		if (hull_sexpr_first(doc, &top))
 			address = hull_access_value(doc, &top, "address");
-		if (address == NULL || strlen(address) >= sizeof m->address) {
-			free(address);
-			return "the plan gives its ports no address";
-		}
-		strcpy(m->address, address);
+		if (address != NULL && strlen(address) < sizeof m->address &&
+		    strchr(address, '/') == NULL)
+			strcpy(m->address, address);
 		free(address);
+	}
+	if (hull_access_find(doc, machine, "ports", &entry)) {
+		if (m->address[0] == '\0')
+			return "the plan gives its ports no address";
 		hull_sexpr_child(doc, &entry, &item);
 		while (hull_sexpr_next(doc, &item, &item)) {
 			char         *host_port = hull_access_value(doc, &item, "host");
@@ -1030,6 +1033,21 @@ static void *run_machine(void *arg)
 			break;
 		nanosleep(&tick, NULL);
 	}
+	if (booted && m->address[0] != '\0') {
+		const char *runtime = getenv("XDG_RUNTIME_DIR");
+		char        frame[64];
+		char        parent[4200];
+
+		snprintf(frame, sizeof frame, "/dev/shm/videmulator%d", m->console_port);
+		if (runtime != NULL && runtime[0] == '/') {
+			snprintf(parent, sizeof parent, "%s/hull/phone", runtime);
+			mkdir(parent, 0700);
+			snprintf(m->screen_link, sizeof m->screen_link, "%s/%s", parent, m->address);
+			unlink(m->screen_link);
+			if (symlink(frame, m->screen_link) != 0)
+				m->screen_link[0] = '\0';
+		}
+	}
 	if (booted && m->port_count > 0u) {
 		const char *why = open_ports(m);
 
@@ -1075,6 +1093,16 @@ static void *run_machine(void *arg)
 	}
 	end_emulator(m);
 	end_server(m);
+	/* Its frame by its own name, which a killed emulator leaves, and the
+	 * link to it. */
+	{
+		char frame[64];
+
+		snprintf(frame, sizeof frame, "/dev/shm/videmulator%d", m->console_port);
+		unlink(frame);
+		if (m->screen_link[0] != '\0')
+			unlink(m->screen_link);
+	}
 	set_done(m);
 	if (code >= 0)
 		host->on_exit(m->core, m, NULL, code, 0);
@@ -1156,6 +1184,10 @@ static hull_status android_start(hull_core *core, hull_machine *m, hull_error *e
 		argv[n++] = "-no-snapshot";
 		argv[n++] = "-no-boot-anim";
 		argv[n++] = "-no-audio";
+		/* Its screen in shared memory, /dev/shm/videmulatorPORT -- a
+		 * header of 24 bytes, the width and height first, then RGBA --
+		 * which hull-gui reads through hull/phone/ADDRESS. */
+		argv[n++] = "-share-vid";
 		argv[n++] = "-gpu";
 		argv[n++] = m->gpu;
 		if (m->display == NULL)
