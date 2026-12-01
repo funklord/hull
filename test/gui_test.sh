@@ -728,6 +728,68 @@ if command -v xvfb-run > /dev/null && command -v xdotool > /dev/null &&
 	else
 		printf 'gui_test: no nasm or qemu-system-i386, the Screen tab not tried on a desktop\n'
 	fi
+	# The mouse in the Screen tab (test/gui_mouse.sh): relative, a pc of
+	# (pointer ps2) booting test/mouse_boot.asm, each PS/2 packet on its
+	# COM1; absolute, a vm's virtio tablet read from its /dev/input --
+	# what each guest received, not what the window meant to send.
+	if command -v nasm > /dev/null && command -v qemu-system-i386 > /dev/null; then
+		nasm -f bin -o "$dir/mouse.bin" "$here/mouse_boot.asm" && truncate -s 1440K "$dir/mouse.bin"
+		printf '%s\n' '(machine (hostname "gui-mouse") (backend pc) (source "media:floppy") (display local)' \
+			'  (stop_grace "1s") (media (medium (type floppy) (source "image:./mouse.bin")))' \
+			'  (tuning (pc (pointer ps2))))' > "$dir/mouse.conf"
+		(cd "$dir" && exec timeout 300 "$hull" run -f mouse.conf > "$dir/mouse.out" 2>&1) &
+		mouse_pid=$!
+		vm_args=
+		if [ -n "$busybox" ] && [ -r /dev/kvm ] && [ -w /dev/kvm ]; then
+			# A root of its own: busybox, the libraries it links, and the
+			# directories a vm's agent mounts /proc and the rest on --
+			# the shared rootfs has none, and its /proc read nothing.
+			rm -rf "${dir:?}/tablet-root"
+			mkdir -p "$dir/tablet-root/bin" "$dir/tablet-root/proc" "$dir/tablet-root/sys" \
+				"$dir/tablet-root/dev" "$dir/tablet-root/tmp"
+			cp "$busybox" "$dir/tablet-root/bin/busybox"
+			ln -s busybox "$dir/tablet-root/bin/sh"
+			for lib in $(ldd "$busybox" | sed -n 's/.*=> \(\/[^ ]*\) .*/\1/p; s/^[[:space:]]*\(\/[^ ]*\) .*/\1/p'); do
+				mkdir -p "$dir/tablet-root$(dirname "$lib")"
+				cp -L "$lib" "$dir/tablet-root$lib"
+			done
+			printf '%s\n' '(machine (hostname "gui-tablet") (backend vm) (source "dir:./tablet-root")' \
+				'  (mutable overlay) (display local) (command "/bin/busybox" "sleep" "300"))' \
+				> "$dir/tablet.conf"
+			(cd "$dir" && exec timeout 300 "$hull" run -f tablet.conf > "$dir/tablet.out" 2>&1) &
+			tablet_pid=$!
+			vm_args="gui-tablet $dir/tablet.conf"
+		else
+			printf 'gui_test: no busybox or /dev/kvm, the tablet not tried\n'
+		fi
+		tries=0
+		until { grep -q mouse-ready "$dir/mouse.out" 2> /dev/null &&
+		        { [ -z "$vm_args" ] || timeout 10 "$hull" ps 2> /dev/null | grep -q 'gui-tablet .*running'; }; } ||
+		      [ "$tries" -ge 90 ]; do
+			tries=$((tries + 1))
+			sleep 1
+		done
+		# The vm's agent and its input devices a moment after it runs.
+		sleep 5
+		# shellcheck disable=SC2086 # vm_args is two words or none
+		timeout 300 xvfb-run -a -s '-screen 0 1280x800x24' \
+			sh "$here/gui_mouse.sh" "$hull" "$gui" "$dir" "$dir/mouse.res" \
+			gui-mouse "$dir/mouse.conf" "$dir/mouse.out" $vm_args > /dev/null 2>&1
+		count_lines "$dir/mouse.res" gui_mouse.sh
+		if grep -q '^FAIL' "$dir/mouse.res" 2> /dev/null; then
+			sed 's/^/    gui-mouse: /' "$dir/mouse.out"
+			[ -n "$vm_args" ] && sed 's/^/    gui-tablet: /' "$dir/tablet.out"
+		fi
+		timeout 30 "$hull" stop gui-mouse > /dev/null 2>&1
+		wait "$mouse_pid" 2> /dev/null
+		if [ -n "$vm_args" ]; then
+			timeout 30 "$hull" stop gui-tablet > /dev/null 2>&1
+			wait "$tablet_pid" 2> /dev/null
+		fi
+		rm -f "$dir/mouse.bin" "$dir/mouse.conf" "$dir/mouse.out" "$dir/mouse.res" \
+			"$dir/tablet.conf" "$dir/tablet.out"
+		rm -rf "${dir:?}/tablet-root"
+	fi
 	# The icon theme TDE's kdeglobals names, which Qt does not read: a home
 	# naming oxygen draws a toolbar unlike one with no kdeglobals, whose
 	# icons come from crystalsvg, the first installed that draws.

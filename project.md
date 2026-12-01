@@ -1762,6 +1762,15 @@ Its capability declaration is honest about a board: no overlay unless deploy can
   - **Alt+D was both `&Details` and `&Detach`**, and the tab won. The button is `De&tach`.
 
   `test/gui_screen.sh` holds the five cases under `xvfb-run`: Right Ctrl, the captured Ctrl+P, the keys spelled, Detach, and the detached window closing when its machine ends. With the shortcut claim sabotaged, three of them fail. F8 on a `(display vnc)` pc opens hull's own window rather than a VNC client, the display being local too. krdc and the other VNC clients are for a machine whose display is not.
+- **The mouse in the Screen, on a desktop, since 2026-12-01, at the holder's asking.** Each path is read back from what the guest received.
+  - **Relative:** a pc of `(pointer ps2)` booting `test/mouse_boot.asm`. That boot sector enables the PS/2 mouse by the BIOS's int 15h C2xx services and prints each packet on COM1 as `m=SSXXYY`.
+  - **Absolute:** a vm's virtio tablet, its `/dev/input` event node read by `hull exec` with busybox's `od`.
+
+  Both work. A captured move of +60, +30 arrives as one packet, `m=283ce2`: X 60, Y −30 with its sign bit, since PS/2 counts up. A click arrives as a press and a release, and after Right Ctrl the pointer is not the guest's. Two tablet positions arrive as ABS_X/ABS_Y in proportion to where they sit in the screen widget, about 10% and 85% across, and a tablet's click is the guest's from the first.
+
+  **One fault, fixed:** the click that captures a relative mouse was withheld from the guest, but its release was not, so the guest saw a bare release packet. `test/gui_mouse.sh` holds the six cases. With the release swallow sabotaged, the first fails.
+
+  On Xvfb with no window manager, the window is never active, and a capture needs it active. The driver gives it X focus as a window manager would.
 
 ## 5. Engines
 
