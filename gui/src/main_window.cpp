@@ -463,19 +463,20 @@ int main_window::current() const
 }
 
 /* The tree again from `rows`, the selection kept by what it names. */
+/* The machine an item shows, kept on it: rows may be replaced before a
+ * rebuild -- the core's list answered, a plan merged -- so an index into
+ * them names whichever machine is there now, and the selection jumped
+ * to another (measured 2026-12-01: --select scr-k showed scr-v). */
+enum { role_file = Qt::UserRole + 1, role_name, role_id };
+
 void main_window::rebuild()
 {
-	const int  was = current();
-	QString    keep_file;
-	QString    keep_name;
-	QString    keep_id;
+	QTreeWidgetItem *was = tree->currentItem();
+	const QString    keep_file = was != nullptr ? was->data(0, role_file).toString() : QString();
+	const QString    keep_name = was != nullptr ? was->data(0, role_name).toString() : QString();
+	const QString    keep_id = was != nullptr ? was->data(0, role_id).toString() : QString();
 	QTreeWidgetItem *select = nullptr;
 
-	if (was >= 0 && was < rows.size()) {
-		keep_file = rows[was].added.file;
-		keep_name = rows[was].added.name;
-		keep_id = rows[was].id;
-	}
 	tree->blockSignals(true);
 	tree->clear();
 	for (int i = 0; i < rows.size(); i++) {
@@ -503,6 +504,9 @@ void main_window::rebuild()
 		QTreeWidgetItem *item = new QTreeWidgetItem(
 		    { r.id.isEmpty() ? QFileInfo(r.added.file).fileName() : r.id, state, backend });
 		item->setData(0, Qt::UserRole, i);
+		item->setData(0, role_file, r.added.file);
+		item->setData(0, role_name, r.added.name);
+		item->setData(0, role_id, r.id);
 		/* Its kind by its class, its state as a dot, as VirtualBox's list
 		 * marks each machine running, paused or off. On a desktop: a
 		 * terminal's cell is worth more than a picture. */
@@ -520,9 +524,11 @@ void main_window::rebuild()
 		item->setToolTip(0, r.added.file.isEmpty() ? QStringLiteral("held by the core")
 		                                          : r.added.file);
 		tree->addTopLevelItem(item);
+		/* By its file and name; one the core alone held, by its id -- a
+		 * row of the core's own first, else the added one it merged into. */
 		if ((!keep_file.isEmpty() && r.added.file == keep_file && r.added.name == keep_name) ||
-		    (keep_file.isEmpty() && !keep_id.isEmpty() && r.added.file.isEmpty() &&
-		     r.id == keep_id))
+		    (keep_file.isEmpty() && !keep_id.isEmpty() && r.id == keep_id &&
+		     (select == nullptr || r.added.file.isEmpty())))
 			select = item;
 		if (!wanted.isEmpty() && r.id == wanted) {
 			select = item;
@@ -535,7 +541,8 @@ void main_window::rebuild()
 		select = tree->topLevelItem(0);
 	tree->setCurrentItem(select);
 	tree->blockSignals(false);
-	if (current() != was || was < 0)
+	if (was == nullptr || select == nullptr || select->data(0, role_file) != keep_file ||
+	    select->data(0, role_name) != keep_name || select->data(0, role_id) != keep_id)
 		selected_changed();
 	else {
 		update_actions();
