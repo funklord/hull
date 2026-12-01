@@ -607,8 +607,9 @@ exit status the run's end.
   send NUMBER TEXT`, `emu finger touch 1`.
 
 **Cons**
-- Files in and out are not yet hull's; hull-gui shows no phone's
-  screen yet.
+- Volumes are copies, not shares: pushed in once the phone has
+  booted, a `rw` one pulled back when the command ends, nothing
+  deleted on either side. hull-gui shows no phone's screen yet.
 - Ports are TCP only, adb forwarding no UDP.
 - A boot is about a minute.
 

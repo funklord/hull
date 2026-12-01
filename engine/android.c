@@ -40,6 +40,7 @@
 
 #define MAX_ARGS   64u
 #define MAX_PORTS  16u
+#define MAX_VOLUMES 16u
 #define MAX_ENV    64u
 #define BOOT_LIMIT 300   /* seconds for Android to say it booted */
 
@@ -80,6 +81,11 @@ struct hull_machine {
 	unsigned        port_guest[MAX_PORTS];
 	int             listener[MAX_PORTS];  /* on address:host, -1 none */
 	unsigned        local[MAX_PORTS];     /* adb forward's port into the phone */
+	unsigned        volume_count;
+	char           *volume_host[MAX_VOLUMES];   /* a directory or a file */
+	char           *volume_guest[MAX_VOLUMES];
+	int             volume_dir[MAX_VOLUMES];
+	int             volume_rw[MAX_VOLUMES];
 	pthread_t       acceptor;
 	int             accepting;
 	int             ending;          /* the machine's thread is ending it: ports close */
@@ -112,6 +118,10 @@ static void release(hull_machine *m)
 		free(m->argv[i]);
 	for (unsigned i = 0u; i < MAX_ENV && m->envp[i] != NULL; i++)
 		free(m->envp[i]);
+	for (unsigned i = 0u; i < m->volume_count; i++) {
+		free(m->volume_host[i]);
+		free(m->volume_guest[i]);
+	}
 	free(m->workdir);
 	free(m->display);
 	free(m->xauthority);
@@ -321,6 +331,37 @@ static const char *read_plan(hull_machine *m, const hull_sexpr_doc *doc,
 				return "a port is a number from 1 to 65535";
 			m->port_host[m->port_count]    = (unsigned)h;
 			m->port_guest[m->port_count++] = (unsigned)g;
+		}
+	}
+	/* (volumes ...): copies, not shares -- pushed in once Android has
+	 * booted, a rw one's guest pulled back over its host when the
+	 * command ends. */
+	if (hull_access_find(doc, machine, "volumes", &entry)) {
+		hull_sexpr_child(doc, &entry, &item);
+		while (hull_sexpr_next(doc, &item, &item)) {
+			char       *host_path = hull_access_value(doc, &item, "host");
+			char       *guest     = hull_access_value(doc, &item, "guest");
+			char       *mode      = hull_access_value(doc, &item, "mode");
+			unsigned    i = m->volume_count;
+			struct stat st;
+
+			if (i == MAX_VOLUMES) {
+				free(host_path);
+				free(guest);
+				free(mode);
+				return "there are too many volumes";
+			}
+			m->volume_host[i]  = host_path != NULL ? hull_access_path(doc, host_path) : NULL;
+			m->volume_guest[i] = guest;
+			m->volume_rw[i]    = mode == NULL || strcmp(mode, "ro") != 0;
+			m->volume_count++;
+			free(host_path);
+			free(mode);
+			if (m->volume_host[i] == NULL || stat(m->volume_host[i], &st) != 0)
+				return "a volume's host path is not there";
+			if (guest == NULL || guest[0] != '/')
+				return "a volume's guest path is a path in the phone, from /";
+			m->volume_dir[i] = S_ISDIR(st.st_mode);
 		}
 	}
 	n = 0u;
@@ -880,6 +921,47 @@ static void close_ports(hull_machine *m)
 		}
 }
 
+/* Each volume's host pushed to its guest path: a directory's contents
+ * into it, made where missing. 0, or -1 having logged which. */
+static int push_volumes(hull_machine *m)
+{
+	for (unsigned i = 0u; i < m->volume_count; i++) {
+		char        from[4200];
+		char        line[600];
+		const char *mkdir_args[] = { "shell", "mkdir", "-p", m->volume_guest[i], NULL };
+		const char *args[] = { "push", from, m->volume_guest[i], NULL };
+
+		snprintf(from, sizeof from, "%s%s", m->volume_host[i], m->volume_dir[i] ? "/." : "");
+		if ((m->volume_dir[i] && adb(m, NULL, 0u, mkdir_args) != 0) ||
+		    adb(m, NULL, 0u, args) != 0) {
+			snprintf(line, sizeof line, "a volume could not be copied into the phone at %s",
+			         m->volume_guest[i]);
+			host->log(m->core, 3, line);
+			return -1;
+		}
+	}
+	return 0;
+}
+
+/* Each rw volume's guest pulled back over its host. */
+static void pull_volumes(hull_machine *m)
+{
+	for (unsigned i = 0u; i < m->volume_count; i++) {
+		char        from[600];
+		char        line[700];
+		const char *args[] = { "pull", from, m->volume_host[i], NULL };
+
+		if (!m->volume_rw[i])
+			continue;
+		snprintf(from, sizeof from, "%s%s", m->volume_guest[i], m->volume_dir[i] ? "/." : "");
+		if (adb(m, NULL, 0u, args) != 0) {
+			snprintf(line, sizeof line, "a volume's %s could not be copied back from the phone",
+			         m->volume_guest[i]);
+			host->log(m->core, 3, line);
+		}
+	}
+}
+
 /* Boot, then the command, then the end: the machine's life on a thread
  * of its own. */
 static void *run_machine(void *arg)
@@ -921,9 +1003,13 @@ static void *run_machine(void *arg)
 			booted = 0;
 		}
 	}
+	if (booted && push_volumes(m) != 0)
+		booted = 0;
 	if (booted) {
 		if (m->argv[0] != NULL) {
 			code = run_command(m);
+			if (code >= 0)
+				pull_volumes(m);
 		} else {
 			/* A phone kept running: until it is stopped or ends. */
 			for (;;) {
@@ -1412,6 +1498,9 @@ static const hull_cap_entry entries[] = {
 	  "the host's GPU, by the emulator's OpenGL ES and Vulkan translators, through the "
 	  "window's X display: refused without (display window)", NULL },
 	{ "mobile.gpu.software", HULL_SUP_NATIVE, "SwiftShader, on the host's CPU", NULL },
+	{ "volumes",            HULL_SUP_EMULATED,
+	  "copies, not shares: pushed into the phone once it has booted, a rw volume's guest "
+	  "pulled back over its host when the command ends; nothing deleted in either", NULL },
 	{ "ports",              HULL_SUP_EMULATED,
 	  "TCP at the machine's address, relayed to adb's forward into the phone once it has "
 	  "booted; UDP refused", NULL },

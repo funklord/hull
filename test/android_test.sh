@@ -97,9 +97,16 @@ says "a GPU of no such kind is refused" "$(timeout 60 "$hull" plan -f badgpu.con
 
 # A run: Android boots, the command's output is the run's, its exit status
 # the run's end; env and workdir reach the shell.
+# Volumes are copies: ./vol pushed in and, rw, pulled back with what the
+# command wrote; ./ro pushed in and not pulled back.
+mkdir -p "$root/vol" "$root/ro"
+echo pushed-in > "$root/vol/in.txt"
+echo read-only > "$root/ro/in.txt"
 printf '%s\n' "(machine (backend mobile) (source \"$source\") (memory \"3G\")" \
 	'  (workdir "/data/local/tmp") (env (GREETING "hello from"))' \
-	'  (command "sh" "-c" "echo $GREETING $(getprop ro.product.model) in $(pwd); echo err >&2; exit 7"))' \
+	'  (volumes (volume (host "./vol") (guest "/data/local/tmp/vol"))' \
+	'           (volume (host "./ro") (guest "/data/local/tmp/ro") (mode ro)))' \
+	'  (command "sh" "-c" "echo $GREETING $(getprop ro.product.model) in $(pwd); cat vol/in.txt; echo written > vol/out.txt; echo nope > ro/out.txt; echo err >&2; exit 7"))' \
 	> "$root/run.conf"
 out=$(timeout 400 "$hull" run -f run.conf 2> "$root/run.err")
 code=$?
@@ -107,6 +114,10 @@ status "a phone's command ends the run with its status" "$code" 7 "$out $(cat "$
 says "its stdout is the run's, env and workdir reaching the shell" "$out" \
 	'hello from sdk_gphone64_x86_64 in /data/local/tmp'
 says "its stderr is the run's stderr" "$(cat "$root/run.err")" 'err'
+says "a volume is pushed into the phone" "$out" 'pushed-in'
+says "a rw volume comes back with what the phone wrote" "$(cat "$root/vol/out.txt" 2>&1)" 'written'
+cases=$((cases + 1))
+[ ! -e "$root/ro/out.txt" ] || fail "a ro volume was pulled back" "$(ls "$root/ro")"
 cases=$((cases + 1))
 [ "$(leftovers)" = 0 ] || fail "the run left its directory or emulator" "$(ls "$root/run/hull")"
 
