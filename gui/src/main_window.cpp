@@ -1446,7 +1446,10 @@ void main_window::clone_machine()
 
 	if (i < 0 || i >= rows.size() || !in_own_folder(rows[i].added.file))
 		return;
-	const QString from = QFileInfo(rows[i].added.file).absolutePath();
+	/* Taken before the dialog, which runs the event loop: a refresh in it
+	 * may build the rows again, and rows[i] be another machine. */
+	const QString file = rows[i].added.file;
+	const QString from = QFileInfo(file).absolutePath();
 	bool          given = false;
 	const QString name = QInputDialog::getText(this, QStringLiteral("Clone Machine"),
 	                                           QStringLiteral("The clone's name, its folder "
@@ -1464,7 +1467,7 @@ void main_window::clone_machine()
 		return;
 	}
 	const QString to = machines_home() + QLatin1Char('/') + name;
-	QFile         original(rows[i].added.file);
+	QFile         original(file);
 	QString       text;
 
 	if (QFileInfo::exists(to)) {
@@ -1535,12 +1538,14 @@ void main_window::edit_settings()
 
 void main_window::remove_machine()
 {
-	const int i = current();
+	int i = current();
 
 	if (i < 0 || i >= rows.size() || rows[i].added.file.isEmpty())
 		return;
-	const QString file = rows[i].added.file;
-	const QString folder = QFileInfo(file).absolutePath();
+	const added_machine which = rows[i].added;
+	const QString       id = rows[i].id;
+	const QString       file = which.file;
+	const QString       folder = QFileInfo(file).absolutePath();
 	/* A machine in a folder of its own in the home, as New and Import
 	 * make: VirtualBox's question, its files kept or deleted. Deleted is
 	 * to the desktop's trash, which gives them back. */
@@ -1551,7 +1556,7 @@ void main_window::remove_machine()
 		QMessageBox ask(QMessageBox::Question, QStringLiteral("Remove Machine"),
 		                QStringLiteral("Remove %1 from the list, or delete its folder, %2, "
 		                               "with its disks?")
-		                    .arg(rows[i].id, folder),
+		                    .arg(id, folder),
 		                QMessageBox::Cancel, this);
 		QPushButton *remove_only = ask.addButton(QStringLiteral("Remove Only"),
 		                                         QMessageBox::AcceptRole);
@@ -1560,10 +1565,18 @@ void main_window::remove_machine()
 
 		ask.setDefaultButton(remove_only);
 		ask.exec();
+		/* The question ran the event loop, and a refresh may have built
+		 * the rows again: the machine found anew, by its file and name. */
+		i = -1;
+		for (int k = 0; k < rows.size(); k++)
+			if (rows[k].added == which)
+				i = k;
+		if (i < 0)
+			return;
 		if (ask.clickedButton() == delete_all) {
 			if (rows[i].run != nullptr || rows[i].is_held) {
 				say(QStringLiteral("%1 is running: stop it before deleting its files")
-				        .arg(rows[i].id));
+				        .arg(id));
 				return;
 			}
 			if (!QFile::moveToTrash(folder)) {
