@@ -640,7 +640,8 @@ static const key box86_keys[] = {
 static const schema box86 = TABLE(box86_keys);
 
 static const key mobile_keys[] = {
-	{ .name = "gpu", .type = CHOICE, .choices = phone_gpu_values },
+	{ .name = "gpu",   .type = CHOICE, .choices = phone_gpu_values },
+	{ .name = "state", .type = STRING, .value = nonempty },
 };
 static const schema mobile = TABLE(mobile_keys);
 

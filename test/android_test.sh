@@ -193,6 +193,22 @@ wait "$keep" 2> /dev/null
 cases=$((cases + 1))
 [ "$(leftovers)" = 0 ] || fail "a stopped phone left its directory or emulator" "$(ls "$root/run/hull")"
 
+# A phone whose data is kept: (mutable direct) with a state directory;
+# a first run writes a file in the phone, a second reads it back.
+printf '%s\n' "(machine (backend mobile) (source \"$source\") (memory \"3G\") (mutable direct)" \
+	'  (tuning (mobile (state "./phone")))' \
+	'  (command "sh" "-c" "cat /data/local/tmp/kept.txt 2>/dev/null; echo kept-$$ > /data/local/tmp/kept.txt"))' \
+	> "$root/kept.conf"
+timeout 400 "$hull" run -f kept.conf > "$root/kept1.out" 2>&1
+out=$(timeout 400 "$hull" run -f kept.conf 2>&1)
+says "a kept phone's data outlives the run" "$out" 'kept-'
+cases=$((cases + 1))
+[ -f "$root/phone/config.ini" ] || fail "the kept device is not in its state directory" "$(ls "$root/phone" 2>&1)"
+printf '(machine (backend mobile) (source "%s") (mutable direct) (command "true"))\n' "$source" \
+	> "$root/nostate.conf"
+says "direct without a state directory is refused, naming the key" \
+	"$(timeout 60 "$hull" run -f nostate.conf 2>&1)" '(tuning (mobile (state'
+
 # Refusals, each naming what to do.
 printf '(machine (backend mobile) (source "android:999/google_apis/x86_64") (command "true"))\n' \
 	> "$root/missing.conf"

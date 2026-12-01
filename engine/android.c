@@ -60,6 +60,7 @@ struct hull_machine {
 	unsigned long   memory_mib;
 	unsigned long   cpus;
 	const char     *gpu;             /* the emulator's -gpu: auto, host, swiftshader_indirect */
+	char           *state;           /* (mutable direct): the device, kept here; NULL a run's own */
 	char           *display;         /* (display window): the run's X display */
 	char           *xauthority;
 	int             console_port;    /* the emulator's console; its adb is the next */
@@ -75,6 +76,7 @@ struct hull_machine {
 	int             stopping;
 	int             paused;
 	int             booted;          /* Android said sys.boot_completed */
+	int             direct;          /* (mutable direct): its data kept in `state` */
 	char            address[64];     /* the machine's, section 8.1 */
 	unsigned        port_count;
 	unsigned        port_host[MAX_PORTS];
@@ -123,6 +125,7 @@ static void release(hull_machine *m)
 		free(m->volume_guest[i]);
 	}
 	free(m->workdir);
+	free(m->state);
 	free(m->display);
 	free(m->xauthority);
 	pthread_mutex_destroy(&m->lock);
@@ -218,6 +221,13 @@ static const char *read_plan(hull_machine *m, const hull_sexpr_doc *doc,
 	if (why != NULL)
 		return why;
 	m->workdir = hull_access_value(doc, machine, "workdir");
+	{
+		char *mutability = hull_access_value(doc, machine, "mutable");
+		int   direct = mutability != NULL && strcmp(mutability, "direct") == 0;
+
+		free(mutability);
+		m->direct = direct;
+	}
 	/* (tuning (mobile (gpu ...))): the plan writes auto in where it is
 	 * left out. The emulator's host GPU renders through an X display --
 	 * with none it fails, "Could not start renderer", measured 2026-12-01
@@ -235,6 +245,11 @@ static const char *read_plan(hull_machine *m, const hull_sexpr_doc *doc,
 		    hull_access_find(doc, &tuning, "mobile", &section)) {
 			char *gpu = hull_access_value(doc, &section, "gpu");
 
+			char *state = hull_access_value(doc, &section, "state");
+
+			if (state != NULL)
+				m->state = hull_access_path(doc, state);
+			free(state);
 			if (gpu != NULL && strcmp(gpu, "host") == 0)
 				m->gpu = "host";
 			else if (gpu != NULL && strcmp(gpu, "software") == 0)
@@ -243,6 +258,12 @@ static const char *read_plan(hull_machine *m, const hull_sexpr_doc *doc,
 		}
 	}
 	gpu_host = strcmp(m->gpu, "host") == 0;
+	if (m->direct && m->state == NULL)
+		return "a phone whose data is kept, (mutable direct), keeps it in a directory: "
+		       "(tuning (mobile (state \"./phone\")))";
+	if (!m->direct && m->state != NULL)
+		return "(tuning (mobile (state ...))) keeps a phone's data, which (mutable direct) asks "
+		       "for; under overlay its data goes with the run";
 	{
 		char           *display = hull_access_value(doc, machine, "display");
 		hull_sexpr_form top;
@@ -409,7 +430,7 @@ static const char *make_dir(hull_machine *m)
 {
 	const char     *runtime = getenv("XDG_RUNTIME_DIR");
 	static unsigned counter;
-	char            path[4300];
+	char            path[4400];
 	char            text[8192];
 
 	if (runtime == NULL || runtime[0] != '/')
@@ -428,9 +449,23 @@ static const char *make_dir(hull_machine *m)
 		if (mkdir(path, 0700) != 0)
 			return "the machine's directory cannot be made";
 	}
+	/* The device itself: a run's own, or under (mutable direct) the
+	 * state directory, where its data stays between runs. */
+	char avd[4300];
+
+	snprintf(avd, sizeof avd, "%s/avd/hull.avd", m->dir);
+	if (m->direct) {
+		struct stat st;
+
+		if (mkdir(m->state, 0700) != 0 && errno != EEXIST)
+			return "the phone's state directory cannot be made";
+		if (stat(m->state, &st) != 0 || !S_ISDIR(st.st_mode))
+			return "the phone's state is not a directory";
+		snprintf(avd, sizeof avd, "%s", m->state);
+	}
 	snprintf(path, sizeof path, "%s/avd/hull.ini", m->dir);
-	snprintf(text, sizeof text, "avd.ini.encoding=UTF-8\npath=%s/avd/hull.avd\ntarget=android-%s\n",
-	         m->dir, m->api);
+	snprintf(text, sizeof text, "avd.ini.encoding=UTF-8\npath=%s\ntarget=android-%s\n",
+	         avd, m->api);
 	if (write_file(path, text) != 0)
 		return "the machine's device cannot be written";
 	/* A phone's shape: a 1080x2400 screen at 420 dpi, its sensors and
@@ -447,7 +482,7 @@ static const char *make_dir(hull_machine *m)
 	         "fastboot.forceColdBoot=yes\n",
 	         m->abi, m->abi, m->image, m->tag,
 	         m->memory_mib != 0u ? m->memory_mib : 2048u, m->cpus != 0u ? m->cpus : 2u, m->gpu);
-	snprintf(path, sizeof path, "%s/avd/hull.avd/config.ini", m->dir);
+	snprintf(path, sizeof path, "%s/config.ini", avd);
 	if (write_file(path, text) != 0)
 		return "the machine's device cannot be written";
 	return NULL;
@@ -1031,6 +1066,13 @@ static void *run_machine(void *arg)
 	m->ending = 1;
 	pthread_mutex_unlock(&m->lock);
 	close_ports(m);
+	/* A kept phone's writes on its disk before the emulator goes: its end
+	 * is a kill, and Android's cache would go with it. */
+	if (m->direct && booted) {
+		const char *const sync_args[] = { "shell", "sync", NULL };
+
+		adb(m, NULL, 0u, sync_args);
+	}
 	end_emulator(m);
 	end_server(m);
 	set_done(m);
@@ -1478,8 +1520,9 @@ static const hull_cap_entry entries[] = {
 	{ "source.android.overlay", HULL_SUP_NATIVE,
 	  "a system image of the user's own SDK, android:API/TAG/ABI; the phone's data is its "
 	  "machine's, gone with it", NULL },
-	{ "source.android.direct",  HULL_SUP_REJECTED,
-	  "not yet: a phone whose data outlives the run", NULL },
+	{ "source.android.direct",  HULL_SUP_NATIVE,
+	  "the phone's data kept between runs in (tuning (mobile (state DIR))), the device's "
+	  "own directory", NULL },
 	{ "projection.bind",    HULL_SUP_NATIVE,   "nothing projected: the image is the SDK's", NULL },
 	{ "writeback.none",     HULL_SUP_NATIVE,   NULL, NULL },
 	{ "command",            HULL_SUP_NATIVE,
@@ -1498,6 +1541,8 @@ static const hull_cap_entry entries[] = {
 	  "the host's GPU, by the emulator's OpenGL ES and Vulkan translators, through the "
 	  "window's X display: refused without (display window)", NULL },
 	{ "mobile.gpu.software", HULL_SUP_NATIVE, "SwiftShader, on the host's CPU", NULL },
+	{ "mobile.state.path",  HULL_SUP_NATIVE,
+	  "the device's own directory, its data kept there under (mutable direct)", NULL },
 	{ "volumes",            HULL_SUP_EMULATED,
 	  "copies, not shares: pushed into the phone once it has booted, a rw volume's guest "
 	  "pulled back over its host when the command ends; nothing deleted in either", NULL },

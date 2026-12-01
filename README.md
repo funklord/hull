@@ -591,7 +591,9 @@ exit status the run's end.
   device itself into the machine's own directory, so nothing in your
   `~/.android` is touched, and runs an adb server of its own, so it
   never meets yours.
-- Booted fresh each run, its data gone with it.
+- Booted fresh each run, its data gone with it -- or, with `(mutable
+  direct)` and `(tuning (mobile (state "./phone")))`, kept there
+  between runs.
 - The host's GPU in a window: `(tuning (mobile (gpu host)))` renders
   on it through the emulator's translators, which need an X display, so
   with `(display window)`; `software` renders on the CPU, headless; the
