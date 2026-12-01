@@ -12,6 +12,7 @@
 #include "phone_view.h"
 
 #include <QDateTime>
+#include <QKeyEvent>
 #include <QMouseEvent>
 #include <QPainter>
 #include <QProcess>
@@ -32,6 +33,7 @@ phone_view::phone_view(const QString &hull_program, const QString &machine_id,
 {
 	setMinimumSize(180, 320);
 	setCursor(Qt::PointingHandCursor);
+	setFocusPolicy(Qt::StrongFocus);
 	setAccessibleName(QStringLiteral("%1's screen").arg(machine_id));
 	timer = new QTimer(this);
 	connect(timer, &QTimer::timeout, this, &phone_view::poll_frame);
@@ -124,6 +126,7 @@ void phone_view::paintEvent(QPaintEvent *event)
 
 void phone_view::mousePressEvent(QMouseEvent *event)
 {
+	setFocus(Qt::MouseFocusReason);
 	pressed    = event->position().toPoint();
 	pressed_at = QDateTime::currentMSecsSinceEpoch();
 }
@@ -134,17 +137,94 @@ void phone_view::mouseReleaseEvent(QMouseEvent *event)
 {
 	const QPoint from = on_phone(pressed);
 	const QPoint to = on_phone(event->position().toPoint());
-	QStringList  args = { QStringLiteral("exec"), id, QStringLiteral("--"), QStringLiteral("input") };
+	QStringList  input;
 
 	if (from.x() < 0 || to.x() < 0 || event->button() != Qt::LeftButton)
 		return;
 	if ((to - from).manhattanLength() < 12)
-		args << QStringLiteral("tap") << QString::number(to.x()) << QString::number(to.y());
+		input << QStringLiteral("tap") << QString::number(to.x()) << QString::number(to.y());
 	else
-		args << QStringLiteral("swipe") << QString::number(from.x()) << QString::number(from.y())
-		     << QString::number(to.x()) << QString::number(to.y())
-		     << QString::number(qBound<qint64>(Q_INT64_C(50),
-		                                       QDateTime::currentMSecsSinceEpoch() - pressed_at,
-		                                       Q_INT64_C(3000)));
-	QProcess::startDetached(hull, args);
+		input << QStringLiteral("swipe") << QString::number(from.x()) << QString::number(from.y())
+		      << QString::number(to.x()) << QString::number(to.y())
+		      << QString::number(qBound<qint64>(Q_INT64_C(50),
+		                                        QDateTime::currentMSecsSinceEpoch() - pressed_at,
+		                                        Q_INT64_C(3000)));
+	send(input);
+}
+
+/* A key typed into the phone: text by Android's `input text`, a key with
+ * a meaning of its own by `input keyevent` -- Escape is Back, as on a
+ * phone with a keyboard. A chord with Ctrl, Alt or Meta stays the
+ * manager's. */
+void phone_view::keyPressEvent(QKeyEvent *event)
+{
+	static const struct {
+		int         key;
+		const char *code;
+	} named[] = {
+		{ Qt::Key_Return, "KEYCODE_ENTER" },       { Qt::Key_Enter, "KEYCODE_ENTER" },
+		{ Qt::Key_Backspace, "KEYCODE_DEL" },      { Qt::Key_Delete, "KEYCODE_FORWARD_DEL" },
+		{ Qt::Key_Tab, "KEYCODE_TAB" },            { Qt::Key_Escape, "KEYCODE_BACK" },
+		{ Qt::Key_Left, "KEYCODE_DPAD_LEFT" },     { Qt::Key_Right, "KEYCODE_DPAD_RIGHT" },
+		{ Qt::Key_Up, "KEYCODE_DPAD_UP" },         { Qt::Key_Down, "KEYCODE_DPAD_DOWN" },
+		{ Qt::Key_Home, "KEYCODE_MOVE_HOME" },     { Qt::Key_End, "KEYCODE_MOVE_END" },
+		{ Qt::Key_PageUp, "KEYCODE_PAGE_UP" },     { Qt::Key_PageDown, "KEYCODE_PAGE_DOWN" },
+	};
+	QString text;
+
+	if (event->modifiers() & (Qt::ControlModifier | Qt::AltModifier | Qt::MetaModifier)) {
+		QWidget::keyPressEvent(event);
+		return;
+	}
+	for (const auto &one : named)
+		if (event->key() == one.key) {
+			send({ QStringLiteral("keyevent"), QString::fromLatin1(one.code) });
+			return;
+		}
+	/* `input text` takes ASCII, a space written %s. */
+	for (const QChar c : event->text())
+		if (c.unicode() >= 0x20u && c.unicode() < 0x7fu)
+			text += c == QLatin1Char(' ') ? QStringLiteral("%s") : QString(c);
+	if (text.isEmpty()) {
+		QWidget::keyPressEvent(event);
+		return;
+	}
+	/* Typing on before the last has gone: one `input text` for the run. */
+	if (!queue.isEmpty() && queue.last().size() == 2 && queue.last().first() == QStringLiteral("text"))
+		queue.last()[1] += text;
+	else
+		queue.append({ QStringLiteral("text"), text });
+	send_next();
+}
+
+/* Tab is the phone's, not focus's. */
+bool phone_view::focusNextPrevChild(bool next)
+{
+	(void)next;
+	return false;
+}
+
+void phone_view::send(const QStringList &input)
+{
+	queue.append(input);
+	send_next();
+}
+
+/* The first of what is waiting, once the one before it has ended. */
+void phone_view::send_next()
+{
+	if (queue.isEmpty() || (sending != nullptr && sending->state() != QProcess::NotRunning))
+		return;
+	if (sending == nullptr) {
+		sending = new QProcess(this);
+		sending->setProcessChannelMode(QProcess::ForwardedErrorChannel);
+		sending->setStandardOutputFile(QProcess::nullDevice());
+		connect(sending, &QProcess::finished, this, &phone_view::send_next);
+		connect(sending, &QProcess::errorOccurred, this, [this](QProcess::ProcessError) {
+			if (sending->state() == QProcess::NotRunning)
+				QTimer::singleShot(0, this, &phone_view::send_next);
+		});
+	}
+	sending->start(hull, QStringList { QStringLiteral("exec"), id, QStringLiteral("--"),
+	                                   QStringLiteral("input") } + queue.takeFirst());
 }

@@ -210,7 +210,7 @@ if [ -n "$gui" ] && command -v xvfb-run > /dev/null && command -v xdotool > /dev
 	cat > "$root/gui.sh" <<'GUI'
 #!/bin/sh
 # run inside xvfb-run: the window on the phone's Screen tab, a picture,
-# the click, the window ended.
+# the click and the focus it gave, keys typed, the window ended.
 gui=$1 hull=$2 id=$3 root=$4
 cd "$root" || exit 1
 HOME=$root/gui-home XDG_CONFIG_HOME=$root/gui-config QT_QPA_PLATFORM=xcb \
@@ -223,7 +223,37 @@ xdotool windowfocus --sync "$w"
 sleep 4
 import -window root "$root/phone-tab.png"
 xdotool mousemove 504 465 click 1
-sleep 5
+# The dialer may take a while to come up on software rendering, the
+# focus null between windows: asked until it holds or 30 s pass.
+tries=0
+until focus=$(timeout 20 "$hull" exec "$id" -- sh -c 'dumpsys window | grep -m1 mCurrentFocus' 2>&1) &&
+      printf '%s' "$focus" | grep -q dialer || [ "$tries" -ge 15 ]; do
+	tries=$((tries + 1))
+	sleep 2
+done
+printf '%s\n' "$focus" > "$root/focus.txt"
+# Keys into the phone, the click having given the view the focus, each
+# looked for among the key presses Android's input dispatcher keeps,
+# right after it is typed: it keeps ten events, a tap's among them.
+pressed() {
+	timeout 20 "$hull" exec "$id" -- sh -c 'dumpsys input' 2>&1 |
+		sed -n '/RecentQueue:/,/^ *[A-Z][a-zA-Z]*Queue/p' |
+		sed -n 's/.*action=DOWN.*keyCode=\([A-Z0-9_]*\)(.*/\1/p' | tr '\n' ' '
+}
+wait_for() {
+	tries=0
+	until keys=$(pressed) && printf ' %s' "$keys" | grep -q -- " $1" || [ "$tries" -ge 10 ]; do
+		tries=$((tries + 1))
+		sleep 2
+	done
+	printf '%s\n' "$keys" > "$2"
+}
+xdotool type 'a'
+wait_for 'A ' "$root/keys-text.txt"
+xdotool type ' 4'
+wait_for 'SPACE 4 ' "$root/keys-space.txt"
+xdotool key Escape
+wait_for 'BACK ' "$root/keys-escape.txt"
 kill "$pid"
 GUI
 	timeout 200 xvfb-run -a -s '-screen 0 1280x900x24' sh "$root/gui.sh" "$gui" "$hull" "$id" "$root" \
@@ -234,15 +264,13 @@ im = Image.open(sys.argv[1]).convert("L").crop((480, 145, 650, 535))
 print(sum(1 for p in im.getdata() if p > 40))' "$root/phone-tab.png" 2>&1)
 	cases=$((cases + 1))
 	[ "$lit" -gt 5000 ] 2> /dev/null || fail "hull-gui's Screen tab shows no phone (lit pixels: $lit)" "$(cat "$root/gui.log")"
-	# The dialer may take a while to come up on software rendering, the
-	# focus null between windows: asked until it holds or 30 s pass.
-	tries=0
-	until focus=$(timeout 20 "$hull" exec "$id" -- sh -c 'dumpsys window | grep -m1 mCurrentFocus' 2>&1) &&
-	      printf '%s' "$focus" | grep -q dialer || [ "$tries" -ge 15 ]; do
-		tries=$((tries + 1))
-		sleep 2
-	done
-	says "a click on the phone's screen is a tap: the dialer comes forward" "$focus" 'dialer'
+	says "a click on the phone's screen is a tap: the dialer comes forward" \
+		"$(cat "$root/focus.txt" 2>&1)" 'dialer'
+	# Keys typed in the Screen tab are the phone's: text by `input text`,
+	# a space as one, in the order typed, and Escape as Back.
+	says "a key typed in the Screen tab is the phone's" "$(cat "$root/keys-text.txt" 2>&1)" 'A '
+	says "a space typed is the phone's, and in order" "$(cat "$root/keys-space.txt" 2>&1)" 'SPACE 4 '
+	says "Escape in the Screen tab is the phone's Back" "$(cat "$root/keys-escape.txt" 2>&1)" 'BACK '
 else
 	printf 'android: no hull-gui, xvfb-run, xdotool, import or PIL: the Screen tab not tried\n'
 fi
