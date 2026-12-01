@@ -69,6 +69,19 @@ struct hull_machine {
 	int             done;
 	int             stopping;
 	int             paused;
+	int             booted;          /* Android said sys.boot_completed */
+};
+
+/* `hull exec`'s command in the phone: adb's process, its input a pipe,
+ * its output handed on by a thread of the stream's own. */
+struct hull_stream {
+	hull_machine *machine;
+	hull_core    *core;
+	pid_t         child;
+	int           to;                /* its stdin, -1 once ended */
+	int           out;
+	int           err;
+	pthread_t     thread;
 };
 
 static hull_status fail(hull_error *error, hull_status code, const char *detail)
@@ -668,6 +681,9 @@ static void *run_machine(void *arg)
 			break;
 		if (adb(m, said, sizeof said, boot_args) == 0 && said[0] == '1') {
 			booted = 1;
+			pthread_mutex_lock(&m->lock);
+			m->booted = 1;
+			pthread_mutex_unlock(&m->lock);
 			break;
 		}
 		clock_gettime(CLOCK_MONOTONIC, &now);
@@ -859,12 +875,18 @@ static hull_status android_destroy(hull_core *core, hull_machine *m, hull_error 
 	return HULL_OK;
 }
 
+static int is_adb(pid_t pid);
+
 static hull_status android_signal(hull_core *core, hull_machine *m, hull_stream *stream,
                                   int signum, hull_error *error)
 {
 	(void)core;
-	if (stream != NULL)
-		return fail(error, HULL_ERR_UNSUPPORTED, "an Android machine has no commands but its own");
+	(void)error;
+	if (stream != NULL) {
+		if (is_adb(stream->child))
+			kill(stream->child, signum);
+		return HULL_OK;
+	}
 	pthread_mutex_lock(&m->lock);
 	if (!m->done && m->shell > 0)
 		kill(m->shell, signum);
@@ -884,6 +906,231 @@ static hull_status android_pause(hull_core *core, hull_machine *m, int paused, h
 		m->paused = paused;
 	pthread_mutex_unlock(&m->lock);
 	return gone ? fail(error, HULL_ERR_GONE, "the machine is not running") : HULL_OK;
+}
+
+/* Whether `pid` is still the stream's adb: a pid is a moment, so it is
+ * read again right before it is signalled, the thread reaping it on its
+ * own time. */
+static int is_adb(pid_t pid)
+{
+	char path[64];
+	char name[32] = "";
+	int  fd;
+
+	snprintf(path, sizeof path, "/proc/%ld/comm", (long)pid);
+	if ((fd = open(path, O_RDONLY | O_CLOEXEC)) < 0)
+		return 0;
+	if (read(fd, name, sizeof name - 1u) < 0)
+		name[0] = '\0';
+	close(fd);
+	return strncmp(name, "adb", 3u) == 0;
+}
+
+/* Both pipes handed on as they fill, then the command's status: the
+ * stream's life. */
+static void *deliver(void *arg)
+{
+	hull_stream *st = arg;
+	int          fds[2] = { st->out, st->err };
+	int          open_fds = 2;
+	int          status = 0;
+
+	for (int i = 0; i < 2; i++)
+		fcntl(fds[i], F_SETFL, O_NONBLOCK);
+	while (open_fds > 0) {
+		int any = 0;
+
+		for (int i = 0; i < 2; i++) {
+			uint8_t buffer[16384];
+			ssize_t got;
+
+			if (fds[i] < 0)
+				continue;
+			got = read(fds[i], buffer, sizeof buffer);
+			if (got > 0) {
+				host->on_data(st->core, st, i + 1, buffer, (size_t)got);
+				any = 1;
+			} else if (got == 0) {
+				close(fds[i]);
+				fds[i] = -1;
+				open_fds--;
+			}
+		}
+		if (!any && open_fds > 0) {
+			struct timespec pause = { 0, 20000000L };
+
+			nanosleep(&pause, NULL);
+		}
+	}
+	while (waitpid(st->child, &status, 0) < 0 && errno == EINTR)
+		;
+	if (WIFSIGNALED(status))
+		host->on_exit(st->core, st->machine, st, -1, WTERMSIG(status));
+	else
+		host->on_exit(st->core, st->machine, st, WEXITSTATUS(status), 0);
+	return NULL;
+}
+
+/* `hull exec ID -- CMD ...`: CMD by adb shell in the phone, as the
+ * machine's own command is; `emu ...` to the emulator's console instead,
+ * by `adb emu` -- its sensors, battery, GPS, SMS, calls, fingerprint
+ * (`emu finger touch 1`), as the emulator's console names them. A touch
+ * on the screen is the phone's own `input tap X Y` and `input swipe`. */
+static hull_status android_exec(hull_core *core, hull_machine *m, hull_buf spec,
+                                hull_stream **out, hull_error *error)
+{
+	char           *line = NULL;
+	hull_sexpr_doc  doc;
+	hull_sexpr_form message;
+	hull_sexpr_form argv_form;
+	hull_sexpr_form word;
+	hull_stream    *st;
+	char           *words[MAX_ARGS + 1u] = { NULL };
+	unsigned        count = 0u;
+	char            env_store[8][4400];
+	char           *envp[10];
+	char            bin[4200];
+	char            serial[40];
+	const char     *argv[MAX_ARGS + 8u];
+	unsigned        n = 0u;
+	int             in[2];
+	int             outp[2];
+	int             errp[2];
+	int             booted;
+
+	if (hull_sexpr_open(&doc, spec.data, spec.len, HULL_SEXPR_CANONICAL, NULL) == HULL_SEXPR_OK &&
+	    hull_sexpr_first(&doc, &message) && hull_access_find(&doc, &message, "argv", &argv_form)) {
+		hull_sexpr_child(&doc, &argv_form, &word);
+		while (count < MAX_ARGS && hull_sexpr_next(&doc, &word, &word))
+			words[count++] = hull_access_text(&doc, &word);
+	}
+	pthread_mutex_lock(&m->lock);
+	booted = m->booted && !m->done;
+	pthread_mutex_unlock(&m->lock);
+	if (count == 0u || !booted) {
+		for (unsigned i = 0u; i < count; i++)
+			free(words[i]);
+		return count == 0u ? fail(error, HULL_ERR_UNSUPPORTED, "nothing was given to run") :
+		       fail(error, HULL_ERR_BUSY, "the phone has not finished booting");
+	}
+	snprintf(bin, sizeof bin, "%s/platform-tools/adb", m->sdk);
+	snprintf(serial, sizeof serial, "emulator-%d", m->console_port);
+	argv[n++] = "adb";
+	argv[n++] = "-s";
+	argv[n++] = serial;
+	if (strcmp(words[0], "emu") == 0) {
+		argv[n++] = "emu";
+		for (unsigned i = 1u; i < count; i++)
+			argv[n++] = words[i];
+	} else {
+		size_t at = 0u;
+
+		if ((line = malloc(65536u)) == NULL) {
+			for (unsigned i = 0u; i < count; i++)
+				free(words[i]);
+			return fail(error, HULL_ERR_INTERNAL, "out of memory");
+		}
+		line[0] = '\0';
+		for (unsigned i = 0u; i < count; i++) {
+			if (i > 0u && at + 1u < 65536u)
+				line[at++] = ' ';
+			quote(line, 65536u, &at, words[i]);
+		}
+		argv[n++] = "shell";
+		argv[n++] = "-T";
+		argv[n++] = "--";
+		argv[n++] = line;
+	}
+	argv[n] = NULL;
+	if ((st = calloc(1u, sizeof *st)) == NULL) {
+		for (unsigned i = 0u; i < count; i++)
+			free(words[i]);
+		free(line);
+		return fail(error, HULL_ERR_INTERNAL, "out of memory");
+	}
+	st->machine = m;
+	st->core    = core;
+	if (pipe2(in, O_CLOEXEC) != 0 || pipe2(outp, O_CLOEXEC) != 0 || pipe2(errp, O_CLOEXEC) != 0) {
+		for (unsigned i = 0u; i < count; i++)
+			free(words[i]);
+		free(line);
+		free(st);
+		return fail(error, HULL_ERR_RUNTIME, "pipes for the command could not be made");
+	}
+	child_env(m, envp, env_store);
+	st->child = fork();
+	if (st->child == 0) {
+		dup2(in[0], 0);
+		dup2(outp[1], 1);
+		dup2(errp[1], 2);
+		execve(bin, (char *const *)argv, envp);
+		_exit(127);
+	}
+	for (unsigned i = 0u; i < count; i++)
+		free(words[i]);
+	free(line);
+	close(in[0]);
+	close(outp[1]);
+	close(errp[1]);
+	st->to  = in[1];
+	st->out = outp[0];
+	st->err = errp[0];
+	if (st->child < 0 || pthread_create(&st->thread, NULL, deliver, st) != 0) {
+		if (st->child > 0) {
+			kill(st->child, SIGKILL);
+			waitpid(st->child, NULL, 0);
+		}
+		close(st->to);
+		close(st->out);
+		close(st->err);
+		free(st);
+		return fail(error, HULL_ERR_RUNTIME, "adb could not be started for the command");
+	}
+	*out = st;
+	return HULL_OK;
+}
+
+static hull_status android_stream_write(hull_core *core, hull_stream *st, const uint8_t *data,
+                                        size_t length, hull_error *error)
+{
+	(void)core;
+	while (length > 0u) {
+		ssize_t n = st->to >= 0 ? write(st->to, data, length) : -1;
+
+		if (n < 0 && errno == EINTR)
+			continue;
+		if (n <= 0)
+			return fail(error, HULL_ERR_GONE, "the command has ended");
+		data += n;
+		length -= (size_t)n;
+	}
+	return HULL_OK;
+}
+
+static hull_status android_stream_eof(hull_core *core, hull_stream *st, hull_error *error)
+{
+	(void)core;
+	(void)error;
+	if (st->to >= 0) {
+		close(st->to);
+		st->to = -1;
+	}
+	return HULL_OK;
+}
+
+static hull_status android_stream_close(hull_core *core, hull_stream *st, hull_error *error)
+{
+	(void)core;
+	(void)error;
+	if (st->to >= 0) {
+		close(st->to);
+		st->to = -1;
+	}
+	if (is_adb(st->child))
+		kill(st->child, SIGTERM);
+	pthread_join(st->thread, NULL);
+	free(st);
+	return HULL_OK;
 }
 
 static hull_status android_stats(hull_core *core, hull_machine *m, hull_buf *out,
@@ -956,6 +1203,10 @@ static const hull_engine_ops ops = {
 	.stop        = android_stop,
 	.destroy     = android_destroy,
 	.signal      = android_signal,
+	.exec        = android_exec,
+	.stream_write = android_stream_write,
+	.stream_eof  = android_stream_eof,
+	.stream_close = android_stream_close,
 	.stats       = android_stats,
 	.pause       = android_pause,
 };

@@ -111,6 +111,30 @@ done
 out=$(timeout 10 "$hull" ps 2>&1)
 says "a phone with no command is held running" "$out" 'android-emulator'
 id=$(printf '%s\n' "$out" | awk '/android-emulator/ { print $1; exit }')
+# Once Android has booted, `hull exec` reaches it by adb shell: a
+# command's output and status, its stdin, a touch; and `emu ...` the
+# emulator's console, read back from Android itself.
+tries=0
+until timeout 20 "$hull" exec "$id" -- getprop sys.boot_completed 2>/dev/null | grep -q 1 ||
+      [ "$tries" -ge 60 ]; do
+	tries=$((tries + 1))
+	sleep 2
+done
+out=$(timeout 30 "$hull" exec "$id" -- getprop ro.product.model 2>&1)
+says "hull exec runs a command in the phone" "$out" 'sdk_gphone64_x86_64'
+timeout 30 "$hull" exec "$id" -- sh -c 'exit 3' > /dev/null 2>&1
+status "hull exec ends with the phone's command's status" "$?" 3 ""
+out=$(printf 'piped in\n' | timeout 30 "$hull" exec "$id" -- cat 2>&1)
+says "hull exec gives the command its stdin" "$out" 'piped in'
+timeout 30 "$hull" exec "$id" -- input tap 540 1200 > /dev/null 2>&1
+status "a touch on the screen, input tap" "$?" 0 ""
+timeout 30 "$hull" exec "$id" -- emu power capacity 42 > /dev/null 2>&1
+sleep 2
+out=$(timeout 30 "$hull" exec "$id" -- dumpsys battery 2>&1)
+says "the console's battery level is Android's" "$out" 'level: 42'
+timeout 30 "$hull" exec "$id" -- emu sensor set acceleration 0:9.81:0 > /dev/null 2>&1
+out=$(timeout 30 "$hull" exec "$id" -- emu sensor get acceleration 2>&1)
+says "a sensor set by the console reads back" "$out" 'acceleration = 0:9.81:0'
 timeout 60 "$hull" stop "$id" > /dev/null 2>&1
 wait "$keep" 2> /dev/null
 cases=$((cases + 1))

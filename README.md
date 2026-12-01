@@ -595,9 +595,15 @@ exit status the run's end.
 - `env` and `workdir` reach the shell the command runs in; with no
   command the phone runs until `hull stop`.
 
+- `hull exec ID -- CMD` runs in the phone by adb shell, with its
+  stdin, output and status: a touch is `input tap X Y`. `hull exec ID
+  -- emu ...` is the emulator's console: `emu sensor set acceleration
+  0:9.81:0`, `emu power capacity 42`, `emu geo fix LON LAT`, `emu sms
+  send NUMBER TEXT`, `emu finger touch 1`.
+
 **Cons**
-- Ports, files in and out, and the emulator's touch, sensor, battery,
-  GPS, SMS and fingerprint controls are not yet hull's verbs.
+- Ports and files in and out are not yet hull's; hull-gui shows no
+  phone's screen yet.
 - A boot is about a minute.
 
 **Caveats**

@@ -1673,7 +1673,8 @@ Cost is honesty-first: TCG runs roughly 5–20× slower than native and the matr
 | A command and its exit status | `adb shell`, its output the run's, its status the run's end |
 | Ports | `adb forward`, from the machine's §8.1 address |
 | The screen and touch | the engine's own window, or headless; hull-gui's Screen by the engine's frames (not yet) |
-| Sensors, battery, GPS, SMS, calls, fingerprint | the engine's control channel, as `hull mobile` verbs (not yet) |
+| A command into the running phone | `hull exec ID -- CMD`, by adb shell: its output, stdin and status; a touch is the phone's own `input tap X Y`, `input swipe` |
+| Sensors, battery, GPS, SMS, calls, fingerprint | `hull exec ID -- emu ...`, the emulator's console by `adb emu`: `emu sensor set acceleration 0:9.81:0`, `emu power capacity 42`, `emu geo fix LON LAT`, `emu sms send NUMBER TEXT`, `emu gsm call NUMBER`, `emu finger touch 1` |
 | A security chip | KeyMint and Gatekeeper: software on the emulator, TPM-backed on Cuttlefish |
 
 **Engines, decided 2026-12-01 from a survey of the field** (the survey and its sources: `doc/journal.md`):
