@@ -14,6 +14,7 @@
 set -u
 
 hull=$(cd "$(dirname "$1")" && pwd)/$(basename "$1")
+here=$(cd "$(dirname "$0")" && pwd)
 dir=${BUILD_DIR:?}/test/cuttlefish
 case $dir in
 */test/cuttlefish) ;;
@@ -93,8 +94,9 @@ printf '(machine (backend mobile) (source "android:36/google_apis/x86_64") (comm
 says "an android: source stays the emulator's" "$(timeout 60 "$hull" plan --explain -f android.conf 2>&1)" \
 	'machine on android-emulator (mobile)'
 
-# A phone held running: booted, then reached by hull exec.
-printf '(machine (backend mobile) (source "%s") (memory "4G"))\n' "$source" > "$root/keep.conf"
+# A phone held running, its screen by VNC: booted, then reached by hull
+# exec.
+printf '(machine (backend mobile) (source "%s") (memory "4G") (display vnc))\n' "$source" > "$root/keep.conf"
 timeout 4000 "$hull" run -f keep.conf > "$root/keep.out" 2>&1 &
 keep=$!
 tries=0
@@ -118,6 +120,22 @@ timeout 30 "$hull" exec "$id" -- sh -c 'exit 3' > /dev/null 2>&1
 status "hull exec ends with the phone's command's status" "$?" 3 ""
 out=$(printf 'piped in\n' | timeout 30 "$hull" exec "$id" -- cat 2>&1)
 says "hull exec gives the command its stdin" "$out" 'piped in'
+# (display vnc): the phone's screen at the machine's address, port 5900,
+# a picture of Android's (its wallpaper alone has hundreds of colours, a
+# blank screen one), and a key typed by VNC the phone's own keyboard's.
+address=$(timeout 10 "$hull" ps 2>/dev/null | awk '/cuttlefish/ { print $2; exit }')
+out=$(timeout 60 python3 -I "$here/rfb.py" "$address" 5900 --colours 2>&1)
+cases=$((cases + 1))
+[ "${out##* }" -ge 50 ] 2> /dev/null || fail "the phone's screen by VNC is no picture" "$out"
+timeout 60 python3 -I "$here/rfb.py" "$address" 5900 --type 'q' > /dev/null 2>&1
+tries=0
+until keys=$(timeout 30 "$hull" exec "$id" -- sh -c 'dumpsys input' 2>&1 |
+             sed -n '/RecentQueue:/,/^ *[A-Z][a-zA-Z]*Queue/p') &&
+      printf '%s' "$keys" | grep -q 'action=DOWN.*keyCode=Q(' || [ "$tries" -ge 10 ]; do
+	tries=$((tries + 1))
+	sleep 3
+done
+says "a key typed by VNC is the phone's" "$keys" 'keyCode=Q('
 says "launch_cvd's notice is in the run's log" "$(cat "$root/run/hull/core.log")" 'agree to Google Terms of Service'
 
 # The security chip: secure_env serves KeyMint, Gatekeeper and the OEM
@@ -189,8 +207,12 @@ c, _ = s.accept()
 c.sendall(b"host-says-hello\n")
 c.close()' > "$root/listen.out" 2>&1 &
 listener=$!
-sleep 1
-port=$(head -1 "$root/listen.out")
+# Its port once it has written it: a loaded host starts it late.
+tries=0
+until port=$(head -1 "$root/listen.out" 2> /dev/null) && [ -n "$port" ] || [ "$tries" -ge 60 ]; do
+	tries=$((tries + 1))
+	sleep 1
+done
 tries=0
 until out=$(timeout 60 "$hull" exec "$id" -- sh -c "nc $gateway $port < /dev/null" 2>&1) &&
       printf '%s' "$out" | grep -q 'host-says-hello' || [ "$tries" -ge 24 ]; do

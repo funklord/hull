@@ -653,7 +653,8 @@ lock screen, and should meet a TEE rather than software.
 - The same `hull run`, `hull exec`, ports and volumes as the emulator.
 
 **Cons**
-- No screen in hull yet: its display is WebRTC's.
+- Its screen is a VNC client's, under `(display vnc)`: hull-gui does not
+  draw it itself as it does the emulator's.
 - Each run assembles a 17 GB disk in `~/.cache/hull`, and a boot is a
   few minutes; on a CPU older than x86-64-v3 (before about 2013) qemu
   emulates one, and a boot is a quarter of an hour.

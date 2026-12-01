@@ -115,6 +115,8 @@ struct hull_machine {
 	pid_t           passt;
 	int             relay_listener;  /* adb's way in: loopback here, to dir/adb.sock */
 	int             relay_port;
+	int             vnc;             /* (display vnc): qemu's VNC, by dir/vnc.sock */
+	int             vnc_listener;    /* at the machine's address, port 5900 */
 	pthread_t       relay_thread;
 	int             relaying;
 	char            netns[64];       /* its network namespace, as /proc names it */
@@ -392,9 +394,13 @@ static const char *read_plan(hull_machine *m, const hull_sexpr_doc *doc,
 		 * a guest's SwiftShader; (gpu host) the plan refuses here. */
 		char *network = hull_access_value(doc, machine, "network");
 
+		char *display = hull_access_value(doc, machine, "display");
+
 		m->gpu = strcmp(m->gpu, "swiftshader_indirect") == 0 ? "guest_swiftshader" : "auto";
 		m->nat = network == NULL || strcmp(network, "nat") == 0;
+		m->vnc = display != NULL && strcmp(display, "vnc") == 0;
 		free(network);
+		free(display);
 	} else if (strcmp(m->gpu, "auto") == 0)
 		m->gpu = m->display != NULL && access("/dev/dri/renderD128", R_OK | W_OK) == 0 ?
 		         "host" : "swiftshader_indirect";
@@ -562,7 +568,9 @@ static const char capability_script[] = "#!/bin/sh\n"
                                         "exit \"$missing\"\n";
 
 /* qemu as launch_cvd runs it, given what this host needs: TCG with qemu's
- * own CPU where the host's lacks x86-64-v3, and the mobile tap swapped for
+ * own CPU where the host's lacks x86-64-v3, its VNC -- launch_cvd's
+ * 127.0.0.1:544, inside the phone's namespace -- moved to a socket in the
+ * machine's directory under (display vnc), and the mobile tap swapped for
  * passt's socket under (network nat). The phone's way out is its cellular
  * data, the modem's call on that tap: its ethernet is a restricted network
  * Android's default request does not take, and its Wi-Fi's access point is
@@ -583,6 +591,8 @@ static void wrapper_script(const hull_machine *m, char *out, size_t cap)
 		at += (size_t)snprintf(out + at, cap - at,
 		                       "\t-accel) [ \"$a\" = kvm ] && b=tcg,thread=multi,tb-size=1024 ;;\n"
 		                       "\t-cpu) [ \"$a\" = host ] && b=max ;;\n");
+	if (m->vnc)
+		at += (size_t)snprintf(out + at, cap - at, "\t-vnc) b=unix:%s/vnc.sock ;;\n", m->dir);
 	if (m->nat)
 		at += (size_t)snprintf(out + at, cap - at,
 		                       "\t-netdev)\n"
@@ -1634,6 +1644,7 @@ static hull_status create_machine(hull_core *core, hull_buf plan, hull_machine *
 	m->core = core;
 	m->pid  = -1;
 	m->relay_listener = -1;
+	m->vnc_listener = -1;
 	for (unsigned i = 0u; i < MAX_PORTS; i++)
 		m->listener[i] = -1;
 	pthread_mutex_init(&m->lock, NULL);
@@ -1733,14 +1744,16 @@ static int take_instance(hull_machine *m)
 static void *relay_adb(void *arg)
 {
 	hull_machine *m = arg;
-	char          path[4400];
+	char          paths[2][4400];
 
-	snprintf(path, sizeof path, "%s/adb.sock", m->dir);
+	snprintf(paths[0], sizeof paths[0], "%s/adb.sock", m->dir);
+	snprintf(paths[1], sizeof paths[1], "%s/vnc.sock", m->dir);
 	for (;;) {
-		struct pollfd      fds = { m->relay_listener, POLLIN, 0 };
+		struct pollfd      fds[2] = { { m->relay_listener, POLLIN, 0 }, { m->vnc_listener, POLLIN, 0 } };
 		struct sockaddr_un at = { .sun_family = AF_UNIX };
-		int                client;
+		int                client = -1;
 		int                phone;
+		int                which = 0;
 		relay             *rl;
 		pthread_t          thread;
 
@@ -1752,11 +1765,18 @@ static void *relay_adb(void *arg)
 
 		if (over)
 			break;
-		if (poll(&fds, 1, 200) <= 0 || !(fds.revents & POLLIN))
+		/* adb's, and under (display vnc) the screen's: a VNC client at
+		 * the machine's address, to qemu's socket. */
+		if (poll(fds, m->vnc_listener >= 0 ? 2 : 1, 200) <= 0)
 			continue;
-		if ((client = accept4(m->relay_listener, NULL, NULL, SOCK_CLOEXEC)) < 0)
+		for (int i = 0; i < 2 && client < 0; i++)
+			if (fds[i].fd >= 0 && (fds[i].revents & POLLIN)) {
+				which = i;
+				client = accept4(fds[i].fd, NULL, NULL, SOCK_CLOEXEC);
+			}
+		if (client < 0)
 			continue;
-		snprintf(at.sun_path, sizeof at.sun_path, "%.98s", path);
+		snprintf(at.sun_path, sizeof at.sun_path, "%.98s", paths[which]);
 		phone = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
 		if (phone < 0 || connect(phone, (struct sockaddr *)&at, sizeof at) != 0 ||
 		    (rl = malloc(sizeof *rl)) == NULL) {
@@ -2120,6 +2140,22 @@ static hull_status cuttlefish_start(hull_core *core, hull_machine *m, hull_error
 		return fail(error, HULL_ERR_RUNTIME, "no loopback port for adb's way into the phone");
 	m->relay_port = ntohs(at.sin_port);
 	snprintf(m->serial, sizeof m->serial, "127.0.0.1:%d", m->relay_port);
+	/* (display vnc): the screen at the machine's address, port 5900, as
+	 * every engine serves VNC. */
+	if (m->vnc) {
+		struct sockaddr_in screen = { .sin_family = AF_INET, .sin_port = htons(5900) };
+		int                one = 1;
+
+		if (m->address[0] == '\0' || inet_pton(AF_INET, m->address, &screen.sin_addr) != 1)
+			return fail(error, HULL_ERR_RUNTIME, "the plan gives the phone's screen no IPv4 address "
+			            "to serve it at");
+		m->vnc_listener = socket(AF_INET, SOCK_STREAM | SOCK_CLOEXEC, 0);
+		if (m->vnc_listener >= 0)
+			setsockopt(m->vnc_listener, SOL_SOCKET, SO_REUSEADDR, &one, sizeof one);
+		if (m->vnc_listener < 0 || bind(m->vnc_listener, (struct sockaddr *)&screen, sizeof screen) != 0 ||
+		    listen(m->vnc_listener, 4) != 0)
+			return fail(error, HULL_ERR_RUNTIME, "port 5900 at the machine's address is taken");
+	}
 	if (m->nat && start_passt(m) != 0)
 		return fail(error, HULL_ERR_RUNTIME, "passt, the phone's way out under (network nat), "
 		            "could not be started: is it installed?");
@@ -2305,6 +2341,8 @@ static hull_status android_destroy(hull_core *core, hull_machine *m, hull_error 
 	}
 	if (m->relay_listener >= 0)
 		close(m->relay_listener);
+	if (m->vnc_listener >= 0)
+		close(m->vnc_listener);
 	end_passt(m);
 	if (m->instance_lock[0] != '\0')
 		unlink(m->instance_lock);
@@ -2738,6 +2776,9 @@ static const hull_cap_entry cuttlefish_entries[] = {
 	  "is the host's loopback", NULL },
 	{ "network.none",       HULL_SUP_NATIVE,
 	  "its taps in a network namespace of its own, leading nowhere", NULL },
+	{ "display.vnc",        HULL_SUP_NATIVE,
+	  "qemu's VNC of the phone's virtio-gpu screen, its mouse and keyboard the phone's, at the "
+	  "machine's address, port 5900", NULL },
 	{ "security.no_new_privs", HULL_SUP_NATIVE, "set on launch_cvd", NULL },
 	{ "on_disconnect.stop", HULL_SUP_NATIVE,   NULL, NULL },
 	{ "on_disconnect.keep", HULL_SUP_REJECTED,
