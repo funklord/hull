@@ -110,6 +110,33 @@ says "its stderr is the run's stderr" "$(cat "$root/run.err")" 'err'
 cases=$((cases + 1))
 [ "$(leftovers)" = 0 ] || fail "the run left its directory or emulator" "$(ls "$root/run/hull")"
 
+# A port: TCP at the machine's address, relayed into the phone. The
+# phone's command listens on 7000 with toybox's nc and says a word to
+# whoever connects; the test connects to 7070 at the address hull ps
+# gives, retrying until the phone has booted and listens.
+printf '%s\n' "(machine (backend mobile) (source \"$source\") (memory \"3G\")" \
+	'  (ports (port (host 7070) (guest 7000)))' \
+	'  (command "sh" "-c" "echo phone-says-hello | nc -l -p 7000"))' > "$root/port.conf"
+timeout 400 "$hull" run -f port.conf > "$root/port.out" 2>&1 &
+port_run=$!
+heard=
+tries=0
+while [ -z "$heard" ] && [ "$tries" -lt 150 ]; do
+	address=$(timeout 10 "$hull" ps 2>/dev/null | awk '/android-emulator/ { print $2; exit }')
+	[ -n "$address" ] && heard=$(timeout 5 python3 -I -c 'import socket, sys
+s = socket.create_connection((sys.argv[1], 7070), timeout=3)
+print(s.recv(100).decode(errors="replace").strip())' "$address" 2> /dev/null)
+	tries=$((tries + 1))
+	sleep 2
+done
+says "a port at the machine's address reaches the phone" "$heard" 'phone-says-hello'
+wait "$port_run" 2> /dev/null
+cases=$((cases + 1))
+[ "$(leftovers)" = 0 ] || fail "the port's run left its directory or emulator" "$(ls "$root/run/hull")"
+printf '(machine (backend mobile) (source "%s") (ports (port (host 7071) (guest 53) (proto udp))) (command "true"))\n' \
+	"$source" > "$root/udp.conf"
+says "a UDP port is refused, saying why" "$(timeout 60 "$hull" run -f udp.conf 2>&1)" 'adb forwards no UDP'
+
 # A phone with no command runs until it is stopped.
 printf '(machine (backend mobile) (source "%s") (memory "3G"))\n' "$source" \
 	> "$root/keep.conf"

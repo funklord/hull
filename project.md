@@ -1671,7 +1671,7 @@ Cost is honesty-first: TCG runs roughly 5–20× slower than native and the matr
 | Want | How a mobile machine gives it |
 |---|---|
 | A command and its exit status | `adb shell`, its output the run's, its status the run's end |
-| Ports | `adb forward`, from the machine's §8.1 address |
+| Ports | TCP at the machine's §8.1 address (Goal 7), relayed by the engine to `adb forward`'s port into the phone once it has booted; UDP refused, adb forwarding none |
 | The screen and touch | the engine's own window, or headless; hull-gui's Screen by the engine's frames (not yet) |
 | A command into the running phone | `hull exec ID -- CMD`, by adb shell: its output, stdin and status; a touch is the phone's own `input tap X Y`, `input swipe` |
 | Sensors, battery, GPS, SMS, calls, fingerprint | `hull exec ID -- emu ...`, the emulator's console by `adb emu`: `emu sensor set acceleration 0:9.81:0`, `emu power capacity 42`, `emu geo fix LON LAT`, `emu sms send NUMBER TEXT`, `emu gsm call NUMBER`, `emu finger touch 1` |
@@ -1687,7 +1687,7 @@ Cost is honesty-first: TCG runs roughly 5–20× slower than native and the matr
 - **Why the emulator first:** it needs no root. Cuttlefish's `cuttlefish-base` package installs bridges and taps as root and its user joins `cvdnetwork`, which §7's first rule refuses. Whether its guest networks over user-mode networking, which passt would serve, is to be measured before it is built.
 - **Measured 2026-12-01:** emulator 37.1.11 booted the API 36 Google APIs x86_64 image headless in 49 s, rootless, from an AVD hull wrote itself in scratch -- a `config.ini` naming the system image -- with no `avdmanager`; `adb shell` carried a command's output and its exit status (7). The emulator registers with an adb server on port 5037 unless told another, which another program's adb on the host shares, so the engine runs its own server on a port of its own and names it to both.
 - **The screen, measured 2026-12-01:** `(display window)` is the emulator's own window, its side panel (power, volume, rotate, back, home) included. **Not VNC:** the emulator's qemu serves VNC only with the guest rendering (`-gpu guest`), and the API 36 image cannot -- the emulator falls back to lavapipe and refuses `-vnc`. hull-gui's Screen tab for a phone is open: by the emulator's gRPC (`streamScreenshot`, `sendTouch`) or by `-share-vid`'s display in shared memory, to be measured.
-- **Open:** ports, by `adb forward` from the machine's §8.1 address; files in and out; a phone whose data outlives the run; the Cuttlefish engine.
+- **Open:** files in and out; a phone whose data outlives the run; the Cuttlefish engine.
 - **What no engine gives, said rather than implied:** a Play Integrity *device* verdict (it needs a certified physical device, or Google's own emulator image under Google Play Games for PC), a hardware-rooted attestation chain (the emulator's and Cuttlefish's keys are test keys), and StrongBox. An app checking those sees an emulator.
 - **arm64 phones on an x86 host:** the emulator refuses arm64 system images there; x86_64 Google APIs images translate an app's ARM code per process. A whole arm64 Cuttlefish under TCG is possible in principle and unmeasured.
 - **Rejected:** Android-x86 / BlissOS on qemu-pc -- a PC that runs Android, with no sensors, no TEE, and an Android years behind; Waydroid -- a container on the host's kernel, not a phone.

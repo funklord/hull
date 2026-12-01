@@ -598,6 +598,7 @@ exit status the run's end.
   default `auto` takes the GPU wherever there is a window to render in.
 - `env` and `workdir` reach the shell the command runs in; with no
   command the phone runs until `hull stop`.
+- `(ports …)` at the machine's own address, as on every engine.
 
 - `hull exec ID -- CMD` runs in the phone by adb shell, with its
   stdin, output and status: a touch is `input tap X Y`. `hull exec ID
@@ -606,8 +607,9 @@ exit status the run's end.
   send NUMBER TEXT`, `emu finger touch 1`.
 
 **Cons**
-- Ports and files in and out are not yet hull's; hull-gui shows no
-  phone's screen yet.
+- Files in and out are not yet hull's; hull-gui shows no phone's
+  screen yet.
+- Ports are TCP only, adb forwarding no UDP.
 - A boot is about a minute.
 
 **Caveats**

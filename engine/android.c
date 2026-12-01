@@ -19,7 +19,9 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <ftw.h>
+#include <arpa/inet.h>
 #include <netinet/in.h>
+#include <poll.h>
 #include <pthread.h>
 #include <signal.h>
 #include <stdio.h>
@@ -37,6 +39,7 @@
 #include "usage.h"
 
 #define MAX_ARGS   64u
+#define MAX_PORTS  16u
 #define MAX_ENV    64u
 #define BOOT_LIMIT 300   /* seconds for Android to say it booted */
 
@@ -71,6 +74,15 @@ struct hull_machine {
 	int             stopping;
 	int             paused;
 	int             booted;          /* Android said sys.boot_completed */
+	char            address[64];     /* the machine's, section 8.1 */
+	unsigned        port_count;
+	unsigned        port_host[MAX_PORTS];
+	unsigned        port_guest[MAX_PORTS];
+	int             listener[MAX_PORTS];  /* on address:host, -1 none */
+	unsigned        local[MAX_PORTS];     /* adb forward's port into the phone */
+	pthread_t       acceptor;
+	int             accepting;
+	int             ending;          /* the machine's thread is ending it: ports close */
 };
 
 /* `hull exec`'s command in the phone: adb's process, its input a pipe,
@@ -273,6 +285,42 @@ static const char *read_plan(hull_machine *m, const hull_sexpr_doc *doc,
 				return "the command has too many arguments";
 			if ((m->argv[n++] = hull_access_text(doc, &item)) == NULL)
 				return "an argument holds a NUL byte";
+		}
+	}
+	/* (ports ...): TCP from the machine's address, relayed to adb's
+	 * forward into the phone. */
+	if (hull_access_find(doc, machine, "ports", &entry)) {
+		hull_sexpr_form top;
+		char           *address = NULL;
+
+		if (hull_sexpr_first(doc, &top))
+			address = hull_access_value(doc, &top, "address");
+		if (address == NULL || strlen(address) >= sizeof m->address) {
+			free(address);
+			return "the plan gives its ports no address";
+		}
+		strcpy(m->address, address);
+		free(address);
+		hull_sexpr_child(doc, &entry, &item);
+		while (hull_sexpr_next(doc, &item, &item)) {
+			char         *host_port = hull_access_value(doc, &item, "host");
+			char         *guest     = hull_access_value(doc, &item, "guest");
+			char         *proto     = hull_access_value(doc, &item, "proto");
+			unsigned long h = host_port != NULL ? strtoul(host_port, NULL, 10) : 0u;
+			unsigned long g = guest != NULL ? strtoul(guest, NULL, 10) : 0u;
+			int           udp = proto != NULL && strcmp(proto, "udp") == 0;
+
+			free(host_port);
+			free(guest);
+			free(proto);
+			if (udp)
+				return "a phone's ports are TCP: adb forwards no UDP";
+			if (m->port_count == MAX_PORTS)
+				return "there are too many ports";
+			if (h == 0u || h > 65535u || g == 0u || g > 65535u)
+				return "a port is a number from 1 to 65535";
+			m->port_host[m->port_count]    = (unsigned)h;
+			m->port_guest[m->port_count++] = (unsigned)g;
 		}
 	}
 	n = 0u;
@@ -690,6 +738,148 @@ static void end_server(hull_machine *m)
 		waitpid(pid, NULL, 0);
 }
 
+/* One connection relayed both ways until either side closes. */
+typedef struct relay {
+	int from;
+	int to;
+} relay;
+
+static void *copy_both(void *arg)
+{
+	relay        *rl = arg;
+	struct pollfd fds[2] = { { rl->from, POLLIN, 0 }, { rl->to, POLLIN, 0 } };
+	uint8_t       buffer[16384];
+
+	for (;;) {
+		if (poll(fds, 2, -1) < 0 && errno != EINTR)
+			break;
+		for (int i = 0; i < 2; i++) {
+			if (fds[i].revents & (POLLIN | POLLHUP | POLLERR)) {
+				ssize_t got = read(fds[i].fd, buffer, sizeof buffer);
+				int     other = fds[1 - i].fd;
+
+				if (got <= 0)
+					goto done;
+				for (ssize_t at = 0; at < got;) {
+					ssize_t put = send(other, buffer + at, (size_t)(got - at), MSG_NOSIGNAL);
+
+					if (put <= 0)
+						goto done;
+					at += put;
+				}
+			}
+		}
+	}
+done:
+	close(rl->from);
+	close(rl->to);
+	free(rl);
+	return NULL;
+}
+
+/* Each listener's connections, each relayed to its forward into the
+ * phone, until the machine is done. */
+static void *accept_all(void *arg)
+{
+	hull_machine *m = arg;
+	struct pollfd fds[MAX_PORTS];
+
+	for (unsigned i = 0u; i < m->port_count; i++)
+		fds[i] = (struct pollfd){ m->listener[i], POLLIN, 0 };
+	for (;;) {
+		pthread_mutex_lock(&m->lock);
+		int over = m->done || m->stopping || m->ending;
+		pthread_mutex_unlock(&m->lock);
+
+		if (over)
+			break;
+		if (poll(fds, m->port_count, 200) <= 0)
+			continue;
+		for (unsigned i = 0u; i < m->port_count; i++) {
+			int                client;
+			int                phone;
+			struct sockaddr_in at = { .sin_family = AF_INET,
+			                          .sin_addr.s_addr = htonl(INADDR_LOOPBACK),
+			                          .sin_port = htons((uint16_t)m->local[i]) };
+			relay             *rl;
+			pthread_t          thread;
+
+			if (!(fds[i].revents & POLLIN))
+				continue;
+			if ((client = accept4(m->listener[i], NULL, NULL, SOCK_CLOEXEC)) < 0)
+				continue;
+			phone = socket(AF_INET, SOCK_STREAM | SOCK_CLOEXEC, 0);
+			if (phone < 0 || connect(phone, (struct sockaddr *)&at, sizeof at) != 0 ||
+			    (rl = malloc(sizeof *rl)) == NULL) {
+				close(client);
+				if (phone >= 0)
+					close(phone);
+				continue;
+			}
+			rl->from = client;
+			rl->to   = phone;
+			if (pthread_create(&thread, NULL, copy_both, rl) != 0) {
+				close(client);
+				close(phone);
+				free(rl);
+				continue;
+			}
+			pthread_detach(thread);
+		}
+	}
+	return NULL;
+}
+
+/* Each port: adb forward's local port into the phone, and a listener on
+ * the machine's address. NULL, or why not. */
+static const char *open_ports(hull_machine *m)
+{
+	static char why[200];
+
+	for (unsigned i = 0u; i < m->port_count; i++) {
+		char               guest[32];
+		char               said[64] = "";
+		const char        *args[] = { "forward", "tcp:0", guest, NULL };
+		struct sockaddr_in at = { .sin_family = AF_INET,
+		                          .sin_port = htons((uint16_t)m->port_host[i]) };
+		int                one = 1;
+
+		snprintf(guest, sizeof guest, "tcp:%u", m->port_guest[i]);
+		if (adb(m, said, sizeof said, args) != 0 || (m->local[i] = (unsigned)strtoul(said, NULL, 10)) == 0u)
+			return "adb could not forward a port into the phone";
+		if (inet_pton(AF_INET, m->address, &at.sin_addr) != 1)
+			return "the machine's address is not IPv4";
+		m->listener[i] = socket(AF_INET, SOCK_STREAM | SOCK_CLOEXEC, 0);
+		if (m->listener[i] < 0)
+			return "a socket for a port could not be made";
+		setsockopt(m->listener[i], SOL_SOCKET, SO_REUSEADDR, &one, sizeof one);
+		if (bind(m->listener[i], (struct sockaddr *)&at, sizeof at) != 0 ||
+		    listen(m->listener[i], 16) != 0) {
+			snprintf(why, sizeof why, "port %u at %s is taken", m->port_host[i], m->address);
+			return why;
+		}
+	}
+	if (m->port_count > 0u) {
+		if (pthread_create(&m->acceptor, NULL, accept_all, m) != 0)
+			return "the ports' thread could not start";
+		m->accepting = 1;
+	}
+	return NULL;
+}
+
+static void close_ports(hull_machine *m)
+{
+	if (m->accepting) {
+		pthread_join(m->acceptor, NULL);
+		m->accepting = 0;
+	}
+	for (unsigned i = 0u; i < m->port_count; i++)
+		if (m->listener[i] >= 0) {
+			close(m->listener[i]);
+			m->listener[i] = -1;
+		}
+}
+
 /* Boot, then the command, then the end: the machine's life on a thread
  * of its own. */
 static void *run_machine(void *arg)
@@ -723,6 +913,14 @@ static void *run_machine(void *arg)
 			break;
 		nanosleep(&tick, NULL);
 	}
+	if (booted && m->port_count > 0u) {
+		const char *why = open_ports(m);
+
+		if (why != NULL) {
+			host->log(m->core, 3, why);
+			booted = 0;
+		}
+	}
 	if (booted) {
 		if (m->argv[0] != NULL) {
 			code = run_command(m);
@@ -743,6 +941,10 @@ static void *run_machine(void *arg)
 		host->log(m->core, 3, "the Android emulator did not boot within five minutes, or ended "
 		          "before it did: its log is emulator.log in the machine's directory");
 	}
+	pthread_mutex_lock(&m->lock);
+	m->ending = 1;
+	pthread_mutex_unlock(&m->lock);
+	close_ports(m);
 	end_emulator(m);
 	end_server(m);
 	set_done(m);
@@ -770,6 +972,8 @@ static hull_status android_create(hull_core *core, hull_buf plan, hull_machine *
 		return fail(error, HULL_ERR_INTERNAL, "out of memory");
 	m->core = core;
 	m->pid  = -1;
+	for (unsigned i = 0u; i < MAX_PORTS; i++)
+		m->listener[i] = -1;
 	pthread_mutex_init(&m->lock, NULL);
 	pthread_cond_init(&m->done_cond, NULL);
 	if ((reason = read_plan(m, &doc, &machine)) == NULL)
@@ -1208,6 +1412,9 @@ static const hull_cap_entry entries[] = {
 	  "the host's GPU, by the emulator's OpenGL ES and Vulkan translators, through the "
 	  "window's X display: refused without (display window)", NULL },
 	{ "mobile.gpu.software", HULL_SUP_NATIVE, "SwiftShader, on the host's CPU", NULL },
+	{ "ports",              HULL_SUP_EMULATED,
+	  "TCP at the machine's address, relayed to adb's forward into the phone once it has "
+	  "booted; UDP refused", NULL },
 	{ "network.nat",        HULL_SUP_NATIVE,
 	  "the emulator's own user network: the phone reaches out, the host is 10.0.2.2", NULL },
 	{ "display.window",     HULL_SUP_NATIVE,
