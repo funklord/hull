@@ -2083,12 +2083,14 @@ static void exec_arm_pc(const hull_machine *m)
 	const int   screen = m->vnc || m->local || m->display != NULL;
 
 	/* KVM runs an arm64 guest on an arm64 host alone. */
-	if (strcmp(accel, "auto") == 0)
 #if defined(__aarch64__)
-		accel = access("/dev/kvm", R_OK | W_OK) == 0 ? "kvm" : "tcg";
+	const int   kvm = access("/dev/kvm", R_OK | W_OK) == 0;
 #else
-		accel = "tcg";
+	const int   kvm = 0;
 #endif
+
+	if (strcmp(accel, "auto") == 0)
+		accel = kvm ? "kvm" : "tcg";
 	snprintf(machine, sizeof machine, "virt,accel=%s", accel);
 	argv[n++] = "qemu-system-aarch64";
 	argv[n++] = "-nodefaults";
