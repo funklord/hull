@@ -314,6 +314,23 @@ printf '(machine (backend mobile) (source "%s") (mutable direct) (command "true"
 says "direct without a state directory is refused, naming the key" \
 	"$(timeout 60 "$hull" run -f nostate.conf 2>&1)" '(tuning (mobile (state'
 
+# Its screen, as a project's store AVD has it: 1080x1920 at 420 dpi,
+# where a phone of hull's own is 1080x2400.
+printf '%s\n' "(machine (backend mobile) (source \"$source\") (memory \"3G\")" \
+	'  (tuning (mobile (width 1080) (height 1920) (density 420)))' \
+	'  (command "sh" "-c" "wm size; wm density"))' > "$root/screen.conf"
+out=$(timeout 400 "$hull" run -f screen.conf 2>&1)
+says "a phone's screen is the one its spec gives" "$out" 'Physical size: 1080x1920'
+says "at its density" "$out" 'Physical density: 420'
+printf '(machine (backend mobile) (source "%s") (tuning (mobile (width 1080))) (command "true"))\n' \
+	"$source" > "$root/halfscreen.conf"
+says "a width without a height is refused" "$(timeout 60 "$hull" run -f halfscreen.conf 2>&1)" \
+	'(width W) and (height H) together'
+printf '(machine (backend mobile) (source "%s") (tuning (mobile (density 5000))) (command "true"))\n' \
+	"$source" > "$root/dense.conf"
+says "a density past a phone's is refused" "$(timeout 60 "$hull" run -f dense.conf 2>&1)" \
+	'100 to 1000 dots per inch'
+
 # Refusals, each naming what to do.
 printf '(machine (backend mobile) (source "android:999/google_apis/x86_64") (command "true"))\n' \
 	> "$root/missing.conf"

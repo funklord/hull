@@ -67,6 +67,9 @@ struct hull_machine {
 	char           *workdir;
 	unsigned long   memory_mib;
 	unsigned long   cpus;
+	unsigned long   width;           /* (tuning (mobile (width ...) ...)): its screen, or 0 */
+	unsigned long   height;
+	unsigned long   density;
 	const char     *gpu;             /* the emulator's -gpu: auto, host, swiftshader_indirect */
 	char           *state;           /* (mutable direct): the device, kept here; NULL a run's own */
 	char           *display;         /* (display window): the run's X display */
@@ -380,6 +383,16 @@ static const char *read_plan(hull_machine *m, const hull_sexpr_doc *doc,
 			char *gpu = hull_access_value(doc, &section, "gpu");
 
 			char *state = hull_access_value(doc, &section, "state");
+			char *width = hull_access_value(doc, &section, "width");
+			char *height = hull_access_value(doc, &section, "height");
+			char *density = hull_access_value(doc, &section, "density");
+
+			m->width = width != NULL ? strtoul(width, NULL, 10) : 0u;
+			m->height = height != NULL ? strtoul(height, NULL, 10) : 0u;
+			m->density = density != NULL ? strtoul(density, NULL, 10) : 0u;
+			free(width);
+			free(height);
+			free(density);
 
 			if (state != NULL)
 				m->state = hull_access_path(doc, state);
@@ -395,6 +408,11 @@ static const char *read_plan(hull_machine *m, const hull_sexpr_doc *doc,
 	if (m->direct && m->state == NULL)
 		return "a phone whose data is kept, (mutable direct), keeps it in a directory: "
 		       "(tuning (mobile (state \"./phone\")))";
+	if ((m->width != 0u) != (m->height != 0u))
+		return "a phone's screen is (width W) and (height H) together";
+	if (m->width > 7680u || m->height > 7680u || (m->width != 0u && (m->width < 240u || m->height < 240u)) ||
+	    m->density > 1000u || (m->density != 0u && m->density < 100u))
+		return "a phone's screen is 240 to 7680 pixels a side, at 100 to 1000 dots per inch";
 	if (!m->direct && m->state != NULL)
 		return "(tuning (mobile (state ...))) keeps a phone's data, which (mutable direct) asks "
 		       "for; under overlay its data goes with the run";
@@ -808,11 +826,12 @@ static const char *make_dir(hull_machine *m)
 	         avd, m->api);
 	if (write_file(path, text) != 0)
 		return "the machine's device cannot be written";
-	/* A phone's shape: a 1080x2400 screen at 420 dpi, its sensors and
-	 * radios, as an emulator's default phone has them. */
+	/* A phone's shape: a 1080x2400 screen at 420 dpi where (width ...)
+	 * (height ...) (density ...) give none, its sensors and radios, as
+	 * an emulator's default phone has them. */
 	snprintf(text, sizeof text,
 	         "abi.type=%s\nhw.cpu.arch=%s\nimage.sysdir.1=%s\ntag.id=%s\n"
-	         "hw.lcd.width=1080\nhw.lcd.height=2400\nhw.lcd.density=420\n"
+	         "hw.lcd.width=%lu\nhw.lcd.height=%lu\nhw.lcd.density=%lu\n"
 	         "hw.ramSize=%lu\nhw.cpu.ncore=%lu\nhw.keyboard=yes\nhw.mainKeys=no\n"
 	         "hw.gpu.enabled=yes\nhw.gpu.mode=%s\n"
 	         "disk.dataPartition.size=4G\nPlayStore.enabled=false\n"
@@ -821,6 +840,8 @@ static const char *make_dir(hull_machine *m)
 	         "hw.gps=yes\nhw.battery=yes\nhw.camera.back=emulated\nhw.camera.front=emulated\n"
 	         "fastboot.forceColdBoot=yes\n",
 	         m->abi, m->abi, m->image, m->tag,
+	         m->width != 0u ? m->width : 1080u, m->height != 0u ? m->height : 2400u,
+	         m->density != 0u ? m->density : 420u,
 	         m->memory_mib != 0u ? m->memory_mib : 2048u, m->cpus != 0u ? m->cpus : 2u, m->gpu);
 	snprintf(path, sizeof path, "%s/config.ini", avd);
 	if (write_file(path, text) != 0)
@@ -2113,6 +2134,21 @@ static void cuttlefish_child(hull_machine *m)
 			snprintf(cpus, sizeof cpus, "--cpus=%lu", m->cpus);
 			argv[n++] = cpus;
 		}
+		if (m->width != 0u) {
+			static char xres[32];
+			static char yres[32];
+
+			snprintf(xres, sizeof xres, "--x_res=%lu", m->width);
+			snprintf(yres, sizeof yres, "--y_res=%lu", m->height);
+			argv[n++] = xres;
+			argv[n++] = yres;
+		}
+		if (m->density != 0u) {
+			static char dpi[32];
+
+			snprintf(dpi, sizeof dpi, "--dpi=%lu", m->density);
+			argv[n++] = dpi;
+		}
 		argv[n] = NULL;
 		execve(bin, (char *const *)argv, envp);
 		DIE("launch_cvd");
@@ -2797,6 +2833,9 @@ static const hull_cap_entry entries[] = {
 	{ "mobile.gpu.software", HULL_SUP_NATIVE, "SwiftShader, on the host's CPU", NULL },
 	{ "mobile.state.path",  HULL_SUP_NATIVE,
 	  "the device's own directory, its data kept there under (mutable direct)", NULL },
+	{ "mobile.width",       HULL_SUP_NATIVE, "the screen's, hw.lcd.width; 1080 where not given", NULL },
+	{ "mobile.height",      HULL_SUP_NATIVE, "the screen's, hw.lcd.height; 2400 where not given", NULL },
+	{ "mobile.density",     HULL_SUP_NATIVE, "the screen's dots per inch, hw.lcd.density; 420", NULL },
 	{ "volumes",            HULL_SUP_EMULATED,
 	  "copies, not shares: pushed into the phone once it has booted, a rw volume's guest "
 	  "pulled back over its host when the command ends; nothing deleted in either", NULL },
@@ -2889,6 +2928,9 @@ static const hull_cap_entry cuttlefish_entries[] = {
 	  NULL },
 	{ "mobile.state.path",  HULL_SUP_NATIVE,
 	  "launch_cvd's working tree, its data kept there under (mutable direct)", NULL },
+	{ "mobile.width",       HULL_SUP_NATIVE, "launch_cvd's --x_res; its 720 where not given", NULL },
+	{ "mobile.height",      HULL_SUP_NATIVE, "launch_cvd's --y_res; its 1280 where not given", NULL },
+	{ "mobile.density",     HULL_SUP_NATIVE, "launch_cvd's --dpi; its 320 where not given", NULL },
 	{ "volumes",            HULL_SUP_EMULATED,
 	  "copies, not shares: pushed into the phone once it has booted, a rw volume's guest "
 	  "pulled back over its host when the command ends; nothing deleted in either", NULL },

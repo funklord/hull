@@ -605,6 +605,8 @@ exit status the run's end.
   phone's own adb there on port 5555, so a project's tools reach it:
   `adb connect ADDRESS:5555`, then `make android-install
   ANDROID_SERIAL=ADDRESS:5555`.
+- `(tuning (mobile (width 1080) (height 1920) (density 420)))` gives it
+  a screen of the shape you test for.
 
 - `hull exec ID -- CMD` runs in the phone by adb shell, with its
   stdin, output and status: a touch is `input tap X Y`. `hull exec ID
