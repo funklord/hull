@@ -607,6 +607,8 @@ exit status the run's end.
   ANDROID_SERIAL=ADDRESS:5555`.
 - `(tuning (mobile (width 1080) (height 1920) (density 420)))` gives it
   a screen of the shape you test for.
+- It comes up awake and past its swipe lock screen, as a test device;
+  a phone kept with `(mutable direct)` keeps its own settings.
 
 - `hull exec ID -- CMD` runs in the phone by adb shell, with its
   stdin, output and status: a touch is `input tap X Y`. `hull exec ID

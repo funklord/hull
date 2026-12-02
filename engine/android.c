@@ -1612,6 +1612,20 @@ static void *run_machine(void *arg)
 				m->screen_link[0] = '\0';
 		}
 	}
+	/* A phone for testing, awake and past its lock screen: kept on while
+	 * plugged in, the swipe keyguard off (a credential the test sets
+	 * still locks it), woken. A Cuttlefish phone otherwise locks after a
+	 * minute -- shorter than an app's install there under TCG -- and the
+	 * app runs behind the lock screen, as a screenshot shows. A kept
+	 * phone's settings are its owner's, so it is left as it is. */
+	if (booted && !m->direct) {
+		const char *const awake_args[] = { "shell",
+			"settings put global stay_on_while_plugged_in 7; locksettings set-disabled true; "
+			"input keyevent KEYCODE_WAKEUP; wm dismiss-keyguard", NULL };
+
+		if (adb(m, NULL, 0u, awake_args) != 0)
+			host->log(m->core, 2, "the phone could not be kept awake and unlocked: its screen may lock");
+	}
 	/* adb's door (Goal 7): the phone's adb at its address, port 5555, the
 	 * serial ADDRESS:5555 to any adb by `adb connect` -- unless a port of
 	 * the user's own is 5555. */

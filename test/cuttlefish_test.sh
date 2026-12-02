@@ -179,6 +179,11 @@ says "adb connects to the phone's door" "$out" "connected to $address:5555"
 out=$(timeout 60 $door_adb -s "$address:5555" shell getprop ro.product.model 2>&1)
 says "and reaches the phone by it" "$out" 'Cuttlefish'
 $door_adb kill-server > /dev/null 2>&1
+# A phone for testing is awake and past its swipe lock screen: else it
+# locks after a minute, and an app installed then runs behind it.
+out=$(timeout 60 "$hull" exec "$id" -- sh -c \
+	'echo "awake=$(settings get global stay_on_while_plugged_in) unlocked=$(locksettings get-disabled)"' 2>&1)
+says "a phone stays awake while plugged in, with no swipe lock screen" "$out" 'awake=7 unlocked=true'
 says "launch_cvd's notice is in the run's log" "$(cat "$root/run/hull/core.log")" 'agree to Google Terms of Service'
 
 # The security chip: secure_env serves KeyMint, Gatekeeper and the OEM

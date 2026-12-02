@@ -1703,6 +1703,20 @@ Cost is honesty-first: TCG runs roughly 5–20× slower than native and the matr
 
 **Fetching, the holder's decision of 2026-12-02** ("Download SDKs and images and keep the URLs and stuff in a config file"): `hull android fetch` and `hull cuttlefish fetch` (`cli/sources_fetch.c`) download the sets `sources.conf` names -- the SDK's emulator, platform-tools and the API 36 Google APIs x86_64 image; Cuttlefish build 16968706's host package and images -- into `~/.cache/hull/android-sdk` and `~/.cache/hull/cuttlefish-16968706`, each file held to the sha256 the file pins (measured that day; Google's repository gives SHA-1 alone), its members' names checked before the host's `unzip` or `tar` unpacks it, into a staging directory renamed into place once whole, with a record of the sha256s a second fetch finds and stops at. `sources.conf` is in the tree and compiled in; a set of the same name in `~/.config/hull/sources.conf` takes its place, so a user's file holds only what they changed. The android-emulator engine finds the fetched SDK after `$ANDROID_SDK_ROOT`, `$ANDROID_HOME` and `~/Android/Sdk`, and of those holding an emulator takes the first with the image asked for. Fetching the SDK's packages is accepting the Android SDK License Agreement, and using a Cuttlefish device agreeing to Google's Terms of Service, both said in `sources.conf`; the second also in the run's log as the phone starts.
 
+**The workspace's apps on hull's phones, against the emulator they were developed on (measured 2026-12-02).** The five Android apps -- bbq-predictor, beerssh, fuzzypickles, hydra, snurra, each tree's x86_64 debug APK -- each installed with `install -r -g`, started by its launcher activity, then after 25 s (90 s on Cuttlefish) checked as alive, its logcat searched for `FATAL EXCEPTION`, `Fatal signal` and an ANR of its own, and its screen captured, all through the adb door:
+
+| Phone | Install | Start (`am start -W`) | Alive, no crash | Notes |
+|---|---|---|---|---|
+| `store` AVD, a copy, API 34, the user's SDK | 5/5 | 2.7–5.4 s | 5/5 | 1080x1920 at 420 |
+| hull android-emulator, API 34 | 5/5 | 4.7–6.6 s | 5/5 | beerssh still drawing at 25 s, drawn by 40 s |
+| hull android-emulator, API 36, the fetched SDK | 5/5 | 3–8 s | 5/5 | |
+| hull cuttlefish, AOSP 16968706, TCG | 5/5, ~2 min each | ok, no time given | 5/5 | AOSP: no Google Play services |
+
+- **No app crashed anywhere, and no app behaved differently on a hull phone than on the AVD** beyond speed and screen shape. One behaviour is the apps' (Qt's) and appears on the AVD too: a second launch intent while the first activity finishes ends the process with `System.exit(0)` and starts it again.
+- **What the comparison changed in hull**: a phone's screen shape is now the spec's (`(tuning (mobile (width ...) (height ...) (density ...)))`), since hull's 1080x2400 is not the store AVD's 1080x1920; and a throwaway phone comes up awake and past its swipe lock screen, since a Cuttlefish phone locked after a minute -- shorter than one install under TCG -- and every app then ran behind the lock screen.
+- **So the apps can be tested on hull's phones** as on the AVD: `adb connect ADDRESS:5555`, then the trees' own `android-install`, `android-run` and screenshot targets with `ANDROID_SERIAL=ADDRESS:5555`. Not yet run that way: the targets themselves, which were reproduced here with the same adb commands rather than run in the app trees.
+- **What a hull phone does not give**: Google Play services on Cuttlefish (an AOSP build), and speed there on a host without x86-64-v3 (TCG, an install measured in minutes); arm64-only apps (none here).
+
 ---
 
 ## 6. Capability matrix (deep dive)
