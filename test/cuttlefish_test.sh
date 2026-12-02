@@ -136,6 +136,39 @@ until keys=$(timeout 30 "$hull" exec "$id" -- sh -c 'dumpsys input' 2>&1 |
 	sleep 3
 done
 says "a key typed by VNC is the phone's" "$keys" 'keyCode=Q('
+# hull-gui's Screen tab on the phone, on an Xvfb of its own: its VNC
+# frame drawn, and a click a tap on Android's touchscreen -- the phone
+# has a mouse by VNC, no touchscreen but WebRTC's -- where it fell: the
+# view's centre, the frame drawn centred in it, the phone's (360, 640).
+gui=$(dirname "$hull")/hull-gui
+if [ -x "$gui" ] && command -v xvfb-run > /dev/null && command -v xdotool > /dev/null; then
+	mkdir -p "$root/gui-home" "$root/gui-config"
+	cat > "$root/gui.sh" <<'GUI'
+#!/bin/sh
+gui=$1 hull=$2 id=$3 root=$4
+export HOME=$root/gui-home XDG_CONFIG_HOME=$root/gui-config QT_QPA_PLATFORM=xcb
+timeout 120 "$gui" --hull "$hull" --gui --select "$id" --tab Screen > "$root/gui.log" 2>&1 &
+pid=$!
+sleep 8
+w=$(xdotool search --sync --limit 1 --name '^hull$')
+xdotool windowmove "$w" 0 0 windowsize "$w" 900 900
+sleep 5
+# The Screen tab's view: right of the list, below the note; its centre.
+xdotool mousemove 566 509 click 1
+sleep 20
+kill "$pid"
+GUI
+	timeout 200 xvfb-run -a -s '-screen 0 1280x1000x24' sh "$root/gui.sh" "$gui" "$hull" "$id" "$root" \
+		> /dev/null 2>&1
+	touch=$(timeout 60 "$hull" exec "$id" -- sh -c 'dumpsys input' 2>&1 |
+		sed -n '/RecentQueue:/,/^ *[A-Z][a-zA-Z]*Queue/p' | grep 'source=TOUCHSCREEN.*action=DOWN' |
+		tail -1 | sed -n 's/.*pointers=\[0: (\([0-9]*\)\.[0-9]*, \([0-9]*\)\.[0-9]*)\].*/\1 \2/p')
+	cases=$((cases + 1))
+	printf '%s\n' "$touch" | awk '{ exit !($1 > 330 && $1 < 390 && $2 > 580 && $2 < 700) }' ||
+		fail "a click in hull-gui's Screen tab is a tap where it fell (got: $touch)" "$(cat "$root/gui.log")"
+else
+	printf 'cuttlefish: no hull-gui, xvfb-run or xdotool: the Screen tab not tried\n'
+fi
 says "launch_cvd's notice is in the run's log" "$(cat "$root/run/hull/core.log")" 'agree to Google Terms of Service'
 
 # The security chip: secure_env serves KeyMint, Gatekeeper and the OEM

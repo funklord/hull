@@ -1203,7 +1203,7 @@ check-android: $(HULL) $(GUI_BIN)
 # A Cuttlefish phone (project.md section 5.4), rootless, its security HALs
 # on secure_env's TPM; says so and passes where there is no Cuttlefish
 # directory (CUTTLEFISH_DIR).
-check-cuttlefish: $(HULL)
+check-cuttlefish: $(HULL) $(GUI_BIN)
 	BUILD_DIR='$(BUILD_DIR)' sh test/cuttlefish_test.sh '$(HULL)'
 
 check-hw: $(HULL) $(AGENT_BIN) $(PROBE)

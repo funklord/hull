@@ -11,6 +11,9 @@
 
 #include "vnc_view.h"
 
+#include "phone_view.h"
+
+#include <QDateTime>
 #include <QKeyEvent>
 #include <QMouseEvent>
 #include <QPainter>
@@ -378,17 +381,31 @@ void vnc_view::pointer(QPoint at, Qt::MouseButtons buttons, quint8 extra)
 void vnc_view::mousePressEvent(QMouseEvent *event)
 {
 	setFocus(Qt::MouseFocusReason);
+	if (touch != nullptr) {
+		pressed    = event->position().toPoint();
+		pressed_at = QDateTime::currentMSecsSinceEpoch();
+		return;
+	}
 	pointer(event->position().toPoint(), event->buttons());
 }
 
 void vnc_view::mouseReleaseEvent(QMouseEvent *event)
 {
+	if (touch != nullptr) {
+		const QPoint from = on_screen(pressed);
+		const QPoint to = on_screen(event->position().toPoint());
+
+		if (event->button() == Qt::LeftButton && from.x() >= 0 && to.x() >= 0)
+			touch->touch(from, to, QDateTime::currentMSecsSinceEpoch() - pressed_at);
+		return;
+	}
 	pointer(event->position().toPoint(), event->buttons());
 }
 
 void vnc_view::mouseMoveEvent(QMouseEvent *event)
 {
-	pointer(event->position().toPoint(), event->buttons());
+	if (touch == nullptr)
+		pointer(event->position().toPoint(), event->buttons());
 }
 
 void vnc_view::wheelEvent(QWheelEvent *event)

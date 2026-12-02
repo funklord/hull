@@ -823,8 +823,13 @@ void main_window::update_screen_tab()
 		}
 		embedded = view;
 		embedded_id = id;
-		screen_note->setText(QStringLiteral("%1 -- by VNC at %2:5900; a click gives it the keyboard")
-		                         .arg(id, rows[i].held.address));
+		if (rows[i].held.machine_class == QStringLiteral("mobile")) {
+			view->set_touch(new phone_input(hull, id, view));
+			screen_note->setText(QStringLiteral("%1 -- by VNC at %2:5900; a click is a tap, a drag a "
+			                                    "swipe").arg(id, rows[i].held.address));
+		} else
+			screen_note->setText(QStringLiteral("%1 -- by VNC at %2:5900; a click gives it the keyboard")
+			                         .arg(id, rows[i].held.address));
 		static_cast<QVBoxLayout *>(screen_tab->layout())->addWidget(view, 1);
 		view->show();
 		return;

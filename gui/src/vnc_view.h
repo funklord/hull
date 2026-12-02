@@ -14,6 +14,7 @@
 #include <QWidget>
 
 class QSocketNotifier;
+class phone_input;
 
 class vnc_view : public QWidget {
 	Q_OBJECT
@@ -25,6 +26,9 @@ public:
 	bool open(QString *why);
 	/* The frame's size, empty before the first. For tests. */
 	QSize frame_size() const { return frame.size(); }
+	/* A phone's: a click its tap and a drag its swipe, by `input`, where
+	 * VNC's pointer would be a mouse it has instead of a touchscreen. */
+	void set_touch(phone_input *input) { touch = input; }
 
 protected:
 	void paintEvent(QPaintEvent *event) override;
@@ -61,6 +65,9 @@ private:
 	int              rects_left = -1;
 	QImage           frame;
 	QHash<quint32, quint32> pressed_keys;   /* native scan code -> keysym sent */
+	phone_input            *touch = nullptr;
+	QPoint                  pressed;
+	qint64                  pressed_at = 0;
 };
 
 #endif

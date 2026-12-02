@@ -14,8 +14,37 @@
 #include <QStringList>
 #include <QWidget>
 
+class QKeyEvent;
 class QProcess;
 class QTimer;
+
+/* A phone's touches and keys by `hull exec ID -- input ...`: a tap, a
+ * swipe, text and key codes, sent one after another -- two processes
+ * started together can reach the phone in either order -- and a
+ * character typed while the last is on its way joining the next text.
+ * The phone's own touchscreen events, where a VNC pointer would be a
+ * mouse (a Cuttlefish phone has no touchscreen but WebRTC's). */
+class phone_input : public QObject {
+	Q_OBJECT
+
+public:
+	phone_input(const QString &hull, const QString &id, QObject *parent);
+	/* A click, from and to the same place, a tap; else a swipe over
+	 * `ms`. Points in the phone's screen. */
+	void touch(QPoint from, QPoint to, qint64 ms);
+	/* A key as phone_view takes it: false where it is not the phone's
+	 * (a chord with Ctrl, Alt or Meta, or nothing typable). */
+	bool key(QKeyEvent *event);
+
+private:
+	void send(const QStringList &input);
+	void send_next();
+
+	QString            hull;
+	QString            id;
+	QList<QStringList> queue;
+	QProcess          *sending = nullptr;
+};
 
 class phone_view : public QWidget {
 	Q_OBJECT
@@ -42,8 +71,6 @@ private:
 	void   poll_frame();
 	QRect  shown() const;
 	QPoint on_phone(QPoint at) const;
-	void   send(const QStringList &input);
-	void   send_next();
 
 	QString        hull;
 	QString        id;
@@ -55,11 +82,7 @@ private:
 	QTimer        *timer = nullptr;
 	QPoint         pressed;
 	qint64         pressed_at = 0;
-	/* What is still to be sent, each the words after `input`, and the
-	 * `hull exec` sending one: a key's process started before the last
-	 * has ended could reach the phone first. */
-	QList<QStringList> queue;
-	QProcess          *sending = nullptr;
+	phone_input   *input = nullptr;
 };
 
 #endif
