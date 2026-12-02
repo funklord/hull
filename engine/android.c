@@ -164,29 +164,51 @@ static void release(hull_machine *m)
 	free(m);
 }
 
-/* The user's SDK: $ANDROID_SDK_ROOT, else $ANDROID_HOME, else ~/Android/Sdk,
- * the first that holds an emulator. 0, or -1. */
-static int find_sdk(hull_machine *m)
+/* The SDK: $ANDROID_SDK_ROOT, else $ANDROID_HOME, else ~/Android/Sdk, else
+ * the one `hull android fetch` put in the cache -- of those holding an
+ * emulator, the first with the system image `image`, else the first. 0,
+ * or -1. */
+static int find_sdk(hull_machine *m, const char *image)
 {
 	const char *home = getenv("HOME");
-	const char *tries[] = { getenv("ANDROID_SDK_ROOT"), getenv("ANDROID_HOME"), NULL };
+	const char *cache = getenv("XDG_CACHE_HOME");
+	const char *tries[] = { getenv("ANDROID_SDK_ROOT"), getenv("ANDROID_HOME"), NULL, NULL };
 	char        fallback[4096];
-	char        emulator[4200];
+	char        fetched[4096];
+	char        path[4800];
+	int         first = -1;
 
 	if (home != NULL) {
 		snprintf(fallback, sizeof fallback, "%s/Android/Sdk", home);
 		tries[2] = fallback;
 	}
-	for (unsigned i = 0u; i < 3u; i++) {
+	if (cache != NULL && cache[0] == '/')
+		snprintf(fetched, sizeof fetched, "%s/hull/android-sdk", cache);
+	else if (home != NULL)
+		snprintf(fetched, sizeof fetched, "%s/.cache/hull/android-sdk", home);
+	else
+		fetched[0] = '\0';
+	tries[3] = fetched[0] != '\0' ? fetched : NULL;
+	for (unsigned i = 0u; i < 4u; i++) {
+		struct stat st;
+
 		if (tries[i] == NULL || tries[i][0] != '/')
 			continue;
-		snprintf(emulator, sizeof emulator, "%s/emulator/emulator", tries[i]);
-		if (access(emulator, X_OK) == 0) {
+		snprintf(path, sizeof path, "%s/emulator/emulator", tries[i]);
+		if (access(path, X_OK) != 0)
+			continue;
+		if (first < 0)
+			first = (int)i;
+		snprintf(path, sizeof path, "%s/%s", tries[i], image);
+		if (stat(path, &st) == 0 && S_ISDIR(st.st_mode)) {
 			snprintf(m->sdk, sizeof m->sdk, "%s", tries[i]);
 			return 0;
 		}
 	}
-	return -1;
+	if (first < 0)
+		return -1;
+	snprintf(m->sdk, sizeof m->sdk, "%s", tries[first]);
+	return 0;
 }
 
 /* A word of the source: letters, digits, '_' and '-' alone, so it names a
@@ -224,14 +246,15 @@ static const char *read_source(hull_machine *m, const char *source)
 	memcpy(m->tag, tag + 1, (size_t)(abi - tag - 1));
 	snprintf(m->abi, sizeof m->abi, "%s", abi + 1);
 	snprintf(m->image, sizeof m->image, "system-images/android-%s/%s/%s/", m->api, m->tag, abi + 1);
-	if (find_sdk(m) != 0)
-		return "no Android SDK with its emulator: set ANDROID_SDK_ROOT, or install it in "
-		       "~/Android/Sdk (hull fetches none, its licence being yours to accept)";
+	if (find_sdk(m, m->image) != 0)
+		return "no Android SDK with its emulator: `hull android fetch` downloads one, or set "
+		       "ANDROID_SDK_ROOT";
 	snprintf(m->adb_bin, sizeof m->adb_bin, "%s/platform-tools/adb", m->sdk);
 	m->boot_limit = BOOT_LIMIT;
 	snprintf(path, sizeof path, "%s/%s", m->sdk, m->image);
 	if (stat(path, &st) != 0 || !S_ISDIR(st.st_mode)) {
-		snprintf(why, sizeof why, "the SDK has no %s: sdkmanager \"system-images;android-%s;%s;%s\"",
+		snprintf(why, sizeof why, "no SDK here has %s: sdkmanager \"system-images;android-%s;%s;%s\", "
+		         "or a (file ...) for it in ~/.config/hull/sources.conf's android set",
 		         m->image, m->api, m->tag, abi + 1);
 		return why;
 	}
@@ -297,8 +320,8 @@ static const char *read_cuttlefish(hull_machine *m, const hull_sexpr_doc *doc, c
 		snprintf(path, sizeof path, "%s/%s", m->cvd, needed[i]);
 		if (access(path, X_OK) != 0)
 			return "the Cuttlefish directory has no bin/launch_cvd, bin/stop_cvd, bin/adb and its "
-			       "qemu: unpack cvd-host_package.tar.gz into it (hull fetches none, the terms "
-			       "being yours to accept)";
+			       "qemu: `hull cuttlefish fetch` downloads one, or unpack cvd-host_package.tar.gz "
+			       "into it";
 	}
 	snprintf(path, sizeof path, "%s/super.img", m->cvd);
 	if (access(path, R_OK | W_OK) != 0)

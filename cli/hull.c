@@ -70,6 +70,7 @@
 #include "vbox_fetch.h"
 #include "vbox_host.h"
 #include "esp_fetch.h"
+#include "sources_fetch.h"
 #include "86box_fetch.h"
 #include "setup.h"
 #include "import.h"
@@ -144,6 +145,7 @@ static void usage(FILE *out)
 	      "       hull virtualbox fetch\n"
 	      "       hull esp fetch\n"
 	      "       hull 86box fetch\n"
+	      "       hull android fetch | hull cuttlefish fetch\n"
 	      "       hull export --bootable -f FILE [NAME] IMAGE|X.ova\n"
 	      "       hull build [-f FILE] [--check] REF\n"
 	      "       hull ps | hull stop [--timeout S | --save] ID | hull logs [-f] ID | hull attach ID\n"
@@ -9704,6 +9706,18 @@ int main(int argc, char **argv)
 
 		if (hull_vbox_fetch(why, sizeof why) != 0) {
 			fprintf(stderr, "hull: virtualbox fetch: %s\n", why);
+			return 1;
+		}
+		return 0;
+	}
+	/* The sets of sources.conf: the Android SDK and an image, Cuttlefish's
+	 * host package and images (project.md section 5.4). */
+	if ((strcmp(command, "android") == 0 || strcmp(command, "cuttlefish") == 0) && argc == 3 &&
+	    strcmp(argv[2], "fetch") == 0) {
+		char why[4400] = "";
+
+		if (hull_sources_fetch(command, why, sizeof why) != 0) {
+			fprintf(stderr, "hull: %s fetch: %s\n", command, why);
 			return 1;
 		}
 		return 0;

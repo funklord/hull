@@ -619,9 +619,11 @@ exit status the run's end.
 - A boot is about a minute.
 
 **Caveats**
-- hull fetches no SDK and no image: they come under Google's SDK
-  licence, which is yours to accept, and a missing image is refused
-  naming the `sdkmanager` line that installs it.
+- `hull android fetch` downloads the SDK's emulator, platform-tools and
+  an API 36 image into `~/.cache/hull/android-sdk`, each file held to
+  the sha256 `sources.conf` pins; fetching them is accepting Google's
+  SDK licence. Your own SDK, where you have one, is used first; another
+  image is a `(file ...)` in `~/.config/hull/sources.conf`.
 - x86_64 images only on an x86_64 host; they run an app's ARM code
   themselves. No emulator image passes Play Integrity's device check,
   and its KeyMint is software: Cuttlefish, below, keeps its keys in a
@@ -662,10 +664,11 @@ lock screen, and should meet a TEE rather than software.
   emulates one, and a boot is a quarter of an hour.
 
 **Caveats**
-- hull fetches nothing: download a `*_cf_x86_64*_phone` build's image zip
-  and `cvd-host_package.tar.gz` from ci.android.com and unpack both into
-  one directory. `launch_cvd` says that using the device is agreeing to
-  Google's Terms of Service; hull passes that on into the run's log.
+- `hull cuttlefish fetch` downloads a build's host package and images
+  from ci.android.com into `~/.cache/hull/cuttlefish-16968706`, held to
+  the sha256s `sources.conf` pins; the source is then that directory's
+  `cf`. `launch_cvd` says that using the device is agreeing to Google's
+  Terms of Service; hull passes that on into the run's log.
 - No key is attested on the build measured (16968706): Android takes
   attestation keys only from Google's provisioning server, and that
   build's TEE refuses to sign the request for them.

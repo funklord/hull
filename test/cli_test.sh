@@ -4517,6 +4517,33 @@ while [ -S "$shm/hull/core.sock" ] && [ "$tries" -lt 40 ]; do
 	sleep 0.25
 done
 
+# sources.conf's sets (project.md section 5.4): a set of the user's own
+# ~/.config/hull/sources.conf used in place of the compiled one, and held
+# to what a set may say -- no plain http, no file outside its directory --
+# and a directory there already, not of these sha256s, refused rather
+# than overwritten. Nothing here reaches the network.
+mkdir -p "$root/srcconf/hull" "$root/srccache/hull/android-sdk"
+printf '%s\n' '(sources (android (directory "android-sdk")' \
+	'  (file (url "http://example.invalid/a.zip") (sha256 "0000000000000000000000000000000000000000000000000000000000000000") (into "."))))' \
+	> "$root/srcconf/hull/sources.conf"
+expect 1 'android fetch: .*https \(url \.\.\.\)' env XDG_CONFIG_HOME="$root/srcconf" \
+	XDG_CACHE_HOME="$root/srccache" "$hull" android fetch
+printf '%s\n' '(sources (android (directory "android-sdk")' \
+	'  (file (url "https://example.invalid/a.zip") (sha256 "0000000000000000000000000000000000000000000000000000000000000000") (into "../.."))))' \
+	> "$root/srcconf/hull/sources.conf"
+expect 1 'android fetch: .*relative \(into \.\.\.\)' env XDG_CONFIG_HOME="$root/srcconf" \
+	XDG_CACHE_HOME="$root/srccache" "$hull" android fetch
+printf '%s\n' '(sources (android (directory "android-sdk")' \
+	'  (file (url "https://example.invalid/a.zip") (sha256 "0000000000000000000000000000000000000000000000000000000000000000") (into "."))))' \
+	> "$root/srcconf/hull/sources.conf"
+expect 1 'android-sdk is there and was not fetched from these sha256s' env XDG_CONFIG_HOME="$root/srcconf" \
+	XDG_CACHE_HOME="$root/srccache" "$hull" android fetch
+# A user's file that names no android set leaves the compiled one in use.
+printf '(sources (elsewhere (directory "x")))\n' > "$root/srcconf/hull/sources.conf"
+expect 1 'android-sdk is there and was not fetched from these sha256s' env XDG_CONFIG_HOME="$root/srcconf" \
+	XDG_CACHE_HOME="$root/srccache" "$hull" android fetch
+rm -rf "$root/srcconf" "$root/srccache"
+
 # (ssh true) on chroot where the image has no sshd: the dropbear `hull sshd
 # fetch` puts in the cache (section 8.1 item 3), on the machine's address
 # at the high port as an image's sshd is. Its root is busybox and the C

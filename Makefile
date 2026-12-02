@@ -122,7 +122,7 @@ ENGINE_OBJS = $(BUILD_DIR)/engine/docker.o $(BUILD_DIR)/engine/qemu.o \
               $(BUILD_DIR)/engine/display.o
 CLI_OBJS    = $(BUILD_DIR)/cli/hull.o $(BUILD_DIR)/cli/runtime.o $(BUILD_DIR)/cli/doctor.o \
               $(BUILD_DIR)/cli/import.o $(BUILD_DIR)/cli/export.o $(BUILD_DIR)/cli/disk.o $(BUILD_DIR)/cli/kernel_fetch.o $(BUILD_DIR)/cli/vbox_fetch.o $(BUILD_DIR)/cli/esp_fetch.o $(BUILD_DIR)/cli/86box_fetch.o $(BUILD_DIR)/cli/setup.o $(BUILD_DIR)/cli/vbox_host.o $(BUILD_DIR)/cli/vagrant.o $(BUILD_DIR)/cli/vmconf.o $(BUILD_DIR)/cli/dial.o \
-              $(BUILD_DIR)/cli/sshd_fetch.o
+              $(BUILD_DIR)/cli/sshd_fetch.o $(BUILD_DIR)/cli/sources_fetch.o
 # Section 3's optional store, which only the commands that name it use.
 STORE_OBJS  = $(BUILD_DIR)/store/store.o $(BUILD_DIR)/store/unpack.o $(BUILD_DIR)/store/pack.o
 # Section 3.5's border: what `hull pull` reads a registry with.
@@ -730,6 +730,15 @@ $(BUILD_DIR)/core/core.o: $(GEN_DIR)/commit.h
 $(BUILD_DIR)/agent/agent.o: $(GEN_DIR)/commit.h
 
 # The version is a prerequisite, so a new number rebuilds what prints it.
+# sources.conf, what `hull android fetch` and `hull cuttlefish fetch`
+# download, compiled in as one string: rebuilt as the file changes.
+$(GEN_DIR)/sources_conf.h: sources.conf
+	@mkdir -p $(@D)
+	{ printf '/* generated from sources.conf */\nstatic const char hull_sources_conf[] =\n'; \
+	  sed -e 's/\\/\\\\/g' -e 's/"/\\"/g' -e 's/^/\t"/' -e 's/$$/\\n"/' $<; \
+	  printf ';\n'; } > $@.new && mv $@.new $@
+$(BUILD_DIR)/cli/sources_fetch.o: $(GEN_DIR)/sources_conf.h
+
 $(BUILD_DIR)/cli/%.o: cli/%.c VERSION | $(GEN_HEADERS) $(AGENT_GEN) $(FRONTEND_GEN)
 	@mkdir -p '$(@D)'
 	$(CC) $(CPPFLAGS) -DHULL_VERSION='"$(VERSION)"' $(HOST_CFLAGS) $(WARNINGS) $(DEPFLAGS) -c -o $@ $<
