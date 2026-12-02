@@ -43,9 +43,11 @@ status() {
 	[ "$2" = "$3" ] || fail "$1: exited $2, wanted $3" "$4"
 }
 
-# The SDK the engine finds, and an x86_64 image in it.
+# The SDK the engine finds, and an x86_64 image in it: the user's own
+# first, then the one `hull android fetch` keeps.
 sdk=
-for try in "${ANDROID_SDK_ROOT:-}" "${ANDROID_HOME:-}" "$HOME/Android/Sdk"; do
+for try in "${ANDROID_SDK_ROOT:-}" "${ANDROID_HOME:-}" "$HOME/Android/Sdk" \
+	"${XDG_CACHE_HOME:-$HOME/.cache}/hull/android-sdk"; do
 	if [ -n "$try" ] && [ -x "$try/emulator/emulator" ]; then
 		sdk=$try
 		break
