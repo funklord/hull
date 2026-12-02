@@ -131,7 +131,8 @@ struct hull_stream {
 	pid_t         child;
 	int           to;                /* its stdin, -1 once ended */
 	int           out;
-	int           err;
+	int           err;               /* -1 with a terminal: its output is out's */
+	int           tty;               /* a terminal's master, for its size; -1 none */
 	pthread_t     thread;
 };
 
@@ -2416,11 +2417,12 @@ static void *deliver(void *arg)
 {
 	hull_stream *st = arg;
 	int          fds[2] = { st->out, st->err };
-	int          open_fds = 2;
+	int          open_fds = st->err >= 0 ? 2 : 1;
 	int          status = 0;
 
 	for (int i = 0; i < 2; i++)
-		fcntl(fds[i], F_SETFL, O_NONBLOCK);
+		if (fds[i] >= 0)
+			fcntl(fds[i], F_SETFL, O_NONBLOCK);
 	while (open_fds > 0) {
 		int any = 0;
 
@@ -2434,7 +2436,9 @@ static void *deliver(void *arg)
 			if (got > 0) {
 				host->on_data(st->core, st, i + 1, buffer, (size_t)got);
 				any = 1;
-			} else if (got == 0) {
+			} else if (got == 0 || (errno != EAGAIN && errno != EINTR)) {
+				/* A terminal's master ends with EIO, its other side
+				 * closed, where a pipe reads 0. */
 				close(fds[i]);
 				fds[i] = -1;
 				open_fds--;
@@ -2481,9 +2485,14 @@ static hull_status android_exec(hull_core *core, hull_machine *m, hull_buf spec,
 	int             outp[2];
 	int             errp[2];
 	int             booted;
+	int             cols = 0;
+	int             rows = 0;
+	int             master = -1;
+	int             slave = -1;
 
 	if (hull_sexpr_open(&doc, spec.data, spec.len, HULL_SEXPR_CANONICAL, NULL) == HULL_SEXPR_OK &&
 	    hull_sexpr_first(&doc, &message) && hull_access_find(&doc, &message, "argv", &argv_form)) {
+		hull_access_terminal(&doc, &message, &cols, &rows);
 		hull_sexpr_child(&doc, &argv_form, &word);
 		while (count < MAX_ARGS && hull_sexpr_next(&doc, &word, &word))
 			words[count++] = hull_access_text(&doc, &word);
@@ -2526,8 +2535,10 @@ static hull_status android_exec(hull_core *core, hull_machine *m, hull_buf spec,
 				line[at++] = ' ';
 			quote(line, 65536u, &at, words[i]);
 		}
+		/* With a terminal asked for, `hull exec -t` and the door's
+		 * shell, the phone's own: adb's -t, adb on a terminal here. */
 		argv[n++] = "shell";
-		argv[n++] = "-T";
+		argv[n++] = cols > 0 ? "-t" : "-T";
 		argv[n++] = "--";
 		argv[n++] = line;
 	}
@@ -2540,7 +2551,31 @@ static hull_status android_exec(hull_core *core, hull_machine *m, hull_buf spec,
 	}
 	st->machine = m;
 	st->core    = core;
-	if (pipe2(in, O_CLOEXEC) != 0 || pipe2(outp, O_CLOEXEC) != 0 || pipe2(errp, O_CLOEXEC) != 0) {
+	st->tty = -1;
+	if (cols > 0) {
+		/* A terminal: adb's stdin, stdout and stderr its other side, its
+		 * controlling terminal, so adb gives the phone's shell one of the
+		 * same size and passes on a change of it. */
+		struct winsize size = { .ws_row = (unsigned short)rows, .ws_col = (unsigned short)cols };
+		char           name[64];
+
+		master = posix_openpt(O_RDWR | O_NOCTTY | O_CLOEXEC);
+		if (master < 0 || grantpt(master) != 0 || unlockpt(master) != 0 ||
+		    ptsname_r(master, name, sizeof name) != 0 ||
+		    (slave = open(name, O_RDWR | O_NOCTTY | O_CLOEXEC)) < 0 ||
+		    ioctl(master, TIOCSWINSZ, &size) != 0 || (in[1] = fcntl(master, F_DUPFD_CLOEXEC, 0)) < 0) {
+			if (slave >= 0)
+				close(slave);
+			if (master >= 0)
+				close(master);
+			for (unsigned i = 0u; i < count; i++)
+				free(words[i]);
+			free(line);
+			free(st);
+			return fail(error, HULL_ERR_RUNTIME, "a terminal for the command could not be made");
+		}
+	} else if (pipe2(in, O_CLOEXEC) != 0 || pipe2(outp, O_CLOEXEC) != 0 ||
+	           pipe2(errp, O_CLOEXEC) != 0) {
 		for (unsigned i = 0u; i < count; i++)
 			free(words[i]);
 		free(line);
@@ -2550,21 +2585,37 @@ static hull_status android_exec(hull_core *core, hull_machine *m, hull_buf spec,
 	child_env(m, envp, env_store);
 	st->child = fork();
 	if (st->child == 0) {
-		dup2(in[0], 0);
-		dup2(outp[1], 1);
-		dup2(errp[1], 2);
+		if (slave >= 0) {
+			if (setsid() < 0 || ioctl(slave, TIOCSCTTY, 0) != 0)
+				_exit(126);
+			dup2(slave, 0);
+			dup2(slave, 1);
+			dup2(slave, 2);
+		} else {
+			dup2(in[0], 0);
+			dup2(outp[1], 1);
+			dup2(errp[1], 2);
+		}
 		execve(bin, (char *const *)argv, envp);
 		_exit(127);
 	}
 	for (unsigned i = 0u; i < count; i++)
 		free(words[i]);
 	free(line);
-	close(in[0]);
-	close(outp[1]);
-	close(errp[1]);
-	st->to  = in[1];
-	st->out = outp[0];
-	st->err = errp[0];
+	if (slave >= 0) {
+		close(slave);
+		st->to  = in[1];
+		st->out = master;
+		st->err = -1;
+		st->tty = master;
+	} else {
+		close(in[0]);
+		close(outp[1]);
+		close(errp[1]);
+		st->to  = in[1];
+		st->out = outp[0];
+		st->err = errp[0];
+	}
 	if (st->child < 0 || pthread_create(&st->thread, NULL, deliver, st) != 0) {
 		if (st->child > 0) {
 			kill(st->child, SIGKILL);
@@ -2572,7 +2623,8 @@ static hull_status android_exec(hull_core *core, hull_machine *m, hull_buf spec,
 		}
 		close(st->to);
 		close(st->out);
-		close(st->err);
+		if (st->err >= 0)
+			close(st->err);
 		free(st);
 		return fail(error, HULL_ERR_RUNTIME, "adb could not be started for the command");
 	}
@@ -2605,6 +2657,21 @@ static hull_status android_stream_eof(hull_core *core, hull_stream *st, hull_err
 		close(st->to);
 		st->to = -1;
 	}
+	return HULL_OK;
+}
+
+/* A terminal's new size, which adb passes to the phone's: the master's,
+ * read by adb as its controlling terminal's, SIGWINCH telling it. */
+static hull_status android_resize(hull_core *core, hull_stream *st, int rows, int cols,
+                                  hull_error *error)
+{
+	struct winsize size = { .ws_row = (unsigned short)rows, .ws_col = (unsigned short)cols };
+
+	(void)core;
+	if (st == NULL || st->tty < 0)
+		return fail(error, HULL_ERR_UNSUPPORTED, "the command has no terminal");
+	if (ioctl(st->tty, TIOCSWINSZ, &size) != 0)
+		return fail(error, HULL_ERR_GONE, "the command has ended");
 	return HULL_OK;
 }
 
@@ -2718,6 +2785,7 @@ static const hull_engine_ops ops = {
 	.stream_write = android_stream_write,
 	.stream_eof  = android_stream_eof,
 	.stream_close = android_stream_close,
+	.resize      = android_resize,
 	.stats       = android_stats,
 	.pause       = android_pause,
 };
@@ -2810,6 +2878,7 @@ static const hull_engine_ops cuttlefish_ops = {
 	.stream_write = android_stream_write,
 	.stream_eof  = android_stream_eof,
 	.stream_close = android_stream_close,
+	.resize      = android_resize,
 	.stats       = android_stats,
 	.pause       = android_pause,
 };

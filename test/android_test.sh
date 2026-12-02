@@ -178,6 +178,14 @@ timeout 30 "$hull" exec "$id" -- sh -c 'exit 3' > /dev/null 2>&1
 status "hull exec ends with the phone's command's status" "$?" 3 ""
 out=$(printf 'piped in\n' | timeout 30 "$hull" exec "$id" -- cat 2>&1)
 says "hull exec gives the command its stdin" "$out" 'piped in'
+# With a terminal, `hull exec -t` and `hull ssh`'s shell: the phone's
+# own, adb's -t, of the size of the terminal hull was run in (Goal 7).
+if command -v script > /dev/null; then
+	out=$(timeout 30 script -qc "stty cols 91 rows 33; '$hull' exec -t '$id' -- sh -c 'tty; stty size'" \
+		/dev/null < /dev/null 2>&1 | tr -d '\r')
+	says "hull exec -t gives the phone's command a terminal" "$out" '/dev/pts/'
+	says "of the terminal's size" "$out" '33 91'
+fi
 timeout 30 "$hull" exec "$id" -- input tap 540 1200 > /dev/null 2>&1
 status "a touch on the screen, input tap" "$?" 0 ""
 timeout 30 "$hull" exec "$id" -- emu power capacity 42 > /dev/null 2>&1
