@@ -282,9 +282,11 @@ static void resolve_arch(resolver *r, const hull_sexpr_form *entry)
 	 * arch, which pools.conf says by (arch ...). */
 	else if (strcmp(r->class_name, "hw") == 0)
 		emit(r, "arch", HULL_OUTCOME_NATIVE, NULL, NULL, entry->offset);
-	else if (strcmp(r->class_name, "emu") != 0)
+	/* A PC is a whole machine of its own arch, emulated: the pc class
+	 * takes one its engine lists, as emu does (section 5.0). */
+	else if (strcmp(r->class_name, "emu") != 0 && strcmp(r->class_name, "pc") != 0)
 		emit(r, "arch", HULL_OUTCOME_REJECTED,
-		     "only the emu class runs an arch other than the host's", NULL, entry->offset);
+		     "only the emu and pc classes run an arch other than the host's", NULL, entry->offset);
 	else if (listed(r->caps->arches, &r->spec->doc, &value))
 		emit(r, "arch", HULL_OUTCOME_NATIVE, NULL, NULL, entry->offset);
 	else

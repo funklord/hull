@@ -509,6 +509,7 @@ and installing from a disc then booting the disk is one changed line.
 | Sound | `(tuning (pc (sound sb16)))`, or `adlib`, `gus`, `es1370`, `ac97`, `hda`; heard with a window |
 | Network | none unless `(network nat)`; ports on the machine's own address |
 | Tuning | `(tuning (pc (machine pc\|q35\|isapc) (firmware bios\|uefi) (vga …) (nic …) (accel …)))` |
+| Other arches | `(arch arm64)`: an arm64 PC, qemu's virt machine under UEFI (Debian's `qemu-efi-aarch64`), emulated on an x86 host, by KVM on an arm64 one; its disks NVMe, its CDs and sticks USB, its screen a virtio GPU, its first serial port the console -- an arm64 Linux boots from its ISO as it came; the parts are the ones Windows on ARM drives with no added driver, which is not yet tried |
 | Microcontrollers | `(tuning (pc (machine arduino-uno)))`, an STM32, an 8051, or an ESP32 such as `heltec-wifi-lora-32` (`hull esp fetch` once) boots its firmware, the `image:`, its UART the console; an ESP32's, an LM3S6965's or an MPS2's Ethernet joins `(network nat)` or a segment; a Heltec's LoRa radio talks to others on `(lora NAME)` (`make esp-qemu-lora`) |
 
 **When you want it:** a system that is not Linux and not DOS, or an old

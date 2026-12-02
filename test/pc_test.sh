@@ -881,6 +881,72 @@ for card in sb16 adlib gus es1370 ac97 hda; do
 	status "with a sound card, $card" "$got" 0 "$out"
 done
 
+# --- an arm64 PC --------------------------------------------------------------
+
+# (arch arm64): qemu's virt machine under AAVMF (project.md section 5.0),
+# booting Alpine's virt ISO for aarch64, fetched once into
+# $BUILD_DIR/pc-media and held to its publisher's sha256: UEFI starts the
+# CD on USB, Alpine logs in on the PL011 as on COM1, its disk is NVMe and
+# its screen the virtio GPU's, by VNC. Where there is no aarch64 qemu, no
+# AAVMF or no fetch, it is said and not tried.
+says 'an arm64 PC is planned on qemu-pc' \
+	"$(printf '(machine (backend pc) (arch arm64) (source "media:cdrom") %s)\n' \
+		'(media (medium (type cdrom) (source "image:./raw.img")))' > "$root/arm.conf"
+	   timeout 30 "$hull" plan --explain -f "$root/arm.conf" 2>&1)" 'arch: native'
+conf '(arch arm64) (source "media:disk") (media (medium (type floppy) (source "image:./raw.img")) (medium (type disk) (source "image:./raw.img")))'
+run
+says 'an arm64 PC has no floppy drive' "$out" 'an arm64 PC has no floppy drive'
+conf '(arch arm64) (source "media:disk") (tuning (pc (vga cirrus))) (media (medium (type disk) (source "image:./raw.img")))'
+run
+says 'an arm64 PC has no VGA card' "$out" 'nothing of an x86 PC'
+iso=alpine-virt-3.24.4-aarch64.iso
+iso_sum=cf88d8ba67389d20d9ed307366b52e487c15d7d3ee3233b62b95f709daa1d430
+media=${BUILD_DIR:?}/pc-media
+mkdir -p "$media"
+media=$(cd "$media" && pwd)
+if [ ! -f "$media/$iso" ] && command -v qemu-system-aarch64 > /dev/null; then
+	curl -fsS -m 600 -o "$media/$iso.part" \
+		"https://dl-cdn.alpinelinux.org/alpine/v3.24/releases/aarch64/$iso" &&
+		mv "$media/$iso.part" "$media/$iso"
+	rm -f "$media/$iso.part"
+fi
+if ! command -v qemu-system-aarch64 > /dev/null || [ ! -r /usr/share/AAVMF/AAVMF_CODE.fd ] ||
+   [ ! -f "$media/$iso" ]; then
+	printf 'pc: no qemu-system-aarch64, AAVMF or %s: an arm64 PC not booted\n' "$iso"
+else
+	cases=$((cases + 1))
+	printf '%s  %s\n' "$iso_sum" "$media/$iso" | sha256sum -c --quiet > /dev/null 2>&1 ||
+		fail 'the arm64 ISO is what its publisher published' "$media/$iso"
+	ln -sf "$media/$iso" "$root/alpine.iso"
+	truncate -s 64M "$root/arm-disk.img"
+	conf '(arch arm64) (source "media:cdrom") (memory "1G") (display vnc)' \
+		'(media (medium (type cdrom) (source "image:./alpine.iso"))' \
+		'(medium (type disk) (source "image:./arm-disk.img")))'
+	timeout 400 "$hull" run -f "$root/hull.conf" > "$root/arm.out" 2>&1 &
+	pid=$!
+	tries=0
+	until grep -q 'login:' "$root/arm.out" 2> /dev/null || [ "$tries" -ge 300 ]; do
+		tries=$((tries + 1))
+		sleep 1
+	done
+	says 'an arm64 PC boots its CD by UEFI' "$(tr -d '\r' < "$root/arm.out")" 'login:'
+	id=$("$hull" ps | awk '$5 == "running" { print $1 }')
+	address=$("$hull" ps | awk '$5 == "running" { print $2 }')
+	out=$( (printf 'root\n'; sleep 4
+	        printf 'uname -m; [ -d /sys/firmware/efi ] && echo by-efi; cat /sys/block/nvme0n1/size\n'
+	        sleep 6) | timeout 30 "$hull" exec "$id" -- console 2>&1 | tr -d '\r')
+	says 'its system is arm64' "$out" 'aarch64'
+	says 'it booted by UEFI' "$out" 'by-efi'
+	says 'its disk is NVMe' "$out" '131072'
+	out=$(timeout 20 python3 -I "$(dirname "$0")/rfb.py" "$address" 5900 --colours 2>&1)
+	cases=$((cases + 1))
+	[ "${out##* }" -ge 2 ] 2> /dev/null || fail "an arm64 PC's screen by VNC shows nothing" "$out"
+	timeout 60 "$hull" stop "$id" > /dev/null 2>&1
+	wait "$pid"
+	status 'an arm64 PC stops' "$?" 0 "$(tail -5 "$root/arm.out")"
+	rm -f "$root/alpine.iso" "$root/arm-disk.img" "$root/arm.out" "$root/arm.conf"
+fi
+
 # --- a stop, a killed run, and nothing left ----------------------------------
 
 printf '\353\376' > "$root/spin.bin"

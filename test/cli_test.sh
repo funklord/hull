@@ -672,7 +672,7 @@ expect 1 'machine on qemu \(vm\): ok$' "$hull" check -f "$dir/blocked.conf" --ba
 expect 1 'machine on docker \(ns\): rejected' "$hull" check -f "$dir/blocked.conf" --backend docker,vm
 expect 0 'machine on chroot \(ns\): ok$' "$hull" check -f "$dir/dir.conf" --backend ns,vm
 expect 0 'machine on qemu \(emu\): ok$' "$hull" check -f "$dir/dir.conf" --backend vm,emu
-expect 1 'machine on qemu \(vm\): arch: rejected: only the emu class' \
+expect 1 'machine on qemu \(vm\): arch: rejected: only the emu and pc classes' \
 	"$hull" check -f "$dir/foreign.conf" --backend vm,emu
 # A foreign arch is emu's to run, and qemu chooses emu for it; but it
 # runs amd64, arm64, riscv64, s390x, arm and ppc64le alone, mips64el not

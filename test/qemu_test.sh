@@ -3725,7 +3725,7 @@ print(s.recv(12).decode(errors="replace").strip())' "${vdat:-127.0.0.1}" 2>&1)
 	name='(arch arm64) on vm'
 	out=$(timeout 30 "$hull" plan -f "$root/a64vm.conf" 2>&1)
 	got=$?
-	has 1 'only the emu class runs an arch other than the host'
+	has 1 'only the emu and pc classes run an arch other than the host'
 	# hull's own kernel on arm64 (Appendix F): vmlinuz-hull-arm64 beside
 	# hull, `make kernel`'s where the cross compiler is, with modules of
 	# its own; refused naming the target where it is not built, where it

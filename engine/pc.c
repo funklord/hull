@@ -85,6 +85,10 @@
 #define PC_MAX_ARGS  160u  /* a USB stick takes four, an IDE medium two, a card four */
 #define PC_MAX_CARDS 4u    /* (devices (pci ...)), within PC_MAX_ARGS */
 #define SECURE_CODE  "/usr/share/OVMF/OVMF_CODE_4M.secboot.fd"
+/* An arm64 PC's UEFI, EDK2's for qemu's virt machine: Debian's AAVMF, in
+ * qemu-efi-aarch64, its code and an empty store of variables. */
+#define ARM_CODE     "/usr/share/AAVMF/AAVMF_CODE.fd"
+#define ARM_VARS     "/usr/share/AAVMF/AAVMF_VARS.fd"
 #define SECURE_VARS  "/usr/share/OVMF/OVMF_VARS_4M.ms.fd"
 #define PC_MAX_SEGMENTS 4u
 #define PC_MAX_PORTS 32u
@@ -137,6 +141,7 @@ struct hull_machine {
 	int             tablet;         /* (tuning (pc (pointer tablet))): a USB tablet */
 	char           *firmware;       /* OVMF's path, for (firmware uefi), or NULL for SeaBIOS */
 	int             secure;         /* (firmware uefi-secure): OVMF's secure boot, Microsoft's keys */
+	int             arm64;          /* (arch arm64): qemu's virt machine under AAVMF */
 	int             tpm;            /* (tpm true): a TPM 2.0 of swtpm's */
 	char           *state;          /* (state DIR): its firmware variables and TPM, or NULL */
 	char            run_state[4300];  /* where they are this run: DIR, or a copy in the cache */
@@ -705,7 +710,7 @@ static int prepare_state(hull_machine *m)
 		return -1;
 	}
 	/* A screen by VNC has its D-Bus display's monitor here too. */
-	if (!m->secure && !m->tpm && !s51 && !is_esp(b) && !m->vnc && !m->local && !m->box)
+	if (!m->secure && !m->arm64 && !m->tpm && !s51 && !is_esp(b) && !m->vnc && !m->local && !m->box)
 		return 0;
 	if (m->cache[0] == '\0' && make_cache(m) != NULL) {
 		snprintf(m->why, sizeof m->why, "the cache directory for the machine's state cannot be made\n");
@@ -765,11 +770,14 @@ static int prepare_state(hull_machine *m)
 			}
 		}
 	}
-	if (m->secure) {
+	/* The firmware's variables, OVMF_VARS.fd whatever the arch: an arm64
+	 * PC's are AAVMF's, from its empty store where the state holds none. */
+	if (m->secure || m->arm64) {
+		const char *vars = m->arm64 ? ARM_VARS : SECURE_VARS;
+
 		snprintf(to, sizeof to, "%s", state_file(m, "OVMF_VARS.fd"));
-		if (access(to, F_OK) != 0 && copy_file(SECURE_VARS, to) != 0) {
-			snprintf(m->why, sizeof m->why, "the variables could not be made from %s\n",
-			         SECURE_VARS);
+		if (access(to, F_OK) != 0 && copy_file(vars, to) != 0) {
+			snprintf(m->why, sizeof m->why, "the variables could not be made from %s\n", vars);
 			return -1;
 		}
 	}
@@ -1503,6 +1511,12 @@ static const char *read_plan(hull_machine *m, const hull_sexpr_doc *doc,
 
 	m->direct = mutable_text != NULL && strcmp(mutable_text, "direct") == 0;
 	free(mutable_text);
+	{
+		char *arch = hull_access_value(doc, machine, "arch");
+
+		m->arm64 = arch != NULL && strcmp(arch, "arm64") == 0;
+		free(arch);
+	}
 	if (source != NULL && strncmp(source, "media:", 6u) == 0)
 		wanted = strcmp(source + 6, "cdrom") == 0 ? 'c' : strcmp(source + 6, "disk") == 0 ? 'd' :
 		         strcmp(source + 6, "floppy") == 0 ? 'f' : 0;
@@ -1743,6 +1757,23 @@ static const char *read_plan(hull_machine *m, const hull_sexpr_doc *doc,
 		if (m->sound != NULL || m->gpu != 0)
 			return "a PowerPC Mac here has no sound card or 3D of qemu's";
 	}
+	/* An arm64 PC: qemu's virt machine, its UEFI AAVMF's, its parts what an
+	 * arm64 system drives with nothing added -- a virtio GPU, a USB
+	 * keyboard and tablet, NVMe disks, USB CDs -- and none of a PC of
+	 * x86's period. */
+	if (m->arm64) {
+		if (m->machine_type != NULL && strcmp(m->machine_type, "virt") != 0)
+			return "an arm64 PC is qemu's virt machine: no (machine ...) but virt";
+		if (m->vga != NULL || m->gpu != 0 || m->sound != NULL || m->tpm || m->secure ||
+		    m->smc != NULL || m->device_count != 0u)
+			return "an arm64 PC here has a virtio GPU and nothing of an x86 PC's: no (vga ...), "
+			       "(gpu ...), (sound ...), (tpm true), secure boot, (smc ...) or host cards yet";
+		if (access(ARM_CODE, R_OK) != 0 || access(ARM_VARS, R_OK) != 0)
+			return "an arm64 PC boots EDK2's UEFI for qemu, " ARM_CODE ": Debian's package is "
+			       "qemu-efi-aarch64";
+		free(m->firmware);
+		m->firmware = NULL;
+	}
 	/* (gpu virgl|venus): the display card is virtio-vga-gl, a VGA card
 	 * for the firmware and the boot, and the host's GPU behind it for a
 	 * guest with Mesa's virgl or Venus driver, as on a vm (section 5). */
@@ -1764,6 +1795,9 @@ static const char *read_plan(hull_machine *m, const hull_sexpr_doc *doc,
 	for (unsigned i = 0u; is_mac(m->machine_type) && i < m->media_count; i++)
 		if (m->media[i].type == 'f')
 			return "a PowerPC Mac has no floppy drive: its media are IDE disks and CDs";
+	for (unsigned i = 0u; m->arm64 && i < m->media_count; i++)
+		if (m->media[i].type == 'f')
+			return "an arm64 PC has no floppy drive: its media are NVMe disks, USB CDs and sticks";
 	for (unsigned i = 0u; i < m->media_count; i++)
 		if (m->media[i].type == wanted)
 			return NULL;
@@ -1990,6 +2024,214 @@ static void exec_board(const hull_machine *m, const board *b)
 
 /* In the child: a PC's qemu, the drives and the rest, exec'd. Returns to
  * fail. */
+/* A medium's -drive after `head` (its interface, format and flags, ending
+ * "file="): its image by path or by a made image's descriptor, or a served
+ * collection by qemu's NBD client on its end of the pair. A new string, or
+ * NULL. */
+static char *drive_of(const char *head, const medium *d)
+{
+	char        file[64];
+	const char *path = d->path;
+	char       *drive;
+
+	if (d->fd >= 0) {
+		int fd = fcntl(d->fd, F_DUPFD, 3);
+
+		if (fd < 0)
+			return NULL;
+		snprintf(file, sizeof file, "/proc/self/fd/%d", fd);
+		path = file;
+	}
+	if (d->nbd > 0) {
+		int    fd = fcntl(d->nbd, F_DUPFD, 3);
+		char   served[96];
+		size_t keep = strlen(head) - strlen("file=");
+
+		if (fd < 0)
+			return NULL;
+		snprintf(served, sizeof served, "file.driver=nbd,file.server.type=fd,file.server.str=%d", fd);
+		if ((drive = malloc(keep + strlen(served) + 1u)) == NULL)
+			return NULL;
+		memcpy(drive, head, keep);
+		strcpy(drive + keep, served);
+		return drive;
+	}
+	return option(head, path);
+}
+
+/* An arm64 PC: qemu's virt machine, its UEFI AAVMF's in two flash chips,
+ * the code read-only and the variables the run's; a virtio GPU where it
+ * has a screen, a USB keyboard and tablet on an xHCI that carries its CDs
+ * and sticks too, its disks NVMe -- each driven by an arm64 Linux and by
+ * Windows on ARM with nothing added -- and its first serial port, a
+ * PL011, the machine's output. The drive it boots is first by bootindex,
+ * UEFI having no -boot order. */
+static void exec_arm_pc(const hull_machine *m)
+{
+	char       *argv[PC_MAX_ARGS];
+	char        machine[96];
+	char        monitor[48];
+	char        vnc[48];
+	char        display_monitor[4500];
+	static char code[64 + sizeof ARM_CODE];
+	static char vars[4400];
+	char        smp[64];
+	int         monitor_fd;
+	unsigned    n = 0u;
+	int         booted = 0;
+	const char *accel = m->accel != NULL ? m->accel : "auto";
+	const int   screen = m->vnc || m->local || m->display != NULL;
+
+	/* KVM runs an arm64 guest on an arm64 host alone. */
+	if (strcmp(accel, "auto") == 0)
+#if defined(__aarch64__)
+		accel = access("/dev/kvm", R_OK | W_OK) == 0 ? "kvm" : "tcg";
+#else
+		accel = "tcg";
+#endif
+	snprintf(machine, sizeof machine, "virt,accel=%s", accel);
+	argv[n++] = "qemu-system-aarch64";
+	argv[n++] = "-nodefaults";
+	argv[n++] = "-no-user-config";
+	argv[n++] = "-machine";
+	argv[n++] = machine;
+	argv[n++] = "-cpu";
+	argv[n++] = strcmp(accel, "kvm") == 0 ? "host" : "max";
+	argv[n++] = "-serial";
+	argv[n++] = "stdio";
+	if ((monitor_fd = fcntl(m->monitor_peer, F_DUPFD, 3)) < 0)
+		return;
+	snprintf(monitor, sizeof monitor, "socket,id=monitor,fd=%d", monitor_fd);
+	argv[n++] = "-chardev";
+	argv[n++] = monitor;
+	argv[n++] = "-mon";
+	argv[n++] = "chardev=monitor,mode=control";
+	snprintf(code, sizeof code, "if=pflash,format=raw,unit=0,readonly=on,file=%s", ARM_CODE);
+	snprintf(vars, sizeof vars, "if=pflash,format=raw,unit=1,file=%s",
+	         option("", state_file(m, "OVMF_VARS.fd")));
+	argv[n++] = "-drive";
+	argv[n++] = code;
+	argv[n++] = "-drive";
+	argv[n++] = vars;
+	argv[n++] = "-m";
+	argv[n++] = m->memory != NULL ? m->memory : "1G";
+	if (m->cpus != NULL) {
+		snprintf(smp, sizeof smp, "%s", m->cpus);
+		argv[n++] = "-smp";
+		argv[n++] = smp;
+	}
+	if (m->name != NULL) {
+		char *named = option("", m->name);
+		char *full = named == NULL ? NULL : malloc(strlen(named) + sizeof ",debug-threads=on");
+
+		if (full != NULL)
+			strcpy(stpcpy(full, named), ",debug-threads=on");
+		free(named);
+		argv[n++] = "-name";
+		argv[n++] = full;
+	}
+	argv[n++] = "-device";
+	argv[n++] = "qemu-xhci,id=usb";
+	if (screen) {
+		argv[n++] = "-device";
+		argv[n++] = "virtio-gpu-pci";
+		argv[n++] = "-device";
+		argv[n++] = "usb-kbd,bus=usb.0";
+		argv[n++] = "-device";
+		argv[n++] = "usb-tablet,bus=usb.0";
+	}
+	/* The screen as an x86 PC's is served: VNC at the machine's address,
+	 * qemu's D-Bus display for hull-gui, or SDL's window. */
+	snprintf(vnc, sizeof vnc, "vnc=%s:0", m->address);
+	argv[n++] = "-display";
+	argv[n++] = m->local_display ? "dbus,p2p=yes" : m->vnc ? vnc : m->display != NULL ? "sdl" : "none";
+	if (m->local_display) {
+		if (m->vnc) {
+			snprintf(vnc, sizeof vnc, "%s:0", m->address);
+			argv[n++] = "-vnc";
+			argv[n++] = vnc;
+		}
+		snprintf(display_monitor, sizeof display_monitor,
+		         "socket,id=display,path=%s,server=on,wait=off", run_file(m, "display.qmp"));
+		argv[n++] = "-chardev";
+		argv[n++] = display_monitor;
+		argv[n++] = "-mon";
+		argv[n++] = "chardev=display,mode=control";
+	}
+	if (m->network) {
+		size_t cap = 96u + (size_t)m->port_count * 64u;
+		char  *nic = malloc(cap);
+		size_t at;
+
+		if (nic == NULL)
+			return;
+		at = (size_t)snprintf(nic, cap, "user,model=%s", m->nic != NULL ? m->nic : "virtio-net-pci");
+		for (unsigned i = 0u; i < m->port_count; i++)
+			at += (size_t)snprintf(nic + at, cap - at, ",hostfwd=%s:%s:%u-:%u",
+			                       m->port_udp[i] ? "udp" : "tcp", m->address, m->port_host[i],
+			                       m->port_guest[i]);
+		argv[n++] = "-nic";
+		argv[n++] = nic;
+	}
+	for (unsigned i = 0u; i < m->segment_count; i++) {
+		unsigned char mac[6];
+		char         *netdev = malloc(64u);
+		char         *device = malloc(96u);
+		int           fd = fcntl(m->segment_fd[i], F_DUPFD, 3);
+
+		if (netdev == NULL || device == NULL || fd < 0)
+			return;
+		hull_access_segment_mac(m->address, m->segment[i], i, mac);
+		snprintf(netdev, 64u, "stream,id=s%u,addr.type=fd,addr.str=%d", i, fd);
+		snprintf(device, 96u, "%s,netdev=s%u,mac=%02x:%02x:%02x:%02x:%02x:%02x",
+		         m->nic == NULL || strcmp(m->nic, "virtio") == 0 ? "virtio-net-pci" : m->nic, i,
+		         mac[0], mac[1], mac[2], mac[3], mac[4], mac[5]);
+		argv[n++] = "-netdev";
+		argv[n++] = netdev;
+		argv[n++] = "-device";
+		argv[n++] = device;
+	}
+	for (unsigned i = 0u; i < m->media_count; i++) {
+		const medium *d = &m->media[i];
+		char          head[160];
+		char         *drive;
+		char         *device = malloc(96u);
+		/* The boot drive's kind, as read_plan turned it into -boot's
+		 * letter: d a CD, c a disk. */
+		const int     boots = !booted && ((m->boot == 'd' && d->type == 'c') ||
+		                                  (m->boot == 'c' && d->type == 'd'));
+
+		snprintf(head, sizeof head, "if=none,id=media%u,format=%s%s%s,file=", i,
+		         d->path == NULL ? "raw" : d->format,
+		         d->type == 'c' ? ",media=cdrom,readonly=on" : ",discard=unmap,detect-zeroes=unmap",
+		         d->type != 'c' && (d->path != NULL || d->nbd > 0) && !m->direct ? ",snapshot=on" : "");
+		if (device == NULL || (drive = drive_of(head, d)) == NULL)
+			return;
+		if (d->type == 'd')
+			snprintf(device, 96u, "nvme,serial=hull%u,drive=media%u%s", i, i,
+			         boots ? ",bootindex=0" : "");
+		else
+			snprintf(device, 96u, "usb-storage,bus=usb.0,drive=media%u,removable=on%s", i,
+			         boots ? ",bootindex=0" : "");
+		booted |= boots;
+		argv[n++] = "-drive";
+		argv[n++] = drive;
+		argv[n++] = "-device";
+		argv[n++] = device;
+	}
+	argv[n] = NULL;
+	if (m->display != NULL) {
+		setenv("DISPLAY", m->display, 1);
+		if (m->xauthority != NULL)
+			setenv("XAUTHORITY", m->xauthority, 1);
+		setenv("DBUS_SESSION_BUS_ADDRESS", "disabled:", 1);
+	}
+	setenv("HOME", "/nonexistent", 1);
+	if (m->cache[0] != '\0')
+		setenv("TMPDIR", m->cache, 1);
+	execvp(argv[0], argv);
+}
+
 static void exec_pc(const hull_machine *m)
 {
 	char    *argv[PC_MAX_ARGS];
@@ -2272,22 +2514,12 @@ static void exec_pc(const hull_machine *m)
 	}
 	for (unsigned i = 0u; i < m->media_count; i++) {
 		const medium *d = &m->media[i];
-		char          file[64];
 		char          head[160];
-		const char   *path = d->path;
 		char         *drive;
 
 		/* A made image is ours and its writes go with it; an image:
 		 * disk or floppy is the user's, kept under (mutable overlay)
 		 * by a snapshot. */
-		if (d->fd >= 0) {
-			int fd = fcntl(d->fd, F_DUPFD, 3);
-
-			if (fd < 0)
-				return;
-			snprintf(file, sizeof file, "/proc/self/fd/%d", fd);
-			path = file;
-		}
 		/* A disk or stick passes the guest's TRIM to its image, and
 		 * zeroes written become holes: attached without, a guest's
 		 * image only grows, whatever it frees (fmake's Windows 11
@@ -2301,19 +2533,7 @@ static void exec_pc(const hull_machine *m)
 		         "");
 		/* A served collection: qemu's NBD client on its end of the pair,
 		 * by number, in place of a file. */
-		if (d->nbd > 0) {
-			int  fd = fcntl(d->nbd, F_DUPFD, 3);
-			char served[96];
-
-			if (fd < 0)
-				return;
-			head[strlen(head) - strlen("file=")] = '\0';
-			snprintf(served, sizeof served, "file.driver=nbd,file.server.type=fd,file.server.str=%d",
-			         fd);
-			if ((drive = malloc(strlen(head) + strlen(served) + 1u)) == NULL)
-				return;
-			strcpy(stpcpy(drive, head), served);
-		} else if ((drive = option(head, path)) == NULL)
+		if ((drive = drive_of(head, d)) == NULL)
 			return;
 		{
 			size_t length = strlen(drive);
@@ -2611,6 +2831,8 @@ static void exec_qemu(const hull_machine *m)
 	}
 	if (board_named(m->machine_type) != NULL)
 		exec_board(m, board_named(m->machine_type));
+	else if (m->arm64)
+		exec_arm_pc(m);
 	else
 		exec_pc(m);
 }
@@ -4511,6 +4733,8 @@ static const hull_cap_entry entries[] = {
 
 static const char *const classes[] = { "pc", NULL };
 static const char *const media[]   = { "cdrom", "floppy", "disk", "usb", NULL };
+/* Besides the host's: an arm64 PC, qemu's virt machine (section 5.0). */
+static const char *const pc_arches[] = { "arm64", NULL };
 
 static const hull_capabilities caps = {
 	.struct_size    = sizeof (hull_capabilities),
@@ -4520,7 +4744,7 @@ static const hull_capabilities caps = {
 	.entries        = entries,
 	.media_types    = media,
 	.migration      = HULL_MIG_PINNED,
-	.arches         = NULL,
+	.arches         = pc_arches,
 	.requires_root  = 0,
 };
 
