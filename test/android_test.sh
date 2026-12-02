@@ -336,6 +336,10 @@ printf '(machine (backend mobile) (source "%s") (tuning (mobile (density 5000)))
 	"$source" > "$root/dense.conf"
 says "a density past a phone's is refused" "$(timeout 60 "$hull" run -f dense.conf 2>&1)" \
 	'100 to 1000 dots per inch'
+printf '(machine (backend mobile) (source "%s") (tuning (mobile (accel tcg))) (command "true"))\n' \
+	"$source" > "$root/tcg.conf"
+says "an emulator phone under TCG is refused, saying why" "$(timeout 60 "$hull" run -f tcg.conf 2>&1)" \
+	'under KVM only'
 
 # Refusals, each naming what to do.
 printf '(machine (backend mobile) (source "android:999/google_apis/x86_64") (command "true"))\n' \

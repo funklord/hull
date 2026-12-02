@@ -8,8 +8,8 @@
 # build/hull. It writes only under $BUILD_DIR/test/cuttlefish, removed at
 # its start and left on failure, and the phone's working tree -- 17 GB
 # assembled by launch_cvd -- under its cache/. One phone is booted, held,
-# reached by `hull exec` and stopped: under TCG, on a CPU without
-# x86-64-v3, that boot takes a quarter of an hour.
+# reached by `hull exec` and stopped: a few minutes under KVM, MOVBE
+# emulated where the CPU lacks it; a quarter of an hour under TCG.
 
 set -u
 
@@ -116,6 +116,17 @@ until timeout 30 "$hull" exec "$id" -- getprop sys.boot_completed 2>/dev/null | 
 done
 out=$(timeout 30 "$hull" exec "$id" -- getprop ro.product.model 2>&1)
 says "hull exec runs a command in the phone" "$out" 'Cuttlefish'
+# Under KVM, not TCG, wherever /dev/kvm is open: the qemu wrapper the
+# engine wrote keeps -accel kvm, and tells the guest it has MOVBE where
+# the host lacks it -- KVM emulates it, and Android's init needs it.
+wrap=$(cat "$root"/cache/hull/cvd-*/qemu-wrap 2>&1)
+cases=$((cases + 1))
+case $wrap in
+*b=tcg*) fail "the phone ran under TCG though /dev/kvm is open" "$wrap" ;;
+esac
+if ! grep -qw movbe /proc/cpuinfo; then
+	says "a host without MOVBE has KVM emulate it" "$wrap" 'b=host,+movbe,x-force-features=on'
+fi
 timeout 30 "$hull" exec "$id" -- sh -c 'exit 3' > /dev/null 2>&1
 status "hull exec ends with the phone's command's status" "$?" 3 ""
 out=$(printf 'piped in\n' | timeout 30 "$hull" exec "$id" -- cat 2>&1)

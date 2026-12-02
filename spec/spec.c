@@ -641,6 +641,7 @@ static const schema box86 = TABLE(box86_keys);
 
 static const key mobile_keys[] = {
 	{ .name = "gpu",     .type = CHOICE, .choices = phone_gpu_values },
+	{ .name = "accel",   .type = CHOICE, .choices = accel_values },
 	{ .name = "state",   .type = STRING, .value = nonempty },
 	/* Its screen, in pixels and dots per inch: a phone's own shape where
 	 * none is given. */

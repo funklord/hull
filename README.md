@@ -667,8 +667,10 @@ lock screen, and should meet a TEE rather than software.
   draws it, as raw frames rather than shared memory, a click a tap and a
   drag a swipe.
 - Each run assembles a 17 GB disk in `~/.cache/hull`, and a boot is a
-  few minutes; on a CPU older than x86-64-v3 (before about 2013) qemu
-  emulates one, and a boot is a quarter of an hour.
+  few minutes under KVM. Cuttlefish's builds need MOVBE; on a CPU
+  without it (before about 2013) KVM emulates it. A build needing more
+  than the CPU has runs with `(tuning (mobile (accel tcg)))`, where qemu
+  emulates the CPU and a boot is a quarter of an hour.
 
 **Caveats**
 - `hull cuttlefish fetch` downloads a build's host package and images

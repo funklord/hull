@@ -114,7 +114,8 @@ struct hull_machine {
 	char            home[4300];      /* the device's working tree: dir/home, or the state */
 	int             instance;        /* launch_cvd's; its vsock CID is this and 2 */
 	char            instance_lock[4300];
-	int             tcg;             /* the CPU lacks x86-64-v3: qemu's TCG, not KVM */
+	int             tcg;             /* qemu's TCG, not KVM: no /dev/kvm, or (accel tcg) */
+	int             movbe;           /* KVM, MOVBE emulated by KVM on #UD: the host lacks it */
 	int             nat;             /* (network nat): passt behind its ethernet */
 	pid_t           passt;
 	int             relay_listener;  /* adb's way in: loopback here, to dir/adb.sock */
@@ -265,13 +266,15 @@ static const char *read_source(hull_machine *m, const char *source)
 	return NULL;
 }
 
-/* Whether the CPU runs what current Android builds are compiled for,
- * x86-64-v3: Android 16's init traps on MOVBE on a CPU without it, and the
- * device boot-loops between its A and B slots, measured 2026-12-01 on a
- * Xeon X5675. Read from /proc/cpuinfo's flags. */
-static int has_x86_64_v3(void)
+/* Whether the CPU has MOVBE, which Cuttlefish's x86_64 builds take for
+ * granted: their variant is silvermont (SSE4.2, POPCNT, MOVBE; no AVX), and
+ * Android 17's init traps on MOVBE on a CPU without it, the device
+ * boot-looping between its A and B slots -- measured 2026-12-01 on a Xeon
+ * X5675. KVM emulates MOVBE where the host lacks it, so the guest is told
+ * it has it. Read from /proc/cpuinfo's flags. */
+static int has_movbe(void)
 {
-	static const char *const needed[] = { " avx2", " bmi2", " fma", " movbe", " f16c" };
+	static const char *const needed[] = { " movbe" };
 	char  line[8192];
 	FILE *in = fopen("/proc/cpuinfo", "re");
 	int   found = 0;
@@ -334,10 +337,8 @@ static const char *read_cuttlefish(hull_machine *m, const hull_sexpr_doc *doc, c
 		       "time";
 	snprintf(m->adb_bin, sizeof m->adb_bin, "%s/bin/adb", m->cvd);
 	m->cuttlefish = 1;
-	m->tcg        = !has_x86_64_v3() || access("/dev/kvm", R_OK | W_OK) != 0;
-	/* Android's own boot, plus launch_cvd's 17 GB disk assembly; under TCG
-	 * 13 minutes were measured, so an hour is the ceiling there. */
-	m->boot_limit = m->tcg ? 3600 : 900;
+	m->tcg        = access("/dev/kvm", R_OK | W_OK) != 0;
+	m->movbe      = !m->tcg && !has_movbe();
 	return NULL;
 }
 
@@ -381,6 +382,7 @@ static const char *read_plan(hull_machine *m, const hull_sexpr_doc *doc,
 		if (hull_access_find(doc, machine, "tuning", &tuning) &&
 		    hull_access_find(doc, &tuning, "mobile", &section)) {
 			char *gpu = hull_access_value(doc, &section, "gpu");
+			char *accel = hull_access_value(doc, &section, "accel");
 
 			char *state = hull_access_value(doc, &section, "state");
 			char *width = hull_access_value(doc, &section, "width");
@@ -402,8 +404,23 @@ static const char *read_plan(hull_machine *m, const hull_sexpr_doc *doc,
 			else if (gpu != NULL && strcmp(gpu, "software") == 0)
 				m->gpu = "swiftshader_indirect";
 			free(gpu);
+			/* KVM where /dev/kvm is open to the user, MOVBE emulated
+			 * where the host lacks it; (accel tcg) for a build that
+			 * needs more than the host has -- an x86-64-v3 one on a
+			 * CPU without AVX2 boot-loops under KVM. */
+			if (accel != NULL && strcmp(accel, "tcg") == 0) {
+				m->tcg   = 1;
+				m->movbe = 0;
+			} else if (accel != NULL && strcmp(accel, "kvm") == 0 && m->tcg) {
+				free(accel);
+				return "(accel kvm) needs /dev/kvm open to the user, and it is not";
+			}
+			free(accel);
 		}
 	}
+	/* Android's own boot, plus launch_cvd's 17 GB disk assembly; under TCG
+	 * 13 minutes were measured, so an hour is the ceiling there. */
+	m->boot_limit = m->tcg ? 3600 : 900;
 	gpu_host = strcmp(m->gpu, "host") == 0;
 	if (m->direct && m->state == NULL)
 		return "a phone whose data is kept, (mutable direct), keeps it in a directory: "
@@ -611,7 +628,9 @@ static const char capability_script[] = "#!/bin/sh\n"
                                         "exit \"$missing\"\n";
 
 /* qemu as launch_cvd runs it, given what this host needs: TCG with qemu's
- * own CPU where the host's lacks x86-64-v3, its VNC -- launch_cvd's
+ * own CPU under (accel tcg) or without /dev/kvm, the host's CPU told it
+ * has MOVBE where KVM emulates it (-cpu host,+movbe; qemu checks the
+ * feature against the host's, x-force-features overrides), its VNC -- launch_cvd's
  * 127.0.0.1:544, inside the phone's namespace -- moved to a socket in the
  * machine's directory under (display vnc), and the mobile tap swapped for
  * passt's socket under (network nat). The phone's way out is its cellular
@@ -634,6 +653,9 @@ static void wrapper_script(const hull_machine *m, char *out, size_t cap)
 		at += (size_t)snprintf(out + at, cap - at,
 		                       "\t-accel) [ \"$a\" = kvm ] && b=tcg,thread=multi,tb-size=1024 ;;\n"
 		                       "\t-cpu) [ \"$a\" = host ] && b=max ;;\n");
+	if (m->movbe)
+		at += (size_t)snprintf(out + at, cap - at,
+		                       "\t-cpu) [ \"$a\" = host ] && b=host,+movbe,x-force-features=on ;;\n");
 	if (m->vnc)
 		at += (size_t)snprintf(out + at, cap - at, "\t-vnc) b=unix:%s/vnc.sock ;;\n", m->dir);
 	if (m->nat)
@@ -1674,7 +1696,10 @@ static void *run_machine(void *arg)
 
 		snprintf(line, sizeof line, "the Cuttlefish phone did not boot within %d minutes, or ended "
 		         "before it did; its log ends%s:",
-		         m->boot_limit / 60, m->tcg ? " (its CPU lacks x86-64-v3, so qemu emulates one)" : "");
+		         m->boot_limit / 60,
+		         m->tcg ? " (under TCG, qemu emulating the CPU)"
+		                : m->movbe ? " (under KVM, MOVBE emulated: a build needing more than the host "
+		                             "has wants (tuning (mobile (accel tcg))))" : "");
 		host->log(m->core, 3, line);
 		relay_log_tail(m, "cuttlefish.log");
 	} else if (!m->stopping) {
@@ -2845,6 +2870,9 @@ static const hull_cap_entry entries[] = {
 	  "the host's GPU, by the emulator's OpenGL ES and Vulkan translators, through the "
 	  "window's X display: refused without (display window)", NULL },
 	{ "mobile.gpu.software", HULL_SUP_NATIVE, "SwiftShader, on the host's CPU", NULL },
+	{ "mobile.accel.auto",  HULL_SUP_NATIVE,   "KVM, which the emulator needs", NULL },
+	{ "mobile.accel.kvm",   HULL_SUP_NATIVE,   "KVM, which the emulator needs", NULL },
+	{ "mobile.accel.tcg",   HULL_SUP_REJECTED, "the emulator runs x86_64 images under KVM only", NULL },
 	{ "mobile.state.path",  HULL_SUP_NATIVE,
 	  "the device's own directory, its data kept there under (mutable direct)", NULL },
 	{ "mobile.width",       HULL_SUP_NATIVE, "the screen's, hw.lcd.width; 1080 where not given", NULL },
@@ -2939,6 +2967,13 @@ static const hull_cap_entry cuttlefish_entries[] = {
 	  "not yet: Cuttlefish's host GPU modes draw for its WebRTC display, which hull does not "
 	  "show", NULL },
 	{ "mobile.gpu.software", HULL_SUP_NATIVE,  "SwiftShader in the guest, --gpu_mode=guest_swiftshader",
+	  NULL },
+	{ "mobile.accel.auto",  HULL_SUP_NATIVE,
+	  "KVM where /dev/kvm is open to the user, MOVBE emulated by KVM where the host lacks it; "
+	  "else TCG", NULL },
+	{ "mobile.accel.kvm",   HULL_SUP_NATIVE,   "KVM: refused without /dev/kvm", NULL },
+	{ "mobile.accel.tcg",   HULL_SUP_NATIVE,
+	  "qemu's TCG with its max CPU: for a build needing what the host lacks, at a tenth the speed",
 	  NULL },
 	{ "mobile.state.path",  HULL_SUP_NATIVE,
 	  "launch_cvd's working tree, its data kept there under (mutable direct)", NULL },
