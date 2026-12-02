@@ -4636,6 +4636,73 @@ else
 	rm -f "$root/dbroot/usr/sbin/sshd"
 	rm -f "$root/home/.ssh/dbkey" "$root/home/.ssh/dbkey.pub"
 fi
+# (ssh true) by an image's own OpenSSH: the host's sshd, its helpers and
+# what they link, beside busybox, in the root of an overlay machine, many
+# uids mapped. Real ssh logs in, the host key pinned. Debian's sshd wants
+# its privilege separation directory at /run/sshd, which the engine makes
+# on the machine's own /run, and re-executes itself by argv[0], which the
+# engine gives as its path (project.md "(ssh true)"); without either the
+# login is dropped.
+if [ -n "$busybox" ] && [ -x /usr/sbin/sshd ]; then
+	chmod 700 "$dbshm"
+	rm -rf "$root/osroot"
+	mkdir -p "$root/osroot/bin" "$root/osroot/etc" "$root/osroot/run" "$root/osroot/tmp" \
+		"$root/osroot/proc" "$root/osroot/dev" "$root/osroot/root" "$root/osroot/usr/sbin" \
+		"$root/osroot/usr/lib/openssh"
+	cp "$busybox" "$root/osroot/bin/busybox"
+	for a in sh cat id sleep; do
+		ln -s busybox "$root/osroot/bin/$a"
+	done
+	cp /usr/sbin/sshd "$root/osroot/usr/sbin/sshd"
+	for helper in sshd-session sshd-auth; do
+		[ -x "/usr/lib/openssh/$helper" ] && cp "/usr/lib/openssh/$helper" "$root/osroot/usr/lib/openssh/"
+	done
+	for bin in "$busybox" /usr/sbin/sshd /usr/lib/openssh/sshd-session /usr/lib/openssh/sshd-auth; do
+		[ -x "$bin" ] || continue
+		for lib in $(ldd "$bin" | sed -n 's/.*=> \(\/[^ ]*\) .*/\1/p; s/^[[:space:]]*\(\/[^ ]*\) .*/\1/p'); do
+			mkdir -p "$root/osroot$(dirname "$lib")"
+			cp -L "$lib" "$root/osroot$lib"
+		done
+	done
+	printf 'root:x:0:0:root:/root:/bin/sh\nsshd:x:101:65534::/run/sshd:/bin/false\n' > "$root/osroot/etc/passwd"
+	printf 'root:x:0:\nnogroup:x:65534:\n' > "$root/osroot/etc/group"
+	chmod 755 "$root/osroot"
+	rm -f "$root/home/.ssh/oskey" "$root/home/.ssh/oskey.pub"
+	ssh-keygen -q -t ed25519 -N '' -C hull-test-os -f "$root/home/.ssh/oskey"
+	printf '(machine (source "dir:./osroot") (backend chroot) (mutable overlay) (hostname "cos") %s %s)\n' \
+		'(ssh true)' '(command "/bin/sh" "-c" "echo ready; exec sleep 60")' > "$root/cos.conf"
+	{
+		printf 'Host cos.hull\n'
+		printf '  ProxyCommand env XDG_RUNTIME_DIR=%s %s proxy-ssh %%h\n' "$dbshm" "$hull_abs"
+		printf '  User root\n  IdentityFile %s\n  IdentitiesOnly yes\n' "$root/home/.ssh/oskey"
+		printf '  BatchMode yes\n  ConnectTimeout 10\n  LogLevel error\n'
+		printf '  StrictHostKeyChecking yes\n  UserKnownHostsFile %s\n' "$root/cos.known"
+	} > "$root/cos.ssh"
+	rm -f "$root/cos.out"
+	(cd / && exec env XDG_RUNTIME_DIR="$dbshm" timeout -k 2 60 "$hull_abs" run -f "$root/cos.conf" \
+		> "$root/cos.out" 2>&1) &
+	coser=$!
+	tries=0
+	until grep -q '^ready$' "$root/cos.out" 2>/dev/null || [ "$tries" -ge 40 ]; do
+		tries=$((tries + 1))
+		sleep 0.25
+	done
+	printf 'cos.hull %s\n' "$(cut -d' ' -f1,2 "$XDG_DATA_HOME/hull/machines/cos/host_key.pub" 2>&1)" \
+		> "$root/cos.known"
+	tries=0
+	until timeout 10 ssh -F "$root/cos.ssh" cos.hull true < /dev/null 2>/dev/null ||
+	      [ "$tries" -ge 20 ]; do
+		tries=$((tries + 1))
+		sleep 0.25
+	done
+	expect 0 '^0 by openssh$' ssh -F "$root/cos.ssh" cos.hull 'echo "$(id -u) by openssh"'
+	env XDG_RUNTIME_DIR="$dbshm" "$hull" stop cos > /dev/null 2>&1
+	wait "$coser" 2>/dev/null
+	rm -rf "$root/osroot" "$root/cos.conf" "$root/cos.ssh" "$root/cos.known" "$root/cos.out"
+	rm -f "$root/home/.ssh/oskey" "$root/home/.ssh/oskey.pub"
+else
+	printf 'cli: an image'"'"'s OpenSSH on chroot not tried: no busybox or /usr/sbin/sshd\n'
+fi
 rm -rf "${dbshm:?}"
 
 # The dos class, on each engine of it installed here, DOSBox and dosemu2:

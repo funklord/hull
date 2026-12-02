@@ -2260,6 +2260,7 @@ static void run_init(const hull_machine *m, uid_t uid, gid_t gid, int conn, int 
 	 * machine is to map its one, `S`, as a process may itself; or `O`, one
 	 * where many were wanted and the host gives the user no range, which
 	 * is said, with its way round, once, on the workload's stderr. */
+	int many_ids = 0;
 	{
 		char said = 0;
 
@@ -2276,6 +2277,7 @@ static void run_init(const hull_machine *m, uid_t uid, gid_t gid, int conn, int 
 		if (told > 0 && write(err[1], notice, (size_t)told) < 0) {
 			/* the workload's stderr is gone; nothing to tell */
 		}
+		many_ids = said == 'M';
 		if (said == 'O') {
 			static const char one[] =
 			    "hull: one uid is mapped, the host giving this user no subordinate range: "
@@ -2644,6 +2646,31 @@ static void run_init(const hull_machine *m, uid_t uid, gid_t gid, int conn, int 
 			child_fail(report, "the fetched sshd");
 		if ((reason = hull_sshd_choose(&ssh_bin, m->ssh == 2)) != NULL)
 			child_refuse(report, reason);
+		/* Under one uid -- (mutable direct), or a host with no
+		 * subordinate range -- setgroups is refused, and an sshd cannot
+		 * become the user it logs in: OpenSSH's privilege separation
+		 * drops to its sshd user ("setgroups: Operation not permitted
+		 * [preauth]") and dropbear calls initgroups ("Error changing user
+		 * group") once the key is accepted, both measured 2026-12-02 with
+		 * Debian 12's. The sshd still runs, as the door's plumbing does
+		 * without a login; the workload's stderr says what will happen. */
+		if (!many_ids) {
+			static const char closed[] =
+			    "hull: (ssh true) under one uid: sshd cannot change to the user it logs in, "
+			    "setgroups being refused, so a login is closed once its key is accepted; "
+			    "(mutable overlay) on a host with a subordinate range maps what it needs\n";
+
+			if (write(err[1], closed, sizeof closed - 1u) < 0) {
+				/* the workload's stderr is gone; nothing to tell */
+			}
+		}
+		/* Its privilege separation's directory, which Debian's and
+		 * Ubuntu's sshd want at /run/sshd and their boot makes: /run is
+		 * the machine's own tmpfs, so without it each connection was
+		 * dropped, "Missing privilege separation directory", measured
+		 * 2026-12-02. Others keep theirs under /var, in the image. */
+		if (ssh_bin != NULL && mkdir("/run/sshd", 0755) != 0 && errno != EEXIST)
+			child_fail(report, "/run/sshd");
 		if (ssh_bin == NULL) {
 			snprintf(ssh_listen, sizeof ssh_listen, "%s:%d",
 			         m->nat || m->bridge ? "0.0.0.0" : m->address_text, HULL_SSH_PORT);
@@ -2688,7 +2715,9 @@ static void run_init(const hull_machine *m, uid_t uid, gid_t gid, int conn, int 
 			if (ssh_fetched)
 				hull_sshd_exec_dropbear(ssh_listen);
 			else
-				execl(ssh_bin, "sshd", "-D", "-e", "-f", "/run/hull/ssh.conf", (char *)NULL);
+				/* argv[0] its path: OpenSSH re-executes itself by it
+				 * for each connection, and refuses a relative one. */
+				execl(ssh_bin, ssh_bin, "-D", "-e", "-f", "/run/hull/ssh.conf", (char *)NULL);
 			_exit(127);
 		}
 	}
