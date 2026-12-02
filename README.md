@@ -601,7 +601,10 @@ exit status the run's end.
   default `auto` takes the GPU wherever there is a window to render in.
 - `env` and `workdir` reach the shell the command runs in; with no
   command the phone runs until `hull stop`.
-- `(ports …)` at the machine's own address, as on every engine.
+- `(ports …)` at the machine's own address, as on every engine; and the
+  phone's own adb there on port 5555, so a project's tools reach it:
+  `adb connect ADDRESS:5555`, then `make android-install
+  ANDROID_SERIAL=ADDRESS:5555`.
 
 - `hull exec ID -- CMD` runs in the phone by adb shell, with its
   stdin, output and status: a touch is `input tap X Y`. `hull exec ID

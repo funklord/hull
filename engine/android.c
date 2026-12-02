@@ -92,6 +92,7 @@ struct hull_machine {
 	unsigned        port_guest[MAX_PORTS];
 	int             listener[MAX_PORTS];  /* on address:host, -1 none */
 	unsigned        local[MAX_PORTS];     /* adb forward's port into the phone */
+	int             door;            /* the ports' entry that is adb's door, -1 none */
 	unsigned        volume_count;
 	char           *volume_host[MAX_VOLUMES];   /* a directory or a file */
 	char           *volume_guest[MAX_VOLUMES];
@@ -1287,7 +1288,13 @@ static const char *open_ports(hull_machine *m)
 		int                one = 1;
 
 		snprintf(guest, sizeof guest, "tcp:%u", m->port_guest[i]);
-		if (adb(m, said, sizeof said, args) != 0 || (m->local[i] = (unsigned)strtoul(said, NULL, 10)) == 0u)
+		/* adb's door: no forward, the phone's own adb endpoint here --
+		 * the emulator's port beside its console, which takes more than
+		 * one adb server, or Cuttlefish's relay into its namespace. */
+		if ((int)i == m->door)
+			m->local[i] = m->cuttlefish ? (unsigned)m->relay_port : (unsigned)m->console_port + 1u;
+		else if (adb(m, said, sizeof said, args) != 0 ||
+		         (m->local[i] = (unsigned)strtoul(said, NULL, 10)) == 0u)
 			return "adb could not forward a port into the phone";
 		if (inet_pton(AF_INET, m->address, &at.sin_addr) != 1)
 			return "the machine's address is not IPv4";
@@ -1297,6 +1304,16 @@ static const char *open_ports(hull_machine *m)
 		setsockopt(m->listener[i], SOL_SOCKET, SO_REUSEADDR, &one, sizeof one);
 		if (bind(m->listener[i], (struct sockaddr *)&at, sizeof at) != 0 ||
 		    listen(m->listener[i], 16) != 0) {
+			/* The door is a convenience: a phone whose 5555 is taken
+			 * still runs, saying so. */
+			if ((int)i == m->door) {
+				close(m->listener[i]);
+				m->listener[i] = -1;
+				snprintf(why, sizeof why, "adb's door, port 5555 at %s, is taken: the phone runs "
+				         "without it", m->address);
+				host->log(m->core, 2, why);
+				continue;
+			}
 			snprintf(why, sizeof why, "port %u at %s is taken", m->port_host[i], m->address);
 			return why;
 		}
@@ -1574,6 +1591,21 @@ static void *run_machine(void *arg)
 				m->screen_link[0] = '\0';
 		}
 	}
+	/* adb's door (Goal 7): the phone's adb at its address, port 5555, the
+	 * serial ADDRESS:5555 to any adb by `adb connect` -- unless a port of
+	 * the user's own is 5555. */
+	if (booted && m->address[0] != '\0' && m->port_count < MAX_PORTS) {
+		int taken = 0;
+
+		for (unsigned i = 0u; i < m->port_count; i++)
+			taken |= m->port_host[i] == 5555u;
+		if (!taken) {
+			m->door = (int)m->port_count;
+			m->port_host[m->port_count]  = 5555u;
+			m->port_guest[m->port_count] = 0u;
+			m->port_count++;
+		}
+	}
 	if (booted && m->port_count > 0u) {
 		const char *why = open_ports(m);
 
@@ -1667,6 +1699,7 @@ static hull_status create_machine(hull_core *core, hull_buf plan, hull_machine *
 		return fail(error, HULL_ERR_INTERNAL, "out of memory");
 	m->core = core;
 	m->pid  = -1;
+	m->door = -1;
 	m->relay_listener = -1;
 	m->vnc_listener = -1;
 	for (unsigned i = 0u; i < MAX_PORTS; i++)

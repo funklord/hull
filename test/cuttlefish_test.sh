@@ -169,6 +169,16 @@ GUI
 else
 	printf 'cuttlefish: no hull-gui, xvfb-run or xdotool: the Screen tab not tried\n'
 fi
+# adb's door (Goal 7): the phone's adb at its address, port 5555, for an
+# adb of the test's own by `adb connect`, through the relay into the
+# phone's network namespace.
+door_adb="env ANDROID_ADB_SERVER_PORT=5697 HOME=$root/door-home $cvd/bin/adb"
+mkdir -p "$root/door-home"
+out=$($door_adb connect "$address:5555" 2>&1)
+says "adb connects to the phone's door" "$out" "connected to $address:5555"
+out=$(timeout 60 $door_adb -s "$address:5555" shell getprop ro.product.model 2>&1)
+says "and reaches the phone by it" "$out" 'Cuttlefish'
+$door_adb kill-server > /dev/null 2>&1
 says "launch_cvd's notice is in the run's log" "$(cat "$root/run/hull/core.log")" 'agree to Google Terms of Service'
 
 # The security chip: secure_env serves KeyMint, Gatekeeper and the OEM

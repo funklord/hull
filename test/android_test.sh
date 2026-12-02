@@ -186,6 +186,17 @@ if command -v script > /dev/null; then
 	says "hull exec -t gives the phone's command a terminal" "$out" '/dev/pts/'
 	says "of the terminal's size" "$out" '33 91'
 fi
+# adb's door (Goal 7): the phone's adb at its address, port 5555, for
+# any adb by `adb connect` -- a server of the test's own here, as a
+# project's `make android-install ANDROID_SERIAL=ADDRESS:5555` reaches it.
+address=$(timeout 10 "$hull" ps 2>/dev/null | awk '/android-emulator/ { print $2; exit }')
+door_adb="env ANDROID_ADB_SERVER_PORT=5698 HOME=$root/door-home $sdk/platform-tools/adb"
+mkdir -p "$root/door-home"
+out=$($door_adb connect "$address:5555" 2>&1)
+says "adb connects to the phone's door" "$out" "connected to $address:5555"
+out=$(timeout 30 $door_adb -s "$address:5555" shell getprop ro.product.model 2>&1)
+says "and reaches the phone by it" "$out" 'sdk_gphone64_x86_64'
+$door_adb kill-server > /dev/null 2>&1
 timeout 30 "$hull" exec "$id" -- input tap 540 1200 > /dev/null 2>&1
 status "a touch on the screen, input tap" "$?" 0 ""
 timeout 30 "$hull" exec "$id" -- emu power capacity 42 > /dev/null 2>&1
