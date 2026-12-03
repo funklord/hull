@@ -80,6 +80,7 @@
 #include "86box.h"
 #include "hostnet.h"
 #include "vbox.h"
+#include "tcg.h"
 
 #define PC_MAX_MEDIA 6u    /* four on IDE, two floppy drives */
 #define PC_MAX_ARGS  160u  /* a USB stick takes four, an IDE medium two, a card four */
@@ -2283,10 +2284,12 @@ static void exec_pc(const hull_machine *m)
 	/* (cpu ...): a model a system needs, Windows 11's SSE4.2 and POPCNT
 	 * that qemu's own qemu64 lacks, or an old one an old system expects;
 	 * none, qemu's default, as a system was installed under before the
-	 * key. host is KVM's alone: under TCG, max. */
+	 * key. host is KVM's alone: under TCG, qemu's max less AVX, as an
+	 * emu guest's (tcg.h says why; a disk image's libc is not read, so a
+	 * system needing AVX2 asks for (cpu max)). */
 	if (m->cpu != NULL) {
 		argv[n++] = "-cpu";
-		argv[n++] = strcmp(m->cpu, "host") == 0 ? (strcmp(accel, "kvm") == 0 ? "host" : "max") :
+		argv[n++] = strcmp(m->cpu, "host") == 0 ? (strcmp(accel, "kvm") == 0 ? "host" : HULL_TCG_X86_CPU) :
 		            strcmp(m->cpu, "skylake") == 0 ? "Skylake-Client" :
 		            /* macOS's, as the OSX-KVM projects give it: Intel's by
 		             * vendor, its TSC invariant and its frequency told. */

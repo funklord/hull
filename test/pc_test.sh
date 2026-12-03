@@ -1155,6 +1155,7 @@ INIT
 /bin/busybox mount -t sysfs sys /sys
 echo "tpm=$(/bin/busybox cat /sys/class/tpm/tpm0/tpm_version_major 2>/dev/null)"
 echo "sse42=$(/bin/busybox grep -c sse4_2 /proc/cpuinfo)"
+echo "avx2=$(/bin/busybox grep -c -w avx2 /proc/cpuinfo) movbe=$(/bin/busybox grep -c -w movbe /proc/cpuinfo)"
 /bin/busybox poweroff -f
 INIT
 	out=$(timeout 120 "$hull" export --bootable "$tree" "$root/tpm.img" --init /init.sh 2>&1)
@@ -1169,6 +1170,15 @@ INIT
 	cases=$((cases + 1))
 	[ -f "$root/tpmstate/tpm/tpm2-00.permall" ] ||
 		fail "the TPM's state was not kept in (state DIR)" "$(ls -R "$root/tpmstate" 2>&1)"
+	# (cpu host) under TCG: qemu's max less AVX, as an emu guest's --
+	# its masked loads fault under TCG where hardware's do not (project.md
+	# section 5.3) -- SSE4.2 and MOVBE kept.
+	conf '(source "image:./tpm.img") (memory "512M")' \
+		'(tuning (pc (machine q35) (firmware uefi) (cpu host) (accel tcg)))'
+	out=$(timeout 300 "$hull" run -f "$root/hull.conf" 2>&1)
+	status 'a (cpu host) machine under TCG' "$?" 0 "$out"
+	says 'its CPU has SSE4.2' "$out" 'sse42=1'
+	says 'and MOVBE, but no AVX2' "$out" 'avx2=0 movbe=1'
 	conf '(source "image:./tpm.img") (memory "512M")' \
 		'(tuning (pc (machine q35) (firmware uefi-secure)))'
 	out=$(timeout 40 "$hull" run -f "$root/hull.conf" 2>&1)
