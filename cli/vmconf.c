@@ -575,7 +575,8 @@ static void read_vbox(machine *m, char *text)
 			                 (strcmp(value, "PIIX3") == 0 || strcmp(value, "PIIX4") == 0 ||
 			                  strcmp(value, "ICH6") == 0);
 			if (attribute(&t, "type", value, sizeof value) &&
-			    (strncmp(value, "Lsi", 3u) == 0 || strcmp(value, "BusLogic") == 0)) {
+			    (strncmp(value, "Lsi", 3u) == 0 || strcmp(value, "BusLogic") == 0 ||
+			     strcmp(value, "NVMe") == 0)) {
 				char said[300];
 
 				snprintf(said, sizeof said, "its %.40s controller is given as SATA (AHCI): a guest "

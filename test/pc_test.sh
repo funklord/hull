@@ -237,6 +237,10 @@ vbox old.vbox '        <HardDisk uuid="{aaaaaaaa-0000-0000-0000-000000000001}" l
 out=$("$hull" plan --resolved -f "$root/vbox/old.vbox" 2>&1)
 says 'a .vbox is a pc machine of its name' "$out" '(hostname "old-vbox") (source "media:disk") (memory "128M") (network nat)'
 says 'an IDE disk is an i440FX' "$out" '(tuning (pc (machine pc) (cpu max) (nic e1000)))'
+# Its NVMe controller given as SATA, said with the repair for a Windows.
+sed 's/name="IDE" type="PIIX4"/name="NVMe" type="NVMe"/' "$root/vbox/old.vbox" > "$root/vbox/nvme.vbox"
+out=$("$hull" plan --resolved -f "$root/vbox/nvme.vbox" 2>&1)
+says 'a .vbox NVMe disk given as SATA is said' "$out" 'its NVMe controller is given as SATA (AHCI)'
 out=$(timeout 120 "$hull" run -f "$root/vbox/old.vbox" 2>&1)
 got=$?
 status 'a .vbox boots' "$got" 0 "$out"
