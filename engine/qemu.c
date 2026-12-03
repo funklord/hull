@@ -95,6 +95,7 @@
 #include "writeback.h"
 #include "display.h"
 #include "store.h"
+#include "tcg.h"
 
 #define VIRTIOFS_ID_RANGES 16u  /* options of one id map: a namespace has a few lines */
 #define VIRTIOFS_FILES 524288u  /* the hard limit systemd gives: section 4.11 */
@@ -606,16 +607,8 @@ static const char *read_sleep(hull_machine *m, const hull_sexpr_doc *doc,
 	return NULL;
 }
 
-/* An x86_64 guest under TCG is given qemu's max CPU less AVX, AVX2, FMA,
- * F16C, AVX-VNNI and the VEX forms of VAES and VPCLMULQDQ -- names every
- * qemu since 6.0 knows -- unless its libc was built for x86-64-v3 or v4,
- * which needs them to start at all. qemu's TCG reads the whole operand of
- * VMASKMOVPS/PD and VPMASKMOVD/Q before masking, so a masked load whose
- * masked-out lanes cross into an unmapped page faults where hardware does
- * not: Qt's AVX2 raster blending crashes on it (measured 2026-12-03,
- * project.md section 5.3), and max less AVX runs it clean. TCG has no
- * AVX-512 to remove. */
-#define X86_MAX_LESS_AVX "max,-avx,-avx2,-fma,-f16c,-avx-vnni,-vaes,-vpclmulqdq"
+/* An x86_64 guest under TCG: HULL_TCG_X86_CPU, unless its libc was built
+ * for x86-64-v3 or v4, which needs AVX2 to start at all (tcg.h says why). */
 
 /* GNU_PROPERTY_X86_ISA_1_NEEDED of an ELF file, the x86-64 levels its
  * code needs as bits (1 baseline, 2 v2, 4 v3, 8 v4): 0 where it says none
@@ -820,7 +813,7 @@ static const char *read_plan(hull_machine *m, const hull_sexpr_doc *doc)
 	if (m->root == NULL)
 		return "out of memory";
 	if (m->emu && !m->arm64 && !m->riscv64 && !m->arm && !m->ppc64le && !m->s390x)
-		m->x86_cpu = guest_needs_avx(m) ? "max" : X86_MAX_LESS_AVX;
+		m->x86_cpu = guest_needs_avx(m) ? "max" : HULL_TCG_X86_CPU;
 
 	if (hull_access_find(doc, &machine, "security", &entry)) {
 		m->readonly_root = hull_access_true(doc, &entry, "readonly_root");

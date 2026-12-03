@@ -45,6 +45,7 @@
 #include "access.h"
 #include "builtin.h"
 #include "usage.h"
+#include "tcg.h"
 
 #define MAX_ARGS   64u
 #define MAX_PORTS  16u
@@ -406,7 +407,7 @@ static const char *read_plan(hull_machine *m, const hull_sexpr_doc *doc,
 			free(gpu);
 			/* KVM where /dev/kvm is open to the user, MOVBE emulated
 			 * where the host lacks it; (accel tcg) for qemu's own CPU,
-			 * a Westmere with MOVBE (wrapper_script says why). A build
+			 * max less AVX, MOVBE among what it keeps (tcg.h). A build
 			 * compiled for more than silvermont -- x86-64-v3 -- wants
 			 * a host with AVX2 either way. */
 			if (accel != NULL && strcmp(accel, "tcg") == 0) {
@@ -629,12 +630,10 @@ static const char capability_script[] = "#!/bin/sh\n"
                                         "exit \"$missing\"\n";
 
 /* qemu as launch_cvd runs it, given what this host needs: TCG under
- * (accel tcg) or without /dev/kvm, its CPU a Westmere with MOVBE -- what
- * Cuttlefish's silvermont builds use, and no AVX: with qemu's `max` CPU,
- * Qt's AVX2 blending faults in a vpmaskmovd whose masked-out lanes cross
- * into an unmapped page, which hardware does not fault on (measured
- * 2026-12-03; AVX-512 off changed nothing, AVX2 off gave a SIGILL, and
- * Westmere,+movbe ran clean); under KVM the host's CPU, told it has
+ * (accel tcg) or without /dev/kvm, its CPU HULL_TCG_X86_CPU, qemu's max
+ * less AVX (tcg.h: with all of max, Qt's AVX2 blending faulted in every
+ * app start, measured 2026-12-03) -- MOVBE, which Cuttlefish's silvermont
+ * builds need, among what it keeps; under KVM the host's CPU, told it has
  * MOVBE where KVM emulates it (-cpu host,+movbe; qemu checks the feature
  * against the host's, x-force-features overrides); its VNC -- launch_cvd's
  * 127.0.0.1:544, inside the phone's namespace -- moved to a socket in the
@@ -658,7 +657,7 @@ static void wrapper_script(const hull_machine *m, char *out, size_t cap)
 	if (m->tcg)
 		at += (size_t)snprintf(out + at, cap - at,
 		                       "\t-accel) [ \"$a\" = kvm ] && b=tcg,thread=multi,tb-size=1024 ;;\n"
-		                       "\t-cpu) [ \"$a\" = host ] && b=Westmere,+movbe ;;\n");
+		                       "\t-cpu) [ \"$a\" = host ] && b=" HULL_TCG_X86_CPU " ;;\n");
 	if (m->movbe)
 		at += (size_t)snprintf(out + at, cap - at,
 		                       "\t-cpu) [ \"$a\" = host ] && b=host,+movbe,x-force-features=on ;;\n");
@@ -2985,7 +2984,7 @@ static const hull_cap_entry cuttlefish_entries[] = {
 	  "else TCG", NULL },
 	{ "mobile.accel.kvm",   HULL_SUP_NATIVE,   "KVM: refused without /dev/kvm", NULL },
 	{ "mobile.accel.tcg",   HULL_SUP_NATIVE,
-	  "qemu's TCG, a Westmere with MOVBE: silvermont's set without AVX, at a tenth the speed",
+	  "qemu's TCG, its max CPU less AVX (tcg.h): MOVBE kept, at a tenth the speed",
 	  NULL },
 	{ "mobile.state.path",  HULL_SUP_NATIVE,
 	  "launch_cvd's working tree, its data kept there under (mutable direct)", NULL },

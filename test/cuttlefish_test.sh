@@ -300,7 +300,7 @@ cases=$((cases + 1))
 [ "$(leftovers)" = 0 ] || fail "a stopped phone left its directory or processes" \
 	"$(ls "$root/cache/hull" "$root/run/hull" 2>&1)"
 
-# (accel tcg): qemu's TCG with a Westmere CPU and MOVBE, not its max --
+# (accel tcg): qemu's TCG with its max CPU less AVX, MOVBE kept --
 # under max, Qt's AVX2 blending faults in a vpmaskmovd (project.md 5.4).
 # Read from the qemu wrapper the engine writes before launch_cvd starts;
 # the phone is stopped long before it boots.
@@ -314,8 +314,8 @@ until wrap=$(cat "$root"/cache/hull/cvd-*/qemu-wrap 2> /dev/null) && [ -n "$wrap
 	tries=$((tries + 1))
 	sleep 2
 done
-says "under (accel tcg) qemu emulates a Westmere with MOVBE" "$wrap" 'b=tcg,thread=multi'
-says "not qemu's max CPU" "$wrap" 'b=Westmere,+movbe'
+says "under (accel tcg) qemu emulates the CPU" "$wrap" 'b=tcg,thread=multi'
+says "max less AVX, as an emu guest's" "$wrap" 'b=max,-avx,-avx2,-fma,-f16c,-avx-vnni,-vaes,-vpclmulqdq '
 tcg_id=$(timeout 10 "$hull" ps 2>/dev/null | awk '/cuttlefish/ { print $1; exit }')
 [ -n "$tcg_id" ] && timeout 300 "$hull" stop "$tcg_id" > /dev/null 2>&1
 wait "$tcg" 2> /dev/null
