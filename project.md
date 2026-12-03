@@ -856,7 +856,7 @@ Other values are refused. `hull exec` joins its network namespace. A spec wantin
 - **No NAME runs every machine, since 2026-10-23,** Appendix D's whole file: all planned first (one refused starts none, 125), run over one connection, output a line at a time behind padded names (`alpha | …`). The first to end non-zero sets the status and the rest are stopped; else 0 once all end. **Not yet:** a way to say one machine's end ends the run.
 - **`(after NAME …)` and `(ready …)`, since 2026-10-31, on the holder's word:** a machine starts once those it names are up. Up means started, or with `(ready (command …) (interval "1s") (timeout "5m"))` its command exits 0 in it, or with `(ready (port N))` a `dial` to that port is taken -- one or the other. A timeout (from start) or an end before ready stops the run, 125. The spec refuses self, unknown and cyclic `after`, and both keys on a lone machine. A command too, as a listening port is less than ready. On an impaired segment start order moves which frames meet loss; vary `(seed N)` first.
 
-**Open:** chroot is not in Phase 1's flip; with ports since NAT, whether to add it is open.
+~~**Open:** chroot is not in Phase 1's flip~~ -- it is, since 2026-10-31: `make check-flip` runs the same file on chroot, vm and emu with Docker absent, then docker (`test/flip_test.sh`, Phase 4's exit).
 
 The section as it stood on 2026-12-01 -- the measurements, the faults that shaped it and the reasoning in full -- is in `doc/journal.md`, *§4.8 as it stood, 2026-12-01*.
 
@@ -1775,7 +1775,7 @@ Two rules keep this honest:
 
 - **No user namespace can:** load a module, set a global sysctl or the clock, mount a block filesystem (only tmpfs, proc, binds, overlayfs since 5.11, FUSE), configure the host's network (passt does a machine's, §4.11), make a device node.
 - **One setting by the host's owner, once:** user namespaces (AppArmor-restricted on Ubuntu 24.04); many uids (`/etc/subuid`, `/etc/subgid`, setuid `newuidmap`/`newgidmap`); ports below 1024 (`net.ipv4.ip_unprivileged_port_start`); ping (`net.ipv4.ping_group_range`); limits by delegated cgroup v2; `/dev/kvm` and `/dev/vhost-vsock` by group or udev; lingering for a service account.
-- **Done:** a core without `XDG_RUNTIME_DIR` (§4.10), `hull doctor`, many uids, breakages said, packaging. **Open:** limits without cgroup delegation -- chroot declares no `cpus` or `memory`; a vm's are qemu's `-smp` and `-m`.
+- **Done:** a core without `XDG_RUNTIME_DIR` (§4.10), `hull doctor`, many uids, breakages said, packaging. ~~**Open:** limits without cgroup delegation~~ -- chroot declares `cpus` and `memory` since 2026-10-29 (1e410ec), a systemd scope's `CPUQuota` and `MemoryMax`; a vm's are qemu's `-smp` and `-m`.
 
 A machine's root is the user, so a CI workspace stays cleanable; no daemon, a core per job, networking without root.
 
