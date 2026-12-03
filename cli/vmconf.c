@@ -341,6 +341,11 @@ static void read_vmx(machine *m, char *text)
 		         "media boot-driver IMAGE ahci`", kind != NULL ? kind : "lsilogic");
 		note(m, said);
 	}
+	/* NVMe the same: given as SATA, a Windows installed on it has no
+	 * AHCI driver started at boot. */
+	if (vmx_true(v, "nvme0.present") && m->media_count != 0u)
+		note(m, "nvme0 is given as SATA (AHCI): a guest with no AHCI driver at boot will not find "
+		        "its disk there -- a Windows one is given it by `hull media boot-driver IMAGE ahci`");
 	if (vmx_true(v, "floppy0.present") && (value = vmx_get(v, "floppy0.filename")) != NULL &&
 	    (vmx_get(v, "floppy0.filetype") == NULL ||
 	     strcasecmp(vmx_get(v, "floppy0.filetype"), "file") == 0))

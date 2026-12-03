@@ -1492,6 +1492,14 @@ fi
 # byte is written; the Windows cases -- hibernated, a hive with unwritten
 # changes, the repair itself -- are measured on a real disk (project.md
 # section 3.2), which no suite carries.
+# A VMware machine's NVMe disk is given as SATA, which a Windows on it
+# has no driver started for: the plan says so and names the command.
+truncate -s 1M "$root/nv.vmdk"
+printf '%s\n' 'config.version = "8"' 'displayName = "nv"' 'memsize = "512"' \
+	'nvme0.present = "TRUE"' 'nvme0:0.present = "TRUE"' 'nvme0:0.fileName = "nv.vmdk"' > "$root/nv.vmx"
+out=$("$hull" plan --resolved -f "$root/nv.vmx" 2>&1)
+says 'an NVMe disk given as SATA is said' "$out" 'nvme0 is given as SATA (AHCI)'
+says 'naming the repair' "$out" 'hull media boot-driver IMAGE ahci'
 truncate -s 64M "$root/blank.img"
 out=$("$hull" media boot-driver "$root/blank.img" scsi 2>&1)
 status 'a controller hull has not is refused' "$?" 1 "$out"
