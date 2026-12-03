@@ -1662,6 +1662,8 @@ The same driver as `vm` with hardware acceleration removed — same profiles, sa
 
 Cost is honesty-first: TCG runs roughly 5–20× slower than native and the matrix says so. A middle path for foreign-arch *processes* (not kernels) is `ns` with `(binfmt true)` — qemu-user under binfmt_misc, faster than full-system emulation, flagged `emulated` in the matrix because syscall emulation has edge cases.
 
+- **Open, found 2026-12-03 (§5.4's qemu bug, the same shape here): an x86_64 guest under TCG with `-cpu max` -- emu, and the pc engine without KVM -- can fault in AVX/AVX2 masked loads.** qemu reads the whole operand of VMASKMOVPS/PD and VPMASKMOVD/Q before masking, so a load whose masked-out lanes cross into an unmapped page faults; Debian's own `libQt6Gui.so.6` holds 8 of these loads (glibc, libm, zlib, libcrypto and pixman none), so a Qt desktop in such a machine is exposed, as an Android app was. Measured: the reproducer in the draft, run as `(machine (backend emu) (source "dir:./root") (command "/maskload"))` with the static binary alone in `root`, faults in all six forms. Not changed: the phone's fix, a Westmere CPU, drops AVX altogether -- `max` less AVX2 alone gave a SIGILL in Qt's dispatch -- which for emu would be a choice of what every x86_64 guest sees, and wants measuring with a Qt program in an emu machine first. Upstream report drafted (§11, item 10).
+
 
 ### 5.4 The `mobile` class — phones and tablets (Android)
 
