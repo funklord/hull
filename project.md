@@ -2522,7 +2522,7 @@ engine** (overrides the class entry). Non-applicable entries warn.
 | `vm.profile` | `micro` \| `full` | `micro` | micro: qemu & native engines, on qemu a microvm on hull's own kernel and q35 on any other (§4.11), `full` pinning q35; virtualbox declares it emulated, a full PC being all it has, so that a file naming no profile flips (§12); vmware/hyperv are full-only (§5.2) |
 | `vm.kernel` | `bundled` \| `image` \| `"path:<file>"` | `bundled` | Appendix F |
 | `vm.cpu_profile` | `host` \| `migratable` | `host` | `migratable` = constrained model, enables vm↔emu/live migration (H.5/H.6) |
-| `qemu.accel` | `auto` \| `kvm` \| `tcg` | `auto` | `tcg` ⇒ emu class semantics |
+| `qemu.accel` | `auto` \| `kvm` \| `tcg` | `auto` | `auto` alone, the class choosing: KVM for vm, TCG for emu. `tcg` and `kvm` are refused, saying the backend that gives each -- `(backend emu)` is how a machine is emulated (§4.5) |
 | `qemu.transport` | `auto` \| `vsock` \| `serial` \| `uart` | `auto` | The agent's channel: vsock, a virtio-serial port behind a unix socket in the machine's directory, or a 16550 UART behind one, for a kernel with no virtio-serial (no `on_disconnect keep`); `auto` takes vsock where `/dev/vhost-vsock` is open to the user (§4) |
 | `qemu.share` | `auto` \| `9p` \| `virtiofs` | `auto` | How a tree reaches the guest. `auto` is virtiofs where virtiofsd is installed and the kernel is known to have it, else 9p, and follows the default if it moves; `9p` and `virtiofs` pin one (§4.11) |
 | `qemu.iommu` | boolean | `false` | An `intel-iommu` in the guest, booted `intel_iommu=on`, so its root may give a device to `vfio-pci` (§4.13); q35 alone |

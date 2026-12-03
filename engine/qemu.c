@@ -6497,6 +6497,13 @@ static const hull_cap_entry entries[] = {
 	  "its modules the host's for its release where it has them, else built in", NULL },
 	{ "vm.cpu_profile.host", HULL_SUP_NATIVE,  NULL, NULL },
 	{ "qemu.accel.auto",     HULL_SUP_NATIVE,  NULL, NULL },
+	/* The class decides the accelerator, so these name the line that does
+	 * (project.md section 4.5): the matrix judges a class, and TCG is the
+	 * emu class's, whose matrix differs from vm's. */
+	{ "qemu.accel.tcg",      HULL_SUP_REJECTED,
+	  "TCG is the emu class: write (backend emu) for the same machine emulated", NULL },
+	{ "qemu.accel.kvm",      HULL_SUP_REJECTED,
+	  "KVM is the vm class's own, chosen by (backend vm); (accel auto) leaves it to the class", NULL },
 	/* The agent's channel: vsock where /dev/vhost-vsock is open to the
 	 * user, else a virtio-serial port behind a unix socket. */
 	{ "qemu.share",            HULL_SUP_NATIVE, NULL, NULL },
