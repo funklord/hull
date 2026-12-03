@@ -829,8 +829,23 @@ static void ovf_hardware(machine *m, const ovf_item *item, const ovf_item *contr
 		int ide = 0;
 
 		for (unsigned i = 0u; i < controller_count; i++)
-			if (strcmp(controllers[i].instance, item->parent) == 0)
-				ide = strcmp(controllers[i].type, "5") == 0;
+			if (strcmp(controllers[i].instance, item->parent) == 0) {
+				const ovf_item *c = &controllers[i];
+
+				ide = strcmp(c->type, "5") == 0;
+				/* SCSI, or another storage controller than AHCI --
+				 * VMware's NVMe, say -- given as SATA, as a .vmx's is. */
+				if (type == 17 && (strcmp(c->type, "6") == 0 ||
+				                   (strcmp(c->type, "20") == 0 && strcasecmp(c->subtype, "AHCI") != 0))) {
+					char said[300];
+
+					snprintf(said, sizeof said, "its %.40s controller is given as SATA (AHCI): a "
+					         "guest with no AHCI driver at boot will not find its disk there -- a "
+					         "Windows one is given it by `hull media boot-driver IMAGE ahci`",
+					         c->subtype[0] != '\0' ? c->subtype : "SCSI");
+					note(m, said);
+				}
+			}
 		add_medium(m, type == 17 ? "disk" : type == 14 ? "floppy" : "cdrom", href, ide);
 	}
 }

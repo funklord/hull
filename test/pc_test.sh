@@ -626,6 +626,12 @@ says 'its disk by its file' "$out" '(medium (type disk) (source "image:./box-dis
 sed 's/>E1000</>VmxNet3</' "$root/ovf/box.ovf" > "$root/ovf/vmxnet3.ovf"
 says "VMware's vmxnet3 kept" "$("$hull" plan --resolved -f "$root/ovf/vmxnet3.ovf" 2>&1)" '(nic vmxnet3)'
 rm -f "$root/ovf/vmxnet3.ovf"
+# A SCSI controller (ResourceType 6) given as SATA, said with the repair.
+sed 's|<rasd:ResourceType>5</rasd:ResourceType>|<rasd:ResourceType>6</rasd:ResourceType>|' \
+	"$root/ovf/box.ovf" > "$root/ovf/scsi.ovf"
+says 'an .ovf SCSI disk given as SATA is said' "$("$hull" plan --resolved -f "$root/ovf/scsi.ovf" 2>&1)" \
+	'its SCSI controller is given as SATA (AHCI)'
+rm -f "$root/ovf/scsi.ovf"
 says 'on IDE, an i440FX' "$out" '(tuning (pc (machine pc) (cpu max) (nic e1000)))'
 (cd "$root/ovf" && tar -cf box.ova box.ovf box-disk001.vmdk)
 out=$(timeout 120 "$hull" run -f "$root/ovf/box.ova" 2>&1)
