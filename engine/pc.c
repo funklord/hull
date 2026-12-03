@@ -2290,7 +2290,10 @@ static void exec_pc(const hull_machine *m)
 	if (m->cpu != NULL) {
 		argv[n++] = "-cpu";
 		argv[n++] = strcmp(m->cpu, "host") == 0 ? (strcmp(accel, "kvm") == 0 ? "host" : HULL_TCG_X86_CPU) :
-		            strcmp(m->cpu, "skylake") == 0 ? "Skylake-Client" :
+		            /* A named model under TCG keeps its name, less the
+		             * AVX family as max does (tcg.h). */
+		            strcmp(m->cpu, "skylake") == 0 ?
+		            (strcmp(accel, "kvm") == 0 ? "Skylake-Client" : "Skylake-Client" HULL_TCG_LESS_AVX) :
 		            /* macOS's, as the OSX-KVM projects give it: Intel's by
 		             * vendor, its TSC invariant and its frequency told. */
 		            strcmp(m->cpu, "penryn") != 0 ? m->cpu :

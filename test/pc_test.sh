@@ -1179,6 +1179,13 @@ INIT
 	status 'a (cpu host) machine under TCG' "$?" 0 "$out"
 	says 'its CPU has SSE4.2' "$out" 'sse42=1'
 	says 'and MOVBE, but no AVX2' "$out" 'avx2=0 movbe=1'
+	# (cpu skylake) under TCG: the model, less the same AVX family.
+	conf '(source "image:./tpm.img") (memory "512M")' \
+		'(tuning (pc (machine q35) (firmware uefi) (cpu skylake) (accel tcg)))'
+	out=$(timeout 300 "$hull" run -f "$root/hull.conf" 2>&1)
+	status 'a (cpu skylake) machine under TCG' "$?" 0 "$out"
+	says 'Skylake under TCG has SSE4.2' "$out" 'sse42=1'
+	says 'its own MOVBE kept, AVX2 not' "$out" 'avx2=0 movbe=1'
 	conf '(source "image:./tpm.img") (memory "512M")' \
 		'(tuning (pc (machine q35) (firmware uefi-secure)))'
 	out=$(timeout 40 "$hull" run -f "$root/hull.conf" 2>&1)

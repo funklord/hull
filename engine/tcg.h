@@ -1,5 +1,5 @@
 /* tcg.h -- the CPU an x86_64 guest is given under qemu's TCG, by the
- * qemu engine's emu class and the cuttlefish engine. */
+ * qemu engine's emu class, the cuttlefish engine and the pc engine. */
 
 #ifndef HULL_ENGINE_TCG_H
 #define HULL_ENGINE_TCG_H
@@ -13,6 +13,7 @@
  * max less AVX runs it clean (measured 2026-12-03, project.md sections
  * 5.3 and 5.4). Masking AVX2 alone is not enough: Qt then reaches AVX2
  * code through a dispatch that still finds AVX, and dies of SIGILL. */
-#define HULL_TCG_X86_CPU "max,-avx,-avx2,-fma,-f16c,-avx-vnni,-vaes,-vpclmulqdq"
+#define HULL_TCG_LESS_AVX ",-avx,-avx2,-fma,-f16c,-avx-vnni,-vaes,-vpclmulqdq"
+#define HULL_TCG_X86_CPU  "max" HULL_TCG_LESS_AVX
 
 #endif
