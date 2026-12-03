@@ -1105,7 +1105,7 @@ The section as it stood on 2026-12-01 -- the measurements, the faults that shape
 
 **What a user needs:** `/dev/kvm` for vm; `/dev/vhost-vsock` where open to the user (else a serial port, below); a kernel (below, Appendix F); `passt` for the network. A host without passt runs no qemu machine, rather than one silently without network.
 
-**Classes:** vm is `-accel kvm -cpu host`. emu is `-accel tcg -cpu max`, on the host's arch or, since 2026-11-03, a foreign one: arm64 (hull's own kernel since 11-08), riscv64, 32-bit arm, ppc64le and s390x on Debian's fetched kernels.
+**Classes:** vm is `-accel kvm -cpu host`. emu is `-accel tcg -cpu max` (an x86_64 guest's less AVX unless its libc needs x86-64-v3, §5.3), on the host's arch or, since 2026-11-03, a foreign one: arm64 (hull's own kernel since 11-08), riscv64, 32-bit arm, ppc64le and s390x on Debian's fetched kernels.
 
 #### The machine
 
@@ -1662,7 +1662,9 @@ The same driver as `vm` with hardware acceleration removed — same profiles, sa
 
 Cost is honesty-first: TCG runs roughly 5–20× slower than native and the matrix says so. A middle path for foreign-arch *processes* (not kernels) is `ns` with `(binfmt true)` — qemu-user under binfmt_misc, faster than full-system emulation, flagged `emulated` in the matrix because syscall emulation has edge cases.
 
-- **Open, found 2026-12-03 (§5.4's qemu bug, the same shape here): an x86_64 guest under TCG with `-cpu max` -- emu, and the pc engine without KVM -- can fault in AVX/AVX2 masked loads.** qemu reads the whole operand of VMASKMOVPS/PD and VPMASKMOVD/Q before masking, so a load whose masked-out lanes cross into an unmapped page faults; Debian's own `libQt6Gui.so.6` holds 8 of these loads (glibc, libm, zlib, libcrypto and pixman none), so a Qt desktop in such a machine is exposed, as an Android app was. Measured: the reproducer in the draft, run as `(machine (backend emu) (source "dir:./root") (command "/maskload"))` with the static binary alone in `root`, faults in all six forms. Not changed: the phone's fix, a Westmere CPU, drops AVX altogether -- `max` less AVX2 alone gave a SIGILL in Qt's dispatch -- which for emu would be a choice of what every x86_64 guest sees, and wants measuring with a Qt program in an emu machine first. Upstream report drafted (§11, item 10).
+- **An x86_64 guest under TCG gets `max` less AVX, AVX2, FMA, F16C, AVX-VNNI and the VEX forms of VAES and VPCLMULQDQ, unless its libc needs x86-64-v3 or v4, since 2026-12-03** (`engine/qemu.c`, `X86_MAX_LESS_AVX`). qemu's TCG reads the whole operand of VMASKMOVPS/PD and VPMASKMOVD/Q before masking, so a masked load whose masked-out lanes cross into an unmapped page faults where hardware does not (§5.4, a report for qemu drafted, §11 item 10), and Qt's AVX2 blending makes such loads: Debian's `libQt6Gui.so.6` has 8. Measured in emu with Debian's Qt 6.8.2, drawing a half-transparent ARGB32 image whose last row ends at a page's end: under `max` it segfaults, under `max` less AVX it draws. A guest whose libc carries the GNU property "x86 ISA needed: x86-64-v3" (RHEL 10, CentOS Stream 10) keeps `max`, which it needs to start; the engine reads that note from the libc of a `dir:` tree, resolved within it, or of a stored image, found through its manifest -- both measured with a root marked v3, which kept AVX2 and crashed in Qt as `max` does. An unreadable libc counts as not needing it.
+  - Rejected: `max` less AVX2 alone, which Qt answered with a SIGILL (its dispatch reached AVX2 code); a named model such as Westmere, which would take away what `max` has beyond it for every guest; and naming the AVX-512 features, which TCG does not have. The names removed are ones every qemu since 6.0 knows, since qemu refuses a feature name it does not.
+  - Not changed: the pc engine, whose x86 default CPU is `qemu64`, without AVX; a `(tuning (pc (cpu host)))` under TCG still means `max`.
 
 
 ### 5.4 The `mobile` class — phones and tablets (Android)

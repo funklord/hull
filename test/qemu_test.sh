@@ -2710,10 +2710,14 @@ wait "$stranger" 2> /dev/null
 
 # The emu class: the same machine under TCG.
 conf emu '(backend emu) (mutable overlay) (command "/probe" "say" "under tcg" "read"' \
-	'"/sys/devices/system/clocksource/clocksource0/available_clocksource" "write" "/emulated")'
+	'"/sys/devices/system/clocksource/clocksource0/available_clocksource" "write" "/emulated" "cpu")'
 name=emu
 boot emu 120
 has 0 '^under tcg$'
+# qemu's max less AVX, as for every x86_64 guest whose libc does not need
+# x86-64-v3 -- this one has none: TCG's masked loads fault on lanes the
+# mask leaves out (project.md section 5.3). MOVBE, which max has, stays.
+has 0 '^cpu=avx=0 avx2=0 fma=0 movbe=1$'
 # An overlay under TCG too, its write the machine's.
 has 0 '^write=ok$'
 cases=$((cases + 1))
@@ -2722,6 +2726,23 @@ cases=$((cases + 1))
 cases=$((cases + 1))
 if printf '%s\n' "$out" | grep -q 'kvm-clock'; then
 	fail "the emu class ran with KVM" "$out"
+fi
+
+# A guest whose libc was built for x86-64-v3 keeps AVX and AVX2, which it
+# needs to start at all: the rootfs again, with a libc.so.6 marked so where
+# Fedora and RHEL keep theirs -- the engine reads its GNU property note.
+if printf 'int marker;\n' | cc -x c -shared -Wl,-z,x86-64-v3 -o "$root/v3marker.so" - 2> /dev/null &&
+   LC_ALL=C readelf -n "$root/v3marker.so" 2> /dev/null | grep -q 'x86 ISA needed: x86-64-v3'; then
+	cp -a "$root/rootfs" "$root/v3root"
+	mkdir -p "$root/v3root/usr/lib64"
+	cp "$root/v3marker.so" "$root/v3root/usr/lib64/libc.so.6"
+	printf '(machine (source "dir:./v3root") (backend emu) (mutable overlay) (command "/probe" "cpu"))\n' \
+		> "$root/emuv3.conf"
+	name=emuv3
+	boot emuv3 120
+	has 0 '^cpu=avx=1 avx2=1 fma=1 movbe=1$'
+else
+	printf 'qemu: the x86-64-v3 guest not tried: cc cannot mark a library -z x86-64-v3\n'
 fi
 
 # Secrets (J.3), placed by the agent: the core that writes them on the

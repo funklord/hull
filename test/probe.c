@@ -1340,6 +1340,19 @@ int main(int argc, char **argv)
 			i++;
 		} else if (strcmp(step, "session") == 0) {
 			printf("leader=%d\n", getsid(0) == getpid());
+		} else if (strcmp(step, "cpu") == 0) {
+			/* What CPUID says of the vector extensions an emulated
+			 * x86_64 guest is given or not (project.md section 5.3). */
+#if defined(__x86_64__)
+			unsigned a, b, c, d, c1;
+
+			__asm__ volatile ("cpuid" : "=a"(a), "=b"(b), "=c"(c1), "=d"(d) : "a"(1u), "c"(0u));
+			__asm__ volatile ("cpuid" : "=a"(a), "=b"(b), "=c"(c), "=d"(d) : "a"(7u), "c"(0u));
+			printf("cpu=avx=%u avx2=%u fma=%u movbe=%u\n", (c1 >> 28) & 1u, (b >> 5) & 1u,
+			       (c1 >> 12) & 1u, (c1 >> 22) & 1u);
+#else
+			printf("cpu=not x86_64\n");
+#endif
 		} else if (strcmp(step, "read") == 0) {
 			FILE *file = fopen(arg, "r");
 

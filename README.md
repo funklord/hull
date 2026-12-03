@@ -395,6 +395,9 @@ without acceleration; and a tree of another architecture -- arm64,
   cost, since one emulated core does less than a real one.
 
 **Caveats**
+- An x86_64 guest's CPU has no AVX or AVX2 unless its libc needs
+  x86-64-v3 (RHEL 10 and the like): qemu's emulation of masked vector
+  loads faults where a real CPU does not, and Qt's drawing uses them.
 - A foreign architecture needs that architecture's qemu, kernel and
   agent: hull's own kernel for arm64 where `make kernel` built it,
   Debian's fetched one otherwise; the agent cross-built where the cross

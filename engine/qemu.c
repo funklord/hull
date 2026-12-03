@@ -44,6 +44,7 @@
 #define _GNU_SOURCE
 
 #include <dirent.h>
+#include <elf.h>
 #include <ctype.h>
 #include <errno.h>
 #include <grp.h>
@@ -72,6 +73,7 @@
 #include <unistd.h>
 
 #include <arpa/inet.h>
+#include <linux/openat2.h>
 #include <net/if.h>
 #include <netinet/in.h>
 
@@ -92,6 +94,7 @@
 #include "vbox.h"
 #include "writeback.h"
 #include "display.h"
+#include "store.h"
 
 #define VIRTIOFS_ID_RANGES 16u  /* options of one id map: a namespace has a few lines */
 #define VIRTIOFS_FILES 524288u  /* the hard limit systemd gives: section 4.11 */
@@ -159,6 +162,8 @@ struct hull_machine {
 	int              iommu;        /* (tuning (qemu (iommu true))): an intel-iommu in the guest */
 	long             boot_limit;   /* seconds for the agent to answer: BOOT_LIMIT, or emu's */
 	char            *composefs;    /* a composefs: source, its image; root is then the objects */
+	const char      *x86_cpu;      /* emu's -cpu for an x86_64 guest: qemu's max, less AVX
+	                                * where the guest's libc does not need it */
 	char            *verity_disk;  /* (security (verity true)): its objects as ext4, beside it */
 	const char      *boot;         /* a bootable export's /hull/boot, else NULL */
 	int              exported;     /* a bootable export's initramfs, standalone or hosted */
@@ -601,6 +606,155 @@ static const char *read_sleep(hull_machine *m, const hull_sexpr_doc *doc,
 	return NULL;
 }
 
+/* An x86_64 guest under TCG is given qemu's max CPU less AVX, AVX2, FMA,
+ * F16C, AVX-VNNI and the VEX forms of VAES and VPCLMULQDQ -- names every
+ * qemu since 6.0 knows -- unless its libc was built for x86-64-v3 or v4,
+ * which needs them to start at all. qemu's TCG reads the whole operand of
+ * VMASKMOVPS/PD and VPMASKMOVD/Q before masking, so a masked load whose
+ * masked-out lanes cross into an unmapped page faults where hardware does
+ * not: Qt's AVX2 raster blending crashes on it (measured 2026-12-03,
+ * project.md section 5.3), and max less AVX runs it clean. TCG has no
+ * AVX-512 to remove. */
+#define X86_MAX_LESS_AVX "max,-avx,-avx2,-fma,-f16c,-avx-vnni,-vaes,-vpclmulqdq"
+
+/* GNU_PROPERTY_X86_ISA_1_NEEDED of an ELF file, the x86-64 levels its
+ * code needs as bits (1 baseline, 2 v2, 4 v3, 8 v4): 0 where it says none
+ * or is not an x86_64 ELF file. Every length is checked: the file is the
+ * guest's. */
+static uint32_t isa_needed(int fd)
+{
+	Elf64_Ehdr header;
+	uint8_t    notes[65536];
+
+	if (pread(fd, &header, sizeof header, 0) != (ssize_t)sizeof header ||
+	    memcmp(header.e_ident, ELFMAG, SELFMAG) != 0 || header.e_ident[EI_CLASS] != ELFCLASS64 ||
+	    header.e_machine != EM_X86_64 || header.e_phentsize != sizeof(Elf64_Phdr) || header.e_phnum > 64u)
+		return 0u;
+	for (unsigned i = 0u; i < header.e_phnum; i++) {
+		Elf64_Phdr ph;
+
+		if (pread(fd, &ph, sizeof ph, (off_t)(header.e_phoff + i * sizeof ph)) != (ssize_t)sizeof ph)
+			return 0u;
+		if ((ph.p_type != PT_NOTE && ph.p_type != PT_GNU_PROPERTY) || ph.p_filesz > sizeof notes ||
+		    pread(fd, notes, ph.p_filesz, (off_t)ph.p_offset) != (ssize_t)ph.p_filesz)
+			continue;
+		for (size_t at = 0u; at + 12u <= ph.p_filesz;) {
+			uint32_t name_size, desc_size, type;
+			size_t   desc;
+
+			memcpy(&name_size, notes + at, 4u);
+			memcpy(&desc_size, notes + at + 4u, 4u);
+			memcpy(&type, notes + at + 8u, 4u);
+			desc = at + 12u + ((name_size + 3u) & ~3u);
+			if (name_size > ph.p_filesz || desc_size > ph.p_filesz || desc + desc_size > ph.p_filesz)
+				break;
+			if (type == NT_GNU_PROPERTY_TYPE_0 && name_size == 4u && memcmp(notes + at + 12u, "GNU", 4u) == 0)
+				for (size_t p = desc; p + 8u <= desc + desc_size;) {
+					uint32_t pr_type, pr_size;
+
+					memcpy(&pr_type, notes + p, 4u);
+					memcpy(&pr_size, notes + p + 4u, 4u);
+					if (pr_size > desc_size || p + 8u + pr_size > desc + desc_size)
+						break;
+					if (pr_type == 0xc0008002u && pr_size >= 4u) {  /* GNU_PROPERTY_X86_ISA_1_NEEDED */
+						uint32_t needed;
+
+						memcpy(&needed, notes + p + 8u, 4u);
+						return needed;
+					}
+					p += 8u + ((pr_size + 7u) & ~7u);
+				}
+			at = desc + ((desc_size + 3u) & ~3u);
+		}
+	}
+	return 0u;
+}
+
+/* Where an x86_64 guest's libc is: Fedora's and RHEL's, then Debian's and
+ * Ubuntu's, then Arch's. */
+static const char *const guest_libc[] = {
+	"usr/lib64/libc.so.6", "lib64/libc.so.6", "usr/lib/x86_64-linux-gnu/libc.so.6",
+	"lib/x86_64-linux-gnu/libc.so.6", "usr/lib/libc.so.6", NULL
+};
+
+/* The guest's libc, opened: within a dir source's tree, resolved inside
+ * it so that no link reaches the host's own; or a stored image's object,
+ * found by path in its manifest, which mounts/<hex>.N.erofs names. -1
+ * where neither has one. */
+static int open_guest_libc(const hull_machine *m)
+{
+	if (m->composefs == NULL) {
+		int root = open(m->root, O_PATH | O_DIRECTORY | O_CLOEXEC);
+		int fd = -1;
+
+		for (unsigned i = 0u; root >= 0 && fd < 0 && guest_libc[i] != NULL; i++) {
+			struct open_how how = { .flags = O_RDONLY | O_CLOEXEC,
+			                        .resolve = RESOLVE_IN_ROOT | RESOLVE_NO_MAGICLINKS };
+
+			fd = (int)syscall(SYS_openat2, root, guest_libc[i], &how, sizeof how);
+		}
+		if (root >= 0)
+			close(root);
+		return fd;
+	}
+	const char *name = strrchr(m->composefs, '/');
+	const char *mounts = strstr(m->composefs, "/mounts/");
+	char        path[4400];
+	int         fd = -1;
+	struct stat st;
+	uint8_t    *data;
+
+	if (name == NULL || mounts == NULL || strlen(name + 1) < 64u)
+		return -1;
+	snprintf(path, sizeof path, "%.*s/manifests/sha256/%.64s", (int)(mounts - m->composefs), m->composefs,
+	         name + 1);
+	if ((fd = open(path, O_RDONLY | O_CLOEXEC)) < 0)
+		return -1;
+	if (fstat(fd, &st) != 0 || st.st_size <= 0 || st.st_size > (off_t)(256 << 20) ||
+	    (data = malloc((size_t)st.st_size)) == NULL) {
+		close(fd);
+		return -1;
+	}
+	if (pread(fd, data, (size_t)st.st_size, 0) != (ssize_t)st.st_size) {
+		free(data);
+		close(fd);
+		return -1;
+	}
+	close(fd);
+	fd = -1;
+
+	hull_manifest_file *files = NULL;
+	uint32_t            count = 0u;
+
+	if (hull_manifest_files(data, (size_t)st.st_size, &files, &count) == 0)
+		for (unsigned i = 0u; fd < 0 && guest_libc[i] != NULL; i++) {
+			const char               *want = guest_libc[i];
+			const hull_manifest_file *file = hull_manifest_file_at(files, count, want, strlen(want));
+			char                      hex[65];
+
+			if (file == NULL)
+				continue;
+			for (unsigned b = 0u; b < 32u; b++)
+				snprintf(hex + 2u * b, 3u, "%02x", file->digest[b]);
+			snprintf(path, sizeof path, "%s/%.2s/%s", m->root, hex, hex);
+			fd = open(path, O_RDONLY | O_CLOEXEC);
+		}
+	free(files);
+	free(data);
+	return fd;
+}
+
+/* Whether an x86_64 guest needs AVX: its libc built for x86-64-v3 or v4. */
+static int guest_needs_avx(const hull_machine *m)
+{
+	int      fd = open_guest_libc(m);
+	uint32_t needed = fd >= 0 ? isa_needed(fd) : 0u;
+
+	if (fd >= 0)
+		close(fd);
+	return (needed & (4u | 8u)) != 0u;
+}
+
 /* J.1's `memory`, "2G" or "512M" or bytes, in MiB; 0 if it is not one. */
 static const char *read_plan(hull_machine *m, const hull_sexpr_doc *doc)
 {
@@ -665,6 +819,8 @@ static const char *read_plan(hull_machine *m, const hull_sexpr_doc *doc)
 	}
 	if (m->root == NULL)
 		return "out of memory";
+	if (m->emu && !m->arm64 && !m->riscv64 && !m->arm && !m->ppc64le && !m->s390x)
+		m->x86_cpu = guest_needs_avx(m) ? "max" : X86_MAX_LESS_AVX;
 
 	if (hull_access_find(doc, &machine, "security", &entry)) {
 		m->readonly_root = hull_access_true(doc, &entry, "readonly_root");
@@ -2585,7 +2741,7 @@ static pid_t spawn(hull_machine *m, const char *kernel, const char *modules_dir,
 	argv[n++] = "-accel";
 	argv[n++] = m->emu ? "tcg" : "kvm";
 	argv[n++] = "-cpu";
-	argv[n++] = m->emu ? "max" : "host";
+	argv[n++] = m->emu ? (m->x86_cpu != NULL ? m->x86_cpu : "max") : "host";
 	argv[n++] = "-m";
 	argv[n++] = memory;
 	if (m->virtiofsd != NULL || m->gpu == 2 || has_vhost(m)) {
