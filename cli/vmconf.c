@@ -334,10 +334,11 @@ static void read_vmx(machine *m, char *text)
 		}
 	if (vmx_true(v, "scsi0.present") && m->media_count != 0u) {
 		const char *kind = vmx_get(v, "scsi0.virtualdev");
-		char        said[200];
+		char        said[300];
 
 		snprintf(said, sizeof said, "scsi0, %.40s, is given as SATA (AHCI): a guest with no AHCI "
-		         "driver at boot will not find its disk there", kind != NULL ? kind : "lsilogic");
+		         "driver at boot will not find its disk there -- a Windows one is given it by `hull "
+		         "media boot-driver IMAGE ahci`", kind != NULL ? kind : "lsilogic");
 		note(m, said);
 	}
 	if (vmx_true(v, "floppy0.present") && (value = vmx_get(v, "floppy0.filename")) != NULL &&
@@ -570,10 +571,11 @@ static void read_vbox(machine *m, char *text)
 			                  strcmp(value, "ICH6") == 0);
 			if (attribute(&t, "type", value, sizeof value) &&
 			    (strncmp(value, "Lsi", 3u) == 0 || strcmp(value, "BusLogic") == 0)) {
-				char said[200];
+				char said[300];
 
 				snprintf(said, sizeof said, "its %.40s controller is given as SATA (AHCI): a guest "
-				         "with no AHCI driver at boot will not find its disk there", value);
+				         "with no AHCI driver at boot will not find its disk there -- a Windows one "
+				         "is given it by `hull media boot-driver IMAGE ahci`", value);
 				note(m, said);
 			}
 		} else if (strcmp(name, "AttachedDevice") == 0 && have_controller) {

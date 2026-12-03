@@ -1486,6 +1486,27 @@ else
 	printf 'pc: no busybox or e1000 module, the linux not tried\n'
 fi
 
+# `hull media boot-driver IMAGE ahci|ide`: a Windows disk made to start
+# its controller's drivers at boot, written only when asked by name. A
+# controller hull has not and a disk with no Windows are refused before a
+# byte is written; the Windows cases -- hibernated, a hive with unwritten
+# changes, the repair itself -- are measured on a real disk (project.md
+# section 3.2), which no suite carries.
+truncate -s 64M "$root/blank.img"
+out=$("$hull" media boot-driver "$root/blank.img" scsi 2>&1)
+status 'a controller hull has not is refused' "$?" 1 "$out"
+says 'saying the two it has' "$out" 'ahci, q35'"'"'s SATA, or ide'
+if command -v guestfish > /dev/null && command -v hivexregedit > /dev/null; then
+	out=$(timeout 300 "$hull" media boot-driver "$root/blank.img" ahci 2>&1)
+	status 'a disk with no Windows is refused' "$?" 1 "$out"
+	says 'saying so' "$out" 'no NTFS volume'
+	cases=$((cases + 1))
+	[ "$(tr -d '\000' < "$root/blank.img" | wc -c)" = 0 ] ||
+		fail "the refused disk was written" ""
+else
+	printf 'pc: boot-driver on a disk not tried: no guestfish or hivexregedit\n'
+fi
+
 printf 'pc: %s cases, %s failed\n' "$cases" "$failures"
 [ "$failures" = 0 ] && rm -rf "$dir"
 [ "$failures" = 0 ]

@@ -71,6 +71,7 @@
 #include "vbox_host.h"
 #include "esp_fetch.h"
 #include "sources_fetch.h"
+#include "bootdriver.h"
 #include "86box_fetch.h"
 #include "setup.h"
 #include "import.h"
@@ -171,6 +172,7 @@ static void usage(FILE *out)
 	      "       hull import COMPOSE-FILE | hull import IMAGE DIR\n"
 	      "       hull import --machine X.vbox|X.vmx|X.ovf|X.ova DIR\n"
 	      "       hull media import IMAGE DIR | verify DIR | export DIR IMAGE\n"
+	      "       hull media boot-driver IMAGE ahci|ide [--discard-windows-state]\n"
 	      "       hull media change ID DRIVE [IMAGE]\n"
 	      "       hull snapshot ls FILE | hull snapshot take|restore|delete FILE|ID NAME\n"
 	      "       hull disk write FILE DEVICE|IMAGE\n"
@@ -9842,6 +9844,22 @@ int main(int argc, char **argv)
 	if (strcmp(command, "board") == 0 && argc == 4 && strcmp(argv[2], "fix") == 0) {
 		if (hull_hw_fix(argv[3]) != 0) {
 			fprintf(stderr, "hull: board fix: %s is not marked broken\n", argv[3]);
+			return 1;
+		}
+		return 0;
+	}
+	/* A Windows disk made to boot on the controller hull gives it -- a
+	 * write into the user's disk, so asked for by name, never implied. */
+	if (strcmp(command, "media") == 0 && (argc == 5 || argc == 6) && strcmp(argv[2], "boot-driver") == 0) {
+		char why[1024];
+		int  discard = argc == 6 && strcmp(argv[5], "--discard-windows-state") == 0;
+
+		if (argc == 6 && !discard) {
+			fprintf(stderr, "hull: media boot-driver: %s is not --discard-windows-state\n", argv[5]);
+			return 2;
+		}
+		if (hull_boot_driver(argv[3], argv[4], discard, why, sizeof why) != 0) {
+			fprintf(stderr, "hull: media boot-driver: %s\n", why);
 			return 1;
 		}
 		return 0;
