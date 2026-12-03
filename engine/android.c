@@ -405,9 +405,10 @@ static const char *read_plan(hull_machine *m, const hull_sexpr_doc *doc,
 				m->gpu = "swiftshader_indirect";
 			free(gpu);
 			/* KVM where /dev/kvm is open to the user, MOVBE emulated
-			 * where the host lacks it; (accel tcg) for a build that
-			 * needs more than the host has -- an x86-64-v3 one on a
-			 * CPU without AVX2 boot-loops under KVM. */
+			 * where the host lacks it; (accel tcg) for qemu's own CPU,
+			 * a Westmere with MOVBE (wrapper_script says why). A build
+			 * compiled for more than silvermont -- x86-64-v3 -- wants
+			 * a host with AVX2 either way. */
 			if (accel != NULL && strcmp(accel, "tcg") == 0) {
 				m->tcg   = 1;
 				m->movbe = 0;
@@ -627,10 +628,15 @@ static const char capability_script[] = "#!/bin/sh\n"
                                         "done\n"
                                         "exit \"$missing\"\n";
 
-/* qemu as launch_cvd runs it, given what this host needs: TCG with qemu's
- * own CPU under (accel tcg) or without /dev/kvm, the host's CPU told it
- * has MOVBE where KVM emulates it (-cpu host,+movbe; qemu checks the
- * feature against the host's, x-force-features overrides), its VNC -- launch_cvd's
+/* qemu as launch_cvd runs it, given what this host needs: TCG under
+ * (accel tcg) or without /dev/kvm, its CPU a Westmere with MOVBE -- what
+ * Cuttlefish's silvermont builds use, and no AVX: with qemu's `max` CPU,
+ * Qt's AVX2 blending faults in a vpmaskmovd whose masked-out lanes cross
+ * into an unmapped page, which hardware does not fault on (measured
+ * 2026-12-03; AVX-512 off changed nothing, AVX2 off gave a SIGILL, and
+ * Westmere,+movbe ran clean); under KVM the host's CPU, told it has
+ * MOVBE where KVM emulates it (-cpu host,+movbe; qemu checks the feature
+ * against the host's, x-force-features overrides); its VNC -- launch_cvd's
  * 127.0.0.1:544, inside the phone's namespace -- moved to a socket in the
  * machine's directory under (display vnc), and the mobile tap swapped for
  * passt's socket under (network nat). The phone's way out is its cellular
@@ -652,7 +658,7 @@ static void wrapper_script(const hull_machine *m, char *out, size_t cap)
 	if (m->tcg)
 		at += (size_t)snprintf(out + at, cap - at,
 		                       "\t-accel) [ \"$a\" = kvm ] && b=tcg,thread=multi,tb-size=1024 ;;\n"
-		                       "\t-cpu) [ \"$a\" = host ] && b=max ;;\n");
+		                       "\t-cpu) [ \"$a\" = host ] && b=Westmere,+movbe ;;\n");
 	if (m->movbe)
 		at += (size_t)snprintf(out + at, cap - at,
 		                       "\t-cpu) [ \"$a\" = host ] && b=host,+movbe,x-force-features=on ;;\n");
@@ -1704,8 +1710,8 @@ static void *run_machine(void *arg)
 		         "before it did; its log ends%s:",
 		         m->boot_limit / 60,
 		         m->tcg ? " (under TCG, qemu emulating the CPU)"
-		                : m->movbe ? " (under KVM, MOVBE emulated: a build needing more than the host "
-		                             "has wants (tuning (mobile (accel tcg))))" : "");
+		                : m->movbe ? " (under KVM, MOVBE emulated: a build compiled for more than "
+		                             "silvermont, x86-64-v3, wants a CPU with AVX2)" : "");
 		host->log(m->core, 3, line);
 		relay_log_tail(m, "cuttlefish.log");
 	} else if (!m->stopping) {
@@ -2979,7 +2985,7 @@ static const hull_cap_entry cuttlefish_entries[] = {
 	  "else TCG", NULL },
 	{ "mobile.accel.kvm",   HULL_SUP_NATIVE,   "KVM: refused without /dev/kvm", NULL },
 	{ "mobile.accel.tcg",   HULL_SUP_NATIVE,
-	  "qemu's TCG with its max CPU: for a build needing what the host lacks, at a tenth the speed",
+	  "qemu's TCG, a Westmere with MOVBE: silvermont's set without AVX, at a tenth the speed",
 	  NULL },
 	{ "mobile.state.path",  HULL_SUP_NATIVE,
 	  "launch_cvd's working tree, its data kept there under (mutable direct)", NULL },
