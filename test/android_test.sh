@@ -201,8 +201,8 @@ says "and reaches the phone by it" "$out" 'sdk_gphone64_x86_64'
 $door_adb kill-server > /dev/null 2>&1
 # A phone for testing is awake and past its swipe lock screen.
 out=$(timeout 30 "$hull" exec "$id" -- sh -c \
-	'echo "awake=$(settings get global stay_on_while_plugged_in) unlocked=$(locksettings get-disabled)"' 2>&1)
-says "a phone stays awake while plugged in, with no swipe lock screen" "$out" 'awake=7 unlocked=true'
+	'echo "awake=$(settings get global stay_on_while_plugged_in) unlocked=$(locksettings get-disabled) saver=$(settings get secure screensaver_enabled)"' 2>&1)
+says "a phone stays awake while plugged in, with no swipe lock screen" "$out" 'awake=7 unlocked=true saver=0'
 timeout 30 "$hull" exec "$id" -- input tap 540 1200 > /dev/null 2>&1
 status "a touch on the screen, input tap" "$?" 0 ""
 timeout 30 "$hull" exec "$id" -- emu power capacity 42 > /dev/null 2>&1

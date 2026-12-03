@@ -138,6 +138,16 @@ address=$(timeout 10 "$hull" ps 2>/dev/null | awk '/cuttlefish/ { print $2; exit
 out=$(timeout 60 python3 -I "$here/rfb.py" "$address" 5900 --colours 2>&1)
 cases=$((cases + 1))
 [ "${out##* }" -ge 50 ] 2> /dev/null || fail "the phone's screen by VNC is no picture" "$out"
+# Typed once the engine has put the keyguard away: it does so after the
+# door opens, so just after boot, and a key arriving while focus moves
+# from the keyguard has no window to go to -- 1 of 3 runs lost it
+# (2026-12-03).
+tries=0
+until timeout 30 "$hull" exec "$id" -- sh -c 'dumpsys window policy | grep -A2 KeyguardServiceDelegate' 2>&1 |
+      grep -q 'showing=false' || [ "$tries" -ge 20 ]; do
+	tries=$((tries + 1))
+	sleep 3
+done
 timeout 60 python3 -I "$here/rfb.py" "$address" 5900 --type 'q' > /dev/null 2>&1
 tries=0
 until keys=$(timeout 30 "$hull" exec "$id" -- sh -c 'dumpsys input' 2>&1 |
@@ -193,8 +203,10 @@ $door_adb kill-server > /dev/null 2>&1
 # A phone for testing is awake and past its swipe lock screen: else it
 # locks after a minute, and an app installed then runs behind it.
 out=$(timeout 60 "$hull" exec "$id" -- sh -c \
-	'echo "awake=$(settings get global stay_on_while_plugged_in) unlocked=$(locksettings get-disabled)"' 2>&1)
-says "a phone stays awake while plugged in, with no swipe lock screen" "$out" 'awake=7 unlocked=true'
+	'echo "awake=$(settings get global stay_on_while_plugged_in) unlocked=$(locksettings get-disabled) saver=$(settings get secure screensaver_enabled)"' 2>&1)
+says "a phone stays awake while plugged in, with no swipe lock screen" "$out" 'awake=7 unlocked=true saver=0'
+out=$(timeout 60 "$hull" exec "$id" -- sh -c 'dumpsys window policy | grep -A2 KeyguardServiceDelegate' 2>&1)
+says "and its keyguard is gone, not only disabled" "$out" 'showing=false'
 says "launch_cvd's notice is in the run's log" "$(cat "$root/run/hull/core.log")" 'agree to Google Terms of Service'
 
 # The security chip: secure_env serves KeyMint, Gatekeeper and the OEM

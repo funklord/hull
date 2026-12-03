@@ -1710,12 +1710,17 @@ Cost is honesty-first: TCG runs roughly 5–20× slower than native and the matr
 | `store` AVD, a copy, API 34, the user's SDK | 5/5 | 2.7–5.4 s | 5/5 | 1080x1920 at 420 |
 | hull android-emulator, API 34 | 5/5 | 4.7–6.6 s | 5/5 | beerssh still drawing at 25 s, drawn by 40 s |
 | hull android-emulator, API 36, the fetched SDK | 5/5 | 3–8 s | 5/5 | |
-| hull cuttlefish, AOSP 16968706, TCG | 5/5, ~2 min each | ok, no time given | 5/5 | AOSP: no Google Play services; under KVM since the same day, an install 10.4 s |
+| hull cuttlefish, AOSP 16968706, TCG | 5/5, ~2 min each | ok, no time given | 5/5 | AOSP: no Google Play services |
+| hull cuttlefish, the same, KVM with MOVBE emulated (2026-12-02) | 5/5, ~10 s each | 1.4–2.8 s | 5/5 alive; bbq-predictor's `:fetch` below | |
 
 - **No app crashed anywhere, and no app behaved differently on a hull phone than on the AVD** beyond speed and screen shape. One behaviour is the apps' (Qt's) and appears on the AVD too: a second launch intent while the first activity finishes ends the process with `System.exit(0)` and starts it again.
 - **What the comparison changed in hull**: a phone's screen shape is now the spec's (`(tuning (mobile (width ...) (height ...) (density ...)))`), since hull's 1080x2400 is not the store AVD's 1080x1920; and a throwaway phone comes up awake and past its swipe lock screen, since a Cuttlefish phone locked after a minute -- shorter than one install under TCG -- and every app then ran behind the lock screen.
 - **So the apps can be tested on hull's phones** as on the AVD: `adb connect ADDRESS:5555`, then the trees' own `android-install`, `android-run` and screenshot targets with `ANDROID_SERIAL=ADDRESS:5555`. Not yet run that way: the targets themselves, which were reproduced here with the same adb commands rather than run in the app trees.
 - **What a hull phone does not give**: Google Play services on Cuttlefish (an AOSP build); arm64-only apps (none here).
+- **Under KVM the comparison found three more things** (2026-12-02/03):
+  - *hull's*: the awake step lost to the clock screensaver -- kept on while charging, Android 17 starts its dream over the keyguard once idle, and the keyguard then stays though dismissed, the window manager showing it while SystemUI calls it gone; the step turns the screensaver off. And the adb door opened only after that step, seconds under TCG, so a caller that waited on `sys.boot_completed` found it refused; the door opens first now. The step then runs while the caller may already be at work, so a key typed in those first seconds can go to no window as focus leaves the keyguard (check-cuttlefish lost one in three runs, and now waits for the keyguard to go).
+  - *bbq-predictor's, reported to its inbox (20261202T2355Z)*: on Android 17 its `:fetch` process dies by SIGSEGV in ART's JIT thread pool at the `System.exit(0)` ending each fetch, 10 of 10; on the API 34 and 36 emulators the same exit has no signal. Read as exit-time teardown; not ruled out is KVM's MOVBE emulation, since a TCG control could not reach the fetch.
+  - *Under `(accel tcg)`, open*: bbq-predictor's main process crashes in Qt's raster blending (an unnamed routine in libQt6Gui under `QRasterPaintEngine::drawImage`, a read faulting at a page edge), 4 of 4 starts with `-S`; one start earlier that day had not. Hypothesis, unmeasured: qemu's emulation of a wide-vector path that `-cpu max` advertises and Qt selects at run time; the test is the same start with `max` less its AVX-512 bits.
 
 ---
 
