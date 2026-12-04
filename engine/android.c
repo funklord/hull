@@ -1294,7 +1294,12 @@ static void end_server(hull_machine *m)
 		waitpid(pid, NULL, 0);
 }
 
-/* One connection relayed both ways until either side closes. */
+/* One connection relayed both ways until both sides have closed. A side
+ * that ends its stream has it passed on as a half-close -- the other
+ * side's writing shut, its reading kept -- rather than the whole
+ * connection closed at once: qemu's VNC server takes a hang-up before
+ * reading what came with it, so a key typed just before a client left was
+ * lost (check-cuttlefish's VNC key, now and then, 2026-12-04). */
 typedef struct relay {
 	int from;
 	int to;
@@ -1304,25 +1309,35 @@ static void *copy_both(void *arg)
 {
 	relay        *rl = arg;
 	struct pollfd fds[2] = { { rl->from, POLLIN, 0 }, { rl->to, POLLIN, 0 } };
+	int           ended = 0;
 	uint8_t       buffer[16384];
 
-	for (;;) {
-		if (poll(fds, 2, -1) < 0 && errno != EINTR)
+	while (ended < 2) {
+		if (poll(fds, 2, -1) < 0) {
+			if (errno == EINTR)
+				continue;
 			break;
+		}
 		for (int i = 0; i < 2; i++) {
-			if (fds[i].revents & (POLLIN | POLLHUP | POLLERR)) {
-				ssize_t got = read(fds[i].fd, buffer, sizeof buffer);
-				int     other = fds[1 - i].fd;
+			if (fds[i].fd < 0 || !(fds[i].revents & (POLLIN | POLLHUP | POLLERR)))
+				continue;
+			ssize_t got = read(fds[i].fd, buffer, sizeof buffer);
+			int     other = i == 0 ? rl->to : rl->from;
 
-				if (got <= 0)
+			if (got < 0)
+				goto done;
+			if (got == 0) {
+				shutdown(other, SHUT_WR);
+				fds[i].fd = -1;
+				ended++;
+				continue;
+			}
+			for (ssize_t at = 0; at < got;) {
+				ssize_t put = send(other, buffer + at, (size_t)(got - at), MSG_NOSIGNAL);
+
+				if (put <= 0)
 					goto done;
-				for (ssize_t at = 0; at < got;) {
-					ssize_t put = send(other, buffer + at, (size_t)(got - at), MSG_NOSIGNAL);
-
-					if (put <= 0)
-						goto done;
-					at += put;
-				}
+				at += put;
 			}
 		}
 	}
