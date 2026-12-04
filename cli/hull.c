@@ -146,7 +146,7 @@ static void usage(FILE *out)
 	      "       hull virtualbox fetch\n"
 	      "       hull esp fetch\n"
 	      "       hull 86box fetch\n"
-	      "       hull android fetch | hull cuttlefish fetch\n"
+	      "       hull android fetch | hull cuttlefish fetch [arm64]\n"
 	      "       hull export --bootable -f FILE [NAME] IMAGE|X.ova\n"
 	      "       hull build [-f FILE] [--check] REF\n"
 	      "       hull ps | hull stop [--timeout S | --save] ID | hull logs [-f] ID | hull attach ID\n"
@@ -9428,6 +9428,9 @@ int main(int argc, char **argv)
 	const char   *name   = NULL;
 	int           check  = 0;
 
+	/* Internal: launch_cvd's parent, run as `cvd` by the cuttlefish engine. */
+	if (argc >= 3 && strcmp(argv[1], "--hull-cuttlefish-waiter") == 0)
+		return hull_cuttlefish_waiter(argv + 2);
 	memset(&o, 0, sizeof o);
 	o.wait = -1;
 	/* A service account's job, as a CI server runs one, has no login and
@@ -9714,11 +9717,13 @@ int main(int argc, char **argv)
 	}
 	/* The sets of sources.conf: the Android SDK and an image, Cuttlefish's
 	 * host package and images (project.md section 5.4). */
-	if ((strcmp(command, "android") == 0 || strcmp(command, "cuttlefish") == 0) && argc == 3 &&
-	    strcmp(argv[2], "fetch") == 0) {
+	if ((strcmp(command, "android") == 0 || strcmp(command, "cuttlefish") == 0) && argc >= 3 &&
+	    strcmp(argv[2], "fetch") == 0 &&
+	    (argc == 3 || (argc == 4 && strcmp(command, "cuttlefish") == 0 && strcmp(argv[3], "arm64") == 0))) {
 		char why[4400] = "";
+		const char *set = argc == 4 ? "cuttlefish-arm64" : command;
 
-		if (hull_sources_fetch(command, why, sizeof why) != 0) {
+		if (hull_sources_fetch(set, why, sizeof why) != 0) {
 			fprintf(stderr, "hull: %s fetch: %s\n", command, why);
 			return 1;
 		}

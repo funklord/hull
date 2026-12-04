@@ -48,6 +48,11 @@ int hull_qemu_virtiofs_room(void);
 const char *hull_qemu_boot_files(const char *dir, const char *boot, char *kernel, size_t cap,
                                  char *detail, size_t detail_cap);
 
+/* `hull --hull-cuttlefish-waiter BIN ARGS...`, which the cuttlefish
+ * engine runs as `cvd` so that launch_cvd is that program's child
+ * (engine/android.c): BIN run, signals passed on, its status returned. */
+int hull_cuttlefish_waiter(char **argv);
+
 #ifdef __cplusplus
 }
 #endif

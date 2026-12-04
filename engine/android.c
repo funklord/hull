@@ -32,6 +32,8 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <linux/capability.h>
+#include <sys/syscall.h>
 #include <sys/ioctl.h>
 #include <sys/mount.h>
 #include <sys/prctl.h>
@@ -111,6 +113,8 @@ struct hull_machine {
 	/* Cuttlefish (section 5.4): launch_cvd in namespaces of the machine's
 	 * own, which `pid` is the first process of. */
 	int             cuttlefish;
+	int             arm64;           /* a Cuttlefish arm64 guest: qemu-system-aarch64 */
+	int             foreign;         /* its arch not the host's: TCG, KVM refused */
 	char            cvd[4096];       /* its host package and images, unpacked together */
 	char            home[4300];      /* the device's working tree: dir/home, or the state */
 	int             instance;        /* launch_cvd's; its vsock CID is this and 2 */
@@ -306,15 +310,47 @@ static int plain_path(const char *s)
 	return s[0] == '/' && strpbrk(s, "',:\\\n\"$`") == NULL;
 }
 
+/* The kind of kernel a Cuttlefish build's boot.img holds, read from its
+ * header, version 3 or 4, whose kernel starts a 4 KiB page in: 0 x86's
+ * bzImage ("HdrS" at 0x202), 1 arm64's Image ("ARMd" at 0x38), -1
+ * neither. The guest's architecture, which launch_cvd takes the same way
+ * and android-info.txt does not say. */
+static int guest_kernel(const char *dir)
+{
+	char          path[4400];
+	unsigned char page[4096 + 0x210];
+	int           fd;
+	ssize_t       got;
+
+	snprintf(path, sizeof path, "%s/boot.img", dir);
+	if ((fd = open(path, O_RDONLY | O_CLOEXEC)) < 0)
+		return -1;
+	got = pread(fd, page, sizeof page, 0);
+	close(fd);
+	if (got != (ssize_t)sizeof page || memcmp(page, "ANDROID!", 8u) != 0)
+		return -1;
+	if (memcmp(page + 4096 + 0x202, "HdrS", 4u) == 0)
+		return 0;
+	if (memcmp(page + 4096 + 0x38, "ARMd", 4u) == 0)
+		return 1;
+	return -1;
+}
+
+/* The package's qemu that runs the phone, by the guest's architecture. */
+static const char *cvd_qemu(const hull_machine *m)
+{
+	return m->arm64 ? "qemu-system-aarch64" : "qemu-system-x86_64";
+}
+
 /* `cuttlefish:DIR`: a Cuttlefish host package and its device's images,
  * unpacked into one directory as ci.android.com gives them -- bin/launch_cvd
  * beside super.img. Relative to the spec. Its adb is its own. */
 static const char *read_cuttlefish(hull_machine *m, const hull_sexpr_doc *doc, const char *source)
 {
-	static const char *const needed[] = { "bin/launch_cvd", "bin/stop_cvd", "bin/adb",
-	                                      "bin/x86_64-linux-gnu/qemu/qemu-system-x86_64" };
+	static const char *const needed[] = { "bin/launch_cvd", "bin/stop_cvd", "bin/adb" };
 	char *dir = hull_access_path(doc, source + 11);
 	char  path[4400];
+	int   kind;
 
 	if (dir == NULL || strlen(dir) >= sizeof m->cvd)
 		return "a Cuttlefish source is cuttlefish:DIR, the directory its host package and images "
@@ -336,9 +372,31 @@ static const char *read_cuttlefish(hull_machine *m, const hull_sexpr_doc *doc, c
 		return "the Cuttlefish directory has no super.img it may write -- unzip the device's "
 		       "*-img-*.zip into it; launch_cvd unpacks its sparse images there in place the first "
 		       "time";
+	if ((kind = guest_kernel(m->cvd)) < 0)
+		return "the Cuttlefish directory's boot.img holds neither an x86 nor an arm64 kernel";
+	m->arm64 = kind == 1;
+#if !defined(__aarch64__)
+	/* An arm64 phone on this host: emulated whole, by the package's
+	 * qemu-system-aarch64 under TCG, measured 2026-12-04. */
+	if (m->arm64) {
+		snprintf(path, sizeof path, "%s/bin/x86_64-linux-gnu/qemu/qemu-system-aarch64", m->cvd);
+		if (access(path, X_OK) != 0)
+			return "the Cuttlefish host package has no qemu-system-aarch64 for its arm64 phone";
+	}
+#endif
+	snprintf(path, sizeof path, "%s/bin/x86_64-linux-gnu/qemu/%s", m->cvd, cvd_qemu(m));
+	if (access(path, X_OK) != 0)
+		return "the Cuttlefish directory has no bin/launch_cvd, bin/stop_cvd, bin/adb and its "
+		       "qemu: `hull cuttlefish fetch` downloads one, or unpack cvd-host_package.tar.gz "
+		       "into it";
 	snprintf(m->adb_bin, sizeof m->adb_bin, "%s/bin/adb", m->cvd);
 	m->cuttlefish = 1;
-	m->tcg        = access("/dev/kvm", R_OK | W_OK) != 0;
+#if defined(__aarch64__)
+	m->foreign    = !m->arm64;
+#else
+	m->foreign    = m->arm64;
+#endif
+	m->tcg        = access("/dev/kvm", R_OK | W_OK) != 0 || m->foreign;
 	m->movbe      = !m->tcg && !has_movbe();
 	return NULL;
 }
@@ -413,6 +471,9 @@ static const char *read_plan(hull_machine *m, const hull_sexpr_doc *doc,
 			if (accel != NULL && strcmp(accel, "tcg") == 0) {
 				m->tcg   = 1;
 				m->movbe = 0;
+			} else if (accel != NULL && strcmp(accel, "kvm") == 0 && m->foreign) {
+				free(accel);
+				return "(accel kvm): this phone's arch is not the host's, so it runs emulated";
 			} else if (accel != NULL && strcmp(accel, "kvm") == 0 && m->tcg) {
 				free(accel);
 				return "(accel kvm) needs /dev/kvm open to the user, and it is not";
@@ -681,6 +742,8 @@ static void wrapper_script(const hull_machine *m, char *out, size_t cap)
 	         m->cvd, m->dir);
 }
 
+static int place_waiter(const hull_machine *m);
+
 /* /etc/group as the machine sees it: the host's, and cvdnetwork -- the
  * group cuttlefish-base makes, which launch_cvd gives its files to -- the
  * user's own group. */
@@ -804,6 +867,8 @@ static const char *make_cuttlefish_dir(hull_machine *m)
 	snprintf(path, sizeof path, "%s/qemu-real", m->dir);
 	if (write_file(path, "") != 0)
 		return "the machine's qemu wrapper cannot be written";
+	if (place_waiter(m) != 0)
+		return "hull's own program cannot be placed beside the phone as cvd";
 	return NULL;
 }
 
@@ -2050,6 +2115,106 @@ static void serve_adb(int listener, int instance, pid_t launcher)
 	}
 }
 
+/* This program again, as `cvd` in the machine's directory: launch_cvd
+ * runs only as the child of a program of that name (run_launcher says
+ * why). A hard link where it can be one, else a copy. */
+static int place_waiter(const hull_machine *m)
+{
+	char    self[4200];
+	char    to[4400];
+	ssize_t n = readlink("/proc/self/exe", self, sizeof self - 1u);
+	int     in, out, ok = 1;
+	char    buffer[65536];
+
+	snprintf(to, sizeof to, "%s/cvd", m->dir);
+	unlink(to);
+	if (n > 0) {
+		self[n] = '\0';
+		if (link(self, to) == 0)
+			return 0;
+	}
+	if ((in = open("/proc/self/exe", O_RDONLY | O_CLOEXEC)) < 0)
+		return -1;
+	if ((out = open(to, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0700)) < 0) {
+		close(in);
+		return -1;
+	}
+	for (ssize_t got; ok && (got = read(in, buffer, sizeof buffer)) != 0;)
+		ok = got > 0 && write(out, buffer, (size_t)got) == got;
+	close(in);
+	if (close(out) != 0 || !ok) {
+		unlink(to);
+		return -1;
+	}
+	return 0;
+}
+
+static pid_t launcher_pid;
+
+static void pass_signal(int sig)
+{
+	if (launcher_pid > 0)
+		kill(launcher_pid, sig);
+}
+
+/* `hull --hull-cuttlefish-waiter BIN ARGS...`, run as `cvd`: BIN as its
+ * child, which dies with it, passed SIGTERM, SIGINT and SIGHUP, and this
+ * process's status its. */
+int hull_cuttlefish_waiter(char **argv)
+{
+	int status;
+
+	if (argv[0] == NULL)
+		return 2;
+	if ((launcher_pid = fork()) == 0) {
+		if (prctl(PR_SET_PDEATHSIG, SIGKILL, 0L, 0L, 0L) != 0)
+			_exit(126);
+		execv(argv[0], argv + 1);
+		_exit(127);
+	}
+	if (launcher_pid < 0)
+		return 126;
+	signal(SIGTERM, pass_signal);
+	signal(SIGINT, pass_signal);
+	signal(SIGHUP, pass_signal);
+	while (waitpid(launcher_pid, &status, 0) < 0)
+		if (errno != EINTR)
+			return 126;
+	return WIFEXITED(status) ? WEXITSTATUS(status) : 128 + WTERMSIG(status);
+}
+
+/* launch_cvd run by `cvd`, this program again from the machine's
+ * directory. Newer builds' launch_cvd -- 17087704's, measured 2026-12-04
+ * -- reads its parent's /proc/PID/exe and, unless that is named cvd,
+ * hands over to a `cvd` program that cuttlefish-base installs and its host
+ * package does not carry ("execv(cvd) failed"). And from inside a user
+ * namespace a parent outside it cannot be read at all ("Readlink ...
+ * Permission denied"): the capability check wants the same user
+ * namespace, or CAP_SYS_PTRACE in the parent's. So the parent is a
+ * process of the phone's own namespace, run as `cvd`, its capabilities
+ * dropped first, since the check also wants them to be a subset of
+ * launch_cvd's, which has none. */
+static void run_launcher(const hull_machine *m, const char *bin, const char *const *argv, char *const *envp)
+{
+	struct __user_cap_header_struct header = { _LINUX_CAPABILITY_VERSION_3, 0 };
+	struct __user_cap_data_struct   none[2];
+	const char                     *waiter[32];
+	char                            self[4400];
+	unsigned                        n = 0u;
+
+	memset(none, 0, sizeof none);
+	if (syscall(SYS_capset, &header, none) != 0)
+		return;
+	snprintf(self, sizeof self, "%s/cvd", m->dir);
+	waiter[n++] = "cvd";
+	waiter[n++] = "--hull-cuttlefish-waiter";
+	waiter[n++] = bin;
+	for (unsigned i = 0u; argv[i] != NULL && n < 31u; i++)
+		waiter[n++] = argv[i];
+	waiter[n] = NULL;
+	execve(self, (char *const *)waiter, envp);
+}
+
 /* The phone's first process, never returning: its own user, mount and
  * network namespaces; /usr/lib/cuttlefish-common, /etc/group and qemu as
  * launch_cvd needs them; the taps; adb's relay; then back to the user's
@@ -2085,7 +2250,7 @@ static void cuttlefish_child(hull_machine *m)
 	snprintf(from, sizeof from, "%s/group", m->dir);
 	if (mount(from, "/etc/group", NULL, MS_BIND, NULL) != 0)
 		DIE("the phone's /etc/group");
-	snprintf(from, sizeof from, "%s/bin/x86_64-linux-gnu/qemu/qemu-system-x86_64", m->cvd);
+	snprintf(from, sizeof from, "%s/bin/x86_64-linux-gnu/qemu/%s", m->cvd, cvd_qemu(m));
 	snprintf(to, sizeof to, "%s/qemu-real", m->dir);
 	if (mount(from, to, NULL, MS_BIND, NULL) != 0)
 		DIE("qemu, beside its wrapper");
@@ -2200,7 +2365,7 @@ static void cuttlefish_child(hull_machine *m)
 			argv[n++] = dpi;
 		}
 		argv[n] = NULL;
-		execve(bin, (char *const *)argv, envp);
+		run_launcher(m, bin, argv, envp);
 		DIE("launch_cvd");
 	}
 #undef DIE

@@ -4,7 +4,8 @@
 # and OEM lock on the TPM secure_env simulates. Not part of `make check`:
 # `make check-cuttlefish` runs it, and says so and passes where there is no
 # Cuttlefish directory -- CUTTLEFISH_DIR, else the newest
-# ~/.cache/hull/cuttlefish-*/cf holding bin/launch_cvd. Its argument is
+# ~/.cache/hull/cuttlefish-*/cf holding bin/launch_cvd, not the
+# cuttlefish-arm64-* one, which its own case below takes. Its argument is
 # build/hull. It writes only under $BUILD_DIR/test/cuttlefish, removed at
 # its start and left on failure, and the phone's working tree -- 17 GB
 # assembled by launch_cvd -- under its cache/. One phone is booted, held,
@@ -49,7 +50,9 @@ status() {
 
 cvd=${CUTTLEFISH_DIR:-}
 if [ -z "$cvd" ]; then
+	# The x86_64 phone's set: cuttlefish-arm64-* is the arm64 one's, below.
 	for try in "$HOME"/.cache/hull/cuttlefish-*/cf; do
+		case $try in */cuttlefish-arm64-*) continue ;; esac
 		[ -x "$try/bin/launch_cvd" ] && cvd=$try
 	done
 fi
@@ -322,6 +325,44 @@ wait "$tcg" 2> /dev/null
 cases=$((cases + 1))
 [ "$(leftovers)" = 0 ] || fail "the stopped TCG phone left its directory or processes" \
 	"$(ls "$root/cache/hull" "$root/run/hull" 2>&1)"
+
+# An arm64 phone on this x86 host, where `hull cuttlefish fetch arm64` has
+# kept one (or CUTTLEFISH_ARM64_DIR names one): the engine reads its
+# boot.img's kernel as arm64's and runs the package's qemu-system-aarch64
+# behind its wrapper, under TCG. Started, its qemu found by this test's
+# directory and read -- a virt machine, a max CPU -- and stopped; its boot,
+# about 17 minutes, is not waited for (project.md section 5.4 measured it).
+arm=${CUTTLEFISH_ARM64_DIR:-}
+if [ -z "$arm" ]; then
+	for try in "$HOME"/.cache/hull/cuttlefish-arm64-*/cf; do
+		[ -x "$try/bin/launch_cvd" ] && arm=$try
+	done
+fi
+if [ -n "$arm" ] && [ -x "$arm/bin/launch_cvd" ]; then
+	printf '(machine (backend mobile) (source "cuttlefish:%s") (memory "4G"))\n' "$arm" > "$root/arm.conf"
+	timeout 900 "$hull" run -f arm.conf > "$root/arm.out" 2>&1 &
+	armrun=$!
+	cmd=
+	tries=0
+	while [ -z "$cmd" ] && [ "$tries" -lt 90 ] && kill -0 "$armrun" 2> /dev/null; do
+		for p in $(ps -eo pid= -o comm= | awk '$2 == "qemu-real" { print $1 }'); do
+			c=$(tr '\0' ' ' < "/proc/$p/cmdline" 2> /dev/null)
+			case $c in *"$root"*) cmd=$c ;; esac
+		done
+		tries=$((tries + 1))
+		sleep 5
+	done
+	says "an arm64 phone's qemu is emulating a virt machine" "$cmd" '-machine virt'
+	says "with a max CPU" "$cmd" '-cpu max'
+	arm_id=$(timeout 10 "$hull" ps 2>/dev/null | awk '/cuttlefish/ { print $1; exit }')
+	[ -n "$arm_id" ] && timeout 300 "$hull" stop "$arm_id" > /dev/null 2>&1
+	wait "$armrun" 2> /dev/null
+	cases=$((cases + 1))
+	[ "$(leftovers)" = 0 ] || fail "the stopped arm64 phone left its directory or processes" \
+		"$(ls "$root/cache/hull" "$root/run/hull" 2>&1)"
+else
+	printf 'cuttlefish: no arm64 phone (hull cuttlefish fetch arm64), not tried\n'
+fi
 
 printf 'cuttlefish: %d cases, %d failed\n' "$cases" "$failures"
 [ "$failures" = 0 ] || { cat "$root/run/hull/core.log" 2> /dev/null | tail -20; exit 1; }

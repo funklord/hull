@@ -682,6 +682,9 @@ lock screen, and should meet a TEE rather than software.
   the sha256s `sources.conf` pins; the source is then that directory's
   `cf`. `launch_cvd` says that using the device is agreeing to Google's
   Terms of Service; hull passes that on into the run's log.
+- `hull cuttlefish fetch arm64` fetches the same build's arm64 phone,
+  emulated whole on an x86 machine: a boot of about 17 minutes, but the
+  arm64 APK a real phone installs, run as it is.
 - No key is attested on the build measured (16968706): Android takes
   attestation keys only from Google's provisioning server, and that
   build's TEE refuses to sign the request for them.
