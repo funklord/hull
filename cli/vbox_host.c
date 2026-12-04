@@ -590,14 +590,20 @@ typedef struct proxy {
 	unsigned        port;
 } proxy;
 
-/* One connection: bytes both ways until either end closes. */
+/* One connection: bytes both ways until both ends have closed. An end's
+ * end of stream is passed on as a half-close -- the other's writing shut,
+ * its reading kept -- so that a client which shuts its writing after its
+ * request still has the answer, and a server that takes a hang-up before
+ * the bytes that came with it, as qemu's VNC does, still has the last of
+ * them (engine/android.c's relay measured it, 2026-12-04). */
 static void *relay_pair(void *arg)
 {
 	int          *ends = arg;
 	struct pollfd fds[2] = { { .fd = ends[0], .events = POLLIN }, { .fd = ends[1], .events = POLLIN } };
+	unsigned      ended = 0u;
 	char          buffer[16384];
 
-	for (;;) {
+	while (ended < 2u) {
 		if (poll(fds, 2u, -1) < 0) {
 			if (errno == EINTR)
 				continue;
@@ -608,13 +614,19 @@ static void *relay_pair(void *arg)
 		for (unsigned i = 0u; i < 2u; i++) {
 			ssize_t got;
 
-			if ((fds[i].revents & (POLLIN | POLLHUP)) == 0)
+			if (fds[i].fd < 0 || (fds[i].revents & (POLLIN | POLLHUP)) == 0)
 				continue;
 			got = read(fds[i].fd, buffer, sizeof buffer);
-			if (got <= 0)
+			if (got < 0)
 				goto closed;
+			if (got == 0) {
+				shutdown(ends[1u - i], SHUT_WR);
+				fds[i].fd = -1;
+				ended++;
+				continue;
+			}
 			for (ssize_t put = 0; put < got;) {
-				ssize_t wrote = write(fds[1u - i].fd, buffer + put, (size_t)(got - put));
+				ssize_t wrote = write(ends[1u - i], buffer + put, (size_t)(got - put));
 
 				if (wrote <= 0)
 					goto closed;
