@@ -92,6 +92,20 @@ mkdir -p "$root/empty"
 printf '(machine (backend mobile) (source "cuttlefish:./empty") (command "true"))\n' > "$root/empty.conf"
 says "a directory with no host package is refused at start, saying why" \
 	"$(timeout 60 "$hull" run -f empty.conf 2>&1)" 'unpack cvd-host_package.tar.gz'
+# A build whose host tools are cuttlefish-base's stubs (17087704's, past
+# the pinned 16968706): refused at once, not left to hang until the boot
+# limit -- hull does not use cuttlefish-base (the holder's word).
+mkdir -p "$root/stubbed/bin"
+for tool in launch_cvd stop_cvd adb; do
+	printf '#!/bin/sh\nexit 1\n' > "$root/stubbed/bin/$tool"
+	chmod 755 "$root/stubbed/bin/$tool"
+done
+printf 'Migrated executable, use `launch_cvd` or `cvd create`. See go/cf-host-tool-mixing\n' \
+	> "$root/stubbed/bin/cf_vhost_user_input"
+: > "$root/stubbed/super.img"
+printf '(machine (backend mobile) (source "cuttlefish:./stubbed") (command "true"))\n' > "$root/stubbed.conf"
+says "a build of cuttlefish-base's stub tools is refused at start, saying why" \
+	"$(timeout 60 "$hull" run -f stubbed.conf 2>&1)" "run only inside cuttlefish-base's own installation"
 printf '(machine (backend mobile) (source "android:36/google_apis/x86_64") (command "true"))\n' \
 	> "$root/android.conf"
 says "an android: source stays the emulator's" "$(timeout 60 "$hull" plan --explain -f android.conf 2>&1)" \

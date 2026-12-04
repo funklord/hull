@@ -310,6 +310,33 @@ static int plain_path(const char *s)
 	return s[0] == '/' && strpbrk(s, "',:\\\n\"$`") == NULL;
 }
 
+/* Whether the file at `path` holds `text`, read in chunks that overlap
+ * by its length; a file past 64 MiB is not read to its end. */
+static int file_holds(const char *path, const char *text)
+{
+	size_t length = strlen(text);
+	char   chunk[65536];
+	int    fd = open(path, O_RDONLY | O_CLOEXEC);
+	off_t  at = 0;
+	int    found = 0;
+
+	if (fd < 0 || length == 0u || length >= sizeof chunk) {
+		if (fd >= 0)
+			close(fd);
+		return 0;
+	}
+	while (!found && at < (off_t)64 << 20) {
+		ssize_t got = pread(fd, chunk, sizeof chunk, at);
+
+		if (got < (ssize_t)length)
+			break;
+		found = memmem(chunk, (size_t)got, text, length) != NULL;
+		at += got - (ssize_t)(length - 1u);
+	}
+	close(fd);
+	return found;
+}
+
 /* The kind of kernel a Cuttlefish build's boot.img holds, read from its
  * header, version 3 or 4, whose kernel starts a 4 KiB page in: 0 x86's
  * bzImage ("HdrS" at 0x202), 1 arm64's Image ("ARMd" at 0x38), -1
@@ -372,6 +399,16 @@ static const char *read_cuttlefish(hull_machine *m, const hull_sexpr_doc *doc, c
 		return "the Cuttlefish directory has no super.img it may write -- unzip the device's "
 		       "*-img-*.zip into it; launch_cvd unpacks its sparse images there in place the first "
 		       "time";
+	/* A build after 16968706 carries its host tools as stubs that run only
+	 * inside cuttlefish-base's installation, which hull does not use (the
+	 * holder's word, 2026-12-04): its input devices' tool exits at once
+	 * and qemu waits on them for ever. Said now rather than at the boot
+	 * limit. */
+	snprintf(path, sizeof path, "%s/bin/cf_vhost_user_input", m->cvd);
+	if (file_holds(path, "Migrated executable"))
+		return "this Cuttlefish build's host tools run only inside cuttlefish-base's own "
+		       "installation, which hull does not use: `hull cuttlefish fetch` (or `fetch arm64`) "
+		       "gives a build whose host package runs alone";
 	if ((kind = guest_kernel(m->cvd)) < 0)
 		return "the Cuttlefish directory's boot.img holds neither an x86 nor an arm64 kernel";
 	m->arm64 = kind == 1;
