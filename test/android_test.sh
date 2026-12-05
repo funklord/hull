@@ -180,6 +180,16 @@ timeout 30 "$hull" exec "$id" -- sh -c 'exit 3' > /dev/null 2>&1
 status "hull exec ends with the phone's command's status" "$?" 3 ""
 out=$(printf 'piped in\n' | timeout 30 "$hull" exec "$id" -- cat 2>&1)
 says "hull exec gives the command its stdin" "$out" 'piped in'
+# An app in and out through hull exec alone, as hull-gui's Install App
+# streams one: one of the phone's own, small APKs read out byte for byte,
+# then installed back over itself by `pm install -S SIZE` from stdin.
+apk=/system/app/PacProcessor/PacProcessor.apk
+timeout 30 "$hull" exec "$id" -- cat "$apk" > "$root/app.apk" 2> /dev/null
+says "an APK comes out of the phone byte for byte" \
+	"$(timeout 30 "$hull" exec "$id" -- sha256sum "$apk" 2>&1)" "$(sha256sum < "$root/app.apk" | cut -c1-64)  $apk"
+says "and goes back in by pm install from stdin" \
+	"$(timeout 120 "$hull" exec "$id" -- pm install -r -g -S "$(stat -c %s "$root/app.apk")" < "$root/app.apk" 2>&1)" \
+	'Success'
 # With a terminal, `hull exec -t` and `hull ssh`'s shell: the phone's
 # own, adb's -t, of the size of the terminal hull was run in (Goal 7).
 if command -v script > /dev/null; then

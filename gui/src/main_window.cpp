@@ -317,6 +317,11 @@ void main_window::build_actions()
 	screenshot_action->setToolTip(QStringLiteral("A running pc machine's screen, a PNG: hull "
 	                                             "screenshot ID FILE"));
 	connect(screenshot_action, &QAction::triggered, this, &main_window::take_screenshot);
+	install_action = new QAction(QStringLiteral("Install App..."), this);
+	install_action->setShortcut(QKeySequence(QStringLiteral("Ctrl+Shift+I")));
+	install_action->setToolTip(QStringLiteral("An .apk installed on a running phone, its permissions "
+	                                          "granted: hull exec ID -- pm install -r -g -S SIZE < FILE"));
+	connect(install_action, &QAction::triggered, this, &main_window::install_app);
 	refresh_action = new QAction(QStringLiteral("Refresh"), this);
 	refresh_action->setShortcut(QKeySequence(QStringLiteral("F5")));
 	connect(refresh_action, &QAction::triggered, this, [this]() {
@@ -352,6 +357,7 @@ void main_window::build_actions()
 	machine->addAction(medium_action);
 	machine->addAction(keys_action);
 	machine->addAction(screenshot_action);
+	machine->addAction(install_action);
 	machine->addSeparator();
 	machine->addAction(refresh_action);
 	machine->addSeparator();
@@ -903,6 +909,8 @@ void main_window::update_actions()
 	screen_action->setEnabled(state == QStringLiteral("running") && !rows[i].held.address.isEmpty());
 	keys_action->setEnabled(medium_action->isEnabled());
 	screenshot_action->setEnabled(medium_action->isEnabled());
+	install_action->setEnabled(state == QStringLiteral("running") &&
+	                           rows[i].held.machine_class == QStringLiteral("mobile"));
 }
 
 void main_window::show_details()
@@ -2061,13 +2069,52 @@ void main_window::take_screenshot()
 	        QStringLiteral("%1's screen is in %2").arg(id, path));
 }
 
-/* `hull ARGUMENTS...`, its word or `done` on the status line. */
-void main_window::run_for(const QStringList &arguments, const QString &done)
+/*
+ * An app, an .apk, installed on the selected running phone: streamed into
+ * `pm install -S SIZE` by `hull exec`, so neither adb nor the phone's
+ * address is needed here; -r replaces an installed one and -g grants the
+ * permissions it asks for, as a test run wants (project.md section 5.4).
+ */
+void main_window::install_app()
+{
+	const int i = current();
+
+	if (i < 0 || i >= rows.size() || !rows[i].is_held)
+		return;
+	const QString id = rows[i].id;
+	QString       file;
+
+	/* A path typed on a terminal, as Add's, whose file dialog is a
+	 * desktop's. */
+	if (on_terminal())
+		file = QInputDialog::getText(this, QStringLiteral("Install App"),
+		                             QStringLiteral("An .apk to install on %1:").arg(id)).trimmed();
+	else
+		file = QFileDialog::getOpenFileName(this, QStringLiteral("Install App"), QString(),
+		                                    QStringLiteral("Android apps (*.apk);;All files (*)"));
+	if (file.isEmpty())
+		return;
+	const QFileInfo app(file);
+
+	if (!app.isFile() || app.size() <= 0) {
+		say(QStringLiteral("%1: not a file to install").arg(file));
+		return;
+	}
+	say(QStringLiteral("installing %1 on %2...").arg(app.fileName(), id));
+	run_for({ QStringLiteral("exec"), id, QStringLiteral("--"), QStringLiteral("pm"),
+	          QStringLiteral("install"), QStringLiteral("-r"), QStringLiteral("-g"), QStringLiteral("-S"),
+	          QString::number(app.size()) },
+	        QStringLiteral("%1 installed on %2").arg(app.fileName(), id), app.absoluteFilePath());
+}
+
+/* `hull ARGUMENTS...`, its word or `done` on the status line; its standard
+ * input `input`, a file, where one is given. */
+void main_window::run_for(const QStringList &arguments, const QString &done, const QString &input)
 {
 	QProcess *process = new QProcess(this);
 
 	process->setProcessChannelMode(QProcess::MergedChannels);
-	process->setStandardInputFile(QProcess::nullDevice());
+	process->setStandardInputFile(input.isEmpty() ? QProcess::nullDevice() : input);
 	connect(process, &QProcess::finished, this, [this, process, arguments, done](int code) {
 		const QString said = QString::fromUtf8(process->readAll()).trimmed();
 
