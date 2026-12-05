@@ -120,14 +120,21 @@ fi
 # Enter; the file is then in the saved list.
 printf '(machine (hostname "%s-added") (source "dir:./rootfs"))\n' "$machine" > "$dir/dsk-added.conf"
 xdotool key ctrl+o
-sleep 2
+# The dialog itself waited for, not a fixed time: on a loaded machine it
+# took longer than 2 s to open, and the path went to the main window.
+timeout 30 xdotool search --sync --limit 1 --onlyvisible --name '^Add Machine$' > /dev/null 2>&1
+sleep 0.5
 xdotool type --delay 20 "$dir/dsk-added.conf"
 xdotool key Return
 sleep 2
 if grep -q 'dsk-added.conf' "$XDG_CONFIG_HOME/hull/hull-gui.conf" 2> /dev/null; then
 	say "ok Add takes a file from the desktop's file dialog"
 else
-	say "FAIL Add takes a file from the desktop's file dialog: $(cat "$XDG_CONFIG_HOME/hull/hull-gui.conf" 2>&1)"
+	# What was on the screen, which says where the keys went.
+	shown=$(xdotool search --onlyvisible --name . 2> /dev/null | while read -r w; do
+		printf '[%s] ' "$(xdotool getwindowname "$w" 2> /dev/null)"
+	done)
+	say "FAIL Add takes a file from the desktop's file dialog: $(tr '\n' ' ' < "$XDG_CONFIG_HOME/hull/hull-gui.conf" 2>&1); windows: $shown"
 fi
 
 timeout 30 "$hull" stop "$machine" > /dev/null 2>&1
