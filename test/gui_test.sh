@@ -179,6 +179,13 @@ keys "$dir" "b'\\x1bOR'" "b'\\r'"
 cases=$((cases + 1))
 [ "$(stat -c %Y "$dir/settings.conf")" = "$(date -d '2020-01-01' +%s)" ] ||
 	fail "Settings untouched wrote the file" "$(cat "$dir/settings.conf")"
+# A screen for the container -- Display, its first field, Down once to
+# window -- refused by the planner on OK, said there, the file untouched.
+keys "$dir" "b'\\x1bOR'" "b'\\x1b[Z'" "b'\\x1b[C'" "b'\\t'" "b'\\x1b[B'" "b'\\r'"
+has "$out" 'engine does not take this' "Settings says what the engine refuses"
+cases=$((cases + 1))
+cmp -s "$dir/settings.conf" "$dir/settings/orig.conf" ||
+	fail "Settings wrote what the engine refuses" "$(cat "$dir/settings.conf")"
 # And a pc's disks and discs, on the Storage page -- Shift+Tab to the
 # page tabs, Right twice -- the first record selected as the page opens,
 # removed by Tab to Remove and Space, then Tab to OK, the disc kept.
@@ -240,8 +247,9 @@ if grep -q '(ports' "$dir/settings.conf" || ! grep -q '(volume (host "./rootfs")
 	fail "Settings did not remove the port and keep the folder" "$(cat "$dir/settings.conf")"
 fi
 # The Display page, the second: Screen moved from Default down to
-# window, written as the machine's (display window).
-printf '(machine (hostname "gui-disp") (source "dir:./rootfs"))\n' > "$dir/settings.conf"
+# window, written as the machine's (display window) -- a vm's, whose
+# engine has one, the planner refusing a container's.
+printf '(machine (hostname "gui-disp") (backend vm) (source "dir:./rootfs"))\n' > "$dir/settings.conf"
 rm -rf "${dir:?}/settings/config"
 mkdir -p "$dir/settings/config"
 keys "$dir" "b'\\x1bOR'" "b'\\x1b[Z'" "b'\\x1b[C'" "b'\\t'" "b'\\x1b[B'" "b'\\r'" -- "$dir/settings.conf"

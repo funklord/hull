@@ -108,6 +108,31 @@ int main(int argc, char **argv)
 		      "its command read back as given", said);
 		check(said.contains(QStringLiteral("(hostname \"gui-new\")")), "its hostname read back");
 	}
+	/* The planner's refusals, which New and Settings ask before writing:
+	 * a screen a container cannot show named by its field, a plain one
+	 * none, and no planner to ask no verdict. */
+	{
+		bool              asked = false;
+		const QStringList refused = planner_refusals(
+		    hull, QStringLiteral("(machine (source \"dir:./rootfs\") (display local))\n"),
+		    scratch + QStringLiteral("/plain"), &asked);
+
+		check(asked && refused.size() == 1 &&
+		          refused.first().startsWith(QStringLiteral("display.local: rejected: ")),
+		      "a refused field named by the planner", refused.join(QLatin1Char('|')));
+		check(planner_refusals(hull, QStringLiteral("(machine (source \"dir:./rootfs\"))\n"),
+		                       scratch + QStringLiteral("/plain"), &asked)
+		              .isEmpty() &&
+		          asked,
+		      "a plain machine refused nothing");
+		planner_refusals(scratch + QStringLiteral("/no-hull"), QStringLiteral("(machine)\n"),
+		                 scratch + QStringLiteral("/plain"), &asked);
+		check(!asked, "no planner, no verdict");
+		check(QDir(scratch + QStringLiteral("/plain")).entryList({ QStringLiteral(".hull-check-*") },
+		                                                       QDir::Files | QDir::Hidden)
+		          .isEmpty(),
+		      "and its file gone");
+	}
 	/* A phone as New makes one: no hostname written, a phone's name being
 	 * its build's and the planner refusing one, so its folder names it. */
 	{

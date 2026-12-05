@@ -120,6 +120,16 @@ struct new_machine {
  */
 QString spec_text(const new_machine &machine, QString *why);
 
+/*
+ * The fields `hull plan --explain` rejects in `text`, a hull.conf's,
+ * planned from a file of its own in `dir` so that its relative paths are
+ * that folder's: each "FIELD: rejected: WHY", empty where none is.
+ * `*asked` false where the planner could not be asked -- no `hull`, no
+ * room for the file, no answer in 30 s -- which a caller takes as no
+ * verdict rather than a refusal.
+ */
+QStringList planner_refusals(const QString &hull, const QString &text, const QString &dir, bool *asked);
+
 /* A PC's backend, whose machine New makes of its own media: pc, qemu's,
  * or virtualbox, VirtualBox's (virtualbox-pc). */
 bool is_pc_backend(const QString &backend);

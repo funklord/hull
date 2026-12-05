@@ -1580,7 +1580,7 @@ void main_window::edit_settings()
 	if (i < 0 || i >= rows.size() || rows[i].added.file.isEmpty())
 		return;
 	const bool      pc = is_pc(rows[i]);
-	settings_dialog dialog(rows[i].added.file, pc, this);
+	settings_dialog dialog(rows[i].added.file, pc, hull, this);
 
 	if (!dialog.usable()) {
 		say(dialog.problem());

@@ -31,8 +31,9 @@ class settings_dialog : public QDialog {
 
 public:
 	/* `file`'s machine; `pc` whether it is the pc class, which adds its
-	 * card, sound and pointer. */
-	settings_dialog(const QString &file, bool pc, QWidget *parent = nullptr);
+	 * card, sound and pointer; `hull` the CLI whose planner a change is
+	 * checked by before it is written. */
+	settings_dialog(const QString &file, bool pc, const QString &hull, QWidget *parent = nullptr);
 
 	/* Whether the file was opened as one machine; else `problem()` says why. */
 	bool usable() const { return ok; }
@@ -69,6 +70,7 @@ private:
 
 	QString      file;
 	QString      text;
+	QString      hull;
 	QTabWidget  *pages = nullptr;
 	QFormLayout *form = nullptr;      /* the page being filled */
 	QList<field> fields;

@@ -29,8 +29,9 @@
 
 static const QString default_choice = QStringLiteral("Default");
 
-settings_dialog::settings_dialog(const QString &file_path, bool pc, QWidget *parent)
-    : QDialog(parent), file(file_path)
+settings_dialog::settings_dialog(const QString &file_path, bool pc, const QString &hull_path,
+                                 QWidget *parent)
+    : QDialog(parent), file(file_path), hull(hull_path)
 {
 	QFile in(file);
 
@@ -511,6 +512,25 @@ void settings_dialog::accept()
 	if (!problem.isEmpty() || changed.isNull()) {
 		error->setText(problem);
 		return;
+	}
+	/* A choice the machine's engine does not have -- a screen a container
+	 * cannot show -- refused here, before anything changes, rather than at
+	 * Start: only a refusal the change brings, so a field written by hand
+	 * that the planner already rejects does not hold up the rest. */
+	if (changed != text) {
+		const QString dir = QFileInfo(file).absolutePath();
+		bool          asked_was = false;
+		bool          asked_now = false;
+		QStringList   was = planner_refusals(hull, text, dir, &asked_was);
+		QStringList   now = planner_refusals(hull, changed, dir, &asked_now);
+
+		for (const QString &refusal : was)
+			now.removeAll(refusal);
+		if (asked_was && asked_now && !now.isEmpty()) {
+			error->setText(QStringLiteral("Its engine does not take this: %1")
+			                   .arg(now.join(QStringLiteral("; "))));
+			return;
+		}
 	}
 	/* The disks grown first: a file written naming a disk not yet grown
 	 * would be no harm, but a failure is said before anything changes. */

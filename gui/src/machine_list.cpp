@@ -7,8 +7,10 @@
 #include <QDir>
 
 #include <QFileInfo>
+#include <QProcess>
 #include <QRegularExpression>
 #include <QSettings>
+#include <QTemporaryFile>
 
 static QSettings &settings()
 {
@@ -259,6 +261,32 @@ QString spec_with(const QString &text, const QStringList &path, const QString &v
 
 	return result.insert(close, depth == 0 ? QStringLiteral("\n  ") + made :
 	                                          QLatin1Char(' ') + made);
+}
+
+QStringList planner_refusals(const QString &hull, const QString &text, const QString &dir, bool *asked)
+{
+	QTemporaryFile check(dir + QStringLiteral("/.hull-check-XXXXXX.conf"));
+	QProcess       plan;
+	QStringList    refused;
+
+	*asked = false;
+	if (!check.open() || check.write(text.toUtf8()) != text.toUtf8().size() || !check.flush())
+		return refused;
+	plan.setProcessChannelMode(QProcess::MergedChannels);
+	plan.setStandardInputFile(QProcess::nullDevice());
+	plan.setWorkingDirectory(dir);
+	plan.start(hull, { QStringLiteral("plan"), QStringLiteral("--explain"), QStringLiteral("-f"),
+	                   check.fileName() });
+	if (!plan.waitForFinished(30000) || plan.exitStatus() != QProcess::NormalExit)
+		return refused;
+	*asked = true;
+	for (const QString &line : QString::fromUtf8(plan.readAll()).split(QLatin1Char('\n'))) {
+		const int field = line.indexOf(QStringLiteral("): "));
+
+		if (field >= 0 && line.contains(QStringLiteral(": rejected: ")))
+			refused << line.mid(field + 3);
+	}
+	return refused;
 }
 
 QString with_hostname(const QString &text, const QString &hostname)
