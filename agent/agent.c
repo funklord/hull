@@ -440,11 +440,79 @@ static void send_guest_stats(uint32_t ch)
 
 /* --- the spec ------------------------------------------------------------ */
 
+static int cmdline_value(const char *key, char *out, size_t cap);
+
+static int by_name(const void *a, const void *b)
+{
+	return strcmp(*(char *const *)a, *(char *const *)b);
+}
+
+/*
+ * phram's devices for the NOR flashes the engine gives, hull.flash=N
+ * (project.md section 3.15): the first N ivshmem devices in PCI order,
+ * which is the media's, each "phram=flashI,START,SIZE,131072", its BAR 2
+ * the file's bytes. Into `out`, empty where there are none.
+ */
+static void flash_params(char *out, size_t cap)
+{
+	char           value[16];
+	unsigned       want;
+	DIR           *bus;
+	struct dirent *entry;
+	char          *names[64];
+	unsigned       count = 0u;
+	unsigned       found = 0u;
+
+	out[0] = '\0';
+	if (!cmdline_value("hull.flash", value, sizeof value) || (want = (unsigned)atoi(value)) == 0u)
+		return;
+	if ((bus = opendir("/sys/bus/pci/devices")) == NULL)
+		return;
+	while ((entry = readdir(bus)) != NULL && count < 64u)
+		if (entry->d_name[0] != '.')
+			names[count++] = strdup(entry->d_name);
+	closedir(bus);
+	qsort(names, count, sizeof names[0], by_name);
+	for (unsigned i = 0u; i < count; i++) {
+		char               path[400];
+		char               line[200];
+		unsigned long long start = 0ull, end = 0ull, flags = 0ull;
+		int                ours = 0;
+		FILE              *f;
+
+		snprintf(path, sizeof path, "/sys/bus/pci/devices/%s/vendor", names[i]);
+		if ((f = fopen(path, "r")) != NULL) {
+			ours = fgets(line, sizeof line, f) != NULL && strncmp(line, "0x1af4", 6u) == 0;
+			fclose(f);
+		}
+		snprintf(path, sizeof path, "/sys/bus/pci/devices/%s/device", names[i]);
+		if (ours && (f = fopen(path, "r")) != NULL) {
+			ours = fgets(line, sizeof line, f) != NULL && strncmp(line, "0x1110", 6u) == 0;
+			fclose(f);
+		} else
+			ours = 0;
+		snprintf(path, sizeof path, "/sys/bus/pci/devices/%s/resource", names[i]);
+		if (ours && found < want && (f = fopen(path, "r")) != NULL) {
+			for (int bar = 0; bar <= 2 && fgets(line, sizeof line, f) != NULL; bar++)
+				if (bar == 2 && sscanf(line, "%llx %llx %llx", &start, &end, &flags) == 3 && end > start)
+					snprintf(out + strlen(out), cap - strlen(out), "%sphram=flash%u,0x%llx,%llu,131072",
+					         out[0] != '\0' ? " " : "", found++, start, end - start + 1ull);
+			fclose(f);
+		}
+		free(names[i]);
+	}
+	if (found < want)
+		say("flash", "fewer ivshmem devices than hull.flash says");
+}
+
 static void load_modules(void)
 {
 	FILE *list = fopen("/hull/modules", "r");
 	char  name[128];
 	char  path[200];
+	char  flash[1024];
+
+	flash_params(flash, sizeof flash);
 
 	while (list != NULL && fgets(name, sizeof name, list) != NULL) {
 		int fd;
@@ -454,7 +522,10 @@ static void load_modules(void)
 			continue;
 		snprintf(path, sizeof path, "/hull/lib/%s", name);
 		fd = open(path, O_RDONLY | O_CLOEXEC);
-		if (fd < 0 || (syscall(SYS_finit_module, fd, "", MODULE_INIT_COMPRESSED_FILE) != 0 &&
+		/* phram given the flashes it maps, its one module with values. */
+		if (fd < 0 || (syscall(SYS_finit_module, fd,
+		                       strncmp(name, "phram.", 6u) == 0 ? flash : "",
+		                       MODULE_INIT_COMPRESSED_FILE) != 0 &&
 		               errno != EEXIST))
 			say(name, strerror(errno));
 		if (fd >= 0)

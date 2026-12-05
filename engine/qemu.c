@@ -142,6 +142,9 @@ typedef struct piece {
 	uint8_t       bytes[];
 } piece;
 
+/* NOR flashes a machine may be given, (media (medium (type nor) ...)). */
+#define HULL_QEMU_MAX_FLASH 4u
+
 struct hull_machine {
 	hull_core       *core;
 	int              emu;          /* TCG, else KVM */
@@ -160,6 +163,14 @@ struct hull_machine {
 	int              block_root;   /* (projection block): the root a disk image of the tree */
 	int              writeback;    /* (writeback sync-on-stop): its tree the directory's again */
 	int              sleep;        /* (sleep true): the guest may suspend, ACPI S3 and s2idle */
+	/* (media (medium (type nor) ...)): each a host file the guest's
+	 * /dev/mtdN maps byte for byte, shared memory behind an ivshmem device
+	 * (project.md section 3.15). */
+	unsigned         flash_count;
+	char            *flash_path[HULL_QEMU_MAX_FLASH];
+	unsigned long long flash_size[HULL_QEMU_MAX_FLASH];
+	char             flash_object[HULL_QEMU_MAX_FLASH][4400];
+	char             flash_device[HULL_QEMU_MAX_FLASH][64];
 	int              iommu;        /* (tuning (qemu (iommu true))): an intel-iommu in the guest */
 	long             boot_limit;   /* seconds for the agent to answer: BOOT_LIMIT, or emu's */
 	char            *composefs;    /* a composefs: source, its image; root is then the objects */
@@ -487,6 +498,8 @@ static void release(hull_machine *m)
 	free(m->xauthority);
 	free(m->composefs);
 	free(m->verity_disk);
+	for (unsigned i = 0u; i < m->flash_count; i++)
+		free(m->flash_path[i]);
 	for (unsigned i = 0u; i < m->volume_count; i++) {
 		free(m->volume_host[i]);
 		free(m->volume_guest[i]);
@@ -579,6 +592,63 @@ static int open_flags(const char *arch)
  * virtio-serial port, whose driver keeps its ports across a suspend; and
  * the machine is q35's, microvm having no ACPI sleep states.
  */
+/*
+ * (media (medium (type nor) (source "image:FILE"))): a NOR flash for
+ * embedded update testing (project.md section 3.15), its contents the
+ * file's, which the guest's /dev/mtdN maps byte for byte. qemu maps the
+ * file as shared memory behind an ivshmem device and the agent makes it an
+ * MTD with phram, so each store the guest makes is in the file at once and
+ * in order: a machine killed mid-write loses what a power cut to real
+ * flash loses, which block2mtd, writing back through the guest's page
+ * cache, did not (measured 2026-12-05: UBIFS lost on the third of three
+ * cuts through block2mtd, JFFS2 whole through fifteen on phram). The file
+ * is a power of two from 1 MiB, erased in 128 KiB blocks.
+ */
+static const char *read_flash(hull_machine *m, const hull_sexpr_doc *doc,
+                              const hull_sexpr_form *machine)
+{
+	hull_sexpr_form entry;
+	hull_sexpr_form item;
+
+	if (!hull_access_find(doc, machine, "media", &entry))
+		return NULL;
+	hull_sexpr_child(doc, &entry, &item);
+	while (hull_sexpr_next(doc, &item, &item)) {
+		char       *type = hull_access_value(doc, &item, "type");
+		char       *source = hull_access_value(doc, &item, "source");
+		const char *wrong = NULL;
+		struct stat st;
+
+		if (type == NULL || strcmp(type, "nor") != 0)
+			wrong = "a vm's medium is a NOR flash, (type nor)";
+		else if (source == NULL || strncmp(source, "image:", 6u) != 0)
+			wrong = "a NOR flash's source is an image: file, its contents";
+		else if (m->flash_count == HULL_QEMU_MAX_FLASH)
+			wrong = "a machine has four NOR flashes at most";
+		else if (m->arm64 || m->riscv64 || m->s390x || m->arm || m->ppc64le)
+			wrong = "a NOR flash is an x86 machine's: phram over shared memory on q35";
+		else {
+			char *path = hull_access_path(doc, source + 6);
+
+			if (path == NULL || stat(path, &st) != 0 || !S_ISREG(st.st_mode))
+				wrong = "a NOR flash's image: is no file here: make one, e.g. truncate -s 32M flash.img";
+			else if (st.st_size < (off_t)1 << 20 || (st.st_size & (st.st_size - 1)) != 0)
+				wrong = "a NOR flash's image is a power of two in size, from 1 MiB, as ivshmem maps it";
+			if (wrong == NULL) {
+				m->flash_path[m->flash_count] = path;
+				m->flash_size[m->flash_count] = (unsigned long long)st.st_size;
+				m->flash_count++;
+			} else
+				free(path);
+		}
+		free(type);
+		free(source);
+		if (wrong != NULL)
+			return wrong;
+	}
+	return NULL;
+}
+
 static const char *read_sleep(hull_machine *m, const hull_sexpr_doc *doc,
                               const hull_sexpr_form *machine)
 {
@@ -1337,6 +1407,12 @@ static const char *read_plan(hull_machine *m, const hull_sexpr_doc *doc)
 		if (reason != NULL)
 			return reason;
 	}
+	{
+		const char *reason = read_flash(m, doc, &machine);
+
+		if (reason != NULL)
+			return reason;
+	}
 	return read_ssh(m, doc);
 }
 
@@ -1855,6 +1931,12 @@ static const char *write_initramfs(const hull_machine *m, const char *modules, i
 		extra[extra_count++] = "?evdev";
 	}
 	/* Its sound card's driver. */
+	/* A NOR flash's MTD, phram over the ivshmem device's memory, given
+	 * its devices by the agent as it loads it. */
+	if (m->flash_count != 0u && load_modules && extra_count + 2u <= MAX_MODULES) {
+		extra[extra_count++] = "mtd";
+		extra[extra_count++] = "phram";
+	}
 	if (m->sound && load_modules && extra_count + 1u <= MAX_MODULES)
 		extra[extra_count++] = "?virtio_snd";
 	/* A GPIO chip's or an I2C bus's virtio driver, where it is given one. */
@@ -2731,6 +2813,21 @@ static pid_t spawn(hull_machine *m, const char *kernel, const char *modules_dir,
 		argv[n++] = "-device";
 		argv[n++] = "intel-iommu,intremap=on,caching-mode=on";
 	}
+	/* Each NOR flash, the file mapped shared, so the guest's stores are
+	 * the file's; in the media's order, which the agent finds them in. */
+	for (unsigned i = 0u; i < m->flash_count; i++) {
+		char path[4300];
+
+		escaped(path, sizeof path, m->flash_path[i]);
+		snprintf(m->flash_object[i], sizeof m->flash_object[i],
+		         "memory-backend-file,id=flash%u,mem-path=%s,size=%llu,share=on", i, path,
+		         m->flash_size[i]);
+		snprintf(m->flash_device[i], sizeof m->flash_device[i], "ivshmem-plain,memdev=flash%u", i);
+		argv[n++] = "-object";
+		argv[n++] = m->flash_object[i];
+		argv[n++] = "-device";
+		argv[n++] = m->flash_device[i];
+	}
 	argv[n++] = "-accel";
 	argv[n++] = m->emu ? "tcg" : "kvm";
 	argv[n++] = "-cpu";
@@ -2806,6 +2903,9 @@ static pid_t spawn(hull_machine *m, const char *kernel, const char *modules_dir,
 	if (m->iommu)
 		snprintf(m->append + strlen(m->append), sizeof m->append - strlen(m->append),
 		         " intel_iommu=on");
+	if (m->flash_count != 0u)
+		snprintf(m->append + strlen(m->append), sizeof m->append - strlen(m->append),
+		         " hull.flash=%u", m->flash_count);
 	argv[n++] = m->append;
 	argv[n++] = "-device";
 	argv[n++] = "virtio-serial-pci";
@@ -3374,7 +3474,7 @@ static int micro_fits(const hull_machine *m, char *kernel, size_t cap)
 	unsigned    transports = MICROVM_FIXED + m->volume_count + m->segment_count;
 
 	if (m->profile_full || m->sleep || m->iommu || m->arm64 || m->riscv64 || m->s390x || m->arm ||
-	    m->emu || m->screen ||
+	    m->emu || m->screen || m->flash_count != 0u ||
 	    m->device_count != 0u ||
 	    m->transport == 3 ||
 	    transports > MICROVM_TRANSPORTS || !qemu_has_microvm())
@@ -4954,7 +5054,8 @@ static hull_status qemu_start(hull_core *core, hull_machine *m, hull_error *erro
 	 * sound, and a vm with (display vnc) on it had no output of its own
 	 * (2026-11-20, the first check-qemu with the kernel built since). */
 	if (!m->kernel_hull && !m->kernel_fetched && m->kernel_path == NULL && !m->kernel_image &&
-	    !m->profile_full && !m->sleep && !m->screen && !m->sound && !m->riscv64 && !m->s390x &&
+	    !m->profile_full && !m->sleep && !m->screen && !m->sound && m->flash_count == 0u &&
+	    !m->riscv64 && !m->s390x &&
 	    !m->arm && !m->ppc64le &&
 	    agent_path(kbuf, sizeof kbuf, host_arch()) && strrchr(kbuf, '/') != NULL) {
 		snprintf(strrchr(kbuf, '/'), sizeof kbuf - (size_t)(strrchr(kbuf, '/') - kbuf),
@@ -6418,6 +6519,15 @@ static const hull_cap_entry entries[] = {
 	  "authorized_keys the core delivers; refused at start where there is neither", NULL },
 	{ "ssh.dropbear",       HULL_SUP_NATIVE,
 	  "the dropbear `hull sshd fetch` keeps, whatever sshd the image has", NULL },
+	{ "media",              HULL_SUP_NATIVE,
+	  "a NOR flash, (type nor): the image: file the guest's /dev/mtdN, phram over memory shared "
+	  "with the file, so a machine killed mid-write is a power cut to flash; on q35 and the "
+	  "host's kernel", NULL },
+	{ "media.image",        HULL_SUP_NATIVE,   "the flash's contents, a file of a power of two from 1 MiB", NULL },
+	{ "media.dir",          HULL_SUP_REJECTED, "a flash's contents are an image: file, written in place", NULL },
+	{ "media.tar",          HULL_SUP_REJECTED, "a flash's contents are an image: file, written in place", NULL },
+	{ "media.pack",         HULL_SUP_REJECTED, "a flash's contents are an image: file, written in place", NULL },
+	{ "media.size",         HULL_SUP_REJECTED, "a flash is its image's size", NULL },
 	{ "sleep",              HULL_SUP_NATIVE,
 	  "the guest's own suspend to RAM (ACPI S3) on q35, its kernel freezing tasks and "
 	  "suspending every driver, and its hibernation to a swap disk hull gives it, resumed "
@@ -6543,6 +6653,9 @@ static const char *const classes[] = { "vm", "emu", NULL };
 static const char *const qemu_arches[] = { "amd64", "arm64", "riscv64", "s390x", "arm", "ppc64le",
                                              NULL };
 
+/* A vm's media: NOR flash (section 3.15). */
+static const char *const qemu_media[] = { "nor", NULL };
+
 static const hull_capabilities caps = {
 	.struct_size    = sizeof (hull_capabilities),
 	.engine_name    = "qemu",
@@ -6551,6 +6664,7 @@ static const hull_capabilities caps = {
 	.entries        = entries,
 	.migration      = HULL_MIG_LIVE,  /* H.3 */
 	.arches         = qemu_arches,    /* the host's own, and under emu the other one */
+	.media_types    = qemu_media,
 };
 
 /* One answer of QMP read into `line`: 1 for a return, 0 for an error,

@@ -331,6 +331,10 @@ for testing network software against real layer 2.
   so.
 - `(init "/sbin/init")`: the image's own init, systemd or OpenRC, as PID
   1, with the agent going on beside it.
+- `(media (medium (type nor) (source "image:./flash.img")))`: a NOR
+  flash for testing embedded updates, the file the guest's `/dev/mtd0`.
+  Its writes land in the file as the guest makes them, so killing the
+  machine is a power cut; JFFS2 survives it. UBI does not attach yet.
 - `(mutable overlay)` keeps every write in the guest's memory, so a
   machine can be broken freely and starts clean; `(upper PATH)` keeps
   them in a directory of yours instead, through the share.
