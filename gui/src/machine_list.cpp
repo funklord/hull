@@ -422,7 +422,9 @@ QString spec_text(const new_machine &machine, QString *why)
 		*why = QStringLiteral("memory is a size such as 512M or 2G");
 		return QString();
 	}
-	if (!machine.hostname.isEmpty())
+	/* Not a phone's: its name is its build's, which the planner holds
+	 * it to, and its folder names it in the list (machine_id_of). */
+	if (!machine.hostname.isEmpty() && machine.backend != QStringLiteral("mobile"))
 		text += QStringLiteral("  (hostname %1)\n").arg(quoted(machine.hostname, &ok));
 	if (!machine.backend.isEmpty())
 		text += QStringLiteral("  (backend %1)\n").arg(machine.backend);

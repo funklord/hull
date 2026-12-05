@@ -91,6 +91,7 @@ int main(int argc, char **argv)
 	QDir().mkpath(scratch + QStringLiteral("/plain/rootfs"));
 	QDir().mkpath(scratch + QStringLiteral("/vm/rootfs"));
 	QDir().mkpath(scratch + QStringLiteral("/screen/rootfs"));
+	QDir().mkpath(scratch + QStringLiteral("/phone"));
 	{
 		new_machine m;
 		int         code = 0;
@@ -106,6 +107,21 @@ int main(int argc, char **argv)
 		          "(command \"/probe\" \"say\" \"a \\\"quoted\\\" \\\\ word\\tand\\nlines\")")),
 		      "its command read back as given", said);
 		check(said.contains(QStringLiteral("(hostname \"gui-new\")")), "its hostname read back");
+	}
+	/* A phone as New makes one: no hostname written, a phone's name being
+	 * its build's and the planner refusing one, so its folder names it. */
+	{
+		new_machine m;
+		int         code = 0;
+
+		m.hostname = QStringLiteral("gui-phone");
+		m.backend = QStringLiteral("mobile");
+		m.source = QStringLiteral("cuttlefish:./cf");
+		m.display = QStringLiteral("vnc");
+		const QString said = written(scratch + QStringLiteral("/phone"), m, &code, hull);
+
+		check(code == 0, "a written phone plans", said);
+		check(!said.contains(QStringLiteral("(hostname")), "with no hostname", said);
 	}
 	{
 		new_machine m;
