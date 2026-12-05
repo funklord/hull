@@ -1528,6 +1528,24 @@ else
 	printf 'pc: boot-driver on a disk not tried: no guestfish or hivexregedit\n'
 fi
 
+# hull stop --power-cut: a PC's plug pulled, its emulator killed and the
+# guest told nothing, the machine exited at once.
+qemu-img create -q -f qcow2 "$root/cut.qcow2" 16M
+printf '(machine (backend pc) (hostname "pccut") (source "media:disk") (mutable direct)\n  (media (medium (type disk) (source "image:./cut.qcow2"))))\n' \
+	> "$root/cut.conf"
+(cd "$root" && timeout 120 "$hull" run -f cut.conf > "$root/cut.out" 2>&1) &
+tries=0
+until "$hull" ps 2>/dev/null | grep -Eq '^pccut .* running$' || [ "$tries" -ge 60 ]; do
+	tries=$((tries + 1))
+	sleep 1
+done
+out=$(timeout 30 "$hull" stop --power-cut pccut 2>&1)
+status 'hull stop --power-cut of a pc' "$?" 0 "$out"
+wait
+cases=$((cases + 1))
+"$hull" ps 2>/dev/null | grep -Eq '^pccut .* exited$' ||
+	fail "the pc was not ended by its power cut" "$("$hull" ps 2>&1)"
+
 printf 'pc: %s cases, %s failed\n' "$cases" "$failures"
 [ "$failures" = 0 ] && rm -rf "$dir"
 [ "$failures" = 0 ]

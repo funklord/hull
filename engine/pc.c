@@ -3482,6 +3482,19 @@ static hull_status pc_signal(hull_core *core, hull_machine *m, hull_stream *stre
 	return HULL_OK;
 }
 
+/* `hull stop --power-cut` (project.md section 3.15): the PC's emulator
+ * killed, its guest told nothing -- as pulling its plug. */
+static hull_status pc_power_cut(hull_core *core, hull_machine *m, hull_error *error)
+{
+	(void)core;
+	(void)error;
+	pthread_mutex_lock(&m->lock);
+	if (!m->done && m->pid > 0)
+		kill(m->pid, SIGKILL);
+	pthread_mutex_unlock(&m->lock);
+	return HULL_OK;
+}
+
 /* One line of QMP's answer read into `why`: 1 for a return, 0 for an error
  * whose words are in `why`, -1 for no answer within the time. Events and the
  * greeting pass by, an answer being the only line opening with these. */
@@ -4763,6 +4776,7 @@ static const hull_engine_ops ops = {
 	.stop        = pc_stop,
 	.destroy     = pc_destroy,
 	.signal      = pc_signal,
+	.power_cut   = pc_power_cut,
 	.exec         = pc_exec,
 	.stream_write = pc_stream_write,
 	.stream_eof   = pc_stream_eof,
@@ -4832,6 +4846,7 @@ static const hull_engine_ops box_ops = {
 	.stop        = pc_stop,
 	.destroy     = pc_destroy,
 	.signal      = pc_signal,
+	.power_cut   = pc_power_cut,
 	.exec         = pc_exec,
 	.stream_write = pc_stream_write,
 	.stream_eof   = pc_stream_eof,
@@ -4957,6 +4972,7 @@ static const hull_engine_ops vbox_pc_ops = {
 	.stop        = pc_stop,
 	.destroy     = pc_destroy,
 	.signal      = pc_signal,
+	.power_cut   = pc_power_cut,
 	.exec         = pc_exec,
 	.dial         = pc_dial,
 	.stream_write = pc_stream_write,
