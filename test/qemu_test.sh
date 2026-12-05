@@ -320,7 +320,7 @@ has 0 '^read=70000$'
 # so a qemu killed mid-run -- a power cut -- keeps what was written.
 truncate -s 0 "$root/nor.img"
 truncate -s 16M "$root/nor.img"
-conf norvm '(backend vm) (mutable overlay) (media (medium (type nor) (source "image:./nor.img")))' \
+conf norvm '(backend vm) (mutable overlay) (hostname "norvm") (media (medium (type nor) (source "image:./nor.img")))' \
 	'(command "/probe" "read" "/sys/class/mtd/mtd0/name" "read" "/sys/class/mtd/mtd0/size"' \
 	'"tell" "/dev/mtd0" "flash-kept-this" "ticks" "3000")'
 name=norvm
@@ -334,15 +334,18 @@ out=$(cat "$root/norvm.out")
 cases=$((cases + 1))
 printf '%s\n' "$out" | grep -q '^read=flash0$' && printf '%s\n' "$out" | grep -q '^read=16777216$' ||
 	fail "norvm: the guest's mtd0 is not flash0 of 16 MiB" "$out"
-flash_qemu=$(ps -eo pid=,args= | awk -v img="$root/nor.img" 'index($0, "mem-path=" img) && /qemu-system/ { print $1; exit }')
-if [ -n "$flash_qemu" ] && tr '\0' ' ' < "/proc/$flash_qemu/cmdline" | grep -qF "mem-path=$root/nor.img"; then
-	kill -9 "$flash_qemu"
-fi
+# The power cut, hull stop --power-cut: qemu killed, the guest told
+# nothing, the machine ended at once.
+out=$(timeout 30 "$hull" stop --power-cut norvm 2>&1)
+got=$?
+has 0 ''
 wait
 cases=$((cases + 1))
 head -c 64 "$root/nor.img" | grep -aq '^flash-kept-this$' ||
-	fail "norvm: a line told the flash is not in the image after qemu was killed" "$(od -c -N 32 "$root/nor.img")"
-timeout 30 "$hull" stop norvm > /dev/null 2>&1
+	fail "norvm: a line told the flash is not in the image after its power cut" "$(od -c -N 32 "$root/nor.img")"
+cases=$((cases + 1))
+timeout 10 "$hull" ps 2>/dev/null | grep -Eq '^norvm .* exited$' ||
+	fail "norvm: not ended by its power cut" "$(timeout 10 "$hull" ps 2>&1)"
 conf norbad '(backend vm) (media (medium (type nor) (source "image:./norvm.conf")))'
 boot norbad
 name=norbad

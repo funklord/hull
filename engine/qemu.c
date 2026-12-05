@@ -4672,6 +4672,19 @@ static void end_redirects(hull_machine *m)
 	}
 }
 
+static void kill_qemu(hull_machine *m);
+static int wait_done(hull_machine *m, int timeout_ms);
+
+/* `hull stop --power-cut`: qemu killed, the guest told nothing. */
+static hull_status qemu_power_cut(hull_core *core, hull_machine *m, hull_error *error)
+{
+	(void)core;
+	if (!m->started || wait_done(m, 0))
+		return fail(error, HULL_ERR_RUNTIME, "the machine is not running");
+	kill_qemu(m);
+	return HULL_OK;
+}
+
 static void kill_qemu(hull_machine *m)
 {
 	pthread_mutex_lock(&m->lock);
@@ -6773,6 +6786,7 @@ static const hull_engine_ops ops = {
 	.dial         = qemu_dial,
 	.pause        = qemu_pause,
 	.wake         = qemu_wake,
+	.power_cut    = qemu_power_cut,
 };
 
 static const hull_engine engine = {

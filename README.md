@@ -334,7 +334,9 @@ for testing network software against real layer 2.
 - `(media (medium (type nor) (source "image:./flash.img")))`: a NOR
   flash for testing embedded updates, the file the guest's `/dev/mtd0`.
   Its writes land in the file as the guest makes them, so killing the
-  machine is a power cut; JFFS2 survives it. UBI does not attach yet.
+  machine is a power cut -- `hull stop --power-cut ID` does it, where
+  `hull stop` would sync first; JFFS2 survives it. UBI does not attach
+  yet.
 - `(mutable overlay)` keeps every write in the guest's memory, so a
   machine can be broken freely and starts clean; `(upper PATH)` keeps
   them in a directory of yours instead, through the share.

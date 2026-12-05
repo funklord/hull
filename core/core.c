@@ -4044,6 +4044,29 @@ static void handle_pause(client *c, uint32_t ch, const hull_sexpr_doc *body, int
 	}
 }
 
+/* A machine's power cut by its engine, its guest told nothing: `hull
+ * stop --power-cut` (project.md section 3.15). Its end is reported as any
+ * machine's. */
+static void handle_power_cut(client *c, uint32_t ch, const hull_sexpr_doc *body)
+{
+	hull_error             error = { .struct_size = sizeof error };
+	slot                  *s = named(c, ch, body);
+	const hull_engine_ops *ops;
+
+	if (s == NULL)
+		return;
+	ops = s->engine->ops;
+	if (s->exited || s->handle == NULL)
+		send_error(c, ch, "the machine is not running");
+	else if (ops->struct_size < offsetof(hull_engine_ops, power_cut) + sizeof ops->power_cut ||
+	         ops->power_cut == NULL)
+		send_error(c, ch, "that engine has no power to cut: hull stop ends it");
+	else if (ops->power_cut(&s->core, s->handle, &error) != HULL_OK)
+		send_error(c, ch, error.detail != NULL ? error.detail : "refused");
+	else
+		send_simple(c, "(4:done", ch);
+}
+
 /* A sleeping machine's guest woken by its engine. */
 static void handle_wake(client *c, uint32_t ch, const hull_sexpr_doc *body)
 {
@@ -5486,6 +5509,8 @@ static void handle(client *c, const hull_sexpr_doc *body)
 		handle_pause(c, (uint32_t)ch, body, 0);
 	} else if (hull_msg_is(body, "wake")) {
 		handle_wake(c, (uint32_t)ch, body);
+	} else if (hull_msg_is(body, "cut")) {
+		handle_power_cut(c, (uint32_t)ch, body);
 	} else if (hull_msg_is(body, "segment")) {
 		handle_segment(c, (uint32_t)ch, body);
 	} else if (hull_msg_is(body, "tamper")) {

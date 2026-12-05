@@ -149,7 +149,7 @@ static void usage(FILE *out)
 	      "       hull android fetch | hull cuttlefish fetch [arm64]\n"
 	      "       hull export --bootable -f FILE [NAME] IMAGE|X.ova\n"
 	      "       hull build [-f FILE] [--check] REF\n"
-	      "       hull ps | hull stop [--timeout S | --save] ID | hull logs [-f] ID | hull attach ID\n"
+	      "       hull ps | hull stop [--timeout S | --save | --power-cut] ID | hull logs [-f] ID | hull attach ID\n"
 	      "       hull exec [-t] ID [--] CMD [ARG...]\n"
 	      "       hull kill [-s SIGNAL] ID | hull stats [--guest] [--over S] ID\n"
 	      "       hull pause ID | hull unpause ID | hull wake ID\n"
@@ -9319,9 +9319,10 @@ static int pause_of(const char *id, int paused)
 			fprintf(stderr, "hull: no core is running, so no machine is\n");
 		return status == 1 ? 1 : 2;
 	}
-	/* 2: `hull wake ID`, a (sleep true) machine's guest woken (4.11). */
-	send_request(&wire, paused == 2 ? "(4:wake" : paused ? "(5:pause" : "(7:unpause", 1u, id,
-	             NULL);
+	/* 2: `hull wake ID`, a (sleep true) machine's guest woken (4.11); 3:
+	 * `hull stop --power-cut ID`, its power cut (3.15). */
+	send_request(&wire, paused == 3 ? "(3:cut" : paused == 2 ? "(4:wake" : paused ? "(5:pause" : "(7:unpause",
+	             1u, id, NULL);
 	status = answered(&wire);
 	hull_wire_close(&wire);
 	return status;
@@ -10008,6 +10009,9 @@ int main(int argc, char **argv)
 		}
 		return exec_in(argv[at], argv + first, argc - first, tty, 0u);
 	}
+	if (strcmp(command, "stop") == 0 && argc == 4 && strcmp(argv[2], "--power-cut") == 0 &&
+	    argv[3][0] != '-')
+		return pause_of(argv[3], 3);
 	if ((strcmp(command, "stop") == 0 || strcmp(command, "attach") == 0 ||
 	     strcmp(command, "logs") == 0 || strcmp(command, "kill") == 0) && argc >= 3) {
 		const char *id          = NULL;

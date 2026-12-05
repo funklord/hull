@@ -263,6 +263,13 @@ typedef struct hull_engine_ops {
 	 * else why, a guest not asleep among them. NULL where an engine has no
 	 * guest that sleeps. Appended (rule 4). */
 	hull_status (*wake)(hull_core*, hull_machine*, hull_error*);
+
+	/* The machine's power cut: ended at once, its guest told nothing, so
+	 * nothing is flushed or unmounted -- what a flash had finished writing
+	 * survives and nothing more (project.md section 3.15). HULL_OK once it
+	 * is under way; the machine's end is reported as any other's. NULL
+	 * where an engine has no such cut. Appended (rule 4). */
+	hull_status (*power_cut)(hull_core*, hull_machine*, hull_error*);
 } hull_engine_ops;
 
 /* ---- Registration --------------------------------------------------------
