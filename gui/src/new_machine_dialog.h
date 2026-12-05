@@ -21,9 +21,10 @@ class new_machine_dialog : public QDialog {
 
 public:
 	/* `images`, the store's refs, offered as sources beside a directory;
-	 * `source`, where given, chosen. */
-	new_machine_dialog(const QStringList &images, const QString &source = QString(),
-	                   QWidget *parent = nullptr);
+	 * `source`, where given, chosen; `hull` the CLI whose planner a file is
+	 * checked by before it is kept. */
+	new_machine_dialog(const QString &hull, const QStringList &images,
+	                   const QString &source = QString(), QWidget *parent = nullptr);
 
 	/* The hull.conf written, once accepted. */
 	QString written() const { return file; }
@@ -31,6 +32,7 @@ public:
 	void accept() override;
 
 private:
+	QString    hull;
 	QLineEdit *name;
 	QLineEdit *folder;
 	QComboBox *source;

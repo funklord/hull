@@ -1483,7 +1483,7 @@ void main_window::ask_new(const QString &source)
 			if (!line.trimmed().isEmpty())
 				images << line.section(QLatin1Char(' '), 0, 0);
 
-	new_machine_dialog dialog(images, source, this);
+	new_machine_dialog dialog(hull, images, source, this);
 
 	if (dialog.exec() == QDialog::Accepted) {
 		say(QStringLiteral("wrote %1").arg(dialog.written()));

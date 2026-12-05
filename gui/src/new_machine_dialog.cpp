@@ -65,9 +65,9 @@ static QStringList phone_sources()
 	return found;
 }
 
-new_machine_dialog::new_machine_dialog(const QStringList &images, const QString &chosen,
-                                       QWidget *parent)
-    : QDialog(parent)
+new_machine_dialog::new_machine_dialog(const QString &hull_path, const QStringList &images,
+                                       const QString &chosen, QWidget *parent)
+    : QDialog(parent), hull(hull_path)
 {
 	setWindowTitle(QStringLiteral("New Machine"));
 
@@ -328,6 +328,35 @@ void new_machine_dialog::accept()
 		return;
 	}
 	out.close();
+	/* Kept only where the planner takes every field: a choice its engine
+	 * does not have -- a screen a container cannot show -- said here,
+	 * with the files this made gone, rather than at Start. A planner that
+	 * cannot be asked keeps the file. */
+	QProcess plan;
+
+	plan.setProcessChannelMode(QProcess::MergedChannels);
+	plan.setStandardInputFile(QProcess::nullDevice());
+	plan.setWorkingDirectory(dir);
+	plan.start(hull, { QStringLiteral("plan"), QStringLiteral("--explain"), QStringLiteral("-f"), path });
+	if (plan.waitForFinished(30000) && plan.exitStatus() == QProcess::NormalExit) {
+		QStringList refused;
+
+		for (const QString &line : QString::fromUtf8(plan.readAll()).split(QLatin1Char('\n'))) {
+			const int field = line.indexOf(QStringLiteral("): "));
+
+			if (field >= 0 && line.contains(QStringLiteral(": rejected: ")))
+				refused << line.mid(field + 3);
+		}
+		if (!refused.isEmpty()) {
+			problem->setText(QStringLiteral("Its engine does not take this: %1")
+			                     .arg(refused.join(QStringLiteral("; "))));
+			QFile::remove(path);
+			if (machine.disk_gigabytes > 0)
+				QFile::remove(disk_path);
+			QDir().rmdir(dir);
+			return;
+		}
+	}
 	file = path;
 	QDialog::accept();
 }

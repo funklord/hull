@@ -386,6 +386,14 @@ has "$(cat "$dir/home/hull/gui-ncf/hull.conf" 2>&1)" '^  \(display vnc\)\)$' "sh
 keys "$dir/newm" "b'\\x0e'" "b'gui-nphw'" "b'\\t\\t\\t'" $mobile_down "b'\\t\\t\\t\\t'" "b'\\x1b[B'" "b'\\r'"
 has "$(cat "$dir/home/hull/gui-nphw/hull.conf" 2>&1)" '^  \(display window\)\)$' \
 	"a phone's screen offered as its engine draws it"
+# A choice the engine does not have -- a screen in hull-gui for the
+# default backend's container, Tab seven times from the name, Down once
+# -- refused by the planner before the file is kept, and said there.
+keys "$dir/newm" "b'\\x0e'" "b'gui-nbad'" "b'\\t\\t\\t\\t\\t\\t\\t'" "b'\\x1b[B'" "b'\\r'"
+has "$out" 'engine does not take this' "New says what the engine refuses"
+cases=$((cases + 1))
+[ ! -e "$dir/home/hull/gui-nbad" ] ||
+	fail "New kept a machine its engine refuses" "$(ls -la "$dir/home/hull/gui-nbad" 2>&1)"
 # And each phone New wrote is one the planner takes, every field.
 for phone in gui-nphone gui-ncf gui-nphw; do
 	has "$(timeout 30 "$hull" plan -f "$dir/home/hull/$phone/hull.conf" 2>&1)" ': ok$' \
