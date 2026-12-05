@@ -15,6 +15,7 @@
 #include <QLineEdit>
 #include <QProcess>
 #include <QSpinBox>
+#include <QStandardItemModel>
 #include <QVBoxLayout>
 
 #include <memory>
@@ -186,8 +187,24 @@ new_machine_dialog::new_machine_dialog(const QStringList &images, const QString 
 				                               typed.startsWith(QStringLiteral("cuttlefish:"))
 				                           ? others.value(0) : typed);
 		}
-		if (phone && source->currentText().startsWith(QStringLiteral("cuttlefish:")))
+		/* The screens a phone's engine draws, the others not offered:
+		 * the emulator's own window, or a Cuttlefish's VNC; none for
+		 * either, headless. */
+		const bool cuttlefish = source->currentText().startsWith(QStringLiteral("cuttlefish:"));
+		auto      *items = qobject_cast<QStandardItemModel *>(screen->model());
+
+		for (int i = 0; items && i < screen->count(); i++) {
+			const QString kind = screen->itemData(i).toString();
+
+			items->item(i)->setEnabled(!phone || kind.isEmpty() ||
+			                           kind == (cuttlefish ? QStringLiteral("vnc")
+			                                               : QStringLiteral("window")));
+		}
+		if (phone && cuttlefish)
 			screen->setCurrentIndex(screen->findData(QStringLiteral("vnc")));
+		else if (phone && !screen->currentData().toString().isEmpty() &&
+		         screen->currentData().toString() != QStringLiteral("window"))
+			screen->setCurrentIndex(0);
 	};
 	connect(backend, &QComboBox::currentIndexChanged, this, phone_rows);
 	connect(source, &QComboBox::currentTextChanged, this, phone_rows);
@@ -199,17 +216,20 @@ new_machine_dialog::new_machine_dialog(const QStringList &images, const QString 
 	form->addRow(QString(), sound);
 	form->addRow(QString(), overlay);
 	form->addRow(QString(), ssh);
-	/* A phone has no qemu tuning and no overlay of its own: its rows go. */
+	/* A phone has no qemu tuning, no overlay and no SSH of its own: its
+	 * rows go. */
 	auto phone_hide = [this, form]() {
 		const bool phone = backend->currentData().toString() == QStringLiteral("mobile");
 
 		form->setRowVisible(gpu, !phone);
 		form->setRowVisible(sound, !phone);
 		form->setRowVisible(overlay, !phone);
+		form->setRowVisible(ssh, !phone);
 		if (phone) {
 			gpu->setCurrentIndex(0);
 			sound->setChecked(false);
 			overlay->setChecked(false);
+			ssh->setChecked(false);
 		}
 	};
 	connect(backend, &QComboBox::currentIndexChanged, this, phone_hide);

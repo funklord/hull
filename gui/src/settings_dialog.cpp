@@ -78,6 +78,22 @@ settings_dialog::settings_dialog(const QString &file_path, bool pc, QWidget *par
 	    source.startsWith(QStringLiteral("\"android:")) ||
 	    source.startsWith(QStringLiteral("\"cuttlefish:"))) {
 		const QStringList mobile = { QStringLiteral("tuning"), QStringLiteral("mobile") };
+		/* Its screens are its engine's alone, the emulator's own window or a
+		 * Cuttlefish's VNC: the others, which its planner refuses, not
+		 * offered unless the file says one. */
+		const QString drawn = source.startsWith(QStringLiteral("\"cuttlefish:")) ? QStringLiteral("vnc")
+		                                                                          : QStringLiteral("window");
+
+		for (field &f : fields) {
+			if (f.path != QStringList{ QStringLiteral("display") })
+				continue;
+			for (int i = f.box->count() - 1; i > 0; i--) {
+				const QString kind = f.box->itemText(i);
+
+				if (kind != drawn && kind != f.was)
+					f.box->removeItem(i);
+			}
+		}
 
 		page(QStringLiteral("Display"));
 		add(QStringLiteral("Screen &width:"), mobile + QStringList{ QStringLiteral("width") },

@@ -291,6 +291,10 @@ keys "$dir" "b'\\x1bOR'" "b'\\t'" "b'\\t'" "b'\\x1b[B'" "b'\\x1b[B'" "b'\\x1b[B'
 has "$(cat "$dir/settings.conf")" '\(tuning \(mobile \(accel tcg\)\)\)' "Settings wrote a phone's acceleration"
 keys "$dir" "b'\\x1bOR'" "b'\\x1b[Z'" "b'\\x1b[C'" "b'\\t'" "b'\\t'" "b'\\x1b[B'" "b'\\r'" -- "$dir/settings.conf"
 has "$(cat "$dir/settings.conf")" '\(width 720\)' "and its screen's width"
+# Its Screen, the Display page's first field, offers only the one a
+# Cuttlefish draws: Down three times stays on vnc.
+keys "$dir" "b'\\x1bOR'" "b'\\x1b[Z'" "b'\\x1b[C'" "b'\\t'" "b'\\x1b[B'" "b'\\x1b[B'" "b'\\x1b[B'" "b'\\r'" -- "$dir/settings.conf"
+has "$(cat "$dir/settings.conf")" '\(display vnc\)' "a phone's Settings offer the screen its engine draws"
 XDG_CONFIG_HOME=$config_saved
 rm -rf "${dir:?}/settings" "${dir:?}/settings.conf" "${dir:?}/a.img" "${dir:?}/b.iso"
 
@@ -366,7 +370,7 @@ done
 # shellcheck disable=SC2086 # the keys are words of their own
 keys "$dir/newm" "b'\\x0e'" "b'gui-nphone'" "b'\\t\\t\\t'" $mobile_down "b'\\r'"
 has "$(cat "$dir/home/hull/gui-nphone/hull.conf" 2>&1)" \
-	'^  \(source "android:36/google_apis/x86_64"\)$' "New wrote a phone of the SDK's image"
+	'^  \(source "android:36/google_apis/x86_64"\)\)$' "New wrote a phone of the SDK's image"
 has "$(cat "$dir/home/hull/gui-nphone/hull.conf" 2>&1)" '^  \(backend mobile\)$' "on the mobile backend"
 # The second source, the Cuttlefish: its screen moved to VNC, the one it
 # draws.
@@ -375,6 +379,18 @@ keys "$dir/newm" "b'\\x0e'" "b'gui-ncf'" "b'\\t\\t\\t'" $mobile_down "b'\\x1b[Z'
 has "$(cat "$dir/home/hull/gui-ncf/hull.conf" 2>&1)" \
 	"^  \\(source \"cuttlefish:$dir/cache/hull/cuttlefish-1/cf\"\\)\$" "New wrote a Cuttlefish phone"
 has "$(cat "$dir/home/hull/gui-ncf/hull.conf" 2>&1)" '^  \(display vnc\)\)$' "shown by VNC"
+# The emulator's screen: Down from none past the screens it does not
+# draw, offered but not chosen, to its own window -- Tab four times from
+# the backend, past Command, Memory and CPUs.
+# shellcheck disable=SC2086
+keys "$dir/newm" "b'\\x0e'" "b'gui-nphw'" "b'\\t\\t\\t'" $mobile_down "b'\\t\\t\\t\\t'" "b'\\x1b[B'" "b'\\r'"
+has "$(cat "$dir/home/hull/gui-nphw/hull.conf" 2>&1)" '^  \(display window\)\)$' \
+	"a phone's screen offered as its engine draws it"
+# And each phone New wrote is one the planner takes, every field.
+for phone in gui-nphone gui-ncf gui-nphw; do
+	has "$(timeout 30 "$hull" plan -f "$dir/home/hull/$phone/hull.conf" 2>&1)" ': ok$' \
+		"New's $phone plans"
+done
 unset ANDROID_SDK_ROOT XDG_CACHE_HOME
 
 # Images: one of two refs removed through Store > Images: the menu opened,
