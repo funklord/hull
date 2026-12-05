@@ -6509,7 +6509,65 @@ static int type_in(const char *id, const char *text)
 	return exec_in(id, words, 2, 0, 0u);
 }
 
-/* `hull screenshot ID FILE`: the machine's screen, a PNG qemu writes. */
+/* A phone's screen into `file` by `hull exec ID -- screencap -p`, its
+ * stdout the file and its stdin nothing for the time; a file that is not
+ * a PNG at the end is removed and said. */
+static int phone_screenshot(const char *id, const char *file)
+{
+	static const unsigned char png[8] = { 0x89, 'P', 'N', 'G', '\r', '\n', 0x1a, '\n' };
+	char          *words[2] = { "screencap", "-p" };
+	unsigned char  head[8];
+	int            out, in, saved_out, saved_in, status;
+	FILE          *made;
+
+	if ((out = open(file, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0644)) < 0) {
+		fprintf(stderr, "hull: screenshot: %s: %s\n", file, strerror(errno));
+		return 125;
+	}
+	if ((in = open("/dev/null", O_RDONLY | O_CLOEXEC)) < 0) {
+		fprintf(stderr, "hull: screenshot: /dev/null: %s\n", strerror(errno));
+		close(out);
+		return 125;
+	}
+	fflush(stdout);
+	saved_out = dup(STDOUT_FILENO);
+	saved_in = dup(STDIN_FILENO);
+	if (saved_out < 0 || saved_in < 0 || dup2(out, STDOUT_FILENO) < 0 || dup2(in, STDIN_FILENO) < 0) {
+		fprintf(stderr, "hull: screenshot: %s\n", strerror(errno));
+		status = 125;
+	} else {
+		status = exec_in(id, words, 2, 0, 0u);
+		fflush(stdout);
+	}
+	if (saved_out >= 0) {
+		dup2(saved_out, STDOUT_FILENO);
+		close(saved_out);
+	}
+	if (saved_in >= 0) {
+		dup2(saved_in, STDIN_FILENO);
+		close(saved_in);
+	}
+	close(out);
+	close(in);
+	if (status == 0) {
+		int is_png = (made = fopen(file, "rbe")) != NULL &&
+		             fread(head, 1u, sizeof head, made) == sizeof head &&
+		             memcmp(head, png, sizeof png) == 0;
+
+		if (made != NULL)
+			fclose(made);
+		if (!is_png) {
+			fprintf(stderr, "hull: screenshot: %s's screencap gave no PNG\n", id);
+			status = 125;
+		}
+	}
+	if (status != 0)
+		unlink(file);
+	return status;
+}
+
+/* `hull screenshot ID FILE`: the machine's screen, a PNG qemu writes, or
+ * a phone's own screencap. */
 static int screenshot_of(const char *id, const char *file)
 {
 	char  directory[PATH_MAX];
@@ -6518,7 +6576,13 @@ static int screenshot_of(const char *id, const char *file)
 	char *words[2] = { "screen", path };
 	const char *slash;
 	int   status;
+	char  arch[32];
 
+	/* A phone's: its own screencap's PNG, written to stdout by `hull exec`,
+	 * whose output is byte for byte (section 5.4), into the file. */
+	if (list_machines(id, arch, sizeof arch) == 0 &&
+	    (strcmp(listed_engine, "android-emulator") == 0 || strcmp(listed_engine, "cuttlefish") == 0))
+		return phone_screenshot(id, file);
 	if ((status = pc_machine("screenshot", id)) != 0)
 		return status;
 	snprintf(copy, sizeof copy, "%s", file);

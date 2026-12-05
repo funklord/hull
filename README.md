@@ -621,7 +621,8 @@ exit status the run's end.
   send NUMBER TEXT`, `emu finger touch 1`.
 - An app goes in through hull alone, no adb needed: `hull exec ID --
   pm install -r -g -S $(stat -c %s app.apk) < app.apk`, which is what
-  hull-gui's Machine > Install App does.
+  hull-gui's Machine > Install App does. `hull screenshot ID FILE`
+  saves its screen as a PNG.
 
 **Cons**
 - Volumes are copies, not shares: pushed in once the phone has

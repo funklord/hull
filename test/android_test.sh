@@ -190,6 +190,10 @@ says "an APK comes out of the phone byte for byte" \
 says "and goes back in by pm install from stdin" \
 	"$(timeout 120 "$hull" exec "$id" -- pm install -r -g -S "$(stat -c %s "$root/app.apk")" < "$root/app.apk" 2>&1)" \
 	'Success'
+# Its screen as a PNG by hull screenshot, the phone's own screencap.
+timeout 60 "$hull" screenshot "$id" "$root/shot.png" > /dev/null 2>&1
+status "hull screenshot takes a phone's screen" "$?" 0 ""
+says "a PNG of the phone's screen" "$(file "$root/shot.png" 2>&1)" 'PNG image data, 1080 x 2400'
 # With a terminal, `hull exec -t` and `hull ssh`'s shell: the phone's
 # own, adb's -t, of the size of the terminal hull was run in (Goal 7).
 if command -v script > /dev/null; then

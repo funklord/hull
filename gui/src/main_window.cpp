@@ -314,8 +314,8 @@ void main_window::build_actions()
 	connect(keys_action, &QAction::triggered, this, &main_window::insert_ctrl_alt_del);
 	screenshot_action = new QAction(QStringLiteral("Take Screenshot..."), this);
 	screenshot_action->setShortcut(QKeySequence(QStringLiteral("F12")));
-	screenshot_action->setToolTip(QStringLiteral("A running pc machine's screen, a PNG: hull "
-	                                             "screenshot ID FILE"));
+	screenshot_action->setToolTip(QStringLiteral("A running pc machine's or phone's screen, a PNG: "
+	                                             "hull screenshot ID FILE"));
 	connect(screenshot_action, &QAction::triggered, this, &main_window::take_screenshot);
 	install_action = new QAction(QStringLiteral("Install App..."), this);
 	install_action->setShortcut(QKeySequence(QStringLiteral("Ctrl+Shift+I")));
@@ -908,7 +908,9 @@ void main_window::update_actions()
 	                          rows[i].held.engine == QStringLiteral("qemu-pc"));
 	screen_action->setEnabled(state == QStringLiteral("running") && !rows[i].held.address.isEmpty());
 	keys_action->setEnabled(medium_action->isEnabled());
-	screenshot_action->setEnabled(medium_action->isEnabled());
+	screenshot_action->setEnabled(medium_action->isEnabled() ||
+	                              (state == QStringLiteral("running") &&
+	                               rows[i].held.machine_class == QStringLiteral("mobile")));
 	install_action->setEnabled(state == QStringLiteral("running") &&
 	                           rows[i].held.machine_class == QStringLiteral("mobile"));
 }

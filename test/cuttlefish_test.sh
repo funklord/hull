@@ -148,6 +148,11 @@ timeout 30 "$hull" exec "$id" -- sh -c 'exit 3' > /dev/null 2>&1
 status "hull exec ends with the phone's command's status" "$?" 3 ""
 out=$(printf 'piped in\n' | timeout 30 "$hull" exec "$id" -- cat 2>&1)
 says "hull exec gives the command its stdin" "$out" 'piped in'
+# Its screen as a PNG by hull screenshot, the phone's own screencap, at
+# launch_cvd's 720x1280 where none is given.
+timeout 60 "$hull" screenshot "$id" "$root/shot.png" > /dev/null 2>&1
+status "hull screenshot takes a phone's screen" "$?" 0 ""
+says "a PNG of the phone's screen" "$(file "$root/shot.png" 2>&1)" 'PNG image data, 720 x 1280'
 # (display vnc): the phone's screen at the machine's address, port 5900,
 # a picture of Android's (its wallpaper alone has hundreds of colours, a
 # blank screen one), and a key typed by VNC the phone's own keyboard's.
