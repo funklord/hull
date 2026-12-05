@@ -193,7 +193,7 @@ says "and goes back in by pm install from stdin" \
 # hull commit of a phone refused for what it is, not as an exec of
 # nothing.
 says "hull commit of a phone says why it cannot" \
-	"$(timeout 30 "$hull" commit "$id" test/phone 2>&1)" "a phone's system is its images"
+	"$(timeout 30 "$hull" commit "$id" test/phone 2>&1)" "whose system, its images, is no tree of hull's to commit"
 # Its screen as a PNG by hull screenshot, the phone's own screencap.
 timeout 60 "$hull" screenshot "$id" "$root/shot.png" > /dev/null 2>&1
 status "hull screenshot takes a phone's screen" "$?" 0 ""

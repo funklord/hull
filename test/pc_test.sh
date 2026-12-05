@@ -1333,6 +1333,9 @@ INIT
 		fail "the screenshot is not a PNG" "$(ls -l "$root/screen.png" 2>&1)"
 	out=$("$hull" key "$id" no-such-key 2>&1)
 	status 'a key qemu has no name for is refused' "$?" 125 "$out"
+	out=$("$hull" commit "$id" test/pc 2>&1)
+	status 'hull commit of a pc is refused' "$?" 125 "$out"
+	says 'saying its disk is no tree' "$out" "its disk, is no tree of hull's to commit"
 	out=$("$hull" type "$id" 'Hi, World!~' 2>&1)
 	status 'hull type' "$?" 0 "$out"
 	out=$("$hull" key "$id" ret 2>&1)

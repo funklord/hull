@@ -5103,6 +5103,24 @@ static int commit(const char *dir, const char *ref, const char *arch, int tar)
 			arch = own;
 		if (arch == NULL)
 			arch = host_arch();
+		/* A machine with no tree of hull's in it -- a PC's or a board's is
+		 * its disk or its flash, a phone's its images -- refused for what
+		 * it is, not as the exec of nothing its engine would answer. */
+		if (listed && (strcmp(listed_engine, "qemu-pc") == 0 || strcmp(listed_engine, "virtualbox-pc") == 0 ||
+		               strcmp(listed_engine, "86box") == 0 || strcmp(listed_engine, "board") == 0 ||
+		               strcmp(listed_engine, "android-emulator") == 0 ||
+		               strcmp(listed_engine, "cuttlefish") == 0)) {
+			fprintf(stderr, "hull: commit: %s is on %s, whose %s is no tree of hull's to commit%s\n", dir,
+			        listed_engine,
+			        strcmp(listed_engine, "board") == 0 ? "system, its flash," :
+			        strncmp(listed_engine, "android", 7) == 0 || strcmp(listed_engine, "cuttlefish") == 0
+			            ? "system, its images," : "system, its disk,",
+			        strcmp(listed_engine, "board") == 0 ? "" :
+			        strncmp(listed_engine, "android", 7) == 0 || strcmp(listed_engine, "cuttlefish") == 0
+			            ? ": keep the phone with (mutable direct), and give it an app with pm install"
+			            : ": Clone copies the machine, its disk with it, or hull snapshot keeps a state of it");
+			return 125;
+		}
 		if ((child = tree_of(dir, &fd)) < 0)
 			return 1;
 		status = commit_from(dir, ref, arch, fd, 1, strcmp(listed_engine, "docker") == 0);
