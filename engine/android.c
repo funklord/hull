@@ -1796,8 +1796,33 @@ static void *run_machine(void *arg)
 			"locksettings set-disabled true; "
 			"input keyevent KEYCODE_WAKEUP; wm dismiss-keyguard", NULL };
 
+		const char *const shown_args[] = { "shell",
+			"dumpsys window policy | grep -A2 KeyguardServiceDelegate | grep -c showing=true", NULL };
+		const char *const dismiss_args[] = { "shell",
+			"input keyevent KEYCODE_WAKEUP; wm dismiss-keyguard", NULL };
+		const struct timespec apart = { 3, 0 };
+		char said[64];
+		int  tries = 0;
+
 		if (adb(m, NULL, 0u, awake_args) != 0)
 			host->log(m->core, 2, "the phone could not be kept awake and unlocked: its screen may lock");
+		/* Held until the window manager no longer shows the keyguard: just
+		 * after boot SystemUI can put it up after the dismissal, and it
+		 * then stays (check-cuttlefish, 1 run of 4, 2026-12-05). Bounded:
+		 * a minute, 3 s apart, said if it outlasts that. */
+		for (;;) {
+			pthread_mutex_lock(&m->lock);
+			int stopping = m->stopping;
+			pthread_mutex_unlock(&m->lock);
+
+			if (stopping || tries++ >= 20 || adb(m, said, sizeof said, shown_args) < 0 ||
+			    said[0] == '\0' || said[0] == '0')
+				break;
+			nanosleep(&apart, NULL);
+			adb(m, NULL, 0u, dismiss_args);
+		}
+		if (tries > 20)
+			host->log(m->core, 2, "the phone's keyguard is still shown a minute after it was dismissed");
 	}
 	if (booted && push_volumes(m) != 0)
 		booted = 0;
