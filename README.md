@@ -881,6 +881,12 @@ for a whole shell, and `ps`, `exec`, `logs` and `stop` go with it.
   order, ports and shared folders, Snapshots of it stopped or running,
   Clone, and Remove with its files to the trash, as VirtualBox's manager
   does.
+- phones too: New offers the Android system images and Cuttlefish
+  sets this host has, Settings their screen's size and density, and
+  for a running one Install App puts an `.apk` on it and Take
+  Screenshot saves its screen;
+- a machine New or Settings would write with a field its engine does
+  not take is refused there, by `hull plan`, rather than at Start.
 
 It is a frontend of the same core as the CLI, and starts machines with
 `hull run`. The same window draws on a terminal with
