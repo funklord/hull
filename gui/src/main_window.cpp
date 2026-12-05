@@ -903,7 +903,13 @@ void main_window::update_actions()
 	pause_action->setEnabled(held && state != QStringLiteral("paused"));
 	resume_action->setEnabled(held && state == QStringLiteral("paused"));
 	terminal_action->setEnabled(state == QStringLiteral("running"));
-	commit_action->setEnabled(state == QStringLiteral("running"));
+	/* Not where the engine keeps no tree of hull's -- a PC's disk, a
+	 * board's flash, a phone's images -- which `hull commit` refuses. */
+	static const QStringList treeless = { QStringLiteral("qemu-pc"), QStringLiteral("virtualbox-pc"),
+		                              QStringLiteral("86box"), QStringLiteral("board"),
+		                              QStringLiteral("android-emulator"), QStringLiteral("cuttlefish") };
+	commit_action->setEnabled(state == QStringLiteral("running") &&
+	                          !treeless.contains(rows[i].held.engine));
 	medium_action->setEnabled(state == QStringLiteral("running") &&
 	                          rows[i].held.engine == QStringLiteral("qemu-pc"));
 	screen_action->setEnabled(state == QStringLiteral("running") && !rows[i].held.address.isEmpty());
