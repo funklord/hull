@@ -190,6 +190,10 @@ says "an APK comes out of the phone byte for byte" \
 says "and goes back in by pm install from stdin" \
 	"$(timeout 120 "$hull" exec "$id" -- pm install -r -g -S "$(stat -c %s "$root/app.apk")" < "$root/app.apk" 2>&1)" \
 	'Success'
+# hull commit of a phone refused for what it is, not as an exec of
+# nothing.
+says "hull commit of a phone says why it cannot" \
+	"$(timeout 30 "$hull" commit "$id" test/phone 2>&1)" "a phone's system is its images"
 # Its screen as a PNG by hull screenshot, the phone's own screencap.
 timeout 60 "$hull" screenshot "$id" "$root/shot.png" > /dev/null 2>&1
 status "hull screenshot takes a phone's screen" "$?" 0 ""

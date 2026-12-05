@@ -2874,6 +2874,14 @@ static hull_status android_exec(hull_core *core, hull_machine *m, hull_buf spec,
 	int             master = -1;
 	int             slave = -1;
 
+	/* `hull commit`'s (tree true): a phone's system is its images', not
+	 * a tree of hull's to read, so it is refused for what it is rather
+	 * than as an exec of nothing. */
+	if (hull_sexpr_open(&doc, spec.data, spec.len, HULL_SEXPR_CANONICAL, NULL) == HULL_SEXPR_OK &&
+	    hull_sexpr_first(&doc, &message) && hull_access_true(&doc, &message, "tree"))
+		return fail(error, HULL_ERR_UNSUPPORTED,
+		            "a phone's system is its images, not a tree hull commits: keep one with "
+		            "(mutable direct), and put an app on it with pm install");
 	if (hull_sexpr_open(&doc, spec.data, spec.len, HULL_SEXPR_CANONICAL, NULL) == HULL_SEXPR_OK &&
 	    hull_sexpr_first(&doc, &message) && hull_access_find(&doc, &message, "argv", &argv_form)) {
 		hull_access_terminal(&doc, &message, &cols, &rows);
