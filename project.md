@@ -1371,6 +1371,8 @@ At the holder's asking (2026-11-09), modelled on VirtualBox's manager. One Qt Wi
 | Images | the store's refs: Pull, Push (`hull push REF IMAGE`), Remove, New Machine on one |
 | Settings (F3) | pages System, Display, Storage, Audio, Network, Shared Folders; each field offers *Default*; greyed while running |
 
+New (Ctrl+N) makes a phone too, since 2026-12-05: backend `mobile` replaces the source list with the phones this host has -- `android:API/TAG/ABI` per x86 system image in the SDKs the emulator engine searches, and `cuttlefish:DIR` per set `hull cuttlefish fetch` keeps -- hides 3D, sound and overlay, which a phone does not take, and moves a Cuttlefish's screen to VNC, the one it draws.
+
 Actions and keys: New Ctrl+N, Add Ctrl+O, Import Ctrl+I (`hull import --machine FILE DIR`), Export Appliance Ctrl+X (`hull export --bootable -f FILE [NAME] X.ova`, `~/NAME.ova` offered), Settings F3, Edit hull.conf F4, Snapshots F2, Clone, Remove, Start Ctrl+S, Stop Ctrl+T, Save State F11 (`hull stop --save ID`), Power Off (KILL), Pause Ctrl+P, Resume Ctrl+R, Terminal F7, Screen F8, Commit to Image F6 (`hull commit ID REF`), Change Medium F9 (`hull media change ID DRIVE [IMAGE]`), Insert Ctrl-Alt-Del Ctrl+Alt+End, Take Screenshot F12, Refresh F5, Quit Ctrl+Q. Help holds About.
 
 **Decisions:**

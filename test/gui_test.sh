@@ -338,6 +338,32 @@ if command -v qemu-img > /dev/null; then
 	has "$(qemu-img info "$dir/home/hull/gui-nvb/disk.vdi" 2>&1)" '^file format: vdi' \
 		"and made its disk a VDI"
 fi
+# New for a phone: the backend moved to mobile, the tenth below the
+# default, and the sources become the phones this host has -- an SDK's
+# system image, then a fetched Cuttlefish, both fixtures here.
+mkdir -p "$dir/sdk/system-images/android-36/google_apis/x86_64" "$dir/cache/hull/cuttlefish-1/cf/bin"
+printf '#!/bin/sh\n' > "$dir/cache/hull/cuttlefish-1/cf/bin/launch_cvd"
+chmod 755 "$dir/cache/hull/cuttlefish-1/cf/bin/launch_cvd"
+ANDROID_SDK_ROOT=$dir/sdk
+XDG_CACHE_HOME=$dir/cache
+export ANDROID_SDK_ROOT XDG_CACHE_HOME
+mobile_down="b'\\x1b[B'"
+for i in 2 3 4 5 6 7 8 9 10; do
+	mobile_down="$mobile_down b'\\x1b[B'"
+done
+# shellcheck disable=SC2086 # the keys are words of their own
+keys "$dir/newm" "b'\\x0e'" "b'gui-nphone'" "b'\\t\\t\\t'" $mobile_down "b'\\r'"
+has "$(cat "$dir/home/hull/gui-nphone/hull.conf" 2>&1)" \
+	'^  \(source "android:36/google_apis/x86_64"\)$' "New wrote a phone of the SDK's image"
+has "$(cat "$dir/home/hull/gui-nphone/hull.conf" 2>&1)" '^  \(backend mobile\)$' "on the mobile backend"
+# The second source, the Cuttlefish: its screen moved to VNC, the one it
+# draws.
+# shellcheck disable=SC2086
+keys "$dir/newm" "b'\\x0e'" "b'gui-ncf'" "b'\\t\\t\\t'" $mobile_down "b'\\x1b[Z'" "b'\\x1b[B'" "b'\\r'"
+has "$(cat "$dir/home/hull/gui-ncf/hull.conf" 2>&1)" \
+	"^  \\(source \"cuttlefish:$dir/cache/hull/cuttlefish-1/cf\"\\)\$" "New wrote a Cuttlefish phone"
+has "$(cat "$dir/home/hull/gui-ncf/hull.conf" 2>&1)" '^  \(display vnc\)\)$' "shown by VNC"
+unset ANDROID_SDK_ROOT XDG_CACHE_HOME
 
 # Images: one of two refs removed through Store > Images: the menu opened,
 # Down onto its item, Enter; Alt+R, which clicks Remove, and Enter for Yes.

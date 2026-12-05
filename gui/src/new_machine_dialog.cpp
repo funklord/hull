@@ -17,7 +17,52 @@
 #include <QSpinBox>
 #include <QVBoxLayout>
 
+#include <memory>
+
 #include "machine_list.h"
+
+/* The phones this host can run, as sources: android:API/TAG/ABI for each
+ * x86_64 or x86 system image in the SDKs the android-emulator engine
+ * searches -- $ANDROID_SDK_ROOT, $ANDROID_HOME, ~/Android/Sdk and the one
+ * `hull android fetch` keeps -- and cuttlefish:DIR for each Cuttlefish
+ * `hull cuttlefish fetch` keeps (project.md section 5.4). */
+static QStringList phone_sources()
+{
+	const QString home  = QDir::homePath();
+	const QString cache = qEnvironmentVariableIsEmpty("XDG_CACHE_HOME")
+	                          ? home + QStringLiteral("/.cache")
+	                          : qEnvironmentVariable("XDG_CACHE_HOME");
+	QStringList   roots = { qEnvironmentVariable("ANDROID_SDK_ROOT"), qEnvironmentVariable("ANDROID_HOME"),
+		                home + QStringLiteral("/Android/Sdk"), cache + QStringLiteral("/hull/android-sdk") };
+	QStringList   found;
+
+	for (const QString &root : roots) {
+		if (root.isEmpty())
+			continue;
+		const QDir images(root + QStringLiteral("/system-images"));
+
+		for (const QString &api : images.entryList({ QStringLiteral("android-*") }, QDir::Dirs, QDir::Name)) {
+			const QDir tags(images.filePath(api));
+
+			for (const QString &tag : tags.entryList(QDir::Dirs | QDir::NoDotAndDotDot)) {
+				for (const QString &abi : { QStringLiteral("x86_64"), QStringLiteral("x86") }) {
+					if (QFileInfo(tags.filePath(tag + QLatin1Char('/') + abi)).isDir())
+						found.append(QStringLiteral("android:%1/%2/%3").arg(api.mid(8), tag, abi));
+				}
+			}
+		}
+	}
+	const QDir hull(cache + QStringLiteral("/hull"));
+
+	for (const QString &set : hull.entryList({ QStringLiteral("cuttlefish-*") }, QDir::Dirs, QDir::Name)) {
+		const QString cf = hull.filePath(set + QStringLiteral("/cf"));
+
+		if (QFileInfo(cf + QStringLiteral("/bin/launch_cvd")).isExecutable())
+			found.append(QStringLiteral("cuttlefish:") + cf);
+	}
+	found.removeDuplicates();
+	return found;
+}
 
 new_machine_dialog::new_machine_dialog(const QStringList &images, const QString &chosen,
                                        QWidget *parent)
@@ -48,7 +93,7 @@ new_machine_dialog::new_machine_dialog(const QStringList &images, const QString 
 	backend = new QComboBox;
 	backend->addItem(QStringLiteral("default (ns)"), QString());
 	for (const char *word : { "ns", "vm", "emu", "pc", "dos", "chroot", "docker", "qemu",
-	                          "virtualbox" })
+	                          "virtualbox", "mobile" })
 		backend->addItem(QString::fromLatin1(word), QString::fromLatin1(word));
 	command = new QLineEdit;
 	command->setPlaceholderText(QStringLiteral("/bin/sh -c \"...\"  (no shell: words, quoted)"));
@@ -107,6 +152,45 @@ new_machine_dialog::new_machine_dialog(const QStringList &images, const QString 
 	};
 	connect(backend, &QComboBox::currentIndexChanged, this, pc_rows);
 	pc_rows();
+	/* A phone's sources in place of the others while mobile is chosen,
+	 * the others back after; its screen VNC for a Cuttlefish, which draws
+	 * no other. */
+	const QStringList others = [this]() {
+		QStringList items;
+
+		for (int i = 0; i < source->count(); i++)
+			items.append(source->itemText(i));
+		return items;
+	}();
+	/* Whether the sources shown are a phone's, this dialog's own. */
+	auto was_phone = std::make_shared<bool>(false);
+	auto phone_rows = [this, others, was_phone]() {
+		const bool phone = backend->currentData().toString() == QStringLiteral("mobile");
+
+		if (phone != *was_phone) {
+			const QString typed = source->currentText();
+
+			/* First: clearing the list calls this again. */
+			*was_phone = phone;
+			source->clear();
+			source->addItems(phone ? phone_sources() : others);
+			/* None here: say where one comes from, rather than an
+			 * empty list. */
+			problem->setText(phone && source->count() == 0
+			                     ? QStringLiteral("No phone on this host yet: `hull android fetch` or "
+			                                      "`hull cuttlefish fetch` gets one, or type an "
+			                                      "android: or cuttlefish: source")
+			                     : QString());
+			if (!phone)
+				source->setCurrentText(typed.startsWith(QStringLiteral("android:")) ||
+				                               typed.startsWith(QStringLiteral("cuttlefish:"))
+				                           ? others.value(0) : typed);
+		}
+		if (phone && source->currentText().startsWith(QStringLiteral("cuttlefish:")))
+			screen->setCurrentIndex(screen->findData(QStringLiteral("vnc")));
+	};
+	connect(backend, &QComboBox::currentIndexChanged, this, phone_rows);
+	connect(source, &QComboBox::currentTextChanged, this, phone_rows);
 	form->addRow(QStringLiteral("&Command:"), command);
 	form->addRow(QStringLiteral("&Memory:"), memory);
 	form->addRow(QStringLiteral("C&PUs:"), cpus);
@@ -115,6 +199,21 @@ new_machine_dialog::new_machine_dialog(const QStringList &images, const QString 
 	form->addRow(QString(), sound);
 	form->addRow(QString(), overlay);
 	form->addRow(QString(), ssh);
+	/* A phone has no qemu tuning and no overlay of its own: its rows go. */
+	auto phone_hide = [this, form]() {
+		const bool phone = backend->currentData().toString() == QStringLiteral("mobile");
+
+		form->setRowVisible(gpu, !phone);
+		form->setRowVisible(sound, !phone);
+		form->setRowVisible(overlay, !phone);
+		if (phone) {
+			gpu->setCurrentIndex(0);
+			sound->setChecked(false);
+			overlay->setChecked(false);
+		}
+	};
+	connect(backend, &QComboBox::currentIndexChanged, this, phone_hide);
+	phone_hide();
 
 	QDialogButtonBox *buttons =
 	    new QDialogButtonBox(QDialogButtonBox::Ok | QDialogButtonBox::Cancel);
