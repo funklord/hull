@@ -69,6 +69,30 @@ settings_dialog::settings_dialog(const QString &file_path, bool pc, QWidget *par
 	page(QStringLiteral("Display"));
 	add(QStringLiteral("&Screen:"), { QStringLiteral("display") },
 	    { QStringLiteral("window"), QStringLiteral("vnc"), QStringLiteral("local") }, false, false);
+	/* A phone's own, (tuning (mobile ...)): its screen's shape, which an
+	 * app is tested against, its GPU and how it runs. Told by its backend
+	 * or by its source's kind, a phone's alone. */
+	const QString source = spec_value(text, { QStringLiteral("source") });
+
+	if (spec_value(text, { QStringLiteral("backend") }) == QStringLiteral("mobile") ||
+	    source.startsWith(QStringLiteral("\"android:")) ||
+	    source.startsWith(QStringLiteral("\"cuttlefish:"))) {
+		const QStringList mobile = { QStringLiteral("tuning"), QStringLiteral("mobile") };
+
+		page(QStringLiteral("Display"));
+		add(QStringLiteral("Screen &width:"), mobile + QStringList{ QStringLiteral("width") },
+		    { QStringLiteral("720"), QStringLiteral("1080"), QStringLiteral("1440") }, true, false);
+		add(QStringLiteral("Screen &height:"), mobile + QStringList{ QStringLiteral("height") },
+		    { QStringLiteral("1280"), QStringLiteral("2400"), QStringLiteral("3120") }, true, false);
+		add(QStringLiteral("&Density (dpi):"), mobile + QStringList{ QStringLiteral("density") },
+		    { QStringLiteral("320"), QStringLiteral("420"), QStringLiteral("560") }, true, false);
+		add(QStringLiteral("&GPU:"), mobile + QStringList{ QStringLiteral("gpu") },
+		    { QStringLiteral("auto"), QStringLiteral("host"), QStringLiteral("software") }, false,
+		    false);
+		page(QStringLiteral("System"));
+		add(QStringLiteral("&Acceleration:"), mobile + QStringList{ QStringLiteral("accel") },
+		    { QStringLiteral("auto"), QStringLiteral("kvm"), QStringLiteral("tcg") }, false, false);
+	}
 	if (pc) {
 		page(QStringLiteral("Network"));
 		add(QStringLiteral("Network &card:"),

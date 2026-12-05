@@ -1369,7 +1369,7 @@ At the holder's asking (2026-11-09), modelled on VirtualBox's manager. One Qt Wi
 | Network tab | the plan's segments, each port's counters; impair, tamper, inject, capture, Clear, Link Down, as `hull segment NAME VERB` |
 | Pools and Leases | `pools.conf`'s pools and the leases; Reserve (`--no-wait`), Release, board Fix |
 | Images | the store's refs: Pull, Push (`hull push REF IMAGE`), Remove, New Machine on one |
-| Settings (F3) | pages System, Display, Storage, Audio, Network, Shared Folders; each field offers *Default*; greyed while running |
+| Settings (F3) | pages System, Display, Storage, Audio, Network, Shared Folders; each field offers *Default*; greyed while running; a phone's `(tuning (mobile ...))` too: screen width, height and density, GPU, acceleration |
 
 New (Ctrl+N) makes a phone too, since 2026-12-05: backend `mobile` replaces the source list with the phones this host has -- `android:API/TAG/ABI` per x86 system image in the SDKs the emulator engine searches, and `cuttlefish:DIR` per set `hull cuttlefish fetch` keeps -- hides 3D, sound and overlay, which a phone does not take, and moves a Cuttlefish's screen to VNC, the one it draws.
 

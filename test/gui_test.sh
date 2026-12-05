@@ -279,6 +279,18 @@ if command -v qemu-img > /dev/null; then
 	has "$("$hull" snapshot ls "$dir/settings.conf" 2>&1)" '^[0-9]{4}-[0-9]{2}-[0-9]{2}-[0-9]{4}	' \
 		"Snapshots took one, named by the time"
 fi
+# A phone's own settings, (tuning (mobile ...)): its acceleration the
+# third field of System, Down past Default, auto and kvm to tcg; and its
+# screen's width on Display, the second field there -- Shift+Tab to the
+# page tabs, Right, Tab twice -- Down to 720.
+printf '(machine (backend mobile) (hostname "gui-phone") (source "cuttlefish:./cf"))\n' \
+	> "$dir/settings.conf"
+rm -rf "${dir:?}/settings/config"
+mkdir -p "$dir/settings/config"
+keys "$dir" "b'\\x1bOR'" "b'\\t'" "b'\\t'" "b'\\x1b[B'" "b'\\x1b[B'" "b'\\x1b[B'" "b'\\r'" -- "$dir/settings.conf"
+has "$(cat "$dir/settings.conf")" '\(tuning \(mobile \(accel tcg\)\)\)' "Settings wrote a phone's acceleration"
+keys "$dir" "b'\\x1bOR'" "b'\\x1b[Z'" "b'\\x1b[C'" "b'\\t'" "b'\\t'" "b'\\x1b[B'" "b'\\r'" -- "$dir/settings.conf"
+has "$(cat "$dir/settings.conf")" '\(width 720\)' "and its screen's width"
 XDG_CONFIG_HOME=$config_saved
 rm -rf "${dir:?}/settings" "${dir:?}/settings.conf" "${dir:?}/a.img" "${dir:?}/b.iso"
 
