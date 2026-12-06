@@ -158,7 +158,11 @@ QIcon state_icon(const QString &state)
 	static QHash<QString, QIcon> made;
 	const QString word = state.section(QLatin1Char(' '), 0, 0);  /* "running ROOT" */
 	const QColor  colour = word == QStringLiteral("running") ? QColor(0x3c, 0xa0, 0x4c) :
-	                       word == QStringLiteral("paused") || word == QStringLiteral("starting") ?
+	                       /* On its way, either way: amber, not the grey of a
+	                        * machine that is off, which a booting (created) or
+	                        * stopping one had looked like. */
+	                       word == QStringLiteral("paused") || word == QStringLiteral("starting") ||
+	                       word == QStringLiteral("created") || word == QStringLiteral("stopping") ?
 	                                                           QColor(0xd8, 0x9a, 0x28) :
 	                                                            QColor(0x90, 0x90, 0x90);
 	const QString key = colour.name();

@@ -526,7 +526,7 @@ void main_window::rebuild()
 		 * terminal's cell is worth more than a picture. */
 		if (!qApp->property("hull_tui").toBool()) {
 			const QString kind = backend.endsWith(QStringLiteral("(ns)"))     ? QStringLiteral("container") :
-			                     backend.endsWith(QStringLiteral("(board)"))  ? QStringLiteral("board") :
+			                     backend.endsWith(QStringLiteral("(hw)"))     ? QStringLiteral("board") :
 			                     backend.endsWith(QStringLiteral("(mobile)")) ? QStringLiteral("phone") :
 			                                                                    QStringLiteral("computer");
 
