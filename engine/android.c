@@ -957,7 +957,10 @@ static const char *make_dir(hull_machine *m)
 		return "the machine's device cannot be written";
 	/* A phone's shape: a 1080x2400 screen at 420 dpi where (width ...)
 	 * (height ...) (density ...) give none, its sensors and radios, as
-	 * an emulator's default phone has them. */
+	 * an emulator's default phone has them; 4 GiB and 4 cores where
+	 * (memory ...) (cpus ...) give none, as a current phone has -- at 2
+	 * and 2, Android 16's low-memory killer reaped cached apps under
+	 * Chrome and its cold start took 2.97 s, against 1.84 s (2026-12-06). */
 	snprintf(text, sizeof text,
 	         "abi.type=%s\nhw.cpu.arch=%s\nimage.sysdir.1=%s\ntag.id=%s\n"
 	         "hw.lcd.width=%lu\nhw.lcd.height=%lu\nhw.lcd.density=%lu\n"
@@ -971,7 +974,7 @@ static const char *make_dir(hull_machine *m)
 	         m->abi, m->abi, m->image, m->tag,
 	         m->width != 0u ? m->width : 1080u, m->height != 0u ? m->height : 2400u,
 	         m->density != 0u ? m->density : 420u,
-	         m->memory_mib != 0u ? m->memory_mib : 2048u, m->cpus != 0u ? m->cpus : 2u, m->gpu);
+	         m->memory_mib != 0u ? m->memory_mib : 4096u, m->cpus != 0u ? m->cpus : 4u, m->gpu);
 	snprintf(path, sizeof path, "%s/config.ini", avd);
 	if (write_file(path, text) != 0)
 		return "the machine's device cannot be written";
@@ -3122,8 +3125,8 @@ static const hull_cap_entry entries[] = {
 	  NULL },
 	{ "env",                HULL_SUP_EMULATED, "NAME=value before the command in the shell line",
 	  NULL },
-	{ "memory",             HULL_SUP_NATIVE,   "the device's RAM, hw.ramSize, at least 1G", NULL },
-	{ "cpus",               HULL_SUP_NATIVE,   "the device's cores, hw.cpu.ncore", NULL },
+	{ "memory",             HULL_SUP_NATIVE,   "the device's RAM, hw.ramSize, at least 1G; 4G where not given", NULL },
+	{ "cpus",               HULL_SUP_NATIVE,   "the device's cores, hw.cpu.ncore; 4 where not given", NULL },
 	{ "mobile.gpu.auto",    HULL_SUP_NATIVE,
 	  "the host's GPU for a phone with (display window) where a render node is open to the "
 	  "user, else software", NULL },

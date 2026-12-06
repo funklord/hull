@@ -180,6 +180,10 @@ timeout 30 "$hull" exec "$id" -- sh -c 'exit 3' > /dev/null 2>&1
 status "hull exec ends with the phone's command's status" "$?" 3 ""
 out=$(printf 'piped in\n' | timeout 30 "$hull" exec "$id" -- cat 2>&1)
 says "hull exec gives the command its stdin" "$out" 'piped in'
+# This phone's (memory "3G") is the device's, and with no (cpus ...) it
+# has a current phone's 4 cores (MemTotal a little under, rounded).
+out=$(timeout 30 "$hull" exec "$id" -- sh -c 'echo "mem=$(awk "/MemTotal/ { print int(\$2 / 1048576 + 0.5) }" /proc/meminfo) cores=$(nproc)"' 2>&1)
+says "a phone has the memory it is given, and 4 cores by default" "$out" 'mem=3 cores=4'
 # An app in and out through hull exec alone, as hull-gui's Install App
 # streams one: one of the phone's own, small APKs read out byte for byte,
 # then installed back over itself by `pm install -S SIZE` from stdin.
