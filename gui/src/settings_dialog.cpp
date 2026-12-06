@@ -191,6 +191,32 @@ settings_dialog::settings_dialog(const QString &file_path, bool pc, const QStrin
 		connect(add_disk, &QPushButton::clicked, this, [this]() { add_medium(QStringLiteral("disk")); });
 		connect(add_disc, &QPushButton::clicked, this, [this]() { add_medium(QStringLiteral("cdrom")); });
 	}
+	/* A vm's or emu's media, its NOR flash and its eMMC (project.md
+	 * section 3.15), each added by an image of a size the engine takes,
+	 * made in the machine's folder on OK. */
+	const QString backend = spec_value(text, { QStringLiteral("backend") });
+
+	if (!pc && (backend == QStringLiteral("vm") || backend == QStringLiteral("emu") ||
+	            backend == QStringLiteral("qemu"))) {
+		auto *add_flash = new QPushButton(QStringLiteral("Add &Flash..."));
+		auto *add_emmc = new QPushButton(QStringLiteral("Add &eMMC..."));
+
+		page(QStringLiteral("Storage"));
+		media = record_list(QStringLiteral("Flash and eMMC:"), QStringLiteral("media"),
+		                    [](const QString &record) {
+			                    const QString w = QStringLiteral("(machine ") + record + QLatin1Char(')');
+			                    const QString type = spec_value(w, { QStringLiteral("medium"),
+			                                                         QStringLiteral("type") });
+			                    const QString source = spec_value(w, { QStringLiteral("medium"),
+			                                                           QStringLiteral("source") });
+
+			                    return type.isEmpty() || source.isEmpty() ? QString() :
+			                           QStringLiteral("%1  %2").arg(type, source);
+		                    },
+		                    { add_flash, add_emmc });
+		connect(add_flash, &QPushButton::clicked, this, [this]() { add_storage(QStringLiteral("nor")); });
+		connect(add_emmc, &QPushButton::clicked, this, [this]() { add_storage(QStringLiteral("emmc")); });
+	}
 	/* Every class's: VirtualBox's Port Forwarding and Shared Folders. */
 	{
 		auto *add_port_button = new QPushButton(QStringLiteral("Add P&ort..."));
@@ -354,6 +380,40 @@ void settings_dialog::add_medium(const QString &type)
 		return;
 	add_record(media, QStringLiteral("(medium (type %1) (source \"image:%2\"))").arg(type, path),
 	           QStringLiteral("%1  \"image:%2\"").arg(type, path));
+}
+
+/*
+ * A new NOR flash or eMMC for a vm: its size asked in MiB, a power of two
+ * -- a flash's whole, an eMMC's user area, its two 4 MiB boot partitions
+ * before it -- as the engine takes them; its image a new file in the
+ * machine's folder, flash.img or emmc.img, made on OK.
+ */
+void settings_dialog::add_storage(const QString &type)
+{
+	const bool    emmc = type == QStringLiteral("emmc");
+	bool          given = false;
+	const int     mib = QInputDialog::getInt(this, emmc ? QStringLiteral("Add eMMC") : QStringLiteral("Add Flash"),
+	                                         emmc ? QStringLiteral("Its user area, in MiB (a power of two):") :
+	                                                QStringLiteral("Its size, in MiB (a power of two):"),
+	                                         emmc ? 64 : 32, 1, 65536, 1, &given);
+	const QString dir = QFileInfo(file).absolutePath();
+	QString       name;
+
+	if (!given)
+		return;
+	if ((mib & (mib - 1)) != 0) {
+		error->setText(QStringLiteral("%1 MiB is not a power of two").arg(mib));
+		return;
+	}
+	for (int i = 0; i < 100; i++) {
+		name = QStringLiteral("%1%2.img").arg(emmc ? QStringLiteral("emmc") : QStringLiteral("flash"),
+		                                      i == 0 ? QString() : QString::number(i));
+		if (!QFileInfo::exists(dir + QLatin1Char('/') + name) && !creates.contains(dir + QLatin1Char('/') + name))
+			break;
+	}
+	creates[dir + QLatin1Char('/') + name] = (qint64)mib * 1048576 + (emmc ? 8 * 1048576 : 0);
+	add_record(media, QStringLiteral("(medium (type %1) (source \"image:./%2\"))").arg(type, name),
+	           QStringLiteral("%1  \"image:./%2\"").arg(type, name));
 }
 
 /* The selected disk grown, as VirtualBox's Media Manager grows one: its
@@ -532,6 +592,25 @@ void settings_dialog::accept()
 			return;
 		}
 	}
+	/* A vm's new flash or eMMC images, made sparse at their size: never
+	 * over a file there, which may be one the user keeps. */
+	for (auto at = creates.cbegin(); at != creates.cend(); ++at) {
+		QFile image(at.key());
+		bool  listed = false;
+
+		/* Only one still listed: added and removed again, it is not made. */
+		for (int i = 0; media != nullptr && i < media->count(); i++)
+			listed = listed || media->item(i)->data(Qt::UserRole).toString().contains(
+			                       QStringLiteral("/") + QFileInfo(at.key()).fileName() + QLatin1Char('"'));
+		if (!listed)
+			continue;
+		if (QFileInfo::exists(at.key()) || !image.open(QIODevice::WriteOnly | QIODevice::NewOnly) ||
+		    !image.resize(at.value())) {
+			error->setText(QStringLiteral("%1 could not be made").arg(at.key()));
+			return;
+		}
+	}
+	creates.clear();
 	/* The disks grown first: a file written naming a disk not yet grown
 	 * would be no harm, but a failure is said before anything changes. */
 	for (auto at = resizes.cbegin(); at != resizes.cend(); ++at) {

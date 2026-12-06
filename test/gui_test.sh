@@ -303,6 +303,25 @@ has "$(cat "$dir/settings.conf")" '\(width 720\)' "and its screen's width"
 # Cuttlefish draws: Down three times stays on vnc.
 keys "$dir" "b'\\x1bOR'" "b'\\x1b[Z'" "b'\\x1b[C'" "b'\\t'" "b'\\x1b[B'" "b'\\x1b[B'" "b'\\x1b[B'" "b'\\r'" -- "$dir/settings.conf"
 has "$(cat "$dir/settings.conf")" '\(display vnc\)' "a phone's Settings offer the screen its engine draws"
+# A vm's Storage page (section 3.15): Add Flash, the two Tabs from the
+# page tabs, 32 MiB taken, then Shift+Tab back to the tabs and Enter for
+# OK -- the medium written and its image made in the machine's folder; and
+# Add eMMC, a Tab further, its 64 MiB user area and two 4 MiB boot
+# partitions, 72 MiB.
+printf '(machine (hostname "gui-vmflash") (backend vm) (source "dir:./rootfs"))\n' > "$dir/settings.conf"
+rm -rf "${dir:?}/settings/config" "${dir:?}/flash.img" "${dir:?}/emmc.img"
+mkdir -p "$dir/settings/config"
+keys "$dir" "b'\\x1bOR'" "b'\\x1b[Z'" "b'\\x1b[C'" "b'\\x1b[C'" "b'\\t'" "b'\\t'" "b' '" "b'\\r'" \
+	"b'\\x1b[Z'" "b'\\x1b[Z'" "b'\\r'" -- "$dir/settings.conf"
+has "$(cat "$dir/settings.conf")" '\(medium \(type nor\) \(source "image:\./flash\.img"\)\)' \
+	"Settings added a vm's NOR flash"
+has "$(stat -c %s "$dir/flash.img" 2>&1)" '^33554432$' "and made its image, 32 MiB"
+keys "$dir" "b'\\x1bOR'" "b'\\x1b[Z'" "b'\\x1b[C'" "b'\\x1b[C'" "b'\\t'" "b'\\t'" "b'\\t'" "b' '" "b'\\r'" \
+	"b'\\x1b[Z'" "b'\\x1b[Z'" "b'\\x1b[Z'" "b'\\r'" -- "$dir/settings.conf"
+has "$(cat "$dir/settings.conf")" '\(medium \(type emmc\) \(source "image:\./emmc\.img"\)\)' \
+	"and an eMMC"
+has "$(stat -c %s "$dir/emmc.img" 2>&1)" '^75497472$' "its image its user area and boot partitions"
+rm -f "$dir/flash.img" "$dir/emmc.img"
 XDG_CONFIG_HOME=$config_saved
 rm -rf "${dir:?}/settings" "${dir:?}/settings.conf" "${dir:?}/a.img" "${dir:?}/b.iso"
 

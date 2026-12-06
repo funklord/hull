@@ -64,6 +64,7 @@ private:
 	void         add_record(QListWidget *list, const QString &record, const QString &shown);
 	QString      folder_path(const QString &chosen);
 	void add_medium(const QString &type);
+	void add_storage(const QString &type);
 	void resize_medium();
 	void add_port();
 	void add_folder();
@@ -83,6 +84,7 @@ private:
 	QListWidget   *media = nullptr;    /* a pc's disks and discs */
 	QMap<QString, qint64>  resizes;    /* a disk's path, and the bytes it grows to on OK */
 	QMap<QString, QString> formats;    /* and its format, as qemu-img named it */
+	QMap<QString, qint64>  creates;    /* a vm's new flash or eMMC image, made this large on OK */
 	QListWidget   *ports = nullptr;    /* its forwarded ports */
 	QListWidget   *folders = nullptr;  /* its shared folders, (volumes ...) */
 	QLabel      *error;
