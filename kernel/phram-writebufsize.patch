@@ -1,0 +1,19 @@
+phram: give the MTD a write-buffer size, so UBI attaches to it
+
+phram registers its MTD with writebufsize 0, which UBI refuses ("bad
+write buffer size 0 for 1 min. I/O unit"), so UBI and UBIFS cannot be
+tested on a flash hull maps from a host file (project.md section 3.15).
+64 bytes, mtdram's default: a power of two and a multiple of the
+1-byte minimal I/O unit. Linux v6.12 and master as of 2026-12-06 both
+set none.
+
+--- a/drivers/mtd/devices/phram.c
++++ b/drivers/mtd/devices/phram.c
+@@ -154,6 +154,7 @@
+ 	new->mtd.type = MTD_RAM;
+ 	new->mtd.erasesize = erasesize;
+ 	new->mtd.writesize = 1;
++	new->mtd.writebufsize = 64;
+ 
+ 	mtd_set_of_node(&new->mtd, np);
+ 

@@ -802,10 +802,21 @@ $(KERNEL_TAR):
 	echo '$(KERNEL_SHA256)  $@.part' | sha256sum -c --quiet
 	mv '$@.part' '$@'
 
+# hull's patches to the kernel, each applied once: a tree already carrying
+# one, as one extracted before is, is left as it is.
+KERNEL_PATCHES = $(sort $(wildcard kernel/*.patch))
+define kernel_patch
+@for patch in $(KERNEL_PATCHES); do \
+	patch -d '$(1)' -p1 -R -s -f --dry-run < "$$patch" > /dev/null 2>&1 || \
+		patch -d '$(1)' -p1 -s -f -N < "$$patch" || exit 1; \
+done
+endef
+
 # The source extracted once; a fragment option that did not take, which
 # merge_config.sh only warns of, stops the build.
-$(KERNEL_BIN): $(KERNEL_TAR) kernel/common.config kernel/x86_64.config
+$(KERNEL_BIN): $(KERNEL_TAR) kernel/common.config kernel/x86_64.config $(KERNEL_PATCHES)
 	test -d '$(KERNEL_SRC)' || tar -C '$(BUILD_DIR)/kernel' -xf '$(KERNEL_TAR)'
+	$(call kernel_patch,$(KERNEL_SRC))
 	$(MAKE) -C '$(KERNEL_SRC)' tinyconfig > /dev/null
 	cd '$(KERNEL_SRC)' && scripts/kconfig/merge_config.sh -m .config '$(abspath kernel/common.config)' \
 		'$(abspath kernel/x86_64.config)' > /dev/null
@@ -835,9 +846,10 @@ $(KERNEL_MODULES)/modules.dep: $(KERNEL_BIN)
 
 # arm64's, the same steps cross-compiled, booted by qemu's virt as the
 # gzipped Image it unpacks itself.
-$(KERNEL_A64_BIN): $(KERNEL_TAR) kernel/common.config kernel/arm64.config
+$(KERNEL_A64_BIN): $(KERNEL_TAR) kernel/common.config kernel/arm64.config $(KERNEL_PATCHES)
 	@mkdir -p '$(BUILD_DIR)/kernel-arm64'
 	test -d '$(KERNEL_A64_SRC)' || tar -C '$(BUILD_DIR)/kernel-arm64' -xf '$(KERNEL_TAR)'
+	$(call kernel_patch,$(KERNEL_A64_SRC))
 	$(MAKE) -C '$(KERNEL_A64_SRC)' $(KERNEL_A64) tinyconfig > /dev/null
 	cd '$(KERNEL_A64_SRC)' && $(KERNEL_A64) scripts/kconfig/merge_config.sh -m .config \
 		'$(abspath kernel/common.config)' '$(abspath kernel/arm64.config)' > /dev/null

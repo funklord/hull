@@ -522,11 +522,16 @@ static void load_modules(void)
 			continue;
 		snprintf(path, sizeof path, "/hull/lib/%s", name);
 		fd = open(path, O_RDONLY | O_CLOEXEC);
-		/* phram given the flashes it maps, its one module with values. */
-		if (fd < 0 || (syscall(SYS_finit_module, fd,
-		                       strncmp(name, "phram.", 6u) == 0 ? flash : "",
-		                       MODULE_INIT_COMPRESSED_FILE) != 0 &&
-		               errno != EEXIST))
+		/* phram given the flashes it maps, its one module with values. A
+		 * host's modules are compressed, hull's own kernel's are not and
+		 * it has no decompressor: a refused flag is tried without. */
+		const char *values = strncmp(name, "phram.", 6u) == 0 ? flash : "";
+		int         loaded = fd >= 0 &&
+		                     syscall(SYS_finit_module, fd, values, MODULE_INIT_COMPRESSED_FILE) == 0;
+
+		if (fd >= 0 && !loaded && errno != EEXIST && strstr(name, ".ko.") == NULL)
+			loaded = syscall(SYS_finit_module, fd, values, 0) == 0;
+		if (!loaded && errno != EEXIST)
 			say(name, strerror(errno));
 		if (fd >= 0)
 			close(fd);

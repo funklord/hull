@@ -1514,7 +1514,7 @@ static int same_module(const char *a, size_t length, const char *b)
  * modprobe: taken where the host has it as a module, and passed over
  * where it does not, built in or not there at all. */
 static const char *find_modules(const char *modules, const char *const *extra,
-                                unsigned extra_count, module_list *list)
+                                unsigned extra_count, int with_base, module_list *list)
 {
 	static const char *const base[] = { "9p", "9pnet_virtio", "vmw_vsock_virtio_transport",
 	                                    "virtio_net", "overlay", "?virtio-rng", "?virtiofs" };
@@ -1534,7 +1534,7 @@ static const char *find_modules(const char *modules, const char *const *extra,
 	dep[length] = '\0';
 	for (char *line = strtok(dep, "\n"); line != NULL && count < 8192u; line = strtok(NULL, "\n"))
 		lines[count++] = line;
-	for (unsigned i = 0u; i < sizeof base / sizeof base[0]; i++)
+	for (unsigned i = 0u; with_base && i < sizeof base / sizeof base[0]; i++)
 		wanted[wanted_count++] = base[i];
 	for (unsigned i = 0u; i < extra_count && wanted_count < sizeof wanted / sizeof wanted[0]; i++)
 		wanted[wanted_count++] = extra[i];
@@ -2001,9 +2001,21 @@ static const char *write_initramfs(const hull_machine *m, const char *modules, i
 				extra[extra_count++] = wanted[w];
 		}
 	}
-	if (load_modules && (reason = find_modules(modules, extra, extra_count, &list)) != NULL) {
+	if (load_modules && (reason = find_modules(modules, extra, extra_count, 1, &list)) != NULL) {
 		free(data);
 		return reason;
+	}
+	/* hull's own kernel has the agent's drivers built in and a NOR
+	 * flash's as modules of its own: those alone, from its set. */
+	if (!load_modules && m->flash_count != 0u) {
+		static const char *const flash[] = { "mtd", "phram" };
+
+		if (modules == NULL || modules[0] == '\0' ||
+		    (reason = find_modules(modules, flash, 2u, 0, &list)) != NULL) {
+			free(data);
+			return "a NOR flash on hull's own kernel wants its modules, phram's: `make kernel` "
+			       "installs them beside it";
+		}
 	}
 	snprintf(path, sizeof path, "%s/initrd", dir);
 	a.file = fopen(path, "wb");
@@ -5067,8 +5079,7 @@ static hull_status qemu_start(hull_core *core, hull_machine *m, hull_error *erro
 	 * sound, and a vm with (display vnc) on it had no output of its own
 	 * (2026-11-20, the first check-qemu with the kernel built since). */
 	if (!m->kernel_hull && !m->kernel_fetched && m->kernel_path == NULL && !m->kernel_image &&
-	    !m->profile_full && !m->sleep && !m->screen && !m->sound && m->flash_count == 0u &&
-	    !m->riscv64 && !m->s390x &&
+	    !m->profile_full && !m->sleep && !m->screen && !m->sound && !m->riscv64 && !m->s390x &&
 	    !m->arm && !m->ppc64le &&
 	    agent_path(kbuf, sizeof kbuf, host_arch()) && strrchr(kbuf, '/') != NULL) {
 		snprintf(strrchr(kbuf, '/'), sizeof kbuf - (size_t)(strrchr(kbuf, '/') - kbuf),
