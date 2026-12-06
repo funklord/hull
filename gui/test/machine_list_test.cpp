@@ -133,6 +133,17 @@ int main(int argc, char **argv)
 		          .isEmpty(),
 		      "and its file gone");
 	}
+	/* Every state the engines and the core report, live or ended, and
+	 * nothing both: a vm booting (created) or a guest ignoring its
+	 * shutdown (stopping) may be stopped and powered off, a stopped one
+	 * started again. */
+	{
+		for (const char *live : { "created", "running", "paused", "stopping" })
+			check(state_live(QString::fromLatin1(live)) && !state_ended(QString::fromLatin1(live)), live);
+		for (const char *ended : { "stopped", "exited" })
+			check(state_ended(QString::fromLatin1(ended)) && !state_live(QString::fromLatin1(ended)), ended);
+		check(!state_live(QString()) && !state_ended(QString()), "no state, neither");
+	}
 	/* A phone as New makes one: no hostname written, a phone's name being
 	 * its build's and the planner refusing one, so its folder names it. */
 	{

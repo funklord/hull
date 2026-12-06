@@ -134,6 +134,15 @@ QStringList planner_refusals(const QString &hull, const QString &text, const QSt
  * or virtualbox, VirtualBox's (virtualbox-pc). */
 bool is_pc_backend(const QString &backend);
 
+/*
+ * A held machine's state as the core reports it, the engines' words: live
+ * while it is created (booting), running, paused or stopping, so it may be
+ * stopped, powered off or cut; ended once stopped or exited, so it may be
+ * started again. Anything else is neither, and offers nothing.
+ */
+bool state_live(const QString &state);
+bool state_ended(const QString &state);
+
 /* The new disk New makes for `backend`'s PC, beside its file: a qcow2,
  * or for VirtualBox, which cannot open qemu's, a VDI. */
 QString new_disk_name(const QString &backend);

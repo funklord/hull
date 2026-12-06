@@ -872,9 +872,12 @@ void main_window::update_actions()
 	const int  i = current();
 	const bool any = i >= 0 && i < rows.size();
 	const QString state = any && rows[i].is_held ? rows[i].held.state : QString();
-	/* Held and not yet ended: an exited machine stays listed until its
-	 * run's frontend has gone, and there is nothing left to stop. */
-	const bool held = state == QStringLiteral("running") || state == QStringLiteral("paused");
+	/* Held and not yet ended, whatever the engine is doing with it:
+	 * booting (created), running, paused or stopping -- each one a user
+	 * may need to stop or power off, a guest stuck booting or ignoring
+	 * its shutdown above all. An exited or stopped machine stays listed
+	 * until its run's frontend has gone, and there is nothing to stop. */
+	const bool held = state_live(state);
 
 	remove_action->setEnabled(any && !rows[i].added.file.isEmpty());
 	clone_action->setEnabled(any && in_own_folder(rows[i].added.file) &&
@@ -898,9 +901,10 @@ void main_window::update_actions()
 	                            !held && rows[i].run == nullptr && !rows[i].saved);
 	/* An exited machine the core still lists is started again: the core
 	 * takes a new run of the id beside it, as `hull run` does. */
-	start_action->setEnabled(any && (!rows[i].is_held || rows[i].held.state == QStringLiteral("exited")) &&
+	start_action->setEnabled(any && (!rows[i].is_held || state_ended(rows[i].held.state)) &&
 	                         rows[i].run == nullptr && !rows[i].added.file.isEmpty());
-	stop_action->setEnabled(held);
+	/* Stop asks the guest; one already stopping is past asking. */
+	stop_action->setEnabled(held && state != QStringLiteral("stopping"));
 	/* A running PC on qemu: its monitor saves the state. */
 	save_action->setEnabled(state == QStringLiteral("running") &&
 	                        rows[i].held.engine == QStringLiteral("qemu-pc"));
@@ -909,8 +913,8 @@ void main_window::update_actions()
 	 * qemu, a PC's emulator. */
 	static const QStringList cuttable = { QStringLiteral("qemu"), QStringLiteral("qemu-pc"),
 		                              QStringLiteral("virtualbox-pc"), QStringLiteral("86box") };
-	cut_action->setEnabled(state == QStringLiteral("running") && cuttable.contains(rows[i].held.engine));
-	pause_action->setEnabled(held && state != QStringLiteral("paused"));
+	cut_action->setEnabled(held && cuttable.contains(rows[i].held.engine));
+	pause_action->setEnabled(state == QStringLiteral("running"));
 	resume_action->setEnabled(held && state == QStringLiteral("paused"));
 	terminal_action->setEnabled(state == QStringLiteral("running"));
 	/* Not where the engine keeps no tree of hull's -- a PC's disk, a
@@ -1722,7 +1726,7 @@ void main_window::start()
 		for (int k = 0; k < rows.size(); k++)
 			if (rows[k].added == which)
 				at = k;
-		if (at < 0 || (rows[at].is_held && rows[at].held.state != QStringLiteral("exited")) ||
+		if (at < 0 || (rows[at].is_held && !state_ended(rows[at].held.state)) ||
 		    rows[at].run != nullptr)
 			return;
 		rows[at].accepted << asked;

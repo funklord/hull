@@ -400,6 +400,17 @@ static QString quoted(const QString &text, bool *ok)
 	return out + QLatin1Char('"');
 }
 
+bool state_live(const QString &state)
+{
+	return state == QStringLiteral("created") || state == QStringLiteral("running") ||
+	       state == QStringLiteral("paused") || state == QStringLiteral("stopping");
+}
+
+bool state_ended(const QString &state)
+{
+	return state == QStringLiteral("stopped") || state == QStringLiteral("exited");
+}
+
 bool is_pc_backend(const QString &backend)
 {
 	return backend == QStringLiteral("pc") || backend == QStringLiteral("virtualbox");
