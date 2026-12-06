@@ -1796,7 +1796,9 @@ void main_window::start()
 	 * holder's Windows XP had shown only its sound card's complaints and
 	 * looked like a machine that had not started (2026-12-06). */
 	if (!on_terminal() && (explain.contains(QStringLiteral(": display.local: ")) ||
-	                       explain.contains(QStringLiteral(": display.vnc: "))))
+	                       explain.contains(QStringLiteral(": display.vnc: ")) ||
+	                       /* A phone, whose screen hull-gui always shows. */
+	                       explain.contains(QStringLiteral(" (mobile): "))))
 		tabs->setCurrentWidget(screen_tab);
 	else
 		tabs->setCurrentWidget(output);
