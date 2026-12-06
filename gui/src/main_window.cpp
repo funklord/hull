@@ -275,6 +275,10 @@ void main_window::build_actions()
 	kill_action = new QAction(QStringLiteral("Power Off"), this);
 	kill_action->setToolTip(QStringLiteral("KILL the workload at once"));
 	connect(kill_action, &QAction::triggered, this, &main_window::kill_machine);
+	cut_action = new QAction(QStringLiteral("C&ut Power"), this);
+	cut_action->setToolTip(QStringLiteral("The machine ended at once, its guest told nothing, as a power "
+	                                      "cut to a flash or a disk: hull stop --power-cut ID"));
+	connect(cut_action, &QAction::triggered, this, &main_window::cut_power);
 	pause_action = new QAction(QStringLiteral("Pause"), this);
 	pause_action->setIcon(themed_icon(QStringLiteral("media-playback-pause"), QStringLiteral("pause")));
 	pause_action->setShortcut(QKeySequence(QStringLiteral("Ctrl+P")));
@@ -349,6 +353,7 @@ void main_window::build_actions()
 	machine->addAction(stop_action);
 	machine->addAction(save_action);
 	machine->addAction(kill_action);
+	machine->addAction(cut_action);
 	machine->addAction(pause_action);
 	machine->addAction(resume_action);
 	machine->addAction(terminal_action);
@@ -900,6 +905,11 @@ void main_window::update_actions()
 	save_action->setEnabled(state == QStringLiteral("running") &&
 	                        rows[i].held.engine == QStringLiteral("qemu-pc"));
 	kill_action->setEnabled(held);
+	/* The engines with a power to cut (section 3.15): a vm's or emu's
+	 * qemu, a PC's emulator. */
+	static const QStringList cuttable = { QStringLiteral("qemu"), QStringLiteral("qemu-pc"),
+		                              QStringLiteral("virtualbox-pc"), QStringLiteral("86box") };
+	cut_action->setEnabled(state == QStringLiteral("running") && cuttable.contains(rows[i].held.engine));
 	pause_action->setEnabled(held && state != QStringLiteral("paused"));
 	resume_action->setEnabled(held && state == QStringLiteral("paused"));
 	terminal_action->setEnabled(state == QStringLiteral("running"));
@@ -1880,6 +1890,26 @@ void main_window::power_off(const QString &id)
 	connect(request, &core_request::finished, this,
 	        [this, id](core_request::outcome how, const QString &reason) {
 		        say(how == core_request::done ? QStringLiteral("%1 powered off").arg(id)
+		                                      : QStringLiteral("%1: %2").arg(id, reason));
+		        refresh();
+	        });
+}
+
+/* `hull stop --power-cut`: the machine's power cut, its guest told
+ * nothing, where Power Off KILLs the workload and Stop has the guest sync
+ * and power off -- what a flash's power-cut test means (section 3.15). */
+void main_window::cut_power()
+{
+	const int i = current();
+
+	if (i < 0 || i >= rows.size() || !rows[i].is_held)
+		return;
+	const QString id = rows[i].id;
+	core_request *request = core_request::send(this, "(3:cut", id, QByteArray(), 10000);
+
+	connect(request, &core_request::finished, this,
+	        [this, id](core_request::outcome how, const QString &reason) {
+		        say(how == core_request::done ? QStringLiteral("%1's power cut").arg(id)
 		                                      : QStringLiteral("%1: %2").arg(id, reason));
 		        refresh();
 	        });

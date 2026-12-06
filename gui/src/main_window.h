@@ -87,6 +87,7 @@ private:
 	void change_medium();
 	void insert_ctrl_alt_del();
 	void take_screenshot();
+	void cut_power();
 	void install_app();
 	void run_for(const QStringList &arguments, const QString &done, const QString &input = QString());
 	void edit_spec();
@@ -140,6 +141,7 @@ private:
 	QAction        *start_action;
 	QAction        *stop_action;
 	QAction        *kill_action;
+	QAction        *cut_action;
 	QAction        *pause_action;
 	QAction        *resume_action;
 	QAction        *refresh_action;
