@@ -2405,8 +2405,15 @@ static void exec_pc(const hull_machine *m)
 		static char card[48];
 		static __thread char audiodev[48];
 
-		snprintf(audiodev, sizeof audiodev, "%s,id=sound",
-		         m->display != NULL ? "sdl" : m->local ? hull_audio_backend() : "none");
+		const char *backend = m->display != NULL ? "sdl" : m->local ? hull_audio_backend() : "none";
+
+		/* ALSA's default device on a desktop with no sound server is
+		 * dmix, playback alone: every capture voice a guest's driver
+		 * opens fails, and its lines filled the machine's output so
+		 * that a running PC looked like one that had failed to start
+		 * (the holder's Windows XP, 2026-12-06). Playback only there. */
+		snprintf(audiodev, sizeof audiodev, "%s,id=sound%s", backend,
+		         strcmp(backend, "alsa") == 0 ? ",in.dev=null" : "");
 		argv[n++] = "-audiodev";
 		argv[n++] = audiodev;
 		if (strcmp(m->sound, "hda") == 0) {

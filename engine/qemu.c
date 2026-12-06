@@ -3180,8 +3180,12 @@ static pid_t spawn(hull_machine *m, const char *kernel, const char *modules_dir,
 	}
 	if (m->sound) {
 		/* Heard where the screen is shown here; by VNC, played to nothing. */
-		snprintf(audiodev, sizeof audiodev, "%s,id=sound",
-		         m->vnc ? "none" : hull_audio_backend());
+		const char *backend = m->vnc ? "none" : hull_audio_backend();
+
+		/* Playback alone on ALSA, as a pc's: its default device with no
+		 * sound server is dmix, whose capture fails at every voice. */
+		snprintf(audiodev, sizeof audiodev, "%s,id=sound%s", backend,
+		         strcmp(backend, "alsa") == 0 ? ",in.dev=null" : "");
 		argv[n++] = "-audiodev";
 		argv[n++] = audiodev;
 		argv[n++] = "-device";
