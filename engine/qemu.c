@@ -625,8 +625,8 @@ static const char *read_flash(hull_machine *m, const hull_sexpr_doc *doc,
 			wrong = "a NOR flash's source is an image: file, its contents";
 		else if (m->flash_count == HULL_QEMU_MAX_FLASH)
 			wrong = "a machine has four NOR flashes at most";
-		else if (m->arm64 || m->riscv64 || m->s390x || m->arm || m->ppc64le)
-			wrong = "a NOR flash is an x86 machine's: phram over shared memory on q35";
+		else if (m->riscv64 || m->s390x || m->arm || m->ppc64le)
+			wrong = "a NOR flash is an x86 or arm64 machine's: phram over shared memory on a PCI bus";
 		else {
 			char *path = hull_access_path(doc, source + 6);
 
@@ -6545,8 +6545,8 @@ static const hull_cap_entry entries[] = {
 	  "the dropbear `hull sshd fetch` keeps, whatever sshd the image has", NULL },
 	{ "media",              HULL_SUP_NATIVE,
 	  "a NOR flash, (type nor): the image: file the guest's /dev/mtdN, phram over memory shared "
-	  "with the file, so a machine killed mid-write is a power cut to flash; on q35 and the "
-	  "host's kernel", NULL },
+	  "with the file, so a machine killed mid-write is a power cut to flash; x86 on q35 or "
+	  "arm64 on virt, hull's own kernel taking UBI too", NULL },
 	{ "media.image",        HULL_SUP_NATIVE,   "the flash's contents, a file of a power of two from 1 MiB", NULL },
 	{ "media.dir",          HULL_SUP_REJECTED, "a flash's contents are an image: file, written in place", NULL },
 	{ "media.tar",          HULL_SUP_REJECTED, "a flash's contents are an image: file, written in place", NULL },

@@ -3826,6 +3826,22 @@ print(s.recv(12).decode(errors="replace").strip())' "${vdat:-127.0.0.1}" 2>&1)
 		else
 			printf 'qemu: hull'"'"'s own arm64 modules not tried: `make kernel` built none\n'
 		fi
+		# A NOR flash on arm64's virt, as on q35 (section 3.15): the
+		# guest's mtd0 flash0, phram over the shared image.
+		truncate -s 0 "$root/a64nor.img"
+		truncate -s 8M "$root/a64nor.img"
+		printf '(machine (source "dir:./a64root") (backend emu) (arch arm64) (mutable overlay) %s %s %s)\n' \
+			'(media (medium (type nor) (source "image:./a64nor.img")))' \
+			'(command "/probe" "read" "/sys/class/mtd/mtd0/name" "read" "/sys/class/mtd/mtd0/size"' \
+			'"tell" "/dev/mtd0" "arm64-flash" "exit" "6")' > "$root/a64nor.conf"
+		name='a NOR flash on an arm64 machine'
+		out=$(cd / && XDG_RUNTIME_DIR=$a64run timeout 300 "$hull" run -f "$root/a64nor.conf" 2>&1)
+		got=$?
+		has 6 '^read=flash0$'
+		has 6 '^read=8388608$'
+		cases=$((cases + 1))
+		head -c 16 "$root/a64nor.img" | grep -aq '^arm64-flash$' ||
+			fail "the arm64 flash: the line told it is not in the image" "$(od -c -N 16 "$root/a64nor.img")"
 	else
 		printf 'qemu: hull'"'"'s own arm64 kernel not tried: `make kernel` has not built it\n'
 	fi
