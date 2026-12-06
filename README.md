@@ -337,6 +337,9 @@ for testing network software against real layer 2.
   machine is a power cut -- `hull stop --power-cut ID` does it, where
   `hull stop` would sync first. JFFS2 survives it; UBI and UBIFS too
   on hull's own kernel (`make kernel`), whose phram is patched for UBI.
+- `(media (medium (type emmc) (source "image:./emmc.img")))`: an eMMC,
+  with its boot partitions and RPMB, as `/dev/mmcblk0`; `make
+  qemu-emmc` builds the qemu that has one, 10.2 or later.
 - `(mutable overlay)` keeps every write in the guest's memory, so a
   machine can be broken freely and starts clean; `(upper PATH)` keeps
   them in a directory of yours instead, through the share.

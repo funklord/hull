@@ -171,6 +171,16 @@ struct hull_machine {
 	unsigned long long flash_size[HULL_QEMU_MAX_FLASH];
 	char             flash_object[HULL_QEMU_MAX_FLASH][4400];
 	char             flash_device[HULL_QEMU_MAX_FLASH][64];
+	/* (media (medium (type emmc) ...)): one eMMC behind an SDHCI
+	 * controller, its image holding the two boot partitions and RPMB
+	 * before the user area, as qemu reads it; the qemu that has a
+	 * command-line eMMC, 10.2 and on, which `make qemu-emmc` builds. */
+	char            *emmc_path;
+	unsigned long long emmc_boot;
+	unsigned long long emmc_rpmb;
+	char             emmc_qemu[4400];
+	char             emmc_drive[4400];
+	char             emmc_device[128];
 	int              iommu;        /* (tuning (qemu (iommu true))): an intel-iommu in the guest */
 	long             boot_limit;   /* seconds for the agent to answer: BOOT_LIMIT, or emu's */
 	char            *composefs;    /* a composefs: source, its image; root is then the objects */
@@ -500,6 +510,7 @@ static void release(hull_machine *m)
 	free(m->verity_disk);
 	for (unsigned i = 0u; i < m->flash_count; i++)
 		free(m->flash_path[i]);
+	free(m->emmc_path);
 	for (unsigned i = 0u; i < m->volume_count; i++) {
 		free(m->volume_host[i]);
 		free(m->volume_guest[i]);
@@ -604,6 +615,95 @@ static int open_flags(const char *arch)
  * cuts through block2mtd, JFFS2 whole through fifteen on phram). The file
  * is a power of two from 1 MiB, erased in 128 KiB blocks.
  */
+static int agent_path(char *out, size_t cap, const char *arch);
+static int help_text(const char *program, const char *first, const char *second, char *text,
+                     size_t cap);
+
+/* A size as the spec writes one, "4M", in bytes; 0 for none or junk. */
+static unsigned long long size_of(const char *text)
+{
+	char              *end;
+	unsigned long long n;
+
+	if (text == NULL)
+		return 0ull;
+	n = strtoull(text, &end, 10);
+	switch (*end) {
+	case 'K': return n << 10;
+	case 'M': return n << 20;
+	case 'G': return n << 30;
+	case '\0': return n;
+	default: return 0ull;
+	}
+}
+
+/*
+ * An eMMC (project.md section 3.15), `item` a (medium (type emmc) ...):
+ * one, behind sdhci-pci; its (boot ...) partitions, 4 MiB each where not
+ * given, and an RPMB area of (rpmb ...), none where not given, before a
+ * user area of a power of two, as qemu insists. qemu has a command-line
+ * eMMC from 10.2: the one `make qemu-emmc` builds beside hull, else the
+ * host's where it is new enough. NULL, or why.
+ */
+static const char *read_emmc(hull_machine *m, const hull_sexpr_doc *doc, const hull_sexpr_form *item,
+                             const char *source)
+{
+	static char        why[300];
+	char              *boot = hull_access_value(doc, item, "boot");
+	char              *rpmb = hull_access_value(doc, item, "rpmb");
+	unsigned long long user;
+	struct stat        st;
+	char               own[4096];
+
+	m->emmc_boot = boot != NULL ? size_of(boot) : 4ull << 20;
+	m->emmc_rpmb = rpmb != NULL ? size_of(rpmb) : 0ull;
+	free(boot);
+	free(rpmb);
+	if (m->emmc_path != NULL)
+		return "a machine has one eMMC, as a board has it soldered on";
+	if (source == NULL || strncmp(source, "image:", 6u) != 0)
+		return "an eMMC's source is an image: file, its boot partitions, RPMB and user area";
+	if (m->riscv64 || m->s390x || m->arm || m->ppc64le)
+		return "an eMMC is an x86 or arm64 machine's: sdhci-pci on its PCI bus";
+	if ((m->emmc_boot & ((128ull << 10) - 1ull)) != 0ull || (m->emmc_rpmb & ((128ull << 10) - 1ull)) != 0ull)
+		return "an eMMC's (boot ...) and (rpmb ...) are multiples of 128K, as its EXT_CSD counts them";
+	m->emmc_path = hull_access_path(doc, source + 6);
+	if (m->emmc_path == NULL || stat(m->emmc_path, &st) != 0 || !S_ISREG(st.st_mode))
+		return "an eMMC's image: is no file here";
+	user = (unsigned long long)st.st_size - 2ull * m->emmc_boot - m->emmc_rpmb;
+	if ((unsigned long long)st.st_size <= 2ull * m->emmc_boot + m->emmc_rpmb || user < (1ull << 20) ||
+	    (user & (user - 1ull)) != 0ull) {
+		snprintf(why, sizeof why,
+		         "an eMMC's image is its two %llu KiB boot partitions and %llu KiB of RPMB, then a "
+		         "user area of a power of two: %llu bytes for 64 MiB, e.g. truncate -s %llu",
+		         m->emmc_boot >> 10, m->emmc_rpmb >> 10,
+		         (64ull << 20) + 2ull * m->emmc_boot + m->emmc_rpmb,
+		         (64ull << 20) + 2ull * m->emmc_boot + m->emmc_rpmb);
+		return why;
+	}
+	/* The qemu: hull's own build, else the host's if 10.2 or later. */
+	if (agent_path(own, sizeof own, host_arch()) && strrchr(own, '/') != NULL) {
+		snprintf(strrchr(own, '/'), sizeof own - (size_t)(strrchr(own, '/') - own),
+		         "/qemu-emmc/build/qemu-system-%s", m->arm64 ? "aarch64" : "x86_64");
+		if (access(own, X_OK) == 0)
+			snprintf(m->emmc_qemu, sizeof m->emmc_qemu, "%s", own);
+	}
+	if (m->emmc_qemu[0] == '\0') {
+		char        text[256] = "";
+		unsigned    major = 0u, minor = 0u;
+		const char *binary = m->arm64 ? "qemu-system-aarch64" : "qemu-system-x86_64";
+
+		if (help_text(binary, "--version", NULL, text, sizeof text) &&
+		    sscanf(text, "QEMU emulator version %u.%u", &major, &minor) == 2 &&
+		    (major > 10u || (major == 10u && minor >= 2u)))
+			snprintf(m->emmc_qemu, sizeof m->emmc_qemu, "%s", binary);
+		else
+			return "an eMMC is qemu's from 10.2, and this host's is older: `make qemu-emmc` builds "
+			       "11.1.4 beside hull";
+	}
+	return NULL;
+}
+
 static const char *read_flash(hull_machine *m, const hull_sexpr_doc *doc,
                               const hull_sexpr_form *machine)
 {
@@ -619,8 +719,10 @@ static const char *read_flash(hull_machine *m, const hull_sexpr_doc *doc,
 		const char *wrong = NULL;
 		struct stat st;
 
-		if (type == NULL || strcmp(type, "nor") != 0)
-			wrong = "a vm's medium is a NOR flash, (type nor)";
+		if (type != NULL && strcmp(type, "emmc") == 0)
+			wrong = read_emmc(m, doc, &item, source);
+		else if (type == NULL || strcmp(type, "nor") != 0)
+			wrong = "a vm's medium is a NOR flash, (type nor), or an eMMC, (type emmc)";
 		else if (source == NULL || strncmp(source, "image:", 6u) != 0)
 			wrong = "a NOR flash's source is an image: file, its contents";
 		else if (m->flash_count == HULL_QEMU_MAX_FLASH)
@@ -1937,6 +2039,12 @@ static const char *write_initramfs(const hull_machine *m, const char *modules, i
 		extra[extra_count++] = "mtd";
 		extra[extra_count++] = "phram";
 	}
+	/* An eMMC's controller and its disks, mmcblk0 and its boot and RPMB
+	 * partitions. */
+	if (m->emmc_path != NULL && load_modules && extra_count + 2u <= MAX_MODULES) {
+		extra[extra_count++] = "sdhci_pci";
+		extra[extra_count++] = "mmc_block";
+	}
 	if (m->sound && load_modules && extra_count + 1u <= MAX_MODULES)
 		extra[extra_count++] = "?virtio_snd";
 	/* A GPIO chip's or an I2C bus's virtio driver, where it is given one. */
@@ -2007,13 +2115,22 @@ static const char *write_initramfs(const hull_machine *m, const char *modules, i
 	}
 	/* hull's own kernel has the agent's drivers built in and a NOR
 	 * flash's as modules of its own: those alone, from its set. */
-	if (!load_modules && m->flash_count != 0u) {
-		static const char *const flash[] = { "mtd", "phram" };
+	if (!load_modules && (m->flash_count != 0u || m->emmc_path != NULL)) {
+		const char *media[4];
+		unsigned    count = 0u;
 
+		if (m->flash_count != 0u) {
+			media[count++] = "mtd";
+			media[count++] = "phram";
+		}
+		if (m->emmc_path != NULL) {
+			media[count++] = "sdhci_pci";
+			media[count++] = "mmc_block";
+		}
 		if (modules == NULL || modules[0] == '\0' ||
-		    (reason = find_modules(modules, flash, 2u, 0, &list)) != NULL) {
+		    (reason = find_modules(modules, media, count, 0, &list)) != NULL) {
 			free(data);
-			return "a NOR flash on hull's own kernel wants its modules, phram's: `make kernel` "
+			return "a flash or an eMMC on hull's own kernel wants its modules: `make kernel` "
 			       "installs them beside it";
 		}
 	}
@@ -2776,7 +2893,8 @@ static pid_t spawn(hull_machine *m, const char *kernel, const char *modules_dir,
 	         m->readonly_root || (m->overlay && m->upper == NULL && m->export == NULL) ?
 	         ",readonly=on" : "");
 
-	argv[n++] = m->arm64 ? "qemu-system-aarch64" : m->riscv64 ? "qemu-system-riscv64" :
+	argv[n++] = m->emmc_path != NULL ? m->emmc_qemu :
+	            m->arm64 ? "qemu-system-aarch64" : m->riscv64 ? "qemu-system-riscv64" :
 	            m->s390x ? "qemu-system-s390x" : m->arm ? "qemu-system-arm" :
 	            m->ppc64le ? m->ppc_qemu : "qemu-system-x86_64";
 	argv[n++] = "-nodefaults";
@@ -2824,6 +2942,29 @@ static pid_t spawn(hull_machine *m, const char *kernel, const char *modules_dir,
 	if (m->iommu) {
 		argv[n++] = "-device";
 		argv[n++] = "intel-iommu,intremap=on,caching-mode=on";
+	}
+	/* The eMMC, on its own SDHCI controller: written through qemu's
+	 * block layer, cache=directsync, so a write the guest was told is
+	 * done is in the file when qemu is killed. */
+	if (m->emmc_path != NULL) {
+		char path[4300];
+
+		escaped(path, sizeof path, m->emmc_path);
+		snprintf(m->emmc_drive, sizeof m->emmc_drive, "if=none,id=emmc0,format=raw,cache=directsync,file=%s",
+		         path);
+		if (m->emmc_rpmb != 0ull)
+			snprintf(m->emmc_device, sizeof m->emmc_device,
+			         "emmc,drive=emmc0,boot-partition-size=%llu,rpmb-partition-size=%llu",
+			         m->emmc_boot, m->emmc_rpmb);
+		else
+			snprintf(m->emmc_device, sizeof m->emmc_device, "emmc,drive=emmc0,boot-partition-size=%llu",
+			         m->emmc_boot);
+		argv[n++] = "-device";
+		argv[n++] = "sdhci-pci";
+		argv[n++] = "-drive";
+		argv[n++] = m->emmc_drive;
+		argv[n++] = "-device";
+		argv[n++] = m->emmc_device;
 	}
 	/* Each NOR flash, the file mapped shared, so the guest's stores are
 	 * the file's; in the media's order, which the agent finds them in. */
@@ -2918,6 +3059,8 @@ static pid_t spawn(hull_machine *m, const char *kernel, const char *modules_dir,
 	if (m->flash_count != 0u)
 		snprintf(m->append + strlen(m->append), sizeof m->append - strlen(m->append),
 		         " hull.flash=%u", m->flash_count);
+	if (m->emmc_path != NULL)
+		snprintf(m->append + strlen(m->append), sizeof m->append - strlen(m->append), " hull.emmc=1");
 	argv[n++] = m->append;
 	argv[n++] = "-device";
 	argv[n++] = "virtio-serial-pci";
@@ -3490,7 +3633,7 @@ static int micro_fits(const hull_machine *m, char *kernel, size_t cap)
 	unsigned    transports = MICROVM_FIXED + m->volume_count + m->segment_count;
 
 	if (m->profile_full || m->sleep || m->iommu || m->arm64 || m->riscv64 || m->s390x || m->arm ||
-	    m->emu || m->screen || m->flash_count != 0u ||
+	    m->emu || m->screen || m->flash_count != 0u || m->emmc_path != NULL ||
 	    m->device_count != 0u ||
 	    m->transport == 3 ||
 	    transports > MICROVM_TRANSPORTS || !qemu_has_microvm())
@@ -6551,7 +6694,9 @@ static const hull_cap_entry entries[] = {
 	  "a NOR flash, (type nor): the image: file the guest's /dev/mtdN, phram over memory shared "
 	  "with the file, so a machine killed mid-write is a power cut to flash; x86 on q35 or "
 	  "arm64 on virt, hull's own kernel taking UBI too", NULL },
-	{ "media.image",        HULL_SUP_NATIVE,   "the flash's contents, a file of a power of two from 1 MiB", NULL },
+	{ "media.image",        HULL_SUP_NATIVE,   "the flash's or eMMC's contents, a file", NULL },
+	{ "media.boot",         HULL_SUP_NATIVE,   "an eMMC's two boot partitions, each this large; 4M", NULL },
+	{ "media.rpmb",         HULL_SUP_NATIVE,   "an eMMC's RPMB area, this large; none where not given", NULL },
 	{ "media.dir",          HULL_SUP_REJECTED, "a flash's contents are an image: file, written in place", NULL },
 	{ "media.tar",          HULL_SUP_REJECTED, "a flash's contents are an image: file, written in place", NULL },
 	{ "media.pack",         HULL_SUP_REJECTED, "a flash's contents are an image: file, written in place", NULL },
@@ -6682,7 +6827,7 @@ static const char *const qemu_arches[] = { "amd64", "arm64", "riscv64", "s390x",
                                              NULL };
 
 /* A vm's media: NOR flash (section 3.15). */
-static const char *const qemu_media[] = { "nor", NULL };
+static const char *const qemu_media[] = { "nor", "emmc", NULL };
 
 static const hull_capabilities caps = {
 	.struct_size    = sizeof (hull_capabilities),

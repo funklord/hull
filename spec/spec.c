@@ -551,6 +551,10 @@ static const key medium_keys[] = {
 	{ .name = "type",   .type = SYMBOL, .required = 1, .value = identifier },
 	{ .name = "source", .type = STRING, .required = 1, .value = medium_source },
 	{ .name = "size",   .type = STRING, .value = size },
+	/* An eMMC's hardware partitions (project.md section 3.15): each of
+	 * its two boot partitions, and its RPMB area, this large. */
+	{ .name = "boot",   .type = STRING, .value = size },
+	{ .name = "rpmb",   .type = STRING, .value = size },
 };
 static const schema medium = TABLE(medium_keys);
 

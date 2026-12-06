@@ -505,6 +505,27 @@ static void flash_params(char *out, size_t cap)
 		say("flash", "fewer ivshmem devices than hull.flash says");
 }
 
+/*
+ * An eMMC the engine gives, hull.emmc=1 (project.md section 3.15): its
+ * card is found by the SD bus a moment after its driver loads, so the
+ * workload waits for mmcblk0 and its boot partitions -- a program run at
+ * once found none (check-qemu, 2026-12-06). Ten seconds at most, said if
+ * it is not there by then.
+ */
+static void emmc_ready(void)
+{
+	char value[8];
+
+	if (!cmdline_value("hull.emmc", value, sizeof value) || strcmp(value, "1") != 0)
+		return;
+	for (int tries = 0; tries < 200; tries++) {
+		if (access("/sys/block/mmcblk0", F_OK) == 0 && access("/dev/mmcblk0boot0", F_OK) == 0)
+			return;
+		usleep(50000);
+	}
+	say("emmc", "no mmcblk0 within ten seconds");
+}
+
 static void load_modules(void)
 {
 	FILE *list = fopen("/hull/modules", "r");
@@ -3727,6 +3748,7 @@ int main(int argc, char **argv)
 		}
 	}
 	load_modules();
+	emmc_ready();
 	hibernation();
 	{
 		FILE *boot = fopen("/hull/boot", "r");

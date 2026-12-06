@@ -346,6 +346,44 @@ head -c 64 "$root/nor.img" | grep -aq '^flash-kept-this$' ||
 cases=$((cases + 1))
 timeout 10 "$hull" ps 2>/dev/null | grep -Eq '^norvm .* exited$' ||
 	fail "norvm: not ended by its power cut" "$(timeout 10 "$hull" ps 2>&1)"
+# An eMMC (section 3.15), where `make qemu-emmc` has built the qemu that
+# has one: mmcblk0 with its two 1 MiB boot partitions, the image holding
+# them before the user area, a line told the user area there after a
+# power cut, cache=directsync keeping what was written.
+if [ -x "$(dirname "$hull")/qemu-emmc/build/qemu-system-x86_64" ]; then
+	truncate -s 0 "$root/emmc.img"
+	truncate -s $((16 * 1048576 + 2 * 1048576)) "$root/emmc.img"
+	conf emmcvm '(backend vm) (mutable overlay) (hostname "emmcvm")' \
+		'(media (medium (type emmc) (source "image:./emmc.img") (boot "1M")))' \
+		'(command "/probe" "read" "/sys/block/mmcblk0boot0/size" "read" "/sys/block/mmcblk0/size"' \
+		'"tell" "/dev/mmcblk0" "emmc-kept-this" "ticks" "3000")'
+	name=emmcvm
+	(cd / && timeout 120 "$hull" run -f "$root/emmcvm.conf" > "$root/emmcvm.out" 2>&1) &
+	tries=0
+	until dd if="$root/emmc.img" bs=1048576 skip=2 count=1 2>/dev/null | head -c 64 | grep -aq emmc-kept-this ||
+	      [ "$tries" -ge 90 ]; do
+		tries=$((tries + 1))
+		sleep 1
+	done
+	out=$(timeout 30 "$hull" stop --power-cut emmcvm 2>&1)
+	got=$?
+	has 0 ''
+	wait
+	out=$(cat "$root/emmcvm.out")
+	got=0
+	has 0 '^read=2048$'
+	has 0 '^read=32768$'
+	cases=$((cases + 1))
+	dd if="$root/emmc.img" bs=1048576 skip=2 count=1 2>/dev/null | head -c 64 | grep -aq '^emmc-kept-this$' ||
+		fail "emmcvm: the line told the user area is not past the boot partitions after a cut" \
+			"$(od -c -N 32 -j 2097152 "$root/emmc.img")"
+	conf emmcbad '(backend vm) (media (medium (type emmc) (source "image:./emmcvm.conf")))'
+	boot emmcbad
+	name=emmcbad
+	has 125 'power of two'
+else
+	printf 'qemu: an eMMC not tried: `make qemu-emmc` has not built its qemu\n'
+fi
 conf norbad '(backend vm) (media (medium (type nor) (source "image:./norvm.conf")))'
 boot norbad
 name=norbad

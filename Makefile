@@ -345,7 +345,7 @@ DOCKER_TEST_FILES = $(addprefix $(BUILD_DIR)/test/docker/, run.conf vol.conf vol
 
 # What test/qemu_test.sh writes.
 QEMU_TEST_FILES = $(addprefix $(BUILD_DIR)/test/qemu/, run.conf vbuilt.conf die.conf nope.conf write.conf \
-                  nor.img norvm.conf norvm.out norbad.conf a64nor.img a64nor.conf \
+                  nor.img norvm.conf norvm.out norbad.conf a64nor.img a64nor.conf emmc.img emmcvm.conf emmcvm.out emmcbad.conf \
                   readonly.conf vol.conf volro.conf trap.conf trap.out wait.conf kept.conf \
                   emu.conf execd.conf held.out vheld.conf vheld.err vstuck.conf xtrap.out xstop.out net.conf listen.out brief.conf \
                   ports.conf ports.out client.out vbridged.conf vbridge2.conf vbrnamed.conf relay-resolv.conf fakedns.py taken.conf udp.conf udp.out dial.conf dial.out sshed.conf sshed.out home/.ssh/config keep.conf \
@@ -447,7 +447,7 @@ TEST_BINS = $(BUILD_DIR)/test/sexpr_test $(BUILD_DIR)/test/framing_test \
 
 CPPFLAGS += -I. -Isexpr -Iagent -Ispec -Iplan -Iengine -Istore -Ioci -Icli -Icore -I$(GEN_DIR) -I$(SITU_DIR)/runtime/c
 
-.PHONY: esp-qemu-lora check-tsan
+.PHONY: esp-qemu-lora check-tsan qemu-emmc
 .PHONY: all install uninstall deb deb-clean screenshots gui check-gui kernel limine nss root install-root check check-docker check-pc check-android check-cuttlefish check-hw check-broker check-broker-wire check-virtiofs check-images check-legacy check-windows kernel-check kernel-cves check-remote check-qemu check-screen check-86box check-arm64-host check-riscv64-host check-s390x-host check-ppc64le-host check-root check-systemd check-vfio check-disk check-usb check-usbredir check-vhost vhost-device dosemu2 cross-ppc64le qemu-ppc check-board check-sanitize sanitize-run check-fuzz check-flip test vectors style style-source style-tool style-docs contract hooks clean help install-nss install-apparmor FORCE
 
 # The software: hull, and the agent its vm and emu engines boot. The NSS
@@ -787,6 +787,32 @@ kernel-check:
 # stable, in a file the config compiles. The records, a shallow clone of
 # vulns.git, are kept in $(BUILD_DIR)/kernel/vulns and brought up to date.
 KERNEL_VULNS = $(BUILD_DIR)/kernel/vulns
+# qemu with a command-line eMMC (project.md section 3.15): 10.2 made it
+# creatable and gave it RPMB; a host on an older one -- Debian 13's 10.0 --
+# gets this, beside hull, which a machine of (medium (type emmc)) runs.
+# The tarball pinned by the sha256 of the copy first fetched.
+QEMU_EMMC_VERSION = 11.1.4
+QEMU_EMMC_SHA256  = 2ec793f6eb71425797906837e05f7539df2ba580810d5bcfcbb06f2dc9b07458
+QEMU_EMMC_DIR     = $(BUILD_DIR)/qemu-emmc
+QEMU_EMMC_TAR     = $(QEMU_EMMC_DIR)/qemu-$(QEMU_EMMC_VERSION).tar.xz
+QEMU_EMMC_BIN     = $(QEMU_EMMC_DIR)/build/qemu-system-x86_64
+qemu-emmc: $(QEMU_EMMC_BIN)
+
+$(QEMU_EMMC_TAR):
+	@mkdir -p '$(@D)'
+	curl -sSfL -o '$@.part' 'https://download.qemu.org/qemu-$(QEMU_EMMC_VERSION).tar.xz'
+	echo '$(QEMU_EMMC_SHA256)  $@.part' | sha256sum -c --quiet
+	mv '$@.part' '$@'
+
+$(QEMU_EMMC_BIN): $(QEMU_EMMC_TAR)
+	test -d '$(QEMU_EMMC_DIR)/src' || { mkdir -p '$(QEMU_EMMC_DIR)/src' && \
+		tar -xf '$(QEMU_EMMC_TAR)' -C '$(QEMU_EMMC_DIR)/src' --strip-components=1; }
+	mkdir -p '$(QEMU_EMMC_DIR)/build'
+	cd '$(QEMU_EMMC_DIR)/build' && test -f build.ninja || ../src/configure \
+		--target-list=x86_64-softmmu,aarch64-softmmu --disable-werror --disable-docs > configure.log
+	ninja -C '$(QEMU_EMMC_DIR)/build' -j $(ESP_QEMU_JOBS) qemu-system-x86_64 qemu-system-aarch64
+	touch '$@'
+
 kernel-cves: $(KERNEL_BIN)
 	if [ -d '$(KERNEL_VULNS)/.git' ]; then \
 		git -C '$(KERNEL_VULNS)' fetch -q --depth 1 origin && git -C '$(KERNEL_VULNS)' reset -q --hard FETCH_HEAD; \
