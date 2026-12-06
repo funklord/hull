@@ -118,6 +118,17 @@ int hull_hostdev_usb_drivers(const char *sysfs, const char *port, const char *al
                              char *names, size_t name_cap, unsigned count);
 
 /*
+ * The modules that drive the PCI device `address` below `sysfs` once it is
+ * a guest's, by its modalias matched against `aliases`, a modules.alias, as
+ * udev would load them on the host -- a ConnectX-3 VF's mlx4_core -- and
+ * each one's companion that its driver would ask modprobe for, which a
+ * guest's initramfs has not: mlx4_core's mlx4_en. Into `names` as for USB;
+ * how many, or -1 where `aliases` cannot be read.
+ */
+int hull_hostdev_pci_drivers(const char *sysfs, const char *address, const char *aliases,
+                             char *names, size_t name_cap, unsigned count);
+
+/*
  * `owner`'s devices held for it alone while it runs: a USB device, which
  * qemu takes from the host's driver, and a serial or parallel port, whose
  * bytes two machines would share. A node of (node ...) may be shared,

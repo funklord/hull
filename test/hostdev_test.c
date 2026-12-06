@@ -194,6 +194,33 @@ int main(void)
 			fail("drivers with no modules.alias", "not -1");
 	}
 
+	/* A PCI device's driver once it is a guest's, by its modalias: a
+	 * ConnectX-3 VF, mlx4_core, and the mlx4_en it would ask modprobe for,
+	 * which a guest's initramfs has not; a USB alias not taken for it. */
+	{
+		FILE *out = fopen(aliases, "w");
+		char  names[4][64];
+		int   n;
+
+		put(root, "0000:05:00.1", "modalias", "pci:v000015B3d00001004sv000015B3sd000061B0bc02sc00i00\n");
+		if (out != NULL) {
+			fputs("alias usb:v15B3p*d*dc*dsc*dp*ic*isc*ip*in* not_pci\n"
+			      "alias pci:v000015B3d00001004sv*sd*bc*sc*i* mlx4_core\n"
+			      "alias pci:v000015B3d00001007sv*sd*bc*sc*i* mlx4_core\n"
+			      "alias pci:v00008086d*sv*sd*bc*sc*i* not_this\n", out);
+			fclose(out);
+		}
+		cases++;
+		n = hull_hostdev_pci_drivers(root, "0000:05:00.1", aliases, &names[0][0], sizeof names[0], 4u);
+		if (n != 2 || strcmp(names[0], "mlx4_core") != 0 || strcmp(names[1], "mlx4_en") != 0) {
+			snprintf(why, sizeof why, "%d: %s %s", n, n > 0 ? names[0] : "", n > 1 ? names[1] : "");
+			fail("a ConnectX-3 VF's drivers, mlx4_core and its mlx4_en", why);
+		}
+		cases++;
+		if (hull_hostdev_pci_drivers(root, "0000:09:00.0", aliases, &names[0][0], sizeof names[0], 4u) != 0)
+			fail("drivers of a PCI device not there", "some");
+	}
+
 	/* A node, and a link to one, as /dev/serial/by-id is. */
 	if (access("/dev/net/tun", R_OK | W_OK) == 0) {
 		cases++;

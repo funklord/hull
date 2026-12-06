@@ -619,6 +619,20 @@ static int agent_path(char *out, size_t cap, const char *arch);
 static int help_text(const char *program, const char *first, const char *second, char *text,
                      size_t cap);
 
+/* Whether a PCI device is the machine's, by VFIO: its driver is the
+ * host's kernel's, a NIC's above all, which hull's own kernel has none of
+ * -- so such a machine boots the host's (section 4.13). So does one of
+ * (iommu true), whose point is a guest that gives a device to VFIO, which
+ * hull's kernel has neither IOMMU nor VFIO for: check-vfio's guest found
+ * its NIC in no IOMMU group once vmlinux-hull was built beside hull. */
+static int has_pci(const hull_machine *m)
+{
+	for (unsigned i = 0u; i < m->device_count; i++)
+		if (m->device[i].kind == HULL_DEVICE_PCI)
+			return 1;
+	return 0;
+}
+
 /* A size as the spec writes one, "4M", in bytes; 0 for none or junk. */
 static unsigned long long size_of(const char *text)
 {
@@ -1992,6 +2006,18 @@ static const char *write_initramfs(const hull_machine *m, const char *modules, i
 			got = hull_hostdev_usb_drivers(HULL_SYSFS_USB, d->host.port, aliases,
 			                               &drivers[extra_count][0], sizeof drivers[0],
 			                               MAX_MODULES - extra_count);
+			for (int k = 0; k < got; k++, extra_count++)
+				extra[extra_count] = drivers[extra_count];
+		} else if (d->kind == HULL_DEVICE_PCI && load_modules) {
+			/* Its driver by its modalias, as udev would load it on the
+			 * host: a ConnectX-3 VF's mlx4_core, and the mlx4_en it asks
+			 * modprobe for, which the initramfs has not. */
+			char aliases[600];
+			int  got;
+
+			snprintf(aliases, sizeof aliases, "%s/modules.alias", modules);
+			got = hull_hostdev_pci_drivers(HULL_SYSFS_PCI, d->path, aliases, &drivers[extra_count][0],
+			                               sizeof drivers[0], MAX_MODULES - extra_count);
 			for (int k = 0; k < got; k++, extra_count++)
 				extra[extra_count] = drivers[extra_count];
 		} else if (d->kind == HULL_DEVICE_SERIAL) {
@@ -5226,7 +5252,7 @@ static hull_status qemu_start(hull_core *core, hull_machine *m, hull_error *erro
 	 * sound, and a vm with (display vnc) on it had no output of its own
 	 * (2026-11-20, the first check-qemu with the kernel built since). */
 	if (!m->kernel_hull && !m->kernel_fetched && m->kernel_path == NULL && !m->kernel_image &&
-	    !m->profile_full && !m->sleep && !m->screen && !m->sound && !m->riscv64 && !m->s390x &&
+	    !m->profile_full && !m->sleep && !m->screen && !m->sound && !has_pci(m) && !m->iommu && !m->riscv64 && !m->s390x &&
 	    !m->arm && !m->ppc64le &&
 	    agent_path(kbuf, sizeof kbuf, host_arch()) && strrchr(kbuf, '/') != NULL) {
 		snprintf(strrchr(kbuf, '/'), sizeof kbuf - (size_t)(strrchr(kbuf, '/') - kbuf),

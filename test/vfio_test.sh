@@ -61,6 +61,7 @@ cat > "$root/nested.sh" <<'NESTED'
 for d in /sys/bus/pci/devices/*; do
 	grep -q '^0x0200' "$d/class" || continue
 	echo nic=seen
+	echo "nic.driver=$(basename "$(readlink "$d/driver")" 2>/dev/null)"
 	up=$(basename "$(dirname "$(readlink -f "$d")")")
 	case $up in
 	pci*) echo "nic.under=root-bus" ;;
@@ -168,6 +169,10 @@ printf '%s\n' "$nested" | grep -qx 'nic=seen' &&
 	fail "a nested vm was not given the device" "$out"
 # Behind a PCIe root port (class 0x060400, a PCI bridge), not on the root bus.
 cases=$((cases + 1))
+# A driver bound to it in the nested guest, found by its modalias as udev
+# would: the guest's network card is a network card there.
+printf '%s\n' "$nested" | grep -Eq '^nic.driver=[a-z0-9_-]+$' ||
+	fail "a nested vm's device had no driver" "$out"
 printf '%s\n' "$nested" | grep -qx 'nic.under=0x060400' ||
 	fail "a nested vm's device was not behind a root port of its own" "$out"
 # A pc machine, Windows' kind, given it: its qemu holding the group.

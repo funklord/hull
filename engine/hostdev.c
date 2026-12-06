@@ -431,6 +431,51 @@ int hull_hostdev_usb_drivers(const char *sysfs, const char *port, const char *al
 	return (int)found;
 }
 
+int hull_hostdev_pci_drivers(const char *sysfs, const char *address, const char *aliases,
+                             char *names, size_t name_cap, unsigned count)
+{
+	/* A driver's modules it asks modprobe for itself, by request_module,
+	 * named here since a guest's initramfs has no modprobe. */
+	static const char *const companions[][2] = { { "mlx4_core", "mlx4_en" } };
+	char     wanted[256];
+	unsigned found = 0u;
+	FILE    *in = fopen(aliases, "re");
+	char     line[1024];
+
+	if (in == NULL)
+		return -1;
+	if (!read_line(sysfs, address, "modalias", wanted, sizeof wanted)) {
+		fclose(in);
+		return 0;
+	}
+	while (fgets(line, sizeof line, in) != NULL) {
+		char *pattern;
+		char *module;
+		int   match;
+
+		if (strncmp(line, "alias pci:", 10u) != 0)
+			continue;
+		pattern = line + 6;
+		module = strchr(pattern, ' ');
+		if (module == NULL)
+			continue;
+		*module++ = '\0';
+		module[strcspn(module, "\n")] = '\0';
+		match = fnmatch(pattern, wanted, 0) == 0;
+		for (unsigned i = 0u; i < found && match; i++)
+			match = strcmp(names + i * name_cap, module) != 0;
+		if (match && found < count && strlen(module) < name_cap)
+			snprintf(names + (found++) * name_cap, name_cap, "%s", module);
+	}
+	fclose(in);
+	for (unsigned i = 0u, had = found; i < had; i++)
+		for (size_t c = 0u; c < sizeof companions / sizeof companions[0]; c++)
+			if (strcmp(names + i * name_cap, companions[c][0]) == 0 && found < count &&
+			    strlen(companions[c][1]) < name_cap)
+				snprintf(names + (found++) * name_cap, name_cap, "%s", companions[c][1]);
+	return (int)found;
+}
+
 /* --- held ---------------------------------------------------------------- */
 
 #define MAX_CLAIMS 64u
