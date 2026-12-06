@@ -1373,7 +1373,7 @@ At the holder's asking (2026-11-09), modelled on VirtualBox's manager. One Qt Wi
 |---|---|
 | Machine list | machines added (a `hull.conf` each, one row per machine of a `(machines …)` file, compose file or Vagrantfile), each `~/hull/NAME/hull.conf`, and every machine the core holds; kind, state dot (desktop only), backend; right-click menu; double-click or Enter starts a stopped one, shows a running one's screen |
 | Details tab | VirtualBox's sections, a line only where the machine says something: General, System, Display, Storage, Network; then Plan, `hull plan --explain`'s verdict per field (`LINE:COL FIELD: VERDICT`) |
-| Screen tab | desktop only: the selected running machine's local display, or where it has none its `(display vnc)` by hull-gui's own VNC client -- a phone's clicks and drags its taps and swipes; Detach opens it in its own window |
+| Screen tab | desktop only, shown on Start for a machine whose screen it is (since 2026-12-06), as VirtualBox opens a machine's window: the selected running machine's local display, or where it has none its `(display vnc)` by hull-gui's own VNC client -- a phone's clicks and drags its taps and swipes; Detach opens it in its own window |
 | Output tab | a run started here, else the core's log, followed |
 | Usage tab | `stats` every 2 s: CPU, io, Pss |
 | Network tab | the plan's segments, each port's counters; impair, tamper, inject, capture, Clear, Link Down, as `hull segment NAME VERB` |

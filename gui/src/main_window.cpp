@@ -1787,7 +1787,15 @@ void main_window::start()
 	});
 	run->start(hull, arguments);
 	show_output();
-	tabs->setCurrentWidget(output);
+	/* A machine whose screen is shown here, as VirtualBox's opens its
+	 * window: its Screen tab, the run's output a tab away -- where the
+	 * holder's Windows XP had shown only its sound card's complaints and
+	 * looked like a machine that had not started (2026-12-06). */
+	if (!on_terminal() && (explain.contains(QStringLiteral(": display.local: ")) ||
+	                       explain.contains(QStringLiteral(": display.vnc: "))))
+		tabs->setCurrentWidget(screen_tab);
+	else
+		tabs->setCurrentWidget(output);
 	rebuild();
 	/* The core lists it once the run has reached it. */
 	QTimer::singleShot(500, this, [this]() { refresh(); });
