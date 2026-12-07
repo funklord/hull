@@ -51,7 +51,7 @@ case $tree in
 */test/vfio/tree) rm -rf -- "$tree" ;;
 *) printf 'vfio: %s is not this suite'"'"'s tree\n' "$tree"; exit 1 ;;
 esac
-mkdir -p "$tree/dev" "$tree/proc"
+mkdir -p "$tree/dev" "$tree/proc" "$tree/sys"
 cp "$probe" "$tree/probe"
 
 # The nested vm's: the NIC seen, and what it sits under -- a PCIe root
@@ -191,6 +191,40 @@ kept=$(printf '%s\n' "$out" | sed -n '/^== kept/,/^status=/p')
 printf '%s\n' "$kept" | grep -q '^kept .*running' &&
 	printf '%s\n' "$kept" | grep -q "another running machine's" ||
 	fail "a taken-back vm's device was not held for it" "$out"
+
+# A device of this host's own, where an administrator has given one to
+# vfio-pci and its group's node to the user -- a ConnectX-3 VF on the
+# holder's (section 4.13) -- given to a vm: the guest's copy, behind its
+# root port at 0000:01:00.0, bound to the driver the engine loaded for it
+# by its modalias. Passed over, saying why, where the host has none, or
+# the user may lock too little, or VFIO would refuse its interrupts.
+real=
+for d in /sys/bus/pci/drivers/vfio-pci/0000:*; do
+	[ -e "$d" ] || continue
+	group=$(basename "$(readlink "$d/iommu_group" 2>/dev/null)")
+	[ -n "$group" ] && [ -r "/dev/vfio/$group" ] && [ -w "/dev/vfio/$group" ] || continue
+	real=$(basename "$d")
+	break
+done
+unsafe=$(cat /sys/module/vfio_iommu_type1/parameters/allow_unsafe_interrupts 2>/dev/null)
+if [ -z "$real" ]; then
+	printf 'vfio: no device of this host'"'"'s on vfio-pci that the user may open: a real one not tried\n'
+elif [ "$(ulimit -l)" != unlimited ] && [ "$(ulimit -l)" -lt 1310720 ]; then
+	printf 'vfio: %s not tried: the user may lock %s KiB, and a vm of 1G pins more\n' "$real" "$(ulimit -l)"
+elif ! grep -q 'IR-' /proc/interrupts && [ "$unsafe" != Y ]; then
+	printf 'vfio: %s not tried: this host does not remap interrupts and allow_unsafe_interrupts is %s\n' \
+		"$real" "$unsafe"
+else
+	mkdir -p "$root/realrun"
+	chmod 700 "$root/realrun"
+	printf '(machine (backend vm) (hostname "vfioreal") (source "dir:%s") (mutable overlay) (memory "1G") (network none) (devices (pci "%s")) (command "/probe" "read" "/sys/bus/pci/devices/0000:01:00.0/uevent"))\n' \
+		"$tree" "$real" > "$root/real.conf"
+	out=$(cd / && XDG_RUNTIME_DIR=$root/realrun HULL_CORE_IDLE=1 timeout 180 "$hull" run -f "$root/real.conf" 2>&1)
+	cases=$((cases + 1))
+	printf '%s\n' "$out" | grep -Eq '^read=DRIVER=[a-z0-9_-]+$' ||
+		fail "this host's $real given to a vm had no driver in the guest" "$out"
+	rm -rf "${root:?}/realrun"
+fi
 
 case $tree in
 */test/vfio/tree) rm -rf -- "$tree" ;;
