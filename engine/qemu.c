@@ -3629,6 +3629,27 @@ static void last_line(const hull_machine *m, const char *file, char *out, size_t
 	line = strrchr(text, '\n');
 	snprintf(out, cap, "%s", line != NULL ? line + 1 : text);
 	free(data);
+	/* VFIO's refusal of a host whose IOMMU does not remap interrupts --
+	 * Linux turns remapping off on Intel 5500/5520 chipsets for an
+	 * erratum, as on this project's ML350 G6 -- which qemu gives as
+	 * "Operation not permitted" and nothing more: the cause and root's
+	 * fix said, so the user is not left guessing at memlock or the node. */
+	if (strstr(out, "Failed to set iommu for container: Operation not permitted") != NULL) {
+		char  unsafe[8] = "";
+		FILE *f = fopen("/sys/module/vfio_iommu_type1/parameters/allow_unsafe_interrupts", "re");
+
+		if (f != NULL) {
+			if (fgets(unsafe, sizeof unsafe, f) == NULL)
+				unsafe[0] = '\0';
+			fclose(f);
+		}
+		if (unsafe[0] == 'N')
+			snprintf(out + strlen(out), cap - strlen(out),
+			         " -- this host's IOMMU does not remap interrupts, and VFIO refuses a device "
+			         "unless vfio_iommu_type1's allow_unsafe_interrupts is Y: root's to set, at "
+			         "/sys/module/vfio_iommu_type1/parameters/allow_unsafe_interrupts or by a "
+			         "modprobe option, a guest then able to forge interrupts to the host");
+	}
 }
 
 /* Whether this qemu has the machine: a distribution may leave it out, and
