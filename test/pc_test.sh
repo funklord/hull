@@ -359,12 +359,21 @@ until timeout 10 "$hull" ps 2>/dev/null | grep -q 'pc-spin .*running' || [ "$tri
 	sleep 0.1
 done
 began=$(date +%s)
-timeout 30 "$hull" stop pc-spin > /dev/null 2>&1
+timeout 30 "$hull" stop pc-spin > /dev/null 2>&1 &
+stop_pid=$!
+# Listed stopping through its grace, not running: hull-gui greys Stop and
+# says so by it, where a PC's stop had left it listed running.
+sleep 1
+during=$(timeout 10 "$hull" ps 2>/dev/null | awk '$1 == "pc-spin" { print $NF }')
+wait "$stop_pid"
 took=$(($(date +%s) - began))
 wait "$spin_pid"
 cases=$((cases + 1))
 [ "$took" -ge 3 ] && [ "$took" -le 8 ] ||
 	fail "a PC's stop waits its grace on the power button: took ${took}s" "$(cat "$root/spin.out")"
+cases=$((cases + 1))
+[ "$during" = stopping ] ||
+	fail "a PC is listed stopping through its grace: listed '$during'" "$(cat "$root/spin.out")"
 # A snapshot of the running machine, its memory with its disk, as
 # VirtualBox takes one: by its id, listed from its file while it runs,
 # restored and deleted on it; restored on the stopped machine, said to be

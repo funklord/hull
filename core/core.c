@@ -1000,6 +1000,11 @@ static void stop_machine(slot *s, int timeout_ms)
 		return;
 	}
 	pthread_detach(thread);
+	/* Stopping from now, whichever engine: a PC's, a phone's or a DOS
+	 * machine's stop never said so, and a PC given its grace to act on
+	 * its power button was listed running for all of it -- hull-gui's
+	 * Stop still offered, its Start refused when tried. */
+	snprintf(s->state, sizeof s->state, "stopping");
 }
 
 static void forget_machine(slot *s);
@@ -1127,10 +1132,19 @@ static void drain_list(event *e)
 		case EVENT_EXIT:
 			machine_exited(s, e->code, e->signal);
 			break;
-		case EVENT_STATE:
-			if (!s->exited)
+		case EVENT_STATE: {
+			int stopping;
+
+			pthread_mutex_lock(&stop_lock);
+			stopping = s->stops_live > 0u;
+			pthread_mutex_unlock(&stop_lock);
+			/* A stop under way is not undone by a state the engine
+			 * reported from before it, a boot's running among them. */
+			if (!s->exited && !(stopping && strcmp(e->state, "stopping") != 0 &&
+			                    strcmp(e->state, "stopped") != 0))
 				snprintf(s->state, sizeof s->state, "%s", e->state);
 			break;
+		}
 		case EVENT_GC:
 		case EVENT_GC_DONE:
 			break;  /* answered above */
