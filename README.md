@@ -162,7 +162,8 @@ the same address, reached the same way.
 hull run                    # in namespaces of its own, on the host's kernel
 hull run --backend vm       # the same machine, in a KVM guest
 hull run --backend emu      # the same, under TCG, with no KVM at all
-curl web.hull:8080          # the same address on each
+curl web.hull:8080          # the same address on each; the name once the NSS
+                            # module is installed (below), else hull ps gives it
 hull ssh web                # a shell in it, whichever it runs on
 ```
 
