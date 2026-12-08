@@ -2541,7 +2541,10 @@ static int prepare_run(options *o, const hull_registry *registry, hull_spec *spe
 	 * as `(screen ...)`, which sorts after root and before under, the
 	 * core's being whoever started it. None where DISPLAY is not set,
 	 * which the engine then says. */
-	if (memmem(plan.canonical, plan.canonical_length, "(7:display6:window)", 19u) != NULL &&
+	/* A phone's too, window or not: its emulator renders on the host's
+	 * GPU through the display, drawing nothing on it. */
+	if ((memmem(plan.canonical, plan.canonical_length, "(7:display6:window)", 19u) != NULL ||
+	     memmem(plan.canonical, plan.canonical_length, "(5:class6:mobile)", 17u) != NULL) &&
 	    add_screen(&plan) != 0) {
 		fprintf(stderr, "%s: %s: not run: its display does not fit in its plan\n", o->file,
 		        shown);

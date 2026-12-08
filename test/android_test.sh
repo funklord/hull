@@ -93,8 +93,8 @@ says "the plan writes the GPU's default in" "$(timeout 60 "$hull" plan --resolve
 printf '(machine (backend mobile) (source "%s") (tuning (mobile (gpu host))) (command "true"))\n' "$source" \
 	> "$root/gpu.conf"
 says "gpu host is native" "$(timeout 60 "$hull" plan --explain -f gpu.conf 2>&1)" 'mobile.gpu.host: native'
-says "gpu host with no window is refused at start, saying why" \
-	"$(timeout 60 "$hull" run -f gpu.conf 2>&1)" '(gpu host) renders through an X display'
+says "gpu host with no X display is refused at start, saying why" \
+	"$(env -u DISPLAY timeout 60 "$hull" run -f gpu.conf 2>&1)" '(gpu host) renders through an X display'
 printf '(machine (backend mobile) (source "%s") (tuning (mobile (gpu quantum))) (command "true"))\n' "$source" \
 	> "$root/badgpu.conf"
 says "a GPU of no such kind is refused" "$(timeout 60 "$hull" plan -f badgpu.conf 2>&1)" 'gpu'

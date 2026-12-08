@@ -77,6 +77,7 @@ struct hull_machine {
 	char           *state;           /* (mutable direct): the device, kept here; NULL a run's own */
 	char           *display;         /* (display window): the run's X display */
 	char           *xauthority;
+	char           *gl_display;      /* otherwise the run's X display, for the host GPU alone */
 	int             console_port;    /* the emulator's console; its adb is the next */
 	int             server_port;     /* the adb server of this machine's own */
 	pid_t           pid;             /* the emulator */
@@ -169,6 +170,7 @@ static void release(hull_machine *m)
 	free(m->state);
 	free(m->display);
 	free(m->xauthority);
+	free(m->gl_display);
 	pthread_mutex_destroy(&m->lock);
 	pthread_cond_destroy(&m->done_cond);
 	free(m);
@@ -465,9 +467,9 @@ static const char *read_plan(hull_machine *m, const hull_sexpr_doc *doc,
 	/* (tuning (mobile (gpu ...))): the plan writes auto in where it is
 	 * left out. The emulator's host GPU renders through an X display --
 	 * with none it fails, "Could not start renderer", measured 2026-12-01
-	 * -- so auto is the host's GPU for a phone with (display window) on a
-	 * host with a render node open to the user, else software; and host
-	 * without a display is refused below. */
+	 * -- so auto is the host's GPU for a phone whose run has an X display,
+	 * a window on it or not, on a host with a render node open to the
+	 * user, else software; and host without a display is refused below. */
 	int gpu_host = 0;
 
 	m->gpu = "auto";
@@ -546,6 +548,16 @@ static const char *read_plan(hull_machine *m, const hull_sexpr_doc *doc,
 				       "not set where hull ran";
 			}
 			m->xauthority = hull_access_value(doc, &screen, "xauthority");
+		} else if (hull_sexpr_first(doc, &top) && hull_access_find(doc, &top, "screen", &screen)) {
+			/* No window, but the run's X display: the host GPU renders
+			 * through it, drawing nothing on it, and the frame goes to
+			 * hull-gui as before -- where with no display at all the
+			 * emulator finds no EGL display and a phone in hull-gui was
+			 * drawn by SwiftShader on the CPU (measured 2026-12-08: an
+			 * RTX 3060 by OpenGL ES 3.1, booted in 57 s against 71-95). */
+			m->gl_display = hull_access_value(doc, &screen, "display");
+			if (m->gl_display != NULL)
+				m->xauthority = hull_access_value(doc, &screen, "xauthority");
 		}
 		free(display);
 	}
@@ -562,11 +574,12 @@ static const char *read_plan(hull_machine *m, const hull_sexpr_doc *doc,
 		free(network);
 		free(display);
 	} else if (strcmp(m->gpu, "auto") == 0)
-		m->gpu = m->display != NULL && access("/dev/dri/renderD128", R_OK | W_OK) == 0 ?
+		m->gpu = (m->display != NULL || m->gl_display != NULL) &&
+		         access("/dev/dri/renderD128", R_OK | W_OK) == 0 ?
 		         "host" : "swiftshader_indirect";
-	else if (gpu_host && m->display == NULL)
-		return "(gpu host) renders through an X display, and this phone has none: "
-		       "(display window) gives one, or (gpu software) renders on the CPU";
+	else if (gpu_host && m->display == NULL && m->gl_display == NULL)
+		return "(gpu host) renders through an X display, and this run has none: run it where "
+		       "DISPLAY is set, or (gpu software) renders on the CPU";
 	{
 		char *memory = hull_access_value(doc, machine, "memory");
 
@@ -1066,8 +1079,9 @@ static void child_env(const hull_machine *m, char **envp, char store[8][4400])
 	snprintf(store[5], sizeof store[5], "PATH=%s", path != NULL ? path : "/usr/bin:/bin");
 	for (; n < 6u; n++)
 		envp[n] = store[n];
-	if (m->display != NULL) {
-		snprintf(store[6], sizeof store[6], "DISPLAY=%s", m->display);
+	if (m->display != NULL || m->gl_display != NULL) {
+		snprintf(store[6], sizeof store[6], "DISPLAY=%s",
+		         m->display != NULL ? m->display : m->gl_display);
 		envp[n++] = store[6];
 		if (m->xauthority != NULL) {
 			snprintf(store[7], sizeof store[7], "XAUTHORITY=%s", m->xauthority);
@@ -3143,11 +3157,12 @@ static const hull_cap_entry entries[] = {
 	{ "memory",             HULL_SUP_NATIVE,   "the device's RAM, hw.ramSize, at least 1G; 4G where not given", NULL },
 	{ "cpus",               HULL_SUP_NATIVE,   "the device's cores, hw.cpu.ncore; 4 where not given", NULL },
 	{ "mobile.gpu.auto",    HULL_SUP_NATIVE,
-	  "the host's GPU for a phone with (display window) where a render node is open to the "
-	  "user, else software", NULL },
+	  "the host's GPU where the run has an X display and a render node is open to the user, "
+	  "else software", NULL },
 	{ "mobile.gpu.host",    HULL_SUP_NATIVE,
 	  "the host's GPU, by the emulator's OpenGL ES and Vulkan translators, through the "
-	  "window's X display: refused without (display window)", NULL },
+	  "run's X display, no window drawn on it unless (display window): refused where DISPLAY "
+	  "is not set", NULL },
 	{ "mobile.gpu.software", HULL_SUP_NATIVE, "SwiftShader, on the host's CPU", NULL },
 	{ "mobile.accel.auto",  HULL_SUP_NATIVE,   "KVM, which the emulator needs", NULL },
 	{ "mobile.accel.kvm",   HULL_SUP_NATIVE,   "KVM, which the emulator needs", NULL },
