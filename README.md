@@ -947,7 +947,8 @@ stage of a multi-stage file included, and
 `hull import docker-compose.yml` a `(machines …)` file, each saying what
 it could not translate. `hull up` runs a compose file in place, with no
 conversion step: it reads `compose.yaml` or `docker-compose.yml` from the
-directory, puts each network's services on a segment where they find each
+directory, pulls the images the store has not, as `docker compose up`
+does, puts each network's services on a segment where they find each
 other by name, starts each once what it `depends_on` is up -- healthy,
 where a healthcheck says so -- and says on stderr what it left out.
 

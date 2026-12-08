@@ -4912,6 +4912,75 @@ static int compose_builds(const options *o, const hull_registry *registry)
 	return status != 0;
 }
 
+static int pull(const char *name, const char *ref, const char *arch, int objects);
+
+/* A compose file's images the store has not, pulled as `docker compose
+ * up` pulls them: each service's (source "IMAGE") but a local one or a
+ * build's ref, which compose_builds() made. `hull run` of one machine
+ * still asks for `hull pull` first; a compose file names its images to be
+ * fetched, and a first `hull up` had stopped at "`hull pull` it first"
+ * for each. Said on stderr; 0, or 1 where one cannot be pulled. */
+static int compose_pulls(const options *o)
+{
+	char       *text = hull_import_compose(o->file, NULL);
+	const char *at;
+	int         status = 0;
+	hull_store  store;
+	int         opened = 0;
+
+	if (text == NULL)
+		return 1;
+	for (at = strstr(text, "(source \""); at != NULL && status == 0; at = strstr(at, "(source \"")) {
+		char        image[512];
+		char        hex[65];
+		char        why[512];
+		const char *end;
+		size_t      length;
+
+		at += strlen("(source \"");
+		end = strchr(at, '"');
+		if (end == NULL || (length = (size_t)(end - at)) == 0u || length >= sizeof image)
+			continue;
+		memcpy(image, at, length);
+		image[length] = '\0';
+		/* A tree of the user's, or a build's ref, is not a registry's;
+		 * nor import.c's word for a service with no image and no build,
+		 * which the planner refuses saying so. */
+		if (strcmp(image, "SET-A-SOURCE") == 0 || strncmp(image, "compose/", 8u) == 0 || strncmp(image, "dir:", 4u) == 0 ||
+		    strncmp(image, "media:", 6u) == 0 || strncmp(image, "image:", 6u) == 0 ||
+		    strncmp(image, "tar:", 4u) == 0 || strncmp(image, "pack:", 5u) == 0)
+			continue;
+		if (!opened) {
+			if (open_store(&store, 1) != 0) {
+				status = 1;
+				break;
+			}
+			opened = 1;
+		}
+		if (hull_store_resolve(&store, image, hex, why, sizeof why) == 0)
+			continue;
+		hull_store_close(&store);
+		opened = 0;
+		fprintf(stderr, "hull: up: pulling %s, which the store has not\n", image);
+		{
+			int out = dup(1);
+
+			fflush(stdout);
+			dup2(2, 1);
+			status = pull(image, image, NULL, 0) != 0;
+			fflush(stdout);
+			if (out >= 0) {
+				dup2(out, 1);
+				close(out);
+			}
+		}
+	}
+	if (opened)
+		hull_store_close(&store);
+	free(text);
+	return status;
+}
+
 /* A Vagrantfile's shell provisioners, each machine's a build on its box,
  * as compose_builds() builds a service: so a second `hull up` costs a look
  * where Vagrant would run them once and keep the machine. 0, or 1. */
@@ -10202,7 +10271,8 @@ int main(int argc, char **argv)
 	}
 	if (strcmp(command, "run") == 0) {
 		o.stream = stderr;
-		if (hull_import_is_compose(o.file) && compose_builds(&o, &registry) != 0)
+		if (hull_import_is_compose(o.file) &&
+		    (compose_builds(&o, &registry) != 0 || compose_pulls(&o) != 0))
 			return 125;
 		if (hull_vagrant_is_file(o.file) && vagrant_builds(&o, &registry) != 0)
 			return 125;
