@@ -326,6 +326,32 @@ wait "$keep" 2> /dev/null
 cases=$((cases + 1))
 [ "$(leftovers)" = 0 ] || fail "a stopped phone left its directory or emulator" "$(ls "$root/run/hull")"
 
+# Power Off, KILL to a phone with no command: its emulator's, as a PC's
+# goes to its emulator; it had been told done and left running.
+printf '(machine (backend mobile) (source "%s") (memory "3G"))\n' "$source" > "$root/off.conf"
+(cd "$root" && exec timeout 400 "$hull" run -f off.conf > "$root/off.out" 2>&1) &
+off=$!
+tries=0
+until timeout 10 "$hull" ps 2>/dev/null | grep -q " running" || [ "$tries" -ge 120 ]; do
+	tries=$((tries + 1))
+	sleep 1
+done
+off_id=$(timeout 10 "$hull" ps 2>/dev/null | awk '$NF == "running" { print $1; exit }')
+timeout 10 "$hull" kill -s KILL "$off_id" > /dev/null 2>&1
+tries=0
+while kill -0 "$off" 2> /dev/null && [ "$tries" -lt 30 ]; do
+	tries=$((tries + 1))
+	sleep 1
+done
+cases=$((cases + 1))
+if kill -0 "$off" 2> /dev/null; then
+	fail "KILL to a phone with no command ends it" "$(timeout 10 "$hull" ps 2>&1)"
+	timeout 60 "$hull" stop "$off_id" > /dev/null 2>&1
+fi
+wait "$off" 2> /dev/null
+cases=$((cases + 1))
+[ "$(leftovers)" = 0 ] || fail "a phone powered off left its directory or emulator" "$(ls "$root/run/hull")"
+
 # A phone whose data is kept: (mutable direct) with a state directory;
 # a first run writes a file in the phone, a second reads it back.
 printf '%s\n' "(machine (backend mobile) (source \"$source\") (memory \"3G\") (mutable direct)" \

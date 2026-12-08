@@ -5893,6 +5893,28 @@ static hull_status qemu_signal(hull_core *core, hull_machine *m, hull_stream *st
 	hull_msg msg = { 0 };
 
 	(void)core;
+	/* KILL to a machine whose agent cannot hear it -- still booting,
+	 * or its guest hung -- is the plug pulled: qemu's, as a PC's goes to
+	 * its emulator. It had been dropped, or refused as not running,
+	 * while hull-gui's Power Off said done. */
+	if (stream == NULL && signum == SIGKILL && !wait_done(m, 0)) {
+		int heard;
+
+		pthread_mutex_lock(&m->send_lock);
+		heard = m->started && m->connected;
+		pthread_mutex_unlock(&m->send_lock);
+		if (!heard) {
+			int has;
+
+			pthread_mutex_lock(&m->lock);
+			has = m->adopted || m->qemu > 0;
+			pthread_mutex_unlock(&m->lock);
+			if (has) {
+				kill_qemu(m);
+				return HULL_OK;
+			}
+		}
+	}
 	if (!m->started || wait_done(m, 0))
 		return fail(error, HULL_ERR_GONE, "the machine is not running");
 	for (unsigned i = 0u; i < sizeof signal_names / sizeof signal_names[0]; i++) {

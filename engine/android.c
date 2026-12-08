@@ -2755,9 +2755,20 @@ static hull_status android_signal(hull_core *core, hull_machine *m, hull_stream 
 			kill(stream->child, signum);
 		return HULL_OK;
 	}
+	/* The command's, while one runs; else the phone's own -- the
+	 * emulator, or each of Cuttlefish's processes -- as a PC's goes to
+	 * its emulator: hull-gui's Power Off of a phone with no command had
+	 * been told done and left it running. */
 	pthread_mutex_lock(&m->lock);
-	if (!m->done && m->shell > 0)
+	if (!m->done && m->shell > 0) {
 		kill(m->shell, signum);
+	} else if (!m->done && m->cuttlefish && m->netns[0] != '\0') {
+		int sig = signum;
+
+		each_in_namespace(m, signal_one, &sig);
+	} else if (!m->done && m->pid > 0) {
+		kill(m->pid, signum);
+	}
 	pthread_mutex_unlock(&m->lock);
 	return HULL_OK;
 }
