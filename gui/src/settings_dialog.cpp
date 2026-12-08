@@ -166,6 +166,14 @@ settings_dialog::settings_dialog(const QString &file_path, bool pc, const QStrin
 			    false, true);
 			fields.last().box->removeItem(0);
 		}
+		/* How long Stop waits on the guest's own shutdown before the plug
+		 * is pulled: Default is the PC's minute, which the core gives.
+		 * Last on its page, the keys to the fields above unchanged. */
+		page(QStringLiteral("System"));
+		add(QStringLiteral("Sh&utdown grace:"), { QStringLiteral("stop_grace") },
+		    { QStringLiteral("30s"), QStringLiteral("1m"), QStringLiteral("2m"), QStringLiteral("5m"),
+		      QStringLiteral("10m") },
+		    true, true);
 
 		/* Its disks and discs, as VirtualBox's Storage page: each record
 		 * shown by its type and source, a new one added by its image. */

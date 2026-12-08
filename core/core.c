@@ -949,16 +949,27 @@ static void wake_machine(slot *s)
 	snprintf(s->state, sizeof s->state, "running");
 }
 
-/* A plan's (stop_grace ...) in milliseconds, or the 10 seconds everything
- * else gets; at most the ten minutes a stop may ask. The spec has checked
- * its form: digits and one of s, m, h, d or w. */
+/* A plan's (stop_grace ...) in milliseconds, or its class's default: a
+ * minute for a PC, whose guest's own shutdown -- Windows' above all --
+ * takes longer than compose's 10 seconds, which everything else gets
+ * (the holder's word, 2026-12-08). At most the ten minutes a stop may
+ * ask. The spec has checked its form: digits and one of s, m, h, d or w. */
 static int stop_grace(hull_buf plan)
 {
 	hull_sexpr_doc  doc;
+	hull_sexpr_form top;
 	hull_sexpr_form machine;
 	char           *text;
 	long long       ms = 10000;
 
+	if (hull_sexpr_open(&doc, plan.data, plan.len, HULL_SEXPR_CANONICAL, NULL) == HULL_SEXPR_OK &&
+	    hull_sexpr_first(&doc, &top)) {
+		char *class_name = hull_access_value(&doc, &top, "class");
+
+		if (class_name != NULL && strcmp(class_name, "pc") == 0)
+			ms = 60000;
+		free(class_name);
+	}
 	if (hull_sexpr_open(&doc, plan.data, plan.len, HULL_SEXPR_CANONICAL, NULL) == HULL_SEXPR_OK &&
 	    hull_sexpr_first(&doc, &machine) && hull_access_find(&doc, &machine, "machine", &machine) &&
 	    (text = hull_access_value(&doc, &machine, "stop_grace")) != NULL) {

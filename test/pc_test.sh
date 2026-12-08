@@ -380,6 +380,29 @@ case $again in
 *"still stopping"*) ;;
 *) fail "a run of a PC still stopping says it is stopping" "$again" ;;
 esac
+
+# With no stop_grace, a PC's guest is given a minute, compose's ten
+# seconds being too short for Windows' own shutdown: still stopping at
+# fifteen, then powered off rather than waited out.
+conf '(hostname "pc-spin") (source "media:floppy")' \
+	'(media (medium (type floppy) (source "image:./spin.img")))'
+(cd "$root" && exec timeout 120 "$hull" run -f "$root/hull.conf" > "$root/spin.out" 2>&1) &
+spin_pid=$!
+tries=0
+until timeout 10 "$hull" ps 2>/dev/null | grep -q 'pc-spin .*running' || [ "$tries" -ge 100 ]; do
+	tries=$((tries + 1))
+	sleep 0.1
+done
+timeout 90 "$hull" stop pc-spin > /dev/null 2>&1 &
+stop_pid=$!
+sleep 15
+during=$(timeout 10 "$hull" ps 2>/dev/null | awk '$1 == "pc-spin" { print $NF }')
+timeout 10 "$hull" kill -s KILL pc-spin > /dev/null 2>&1
+wait "$stop_pid"
+wait "$spin_pid"
+cases=$((cases + 1))
+[ "$during" = stopping ] ||
+	fail "a PC's default grace outlasts ten seconds: listed '$during' at fifteen" "$(cat "$root/spin.out")"
 # A snapshot of the running machine, its memory with its disk, as
 # VirtualBox takes one: by its id, listed from its file while it runs,
 # restored and deleted on it; restored on the stopped machine, said to be
@@ -978,7 +1001,9 @@ printf '\353\376' > "$root/spin.bin"
 truncate -s 1M "$root/spin.img"
 dd if="$root/spin.bin" of="$root/spin.img" conv=notrunc status=none
 printf '\125\252' | dd of="$root/spin.img" bs=1 seek=510 conv=notrunc status=none
-conf '(source "media:disk") (media (medium (type disk) (source "image:./spin.img")))'
+# A grace of its own: the spin never acts on the button, and a PC's
+# default is a minute.
+conf '(source "media:disk") (stop_grace "2s") (media (medium (type disk) (source "image:./spin.img")))'
 timeout 60 "$hull" run -f "$root/hull.conf" > "$root/spin.out" 2>&1 &
 pid=$!
 sleep 2
