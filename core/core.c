@@ -3157,7 +3157,13 @@ static void handle_run(client *c, uint32_t ch, const hull_sexpr_doc *body)
 	}
 	s = find_machine(id);
 	if (s != NULL && !s->exited) {
-		send_error(c, ch, "a machine of that name is running");
+		/* One still stopping is said to be: a PC's guest given its grace
+		 * takes a while, and "running" sent its user looking for a
+		 * machine that was going. */
+		send_error(c, ch, strcmp(s->state, "stopping") == 0
+		                      ? "a machine of that name is still stopping: start it again "
+		                        "once it has stopped"
+		                      : "a machine of that name is running");
 		return;
 	}
 	if (!hull_msg_find(body, "plan", &plan_form)) {

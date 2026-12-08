@@ -365,6 +365,7 @@ stop_pid=$!
 # says so by it, where a PC's stop had left it listed running.
 sleep 1
 during=$(timeout 10 "$hull" ps 2>/dev/null | awk '$1 == "pc-spin" { print $NF }')
+again=$(cd "$root" && timeout 30 "$hull" run -f "$root/hull.conf" 2>&1)
 wait "$stop_pid"
 took=$(($(date +%s) - began))
 wait "$spin_pid"
@@ -374,6 +375,11 @@ cases=$((cases + 1))
 cases=$((cases + 1))
 [ "$during" = stopping ] ||
 	fail "a PC is listed stopping through its grace: listed '$during'" "$(cat "$root/spin.out")"
+cases=$((cases + 1))
+case $again in
+*"still stopping"*) ;;
+*) fail "a run of a PC still stopping says it is stopping" "$again" ;;
+esac
 # A snapshot of the running machine, its memory with its disk, as
 # VirtualBox takes one: by its id, listed from its file while it runs,
 # restored and deleted on it; restored on the stopped machine, said to be
