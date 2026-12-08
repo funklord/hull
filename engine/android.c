@@ -1719,6 +1719,25 @@ static void *run_machine(void *arg)
 	int               code = -1;
 
 	clock_gettime(CLOCK_MONOTONIC, &started);
+	/* The frame's link from the start, so that hull-gui shows the boot:
+	 * made once booted, a phone that took a minute and a half to boot
+	 * had been shown as one with no screen for all of it. The frame
+	 * itself appears once the emulator draws; the link waits for it. */
+	if (m->address[0] != '\0' && !m->cuttlefish) {
+		const char *runtime = getenv("XDG_RUNTIME_DIR");
+		char        frame[64];
+		char        parent[4200];
+
+		snprintf(frame, sizeof frame, "/dev/shm/videmulator%d", m->console_port);
+		if (runtime != NULL && runtime[0] == '/') {
+			snprintf(parent, sizeof parent, "%s/hull/phone", runtime);
+			mkdir(parent, 0700);
+			snprintf(m->screen_link, sizeof m->screen_link, "%s/%s", parent, m->address);
+			unlink(m->screen_link);
+			if (symlink(frame, m->screen_link) != 0)
+				m->screen_link[0] = '\0';
+		}
+	}
 	for (;;) {
 		pthread_mutex_lock(&m->lock);
 		int stopping = m->stopping;
@@ -1743,21 +1762,6 @@ static void *run_machine(void *arg)
 		if (now.tv_sec - started.tv_sec > m->boot_limit)
 			break;
 		nanosleep(&tick, NULL);
-	}
-	if (booted && m->address[0] != '\0' && !m->cuttlefish) {
-		const char *runtime = getenv("XDG_RUNTIME_DIR");
-		char        frame[64];
-		char        parent[4200];
-
-		snprintf(frame, sizeof frame, "/dev/shm/videmulator%d", m->console_port);
-		if (runtime != NULL && runtime[0] == '/') {
-			snprintf(parent, sizeof parent, "%s/hull/phone", runtime);
-			mkdir(parent, 0700);
-			snprintf(m->screen_link, sizeof m->screen_link, "%s/%s", parent, m->address);
-			unlink(m->screen_link);
-			if (symlink(frame, m->screen_link) != 0)
-				m->screen_link[0] = '\0';
-		}
 	}
 	/* adb's door (Goal 7): the phone's adb at its address, port 5555, the
 	 * serial ADDRESS:5555 to any adb by `adb connect` -- unless a port of

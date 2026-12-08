@@ -18,6 +18,7 @@
 #include <QProcess>
 #include <QTimer>
 
+#include <cerrno>
 #include <fcntl.h>
 #include <sys/mman.h>
 #include <sys/stat.h>
@@ -53,7 +54,9 @@ bool phone_view::open(QString *why)
 	struct stat      st;
 
 	if (fd < 0) {
-		*why = QStringLiteral("its frame cannot be opened");
+		*why = errno == ENOENT ? QStringLiteral("the phone is starting, and its emulator "
+		                                        "draws no frame yet")
+		                       : QStringLiteral("its frame cannot be opened");
 		return false;
 	}
 	if (fstat(fd, &st) != 0 || (size_t)st.st_size < HEADER) {

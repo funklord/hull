@@ -786,8 +786,12 @@ void main_window::update_screen_tab()
 {
 	const int     i = current();
 	const bool    showing = tabs->currentWidget() == screen_tab;
+	/* Live, not merely listed: an exited machine the core still lists
+	 * has no screen, and a view kept for it -- a phone's frame mapped
+	 * from its last run, a VNC link the server closed -- was kept on
+	 * through the next Start of the same id, the new run never shown. */
 	const bool    running = i >= 0 && i < rows.size() && rows[i].is_held &&
-	                        !rows[i].held.address.isEmpty();
+	                        state_live(rows[i].held.state) && !rows[i].held.address.isEmpty();
 	const QString id = running ? rows[i].id : QString();
 
 	if (embedded != nullptr && (!showing || id != embedded_id)) {
@@ -805,7 +809,8 @@ void main_window::update_screen_tab()
 	const QString phone = runtime + QStringLiteral("/hull/phone/") + rows[i].held.address;
 
 	/* A phone's screen: its frame in shared memory, touched by input. */
-	if (!runtime.isEmpty() && QFileInfo::exists(phone)) {
+	/* The link is made as the phone starts, before its frame is there. */
+	if (!runtime.isEmpty() && (QFileInfo(phone).isSymLink() || QFileInfo::exists(phone))) {
 		auto   *view = new phone_view(hull, id, phone, screen_tab);
 		QString why;
 
@@ -1734,6 +1739,12 @@ void main_window::start()
 	}
 	row        &r = rows[at];
 	QProcess   *run = new QProcess(this);
+
+	/* A view of the id's last run, if one is still up, is not this one's. */
+	if (embedded != nullptr && embedded_id == r.id) {
+		delete embedded;
+		embedded_id.clear();
+	}
 	QStringList arguments = { QStringLiteral("run"), QStringLiteral("-f"), r.added.file };
 
 	arguments << accept_arguments(r.accepted);
