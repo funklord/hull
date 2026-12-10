@@ -58,6 +58,8 @@ cat > "$root/disk.conf" <<'EOF'
                (source "dir:./tree"))))
 EOF
 
+sed 's/(filesystem ext4)/(filesystem btrfs) (compress "zstd:3")/' "$root/disk.conf" > "$root/btrfs.conf"
+
 # The guest's script, as its root. The drive's owner is root:disk 0660,
 # as a drive's is, until it is given to the user.
 cat > "$root/run.sh" <<EOF
@@ -90,6 +92,26 @@ mount -o ro "\${dev}p2" /tmp/m && echo mounted=yes
 as timeout 60 $hull disk write $root/disk.conf "\$dev" 2>&1
 echo "status=\$?"
 umount /tmp/m
+# btrfs, of which only what it holds is copied, on a drive full of what
+# an earlier owner left: the kernel mounts it and finds every sum right.
+echo "== btrfs"
+if mkfs.btrfs --help 2>&1 | grep -q -e --compress; then
+	tr '\\0' '\\377' < /dev/zero | dd of="\$dev" bs=1M count=300 iflag=fullblock status=none
+	# The tree the user's own here: on the share it is of other ids,
+	# which would want a range of the user's that the vm cannot map.
+	as cp -r $root/tree $root/btrfs.conf /tmp/home/
+	as timeout 120 $hull disk write /tmp/home/btrfs.conf "\$dev" 2>&1
+	echo "status=\$?"
+	blockdev --rereadpt "\$dev"
+	modprobe btrfs 2> /dev/null
+	mount -t btrfs "\${dev}p2" /tmp/m && cat /tmp/m/etc/motd
+	printf 'more\n' > /tmp/m/etc/more && sync
+	timeout 60 btrfs scrub start -B /tmp/m 2>&1
+	echo "scrub=\$?"
+	umount /tmp/m
+else
+	echo none
+fi
 losetup -d "\$dev"
 echo "== done"
 EOF
@@ -129,6 +151,14 @@ cases=$((cases + 1))
 section mounted | grep -qx 'mounted=yes' && section mounted | grep -q 'is mounted' &&
 	! section mounted | grep -qx 'status=0' ||
 	fail "a drive with a partition mounted was not refused" "$(section mounted)"
+if section btrfs | grep -qx none; then
+	printf 'disk-device: no mkfs.btrfs with --compress: btrfs is not tried\n'
+else
+	cases=$((cases + 1))
+	section btrfs | grep -qx 'status=0' && section btrfs | grep -qx 'on a drive' &&
+		section btrfs | grep -qx 'scrub=0' ||
+		fail "btrfs on a drive was not written, or the kernel did not take it" "$(section btrfs)"
+fi
 
 case $root in
 */test/disk-device) rm -rf -- "$root" ;;

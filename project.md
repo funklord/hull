@@ -485,6 +485,7 @@ One identity (the manifest / tree hash), three representations, converted lossle
   - `mkfs.btrfs --rootdir` as the user, no mount and no vm: it takes the owners it finds on disk, so it runs as root of a user namespace over an overlay where the tree's are given, which wants the user's range in `/etc/subuid` where any is not root's, and is refused without one. Compression wants a btrfs-progs with `--compress` (6.14 measured).
   - It takes no offset, so it is made in a sparse image at full size and what that holds is copied, also to a drive: btrfs reads nothing it did not write. Read back by comparing with the image, then `btrfs check` and `btrfs restore` of the image.
   - A part of a tree is a manifest of its own (`hull_store_part`), so tar, materialize and comparison take it as any.
+  - Measured on a drive too (`make check-disk`): one full of 0xFF first, mounted and scrubbed clean by the kernel.
   - Not the same bytes twice: mkfs.btrfs has times and ids of its own. File capabilities are left out, and said, as a materialized tree has none.
   - Refused: EXTLINUX on btrfs, which would want its install mounted and reads no zstd.
   - Rejected: a hull vm to make it, as EXTLINUX's, which would need KVM and a kernel with btrfs, where hull's own has none.
