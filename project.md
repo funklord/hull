@@ -461,14 +461,33 @@ One identity (the manifest / tree hash), three representations, converted lossle
 | `boot` | MBR code, the first 440 bytes (file of 440, 446 or 512) |
 | partition `size` | a size, or `rest` for the last |
 | `type` | `linux`, `efi`, `fat`, `bios`, `swap` |
-| `filesystem` | `ext2`/`3`/`4` (default), `vfat` (default for `efi`/`fat`), `none` |
-| `features`, `volume` | mke2fs `-O`, ext only; the label |
+| `filesystem` | `ext2`/`3`/`4` (default), `vfat` (default for `efi`/`fat`), `btrfs` (since 2026-12-10), `none` |
+| `features`, `volume` | `-O` of mke2fs or mkfs.btrfs; the label |
+| `compress` | btrfs: `zstd`, `zlib`, a level after a colon, or `lzo`: the tree's files as written here, not what the system writes later, which is its `compress=` mount option |
 | `source` | `dir:`, `tar:`, `pack:`, a stored ref |
-| `loader` | `syslinux` (FAT, via mtools); `extlinux` (ext, installed by a hull vm, needs KVM) |
+| `subtree` | a directory of the source, its contents the partition's root |
+| `without` | paths of the source left out; of a directory, what is in it, the directory kept to mount on |
+| `loader` | `syslinux` (FAT, via mtools); `extlinux` (ext, installed by a hull vm, needs KVM), in `/boot/extlinux`, or `/extlinux` of a partition whose `subtree` is `/boot` |
 
 - **Built in place:** each filesystem made at its offset straight onto the drive, no image copied (a copied image would leave old bytes under ext4's inode tables). Deterministic. EXTLINUX's partition is the exception, installed in an image and copied; onto an image file it is grown before the copy, since `resize2fs` on `FILE?offset=N` cuts a regular file to the filesystem's size, offset disregarded (fixed 2026-12-10: the disk came out short by what stood before the partition).
 - **Read back** after dropping the page cache: table, `e2fsck -fn`, each tree compared; a failing image is removed, a drive left and said.
 - **A drive is the user's to write or refused**, and refused while mounted or swap; re-reading the table is root's, which the write says.
+- **btrfs, with a `/boot` beside it, since 2026-12-10**, at the holder's asking for the same stick (inbox 20261210T1041Z):
+
+  ```scheme
+  (partitions
+    (partition (size "512M") (active true) (loader extlinux) (features "^64bit" "^metadata_csum")
+               (source "hprescue") (subtree "/boot"))
+    (partition (size "rest") (filesystem btrfs) (compress "zstd:3")
+               (source "hprescue") (without "/boot")))
+  ```
+
+  - `mkfs.btrfs --rootdir` as the user, no mount and no vm: it takes the owners it finds on disk, so it runs as root of a user namespace over an overlay where the tree's are given, which wants the user's range in `/etc/subuid` where any is not root's, and is refused without one. Compression wants a btrfs-progs with `--compress` (6.14 measured).
+  - It takes no offset, so it is made in a sparse image at full size and what that holds is copied, also to a drive: btrfs reads nothing it did not write. Read back by comparing with the image, then `btrfs check` and `btrfs restore` of the image.
+  - A part of a tree is a manifest of its own (`hull_store_part`), so tar, materialize and comparison take it as any.
+  - Not the same bytes twice: mkfs.btrfs has times and ids of its own. File capabilities are left out, and said, as a materialized tree has none.
+  - Refused: EXTLINUX on btrfs, which would want its install mounted and reads no zstd.
+  - Rejected: a hull vm to make it, as EXTLINUX's, which would need KVM and a kernel with btrfs, where hull's own has none.
 - **`hull media import` of a partitioned disk writes `disk.conf`**, so `hull disk write disk.conf DRIVE` remakes it -- equivalent, not exact (new filesystems; the exact disk is `hull media export`'s). An ext partition's owners and devices are not yet carried.
 - **Not yet:** GRUB; Mode 2 discs and §3.10's other gaps; owners beyond a stored tree's.
 

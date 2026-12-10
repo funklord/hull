@@ -93,6 +93,15 @@ int hull_store_commit_tar(hull_store *store, int fd, const char *arch, const cha
  * read whole and checked: its hex into `hex`. 0, or -1 with `why`. */
 int hull_store_resolve(hull_store *store, const char *name, char hex[65], char *why, size_t cap);
 
+/* Part of the tree `name` names, as a manifest of its own, stored and
+ * given no ref: what lies beneath the directory `under`, "" for all of it,
+ * and not what `without`, a NULL-ended list or NULL, names -- a directory
+ * itself stays, empty, as a place to mount on. Paths are the tree's own,
+ * `/boot`; one that is not in it is refused. Its hex into `hex`. 0, or -1
+ * with `why`. */
+int hull_store_part(hull_store *store, const char *name, const char *under,
+                    const char *const *without, char hex[65], char *why, size_t cap);
+
 /* For a pack (store/pack.c): a manifest's canonical bytes by name, freed
  * by the caller; an object by its digest, opened, and whether it is
  * executable; an object added from the next `size` bytes of `fd`, refused

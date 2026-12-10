@@ -2088,6 +2088,170 @@ done:
 	return result;
 }
 
+/* A tree's path as a spec names one, `/boot/`, into `out` as a manifest
+ * has it, `boot`. Whether it is one. */
+static int tree_path(const char *given, char *out, size_t cap)
+{
+	size_t length;
+
+	while (*given == '/')
+		given++;
+	length = strlen(given);
+	while (length > 0u && given[length - 1u] == '/')
+		length--;
+	if (length == 0u || length >= cap)
+		return 0;
+	memcpy(out, given, length);
+	out[length] = '\0';
+	return is_relative(out);
+}
+
+int hull_store_part(hull_store *store, const char *name, const char *under,
+                    const char *const *without, char hex[65], char *why, size_t cap)
+{
+	char            from[65];
+	char            top_dir[PATH_MAX] = "";
+	char          (*left)[PATH_MAX] = NULL;   /* what `without` names, and whether it was met */
+	int            *met = NULL;
+	size_t          left_count = 0u;
+	size_t          top_length;
+	int             top_met = under[0] == '\0';
+	uint8_t        *data = NULL;
+	size_t          length;
+	hull_sexpr_doc  doc;
+	hull_sexpr_form top;
+	hull_sexpr_form entries;
+	hull_sexpr_form entry;
+	hull_sexpr_form value;
+	buf             out = { 0 };
+	uint8_t        *digests = NULL;
+	size_t          digest_count = 0u, digest_room = 0u;
+	uint64_t        files = 0u, total = 0u, distinct = 0u;
+	int             more;
+	int             result = -1;
+
+	while (without != NULL && without[left_count] != NULL)
+		left_count++;
+	if (under[0] != '\0' && !tree_path(under, top_dir, sizeof top_dir))
+		return say(why, cap, under, "not a path beneath the tree's root");
+	top_length = strlen(top_dir);
+	if (left_count != 0u && ((left = calloc(left_count, sizeof *left)) == NULL ||
+	                         (met = calloc(left_count, sizeof *met)) == NULL)) {
+		free(left);
+		return say(why, cap, "out of memory", NULL);
+	}
+	for (size_t i = 0u; i < left_count; i++)
+		if (!tree_path(without[i], left[i], sizeof left[i])) {
+			say(why, cap, without[i], "not a path beneath the tree's root");
+			free(left);
+			free(met);
+			return -1;
+		}
+	flock(store->lock, LOCK_SH);
+	data = name_manifest(store, name, from, why, cap) == 0 ?
+	       read_manifest(store, from, &length, why, cap) : NULL;
+	if (data == NULL)
+		goto done;
+	if (!open_entries(&doc, data, length, &entries) || !hull_sexpr_first(&doc, &top) ||
+	    !find(&doc, &top, "schema", &value)) {
+		say(why, cap, name, "its manifest is not one");
+		goto done;
+	}
+	put(&out, data, entries.offset);
+	put_text(&out, "(7:entries");
+	more = hull_sexpr_child(&doc, &entries, &entry);
+	for (more = more && hull_sexpr_next(&doc, &entry, &entry); more;
+	     more = hull_sexpr_next(&doc, &entry, &entry)) {
+		char            path[PATH_MAX];
+		hull_sexpr_form kind, digest, size;
+		int             directory;
+		int             skip = 0;
+
+		if (!field(&doc, &entry, "path", &value) || value.content_length >= sizeof path ||
+		    !field(&doc, &entry, "kind", &kind)) {
+			say(why, cap, name, "an entry of its manifest has no path or no kind");
+			goto done;
+		}
+		memcpy(path, doc.data + value.content, value.content_length);
+		path[value.content_length] = '\0';
+		directory = hull_sexpr_is(&doc, &kind, "dir");
+		for (size_t i = 0u; i < left_count; i++) {
+			size_t n = strlen(left[i]);
+
+			if (strcmp(path, left[i]) == 0) {
+				met[i] = 1;
+				skip |= !directory;
+			} else if (strncmp(path, left[i], n) == 0 && path[n] == '/') {
+				skip = 1;
+			}
+		}
+		if (top_length != 0u) {
+			if (strcmp(path, top_dir) == 0)
+				top_met = directory;
+			if (strncmp(path, top_dir, top_length) != 0 || path[top_length] != '/')
+				continue;
+		}
+		if (skip)
+			continue;
+		/* The entry as it is, its path beneath `under` alone, which keeps
+		 * their order: every path here loses the same beginning. */
+		put(&out, data + entry.offset, value.offset - entry.offset);
+		put_atom(&out, path + (top_length != 0u ? top_length + 1u : 0u),
+		         strlen(path) - (top_length != 0u ? top_length + 1u : 0u));
+		put(&out, data + value.offset + value.extent,
+		    entry.offset + entry.extent - value.offset - value.extent);
+		files++;
+		if (!field(&doc, &entry, "object", &digest) || digest.content_length != 32u)
+			continue;
+		if (digest_count == digest_room) {
+			uint8_t *grown = realloc(digests, 32u * (digest_room = digest_room != 0u ?
+			                                         2u * digest_room : 256u));
+
+			if (grown == NULL) {
+				say(why, cap, "out of memory", NULL);
+				goto done;
+			}
+			digests = grown;
+		}
+		memcpy(digests + 32u * digest_count++, doc.data + digest.content, 32u);
+		if (field(&doc, &entry, "size", &size))
+			total += number(&doc, &size);
+	}
+	if (!top_met) {
+		say(why, cap, under, "no directory of the tree");
+		goto done;
+	}
+	for (size_t i = 0u; i < left_count; i++)
+		if (!met[i]) {
+			say(why, cap, without[i], "not in the tree");
+			goto done;
+		}
+	if (digest_count > 1u)
+		qsort(digests, digest_count, 32u, digest_order);
+	for (size_t i = 0u; i < digest_count; i++)
+		distinct += i == 0u || memcmp(digests + 32u * i, digests + 32u * (i - 1u), 32u) != 0;
+	put_text(&out, ")(6:schema1:1)(5:stats(10:file_count");
+	put_number(&out, files);
+	put_text(&out, ")(12:object_count");
+	put_number(&out, distinct);
+	put_text(&out, ")(10:total_size");
+	put_number(&out, total);
+	put_text(&out, ")))");
+	if (out.failed) {
+		say(why, cap, "out of memory", NULL);
+		goto done;
+	}
+	result = store_manifest(store, &out, hex, why, cap);
+done:
+	flock(store->lock, LOCK_UN);
+	free(data);
+	free(out.data);
+	free(digests);
+	free(left);
+	free(met);
+	return result;
+}
+
 int hull_store_hold(hull_store *store, char *why, size_t cap)
 {
 	char path[4200];

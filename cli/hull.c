@@ -7487,6 +7487,66 @@ static int snapshot(const char *verb, const char *file, const char *name)
 	return 0;
 }
 
+/* A partition's (subtree DIR) and (without PATH ...): its tree, `p->ref`,
+ * made the part they leave, which is how one tree fills two partitions,
+ * its /boot on its own and the rest beside it. 0, or an exit status, said. */
+static int partition_part(hull_spec *spec, const hull_sexpr_form *part,
+                          hull_disk_partition *p)
+{
+	hull_sexpr_form entry;
+	hull_sexpr_form value;
+	hull_store      store;
+	char            under[4096] = "";
+	char          **without = NULL;
+	size_t          count = 0u;
+	size_t          kept = 0u;
+	char            hex[65];
+	char            why[4400] = "";
+	int             status;
+
+	disk_text(spec, part, "subtree", under, sizeof under);
+	if (hull_spec_find(spec, part, "without", &entry) &&
+	    hull_sexpr_child(&spec->doc, &entry, &value))
+		while (hull_sexpr_next(&spec->doc, &value, &value))
+			count++;
+	if (under[0] == '\0' && count == 0u)
+		return 0;
+	if ((without = calloc(count + 1u, sizeof *without)) == NULL) {
+		fprintf(stderr, "hull: disk: out of memory\n");
+		return 1;
+	}
+	if (count != 0u && hull_sexpr_child(&spec->doc, &entry, &value))
+		while (kept < count && hull_sexpr_next(&spec->doc, &value, &value) &&
+		       (without[kept] = strndup((const char *)spec->doc.data + value.content,
+		                                value.content_length)) != NULL)
+			kept++;
+	if (kept != count) {
+		fprintf(stderr, "hull: disk: out of memory\n");
+		status = 1;
+	} else if ((status = open_store(&store, 1)) == 0) {
+		if (hull_store_part(&store, p->ref, under, (const char *const *)without, hex, why,
+		                    sizeof why) != 0) {
+			fprintf(stderr, "hull: disk: %s\n", why);
+			status = 1;
+		} else {
+			snprintf(p->ref, sizeof p->ref, "sha256:%s", hex);
+		}
+		hull_store_close(&store);
+	}
+	for (size_t i = 0u; i < kept; i++)
+		free(without[i]);
+	free(without);
+	/* The tree's /boot: a loader that goes in /boot/extlinux goes in this
+	 * partition's /extlinux. */
+	{
+		const char *name = under + strspn(under, "/");
+
+		p->boot_tree = strcspn(name, "/") == 4u && strncmp(name, "boot", 4u) == 0 &&
+		               name[4u + strspn(name + 4, "/")] == '\0';
+	}
+	return status;
+}
+
 /* `hull disk write FILE TARGET` (section 3.13): the file's (disk ...) to
  * TARGET, a drive at its own size or an image file at the described or
  * needed one, and read back. */
@@ -7534,7 +7594,8 @@ static int disk_write(const char *file, const char *target)
 	for (more = more && hull_sexpr_next(&spec.doc, &part, &part); more && status == 0;
 	     more = hull_sexpr_next(&spec.doc, &part, &part)) {
 		static const char *const types[] = { "linux", "efi", "fat", "bios", "swap" };
-		static const char *const systems[] = { "none", "ext2", "ext3", "ext4", "vfat" };
+		static const char *const systems[] = { "none", "ext2", "ext3", "ext4", "vfat",
+		                                         "btrfs" };
 		hull_disk_partition     *p;
 		hull_sexpr_form          entry;
 		hull_sexpr_form          head;
@@ -7561,10 +7622,10 @@ static int disk_write(const char *file, const char *target)
 		        p->type == HULL_DISK_BIOS || p->type == HULL_DISK_SWAP ? HULL_DISK_NONE :
 		        HULL_DISK_EXT4;
 		if (disk_text(&spec, &part, "filesystem", text, sizeof text))
-			for (unsigned k = 0u; k < 5u; k++)
+			for (unsigned k = 0u; k < 6u; k++)
 				if (strcmp(text, systems[k]) == 0)
 					p->fs = (hull_disk_fs)k;
-		/* mke2fs -O's list, the features joined by commas. */
+		/* -O's list, the features joined by commas. */
 		if (hull_spec_find(&spec, &part, "features", &entry) &&
 		    hull_sexpr_child(&spec.doc, &entry, &head))
 			for (value = head; hull_sexpr_next(&spec.doc, &value, &value);) {
@@ -7577,11 +7638,19 @@ static int disk_write(const char *file, const char *target)
 				         (const char *)spec.doc.data + value.content);
 			}
 		disk_text(&spec, &part, "volume", p->volume, sizeof p->volume);
+		disk_text(&spec, &part, "compress", p->compress, sizeof p->compress);
 		disk_text(&spec, &part, "loader", text, sizeof text);
 		p->syslinux = strcmp(text, "syslinux") == 0;
 		p->extlinux = strcmp(text, "extlinux") == 0;
-		if (!disk_text(&spec, &part, "source", text, sizeof text))
+		if (!disk_text(&spec, &part, "source", text, sizeof text)) {
+			if (hull_spec_find(&spec, &part, "subtree", &entry) ||
+			    hull_spec_find(&spec, &part, "without", &entry)) {
+				fprintf(stderr, "%s: partition %u: (subtree ...) and (without ...) are of its "
+				        "source, and it has none\n", file, disk.count);
+				status = 125;
+			}
 			continue;
+		}
 		/* The tree that fills it, as a machine's source is named: a
 		 * directory relative to the file, a tarball or a pack committed
 		 * as a run commits one, or a stored ref as it is. */
@@ -7611,6 +7680,8 @@ static int disk_write(const char *file, const char *target)
 				hull_store_close(&store);
 			}
 		}
+		if (status == 0 && (status = partition_part(&spec, &part, p)) != 0)
+			fprintf(stderr, "%s: partition %u: its tree is not divided so\n", file, disk.count);
 	}
 	free(data);
 	if (status != 0)

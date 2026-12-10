@@ -127,8 +127,8 @@ them has:
 - **Disks as files, and back onto drives.** A disc, floppy or disk image
   is imported as its files plus only the bytes no file explains --
   copy-protection sectors included -- and given back byte for byte. A
-  `(disk …)` -- label, partitions, filesystems and their features, boot
-  code, SYSLINUX or EXTLINUX -- is written to a USB stick or a disk at
+  `(disk …)` -- label, partitions, filesystems (ext, FAT, compressed
+  btrfs), boot code, SYSLINUX or EXTLINUX -- is written to a USB stick or a disk at
   that drive's own size, as the user, and read back; an imported disk
   is described that way too, so its files go onto a drive of another
   size. A PC runs from such a collection with no image made, and what

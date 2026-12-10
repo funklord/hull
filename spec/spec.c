@@ -980,7 +980,8 @@ static hull_spec_status file_across(walk *w, const hull_sexpr_form *record,
  * a filesystem filled from a tree. */
 static const char *const label_values[]      = { "dos", "gpt", NULL };
 static const char *const part_type_values[]  = { "linux", "efi", "fat", "bios", "swap", NULL };
-static const char *const filesystem_values[] = { "ext2", "ext3", "ext4", "vfat", "none", NULL };
+static const char *const filesystem_values[] = { "ext2", "ext3", "ext4", "vfat", "btrfs", "none",
+                                                NULL };
 static const char *const loader_values[]     = { "syslinux", "extlinux", NULL };
 
 /* A partition's size: a size, or "rest", what the disk has left. */
@@ -992,7 +993,8 @@ static const char *part_size(const uint8_t *text, uint32_t length)
 	       "must be a size above zero -- digits, then K, M, G or T or nothing -- or \"rest\"";
 }
 
-/* An mke2fs feature, as -O takes it: a name, ^ before it to turn it off. */
+/* A filesystem's feature, as mke2fs's and mkfs.btrfs's -O take it: a name,
+ * ^ before it to turn it off. */
 static const char *feature(const uint8_t *text, uint32_t length)
 {
 	uint32_t i = length != 0u && text[0] == '^' ? 1u : 0u;
@@ -1000,9 +1002,34 @@ static const char *feature(const uint8_t *text, uint32_t length)
 	if (i == length)
 		return "must name a feature, ^ before it to turn it off";
 	for (; i < length; i++)
-		if (!is_lower(text[i]) && !is_digit(text[i]) && text[i] != '_')
+		if (!is_lower(text[i]) && !is_digit(text[i]) && text[i] != '_' && text[i] != '-')
 			return "must name a feature, ^ before it to turn it off";
 	return NULL;
+}
+
+/* How btrfs compresses: an algorithm, and for two of them a level. */
+static const char *compression(const uint8_t *text, uint32_t length)
+{
+	static const char wrong[] = "must be zstd, zlib or lzo, a level after the first two: "
+	                            "\"zstd:3\", 1 to 15, or \"zlib:9\", 1 to 9";
+	unsigned          level = 0u;
+	unsigned          most;
+
+	if (length == 3u && memcmp(text, "lzo", 3u) == 0)
+		return NULL;
+	if (length < 4u || (memcmp(text, "zstd", 4u) != 0 && memcmp(text, "zlib", 4u) != 0))
+		return wrong;
+	if (length == 4u)
+		return NULL;
+	most = text[1] == 's' ? 15u : 9u;
+	if (text[4] != ':' || length < 6u || length > 7u || text[5] == '0')
+		return wrong;
+	for (uint32_t i = 5u; i < length; i++) {
+		if (!is_digit(text[i]))
+			return wrong;
+		level = 10u * level + (unsigned)(text[i] - '0');
+	}
+	return level <= most ? NULL : wrong;
 }
 
 static const key partition_keys[] = {
@@ -1013,7 +1040,10 @@ static const key partition_keys[] = {
 	{ .name = "filesystem", .type = CHOICE, .choices = filesystem_values },
 	{ .name = "features",   .type = STRINGS, .nonempty = 1, .value = feature },
 	{ .name = "volume",     .type = STRING, .value = nonempty },
+	{ .name = "compress",   .type = STRING, .value = compression },
 	{ .name = "source",     .type = STRING, .value = nonempty },
+	{ .name = "subtree",    .type = STRING, .value = nonempty },
+	{ .name = "without",    .type = STRINGS, .nonempty = 1, .value = nonempty },
 	{ .name = "loader",     .type = CHOICE, .choices = loader_values },
 };
 static const schema partition = TABLE(partition_keys);

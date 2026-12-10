@@ -197,7 +197,7 @@ int hull_id_mapped(int group, unsigned long id, uid_t uid, gid_t gid, int many)
 	return 0;
 }
 
-void hull_give_owners(int fd, const char *prefix, int err)
+unsigned hull_give_owners(int fd, const char *prefix, int err)
 {
 	static char data[8u << 20];
 	size_t      length = 0u;
@@ -247,4 +247,5 @@ void hull_give_owners(int fd, const char *prefix, int err)
 			/* the workload's stderr is gone; nothing to tell */
 		}
 	}
+	return refused;
 }

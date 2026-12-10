@@ -114,6 +114,12 @@ refuse() { # NAME CONF-BODY WORD
 }
 refuse 'rest before the last' '(disk (label dos) (partitions (partition (size "rest")) (partition (size "1M"))))' 'only the last'
 refuse 'a tree with no filesystem' '(disk (label dos) (partitions (partition (size "8M") (filesystem none) (source "dir:./fat"))))' 'no filesystem'
+refuse 'compression but on btrfs' '(disk (label dos) (partitions (partition (size "8M") (compress "zstd"))))' "is btrfs's"
+refuse 'a level zstd has not' '(disk (label dos) (partitions (partition (size "8M") (filesystem btrfs) (compress "zstd:16"))))' 'must be zstd'
+refuse 'EXTLINUX on btrfs' '(disk (label dos) (partitions (partition (size "200M") (filesystem btrfs) (loader extlinux))))' 'reads no zstd'
+refuse 'a subtree that is not there' '(disk (label dos) (partitions (partition (size "8M") (source "dir:./tree") (subtree "/srv"))))' 'no directory of the tree'
+refuse 'a path left out that is not there' '(disk (label dos) (partitions (partition (size "8M") (source "dir:./tree") (without "/srv"))))' 'not in the tree'
+refuse 'a subtree of no source' '(disk (label dos) (partitions (partition (size "8M") (subtree "/boot"))))' 'it has none'
 refuse 'features on FAT' '(disk (label dos) (partitions (partition (size "8M") (type fat) (features "^64bit"))))' "mke2fs's"
 refuse 'SYSLINUX on ext' '(disk (label dos) (partitions (partition (size "8M") (loader syslinux))))' 'EXTLINUX'
 refuse 'a BIOS boot partition on dos' '(disk (label dos) (partitions (partition (size "1M") (type bios))))' "GPT's"
@@ -236,6 +242,72 @@ EOF
 	check 'the partition before it whole' "$got" 'hello from the tree' ''
 else
 	printf 'disk: no KVM, extlinux, qemu or its mbr.bin: EXTLINUX is not tried\n'
+fi
+
+# One tree over two partitions, its /boot on its own and the rest in
+# btrfs, compressed, with the owners and modes its tar gives: read by
+# btrfs-progs, which want a range of the user's for the owners. A tar of
+# the test's own, so that no file of another owner is on disk here.
+mkdir -p "$dir/whole/boot/extlinux" "$dir/whole/usr/bin" "$dir/whole/etc"
+printf 'kernel\n' > "$dir/whole/boot/vmlinuz"
+printf 'SERIAL 0 115200\nPROMPT 0\nDEFAULT none\nLABEL none\n  KERNEL /hull-part-booted\n' \
+	> "$dir/whole/boot/extlinux/extlinux.conf"
+printf 'a tool\n' > "$dir/whole/usr/bin/tool"
+chmod 6755 "$dir/whole/usr/bin/tool"
+ln -s ../usr/bin/tool "$dir/whole/etc/link"
+awk 'BEGIN { for (i = 0; i < 200000; i++) print "the same line again" }' > "$dir/whole/etc/long"
+(cd "$dir/whole" && tar --owner=0 --group=0 --numeric-owner -cf "$dir/whole.tar" boot etc &&
+	tar --owner=5 --group=42 --numeric-owner -rf "$dir/whole.tar" usr)
+cat > "$dir/parts.conf" <<'EOF'
+(disk
+  (label dos)
+  (size "700M")
+  (partitions
+    (partition (size "64M") (source "tar:./whole.tar") (subtree "/boot"))
+    (partition (size "rest") (filesystem btrfs) (compress "zstd:3") (volume "ROOT")
+               (source "tar:./whole.tar") (without "/boot" "/etc/link"))))
+EOF
+me=$(id -un)
+if command -v mkfs.btrfs > /dev/null && mkfs.btrfs --help 2>&1 | grep -q -e --compress &&
+   grep -q "^$me:" /etc/subuid && grep -q "^$me:" /etc/subgid && [ -u /usr/bin/newuidmap ]; then
+	write "$dir/parts.conf" "$dir/parts.img"
+	check 'a tree over ext4 and btrfs' "$got" 0 "$out"
+	got=$(debugfs -R 'cat /vmlinuz' "$dir/parts.img?offset=1048576" 2> /dev/null)
+	check 'its /boot at the root of the first' "$got" kernel ''
+	dd if="$dir/parts.img" of="$dir/root.btrfs" bs=1M skip=65 conv=sparse status=none
+	tree=$(btrfs inspect-internal dump-tree "$dir/root.btrfs" 2>&1)
+	got=$(btrfs filesystem label "$dir/root.btrfs" 2>&1)
+	check 'the btrfs labelled' "$got" ROOT ''
+	printf '%s\n' "$tree" | grep -q 'mode 106755 links 1 uid 5 gid 42 '
+	check 'a file with its owner, its group and its setuid bits' $? 0 ''
+	printf '%s\n' "$tree" | grep -q 'compression 3 (zstd)'
+	check 'a file compressed' $? 0 ''
+	mkdir "$dir/out"
+	btrfs restore -S "$dir/root.btrfs" "$dir/out" > /dev/null 2>&1
+	got=$(cd "$dir/out" && find . | sort | tr '\n' ' ')
+	check 'the rest of the tree in it, /boot a place to mount' "$got" \
+		'. ./boot ./etc ./etc/long ./usr ./usr/bin ./usr/bin/tool ' ''
+	cmp -s "$dir/out/etc/long" "$dir/whole/etc/long"
+	check 'its file read back' $? 0 ''
+	if [ -n "${XDG_RUNTIME_DIR:-}" ] && [ "$XDG_RUNTIME_DIR" = "$dir/run" ]; then
+		sed 's/(size "64M")/(size "64M") (active true) (loader extlinux)\
+		               (features "^64bit" "^metadata_csum")/
+		     s,(size "700M"),(size "700M") (boot "/usr/lib/EXTLINUX/mbr.bin"),' \
+			"$dir/parts.conf" > "$dir/bootpart.conf"
+		out=$(timeout 300 "$hull" disk write "$dir/bootpart.conf" "$dir/bootpart.img" 2>&1)
+		check 'EXTLINUX in a /boot of its own' $? 0 "$out"
+		rm -f "$dir/serial.log"
+		timeout 20 qemu-system-x86_64 -nodefaults -no-user-config -machine pc,accel=kvm -m 128 \
+			-drive "file=$dir/bootpart.img,format=raw,snapshot=on" \
+			-serial "file:$dir/serial.log" -display none > /dev/null 2>&1
+		grep -aq 'Loading /hull-part-booted' "$dir/serial.log"
+		check 'it boots' $? 0 "$(cat -v "$dir/serial.log")"
+		got=$(debugfs -R 'ls /extlinux' "$dir/bootpart.img?offset=1048576" 2> /dev/null)
+		case $got in *ldlinux.sys*) r=there ;; *) r=absent ;; esac
+		check 'and is in its /extlinux' "$r" there "$got"
+	fi
+else
+	printf 'disk: no mkfs.btrfs with --compress, or no subordinate ids: btrfs is not tried\n'
 fi
 
 # A disk imported by `hull media import` is described beside its files:

@@ -66,8 +66,8 @@ int hull_id_mapped(int group, unsigned long id, uid_t uid, gid_t gid, int many);
  * after a pivot or "merged/" beside a host-side overlay. Those that
  * cannot be, as where one uid is mapped, are counted and said once on
  * `err`, the workload's stderr, since a build that took them silently
- * would lose owners it seemed to keep. `fd` is closed.
+ * would lose owners it seemed to keep. `fd` is closed. How many were not.
  */
-void hull_give_owners(int fd, const char *prefix, int err);
+unsigned hull_give_owners(int fd, const char *prefix, int err);
 
 #endif

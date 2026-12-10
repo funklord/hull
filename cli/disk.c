@@ -6,7 +6,9 @@
  * so that one description gives one layout; each filesystem is made in
  * place by its own tool at the partition's offset -- mke2fs -E offset=,
  * mkfs.vfat --offset -- and filled by it from the tree, mke2fs reading the
- * tree as the tar a push would send, mtools copying a materialized one. So
+ * tree as the tar a push would send, mtools copying a materialized one.
+ * Two are made in an image of their own and copied: EXTLINUX's, for its
+ * install, and btrfs, whose mkfs takes no offset. So
  * a drive is never the copy of an image: it is built where it is, at its
  * own size, and a filesystem made on the device zeroes what it needs the
  * way it does on any device. All as the user, no mount: a drive has to be
@@ -15,7 +17,8 @@
  *
  * Read back: the page cache dropped first, so what is read is the drive's;
  * then the table compared with what was written, each ext filesystem
- * checked by e2fsck, and each partition's tree dumped by debugfs or mtools
+ * checked by e2fsck and a btrfs one compared with its checked image, and
+ * each partition's tree dumped by debugfs, mtools or btrfs restore
  * and compared with the tree it was filled from, by diff. What the
  * comparison cannot see as the user -- owners, a device node -- e2fsck
  * holds to the filesystem's own consistency only.
@@ -37,11 +40,16 @@
 #include <unistd.h>
 
 #include <linux/fs.h>
+#include <sched.h>
+#include <sys/mount.h>
+#include <sys/wait.h>
 #include <zlib.h>
 
 #include "disk.h"
 #include "hostnet.h"
+#include "idmap.h"
 #include "sha256.h"
+#include "stack.h"
 
 #define SECTOR  ((uint64_t)512u)
 #define MIB     ((uint64_t)1024u * 1024u)
@@ -170,6 +178,13 @@ static uint64_t needs(uint64_t tree)
 	return round_mib(tree + tree / 4u + 64u * MIB);
 }
 
+/* btrfs keeps its metadata twice and allocates it in large pieces, so it
+ * wants more beside the tree than ext does. */
+static uint64_t needs_on(hull_disk_fs fs, uint64_t tree)
+{
+	return needs(tree) + (fs == HULL_DISK_BTRFS ? 448u * MIB : 0u);
+}
+
 /* Where each partition goes on a disk of `total` bytes, or 0 for the
  * size it needs, which is then set. */
 static int lay_out(const hull_disk *disk, layout *l, uint64_t total, char *why, size_t cap)
@@ -190,7 +205,7 @@ static int lay_out(const hull_disk *disk, layout *l, uint64_t total, char *why, 
 		}
 	}
 	if (total == 0u)
-		total = fixed + (rest >= 0 ? needs(l->tree[rest]) : 0u);
+		total = fixed + (rest >= 0 ? needs_on(disk->partition[rest].fs, l->tree[rest]) : 0u);
 	if (total < fixed + (rest >= 0 ? MIB : 0u)) {
 		snprintf(why, cap, "the partitions need %" PRIu64 " MiB and the disk has %" PRIu64,
 		         (fixed + (rest >= 0 ? MIB : 0u)) / MIB, total / MIB);
@@ -211,7 +226,8 @@ static int lay_out(const hull_disk *disk, layout *l, uint64_t total, char *why, 
 			at += l->length[i];
 		}
 	}
-	if (rest >= 0 && l->tree[rest] != 0u && l->length[rest] < needs(l->tree[rest]) - 64u * MIB) {
+	/* Not of btrfs, which may hold the tree compressed: mkfs.btrfs says. */
+	if (rest >= 0 && disk->partition[rest].fs != HULL_DISK_BTRFS && l->tree[rest] != 0u && l->length[rest] < needs(l->tree[rest]) - 64u * MIB) {
 		snprintf(why, cap, "partition %d's tree needs about %" PRIu64 " MiB and the disk leaves "
 		         "it %" PRIu64, rest + 1, (needs(l->tree[rest]) - 64u * MIB) / MIB,
 		         l->length[rest] / MIB);
@@ -238,6 +254,8 @@ static void identify(const hull_disk *disk, layout *l)
 		         l->length[i], (int)p->type, p->active, (int)p->fs, p->features, p->volume,
 		         p->ref);
 		hull_sha256_update(&hash, (const uint8_t *)text, strlen(text));
+		if (p->compress[0] != '\0')
+			hull_sha256_update(&hash, (const uint8_t *)p->compress, strlen(p->compress));
 	}
 	hull_sha256_final(&hash, l->digest);
 	for (unsigned i = 0u; i < disk->count; i++) {
@@ -675,7 +693,8 @@ static int grow_ext(const char *e2fsck, const char *resize2fs, const char *at, u
 	return run(grow, what, why, cap);
 }
 
-/* EXTLINUX for partition `i`: its install wants the filesystem mounted
+/* EXTLINUX for partition `i`, in its directory `place`: its install wants
+ * the filesystem mounted
  * (it finds ldlinux.sys's blocks by FIBMAP), which as the user only a
  * guest's root can do. So the partition is made as an image of its own,
  * at what its tree needs, given to a hull vm as a volume whose guest runs
@@ -684,7 +703,7 @@ static int grow_ext(const char *e2fsck, const char *resize2fs, const char *at, u
  * to the partition by resize2fs, which moves no file and so keeps the
  * sectors EXTLINUX recorded. */
 static int install_extlinux(work *w, const char *target, unsigned i, const layout *l,
-                            const char *image, uint64_t bytes, char *why, size_t cap)
+                            const char *place, const char *image, uint64_t bytes, char *why, size_t cap)
 {
 	char        self[4096];
 	char        conf[4300];
@@ -713,8 +732,8 @@ static int install_extlinux(work *w, const char *target, unsigned i, const layou
 	written = fprintf(file, "(machine (source \"dir:/\") (backend vm) (mutable overlay) "
 	                  "(network none) (memory \"512M\") (volumes (volume (block \"%s\") "
 	                  "(guest \"/disk\"))) (command \"/bin/sh\" \"-c\" \"mkdir -p "
-	                  "/disk/boot/extlinux && %s --install /disk/boot/extlinux\"))\n", image,
-	                  extlinux) > 0;
+	                  "/disk%s && %s --install /disk%s\"))\n", image, place, extlinux,
+	                  place) > 0;
 	if ((fclose(file) != 0) | !written) {
 		snprintf(why, cap, "%s could not be written", conf);
 		return -1;
@@ -817,7 +836,8 @@ static int make_ext(work *w, const char *target, const hull_disk_partition *p, u
 	snprintf(what, sizeof what, "partition %u's filesystem could not be made", i + 1u);
 	if (run(argv, what, why, cap) != 0)
 		return -1;
-	return p->extlinux ? install_extlinux(w, target, i, l, image, part_bytes, why, cap) : 0;
+	return p->extlinux ? install_extlinux(w, target, i, l, p->boot_tree ? "/extlinux" :
+	                                      "/boot/extlinux", image, part_bytes, why, cap) : 0;
 }
 
 /* An mtools configuration of the work's own: no ~/.mtoolsrc read, and no
@@ -904,6 +924,230 @@ static int case_collision(const char *dir, char *first, char *second, size_t cap
 		free(names[i]);
 	free(names);
 	return found;
+}
+
+/* `text` to /proc/self/`name`, for this process's id maps. */
+static int proc_self(const char *name, const char *text)
+{
+	char path[64];
+	int  fd;
+	int  ok;
+
+	snprintf(path, sizeof path, "/proc/self/%s", name);
+	if ((fd = open(path, O_WRONLY | O_CLOEXEC)) < 0)
+		return -1;
+	ok = write(fd, text, strlen(text)) == (ssize_t)strlen(text);
+	close(fd);
+	return ok ? 0 : -1;
+}
+
+/* In a child of run_owned(), its ids mapped: the tree at `source` under an
+ * overlay in `stage`, its owners given there, and `argv` run on it. 0, or
+ * -1 with `why`. */
+static int owned(const char *const *argv, const char *source, const char *stage, int owners,
+                 char *why, size_t cap)
+{
+	hull_stack  stack = { .layer = { (char *)source }, .count = 1u };
+	char        prefix[4400];
+	const char *failed;
+
+	if (mount(NULL, "/", NULL, MS_REC | MS_PRIVATE, NULL) != 0) {
+		snprintf(why, cap, "making mounts private: %s", strerror(errno));
+		return -1;
+	}
+	if ((failed = hull_stack_stage(&stack, stage)) != NULL) {
+		snprintf(why, cap, "the tree's overlay: %s: %s", failed, strerror(errno));
+		return -1;
+	}
+	snprintf(prefix, sizeof prefix, "%s/merged/", stage);
+	if (hull_give_owners(owners, prefix, 2) != 0u) {
+		snprintf(why, cap, "the tree has owners that could not be given: an id outside the "
+		         "user's range in /etc/subuid or /etc/subgid, or no memory for their files");
+		return -1;
+	}
+	return hull_hostnet_run(argv, why, cap);
+}
+
+/* `argv` run as root of a user namespace, as the user, where the tree at
+ * `source` -- `p`'s, materialized, every file of it the user's -- is seen
+ * at `stage`/merged with its own owners: what a mkfs that reads a directory
+ * records is what is on disk, and no file of another owner is put there.
+ * 0, or -1 with `why`. */
+static int run_owned(work *w, const char *const *argv, const hull_disk_partition *p,
+                     unsigned i, const char *source, const char *stage, char *why, size_t cap)
+{
+	char     path[4300];
+	uint64_t count = 0u;
+	int      owners;
+	int      ready[2], decide[2], said[2];
+	int      status = 0;
+	char     answer = 0;
+	ssize_t  got = 0;
+	pid_t    pid;
+
+	snprintf(path, sizeof path, "%s/o%u", w->dir, i + 1u);
+	if (mkdir(stage, 0700) != 0 ||
+	    (owners = open(path, O_RDWR | O_CREAT | O_EXCL | O_CLOEXEC, 0600)) < 0) {
+		snprintf(why, cap, "%.600s: %s", path, strerror(errno));
+		return -1;
+	}
+	if (hull_store_owners(w->store, p->ref, owners, &count, why, cap) != 0 ||
+	    lseek(owners, 0, SEEK_SET) != 0) {
+		close(owners);
+		return -1;
+	}
+	if (pipe2(ready, O_CLOEXEC) != 0) {
+		snprintf(why, cap, "%s", strerror(errno));
+		close(owners);
+		return -1;
+	}
+	if (pipe2(decide, O_CLOEXEC) != 0) {
+		snprintf(why, cap, "%s", strerror(errno));
+		close(ready[0]), close(ready[1]), close(owners);
+		return -1;
+	}
+	if (pipe2(said, O_CLOEXEC) != 0) {
+		snprintf(why, cap, "%s", strerror(errno));
+		close(ready[0]), close(ready[1]), close(decide[0]), close(decide[1]), close(owners);
+		return -1;
+	}
+	pid = fork();
+	if (pid == 0) {
+		char  words[900] = "";
+		char  ids[64];
+		uid_t uid = getuid();
+		gid_t gid = getgid();
+		int   result = -1;
+
+		close(ready[0]), close(decide[1]), close(said[0]);
+		/* Mapped from outside where the user has a range; else its one
+		 * id, which is enough where the tree is all root's. */
+		if (unshare(CLONE_NEWUSER | CLONE_NEWNS) != 0) {
+			snprintf(words, sizeof words, "a user namespace: %s", strerror(errno));
+		} else if (write(ready[1], "r", 1u) != 1 || read(decide[0], &answer, 1u) != 1) {
+			snprintf(words, sizeof words, "its user namespace was not mapped");
+		} else {
+			int mapped = answer == 'M';
+
+			if (!mapped && count != 0u) {
+				snprintf(words, sizeof words, "its tree has owners other than root, which want a "
+				         "range of the user's in /etc/subuid and /etc/subgid, and newuidmap "
+				         "(uidmap)");
+			} else if (!mapped) {
+				snprintf(ids, sizeof ids, "0 %u 1", (unsigned)uid);
+				mapped = proc_self("uid_map", ids) == 0 && proc_self("setgroups", "deny") == 0;
+				snprintf(ids, sizeof ids, "0 %u 1", (unsigned)gid);
+				if (!(mapped = mapped && proc_self("gid_map", ids) == 0))
+					snprintf(words, sizeof words, "mapping its ids: %s", strerror(errno));
+			}
+			if (mapped)
+				result = owned(argv, source, stage, owners, words, sizeof words);
+		}
+		if (result != 0 && write(said[1], words, strlen(words)) < 0)
+			_exit(2);
+		_exit(result == 0 ? 0 : 1);
+	}
+	close(ready[1]), close(decide[0]), close(said[1]), close(owners);
+	if (pid > 0 && read(ready[0], &answer, 1u) == 1) {
+		answer = hull_map_many(pid, getuid(), getgid()) ? 'M' : 'S';
+		if (write(decide[1], &answer, 1u) != 1) {
+			/* the child reads its end closed, and says so */
+		}
+	}
+	close(ready[0]), close(decide[1]);
+	while (pid > 0 && got < (ssize_t)cap - 1) {
+		ssize_t n = read(said[0], why + got, cap - 1u - (size_t)got);
+
+		if (n < 0 && errno == EINTR)
+			continue;
+		if (n <= 0)
+			break;
+		got += n;
+	}
+	close(said[0]);
+	why[got] = '\0';
+	while (pid > 0 && waitpid(pid, &status, 0) < 0 && errno == EINTR)
+		;
+	if (pid > 0 && WIFEXITED(status) && WEXITSTATUS(status) == 0)
+		return 0;
+	if (got == 0)
+		snprintf(why, cap, "%s did not run", argv[0]);
+	return -1;
+}
+
+/* btrfs, made as the user by mkfs.btrfs from the tree, compressed there if
+ * asked. It takes no offset, so it is made in a sparse image at the
+ * partition's whole size and what that holds is copied to its place: btrfs
+ * reads nothing it did not write, so what a drive had between is nothing
+ * to it. */
+static int make_btrfs(work *w, const char *target, const hull_disk_partition *p, unsigned i,
+                      const layout *l, char *why, size_t cap)
+{
+	char        mkfs[300];
+	char        uuid[37];
+	char        image[4300], source[4300], stage[4300], merged[4400];
+	char        what[80];
+	char        said[1000] = "";
+	const char *argv[24];
+	unsigned    n = 0u;
+	int         fd;
+	int         made;
+
+	if (need("mkfs.btrfs", "btrfs-progs", mkfs, sizeof mkfs, why, cap) != 0)
+		return -1;
+	uuid_text(uuid, l->part_digest[i]);
+	snprintf(image, sizeof image, "%s/p%u.img", w->dir, i + 1u);
+	snprintf(source, sizeof source, "%s/s%u", w->dir, i + 1u);
+	snprintf(stage, sizeof stage, "%s/t%u", w->dir, i + 1u);
+	snprintf(merged, sizeof merged, "%s/merged", stage);
+	fd = open(image, O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0600);
+	made = fd >= 0 && ftruncate(fd, (off_t)l->length[i]) == 0;
+	if (!made)
+		snprintf(why, cap, "%s: %s", image, strerror(errno));
+	if (fd >= 0)
+		close(fd);
+	if (!made)
+		return -1;
+	argv[n++] = mkfs;
+	argv[n++] = "-q";
+	argv[n++] = "-U";
+	argv[n++] = uuid;
+	if (p->features[0] != '\0') {
+		argv[n++] = "-O";
+		argv[n++] = p->features;
+	}
+	if (p->volume[0] != '\0') {
+		argv[n++] = "-L";
+		argv[n++] = p->volume;
+	}
+	if (p->ref[0] != '\0') {
+		argv[n++] = "--rootdir";
+		argv[n++] = merged;
+		if (p->compress[0] != '\0') {
+			argv[n++] = "--compress";
+			argv[n++] = p->compress;
+		}
+	}
+	argv[n++] = image;
+	argv[n] = NULL;
+	snprintf(what, sizeof what, "partition %u's filesystem could not be made", i + 1u);
+	if (p->ref[0] == '\0') {
+		if (run(argv, what, why, cap) != 0)
+			return -1;
+	} else {
+		if (materialize(w, p, i, source, sizeof source, why, cap) != 0)
+			return -1;
+		if (run_owned(w, argv, p, i, source, stage, said, sizeof said) != 0) {
+			said[strcspn(said, "\n")] = '\0';
+			snprintf(why, cap, "%s: %s", what, said);
+			return -1;
+		}
+	}
+	if (copy_in(image, target, l->first[i], l->length[i], 1) != 0) {
+		snprintf(why, cap, "partition %u could not be written: %s", i + 1u, strerror(errno));
+		return -1;
+	}
+	return 0;
 }
 
 static int make_vfat(work *w, const char *target, const hull_disk_partition *p, unsigned i,
@@ -1064,6 +1308,74 @@ static int verify_ext(work *w, const char *target, const hull_disk_partition *p,
 	return compare_trees(out, source, i, p->extlinux, why, cap);
 }
 
+/* What the file `image` holds, against `target` at `at`, where it was
+ * copied. 0 where they are the same. */
+static int same_in(const char *image, const char *target, uint64_t at, uint64_t bytes)
+{
+	static uint8_t wanted[1u << 20], found[1u << 20];
+	int            from = open(image, O_RDONLY | O_CLOEXEC);
+	int            to = open(target, O_RDONLY | O_CLOEXEC);
+	uint64_t       done = 0u;
+	int            same = from >= 0 && to >= 0;
+
+	while (same && done < bytes) {
+		off_t   data = lseek(from, (off_t)done, SEEK_DATA);
+		size_t  want;
+		ssize_t got;
+
+		if (data < 0) {
+			same = errno == ENXIO;   /* a hole to its end */
+			break;
+		}
+		done = (uint64_t)data;
+		want = bytes - done < sizeof wanted ? (size_t)(bytes - done) : sizeof wanted;
+		got = pread(from, wanted, want, (off_t)done);
+		same = got > 0 && pread(to, found, (size_t)got, (off_t)(at + done)) == got &&
+		       memcmp(wanted, found, (size_t)got) == 0;
+		done += got > 0 ? (uint64_t)got : 0u;
+	}
+	if (from >= 0)
+		close(from);
+	if (to >= 0)
+		close(to);
+	return same ? 0 : -1;
+}
+
+/* btrfs-progs read no offset, so the disk is held to the image, byte for
+ * byte, and the image to the checker and the tree. */
+static int verify_btrfs(work *w, const char *target, const hull_disk_partition *p, unsigned i,
+                        const layout *l, char *why, size_t cap)
+{
+	char        btrfs[300];
+	char        image[4300], out[4300], source[4300];
+	char        what[80];
+	const char *check[] = { btrfs, "check", "--readonly", image, NULL };
+	const char *dump[] = { btrfs, "restore", "-S", image, out, NULL };
+
+	if (need("btrfs", "btrfs-progs", btrfs, sizeof btrfs, why, cap) != 0)
+		return -1;
+	snprintf(image, sizeof image, "%s/p%u.img", w->dir, i + 1u);
+	if (same_in(image, target, l->first[i], l->length[i]) != 0) {
+		snprintf(why, cap, "partition %u read back is not what was written", i + 1u);
+		return -1;
+	}
+	snprintf(what, sizeof what, "partition %u is not a clean filesystem read back", i + 1u);
+	if (run(check, what, why, cap) != 0)
+		return -1;
+	if (p->ref[0] == '\0')
+		return 0;
+	snprintf(out, sizeof out, "%s/r%u", w->dir, i + 1u);
+	if (mkdir(out, 0700) != 0) {
+		snprintf(why, cap, "%s: %s", out, strerror(errno));
+		return -1;
+	}
+	snprintf(what, sizeof what, "partition %u could not be read back", i + 1u);
+	if (run(dump, what, why, cap) != 0)
+		return -1;
+	snprintf(source, sizeof source, "%s/s%u", w->dir, i + 1u);
+	return compare_trees(out, source, i, 0, why, cap);
+}
+
 static int verify_vfat(work *w, const char *target, const hull_disk_partition *p, unsigned i,
                        const layout *l, char *why, size_t cap)
 {
@@ -1144,9 +1456,19 @@ int hull_disk_write(hull_store *store, const hull_disk *disk, const char *target
 			return -1;
 		}
 		if (p->features[0] != '\0' && p->fs != HULL_DISK_EXT2 && p->fs != HULL_DISK_EXT3 &&
-		    p->fs != HULL_DISK_EXT4) {
-			snprintf(why, cap, "partition %u: (features ...) are mke2fs's, for an ext "
-			         "filesystem", i + 1u);
+		    p->fs != HULL_DISK_EXT4 && p->fs != HULL_DISK_BTRFS) {
+			snprintf(why, cap, "partition %u: (features ...) are mke2fs's and mkfs.btrfs's, for "
+			         "an ext or btrfs filesystem", i + 1u);
+			return -1;
+		}
+		if (p->compress[0] != '\0' && p->fs != HULL_DISK_BTRFS) {
+			snprintf(why, cap, "partition %u: (compress ...) is btrfs's", i + 1u);
+			return -1;
+		}
+		if (p->extlinux && p->fs == HULL_DISK_BTRFS) {
+			snprintf(why, cap, "partition %u: EXTLINUX is installed in ext here, and reads no "
+			         "zstd: give it an ext4 partition of the tree's /boot, (subtree \"/boot\")",
+			         i + 1u);
 			return -1;
 		}
 		if (p->extlinux && p->fs != HULL_DISK_EXT2 && p->fs != HULL_DISK_EXT3 &&
@@ -1244,6 +1566,8 @@ int hull_disk_write(hull_store *store, const hull_disk *disk, const char *target
 			goto done;
 		if (p->fs == HULL_DISK_VFAT && make_vfat(&w, target, p, i, &l, why, cap) != 0)
 			goto done;
+		if (p->fs == HULL_DISK_BTRFS && make_btrfs(&w, target, p, i, &l, why, cap) != 0)
+			goto done;
 	}
 
 	/* Read back: the cache dropped, so the drive is what answers. */
@@ -1270,6 +1594,8 @@ int hull_disk_write(hull_store *store, const hull_disk *disk, const char *target
 		    verify_ext(&w, target, p, i, &l, why, cap) != 0)
 			goto done;
 		if (p->fs == HULL_DISK_VFAT && verify_vfat(&w, target, p, i, &l, why, cap) != 0)
+			goto done;
+		if (p->fs == HULL_DISK_BTRFS && verify_btrfs(&w, target, p, i, &l, why, cap) != 0)
 			goto done;
 	}
 	/* The kernel told the table changed, where it may be: a drive whose
