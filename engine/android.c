@@ -84,6 +84,7 @@ struct hull_machine {
 	unsigned long   fold_width;      /* (fold ...): its outer screen, or 0 */
 	unsigned long   fold_height;
 	char           *speaker;         /* a WAV file made of what it plays, or NULL */
+	int             tone;            /* (microphone tone): it hears one, not silence */
 	const char     *gpu;             /* the emulator's -gpu: auto, host, swiftshader_indirect */
 	char           *state;           /* (mutable direct): the device, kept here; NULL a run's own */
 	char           *display;         /* (display window): the run's X display */
@@ -550,11 +551,14 @@ static const char *read_plan(hull_machine *m, const hull_sexpr_doc *doc,
 			free(state);
 			{
 				char           *played = hull_access_value(doc, &section, "speaker");
+				char           *heard = hull_access_value(doc, &section, "microphone");
 				hull_sexpr_form fold;
 
 				if (played != NULL)
 					m->speaker = hull_access_path(doc, played);
 				free(played);
+				m->tone = heard != NULL && strcmp(heard, "tone") == 0;
+				free(heard);
 				if (hull_access_find(doc, &section, "fold", &fold)) {
 					char *w = hull_access_value(doc, &fold, "width");
 					char *h = hull_access_value(doc, &fold, "height");
@@ -2094,8 +2098,13 @@ static void *run_machine(void *arg)
 		snprintf(frame, sizeof frame, "/dev/shm/videmulator%d", m->console_port);
 		if (!m->cuttlefish && !m->device)
 			unlink(frame);
-		if (m->screen_link[0] != '\0')
+		if (m->screen_link[0] != '\0') {
+			char beside[4400];
+
+			snprintf(beside, sizeof beside, "%s.size", m->screen_link);
+			unlink(beside);
 			unlink(m->screen_link);
+		}
 	}
 	set_done(m);
 	if (code >= 0)
@@ -2945,7 +2954,13 @@ static hull_status android_start(hull_core *core, hull_machine *m, hull_error *e
 		argv[n++] = "-no-boot-anim";
 		/* Its sound: a file of what it plays, or a device that plays to
 		 * nobody; either way one with a microphone, which hears silence.
-		 * Not -no-audio, which leaves none, as no phone is. */
+		 * Not -no-audio, which leaves none, as no phone is. Or the phone's
+		 * own sound driver makes a tone up, without end: its card
+		 * stops half a second into any sound it is sent (5.4). */
+		if (m->tone) {
+			argv[n++] = "-append-userspace-opt";
+			argv[n++] = "androidboot.audio.tinyalsa.simulate_input=1";
+		}
 		if (m->speaker == NULL) {
 			argv[n++] = "-audio";
 			argv[n++] = "none";
@@ -3272,10 +3287,19 @@ static hull_status android_exec(hull_core *core, hull_machine *m, hull_buf spec,
 		 * then the outer screen's size or the inner one's, which the
 		 * emulator leaves to its window, and this has none. */
 		if (moves && m->fold_width != 0u) {
+			char beside[4400];
+
 			if (shut)
 				snprintf(size, sizeof size, "%lux%lu", m->fold_width, m->fold_height);
 			else
 				snprintf(size, sizeof size, "reset");
+			/* And beside the frame's link, for hull-gui, whose frame is
+			 * the whole display's still. */
+			snprintf(beside, sizeof beside, "%s.size", m->screen_link);
+			if (m->screen_link[0] != '\0' && !shut)
+				unlink(beside);
+			else if (m->screen_link[0] != '\0')
+				(void)!write_file(beside, size);
 			snprintf(bin, sizeof bin, "/bin/sh");
 			n = 0u;
 			argv[n++] = "sh";
@@ -3524,6 +3548,9 @@ static const hull_cap_entry entries[] = {
 	{ "mobile.fold",        HULL_SUP_EMULATED,
 	  "a hinge and its postures, the outer screen a part of the one display: `hull exec ID -- "
 	  "emu fold` and `emu unfold`", NULL },
+	{ "mobile.microphone.silence", HULL_SUP_NATIVE, "a microphone that hears nothing", NULL },
+	{ "mobile.microphone.tone", HULL_SUP_NATIVE,
+	  "a steady one without end, 200 to 300 Hz, made by the phone's sound driver", NULL },
 	{ "mobile.speaker.path", HULL_SUP_NATIVE,
 	  "a WAV file of what the phone played, 44.1 kHz stereo, silence while it plays nothing left "
 	  "out", NULL },
@@ -3634,6 +3661,9 @@ static const hull_cap_entry cuttlefish_entries[] = {
 	  NULL },
 	{ "mobile.speaker.path", HULL_SUP_REJECTED,
 	  "not yet: the android-emulator engine's phones play to a file", NULL },
+	{ "mobile.microphone.silence", HULL_SUP_REJECTED, "not yet: its sound is launch_cvd's", NULL },
+	{ "mobile.microphone.tone", HULL_SUP_REJECTED,
+	  "not yet: the android-emulator engine's phones hear one", NULL },
 	{ "volumes",            HULL_SUP_EMULATED,
 	  "copies, not shares: pushed into the phone once it has booted, a rw volume's guest "
 	  "pulled back over its host when the command ends; nothing deleted in either", NULL },
@@ -3730,6 +3760,8 @@ static const hull_cap_entry device_entries[] = {
 	{ "mobile.density",     HULL_SUP_REJECTED, "the phone's screen is what it is", NULL },
 	{ "mobile.fold",        HULL_SUP_REJECTED, "a phone folds in the hand", NULL },
 	{ "mobile.speaker.path", HULL_SUP_REJECTED, "the phone plays to the room it is in", NULL },
+	{ "mobile.microphone.silence", HULL_SUP_REJECTED, "the phone hears the room it is in", NULL },
+	{ "mobile.microphone.tone", HULL_SUP_REJECTED, "the phone hears the room it is in", NULL },
 	{ "memory",             HULL_SUP_REJECTED, "the phone has the memory it has", NULL },
 	{ "cpus",               HULL_SUP_REJECTED, "the phone has the cores it has", NULL },
 	{ "volumes",            HULL_SUP_EMULATED,

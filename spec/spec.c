@@ -435,6 +435,7 @@ static const char *const profile_values[]    = { "micro", "full", NULL };
 static const char *const cpu_values[]        = { "host", "migratable", NULL };
 static const char *const accel_values[]      = { "auto", "kvm", "tcg", NULL };
 /* A phone's GPU (section 5.4): the host's where there is one, or software. */
+static const char *const microphone_values[] = { "silence", "tone", NULL };
 static const char *const phone_gpu_values[]  = { "auto", "host", "software", NULL };
 static const char *const transport_values[]  = { "auto", "vsock", "serial", "uart", NULL };
 static const char *const gpu_values[]        = { "2d", "virgl", "venus", NULL };
@@ -663,6 +664,7 @@ static const key mobile_keys[] = {
 	{ .name = "fold",    .type = RECORD, .record = &fold },
 	/* A WAV file made of what it plays. */
 	{ .name = "speaker", .type = STRING, .value = nonempty },
+	{ .name = "microphone", .type = CHOICE, .choices = microphone_values },
 };
 static const schema mobile = TABLE(mobile_keys);
 

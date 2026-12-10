@@ -504,7 +504,7 @@ says "at its density" "$out" 'Physical density: 420'
 # whose outer screen is larger than its inner one, refused.
 printf '%s\n' "(machine (backend mobile) (source \"$source\") (memory \"3G\") (hostname \"fold\")" \
 	'  (tuning (mobile (width 1768) (height 2268) (density 420) (fold (width 832) (height 2268))' \
-	'    (speaker "./heard.wav"))))' > "$root/fold.conf"
+	'    (speaker "./heard.wav") (microphone tone))))' > "$root/fold.conf"
 timeout 900 "$hull" run -f fold.conf > "$root/fold.out" 2>&1 &
 folding=$!
 tries=0
@@ -528,6 +528,34 @@ posture() { # WANTED WORDS...: the console's words, then Android's posture and d
 	printf '%s\n' "$is"
 }
 says "folded, the outer screen" "$(posture '1 cur=832x2268' fold)" '1 cur=832x2268'
+# In hull-gui's Screen tab that screen alone, and a click on it there: at
+# the window's (566, 340), which is (416, 1140) of the outer screen's 832
+# by 2268; Android logs it on the whole display, in whose middle that
+# screen is, 468 further right.
+if [ -n "$gui" ] && command -v xvfb-run > /dev/null && command -v xdotool > /dev/null; then
+	cat > "$root/fold-gui.sh" <<'GUI'
+#!/bin/sh
+gui=$1 hull=$2 root=$3
+HOME=$root/gui-home XDG_CONFIG_HOME=$root/gui-config QT_QPA_PLATFORM=xcb \
+	timeout 120 "$gui" --hull "$hull" --gui --select fold --tab Screen > "$root/fold-gui.log" 2>&1 &
+pid=$!
+w=$(xdotool search --sync --limit 1 --name '^hull$')
+xdotool windowmove "$w" 0 0 windowsize "$w" 900 560
+sleep 12
+xdotool mousemove 566 340 click 1
+sleep 6
+kill "$pid"
+GUI
+	mkdir -p "$root/gui-home" "$root/gui-config"
+	timeout 150 xvfb-run -a -s '-screen 0 1280x900x24' sh "$root/fold-gui.sh" "$gui" "$hull" "$root" > /dev/null 2>&1
+	out=$(timeout 60 "$hull" exec fold -- sh -c 'dumpsys input' 2>&1 | grep -oE 'pointers=\[[^]]*\]' | tail -1)
+	cases=$((cases + 1))
+	printf '%s\n' "$out" | grep -Eq '\(88[0-9]\.0, 11[34][0-9]\.0\)' ||
+		fail "a click on the folded phone in the Screen tab" "$out
+$(cat "$root/fold-gui.log")"
+fi
+says "its microphone's tone asked of its sound driver" \
+	"$(timeout 60 "$hull" exec fold -- getprop ro.boot.audio.tinyalsa.simulate_input 2>&1)" '1'
 says "unfolded, the inner one" "$(posture '3 cur=1768x2268' unfold)" '3 cur=1768x2268'
 says "half open, the inner one" "$(posture '2 cur=1768x2268' posture 2)" '2 cur=1768x2268'
 says "closed by its posture's number, the outer one" "$(posture '1 cur=832x2268' posture 1)" '1 cur=832x2268'

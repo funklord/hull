@@ -624,7 +624,9 @@ exit status the run's end.
   a screen of the shape you test for, and `(fold (width 832) (height
   2268))` beside an inner screen of 1768 by 2268 makes it a phone that
   folds like a Galaxy Z Fold: `hull exec ID -- emu fold`, `emu unfold`.
-- `(tuning (mobile (speaker "./heard.wav")))` keeps what it plays.
+- `(tuning (mobile (speaker "./heard.wav")))` keeps what it plays, and
+  `(microphone tone)` gives an app that records a steady tone to hear,
+  where it otherwise hears silence.
 - It comes up awake and past its swipe lock screen, as a test device;
   a phone kept with `(mutable direct)` keeps its own settings.
 

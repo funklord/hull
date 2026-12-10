@@ -12,6 +12,7 @@
 #include "phone_view.h"
 
 #include <QDateTime>
+#include <QFile>
 #include <QKeyEvent>
 #include <QMouseEvent>
 #include <QPainter>
@@ -104,6 +105,7 @@ void phone_view::ask_picture()
 		asking = nullptr;
 		if (good) {
 			frame = picture;
+			points = picture.size();
 			update();
 		}
 		timer->start(good ? 200 : 1000);
@@ -119,7 +121,33 @@ void phone_view::ask_picture()
 	                      QStringLiteral("screencap"), QStringLiteral("-p") });
 }
 
-/* The frame again where its count moved: 20 looks a second. */
+/* The display's part of a frame of `whole`, which is all of it but on a
+ * folded phone: the engine then leaves the outer screen's size, WxH,
+ * beside the frame's link, and Android draws it as large as fits in the
+ * middle. What is drawn here is that part, and a click in it is in the
+ * outer screen's own `points`. */
+QRect phone_view::folded(QSize whole, QSize *points) const
+{
+	QFile size(link + QStringLiteral(".size"));
+
+	*points = whole;
+	if (size.open(QIODevice::ReadOnly)) {
+		const QList<QByteArray> sides = size.read(32).trimmed().split('x');
+		const QSize             outer(sides.value(0).toInt(), sides.value(1).toInt());
+
+		if (!outer.isEmpty()) {
+			const QSize drawn = outer.scaled(whole, Qt::KeepAspectRatio);
+
+			*points = outer;
+			return QRect(QPoint((whole.width() - drawn.width()) / 2,
+			                    (whole.height() - drawn.height()) / 2), drawn);
+		}
+	}
+	return QRect(QPoint(0, 0), whole);
+}
+
+/* The frame again where its count moved, or the phone folded: 20 looks a
+ * second. */
 void phone_view::poll_frame()
 {
 	quint32 width;
@@ -130,11 +158,16 @@ void phone_view::poll_frame()
 	std::memcpy(&height, map + 4, 4u);
 	std::memcpy(&count, map + 12, 4u);
 	if (width == 0u || height == 0u || width > 8192u || height > 8192u ||
-	    HEADER + (size_t)width * height * 4u > map_length || count == last_count)
+	    HEADER + (size_t)width * height * 4u > map_length)
+		return;
+	const QRect now = folded(QSize((int)width, (int)height), &points);
+
+	if (count == last_count && now == part)
 		return;
 	last_count = count;
+	part = now;
 	frame = QImage(map + HEADER, (int)width, (int)height, (qsizetype)width * 4,
-	               QImage::Format_RGBA8888).copy();
+	               QImage::Format_RGBA8888).copy(part);
 	update();
 }
 
@@ -154,9 +187,9 @@ QPoint phone_view::on_phone(QPoint at) const
 
 	if (where.isEmpty())
 		return QPoint(-1, -1);
-	return QPoint(qBound(0, (at.x() - where.x()) * frame.width() / where.width(), frame.width() - 1),
-	              qBound(0, (at.y() - where.y()) * frame.height() / where.height(),
-	                     frame.height() - 1));
+	return QPoint(qBound(0, (at.x() - where.x()) * points.width() / where.width(), points.width() - 1),
+	              qBound(0, (at.y() - where.y()) * points.height() / where.height(),
+	                     points.height() - 1));
 }
 
 void phone_view::paintEvent(QPaintEvent *event)

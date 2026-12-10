@@ -72,6 +72,7 @@ protected:
 private:
 	void   poll_frame();
 	void   ask_picture();
+	QRect  folded(QSize whole, QSize *points) const;
 	QRect  shown() const;
 	QPoint on_phone(QPoint at) const;
 
@@ -81,6 +82,8 @@ private:
 	const uchar   *map = nullptr;
 	size_t         map_length = 0;
 	quint32        last_count = ~0u;
+	QRect          part;       /* of the frame, the display's: all but when folded */
+	QSize          points;     /* that display's own size, which touches are in */
 	QImage         frame;
 	QTimer        *timer = nullptr;
 	QPoint         pressed;
