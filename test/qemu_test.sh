@@ -1050,6 +1050,11 @@ has 0 "$vowned_owner"
 if [ -n "$(command -v virtiofsd)" ] || [ -x /usr/libexec/virtiofsd ]; then
 	has 0 '^cap=0100000200040000000000000000000000000000$'
 fi
+# And by 9p said to be lost.
+sed 's/(backend vm)/(backend vm) (tuning (qemu (share 9p)))/' "$root/vowned.conf" > "$root/vowned9p.conf"
+name=vowned9p
+boot vowned9p
+has 0 'goes by 9p, which carries none'
 # The host-side overlay owners force is a read-only lower the guest overlays
 # itself, so its root is an overlayfs with a tmpfs upper, not the merged 9p
 # share written through: writes are fast and in the guest's memory, and the

@@ -1934,6 +1934,23 @@ static int own_release(const char *dir, char *out, size_t cap)
 	return found;
 }
 
+/* Whether (owners PATH)'s list gives a file capabilities: a row's uid with
+ * a comma after it. */
+static int lists_capabilities(const char *path)
+{
+	char            *data = NULL;
+	hull_tree_owner *owners = NULL;
+	size_t           count = 0u;
+	int              found = 0;
+
+	if (hull_tree_owners_read(path, &data, &owners, &count) == NULL)
+		for (size_t i = 0u; i < count && !found; i++)
+			found = owners[i].capability_length != 0u;
+	free(owners);
+	free(data);
+	return found;
+}
+
 static const char *write_initramfs(const hull_machine *m, const char *modules, int load_modules)
 {
 	const char *dir = m->dir;
@@ -1941,7 +1958,7 @@ static const char *write_initramfs(const hull_machine *m, const char *modules, i
 	char        drivers[MAX_MODULES][64];
 	unsigned    extra_count = 0u;
 	char        links[HULL_MAX_DEVICES * 520u] = "";
-	char        notices[HULL_MAX_DEVICES * 400u] = "";
+	char        notices[(HULL_MAX_DEVICES + 1u) * 400u] = "";
 	unsigned    serial = 0u;
 	unsigned    parallel = 0u;
 	char        path[4200];
@@ -1977,6 +1994,15 @@ static const char *write_initramfs(const hull_machine *m, const char *modules, i
 	 * built in. And the links the agent makes in the guest's /dev, from
 	 * each serial or parallel port's path on the host to the guest's own,
 	 * so a program finds it where it would on the host. */
+	/* A file's capabilities by a 9p share, which qemu's server refuses:
+	 * said, as whatever runs from one has no such right and no reason. */
+	if (m->owners != NULL && m->virtiofsd == NULL && !m->block_root && lists_capabilities(m->owners)) {
+		size_t at = strlen(notices);
+
+		snprintf(notices + at, sizeof notices - at,
+		         "hull: the tree has files with capabilities, setcap's, and goes by 9p, which carries "
+		         "none: they run without, unless virtiofsd is installed\n");
+	}
 	for (unsigned i = 0u; i < m->device_count; i++) {
 		const hull_device *d = &m->device[i];
 		const char        *guest = NULL;
