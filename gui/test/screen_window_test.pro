@@ -21,3 +21,9 @@ INCLUDEPATH += $$PWD/../src
 
 SOURCES += screen_window_test.cpp ../src/screen_window.cpp ../src/dmabuf_view.cpp
 HEADERS += ../src/screen_window.h ../src/dmabuf_view.h
+
+# The headers the compiler reads are the ones an object depends on: qmake's
+# own scan looks one directory too high first, and took a sibling checkout's
+# ~/src/situ for the one vendored here, whose change then rebuilt nothing.
+CONFIG -= depend_includepath
+DEPENDPATH += $$INCLUDEPATH

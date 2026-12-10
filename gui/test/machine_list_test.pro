@@ -21,3 +21,9 @@ INCLUDEPATH += $$PWD/../src
 
 SOURCES += machine_list_test.cpp ../src/machine_list.cpp
 HEADERS += ../src/machine_list.h
+
+# The headers the compiler reads are the ones an object depends on: qmake's
+# own scan looks one directory too high first, and took a sibling checkout's
+# ~/src/situ for the one vendored here, whose change then rebuilt nothing.
+CONFIG -= depend_includepath
+DEPENDPATH += $$INCLUDEPATH
