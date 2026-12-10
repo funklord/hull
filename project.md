@@ -116,7 +116,7 @@ machines/
 A ref or `sha256:HEX` names a tree; no ref may begin `sha256:`.
 
 **Decided where Appendix A is open, each the holder's to change:**
-- **owner:** a directory's user-owned file is `(owner root)`; other ids explicit. A tar's, a step's export's and `hull commit ID`'s ids are the machine's own, 0 being root (fixed 2026-11-10); only docker's trees take the user's uid as root. A step cached before the fix stays wrong until rebuilt (§3.6).
+- **owner:** a directory's user-owned file is `(owner root)`; other ids explicit. A tar's, a step's export's and `hull commit ID`'s ids are the machine's own, 0 being root (fixed 2026-11-10); only docker's trees take the user's uid as root. A step cached before the fix stays wrong until rebuilt (§3.6). An owner given back in a machine's tree keeps its file's setuid and setgid bits, which a chown clears (`hull_give_owners`, fixed 2026-12-10): until then a build step after the first, and any run of a stored tree, had `crontab`, `chage` and `ssh-agent` without theirs; here too a step cached before stays wrong.
 - **hardlinks** are one `reg` per path sharing an object. **Open, the holder's:** A.2's `hardlink` group cannot say which member holds the content, so sharing is lost on materialize.
 - **stats:** `file_count` entries, `object_count` distinct objects, `total_size` per path. A.2's example fits none.
 - **paths** must be UTF-8 (NFC unchecked); sockets and non-UTF-8 paths are left out, said.

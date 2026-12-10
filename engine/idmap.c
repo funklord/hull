@@ -11,6 +11,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <unistd.h>
+#include <sys/stat.h>
 #include <sys/wait.h>
 
 #include "idmap.h"
@@ -211,6 +212,8 @@ void hull_give_owners(int fd, const char *prefix, int err)
 		const char *fields[3];
 		unsigned    k = 0u;
 		char        path[4200];
+		struct stat st;
+		int         marked;
 
 		for (; k < 3u && at < length; k++) {
 			fields[k] = data + at;
@@ -223,8 +226,14 @@ void hull_give_owners(int fd, const char *prefix, int err)
 		if (k < 3u)
 			break;
 		snprintf(path, sizeof path, "%s%s", prefix, fields[2]);
+		/* A chown clears a file's setuid and setgid bits, root's too, so
+		 * one that has them is given its mode again: crontab and chage,
+		 * root's in a group of their own, are setgid to work at all. */
+		marked = fstatat(AT_FDCWD, path, &st, AT_SYMLINK_NOFOLLOW) == 0 &&
+		         S_ISREG(st.st_mode) && (st.st_mode & (S_ISUID | S_ISGID)) != 0;
 		if (fchownat(AT_FDCWD, path, (uid_t)strtoul(fields[0], NULL, 10),
-		             (gid_t)strtoul(fields[1], NULL, 10), AT_SYMLINK_NOFOLLOW) == 0)
+		             (gid_t)strtoul(fields[1], NULL, 10), AT_SYMLINK_NOFOLLOW) == 0 &&
+		    (!marked || fchmodat(AT_FDCWD, path, st.st_mode & 07777, 0) == 0))
 			given++;
 		else
 			refused++;

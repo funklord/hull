@@ -328,6 +328,15 @@ if grep -q "^$me:" /etc/subuid 2>/dev/null && grep -q "^$me:" /etc/subgid 2>/dev
 EOF
 	expect 0 '^owner=101:101 ' "$hull" build -f "$root/b/owned.conf" app/owned
 	expect 0 '\(owner \(gid 101\) \(uid 101\)\) \(path "given"\)' "$hull" manifest show app/owned
+	# Its setuid and setgid bits with them, which a chown clears: the next
+	# step has them, and commits them.
+	cat > "$root/b/marked.conf" <<'EOF'
+(build (base "dir:./base")
+  (steps (step (name "mark") (run "probe write /marked chown /marked 101 chmod /marked 6755"))
+         (step (name "look") (run "probe owner /marked"))))
+EOF
+	expect 0 '^owner=101:101 6755$' "$hull" build -f "$root/b/marked.conf" app/marked
+	expect 0 '\(mode 3565\) .*\(path "marked"\)' "$hull" manifest show app/marked
 else
 	printf 'build: this user has no subordinate range, so the owners case is skipped\n'
 fi

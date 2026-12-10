@@ -1638,6 +1638,10 @@ int main(int argc, char **argv)
 
 			printf("chown=%s\n", chown(arg, id, (gid_t)id) == 0 ? "ok" : strerror(errno));
 			i += 2;
+		} else if (strcmp(step, "chmod") == 0 && i + 2 < argc) {
+			printf("chmod=%s\n", chmod(arg, (mode_t)strtoul(argv[i + 2], NULL, 8)) == 0 ? "ok" :
+			       strerror(errno));
+			i += 2;
 		} else if (strcmp(step, "fsflags") == 0) {
 			struct statvfs fs;
 
