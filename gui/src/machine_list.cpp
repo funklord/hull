@@ -476,6 +476,9 @@ QString spec_text(const new_machine &machine, QString *why)
 		text += QStringLiteral("  (mutable direct)\n");
 	} else {
 		text += QStringLiteral("  (source %1)\n").arg(quoted(machine.source, &ok));
+		/* A real phone keeps what is done to it, which its file says. */
+		if (machine.source.startsWith(QStringLiteral("phone:")))
+			text += QStringLiteral("  (mutable direct)\n");
 	}
 	if (machine.overlay)
 		text += QStringLiteral("  (mutable overlay)\n");

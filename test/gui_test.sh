@@ -406,6 +406,21 @@ keys "$dir/newm" "b'\\x0e'" "b'gui-ncf'" "b'\\t\\t\\t'" $mobile_down "b'\\x1b[Z'
 has "$(cat "$dir/home/hull/gui-ncf/hull.conf" 2>&1)" \
 	"^  \\(source \"cuttlefish:$dir/cache/hull/cuttlefish-1/cf\"\\)\$" "New wrote a Cuttlefish phone"
 has "$(cat "$dir/home/hull/gui-ncf/hull.conf" 2>&1)" '^  \(display vnc\)\)$' "shown by VNC"
+# The third, a phone on a cable, as an adb of this test's lists it, the
+# emulator of the user's beside it not: its file says what is done to it
+# stays.
+mkdir -p "$dir/adb-bin"
+printf '#!/bin/sh\nprintf "List of devices attached\\nemulator-5554\\tdevice\\nR5CT1234567\\tdevice\\n\\n"\n' \
+	> "$dir/adb-bin/adb"
+chmod 755 "$dir/adb-bin/adb"
+before_adb=$PATH
+PATH=$dir/adb-bin:$PATH
+# shellcheck disable=SC2086
+keys "$dir/newm" "b'\\x0e'" "b'gui-nreal'" "b'\\t\\t\\t'" $mobile_down "b'\\x1b[Z'" "b'\\x1b[B'" "b'\\x1b[B'" "b'\\r'"
+PATH=$before_adb
+has "$(cat "$dir/home/hull/gui-nreal/hull.conf" 2>&1)" '^  \(source "phone:R5CT1234567"\)$' \
+	"New wrote a phone that is plugged in"
+has "$(cat "$dir/home/hull/gui-nreal/hull.conf" 2>&1)" '^  \(mutable direct\)\)$' "which keeps what is done to it"
 # The emulator's screen: Down from none past the screens it does not
 # draw, offered but not chosen, to its own window -- Tab four times from
 # the backend, past Command, Memory and CPUs.

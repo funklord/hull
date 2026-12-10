@@ -22,11 +22,39 @@
 
 #include "machine_list.h"
 
+/* Each real phone adb has, phone:SERIAL, by the user's own adb, which
+ * starts its server where none runs, as it does for them. */
+static QStringList plugged_in()
+{
+	QProcess    adb;
+	QStringList found;
+
+	adb.setStandardInputFile(QProcess::nullDevice());
+	adb.setStandardErrorFile(QProcess::nullDevice());
+	adb.start(QStringLiteral("adb"), { QStringLiteral("devices") });
+	if (!adb.waitForStarted(1000) || !adb.waitForFinished(6000)) {
+		adb.kill();
+		adb.waitForFinished(1000);
+		return found;
+	}
+	/* SERIAL, a tab and its state; one that has not allowed this host is
+	 * listed too, and Start says what to answer on it. An emulator of the
+	 * user's is theirs to run, not a phone. */
+	for (const QString &line : QString::fromUtf8(adb.readAllStandardOutput()).split(QLatin1Char('\n'))) {
+		const int tab = line.indexOf(QLatin1Char('\t'));
+
+		if (tab > 0 && !line.startsWith(QStringLiteral("emulator-")))
+			found.append(QStringLiteral("phone:") + line.left(tab));
+	}
+	return found;
+}
+
 /* The phones this host can run, as sources: android:API/TAG/ABI for each
  * x86_64 or x86 system image in the SDKs the android-emulator engine
  * searches -- $ANDROID_SDK_ROOT, $ANDROID_HOME, ~/Android/Sdk and the one
  * `hull android fetch` keeps -- and cuttlefish:DIR for each Cuttlefish
- * `hull cuttlefish fetch` keeps (project.md section 5.4). */
+ * `hull cuttlefish fetch` keeps (project.md section 5.4); then the real
+ * ones, last, so that none is what Enter takes. */
 static QStringList phone_sources()
 {
 	const QString home  = QDir::homePath();
@@ -61,6 +89,7 @@ static QStringList phone_sources()
 		if (QFileInfo(cf + QStringLiteral("/bin/launch_cvd")).isExecutable())
 			found.append(QStringLiteral("cuttlefish:") + cf);
 	}
+	found += plugged_in();
 	found.removeDuplicates();
 	return found;
 }
@@ -179,11 +208,13 @@ new_machine_dialog::new_machine_dialog(const QString &hull_path, const QStringLi
 			 * empty list. */
 			problem->setText(phone && source->count() == 0
 			                     ? QStringLiteral("No phone on this host yet: `hull android fetch` or "
-			                                      "`hull cuttlefish fetch` gets one, or type an "
-			                                      "android: or cuttlefish: source")
+			                                      "`hull cuttlefish fetch` gets one, one on "
+			                                      "a cable with USB debugging on is listed, or type "
+			                                      "its source")
 			                     : QString());
 			if (!phone)
 				source->setCurrentText(typed.startsWith(QStringLiteral("android:")) ||
+				                               typed.startsWith(QStringLiteral("phone:")) ||
 				                               typed.startsWith(QStringLiteral("cuttlefish:"))
 				                           ? others.value(0) : typed);
 		}
