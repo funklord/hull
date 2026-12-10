@@ -2316,16 +2316,26 @@ static int draw_names(options *o, const hull_spec *spec, hull_names *names)
  * added: "names" sorts after "machine" and before what the core adds, so
  * it goes last. 0, or -1 where the plan has no room for it. */
 /* `(screen (display D) (xauthority F)?)` at the plan's end, from this
- * process's DISPLAY and XAUTHORITY; nothing where DISPLAY is not set. */
+ * process's DISPLAY and XAUTHORITY; nothing where DISPLAY is not set.
+ * Where XAUTHORITY is not, ~/.Xauthority if it is there, as Xlib reads it:
+ * a phone's emulator has a HOME of its own, whose file is not the user's,
+ * and one refused by the display waits for it without a word. */
 static int add_screen(hull_plan *plan)
 {
 	const char *display = getenv("DISPLAY");
 	const char *authority = getenv("XAUTHORITY");
+	const char *home = getenv("HOME");
+	char        own[4097];
 	char        entry[4600];
 	int         n;
 
 	if (display == NULL || display[0] == '\0')
 		return 0;
+	if ((authority == NULL || authority[0] == '\0') && home != NULL && home[0] == '/') {
+		n = snprintf(own, sizeof own, "%s/.Xauthority", home);
+		if (n > 0 && (size_t)n < sizeof own && access(own, R_OK) == 0)
+			authority = own;
+	}
 	if (strlen(display) > 200u || (authority != NULL && strlen(authority) > 4096u))
 		return -1;
 	n = snprintf(entry, sizeof entry, "(6:screen(7:display%zu:%s)", strlen(display), display);

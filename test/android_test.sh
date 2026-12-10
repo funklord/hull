@@ -155,7 +155,7 @@ says "a UDP port is refused, saying why" "$(timeout 60 "$hull" run -f udp.conf 2
 # A phone with no command runs until it is stopped.
 printf '(machine (backend mobile) (source "%s") (memory "3G"))\n' "$source" \
 	> "$root/keep.conf"
-timeout 400 "$hull" run -f keep.conf > "$root/keep.out" 2>&1 &
+timeout 900 "$hull" run -f keep.conf > "$root/keep.out" 2>&1 &
 keep=$!
 tries=0
 until timeout 10 "$hull" ps 2>/dev/null | grep -q 'running' || [ "$tries" -ge 60 ]; do
@@ -168,9 +168,11 @@ id=$(printf '%s\n' "$out" | awk '/android-emulator/ { print $1; exit }')
 # Once Android has booted, `hull exec` reaches it by adb shell: a
 # command's output and status, its stdin, a touch; and `emu ...` the
 # emulator's console, read back from Android itself.
+# A minute on an idle host; on a loaded one 142 s were measured, and every
+# case below failed as not booted.
 tries=0
 until timeout 20 "$hull" exec "$id" -- getprop sys.boot_completed 2>/dev/null | grep -q 1 ||
-      [ "$tries" -ge 60 ]; do
+      [ "$tries" -ge 240 ]; do
 	tries=$((tries + 1))
 	sleep 2
 done
@@ -325,6 +327,41 @@ timeout 60 "$hull" stop "$id" > /dev/null 2>&1
 wait "$keep" 2> /dev/null
 cases=$((cases + 1))
 [ "$(leftovers)" = 0 ] || fail "a stopped phone left its directory or emulator" "$(ls "$root/run/hull")"
+
+# The GPU by the run's X display with no window on it, on a server that
+# asks for a cookie kept in ~/.Xauthority and nowhere else: the emulator's
+# HOME is its own, so hull hands it the user's file. Without it the phone
+# never booted and nothing said why. Xvfb's GL is Mesa's on the CPU.
+if command -v Xvfb > /dev/null && command -v xauth > /dev/null && command -v mcookie > /dev/null; then
+	mkdir -p "$root/xhome" "$root/xrun"
+	chmod 700 "$root/xhome" "$root/xrun"
+	cookie=$(mcookie)
+	xauth -f "$root/xserver.auth" add :0 . "$cookie" 2> /dev/null
+	timeout 400 Xvfb -displayfd 3 -screen 0 800x600x24 -nolisten tcp -auth "$root/xserver.auth" \
+		3> "$root/xnumber" > /dev/null 2>&1 &
+	xvfb=$!
+	tries=0
+	until [ -s "$root/xnumber" ] || [ "$tries" -ge 50 ]; do
+		tries=$((tries + 1))
+		sleep 0.2
+	done
+	number=$(cat "$root/xnumber")
+	xauth -f "$root/xhome/.Xauthority" add ":$number" . "$cookie" 2> /dev/null
+	printf '(machine (backend mobile) (source "%s") (memory "3G")\n  (command "sh" "-c" "dumpsys SurfaceFlinger | grep -m1 ^GLES"))\n' \
+		"$source" > "$root/xgpu.conf"
+	out=$(env -u XAUTHORITY HOME="$root/xhome" XDG_RUNTIME_DIR="$root/xrun" ANDROID_SDK_ROOT="$sdk" \
+		DISPLAY=":$number" timeout 300 "$hull" run -f xgpu.conf 2>&1)
+	status "a phone on a display whose cookie is in ~/.Xauthority" "$?" 0 "$out"
+	says "renders by the host's GL, with no window" "$out" 'Android Emulator OpenGL ES Translator'
+	cases=$((cases + 1))
+	case $out in
+	*SwiftShader*) fail "the phone's GPU is the display's, not SwiftShader" "$out" ;;
+	esac
+	kill "$xvfb" 2> /dev/null
+	wait "$xvfb" 2> /dev/null
+else
+	printf 'android: no Xvfb, xauth or mcookie: the GPU by a display not tried\n'
+fi
 
 # Power Off, KILL to a phone with no command: its emulator's, as a PC's
 # goes to its emulator; it had been told done and left running.
