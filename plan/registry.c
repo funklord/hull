@@ -233,7 +233,7 @@ hull_registry_status hull_registry_choose(const hull_registry *registry,
 			return HULL_REGISTRY_ERR_NO_ENGINE;
 		}
 		/* A class whose engines take different sources -- the mobile
-		 * class's android: and cuttlefish: -- runs the source on an engine
+		 * class's android:, cuttlefish: and phone: -- runs the source on an engine
 		 * that takes it, where the default would refuse it. */
 		if (!takes_source(engine, spec, machine))
 			for (uint32_t e = 0u; e < registry->count; e++)

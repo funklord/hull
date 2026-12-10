@@ -38,17 +38,28 @@ phone_view::phone_view(const QString &hull_program, const QString &machine_id,
 	setAccessibleName(QStringLiteral("%1's screen").arg(machine_id));
 	input = new phone_input(hull_program, machine_id, this);
 	timer = new QTimer(this);
-	connect(timer, &QTimer::timeout, this, &phone_view::poll_frame);
+	connect(timer, &QTimer::timeout, this,
+	        frame_link.isEmpty() ? &phone_view::ask_picture : &phone_view::poll_frame);
 }
 
 phone_view::~phone_view()
 {
+	if (asking != nullptr) {
+		asking->disconnect(this);
+		asking->kill();
+		asking->waitForFinished(1000);
+	}
 	if (map != nullptr)
 		munmap(const_cast<uchar *>(map), map_length);
 }
 
 bool phone_view::open(QString *why)
 {
+	if (link.isEmpty()) {
+		timer->setSingleShot(true);
+		ask_picture();
+		return true;
+	}
 	const QByteArray path = link.toLocal8Bit();
 	int              fd = ::open(path.constData(), O_RDONLY | O_CLOEXEC);
 	struct stat      st;
@@ -76,6 +87,36 @@ bool phone_view::open(QString *why)
 	poll_frame();
 	timer->start(50);
 	return true;
+}
+
+/* A real phone's screen, its own PNG of it: the next asked for a fifth of
+ * a second after the last came, so a slow line is asked no faster than it
+ * answers, and a phone that gave none a second later. */
+void phone_view::ask_picture()
+{
+	asking = new QProcess(this);
+	asking->setStandardErrorFile(QProcess::nullDevice());
+	connect(asking, &QProcess::finished, this, [this] {
+		QImage picture;
+		const bool good = picture.loadFromData(asking->readAllStandardOutput(), "PNG");
+
+		asking->deleteLater();
+		asking = nullptr;
+		if (good) {
+			frame = picture;
+			update();
+		}
+		timer->start(good ? 200 : 1000);
+	});
+	connect(asking, &QProcess::errorOccurred, this, [this](QProcess::ProcessError error) {
+		if (error != QProcess::FailedToStart)
+			return;
+		asking->deleteLater();
+		asking = nullptr;
+		timer->start(1000);
+	});
+	asking->start(hull, { QStringLiteral("exec"), id, QStringLiteral("--"),
+	                      QStringLiteral("screencap"), QStringLiteral("-p") });
 }
 
 /* The frame again where its count moved: 20 looks a second. */

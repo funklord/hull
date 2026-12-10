@@ -33,6 +33,7 @@ const hull_engine *hull_engine_virtualbox_pc(const hull_host_ops *host);
 const hull_engine *hull_engine_hw(const hull_host_ops *host);
 const hull_engine *hull_engine_android_emulator(const hull_host_ops *host);
 const hull_engine *hull_engine_cuttlefish(const hull_host_ops *host);
+const hull_engine *hull_engine_android_device(const hull_host_ops *host);
 
 /* A bootable export's kernel, the host's, its path into `kernel`, and
  * `dir`/initrd, whose /hull/boot is `boot` (engine/qemu.c). NULL, or why

@@ -77,7 +77,8 @@ settings_dialog::settings_dialog(const QString &file_path, bool pc, const QStrin
 
 	if (spec_value(text, { QStringLiteral("backend") }) == QStringLiteral("mobile") ||
 	    source.startsWith(QStringLiteral("\"android:")) ||
-	    source.startsWith(QStringLiteral("\"cuttlefish:"))) {
+	    source.startsWith(QStringLiteral("\"cuttlefish:")) ||
+	    source.startsWith(QStringLiteral("\"phone:"))) {
 		const QStringList mobile = { QStringLiteral("tuning"), QStringLiteral("mobile") };
 		/* Its screens are its engine's alone, the emulator's own window or a
 		 * Cuttlefish's VNC: the others, which its planner refuses, not

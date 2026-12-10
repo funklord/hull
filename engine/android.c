@@ -12,6 +12,12 @@
  * sys.boot_completed, the command runs by `adb shell`: its stdout and
  * stderr are the machine's, its exit status the machine's end. With no
  * command the phone runs until it is stopped.
+ *
+ * Cuttlefish, AOSP's virtual device, and a phone that is one -- plugged in,
+ * or reached over the network -- are engines of the class too, below, and
+ * share the half that is adb's. Of a real phone hull starts only commands
+ * and ends only those: it is not booted, stopped, reset or cleaned, and
+ * the adb server is the user's own, which holds it and whose key it knows.
  */
 
 #define _GNU_SOURCE
@@ -34,6 +40,7 @@
 #include <string.h>
 #include <linux/capability.h>
 #include <sys/syscall.h>
+#include <sys/file.h>
 #include <sys/ioctl.h>
 #include <sys/mount.h>
 #include <sys/prctl.h>
@@ -53,6 +60,7 @@
 #define MAX_PORTS  16u
 #define MAX_VOLUMES 16u
 #define MAX_ENV    64u
+#define SERIAL_MAX 160u  /* a paired phone's is its mDNS name */
 #define BOOT_LIMIT 300   /* seconds for Android to say it booted */
 
 static const hull_host_ops *host;
@@ -109,8 +117,12 @@ struct hull_machine {
 	int             accepting;
 	int             ending;          /* the machine's thread is ending it: ports close */
 	char            adb_bin[4200];   /* the adb it is reached by */
-	char            serial[40];      /* and the device's name to it */
+	char            serial[SERIAL_MAX]; /* and the device's name to it */
 	int             boot_limit;      /* seconds for Android to say it booted */
+	/* A real phone: none of the rest is its. */
+	int             device;
+	int             held;            /* its lock, while this machine has it */
+	int             silent;          /* seconds it has not answered */
 	/* Cuttlefish (section 5.4): launch_cvd in namespaces of the machine's
 	 * own, which `pid` is the first process of. */
 	int             cuttlefish;
@@ -440,6 +452,41 @@ static const char *read_cuttlefish(hull_machine *m, const hull_sexpr_doc *doc, c
 	return NULL;
 }
 
+/* `phone:SERIAL`, a phone by the name adb has for it, as `adb devices`
+ * lists it: a USB one's serial number, or ADDRESS:PORT for one reached
+ * over the network, a lab's by its tunnel among them. The adb is the
+ * user's own, the first on PATH, which is the one whose server runs: one
+ * of another version would end that server and start its own. */
+static const char *read_device(hull_machine *m, const char *source)
+{
+	const char *serial = source + 6;
+	const char *path = getenv("PATH");
+
+	if (serial[0] == '\0' || serial[0] == '-' || strlen(serial) >= sizeof m->serial)
+		return "a phone's source is phone:SERIAL, its name as `adb devices` lists it";
+	for (const char *c = serial; *c != '\0'; c++)
+		if (!((*c >= 'a' && *c <= 'z') || (*c >= 'A' && *c <= 'Z') || (*c >= '0' && *c <= '9') ||
+		      strchr("._-:[]%() ", *c) != NULL))
+			return "a phone's source is phone:SERIAL, its name as `adb devices` lists it";
+	snprintf(m->serial, sizeof m->serial, "%s", serial);
+	m->device = 1;
+	m->boot_limit = BOOT_LIMIT;
+	for (const char *at = path != NULL ? path : ""; *at != '\0';) {
+		size_t length = strcspn(at, ":");
+
+		snprintf(m->adb_bin, sizeof m->adb_bin, "%.*s/adb", (int)length, at);
+		if (at[0] == '/' && access(m->adb_bin, X_OK) == 0)
+			return NULL;
+		at += length + (at[length] == ':');
+	}
+	if (find_sdk(m, "platform-tools") == 0) {
+		snprintf(m->adb_bin, sizeof m->adb_bin, "%s/platform-tools/adb", m->sdk);
+		if (access(m->adb_bin, X_OK) == 0)
+			return NULL;
+	}
+	return "no adb to reach a phone by: Debian's adb package, or `hull android fetch`";
+}
+
 static const char *read_plan(hull_machine *m, const hull_sexpr_doc *doc,
                              const hull_sexpr_form *machine)
 {
@@ -452,7 +499,7 @@ static const char *read_plan(hull_machine *m, const hull_sexpr_doc *doc,
 	if (source == NULL)
 		return "the plan names no source";
 	why = strncmp(source, "cuttlefish:", 11u) == 0 ? read_cuttlefish(m, doc, source) :
-	      read_source(m, source);
+	      strncmp(source, "phone:", 6u) == 0 ? read_device(m, source) : read_source(m, source);
 	free(source);
 	if (why != NULL)
 		return why;
@@ -522,9 +569,10 @@ static const char *read_plan(hull_machine *m, const hull_sexpr_doc *doc,
 	}
 	/* Android's own boot, plus launch_cvd's 17 GB disk assembly; under TCG
 	 * 13 minutes were measured, so an hour is the ceiling there. */
-	m->boot_limit = m->tcg ? 3600 : 900;
+	if (!m->device)
+		m->boot_limit = m->tcg ? 3600 : 900;
 	gpu_host = strcmp(m->gpu, "host") == 0;
-	if (m->direct && m->state == NULL)
+	if (m->direct && m->state == NULL && !m->device)
 		return "a phone whose data is kept, (mutable direct), keeps it in a directory: "
 		       "(tuning (mobile (state \"./phone\")))";
 	if ((m->width != 0u) != (m->height != 0u))
@@ -561,7 +609,9 @@ static const char *read_plan(hull_machine *m, const hull_sexpr_doc *doc,
 		}
 		free(display);
 	}
-	if (m->cuttlefish) {
+	if (m->device) {
+		/* Its GPU is its own. */
+	} else if (m->cuttlefish) {
 		/* launch_cvd's --gpu_mode: its own auto, which finds gfxstream or
 		 * a guest's SwiftShader; (gpu host) the plan refuses here. */
 		char *network = hull_access_value(doc, machine, "network");
@@ -943,6 +993,8 @@ static const char *make_dir(hull_machine *m)
 		m->dir[0] = '\0';
 		return "the machine's directory cannot be made";
 	}
+	if (m->device)
+		return NULL;
 	static const char *const subdirs[] = { "home", "tmp", "avd", "avd/hull.avd" };
 	for (unsigned i = 0u; i < sizeof subdirs / sizeof subdirs[0]; i++) {
 		snprintf(path, sizeof path, "%s/%s", m->dir, subdirs[i]);
@@ -1071,6 +1123,25 @@ static void child_env(const hull_machine *m, char **envp, char store[8][4400])
 	const char *path = getenv("PATH");
 	unsigned    n = 0u;
 
+	if (m->device) {
+		/* The user's own: the key the phone knows is in their HOME, and
+		 * the server that holds it where theirs is. */
+		static const char *const names[] = { "HOME", "PATH", "TMPDIR", "ADB_VENDOR_KEYS",
+			"ADB_SERVER_SOCKET", "ANDROID_ADB_SERVER_ADDRESS", "ANDROID_ADB_SERVER_PORT",
+			"ADB_MDNS_OPENSCREEN" };
+
+		for (unsigned i = 0u; i < sizeof names / sizeof names[0]; i++) {
+			const char *value = getenv(names[i]);
+
+			if (value == NULL)
+				continue;
+			snprintf(store[n], sizeof store[n], "%s=%s", names[i], value);
+			envp[n] = store[n];
+			n++;
+		}
+		envp[n] = NULL;
+		return;
+	}
 	snprintf(store[0], sizeof store[0], "HOME=%s/home", m->dir);
 	snprintf(store[1], sizeof store[1], "TMPDIR=%s/tmp", m->dir);
 	snprintf(store[2], sizeof store[2], "ANDROID_AVD_HOME=%s/avd", m->dir);
@@ -1098,7 +1169,7 @@ static int adb(const hull_machine *m, char *out, size_t cap, const char *const *
 	char        env_store[8][4400];
 	char       *envp[10];
 	char        bin[4200];
-	char        serial[40];
+	char        serial[SERIAL_MAX];
 	const char *argv[16];
 	unsigned    n = 0u;
 	int         pipe_fds[2];
@@ -1162,12 +1233,53 @@ static void quote(char *out, size_t cap, size_t *at, const char *s)
 
 /* The command as one line of Android's shell: cd to the workdir, the env,
  * the words each quoted. */
+#define DEVICE_DIR "/data/local/tmp"   /* the shell user's own, on every phone */
+
+static const char *pid_name(const hull_machine *m)
+{
+	const char *slash = strrchr(m->dir, '/');
+
+	return slash != NULL ? slash + 1 : m->dir;
+}
+
+/* What the command started in a real phone ended with the run, as a
+ * machine's end is the end of all in it, and the file that named it
+ * removed: adbd gives each command a session, so its process group is it
+ * and what it left in the background, told to end and, a second later,
+ * made to. Asked until the phone
+ * says so, five times at most, a second apart, as one that answers an adb
+ * busy elsewhere with an error would otherwise keep both. */
+static void end_command(const hull_machine *m)
+{
+	const struct timespec apart = { 1, 0 };
+	char                  line[4300];
+	char                  said[64];
+	const char           *args[] = { "shell", line, NULL };
+
+	snprintf(line, sizeof line,
+	         "f=%s/%s; if [ -s $f ]; then p=$(cat $f); if kill -TERM -- -$p 2>/dev/null; then "
+	         "sleep 1; kill -KILL -- -$p 2>/dev/null; fi; fi; rm -f $f; [ -f $f ] || echo ended",
+	         DEVICE_DIR, pid_name(m));
+	for (int i = 0; i < 5; i++) {
+		if (adb(m, said, sizeof said, args) == 0 && strncmp(said, "ended", 5u) == 0)
+			return;
+		nanosleep(&apart, NULL);
+	}
+	host->log(m->core, 2, "the phone did not say the command has ended in it: it may run on there, and "
+	          "a file of hull's be left in /data/local/tmp");
+}
+
 static void shell_line(const hull_machine *m, char *out, size_t cap)
 {
 	size_t at = 0u;
 
 	out[0] = '\0';
-	at += (size_t)snprintf(out, cap, "cd ");
+	/* On a real phone its shell's pid, the command's own by the exec, is
+	 * left where end_command() finds it: the phone outlives the run, and
+	 * adb's end here is not the command's there. */
+	if (m->device)
+		at += (size_t)snprintf(out, cap, "echo $$ >%s/%s && ", DEVICE_DIR, pid_name(m));
+	at += (size_t)snprintf(out + at, cap - at, "cd ");
 	quote(out, cap, &at, m->workdir != NULL ? m->workdir : "/");
 	at += (size_t)snprintf(out + at, cap - at, " && ");
 	for (unsigned i = 0u; i < MAX_ENV && m->envp[i] != NULL; i++) {
@@ -1200,6 +1312,18 @@ static int emulator_gone(hull_machine *m)
 	int   status;
 	pid_t got;
 
+	/* A real phone by whether it answers, which a cable moved or a network
+	 * that stalls interrupts and does not end: ten seconds. */
+	if (m->device) {
+		const char *const state_args[] = { "get-state", NULL };
+		char              said[32] = "";
+
+		if (adb(m, said, sizeof said, state_args) == 0 && strncmp(said, "device", 6u) == 0)
+			m->silent = 0;
+		else
+			m->silent++;
+		return m->silent >= 10;
+	}
 	/* No pid is no process: waitpid(-1) would reap another machine's
 	 * child, and a kill of -1 reach every process of the user. */
 	if (m->reaped || m->pid <= 0)
@@ -1217,7 +1341,7 @@ static int run_command(hull_machine *m)
 	char        env_store[8][4400];
 	char       *envp[10];
 	char        bin[4200];
-	char        serial[40];
+	char        serial[SERIAL_MAX];
 	char        line[65536];
 	int         out[2];
 	int         err[2];
@@ -1737,7 +1861,7 @@ static void *run_machine(void *arg)
 	 * made once booted, a phone that took a minute and a half to boot
 	 * had been shown as one with no screen for all of it. The frame
 	 * itself appears once the emulator draws; the link waits for it. */
-	if (m->address[0] != '\0' && !m->cuttlefish) {
+	if (m->address[0] != '\0' && !m->cuttlefish && !m->device) {
 		const char *runtime = getenv("XDG_RUNTIME_DIR");
 		char        frame[64];
 		char        parent[4200];
@@ -1780,7 +1904,7 @@ static void *run_machine(void *arg)
 	/* adb's door (Goal 7): the phone's adb at its address, port 5555, the
 	 * serial ADDRESS:5555 to any adb by `adb connect` -- unless a port of
 	 * the user's own is 5555. */
-	if (booted && m->address[0] != '\0' && m->port_count < MAX_PORTS) {
+	if (booted && m->address[0] != '\0' && m->port_count < MAX_PORTS && !m->device) {
 		int taken = 0;
 
 		for (unsigned i = 0u; i < m->port_count; i++)
@@ -1850,6 +1974,8 @@ static void *run_machine(void *arg)
 	if (booted) {
 		if (m->argv[0] != NULL) {
 			code = run_command(m);
+			if (m->device)
+				end_command(m);
 			if (code >= 0)
 				pull_volumes(m);
 		} else {
@@ -1865,6 +1991,8 @@ static void *run_machine(void *arg)
 			}
 			code = 0;
 		}
+	} else if (!m->stopping && m->device) {
+		host->log(m->core, 3, "the phone did not say it has booted, or went away before it did");
 	} else if (!m->stopping && m->cuttlefish) {
 		char line[300];
 
@@ -1887,23 +2015,34 @@ static void *run_machine(void *arg)
 	close_ports(m);
 	/* A kept phone's writes on its disk before the emulator goes: its end
 	 * is a kill, and Android's cache would go with it. */
-	if (m->direct && booted) {
+	if (m->direct && booted && !m->device) {
 		const char *const sync_args[] = { "shell", "sync", NULL };
 
 		adb(m, NULL, 0u, sync_args);
 	}
-	if (m->cuttlefish)
+	if (m->device) {
+		/* What was started in its adb, and nothing else. */
+		for (unsigned i = 0u; i < m->port_count; i++) {
+			char              port[32];
+			const char *const args[] = { "forward", "--remove", port, NULL };
+
+			snprintf(port, sizeof port, "tcp:%u", m->local[i]);
+			if (m->local[i] != 0u)
+				adb(m, NULL, 0u, args);
+		}
+	} else if (m->cuttlefish)
 		end_cuttlefish(m);
 	else
 		end_emulator(m);
-	end_server(m);
+	if (!m->device)
+		end_server(m);
 	/* Its frame by its own name, which a killed emulator leaves, and the
 	 * link to it. */
 	{
 		char frame[64];
 
 		snprintf(frame, sizeof frame, "/dev/shm/videmulator%d", m->console_port);
-		if (!m->cuttlefish)
+		if (!m->cuttlefish && !m->device)
 			unlink(frame);
 		if (m->screen_link[0] != '\0')
 			unlink(m->screen_link);
@@ -1917,8 +2056,11 @@ static void *run_machine(void *arg)
 	return NULL;
 }
 
+/* The class's engines, which this file is all of. */
+typedef enum engine_kind { EMULATOR, CUTTLEFISH, DEVICE } engine_kind;
+
 static hull_status create_machine(hull_core *core, hull_buf plan, hull_machine **out,
-                                  hull_error *error, int cuttlefish)
+                                  hull_error *error, engine_kind kind)
 {
 	static char     said[512];
 	hull_sexpr_doc  doc;
@@ -1940,8 +2082,11 @@ static hull_status create_machine(hull_core *core, hull_buf plan, hull_machine *
 		m->listener[i] = -1;
 	pthread_mutex_init(&m->lock, NULL);
 	pthread_cond_init(&m->done_cond, NULL);
-	if ((reason = read_plan(m, &doc, &machine)) == NULL && m->cuttlefish != cuttlefish)
-		reason = cuttlefish ? "the cuttlefish engine runs a cuttlefish:DIR source" :
+	m->held = -1;
+	if ((reason = read_plan(m, &doc, &machine)) == NULL &&
+	    kind != (m->cuttlefish ? CUTTLEFISH : m->device ? DEVICE : EMULATOR))
+		reason = kind == CUTTLEFISH ? "the cuttlefish engine runs a cuttlefish:DIR source" :
+		         kind == DEVICE ? "the android-device engine runs a phone:SERIAL source" :
 		         "the android-emulator engine runs an android:API/TAG/ABI source";
 	if (reason == NULL)
 		reason = make_dir(m);
@@ -2601,13 +2746,107 @@ static hull_status cuttlefish_start(hull_core *core, hull_machine *m, hull_error
 static hull_status android_create(hull_core *core, hull_buf plan, hull_machine **out,
                                   hull_error *error)
 {
-	return create_machine(core, plan, out, error, 0);
+	return create_machine(core, plan, out, error, EMULATOR);
 }
 
 static hull_status cuttlefish_create(hull_core *core, hull_buf plan, hull_machine **out,
                                      hull_error *error)
 {
-	return create_machine(core, plan, out, error, 1);
+	return create_machine(core, plan, out, error, CUTTLEFISH);
+}
+
+static hull_status device_create(hull_core *core, hull_buf plan, hull_machine **out,
+                                 hull_error *error)
+{
+	return create_machine(core, plan, out, error, DEVICE);
+}
+
+/* The phone held for this machine alone, by a lock named for it in the
+ * user's runtime directory: two tests on one phone are neither's. NULL,
+ * or why not. */
+static const char *hold_device(hull_machine *m)
+{
+	const char *runtime = getenv("XDG_RUNTIME_DIR");
+	char        path[4600];
+	size_t      at;
+
+	snprintf(path, sizeof path, "%s/hull/phone-lock", runtime != NULL ? runtime : "");
+	mkdir(path, 0700);
+	at = strlen(path);
+	snprintf(path + at, sizeof path - at, "/%s", m->serial);
+	if ((m->held = open(path, O_RDWR | O_CREAT | O_CLOEXEC | O_NOFOLLOW, 0600)) < 0)
+		return "the phone's lock cannot be made in XDG_RUNTIME_DIR";
+	if (flock(m->held, LOCK_EX | LOCK_NB) != 0) {
+		close(m->held);
+		m->held = -1;
+		return "another machine has this phone: one at a time";
+	}
+	return NULL;
+}
+
+/* Whether adb has the phone, and answers for it; else what to do. */
+static const char *find_device(hull_machine *m)
+{
+	static char       why[1200];
+	const char *const connect_args[] = { "connect", m->serial, NULL };
+	const char *const list_args[] = { "devices", NULL };
+	char              list[4096] = "";
+	char              others[600] = "";
+	char             *line;
+	char             *rest = list;
+	char              state[32] = "";
+
+	/* ADDRESS:PORT is adb's to connect to, and stays so after, as
+	 * `adb connect` leaves it. */
+	if (strchr(m->serial, ':') != NULL)
+		adb(m, NULL, 0u, connect_args);
+	if (adb(m, list, sizeof list, list_args) != 0)
+		return "adb did not answer: `adb devices` says why";
+	while ((line = strsep(&rest, "\n")) != NULL) {
+		char *tab = strchr(line, '\t');
+
+		if (tab == NULL)
+			continue;
+		*tab = '\0';
+		if (strcmp(line, m->serial) == 0)
+			snprintf(state, sizeof state, "%s", tab + 1);
+		else
+			snprintf(others + strlen(others), sizeof others - strlen(others), "%s%s",
+			         others[0] != '\0' ? ", " : "", line);
+	}
+	if (strcmp(state, "device") == 0)
+		return NULL;
+	if (strcmp(state, "unauthorized") == 0)
+		return "the phone has not allowed this computer: unlock it and answer \"Allow USB "
+		       "debugging?\" there";
+	if (strncmp(state, "no permissions", 14u) == 0)
+		return "the phone is plugged in and not the user's to open: Debian's "
+		       "android-sdk-platform-tools-common has the udev rules, and the user's group is "
+		       "plugdev";
+	if (state[0] != '\0')
+		snprintf(why, sizeof why, "adb has the phone as \"%s\": unplug it and plug it in again, or "
+		         "restart it", state);
+	else
+		snprintf(why, sizeof why, "adb has no phone %s: USB debugging is on in its Developer "
+		         "options and it is plugged in, or `adb pair` and `adb connect` reach it over "
+		         "the network; it has %s", m->serial, others[0] != '\0' ? others : "none");
+	return why;
+}
+
+static hull_status device_start(hull_core *core, hull_machine *m, hull_error *error)
+{
+	const char *why = hold_device(m);
+
+	(void)core;
+	if (why == NULL)
+		why = find_device(m);
+	if (why != NULL)
+		return fail(error, HULL_ERR_RUNTIME, why);
+	if (pthread_create(&m->reader, NULL, run_machine, m) != 0)
+		return fail(error, HULL_ERR_INTERNAL, "the machine's thread could not start");
+	m->reading = 1;
+	host->on_state(m->core, m, "running");
+	return HULL_OK;
 }
 
 static hull_status android_start(hull_core *core, hull_machine *m, hull_error *error)
@@ -2617,6 +2856,8 @@ static hull_status android_start(hull_core *core, hull_machine *m, hull_error *e
 
 	if (m->cuttlefish)
 		return cuttlefish_start(core, m, error);
+	if (m->device)
+		return device_start(core, m, error);
 	/* The console port even, its adb the next, in the emulator's range. */
 	m->console_port = free_port(5554, 5682, 2, 1);
 	m->server_port  = free_port(15037, 15999, 1, 0);
@@ -2752,6 +2993,8 @@ static hull_status android_destroy(hull_core *core, hull_machine *m, hull_error 
 	end_passt(m);
 	if (m->instance_lock[0] != '\0')
 		unlink(m->instance_lock);
+	if (m->held >= 0)
+		close(m->held);
 	remove_dir(m);
 	release(m);
 	return HULL_OK;
@@ -2782,6 +3025,8 @@ static hull_status android_signal(hull_core *core, hull_machine *m, hull_stream 
 		each_in_namespace(m, signal_one, &sig);
 	} else if (!m->done && m->pid > 0) {
 		kill(m->pid, signum);
+	} else if (!m->done && m->device) {
+		m->stopping = 1;   /* no process is a real phone: the machine ends */
 	}
 	pthread_mutex_unlock(&m->lock);
 	return HULL_OK;
@@ -2793,6 +3038,8 @@ static hull_status android_pause(hull_core *core, hull_machine *m, int paused, h
 	int gone;
 
 	(void)core;
+	if (m->device)
+		return fail(error, HULL_ERR_UNSUPPORTED, "a real phone is not paused");
 	pthread_mutex_lock(&m->lock);
 	if (m->cuttlefish && !m->done && m->netns[0] != '\0') {
 		int sig = paused ? SIGSTOP : SIGCONT;
@@ -2894,7 +3141,7 @@ static hull_status android_exec(hull_core *core, hull_machine *m, hull_buf spec,
 	char            env_store[8][4400];
 	char           *envp[10];
 	char            bin[4200];
-	char            serial[40];
+	char            serial[SERIAL_MAX];
 	const char     *argv[MAX_ARGS + 8u];
 	unsigned        n = 0u;
 	int             in[2];
@@ -2935,11 +3182,11 @@ static hull_status android_exec(hull_core *core, hull_machine *m, hull_buf spec,
 	argv[n++] = "adb";
 	argv[n++] = "-s";
 	argv[n++] = serial;
-	if (strcmp(words[0], "emu") == 0 && m->cuttlefish) {
+	if (strcmp(words[0], "emu") == 0 && (m->cuttlefish || m->device)) {
 		for (unsigned i = 0u; i < count; i++)
 			free(words[i]);
 		return fail(error, HULL_ERR_UNSUPPORTED, "`emu` is the Android emulator's console, which "
-		            "a Cuttlefish phone has none of");
+		            "only its phones have");
 	}
 	if (strcmp(words[0], "emu") == 0) {
 		argv[n++] = "emu";
@@ -3122,6 +3369,9 @@ static hull_status android_stats(hull_core *core, hull_machine *m, hull_buf *out
 	int                  ok;
 
 	(void)core;
+	if (m->device)
+		return fail(error, HULL_ERR_UNSUPPORTED, "a real phone's processes are not this host's: "
+		            "`hull exec ID -- dumpsys cpuinfo`, or meminfo, has its own");
 	memset(&usage, 0, sizeof usage);
 	pthread_mutex_lock(&m->lock);
 	if (m->cuttlefish && !m->done && m->netns[0] != '\0') {
@@ -3186,7 +3436,8 @@ static const hull_cap_entry entries[] = {
 	{ "on_disconnect.stop", HULL_SUP_NATIVE,   NULL, NULL },
 	{ "on_disconnect.keep", HULL_SUP_REJECTED,
 	  "not yet: the emulator is a child of the core, and dies with it", NULL },
-	{ "hostname",           HULL_SUP_REJECTED, "a phone's name is its build's", NULL },
+	{ "hostname",           HULL_SUP_EMULATED, "the machine's name to hull; the phone's own is its "
+	  "build's", NULL },
 	{ NULL,                 HULL_SUP_NATIVE,   NULL, NULL },
 };
 
@@ -3292,7 +3543,8 @@ static const hull_cap_entry cuttlefish_entries[] = {
 	{ "on_disconnect.stop", HULL_SUP_NATIVE,   NULL, NULL },
 	{ "on_disconnect.keep", HULL_SUP_REJECTED,
 	  "not yet: launch_cvd is a child of the core, and dies with it", NULL },
-	{ "hostname",           HULL_SUP_REJECTED, "a phone's name is its build's", NULL },
+	{ "hostname",           HULL_SUP_EMULATED, "the machine's name to hull; the phone's own is its "
+	  "build's", NULL },
 	{ NULL,                 HULL_SUP_NATIVE,   NULL, NULL },
 };
 
@@ -3337,4 +3589,94 @@ const hull_engine *hull_engine_cuttlefish(const hull_host_ops *host_ops)
 	if (host_ops != NULL)
 		host = host_ops;
 	return &cuttlefish_engine;
+}
+
+/* A phone that is one: the mobile class's third engine. */
+static const hull_cap_entry device_entries[] = {
+	{ "source.phone.direct", HULL_SUP_NATIVE,
+	  "a phone plugged in or on the network, phone:SERIAL as `adb devices` has it; what is done "
+	  "to it stays done", NULL },
+	{ "source.phone.overlay", HULL_SUP_REJECTED,
+	  "a real phone keeps what is done to it, and hull cannot put it back: the file says so, "
+	  "(mutable direct)", NULL },
+	{ "projection.bind",    HULL_SUP_NATIVE,   "nothing projected: the phone is as it is", NULL },
+	{ "writeback.none",     HULL_SUP_NATIVE,   NULL, NULL },
+	{ "command",            HULL_SUP_NATIVE,
+	  "by adb shell, its stdout and stderr the run's, its exit status the run's end, and ended "
+	  "in the phone if the run is stopped; with none, the phone is held until the run is stopped",
+	  NULL },
+	{ "workdir",            HULL_SUP_EMULATED, "a cd in the shell line, as adb shell starts in /",
+	  NULL },
+	{ "env",                HULL_SUP_EMULATED, "NAME=value before the command in the shell line",
+	  NULL },
+	{ "mobile.gpu.auto",    HULL_SUP_NATIVE,   "the phone's own", NULL },
+	{ "mobile.gpu.host",    HULL_SUP_REJECTED, "the phone has a GPU of its own", NULL },
+	{ "mobile.gpu.software", HULL_SUP_REJECTED, "the phone has a GPU of its own", NULL },
+	{ "mobile.accel.auto",  HULL_SUP_NATIVE,   "nothing is emulated", NULL },
+	{ "mobile.accel.kvm",   HULL_SUP_REJECTED, "nothing is emulated", NULL },
+	{ "mobile.accel.tcg",   HULL_SUP_REJECTED, "nothing is emulated", NULL },
+	{ "mobile.state.path",  HULL_SUP_REJECTED, "the phone's data is in the phone", NULL },
+	{ "mobile.width",       HULL_SUP_REJECTED, "the phone's screen is what it is", NULL },
+	{ "mobile.height",      HULL_SUP_REJECTED, "the phone's screen is what it is", NULL },
+	{ "mobile.density",     HULL_SUP_REJECTED, "the phone's screen is what it is", NULL },
+	{ "memory",             HULL_SUP_REJECTED, "the phone has the memory it has", NULL },
+	{ "cpus",               HULL_SUP_REJECTED, "the phone has the cores it has", NULL },
+	{ "volumes",            HULL_SUP_EMULATED,
+	  "copies, not shares: pushed into the phone, a rw volume's guest pulled back over its host "
+	  "when the command ends; nothing deleted in either, so what is pushed stays in the phone",
+	  NULL },
+	{ "ports",              HULL_SUP_EMULATED,
+	  "TCP at the machine's address, relayed to adb's forward into the phone; UDP refused", NULL },
+	{ "network.nat",        HULL_SUP_NATIVE,   "the phone's own network, as it is", NULL },
+	{ "network.none",       HULL_SUP_REJECTED, "the phone's network is its owner's", NULL },
+	{ "security.no_new_privs", HULL_SUP_EMULATED,
+	  "nothing of the machine runs on this host but adb; in the phone, as Android has it", NULL },
+	{ "on_disconnect.stop", HULL_SUP_NATIVE,   NULL, NULL },
+	{ "on_disconnect.keep", HULL_SUP_REJECTED, "not yet", NULL },
+	{ "hostname",           HULL_SUP_EMULATED, "the machine's name to hull; the phone's own is its "
+	  "owner's", NULL },
+	{ NULL,                 HULL_SUP_NATIVE,   NULL, NULL },
+};
+
+static const hull_capabilities device_caps = {
+	.struct_size    = sizeof (hull_capabilities),
+	.engine_name    = "android-device",
+	.engine_version = "0.1",
+	.classes        = classes,
+	.entries        = device_entries,
+	.media_types    = NULL,
+	.migration      = HULL_MIG_PINNED,
+	.arches         = arches,
+	.requires_root  = 0,
+};
+
+static const hull_engine_ops device_ops = {
+	.struct_size = sizeof (hull_engine_ops),
+	.create      = device_create,
+	.start       = android_start,
+	.stop        = android_stop,
+	.destroy     = android_destroy,
+	.signal      = android_signal,
+	.exec        = android_exec,
+	.stream_write = android_stream_write,
+	.stream_eof  = android_stream_eof,
+	.stream_close = android_stream_close,
+	.resize      = android_resize,
+	.stats       = android_stats,
+	.pause       = android_pause,
+};
+
+static const hull_engine device_engine = {
+	.struct_size = sizeof (hull_engine),
+	.abi_major   = HULL_ABI_MAJOR,
+	.abi_minor   = HULL_ABI_MINOR,
+	.caps        = &device_caps,
+	.ops         = &device_ops,
+};
+
+const hull_engine *hull_engine_android_device(const hull_host_ops *host_ops)
+{
+	if (host_ops != NULL)
+		host = host_ops;
+	return &device_engine;
 }

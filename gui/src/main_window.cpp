@@ -810,8 +810,10 @@ void main_window::update_screen_tab()
 
 	/* A phone's screen: its frame in shared memory, touched by input. */
 	/* The link is made as the phone starts, before its frame is there. */
-	if (!runtime.isEmpty() && (QFileInfo(phone).isSymLink() || QFileInfo::exists(phone))) {
-		auto   *view = new phone_view(hull, id, phone, screen_tab);
+	const bool real = rows[i].held.engine == QStringLiteral("android-device");
+
+	if (real || (!runtime.isEmpty() && (QFileInfo(phone).isSymLink() || QFileInfo::exists(phone)))) {
+		auto   *view = new phone_view(hull, id, real ? QString() : phone, screen_tab);
 		QString why;
 
 		if (!view->open(&why)) {
@@ -926,7 +928,8 @@ void main_window::update_actions()
 	 * board's flash, a phone's images -- which `hull commit` refuses. */
 	static const QStringList treeless = { QStringLiteral("qemu-pc"), QStringLiteral("virtualbox-pc"),
 		                              QStringLiteral("86box"), QStringLiteral("board"),
-		                              QStringLiteral("android-emulator"), QStringLiteral("cuttlefish") };
+		                              QStringLiteral("android-emulator"), QStringLiteral("cuttlefish"),
+		                              QStringLiteral("android-device") };
 	commit_action->setEnabled(state == QStringLiteral("running") &&
 	                          !treeless.contains(rows[i].held.engine));
 	medium_action->setEnabled(state == QStringLiteral("running") &&

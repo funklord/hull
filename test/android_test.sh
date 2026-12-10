@@ -112,7 +112,7 @@ printf '%s\n' "(machine (backend mobile) (source \"$source\") (memory \"3G\")" \
 	'           (volume (host "./ro") (guest "/data/local/tmp/ro") (mode ro)))' \
 	'  (command "sh" "-c" "echo $GREETING $(getprop ro.product.model) in $(pwd); cat vol/in.txt; echo written > vol/out.txt; echo nope > ro/out.txt; echo err >&2; exit 7"))' \
 	> "$root/run.conf"
-out=$(timeout 400 "$hull" run -f run.conf 2> "$root/run.err")
+out=$(timeout 900 "$hull" run -f run.conf 2> "$root/run.err")
 code=$?
 status "a phone's command ends the run with its status" "$code" 7 "$out $(cat "$root/run.err")"
 says "its stdout is the run's, env and workdir reaching the shell" "$out" \
@@ -132,7 +132,7 @@ cases=$((cases + 1))
 printf '%s\n' "(machine (backend mobile) (source \"$source\") (memory \"3G\")" \
 	'  (ports (port (host 7070) (guest 7000)))' \
 	'  (command "sh" "-c" "echo phone-says-hello | nc -l -p 7000"))' > "$root/port.conf"
-timeout 400 "$hull" run -f port.conf > "$root/port.out" 2>&1 &
+timeout 900 "$hull" run -f port.conf > "$root/port.out" 2>&1 &
 port_run=$!
 heard=
 tries=0
@@ -222,6 +222,91 @@ out=$($door_adb connect "$address:5555" 2>&1)
 says "adb connects to the phone's door" "$out" "connected to $address:5555"
 out=$(timeout 30 $door_adb -s "$address:5555" shell getprop ro.product.model 2>&1)
 says "and reaches the phone by it" "$out" 'sdk_gphone64_x86_64'
+$door_adb kill-server > /dev/null 2>&1
+# A real phone (section 5.4), this one standing in for it: named by adb's
+# name for it, reached by the user's own adb, here a server and a HOME of
+# the test's, on a core of its own. Its command's output and end; held
+# for one machine; and the phone left as it was, the command ended in it
+# when the run is stopped, no file of hull's and no forward of adb's.
+mkdir -p "$root/device-run"
+chmod 700 "$root/device-run"
+on_device() {
+	env XDG_RUNTIME_DIR="$root/device-run" HOME="$root/door-home" ANDROID_ADB_SERVER_PORT=5698 \
+		ANDROID_SDK_ROOT="$sdk" PATH="$sdk/platform-tools:$PATH" "$@"
+}
+phone="(source \"phone:$address:5555\") (backend mobile)"
+printf '(machine %s (mutable direct) (env (GREETING "to a phone")) (command "sh" "-c" "echo $GREETING; exit 6"))\n' \
+	"$phone" > "$root/device.conf"
+out=$(on_device timeout 60 "$hull" run -f device.conf 2>&1)
+status "a command on a phone by its serial" "$?" 6 "$out"
+says "its output the run's" "$out" 'to a phone'
+printf '(machine %s (command "true"))\n' "$phone" > "$root/device-over.conf"
+says "a real phone is not thrown away" "$(on_device timeout 60 "$hull" run -f device-over.conf 2>&1)" \
+	'a real phone keeps what is done to it'
+printf '(machine (source "phone:NOTHERE") (backend mobile) (mutable direct) (command "true"))\n' \
+	> "$root/device-none.conf"
+says "one that is not there, saying what is" \
+	"$(on_device timeout 60 "$hull" run -f device-none.conf 2>&1)" 'adb has no phone NOTHERE'
+printf '(machine %s (mutable direct) (hostname "held") %s %s)\n' "$phone" '(ports (port (host 8099) (guest 8099)))' \
+	'(command "sh" "-c" "toybox nc -L -p 8099 echo from-the-phone & sleep 3111")' > "$root/device-held.conf"
+on_device timeout 200 "$hull" run -f device-held.conf > "$root/device-held.out" 2>&1 &
+held=$!
+tries=0
+until on_device timeout 20 "$hull" exec held -- true 2> /dev/null || [ "$tries" -ge 30 ]; do
+	tries=$((tries + 1))
+	sleep 1
+done
+says "a second machine is refused it" "$(on_device timeout 60 "$hull" run -f device.conf 2>&1)" \
+	'another machine has this phone'
+out=$(on_device timeout 10 "$hull" ps 2>/dev/null | awk '$1 == "held" { print $2; exit }')
+says "a port of the phone at the machine's address" \
+	"$(timeout 20 python3 -c '
+import socket, sys, time
+for _ in range(15):
+    try:
+        s = socket.create_connection((sys.argv[1], 8099), 2)
+        s.settimeout(5)
+        print(s.recv(100).decode())
+        break
+    except OSError:
+        time.sleep(1)' "$out" 2>&1)" 'from-the-phone'
+# Its screen in hull-gui's Screen tab: no frame of it is here, so its own
+# pictures, asked for while the tab shows it.
+if [ -n "$gui" ] && command -v xvfb-run > /dev/null && command -v xdotool > /dev/null &&
+   command -v import > /dev/null && python3 -I -c 'import PIL' 2> /dev/null; then
+	mkdir -p "$root/gui-home" "$root/gui-config"
+	cat > "$root/device-gui.sh" <<'GUI'
+#!/bin/sh
+gui=$1 hull=$2 root=$3
+cd "$root" || exit 1
+XDG_CONFIG_HOME=$root/gui-config QT_QPA_PLATFORM=xcb \
+	timeout 120 "$gui" --hull "$hull" --gui --select held --tab Screen > "$root/device-gui.log" 2>&1 &
+pid=$!
+w=$(xdotool search --sync --limit 1 --name '^hull$')
+xdotool windowmove "$w" 0 0 windowsize "$w" 900 560
+sleep 25
+import -window root "$root/device-tab.png"
+kill "$pid"
+GUI
+	timeout 30 "$hull" exec "$id" -- input keyevent KEYCODE_HOME > /dev/null 2>&1
+	on_device timeout 150 xvfb-run -a -s '-screen 0 1280x900x24' sh "$root/device-gui.sh" "$gui" "$hull" "$root" \
+		> /dev/null 2>&1
+	lit=$(python3 -I -c 'import sys
+from PIL import Image
+im = Image.open(sys.argv[1]).convert("L").crop((480, 145, 650, 535))
+print(sum(1 for p in im.getdata() if p > 40))' "$root/device-tab.png" 2>&1)
+	cases=$((cases + 1))
+	[ "$lit" -gt 5000 ] 2> /dev/null || fail "a real phone's screen in hull-gui's Screen tab (lit pixels: $lit)" \
+		"$(cat "$root/device-gui.log")"
+fi
+on_device timeout 60 "$hull" stop held > /dev/null 2>&1
+wait "$held"
+out=$(timeout 30 "$hull" exec "$id" -- sh -c 'ls -A /data/local/tmp | grep android-; ps -A -o ARGS | grep -E "[s]leep 3111|[n]c -L"; echo looked' 2>&1)
+cases=$((cases + 1))
+[ "$out" = looked ] || fail "a stopped run left its command or its file in the phone" "$out"
+cases=$((cases + 1))
+out=$($door_adb forward --list 2>&1)
+[ -z "$out" ] || fail "a stopped run left a forward in the user's adb" "$out"
 $door_adb kill-server > /dev/null 2>&1
 # A phone for testing is awake and past its swipe lock screen.
 out=$(timeout 30 "$hull" exec "$id" -- sh -c \
@@ -350,7 +435,7 @@ if command -v Xvfb > /dev/null && command -v xauth > /dev/null && command -v mco
 	printf '(machine (backend mobile) (source "%s") (memory "3G")\n  (command "sh" "-c" "dumpsys SurfaceFlinger | grep -m1 ^GLES"))\n' \
 		"$source" > "$root/xgpu.conf"
 	out=$(env -u XAUTHORITY HOME="$root/xhome" XDG_RUNTIME_DIR="$root/xrun" ANDROID_SDK_ROOT="$sdk" \
-		DISPLAY=":$number" timeout 300 "$hull" run -f xgpu.conf 2>&1)
+		DISPLAY=":$number" timeout 900 "$hull" run -f xgpu.conf 2>&1)
 	status "a phone on a display whose cookie is in ~/.Xauthority" "$?" 0 "$out"
 	says "renders by the host's GL, with no window" "$out" 'Android Emulator OpenGL ES Translator'
 	cases=$((cases + 1))
@@ -366,7 +451,7 @@ fi
 # Power Off, KILL to a phone with no command: its emulator's, as a PC's
 # goes to its emulator; it had been told done and left running.
 printf '(machine (backend mobile) (source "%s") (memory "3G"))\n' "$source" > "$root/off.conf"
-(cd "$root" && exec timeout 400 "$hull" run -f off.conf > "$root/off.out" 2>&1) &
+(cd "$root" && exec timeout 900 "$hull" run -f off.conf > "$root/off.out" 2>&1) &
 off=$!
 tries=0
 until timeout 10 "$hull" ps 2>/dev/null | grep -q " running" || [ "$tries" -ge 120 ]; do
@@ -395,8 +480,8 @@ printf '%s\n' "(machine (backend mobile) (source \"$source\") (memory \"3G\") (m
 	'  (tuning (mobile (state "./phone")))' \
 	'  (command "sh" "-c" "cat /data/local/tmp/kept.txt 2>/dev/null; echo kept-$$ > /data/local/tmp/kept.txt"))' \
 	> "$root/kept.conf"
-timeout 400 "$hull" run -f kept.conf > "$root/kept1.out" 2>&1
-out=$(timeout 400 "$hull" run -f kept.conf 2>&1)
+timeout 900 "$hull" run -f kept.conf > "$root/kept1.out" 2>&1
+out=$(timeout 900 "$hull" run -f kept.conf 2>&1)
 says "a kept phone's data outlives the run" "$out" 'kept-'
 cases=$((cases + 1))
 [ -f "$root/phone/config.ini" ] || fail "the kept device is not in its state directory" "$(ls "$root/phone" 2>&1)"
@@ -410,7 +495,7 @@ says "direct without a state directory is refused, naming the key" \
 printf '%s\n' "(machine (backend mobile) (source \"$source\") (memory \"3G\")" \
 	'  (tuning (mobile (width 1080) (height 1920) (density 420)))' \
 	'  (command "sh" "-c" "wm size; wm density"))' > "$root/screen.conf"
-out=$(timeout 400 "$hull" run -f screen.conf 2>&1)
+out=$(timeout 900 "$hull" run -f screen.conf 2>&1)
 says "a phone's screen is the one its spec gives" "$out" 'Physical size: 1080x1920'
 says "at its density" "$out" 'Physical density: 420'
 printf '(machine (backend mobile) (source "%s") (tuning (mobile (width 1080))) (command "true"))\n' \

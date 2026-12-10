@@ -207,6 +207,7 @@ reason, and where one exists, the `--accept` token that takes it anyway).
 | `virtualbox-pc` | pc | a whole PC under VirtualBox, inside a qemu vm | the guest's own | as `virtualbox`; `(backend virtualbox)` with a PC's media | written |
 | `android-emulator` | mobile | an Android phone, Google's emulator | Android's | your Android SDK's emulator and a system image, `/dev/kvm` | written |
 | `cuttlefish` | mobile | an Android phone, AOSP's virtual device, its keys in a TPM | Android's | a Cuttlefish host package and its images, `/dev/kvm`, passt | written |
+| `android-device` | mobile | a real Android phone, by USB or the network | its own | adb, and USB debugging allowed on the phone | written |
 | vmware | vm | hardware virtualization | its own | the hypervisor | designed |
 | hyperv | vm | hardware virtualization | its own | Windows | reserved |
 | `board` | hw | anything hull reaches by ssh | its own | a pool of boards in `pools.conf`, each its sshd, `unshare` and `tar` | written |
@@ -702,6 +703,45 @@ lock screen, and should meet a TEE rather than software.
 - No key is attested on the build measured (16968706): Android takes
   attestation keys only from Google's provisioning server, and that
   build's TEE refuses to sign the request for them.
+
+## android-device — a phone that is one
+
+A Samsung or any other Android phone as a machine: the same file and the
+same test as on an emulated phone, on the maker's own software, GPU and
+hinge, which no emulator has.
+
+```scheme
+(machine
+  (backend mobile)
+  (source "phone:R5CT1234567")   ; its name in `adb devices`, or ADDRESS:PORT
+  (mutable direct)               ; what is done to it stays done
+  (command "am" "instrument" "-w" "com.example.app.test/androidx.test.runner.AndroidJUnitRunner"))
+```
+
+| To reach | Do |
+|---|---|
+| a phone on a cable | Developer options, USB debugging on; answer its question once |
+| one on the network | `adb pair` and `adb connect`, then its name in `adb devices` |
+| Samsung's, from its Remote Test Lab | the tunnel its site gives, and the `localhost:PORT` adb then has |
+
+**Pros**
+- `hull run`, `hull exec`, `hull screenshot`, ports and volumes as on an
+  emulated phone, so one test runs on both and says where they differ.
+- One machine has the phone at a time; a second is refused, not mixed in.
+- Your own adb and its key are used, so the phone asks once.
+
+**Cons**
+- `(mutable overlay)` is refused: hull cannot put a phone back as it was.
+  Install what you test with `pm install` and remove it yourself.
+- hull-gui's Screen tab shows it as a picture or two a second, the phone's
+  own screenshots, taken only while the tab is open.
+- No pause, and no `emu`: battery, sensors and GPS are the phone's own.
+
+**Caveats**
+- hull starts and ends your commands in the phone and nothing else: it
+  does not boot, reset, unlock or clean it. A run stopped ends its command
+  there too.
+- A phone gone for ten seconds ends the machine.
 
 ## board — a machine that is a computer of yours
 

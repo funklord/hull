@@ -51,7 +51,9 @@ class phone_view : public QWidget {
 
 public:
 	/* `link` the engine's hull/phone/ADDRESS; `hull` and `id` to send
-	 * touches with. */
+	 * touches with. Empty for a real phone, which has no frame here: its
+	 * own `screencap` by `hull exec`, one after another while the view is
+	 * there, a picture or two a second, and nothing asked of it after. */
 	phone_view(const QString &hull, const QString &id, const QString &link,
 	           QWidget *parent = nullptr);
 	~phone_view() override;
@@ -69,6 +71,7 @@ protected:
 
 private:
 	void   poll_frame();
+	void   ask_picture();
 	QRect  shown() const;
 	QPoint on_phone(QPoint at) const;
 
@@ -83,6 +86,7 @@ private:
 	QPoint         pressed;
 	qint64         pressed_at = 0;
 	phone_input   *input = nullptr;
+	QProcess      *asking = nullptr;
 };
 
 #endif

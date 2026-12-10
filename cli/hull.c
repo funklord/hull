@@ -5410,6 +5410,7 @@ static int commit(const char *dir, const char *ref, const char *arch, int tar)
 		if (listed && (strcmp(listed_engine, "qemu-pc") == 0 || strcmp(listed_engine, "virtualbox-pc") == 0 ||
 		               strcmp(listed_engine, "86box") == 0 || strcmp(listed_engine, "board") == 0 ||
 		               strcmp(listed_engine, "android-emulator") == 0 ||
+		               strcmp(listed_engine, "android-device") == 0 ||
 		               strcmp(listed_engine, "cuttlefish") == 0)) {
 			fprintf(stderr, "hull: commit: %s is on %s, whose %s is no tree of hull's to commit%s\n", dir,
 			        listed_engine,
@@ -6849,7 +6850,7 @@ static int screenshot_of(const char *id, const char *file)
 	/* A phone's: its own screencap's PNG, written to stdout by `hull exec`,
 	 * whose output is byte for byte (section 5.4), into the file. */
 	if (list_machines(id, arch, sizeof arch) == 0 &&
-	    (strcmp(listed_engine, "android-emulator") == 0 || strcmp(listed_engine, "cuttlefish") == 0))
+	    (strncmp(listed_engine, "android-", 8u) == 0 || strcmp(listed_engine, "cuttlefish") == 0))
 		return phone_screenshot(id, file);
 	if ((status = pc_machine("screenshot", id)) != 0)
 		return status;
@@ -10555,6 +10556,7 @@ int main(int argc, char **argv)
 	    hull_registry_add(&registry, hull_engine_virtualbox_pc(NULL), &reason) != HULL_REGISTRY_OK ||
 	    hull_registry_add(&registry, hull_engine_android_emulator(NULL), &reason) != HULL_REGISTRY_OK ||
 	    hull_registry_add(&registry, hull_engine_cuttlefish(NULL), &reason) != HULL_REGISTRY_OK ||
+	    hull_registry_add(&registry, hull_engine_android_device(NULL), &reason) != HULL_REGISTRY_OK ||
 	    hull_registry_set_default(&registry, "ns", "chroot") != HULL_REGISTRY_OK ||
 	    hull_registry_set_default(&registry, "pc", "qemu-pc") != HULL_REGISTRY_OK) {
 		fprintf(stderr, "hull: a built-in engine is refused: %s\n", reason);

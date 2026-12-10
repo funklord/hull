@@ -1716,6 +1716,17 @@ Cost is honesty-first: TCG runs roughly 5–20× slower than native and the matr
 
 **Asked by the holder 2026-12-01:** Android emulated "so everything can be fully simulated including gfx, touch, security chips, make it work similar to actual mobiles". The workspace's own Android apps are what it tests first: the same machine file, a phone instead of a PC.
 
+**A standing goal, the holder's, 2026-12-10: as long as testing Android software needs a phone, hull has work to do.** What an app's tests still go to a handset for, and the way at each:
+
+| Needs a phone for | Why | The way |
+|---|---|---|
+| Samsung's One UI | closed, and no image of it for an emulator; its firmware is for one SoC, whose GPU, modem and secure world nothing models, and is signed to the device | the handset itself as a machine (`phone:SERIAL`, below), the same file run on it and on an emulated phone; research: its system partitions over arm64 Cuttlefish's vendor ones, whose licence is the holder's to judge |
+| A vendor's GPU driver | Adreno's and Xclipse's faults are their own | the handset; the emulated phone's GLES limits and extensions set to a handset's |
+| Folding | no hinge in hull's AVD | the emulator's hinge and posture settings, with a Galaxy Z Fold's two screens |
+| Sound and the microphone | hull starts the emulator with none | an audio device, its input fed from a file and its output kept as one |
+| A vendor's background limits | an app killed or held back where Android's own would not | Doze, standby buckets and a process's end asked of the emulated phone in a test's steps |
+| What nobody has listed | -- | one test on both, and their differences read |
+
 **A class of its own**, for dos's and pc's reason: a phone shares almost none of the Linux classes' rows. It has no hull agent, so no `hull exec` through vsock, no volumes by virtiofs, no kernel of hull's. What it has instead is a device: adb for a shell, files and ports; a touch screen; sensors; radios; a security chip. `(backend mobile)` names the class; its engines are below.
 
 | Want | How a mobile machine gives it |
@@ -1748,6 +1759,18 @@ Cost is honesty-first: TCG runs roughly 5–20× slower than native and the matr
 - **arm64 phones on an x86 host:** the emulator refuses arm64 system images there; x86_64 Google APIs images translate an app's ARM code per process. **A whole arm64 Cuttlefish, since 2026-12-04:** `hull cuttlefish fetch arm64` (`sources.conf`'s `cuttlefish-arm64`, build 16968706's `aosp_cf_arm64_only_phone`, its x86_64 host package the x86_64 phone's byte for byte), and the engine reads `boot.img`'s kernel -- `HdrS` at 0x202 x86's, `ARMd` at 0x38 arm64's -- to wrap the package's `qemu-system-aarch64` instead, TCG on any host not arm64 (`(accel kvm)` refused, saying why), `launch_cvd` giving it `-cpu max` itself. Measured on the X5675: Android 17, ABI `arm64-v8a`, booted in about 17 minutes; the arm64-v8a APKs of bbq-predictor, beerssh, fuzzypickles and hydra installed, started (40-57 s) and drew, through the adb door -- the build a real phone runs, which the x86_64 phones cannot test; bbq-predictor's `:fetch` crash at exit came there too (its inbox told).
 - **The newest Cuttlefish builds run only under `cvd`, measured 2026-12-04 with 17087704:** its `launch_cvd` reads its parent's `/proc/PID/exe` and hands over to a `cvd` program unless that parent is named `cvd` -- a program `cuttlefish-base` installs and the host package lacks -- and from inside a user namespace a parent outside it cannot be read at all (the capability check wants the same namespace or `CAP_SYS_PTRACE` in the parent's). So the engine starts `launch_cvd` as the child of hull itself, placed in the machine's directory as `cvd` (a hard link, or a copy), run there with its capabilities dropped and `--hull-cuttlefish-waiter`, which passes on signals and its status. That build then stopped further: its `cf_vhost_user_input` is a stub, "Migrated executable, use `launch_cvd` or `cvd create`. See go/cf-host-tool-mixing", so qemu waits forever on the input devices' vhost-user sockets. Its host tools expect `cuttlefish-base`'s own installation, which hull does not use -- **stay pinned, no `cuttlefish-base`, the holder's word 2026-12-04** -- so `sources.conf` pins builds whose package runs alone, 16968706's, and the engine refuses a stub build at once: `bin/cf_vhost_user_input` holding "Migrated executable" is refused naming the fetch, where it had hung until the boot limit.
 - **Rejected:** Android-x86 / BlissOS on qemu-pc -- a PC that runs Android, with no sensors, no TEE, and an Android years behind; Waydroid -- a container on the host's kernel, not a phone.
+
+**A real phone, since 2026-12-10** (the holder that day: "We need to be able to test a Samsung phone also"): `(source "phone:SERIAL")` on `android-device` (`engine/android.c`, the adb half shared), SERIAL as `adb devices` has it, USB or `ADDRESS:PORT`, so a lab's tunnel too.
+
+- **The user's own adb, server and key**, where the emulated phones have their own: a server holds a USB phone alone, and a key of hull's would be asked about on the phone at each run. PATH's adb first, one of another version ending the running server.
+- **`(mutable direct)` has to be said:** the default, overlay, promises a machine thrown away, which a phone is not.
+- **Held by one machine**, by `flock` on `hull/phone-lock/SERIAL` in the runtime directory.
+- **Nothing but the command is started or ended.** Not booted, unlocked, kept awake or cleaned. The command's pid is left in `/data/local/tmp` while it runs, as adb's end on the host is not the command's in the phone, and the run's end, stopped or not, ends its process group there, what it left in the background with it; forwards are removed. 25 starts and stops in a row left nothing.
+- **Not by `adb tcpip`:** a USB phone has no door at its machine's address, port 5555, since opening one restarts its adbd.
+- Measured on an emulated phone by its network name, in `make check-android`; **on no real phone yet**, nor on Samsung's Remote Test Lab.
+- **Its screen in hull-gui's Screen tab** is its own `screencap -p` by `hull exec`, the next asked for a fifth of a second after the last came, and only while the tab shows it: no frame of it is on this host, and a phone asked all day for pictures is a warm one. A click is `input tap` as on the others.
+- **Not yet:** the phones plugged in offered by New.
+- A phone takes a name since the same day, as a PC does: refused, `hostname` had kept one out of every `(machines ...)`, an app's server beside it.
 
 **The source**, `(source "android:API/TAG/ABI")`, kept between runs under `(mutable direct)` in `(tuning (mobile (state DIR)))`: a system image of the user's SDK, `android:36/google_apis/x86_64` being `system-images/android-36/google_apis/x86_64` under `$ANDROID_SDK_ROOT`, else `$ANDROID_HOME`, else `~/Android/Sdk`. hull writes the device (an AVD) into the machine's own directory, so nothing of the user's `~/.android` is touched, and its data goes with the machine unless kept.
 

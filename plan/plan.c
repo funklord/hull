@@ -250,7 +250,7 @@ static int dir_source(const writer *w, const hull_sexpr_form *source_entry)
 static int ref_source(const writer *w, const hull_sexpr_form *source_entry)
 {
 	static const char *const schemes[] = { "dir:", "tar:", "pack:", "image:", "android:",
-	                                       "cuttlefish:" };
+	                                       "cuttlefish:", "phone:" };
 	hull_sexpr_form          head;
 	hull_sexpr_form          value;
 
