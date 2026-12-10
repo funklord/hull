@@ -120,7 +120,7 @@ A ref or `sha256:HEX` names a tree; no ref may begin `sha256:`.
 - **capabilities** (since 2026-12-10): a file's `security.capability`, which the user's disk cannot hold, goes the way an owner does: kept beside the tree by a pull, with its content's hash by a build's steps, and given back after the owner, a chown taking it away. Held through chroot, vm (composefs, which a stored tree is there, virtiofs and the block projection; not 9p), docker's import and btrfs; a build's `copy` from a stage keeps them, root's as docker's are, and a file a copy overwrites loses the old one's. `hull materialize` to a disk leaves them out and says so, as does a filled volume. An image pulled before has none: pull it again. Found with it: a tree with no `/proc` lost every xattr in an export, `user.*` too. Other `security.*` -- SELinux's, IMA's -- are left out and said, as the host's policy is not the machine's.
 - **hardlinks** are one `reg` per path sharing an object. **Open, the holder's:** A.2's `hardlink` group cannot say which member holds the content, so sharing is lost on materialize.
 - **stats:** `file_count` entries, `object_count` distinct objects, `total_size` per path. A.2's example fits none.
-- **paths** must be UTF-8 (NFC unchecked); sockets and non-UTF-8 paths are left out, said.
+- **paths** must be UTF-8 (NFC unchecked); sockets and non-UTF-8 paths are left out, said. A tar's device nodes are recorded since 2026-12-10, as A.2 has them, and left out again, said, where a tree is made on the user's disk; a disk's ext4 and a composefs root have them.
 
 **Materializing:** each path made via `openat2` beneath the target, through no symlink; `..` refused. Directories 0700, modes set last, deepest first. **The root, which no manifest entry names, is 0755** (since 2026-10-25): a 0700 root broke every non-root exec in a build step. Every path gets the user's group and its mode again, so a setgid parent's group and a chown's cleared bits do not survive. Devices, explicit owners and refused xattrs (`security.*`) are said and left.
 
@@ -466,6 +466,7 @@ One identity (the manifest / tree hash), three representations, converted lossle
 | `features`, `volume` | `-O` of mke2fs or mkfs.btrfs; the label |
 | `compress` | btrfs: `zstd`, `zlib`, a level after a colon, or `lzo`: the tree's files as written here, not what the system writes later, which is its `compress=` mount option |
 | `source` | `dir:`, `tar:`, `pack:`, a stored ref |
+| `owners`, `modes`, `devices` | lists of what a `dir:` source cannot say, as `hull media import` writes them beside it: an owner as a machine's `(owners FILE)`; `0700 root`; `c 1:3 0666 dev/null`, or `b`, or `p` for a FIFO |
 | `subtree` | a directory of the source, its contents the partition's root |
 | `without` | paths of the source left out; of a directory, what is in it, the directory kept to mount on |
 | `loader` | `syslinux` (FAT, via mtools); `extlinux` (ext, installed by a hull vm, needs KVM), in `/boot/extlinux`, or `/extlinux` of a partition whose `subtree` is `/boot` |
@@ -490,7 +491,7 @@ One identity (the manifest / tree hash), three representations, converted lossle
   - Not the same bytes twice: mkfs.btrfs has times and ids of its own. File capabilities are kept with the owners.
   - Refused: EXTLINUX on btrfs, which would want its install mounted and reads no zstd.
   - Rejected: a hull vm to make it, as EXTLINUX's, which would need KVM and a kernel with btrfs, where hull's own has none.
-- **`hull media import` of a partitioned disk writes `disk.conf`**, so `hull disk write disk.conf DRIVE` remakes it -- equivalent, not exact (new filesystems; the exact disk is `hull media export`'s). An ext partition's owners and devices are not yet carried.
+- **`hull media import` of a partitioned disk writes `disk.conf`**, so `hull disk write disk.conf DRIVE` remakes it -- equivalent, not exact (new filesystems; the exact disk is `hull media export`'s). An ext partition's owners, the modes its tree on disk cannot have (a directory is 0755 there, a file the user's to write) and its devices go with it since 2026-12-10, by `owners.pN`, `modes.pN` and `devices.pN` beside the tree: all were root's and 0755 before, `/root` and `/tmp` too. Its files' capabilities and sockets do not.
 - **Not yet:** GRUB; Mode 2 discs and §3.10's other gaps; owners beyond a stored tree's.
 
 **A projection that writes back and grows** (the holder's question, 2026-11-20), built as option (b):

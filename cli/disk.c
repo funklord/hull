@@ -1250,6 +1250,33 @@ static int make_vfat(work *w, const char *target, const hull_disk_partition *p, 
 
 /* --- reading back ------------------------------------------------------------ */
 
+/* Each file and directory of `dir` given to its owner to read: a tree's
+ * own modes may not, /etc/shadow's 0000 on Fedora's, say, which the diff
+ * below would take for a difference. */
+static void readable(const char *dir)
+{
+	DIR           *d;
+	struct dirent *e;
+	struct stat    is;
+
+	(void)!chmod(dir, 0700);
+	if ((d = opendir(dir)) == NULL)
+		return;
+	while ((e = readdir(d)) != NULL) {
+		char path[PATH_MAX];
+
+		if (strcmp(e->d_name, ".") == 0 || strcmp(e->d_name, "..") == 0 ||
+		    (size_t)snprintf(path, sizeof path, "%s/%s", dir, e->d_name) >= sizeof path ||
+		    lstat(path, &is) != 0)
+			continue;
+		if (S_ISDIR(is.st_mode))
+			readable(path);
+		else if (S_ISREG(is.st_mode) && (is.st_mode & 0400u) == 0u)
+			(void)!chmod(path, is.st_mode | 0400u);
+	}
+	closedir(d);
+}
+
 /* `made`, read back, against `source`: each file's bytes, each link's
  * target. What the filesystem's tools add -- ext's lost+found, SYSLINUX's
  * own two files where `loader` -- is no part of the tree. */
@@ -1266,6 +1293,8 @@ static int compare_trees(const char *made, const char *source, unsigned i, int l
 
 	if (need("diff", "diffutils", diff, sizeof diff, why, cap) != 0)
 		return -1;
+	readable(made);
+	readable(source);
 	if (hull_hostnet_run(argv, said, sizeof said) == 0)
 		return 0;
 	said[strcspn(said, "\n")] = '\0';

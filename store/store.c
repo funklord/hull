@@ -128,6 +128,8 @@ static void hex_of(const uint8_t digest[32], char out[65])
 	hull_sha256_hex(digest, out);
 }
 
+static int is_relative(const char *path);
+
 /* Valid UTF-8, as A.2 has a path be. Normalization to NFC is not checked. */
 static int is_utf8(const char *text)
 {
@@ -900,7 +902,8 @@ static int read_tar(hull_store *store, walk *w, int fd, const char *const *drop,
 		while (length > 0u && name[length - 1u] == '/')
 			name[--length] = '\0';
 		if (length == 0u || dropped(name, drop) || !is_utf8(name) ||
-		    !(type == '0' || type == '5' || type == '2' || type == '6')) {
+		    !(type == '0' || type == '5' || type == '2' || type == '6' || type == '3' ||
+		      type == '4')) {
 			if (length != 0u && !dropped(name, drop))
 				fprintf(stderr, "hull: commit: %s: %s, left out\n", name,
 				        !is_utf8(name) ? "not UTF-8, which a manifest's path must be" :
@@ -916,7 +919,10 @@ static int read_tar(hull_store *store, walk *w, int fd, const char *const *drop,
 		}
 		it->st.st_mode = (mode_t)(tar_octal(block + 100, 8u) & 07777) |
 		                 (type == '5' ? S_IFDIR : type == '2' ? S_IFLNK : type == '6' ? S_IFIFO :
-		                                                                    S_IFREG);
+		                  type == '3' ? S_IFCHR : type == '4' ? S_IFBLK : S_IFREG);
+		if (type == '3' || type == '4')
+			it->st.st_rdev = makedev((unsigned)tar_octal(block + 329, 8u),
+			                         (unsigned)tar_octal(block + 337, 8u));
 		/* Root inside the machine is the class root, as the user's own file
 		 * is in a directory's commit; any other owner is its ids, the
 		 * user's own uid among them: a machine's uid 1000 is not the
@@ -972,6 +978,36 @@ static int finish_commit(hull_store *store, walk *wp, const char *arch, const ch
 		goto done;
 	if (w.count > 1u)
 		qsort(w.items, w.count, sizeof w.items[0], path_order);
+	if (extra != NULL && extra->node_count != 0u) {
+		size_t on_disk = w.count;
+
+		for (size_t i = 0u; i < extra->node_count; i++) {
+			const hull_node *node = &extra->nodes[i];
+			item             key = { .path = node->path };
+			item            *found = bsearch(&key, w.items, on_disk, sizeof w.items[0],
+			                                 path_order);
+
+			if (found != NULL) {
+				if (!S_ISLNK(found->st.st_mode))
+					found->st.st_mode = (found->st.st_mode & S_IFMT) | (node->mode & 07777u);
+				continue;
+			}
+			if ((node->mode & S_IFMT) != S_IFCHR && (node->mode & S_IFMT) != S_IFBLK &&
+			    (node->mode & S_IFMT) != S_IFIFO)
+				continue;
+			if (!is_relative(node->path) || !is_utf8(node->path))
+				continue;
+			if ((found = add_item(&w)) == NULL || (found->path = strdup(node->path)) == NULL) {
+				say(why, cap, "out of memory", NULL);
+				goto done;
+			}
+			found->st.st_mode = node->mode;
+			found->st.st_rdev = makedev(node->major, node->minor);
+			found->root = 1;
+		}
+		if (w.count > 1u)
+			qsort(w.items, w.count, sizeof w.items[0], path_order);
+	}
 	digests = malloc(32u * (w.count + 1u));
 	if (digests == NULL)
 		goto done;

@@ -86,6 +86,7 @@
 #include "pull.h"
 #include "push.h"
 #include "store.h"
+#include "tree.h"
 #include "wire.h"
 
 #define MAX_FILE      (16u << 20)
@@ -7654,6 +7655,128 @@ static int snapshot(const char *verb, const char *file, const char *name)
 	return 0;
 }
 
+/* A list beside a tree on disk of what the tree cannot say, `modes`'s or
+ * `devices`'s lines as `hull media import` writes them, into `*nodes`. 0,
+ * or -1 with `why`. */
+static int read_nodes(const char *path, int devices, hull_node **nodes, size_t *count, char *why,
+                      size_t cap)
+{
+	FILE  *file = fopen(path, "re");
+	char   line[4400];
+	size_t number = 0u;
+
+	if (file == NULL) {
+		snprintf(why, cap, "%.4000s: %s", path, strerror(errno));
+		return -1;
+	}
+	while (fgets(line, sizeof line, file) != NULL) {
+		hull_node  node = { 0 };
+		hull_node *grown;
+		char       kind = 'f';
+		int        at = 0;
+
+		number++;
+		line[strcspn(line, "\n")] = '\0';
+		if ((devices ? sscanf(line, "%c %u:%u %o %n", &kind, &node.major, &node.minor,
+		                      &node.mode, &at) != 4 || strchr("cbps", kind) == NULL :
+		               sscanf(line, "%o %n", &node.mode, &at) != 1) ||
+		    at == 0 || line[at] == '\0' || node.mode > 07777u) {
+			snprintf(why, cap, "%.4000s: line %zu is not one of its list's", path, number);
+			fclose(file);
+			return -1;
+		}
+		if (kind == 's')
+			continue;   /* a socket is its program's to make */
+		node.mode |= kind == 'c' ? S_IFCHR : kind == 'b' ? S_IFBLK : kind == 'p' ? S_IFIFO : 0u;
+		grown = (*count & 63u) == 0u ? realloc(*nodes, (*count + 64u) * sizeof *grown) : *nodes;
+		if (grown != NULL)
+			*nodes = grown;
+		if (grown == NULL || (node.path = strdup(line + at)) == NULL) {
+			snprintf(why, cap, "out of memory");
+			fclose(file);
+			return -1;
+		}
+		(*nodes)[(*count)++] = node;
+	}
+	fclose(file);
+	return 0;
+}
+
+/* A partition's directory `dir` committed with what its (owners ...),
+ * (modes ...) and (devices ...) say of it, files beside `file`: its name
+ * into `name`. 0, or -1 with `why`. */
+static int recorded_tree(hull_store *store, hull_spec *spec, const hull_sexpr_form *part,
+                         const char *file, const char *dir, char *name, size_t cap, char *why,
+                         size_t why_cap)
+{
+	static const char *const keys[] = { "modes", "devices" };
+	const char              *slash = strrchr(file, '/');
+	int                      above = slash != NULL ? (int)(slash - file + 1) : 0;
+	char                     text[3000];
+	char                     path[4400];
+	char                     provenance[200];
+	char                    *data = NULL;
+	hull_tree_owner         *listed = NULL;
+	hull_owner              *owners = NULL;
+	hull_node               *nodes = NULL;
+	size_t                   owner_count = 0u;
+	size_t                   node_count = 0u;
+	hull_commit_extra        extra = { 0 };
+	hull_commit              made;
+	const char              *reason;
+	int                      result = -1;
+
+	for (unsigned k = 0u; k < 2u; k++) {
+		if (!disk_text(spec, part, keys[k], text, sizeof text))
+			continue;
+		snprintf(path, sizeof path, "%.*s%s", text[0] == '/' ? 0 : above, file, text);
+		if (read_nodes(path, k == 1u, &nodes, &node_count, why, why_cap) != 0)
+			goto done;
+	}
+	if (disk_text(spec, part, "owners", text, sizeof text)) {
+		snprintf(path, sizeof path, "%.*s%s", text[0] == '/' ? 0 : above, file, text);
+		if ((reason = hull_tree_owners_read(path, &data, &listed, &owner_count)) != NULL) {
+			snprintf(why, why_cap, "%.4000s: %s", path, reason);
+			goto done;
+		}
+		if ((owners = calloc(owner_count + 1u, sizeof *owners)) == NULL) {
+			snprintf(why, why_cap, "out of memory");
+			goto done;
+		}
+		for (size_t i = 0u; i < owner_count; i++) {   /* borrowed, freed with `data` */
+			owners[i].path = (char *)listed[i].path;
+			owners[i].uid = listed[i].uid;
+			owners[i].gid = listed[i].gid;
+			owners[i].capability = listed[i].capability_length != 0u ? listed[i].capability : NULL;
+			owners[i].capability_length = listed[i].capability_length;
+		}
+	}
+	if (owners == NULL && node_count == 0u) {
+		result = tree_name(store, dir, name, cap, why, why_cap);
+		goto done;
+	}
+	snprintf(provenance, sizeof provenance, "(10:provenance(7:builder%zu:%s))",
+	         strlen(HULL_BUILDER), HULL_BUILDER);
+	extra.provenance = (const uint8_t *)provenance;
+	extra.provenance_length = strlen(provenance);
+	extra.owners = owners;
+	extra.owner_count = owner_count;
+	extra.nodes = nodes;
+	extra.node_count = node_count;
+	if (hull_store_commit(store, dir, host_arch(), NULL, &extra, &made, why, why_cap) == 0) {
+		snprintf(name, cap, "sha256:%s", made.manifest);
+		result = 0;
+	}
+done:
+	for (size_t i = 0u; i < node_count; i++)
+		free(nodes[i].path);
+	free(nodes);
+	free(owners);
+	free(listed);
+	free(data);
+	return result;
+}
+
 /* A partition's (subtree DIR) and (without PATH ...): its tree, `p->ref`,
  * made the part they leave, which is how one tree fills two partitions,
  * its /boot on its own and the rest beside it. 0, or an exit status, said. */
@@ -7840,7 +7963,10 @@ static int disk_write(const char *file, const char *target)
 			else
 				snprintf(path, sizeof path, "%s", text);
 			if ((status = open_store(&store, 1)) == 0) {
-				if (tree_name(&store, path, p->ref, sizeof p->ref, why, sizeof why) != 0) {
+				if (strncmp(text, "dir:", 4u) == 0 ?
+				    recorded_tree(&store, &spec, &part, file, path, p->ref, sizeof p->ref, why,
+				                  sizeof why) != 0 :
+				    tree_name(&store, path, p->ref, sizeof p->ref, why, sizeof why) != 0) {
 					fprintf(stderr, "hull: disk: %s\n", why);
 					status = 1;
 				}

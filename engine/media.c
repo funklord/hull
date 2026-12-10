@@ -87,6 +87,7 @@ typedef struct walk {
 	int      sparse;          /* its digest is hash_sparse's */
 	int      owners;          /* the open owners list of the tree being read, or -1 */
 	int      devices;         /* the open devices list of the tree being read, or -1 */
+	int      modes;           /* the open list of modes the tree cannot have, or -1 */
 	const prior *prior;       /* a taking's, whose unchanged files are linked, not copied */
 } walk;
 
@@ -1082,6 +1083,37 @@ static int ext_device(walk *w, const ext *e, const uint8_t inode[128], const cha
 	return write_all(w->devices, line, (size_t)n, (uint64_t)lseek(w->devices, 0, SEEK_END));
 }
 
+/*
+ * The mode of an ext directory or file the tree does not have as it is, a
+ * directory there being 0755 and a file writable by the user, listed as
+ * devices are: `modes`, or `modes.pN`, a line each, the mode in octal and
+ * the path.
+ */
+static int ext_mode(walk *w, const ext *e, const uint8_t inode[128], const char *relative)
+{
+	unsigned kind = le16(inode) & 0xF000u;
+	unsigned mode = le16(inode) & 07777u;
+	size_t   skip = e->prefix[0] != '\0' ? strlen(e->prefix) + 1u : 0u;
+	char     line[4300];
+	int      n;
+
+	if (!(kind == 0x4000u && mode != 0755u) && !(kind == 0x8000u && (mode & 0600u) != 0600u))
+		return 0;
+	if (w->modes < 0) {
+		char   list[4400];
+		size_t length = strlen(w->root);
+
+		snprintf(list, sizeof list, "%.*s/modes%s%s", (int)(length - 6u), w->root,
+		         e->prefix[0] != '\0' ? "." : "", e->prefix);
+		if ((w->modes = open(list, O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0644)) < 0)
+			return -1;
+	}
+	n = snprintf(line, sizeof line, "%04o %s\n", mode, relative + skip);
+	if (n < 0 || (size_t)n >= sizeof line)
+		return 0;
+	return write_all(w->modes, line, (size_t)n, (uint64_t)lseek(w->modes, 0, SEEK_END));
+}
+
 /* An ext file's owner, its inode's, for owner_record. */
 static int ext_owner(walk *w, const ext *e, const uint8_t inode[128], const char *relative)
 {
@@ -1156,7 +1188,11 @@ static int ext_directory(walk *w, const ext *e, uint64_t number, const char *rel
 			           kind == 0xC000u) {
 				status = ext_device(w, e, child, next);
 			}
-			if (status == 0 && lstat(path, &made) == 0 && ext_owner(w, e, child, next) != 0)
+			/* A device's too, though it is not in the tree: its list says
+			 * what it is, this whose. */
+			if (status == 0 && (lstat(path, &made) == 0 || (kind != 0x4000u && kind != 0x8000u &&
+			                                               kind != 0xA000u)) &&
+			    (ext_owner(w, e, child, next) != 0 || ext_mode(w, e, child, next) != 0))
 				status = -1;
 		}
 		at += length;
@@ -1212,7 +1248,10 @@ static int read_ext(walk *w, uint64_t base, const char *prefix, int *found, char
 	w->owners = -1;
 	if (w->devices >= 0 && close(w->devices) != 0)
 		status = -1;
+	if (w->modes >= 0 && close(w->modes) != 0)
+		status = -1;
 	w->devices = -1;
+	w->modes = -1;
 	return status;
 }
 
@@ -1502,9 +1541,6 @@ static int describe_disk(walk *w, const char *dir, char *detail, size_t cap)
 			ext = 1;
 		if (!read_tree)
 			fprintf(file, "\n    ; partition %u's filesystem was not read: written empty", i + 1u);
-		else if (ext)
-			fprintf(file, "\n    ; partition %u's owners and devices are owners.p%u's and "
-			        "devices.p%u's, not yet carried", i + 1u, i + 1u, i + 1u);
 		fprintf(file, "\n    (partition");
 		if (d->name[0] != '\0')
 			fprintf(file, " (name \"%s\")", d->name);
@@ -1549,6 +1585,14 @@ static int describe_disk(walk *w, const char *dir, char *detail, size_t cap)
 			fprintf(file, " (volume \"%s\")", label);
 		if (read_tree)
 			fprintf(file, " (source \"dir:./%s\")", tree);
+		/* What the tree on disk cannot say, where there is any. */
+		for (unsigned k = 0u; read_tree && ext && k < 3u; k++) {
+			static const char *const lists[] = { "owners", "modes", "devices" };
+
+			snprintf(path, sizeof path, "%s/%s.p%u", dir, lists[k], i + 1u);
+			if (access(path, F_OK) == 0)
+				fprintf(file, "\n               (%s \"%s.p%u\")", lists[k], lists[k], i + 1u);
+		}
 		fprintf(file, ")");
 	}
 	fprintf(file, "))\n");
@@ -3053,6 +3097,7 @@ static int import_cue(const char *cue, const char *dir, hull_media_report *repor
 	}
 	w->owners = -1;
 	w->devices = -1;
+	w->modes = -1;
 	w->image = cooked;
 	w->bytes = disc->data_sectors * SECTOR;
 	w->extra = extra;
@@ -3173,6 +3218,7 @@ static int media_import_locked(const char *image, const char *dir, hull_media_re
 		return fail(detail, cap, "out of memory", NULL);
 	w->owners = -1;
 	w->devices = -1;
+	w->modes = -1;
 	if ((w->image = open(image, O_RDONLY | O_CLOEXEC)) < 0 || fstat(w->image, &st) != 0 ||
 	    !S_ISREG(st.st_mode)) {
 		fail(detail, cap, image, w->image < 0 ? strerror(errno) : "not a file");
@@ -3936,6 +3982,7 @@ int hull_media_take(const hull_media_reader *reader, uint64_t bytes, int sparse,
 	w->reader = reader;
 	w->owners = -1;
 	w->devices = -1;
+	w->modes = -1;
 	w->bytes = bytes;
 	w->sparse = sparse;
 	incremental = from != NULL && changes != NULL && prior_open(from, bytes, changes, &had) == 0;

@@ -348,6 +348,53 @@ check 'its tree the same' "$got" deep ''
 got=$(MTOOLSRC=/dev/null mtype -i "$dir/big.img@@1048576" ::/EFI/x.txt 2>&1)
 check 'its FAT tree the same' "$got" efi ''
 
+# An imported Linux disk remade is one a system runs from: each owner, a
+# directory's mode, a file the user could not write, and a device, none of
+# which the tree on the user's disk has, from the lists beside it.
+python3 -I - "$dir/system.tar" <<'EOF'
+import io, sys, tarfile
+t = tarfile.open(sys.argv[1], "w", format=tarfile.PAX_FORMAT)
+def add(name, kind, mode, uid=0, gid=0, data=b""):
+	i = tarfile.TarInfo(name)
+	i.type, i.mode, i.uid, i.gid, i.size = kind, mode, uid, gid, len(data)
+	if kind == tarfile.CHRTYPE:
+		i.devmajor, i.devminor = 1, 3
+	t.addfile(i, io.BytesIO(data) if kind == tarfile.REGTYPE else None)
+add("dev", tarfile.DIRTYPE, 0o755)
+add("dev/null", tarfile.CHRTYPE, 0o666)
+add("etc", tarfile.DIRTYPE, 0o755)
+add("etc/shadow", tarfile.REGTYPE, 0o000, 0, 42, b"x\n")
+add("home", tarfile.DIRTYPE, 0o755)
+add("home/user", tarfile.DIRTYPE, 0o700, 1001, 1001)
+add("home/user/note", tarfile.REGTYPE, 0o640, 1001, 1001, b"mine\n")
+add("tmp", tarfile.DIRTYPE, 0o1777)
+t.close()
+EOF
+printf '(disk (label dos) (partitions (partition (size "64M") (source "tar:./system.tar"))))\n' > "$dir/system.conf"
+write "$dir/system.conf" "$dir/system.img"
+check 'a Linux disk written' "$got" 0 "$out"
+timeout 60 "$hull" media import "$dir/system.img" "$dir/system-files" > /dev/null 2>&1
+write "$dir/system-files/disk.conf" "$dir/remade.img"
+check 'imported, and written from its description' "$got" 0 "$out
+$(cat "$dir/system-files/disk.conf")"
+entries() { # IMAGE: each entry's mode, owner and name
+	for path in /dev/null /etc/shadow /home/user /home/user/note /tmp; do
+		debugfs -R "stat $path" "$1?offset=1048576" 2> /dev/null |
+			sed -n "s/^Inode: .*Type: \([a-z ]*\)  *Mode:  *\([0-7]*\).*/\1 \2/p;
+			        s/^User:  *\([0-9]*\)  *Group:  *\([0-9]*\).*/\1:\2/p;
+			        s/^Device major.*number: *\([0-9:]*\).*/dev \1/p" | tr -s ' \n' '  '
+		printf '%s\n' "$path"
+	done
+}
+want='character special 0666 0:0 dev 01:03 /dev/null
+regular 0000 0:42 /etc/shadow
+directory 0700 1001:1001 /home/user
+regular 0640 1001:1001 /home/user/note
+directory 01777 0:0 /tmp'
+check 'the first with its owners, modes and device' "$(entries "$dir/system.img")" "$want" ''
+check 'the remade one with the same' "$(entries "$dir/remade.img")" "$want" \
+	"$(cat "$dir/system-files/disk.conf"; ls "$dir/system-files")"
+
 case $dir in
 */test/disk) rm -rf -- "$dir" ;;
 esac

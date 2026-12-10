@@ -61,6 +61,16 @@ typedef struct hull_owner {
 	int                has_object;         /* capabilities are for: no other has them */
 } hull_owner;
 
+/* An entry's type and mode, as st_mode has them, over the disk's, and a
+ * device's numbers: of a path the tree has, its mode alone; of a device or
+ * a FIFO it has not, which a user cannot make, the entry itself. */
+typedef struct hull_node {
+	char    *path;
+	unsigned mode;
+	unsigned major;
+	unsigned minor;
+} hull_node;
+
 typedef struct hull_commit_extra {
 	const uint8_t    *provenance;
 	size_t            provenance_length;
@@ -68,6 +78,8 @@ typedef struct hull_commit_extra {
 	size_t            runtime_length;
 	const hull_owner *owners;       /* by path, bytewise; the owner of each, over the disk's */
 	size_t            owner_count;
+	const hull_node  *nodes;
+	size_t            node_count;
 	int               user_root;    /* a tar's: the user's uid is root's, as docker's run as it */
 } hull_commit_extra;
 
