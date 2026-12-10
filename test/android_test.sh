@@ -262,6 +262,12 @@ until on_device timeout 20 "$hull" exec held -- true 2> /dev/null || [ "$tries" 
 done
 says "a second machine is refused it" "$(on_device timeout 60 "$hull" run -f device.conf 2>&1)" \
 	'another machine has this phone'
+# The same phone by another name, as one on a cable and on the network has
+# two: its address as one number.
+number=$(python3 -I -c 'import ipaddress, sys; print(int(ipaddress.ip_address(sys.argv[1])))' "$address")
+sed "s/phone:$address:/phone:$number:/" "$root/device.conf" > "$root/device-alias.conf"
+says "nor by another name of the phone's" "$(on_device timeout 60 "$hull" run -f device-alias.conf 2>&1)" \
+	'another machine has this phone'
 out=$(on_device timeout 10 "$hull" ps 2>/dev/null | awk '$1 == "held" { print $2; exit }')
 says "a port of the phone at the machine's address" \
 	"$(timeout 20 python3 -c '

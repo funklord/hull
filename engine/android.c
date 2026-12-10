@@ -2820,19 +2820,26 @@ static hull_status device_create(hull_core *core, hull_buf plan, hull_machine **
 	return create_machine(core, plan, out, error, DEVICE);
 }
 
-/* The phone held for this machine alone, by a lock named for it in the
- * user's runtime directory: two tests on one phone are neither's. NULL,
- * or why not. */
+/* The phone held for this machine alone, by a lock in the user's runtime
+ * directory: two tests on one phone are neither's. Named by the phone's
+ * kernel's boot id, as adb has a phone on a cable and on the network under
+ * two names, and emulated ones share a serial number; by adb's name where
+ * it gives none. NULL, or why not. */
 static const char *hold_device(hull_machine *m)
 {
-	const char *runtime = getenv("XDG_RUNTIME_DIR");
-	char        path[4600];
-	size_t      at;
+	const char *const boot_args[] = { "shell", "cat /proc/sys/kernel/random/boot_id", NULL };
+	const char       *runtime = getenv("XDG_RUNTIME_DIR");
+	char              path[4600];
+	char              boot[64] = "";
+	size_t            at;
 
+	if (adb(m, boot, sizeof boot, boot_args) != 0)
+		boot[0] = '\0';
+	boot[strspn(boot, "0123456789abcdef-")] = '\0';
 	snprintf(path, sizeof path, "%s/hull/phone-lock", runtime != NULL ? runtime : "");
 	mkdir(path, 0700);
 	at = strlen(path);
-	snprintf(path + at, sizeof path - at, "/%s", m->serial);
+	snprintf(path + at, sizeof path - at, "/%s", strlen(boot) == 36u ? boot : m->serial);
 	if ((m->held = open(path, O_RDWR | O_CREAT | O_CLOEXEC | O_NOFOLLOW, 0600)) < 0)
 		return "the phone's lock cannot be made in XDG_RUNTIME_DIR";
 	if (flock(m->held, LOCK_EX | LOCK_NB) != 0) {
@@ -2894,11 +2901,11 @@ static const char *find_device(hull_machine *m)
 
 static hull_status device_start(hull_core *core, hull_machine *m, hull_error *error)
 {
-	const char *why = hold_device(m);
+	const char *why = find_device(m);
 
 	(void)core;
 	if (why == NULL)
-		why = find_device(m);
+		why = hold_device(m);
 	if (why != NULL)
 		return fail(error, HULL_ERR_RUNTIME, why);
 	if (pthread_create(&m->reader, NULL, run_machine, m) != 0)
