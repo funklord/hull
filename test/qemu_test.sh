@@ -1028,8 +1028,11 @@ rm -rf "${root:?}/vowntmpl"
 mkdir -p "$root/vowntmpl/proc" "$root/vowntmpl/dev" "$root/vowntmpl/sys"
 cp "$probe" "$root/vowntmpl/probe"
 printf 'given\n' > "$root/vowntmpl/given"
-chgrp "$(id -g)" "$root/vowntmpl/given"
+printf 'capable\n' > "$root/vowntmpl/capable"
+chgrp "$(id -g)" "$root/vowntmpl/given" "$root/vowntmpl/capable"
 printf '101\000102\000given\000' > "$root/vowners.list"
+# And a file's capabilities, after its uid, which go the same ways.
+printf '0,0100000200040000000000000000000000000000\0000\000capable\000' >> "$root/vowners.list"
 me=$(id -un)
 if grep -q "^$me:" /etc/subuid 2>/dev/null && grep -q "^$me:" /etc/subgid 2>/dev/null &&
 	[ -u /usr/bin/newuidmap ] && [ -u /usr/bin/newgidmap ]; then
@@ -1039,10 +1042,14 @@ else
 fi
 printf '(machine (source "dir:%s/vowntmpl") (backend vm) (mutable overlay) %s %s)\n' "$root" \
 	"(owners \"$root/vowners.list\")" \
-	'(command "/probe" "owner" "/given" "read" "/proc/mounts")' > "$root/vowned.conf"
+	'(command "/probe" "owner" "/given" "read" "/proc/mounts" "cap" "/capable")' > "$root/vowned.conf"
 name=vowned
 boot vowned
 has 0 "$vowned_owner"
+# By virtiofs: qemu's 9p server refuses every security.* xattr.
+if [ -n "$(command -v virtiofsd)" ] || [ -x /usr/libexec/virtiofsd ]; then
+	has 0 '^cap=0100000200040000000000000000000000000000$'
+fi
 # The host-side overlay owners force is a read-only lower the guest overlays
 # itself, so its root is an overlayfs with a tmpfs upper, not the merged 9p
 # share written through: writes are fast and in the guest's memory, and the
@@ -1065,9 +1072,10 @@ has 125 "owners are given in the overlay.s tmpfs"
 # (sleep true) needs (netcfgd, cc-inbox 2026-11-11).
 printf '(machine (source "dir:%s/vowntmpl") (backend vm) (mutable overlay) (projection block) %s %s)\n' \
 	"$root" "(owners \"$root/vowners.list\")" \
-	'(command "/probe" "owner" "/given" "owner" "/probe")' > "$root/vownblock.conf"
+	'(command "/probe" "owner" "/given" "owner" "/probe" "cap" "/capable")' > "$root/vownblock.conf"
 name=vownblock
 boot vownblock
+has 0 '^cap=0100000200040000000000000000000000000000$'
 has 0 '^owner=101:102 0[0-7]{3}$'
 has 0 '^owner=0:0 0[0-7]{3}$'
 cases=$((cases + 1))

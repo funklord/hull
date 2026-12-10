@@ -1404,6 +1404,7 @@ static int store_sources(const char *file, uint8_t *data, size_t *length, int cr
 			}
 		}
 		cfs = composefs_machine(&spec, &machines[i], backends, backend_count);
+		store.gives = 1;   /* by the list below */
 		/* The objects disk is the guest's; chroot's FUSE server checks
 		 * the objects themselves. */
 		if (cfs ? hull_store_composefs_image(&store, name, create, path, sizeof path, why,
@@ -1520,6 +1521,7 @@ static int store_sources(const char *file, uint8_t *data, size_t *length, int cr
 			result = -1;
 			break;
 		}
+		store.gives = 0;   /* a volume filled is the user's files, with nothing given back */
 		if (create && fill_volumes(file, &spec, &machines[i], &store, name) != 0) {
 			result = -1;
 			break;
@@ -2669,8 +2671,6 @@ static void member_write(member *m, int width, int stream, const uint8_t *data, 
 }
 
 static long long seconds_of(const char *text);
-static int parent_owners(hull_store *store, const char *parent, hull_owner **out, size_t *count,
-                         char *why, size_t why_cap);
 
 static long long monotonic_ms(void)
 {
@@ -3339,9 +3339,31 @@ typedef struct step_input {
 	uint8_t digest[32];
 	char    manifest[65];  /* a directory's, committed, or "" for a file */
 	char    path[4096];    /* on the host, as the file means it */
+	int     capable;       /* a stage's, with files that have capabilities, */
+	uint8_t capabilities[32]; /* which are these, hashed */
 } step_input;
 
 #define MAX_STEP_INPUTS 64u
+
+/* Where a copy of `in` to `to` lands, into `to`: a file to a path ending in
+ * a slash goes into it; a tree's contents land at `to`, a slash saying
+ * nothing more. */
+static void copied_to(const step_input *in, char *to, size_t cap)
+{
+	size_t length = strlen(to);
+
+	if (length == 0u || to[length - 1u] != '/')
+		return;
+	if (in->manifest[0] != '\0') {
+		if (length > 1u)
+			to[length - 1u] = '\0';
+	} else {
+		const char *leaf = strrchr(in->path, '/');
+
+		if (leaf != NULL && length + strlen(leaf) < cap)
+			strcat(to, leaf + 1);
+	}
+}
 
 static void hex_of_bytes(const uint8_t *bytes, size_t n, char *out)
 {
@@ -3454,6 +3476,7 @@ static int input_of(hull_store *store, const char *path, step_input *in, char *w
 
 	snprintf(in->path, sizeof in->path, "%s", path);
 	in->manifest[0] = '\0';
+	in->capable = 0;
 	if (stat(path, &st) != 0) {
 		snprintf(why, cap, "%s: %s", path, strerror(errno));
 		return -1;
@@ -4121,6 +4144,7 @@ static int stage_tree(hull_store *store, const char *name, char *root, size_t ca
 	snprintf(root, cap, "%s/root", stage_dir[stage_count]);
 	snprintf(stage_name[stage_count], sizeof stage_name[0], "%s", name);
 	stage_count++;
+	store->gives = 1;   /* its capabilities are copied with it, its owners not, as docker's */
 	return hull_store_materialize(store, ref, root, &skipped, why, why_cap);
 }
 
@@ -4129,6 +4153,163 @@ static void stage_trees_gone(void)
 	for (unsigned i = 0u; i < stage_count; i++)
 		hull_store_remove_tree(AT_FDCWD, stage_dir[i]);
 	stage_count = 0u;
+}
+
+/* The rows `owners` gives a step's tree, which its parent's manifest gave,
+ * and its copies', once the copies are in it: a file a copy wrote has not
+ * the capabilities of the one that was there, nor has one a copy left out,
+ * so where the content is not what they were for they go, and a row that
+ * then says nothing with them. */
+static void stale_capabilities(int root, hull_owner *owners, size_t *count)
+{
+	static uint8_t chunk[1u << 16];
+	size_t         kept = 0u;
+
+	for (size_t i = 0u; i < *count; i++) {
+		hull_sha256 h;
+		uint8_t     digest[32];
+		ssize_t     n = -1;
+		int         fd;
+
+		if (owners[i].capability == NULL) {
+			owners[kept++] = owners[i];
+			continue;
+		}
+		fd = openat(root, owners[i].path, O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
+		hull_sha256_init(&h);
+		while (fd >= 0 && (n = read(fd, chunk, sizeof chunk)) > 0)
+			hull_sha256_update(&h, chunk, (size_t)n);
+		hull_sha256_final(&h, digest);
+		if (fd >= 0)
+			close(fd);
+		if (n != 0 || !owners[i].has_object || memcmp(digest, owners[i].object, 32u) != 0) {
+			free(owners[i].capability);
+			owners[i].capability = NULL;
+			owners[i].capability_length = 0u;
+			if (owners[i].uid == 0u && owners[i].gid == 0u) {
+				free(owners[i].path);
+				continue;
+			}
+		}
+		owners[kept++] = owners[i];
+	}
+	*count = kept;
+}
+
+/* `to`, a path of the tree `root`, as a manifest names it, its directories'
+ * symlinks followed as in_tree() does -- /bin/x is usr/bin/x where /bin
+ * leads there -- into `to`. 0, or -1 where it is not in the tree. */
+static int tree_place(int root, char *to, size_t cap)
+{
+	char        copy[4096];
+	char        link[64];
+	char        top[4400];
+	char        at[8600];
+	const char *leaf;
+	ssize_t     top_length;
+	ssize_t     length;
+	int         dir;
+
+	if (to[strspn(to, "/")] == '\0') {
+		to[0] = '\0';
+		return 0;
+	}
+	if ((dir = in_tree(root, to, copy, sizeof copy, &leaf, 0)) < 0)
+		return -1;
+	snprintf(link, sizeof link, "/proc/self/fd/%d", root);
+	top_length = readlink(link, top, sizeof top);
+	snprintf(link, sizeof link, "/proc/self/fd/%d", dir);
+	length = readlink(link, at, sizeof at - 1u);
+	close(dir);
+	if (top_length <= 0 || top_length == (ssize_t)sizeof top || length < top_length ||
+	    memcmp(at, top, (size_t)top_length) != 0)
+		return -1;
+	at[length] = '\0';
+	length -= top_length;
+	memmove(at, at + top_length, (size_t)length + 1u);
+	return (size_t)snprintf(to, cap, "%s%s%s", at + strspn(at, "/"), length > 1 ? "/" : "",
+	                        leaf) < cap ? 0 : -1;
+}
+
+static int owner_by_path(const void *a, const void *b)
+{
+	return strcmp(((const hull_owner *)a)->path, ((const hull_owner *)b)->path);
+}
+
+/* The capabilities of what a copy takes from the stage `stage` at `from`,
+ * for the files it made at `to`: rows of theirs into `*owners`, in path
+ * order, each in place of one of its path. A copy's files are root's, as
+ * docker's are, and keep their capabilities, which the copy's tree, the
+ * user's, could not hold. `h`, where not NULL, has them hashed instead, so
+ * that a step's key is another where they are. 0, or -1 with `why`. */
+static int stage_capabilities(hull_store *store, const char *stage, const char *from,
+                              const char *to, hull_sha256 *h, hull_owner **owners,
+                              size_t *count, char *why, size_t why_cap)
+{
+	char        ref[400];
+	hull_owner *given;
+	size_t      found;
+	size_t      length;
+	int         result = 0;
+
+	snprintf(ref, sizeof ref, "%s%s", stage_prefix, stage);
+	if (hull_store_given(store, ref, &given, &found, why, why_cap) != 0)
+		return -1;
+	from += strspn(from, "/");
+	for (length = strlen(from); length > 0u && from[length - 1u] == '/'; length--) {
+	}
+	for (size_t i = 0u; i < found && result == 0; i++) {
+		hull_owner *row = NULL;
+		hull_owner *grown;
+		const char *rest = given[i].path;
+		char        path[8200];
+
+		if (given[i].capability == NULL)
+			continue;
+		if (length != 0u) {
+			if (strncmp(rest, from, length) != 0 || (rest[length] != '/' && rest[length] != '\0'))
+				continue;
+			rest += length;
+		}
+		rest += strspn(rest, "/");
+		if (h != NULL) {
+			hull_sha256_update(h, given[i].path, strlen(given[i].path) + 1u);
+			hull_sha256_update(h, given[i].capability, given[i].capability_length);
+			continue;
+		}
+		snprintf(path, sizeof path, "%s%s%s", to + strspn(to, "/"),
+		         rest[0] != '\0' && to[strspn(to, "/")] != '\0' ? "/" : "", rest);
+		for (size_t k = 0u; k < *count && row == NULL; k++)
+			if (strcmp((*owners)[k].path, path) == 0)
+				row = &(*owners)[k];
+		if (row == NULL) {
+			if ((grown = realloc(*owners, (*count + 1u) * sizeof *grown)) == NULL) {
+				result = -1;
+				break;
+			}
+			*owners = grown;
+			row = &grown[*count];
+			memset(row, 0, sizeof *row);
+			if ((row->path = strdup(path)) == NULL) {
+				result = -1;
+				break;
+			}
+			(*count)++;
+		}
+		free(row->capability);
+		row->capability = given[i].capability;
+		row->capability_length = given[i].capability_length;
+		given[i].capability = NULL;
+		memcpy(row->object, given[i].object, 32u);
+		row->has_object = given[i].has_object;
+		row->uid = row->gid = 0u;
+	}
+	hull_owners_free(given, found);
+	if (result != 0)
+		snprintf(why, why_cap, "out of memory");
+	else if (h == NULL && *count > 1u)
+		qsort(*owners, *count, sizeof **owners, owner_by_path);
+	return result;
 }
 
 /* Each of the file's stages built, in order, as `(build ...)`s of their
@@ -4423,16 +4604,37 @@ next_pass:
 				}
 				if (input_of(&store, absolute, &inputs[input_count++], why, sizeof why) != 0)
 					goto done;
+				if (record_text(&spec, &item, "stage", stage, sizeof stage)) {
+					hull_sha256 with;
+					uint8_t     none[32];
+
+					/* The same key as ever where there are none. */
+					hull_sha256_init(&with);
+					hull_sha256_final(&with, none);
+					hull_sha256_init(&with);
+					if (stage_capabilities(&store, stage, from, "", &with, NULL, NULL, why,
+					                       sizeof why) != 0)
+						goto done;
+					hull_sha256_final(&with, inputs[input_count - 1u].capabilities);
+					inputs[input_count - 1u].capable =
+					    memcmp(inputs[input_count - 1u].capabilities, none, 32u) != 0;
+				}
 			}
 		}
 		/* The key: the parent, the step as it is written, the inputs as
 		 * they are, and with a network, the refresh period it falls in. */
 		hull_sha256_init(&h);
-		hull_sha256_update(&h, "hull build step 1\n", 18u);
+		/* 2 since 2026-12-10: a step of 1 was given its parent's tree without
+		 * the setuid and setgid bits of another owner's files, and without
+		 * any file's capabilities, and what it made of that is not kept. */
+		hull_sha256_update(&h, "hull build step 2\n", 18u);
 		hull_sha256_update(&h, parent, 64u);
 		hull_sha256_update(&h, canonical, canonical_length);
-		for (unsigned i = 0u; i < input_count; i++)
+		for (unsigned i = 0u; i < input_count; i++) {
 			hull_sha256_update(&h, inputs[i].digest, 32u);
+			if (inputs[i].capable)
+				hull_sha256_update(&h, inputs[i].capabilities, 32u);
+		}
 		if (network) {
 			char      refresh[64] = "7d";
 			char      bucket[40];
@@ -4481,8 +4683,11 @@ next_pass:
 			hull_commit made;
 			int         root = -1;
 			unsigned    copied = 0u;
+			hull_owner *owners = NULL;   /* the parent's, and capabilities copied */
+			size_t      owner_count = 0u;
 
 			snprintf(named, sizeof named, "sha256:%s", parent);
+			store.gives = 1;
 			ok = hull_store_materialize(&store, named, root_path, &skipped, why, sizeof why) == 0 &&
 			     hull_store_runtime(&store, named, &runtime, &runtime_length, why, sizeof why) == 0 &&
 			     (root = open(root_path, O_RDONLY | O_DIRECTORY | O_CLOEXEC)) >= 0;
@@ -4492,15 +4697,7 @@ next_pass:
 			 * of another owner on the user's disk (section 7). */
 			snprintf(owners_path, sizeof owners_path, "%s/owners.list", scratch);
 			snprintf(tar_path, sizeof tar_path, "%s/tree.tar", scratch);
-			if (ok && exported) {
-				int      list = open(owners_path, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0600);
-				uint64_t owned = 0u;
-
-				ok = list >= 0 &&
-				     hull_store_owners(&store, named, list, &owned, why, sizeof why) == 0;
-				if (list >= 0 && close(list) != 0)
-					ok = 0;
-			}
+			ok = ok && hull_store_given(&store, named, &owners, &owner_count, why, sizeof why) == 0;
 			/* The copies, each its committed tree or its file, at its to. */
 			if (ok && hull_spec_find(&spec, &step, "copy", &entry)) {
 				int go;
@@ -4521,17 +4718,7 @@ next_pass:
 						ok = unpack_tar(root, inputs[first].path, to, why, sizeof why) == 0;
 						continue;
 					}
-					/* A file to a path ending in a slash goes into it. */
-					if (inputs[first].manifest[0] == '\0' && to[strlen(to) - 1u] == '/') {
-						const char *leaf = strrchr(inputs[first].path, '/');
-
-						if (leaf != NULL && strlen(to) + strlen(leaf) < sizeof to)
-							strcat(to, leaf + 1);
-					}
-					/* A tree's contents land at `to`, a slash saying nothing more. */
-					if (inputs[first].manifest[0] != '\0' && strlen(to) > 1u &&
-					    to[strlen(to) - 1u] == '/')
-						to[strlen(to) - 1u] = '\0';
+					copied_to(&inputs[first], to, sizeof to);
 					ok = inputs[first].manifest[0] != '\0' ?
 					     copy_tree(&store, root, &inputs[first], to, why, sizeof why) == 0 :
 					     copy_file(root, inputs[first].path, to, why, sizeof why) == 0;
@@ -4564,6 +4751,41 @@ next_pass:
 						}
 					}
 				}
+			}
+			if (ok && copied != 0u && hull_spec_find(&spec, &step, "copy", &entry)) {
+				unsigned first = input_count - copied;
+				int      go;
+
+				hull_sexpr_child(&spec.doc, &entry, &item);
+				for (go = hull_sexpr_next(&spec.doc, &item, &item); go && ok;
+				     go = hull_sexpr_next(&spec.doc, &item, &item), first++) {
+					char from[4096];
+					char stage[256];
+					char to[4096];
+
+					if (!inputs[first].capable ||
+					    !record_text(&spec, &item, "stage", stage, sizeof stage) ||
+					    record_true(&spec, &item, "unpack"))
+						continue;
+					record_text(&spec, &item, "from", from, sizeof from);
+					record_text(&spec, &item, "to", to, sizeof to);
+					copied_to(&inputs[first], to, sizeof to);
+					if (tree_place(root, to, sizeof to) != 0)
+						continue;
+					ok = stage_capabilities(&store, stage, from, to, NULL, &owners, &owner_count,
+					                        why, sizeof why) == 0;
+				}
+			}
+			if (ok && copied != 0u)
+				stale_capabilities(root, owners, &owner_count);
+			if (ok && exported) {
+				int list = open(owners_path, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0600);
+
+				ok = list >= 0 && hull_owners_write(list, owners, owner_count) == 0;
+				if (list >= 0 && close(list) != 0)
+					ok = 0;
+				if (!ok)
+					snprintf(why, sizeof why, "%.4000s: %s", owners_path, strerror(errno));
 			}
 			/* The run line, in a chroot machine on the tree, or the
 			 * engine the step names. */
@@ -4776,16 +4998,11 @@ next_pass:
 				} else {
 					/* A step of copies gives no owner, and takes none away: the
 					 * tree on disk is the user's, and its parent's owners go on. */
-					hull_owner *owners = NULL;
-					size_t      owner_count = 0u;
-
-					ok = !provenance.failed &&
-					     parent_owners(&store, parent, &owners, &owner_count, why, sizeof why) == 0;
+					ok = !provenance.failed;
 					extra.owners = owners;
 					extra.owner_count = owner_count;
 					ok = ok && hull_store_commit(&store, root_path, build_arch, cache, &extra, &made,
 					                             why, sizeof why) == 0;
-					hull_owners_free(owners, owner_count);
 				}
 				if (ok) {
 					snprintf(parent, sizeof parent, "%s", made.manifest);
@@ -4810,6 +5027,7 @@ next_pass:
 				free(provenance.data);
 			}
 			free(runtime);
+			hull_owners_free(owners, owner_count);
 			hull_store_remove_tree(AT_FDCWD, scratch);
 			if (!ok) {
 				if (why[0] == '\0')
@@ -6416,57 +6634,6 @@ static int board_list(const char *pool)
 	for (int i = 0; i < count; i++)
 		printf("%-24s %-15s %s\n", boards[i].name, boards[i].address,
 		       hull_hw_broken(boards[i].name) ? "broken" : "up");
-	return 0;
-}
-
-/* The owners the manifest `parent` gives, as a commit takes them: 0, or -1. */
-static int parent_owners(hull_store *store, const char *parent, hull_owner **out, size_t *count,
-                         char *why, size_t why_cap)
-{
-	char     name[80];
-	uint64_t listed = 0u;
-	int      fd = memfd_create("hull-owners", MFD_CLOEXEC);
-	char    *text = NULL;
-	off_t    length;
-	size_t   at = 0u;
-
-	*out = NULL;
-	*count = 0u;
-	snprintf(name, sizeof name, "sha256:%s", parent);
-	if (fd < 0 || hull_store_owners(store, name, fd, &listed, why, why_cap) != 0) {
-		if (fd >= 0)
-			close(fd);
-		return -1;
-	}
-	length = lseek(fd, 0, SEEK_END);
-	if (listed == 0u || length <= 0) {
-		close(fd);
-		return 0;
-	}
-	if ((text = malloc((size_t)length)) == NULL ||
-	    pread(fd, text, (size_t)length, 0) != length ||
-	    (*out = calloc((size_t)listed, sizeof **out)) == NULL) {
-		free(text);
-		close(fd);
-		snprintf(why, why_cap, "the parent's owners could not be read");
-		return -1;
-	}
-	close(fd);
-	/* uid, gid and path, each ended by a NUL, in the manifest's own order. */
-	while (at < (size_t)length && *count < listed) {
-		hull_owner *o = &(*out)[*count];
-
-		o->uid = strtoull(text + at, NULL, 10);
-		at += strlen(text + at) + 1u;
-		o->gid = strtoull(text + at, NULL, 10);
-		at += strlen(text + at) + 1u;
-		o->path = strdup(text + at);
-		at += strlen(text + at) + 1u;
-		if (o->path == NULL)
-			break;
-		(*count)++;
-	}
-	free(text);
 	return 0;
 }
 

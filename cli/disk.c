@@ -862,12 +862,14 @@ static int mtools_rc(work *w, char *setting, size_t size, char *why, size_t cap)
 	return 0;
 }
 
-/* Partition `i`'s tree materialized at `sN` in the work. */
-static int materialize(work *w, const hull_disk_partition *p, unsigned i, char *dir, size_t size,
-                       char *why, size_t cap)
+/* Partition `i`'s tree materialized at `sN` in the work; with `gives`, the
+ * filesystem has the owners and capabilities this copy cannot hold. */
+static int materialize(work *w, const hull_disk_partition *p, unsigned i, int gives, char *dir,
+                       size_t size, char *why, size_t cap)
 {
 	uint64_t skipped = 0u;
 
+	w->store->gives = gives;
 	snprintf(dir, size, "%s/s%u", w->dir, i + 1u);
 	return hull_store_materialize(w->store, p->ref, dir, &skipped, why, cap);
 }
@@ -1030,7 +1032,8 @@ static int run_owned(work *w, const char *const *argv, const hull_disk_partition
 			int mapped = answer == 'M';
 
 			if (!mapped && count != 0u) {
-				snprintf(words, sizeof words, "its tree has owners other than root, which want a "
+				snprintf(words, sizeof words, "its tree has owners other than root, or "
+				         "files with capabilities, which want a "
 				         "range of the user's in /etc/subuid and /etc/subgid, and newuidmap "
 				         "(uidmap)");
 			} else if (!mapped) {
@@ -1135,7 +1138,7 @@ static int make_btrfs(work *w, const char *target, const hull_disk_partition *p,
 		if (run(argv, what, why, cap) != 0)
 			return -1;
 	} else {
-		if (materialize(w, p, i, source, sizeof source, why, cap) != 0)
+		if (materialize(w, p, i, 1, source, sizeof source, why, cap) != 0)
 			return -1;
 		if (run_owned(w, argv, p, i, source, stage, said, sizeof said) != 0) {
 			said[strcspn(said, "\n")] = '\0';
@@ -1303,7 +1306,7 @@ static int verify_ext(work *w, const char *target, const hull_disk_partition *p,
 
 		hull_hostnet_run(dump, said, sizeof said);
 	}
-	if (materialize(w, p, i, source, sizeof source, why, cap) != 0)
+	if (materialize(w, p, i, 1, source, sizeof source, why, cap) != 0)
 		return -1;
 	return compare_trees(out, source, i, p->extlinux, why, cap);
 }
@@ -1406,7 +1409,7 @@ static int verify_vfat(work *w, const char *target, const hull_disk_partition *p
 			return -1;
 	}
 	snprintf(source, sizeof source, "%s/s%u", w->dir, i + 1u);
-	if (stat(source, &is) != 0 && materialize(w, p, i, source, sizeof source, why, cap) != 0)
+	if (stat(source, &is) != 0 && materialize(w, p, i, 0, source, sizeof source, why, cap) != 0)
 		return -1;
 	return compare_trees(out, source, i, p->syslinux, why, cap);
 }
@@ -1507,7 +1510,7 @@ int hull_disk_write(hull_store *store, const hull_disk *disk, const char *target
 
 		if (p->fs != HULL_DISK_VFAT || p->ref[0] == '\0')
 			continue;
-		if (materialize(&w, p, i, source, sizeof source, why, cap) != 0)
+		if (materialize(&w, p, i, 0, source, sizeof source, why, cap) != 0)
 			goto done;
 		if (case_collision(source, first, second, sizeof first) == 1) {
 			snprintf(why, cap, "partition %u's tree has %s and %s, one name on FAT, which folds "

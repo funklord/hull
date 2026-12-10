@@ -9,6 +9,9 @@
 #ifndef HULL_ENGINE_IDMAP_H
 #define HULL_ENGINE_IDMAP_H
 
+#include <stddef.h>
+#include <stdint.h>
+#include <string.h>
 #include <sys/types.h>
 
 /*
@@ -58,10 +61,37 @@ size_t hull_id_map(unsigned long own, hull_id_range main, const hull_id_range *e
  */
 int hull_id_mapped(int group, unsigned long id, uid_t uid, gid_t gid, int many);
 
+/* The largest security.capability there is: version 3's 24 bytes. */
+#define HULL_CAPABILITY_MAX 24u
+
+/*
+ * The capabilities a row of (owners PATH)'s list gives its file, from its
+ * UID field, `UID,HEX`: security.capability's bytes into `out`, how many,
+ * 0 where the field is a UID alone. Here, as the tar writer reads the list
+ * too, in programs that map no ids.
+ */
+static inline size_t hull_owner_capability(const char *field, uint8_t *out, size_t cap)
+{
+	static const char digits[] = "0123456789abcdef";
+	const char       *hex = strchr(field, ',');
+	size_t            length = 0u;
+
+	for (hex = hex != NULL ? hex + 1 : ""; length < cap && hex[0] != '\0' && hex[1] != '\0';
+	     hex += 2) {
+		const char *high = strchr(digits, hex[0]);
+		const char *low = strchr(digits, hex[1]);
+
+		if (high == NULL || low == NULL)
+			return 0u;
+		out[length++] = (uint8_t)((high - digits) << 4 | (low - digits));
+	}
+	return length;
+}
+
 /*
  * (owners PATH)'s list, read whole from `fd`: each entry `UID`, `GID` and
  * a path of the tree, each ended by a NUL, since a path may hold a
- * newline. Each is given its owner at `prefix` + its path, not following
+ * newline; `UID,HEX` gives the file capabilities too. Each is given its owner at `prefix` + its path, not following
  * a link -- `prefix` the machine's root as the caller reaches it, "/"
  * after a pivot or "merged/" beside a host-side overlay. Those that
  * cannot be, as where one uid is mapped, are counted and said once on

@@ -146,6 +146,7 @@
 #include <sys/syscall.h>
 #include <sys/utsname.h>
 #include <sys/wait.h>
+#include <sys/xattr.h>
 #include <termios.h>
 #include <time.h>
 #include <unistd.h>
@@ -1640,6 +1641,27 @@ int main(int argc, char **argv)
 			i += 2;
 		} else if (strcmp(step, "chmod") == 0 && i + 2 < argc) {
 			printf("chmod=%s\n", chmod(arg, (mode_t)strtoul(argv[i + 2], NULL, 8)) == 0 ? "ok" :
+			       strerror(errno));
+			i += 2;
+		} else if (strcmp(step, "cap") == 0) {
+			/* A file's capabilities, its xattr in hex. */
+			unsigned char held[64];
+			ssize_t       n = getxattr(arg, "security.capability", held, sizeof held);
+
+			printf("cap=%s", n < 0 ? strerror(errno) : "");
+			for (ssize_t k = 0; k < n; k++)
+				printf("%02x", held[k]);
+			printf("\n");
+			i++;
+		} else if (strcmp(step, "setcap") == 0 && i + 2 < argc) {
+			unsigned char held[64];
+			size_t        n = 0u;
+			unsigned      byte;
+
+			for (const char *hex = argv[i + 2]; n < sizeof held && hex[0] != '\0' &&
+			     sscanf(hex, "%2x", &byte) == 1 && hex[1] != '\0'; hex += 2)
+				held[n++] = (unsigned char)byte;
+			printf("setcap=%s\n", setxattr(arg, "security.capability", held, n, 0) == 0 ? "ok" :
 			       strerror(errno));
 			i += 2;
 		} else if (strcmp(step, "fsflags") == 0) {

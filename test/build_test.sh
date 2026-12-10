@@ -337,6 +337,29 @@ EOF
 EOF
 	expect 0 '^owner=101:101 6755$' "$hull" build -f "$root/b/marked.conf" app/marked
 	expect 0 '\(mode 3565\) .*\(path "marked"\)' "$hull" manifest show app/marked
+	# A file's capabilities, which the user's disk cannot hold: through a
+	# step that runs, one of copies alone and another that runs; gone from
+	# a file a copy then writes; and with what is copied out of a stage, a
+	# file or a directory of it, through a symlinked directory of the tree.
+	capability=0100000200040000000000000000000000000000
+	cat > "$root/b/capable.conf" <<EOF
+(build (base "dir:./base")
+  (stages (stage (name "tool") (base "dir:./base")
+    (steps (step (name "set") (run "probe mkdir /app write /app/plain write /app/tool setcap /app/tool $capability")))))
+  (steps (step (name "give") (run "probe write /kept write /lost setcap /kept $capability setcap /lost $capability"))
+         (step (name "over") (copy (path (from "./extra") (to "/lost")) (path (stage "tool") (from "/app/tool") (to "/lib/"))))
+         (step (name "tree") (copy (path (stage "tool") (from "/app") (to "/opt"))))
+         (step (name "look") (run "probe cap /kept cap /lost cap /usr/lib/tool cap /opt/tool cap /opt/plain"))))
+EOF
+	expect 0 '^app/capable sha256:' "$hull" build -f "$root/b/capable.conf" app/capable
+	cases=$((cases + 1))
+	[ "$(printf '%s\n' "$out" | sed -n 's/^cap=//p' | tr '\n' ' ')" = \
+		"$capability No data available $capability $capability No data available " ] ||
+		fail "a step did not see the capabilities given before it" "$out"
+	expect 0 '' "$hull" manifest show app/capable
+	cases=$((cases + 1))
+	[ "$(printf '%s\n' "$out" | sed -n "s/.*(path \"\([^\"]*\)\").*security.capability #$capability#.*/\1/p" | tr '\n' ' ')" = \
+		'kept opt/tool usr/lib/tool ' ] || fail "a build's files have not their capabilities" "$out"
 else
 	printf 'build: this user has no subordinate range, so the owners case is skipped\n'
 fi

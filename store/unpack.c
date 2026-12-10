@@ -45,38 +45,62 @@ struct hull_unpack {
 	size_t      owner_cap;
 };
 
-/* `path`'s owner, by the layer that made it last: root's leaves no row. A
- * path a whiteout took keeps its row, which no tree's path then matches. */
-static void owner_set(hull_unpack *u, const char *path, unsigned long long uid,
-                      unsigned long long gid)
+static hull_owner *owner_row(hull_unpack *u, const char *path)
 {
 	for (size_t i = 0u; i < u->owner_count; i++)
-		if (strcmp(u->owners[i].path, path) == 0) {
-			if (uid == 0u && gid == 0u) {
-				free(u->owners[i].path);
-				u->owners[i] = u->owners[--u->owner_count];
-			} else {
-				u->owners[i].uid = uid;
-				u->owners[i].gid = gid;
-			}
-			return;
-		}
-	if (uid == 0u && gid == 0u)
-		return;
-	if (u->owner_count == u->owner_cap) {
-		size_t      cap = u->owner_cap != 0u ? 2u * u->owner_cap : 64u;
-		hull_owner *grown = realloc(u->owners, cap * sizeof *grown);
+		if (strcmp(u->owners[i].path, path) == 0)
+			return &u->owners[i];
+	return NULL;
+}
 
-		if (grown == NULL)
-			return;
-		u->owners = grown;
-		u->owner_cap = cap;
+/* `path`'s owner and capabilities, NULL for none, by the layer that made it
+ * last: root's with none leaves no row. A path a whiteout took keeps its
+ * row, which no tree's path then matches. 0, or -1 out of memory. */
+static int owner_set(hull_unpack *u, const char *path, unsigned long long uid,
+                     unsigned long long gid, const uint8_t *capability, size_t length)
+{
+	hull_owner *row = owner_row(u, path);
+	uint8_t    *held = NULL;
+
+	if (capability != NULL) {
+		if ((held = malloc(length + 1u)) == NULL)
+			return -1;
+		memcpy(held, capability, length);
 	}
-	if ((u->owners[u->owner_count].path = strdup(path)) == NULL)
-		return;
-	u->owners[u->owner_count].uid = uid;
-	u->owners[u->owner_count].gid = gid;
-	u->owner_count++;
+	if (uid == 0u && gid == 0u && held == NULL) {
+		if (row != NULL) {
+			free(row->path);
+			free(row->capability);
+			*row = u->owners[--u->owner_count];
+		}
+		return 0;
+	}
+	if (row == NULL) {
+		if (u->owner_count == u->owner_cap) {
+			size_t      cap = u->owner_cap != 0u ? 2u * u->owner_cap : 64u;
+			hull_owner *grown = realloc(u->owners, cap * sizeof *grown);
+
+			if (grown == NULL) {
+				free(held);
+				return -1;
+			}
+			u->owners = grown;
+			u->owner_cap = cap;
+		}
+		row = &u->owners[u->owner_count];
+		memset(row, 0, sizeof *row);
+		if ((row->path = strdup(path)) == NULL) {
+			free(held);
+			return -1;
+		}
+		u->owner_count++;
+	}
+	row->uid = uid;
+	row->gid = gid;
+	free(row->capability);
+	row->capability = held;
+	row->capability_length = held != NULL ? length : 0u;
+	return 0;
 }
 
 static int owner_order(const void *a, const void *b)
@@ -100,8 +124,10 @@ void hull_unpack_owners(hull_unpack *u, hull_owner **owners, size_t *count)
 
 void hull_owners_free(hull_owner *owners, size_t count)
 {
-	for (size_t i = 0u; i < count; i++)
+	for (size_t i = 0u; i < count; i++) {
 		free(owners[i].path);
+		free(owners[i].capability);
+	}
 	free(owners);
 }
 
@@ -628,6 +654,9 @@ static void apply_xattrs(int dir, const char *leaf, const char *path, const entr
 		return;
 	snprintf(at, sizeof at, "/proc/self/fd/%d", fd);
 	for (size_t i = 0u; i < e->xattr_count; i++) {
+		if (strcmp(e->xattr_names[i], "security.capability") == 0 &&
+		    (e->type == '0' || e->type == '1'))
+			continue;   /* kept beside the tree, with its owners */
 		if (strncmp(e->xattr_names[i], "user.", 5u) != 0 ||
 		    setxattr(at, e->xattr_names[i], e->xattr_values[i], e->xattr_lengths[i], 0) != 0) {
 			fprintf(stderr, "hull: pull: %s: xattr %s, which the user cannot set, left out\n",
@@ -766,7 +795,33 @@ static int apply(hull_unpack *u, gzFile gz, entry *e, uint64_t *skipped, char *w
 	}
 	if (e->type != '3' && e->type != '4') {
 		apply_xattrs(dir, leaf, path, e, skipped);
-		owner_set(u, path, e->uid, e->gid);
+		{
+			const uint8_t *capability = NULL;
+			size_t         length = 0u;
+
+			for (size_t i = 0u; i < e->xattr_count; i++)
+				if ((e->type == '0' || e->type == '1') &&
+				    strcmp(e->xattr_names[i], "security.capability") == 0) {
+					capability = e->xattr_values[i];
+					length = e->xattr_lengths[i];
+				}
+			/* A hardlink is its target's file, whose capabilities its own
+			 * entry need not repeat. */
+			if (e->type == '1' && capability == NULL) {
+				char       *target = tree_path(e->link);
+				hull_owner *row = target != NULL ? owner_row(u, target) : NULL;
+
+				if (row != NULL) {
+					capability = row->capability;
+					length = row->capability_length;
+				}
+				free(target);
+			}
+			if (owner_set(u, path, e->uid, e->gid, capability, length) != 0) {
+				say(why, cap, "out of memory", NULL);
+				goto done;
+			}
+		}
 	}
 	note_made(u, path);
 	result = 0;

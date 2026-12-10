@@ -46,11 +46,13 @@ int hull_tree_tar_fs(const char *root, int one_fs, hull_tree_sink sink, void *co
 
 /* An owner given over the disk's, for hull_tree_tar_owned: a path of the
  * tree as (owners PATH) lists it, no leading or trailing slash, and its
- * ids. */
+ * ids, and a file's capabilities, which the user's disk cannot hold. */
 typedef struct hull_tree_owner {
 	const char        *path;
 	unsigned long long uid;
 	unsigned long long gid;
+	uint8_t            capability[24];     /* a file's, as its xattr is */
+	size_t             capability_length;  /* 0 for none */
 } hull_tree_owner;
 
 /* hull_tree_tar, each entry `owners` names given that owner in its

@@ -341,6 +341,13 @@ import io, sys, tarfile
 t = tarfile.open(sys.argv[1], "w", format=tarfile.PAX_FORMAT)
 i = tarfile.TarInfo("owned"); i.uid, i.gid, i.mode, i.size = 101, 102, 0o640, 3
 t.addfile(i, io.BytesIO(b"hi\n"))
+# And one with capabilities, its xattr text as a pax record holds bytes,
+# beside an xattr the user can set.
+i = tarfile.TarInfo("capable"); i.mode, i.size = 0o755, 3
+cap = bytes.fromhex("0100000200040000000000000000000000000000")
+i.pax_headers = {"SCHILY.xattr.security.capability": cap.decode("utf-8", "surrogateescape"),
+                 "SCHILY.xattr.user.note": "beside"}
+t.addfile(i, io.BytesIO(b"yo\n"))
 t.close()
 PYEOF2
 expect 0 '' "$hull" commit --tar "$root/owned.tar" owned/1
@@ -354,7 +361,7 @@ manifest = json.load(open(os.path.join(blobs, sys.argv[2])))
 raw = gzip.decompress(open(os.path.join(blobs, manifest["layers"][0]["digest"]), "rb").read())
 print(" ".join("%s=%d:%d" % (m.name, m.uid, m.gid) for m in tarfile.open(fileobj=io.BytesIO(raw))))
 ' "$root/registry/blobs" "$owned_digest" 2>&1)
-[ "$seen" = "owned=101:102" ] || fail "a pushed layer did not keep its owners" "$seen"
+[ "$seen" = "capable=0:0 owned=101:102" ] || fail "a pushed layer did not keep its owners" "$seen"
 # And pulled back, the layer's owners are the tree's again: the same tree
 # but for where it came from, and the runtime a pull gives a tree that had
 # none, as the plain one above.
@@ -362,7 +369,10 @@ expect 0 '' "$hull" pull "127.0.0.1:$port/test/owned:1" owned/back
 expect 1 '' "$hull" diff owned/1 owned/back
 cases=$((cases + 1))
 [ "$out" = "$(printf 'runtime added\nprovenance')" ] ||
-	fail "an image's owners did not come back with a pull" "$out"
+	fail "an image's owners and capabilities did not come back with a pull" "$out"
+expect 0 '\(path "capable"\) \(size 3\) \(xattrs \(security.capability #0100000200040000000000000000000000000000#\) \(user.note beside\)\)' \
+	"$hull" manifest show owned/back
+expect 0 "1 file's capabilities left out, capable's among them" "$hull" materialize owned/back "$root/ownedtree"
 # An object not its name is not pushed: the layer is checked as it is read.
 mkdir -p "$root/tiny"
 printf 'tiny\n' > "$root/tiny/file"

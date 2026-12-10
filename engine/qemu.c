@@ -2697,6 +2697,12 @@ static int virtiofs_daemon(const hull_machine *m, const char *tag, const char *d
 		argv[n++] = "--cache=auto";
 		argv[n++] = "--log-level=error";
 		argv[n++] = "--no-announce-submounts";
+		/* A file's capabilities, which a program run from it wants and a
+		 * setcap in the guest writes, and the user's own xattrs. A write
+		 * takes them away, which the guest would ask about at each one:
+		 * left to the daemon, it asks nothing. */
+		argv[n++] = "--xattr";
+		argv[n++] = "--killpriv-v2";
 		for (unsigned i = 0u; i < uids; i++)
 			argv[n++] = uid_options[i];
 		for (unsigned i = 0u; i < gids; i++)

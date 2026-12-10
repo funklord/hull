@@ -34,8 +34,9 @@ check() { # NAME STATUS WANTED OUTPUT
 	printf '%s\n' "$4" | sed 's/^/    /'
 }
 
+# Minutes, not seconds: SYSLINUX syncs every filesystem of the host.
 write() { # CONF TARGET
-	out=$(timeout 60 "$hull" disk write "$1" "$2" 2>&1)
+	out=$(timeout 300 "$hull" disk write "$1" "$2" 2>&1)
 	got=$?
 }
 
@@ -258,6 +259,15 @@ ln -s ../usr/bin/tool "$dir/whole/etc/link"
 awk 'BEGIN { for (i = 0; i < 200000; i++) print "the same line again" }' > "$dir/whole/etc/long"
 (cd "$dir/whole" && tar --owner=0 --group=0 --numeric-owner -cf "$dir/whole.tar" boot etc &&
 	tar --owner=5 --group=42 --numeric-owner -rf "$dir/whole.tar" usr)
+python3 -I - "$dir/whole.tar" <<'EOF'
+import io, sys, tarfile
+t = tarfile.open(sys.argv[1], "a", format=tarfile.PAX_FORMAT)
+i = tarfile.TarInfo("usr/bin/capable"); i.mode, i.size = 0o755, 3
+i.pax_headers = {"SCHILY.xattr.security.capability":
+                 bytes.fromhex("0100000200040000000000000000000000000000").decode()}
+t.addfile(i, io.BytesIO(b"yo\n"))
+t.close()
+EOF
 cat > "$dir/parts.conf" <<'EOF'
 (disk
   (label dos)
@@ -280,13 +290,15 @@ if command -v mkfs.btrfs > /dev/null && mkfs.btrfs --help 2>&1 | grep -q -e --co
 	check 'the btrfs labelled' "$got" ROOT ''
 	printf '%s\n' "$tree" | grep -q 'mode 106755 links 1 uid 5 gid 42 '
 	check 'a file with its owner, its group and its setuid bits' $? 0 ''
+	printf '%s\n' "$tree" | grep -q 'name: security.capability'
+	check 'a file with its capabilities' $? 0 ''
 	printf '%s\n' "$tree" | grep -q 'compression 3 (zstd)'
 	check 'a file compressed' $? 0 ''
 	mkdir "$dir/out"
 	btrfs restore -S "$dir/root.btrfs" "$dir/out" > /dev/null 2>&1
 	got=$(cd "$dir/out" && find . | sort | tr '\n' ' ')
 	check 'the rest of the tree in it, /boot a place to mount' "$got" \
-		'. ./boot ./etc ./etc/long ./usr ./usr/bin ./usr/bin/tool ' ''
+		'. ./boot ./etc ./etc/long ./usr ./usr/bin ./usr/bin/capable ./usr/bin/tool ' ''
 	cmp -s "$dir/out/etc/long" "$dir/whole/etc/long"
 	check 'its file read back' $? 0 ''
 	if [ -n "${XDG_RUNTIME_DIR:-}" ] && [ "$XDG_RUNTIME_DIR" = "$dir/run" ]; then

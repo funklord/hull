@@ -182,6 +182,7 @@ int hull_store_open(hull_store *store, int create, char *why, size_t cap)
 	char        path[4200];
 	static const char *const parts[] = { "objects/sha256", "manifests/sha256", "refs", "tmp" };
 
+	store->gives = 0;
 	store->lock = -1;
 	if (data != NULL && data[0] == '/')
 		snprintf(store->root, sizeof store->root, "%s/hull/store", data);
@@ -288,6 +289,62 @@ static void read_xattrs(int dir, const char *name, buf *out)
 	if (out->length != 0u)
 		put_text(out, ")");
 	close(fd);
+}
+
+/* `xattrs`, as read_xattrs() makes them, with security.capability as given,
+ * in its place by name, unless one is there already. */
+static void add_capability(buf *xattrs, const uint8_t *value, size_t length)
+{
+	static const char name[] = "security.capability";
+	hull_sexpr_doc    doc;
+	hull_sexpr_form   top;
+	hull_sexpr_form   pair;
+	buf               out = { 0 };
+	int               placed = 0;
+	int               more = 0;
+
+	if (xattrs->length != 0u &&
+	    (hull_sexpr_open(&doc, xattrs->data, xattrs->length, HULL_SEXPR_CANONICAL, NULL) !=
+	     HULL_SEXPR_OK || !hull_sexpr_first(&doc, &top)))
+		return;
+	put_text(&out, "(6:xattrs");
+	if (xattrs->length != 0u && hull_sexpr_child(&doc, &top, &pair))
+		more = hull_sexpr_next(&doc, &pair, &pair);
+	for (;; more = hull_sexpr_next(&doc, &pair, &pair)) {
+		hull_sexpr_form key;
+		int             order = 1;
+
+		if (more && hull_sexpr_child(&doc, &pair, &key)) {
+			size_t n = key.content_length < sizeof name - 1u ? key.content_length : sizeof name - 1u;
+
+			order = memcmp(doc.data + key.content, name, n);
+			if (order == 0)
+				order = key.content_length == sizeof name - 1u ? 0 :
+				        key.content_length > sizeof name - 1u ? 1 : -1;
+			if (order == 0) {
+				free(out.data);
+				return;
+			}
+		}
+		if (!placed && order > 0) {
+			put_text(&out, "(");
+			put_atom(&out, name, sizeof name - 1u);
+			put_atom(&out, value, length);
+			put_text(&out, ")");
+			placed = 1;
+		}
+		if (!more)
+			break;
+		put(&out, xattrs->data + pair.offset, pair.extent);
+	}
+	put_text(&out, ")");
+	if (out.failed) {
+		xattrs->failed = 1;
+		free(out.data);
+		return;
+	}
+	free(xattrs->data);
+	*xattrs = out;
 }
 
 /* The next `limit` bytes of `fd`, or all of it where `limit` is UINT64_MAX,
@@ -949,6 +1006,11 @@ static int finish_commit(hull_store *store, walk *wp, const char *arch, const ch
 				w.items[i].root = found->uid == 0u && found->gid == 0u;
 				w.items[i].st.st_uid = (uid_t)found->uid;
 				w.items[i].st.st_gid = (gid_t)found->gid;
+				if (found->capability != NULL && S_ISREG(w.items[i].st.st_mode) &&
+				    (!found->has_object ||
+				     memcmp(found->object, w.items[i].digest, 32u) == 0))
+					add_capability(&w.items[i].xattrs, found->capability,
+					               found->capability_length);
 			}
 		}
 		put_entry(&manifest, &w.items[i]);
@@ -1256,6 +1318,8 @@ static int materialize_locked(hull_store *store, const char *ref, const char *un
 	int             result = -1;
 	uint64_t        kept = 0u;       /* owners the user's file stands for */
 	char            first_kept[4096] = "";
+	uint64_t        capable = 0u;    /* files whose capabilities were left out */
+	char            first_capable[4096] = "";
 
 	*skipped = 0u;
 	if (name_manifest(store, ref, hex, why, cap) != 0 ||
@@ -1411,6 +1475,13 @@ static int materialize_locked(hull_store *store, const char *ref, const char *un
 					continue;
 				memcpy(key, doc.data + name.content, name.content_length);
 				key[name.content_length] = '\0';
+				/* Root's to set, on a disk: said once, at the end. */
+				if (strcmp(key, "security.capability") == 0 && geteuid() != 0) {
+					if (capable++ == 0u)
+						snprintf(first_capable, sizeof first_capable, "%s", path);
+					(*skipped)++;
+					continue;
+				}
 				if (setxattr(at, key, doc.data + bytes.content, bytes.content_length, 0) != 0) {
 					fprintf(stderr, "hull: materialize: %s: xattr %s: %s, left out\n", path, key,
 					        strerror(errno));
@@ -1445,7 +1516,11 @@ static int materialize_locked(hull_store *store, const char *ref, const char *un
 bad:
 	say(why, cap, ref, "its manifest has an entry that is not one");
 done:
-	if (kept > 0u)
+	if (capable > 0u && !store->gives)
+		fprintf(stderr, "hull: materialize: %llu file%s capabilities left out, %s's among them: "
+		        "only root may set them on a disk\n", (unsigned long long)capable,
+		        capable == 1u ? "'s" : "s'", first_capable);
+	if (kept > 0u && !store->gives)
 		fprintf(stderr, "hull: materialize: %llu %s owner kept as the user's, %s's among them: "
 		        "another owner is not given rootless\n", (unsigned long long)kept,
 		        kept == 1u ? "entry's" : "entries'", first_kept);
@@ -3501,20 +3576,21 @@ done:
 
 /* --- owners ------------------------------------------------------------------ */
 
-int hull_store_owners(hull_store *store, const char *name, int fd, uint64_t *count, char *why,
-                      size_t cap)
+int hull_store_given(hull_store *store, const char *name, hull_owner **out, size_t *count,
+                     char *why, size_t cap)
 {
 	char            hex[65];
 	uint8_t        *data;
 	size_t          length;
+	size_t          room = 0u;
 	hull_sexpr_doc  doc;
 	hull_sexpr_form entries;
 	hull_sexpr_form entry;
 	hull_sexpr_form value;
-	buf             list = { 0 };
 	int             more;
 	int             result = -1;
 
+	*out = NULL;
 	*count = 0u;
 	flock(store->lock, LOCK_SH);
 	if (name_manifest(store, name, hex, why, cap) != 0 ||
@@ -3532,50 +3608,127 @@ int hull_store_owners(hull_store *store, const char *name, int fd, uint64_t *cou
 		hull_sexpr_form owner;
 		hull_sexpr_form head;
 		hull_sexpr_form class;
-		char            number[48];
+		hull_sexpr_form bytes = { 0 };
+		hull_sexpr_form pair;
+		hull_owner     *row;
+		int             ids = 0;
 
-		/* Only what is given by ids: (owner root) is what the user's own
-		 * files are in a machine already. */
-		if (!find(&doc, &entry, "owner", &owner))
-			continue;
-		hull_sexpr_child(&doc, &owner, &head);
-		if (!hull_sexpr_next(&doc, &head, &class) || class.kind != HULL_SEXPR_LIST)
+		/* An owner only where it is ids: (owner root) is what the user's
+		 * own files are in a machine already. */
+		if (find(&doc, &entry, "owner", &owner)) {
+			hull_sexpr_child(&doc, &owner, &head);
+			ids = hull_sexpr_next(&doc, &head, &class) && class.kind == HULL_SEXPR_LIST;
+		}
+		if (field(&doc, &entry, "xattrs", &pair)) {
+			int go;
+
+			for (go = 1; go; go = hull_sexpr_next(&doc, &pair, &pair)) {
+				hull_sexpr_form key;
+				hull_sexpr_form held;
+
+				if (pair.kind == HULL_SEXPR_LIST && hull_sexpr_child(&doc, &pair, &key) &&
+				    hull_sexpr_is(&doc, &key, "security.capability") &&
+				    hull_sexpr_next(&doc, &key, &held))
+					bytes = held;
+			}
+		}
+		if (!ids && bytes.extent == 0u)
 			continue;
 		if (!field(&doc, &entry, "path", &value)) {
 			say(why, cap, name, "an entry of its manifest has no path");
 			goto done;
 		}
-		/* The record itself, (owner (gid N) (uid N)), holds the ids. */
-		snprintf(number, sizeof number, "%llu", id_of(&doc, &owner, "uid"));
-		put(&list, (const uint8_t *)number, strlen(number) + 1u);
-		snprintf(number, sizeof number, "%llu", id_of(&doc, &owner, "gid"));
-		put(&list, (const uint8_t *)number, strlen(number) + 1u);
-		put(&list, doc.data + value.content, value.content_length);
-		put(&list, (const uint8_t *)"", 1u);
+		if (*count == room) {
+			hull_owner *grown = realloc(*out, (room = room != 0u ? 2u * room : 64u) * sizeof *grown);
+
+			if (grown == NULL)
+				goto memory;
+			*out = grown;
+		}
+		row = &(*out)[*count];
+		memset(row, 0, sizeof *row);
+		if ((row->path = strndup((const char *)doc.data + value.content,
+		                         value.content_length)) == NULL)
+			goto memory;
 		(*count)++;
-	}
-	if (list.failed) {
-		say(why, cap, "out of memory", NULL);
-		goto done;
-	}
-	{
-		size_t at = 0u;
-
-		while (at < list.length) {
-			ssize_t n = write(fd, list.data + at, list.length - at);
-
-			if (n <= 0) {
-				say(why, cap, "the owners' list", strerror(errno));
-				goto done;
-			}
-			at += (size_t)n;
+		/* The record itself, (owner (gid N) (uid N)), holds the ids. */
+		if (ids) {
+			row->uid = id_of(&doc, &owner, "uid");
+			row->gid = id_of(&doc, &owner, "gid");
+		}
+		if (bytes.extent != 0u) {
+			if ((row->capability = malloc(bytes.content_length + 1u)) == NULL)
+				goto memory;
+			memcpy(row->capability, doc.data + bytes.content, bytes.content_length);
+			row->capability_length = bytes.content_length;
+		}
+		if (field(&doc, &entry, "object", &value) && value.content_length == 32u) {
+			memcpy(row->object, doc.data + value.content, 32u);
+			row->has_object = 1;
 		}
 	}
 	result = 0;
+	goto done;
+memory:
+	say(why, cap, "out of memory", NULL);
 done:
 	flock(store->lock, LOCK_UN);
-	free(list.data);
 	free(data);
+	if (result != 0) {
+		hull_owners_free(*out, *count);
+		*out = NULL;
+		*count = 0u;
+	}
+	return result;
+}
+
+int hull_owners_write(int fd, const hull_owner *owners, size_t count)
+{
+	buf    list = { 0 };
+	size_t at = 0u;
+
+	for (size_t i = 0u; i < count; i++) {
+		char number[48];
+
+		snprintf(number, sizeof number, "%llu%s", owners[i].uid,
+		         owners[i].capability != NULL ? "," : "");
+		put_text(&list, number);
+		for (size_t k = 0u; owners[i].capability != NULL && k < owners[i].capability_length; k++) {
+			snprintf(number, sizeof number, "%02x", owners[i].capability[k]);
+			put_text(&list, number);
+		}
+		put(&list, "", 1u);
+		snprintf(number, sizeof number, "%llu", owners[i].gid);
+		put(&list, number, strlen(number) + 1u);
+		put(&list, owners[i].path, strlen(owners[i].path) + 1u);
+	}
+	if (list.failed)
+		errno = ENOMEM;
+	while (!list.failed && at < list.length) {
+		ssize_t n = write(fd, list.data + at, list.length - at);
+
+		if (n <= 0)
+			break;
+		at += (size_t)n;
+	}
+	free(list.data);
+	return !list.failed && at == list.length ? 0 : -1;
+}
+
+int hull_store_owners(hull_store *store, const char *name, int fd, uint64_t *count, char *why,
+                      size_t cap)
+{
+	hull_owner *owners;
+	size_t      found;
+	int         result;
+
+	*count = 0u;
+	if (hull_store_given(store, name, &owners, &found, why, cap) != 0)
+		return -1;
+	*count = found;
+	if ((result = hull_owners_write(fd, owners, found)) != 0)
+		say(why, cap, "the owners' list", strerror(errno));
+	hull_owners_free(owners, found);
 	return result;
 }
 

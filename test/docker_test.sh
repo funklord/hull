@@ -193,15 +193,19 @@ mkdir -p "$root/rootfs"
 cp "$probe" "$root/rootfs/probe"
 printf 'given\n' > "$root/rootfs/given"
 printf '101\000102\000given\000' > "$root/owners.list"
+# And a file's capabilities, in the same tar.
+printf 'capable\n' > "$root/rootfs/capable"
+printf '0,0100000200040000000000000000000000000000\0000\000capable\000' >> "$root/owners.list"
 printf '(machine (source "dir:./rootfs") (mutable overlay) (backend docker) (hostname "dtest") %s)\n' \
-	"(owners \"$root/owners.list\") (command \"/probe\" \"owner\" \"/given\" \"owner\" \"/probe\")" \
+	"(owners \"$root/owners.list\") (command \"/probe\" \"owner\" \"/given\" \"owner\" \"/probe\" \"cap\" \"/capable\")" \
 	> "$root/owned.conf"
 expect 0 '^owner=101:102 0[0-7]{3}$' owned
+expect 0 '^cap=0100000200040000000000000000000000000000$' owned
 cases=$((cases + 1))
 printf '%s\n' "$out" | grep -Eq "^owner=$(id -u):[0-9]+ 0[0-7]+\$" &&
 	[ "$(stat -c %u "$root/rootfs/given")" = "$(id -u)" ] ||
 	fail "an owner not listed was not the user's, or a given one reached the disk" "$out"
-rm -f "$root/rootfs/given"
+rm -f "$root/rootfs/given" "$root/rootfs/capable"
 conf ownedref "(owners \"$root/owners.list\") (command \"true\")"
 expect 125 'owners are given to a dir.s import' ownedref
 # A stored image's owners, end to end: its tar committed with alpine's

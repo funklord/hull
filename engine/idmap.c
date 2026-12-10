@@ -13,6 +13,7 @@
 #include <unistd.h>
 #include <sys/stat.h>
 #include <sys/wait.h>
+#include <sys/xattr.h>
 
 #include "idmap.h"
 
@@ -197,6 +198,16 @@ int hull_id_mapped(int group, unsigned long id, uid_t uid, gid_t gid, int many)
 	return 0;
 }
 
+/* The capabilities `field`, a row's uid, carries, given to `path`: after
+ * its owner, since a chown takes a file's away. 0, or -1. */
+static int give_capability(const char *path, const char *field)
+{
+	uint8_t value[HULL_CAPABILITY_MAX];
+	size_t  length = hull_owner_capability(field, value, sizeof value);
+
+	return length == 0u ? 0 : lsetxattr(path, "security.capability", value, length, 0);
+}
+
 unsigned hull_give_owners(int fd, const char *prefix, int err)
 {
 	static char data[8u << 20];
@@ -233,7 +244,8 @@ unsigned hull_give_owners(int fd, const char *prefix, int err)
 		         S_ISREG(st.st_mode) && (st.st_mode & (S_ISUID | S_ISGID)) != 0;
 		if (fchownat(AT_FDCWD, path, (uid_t)strtoul(fields[0], NULL, 10),
 		             (gid_t)strtoul(fields[1], NULL, 10), AT_SYMLINK_NOFOLLOW) == 0 &&
-		    (!marked || fchmodat(AT_FDCWD, path, st.st_mode & 07777, 0) == 0))
+		    (!marked || fchmodat(AT_FDCWD, path, st.st_mode & 07777, 0) == 0) &&
+		    give_capability(path, fields[0]) == 0)
 			given++;
 		else
 			refused++;

@@ -26,6 +26,8 @@ extern "C" {
 typedef struct hull_store {
 	char root[4096];  /* .../hull/store */
 	int  lock;        /* store/lock, flock()ed by what changes the store */
+	int  gives;       /* the caller gives a materialized tree's owners and
+	                   * capabilities back, so what the disk cannot hold is not said */
 } hull_store;
 
 /* What a commit made, for the frontend to say. */
@@ -45,12 +47,18 @@ void hull_store_close(hull_store *store);
 
 /* What a manifest may carry beside its tree, each a canonical form or
  * NULL: A.5's `(10:provenance ...)` and A.4's `(7:runtime ...)`. */
-/* An owner a tree's path has where its file on disk, the user's, cannot
- * say it: a pulled layer's, by its tar. */
+/* What a tree's path has where its file on disk, the user's, cannot hold
+ * it: an owner, and a file's capabilities, security.capability as its
+ * xattr is, which the kernel lets root alone set. A pulled layer's, by its
+ * tar, or a stored tree's. */
 typedef struct hull_owner {
 	char              *path;
 	unsigned long long uid;
 	unsigned long long gid;
+	uint8_t           *capability;         /* NULL for none */
+	size_t             capability_length;
+	uint8_t            object[32];         /* where `has_object`, the content the */
+	int                has_object;         /* capabilities are for: no other has them */
 } hull_owner;
 
 typedef struct hull_commit_extra {
@@ -78,10 +86,19 @@ int hull_store_commit(hull_store *store, const char *dir, const char *arch, cons
  * owners keeps them while no file of theirs is on disk. What `drop`
  * names, NULL-ended paths of the tree, is left out, a name with what is
  * under it, and one ending in `/` only what is under it. 0, or -1. */
-/* The explicit owners of the manifest `name` names, as (owners PATH) reads
- * them, to `fd`: each entry's uid, gid and path, each ended by a NUL, for
- * every entry whose owner is ids rather than root. The count of them into
- * `count`. 0, or -1 with `why`. */
+/* What the manifest `name` names holds that a tree on the user's disk
+ * cannot: a row for each entry whose owner is ids rather than root or
+ * which has capabilities, in path order, into `*out`, `*count` of them,
+ * freed with hull_owners_free(). 0, or -1 with `why`. */
+int hull_store_given(hull_store *store, const char *name, hull_owner **out, size_t *count,
+                     char *why, size_t cap);
+
+/* `owners` as (owners PATH) reads them, to `fd`: each row's uid, gid and
+ * path, each ended by a NUL, the uid followed by a comma and the
+ * capabilities in hex where it has some. 0, or -1 with errno. */
+int hull_owners_write(int fd, const hull_owner *owners, size_t count);
+
+/* hull_store_given()'s rows as hull_owners_write() writes them. */
 int hull_store_owners(hull_store *store, const char *name, int fd, uint64_t *count, char *why,
                       size_t cap);
 

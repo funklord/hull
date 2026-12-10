@@ -15,6 +15,7 @@
 #include <sys/xattr.h>
 #include <unistd.h>
 
+#include "idmap.h"
 #include "tree.h"
 
 #define BLOCK     512u
@@ -199,7 +200,10 @@ static int header(writer *w, int dir, const char *at, const char *name, char typ
 	uint8_t        *held[256];
 	unsigned        count = 0u;
 	int             status;
-	int             fd = dir >= 0 ? openat(dir, at, O_PATH | O_NOFOLLOW | O_CLOEXEC) : -1;
+	int             opened = 0;   /* `fd` is the file, not a path to it */
+	int             fd = -1;
+	static char     capability[] = "security.capability";
+	const hull_tree_owner *given = NULL;
 
 	/* The user's own file as the machine's root sees it, root's, its
 	 * group too, as a store's commit takes it whatever group it had: a
@@ -215,8 +219,7 @@ static int header(writer *w, int dir, const char *at, const char *name, char typ
 	}
 	/* An owner given for it, by its name without a directory's slash. */
 	if (w->owner_count != 0u && length < sizeof key) {
-		const hull_tree_owner *given;
-		hull_tree_owner        sought;
+		hull_tree_owner sought;
 
 		memcpy(key, name, length + 1u);
 		if (length > 0u && key[length - 1u] == '/')
@@ -228,25 +231,51 @@ static int header(writer *w, int dir, const char *at, const char *name, char typ
 			e.gid = given->gid;
 		}
 	}
+	/* A file's and a directory's by the thing itself: an export is taken in
+	 * the machine's own root, and a tree from scratch has no /proc. */
+	if (dir >= 0 && (type == '0' || type == '5'))
+		opened = (fd = openat(dir, at, O_RDONLY | O_NONBLOCK | O_NOFOLLOW | O_CLOEXEC)) >= 0;
+	if (dir >= 0 && !opened)
+		fd = openat(dir, at, O_PATH | O_NOFOLLOW | O_CLOEXEC);
 	if (fd >= 0) {
 		char    path[64];
 		ssize_t n;
 
-		/* Through the descriptor's magic link, which the l- calls would
-		 * take as the link itself; it leads to the file, a symlink too. */
+		/* Else through the descriptor's magic link, which the l- calls
+		 * would take as the link itself; it leads to a symlink too. */
 		snprintf(path, sizeof path, "/proc/self/fd/%d", fd);
-		n = listxattr(path, list, sizeof list);
+		n = opened ? flistxattr(fd, list, sizeof list) : listxattr(path, list, sizeof list);
 		for (ssize_t i = 0; n > 0 && i < n && count < 256u; i += (ssize_t)strlen(list + i) + 1)
 			if ((strncmp(list + i, "user.", 5u) == 0 || strncmp(list + i, "security.", 9u) == 0) &&
 			    !(w->overlay && strncmp(list + i, "user.overlay.", 13u) == 0))
 				names[count++] = list + i;
+		/* The capabilities given with the owner, over the disk's. */
+		if (given != NULL && given->capability_length != 0u && type == '0') {
+			unsigned kept = 0u;
+
+			for (unsigned i = 0u; i < count; i++)
+				if (strcmp(names[i], capability) != 0)
+					names[kept++] = names[i];
+			count = kept < 256u ? kept : 255u;
+			names[count++] = capability;
+		}
 		qsort(names, count, sizeof names[0], name_order);
 		for (unsigned i = 0u; i < count; i++) {
-			ssize_t v = getxattr(path, names[i], NULL, 0u);
+			ssize_t v;
+
+			if (names[i] == capability) {
+				if ((held[i] = malloc(given->capability_length)) != NULL)
+					memcpy(held[i], given->capability, given->capability_length);
+				lengths[i] = given->capability_length;
+				values[i] = held[i];
+				continue;
+			}
+			v = opened ? fgetxattr(fd, names[i], NULL, 0u) : getxattr(path, names[i], NULL, 0u);
 
 			held[i] = v >= 0 ? malloc((size_t)v + 1u) : NULL;
 			lengths[i] = held[i] != NULL && v >= 0 ?
-			             (size_t)getxattr(path, names[i], held[i], (size_t)v + 1u) : 0u;
+			             (size_t)(opened ? fgetxattr(fd, names[i], held[i], (size_t)v + 1u) :
+			                      getxattr(path, names[i], held[i], (size_t)v + 1u)) : 0u;
 			values[i] = held[i];
 		}
 		close(fd);
@@ -730,6 +759,8 @@ const char *hull_tree_owners_read(const char *path, char **data, hull_tree_owner
 		(*list)[*count].path = fields[2];
 		(*list)[*count].uid  = strtoull(fields[0], NULL, 10);
 		(*list)[*count].gid  = strtoull(fields[1], NULL, 10);
+		(*list)[*count].capability_length = hull_owner_capability(fields[0],
+		    (*list)[*count].capability, sizeof (*list)[*count].capability);
 		(*count)++;
 	}
 	if (*count > 1u)
