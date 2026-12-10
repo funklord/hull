@@ -210,7 +210,7 @@ EOF
 	check 'EXTLINUX in the tree' "$r" installed "$got"
 	got=$(debugfs -R stats "$dir/ext.img?offset=1048576" 2> /dev/null |
 		sed -n 's/^Block count: *//p')
-	check 'its filesystem grown to the partition' "$got" 261120 ''
+	check 'its filesystem grown to the partition' "$got" 65280 ''
 	# The file whole: Linux refuses a filesystem past its device's end,
 	# which SeaBIOS and EXTLINUX do not notice.
 	got=$(stat -c %s "$dir/ext.img")
@@ -301,6 +301,31 @@ if command -v mkfs.btrfs > /dev/null && mkfs.btrfs --help 2>&1 | grep -q -e --co
 		'. ./boot ./etc ./etc/long ./usr ./usr/bin ./usr/bin/capable ./usr/bin/tool ' ''
 	cmp -s "$dir/out/etc/long" "$dir/whole/etc/long"
 	check 'its file read back' $? 0 ''
+	# A partition smaller than its tree uncompressed, where mkfs.btrfs alone
+	# makes a filesystem larger than what it is given: as large as the
+	# partition; and one its tree cannot fit even so, refused with both
+	# sizes.
+	mkdir -p "$dir/dense"
+	awk 'BEGIN { for (i = 0; i < 5200000; i++) print "the same line again, and again, and again, as before" }' \
+		> "$dir/dense/long"
+	cat > "$dir/dense.conf" <<'EOF'
+(disk
+  (label dos)
+  (partitions
+    (partition (size "220M") (filesystem btrfs) (compress "zstd:3") (source "dir:./dense"))))
+EOF
+	write "$dir/dense.conf" "$dir/dense.img"
+	check 'a tree in a btrfs smaller than itself' "$got" 0 "$out"
+	dd if="$dir/dense.img" of="$dir/dense.btrfs" bs=1M skip=1 conv=sparse status=none
+	got=$(btrfs inspect-internal dump-super "$dir/dense.btrfs" 2>&1 |
+		sed -n 's/^\(dev_item.\)\{0,1\}total_bytes[^0-9]*//p' | tr '\n' ' ')
+	check 'the filesystem the size of its partition' "$got" '230686720 230686720 ' ''
+	btrfs check --readonly "$dir/dense.btrfs" > /dev/null 2>&1
+	check 'and clean' $? 0 ''
+	sed 's/220M/24M/' "$dir/dense.conf" > "$dir/bad.conf"
+	write "$dir/bad.conf" "$dir/bad.img"
+	case $out in *"as btrfs, compressed, and the partition has 24"*) r=said ;; *) r=unsaid ;; esac
+	check 'one that does not fit refused, with its sizes' "$got $r" '1 said' "$out"
 	if [ -n "${XDG_RUNTIME_DIR:-}" ] && [ "$XDG_RUNTIME_DIR" = "$dir/run" ]; then
 		sed 's/(size "64M")/(size "64M") (active true) (loader extlinux)\
 		               (features "^64bit" "^metadata_csum")/
@@ -317,6 +342,22 @@ if command -v mkfs.btrfs > /dev/null && mkfs.btrfs --help 2>&1 | grep -q -e --co
 		got=$(debugfs -R 'ls /extlinux' "$dir/bootpart.img?offset=1048576" 2> /dev/null)
 		case $got in *ldlinux.sys*) r=there ;; *) r=absent ;; esac
 		check 'and is in its /extlinux' "$r" there "$got"
+		# A kernel with blocks of zeros, which mke2fs leaves out and
+		# EXTLINUX cannot read past: each of its 24 blocks is there. Its
+		# tree is a /boot's contents, with no /boot in it.
+		python3 -I -c '
+import os, sys
+open(sys.argv[1], "wb").write(os.urandom(20000) + bytes(40960) + os.urandom(37000))' \
+			"$dir/whole/boot/vmlinuz"
+		sed 's,(source "tar:./whole.tar") (subtree "/boot"),(source "dir:./whole/boot"),
+		     s/(without [^)]*)//' "$dir/bootpart.conf" > "$dir/holes.conf"
+		out=$(timeout 300 "$hull" disk write "$dir/holes.conf" "$dir/holes.img" 2>&1)
+		check "a /boot's contents as a partition" $? 0 "$out"
+		got=$(debugfs -R 'blocks /vmlinuz' "$dir/holes.img?offset=1048576" 2> /dev/null | wc -w)
+		check 'its kernel with no hole' "$got" 24 ''
+		got=$(debugfs -R 'ls /extlinux' "$dir/holes.img?offset=1048576" 2> /dev/null)
+		case $got in *ldlinux.sys*) r=there ;; *) r=absent ;; esac
+		check 'EXTLINUX beside its configuration' "$r" there "$got"
 	fi
 else
 	printf 'disk: no mkfs.btrfs with --compress, or no subordinate ids: btrfs is not tried\n'

@@ -693,8 +693,11 @@ static int grow_ext(const char *e2fsck, const char *resize2fs, const char *at, u
 	return run(grow, what, why, cap);
 }
 
-/* EXTLINUX for partition `i`, in its directory `place`: its install wants
- * the filesystem mounted
+/* EXTLINUX for partition `i`, in its directory `place`. The files it may
+ * load, those beside that directory, are written over themselves first:
+ * mke2fs leaves a block of zeros out, and EXTLINUX reads a file with a hole
+ * as an I/O error -- Debian's kernel has such blocks (2026-12-10). Its
+ * install wants the filesystem mounted
  * (it finds ldlinux.sys's blocks by FIBMAP), which as the user only a
  * guest's root can do. So the partition is made as an image of its own,
  * at what its tree needs, given to a hull vm as a volume whose guest runs
@@ -732,7 +735,9 @@ static int install_extlinux(work *w, const char *target, unsigned i, const layou
 	written = fprintf(file, "(machine (source \"dir:/\") (backend vm) (mutable overlay) "
 	                  "(network none) (memory \"512M\") (volumes (volume (block \"%s\") "
 	                  "(guest \"/disk\"))) (command \"/bin/sh\" \"-c\" \"mkdir -p "
-	                  "/disk%s && %s --install /disk%s\"))\n", image, place, extlinux,
+	                  "/disk%s && find /disk%s/.. -type f -size +0 -exec /bin/sh -c 'for f do dd "
+	                  "if=\\\"$f\\\" of=\\\"$f\\\" bs=1M conv=notrunc status=none || exit 1; done' "
+	                  "sh {} + && %s --install /disk%s\"))\n", image, place, place, extlinux,
 	                  place) > 0;
 	if ((fclose(file) != 0) | !written) {
 		snprintf(why, cap, "%s could not be written", conf);
@@ -822,6 +827,12 @@ static int make_ext(work *w, const char *target, const hull_disk_partition *p, u
 		argv[n++] = "-O";
 		argv[n++] = p->features;
 	}
+	if (p->extlinux) {
+		/* Not the 1 KiB a small filesystem is given: as few of the
+		 * loader's reads as a large one's. */
+		argv[n++] = "-b";
+		argv[n++] = "4096";
+	}
 	if (p->volume[0] != '\0') {
 		argv[n++] = "-L";
 		argv[n++] = p->volume;
@@ -836,8 +847,20 @@ static int make_ext(work *w, const char *target, const hull_disk_partition *p, u
 	snprintf(what, sizeof what, "partition %u's filesystem could not be made", i + 1u);
 	if (run(argv, what, why, cap) != 0)
 		return -1;
-	return p->extlinux ? install_extlinux(w, target, i, l, p->boot_tree ? "/extlinux" :
-	                                      "/boot/extlinux", image, part_bytes, why, cap) : 0;
+	if (!p->extlinux)
+		return 0;
+	{
+		char hex[65];
+		char none[600];
+		int  boot = p->boot_tree;
+
+		/* A tree with no /boot is one's contents, as the /boot of another
+		 * that (subtree "/boot") takes: the loader goes in its /extlinux. */
+		if (!boot && p->ref[0] != '\0')
+			boot = hull_store_part(w->store, p->ref, "/boot", NULL, hex, none, sizeof none) != 0;
+		return install_extlinux(w, target, i, l, boot ? "/extlinux" : "/boot/extlinux", image,
+		                        part_bytes, why, cap);
+	}
 }
 
 /* An mtools configuration of the work's own: no ~/.mtoolsrc read, and no
@@ -1078,11 +1101,152 @@ static int run_owned(work *w, const char *const *argv, const hull_disk_partition
 	return -1;
 }
 
+/* --- btrfs's size --- */
+
+static uint64_t get64(const uint8_t *p)
+{
+	uint64_t v = 0u;
+
+	for (unsigned i = 0u; i < 8u; i++)
+		v |= (uint64_t)p[i] << (8u * i);
+	return v;
+}
+
+static uint32_t get32(const uint8_t *p)
+{
+	return (uint32_t)get64((const uint8_t[8]){ p[0], p[1], p[2], p[3] });
+}
+
+/* A btrfs block's checksum, crc32c of all after it, in its first bytes. */
+static void btrfs_sum(uint8_t *block, size_t length)
+{
+	uint32_t sum = 0xffffffffu;
+
+	for (size_t i = 32u; i < length; i++) {
+		sum ^= block[i];
+		for (unsigned k = 0u; k < 8u; k++)
+			sum = (sum >> 1) ^ ((sum & 1u) != 0u ? 0x82f63b78u : 0u);
+	}
+	put32(block, ~sum);
+}
+
+#define BTRFS_SUPER     65536u   /* the first superblock's place, and a superblock's fields, */
+#define BTRFS_ROOT      88u      /* by its on-disk format: the chunk tree's root */
+#define BTRFS_TOTAL     112u     /* total_bytes */
+#define BTRFS_NODE      148u     /* nodesize */
+#define BTRFS_ARRAY     160u     /* sys_chunk_array's length */
+#define BTRFS_SUM_TYPE  196u     /* 0, crc32c */
+#define BTRFS_LEVEL     199u     /* the chunk tree's root's level */
+#define BTRFS_DEVICE    201u     /* its device's item, the total at 8 in it */
+#define BTRFS_CHUNKS    811u     /* sys_chunk_array */
+#define BTRFS_HEADER    101u     /* a node's header, its count at 96, level at 100 */
+#define BTRFS_DEV_ITEM  216u     /* a device item's key type */
+
+/* Where the logical `at` is on the device, by the system chunks the
+ * superblock lists: up to two copies. How many. */
+static unsigned btrfs_places(const uint8_t *super, uint64_t at, uint64_t place[2])
+{
+	uint32_t length = get32(super + BTRFS_ARRAY);
+	unsigned found = 0u;
+
+	for (uint32_t i = 0u; length <= 2048u && i + 17u + 48u <= length;) {
+		const uint8_t *key = super + BTRFS_CHUNKS + i;
+		const uint8_t *chunk = key + 17;
+		uint64_t       start = get64(key + 9);
+		unsigned       stripes = (unsigned)chunk[44] | (unsigned)chunk[45] << 8;
+
+		if (i + 17u + 48u + 32u * stripes > length)
+			break;
+		if (at >= start && at - start < get64(chunk))
+			for (unsigned k = 0u; k < stripes && found < 2u; k++)
+				place[found++] = get64(chunk + 48u + 32u * k + 8u) + (at - start);
+		i += 17u + 48u + 32u * stripes;
+	}
+	return found;
+}
+
+/* The btrfs in the file `image` made `bytes` large, which only adds room
+ * past what it holds: the kernel does this mounted, as `btrfs filesystem
+ * resize`, and btrfs-progs not at all. Its size is in each superblock and
+ * in its one device's item in the chunk tree, and nowhere else; the space
+ * past what is allocated is nothing's. 0, or -1 with `why`; what it makes
+ * is held to `btrfs check` as any is. */
+static int grow_btrfs(const char *image, uint64_t bytes, char *why, size_t cap)
+{
+	static const uint64_t mirror[] = { BTRFS_SUPER, 64u * MIB, (uint64_t)256u << 30 };
+	static uint8_t        node[65536];
+	uint8_t               super[4096];
+	uint64_t              place[2];
+	uint64_t              at;
+	uint32_t              size;
+	unsigned              places = 0u;
+	int                   grown = 0;
+	int                   fd = open(image, O_RDWR | O_CLOEXEC);
+	const char           *wrong = NULL;
+
+	if (fd < 0 || ftruncate(fd, (off_t)bytes) != 0 ||
+	    pread(fd, super, sizeof super, BTRFS_SUPER) != (ssize_t)sizeof super) {
+		snprintf(why, cap, "%s: %s", image, strerror(errno));
+		if (fd >= 0)
+			close(fd);
+		return -1;
+	}
+	size = get32(super + BTRFS_NODE);
+	at = get64(super + BTRFS_ROOT);
+	if (memcmp(super + 64, "_BHRfS_M", 8u) != 0 || super[BTRFS_SUM_TYPE] != 0u ||
+	    super[BTRFS_SUM_TYPE + 1u] != 0u || size < 4096u || size > sizeof node)
+		wrong = "not a btrfs of crc32c sums";
+	/* Down the chunk tree's first branch: a device's item is its first. */
+	for (unsigned level = super[BTRFS_LEVEL]; wrong == NULL && !grown; level--) {
+		if ((places = btrfs_places(super, at, place)) == 0u ||
+		    pread(fd, node, size, (off_t)place[0]) != (ssize_t)size || get64(node + 48) != at ||
+		    node[100] != level || get32(node + 96) == 0u) {
+			wrong = "its chunk tree is not where it says";
+		} else if (level > 0u) {
+			at = get64(node + BTRFS_HEADER + 17u);
+		} else {
+			uint32_t data = BTRFS_HEADER + get32(node + BTRFS_HEADER + 17u);
+
+			if (node[BTRFS_HEADER + 8u] != BTRFS_DEV_ITEM || data + 16u > size) {
+				wrong = "its chunk tree does not begin with its device";
+			} else {
+				put64(node + data + 8u, bytes);
+				btrfs_sum(node, size);
+				for (unsigned k = 0u; k < places; k++)
+					if (write_at(fd, node, size, place[k]) != 0)
+						wrong = strerror(errno);
+				grown = 1;
+			}
+		}
+		if (level == 0u)
+			break;
+	}
+	put64(super + BTRFS_TOTAL, bytes);
+	put64(super + BTRFS_DEVICE + 8u, bytes);
+	for (unsigned k = 0u; wrong == NULL && k < 3u && mirror[k] + sizeof super <= bytes; k++) {
+		put64(super + 48, mirror[k]);
+		btrfs_sum(super, sizeof super);
+		if (write_at(fd, super, sizeof super, mirror[k]) != 0)
+			wrong = strerror(errno);
+	}
+	if (close(fd) != 0 && wrong == NULL)
+		wrong = strerror(errno);
+	if (wrong != NULL)
+		snprintf(why, cap, "%s: %s", image, wrong);
+	return wrong == NULL ? 0 : -1;
+}
+
 /* btrfs, made as the user by mkfs.btrfs from the tree, compressed there if
  * asked. It takes no offset, so it is made in a sparse image at the
  * partition's whole size and what that holds is copied to its place: btrfs
  * reads nothing it did not write, so what a drive had between is nothing
- * to it. */
+ * to it.
+ *
+ * mkfs.btrfs reckons what a tree needs uncompressed, compressing or not,
+ * and in a file that is smaller makes the filesystem larger than the file
+ * and says nothing (6.14). Then it is made again with `--shrink`, as large
+ * as what it holds, and grown to the partition, or refused if that is
+ * smaller still. */
 static int make_btrfs(work *w, const char *target, const hull_disk_partition *p, unsigned i,
                       const layout *l, char *why, size_t cap)
 {
@@ -1140,10 +1304,40 @@ static int make_btrfs(work *w, const char *target, const hull_disk_partition *p,
 	} else {
 		if (materialize(w, p, i, 1, source, sizeof source, why, cap) != 0)
 			return -1;
-		if (run_owned(w, argv, p, i, source, stage, said, sizeof said) != 0) {
-			said[strcspn(said, "\n")] = '\0';
-			snprintf(why, cap, "%s: %s", what, said);
-			return -1;
+		for (int again = 0;; again = 1) {
+			char        list[4300];
+			struct stat st;
+
+			if (run_owned(w, argv, p, i, source, stage, said, sizeof said) != 0) {
+				said[strcspn(said, "\n")] = '\0';
+				snprintf(why, cap, "%s: %s", what, said);
+				return -1;
+			}
+			if (stat(image, &st) != 0) {
+				snprintf(why, cap, "%s: %s", image, strerror(errno));
+				return -1;
+			}
+			if (again && (uint64_t)st.st_size > l->length[i]) {
+				snprintf(why, cap, "partition %u's tree needs %" PRIu64 " MiB as btrfs%s and the "
+				         "partition has %" PRIu64, i + 1u,
+				         ((uint64_t)st.st_size + MIB - 1u) / MIB,
+				         p->compress[0] != '\0' ? ", compressed," : "", l->length[i] / MIB);
+				return -1;
+			}
+			if (again && grow_btrfs(image, l->length[i], why, cap) != 0)
+				return -1;
+			if (again || (uint64_t)st.st_size <= l->length[i])
+				break;
+			/* Once more, where nothing of the first is left. */
+			snprintf(list, sizeof list, "%s/o%u", w->dir, i + 1u);
+			hull_stack_unstage(stage);
+			if (unlink(list) != 0 || truncate(image, 0) != 0 || truncate(image, st.st_size) != 0) {
+				snprintf(why, cap, "%s: %s", image, strerror(errno));
+				return -1;
+			}
+			argv[n - 1u] = "--shrink";
+			argv[n++] = image;
+			argv[n] = NULL;
 		}
 	}
 	if (copy_in(image, target, l->first[i], l->length[i], 1) != 0) {
