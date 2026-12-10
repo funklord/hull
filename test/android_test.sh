@@ -498,6 +498,61 @@ printf '%s\n' "(machine (backend mobile) (source \"$source\") (memory \"3G\")" \
 out=$(timeout 900 "$hull" run -f screen.conf 2>&1)
 says "a phone's screen is the one its spec gives" "$out" 'Physical size: 1080x1920'
 says "at its density" "$out" 'Physical density: 420'
+# A folding phone with a Galaxy Z Fold's two screens, its sound kept in a
+# file: each posture Android's and the display its screen's; a second of
+# a tone played on its sound card in the file; and beside it a phone
+# whose outer screen is larger than its inner one, refused.
+printf '%s\n' "(machine (backend mobile) (source \"$source\") (memory \"3G\") (hostname \"fold\")" \
+	'  (tuning (mobile (width 1768) (height 2268) (density 420) (fold (width 832) (height 2268))' \
+	'    (speaker "./heard.wav"))))' > "$root/fold.conf"
+timeout 900 "$hull" run -f fold.conf > "$root/fold.out" 2>&1 &
+folding=$!
+tries=0
+until timeout 20 "$hull" exec fold -- getprop sys.boot_completed 2>/dev/null | grep -q 1 ||
+      [ "$tries" -ge 240 ]; do
+	tries=$((tries + 1))
+	sleep 2
+done
+posture() { # WANTED WORDS...: the console's words, then Android's posture and display
+	want=$1
+	shift
+	timeout 60 "$hull" exec fold -- emu "$@" > /dev/null 2>&1
+	tries=0
+	while :; do
+		is=$(timeout 60 "$hull" exec fold -- sh -c \
+			'echo "$(cmd device_state print-state | head -1) $(dumpsys window displays | grep -oE "cur=[0-9x]+" | head -1)"' 2>&1)
+		[ "$is" = "$want" ] || [ "$tries" -ge 15 ] && break
+		tries=$((tries + 1))
+		sleep 2
+	done
+	printf '%s\n' "$is"
+}
+says "folded, the outer screen" "$(posture '1 cur=832x2268' fold)" '1 cur=832x2268'
+says "unfolded, the inner one" "$(posture '3 cur=1768x2268' unfold)" '3 cur=1768x2268'
+says "half open, the inner one" "$(posture '2 cur=1768x2268' posture 2)" '2 cur=1768x2268'
+says "closed by its posture's number, the outer one" "$(posture '1 cur=832x2268' posture 1)" '1 cur=832x2268'
+python3 -I -c '
+import math, struct, sys, wave
+w = wave.open(sys.argv[1], "wb")
+w.setnchannels(2); w.setsampwidth(2); w.setframerate(44100)
+w.writeframes(b"".join(struct.pack("<hh", *2 * [int(12000 * math.sin(2 * math.pi * 440 * i / 44100))])
+                       for i in range(44100 * 3)))
+w.close()' "$root/tone.wav"
+timeout 60 "$hull" exec fold -- sh -c 'cat > /data/local/tmp/tone.wav' < "$root/tone.wav"
+timeout 60 "$hull" exec fold -- su 0 tinyplay /data/local/tmp/tone.wav > "$root/play.out" 2>&1
+timeout 60 "$hull" stop fold > /dev/null 2>&1
+wait "$folding"
+cases=$((cases + 1))
+out=$(python3 -I -c '
+import struct, sys
+data = open(sys.argv[1], "rb").read()[44:]
+v = struct.unpack("<%dh" % (len(data) // 2), data[:len(data) // 2 * 2])
+print(sum(1 for x in v if abs(x) > 5000))' "$root/heard.wav" 2>&1)
+[ "$out" -gt 1000 ] 2> /dev/null || fail "what the phone played is in its file" "$out
+$(cat "$root/play.out")"
+sed 's/(fold (width 832)/(fold (width 1900)/' "$root/fold.conf" > "$root/badfold.conf"
+says "an outer screen larger than the inner is refused" "$(timeout 60 "$hull" run -f badfold.conf 2>&1)" \
+	'no wider nor taller'
 printf '(machine (backend mobile) (source "%s") (tuning (mobile (width 1080))) (command "true"))\n' \
 	"$source" > "$root/halfscreen.conf"
 says "a width without a height is refused" "$(timeout 60 "$hull" run -f halfscreen.conf 2>&1)" \

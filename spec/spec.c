@@ -643,6 +643,14 @@ static const key box86_keys[] = {
 };
 static const schema box86 = TABLE(box86_keys);
 
+/* A folding phone's outer screen, which it has once folded; the screen's
+ * own width and height are the inner one's. */
+static const key fold_keys[] = {
+	{ .name = "width",  .type = COUNT, .required = 1 },
+	{ .name = "height", .type = COUNT, .required = 1 },
+};
+static const schema fold = TABLE(fold_keys);
+
 static const key mobile_keys[] = {
 	{ .name = "gpu",     .type = CHOICE, .choices = phone_gpu_values },
 	{ .name = "accel",   .type = CHOICE, .choices = accel_values },
@@ -652,6 +660,9 @@ static const key mobile_keys[] = {
 	{ .name = "width",   .type = COUNT },
 	{ .name = "height",  .type = COUNT },
 	{ .name = "density", .type = COUNT },
+	{ .name = "fold",    .type = RECORD, .record = &fold },
+	/* A WAV file made of what it plays. */
+	{ .name = "speaker", .type = STRING, .value = nonempty },
 };
 static const schema mobile = TABLE(mobile_keys);
 

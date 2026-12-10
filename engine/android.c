@@ -81,6 +81,9 @@ struct hull_machine {
 	unsigned long   width;           /* (tuning (mobile (width ...) ...)): its screen, or 0 */
 	unsigned long   height;
 	unsigned long   density;
+	unsigned long   fold_width;      /* (fold ...): its outer screen, or 0 */
+	unsigned long   fold_height;
+	char           *speaker;         /* a WAV file made of what it plays, or NULL */
 	const char     *gpu;             /* the emulator's -gpu: auto, host, swiftshader_indirect */
 	char           *state;           /* (mutable direct): the device, kept here; NULL a run's own */
 	char           *display;         /* (display window): the run's X display */
@@ -180,6 +183,7 @@ static void release(hull_machine *m)
 	}
 	free(m->workdir);
 	free(m->state);
+	free(m->speaker);
 	free(m->display);
 	free(m->xauthority);
 	free(m->gl_display);
@@ -544,6 +548,23 @@ static const char *read_plan(hull_machine *m, const hull_sexpr_doc *doc,
 			if (state != NULL)
 				m->state = hull_access_path(doc, state);
 			free(state);
+			{
+				char           *played = hull_access_value(doc, &section, "speaker");
+				hull_sexpr_form fold;
+
+				if (played != NULL)
+					m->speaker = hull_access_path(doc, played);
+				free(played);
+				if (hull_access_find(doc, &section, "fold", &fold)) {
+					char *w = hull_access_value(doc, &fold, "width");
+					char *h = hull_access_value(doc, &fold, "height");
+
+					m->fold_width = w != NULL ? strtoul(w, NULL, 10) : 0u;
+					m->fold_height = h != NULL ? strtoul(h, NULL, 10) : 0u;
+					free(w);
+					free(h);
+				}
+			}
 			if (gpu != NULL && strcmp(gpu, "host") == 0)
 				m->gpu = "host";
 			else if (gpu != NULL && strcmp(gpu, "software") == 0)
@@ -580,6 +601,18 @@ static const char *read_plan(hull_machine *m, const hull_sexpr_doc *doc,
 	if (m->width > 7680u || m->height > 7680u || (m->width != 0u && (m->width < 240u || m->height < 240u)) ||
 	    m->density > 1000u || (m->density != 0u && m->density < 100u))
 		return "a phone's screen is 240 to 7680 pixels a side, at 100 to 1000 dots per inch";
+	if (m->fold_width != 0u) {
+		/* The emulator has one display and shows a part of it folded. */
+		if (m->width == 0u)
+			return "a folding phone gives both its screens: (width W) and (height H) the inner "
+			       "one's, and (fold (width W) (height H)) the outer one's";
+		if (m->fold_width < 240u || m->fold_height < 240u || m->fold_width > m->width ||
+		    m->fold_height > m->height)
+			return "a folded phone's screen is 240 pixels a side at least, and no wider nor taller "
+			       "than its inner one, which the emulator shows a part of: a Galaxy Z Fold's, a "
+			       "little taller outside, is (width 1768) (height 2268) (fold (width 832) (height "
+			       "2268))";
+	}
 	if (!m->direct && m->state != NULL)
 		return "(tuning (mobile (state ...))) keeps a phone's data, which (mutable direct) asks "
 		       "for; under overlay its data goes with the run";
@@ -1040,6 +1073,23 @@ static const char *make_dir(hull_machine *m)
 	         m->width != 0u ? m->width : 1080u, m->height != 0u ? m->height : 2400u,
 	         m->density != 0u ? m->density : 420u,
 	         m->memory_mib != 0u ? m->memory_mib : 4096u, m->cpus != 0u ? m->cpus : 4u, m->gpu);
+	if (m->fold_width != 0u) {
+		size_t at = strlen(text);
+
+		/* One vertical hinge down the middle, flat as it boots; folded,
+		 * its first posture, the display is the outer screen's part. The
+		 * console's `fold` and `unfold` move it. */
+		snprintf(text + at, sizeof text - at,
+		         "hw.sensor.hinge=yes\nhw.sensor.hinge.count=1\nhw.sensor.hinge.type=1\n"
+		         "hw.sensor.hinge.sub_type=1\nhw.sensor.hinge.ranges=0-180\n"
+		         "hw.sensor.hinge.defaults=180\nhw.sensor.hinge.areas=%lu-0-1-%lu\n"
+		         "hw.sensor.posture_list=1,2,3\n"
+		         "hw.sensor.hinge_angles_posture_definitions=0-30, 30-150, 150-180\n"
+		         "hw.sensor.hinge.fold_to_displayRegion.0.1_at_posture=1\n"
+		         "hw.displayRegion.0.1.xOffset=0\nhw.displayRegion.0.1.yOffset=0\n"
+		         "hw.displayRegion.0.1.width=%lu\nhw.displayRegion.0.1.height=%lu\n",
+		         m->width / 2u, m->height, m->fold_width, m->fold_height);
+	}
 	snprintf(path, sizeof path, "%s/config.ini", avd);
 	if (write_file(path, text) != 0)
 		return "the machine's device cannot be written";
@@ -2005,7 +2055,7 @@ static void *run_machine(void *arg)
 		host->log(m->core, 3, line);
 		relay_log_tail(m, "cuttlefish.log");
 	} else if (!m->stopping) {
-		host->log(m->core, 3, "the Android emulator did not boot within five minutes, or ended "
+		host->log(m->core, 3, "the Android emulator did not boot within fifteen minutes, or ended "
 		          "before it did; its log ends:");
 		relay_log_tail(m, "emulator.log");
 	}
@@ -2870,7 +2920,8 @@ static hull_status android_start(hull_core *core, hull_machine *m, hull_error *e
 		return fail(error, HULL_ERR_RUNTIME, "the emulator could not be started");
 	if (m->pid == 0) {
 		char        env_store[8][4400];
-		char       *envp[10];
+		char        played[4400];
+		char       *envp[16];
 		char        bin[4200];
 		char        ports[32];
 		int         null = open("/dev/null", O_RDONLY);
@@ -2892,7 +2943,13 @@ static hull_status android_start(hull_core *core, hull_machine *m, hull_error *e
 		argv[n++] = ports;
 		argv[n++] = "-no-snapshot";
 		argv[n++] = "-no-boot-anim";
-		argv[n++] = "-no-audio";
+		/* Its sound: a file of what it plays, or a device that plays to
+		 * nobody; either way one with a microphone, which hears silence.
+		 * Not -no-audio, which leaves none, as no phone is. */
+		if (m->speaker == NULL) {
+			argv[n++] = "-audio";
+			argv[n++] = "none";
+		}
 		/* Its screen in shared memory, /dev/shm/videmulatorPORT -- a
 		 * header of 24 bytes, the width and height first, then RGBA --
 		 * which hull-gui reads through hull/phone/ADDRESS. */
@@ -2903,6 +2960,21 @@ static hull_status android_start(hull_core *core, hull_machine *m, hull_error *e
 			argv[n++] = "-no-window";
 		argv[n] = NULL;
 		child_env(m, envp, env_store);
+		if (m->speaker != NULL) {
+			unsigned e = 0u;
+
+			while (envp[e] != NULL)
+				e++;
+			snprintf(played, sizeof played, "QEMU_WAV_PATH=%s", m->speaker);
+			envp[e++] = played;
+			/* Its input, which the driver opens too: none. Left out it is
+			 * qemu_in.wav, wherever the core was started. */
+			envp[e++] = "QEMU_WAV_IN_PATH=/dev/null";
+			/* The driver by its variable: -audio knows the host's alone,
+			 * and took "wav" for PulseAudio's. */
+			envp[e++] = "QEMU_AUDIO_DRV=wav";
+			envp[e] = NULL;
+		}
 		execve(bin, (char *const *)argv, envp);
 		dprintf(2, "the Android emulator, %s: %s\n", bin, strerror(errno));
 		_exit(127);
@@ -3142,8 +3214,9 @@ static hull_status android_exec(hull_core *core, hull_machine *m, hull_buf spec,
 	char           *envp[10];
 	char            bin[4200];
 	char            serial[SERIAL_MAX];
-	const char     *argv[MAX_ARGS + 8u];
+	const char     *argv[MAX_ARGS + 12u];
 	unsigned        n = 0u;
+	char            size[48];        /* `wm size`'s, as the phone folds */
 	int             in[2];
 	int             outp[2];
 	int             errp[2];
@@ -3189,7 +3262,33 @@ static hull_status android_exec(hull_core *core, hull_machine *m, hull_buf spec,
 		            "only its phones have");
 	}
 	if (strcmp(words[0], "emu") == 0) {
-		argv[n++] = "emu";
+		int shut = count > 1u && (strcmp(words[1], "fold") == 0 ||
+		                          (count > 2u && strcmp(words[1], "posture") == 0 &&
+		                           strcmp(words[2], "1") == 0));
+		int moves = count > 1u && (strcmp(words[1], "fold") == 0 || strcmp(words[1], "unfold") == 0 ||
+		                           strcmp(words[1], "posture") == 0);
+
+		/* The hinge moved, Android is told its posture; the display is
+		 * then the outer screen's size or the inner one's, which the
+		 * emulator leaves to its window, and this has none. */
+		if (moves && m->fold_width != 0u) {
+			if (shut)
+				snprintf(size, sizeof size, "%lux%lu", m->fold_width, m->fold_height);
+			else
+				snprintf(size, sizeof size, "reset");
+			snprintf(bin, sizeof bin, "/bin/sh");
+			n = 0u;
+			argv[n++] = "sh";
+			argv[n++] = "-c";
+			argv[n++] = "adb=$1 phone=$2 size=$3; shift 3; \"$adb\" -s \"$phone\" emu \"$@\" && "
+			            "exec \"$adb\" -s \"$phone\" shell wm size \"$size\"";
+			argv[n++] = "sh";
+			argv[n++] = m->adb_bin;
+			argv[n++] = serial;
+			argv[n++] = size;
+		} else {
+			argv[n++] = "emu";
+		}
 		for (unsigned i = 1u; i < count; i++)
 			argv[n++] = words[i];
 	} else {
@@ -3422,6 +3521,12 @@ static const hull_cap_entry entries[] = {
 	{ "mobile.width",       HULL_SUP_NATIVE, "the screen's, hw.lcd.width; 1080 where not given", NULL },
 	{ "mobile.height",      HULL_SUP_NATIVE, "the screen's, hw.lcd.height; 2400 where not given", NULL },
 	{ "mobile.density",     HULL_SUP_NATIVE, "the screen's dots per inch, hw.lcd.density; 420", NULL },
+	{ "mobile.fold",        HULL_SUP_EMULATED,
+	  "a hinge and its postures, the outer screen a part of the one display: `hull exec ID -- "
+	  "emu fold` and `emu unfold`", NULL },
+	{ "mobile.speaker.path", HULL_SUP_NATIVE,
+	  "a WAV file of what the phone played, 44.1 kHz stereo, silence while it plays nothing left "
+	  "out", NULL },
 	{ "volumes",            HULL_SUP_EMULATED,
 	  "copies, not shares: pushed into the phone once it has booted, a rw volume's guest "
 	  "pulled back over its host when the command ends; nothing deleted in either", NULL },
@@ -3525,6 +3630,10 @@ static const hull_cap_entry cuttlefish_entries[] = {
 	{ "mobile.width",       HULL_SUP_NATIVE, "launch_cvd's --x_res; its 720 where not given", NULL },
 	{ "mobile.height",      HULL_SUP_NATIVE, "launch_cvd's --y_res; its 1280 where not given", NULL },
 	{ "mobile.density",     HULL_SUP_NATIVE, "launch_cvd's --dpi; its 320 where not given", NULL },
+	{ "mobile.fold",        HULL_SUP_REJECTED, "not yet: the android-emulator engine's phones fold",
+	  NULL },
+	{ "mobile.speaker.path", HULL_SUP_REJECTED,
+	  "not yet: the android-emulator engine's phones play to a file", NULL },
 	{ "volumes",            HULL_SUP_EMULATED,
 	  "copies, not shares: pushed into the phone once it has booted, a rw volume's guest "
 	  "pulled back over its host when the command ends; nothing deleted in either", NULL },
@@ -3619,6 +3728,8 @@ static const hull_cap_entry device_entries[] = {
 	{ "mobile.width",       HULL_SUP_REJECTED, "the phone's screen is what it is", NULL },
 	{ "mobile.height",      HULL_SUP_REJECTED, "the phone's screen is what it is", NULL },
 	{ "mobile.density",     HULL_SUP_REJECTED, "the phone's screen is what it is", NULL },
+	{ "mobile.fold",        HULL_SUP_REJECTED, "a phone folds in the hand", NULL },
+	{ "mobile.speaker.path", HULL_SUP_REJECTED, "the phone plays to the room it is in", NULL },
 	{ "memory",             HULL_SUP_REJECTED, "the phone has the memory it has", NULL },
 	{ "cpus",               HULL_SUP_REJECTED, "the phone has the cores it has", NULL },
 	{ "volumes",            HULL_SUP_EMULATED,
