@@ -204,6 +204,10 @@ says "hull commit of a phone says why it cannot" \
 timeout 60 "$hull" screenshot "$id" "$root/shot.png" > /dev/null 2>&1
 status "hull screenshot takes a phone's screen" "$?" 0 ""
 says "a PNG of the phone's screen" "$(file "$root/shot.png" 2>&1)" 'PNG image data, 1080 x 2400'
+timeout 60 "$hull" screenshot "$id" - > "$root/shot-out.png" 2> "$root/shot-out.err"
+says "and to stdout, for -" "$(file "$root/shot-out.png" 2>&1)" 'PNG image data, 1080 x 2400'
+cases=$((cases + 1))
+[ -s "$root/shot-out.err" ] && fail "a screenshot to stdout says nothing beside it" "$(cat "$root/shot-out.err")"
 # With a terminal, `hull exec -t` and `hull ssh`'s shell: the phone's
 # own, adb's -t, of the size of the terminal hull was run in (Goal 7).
 if command -v script > /dev/null; then

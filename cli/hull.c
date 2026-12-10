@@ -6778,17 +6778,28 @@ static int type_in(const char *id, const char *text)
 	return exec_in(id, words, 2, 0, 0u);
 }
 
-/* A phone's screen into `file` by `hull exec ID -- screencap -p`, its
- * stdout the file and its stdin nothing for the time; a file that is not
- * a PNG at the end is removed and said. */
+/* A phone's own screencap, of the screen it is showing. One that folds has
+ * two, and screencap without -d warns that it takes whichever came first:
+ * Android's display 0 is the one in use, and its uniqueId the number -d
+ * wants. A phone that says neither is asked without -d. */
+#define PHONE_SCREENCAP \
+	"d=$(dumpsys display | sed -n 's/.*mBaseDisplayInfo=.*displayId 0[^0-9]" \
+	".*uniqueId \"local:\\([0-9]*\\)\".*/\\1/p' | head -n 1); " \
+	"exec screencap ${d:+-d $d} -p"
+
+/* A phone's screen into `file` by `hull exec`, its stdout the file and its
+ * stdin nothing for the time; a file that is not a PNG at the end is
+ * removed and said. `-` is this process's stdout, as it comes. */
 static int phone_screenshot(const char *id, const char *file)
 {
 	static const unsigned char png[8] = { 0x89, 'P', 'N', 'G', '\r', '\n', 0x1a, '\n' };
-	char          *words[2] = { "screencap", "-p" };
+	char          *words[3] = { "sh", "-c", PHONE_SCREENCAP };
 	unsigned char  head[8];
 	int            out, in, saved_out, saved_in, status;
 	FILE          *made;
 
+	if (strcmp(file, "-") == 0)
+		return exec_in(id, words, 3, 0, 0u);
 	if ((out = open(file, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0644)) < 0) {
 		fprintf(stderr, "hull: screenshot: %s: %s\n", file, strerror(errno));
 		return 125;
@@ -6805,7 +6816,7 @@ static int phone_screenshot(const char *id, const char *file)
 		fprintf(stderr, "hull: screenshot: %s\n", strerror(errno));
 		status = 125;
 	} else {
-		status = exec_in(id, words, 2, 0, 0u);
+		status = exec_in(id, words, 3, 0, 0u);
 		fflush(stdout);
 	}
 	if (saved_out >= 0) {
@@ -6836,7 +6847,7 @@ static int phone_screenshot(const char *id, const char *file)
 }
 
 /* `hull screenshot ID FILE`: the machine's screen, a PNG qemu writes, or
- * a phone's own screencap. */
+ * a phone's own screencap, which `-` sends to stdout. */
 static int screenshot_of(const char *id, const char *file)
 {
 	char  directory[PATH_MAX];
@@ -6854,6 +6865,10 @@ static int screenshot_of(const char *id, const char *file)
 		return phone_screenshot(id, file);
 	if ((status = pc_machine("screenshot", id)) != 0)
 		return status;
+	if (strcmp(file, "-") == 0) {
+		fprintf(stderr, "hull: screenshot: a pc machine's goes to a file, qemu writing it\n");
+		return 125;
+	}
 	snprintf(copy, sizeof copy, "%s", file);
 	slash = strrchr(copy, '/');
 	if (slash == NULL ? realpath(".", directory) == NULL :

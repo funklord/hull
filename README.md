@@ -638,7 +638,8 @@ exit status the run's end.
 - An app goes in through hull alone, no adb needed: `hull exec ID --
   pm install -r -g -S $(stat -c %s app.apk) < app.apk`, which is what
   hull-gui's Machine > Install App does. `hull screenshot ID FILE`
-  saves its screen as a PNG.
+  saves its screen as a PNG, the one in use on a phone that folds; `-` as
+  FILE writes it to stdout.
 
 **Cons**
 - Volumes are copies, not shares: pushed in once the phone has

@@ -52,7 +52,7 @@ class phone_view : public QWidget {
 public:
 	/* `link` the engine's hull/phone/ADDRESS; `hull` and `id` to send
 	 * touches with. Empty for a real phone, which has no frame here: its
-	 * own `screencap` by `hull exec`, one after another while the view is
+	 * own, by `hull screenshot ID -`, one after another while the view is
 	 * there, a picture or two a second, and nothing asked of it after. */
 	phone_view(const QString &hull, const QString &id, const QString &link,
 	           QWidget *parent = nullptr);

@@ -117,8 +117,7 @@ void phone_view::ask_picture()
 		asking = nullptr;
 		timer->start(1000);
 	});
-	asking->start(hull, { QStringLiteral("exec"), id, QStringLiteral("--"),
-	                      QStringLiteral("screencap"), QStringLiteral("-p") });
+	asking->start(hull, { QStringLiteral("screenshot"), id, QStringLiteral("-") });
 }
 
 /* The display's part of a frame of `whole`, which is all of it but on a
