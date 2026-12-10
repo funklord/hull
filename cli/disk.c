@@ -609,12 +609,78 @@ static int tree_tar(work *w, const hull_disk_partition *p, unsigned i, uint64_t 
 
 /* --- the filesystems -------------------------------------------------------- */
 
+/* `bytes` of the file `image` at `at` of `target`, and onto the disk: every
+ * byte, zeros too, or with `sparse`, for a target just made and so zeros
+ * already, only what the image holds. 0, or -1 with errno. */
+static int copy_in(const char *image, const char *target, uint64_t at, uint64_t bytes, int sparse)
+{
+	static uint8_t buffer[1u << 20];
+	int            from = open(image, O_RDONLY | O_CLOEXEC);
+	int            to = open(target, O_WRONLY | O_CLOEXEC);
+	uint64_t       done = 0u;
+	int            failed = from < 0 || to < 0;
+	int            saved;
+
+	while (!failed && done < bytes) {
+		size_t  want = bytes - done < sizeof buffer ? (size_t)(bytes - done) : sizeof buffer;
+		ssize_t got;
+
+		if (sparse) {
+			off_t data = lseek(from, (off_t)done, SEEK_DATA);
+
+			if (data < 0 && errno == ENXIO)
+				break;   /* a hole to its end */
+			if (data < 0) {
+				failed = 1;
+				break;
+			}
+			if ((uint64_t)data != done) {
+				done = (uint64_t)data;
+				continue;
+			}
+		}
+		got = pread(from, buffer, want, (off_t)done);
+		if (got == 0)
+			errno = EIO;
+		if (got <= 0 || write_at(to, buffer, (size_t)got, at + done) != 0)
+			failed = 1;
+		else
+			done += (uint64_t)got;
+	}
+	if (!failed && fsync(to) != 0)
+		failed = 1;
+	saved = errno;
+	if (from >= 0)
+		close(from);
+	if (to >= 0)
+		close(to);
+	errno = saved;
+	return failed ? -1 : 0;
+}
+
+/* The ext filesystem `at`, a file or a drive's `PATH?offset=N`, grown to
+ * `bytes`. */
+static int grow_ext(const char *e2fsck, const char *resize2fs, const char *at, uint64_t bytes,
+                    unsigned i, char *why, size_t cap)
+{
+	char        size[32];
+	char        what[80];
+	const char *check[] = { e2fsck, "-f", "-y", at, NULL };
+	const char *grow[] = { resize2fs, at, size, NULL };
+	char        said[600];
+
+	snprintf(size, sizeof size, "%" PRIu64 "k", bytes / 1024u);
+	hull_hostnet_run(check, said, sizeof said);  /* resize2fs asks for a check first */
+	snprintf(what, sizeof what, "partition %u could not be grown to its size", i + 1u);
+	return run(grow, what, why, cap);
+}
+
 /* EXTLINUX for partition `i`: its install wants the filesystem mounted
  * (it finds ldlinux.sys's blocks by FIBMAP), which as the user only a
  * guest's root can do. So the partition is made as an image of its own,
  * at what its tree needs, given to a hull vm as a volume whose guest runs
- * `extlinux --install`, copied whole to its place -- zeros too, so
- * nothing the drive held before is read as its inode tables -- and grown
+ * `extlinux --install`, and is copied to its place -- on a drive zeros
+ * too, so nothing it held before is read as its inode tables -- and grown
  * to the partition by resize2fs, which moves no file and so keeps the
  * sectors EXTLINUX recorded. */
 static int install_extlinux(work *w, const char *target, unsigned i, const layout *l,
@@ -625,6 +691,7 @@ static int install_extlinux(work *w, const char *target, unsigned i, const layou
 	char        what[80];
 	char        e2fsck[300], resize2fs[300], extlinux[300];
 	FILE       *file;
+	struct stat st;
 	ssize_t     n = readlink("/proc/self/exe", self, sizeof self - 1u);
 	int         written;
 
@@ -660,46 +727,29 @@ static int install_extlinux(work *w, const char *target, unsigned i, const layou
 		if (run(run_vm, what, why, cap) != 0)
 			return -1;
 	}
-	/* Whole, every byte, at its place. */
-	{
-		static uint8_t buffer[1u << 20];
-		int            from = open(image, O_RDONLY | O_CLOEXEC);
-		int            to = open(target, O_WRONLY | O_CLOEXEC);
-		uint64_t       done = 0u;
-		int            failed = from < 0 || to < 0;
-
-		while (!failed && done < bytes) {
-			ssize_t got = pread(from, buffer, sizeof buffer, (off_t)done);
-
-			if (got <= 0 || write_at(to, buffer, (size_t)got, l->first[i] + done) != 0)
-				failed = 1;
-			else
-				done += (uint64_t)got;
-		}
-		if (to >= 0 && fsync(to) != 0)
-			failed = 1;
-		if (from >= 0)
-			close(from);
-		if (to >= 0)
-			close(to);
-		if (failed) {
-			snprintf(why, cap, "partition %u could not be written: %s", i + 1u, strerror(errno));
+	/* An image file's filesystem is grown before it is copied: resize2fs
+	 * cuts a regular file to the filesystem's own size with no regard to
+	 * an offset, which left a disk short by what stood before the
+	 * partition, or without the partitions before it. A drive is not cut,
+	 * so there it is grown in place, after. */
+	if (stat(target, &st) != 0) {
+		snprintf(why, cap, "%s: %s", target, strerror(errno));
+		return -1;
+	}
+	if (S_ISREG(st.st_mode) && l->length[i] > bytes) {
+		if (grow_ext(e2fsck, resize2fs, image, l->length[i], i, why, cap) != 0)
 			return -1;
-		}
+		bytes = l->length[i];
+	}
+	if (copy_in(image, target, l->first[i], bytes, S_ISREG(st.st_mode)) != 0) {
+		snprintf(why, cap, "partition %u could not be written: %s", i + 1u, strerror(errno));
+		return -1;
 	}
 	if (l->length[i] > bytes) {
-		char        at[4400];
-		char        size[32];
-		const char *check[] = { e2fsck, "-f", "-y", at, NULL };
-		const char *grow[] = { resize2fs, at, size, NULL };
-		char        said[600];
+		char at[4400];
 
 		snprintf(at, sizeof at, "%s?offset=%" PRIu64, target, l->first[i]);
-		snprintf(size, sizeof size, "%" PRIu64 "k", l->length[i] / 1024u);
-		hull_hostnet_run(check, said, sizeof said);  /* resize2fs asks for a check first */
-		snprintf(what, sizeof what, "partition %u could not be grown to its size", i + 1u);
-		if (run(grow, what, why, cap) != 0)
-			return -1;
+		return grow_ext(e2fsck, resize2fs, at, l->length[i], i, why, cap);
 	}
 	return 0;
 }

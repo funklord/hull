@@ -466,7 +466,7 @@ One identity (the manifest / tree hash), three representations, converted lossle
 | `source` | `dir:`, `tar:`, `pack:`, a stored ref |
 | `loader` | `syslinux` (FAT, via mtools); `extlinux` (ext, installed by a hull vm, needs KVM) |
 
-- **Built in place:** each filesystem made at its offset straight onto the drive, no image copied (a copied image would leave old bytes under ext4's inode tables). Deterministic.
+- **Built in place:** each filesystem made at its offset straight onto the drive, no image copied (a copied image would leave old bytes under ext4's inode tables). Deterministic. EXTLINUX's partition is the exception, installed in an image and copied; onto an image file it is grown before the copy, since `resize2fs` on `FILE?offset=N` cuts a regular file to the filesystem's size, offset disregarded (fixed 2026-12-10: the disk came out short by what stood before the partition).
 - **Read back** after dropping the page cache: table, `e2fsck -fn`, each tree compared; a failing image is removed, a drive left and said.
 - **A drive is the user's to write or refused**, and refused while mounted or swap; re-reading the table is root's, which the write says.
 - **`hull media import` of a partitioned disk writes `disk.conf`**, so `hull disk write disk.conf DRIVE` remakes it -- equivalent, not exact (new filesystems; the exact disk is `hull media export`'s). An ext partition's owners and devices are not yet carried.

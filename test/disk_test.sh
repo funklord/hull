@@ -204,6 +204,10 @@ EOF
 	got=$(debugfs -R stats "$dir/ext.img?offset=1048576" 2> /dev/null |
 		sed -n 's/^Block count: *//p')
 	check 'its filesystem grown to the partition' "$got" 261120 ''
+	# The file whole: Linux refuses a filesystem past its device's end,
+	# which SeaBIOS and EXTLINUX do not notice.
+	got=$(stat -c %s "$dir/ext.img")
+	check 'the disk the size it was given' "$got" $((256 * 1024 * 1024)) ''
 	rm -f "$dir/serial.log"
 	timeout 20 qemu-system-x86_64 -nodefaults -no-user-config -machine pc,accel=kvm -m 128 \
 		-drive "file=$dir/ext.img,format=raw,snapshot=on" -serial "file:$dir/serial.log" \
@@ -211,6 +215,25 @@ EOF
 	grep -aq 'Loading /hull-ext-booted' "$dir/serial.log"
 	check 'it boots under SeaBIOS to EXTLINUX and its configuration' $? 0 \
 		"$(cat -v "$dir/serial.log")"
+	# Behind another partition, on a GPT whose copy is at the disk's end:
+	# growing it touches neither.
+	cat > "$dir/behind.conf" <<'EOF'
+(disk
+  (label gpt)
+  (size "400M")
+  (partitions
+    (partition (size "200M") (source "dir:./tree"))
+    (partition (size "rest") (active true) (loader extlinux) (source "dir:./ext"))))
+EOF
+	out=$(timeout 300 "$hull" disk write "$dir/behind.conf" "$dir/behind.img" 2>&1)
+	got=$?
+	check 'an EXTLINUX partition behind another' "$got" 0 "$out"
+	got=$(stat -c %s "$dir/behind.img" 2> /dev/null)
+	check 'its disk the size it was given' "$got" $((400 * 1024 * 1024)) ''
+	t=$(table "$dir/behind.img" | sed -n 1p)
+	check 'both its tables whole' "$t" 'gpt ok' "$(table "$dir/behind.img" 2>&1)"
+	got=$(debugfs -R 'cat /etc/motd' "$dir/behind.img?offset=1048576" 2> /dev/null)
+	check 'the partition before it whole' "$got" 'hello from the tree' ''
 else
 	printf 'disk: no KVM, extlinux, qemu or its mbr.bin: EXTLINUX is not tried\n'
 fi
