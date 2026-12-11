@@ -20,6 +20,21 @@ out=$6
 
 : > "$out"
 say() { printf '%s\n' "$*" >> "$out"; }
+# within SECONDS COMMAND...: COMMAND run every half second until it
+# succeeds or SECONDS pass, its status the last run's. A case waits for
+# its outcome this way rather than a fixed time, which a loaded machine
+# outran.
+within() {
+	limit=$(($1 * 2))
+	shift
+	tries=0
+	until "$@"; do
+		tries=$((tries + 1))
+		[ "$tries" -ge "$limit" ] && return 1
+		sleep 0.5
+	done
+}
+paused() { timeout 10 "$hull" ps 2> /dev/null | grep -q "^$machine .*paused"; }
 
 # A desktop of the case's own: its home, its list, its runtime as the
 # caller's (the core it lists from), no desktop named so that Qt hands a
@@ -86,8 +101,7 @@ sleep 2
 xdotool mousemove 60 "$y" click 3
 sleep 1
 xdotool key Down Down Down Return
-sleep 3
-if timeout 10 "$hull" ps 2>/dev/null | grep -q "^$machine .*paused"; then
+if within 15 paused; then
 	say "ok the right-click menu pauses the machine"
 else
 	say "FAIL the right-click menu pauses the machine: $(timeout 10 "$hull" ps 2>&1 | tr '\n' ' ')"
@@ -99,8 +113,7 @@ sleep 4
 
 # Terminal (F7) starts $TERMINAL with hull exec -t in the machine.
 xdotool mousemove 60 "$y" click 1 key F7
-sleep 2
-if grep -q -- "exec -t" "$dir/dsk-terminal" 2> /dev/null &&
+if within 15 grep -q -- "exec -t" "$dir/dsk-terminal" 2> /dev/null &&
    grep -qx -- "$machine" "$dir/dsk-terminal"; then
 	say "ok Terminal starts \$TERMINAL with hull exec -t"
 else
@@ -109,8 +122,7 @@ fi
 
 # Edit hull.conf (F4) hands the file to the desktop, xdg-open here.
 xdotool key F4
-sleep 2
-if grep -q -- "$conf" "$dir/dsk-opened" 2> /dev/null; then
+if within 15 grep -q -- "$conf" "$dir/dsk-opened" 2> /dev/null; then
 	say "ok Edit hands hull.conf to the desktop"
 else
 	say "FAIL Edit hands hull.conf to the desktop: $(cat "$dir/dsk-opened" 2>&1)"
@@ -122,12 +134,13 @@ printf '(machine (hostname "%s-added") (source "dir:./rootfs"))\n' "$machine" > 
 xdotool key ctrl+o
 # The dialog itself waited for, not a fixed time: on a loaded machine it
 # took longer than 2 s to open, and the path went to the main window.
-timeout 30 xdotool search --sync --limit 1 --onlyvisible --name '^Add Machine$' > /dev/null 2>&1
+# Mapped is not yet focused, so it is given the focus before the keys.
+dialog=$(timeout 30 xdotool search --sync --limit 1 --onlyvisible --name '^Add Machine$' 2> /dev/null)
+[ -n "$dialog" ] && timeout 10 xdotool windowfocus --sync "$dialog" > /dev/null 2>&1
 sleep 0.5
 xdotool type --delay 20 "$dir/dsk-added.conf"
 xdotool key Return
-sleep 2
-if grep -q 'dsk-added.conf' "$XDG_CONFIG_HOME/hull/hull-gui.conf" 2> /dev/null; then
+if within 15 grep -q 'dsk-added.conf' "$XDG_CONFIG_HOME/hull/hull-gui.conf" 2> /dev/null; then
 	say "ok Add takes a file from the desktop's file dialog"
 else
 	# What was on the screen, which says where the keys went.
