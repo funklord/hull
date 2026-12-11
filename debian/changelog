@@ -1,3 +1,11 @@
+hull (0.90-001) unstable; urgency=medium
+
+  * hull-gui --tui: qtty 74a15d7 -- a click lands on the row under it,
+    icons are not left behind, a wide window does not open scrolled, and
+    a second window opens in front.
+
+ -- Nabeel Sowan <nabeel@vibes.se>  Fri, 11 Dec 2026 21:16:26 +0100
+
 hull (0.90) unstable; urgency=medium
 
   * The first version on the 0.00-1.00 scale, the holder's number: the
