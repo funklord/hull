@@ -228,9 +228,16 @@ chmod 700 "$root/run$at"
 out=$(ulimit -Sn 4096 && ulimit -Hn 4096 && alone "$root/plain.conf")
 cases=$((cases + 1))
 printf '%s\n' "$out" | grep -q ' /vol 9p ' || fail 'no key is not 9p, on a low limit of files' "$out"
-out=$(backend=emu limit=120 on tcg "$fs $vols" 'cat /vol/host-file; grep -c " /vol virtiofs" /proc/mounts')
+# Not under emu, whose translated code virtiofsd's writes go behind: a pin
+# refused, and by 9p one program after another from the share.
+out=$(backend=emu limit=120 on tcg "$fs $vols" 'true')
 cases=$((cases + 1))
-printf '%s\n' "$out" | grep -q '^from-host$' && printf '%s\n' "$out" | grep -q '^1$' || fail 'virtiofs on emu' "$out"
+printf '%s\n' "$out" | grep -q "behind qemu's emulation" || fail 'virtiofs on emu was not refused' "$out"
+out=$(backend=emu limit=180 on tcg9p "$vols" \
+	'sh -c "exec cat /vol/host-file"; sh -c "exec sleep 0" && echo ran; grep -c " /vol 9p" /proc/mounts')
+cases=$((cases + 1))
+printf '%s\n' "$out" | grep -q '^from-host$' && printf '%s\n' "$out" | grep -q '^ran$' &&
+	printf '%s\n' "$out" | grep -q '^1$' || fail 'programs from a share on emu' "$out"
 # The file work is the daemon's and not qemu's: stats has to count it.
 : > "$root/busy.out"
 (on busy "$vols" 'dd if=/dev/zero of=/vol/busy bs=1M count=8 conv=fsync 2>/dev/null; sync; echo up > /vol/busy-up; sleep 20' \

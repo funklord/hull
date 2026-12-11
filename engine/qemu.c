@@ -1213,6 +1213,14 @@ static const char *read_plan(hull_machine *m, const hull_sexpr_doc *doc)
 			return "(share virtiofs) gives the guest's open flags to virtiofsd as the host's, and "
 			       "this guest's arch encodes them otherwise -- its O_DIRECT or O_LARGEFILE "
 			       "is the host's O_DIRECTORY, and such an open fails: its shares go by 9p";
+		/* qemu's TCG keeps a page's code translated, and knows the page
+		 * has changed only where qemu or the guest wrote it. virtiofsd
+		 * writes a file into the guest's memory from outside, so a page
+		 * used again ran the code it had held: a second program started
+		 * from a share ended on SIGSEGV, every time (2026-12-11). */
+		if (wanted && m->emu)
+			return "(share virtiofs) writes files into the guest's memory behind qemu's emulation, "
+			       "which then runs what a page held before: under emu its shares go by 9p";
 		if (wanted && (m->virtiofsd = hull_qemu_virtiofsd()) == NULL)
 			return "(share virtiofs) needs virtiofsd with --translate-uid, and none is installed: "
 			       "its package, or HULL_VIRTIOFSD naming the program";
@@ -5513,7 +5521,7 @@ static hull_status qemu_start(hull_core *core, hull_machine *m, hull_error *erro
 		free(m->virtiofsd);
 		/* Not where the guest's open flags are not the host's
 		 * (open_flags), nor on big-endian s390x. */
-		m->virtiofsd = !m->s390x && open_flags(guest_arch(m)) == open_flags(host_arch()) &&
+		m->virtiofsd = !m->emu && !m->s390x && open_flags(guest_arch(m)) == open_flags(host_arch()) &&
 		               hull_qemu_virtiofs_room() &&
 		               (m->kernel_hull || (load_modules && kernel_has_virtiofs(mbuf))) ?
 		               hull_qemu_virtiofsd() : NULL;
@@ -6956,7 +6964,7 @@ static const hull_cap_entry entries[] = {
 	/* The agent's channel: vsock where /dev/vhost-vsock is open to the
 	 * user, else a virtio-serial port behind a unix socket. */
 	{ "qemu.share",            HULL_SUP_NATIVE, NULL, NULL },
-	{ "qemu.share.auto",       HULL_SUP_NATIVE, "virtiofs where virtiofsd is installed and the kernel is known to have it, else 9p", NULL },
+	{ "qemu.share.auto",       HULL_SUP_NATIVE, "virtiofs under KVM where virtiofsd is installed and the kernel is known to have it, else 9p", NULL },
 	{ "qemu.share.9p",         HULL_SUP_NATIVE, NULL, NULL },
 	{ "qemu.share.virtiofs",   HULL_SUP_NATIVE, "needs virtiofsd installed", NULL },
 	{ "qemu.gpu.2d",           HULL_SUP_NATIVE, NULL, NULL },

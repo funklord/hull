@@ -404,6 +404,9 @@ without acceleration; and a tree of another architecture -- arm64,
 
 **Cons**
 - Roughly 5 to 20 times slower than vm. A boot takes tens of seconds.
+- Shares go by 9p: virtiofs writes behind the emulation's back, and
+  programs started from one crashed. So a file's capabilities are lost
+  on one, as hull says when it starts.
 - `(tuning (emu (cores_scale 2)))` can over-provision vCPUs against TCG's
   cost, since one emulated core does less than a real one.
 
