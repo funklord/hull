@@ -247,6 +247,19 @@ says "its output the run's" "$out" 'to a phone'
 printf '(machine %s (command "true"))\n' "$phone" > "$root/device-over.conf"
 says "a real phone is not thrown away" "$(on_device timeout 60 "$hull" run -f device-over.conf 2>&1)" \
 	'a real phone keeps what is done to it'
+# One file for both: an emulated phone's, given the phone by --phone, the
+# emulated one's shape left out and said; and none to give it to, refused.
+printf '%s\n' "(machine (source \"$source\") (backend android-emulator) (memory \"3G\")" \
+	'  (tuning (mobile (width 1768) (height 2208) (density 420)))' \
+	'  (command "sh" "-c" "echo on $(getprop ro.product.model); exit 7"))' > "$root/device-both.conf"
+out=$(on_device timeout 60 "$hull" run -f device-both.conf --phone "$address:5555" 2>&1)
+status "an emulated phone's file on a phone, by --phone" "$?" 7 "$out"
+says "its output the run's" "$out" 'on sdk_gphone64_x86_64'
+says "the emulated shape left out, and said" "$out" 'which has its own: memory, tuning not used'
+printf '(machine (source "dir:.") (command "true"))\n' > "$root/device-nophone.conf"
+says "--phone on a file with no phone" \
+	"$(on_device timeout 60 "$hull" run -f device-nophone.conf --phone "$address:5555" 2>&1)" \
+	'the file has no phone'
 printf '(machine (source "phone:NOTHERE") (backend mobile) (mutable direct) (command "true"))\n' \
 	> "$root/device-none.conf"
 says "one that is not there, saying what is" \

@@ -104,6 +104,7 @@ typedef struct options {
 	int         root_hash;  /* plan --root-hash: each machine's, to accept */
 	long long   wait;       /* run --wait D in seconds, 0 --no-wait, -1 for ever (4.12) */
 	const char *lease;      /* run --lease ID: a slot of that lease's, or NULL */
+	const char *phone;      /* --phone SERIAL: the file's phone is this one, or NULL */
 	FILE       *stream;  /* where reports go: stdout, or stderr under run */
 	char       *base;    /* the file's directory, absolute */
 } options;
@@ -131,10 +132,10 @@ static int refused_status(const char *reason)
 static void usage(FILE *out)
 {
 	fputs("usage: hull plan [-f FILE] [--backend B] [--accept TOKEN]... [--explain]"
-	      " [--resolved] [--root-hash]\n"
+	      " [--resolved] [--root-hash] [--phone SERIAL]\n"
 	      "       hull check [-f FILE] --backend B[,B...] [--accept TOKEN]...\n"
 	      "       hull run [-f FILE] [--backend B] [--accept TOKEN]... [--wait D|--no-wait]\n"
-	      "                [--lease ID] [NAME]\n"
+	      "                [--lease ID] [--phone SERIAL] [NAME]\n"
 	      "       hull reserve POOL [--count N] [--member NAME]... [--kind board|slot]\n"
 	      "                    [--arch A] [--for D] [--wait D|--no-wait] | hull release ID\n"
 	      "       hull pool ls [POOL] [--json] | hull lease ls [--json]\n"
@@ -1634,6 +1635,100 @@ static int resolve_one(const options *o, const hull_registry *registry, const hu
 	return r.rejected != 0u;
 }
 
+/* The file with its emulated phone a real one, --phone SERIAL, so that one
+ * file tests both: the source is phone:SERIAL, (mutable direct) as a real
+ * phone keeps what is done to it, which naming one on the command line is
+ * saying, and what shapes an emulated phone is left out, the phone having
+ * its own, and said. What was cut leaves its newlines, so that a fault is
+ * still named by the file's own line. 0, or -1 with it said. */
+static int on_phone(const char *file, const char *serial, uint8_t *data, size_t *length)
+{
+	static const char *const shapes[] = { "tuning", "memory", "cpus" };
+	hull_spec       spec;
+	hull_sexpr_form machine;
+	hull_sexpr_form chosen = { 0 };
+	hull_sexpr_form entry;
+	hull_sexpr_form word;
+	text_buf        text = { 0 };
+	char            left[64] = "";
+	size_t          at = 0u;
+	unsigned        phones = 0u;
+	int             more;
+
+	/* A file that does not read is said by the caller, which reads it. */
+	if (hull_spec_open(&spec, data, *length, NULL) != HULL_SPEC_OK)
+		return 0;
+	if (spec.has_machines)
+		hull_sexpr_child(&spec.doc, &spec.machines, &machine);
+	for (more = spec.has_machine ? (machine = spec.machine, 1) :
+	            spec.has_machines && hull_sexpr_next(&spec.doc, &machine, &machine);
+	     more; more = !spec.has_machine && hull_sexpr_next(&spec.doc, &machine, &machine)) {
+		static const char *const schemes[] = { "android:", "cuttlefish:", "phone:" };
+
+		if (!hull_spec_find(&spec, &machine, "source", &entry) ||
+		    !hull_sexpr_child(&spec.doc, &entry, &word) ||
+		    !hull_sexpr_next(&spec.doc, &word, &word))
+			continue;
+		for (unsigned i = 0u; i < sizeof schemes / sizeof schemes[0]; i++)
+			if (word.content_length > strlen(schemes[i]) &&
+			    memcmp(data + word.content, schemes[i], strlen(schemes[i])) == 0) {
+				chosen = machine;
+				phones++;
+			}
+	}
+	if (phones != 1u) {
+		fprintf(stderr, phones == 0u ? "%s: --phone: the file has no phone, a machine whose source is "
+		        "android:... or cuttlefish:...\n" :
+		        "%s: --phone: the file has more than one phone, and one is named\n", file);
+		return -1;
+	}
+	hull_sexpr_child(&spec.doc, &chosen, &entry);
+	while (hull_sexpr_next(&spec.doc, &entry, &entry)) {
+		int source;
+		int cut = 0;
+
+		hull_sexpr_child(&spec.doc, &entry, &word);
+		source = hull_sexpr_is(&spec.doc, &word, "source");
+		for (unsigned i = 0u; i < sizeof shapes / sizeof shapes[0]; i++)
+			if (hull_sexpr_is(&spec.doc, &word, shapes[i])) {
+				snprintf(left + strlen(left), sizeof left - strlen(left), "%s%s",
+				         left[0] != '\0' ? ", " : "", shapes[i]);
+				cut = 1;
+			}
+		if (!source && !cut && !hull_sexpr_is(&spec.doc, &word, "mutable") &&
+		    !hull_sexpr_is(&spec.doc, &word, "backend"))
+			continue;
+		add_bytes(&text, data + at, entry.offset - at);
+		if (source) {
+			add_text(&text, "(source ");
+			if (!text.failed) {
+				char named[300];
+
+				snprintf(named, sizeof named, "phone:%s", serial);
+				if (add_quoted(&text, (const uint8_t *)named, strlen(named)) != 0)
+					text.failed = 1;
+			}
+			add_text(&text, ") (mutable direct) (backend mobile)");
+		}
+		at = entry.offset + entry.extent;
+		for (size_t i = entry.offset; i < at; i++)
+			if (data[i] == '\n')
+				add_text(&text, "\n");
+	}
+	add_bytes(&text, data + at, *length - at);
+	if (text.failed || text.length > MAX_FILE) {
+		fprintf(stderr, "%s: --phone: the file could not be read for it\n", file);
+		free(text.data);
+		return -1;
+	}
+	if (left[0] != '\0')
+		fprintf(stderr, "%s: on the phone %s, which has its own: %s not used\n", file, serial, left);
+	memcpy(data, text.data, text.length);
+	*length = text.length;
+	free(text.data);
+	return 0;
+}
+
 /* Every machine in the file, on every backend asked for. */
 static int resolve_all(const options *o, const hull_registry *registry)
 {
@@ -1646,6 +1741,10 @@ static int resolve_all(const options *o, const hull_registry *registry)
 	data = spec_text(o->file, &length);
 	if (data == NULL)
 		return 2;
+	if (o->phone != NULL && on_phone(o->file, o->phone, data, &length) != 0) {
+		free(data);
+		return 2;
+	}
 	if (store_sources(o->file, data, &length, 0, o->backends, o->backend_count) != 0) {
 		free(data);
 		return 2;
@@ -3289,6 +3388,10 @@ static int run(options *o, const hull_registry *registry, const char *name)
 	data = spec_text(o->file, &length);
 	if (data == NULL)
 		return 125;
+	if (o->phone != NULL && on_phone(o->file, o->phone, data, &length) != 0) {
+		free(data);
+		return 125;
+	}
 	if (store_sources(o->file, data, &length, 1, o->backends, o->backend_count) != 0) {
 		free(data);
 		return 125;
@@ -10622,6 +10725,9 @@ int main(int argc, char **argv)
 				fprintf(stderr, "hull: at most %u tokens\n", MAX_TOKENS);
 				return 2;
 			}
+		} else if (strcmp(arg, "--phone") == 0 && i + 1 < argc &&
+		           (strcmp(command, "run") == 0 || strcmp(command, "plan") == 0)) {
+			o.phone = argv[++i];
 			o.tokens[o.token_count++] = argv[++i];
 		} else if (strcmp(arg, "--profile") == 0 && i + 1 < argc && strcmp(argv[1], "up") == 0) {
 			/* Compose's own variable, which the dialect reads. */

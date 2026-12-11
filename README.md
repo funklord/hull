@@ -728,6 +728,16 @@ hinge, which no emulator has.
 |---|---|
 | a phone on a cable | Developer options, USB debugging on; answer its question once |
 | one on the network | `adb pair` and `adb connect`, then its name in `adb devices` |
+Or leave the file an emulated phone's and name the real one for a run:
+
+```sh
+hull run -f test.conf                       # the emulated phone
+hull run -f test.conf --phone R5CT1234567   # the same test on this one
+```
+
+`--phone` stands for `(source "phone:…") (mutable direct)`, and leaves out
+the emulated phone's `tuning`, `memory` and `cpus`, saying so.
+
 | Samsung's, from its Remote Test Lab | the tunnel its site gives, and the `localhost:PORT` adb then has |
 
 **Pros**
