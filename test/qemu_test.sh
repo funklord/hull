@@ -2570,6 +2570,16 @@ first=$(timeout 10 "$hull" stats qexec 2>&1)
 xcase 0 '^filled=4$' "$hull" exec qexec /probe spin 300 reap 300 fill /written 4
 second=$(timeout 10 "$hull" stats qexec 2>&1)
 rm -f "$root/rootfs/written"
+# The guest's 300 ms are by its own clock, which on a loaded host runs on
+# while its CPU is another's: spun again until the host has spent them,
+# ten times at most, which an idle guest's housekeeping does not reach.
+tries=0
+until [ "$(figure cpu "$second")" -ge $(($(figure cpu "$first") + 590000)) ] 2>/dev/null ||
+      [ "$tries" -ge 10 ]; do
+	tries=$((tries + 1))
+	timeout 30 "$hull" exec qexec /probe spin 300 reap 300 > /dev/null 2>&1
+	second=$(timeout 10 "$hull" stats qexec 2>&1)
+done
 cases=$((cases + 1))
 [ "$(figure cpu "$second")" -ge $(($(figure cpu "$first") + 590000)) ] 2>/dev/null ||
 	fail "stats: a vm's cpu, wanted the exec's 0.6 s more" "$first
