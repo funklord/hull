@@ -23,7 +23,7 @@ for name, text in (("manifest", MANIFEST), ("array", ARRAY)):
 		f.write(text)
 
 
-def make(name, members, gz=False, fmt=tarfile.PAX_FORMAT):
+def make(name, members, gz=False, fmt=tarfile.PAX_FORMAT, zst=False):
 	data = io.BytesIO()
 	archive = tarfile.open(fileobj=data, mode="w", format=fmt)
 	for kind, path, extra in members:
@@ -47,6 +47,10 @@ def make(name, members, gz=False, fmt=tarfile.PAX_FORMAT):
 	archive.close()
 	raw = data.getvalue()
 	with open(os.path.join(out, "tar", name), "wb") as f:
+		# zstd by the program, as test/registry.py makes a zstd layer.
+		if zst:
+			raw = subprocess.run(["zstd", "-q", "-c"], input=raw, stdout=subprocess.PIPE,
+			                     check=True).stdout
 		f.write(gzip.compress(raw) if gz else raw)
 
 
@@ -58,6 +62,7 @@ make("long", [("file", "d/" + "n" * 150, b"long")], gz=True)
 make("gnu", [("file", "g/" + "q" * 120, b"gnu")], fmt=tarfile.GNU_FORMAT)
 ESCAPE = [("symlink", "up", "../.."), ("file", "up/x", b"out"), ("file", "../y", b"out")]
 make("escape", ESCAPE)
+make("zstd", PLAIN + WHITEOUT, zst=True)
 
 # A disc from sector 16 on, as media_fuzz.c takes one: iso.py's.
 disc = os.path.join(out, 'disc')
