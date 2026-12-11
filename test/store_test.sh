@@ -462,6 +462,25 @@ cases=$((cases + 1))
 [ -z "$(hash_of one/tagged)" ] && [ -e "$store/manifests/sha256/$first" ] ||
 	fail "tag -d left the ref, or took its manifest" "$(hash_of one/tagged)"
 expect 1 'no such ref' "$hull" tag -d one/tagged
+# An image by any of docker's spellings of it, and by no other image's.
+spelled() { # PULLED-AS FOUND-AS...
+	as=$1
+	shift
+	expect 0 '' "$hull" tag one/tree:1 "$as"
+	for named in "$@"; do
+		expect 0 'manifest' "$hull" manifest show "$named"
+	done
+	expect 0 '' "$hull" tag -d "$as"
+}
+spelled docker.io/library/pg:latest pg pg:latest library/pg docker.io/pg docker.io/library/pg
+spelled pg:17 docker.io/library/pg:17 library/pg:17
+spelled app/web docker.io/app/web:latest
+spelled ghcr.io/a/b ghcr.io/a/b:latest
+expect 0 '' "$hull" tag one/tree:1 docker.io/library/pg:17
+for named in pg pg:16 other/pg:17 ghcr.io/library/pg:17; do
+	expect 1 'no such ref' "$hull" manifest show "$named"
+done
+expect 0 '' "$hull" tag -d docker.io/library/pg:17
 expect 1 'no such ref' "$hull" tag one/nope one/tagged
 expect 1 'a ref is names of' "$hull" tag one/more ../out
 expect 1 'a ref is names of' "$hull" tag one/more sha256:mine

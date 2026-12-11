@@ -1163,6 +1163,59 @@ static uint8_t *read_manifest(hull_store *store, const char *hex, size_t *length
 	return data;
 }
 
+/* An image's other names, as docker reads them: postgres, postgres:latest
+ * and docker.io/library/postgres:latest are one image, so one pulled by
+ * any of them is there by the rest. Asked only where the ref itself is not
+ * there. Its link's target as readlink() gives it, or -1 with ENOENT. */
+static ssize_t other_spelling(hull_store *store, const char *ref, char *target, size_t cap)
+{
+	static const char *const heads[] = { "docker.io/library/", "docker.io/", "library/", "" };
+	const char *bare = ref;
+	const char *slash;
+	const char *tag;
+	char        name[300];
+	char        path[4400];
+	int         by_digest = strchr(ref, '@') != NULL;
+
+	for (unsigned i = 0u; i < 3u; i++)
+		if (strncmp(bare, heads[i], strlen(heads[i])) == 0) {
+			bare += strlen(heads[i]);
+			break;
+		}
+	/* Another registry's: its first part has a dot or a colon, or is
+	 * localhost, and it has the one spelling, but for :latest. */
+	slash = strchr(bare, '/');
+	snprintf(name, sizeof name, "%s", bare);
+	tag = strrchr(name, ':');
+	if (tag != NULL && strchr(tag, '/') != NULL)
+		tag = NULL;
+	if (tag != NULL && strcmp(tag, ":latest") == 0)
+		name[tag - name] = '\0';
+	else if (tag != NULL)
+		by_digest = 1;      /* a tag of its own: spelled with it alone */
+	for (unsigned i = 0u; i < sizeof heads / sizeof heads[0]; i++) {
+		int elsewhere = slash != NULL && (memchr(bare, '.', (size_t)(slash - bare)) != NULL ||
+		                                  memchr(bare, ':', (size_t)(slash - bare)) != NULL ||
+		                                  strncmp(bare, "localhost/", 10u) == 0);
+
+		/* library/ is for a name of one part, and the other way round. */
+		if ((elsewhere && heads[i][0] != '\0') ||
+		    (slash != NULL && strstr(heads[i], "library/") != NULL) ||
+		    (slash == NULL && strcmp(heads[i], "docker.io/") == 0))
+			continue;
+		for (unsigned latest = 0u; latest < (by_digest ? 1u : 2u); latest++) {
+			ssize_t n;
+
+			if ((size_t)snprintf(path, sizeof path, "%s/refs/%s%s%s", store->root, heads[i], name,
+			                     latest != 0u ? ":latest" : "") < sizeof path &&
+			    (n = readlink(path, target, cap)) >= 0)
+				return n;
+		}
+	}
+	errno = ENOENT;
+	return -1;
+}
+
 /* The manifest a ref names, as its hex. */
 static int ref_manifest(hull_store *store, const char *ref, char hex[65], char *why, size_t cap)
 {
@@ -1175,6 +1228,8 @@ static int ref_manifest(hull_store *store, const char *ref, char hex[65], char *
 		return say(why, cap, "a ref is names of letters, digits and ._-:@, joined by /", NULL);
 	snprintf(path, sizeof path, "%s/refs/%s", store->root, ref);
 	n = readlink(path, target, sizeof target - 1u);
+	if (n < 0 && errno == ENOENT)
+		n = other_spelling(store, ref, target, sizeof target - 1u);
 	if (n < 0)
 		return say(why, cap, ref, errno == ENOENT ? "no such ref" : strerror(errno));
 	target[n] = '\0';
