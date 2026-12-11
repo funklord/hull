@@ -291,16 +291,13 @@ void hull_wire_exe(char *out, size_t cap)
 int hull_wire_same_build(const char *commit, const char *exe, const char *other_commit,
                          const char *other_exe)
 {
-	size_t length = strlen(commit);
-	int    loose = strcmp(commit, "unknown") == 0 ||
-	               (length > 6u && strcmp(commit + length - 6u, "-dirty") == 0);
-
-	/* Unknown against a commit is not compared, as before: a skew
-	 * cannot be told from none. */
+	/* Unknown against a version is not compared: a skew cannot be told
+	 * from none. One version is many builds while it is worked on, so the
+	 * executables decide, where both can be read. */
 	if (strcmp(commit, "unknown") != 0 && strcmp(other_commit, "unknown") != 0 &&
 	    strcmp(commit, other_commit) != 0)
 		return 0;
-	if (!loose || exe[0] == '\0' || other_exe[0] == '\0')
+	if (exe[0] == '\0' || other_exe[0] == '\0')
 		return 1;
 	return strcmp(exe, other_exe) == 0;
 }

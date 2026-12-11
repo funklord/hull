@@ -97,16 +97,6 @@
 #include "tree.h"
 #include "wire.h"
 
-/* The commit, where the build that made this one wrote it, as hull's. */
-#if defined(__has_include)
-#if __has_include("commit.h")
-#include "commit.h"
-#endif
-#endif
-#ifndef HULL_COMMIT
-#define HULL_COMMIT "unknown"
-#endif
-
 #define AGENT_VERSION "0.1"
 #define AGENT_PORT    1u
 #define MAX_ARGS      256u
@@ -3885,10 +3875,9 @@ int main(int argc, char **argv)
 	int            listener;
 	hull_wire_status wire_status;
 
-	/* The commit it was built from, as hull's own --version says it, so a
-	 * result resting on a vm can name the agent it ran under too. */
+	/* It ships with hull, whose --version names the version both are. */
 	if (argc == 2 && strcmp(argv[1], "--version") == 0) {
-		printf("hull agent\ncommit %s\n", HULL_COMMIT);
+		printf("hull agent\n");
 		return 0;
 	}
 	if (argc == 3 && strcmp(argv[1], "relay") == 0)

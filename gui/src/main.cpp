@@ -29,9 +29,7 @@
 #include <qtty/qtty.h>
 #endif
 
-#ifndef HULL_VERSION
-#define HULL_VERSION "unknown"
-#endif
+#include "version_stamp.h"
 
 /* Whether the terminal frontend was asked for: decided before
  * QApplication exists, since qtty chooses the platform it reads. */

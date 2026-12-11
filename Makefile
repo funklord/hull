@@ -528,7 +528,7 @@ $(QTTY_LIB): $(BUILD_DIR)/qtty/Makefile FORCE
 	$(MAKE) -C '$(BUILD_DIR)/qtty'
 
 # Written again only when the project, or whether qtty is there, changes.
-$(BUILD_DIR)/gui/Makefile: gui/gui.pro $(QTKIT_DIR)/qtkit.pri $(GUI_QTTY) $(QMAKE_PATHS)
+$(BUILD_DIR)/gui/Makefile: gui/gui.pro VERSION $(QTKIT_DIR)/qtkit.pri $(GUI_QTTY) $(QMAKE_PATHS)
 	@mkdir -p '$(@D)'
 	cd '$(@D)' && $(QMAKE) '$(CURDIR)/gui/gui.pro' HULL_BUILD='$(abspath $(BUILD_DIR))' \
 	    $(if $(GUI_QTTY),QTTY_LIB_DIR='$(abspath $(BUILD_DIR))/qtty/lib') \
@@ -711,26 +711,10 @@ $(BUILD_DIR)/core/%.o: core/%.c VERSION | $(GEN_HEADERS) $(AGENT_GEN) $(FRONTEND
 	@mkdir -p '$(@D)'
 	$(CC) $(CPPFLAGS) -DHULL_VERSION='"$(VERSION)"' $(HOST_CFLAGS) $(WARNINGS) $(DEPFLAGS) -c -o $@ $<
 
-# The commit hull is built from, for --version, so that a result can name
-# the hull it rested on without guessing from where the binary sits. The
-# rule runs every time and replaces the file only when what it says
-# changes: a new commit rebuilds what prints it, and nothing else, where
-# a -D flag alone would leave an object naming an old one. -dirty where the
-# tree had changes of anybody's, as it was built from those.
-$(GEN_DIR)/commit.h: FORCE
-	@mkdir -p '$(@D)'
-	@commit=$$(git describe --always --dirty --abbrev=12 2>/dev/null || echo unknown); \
-	printf '#define HULL_COMMIT "%s"\n' "$$commit" > '$@.new'; \
-	if cmp -s '$@.new' '$@'; then rm -f '$@.new'; else mv '$@.new' '$@'; fi
-
+# No commit goes into the programs, since 0.90: it kept two builds of one
+# source from being compared. `git log -- VERSION` says which commit a
+# number is. commit.h, which earlier builds wrote, is still cleaned.
 FORCE:
-
-$(BUILD_DIR)/cli/hull.o: $(GEN_DIR)/commit.h
-# The core reports this commit in its hello, so a newer frontend sees a
-# core left from an older build; it must rebuild when the commit changes.
-$(BUILD_DIR)/core/core.o: $(GEN_DIR)/commit.h
-# The agent says it too, so a vm's result can name the agent it ran under.
-$(BUILD_DIR)/agent/agent.o: $(GEN_DIR)/commit.h
 
 # The version is a prerequisite, so a new number rebuilds what prints it.
 # sources.conf, what `hull android fetch` and `hull cuttlefish fetch`

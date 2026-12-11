@@ -203,27 +203,18 @@ static void usage(FILE *out)
 
 /* The commit, where the build that made this one wrote it: fmake's does
  * not, and says so. */
-#if defined(__has_include)
-#if __has_include("commit.h")
-#include "commit.h"
-#endif
-#endif
-#ifndef HULL_COMMIT
-#define HULL_COMMIT "unknown"
-#endif
-
 /* Which hull made a tree, as A.5's builder records it on every manifest
  * hull writes, a commit's as well as a build's and a pull's: so that a
- * stored image says, as long as it lasts, which hull it was made by. */
-#define HULL_BUILDER "hull " HULL_VERSION " (" HULL_COMMIT ")"
+ * stored image says, as long as it lasts, which hull it was made by. The
+ * version alone, no commit going into the program: `git log -- VERSION`
+ * says which commit a number is. */
+#define HULL_BUILDER "hull " HULL_VERSION
 
-/* The first line is what scripts read, so it keeps its shape; the commit
- * is a line of its own. */
+/* The first line is what scripts read, so it keeps its shape. */
 static void version(void)
 {
 	printf("hull %s\n", HULL_VERSION);
 	printf("Copyright (C) 2026 Nabeel Sowan <nabeel@vibes.se>\n");
-	printf("commit %s\n", HULL_COMMIT);
 }
 
 /* The kernel's name for the host's arch, in the spec's spelling. */
@@ -2045,7 +2036,7 @@ again:
 		hull_msg_raw(&hello, "(5:hello(2:ch1:0)(5:proto1:1))");
 	} else {
 		hull_msg_raw(&hello, "(5:hello(2:ch1:0)(6:commit");
-		hull_msg_text(&hello, HULL_COMMIT);
+		hull_msg_text(&hello, HULL_VERSION);
 		hull_msg_raw(&hello, ")(3:exe");
 		hull_msg_text(&hello, exe);
 		hull_msg_raw(&hello, ")(5:proto1:1))");
@@ -2117,7 +2108,7 @@ again:
 					        "runs the next command starts a core that has it\n",
 					        group);
 			}
-			if (!hull_wire_same_build(core_commit, core_exe != NULL ? core_exe : "", HULL_COMMIT,
+			if (!hull_wire_same_build(core_commit, core_exe != NULL ? core_exe : "", HULL_VERSION,
 			                          exe))
 				fprintf(stderr,
 				        "hull: warning: the running core is another build than this: %s%s%s; a "
@@ -2127,8 +2118,8 @@ again:
 				        "gone and it has idled, or end its `hull core` process, and the next "
 				        "command starts this build\n",
 				        core_commit,
-				        strcmp(core_commit, HULL_COMMIT) == 0 ? ", built again since, as " : " against ",
-				        HULL_COMMIT);
+				        strcmp(core_commit, HULL_VERSION) == 0 ? ", built again since, as " : " against ",
+				        HULL_VERSION);
 		}
 		free(core_commit);
 		free(core_exe);

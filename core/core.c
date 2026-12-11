@@ -66,17 +66,12 @@
 #include "groups.h"
 #include "wire.h"
 
-/* The commit this core was built from, so a frontend of another build can
- * see the skew: the core runs the engine, and a core left from an older
- * build serves its old engine to a newer frontend (as cli/hull.c's commit
- * does for --version). fmake's build writes no commit.h and says so. */
-#if defined(__has_include)
-#if __has_include("commit.h")
-#include "commit.h"
-#endif
-#endif
-#ifndef HULL_COMMIT
-#define HULL_COMMIT "unknown"
+/* The version this core was built as, with its executable, so a frontend
+ * of another build can see the skew: the core runs the engine, and a core
+ * left from an older build serves its old engine to a newer frontend. No
+ * commit goes into the program (`git log -- VERSION` names it). */
+#ifndef HULL_VERSION
+#define HULL_VERSION "unknown"
 #endif
 
 /* More than any line can fill: each request waiting in line is a client, and
@@ -5509,7 +5504,7 @@ static void handle(client *c, const hull_sexpr_doc *body)
 		if (hull_msg_find(body, "commit", &value) &&
 		    hull_msg_string(body, &value, commit, sizeof commit) &&
 		    hull_msg_find(body, "exe", &value) && hull_msg_string(body, &value, exe, sizeof exe) &&
-		    !hull_wire_same_build(HULL_COMMIT, core_exe, commit, exe) && !any_machines() &&
+		    !hull_wire_same_build(HULL_VERSION, core_exe, commit, exe) && !any_machines() &&
 		    clients_but(c) == 0u && !broker_mode) {
 			replaced = 1;
 			ending = 1;
@@ -5529,7 +5524,7 @@ static void handle(client *c, const hull_sexpr_doc *body)
 			        "for a core that is\n", (long)getpid(), group);
 		}
 		hull_msg_raw(&m, "(5:hello(2:ch1:0)(12:core_version");
-		hull_msg_text(&m, HULL_COMMIT);
+		hull_msg_text(&m, HULL_VERSION);
 		hull_msg_raw(&m, ")");
 		if (core_exe[0] != '\0') {
 			hull_msg_raw(&m, "(3:exe");

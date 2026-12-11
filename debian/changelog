@@ -1,3 +1,15 @@
+hull (0.90) unstable; urgency=medium
+
+  * The first version on the 0.00-1.00 scale, the holder's number: the
+    files-first runtime with chroot, docker, qemu vm and emu, virtualbox,
+    pc, dos and Android engines, its store and OCI border, and hull-gui.
+  * Runs from this package on a fresh Debian 13 and Ubuntu 24.04, an
+    AppArmor profile carried for the latter.
+  * zstd layers; pulls and fetches through HTTPS_PROXY.
+  * No commit in the programs: `git log -- VERSION` says which it was.
+
+ -- Nabeel Sowan <nabeel@vibes.se>  Fri, 11 Dec 2026 17:07:04 +0000
+
 hull (0.1) unstable; urgency=medium
 
   * Package with debhelper: hull, its agent and NSS module, and hull-gui.

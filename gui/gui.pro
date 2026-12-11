@@ -38,7 +38,16 @@ ROOT = $$PWD/..
 INCLUDEPATH += $$ROOT/core $$ROOT/agent $$ROOT/sexpr $$HULL_BUILD/gen $$ROOT/situ/runtime/c
 LIBS += $$HULL_BUILD/libhull_client.a
 PRE_TARGETDEPS += $$HULL_BUILD/libhull_client.a
-DEFINES += HULL_VERSION=\\\"$$cat($$ROOT/VERSION, singleline)\\\"
+# The version as a header qmake writes, which main.cpp includes, so that a
+# new VERSION rebuilds it: on the command line, as DEFINES, the object kept
+# the old number (makefile-hazards, *A version qmake was given*). VERSION
+# reruns qmake from its own Makefile, and the root Makefile names it too.
+INCLUDEPATH += $$OUT_PWD
+HULL_V = $$cat($$ROOT/VERSION, singleline)
+HULL_V_LINE = "$${LITERAL_HASH}define HULL_VERSION \"$$HULL_V\""
+HULL_V_OLD = $$cat($$OUT_PWD/version_stamp.h, lines)
+!equals(HULL_V_OLD, $$HULL_V_LINE): write_file($$OUT_PWD/version_stamp.h, HULL_V_LINE)
+QMAKE_INTERNAL_INCLUDED_FILES += $$ROOT/VERSION
 
 # qtty: the same window on a terminal. Optional, as the Makefile decides:
 # without it, hull-gui is the window alone and says so when asked for --tui.

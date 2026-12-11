@@ -84,23 +84,23 @@ static void test_directions(void)
 	REFUSES(CORE, "(5:hello(2:ch1:0)(12:core_version3:0.1)(5:proto1:1)(8:replaced5:false))");
 }
 
-/* Two builds told apart: by commit, and by executable where the commit
- * names more than one build. */
+/* Two builds told apart: by version, and by executable, a version being
+ * many builds while it is worked on. No commit goes into the program. */
 static void test_builds(void)
 {
 	static const struct {
 		const char *commit, *exe, *other_commit, *other_exe;
 		int         same;
 	} given[] = {
-		{ "abc", "1:2:3", "abc", "1:2:3", 1 },
-		{ "abc", "1:2:3", "abc", "1:9:3", 1 },              /* two copies of one clean build */
-		{ "abc", "1:2:3", "def", "1:2:3", 0 },
-		{ "abc-dirty", "1:2:3", "abc-dirty", "1:2:4", 0 },  /* rebuilt with changes */
-		{ "abc-dirty", "1:2:3", "abc-dirty", "1:2:3", 1 },
+		{ "0.90", "1:2:3", "0.90", "1:2:3", 1 },
+		{ "0.90", "1:2:3", "0.90", "1:9:3", 0 },          /* rebuilt, or another copy */
+		{ "0.90", "1:2:3", "0.90-001", "1:2:3", 0 },
+		{ "0.90", "1:2:3", "0.91", "1:2:3", 0 },
 		{ "unknown", "1:2:3", "unknown", "1:9:3", 0 },
-		{ "unknown", "1:2:3", "abc", "1:9:3", 0 },          /* the loose side's file differs */
-		{ "abc-dirty", "", "abc-dirty", "1:2:3", 1 },       /* one unread: not told apart */
-		{ "abc-dirty", "1:2:3", "def-dirty", "1:2:3", 0 },
+		{ "unknown", "1:2:3", "0.90", "1:9:3", 0 },      /* unknown: the files decide */
+		{ "unknown", "1:2:3", "0.90", "1:2:3", 1 },
+		{ "0.90", "", "0.90", "1:2:3", 1 },              /* one unread: not told apart */
+		{ "0.90", "", "0.91", "1:2:3", 0 },
 	};
 
 	for (size_t i = 0u; i < sizeof given / sizeof given[0]; i++) {
