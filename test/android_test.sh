@@ -522,11 +522,12 @@ out=$(timeout 900 "$hull" run -f screen.conf 2>&1)
 says "a phone's screen is the one its spec gives" "$out" 'Physical size: 1080x1920'
 says "at its density" "$out" 'Physical density: 420'
 # A folding phone with a Galaxy Z Fold's two screens, its sound kept in a
-# file: each posture Android's and the display its screen's; a second of
-# a tone played on its sound card in the file; and beside it a phone
-# whose outer screen is larger than its inner one, refused.
+# file: open as it boots, its outer screen the taller; each posture
+# Android's and the display its screen's; a second of a tone played on its
+# sound card in the file; and beside it a phone whose outer screen is too
+# small to be one, refused.
 printf '%s\n' "(machine (backend mobile) (source \"$source\") (memory \"3G\") (hostname \"fold\")" \
-	'  (tuning (mobile (width 1768) (height 2268) (density 420) (fold (width 832) (height 2268))' \
+	'  (tuning (mobile (width 1768) (height 2208) (density 420) (fold (width 832) (height 2268))' \
 	'    (speaker "./heard.wav") (microphone tone))))' > "$root/fold.conf"
 timeout 900 "$hull" run -f fold.conf > "$root/fold.out" 2>&1 &
 folding=$!
@@ -550,6 +551,9 @@ posture() { # WANTED WORDS...: the console's words, then Android's posture and d
 	done
 	printf '%s\n' "$is"
 }
+says "open as it boots, the inner screen" \
+	"$(timeout 60 "$hull" exec fold -- sh -c 'dumpsys window displays | grep -oE "cur=[0-9x]+" | head -1' 2>&1)" \
+	'cur=1768x2208'
 says "folded, the outer screen" "$(posture '1 cur=832x2268' fold)" '1 cur=832x2268'
 # In hull-gui's Screen tab that screen alone, and a click on it there: at
 # the window's (566, 340), which is (416, 1140) of the outer screen's 832
@@ -579,8 +583,8 @@ $(cat "$root/fold-gui.log")"
 fi
 says "its microphone's tone asked of its sound driver" \
 	"$(timeout 60 "$hull" exec fold -- getprop ro.boot.audio.tinyalsa.simulate_input 2>&1)" '1'
-says "unfolded, the inner one" "$(posture '3 cur=1768x2268' unfold)" '3 cur=1768x2268'
-says "half open, the inner one" "$(posture '2 cur=1768x2268' posture 2)" '2 cur=1768x2268'
+says "unfolded, the inner one" "$(posture '3 cur=1768x2208' unfold)" '3 cur=1768x2208'
+says "half open, the inner one" "$(posture '2 cur=1768x2208' posture 2)" '2 cur=1768x2208'
 says "closed by its posture's number, the outer one" "$(posture '1 cur=832x2268' posture 1)" '1 cur=832x2268'
 python3 -I -c '
 import math, struct, sys, wave
@@ -601,9 +605,9 @@ v = struct.unpack("<%dh" % (len(data) // 2), data[:len(data) // 2 * 2])
 print(sum(1 for x in v if abs(x) > 5000))' "$root/heard.wav" 2>&1)
 [ "$out" -gt 1000 ] 2> /dev/null || fail "what the phone played is in its file" "$out
 $(cat "$root/play.out")"
-sed 's/(fold (width 832)/(fold (width 1900)/' "$root/fold.conf" > "$root/badfold.conf"
-says "an outer screen larger than the inner is refused" "$(timeout 60 "$hull" run -f badfold.conf 2>&1)" \
-	'no wider nor taller'
+sed 's/(fold (width 832)/(fold (width 83)/' "$root/fold.conf" > "$root/badfold.conf"
+says "an outer screen too small is refused" "$(timeout 60 "$hull" run -f badfold.conf 2>&1)" \
+	'240 to 7680 pixels a side'
 printf '(machine (backend mobile) (source "%s") (tuning (mobile (width 1080))) (command "true"))\n' \
 	"$source" > "$root/halfscreen.conf"
 says "a width without a height is refused" "$(timeout 60 "$hull" run -f halfscreen.conf 2>&1)" \

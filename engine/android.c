@@ -606,16 +606,12 @@ static const char *read_plan(hull_machine *m, const hull_sexpr_doc *doc,
 	    m->density > 1000u || (m->density != 0u && m->density < 100u))
 		return "a phone's screen is 240 to 7680 pixels a side, at 100 to 1000 dots per inch";
 	if (m->fold_width != 0u) {
-		/* The emulator has one display and shows a part of it folded. */
 		if (m->width == 0u)
 			return "a folding phone gives both its screens: (width W) and (height H) the inner "
 			       "one's, and (fold (width W) (height H)) the outer one's";
-		if (m->fold_width < 240u || m->fold_height < 240u || m->fold_width > m->width ||
-		    m->fold_height > m->height)
-			return "a folded phone's screen is 240 pixels a side at least, and no wider nor taller "
-			       "than its inner one, which the emulator shows a part of: a Galaxy Z Fold's, a "
-			       "little taller outside, is (width 1768) (height 2268) (fold (width 832) (height "
-			       "2268))";
+		if (m->fold_width < 240u || m->fold_height < 240u || m->fold_width > 7680u ||
+		    m->fold_height > 7680u)
+			return "a folded phone's screen is 240 to 7680 pixels a side";
 	}
 	if (!m->direct && m->state != NULL)
 		return "(tuning (mobile (state ...))) keeps a phone's data, which (mutable direct) asks "
@@ -1011,6 +1007,45 @@ static const char *make_cuttlefish_dir(hull_machine *m)
 
 /* The machine's directory under the user's runtime directory: home/,
  * tmp/ and the AVD, avd/hull.ini and avd/hull.avd/config.ini. */
+/* The emulator's one display: a folding phone's is as wide and as tall as
+ * the larger of its two screens, each shown as a part of it, a Galaxy Z
+ * Fold's outer one being the taller and its inner one the wider. */
+static unsigned long display_width(const hull_machine *m)
+{
+	unsigned long width = m->width != 0u ? m->width : 1080u;
+
+	return m->fold_width > width ? m->fold_width : width;
+}
+
+static unsigned long display_height(const hull_machine *m)
+{
+	unsigned long height = m->height != 0u ? m->height : 2400u;
+
+	return m->fold_height > height ? m->fold_height : height;
+}
+
+/* A folding phone's screen, shut or open, as `wm size` takes it: "reset"
+ * where it is the whole display. Left beside the frame's link too, for
+ * hull-gui, whose frame is the whole display's still. */
+static void show_screen(const hull_machine *m, int shut, char *size, size_t cap)
+{
+	char beside[4400];
+	int  whole = !shut && display_width(m) == m->width && display_height(m) == m->height;
+
+	if (whole)
+		snprintf(size, cap, "reset");
+	else
+		snprintf(size, cap, "%lux%lu", shut ? m->fold_width : m->width,
+		         shut ? m->fold_height : m->height);
+	if (m->screen_link[0] == '\0')
+		return;
+	snprintf(beside, sizeof beside, "%s.size", m->screen_link);
+	if (whole)
+		unlink(beside);
+	else
+		(void)!write_file(beside, size);
+}
+
 static const char *make_dir(hull_machine *m)
 {
 	const char     *runtime = getenv("XDG_RUNTIME_DIR");
@@ -1074,7 +1109,7 @@ static const char *make_dir(hull_machine *m)
 	         "hw.gps=yes\nhw.battery=yes\nhw.camera.back=emulated\nhw.camera.front=emulated\n"
 	         "fastboot.forceColdBoot=yes\n",
 	         m->abi, m->abi, m->image, m->tag,
-	         m->width != 0u ? m->width : 1080u, m->height != 0u ? m->height : 2400u,
+	         display_width(m), display_height(m),
 	         m->density != 0u ? m->density : 420u,
 	         m->memory_mib != 0u ? m->memory_mib : 4096u, m->cpus != 0u ? m->cpus : 4u, m->gpu);
 	if (m->fold_width != 0u) {
@@ -1092,7 +1127,7 @@ static const char *make_dir(hull_machine *m)
 		         "hw.sensor.hinge.fold_to_displayRegion.0.1_at_posture=1\n"
 		         "hw.displayRegion.0.1.xOffset=0\nhw.displayRegion.0.1.yOffset=0\n"
 		         "hw.displayRegion.0.1.width=%lu\nhw.displayRegion.0.1.height=%lu\n",
-		         m->width / 2u, m->height, m->fold_width, m->fold_height);
+		         display_width(m) / 2u, display_height(m), m->fold_width, m->fold_height);
 	}
 	snprintf(path, sizeof path, "%s/config.ini", avd);
 	if (write_file(path, text) != 0)
@@ -1909,6 +1944,7 @@ static void *run_machine(void *arg)
 	char              said[64];
 	int               booted = 0;
 	int               code = -1;
+	char              size[48];
 
 	clock_gettime(CLOCK_MONOTONIC, &started);
 	/* The frame's link from the start, so that hull-gui shows the boot:
@@ -1946,6 +1982,14 @@ static void *run_machine(void *arg)
 		if (adb(m, said, sizeof said, boot_args) == 0 && said[0] == '1') {
 			booted = 1;
 			pthread_mutex_lock(&m->lock);
+			/* Open as it boots, and that screen is not the whole
+			 * display: said before anything runs in it. */
+			if (m->fold_width != 0u) {
+				const char *const size_args[] = { "shell", "wm", "size", size, NULL };
+
+				show_screen(m, 0, size, sizeof size);
+				adb(m, NULL, 0u, size_args);
+			}
 			m->booted = 1;
 			pthread_mutex_unlock(&m->lock);
 			break;
@@ -3294,19 +3338,7 @@ static hull_status android_exec(hull_core *core, hull_machine *m, hull_buf spec,
 		 * then the outer screen's size or the inner one's, which the
 		 * emulator leaves to its window, and this has none. */
 		if (moves && m->fold_width != 0u) {
-			char beside[4400];
-
-			if (shut)
-				snprintf(size, sizeof size, "%lux%lu", m->fold_width, m->fold_height);
-			else
-				snprintf(size, sizeof size, "reset");
-			/* And beside the frame's link, for hull-gui, whose frame is
-			 * the whole display's still. */
-			snprintf(beside, sizeof beside, "%s.size", m->screen_link);
-			if (m->screen_link[0] != '\0' && !shut)
-				unlink(beside);
-			else if (m->screen_link[0] != '\0')
-				(void)!write_file(beside, size);
+			show_screen(m, shut, size, sizeof size);
 			snprintf(bin, sizeof bin, "/bin/sh");
 			n = 0u;
 			argv[n++] = "sh";

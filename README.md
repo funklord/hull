@@ -622,7 +622,7 @@ exit status the run's end.
   ANDROID_SERIAL=ADDRESS:5555`.
 - `(tuning (mobile (width 1080) (height 1920) (density 420)))` gives it
   a screen of the shape you test for, and `(fold (width 832) (height
-  2268))` beside an inner screen of 1768 by 2268 makes it a phone that
+  2268))` beside an inner screen of 1768 by 2208 makes it a phone that
   folds like a Galaxy Z Fold: `hull exec ID -- emu fold`, `emu unfold`.
 - `(tuning (mobile (speaker "./heard.wav")))` keeps what it plays, and
   `(microphone tone)` gives an app that records a steady tone to hear,
