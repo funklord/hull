@@ -1028,16 +1028,32 @@ DEB_DIR       ?= $(BUILD_DIR)/deb
 DEB_BUILD_DIR ?= build-deb
 DEB_PACKAGES   = hull hull-dbgsym hull-gui hull-gui-dbgsym
 
+# debian/files, which dpkg-buildpackage appends to, would list every earlier
+# build's packages; DEB_DIR keeps this version's alone, an earlier one's
+# removed by its packages' names. And the program has to say the version,
+# so each packaged program is asked: a check of VERSION against the
+# changelog passes while a binary says the last number.
 deb:
-	rm -f debian/debhelper-build-stamp
+	rm -f debian/debhelper-build-stamp debian/files
 	rm -rf debian/.debhelper
 	env -u CFLAGS -u LDFLAGS dpkg-buildpackage -b -us -uc -nc
 	@mkdir -p '$(DEB_DIR)'
+	@rm -f $(foreach p,$(DEB_PACKAGES),'$(DEB_DIR)'/$(p)_*.deb) \
+	       '$(DEB_DIR)'/hull_*.buildinfo '$(DEB_DIR)'/hull_*.changes
 	@for f in $(foreach p,$(DEB_PACKAGES),../$(p)_$(VERSION)_*.deb) \
 	          ../hull_$(VERSION)_*.buildinfo ../hull_$(VERSION)_*.changes; do \
 		[ -e "$$f" ] && mv -f "$$f" '$(DEB_DIR)/' || true; \
 	done
 	@ls -1 '$(DEB_DIR)'/*.deb
+	@check='$(DEB_BUILD_DIR)/version-check'; rm -rf "$$check"; mkdir -p "$$check" && \
+	dpkg-deb -x '$(DEB_DIR)'/hull_$(VERSION)_*.deb "$$check" && \
+	dpkg-deb -x '$(DEB_DIR)'/hull-gui_$(VERSION)_*.deb "$$check" && \
+	for p in hull hull-gui; do \
+		said=$$(QT_QPA_PLATFORM=offscreen timeout 20 "$$check/usr/libexec/hull/$$p" --version | head -n 1); \
+		[ "$$said" = "$$p $(VERSION)" ] || \
+			{ echo "deb: the packaged $$p says '$$said', VERSION $(VERSION)" >&2; exit 1; }; \
+		echo "deb: $$said"; \
+	done; rm -rf "$$check"
 
 # The package's own object tree, by its name; what debian/rules clean
 # runs, so a bare dpkg-buildpackage leaves the plain build alone.
