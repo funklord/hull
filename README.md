@@ -989,6 +989,12 @@ hull manifest show app/2             # a tree as readable text, an entry a line
 hull gc
 ```
 
+- Layers may be gzip, zstd or plain tar.
+- Behind a proxy, `https_proxy` (or `HTTPS_PROXY`) names it, as for
+  docker: `http://[USER:PASSWORD@]HOST:PORT`. `no_proxy` lists names to
+  reach directly, and loopback is never proxied. The kernel, sshd and
+  other fetches go the same way.
+
 A disc becomes plain files the same way, and comes back byte for byte:
 `hull media import game.iso cd/` writes the disc's tree to `cd/files`, and
 everything a tree cannot hold to `cd/quirks`, found by diffing rather than

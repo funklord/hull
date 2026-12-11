@@ -83,7 +83,7 @@ make_cert() { # NAME SAN
 }
 timeout 30 openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:P-256 -nodes -days 1 \
 	-subj /CN=hull-test-ca -keyout "$root/ca.key" -out "$root/ca.pem" 2> /dev/null &&
-	make_cert registry 'IP:127.0.0.1,DNS:localhost' &&
+	make_cert registry 'IP:127.0.0.1,DNS:localhost,DNS:registry.invalid,DNS:auth.invalid' &&
 	make_cert wrong 'DNS:wrong.invalid' ||
 	{ echo "pull_test: the test's certificates could not be made" >&2; exit 2; }
 # And a CA nobody signed the registry with.
@@ -103,13 +103,13 @@ wrong_server=$!
 # Each stopped at the end by its pid, timeout's, which passes the TERM on;
 # the pid's command is read again first, in case it has gone to another.
 stop_servers() {
-	for pid in $server $wrong_server ${plain_server:-} ${far_server:-}; do
+	for pid in $server $wrong_server ${plain_server:-} ${far_server:-} ${proxy_server:-}; do
 		if [ -r "/proc/$pid/cmdline" ] &&
 		   tr '\0' ' ' < "/proc/$pid/cmdline" | grep -q '^timeout .*registry\.py serve'; then
 			kill "$pid" 2> /dev/null
 		fi
 	done
-	wait "$server" "$wrong_server" ${plain_server:-} ${far_server:-} 2> /dev/null
+	wait "$server" "$wrong_server" ${plain_server:-} ${far_server:-} ${proxy_server:-} 2> /dev/null
 }
 trap stop_servers EXIT
 tries=0
@@ -480,6 +480,45 @@ cases=$((cases + 1))
 same=$(diff -r --no-dereference "$root/outg" "$root/outz" 2>&1) ||
 	fail "a zstd layer unpacked to another tree than its gzip twin" "$same"
 expect 1 'linux/s390x, linux/ppc64le' "$hull" pull "$bad:elsewhere"
+
+# HTTPS_PROXY, as Go reads it and so docker: a registry by a name, here one
+# the test's proxy sends to the registry's loopback port, is reached by the
+# proxy's CONNECT, and TLS is the registry's own through it. Loopback never
+# goes by the proxy; NO_PROXY's names do not; a proxy's 407 says how to give
+# credentials, which go as Basic, percent-decoded; a 403 is said; a proxy
+# of another kind is refused before anything is dialled.
+mkdir -p "$root/proxy"
+(exec timeout -k 2 300 python3 "$here/registry.py" serve-proxy "$root/proxy" 2> "$root/proxy.err") &
+proxy_server=$!
+tries=0
+until [ -s "$root/proxy/proxy-port" ] || [ "$tries" -ge 40 ]; do
+	tries=$((tries + 1))
+	sleep 0.25
+done
+pport=$(cat "$root/proxy/proxy-port" 2> /dev/null)
+via="http://127.0.0.1:$pport"
+expect 0 "^proxied/1 sha256:[0-9a-f]{64}\$" \
+	env https_proxy="$via" "$hull" pull "registry.invalid:$port/test/image:1" proxied/1
+check "the pull went by the proxy's CONNECT" \
+	grep -qx "CONNECT registry.invalid:$port HTTP/1.1|" "$root/proxy/proxy.log"
+expect 1 '' "$hull" diff "$image" proxied/1
+cases=$((cases + 1))
+[ "$out" = provenance ] || fail "a pull by the proxy is another tree" "$out"
+: > "$root/proxy/proxy.log"
+expect 0 '' env HTTPS_PROXY="$via" "$hull" pull "$image" proxied/2
+expect 1 'registry\.invalid' env https_proxy="$via" no_proxy="example.org, .invalid" \
+	"$hull" pull "registry.invalid:$port/test/image:1"
+check "loopback and NO_PROXY's names went by no proxy" [ ! -s "$root/proxy/proxy.log" ]
+expect 1 "the proxy 127\\.0\\.0\\.1:$pport: answered 407 to CONNECT auth\\.invalid:$port, wanting credentials" \
+	env https_proxy="$via" "$hull" pull "auth.invalid:$port/test/image:1"
+expect 0 '' env https_proxy="http://u%40x:p@127.0.0.1:$pport/" \
+	"$hull" pull "auth.invalid:$port/test/image:1" proxied/3
+check "the credentials went as Basic" \
+	grep -qx "CONNECT auth.invalid:$port HTTP/1.1|Basic dUB4OnA=" "$root/proxy/proxy.log"
+expect 1 "answered 403 to CONNECT denied\\.invalid:$port\$" \
+	env https_proxy="127.0.0.1:$pport" "$hull" pull "denied.invalid:$port/test/image:1"
+expect 1 'HTTPS_PROXY: names a proxy of a kind hull does not speak' \
+	env https_proxy=socks5://127.0.0.1:1 "$hull" pull "registry.invalid:$port/test/image:1"
 expect 1 'the image is for s390x' "$hull" pull "$bad:foreign"
 # An image of another arch alone: refused by a plain pull, which narrows
 # to the host's, saying the one there is; fetched by --arch; and run as

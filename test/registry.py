@@ -5,6 +5,12 @@
     registry.py serve DIR CERT KEY     serve them on 127.0.0.1, its port to DIR/port
     registry.py serve DIR plain - ADDRESS NAME
                                        the same in plain HTTP on ADDRESS, to DIR/NAME
+    registry.py serve-proxy DIR        an HTTP proxy's CONNECT on 127.0.0.1, its port
+                                       to DIR/proxy-port, each tunnel to 127.0.0.1
+                                       whatever host it names; each request's line
+                                       and Proxy-Authorization to DIR/proxy.log; a
+                                       host denied.* answered 403, auth.* 407 unless
+                                       credentials came
 
 It speaks enough of the distribution spec to be pulled from, and as a real
 registry does: a manifest wants a bearer token, which /token gives for the
@@ -410,8 +416,81 @@ def serve(root, cert, key, address="127.0.0.1", name="port"):
 	server.serve_forever()
 
 
+def serve_proxy(root):
+	import socket
+
+	listener = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+	listener.bind(("127.0.0.1", 0))
+	listener.listen(16)
+	log = open(os.path.join(root, "proxy.log"), "a", buffering=1)
+	lock = threading.Lock()
+
+	def pump(a, b):
+		try:
+			while True:
+				data = a.recv(65536)
+				if not data:
+					break
+				b.sendall(data)
+		except OSError:
+			pass
+		finally:
+			for s in (a, b):
+				try:
+					s.shutdown(socket.SHUT_RDWR)
+				except OSError:
+					pass
+
+	def one(client):
+		head = b""
+		while b"\r\n\r\n" not in head and len(head) < 16384:
+			data = client.recv(1)
+			if not data:
+				client.close()
+				return
+			head += data
+		lines = head.decode("latin-1").split("\r\n")
+		auth = [l.split(":", 1)[1].strip() for l in lines if l.lower().startswith("proxy-authorization:")]
+		with lock:
+			log.write("%s|%s\n" % (lines[0], auth[0] if auth else ""))
+		parts = lines[0].split()
+		if len(parts) != 3 or parts[0] != "CONNECT":
+			client.sendall(b"HTTP/1.1 405 Method Not Allowed\r\n\r\n")
+			client.close()
+			return
+		host, _, port = parts[1].rpartition(":")
+		if host.startswith("denied."):
+			client.sendall(b"HTTP/1.1 403 Forbidden\r\n\r\n")
+			client.close()
+			return
+		if host.startswith("auth.") and not auth:
+			client.sendall(b"HTTP/1.1 407 Proxy Authentication Required\r\n\r\n")
+			client.close()
+			return
+		try:
+			far = socket.create_connection(("127.0.0.1", int(port)), timeout=10)
+		except (OSError, ValueError):
+			client.sendall(b"HTTP/1.1 502 Bad Gateway\r\n\r\n")
+			client.close()
+			return
+		far.settimeout(None)
+		client.sendall(b"HTTP/1.1 200 Connection established\r\n\r\n")
+		threading.Thread(target=pump, args=(far, client), daemon=True).start()
+		pump(client, far)
+
+	with open(os.path.join(root, "proxy-port.new"), "w") as f:
+		f.write("%d\n" % listener.getsockname()[1])
+	os.rename(os.path.join(root, "proxy-port.new"), os.path.join(root, "proxy-port"))
+	threading.Thread(target=lambda: (time.sleep(300), os._exit(0)), daemon=True).start()
+	while True:
+		client, _ = listener.accept()
+		threading.Thread(target=one, args=(client,), daemon=True).start()
+
+
 if __name__ == "__main__":
 	if sys.argv[1] == "build":
 		build(*sys.argv[2:5])
+	elif sys.argv[1] == "serve-proxy":
+		serve_proxy(sys.argv[2])
 	else:
 		serve(*sys.argv[2:])

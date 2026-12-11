@@ -22,6 +22,7 @@
 #include <unistd.h>
 
 #include <openssl/err.h>
+#include <openssl/evp.h>
 #include <openssl/ssl.h>
 #include <openssl/x509v3.h>
 
@@ -267,6 +268,228 @@ static void remember_plain(const url *u)
 	next++;
 }
 
+/* --- a proxy ------------------------------------------------------------ */
+
+/*
+ * HTTPS_PROXY, as Go's net/http reads it, which is docker's reading too:
+ * https_proxy or HTTPS_PROXY, an http:// proxy, or host:port taken as one,
+ * user:password in it sent as Basic; NO_PROXY's names are reached directly,
+ * and so is loopback, always, which no proxy can reach for us. TLS goes
+ * through the proxy's CONNECT tunnel to the registry, held to the
+ * registry's certificate as without one: the proxy sees a name and bytes.
+ */
+typedef struct proxy {
+	url  at;
+	char basic[700];  /* base64 of user:password, or empty */
+	char text[96];    /* how it is named in a refusal */
+} proxy;
+
+static const char *either_env(const char *lower, const char *upper)
+{
+	const char *value = getenv(lower);
+
+	if (value == NULL || value[0] == '\0')
+		value = getenv(upper);
+	return value != NULL && value[0] != '\0' ? value : NULL;
+}
+
+static int is_loopback_name(const char *host)
+{
+	struct in_addr  four;
+	struct in6_addr six;
+	size_t          n = strlen(host);
+
+	if (strcasecmp(host, "localhost") == 0 ||
+	    (n > 10u && strcasecmp(host + n - 10u, ".localhost") == 0))
+		return 1;
+	if (inet_pton(AF_INET, host, &four) == 1)
+		return (ntohl(four.s_addr) >> 24) == 127u;
+	return inet_pton(AF_INET6, host, &six) == 1 && IN6_IS_ADDR_LOOPBACK(&six);
+}
+
+/* Whether one NO_PROXY entry, `entry` of `n` bytes, names the host. */
+static int no_proxy_entry(const char *entry, size_t n, const url *u)
+{
+	char           name[300];
+	char          *colon;
+	char          *slash;
+	struct in_addr net;
+	struct in_addr host;
+	size_t         hn = strlen(u->host);
+	int            subdomains_only = 0;
+
+	while (n > 0u && (*entry == ' ' || *entry == '\t'))
+		entry++, n--;
+	while (n > 0u && (entry[n - 1u] == ' ' || entry[n - 1u] == '\t'))
+		n--;
+	if (n == 0u || n >= sizeof name)
+		return 0;
+	memcpy(name, entry, n);
+	name[n] = '\0';
+	if (strcmp(name, "*") == 0)
+		return 1;
+	/* An IPv4 network, 10.0.0.0/8. */
+	if ((slash = strchr(name, '/')) != NULL) {
+		long bits = strtol(slash + 1, NULL, 10);
+
+		*slash = '\0';
+		if (bits < 0 || bits > 32 || inet_pton(AF_INET, name, &net) != 1 ||
+		    inet_pton(AF_INET, u->host, &host) != 1)
+			return 0;
+		return bits == 0 || ((ntohl(net.s_addr) ^ ntohl(host.s_addr)) >> (32 - bits)) == 0u;
+	}
+	/* A port, where given, must be the URL's. */
+	if ((colon = strrchr(name, ':')) != NULL && strchr(name, ':') == colon) {
+		*colon = '\0';
+		if (strcmp(colon + 1, u->port) != 0)
+			return 0;
+	}
+	if (name[0] == '*' && name[1] == '.')
+		memmove(name, name + 1, strlen(name));
+	if (name[0] == '.') {
+		subdomains_only = 1;
+		memmove(name, name + 1, strlen(name));
+	}
+	n = strlen(name);
+	if (n == 0u)
+		return 0;
+	if (!subdomains_only && strcasecmp(u->host, name) == 0)
+		return 1;
+	return hn > n && u->host[hn - n - 1u] == '.' && strcasecmp(u->host + hn - n, name) == 0;
+}
+
+static int no_proxy_names(const url *u)
+{
+	const char *list = either_env("no_proxy", "NO_PROXY");
+
+	while (list != NULL && *list != '\0') {
+		const char *comma = strchr(list, ',');
+		size_t      n = comma != NULL ? (size_t)(comma - list) : strlen(list);
+
+		if (no_proxy_entry(list, n, u))
+			return 1;
+		list = comma != NULL ? comma + 1 : NULL;
+	}
+	return 0;
+}
+
+static void unpercent(char *text)
+{
+	char *to = text;
+
+	for (const char *p = text; *p != '\0'; p++) {
+		unsigned value;
+
+		if (p[0] == '%' && sscanf(p + 1, "%2x", &value) == 1 && p[1] != '\0' && p[2] != '\0') {
+			*to++ = (char)value;
+			p += 2;
+		} else {
+			*to++ = *p;
+		}
+	}
+	*to = '\0';
+}
+
+/* The proxy for `u`, into `out`: 1, 0 where it is reached directly, or -1
+ * with `why` where HTTPS_PROXY names nothing this can use. */
+static int proxy_for(const url *u, proxy *out, char *why, size_t cap)
+{
+	const char *given = either_env("https_proxy", "HTTPS_PROXY");
+	char        text[1024];
+	char        credentials[512] = "";
+	char       *at;
+	char       *rest;
+	char       *end;
+
+	memset(out, 0, sizeof *out);
+	if (given == NULL || is_loopback_name(u->host) || no_proxy_names(u))
+		return 0;
+	if (strstr(given, "://") != NULL && strncmp(given, "http://", 7u) != 0)
+		return say(why, cap, "HTTPS_PROXY",
+		           "names a proxy of a kind hull does not speak; an http:// one is");
+	if (snprintf(text, sizeof text, "%s", strncmp(given, "http://", 7u) == 0 ? given + 7 : given) >=
+	    (int)sizeof text)
+		return say(why, cap, "HTTPS_PROXY", "is too long");
+	if ((end = strchr(text, '/')) != NULL)
+		*end = '\0';
+	rest = text;
+	if ((at = strrchr(text, '@')) != NULL) {
+		*at = '\0';
+		if (strlen(text) >= sizeof credentials)
+			return say(why, cap, "HTTPS_PROXY", "has credentials too long");
+		memcpy(credentials, text, strlen(text) + 1u);
+		unpercent(credentials);
+		rest = at + 1;
+	}
+	snprintf(out->text, sizeof out->text, "the proxy %.80s", rest);
+	{
+		/* Its host and port read as a URL's; dialled, never spoken TLS to,
+		 * and port 80 unless given, as Go's. */
+		char spelled[sizeof text + 16u];
+
+		snprintf(spelled, sizeof spelled, "https://%s/", rest);
+		if (parse_url(spelled, &out->at) != 0)
+			return say(why, cap, "HTTPS_PROXY", "is not host:port");
+		if (!out->at.port_given)
+			strcpy(out->at.port, "80");
+	}
+	if (credentials[0] != '\0')
+		EVP_EncodeBlock((unsigned char *)out->basic, (const unsigned char *)credentials,
+		                (int)strlen(credentials));
+	return 1;
+}
+
+/* A connection to `u` through `p`'s CONNECT: the socket, or -1 with `why`. */
+static int tunnel(const proxy *p, const url *u, char *why, size_t cap)
+{
+	char   request[1200];
+	char   answer[8192];
+	size_t have = 0u;
+	int    fd;
+	int    length;
+	int    status = 0;
+
+	if ((fd = dial(&p->at, why, cap)) < 0)
+		return -1;
+	length = snprintf(request, sizeof request,
+	                  "CONNECT %s:%s HTTP/1.1\r\nHost: %s:%s\r\n%s%s%s\r\n", u->host, u->port,
+	                  u->host, u->port, p->basic[0] != '\0' ? "Proxy-Authorization: Basic " : "",
+	                  p->basic, p->basic[0] != '\0' ? "\r\n" : "");
+	if (length <= 0 || length >= (int)sizeof request ||
+	    send(fd, request, (size_t)length, MSG_NOSIGNAL) != length) {
+		close(fd);
+		return say(why, cap, p->text, "could not be asked for a tunnel");
+	}
+	/* A byte at a time, so that nothing of the tunnel's is read here. */
+	while (have + 1u < sizeof answer) {
+		ssize_t got = recv(fd, answer + have, 1u, 0);
+
+		if (got < 0 && errno == EINTR)
+			continue;
+		if (got <= 0)
+			break;
+		have++;
+		answer[have] = '\0';
+		if (have >= 4u && memcmp(answer + have - 4u, "\r\n\r\n", 4u) == 0)
+			break;
+	}
+	answer[have] = '\0';
+	if (have < 4u || memcmp(answer + have - 4u, "\r\n\r\n", 4u) != 0 ||
+	    sscanf(answer, "HTTP/1.%*1[01] %d", &status) != 1) {
+		close(fd);
+		return say(why, cap, p->text, "did not answer its CONNECT");
+	}
+	if (status != 200) {
+		char detail[400];
+
+		close(fd);
+		snprintf(detail, sizeof detail, "answered %d to CONNECT %s:%s%s", status, u->host, u->port,
+		         status == 407 ? ", wanting credentials: http://USER:PASSWORD@HOST:PORT" : "");
+		return say(why, cap, p->text, detail);
+	}
+	return fd;
+}
+
 /*
  * The connection. TLS always, but for one case, docker's: a registry on this
  * machine's loopback, every hull machine's address being there, may speak
@@ -280,6 +503,8 @@ static int open_conn(conn *c, const url *u, char *why, size_t cap)
 {
 	SSL_CTX        *ctx = context();
 	struct in6_addr address;
+	proxy           through;
+	int             proxied = 0;
 	int             spoke_tls = 0;
 	int             connected;
 	int             literal = inet_pton(AF_INET, u->host, &address) == 1 ||
@@ -289,7 +514,10 @@ static int open_conn(conn *c, const url *u, char *why, size_t cap)
 	c->fd = -1;
 	if (ctx == NULL)
 		return say(why, cap, "TLS", "the host's trust store could not be read");
-	if ((c->fd = dial(u, why, cap)) < 0)
+	if (!u->plain && !(plain_allowed && known_plain(u)) &&
+	    (proxied = proxy_for(u, &through, why, cap)) < 0)
+		return -1;
+	if ((c->fd = proxied ? tunnel(&through, u, why, cap) : dial(u, why, cap)) < 0)
 		return -1;
 	if (u->plain || (plain_allowed && known_plain(u))) {
 		c->plain = 1;
@@ -311,7 +539,8 @@ static int open_conn(conn *c, const url *u, char *why, size_t cap)
 	SSL_set_msg_callback(c->ssl, NULL);
 	SSL_set_msg_callback_arg(c->ssl, NULL);
 	if (!connected || SSL_get_verify_result(c->ssl) != X509_V_OK) {
-		if (plain_allowed && !spoke_tls && peer_is_loopback(c->fd)) {
+		/* Through a proxy the peer is the proxy, however near. */
+		if (plain_allowed && !proxied && !spoke_tls && peer_is_loopback(c->fd)) {
 			ERR_clear_error();
 			SSL_free(c->ssl);
 			close(c->fd);
