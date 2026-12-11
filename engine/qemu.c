@@ -1734,7 +1734,11 @@ static const char *find_modules(const char *modules, const char *const *extra,
 			unsigned n = 0u;
 
 			snprintf(copy, sizeof copy, "%s", lines[i]);
-			colon = strchr(copy, ':');
+			/* A line longer than the copy may have lost its colon. */
+			if ((colon = strchr(copy, ':')) == NULL) {
+				reason = "a line of the kernel's modules.dep is too long to read";
+				break;
+			}
 			*colon = '\0';
 			for (char *word = strtok(colon + 1, " "); word != NULL && n < MAX_MODULES;
 			     word = strtok(NULL, " "))

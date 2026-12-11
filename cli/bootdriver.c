@@ -149,7 +149,7 @@ int hull_boot_driver(const char *image, const char *kind, int discard_state, cha
 	const char *const       *drivers;
 	char                     dir[] = "/tmp/hull-boot-driver-XXXXXX";
 	char                     hive[64], reg[64], script[2048], device[64] = "";
-	char                    *out = malloc(OUT_CAP);
+	char                    *out = NULL;
 	char                    *text = NULL;
 	int                      probe = -1, result = -1, found = 0;
 	unsigned long            current = 0u;
@@ -161,7 +161,7 @@ int hull_boot_driver(const char *image, const char *kind, int discard_state, cha
 		drivers = ide;
 	else
 		return snprintf(why, cap, "the controller is ahci, q35's SATA, or ide, a pc machine's"), -1;
-	if (out == NULL)
+	if ((out = malloc(OUT_CAP)) == NULL)
 		return snprintf(why, cap, "out of memory"), -1;
 	if (access(image, R_OK | W_OK) != 0 || !plain(image)) {
 		free(out);

@@ -847,9 +847,16 @@ static void network(void)
 		say("route", strerror(errno));
 	close(fd);
 	resolv = fopen("/hull/resolv.conf", "w");
-	if (resolv == NULL || fprintf(resolv, "nameserver %s\n", DNS_ADDRESS) < 0 ||
-	    fclose(resolv) != 0)
+	if (resolv == NULL) {
 		say("resolv.conf", strerror(errno));
+	} else {
+		/* Closed whether or not the line went: a failed write is no
+		 * reason to hold the file. */
+		int wrote = fprintf(resolv, "nameserver %s\n", DNS_ADDRESS) >= 0;
+
+		if (fclose(resolv) != 0 || !wrote)
+			say("resolv.conf", strerror(errno));
+	}
 }
 
 /* Mount the share `tag` at `at`: 9p, or under (share virtiofs) virtiofs for
