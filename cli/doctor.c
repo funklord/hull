@@ -178,10 +178,15 @@ static void cgroups(void)
 	char controllers[512] = "";
 
 	if (access("/sys/fs/cgroup/cgroup.controllers", R_OK) != 0) {
-		line("limited", "cpu and memory limits", "no cgroup v2, so cpus and memory go unenforced");
+		line("limited", "cpu and memory limits", "no cgroup v2, so a chroot machine with (cpus) or (memory) is refused");
 		return;
 	}
 	if (read_line("/proc/self/cgroup", own, sizeof own) && strncmp(own, "0::", 3u) == 0) {
+		char *leaf = strrchr(own, '/');
+
+		/* Where a machine's limits have moved this shell aside. */
+		if (leaf != NULL && strcmp(leaf, "/hull-rest") == 0)
+			*leaf = '\0';
 		snprintf(path, sizeof path, "/sys/fs/cgroup%s/cgroup.controllers", own + 3);
 		read_line(path, controllers, sizeof controllers);
 		snprintf(path, sizeof path, "/sys/fs/cgroup%s/cgroup.subtree_control", own + 3);
@@ -196,8 +201,8 @@ static void cgroups(void)
 	 * where it is and where it goes, which is root's, so the user's
 	 * processes must be started in it, as a login or a service is. */
 	line("limited", "cpu and memory limits",
-	     "cgroup v2 is not delegated to this user, so cpus and memory go unenforced on ns and "
-	     "chroot, a vm's holding through qemu's own");
+	     "cgroup v2 is not delegated to this user, so a chroot machine with (cpus) or (memory) is "
+	     "refused unless the user's systemd gives it a scope; a vm's hold, being qemu's own");
 	fix("systemd's user@.service delegates it at login; without systemd, pam_cgfs "
 	    "(apt install libpam-cgfs) in the session's PAM stack does, for a login or an ssh session");
 	fix("for a service with no login, its init script makes a cgroup, chowns it to the user, "

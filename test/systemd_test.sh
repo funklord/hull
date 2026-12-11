@@ -94,6 +94,26 @@ echo "== delegated"
 as timeout -k 2 120 $hull run -f /tmp/s.conf 2>&1
 echo "status=\$?"
 echo "== left=\$(cd /sys/fs/cgroup/delegated && ls -d */ 2> /dev/null)"
+# cpus and memory with no systemd manager to ask: a cgroup of the machine's
+# below the user's own, the shell and the core moved aside for it and back
+# after. 200 MB kept by tail under 64M; two busy loops of 3 s under one
+# CPU, and, the control, under none.
+busy='for i in 1 2; do timeout 3 sh -c "while :; do :; done" & done; wait; times > /dev/shm/busy; tail -1 /dev/shm/busy'
+limited() { # NAME LIMITS COMMAND
+	printf '(machine (source "dir:$tree") (backend chroot) (mutable overlay) (network none) %s\n  (command "/bin/sh" "-c" "%s"))\n' \
+		"\$2" "\$(printf '%s' "\$3" | sed 's/"/\\\\"/g')" > /tmp/l.conf
+	chmod 644 /tmp/l.conf
+	echo "== \$1"
+	as timeout -k 2 60 $hull run -f /tmp/l.conf 2>&1
+	echo "status=\$?"
+	sleep 1
+	echo "== \$1 left=\$(cd /sys/fs/cgroup/delegated && ls -d */ 2> /dev/null) shell=\$(cat /proc/self/cgroup) below=\$(cat /sys/fs/cgroup/delegated/cgroup.subtree_control)"
+}
+echo "+cpu +memory" > /sys/fs/cgroup/cgroup.subtree_control
+limited fits '(memory "64M")' 'head -c 20000000 /dev/zero | tail -c 20000000 | wc -c'
+limited exceeds '(memory "64M")' 'head -c 200000000 /dev/zero | tail -c 200000000 | wc -c'
+limited onecpu '(cpus 1)' "\$busy"
+limited anycpu '' "\$busy"
 # Kept, its core killed, taken back by the next and stopped: the next
 # core removes the machine's cgroup, which only the first made.
 mkdir -p /tmp/run4 && chown $uid:$gid /tmp/run4 && chmod 700 /tmp/run4
@@ -156,6 +176,22 @@ printf '%s\n' "$kept" | grep -q '^kept .*running' &&
 	printf '%s\n' "$kept" | grep -qx 'keptcgroups=1' &&
 	printf '%s\n' "$out" | grep -qx '== keptleft=' ||
 	fail "a kept systemd machine's cgroup was left when a later core stopped it" "$out"
+# The limits hold, and the cgroup is as it was found after each.
+part() { printf '%s\n' "$out" | sed -n "/^== $1\$/,/^== $1 left=/p"; }
+cases=$((cases + 1))
+part fits | grep -qx '20000000' && part fits | grep -qx 'status=0' ||
+	fail "a machine within its memory did not run in a cgroup of the user's" "$out"
+cases=$((cases + 1))
+part exceeds | grep -qx 'status=[0-9]*' && ! part exceeds | grep -qx '200000000' ||
+	fail "a machine past its memory was not stopped" "$out"
+# times' last line is the children's, user then system: 0m3.01s 0m0.00s.
+busy_of() { part "$1" | sed -n 's/^0m\([0-9]*\)\.[0-9]*s .*/\1/p' | tail -1; }
+cases=$((cases + 1))
+[ "$(busy_of onecpu)" -le 3 ] 2> /dev/null && [ "$(busy_of anycpu)" -ge 5 ] 2> /dev/null ||
+	fail "two loops of 3 s took $(busy_of onecpu) s of one CPU and $(busy_of anycpu) s of any" "$out"
+cases=$((cases + 1))
+[ "$(printf '%s\n' "$out" | grep -cx '== [a-z]* left= shell=0::/delegated below=')" = 4 ] ||
+	fail "the user's cgroup was not put back as it was after a machine with limits" "$out"
 # The control: with no cgroup the user may write, systemd never comes up
 # -- as PID 1 it gives up, ending the machine -- which is what the
 # delegation buys.

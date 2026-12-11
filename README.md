@@ -251,7 +251,8 @@ where nothing else is available, since it needs only user namespaces.
 - Host devices with `(devices …)`, bound in by their nodes, at the host's
   own timing.
 - `cpus` and `memory` as ceilings, by a systemd scope from the user's
-  manager.
+  manager, or with no systemd in a cgroup delegated to the user; where
+  there is neither, `hull doctor` names the fix.
 - Nested namespaces work inside it: `unshare -rn` and rootless tools run
   in a machine.
 - A foreign architecture's tree, `(arch arm64)` (or arm, riscv64,
@@ -727,7 +728,6 @@ hinge, which no emulator has.
   (command "am" "instrument" "-w" "com.example.app.test/androidx.test.runner.AndroidJUnitRunner"))
 ```
 
-| To reach | Do |
 Or leave the file an emulated phone's and name the real one for a run:
 
 ```sh
@@ -738,6 +738,7 @@ hull run -f test.conf --phone R5CT1234567   # the same test on this one
 `--phone` stands for `(source "phone:…") (mutable direct)`, and leaves out
 the emulated phone's `tuning`, `memory` and `cpus`, saying so.
 
+| To reach | Do |
 |---|---|
 | a phone on a cable | Developer options, USB debugging on; answer its question once |
 | one on the network | `adb pair` and `adb connect`, then its name in `adb devices` |

@@ -3945,7 +3945,7 @@ rm -f "$root/home/.config/hull/pools.conf"
 # refused rather than run unlimited. Measured for real where a manager
 # answers on the user's bus.
 conf limited '(cpus 2) (memory "64M") (command "/probe" "read" "/proc/self/cgroup")'
-expect 0 'cpus: native: a systemd scope.s CPUQuota' \
+expect 0 'cpus: native: a systemd scope.s CPUQuota, N CPUs. time a second, or a delegated cgroup.s cpu\.max' \
 	"$hull" plan --explain -f "$root/limited.conf"
 expect 0 'memory: native: a ceiling, a systemd scope.s MemoryMax' \
 	"$hull" plan --explain -f "$root/limited.conf"

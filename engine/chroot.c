@@ -34,6 +34,7 @@
 
 #define _GNU_SOURCE
 
+#include <ctype.h>
 #include <dirent.h>
 #include <errno.h>
 #include <pwd.h>
@@ -250,10 +251,152 @@ static void remove_cgroup_tree(const char *path, unsigned depth)
 	}
 }
 
+/* `text` written to a cgroup's file in one write, as it takes them. */
+static int cgroup_write(const char *dir, const char *file, const char *text)
+{
+	char path[4400];
+	int  fd;
+	int  saved;
+	int  ok;
+
+	if ((size_t)snprintf(path, sizeof path, "%s/%s", dir, file) >= sizeof path ||
+	    (fd = open(path, O_WRONLY | O_CLOEXEC)) < 0)
+		return -1;
+	ok = write(fd, text, strlen(text)) == (ssize_t)strlen(text);
+	saved = errno;
+	close(fd);
+	errno = saved;
+	return ok ? 0 : -1;
+}
+
+/* Whether a cgroup's file of words, cgroup.controllers or its
+ * cgroup.subtree_control, has `word`. */
+static int cgroup_has(const char *dir, const char *file, const char *word)
+{
+	char   path[4400];
+	char   text[512] = "";
+	char  *rest = text;
+	char  *at;
+	FILE  *in;
+
+	if ((size_t)snprintf(path, sizeof path, "%s/%s", dir, file) >= sizeof path ||
+	    (in = fopen(path, "re")) == NULL)
+		return 0;
+	(void)!fgets(text, sizeof text, in);
+	fclose(in);
+	while ((at = strsep(&rest, " \n")) != NULL)
+		if (strcmp(at, word) == 0)
+			return 1;
+	return 0;
+}
+
+/* Every process of cgroup `from` into `to`, again while more are forked
+ * there: 0 once it holds none. */
+static int cgroup_move(const char *from, const char *to)
+{
+	char path[4400];
+
+	if ((size_t)snprintf(path, sizeof path, "%s/cgroup.procs", from) >= sizeof path)
+		return -1;
+	for (int pass = 0; pass < 50; pass++) {
+		char  line[32];
+		int   any = 0;
+		FILE *in = fopen(path, "re");
+
+		if (in == NULL)
+			return -1;
+		while (fgets(line, sizeof line, in) != NULL) {
+			any = 1;
+			line[strcspn(line, "\n")] = '\0';
+			/* One that has ended since is no failure: it is gone from
+			 * the next reading. */
+			if (cgroup_write(to, "cgroup.procs", line) != 0 && errno != ESRCH) {
+				fclose(in);
+				return -1;
+			}
+		}
+		fclose(in);
+		if (!any)
+			return 0;
+	}
+	return -1;
+}
+
+/* Where the processes of a cgroup go while the machines below it have
+ * limits: cgroup v2 gives its children controllers only while it holds no
+ * process itself. */
+#define CGROUP_REST "hull-rest"
+
+static pthread_mutex_t cgroup_lock = PTHREAD_MUTEX_INITIALIZER;
+
+/* A cgroup whose last machine has gone put back as it was found: its
+ * children's controllers off, its processes in it again. Nothing where no
+ * limits had moved them. */
+static void cgroup_settle(const char *base)
+{
+	char           rest[4300];
+	DIR           *list;
+	struct dirent *entry;
+	int            machines = 0;
+	struct stat    st;
+
+	if ((size_t)snprintf(rest, sizeof rest, "%s/" CGROUP_REST, base) >= sizeof rest ||
+	    stat(rest, &st) != 0 || (list = opendir(base)) == NULL)
+		return;
+	while ((entry = readdir(list)) != NULL)
+		machines |= strncmp(entry->d_name, "hull-", 5u) == 0 && isdigit((unsigned char)entry->d_name[5]);
+	closedir(list);
+	if (machines)
+		return;
+	if (cgroup_has(base, "cgroup.subtree_control", "cpu"))
+		cgroup_write(base, "cgroup.subtree_control", "-cpu");
+	if (cgroup_has(base, "cgroup.subtree_control", "memory"))
+		cgroup_write(base, "cgroup.subtree_control", "-memory");
+	if (cgroup_move(rest, base) == 0)
+		rmdir(rest);
+}
+
+/* The core's own cgroup where it is the user's to write -- delegated, as
+ * systemd's Delegate= gives user@.service, pam_cgfs a login and a CI
+ * runner may its jobs: 0 with its path in `base`, or -1. */
+static int own_cgroup(char *base, size_t cap)
+{
+	char  line[4096];
+	char  path[4400];
+	char *leaf;
+	FILE *file = fopen("/proc/self/cgroup", "re");
+	int   found = 0;
+
+	while (file != NULL && !found && fgets(line, sizeof line, file) != NULL)
+		found = strncmp(line, "0::/", 4u) == 0;
+	if (file != NULL)
+		fclose(file);
+	if (!found)
+		return -1;
+	line[strcspn(line, "\n")] = '\0';
+	/* Moved aside by a machine's limits, this core or the shell it came
+	 * from: the cgroup is the one above. */
+	if ((leaf = strrchr(line, '/')) != NULL && strcmp(leaf, "/" CGROUP_REST) == 0)
+		*leaf = '\0';
+	if ((size_t)snprintf(base, cap, "/sys/fs/cgroup%s", strcmp(line + 3, "/") == 0 ? "" : line + 3) >= cap ||
+	    access(base, W_OK) != 0 ||
+	    (size_t)snprintf(path, sizeof path, "%s/cgroup.procs", base) >= sizeof path ||
+	    access(path, W_OK) != 0)
+		return -1;
+	return 0;
+}
+
 static void release(hull_machine *m)
 {
-	if (m->cgroup[0] != '\0')
+	if (m->cgroup[0] != '\0') {
+		char *leaf = strrchr(m->cgroup, '/');
+
+		pthread_mutex_lock(&cgroup_lock);
 		remove_cgroup_tree(m->cgroup, 0u);
+		*leaf = '\0';
+		cgroup_settle(m->cgroup);
+		pthread_mutex_unlock(&cgroup_lock);
+	}
 	m->cgroup[0] = '\0';
 	hull_root_ungrant(m->device, m->device_count, m->devices_dir);
 	hull_hostdev_unclaim(m);
@@ -2973,13 +3116,82 @@ static const char *start_bridge(const hull_machine *m, char *why, size_t cap)
  * is moved into before its workload starts: CPUQuota of N CPUs' time and
  * MemoryMax. A cgroup the user may write is one systemd delegates, so its
  * manager is the rootless way there -- the user's for a core run as the
- * user, the system's for one run as root -- and a host with none on the
- * bus is refused rather than run unlimited. The scope is the init's and
+/* hull-PID below `base`, the machine's init in it: 0, with its path the
+ * machine's to remove, or -1. */
+static int make_cgroup(hull_machine *m, const char *base)
+{
+	char pid_text[24];
+
+	if ((size_t)snprintf(m->cgroup, sizeof m->cgroup, "%s/hull-%ld", base, (long)m->pid) <
+	    sizeof m->cgroup && mkdir(m->cgroup, 0755) == 0) {
+		snprintf(pid_text, sizeof pid_text, "%ld", (long)m->pid);
+		if (cgroup_write(m->cgroup, "cgroup.procs", pid_text) == 0)
+			return 0;
+		rmdir(m->cgroup);
+	}
+	m->cgroup[0] = '\0';
+	return -1;
+}
+
+/*
+ * cpus and memory where no systemd manager is there to ask and the core's
+ * own cgroup is the user's: cpu.max and memory.max of a cgroup of the
+ * machine's below it. The kernel gives children controllers only of a
+ * cgroup holding no process, so those in it, the core and the shell it
+ * came from, wait in a child beside the machines until the last with
+ * limits has gone (cgroup_settle). NULL, or why not.
+ */
+static const char *own_limits(hull_machine *m)
+{
+	const char *why = NULL;
+	char        base[4200];
+	char        rest[4300];
+	char        text[48];
+	int         cpu = m->cpus != 0u;
+	int         memory = m->memory != 0u;
+
+	if (own_cgroup(base, sizeof base) != 0)
+		return "this core's cgroup is not the user's to write";
+	if ((cpu && !cgroup_has(base, "cgroup.controllers", "cpu")) ||
+	    (memory && !cgroup_has(base, "cgroup.controllers", "memory")))
+		return "this core's cgroup is the user's and was given no cpu and memory controllers";
+	pthread_mutex_lock(&cgroup_lock);
+	if ((cpu && !cgroup_has(base, "cgroup.subtree_control", "cpu")) ||
+	    (memory && !cgroup_has(base, "cgroup.subtree_control", "memory"))) {
+		snprintf(text, sizeof text, "%s%s", cpu ? "+cpu" : "", memory ? " +memory" : "");
+		snprintf(rest, sizeof rest, "%s/" CGROUP_REST, base);
+		/* Emptied first, not where the kernel asks for it alone: cpu, a
+		 * threaded controller, it gives with processes there, and then
+		 * lets none into a child. */
+		if ((mkdir(rest, 0755) != 0 && errno != EEXIST) || cgroup_move(base, rest) != 0 ||
+		    cgroup_write(base, "cgroup.subtree_control", text) != 0)
+			why = "the processes in this core's cgroup could not be moved aside for a limit below it";
+	}
+	if (why == NULL && make_cgroup(m, base) != 0)
+		why = "a cgroup could not be made below this core's";
+	if (why == NULL && cpu) {
+		snprintf(text, sizeof text, "%llu 100000", (unsigned long long)m->cpus * 100000ull);
+		if (cgroup_write(m->cgroup, "cpu.max", text) != 0)
+			why = "cpu.max could not be written";
+	}
+	if (why == NULL && memory) {
+		snprintf(text, sizeof text, "%llu", (unsigned long long)m->memory);
+		if (cgroup_write(m->cgroup, "memory.max", text) != 0)
+			why = "memory.max could not be written";
+	}
+	if (why != NULL && m->cgroup[0] == '\0')
+		cgroup_settle(base);
+	pthread_mutex_unlock(&cgroup_lock);
+	return why;
+}
+
+ * user, the system's for one run as root -- and where none is on the bus
+ * and own_limits() cannot either, refused rather than run unlimited. The scope is the init's and
  * what it forks, and ends with the last of them. It is asked for by
  * busctl, and the init's own cgroup read until it is there, since the
  * manager moves it once the call has returned. NULL, or why in `why`.
  */
-static const char *start_limits(const hull_machine *m, char *why, size_t cap)
+static const char *start_limits(hull_machine *m, char *why, size_t cap)
 {
 	char        unit[40];
 	char        pid_text[24];
@@ -3034,8 +3246,12 @@ static const char *start_limits(const hull_machine *m, char *why, size_t cap)
 	argv[n] = NULL;
 	snprintf(count, sizeof count, "%u", properties);
 	if (hull_hostnet_run(argv, said, sizeof said) != 0) {
-		snprintf(why, cap, "cpus and memory are a systemd scope, and the %s manager gave none: %s",
-		         getuid() == 0 ? "system's" : "user's", said);
+		const char *own = m->cpus != 0u || m->memory != 0u ? own_limits(m) : "no limit is asked";
+
+		if (own == NULL)
+			return NULL;
+		snprintf(why, cap, "cpus and memory are a systemd scope, and the %s manager gave none: %s; nor "
+		         "a cgroup of hull's own: %s", getuid() == 0 ? "system's" : "user's", said, own);
 		return why;
 	}
 	{
@@ -3067,8 +3283,7 @@ static const char *start_limits(const hull_machine *m, char *why, size_t cap)
  * A cgroup of the machine's own for an image's init, (init PATH): systemd
  * as PID 1 makes its own cgroups below its cgroup namespace's root, and
  * stops where it may not. Where the core's own cgroup is the user's to
- * write -- delegated, as systemd's Delegate= gives user@.service and a CI
- * runner may give its jobs -- the machine gets hull-PID below it, which
+ * write (own_cgroup) the machine gets hull-PID below it, which
  * the user makes; else the user's manager is asked for a delegated scope,
  * as for limits; and where neither is had, the machine goes on without,
  * as an init that needs no cgroup of its own does. The init makes a cgroup
@@ -3076,42 +3291,11 @@ static const char *start_limits(const hull_machine *m, char *why, size_t cap)
  */
 static void start_cgroup(hull_machine *m)
 {
-	char  line[4096];
-	char  own[4200];
-	char  procs[4300];
-	char  pid_text[24];
-	char  ignored[160];
-	FILE *file = fopen("/proc/self/cgroup", "re");
-	int   found = 0;
-	int   fd;
+	char base[4200];
+	char ignored[512];
 
-	while (file != NULL && !found && fgets(line, sizeof line, file) != NULL)
-		found = strncmp(line, "0::/", 4u) == 0;
-	if (file != NULL)
-		fclose(file);
-	if (found) {
-		line[strcspn(line, "\n")] = '\0';
-		snprintf(own, sizeof own, "/sys/fs/cgroup%s", strcmp(line + 3, "/") == 0 ? "" : line + 3);
-		snprintf(procs, sizeof procs, "%s/cgroup.procs", own);
-		if (access(own, W_OK) == 0 && access(procs, W_OK) == 0 &&
-		    (size_t)snprintf(m->cgroup, sizeof m->cgroup, "%s/hull-%ld", own, (long)m->pid) <
-		        sizeof m->cgroup &&
-		    mkdir(m->cgroup, 0755) == 0) {
-			snprintf(procs, sizeof procs, "%s/cgroup.procs", m->cgroup);
-			snprintf(pid_text, sizeof pid_text, "%ld", (long)m->pid);
-			/* Closed once whatever the write did: a second close of
-			 * a descriptor another thread of the core may since have
-			 * been given would close that one. */
-			if ((fd = open(procs, O_WRONLY | O_CLOEXEC)) >= 0) {
-				int wrote = write(fd, pid_text, strlen(pid_text)) == (ssize_t)strlen(pid_text);
-
-				if (close(fd) == 0 && wrote)
-					return;
-			}
-			rmdir(m->cgroup);
-		}
-		m->cgroup[0] = '\0';
-	}
+	if (own_cgroup(base, sizeof base) == 0 && make_cgroup(m, base) == 0)
+		return;
 	(void)start_limits(m, ignored, sizeof ignored);
 }
 
@@ -4888,9 +5072,9 @@ static const hull_cap_entry entries[] = {
 	  "a device the user may not open: hull run as root, or root mode's hull-root, which "
 	  "makes it again as the user's node, bound in at the host's path", "root" },
 	{ "cpus",                   HULL_SUP_NATIVE,
-	  "a systemd scope's CPUQuota, N CPUs' time a second", NULL },
+	  "a systemd scope's CPUQuota, N CPUs' time a second, or a delegated cgroup's cpu.max", NULL },
 	{ "memory",                 HULL_SUP_NATIVE,
-	  "a ceiling, a systemd scope's MemoryMax", NULL },
+	  "a ceiling, a systemd scope's MemoryMax, or a delegated cgroup's memory.max", NULL },
 	{ "ssh",                    HULL_SUP_NATIVE,
 	  "the image's own sshd, or where it has none the dropbear `hull sshd fetch` keeps, "
 	  "supervised at a high port on the machine's 127.107 address, bound there on the host "
