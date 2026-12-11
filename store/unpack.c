@@ -23,6 +23,7 @@
 #include <sys/xattr.h>
 #include <unistd.h>
 #include <zlib.h>
+#include <zstd.h>
 
 #include "store.h"
 
@@ -340,13 +341,68 @@ static void free_entry(entry *e)
 	memset(e, 0, sizeof *e);
 }
 
-static int read_exact(gzFile gz, void *out, size_t n)
+/* A layer as it is read: gzip or plain by zlib, which passes plain through,
+ * or zstd, an OCI layer's other compression, by its frame's magic. */
+typedef struct layer_in {
+	gzFile         gz;
+	ZSTD_DCtx     *zstd;
+	int            fd;
+	uint8_t       *buffer;  /* compressed bytes read and not yet used */
+	ZSTD_inBuffer  in;
+	int            ended;   /* the file is read to its end */
+	const char    *error;   /* why a read failed, or NULL */
+} layer_in;
+
+#define LAYER_IN_BUFFER (1u << 17)
+
+/* Up to `n` bytes of the layer into `out`: how many, 0 at its end, -1. */
+static ssize_t zstd_read(layer_in *in, uint8_t *out, size_t n)
+{
+	ZSTD_outBuffer to = { out, n, 0u };
+
+	while (to.pos == 0u) {
+		int    starved = in->in.pos == in->in.size;
+		size_t left;
+
+		if (starved && !in->ended) {
+			ssize_t got = read(in->fd, in->buffer, LAYER_IN_BUFFER);
+
+			if (got < 0 && errno == EINTR)
+				continue;
+			if (got < 0) {
+				in->error = strerror(errno);
+				return -1;
+			}
+			in->in.src  = in->buffer;
+			in->in.size = (size_t)got;
+			in->in.pos  = 0u;
+			in->ended   = got == 0;
+			continue;
+		}
+		/* Starved at the end, it is asked once more, for what it holds. */
+		left = ZSTD_decompressStream(in->zstd, &to, &in->in);
+		if (ZSTD_isError(left)) {
+			in->error = ZSTD_getErrorName(left);
+			return -1;
+		}
+		if (to.pos == 0u && starved)
+			return 0;
+	}
+	return (ssize_t)to.pos;
+}
+
+static int read_exact(layer_in *in, void *out, size_t n)
 {
 	uint8_t *at = out;
 
 	while (n > 0u) {
-		int got = gzread(gz, at, n > (1u << 30) ? 1u << 30 : (unsigned)n);
+		size_t  take = n > (1u << 30) ? 1u << 30 : n;
+		ssize_t got;
 
+		if (in->zstd != NULL)
+			got = zstd_read(in, at, take);
+		else
+			got = gzread(in->gz, at, (unsigned)take);
 		if (got <= 0)
 			return -1;
 		at += got;
@@ -355,7 +411,19 @@ static int read_exact(gzFile gz, void *out, size_t n)
 	return 0;
 }
 
-static int skip(gzFile gz, unsigned long long n)
+/* Why the last read failed, beyond the archive ending: or NULL. */
+static const char *layer_error(layer_in *in)
+{
+	int         code = Z_OK;
+	const char *text;
+
+	if (in->zstd != NULL)
+		return in->error;
+	text = gzerror(in->gz, &code);
+	return code != Z_OK ? text : NULL;
+}
+
+static int skip(layer_in *gz, unsigned long long n)
 {
 	uint8_t buffer[16384];
 
@@ -506,7 +574,7 @@ static int read_pax(const uint8_t *data, size_t n, entry *e)
 
 /* The next entry's header, with any pax or GNU long-name header before it
  * read into it: 1, 0 at the archive's end, or -1 with `why`. */
-static int next_entry(gzFile gz, entry *e, char *why, size_t cap)
+static int next_entry(layer_in *gz, entry *e, char *why, size_t cap)
 {
 	uint8_t  block[BLOCK];
 	char    *long_name = NULL;
@@ -522,13 +590,11 @@ static int next_entry(gzFile gz, entry *e, char *why, size_t cap)
 		int           zero = 1;
 
 		if (read_exact(gz, block, BLOCK) != 0) {
-			int         code;
-			const char *text = gzerror(gz, &code);
+			const char *text = layer_error(gz);
 
 			free(long_name);
 			free(long_link);
-			return say(why, cap, "the layer ends inside its archive",
-			           code != Z_OK ? text : NULL);
+			return say(why, cap, "the layer ends inside its archive", text);
 		}
 		for (unsigned i = 0u; i < BLOCK; i++)
 			zero &= block[i] == 0u;
@@ -618,7 +684,7 @@ static int next_entry(gzFile gz, entry *e, char *why, size_t cap)
 /* --- applying it -------------------------------------------------------- */
 
 /* A file's content from the layer into `fd`. */
-static int copy_out(gzFile gz, int fd, unsigned long long n)
+static int copy_out(layer_in *gz, int fd, unsigned long long n)
 {
 	uint8_t buffer[65536];
 
@@ -692,7 +758,7 @@ static void opaque(hull_unpack *u, const char *dir)
 	closedir(list);
 }
 
-static int apply(hull_unpack *u, gzFile gz, entry *e, uint64_t *skipped, char *why, size_t cap)
+static int apply(hull_unpack *u, layer_in *gz, entry *e, uint64_t *skipped, char *why, size_t cap)
 {
 	char       *path = tree_path(e->name);
 	const char *leaf;
@@ -838,27 +904,51 @@ done:
 
 int hull_unpack_layer(hull_unpack *u, int fd, uint64_t *skipped, char *why, size_t cap)
 {
-	gzFile gz;
-	entry  e = { 0 };
-	int    status;
-	int    copy = dup(fd);
+	static const uint8_t zstd_magic[4] = { 0x28u, 0xb5u, 0x2fu, 0xfdu };
+	layer_in in = { 0 };
+	uint8_t  head[4] = { 0 };
+	entry    e = { 0 };
+	int      status;
+	int      copy = dup(fd);
 
-	if (copy < 0 || lseek(copy, 0, SEEK_SET) != 0 || (gz = gzdopen(copy, "rb")) == NULL) {
+	/* By the first frame's magic, as zlib tells gzip from plain. */
+	if (copy < 0 || pread(copy, head, sizeof head, 0) < 0 || lseek(copy, 0, SEEK_SET) != 0) {
 		if (copy >= 0)
 			close(copy);
 		return say(why, cap, "the layer could not be read", NULL);
 	}
-	gzbuffer(gz, 1u << 17);
+	if (memcmp(head, zstd_magic, sizeof head) == 0) {
+		in.fd     = copy;
+		in.zstd   = ZSTD_createDCtx();
+		in.buffer = malloc(LAYER_IN_BUFFER);
+		if (in.zstd == NULL || in.buffer == NULL) {
+			ZSTD_freeDCtx(in.zstd);
+			free(in.buffer);
+			close(copy);
+			return say(why, cap, "out of memory for a zstd layer", NULL);
+		}
+	} else if ((in.gz = gzdopen(copy, "rb")) == NULL) {
+		close(copy);
+		return say(why, cap, "the layer could not be read", NULL);
+	} else {
+		gzbuffer(in.gz, 1u << 17);
+	}
 	for (size_t i = 0u; i < u->made_count; i++)
 		free(u->made[i]);
 	u->made_count = 0u;
-	while ((status = next_entry(gz, &e, why, cap)) == 1)
-		if (apply(u, gz, &e, skipped, why, cap) != 0) {
+	while ((status = next_entry(&in, &e, why, cap)) == 1)
+		if (apply(u, &in, &e, skipped, why, cap) != 0) {
 			status = -1;
 			break;
 		}
 	free_entry(&e);
-	gzclose_r(gz);
+	if (in.zstd != NULL) {
+		ZSTD_freeDCtx(in.zstd);
+		free(in.buffer);
+		close(copy);
+	} else {
+		gzclose_r(in.gz);
+	}
 	return status < 0 ? -1 : 0;
 }
 

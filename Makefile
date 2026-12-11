@@ -1419,7 +1419,7 @@ $(FUZZ_DIR)/unpack_fuzz: test/fuzz/unpack_fuzz.c store/unpack.c $(wildcard store
                          $(BUILD_DIR)/store/store.o $(BUILD_DIR)/engine/sha256.o $(BUILD_DIR)/engine/verity.o \
                          $(BUILD_DIR)/engine/tree.o $(SEXPR_OBJS)
 	@mkdir -p '$(@D)'
-	$(FUZZ_CC) $(FUZZ_FLAGS) $(CPPFLAGS) -o $@ $(filter %.c %.o,$^) -lz
+	$(FUZZ_CC) $(FUZZ_FLAGS) $(CPPFLAGS) -o $@ $(filter %.c %.o,$^) -lzstd -lz
 
 $(FUZZ_DIR)/media_fuzz: test/fuzz/media_fuzz.c engine/media.c engine/media.h engine/sha256.c
 	@mkdir -p $(dir $@)

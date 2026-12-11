@@ -19,6 +19,7 @@ import io
 import json
 import os
 import ssl
+import subprocess
 import sys
 import tarfile
 import threading
@@ -173,7 +174,17 @@ def build(root, probe, arch):
 	]), mtime=0))])
 	manifest("test/bad", "dotdot", [(gz, gzip.compress(tar_of([(node("a/../../dotdot"), b"x\n")]),
 	                                                   mtime=0))])
-	manifest("test/bad", "zstd", [("application/vnd.oci.image.layer.v1.tar+zstd", b"not read")])
+	# zstd, OCI's other compression, by the zstd program: the first layer,
+	# with the probe, is larger than one read of hull's.
+	zst = "application/vnd.oci.image.layer.v1.tar+zstd"
+
+	def zstd(data):
+		return subprocess.run(["zstd", "-q", "-c"], input=data, stdout=subprocess.PIPE,
+		                      check=True).stdout
+	manifest("test/image", "zstd", [(zst, zstd(first)), (gz, gzip.compress(second, mtime=0)),
+	                                (plain, third)])
+	whole = zstd(first)
+	manifest("test/bad", "zstd", [(zst, whole[:len(whole) // 2])])
 	manifest("test/bad", "elsewhere", [(gz, good)], index=["s390x", "ppc64le"], include=False)
 	# The image again, where credentials are wanted.
 	for repo in ("test/private", "test/basic", "test/hopped"):

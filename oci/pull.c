@@ -490,12 +490,10 @@ int hull_pull(hull_store *store, const char *name, const char *ref, const char *
 			say(why, cap, name, "a layer with no digest or size");
 			goto done;
 		}
-		if (strstr(type, "zstd") != NULL || strstr(type, "nondistributable") != NULL ||
-		    strstr(type, "foreign") != NULL || hull_json_member(&doc, &layer, "urls", &urls) ||
+		if (strstr(type, "nondistributable") != NULL || strstr(type, "foreign") != NULL ||
+		    hull_json_member(&doc, &layer, "urls", &urls) ||
 		    (type[0] != '\0' && strstr(type, "tar") == NULL)) {
-			say(why, cap, layer_digest, strstr(type, "zstd") != NULL ?
-			    "a zstd layer, which hull does not yet read" :
-			    "a layer of a kind hull does not fetch");
+			say(why, cap, layer_digest, "a layer of a kind hull does not fetch");
 			goto done;
 		}
 		fprintf(stderr, "hull: pull: layer %d of %d, %s, %lld bytes\n", index, count, layer_digest,

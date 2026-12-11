@@ -458,7 +458,7 @@ cases=$((cases + 1))
 
 # What a pull refuses, each before anything is committed: a layer not
 # its digest; a symlink out of the tree written through, nothing written
-# where it led; a `..`; a zstd layer; an index with no platform for this
+# where it led; a `..`; a truncated zstd layer; an index with no platform for this
 # arch, saying those it has; a config for another arch; a layer longer
 # than its size; a manifest that is not its digest; a tag not there;
 # a peer no CA here trusts; and a certificate for another name.
@@ -469,7 +469,16 @@ cases=$((cases + 1))
 [ -z "$(ls -A "$root/registry/outside")" ] ||
 	fail "a layer wrote outside its tree" "$(ls -A "$root/registry/outside")"
 expect 1 "a layer's path with \`.\` or \`..\` in it, refused" "$hull" pull "$bad:dotdot"
-expect 1 'a zstd layer, which hull does not yet read' "$hull" pull "$bad:zstd"
+expect 1 'the layer ends inside (its archive|the file)' "$hull" pull "$bad:zstd"
+# A zstd layer under gzip and plain ones: the same tree as the image whose
+# first layer is gzip's.
+expect 0 "^127\\.0\\.0\\.1:$port/test/image:zstd sha256:[0-9a-f]{64}\$" \
+	"$hull" pull "127.0.0.1:$port/test/image:zstd"
+expect 0 '' "$hull" materialize "127.0.0.1:$port/test/image:zstd" "$root/outz"
+expect 0 '' "$hull" materialize "$image" "$root/outg"
+cases=$((cases + 1))
+same=$(diff -r --no-dereference "$root/outg" "$root/outz" 2>&1) ||
+	fail "a zstd layer unpacked to another tree than its gzip twin" "$same"
 expect 1 'linux/s390x, linux/ppc64le' "$hull" pull "$bad:elsewhere"
 expect 1 'the image is for s390x' "$hull" pull "$bad:foreign"
 # An image of another arch alone: refused by a plain pull, which narrows

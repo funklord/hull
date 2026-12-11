@@ -1053,8 +1053,9 @@ you none, apt wants `-o APT::Sandbox::User=root`.
 
 # Building
 
-A C11 compiler, Python 3, and OpenSSL's and zlib's development files,
-`libssl-dev` and `zlib1g-dev` on Debian, which `hull pull` links.
+A C11 compiler, Python 3, and the development files of what `hull pull`
+and the fetches link: `libssl-dev`, `zlib1g-dev`, `libzstd-dev` and
+`liblzma-dev` on Debian. `make test` also runs the `zstd` program.
 
 ```sh
 make         # build/hull and its agent; fetches the situ/ submodule the first time
