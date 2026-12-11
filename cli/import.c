@@ -1300,8 +1300,8 @@ static int import_dockerfile(FILE *file)
 		fprintf(stderr, "hull: import: the Dockerfile has no FROM\n");
 		free(b.steps.data);
 		free(b.shell.data);
-	free(b.binds.data);
-	free(b.discards.data);
+		free(b.binds.data);
+		free(b.discards.data);
 		free(rt.data);
 		free(after.data);
 		return 2;
@@ -1311,8 +1311,8 @@ static int import_dockerfile(FILE *file)
 		free(base);
 		free(b.steps.data);
 		free(b.shell.data);
-	free(b.binds.data);
-	free(b.discards.data);
+		free(b.binds.data);
+		free(b.discards.data);
 		free(rt.data);
 		free(after.data);
 		free(stages.data);
