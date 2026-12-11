@@ -575,6 +575,41 @@ expect 0 'web +\| read=from the build' sh -c 'cd "$1/cp" && exec "$2" up 2>&1' s
 expect 0 'api +\| read=from the build' sh -c 'cd "$1/cp" && exec "$2" up 2>&1' sh "$root" "$hull"
 expect 0 'step copy-1: cached' sh -c 'cd "$1/cp" && exec "$2" up 2>&1' sh "$root" "$hull"
 expect 0 'built by hull up from its Dockerfile' "$hull" plan -f "$root/cp/compose.yaml"
+# Up and left so: -d returns once every service is up, its image's own
+# HEALTHCHECK waited for, the override beside the file laid over it; the
+# file held meanwhile; down stops it, and says so where nothing is up. And
+# a bind mount of RUN's, there for its line and not in the image.
+mkdir -p "$root/cd/site"
+cp -a "$root/b/base" "$root/cd/site/base"
+cp "$probe" "$root/cd/site/base/probe"
+printf 'bound\n' > "$root/cd/site/src"
+cat > "$root/cd/site/Dockerfile" <<'DOCKERFILE'
+FROM dir:./base
+RUN --mount=type=bind,source=src,target=/bound probe read /bound write /ran
+HEALTHCHECK --interval=1s --retries=30 CMD ["/probe", "present", "/well"]
+DOCKERFILE
+cat > "$root/cd/compose.yaml" <<'COMPOSE'
+services:
+  slow:
+    build: ./site
+    command: ["/probe", "read", "/bound", "present", "/ran", "sleep", "2", "write", "/well", "sleep", "90"]
+  later:
+    build: ./site
+    command: ["/probe", "env", "WHO", "sleep", "90"]
+    environment: [WHO=base]
+    depends_on: {slow: {condition: service_healthy}}
+COMPOSE
+printf 'services: {later: {environment: {WHO: override}}}\n' > "$root/cd/compose.override.yaml"
+expect 0 'up: .hull ps. lists it' sh -c 'cd "$1/cd" && exec "$2" up -d < /dev/null' sh "$root" "$hull"
+expect 0 '^slow .*running$' "$hull" ps
+expect 0 '^later .*running$' "$hull" ps
+expect 0 '^WHO=override$' "$hull" logs later
+expect 0 '^read=No such file' "$hull" logs slow
+expect 125 'it is up already' "$hull" up -d -f "$root/cd/compose.yaml"
+expect 0 '' "$hull" down -f "$root/cd/compose.yaml"
+cases=$((cases + 1))
+"$hull" ps | grep -E '^(slow|later) .*running$' && fail "hull down left a service up" "$("$hull" ps)"
+expect 0 'not up' "$hull" down -f "$root/cd/compose.yaml"
 expect 0 'source "compose/cp/web"' "$hull" import "$root/cp/compose.yaml"
 
 # A Vagrantfile and a box: the box a tar around a VMDK, as vagrantcloud's

@@ -42,6 +42,7 @@
 #include <fcntl.h>
 #include <ftw.h>
 #include <sys/ioctl.h>
+#include <sys/file.h>
 #include <sys/socket.h>
 #include <sys/mman.h>
 #include <sys/stat.h>
@@ -104,6 +105,8 @@ typedef struct options {
 	int         root_hash;  /* plan --root-hash: each machine's, to accept */
 	long long   wait;       /* run --wait D in seconds, 0 --no-wait, -1 for ever (4.12) */
 	const char *lease;      /* run --lease ID: a slot of that lease's, or NULL */
+	const char *over[HULL_MAX_OVER];   /* compose files laid over it, in order */
+	unsigned    over_count;
 	const char *exit_from;  /* up --exit-code-from NAME, compose's: (ends_run true) on it alone */
 	int         until_exit; /* up --abort-on-container-exit: the first to end ends it */
 	const char *phone;      /* --phone SERIAL: the file's phone is this one, or NULL */
@@ -189,8 +192,8 @@ static void usage(FILE *out)
 	      "       hull setup reactos [--size MB] ISO DIR\n"
 	      "       hull setup msdos [--size MB] FLOPPY DIR\n"
 	      "       hull setup macos [--size GB] --osk FILE VERSION DIR\n"
-	      "       hull up [-f COMPOSE-FILE] [--backend B] [--profile P]... [--exit-code-from NAME]\n"
-	      "               [--abort-on-container-exit] [NAME]\n"
+	      "       hull up [-f COMPOSE-FILE] [--backend B] [--profile P]... [-d] [--exit-code-from NAME]\n"
+	      "               [--abort-on-container-exit] [NAME] | hull down [-f COMPOSE-FILE]\n"
 	      "       hull core\n"
 	      "       hull engines | hull doctor\n"
 	      "       hull -H ssh://[USER@]HOST[:PORT][/DIR] COMMAND ...\n"
@@ -2820,6 +2823,12 @@ typedef struct member {
 
 #define PROBE_CHANNEL (1u + 2u * HULL_NAMES_MEMBERS)
 
+/* `hull up -d`: the end of a pipe its first process waits on, told once
+ * every machine is up, and the machines' output dropped, `hull logs` having
+ * it. -1 in a run that has a terminal. */
+static int up_told = -1;
+static int up_detached;
+
 /* What a member wrote, a line at a time, each behind its name: so that
  * two machines writing at once do not split each other's lines. A line
  * longer than LINE_CAP goes in pieces, each prefixed. */
@@ -2828,6 +2837,8 @@ static void member_write(member *m, int width, int stream, const uint8_t *data, 
 {
 	FILE *to = stream == 2 ? stderr : stdout;
 
+	if (up_detached)
+		return;
 	for (size_t i = 0u; i <= n; i++) {
 		int  end_of_data = i == n;
 		int  newline     = !end_of_data && data[i] == '\n';
@@ -2980,6 +2991,130 @@ static void probe_said(member *m, const uint8_t *data, size_t n)
 	m->said[have + n] = '\0';
 }
 
+/* A file `hull up` runs, held while it does: hull/up/HASH of its path in
+ * the runtime directory, locked, its process's pid in it. An open file, or
+ * -1 with it said. */
+static int up_file(const char *file)
+{
+	char               real[PATH_MAX];
+	char               leaf[64];
+	char               path[4200];
+	unsigned long long hash = 14695981039346656037ull;   /* FNV-1a */
+	int                fd;
+
+	if (realpath(file, real) == NULL) {
+		fprintf(stderr, "hull: %s: %s\n", file, strerror(errno));
+		return -1;
+	}
+	for (const char *c = real; *c != '\0'; c++)
+		hash = (hash ^ (unsigned char)*c) * 1099511628211ull;
+	if (!runtime_path(path, sizeof path, "")) {
+		fprintf(stderr, "hull: no runtime directory\n");
+		return -1;
+	}
+	mkdir(path, 0700);
+	runtime_path(path, sizeof path, "up");
+	mkdir(path, 0700);
+	snprintf(leaf, sizeof leaf, "up/%016llx", hash);
+	runtime_path(path, sizeof path, leaf);
+	if ((fd = open(path, O_RDWR | O_CREAT | O_CLOEXEC | O_NOFOLLOW, 0600)) < 0)
+		fprintf(stderr, "hull: %s: %s\n", path, strerror(errno));
+	return fd;
+}
+
+/* `hull up`'s hold on its file, -d's second process made for it where
+ * asked: 0 to go on and run it, -1 with `*status` this process's end. */
+static int up_begin(const char *file, int detach, int *status)
+{
+	int  fd = up_file(file);
+	int  ends[2] = { -1, -1 };
+	char text[24];
+	char told = 0;
+
+	*status = 125;
+	if (fd < 0)
+		return -1;
+	if (flock(fd, LOCK_EX | LOCK_NB) != 0) {
+		fprintf(stderr, "%s: it is up already: `hull down` stops it\n", file);
+		close(fd);
+		return -1;
+	}
+	if (detach) {
+		pid_t child;
+
+		if (pipe2(ends, O_CLOEXEC) != 0 || (child = fork()) < 0) {
+			fprintf(stderr, "hull: up: %s\n", strerror(errno));
+			return -1;
+		}
+		if (child > 0) {
+			int said = 0;
+
+			close(ends[1]);
+			close(fd);
+			if (read(ends[0], &told, 1u) == 1) {
+				fprintf(stderr, "%s: up: `hull ps` lists it, `hull logs NAME` has its output, "
+				        "`hull down` stops it\n", file);
+				*status = 0;
+				return -1;
+			}
+			while (waitpid(child, &said, 0) < 0 && errno == EINTR)
+				;
+			*status = WIFEXITED(said) ? WEXITSTATUS(said) : 125;
+			return -1;
+		}
+		setsid();
+		close(ends[0]);
+		up_told = ends[1];
+		up_detached = 1;
+	}
+	snprintf(text, sizeof text, "%ld\n", (long)getpid());
+	if (ftruncate(fd, 0) != 0 || pwrite(fd, text, strlen(text), 0) < 0) {
+		/* `hull down` then says whom it cannot name */
+	}
+	/* Held open, and so locked, until this process ends. */
+	return 0;
+}
+
+/* `hull down`: what `hull up` of `file` runs, stopped, as an interrupt at
+ * its terminal stops it, each machine given its grace. */
+static int down(const char *file)
+{
+	int     fd = up_file(file);
+	char    text[24] = "";
+	char    path[64];
+	char    comm[32] = "";
+	long    pid;
+	FILE   *in;
+
+	if (fd < 0)
+		return 125;
+	if (flock(fd, LOCK_EX | LOCK_NB) == 0) {
+		fprintf(stderr, "%s: not up\n", file);
+		close(fd);
+		return 0;
+	}
+	if (pread(fd, text, sizeof text - 1u, 0) <= 0 || (pid = strtol(text, NULL, 10)) <= 1) {
+		fprintf(stderr, "%s: up, by a process that has not said which\n", file);
+		close(fd);
+		return 125;
+	}
+	/* The lock says one holds it, and its name that the pid is still it. */
+	snprintf(path, sizeof path, "/proc/%ld/comm", pid);
+	if ((in = fopen(path, "re")) != NULL) {
+		(void)!fgets(comm, sizeof comm, in);
+		fclose(in);
+	}
+	if (strncmp(comm, "hull", 4u) != 0 || kill((pid_t)pid, SIGTERM) != 0) {
+		fprintf(stderr, "%s: up by process %ld, which cannot be stopped from here\n", file, pid);
+		close(fd);
+		return 125;
+	}
+	while (flock(fd, LOCK_EX) != 0 && errno == EINTR)
+		;
+	close(fd);
+	return 0;
+}
+
 /* Every machine of a (machines ...) file: each planned before any starts,
  * so one the file cannot run starts none; all run on one connection, a
  * channel each, their output a line at a time behind their names; and the
@@ -3127,6 +3262,28 @@ static int run_all(options *o, const hull_registry *registry, hull_spec *spec, u
 			}
 			if (left == 0u)
 				break;
+		}
+
+		/* All up, or ended as it should: -d's first process may go, and
+		 * this one has no terminal from here on. */
+		if (up_told >= 0 && !stopping && status == 0) {
+			unsigned up = 0u;
+
+			for (unsigned i = 0u; i < count; i++)
+				up += members[i].up || members[i].ended ? 1u : 0u;
+			if (up == count) {
+				int null = open("/dev/null", O_RDWR | O_CLOEXEC);
+
+				if (write(up_told, "u", 1u) == 1 && null >= 0) {
+					dup2(null, 0);
+					dup2(null, 1);
+					dup2(null, 2);
+				}
+				if (null >= 0)
+					close(null);
+				close(up_told);
+				up_told = -1;
+			}
 		}
 
 		/* Each machine started and not yet ready asked again when its
@@ -10183,6 +10340,9 @@ int main(int argc, char **argv)
 	const char   *reason = NULL;
 	const char   *name   = NULL;
 	int           check  = 0;
+	int           up     = 0;   /* hull up, which is run of a compose file */
+	int           detach = 0;
+	int           named  = 0;   /* -f given */
 
 	/* Internal: launch_cvd's parent, run as `cvd` by the cuttlefish engine. */
 	if (argc >= 3 && strcmp(argv[1], "--hull-cuttlefish-waiter") == 0)
@@ -10805,6 +10965,21 @@ int main(int argc, char **argv)
 	if (strcmp(command, "up") == 0) {
 		command = "run";
 		o.file  = NULL;
+		up      = 1;
+	}
+	if (strcmp(command, "down") == 0) {
+		const char *file = argc == 4 && strcmp(argv[2], "-f") == 0 ? argv[3] :
+		                   argc == 2 ? compose_file() : NULL;
+
+		if (argc != 2 && file == NULL) {
+			usage(stderr);
+			return 2;
+		}
+		if (file == NULL) {
+			fprintf(stderr, "hull: down: no compose file here; -f names one\n");
+			return 125;
+		}
+		return down(file);
 	}
 	if (strcmp(command, "plan") != 0 && strcmp(command, "check") != 0 &&
 	    strcmp(command, "run") != 0 && strcmp(command, "build") != 0 &&
@@ -10816,7 +10991,18 @@ int main(int argc, char **argv)
 		const char *arg = argv[i];
 
 		if (strcmp(arg, "-f") == 0 && i + 1 < argc) {
-			o.file = argv[++i];
+			/* A second compose file, and on, is laid over the first. */
+			if (!named) {
+				o.file = argv[++i];
+				named = 1;
+			} else if (o.over_count < HULL_MAX_OVER) {
+				o.over[o.over_count++] = argv[++i];
+			} else {
+				fprintf(stderr, "hull: at most %u files over the first\n", HULL_MAX_OVER);
+				return 2;
+			}
+		} else if ((strcmp(arg, "-d") == 0 || strcmp(arg, "--detach") == 0) && up) {
+			detach = 1;
 		} else if (strcmp(arg, "--backend") == 0 && i + 1 < argc) {
 			if (!add_backends(&o, argv[++i]))
 				return 2;
@@ -10875,7 +11061,26 @@ int main(int argc, char **argv)
 		fprintf(stderr, "hull: %s takes one backend; check takes several\n", command);
 		return strcmp(command, "run") == 0 ? 125 : 2;
 	}
-	if (o.file == NULL && (o.file = compose_file()) == NULL) {
+	for (unsigned i = 0u; i < o.over_count; i++)
+		if (!hull_import_is_compose(o.over[i]) || !hull_import_is_compose(o.file)) {
+			fprintf(stderr, "hull: %s: only a compose file is laid over another, and only over one\n",
+			        o.over[i]);
+			return 2;
+		}
+	/* The directory's own, with the override beside it, as compose has it
+	 * where no -f is given. */
+	if (o.file == NULL && (o.file = compose_file()) != NULL && hull_import_is_compose(o.file)) {
+		static const char *const beside[] = {
+			"compose.override.yaml", "compose.override.yml", "docker-compose.override.yaml",
+			"docker-compose.override.yml"
+		};
+
+		for (size_t i = 0u; i < sizeof beside / sizeof beside[0] && o.over_count == 0u; i++)
+			if (access(beside[i], F_OK) == 0)
+				o.over[o.over_count++] = beside[i];
+	}
+	hull_import_lay_over(o.over, o.over_count);
+	if (o.file == NULL) {
 		fprintf(stderr, "hull: up: no compose.yaml, compose.yml, docker-compose.yaml, "
 		        "docker-compose.yml or Vagrantfile here; -f names one\n");
 		return 125;
@@ -10894,6 +11099,18 @@ int main(int argc, char **argv)
 			return 125;
 		if (hull_vagrant_is_file(o.file) && vagrant_builds(&o, &registry) != 0)
 			return 125;
+		if (detach && (name != NULL || !hull_import_is_compose(o.file))) {
+			fprintf(stderr, "hull: up: -d is for a compose file whole: a machine of its own goes on "
+			        "without its terminal by (on_disconnect keep)\n");
+			return 2;
+		}
+		/* Held, for `hull down`, where it is the whole file that is up. */
+		if (up && name == NULL) {
+			int ended;
+
+			if (up_begin(o.file, detach, &ended) != 0)
+				return ended;
+		}
 		return run(&o, &registry, name);
 	}
 	if (strcmp(command, "systemd") == 0)

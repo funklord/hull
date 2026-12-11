@@ -167,6 +167,8 @@ typedef struct build {
 	unsigned env_count;
 	char     workdir[4096];   /* "" until a WORKDIR, then absolute */
 	sb       shell;           /* SHELL's words, each for a shell, or none */
+	sb       binds;           /* the next RUN's bind mounts, as a step's copies */
+	sb       discards;        /* and where they were, to be gone after it */
 	int      had_from;
 	unsigned step_no;
 	char     stage[MAX_STAGES][128];  /* each stage's name so far, or its number */
@@ -519,8 +521,80 @@ static void sb_shell(sb *b, const char *word)
 
 /* RUN's own options, before its line. What they say of the build and not
  * of the image goes unsaid: a cache and a tmpfs mounted for the line, which
- * then finds its directory empty; a secret, a bind or an ssh agent it would
- * have had is said. Returns where the line starts. */
+ * then finds its directory empty; a bind is a copy (run_bind); a secret or
+ * an ssh agent it would have had is said. Returns where the line starts. */
+/* The .dockerignore beside the Dockerfile, its patterns as quoted atoms,
+ * which every COPY from the context takes as its (exclude ...). */
+static sb ignore_list;
+
+static const char *image_stage(build *b, const char *image);
+static const char *stage_called(const build *b, const char *word);
+static void copy_target(const build *b, const char *dst, int several, char *to, size_t cap);
+
+/* RUN --mount=type=bind,source=X,target=Y[,from=STAGE]: X copied in at Y for
+ * the line and taken out of the image after it, a step's copy and its
+ * discard, which is what the mount leaves. One over the workdir or above it
+ * stays, since what the line makes is there too: said. */
+static void run_bind(build *b, const char *options)
+{
+	char        text[2048];
+	char        target[512] = "";
+	char        source[512] = ".";
+	char        from[256] = "";
+	char        to[8192];
+	const char *stage = NULL;
+	const char *workdir = b->workdir[0] != '\0' ? b->workdir : "/";
+	char       *save;
+
+	snprintf(text, sizeof text, "%s", options);
+	for (char *w = strtok_r(text, ",", &save); w != NULL; w = strtok_r(NULL, ",", &save)) {
+		char *eq = strchr(w, '=');
+
+		if (eq == NULL)
+			continue;
+		*eq++ = '\0';
+		if (strcmp(w, "source") == 0 || strcmp(w, "src") == 0)
+			snprintf(source, sizeof source, "%s", eq);
+		else if (strcmp(w, "target") == 0 || strcmp(w, "dst") == 0 || strcmp(w, "destination") == 0)
+			snprintf(target, sizeof target, "%s", eq);
+		else if (strcmp(w, "from") == 0)
+			snprintf(from, sizeof from, "%s", eq);
+	}
+	if (target[0] == '\0' ||
+	    (from[0] != '\0' && (stage = stage_called(b, from)) == NULL && (stage = image_stage(b, from)) == NULL)) {
+		note(&b->steps, "RUN option not translated", options);
+		return;
+	}
+	copy_target(b, target, 0, to, sizeof to);
+	sb_str(&b->binds, " (path (from ");
+	sb_quoted(&b->binds, source);
+	sb_str(&b->binds, ") (to ");
+	sb_quoted(&b->binds, to);
+	sb_str(&b->binds, ")");
+	if (stage != NULL) {
+		sb_str(&b->binds, " (stage ");
+		sb_quoted(&b->binds, stage);
+		sb_str(&b->binds, ")");
+	} else if (ignore_list.len > 0u) {
+		sb_str(&b->binds, " (exclude");
+		sb_add(&b->binds, ignore_list.data, ignore_list.len);
+		sb_str(&b->binds, ")");
+	}
+	sb_str(&b->binds, ")");
+	{
+		size_t n = strlen(to);
+
+		while (n > 1u && to[n - 1u] == '/')
+			to[--n] = '\0';
+		if (strncmp(workdir, to, n) == 0 && (workdir[n] == '/' || workdir[n] == '\0' || n == 1u)) {
+			note(&b->steps, "a bind mount over the workdir is copied in, and stays in the image", target);
+			return;
+		}
+	}
+	sb_str(&b->discards, " ");
+	sb_quoted(&b->discards, to);
+}
+
 static char *run_options(build *b, char *arg)
 {
 	arg = trim(arg);
@@ -534,6 +608,12 @@ static char *run_options(build *b, char *arg)
 		if (strncmp(word, "--mount=", 8u) == 0 &&
 		    (strstr(word, "type=cache") != NULL || strstr(word, "type=tmpfs") != NULL))
 			continue;
+		if (strncmp(word, "--mount=", 8u) == 0 &&
+		    (strstr(word, "type=bind") != NULL || strstr(word, "type=") == NULL)) {
+			run_bind(b, word + 8);
+			arg += strspn(arg, " \t");
+			continue;
+		}
 		if (strncmp(word, "--security=", 11u) == 0 || strcmp(word, "--network=default") == 0)
 			continue;
 		note(&b->steps, "RUN option not translated", word);
@@ -583,6 +663,17 @@ static void do_run(build *b, char *arg)
 		sb_str(&b->steps, ")");
 	}
 	step_context(b, &b->steps);
+	if (b->binds.len > 0u) {
+		sb_str(&b->steps, " (copy");
+		sb_add(&b->steps, b->binds.data, b->binds.len);
+		sb_str(&b->steps, ")");
+	}
+	if (b->discards.len > 0u) {
+		sb_str(&b->steps, " (discard");
+		sb_add(&b->steps, b->discards.data, b->discards.len);
+		sb_str(&b->steps, ")");
+	}
+	b->binds.len = b->discards.len = 0u;
 	sb_str(&b->steps, ")");
 	free(joined.data);
 }
@@ -612,10 +703,6 @@ static void stage_runtime(const build *b, sb *rt, const sb *after)
 	}
 	sb_add(rt, after->data != NULL ? after->data : "", after->len);
 }
-
-/* The .dockerignore beside the Dockerfile, its patterns as quoted atoms,
- * which every COPY from the context takes as its (exclude ...). */
-static sb ignore_list;
 
 static void read_dockerignore(const char *dockerfile)
 {
@@ -946,7 +1033,10 @@ static int here_documents(build *b, const char *instr, char *arg, FILE *file)
 			}
 		} else {
 			/* The options off, the line as it was and its documents after. */
-			char *line = run_options(b, arg);
+			char *line;
+
+			b->binds.len = b->discards.len = 0u;
+			line = run_options(b, arg);
 
 			sb_str(&text, line);
 			for (unsigned i = 0u; i < count; i++) {
@@ -1210,6 +1300,8 @@ static int import_dockerfile(FILE *file)
 		fprintf(stderr, "hull: import: the Dockerfile has no FROM\n");
 		free(b.steps.data);
 		free(b.shell.data);
+	free(b.binds.data);
+	free(b.discards.data);
 		free(rt.data);
 		free(after.data);
 		return 2;
@@ -1219,6 +1311,8 @@ static int import_dockerfile(FILE *file)
 		free(base);
 		free(b.steps.data);
 		free(b.shell.data);
+	free(b.binds.data);
+	free(b.discards.data);
 		free(rt.data);
 		free(after.data);
 		free(stages.data);
@@ -1246,6 +1340,8 @@ static int import_dockerfile(FILE *file)
 	free(base);
 	free(b.steps.data);
 	free(b.shell.data);
+	free(b.binds.data);
+	free(b.discards.data);
 	free(b.images.data);
 	free(rt.data);
 	free(after.data);
@@ -2513,8 +2609,9 @@ static FILE *interpolated(FILE *file, char **held)
 	return in;
 }
 
-/* A key of hull's own among a service's, no compose file's. */
+/* Keys of hull's own among a service's, no compose file's. */
 #define COMPLETES "hull-completes"
+#define NOTED     "hull-noted"
 
 /* A line as the words a shell would make of it, with no shell run: what
  * compose does with command: and entrypoint: written as one. NULL where a
@@ -2759,6 +2856,117 @@ static hull_yaml_node *without_extensions(hull_yaml *y, const hull_yaml_node *ma
 	return made;
 }
 
+/* The HEALTHCHECK a service's image is built with, its Dockerfile's last one
+ * in the stage asked for, as the healthcheck: a compose file would give it;
+ * NULL where it has none. An image that is pulled may carry one too, which
+ * a stored tree's manifest does not keep. */
+static hull_yaml_node *built_health(hull_yaml *y, const hull_yaml_node *build)
+{
+	const char     *context = build->kind == HULL_YAML_SCALAR ? build->text : node_text(build, "context", ".");
+	const char     *target = node_text(build, "target", "");
+	hull_yaml_node *health = NULL;
+	char            path[4600];
+	static char     line[LINE_CAP];
+	static char     whole[LINE_CAP];
+	size_t          at = 0u;
+	int             wanted = 0;      /* in the stage asked for */
+	int             past = 0;        /* and it is over */
+	FILE           *file;
+
+	snprintf(path, sizeof path, "%s%s%s/%s", context[0] == '/' ? "" : compose_dir,
+	         context[0] == '/' ? "" : "/", context, node_text(build, "dockerfile", "Dockerfile"));
+	if ((file = fopen(path, "r")) == NULL)
+		return NULL;
+	while (!past && fgets(line, sizeof line, file) != NULL) {
+		char           *p = trim(line);
+		size_t          n = strlen(p);
+		hull_yaml_node *test;
+		char           *words[64];
+		int             count;
+
+		if (*p == '#' || (n == 0u && at > 0u))
+			continue;
+		if (n > 0u && p[n - 1u] == '\\') {
+			p[n - 1u] = ' ';
+			at += (size_t)snprintf(whole + at, sizeof whole - at, "%s", p);
+			if (at >= sizeof whole)
+				break;
+			continue;
+		}
+		snprintf(whole + at, sizeof whole - at, "%s", p);
+		at = 0u;
+		p = trim(whole);
+		if (strncasecmp(p, "FROM ", 5u) == 0) {
+			char *as = strcasestr(p, " AS ");
+
+			/* Each stage starts with none, its base's not read here. */
+			past = wanted;
+			wanted = target[0] != '\0' && as != NULL && strcasecmp(trim(as + 4), target) == 0;
+			if (!past)
+				health = NULL;
+			continue;
+		}
+		if (strncasecmp(p, "HEALTHCHECK ", 12u) != 0)
+			continue;
+		p = trim(p + 12);
+		if ((health = hull_yaml_new(y, HULL_YAML_MAP, NULL)) == NULL)
+			break;
+		while (strncmp(p, "--", 2u) == 0) {
+			static const char *const options[][2] = {
+				{ "--interval=", "interval" }, { "--timeout=", "timeout" },
+				{ "--start-period=", "start_period" }, { "--retries=", "retries" },
+			};
+			char *end = p + strcspn(p, " \t");
+			char *next = *end != '\0' ? end + 1 : end;
+
+			*end = '\0';
+			for (size_t i = 0u; i < sizeof options / sizeof options[0]; i++)
+				if (strncmp(p, options[i][0], strlen(options[i][0])) == 0)
+					(void)!node_set(y, health, options[i][1],
+					                hull_yaml_new(y, HULL_YAML_SCALAR, p + strlen(options[i][0])));
+			p = trim(next);
+		}
+		if (strncasecmp(p, "CMD", 3u) != 0) {    /* NONE */
+			health = NULL;
+			continue;
+		}
+		p = trim(p + 3);
+		count = exec_form(p, words, 64);
+		if ((test = hull_yaml_new(y, HULL_YAML_LIST, NULL)) == NULL ||
+		    hull_yaml_add(y, test, NULL,
+		                  hull_yaml_new(y, HULL_YAML_SCALAR, count >= 0 ? "CMD" : "CMD-SHELL")) != 0)
+			break;
+		for (int i = 0; i < (count >= 0 ? count : 1); i++)
+			if (hull_yaml_add(y, test, NULL,
+			                  hull_yaml_new(y, HULL_YAML_SCALAR, count >= 0 ? words[i] : p)) != 0)
+				break;
+		(void)!node_set(y, health, "test", test);
+	}
+	fclose(file);
+	return health;
+}
+
+/* depends_on: NAME: condition: service_healthy, where NAME says nothing of
+ * its health and its image was not built here with a HEALTHCHECK: docker
+ * refuses it, and hull, which can only wait for its start, says so. */
+static int healthy(hull_yaml *y, const hull_yaml_node *services, hull_yaml_node *service)
+{
+	const hull_yaml_node *on = hull_yaml_find(service, "depends_on");
+
+	for (size_t i = 0u; on != NULL && on->kind == HULL_YAML_MAP && i < on->count; i++) {
+		char text[300];
+
+		if (strcmp(node_text(on->item[i], "condition", ""), "service_healthy") != 0 ||
+		    hull_yaml_find(hull_yaml_find(services, on->key[i]), "healthcheck") != NULL)
+			continue;
+		snprintf(text, sizeof text, "depends_on %s healthy, and it has no healthcheck here: its start "
+		         "is waited for", on->key[i]);
+		if (node_set(y, service, NOTED, hull_yaml_new(y, HULL_YAML_SCALAR, text)) != 0)
+			return -1;
+	}
+	return 0;
+}
+
 /* depends_on: NAME: condition: service_completed_successfully, a migration's
  * mostly: said of NAME, whose end what is after it then waits for. */
 static int completed(hull_yaml *y, hull_yaml_node *services, const hull_yaml_node *service)
@@ -2837,19 +3045,162 @@ static int compose_tree(hull_yaml *y, hull_yaml_node **root)
 					return -1;
 			}
 		}
-		for (size_t i = 0u; i < made->count; i++)
-			if (completed(y, made, made->item[i]) != 0)
+		for (size_t i = 0u; i < made->count; i++) {
+			const hull_yaml_node *build = hull_yaml_find(made->item[i], "build");
+			hull_yaml_node       *health;
+
+			if (build != NULL && hull_yaml_find(made->item[i], "healthcheck") == NULL &&
+			    (health = built_health(y, build)) != NULL &&
+			    node_set(y, made->item[i], "healthcheck", health) != 0)
 				return -1;
+		}
+		for (size_t i = 0u; i < made->count; i++)
+			if (completed(y, made, made->item[i]) != 0 || healthy(y, made, made->item[i]) != 0)
+				return -1;
+		/* A healthcheck nobody waits for is docker's to report, and ends
+		 * nothing there: no readiness, whose timeout would stop the run. */
+		for (size_t i = 0u; i < made->count; i++) {
+			int waited = 0;
+
+			for (size_t k = 0u; k < made->count; k++)
+				waited |= strcmp(node_text(hull_yaml_find(hull_yaml_find(made->item[k], "depends_on"),
+				                                          made->key[i]), "condition", ""),
+				                 "service_healthy") == 0;
+			if (!waited &&
+			    (made->item[i] = without_extensions(y, made->item[i], "healthcheck")) == NULL)
+				return -1;
+		}
 		if (node_set(y, *root, "services", made) != 0)
 			return -1;
 	}
 	return (*root = without_extensions(y, *root, "configs")) != NULL ? 0 : -1;
 }
 
-/* `file`'s YAML, whole, as a stream of one shape (yaml.c) that compose_text
- * reads a line at a time: anchors, flow maps, blocks of text and the rest
- * gone into it. NULL, said, where it is not YAML hull reads. */
-static FILE *one_shape(FILE *file, char **held)
+/* --- one file laid over another ------------------------------------------- */
+
+/* The files a project's own is laid under, in order (hull_import_lay_over). */
+static const char *over_path[HULL_MAX_OVER];
+static unsigned    over_count;
+
+void hull_import_lay_over(const char *const *paths, unsigned count)
+{
+	over_count = 0u;
+	for (unsigned i = 0u; i < count && i < HULL_MAX_OVER; i++)
+		over_path[over_count++] = paths[i];
+}
+
+/* A list that compose also writes as a map, as one: `A=b` and bare `A` for
+ * environment:, labels: and a build's args:, names alone for depends_on:
+ * and networks:. Anything else comes back as it is. */
+static hull_yaml_node *as_map(hull_yaml *y, const char *key, hull_yaml_node *node)
+{
+	int             pairs = strcmp(key, "environment") == 0 || strcmp(key, "labels") == 0 ||
+	                        strcmp(key, "args") == 0;
+	int             depends = strcmp(key, "depends_on") == 0;
+	hull_yaml_node *made;
+
+	if (node->kind != HULL_YAML_LIST || (!pairs && !depends && strcmp(key, "networks") != 0))
+		return node;
+	if ((made = hull_yaml_new(y, HULL_YAML_MAP, NULL)) == NULL)
+		return NULL;
+	for (size_t i = 0u; i < node->count; i++) {
+		hull_yaml_node *item = node->item[i];
+		hull_yaml_node *value = hull_yaml_new(y, HULL_YAML_NULL, NULL);
+		char           *name;
+		char           *eq;
+		int             bad;
+
+		if (item->kind != HULL_YAML_SCALAR)
+			return node;
+		if ((name = strdup(item->text)) == NULL)
+			return NULL;
+		eq = pairs ? strchr(name, '=') : NULL;
+		if (eq != NULL) {
+			*eq = '\0';
+			value = hull_yaml_new(y, HULL_YAML_SCALAR, eq + 1);
+		} else if (depends) {
+			value = hull_yaml_new(y, HULL_YAML_MAP, NULL);
+			if (value != NULL && hull_yaml_add(y, value, "condition",
+			                                   hull_yaml_new(y, HULL_YAML_SCALAR, "service_started")) != 0)
+				value = NULL;
+		}
+		bad = value == NULL || node_set(y, made, name, value) != 0;
+		free(name);
+		if (bad)
+			return NULL;
+	}
+	return made;
+}
+
+/* Where a volume is mounted, in either of its forms: what a second file's
+ * volume replaces the first's by. */
+static void volume_target(const hull_yaml_node *item, char *out, size_t cap)
+{
+	const char *text = item->kind == HULL_YAML_SCALAR ? item->text : node_text(item, "target", "");
+	const char *colon = item->kind == HULL_YAML_SCALAR ? strchr(text, ':') : NULL;
+
+	snprintf(out, cap, "%.*s", colon != NULL ? (int)strcspn(colon + 1, ":") : (int)strlen(text),
+	         colon != NULL ? colon + 1 : text);
+}
+
+static int same_item(const char *key, const hull_yaml_node *a, const hull_yaml_node *b)
+{
+	char at[2][1024];
+
+	if (strcmp(key, "volumes") == 0) {
+		volume_target(a, at[0], sizeof at[0]);
+		volume_target(b, at[1], sizeof at[1]);
+		return strcmp(at[0], at[1]) == 0;
+	}
+	return a->kind == HULL_YAML_SCALAR && b->kind == HULL_YAML_SCALAR && strcmp(a->text, b->text) == 0;
+}
+
+/* `over` laid on `base`, what `key` names in both, as compose merges its
+ * files: maps name by name, a list's items after the first's, a volume in
+ * place of the one at its target, and a command, an entrypoint, a
+ * healthcheck's test and any one value whole. NULL where memory ran out. */
+static hull_yaml_node *lay_over(hull_yaml *y, const char *key, hull_yaml_node *base, hull_yaml_node *over,
+                                unsigned depth)
+{
+	hull_yaml_node *made;
+
+	if (over->kind == HULL_YAML_NULL)
+		return base;
+	if (base->kind == HULL_YAML_LIST || over->kind == HULL_YAML_LIST) {
+		if ((base = as_map(y, key, base)) == NULL || (over = as_map(y, key, over)) == NULL)
+			return NULL;
+	}
+	if (base->kind != over->kind || over->kind == HULL_YAML_SCALAR || depth > 32u ||
+	    strcmp(key, "command") == 0 || strcmp(key, "entrypoint") == 0 || strcmp(key, "test") == 0)
+		return over;
+	if ((made = hull_yaml_new(y, base->kind, NULL)) == NULL)
+		return NULL;
+	for (size_t i = 0u; i < base->count; i++) {
+		hull_yaml_node *item = base->item[i];
+		int             replaced = 0;
+
+		if (base->kind == HULL_YAML_MAP) {
+			hull_yaml_node *other = hull_yaml_find(over, base->key[i]);
+
+			if (other != NULL &&
+			    (item = lay_over(y, base->key[i], item, other, depth + 1u)) == NULL)
+				return NULL;
+		} else {
+			for (size_t k = 0u; k < over->count; k++)
+				replaced |= same_item(key, item, over->item[k]);
+		}
+		if (!replaced && hull_yaml_add(y, made, base->key[i], item) != 0)
+			return NULL;
+	}
+	for (size_t i = 0u; i < over->count; i++)
+		if ((over->kind == HULL_YAML_LIST || hull_yaml_find(base, over->key[i]) == NULL) &&
+		    hull_yaml_add(y, made, over->key[i], over->item[i]) != 0)
+			return NULL;
+	return made;
+}
+
+/* All of `file` read as YAML, or NULL, said with `path`. */
+static hull_yaml *read_yaml(FILE *file, const char *path)
 {
 	char      *text = NULL;
 	size_t     length = 0u;
@@ -2858,7 +3209,6 @@ static FILE *one_shape(FILE *file, char **held)
 	char       why[300];
 	size_t     n;
 	hull_yaml *yaml;
-	FILE      *in = NULL;
 
 	if (all == NULL)
 		return NULL;
@@ -2866,20 +3216,53 @@ static FILE *one_shape(FILE *file, char **held)
 		fwrite(chunk, 1u, n, all);
 	fclose(all);
 	yaml = hull_yaml_read(text, length, why, sizeof why);
-	if (yaml == NULL) {
-		fprintf(stderr, "%s: %s\n", warned_path, why);
-	} else {
-		hull_yaml_node *root = hull_yaml_root(yaml);
-		size_t          written = 0u;
-
-		if (compose_tree(yaml, &root) != 0 || (*held = hull_yaml_write(root, &written)) == NULL)
-			fprintf(stderr, "%s: out of memory, or larger than 16 MB once its aliases are "
-			        "written out\n", warned_path);
-		else
-			in = written > 0u ? fmemopen(*held, written, "r") : tmpfile();
-	}
-	hull_yaml_free(yaml);
+	if (yaml == NULL)
+		fprintf(stderr, "%s: %s\n", path, why);
 	free(text);
+	return yaml;
+}
+
+/* `file`'s YAML, whole, and what is laid over it, as a stream of one shape
+ * (yaml.c) that compose_text reads a line at a time: anchors, flow maps,
+ * blocks of text and the rest gone into it. NULL, said, where it is not
+ * YAML hull reads. */
+static FILE *one_shape(FILE *file, char **held)
+{
+	hull_yaml      *yaml = read_yaml(file, warned_path);
+	hull_yaml      *over[HULL_MAX_OVER] = { NULL };   /* kept till it is written, its nodes in the tree */
+	hull_yaml_node *root = yaml != NULL ? hull_yaml_root(yaml) : NULL;
+	FILE           *in = NULL;
+	size_t          written = 0u;
+
+	for (unsigned i = 0u; i < over_count && root != NULL; i++) {
+		FILE *next = fopen(over_path[i], "r");
+		FILE *read;
+		char *text = NULL;
+
+		if (next == NULL) {
+			perror(over_path[i]);
+			root = NULL;
+			break;
+		}
+		read = interpolated(next, &text);
+		over[i] = read_yaml(read, over_path[i]);
+		if (read != next)
+			fclose(next);
+		fclose(read);
+		free(text);
+		root = over[i] != NULL ? lay_over(yaml, "", root, hull_yaml_root(over[i]), 0u) : NULL;
+		if (root == NULL && over[i] != NULL)
+			fprintf(stderr, "%s: out of memory\n", over_path[i]);
+	}
+	if (root != NULL &&
+	    (compose_tree(yaml, &root) != 0 || (*held = hull_yaml_write(root, &written)) == NULL))
+		fprintf(stderr, "%s: out of memory, or larger than 16 MB once its aliases are "
+		        "written out\n", warned_path);
+	else if (root != NULL)
+		in = written > 0u ? fmemopen(*held, written, "r") : tmpfile();
+	for (unsigned i = 0u; i < HULL_MAX_OVER; i++)
+		hull_yaml_free(over[i]);
+	hull_yaml_free(yaml);
 	return in;
 }
 
@@ -3349,6 +3732,8 @@ static char *compose_text(FILE *file, const char *project)
 		field[0] = '\0';          /* a scalar or flow value, handled now */
 		if (strcmp(key, COMPLETES) == 0)
 			s.completes = 1;
+		else if (strcmp(key, NOTED) == 0)
+			svc_note(&s, scalar(value), NULL);
 		else if (strcmp(key, "image") == 0)
 			snprintf(s.source, sizeof s.source, "%s", scalar(value));
 		else if (strcmp(key, "working_dir") == 0)

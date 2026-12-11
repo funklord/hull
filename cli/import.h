@@ -32,6 +32,12 @@ int hull_import_is_compose(const char *path);
  * with no image, which no engine could run. */
 char *hull_import_compose(const char *path, FILE *notes);
 
+/* Files laid over the next ones read, in order, as `docker compose -f a -f
+ * b` lays them and a directory's compose.override.yaml is: their paths kept
+ * by the caller. Relative paths in them are the first file's. */
+#define HULL_MAX_OVER 8u
+void hull_import_lay_over(const char *const *paths, unsigned count);
+
 /* What the last translation's services build: each a Dockerfile, its
  * context relative to the file and its path to the context, and the ref
  * the service runs from. How many, `list` their array. */

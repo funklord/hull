@@ -458,6 +458,7 @@ services:
   sealed:
     image: busybox:1.36
     network_mode: none
+    depends_on: {cache: {condition: service_healthy}}
   sidecar:
     image: busybox:1.36
     network_mode: "service:web"
@@ -625,7 +626,11 @@ services:
         echo one
           echo two
     healthcheck: {test: ["CMD", "true"], interval: 5s}
+  unwatched:
+    image: debian:13
+    healthcheck: {test: "false", interval: 1s}
   c:
+    depends_on: {b: {condition: service_healthy}}
     image: debian:13
     command: >-
       echo folded
@@ -640,6 +645,39 @@ gbc '\(a .*\(tmpfs "/scratch"\).*\(restart always\)'
 gbc '\(b \(source "debian:13"\) \(command "/bin/sh" "-c" "echo one\\n  echo two\\n"\) \(env \(GREETING "hello there"\) \(QUOTED "a \\"b\\" c"\)\)'
 gbc '\(b .*\(ports \(port \(host 15432\).*\(ready \(command "true"\) \(interval "5s"\)'
 gbc '\(c \(source "debian:13"\) \(arguments "echo" "folded" "line"\)'
+cases=$((cases + 1))
+grep -q 'unwatched .*(ready' "$dir/compose.machines" && fail "a healthcheck nobody waits for would end the run" "$(cat "$dir/compose.machines")"
+# One file over another: maps name by name whichever way they are written,
+# lists added to, a volume by its target, a command whole; and what waits
+# for the health of a service with no healthcheck says what it waits for.
+cat > "$dir/yaml/one.yaml" <<'YML'
+services:
+  web:
+    image: nginx:1
+    command: [a, b]
+    environment: [A=one, B=one]
+    ports: ["80:80"]
+    volumes: ["./a:/x", "./b:/y"]
+    depends_on: [db]
+  db: {image: "postgres:17"}
+YML
+cat > "$dir/yaml/two.yaml" <<'YML'
+services:
+  web:
+    command: c
+    environment: {B: two, C: two}
+    ports: ["81:80"]
+    volumes: [{type: bind, source: ./c, target: /x, read_only: true}]
+    depends_on: {db: {condition: service_healthy}}
+  more: {image: "redis:7"}
+YML
+"$hull" plan -f "$dir/yaml/one.yaml" -f "$dir/yaml/two.yaml" --backend chroot > "$dir/compose.machines" 2>&1
+gbc 'web: depends_on db healthy, and it has no healthcheck here: its start is waited for'
+"$hull" plan --resolved -f "$dir/yaml/one.yaml" -f "$dir/yaml/two.yaml" --backend chroot > "$dir/compose.machines" 2>&1
+gbc '\(source "nginx:1"\) \(arguments "c"\) \(env \(A "one"\) \(B "two"\) \(C "two"\)\) \(ports \(port \(host 80\).*\(port \(host 81\)'
+gbc '\(volumes \(volume \(host "\./b"\) \(guest "/y"\) \(mode rw\)\) \(volume \(host "\./c"\) \(guest "/x"\) \(mode ro\)\)\)'
+gbc '\(source "redis:7"\)'
+expect 2 'only a compose file is laid over another' "$hull" plan -f "$dir/yaml/one.yaml" -f "$dir/yaml/other.conf"
 for bad in 'services: {a: {image: x}' 'services:\n  a:\n   image: x\n    ports: []' 'services:\n  a: *none' 'services:\n  a:\n    image: x\n    image: y'; do
 	printf "$bad\\n" > "$dir/yaml/bad.yml"
 	expect 2 'bad\.yml: line [0-9]+: ' "$hull" import "$dir/yaml/bad.yml"

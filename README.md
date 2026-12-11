@@ -1023,7 +1023,10 @@ says on stderr what it left out.
 | `command:` | what the image's entrypoint is given, `(arguments …)` in a `hull.conf` |
 | a secret or config with a `file:` | that file, read-only, at `/run/secrets/NAME` or `/NAME` |
 | a named volume | a directory under `~/.local/share/hull/compose/PROJECT`, the same one whichever engine runs it |
+| `up -d`, then `down` | `hull up -d`, which returns once every service is up, and `hull down`; named volumes stay |
+| `compose.override.yaml`, or `-f a -f b` | laid over the first by compose's rules |
 | `up --exit-code-from NAME`, `--abort-on-container-exit` | the same flags; `(ends_run true)` in a `hull.conf` |
+| a `HEALTHCHECK` in a Dockerfile it builds | the service's, where the file gives none; a pulled image's is not kept, and a wait for it is said |
 | anchors, `<<`, `extends` in the same file, long forms | read |
 
 A database owns its data's files, by a uid of your subordinate range, so
