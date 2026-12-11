@@ -198,6 +198,7 @@ struct hull_machine {
 	unsigned         segment_prefix6[MAX_SEGMENTS];
 	int              segment_gateway[MAX_SEGMENTS];      /* its .1 the way out */
 	char            *hosts;      /* the /etc/hosts its addressed segments give it, or NULL */
+	int              hosts_own;  /* and it has only the machine's own name added: its to write */
 	char            *resolver;   /* the /etc/resolv.conf naming hull at their .1, or NULL */
 	int              adopted;    /* taken back: the init is not this process's child */
 	int              pidfd;      /* the init's, when adopted, else -1 */
@@ -519,12 +520,24 @@ static const char *read_names(hull_machine *m, const hull_sexpr_doc *doc,
 			}
 		}
 	}
+	/* Its own name, as docker writes it: at eth0's address under NAT, else
+	 * 127.0.1.1, as Debian's installer gives a host with none. The file is
+	 * the machine's to write, as docker's is, where nothing else is in it;
+	 * not for a tree an export takes, whose /etc/hosts is the step's, nor
+	 * where the tree is the user's own directory. */
+	if (m->overlay && m->export == NULL && m->hostname != NULL && m->hosts == NULL &&
+	    (hosts = hull_access_own_hosts(base, m->hostname, m->nat ? GUEST_ADDRESS : "127.0.1.1")) != NULL) {
+		snprintf(base, sizeof base, "%s", hosts);
+		m->hosts = hosts;
+		m->hosts_own = 1;
+	}
 	hosts = hull_access_extra_hosts(doc, machine, base, &wrong);
 	if (wrong)
 		return "(hosts ...) is each NAME:ADDRESS";
 	if (hosts != NULL) {
 		free(m->hosts);
 		m->hosts = hosts;
+		m->hosts_own = 0;
 	}
 	if ((count = hull_access_strings(doc, machine, "ulimits", m->limit, MAX_LIMITS)) < 0)
 		return "(ulimits ...) has too many entries";
@@ -1240,11 +1253,12 @@ static char *const *as_user(const hull_machine *m, int report)
 		if (setrlimit(resource, &limit) != 0)
 			child_fail(report, m->limit[i]);
 	}
-	if (m->user == NULL)
-		return (char *const *)m->envp;
-	if ((reason = hull_user_resolve("", m->user, &user)) != NULL)
+	/* The caller's umask is no part of the machine: 022, as a vm's and a
+	 * container's is, so that a build's modes are the same whoever runs it. */
+	umask(022);
+	if ((reason = hull_user_resolve("", m->user != NULL ? m->user : "0", &user)) != NULL)
 		child_refuse(report, reason);
-	if ((geteuid() != user.uid || getegid() != user.gid) && hull_user_become(&user) != 0)
+	if (m->user != NULL && (geteuid() != user.uid || getegid() != user.gid) && hull_user_become(&user) != 0)
 		child_fail(report, "(user ...)");
 	for (; m->envp[n] != NULL; n++) {
 		envp[n] = m->envp[n];
@@ -1272,8 +1286,9 @@ static pid_t bare_fork(void)
 }
 
 /* `text` as `name` in `dir`, the machine's staging tmpfs, cloned as a
- * read-only tree to place once the root is the machine's. */
-static int stage_named(const char *dir, const char *name, const char *text, int report)
+ * tree to place once the root is the machine's, read-only unless
+ * `writable`. */
+static int stage_named(const char *dir, const char *name, const char *text, int writable, int report)
 {
 	struct mount_attr readonly = { .attr_set = MOUNT_ATTR_RDONLY | MOUNT_ATTR_NOSUID |
 	                                           MOUNT_ATTR_NODEV | MOUNT_ATTR_NOEXEC };
@@ -1283,13 +1298,34 @@ static int stage_named(const char *dir, const char *name, const char *text, int 
 	int               tree;
 
 	snprintf(path, sizeof path, "%s/%s", dir, name);
-	fd = open(path, O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC | O_NOFOLLOW, 0444);
-	if (fd < 0 || write(fd, text, length) != (ssize_t)length || close(fd) != 0)
+	if (writable)
+		readonly.attr_set &= ~(uint64_t)MOUNT_ATTR_RDONLY;
+	fd = open(path, O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC | O_NOFOLLOW, writable ? 0644 : 0444);
+	if (fd < 0 || (writable && fchmod(fd, 0644) != 0) || write(fd, text, length) != (ssize_t)length || close(fd) != 0)
 		child_fail(report, "the segments' names");
 	tree = open_tree(AT_FDCWD, path, OPEN_TREE_CLONE | OPEN_TREE_CLOEXEC);
 	if (tree < 0 || mount_setattr(tree, "", AT_EMPTY_PATH, &readonly, sizeof readonly) != 0)
 		child_fail(report, "the segments' names");
 	return tree;
+}
+
+/* Its (tmpfs ...), as docker's: anyone's to write, and gone with it; those a
+ * volume lies in where `holding`, else the others. The path is made above
+ * an overlay alone, as a volume's: never in the user's own tree. */
+static void mount_tmpfs(const hull_machine *m, int holding, int report)
+{
+	for (unsigned i = 0u; i < m->tmpfs_count; i++) {
+		int holds = 0;
+
+		for (unsigned v = 0u; v < m->volume_count; v++)
+			holds |= hull_access_within(m->volume_guest[v], m->tmpfs[i]);
+		if (holds != holding)
+			continue;
+		if (m->overlay && make_path(m->tmpfs[i]) != 0)
+			child_fail(report, m->tmpfs[i]);
+		if (mount("tmpfs", m->tmpfs[i], "tmpfs", MS_NOSUID | MS_NODEV, "mode=1777") != 0)
+			child_fail(report, m->tmpfs[i]);
+	}
 }
 
 /* `tree` over `path`, a file of the machine's: made where it is absent or
@@ -1571,6 +1607,15 @@ static int lower_entry(const hull_machine *m, const char *relative, struct stat 
 	return 0;
 }
 
+/* Whether a volume is a file of the host's, as docker's may be, and not a
+ * directory: one that is not there is left to the mount to refuse. */
+static int is_file(const char *path)
+{
+	struct stat st;
+
+	return stat(path, &st) == 0 && !S_ISDIR(st.st_mode);
+}
+
 /*
  * What hull makes at the guest path `path` -- an empty file where `file`,
  * else a directory -- made in the overlay's upper layer `upper` before the
@@ -1748,7 +1793,8 @@ static void layer(const hull_machine *m, int report)
 	if (m->resolver != NULL)
 		stage_upper(m, upper_dir, "/etc/resolv.conf", 1);
 	for (unsigned i = 0u; i < m->volume_count; i++)
-		stage_upper(m, upper_dir, m->volume_guest[i], 0);
+		stage_upper(m, upper_dir, m->volume_guest[i],
+		            m->volume_host[i] != NULL && is_file(m->volume_host[i]));
 	/* The topmost lower layer first: the last of (layers ...), down to the
 	 * source. */
 	at = (size_t)snprintf(options, sizeof options, "lowerdir=");
@@ -2491,9 +2537,9 @@ static void run_init(const hull_machine *m, uid_t uid, gid_t gid, int conn, int 
 	 * /etc/resolv.conf once the root is the machine's: the tree is not
 	 * written, so a read-only or stored root takes them too. */
 	if (m->hosts != NULL)
-		hosts_tree = stage_named(m->dir, "hosts", m->hosts, report);
+		hosts_tree = stage_named(m->dir, "hosts", m->hosts, m->hosts_own, report);
 	if (m->resolver != NULL)
-		resolver_tree = stage_named(m->dir, "resolv.conf", m->resolver, report);
+		resolver_tree = stage_named(m->dir, "resolv.conf", m->resolver, 0, report);
 	for (unsigned i = 0u; i < m->volume_count; i++) {
 		struct mount_attr readonly = { .attr_set = MOUNT_ATTR_RDONLY };
 		char              staged[4300];
@@ -2644,6 +2690,13 @@ static void run_init(const hull_machine *m, uid_t uid, gid_t gid, int conn, int 
 		if (stat("proc", &st) == 0 && S_ISDIR(st.st_mode) &&
 		    mount("proc", "proc", "proc", MS_NOSUID | MS_NODEV | MS_NOEXEC, NULL) != 0)
 			child_fail(report, "mounting /proc");
+		/* And sysfs, read-only as docker has it, which the kernel gives a
+		 * namespace with a network of its own: lscpu, a JVM and what
+		 * lists interfaces read it. The host's under (network host) is
+		 * not bound; where the kernel refuses one, /sys is empty as the
+		 * tree has it. */
+		if ((m->no_network || m->nat || m->bridge) && stat("sys", &st) == 0 && S_ISDIR(st.st_mode))
+			(void)!mount("sysfs", "sys", "sysfs", MS_RDONLY | MS_NOSUID | MS_NODEV | MS_NOEXEC, NULL);
 		/* A foreign arch: binfmt_misc of the machine's own user namespace
 		 * (Linux 6.7), on its /proc where a program looks for it, given
 		 * qemu-user while the host's binary is still to be seen; F opens
@@ -2695,6 +2748,17 @@ static void run_init(const hull_machine *m, uid_t uid, gid_t gid, int conn, int 
 		hull_give_owners(owners_fd, "/", err[1]);
 		owners_fd = -1;
 	}
+	/* By path, as docker mounts: what a volume lies in before it, /run for
+	 * a secret at /run/secrets, the rest after. */
+	mount_tmpfs(m, 1, report);
+	if (secrets >= 0 || ssh_tree >= 0) {
+		/* A tmpfs at /run for the material, hiding the dir's own /run (FHS
+		 * empties it each boot); a dir with no /run cannot have either. */
+		if (mount("tmpfs", "/run", "tmpfs", MS_NOSUID | MS_NODEV, "mode=0755,size=1m") != 0)
+			child_fail(report, "a tmpfs at /run, which the dir must have");
+		if (mkdir("/run/hull", 0755) != 0)
+			child_fail(report, "/run/hull");
+	}
 	for (unsigned i = 0u; i < m->volume_count; i++) {
 		struct stat place;
 
@@ -2710,8 +2774,21 @@ static void run_init(const hull_machine *m, uid_t uid, gid_t gid, int conn, int 
 				errno = ENOENT;
 				child_fail(report, step);
 			}
-			if (make_path(m->volume_guest[i]) != 0)
+			if (fstat(volumes[i], &place) == 0 && !S_ISDIR(place.st_mode)) {
+				char  above[4300];
+				char *slash;
+				int   fd = -1;
+
+				snprintf(above, sizeof above, "%s", m->volume_guest[i]);
+				if ((slash = strrchr(above, '/')) != NULL)
+					*slash = '\0';
+				if ((above[0] != '\0' && make_path(above) != 0) ||
+				    (fd = open(m->volume_guest[i], O_WRONLY | O_CREAT | O_CLOEXEC, 0644)) < 0)
+					child_fail(report, step);
+				close(fd);
+			} else if (make_path(m->volume_guest[i]) != 0) {
 				child_fail(report, step);
+			}
 		}
 		/* A symlink at the guest path is followed, inside the machine. */
 		if (move_mount(volumes[i], "", AT_FDCWD, m->volume_guest[i],
@@ -2732,6 +2809,14 @@ static void run_init(const hull_machine *m, uid_t uid, gid_t gid, int conn, int 
 	 * the dir's /run, which FHS has emptied at every boot, is hidden, and
 	 * nothing is created in the user's dir. A dir with no /run cannot
 	 * have them. */
+	/* A network of its own lets any of its users take a low port and ping,
+	 * as docker's containers may: an image whose USER serves port 80 was
+	 * made for that. Left as it is where a kernel has no such setting. */
+	if (m->no_network || m->nat || m->bridge) {
+		(void)!write_file("/proc/sys/net/ipv4/ip_unprivileged_port_start", "0");
+		if (write_file("/proc/sys/net/ipv4/ping_group_range", "0 2147483647") != 0)
+			(void)!write_file("/proc/sys/net/ipv4/ping_group_range", m->many ? "0 65535" : "0 0");
+	}
 	/* Its (sysctls ...), the namespace's own, as root in it may. */
 	for (unsigned i = 0u; i < m->sysctl_count; i++) {
 		char        path[4200];
@@ -2741,23 +2826,7 @@ static void run_init(const hull_machine *m, uid_t uid, gid_t gid, int conn, int 
 		    write_file(path, value) != 0)
 			child_fail(report, m->sysctl[i]);
 	}
-	/* Its (tmpfs ...), as docker's: anyone's to write, and gone with it. The
-	 * path is made above an overlay alone, as a volume's: never in the user's
-	 * own tree. */
-	for (unsigned i = 0u; i < m->tmpfs_count; i++) {
-		if (m->overlay && make_path(m->tmpfs[i]) != 0)
-			child_fail(report, m->tmpfs[i]);
-		if (mount("tmpfs", m->tmpfs[i], "tmpfs", MS_NOSUID | MS_NODEV, "mode=1777") != 0)
-			child_fail(report, m->tmpfs[i]);
-	}
-	if (secrets >= 0 || ssh_tree >= 0) {
-		/* A tmpfs at /run for the material, hiding the dir's own /run (FHS
-		 * empties it each boot); a dir with no /run cannot have either. */
-		if (mount("tmpfs", "/run", "tmpfs", MS_NOSUID | MS_NODEV, "mode=0755,size=1m") != 0)
-			child_fail(report, "a tmpfs at /run, which the dir must have");
-		if (mkdir("/run/hull", 0755) != 0)
-			child_fail(report, "/run/hull");
-	}
+	mount_tmpfs(m, 0, report);
 	if (secrets >= 0) {
 		if (mkdir("/run/hull/secrets", 0700) != 0 ||
 		    move_mount(secrets, "", AT_FDCWD, "/run/hull/secrets", MOVE_MOUNT_F_EMPTY_PATH) != 0)

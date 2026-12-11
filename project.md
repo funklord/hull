@@ -896,6 +896,20 @@ Under `(network host)` and an overlay the machine's `/etc/resolv.conf` is the ho
 
 The section as it stood on 2026-12-01 -- the measurements, the faults that shaped it and the reasoning in full -- is in `doc/journal.md`, *§4.8 as it stood, 2026-12-01*.
 
+**What a program finds, alike on every engine, since 2026-12-11.** One image, `debian:trixie-slim`, asked the same questions on docker, chroot, vm and emu, its answers compared: docker gave what the others did not, and images are written for docker. Settled toward docker's:
+
+| What | Was, on chroot and vm | Is |
+|---|---|---|
+| `/etc/resolv.conf` where the image has none | vm: none, so no name resolved; chroot's `(network host)` the same | made (§4.11) |
+| A volume that is a file | chroot: `Invalid argument`; vm: an I/O error in the guest | as docker's; on a vm shared in a directory of its own, `hull.files=` telling the agent. VirtualBox refuses it |
+| `HOME` | unset but under `(user …)` | the user's, root's where none is named |
+| The machine's own name | no address, which a JVM, Erlang and sudo ask for | in `/etc/hosts`, `10.0.2.15` under NAT, else `127.0.1.1`, the file the machine's to write; not in a build step or a tree used in place |
+| umask, chroot | the caller's, so a build's modes were too | 022 |
+| Ports below 1024 and ping for a user not root | refused | allowed, in a network of the machine's own |
+| `/sys`, chroot | empty | sysfs, read-only, with a network of its own |
+
+Left apart, each said elsewhere: the uid and capabilities (docker's is the caller's, §4.9), seccomp (docker's alone), `/sys` writable and the whole `/dev` on a vm, whose kernel is its own, and its 1024 open files where the host's limit passes into the other two.
+
 ### 4.9 The docker adapter
 
 **`engine/docker.c` drives the Docker daemon through its API**, as §5.0 says: HTTP/1.1 over the daemon's unix socket (`$DOCKER_HOST` when it names one), API `v1.41`, one connection per request.

@@ -866,6 +866,112 @@ static int share(const char *tag, const char *at, int readonly)
 	             "trans=virtio,version=9p2000.L,msize=262144");
 }
 
+static void make_path(char *path);
+
+/* Its (tmpfs ...), anyone's to write: those a volume lies in where
+ * `holding`, else the others. A reason, or NULL. */
+static const char *mount_tmpfs(const hull_sexpr_doc *doc, const hull_sexpr_form *machine, int holding)
+{
+	static char     reason[4400];
+	hull_sexpr_form entry;
+	hull_sexpr_form volumes;
+	hull_sexpr_form item;
+
+	if (!hull_access_find(doc, machine, "tmpfs", &entry))
+		return NULL;
+	hull_sexpr_child(doc, &entry, &item);
+	while (hull_sexpr_next(doc, &item, &item)) {
+		char  at[4200];
+		char *path = hull_access_text(doc, &item);
+		int   holds = 0;
+
+		if (path == NULL || path[0] != '/' || strstr(path, "..") != NULL) {
+			free(path);
+			return "a tmpfs path is not one the agent mounts";
+		}
+		if (hull_access_find(doc, machine, "volumes", &volumes)) {
+			hull_sexpr_form volume;
+
+			hull_sexpr_child(doc, &volumes, &volume);
+			while (hull_sexpr_next(doc, &volume, &volume)) {
+				char *guest = hull_access_value(doc, &volume, "guest");
+
+				holds |= guest != NULL && hull_access_within(guest, path);
+				free(guest);
+			}
+		}
+		snprintf(at, sizeof at, "/machine%s", path);
+		free(path);
+		if (holds != holding)
+			continue;
+		run_made |= strcmp(at, "/machine/run") == 0;
+		make_path(at);
+		if (mount("tmpfs", at, "tmpfs", MS_NOSUID | MS_NODEV, "mode=1777") != 0) {
+			snprintf(reason, sizeof reason, "a tmpfs could not be mounted at %s: %s",
+			         at + strlen("/machine"), strerror(errno));
+			return reason;
+		}
+	}
+	return NULL;
+}
+
+/* Whether volume `place` is a file, one of hull.files=0,2. */
+static int file_volume(unsigned place)
+{
+	char list[256];
+
+	if (!cmdline_value("hull.files", list, sizeof list))
+		return 0;
+	for (char *one = strtok(list, ","); one != NULL; one = strtok(NULL, ","))
+		if (strtoul(one, NULL, 10) == place)
+			return 1;
+	return 0;
+}
+
+/* The file volume `tag` at `at`: its share mounted in hull's own directory,
+ * the file bound from there. Its place is made where it is absent or a
+ * link and the root's writes are not the user's own directory's, `made`.
+ * A reason, or NULL. */
+static const char *mount_file(const char *tag, const char *at, int readonly, int made)
+{
+	static char reason[4600];
+	char        from[64];
+	char        named[96];
+	char        above[4300];
+	struct stat place;
+	char       *slash;
+	int         fd;
+
+	snprintf(from, sizeof from, "/hull/%s", tag);
+	snprintf(named, sizeof named, "%s/" HULL_FILE_VOLUME, from);
+	if ((mkdir(from, 0700) != 0 && errno != EEXIST) || share(tag, from, readonly) != 0) {
+		snprintf(reason, sizeof reason, "a file could not be shared for %s: %s",
+		         at + strlen("/machine"), strerror(errno));
+		return reason;
+	}
+	if (lstat(at, &place) != 0 || S_ISLNK(place.st_mode)) {
+		if (!made) {
+			snprintf(reason, sizeof reason, "volume %s: the guest path is not in the machine, and is "
+			         "made only above an overlay", at + strlen("/machine"));
+			return reason;
+		}
+		snprintf(above, sizeof above, "%s", at);
+		if ((slash = strrchr(above, '/')) != NULL)
+			*slash = '\0';
+		make_path(above);
+		unlink(at);
+		if ((fd = open(at, O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0644)) >= 0)
+			close(fd);
+	}
+	if (mount(named, at, NULL, MS_BIND, NULL) != 0 ||
+	    (readonly && mount(NULL, at, NULL, MS_BIND | MS_REMOUNT | MS_RDONLY, NULL) != 0)) {
+		snprintf(reason, sizeof reason, "a file could not be mounted at %s: %s",
+		         at + strlen("/machine"), strerror(errno));
+		return reason;
+	}
+	return NULL;
+}
+
 /* The partition whose GPT name is `name`, its node into `node`, a
  * bootable export's (section 3.13): looked for for five seconds, the disk
  * maybe still probing, as mount_block waits for one. Empty where none. */
@@ -1285,8 +1391,18 @@ static const char *place_ssh(const hull_sexpr_doc *doc, const hull_sexpr_form *g
  * root's writes are a tmpfs's, and refused where they would be the user's
  * own tree. A reason, or NULL.
  */
+static const char *bind_hosts(const char *text, const char *staged, const char *target,
+                              int made, int writable);
+
 static const char *bind_named(const char *text, const char *staged, const char *target,
                               int made)
+{
+	return bind_hosts(text, staged, target, made, 0);
+}
+
+/* bind_named, the file the machine's to write where `writable`. */
+static const char *bind_hosts(const char *text, const char *staged, const char *target,
+                              int made, int writable)
 {
 	static char reason[200];
 	struct stat file;
@@ -1318,7 +1434,7 @@ static const char *bind_named(const char *text, const char *staged, const char *
 		close(fd);
 	}
 	if (mount(staged, target, NULL, MS_BIND, NULL) != 0 ||
-	    mount(NULL, target, NULL, MS_BIND | MS_REMOUNT | MS_RDONLY, NULL) != 0) {
+	    (!writable && mount(NULL, target, NULL, MS_BIND | MS_REMOUNT | MS_RDONLY, NULL) != 0)) {
 		snprintf(reason, sizeof reason, "the names cannot be bound over %s",
 		         target + strlen("/machine"));
 		return reason;
@@ -1654,6 +1770,22 @@ static const char *apply(const hull_sexpr_doc *doc, const hull_sexpr_form *machi
 		                             MS_BIND | MS_REMOUNT | MS_RDONLY, NULL) != 0)))
 			say("resolv.conf", strerror(errno));
 	}
+	/* By path, as docker mounts: what a volume lies in before it, /run for a
+	 * secret at /run/secrets, the rest after. */
+	if ((reason = mount_tmpfs(doc, machine, 1)) != NULL)
+		return reason;
+	if (!run_made && init_ == NULL && (secrets != NULL || ssh != NULL) &&
+	    hull_access_find(doc, machine, "volumes", &entry)) {
+		hull_sexpr_child(doc, &entry, &item);
+		while (!run_made && hull_sexpr_next(doc, &item, &item)) {
+			char *guest = hull_access_value(doc, &item, "guest");
+
+			if (guest != NULL && hull_access_within(guest, "/run") &&
+			    mount("tmpfs", "/machine/run", "tmpfs", MS_NOSUID | MS_NODEV, "mode=0755") == 0)
+				run_made = 1;
+			free(guest);
+		}
+	}
 	if (hull_access_find(doc, machine, "volumes", &entry)) {
 		hull_sexpr_child(doc, &entry, &item);
 		for (more = hull_sexpr_next(doc, &item, &item); more;
@@ -1676,7 +1808,13 @@ static const char *apply(const hull_sexpr_doc *doc, const hull_sexpr_form *machi
 			snprintf(at, sizeof at, "/machine%s", guest);
 			free(guest);
 			/* A guest path that is not there is made, where the root
-			 * can be written. */
+			 * can be written; a file's, the engine having shared it in
+			 * a directory of its own, as one. */
+			if (file_volume(volumes - 1u)) {
+				if ((reason = mount_file(tag, at, readonly, !direct && !readonly_root)) != NULL)
+					return reason;
+				continue;
+			}
 			make_path(at);
 			if (block ? mount_block(tag, at, readonly) != 0 :
 			    hosted ? mount(tag, at, "vboxsf", readonly ? MS_RDONLY : 0u, NULL) != 0 :
@@ -1733,29 +1871,8 @@ static const char *apply(const hull_sexpr_doc *doc, const hull_sexpr_form *machi
 		else
 			run_made = 1;
 	}
-	if (hull_access_find(doc, machine, "tmpfs", &entry)) {
-		hull_sexpr_child(doc, &entry, &item);
-		for (more = hull_sexpr_next(doc, &item, &item); more;
-		     more = hull_sexpr_next(doc, &item, &item)) {
-			char  at[4200];
-			char *path = hull_access_text(doc, &item);
-
-			if (path == NULL || path[0] != '/' || strstr(path, "..") != NULL) {
-				free(path);
-				return "a tmpfs path is not one the agent mounts";
-			}
-			snprintf(at, sizeof at, "/machine%s", path);
-			free(path);
-			make_path(at);
-			if (mount("tmpfs", at, "tmpfs", MS_NOSUID | MS_NODEV, "mode=1777") != 0) {
-				static char reason_[4400];
-
-				snprintf(reason_, sizeof reason_, "a tmpfs could not be mounted at %s: %s",
-				         at + strlen("/machine"), strerror(errno));
-				return reason_;
-			}
-		}
-	}
+	if ((reason = mount_tmpfs(doc, machine, 0)) != NULL)
+		return reason;
 	/* (hosts ...) after what the machine's /etc/hosts says by now, its own or
 	 * its segments', and (dns ...) over its resolver. */
 	{
@@ -1769,6 +1886,28 @@ static const char *apply(const hull_sexpr_doc *doc, const hull_sexpr_form *machi
 		if (file != NULL) {
 			base[fread(base, 1u, sizeof base - 1u, file)] = '\0';
 			fclose(file);
+		}
+		/* Its own name first, as chroot and docker have it, and the file
+		 * the machine's to write where that is all that is added. */
+		{
+			char *own = hull_access_value(doc, machine, "hostname");
+			char *network = hull_access_value(doc, machine, "network");
+			char *with = NULL;
+
+			if (own != NULL && !direct && !readonly_root && names == NULL &&
+			    !hull_access_find(doc, machine, "export", &entry))
+				with = hull_access_own_hosts(base, own, network == NULL ||
+				                             strcmp(network, "nat") == 0 ? GUEST_ADDRESS :
+				                             "127.0.1.1");
+			free(own);
+			free(network);
+			if (with != NULL) {
+				snprintf(base, sizeof base, "%s", with);
+				reason = bind_hosts(with, "/hull/hosts.own", "/machine/etc/hosts", 1, 1);
+				free(with);
+				if (reason != NULL)
+					return reason;
+			}
 		}
 		hosts = hull_access_extra_hosts(doc, machine, base, &wrong);
 		if (wrong)
@@ -1872,6 +2011,23 @@ static const char *apply(const hull_sexpr_doc *doc, const hull_sexpr_form *machi
 	    chroot(".") != 0 || chdir("/") != 0) {
 		say("the root", strerror(errno));
 		return "the machine's directory could not become its root";
+	}
+	/* Any user may take a low port and ping, as in docker's containers: an
+	 * image whose USER serves port 80 was made for that. */
+	{
+		static const char *const allowed[][2] = {
+			{ "/proc/sys/net/ipv4/ip_unprivileged_port_start", "0" },
+			{ "/proc/sys/net/ipv4/ping_group_range", "0 2147483647" },
+		};
+
+		for (unsigned i = 0u; i < 2u; i++) {
+			FILE *file = fopen(allowed[i][0], "w");
+
+			if (file != NULL) {
+				fputs(allowed[i][1], file);
+				fclose(file);
+			}
+		}
 	}
 	/* Its (sysctls ...), the guest's kernel being its own. */
 	for (unsigned i = 0u; i < sysctl_count; i++) {
@@ -2060,13 +2216,13 @@ static const char *spawn(uint32_t ch, char *const *argv, const char *cwd, char *
 			}
 		}
 		/* A (tree true) is hull's own, and reads what the user may not. */
-		if (user_ != NULL && argv[0] != NULL) {
+		if (argv[0] != NULL) {
 			static char home[300];
 			hull_user   user;
-			const char *wrong = hull_user_resolve("", user_, &user);
+			const char *wrong = hull_user_resolve("", user_ != NULL ? user_ : "0", &user);
 			unsigned    i = 0u;
 
-			if (wrong != NULL || hull_user_become(&user) != 0) {
+			if (wrong != NULL || (user_ != NULL && hull_user_become(&user) != 0)) {
 				fprintf(stderr, "hull agent: %s\n", wrong != NULL ? wrong : strerror(errno));
 				_exit(126);
 			}

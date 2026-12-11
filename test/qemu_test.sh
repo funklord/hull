@@ -1125,7 +1125,45 @@ if [ "$vowned_owner" = '^owner=101:102 0[0-7]{3}$' ]; then
 else
 	printf 'qemu: this user has no subordinate range, so the vm export case is skipped\n'
 fi
+# A volume's files given to another user of the guest's, as a database
+# gives its data: kept on the host under the user's range, by virtiofs and
+# by 9p, and given back here so that the suite can remove them.
+if [ "$vowned_owner" = '^owner=101:102 0[0-7]{3}$' ]; then
+	mkdir -p "$root/vgiven"
+	for share in auto 9p; do
+		conf vgiven '(backend vm) (mutable overlay)' "(tuning (qemu (share $share)))" \
+			"(volumes (volume (host \"$root/vgiven\") (guest \"/given\")))" \
+			'(command "/probe" "write" "/given/f" "chown" "/given/f" "101" "owner" "/given/f" "chown" "/given/f" "0" "owner" "/given/f")'
+		name="vgiven by $share"
+		boot vgiven
+		has 0 '^owner=101:101 '
+		has 0 '^owner=0:0 '
+	done
+	rm -f "$root/vgiven/f"
+	cases=$((cases + 1))
+	rmdir "$root/vgiven" || fail "a vm's volume was left with files not the user's" "$(ls -lan "$root/vgiven")"
+fi
 rm -rf "${root:?}/vbase"
+# A volume that is a file, as a container's configuration mostly is: over
+# one the tree has and where it has none, read-only and written through to
+# the host's, with nothing beside it shared; and with it what a program
+# finds in any machine, HOME, its own name's address, a low port.
+printf 'given\n' > "$root/one.txt"
+conf vfile '(backend vm) (mutable overlay) (hostname "vfile")' \
+	"(volumes (volume (host \"$root/one.txt\") (guest \"/etc/resolv.conf\") (mode ro)) (volume (host \"$root/one.txt\") (guest \"/opt/new/one.txt\")))" \
+	'(command "/probe" "read" "/etc/resolv.conf" "read" "/opt/new/one.txt" "write" "/etc/resolv.conf" "list" "/opt/new" "env" "HOME" "hosts" "vfile" "read" "/proc/sys/net/ipv4/ip_unprivileged_port_start" "write" "/opt/new/one.txt")'
+name=vfile
+boot vfile
+has 0 '^read=given$'
+has 0 '^write=Read-only file system$'
+has 0 '^HOME=/'
+has 0 '^hosts=vfile 10\.0\.2\.15$'
+has 0 '^read=0$'
+cases=$((cases + 1))
+[ "$(grep -c given "$root/one.txt")" = 0 ] && [ -f "$root/one.txt" ] && [ ! -e "$root/rootfs/opt" ] ||
+	fail "a vm's file volume was not written through to the host's file alone" "$out
+$(cat "$root/one.txt")"
+rm -f "$root/one.txt"
 # A volume that is a stack of its own, at /stk, staged host-side as the
 # root's is and shared: the layer wins, writes and a whiteout in its upper
 # alone; with no upper its writes are memory; read-only, it is written to
@@ -1417,6 +1455,8 @@ conf net '(backend vm) (command "/probe" "read" "/etc/resolv.conf" "dial" "127.0
 name=net
 boot net
 has 0 '^read=nameserver 10\.0\.2\.3$'
+net_out=$out
+net_got=$got
 # A tree with none, as most container images are, and one where it is a
 # link that leads nowhere here, as systemd-resolved's host has it.
 rm -rf "${root:?}/noresolv"
@@ -1427,13 +1467,14 @@ for resolver in none link; do
 		ln -s ../run/systemd/resolve/stub-resolv.conf "$root/noresolv/etc/resolv.conf"; }
 	printf '(machine (source "dir:./noresolv") (backend vm) (mutable overlay) (command "/probe" "read" "/etc/resolv.conf"))\n' \
 		> "$root/noresolv.conf"
-	name="noresolv, $resolver"
+	name="noresolv $resolver"
 	boot noresolv
 	has 0 '^read=nameserver 10\.0\.2\.3$'
 done
 rm -rf "${root:?}/noresolv"
 name=net
-boot net
+out=$net_out
+got=$net_got
 # lo is up: nothing listens, where with lo down the dial times out.
 has 0 '^dial 127\.0\.0\.1:9=Connection refused$'
 # Any answer: the host's resolver need not reach anything further.

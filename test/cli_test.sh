@@ -1813,7 +1813,7 @@ grep -q '^hear=nothing$' "$root/cloner.out" ||
 # hull's to address, each machine's NIC up at its drawn address, every
 # sibling named in an /etc/hosts bound over the tree's, and a datagram
 # sent by that name answered by the sibling's own hostname. A bare segment
-# in the same file is left as it was: down, no address, no hosts.
+# in the same file is left as it was: down, no address, its own name alone.
 named="named-$$"
 printf '(machines (web %s) (db %s) (raw %s))\n' \
 	"(source \"dir:./rootfs\") (backend chroot) (mutable overlay) (network none) (segments ($named (subnet \"10.77.0.0/24\"))) (command \"/probe\" \"addr\" \"eth0\" \"hosts\" \"db\" \"hosts\" \"db.hull\" \"hosts\" \"web\" \"ask\" \"db\" \"7000\" \"read\" \"/etc/resolv.conf\" \"line\" \"/etc/resolv.conf\" \"options edns0\" \"dns\" \"db\" \"dns\" \"db.hull\" \"dns\" \"nobody\")" \
@@ -1844,7 +1844,8 @@ printf '%s\n' "$named_out" | grep -q '^web *| read=nameserver 10\.77\.0\.1$' &&
 	fail "hull at an addressed segment's .1 did not name the siblings" "$named_out"
 cases=$((cases + 1))
 printf '%s\n' "$named_out" | grep -q '^raw *| addr=eth0 none/0 down$' &&
-	[ "$(printf '%s\n' "$named_out" | grep -c '^raw *| read=No such file or directory$')" -eq 2 ] ||
+	[ "$(printf '%s\n' "$named_out" | grep -c '^raw *| read=No such file or directory$')" -eq 1 ] &&
+	printf '%s\n' "$named_out" | grep -q '^raw *| read=127.0.0.1.localhost$' ||
 	fail "a bare segment beside an addressed one was addressed" "$named_out"
 # The same file drawn again gives the same addresses: the draw is the
 # machine's id and the segment's name, not the run's.
@@ -3180,6 +3181,20 @@ cases=$((cases + 1))
 printf '%s\n' "$out" | grep -q '^g6-both *| dial 2001:db8:7::10:7777=out through ::1$' &&
 	printf '%s\n' "$out" | grep -q '^g6-both *| dial 192\.0\.2\.10:7778=out through \.1$' ||
 	fail "a machine on a segment of both families did not go out through ::1 and .1" "$out"
+# What a program finds, as in a container of docker's: HOME, its own
+# name's address, a file of the host's as a volume where the tree has none,
+# /sys, a low port for any user, and 022 whatever the caller's umask is.
+printf 'given\n' > "$root/one.txt"
+conf finds "(mutable overlay) (hostname \"finds\") (volumes (volume (host \"$root/one.txt\") (guest \"/opt/new/one.txt\") (mode ro)))" \
+	'(command "/probe" "env" "HOME" "hosts" "finds" "read" "/opt/new/one.txt" "read" "/proc/sys/net/ipv4/ip_unprivileged_port_start" "write" "/made" "owner" "/made" "kind" "/sys/class/net/lo")'
+mkdir "$root/rootfs/sys"
+finds=$(umask 077; cd / && timeout 60 "$whole_hull" run -f "$root/finds.conf" 2>&1)
+for line in '^HOME=/' '^hosts=finds 10\.0\.2\.15$' '^read=given$' '^read=0$' '^owner=0:0 0644$' '^kind=lnk'; do
+	cases=$((cases + 1))
+	printf '%s\n' "$finds" | grep -Eq "$line" || fail "a machine's program does not find $line" "$finds"
+done
+rm -f "$root/one.txt"
+rmdir "$root/rootfs/sys"
 cases=$((cases + 1))
 printf '%s\n' "$out" | grep -q '^g6-none *| dial 2001:db8:7::10:7777=Network is unreachable$' ||
 	fail "a machine on a segment of IPv6 that is no gateway reached beyond it" "$out"

@@ -14,6 +14,13 @@
 #include "stack.h"
 #include "hostdev.h"
 
+/* Whether `path` is `under` or in it, both a machine's. */
+int hull_access_within(const char *path, const char *under);
+
+/* The name a volume that is a file has in the directory a vm's engine
+ * shares it in, which the agent binds from. */
+#define HULL_FILE_VOLUME "file"
+
 #ifdef __cplusplus
 extern "C" {
 #endif
@@ -158,6 +165,11 @@ int hull_access_limit(const char *text, int *resource, unsigned long long *soft,
 
 /* "net.core.somaxconn=1024": 0, its /proc/sys path and its value; or -1. */
 int hull_access_sysctl(const char *text, char *path, size_t cap, const char **value);
+
+/* An /etc/hosts of `base` with localhost and the machine's own `name`, at
+ * `address`, in it, as docker writes one: a program asking its own name's
+ * address is answered. NULL where `base` has both, or memory ran out. */
+char *hull_access_own_hosts(const char *base, const char *name, const char *address);
 
 /* (hosts "NAME:ADDRESS" ...) as lines after `base`, or NULL where the machine
  * says none or one is not that form. `*wrong` tells the two apart. */

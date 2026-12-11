@@ -814,6 +814,58 @@ int hull_access_sysctl(const char *text, char *path, size_t cap, const char **va
 	return 0;
 }
 
+int hull_access_within(const char *path, const char *under)
+{
+	size_t length = strlen(under);
+
+	while (length > 1u && under[length - 1u] == '/')
+		length--;
+	return strncmp(path, under, length) == 0 &&
+	       (path[length] == '/' || path[length] == '\0' || length == 1u);
+}
+
+/* Whether an /etc/hosts gives `name` an address. */
+static int hosts_name(const char *hosts, const char *name)
+{
+	size_t length = strlen(name);
+
+	while (*hosts != '\0') {
+		const char *end = hosts + strcspn(hosts, "\n");
+		const char *at = hosts + strspn(hosts, " \t");
+
+		at += strcspn(at, " \t\n#");   /* past the address */
+		while (at < end && *at != '#') {
+			size_t word;
+
+			at += strspn(at, " \t");
+			word = strcspn(at, " \t\n#");
+			if (word == length && memcmp(at, name, length) == 0)
+				return 1;
+			if (word == 0u)
+				break;
+			at += word;
+		}
+		hosts = *end == '\n' ? end + 1 : end;
+	}
+	return 0;
+}
+
+char *hull_access_own_hosts(const char *base, const char *name, const char *address)
+{
+	int    local = hosts_name(base, "localhost");
+	int    own = hosts_name(base, name);
+	size_t cap = strlen(base) + strlen(name) + strlen(address) + 32u;
+	char  *text;
+
+	if ((local && own) || (text = malloc(cap)) == NULL)
+		return NULL;
+	snprintf(text, cap, "%s%s%s", base, base[0] != '\0' && base[strlen(base) - 1u] != '\n' ? "\n" : "",
+	         local ? "" : "127.0.0.1\tlocalhost\n");
+	if (!own)
+		snprintf(text + strlen(text), cap - strlen(text), "%s\t%s\n", address, name);
+	return text;
+}
+
 char *hull_access_extra_hosts(const hull_sexpr_doc *doc, const hull_sexpr_form *machine,
                               const char *base, int *wrong)
 {

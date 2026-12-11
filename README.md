@@ -376,7 +376,8 @@ for testing network software against real layer 2.
   in the guest does not hold, and an apt install with it; use
   `(mutable overlay)`, or
   put packages in the image.
-- A volume is a directory: naming a file is refused by qemu.
+- A volume may be one file, as docker's may; an editor that saves by
+  renaming over it is refused, the file being a mount.
 - With `(init …)`, the workload starts at once, not when the init says
   it is up; one that needs the init's services waits for them itself,
   `systemctl is-system-running --wait` say.

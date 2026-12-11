@@ -208,7 +208,8 @@ struct hull_machine {
 	int              volume_readonly[MAX_VOLUMES];
 	hull_stack       volume_stack[MAX_VOLUMES];  /* a volume of (layers ...), or count 0 */
 	const char      *volume_block[MAX_VOLUMES];  /* (block ...): its filesystem's module, else NULL */
-	int              staged;     /* a volume is a stack: mounted host-side, as the root's */
+	int              volume_file[MAX_VOLUMES];   /* a file, shared in a directory of its own */
+	int              staged;     /* a volume is a stack or a file: mounted host-side, as the root's */
 	unsigned         volume_count;
 	struct in_addr   address;                /* section 8.1's, the core's */
 	char             address_text[16];
@@ -1338,6 +1339,17 @@ static const char *read_plan(hull_machine *m, const hull_sexpr_doc *doc)
 				return "a volume's block is not an image of a filesystem the guest mounts: "
 				       "ext2, 3 or 4, xfs, btrfs, vfat, iso9660, squashfs or erofs, the "
 				       "filesystem at its first byte and not a disk of partitions";
+			/* A file, a configuration's mostly: a share is a directory,
+			 * so it is given one, staged as a stack is, and the agent
+			 * told to mount what is in it. */
+			if (block == NULL) {
+				struct stat st;
+
+				if (stat(m->volume_host[i], &st) == 0 && S_ISREG(st.st_mode)) {
+					m->volume_file[i] = 1;
+					m->staged = 1;
+				}
+			}
 		}
 	}
 
@@ -2772,7 +2784,8 @@ static int virtiofs_daemons(const hull_machine *m)
 			continue;
 		snprintf(tag, sizeof tag, "v%u", i);
 		snprintf(at, sizeof at, "%s/v%u/merged", m->dir, i);
-		if (!virtiofs_daemon(m, tag, m->volume_stack[i].count > 0u ? at : m->volume_host[i],
+		if (!virtiofs_daemon(m, tag, m->volume_stack[i].count > 0u || m->volume_file[i] ? at :
+		                     m->volume_host[i],
 		                     m->volume_readonly[i]))
 			return 0;
 	}
@@ -2841,6 +2854,26 @@ static const char *stage_overlay(const hull_machine *m)
 	         upper_dir, work_dir);
 	if (mount("overlay", "merged", "overlay", 0u, options) != 0)
 		return "mounting it";
+	return NULL;
+}
+
+/* A volume that is a file: bound at merged/file in `at`, on a tmpfs, so
+ * that nothing of it is left on the host but the directory a stack's
+ * staging leaves. What failed, or NULL. */
+static const char *stage_file(const char *host_path, const char *at)
+{
+	char merged[4400];
+	char named[4500];
+	int  fd;
+
+	snprintf(merged, sizeof merged, "%s/merged", at);
+	snprintf(named, sizeof named, "%s/" HULL_FILE_VOLUME, merged);
+	if (mkdir(merged, 0700) != 0 || mount("tmpfs", merged, "tmpfs", 0u, "mode=0755,size=64k") != 0 ||
+	    (fd = open(named, O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0644)) < 0)
+		return "a directory to share the file in";
+	close(fd);
+	if (mount(host_path, named, NULL, MS_BIND, NULL) != 0)
+		return "the file, bound where it is shared";
 	return NULL;
 }
 
@@ -3099,6 +3132,11 @@ static pid_t spawn(hull_machine *m, const char *kernel, const char *modules_dir,
 
 		snprintf(m->append + at, sizeof m->append - at, " hull.share=virtiofs");
 	}
+	/* Which volumes are a file, by their places: "hull.files=0,2". */
+	for (unsigned i = 0u, any = 0u; i < m->volume_count; i++)
+		if (m->volume_file[i])
+			snprintf(m->append + strlen(m->append), sizeof m->append - strlen(m->append), "%s%u",
+			         any++ != 0u ? "," : " hull.files=", i);
 	/* (transport uart): the agent told its port, a UART having no name;
 	 * the first ISA serial port, the console being hvc0. A virtio-serial
 	 * port it finds by name, told only that one is coming. */
@@ -3283,7 +3321,8 @@ static pid_t spawn(hull_machine *m, const char *kernel, const char *modules_dir,
 			continue;
 		}
 		snprintf(staged, sizeof staged, "%s/v%u/merged", m->dir, i);
-		escaped(path, sizeof path, m->volume_stack[i].count > 0u ? staged : m->volume_host[i]);
+		escaped(path, sizeof path, m->volume_stack[i].count > 0u || m->volume_file[i] ? staged :
+		                           m->volume_host[i]);
 		snprintf(fsdev[i], sizeof fsdev[i], "local,id=v%u,path=%s,security_model=none%s", i,
 		         path, m->volume_readonly[i] ? ",readonly=on" : "");
 		snprintf(device[i], sizeof device[i], "virtio-9p-pci,fsdev=v%u,mount_tag=v%u", i, i);
@@ -3471,9 +3510,9 @@ static pid_t spawn(hull_machine *m, const char *kernel, const char *modules_dir,
 		 * tree's owners are to be given back, the parent maps the user's
 		 * subordinate range beside root from outside, by newuidmap, so a
 		 * file given to another id is that id in the guest and not
-		 * nobody; `M` then, the range already mapped, drops only the
-		 * user's own groups, unmapped here; `S`, no owners, map the one
-		 * uid here, as a process may itself. */
+		 * nobody; `M` then, the range already mapped, its groups kept,
+		 * since /dev/kvm is the group kvm's on many a host; `S`, no
+		 * range, map the one uid here, as a process may itself. */
 		if (unshare(CLONE_NEWUSER | (m->host_overlay || m->staged ? CLONE_NEWNS : 0)) != 0) {
 			fprintf(stderr, "qemu-system-x86_64: a user namespace: %s\n", strerror(errno));
 			_exit(126);
@@ -3489,14 +3528,10 @@ static pid_t spawn(hull_machine *m, const char *kernel, const char *modules_dir,
 			}
 			close(ready[1]);
 			close(decide[0]);
-			if (said == 'M') {
-				if (setgroups(0u, NULL) != 0) {
-					fprintf(stderr, "qemu-system-x86_64: setgroups: %s\n", strerror(errno));
-					_exit(126);
-				}
-			} else if (!write_map("/proc/self/setgroups", "deny", 0u) ||
-			           !write_map("/proc/self/uid_map", "0 %u 1", (unsigned)uid) ||
-			           !write_map("/proc/self/gid_map", "0 %u 1", (unsigned)gid)) {
+			if (said != 'M' &&
+			    (!write_map("/proc/self/setgroups", "deny", 0u) ||
+			     !write_map("/proc/self/uid_map", "0 %u 1", (unsigned)uid) ||
+			     !write_map("/proc/self/gid_map", "0 %u 1", (unsigned)gid))) {
 				fprintf(stderr, "qemu-system-x86_64: a user namespace: %s\n", strerror(errno));
 				_exit(126);
 			}
@@ -3572,12 +3607,14 @@ static pid_t spawn(hull_machine *m, const char *kernel, const char *modules_dir,
 			char        at[4300];
 			const char *failed = NULL;
 
-			if (m->volume_stack[i].count == 0u)
+			if (m->volume_stack[i].count == 0u && !m->volume_file[i])
 				continue;
 			snprintf(at, sizeof at, "%s/v%u", m->dir, i);
 			if (mkdir(at, 0700) != 0)
 				failed = "its staging";
-			if (failed == NULL)
+			if (failed == NULL && m->volume_file[i])
+				failed = stage_file(m->volume_host[i], at);
+			else if (failed == NULL)
 				failed = hull_stack_stage(&m->volume_stack[i], at);
 			if (failed != NULL) {
 				fprintf(stderr, "qemu-system-x86_64: volume %u: %s: %s\n", i, failed,
@@ -3600,9 +3637,10 @@ static pid_t spawn(hull_machine *m, const char *kernel, const char *modules_dir,
 		_exit(127);
 	}
 	/* The child unshared its user namespace and waits: map the user's
-	 * subordinate range into it from outside, where a stored tree's owners
-	 * are to be given back or an export is to keep what the guest gives,
-	 * and the host grants the user a range, so a chown
+	 * subordinate range into it from outside, under an overlay, as chroot
+	 * does: a stored tree's owners are to be given back, an export is to
+	 * keep what the guest gives, and a database gives its data's volume to
+	 * its own user. Where the host grants the user a range, so a chown
 	 * inside to one of those ids works; else let the child map its one uid.
 	 * A fork that failed, or a child gone before it said anything, leaves
 	 * nothing to map and the launch fails below. */
@@ -3612,7 +3650,7 @@ static pid_t spawn(hull_machine *m, const char *kernel, const char *modules_dir,
 		char hello = 0;
 
 		if (read(ready[0], &hello, 1u) == 1) {
-			char said = (m->owners != NULL || m->export != NULL) &&
+			char said = (m->overlay || m->owners != NULL || m->export != NULL) &&
 			            hull_map_many(pid, uid, gid) ? 'M' : 'S';
 
 			m->many = said == 'M';
@@ -5057,6 +5095,10 @@ static hull_status hosted_start(hull_core *core, hull_machine *m, hull_error *er
 			return fail(error, HULL_ERR_RUNTIME, "no VirtualBox has been fetched: `hull "
 			            "virtualbox fetch` downloads it, once");
 	}
+	for (unsigned i = 0u; i < m->volume_count; i++)
+		if (m->volume_file[i])
+			return fail(error, HULL_ERR_RUNTIME, "a volume that is a file is not one VirtualBox "
+			            "shares: give the directory it is in");
 	if ((reason = make_dir(m)) != NULL || (reason = open_listeners(m)) != NULL ||
 	    (reason = open_segments(m)) != NULL) {
 		if (reason != m->detail)
@@ -5075,7 +5117,8 @@ static hull_status hosted_start(hull_core *core, hull_machine *m, hull_error *er
 	snprintf(cpus, sizeof cpus, "%u", m->cpus);
 	if (m->port_count > 0u)
 		m->wake = eventfd(0u, EFD_CLOEXEC);
-	/* What it is told, each volume a path and its mode after the rest. */
+	/* What it is told, each volume a path and its mode after the rest: a
+	 * shared folder of VirtualBox's each, which is a directory. */
 	argv[argc++] = "hull";
 	argv[argc++] = "virtualbox";
 	argv[argc++] = "host";
