@@ -43,6 +43,10 @@ int hull_hostnet_address(const char *address, char out[16]);
  * out. */
 char *hull_hostnet_resolvers(void);
 
+/* The host's resolv.conf as it stands, for a machine on the host's own
+ * network; NULL where there is none. */
+char *hull_hostnet_resolv_conf(void);
+
 /* A DNS relay on hull0's gateway, BRIDGE_GATEWAY port 53, for machines on
  * hull0 where the host's resolvers are all its loopback, which a bridge
  * cannot reach: each UDP question passed to the first of the host's

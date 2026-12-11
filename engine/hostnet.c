@@ -200,6 +200,24 @@ char *hull_hostnet_resolvers(void)
 	return text;
 }
 
+char *hull_hostnet_resolv_conf(void)
+{
+	FILE  *conf = fopen("/etc/resolv.conf", "re");
+	char  *text = conf != NULL ? malloc(16384u) : NULL;
+	size_t n = 0u;
+
+	if (text != NULL)
+		n = fread(text, 1u, 16383u, conf);
+	if (conf != NULL)
+		fclose(conf);
+	if (n == 0u) {
+		free(text);
+		return NULL;
+	}
+	text[n] = '\0';
+	return text;
+}
+
 /* --- the relay ------------------------------------------------------------ */
 
 #define RELAY_PENDING 64u    /* questions in flight at once */

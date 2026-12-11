@@ -1102,7 +1102,8 @@ cp "$probe" "$root/vbase/bin/sh"
 cat > "$root/vbuilt.conf" <<BUILD
 (build (base "dir:./vbase")
   (steps (step (name "give-$$") (backend vm) (run "probe write /given chown /given 101"))
-         (step (name "look-$$") (backend vm) (run "probe owner /given"))))
+         (step (name "look-$$") (backend vm) (run "probe owner /given"))
+         (step (name "ask-$$") (backend vm) (network true) (run "probe read /etc/resolv.conf"))))
 BUILD
 if [ "$vowned_owner" = '^owner=101:102 0[0-7]{3}$' ]; then
 	cases=$((cases + 1))
@@ -1111,9 +1112,16 @@ if [ "$vowned_owner" = '^owner=101:102 0[0-7]{3}$' ]; then
 	[ "$got" = 0 ] && printf '%s\n' "$out" | grep -q '^owner=101:101 ' ||
 		fail "a vm step's owner was not kept for the next" "$out"
 	cases=$((cases + 1))
+	printf '%s\n' "$out" | grep -q '^read=nameserver 10\.0\.2\.3$' ||
+		fail "a networked vm step on a tree with no resolv.conf has none to ask" "$out"
+	cases=$((cases + 1))
 	out=$(timeout 30 "$hull" manifest show app/vbuilt 2>&1)
 	printf '%s\n' "$out" | grep -q '(owner (gid 101) (uid 101)) (path "given")' ||
 		fail "a vm step's owner is not in the manifest" "$out"
+	# And the resolver made for the networked step is not in the image.
+	cases=$((cases + 1))
+	printf '%s\n' "$out" | grep -q '(path "etc' &&
+		fail "the resolv.conf made for a vm step is in its image" "$out"
 else
 	printf 'qemu: this user has no subordinate range, so the vm export case is skipped\n'
 fi
@@ -1409,6 +1417,23 @@ conf net '(backend vm) (command "/probe" "read" "/etc/resolv.conf" "dial" "127.0
 name=net
 boot net
 has 0 '^read=nameserver 10\.0\.2\.3$'
+# A tree with none, as most container images are, and one where it is a
+# link that leads nowhere here, as systemd-resolved's host has it.
+rm -rf "${root:?}/noresolv"
+mkdir -p "$root/noresolv/proc" "$root/noresolv/dev" "$root/noresolv/sys" "$root/noresolv/tmp"
+cp "$probe" "$root/noresolv/probe"
+for resolver in none link; do
+	[ "$resolver" = none ] || { mkdir "$root/noresolv/etc" &&
+		ln -s ../run/systemd/resolve/stub-resolv.conf "$root/noresolv/etc/resolv.conf"; }
+	printf '(machine (source "dir:./noresolv") (backend vm) (mutable overlay) (command "/probe" "read" "/etc/resolv.conf"))\n' \
+		> "$root/noresolv.conf"
+	name="noresolv, $resolver"
+	boot noresolv
+	has 0 '^read=nameserver 10\.0\.2\.3$'
+done
+rm -rf "${root:?}/noresolv"
+name=net
+boot net
 # lo is up: nothing listens, where with lo down the dial times out.
 has 0 '^dial 127\.0\.0\.1:9=Connection refused$'
 # Any answer: the host's resolver need not reach anything further.

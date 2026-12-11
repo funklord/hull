@@ -3067,6 +3067,9 @@ done
 listen_port=$(head -1 "$root/listen.out")
 conf nethost "(command \"/probe\" \"dial\" \"127.0.0.1\" \"$listen_port\") (network host)"
 from_root 0 "^dial 127\\.0\\.0\\.1:$listen_port=the host loopback\$" -f "$root/nethost.conf"
+# And it asks whom the host asks, its tree having no resolv.conf.
+conf hostresolv '(mutable overlay) (network host) (command "/probe" "read" "/etc/resolv.conf")'
+from_root 0 "^read=$(grep -m1 . /etc/resolv.conf)" -f "$root/hostresolv.conf"
 conf netnone "(command \"/probe\" \"dial\" \"127.0.0.1\" \"$listen_port\") (network none)"
 from_root 0 "^dial 127\\.0\\.0\\.1:$listen_port=Connection refused\$" -f "$root/netnone.conf"
 # No (network ...) is a network of the machine's own, pasta's NAT out, as a
@@ -4560,9 +4563,6 @@ expect 1 'android-sdk is there and was not fetched from these sha256s' env XDG_C
 printf '(sources (elsewhere (directory "x")))\n' > "$root/srcconf/hull/sources.conf"
 expect 1 'android-sdk is there and was not fetched from these sha256s' env XDG_CONFIG_HOME="$root/srcconf" \
 	XDG_CACHE_HOME="$root/srccache" "$hull" android fetch
-rm -rf "$root/srcconf" "$root/srccache"
-
-# (ssh true) on chroot where the image has no sshd: the dropbear `hull sshd
 # A set within another's directory wants that one first: one nobody names,
 # one that is itself within another, and the android one, there already and
 # not of these sha256s.
@@ -4581,6 +4581,9 @@ within android
 expect 1 'android-sdk is there and was not fetched from these sha256s' env XDG_CONFIG_HOME="$root/srcconf" \
 	XDG_CACHE_HOME="$root/srccache" "$hull" android fetch 35
 expect 2 '^usage: ' env XDG_CACHE_HOME="$root/srccache" "$hull" android fetch ../x
+rm -rf "$root/srcconf" "$root/srccache"
+
+# (ssh true) on chroot where the image has no sshd: the dropbear `hull sshd
 # fetch` puts in the cache (section 8.1 item 3), on the machine's address
 # at the high port as an image's sshd is. Its root is busybox and the C
 # library it links, copied from the host, with a passwd naming root. Real

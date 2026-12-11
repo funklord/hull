@@ -1630,10 +1630,23 @@ static const char *apply(const hull_sexpr_doc *doc, const hull_sexpr_form *machi
 	}
 	/* The machine's resolv.conf names passt's DNS, as docker writes
 	 * its own; only over a file, since a link would be followed here,
-	 * outside the machine, and only where passt is, which wrote it. */
+	 * outside the machine, and only where passt is, which wrote it. One
+	 * is made where the tree has none, as most container images have not,
+	 * or a link, as chroot makes it: wherever the root's writes are not
+	 * the user's own directory's. */
 	{
 		struct stat file;
 
+		if (access("/hull/resolv.conf", F_OK) == 0 && !direct && !readonly_root &&
+		    (lstat("/machine/etc/resolv.conf", &file) != 0 || S_ISLNK(file.st_mode))) {
+			int fd;
+
+			mkdir("/machine/etc", 0755);
+			unlink("/machine/etc/resolv.conf");
+			if ((fd = open("/machine/etc/resolv.conf", O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC,
+			               0644)) >= 0)
+				close(fd);
+		}
 		if (access("/hull/resolv.conf", F_OK) == 0 &&
 		    lstat("/machine/etc/resolv.conf", &file) == 0 && S_ISREG(file.st_mode) &&
 		    (mount("/hull/resolv.conf", "/machine/etc/resolv.conf", NULL, MS_BIND, NULL) != 0 ||

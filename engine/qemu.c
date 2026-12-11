@@ -4196,6 +4196,28 @@ static void export_tree(hull_machine *m)
 		mount_ns = open(path, O_RDONLY | O_CLOEXEC);
 		ok = user >= 0 && mount_ns >= 0 && setns(user, CLONE_NEWUSER) == 0 &&
 		     setns(mount_ns, CLONE_NEWNS) == 0;
+		/* The empty resolv.conf the agent made to bind its own over, and
+		 * an /etc for it, are no part of what the workload made. */
+		for (unsigned k = 0u; ok && k < 2u; k++) {
+			static const char *const made[] = { "etc/resolv.conf", "etc" };
+			char        named[4300];
+			struct stat file;
+			int         held;
+
+			snprintf(named, sizeof named, "%s/%s", m->root, made[k]);
+			held = lstat(named, &file) == 0;
+			for (unsigned i = 0u; i < m->layer_count && !held; i++) {
+				snprintf(named, sizeof named, "%s/%s", m->layer_path[i], made[k]);
+				held = lstat(named, &file) == 0;
+			}
+			snprintf(named, sizeof named, "%s/%s", merged, made[k]);
+			if (held || lstat(named, &file) != 0)
+				continue;
+			if (S_ISDIR(file.st_mode))
+				rmdir(named);
+			else if (S_ISREG(file.st_mode) && file.st_size == 0)
+				unlink(named);
+		}
 		if (!ok)
 			snprintf(detail, sizeof detail, "qemu's namespaces: %s", strerror(errno));
 		else if (hull_tree_tar_fs(merged, 1, export_sink, &fd, detail, sizeof detail) != 0 ||

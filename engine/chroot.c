@@ -937,6 +937,11 @@ static const char *read_plan(hull_machine *m, const hull_sexpr_doc *doc)
 	 * its /etc/resolv.conf, as the agent has a vm ask passt's. */
 	if (m->nat && (m->resolver = strdup("nameserver " DNS_ADDRESS "\n")) == NULL)
 		return "out of memory";
+	/* On the host's network it asks whom the host does, as docker has it:
+	 * most images have no resolv.conf, and one that came with an image
+	 * names another network's. A tree used in place keeps its own. */
+	if (!m->no_network && !m->nat && !m->bridge && m->overlay)
+		m->resolver = hull_hostnet_resolv_conf();
 	/* On hull's bridge, the host's own resolvers that are not its loopback,
 	 * which the machine could not reach; a machine on a bridge of its
 	 * owner's naming keeps its tree's, its addressing being its own. */
@@ -2722,7 +2727,7 @@ static void run_init(const hull_machine *m, uid_t uid, gid_t gid, int conn, int 
 	 * docker's run does not write one into a bind: the machine has its
 	 * network, and only its names are the host's resolver's to give. */
 	if (resolver_tree >= 0)
-		place_named(resolver_tree, "/etc/resolv.conf", m->overlay, !m->nat && !m->bridge, report);
+		place_named(resolver_tree, "/etc/resolv.conf", m->overlay, m->no_network, report);
 	/* The secrets at /run/hull/secrets, J.3's place, on a tmpfs at /run:
 	 * the dir's /run, which FHS has emptied at every boot, is hidden, and
 	 * nothing is created in the user's dir. A dir with no /run cannot
@@ -3111,11 +3116,6 @@ static const char *start_bridge(const hull_machine *m, char *why, size_t cap)
 	return NULL;
 }
 
-/*
- * cpus and memory, section 6's ceiling for ns, as a systemd scope the init
- * is moved into before its workload starts: CPUQuota of N CPUs' time and
- * MemoryMax. A cgroup the user may write is one systemd delegates, so its
- * manager is the rootless way there -- the user's for a core run as the
 /* hull-PID below `base`, the machine's init in it: 0, with its path the
  * machine's to remove, or -1. */
 static int make_cgroup(hull_machine *m, const char *base)
@@ -3185,6 +3185,11 @@ static const char *own_limits(hull_machine *m)
 	return why;
 }
 
+/*
+ * cpus and memory, section 6's ceiling for ns, as a systemd scope the init
+ * is moved into before its workload starts: CPUQuota of N CPUs' time and
+ * MemoryMax. A cgroup the user may write is one systemd delegates, so its
+ * manager is the rootless way there -- the user's for a core run as the
  * user, the system's for one run as root -- and where none is on the bus
  * and own_limits() cannot either, refused rather than run unlimited. The scope is the init's and
  * what it forks, and ends with the last of them. It is asked for by
