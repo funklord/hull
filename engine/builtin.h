@@ -46,6 +46,10 @@ char *hull_qemu_virtiofsd(void);
  * auto) is 9p where it does not. */
 int hull_qemu_virtiofs_room(void);
 
+/* Why the kernel of `modules`, a /lib/modules/RELEASE, boots no vm of
+ * hull's, or NULL. */
+const char *hull_qemu_kernel_lacks(const char *modules);
+
 const char *hull_qemu_boot_files(const char *dir, const char *boot, char *kernel, size_t cap,
                                  char *detail, size_t detail_cap);
 

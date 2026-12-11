@@ -79,14 +79,21 @@ static int user_namespaces(void)
 	pid_t child = fork();
 	int   status = 0;
 
+	/* A mount namespace inside it as well: Ubuntu's AppArmor lets an
+	 * unconfined process make the user namespace and then takes every
+	 * capability in it, so the first step passes and a machine fails at
+	 * setgroups. */
 	if (child == 0)
-		_exit(unshare(CLONE_NEWUSER) == 0 ? 0 : 1);
+		_exit(unshare(CLONE_NEWUSER) == 0 && unshare(CLONE_NEWNS) == 0 ? 0 : 1);
 	if (child < 0 || waitpid(child, &status, 0) != child || !WIFEXITED(status) ||
 	    WEXITSTATUS(status) != 0) {
 		line("missing", "user namespaces", "this user cannot make one, and no rootless engine runs");
 		if (read_line("/proc/sys/kernel/apparmor_restrict_unprivileged_userns", value, sizeof value) &&
 		    strcmp(value, "1") == 0)
-			fix("make install-apparmor (a profile that lets hull make user "
+			fix(access("/etc/apparmor.d/hull", R_OK) == 0 ?
+			    "apparmor_parser -r /etc/apparmor.d/hull (the profile that lets hull make "
+			    "user namespaces, there and not loaded, or for another hull binary than this)" :
+			    "make install-apparmor (a profile that lets hull make user "
 			    "namespaces), or sysctl kernel.apparmor_restrict_unprivileged_userns=0");
 		if (read_line("/proc/sys/user/max_user_namespaces", value, sizeof value) &&
 		    strcmp(value, "0") == 0)
@@ -171,6 +178,25 @@ static void overlay(void)
 		     "a kernel before 5.11, so (mutable overlay) is refused on chroot");
 }
 
+static int find_program(const char *name, char *out, size_t cap);
+
+/* Whether the user's systemd answers on the user's bus, as the chroot
+ * engine asks it for a machine's scope. */
+static int user_manager(void)
+{
+	const char *runtime = getenv("XDG_RUNTIME_DIR");
+	const char *bus = getenv("DBUS_SESSION_BUS_ADDRESS");
+	char        path[4400];
+
+	if (runtime == NULL || runtime[0] != '/' || !find_program("busctl", path, sizeof path))
+		return 0;
+	snprintf(path, sizeof path, "%s/systemd/private", runtime);
+	if (access(path, R_OK | W_OK) != 0)
+		return 0;
+	snprintf(path, sizeof path, "%s/bus", runtime);
+	return (bus != NULL && bus[0] != '\0') || access(path, R_OK | W_OK) == 0;
+}
+
 static void cgroups(void)
 {
 	char own[4096];
@@ -195,6 +221,10 @@ static void cgroups(void)
 			line("ok", "cpu and memory limits", "cgroup v2, delegated to this user");
 			return;
 		}
+	}
+	if (user_manager()) {
+		line("ok", "cpu and memory limits", "cgroup v2, by a scope of the user's systemd");
+		return;
 	}
 	/* A cgroup the user owns is not enough: a process moves only by one
 	 * who may write the cgroup.procs of the lowest cgroup holding both
@@ -264,7 +294,8 @@ static void device(const char *path, const char *what, const char *name, const c
 	else
 		line("missing", what, "the device is not this user's to open");
 	owner = getgrgid(st.st_gid);
-	snprintf(text, sizeof text, "usermod -aG %s %s", owner != NULL ? owner->gr_name : "GROUP", name);
+	snprintf(text, sizeof text, "usermod -aG %s %s (then log in again)",
+	         owner != NULL ? owner->gr_name : "GROUP", name);
 	fix(text);
 }
 
@@ -278,6 +309,8 @@ static void vm_kernel(void)
 	const hull_kernel_pin *pin;
 	char                   path[4400];
 	char                   fetched[4096];
+	char                   modules[200];
+	const char            *lacks;
 
 	if (uname(&host) != 0)
 		return;
@@ -289,7 +322,9 @@ static void vm_kernel(void)
 	/* HULL_BOOT_DIR names another /boot, as the engine reads it. */
 	snprintf(path, sizeof path, "%s/%s-%s", boot != NULL && boot[0] == '/' ? boot : "/boot",
 	         pin != NULL ? pin->image : "vmlinuz", host.release);
-	if (access(path, R_OK) == 0) {
+	snprintf(modules, sizeof modules, "/lib/modules/%s", host.release);
+	lacks = access(path, R_OK) == 0 ? hull_qemu_kernel_lacks(modules) : NULL;
+	if (access(path, R_OK) == 0 && lacks == NULL) {
 		line("ok", "a vm's kernel, the host's", path);
 		return;
 	}
@@ -300,7 +335,9 @@ static void vm_kernel(void)
 			return;
 		}
 	}
-	line("missing", "a vm's kernel", "the host's cannot be read by this user, and none is fetched");
+	line("missing", "a vm's kernel", lacks != NULL ?
+	     "the host's was built without a module every vm needs, as a cloud kernel is, and none is fetched" :
+	     "the host's cannot be read by this user, and none is fetched");
 	printf("  fix (as the user): hull kernel fetch\n");
 }
 

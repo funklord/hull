@@ -59,6 +59,7 @@
 #include "builtin.h"
 #include "core.h"
 #include "doctor.h"
+#include "groups.h"
 #include "disk.h"
 #include "export.h"
 #include "hostnet.h"
@@ -2101,6 +2102,20 @@ again:
 					nanosleep(&pause, NULL);
 				}
 				goto again;
+			}
+			{
+				struct ucred core = { 0 };
+				socklen_t    length = sizeof core;
+				char         group[64];
+
+				if (!remote_given &&
+				    getsockopt(fd, SOL_SOCKET, SO_PEERCRED, &core, &length) == 0 &&
+				    hull_group_lacking(core.pid, group, sizeof group))
+					fprintf(stderr,
+					        "hull: warning: the running core began before this user was in group "
+					        "%s, and runs machines, so what the group opens is not open to it; once none "
+					        "runs the next command starts a core that has it\n",
+					        group);
 			}
 			if (!hull_wire_same_build(core_commit, core_exe != NULL ? core_exe : "", HULL_COMMIT,
 			                          exe))

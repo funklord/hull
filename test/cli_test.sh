@@ -2679,7 +2679,7 @@ from_root 125 'a chroot machine on a segment needs a network namespace of its ow
 mkdir -p "$root/onerun"
 chmod 700 "$root/onerun"
 conf onemap '(mutable overlay) (command "/probe" "say" "ran")'
-expect 0 '^hull: one uid is mapped, .* hull doctor gives the line that adds a range$' \
+expect 0 '^hull: one uid is mapped, .* hull doctor gives the line that mends it$' \
 	unshare -r env XDG_RUNTIME_DIR="$root/onerun" sh -c 'cd / && exec "$0" run -f "$1"' \
 	"$(cd "$(dirname "$hull")" && pwd)/$(basename "$hull")" "$root/onemap.conf"
 from_root 0 '^ran$' -f "$root/onemap.conf"

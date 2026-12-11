@@ -1,0 +1,17 @@
+#!/bin/sh
+# The AppArmor profile that lets hull make user namespaces where the host
+# restricts them (Ubuntu 24.04), loaded as dh_apparmor's snippet would:
+# where AppArmor runs and its parser is installed. A profile that will not
+# load, on a parser too old for its abi, is said and does not stop the
+# install: hull doctor says what is missing.
+set -e
+
+if [ "$1" = configure ] && command -v apparmor_parser > /dev/null 2>&1 &&
+   [ -d /sys/kernel/security/apparmor ]; then
+	apparmor_parser -r -T -W /etc/apparmor.d/hull ||
+		echo "hull: /etc/apparmor.d/hull could not be loaded; hull doctor says what that costs" >&2
+fi
+
+#DEBHELPER#
+
+exit 0

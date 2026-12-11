@@ -33,6 +33,8 @@ override_dh_auto_install:
 	$(MAKE) install DESTDIR=$(CURDIR)/debian/tmp PREFIX=/usr $(HULL_TREE)
 	$(MAKE) install-nss DESTDIR=$(CURDIR)/debian/tmp NSS_LIBDIR=/usr/lib/$(DEB_HOST_MULTIARCH) \
 	    $(HULL_TREE)
+	$(MAKE) install-apparmor DESTDIR=$(CURDIR)/debian/tmp HULL_BIN=/usr/libexec/hull/hull \
+	    $(HULL_TREE)
 
 # dh_auto_clean would run the Makefile's clean, the plain build's objects
 # with it; the package's own tree alone. `make deb` passes -nc and runs

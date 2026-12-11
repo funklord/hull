@@ -55,7 +55,7 @@ mkdir -p "$root/home/.ssh"
 chmod 700 "$root/home/.ssh"
 printf 'ssh-ed25519 AAAAC3NzaC1lZDI1NTE5hulltestkey hull-test\n' > "$root/home/.ssh/id_ed25519.pub"
 # The engine's passt, by the arguments only it gives.
-passt='^passt --quiet --fd 3 --one-off --ipv4-only --address 10\.0\.2\.15 '
+passt='^passt --quiet --fd 3 --ipv4-only --address 10\.0\.2\.15 '
 # passts_new OTHERS: the engine's passts now, less those in OTHERS, as
 # `others=$(passts_now)` took them before the machine a check is about.
 # Those arguments are every hull vm's, and passt runs non-dumpable, so
@@ -2956,6 +2956,7 @@ rm -rf "${shm:?}"
 # offline, the case says so.
 nokernel=$(mktemp -d "$root/run-nokernel.XXXXXX")
 fetchedrun=$(mktemp -d "$root/run-fetched.XXXXXX")
+cloudfetched=$(mktemp -d "$root/run-cloudf.XXXXXX")
 chosenrun=$(mktemp -d "$root/run-chosen.XXXXXX")
 mkdir -p "$root/cache-empty"
 krelease=$(sed -n 's/^#define HULL_KERNEL_RELEASE "\(.*\)"$/\1/p' engine/kernel.h)
@@ -2968,6 +2969,18 @@ out=$(cd / && XDG_RUNTIME_DIR=$nokernel XDG_CACHE_HOME="$root/cache-empty" \
 	HULL_BOOT_DIR=/nonexistent timeout 60 "$hull" run -f "$root/vfetched.conf" 2>&1)
 got=$?
 has 125 'no kernel has been fetched: `hull kernel fetch`'
+# A host kernel built without a module every vm needs, as Debian's cloud
+# kernel has no 9p: HULL_MODULES_DIR stands for its /lib/modules, empty.
+# With nothing fetched, the refusal names the module and the fetch.
+cloudmods=$(mktemp -d "$root/cloudmods.XXXXXX")
+: > "$cloudmods/modules.dep"
+: > "$cloudmods/modules.builtin"
+cloudrun=$(mktemp -d "$root/run-cloud.XXXXXX")
+name='a vm on a host kernel lacking a module, none fetched'
+out=$(cd / && XDG_RUNTIME_DIR=$cloudrun XDG_CACHE_HOME="$root/cache-empty" \
+	HULL_MODULES_DIR=$cloudmods timeout 60 "$hull" run -f "$root/vfetched.conf" 2>&1)
+got=$?
+has 125 "has no [a-z0-9_]* module, which every vm of hull's needs, .*\`hull kernel fetch\`"
 name='kernel fetch'
 out=$(XDG_CACHE_HOME="$root/cache" timeout 300 "$hull" kernel fetch 2>&1)
 got=$?
@@ -2984,6 +2997,14 @@ else
 	has 0 '^fetched$'
 	has 0 '^list= kernel modules\.alias '
 	refute_out '^list=.* (build|source)( |$)'
+	# The host's kernel readable but lacking a module: the fetched one
+	# boots in its place, unasked.
+	name='a vm on a host kernel lacking a module, one fetched'
+	out=$(cd / && XDG_RUNTIME_DIR=$cloudfetched XDG_CACHE_HOME="$root/cache" \
+		HULL_MODULES_DIR=$cloudmods timeout 60 "$hull" run -f "$root/vfetched.conf" 2>&1)
+	got=$?
+	has 0 '^fetched$'
+	has 0 '^list= kernel modules\.alias '
 	# (kernel fetched): that kernel by choice, where the host's can be
 	# read, on a core of its own started with the host's /boot; native,
 	# so no emulated line.
@@ -3005,14 +3026,14 @@ else
 	has 0 "^$root/cache/hull/kernel-[0-9]"
 	refute_out 'fetching'
 fi
-for run in "$nokernel" "$fetchedrun" "$chosenrun"; do
+for run in "$nokernel" "$fetchedrun" "$chosenrun" "$cloudrun" "$cloudfetched"; do
 	tries=0
 	while [ -S "$run/hull/core.sock" ] && [ "$tries" -lt 40 ]; do
 		tries=$((tries + 1))
 		sleep 0.25
 	done
 done
-rm -rf "${nokernel:?}" "${fetchedrun:?}" "${chosenrun:?}"
+rm -rf "${nokernel:?}" "${fetchedrun:?}" "${chosenrun:?}" "${cloudrun:?}" "${cloudfetched:?}" "${cloudmods:?}"
 
 # hull's own kernel (Appendix F): `make kernel` builds vmlinuz-hull beside
 # hull, Linux with every driver a hull vm uses built in, and (kernel hull)

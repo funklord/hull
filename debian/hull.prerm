@@ -1,0 +1,12 @@
+#!/bin/sh
+# The profile unloaded as the package goes; dpkg removes the file itself.
+set -e
+
+if [ "$1" = remove ] && command -v apparmor_parser > /dev/null 2>&1 &&
+   [ -d /sys/kernel/security/apparmor ] && [ -f /etc/apparmor.d/hull ]; then
+	apparmor_parser -R /etc/apparmor.d/hull || true
+fi
+
+#DEBHELPER#
+
+exit 0

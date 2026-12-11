@@ -1649,6 +1649,27 @@ static int same_module(const char *a, size_t length, const char *b)
  * found through modules.softdep and an alias, and the guest has no
  * modprobe: taken where the host has it as a module, and passed over
  * where it does not, built in or not there at all. */
+/* Whether `modules` has `wanted` built into the kernel, by modules.builtin. */
+static int built_in(const char *modules, const char *wanted)
+{
+	char  path[4400];
+	char  text[1024];
+	int   found = 0;
+	FILE *file;
+
+	snprintf(path, sizeof path, "%s/modules.builtin", modules);
+	if ((file = fopen(path, "re")) == NULL)
+		return 0;
+	while (!found && fgets(text, sizeof text, file) != NULL) {
+		const char *name = strrchr(text, '/');
+		const char *ko = name != NULL ? strstr(name, ".ko") : NULL;
+
+		found = ko != NULL && same_module(name + 1, (size_t)(ko - name - 1), wanted);
+	}
+	fclose(file);
+	return found;
+}
+
 static const char *find_modules(const char *modules, const char *const *extra,
                                 unsigned extra_count, int with_base, module_list *list)
 {
@@ -1694,12 +1715,16 @@ static const char *find_modules(const char *modules, const char *const *extra,
 			    same_module(name, (size_t)(ko - name), wanted[w] + soft))
 				break;
 		}
-		if (i == count && soft)
+		if (i == count && (soft || built_in(modules, wanted[w])))
 			continue;
 		if (i == count) {
-			reason = w < sizeof base / sizeof base[0] ?
-			         "the host kernel has no 9p, vsock, virtio_net or overlay module for the guest" :
-			         "the host kernel has no module a device of (devices ...) needs";
+			static __thread char lacks[200];
+
+			snprintf(lacks, sizeof lacks, with_base && w < sizeof base / sizeof base[0] ?
+			         "the guest's kernel has no %s module, which every vm of hull's needs" :
+			         "the guest's kernel has no %s module, which a device of (devices ...) needs",
+			         wanted[w]);
+			reason = lacks;
 			break;
 		}
 		{
@@ -1723,6 +1748,19 @@ static const char *find_modules(const char *modules, const char *const *extra,
 		}
 	}
 	free(dep);
+	return reason;
+}
+
+/* Why the kernel of `modules`, a /lib/modules/RELEASE, boots no vm of hull's:
+ * a module it was built without, as Debian's cloud kernel has no 9p. NULL
+ * where it does. */
+const char *hull_qemu_kernel_lacks(const char *modules)
+{
+	module_list list = { 0 };
+	const char *reason = find_modules(modules, NULL, 0u, 1, &list);
+
+	for (unsigned i = 0u; i < list.count; i++)
+		free(list.path[i]);
 	return reason;
 }
 
@@ -2453,9 +2491,10 @@ static const char *start_network(hull_machine *m)
 	snprintf(log, sizeof log, "%s/passt.log", m->dir);
 	argv[n++] = "passt";
 	argv[n++] = "--quiet";
+	/* --fd implies --one-off, and a passt of before 2024-03 (Ubuntu
+	 * 24.04's) refuses the two together as redundant. */
 	argv[n++] = "--fd";
 	argv[n++] = "3";
-	argv[n++] = "--one-off";
 	argv[n++] = "--ipv4-only";
 	argv[n++] = "--address";
 	argv[n++] = GUEST_ADDRESS;
@@ -5371,7 +5410,10 @@ static hull_status qemu_start(hull_core *core, hull_machine *m, hull_error *erro
 		}
 	}
 	if (!m->emu && access("/dev/kvm", R_OK | W_OK) != 0)
-		return fail(error, HULL_ERR_RUNTIME, "/dev/kvm is not open to this user");
+		return fail(error, HULL_ERR_RUNTIME, access("/dev/kvm", F_OK) != 0 ?
+		            "this host has no /dev/kvm: (backend emu) runs the machine emulated" :
+		            "/dev/kvm is not open to this user: hull doctor gives the line that opens it, "
+		            "good from the next login; (backend emu) runs the machine emulated");
 	/* Venus's needs on the host: /dev/udmabuf and the render server
 	 * (engine/display.c), without either of which the machine boots and
 	 * the guest's Vulkan fails. */
@@ -5500,8 +5542,11 @@ static hull_status qemu_start(hull_core *core, hull_machine *m, hull_error *erro
 		/* The host's own, where the user may read it; else the kernel
 		 * `hull kernel fetch` put in the user's cache (Appendix F), as
 		 * Ubuntu keeps /boot/vmlinuz root's alone. HULL_BOOT_DIR names
-		 * another /boot, for the test of that. */
+		 * another /boot, for the test of that, and HULL_MODULES_DIR
+		 * another /lib/modules/RELEASE. */
 		const char *boot = getenv("HULL_BOOT_DIR");
+		const char *modules_dir = getenv("HULL_MODULES_DIR");
+		const char *lacks = NULL;
 		char        fetched[4096];
 		/* Debian names riscv64's boot/vmlinux-RELEASE, an Image, where
 		 * the others' are vmlinuz (engine/kernel.h). */
@@ -5511,9 +5556,14 @@ static hull_status qemu_start(hull_core *core, hull_machine *m, hull_error *erro
 		snprintf(kbuf, sizeof kbuf, "%s/%s-%s",
 		         boot != NULL && boot[0] == '/' ? boot : "/boot", image, name.release);
 		snprintf(mbuf, sizeof mbuf, "/lib/modules/%s", name.release);
+		if (modules_dir != NULL && modules_dir[0] == '/')
+			snprintf(mbuf, sizeof mbuf, "%s", modules_dir);
 		/* (kernel fetched) asks for that one wherever the host's can be
-		 * read: the same kernel on every host, Appendix F's aim. */
-		if (m->kernel_fetched || access(kbuf, R_OK) != 0) {
+		 * read: the same kernel on every host, Appendix F's aim. And a
+		 * host's kernel may lack what a guest needs: Debian's cloud
+		 * kernel has no 9p. */
+		if (m->kernel_fetched || access(kbuf, R_OK) != 0 ||
+		    (lacks = hull_qemu_kernel_lacks(mbuf)) != NULL) {
 			/* The host's arch's: an arm64 host's is arm64's pin. */
 			const hull_kernel_pin *pin = hull_kernel_pin_of(guest_arch(m));
 			const char *release = pin != NULL ? pin->release : HULL_KERNEL_RELEASE;
@@ -5522,6 +5572,11 @@ static hull_status qemu_start(hull_core *core, hull_machine *m, hull_error *erro
 				fetched[0] = '\0';
 			snprintf(kbuf, sizeof kbuf, "%s/boot/%s-%s", fetched, image, release);
 			snprintf(mbuf, sizeof mbuf, "%s/lib/modules/%s", fetched, release);
+			if ((fetched[0] == '\0' || access(kbuf, R_OK) != 0) && lacks != NULL) {
+				snprintf(m->detail, sizeof m->detail, "%s, the host's being the guest's: "
+				         "`hull kernel fetch` downloads Debian's, once", lacks);
+				return fail(error, HULL_ERR_RUNTIME, m->detail);
+			}
 			if (fetched[0] == '\0' || access(kbuf, R_OK) != 0)
 				return fail(error, HULL_ERR_RUNTIME, m->kernel_fetched ?
 				            "(kernel fetched) wants the kernel `hull kernel fetch` downloads, "
@@ -7181,13 +7236,14 @@ const char *hull_qemu_boot_files(const char *dir, const char *boot, char *kernel
 		snprintf(kernel, cap, "%s/vmlinuz-%s",
 		         boot_dir != NULL && boot_dir[0] == '/' ? boot_dir : "/boot", name.release);
 		snprintf(modules, sizeof modules, "/lib/modules/%s", name.release);
-		if (access(kernel, R_OK) != 0) {
+		if (access(kernel, R_OK) != 0 || hull_qemu_kernel_lacks(modules) != NULL) {
 			if (hull_kernel_dir(fetched, sizeof fetched) != 0)
 				fetched[0] = '\0';
 			snprintf(kernel, cap, "%s/boot/vmlinuz-%s", fetched, HULL_KERNEL_RELEASE);
 			snprintf(modules, sizeof modules, "%s/lib/modules/%s", fetched, HULL_KERNEL_RELEASE);
 			if (fetched[0] == '\0' || access(kernel, R_OK) != 0) {
-				snprintf(detail, detail_cap, "the host's kernel cannot be read by the user, and "
+				snprintf(detail, detail_cap, "the host's kernel cannot be read by the user, or "
+				         "lacks a module a vm needs, and "
 				         "no kernel has been fetched: `hull kernel fetch` downloads Debian's, once");
 				return detail;
 			}

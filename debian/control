@@ -10,8 +10,8 @@ Rules-Requires-Root: no
 Package: hull
 Architecture: any
 Depends: ${shlibs:Depends}, ${misc:Depends}
-Recommends: qemu-system-x86, qemu-utils, passt
-Suggests: virtiofsd, hull-gui
+Recommends: qemu-system-x86, qemu-utils, passt, uidmap, virtiofsd
+Suggests: hull-gui
 Description: runs one machine spec as a container, a VM or an emulation
  hull reads a machine from a plain hull.conf beside the directory it runs,
  and runs it in user namespaces, under KVM, in full software emulation,

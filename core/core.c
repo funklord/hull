@@ -63,6 +63,7 @@
 #include "registry.h"
 #include "rootmode.h"
 #include "segment.h"
+#include "groups.h"
 #include "wire.h"
 
 /* The commit this core was built from, so a frontend of another build can
@@ -104,6 +105,7 @@ typedef struct client {
 	int        dead;  /* a send failed: closed at the end of this turn */
 	char       holder[64];  /* a broker's: who it speaks for, the peer's account or its --as */
 	int        owner;       /* a broker's: the peer is the account it runs as */
+	pid_t      pid;         /* the peer's, as it connected */
 	int        spoke;       /* a broker's: it has said something, so is past identifying */
 	int        closing;     /* a broker's: gone once what it was told has been written */
 	long long  since;       /* a broker's: when it connected */
@@ -5376,6 +5378,21 @@ static int is_holder(const char *name)
 	return 1;
 }
 
+/* A core's peer: whether it is the user's, and its pid, whose groups a
+ * hello compares with the core's own. */
+static void own_peer(client *c, int fd)
+{
+	struct ucred peer;
+	socklen_t    length = sizeof peer;
+
+	c->owner = 0;
+	c->pid   = 0;
+	if (getsockopt(fd, SOL_SOCKET, SO_PEERCRED, &peer, &length) == 0) {
+		c->owner = peer.uid == getuid();
+		c->pid   = peer.pid;
+	}
+}
+
 /* Who is on `fd`, as the kernel says: a broker's holders are accounts. */
 static void name_peer(client *c, int fd)
 {
@@ -5395,6 +5412,7 @@ static void name_peer(client *c, int fd)
 		return;
 	}
 	c->owner = peer.uid == getuid();
+	c->pid   = peer.pid;
 	if (getpwuid_r(peer.uid, &entry, text, sizeof text, &found) == 0 && found != NULL)
 		snprintf(c->holder, sizeof c->holder, "%s", found->pw_name);
 	else
@@ -5428,6 +5446,7 @@ static char                  core_exe[64];
 
 static unsigned clients_but(const client *c);
 static int any_machines(void);
+static int running_machines(void);
 
 static void handle(client *c, const hull_sexpr_doc *body)
 {
@@ -5480,6 +5499,7 @@ static void handle(client *c, const hull_sexpr_doc *body)
 		hull_msg m = { 0 };
 		char     commit[128] = "";
 		char     exe[64] = "";
+		char     group[64];
 		int      replaced = 0;
 
 		/* A frontend of another build, a core of this one idle for it --
@@ -5495,6 +5515,18 @@ static void handle(client *c, const hull_sexpr_doc *body)
 			ending = 1;
 			fprintf(stderr, "hull core %ld: a frontend of %s is another build, and none of "
 			        "this one's is here; going for it\n", (long)getpid(), commit);
+		}
+		/* And one from before the user was given a group: /dev/kvm,
+		 * opened to the user since, is not to this process. Exited
+		 * machines do not hold it, as they do not past the idle time:
+		 * a user who typed on after one ended would be refused the
+		 * group's device by every command. */
+		if (!replaced && c->owner && hull_group_beyond(c->pid, group, sizeof group) &&
+		    !running_machines() && clients_but(c) == 0u && !broker_mode) {
+			replaced = 1;
+			ending = 1;
+			fprintf(stderr, "hull core %ld: the user is in group %s since this began; going "
+			        "for a core that is\n", (long)getpid(), group);
 		}
 		hull_msg_raw(&m, "(5:hello(2:ch1:0)(12:core_version");
 		hull_msg_text(&m, HULL_COMMIT);
@@ -6093,6 +6125,8 @@ static int core_loop(const char *host_arch, const char *broker_dir)
 						client_generation[i]++;
 						if (broker_mode)
 							name_peer(&clients[i], fd);
+						else
+							own_peer(&clients[i], fd);
 						fd = -1;
 					}
 				}

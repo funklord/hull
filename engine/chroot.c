@@ -2474,9 +2474,9 @@ static void run_init(const hull_machine *m, uid_t uid, gid_t gid, int conn, int 
 		many_ids = said == 'M';
 		if (said == 'O') {
 			static const char one[] =
-			    "hull: one uid is mapped, the host giving this user no subordinate range: "
-			    "a chown to another of the machine's users fails, and apt-get wants "
-			    "-o APT::Sandbox::User=root; hull doctor gives the line that adds a range\n";
+			    "hull: one uid is mapped, this user having no subordinate range or the host no "
+			    "newuidmap to map it: a chown to another of the machine's users fails, and apt-get wants "
+			    "-o APT::Sandbox::User=root; hull doctor gives the line that mends it\n";
 
 			if (write(err[1], one, sizeof one - 1u) < 0) {
 				/* the workload's stderr is gone; nothing to tell */
@@ -2490,8 +2490,11 @@ static void run_init(const hull_machine *m, uid_t uid, gid_t gid, int conn, int 
 			 * glibc still lists the core's threads -- the switch's among
 			 * them -- which are not here to answer, and it waited for
 			 * ever: found 2026-10-27, a core hung making a machine. */
+			/* Refused where the host's AppArmor restricts user
+			 * namespaces, which hull doctor names with its remedy. */
 			if (syscall(SYS_setgroups, 0, NULL) != 0)
-				child_fail(report, "setgroups");
+				child_fail(report, errno == EPERM ? "setgroups (hull doctor says why)" :
+				                                   "setgroups");
 		} else {
 			/* One uid can be any uid: under (user ...) the user this
 			 * machine has is that user, and no switch is wanted. Its

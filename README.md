@@ -361,6 +361,12 @@ for testing network software against real layer 2.
 - Needs `/dev/kvm` and `/dev/vhost-vsock` open to the user, and passt and
   the host arch's `qemu-system-*` installed; virtiofsd, its package of that name, is
   worth installing. `hull doctor` checks each.
+  - The `kvm` group counts from your next login. A core started before
+    it lacks the group: it gives way once no machine of it runs, and
+    until then each command says so.
+  - A host kernel you cannot read (Ubuntu's), or one built without 9p
+    (Debian's cloud kernel), cannot be a guest's: `hull kernel fetch`
+    downloads Debian's generic one, once, and vms boot that instead.
 
 **Caveats**
 - **The host's kernel unless one is given**: a distribution image boots
@@ -1095,8 +1101,9 @@ then add `hull` to the `hosts:` line of `/etc/nsswitch.conf`, before
 
 On a host that restricts unprivileged user namespaces (Ubuntu 24.04), a
 profile lets hull make them without turning the restriction off for
-everything; `hull doctor` says whether you need it. It attaches to the
-hull binary by path, so point it at yours:
+everything; `hull doctor` says whether you need it. The Debian package
+installs and loads it for its own hull. Built from source, it attaches to
+the hull binary by path, so point it at yours:
 
 ```sh
 sudo make install-apparmor HULL_BIN=./build/hull   # into /etc/apparmor.d/
