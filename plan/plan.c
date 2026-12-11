@@ -298,9 +298,10 @@ static void write_machine(writer *w, const char *projection)
 		if (hull_sexpr_is(&w->spec->doc, &key, "projection")) {
 			projection_at = entry.offset;
 		} else if (hull_sexpr_is(&w->spec->doc, &key, "after") ||
-		           hull_sexpr_is(&w->spec->doc, &key, "ready")) {
-			/* The order a file's run starts its machines in, not the
-			 * machine's: no engine reads them, and a plan is one
+		           hull_sexpr_is(&w->spec->doc, &key, "ready") ||
+		           hull_sexpr_is(&w->spec->doc, &key, "ends_run")) {
+			/* The order a file's run starts its machines in and which
+			 * ends it, not the machine's: no engine reads them, and a plan is one
 			 * machine, which has no others to start after. */
 			continue;
 		} else if (hull_sexpr_is(&w->spec->doc, &key, "security")) {

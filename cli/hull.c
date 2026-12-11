@@ -2637,6 +2637,7 @@ typedef struct member {
 	unsigned  port;          /* (ready (port N)): a dial, not a command */
 	long long interval_ms;
 	long long timeout_ms;
+	int       ends_run;      /* the run ends as it does */
 	long long next_ms;       /* when it is asked next, once started */
 	long long until_ms;      /* when it is given up on, once started */
 	char      said[160];     /* what the command running now said, its end */
@@ -2806,7 +2807,9 @@ static void probe_said(member *m, const uint8_t *data, size_t n)
  * first to fail, or SIGINT or SIGTERM, stops the rest. A machine starts
  * when those it is (after ...) are up: started, and where one says
  * (ready ...), its command exited 0 in it. The run ends when every machine
- * has: 0 when each ended 0, else the status of the first that did not. */
+ * has: 0 when each ended 0, else the status of the first that did not.
+ * Where machines say (ends_run true), a test's client beside servers that
+ * serve for ever, it ends once those have, and the rest are stopped. */
 static int run_all(options *o, const hull_registry *registry, hull_spec *spec, uint8_t *data)
 {
 	static hull_names names_drawn;
@@ -2824,6 +2827,8 @@ static int run_all(options *o, const hull_registry *registry, hull_spec *spec, u
 	int             width = 0;
 	int             status = 0;
 	int             stopping = 0;
+	unsigned        enders = 0u;     /* machines that end the run, still to end */
+	int             finished = 0;    /* and they have */
 
 	memset(requests, 0, sizeof requests);
 	memset(probes, 0, sizeof probes);
@@ -2860,6 +2865,12 @@ static int run_all(options *o, const hull_registry *registry, hull_spec *spec, u
 			break;
 		}
 		forms[count] = entry;
+		if (hull_spec_find(spec, &entry, "ends_run", &key) &&
+		    hull_sexpr_child(&spec->doc, &key, &key) &&
+		    hull_sexpr_next(&spec->doc, &key, &key) && hull_sexpr_is(&spec->doc, &key, "true")) {
+			m->ends_run = 1;
+			enders++;
+		}
 		if ((int)length > width)
 			width = (int)length;
 		count++;
@@ -2912,7 +2923,7 @@ static int run_all(options *o, const hull_registry *registry, hull_spec *spec, u
 		int              probe;
 		int              ended = -1;
 
-		if ((interrupted || status != 0) && !stopping) {
+		if ((interrupted || finished || status != 0) && !stopping) {
 			stopping = 1;
 			for (unsigned i = 0u; i < count; i++) {
 				if (members[i].ended)
@@ -3139,9 +3150,11 @@ static int run_all(options *o, const hull_registry *registry, hull_spec *spec, u
 			 * reports: the first that ended other than 0 is. */
 			if (ended != 0 && status == 0 && !stopping)
 				status = ended;
+			if (m->ends_run && --enders == 0u)
+				finished = 1;
 			/* One that ended before it was up can never be: what
 			 * waits on it would wait for ever. */
-			if (!m->up && status == 0 && !stopping)
+			if (!m->up && status == 0 && !stopping && !finished)
 				for (unsigned i = 0u; i < count && status == 0; i++)
 					if (!members[i].sent &&
 					    (waits[i][(unsigned)(m - members) / 8u] >>

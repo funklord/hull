@@ -906,6 +906,7 @@ static const key machine_keys[] = {
 	{ .name = "ulimits",       .type = STRINGS, .value = nonempty },
 	{ .name = "shm_size",      .type = STRING, .value = size },
 	{ .name = "sleep",         .type = BOOLEAN },
+	{ .name = "ends_run",      .type = BOOLEAN },
 };
 static hull_spec_status machine_across(walk *w, const hull_sexpr_form *record,
                                        const hull_sexpr_form *found, uint64_t present);
@@ -1640,11 +1641,11 @@ static hull_spec_status file_across(walk *w, const hull_sexpr_form *record,
 	if (present == 0u)
 		return fail(w, HULL_SPEC_ERR_MISSING, 0u, "a file holds machine, machines, build or disk");
 	/* A lone machine has no sibling to start after, nor one to be ready
-	 * for. */
+	 * for or to stop as it ends. */
 	if (present & ((uint64_t)1 << FILE_MACHINE)) {
-		static const char *const keys[] = { "after", "ready" };
+		static const char *const keys[] = { "after", "ready", "ends_run" };
 
-		for (unsigned i = 0u; i < 2u; i++)
+		for (unsigned i = 0u; i < 3u; i++)
 			if (machine_entry(w->doc, &found[FILE_MACHINE], keys[i], &entry)) {
 				saved = push_text(w, "machine");
 				push_text(w, keys[i]);

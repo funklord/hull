@@ -2152,6 +2152,24 @@ from_root 125 '^hull: db: not ready after 2s: its ready port 5432: Connection re
 	-f "$root/portunready.conf"
 cases=$((cases + 1))
 printf '%s\n' "$out" | grep -q '^web ' && fail "a machine started after a port not ready" "$out"
+# A test's client ends its run, the server that would serve for ever
+# stopped and no failure; its own status the run's; and of two, the run
+# ends with the last.
+ending() { # NAME CLIENT-COMMAND OTHER
+	printf '(machines (client %s) (server %s) (other %s))\n' \
+		"(source \"dir:./rootfs\") (backend chroot) (network none) (after server) (ends_run true) (command \"/probe\" $2)" \
+		"(source \"dir:./rootfs\") (backend chroot) (network none) (ready (port 5432)) (command \"/probe\" \"serve\" \"tcp\" \"5432\" \"sleep\" \"600\")" \
+		"(source \"dir:./rootfs\") (backend chroot) (network none) $3" > "$root/$1.conf"
+}
+ending ending '"say" "tested"' '(command "/probe" "sleep" "600")'
+limit=30
+from_root 0 '^client +\| tested$' -f "$root/ending.conf"
+ending endingbad '"exit" "3"' '(command "/probe" "sleep" "600")'
+limit=30
+from_root 3 '' -f "$root/endingbad.conf"
+ending endingtwo '"say" "tested"' '(ends_run true) (command "/probe" "sleep" "4" "say" "the last")'
+limit=30
+from_root 0 '^other +\| the last$' -f "$root/endingtwo.conf"
 # Segments beside NAT, as a vm has them beside passt: pasta's eth0 first,
 # the segments' NICs from eth1; an addressed segment's siblings named by
 # /etc/hosts and reached by name across the core's switch, the machine

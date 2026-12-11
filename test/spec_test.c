@@ -124,6 +124,11 @@ static void test_file(void)
 	   "machines.db.ready.timeout");
 	NO(M("(after db)"), SHAPE, "(after", "machine.after");
 	NO(M("(ready (command \"x\"))"), SHAPE, "(ready", "machine.ready");
+	/* And which of them ends the run. */
+	OK("(machines (test (source \"a\") (ends_run true)) (db (source \"b\")))");
+	NO("(machines (test (source \"a\") (ends_run yes)) (db (source \"b\")))", VALUE, "yes",
+	   "machines.test.ends_run");
+	NO(M("(ends_run true)"), SHAPE, "(ends_run", "machine.ends_run");
 }
 
 static void test_values(void)
