@@ -129,6 +129,12 @@ static void test_file(void)
 	NO("(machines (test (source \"a\") (ends_run yes)) (db (source \"b\")))", VALUE, "yes",
 	   "machines.test.ends_run");
 	NO(M("(ends_run true)"), SHAPE, "(ends_run", "machine.ends_run");
+	OK("(machines (app (source \"a\") (after migrate)) (migrate (source \"b\") (ready (ended true))))");
+	NO("(machines (a (source \"a\")) (b (source \"b\") (ready (ended true) (port 80))))", SHAPE,
+	   "(ended", "machines.b.ready");
+	/* Arguments are what an image's entrypoint is given: not with a command. */
+	OK(M("(arguments \"-c\" \"max_connections=50\")"));
+	NO(M("(command \"a\") (arguments \"b\")"), SHAPE, "(arguments", "machine.arguments");
 }
 
 static void test_values(void)

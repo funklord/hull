@@ -332,13 +332,16 @@ static const char *subnet(const uint8_t *text, uint32_t length)
 
 static const char *env_name(const uint8_t *text, uint32_t length)
 {
-	static const char reason[] = "must be letters, digits and `_`, not starting "
+	static const char reason[] = "must be letters, digits, `_`, `.` and `-`, not starting "
 	                             "with a digit";
 
-	if (length == 0u || is_digit(text[0]))
+	/* `.` and `-` are no shell's, and some programs' all the same:
+	 * Elasticsearch takes its settings so, discovery.type. */
+	if (length == 0u || is_digit(text[0]) || text[0] == '-' || text[0] == '.')
 		return reason;
 	for (uint32_t i = 0u; i < length; i++)
-		if (!is_lower(text[i]) && !is_upper(text[i]) && !is_digit(text[i]) && text[i] != '_')
+		if (!is_lower(text[i]) && !is_upper(text[i]) && !is_digit(text[i]) && text[i] != '_' &&
+		    text[i] != '.' && text[i] != '-')
 			return reason;
 	return NULL;
 }
@@ -827,10 +830,12 @@ static hull_spec_status segment_across(walk *w, const hull_sexpr_form *record,
 /* J.1: (ready (command "pg_isready") (interval 1s) (timeout 1m)), what
  * says a machine is ready for those started after it: the command, run
  * in it every interval from its start until it exits 0, or a port of its
- * own taking a connection, (port 5432), for at most the timeout. */
+ * own taking a connection, (port 5432), for at most the timeout; or, a
+ * migration's or any step's before others, that it has ended with 0. */
 static const key ready_keys[] = {
 	{ .name = "command",  .type = STRINGS, .nonempty = 1 },
 	{ .name = "port",     .type = PORT },
+	{ .name = "ended",    .type = BOOLEAN },
 	{ .name = "interval", .type = STRING, .value = duration },
 	{ .name = "timeout",  .type = STRING, .value = duration },
 };
@@ -838,20 +843,23 @@ static const key ready_keys[] = {
 /* Where these sit in ready_keys, for ready_across. */
 #define READY_COMMAND 0u
 #define READY_PORT    1u
+#define READY_ENDED   2u
 
-/* A readiness is asked one way: a command, or a port. */
+/* A readiness is asked one way: a command, a port, or its end. */
 static hull_spec_status ready_across(walk *w, const hull_sexpr_form *record,
                                      const hull_sexpr_form *found, uint64_t present)
 {
 	int command = (present & ((uint64_t)1 << READY_COMMAND)) != 0u;
 	int port    = (present & ((uint64_t)1 << READY_PORT)) != 0u;
+	int ended   = (present & ((uint64_t)1 << READY_ENDED)) != 0u;
 
-	if (!command && !port)
+	if (!command && !port && !ended)
 		return fail(w, HULL_SPEC_ERR_MISSING, record->offset,
-		            "a readiness is a command run in the machine, or a port of its own");
-	if (command && port)
-		return fail(w, HULL_SPEC_ERR_SHAPE, found[READY_PORT].offset,
-		            "cannot stand beside command: a readiness is asked one way");
+		            "a readiness is a command run in the machine, a port of its own, or that it "
+		            "has ended");
+	if (command + port + ended > 1)
+		return fail(w, HULL_SPEC_ERR_SHAPE, found[ended ? READY_ENDED : READY_PORT].offset,
+		            "cannot stand beside another: a readiness is asked one way");
 	return HULL_SPEC_OK;
 }
 static const schema ready = TABLE_ACROSS(ready_keys, ready_across);
@@ -907,6 +915,7 @@ static const key machine_keys[] = {
 	{ .name = "shm_size",      .type = STRING, .value = size },
 	{ .name = "sleep",         .type = BOOLEAN },
 	{ .name = "ends_run",      .type = BOOLEAN },
+	{ .name = "arguments",     .type = STRINGS, .nonempty = 1 },
 };
 static hull_spec_status machine_across(walk *w, const hull_sexpr_form *record,
                                        const hull_sexpr_form *found, uint64_t present);
@@ -921,6 +930,8 @@ const char *hull_spec_machine_key(unsigned index)
  * both, a key moved making (network bridge) (bridge NAME) refused. */
 #define MACHINE_NETWORK 18u
 #define MACHINE_BRIDGE  32u
+#define MACHINE_COMMAND 6u
+#define MACHINE_ARGUMENTS 49u
 
 /* J.6: (path (from "./src") (to "/app")), what a step copies in. */
 static const key path_keys[] = {
@@ -1474,6 +1485,14 @@ static hull_spec_status machine_across(walk *w, const hull_sexpr_form *record,
 	size_t          saved;
 
 	(void)record;
+	if ((present & ((uint64_t)1 << MACHINE_COMMAND)) && (present & ((uint64_t)1 << MACHINE_ARGUMENTS))) {
+		saved = push_text(w, "arguments");
+		fail(w, HULL_SPEC_ERR_SHAPE, found[MACHINE_ARGUMENTS].offset,
+		     "cannot stand beside command: command is all that runs, arguments what the image's "
+		     "entrypoint is given");
+		pop(w, saved);
+		return HULL_SPEC_ERR_SHAPE;
+	}
 	if (!(present & ((uint64_t)1 << MACHINE_BRIDGE)))
 		return HULL_SPEC_OK;
 	if (present & ((uint64_t)1 << MACHINE_NETWORK)) {

@@ -782,7 +782,7 @@ static const char *read_plan(hull_machine *m, const hull_sexpr_doc *doc,
 			key  = hull_access_text(doc, &name);
 			text = hull_access_text(doc, &value);
 			if (key != NULL && text != NULL && plain_word(key, strlen(key)) &&
-			    strchr(key, '.') == NULL &&
+			    strpbrk(key, ".-") == NULL &&
 			    (m->envp[n] = malloc(strlen(key) + strlen(text) + 2u)) != NULL)
 				sprintf(m->envp[n], "%s=%s", key, text);
 			free(key);

@@ -121,7 +121,7 @@ ENGINE_OBJS = $(BUILD_DIR)/engine/docker.o $(BUILD_DIR)/engine/qemu.o \
               $(BUILD_DIR)/engine/storefs.o $(BUILD_DIR)/engine/writeback.o \
               $(BUILD_DIR)/engine/display.o
 CLI_OBJS    = $(BUILD_DIR)/cli/hull.o $(BUILD_DIR)/cli/runtime.o $(BUILD_DIR)/cli/doctor.o \
-              $(BUILD_DIR)/cli/import.o $(BUILD_DIR)/cli/export.o $(BUILD_DIR)/cli/disk.o $(BUILD_DIR)/cli/kernel_fetch.o $(BUILD_DIR)/cli/vbox_fetch.o $(BUILD_DIR)/cli/esp_fetch.o $(BUILD_DIR)/cli/86box_fetch.o $(BUILD_DIR)/cli/setup.o $(BUILD_DIR)/cli/vbox_host.o $(BUILD_DIR)/cli/vagrant.o $(BUILD_DIR)/cli/vmconf.o $(BUILD_DIR)/cli/dial.o \
+              $(BUILD_DIR)/cli/import.o $(BUILD_DIR)/cli/yaml.o $(BUILD_DIR)/cli/export.o $(BUILD_DIR)/cli/disk.o $(BUILD_DIR)/cli/kernel_fetch.o $(BUILD_DIR)/cli/vbox_fetch.o $(BUILD_DIR)/cli/esp_fetch.o $(BUILD_DIR)/cli/86box_fetch.o $(BUILD_DIR)/cli/setup.o $(BUILD_DIR)/cli/vbox_host.o $(BUILD_DIR)/cli/vagrant.o $(BUILD_DIR)/cli/vmconf.o $(BUILD_DIR)/cli/dial.o \
               $(BUILD_DIR)/cli/sshd_fetch.o $(BUILD_DIR)/cli/sources_fetch.o \
               $(BUILD_DIR)/cli/bootdriver.o
 # Section 3's optional store, which only the commands that name it use.
@@ -1435,7 +1435,8 @@ $(FUZZ_DIR)/pack_fuzz: test/fuzz/pack_fuzz.c store/pack.c $(wildcard store/*.h) 
 	@mkdir -p '$(@D)'
 	$(FUZZ_CC) $(FUZZ_FLAGS) $(CPPFLAGS) -o $@ $(filter %.c %.o,$^) -lzstd -lz
 
-$(FUZZ_DIR)/import_fuzz: test/fuzz/import_fuzz.c cli/import.c cli/import.h engine/user.c engine/user.h
+$(FUZZ_DIR)/import_fuzz: test/fuzz/import_fuzz.c cli/import.c cli/import.h cli/yaml.c cli/yaml.h \
+                         engine/user.c engine/user.h
 	@mkdir -p $(dir $@)
 	$(FUZZ_CC) $(FUZZ_FLAGS) -Icli -Iengine -o $@ $(filter %.c,$^)
 

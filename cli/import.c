@@ -24,6 +24,7 @@
 #include <ctype.h>
 #include <errno.h>
 #include <sys/stat.h>
+#include <sys/utsname.h>
 #include <arpa/inet.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -33,6 +34,7 @@
 
 #include "import.h"
 #include "user.h"
+#include "yaml.h"
 
 #define MAX_ENV   128
 
@@ -164,6 +166,7 @@ typedef struct build {
 	char     env_value[MAX_ENV][1024];
 	unsigned env_count;
 	char     workdir[4096];   /* "" until a WORKDIR, then absolute */
+	sb       shell;           /* SHELL's words, each for a shell, or none */
 	int      had_from;
 	unsigned step_no;
 	char     stage[MAX_STAGES][128];  /* each stage's name so far, or its number */
@@ -256,6 +259,35 @@ static void expand_args(const build_arg *list, unsigned count, const char *text,
 
 static void note(sb *steps, const char *why, const char *text);
 
+/* BuildKit's own ARGs, which a Dockerfile declares bare and is given: what
+ * it is built on and for, which are this host's. NULL for another name. */
+static const char *platform_arg(const char *name)
+{
+	static char    arch[16];
+	static char    platform[32];
+	struct utsname host;
+
+	if (arch[0] == '\0') {
+		static const char *const names[][2] = {
+			{ "x86_64", "amd64" }, { "aarch64", "arm64" }, { "ppc64le", "ppc64le" },
+			{ "riscv64", "riscv64" }, { "s390x", "s390x" },
+		};
+
+		snprintf(arch, sizeof arch, "amd64");
+		for (size_t i = 0u; uname(&host) == 0 && i < sizeof names / sizeof names[0]; i++)
+			if (strcmp(host.machine, names[i][0]) == 0)
+				snprintf(arch, sizeof arch, "%s", names[i][1]);
+		snprintf(platform, sizeof platform, "linux/%s", arch);
+	}
+	if (strcmp(name, "BUILDPLATFORM") == 0 || strcmp(name, "TARGETPLATFORM") == 0)
+		return platform;
+	if (strcmp(name, "BUILDARCH") == 0 || strcmp(name, "TARGETARCH") == 0)
+		return arch;
+	if (strcmp(name, "BUILDOS") == 0 || strcmp(name, "TARGETOS") == 0)
+		return "linux";
+	return strcmp(name, "BUILDVARIANT") == 0 || strcmp(name, "TARGETVARIANT") == 0 ? "" : NULL;
+}
+
 /* An ARG's `NAME[=value]` words, into `list`: the value the build was
  * given, the one written, or for a stage's bare name the global of that
  * name, as Docker scopes them. */
@@ -282,6 +314,8 @@ static void declare_args(build *b, build_arg *list, unsigned *count, char *text,
 		memset(arg, 0, sizeof *arg);
 		snprintf(arg->name, sizeof arg->name, "%s", w);
 		from_outside = given_arg(arg->name);
+		if (from_outside == NULL && eq == NULL)
+			from_outside = platform_arg(arg->name);
 		outer = global ? NULL : arg_called(b->global, b->global_count, w, strlen(w));
 		if (from_outside != NULL) {
 			snprintf(arg->value, sizeof arg->value, "%s", from_outside);
@@ -470,23 +504,72 @@ static void note(sb *steps, const char *why, const char *text)
 /* A RUN: a step with the run line and the env and workdir in force. An exec
  * form has no shell; hull's run line is `/bin/sh -c`, so it is joined with
  * a note that the shell is now in the middle. */
+/* `word` as a shell takes it back whole. */
+static void sb_shell(sb *b, const char *word)
+{
+	sb_str(b, "'");
+	for (; *word != '\0'; word++) {
+		if (*word == '\'')
+			sb_str(b, "'\\''");
+		else
+			sb_add(b, word, 1u);
+	}
+	sb_str(b, "'");
+}
+
+/* RUN's own options, before its line. What they say of the build and not
+ * of the image goes unsaid: a cache and a tmpfs mounted for the line, which
+ * then finds its directory empty; a secret, a bind or an ssh agent it would
+ * have had is said. Returns where the line starts. */
+static char *run_options(build *b, char *arg)
+{
+	arg = trim(arg);
+	while (strncmp(arg, "--", 2u) == 0) {
+		char *end = strpbrk(arg, " \t\n");
+		char *word = arg;
+
+		arg = end != NULL ? end + 1 : arg + strlen(arg);
+		if (end != NULL)
+			*end = '\0';
+		if (strncmp(word, "--mount=", 8u) == 0 &&
+		    (strstr(word, "type=cache") != NULL || strstr(word, "type=tmpfs") != NULL))
+			continue;
+		if (strncmp(word, "--security=", 11u) == 0 || strcmp(word, "--network=default") == 0)
+			continue;
+		note(&b->steps, "RUN option not translated", word);
+		arg += strspn(arg, " \t");
+	}
+	return arg + strspn(arg, " \t");
+}
+
 static void do_run(build *b, char *arg)
 {
 	char  name[32];
 	char *words[64];
-	int   n = exec_form(arg, words, 64);
-	char  joined[LINE_CAP];
+	sb    joined = { NULL, 0u, 0u, 0 };
+	int   n;
 
+	arg = run_options(b, arg);
+	n = exec_form(arg, words, 64);
 	snprintf(name, sizeof name, "run-%u", ++b->step_no);
-	if (n >= 0) {
-		size_t at = 0u;
-
-		note(&b->steps, "RUN exec form joined into a shell line", NULL);
-		for (int i = 0; i < n && at + 1u < sizeof joined; i++)
-			at += (size_t)snprintf(joined + at, sizeof joined - at, "%s%s", i ? " " : "",
-			                       words[i]);
-		arg = joined;
+	/* Words run as they are, and a line in SHELL's shell, each by a line of
+	 * /bin/sh's, which a step's is. */
+	if (n > 0) {
+		sb_str(&joined, "exec");
+		for (int i = 0; i < n; i++) {
+			sb_str(&joined, " ");
+			sb_shell(&joined, words[i]);
+		}
+		arg = joined.data;
+	} else if (b->shell.len > 0u) {
+		sb_str(&joined, "exec");
+		sb_add(&joined, b->shell.data, b->shell.len);
+		sb_str(&joined, " ");
+		sb_shell(&joined, arg);
+		arg = joined.data;
 	}
+	if (arg == NULL)
+		arg = (char[]){ "" };
 	sb_str(&b->steps, "\n    (step (name \"");
 	sb_str(&b->steps, name);
 	sb_str(&b->steps, "\") (run ");
@@ -501,6 +584,7 @@ static void do_run(build *b, char *arg)
 	}
 	step_context(b, &b->steps);
 	sb_str(&b->steps, ")");
+	free(joined.data);
 }
 
 /* A COPY or ADD: a step whose copies are its sources to the destination,
@@ -644,9 +728,19 @@ static void do_copy(build *b, const char *instr, char *arg)
 	const char *chown_to = NULL;
 	const char *chmod_to = NULL;
 	char        landed[8192] = "";
+	char       *listed;
 
 	for (char *w = strtok_r(trim(arg), " \t", &save); w != NULL && n < 64;
 	     w = strtok_r(NULL, " \t", &save)) {
+		/* ["a b", "/c d"], after any options: names with spaces in them. */
+		if (n == 0 && *w == '[') {
+			if (*save != '\0')
+				w[strlen(w)] = ' ';
+			listed = w;
+			if ((n = exec_form(listed, words, 64)) < 0)
+				n = 0;
+			break;
+		}
 		if (strncmp(w, "--from=", 7u) == 0) {
 			if ((stage = stage_called(b, w + 7)) == NULL &&
 			    (stage = image_stage(b, w + 7)) == NULL) {
@@ -749,6 +843,185 @@ static void do_env(build *b, char *arg)
 	}
 }
 
+/* A `<<NAME` at `s`, `<<-NAME` with its lines' leading tabs dropped, or
+ * NAME in quotes, nothing in it expanded: its length, or 0 where there is
+ * none, `<<` in arithmetic and `<<<` being the shell's. */
+static size_t here_word(const char *s, char name[128], int *tabs, int *quoted)
+{
+	const char *c = s;
+	char        q = 0;
+	size_t      n = 0u;
+
+	if (c[0] != '<' || c[1] != '<' || c[2] == '<')
+		return 0u;
+	c += 2;
+	*tabs = *c == '-';
+	c += *tabs;
+	if (*c == '"' || *c == '\'')
+		q = *c++;
+	*quoted = q != 0;
+	while ((isalnum((unsigned char)*c) || *c == '_' || *c == '-' || *c == '.') && n + 1u < 128u)
+		name[n++] = *c++;
+	name[n] = '\0';
+	if (n == 0u || isdigit((unsigned char)name[0]) || (q != 0 && *c++ != q) ||
+	    (*c != '\0' && strchr(" \t;&|)>", *c) == NULL))
+		return 0u;
+	return (size_t)(c - s);
+}
+
+/* The lines of `file` to the one that is `name`, into `body`. -1 where the
+ * file ends before it. */
+static int here_body(FILE *file, const char *name, int tabs, sb *body)
+{
+	static char line[LINE_CAP];
+
+	while (fgets(line, sizeof line, file) != NULL) {
+		const char *text = line + (tabs ? strspn(line, "\t") : 0u);
+		size_t      n = strcspn(text, "\r\n");
+
+		if (strlen(name) == n && memcmp(text, name, n) == 0)
+			return 0;
+		sb_str(body, text);
+	}
+	fprintf(stderr, "hull: import: a here-document's %s is not in the file\n", name);
+	return -1;
+}
+
+/* A RUN, COPY or ADD with here-documents, `RUN <<EOF` and the lines to
+ * EOF: RUN's are its script where they are all it has, and else the
+ * shell's, as they would be in one; COPY's are files it makes. 1 done, 0
+ * where there are none, -1 said. */
+static int here_documents(build *b, const char *instr, char *arg, FILE *file)
+{
+	static char expanded[LINE_CAP];
+	int         run = strcmp(instr, "RUN") == 0;
+	sb          rest = { NULL, 0u, 0u, 0 };     /* what is not a here-document */
+	sb          text = { NULL, 0u, 0u, 0 };
+	sb          bodies[8] = { { NULL, 0u, 0u, 0 } };
+	char        names[8][128];
+	int         tabs[8];
+	int         quoted[8];
+	unsigned    count = 0u;
+	char        q = 0;
+	int         result = 1;
+
+	for (const char *c = arg; *c != '\0'; c++) {
+		size_t length = q == 0 && (c == arg || strchr(" \t0123456789", c[-1]) != NULL) && count < 8u ?
+		                here_word(c, names[count], &tabs[count], &quoted[count]) : 0u;
+
+		if (length > 0u) {
+			c += length - 1u;
+			count++;
+			continue;
+		}
+		if (*c == '\\' && q != '\'' && c[1] != '\0') {
+			sb_add(&rest, c++, 1u);
+		} else if (q == 0 && (*c == '"' || *c == '\'')) {
+			q = *c;
+		} else if (*c == q) {
+			q = 0;
+		}
+		sb_add(&rest, c, 1u);
+	}
+	if (count == 0u) {
+		free(rest.data);
+		return 0;
+	}
+	for (unsigned i = 0u; i < count && result > 0; i++)
+		if (here_body(file, names[i], tabs[i], &bodies[i]) != 0)
+			result = -1;
+	if (result > 0 && run) {
+		char *left = run_options(b, rest.data != NULL ? rest.data : (char[]){ "" });
+
+		if (*left == '\0' && count == 1u) {
+			const char *script = bodies[0].data != NULL ? bodies[0].data : "";
+
+			/* Its own interpreter, where its first line names one. */
+			if (strncmp(script, "#!", 2u) == 0) {
+				sb_str(&text, "printf %s ");
+				sb_shell(&text, script);
+				sb_str(&text, " > /tmp/hull-run && chmod +x /tmp/hull-run && exec /tmp/hull-run");
+			} else {
+				sb_str(&text, script);
+			}
+		} else {
+			/* The options off, the line as it was and its documents after. */
+			char *line = run_options(b, arg);
+
+			sb_str(&text, line);
+			for (unsigned i = 0u; i < count; i++) {
+				sb_str(&text, "\n");
+				sb_str(&text, bodies[i].data != NULL ? bodies[i].data : "");
+				sb_str(&text, names[i]);
+			}
+			sb_str(&text, "\n");
+		}
+		do_run(b, text.data != NULL ? text.data : (char[]){ "" });
+	} else if (result > 0) {
+		char        user[sizeof b->user];
+		sb          shell = b->shell;
+		const char *chown_to = NULL;
+		const char *chmod_to = NULL;
+		char       *to = NULL;
+		char       *save;
+
+		for (char *w = strtok_r(rest.data != NULL ? rest.data : (char[]){ "" }, " \t", &save); w != NULL;
+		     w = strtok_r(NULL, " \t", &save)) {
+			if (strncmp(w, "--chown=", 8u) == 0)
+				chown_to = w + 8;
+			else if (strncmp(w, "--chmod=", 8u) == 0)
+				chmod_to = w + 8;
+			else if (strncmp(w, "--", 2u) == 0)
+				continue;
+			else if (to != NULL)
+				note(&b->steps, "a file copied beside a here-document not translated", to);
+			if (strncmp(w, "--", 2u) != 0)
+				to = w;
+		}
+		for (unsigned i = 0u; i < count && to != NULL; i++) {
+			const char *body = bodies[i].data != NULL ? bodies[i].data : "";
+			char        path[8192];
+			int         into = to[strlen(to) - 1u] == '/';
+
+			if (!quoted[i]) {
+				expand_args(b->arg, b->arg_count, body, expanded, sizeof expanded);
+				body = expanded;
+			}
+			snprintf(path, sizeof path, "%s%s", to, into ? names[i] : "");
+			text.len = 0u;
+			sb_str(&text, "d=");
+			sb_shell(&text, path);
+			sb_str(&text, "; case $d in */*) mkdir -p \"${d%/*}/\";; esac && printf %s ");
+			sb_shell(&text, body);
+			sb_str(&text, " > \"$d\"");
+			if (chown_to != NULL) {
+				sb_str(&text, " && chown ");
+				sb_shell(&text, chown_to);
+				sb_str(&text, " \"$d\"");
+			}
+			if (chmod_to != NULL) {
+				sb_str(&text, " && chmod ");
+				sb_shell(&text, chmod_to);
+				sb_str(&text, " \"$d\"");
+			}
+			/* Made by root with /bin/sh, whatever USER and SHELL say. */
+			snprintf(user, sizeof user, "%s", b->user);
+			b->user[0] = '\0';
+			b->shell = (sb){ NULL, 0u, 0u, 0 };
+			do_run(b, text.data);
+			b->shell = shell;
+			snprintf(b->user, sizeof b->user, "%s", user);
+		}
+		if (to == NULL)
+			note(&b->steps, instr, "needs a source and a destination");
+	}
+	for (unsigned i = 0u; i < count; i++)
+		free(bodies[i].data);
+	free(rest.data);
+	free(text.data);
+	return result;
+}
+
 static int import_dockerfile(FILE *file)
 {
 	static build b;
@@ -771,9 +1044,13 @@ static int import_dockerfile(FILE *file)
 		p[strcspn(p, "\n")] = '\0';
 		while (*p == ' ' || *p == '\t')
 			p++;
-		if (at == 0u && *p == '#')   /* a comment, or a # syntax= directive */
+		if (*p == '#')   /* a comment, if in a continued line, or a directive */
 			continue;
 		n = strlen(p);
+		while (n > 0u && (p[n - 1u] == ' ' || p[n - 1u] == '\t' || p[n - 1u] == '\r'))
+			p[--n] = '\0';
+		if (n == 0u && at > 0u)      /* and an empty one in it, as docker reads them */
+			continue;
 		if (n > 0u && p[n - 1u] == '\\') {   /* a continuation: join the next */
 			p[n - 1u] = ' ';
 			at += (size_t)snprintf(logical + at, sizeof logical - at, "%s", at == 0u ? line : p);
@@ -793,6 +1070,15 @@ static int import_dockerfile(FILE *file)
 				instr[k++] = (char)toupper((unsigned char)*sp);
 			instr[k] = '\0';
 			s = trim(sp);
+			if (b.had_from && (strcmp(instr, "RUN") == 0 || strcmp(instr, "COPY") == 0 ||
+			                   strcmp(instr, "ADD") == 0)) {
+				int said = here_documents(&b, instr, s, file);
+
+				if (said < 0)
+					status = 2;
+				if (said != 0)
+					continue;
+			}
 			/* Asked for a stage, what follows it is no part of the image. */
 			if (strcmp(instr, "FROM") == 0 && given_target != NULL && b.stage_count > 0u &&
 			    strcasecmp(b.stage[b.stage_count - 1u], given_target) == 0)
@@ -846,13 +1132,18 @@ static int import_dockerfile(FILE *file)
 				}
 				b.had_from = 1;
 				b.user[0] = '\0';   /* a stage starts as its base's root */
+				b.shell.len = 0u;
 				b.arg_count = 0u;
 				while (strncmp(word, "--", 2u) == 0) {   /* --platform and the like */
 					char *end = strpbrk(word, " \t");
 
 					if (end != NULL)
 						*end = '\0';
-					note(&b.steps, "FROM flag not translated", word);
+					/* For what it is built on or for is this host's anyway. */
+					if (strncmp(word, "--platform=", 11u) != 0 ||
+					    (strstr(word, "BUILDPLATFORM") == NULL && strstr(word, "TARGETPLATFORM") == NULL &&
+					     strcmp(word + 11, platform_arg("BUILDPLATFORM")) != 0))
+						note(&b.steps, "FROM flag not translated", word);
 					word = end != NULL ? trim(end + 1) : word + strlen(word);
 				}
 				if ((as = strstr(word, " AS ")) != NULL || (as = strstr(word, " as ")) != NULL)
@@ -876,6 +1167,17 @@ static int import_dockerfile(FILE *file)
 				do_run(&b, s);
 			} else if (strcmp(instr, "COPY") == 0 || strcmp(instr, "ADD") == 0) {
 				do_copy(&b, instr, s);
+			} else if (strcmp(instr, "SHELL") == 0) {
+				char *words[16];
+				int   n_words = exec_form(s, words, 16);
+
+				b.shell.len = 0u;
+				for (int i = 0; i < n_words; i++) {
+					sb_str(&b.shell, " ");
+					sb_shell(&b.shell, words[i]);
+				}
+				if (n_words <= 0)
+					note(&b.steps, "SHELL not translated", s);
 			} else if (strcmp(instr, "ENV") == 0) {
 				do_env(&b, s);
 			} else if (strcmp(instr, "WORKDIR") == 0) {
@@ -907,6 +1209,7 @@ static int import_dockerfile(FILE *file)
 	if (base == NULL) {
 		fprintf(stderr, "hull: import: the Dockerfile has no FROM\n");
 		free(b.steps.data);
+		free(b.shell.data);
 		free(rt.data);
 		free(after.data);
 		return 2;
@@ -915,6 +1218,7 @@ static int import_dockerfile(FILE *file)
 		fprintf(stderr, "hull: import: the Dockerfile has no stage %s\n", given_target);
 		free(base);
 		free(b.steps.data);
+		free(b.shell.data);
 		free(rt.data);
 		free(after.data);
 		free(stages.data);
@@ -941,6 +1245,7 @@ static int import_dockerfile(FILE *file)
 	}
 	free(base);
 	free(b.steps.data);
+	free(b.shell.data);
 	free(b.images.data);
 	free(rt.data);
 	free(after.data);
@@ -978,7 +1283,10 @@ typedef struct svc {
 	char hostname[256];
 	char restart[32];
 	char network[8];       /* from network_mode: host, nat or none, or "" */
-	sb   command;          /* a (command ...) word list, or empty */
+	sb   command;          /* command:'s words, each quoted, or empty */
+	sb   entry;            /* entrypoint:'s */
+	int  entry_given;      /* entrypoint: said, if to say none */
+	int  completes;        /* another waits for its end */
 	sb   env;              /* (NAME "value") entries */
 	sb   ports;            /* (port ...) entries */
 	sb   volumes;          /* (volume ...) entries */
@@ -1008,7 +1316,6 @@ typedef struct svc {
 	char shm_size[32];     /* from shm_size: */
 	char arch[16];         /* from platform: */
 	sb   devices;          /* from devices:, each path quoted */
-	sb   secrets;          /* from secrets:, each a whole entry */
 	int  in_reservations;  /* under deploy:'s reservations:, not its limits: */
 	char stop_signal[32];  /* from stop_signal: */
 	long stop_ms;          /* from stop_grace_period:, or 0 */
@@ -1134,8 +1441,23 @@ static char *scalar(char *s)
 	s = trim(s);
 	n = strlen(s);
 	if (n >= 2u && (s[0] == '"' || s[0] == '\'') && s[n - 1u] == s[0]) {
+		int   escapes = s[0] == '"';
+		char *to;
+
 		s[n - 1u] = '\0';
 		s++;
+		/* As hull_yaml_write() wrote them. */
+		to = s;
+		for (const char *c = s; escapes && *c != '\0'; c++) {
+			if (*c == '\\' && c[1] != '\0') {
+				c++;
+				*to++ = *c == 'n' ? '\n' : *c == 't' ? '\t' : *c;
+			} else {
+				*to++ = *c;
+			}
+		}
+		if (escapes)
+			*to = '\0';
 	}
 	return s;
 }
@@ -1202,7 +1524,8 @@ static void svc_note(svc *s, const char *why, const char *text)
 	}
 }
 
-/* K=V (compose list form) or K: V (map form) into the env list. */
+/* K=V (compose list form, its quotes off already) or K: V (map form) into
+ * the env list. */
 static void compose_env(svc *s, char *item, int map_form)
 {
 	char *eq = map_form ? strchr(item, ':') : strchr(item, '=');
@@ -1215,7 +1538,7 @@ static void compose_env(svc *s, char *item, int map_form)
 	sb_str(&s->env, " (");
 	sb_str(&s->env, trim(item));
 	sb_str(&s->env, " ");
-	sb_quoted(&s->env, scalar(eq + 1));
+	sb_quoted(&s->env, map_form ? scalar(eq + 1) : eq + 1);
 	sb_str(&s->env, ")");
 }
 
@@ -1472,6 +1795,7 @@ static void svc_reset(svc *s)
 {
 	free(s->after.data);
 	free(s->command.data);
+	free(s->entry.data);
 	free(s->env.data);
 	free(s->ports.data);
 	free(s->volumes.data);
@@ -1479,7 +1803,6 @@ static void svc_reset(svc *s)
 	free(s->file_env.data);
 	free(s->tmpfs.data);
 	free(s->devices.data);
-	free(s->secrets.data);
 	free(s->hosts.data);
 	free(s->dns.data);
 	free(s->sysctls.data);
@@ -1680,8 +2003,15 @@ static void svc_flush(svc *s, sb *out)
 	 * already is. */
 	if (strncmp(s->source, "dir:", 4u) == 0)
 		sb_str(out, " (mutable overlay)");
-	if (s->command.len > 0u) {
+	/* An entrypoint: of its own runs, then its command:'s words; with none,
+	 * command:'s words are what the image's entrypoint is given. */
+	if (s->entry.len > 0u || (s->entry_given && s->command.len > 0u)) {
 		sb_str(out, " (command");
+		sb_add(out, s->entry.data != NULL ? s->entry.data : "", s->entry.len);
+		sb_add(out, s->command.data != NULL ? s->command.data : "", s->command.len);
+		sb_str(out, ")");
+	} else if (s->command.len > 0u) {
+		sb_str(out, " (arguments");
 		sb_add(out, s->command.data, s->command.len);
 		sb_str(out, ")");
 	}
@@ -1756,11 +2086,6 @@ static void svc_flush(svc *s, sb *out)
 		sb_str(out, s->devices.data);
 		sb_str(out, "))");
 	}
-	if (s->secrets.data != NULL) {
-		sb_str(out, " (secrets");
-		sb_str(out, s->secrets.data);
-		sb_str(out, ")");
-	}
 	{
 		const struct { const char *key; const sb *list; } lists[] = {
 			{ "hosts", &s->hosts }, { "dns", &s->dns }, { "sysctls", &s->sysctls },
@@ -1823,7 +2148,9 @@ static void svc_flush(svc *s, sb *out)
 	 * service unhealthy the timeout -- start_period, then retries checks
 	 * each of an interval and at most a timeout. compose's defaults: 30s,
 	 * 30s, 3 and 0. */
-	if (s->health_given && !s->health_off && s->test_count > 0) {
+	if (s->completes) {
+		sb_str(out, " (ready (ended true))");
+	} else if (s->health_given && !s->health_off && s->test_count > 0) {
 		long interval = s->interval_ms >= 0 ? s->interval_ms : 30000;
 		long each     = s->timeout_ms >= 0 ? s->timeout_ms : 30000;
 		long retries  = s->retries >= 0 ? s->retries : 3;
@@ -2186,6 +2513,376 @@ static FILE *interpolated(FILE *file, char **held)
 	return in;
 }
 
+/* A key of hull's own among a service's, no compose file's. */
+#define COMPLETES "hull-completes"
+
+/* A line as the words a shell would make of it, with no shell run: what
+ * compose does with command: and entrypoint: written as one. NULL where a
+ * quote does not close, or memory ran out. */
+static hull_yaml_node *shell_words(hull_yaml *y, const char *line)
+{
+	hull_yaml_node *list = hull_yaml_new(y, HULL_YAML_LIST, NULL);
+	char           *word = malloc(strlen(line) + 1u);
+	size_t          n = 0u;
+	int             any = 0;
+	char            q = 0;
+
+	for (const char *c = line; list != NULL && word != NULL; c++) {
+		if (*c == '\0' || (q == 0 && isspace((unsigned char)*c))) {
+			word[n] = '\0';
+			if (q != 0 || (any && hull_yaml_add(y, list, NULL,
+			                                    hull_yaml_new(y, HULL_YAML_SCALAR, word)) != 0)) {
+				list = NULL;
+				break;
+			}
+			n = 0u;
+			any = 0;
+			if (*c == '\0')
+				break;
+		} else if (q == 0 && (*c == '"' || *c == '\'')) {
+			q = *c;
+			any = 1;
+		} else if (q != 0 && *c == q) {
+			q = 0;
+		} else if (*c == '\\' && q != '\'' && c[1] != '\0' &&
+		           (q == 0 || c[1] == '"' || c[1] == '\\' || c[1] == '$' || c[1] == '`' || c[1] == '\n')) {
+			c++;
+			if (*c != '\n') {
+				word[n++] = *c;
+				any = 1;
+			}
+		} else {
+			word[n++] = *c;
+			any = 1;
+		}
+	}
+	free(word);
+	return word != NULL ? list : NULL;
+}
+
+static const char *node_text(const hull_yaml_node *map, const char *key, const char *none)
+{
+	const hull_yaml_node *node = hull_yaml_find(map, key);
+
+	return node != NULL && node->kind == HULL_YAML_SCALAR ? node->text : none;
+}
+
+/* `map`'s `key` made `item`, added where it has none. */
+static int node_set(hull_yaml *y, hull_yaml_node *map, const char *key, hull_yaml_node *item)
+{
+	if (item == NULL)
+		return -1;
+	for (size_t i = 0u; i < map->count; i++)
+		if (strcmp(map->key[i], key) == 0) {
+			map->item[i] = item;
+			return 0;
+		}
+	return hull_yaml_add(y, map, key, item);
+}
+
+static int node_append(hull_yaml *y, hull_yaml_node *map, const char *key, const char *text)
+{
+	hull_yaml_node *list = hull_yaml_find(map, key);
+	hull_yaml_node *made;
+
+	/* A new list, an alias's being another service's too. */
+	if ((made = hull_yaml_new(y, HULL_YAML_LIST, NULL)) == NULL)
+		return -1;
+	if (list != NULL && list->kind == HULL_YAML_SCALAR && hull_yaml_add(y, made, NULL, list) != 0)
+		return -1;
+	for (size_t i = 0u; list != NULL && list->kind == HULL_YAML_LIST && i < list->count; i++)
+		if (hull_yaml_add(y, made, NULL, list->item[i]) != 0)
+			return -1;
+	return hull_yaml_add(y, made, NULL, hull_yaml_new(y, HULL_YAML_SCALAR, text)) != 0 ? -1 :
+	       node_set(y, map, key, made);
+}
+
+/* A list whose items may be maps, volumes: and ports: in their long form
+ * and the like, made of their short ones. */
+static int short_forms(hull_yaml *y, hull_yaml_node *service, const char *name, const char *key,
+                       const hull_yaml_node *files)
+{
+	hull_yaml_node *list = hull_yaml_find(service, key);
+	hull_yaml_node *made;
+
+	if (list == NULL || list->kind != HULL_YAML_LIST)
+		return 0;
+	if ((made = hull_yaml_new(y, HULL_YAML_LIST, NULL)) == NULL)
+		return -1;
+	for (size_t i = 0u; i < list->count; i++) {
+		hull_yaml_node *item = list->item[i];
+		char            text[4600] = "";
+		const char     *note = NULL;
+
+		/* A config and a secret are a file of the host's, bound read-only
+		 * where compose binds it: /NAME, and /run/secrets/NAME, with the
+		 * mode it has, so that a server that gives up root reads it. */
+		if (files != NULL) {
+			const char *source = item->kind == HULL_YAML_SCALAR ? item->text : node_text(item, "source", "");
+			const char *file = node_text(hull_yaml_find(files, source), "file", "");
+			const char *target = node_text(item, "target", source);
+			const char *under = target[0] == '/' ? "" : key[0] == 's' ? "/run/secrets/" : "/";
+
+			if (file[0] == '\0') {     /* left for the reader to say */
+				snprintf(text, sizeof text, "%s", source);
+			} else {
+				snprintf(text, sizeof text, "%s%s:%s%s:ro", file[0] == '/' || file[0] == '.' ||
+				         file[0] == '~' ? "" : "./", file, under, target);
+				if (node_append(y, service, "volumes", text) != 0)
+					return -1;
+				text[0] = '\0';
+			}
+		} else if (item->kind != HULL_YAML_MAP) {
+			if (hull_yaml_add(y, made, NULL, item) != 0)
+				return -1;
+			continue;
+		} else if (strcmp(key, "volumes") == 0) {
+			const char *type = node_text(item, "type", "volume");
+			const char *source = node_text(item, "source", node_text(item, "src", ""));
+			const char *target = node_text(item, "target", node_text(item, "destination",
+			                               node_text(item, "dst", "")));
+
+			if (strcmp(type, "tmpfs") == 0) {
+				if (node_append(y, service, "tmpfs", target) != 0)
+					return -1;
+			} else if (strcmp(type, "bind") != 0 && strcmp(type, "volume") != 0) {
+				note = "volume type not translated";
+			} else {
+				int bare = strcmp(type, "bind") == 0 && source[0] != '/' && source[0] != '.' &&
+				           source[0] != '~';
+
+				snprintf(text, sizeof text, "%s%s%s%s%s", bare ? "./" : "", source,
+				         source[0] != '\0' ? ":" : "", target,
+				         strcmp(node_text(item, "read_only", "false"), "true") == 0 ? ":ro" : "");
+			}
+		} else if (strcmp(key, "ports") == 0) {
+			const char *target = node_text(item, "target", "");
+			const char *published = node_text(item, "published", "");
+			const char *host_ip = node_text(item, "host_ip", "");
+
+			snprintf(text, sizeof text, "%s%s%s%s%s/%s", host_ip, host_ip[0] != '\0' ? ":" : "", published,
+			         published[0] != '\0' ? ":" : "", target, node_text(item, "protocol", "tcp"));
+		} else {
+			snprintf(text, sizeof text, "%s", node_text(item, "path", ""));
+		}
+		if (note != NULL && warnings != NULL)
+			fprintf(warnings, "%s: %s: %s\n", warned_path, name, note);
+		if (text[0] != '\0' &&
+		    hull_yaml_add(y, made, NULL, hull_yaml_new(y, HULL_YAML_SCALAR, text)) != 0)
+			return -1;
+	}
+	return node_set(y, service, key, made);
+}
+
+/* environment: names given no value take this environment's, as compose
+ * has them, or go where it has none. */
+static int env_from_here(hull_yaml *y, hull_yaml_node *service)
+{
+	hull_yaml_node *env = hull_yaml_find(service, "environment");
+	hull_yaml_node *made;
+
+	if (env == NULL || (env->kind != HULL_YAML_MAP && env->kind != HULL_YAML_LIST))
+		return 0;
+	if ((made = hull_yaml_new(y, env->kind, NULL)) == NULL)
+		return -1;
+	for (size_t i = 0u; i < env->count; i++) {
+		hull_yaml_node *item = env->item[i];
+		int             list = env->kind == HULL_YAML_LIST;
+		const char     *name = list ? item->text : env->key[i];
+		const char     *value;
+
+		if (list ? item->kind == HULL_YAML_SCALAR && strchr(name, '=') == NULL :
+		           item->kind == HULL_YAML_NULL) {
+			char *text = NULL;
+
+			if ((value = compose_variable(name)) == NULL)
+				continue;
+			if (list && asprintf(&text, "%s=%s", name, value) < 0)
+				return -1;
+			item = hull_yaml_new(y, HULL_YAML_SCALAR, list ? text : value);
+			free(text);
+		}
+		if (hull_yaml_add(y, made, list ? NULL : name, item) != 0)
+			return -1;
+	}
+	return node_set(y, service, "environment", made);
+}
+
+/* A service that extends: another of the same file takes what it does not
+ * say itself, its environment: and other maps name by name. */
+static int extend(hull_yaml *y, const hull_yaml_node *services, hull_yaml_node *service, const char *name,
+                  unsigned depth)
+{
+	hull_yaml_node *extends = hull_yaml_find(service, "extends");
+	const char     *of;
+	hull_yaml_node *base;
+
+	if (extends == NULL || depth > 16u)
+		return 0;
+	of = extends->kind == HULL_YAML_SCALAR ? extends->text : node_text(extends, "service", "");
+	base = hull_yaml_find(extends, "file") == NULL ? hull_yaml_find(services, of) : NULL;
+	if (base == NULL || base->kind != HULL_YAML_MAP || base == service) {
+		if (warnings != NULL)
+			fprintf(warnings, "%s: %s: extends %s not translated: not a service of this file\n",
+			        warned_path, name, of);
+		return 0;
+	}
+	if (extend(y, services, base, of, depth + 1u) != 0)
+		return -1;
+	for (size_t i = 0u; i < base->count; i++) {
+		hull_yaml_node *mine = hull_yaml_find(service, base->key[i]);
+
+		if (strcmp(base->key[i], "extends") == 0 || strcmp(base->key[i], "depends_on") == 0)
+			continue;
+		if (mine == NULL) {
+			if (hull_yaml_add(y, service, base->key[i], base->item[i]) != 0)
+				return -1;
+		} else if (mine->kind == HULL_YAML_MAP && base->item[i]->kind == HULL_YAML_MAP) {
+			for (size_t k = 0u; k < base->item[i]->count; k++)
+				if (hull_yaml_find(mine, base->item[i]->key[k]) == NULL &&
+				    hull_yaml_add(y, mine, base->item[i]->key[k], base->item[i]->item[k]) != 0)
+					return -1;
+		}
+	}
+	return 0;
+}
+
+/* `map` without its x- names, which are the file's own, and `also`. */
+static hull_yaml_node *without_extensions(hull_yaml *y, const hull_yaml_node *map, const char *also)
+{
+	hull_yaml_node *made = hull_yaml_new(y, HULL_YAML_MAP, NULL);
+
+	for (size_t i = 0u; made != NULL && i < map->count; i++)
+		if (strncmp(map->key[i], "x-", 2u) != 0 && strcmp(map->key[i], also) != 0 &&
+		    hull_yaml_add(y, made, map->key[i], map->item[i]) != 0)
+			return NULL;
+	return made;
+}
+
+/* depends_on: NAME: condition: service_completed_successfully, a migration's
+ * mostly: said of NAME, whose end what is after it then waits for. */
+static int completed(hull_yaml *y, hull_yaml_node *services, const hull_yaml_node *service)
+{
+	const hull_yaml_node *on = hull_yaml_find(service, "depends_on");
+
+	for (size_t i = 0u; on != NULL && on->kind == HULL_YAML_MAP && i < on->count; i++) {
+		hull_yaml_node *of = hull_yaml_find(services, on->key[i]);
+
+		if (of != NULL && of->kind == HULL_YAML_MAP &&
+		    strcmp(node_text(on->item[i], "condition", ""), "service_completed_successfully") == 0 &&
+		    node_set(y, of, COMPLETES, hull_yaml_new(y, HULL_YAML_SCALAR, "true")) != 0)
+			return -1;
+	}
+	return 0;
+}
+
+/* A compose file's tree made what the reader below reads a line at a time:
+ * long forms short, a command's line its words, what is the file's own gone.
+ * 0, or -1 where memory ran out. */
+static int compose_tree(hull_yaml *y, hull_yaml_node **root)
+{
+	static const char *const lists[] = { "configs", "secrets", "volumes", "ports", "env_file" };
+	static const hull_yaml_node none = { .kind = HULL_YAML_MAP };
+	static const char *const lines[] = { "command", "entrypoint" };
+	hull_yaml_node *services = hull_yaml_find(*root, "services");
+	hull_yaml_node *made;
+
+	if ((*root)->kind != HULL_YAML_MAP)
+		return 0;
+	if (services != NULL && services->kind == HULL_YAML_MAP) {
+		if ((made = hull_yaml_new(y, HULL_YAML_MAP, NULL)) == NULL)
+			return -1;
+		/* Each its own first, an alias being shared with another. */
+		for (size_t i = 0u; i < services->count; i++)
+			if (services->item[i]->kind == HULL_YAML_MAP &&
+			    hull_yaml_add(y, made, services->key[i],
+			                  without_extensions(y, services->item[i], "")) != 0)
+				return -1;
+		for (size_t i = 0u; i < made->count; i++)
+			if (extend(y, made, made->item[i], made->key[i], 0u) != 0)
+				return -1;
+		for (size_t i = 0u; i < made->count; i++) {
+			if ((made->item[i] = without_extensions(y, made->item[i], "extends")) == NULL ||
+			    env_from_here(y, made->item[i]) != 0)
+				return -1;
+			for (size_t k = 0u; k < sizeof lists / sizeof lists[0]; k++)
+			{
+				const hull_yaml_node *files = k < 2u ? hull_yaml_find(*root, lists[k]) : NULL;
+
+				if (short_forms(y, made->item[i], made->key[i], lists[k],
+				                k < 2u && files == NULL ? &none : files) != 0)
+					return -1;
+			}
+			for (size_t k = 0u; k < 2u; k++) {
+				hull_yaml_node *line = hull_yaml_find(made->item[i], lines[k]);
+				hull_yaml_node *words;
+
+				if (line == NULL || line->kind != HULL_YAML_SCALAR)
+					continue;
+				if ((words = shell_words(y, line->text)) == NULL) {
+					if (warnings != NULL)
+						fprintf(warnings, "%s: %s: %s: a quote that is not closed\n", warned_path,
+						        made->key[i], lines[k]);
+					unrunnable = 1;
+					words = line;
+				}
+				if (node_set(y, made->item[i], lines[k], words) != 0)
+					return -1;
+			}
+			for (size_t k = 0u; k < 2u; k++) {
+				hull_yaml_node *rest = hull_yaml_find(made->item[i], lists[k]);
+
+				if (rest != NULL && rest->count == 0u &&
+				    (made->item[i] = without_extensions(y, made->item[i], lists[k])) == NULL)
+					return -1;
+			}
+		}
+		for (size_t i = 0u; i < made->count; i++)
+			if (completed(y, made, made->item[i]) != 0)
+				return -1;
+		if (node_set(y, *root, "services", made) != 0)
+			return -1;
+	}
+	return (*root = without_extensions(y, *root, "configs")) != NULL ? 0 : -1;
+}
+
+/* `file`'s YAML, whole, as a stream of one shape (yaml.c) that compose_text
+ * reads a line at a time: anchors, flow maps, blocks of text and the rest
+ * gone into it. NULL, said, where it is not YAML hull reads. */
+static FILE *one_shape(FILE *file, char **held)
+{
+	char      *text = NULL;
+	size_t     length = 0u;
+	FILE      *all = open_memstream(&text, &length);
+	char       chunk[4096];
+	char       why[300];
+	size_t     n;
+	hull_yaml *yaml;
+	FILE      *in = NULL;
+
+	if (all == NULL)
+		return NULL;
+	while ((n = fread(chunk, 1u, sizeof chunk, file)) > 0u)
+		fwrite(chunk, 1u, n, all);
+	fclose(all);
+	yaml = hull_yaml_read(text, length, why, sizeof why);
+	if (yaml == NULL) {
+		fprintf(stderr, "%s: %s\n", warned_path, why);
+	} else {
+		hull_yaml_node *root = hull_yaml_root(yaml);
+		size_t          written = 0u;
+
+		if (compose_tree(yaml, &root) != 0 || (*held = hull_yaml_write(root, &written)) == NULL)
+			fprintf(stderr, "%s: out of memory, or larger than 16 MB once its aliases are "
+			        "written out\n", warned_path);
+		else
+			in = written > 0u ? fmemopen(*held, written, "r") : tmpfile();
+	}
+	hull_yaml_free(yaml);
+	free(text);
+	return in;
+}
+
 /* `path`'s directory, for what the file names beside it. */
 static void set_compose_dir(const char *path)
 {
@@ -2228,9 +2925,23 @@ static void compose_memory(svc *s, const char *text)
 {
 	char         *end;
 	unsigned long n = strtoul(text, &end, 10);
-	char          unit = (char)toupper((unsigned char)*end);
+	char          unit;
 
-	if (end == text || (*end != '\0' && strchr("KMG", unit) == NULL && unit != 'B')) {
+	/* 1.5G, and the two-letter units: gb is compose's for G. */
+	if (*end == '.' && isdigit((unsigned char)end[1])) {
+		double part = strtod(text, &end);
+
+		unit = (char)toupper((unsigned char)*end);
+		if (unit == 'G' || unit == 'M') {
+			n = (unsigned long)(part * 1024.0);
+			unit = unit == 'G' ? 'M' : 'K';
+		} else {
+			unit = '?';
+		}
+	} else {
+		unit = (char)toupper((unsigned char)*end);
+	}
+	if (end == text || (unit != '\0' && strchr("KMG", unit) == NULL && unit != 'B')) {
 		svc_note(s, "mem_limit not translated", text);
 		return;
 	}
@@ -2281,63 +2992,6 @@ static void compose_deploy(svc *s, char *content)
 	}
 }
 
-/* Whether a compose file's top-level secrets: gives `name` a file: its path
- * into `path`. Read from the file before its services, which come first. */
-static char secret_files[16][2][256];
-static unsigned secret_file_count;
-
-static void compose_secrets_scan(FILE *file)
-{
-	char line[LINE_CAP];
-	int  in_secrets = 0;
-	char current[256] = "";
-
-	secret_file_count = 0u;
-	while (fgets(line, sizeof line, file) != NULL) {
-		int   indented = line[0] == ' ' || line[0] == '\t';
-		char *content;
-		char *colon;
-
-		line[strcspn(line, "\r\n")] = '\0';
-		content = trim(line);
-		colon = strchr(content, ':');
-
-		if (!indented && content[0] != '\0' && content[0] != '#') {
-			in_secrets = strncmp(content, "secrets:", 8u) == 0;
-			continue;
-		}
-		if (!in_secrets || colon == NULL)
-			continue;
-		*colon = '\0';
-		if (strcmp(trim(content), "file") == 0 && current[0] != '\0' && secret_file_count < 16u) {
-			snprintf(secret_files[secret_file_count][0], 256u, "%s", current);
-			snprintf(secret_files[secret_file_count][1], 256u, "%s", scalar(trim(colon + 1)));
-			secret_file_count++;
-		} else {
-			snprintf(current, sizeof current, "%s", trim(content));
-		}
-	}
-	rewind(file);
-}
-
-static void compose_secret(svc *s, const char *name)
-{
-	for (unsigned i = 0u; i < secret_file_count; i++)
-		if (strcmp(secret_files[i][0], name) == 0) {
-			char source[300];
-
-			sb_str(&s->secrets, " (");
-			sb_str(&s->secrets, name);
-			sb_str(&s->secrets, " (source ");
-			snprintf(source, sizeof source, "file:%s", secret_files[i][1]);
-			sb_quoted(&s->secrets, source);
-			sb_str(&s->secrets, "))");
-			svc_note(s, "secret at /run/hull/secrets, not /run/secrets", name);
-			return;
-		}
-	svc_note(s, "secret with no file: not translated", name);
-}
-
 /* `/dev/x` or `/dev/x:/dev/y:rwm`: hull's node, the guest path its own. */
 static void compose_device(svc *s, char *spec)
 {
@@ -2384,10 +3038,6 @@ static char *compose_text(FILE *file, const char *project)
 	as_label(name, sizeof name, project);
 	snprintf(build_project, sizeof build_project, "%s", name);
 
-	/* Not from a pipe: it cannot be read twice, and its secrets are noted. */
-	secret_file_count = 0u;
-	if (ftell(file) >= 0)
-		compose_secrets_scan(file);
 	while (fgets(line, sizeof line, file) != NULL) {
 		const char *c;
 		int         ind;
@@ -2438,6 +3088,8 @@ static char *compose_text(FILE *file, const char *project)
 
 			if (*item == '-')
 				item = trim(item + 1);
+			if (*item == '\0')   /* a list's item, its names on the lines below */
+				continue;
 			colon = strchr(item, ':');
 			if (network_indent < 0)
 				network_indent = ind;
@@ -2510,7 +3162,7 @@ static char *compose_text(FILE *file, const char *project)
 		if (!s.open)
 			continue;
 		if (*content == '-') {        /* a block-list item of `field` */
-			char *item = trim(content + 1);
+			char *item = scalar(content + 1);
 
 			if (strcmp(field, "environment") == 0)
 				compose_env(&s, item, 0);
@@ -2519,34 +3171,38 @@ static char *compose_text(FILE *file, const char *project)
 			else if (strcmp(field, "volumes") == 0)
 				compose_volume(&s, item);
 			else if (strcmp(field, "command") == 0 || strcmp(field, "entrypoint") == 0) {
-				sb_str(&s.command, " ");
-				sb_quoted(&s.command, scalar(item));
-			} else if (strcmp(field, "networks") == 0)
-				svc_join(&s, scalar(item));
-			else if (strcmp(field, "depends_on") == 0)
-				svc_after(&s, scalar(item));
+				sb *words = field[0] == 'c' ? &s.command : &s.entry;
+
+				sb_str(words, " ");
+				sb_quoted(words, item);
+			} else if (strcmp(field, "networks") == 0 && s.net_indent < 0)
+				svc_join(&s, item);
+			else if (strcmp(field, "depends_on") == 0 && s.dep_indent < 0)
+				svc_after(&s, item);
 			else if (strcmp(field, "healthcheck") == 0 && s.in_test)
-				svc_test_word(&s, scalar(item));
+				svc_test_word(&s, item);
 			else if (strcmp(field, "build") == 0 && s.args_indent >= 0)
 				svc_build_arg(&s, item, '=');
 			else if (strcmp(field, "env_file") == 0)
-				compose_env_file(&s, scalar(item));
+				compose_env_file(&s, item);
 			else if (strcmp(field, "tmpfs") == 0)
-				compose_tmpfs(&s, scalar(item));
+				compose_tmpfs(&s, item);
 			else if (strcmp(field, "devices") == 0)
-				compose_device(&s, scalar(item));
+				compose_device(&s, item);
 			else if (strcmp(field, "secrets") == 0)
-				compose_secret(&s, scalar(item));
+				svc_note(&s, "secret with no file: not translated", item);
+			else if (strcmp(field, "configs") == 0)
+				svc_note(&s, "config with no file: not translated", item);
 			else if (strcmp(field, "security_opt") == 0)
-				compose_security_opt(&s, scalar(item));
+				compose_security_opt(&s, item);
 			else if (strcmp(field, "extra_hosts") == 0)
-				compose_host(&s, scalar(item));
+				compose_host(&s, item);
 			else if (strcmp(field, "dns") == 0)
-				compose_word(&s.dns, scalar(item));
+				compose_word(&s.dns, item);
 			else if (strcmp(field, "sysctls") == 0)
-				compose_word(&s.sysctls, scalar(item));
+				compose_word(&s.sysctls, item);
 			else if (strcmp(field, "profiles") == 0 && s.profile_count < 8)
-				snprintf(s.profile[s.profile_count++], sizeof s.profile[0], "%s", scalar(item));
+				snprintf(s.profile[s.profile_count++], sizeof s.profile[0], "%s", item);
 			continue;
 		}
 		if (field_indent < 0)
@@ -2591,13 +3247,6 @@ static char *compose_text(FILE *file, const char *project)
 				if (ind == s.dep_indent) {
 					svc_after(&s, trim(content));
 					snprintf(s.dep_current, sizeof s.dep_current, "%s", trim(content));
-				} else if (strcmp(trim(content), "condition") == 0 &&
-				           strcmp(option, "service_completed_successfully") == 0) {
-					char why[200];
-
-					snprintf(why, sizeof why, "depends_on %s: service_completed_successfully "
-					         "not translated, its start waited for instead", s.dep_current);
-					svc_note(&s, why, NULL);
 				} else if (strcmp(trim(content), "condition") != 0 &&
 				           !(strcmp(trim(content), "required") == 0 &&
 				             strcmp(option, "true") == 0)) {
@@ -2687,7 +3336,7 @@ static char *compose_text(FILE *file, const char *project)
 				"environment", "ports", "volumes", "command", "entrypoint", "networks",
 				"depends_on", "healthcheck", "build", "profiles", "env_file", "tmpfs",
 				"extra_hosts", "dns", "sysctls", "ulimits", "deploy", "devices", "secrets",
-				"security_opt", NULL
+				"security_opt", "expose", "configs", NULL
 			};
 			int known = 0;
 
@@ -2698,7 +3347,9 @@ static char *compose_text(FILE *file, const char *project)
 			continue;
 		}
 		field[0] = '\0';          /* a scalar or flow value, handled now */
-		if (strcmp(key, "image") == 0)
+		if (strcmp(key, COMPLETES) == 0)
+			s.completes = 1;
+		else if (strcmp(key, "image") == 0)
 			snprintf(s.source, sizeof s.source, "%s", scalar(value));
 		else if (strcmp(key, "working_dir") == 0)
 			snprintf(s.workdir, sizeof s.workdir, "%s", scalar(value));
@@ -2716,17 +3367,11 @@ static char *compose_text(FILE *file, const char *project)
 			else
 				svc_note(&s, "restart value not translated", r);
 		} else if (strcmp(key, "command") == 0 || strcmp(key, "entrypoint") == 0) {
-			char *words[64];
-			int   n = flow_list(value, words, 64);
-
-			if (n < 0) {
-				sb_str(&s.command, " \"/bin/sh\" \"-c\" ");
-				sb_quoted(&s.command, scalar(value));
-			} else
-				for (int i = 0; i < n; i++) {
-					sb_str(&s.command, " ");
-					sb_quoted(&s.command, words[i]);
-				}
+			/* A list has come by here as a block's items, and a line as
+			 * the words a shell makes of it (compose_tree): `[]` takes
+			 * the image's own away. */
+			if (key[0] == 'e')
+				s.entry_given = 1;
 		} else if (strcmp(key, "ports") == 0 || strcmp(key, "environment") == 0 ||
 		           strcmp(key, "volumes") == 0) {
 			char *items[64];
@@ -2802,7 +3447,7 @@ static char *compose_text(FILE *file, const char *project)
 			else
 				svc_note(&s, "stop_grace_period not translated", scalar(value));
 		} else if (strcmp(key, "tmpfs") == 0 || strcmp(key, "dns") == 0 ||
-		           strcmp(key, "devices") == 0 || strcmp(key, "secrets") == 0 ||
+		           strcmp(key, "devices") == 0 ||
 		           strcmp(key, "security_opt") == 0) {
 			/* One value, or a flow list of them: `dns: [1.1.1.1, 8.8.8.8]`. */
 			char *rest = value[0] == '[' ? value + 1 : value;
@@ -2819,8 +3464,6 @@ static char *compose_text(FILE *file, const char *project)
 					compose_word(&s.dns, word);
 				else if (key[0] == 'd')
 					compose_device(&s, word);
-				else if (strcmp(key, "secrets") == 0)
-					compose_secret(&s, word);
 				else
 					compose_security_opt(&s, word);
 			}
@@ -2904,6 +3547,7 @@ char *hull_import_compose(const char *path, FILE *notes)
 	FILE *file = fopen(path, "r");
 	char *text;
 	char *held = NULL;
+	char *shaped = NULL;
 	char  project[256];
 
 	if (file == NULL) {
@@ -2918,14 +3562,16 @@ char *hull_import_compose(const char *path, FILE *notes)
 	{
 		FILE *read = interpolated(file, &held);
 
-		if (read != file) {
+		if (read != file)
 			fclose(file);
-			file = read;
-		}
+		file = one_shape(read, &shaped);
+		fclose(read);
 	}
-	text = compose_text(file, project);
-	fclose(file);
+	text = file != NULL ? compose_text(file, project) : NULL;
+	if (file != NULL)
+		fclose(file);
 	free(held);
+	free(shaped);
 	warnings = NULL;
 	if (text != NULL && unrunnable) {
 		fprintf(notes != NULL ? notes : stderr,
@@ -2959,6 +3605,7 @@ int hull_import(const char *path)
 	const char *base = strrchr(path, '/');
 	FILE       *file;
 	char       *held = NULL;
+	char       *shaped = NULL;
 	int         compose;
 	int         status;
 
@@ -2978,11 +3625,16 @@ int hull_import(const char *path)
 
 		project_of(path, project, sizeof project);
 		set_compose_dir(path);
+		warned_path = path;
 		read = interpolated(file, &held);
-		if (read != file) {
+		if (read != file)
 			fclose(file);
-			file = read;
+		if ((file = one_shape(read, &shaped)) == NULL) {
+			fclose(read);
+			free(held);
+			return 2;
 		}
+		fclose(read);
 		status = import_compose(file, project);
 	} else {
 		read_dockerignore(path);
@@ -2990,5 +3642,6 @@ int hull_import(const char *path)
 	}
 	fclose(file);
 	free(held);
+	free(shaped);
 	return status;
 }

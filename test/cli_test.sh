@@ -337,7 +337,7 @@ expect 0 '\(arch arm64\)' "$hull" import "$dir/vars/deploy.yaml"
 expect 0 '\(dns "1.1.1.1" "8.8.8.8"\)' "$hull" import "$dir/vars/deploy.yaml"
 expect 0 '\(tmpfs "/run" "/tmp"\)' "$hull" import "$dir/vars/deploy.yaml"
 expect 0 '\(devices \(node "/dev/fuse" "/dev/i2c-1"\)\)' "$hull" import "$dir/vars/deploy.yaml"
-expect 0 '\(secrets \(token \(source "file:./token.txt"\)\)\)' "$hull" import "$dir/vars/deploy.yaml"
+expect 0 '\(volume \(host "./token.txt"\) \(guest "/run/secrets/token"\) \(mode ro\)\)' "$hull" import "$dir/vars/deploy.yaml"
 expect 0 '; secret with no file: not translated: nofile' "$hull" import "$dir/vars/deploy.yaml"
 expect 0 '; deploy reservation not translated: memory' "$hull" import "$dir/vars/deploy.yaml"
 cases=$((cases + 1))
@@ -488,6 +488,7 @@ networks:
         - subnet: 10.5.0.0/30
 YML
 "$hull" import "$dir/docker-compose.yml" > "$dir/compose.machines" 2>&1
+sed 's/service_completed_successfully/service_healthy/' "$dir/docker-compose.yml" > "$dir/healthy.yml"
 # The output parses: hull plan reads the multi-machine file and reaches
 # per-machine planning (a syntax error would not); the machines are rejected
 # only for bare refs not in the store, which is proof it parsed.
@@ -504,15 +505,19 @@ gbc '\(port \(host 8080\) \(guest 80\)\)'
 gbc '\(guest 53\) \(proto udp\)\)'
 gbc '\(env \(FOO "bar"\)\)'
 gbc '\(volume \(host "\./site"\) \(guest "/usr/share/nginx/html"\) \(mode ro\)\)'
-gbc '\(command "postgres" "-c" "max_connections=50"\)'
+gbc '\(arguments "postgres" "-c" "max_connections=50"\)'
 gbc '\(hostname "thedb"\)'
 gbc '\(restart always\)'
 gbc '\(after db\)'
 # A healthcheck's timeout is the longest compose waits: start_period, then
 # retries checks of an interval and a timeout each; 30s, 30s, 3 unsaid.
-gbc '\(ready \(command "pg_isready" "-U" "app"\) \(interval "5s"\) \(timeout "50s"\)\)'
+"$hull" import "$dir/healthy.yml" > "$dir/healthy.machines" 2>&1
+cases=$((cases + 1))
+grep -Eq '\(ready \(command "pg_isready" "-U" "app"\) \(interval "5s"\) \(timeout "50s"\)\)' "$dir/healthy.machines" ||
+	fail "a healthcheck is not (ready ...)" "$(cat "$dir/healthy.machines")"
+# One another waits to complete is ready when it has ended.
+gbc '\(db .*\(ready \(ended true\)\)'
 gbc '\(ready \(command "/bin/sh" "-c" "redis-cli ping"\) \(interval "30s"\) \(timeout "180s"\)\)'
-gbc '; depends_on db: service_completed_successfully not translated, its start waited for instead'
 gbc '; built by hull up from its Dockerfile, as: compose/'
 gbc '\(web \(source .*\(segments \(cli-default \(subnet "10\.1[6-9][0-9]\.[0-9]+\.0/24"\)\)\)'
 gbc '\(db \(source .*\(segments \(cli-backend \(subnet "10\.1[6-9][0-9]\.[0-9]+\.0/24"\)\)\)'
@@ -539,6 +544,106 @@ gbc '; network_mode not translated: service:web'
 cases=$((cases + 1))
 ! grep -A3 '^  (agent ' "$dir/compose.machines" | grep -q '(ports' ||
 	fail "import compose: a port was kept under network_mode host" "$(cat "$dir/compose.machines")"
+# Dockerfiles as they are written now: here-documents, a line's options,
+# words as a list, SHELL, comments and empty lines in a continued line.
+mkdir -p "$dir/here"
+cat > "$dir/here/Dockerfile" <<'OUTER'
+FROM --platform=$BUILDPLATFORM debian:13
+ARG WHO=world
+RUN <<EOF
+echo one
+  echo "$WHO"  # kept
+EOF
+RUN cat <<A > /three
+first
+A
+RUN <<'EOF'
+#!/bin/bash
+echo own
+EOF
+COPY --chmod=0755 <<EOF /opt/run.sh
+hello ${WHO}
+EOF
+RUN --mount=type=cache,target=/c \
+    # a comment
+
+    echo cached && echo "$((1<<3))"
+RUN ["/bin/echo", "a b", "it's"]
+COPY ["a b.txt", "/with space/"]
+SHELL ["/bin/bash", "-c"]
+RUN [[ 1 == 1 ]]
+OUTER
+"$hull" import "$dir/here/Dockerfile" > "$dir/compose.machines" 2>&1
+gbc '\(run "echo one\\n  echo \\"\$WHO\\"  # kept\\n"\)'
+gbc '\(run "cat <<A > /three\\nfirst\\nA\\n"\)'
+gbc '\(run "printf %s .#!/bin/bash\\necho own\\n. > /tmp/hull-run && chmod \+x /tmp/hull-run && exec /tmp/hull-run"\)'
+gbc 'printf %s .hello world\\n. > \\"\$d\\" && chmod .0755. \\"\$d\\""\)'
+gbc '\(run "echo cached && echo \\"\$\(\(1<<3\)\)\\""\)'
+gbc '\(run "exec ./bin/echo. .a b. .it.{5}s."\)'
+gbc '\(from "a b\.txt"\) \(to "/with space/"\)'
+gbc '\(run "exec ./bin/bash. .-c. .\[\[ 1 == 1 \]\]."\)'
+cases=$((cases + 1))
+grep -q '^ *;' "$dir/compose.machines" && fail "a Dockerfile of these was not read whole" "$(cat "$dir/compose.machines")"
+printf 'FROM a\nRUN <<EOF\necho\n' > "$dir/here/Dockerfile"
+expect 2 "a here-document.s EOF is not in the file" "$hull" import "$dir/here/Dockerfile"
+# The YAML people write: shared parts by anchors and <<, maps and lists on
+# one line or over several, text in a block, long forms, a command written
+# as a line; what stands in (arguments ...) being an image's entrypoint's.
+mkdir -p "$dir/yaml"
+cat > "$dir/yaml/compose.yaml" <<'YML'
+x-common: &common
+  restart: always
+  environment: &env
+    TZ: UTC
+    LEVEL: info   # a comment
+services:
+  a:
+    <<: *common
+    image: postgres:17
+    command: postgres -c max_connections=50 -c "log statement=all"
+    environment: {<<: *env, LEVEL: "de bug", FROM_HERE: , NOT_HERE: }
+    volumes:
+      - type: bind
+        source: ./init
+        target: /init
+        read_only: true
+      - {type: tmpfs, target: /scratch}
+    ports:
+      - target: 5432
+        published: "15432"
+    configs: [settings]
+  b:
+    extends: {service: a}
+    image: debian:13
+    environment:
+      - "GREETING=hello there"
+      - 'QUOTED=a "b" c'
+    entrypoint: ["/bin/sh",
+                 "-c"]
+    command:
+      - |
+        echo one
+          echo two
+    healthcheck: {test: ["CMD", "true"], interval: 5s}
+  c:
+    image: debian:13
+    command: >-
+      echo folded
+      line
+configs:
+  settings: {file: ./settings.conf}
+YML
+FROM_HERE=here "$hull" import "$dir/yaml/compose.yaml" > "$dir/compose.machines" 2>&1
+gbc '\(a \(source "postgres:17"\) \(arguments "postgres" "-c" "max_connections=50" "-c" "log statement=all"\) \(env \(LEVEL "de bug"\) \(FROM_HERE "here"\) \(TZ "UTC"\)\) \(ports \(port \(host 15432\) \(guest 5432\)'
+gbc '\(a .*\(volume \(host "\./init"\) \(guest "/init"\) \(mode ro\)\) \(volume \(host "\./settings.conf"\) \(guest "/settings"\) \(mode ro\)\)\)'
+gbc '\(a .*\(tmpfs "/scratch"\).*\(restart always\)'
+gbc '\(b \(source "debian:13"\) \(command "/bin/sh" "-c" "echo one\\n  echo two\\n"\) \(env \(GREETING "hello there"\) \(QUOTED "a \\"b\\" c"\)\)'
+gbc '\(b .*\(ports \(port \(host 15432\).*\(ready \(command "true"\) \(interval "5s"\)'
+gbc '\(c \(source "debian:13"\) \(arguments "echo" "folded" "line"\)'
+for bad in 'services: {a: {image: x}' 'services:\n  a:\n   image: x\n    ports: []' 'services:\n  a: *none' 'services:\n  a:\n    image: x\n    image: y'; do
+	printf "$bad\\n" > "$dir/yaml/bad.yml"
+	expect 2 'bad\.yml: line [0-9]+: ' "$hull" import "$dir/yaml/bad.yml"
+done
 printf 'version: "3"\n' > "$dir/noservices.yml"
 expect 2 'no services' "$hull" import "$dir/noservices.yml"
 
@@ -2165,6 +2270,14 @@ ending() { # NAME CLIENT-COMMAND OTHER
 ending ending '"say" "tested"' '(command "/probe" "sleep" "600")'
 limit=30
 from_root 0 '^client +\| tested$' -f "$root/ending.conf"
+# One that others wait for the end of: after it alone, with 0.
+printf '(machines (app %s) (migrate %s))\n' \
+	"(source \"dir:./rootfs\") (backend chroot) (network none) (after migrate) (command \"/probe\" \"present\" \"/data/migrated\" \"say\" \"found\") (mutable overlay) (volumes (volume (host \"$root/orderdata\") (guest \"/data\")))" \
+	"(source \"dir:./rootfs\") (backend chroot) (network none) (ready (ended true)) (command \"/probe\" \"sleep\" \"1\" \"write\" \"/data/migrated\") (mutable overlay) (volumes (volume (host \"$root/orderdata\") (guest \"/data\")))" \
+	> "$root/migrate.conf"
+rm -f "$root/orderdata/migrated"
+limit=30
+from_root 0 '^app +\| found$' -f "$root/migrate.conf"
 ending endingbad '"exit" "3"' '(command "/probe" "sleep" "600")'
 limit=30
 from_root 3 '' -f "$root/endingbad.conf"
@@ -3068,6 +3181,20 @@ done
 listen_port=$(head -1 "$root/listen.out")
 conf nethost "(command \"/probe\" \"dial\" \"127.0.0.1\" \"$listen_port\") (network host)"
 from_root 0 "^dial 127\\.0\\.0\\.1:$listen_port=the host loopback\$" -f "$root/nethost.conf"
+# What a program finds, as in a container of docker's: HOME, its own
+# name's address, a file of the host's as a volume where the tree has none,
+# /sys, a low port for any user, and 022 whatever the caller's umask is.
+printf 'given\n' > "$root/one.txt"
+conf finds "(mutable overlay) (hostname \"finds\") (volumes (volume (host \"$root/one.txt\") (guest \"/opt/new/one.txt\") (mode ro)))" \
+	'(command "/probe" "env" "HOME" "hosts" "finds" "read" "/opt/new/one.txt" "read" "/proc/sys/net/ipv4/ip_unprivileged_port_start" "write" "/made" "owner" "/made" "kind" "/sys/class/net/lo")'
+mkdir "$root/rootfs/sys"
+finds=$(umask 077; cd / && timeout 60 "$whole_hull" run -f "$root/finds.conf" 2>&1)
+for line in '^HOME=/' '^hosts=finds 10\.0\.2\.15$' '^read=given$' '^read=0$' '^owner=0:0 0644$' '^kind=lnk'; do
+	cases=$((cases + 1))
+	printf '%s\n' "$finds" | grep -Eq "$line" || fail "a machine's program does not find $line" "$finds"
+done
+rm -f "$root/one.txt"
+rmdir "$root/rootfs/sys"
 # And it asks whom the host asks, its tree having no resolv.conf.
 conf hostresolv '(mutable overlay) (network host) (command "/probe" "read" "/etc/resolv.conf")'
 from_root 0 "^read=$(grep -m1 . /etc/resolv.conf)" -f "$root/hostresolv.conf"
@@ -3181,20 +3308,6 @@ cases=$((cases + 1))
 printf '%s\n' "$out" | grep -q '^g6-both *| dial 2001:db8:7::10:7777=out through ::1$' &&
 	printf '%s\n' "$out" | grep -q '^g6-both *| dial 192\.0\.2\.10:7778=out through \.1$' ||
 	fail "a machine on a segment of both families did not go out through ::1 and .1" "$out"
-# What a program finds, as in a container of docker's: HOME, its own
-# name's address, a file of the host's as a volume where the tree has none,
-# /sys, a low port for any user, and 022 whatever the caller's umask is.
-printf 'given\n' > "$root/one.txt"
-conf finds "(mutable overlay) (hostname \"finds\") (volumes (volume (host \"$root/one.txt\") (guest \"/opt/new/one.txt\") (mode ro)))" \
-	'(command "/probe" "env" "HOME" "hosts" "finds" "read" "/opt/new/one.txt" "read" "/proc/sys/net/ipv4/ip_unprivileged_port_start" "write" "/made" "owner" "/made" "kind" "/sys/class/net/lo")'
-mkdir "$root/rootfs/sys"
-finds=$(umask 077; cd / && timeout 60 "$whole_hull" run -f "$root/finds.conf" 2>&1)
-for line in '^HOME=/' '^hosts=finds 10\.0\.2\.15$' '^read=given$' '^read=0$' '^owner=0:0 0644$' '^kind=lnk'; do
-	cases=$((cases + 1))
-	printf '%s\n' "$finds" | grep -Eq "$line" || fail "a machine's program does not find $line" "$finds"
-done
-rm -f "$root/one.txt"
-rmdir "$root/rootfs/sys"
 cases=$((cases + 1))
 printf '%s\n' "$out" | grep -q '^g6-none *| dial 2001:db8:7::10:7777=Network is unreachable$' ||
 	fail "a machine on a segment of IPv6 that is no gateway reached beyond it" "$out"

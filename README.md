@@ -1011,8 +1011,20 @@ it could not translate. `hull up` runs a compose file in place, with no
 conversion step: it reads `compose.yaml` or `docker-compose.yml` from the
 directory, pulls the images the store has not, as `docker compose up`
 does, puts each network's services on a segment where they find each
-other by name, starts each once what it `depends_on` is up -- healthy,
-where a healthcheck says so -- and says on stderr what it left out.
+other by name, starts each once what it `depends_on` is up -- healthy
+where a healthcheck says so, ended where it must complete first -- and
+says on stderr what it left out.
+
+| Compose's | In hull |
+|---|---|
+| `command:` | what the image's entrypoint is given, `(arguments …)` in a `hull.conf` |
+| a secret or config with a `file:` | that file, read-only, at `/run/secrets/NAME` or `/NAME` |
+| a named volume | a directory under `~/.local/share/hull/compose/PROJECT`, the same one whichever engine runs it |
+| `up --exit-code-from NAME`, `--abort-on-container-exit` | the same flags; `(ends_run true)` in a `hull.conf` |
+| anchors, `<<`, `extends` in the same file, long forms | read |
+
+A database owns its data's files, by a uid of your subordinate range, so
+`rm` cannot remove them: a machine can, with the directory as a volume.
 
 A machine whose source names a stored tree runs it, taking the image's
 command, workdir and environment where the machine gives none of its own.

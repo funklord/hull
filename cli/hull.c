@@ -104,6 +104,8 @@ typedef struct options {
 	int         root_hash;  /* plan --root-hash: each machine's, to accept */
 	long long   wait;       /* run --wait D in seconds, 0 --no-wait, -1 for ever (4.12) */
 	const char *lease;      /* run --lease ID: a slot of that lease's, or NULL */
+	const char *exit_from;  /* up --exit-code-from NAME, compose's: (ends_run true) on it alone */
+	int         until_exit; /* up --abort-on-container-exit: the first to end ends it */
 	const char *phone;      /* --phone SERIAL: the file's phone is this one, or NULL */
 	FILE       *stream;  /* where reports go: stdout, or stderr under run */
 	char       *base;    /* the file's directory, absolute */
@@ -187,7 +189,8 @@ static void usage(FILE *out)
 	      "       hull setup reactos [--size MB] ISO DIR\n"
 	      "       hull setup msdos [--size MB] FLOPPY DIR\n"
 	      "       hull setup macos [--size GB] --osk FILE VERSION DIR\n"
-	      "       hull up [-f COMPOSE-FILE] [--backend B] [--profile P]... [NAME]\n"
+	      "       hull up [-f COMPOSE-FILE] [--backend B] [--profile P]... [--exit-code-from NAME]\n"
+	      "               [--abort-on-container-exit] [NAME]\n"
 	      "       hull core\n"
 	      "       hull engines | hull doctor\n"
 	      "       hull -H ssh://[USER@]HOST[:PORT][/DIR] COMMAND ...\n"
@@ -557,16 +560,30 @@ static int runtime_defaults(const char *file, const char *name, const hull_spec 
 	    !hull_sexpr_first(&doc, &runtime))
 		return 0;
 	if (!hull_spec_find(spec, machine, "command", &found)) {
-		text_buf words = { 0 };
+		text_buf        words = { 0 };
+		hull_sexpr_form given;
+		int             arguments = hull_spec_find(spec, machine, "arguments", &given);
 
+		/* (arguments ...) in place of the image's own, as docker run's are. */
 		if (add_words(&words, &doc, &runtime, "entrypoint", &any) != 0 ||
-		    add_words(&words, &doc, &runtime, "cmd", &any) != 0) {
+		    (!arguments && add_words(&words, &doc, &runtime, "cmd", &any) != 0)) {
 			fprintf(stderr, "%s: %s: its command holds what a hull.conf string cannot\n", file,
 			        name);
 			free(words.data);
 			return -1;
 		}
-		if (any) {
+		if (any && arguments) {
+			hull_sexpr_form key;
+			text_buf        command = { 0 };
+
+			hull_sexpr_child(&spec->doc, &given, &key);
+			add_text(&command, "command");
+			add_bytes(&command, words.data, words.length);
+			if (add_rewrite(rewrites, count, key.offset, key.extent, &command) != 0) {
+				free(words.data);
+				return -1;
+			}
+		} else if (any) {
 			add_text(&at_end, " (command");
 			add_bytes(&at_end, words.data, words.length);
 			add_text(&at_end, ")");
@@ -1037,6 +1054,15 @@ static char *spec_text_of(const hull_spec *spec, const hull_sexpr_form *record, 
 	return text;
 }
 
+/* Whether a directory is another user's, whose uid only a machine of the
+ * caller's gives, one of its subordinate range: a machine chowned it. */
+static int volume_taken(const char *path)
+{
+	struct stat st;
+
+	return stat(path, &st) == 0 && S_ISDIR(st.st_mode) && st.st_uid != getuid() && st.st_uid != 0u;
+}
+
 /*
  * Each `(volume (host H) (guest G) (fill image))` of a machine on the
  * stored tree `name`, at a run: where H is not there or empty, it is
@@ -1096,6 +1122,10 @@ static int fill_volumes(const char *file, const hull_spec *spec, const hull_sexp
 			while ((entry = readdir(dir)) != NULL && empty)
 				empty = strcmp(entry->d_name, ".") == 0 || strcmp(entry->d_name, "..") == 0;
 			closedir(dir);
+		} else if (errno == EACCES && volume_taken(path)) {
+			/* A machine's own user has it, as a database's does its data
+			 * after the first run, mode 0700: what is there is its. */
+			empty = 0;
 		} else if (errno != ENOENT) {
 			fprintf(stderr, "%s: volume %s: %s\n", file, path, strerror(errno));
 			return -1;
@@ -1277,6 +1307,46 @@ static int media_sources(const char *file, const hull_spec *spec, const hull_sex
 		}
 	}
 	return 0;
+}
+
+/* (arguments ...) of a machine whose tree has no entrypoint to be given
+ * them, a directory or an image that names none, are its command. One whose
+ * image is not in the store keeps them: what its entrypoint is, nobody here
+ * knows, and the engine's word on it says to pull it. */
+static void lone_arguments(uint8_t *data, size_t *length)
+{
+	for (int again = 1; again;) {
+		hull_spec       spec;
+		hull_sexpr_form machine;
+		hull_sexpr_form entry;
+		hull_sexpr_form word;
+		int             more;
+
+		again = 0;
+		if (hull_spec_open(&spec, data, *length, NULL) != HULL_SPEC_OK)
+			return;
+		if (spec.has_machines)
+			hull_sexpr_child(&spec.doc, &spec.machines, &machine);
+		for (more = spec.has_machine ? (machine = spec.machine, 1) :
+		            spec.has_machines && hull_sexpr_next(&spec.doc, &machine, &machine);
+		     more && !again;
+		     more = !spec.has_machine && hull_sexpr_next(&spec.doc, &machine, &machine)) {
+			if (!hull_spec_find(&spec, &machine, "source", &entry) ||
+			    !hull_sexpr_child(&spec.doc, &entry, &word) ||
+			    !hull_sexpr_next(&spec.doc, &word, &word) ||
+			    memchr(data + word.content, ':', word.content_length < 12u ? word.content_length : 12u) == NULL ||
+			    (strncmp((const char *)data + word.content, "dir:", 4u) != 0 &&
+			     strncmp((const char *)data + word.content, "composefs:", 10u) != 0) ||
+			    !hull_spec_find(&spec, &machine, "arguments", &entry) ||
+			    !hull_sexpr_child(&spec.doc, &entry, &word))
+				continue;
+			memcpy(data + word.offset, "command", 7u);
+			memmove(data + word.offset + 7u, data + word.offset + word.extent,
+			        *length - word.offset - word.extent);
+			*length -= word.extent - 7u;
+			again = 1;
+		}
+	}
 }
 
 static int store_sources(const char *file, uint8_t *data, size_t *length, int create,
@@ -1559,6 +1629,8 @@ static int store_sources(const char *file, uint8_t *data, size_t *length, int cr
 		}
 		free(rewrites[i].text);
 	}
+	if (result == 0)
+		lone_arguments(data, length);
 	return result;
 }
 
@@ -2737,6 +2809,7 @@ typedef struct member {
 	long long interval_ms;
 	long long timeout_ms;
 	int       ends_run;      /* the run ends as it does */
+	int       completes;     /* what is after it waits for its end, with 0 */
 	long long next_ms;       /* when it is asked next, once started */
 	long long until_ms;      /* when it is given up on, once started */
 	char      said[160];     /* what the command running now said, its end */
@@ -2814,6 +2887,13 @@ static int ready_of(const hull_spec *spec, const hull_sexpr_form *entry, member 
 	    HULL_SEXPR_OK) {
 		text[length] = '\0';
 		m->timeout_ms = seconds_of(text) * 1000;
+	}
+	if (hull_spec_find(spec, &ready, "ended", &found) &&
+	    hull_sexpr_child(&spec->doc, &found, &word) && hull_sexpr_next(&spec->doc, &word, &word)) {
+		/* Up once it has ended 0, which its end says: nothing to ask. */
+		m->ready = hull_sexpr_is(&spec->doc, &word, "true");
+		m->completes = m->ready;
+		return 0;
 	}
 	if (hull_spec_find(spec, &ready, "port", &found) &&
 	    hull_sexpr_child(&spec->doc, &found, &word) && hull_sexpr_next(&spec->doc, &word, &word) &&
@@ -2964,7 +3044,13 @@ static int run_all(options *o, const hull_registry *registry, hull_spec *spec, u
 			break;
 		}
 		forms[count] = entry;
-		if (hull_spec_find(spec, &entry, "ends_run", &key) &&
+		if (o->exit_from != NULL) {
+			m->ends_run = strcmp(m->name, o->exit_from) == 0;
+			enders += m->ends_run ? 1u : 0u;
+		} else if (o->until_exit) {
+			m->ends_run = 1;
+			enders = 1u;         /* the first of them to end */
+		} else if (hull_spec_find(spec, &entry, "ends_run", &key) &&
 		    hull_sexpr_child(&spec->doc, &key, &key) &&
 		    hull_sexpr_next(&spec->doc, &key, &key) && hull_sexpr_is(&spec->doc, &key, "true")) {
 			m->ends_run = 1;
@@ -2973,6 +3059,10 @@ static int run_all(options *o, const hull_registry *registry, hull_spec *spec, u
 		if ((int)length > width)
 			width = (int)length;
 		count++;
+	}
+	if (status == 0 && o->exit_from != NULL && enders == 0u) {
+		fprintf(stderr, "%s: --exit-code-from %s: no machine of that name\n", o->file, o->exit_from);
+		status = 125;
 	}
 	/* (after ...) as places, the spec check having held each to a
 	 * sibling and the whole to an order. */
@@ -3200,7 +3290,9 @@ static int run_all(options *o, const hull_registry *registry, hull_spec *spec, u
 		}
 
 		if (hull_msg_is(&body, "started")) {
-			if (m->ready) {
+			if (m->completes) {
+				/* Its end is waited for, however long it takes. */
+			} else if (m->ready) {
 				m->until_ms = monotonic_ms() + m->timeout_ms;
 				m->next_ms  = 0;
 			} else if (!stopping && now_up(&wire, members, requests, count, waits, m) != 0) {
@@ -3249,8 +3341,11 @@ static int run_all(options *o, const hull_registry *registry, hull_spec *spec, u
 			 * reports: the first that ended other than 0 is. */
 			if (ended != 0 && status == 0 && !stopping)
 				status = ended;
-			if (m->ends_run && --enders == 0u)
+			if (m->ends_run && enders > 0u && --enders == 0u)
 				finished = 1;
+			if (m->completes && ended == 0 && status == 0 && !stopping && !finished &&
+			    now_up(&wire, members, requests, count, waits, m) != 0)
+				status = 125;
 			/* One that ended before it was up can never be: what
 			 * waits on it would wait for ever. */
 			if (!m->up && status == 0 && !stopping && !finished)
@@ -10742,6 +10837,11 @@ int main(int argc, char **argv)
 			snprintf(list, sizeof list, "%s%s%s", had != NULL ? had : "",
 			         had != NULL ? "," : "", argv[++i]);
 			setenv("COMPOSE_PROFILES", list, 1);
+		} else if (strcmp(arg, "--exit-code-from") == 0 && i + 1 < argc &&
+		           strcmp(argv[1], "up") == 0) {
+			o.exit_from = argv[++i];
+		} else if (strcmp(arg, "--abort-on-container-exit") == 0 && strcmp(argv[1], "up") == 0) {
+			o.until_exit = 1;
 		} else if (strcmp(arg, "--explain") == 0 && strcmp(command, "plan") == 0) {
 			o.explain = 1;
 		} else if (strcmp(arg, "--resolved") == 0 && strcmp(command, "plan") == 0) {
