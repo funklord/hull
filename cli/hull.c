@@ -148,7 +148,7 @@ static void usage(FILE *out)
 	      "       hull virtualbox fetch\n"
 	      "       hull esp fetch\n"
 	      "       hull 86box fetch\n"
-	      "       hull android fetch | hull cuttlefish fetch [arm64]\n"
+	      "       hull android fetch [35|29] | hull cuttlefish fetch [arm64]\n"
 	      "       hull export --bootable -f FILE [NAME] IMAGE|X.ova\n"
 	      "       hull build [-f FILE] [--check] REF\n"
 	      "       hull ps | hull stop [--timeout S | --save | --power-cut] ID | hull logs [-f] ID | hull attach ID\n"
@@ -10380,9 +10380,14 @@ int main(int argc, char **argv)
 	 * host package and images (project.md section 5.4). */
 	if ((strcmp(command, "android") == 0 || strcmp(command, "cuttlefish") == 0) && argc >= 3 &&
 	    strcmp(argv[2], "fetch") == 0 &&
-	    (argc == 3 || (argc == 4 && strcmp(command, "cuttlefish") == 0 && strcmp(argv[3], "arm64") == 0))) {
+	    (argc == 3 || (argc == 4 && (strcmp(command, "cuttlefish") == 0 ? strcmp(argv[3], "arm64") == 0 :
+	                                 argv[3][0] != '\0' && strlen(argv[3]) < 8u &&
+	                                 strspn(argv[3], "0123456789") == strlen(argv[3]))))) {
 		char why[4400] = "";
-		const char *set = argc == 4 ? "cuttlefish-arm64" : command;
+		char set[32];
+
+		/* Another Android, by its API level: the set android-35. */
+		snprintf(set, sizeof set, "%s%s%s", command, argc == 4 ? "-" : "", argc == 4 ? argv[3] : "");
 
 		if (hull_sources_fetch(set, why, sizeof why) != 0) {
 			fprintf(stderr, "hull: %s fetch: %s\n", command, why);
@@ -10720,14 +10725,14 @@ int main(int argc, char **argv)
 		} else if (strcmp(arg, "--backend") == 0 && i + 1 < argc) {
 			if (!add_backends(&o, argv[++i]))
 				return 2;
+		} else if (strcmp(arg, "--phone") == 0 && i + 1 < argc &&
+		           (strcmp(command, "run") == 0 || strcmp(command, "plan") == 0)) {
+			o.phone = argv[++i];
 		} else if (strcmp(arg, "--accept") == 0 && i + 1 < argc) {
 			if (o.token_count == MAX_TOKENS) {
 				fprintf(stderr, "hull: at most %u tokens\n", MAX_TOKENS);
 				return 2;
 			}
-		} else if (strcmp(arg, "--phone") == 0 && i + 1 < argc &&
-		           (strcmp(command, "run") == 0 || strcmp(command, "plan") == 0)) {
-			o.phone = argv[++i];
 			o.tokens[o.token_count++] = argv[++i];
 		} else if (strcmp(arg, "--profile") == 0 && i + 1 < argc && strcmp(argv[1], "up") == 0) {
 			/* Compose's own variable, which the dialect reads. */

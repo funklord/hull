@@ -654,8 +654,11 @@ exit status the run's end.
 - `hull android fetch` downloads the SDK's emulator, platform-tools and
   an API 36 image into `~/.cache/hull/android-sdk`, each file held to
   the sha256 `sources.conf` pins; fetching them is accepting Google's
-  SDK licence. Your own SDK, where you have one, is used first; another
-  image is a `(file ...)` in `~/.config/hull/sources.conf`.
+  SDK licence. Your own SDK, where you have one, is used first.
+- `hull android fetch 35` and `fetch 29` add Android 15 and Android 10,
+  `(source "android:35/google_apis/x86_64")`; any other image is a set of
+  its own in `~/.config/hull/sources.conf`. Android 10's runs no ARM code,
+  which is 11's and later's: it takes an app's x86_64 build.
 - x86_64 images only on an x86_64 host; they run an app's ARM code
   themselves. No emulator image passes Play Integrity's device check,
   and its KeyMint is software: Cuttlefish, below, keeps its keys in a
@@ -725,9 +728,6 @@ hinge, which no emulator has.
 ```
 
 | To reach | Do |
-|---|---|
-| a phone on a cable | Developer options, USB debugging on; answer its question once |
-| one on the network | `adb pair` and `adb connect`, then its name in `adb devices` |
 Or leave the file an emulated phone's and name the real one for a run:
 
 ```sh
@@ -738,6 +738,9 @@ hull run -f test.conf --phone R5CT1234567   # the same test on this one
 `--phone` stands for `(source "phone:…") (mutable direct)`, and leaves out
 the emulated phone's `tuning`, `memory` and `cpus`, saying so.
 
+|---|---|
+| a phone on a cable | Developer options, USB debugging on; answer its question once |
+| one on the network | `adb pair` and `adb connect`, then its name in `adb devices` |
 | Samsung's, from its Remote Test Lab | the tunnel its site gives, and the `localhost:PORT` adb then has |
 
 **Pros**

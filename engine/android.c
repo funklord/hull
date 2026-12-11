@@ -282,8 +282,10 @@ static const char *read_source(hull_machine *m, const char *source)
 	m->boot_limit = BOOT_LIMIT;
 	snprintf(path, sizeof path, "%s/%s", m->sdk, m->image);
 	if (stat(path, &st) != 0 || !S_ISDIR(st.st_mode)) {
-		snprintf(why, sizeof why, "no SDK here has %s: sdkmanager \"system-images;android-%s;%s;%s\", "
-		         "or a (file ...) for it in ~/.config/hull/sources.conf's android set",
+		snprintf(why, sizeof why, "no SDK here has %s: `hull android fetch` downloads Android 16's, API 36, "
+		         "and `hull android fetch 35` and `29` those; any other by sdkmanager "
+		         "\"system-images;android-%s;%s;%s\", or a set of its own in "
+		         "~/.config/hull/sources.conf",
 		         m->image, m->api, m->tag, abi + 1);
 		return why;
 	}
@@ -1005,8 +1007,6 @@ static const char *make_cuttlefish_dir(hull_machine *m)
 	return NULL;
 }
 
-/* The machine's directory under the user's runtime directory: home/,
- * tmp/ and the AVD, avd/hull.ini and avd/hull.avd/config.ini. */
 /* The emulator's one display: a folding phone's is as wide and as tall as
  * the larger of its two screens, each shown as a part of it, a Galaxy Z
  * Fold's outer one being the taller and its inner one the wider. */
@@ -1046,6 +1046,8 @@ static void show_screen(const hull_machine *m, int shut, char *size, size_t cap)
 		(void)!write_file(beside, size);
 }
 
+/* The machine's directory under the user's runtime directory: home/,
+ * tmp/ and the AVD, avd/hull.ini and avd/hull.avd/config.ini. */
 static const char *make_dir(hull_machine *m)
 {
 	const char     *runtime = getenv("XDG_RUNTIME_DIR");
@@ -1942,9 +1944,9 @@ static void *run_machine(void *arg)
 	struct timespec   now;
 	struct timespec   tick = { 1, 0 };
 	char              said[64];
+	char              size[48];
 	int               booted = 0;
 	int               code = -1;
-	char              size[48];
 
 	clock_gettime(CLOCK_MONOTONIC, &started);
 	/* The frame's link from the start, so that hull-gui shows the boot:
@@ -1980,8 +1982,6 @@ static void *run_machine(void *arg)
 			adb(m, NULL, 0u, connect_args);
 		}
 		if (adb(m, said, sizeof said, boot_args) == 0 && said[0] == '1') {
-			booted = 1;
-			pthread_mutex_lock(&m->lock);
 			/* Open as it boots, and that screen is not the whole
 			 * display: said before anything runs in it. */
 			if (m->fold_width != 0u) {
@@ -1990,6 +1990,8 @@ static void *run_machine(void *arg)
 				show_screen(m, 0, size, sizeof size);
 				adb(m, NULL, 0u, size_args);
 			}
+			booted = 1;
+			pthread_mutex_lock(&m->lock);
 			m->booted = 1;
 			pthread_mutex_unlock(&m->lock);
 			break;

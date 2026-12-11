@@ -11,6 +11,8 @@
  * then goes, the SDK's alone being 2 GB. A record of the sha256s, and a
  * rename, finish it: a set half fetched is never where a machine looks,
  * and one fetched from other sha256s is refused rather than overwritten.
+ * A set that says (within SET) goes into that one's directory, fetched
+ * first where it is not there: another Android for the SDK's emulator.
  */
 
 #define _GNU_SOURCE
@@ -42,6 +44,7 @@ typedef struct source_file {
 
 typedef struct source_set {
 	char        directory[256];
+	char        within[64];      /* the set whose directory holds it, or "" */
 	source_file file[MAX_FILES];
 	unsigned    count;
 } source_set;
@@ -100,8 +103,11 @@ static int read_set(const char *text, size_t length, const char *name, source_se
 	if (!hull_access_find(&doc, &top, name, &record))
 		return 0;
 	memset(set, 0, sizeof *set);
+	if (!text_of(&doc, &record, "within", set->within, sizeof set->within))
+		set->within[0] = '\0';
 	if (!text_of(&doc, &record, "directory", set->directory, sizeof set->directory) ||
-	    !plain_relative(set->directory) || strchr(set->directory, '/') != NULL) {
+	    !plain_relative(set->directory) || set->directory[0] == '\0' ||
+	    (set->within[0] == '\0' && strchr(set->directory, '/') != NULL)) {
 		snprintf(why, cap, "sources.conf's %s names no (directory \"NAME\") of one word", name);
 		return -1;
 	}
@@ -276,31 +282,62 @@ static void record_of(const source_set *set, char *out, size_t cap)
 		at += (size_t)snprintf(out + at, cap - at, "%s\n", set->file[i].sha256);
 }
 
+/* The set `name` of the user's sources.conf, else of the one compiled in:
+ * 0, or -1 with `why`. */
+static int find_set(const char *name, source_set *set, char *why, size_t cap)
+{
+	size_t length = 0u;
+	char  *text = user_conf(&length);
+	int    got = text != NULL ? read_set(text, length, name, set, why, cap) : 0;
+
+	free(text);
+	if (got < 0)
+		return -1;
+	if (got == 0 && read_set(hull_sources_conf, strlen(hull_sources_conf), name, set, why, cap) != 1) {
+		if (why[0] == '\0')
+			snprintf(why, cap, "sources.conf names no set %s", name);
+		return -1;
+	}
+	return 0;
+}
+
+static int fetch_set(const char *name, int shown, char *why, size_t cap);
+
 int hull_sources_fetch(const char *name, char *why, size_t cap)
+{
+	return fetch_set(name, 1, why, cap);
+}
+
+/* hull_sources_fetch, its directory printed only where `shown`: not for a
+ * set fetched for another to go into. */
+static int fetch_set(const char *name, int shown, char *why, size_t cap)
 {
 	const char *cache = getenv("XDG_CACHE_HOME");
 	const char *home = getenv("HOME");
 	char        parent[4000];
 	char        base[4100];
-	char        final[4400];
+	char        final[4700];
 	char        staging[4500];
 	char        path[4800];
 	char        record[MAX_FILES * 66u + 1u];
 	char        found[MAX_FILES * 66u + 1u];
 	source_set  set;
-	size_t      length = 0u;
-	char       *text = user_conf(&length);
-	int         got = text != NULL ? read_set(text, length, name, &set, why, cap) : 0;
+	source_set  outer;
 	struct stat st;
 	FILE       *in;
 
-	free(text);
-	if (got < 0)
+	if (find_set(name, &set, why, cap) != 0)
 		return -1;
-	if (got == 0 && read_set(hull_sources_conf, strlen(hull_sources_conf), name, &set, why, cap) != 1) {
-		if (why[0] == '\0')
-			snprintf(why, cap, "sources.conf names no set %s", name);
-		return -1;
+	if (set.within[0] != '\0') {
+		if (find_set(set.within, &outer, why, cap) != 0)
+			return -1;
+		if (outer.within[0] != '\0') {
+			snprintf(why, cap, "sources.conf's %s is within %s, which is within another", name,
+			         set.within);
+			return -1;
+		}
+		if (fetch_set(set.within, 0, why, cap) != 0)
+			return -1;
 	}
 	if (cache != NULL && cache[0] == '/')
 		snprintf(parent, sizeof parent, "%s", cache);
@@ -315,7 +352,10 @@ int hull_sources_fetch(const char *name, char *why, size_t cap)
 		snprintf(why, cap, "%s cannot be made: %s", base, strerror(errno));
 		return -1;
 	}
-	snprintf(final, sizeof final, "%s/%s", base, set.directory);
+	if (set.within[0] != '\0')
+		snprintf(final, sizeof final, "%s/%s/%s", base, outer.directory, set.directory);
+	else
+		snprintf(final, sizeof final, "%s/%s", base, set.directory);
 	record_of(&set, record, sizeof record);
 	/* There already: as these sha256s made it, or someone else's. */
 	snprintf(path, sizeof path, "%s/.hull-fetched", final);
@@ -328,14 +368,17 @@ int hull_sources_fetch(const char *name, char *why, size_t cap)
 		}
 		found[n] = '\0';
 		if (n > 0u && strcmp(found, record) == 0) {
-			printf("%s\n", final);
+			if (shown)
+				printf("%s\n", final);
 			return 0;
 		}
 		snprintf(why, cap, "%s is there and was not fetched from these sha256s: remove it, or name "
 		         "another (directory ...)", final);
 		return -1;
 	}
-	snprintf(staging, sizeof staging, "%s.part-%ld", final, (long)getpid());
+	/* Beside the sets, not within one: what is there half fetched is no
+	 * part of it. */
+	snprintf(staging, sizeof staging, "%s/%s.part-%ld", base, name, (long)getpid());
 	if (mkdir(staging, 0700) != 0) {
 		snprintf(why, cap, "%s cannot be made: %s", staging, strerror(errno));
 		return -1;
@@ -362,12 +405,25 @@ int hull_sources_fetch(const char *name, char *why, size_t cap)
 		unlink(archive);
 	}
 	snprintf(path, sizeof path, "%s/.hull-fetched", staging);
+	if (set.within[0] != '\0') {
+		char *slash;
+
+		snprintf(path, sizeof path, "%s", final);
+		if ((slash = strrchr(path, '/')) != NULL)
+			*slash = '\0';
+		if (make_path(path) != 0) {
+			snprintf(why, cap, "%s cannot be made: %s", path, strerror(errno));
+			goto failed;
+		}
+		snprintf(path, sizeof path, "%s/.hull-fetched", staging);
+	}
 	if ((in = fopen(path, "we")) == NULL || fputs(record, in) < 0 || fclose(in) != 0 ||
 	    rename(staging, final) != 0) {
 		snprintf(why, cap, "%s could not be finished: %s", final, strerror(errno));
 		goto failed;
 	}
-	printf("%s\n", final);
+	if (shown)
+		printf("%s\n", final);
 	return 0;
 failed:
 	/* The staging directory is this run's, named for its pid. */
