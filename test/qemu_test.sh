@@ -1130,6 +1130,9 @@ fi
 # by 9p, and given back here so that the suite can remove them.
 if [ "$vowned_owner" = '^owner=101:102 0[0-7]{3}$' ]; then
 	mkdir -p "$root/vgiven"
+	# Not in this tree's group by its directory's setgid bit, a group the
+	# user's range need not map, whose files nobody in it may give away.
+	chmod g-s "$root/vgiven" && chgrp "$(id -g)" "$root/vgiven"
 	for share in auto 9p; do
 		conf vgiven '(backend vm) (mutable overlay)' "(tuning (qemu (share $share)))" \
 			"(volumes (volume (host \"$root/vgiven\") (guest \"/given\")))" \
