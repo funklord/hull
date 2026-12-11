@@ -572,7 +572,9 @@ $(LINK_TEST): $(BUILD_DIR)/test/gui-build/Makefile $(CLIENT_LIB) gui/test/core_l
 screenshots: $(HULL) $(GUI_BIN)
 	BUILD_DIR='$(BUILD_DIR)' sh tool/screenshots.sh '$(HULL)' '$(GUI_BIN)' doc/screenshot
 
-check-gui: $(HULL) $(GUI_BIN) $(LINK_TEST) $(LIST_TEST) $(PROBE)
+# The agent too: the mouse case boots a vm, and a fresh BUILD_DIR had none,
+# its tablet case failing "hull-agent beside hull cannot be read" (2026-12-11).
+check-gui: $(HULL) $(AGENT_BIN) $(GUI_BIN) $(LINK_TEST) $(LIST_TEST) $(PROBE)
 	@if [ -z '$(GUI_QTTY)' ]; then echo 'check-gui: needs qtty/, for the snapshot' >&2; \
 	    exit 1; fi
 	BUILD_DIR='$(BUILD_DIR)' sh test/gui_test.sh '$(abspath $(HULL))' '$(abspath $(GUI_BIN))' \
