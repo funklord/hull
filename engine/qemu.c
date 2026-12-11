@@ -2901,6 +2901,28 @@ static int write_map(const char *path, const char *format, unsigned id)
 	return written == (ssize_t)n;
 }
 
+/* Whether a chown in the guest is to hold in the machine's volumes: under
+ * an overlay, as on chroot, where each it may write is of a group the
+ * user's range maps. In one that is not -- a shared tree's, by its setgid
+ * bit -- every chown is refused, EPERM, under the range, where under the
+ * one uid it is taken and nothing kept of it, which tar and dpkg lean on. */
+static int volumes_given(const hull_machine *m)
+{
+	int any = 0;
+
+	for (unsigned i = 0u; m->overlay && i < m->volume_count; i++) {
+		struct stat st;
+
+		if (m->volume_readonly[i] || m->volume_block[i] != NULL || m->volume_host[i] == NULL)
+			continue;
+		if (stat(m->volume_host[i], &st) != 0 ||
+		    !hull_id_mapped(1, (unsigned long)st.st_gid, getuid(), getgid(), 1))
+			return 0;
+		any = 1;
+	}
+	return any;
+}
+
 /* Fork qemu for `m`, with `cid` for its vsock device. Its stdout and
  * stderr go to qemu.log. */
 static const char *display_monitor(const hull_machine *m);
@@ -3645,10 +3667,10 @@ static pid_t spawn(hull_machine *m, const char *kernel, const char *modules_dir,
 		_exit(127);
 	}
 	/* The child unshared its user namespace and waits: map the user's
-	 * subordinate range into it from outside, under an overlay, as chroot
-	 * does: a stored tree's owners are to be given back, an export is to
-	 * keep what the guest gives, and a database gives its data's volume to
-	 * its own user. Where the host grants the user a range, so a chown
+	 * subordinate range into it from outside, where a stored tree's owners
+	 * are to be given back, an export is to keep what the guest gives, or a
+	 * database gives its data's volume to its own user (volumes_given).
+	 * Where the host grants the user a range, so a chown
 	 * inside to one of those ids works; else let the child map its one uid.
 	 * A fork that failed, or a child gone before it said anything, leaves
 	 * nothing to map and the launch fails below. */
@@ -3658,7 +3680,7 @@ static pid_t spawn(hull_machine *m, const char *kernel, const char *modules_dir,
 		char hello = 0;
 
 		if (read(ready[0], &hello, 1u) == 1) {
-			char said = (m->overlay || m->owners != NULL || m->export != NULL) &&
+			char said = (volumes_given(m) || m->owners != NULL || m->export != NULL) &&
 			            hull_map_many(pid, uid, gid) ? 'M' : 'S';
 
 			m->many = said == 'M';
