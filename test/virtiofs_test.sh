@@ -43,6 +43,8 @@ host() { # COMMAND...
 		DOCKER_HOST="unix://$root/none.sock" HULL_CORE_IDLE=1 HULL_VIRTIOFSD="$daemon" "$@"
 }
 # on NAME ENTRIES... SCRIPT: a machine of the host's tree, its script run by sh.
+# Its output passed on line by line: a case waiting for a line, the killed
+# machine's below, saw it only once the machine had ended, grep holding it.
 on() {
 	name=$1
 	entries=$2
@@ -53,7 +55,7 @@ on() {
   (hostname "$name") $entries
   (command "/bin/sh" "$root/$name.sh"))
 CONF
-	host timeout -k 3 ${limit:-90} "$hull" run -f "$root/$name.conf" 2>&1 < /dev/null | grep -v ': emulated: '
+	host timeout -k 3 ${limit:-90} "$hull" run -f "$root/$name.conf" 2>&1 < /dev/null | grep --line-buffered -v ': emulated: '
 }
 fs='(tuning (qemu (share virtiofs)))'
 vols="(volumes (volume (host \"$root/vol\") (guest \"/vol\"))
@@ -268,13 +270,24 @@ done
 host timeout 20 "$hull" kill -s KILL killed > /dev/null 2>&1
 host timeout 20 "$hull" stop --timeout 1 killed > /dev/null 2>&1
 wait "$killed" 2> /dev/null
+# This run's daemons only: a socket path is relative to its machine's
+# directory, under $root, so another run's or another user's virtiofsd,
+# on this host at the same time, is told apart by its working directory.
+ours() {
+	ps -eo pid=,args= | grep '[v]irtiofsd' | while read -r pid args; do
+		case $(readlink "/proc/$pid/cwd" 2> /dev/null) in
+		"$root"/*) printf '%s %s\n' "$pid" "$args" | cut -c1-100 ;;
+		*) case $args in *"$root"*) printf '%s %s\n' "$pid" "$args" | cut -c1-100 ;; esac ;;
+		esac
+	done
+}
 n=0
-until [ -z "$(ps -eo args= | grep "[v]irtiofsd.*$root\|[v]irtiofsd --socket-path=vfs-")" ] || [ "$n" -ge 20 ]; do
+until [ -z "$(ours)" ] || [ "$n" -ge 20 ]; do
 	n=$((n + 1))
 	sleep 0.5
 done
 cases=$((cases + 1))
-left=$(ps -eo pid=,args= | grep '[v]irtiofsd --socket-path=vfs-' | cut -c1-100)
+left=$(ours)
 [ -z "$left" ] || fail 'a daemon outlived its machine' "$left"
 # And the directories they were in, their sockets by name.
 n=0
