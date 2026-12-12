@@ -109,6 +109,9 @@ struct new_machine {
 	 * file, which the caller makes. Either replaces `source`. */
 	QString     installer;
 	int         disk_gigabytes = 0;
+	/* `command` is New's, written to keep up a machine whose image's own
+	 * command is a lone shell (is_lone_shell), and the file says why. */
+	bool        kept_up = false;
 };
 
 /*
@@ -129,6 +132,23 @@ QString spec_text(const new_machine &machine, QString *why);
  * verdict rather than a refusal.
  */
 QStringList planner_refusals(const QString &hull, const QString &text, const QString &dir, bool *asked);
+
+/*
+ * The command `text` would run, as `hull plan --resolved` finds it in a
+ * file in `dir` -- an image's own where the file names none -- each word
+ * as written; empty where the planner cannot be asked or names none.
+ */
+QStringList resolved_command(const QString &hull, const QString &text, const QString &dir);
+
+/* The words of `text`'s (command ...), each as written; empty for none. */
+QStringList command_in(const QString &text);
+
+/*
+ * Whether `command` is a shell given no script: sh, bash and the like,
+ * alone or with -l or -i. A machine's command has no terminal, so such a
+ * one reads its end of input and ends at once -- debian:13's `bash`.
+ */
+bool is_lone_shell(const QStringList &command);
 
 /* A PC's backend, whose machine New makes of its own media: pc, qemu's,
  * or virtualbox, VirtualBox's (virtualbox-pc). */

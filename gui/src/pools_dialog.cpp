@@ -5,6 +5,7 @@
 #include "pools_dialog.h"
 
 #include <QDialogButtonBox>
+#include <QDir>
 #include <QHBoxLayout>
 #include <QHeaderView>
 #include <QJsonArray>
@@ -28,6 +29,18 @@ static QString cell(const QJsonValue &value)
 	if (value.isDouble())
 		return QString::number(value.toDouble(), 'f', 0);
 	return QStringLiteral("-");
+}
+
+/* Where the core reads pools from, as engine/hw.c finds it, ~ for home. */
+static QString pools_path()
+{
+	const QString config = qEnvironmentVariable("XDG_CONFIG_HOME");
+	const QString path = (config.isEmpty() ? QDir::homePath() + QStringLiteral("/.config") : config) +
+	                     QStringLiteral("/hull/pools.conf");
+
+	return path.startsWith(QDir::homePath() + QLatin1Char('/'))
+	           ? QStringLiteral("~") + path.mid(QDir::homePath().size())
+	           : path;
 }
 
 pools_dialog::pools_dialog(const QString &hull_program, QWidget *parent)
@@ -91,7 +104,7 @@ pools_dialog::pools_dialog(const QString &hull_program, QWidget *parent)
 	connect(close, &QDialogButtonBox::rejected, this, &QDialog::reject);
 
 	QVBoxLayout *layout = new QVBoxLayout(this);
-	layout->addWidget(new QLabel(QStringLiteral("Pools, from pools.conf:")));
+	layout->addWidget(new QLabel(QStringLiteral("Pools, from %1:").arg(pools_path())));
 	layout->addWidget(pools, 1);
 	layout->addWidget(new QLabel(QStringLiteral("Leases the core holds:")));
 	layout->addWidget(leases, 1);
@@ -160,6 +173,11 @@ void pools_dialog::reload()
 		for (int c = 0; c < l.tree->columnCount(); c++)
 			l.tree->resizeColumnToContents(c);
 	}
+	/* An empty list says what would fill it, not only that it is empty. */
+	if (pools->topLevelItemCount() == 0 && said->text().isEmpty())
+		said->setText(QStringLiteral("No pools yet. A pool is a set of boards or test machines a run "
+		                             "reserves (hull run --wait, hull reserve); %1 names them, as "
+		                             "the README's board section shows.").arg(pools_path()));
 	reload_boards();
 }
 

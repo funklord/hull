@@ -179,6 +179,14 @@ keys "$dir" "b'\\x1bOR'" "b'\\r'"
 cases=$((cases + 1))
 [ "$(stat -c %Y "$dir/settings.conf")" = "$(date -d '2020-01-01' +%s)" ] ||
 	fail "Settings untouched wrote the file" "$(cat "$dir/settings.conf")"
+# Command, the System page's third field, shown as a shell line: Up from
+# /probe to sleep infinity, written as the spec's strings; Up again to
+# Default, the image's own, the form taken out. The file then put back.
+keys "$dir" "b'\\x1bOR'" "b'\\t'" "b'\\t'" "b'\\x1b[A'" "b'\\r'"
+has "$(cat "$dir/settings.conf")" '^  \(command "sleep" "infinity"\)\)$' "Settings wrote the command chosen, as strings"
+keys "$dir" "b'\\x1bOR'" "b'\\t'" "b'\\t'" "b'\\x1b[A'" "b'\\r'"
+refute "$(cat "$dir/settings.conf")" '\(command' "Settings' Default command takes the form out"
+cp "$dir/settings/orig.conf" "$dir/settings.conf"
 # A screen for the container -- Display, its first field, Down once to
 # window -- refused by the planner on OK, said there, the file untouched.
 keys "$dir" "b'\\x1bOR'" "b'\\x1b[Z'" "b'\\x1b[C'" "b'\\t'" "b'\\x1b[B'" "b'\\r'"
@@ -356,6 +364,19 @@ has "$(cat "$XDG_CONFIG_HOME/hull/hull-gui.conf" 2>&1)" '^removed=.*/gui-n-clone
 cases=$((cases + 1))
 [ -f "$dir/home/hull/gui-n-clone/hull.conf" ] ||
 	fail "Remove Only deleted the clone's folder" "$(ls "$dir/home/hull" 2>&1)"
+# Delete All Files on a machine that has run and exited, which the core
+# still lists: started by Ctrl+S, its command ending at once, then Remove
+# from the list's menu, Tab to Delete All Files and Space. Its folder goes
+# to the trash; it had been refused as running, with Stop greyed.
+mkdir -p "$dir/home/hull/gui-x/rootfs"
+cp "$probe" "$dir/home/hull/gui-x/rootfs/probe"
+printf '%s\n' '(machine (hostname "gui-x") (source "dir:./rootfs") (command "/probe" "say" "x"))' \
+	> "$dir/home/hull/gui-x/hull.conf"
+keys "$dir/newm" "b'gui-x'" "b'\\x13'" "b'\\x1b[21;2~'" "b'\\x1b[B'" "b'\\x1b[B'" "b'\\x1b[B'" "b'\\x1b[B'" "b'\\x1b[B'" "b'\\r'" "b'\\t'" "b' '"
+refute "$out" 'is running: stop it' "Delete All Files takes an exited machine"
+cases=$((cases + 1))
+[ ! -e "$dir/home/hull/gui-x" ] ||
+	fail "Delete All Files left an exited machine's folder" "$(ls "$dir/home/hull" 2>&1)"
 # Add (Ctrl+O): on a terminal a path asked for, the file then listed.
 printf '%s\n' '(machine (hostname "gui-add") (source "dir:./rootfs") (command "/probe" "say" "added"))' \
 	> "$dir/add.conf"
@@ -609,7 +630,7 @@ has "$(timeout 10 "$hull" ps 2>&1)" 'gui-da .*running' "the core runs it again"
 # Usage (Alt+U): its CPU time and resident memory, from the core's stats.
 keys "$dir" "b'gui-da'" "b'\\x1bu'" -- d.conf
 has "$out" 'CPU +[0-9]+\.[0-9]+ s' "the Usage tab says the CPU time"
-has "$out" 'Memory +[0-9]+ bytes resident' "and the memory"
+has "$out" 'Memory +[0-9.]+ [KMGT]?i?B \([0-9]+ bytes\) resident' "and the memory, readable and exact"
 # Output (Alt+O): the core's log of a machine started outside the window,
 # followed.
 keys "$dir" "b'gui-da'" "b'\\x1bo'" -- d.conf

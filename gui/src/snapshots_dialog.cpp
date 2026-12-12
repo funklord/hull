@@ -157,7 +157,9 @@ void snapshots_dialog::run(const QStringList &arguments)
 	busy = new QProcess(this);
 	busy->setProcessChannelMode(QProcess::MergedChannels);
 	busy->setStandardInputFile(QProcess::nullDevice());
-	log->appendPlainText(QStringLiteral("$ hull ") + arguments.join(QLatin1Char(' ')));
+	/* Its output on the lines after, as a terminal shows it. */
+	log->appendPlainText(QStringLiteral("$ hull ") + arguments.join(QLatin1Char(' ')) +
+	                     QLatin1Char('\n'));
 	connect(busy, &QProcess::readyRead, this, [this]() {
 		log->moveCursor(QTextCursor::End);
 		log->insertPlainText(QString::fromUtf8(busy->readAll()));

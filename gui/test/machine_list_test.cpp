@@ -132,6 +132,14 @@ int main(int argc, char **argv)
 		                                                       QDir::Files | QDir::Hidden)
 		          .isEmpty(),
 		      "and its file gone");
+		check(resolved_command(hull, QStringLiteral("(machine (source \"dir:./rootfs\") (command \"/bin/sh\" \"-l\"))\n"),
+		                       scratch + QStringLiteral("/plain")) ==
+		          QStringList({ QStringLiteral("/bin/sh"), QStringLiteral("-l") }),
+		      "the planner's resolved command read");
+		check(resolved_command(scratch + QStringLiteral("/no-hull"), QStringLiteral("(machine)\n"),
+		                       scratch + QStringLiteral("/plain"))
+		          .isEmpty(),
+		      "no planner, no command");
 	}
 	/* Every state the engines and the core report, live or ended, and
 	 * nothing both: a vm booting (created) or a guest ignoring its
@@ -256,6 +264,32 @@ int main(int argc, char **argv)
 		      "a written VirtualBox PC plans as virtualbox-pc's", vbox);
 		check(vbox.contains(QStringLiteral("(medium (type disk) (source \"image:./disk.vdi\"))")),
 		      "its new disk a VDI", vbox);
+	}
+
+	/* A lone shell, which a machine's command cannot use, told from a
+	 * shell given work; and New's keep-up written with why. */
+	{
+		check(is_lone_shell({ QStringLiteral("bash") }), "bash alone is a lone shell");
+		check(is_lone_shell({ QStringLiteral("/bin/sh"), QStringLiteral("-l") }), "/bin/sh -l is too");
+		check(!is_lone_shell({ QStringLiteral("sh"), QStringLiteral("-c"), QStringLiteral("x") }),
+		      "sh -c x is not");
+		check(!is_lone_shell({ QStringLiteral("nginx") }), "nginx is not");
+		check(!is_lone_shell({}), "no command is not");
+		check(command_in(QStringLiteral("(machine (source \"x\") (command \"a b\" \"c\\\"d\"))")) ==
+		          QStringList({ QStringLiteral("a b"), QStringLiteral("c\\\"d") }),
+		      "command_in reads each word as written");
+
+		new_machine m;
+		QString     why;
+
+		m.source = QStringLiteral("debian:13");
+		m.command = { QStringLiteral("sleep"), QStringLiteral("infinity") };
+		m.kept_up = true;
+		const QString text = spec_text(m, &why);
+
+		check(text.contains(QStringLiteral("; its image's command is a shell")) &&
+		          text.contains(QStringLiteral("(command \"sleep\" \"infinity\")")),
+		      "a kept-up machine's file says why", text);
 	}
 
 	/* What the writer refuses, each with a reason. */

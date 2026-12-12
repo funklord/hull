@@ -8,12 +8,15 @@
 #include <QComboBox>
 #include <QDialogButtonBox>
 #include <QDir>
+#include <QEventLoop>
 #include <QFile>
 #include <QFileInfo>
 #include <QFormLayout>
 #include <QLabel>
 #include <QLineEdit>
+#include <QMessageBox>
 #include <QProcess>
+#include <QProgressDialog>
 #include <QSpinBox>
 #include <QStandardItemModel>
 #include <QVBoxLayout>
@@ -118,6 +121,14 @@ new_machine_dialog::new_machine_dialog(const QString &hull_path, const QStringLi
 	source->addItem(QStringLiteral("dir:./rootfs"));
 	for (const QString &image : images)
 		source->addItem(image);
+	/* A store with nothing in it offers an image to fetch, so a first
+	 * machine needs no word of the spec: OK then offers the pull. */
+	if (images.isEmpty())
+		source->addItem(QStringLiteral("debian:13"));
+	source->setToolTip(QStringLiteral("An image, as a registry names it (debian:13, "
+	                                  "ghcr.io/owner/name:tag), fetched if the store has "
+	                                  "not got it; or dir:PATH, a folder holding a root "
+	                                  "filesystem, relative to the machine's folder"));
 	if (!chosen.isEmpty())
 		source->setCurrentText(chosen);
 	backend = new QComboBox;
@@ -277,6 +288,47 @@ new_machine_dialog::new_machine_dialog(const QString &hull_path, const QStringLi
 	layout->addWidget(buttons);
 }
 
+bool new_machine_dialog::pull(const QString &image)
+{
+	problem->clear();
+	if (QMessageBox::question(this, QStringLiteral("Pull"),
+	                          QStringLiteral("%1 is not in the store yet.\n\nFetch it from its "
+	                                         "registry now (hull pull %1)?").arg(image)) !=
+	    QMessageBox::Yes)
+		return false;
+
+	QProcess        fetch;
+	QProgressDialog progress(QStringLiteral("Fetching %1...").arg(image), QStringLiteral("Cancel"),
+	                         0, 0, this);
+	QEventLoop      wait;
+
+	progress.setWindowTitle(QStringLiteral("Pull"));
+	progress.setWindowModality(Qt::WindowModal);
+	progress.setMinimumDuration(0);
+	fetch.setProcessChannelMode(QProcess::MergedChannels);
+	fetch.setStandardInputFile(QProcess::nullDevice());
+	connect(&fetch, &QProcess::readyRead, &progress, [&fetch, &progress, image]() {
+		/* Its newest line under the name, as the layers come. */
+		const QStringList said = QString::fromUtf8(fetch.readAll()).trimmed().split(QLatin1Char('\n'));
+
+		if (!said.last().isEmpty())
+			progress.setLabelText(QStringLiteral("Fetching %1...\n%2").arg(image, said.last().left(80)));
+	});
+	connect(&fetch, &QProcess::finished, &wait, &QEventLoop::quit);
+	connect(&fetch, &QProcess::errorOccurred, &wait, &QEventLoop::quit);
+	connect(&progress, &QProgressDialog::canceled, &fetch, &QProcess::kill);
+	fetch.start(hull, { QStringLiteral("pull"), image });
+	if (fetch.state() != QProcess::NotRunning)
+		wait.exec();
+	progress.reset();
+	if (fetch.exitStatus() != QProcess::NormalExit || fetch.exitCode() != 0) {
+		problem->setText(QStringLiteral("hull pull %1 failed: %2")
+		                     .arg(image, QString::fromUtf8(fetch.readAll()).trimmed().right(300)));
+		return false;
+	}
+	return true;
+}
+
 void new_machine_dialog::accept()
 {
 	new_machine machine;
@@ -285,6 +337,13 @@ void new_machine_dialog::accept()
 	const QString path = dir + QStringLiteral("/hull.conf");
 
 	machine.hostname = name->text().trimmed();
+	/* No name and no folder of its own would write ~/hull/hull.conf, a
+	 * machine named for the home of them all. */
+	if (machine.hostname.isEmpty() && dir == QDir(machines_home()).absolutePath()) {
+		problem->setText(QStringLiteral("Give the machine a name"));
+		name->setFocus();
+		return;
+	}
 	machine.source = source->currentText().trimmed();
 	machine.backend = backend->currentData().toString();
 	machine.command = QProcess::splitCommand(command->text());
@@ -306,7 +365,7 @@ void new_machine_dialog::accept()
 		}
 	}
 
-	const QString text = spec_text(machine, &why);
+	QString text = spec_text(machine, &why);
 
 	if (text.isEmpty()) {
 		problem->setText(why);
@@ -326,14 +385,36 @@ void new_machine_dialog::accept()
 	 * does not have -- a screen a container cannot show -- said here, with
 	 * nothing made, rather than at Start. A planner that cannot be asked
 	 * gives no verdict. */
-	bool              asked = false;
-	const QStringList refused = planner_refusals(hull, text, dir, &asked);
+	bool        asked = false;
+	QStringList refused = planner_refusals(hull, text, dir, &asked);
+
+	/* An image the store has not got, fetched here on a yes, as Images'
+	 * Pull would, rather than sending the user to a terminal for it. */
+	if (asked && refused.size() == 1 && refused.first().startsWith(QStringLiteral("source.ref.")) &&
+	    refused.first().contains(QStringLiteral("hull pull"))) {
+		if (pull(machine.source))
+			refused = planner_refusals(hull, text, dir, &asked);
+		else if (!problem->text().isEmpty()) {
+			/* The pull's own failure, kept on screen. */
+			QDir().rmdir(dir);
+			return;
+		}
+	}
 
 	if (asked && !refused.isEmpty()) {
 		problem->setText(QStringLiteral("Its engine does not take this: %1")
 		                     .arg(refused.join(QStringLiteral("; "))));
 		QDir().rmdir(dir);
 		return;
+	}
+	/* An image whose command is a lone shell would end as it starts, its
+	 * input no terminal's: a command that keeps it up in its place, in
+	 * the file and said there, so Start gives a machine to open a
+	 * Terminal in, as VirtualBox's does. */
+	if (machine.command.isEmpty() && is_lone_shell(resolved_command(hull, text, dir))) {
+		machine.command = { QStringLiteral("sleep"), QStringLiteral("infinity") };
+		machine.kept_up = true;
+		text = spec_text(machine, &why);
 	}
 	/* The new disk first, so a file is written only naming one there;
 	 * never over a disk that is. */

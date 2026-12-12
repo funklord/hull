@@ -289,6 +289,54 @@ QStringList planner_refusals(const QString &hull, const QString &text, const QSt
 	return refused;
 }
 
+QStringList command_in(const QString &text)
+{
+	static const QRegularExpression word(QStringLiteral("\"((?:[^\"\\\\]|\\\\.)*)\""));
+	QStringList words;
+	auto        it = word.globalMatch(spec_value(text, { QStringLiteral("command") }));
+
+	while (it.hasNext())
+		words << it.next().captured(1);
+	return words;
+}
+
+QStringList resolved_command(const QString &hull, const QString &text, const QString &dir)
+{
+	QTemporaryFile check(dir + QStringLiteral("/.hull-check-XXXXXX.conf"));
+	QProcess       plan;
+	QStringList    words;
+
+	if (!check.open() || check.write(text.toUtf8()) != text.toUtf8().size() || !check.flush())
+		return words;
+	plan.setStandardInputFile(QProcess::nullDevice());
+	plan.setWorkingDirectory(dir);
+	plan.start(hull, { QStringLiteral("plan"), QStringLiteral("--resolved"), QStringLiteral("-f"),
+	                   check.fileName() });
+	if (!plan.waitForFinished(30000) || plan.exitStatus() != QProcess::NormalExit ||
+	    plan.exitCode() != 0)
+		return words;
+	for (const QString &line : QString::fromUtf8(plan.readAllStandardOutput()).split(QLatin1Char('\n')))
+		if (line.startsWith(QStringLiteral("(machine")))
+			return command_in(line);
+	return words;
+}
+
+bool is_lone_shell(const QStringList &command)
+{
+	static const QStringList shells = { QStringLiteral("sh"),  QStringLiteral("bash"),
+		                            QStringLiteral("ash"), QStringLiteral("dash"),
+		                            QStringLiteral("zsh"), QStringLiteral("ksh"),
+		                            QStringLiteral("mksh"), QStringLiteral("fish") };
+
+	if (command.isEmpty() || !shells.contains(command.first().section(QLatin1Char('/'), -1)))
+		return false;
+	for (int i = 1; i < command.size(); i++)
+		if (command[i] != QStringLiteral("-l") && command[i] != QStringLiteral("-i") &&
+		    command[i] != QStringLiteral("--login"))
+			return false;
+	return true;
+}
+
 QString with_hostname(const QString &text, const QString &hostname)
 {
 	static const QRegularExpression form(QStringLiteral("\\(hostname\\s+\"(?:[^\"\\\\]|\\\\.)*\"\\)"));
@@ -487,6 +535,10 @@ QString spec_text(const new_machine &machine, QString *why)
 
 		for (const QString &arg : machine.command)
 			words << quoted(arg, &ok);
+		if (machine.kept_up)
+			text += QStringLiteral("  ; its image's command is a shell, which would end at once:\n"
+			                       "  ; a machine's command has no terminal. This keeps it up,\n"
+			                       "  ; and Terminal (F7) opens a shell in it.\n");
 		text += QStringLiteral("  (command %1)\n").arg(words.join(QLatin1Char(' ')));
 	}
 	if (!machine.memory.isEmpty())

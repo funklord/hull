@@ -27,6 +27,7 @@
 #include <QComboBox>
 #include <QHBoxLayout>
 #include <QLineEdit>
+#include <QLocale>
 #include <QPushButton>
 #include <QVBoxLayout>
 #include <QCloseEvent>
@@ -115,6 +116,7 @@ main_window::main_window(const QString &hull_program, QWidget *parent)
 	output->setMaximumBlockCount(5000);
 	usage = new QPlainTextEdit;
 	usage->setReadOnly(true);
+	usage->setFont(QFontDatabase::systemFont(QFontDatabase::FixedFont));
 	tabs = new QTabWidget;
 	tabs->addTab(details, QStringLiteral("&Details"));
 	tabs->addTab(output, QStringLiteral("&Output"));
@@ -949,9 +951,17 @@ void main_window::show_details()
 	QString   text;
 
 	if (i < 0 || i >= rows.size()) {
-		details->setPlainText(QStringLiteral("No machine. Add a hull.conf with Machine > Add, "
-		                                     "or start one with `hull run`: the core's are "
-		                                     "listed here whoever started them."));
+		/* What a first start sees: lines short enough for the pane, which
+		 * does not wrap, and the first step first. */
+		details->setPlainText(QStringLiteral(
+		    "No machine yet.\n"
+		    "\n"
+		    "New (Ctrl+N) makes one, from an image or a folder:\n"
+		    "  an image such as debian:13 is fetched when New asks,\n"
+		    "  or under Store > Images > Pull;\n"
+		    "  a folder holding a root filesystem is dir:PATH.\n"
+		    "Add (Ctrl+O) lists a hull.conf you have already.\n"
+		    "A machine started by `hull run` is listed here too."));
 		return;
 	}
 	const row &r = rows[i];
@@ -1189,9 +1199,13 @@ void main_window::ask_stats()
 {
 	const int i = current();
 
-	if (i < 0 || i >= rows.size() || !rows[i].is_held ||
-	    rows[i].held.state != QStringLiteral("running"))
+	if (i < 0 || i >= rows.size())
 		return;
+	/* A stopped machine's last figures would read as its present ones. */
+	if (!rows[i].is_held || rows[i].held.state != QStringLiteral("running")) {
+		usage->setPlainText(QStringLiteral("Shown while the machine runs."));
+		return;
+	}
 	const QString id = rows[i].id;
 	core_request *request = core_request::send(this, "(5:stats", id, QByteArray(), 5000);
 
@@ -1209,12 +1223,16 @@ void main_window::ask_stats()
 			           .arg(100.0 * (double)(cpu - last_cpu) / (double)(at - last_at), 0, 'f', 1);
 		last_cpu = cpu;
 		last_at = at;
-		usage->setPlainText(QStringLiteral("CPU     %1 s%2\nIO      %3 bytes\nMemory  %4 "
-		                                   "bytes resident (Pss)\n")
+		/* Sizes as a person reads them, the exact count after. */
+		auto size = [](qint64 bytes) {
+			return QStringLiteral("%1 (%2 bytes)").arg(QLocale().formattedDataSize(bytes)).arg(bytes);
+		};
+		usage->setPlainText(QStringLiteral("CPU     %1 s%2\nIO      %3\nMemory  %4 "
+		                                   "resident (Pss)\n")
 		                        .arg((double)cpu / 1e6, 0, 'f', 2)
 		                        .arg(rate)
-		                        .arg(io)
-		                        .arg(memory));
+		                        .arg(size(io))
+		                        .arg(size(memory)));
 	});
 	connect(request, &core_request::finished, this,
 	        [this](core_request::outcome how, const QString &reason) {
@@ -1660,7 +1678,10 @@ void main_window::remove_machine()
 		if (i < 0)
 			return;
 		if (ask.clickedButton() == delete_all) {
-			if (rows[i].run != nullptr || rows[i].is_held) {
+			/* Live only: an ended machine the core still lists, until its
+			 * frontend goes, has nothing running on its files. */
+			if (rows[i].run != nullptr ||
+			    (rows[i].is_held && !state_ended(rows[i].held.state))) {
 				say(QStringLiteral("%1 is running: stop it before deleting its files")
 				        .arg(id));
 				return;
@@ -1781,12 +1802,24 @@ void main_window::start()
 	});
 	connect(run, &QProcess::finished, this, [this, run, row_of](int code, QProcess::ExitStatus) {
 		row *r = row_of();
-		const QByteArray said = QStringLiteral("[hull run exited %1]\n").arg(code).toUtf8();
+		QByteArray said = QStringLiteral("[hull run exited %1]\n").arg(code).toUtf8();
 
 		run->deleteLater();
 		if (r != nullptr) {
 			r->run = nullptr;
 			r->output += said;
+			/* A shell as the command reads no terminal's input, and so
+			 * ends as it starts: said, with the way to a machine that
+			 * stays up. New writes that way for an image of one. */
+			if (code == 0 && is_lone_shell(command_in(r->resolved))) {
+				const QByteArray why =
+				    "Its command, a shell, ended at once: a machine's command has no terminal. "
+				    "Give it one that stays up, (command \"sleep\" \"infinity\") in hull.conf "
+				    "(Edit, F4), then Start and Terminal (F7).\n";
+
+				r->output += why;
+				said += why;
+			}
 			if (current() >= 0 && current() < rows.size() && &rows[current()] == r)
 				output->appendPlainText(QString::fromUtf8(said).trimmed());
 		}

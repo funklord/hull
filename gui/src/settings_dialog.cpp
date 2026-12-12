@@ -64,6 +64,14 @@ settings_dialog::settings_dialog(const QString &file_path, bool pc, const QStrin
 	    { QStringLiteral("1"), QStringLiteral("2"), QStringLiteral("4"), QStringLiteral("6"),
 	      QStringLiteral("8") },
 	    true, false);
+	/* What it runs, New's Command again: Default is the image's own. A
+	 * PC or a phone boots and runs nothing of the file's. */
+	if (!pc && spec_value(text, { QStringLiteral("backend") }) != QStringLiteral("mobile") &&
+	    !spec_value(text, { QStringLiteral("source") }).startsWith(QStringLiteral("\"android:")) &&
+	    !spec_value(text, { QStringLiteral("source") }).startsWith(QStringLiteral("\"cuttlefish:")) &&
+	    !spec_value(text, { QStringLiteral("source") }).startsWith(QStringLiteral("\"phone:")))
+		add(QStringLiteral("&Command:"), { QStringLiteral("command") },
+		    { QStringLiteral("sleep infinity") }, true, false, true);
 	page(QStringLiteral("Network"));
 	add(QStringLiteral("&Network:"), { QStringLiteral("network") },
 	    { QStringLiteral("nat"), QStringLiteral("none") }, false, false);
@@ -298,15 +306,26 @@ void settings_dialog::page(const QString &title)
 }
 
 void settings_dialog::add(const QString &label, const QStringList &path, const QStringList &choices,
-                          bool editable, bool quoted)
+                          bool editable, bool quoted, bool words)
 {
 	auto   *box = new QComboBox;
-	field   f{ path, box, spec_value(text, path), quoted };
+	field   f{ path, box, spec_value(text, path), quoted, words, QString() };
 	QString shown = f.was;
 
 	if (quoted && shown.size() >= 2 && shown.startsWith(QLatin1Char('"')) &&
 	    shown.endsWith(QLatin1Char('"')))
 		shown = shown.mid(1, shown.size() - 2);
+	/* Strings as a shell line, a word with a space in quotes, as
+	 * QProcess::splitCommand reads it back. */
+	if (words && !f.was.isEmpty()) {
+		QStringList line;
+
+		for (const QString &word : command_in(QStringLiteral("(machine (command %1))").arg(f.was)))
+			line << (word.contains(QLatin1Char(' ')) || word.isEmpty() ? QLatin1Char('"') + word + QLatin1Char('"')
+			                                                           : word);
+		shown = line.join(QLatin1Char(' '));
+	}
+	f.shown = shown;
 	box->addItem(default_choice);
 	box->addItems(choices);
 	box->setEditable(editable);
@@ -549,9 +568,21 @@ void settings_dialog::accept()
 		QString chosen = f.box->currentText().trimmed();
 		QString value;
 
+		/* Untouched words keep their spelling: the line shown is not
+		 * the text the file holds. */
+		if (f.words && chosen == f.shown)
+			continue;
 		if (chosen.isEmpty() || chosen == default_choice)
 			value = QString();
-		else if (f.quoted)
+		else if (f.words) {
+			QStringList quoted;
+
+			for (QString word : QProcess::splitCommand(chosen))
+				quoted << QLatin1Char('"') + word.replace(QLatin1Char('\\'), QStringLiteral("\\\\"))
+				                              .replace(QLatin1Char('"'), QStringLiteral("\\\"")) +
+				              QLatin1Char('"');
+			value = quoted.join(QLatin1Char(' '));
+		} else if (f.quoted)
 			value = QLatin1Char('"') + QString(chosen).replace(QLatin1Char('\\'), QStringLiteral("\\\\"))
 			                               .replace(QLatin1Char('"'), QStringLiteral("\\\"")) +
 			        QLatin1Char('"');

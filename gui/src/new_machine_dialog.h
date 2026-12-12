@@ -32,6 +32,10 @@ public:
 	void accept() override;
 
 private:
+	/* `image` fetched into the store, once the user agrees, its progress
+	 * shown; whether the store has it now. */
+	bool pull(const QString &image);
+
 	QString    hull;
 	QLineEdit *name;
 	QLineEdit *folder;

@@ -47,6 +47,8 @@ private:
 		QComboBox  *box;
 		QString     was;      /* the value as the file wrote it, "" for none */
 		bool        quoted;   /* a string in the file, "2G" */
+		bool        words = false;  /* strings, shown as a shell line: (command ...) */
+		QString     shown;    /* for words, the line first shown */
 	};
 
 	/* The page `title` the rows after it go on, as VirtualBox's Settings
@@ -54,7 +56,7 @@ private:
 	 * Folders. */
 	void page(const QString &title);
 	void add(const QString &label, const QStringList &path, const QStringList &choices,
-	         bool editable, bool quoted);
+	         bool editable, bool quoted, bool words = false);
 	/* A form of records, `key`'s -- (media ...), (ports ...), (volumes
 	 * ...) -- listed one a line as `describe` says, with `adds` and a
 	 * Remove beside it; written back whole where the list changed. */
