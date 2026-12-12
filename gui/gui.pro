@@ -16,6 +16,7 @@ QT += widgets
 CONFIG += c++17
 CONFIG -= app_bundle
 
+isEmpty(SITU_RUNTIME): SITU_RUNTIME = /usr/share/situc/runtime/c
 isEmpty(HULL_BUILD): error("gui.pro: HULL_BUILD is not set; build with `make gui` from the root")
 DESTDIR = $$HULL_BUILD
 
@@ -35,7 +36,7 @@ PKGCONFIG += gio-unix-2.0 egl
 QT += openglwidgets
 
 ROOT = $$PWD/..
-INCLUDEPATH += $$ROOT/core $$ROOT/agent $$ROOT/sexpr $$HULL_BUILD/gen $$ROOT/situ/runtime/c
+INCLUDEPATH += $$ROOT/core $$ROOT/agent $$ROOT/sexpr $$HULL_BUILD/gen $$SITU_RUNTIME
 LIBS += $$HULL_BUILD/libhull_client.a
 PRE_TARGETDEPS += $$HULL_BUILD/libhull_client.a
 # The version as a header qmake writes, which main.cpp includes, so that a

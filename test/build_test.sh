@@ -159,7 +159,7 @@ check "a step's /dev kept out of its tree" [ -z "$(ls -A "$root/tree/dev")" ]
 cases=$((cases + 1))
 printf 'manifest built %s\n' "$(od -An -v -tx1 "$store/manifests/sha256/$first" |
 	tr -s ' \n' '  ' | sed 's/^ //; s/ $//' | tr a-f A-F)" > "$root/built.vectors"
-verified=$(timeout 300 python3 "$situc" verify "$here/../manifest/manifest.situ" "$root/built.vectors" 2>&1)
+verified=$(timeout 300 "$situc" verify "$here/../manifest/manifest.situ" "$root/built.vectors" 2>&1)
 printf '%s\n' "$verified" | grep -q '^situc: 1 vectors conform to' ||
 	fail "a built manifest is not the schema's" "$verified"
 expect 0 '^  \(provenance \(build \(inputs\) \(parent #[0-9a-f]{64}#\) \(step \(step \(name online\)' \
@@ -275,7 +275,7 @@ over=$(timeout 10 "$hull" images | awk '$1 == "app/over" { sub("sha256:", "", $2
 cases=$((cases + 1))
 printf 'manifest over %s\n' "$(od -An -v -tx1 "$store/manifests/sha256/$over" |
 	tr -s ' \n' '  ' | sed 's/^ //; s/ $//' | tr a-f A-F)" > "$root/over.vectors"
-verified=$(timeout 300 python3 "$situc" verify "$here/../manifest/manifest.situ" "$root/over.vectors" 2>&1)
+verified=$(timeout 300 "$situc" verify "$here/../manifest/manifest.situ" "$root/over.vectors" 2>&1)
 printf '%s\n' "$verified" | grep -q '^situc: 1 vectors conform to' ||
 	fail "a manifest with a laid runtime is not the schema's" "$verified"
 

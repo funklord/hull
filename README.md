@@ -1065,12 +1065,15 @@ you none, apt wants `-o APT::Sandbox::User=root`.
 
 # Building
 
-A C11 compiler, Python 3, and the development files of what `hull pull`
-and the fetches link: `libssl-dev`, `zlib1g-dev`, `libzstd-dev` and
-`liblzma-dev` on Debian. `make test` also runs the `zstd` program.
+A C11 compiler, Python 3, situ's `situc` 1.01 or later (the `situc`
+package), and the development files of what `hull pull` and the fetches
+link: `libssl-dev`, `zlib1g-dev`, `libzstd-dev` and `liblzma-dev` on
+Debian. `make test` also runs the `zstd` program. The build stops, saying
+so, where `situc` is missing or older; `SITUC=` and `SITU_RUNTIME=` name a
+situ checkout instead.
 
 ```sh
-make         # build/hull and its agent; fetches the situ/ submodule the first time
+make         # build/hull and its agent
 fmake        # ./hull, ./hull-agent and ./libnss_hull.so, as fmake.toml describes
 make check   # the style gate, the situ contracts, then the tests
 make check-qemu    # the vm and emu engines, booting real guests

@@ -154,7 +154,7 @@ sys.exit(0 if paths == sorted(set(paths)) else 1)
 ' "$manifest" "$root/manifest.vectors" ||
 	fail "the manifest's entries are not in the order of their paths" ""
 entries=$(grep -c '^entry ' "$root/manifest.vectors")
-verified=$(timeout 300 python3 "$situc" verify manifest/manifest.situ "$root/manifest.vectors" 2>&1)
+verified=$(timeout 300 "$situc" verify manifest/manifest.situ "$root/manifest.vectors" 2>&1)
 printf '%s\n' "$verified" | grep -q "^situc: $((entries + 1)) vectors conform to manifest/manifest.situ" &&
 	[ "$entries" = 15 ] ||
 	fail "the manifest, or one of its $entries entries, is not the schema's" "$verified"
@@ -677,19 +677,19 @@ swapped[32:89], swapped[89:146] = data[89:146], data[32:89]
 open(sys.argv[4], "w").write("pack swapped %s\n" % swapped.hex())
 print(len(data) - 32 - count * 57 - frame)
 ' "$root/one.hull" "$root/pack.vectors" "$root/entries.vectors" "$root/swapped.vectors")
-verified=$(timeout 300 python3 "$situc" verify store/pack.situ "$root/pack.vectors" 2>&1)
+verified=$(timeout 300 "$situc" verify store/pack.situ "$root/pack.vectors" 2>&1)
 cases=$((cases + 1))
 printf '%s\n' "$verified" | grep -q "^situc: 1 vectors conform to store/pack.situ" ||
 	fail "a pack is not store/pack.situ's" "$verified"
-verified=$(timeout 300 python3 "$situc" verify --arg "room=$room" store/pack.situ "$root/entries.vectors" 2>&1)
+verified=$(timeout 300 "$situc" verify --arg "room=$room" store/pack.situ "$root/entries.vectors" 2>&1)
 cases=$((cases + 1))
 printf '%s\n' "$verified" | grep -q "^situc: $(grep -c '' "$root/entries.vectors") vectors conform to store/pack.situ" ||
 	fail "an entry of a pack's index is not store/pack.situ's" "$verified"
-verified=$(timeout 300 python3 "$situc" verify --arg room=1 store/pack.situ "$root/entries.vectors" 2>&1)
+verified=$(timeout 300 "$situc" verify --arg room=1 store/pack.situ "$root/entries.vectors" 2>&1)
 cases=$((cases + 1))
 printf '%s\n' "$verified" | grep -q 'index_entry: frame_outside_data' ||
 	fail "a frame past the data's end conformed to store/pack.situ" "$verified"
-verified=$(timeout 300 python3 "$situc" verify store/pack.situ "$root/swapped.vectors" 2>&1)
+verified=$(timeout 300 "$situc" verify store/pack.situ "$root/swapped.vectors" 2>&1)
 cases=$((cases + 1))
 printf '%s\n' "$verified" | grep -q 'element 1 is not above the one before' ||
 	fail "a pack whose index's digests do not ascend conformed to store/pack.situ" "$verified"
@@ -698,7 +698,7 @@ import sys
 data = bytearray(open(sys.argv[1], "rb").read())
 data[11] = 3
 open(sys.argv[2], "w").write("pack whole %s\n" % data.hex())' "$root/one.hull" "$root/pack2.vectors"
-verified=$(timeout 300 python3 "$situc" verify store/pack.situ "$root/pack2.vectors" 2>&1)
+verified=$(timeout 300 "$situc" verify store/pack.situ "$root/pack2.vectors" 2>&1)
 cases=$((cases + 1))
 ! printf '%s\n' "$verified" | grep -q 'vectors conform' ||
 	fail "a pack of version 3 conformed to store/pack.situ" "$verified"
@@ -767,7 +767,7 @@ timeout 30 python3 -c '
 import sys
 data = open(sys.argv[1], "rb").read()
 open(sys.argv[2], "w").write("pack whole %s\n" % data.hex())' "$root/chunked.hull" "$root/chunked.vectors"
-verified=$(timeout 300 python3 "$situc" verify store/pack.situ "$root/chunked.vectors" 2>&1)
+verified=$(timeout 300 "$situc" verify store/pack.situ "$root/chunked.vectors" 2>&1)
 cases=$((cases + 1))
 printf '%s\n' "$verified" | grep -q '^situc: 1 vectors conform to store/pack.situ' ||
 	fail "a pack of recipes is not store/pack.situ's" "$verified"

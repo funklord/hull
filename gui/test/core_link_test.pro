@@ -9,6 +9,7 @@ QT += core
 CONFIG += c++17 console
 CONFIG -= app_bundle
 
+isEmpty(SITU_RUNTIME): SITU_RUNTIME = /usr/share/situc/runtime/c
 isEmpty(HULL_BUILD): error("core_link_test.pro: HULL_BUILD is not set; build with `make check-gui`")
 DESTDIR = $$HULL_BUILD/test/gui
 # The sources under test compiled as gui.pro ships them, -Os and the
@@ -20,7 +21,7 @@ QMAKE_LFLAGS += -Wl,--gc-sections
 
 ROOT = $$PWD/../..
 INCLUDEPATH += $$PWD/../src $$ROOT/core $$ROOT/agent $$ROOT/sexpr $$HULL_BUILD/gen \
-	$$ROOT/situ/runtime/c
+	$$SITU_RUNTIME
 LIBS += $$HULL_BUILD/libhull_client.a
 PRE_TARGETDEPS += $$HULL_BUILD/libhull_client.a
 

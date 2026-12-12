@@ -1,6 +1,3 @@
-[submodule "situ"]
-	path = situ
-	url = https://github.com/funklord/situ.git
 [submodule "qtty"]
 	path = qtty
 	url = https://github.com/funklord/qtty.git

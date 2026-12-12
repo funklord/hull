@@ -182,7 +182,7 @@ cases=$((cases + 1))
 tree_hex=$(printf '%s\n' "$pulled" | sed -n 's/^.* sha256:\([0-9a-f]\{64\}\)$/\1/p' | tail -1)
 printf 'manifest pulled %s\n' "$(od -An -v -tx1 "$store/manifests/sha256/$tree_hex" | tr -s ' \n' '  ' | sed 's/^ //; s/ $//' | tr a-f A-F)" \
 	> "$root/pulled.vectors"
-verified=$(timeout 300 python3 "$situc" verify "$here/../manifest/manifest.situ" "$root/pulled.vectors" 2>&1)
+verified=$(timeout 300 "$situc" verify "$here/../manifest/manifest.situ" "$root/pulled.vectors" 2>&1)
 printf '%s\n' "$verified" | grep -q '^situc: 1 vectors conform to' ||
 	fail "the pulled manifest is not the schema's" "$verified"
 # A config that names no workdir: `/`, which the schema requires one of.
