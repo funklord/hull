@@ -5,6 +5,7 @@
 #include "machine_list.h"
 
 #include <QDir>
+#include <QFile>
 
 #include <QFileInfo>
 #include <QProcess>
@@ -289,6 +290,17 @@ QStringList planner_refusals(const QString &hull, const QString &text, const QSt
 	return refused;
 }
 
+bool is_windows_disc(const QString &path)
+{
+	static const QRegularExpression label(QStringLiteral("_(X64|X86|A64|ARM64)FRE"));
+	QFile disc(path);
+
+	/* The primary volume descriptor at sector 16, its label at 40. */
+	if (!disc.open(QIODevice::ReadOnly) || !disc.seek(16 * 2048 + 40))
+		return false;
+	return label.match(QString::fromLatin1(disc.read(32))).hasMatch();
+}
+
 QStringList command_in(const QString &text)
 {
 	static const QRegularExpression word(QStringLiteral("\"((?:[^\"\\\\]|\\\\.)*)\""));
@@ -565,6 +577,13 @@ QString spec_text(const new_machine &machine, QString *why)
 	if (is_pc_backend(machine.backend)) {
 		QString pc;
 
+		/* What Windows 11 needs (section 5.0), the CPU's own and the
+		 * state where qemu runs it; VirtualBox's PC keeps its own. */
+		if (machine.guest == QStringLiteral("windows"))
+			pc += machine.backend == QStringLiteral("virtualbox")
+			          ? QStringLiteral(" (machine q35) (tpm true) (firmware uefi-secure)")
+			          : QStringLiteral(" (machine q35) (cpu host) (tpm true) (firmware uefi-secure)"
+			                           " (state \"./\") (nic e1000e)");
 		if (machine.sound)
 			pc += QStringLiteral(" (sound hda)");
 		if (!machine.gpu.isEmpty())

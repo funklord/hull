@@ -11,6 +11,10 @@
 #include <QEventLoop>
 #include <QFile>
 #include <QFileInfo>
+#include <QPushButton>
+#include <QHBoxLayout>
+#include <QGuiApplication>
+#include <QFileDialog>
 #include <QFormLayout>
 #include <QLabel>
 #include <QLineEdit>
@@ -132,10 +136,24 @@ new_machine_dialog::new_machine_dialog(const QString &hull_path, const QStringLi
 	if (!chosen.isEmpty())
 		source->setCurrentText(chosen);
 	backend = new QComboBox;
-	backend->addItem(QStringLiteral("default (ns)"), QString());
-	for (const char *word : { "ns", "vm", "emu", "pc", "dos", "chroot", "docker", "qemu",
-	                          "virtualbox", "mobile" })
-		backend->addItem(QString::fromLatin1(word), QString::fromLatin1(word));
+	/* Each word with what it gives, so the list can be chosen from
+	 * without the spec: the word is what the file says. */
+	backend->addItem(QStringLiteral("default (ns): a container"), QString());
+	static const char *const backends[][2] = {
+		{ "ns", "a container, on this host's kernel" },
+		{ "vm", "a Linux virtual machine, its own kernel" },
+		{ "emu", "a Linux machine of another CPU, emulated" },
+		{ "pc", "a whole PC, from its installer: Windows, a BSD..." },
+		{ "dos", "a DOS PC" },
+		{ "chroot", "ns, by hull's own engine" },
+		{ "docker", "ns, by Docker" },
+		{ "qemu", "vm or emu, by qemu" },
+		{ "virtualbox", "a whole PC, in VirtualBox" },
+		{ "mobile", "an Android phone" },
+	};
+	for (const auto &pair : backends)
+		backend->addItem(QStringLiteral("%1: %2").arg(QString::fromLatin1(pair[0]), QString::fromLatin1(pair[1])),
+		                 QString::fromLatin1(pair[0]));
 	command = new QLineEdit;
 	command->setPlaceholderText(QStringLiteral("/bin/sh -c \"...\"  (no shell: words, quoted)"));
 	memory = new QLineEdit;
@@ -163,6 +181,52 @@ new_machine_dialog::new_machine_dialog(const QString &hull_path, const QStringLi
 	 * a new disk to install on, both in place of a source. */
 	installer = new QLineEdit;
 	installer->setPlaceholderText(QStringLiteral("an installer's .iso, to boot from"));
+	/* Chosen as VirtualBox's is, from a file dialog; typed under qtty,
+	 * where a dialog of files is not drawn. */
+	installer_row = new QWidget;
+	{
+		auto *row = new QHBoxLayout(installer_row);
+
+		row->setContentsMargins(0, 0, 0, 0);
+		row->addWidget(installer, 1);
+		if (QGuiApplication::platformName() != QStringLiteral("offscreen")) {
+			auto *browse = new QPushButton(QStringLiteral("Bro&wse..."));
+
+			connect(browse, &QPushButton::clicked, this, [this]() {
+				const QString chosen = QFileDialog::getOpenFileName(
+				    this, QStringLiteral("Installer disc"), QDir::homePath(),
+				    QStringLiteral("Disc images (*.iso *.ISO *.img);;All files (*)"));
+
+				if (!chosen.isEmpty())
+					installer->setText(chosen);
+			});
+			row->addWidget(browse);
+		}
+	}
+	/* As VirtualBox's New asks a type, and reads it off the disc: a
+	 * Windows of 8 or later wants a PC of UEFI, Secure Boot and a TPM,
+	 * and more memory than the engine's default for an older one. */
+	guest = new QComboBox;
+	guest->addItem(QStringLiteral("another OS, on a plain PC (BIOS)"), QString());
+	guest->addItem(QStringLiteral("Windows 8 to 11 (UEFI, Secure Boot, TPM)"), QStringLiteral("windows"));
+	connect(installer, &QLineEdit::textChanged, this, [this](const QString &path) {
+		if (guest_chosen)
+			return;
+		const bool windows = is_windows_disc(path.trimmed());
+
+		guest->setCurrentIndex(windows ? 1 : 0);
+		/* Shown, as VirtualBox's suggestion is, and the user's to
+		 * change: Windows setup refuses less than this. */
+		if (windows && memory->text().trimmed().isEmpty())
+			memory->setText(QStringLiteral("4G"));
+		if (windows && cpus->value() == 0)
+			cpus->setValue(2);
+		/* Windows 11 refuses a disk under 64 GB; the 32 offered is
+		 * moved up while it is still the offer. */
+		if (windows && disk->value() == 32)
+			disk->setValue(64);
+	});
+	connect(guest, &QComboBox::activated, this, [this]() { guest_chosen = true; });
 	disk = new QSpinBox;
 	disk->setRange(0, 4096);
 	disk->setSuffix(QStringLiteral(" GiB"));
@@ -177,14 +241,24 @@ new_machine_dialog::new_machine_dialog(const QString &hull_path, const QStringLi
 	form->addRow(QStringLiteral("&Folder:"), folder);
 	form->addRow(QStringLiteral("S&ource:"), source);
 	form->addRow(QStringLiteral("&Backend:"), backend);
-	form->addRow(QStringLiteral("&Installer disc:"), installer);
+	form->addRow(QStringLiteral("&Installer disc:"), installer_row);
+	qobject_cast<QLabel *>(form->labelForField(installer_row))->setBuddy(installer);
+	form->addRow(QStringLiteral("&Guest:"), guest);
 	form->addRow(QStringLiteral("New &disk:"), disk);
 	/* A pc's two rows, shown for a pc alone; its source then unused. */
 	auto pc_rows = [this, form]() {
 		const bool pc = is_pc_backend(backend->currentData().toString());
 
-		form->setRowVisible(installer, pc);
+		form->setRowVisible(installer_row, pc);
+		form->setRowVisible(guest, pc);
 		form->setRowVisible(disk, pc);
+		/* What a PC does not take, out of its way: it boots its own
+		 * media and runs no command of the file's, and has no overlay
+		 * or agent for SSH. Its source only where it has no media. */
+		form->setRowVisible(source, !pc || (disk->value() == 0 && installer->text().isEmpty()));
+		form->setRowVisible(command, !pc);
+		form->setRowVisible(overlay, !pc && backend->currentData().toString() != QStringLiteral("mobile"));
+		form->setRowVisible(ssh, !pc && backend->currentData().toString() != QStringLiteral("mobile"));
 		if (pc && disk->value() == 0 && installer->text().isEmpty())
 			disk->setValue(32);
 		/* An installer is watched: a PC is shown, here, unless told. */
@@ -192,7 +266,8 @@ new_machine_dialog::new_machine_dialog(const QString &hull_path, const QStringLi
 			screen->setCurrentIndex(screen->findData(QStringLiteral("local")));
 	};
 	connect(backend, &QComboBox::currentIndexChanged, this, pc_rows);
-	pc_rows();
+	connect(disk, &QSpinBox::valueChanged, this, pc_rows);
+	connect(installer, &QLineEdit::textChanged, this, pc_rows);
 	/* A phone's sources in place of the others while mobile is chosen,
 	 * the others back after; its screen VNC for a Cuttlefish, which draws
 	 * no other. */
@@ -265,8 +340,10 @@ new_machine_dialog::new_machine_dialog(const QString &hull_path, const QStringLi
 
 		form->setRowVisible(gpu, !phone);
 		form->setRowVisible(sound, !phone);
-		form->setRowVisible(overlay, !phone);
-		form->setRowVisible(ssh, !phone);
+		const bool pc = is_pc_backend(backend->currentData().toString());
+
+		form->setRowVisible(overlay, !phone && !pc);
+		form->setRowVisible(ssh, !phone && !pc);
 		if (phone) {
 			gpu->setCurrentIndex(0);
 			sound->setChecked(false);
@@ -276,6 +353,8 @@ new_machine_dialog::new_machine_dialog(const QString &hull_path, const QStringLi
 	};
 	connect(backend, &QComboBox::currentIndexChanged, this, phone_hide);
 	phone_hide();
+	/* After every row is in the form, which it shows and hides. */
+	pc_rows();
 
 	QDialogButtonBox *buttons =
 	    new QDialogButtonBox(QDialogButtonBox::Ok | QDialogButtonBox::Cancel);
@@ -355,6 +434,11 @@ void new_machine_dialog::accept()
 	machine.gpu = gpu->currentData().toString();
 	machine.sound = sound->isChecked();
 	if (is_pc_backend(machine.backend)) {
+		/* Its hidden rows, whatever was in them before pc was chosen. */
+		machine.command.clear();
+		machine.overlay = false;
+		machine.ssh = false;
+		machine.guest = guest->currentData().toString();
 		machine.installer = installer->text().trimmed();
 		machine.disk_gigabytes = disk->value();
 		if (!machine.installer.isEmpty())

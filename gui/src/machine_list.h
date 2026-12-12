@@ -112,7 +112,15 @@ struct new_machine {
 	/* `command` is New's, written to keep up a machine whose image's own
 	 * command is a lone shell (is_lone_shell), and the file says why. */
 	bool        kept_up = false;
+	/* A pc's guest, as VirtualBox's New asks its type: "windows" for
+	 * Windows 8 to 11 -- q35, UEFI with Secure Boot and a TPM, its state
+	 * kept, as hull setup windows writes it -- or "" for the plain PC. */
+	QString     guest;
 };
+
+/* Whether the disc image at `path` is a Windows installer of 8 or later,
+ * by its volume label, as Microsoft names them: CENA_X64FREE_EN-US_DV9. */
+bool is_windows_disc(const QString &path);
 
 /*
  * `machine` as a hull.conf's text, in the readable syntax of section 4.1:

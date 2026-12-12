@@ -431,7 +431,29 @@ void main_window::build_actions()
 	});
 
 	QMenu   *help = menuBar()->addMenu(QStringLiteral("&Help"));
+	QAction *guide = help->addAction(QStringLiteral("&Guide (README)"));
 	QAction *about = help->addAction(QStringLiteral("About hull-gui..."));
+
+	/* hull's README, the one guide there is: the package's copy, else a
+	 * build tree's beside the program; on a desktop opened by its viewer,
+	 * under qtty named. */
+	connect(guide, &QAction::triggered, this, [this]() {
+		const QString here = QCoreApplication::applicationDirPath();
+
+		for (const QString &path : { QStringLiteral("/usr/share/doc/hull/README.md"),
+		                             here + QStringLiteral("/../share/doc/hull/README.md"),
+		                             here + QStringLiteral("/../../README.md") }) {
+			if (!QFileInfo(path).isFile())
+				continue;
+			const QString found = QFileInfo(path).canonicalFilePath();
+
+			if (on_terminal() || !QDesktopServices::openUrl(QUrl::fromLocalFile(found)))
+				say(QStringLiteral("the guide: %1").arg(found));
+			return;
+		}
+		say(QStringLiteral("no README found: /usr/share/doc/hull/README.md comes with the "
+		                   "hull package"));
+	});
 
 	connect(about, &QAction::triggered, this, [this]() {
 		/* Rich text: the address escaped, or it is read as a tag and
@@ -681,6 +703,16 @@ void main_window::plan_of(int index)
 	QStringList   arguments = { QStringLiteral("plan"), QStringLiteral("-f"), file,
 		                        QStringLiteral("--explain"), QStringLiteral("--resolved") };
 
+	/* A file deleted outside the window, as VirtualBox's inaccessible
+	 * machine: said so, with the way off the list, not as a planner that
+	 * could not start in a folder that is gone. */
+	if (!QFileInfo::exists(file)) {
+		delete plan;
+		rows[index].resolved.clear();
+		rows[index].explain = QStringLiteral("Its file is gone, deleted or moved.\n"
+		                                     "Remove takes it off the list; Add lists it where it is now.");
+		return;
+	}
 	arguments << accept_arguments(rows[index].accepted);
 	plan->setProcessChannelMode(QProcess::MergedChannels);
 	plan->setStandardInputFile(QProcess::nullDevice());
@@ -1296,6 +1328,13 @@ void main_window::add_machine(const QString &given, const QString &name)
 	}
 	save_added(added);
 	rebuild();
+	/* What was added, selected, as VirtualBox selects the machine its New
+	 * made: Start then starts it, not the row that was selected before. */
+	for (int k = 0; k < tree->topLevelItemCount(); k++)
+		if (tree->topLevelItem(k)->data(0, role_file).toString() == file) {
+			tree->setCurrentItem(tree->topLevelItem(k));
+			break;
+		}
 	refresh();
 }
 

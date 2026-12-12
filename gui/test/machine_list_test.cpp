@@ -292,6 +292,37 @@ int main(int argc, char **argv)
 		      "a kept-up machine's file says why", text);
 	}
 
+	/* A Windows disc told by its volume label, and its PC written as
+	 * Windows 11 needs it. */
+	{
+		auto disc = [&](const char *label) {
+			QFile out(scratch + QStringLiteral("/disc.iso"));
+			QByteArray sector(17 * 2048, '\0');
+
+			sector.replace(16 * 2048 + 40, 32, QByteArray(label).leftJustified(32, ' '));
+			out.open(QIODevice::WriteOnly | QIODevice::Truncate);
+			out.write(sector);
+			out.close();
+			return is_windows_disc(out.fileName());
+		};
+		check(disc("CENA_X64FREE_EN-US_DV9"), "a Windows 11 disc's label is Windows");
+		check(!disc("virtio-win-0.1.302"), "virtio-win's is not");
+		check(!is_windows_disc(scratch + QStringLiteral("/no-such.iso")), "no disc is not");
+		QFile::remove(scratch + QStringLiteral("/disc.iso"));
+
+		new_machine m;
+		QString     why;
+
+		m.backend = QStringLiteral("pc");
+		m.disk_gigabytes = 64;
+		m.guest = QStringLiteral("windows");
+		const QString text = spec_text(m, &why);
+
+		check(text.contains(QStringLiteral("(tuning (pc (machine q35) (cpu host) (tpm true) "
+		                                   "(firmware uefi-secure) (state \"./\") (nic e1000e)))")),
+		      "a Windows PC written as Windows 11 needs", text + why);
+	}
+
 	/* What the writer refuses, each with a reason. */
 	{
 		new_machine m;

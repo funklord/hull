@@ -50,6 +50,9 @@ private:
 	QComboBox *gpu;
 	QCheckBox *sound;
 	QLineEdit *installer;
+	QWidget   *installer_row;
+	QComboBox *guest;
+	bool       guest_chosen = false;  /* the user picked a guest: not read off the disc */
 	QSpinBox  *disk;
 	QLabel    *problem;
 	QString    file;

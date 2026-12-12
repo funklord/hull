@@ -42,6 +42,11 @@ override_dh_auto_install:
 override_dh_auto_clean:
 	$(MAKE) deb-clean DEB_BUILD_DIR='$(DEB_BUILD_DIR)'
 
+# The README is hull-gui's Help > Guide, opened by the desktop's viewer,
+# which reads Markdown and not gzip.
+override_dh_compress:
+	dh_compress -XREADME.md
+
 # The suites are `make test` and the check- targets: they start machines,
 # which a package build has no business doing.
 override_dh_auto_test:
