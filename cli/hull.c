@@ -2406,6 +2406,38 @@ static int reading_unseen(int master)
 	return tcgetattr(master, &t) == 0 && (t.c_lflag & ECHO) == 0;
 }
 
+/* What a command wrote on its terminal, said on stderr as text: its
+ * control sequences (age's ESC [F ESC [K, which moves up and clears a
+ * line) and carriage returns left out, since stderr may be a window's
+ * output and not a terminal; the line it is on is kept in `line`, as
+ * the prompt. `escape` carries a sequence across reads. */
+static void say_plain(const char *chunk, size_t length, int *escape, char *line, size_t cap,
+                      size_t *said)
+{
+	for (size_t k = 0u; k < length; k++) {
+		unsigned char c = (unsigned char)chunk[k];
+
+		if (*escape == 1) {
+			*escape = c == '[' ? 2 : 0;
+			continue;
+		}
+		if (*escape == 2) {
+			if (c >= 0x40 && c <= 0x7e)
+				*escape = 0;
+			continue;
+		}
+		if (c == 0x1b)
+			*escape = 1;
+		else if (c == '\n' || c == '\t' || c >= 0x20)
+			fputc(c, stderr);
+		/* And the line it is on kept, as the prompt. */
+		if (c == '\n' || c == '\r')
+			*said = 0u;
+		else if (*escape == 0 && c >= 0x20 && *said < cap - 1u)
+			line[(*said)++] = (char)c;
+	}
+}
+
 /* `argv`'s stdout, run in `dir` on a terminal of its own, a passphrase it
  * reads there asked of `program`. Its length, or -1 having said why. */
 static long secret_asked(char *const argv[], const char *dir, const char *name, uint8_t *out,
@@ -2420,6 +2452,7 @@ static long secret_asked(char *const argv[], const char *dir, const char *name, 
 	int   fresh = 1;
 	int   refused = 0;
 	int   too_much = 0;
+	int   escape = 0;
 	long  n = 0;
 	size_t said = 0u;
 	pid_t child;
@@ -2483,8 +2516,7 @@ static long secret_asked(char *const argv[], const char *dir, const char *name, 
 			}
 		}
 		if (master >= 0 && fds[1].revents != 0) {
-			/* What it says on its terminal is said on ours, and the
-			 * line it is on kept as the prompt. */
+			/* What it says on its terminal is said on ours. */
 			got = read(master, chunk, sizeof chunk);
 			if (got < 0 && errno == EINTR)
 				continue;
@@ -2493,13 +2525,7 @@ static long secret_asked(char *const argv[], const char *dir, const char *name, 
 				master = -1;
 				continue;
 			}
-			fwrite(chunk, 1u, (size_t)got, stderr);
-			for (ssize_t k = 0; k < got; k++) {
-				if (chunk[k] == '\n' || chunk[k] == '\r')
-					said = 0u;
-				else if (said < sizeof line - 1u)
-					line[said++] = chunk[k];
-			}
+			say_plain(chunk, (size_t)got, &escape, line, sizeof line, &said);
 			fresh = 1;
 			continue;
 		}
@@ -2541,7 +2567,7 @@ static long secret_asked(char *const argv[], const char *dir, const char *name, 
 
 		if (got <= 0)
 			break;
-		fwrite(chunk, 1u, (size_t)got, stderr);
+		say_plain(chunk, (size_t)got, &escape, line, sizeof line, &said);
 	}
 	if (master >= 0)
 		close(master);

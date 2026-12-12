@@ -4643,10 +4643,11 @@ secret_run 125 'secret sealed: age' sealed
 # cancel refuses the run. setsid takes this suite's terminal away.
 cat > "$root/asker.sh" <<'ASK'
 set -e
-printf 'Passphrase for vault: ' > /dev/tty
+printf '\033[KPassphrase for vault: ' > /dev/tty
 stty -echo < /dev/tty
 read -r p < /dev/tty
 stty echo < /dev/tty
+printf '\033[F\033[K' > /dev/tty
 printf 'opened with %s' "$p"
 ASK
 printf '#!/bin/sh\nprintf "%%s\\n" "$1" > "%s/asked.txt"\nprintf "hunter2\\n"\n' "$root" > "$root/askpass.sh"
@@ -4658,6 +4659,9 @@ asked_run() { # STATUS PATTERN ASKPASS: hull run of asked.conf with no terminal
 		'cd / && exec "$0" run -f "$1"' "$hull_abs" "$root/asked.conf"
 }
 asked_run 0 '^read=opened with hunter2$' "$root/askpass.sh"
+# Its terminal's control sequences, age's ESC [F ESC [K, left out whole.
+refute '\[[FK]|'"$(printf '\033')" env XDG_RUNTIME_DIR="$shm" HULL_ASKPASS="$root/askpass.sh" setsid -w sh -c \
+	'cd / && exec "$0" run -f "$1"' "$hull_abs" "$root/asked.conf"
 cases=$((cases + 1))
 [ "$(cat "$root/asked.txt" 2>&1)" = 'secret vault: Passphrase for vault:' ] ||
 	fail "HULL_ASKPASS was not given the command's prompt" "$(cat "$root/asked.txt" 2>&1)"
