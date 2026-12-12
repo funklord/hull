@@ -2413,6 +2413,8 @@ static void run_init(const hull_machine *m, uid_t uid, gid_t gid, int conn, int 
 	int              err[2];
 	int              listener = -1;
 	pid_t            workload;
+	int              host_root;       /* the host's own /, pivoted to by a copy */
+	int              host_tree = -1;  /* that copy, attached just before the pivot */
 
 	/* The init's own stdio is nothing; the workload's are pipes of its. */
 	if (null < 0 || dup2(null, 0) < 0 || dup2(null, 1) < 0 || dup2(null, 2) < 0)
@@ -2522,11 +2524,34 @@ static void run_init(const hull_machine *m, uid_t uid, gid_t gid, int conn, int 
 		child_fail(report, "a cgroup namespace for the image's init");
 	if (mount(NULL, "/", NULL, MS_REC | MS_PRIVATE, NULL) != 0)
 		child_fail(report, "making mounts private");
-	if (!m->overlay && mount(m->root, m->root, NULL, MS_BIND | MS_REC, NULL) != 0)
+	/* The host's own / is cloned whole and attached over /tmp, in this
+	 * namespace alone, to be pivoted to as any other root is. A bind
+	 * stacked over / and chroot(".") under it left the process's root
+	 * below the namespace's topmost mount, which the kernel takes for a
+	 * chroot and refuses a new user namespace (current_chrooted()), so
+	 * `unshare -r` failed in such a machine; a copy pivoted to with the
+	 * old root detached, as on every other root, is the namespace's. */
+	{
+		struct stat here;
+		struct stat top;
+
+		host_root = !m->overlay && stat(m->root, &here) == 0 && stat("/", &top) == 0 &&
+		            here.st_dev == top.st_dev && here.st_ino == top.st_ino;
+	}
+	if (host_root) {
+		struct mount_attr readonly = { .attr_set = MOUNT_ATTR_RDONLY };
+
+		host_tree = open_tree(AT_FDCWD, "/", OPEN_TREE_CLONE | OPEN_TREE_CLOEXEC | AT_RECURSIVE);
+		if (host_tree < 0)
+			child_fail(report, "a copy of the host's / to pivot to");
+		if (m->readonly_root &&
+		    mount_setattr(host_tree, "", AT_EMPTY_PATH, &readonly, sizeof readonly) != 0)
+			child_fail(report, "making the root read-only");
+	} else if (!m->overlay && mount(m->root, m->root, NULL, MS_BIND | MS_REC, NULL) != 0)
 		child_fail(report, "binding the root");
-	if (m->readonly_root &&
-	    mount(NULL, m->root, NULL, MS_BIND | MS_REMOUNT | MS_RDONLY | locked_flags(m->root),
-	          NULL) != 0)
+	else if (m->readonly_root &&
+	         mount(NULL, m->root, NULL, MS_BIND | MS_REMOUNT | MS_RDONLY | locked_flags(m->root),
+	               NULL) != 0)
 		child_fail(report, "making the root read-only");
 	/* A volume that is a stack is staged in the machine's directory, on a
 	 * tmpfs of this namespace's, so that on the host it stays empty; the
@@ -2680,11 +2705,13 @@ static void run_init(const hull_machine *m, uid_t uid, gid_t gid, int conn, int 
 	 * failed, which netcfgd's live scripts and any nested rootless tool
 	 * need. The old root is stacked on the new and detached. */
 	{
-		struct stat now;
-		struct stat new_root;
-
-		if (chdir(m->overlay ? "merged" : m->root) != 0 || stat("/", &now) != 0 ||
-		    stat(".", &new_root) != 0)
+		/* The host's copy is attached only now, every host path above
+		 * having been looked up on the host's own tree: over its /tmp,
+		 * where nothing of the machine's is after the old root goes. */
+		if (host_root &&
+		    move_mount(host_tree, "", AT_FDCWD, "/tmp", MOVE_MOUNT_F_EMPTY_PATH) != 0)
+			child_fail(report, "the copy of the host's / to pivot to, over its /tmp");
+		if (chdir(m->overlay ? "merged" : host_root ? "/tmp" : m->root) != 0)
 			child_fail(report, "the machine's root");
 		/* This namespace's processes, where the dir has room for them:
 		 * nothing is created in the user's dir. Mounted before the old
@@ -2724,20 +2751,13 @@ static void run_init(const hull_machine *m, uid_t uid, gid_t gid, int conn, int 
 		}
 		/* And its devices; a machine of the host's own / keeps the
 		 * host's /dev, which is already its tree's. */
-		if (!(now.st_dev == new_root.st_dev && now.st_ino == new_root.st_ino) &&
-		    stat("dev", &st) == 0 && S_ISDIR(st.st_mode))
+		if (!host_root && stat("dev", &st) == 0 && S_ISDIR(st.st_mode))
 			make_dev(m, report);
 		/* Devices with nowhere to go are refused, not dropped. */
-		else if (!(now.st_dev == new_root.st_dev && now.st_ino == new_root.st_ino) &&
-		         m->device_count != 0u)
+		else if (!host_root && m->device_count != 0u)
 			child_fail(report, "(devices ...) are bound into the machine's /dev, and its tree has "
 			                   "no /dev");
-		/* A machine of the host's own / has nothing to pivot to: its root
-		 * is the bind stacked over /, which it is put on, so that its root
-		 * is still the namespace's. */
-		if (now.st_dev == new_root.st_dev && now.st_ino == new_root.st_ino ?
-		        chdir("/") != 0 || chroot(".") != 0 :
-		        syscall(SYS_pivot_root, ".", ".") != 0 || umount2(".", MNT_DETACH) != 0)
+		if (syscall(SYS_pivot_root, ".", ".") != 0 || umount2(".", MNT_DETACH) != 0)
 			child_fail(report, "pivot_root");
 		if (chdir("/") != 0)
 			child_fail(report, "the machine's root");

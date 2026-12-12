@@ -1875,9 +1875,13 @@ for f in /dev/*; do
 	case ${f#/dev/} in null|zero|full|random|urandom|tty) continue ;; esac
 	[ -c "$f" ] && extra=$f && break
 done
-printf '(machine (source "dir:/") (backend chroot) (command "%s" "kind" "%s"))\n' \
+printf '(machine (source "dir:/") (backend chroot) (command "%s" "kind" "%s" "nest"))\n' \
 	"$root/devroot/probe" "$extra" > "$root/hostdev.conf"
 from_root 0 "^kind=chr $(stat -c '%Hr:%Lr' "$extra")\$" -f "$root/hostdev.conf"
+# And takes a user namespace, its root being the namespace's: until
+# 2026-12-12 a bind stacked over / left it below, which the kernel takes
+# for a chroot and refuses, Operation not permitted.
+from_root 0 '^nest=ok$' -f "$root/hostdev.conf"
 conf overlay '(mutable overlay)' \
 	'(command "/probe" "owner" "/" "write" "/layered" "remove" "/mapped/kept" "read" "/mapped/kept"' \
 	'"remove" "/srv/kept")'
