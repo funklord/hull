@@ -1,6 +1,10 @@
 [project]
 defines = ['HULL_VERSION="$file(VERSION)"']
 include-dirs = ["gen"]
+# hull-gui is the Makefile's `make gui`, by qmake, with qtty and the
+# version header qmake writes; fmake builds hull, its agent and the NSS
+# module, as the README says.
+exclude = ["gui"]
 
 # The guest agent, named and linked as the Makefile does it: its own
 # name, agent, is a directory beside it, and it is a vm's init in an
@@ -65,3 +69,12 @@ outputs = ["gen/frame.c", "gen/frame.h", "gen/frame_edit.h", "gen/frame_build.h"
 command = "mkdir -p gen && situc build --target c --layer edit --prefix hull_disc --out gen engine/disc.situ"
 inputs = ["engine/disc.situ"]
 outputs = ["gen/disc.c", "gen/disc.h", "gen/disc_edit.h", "gen/disc_build.h"]
+
+# sources.conf, what `hull android fetch` and `hull cuttlefish fetch`
+# download, compiled in as one string, as the Makefile's
+# $(GEN_DIR)/sources_conf.h: without it cli/sources_fetch.c did not
+# compile and hull did not link, from 81deab9 (2026-12-02).
+[generate.sources_conf]
+command = '''mkdir -p gen && { printf '/* generated from sources.conf */\nstatic const char hull_sources_conf[] =\n'; sed -e 's/\\/\\\\/g' -e 's/"/\\"/g' -e 's/^/\t"/' -e 's/$/\\n"/' sources.conf; printf ';\n'; } > gen/sources_conf.h.new && mv gen/sources_conf.h.new gen/sources_conf.h'''
+inputs = ["sources.conf"]
+outputs = ["gen/sources_conf.h"]
