@@ -898,7 +898,7 @@ for d in initroot initbare; do
 done
 cp "$probe" "$dir/initroot/sbin/poweroff"
 printf '(machine (source "dir:./initroot") (backend vm) (mutable overlay) (init "/sbin/init") %s)\n' \
-	'(memory "512M") (command "/probe" "target" "/proc/1/exe" "pid" "fsflags" "/run")' > "$root/inited.conf"
+	'(memory "512M") (command "/probe" "target" "/proc/1/exe" "pid" "fsflags" "/run" "addr" "lo")' > "$root/inited.conf"
 name=inited
 started=$(date +%s)
 boot inited
@@ -909,6 +909,10 @@ has 0 '^pid=([2-9]|[1-9][0-9]+)$'
 # nodev and noexec, a tenth of memory, which a unit's exec restriction
 # rests on.
 has 0 '^fsflags=nosuid,nodev,noexec size=(4[0-9]|5[0-9])$'
+# lo as a kernel boots it, down and without an address: the agent raised
+# it before it knew of the init, and the init's own boot raises it or not
+# (netcfgd's 10.988 was hidden by its being up).
+has 0 '^addr=lo none/0 down$'
 cases=$((cases + 1))
 [ "$took" -lt 15 ] || fail "a machine handed to its init took ${took}s to end, its poweroff unused" "$out"
 # Through an exec, which the agent beside the init serves, and a stop.
@@ -931,7 +935,7 @@ wait "$initexec"
 # since a 9p root has no block device. Both positive, and the guest's used
 # memory below the host's whole qemu.
 printf '(machine (source "dir:./rootfs") (backend vm) (hostname "vstats") %s)\n' \
-	'(command "/probe" "say" "ready" "wait")' > "$root/vstats.conf"
+	'(command "/probe" "addr" "lo" "say" "ready" "wait")' > "$root/vstats.conf"
 rm -f "$root/vstats.out"
 (cd / && exec timeout 60 "$hull" run -f "$root/vstats.conf" > "$root/vstats.out" 2>&1) &
 vstats=$!
@@ -956,6 +960,10 @@ wait "$vstats"
 cases=$((cases + 1))
 grep -q '^ready$' "$root/initexec.out" || fail "a machine handed to its init did not run" \
 	"$(cat "$root/initexec.out")"
+# Without an init the agent's lo stays up, 127.0.0.1 on it.
+cases=$((cases + 1))
+grep -q '^addr=lo 127.0.0.1/8 up$' "$root/vstats.out" || fail "a vm's lo was not up without an init" \
+	"$(cat "$root/vstats.out")"
 # No /sbin/poweroff: the kernel's, after the grace.
 printf '(machine (source "dir:./initbare") (backend vm) (mutable overlay) (init "/sbin/init") %s)\n' \
 	'(command "/probe" "say" "bare")' > "$root/initbare.conf"

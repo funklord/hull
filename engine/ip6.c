@@ -1,6 +1,6 @@
 /*
  * ip6.c -- an IPv6 address given to an interface, and a default route
- * through a gateway on it (ip6.h).
+ * through a gateway on it; and an IPv4 address taken off one (ip6.h).
  */
 
 #define _GNU_SOURCE
@@ -138,5 +138,38 @@ int hull_ip6_route(const char *name, const char *address, unsigned prefix)
 	attribute->rta_len  = RTA_LENGTH(sizeof index);
 	memcpy(RTA_DATA(attribute), &index, sizeof index);
 	request.header.nlmsg_len += RTA_ALIGN(attribute->rta_len);
+	return ask(&request, request.header.nlmsg_len);
+}
+
+int hull_ip4_remove(const char *name, const char *address, unsigned prefix)
+{
+	struct {
+		struct nlmsghdr  header;
+		struct ifaddrmsg message;
+		char             attributes[32];
+	} request;
+	struct in_addr  parsed;
+	struct rtattr  *attribute;
+	unsigned        index = if_nametoindex(name);
+
+	if (index == 0u)
+		return -1;
+	if (inet_pton(AF_INET, address, &parsed) != 1 || prefix > 32u) {
+		errno = EINVAL;
+		return -1;
+	}
+	memset(&request, 0, sizeof request);
+	request.header.nlmsg_len   = NLMSG_LENGTH(sizeof request.message);
+	request.header.nlmsg_type  = RTM_DELADDR;
+	request.header.nlmsg_flags = NLM_F_REQUEST | NLM_F_ACK;
+	request.header.nlmsg_seq   = 1u;
+	request.message.ifa_family    = AF_INET;
+	request.message.ifa_prefixlen = (unsigned char)prefix;
+	request.message.ifa_index     = index;
+	attribute = (struct rtattr *)((char *)&request + NLMSG_ALIGN(request.header.nlmsg_len));
+	attribute->rta_type = IFA_LOCAL;
+	attribute->rta_len  = RTA_LENGTH(sizeof parsed);
+	memcpy(RTA_DATA(attribute), &parsed, sizeof parsed);
+	request.header.nlmsg_len = NLMSG_ALIGN(request.header.nlmsg_len) + RTA_ALIGN(attribute->rta_len);
 	return ask(&request, request.header.nlmsg_len);
 }

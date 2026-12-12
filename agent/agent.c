@@ -2293,6 +2293,32 @@ static const char *spawn(uint32_t ch, char *const *argv, const char *cwd, char *
 	return NULL;
 }
 
+/* lo as a kernel boots it, for an image's own init: down, and without
+ * the 127.0.0.1 its raising gave it (::1 goes with the down). The agent
+ * raised it at boot, before the host said there would be an init; left
+ * up, it hid a guest whose boot raised no lo (netcfgd's 10.988, an
+ * OpenRC image with ifupdown's `networking` gone). Nothing of the
+ * agent's own uses lo, so the init's boot is what raises it. */
+static void loopback_as_booted(void)
+{
+	int          fd = socket(AF_INET, SOCK_DGRAM | SOCK_CLOEXEC, 0);
+	struct ifreq request;
+
+	memset(&request, 0, sizeof request);
+	snprintf(request.ifr_name, sizeof request.ifr_name, "lo");
+	if (fd < 0 || ioctl(fd, SIOCGIFFLAGS, &request) != 0)
+		say("lo", strerror(errno));
+	else {
+		request.ifr_flags &= (short)~(IFF_UP | IFF_RUNNING);
+		if (ioctl(fd, SIOCSIFFLAGS, &request) != 0)
+			say("lo", strerror(errno));
+		else if (hull_ip4_remove("lo", "127.0.0.1", 8u) != 0 && errno != EADDRNOTAVAIL)
+			say("lo", strerror(errno));
+	}
+	if (fd >= 0)
+		close(fd);
+}
+
 /* (init PATH): PID 1 becomes the image's init, and the agent goes on in a
  * child of it, the reaper of what it starts, as it was. PID 1's signals
  * are given back first, since a mask outlives exec; and should the exec
@@ -2307,6 +2333,7 @@ static const char *hand_over(void)
 
 	if (access(init_, X_OK) != 0)
 		return "the machine has no init it can run at its (init ...) path";
+	loopback_as_booted();
 	if (pipe2(execed, O_CLOEXEC) != 0)
 		return "the agent could not make a pipe";
 	agent = fork();

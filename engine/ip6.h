@@ -2,7 +2,8 @@
  * ip6.h -- an IPv6 address given to an interface, as hull gives a machine
  * its address on a segment with an IPv6 network (Appendix D): chroot's
  * init on its tap, the agent on a vm's NIC; and its route out through
- * the segment's ::1.
+ * the segment's ::1; and an IPv4 address taken off one, as the agent
+ * leaves lo as a kernel boots it for an image's own init.
  */
 
 #ifndef HULL_IP6_H
@@ -26,6 +27,10 @@ int hull_ip6_add(const char *name, const char *address, unsigned prefix);
  * of `address`, IPv6 text, and `prefix` bits. By netlink: 0, or -1 with
  * errno set. */
 int hull_ip6_route(const char *name, const char *address, unsigned prefix);
+
+/* `address`, IPv4 text, with `prefix` bits, taken off the interface
+ * `name`, by netlink: 0, or -1 with errno. */
+int hull_ip4_remove(const char *name, const char *address, unsigned prefix);
 
 #ifdef __cplusplus
 }

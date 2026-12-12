@@ -1210,6 +1210,7 @@ For a workload needing a real init (systemd, OpenRC). The agent forks: PID 1 exe
 - It starts at once, not when the init is up: a systemd payload waits for `/run/systemd/private`, then `systemctl is-system-running --wait`.
 - At its end the agent asks `/sbin/poweroff` and powers off itself after SHUTDOWN_GRACE, 20 s. Hostname and network may be the init's.
 - **`/run`, since 2026-10-23:** `nosuid,nodev,noexec`, `mode=0755`, a tenth of memory, as initramfs-tools and dracut leave it, secrets in it; else a unit's exec restriction went unenforced.
+- **`lo` as a kernel boots it, since 2026-12-12:** down and without `127.0.0.1`, set so just before the hand-over. The agent raises `lo` at boot, before the host has said there is an init, and left up it hid a guest whose own boot raised none: netcfgd's OpenRC image with ifupdown's `networking` gone sent 127.0.0.1 out of `eth0`, and its `make hull-home` stayed green (its 10.988, its message of 2026-12-11). Nothing of the agent's uses `lo`. A chroot or docker machine keeps hull's `lo` up under an init, as container runtimes do; a vm is a boot. **`eth0` stays the agent's**, address, route and resolver: the machine's ports and stable address are hull's to keep whatever the image configures, and an init's own DHCP is answered by passt with the same 10.0.2.15 (`--address`). Leaving it to the init too was rejected, as it would take the network from every image whose boot configures none; the cost is that a guest which never configures `eth0` is not caught.
 
 #### Network
 
