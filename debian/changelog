@@ -1,3 +1,13 @@
+hull (0.90-002) unstable; urgency=medium
+
+  * A vm handed to an image's own init finds lo down and without
+    127.0.0.1, as a kernel boots it: the agent had raised it first, which
+    hid a guest whose boot raised none (netcfgd's report).
+  * A chroot machine whose root is the host's own / can make a user
+    namespace (unshare -r), as every other root could.
+
+ -- Nabeel Sowan <nabeel@vibes.se>  Sat, 12 Dec 2026 11:16:35 +0100
+
 hull (0.90-001) unstable; urgency=medium
 
   * hull-gui --tui: qtty 74a15d7 -- a click lands on the row under it,
