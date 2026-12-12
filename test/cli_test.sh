@@ -4637,6 +4637,32 @@ secret_conf big '"/probe" "say" "ran"' '(big (source "file:big.bin"))'
 secret_run 125 'secret big: .*more than 65536 bytes' big
 secret_conf sealed '"/probe" "say" "ran"' '(sealed (source "age:nope.age"))'
 secret_run 125 'secret sealed: age' sealed
+# A passphrase a command reads on its terminal, where the run has none --
+# hull-gui's, a script's: given a terminal of its own, what it reads with
+# echo off is asked of $HULL_ASKPASS, its prompt the command's own, and a
+# cancel refuses the run. setsid takes this suite's terminal away.
+cat > "$root/asker.sh" <<'ASK'
+set -e
+printf 'Passphrase for vault: ' > /dev/tty
+stty -echo < /dev/tty
+read -r p < /dev/tty
+stty echo < /dev/tty
+printf 'opened with %s' "$p"
+ASK
+printf '#!/bin/sh\nprintf "%%s\\n" "$1" > "%s/asked.txt"\nprintf "hunter2\\n"\n' "$root" > "$root/askpass.sh"
+printf '#!/bin/sh\nexit 1\n' > "$root/cancel.sh"
+chmod +x "$root/askpass.sh" "$root/cancel.sh"
+secret_conf asked '"/probe" "read" "/run/hull/secrets/vault"' '(vault (source "exec:sh ./asker.sh"))'
+asked_run() { # STATUS PATTERN ASKPASS: hull run of asked.conf with no terminal
+	expect "$1" "$2" env XDG_RUNTIME_DIR="$shm" HULL_ASKPASS="$3" setsid -w sh -c \
+		'cd / && exec "$0" run -f "$1"' "$hull_abs" "$root/asked.conf"
+}
+asked_run 0 '^read=opened with hunter2$' "$root/askpass.sh"
+cases=$((cases + 1))
+[ "$(cat "$root/asked.txt" 2>&1)" = 'secret vault: Passphrase for vault:' ] ||
+	fail "HULL_ASKPASS was not given the command's prompt" "$(cat "$root/asked.txt" 2>&1)"
+asked_run 125 'secret vault: its passphrase was not given' "$root/cancel.sh"
+asked_run 125 'secret vault: /bin/sh exited' ''
 # A dir with no /run has nowhere for them.
 printf '(machine (source "dir:./rootfs") (backend chroot) (command "/probe" "say" "ran") %s)\n' \
 	'(secrets (pw (source "file:pw.txt")))' > "$root/norun.conf"

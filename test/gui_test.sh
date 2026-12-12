@@ -377,6 +377,39 @@ refute "$out" 'is running: stop it' "Delete All Files takes an exited machine"
 cases=$((cases + 1))
 [ ! -e "$dir/home/hull/gui-x" ] ||
 	fail "Delete All Files left an exited machine's folder" "$(ls "$dir/home/hull" 2>&1)"
+# A secret's passphrase, asked in the window: a run here has no terminal,
+# and under qtty the window's own must not be written over, so hull asks
+# hull-gui (HULL_ASKPASS), which shows a dialog; typed there and Enter, the
+# machine reads what the command made of it. In a runtime directory in
+# memory, as secrets need, with a core of its own.
+shm=$(mktemp -d /dev/shm/hull-gui-test.XXXXXX)
+mkdir -p "$dir/home/hull/gui-s/rootfs/run"
+cp "$probe" "$dir/home/hull/gui-s/rootfs/probe"
+cat > "$dir/home/hull/gui-s/asker.sh" <<'ASK'
+set -e
+printf 'Passphrase for vault: ' > /dev/tty
+stty -echo < /dev/tty
+read -r p < /dev/tty
+stty echo < /dev/tty
+printf 'opened with %s' "$p"
+ASK
+printf '%s\n' '(machine (hostname "gui-s") (source "dir:./rootfs") (command "/probe" "read" "/run/hull/secrets/vault")' \
+	'  (secrets (vault (source "exec:sh ./asker.sh"))))' > "$dir/home/hull/gui-s/hull.conf"
+kept_runtime=$XDG_RUNTIME_DIR
+XDG_RUNTIME_DIR=$shm
+keys "$dir/newm" "b'gui-s'" "b'\\x13'" "b'hunter2'" "b'\\r'" "b''"
+has "$out" 'read=opened with hunter2' "a secret's passphrase is asked in the window"
+refute "$out" 'its passphrase was not given' "and given"
+# Cancel: the run refused, nothing read.
+keys "$dir/newm" "b'gui-s'" "b'\\x13'" "b'\\x1b'" "b''"
+has "$out" 'secret vault: its passphrase was not given' "Cancel refuses the run"
+tries=0
+while [ -S "$shm/hull/core.sock" ] && [ "$tries" -lt 40 ]; do
+	tries=$((tries + 1))
+	sleep 0.25
+done
+XDG_RUNTIME_DIR=$kept_runtime
+rm -rf "${shm:?}"
 # Add (Ctrl+O): on a terminal a path asked for, the file then listed.
 printf '%s\n' '(machine (hostname "gui-add") (source "dir:./rootfs") (command "/probe" "say" "added"))' \
 	> "$dir/add.conf"

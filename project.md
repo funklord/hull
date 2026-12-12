@@ -1078,6 +1078,7 @@ Starts the core when none answers, double-forked, in its own session. `hull run`
 **Secrets, J.3's, since 2026-10-21, on docker, chroot and qemu.**
 - **The frontend resolves them**, as the user on the user's terminal: `file:PATH`; `exec:COMMAND`, stdout of `/bin/sh -c` in the spec's directory; `age:PATH`, `age --decrypt` with `-i $HULL_AGE_IDENTITY` when set. At most 64 KiB; a failure refuses the run, 125, before anything runs.
 - **Decided here, not by J.3:** `exec:` is a shell command line, and the `$HULL_AGE_IDENTITY` name. `age:` is tried only as far as its absence.
+- **A passphrase with no terminal to ask on, since 2026-12-12: `$HULL_ASKPASS`,** called as ssh calls `SSH_ASKPASS`, the prompt its one argument, its stdout less a newline the answer. Where the frontend has no terminal (`/dev/tty` will not open), or `HULL_ASKPASS_REQUIRE=force`, the command (`exec:`'s shell, `age`) runs on a pseudo-terminal of its own, a new session's; what it writes there is said on stderr, and when it has turned echo off and been quiet a tenth of a second -- reading a passphrase, as age, ssh, `getpass` and `read -s` do -- the line it wrote is the prompt, `secret NAME: …`, and the answer is typed in. A failing program is a cancel: the command is ended and the run refused, 125. Without the variable nothing changes: the command prompts on the terminal there is, or fails. **hull-gui** sets it to itself with `force` for each run it starts (`gui/src/askpass.cpp`): the window listens on a socket of the user's alone, named with a token, and the helper, `hull-gui PROMPT` with `HULL_GUI_ASK` set, hands the prompt over and prints the answer; the window asks in a password dialog, on the desktop and under qtty alike. `force`, because under qtty the run has a terminal, the window's own, which a prompt would write over. **Rejected:** a terminal for the whole run (`hull run` in a pty the GUI reads), which would mix the prompt into the machine's output and serve only what reads its terminal; matching prompt words, as sshpass does, where echo going off says it for every program. **Measured** in `test/cli_test.sh`, with no terminal (`setsid`): a script that reads on `/dev/tty` with echo off given `hunter2` by the askpass, which got the script's prompt; a cancel refused; no askpass, refused. In `test/gui_test.sh`, under qtty: Start, the dialog, `hunter2` typed, the machine reading what the command made of it; Escape refusing the run.
 - **The holder's call, open:** whether `exec:` wants a confirmation -- a cloned project's file runs a host command at `hull run`, as a Makefile does at `make`.
 - **Wire:** the run carries `(secrets (NAME VALUE) …)`; the core takes exactly the plan's names, each once.
 - **The core writes them** 0400 into `hull/secrets/ID` and gives the engine `(secrets DIR)`; a plan bringing its own is refused. A runtime directory not tmpfs/ramfs refuses the run. Removed at exit or failed start; a starting core removes any of a machine it does not hold.
@@ -1475,10 +1476,8 @@ Actions and keys: New Ctrl+N, Add Ctrl+O, Import Ctrl+I (`hull import --machine 
 - **Rejected:** VirtualBox's preview thumbnail -- the Screen tab is one tab away and a copy costs a listener.
 
 **Open / not yet:**
-- secrets that prompt (`exec:`, `age:`); a run here has no terminal.
 - **`-H` remote cores, decided against for now**: an ssh per request or a multiplexer; `ssh HOST hull-gui --tui` gives the whole manager.
 - a form for keys New does not ask; Edit covers them.
-- A stopped machine stays `exited` until its frontend goes; nothing offered on it.
 
 - Under qtty: Import's Ctrl+I is Tab on a terminal, so Import is reached by F10 and the Machine menu; the list's state dots and kind icons are desktop-only, costing the cells a name needs.
 

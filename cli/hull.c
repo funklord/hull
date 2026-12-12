@@ -2289,6 +2289,15 @@ static int machine_id(const hull_spec *spec, const hull_sexpr_form *machine, con
  *
  * A command that fails, by its status or a signal, fails the run. Each
  * value is at most SECRET_LIMIT, and they and the plan are one message.
+ *
+ * Where there is no terminal to prompt on -- hull-gui's runs, a script's
+ * -- and $HULL_ASKPASS names a program, as ssh's SSH_ASKPASS does, the
+ * command is given a terminal of its own, and whatever it reads there
+ * with echo off, a passphrase, is asked of that program, its prompt the
+ * text the command wrote before it: the program's stdout, less a newline,
+ * is typed in, and its failure, a cancel, fails the run.
+ * HULL_ASKPASS_REQUIRE=force asks it even where there is a terminal,
+ * which hull-gui under qtty has but must not be written over.
  */
 #define SECRET_LIMIT 65536u
 
@@ -2313,14 +2322,265 @@ static long read_secret(int fd, uint8_t *out)
 	}
 }
 
+/* The program to ask a passphrase of, where there is no terminal to ask
+ * on or HULL_ASKPASS_REQUIRE=force: $HULL_ASKPASS, or NULL to prompt as
+ * a command does, on this process's terminal if it has one. */
+static const char *askpass_program(void)
+{
+	const char *program = getenv("HULL_ASKPASS");
+	const char *require = getenv("HULL_ASKPASS_REQUIRE");
+	int         tty;
+
+	if (program == NULL || program[0] == '\0')
+		return NULL;
+	if (require != NULL && strcmp(require, "force") == 0)
+		return program;
+	tty = open("/dev/tty", O_RDWR | O_NOCTTY | O_CLOEXEC);
+	if (tty >= 0) {
+		close(tty);
+		return NULL;
+	}
+	return program;
+}
+
+#define ASKED_LIMIT 4096u
+
+/* `program PROMPT`'s stdout into `answer`, less one newline: its length,
+ * or -1 where it failed, as a cancel does, or said too much. */
+static long ask(const char *program, const char *prompt, char *answer)
+{
+	char *argv[] = { (char *)program, (char *)prompt, NULL };
+	int   pipe_fds[2];
+	int   status;
+	long  n = 0;
+	pid_t child;
+
+	if (pipe2(pipe_fds, O_CLOEXEC) != 0)
+		return -1;
+	child = fork();
+	if (child == 0) {
+		int none = open("/dev/null", O_RDONLY | O_CLOEXEC);
+
+		if (none >= 0)
+			dup2(none, 0);
+		dup2(pipe_fds[1], 1);
+		execvp(argv[0], argv);
+		fprintf(stderr, "hull: HULL_ASKPASS %s: %s\n", program, strerror(errno));
+		_exit(127);
+	}
+	close(pipe_fds[1]);
+	for (;;) {
+		ssize_t got;
+
+		if (child < 0)
+			break;
+		got = read(pipe_fds[0], answer + n, ASKED_LIMIT - (size_t)n);
+		if (got < 0 && errno == EINTR)
+			continue;
+		if (got <= 0)
+			break;
+		n += got;
+		if ((size_t)n >= ASKED_LIMIT)
+			break;
+	}
+	close(pipe_fds[0]);
+	if (child < 0)
+		return -1;
+	while (waitpid(child, &status, 0) < 0 && errno == EINTR) {
+	}
+	if (!WIFEXITED(status) || WEXITSTATUS(status) != 0 || (size_t)n >= ASKED_LIMIT) {
+		explicit_bzero(answer, ASKED_LIMIT);
+		return -1;
+	}
+	if (n > 0 && answer[n - 1] == '\n')
+		n--;
+	return n;
+}
+
+/* Whether the terminal behind `master` reads with echo off: a passphrase
+ * being read, as age, ssh, getpass and `read -s` read one. */
+static int reading_unseen(int master)
+{
+	struct termios t;
+
+	return tcgetattr(master, &t) == 0 && (t.c_lflag & ECHO) == 0;
+}
+
+/* `argv`'s stdout, run in `dir` on a terminal of its own, a passphrase it
+ * reads there asked of `program`. Its length, or -1 having said why. */
+static long secret_asked(char *const argv[], const char *dir, const char *name, uint8_t *out,
+                         const char *program)
+{
+	char  slave[128];
+	char  line[512];
+	char  answer[ASKED_LIMIT + 1u];
+	int   pipe_fds[2] = { -1, -1 };
+	int   master;
+	int   status = 0;
+	int   fresh = 1;
+	int   refused = 0;
+	int   too_much = 0;
+	long  n = 0;
+	size_t said = 0u;
+	pid_t child;
+
+	master = posix_openpt(O_RDWR | O_NOCTTY | O_CLOEXEC);
+	if (master < 0 || grantpt(master) != 0 || unlockpt(master) != 0 ||
+	    ptsname_r(master, slave, sizeof slave) != 0 || pipe2(pipe_fds, O_CLOEXEC) != 0) {
+		fprintf(stderr, "hull: secret %s: no terminal to give it: %s\n", name, strerror(errno));
+		if (master >= 0)
+			close(master);
+		if (pipe_fds[0] >= 0)
+			close(pipe_fds[0]);
+		return -1;
+	}
+	child = fork();
+	if (child == 0) {
+		int fd;
+
+		setsid();
+		fd = open(slave, O_RDWR);
+		if (fd < 0 || ioctl(fd, TIOCSCTTY, 0) != 0)
+			_exit(126);
+		dup2(fd, 0);
+		dup2(pipe_fds[1], 1);
+		dup2(fd, 2);
+		if (dir != NULL && chdir(dir) != 0) {
+			fprintf(stderr, "hull: secret %s: %s: %s\n", name, dir, strerror(errno));
+			_exit(126);
+		}
+		execvp(argv[0], argv);
+		fprintf(stderr, "hull: secret %s: %s: %s\n", name, argv[0], strerror(errno));
+		_exit(127);
+	}
+	close(pipe_fds[1]);
+	while (child > 0 && pipe_fds[0] >= 0) {
+		struct pollfd fds[2] = { { pipe_fds[0], POLLIN, 0 }, { master, POLLIN, 0 } };
+		int           ready = poll(fds, master >= 0 ? 2 : 1, 100);
+		char          chunk[512];
+		ssize_t       got;
+
+		if (ready < 0 && errno == EINTR)
+			continue;
+		if (ready < 0)
+			break;
+		if (fds[0].revents != 0) {
+			got = read(pipe_fds[0], out + n, SECRET_LIMIT + 1u - (size_t)n);
+			if (got < 0 && errno == EINTR)
+				continue;
+			if (got <= 0) {
+				close(pipe_fds[0]);
+				pipe_fds[0] = -1;
+				continue;
+			}
+			n += got;
+			if ((size_t)n > SECRET_LIMIT) {
+				too_much = 1;
+				kill(-child, SIGTERM);
+				close(pipe_fds[0]);
+				pipe_fds[0] = -1;
+				continue;
+			}
+		}
+		if (master >= 0 && fds[1].revents != 0) {
+			/* What it says on its terminal is said on ours, and the
+			 * line it is on kept as the prompt. */
+			got = read(master, chunk, sizeof chunk);
+			if (got < 0 && errno == EINTR)
+				continue;
+			if (got <= 0) {
+				close(master);
+				master = -1;
+				continue;
+			}
+			fwrite(chunk, 1u, (size_t)got, stderr);
+			for (ssize_t k = 0; k < got; k++) {
+				if (chunk[k] == '\n' || chunk[k] == '\r')
+					said = 0u;
+				else if (said < sizeof line - 1u)
+					line[said++] = chunk[k];
+			}
+			fresh = 1;
+			continue;
+		}
+		/* Quiet a tenth of a second, reading with echo off, and not yet
+		 * answered since it last spoke: it waits for a passphrase. */
+		if (ready == 0 && master >= 0 && fresh && reading_unseen(master)) {
+			char prompt[sizeof line + 160u];
+			long given;
+
+			line[said] = '\0';
+			while (said > 0u && line[said - 1u] == ' ')
+				line[--said] = '\0';
+			snprintf(prompt, sizeof prompt, "secret %s: %s", name,
+			         said > 0u ? line : "passphrase");
+			fputc('\n', stderr);
+			given = ask(program, prompt, answer);
+			if (given < 0) {
+				refused = 1;
+				kill(-child, SIGTERM);
+				close(master);
+				master = -1;
+				continue;
+			}
+			answer[given++] = '\n';
+			if (write(master, answer, (size_t)given) != given)
+				refused = 1;
+			explicit_bzero(answer, sizeof answer);
+			fresh = 0;
+			said = 0u;
+		}
+	}
+	if (pipe_fds[0] >= 0)
+		close(pipe_fds[0]);
+	/* What it said last, as it failed, is said too. */
+	while (master >= 0) {
+		struct pollfd fd = { master, POLLIN, 0 };
+		char          chunk[512];
+		ssize_t       got = poll(&fd, 1, 200) > 0 ? read(master, chunk, sizeof chunk) : 0;
+
+		if (got <= 0)
+			break;
+		fwrite(chunk, 1u, (size_t)got, stderr);
+	}
+	if (master >= 0)
+		close(master);
+	if (child > 0)
+		while (waitpid(child, &status, 0) < 0 && errno == EINTR) {
+		}
+	if (child < 0) {
+		fprintf(stderr, "hull: secret %s: %s cannot be run\n", name, argv[0]);
+		return -1;
+	}
+	if (refused) {
+		fprintf(stderr, "hull: secret %s: its passphrase was not given (HULL_ASKPASS %s)\n",
+		        name, program);
+		return -1;
+	}
+	if (too_much) {
+		fprintf(stderr, "hull: secret %s: more than %u bytes\n", name, SECRET_LIMIT);
+		return -1;
+	}
+	if (WIFSIGNALED(status) || WEXITSTATUS(status) != 0) {
+		fprintf(stderr, "hull: secret %s: %s %s %d\n", name, argv[0],
+		        WIFSIGNALED(status) ? "was killed by signal" : "exited",
+		        WIFSIGNALED(status) ? WTERMSIG(status) : WEXITSTATUS(status));
+		return -1;
+	}
+	return n;
+}
+
 /* `argv`'s stdout, run in `dir`. Its length, or -1 having said why. */
 static long secret_from(char *const argv[], const char *dir, const char *name, uint8_t *out)
 {
-	int   pipe_fds[2];
-	int   status;
-	long  n;
-	pid_t child;
+	const char *program = askpass_program();
+	int         pipe_fds[2];
+	int         status;
+	long        n;
+	pid_t       child;
 
+	if (program != NULL)
+		return secret_asked(argv, dir, name, out, program);
 	if (pipe2(pipe_fds, O_CLOEXEC) != 0)
 		return -1;
 	child = fork();

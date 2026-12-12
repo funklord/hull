@@ -242,7 +242,7 @@ CLI_TEST_FILES = $(addprefix $(BUILD_DIR)/test/cli/, ref.conf dir.conf inotify.c
                  rootfs/mapped/d/f opaque.conf gone.conf clash.conf execd.conf attach.out \
                  killd.conf killd.out flowd.conf held.out spewd.conf behind.out lost.err told.out \
                  data/in data/out rootfs/mnt-link lone.conf adopt.conf kbrief.conf cended.conf nosecret.conf pw.txt big.bin secret/probe \
-                 shown.conf failing.conf nofile.conf big.conf sealed.conf norun.conf \
+                 shown.conf failing.conf nofile.conf big.conf sealed.conf asked.conf asker.sh askpass.sh cancel.sh asked.txt norun.conf \
                  stored.conf stored-direct.conf unstored.conf idle/hull/core.log idle/hull/core.lock \
                  searched.conf denied.conf unfound.conf rootfs/srv/searchme rootfs/bin/searchme \
                  listen.out nethost.conf netnone.conf netexec.conf netexec.out vmhost.conf tools/squashfuse segmented.conf nested.conf nestover.conf inited.conf blocked.conf pathless.conf pathed.conf owned.conf ownedin.conf exported.conf exported.tar exported.view exportin.conf owners.list owned_back.conf rootfs/given ownedin_back.conf ownedrun.tar ownedrun.conf layered.conf relayered.conf layeredin.conf sharedupper.conf \

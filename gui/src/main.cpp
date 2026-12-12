@@ -22,6 +22,7 @@
 
 #include <qtkit/theme.h>
 
+#include "askpass.h"
 #include "main_window.h"
 #include "icons.h"
 
@@ -74,6 +75,13 @@ int main(int argc, char **argv)
 		       HULL_VERSION);
 		return 0;
 	}
+	/* HULL_ASKPASS for the runs it starts, called as ssh calls its
+	 * SSH_ASKPASS, the prompt its one argument: the window asks, this
+	 * prints. `--askpass PROMPT` asks by hand. */
+	if (argc >= 2 && strcmp(argv[1], "--askpass") == 0)
+		return askpass_main(argc, argv, argc > 2 ? argv[2] : nullptr);
+	if (argc == 2 && argv[1][0] != '-' && !qEnvironmentVariableIsEmpty("HULL_GUI_ASK"))
+		return askpass_main(argc, argv, argv[1]);
 	const bool tui = asked_for_tui(argc, argv);
 #ifdef HULL_QTTY
 	if (tui)

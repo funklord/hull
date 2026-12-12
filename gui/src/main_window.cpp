@@ -12,6 +12,7 @@
  */
 
 #include "main_window.h"
+#include "askpass.h"
 #include "images_dialog.h"
 #include "pools_dialog.h"
 #include "new_machine_dialog.h"
@@ -1816,6 +1817,11 @@ void main_window::start()
 	run->setProcessChannelMode(QProcess::MergedChannels);
 	run->setStandardInputFile(QProcess::nullDevice());
 	run->setWorkingDirectory(QFileInfo(r.added.file).absolutePath());
+	/* A secret's passphrase, an age file's, asked in a dialog here: the
+	 * run has no terminal to ask on. */
+	if (asker == nullptr)
+		asker = new askpass_server(this);
+	run->setProcessEnvironment(asker->environment(QProcessEnvironment::systemEnvironment()));
 	r.run = run;
 	r.output = QByteArray("$ hull ") + arguments.join(QLatin1Char(' ')).toUtf8() + "\n";
 	auto row_of = [this, which]() -> row * {

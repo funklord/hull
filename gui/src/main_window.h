@@ -23,6 +23,7 @@ class QLineEdit;
 class QLabel;
 class QPlainTextEdit;
 class QProcess;
+class askpass_server;
 class QTabWidget;
 class QTimer;
 class QTreeWidget;
@@ -51,6 +52,9 @@ protected:
 	void closeEvent(QCloseEvent *event) override;
 
 private:
+	/* Where a run's secret asks for a passphrase (askpass.h). */
+	askpass_server *asker = nullptr;
+
 	/* One row: an added machine, a machine the core holds, or both. */
 	struct row {
 		added_machine added;       /* file empty where only the core has it */

@@ -13,6 +13,8 @@
 TEMPLATE = app
 TARGET = hull-gui
 QT += widgets
+# QLocalServer, for a secret's passphrase asked in the window (askpass.cpp).
+QT += network
 CONFIG += c++17
 CONFIG -= app_bundle
 
@@ -70,6 +72,7 @@ include($$ROOT/qtkit/qtkit.pri)
 RESOURCES += hull-gui.qrc
 
 SOURCES += \
+	src/askpass.cpp \
 	src/core_link.cpp \
 	src/images_dialog.cpp \
 	src/snapshots_dialog.cpp \
@@ -86,6 +89,7 @@ SOURCES += \
 	src/vnc_view.cpp
 
 HEADERS += \
+	src/askpass.h \
 	src/core_link.h \
 	src/images_dialog.h \
 	src/snapshots_dialog.h \
