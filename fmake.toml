@@ -1,4 +1,6 @@
 [project]
+# default = false on [target.nss] is fmake 1.01's.
+needs = "1.01"
 defines = ['HULL_VERSION="$file(VERSION)"']
 include-dirs = ["gen"]
 # hull-gui is the Makefile's `make gui`, by qmake, with qtty and the
@@ -21,11 +23,15 @@ ldflags = ["-static"]
 # A module, named by exactly what loads it: glibc builds libnss_hull.so.2
 # from the hosts line and dlopens that, so the version gives the soname,
 # and no .pc is written, which a shared target would (fmake b0eaafe).
+# Left out of a bare fmake, --install and the package, as the Makefile
+# leaves it out of all: a helper installed apart, as root;
+# `fmake libnss_hull` builds it.
 [target.nss]
 name = "libnss_hull"
 kind = "module"
 version = "2"
 sources = ["nss/nss_hull.c"]
+default = false
 
 # One rule per schema, with the options the Makefile gives situc: fmake's
 # own schema pass gives every schema the same ones, and these differ in

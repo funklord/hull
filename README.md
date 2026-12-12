@@ -1074,7 +1074,8 @@ situ checkout instead.
 
 ```sh
 make         # build/hull and its agent
-fmake        # ./hull, ./hull-agent and ./libnss_hull.so, as fmake.toml describes
+fmake        # ./hull and ./hull-agent, as fmake.toml describes; fmake 1.01 or later
+fmake libnss_hull  # ./libnss_hull.so, the NSS module, as make nss
 make check   # the style gate, the situ contracts, then the tests
 make check-qemu    # the vm and emu engines, booting real guests
 make check-virtualbox  # a machine under VirtualBox, inside a vm
