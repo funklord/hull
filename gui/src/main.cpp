@@ -23,6 +23,7 @@
 #include <qtkit/theme.h>
 
 #include "askpass.h"
+#include "core_link.h"
 #include "main_window.h"
 #include "icons.h"
 
@@ -161,10 +162,43 @@ int main(int argc, char **argv)
 	    QStringLiteral("With --picture or --snapshot: the machine selected, by its id. For tests."),
 	    QStringLiteral("id"));
 	parser.addOption(select_option);
+	QCommandLineOption host_option(
+	    QStringList{ QStringLiteral("H"), QStringLiteral("host") },
+	    QStringLiteral("The core of another host, ssh://[USER@]HOST[:PORT][/DIR], reached over "
+	                   "ssh as `hull -H` reaches it; HULL_HOST says the same."),
+	    QStringLiteral("url"));
+	parser.addOption(host_option);
 	parser.addPositionalArgument(QStringLiteral("file"),
 	                             QStringLiteral("A hull.conf to add to the list."),
 	                             QStringLiteral("[file...]"));
 	parser.process(application);
+
+	/* Another host's core: every request of the window's dialled through
+	 * ssh, and every hull it runs given HULL_HOST, so the list, Start,
+	 * Stop and Terminal all reach that core. */
+	const QString host = parser.isSet(host_option) ? parser.value(host_option)
+	                                               : qEnvironmentVariable("HULL_HOST");
+	if (!host.isEmpty()) {
+		QString why;
+
+		if (!core_request::set_remote(host, &why)) {
+			fprintf(stderr, "hull-gui: %s\n", why.toLocal8Bit().constData());
+			return 2;
+		}
+		qputenv("HULL_HOST", host.toUtf8());
+		/* One ssh connection for the window's many requests, ssh's
+		 * ControlMaster, on a socket of the user's own; %C keeps the
+		 * path short enough for a socket address. */
+		if (qEnvironmentVariableIsEmpty("HULL_SSH_CONTROL")) {
+			QString dir = qEnvironmentVariable("XDG_RUNTIME_DIR");
+
+			/* A socket address holds 107 bytes; ssh's %C is 40 and
+			 * it adds 17 while it makes the socket. */
+			if (!dir.startsWith(QLatin1Char('/')) || dir.toLocal8Bit().size() + 70 > 107)
+				dir = QDir::tempPath();
+			qputenv("HULL_SSH_CONTROL", (dir + QStringLiteral("/hull-gui-ssh-%C")).toLocal8Bit());
+		}
+	}
 
 	main_window window(hull_program(parser.value(hull_option)));
 	for (const QString &file : parser.positionalArguments())

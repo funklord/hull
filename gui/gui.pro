@@ -38,7 +38,7 @@ PKGCONFIG += gio-unix-2.0 egl
 QT += openglwidgets
 
 ROOT = $$PWD/..
-INCLUDEPATH += $$ROOT/core $$ROOT/agent $$ROOT/sexpr $$HULL_BUILD/gen $$SITU_RUNTIME
+INCLUDEPATH += $$ROOT/core $$ROOT/agent $$ROOT/sexpr $$ROOT/cli $$HULL_BUILD/gen $$SITU_RUNTIME
 LIBS += $$HULL_BUILD/libhull_client.a
 PRE_TARGETDEPS += $$HULL_BUILD/libhull_client.a
 # The version as a header qmake writes, which main.cpp includes, so that a

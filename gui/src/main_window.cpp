@@ -84,6 +84,18 @@ static bool in_own_folder(const QString &file)
 	       QFileInfo(QFileInfo(file).absolutePath()).absolutePath() == machines_home();
 }
 
+/* "core", or "core on HOST" for another host's: the status bar's word for
+ * it, which a terminal shows where it has no title bar. */
+static QString core_word()
+{
+	QString host = core_request::remote();
+
+	if (host.isEmpty())
+		return QStringLiteral("core");
+	host.remove(0, host.indexOf(QStringLiteral("://")) + 3);
+	return QStringLiteral("core on ") + host.section(QLatin1Char('/'), 0, 0);
+}
+
 static bool on_terminal()
 {
 	return QGuiApplication::platformName() == QStringLiteral("offscreen");
@@ -93,6 +105,13 @@ main_window::main_window(const QString &hull_program, QWidget *parent)
     : QMainWindow(parent), hull(hull_program)
 {
 	setWindowTitle(QStringLiteral("hull"));
+	/* Another host's core: named in the title, and ssh's own questions, a
+	 * password or a host key not yet known, asked here in a dialog. */
+	if (!core_request::remote().isEmpty()) {
+		setWindowTitle(QStringLiteral("hull -- %1").arg(core_request::remote()));
+		asker = new askpass_server(this);
+		asker->export_environment();
+	}
 
 	tree = new QTreeWidget;
 	tree->setColumnCount(3);
@@ -631,7 +650,8 @@ void main_window::refresh(std::function<void()> after)
 			}
 		}
 		rows = next;
-		core_state->setText(QStringLiteral("core: %1 machine%2")
+		core_state->setText(QStringLiteral("%1: %2 machine%3")
+		                        .arg(core_word())
 		                        .arg(held.size())
 		                        .arg(held.size() == 1 ? QString() : QStringLiteral("s")));
 		rebuild();
@@ -648,11 +668,11 @@ void main_window::refresh(std::function<void()> after)
 				        if (rows[i].added.file.isEmpty())
 					        rows.removeAt(i);
 			        }
-			        core_state->setText(QStringLiteral("core: not running"));
+			        core_state->setText(core_word() + QStringLiteral(": not running"));
 			        if (changed)
 				        rebuild();
 		        } else if (how != core_request::done) {
-			        core_state->setText(QStringLiteral("core: ") + reason);
+			        core_state->setText(core_word() + QStringLiteral(": ") + reason);
 		        }
 		        if (after)
 			        after();

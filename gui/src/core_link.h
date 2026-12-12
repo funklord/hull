@@ -62,6 +62,13 @@ public:
 	/* The runtime directory's hull/core.sock, as the core names it. */
 	static QString socket_path();
 
+	/* Every request after this to the core of `url`, ssh://[USER@]HOST
+	 * [:PORT][/DIR], as `hull -H` reaches it: true, or false with why. */
+	static bool set_remote(const QString &url, QString *why);
+
+	/* The remote's URL, or empty for the local core. */
+	static QString remote();
+
 signals:
 	void machines(const QList<machine_row> &rows);
 	void stats(qint64 cpu_us, qint64 io_bytes, qint64 memory_bytes);

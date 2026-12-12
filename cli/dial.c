@@ -70,10 +70,20 @@ int hull_dial_parse(const char *url, hull_dial_target *out, char *why, size_t ca
 	return 0;
 }
 
-static int dial_with(const hull_dial_target *remote, const char *command, int batch)
+static int dial_with(const hull_dial_target *remote, const char *command, int batch,
+                     pid_t *ssh_child)
 {
+	const char *control = getenv("HULL_SSH_CONTROL");
+	char        control_path[4200];
 	int         pair[2];
 	pid_t       child;
+
+	/* One ssh connection for many dials, as a window polling its core
+	 * needs: HULL_SSH_CONTROL names the socket ssh shares it on. */
+	if (control != NULL && control[0] != '\0' &&
+	    (size_t)snprintf(control_path, sizeof control_path, "-oControlPath=%s", control) >=
+	        sizeof control_path)
+		control = NULL;
 
 	if (socketpair(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0, pair) != 0)
 		return -1;
@@ -84,13 +94,18 @@ static int dial_with(const hull_dial_target *remote, const char *command, int ba
 		return -1;
 	}
 	if (child == 0) {
-		char *argv[18];
+		char *argv[22];
 		int   n = 0;
 
 		if (dup2(pair[1], 0) < 0 || dup2(pair[1], 1) < 0)
 			_exit(126);
 		argv[n++] = "ssh";
 		argv[n++] = "-T";
+		if (control != NULL && control[0] != '\0') {
+			argv[n++] = "-oControlMaster=auto";
+			argv[n++] = control_path;
+			argv[n++] = "-oControlPersist=60";
+		}
 		if (batch) {
 			argv[n++] = "-oBatchMode=yes";
 			argv[n++] = "-oConnectTimeout=15";
@@ -110,10 +125,17 @@ static int dial_with(const hull_dial_target *remote, const char *command, int ba
 		_exit(127);
 	}
 	close(pair[1]);
+	if (ssh_child != NULL)
+		*ssh_child = child;
 	return pair[0];
 }
 
 int hull_dial_host(const hull_dial_target *remote)
+{
+	return hull_dial_host_child(remote, NULL);
+}
+
+int hull_dial_host_child(const hull_dial_target *remote, pid_t *ssh_child)
 {
 	const char *far = getenv("HULL_REMOTE_HULL");
 	char        command[1100];
@@ -121,7 +143,7 @@ int hull_dial_host(const hull_dial_target *remote)
 	if (far == NULL || far[0] == '\0')
 		far = "hull";
 	snprintf(command, sizeof command, "%s dial", far);
-	return dial_with(remote, command, 0);
+	return dial_with(remote, command, 0, ssh_child);
 }
 
 int hull_dial_broker(const hull_dial_target *remote)
@@ -145,7 +167,7 @@ int hull_dial_broker(const hull_dial_target *remote)
 	}
 	command[at++] = '\'';
 	command[at] = '\0';
-	return dial_with(remote, command, 1);
+	return dial_with(remote, command, 1, NULL);
 }
 
 /* Every byte of `n` to `fd`: 0, or -1. */

@@ -1,8 +1,8 @@
 #!/bin/sh
 # remote_test.sh -- `hull -H ssh://...` (project.md section 4.10): a core
 # on another host, reached over ssh. Not part of `make check`, which starts
-# no sshd: `make check-remote` runs it. Its arguments are build/hull and
-# the static probe. "Another host" is a private sshd on 127.0.0.1, run as
+# no sshd: `make check-remote` runs it. Its arguments are build/hull, the
+# static probe and, where it is built, hull-gui, whose -H is tried too. "Another host" is a private sshd on 127.0.0.1, run as
 # the user on a port of its own, whose sessions have a runtime directory
 # this frontend's does not, so a machine that ran at the far end cannot
 # have run here. The sshd is killed by its pid at the end and on a signal,
@@ -12,6 +12,8 @@ set -u
 
 hull=$(cd "$(dirname "$1")" && pwd)/$(basename "$1")
 probe=$2
+gui=${3:-}
+[ -z "$gui" ] || gui=$(cd "$(dirname "$gui")" && pwd)/$(basename "$gui")
 dir=${BUILD_DIR:?}/test/remote
 case $dir in
 */test/remote) ;;
@@ -186,6 +188,60 @@ esac
 timeout 20 "$hull" stop --timeout 1 "$id" > /dev/null 2>&1
 wait "$run"
 unset HULL_HOST
+
+# The window on the far core (hull-gui -H): its list the far core's, its
+# Start running a file of this side there, its many requests one ssh
+# connection (HULL_SSH_CONTROL, ssh's ControlMaster), which is stopped by
+# its socket after. On a terminal of its own (gui_keys.py), with a home of
+# the test's own.
+if [ -n "$gui" ] && [ -x "$gui" ]; then
+	mkdir -p "$root/guihome"
+	# This runtime directory is too deep for ssh's socket, so the
+	# connection's is named short, as hull-gui names it in /run/user.
+	control_dir=$(mktemp -d /tmp/hull-remote-ssh.XXXXXX)
+	HULL_SSH_CONTROL=$control_dir/%C
+	export HULL_SSH_CONTROL
+	printf '(machine (source "dir:./tree") (mutable overlay) (command "/probe" "sleep" "60"))\n' \
+		> "$root/here/listed.conf"
+	HULL_HOST=$url$root/site timeout 60 "$hull" run -f "$root/here/listed.conf" \
+		> "$root/listed.out" 2>&1 &
+	run=$!
+	n=0
+	until "$hull" -H "$url" ps 2> /dev/null | grep -q running || [ "$n" -ge 50 ]; do
+		sleep 0.2
+		n=$((n + 1))
+	done
+	id=$("$hull" -H "$url" ps | awk '$NF == "running" { print $1 }')
+	out=$(cd "$root/here" && HOME=$root/guihome timeout 60 "$gui" -H "$url$root/site" --hull "$hull" \
+		--tui --snapshot 140x26 2>&1)
+	cases=$((cases + 1))
+	printf '%s\n' "$out" | grep -q "$id" ||
+		fail "hull-gui -H lists the far core's machine $id" "$out"
+	cases=$((cases + 1))
+	printf '%s\n' "$out" | grep -q "core on 127.0.0.1:$port: 1 machine" ||
+		fail 'and names the far host in its status bar' "$out"
+	timeout 20 "$hull" -H "$url" stop --timeout 1 "$id" > /dev/null 2>&1
+	wait "$run"
+	# Start (Ctrl+S) on a file of this side, its tree there: the far
+	# side's file read, in the window's output.
+	HOME=$root/guihome HULL_HOST=$url$root/site timeout 90 python3 -I "$(dirname "$0")/gui_keys.py" \
+		"$gui" "$hull" "$root/here" "$root/gui.txt" "b'hull'" "b'\\x13'" "b''" "b''" \
+		-- "$root/here/hull.conf" > /dev/null 2>&1
+	cases=$((cases + 1))
+	grep -q 'from the far side' "$root/gui.txt" ||
+		fail "hull-gui -H's Start runs the file on the far core" "$(tr -s ' ' < "$root/gui.txt" | tail -20)"
+	control=$(ls -d "$control_dir"/* 2> /dev/null | head -1)
+	cases=$((cases + 1))
+	if [ -z "$control" ]; then
+		fail "hull-gui -H shares one ssh connection" "$(ls -la "$control_dir")"
+	else
+		ssh -O exit -o ControlPath="$control" -p "$port" 127.0.0.1 > /dev/null 2>&1
+	fi
+	unset HULL_SSH_CONTROL
+	rm -rf "${control_dir:?}"
+else
+	printf 'remote: hull-gui -H not tried: no hull-gui built (make gui)\n'
+fi
 
 # What works on this host's store does not pretend otherwise.
 expect 2 'on this host' "$hull" -H "$url" build -f "$root/here/hull.conf" some/ref

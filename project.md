@@ -1142,7 +1142,7 @@ For fuzznet's sleeping peer. The clock runs on, the network stops answering; fra
 
 `hull -H ssh://[USER@]HOST[:PORT][/DIR] COMMAND`, or `HULL_HOST` (`cli/dial.c`): runs `ssh HOST hull dial`, which joins stdio to that user's core (starting one), so the protocol crosses unchanged.
 - Rejected: `ssh -L` -- it leaves a socket file here and starts no core there.
-- The plan is made here; `/DIR` is what relative paths mean there. Store commands (`build`, `images`, `pull`) are refused. `HULL_REMOTE_HULL` names the far program. The far core must speak this build's protocol.
+- The plan is made here; `/DIR` is what relative paths mean there. Store commands (`build`, `images`, `pull`) are refused. `HULL_REMOTE_HULL` names the far program. `HULL_SSH_CONTROL`, an ssh ControlPath, makes every dial share one connection (hull-gui sets it, §4.14). The far core must speak this build's protocol.
 - **Deferred by the holder, 2026-11-05: "let's try to stay away from network features for now and try to use ssh terminal for remote access features".** hull writes no network protocol and takes no fuzznet yet; `hull-root`'s and a broker's sockets check peers with `SO_PEERCRED` (§4.12).
 
 **Open**
@@ -1475,8 +1475,8 @@ Actions and keys: New Ctrl+N, Add Ctrl+O, Import Ctrl+I (`hull import --machine 
 - **Tests compile at `-Os`** as `gui.pro` does. Suites: `make check-gui` (`test/gui_test.sh`, qtty; `test/gui_desktop.sh`, `test/gui_screen.sh`, `test/gui_mouse.sh` under `xvfb-run`), `make check-screen`.
 - **Rejected:** VirtualBox's preview thumbnail -- the Screen tab is one tab away and a copy costs a listener.
 
+- **Another host's core, `hull-gui -H ssh://[USER@]HOST[:PORT][/DIR]` (or `HULL_HOST`), since 2026-12-13, the holder's word that day** ("drive remote cores also"), reversing the deferral above, which had weighed an ssh per request against a multiplexer: the multiplexer is ssh's own. Every request of the window's (`core_request`) dials as `hull -H` does (`hull_dial_host_child`, `cli/dial.c`, now in `libhull_client.a`), each ssh reaped where the window lives on; every `hull` it runs is given `HULL_HOST`, so Start, Stop, Terminal and the rest reach that core; and `HULL_SSH_CONTROL` makes every one of those ssh share one connection (`ControlMaster=auto`, `ControlPersist=60`), at `$XDG_RUNTIME_DIR/hull-gui-ssh-%C`, the temp directory where that would pass a socket address's 107 bytes. ssh's own questions -- a password, a host key not yet known -- are asked in the window through the askpass dialog (`SSH_ASKPASS`, `force`). The title names the host, and the status bar, `core on HOST: …`, where qtty draws no title. What stays this host's: a run's file and its secrets (as with `hull -H`), the store (Images and Pull are refused, as `hull -H images` is), and a local screen, which is the far host's display. **Rejected:** `ssh HOST hull-gui --tui` as the only way -- it works and still does, but gives a terminal's window, not this one; a socket forwarded by `ssh -L` -- rejected for `-H` itself (§4.10). **Measured** in `test/remote_test.sh` (`make check-remote`), against its private sshd: the window's list showing a machine running at the far end and the host in its title; Start (Ctrl+S) on a file of this side reading the far side's tree in the Output tab; and the shared connection's socket made.
 **Open / not yet:**
-- **`-H` remote cores, decided against for now**: an ssh per request or a multiplexer; `ssh HOST hull-gui --tui` gives the whole manager.
 - a form for keys New does not ask; Edit covers them.
 
 - Under qtty: Import's Ctrl+I is Tab on a terminal, so Import is reached by F10 and the Machine menu; the list's state dots and kind icons are desktop-only, costing the cells a name needs.

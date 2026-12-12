@@ -7,6 +7,7 @@
 #define HULL_DIAL_H
 
 #include <stddef.h>
+#include <sys/types.h>
 
 typedef struct hull_dial_target {
 	char destination[320];   /* USER@HOST, as ssh takes it */
@@ -21,6 +22,11 @@ int hull_dial_parse(const char *url, hull_dial_target *out, char *why, size_t ca
  * a descriptor, or -1. ssh's own messages go to this stderr, and it ends
  * when the socket does, this process's end closing with it. */
 int hull_dial_host(const hull_dial_target *remote);
+
+/* As hull_dial_host(), ssh's pid into `ssh_child` for a long-lived caller
+ * to reap. With HULL_SSH_CONTROL set, every dial shares one connection
+ * on that socket (ssh's ControlMaster), kept 60 s past the last. */
+int hull_dial_host_child(const hull_dial_target *remote, pid_t *ssh_child);
 
 /* A broker on another host (section 4.12): `hull broker-dial` there. As
  * hull_dial_host(), but for a script: nothing prompts, and a dead link

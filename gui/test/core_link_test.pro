@@ -20,7 +20,7 @@ QMAKE_CXXFLAGS += -ffunction-sections -fdata-sections -Wall -Wextra
 QMAKE_LFLAGS += -Wl,--gc-sections
 
 ROOT = $$PWD/../..
-INCLUDEPATH += $$PWD/../src $$ROOT/core $$ROOT/agent $$ROOT/sexpr $$HULL_BUILD/gen \
+INCLUDEPATH += $$PWD/../src $$ROOT/core $$ROOT/agent $$ROOT/sexpr $$ROOT/cli $$HULL_BUILD/gen \
 	$$SITU_RUNTIME
 LIBS += $$HULL_BUILD/libhull_client.a
 PRE_TARGETDEPS += $$HULL_BUILD/libhull_client.a

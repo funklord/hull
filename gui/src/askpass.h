@@ -36,6 +36,11 @@ public:
 	 * token, for a run; `base` alone where the socket cannot be had. */
 	QProcessEnvironment environment(const QProcessEnvironment &base);
 
+	/* The same into this process's own environment, with ssh's
+	 * SSH_ASKPASS, for what it forks without a QProcess: a remote core's
+	 * ssh, whose password or new host key is then asked in the window. */
+	void export_environment();
+
 private:
 	void ask(class QLocalSocket *socket);
 

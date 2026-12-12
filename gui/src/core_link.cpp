@@ -14,9 +14,11 @@
 #include <string.h>
 #include <sys/socket.h>
 #include <sys/un.h>
+#include <sys/wait.h>
 #include <unistd.h>
 
 extern "C" {
+#include "dial.h"
 #include "sexpr.h"
 #include "wire.h"
 }
@@ -63,6 +65,38 @@ static int dial_core()
 	return fd;
 }
 
+/* With -H, the core is the far host's, through ssh as `hull -H` dials it;
+ * each ssh is kept to be reaped, the window outliving many. */
+static hull_dial_target remote_target;
+static QString          remote_url;
+static QList<pid_t>     ssh_children;
+
+bool core_request::set_remote(const QString &url, QString *why)
+{
+	char             reason[1200];
+	const QByteArray bytes = url.toUtf8();
+
+	if (hull_dial_parse(bytes.constData(), &remote_target, reason, sizeof reason) != 0) {
+		*why = QString::fromUtf8(reason);
+		return false;
+	}
+	remote_url = url;
+	return true;
+}
+
+QString core_request::remote()
+{
+	return remote_url;
+}
+
+/* The ssh of dials whose requests have ended, reaped where gone. */
+static void reap_ssh()
+{
+	for (int i = ssh_children.size() - 1; i >= 0; i--)
+		if (waitpid(ssh_children[i], nullptr, WNOHANG) != 0)
+			ssh_children.removeAt(i);
+}
+
 core_request::core_request(QObject *parent) : QObject(parent)
 {
 }
@@ -81,7 +115,13 @@ core_request *core_request::send(QObject *parent, const char *type, const QStrin
 {
 	core_request *request = new core_request(parent);
 	hull_msg      m = {};
-	int           fd = dial_core();
+	pid_t         ssh = -1;
+	int           fd;
+
+	reap_ssh();
+	fd = remote_url.isEmpty() ? dial_core() : hull_dial_host_child(&remote_target, &ssh);
+	if (ssh > 0)
+		ssh_children << ssh;
 
 	/* Answered from the event loop, so that a caller has connected its
 	 * slots before anything is said. */

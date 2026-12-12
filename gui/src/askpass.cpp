@@ -193,3 +193,15 @@ void askpass_server::ask(QLocalSocket *socket)
 	reply.fill('\0');
 	socket->disconnectFromServer();
 }
+
+void askpass_server::export_environment()
+{
+	const QProcessEnvironment with = environment(QProcessEnvironment());
+
+	for (const QString &key : with.keys())
+		qputenv(key.toLocal8Bit().constData(), with.value(key).toLocal8Bit());
+	if (with.contains(QStringLiteral("HULL_ASKPASS"))) {
+		qputenv("SSH_ASKPASS", with.value(QStringLiteral("HULL_ASKPASS")).toLocal8Bit());
+		qputenv("SSH_ASKPASS_REQUIRE", "force");
+	}
+}

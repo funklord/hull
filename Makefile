@@ -508,7 +508,7 @@ GUI_QTTY = $(if $(wildcard $(QTTY_DIR)/qtty.pri),$(QTTY_LIB))
 
 gui: $(HULL) $(GUI_BIN)
 
-$(CLIENT_LIB): $(WIRE_OBJS) $(SEXPR_OBJS)
+$(CLIENT_LIB): $(WIRE_OBJS) $(SEXPR_OBJS) $(BUILD_DIR)/cli/dial.o
 	@rm -f '$@'
 	$(AR) rcs '$@' $^
 
@@ -1263,7 +1263,7 @@ check-virtualbox: $(HULL) $(AGENT_BIN) $(PROBE)
 	BUILD_DIR='$(BUILD_DIR)' sh test/virtualbox_test.sh '$(HULL)' '$(PROBE)'
 
 check-remote: $(HULL) $(AGENT_BIN) $(PROBE)
-	BUILD_DIR='$(BUILD_DIR)' sh test/remote_test.sh '$(HULL)' '$(PROBE)'
+	BUILD_DIR='$(BUILD_DIR)' sh test/remote_test.sh '$(HULL)' '$(PROBE)' '$(wildcard $(GUI_BIN))'
 
 check-pc: $(HULL) $(AGENT_BIN) $(PROBE)
 	BUILD_DIR='$(BUILD_DIR)' sh test/pc_test.sh '$(HULL)' '$(PROBE)'
