@@ -1841,7 +1841,14 @@ void main_window::start()
 	});
 	connect(run, &QProcess::finished, this, [this, run, row_of](int code, QProcess::ExitStatus) {
 		row *r = row_of();
-		QByteArray said = QStringLiteral("[hull run exited %1]\n").arg(code).toUtf8();
+		/* A signal's status said as what it was, so Stop's 143 does not
+		 * read as a failure. */
+		QByteArray said = QStringLiteral("[hull run exited %1%2]\n")
+		                      .arg(code)
+		                      .arg(code == 143   ? QStringLiteral(": stopped")
+		                           : code == 137 ? QStringLiteral(": powered off")
+		                                         : QString())
+		                      .toUtf8();
 
 		run->deleteLater();
 		if (r != nullptr) {
