@@ -1258,6 +1258,13 @@ echo "mac=$(cat /sys/class/net/eth0/address)"
 echo booted
 if [ -e /alarm ]; then echo 0 > /sys/class/rtc/rtc0/wakealarm; echo +5 > /sys/class/rtc/rtc0/wakealarm && echo alarm-set; fi
 if [ -e /sleep ]; then echo mem > /sys/power/state && echo resumed; fi
+if [ -e /hibernate ] && [ -e /sys/block/sdb/dev ]; then
+	# An image on the swap disk is restored here, and this boot ends.
+	cat /sys/block/sdb/dev > /sys/power/resume 2>/dev/null
+	mkswap /dev/sdb > /dev/null && swapon /dev/sdb && echo hibernating &&
+		echo disk > /sys/power/state && echo resumed
+	sleep 1
+fi
 poweroff -f
 INIT
 	chmod +x "$wtree/init.sh"
@@ -1357,6 +1364,37 @@ INIT
 			"$(cat "$root/pcs3.out") $(grep -i 'woke' "$XDG_RUNTIME_DIR/hull/core.log" | tail -3)"
 	timeout 30 "$hull" stop pcs3 > /dev/null 2>&1
 	wait "$pcs3"
+	rm -f "$wtree/sleep"
+	# Hibernated, S4: the guest writes its image to a swap disk and powers
+	# off; a magic packet powers it on, and its next boot restores the
+	# image -- the first boot's "resumed", after one "hibernating".
+	touch "$wtree/hibernate"
+	out=$(timeout 120 "$hull" export --bootable "$wtree" "$root/hib.img" --init /init.sh 2>&1)
+	status 'a bootable export that hibernates' "$?" 0 "$out"
+	rm -f "$wtree/hibernate"
+	truncate -s 512M "$root/s4swap.img"
+	printf '(machine (backend pc) (hostname "pcs4") (source "media:disk") (media (medium (type disk) (source "image:./hib.img")) (medium (type disk) (source "image:./s4swap.img"))) (memory "512M") (segments "%s") (wake lan) (tuning (pc (nic e1000) (firmware uefi))))\n' \
+		"$wseg" > "$root/pcs4.conf"
+	(cd "$root" && exec timeout -k 2 400 "$hull" run -f "$root/pcs4.conf" > "$root/pcs4.out" 2>&1) &
+	pcs4=$!
+	pc_booted pcs4 1
+	cases=$((cases + 1))
+	grep -aq '^hibernating' "$root/pcs4.out" && "$hull" ps 2>/dev/null | grep -q '^pcs4 .* off' ||
+		fail "a PC that hibernates was not off once its image was written" \
+			"$("$hull" ps 2>&1) $(cat "$root/pcs4.out")"
+	hmac=$(grep -a '^mac=' "$root/pcs4.out" | head -1 | cut -d= -f2 | tr -d '\r')
+	magic_from_peer "$hmac"
+	tries=0
+	until grep -aq '^resumed' "$root/pcs4.out" || [ "$tries" -ge 240 ]; do
+		tries=$((tries + 1))
+		sleep 0.5
+	done
+	cases=$((cases + 1))
+	grep -aq '^resumed' "$root/pcs4.out" && [ "$(grep -ac '^hibernating' "$root/pcs4.out")" = 1 ] ||
+		fail "a hibernated PC woken by a magic packet did not restore its image" \
+			"$(cat "$root/pcs4.out") $(grep -i 'woke' "$XDG_RUNTIME_DIR/hull/core.log" | tail -3)"
+	timeout 30 "$hull" stop pcs4 > /dev/null 2>&1
+	wait "$pcs4"
 
 	# What Windows 11 asks of a PC (fmake, 2026-11-12): a TPM 2.0 of
 	# swtpm's, which the guest's own kernel finds, its state kept in
