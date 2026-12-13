@@ -1,3 +1,19 @@
+hull (0.90-010) unstable; urgency=medium
+
+  * (wake lan rtc): a machine whose guest powers off is held off, not
+    ended, and woken by a Wake-on-LAN magic packet, its clock's alarm,
+    or `hull wake` -- on the vm and pc classes; a magic packet also
+    wakes a guest suspended to RAM, and a hibernated vm guest stays off
+    until woken.
+  * A pc disk takes (model ...) and (serial ...), what its ATA IDENTIFY
+    answers, so a copied system finds it by /dev/disk/by-id.
+  * hull commit --tar keeps a hard link as the file it names and a path
+    given twice once; a pax global header and old regular-file types are
+    read, and a sparse file is refused, in commit and in pulled layers.
+  * hull android fetch playstore gets a Google Play system image.
+
+ -- Nabeel Sowan <nabeel@vibes.se>  Sun, 13 Dec 2026 20:42:46 +0100
+
 hull (0.90-009) unstable; urgency=medium
 
   * hull commit --tar commits a hard link as the file it names, where it
