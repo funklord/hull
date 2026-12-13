@@ -325,6 +325,7 @@ typedef struct entry {
 	uint8_t          **xattr_values;
 	size_t            *xattr_lengths;
 	size_t             xattr_count;
+	int                sparse;    /* pax's GNU.sparse.*: the data is a map, then pieces */
 } entry;
 
 static void free_entry(entry *e)
@@ -508,7 +509,9 @@ static int read_pax(const uint8_t *data, size_t n, entry *e)
 			return -1;
 		key_length = (size_t)(equals - key);
 		value_length = start + length - 1u - (size_t)(equals + 1 - (const char *)data);
-		if (key_length == 4u && memcmp(key, "path", 4u) == 0) {
+		if (key_length > 11u && memcmp(key, "GNU.sparse.", 11u) == 0) {
+			e->sparse = 1;
+		} else if (key_length == 4u && memcmp(key, "path", 4u) == 0) {
 			free(e->name);
 			e->name = strndup(equals + 1, value_length);
 		} else if (key_length == 8u && memcmp(key, "linkpath", 8u) == 0) {
@@ -773,6 +776,13 @@ static int apply(hull_unpack *u, layer_in *gz, entry *e, uint64_t *skipped, char
 			return skip(gz, e->size + padding(e->size)) == 0 ? 0 :
 			       say(why, cap, "the layer ends inside an entry", NULL);
 		return say(why, cap, e->name, "a layer's path with `.` or `..` in it, refused");
+	}
+	/* A sparse file, GNU's 'S' or pax's GNU.sparse.*: its data is a map
+	 * and the pieces it places, another file read as its bytes. */
+	if (e->type == 'S' || e->sparse) {
+		say(why, cap, path, "a sparse file, which hull does not read");
+		free(path);
+		return -1;
 	}
 	base = strrchr(path, '/');
 	base = base != NULL ? base + 1 : path;

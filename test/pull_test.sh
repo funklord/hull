@@ -136,6 +136,10 @@ printf '%s\n' "$pulled" | grep -q 'layer 3 of 3' &&
 	printf '%s\n' "$pulled" | grep -q 'dev/null: a device, which is not made rootless, left out' ||
 	fail "the pull did not apply three layers, or did not say the device" "$pulled"
 cases=$((cases + 1))
+printf '%s\n' "$pulled" | grep -q '^hull: pull: odd: a tar entry of type Z, left out$' ||
+	fail "an entry of an unknown kind was not said and left out" "$pulled"
+expect 1 'holes: a sparse file, which hull does not read' "$hull" pull "127.0.0.1:$port/test/sparse:1"
+cases=$((cases + 1))
 grep -q 'a token sent where it was not given' "$root/registry.log" &&
 	fail "the token went to a host that was not the registry" "" || :
 expect 0 '' "$hull" materialize "$image" "$root/out"
@@ -152,6 +156,7 @@ check() { # WHAT CONDITION...
 	"$@" || fail "$what" "$(cd "$root/out" && find . | sort | head -40)"
 }
 check "a file a later layer replaced" [ "$(cat "$root/out/etc/greeting")" = replaced ]
+check "the file after an entry of an unknown kind" [ "$(cat "$root/out/etc/after-odd")" = after ]
 check "the replaced file's mode" [ "$(stat -c %a "$root/out/etc/greeting")" = 600 ]
 check "a hardlink to a replaced file kept its content" [ "$(cat "$root/out/etc/again")" = hello ]
 check "a whiteout" [ ! -e "$root/out/etc/gone" ]

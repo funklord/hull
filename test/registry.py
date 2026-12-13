@@ -132,6 +132,10 @@ def build(root, probe, arch):
 		(node("ro/inside"), b"inside\n"),
 		(node(long_name), b"long\n"),
 		(node("dev/null", tarfile.CHRTYPE, 0o666), None),
+		# A kind no tar here writes, with bytes: left out, and its bytes
+		# read past rather than taken for the next header.
+		(node("odd", b"Z"), b"bytes of a kind nobody keeps\n" * 40),
+		(node("etc/after-odd"), b"after\n"),
 	])
 	second = tar_of([
 		(node("etc/.wh.gone"), b""),
@@ -149,6 +153,14 @@ def build(root, probe, arch):
 		(node("abs/rooted"), b"rooted\n"),
 	], tarfile.GNU_FORMAT)
 	third = tar_of([(node("srv/plain"), b"plain\n")], tarfile.USTAR_FORMAT)
+	# A sparse file by pax's GNU.sparse keys, which a pull refuses: its
+	# data is a map and the pieces it places.
+	manifest("test/sparse", "1", [(plain, tar_of([
+		(node("GNUSparseFile.1/holes", pax={"GNU.sparse.major": "1", "GNU.sparse.minor": "0",
+		                                    "GNU.sparse.name": "holes",
+		                                    "GNU.sparse.realsize": "1048576"}),
+		 b"1\n0\n4\n" + b"\0" * 506 + b"head"),
+	]))])
 	manifest("test/image", "1", [(gz, gzip.compress(first, mtime=0)),
 	                             (gz, gzip.compress(second, mtime=0)),
 	                             (plain, third)],
