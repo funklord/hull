@@ -56,9 +56,15 @@ out=$(printf '(frame)\n(frame)\n(frame)\n(frame)\n(frame)\n(frame)\n(nmi)\n(fram
 check "a frame is (ok cycles)" "$out" '^\(ok [0-9]+\)$'
 check "nmi is T once NMIs run" "$out" '^\(nmi T\)$'
 check "frame-state holds what a lockstep compare reads" "$out" \
-	'^\(frame-state \(cycles [0-9]+\) \(nmi T\) \(cpu \(pc [0-9]+\).*\) \(ram "[0-9a-f]{4096}"\) \(prg-ram "[0-9a-f]{16384}"\) \(ppu \(ctrl 128\).*\) \(mapper ""\)\)$'
+	'^\(frame-state \(cycles [0-9]+\) \(nmi T\) \(cpu \(pc [0-9]+\).*\) \(ram "[0-9a-f]+"\) \(prg-ram "[0-9a-f]+"\) \(ppu \(ctrl 128\).*\) \(mapper ""\)\)$'
+# Block lengths by awk: a counted repetition of thousands in grep -E
+# builds an automaton that takes minutes on a loaded machine.
+check "frame-state's RAM is 2048 bytes and its PRG RAM 8192" \
+	"$(printf '%s\n' "$out" | awk '/^\(frame-state/ { match($0, /\(ram "[0-9a-f]*"/); r = RLENGTH - 7
+		match($0, /\(prg-ram "[0-9a-f]*"/); print r, RLENGTH - 11 }')" '^4096 16384$'
 check "a block is one hex string" "$out" '^\(palette "21[0-9a-f]{62}"\)$'
-check "logical nametables, 4096 bytes" "$out" '^\(nametables "55[0-9a-f]{8190}"\)$'
+check "logical nametables, 4096 bytes" \
+	"$(printf '%s\n' "$out" | awk '/^\(nametables "55[0-9a-f]*"\)$/ { print length($0) - 15 }')" '^8192$'
 check "prg-bank of ROM" "$out" '^\(prg-bank 0\)$'
 check "prg-bank of RAM is none" "$out" '^\(prg-bank none\)$'
 
@@ -106,6 +112,14 @@ head -c 10 /dev/zero >> "$dir/jam.nes"
 out=$(printf '(step)\n(cpu)\n' | timeout 60 "$hull_nes" "$dir/jam.nes")
 check "a jam is (refused why (cycles N))" "$out" '^\(refused "jam \$02 at \$8000" \(cycles 7\)\)$'
 check "and the machine is still readable" "$out" '^\(cpu \(pc 32768\)'
+
+# The window: played under SDL's dummy video for 60 frames, the last
+# written out -- the program's backdrop, $21, in Mesen's 2C02 colours.
+out=$(SDL_VIDEODRIVER=dummy timeout 60 "$hull_nes" --window --frames 60 --screenshot "$dir/shot.ppm" "$rom" 2>&1; echo "status $?")
+check "--window plays its frames and ends" "$out" '^status 0$'
+colours=$(tail -c 184320 "$dir/shot.ppm" 2>/dev/null | od -An -v -tx1 -w3 | sort -u | tr -d ' ')
+check "the picture is the backdrop, \$21 as \$64B0FF" "$colours" '^64b0ff$'
+check "the screenshot is 256 by 240" "$(head -c 15 "$dir/shot.ppm" 2>/dev/null | tr '\n' ' ')" '^P6 256 240 255 $'
 
 rm -rf "${dir:?}"
 printf 'nes_wire_test: %d cases, %d failed\n' "$cases" "$failures"

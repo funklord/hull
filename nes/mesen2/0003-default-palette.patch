@@ -1,0 +1,30 @@
+diff --git a/Core/NES/NesDefaultVideoFilter.cpp b/Core/NES/NesDefaultVideoFilter.cpp
+index 22999798..4dd01c98 100644
+--- a/Core/NES/NesDefaultVideoFilter.cpp
++++ b/Core/NES/NesDefaultVideoFilter.cpp
+@@ -78,6 +78,11 @@ void NesDefaultVideoFilter::GenerateFullColorPalette(uint32_t paletteBuffer[512]
+ 	}
+ }
+ 
++void NesDefaultVideoFilter::GetDefaultPalette(uint32_t palette[64])
++{
++	memcpy(palette, _ppuPaletteArgb[0], sizeof(_ppuPaletteArgb[0]));
++}
++
+ void NesDefaultVideoFilter::GetFullPalette(uint32_t palette[512], NesConfig& nesCfg, PpuModel model)
+ {
+ 	if(model == PpuModel::Ppu2C02) {
+diff --git a/Core/NES/NesDefaultVideoFilter.h b/Core/NES/NesDefaultVideoFilter.h
+index f5b083e8..6c71d04b 100644
+--- a/Core/NES/NesDefaultVideoFilter.h
++++ b/Core/NES/NesDefaultVideoFilter.h
+@@ -27,6 +27,9 @@ public:
+ 
+ 	static void GenerateFullColorPalette(uint32_t paletteBuffer[512]);
+ 	static void GetFullPalette(uint32_t palette[512], NesConfig& nesCfg, PpuModel model);
++	//hull: the built-in 2C02 palette, 64 colours, for a frontend with no
++	//user palette of its own (the UI seeds NesConfig.UserPalette).
++	static void GetDefaultPalette(uint32_t palette[64]);
+ 
+ 	static uint32_t GetDefaultPixelBrightness(uint16_t colorIndex, PpuModel model);
+ 

@@ -27,6 +27,7 @@
 #include "NES/NesMemoryManager.h"
 #include "NES/NesTypes.h"
 #include "NES/BaseMapper.h"
+#include "NES/NesDefaultVideoFilter.h"
 #include "NES/Input/NesController.h"
 #include "Shared/Interfaces/IInputProvider.h"
 #include "Shared/MemoryOperationType.h"
@@ -700,4 +701,25 @@ extern "C" void nes_nametables_logical(const nes *machine, uint8_t out[4096])
 	BaseMapper *mapper = machine->console->GetMapper();
 	for (uint16_t i = 0; i < 4096; i++)
 		out[i] = mapper->DebugReadVram((uint16_t)(0x2000 + i));
+}
+
+extern "C" void nes_palette_rgb(const nes *machine, uint32_t out[512])
+{
+	/* Mesen's own 2C02 colours where no user palette was given, as its UI
+	 * would seed one (nes/mesen2/0003). */
+	NesConfig config = machine->emu->GetSettings()->GetNesConfig();
+	if (!config.IsFullColorPalette && config.UserPalette[0x30] == 0)
+		NesDefaultVideoFilter::GetDefaultPalette(config.UserPalette);
+	NesDefaultVideoFilter::GetFullPalette(out, config, machine->ppu->GetPpuModel());
+	for (int i = 0; i < 512; i++)
+		out[i] &= 0xffffff;
+}
+
+extern "C" void nes_picture(const nes *machine, uint32_t out[256 * 240])
+{
+	uint32_t palette[512];
+	nes_palette_rgb(machine, palette);
+	uint16_t *buffer = machine->ppu->GetScreenBuffer(true);
+	for (size_t i = 0; i < 256 * 240; i++)
+		out[i] = palette[buffer[i] & 0x1ff];
 }

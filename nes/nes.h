@@ -258,6 +258,13 @@ void nes_oam(const nes *machine, uint8_t out[256]);
 size_t nes_chr_ram(const nes *machine, uint8_t *out, size_t cap);  /* 0 for CHR ROM */
 void nes_framebuffer(const nes *machine, uint8_t out[256 * 240]);  /* palette indices, not RGB */
 
+/* The colours the core gives the 2C02's 512 -- 64, under each of the 8
+ * emphasis settings, index (emphasis << 6) | colour -- as 0xRRGGBB, and
+ * the last complete frame in them, emphasis applied: for a screen, not
+ * for comparing, which nes_framebuffer's indices are. */
+void nes_palette_rgb(const nes *machine, uint32_t out[512]);
+void nes_picture(const nes *machine, uint32_t out[256 * 240]);
+
 /* The APU register writes since the last call, (reg,value), reg the low
  * byte of the $40xx address: respec has its own sound, so a log is enough. */
 typedef struct nes_apu_write { uint8_t reg, value; } nes_apu_write;

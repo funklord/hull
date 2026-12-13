@@ -845,10 +845,10 @@ $(QEMU_EMMC_BIN): $(QEMU_EMMC_TAR)
 # wrapper over nes.h (nes/nes.cpp) is built only by check-nes, so this
 # is opt-in. hull's changes to the core, nes/mesen2/NNNN-*.patch, are
 # applied first, in order, each once: running on the caller's thread,
-# and the CPU's bus and interrupt hooks. Mesen's makefile tracks no
+# the CPU's bus and interrupt hooks, and the built-in palette made public. Mesen's makefile tracks no
 # header dependencies, so a patch that changes a class's layout in a
 # header needs `make -C mesen2 clean` before the build; the present ones
-# do not (0001 declares a method, 0002 adds globals to NesCpu.cpp). A
+# do not (0001 and 0003 declare methods, 0002 adds globals to NesCpu.cpp). A
 # patch is changed by reverting it in mesen2 (git -C mesen2 apply -R)
 # before editing, never in place.
 # GPL-3 (the holder's choice); it stays out of process from respec.
@@ -1236,8 +1236,11 @@ $(BUILD_DIR)/test/nes_ines_test: $(TEST_INES_OBJS) $(BUILD_DIR)/nes/ines.o
 # the GPL-3 core, so it is built by its own target and never by `all`.
 HULL_NES = $(BUILD_DIR)/hull-nes
 hull-nes: $(HULL_NES)
+$(BUILD_DIR)/nes/main.o: nes/main.c
+	@mkdir -p '$(@D)'
+	$(CC) $(CPPFLAGS) $(shell sdl2-config --cflags) $(HOST_CFLAGS) $(WARNINGS) $(DEPFLAGS) -c -o $@ $<
 $(HULL_NES): $(BUILD_DIR)/nes/main.o $(BUILD_DIR)/nes/nes.o $(BUILD_DIR)/nes/ines.o | mesen-core
-	$(MESEN_CXX) $(HOST_CFLAGS) -o $@ $^ $(MESEN_LINK) -pthread
+	$(MESEN_CXX) $(HOST_CFLAGS) -o $@ $^ $(MESEN_LINK) $(shell sdl2-config --libs) -pthread
 
 $(BUILD_DIR)/test/nes_conformance_test: $(BUILD_DIR)/test/nes_conformance_test.o $(BUILD_DIR)/nes/nes.o $(BUILD_DIR)/nes/ines.o | mesen-core
 	$(MESEN_CXX) $(HOST_CFLAGS) -o $@ $^ $(MESEN_LINK) -pthread

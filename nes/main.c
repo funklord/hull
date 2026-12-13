@@ -30,6 +30,14 @@
  * what a lockstep compare reads each frame, the pictures left out. End
  * of input ends the program as (quit) does; it never forks.
  *
+ *   hull-nes --window [--frames N] [--screenshot PATH] [pin flags] ROM
+ *
+ * plays it instead: the picture on an SDL window, as the dos class's
+ * DOSBox shows its own, at the NES's frame rate; the keyboard is pad 1
+ * (arrows, X for A, Z for B, Enter Start, Right Shift Select). Closing
+ * the window ends it. --frames ends it after N frames and --screenshot
+ * writes the last as a PPM, for a test under SDL's dummy video.
+ *
  * A separate program, because it links the GPL-3 core: hull itself never
  * does.
  */
@@ -38,6 +46,8 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+
+#include <SDL.h>
 
 #include "nes.h"
 
@@ -404,10 +414,96 @@ static int answer(nes *m, request *r)
 	return 0;
 }
 
+/* The game on a window until it is closed or `frames` have run (0: no
+ * limit); the last picture written to `screenshot` where given. */
+static int play(nes *m, long frames, const char *screenshot)
+{
+	static uint32_t picture[256 * 240];
+	char why[256];
+
+	if (SDL_Init(SDL_INIT_VIDEO | SDL_INIT_EVENTS) != 0) {
+		fprintf(stderr, "hull-nes: no screen: %s\n", SDL_GetError());
+		return 1;
+	}
+	SDL_Window *window = SDL_CreateWindow("hull-nes", SDL_WINDOWPOS_UNDEFINED,
+	                                      SDL_WINDOWPOS_UNDEFINED, 256 * 3, 240 * 3,
+	                                      SDL_WINDOW_RESIZABLE);
+	SDL_Renderer *renderer = window ? SDL_CreateRenderer(window, -1, 0) : NULL;
+	SDL_Texture *texture = renderer ? SDL_CreateTexture(renderer, SDL_PIXELFORMAT_ARGB8888,
+	                                                    SDL_TEXTUREACCESS_STREAMING, 256, 240)
+	                                : NULL;
+	if (!texture) {
+		fprintf(stderr, "hull-nes: no window: %s\n", SDL_GetError());
+		SDL_Quit();
+		return 1;
+	}
+	SDL_RenderSetLogicalSize(renderer, 256, 240);
+
+	/* NTSC: 39,375,000 / 655,171 frames a second, about 60.0988. */
+	const double period = 655171.0 / 39375000.0;
+	double frequency = (double)SDL_GetPerformanceFrequency();
+	double next = (double)SDL_GetPerformanceCounter() / frequency;
+	int status = 0;
+	long count = 0;
+	for (int running = 1; running && (frames <= 0 || count < frames); count++) {
+		SDL_Event event;
+		while (SDL_PollEvent(&event))
+			if (event.type == SDL_QUIT)
+				running = 0;
+		const Uint8 *keys = SDL_GetKeyboardState(NULL);
+		uint8_t held = (uint8_t)((keys[SDL_SCANCODE_X] ? NES_A : 0) | (keys[SDL_SCANCODE_Z] ? NES_B : 0)
+		                         | (keys[SDL_SCANCODE_RSHIFT] ? NES_SELECT : 0)
+		                         | (keys[SDL_SCANCODE_RETURN] ? NES_START : 0)
+		                         | (keys[SDL_SCANCODE_UP] ? NES_UP : 0)
+		                         | (keys[SDL_SCANCODE_DOWN] ? NES_DOWN : 0)
+		                         | (keys[SDL_SCANCODE_LEFT] ? NES_LEFT : 0)
+		                         | (keys[SDL_SCANCODE_RIGHT] ? NES_RIGHT : 0));
+		nes_input(m, 0, held);
+		if (nes_frame(m, why, sizeof why) < 0) {
+			fprintf(stderr, "hull-nes: the machine stopped: %s\n", why);
+			status = 1;
+			break;
+		}
+		nes_picture(m, picture);
+		SDL_UpdateTexture(texture, NULL, picture, 256 * (int)sizeof picture[0]);
+		SDL_RenderClear(renderer);
+		SDL_RenderCopy(renderer, texture, NULL, NULL);
+		SDL_RenderPresent(renderer);
+		next += period;
+		double now = (double)SDL_GetPerformanceCounter() / frequency;
+		if (next > now)
+			SDL_Delay((Uint32)((next - now) * 1000.0));
+		else if (now - next > 0.25)
+			next = now;      /* fallen behind: start the pacing again */
+	}
+	if (screenshot) {
+		FILE *f = fopen(screenshot, "wb");
+		if (!f) {
+			fprintf(stderr, "hull-nes: cannot write %s\n", screenshot);
+			status = 1;
+		} else {
+			fprintf(f, "P6\n256 240\n255\n");
+			for (size_t i = 0; i < 256 * 240; i++) {
+				fputc((int)(picture[i] >> 16 & 0xff), f);
+				fputc((int)(picture[i] >> 8 & 0xff), f);
+				fputc((int)(picture[i] & 0xff), f);
+			}
+			if (fclose(f) != 0)
+				status = 1;
+		}
+	}
+	SDL_DestroyTexture(texture);
+	SDL_DestroyRenderer(renderer);
+	SDL_DestroyWindow(window);
+	SDL_Quit();
+	return status;
+}
+
 static int usage(void)
 {
 	fprintf(stderr, "usage: hull-nes [--ram zero|ff] [--open-bus] [--undocumented] [--decimal]\n"
 	                "                [--frame-irq] [--bus-conflicts on|off] ROM\n"
+	                "       hull-nes --window [--frames N] [--screenshot PATH] [flags] ROM\n"
 	                "requests on stdin, one per line; see nes/main.c\n");
 	return 2;
 }
@@ -418,6 +514,10 @@ int main(int argc, char **argv)
 	nes_pins want, got;
 	size_t length;
 	int i;
+
+	int window = 0;
+	long frames = 0;
+	const char *screenshot = NULL;
 
 	nes_pins_default(&want);
 	for (i = 1; i < argc && argv[i][0] == '-'; i++) {
@@ -433,6 +533,14 @@ int main(int argc, char **argv)
 				want.ram_fill = 0xff;
 			else
 				want.ram_fill = -1;      /* nes_new says why */
+		} else if (!strcmp(flag, "--window")) {
+			window = 1;
+		} else if (!strcmp(flag, "--frames") && i + 1 < argc) {
+			frames = strtol(argv[++i], NULL, 10);
+			if (frames <= 0)
+				return usage();
+		} else if (!strcmp(flag, "--screenshot") && i + 1 < argc) {
+			screenshot = argv[++i];
 		} else if (!strcmp(flag, "--open-bus")) {
 			want.no_open_bus = 0;
 		} else if (!strcmp(flag, "--undocumented")) {
@@ -464,6 +572,11 @@ int main(int argc, char **argv)
 	if (!m) {
 		error(why);
 		return 1;
+	}
+	if (window) {
+		int status = play(m, frames, screenshot);
+		nes_free(m);
+		return status;
 	}
 	pins_got = &got;
 	printf("(ready (version ");
