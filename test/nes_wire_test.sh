@@ -37,6 +37,10 @@ run() {
 }
 
 out=$(printf '' | run)
+abs_nes=$(realpath "$hull_nes")
+abs_rom=$(realpath "$rom")
+out=$(cd / && printf '' | timeout 60 "$abs_nes" "$abs_rom" 2>&1)
+check "it starts from another directory (the core found by its RUNPATH)" "$out" '^\(ready '
 check "the ready line comes first, unasked" "$out" \
 	'^\(ready \(version "hull-nes [^"]*Mesen2[^"]*"\) \(header \(mapper 0\) \(prg-banks 1\)'
 check "it carries the pins got" "$out" '\(pins \(ram-fill 0\) \(no-open-bus 0\) \(refuse-undocumented 1\)'

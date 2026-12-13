@@ -855,6 +855,12 @@ $(QEMU_EMMC_BIN): $(QEMU_EMMC_TAR)
 MESEN_PLATFORM ?= linux-x64
 MESEN_CORE      = mesen2/InteropDLL/obj.$(MESEN_PLATFORM)/MesenCore.so
 MESEN_PATCHES   = $(sort $(wildcard nes/mesen2/*.patch))
+# By a bare name, -l:, so NEEDED holds no path: a library linked by a
+# path with a slash in it is looked for against the working directory and
+# the RUNPATH is never read (respec found hull-nes starting only from
+# hull's root).
+MESEN_LINK      = -L'$(abspath $(dir $(MESEN_CORE)))' -l:MesenCore.so \
+                  -Wl,-rpath,'$(abspath $(dir $(MESEN_CORE)))'
 mesen-core:
 	@test -f mesen2/makefile || { echo 'mesen2 is not checked out: git submodule update --init mesen2' >&2; exit 1; }
 	@for p in $(MESEN_PATCHES); do \
@@ -1231,10 +1237,10 @@ $(BUILD_DIR)/test/nes_ines_test: $(TEST_INES_OBJS) $(BUILD_DIR)/nes/ines.o
 HULL_NES = $(BUILD_DIR)/hull-nes
 hull-nes: $(HULL_NES)
 $(HULL_NES): $(BUILD_DIR)/nes/main.o $(BUILD_DIR)/nes/nes.o $(BUILD_DIR)/nes/ines.o | mesen-core
-	$(MESEN_CXX) $(HOST_CFLAGS) -o $@ $^ '$(MESEN_CORE)' -Wl,-rpath,'$(abspath $(dir $(MESEN_CORE)))' -pthread
+	$(MESEN_CXX) $(HOST_CFLAGS) -o $@ $^ $(MESEN_LINK) -pthread
 
 $(BUILD_DIR)/test/nes_test: $(BUILD_DIR)/test/nes_test.o $(BUILD_DIR)/nes/nes.o $(BUILD_DIR)/nes/ines.o | mesen-core
-	$(MESEN_CXX) $(HOST_CFLAGS) -o $@ $^ '$(MESEN_CORE)' -Wl,-rpath,'$(abspath $(dir $(MESEN_CORE)))' -pthread
+	$(MESEN_CXX) $(HOST_CFLAGS) -o $@ $^ $(MESEN_LINK) -pthread
 
 $(BUILD_DIR)/test/iso_test: $(TEST_ISO_OBJS) $(BUILD_DIR)/engine/iso.o $(GEN_DIR)/disc.o \
                             $(BUILD_DIR)/situ/situ.o
