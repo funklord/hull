@@ -11,7 +11,7 @@
  * author's reading of the hardware, not from respec's own model.
  *
  * This header is hull's internal contract over whichever core is vendored:
- * `engine/nes.c` drives the core through it, and hull exposes these same
+ * `nes/nes.cpp` drives the core through it, and hull exposes these same
  * capabilities to respec OUT OF PROCESS (over `hull exec` or a trace
  * socket), since respec steps finely only across the one frame a
  * differential compare flagged, so a transport cost per frame is cheap.

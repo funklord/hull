@@ -1,0 +1,39 @@
+diff --git a/Core/Shared/Emulator.cpp b/Core/Shared/Emulator.cpp
+index c1271640..3a66678e 100644
+--- a/Core/Shared/Emulator.cpp
++++ b/Core/Shared/Emulator.cpp
+@@ -107,6 +107,18 @@ void Emulator::Release()
+ 	_shortcutKeyHandler.reset();
+ }
+ 
++void Emulator::RunOnCallerThread()
++{
++	_runLock.Acquire();
++	_stopFlag = false;
++	_isRunAheadFrame = false;
++	_emulationThreadId = std::this_thread::get_id();
++	_frameDelay = GetFrameDelay();
++	_stats.reset(new DebugStats());
++	_frameLimiter.reset(new FrameLimiter(_frameDelay));
++	_lastFrameTimer.Reset();
++}
++
+ void Emulator::Run()
+ {
+ 	if(!_console) {
+diff --git a/Core/Shared/Emulator.h b/Core/Shared/Emulator.h
+index 0076ad9b..be3f9b01 100644
+--- a/Core/Shared/Emulator.h
++++ b/Core/Shared/Emulator.h
+@@ -181,6 +181,11 @@ public:
+ 	void Unlock();
+ 	bool IsThreadPaused();
+ 
++	//hull: run frames on the calling thread, with no emulation thread
++	//(a ROM loaded with stopRom=false starts none). Does what Run() does
++	//before its loop; the caller then drives the console itself.
++	void RunOnCallerThread();
++
+ 	bool IsDebuggerBlocked() { return _blockDebuggerRequestCount > 0; }
+ 	void SuspendDebugger(bool release);
+ 
