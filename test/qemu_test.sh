@@ -1424,6 +1424,95 @@ printf '%s\n' "$early" | grep -q 'not asleep' && grep -q '^asleep=' "$root/vlid.
 	fail "hull wake did not wake a sleeping guest, or woke one not asleep" \
 		"$early $(cat "$root/vlid.out")"
 
+# (wake lan rtc), for fuzznet's hostup (holder, 2026-12-13): a machine
+# whose guest powers off is held, `off`, not ended, and powered on again
+# -- a fresh boot, its command run again from the spec -- by `hull wake`,
+# by a Wake-on-LAN magic packet for its NIC that a peer sends on its
+# segment, or by its clock's alarm, as a PC's firmware powers on for one.
+# A magic packet for another MAC wakes nothing, and a stop while off ends
+# it with its last boot's status.
+wakewire="wakewire-$$"
+# off_after NAME BOOTS: wait until NAME has booted BOOTS times and is off.
+off_after() {
+	tries=0
+	until [ "$(grep -c '^booted$' "$root/$1.out" 2>/dev/null)" -ge "$2" ] &&
+	      timeout 10 "$hull" ps 2>/dev/null | grep -q "^$1 .* off" || [ "$tries" -ge 240 ]; do
+		tries=$((tries + 1))
+		sleep 0.5
+	done
+}
+conf vwol "(backend vm) (mutable overlay) (hostname \"vwol\") (segments \"$wakewire\") (wake lan)" \
+	'(command "/probe" "read" "/sys/class/net/eth1/address" "say" "booted")'
+(cd / && exec timeout -k 2 300 "$hull" run -f "$root/vwol.conf" > "$root/vwol.out" 2>&1) &
+vwol=$!
+off_after vwol 1
+cases=$((cases + 1))
+timeout 10 "$hull" ps 2>/dev/null | grep -q '^vwol .* off' ||
+	fail "a machine that wakes by LAN was not off once its guest powered off" \
+		"$(timeout 10 "$hull" ps 2>&1) $(cat "$root/vwol.out")"
+wol_mac=$(sed -n 's/^read=//p' "$root/vwol.out" | head -1)
+cases=$((cases + 1))
+said=$(timeout 30 "$hull" wake vwol 2>&1) || fail "hull wake refused a machine that was off" "$said"
+off_after vwol 2
+cases=$((cases + 1))
+[ "$(grep -c '^booted$' "$root/vwol.out")" = 2 ] ||
+	fail "hull wake did not power on a machine that was off" "$(cat "$root/vwol.out")"
+conf vwolpeer "(backend vm) (mutable overlay) (hostname \"vwolpeer\") (segments \"$wakewire\")" \
+	"(command \"/probe\" \"link\" \"eth1\" \"magic\" \"eth1\" \"02:00:00:00:00:01\" \"sleep\" \"3\" \"magic\" \"eth1\" \"$wol_mac\")"
+name=vwolpeer
+boot vwolpeer 90
+has 0 '^magic=sent$'
+off_after vwol 3
+cases=$((cases + 1))
+[ "$(grep -c '^booted$' "$root/vwol.out")" = 3 ] &&
+	grep -q 'woke by a magic packet' "$XDG_RUNTIME_DIR/hull/core.log" ||
+	fail "a magic packet for its MAC did not power on a machine that was off, or another did" \
+		"$(cat "$root/vwol.out") $(grep -i magic "$XDG_RUNTIME_DIR/hull/core.log" | tail -3)"
+cases=$((cases + 1))
+[ "$(grep -c 'woke by a magic packet' "$XDG_RUNTIME_DIR/hull/core.log")" = 1 ] ||
+	fail "a magic packet for another MAC woke the machine too" \
+		"$(grep -i magic "$XDG_RUNTIME_DIR/hull/core.log")"
+timeout 60 "$hull" stop vwol > /dev/null 2>&1
+wait "$vwol"
+vwol_status=$?
+cases=$((cases + 1))
+[ "$vwol_status" = 0 ] || fail "a machine stopped while off did not end with its last boot's status" \
+	"$vwol_status $(cat "$root/vwol.out")"
+# A guest that powers itself off, as `poweroff -f` does, with no word
+# from its agent -- fuzznet's --switch-off: qemu holds its port open, so
+# the engine asks qemu, and the machine is off all the same.
+conf vpoff "(backend vm) (mutable overlay) (hostname \"vpoff\") (segments \"$wakewire\") (wake lan)" \
+	'(command "/probe" "say" "booted" "poweroff" "sleep" "60" "say" "not off")'
+(cd / && exec timeout -k 2 300 "$hull" run -f "$root/vpoff.conf" > "$root/vpoff.out" 2>&1) &
+vpoff=$!
+off_after vpoff 1
+cases=$((cases + 1))
+timeout 10 "$hull" ps 2>/dev/null | grep -q '^vpoff .* off' && ! grep -q '^not off$' "$root/vpoff.out" ||
+	fail "a guest that powered itself off was not off" "$(timeout 10 "$hull" ps 2>&1) $(cat "$root/vpoff.out")"
+timeout 60 "$hull" stop vpoff > /dev/null 2>&1
+wait "$vpoff"
+# Its clock's alarm, set by the guest before it powers off as `rtcwake -m
+# no` sets it: off for those seconds, then on -- on hull's kernel, a
+# microvm given its clock, and on the host's under (profile full), q35's.
+for profile in '' '(tuning (vm (profile full)))'; do
+	conf vrtc '(backend vm) (mutable overlay) (hostname "vrtc") (wake rtc)' "$profile" \
+		'(command "/probe" "say" "booted" "wakealarm" "6")'
+	: > "$root/vrtc.out"
+	(cd / && exec timeout -k 2 300 "$hull" run -f "$root/vrtc.conf" > "$root/vrtc.out" 2>&1) &
+	vrtc=$!
+	off_after vrtc 1
+	rtc_off=$(date +%s)
+	off_after vrtc 2
+	rtc_on=$(date +%s)
+	cases=$((cases + 1))
+	grep -q '^wakealarm=ok$' "$root/vrtc.out" && [ "$(grep -c '^booted$' "$root/vrtc.out")" -ge 2 ] &&
+		[ $((rtc_on - rtc_off)) -ge 2 ] ||
+		fail "a machine off was not powered on by its clock's alarm${profile:+ under $profile}" \
+			"$((rtc_on - rtc_off)) s; $(cat "$root/vrtc.out") $(grep 'machine is off' "$XDG_RUNTIME_DIR/hull/core.log" | tail -2)"
+	timeout 30 "$hull" stop vrtc > /dev/null 2>&1
+	wait "$vrtc"
+done
+
 # The network, out, through passt as the user: the machine's own lo, the
 # host's DNS, and the host's address; but not the host's loopback. Two
 # listeners on the host, each taking one connection within 15 seconds,

@@ -270,6 +270,13 @@ typedef struct hull_engine_ops {
 	 * is under way; the machine's end is reported as any other's. NULL
 	 * where an engine has no such cut. Appended (rule 4). */
 	hull_status (*power_cut)(hull_core*, hull_machine*, hull_error*);
+
+	/* A Wake-on-LAN magic packet for `mac` seen on a segment (project.md
+	 * section 4.11): a machine that is off, that wakes by LAN and whose NIC
+	 * has that MAC, powered on; any other ignores it. Called on the core's
+	 * loop, for each machine that is off. NULL where an engine has no
+	 * machine that powers off and on. Appended (rule 4). */
+	void (*magic)(hull_core*, hull_machine*, const unsigned char mac[6]);
 } hull_engine_ops;
 
 /* ---- Registration --------------------------------------------------------

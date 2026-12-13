@@ -1268,6 +1268,17 @@ The guest's own suspend, at the holder's asking (netcfgd's 10.773): its kernel f
 
 The section as it stood on 2026-12-01 -- the measurements, the faults that shaped it and the reasoning in full -- is in `doc/journal.md`, *§4.11 as it stood, 2026-12-01*.
 
+#### Power off and wake, `(wake lan rtc)`, since 2026-12-13
+
+The holder's ask, 2026-12-13, for fuzznet's hostup (its project.md section 1815): a machine held up by what needs it, switched off when idle, and woken by any member's Wake-on-LAN or by its own clock's alarm, "so we can test fuzznet's hostup subsystem when it isn't triggered by timer".
+- **Off, not ended.** With `(wake ...)` a vm's qemu runs with `-no-shutdown`, so a guest that powers itself off -- its command ended and the agent powered it off, or `poweroff -f` -- leaves qemu stopped in its shutdown state, still holding its segment ports and its clock. The agent's port stays open then, so the reader waits on it a second at a time and asks qemu whether it has shut down. A plain `poweroff` does not power a hull vm off: init is the agent, and sysvinit's `poweroff` times out on `/run/initctl` (systemd's has no systemd to ask); `poweroff -f` does. `hull ps` says `off`; the run goes on; `hull stop` ends it at once, with the last boot's status.
+- **A wake is a power-on:** a new qemu on the same disks and overlay, from its firmware, the command run again from the spec, the spec's secrets and ssh keys kept for it. *Rejected:* QMP `system_reset` of the stopped qemu -- `-no-reboot` turns a reset into a shutdown, and once that was lifted by `set-action`, the 9p share of the host's modules had "no channels available" after it; passt and virtiofsd are each one qemu's anyway, so a new qemu (as a hibernated machine's resume, S4) starts them fresh.
+- **`(wake lan)`:** the core's switch reads every frame for a magic packet -- six 0xff, then a MAC sixteen times, anywhere after the Ethernet header, so EtherType 0x0842 and fuzznet's UDP datagram to 255.255.255.255 port 9 alike -- and tells the engine of each machine that is off; the one whose segment NIC has that MAC powers on. Refused on a machine on no segment.
+- **`(wake rtc)`:** at power-off the engine reads the guest's MC146818 by the monitor's port I/O (`o/b 0x70 REG`, `i/b 0x71`): register B's AIE says an alarm is set, and the alarm's hours, minutes and seconds -- BCD or binary, 12 or 24 hours, 0xc0 and above "any" -- fall within a day of the clock's own time, read the same way. The guest sets it as a PC's: `rtcwake -m no -t T` or `/sys/class/rtc/rtc0/wakealarm`. hull's kernel has the CMOS driver since then (`kernel/x86_64.config`), with `CONFIG_PM`, without which the driver clears the alarm's interrupt as the guest powers off (`cmos_poweroff()` is `-ENOSYS`; register B read 0x02), and a microvm is given its clock (`rtc=on`), which under KVM it otherwise leaves out.
+- **`hull wake ID`** powers on a machine that is off, as it wakes one asleep.
+- **Not yet:** a magic packet waking a guest asleep in S3 (`(sleep true)`); the pc class, whose PCs boot their own media; VirtualBox.
+
+
 ### 4.12 Pools, leases, hardware and the broker — built
 
 Asked for by the holder 2026-10-22: machines, real hardware among them, allocated and reserved behind a test runner's interface. The core enforces a host's limits, and a test against a pool of qemu machines runs unchanged against boards.
@@ -2620,6 +2631,7 @@ with the same schema per machine (machines in one file form a segment, Appendix 
 | `arguments` | strings | none | What the image's entrypoint is given in place of its command, as `docker run IMAGE ARGS`; with a tree that has no entrypoint, its command. Refused beside `command`, which is all that runs, and by every engine where the image is not in the store, what its entrypoint is not being known (§9) |
 | `ends_run` | boolean | `false` | In `(machines …)` only: the file's run ends when this machine does, or with the last of those that say so, and the rest are stopped (§4.8) |
 | `sleep` | boolean | `false` | The guest may suspend itself and resume, its own kernel doing both (§4.11): ACPI S3 on qemu's q35, woken by its RTC's alarm or `hull wake ID`, and hibernation, S4, to a swap disk hull gives it and resumed by a new qemu. Needs `(projection block)` and block volumes alone, Linux's 9p and virtiofs being unable to suspend; the agent then takes a virtio-serial port. Refused by every other engine |
+| `wake` | symbols | none | `lan`, `rtc` or both: once the guest powers itself off the machine is `off`, not ended, and powered on again -- a fresh boot, its command run again -- by a Wake-on-LAN magic packet for one of its segment NICs, or by the alarm the guest set on its clock (`rtcwake -m no`); `hull wake` too (§4.11). qemu's vm and emu |
 
 ## J.2 `(security …)` (§7)
 

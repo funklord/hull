@@ -124,6 +124,9 @@
  * the console and qemu exits 0, 40 boots of 40, measured. No serial port of
  * its own: the console is hvc0. */
 #define MICROVM_OPTIONS "microvm,pic=off,isa-serial=off"
+/* And its MC146818 clock, which under KVM it leaves out unless asked:
+ * (wake rtc)'s alarm is that clock's. */
+#define MICROVM_RTC_OPTIONS MICROVM_OPTIONS ",rtc=on"
 #define MICROVM_TRANSPORTS 24u /* virtio-mmio slots, measured: the 25th is refused */
 #define MICROVM_FIXED 9u       /* at most: console, rng, agent, root, net, sshd, cfs, objects,
                                 * modules */
@@ -163,6 +166,8 @@ struct hull_machine {
 	int              block_root;   /* (projection block): the root a disk image of the tree */
 	int              writeback;    /* (writeback sync-on-stop): its tree the directory's again */
 	int              sleep;        /* (sleep true): the guest may suspend, ACPI S3 and s2idle */
+	int              wake_lan;     /* (wake lan): once off, a magic packet powers it on */
+	int              wake_rtc;     /* (wake rtc): once off, its clock's alarm does */
 	/* (media (medium (type nor) ...)): each a host file the guest's
 	 * /dev/mtdN maps byte for byte, shared memory behind an ivshmem device
 	 * (project.md section 3.15). */
@@ -299,6 +304,15 @@ struct hull_machine {
 	pthread_cond_t   done_cond;
 	int              done;         /* qemu has been reaped */
 	int              exited;       /* the agent said how the workload ended */
+	/* (wake ...): the guest powered itself off and qemu, held by
+	 * -no-shutdown, waits for a wake (power_cycle). Under `lock`. */
+	int              off;
+	int              power_on;     /* a wake asked for while off */
+	int              halting;      /* a stop asked: the guest's power-off is the end */
+	time_t           alarm;        /* (wake rtc): its clock's alarm, host time; 0 none */
+	time_t           looked;       /* when the reader last asked qemu whether it is off */
+	pthread_cond_t   power_changed;
+	pthread_mutex_t  monitor_lock; /* one QMP command at a time: the loop's and the reader's */
 	int              code;
 	int              signal;
 	char             detail[512];
@@ -349,6 +363,7 @@ static const hull_host_ops *host;
 
 static void *forward_ports(void *arg);
 static int handshake(hull_machine *m);
+static int monitor_say(hull_machine *m, const char *command, char *line, size_t cap);
 static void kill_qemu(hull_machine *m);
 static const char *start_redirects(hull_machine *m);
 static int has_vhost(const hull_machine *m);
@@ -763,6 +778,33 @@ static const char *read_flash(hull_machine *m, const hull_sexpr_doc *doc,
 		if (wrong != NULL)
 			return wrong;
 	}
+	return NULL;
+}
+
+/* (wake lan rtc): what powers the machine on again once its guest has
+ * powered itself off (project.md section 4.11). */
+static const char *read_wake(hull_machine *m, const hull_sexpr_doc *doc,
+                             const hull_sexpr_form *machine)
+{
+	hull_sexpr_form entry;
+	hull_sexpr_form item;
+
+	if (!hull_access_find(doc, machine, "wake", &entry))
+		return NULL;
+	hull_sexpr_child(doc, &entry, &item);
+	while (hull_sexpr_next(doc, &item, &item)) {
+		if (hull_sexpr_is(doc, &item, "lan"))
+			m->wake_lan = 1;
+		else if (hull_sexpr_is(doc, &item, "rtc"))
+			m->wake_rtc = 1;
+		else
+			return "(wake ...) is lan, rtc or both";
+	}
+	if ((m->wake_lan || m->wake_rtc) && m->hosted)
+		return "(wake ...) is qemu's: a machine VirtualBox runs inside one powers off for good";
+	if (m->wake_lan && m->segment_count == 0u)
+		return "(wake lan) wakes by a magic packet on a segment, and the machine is on none: "
+		       "(segments ...)";
 	return NULL;
 }
 
@@ -1540,6 +1582,8 @@ static const char *read_plan(hull_machine *m, const hull_sexpr_doc *doc)
 	{
 		const char *reason = read_sleep(m, doc, &machine);
 
+		if (reason == NULL)
+			reason = read_wake(m, doc, &machine);
 		if (reason != NULL)
 			return reason;
 	}
@@ -3101,7 +3145,8 @@ static pid_t spawn(hull_machine *m, const char *kernel, const char *modules_dir,
 	 * split; caching mode lets a vm nested in the guest have a device. */
 	argv[n++] = m->arm64 ? (m->emu ? "virt,virtualization=on" : "virt,gic-version=host") :
 	            m->riscv64 ? "virt" : m->arm ? "virt,highmem=off" :
-	            m->s390x ? "s390-ccw-virtio" : m->ppc64le ? "pseries" : m->micro ? MICROVM_OPTIONS :
+	            m->s390x ? "s390-ccw-virtio" : m->ppc64le ? "pseries" :
+	            m->micro ? (m->wake_rtc ? MICROVM_RTC_OPTIONS : MICROVM_OPTIONS) :
 	            m->iommu && !m->emu ? "q35,kernel-irqchip=split" : "q35";
 	if (m->iommu) {
 		argv[n++] = "-device";
@@ -3237,6 +3282,10 @@ static pid_t spawn(hull_machine *m, const char *kernel, const char *modules_dir,
 	argv[n++] = console;
 	argv[n++] = "-device";
 	argv[n++] = "virtconsole,chardev=console";
+	/* A machine that wakes is held when its guest powers off, not
+	 * ended: off, until a wake resets it (power_cycle). */
+	if (m->wake_lan || m->wake_rtc)
+		argv[n++] = "-no-shutdown";
 	/* A sleeping machine's QMP, at the descriptor after the agent's. */
 	if (m->monitor_peer >= 0) {
 		snprintf(monitor_chardev, sizeof monitor_chardev, "socket,id=monitor,fd=%u",
@@ -4447,6 +4496,225 @@ static int relaunch(hull_machine *m)
 	return 1;
 }
 
+/* CMOS register `reg` of the guest's clock, by the monitor's port I/O --
+ * the machine paused, nothing of its own running to race it -- or -1. */
+static int cmos_read(hull_machine *m, unsigned reg)
+{
+	char         command[160];
+	char         line[4096];
+	const char  *value;
+	unsigned int byte;
+
+	snprintf(command, sizeof command, "{\"execute\":\"human-monitor-command\",\"arguments\":"
+	         "{\"command-line\":\"o/b 0x70 0x%02x\"}}\n", reg);
+	if (monitor_say(m, command, line, sizeof line) != 1 ||
+	    monitor_say(m, "{\"execute\":\"human-monitor-command\",\"arguments\":"
+	                "{\"command-line\":\"i/b 0x71\"}}\n", line, sizeof line) != 1 ||
+	    (value = strstr(line, "= 0x")) == NULL || sscanf(value + 4, "%x", &byte) != 1)
+		return -1;
+	return (int)(byte & 0xffu);
+}
+
+/* (wake rtc): when the clock's alarm, as the guest set it before it
+ * powered off (`rtcwake -m no`, /sys/class/rtc/rtc0/wakealarm), falls, in
+ * host time; 0 for an alarm not set. An MC146818's alarm is a time of day,
+ * hours, minutes and seconds, each a value or "any" (0xc0 and above), so
+ * it falls within a day of the clock's own time, read the same way;
+ * register B says whether it is set (AIE), and in BCD or binary and 12 or
+ * 24 hours. */
+static time_t rtc_alarm(hull_machine *m)
+{
+	int    b = cmos_read(m, 0x0bu);
+	int    now[3];
+	int    at[3];
+	time_t host = time(NULL);
+
+	if (b < 0 || (b & 0x20) == 0)
+		return 0;
+	for (unsigned k = 0u; k < 3u; k++) {
+		now[k] = cmos_read(m, 2u * k);         /* seconds, minutes, hours */
+		at[k] = cmos_read(m, 2u * k + 1u);     /* their alarms */
+		if (now[k] < 0 || at[k] < 0)
+			return 0;
+	}
+	for (unsigned k = 0u; k < 3u; k++) {
+		int pm_now = k == 2u && (b & 0x02) == 0 && (now[k] & 0x80) != 0;
+		int pm_at = k == 2u && (b & 0x02) == 0 && at[k] < 0xc0 && (at[k] & 0x80) != 0;
+
+		if (k == 2u && (b & 0x02) == 0) {
+			now[k] &= 0x7f;
+			if (at[k] < 0xc0)
+				at[k] &= 0x7f;
+		}
+		if ((b & 0x04) == 0) {   /* BCD */
+			now[k] = (now[k] >> 4) * 10 + (now[k] & 0x0f);
+			if (at[k] < 0xc0)
+				at[k] = (at[k] >> 4) * 10 + (at[k] & 0x0f);
+		}
+		if (k == 2u && (b & 0x02) == 0) {   /* 12 hours: 12 is 0 */
+			now[k] = now[k] % 12 + (pm_now ? 12 : 0);
+			if (at[k] < 0xc0)
+				at[k] = at[k] % 12 + (pm_at ? 12 : 0);
+		}
+	}
+	{
+		int day = now[2] * 3600 + now[1] * 60 + now[0];
+
+		for (int ahead = 1; ahead <= 86400; ahead++) {
+			int t = (day + ahead) % 86400;
+
+			if ((at[2] >= 0xc0 || at[2] == t / 3600) && (at[1] >= 0xc0 || at[1] == t / 60 % 60) &&
+			    (at[0] >= 0xc0 || at[0] == t % 60))
+				return host + ahead;
+		}
+	}
+	return 0;
+}
+
+/*
+ * (wake ...): the guest has powered itself off -- its workload ended and
+ * the agent powered it off, or it powered off on its own -- and qemu,
+ * held by -no-shutdown, has stopped in its shutdown state, its network,
+ * shares and segment ports all still held. The machine is then `off`
+ * until a wake: `hull wake`, a magic packet for its NIC's MAC on a
+ * segment ((wake lan), the core's magic()), or its clock's alarm ((wake
+ * rtc)). A wake resets it, a power-on: its firmware, kernel and agent
+ * again, and the workload started again from the spec, its disks as the
+ * guest left them. 1 once it runs again; 0 for its end -- a stop asked,
+ * or a guest that did not power off -- with qemu gone or going.
+ */
+static int power_cycle(hull_machine *m)
+{
+	char line[4096];
+	int  shut = 0;
+	int  powered;
+
+	if ((!m->wake_lan && !m->wake_rtc) || m->monitor < 0)
+		return 0;
+	/* The agent says bye before the guest powers off: a moment, then. */
+	for (int tries = 0; tries < 100 && !shut; tries++) {
+		struct timespec pause = { 0, 100000000L };
+
+		pthread_mutex_lock(&m->lock);
+		powered = m->halting || m->done;
+		pthread_mutex_unlock(&m->lock);
+		if (powered)
+			break;
+		if (monitor_say(m, "{\"execute\":\"query-status\"}\n", line, sizeof line) == 1 &&
+		    strstr(line, "\"shutdown\"") != NULL)
+			shut = 1;
+		else
+			nanosleep(&pause, NULL);
+	}
+	if (!shut) {
+		kill_qemu(m);
+		return 0;
+	}
+	m->alarm = m->wake_rtc ? rtc_alarm(m) : 0;
+	m->ready = 0;
+	pthread_mutex_lock(&m->lock);
+	m->off = 1;
+	m->power_on = 0;
+	pthread_mutex_unlock(&m->lock);
+	host->on_state(m->core, m, "off");
+	{
+		char said[200];
+
+		if (m->alarm != 0)
+			snprintf(said, sizeof said, "the machine is off; its clock wakes it in %lld s",
+			         (long long)(m->alarm - time(NULL)));
+		else if (m->wake_rtc)
+			snprintf(said, sizeof said, "the machine is off, until a wake: its clock has no alarm "
+			         "set (register B %d)", cmos_read(m, 0x0bu));
+		else
+			snprintf(said, sizeof said, "the machine is off, until a wake");
+		host->log(m->core, 6, said);
+	}
+	pthread_mutex_lock(&m->lock);
+	while (!m->power_on && !m->halting && !(m->alarm != 0 && time(NULL) >= m->alarm)) {
+		struct timespec until;
+
+		clock_gettime(CLOCK_REALTIME, &until);
+		until.tv_sec += 1;
+		pthread_cond_timedwait(&m->power_changed, &m->lock, &until);
+	}
+	powered = !m->halting;
+	m->off = 0;
+	pthread_mutex_unlock(&m->lock);
+	if (!powered) {
+		kill_qemu(m);
+		return 0;
+	}
+	/* Powered on: a new qemu on the same disks, as a hibernated machine's
+	 * resume starts one (relaunch), booting from its firmware -- not a
+	 * reset of this one, whose 9p devices do not come back from it, and
+	 * whose daemons, passt and virtiofsd, are each one qemu's. The last
+	 * boot's end, kept for a stop while off, is this one's no longer. */
+	m->exited = 0;
+	m->code = 0;
+	m->signal = 0;
+	kill_qemu(m);
+	while (waitpid(m->qemu, NULL, 0) < 0 && errno == EINTR)
+		;
+	host->on_state(m->core, m, "starting");
+	{
+		char old[4300];
+		int  fd;
+
+		snprintf(old, sizeof old, "%s/agent.sock", m->dir);
+		unlink(old);
+		fd = launch(m, m->launch_kernel, m->launch_modules, m->launch_share, m->cid);
+		pthread_mutex_lock(&m->send_lock);
+		hull_wire_close(&m->wire);
+		if (fd >= 0 && hull_wire_open(&m->wire, fd, HULL_WIRE_FROM_AGENT) != 0) {
+			close(fd);
+			fd = -2;
+		}
+		m->connected = fd >= 0;
+		pthread_mutex_unlock(&m->send_lock);
+		if (fd < 0 || !handshake(m)) {
+			char said[700];
+
+			if (fd == -1) {
+				kill_qemu(m);
+				last_line(m, "qemu.log", m->detail, sizeof m->detail);
+			}
+			snprintf(said, sizeof said, "a machine woke, and it did not start again: %s",
+			         m->detail[0] != '\0' ? m->detail : "its agent did not answer");
+			host->log(m->core, 3, said);
+			kill_qemu(m);
+			return 0;
+		}
+	}
+	host->on_state(m->core, m, "running");
+	return 1;
+}
+
+/* A machine that wakes: its agent's port read with a timeout, so that a
+ * guest that powered off with no bye -- `poweroff -f` -- is seen, qemu
+ * stopped by -no-shutdown holding the port open. */
+static void watch_power(hull_machine *m)
+{
+	struct timeval second = { 1, 0 };
+
+	if ((m->wake_lan || m->wake_rtc) && m->wire.fd >= 0)
+		setsockopt(m->wire.fd, SOL_SOCKET, SO_RCVTIMEO, &second, sizeof second);
+}
+
+/* Whether the guest has powered off, qemu said, asked at most once a
+ * second. */
+static int powered_off(hull_machine *m)
+{
+	char   line[4096];
+	time_t now = time(NULL);
+
+	if ((!m->wake_lan && !m->wake_rtc) || m->monitor < 0 || now == m->looked)
+		return 0;
+	m->looked = now;
+	return monitor_say(m, "{\"execute\":\"query-status\"}\n", line, sizeof line) == 1 &&
+	       strstr(line, "\"shutdown\"") != NULL;
+}
+
 static void *read_agent(void *arg)
 {
 	hull_machine *m = arg;
@@ -4454,6 +4722,8 @@ static void *read_agent(void *arg)
 	int           delivering;
 	int           up = !m->hosted || hosted_connect(m);
 
+boot:
+	watch_power(m);
 	delivering = up && pthread_create(&deliverer, NULL, deliver_workload, m) == 0;
 	for (; up;) {
 		hull_sexpr_doc   body;
@@ -4461,8 +4731,11 @@ static void *read_agent(void *arg)
 		hull_wire_status status = hull_wire_read(&m->wire, &body);
 		long long        number;
 
-		if (status == HULL_WIRE_WAIT)
+		if (status == HULL_WIRE_WAIT) {
+			if (powered_off(m))
+				break;
 			continue;
+		}
 		/* The agent's port gone with no bye: a sleeping machine's guest
 		 * may have hibernated, which a new qemu resumes. */
 		if (status != HULL_WIRE_OK && m->sleep && !m->exited && hibernated(m) && relaunch(m))
@@ -4565,6 +4838,12 @@ static void *read_agent(void *arg)
 		}
 	}
 	pthread_mutex_unlock(&m->lock);
+	if (power_cycle(m)) {
+		pthread_mutex_lock(&m->lock);
+		m->work_ended = 0;
+		pthread_mutex_unlock(&m->lock);
+		goto boot;
+	}
 	reap(m);
 	if (m->writeback && m->exited) {
 		write_back(m);
@@ -4625,6 +4904,8 @@ static hull_status qemu_create(hull_core *core, hull_buf plan, hull_machine **ou
 	pthread_cond_init(&m->quiet, NULL);
 	pthread_cond_init(&m->guest_cond, NULL);
 	pthread_cond_init(&m->work_changed, NULL);
+	pthread_cond_init(&m->power_changed, NULL);
+	pthread_mutex_init(&m->monitor_lock, NULL);
 	if ((reason = read_plan(m, &doc)) != NULL) {
 		release(m);
 		return fail(error, HULL_ERR_UNSUPPORTED, reason);
@@ -5085,8 +5366,12 @@ static int handshake(hull_machine *m)
 	if (m->names != NULL)
 		hull_msg_bytes(&msg, m->names, m->names_length);
 	hull_msg_raw(&msg, ")");
-	forget_secrets(m);
-	forget_ssh(m);
+	/* A machine that wakes is told them again at each power-on; release()
+	 * forgets them then. */
+	if (!m->wake_lan && !m->wake_rtc) {
+		forget_secrets(m);
+		forget_ssh(m);
+	}
 	pthread_mutex_lock(&m->send_lock);
 	if (m->connected && hull_wire_send(m->wire.fd, &msg) != 0)
 		m->connected = 0;
@@ -5290,8 +5575,9 @@ static int launch(hull_machine *m, const char *kernel, const char *mbuf, int sha
 		close_segments(m);
 		return -2;
 	}
-	/* A sleeping machine's monitor, for its wake (hull_qemu_wake). */
-	if (m->sleep) {
+	/* A sleeping or waking machine's monitor, for its wake
+	 * (hull_qemu_wake) and, off, its power (power_cycle). */
+	if (m->sleep || m->wake_lan || m->wake_rtc) {
 		int pair[2];
 
 		if (m->monitor >= 0)
@@ -5920,6 +6206,8 @@ static hull_status qemu_adopt(hull_core *core, hull_buf state, hull_machine **ou
 	pthread_cond_init(&m->quiet, NULL);
 	pthread_cond_init(&m->guest_cond, NULL);
 	pthread_cond_init(&m->work_changed, NULL);
+	pthread_cond_init(&m->power_changed, NULL);
+	pthread_mutex_init(&m->monitor_lock, NULL);
 	if ((reason = read_state(m, state)) != NULL) {
 		m->dir[0] = '\0';
 		release(m);
@@ -6022,6 +6310,21 @@ static hull_status qemu_stop(hull_core *core, hull_machine *m, int timeout_ms, h
 	if (!m->started || wait_done(m, 0))
 		return HULL_OK;
 	host->on_state(core, m, "stopping");
+	/* A machine that wakes: its guest's power-off is now its end, and
+	 * one that is off already ends at once (power_cycle). */
+	if (m->wake_lan || m->wake_rtc) {
+		int off;
+
+		pthread_mutex_lock(&m->lock);
+		m->halting = 1;
+		off = m->off;
+		pthread_cond_broadcast(&m->power_changed);
+		pthread_mutex_unlock(&m->lock);
+		if (off) {
+			wait_done(m, 60000);
+			return HULL_OK;
+		}
+	}
 	/* Still booting, a virtualbox machine has no agent to tell. */
 	if (m->hosted && !m->ready) {
 		kill_qemu(m);
@@ -6956,6 +7259,15 @@ static const hull_cap_entry entries[] = {
 	{ "media.tar",          HULL_SUP_REJECTED, "a flash's contents are an image: file, written in place", NULL },
 	{ "media.pack",         HULL_SUP_REJECTED, "a flash's contents are an image: file, written in place", NULL },
 	{ "media.size",         HULL_SUP_REJECTED, "a flash is its image's size", NULL },
+	{ "wake.lan",           HULL_SUP_NATIVE,
+	  "once its guest powers off the machine is held, off, and a Wake-on-LAN magic packet "
+	  "for one of its segment NICs, sent by any machine on that segment, powers it on: a "
+	  "fresh boot, its command run again, its disks as the guest left them; `hull wake` "
+	  "too", NULL },
+	{ "wake.rtc",           HULL_SUP_NATIVE,
+	  "once its guest powers off, the alarm it set on its CMOS clock (`rtcwake -m no`) "
+	  "powers it on, as a PC's firmware does; the guest's kernel needs its CMOS clock "
+	  "driver", NULL },
 	{ "sleep",              HULL_SUP_NATIVE,
 	  "the guest's own suspend to RAM (ACPI S3) on q35, its kernel freezing tasks and "
 	  "suspending every driver, and its hibernation to a swap disk hull gives it, resumed "
@@ -7145,32 +7457,56 @@ static int monitor_answer(hull_machine *m, char *line, size_t cap)
 static int monitor_say(hull_machine *m, const char *command, char *line, size_t cap)
 {
 	static const char capabilities[] = "{\"execute\":\"qmp_capabilities\"}\n";
+	int               said = -1;
 
+	/* The core's loop (a wake) and the reader (power_cycle) both ask. */
+	pthread_mutex_lock(&m->monitor_lock);
 	if (!m->monitor_ready) {
 		if (send(m->monitor, capabilities, sizeof capabilities - 1u, MSG_NOSIGNAL) < 0 ||
 		    monitor_answer(m, line, cap) != 1)
-			return -1;
+			goto done;
 		m->monitor_ready = 1;
 	}
-	if (send(m->monitor, command, strlen(command), MSG_NOSIGNAL) < 0)
-		return -1;
-	return monitor_answer(m, line, cap);
+	if (send(m->monitor, command, strlen(command), MSG_NOSIGNAL) >= 0)
+		said = monitor_answer(m, line, cap);
+done:
+	pthread_mutex_unlock(&m->monitor_lock);
+	return said;
 }
 
-/* `hull wake ID`: a guest asleep in S3 woken by qemu's system_wakeup, as
- * a lid opened or a key pressed wakes a laptop; a guest not asleep is
- * said to be, qemu itself ignoring the wake then. */
+/* A machine that is off powered on, by power_cycle: 1, or 0 for one not
+ * off. */
+static int power_on(hull_machine *m)
+{
+	int off;
+
+	pthread_mutex_lock(&m->lock);
+	off = m->off && !m->halting;
+	if (off) {
+		m->power_on = 1;
+		pthread_cond_broadcast(&m->power_changed);
+	}
+	pthread_mutex_unlock(&m->lock);
+	return off;
+}
+
+/* `hull wake ID`: a machine that is off powered on, as its button would;
+ * a guest asleep in S3 woken by qemu's system_wakeup, as a lid opened or
+ * a key pressed wakes a laptop; a guest neither is said to be, qemu itself
+ * ignoring the wake then. */
 static hull_status qemu_wake(hull_core *core, hull_machine *m, hull_error *error)
 {
 	char line[4096];
 	int  said;
 
 	(void)core;
+	if ((m->wake_lan || m->wake_rtc) && power_on(m))
+		return HULL_OK;
 	if (!m->sleep || m->monitor < 0)
-		return fail(error, HULL_ERR_UNSUPPORTED, "the machine does not sleep: (sleep true) "
-		            "is what lets its guest suspend");
-	/* The core's loop alone calls it, so the monitor is never asked
-	 * twice at once. */
+		return fail(error, HULL_ERR_UNSUPPORTED, m->wake_lan || m->wake_rtc ?
+		            "the machine is not off: its guest has not powered off" :
+		            "the machine neither sleeps nor powers off and on: (sleep true) lets its "
+		            "guest suspend, (wake ...) power off and be woken");
 	said = monitor_say(m, "{\"execute\":\"query-status\"}\n", line, sizeof line);
 	if (said == 1 && strstr(line, "\"suspended\"") == NULL)
 		return fail(error, HULL_ERR_RUNTIME, "the machine's guest is not asleep");
@@ -7180,6 +7516,25 @@ static hull_status qemu_wake(hull_core *core, hull_machine *m, hull_error *error
 		return fail(error, HULL_ERR_RUNTIME, said == 0 ? "qemu refused the wake" :
 		            "qemu's monitor did not answer");
 	return HULL_OK;
+}
+
+/* (wake lan): a magic packet for one of the machine's NICs on a segment
+ * powers it on where it is off. The core calls it for a machine that is. */
+static void qemu_magic(hull_core *core, hull_machine *m, const unsigned char mac[6])
+{
+	(void)core;
+	if (!m->wake_lan)
+		return;
+	for (unsigned i = 0u; i < m->segment_count; i++) {
+		unsigned char mine[6];
+
+		hull_access_segment_mac(m->address_text, m->segment[i], i, mine);
+		if (memcmp(mine, mac, 6u) == 0) {
+			if (power_on(m))
+				host->log(m->core, 6, "a machine that was off woke by a magic packet");
+			return;
+		}
+	}
 }
 
 static const hull_engine_ops ops = {
@@ -7201,6 +7556,7 @@ static const hull_engine_ops ops = {
 	.dial         = qemu_dial,
 	.pause        = qemu_pause,
 	.wake         = qemu_wake,
+	.magic        = qemu_magic,
 	.power_cut    = qemu_power_cut,
 };
 

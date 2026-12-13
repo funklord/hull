@@ -291,7 +291,9 @@ static exec_entry *exec_of(hull_stream *stream);
 
 /* --- events from engine threads ------------------------------------------ */
 
-typedef enum event_kind { EVENT_DATA, EVENT_EXIT, EVENT_STATE, EVENT_GC, EVENT_GC_DONE } event_kind;
+typedef enum event_kind {
+	EVENT_DATA, EVENT_EXIT, EVENT_STATE, EVENT_GC, EVENT_GC_DONE, EVENT_MAGIC
+} event_kind;
 
 typedef struct event {
 	event_kind     kind;
@@ -420,6 +422,35 @@ static void on_state(hull_core *core, hull_machine *machine, const char *state)
 	}
 	snprintf(e->state, sizeof e->state, "%s", state);
 	enqueue(e);
+}
+
+/* A Wake-on-LAN magic packet the switch saw, on its thread: the MAC, to
+ * the loop, which owns the machine table. */
+static void on_magic(const unsigned char mac[6])
+{
+	event *e = new_event(EVENT_MAGIC, NULL, 6u);
+
+	if (e == NULL)
+		return;
+	memcpy(e->bytes, mac, 6u);
+	enqueue(e);
+}
+
+/* Each machine that is off told of it, its engine judging whether the
+ * MAC is its NIC's and whether it wakes by LAN. */
+static void magic_seen(const unsigned char mac[6])
+{
+	for (unsigned i = 0u; i < MAX_MACHINES; i++) {
+		slot                  *s = &machines[i];
+		const hull_engine_ops *ops;
+
+		if (!s->used || s->exited || s->handle == NULL || strcmp(s->state, "off") != 0)
+			continue;
+		ops = s->engine->ops;
+		if (ops->struct_size >= offsetof(hull_engine_ops, magic) + sizeof ops->magic &&
+		    ops->magic != NULL)
+			ops->magic(&s->core, s->handle, mac);
+	}
 }
 
 static void on_log(hull_core *core, int level, const char *message)
@@ -1106,6 +1137,12 @@ static void drain_list(event *e)
 		event *next = e->next;
 		slot  *s    = e->slot;
 
+		if (e->kind == EVENT_MAGIC) {
+			magic_seen(e->bytes);
+			free(e);
+			e = next;
+			continue;
+		}
 		if (e->kind == EVENT_GC || e->kind == EVENT_GC_DONE) {
 			client *c = &clients[e->client];
 
@@ -1155,6 +1192,7 @@ static void drain_list(event *e)
 		}
 		case EVENT_GC:
 		case EVENT_GC_DONE:
+		case EVENT_MAGIC:
 			break;  /* answered above */
 		}
 		free(e);
@@ -5950,6 +5988,7 @@ static int core_loop(const char *host_arch, const char *broker_dir)
 	raise_nofile();
 	if (pipe2(wake, O_CLOEXEC | O_NONBLOCK) != 0)
 		return 1;
+	hull_segment_on_magic(on_magic);
 	/* A broker's socket is its group's, as the directory it was given is:
 	 * the kernel's permission on it is the gate, not anything said here. */
 	if (broker_mode) {

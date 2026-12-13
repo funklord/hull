@@ -133,6 +133,14 @@ typedef struct hull_segment_counts {
 int hull_segment_port(const char *key, const char *machine, char *why, size_t cap);
 
 /*
+ * `hook` called with the MAC of each Wake-on-LAN magic packet a machine
+ * sends on any segment (six 0xff, then the MAC sixteen times, anywhere
+ * after the Ethernet header), on the switch's thread, before the frame
+ * goes on as any other: the core's, which wakes a machine that is off.
+ */
+void hull_segment_on_magic(void (*hook)(const unsigned char mac[6]));
+
+/*
  * hull_segment_port for a machine hull gives `address` on `key`, in a
  * subnet of `prefix` bits, both host order (Appendix D); a `prefix` of 0
  * is a segment the machine addresses itself, as hull_segment_port. Also

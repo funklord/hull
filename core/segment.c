@@ -2569,12 +2569,61 @@ static void take_uplink(segment *s, unsigned i)
 	}
 }
 
+/* Wake-on-LAN's magic packet, where a frame carries one after its
+ * Ethernet header -- in a UDP datagram, to port 9 or any, or as EtherType
+ * 0x0842: six 0xff, then a MAC sixteen times. 1 and the MAC, or 0. */
+static int magic_in(const uint8_t *frame, size_t length, uint8_t mac[6])
+{
+	static const uint8_t sync[6] = { 0xffu, 0xffu, 0xffu, 0xffu, 0xffu, 0xffu };
+
+	for (size_t at = 14u; at + 6u + 96u <= length; at++) {
+		const uint8_t *found = memchr(frame + at, 0xff, length - at - 101u);
+
+		if (found == NULL)
+			return 0;
+		at = (size_t)(found - frame);
+		if (at + 6u + 96u > length || memcmp(frame + at, sync, 6u) != 0)
+			continue;
+		/* A run of more than six 0xff: the sync is the last six of it. */
+		while (at + 7u + 96u <= length && frame[at + 6u] == 0xffu)
+			at++;
+		{
+			const uint8_t *target = frame + at + 6u;
+			int            whole = 1;
+
+			for (unsigned k = 1u; k < 16u && whole; k++)
+				whole = memcmp(target + 6u * k, target, 6u) == 0;
+			if (whole) {
+				memcpy(mac, target, 6u);
+				return 1;
+			}
+		}
+	}
+	return 0;
+}
+
+static void (*magic_hook)(const unsigned char mac[6]);
+
+void hull_segment_on_magic(void (*hook)(const unsigned char mac[6]))
+{
+	magic_hook = hook;
+}
+
 static void forward(segment *s, unsigned from, const uint8_t *framed, size_t length)
 {
 	int to;
 
 	if (length < 4u + 14u)
 		return;
+	/* A magic packet is told the core, whoever it is to: a machine that
+	 * is off has a port and a MAC, and nothing that reads its frames. It
+	 * goes on as any frame does. */
+	if (magic_hook != NULL) {
+		uint8_t mac[6];
+
+		if (magic_in(framed + 4, length - 4u, mac))
+			magic_hook(mac);
+	}
 	if (answer(s, from, framed, length))
 		return;
 	/* To .1's MAC and not .1's to answer: out through it, where the port

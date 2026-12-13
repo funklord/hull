@@ -178,6 +178,17 @@ static void resolve_entry(resolver *r, const char *prefix, const hull_sexpr_form
 		resolve(r, id, entry->offset);
 		return;
 	}
+	/* (wake lan rtc): each a way to power on, which an engine gives or
+	 * not on its own. */
+	if (hull_sexpr_is(&r->spec->doc, &head, "wake")) {
+		do {
+			char qualified[ID_SIZE];
+
+			join_form(r, qualified, id, &value);
+			resolve(r, qualified, entry->offset);
+		} while (hull_sexpr_next(&r->spec->doc, &value, &value));
+		return;
+	}
 	if (value.kind == HULL_SEXPR_SYMBOL && !hull_sexpr_next(&r->spec->doc, &value, &extra)) {
 		if (hull_sexpr_is(&r->spec->doc, &value, "false"))
 			return;

@@ -39,6 +39,8 @@
  *               or until a frame of that type is heard back
  *   hear IF     the text of the first such frame IF is given in 20 s,
  *               and its source; then one back, so a shout ends
+ *   magic IF MAC  Wake-on-LAN's magic packet for MAC, six 0xff and MAC
+ *               sixteen times, in a broadcast frame on IF: magic=sent
  *   addr IF     IF's IPv4 address and prefix, and whether it is up
  *   hosts N     N's address in /etc/hosts, read as nss_files reads it:
  *               the probe is static, so it has no resolver of glibc's
@@ -58,6 +60,9 @@
  *               each crosses to the engine as a frame of its own
  *   line F T    whether file F holds a line that is exactly T: yes or no
  *   sleep N     sleep N seconds
+ *   poweroff    the machine powered off at once, as `poweroff -f` does
+ *   wakealarm N the RTC's alarm set N seconds on, as `rtcwake -m no -s N`
+ *               sets it before a power-off: wakealarm=ok or why not
  *   suspend S N the machine suspended to state S, mem or freeze, the RTC's
  *               alarm waking it N seconds on: asleep=SECONDS, how far
  *               CLOCK_BOOTTIME ran ahead of CLOCK_MONOTONIC, which only a
@@ -825,6 +830,33 @@ static void shout(const char *name, const char *text, int answer)
 	close(fd);
 }
 
+static void magic(const char *name, const char *text)
+{
+	struct sockaddr_ll at;
+	uint8_t            frame[6u + 96u];
+	unsigned int       mac[6];
+	int                fd;
+
+	if (sscanf(text, "%x:%x:%x:%x:%x:%x", &mac[0], &mac[1], &mac[2], &mac[3], &mac[4],
+	           &mac[5]) != 6) {
+		printf("magic=not a MAC\n");
+		return;
+	}
+	if ((fd = raw_socket(name, &at)) < 0) {
+		printf("magic=%s\n", strerror(errno));
+		return;
+	}
+	at.sll_halen = 6;
+	memset(at.sll_addr, 0xff, 6u);
+	memset(frame, 0xff, 6u);
+	for (unsigned k = 0u; k < 16u; k++)
+		for (unsigned b = 0u; b < 6u; b++)
+			frame[6u + 6u * k + b] = (uint8_t)mac[b];
+	printf("magic=%s\n", sendto(fd, frame, sizeof frame, 0, (struct sockaddr *)&at,
+	                            sizeof at) == (ssize_t)sizeof frame ? "sent" : strerror(errno));
+	close(fd);
+}
+
 static void hear(const char *name)
 {
 	struct sockaddr_ll at;
@@ -1221,6 +1253,13 @@ int main(int argc, char **argv)
 		} else if (strcmp(step, "env") == 0) {
 			printf("%s=%s\n", arg, getenv(arg) != NULL ? getenv(arg) : "(unset)");
 			i++;
+		} else if (strcmp(step, "poweroff") == 0) {
+			/* The guest powered off by itself, as `poweroff -f`
+			 * does, its agent saying nothing. */
+			fflush(stdout);
+			sync();
+			reboot(RB_POWER_OFF);
+			printf("poweroff=%s\n", strerror(errno));
 		} else if (strcmp(step, "cwd") == 0) {
 			printf("cwd=%s\n", getcwd(text, sizeof text) != NULL ? text : "(unknown)");
 		} else if (strcmp(step, "host") == 0) {
@@ -1701,6 +1740,17 @@ int main(int argc, char **argv)
 		} else if (strcmp(step, "shout") == 0 && i + 2 < argc) {
 			shout(arg, argv[i + 2], 0);
 			i += 2;
+		} else if (strcmp(step, "magic") == 0 && i + 2 < argc) {
+			magic(arg, argv[i + 2]);
+			i += 2;
+		} else if (strcmp(step, "wakealarm") == 0) {
+			FILE *f = fopen("/sys/class/rtc/rtc0/wakealarm", "w");
+			int   ok = f != NULL && fprintf(f, "+%s\n", arg) > 0;
+
+			if (f != NULL && fclose(f) != 0)
+				ok = 0;
+			printf("wakealarm=%s\n", ok ? "ok" : strerror(errno));
+			i++;
 		} else if (strcmp(step, "hear") == 0) {
 			hear(arg);
 			i++;

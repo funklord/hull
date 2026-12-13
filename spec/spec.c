@@ -410,6 +410,14 @@ static const char *disk_serial(const uint8_t *text, uint32_t length)
 	return identify_text(text, length, 20u);
 }
 
+/* (wake ...)'s words: lan, a Wake-on-LAN magic packet; rtc, the clock's
+ * alarm. */
+static const char *wake_word(const uint8_t *text, uint32_t length)
+{
+	return (length == 3u && (memcmp(text, "lan", 3u) == 0 || memcmp(text, "rtc", 3u) == 0)) ? NULL :
+	       "is lan or rtc";
+}
+
 static const char *duration(const uint8_t *text, uint32_t length)
 {
 	return amount(text, length, "smhdw", 1) ? NULL :
@@ -944,6 +952,9 @@ static const key machine_keys[] = {
 	{ .name = "sleep",         .type = BOOLEAN },
 	{ .name = "ends_run",      .type = BOOLEAN },
 	{ .name = "arguments",     .type = STRINGS, .nonempty = 1 },
+	/* What powers it on once its guest has powered off (section 4.11).
+	 * Last: machine_across() finds keys by their place (MACHINE_*). */
+	{ .name = "wake",          .type = SYMBOLS, .nonempty = 1, .value = wake_word },
 };
 static hull_spec_status machine_across(walk *w, const hull_sexpr_form *record,
                                        const hull_sexpr_form *found, uint64_t present);
