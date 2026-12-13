@@ -5319,8 +5319,24 @@ assert any("PreventDeviceEncryption /t REG_DWORD /d 1" in p for p in paths), pat
 	expect 0 'machine on qemu-pc \(pc\): ok$' "$hull" check -f "$root/setup/w/machine.conf" --backend pc
 	expect 1 'setup makes a directory of its own' \
 		env HOME="$root/setup/home" "$hull" setup windows "$root/setup/win.iso" "$root/setup/w"
-	expect 1 'no public key in ~/.ssh' \
-		env HOME="$root/setup/nokeys" "$hull" setup windows "$root/setup/win.iso" "$root/setup/w2"
+	# No key: set up all the same, ssh asking the password; and --screen,
+	# hull-gui's, a window on the install and on the machine.
+	expect 0 'no public key in ~/.ssh: ssh -p 2222 to the machine asks the account.s password' \
+		env HOME="$root/setup/nokeys" "$hull" setup windows --screen "$root/setup/win.iso" "$root/setup/w2"
+	cases=$((cases + 1))
+	[ -f "$root/setup/w2/answer/authorized_keys" ] && [ ! -s "$root/setup/w2/answer/authorized_keys" ] ||
+		fail "with no key, the stick's authorized_keys is not there and empty" "$(ls -la "$root/setup/w2/answer")"
+	cases=$((cases + 1))
+	[ "$(grep -c '(display local)' "$root/setup/w2/install.conf" "$root/setup/w2/machine.conf" | grep -c ':1$')" = 2 ] ||
+		fail "--screen gives both specs a window" "$(cat "$root/setup/w2/install.conf" "$root/setup/w2/machine.conf")"
+	cases=$((cases + 1))
+	[ "$(grep -c '(hostname "w2")' "$root/setup/w2/install.conf" "$root/setup/w2/machine.conf" | grep -c ':1$')" = 2 ] ||
+		fail "the machine is named for its directory, so two installs are two machines" \
+			"$(grep hostname "$root/setup/w2/install.conf" "$root/setup/w2/machine.conf")"
+	cases=$((cases + 1))
+	! grep -q '(display' "$root/setup/w/install.conf" "$root/setup/w/machine.conf" ||
+		fail "without --screen neither spec has one" "$(cat "$root/setup/w/machine.conf")"
+	expect 0 'machine on qemu-pc \(pc\): ok$' "$hull" check -f "$root/setup/w2/machine.conf" --backend pc
 	expect 1 'an account name is 1 to 20' \
 		env HOME="$root/setup/home" "$hull" setup windows --user 'a b' "$root/setup/win.iso" "$root/setup/w3"
 	expect 1 'not a disc image' \
@@ -5420,7 +5436,7 @@ assert any("PreventDeviceEncryption /t REG_DWORD /d 1" in p for p in paths), pat
 	expect 1 'not a virtio-win disc' \
 		env HOME="$root/setup/home" "$hull" setup windows --drivers "$root/setup/win.iso" "$root/setup/win.iso" "$root/setup/w7"
 	cases=$((cases + 1))
-	[ ! -e "$root/setup/w2" ] && [ ! -e "$root/setup/w3" ] && [ ! -e "$root/setup/w4" ] &&
+	[ ! -e "$root/setup/w3" ] && [ ! -e "$root/setup/w4" ] &&
 		[ ! -e "$root/setup/w6" ] && [ ! -e "$root/setup/w7" ] ||
 		fail "a refused setup left a directory" "$(ls "$root/setup")"
 	# hull setup freedos, its install measured by check-legacy: a file not

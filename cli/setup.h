@@ -15,9 +15,11 @@
  * virtualbox-pc, VirtualBox's Guest Additions installed from their fetched
  * disc and `drivers`' NetKVM, which it needs, for VirtualBox's virtio
  * network card.
+ * With `screen`, both specs have (display local), a window on the install
+ * and on Windows, as hull-gui's New asks.
  * 0, or -1 with `why`; DIR must not exist. */
 int hull_setup_windows(const char *iso, const char *dir, unsigned index, const char *user,
-                       const char *drivers, int virtualbox, char *why, size_t cap);
+                       const char *drivers, int virtualbox, int screen, char *why, size_t cap);
 
 /* A machine directory DIR that installs FreeDOS onto a blank disk of
  * `megabytes` from the user's own FreeDOS boot floppy BOOT, with nobody at

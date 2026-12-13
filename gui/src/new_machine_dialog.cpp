@@ -20,6 +20,7 @@
 #include <QLineEdit>
 #include <QMessageBox>
 #include <QProcess>
+#include <QRegularExpression>
 #include <QProgressDialog>
 #include <QSpinBox>
 #include <QStandardItemModel>
@@ -227,6 +228,38 @@ new_machine_dialog::new_machine_dialog(const QString &hull_path, const QStringLi
 			disk->setValue(64);
 	});
 	connect(guest, &QComboBox::activated, this, [this]() { guest_chosen = true; });
+	/* Windows installed with nobody at it, by `hull setup windows`: its
+	 * Setup answered, an account made that logs on, the disc's edition
+	 * 1, and a window on it all; on by default, a beginner having no
+	 * reason to sit through Setup's pages. */
+	unattended = new QCheckBox(QStringLiteral("Install it unattended: Setup answered, an account "
+	                                          "made, the desktop at the end"));
+	unattended->setChecked(true);
+	account = new QLineEdit;
+	{
+		/* The user's own login name where Windows takes it. */
+		static const QRegularExpression fits(QStringLiteral("^[A-Za-z0-9_-]{1,20}$"));
+		const QString login = qEnvironmentVariable("USER");
+
+		account->setText(fits.match(login).hasMatch() ? login : QStringLiteral("hull"));
+	}
+	account->setToolTip(QStringLiteral("The Windows account made, an administrator; its password "
+	                                   "is kept in the folder's password file"));
+	drivers = new QLineEdit;
+	drivers->setPlaceholderText(QStringLiteral("virtio-win's .iso, for a desktop that follows the "
+	                                           "window (optional)"));
+	/* virtio-win's disc beside the Windows one, offered. */
+	connect(installer, &QLineEdit::textChanged, this, [this](const QString &path) {
+		if (!drivers->text().isEmpty() || !is_windows_disc(path.trimmed()))
+			return;
+		const QStringList found =
+		    QDir(QFileInfo(path.trimmed()).absolutePath())
+		        .entryList({ QStringLiteral("virtio-win*.iso") }, QDir::Files, QDir::Name);
+
+		if (!found.isEmpty())
+			drivers->setText(QFileInfo(path.trimmed()).absolutePath() + QLatin1Char('/') +
+			                 found.last());
+	});
 	disk = new QSpinBox;
 	disk->setRange(0, 4096);
 	disk->setSuffix(QStringLiteral(" GiB"));
@@ -244,6 +277,9 @@ new_machine_dialog::new_machine_dialog(const QString &hull_path, const QStringLi
 	form->addRow(QStringLiteral("&Installer disc:"), installer_row);
 	qobject_cast<QLabel *>(form->labelForField(installer_row))->setBuddy(installer);
 	form->addRow(QStringLiteral("&Guest:"), guest);
+	form->addRow(QStringLiteral("Unatt&ended:"), unattended);
+	form->addRow(QStringLiteral("&Account:"), account);
+	form->addRow(QStringLiteral("Dri&vers disc:"), drivers);
 	form->addRow(QStringLiteral("New &disk:"), disk);
 	/* A pc's two rows, shown for a pc alone; its source then unused. */
 	auto pc_rows = [this, form]() {
@@ -261,6 +297,19 @@ new_machine_dialog::new_machine_dialog(const QString &hull_path, const QStringLi
 		form->setRowVisible(ssh, !pc && backend->currentData().toString() != QStringLiteral("mobile"));
 		if (pc && disk->value() == 0 && installer->text().isEmpty())
 			disk->setValue(32);
+		/* An unattended Windows: on qemu's PC, from a disc, Guest
+		 * Windows; setup makes its own disk, memory and processors. */
+		const bool offered = backend->currentData().toString() == QStringLiteral("pc") &&
+		                     !installer->text().trimmed().isEmpty() &&
+		                     guest->currentData().toString() == QStringLiteral("windows");
+		const bool taken = offered && unattended->isChecked();
+
+		form->setRowVisible(unattended, offered);
+		form->setRowVisible(account, taken);
+		form->setRowVisible(drivers, taken);
+		form->setRowVisible(disk, pc && !taken);
+		form->setRowVisible(memory, !taken);
+		form->setRowVisible(cpus, !taken);
 		/* An installer is watched: a PC is shown, here, unless told. */
 		if (pc && screen->currentData().toString().isEmpty())
 			screen->setCurrentIndex(screen->findData(QStringLiteral("local")));
@@ -268,6 +317,8 @@ new_machine_dialog::new_machine_dialog(const QString &hull_path, const QStringLi
 	connect(backend, &QComboBox::currentIndexChanged, this, pc_rows);
 	connect(disk, &QSpinBox::valueChanged, this, pc_rows);
 	connect(installer, &QLineEdit::textChanged, this, pc_rows);
+	connect(guest, &QComboBox::currentIndexChanged, this, pc_rows);
+	connect(unattended, &QCheckBox::toggled, this, pc_rows);
 	/* A phone's sources in place of the others while mobile is chosen,
 	 * the others back after; its screen VNC for a Cuttlefish, which draws
 	 * no other. */
@@ -421,6 +472,52 @@ void new_machine_dialog::accept()
 	if (machine.hostname.isEmpty() && dir == QDir(machines_home()).absolutePath()) {
 		problem->setText(QStringLiteral("Give the machine a name"));
 		name->setFocus();
+		return;
+	}
+	/* Windows unattended: `hull setup windows` makes the folder, the
+	 * answer stick, the disk and both specs; the window starts the
+	 * install and lists the machine when it powers off. */
+	if (backend->currentData().toString() == QStringLiteral("pc") &&
+	    guest->currentData().toString() == QStringLiteral("windows") &&
+	    !installer->text().trimmed().isEmpty() && unattended->isChecked()) {
+		const QString iso = QFileInfo(installer->text().trimmed()).absoluteFilePath();
+		const QString driver_disc = drivers->text().trimmed();
+		QStringList   arguments = { QStringLiteral("setup"), QStringLiteral("windows"),
+			                        QStringLiteral("--user"), account->text().trimmed() };
+		QProcess      setup;
+
+		/* A window on it where there is a desktop to put one on; on a
+		 * terminal (qtty) there is none, and Output shows the boots. */
+		if (QGuiApplication::platformName() != QStringLiteral("offscreen"))
+			arguments << QStringLiteral("--screen");
+
+		if (!QFileInfo(iso).isFile()) {
+			problem->setText(QStringLiteral("%1: no such file").arg(iso));
+			return;
+		}
+		if (QFileInfo::exists(dir)) {
+			problem->setText(QStringLiteral("%1 is there already: an unattended install makes "
+			                                "its folder itself").arg(dir));
+			return;
+		}
+		if (!driver_disc.isEmpty())
+			arguments << QStringLiteral("--drivers") << QFileInfo(driver_disc).absoluteFilePath();
+		arguments << iso << dir;
+		setup.setProcessChannelMode(QProcess::MergedChannels);
+		setup.setStandardInputFile(QProcess::nullDevice());
+		setup.start(hull, arguments);
+		if (!setup.waitForFinished(180000) || setup.exitStatus() != QProcess::NormalExit ||
+		    setup.exitCode() != 0) {
+			const QStringList said =
+			    QString::fromUtf8(setup.readAll()).trimmed().split(QLatin1Char('\n'));
+
+			problem->setText(said.last().isEmpty() ? QStringLiteral("hull setup windows failed")
+			                                       : said.last());
+			return;
+		}
+		file = dir + QStringLiteral("/install.conf");
+		unattended_install = true;
+		QDialog::accept();
 		return;
 	}
 	machine.source = source->currentText().trimmed();

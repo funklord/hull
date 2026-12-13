@@ -434,8 +434,27 @@ static int virtio_win_stage(const char *iso, const char *const *files, const cha
                             char *why, size_t cap);
 
 int hull_setup_windows(const char *iso, const char *dir, unsigned index, const char *user,
-                       const char *drivers, int virtualbox, char *why, size_t cap)
+                       const char *drivers, int virtualbox, int screen, char *why, size_t cap)
 {
+	/* --screen: a window on the install and on the machine, hull-gui's. */
+	const char *shown = screen ? "  (display local)\n" : "";
+	/* Named for its directory, as hull-gui's New names a machine by its
+	 * folder, so two installs are two machines; "windows" where the name
+	 * is no hostname. */
+	char        host[64] = "windows";
+	{
+		const char *leaf = strrchr(dir, '/');
+		size_t      n;
+		int         fits = 1;
+
+		leaf = leaf != NULL && leaf[1] != '\0' ? leaf + 1 : dir;
+		n = strlen(leaf);
+		for (size_t k = 0u; k < n; k++)
+			fits = fits && (isalnum((unsigned char)leaf[k]) || (leaf[k] == '-' && k > 0u));
+		if (fits && n > 0u && n < sizeof host)
+			snprintf(host, sizeof host, "%s", leaf);
+	}
+
 	char        disc[PATH_MAX];
 	char        additions[PATH_MAX] = "";
 	char        driver_disc[PATH_MAX] = "";
@@ -492,10 +511,16 @@ int hull_setup_windows(const char *iso, const char *dir, unsigned index, const c
 		         additions);
 		return -1;
 	}
+	/* No key, as most of hull-gui's users have none: the install goes on,
+	 * and ssh to it asks the account's password, kept in DIR/password. */
 	if ((keys = public_keys()) == NULL) {
-		snprintf(why, cap, "no public key in ~/.ssh to open the machine's OpenSSH server to: "
-		         "make one with ssh-keygen");
-		return -1;
+		keys = strdup("");
+		if (keys == NULL) {
+			snprintf(why, cap, "out of memory");
+			return -1;
+		}
+		fprintf(stderr, "hull: setup: no public key in ~/.ssh: ssh -p 2222 to the machine "
+		        "asks the account's password, in %s/password\n", dir);
 	}
 	if (mkdir(dir, 0755) != 0) {
 		snprintf(why, cap, "%s: %s%s", dir, strerror(errno),
@@ -622,19 +647,20 @@ int hull_setup_windows(const char *iso, const char *dir, unsigned index, const c
 		    "; then machine.conf runs it under VirtualBox.\n"
 		    "(machine\n"
 		    "  (backend pc)\n"
-		    "  (hostname \"windows\")\n"
+		    "  (hostname \"%s\")\n"
 		    "  (source \"media:cdrom\")\n"
 		    "  (mutable direct)\n"
 		    "  (memory \"8G\")\n"
 		    "  (cpus 4)\n"
 		    "  (network nat)\n"
+		    "%s"
 		    "  (media\n"
 		    "    (medium (type cdrom) (source \"image:%s\"))\n"
 		    "    (medium (type disk) (source \"image:./disk.vdi\"))\n"
 		    "    (medium (type usb) (source \"image:./answer.img\"))\n"
 		    "    (medium (type cdrom) (source \"image:%s\")))\n"
 		    "  (tuning (pc (machine q35) (cpu host) (tpm true) (firmware uefi-secure)\n"
-		    "              (state \"./\") (nic e1000e) (boot_key 30))))\n", disc, additions) < 0 ||
+		    "              (state \"./\") (nic e1000e) (boot_key 30))))\n", host, shown, disc, additions) < 0 ||
 		    put(dir, "install.conf", spec, 0644, why, cap) != 0)
 			goto done;
 		free(spec);
@@ -645,7 +671,7 @@ int hull_setup_windows(const char *iso, const char *dir, unsigned index, const c
 		    "; 2222 to the machine's address, the account in the answer, your keys.\n"
 		    "(machine\n"
 		    "  (backend virtualbox)\n"
-		    "  (hostname \"windows\")\n"
+		    "  (hostname \"%s\")\n"
 		    "  (source \"media:disk\")\n"
 		    "  (mutable direct)\n"
 		    "  (memory \"8G\")\n"
@@ -654,7 +680,7 @@ int hull_setup_windows(const char *iso, const char *dir, unsigned index, const c
 		    "  (display local)\n"
 		    "  (ports (port (host 2222) (guest 22)))\n"
 		    "  (media (medium (type disk) (source \"image:./disk.vdi\")))\n"
-		    "  (tuning (pc (machine q35) (tpm true) (firmware uefi-secure) (nic virtio) (vga vbox))))\n") < 0) {
+		    "  (tuning (pc (machine q35) (tpm true) (firmware uefi-secure) (nic virtio) (vga vbox))))\n", host) < 0) {
 			spec = NULL;
 			snprintf(why, cap, "out of memory");
 			goto done;
@@ -670,18 +696,19 @@ int hull_setup_windows(const char *iso, const char *dir, unsigned index, const c
 	    "; machine.conf runs it.\n"
 	    "(machine\n"
 	    "  (backend pc)\n"
-	    "  (hostname \"windows\")\n"
+	    "  (hostname \"%s\")\n"
 	    "  (source \"media:cdrom\")\n"
 	    "  (mutable direct)\n"
 	    "  (memory \"8G\")\n"
 	    "  (cpus 4)\n"
 	    "  (network nat)\n"
+	    "%s"
 	    "  (media\n"
 	    "    (medium (type cdrom) (source \"image:%s\"))\n"
 	    "    (medium (type disk) (source \"image:./disk.qcow2\"))\n"
 	    "    (medium (type usb) (source \"image:./answer.img\")))\n"
 	    "  (tuning (pc (machine q35) (cpu host) (tpm true) (firmware uefi-secure)\n"
-	    "              (state \"./\") (nic e1000e) (boot_key 30))))\n", disc) < 0 ||
+	    "              (state \"./\") (nic e1000e) (boot_key 30))))\n", host, shown, disc) < 0 ||
 	    put(dir, "install.conf", spec, 0644, why, cap) != 0)
 		goto done;
 	free(spec);
@@ -691,16 +718,17 @@ int hull_setup_windows(const char *iso, const char *dir, unsigned index, const c
 	    "; machine's address, the account in the answer, your own keys.\n"
 	    "(machine\n"
 	    "  (backend pc)\n"
-	    "  (hostname \"windows\")\n"
+	    "  (hostname \"%s\")\n"
 	    "  (source \"image:./disk.qcow2\")\n"
 	    "  (mutable direct)\n"
 	    "  (memory \"8G\")\n"
 	    "  (cpus 4)\n"
 	    "  (network nat)\n"
+	    "%s"
 	    "  (ports (port (host 2222) (guest 22)))\n"
 	    "  (tuning (pc (machine q35) (cpu host) (tpm true) (firmware uefi-secure)\n"
 	    "              (state \"./\") (nic e1000e)%s)))\n",
-	    driver_disc[0] != '\0' ? " (vga virtio)" : "") < 0) {
+	    host, shown, driver_disc[0] != '\0' ? " (vga virtio)" : "") < 0) {
 		spec = NULL;
 		snprintf(why, cap, "out of memory");
 		goto done;

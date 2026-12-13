@@ -26,8 +26,13 @@ public:
 	new_machine_dialog(const QString &hull, const QStringList &images,
 	                   const QString &source = QString(), QWidget *parent = nullptr);
 
-	/* The hull.conf written, once accepted. */
+	/* The hull.conf written, once accepted; or, for an unattended Windows
+	 * install, the install.conf `hull setup windows` wrote beside its
+	 * machine.conf, the window's to start. */
 	QString written() const { return file; }
+
+	/* Whether written() is an unattended install, to start at once. */
+	bool installs() const { return unattended_install; }
 
 	void accept() override;
 
@@ -54,6 +59,10 @@ private:
 	QComboBox *guest;
 	bool       guest_chosen = false;  /* the user picked a guest: not read off the disc */
 	QSpinBox  *disk;
+	QCheckBox *unattended;
+	QLineEdit *account;
+	QLineEdit *drivers;
+	bool       unattended_install = false;
 	QLabel    *problem;
 	QString    file;
 };

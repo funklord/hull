@@ -187,7 +187,7 @@ static void usage(FILE *out)
 	      "       hull key ID KEY... | hull type ID TEXT | hull screenshot ID FILE\n"
 	      "       hull board ls POOL | hull board fix NAME\n"
 	      "       hull vagrant box add NAME FILE\n"
-	      "       hull setup windows [--index N] [--user NAME] [--virtualbox] [--drivers VIRTIO-WIN.iso]\n"
+	      "       hull setup windows [--index N] [--user NAME] [--virtualbox] [--screen] [--drivers VIRTIO-WIN.iso]\n"
 	      "                          ISO DIR\n"
 	      "       hull setup freedos [--size MB] [--packages IMAGE] BOOT DIR\n"
 	      "       hull setup reactos [--size MB] ISO DIR\n"
@@ -11144,6 +11144,7 @@ int main(int argc, char **argv)
 		const char   *user = "hull";
 		const char   *drivers = NULL;
 		int           virtualbox = 0;
+		int           screen = 0;
 		int           at = 3;
 
 		for (; at + 2 < argc; at += 2) {
@@ -11152,6 +11153,11 @@ int main(int argc, char **argv)
 			/* A flag of no value: the pairs go on from the next. */
 			if (strcmp(argv[at], "--virtualbox") == 0) {
 				virtualbox = 1;
+				at--;
+				continue;
+			}
+			if (strcmp(argv[at], "--screen") == 0) {
+				screen = 1;
 				at--;
 				continue;
 			}
@@ -11171,11 +11177,11 @@ int main(int argc, char **argv)
 		}
 		if (at + 2 != argc) {
 			fprintf(stderr, "usage: hull setup windows [--index N] [--user NAME] "
-			        "[--virtualbox] [--drivers VIRTIO-WIN.iso] ISO DIR\n");
+			        "[--virtualbox] [--screen] [--drivers VIRTIO-WIN.iso] ISO DIR\n");
 			return 2;
 		}
 		if (hull_setup_windows(argv[at], argv[at + 1], (unsigned)index, user, drivers,
-		                       virtualbox, why, sizeof why) != 0) {
+		                       virtualbox, screen, why, sizeof why) != 0) {
 			fprintf(stderr, "hull: setup: %s\n", why);
 			return 1;
 		}

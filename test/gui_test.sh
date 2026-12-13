@@ -435,6 +435,38 @@ if command -v qemu-img > /dev/null; then
 	has "$(qemu-img info "$dir/home/hull/gui-nvb/disk.vdi" 2>&1)" '^file format: vdi' \
 		"and made its disk a VDI"
 fi
+# New for Windows, unattended: a disc with Microsoft's label (a stand-in,
+# its label alone) makes Guest Windows and offers Unattended, checked;
+# Enter runs `hull setup windows`, which makes the folder, the answer
+# stick, the disk and both specs, the machine named for the folder, and
+# the window starts the install at once. It cannot install here: it is
+# stopped, and what was made read.
+if command -v qemu-img > /dev/null && command -v mformat > /dev/null && command -v mcopy > /dev/null; then
+	python3 -c '
+import sys
+s = bytearray(17 * 2048)
+s[16 * 2048 + 40:16 * 2048 + 72] = b"CENA_X64FREE_EN-US_DV9".ljust(32)
+open(sys.argv[1], "wb").write(s)' "$dir/win.iso"
+	keys "$dir/newm" "b'\\x0e'" "b'gui-nwin'" "b'\\t\\t\\t'" "b'\\x1b[B'" "b'\\x1b[B'" "b'\\x1b[B'" \
+		"b'\\x1b[B'" "b'\\t'" "b'$dir/win.iso'" "b'\\r'" "b''" "b''"
+	has "$out" 'Installing Windows unattended' "New's unattended Windows starts its install"
+	cases=$((cases + 1))
+	for made in install.conf machine.conf answer.img disk.qcow2 password; do
+		[ -e "$dir/home/hull/gui-nwin/$made" ] ||
+			fail "hull setup windows made no $made for New" "$(ls -la "$dir/home/hull/gui-nwin" 2>&1)"
+	done
+	has "$(cat "$dir/home/hull/gui-nwin/install.conf" 2>&1)" '^  \(hostname "gui-nwin"\)$' \
+		"the install is the machine named in New"
+	# On a terminal there is no desktop for a window on it.
+	refute "$(cat "$dir/home/hull/gui-nwin/install.conf" 2>&1)" '\(display' \
+		"under qtty the install has no screen"
+	timeout 30 "$hull" kill gui-nwin > /dev/null 2>&1
+	tries=0
+	while timeout 10 "$hull" ps 2> /dev/null | grep -Eq '^gui-nwin .*(starting|running|stopping)$' && [ "$tries" -lt 40 ]; do
+		tries=$((tries + 1))
+		sleep 0.5
+	done
+fi
 # New for a phone: the backend moved to mobile, the tenth below the
 # default, and the sources become the phones this host has -- an SDK's
 # system image, then a fetched Cuttlefish, both fixtures here.

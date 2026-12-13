@@ -55,6 +55,11 @@ private:
 	/* Where a run's secret asks for a passphrase (askpass.h). */
 	askpass_server *asker = nullptr;
 
+	/* Unattended Windows installs started here, by their install.conf:
+	 * one that ends 0 has its machine.conf made the folder's hull.conf. */
+	QStringList installing;
+	void        finish_install(const QString &install);
+
 	/* One row: an added machine, a machine the core holds, or both. */
 	struct row {
 		added_machine added;       /* file empty where only the core has it */
