@@ -1,3 +1,11 @@
+hull (0.90-009) unstable; urgency=medium
+
+  * hull commit --tar commits a hard link as the file it names, where it
+    was left out, and a path the tar gives twice once, the later, as
+    extracting the tar does.
+
+ -- Nabeel Sowan <nabeel@vibes.se>  Sun, 13 Dec 2026 15:09:27 +0100
+
 hull (0.90-008) unstable; urgency=medium
 
   * New in hull-gui installs ReactOS unattended from its own CD, as it
