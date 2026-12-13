@@ -1,3 +1,13 @@
+hull (0.90-007) unstable; urgency=medium
+
+  * hull -H HOST build sends the build context over ssh and builds into
+    the far host's store.
+  * hull setup windows --screen shows the install; New in hull-gui
+    installs Windows unattended on the pc backend and adds the machine
+    when it is done.
+
+ -- Nabeel Sowan <nabeel@vibes.se>  Sun, 13 Dec 2026 12:50:05 +0100
+
 hull (0.90-006) unstable; urgency=medium
 
   * With -H the store is the far host's: images, pull, push, tag, diff
