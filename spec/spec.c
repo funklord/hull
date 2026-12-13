@@ -385,6 +385,31 @@ static const char *size(const uint8_t *text, uint32_t length)
 	       "must be a size above zero: digits, then K, M, G or T or nothing";
 }
 
+/* A disk's ATA IDENTIFY text: printable ASCII, of at most `most`
+ * characters, a backslash's escape counted as the one it stands for. */
+static const char *identify_text(const uint8_t *text, uint32_t length, uint32_t most)
+{
+	uint32_t count = 0u;
+
+	for (uint32_t i = 0u; i < length; i++, count++) {
+		if (text[i] < 0x20u || text[i] > 0x7eu)
+			return "must be printable ASCII, as ATA gives it";
+		if (text[i] == '\\' && i + 1u < length)
+			i++;
+	}
+	return count == 0u ? "may not be empty" : count > most ? "is longer than ATA gives it" : NULL;
+}
+
+static const char *disk_model(const uint8_t *text, uint32_t length)
+{
+	return identify_text(text, length, 40u);
+}
+
+static const char *disk_serial(const uint8_t *text, uint32_t length)
+{
+	return identify_text(text, length, 20u);
+}
+
 static const char *duration(const uint8_t *text, uint32_t length)
 {
 	return amount(text, length, "smhdw", 1) ? NULL :
@@ -559,6 +584,9 @@ static const key medium_keys[] = {
 	 * its two boot partitions, and its RPMB area, this large. */
 	{ .name = "boot",   .type = STRING, .value = size },
 	{ .name = "rpmb",   .type = STRING, .value = size },
+	/* A disk's ATA IDENTIFY, on qemu's x86 PC (engine/pc.c). */
+	{ .name = "model",  .type = STRING, .value = disk_model },
+	{ .name = "serial", .type = STRING, .value = disk_serial },
 };
 static const schema medium = TABLE(medium_keys);
 

@@ -109,6 +109,8 @@ typedef struct medium {
 	int              serving;  /* that thread is running, to be joined */
 	uint64_t         size;     /* (size ...): the disk served this large, 0 for its own */
 	char  format[8];     /* qemu's word for an image's container */
+	char  model[41];     /* (model ...): the disk's IDENTIFY model, or empty for qemu's */
+	char  serial[21];    /* (serial ...): its serial number, or empty for qemu's */
 } medium;
 
 struct hull_stream {
@@ -1329,6 +1331,36 @@ static const char *read_media(hull_machine *m, const hull_sexpr_doc *doc,
 				free(size);
 			}
 		}
+		/* (model ...) and (serial ...): what the disk answers ATA's
+		 * IDENTIFY with, so a system copied from a real machine finds it
+		 * by the id it knows -- /dev/disk/by-id/ata-MODEL_SERIAL, where
+		 * grub-pc installs its boot loader. qemu's x86 PC alone, on IDE
+		 * or q35's AHCI, as qemu's ide-hd gives them. */
+		for (int which = 0; which < 2 && wrong == NULL; which++) {
+			const char *name = which == 0 ? "model" : "serial";
+			char       *text = hull_access_value(doc, &item, name);
+			size_t      most = which == 0 ? 40u : 20u;
+
+			if (text == NULL)
+				continue;
+			if (kind != 'd' || m->box || m->arm64 || is_mac(m->machine_type) ||
+			    board_named(m->machine_type) != NULL)
+				wrong = "a medium's model and serial are a disk's, on qemu's x86 PC: what its "
+				        "ATA IDENTIFY answers";
+			else if (text[0] == '\0' || strlen(text) > most)
+				wrong = which == 0 ? "a disk's model is 1 to 40 characters, as ATA gives it" :
+				                     "a disk's serial is 1 to 20 characters, as ATA gives it";
+			for (const char *c = text; wrong == NULL && *c != '\0'; c++)
+				if (*c < 0x20 || *c > 0x7e)
+					wrong = "a disk's model and serial are printable ASCII, as ATA gives them";
+			if (wrong == NULL) {
+				medium *last = &m->media[m->media_count - 1u];
+
+				snprintf(which == 0 ? last->model : last->serial,
+				         which == 0 ? sizeof last->model : sizeof last->serial, "%s", text);
+			}
+			free(text);
+		}
 		free(type);
 		free(source);
 		free(path);
@@ -2539,9 +2571,13 @@ static void exec_pc(const hull_machine *m)
 		 * zeroes written become holes: attached without, a guest's
 		 * image only grows, whatever it frees (fmake's Windows 11
 		 * reached 24G and could not shrink, 2026-11-18). */
+		/* A disk given a model or serial is an ide-hd of its own,
+		 * which can say them, on the port if=ide would have put it. */
+		const int named = d->type == 'd' && (d->model[0] != '\0' || d->serial[0] != '\0');
+
 		snprintf(head, sizeof head, "%s,format=%s%s%s,file=",
 		         d->type == 'f' ? "if=floppy" : d->type == 'c' ? "if=ide,media=cdrom" :
-		         d->type == 'u' ? "if=none" : "if=ide,media=disk", d->path == NULL ? "raw" : d->format,
+		         d->type == 'u' || named ? "if=none" : "if=ide,media=disk", d->path == NULL ? "raw" : d->format,
 		         d->type == 'c' ? ",readonly=on" :
 		         d->type != 'f' ? ",discard=unmap,detect-zeroes=unmap" : "",
 		         d->type != 'c' && (d->path != NULL || d->nbd > 0) && !m->direct ? ",snapshot=on" :
@@ -2573,6 +2609,35 @@ static void exec_pc(const hull_machine *m)
 				sticks++;
 				argv[n++] = "-device";
 				argv[n++] = indexed;
+				continue;
+			}
+			/* q35's AHCI has a port a bus, the PIIX's IDE two units a
+			 * bus: where if=ide's index would have put the disk. */
+			if (named) {
+				int   q35 = m->machine_type != NULL && strcmp(m->machine_type, "q35") == 0;
+				char  port[96];
+				char *device;
+
+				sprintf(indexed, "%s,id=disk%u", drive, ide);
+				argv[n++] = "-drive";
+				argv[n++] = indexed;
+				snprintf(port, sizeof port, "ide-hd,drive=disk%u,bus=ide.%u,unit=%u%s", ide,
+				         q35 ? ide : ide / 2u, q35 ? 0u : ide % 2u,
+				         d->model[0] != '\0' ? ",model=" : "");
+				device = d->model[0] != '\0' ? option(port, d->model) : strdup(port);
+				if (device != NULL && d->serial[0] != '\0') {
+					char *with = malloc(strlen(device) + 9u);
+
+					if (with != NULL) {
+						sprintf(with, "%s,serial=", device);
+						device = option(with, d->serial);
+					}
+				}
+				if (device == NULL)
+					return;
+				argv[n++] = "-device";
+				argv[n++] = device;
+				ide++;
 				continue;
 			}
 			/* What change_medium() calls it, for a removable one. */
@@ -4587,6 +4652,11 @@ static const hull_cap_entry entries[] = {
 	  "a disk collection served that large by NBD, zeros after its files; the guest grows its "
 	  "own partition into the room, and under (mutable direct) the collection takes the "
 	  "larger disk back", NULL },
+	{ "media.model",        HULL_SUP_NATIVE,
+	  "what a disk's ATA IDENTIFY answers, 40 characters at most, on qemu's x86 PC: a system "
+	  "copied from a real machine finds it as /dev/disk/by-id/ata-MODEL_SERIAL", NULL },
+	{ "media.serial",       HULL_SUP_NATIVE,
+	  "the disk's serial number, 20 characters at most, as its IDENTIFY answers it", NULL },
 	{ "media.image",        HULL_SUP_NATIVE,
 	  "raw, qcow2, vmdk, vhd, vhdx or vdi, by its first bytes", NULL },
 	{ "media.tar",          HULL_SUP_EMULATED,
@@ -4813,6 +4883,10 @@ static const hull_cap_entry box_entries[] = {
 	  NULL },
 	{ "writeback.none",     HULL_SUP_NATIVE,   NULL, NULL },
 	{ "media",              HULL_SUP_NATIVE,   NULL, NULL },
+	{ "media.model",        HULL_SUP_REJECTED,
+	  "86Box's disks answer with its own model and serial: qemu's pc gives them", NULL },
+	{ "media.serial",       HULL_SUP_REJECTED,
+	  "86Box's disks answer with its own model and serial: qemu's pc gives them", NULL },
 	{ "media.image",        HULL_SUP_NATIVE,   "a floppy, disk or CD image by its path, or a USB "
 	  "stick's, (type usb), removable usb-storage on an xHCI of its own", NULL },
 	{ "network.none",       HULL_SUP_NATIVE,   NULL, NULL },
@@ -4891,6 +4965,10 @@ static const hull_cap_entry vbox_pc_entries[] = {
 	  "direct) taken apart into the collection again at power-off", NULL },
 	{ "media.size",         HULL_SUP_EMULATED,
 	  "the reassembled disk grown that large, zeros after its files", NULL },
+	{ "media.model",        HULL_SUP_REJECTED,
+	  "VirtualBox's disks answer with its own model and serial here: qemu's pc gives them", NULL },
+	{ "media.serial",       HULL_SUP_REJECTED,
+	  "VirtualBox's disks answer with its own model and serial here: qemu's pc gives them", NULL },
 	{ "media.tar",          HULL_SUP_EMULATED,
 	  "committed to the store as a tar: source is, its checkout taken as a dir: collection", NULL },
 	{ "media.pack",         HULL_SUP_EMULATED,

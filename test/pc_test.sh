@@ -1193,6 +1193,49 @@ INIT
 	says 'a client at its address reached it' "$(cat "$root/linux.out")" 'from the host'
 	says 'proxy-ssh reached the guest'"'"'s own port 22' "$(cat "$root/linux.out")" 'through proxy-ssh'
 
+	# A disk's model and serial, what its ATA IDENTIFY answers, so a
+	# system copied from a real machine finds it by the id it knows
+	# (funklapthai's grub-pc, 2026-12-13): a second disk given the
+	# laptop's, read by the guest's kernel -- the serial by SCSI's page
+	# 0x80, the whole model by libata's page 0x89 -- on the PIIX's IDE
+	# and on q35's AHCI, the first disk qemu's own.
+	idtree=$root/idtree
+	mkdir -p "$idtree"
+	cp -a "$tree/." "$idtree/"
+	cat > "$idtree/init.sh" <<'INIT'
+#!/bin/busybox sh
+/bin/busybox mount -t proc proc /proc
+/bin/busybox mount -t sysfs sys /sys
+/bin/busybox --install -s /bin
+sleep 2
+for d in /sys/block/sd*; do
+	echo "disk $(basename $d) serial=[$(strings $d/device/vpd_pg80)] identify=$(od -An -tx1 -j 114 -N 40 $d/device/vpd_pg89 | tr -d ' \n')"
+done
+poweroff -f
+INIT
+	chmod +x "$idtree/init.sh"
+	out=$(timeout 120 "$hull" export --bootable "$idtree" "$root/id.img" --init /init.sh 2>&1)
+	status 'a bootable export for the disk ids' "$?" 0 "$out"
+	truncate -s 8M "$root/laptop.img"
+	for board in pc q35; do
+		conf '(source "media:disk") (memory "512M")' \
+			'(media (medium (type disk) (source "image:./id.img"))' \
+			'(medium (type disk) (source "image:./laptop.img")' \
+			'(model "SAMSUNG SSD PM830 2.5\" 7mm 128GB") (serial "S0TYNSACB76307")))' \
+			"(tuning (pc (machine $board) (firmware uefi)))"
+		run
+		status "a $board PC with a disk's model and serial" "$got" 0 "$(printf '%s\n' "$out" | tail -5)"
+		said=$(printf '%s\n' "$out" | tr -d '\r' | grep -a '^disk sd')
+		cases=$((cases + 1))
+		model=$(printf '%s\n' "$said" | sed -n 's/^disk sdb .*identify=//p' |
+			python3 -I -c 'import sys; b = bytes.fromhex(sys.stdin.read().strip()); print(b"".join(b[i + 1:i + 2] + b[i:i + 1] for i in range(0, len(b), 2)).decode().rstrip())')
+		[ "$model" = 'SAMSUNG SSD PM830 2.5" 7mm 128GB' ] &&
+			printf '%s\n' "$said" | grep -q '^disk sdb serial=\[S0TYNSACB76307 *\]' &&
+			printf '%s\n' "$said" | grep -q '^disk sda serial=\[QM00001 *\]' ||
+			fail "a $board PC's disk did not answer with the model and serial given" "$said
+model: $model"
+	done
+
 	# What Windows 11 asks of a PC (fmake, 2026-11-12): a TPM 2.0 of
 	# swtpm's, which the guest's own kernel finds, its state kept in
 	# (state DIR) under (mutable direct) as the disk is; a CPU of the

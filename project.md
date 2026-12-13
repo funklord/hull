@@ -2646,6 +2646,7 @@ Entries are `(medium …)`:
 | `type` | symbol | `cdrom`, `floppy`, `disk`, `usb` on a pc; `nor` on a vm, a NOR flash (§3.15); … — engine must list it in `media_types` |
 | `source` | string | `dir:` collection (files + `media.conf` + `quirks/`), `tar:`, `pack:`, or foreign `image:` |
 | `size` | string | A disk collection served that large, zeros after its files, for the guest to grow its partition into; refused smaller than the collection and on an `image:`; on the pc class alone (`media.size`), since 2026-11-20 (§3.13) |
+| `model`, `serial` | string | What a disk answers ATA's IDENTIFY with: 1 to 40 and 1 to 20 printable ASCII characters, qemu's own `QEMU HARDDISK` and `QM0000N` where not given. So a system copied from a real machine finds its disk by the id it knows, `/dev/disk/by-id/ata-MODEL_SERIAL`. funklapthai's grub-pc installs to `ata-SAMSUNG_SSD_PM830_2.5__7mm_128GB_S0TYNSACB76307` and stopped its upgrade's postinst for want of it (`media.model`, `media.serial`, since 2026-12-13). A disk's alone, on qemu's x86 PC, as an `ide-hd` on the port `if=ide` would give it: on i440fx two to an IDE bus, on q35 one to an AHCI port. Refused on VirtualBox and 86Box, whose disks answer with their own; the boards, Macs and arm64 refuse it when they start. Measured in `test/pc_test.sh` on both boards. |
 
 ## J.5 `(tuning …)` — class- and engine-level tuning (§4)
 

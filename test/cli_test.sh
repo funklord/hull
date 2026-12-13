@@ -5489,6 +5489,24 @@ assert any("PreventDeviceEncryption /t REG_DWORD /d 1" in p for p in paths), pat
 	expect 0 '\(hostname "reactos"\)' cat "$root/setup/r_x/machine.conf"
 	expect 0 'machine on qemu-pc \(pc\): ok$' "$hull" check -f "$root/setup/ros-2/machine.conf" --backend pc
 	expect 2 'usage: hull setup reactos' "$hull" setup reactos --screen "$root/setup/ros.iso"
+	# A disk's model and serial (J.4), what its ATA IDENTIFY answers: on
+	# qemu's PC, said by the plan; longer than ATA gives, empty, on a CD
+	# or on VirtualBox, refused at the plan. The guest's view is
+	# check-pc's.
+	ident='(medium (type disk) (source "image:./ros.iso") (model "SAMSUNG SSD PM830 2.5\" 7mm 128GB") (serial "S0TYNSACB76307"))'
+	printf '(machine (backend pc) (source "media:disk") (media %s))\n' "$ident" > "$root/setup/ident.conf"
+	expect 0 'media\.model: native: .*ata-MODEL_SERIAL' "$hull" plan -f "$root/setup/ident.conf" --explain
+	expect 0 'machine on qemu-pc \(pc\): ok$' "$hull" check -f "$root/setup/ident.conf" --backend pc
+	expect 1 'media\.serial: rejected: VirtualBox' \
+		"$hull" check -f "$root/setup/ident.conf" --backend virtualbox-pc
+	for wrong in '2|(type disk) (source "image:./ros.iso") (serial "123456789012345678901")|serial: is longer than ATA gives it' \
+		'2|(type disk) (source "image:./ros.iso") (model "")|model: may not be empty' \
+		'1|(type cdrom) (source "image:./ros.iso") (serial "X")|media\.serial: rejected: a model and serial are a disk'; do
+		medium=${wrong#*|}
+		printf '(machine (backend pc) (source "media:cdrom") (media (medium (type cdrom) (source "image:./ros.iso")) (medium %s)))\n' \
+			"${medium%%|*}" > "$root/setup/ident.conf"
+		expect "${wrong%%|*}" "${wrong##*|}" "$hull" check -f "$root/setup/ident.conf" --backend pc
+	done
 	expect 1 'not a ReactOS boot CD' "$hull" setup reactos "$root/setup/win.iso" "$root/setup/r1"
 	expect 1 'ReactOS.s disk is 1024 to 32768 MB' \
 		"$hull" setup reactos --size 100 "$root/setup/ros.iso" "$root/setup/r2"

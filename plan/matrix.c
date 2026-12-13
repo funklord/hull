@@ -328,10 +328,13 @@ static void resolve_media(resolver *r, const hull_sexpr_form *entry)
 	for (more = 1; more; more = hull_sexpr_next(&r->spec->doc, &medium, &medium)) {
 		hull_sexpr_form head;
 		hull_sexpr_form value;
+		int             disk;
 
 		hull_spec_find(r->spec, &medium, "type", &type);
 		hull_sexpr_child(&r->spec->doc, &type, &head);
 		hull_sexpr_next(&r->spec->doc, &head, &value);
+		disk = value.content_length == 4u &&
+		       memcmp(r->spec->doc.data + value.content, "disk", 4u) == 0;
 		if (!listed(r->caps->media_types, &r->spec->doc, &value)) {
 			emit(r, "media", HULL_OUTCOME_REJECTED,
 			     "the engine does not list this medium type", NULL, medium.offset);
@@ -353,6 +356,19 @@ static void resolve_media(resolver *r, const hull_sexpr_form *entry)
 		/* A size of its own: a disk larger than its collection. */
 		if (hull_spec_find(r->spec, &medium, "size", &head))
 			resolve(r, "media.size", head.offset);
+		/* What a disk answers ATA's IDENTIFY with: a disk's alone. */
+		for (int which = 0; which < 2; which++) {
+			const char *key = which == 0 ? "model" : "serial";
+
+			if (!hull_spec_find(r->spec, &medium, key, &head))
+				continue;
+			if (disk)
+				resolve(r, which == 0 ? "media.model" : "media.serial", head.offset);
+			else
+				emit(r, which == 0 ? "media.model" : "media.serial", HULL_OUTCOME_REJECTED,
+				     "a model and serial are a disk's, what its ATA IDENTIFY answers", NULL,
+				     head.offset);
+		}
 	}
 }
 
