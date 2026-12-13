@@ -230,6 +230,14 @@ if [ -n "$gui" ] && [ -x "$gui" ]; then
 	cases=$((cases + 1))
 	grep -q 'from the far side' "$root/gui.txt" ||
 		fail "hull-gui -H's Start runs the file on the far core" "$(tr -s ' ' < "$root/gui.txt" | tail -20)"
+	# Store > Images on the far store: a ref committed there alone listed.
+	ssh -p "$port" 127.0.0.1 "$hull commit '$root/site/tree' far/gui" > /dev/null 2>&1
+	HOME=$root/guihome HULL_HOST=$url$root/site timeout 90 python3 -I "$(dirname "$0")/gui_keys.py" \
+		"$gui" "$hull" "$root/here" "$root/images.txt" "b'\\x1bs'" "b'\\x1b[B'" "b'\\r'" "b''" \
+		> /dev/null 2>&1
+	cases=$((cases + 1))
+	grep -q 'far/gui' "$root/images.txt" ||
+		fail "hull-gui -H's Images lists the far store" "$(tr -s ' ' < "$root/images.txt" | tail -20)"
 	control=$(ls -d "$control_dir"/* 2> /dev/null | head -1)
 	cases=$((cases + 1))
 	if [ -z "$control" ]; then
@@ -245,7 +253,37 @@ fi
 
 # What works on this host's store does not pretend otherwise.
 expect 2 'on this host' "$hull" -H "$url" build -f "$root/here/hull.conf" some/ref
-expect 2 'on this host' "$hull" -H "$url" images
+# The store's commands that name refs alone run on the far host, against
+# its store (XDG_DATA_HOME=$root/fardata there): a tree committed there
+# listed, tagged and untagged through -H, a word with a quote reaching it
+# whole, the far status coming back, and nothing of it in a store here.
+ssh -p "$port" 127.0.0.1 "$hull commit '$root/site/tree' far/tree" > "$root/commit.out" 2>&1 ||
+	fail 'a tree committed in the far store' "$(cat "$root/commit.out")"
+expect 0 '^far/tree' "$hull" -H "$url" images
+expect 0 '' "$hull" -H "$url" tag far/tree far/two
+expect 0 '^far/two' "$hull" -H "$url" images
+expect 0 '' "$hull" -H "$url" tag -d far/two
+refute_out() { # PATTERN COMMAND...: no line of its output matches
+	cases=$((cases + 1))
+	out=$(timeout 60 "$@" 2>&1)
+	if printf '%s\n' "$out" | grep -Eq -- "$1"; then
+		fail "$*: a line matches /$1/" "$out"
+	fi
+}
+refute_out '^far/two' "$hull" -H "$url" images
+cases=$((cases + 1))
+out=$(timeout 60 "$hull" -H "$url" tag "it's/x" new/y 2>&1)
+got=$?
+if [ "$got" = 0 ] || ! printf '%s\n' "$out" | grep -q 'hull: tag: a ref is names'; then
+	fail "a word with a quote reaches the far hull whole, its refusal and status back ($got)" "$out"
+fi
+cases=$((cases + 1))
+[ ! -d "$root/near/hull" ] || ! ls "$root/near/hull" | grep -q store ||
+	fail 'no store here' "$(ls -la "$root/near/hull")"
+# A machine of that image, run here with -H: planned here, run there.
+printf '(machine (source "far/tree") (mutable overlay) (command "/probe" "read" "/where"))\n' \
+	> "$root/here/image.conf"
+expect 0 'from the far side' "$hull" -H "$url" run -f "$root/here/image.conf"
 
 printf 'remote: %s cases, %s failed\n' "$cases" "$failures"
 stop_server

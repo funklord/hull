@@ -28,6 +28,12 @@ int hull_dial_host(const hull_dial_target *remote);
  * on that socket (ssh's ControlMaster), kept 60 s past the last. */
 int hull_dial_host_child(const hull_dial_target *remote, pid_t *ssh_child);
 
+/* `hull ARGV...` run on the far host, by ssh, in place of this process:
+ * its output and status are the far command's. For the store commands,
+ * whose arguments are refs and not files of this side. Returns only
+ * where ssh cannot be run, with a status. */
+int hull_dial_exec(const hull_dial_target *remote, int argc, char **argv);
+
 /* A broker on another host (section 4.12): `hull broker-dial` there. As
  * hull_dial_host(), but for a script: nothing prompts, and a dead link
  * ends the connection rather than hanging it. */

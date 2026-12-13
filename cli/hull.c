@@ -1344,6 +1344,126 @@ static void lone_arguments(uint8_t *data, size_t *length)
 	}
 }
 
+/* With -H, the store is the far host's (section 4.10). */
+static hull_dial_target remote;
+static int              remote_given;
+
+/* Whether the atom `form` begins with `prefix`. */
+static int scheme_is(const hull_sexpr_doc *doc, const hull_sexpr_form *form, const char *prefix)
+{
+	size_t n = strlen(prefix);
+
+	return form->content_length >= n && memcmp(doc->data + form->content, prefix, n) == 0;
+}
+
+/* Whether a machine of the spec runs from the store: a source that is no
+ * dir:, image: or media: -- a ref, or a tar: or pack: committed to it. */
+static int names_store(const uint8_t *data, size_t length)
+{
+	hull_spec       spec;
+	hull_sexpr_form entry;
+	hull_sexpr_form head;
+	hull_sexpr_form value;
+	int             more;
+
+	if (hull_spec_open(&spec, data, length, NULL) != HULL_SPEC_OK)
+		return 0;
+	if (spec.has_machine)
+		return hull_spec_find(&spec, &spec.machine, "source", &entry) &&
+		       hull_sexpr_child(&spec.doc, &entry, &head) &&
+		       hull_sexpr_next(&spec.doc, &head, &value) &&
+		       !scheme_is(&spec.doc, &value, "dir:") &&
+		       !scheme_is(&spec.doc, &value, "image:") &&
+		       !scheme_is(&spec.doc, &value, "media:");
+	if (!spec.has_machines || !hull_sexpr_child(&spec.doc, &spec.machines, &head))
+		return 0;
+	for (more = hull_sexpr_next(&spec.doc, &head, &head); more;
+	     more = hull_sexpr_next(&spec.doc, &head, &head)) {
+		hull_sexpr_form source;
+		hull_sexpr_form name;
+
+		if (hull_spec_find(&spec, &head, "source", &entry) &&
+		    hull_sexpr_child(&spec.doc, &entry, &name) &&
+		    hull_sexpr_next(&spec.doc, &name, &source) &&
+		    !scheme_is(&spec.doc, &source, "dir:") &&
+		    !scheme_is(&spec.doc, &source, "image:") &&
+		    !scheme_is(&spec.doc, &source, "media:"))
+			return 1;
+	}
+	return 0;
+}
+
+/* store_sources() done by the far host's hull against its store, with -H:
+ * `hull remote-sources` there reads the spec on stdin and writes it back
+ * rewritten, its checkouts and owners lists being that host's. The file
+ * is named under -H's directory, which relative paths there mean. */
+static int remote_sources(const char *file, uint8_t *data, size_t *length, int create,
+                          const char *const *backends, unsigned backend_count)
+{
+	char        named[1400];
+	const char *base = strrchr(file, '/');
+	char       *argv[40];
+	int         argc = 0;
+	int         in[2];
+	int         out[2];
+	int         status;
+	size_t      got = 0u;
+	pid_t       child;
+
+	base = base != NULL ? base + 1 : file;
+	snprintf(named, sizeof named, "%s%s%s", remote.dir, remote.dir[0] != '\0' ? "/" : "", base);
+	argv[argc++] = "remote-sources";
+	argv[argc++] = "--file";
+	argv[argc++] = named;
+	if (create)
+		argv[argc++] = "--create";
+	for (unsigned b = 0u; b < backend_count && argc < 36; b++) {
+		argv[argc++] = "--backend";
+		argv[argc++] = (char *)backends[b];
+	}
+	argv[argc] = NULL;
+	if (pipe2(in, O_CLOEXEC) != 0)
+		return -1;
+	if (pipe2(out, O_CLOEXEC) != 0) {
+		close(in[0]);
+		close(in[1]);
+		return -1;
+	}
+	child = fork();
+	if (child == 0) {
+		dup2(in[0], 0);
+		dup2(out[1], 1);
+		_exit(hull_dial_exec(&remote, argc, argv));
+	}
+	close(in[0]);
+	close(out[1]);
+	/* A spec is small: written whole, then the answer read. */
+	if (child > 0 && write(in[1], data, *length) != (ssize_t)*length)
+		fprintf(stderr, "%s: the far host did not take the spec\n", file);
+	close(in[1]);
+	while (child > 0 && got < MAX_FILE) {
+		ssize_t n = read(out[0], data + got, MAX_FILE - got);
+
+		if (n < 0 && errno == EINTR)
+			continue;
+		if (n <= 0)
+			break;
+		got += (size_t)n;
+	}
+	close(out[0]);
+	if (child < 0)
+		return -1;
+	while (waitpid(child, &status, 0) < 0 && errno == EINTR) {
+	}
+	if (!WIFEXITED(status) || WEXITSTATUS(status) != 0 || got == 0u || got >= MAX_FILE) {
+		fprintf(stderr, "%s: its stored images could not be had from the far host's store\n",
+		        file);
+		return -1;
+	}
+	*length = got;
+	return 0;
+}
+
 static int store_sources(const char *file, uint8_t *data, size_t *length, int create,
                          const char *const *backends, unsigned backend_count)
 {
@@ -1356,6 +1476,9 @@ static int store_sources(const char *file, uint8_t *data, size_t *length, int cr
 	int             opened = -2;  /* not yet tried */
 	int             result = 0;
 
+	/* With -H, a machine of the store is the far store's. */
+	if (remote_given && names_store(data, *length))
+		return remote_sources(file, data, length, create, backends, backend_count);
 	/* A file that does not read is said by the caller, which reads it. */
 	if (hull_spec_open(&spec, data, *length, NULL) != HULL_SPEC_OK)
 		return 0;
@@ -1890,9 +2013,8 @@ static int runtime_path(char *out, size_t cap, const char *leaf)
 	return (size_t)snprintf(out, cap, "%s/hull/%s", runtime, leaf) < cap;
 }
 
-/* `-H` or HULL_HOST: the core this frontend speaks to is that host's. */
-static hull_dial_target remote;
-static int         remote_given;
+/* `-H` or HULL_HOST: the core this frontend speaks to is that host's
+ * (remote and remote_given, above store_sources()). */
 
 static int dial_local(void);
 
@@ -10594,6 +10716,69 @@ static int remote_command(const char *command)
 	return 0;
 }
 
+/* `hull remote-sources --file FILE [--create] [--backend B]...`, which
+ * remote_sources() runs here for a frontend with -H: the spec on stdin,
+ * rewritten against this host's store on stdout. Not in the usage: the
+ * frontend's, not a person's. */
+static int remote_sources_here(int argc, char **argv)
+{
+	static const char *backends[16];
+	unsigned           backend_count = 0u;
+	const char        *file = NULL;
+	int                create = 0;
+	uint8_t           *data = malloc(MAX_FILE);
+	size_t             length = 0u;
+
+	for (int i = 2; i < argc; i++) {
+		if (strcmp(argv[i], "--file") == 0 && i + 1 < argc)
+			file = argv[++i];
+		else if (strcmp(argv[i], "--create") == 0)
+			create = 1;
+		else if (strcmp(argv[i], "--backend") == 0 && i + 1 < argc && backend_count < 16u)
+			backends[backend_count++] = argv[++i];
+		else
+			file = NULL, i = argc;
+	}
+	if (file == NULL || data == NULL) {
+		fprintf(stderr, "hull: remote-sources --file FILE [--create] [--backend B]...\n");
+		free(data);
+		return 2;
+	}
+	for (;;) {
+		ssize_t n = read(0, data + length, MAX_FILE - length);
+
+		if (n < 0 && errno == EINTR)
+			continue;
+		if (n <= 0)
+			break;
+		length += (size_t)n;
+		if (length >= MAX_FILE) {
+			fprintf(stderr, "%s: too large\n", file);
+			free(data);
+			return 2;
+		}
+	}
+	if (store_sources(file, data, &length, create, backends, backend_count) != 0 ||
+	    fwrite(data, 1u, length, stdout) != length) {
+		free(data);
+		return 2;
+	}
+	free(data);
+	return 0;
+}
+
+/* The store's commands whose arguments are refs and images, never files
+ * of this side: with -H they run on the far host, against its store. */
+static int store_command(const char *command)
+{
+	static const char *const commands[] = { "images", "pull", "push", "tag", "diff", "gc", NULL };
+
+	for (const char *const *c = commands; *c != NULL; c++)
+		if (strcmp(*c, command) == 0)
+			return 1;
+	return 0;
+}
+
 /* `hull import [--build-arg NAME=VALUE]... [--target STAGE] DOCKERFILE`. */
 static int import_flags(int argc, char **argv)
 {
@@ -10678,6 +10863,10 @@ int main(int argc, char **argv)
 			}
 			remote_given = 1;
 			setenv("HULL_HOST", url, 1);
+			/* The store's commands that name refs alone run where the
+			 * store is: on the far host, by ssh. */
+			if (argc >= 2 && store_command(argv[1]))
+				return hull_dial_exec(&remote, argc - 1, argv + 1);
 			if (argc >= 2 && argv[1][0] != '-' && !remote_command(argv[1])) {
 				fprintf(stderr, "hull: %s works on this host, whatever -H says: run it there\n",
 				        argv[1]);
@@ -11024,6 +11213,8 @@ int main(int argc, char **argv)
 	}
 	if (strcmp(command, "images") == 0 && argc == 2)
 		return images();
+	if (strcmp(command, "remote-sources") == 0)
+		return remote_sources_here(argc, argv);
 	if (strcmp(command, "diff") == 0 && argc == 4)
 		return diff(argv[2], argv[3]);
 	if (strcmp(command, "tag") == 0 && argc == 4 && strcmp(argv[2], "-d") == 0)

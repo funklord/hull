@@ -130,6 +130,65 @@ static int dial_with(const hull_dial_target *remote, const char *command, int ba
 	return pair[0];
 }
 
+int hull_dial_exec(const hull_dial_target *remote, int argc, char **argv)
+{
+	const char *far = getenv("HULL_REMOTE_HULL");
+	const char *control = getenv("HULL_SSH_CONTROL");
+	char        control_path[4200];
+	char       *command;
+	size_t      cap = 16u;
+	size_t      at;
+	char       *ssh[16];
+	int         n = 0;
+
+	if (far == NULL || far[0] == '\0')
+		far = "hull";
+	/* The far shell reads the line: each word single-quoted, a quote in
+	 * one closed, escaped and opened again. */
+	cap += strlen(far);
+	for (int i = 0; i < argc; i++)
+		cap += 4u * strlen(argv[i]) + 3u;
+	command = malloc(cap);
+	if (command == NULL)
+		return 125;
+	at = (size_t)snprintf(command, cap, "%s", far);
+	for (int i = 0; i < argc; i++) {
+		command[at++] = ' ';
+		command[at++] = '\'';
+		for (const char *c = argv[i]; *c != '\0'; c++) {
+			if (*c == '\'') {
+				memcpy(command + at, "'\\''", 4u);
+				at += 4u;
+			} else {
+				command[at++] = *c;
+			}
+		}
+		command[at++] = '\'';
+	}
+	command[at] = '\0';
+	ssh[n++] = "ssh";
+	ssh[n++] = "-T";
+	if (control != NULL && control[0] != '\0' &&
+	    (size_t)snprintf(control_path, sizeof control_path, "-oControlPath=%s", control) <
+	        sizeof control_path) {
+		ssh[n++] = "-oControlMaster=auto";
+		ssh[n++] = control_path;
+		ssh[n++] = "-oControlPersist=60";
+	}
+	if (remote->port[0] != '\0') {
+		ssh[n++] = "-p";
+		ssh[n++] = (char *)remote->port;
+	}
+	ssh[n++] = "--";
+	ssh[n++] = (char *)remote->destination;
+	ssh[n++] = command;
+	ssh[n] = NULL;
+	execvp("ssh", ssh);
+	fprintf(stderr, "hull: ssh: %s\n", strerror(errno));
+	free(command);
+	return 127;
+}
+
 int hull_dial_host(const hull_dial_target *remote)
 {
 	return hull_dial_host_child(remote, NULL);
