@@ -399,6 +399,23 @@ int main(int argc, char **argv)
 		free(blob);
 	}
 
+	/* Sound: off until asked, then the core's mix at 48 kHz stereo. Sixty
+	 * frames are 60 / 60.0988 s, so about 47,900 frames, twice as many
+	 * samples. */
+	{
+		static int16_t pcm[4 * 48000];
+		check(nes_audio_drain(m, pcm, sizeof pcm / sizeof pcm[0]) == 0, "no sound kept until asked");
+		nes_audio(m, 1);
+		for (int i = 0; i < 60; i++)
+			nes_frame(m, why, sizeof why);
+		size_t n = nes_audio_drain(m, pcm, sizeof pcm / sizeof pcm[0]);
+		check(n > 2 * 47000 && n < 2 * 48900 && n % 2 == 0, "sixty frames give a second of stereo samples");
+		check(nes_audio_drain(m, pcm, 16) == 0, "a drain empties it");
+		nes_audio(m, 0);
+		nes_frame(m, why, sizeof why);
+		check(nes_audio_drain(m, pcm, 16) == 0, "off again, nothing is kept");
+	}
+
 	/* Two machines from one image are the same machine. */
 	{
 		nes *n = nes_new(rom, len, NULL, NULL, why, sizeof why);

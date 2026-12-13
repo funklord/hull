@@ -1,0 +1,529 @@
+/*
+ * nes.c -- the console class's NES engine, `(backend nes)` (project.md
+ * section 5.0, nes): a game played on a window, as the dos class plays
+ * DOSBox's.
+ *
+ * The machine's directory holds the game: (command "GAME.nes" FLAG...)
+ * names its ROM there and any of hull-nes's flags -- the pins, --frames N,
+ * --screenshot NAME (written in the directory). The engine runs `hull-nes
+ * --window` as a child: hull-nes links the vendored GPL-3 core and hull
+ * never does, so the machine is a process, as DOSBox is. Under (display
+ * window) its window is on the run's X display; without one it runs
+ * under SDL's dummy video, a machine with no screen that plays on until
+ * --frames or `hull stop`. Its sound is none yet.
+ *
+ * hull-nes is looked for on the core's PATH (`make hull-nes` builds it).
+ */
+
+#define _GNU_SOURCE
+
+#include <errno.h>
+#include <fcntl.h>
+#include <pthread.h>
+#include <signal.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/prctl.h>
+#include <sys/stat.h>
+#include <sys/wait.h>
+#include <time.h>
+#include <unistd.h>
+
+#include "access.h"
+#include "builtin.h"
+#include "usage.h"
+
+#define MAX_ARGS 24u
+#define POLL_NS  100000000L
+
+static const hull_host_ops *host;
+
+struct hull_machine {
+	hull_core       *core;
+	char             dir[4096];        /* the engine's own, under the runtime dir: its log */
+	char            *root;             /* the game's directory */
+	char            *display;          /* (display window): the run's X display, or NULL */
+	char            *xauthority;
+	char            *argv[MAX_ARGS];   /* hull-nes's, from "--window" to the ROM */
+	char             detail[512];
+	pid_t            pid;
+	pthread_t        reader;
+	int              reading;
+	pthread_mutex_t  lock;
+	pthread_cond_t   done_cond;
+	int              done;
+	int              paused;
+};
+
+static hull_status fail(hull_error *error, hull_status code, const char *detail)
+{
+	if (error != NULL) {
+		error->code           = code;
+		error->detail         = detail;
+		error->runtime_detail = NULL;
+	}
+	return code;
+}
+
+static void release(hull_machine *m)
+{
+	free(m->root);
+	free(m->display);
+	free(m->xauthority);
+	for (unsigned i = 0u; i < MAX_ARGS; i++)
+		free(m->argv[i]);
+	pthread_mutex_destroy(&m->lock);
+	pthread_cond_destroy(&m->done_cond);
+	free(m);
+}
+
+/* A name within the game's directory: no slash at its start, no `..`. */
+static int inside(const char *name)
+{
+	return name[0] != '\0' && name[0] != '/' && strstr(name, "..") == NULL;
+}
+
+/* hull-nes's flags a machine may give, and whether each takes a value. */
+static int flag_takes(const char *flag)
+{
+	static const char *const bare[]  = { "--open-bus", "--undocumented", "--decimal",
+	                                     "--frame-irq", NULL };
+	static const char *const value[] = { "--ram", "--bus-conflicts", "--frames", "--screenshot",
+	                                     NULL };
+
+	for (unsigned i = 0u; bare[i] != NULL; i++)
+		if (strcmp(flag, bare[i]) == 0)
+			return 0;
+	for (unsigned i = 0u; value[i] != NULL; i++)
+		if (strcmp(flag, value[i]) == 0)
+			return 1;
+	return -1;
+}
+
+static const char *read_plan(hull_machine *m, const hull_sexpr_doc *doc,
+                             const hull_sexpr_form *machine)
+{
+	hull_sexpr_form entry;
+	hull_sexpr_form item;
+	char           *source = hull_access_value(doc, machine, "source");
+	char           *words[MAX_ARGS];
+	unsigned        count = 0u;
+	unsigned        n = 0u;
+
+	if (source == NULL || strncmp(source, "dir:", 4u) != 0 || source[4] == '\0') {
+		free(source);
+		return "a nes machine runs a dir source, the directory its game is in";
+	}
+	m->root = hull_access_path(doc, source + 4);
+	free(source);
+	if (m->root == NULL)
+		return "the plan's source is not there";
+	{
+		char           *display = hull_access_value(doc, machine, "display");
+		hull_sexpr_form top;
+		hull_sexpr_form screen;
+
+		if (display != NULL && strcmp(display, "window") == 0) {
+			if (!hull_sexpr_first(doc, &top) || !hull_access_find(doc, &top, "screen", &screen) ||
+			    (m->display = hull_access_value(doc, &screen, "display")) == NULL) {
+				free(display);
+				return "(display window) needs an X display, and the run gave none: DISPLAY is "
+				       "not set where hull ran";
+			}
+			m->xauthority = hull_access_value(doc, &screen, "xauthority");
+		}
+		free(display);
+	}
+	if (!hull_access_find(doc, machine, "command", &entry))
+		return "a nes machine needs (command \"GAME.nes\"), its ROM in the directory";
+	hull_sexpr_child(doc, &entry, &item);
+	while (hull_sexpr_next(doc, &item, &item)) {
+		if (count + 1u >= MAX_ARGS - 4u) {
+			for (unsigned i = 0u; i < count; i++)
+				free(words[i]);
+			return "the command has more words than a nes machine takes";
+		}
+		if ((words[count] = hull_access_text(doc, &item)) == NULL) {
+			for (unsigned i = 0u; i < count; i++)
+				free(words[i]);
+			return "the command's words cannot be read";
+		}
+		count++;
+	}
+	const char *why = NULL;
+	if (count == 0u || !inside(words[0]))
+		why = "the command's first word is the ROM, a file in the machine's directory";
+	for (unsigned i = 1u; why == NULL && i < count; i++) {
+		int takes = flag_takes(words[i]);
+
+		if (takes < 0) {
+			snprintf(m->detail, sizeof m->detail, "%s is not a flag hull-nes takes from a "
+			         "machine: --ram, --open-bus, --undocumented, --decimal, --frame-irq, "
+			         "--bus-conflicts, --frames, --screenshot", words[i]);
+			why = m->detail;
+		} else if (takes && i + 1u >= count) {
+			snprintf(m->detail, sizeof m->detail, "%s needs a value", words[i]);
+			why = m->detail;
+		} else if (takes && strcmp(words[i], "--screenshot") == 0 && !inside(words[i + 1u])) {
+			why = "--screenshot names a file in the machine's directory";
+		} else if (takes) {
+			i++;
+		}
+	}
+	if (why == NULL) {
+		m->argv[n++] = strdup("hull-nes");
+		m->argv[n++] = strdup("--window");
+		for (unsigned i = 1u; i < count; i++) {
+			if (i > 1u && strcmp(words[i - 1u], "--screenshot") == 0) {
+				char path[8300];
+				snprintf(path, sizeof path, "%s/%s", m->root, words[i]);
+				m->argv[n++] = strdup(path);
+			} else {
+				m->argv[n++] = strdup(words[i]);
+			}
+		}
+		{
+			char path[8300];
+			snprintf(path, sizeof path, "%s/%s", m->root, words[0]);
+			m->argv[n++] = strdup(path);
+		}
+		for (unsigned i = 0u; i < n; i++)
+			if (m->argv[i] == NULL)
+				why = "out of memory";
+	}
+	for (unsigned i = 0u; i < count; i++)
+		free(words[i]);
+	return why;
+}
+
+static void remove_dir(hull_machine *m)
+{
+	char path[4200];
+
+	if (m->dir[0] == '\0')
+		return;
+	snprintf(path, sizeof path, "%s/emulator.log", m->dir);
+	unlink(path);
+	rmdir(m->dir);
+	m->dir[0] = '\0';
+}
+
+static const char *make_dir(hull_machine *m)
+{
+	const char     *runtime = getenv("XDG_RUNTIME_DIR");
+	static unsigned counter;
+	char            parent[3900];
+
+	if (runtime == NULL || runtime[0] != '/')
+		return "XDG_RUNTIME_DIR is not set";
+	snprintf(parent, sizeof parent, "%s/hull", runtime);
+	mkdir(parent, 0700);
+	snprintf(m->dir, sizeof m->dir, "%s/nes-%ld-%u", parent, (long)getpid(),
+	         __atomic_add_fetch(&counter, 1u, __ATOMIC_RELAXED));
+	if (mkdir(m->dir, 0700) != 0) {
+		m->dir[0] = '\0';
+		return "the machine's directory cannot be made";
+	}
+	return NULL;
+}
+
+static hull_status nes_create(hull_core *core, hull_buf plan, hull_machine **out,
+                              hull_error *error)
+{
+	static char     said[512];
+	hull_sexpr_doc  doc;
+	hull_sexpr_form machine;
+	hull_machine   *m;
+	const char     *reason;
+
+	*out = NULL;
+	if (!hull_access_machine(&doc, plan.data, plan.len, &machine))
+		return fail(error, HULL_ERR_UNSUPPORTED, "the plan is not canonical");
+	if ((m = calloc(1u, sizeof *m)) == NULL)
+		return fail(error, HULL_ERR_INTERNAL, "out of memory");
+	m->core = core;
+	m->pid  = -1;
+	pthread_mutex_init(&m->lock, NULL);
+	pthread_cond_init(&m->done_cond, NULL);
+	if ((reason = read_plan(m, &doc, &machine)) == NULL)
+		reason = make_dir(m);
+	if (reason != NULL) {
+		snprintf(said, sizeof said, "%s", reason);
+		remove_dir(m);
+		release(m);
+		return fail(error, HULL_ERR_RUNTIME, said);
+	}
+	*out = m;
+	return HULL_OK;
+}
+
+/* What hull-nes wrote past `*sent`, handed on as the machine's output. */
+static void hand_on(hull_machine *m, off_t *sent)
+{
+	uint8_t buffer[65536];
+	char    path[4200];
+	int     fd;
+	ssize_t n;
+
+	snprintf(path, sizeof path, "%s/emulator.log", m->dir);
+	if ((fd = open(path, O_RDONLY | O_CLOEXEC)) < 0)
+		return;
+	while ((n = pread(fd, buffer, sizeof buffer, *sent)) > 0) {
+		host->on_data(m->core, NULL, 2, buffer, (size_t)n);
+		*sent += n;
+	}
+	close(fd);
+}
+
+static void *read_workload(void *arg)
+{
+	hull_machine   *m = arg;
+	struct timespec pause = { 0, POLL_NS };
+	off_t           sent = 0;
+	int             status = 0;
+
+	for (;;) {
+		pid_t got = waitpid(m->pid, &status, WNOHANG);
+
+		hand_on(m, &sent);
+		if (got == m->pid || (got < 0 && errno != EINTR))
+			break;
+		nanosleep(&pause, NULL);
+	}
+	hand_on(m, &sent);
+	pthread_mutex_lock(&m->lock);
+	m->done = 1;
+	pthread_cond_broadcast(&m->done_cond);
+	pthread_mutex_unlock(&m->lock);
+	if (WIFEXITED(status))
+		host->on_exit(m->core, m, NULL, WEXITSTATUS(status), 0);
+	else
+		host->on_exit(m->core, m, NULL, -1, WIFSIGNALED(status) ? WTERMSIG(status) : SIGKILL);
+	host->on_state(m->core, m, "stopped");
+	return NULL;
+}
+
+static void exec_child(const hull_machine *m)
+{
+	char        home[4200 + 8];
+	char        path_entry[8200];
+	char        display[300];
+	char        xauthority[4200];
+	const char *path = getenv("PATH");
+	char       *envp[] = { home, path_entry, "SDL_VIDEODRIVER=dummy", "SDL_AUDIODRIVER=dummy",
+	                       NULL, NULL, NULL, NULL };
+
+	snprintf(home, sizeof home, "HOME=%s", m->dir);
+	snprintf(path_entry, sizeof path_entry, "PATH=%s",
+	         path != NULL ? path : "/usr/local/bin:/usr/bin:/bin");
+	/* (display window): the run's display, and as for DOSBox no session
+	 * bus or shader cache let start in the machine's directory. */
+	if (m->display != NULL) {
+		snprintf(display, sizeof display, "DISPLAY=%s", m->display);
+		envp[2] = display;
+		envp[4] = "DBUS_SESSION_BUS_ADDRESS=disabled:";
+		envp[5] = "MESA_SHADER_CACHE_DISABLE=true";
+		if (m->xauthority != NULL) {
+			snprintf(xauthority, sizeof xauthority, "XAUTHORITY=%s", m->xauthority);
+			envp[6] = xauthority;
+		}
+	}
+	hull_access_execute(m->argv, envp);
+}
+
+static hull_status nes_start(hull_core *core, hull_machine *m, hull_error *error)
+{
+	char  log[4200];
+	pid_t parent = getpid();
+
+	(void)core;
+	snprintf(log, sizeof log, "%s/emulator.log", m->dir);
+	m->pid = fork();
+	if (m->pid < 0)
+		return fail(error, HULL_ERR_RUNTIME, "hull-nes could not be started");
+	if (m->pid == 0) {
+		int null = open("/dev/null", O_RDONLY);
+		int out = open(log, O_WRONLY | O_CREAT | O_TRUNC, 0600);
+
+		if (null < 0 || out < 0 || dup2(null, 0) < 0 || dup2(out, 1) < 0 || dup2(out, 2) < 0 ||
+		    setsid() < 0 || prctl(PR_SET_PDEATHSIG, SIGKILL, 0L, 0L, 0L) != 0 ||
+		    getppid() != parent || prctl(PR_SET_NO_NEW_PRIVS, 1L, 0L, 0L, 0L) != 0)
+			_exit(126);
+		close_range(3u, ~0u, 0);
+		exec_child(m);
+		dprintf(2, "hull-nes, which a nes machine needs (make hull-nes, then put it on "
+		        "PATH): %s\n", strerror(errno));
+		_exit(127);
+	}
+	if (pthread_create(&m->reader, NULL, read_workload, m) != 0) {
+		kill(m->pid, SIGKILL);
+		waitpid(m->pid, NULL, 0);
+		return fail(error, HULL_ERR_INTERNAL, "the reader thread could not start");
+	}
+	m->reading = 1;
+	host->on_state(m->core, m, "running");
+	return HULL_OK;
+}
+
+static int wait_done(hull_machine *m, int ms)
+{
+	struct timespec until;
+	int             done;
+
+	clock_gettime(CLOCK_REALTIME, &until);
+	until.tv_sec  += ms / 1000;
+	until.tv_nsec += (long)(ms % 1000) * 1000000L;
+	if (until.tv_nsec >= 1000000000L) {
+		until.tv_sec++;
+		until.tv_nsec -= 1000000000L;
+	}
+	pthread_mutex_lock(&m->lock);
+	while (!m->done && pthread_cond_timedwait(&m->done_cond, &m->lock, &until) == 0)
+		;
+	done = m->done;
+	pthread_mutex_unlock(&m->lock);
+	return done;
+}
+
+static hull_status nes_stop(hull_core *core, hull_machine *m, int timeout_ms, hull_error *error)
+{
+	(void)core;
+	(void)error;
+	pthread_mutex_lock(&m->lock);
+	if (!m->done && m->pid > 0) {
+		if (m->paused)
+			kill(m->pid, SIGCONT);
+		kill(m->pid, SIGTERM);
+	}
+	pthread_mutex_unlock(&m->lock);
+	if (!wait_done(m, timeout_ms > 0 ? timeout_ms : 1)) {
+		pthread_mutex_lock(&m->lock);
+		if (!m->done && m->pid > 0)
+			kill(m->pid, SIGKILL);
+		pthread_mutex_unlock(&m->lock);
+		wait_done(m, 5000);
+	}
+	return HULL_OK;
+}
+
+static hull_status nes_destroy(hull_core *core, hull_machine *m, hull_error *error)
+{
+	if (m == NULL)
+		return HULL_OK;
+	if (m->reading) {
+		nes_stop(core, m, 0, error);
+		pthread_join(m->reader, NULL);
+	} else if (m->pid > 0) {
+		kill(m->pid, SIGKILL);
+		waitpid(m->pid, NULL, 0);
+	}
+	remove_dir(m);
+	release(m);
+	return HULL_OK;
+}
+
+static hull_status nes_signal(hull_core *core, hull_machine *m, hull_stream *stream, int signum,
+                              hull_error *error)
+{
+	(void)core;
+	if (stream != NULL)
+		return fail(error, HULL_ERR_UNSUPPORTED, "a nes machine has no commands but its game");
+	pthread_mutex_lock(&m->lock);
+	if (!m->done && m->pid > 0)
+		kill(m->pid, signum);
+	pthread_mutex_unlock(&m->lock);
+	return HULL_OK;
+}
+
+static hull_status nes_pause(hull_core *core, hull_machine *m, int paused, hull_error *error)
+{
+	int gone;
+
+	(void)core;
+	pthread_mutex_lock(&m->lock);
+	gone = m->done || m->pid <= 0 || kill(m->pid, paused ? SIGSTOP : SIGCONT) != 0;
+	if (!gone)
+		m->paused = paused;
+	pthread_mutex_unlock(&m->lock);
+	return gone ? fail(error, HULL_ERR_GONE, "the machine is not running") : HULL_OK;
+}
+
+static hull_status nes_stats(hull_core *core, hull_machine *m, hull_buf *out, hull_error *error)
+{
+	static unsigned char encoded[128];
+	hull_usage           usage;
+	int                  ok;
+
+	(void)core;
+	memset(&usage, 0, sizeof usage);
+	pthread_mutex_lock(&m->lock);
+	ok = !m->done && m->pid > 0 && hull_usage_add(m->pid, &usage) == 0;
+	pthread_mutex_unlock(&m->lock);
+	if (!ok)
+		return fail(error, HULL_ERR_GONE, "the machine is not running");
+	out->data = encoded;
+	out->len  = hull_usage_encode(&usage, encoded, sizeof encoded);
+	return out->len == 0u ? fail(error, HULL_ERR_INTERNAL, "stats do not fit") : HULL_OK;
+}
+
+static const hull_cap_entry entries[] = {
+	{ "source.dir.direct",  HULL_SUP_NATIVE,   "the directory the game's ROM is in", NULL },
+	{ "projection.bind",    HULL_SUP_NATIVE,   "the ROM read from the directory", NULL },
+	{ "writeback.none",     HULL_SUP_NATIVE,   NULL, NULL },
+	{ "command",            HULL_SUP_EMULATED,
+	  "the ROM, a file in the directory, then any of hull-nes's flags: the pins, --frames N, "
+	  "--screenshot NAME", NULL },
+	{ "workdir",            HULL_SUP_EMULATED,
+	  "a NES has no directories of its own: hull-nes runs in the machine's", NULL },
+	{ "network.none",       HULL_SUP_NATIVE,   "a NES has no network", NULL },
+	{ "display.window",     HULL_SUP_NATIVE,
+	  "hull-nes's window on the X display the run was given, the keyboard pad 1; its sound "
+	  "none yet", NULL },
+	{ "security.no_new_privs", HULL_SUP_NATIVE, "set on the hull-nes process", NULL },
+	{ "on_disconnect.stop", HULL_SUP_NATIVE,   NULL, NULL },
+	{ "on_disconnect.keep", HULL_SUP_REJECTED,
+	  "not yet: hull-nes is a child of the core, and dies with it", NULL },
+	{ "hostname",           HULL_SUP_REJECTED, "a NES has no hostname", NULL },
+	{ NULL,                 HULL_SUP_NATIVE,   NULL, NULL },
+};
+
+static const char *const classes[] = { "console", NULL };
+
+static const hull_capabilities caps = {
+	.struct_size    = sizeof (hull_capabilities),
+	.engine_name    = "nes",
+	.engine_version = "0.1",
+	.classes        = classes,
+	.entries        = entries,
+	.media_types    = NULL,
+	.migration      = HULL_MIG_PINNED,
+	.arches         = NULL,
+	.requires_root  = 0,
+};
+
+static const hull_engine_ops ops = {
+	.struct_size = sizeof (hull_engine_ops),
+	.create      = nes_create,
+	.start       = nes_start,
+	.stop        = nes_stop,
+	.destroy     = nes_destroy,
+	.signal      = nes_signal,
+	.stats       = nes_stats,
+	.pause       = nes_pause,
+};
+
+static const hull_engine engine = {
+	.struct_size = sizeof (hull_engine),
+	.abi_major   = HULL_ABI_MAJOR,
+	.abi_minor   = HULL_ABI_MINOR,
+	.caps        = &caps,
+	.ops         = &ops,
+};
+
+const hull_engine *hull_engine_nes(const hull_host_ops *host_ops)
+{
+	if (host_ops != NULL)
+		host = host_ops;
+	return &engine;
+}

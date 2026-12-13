@@ -263,6 +263,12 @@ void nes_framebuffer(const nes *machine, uint8_t out[256 * 240]);  /* palette in
  * the last complete frame in them, emphasis applied: for a screen, not
  * for comparing, which nes_framebuffer's indices are. */
 void nes_palette_rgb(const nes *machine, uint32_t out[512]);
+
+/* Sound, off until asked: the core's mix at 48 kHz, stereo, interleaved
+ * 16-bit samples, kept from nes_audio(machine, 1) on and drained oldest
+ * first; at most a second is kept, older samples dropped. */
+void   nes_audio(nes *machine, int on);
+size_t nes_audio_drain(nes *machine, int16_t *out, size_t cap);   /* samples, not frames */
 void nes_picture(const nes *machine, uint32_t out[256 * 240]);
 
 /* The APU register writes since the last call, (reg,value), reg the low

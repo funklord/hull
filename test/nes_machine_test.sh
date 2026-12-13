@@ -1,0 +1,90 @@
+#!/bin/sh
+# nes_machine_test.sh -- `(backend nes)`, the console class's engine
+# (engine/nes.c): a machine whose directory holds a ROM, played by
+# hull-nes as the core's child under SDL's dummy video. Arguments: hull,
+# hull-nes and nes_test (which writes the test program's ROM). It writes
+# only under $BUILD_DIR/test/nes-machine, removed at its start and end;
+# its core is its own (a runtime directory of its own, HULL_CORE_IDLE=1,
+# so it ends once idle), and every run is bounded by timeout and by
+# --frames.
+
+set -u
+
+hull=$(realpath "$1")
+hull_nes=$(realpath "$2")
+nes_test=$3
+dir=${BUILD_DIR:?}/test/nes-machine
+case $dir in
+*/test/nes-machine) ;;
+*) echo "nes_machine_test: $dir is not a test/nes-machine directory" >&2; exit 2 ;;
+esac
+cases=0
+failures=0
+
+check() {
+	cases=$((cases + 1))
+	if ! printf '%s\n' "$2" | grep -Eq -- "$3"; then
+		failures=$((failures + 1))
+		printf 'FAIL: %s\n' "$1"
+		printf '%s\n' "$2" | cut -c1-300 | sed 's/^/    /'
+	fi
+}
+
+rm -rf "${dir:?}"
+mkdir -p "$dir/game" "$dir/run" "$dir/run-nopath" "$dir/bin"
+chmod 700 "$dir/run" "$dir/run-nopath"
+dir=$(realpath "$dir")
+"$nes_test" --write-rom "$dir/game/prog.nes" || { echo "nes_machine_test: no ROM" >&2; exit 1; }
+ln -s "$hull_nes" "$dir/bin/hull-nes"
+
+# run NAME COMMAND-WORDS [PATH RUNTIME]: a machine of the game's
+# directory, its output and exit status. A core keeps the environment of
+# the run that started it, so another PATH needs a runtime, and a core,
+# of its own.
+run() {
+	printf '(machine (backend nes) (source "dir:./game") (command %s))\n' "$2" > "$dir/$1.conf"
+	(cd "$dir" && XDG_RUNTIME_DIR=${4:-$dir/run} HULL_CORE_IDLE=1 PATH=${3:-$dir/bin:$PATH} \
+		timeout 60 "$hull" run -f "$dir/$1.conf" 2>&1; echo "status $?")
+}
+
+out=$(run plays '"prog.nes" "--frames" "60" "--screenshot" "shot.ppm"')
+check "a nes machine plays its frames and ends 0" "$out" '^status 0$'
+check "the plan names the console class" "$out" 'machine on nes \(console\)'
+colours=$(tail -c 184320 "$dir/game/shot.ppm" 2>/dev/null | od -An -v -tx1 -w3 | sort -u | tr -d ' ')
+check "its picture, written in its directory, is the program's backdrop" "$colours" '^64b0ff$'
+
+out=$(run pins '"prog.nes" "--frames" "10" "--ram" "ff" "--undocumented" "--bus-conflicts" "off"')
+check "hull-nes's pin flags are passed on" "$out" '^status 0$'
+
+out=$(run flag '"prog.nes" "--window"')
+check "a flag hull-nes does not take from a machine is refused" "$out" \
+	'--window is not a flag hull-nes takes from a machine'
+check "and the run does not start" "$out" '^status 125$'
+
+out=$(run escape '"../prog.nes"')
+check "a ROM outside the directory is refused" "$out" 'the ROM, a file in the machine.s directory'
+
+out=$(run shot '"prog.nes" "--screenshot" "/tmp/x.ppm"')
+check "a screenshot outside the directory is refused" "$out" '--screenshot names a file in the machine.s directory'
+
+out=$(run value '"prog.nes" "--frames"')
+check "a flag without its value is refused" "$out" '--frames needs a value'
+
+printf '(machine (backend nes) (source "dir:./game"))\n' > "$dir/bare.conf"
+out=$(cd "$dir" && XDG_RUNTIME_DIR=$dir/run HULL_CORE_IDLE=1 timeout 60 "$hull" run -f "$dir/bare.conf" 2>&1; echo "status $?")
+check "a machine with no command says it needs its ROM" "$out" 'needs \(command "GAME.nes"\)'
+
+out=$(run missing '"absent.nes" "--frames" "10"')
+check "a ROM not there ends the run non-zero" "$out" '^status [1-9]'
+check "and hull-nes says why" "$out" 'cannot read'
+
+out=$(run nopath '"prog.nes" "--frames" "10"' /usr/bin:/bin "$dir/run-nopath")
+check "without hull-nes on PATH the run says how to get it" "$out" 'make hull-nes'
+check "and ends 127" "$out" '^status 127$'
+
+out=$(cd "$dir" && XDG_RUNTIME_DIR=$dir/run timeout 30 "$hull" ps 2>&1)
+check "no nes machine is left running" "$(printf '%s\n' "$out" | grep -c ' nes .*running') $out" '^0 '
+
+rm -rf "${dir:?}"
+printf 'nes_machine_test: %d cases, %d failed\n' "$cases" "$failures"
+[ "$failures" -eq 0 ]

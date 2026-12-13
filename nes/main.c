@@ -34,7 +34,8 @@
  *
  * plays it instead: the picture on an SDL window, as the dos class's
  * DOSBox shows its own, at the NES's frame rate; the keyboard is pad 1
- * (arrows, X for A, Z for B, Enter Start, Right Shift Select). Closing
+ * (arrows, X for A, Z for B, Enter Start, Right Shift Select), its sound
+ * on the default audio device where one opens. Closing
  * the window ends it. --frames ends it after N frames and --screenshot
  * writes the last as a PPM, for a test under SDL's dummy video.
  *
@@ -419,6 +420,7 @@ static int answer(nes *m, request *r)
 static int play(nes *m, long frames, const char *screenshot)
 {
 	static uint32_t picture[256 * 240];
+	static int16_t  samples[2 * 48000];
 	char why[256];
 
 	if (SDL_Init(SDL_INIT_VIDEO | SDL_INIT_EVENTS) != 0) {
@@ -438,6 +440,25 @@ static int play(nes *m, long frames, const char *screenshot)
 		return 1;
 	}
 	SDL_RenderSetLogicalSize(renderer, 256, 240);
+
+	/* Sound where a device opens, the core's 48 kHz stereo mix queued a
+	 * frame at a time; with none the game plays on silent. */
+	SDL_AudioDeviceID speaker = 0;
+	if (SDL_InitSubSystem(SDL_INIT_AUDIO) == 0) {
+		SDL_AudioSpec want, have;
+		SDL_zero(want);
+		want.freq = 48000;
+		want.format = AUDIO_S16SYS;
+		want.channels = 2;
+		want.samples = 1024;
+		speaker = SDL_OpenAudioDevice(NULL, 0, &want, &have, 0);
+	}
+	if (speaker) {
+		nes_audio(m, 1);
+		SDL_PauseAudioDevice(speaker, 0);
+	} else {
+		fprintf(stderr, "hull-nes: no sound: %s\n", SDL_GetError());
+	}
 
 	/* NTSC: 39,375,000 / 655,171 frames a second, about 60.0988. */
 	const double period = 655171.0 / 39375000.0;
@@ -465,6 +486,12 @@ static int play(nes *m, long frames, const char *screenshot)
 			break;
 		}
 		nes_picture(m, picture);
+		if (speaker) {
+			size_t n = nes_audio_drain(m, samples, sizeof samples / sizeof samples[0]);
+			/* Behind by more than a fifth of a second: drop, not lag. */
+			if (SDL_GetQueuedAudioSize(speaker) < 48000u * 4u / 5u)
+				SDL_QueueAudio(speaker, samples, (Uint32)(n * sizeof samples[0]));
+		}
 		SDL_UpdateTexture(texture, NULL, picture, 256 * (int)sizeof picture[0]);
 		SDL_RenderClear(renderer);
 		SDL_RenderCopy(renderer, texture, NULL, NULL);
@@ -492,6 +519,8 @@ static int play(nes *m, long frames, const char *screenshot)
 				status = 1;
 		}
 	}
+	if (speaker)
+		SDL_CloseAudioDevice(speaker);
 	SDL_DestroyTexture(texture);
 	SDL_DestroyRenderer(renderer);
 	SDL_DestroyWindow(window);

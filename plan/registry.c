@@ -21,7 +21,9 @@
  * volumes -- dos's reason for a class of its own, met again. */
 /* mobile, since 2026-12-01: a phone, Android, reached by adb rather than
  * an agent of hull's (section 5.4). */
-static const char *const classes[] = { "ns", "vm", "emu", "dos", "pc", "hw", "mobile" };
+/* console, since 2026-12-13: a game console, the NES first (section
+ * 5.0, nes) -- a cartridge and a pad, none of the other classes' rows. */
+static const char *const classes[] = { "ns", "vm", "emu", "dos", "pc", "hw", "mobile", "console" };
 
 #define CLASS_COUNT (sizeof classes / sizeof classes[0])
 

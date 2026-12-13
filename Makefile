@@ -114,7 +114,7 @@ PLAN_OBJS = $(BUILD_DIR)/plan/matrix.o $(BUILD_DIR)/plan/registry.o \
 # lives; `hull --version` prints it.
 ENGINE_OBJS = $(BUILD_DIR)/engine/docker.o $(BUILD_DIR)/engine/qemu.o \
               $(BUILD_DIR)/engine/chroot.o $(BUILD_DIR)/engine/dos.o \
-              $(BUILD_DIR)/engine/dosbox.o $(BUILD_DIR)/engine/dosemu.o $(BUILD_DIR)/engine/android.o $(BUILD_DIR)/engine/pc.o $(BUILD_DIR)/engine/nbd.o \
+              $(BUILD_DIR)/engine/dosbox.o $(BUILD_DIR)/engine/nes.o $(BUILD_DIR)/engine/dosemu.o $(BUILD_DIR)/engine/android.o $(BUILD_DIR)/engine/pc.o $(BUILD_DIR)/engine/nbd.o \
               $(BUILD_DIR)/engine/hw.o \
               $(BUILD_DIR)/engine/iso.o \
               $(BUILD_DIR)/engine/media.o \
@@ -1328,14 +1328,16 @@ check-docker: $(HULL) $(PROBE) $(BUILD_DIR)/test/tree_tar $(ROOT_BIN)
 		'$(BUILD_DIR)/test/tree_tar' '$(ROOT_BIN)'
 
 # The NES oracle over the vendored core: builds Mesen2 (`mesen-core`,
-# minutes the first time) and runs nes_test's hand-assembled program.
+# minutes the first time) and runs nes_test's hand-assembled program,
+# hull-nes's protocol and window, and (backend nes) machines.
 # Then the community's test ROMs (fetched once, by sha256, into hull's
 # cache): nestest against its log instruction by instruction, and
 # blargg's instr_test, instr_misc, instr_timing and ppu_vbl_nmi.
 NES_ROMS = $(or $(XDG_CACHE_HOME),$(HOME)/.cache)/hull/nes-test-roms
-check-nes: $(BUILD_DIR)/test/nes_test $(BUILD_DIR)/test/nes_conformance_test $(HULL_NES)
+check-nes: $(BUILD_DIR)/test/nes_test $(BUILD_DIR)/test/nes_conformance_test $(HULL_NES) $(HULL)
 	$(BUILD_DIR)/test/nes_test
 	BUILD_DIR='$(BUILD_DIR)' sh test/nes_wire_test.sh '$(HULL_NES)' '$(BUILD_DIR)/test/nes_test'
+	BUILD_DIR='$(BUILD_DIR)' sh test/nes_machine_test.sh '$(HULL)' '$(HULL_NES)' '$(BUILD_DIR)/test/nes_test'
 	sh test/nes_roms.sh '$(NES_ROMS)'
 	$(BUILD_DIR)/test/nes_conformance_test nestest '$(NES_ROMS)/nestest.nes' '$(NES_ROMS)/nestest.log'
 	for rom in official_only instr_misc instr_timing ppu_vbl_nmi; do \

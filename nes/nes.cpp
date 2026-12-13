@@ -30,6 +30,8 @@
 #include "NES/NesDefaultVideoFilter.h"
 #include "NES/Input/NesController.h"
 #include "Shared/Interfaces/IInputProvider.h"
+#include "Shared/Interfaces/IAudioDevice.h"
+#include "Shared/Audio/SoundMixer.h"
 #include "Shared/MemoryOperationType.h"
 #include "Utilities/VirtualFile.h"
 #include "Utilities/FolderUtilities.h"
@@ -76,6 +78,26 @@ struct pads : IInputProvider {
 	}
 };
 
+/* The core's mix, as Mesen hands it to an audio device once a frame:
+ * kept for nes_audio_drain, a second at most. */
+struct sound : IAudioDevice {
+	std::vector<int16_t> samples;
+
+	void PlayBuffer(int16_t *buffer, uint32_t count, uint32_t, bool stereo) override
+	{
+		size_t n = stereo ? (size_t)count * 2u : (size_t)count;
+		samples.insert(samples.end(), buffer, buffer + n);
+		if (samples.size() > 2u * 48000u)
+			samples.erase(samples.begin(), samples.end() - 2 * 48000);
+	}
+	void Stop() override {}
+	void Pause() override {}
+	void ProcessEndOfFrame() override {}
+	string GetAvailableDevices() override { return ""; }
+	void SetAudioDevice(string) override {}
+	AudioStatistics GetStatistics() override { return {}; }
+};
+
 /* The logs are bounded: a log left on and never drained stops growing at
  * this many entries rather than taking the machine's memory. */
 enum { LOG_CAP = 1 << 22, APU_CAP = 1 << 20 };
@@ -90,6 +112,8 @@ struct nes {
 	nes_pins    pins;
 	uint64_t    dropped = 0;       /* accesses the full log could not take */
 	pads        input;
+	sound       audio;
+	bool        audio_on = false;
 	bool        logging = false;
 	uint16_t    instruction_pc = 0;
 	std::vector<nes_access> log;
@@ -310,6 +334,8 @@ extern "C" void nes_free(nes *machine)
 	}
 	if (machine->cpu)
 		machine->emu->UnregisterInputProvider(&machine->input);
+	if (machine->audio_on)
+		machine->emu->GetSoundMixer()->RegisterAudioDevice(nullptr);
 	machine->emu->Release();
 	delete machine->emu;
 	delete machine;
@@ -722,4 +748,23 @@ extern "C" void nes_picture(const nes *machine, uint32_t out[256 * 240])
 	uint16_t *buffer = machine->ppu->GetScreenBuffer(true);
 	for (size_t i = 0; i < 256 * 240; i++)
 		out[i] = palette[buffer[i] & 0x1ff];
+}
+
+extern "C" void nes_audio(nes *machine, int on)
+{
+	machine->audio_on = on != 0;
+	machine->emu->GetSettings()->GetAudioConfig().SampleRate = 48000;
+	machine->emu->GetSettings()->GetAudioConfig().DisableDynamicSampleRate = true;
+	machine->emu->GetSoundMixer()->RegisterAudioDevice(on ? &machine->audio : nullptr);
+	if (!on)
+		machine->audio.samples.clear();
+}
+
+extern "C" size_t nes_audio_drain(nes *machine, int16_t *out, size_t cap)
+{
+	std::vector<int16_t> &samples = machine->audio.samples;
+	size_t n = std::min(cap, samples.size());
+	std::copy(samples.begin(), samples.begin() + (long)n, out);
+	samples.erase(samples.begin(), samples.begin() + (long)n);
+	return n;
 }
