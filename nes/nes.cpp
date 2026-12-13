@@ -506,7 +506,7 @@ extern "C" void nes_cpu(const nes *machine, nes_cpu_state *out)
 	out->x = state.X;
 	out->y = state.Y;
 	out->s = state.SP;
-	out->p = state.PS;
+	out->p = (uint8_t)(state.PS | 0x20);   /* bit 5 has no storage: it reads 1 */
 	out->cycles = state.CycleCount;
 }
 

@@ -214,6 +214,8 @@ uint64_t nes_log_dropped(const nes *machine);
 
 /* --- the state blocks (read at a frame boundary, or after a fine step) --- */
 
+/* p as the 6502 pushes it with PHP less B: bit 5, which has no storage,
+ * reads 1, as in nestest's log and respec's traces. */
 typedef struct nes_cpu_state {
 	uint16_t pc;
 	uint8_t  a, x, y, s, p;

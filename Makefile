@@ -634,7 +634,7 @@ help:
 	@echo '  check-sanitize  the unit tests, store and pull under ASan and UBSan'
 	@echo '  check-fuzz    libFuzzer over the JSON and layer readers, FUZZ_TIME s each'
 	@echo '  check-gui     hull-gui as text, and its requests, against a core of its own'
-	@echo '  check-nes     the NES oracle over the vendored Mesen2 core (builds it)'
+	@echo '  check-nes     the NES oracle over the vendored Mesen2 core, and nestest and blargg'"'"'s ROMs (builds it, fetches)'
 	@echo '  hull-nes      the NES oracle as a program, s-expressions on stdio (builds the core)'
 	@echo '  check-flip    one hull.conf, rsync'"'"'d, run on chroot, vm, emu and docker'
 	@echo '  test      build and run the reader tests, the vectors, then the gate'"'"'s'
@@ -1239,6 +1239,9 @@ hull-nes: $(HULL_NES)
 $(HULL_NES): $(BUILD_DIR)/nes/main.o $(BUILD_DIR)/nes/nes.o $(BUILD_DIR)/nes/ines.o | mesen-core
 	$(MESEN_CXX) $(HOST_CFLAGS) -o $@ $^ $(MESEN_LINK) -pthread
 
+$(BUILD_DIR)/test/nes_conformance_test: $(BUILD_DIR)/test/nes_conformance_test.o $(BUILD_DIR)/nes/nes.o $(BUILD_DIR)/nes/ines.o | mesen-core
+	$(MESEN_CXX) $(HOST_CFLAGS) -o $@ $^ $(MESEN_LINK) -pthread
+
 $(BUILD_DIR)/test/nes_test: $(BUILD_DIR)/test/nes_test.o $(BUILD_DIR)/nes/nes.o $(BUILD_DIR)/nes/ines.o | mesen-core
 	$(MESEN_CXX) $(HOST_CFLAGS) -o $@ $^ $(MESEN_LINK) -pthread
 
@@ -1248,7 +1251,7 @@ $(BUILD_DIR)/test/iso_test: $(TEST_ISO_OBJS) $(BUILD_DIR)/engine/iso.o $(GEN_DIR
 
 -include $(SEXPR_OBJS:.o=.d) $(AGENT_OBJS:.o=.d) $(SPEC_OBJS:.o=.d) $(PLAN_OBJS:.o=.d) \
          $(ENGINE_OBJS:.o=.d) $(STORE_OBJS:.o=.d) $(OCI_OBJS:.o=.d) $(CLI_OBJS:.o=.d) $(CORE_OBJS:.o=.d) \
-         $(TEST_OBJS:.o=.d) $(BUILD_DIR)/nes/ines.d $(BUILD_DIR)/nes/nes.d $(BUILD_DIR)/nes/main.d $(BUILD_DIR)/test/nes_test.d \
+         $(TEST_OBJS:.o=.d) $(BUILD_DIR)/nes/ines.d $(BUILD_DIR)/nes/nes.d $(BUILD_DIR)/nes/main.d $(BUILD_DIR)/test/nes_conformance_test.d $(BUILD_DIR)/test/nes_test.d \
          $(BUILD_DIR)/agent/agent.d
 
 # --- checks -----------------------------------------------------------------
@@ -1323,9 +1326,18 @@ check-docker: $(HULL) $(PROBE) $(BUILD_DIR)/test/tree_tar $(ROOT_BIN)
 
 # The NES oracle over the vendored core: builds Mesen2 (`mesen-core`,
 # minutes the first time) and runs nes_test's hand-assembled program.
-check-nes: $(BUILD_DIR)/test/nes_test $(HULL_NES)
+# Then the community's test ROMs (fetched once, by sha256, into hull's
+# cache): nestest against its log instruction by instruction, and
+# blargg's instr_test, instr_misc, instr_timing and ppu_vbl_nmi.
+NES_ROMS = $(or $(XDG_CACHE_HOME),$(HOME)/.cache)/hull/nes-test-roms
+check-nes: $(BUILD_DIR)/test/nes_test $(BUILD_DIR)/test/nes_conformance_test $(HULL_NES)
 	$(BUILD_DIR)/test/nes_test
 	BUILD_DIR='$(BUILD_DIR)' sh test/nes_wire_test.sh '$(HULL_NES)' '$(BUILD_DIR)/test/nes_test'
+	sh test/nes_roms.sh '$(NES_ROMS)'
+	$(BUILD_DIR)/test/nes_conformance_test nestest '$(NES_ROMS)/nestest.nes' '$(NES_ROMS)/nestest.log'
+	for rom in official_only instr_misc instr_timing ppu_vbl_nmi; do \
+		$(BUILD_DIR)/test/nes_conformance_test blargg "$(NES_ROMS)/$$rom.nes" || exit 1; \
+	done
 
 check-flip: $(HULL) $(AGENT_BIN) $(PROBE) $(BUILD_DIR)/test/tree_tar
 	BUILD_DIR='$(BUILD_DIR)' sh test/flip_test.sh '$(HULL)' '$(PROBE)' \
