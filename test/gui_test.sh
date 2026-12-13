@@ -467,6 +467,26 @@ open(sys.argv[1], "wb").write(s)' "$dir/win.iso"
 		sleep 0.5
 	done
 fi
+# And ReactOS's CD, by its label under a plain PC's Guest: Unattended
+# offered with no account or drivers, Enter running `hull setup reactos`,
+# the install started at once and stopped here as Windows' is.
+python3 -I "$(dirname "$0")/reactos_disc.py" write "$dir/ros.iso"
+keys "$dir/newm" "b'\\x0e'" "b'gui-nros'" "b'\\t\\t\\t'" "b'\\x1b[B'" "b'\\x1b[B'" "b'\\x1b[B'" \
+	"b'\\x1b[B'" "b'\\t'" "b'$dir/ros.iso'" "b'\\r'" "b''" "b''"
+has "$out" 'Installing ReactOS unattended' "New's unattended ReactOS starts its install"
+cases=$((cases + 1))
+for made in install.conf machine.conf setup.iso disk.img; do
+	[ -e "$dir/home/hull/gui-nros/$made" ] ||
+		fail "hull setup reactos made no $made for New" "$(ls -la "$dir/home/hull/gui-nros" 2>&1)"
+done
+has "$(cat "$dir/home/hull/gui-nros/machine.conf" 2>&1)" '^  \(hostname "gui-nros"\)$' \
+	"the ReactOS machine is named in New"
+timeout 30 "$hull" kill gui-nros > /dev/null 2>&1
+tries=0
+while timeout 10 "$hull" ps 2> /dev/null | grep -Eq '^gui-nros .*(starting|running|stopping)$' && [ "$tries" -lt 40 ]; do
+	tries=$((tries + 1))
+	sleep 0.5
+done
 # New for a phone: the backend moved to mobile, the tenth below the
 # default, and the sources become the phones this host has -- an SDK's
 # system image, then a fetched Cuttlefish, both fixtures here.

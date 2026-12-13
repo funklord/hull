@@ -122,6 +122,10 @@ struct new_machine {
  * by its volume label, as Microsoft names them: CENA_X64FREE_EN-US_DV9. */
 bool is_windows_disc(const QString &path);
 
+/* Whether the disc image at `path` is ReactOS's boot CD, by its volume
+ * label: "ReactOS" on the project's own. */
+bool is_reactos_disc(const QString &path);
+
 /*
  * `machine` as a hull.conf's text, in the readable syntax of section 4.1:
  * strings with the reader's four escapes, `\\`, `\"`, `\n` and `\t`. ""

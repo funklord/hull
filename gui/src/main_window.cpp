@@ -1593,17 +1593,21 @@ void main_window::ask_new(const QString &source)
 
 	new_machine_dialog dialog(hull, images, source, this);
 
-	if (dialog.exec() == QDialog::Accepted && dialog.installs()) {
-		/* Started at once: Windows' Setup on the Screen tab, nobody
-		 * needed at it, and the machine listed when it powers off. */
+	if (dialog.exec() == QDialog::Accepted && !dialog.installs().isEmpty()) {
+		/* Started at once: its setup on the Screen tab, nobody needed
+		 * at it, and the machine listed when it powers off. */
 		const QString install = QFileInfo(dialog.written()).absoluteFilePath();
+		const QString system = dialog.installs();
 
-		installing << install;
+		installing.insert(install, system);
 		add_machine(install, QString());
 		start();
-		say(QStringLiteral("Installing Windows unattended, an hour or so: it powers off when "
-		                   "done, and %1 is then listed, ready to start")
-		        .arg(QFileInfo(install).absolutePath()));
+		say(QStringLiteral("Installing %1 unattended, %2: it powers off when done, and %3 is "
+		                   "then listed, ready to start")
+		        .arg(system,
+		             system == QStringLiteral("Windows") ? QStringLiteral("an hour or so")
+		                                                 : QStringLiteral("some minutes"),
+		             QFileInfo(install).absolutePath()));
 	} else if (dialog.result() == QDialog::Accepted) {
 		say(QStringLiteral("wrote %1").arg(dialog.written()));
 		add_machine(dialog.written(), QString());
@@ -1611,7 +1615,7 @@ void main_window::ask_new(const QString &source)
 }
 
 /* An unattended install that ended 0, powered off by its first logon's
- * script: its machine.conf, Windows from its disk, made the folder's
+ * script: its machine.conf, the system from its disk, made the folder's
  * hull.conf and listed, and the install's own row taken off. */
 void main_window::finish_install(const QString &install)
 {
@@ -1620,10 +1624,11 @@ void main_window::finish_install(const QString &install)
 	const QString made = dir + QStringLiteral("/hull.conf");
 	QList<added_machine> added = load_added();
 
-	installing.removeAll(install);
+	const QString system = installing.take(install);
+
 	if (!QFileInfo::exists(made) && !QFile::copy(machine, made)) {
-		say(QStringLiteral("Windows is installed, but %1 could not be made from %2")
-		        .arg(made, machine));
+		say(QStringLiteral("%1 is installed, but %2 could not be made from %3")
+		        .arg(system, made, machine));
 		return;
 	}
 	for (int k = added.size() - 1; k >= 0; k--)
@@ -1640,8 +1645,12 @@ void main_window::finish_install(const QString &install)
 		if (rows[k].added.file == install && rows[k].run == nullptr)
 			rows.removeAt(k);
 	add_machine(made, QString());
-	say(QStringLiteral("Windows is installed: %1, its account's password in %2/password")
-	        .arg(QFileInfo(dir).fileName(), dir));
+	/* Windows' setup made an account, its password in the folder. */
+	if (QFileInfo::exists(dir + QStringLiteral("/password")))
+		say(QStringLiteral("%1 is installed: %2, its account's password in %3/password")
+		        .arg(system, QFileInfo(dir).fileName(), dir));
+	else
+		say(QStringLiteral("%1 is installed: %2").arg(system, QFileInfo(dir).fileName()));
 }
 
 /* Clone, VirtualBox's full clone: the machine's folder in ~/hull copied

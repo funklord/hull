@@ -297,16 +297,21 @@ new_machine_dialog::new_machine_dialog(const QString &hull_path, const QStringLi
 		form->setRowVisible(ssh, !pc && backend->currentData().toString() != QStringLiteral("mobile"));
 		if (pc && disk->value() == 0 && installer->text().isEmpty())
 			disk->setValue(32);
-		/* An unattended Windows: on qemu's PC, from a disc, Guest
-		 * Windows; setup makes its own disk, memory and processors. */
-		const bool offered = backend->currentData().toString() == QStringLiteral("pc") &&
-		                     !installer->text().trimmed().isEmpty() &&
-		                     guest->currentData().toString() == QStringLiteral("windows");
-		const bool taken = offered && unattended->isChecked();
+		/* An unattended install: on qemu's PC, from a disc, Guest
+		 * Windows or ReactOS's own CD; setup makes its own disk,
+		 * memory and processors. An account and drivers are Windows'. */
+		const QString kind = unattended_kind();
+		const bool    offered = !kind.isEmpty();
+		const bool    taken = offered && unattended->isChecked();
+		const bool    windows = kind == QStringLiteral("windows");
 
+		unattended->setText(windows ? QStringLiteral("Install it unattended: Setup answered, an "
+		                                             "account made, the desktop at the end")
+		                            : QStringLiteral("Install it unattended: its setup answered, "
+		                                             "the desktop at the end"));
 		form->setRowVisible(unattended, offered);
-		form->setRowVisible(account, taken);
-		form->setRowVisible(drivers, taken);
+		form->setRowVisible(account, taken && windows);
+		form->setRowVisible(drivers, taken && windows);
 		form->setRowVisible(disk, pc && !taken);
 		form->setRowVisible(memory, !taken);
 		form->setRowVisible(cpus, !taken);
@@ -459,6 +464,22 @@ bool new_machine_dialog::pull(const QString &image)
 	return true;
 }
 
+/* Windows of 8 or later as Guest, or ReactOS's CD under a plain PC's
+ * Guest, from a disc on qemu's PC. */
+QString new_machine_dialog::unattended_kind() const
+{
+	const QString disc = installer->text().trimmed();
+	const QString chosen = guest->currentData().toString();
+
+	if (backend->currentData().toString() != QStringLiteral("pc") || disc.isEmpty())
+		return QString();
+	if (chosen == QStringLiteral("windows"))
+		return chosen;
+	if (chosen.isEmpty() && is_reactos_disc(disc))
+		return QStringLiteral("reactos");
+	return QString();
+}
+
 void new_machine_dialog::accept()
 {
 	new_machine machine;
@@ -474,17 +495,21 @@ void new_machine_dialog::accept()
 		name->setFocus();
 		return;
 	}
-	/* Windows unattended: `hull setup windows` makes the folder, the
-	 * answer stick, the disk and both specs; the window starts the
-	 * install and lists the machine when it powers off. */
-	if (backend->currentData().toString() == QStringLiteral("pc") &&
-	    guest->currentData().toString() == QStringLiteral("windows") &&
-	    !installer->text().trimmed().isEmpty() && unattended->isChecked()) {
+	/* Unattended: `hull setup windows` makes the folder, the answer
+	 * stick, the disk and both specs, `hull setup reactos` the folder,
+	 * its disc's answered copy, the disk and both specs; the window
+	 * starts the install and lists the machine when it powers off. */
+	const QString kind = unattended_kind();
+
+	if (!kind.isEmpty() && unattended->isChecked()) {
+		const bool    windows = kind == QStringLiteral("windows");
 		const QString iso = QFileInfo(installer->text().trimmed()).absoluteFilePath();
 		const QString driver_disc = drivers->text().trimmed();
-		QStringList   arguments = { QStringLiteral("setup"), QStringLiteral("windows"),
-			                        QStringLiteral("--user"), account->text().trimmed() };
+		QStringList   arguments = { QStringLiteral("setup"), kind };
 		QProcess      setup;
+
+		if (windows)
+			arguments << QStringLiteral("--user") << account->text().trimmed();
 
 		/* A window on it where there is a desktop to put one on; on a
 		 * terminal (qtty) there is none, and Output shows the boots. */
@@ -500,7 +525,7 @@ void new_machine_dialog::accept()
 			                                "its folder itself").arg(dir));
 			return;
 		}
-		if (!driver_disc.isEmpty())
+		if (windows && !driver_disc.isEmpty())
 			arguments << QStringLiteral("--drivers") << QFileInfo(driver_disc).absoluteFilePath();
 		arguments << iso << dir;
 		setup.setProcessChannelMode(QProcess::MergedChannels);
@@ -511,12 +536,13 @@ void new_machine_dialog::accept()
 			const QStringList said =
 			    QString::fromUtf8(setup.readAll()).trimmed().split(QLatin1Char('\n'));
 
-			problem->setText(said.last().isEmpty() ? QStringLiteral("hull setup windows failed")
-			                                       : said.last());
+			problem->setText(said.last().isEmpty()
+			                     ? QStringLiteral("hull setup %1 failed").arg(kind)
+			                     : said.last());
 			return;
 		}
 		file = dir + QStringLiteral("/install.conf");
-		unattended_install = true;
+		installed_system = windows ? QStringLiteral("Windows") : QStringLiteral("ReactOS");
 		QDialog::accept();
 		return;
 	}

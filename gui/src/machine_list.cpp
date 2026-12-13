@@ -301,6 +301,16 @@ bool is_windows_disc(const QString &path)
 	return label.match(QString::fromLatin1(disc.read(32))).hasMatch();
 }
 
+bool is_reactos_disc(const QString &path)
+{
+	QFile disc(path);
+
+	if (!disc.open(QIODevice::ReadOnly) || !disc.seek(16 * 2048 + 40))
+		return false;
+	return QString::fromLatin1(disc.read(32)).trimmed().compare(QStringLiteral("ReactOS"),
+	                                                             Qt::CaseInsensitive) == 0;
+}
+
 QStringList command_in(const QString &text)
 {
 	static const QRegularExpression word(QStringLiteral("\"((?:[^\"\\\\]|\\\\.)*)\""));

@@ -5472,6 +5472,23 @@ assert any("PreventDeviceEncryption /t REG_DWORD /d 1" in p for p in paths), pat
 		fail "hull setup reactos changed the user's own disc" "$(cmp "$root/setup/ros.iso" "$root/setup/ros.orig")"
 	expect 0 'machine on qemu-pc \(pc\): ok$' "$hull" check -f "$root/setup/r/install.conf" --backend pc
 	expect 0 'machine on qemu-pc \(pc\): ok$' "$hull" check -f "$root/setup/r/machine.conf" --backend pc
+	# Named for its folder, as New names a machine, "reactos" where the
+	# folder's name is no hostname; --screen, in either place beside
+	# --size, a window on the install and on the machine.
+	expect 0 '\(hostname "r"\)' cat "$root/setup/r/install.conf" "$root/setup/r/machine.conf"
+	cases=$((cases + 1))
+	! grep -q 'display' "$root/setup/r/install.conf" "$root/setup/r/machine.conf" ||
+		fail "hull setup reactos showed a screen unasked" "$(cat "$root/setup/r/install.conf")"
+	expect 0 'installs ReactOS' "$hull" setup reactos --screen --size 2048 "$root/setup/ros.iso" "$root/setup/ros-2"
+	expect 0 'installs ReactOS' "$hull" setup reactos --size 1024 --screen "$root/setup/ros.iso" "$root/setup/r_x"
+	cases=$((cases + 1))
+	[ "$(grep -c '(display local)' "$root/setup/ros-2/install.conf" "$root/setup/ros-2/machine.conf" \
+		"$root/setup/r_x/install.conf" "$root/setup/r_x/machine.conf" | grep -c ':1$')" = 4 ] ||
+		fail "hull setup reactos --screen showed no screen" "$(cat "$root/setup/ros-2/install.conf")"
+	expect 0 '\(hostname "ros-2"\)' cat "$root/setup/ros-2/machine.conf"
+	expect 0 '\(hostname "reactos"\)' cat "$root/setup/r_x/machine.conf"
+	expect 0 'machine on qemu-pc \(pc\): ok$' "$hull" check -f "$root/setup/ros-2/machine.conf" --backend pc
+	expect 2 'usage: hull setup reactos' "$hull" setup reactos --screen "$root/setup/ros.iso"
 	expect 1 'not a ReactOS boot CD' "$hull" setup reactos "$root/setup/win.iso" "$root/setup/r1"
 	expect 1 'ReactOS.s disk is 1024 to 32768 MB' \
 		"$hull" setup reactos --size 100 "$root/setup/ros.iso" "$root/setup/r2"

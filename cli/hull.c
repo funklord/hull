@@ -190,7 +190,7 @@ static void usage(FILE *out)
 	      "       hull setup windows [--index N] [--user NAME] [--virtualbox] [--screen] [--drivers VIRTIO-WIN.iso]\n"
 	      "                          ISO DIR\n"
 	      "       hull setup freedos [--size MB] [--packages IMAGE] BOOT DIR\n"
-	      "       hull setup reactos [--size MB] ISO DIR\n"
+	      "       hull setup reactos [--size MB] [--screen] ISO DIR\n"
 	      "       hull setup msdos [--size MB] FLOPPY DIR\n"
 	      "       hull setup macos [--size GB] --osk FILE VERSION DIR\n"
 	      "       hull up [-f COMPOSE-FILE] [--backend B] [--profile P]... [-d] [--exit-code-from NAME]\n"
@@ -11042,27 +11042,34 @@ int main(int argc, char **argv)
 		       "then hull run -f %s/machine.conf\n", argv[at + 1], argv[at + 1], argv[at + 1]);
 		return 0;
 	}
-	/* `hull setup reactos [--size MB] ISO DIR` (setup.c). */
+	/* `hull setup reactos [--size MB] [--screen] ISO DIR` (setup.c). */
 	if (strcmp(command, "setup") == 0 && argc >= 5 && strcmp(argv[2], "reactos") == 0) {
 		char          why[4400] = "";
 		unsigned long size = 4096ul;
+		int           screen = 0;
 		int           at = 3;
 
-		if (argc == 7 && strcmp(argv[3], "--size") == 0) {
-			char *end = NULL;
+		while (at < argc - 2 && argv[at][0] == '-') {
+			if (strcmp(argv[at], "--size") == 0) {
+				char *end = NULL;
 
-			size = strtoul(argv[4], &end, 10);
-			if (end == argv[4] || *end != '\0' || size > 65535ul) {
-				fprintf(stderr, "hull: setup: --size is the disk's megabytes\n");
-				return 2;
-			}
-			at = 5;
+				size = strtoul(argv[at + 1], &end, 10);
+				if (end == argv[at + 1] || *end != '\0' || size > 65535ul) {
+					fprintf(stderr, "hull: setup: --size is the disk's megabytes\n");
+					return 2;
+				}
+				at += 2;
+			} else if (strcmp(argv[at], "--screen") == 0) {
+				screen = 1;
+				at++;
+			} else
+				break;
 		}
-		if (at + 2 != argc) {
-			fprintf(stderr, "usage: hull setup reactos [--size MB] ISO DIR\n");
+		if (at + 2 != argc || argv[at][0] == '-') {
+			fprintf(stderr, "usage: hull setup reactos [--size MB] [--screen] ISO DIR\n");
 			return 2;
 		}
-		if (hull_setup_reactos(argv[at], argv[at + 1], (unsigned)size, why, sizeof why) != 0) {
+		if (hull_setup_reactos(argv[at], argv[at + 1], (unsigned)size, screen, why, sizeof why) != 0) {
 			fprintf(stderr, "hull: setup: %s\n", why);
 			return 1;
 		}

@@ -35,7 +35,8 @@ int hull_setup_freedos(const char *boot, const char *dir, unsigned megabytes, co
  * a copy of the disc whose own unattend.inf is switched on and whose boot
  * menu starts setup, each rewritten where it lies on the disc. 0, or -1
  * with `why`; DIR must not exist. */
-int hull_setup_reactos(const char *iso, const char *dir, unsigned megabytes, char *why, size_t cap);
+int hull_setup_reactos(const char *iso, const char *dir, unsigned megabytes, int screen, char *why,
+                       size_t cap);
 
 /* A machine directory DIR that installs MS-DOS or PC DOS onto a disk of
  * `megabytes` from the user's own DOS boot floppy BOOT, with nobody at it:

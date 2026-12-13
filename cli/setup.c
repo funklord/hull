@@ -433,27 +433,30 @@ static int virtio_win_disc(const char *iso, const char *const *files, char *path
 static int virtio_win_stage(const char *iso, const char *const *files, const char *stage,
                             char *why, size_t cap);
 
+/* A machine named for its directory, as hull-gui's New names a machine
+ * by its folder, so two installs are two machines; FALLBACK where the
+ * directory's name is no hostname. */
+static void host_of(const char *dir, const char *fallback, char *host, size_t cap)
+{
+	const char *leaf = strrchr(dir, '/');
+	size_t      n;
+	int         fits = 1;
+
+	leaf = leaf != NULL && leaf[1] != '\0' ? leaf + 1 : dir;
+	n = strlen(leaf);
+	for (size_t k = 0u; k < n; k++)
+		fits = fits && (isalnum((unsigned char)leaf[k]) || (leaf[k] == '-' && k > 0u));
+	snprintf(host, cap, "%s", fits && n > 0u && n < cap ? leaf : fallback);
+}
+
 int hull_setup_windows(const char *iso, const char *dir, unsigned index, const char *user,
                        const char *drivers, int virtualbox, int screen, char *why, size_t cap)
 {
 	/* --screen: a window on the install and on the machine, hull-gui's. */
 	const char *shown = screen ? "  (display local)\n" : "";
-	/* Named for its directory, as hull-gui's New names a machine by its
-	 * folder, so two installs are two machines; "windows" where the name
-	 * is no hostname. */
-	char        host[64] = "windows";
-	{
-		const char *leaf = strrchr(dir, '/');
-		size_t      n;
-		int         fits = 1;
+	char        host[64];
 
-		leaf = leaf != NULL && leaf[1] != '\0' ? leaf + 1 : dir;
-		n = strlen(leaf);
-		for (size_t k = 0u; k < n; k++)
-			fits = fits && (isalnum((unsigned char)leaf[k]) || (leaf[k] == '-' && k > 0u));
-		if (fits && n > 0u && n < sizeof host)
-			snprintf(host, sizeof host, "%s", leaf);
-	}
+	host_of(dir, "windows", host, sizeof host);
 
 	char        disc[PATH_MAX];
 	char        additions[PATH_MAX] = "";
@@ -1466,8 +1469,14 @@ static char *reactos_menu(const char *ini)
 	return menu;
 }
 
-int hull_setup_reactos(const char *iso, const char *dir, unsigned megabytes, char *why, size_t cap)
+int hull_setup_reactos(const char *iso, const char *dir, unsigned megabytes, int screen, char *why,
+                       size_t cap)
 {
+	/* --screen: a window on the install and on the machine, hull-gui's. */
+	const char *shown = screen ? "  (display local)\n" : "";
+	char        host[64];
+	char       *install = NULL;
+	char       *machine = NULL;
 	char        disc[PATH_MAX];
 	char        disk[PATH_MAX];
 	char       *ini = NULL;
@@ -1525,7 +1534,8 @@ int hull_setup_reactos(const char *iso, const char *dir, unsigned megabytes, cha
 	}
 	close(fd);
 	fd = -1;
-	if (put(dir, "install.conf",
+	host_of(dir, "reactos", host, sizeof host);
+	if (asprintf(&install,
 	    "; Installs ReactOS onto disk.img from setup.iso, unattended (hull\n"
 	    "; setup reactos): its text-mode setup, a restart, its graphical\n"
 	    "; setup, a restart, and a power-off at the first logon. Its log is\n"
@@ -1533,25 +1543,37 @@ int hull_setup_reactos(const char *iso, const char *dir, unsigned megabytes, cha
 	    "; machine.conf boots the disk.\n"
 	    "(machine\n"
 	    "  (backend pc)\n"
-	    "  (hostname \"reactos\")\n"
+	    "  (hostname \"%s\")\n"
 	    "  (source \"media:cdrom\")\n"
 	    "  (mutable direct)\n"
 	    "  (memory \"1G\")\n"
 	    "  (network nat)\n"
+	    "%s"
 	    "  (media\n"
 	    "    (medium (type cdrom) (source \"image:./setup.iso\"))\n"
-	    "    (medium (type disk) (source \"image:./disk.img\"))))\n", 0644, why, cap) != 0 ||
-	    put(dir, "machine.conf",
+	    "    (medium (type disk) (source \"image:./disk.img\"))))\n", host, shown) < 0) {
+		install = NULL;
+		snprintf(why, cap, "out of memory");
+		goto done;
+	}
+	if (asprintf(&machine,
 	    "; ReactOS as hull setup reactos installed it.\n"
 	    "(machine\n"
 	    "  (backend pc)\n"
-	    "  (hostname \"reactos\")\n"
+	    "  (hostname \"%s\")\n"
 	    "  (source \"media:disk\")\n"
 	    "  (mutable direct)\n"
 	    "  (memory \"1G\")\n"
 	    "  (network nat)\n"
+	    "%s"
 	    "  (media\n"
-	    "    (medium (type disk) (source \"image:./disk.img\"))))\n", 0644, why, cap) != 0)
+	    "    (medium (type disk) (source \"image:./disk.img\"))))\n", host, shown) < 0) {
+		machine = NULL;
+		snprintf(why, cap, "out of memory");
+		goto done;
+	}
+	if (put(dir, "install.conf", install, 0644, why, cap) != 0 ||
+	    put(dir, "machine.conf", machine, 0644, why, cap) != 0)
 		goto done;
 	result = 0;
 done:
@@ -1559,6 +1581,8 @@ done:
 		close(fd);
 	free(ini);
 	free(menu);
+	free(install);
+	free(machine);
 	/* Refused, nothing of it left: what it made, by name, and DIR. */
 	if (result != 0) {
 		char path[PATH_MAX + 32];

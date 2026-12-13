@@ -26,13 +26,14 @@ public:
 	new_machine_dialog(const QString &hull, const QStringList &images,
 	                   const QString &source = QString(), QWidget *parent = nullptr);
 
-	/* The hull.conf written, once accepted; or, for an unattended Windows
-	 * install, the install.conf `hull setup windows` wrote beside its
-	 * machine.conf, the window's to start. */
+	/* The hull.conf written, once accepted; or, for an unattended
+	 * install, the install.conf `hull setup windows` or `hull setup
+	 * reactos` wrote beside its machine.conf, the window's to start. */
 	QString written() const { return file; }
 
-	/* Whether written() is an unattended install, to start at once. */
-	bool installs() const { return unattended_install; }
+	/* The system written() installs unattended, to start at once --
+	 * "Windows" or "ReactOS" -- or empty for a plain hull.conf. */
+	QString installs() const { return installed_system; }
 
 	void accept() override;
 
@@ -40,6 +41,10 @@ private:
 	/* `image` fetched into the store, once the user agrees, its progress
 	 * shown; whether the store has it now. */
 	bool pull(const QString &image);
+
+	/* What `hull setup` installs from the rows as they stand: "windows"
+	 * or "reactos", or empty where it offers nothing. */
+	QString unattended_kind() const;
 
 	QString    hull;
 	QLineEdit *name;
@@ -62,7 +67,7 @@ private:
 	QCheckBox *unattended;
 	QLineEdit *account;
 	QLineEdit *drivers;
-	bool       unattended_install = false;
+	QString    installed_system;
 	QLabel    *problem;
 	QString    file;
 };
