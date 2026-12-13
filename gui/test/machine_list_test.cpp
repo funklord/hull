@@ -92,6 +92,7 @@ int main(int argc, char **argv)
 	QDir().mkpath(scratch + QStringLiteral("/vm/rootfs"));
 	QDir().mkpath(scratch + QStringLiteral("/screen/rootfs"));
 	QDir().mkpath(scratch + QStringLiteral("/phone"));
+	QDir().mkpath(scratch + QStringLiteral("/nes/game"));
 	{
 		new_machine m;
 		int         code = 0;
@@ -107,6 +108,22 @@ int main(int argc, char **argv)
 		          "(command \"/probe\" \"say\" \"a \\\"quoted\\\" \\\\ word\\tand\\nlines\")")),
 		      "its command read back as given", said);
 		check(said.contains(QStringLiteral("(hostname \"gui-new\")")), "its hostname read back");
+	}
+	/* A NES game, as New writes one: its folder the source, the ROM's
+	 * file name the command, planned on the console class. */
+	{
+		new_machine m;
+		int         code = 0;
+
+		m.backend = QStringLiteral("nes");
+		m.source = QStringLiteral("dir:./game");
+		m.command = { QStringLiteral("smb.nes") };
+		const QString said = written(scratch + QStringLiteral("/nes"), m, &code, hull);
+
+		check(code == 0, "a written nes machine plans", said);
+		check(said.contains(QStringLiteral("(backend nes)")) &&
+		          said.contains(QStringLiteral("(command \"smb.nes\")")),
+		      "its backend and ROM read back", said);
 	}
 	/* The planner's refusals, which New and Settings ask before writing:
 	 * a screen a container cannot show named by its field, a plain one

@@ -151,6 +151,7 @@ new_machine_dialog::new_machine_dialog(const QString &hull_path, const QStringLi
 		{ "qemu", "vm or emu, by qemu" },
 		{ "virtualbox", "a whole PC, in VirtualBox" },
 		{ "mobile", "an Android phone" },
+		{ "nes", "a NES game: its ROM in the source folder, its file name the command" },
 	};
 	for (const auto &pair : backends)
 		backend->addItem(QStringLiteral("%1: %2").arg(QString::fromLatin1(pair[0]), QString::fromLatin1(pair[1])),
@@ -170,7 +171,8 @@ new_machine_dialog::new_machine_dialog(const QString &hull_path, const QStringLi
 	screen->addItem(QStringLiteral("none"), QString());
 	screen->addItem(QStringLiteral("in hull-gui (local)"), QStringLiteral("local"));
 	screen->addItem(QStringLiteral("by VNC, at its address"), QStringLiteral("vnc"));
-	screen->addItem(QStringLiteral("qemu's own window"), QStringLiteral("window"));
+	screen->addItem(QStringLiteral("its emulator's own window (qemu's, DOSBox's, hull-nes's)"),
+	                QStringLiteral("window"));
 	gpu = new QComboBox;
 	gpu->addItem(QStringLiteral("none"), QString());
 	gpu->addItem(QStringLiteral("OpenGL on this host's GPU (virgl)"), QStringLiteral("virgl"));
@@ -293,8 +295,14 @@ new_machine_dialog::new_machine_dialog(const QString &hull_path, const QStringLi
 		 * or agent for SSH. Its source only where it has no media. */
 		form->setRowVisible(source, !pc || (disk->value() == 0 && installer->text().isEmpty()));
 		form->setRowVisible(command, !pc);
-		form->setRowVisible(overlay, !pc && backend->currentData().toString() != QStringLiteral("mobile"));
-		form->setRowVisible(ssh, !pc && backend->currentData().toString() != QStringLiteral("mobile"));
+		/* A NES game has no overlay, agent, memory or processors to
+		 * choose, and is shown on hull-nes's own window. */
+		const bool nes = backend->currentData().toString() == QStringLiteral("nes");
+
+		form->setRowVisible(overlay, !pc && !nes && backend->currentData().toString() != QStringLiteral("mobile"));
+		form->setRowVisible(ssh, !pc && !nes && backend->currentData().toString() != QStringLiteral("mobile"));
+		if (nes && screen->currentData().toString().isEmpty())
+			screen->setCurrentIndex(screen->findData(QStringLiteral("window")));
 		if (pc && disk->value() == 0 && installer->text().isEmpty())
 			disk->setValue(32);
 		/* An unattended install: on qemu's PC, from a disc, Guest
@@ -313,8 +321,8 @@ new_machine_dialog::new_machine_dialog(const QString &hull_path, const QStringLi
 		form->setRowVisible(account, taken && windows);
 		form->setRowVisible(drivers, taken && windows);
 		form->setRowVisible(disk, pc && !taken);
-		form->setRowVisible(memory, !taken);
-		form->setRowVisible(cpus, !taken);
+		form->setRowVisible(memory, !taken && !nes);
+		form->setRowVisible(cpus, !taken && !nes);
 		/* An installer is watched: a PC is shown, here, unless told. */
 		if (pc && screen->currentData().toString().isEmpty())
 			screen->setCurrentIndex(screen->findData(QStringLiteral("local")));
