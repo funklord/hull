@@ -25,6 +25,10 @@
 #include "NES/NesCpu.h"
 #include "NES/BaseNesPpu.h"
 #include "NES/NesTypes.h"
+#include "NES/BaseMapper.h"
+#include "NES/Input/NesController.h"
+#include "Shared/Interfaces/IInputProvider.h"
+#include "Shared/MemoryOperationType.h"
 #include "Utilities/VirtualFile.h"
 #include "Utilities/FolderUtilities.h"
 
@@ -32,6 +36,8 @@
 #include <cstring>
 #include <cstdlib>
 #include <sstream>
+#include <vector>
+#include <algorithm>
 #include <ftw.h>
 #include <unistd.h>
 
@@ -40,13 +46,95 @@ extern "C" {
 #include "ines.h"
 }
 
+/* The hooks hull's patch puts into NesCpu.cpp (nes/mesen2/0002). */
+extern void (*HullNesAccess)(NesCpu *cpu, uint16_t addr, uint8_t value, MemoryOperationType type);
+extern void (*HullNesInterrupt)(NesCpu *cpu, bool nmi);
+
+/* The controllers, as Mesen polls them (line 241, NesConfig.InputScanline):
+ * the buttons nes_input last set, per port. */
+struct pads : IInputProvider {
+	uint8_t buttons[2] = {0, 0};
+
+	bool SetInput(BaseControlDevice *device) override
+	{
+		NesController *pad = dynamic_cast<NesController *>(device);
+		uint8_t port = device->GetPort();
+		if (!pad || port > 1)
+			return false;
+		uint8_t held = buttons[port];
+		device->SetBitValue(NesController::Buttons::A, held & NES_A);
+		device->SetBitValue(NesController::Buttons::B, held & NES_B);
+		device->SetBitValue(NesController::Buttons::Select, held & NES_SELECT);
+		device->SetBitValue(NesController::Buttons::Start, held & NES_START);
+		device->SetBitValue(NesController::Buttons::Up, held & NES_UP);
+		device->SetBitValue(NesController::Buttons::Down, held & NES_DOWN);
+		device->SetBitValue(NesController::Buttons::Left, held & NES_LEFT);
+		device->SetBitValue(NesController::Buttons::Right, held & NES_RIGHT);
+		return true;
+	}
+};
+
+/* The logs are bounded: a log left on and never drained stops growing at
+ * this many entries rather than taking the machine's memory. */
+enum { LOG_CAP = 1 << 22, APU_CAP = 1 << 20 };
+
 struct nes {
 	Emulator   *emu;
 	NesConsole *console;
 	NesCpu     *cpu;
 	BaseNesPpu *ppu;
 	nes_header  header;
+	pads        input;
+	bool        logging = false;
+	uint16_t    instruction_pc = 0;
+	std::vector<nes_access> log;
+	std::vector<nes_apu_write> apu;
+	uint64_t    nmi_total = 0;     /* NMIs taken since power-on */
+	uint64_t    nmi_credited = 0;  /* of those (and one pending), given to frames */
+	unsigned    nmi_last = 0;      /* given to the last nes_frame */
 };
+
+/* The machines alive, for the hooks to find theirs by CPU. */
+static std::vector<nes *> live;
+
+static nes *machine_of(NesCpu *cpu)
+{
+	for (nes *machine : live)
+		if (machine->cpu == cpu)
+			return machine;
+	return nullptr;
+}
+
+static void on_access(NesCpu *cpu, uint16_t address, uint8_t value, MemoryOperationType type)
+{
+	nes *machine = machine_of(cpu);
+	if (!machine)
+		return;
+	/* An opcode fetch starts an instruction: the accesses after it are
+	 * that instruction's, the interrupt sequence it may end in included. */
+	if (type == MemoryOperationType::ExecOpCode)
+		machine->instruction_pc = address;
+	if (type == MemoryOperationType::Write && address >= 0x4000 && address <= 0x4017
+	    && address != 0x4014 && address != 0x4016 && machine->apu.size() < APU_CAP)
+		machine->apu.push_back({(uint8_t)address, value});
+	if (!machine->logging || machine->log.size() >= LOG_CAP)
+		return;
+	uint8_t kind;
+	switch (type) {
+	case MemoryOperationType::Write:      kind = NES_WRITE; break;
+	case MemoryOperationType::DummyWrite: kind = NES_WRITE_DUMMY; break;
+	case MemoryOperationType::DummyRead:  kind = NES_READ_DUMMY; break;
+	default:                              kind = NES_READ; break;
+	}
+	machine->log.push_back({machine->instruction_pc, address, value, kind});
+}
+
+static void on_interrupt(NesCpu *cpu, bool nmi)
+{
+	nes *machine = machine_of(cpu);
+	if (machine && nmi)
+		machine->nmi_total++;
+}
 
 static void say(char *why, size_t cap, const char *text)
 {
@@ -111,6 +199,8 @@ extern "C" nes *nes_new(const uint8_t *rom, size_t length, nes_pins *pins,
 	config.RamPowerOnState = RamState::AllZeros;
 	config.RandomizeMapperPowerOnState = false;
 	config.RandomizeCpuPpuAlignment = false;
+	config.Port1.Type = ControllerType::NesController;
+	config.Port2.Type = ControllerType::NesController;
 
 	if (!machine->emu->LoadRom(VirtualFile(rom, length, "rom.nes"), VirtualFile(), false)) {
 		say(why, cap, "the core refused the image (mapper not carried?)");
@@ -128,6 +218,10 @@ extern "C" nes *nes_new(const uint8_t *rom, size_t length, nes_pins *pins,
 	machine->cpu = machine->console->GetCpu();
 	machine->ppu = machine->console->GetPpu();
 	machine->emu->RunOnCallerThread();
+	machine->emu->RegisterInputProvider(&machine->input);
+	live.push_back(machine);
+	HullNesAccess = on_access;
+	HullNesInterrupt = on_interrupt;
 
 	if (pins) {
 		memset(pins, 0, sizeof *pins);
@@ -148,6 +242,13 @@ extern "C" void nes_free(nes *machine)
 {
 	if (!machine)
 		return;
+	live.erase(std::remove(live.begin(), live.end(), machine), live.end());
+	if (live.empty()) {
+		HullNesAccess = nullptr;
+		HullNesInterrupt = nullptr;
+	}
+	if (machine->cpu)
+		machine->emu->UnregisterInputProvider(&machine->input);
 	machine->emu->Release();
 	delete machine->emu;
 	delete machine;
@@ -190,14 +291,29 @@ static int in_vblank(nes *machine)
 extern "C" int nes_frame(nes *machine, char *, size_t)
 {
 	uint64_t before = nes_cycles(machine);
+	uint64_t taken = machine->nmi_total;
 	int was = in_vblank(machine);
 	for (;;) {
+		taken = machine->nmi_total;
 		machine->cpu->Exec();
 		int now = in_vblank(machine);
 		if (now && !was)
 			break;
 		was = now;
 	}
+	/* vblank began in that last instruction. Its NMI was taken in it, or
+	 * -- vblank having begun in the instruction's last cycle -- is latched
+	 * and will be taken after the next one: credit it to this frame now,
+	 * and not again when it is taken. */
+	NesPpuState state;
+	machine->ppu->GetState(state);
+	uint64_t owed = machine->nmi_total;
+	if (machine->nmi_total == taken && state.StatusFlags.VerticalBlank
+	    && state.Control.NmiOnVerticalBlank)
+		owed++;
+	machine->nmi_last = (unsigned)(owed > machine->nmi_credited ? owed - machine->nmi_credited : 0);
+	if (owed > machine->nmi_credited)
+		machine->nmi_credited = owed;
 	return (int)(nes_cycles(machine) - before);
 }
 
@@ -211,11 +327,15 @@ extern "C" int nes_run_to(nes *machine, uint64_t target, char *, size_t)
 
 /* --- rewind ------------------------------------------------------------- */
 
-/* Uncompressed, so a blob of a given machine is the same size each time. */
+/* Uncompressed, so a blob of a given machine is the same size each time.
+ * The core's state, then one byte of the shim's own: whether an NMI was
+ * credited to the last frame but not yet taken, so a restored machine
+ * does not count it again when it is. */
 static std::string serialize(const nes *machine)
 {
 	std::ostringstream out;
 	machine->emu->Serialize(out, false, 0);
+	out.put(machine->nmi_credited > machine->nmi_total ? 1 : 0);
 	return out.str();
 }
 
@@ -233,7 +353,12 @@ extern "C" void nes_save(const nes *machine, void *buf)
 extern "C" int nes_load(nes *machine, const void *blob, size_t length,
                         char *why, size_t cap)
 {
-	std::istringstream in(std::string((const char *)blob, length));
+	if (length < 2) {
+		say(why, cap, "not a state blob of this core");
+		return -1;
+	}
+	const char *bytes = (const char *)blob;
+	std::istringstream in(std::string(bytes, length - 1));
 	uint32_t format = SaveStateManager::FileFormatVersion;
 	DeserializeResult result = machine->emu->Deserialize(in, format, false,
 	                                                     std::nullopt, false);
@@ -241,6 +366,8 @@ extern "C" int nes_load(nes *machine, const void *blob, size_t length,
 		say(why, cap, "not a state blob of this core");
 		return -1;
 	}
+	machine->nmi_total = 0;
+	machine->nmi_credited = bytes[length - 1] ? 1 : 0;
 	return 0;
 }
 
@@ -348,4 +475,98 @@ extern "C" void nes_framebuffer(const nes *machine, uint8_t out[256 * 240])
 	uint16_t *buffer = machine->ppu->GetScreenBuffer(true);
 	for (size_t i = 0; i < 256 * 240; i++)
 		out[i] = (uint8_t)(buffer[i] & 0x3f);
+}
+
+/* --- input, the logs, the mapper ---------------------------------------- */
+
+extern "C" void nes_input(nes *machine, unsigned port, uint8_t buttons)
+{
+	if (port < 2)
+		machine->input.buttons[port] = buttons;
+}
+
+extern "C" int nes_nmi_delivered(const nes *machine)
+{
+	return machine->nmi_last != 0;
+}
+
+extern "C" void nes_log_accesses(nes *machine, int on)
+{
+	machine->logging = on != 0;
+}
+
+extern "C" size_t nes_log_drain(nes *machine, nes_access *out, size_t cap)
+{
+	size_t n = std::min(cap, machine->log.size());
+	std::copy(machine->log.begin(), machine->log.begin() + (long)n, out);
+	machine->log.erase(machine->log.begin(), machine->log.begin() + (long)n);
+	return n;
+}
+
+extern "C" size_t nes_apu_log(nes *machine, nes_apu_write *out, size_t cap)
+{
+	size_t n = std::min(cap, machine->apu.size());
+	std::copy(machine->apu.begin(), machine->apu.begin() + (long)n, out);
+	machine->apu.erase(machine->apu.begin(), machine->apu.begin() + (long)n);
+	return n;
+}
+
+/* A register of the mapper's, by the name Mesen's debugger shows it under:
+ * its byte value, or -1 where the mapper has none of that name. */
+static int mapper_entry(const CartridgeState &state, const char *name)
+{
+	for (uint32_t i = 0; i < state.CustomEntryCount && i < 200; i++) {
+		const MapperStateEntry &entry = state.CustomEntries[i];
+		if (strcmp((const char *)entry.Name, name) != 0)
+			continue;
+		if (entry.Type == MapperStateValueType::String)
+			return (int)(entry.RawValue & 0xff);
+		return entry.Value[0];
+	}
+	return -1;
+}
+
+extern "C" size_t nes_mapper_regs(const nes *machine, uint8_t *out, size_t cap)
+{
+	if (machine->header.mapper != 1)
+		return 0;
+	CartridgeState *state = new CartridgeState(machine->console->GetMapper()->GetState());
+	int field[6] = {
+		mapper_entry(*state, "Write Count"),
+		mapper_entry(*state, "Shift Register"),
+		/* control: mirroring 0-1, PRG mode 2-3, CHR mode 4 */
+		mapper_entry(*state, "Mirroring") | mapper_entry(*state, "PRG Mode") << 2
+		                                  | mapper_entry(*state, "CHR Mode") << 4,
+		mapper_entry(*state, "CHR Bank ($0000)"),
+		mapper_entry(*state, "CHR Bank ($1000)"),
+		/* prg: the bank 0-3, WRAM disabled 4 */
+		mapper_entry(*state, "PRG Bank") | mapper_entry(*state, "WRAM Disabled") << 4,
+	};
+	delete state;
+	size_t n = std::min(cap, (size_t)6);
+	for (size_t i = 0; i < n; i++)
+		out[i] = (uint8_t)field[i];
+	return n;
+}
+
+/* The 16 KiB PRG ROM bank (the unit of nes_header.prg_banks) mapped at
+ * `pc`, or NES_NO_BANK where `pc` is not in PRG ROM. */
+extern "C" unsigned nes_prg_bank(const nes *machine, uint16_t pc)
+{
+	CartridgeState *state = new CartridgeState(machine->console->GetMapper()->GetState());
+	unsigned page = pc >> 8;
+	unsigned bank = NES_NO_BANK;
+	if (state->PrgType[page] == PrgMemoryType::PrgRom && state->PrgMemoryOffset[page] >= 0)
+		bank = (unsigned)state->PrgMemoryOffset[page] / 16384u;
+	delete state;
+	return bank;
+}
+
+/* The four logical nametables, $2000-$2FFF as the PPU addresses them
+ * through the board's mirroring, read without side effects. */
+extern "C" void nes_nametables_logical(const nes *machine, uint8_t out[4096])
+{
+	BaseMapper *mapper = machine->console->GetMapper();
+	for (uint16_t i = 0; i < 4096; i++)
+		out[i] = mapper->DebugReadVram((uint16_t)(0x2000 + i));
 }

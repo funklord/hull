@@ -123,7 +123,13 @@ void nes_input(nes *machine, unsigned port, uint8_t buttons);
  *                 respec counts a frame only when an NMI is DELIVERED (the
  *                 first instruction boundary after vblank with $2000 bit 7
  *                 set); nes_nmi_delivered says whether one was, so respec
- *                 can line its frames up with hull's.
+ *                 can line its frames up with hull's. An NMI is taken at
+ *                 the end of the instruction during which vblank began,
+ *                 or of the next one when it began in that instruction's
+ *                 last cycle (the 6502 polls a cycle early); nes_frame
+ *                 counts that one as this frame's too, latched but not yet
+ *                 taken, so each vblank's NMI is counted once, by its own
+ *                 frame.
  * nes_run_to      to cycle `target` (absolute, since power-on): it stops
  *                 at the first instruction boundary at or past `target`,
  *                 and nes_cycles then says where it landed (an instruction
@@ -136,7 +142,7 @@ int      nes_frame(nes *machine, char *why, size_t cap);
 int      nes_run_to(nes *machine, uint64_t target, char *why, size_t cap);
 
 uint64_t nes_cycles(const nes *machine);        /* CPU cycles since power-on */
-int      nes_nmi_delivered(const nes *machine); /* was an NMI taken in the last frame */
+int      nes_nmi_delivered(const nes *machine); /* was an NMI taken in the last nes_frame */
 
 /* --- short rewind: a snapshot and its restore ---------------------------- */
 
@@ -166,6 +172,12 @@ int    nes_load(nes *machine, const void *blob, size_t length,
  * 6502 makes (an abs,X page-cross re-read, STA abs,X's read, a $2007 read's
  * buffer) are marked rather than dropped, so respec can filter the ones it
  * does not model and learn which ones matter.
+ *
+ * Each access carries the PC of the opcode fetch that began its
+ * instruction; an interrupt sequence's accesses carry that of the
+ * instruction it followed. A log left on and never drained stops growing
+ * at about four million entries (the APU log at a million) rather than
+ * taking the machine's memory.
  */
 enum {
 	NES_READ,
@@ -204,7 +216,10 @@ void   nes_prg_ram(const nes *machine, uint8_t out[8192]);
  *             invisible. NROM (0): none.
  */
 size_t nes_mapper_regs(const nes *machine, uint8_t *out, size_t cap);
-unsigned nes_prg_bank(const nes *machine, uint16_t pc);  /* the bank mapped at pc */
+/* The 16 KiB PRG ROM bank (nes_header's unit) mapped at `pc`, or
+ * NES_NO_BANK where `pc` is not in PRG ROM (RAM, PRG RAM, registers). */
+#define NES_NO_BANK 0xffffffffu
+unsigned nes_prg_bank(const nes *machine, uint16_t pc);
 
 typedef struct nes_ppu_state {
 	uint8_t  ctrl, mask, status, oam_addr;

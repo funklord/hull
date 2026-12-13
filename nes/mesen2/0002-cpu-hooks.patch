@@ -1,0 +1,77 @@
+diff --git a/Core/NES/NesCpu.cpp b/Core/NES/NesCpu.cpp
+index 9b473d86..fa67292c 100644
+--- a/Core/NES/NesCpu.cpp
++++ b/Core/NES/NesCpu.cpp
+@@ -14,6 +14,16 @@
+ #include "Shared/Emulator.h"
+ #include "Shared/MemoryOperationType.h"
+ 
++#ifndef DUMMYCPU
++//hull: when set, called with every bus access the CPU makes, after it --
++//dummy reads and a read-modify-write's dummy write keep their own type.
++//A global rather than a member, so no header and no layout change.
++void (*HullNesAccess)(NesCpu* cpu, uint16_t addr, uint8_t value, MemoryOperationType type) = nullptr;
++//hull: when set, called as an NMI (nmi true) or IRQ is taken, BRK's
++//hijacked NMI included, once the vector is loaded.
++void (*HullNesInterrupt)(NesCpu* cpu, bool nmi) = nullptr;
++#endif
++
+ NesCpu::NesCpu(NesConsole* console)
+ {
+ 	_emu = console->GetEmulator();
+@@ -205,6 +215,11 @@ void NesCpu::IRQ()
+ 		#ifndef DUMMYCPU
+ 		_emu->ProcessInterrupt<CpuType::Nes>(originalPc, _state.PC, true);
+ 		#endif
++		#ifndef DUMMYCPU
++		if(HullNesInterrupt) {
++			HullNesInterrupt(this, true);
++		}
++		#endif
+ 	} else {
+ 		Push((uint8_t)(PS() | PSFlags::Reserved));
+ 		SetFlags(PSFlags::Interrupt);
+@@ -214,6 +229,11 @@ void NesCpu::IRQ()
+ 		#ifndef DUMMYCPU
+ 		_emu->ProcessInterrupt<CpuType::Nes>(originalPc, _state.PC, false);
+ 		#endif
++		#ifndef DUMMYCPU
++		if(HullNesInterrupt) {
++			HullNesInterrupt(this, false);
++		}
++		#endif
+ 	}
+ }
+ 
+@@ -227,6 +247,11 @@ void NesCpu::BRK() {
+ 		SetFlags(PSFlags::Interrupt);
+ 
+ 		SetPC(MemoryReadWord(NesCpu::NMIVector));
++		#ifndef DUMMYCPU
++		if(HullNesInterrupt) {
++			HullNesInterrupt(this, true);
++		}
++		#endif
+ 	} else {
+ 		Push((uint8_t)flags);
+ 		SetFlags(PSFlags::Interrupt);
+@@ -248,6 +273,9 @@ void NesCpu::MemoryWrite(uint16_t addr, uint8_t value, MemoryOperationType opera
+ 	_memoryManager->Write(addr, value, operationType);
+ 	EndCpuCycle(false);
+ 	_cpuWrite = false;
++	if(HullNesAccess) {
++		HullNesAccess(this, addr, value, operationType);
++	}
+ #endif
+ }
+ 
+@@ -263,6 +291,9 @@ uint8_t NesCpu::MemoryRead(uint16_t addr, MemoryOperationType operationType)
+ 	StartCpuCycle(true);
+ 	uint8_t value = _memoryManager->Read(addr, operationType);
+ 	EndCpuCycle(true);
++	if(HullNesAccess) {
++		HullNesAccess(this, addr, value, operationType);
++	}
+ 	return value;
+ #endif
+ }

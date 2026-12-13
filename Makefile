@@ -842,16 +842,24 @@ $(QEMU_EMMC_BIN): $(QEMU_EMMC_TAR)
 # target builds exactly InteropDLL/obj.PLATFORM/MesenCore.so, the UI
 # (which needs dotnet) left out. Not in the default build: the
 # wrapper over nes.h (nes/nes.cpp) is built only by check-nes, so this
-# is opt-in. nes/mesen2.patch is applied first, once: hull's one change
-# to the core, a way to run it on the caller's thread. GPL-3 (the
-# holder's choice); it stays out of process from respec.
+# is opt-in. hull's changes to the core, nes/mesen2/NNNN-*.patch, are
+# applied first, in order, each once: running on the caller's thread,
+# and the CPU's bus and interrupt hooks. Mesen's makefile tracks no
+# header dependencies, so a patch that changes a class's layout in a
+# header needs `make -C mesen2 clean` before the build; the present ones
+# do not (0001 declares a method, 0002 adds globals to NesCpu.cpp). A
+# patch is changed by reverting it in mesen2 (git -C mesen2 apply -R)
+# before editing, never in place.
+# GPL-3 (the holder's choice); it stays out of process from respec.
 MESEN_PLATFORM ?= linux-x64
 MESEN_CORE      = mesen2/InteropDLL/obj.$(MESEN_PLATFORM)/MesenCore.so
-MESEN_PATCH     = nes/mesen2.patch
+MESEN_PATCHES   = $(sort $(wildcard nes/mesen2/*.patch))
 mesen-core:
 	@test -f mesen2/makefile || { echo 'mesen2 is not checked out: git submodule update --init mesen2' >&2; exit 1; }
-	@if git -C mesen2 apply --reverse --check '../$(MESEN_PATCH)' 2>/dev/null; then :; \
-	else git -C mesen2 apply '../$(MESEN_PATCH)' && echo 'applied $(MESEN_PATCH)'; fi
+	@for p in $(MESEN_PATCHES); do \
+		if git -C mesen2 apply --reverse --check "../$$p" 2>/dev/null; then :; \
+		else git -C mesen2 apply "../$$p" && echo "applied $$p" || exit 1; fi; \
+	done
 	$(MAKE) -C mesen2 core
 	@echo "built $(MESEN_CORE)"
 
