@@ -701,6 +701,7 @@ typedef struct pax_said {
 	uint8_t           *xattr_value[512];
 	size_t             xattr_length[512];
 	unsigned           xattr_count;
+	int                sparse;      /* GNU.sparse.*: the data is a map, then pieces */
 } pax_said;
 
 static void pax_clear(pax_said *p)
@@ -760,6 +761,8 @@ static int pax_read(const uint8_t *data, size_t n, pax_said *p)
 					p->has_gid = 1;
 					p->gid = number;
 				}
+			} else if (key_length > 11u && memcmp(key, "GNU.sparse.", 11u) == 0) {
+				p->sparse = 1;
 			} else if (key_length > 13u && memcmp(key, "SCHILY.xattr.", 13u) == 0 &&
 			           p->xattr_count < 512u) {
 				unsigned x = p->xattr_count;
@@ -973,6 +976,18 @@ static int read_tar(hull_store *store, walk *w, int fd, const char *const *drop,
 			}
 			continue;
 		}
+		/* pax's global header, `git archive`'s commit id among others:
+		 * defaults for the entries after it, none of which a manifest
+		 * keeps (times, a comment), so read past and not said. */
+		if (type == 'g') {
+			if (skip_bytes(fd, size + (512u - size % 512u) % 512u) != 0)
+				goto cut;
+			continue;
+		}
+		/* A regular file by v7 tar's '\0' and POSIX's contiguous '7',
+		 * which POSIX says to extract as a regular file. */
+		if (type == '\0' || type == '7')
+			type = '0';
 		snprintf(name, sizeof name, "%s", pax.path != NULL ? pax.path : "");
 		/* ustar's name, after its prefix where it has one: a path past
 		 * 100 bytes split at a slash, as POSIX writers split it. Only in
@@ -1004,6 +1019,15 @@ static int read_tar(hull_store *store, walk *w, int fd, const char *const *drop,
 		length = strlen(name);
 		while (length > 0u && name[length - 1u] == '/')
 			name[--length] = '\0';
+		/* A sparse file, GNU's old 'S' or pax's GNU.sparse.*: its data
+		 * is a map and the pieces it places, which read as the file's
+		 * bytes would be another file. Refused rather than left out, a
+		 * system missing a file being a fault found only later. */
+		if ((type == 'S' || (type == '0' && pax.sparse)) && !dropped(name, drop)) {
+			say(w->why, w->why_cap, name,
+			    "a sparse file, which hull does not read: tar the tree without --sparse");
+			goto fail;
+		}
 		if (length == 0u || dropped(name, drop) || !is_utf8(name) ||
 		    !(type == '0' || type == '5' || type == '2' || type == '6' || type == '3' ||
 		      type == '4' || type == '1')) {
@@ -1011,7 +1035,11 @@ static int read_tar(hull_store *store, walk *w, int fd, const char *const *drop,
 				fprintf(stderr, "hull: commit: %s: %s, left out\n", name,
 				        !is_utf8(name) ? "not UTF-8, which a manifest's path must be" :
 				                         "a kind a manifest is not given here");
-			if (type == '0' && skip_bytes(fd, size + (512u - size % 512u) % 512u) != 0)
+			/* Its data read past, whatever its kind: an entry of a
+			 * kind not given here may still carry bytes. Not a link,
+			 * a directory or a device, whose size field is no data. */
+			if (type != '1' && type != '2' && type != '3' && type != '4' && type != '5' &&
+			    type != '6' && skip_bytes(fd, size + (512u - size % 512u) % 512u) != 0)
 				goto cut;
 			pax_clear(&pax);
 			continue;

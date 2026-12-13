@@ -651,6 +651,46 @@ PYEOF4
 expect 1 'commit: bin/bzcat: a hard link to a file the tar does not hold$' \
 	"$hull" commit --tar "$root/dangling.tar" tarnames/dangling
 expect 1 'no such ref' "$hull" manifest show tarnames/dangling
+# pax's global header, as `git archive` writes one first: read past, not
+# taken for an entry -- its data was once read as a header, its comment
+# printed as a path left out -- and the files after it kept. A v7 tar's
+# regular file, type NUL, and POSIX's contiguous file, type 7, are
+# regular files. A sparse file, by GNU's old type S or by pax's
+# GNU.sparse keys, is refused: its data is a map and pieces, which read
+# as its bytes would be another file.
+timeout 30 python3 - "$root" <<'PYEOF5'
+import io, sys, tarfile
+t = tarfile.open(sys.argv[1] + "/global.tar", "w", format=tarfile.PAX_FORMAT,
+                 pax_headers={"comment": "95cbfcef7807243e4e12995736119c353e1136fe" * 20})
+for name, kind in (("v7", b"\0"), ("contiguous", tarfile.CONTTYPE), ("plain", tarfile.REGTYPE)):
+	i = tarfile.TarInfo(name)
+	i.type, i.mode, i.size = kind, 0o644, len(name) + 1
+	t.addfile(i, io.BytesIO(name.encode() + b"\n"))
+t.close()
+PYEOF5
+cases=$((cases + 1))
+said=$(timeout 30 "$hull" commit --tar "$root/global.tar" tarnames/global 2>&1)
+[ $? = 0 ] && ! printf '%s\n' "$said" | grep -q 'left out' ||
+	fail "a tar with a pax global header was not read whole" "$said"
+timeout 30 "$hull" manifest show tarnames/global > "$root/global.view" 2>&1
+for want in '(path "v7") (size 3)' '(path "contiguous") (size 11)' '(path "plain") (size 6)'; do
+	cases=$((cases + 1))
+	grep -qF -- "$want" "$root/global.view" || fail "a regular file of an old type is not kept: $want" \
+		"$(cat "$root/global.view")"
+done
+rm -rf "${root:?}/sparse"
+mkdir -p "$root/sparse"
+printf 'head' > "$root/sparse/holes"
+truncate -s 1M "$root/sparse/holes"
+printf 'tail' >> "$root/sparse/holes"
+tar --sparse --format=gnu -cf "$root/sparse-gnu.tar" -C "$root/sparse" holes
+tar --sparse --format=posix -cf "$root/sparse-pax.tar" -C "$root/sparse" holes
+expect 1 'commit: holes: a sparse file, which hull does not read' \
+	"$hull" commit --tar "$root/sparse-gnu.tar" tarnames/sparse-gnu
+expect 1 'a sparse file, which hull does not read' \
+	"$hull" commit --tar "$root/sparse-pax.tar" tarnames/sparse-pax
+expect 1 'no such ref' "$hull" manifest show tarnames/sparse-pax
+rm -rf "${root:?}/sparse"
 
 # A pack (section 3.13): a stored tree as one file and back -- the same
 # bytes for the same tree, its manifest's hash printed and kept, a tree
