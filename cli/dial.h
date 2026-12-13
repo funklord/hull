@@ -34,6 +34,13 @@ int hull_dial_host_child(const hull_dial_target *remote, pid_t *ssh_child);
  * where ssh cannot be run, with a status. */
 int hull_dial_exec(const hull_dial_target *remote, int argc, char **argv);
 
+/* As hull_dial_exec(), a whole far command line given: for a script. */
+int hull_dial_exec_command(const hull_dial_target *remote, const char *command);
+
+/* `word` single-quoted for a shell into `out` (`cap` bytes, ended): the
+ * length the whole would take, which may be more than `cap`. */
+size_t hull_dial_quote(char *out, size_t cap, const char *word);
+
 /* A broker on another host (section 4.12): `hull broker-dial` there. As
  * hull_dial_host(), but for a script: nothing prompts, and a dead link
  * ends the connection rather than hanging it. */

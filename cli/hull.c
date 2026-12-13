@@ -10767,6 +10767,87 @@ static int remote_sources_here(int argc, char **argv)
 	return 0;
 }
 
+/* `hull -H URL build [-f FILE] [--check] REF`: the build file's directory,
+ * its context, sent to the far host as a tar stream on ssh's stdin, into a
+ * directory made there for it and removed after, and built there into the
+ * far store; the far build's output and status are this one's. */
+static int remote_build(int argc, char **argv)
+{
+	const char *file = "hull.conf";
+	const char *ref = NULL;
+	const char *far = getenv("HULL_REMOTE_HULL");
+	int         check = 0;
+	char        dir[4096];
+	char        base[1024];
+	char        command[8192];
+	size_t      at;
+	int         pipe_fds[2];
+	pid_t       tar;
+
+	for (int i = 2; i < argc; i++) {
+		if (strcmp(argv[i], "-f") == 0 && i + 1 < argc) {
+			file = argv[++i];
+		} else if (strcmp(argv[i], "--check") == 0) {
+			check = 1;
+		} else if (argv[i][0] != '-' && ref == NULL) {
+			ref = argv[i];
+		} else {
+			fprintf(stderr, "hull: -H's build takes [-f FILE] [--check] REF\n");
+			return 2;
+		}
+	}
+	if (ref == NULL) {
+		fprintf(stderr, "hull: build: a REF to build into\n");
+		return 2;
+	}
+	if (access(file, R_OK) != 0) {
+		fprintf(stderr, "hull: build: %s: %s\n", file, strerror(errno));
+		return 2;
+	}
+	{
+		char scratch[4096];
+
+		snprintf(scratch, sizeof scratch, "%s", file);
+		snprintf(base, sizeof base, "%s", basename(scratch));
+		snprintf(scratch, sizeof scratch, "%s", file);
+		snprintf(dir, sizeof dir, "%s", dirname(scratch));
+	}
+	if (far == NULL || far[0] == '\0')
+		far = "hull";
+	at = (size_t)snprintf(command, sizeof command,
+	                      "d=$(mktemp -d) && trap 'rm -rf \"$d\"' EXIT && tar -C \"$d\" -xf - && "
+	                      "cd \"$d\" && %s build -f ", far);
+	at += hull_dial_quote(command + at, sizeof command - at, base);
+	if (check && at < sizeof command)
+		at += (size_t)snprintf(command + at, sizeof command - at, " --check");
+	if (at < sizeof command)
+		command[at++] = ' ';
+	if (at < sizeof command)
+		at += hull_dial_quote(command + at, sizeof command - at, ref);
+	if (at >= sizeof command) {
+		fprintf(stderr, "hull: build: the names are too long\n");
+		return 2;
+	}
+	fprintf(stderr, "hull: build: sending %s to %s\n", dir, remote.destination);
+	if (pipe2(pipe_fds, O_CLOEXEC) != 0)
+		return 125;
+	tar = fork();
+	if (tar == 0) {
+		char *argv_tar[] = { "tar", "-C", dir, "-cf", "-", ".", NULL };
+
+		dup2(pipe_fds[1], 1);
+		execvp("tar", argv_tar);
+		fprintf(stderr, "hull: tar: %s\n", strerror(errno));
+		_exit(127);
+	}
+	if (tar < 0)
+		return 125;
+	dup2(pipe_fds[0], 0);
+	close(pipe_fds[0]);
+	close(pipe_fds[1]);
+	return hull_dial_exec_command(&remote, command);
+}
+
 /* The store's commands whose arguments are refs and images, never files
  * of this side: with -H they run on the far host, against its store. */
 static int store_command(const char *command)
@@ -10867,6 +10948,8 @@ int main(int argc, char **argv)
 			 * store is: on the far host, by ssh. */
 			if (argc >= 2 && store_command(argv[1]))
 				return hull_dial_exec(&remote, argc - 1, argv + 1);
+			if (argc >= 2 && strcmp(argv[1], "build") == 0)
+				return remote_build(argc, argv);
 			if (argc >= 2 && argv[1][0] != '-' && !remote_command(argv[1])) {
 				fprintf(stderr, "hull: %s works on this host, whatever -H says: run it there\n",
 				        argv[1]);

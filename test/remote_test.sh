@@ -60,7 +60,7 @@ expect() {
 
 # The far core keeps host keys in memory only, so its runtime is a tmpfs.
 far=$(mktemp -d /dev/shm/hull-remote.XXXXXX)
-mkdir -p "$root/farhome/.ssh"
+mkdir -p "$root/farhome/.ssh" "$root/fartmp"
 ssh-keygen -q -t ed25519 -N '' -f "$root/farhome/.ssh/id_ed25519"
 port=$((20000 + $$ % 20000))
 ssh-keygen -q -t ed25519 -N '' -f "$root/hostkey"
@@ -74,7 +74,7 @@ AuthorizedKeysFile $root/authorized
 PidFile $root/sshd.pid
 StrictModes no
 UsePAM no
-SetEnv XDG_RUNTIME_DIR=$far HULL_CORE_IDLE=1 HOME=$root/farhome XDG_DATA_HOME=$root/fardata XDG_CACHE_HOME=$root/farcache
+SetEnv XDG_RUNTIME_DIR=$far HULL_CORE_IDLE=1 HOME=$root/farhome XDG_DATA_HOME=$root/fardata XDG_CACHE_HOME=$root/farcache TMPDIR=$root/fartmp
 CONF
 "$sshd" -D -e -f "$root/sshd_config" > "$root/sshd.log" 2>&1 &
 server=$!
@@ -252,7 +252,23 @@ else
 fi
 
 # What works on this host's store does not pretend otherwise.
-expect 2 'on this host' "$hull" -H "$url" build -f "$root/here/hull.conf" some/ref
+# build: the build file's directory sent there, built into the far store,
+# run there; the directory made for it there gone after. Its base and
+# its copied file are on this side alone.
+mkdir -p "$root/here/bctx"
+cp -a "$root/site/tree" "$root/here/bctx/base"
+printf 'built here, run there\n' > "$root/here/bctx/note"
+printf '%s\n' '(build (base "dir:./base") (steps (step (name "copy") (copy (path (from "./note") (to "/note"))))))' \
+	> "$root/here/bctx/hull.conf"
+expect 0 '^far/built sha256:[0-9a-f]{64}$' "$hull" -H "$url" build -f "$root/here/bctx/hull.conf" far/built
+expect 0 '^far/built' "$hull" -H "$url" images
+printf '(machine (source "far/built") (mutable overlay) (command "/probe" "read" "/note"))\n' \
+	> "$root/here/built.conf"
+expect 0 'built here, run there' "$hull" -H "$url" run -f "$root/here/built.conf"
+cases=$((cases + 1))
+[ -z "$(ls -A "$root/fartmp")" ] || fail 'the build context left nothing there' "$(ls -la "$root/fartmp")"
+expect 2 'REF to build into' "$hull" -H "$url" build -f "$root/here/bctx/hull.conf"
+expect 2 'on this host' "$hull" -H "$url" materialize far/built "$root/nowhere"
 # The store's commands that name refs alone run on the far host, against
 # its store (XDG_DATA_HOME=$root/fardata there): a tree committed there
 # listed, tagged and untagged through -H, a word with a quote reaching it
