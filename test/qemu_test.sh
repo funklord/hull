@@ -1512,6 +1512,59 @@ for profile in '' '(tuning (vm (profile full)))'; do
 	timeout 30 "$hull" stop vrtc > /dev/null 2>&1
 	wait "$vrtc"
 done
+# A sleeping machine that wakes by LAN: asleep in S3 with ten minutes on
+# its alarm, woken by a peer's magic packet, as a NIC armed for it wakes
+# a PC; and hibernated, S4, off until a magic packet rather than resumed
+# at once, then resumed, the same probe going on.
+conf vs3wol "(backend vm) (mutable overlay) (projection block) (sleep true) (hostname \"vs3wol\") (segments \"$wakewire\") (wake lan)" \
+	'(command "/probe" "read" "/sys/class/net/eth1/address" "say" "sleeping" "suspend" "mem" "600" "say" "woken")'
+(cd / && exec timeout -k 2 200 "$hull" run -f "$root/vs3wol.conf" > "$root/vs3wol.out" 2>&1) &
+vs3wol=$!
+tries=0
+until grep -q '^sleeping$' "$root/vs3wol.out" 2>/dev/null || [ "$tries" -ge 120 ]; do
+	tries=$((tries + 1))
+	sleep 0.5
+done
+sleep 6
+conf vwolpeer "(backend vm) (mutable overlay) (hostname \"vwolpeer\") (segments \"$wakewire\")" \
+	"(command \"/probe\" \"link\" \"eth1\" \"magic\" \"eth1\" \"$(sed -n 's/^read=//p' "$root/vs3wol.out" | head -1)\")"
+name=vwolpeer
+boot vwolpeer 90
+has 0 '^magic=sent$'
+wait "$vs3wol"
+cases=$((cases + 1))
+grep -q '^asleep=' "$root/vs3wol.out" && grep -q '^woken$' "$root/vs3wol.out" &&
+	grep -q 'asleep woke by a magic packet' "$XDG_RUNTIME_DIR/hull/core.log" ||
+	fail "a magic packet did not wake a guest asleep in S3" "$(cat "$root/vs3wol.out")"
+conf vs4wol "(backend vm) (mutable overlay) (projection block) (sleep true) (memory \"256M\") (hostname \"vs4wol\") (segments \"$wakewire\") (wake lan)" \
+	'(command "/probe" "read" "/sys/class/net/eth1/address" "say" "hibernating" "suspend" "disk" "1" "say" "resumed")'
+(cd / && exec timeout -k 2 300 "$hull" run -f "$root/vs4wol.conf" > "$root/vs4wol.out" 2>&1) &
+vs4wol=$!
+tries=0
+until timeout 10 "$hull" ps 2>/dev/null | grep -q '^vs4wol .* off' || [ "$tries" -ge 240 ]; do
+	tries=$((tries + 1))
+	sleep 0.5
+done
+sleep 4
+cases=$((cases + 1))
+! grep -q '^resumed$' "$root/vs4wol.out" ||
+	fail "a hibernated machine that wakes was resumed before a wake" "$(cat "$root/vs4wol.out")"
+conf vwolpeer "(backend vm) (mutable overlay) (hostname \"vwolpeer\") (segments \"$wakewire\")" \
+	"(command \"/probe\" \"link\" \"eth1\" \"magic\" \"eth1\" \"$(sed -n 's/^read=//p' "$root/vs4wol.out" | head -1)\")"
+name=vwolpeer
+boot vwolpeer 90
+tries=0
+until grep -q '^resumed$' "$root/vs4wol.out" || [ "$tries" -ge 120 ]; do
+	tries=$((tries + 1))
+	sleep 0.5
+done
+cases=$((cases + 1))
+grep -q '^asleep=' "$root/vs4wol.out" && grep -q '^resumed$' "$root/vs4wol.out" &&
+	[ "$(grep -c '^hibernating$' "$root/vs4wol.out")" = 1 ] ||
+	fail "a hibernated machine was not resumed by a magic packet, in the same process" \
+		"$(cat "$root/vs4wol.out")"
+timeout 60 "$hull" stop vs4wol > /dev/null 2>&1
+wait "$vs4wol"
 
 # The network, out, through passt as the user: the machine's own lo, the
 # host's DNS, and the host's address; but not the host's loopback. Two

@@ -436,15 +436,16 @@ static void on_magic(const unsigned char mac[6])
 	enqueue(e);
 }
 
-/* Each machine that is off told of it, its engine judging whether the
- * MAC is its NIC's and whether it wakes by LAN. */
+/* Each machine told of it, its engine judging whether the MAC is its
+ * NIC's and whether it wakes by LAN -- off, or its guest asleep, which
+ * the core does not know of. */
 static void magic_seen(const unsigned char mac[6])
 {
 	for (unsigned i = 0u; i < MAX_MACHINES; i++) {
 		slot                  *s = &machines[i];
 		const hull_engine_ops *ops;
 
-		if (!s->used || s->exited || s->handle == NULL || strcmp(s->state, "off") != 0)
+		if (!s->used || s->exited || s->handle == NULL)
 			continue;
 		ops = s->engine->ops;
 		if (ops->struct_size >= offsetof(hull_engine_ops, magic) + sizeof ops->magic &&

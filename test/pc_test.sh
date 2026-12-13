@@ -1236,6 +1236,128 @@ INIT
 model: $model"
 	done
 
+	# (wake lan rtc) on a PC (section 4.11), for fuzznet's hostup: its
+	# guest's own `poweroff -f` leaves it off, not ended; a magic packet
+	# for its NIC, sent by a peer on its segment, powers it on -- its
+	# firmware and disk again; one for another MAC does not; `hull wake`
+	# does; a stop while off ends it at once; the alarm the guest set on
+	# its clock powers it on; and a guest asleep in S3 is woken by a
+	# magic packet and by `hull wake`, as a NIC armed for it and a key.
+	wtree=$root/wtree
+	mkdir -p "$wtree" "$root/peerfs/proc" "$root/peerfs/sys" "$root/peerfs/dev"
+	cp -a "$tree/." "$wtree/"
+	cp "$probe" "$root/peerfs/probe"
+	cat > "$wtree/init.sh" <<'INIT'
+#!/bin/busybox sh
+/bin/busybox mount -t proc proc /proc
+/bin/busybox mount -t sysfs sys /sys 2>/dev/null
+/bin/busybox --install -s /bin
+insmod /e1000.ko 2>/dev/null
+sleep 1
+echo "mac=$(cat /sys/class/net/eth0/address)"
+echo booted
+if [ -e /alarm ]; then echo 0 > /sys/class/rtc/rtc0/wakealarm; echo +5 > /sys/class/rtc/rtc0/wakealarm && echo alarm-set; fi
+if [ -e /sleep ]; then echo mem > /sys/power/state && echo resumed; fi
+poweroff -f
+INIT
+	chmod +x "$wtree/init.sh"
+	out=$(timeout 120 "$hull" export --bootable "$wtree" "$root/wake.img" --init /init.sh 2>&1)
+	status 'a bootable export for wake' "$?" 0 "$out"
+	wseg="pcwake-$$"
+	# pc_booted NAME N: N boots said, and the machine off (or asleep).
+	pc_booted() {
+		tries=0
+		until [ "$(grep -ac '^booted' "$root/$1.out" 2>/dev/null)" -ge "$2" ] &&
+		      { [ -n "${3:-}" ] || "$hull" ps 2>/dev/null | grep -q "^$1 .* off"; } || [ "$tries" -ge 240 ]; do
+			tries=$((tries + 1))
+			sleep 0.5
+		done
+	}
+	magic_from_peer() { # MAC
+		printf '(machine (source "dir:./peerfs") (backend chroot) (hostname "pcpeer") (network none) (segments "%s") (command "/probe" "link" "eth0" "magic" "eth0" "02:00:00:00:00:01" "sleep" "2" "magic" "eth0" "%s"))\n' \
+			"$wseg" "$1" > "$root/peer.conf"
+		(cd "$root" && timeout 60 "$hull" run -f "$root/peer.conf" > "$root/peer.out" 2>&1)
+	}
+	printf '(machine (backend pc) (hostname "pcwol") (source "image:./wake.img") (memory "512M") (segments "%s") (wake lan) (tuning (pc (nic e1000) (firmware uefi))))\n' \
+		"$wseg" > "$root/pcwol.conf"
+	(cd "$root" && exec timeout -k 2 400 "$hull" run -f "$root/pcwol.conf" > "$root/pcwol.out" 2>&1) &
+	pcwol=$!
+	pc_booted pcwol 1
+	cases=$((cases + 1))
+	"$hull" ps 2>/dev/null | grep -q '^pcwol .* off' ||
+		fail "a PC that wakes by LAN was not off once its guest powered off" "$("$hull" ps 2>&1) $(cat "$root/pcwol.out")"
+	wmac=$(grep -a '^mac=' "$root/pcwol.out" | head -1 | cut -d= -f2 | tr -d '\r')
+	magic_from_peer "$wmac"
+	pc_booted pcwol 2
+	cases=$((cases + 1))
+	[ "$(grep -ac '^booted' "$root/pcwol.out")" = 2 ] && grep -q '^magic=sent$' "$root/peer.out" &&
+		[ "$(grep -c 'woke by a magic packet' "$XDG_RUNTIME_DIR/hull/core.log")" = 1 ] ||
+		fail "a magic packet for its MAC did not power on a PC that was off, or another did" \
+			"$(cat "$root/peer.out") $(grep -a booted "$root/pcwol.out")"
+	"$hull" wake pcwol > /dev/null 2>&1
+	pc_booted pcwol 3
+	cases=$((cases + 1))
+	[ "$(grep -ac '^booted' "$root/pcwol.out")" = 3 ] ||
+		fail "hull wake did not power on a PC that was off" "$(cat "$root/pcwol.out")"
+	timeout 30 "$hull" stop pcwol > /dev/null 2>&1
+	wait "$pcwol"
+	status 'a PC stopped while off ends as powered off' "$?" 0 "$(tail -3 "$root/pcwol.out")"
+	# Its clock: an image whose guest sets an alarm before it powers off,
+	# off then on again by it.
+	touch "$wtree/alarm"
+	out=$(timeout 120 "$hull" export --bootable "$wtree" "$root/alarm.img" --init /init.sh 2>&1)
+	status 'a bootable export that sets an alarm' "$?" 0 "$out"
+	rm -f "$wtree/alarm"
+	printf '(machine (backend pc) (hostname "pcrtc") (source "image:./alarm.img") (memory "512M") (wake rtc) (tuning (pc (firmware uefi))))\n' \
+		> "$root/pcrtc.conf"
+	(cd "$root" && exec timeout -k 2 300 "$hull" run -f "$root/pcrtc.conf" > "$root/pcrtc.out" 2>&1) &
+	pcrtc=$!
+	pc_booted pcrtc 1
+	pc_booted pcrtc 2
+	cases=$((cases + 1))
+	grep -aq '^alarm-set' "$root/pcrtc.out" && [ "$(grep -ac '^booted' "$root/pcrtc.out")" -ge 2 ] &&
+		grep -q 'its clock wakes it in' "$XDG_RUNTIME_DIR/hull/core.log" ||
+		fail "a PC off was not powered on by its clock's alarm" \
+			"$(cat "$root/pcrtc.out") $(grep 'machine is off' "$XDG_RUNTIME_DIR/hull/core.log" | tail -2)"
+	timeout 30 "$hull" stop pcrtc > /dev/null 2>&1
+	wait "$pcrtc"
+	# Asleep in S3: woken by `hull wake`, then, asleep again on its next
+	# boot, by a magic packet -- a wake refused before it is asleep, which
+	# is retried.
+	touch "$wtree/sleep"
+	out=$(timeout 120 "$hull" export --bootable "$wtree" "$root/sleep.img" --init /init.sh 2>&1)
+	status 'a bootable export that suspends' "$?" 0 "$out"
+	printf '(machine (backend pc) (hostname "pcs3") (source "image:./sleep.img") (memory "512M") (segments "%s") (wake lan) (tuning (pc (nic e1000) (firmware uefi))))\n' \
+		"$wseg" > "$root/pcs3.conf"
+	(cd "$root" && exec timeout -k 2 300 "$hull" run -f "$root/pcs3.conf" > "$root/pcs3.out" 2>&1) &
+	pcs3=$!
+	pc_booted pcs3 1 asleep
+	tries=0
+	until "$hull" wake pcs3 > /dev/null 2>&1 || [ "$tries" -ge 60 ]; do
+		tries=$((tries + 1))
+		sleep 0.5
+	done
+	# Woken, resumed and powered off: off, then on by `hull wake`, and
+	# asleep again on that boot for the magic packet.
+	pc_booted pcs3 1
+	"$hull" wake pcs3 > /dev/null 2>&1
+	pc_booted pcs3 2 asleep
+	smac=$(grep -a '^mac=' "$root/pcs3.out" | head -1 | cut -d= -f2 | tr -d '\r')
+	sleep 4
+	magic_from_peer "$smac"
+	tries=0
+	until [ "$(grep -ac '^resumed' "$root/pcs3.out")" -ge 2 ] || [ "$tries" -ge 60 ]; do
+		tries=$((tries + 1))
+		sleep 0.5
+	done
+	cases=$((cases + 1))
+	[ "$(grep -ac '^resumed' "$root/pcs3.out")" -ge 2 ] &&
+		grep -q 'asleep woke by a magic packet' "$XDG_RUNTIME_DIR/hull/core.log" ||
+		fail "a PC asleep was not woken by hull wake and by a magic packet" \
+			"$(cat "$root/pcs3.out") $(grep -i 'woke' "$XDG_RUNTIME_DIR/hull/core.log" | tail -3)"
+	timeout 30 "$hull" stop pcs3 > /dev/null 2>&1
+	wait "$pcs3"
+
 	# What Windows 11 asks of a PC (fmake, 2026-11-12): a TPM 2.0 of
 	# swtpm's, which the guest's own kernel finds, its state kept in
 	# (state DIR) under (mutable direct) as the disk is; a CPU of the

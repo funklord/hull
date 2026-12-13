@@ -88,6 +88,13 @@ int hull_access_root(const hull_sexpr_doc *doc, const char *field, char *hash, s
  * prefix, 52:54:00, then three bytes of FNV-1a over the machine's
  * `address`, the segment and the index, so that two machines, or two NICs
  * of one, do not share one, and a machine keeps its own on every engine. */
+/* (wake rtc): the seconds from now until the alarm a guest set on its
+ * MC146818 clock falls, read by `cmos(context, REG)` (a register's byte,
+ * or -1): register B's AIE says it is set; the alarm's hours, minutes and
+ * seconds -- BCD or binary, 12 or 24 hours, 0xc0 and above "any" -- fall
+ * within a day of the clock's own time, read the same way. 0 for none. */
+long hull_access_rtc_alarm(int (*cmos)(void *context, unsigned reg), void *context);
+
 void hull_access_segment_mac(const char *address, const char *segment, unsigned index,
                              unsigned char mac[6]);
 

@@ -333,6 +333,55 @@ int hull_access_root(const hull_sexpr_doc *doc, const char *field, char *hash, s
 	return 0;
 }
 
+long hull_access_rtc_alarm(int (*cmos)(void *context, unsigned reg), void *context)
+{
+	int b = cmos(context, 0x0bu);
+	int now[3];
+	int at[3];
+
+	if (b < 0 || (b & 0x20) == 0)
+		return 0;
+	for (unsigned k = 0u; k < 3u; k++) {
+		now[k] = cmos(context, 2u * k);       /* seconds, minutes, hours */
+		at[k] = cmos(context, 2u * k + 1u);   /* their alarms */
+		if (now[k] < 0 || at[k] < 0)
+			return 0;
+	}
+	for (unsigned k = 0u; k < 3u; k++) {
+		int twelve = k == 2u && (b & 0x02) == 0;
+		int pm_now = twelve && (now[k] & 0x80) != 0;
+		int pm_at = twelve && at[k] < 0xc0 && (at[k] & 0x80) != 0;
+
+		if (twelve) {
+			now[k] &= 0x7f;
+			if (at[k] < 0xc0)
+				at[k] &= 0x7f;
+		}
+		if ((b & 0x04) == 0) {   /* BCD */
+			now[k] = (now[k] >> 4) * 10 + (now[k] & 0x0f);
+			if (at[k] < 0xc0)
+				at[k] = (at[k] >> 4) * 10 + (at[k] & 0x0f);
+		}
+		if (twelve) {            /* 12 is 0 */
+			now[k] = now[k] % 12 + (pm_now ? 12 : 0);
+			if (at[k] < 0xc0)
+				at[k] = at[k] % 12 + (pm_at ? 12 : 0);
+		}
+	}
+	{
+		int day = now[2] * 3600 + now[1] * 60 + now[0];
+
+		for (int ahead = 1; ahead <= 86400; ahead++) {
+			int t = (day + ahead) % 86400;
+
+			if ((at[2] >= 0xc0 || at[2] == t / 3600) && (at[1] >= 0xc0 || at[1] == t / 60 % 60) &&
+			    (at[0] >= 0xc0 || at[0] == t % 60))
+				return ahead;
+		}
+	}
+	return 0;
+}
+
 void hull_access_segment_mac(const char *address, const char *segment, unsigned index,
                              unsigned char mac[6])
 {
