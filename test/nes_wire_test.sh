@@ -1,0 +1,108 @@
+#!/bin/sh
+# nes_wire_test.sh -- hull-nes's protocol (nes/main.c), as respec drives
+# it: requests on stdin, one s-expression reply per line. Arguments: the
+# hull-nes program and nes_test, which writes the test program's ROM. It
+# writes only under $BUILD_DIR/test/nes-wire, removed at its start and
+# end; every hull-nes run is bounded by timeout and ends at end of input.
+
+set -u
+
+hull_nes=$1
+nes_test=$2
+dir=${BUILD_DIR:?}/test/nes-wire
+case $dir in
+*/test/nes-wire) ;;
+*) echo "nes_wire_test: $dir is not a test/nes-wire directory" >&2; exit 2 ;;
+esac
+cases=0
+failures=0
+
+check() {
+	cases=$((cases + 1))
+	if ! printf '%s\n' "$2" | grep -Eq -- "$3"; then
+		failures=$((failures + 1))
+		printf 'FAIL: %s\n' "$1"
+		printf '%s\n' "$2" | cut -c1-300 | sed 's/^/    /'
+	fi
+}
+
+rm -rf "${dir:?}"
+mkdir -p "$dir"
+rom=$dir/program.nes
+"$nes_test" --write-rom "$rom" || { echo "nes_wire_test: cannot write the ROM" >&2; exit 1; }
+
+# run [FLAG...]: hull-nes on the ROM, requests from stdin, all its output.
+run() {
+	timeout 60 "$hull_nes" "$@" "$rom"
+}
+
+out=$(printf '' | run)
+check "the ready line comes first, unasked" "$out" \
+	'^\(ready \(version "hull-nes [^"]*Mesen2[^"]*"\) \(header \(mapper 0\) \(prg-banks 1\)'
+check "it carries the pins got" "$out" '\(pins \(ram-fill 0\) \(no-open-bus 0\) \(refuse-undocumented 1\)'
+check "end of input ends it, nothing more said" "$(printf '%s\n' "$out" | wc -l)" '^1$'
+
+out=$(printf '(step)\n(cpu)\n(cycles)\n(quit)\n(step)\n' | run)
+check "a step is (ok cycles)" "$out" '^\(ok 2\)$'
+check "cpu is a list of fields" "$out" '^\(cpu \(pc 32770\) \(a 66\) \(x 0\) \(y 0\) \(s 253\) \(p [0-9]+\) \(cycles 9\)\)$'
+check "cycles" "$out" '^\(cycles 9\)$'
+check "(quit) ends it before the next request" "$(printf '%s\n' "$out" | wc -l)" '^4$'
+
+out=$(printf '(frame)\n(frame)\n(frame)\n(frame)\n(frame)\n(frame)\n(nmi)\n(frame-state)\n(palette)\n(nametables logical)\n(prg-bank 32768)\n(prg-bank 768)\n(mapper)\n' | run)
+check "a frame is (ok cycles)" "$out" '^\(ok [0-9]+\)$'
+check "nmi is T once NMIs run" "$out" '^\(nmi T\)$'
+check "frame-state holds what a lockstep compare reads" "$out" \
+	'^\(frame-state \(cycles [0-9]+\) \(nmi T\) \(cpu \(pc [0-9]+\).*\) \(ram "[0-9a-f]{4096}"\) \(prg-ram "[0-9a-f]{16384}"\) \(ppu \(ctrl 128\).*\) \(mapper ""\)\)$'
+check "a block is one hex string" "$out" '^\(palette "21[0-9a-f]{62}"\)$'
+check "logical nametables, 4096 bytes" "$out" '^\(nametables "55[0-9a-f]{8190}"\)$'
+check "prg-bank of ROM" "$out" '^\(prg-bank 0\)$'
+check "prg-bank of RAM is none" "$out" '^\(prg-bank none\)$'
+
+out=$(printf '(frame)\n(frame)\n(frame)\n(frame)\n(log on)\n(frame)\n(log off)\n(drain)\n(drain)\n(apu)\n' | run)
+check "drain opens with its dropped count" "$out" '^\(accesses \(dropped 0\) \([0-9]+ [0-9]+ [0-9]+ (read|write)'
+check "kinds are named" "$out" '\(32832 769 [0-9]+ write-dummy\)'
+check "a second drain is empty" "$out" '^\(accesses \(dropped 0\)\)$'
+check "the APU log has the \$4015 write" "$out" '^\(apu.* \(21 15\)'
+
+out=$(printf '(frame)\n(save)\n' | run)
+state=$(printf '%s\n' "$out" | sed -n 's/^(state "\([0-9a-f]*\)")$/\1/p')
+check "save is one hex blob" "$state" '^[0-9a-f]{200,}$'
+out=$(printf '(load "%s")\n(cycles)\n(load "zz")\n(load "0011")\n' "$state" | run)
+check "a saved state loads" "$out" '^\(ok 0\)$'
+check "and the machine is where it was" "$out" "^\(cycles [0-9]+\)$"
+check "load of not-hex is a request error" "$out" '^\(error "load wants a hex string"\)$'
+check "load of junk is refused as not a blob" "$out" '^\(error "not a state blob'
+
+out=$(printf '(fly)\nnonsense\n(run-to x)\n(input 2 1)\n(nametables both)\n' | run)
+check "an unknown request is an error" "$out" '^\(error "unknown request"\)$'
+check "a line that is no list is an error" "$out" '^\(error "not a request"\)$'
+check "bad arguments are errors" "$out" '^\(error "run-to wants a cycle"\)$'
+check "an out-of-range port is an error" "$out" '^\(error "input wants'
+
+out=$(printf '(pins)\n' | run --ram ff --decimal --undocumented --bus-conflicts off)
+check "flags ask for pins, (pins) reports them" "$out" \
+	'^\(pins \(ram-fill 255\) \(no-open-bus 0\) \(refuse-undocumented 0\) \(refuse-decimal 0\) \(no-frame-irq 0\) \(bus-conflicts 0\)'
+
+out=$(printf '' | run --ram pattern; echo "status $?")
+check "a RAM fill the core has not is refused" "$out" '^\(error "the core holds RAM at 0x00 or 0xff'
+check "and exits non-zero" "$out" '^status 1$'
+
+out=$(printf '' | timeout 60 "$hull_nes" --bogus "$rom" 2>&1; echo "status $?")
+check "an unknown flag is usage" "$out" 'status 2'
+
+head -c 100 /dev/zero > "$dir/bad.nes"
+out=$(printf '' | timeout 60 "$hull_nes" "$dir/bad.nes"; echo "status $?")
+check "a refused image is (error) and status 1" "$out" '^\(error ".*"\)$'
+check "status 1" "$out" '^status 1$'
+
+# A refusal: a program that jams at once, its state still readable.
+printf 'NES\032\001\001' > "$dir/jam.nes"
+head -c 10 /dev/zero >> "$dir/jam.nes"
+{ printf '\002'; head -c 16377 /dev/zero; printf '\000\200\000\200\000\200'; head -c 8192 /dev/zero; } >> "$dir/jam.nes"
+out=$(printf '(step)\n(cpu)\n' | timeout 60 "$hull_nes" "$dir/jam.nes")
+check "a jam is (refused why (cycles N))" "$out" '^\(refused "jam \$02 at \$8000" \(cycles 7\)\)$'
+check "and the machine is still readable" "$out" '^\(cpu \(pc 32768\)'
+
+rm -rf "${dir:?}"
+printf 'nes_wire_test: %d cases, %d failed\n' "$cases" "$failures"
+[ "$failures" -eq 0 ]

@@ -77,18 +77,28 @@ enum {
 	NES_UP = 0x10, NES_DOWN = 0x20, NES_LEFT = 0x40, NES_RIGHT = 0x80
 };
 
-/* --- the pins the core actually honours, as nes_new found them ----------- */
+/* --- the pins: asked of nes_new, and what the core actually honours ----- */
 
-/* Each: 1 the pinned (reproducible) answer, 0 the core does otherwise, and
- * then respec accounts for it rather than reading it as a fault. */
+/* Each flag: 1 the pinned (reproducible) answer, 0 the hardware's own
+ * behaviour. nes_new is asked for a set (NULL: nes_pins_default's) and
+ * reports the set it got; where the core cannot do what was asked it says
+ * so there, and respec accounts for it rather than reading it as a fault. */
 typedef struct nes_pins {
-	int ram_zero;          /* CPU RAM and PRG RAM zero at power-on */
+	int ram_fill;          /* the byte CPU RAM and PRG RAM hold at power-on, 0x00
+	                          or 0xff; -1 where it is not reproducible */
 	int no_open_bus;       /* an unmapped read returns 0, not the last bus value */
 	int refuse_undocumented; /* an undocumented opcode stops the run */
 	int refuse_decimal;    /* a decimal-mode ADC/SBC stops the run (the 2A03 has no BCD) */
 	int no_frame_irq;      /* the APU frame counter raises no IRQ */
+	int bus_conflicts;     /* UxROM/CNROM: a register write is ANDed with the ROM
+	                          byte at its address, as most such boards do (1) */
 	char note[256];        /* anything else worth respec's knowing, or "" */
 } nes_pins;
+
+/* The pins nes_new asks for when given none: RAM zero, no open bus,
+ * undocumented and decimal refused, no frame IRQ, bus conflicts on. A jam
+ * (KIL) opcode stops the run whatever is asked. */
+void nes_pins_default(nes_pins *out);
 
 /* --- the machine --------------------------------------------------------- */
 
@@ -96,12 +106,14 @@ typedef struct nes nes;
 
 /*
  * A machine from the iNES image `rom`: its header parsed (nes_header_of),
- * the core reset to its power-on state, and `pins` (where not NULL) filled
- * with what that state actually is. A mapper the vendored core does not
- * carry, or a malformed image, is refused with `why`.
+ * the core reset to its power-on state with the pins `want` asks for
+ * (NULL: the defaults), and `got` (where not NULL) filled with what that
+ * state actually is. A mapper the vendored core does not carry, a pin it
+ * cannot honour in a way that matters (a RAM fill it has not), or a
+ * malformed image, is refused with `why`.
  */
-nes *nes_new(const uint8_t *rom, size_t length, nes_pins *pins,
-             char *why, size_t cap);
+nes *nes_new(const uint8_t *rom, size_t length, const nes_pins *want,
+             nes_pins *got, char *why, size_t cap);
 void nes_free(nes *machine);
 
 const nes_header *nes_header_of(const nes *machine);
@@ -195,6 +207,10 @@ typedef struct nes_access {
 
 void   nes_log_accesses(nes *machine, int on);  /* start or stop recording */
 size_t nes_log_drain(nes *machine, nes_access *out, size_t cap);  /* oldest first; clears */
+/* Accesses not recorded because the log was full, since it last emptied:
+ * a drain that empties it starts the count again. Non-zero means the
+ * drained log is NOT the whole of what ran. */
+uint64_t nes_log_dropped(const nes *machine);
 
 /* --- the state blocks (read at a frame boundary, or after a fine step) --- */
 
@@ -213,7 +229,10 @@ void   nes_prg_ram(const nes *machine, uint8_t out[8192]);
  *   MMC1 (1): shift_count, shift_value, control, chr0, chr1, prg -- the
  *             shift register's own count and value included, so a write
  *             mid-sequence (five $8000-$FFFF writes make one load) is not
- *             invisible. NROM (0): none.
+ *             invisible.
+ *   UxROM (2): prg -- the 16 KiB bank selected at $8000.
+ *   CNROM (3): chr -- the 8 KiB CHR bank.
+ *   NROM (0): none.
  */
 size_t nes_mapper_regs(const nes *machine, uint8_t *out, size_t cap);
 /* The 16 KiB PRG ROM bank (nes_header's unit) mapped at `pc`, or

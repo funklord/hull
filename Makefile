@@ -456,7 +456,7 @@ TEST_BINS = $(BUILD_DIR)/test/sexpr_test $(BUILD_DIR)/test/framing_test \
 CPPFLAGS += -I. -Isexpr -Iagent -Ispec -Iplan -Iengine -Istore -Ioci -Icli -Icore -I$(GEN_DIR) -I$(SITU_RUNTIME)
 
 .PHONY: esp-qemu-lora check-tsan qemu-emmc
-.PHONY: all install uninstall deb deb-clean screenshots gui check-gui kernel limine nss root install-root check check-docker check-pc check-android check-cuttlefish check-hw check-broker check-broker-wire check-virtiofs check-images check-legacy check-windows kernel-check kernel-cves check-remote check-qemu check-screen check-86box check-arm64-host check-riscv64-host check-s390x-host check-ppc64le-host check-root check-systemd check-vfio check-disk check-usb check-usbredir check-vhost vhost-device dosemu2 cross-ppc64le qemu-ppc check-board check-sanitize sanitize-run check-fuzz check-flip check-nes mesen-core test vectors style style-source style-tool style-docs contract hooks clean help install-nss install-apparmor FORCE
+.PHONY: all install uninstall deb deb-clean screenshots gui check-gui kernel limine nss root install-root check check-docker check-pc check-android check-cuttlefish check-hw check-broker check-broker-wire check-virtiofs check-images check-legacy check-windows kernel-check kernel-cves check-remote check-qemu check-screen check-86box check-arm64-host check-riscv64-host check-s390x-host check-ppc64le-host check-root check-systemd check-vfio check-disk check-usb check-usbredir check-vhost vhost-device dosemu2 cross-ppc64le qemu-ppc check-board check-sanitize sanitize-run check-fuzz check-flip check-nes hull-nes mesen-core test vectors style style-source style-tool style-docs contract hooks clean help install-nss install-apparmor FORCE
 
 # The software: hull, and the agent its vm and emu engines boot. The NSS
 # module is a helper beside it, which nothing in hull needs to run and
@@ -635,6 +635,7 @@ help:
 	@echo '  check-fuzz    libFuzzer over the JSON and layer readers, FUZZ_TIME s each'
 	@echo '  check-gui     hull-gui as text, and its requests, against a core of its own'
 	@echo '  check-nes     the NES oracle over the vendored Mesen2 core (builds it)'
+	@echo '  hull-nes      the NES oracle as a program, s-expressions on stdio (builds the core)'
 	@echo '  check-flip    one hull.conf, rsync'"'"'d, run on chroot, vm, emu and docker'
 	@echo '  test      build and run the reader tests, the vectors, then the gate'"'"'s'
 	@echo '  vectors   the described schemas against bytes they must accept and refuse'
@@ -1225,6 +1226,13 @@ $(BUILD_DIR)/test/take_test: $(TEST_TAKE_OBJS) $(BUILD_DIR)/engine/media.o $(BUI
 $(BUILD_DIR)/test/nes_ines_test: $(TEST_INES_OBJS) $(BUILD_DIR)/nes/ines.o
 	$(CC) $(HOST_CFLAGS) -o $@ $^
 
+# hull-nes: the oracle out of process, for respec (nes/main.c). Linked to
+# the GPL-3 core, so it is built by its own target and never by `all`.
+HULL_NES = $(BUILD_DIR)/hull-nes
+hull-nes: $(HULL_NES)
+$(HULL_NES): $(BUILD_DIR)/nes/main.o $(BUILD_DIR)/nes/nes.o $(BUILD_DIR)/nes/ines.o | mesen-core
+	$(MESEN_CXX) $(HOST_CFLAGS) -o $@ $^ '$(MESEN_CORE)' -Wl,-rpath,'$(abspath $(dir $(MESEN_CORE)))' -pthread
+
 $(BUILD_DIR)/test/nes_test: $(BUILD_DIR)/test/nes_test.o $(BUILD_DIR)/nes/nes.o $(BUILD_DIR)/nes/ines.o | mesen-core
 	$(MESEN_CXX) $(HOST_CFLAGS) -o $@ $^ '$(MESEN_CORE)' -Wl,-rpath,'$(abspath $(dir $(MESEN_CORE)))' -pthread
 
@@ -1234,7 +1242,7 @@ $(BUILD_DIR)/test/iso_test: $(TEST_ISO_OBJS) $(BUILD_DIR)/engine/iso.o $(GEN_DIR
 
 -include $(SEXPR_OBJS:.o=.d) $(AGENT_OBJS:.o=.d) $(SPEC_OBJS:.o=.d) $(PLAN_OBJS:.o=.d) \
          $(ENGINE_OBJS:.o=.d) $(STORE_OBJS:.o=.d) $(OCI_OBJS:.o=.d) $(CLI_OBJS:.o=.d) $(CORE_OBJS:.o=.d) \
-         $(TEST_OBJS:.o=.d) $(BUILD_DIR)/nes/ines.d $(BUILD_DIR)/nes/nes.d $(BUILD_DIR)/test/nes_test.d \
+         $(TEST_OBJS:.o=.d) $(BUILD_DIR)/nes/ines.d $(BUILD_DIR)/nes/nes.d $(BUILD_DIR)/nes/main.d $(BUILD_DIR)/test/nes_test.d \
          $(BUILD_DIR)/agent/agent.d
 
 # --- checks -----------------------------------------------------------------
@@ -1309,8 +1317,9 @@ check-docker: $(HULL) $(PROBE) $(BUILD_DIR)/test/tree_tar $(ROOT_BIN)
 
 # The NES oracle over the vendored core: builds Mesen2 (`mesen-core`,
 # minutes the first time) and runs nes_test's hand-assembled program.
-check-nes: $(BUILD_DIR)/test/nes_test
+check-nes: $(BUILD_DIR)/test/nes_test $(HULL_NES)
 	$(BUILD_DIR)/test/nes_test
+	BUILD_DIR='$(BUILD_DIR)' sh test/nes_wire_test.sh '$(HULL_NES)' '$(BUILD_DIR)/test/nes_test'
 
 check-flip: $(HULL) $(AGENT_BIN) $(PROBE) $(BUILD_DIR)/test/tree_tar
 	BUILD_DIR='$(BUILD_DIR)' sh test/flip_test.sh '$(HULL)' '$(PROBE)' \

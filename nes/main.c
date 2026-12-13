@@ -1,0 +1,491 @@
+/*
+ * main.c -- hull-nes: the NES oracle out of process (project.md 5.0 nes).
+ *
+ *   hull-nes [--ram zero|ff] [--open-bus] [--undocumented] [--decimal]
+ *            [--frame-irq] [--bus-conflicts on|off] ROM
+ *
+ * The flags ask for the hardware's behaviour in place of a pin (nes.h,
+ * nes_pins); the defaults are nes_pins_default's. Reads one request per
+ * line on stdin and writes one reply per line on stdout, both
+ * s-expressions, so respec's PicoLisp host can (read) a reply as it
+ * stands and its C host parse it in a few lines (the protocol agreed
+ * with respec 2026-12-13). Numbers are decimal, byte blocks one hex
+ * string. First, before any request:
+ *
+ *   (ready (version "...") (header ...) (pins ...))
+ *
+ * or, for an image refused, (error "why") and exit status 1. A request:
+ *
+ *   (step) (frame) (run-to N) (input PORT BITS) (frame-state)
+ *   (cpu) (ram) (prg-ram) (ppu) (palette) (oam) (chr-ram)
+ *   (nametables logical) (nametables physical) (framebuffer)
+ *   (mapper) (prg-bank PC) (log on) (log off) (drain) (apu)
+ *   (save) (load "HEX") (cycles) (nmi) (pins) (header) (version) (quit)
+ *
+ * A reply is (ok N), the block named as the request was, (refused "why"
+ * (cycles N)) where the machine stopped at an instruction its pins refuse
+ * -- its state still readable -- or (error "why") for a request at fault.
+ * (drain) opens with (dropped N), the accesses the full log could not
+ * take: non-zero means the log is not the whole run. (frame-state) is
+ * what a lockstep compare reads each frame, the pictures left out. End
+ * of input ends the program as (quit) does; it never forks.
+ *
+ * A separate program, because it links the GPL-3 core: hull itself never
+ * does.
+ */
+#define _POSIX_C_SOURCE 200809L
+#include <ctype.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+#include "nes.h"
+
+/* A request: its word and up to two arguments, each a word, a number or
+ * a string (the string kept in place, unescaped -- only hex is sent). */
+typedef struct request {
+	char  word[32];
+	int   count;
+	char *arg[2];
+} request;
+
+static int parse(char *line, request *out)
+{
+	char *p = line;
+	int   n = 0;
+
+	memset(out, 0, sizeof *out);
+	while (isspace((unsigned char)*p))
+		p++;
+	if (*p++ != '(')
+		return -1;
+	while (*p && *p != ')') {
+		while (isspace((unsigned char)*p))
+			p++;
+		if (*p == ')' || !*p)
+			break;
+		char *start = p;
+		if (*p == '"') {
+			start = ++p;
+			while (*p && *p != '"')
+				p++;
+			if (*p != '"')
+				return -1;
+		} else {
+			while (*p && !isspace((unsigned char)*p) && *p != ')')
+				p++;
+		}
+		char end = *p;
+		*p = 0;
+		if (n == 0) {
+			if (strlen(start) >= sizeof out->word)
+				return -1;
+			strcpy(out->word, start);
+		} else if (n <= 2) {
+			out->arg[n - 1] = start;
+		} else {
+			return -1;
+		}
+		n++;
+		if (end == '"')
+			p++;
+		else if (end)
+			p++;
+		if (end == ')')
+			break;
+	}
+	out->count = n - 1;
+	return n > 0 ? 0 : -1;
+}
+
+static int number(const char *text, unsigned long long *out)
+{
+	char *end;
+
+	if (!text || !isdigit((unsigned char)*text))
+		return -1;
+	*out = strtoull(text, &end, 10);
+	return *end ? -1 : 0;
+}
+
+static void put_hex(const uint8_t *bytes, size_t length);
+
+static void hex(const char *name, const uint8_t *bytes, size_t length)
+{
+	printf("(%s ", name);
+	put_hex(bytes, length);
+	printf(")\n");
+}
+
+static int unhex(const char *text, uint8_t **out, size_t *length)
+{
+	size_t n = strlen(text);
+
+	if (n % 2)
+		return -1;
+	uint8_t *bytes = malloc(n / 2 + 1);
+	if (!bytes)
+		return -1;
+	for (size_t i = 0; i < n / 2; i++) {
+		int hi = isxdigit((unsigned char)text[2 * i]) ? 0 : -1;
+		int lo = isxdigit((unsigned char)text[2 * i + 1]) ? 0 : -1;
+		if (hi < 0 || lo < 0) {
+			free(bytes);
+			return -1;
+		}
+		char pair[3] = {text[2 * i], text[2 * i + 1], 0};
+		bytes[i] = (uint8_t)strtoul(pair, NULL, 16);
+	}
+	*out = bytes;
+	*length = n / 2;
+	return 0;
+}
+
+/* An error reply: the reason with its quotes and backslashes made safe. */
+static void put_text(const char *text);
+
+static void error(const char *why)
+{
+	printf("(error ");
+	put_text(why);
+	printf(")\n");
+}
+
+/* The reply to an advance: (ok N), or (refused "why" (cycles N)). */
+static void advanced(nes *m, int ran, const char *why)
+{
+	if (ran >= 0) {
+		printf("(ok %d)\n", ran);
+		return;
+	}
+	printf("(refused ");
+	put_text(why);
+	printf(" (cycles %llu))\n", (unsigned long long)nes_cycles(m));
+}
+
+static void put_cpu(nes *m)
+{
+	nes_cpu_state c;
+	nes_cpu(m, &c);
+	printf("(cpu (pc %u) (a %u) (x %u) (y %u) (s %u) (p %u) (cycles %llu))",
+	       c.pc, c.a, c.x, c.y, c.s, c.p, (unsigned long long)c.cycles);
+}
+
+static void put_ppu(nes *m)
+{
+	nes_ppu_state p;
+	nes_ppu(m, &p);
+	printf("(ppu (ctrl %u) (mask %u) (status %u) (oam-addr %u) (v %u) (t %u) (x %u) (w %u)"
+	       " (scanline %d) (dot %d))", p.ctrl, p.mask, p.status, p.oam_addr,
+	       p.v, p.t, p.x, p.w, p.scanline, p.dot);
+}
+
+static void put_header(nes *m)
+{
+	const nes_header *h = nes_header_of(m);
+	printf("(header (mapper %u) (prg-banks %u) (chr-banks %u) (prg-ram %u) (mirroring %d)"
+	       " (battery %d) (trainer %d) (nes2 %d))", h->mapper, h->prg_banks,
+	       h->chr_banks, h->prg_ram_bytes, h->mirroring, h->battery, h->trainer, h->nes2);
+}
+
+static void put_text(const char *text)
+{
+	putchar('"');
+	for (const char *p = text; *p; p++) {
+		if (*p == '"' || *p == '\\')
+			putchar('\\');
+		putchar(isprint((unsigned char)*p) ? *p : '?');
+	}
+	putchar('"');
+}
+
+static void put_pins(const nes_pins *pins)
+{
+	printf("(pins (ram-fill %d) (no-open-bus %d) (refuse-undocumented %d) (refuse-decimal %d)"
+	       " (no-frame-irq %d) (bus-conflicts %d) (note ", pins->ram_fill, pins->no_open_bus,
+	       pins->refuse_undocumented, pins->refuse_decimal, pins->no_frame_irq,
+	       pins->bus_conflicts);
+	put_text(pins->note);
+	printf("))");
+}
+
+static void put_hex(const uint8_t *bytes, size_t length)
+{
+	static const char digits[] = "0123456789abcdef";
+
+	putchar('"');
+	for (size_t i = 0; i < length; i++) {
+		putchar(digits[bytes[i] >> 4]);
+		putchar(digits[bytes[i] & 15]);
+	}
+	putchar('"');
+}
+
+static const char *kind_name(uint8_t kind)
+{
+	switch (kind) {
+	case NES_WRITE:       return "write";
+	case NES_READ_DUMMY:  return "read-dummy";
+	case NES_WRITE_DUMMY: return "write-dummy";
+	default:              return "read";
+	}
+}
+
+static uint8_t *read_file(const char *path, size_t *length)
+{
+	FILE *f = fopen(path, "rb");
+	if (!f)
+		return NULL;
+	size_t cap = 1u << 16, n = 0;
+	uint8_t *data = malloc(cap);
+	while (data) {
+		size_t got = fread(data + n, 1, cap - n, f);
+		n += got;
+		if (n < cap)
+			break;
+		if (cap >= (64u << 20)) {      /* no NES image is this large */
+			free(data);
+			data = NULL;
+			break;
+		}
+		uint8_t *grown = realloc(data, cap * 2);
+		if (!grown) {
+			free(data);
+			data = NULL;
+			break;
+		}
+		data = grown;
+		cap *= 2;
+	}
+	fclose(f);
+	*length = n;
+	return data;
+}
+
+static const nes_pins *pins_got;
+
+/* One request answered; returns 1 to stop. */
+static int answer(nes *m, request *r)
+{
+	char why[256] = "";
+	unsigned long long a = 0, b = 0;
+	static uint8_t block[256 * 240];
+
+	if (!strcmp(r->word, "quit"))
+		return 1;
+	if (!strcmp(r->word, "step") || !strcmp(r->word, "frame")) {
+		int ran = r->word[0] == 's' ? nes_step(m, why, sizeof why) : nes_frame(m, why, sizeof why);
+		advanced(m, ran, why);
+	} else if (!strcmp(r->word, "run-to")) {
+		if (number(r->arg[0], &a) < 0)
+			return error("run-to wants a cycle"), 0;
+		advanced(m, nes_run_to(m, a, why, sizeof why), why);
+	} else if (!strcmp(r->word, "frame-state")) {
+		printf("(frame-state (cycles %llu) (nmi %s) ", (unsigned long long)nes_cycles(m),
+		       nes_nmi_delivered(m) ? "T" : "NIL");
+		put_cpu(m);
+		nes_cpu_ram(m, block);
+		printf(" (ram ");
+		put_hex(block, 2048);
+		nes_prg_ram(m, block);
+		printf(") (prg-ram ");
+		put_hex(block, 8192);
+		printf(") ");
+		put_ppu(m);
+		printf(" (mapper ");
+		put_hex(block, nes_mapper_regs(m, block, 64));
+		printf("))\n");
+	} else if (!strcmp(r->word, "input")) {
+		if (number(r->arg[0], &a) < 0 || number(r->arg[1], &b) < 0 || a > 1 || b > 255)
+			return error("input wants a port 0-1 and buttons 0-255"), 0;
+		nes_input(m, (unsigned)a, (uint8_t)b);
+		printf("(ok 0)\n");
+	} else if (!strcmp(r->word, "cpu")) {
+		put_cpu(m);
+		putchar('\n');
+	} else if (!strcmp(r->word, "ppu")) {
+		put_ppu(m);
+		putchar('\n');
+	} else if (!strcmp(r->word, "ram")) {
+		nes_cpu_ram(m, block);
+		hex("ram", block, 2048);
+	} else if (!strcmp(r->word, "prg-ram")) {
+		nes_prg_ram(m, block);
+		hex("prg-ram", block, 8192);
+	} else if (!strcmp(r->word, "palette")) {
+		nes_palette(m, block);
+		hex("palette", block, 32);
+	} else if (!strcmp(r->word, "oam")) {
+		nes_oam(m, block);
+		hex("oam", block, 256);
+	} else if (!strcmp(r->word, "chr-ram")) {
+		hex("chr-ram", block, nes_chr_ram(m, block, 8192));
+	} else if (!strcmp(r->word, "framebuffer")) {
+		nes_framebuffer(m, block);
+		hex("framebuffer", block, 256 * 240);
+	} else if (!strcmp(r->word, "nametables")) {
+		if (r->arg[0] && !strcmp(r->arg[0], "logical")) {
+			nes_nametables_logical(m, block);
+			hex("nametables", block, 4096);
+		} else if (r->arg[0] && !strcmp(r->arg[0], "physical")) {
+			nes_nametables_physical(m, block);
+			hex("nametables", block, 2048);
+		} else {
+			error("nametables wants logical or physical");
+		}
+	} else if (!strcmp(r->word, "mapper")) {
+		hex("mapper", block, nes_mapper_regs(m, block, 64));
+	} else if (!strcmp(r->word, "prg-bank")) {
+		if (number(r->arg[0], &a) < 0 || a > 0xffff)
+			return error("prg-bank wants an address 0-65535"), 0;
+		unsigned bank = nes_prg_bank(m, (uint16_t)a);
+		if (bank == NES_NO_BANK)
+			printf("(prg-bank none)\n");
+		else
+			printf("(prg-bank %u)\n", bank);
+	} else if (!strcmp(r->word, "log")) {
+		int on = r->arg[0] && !strcmp(r->arg[0], "on");
+		if (!on && !(r->arg[0] && !strcmp(r->arg[0], "off")))
+			return error("log wants on or off"), 0;
+		nes_log_accesses(m, on);
+		printf("(ok 0)\n");
+	} else if (!strcmp(r->word, "drain")) {
+		static nes_access log[4096];
+		size_t n;
+		printf("(accesses (dropped %llu)", (unsigned long long)nes_log_dropped(m));
+		while ((n = nes_log_drain(m, log, sizeof log / sizeof log[0])) > 0)
+			for (size_t i = 0; i < n; i++)
+				printf(" (%u %u %u %s)", log[i].pc, log[i].address, log[i].value,
+				       kind_name(log[i].kind));
+		printf(")\n");
+	} else if (!strcmp(r->word, "apu")) {
+		static nes_apu_write w[4096];
+		size_t n;
+		printf("(apu");
+		while ((n = nes_apu_log(m, w, sizeof w / sizeof w[0])) > 0)
+			for (size_t i = 0; i < n; i++)
+				printf(" (%u %u)", w[i].reg, w[i].value);
+		printf(")\n");
+	} else if (!strcmp(r->word, "save")) {
+		size_t n = nes_state_size(m);
+		uint8_t *blob = malloc(n);
+		if (!blob)
+			return error("out of memory"), 0;
+		nes_save(m, blob);
+		hex("state", blob, n);
+		free(blob);
+	} else if (!strcmp(r->word, "load")) {
+		uint8_t *blob;
+		size_t n;
+		if (!r->arg[0] || unhex(r->arg[0], &blob, &n) < 0)
+			return error("load wants a hex string"), 0;
+		if (nes_load(m, blob, n, why, sizeof why) < 0)
+			error(why);
+		else
+			printf("(ok 0)\n");
+		free(blob);
+	} else if (!strcmp(r->word, "cycles")) {
+		printf("(cycles %llu)\n", (unsigned long long)nes_cycles(m));
+	} else if (!strcmp(r->word, "nmi")) {
+		printf("(nmi %s)\n", nes_nmi_delivered(m) ? "T" : "NIL");
+	} else if (!strcmp(r->word, "header")) {
+		put_header(m);
+		putchar('\n');
+	} else if (!strcmp(r->word, "pins")) {
+		put_pins(pins_got);
+		putchar('\n');
+	} else if (!strcmp(r->word, "version")) {
+		printf("(version ");
+		put_text(nes_version());
+		printf(")\n");
+	} else {
+		error("unknown request");
+	}
+	return 0;
+}
+
+static int usage(void)
+{
+	fprintf(stderr, "usage: hull-nes [--ram zero|ff] [--open-bus] [--undocumented] [--decimal]\n"
+	                "                [--frame-irq] [--bus-conflicts on|off] ROM\n"
+	                "requests on stdin, one per line; see nes/main.c\n");
+	return 2;
+}
+
+int main(int argc, char **argv)
+{
+	char why[256];
+	nes_pins want, got;
+	size_t length;
+	int i;
+
+	nes_pins_default(&want);
+	for (i = 1; i < argc && argv[i][0] == '-'; i++) {
+		const char *flag = argv[i];
+		if (!strcmp(flag, "--version")) {
+			printf("%s\n", nes_version());
+			return 0;
+		} else if (!strcmp(flag, "--ram") && i + 1 < argc) {
+			const char *fill = argv[++i];
+			if (!strcmp(fill, "zero"))
+				want.ram_fill = 0x00;
+			else if (!strcmp(fill, "ff"))
+				want.ram_fill = 0xff;
+			else
+				want.ram_fill = -1;      /* nes_new says why */
+		} else if (!strcmp(flag, "--open-bus")) {
+			want.no_open_bus = 0;
+		} else if (!strcmp(flag, "--undocumented")) {
+			want.refuse_undocumented = 0;
+		} else if (!strcmp(flag, "--decimal")) {
+			want.refuse_decimal = 0;
+		} else if (!strcmp(flag, "--frame-irq")) {
+			want.no_frame_irq = 0;
+		} else if (!strcmp(flag, "--bus-conflicts") && i + 1 < argc) {
+			const char *on = argv[++i];
+			if (strcmp(on, "on") && strcmp(on, "off"))
+				return usage();
+			want.bus_conflicts = !strcmp(on, "on");
+		} else {
+			return usage();
+		}
+	}
+	if (i != argc - 1)
+		return usage();
+
+	uint8_t *rom = read_file(argv[i], &length);
+	if (!rom) {
+		snprintf(why, sizeof why, "cannot read %s", argv[i]);
+		error(why);
+		return 1;
+	}
+	nes *m = nes_new(rom, length, &want, &got, why, sizeof why);
+	free(rom);
+	if (!m) {
+		error(why);
+		return 1;
+	}
+	pins_got = &got;
+	printf("(ready (version ");
+	put_text(nes_version());
+	printf(") ");
+	put_header(m);
+	putchar(' ');
+	put_pins(&got);
+	printf(")\n");
+	fflush(stdout);
+
+	char  *line = NULL;
+	size_t cap = 0;
+	request r;
+	while (getline(&line, &cap, stdin) > 0) {
+		if (parse(line, &r) < 0)
+			error("not a request");
+		else if (answer(m, &r))
+			break;
+		fflush(stdout);
+	}
+	free(line);
+	nes_free(m);
+	return 0;
+}

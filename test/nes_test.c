@@ -137,12 +137,163 @@ static size_t build_mmc1(uint8_t *rom)
 	return len;
 }
 
-int main(void)
+/* A one-bank NROM image with `code` at $8000 and every vector there. */
+static size_t build_nrom(uint8_t *rom, const uint8_t *code, size_t n)
+{
+	size_t len = 16u + 16384u + 8192u;
+	uint8_t *prg = rom + 16;
+
+	memset(rom, 0, len);
+	memcpy(rom, "NES\x1a\x01\x01", 6);
+	memcpy(prg, code, n);
+	for (int v = 0x3ffa; v < 0x4000; v += 2) {
+		prg[v] = 0x00;
+		prg[v + 1] = 0x80;
+	}
+	return len;
+}
+
+/*
+ * The refusals: SED; ADC #1 (decimal); $1A (an undocumented NOP); $02
+ * (a jam).
+ */
+static void test_refusals(void)
+{
+	static uint8_t rom[16 + 16384 + 8192];
+	static const uint8_t code[] = {0xf8, 0x69, 0x01, 0x1a, 0x02};
+	size_t len = build_nrom(rom, code, sizeof code);
+	char why[256];
+	nes_pins want, got;
+	nes_cpu_state cpu;
+
+	nes *m = nes_new(rom, len, NULL, NULL, why, sizeof why);
+	check(m != NULL, "the refusal image loads");
+	if (!m)
+		return;
+	check(nes_step(m, why, sizeof why) == 2, "SED runs");
+	uint64_t at = nes_cycles(m);
+	check(nes_step(m, why, sizeof why) < 0, "a decimal-mode ADC is refused");
+	check(strstr(why, "decimal") != NULL && strstr(why, "$8001") != NULL, "the refusal says what and where");
+	nes_cpu(m, &cpu);
+	check(cpu.pc == 0x8001 && nes_cycles(m) == at, "a refused instruction is not executed");
+	check(nes_frame(m, why, sizeof why) < 0, "nes_frame stops at a refusal too");
+	nes_free(m);
+
+	nes_pins_default(&want);
+	want.refuse_decimal = 0;
+	m = nes_new(rom, len, &want, &got, why, sizeof why);
+	check(m != NULL && !got.refuse_decimal, "decimal allowed when asked");
+	if (m) {
+		nes_step(m, why, sizeof why);
+		check(nes_step(m, why, sizeof why) == 2, "ADC runs when decimal is allowed");
+		check(nes_step(m, why, sizeof why) < 0 && strstr(why, "undocumented") != NULL,
+		      "an undocumented opcode is refused");
+		nes_free(m);
+	}
+
+	want.refuse_undocumented = 0;
+	m = nes_new(rom, len, &want, &got, why, sizeof why);
+	if (m) {
+		for (int i = 0; i < 3; i++)
+			nes_step(m, why, sizeof why);
+		nes_cpu(m, &cpu);
+		check(cpu.pc == 0x8004, "the undocumented NOP runs when allowed");
+		check(nes_step(m, why, sizeof why) < 0 && strstr(why, "jam") != NULL,
+		      "a jam is refused whatever is asked");
+		nes_free(m);
+	}
+
+	nes_pins_default(&want);
+	want.ram_fill = 0xff;
+	m = nes_new(rom, len, &want, &got, why, sizeof why);
+	check(m != NULL && got.ram_fill == 0xff, "RAM can be pinned to $FF");
+	if (m) {
+		static uint8_t ram[2048];
+		nes_cpu_ram(m, ram);
+		check(ram[0] == 0xff && ram[2047] == 0xff, "and is");
+		nes_free(m);
+	}
+	want.ram_fill = 0x55;
+	check(nes_new(rom, len, &want, &got, why, sizeof why) == NULL, "a RAM fill the core has not is refused");
+}
+
+/*
+ * UxROM (mapper 2), two banks, the program in the fixed last one:
+ *   C000 A9 01     LDA #$01
+ *   C002 8D 08 C0  STA $C008       the ROM holds $00 there
+ *   C005 4C 05 C0  JMP $C005
+ * With bus conflicts the write is ANDed to bank 0; without, bank 1.
+ * CNROM (mapper 3): STA $8008 of 1 where the ROM holds $FF: CHR bank 1.
+ */
+static void test_discrete(void)
+{
+	static uint8_t rom[16 + 2 * 16384 + 2 * 8192];
+	static const uint8_t uxrom[] = {0xa9, 0x01, 0x8d, 0x08, 0xc0, 0x4c, 0x05, 0xc0, 0x00};
+	static const uint8_t cnrom[] = {0xa9, 0x01, 0x8d, 0x08, 0x80, 0x4c, 0x05, 0x80, 0xff};
+	char why[256];
+	nes_pins want, got;
+	uint8_t regs[4];
+
+	for (int on = 0; on <= 1; on++) {
+		size_t len = 16u + 2u * 16384u;
+		uint8_t *last = rom + 16 + 16384;
+		memset(rom, 0, len);
+		memcpy(rom, "NES\x1a\x02\x00\x20", 7);
+		memcpy(last, uxrom, sizeof uxrom);
+		for (int v = 0x3ffa; v < 0x4000; v += 2) {
+			last[v] = 0x00;
+			last[v + 1] = 0xc0;
+		}
+		nes_pins_default(&want);
+		want.bus_conflicts = on;
+		nes *m = nes_new(rom, len, &want, &got, why, sizeof why);
+		check(m != NULL, "the UxROM image loads");
+		if (!m)
+			continue;
+		check(got.bus_conflicts == on, "UxROM reports the bus conflicts asked");
+		for (int i = 0; i < 2; i++)
+			nes_step(m, why, sizeof why);
+		check(nes_mapper_regs(m, regs, 4) == 1, "UxROM has one register byte");
+		check(regs[0] == (on ? 0 : 1), on ? "with bus conflicts the write is ANDed with the ROM"
+		                                   : "without bus conflicts the write selects bank 1");
+		check(nes_prg_bank(m, 0x8000) == (on ? 0u : 1u), "and $8000 maps that bank");
+		nes_free(m);
+	}
+
+	size_t len = 16u + 16384u + 2u * 8192u;
+	memset(rom, 0, len);
+	memcpy(rom, "NES\x1a\x01\x02\x30", 7);
+	memcpy(rom + 16, cnrom, sizeof cnrom);
+	for (int v = 0x3ffa; v < 0x4000; v += 2) {
+		rom[16 + v] = 0x00;
+		rom[16 + v + 1] = 0x80;
+	}
+	nes *m = nes_new(rom, len, NULL, &got, why, sizeof why);
+	check(m != NULL && got.bus_conflicts, "the CNROM image loads, bus conflicts on");
+	if (m) {
+		nes_mapper_regs(m, regs, 4);
+		check(regs[0] == 0, "CNROM starts at CHR bank 0");
+		for (int i = 0; i < 2; i++)
+			nes_step(m, why, sizeof why);
+		check(nes_mapper_regs(m, regs, 4) == 1 && regs[0] == 1, "CNROM selects CHR bank 1");
+		nes_free(m);
+	}
+}
+
+int main(int argc, char **argv)
 {
 	static uint8_t rom[16 + 16384 + 8192];
 	static uint8_t ram[2048], ram2[2048], fb[256 * 240];
 	uint8_t palette[32];
 	size_t len = build_rom(rom);
+
+	/* `nes_test --write-rom PATH`: the program, for the wire test. */
+	if (argc == 3 && !strcmp(argv[1], "--write-rom")) {
+		FILE *f = fopen(argv[2], "wb");
+		if (!f || fwrite(rom, 1, len, f) != len || fclose(f) != 0)
+			return 1;
+		return 0;
+	}
 	char why[256];
 	nes_pins pins;
 	nes_cpu_state cpu, cpu2;
@@ -152,18 +303,21 @@ int main(void)
 	{
 		uint8_t bad[32] = "not a rom";
 		why[0] = 0;
-		check(nes_new(bad, sizeof bad, NULL, why, sizeof why) == NULL, "a non-iNES image is refused");
+		check(nes_new(bad, sizeof bad, NULL, NULL, why, sizeof why) == NULL, "a non-iNES image is refused");
 		check(why[0] != 0, "the refusal says why");
 	}
 
-	nes *m = nes_new(rom, len, &pins, why, sizeof why);
+	nes *m = nes_new(rom, len, NULL, &pins, why, sizeof why);
 	check(m != NULL, "the NROM image loads");
 	if (!m) {
 		printf("nes_new: %s\n", why);
 		printf("nes_test: %d cases, %d failed\n", cases, failures + 1);
 		return 1;
 	}
-	check(pins.ram_zero == 1, "RAM is pinned to zero");
+	check(pins.ram_fill == 0, "RAM is pinned to zero");
+	check(pins.refuse_undocumented && pins.refuse_decimal, "undocumented and decimal are refused by default");
+	check(!pins.no_open_bus && !pins.no_frame_irq, "open bus and the frame IRQ are reported as modelled");
+	check(!pins.bus_conflicts, "bus conflicts are reported off for NROM");
 	check(nes_header_of(m)->mapper == 0 && nes_header_of(m)->prg_banks == 1, "the header is hull's parse");
 	check(strstr(nes_version(), "Mesen2") != NULL, "the version names the core");
 
@@ -247,12 +401,12 @@ int main(void)
 
 	/* Two machines from one image are the same machine. */
 	{
-		nes *n = nes_new(rom, len, NULL, why, sizeof why);
+		nes *n = nes_new(rom, len, NULL, NULL, why, sizeof why);
 		check(n != NULL, "a second machine loads");
 		if (n) {
 			nes_run_to(n, 200000, why, sizeof why);
 			nes_cpu(n, &cpu2);
-			nes *o = nes_new(rom, len, NULL, why, sizeof why);
+			nes *o = nes_new(rom, len, NULL, NULL, why, sizeof why);
 			nes_run_to(o, 200000, why, sizeof why);
 			nes_cpu(o, &cpu);
 			check(memcmp(&cpu, &cpu2, sizeof cpu) == 0, "two machines are deterministic");
@@ -328,6 +482,7 @@ int main(void)
 		check(apu_write >= 1, "a write logs with its instruction's PC");
 		check(fetch >= 1, "an opcode fetch logs as a read at its own PC");
 		check(nes_log_drain(m, log, 10) == 0, "a drain empties the log");
+		check(nes_log_dropped(m) == 0, "a log under its cap drops nothing");
 		size_t a = nes_apu_log(m, apu, 256);
 		int seen = 0;
 		for (size_t i = 0; i < a; i++)
@@ -345,7 +500,7 @@ int main(void)
 		static uint8_t mmc1[16 + 2 * 16384];
 		uint8_t regs[6];
 		size_t mlen = build_mmc1(mmc1);
-		nes *k = nes_new(mmc1, mlen, NULL, why, sizeof why);
+		nes *k = nes_new(mmc1, mlen, NULL, NULL, why, sizeof why);
 		check(k != NULL, "the MMC1 image loads");
 		if (k) {
 			nes_cpu(k, &cpu);
@@ -373,6 +528,8 @@ int main(void)
 	}
 
 	nes_free(m);
+	test_refusals();
+	test_discrete();
 	printf("nes_test: %d cases, %d failed\n", cases, failures);
 	return failures != 0;
 }

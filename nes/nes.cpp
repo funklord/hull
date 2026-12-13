@@ -24,6 +24,7 @@
 #include "NES/NesConsole.h"
 #include "NES/NesCpu.h"
 #include "NES/BaseNesPpu.h"
+#include "NES/NesMemoryManager.h"
 #include "NES/NesTypes.h"
 #include "NES/BaseMapper.h"
 #include "NES/Input/NesController.h"
@@ -83,7 +84,10 @@ struct nes {
 	NesConsole *console;
 	NesCpu     *cpu;
 	BaseNesPpu *ppu;
+	NesMemoryManager *memory;
 	nes_header  header;
+	nes_pins    pins;
+	uint64_t    dropped = 0;       /* accesses the full log could not take */
 	pads        input;
 	bool        logging = false;
 	uint16_t    instruction_pc = 0;
@@ -117,8 +121,12 @@ static void on_access(NesCpu *cpu, uint16_t address, uint8_t value, MemoryOperat
 	if (type == MemoryOperationType::Write && address >= 0x4000 && address <= 0x4017
 	    && address != 0x4014 && address != 0x4016 && machine->apu.size() < APU_CAP)
 		machine->apu.push_back({(uint8_t)address, value});
-	if (!machine->logging || machine->log.size() >= LOG_CAP)
+	if (!machine->logging)
 		return;
+	if (machine->log.size() >= LOG_CAP) {
+		machine->dropped++;
+		return;
+	}
 	uint8_t kind;
 	switch (type) {
 	case MemoryOperationType::Write:      kind = NES_WRITE; break;
@@ -179,14 +187,64 @@ static int make_home(char *why, size_t cap)
 	return 0;
 }
 
-extern "C" nes *nes_new(const uint8_t *rom, size_t length, nes_pins *pins,
-                        char *why, size_t cap)
+extern "C" void nes_pins_default(nes_pins *out)
+{
+	memset(out, 0, sizeof *out);
+	out->ram_fill = 0x00;
+	out->no_open_bus = 1;
+	out->refuse_undocumented = 1;
+	out->refuse_decimal = 1;
+	out->no_frame_irq = 1;
+	out->bus_conflicts = 1;
+}
+
+/*
+ * Mesen takes UxROM's and CNROM's bus conflicts from the NES 2.0
+ * submapper (1 none, 2 ANDed with the ROM byte) and, for an iNES 1.0
+ * image, defaults to none. So the image it is given says which was asked:
+ * an iNES 1.0 header is restated as NES 2.0 with the same mapper,
+ * mirroring, PRG RAM and CHR RAM. Mesen's game database, which could
+ * overrule it, is not in the fresh home folder, so it is never consulted.
+ */
+static void set_bus_conflicts(std::vector<uint8_t> &image, const nes_header &header, int on)
+{
+	uint8_t sub = on ? 2 : 1;
+	if (!header.nes2) {
+		image[7] = (uint8_t)((image[7] & 0xf0) | 0x08);
+		image[9] = 0;
+		uint8_t ram = 0;
+		for (unsigned bytes = header.prg_ram_bytes; bytes > 64; bytes >>= 1)
+			ram++;
+		image[10] = header.prg_ram_bytes ? (uint8_t)(header.battery ? ram << 4 : ram) : 0;
+		image[11] = header.chr_banks ? 0 : 0x07;     /* 64 << 7 = 8 KiB CHR RAM */
+		image[12] = image[13] = image[14] = image[15] = 0;
+		image[8] = 0;
+	}
+	image[8] = (uint8_t)((image[8] & 0x0f) | sub << 4);
+}
+
+extern "C" nes *nes_new(const uint8_t *rom, size_t length, const nes_pins *want,
+                        nes_pins *got, char *why, size_t cap)
 {
 	nes_header header;
+	nes_pins asked;
+	if (want)
+		asked = *want;
+	else
+		nes_pins_default(&asked);
+	if (asked.ram_fill != 0x00 && asked.ram_fill != 0xff) {
+		say(why, cap, "the core holds RAM at 0x00 or 0xff at power-on, no other fill");
+		return nullptr;
+	}
 	if (nes_ines_parse(rom, length, &header, why, cap) < 0)
 		return nullptr;
 	if (make_home(why, cap) < 0)
 		return nullptr;
+
+	std::vector<uint8_t> image(rom, rom + length);
+	int conflicts = header.mapper == 2 || header.mapper == 3;
+	if (conflicts)
+		set_bus_conflicts(image, header, asked.bus_conflicts);
 
 	nes *machine = new nes();
 	machine->header = header;
@@ -196,13 +254,13 @@ extern "C" nes *nes_new(const uint8_t *rom, size_t length, nes_pins *pins,
 	settings->SetFlag(EmulationFlags::TestMode);
 	settings->SetFlag(EmulationFlags::MaximumSpeed);
 	NesConfig &config = settings->GetNesConfig();
-	config.RamPowerOnState = RamState::AllZeros;
+	config.RamPowerOnState = asked.ram_fill ? RamState::AllOnes : RamState::AllZeros;
 	config.RandomizeMapperPowerOnState = false;
 	config.RandomizeCpuPpuAlignment = false;
 	config.Port1.Type = ControllerType::NesController;
 	config.Port2.Type = ControllerType::NesController;
 
-	if (!machine->emu->LoadRom(VirtualFile(rom, length, "rom.nes"), VirtualFile(), false)) {
+	if (!machine->emu->LoadRom(VirtualFile(image.data(), image.size(), "rom.nes"), VirtualFile(), false)) {
 		say(why, cap, "the core refused the image (mapper not carried?)");
 		machine->emu->Release();
 		delete machine->emu;
@@ -217,24 +275,26 @@ extern "C" nes *nes_new(const uint8_t *rom, size_t length, nes_pins *pins,
 	}
 	machine->cpu = machine->console->GetCpu();
 	machine->ppu = machine->console->GetPpu();
+	machine->memory = machine->console->GetMemoryManager();
 	machine->emu->RunOnCallerThread();
 	machine->emu->RegisterInputProvider(&machine->input);
 	live.push_back(machine);
 	HullNesAccess = on_access;
 	HullNesInterrupt = on_interrupt;
 
-	if (pins) {
-		memset(pins, 0, sizeof *pins);
-		pins->ram_zero = 1;            /* RamState::AllZeros, asked above */
-		pins->no_open_bus = 0;         /* Mesen models the open bus */
-		pins->refuse_undocumented = 0; /* Mesen executes them */
-		pins->refuse_decimal = 0;      /* ignores D, as the 2A03 does */
-		pins->no_frame_irq = 0;        /* the frame counter IRQ is modelled */
-		snprintf(pins->note, sizeof pins->note,
-		         "Mesen2: open bus, undocumented opcodes and the frame IRQ "
-		         "are modelled as hardware does; decimal mode is ignored, "
-		         "not refused");
-	}
+	/* What the machine does: the refusals are the shim's own, before each
+	 * instruction; open bus and the frame IRQ are the core's, always. */
+	nes_pins &pins = machine->pins;
+	pins = asked;
+	pins.no_open_bus = 0;
+	pins.no_frame_irq = 0;
+	if (!conflicts)
+		pins.bus_conflicts = 0;
+	snprintf(pins.note, sizeof pins.note,
+	         "Mesen2 b9fa69dd: open bus and the APU frame IRQ are always modelled as the "
+	         "hardware does%s", conflicts ? "" : "; bus conflicts apply to mappers 2 and 3 only");
+	if (got)
+		*got = pins;
 	return machine;
 }
 
@@ -271,10 +331,59 @@ extern "C" uint64_t nes_cycles(const nes *machine)
 	return machine->cpu->GetState().CycleCount;
 }
 
-extern "C" int nes_step(nes *machine, char *, size_t)
+/* The 6502's documented opcodes (151), its jams, and the opcodes that do
+ * a decimal-mode add or subtract (ADC, SBC, and RRA, ISC, $EB, which do
+ * one inside). */
+static const char documented[] =
+        "00 01 05 06 08 09 0A 0D 0E 10 11 15 16 18 19 1D 1E 20 21 24 25 26 28 29 2A 2C 2D 2E "
+        "30 31 35 36 38 39 3D 3E 40 41 45 46 48 49 4A 4C 4D 4E 50 51 55 56 58 59 5D 5E "
+        "60 61 65 66 68 69 6A 6C 6D 6E 70 71 75 76 78 79 7D 7E 81 84 85 86 88 8A 8C 8D 8E "
+        "90 91 94 95 96 98 99 9A 9D A0 A1 A2 A4 A5 A6 A8 A9 AA AC AD AE B0 B1 B4 B5 B6 B8 "
+        "B9 BA BC BD BE C0 C1 C4 C5 C6 C8 C9 CA CC CD CE D0 D1 D5 D6 D8 D9 DD DE E0 E1 E4 "
+        "E5 E6 E8 E9 EA EC ED EE F0 F1 F5 F6 F8 F9 FD FE";
+static const char jams[] = "02 12 22 32 42 52 62 72 92 B2 D2 F2";
+static const char decimal_ops[] =
+        "61 65 69 6D 71 75 79 7D E1 E5 E9 ED F1 F5 F9 FD EB "
+        "63 67 6F 73 77 7B 7F E3 E7 EF F3 F7 FB FF";
+
+static int in_list(const char *list, uint8_t opcode)
+{
+	char hex[4];
+	snprintf(hex, sizeof hex, "%02X", opcode);
+	for (const char *p = list; *p; p += 3)
+		if (p[0] == hex[0] && p[1] == hex[1])
+			return 1;
+	return 0;
+}
+
+/* One instruction, unless the pins refuse it: then the machine is left
+ * at it, unexecuted and readable, and why says what and where. */
+static int exec(nes *machine, char *why, size_t cap)
+{
+	NesCpuState &state = machine->cpu->GetState();
+	uint16_t pc = state.PC;
+	uint8_t opcode = machine->memory->DebugRead(pc);
+	const char *refused = nullptr;
+	if (in_list(jams, opcode))
+		refused = "jam";
+	else if (machine->pins.refuse_undocumented && !in_list(documented, opcode))
+		refused = "undocumented opcode";
+	else if (machine->pins.refuse_decimal && (state.PS & 0x08) && in_list(decimal_ops, opcode))
+		refused = "decimal-mode add or subtract";
+	if (refused) {
+		if (why && cap)
+			snprintf(why, cap, "%s $%02X at $%04X", refused, opcode, pc);
+		return -1;
+	}
+	machine->cpu->Exec();
+	return 0;
+}
+
+extern "C" int nes_step(nes *machine, char *why, size_t cap)
 {
 	uint64_t before = nes_cycles(machine);
-	machine->cpu->Exec();
+	if (exec(machine, why, cap) < 0)
+		return -1;
 	return (int)(nes_cycles(machine) - before);
 }
 
@@ -288,14 +397,15 @@ static int in_vblank(nes *machine)
 	return state.Scanline > nmi || (state.Scanline == nmi && state.Cycle >= 1);
 }
 
-extern "C" int nes_frame(nes *machine, char *, size_t)
+extern "C" int nes_frame(nes *machine, char *why, size_t cap)
 {
 	uint64_t before = nes_cycles(machine);
 	uint64_t taken = machine->nmi_total;
 	int was = in_vblank(machine);
 	for (;;) {
 		taken = machine->nmi_total;
-		machine->cpu->Exec();
+		if (exec(machine, why, cap) < 0)
+			return -1;
 		int now = in_vblank(machine);
 		if (now && !was)
 			break;
@@ -317,11 +427,12 @@ extern "C" int nes_frame(nes *machine, char *, size_t)
 	return (int)(nes_cycles(machine) - before);
 }
 
-extern "C" int nes_run_to(nes *machine, uint64_t target, char *, size_t)
+extern "C" int nes_run_to(nes *machine, uint64_t target, char *why, size_t cap)
 {
 	uint64_t before = nes_cycles(machine);
 	while (nes_cycles(machine) < target)
-		machine->cpu->Exec();
+		if (exec(machine, why, cap) < 0)
+			return -1;
 	return (int)(nes_cycles(machine) - before);
 }
 
@@ -498,9 +609,18 @@ extern "C" void nes_log_accesses(nes *machine, int on)
 extern "C" size_t nes_log_drain(nes *machine, nes_access *out, size_t cap)
 {
 	size_t n = std::min(cap, machine->log.size());
+	if (n == 0)
+		machine->dropped = 0;
 	std::copy(machine->log.begin(), machine->log.begin() + (long)n, out);
 	machine->log.erase(machine->log.begin(), machine->log.begin() + (long)n);
 	return n;
+}
+
+/* Kept until a drain finds the log already empty, so a caller draining in
+ * chunks reads it after the last one. */
+extern "C" uint64_t nes_log_dropped(const nes *machine)
+{
+	return machine->dropped;
 }
 
 extern "C" size_t nes_apu_log(nes *machine, nes_apu_write *out, size_t cap)
@@ -528,6 +648,17 @@ static int mapper_entry(const CartridgeState &state, const char *name)
 
 extern "C" size_t nes_mapper_regs(const nes *machine, uint8_t *out, size_t cap)
 {
+	if (machine->header.mapper == 2 || machine->header.mapper == 3) {
+		if (cap < 1)
+			return 0;
+		CartridgeState *state = new CartridgeState(machine->console->GetMapper()->GetState());
+		if (machine->header.mapper == 2)
+			out[0] = (uint8_t)(state->PrgMemoryOffset[0x80] / 16384);
+		else
+			out[0] = (uint8_t)(state->ChrMemoryOffset[0] / 8192);
+		delete state;
+		return 1;
+	}
 	if (machine->header.mapper != 1)
 		return 0;
 	CartridgeState *state = new CartridgeState(machine->console->GetMapper()->GetState());
