@@ -1,3 +1,13 @@
+hull (0.90-005) unstable; urgency=medium
+
+  * A secret's passphrase with no terminal to ask on -- an age: file's,
+    an exec: command's -- is asked of HULL_ASKPASS, as ssh asks
+    SSH_ASKPASS; hull-gui answers it in a password dialog.
+  * hull-gui -H ssh://HOST (or HULL_HOST) drives another host's core
+    over one shared ssh connection; the status bar names the host.
+
+ -- Nabeel Sowan <nabeel@vibes.se>  Sun, 13 Dec 2026 00:47:50 +0100
+
 hull (0.90-004) unstable; urgency=medium
 
   * hull-gui for a first machine: New offers to pull a missing image,
