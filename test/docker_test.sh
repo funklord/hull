@@ -92,10 +92,10 @@ expect 3 '^dtest$' run
 expect 3 "^uid=$(id -u):$(id -g)\$" run
 # (user ...) is the daemon's User, its root refused as the host's.
 conf asuser '(command "sh" "-c" "echo uid=$(id -u):$(id -g)") (user "4321:4322")'
-expect 0 '^uid=4321:4322$' run -f "$root/asuser.conf"
+expect 0 '^uid=4321:4322$' asuser
 conf tmpfsro '(command "sh" "-c" "echo x > /scratch/x && cat /scratch/x") (tmpfs "/scratch")' \
 	'(security (readonly_root true))'
-expect 0 '^x$' run -f "$root/tmpfsro.conf"
+expect 0 '^x$' tmpfsro
 # (stop_signal ...) is the daemon's StopSignal.
 conf stopq '(command "sh" "-c" "trap \"echo got-quit; exit 0\" QUIT; echo up; sleep 20 & wait")' \
 	'(stop_signal "SIGQUIT")'
@@ -113,13 +113,13 @@ grep -q 'got-quit' "$root/stopq.out" || fail 'a container stopped by (stop_signa
 # (hosts ...), (dns ...), (sysctls ...), (ulimits ...) as the daemon's.
 conf names '(command "sh" "-c" "grep db.internal /etc/hosts; grep -c 9.9.9.9 /etc/resolv.conf; cat /proc/sys/net/core/somaxconn; ulimit -n")' \
 	'(hosts "db.internal:10.0.0.5") (dns "9.9.9.9") (sysctls "net.core.somaxconn=1234") (ulimits "nofile=2048:4096")'
-expect 0 '^10.0.0.5' run -f "$root/names.conf"
-expect 0 '^1234$' run -f "$root/names.conf"
-expect 0 '^2048$' run -f "$root/names.conf"
+expect 0 '^10.0.0.5' names
+expect 0 '^1234$' names
+expect 0 '^2048$' names
 conf shm '(command "df" "-k" "/dev/shm") (shm_size "16M")'
-expect 0 '16384' run -f "$root/shm.conf"
+expect 0 '16384' shm
 conf asroot '(command "true") (user "root")'
-expect 125 'a container.s root is the host.s' run -f "$root/asroot.conf"
+expect 125 'a container.s root is the host.s' asroot
 cases=$((cases + 1))
 if (cd / && timeout 60 "$hull" run -f "$root/run.conf" 2>/dev/null) | grep -q '^to stderr$'; then
 	fail "stderr reached stdout" ""
