@@ -602,6 +602,55 @@ expect 0 "\\(path \"$long_dir/file\"\\)" "$hull" manifest show tarnames/ustar
 expect 0 '' "$hull" commit --tar "$root/gnu.tar" tarnames/gnu
 expect 0 "\\(path \"$long_dir/file\"\\)" "$hull" manifest show tarnames/gnu
 expect 0 "\\(target \"$long_dir/file\"\\)" "$hull" manifest show tarnames/gnu
+# A real system's tar, GNU tar's of `. ./boot`: a hard link, bzcat to
+# bzip2, committed as the file it names, where it was once left out and
+# the system missing bzcat; boot's tree given twice, one entry each, the
+# later, and said, where a build on it failed "boot: File exists"; and a
+# hard link to a file the tar does not hold refused.
+rm -rf "${root:?}/sys"
+mkdir -p "$root/sys/bin" "$root/sys/boot"
+printf 'bzip2\n' > "$root/sys/bin/bzip2"
+chmod 755 "$root/sys/bin/bzip2"
+ln "$root/sys/bin/bzip2" "$root/sys/bin/bzcat"
+printf 'kernel\n' > "$root/sys/boot/vmlinuz"
+tar --numeric-owner -cpf "$root/sys.tar" -C "$root/sys" . ./boot
+cases=$((cases + 1))
+tar -tvf "$root/sys.tar" | grep -qE '^h.* \./bin/bz(cat|ip2) link to \./bin/bz(ip2|cat)$' ||
+	fail "GNU tar gave no hard link to test with" "$(tar -tvf "$root/sys.tar")"
+cases=$((cases + 1))
+said=$(timeout 30 "$hull" commit --tar "$root/sys.tar" tarnames/sys 2>&1)
+[ $? = 0 ] && printf '%s\n' "$said" | grep -q '^hull: commit: boot: given twice, the later kept' &&
+	! printf '%s\n' "$said" | grep -q 'left out' ||
+	fail "a tar of hard links and a repeated name was not committed whole" "$said"
+timeout 30 "$hull" manifest show tarnames/sys > "$root/sys.view" 2>&1
+cases=$((cases + 1))
+bzip2_entry=$(grep -o '(kind reg) (mode 493) (object #[0-9a-f]*#) (owner [^"]*(path "bin/bzip2") (size 6)' "$root/sys.view")
+[ -n "$bzip2_entry" ] && grep -qF -- "$(printf '%s' "$bzip2_entry" | sed 's|bin/bzip2|bin/bzcat|')" "$root/sys.view" ||
+	fail "a hard link is not the file it names" "$(cat "$root/sys.view")"
+for once in '(path "boot")' '(path "boot/vmlinuz")'; do
+	cases=$((cases + 1))
+	[ "$(grep -oF -- "$once" "$root/sys.view" | wc -l)" = 1 ] ||
+		fail "a path the tar gave twice is not one entry: $once" "$(cat "$root/sys.view")"
+done
+rm -rf "${root:?}/sysout"
+expect 0 '' "$hull" materialize tarnames/sys "$root/sysout"
+cases=$((cases + 1))
+[ "$(cat "$root/sysout/bin/bzcat" 2>&1)" = bzip2 ] && [ -x "$root/sysout/bin/bzcat" ] &&
+	[ "$(cat "$root/sysout/boot/vmlinuz" 2>&1)" = kernel ] ||
+	fail "a hard link materialized is not its file" "$(ls -lR "$root/sysout" 2>&1)"
+chmod -R u+w "$root/sysout" 2>/dev/null
+rm -rf "${root:?}/sysout" "${root:?}/sys"
+timeout 30 python3 - "$root/dangling.tar" <<'PYEOF4'
+import sys, tarfile
+t = tarfile.open(sys.argv[1], "w", format=tarfile.GNU_FORMAT)
+i = tarfile.TarInfo("bin/bzcat")
+i.type, i.linkname, i.mode = tarfile.LNKTYPE, "bin/bzip2", 0o755
+t.addfile(i)
+t.close()
+PYEOF4
+expect 1 'commit: bin/bzcat: a hard link to a file the tar does not hold$' \
+	"$hull" commit --tar "$root/dangling.tar" tarnames/dangling
+expect 1 'no such ref' "$hull" manifest show tarnames/dangling
 
 # A pack (section 3.13): a stored tree as one file and back -- the same
 # bytes for the same tree, its manifest's hash printed and kept, a tree

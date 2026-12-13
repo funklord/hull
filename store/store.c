@@ -222,6 +222,8 @@ typedef struct item {
 	uint8_t      digest[32];  /* a regular file's object */
 	buf          xattrs;      /* `(6:xattrs ...)`, or empty */
 	int          root;        /* the class root's, whatever st_uid says */
+	char        *hardlink;    /* a tar's hard link: the path it names, until resolved */
+	size_t       order;       /* where the walk met it: a tar's later entry wins */
 } item;
 
 typedef struct walk {
@@ -247,6 +249,7 @@ static item *add_item(walk *w)
 		w->cap   = cap;
 	}
 	memset(&w->items[w->count], 0, sizeof w->items[0]);
+	w->items[w->count].order = w->count;
 	return &w->items[w->count++];
 }
 
@@ -502,6 +505,29 @@ static int owner_order(const void *a, const void *b)
 static int path_order(const void *a, const void *b)
 {
 	return strcmp(((const item *)a)->path, ((const item *)b)->path);
+}
+
+/* By path, and a path given twice by the order it was met in. */
+static int path_then_order(const void *a, const void *b)
+{
+	const item *x = a;
+	const item *y = b;
+	int         by_path = strcmp(x->path, y->path);
+
+	return by_path != 0 ? by_path : (x->order > y->order) - (x->order < y->order);
+}
+
+static int pointed_path_order(const void *a, const void *b)
+{
+	return strcmp((*(item *const *)a)->path, (*(item *const *)b)->path);
+}
+
+static void free_item(item *it)
+{
+	free(it->path);
+	free(it->target);
+	free(it->xattrs.data);
+	free(it->hardlink);
 }
 
 static int digest_order(const void *a, const void *b)
@@ -806,6 +832,83 @@ static void pax_xattrs(const pax_said *p, buf *out)
 		put_text(out, ")");
 }
 
+/* A tar's hard links, each the file it names: its object, mode, owner and
+ * xattrs, as extracting the tar makes it one inode with two names. One
+ * whose file the tar does not hold refuses the commit, a system missing
+ * a program being a fault found only when it runs -- unless `drop` left
+ * that file out, when the link is left out too, and said. 0, or -1 with
+ * `w->why`. */
+static int resolve_hardlinks(walk *w, const char *const *drop)
+{
+	item **files = NULL;
+	size_t file_count = 0u;
+	size_t kept = 0u;
+	int    any = 0;
+
+	for (size_t i = 0u; i < w->count && !any; i++)
+		any = w->items[i].hardlink != NULL;
+	if (!any)
+		return 0;
+	if ((files = malloc(w->count * sizeof *files)) == NULL) {
+		say(w->why, w->why_cap, "out of memory", NULL);
+		w->failed = 1;
+		return -1;
+	}
+	for (size_t i = 0u; i < w->count; i++)
+		if (w->items[i].hardlink == NULL)
+			files[file_count++] = &w->items[i];
+	qsort(files, file_count, sizeof *files, pointed_path_order);
+	for (size_t i = 0u; i < w->count; i++) {
+		item  *it = &w->items[i];
+		item   key = { .path = it->hardlink };
+		item  *keyed = &key;
+		item **found;
+
+		if (it->hardlink == NULL)
+			continue;
+		found = bsearch(&keyed, files, file_count, sizeof *files, pointed_path_order);
+		if (found == NULL || !S_ISREG((*found)->st.st_mode)) {
+			if (found == NULL && dropped(it->hardlink, drop)) {
+				fprintf(stderr, "hull: commit: %s: a hard link to %s, which is left out, "
+				        "left out\n", it->path, it->hardlink);
+				it->path[0] = '\0';
+				continue;
+			}
+			say(w->why, w->why_cap, it->path,
+			    found == NULL ? "a hard link to a file the tar does not hold"
+			                  : "a hard link to what is not a regular file");
+			free(files);
+			w->failed = 1;
+			return -1;
+		}
+		it->st = (*found)->st;
+		it->root = (*found)->root;
+		memcpy(it->digest, (*found)->digest, 32u);
+		it->xattrs.length = 0u;
+		if ((*found)->xattrs.length != 0u)
+			put(&it->xattrs, (*found)->xattrs.data, (*found)->xattrs.length);
+		if (it->xattrs.failed) {
+			say(w->why, w->why_cap, "out of memory", NULL);
+			free(files);
+			w->failed = 1;
+			return -1;
+		}
+		free(it->hardlink);
+		it->hardlink = NULL;
+	}
+	free(files);
+	/* Those left out, taken out. */
+	for (size_t i = 0u; i < w->count; i++) {
+		if (w->items[i].path[0] == '\0') {
+			free_item(&w->items[i]);
+			continue;
+		}
+		w->items[kept++] = w->items[i];
+	}
+	w->count = kept;
+	return 0;
+}
+
 /* The tar on `fd`, engine/tree.c's, into `w`'s items: its files into the
  * objects, each entry's owner as the tar gives it, 0 being root's. 0, or
  * -1 with `w->why`. */
@@ -903,7 +1006,7 @@ static int read_tar(hull_store *store, walk *w, int fd, const char *const *drop,
 			name[--length] = '\0';
 		if (length == 0u || dropped(name, drop) || !is_utf8(name) ||
 		    !(type == '0' || type == '5' || type == '2' || type == '6' || type == '3' ||
-		      type == '4')) {
+		      type == '4' || type == '1')) {
 			if (length != 0u && !dropped(name, drop))
 				fprintf(stderr, "hull: commit: %s: %s, left out\n", name,
 				        !is_utf8(name) ? "not UTF-8, which a manifest's path must be" :
@@ -940,6 +1043,22 @@ static int read_tar(hull_store *store, walk *w, int fd, const char *const *drop,
 			say(w->why, w->why_cap, "out of memory", NULL);
 			goto fail;
 		}
+		/* A hard link: the file it names, an entry before it, once the
+		 * whole tar is read (resolve_hardlinks). */
+		if (type == '1') {
+			char  *named = link;
+			size_t n;
+
+			while (named[0] == '.' && named[1] == '/')
+				named += 2;
+			n = strlen(named);
+			while (n > 0u && named[n - 1u] == '/')
+				named[--n] = '\0';
+			if ((it->hardlink = strdup(named)) == NULL) {
+				say(w->why, w->why_cap, "out of memory", NULL);
+				goto fail;
+			}
+		}
 		if (type == '0') {
 			int made = 0;
 
@@ -953,7 +1072,7 @@ static int read_tar(hull_store *store, walk *w, int fd, const char *const *drop,
 	}
 	pax_clear(&pax);
 	if (zeroes == 2)
-		return 0;
+		return resolve_hardlinks(w, drop);
 cut:
 	if (w->why[0] == '\0')
 		say(w->why, w->why_cap, "the tree's tar", "it ends before its end");
@@ -977,7 +1096,33 @@ static int finish_commit(hull_store *store, walk *wp, const char *arch, const ch
 	if (w.failed)
 		goto done;
 	if (w.count > 1u)
-		qsort(w.items, w.count, sizeof w.items[0], path_order);
+		qsort(w.items, w.count, sizeof w.items[0], path_then_order);
+	/* A path given twice -- a tar of `.` and `./boot` names boot's tree
+	 * twice -- is one entry, the later, as extracting the tar leaves it;
+	 * said, with the first such path. A directory's walk gives none. */
+	{
+		size_t kept = 0u;
+		size_t twice = 0u;  /* paths, not entries: one given three times is one */
+		size_t first = 0u;
+		size_t last = SIZE_MAX;
+
+		for (size_t i = 0u; i < w.count; i++) {
+			if (kept > 0u && strcmp(w.items[kept - 1u].path, w.items[i].path) == 0) {
+				free_item(&w.items[kept - 1u]);
+				w.items[kept - 1u] = w.items[i];
+				if (last != kept - 1u && twice++ == 0u)
+					first = kept - 1u;
+				last = kept - 1u;
+				continue;
+			}
+			w.items[kept++] = w.items[i];
+		}
+		w.count = kept;
+		if (twice != 0u)
+			fprintf(stderr, "hull: commit: %s: given twice, the later kept, as extracting "
+			        "the tar does%s\n", w.items[first].path,
+			        twice > 1u ? "; and other paths the same" : "");
+	}
 	if (extra != NULL && extra->node_count != 0u) {
 		size_t on_disk = w.count;
 
@@ -1072,11 +1217,8 @@ static int finish_commit(hull_store *store, walk *wp, const char *arch, const ch
 	    (ref == NULL || set_ref(store, ref, out->manifest, why, cap) == 0))
 		result = 0;
 done:
-	for (size_t i = 0u; i < w.count; i++) {
-		free(w.items[i].path);
-		free(w.items[i].target);
-		free(w.items[i].xattrs.data);
-	}
+	for (size_t i = 0u; i < w.count; i++)
+		free_item(&w.items[i]);
 	free(w.items);
 	free(manifest.data);
 	return result;
