@@ -4783,6 +4783,17 @@ within android
 expect 1 'android-sdk is there and was not fetched from these sha256s' env XDG_CONFIG_HOME="$root/srcconf" \
 	XDG_CACHE_HOME="$root/srccache" "$hull" android fetch 35
 expect 2 '^usage: ' env XDG_CACHE_HOME="$root/srccache" "$hull" android fetch ../x
+# `fetch playstore` is the android-playstore set, not a usage error; a
+# word that is neither a number nor playstore is a usage error. A user
+# file defining android-playstore within a set nobody names proves the
+# argument maps to that set, offline.
+mkdir -p "$root/srcconf/hull" "$root/srccache"
+printf '%s\n' '(sources (android-playstore (within "nobody") (directory "system-images/android-36")' \
+	'  (file (url "https://example.invalid/a.zip") (sha256 "0000000000000000000000000000000000000000000000000000000000000000") (into "google_apis_playstore"))))' \
+	> "$root/srcconf/hull/sources.conf"
+expect 1 'sources\.conf names no set nobody' env XDG_CONFIG_HOME="$root/srcconf" \
+	XDG_CACHE_HOME="$root/srccache" "$hull" android fetch playstore
+expect 2 '^usage: ' env XDG_CACHE_HOME="$root/srccache" "$hull" android fetch bogus
 rm -rf "$root/srcconf" "$root/srccache"
 
 # (ssh true) on chroot where the image has no sshd: the dropbear `hull sshd

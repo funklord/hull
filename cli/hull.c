@@ -154,7 +154,7 @@ static void usage(FILE *out)
 	      "       hull virtualbox fetch\n"
 	      "       hull esp fetch\n"
 	      "       hull 86box fetch\n"
-	      "       hull android fetch [35|29] | hull cuttlefish fetch [arm64]\n"
+	      "       hull android fetch [35|29|playstore] | hull cuttlefish fetch [arm64]\n"
 	      "       hull export --bootable -f FILE [NAME] IMAGE|X.ova\n"
 	      "       hull build [-f FILE] [--check] REF\n"
 	      "       hull ps | hull stop [--timeout S | --save | --power-cut] ID | hull logs [-f] ID | hull attach ID\n"
@@ -11213,12 +11213,14 @@ int main(int argc, char **argv)
 	if ((strcmp(command, "android") == 0 || strcmp(command, "cuttlefish") == 0) && argc >= 3 &&
 	    strcmp(argv[2], "fetch") == 0 &&
 	    (argc == 3 || (argc == 4 && (strcmp(command, "cuttlefish") == 0 ? strcmp(argv[3], "arm64") == 0 :
-	                                 argv[3][0] != '\0' && strlen(argv[3]) < 8u &&
-	                                 strspn(argv[3], "0123456789") == strlen(argv[3]))))) {
+	                                 strcmp(argv[3], "playstore") == 0 ||
+	                                 (argv[3][0] != '\0' && strlen(argv[3]) < 8u &&
+	                                  strspn(argv[3], "0123456789") == strlen(argv[3])))))) {
 		char why[4400] = "";
 		char set[32];
 
-		/* Another Android, by its API level: the set android-35. */
+		/* Another Android, by its API level (android-35) or the Play
+		 * Store image (android-playstore). */
 		snprintf(set, sizeof set, "%s%s%s", command, argc == 4 ? "-" : "", argc == 4 ? argv[3] : "");
 
 		if (hull_sources_fetch(set, why, sizeof why) != 0) {
