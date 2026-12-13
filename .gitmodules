@@ -4,3 +4,7 @@
 [submodule "qtkit"]
 	path = qtkit
 	url = https://github.com/funklord/qtkit.git
+[submodule "mesen2"]
+	path = mesen2
+	url = https://github.com/SourMesen/Mesen2
+	ignore = dirty

@@ -456,7 +456,7 @@ TEST_BINS = $(BUILD_DIR)/test/sexpr_test $(BUILD_DIR)/test/framing_test \
 CPPFLAGS += -I. -Isexpr -Iagent -Ispec -Iplan -Iengine -Istore -Ioci -Icli -Icore -I$(GEN_DIR) -I$(SITU_RUNTIME)
 
 .PHONY: esp-qemu-lora check-tsan qemu-emmc
-.PHONY: all install uninstall deb deb-clean screenshots gui check-gui kernel limine nss root install-root check check-docker check-pc check-android check-cuttlefish check-hw check-broker check-broker-wire check-virtiofs check-images check-legacy check-windows kernel-check kernel-cves check-remote check-qemu check-screen check-86box check-arm64-host check-riscv64-host check-s390x-host check-ppc64le-host check-root check-systemd check-vfio check-disk check-usb check-usbredir check-vhost vhost-device dosemu2 cross-ppc64le qemu-ppc check-board check-sanitize sanitize-run check-fuzz check-flip test vectors style style-source style-tool style-docs contract hooks clean help install-nss install-apparmor FORCE
+.PHONY: all install uninstall deb deb-clean screenshots gui check-gui kernel limine nss root install-root check check-docker check-pc check-android check-cuttlefish check-hw check-broker check-broker-wire check-virtiofs check-images check-legacy check-windows kernel-check kernel-cves check-remote check-qemu check-screen check-86box check-arm64-host check-riscv64-host check-s390x-host check-ppc64le-host check-root check-systemd check-vfio check-disk check-usb check-usbredir check-vhost vhost-device dosemu2 cross-ppc64le qemu-ppc check-board check-sanitize sanitize-run check-fuzz check-flip mesen-core test vectors style style-source style-tool style-docs contract hooks clean help install-nss install-apparmor FORCE
 
 # The software: hull, and the agent its vm and emu engines boot. The NSS
 # module is a helper beside it, which nothing in hull needs to run and
@@ -825,6 +825,19 @@ $(QEMU_EMMC_BIN): $(QEMU_EMMC_TAR)
 		--target-list=x86_64-softmmu,aarch64-softmmu --disable-werror --disable-docs > configure.log
 	ninja -C '$(QEMU_EMMC_DIR)/build' -j $(ESP_QEMU_JOBS) qemu-system-x86_64 qemu-system-aarch64
 	touch '$@'
+
+# The vendored Mesen2 NES core (project.md 5.0 nes), built as a native
+# shared library with clang and SDL2 and no .NET -- Mesen's own `core`
+# target builds exactly InteropDLL/obj.PLATFORM/MesenCore.so, the UI
+# (which needs dotnet) left out. Not in the default build: the
+# engine/nes.c wrapper that loads it over nes.h is not written yet, so
+# this is opt-in, `make mesen-core`. GPL-3 (the holder's choice); it
+# stays out of process from respec.
+MESEN_PLATFORM ?= linux-x64
+MESEN_CORE      = mesen2/InteropDLL/obj.$(MESEN_PLATFORM)/MesenCore.so
+mesen-core:
+	$(MAKE) -C mesen2 core
+	@echo "built $(MESEN_CORE)"
 
 kernel-cves: $(KERNEL_BIN)
 	if [ -d '$(KERNEL_VULNS)/.git' ]; then \
