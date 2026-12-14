@@ -456,7 +456,7 @@ TEST_BINS = $(BUILD_DIR)/test/sexpr_test $(BUILD_DIR)/test/framing_test \
 CPPFLAGS += -I. -Isexpr -Iagent -Ispec -Iplan -Iengine -Istore -Ioci -Icli -Icore -I$(GEN_DIR) -I$(SITU_RUNTIME)
 
 .PHONY: esp-qemu-lora check-tsan qemu-emmc
-.PHONY: all install uninstall deb deb-clean screenshots gui check-gui kernel limine nss root install-root check check-docker check-pc check-android check-cuttlefish check-hw check-broker check-broker-wire check-virtiofs check-images check-legacy check-windows kernel-check kernel-cves check-remote check-qemu check-screen check-86box check-arm64-host check-riscv64-host check-s390x-host check-ppc64le-host check-root check-systemd check-vfio check-disk check-usb check-usbredir check-vhost vhost-device dosemu2 cross-ppc64le qemu-ppc check-board check-sanitize sanitize-run check-fuzz check-flip check-nes hull-nes mesen-core test vectors style style-source style-tool style-docs contract hooks clean help install-nss install-apparmor FORCE
+.PHONY: all install uninstall deb deb-clean screenshots gui check-gui kernel limine nss root install-root check check-docker check-pc check-android check-cuttlefish check-hw check-broker check-broker-wire check-virtiofs check-images check-legacy check-windows kernel-check kernel-cves check-remote check-qemu check-screen check-86box check-arm64-host check-riscv64-host check-s390x-host check-ppc64le-host check-root check-systemd check-vfio check-disk check-usb check-usbredir check-vhost vhost-device dosemu2 cross-ppc64le qemu-ppc check-board check-sanitize sanitize-run check-fuzz check-flip check-nes hull-nes mesen-core test vectors style style-source style-tool style-docs contract hooks clean help install-nss install-nes install-apparmor FORCE
 
 # The software: hull, and the agent its vm and emu engines boot. The NSS
 # module is a helper beside it, which nothing in hull needs to run and
@@ -646,6 +646,7 @@ help:
 	@echo '  uninstall what install wrote, by name'
 	@echo '  deb       Debian packages of hull and hull-gui, into DEB_DIR (build/deb)'
 	@echo '  screenshots  the README'"'"'s picture of hull-gui, from this build, into doc/screenshot'
+	@echo '  install-nes  hull-nes and the GPL-3 core it links, under PREFIX (not in install)'
 	@echo '  install-nss  as root: libnss_hull.so.2 into NSS_LIBDIR, for *.hull names'
 	@echo '  install-apparmor  as root: a profile letting hull make user namespaces'
 	@echo '  install-root  as root: hull-root setuid into ROOT_HELPER, and its listing'"'"'s'
@@ -1057,7 +1058,7 @@ uninstall:
 	@case '$(HULL_LIBEXEC)' in /?*/hull) ;; \
 	*) echo "uninstall: refusing HULL_LIBEXEC '$(HULL_LIBEXEC)', not /.../hull" >&2; exit 1 ;; esac
 	rm -f '$(DESTDIR)$(PREFIX)/bin/hull' '$(DESTDIR)$(PREFIX)/bin/hull-gui' \
-	    '$(DESTDIR)$(PREFIX)/bin/hull-tui' \
+	    '$(DESTDIR)$(PREFIX)/bin/hull-tui' '$(DESTDIR)$(PREFIX)/bin/hull-nes' \
 	    '$(DESTDIR)$(PREFIX)/share/man/man1/hull.1' '$(DESTDIR)$(PREFIX)/share/man/man1/hull-gui.1' \
 	    '$(DESTDIR)$(PREFIX)/share/man/man1/hull-tui.1' \
 	    '$(DESTDIR)$(PREFIX)/share/applications/$(GUI_ID).desktop' \
@@ -1066,7 +1067,7 @@ uninstall:
 		echo "rm -f $(DESTDIR)$(PREFIX)/share/icons/hicolor/$${n}x$${n}/apps/$(GUI_ID).png"; \
 		rm -f '$(DESTDIR)$(PREFIX)'/share/icons/hicolor/$${n}x$${n}/apps/$(GUI_ID).png; \
 	done
-	@for f in $(INSTALL_FILES) hull-gui; do \
+	@for f in $(INSTALL_FILES) hull-gui hull-nes MesenCore.so; do \
 		echo "rm -f $(DESTDIR)$(HULL_LIBEXEC)/$$f"; rm -f '$(DESTDIR)$(HULL_LIBEXEC)'/$$f; \
 	done
 	@for d in $(INSTALL_DIRS); do \
@@ -1239,8 +1240,20 @@ hull-nes: $(HULL_NES)
 $(BUILD_DIR)/nes/main.o: nes/main.c
 	@mkdir -p '$(@D)'
 	$(CC) $(CPPFLAGS) $(shell sdl2-config --cflags) $(HOST_CFLAGS) $(WARNINGS) $(DEPFLAGS) -c -o $@ $<
+# $ORIGIN first, so the copy install-nes puts beside its MesenCore.so
+# loads that one and never the build tree's.
 $(HULL_NES): $(BUILD_DIR)/nes/main.o $(BUILD_DIR)/nes/nes.o $(BUILD_DIR)/nes/ines.o | mesen-core
-	$(MESEN_CXX) $(HOST_CFLAGS) -o $@ $^ $(MESEN_LINK) $(shell sdl2-config --libs) -pthread
+	$(MESEN_CXX) $(HOST_CFLAGS) -o $@ $^ -Wl,-rpath,'$$ORIGIN' $(MESEN_LINK) $(shell sdl2-config --libs) -pthread
+
+# install-nes: hull-nes and the core it links, MesenCore.so, beside hull
+# in HULL_LIBEXEC, with bin/hull-nes a link to it -- on PATH, where respec
+# and (backend nes) look for it. Its own target, as hull-nes is: the core
+# is GPL-3, and `install` and the package carry none of it (#nes).
+install-nes: $(HULL_NES)
+	install -D -m 0755 '$(HULL_NES)' '$(DESTDIR)$(HULL_LIBEXEC)/hull-nes'
+	install -D -m 0644 '$(MESEN_CORE)' '$(DESTDIR)$(HULL_LIBEXEC)/MesenCore.so'
+	install -d '$(DESTDIR)$(PREFIX)/bin'
+	ln -sf '$(HULL_LIBEXEC)/hull-nes' '$(DESTDIR)$(PREFIX)/bin/hull-nes'
 
 $(BUILD_DIR)/test/nes_conformance_test: $(BUILD_DIR)/test/nes_conformance_test.o $(BUILD_DIR)/nes/nes.o $(BUILD_DIR)/nes/ines.o | mesen-core
 	$(MESEN_CXX) $(HOST_CFLAGS) -o $@ $^ $(MESEN_LINK) -pthread

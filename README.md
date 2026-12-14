@@ -202,6 +202,7 @@ reason, and where one exists, the `--accept` token that takes it anyway).
 | `docker` | ns | namespaces | the host's | a Docker daemon | written, optional |
 | `dosbox` | dos | full PC emulation | DOS | dosbox | written |
 | `dosemu` | dos | DOS on the host's CPU | FreeDOS (fdpp) | dosemu2 | written |
+| `nes` | console | a NES and its cartridge, Mesen2's core | none | `make install-nes`: SDL2, clang, the vendored Mesen2 | written |
 | `qemu-pc` | pc | a whole PC, by KVM or emulated | the guest's own | qemu | written |
 | `virtualbox` | vm | hardware virtualization, inside a qemu vm | its own | VirtualBox's `vboxdrv`, `/dev/kvm`, `hull virtualbox fetch` | written |
 | `virtualbox-pc` | pc | a whole PC under VirtualBox, inside a qemu vm | the guest's own | as `virtualbox`; `(backend virtualbox)` with a PC's media | written |
@@ -593,6 +594,23 @@ from a directory and scripted like any other machine.
 - A disc with a `media.conf` is projected: its files made an ISO image,
   its audio tracks played from beside it, on DOSBox. Its copy-protection
   quirks are not replayed by either emulator, so such a disc is refused.
+
+## nes — a NES cartridge, played or held to the hardware
+
+`(backend nes)` runs a game from a directory: `(command "GAME.nes")`
+names its ROM there. The engine runs `hull-nes`, hull's program around
+the vendored Mesen2 core, as a child of its own; `hull-nes` alone speaks
+s-expressions on stdin and stdout, for a program that drives the console
+an instruction at a time and reads its whole state.
+
+| | |
+|---|---|
+| Install | `make install-nes`: `hull-nes` and `MesenCore.so` into `PREFIX`, apart from `install` because the core is GPL-3 |
+| Screen | `(display window)`, an SDL window, the keyboard pad 1 (arrows, X for A, Z for B, Enter, Right Shift); without one it runs unseen |
+| Scripted | `(command "GAME.nes" --frames 600 --screenshot end.ppm)`: played that long, its last picture written in the directory |
+| Mappers | NROM, MMC1, UxROM and CNROM are held by the tests; Mesen plays the rest |
+| Held to | nestest, instruction by instruction, and blargg's CPU and PPU timing ROMs (`make check-nes`) |
+| Refused | network, volumes, ports, SSH, `hull exec` |
 
 ## android-emulator — an Android phone
 

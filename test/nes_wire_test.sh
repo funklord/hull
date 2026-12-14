@@ -121,6 +121,18 @@ colours=$(tail -c 184320 "$dir/shot.ppm" 2>/dev/null | od -An -v -tx1 -w3 | sort
 check "the picture is the backdrop, \$21 as \$64B0FF" "$colours" '^64b0ff$'
 check "the screenshot is 256 by 240" "$(head -c 15 "$dir/shot.ppm" 2>/dev/null | tr '\n' ' ')" '^P6 256 240 255 $'
 
+# Installed (make install-nes): hull-nes beside a copy of its core, as in
+# HULL_LIBEXEC, loads that copy by $ORIGIN, not the build tree's.
+core=$(ldd "$abs_nes" | awk '$1 == "MesenCore.so" { print $3 }')
+mkdir -p "$dir/libexec"
+cp "$abs_nes" "$core" "$dir/libexec/"
+check "an installed hull-nes loads the core beside it" \
+	"$(ldd "$dir/libexec/hull-nes" | awk '$1 == "MesenCore.so" { print $3 }')" \
+	"^$(realpath "$dir/libexec")/MesenCore.so\$"
+installed=$(realpath "$dir/libexec/hull-nes")
+out=$(cd / && printf '' | timeout 60 "$installed" "$abs_rom" 2>&1)
+check "and starts" "$out" '^\(ready '
+
 rm -rf "${dir:?}"
 printf 'nes_wire_test: %d cases, %d failed\n' "$cases" "$failures"
 [ "$failures" -eq 0 ]

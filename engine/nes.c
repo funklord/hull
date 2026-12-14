@@ -12,7 +12,7 @@
  * under SDL's dummy video, a machine with no screen that plays on until
  * --frames or `hull stop`. Its sound is none yet.
  *
- * hull-nes is looked for on the core's PATH (`make hull-nes` builds it).
+ * hull-nes is looked for on the core's PATH (`make install-nes` puts it there).
  */
 
 #define _GNU_SOURCE
@@ -352,8 +352,8 @@ static hull_status nes_start(hull_core *core, hull_machine *m, hull_error *error
 			_exit(126);
 		close_range(3u, ~0u, 0);
 		exec_child(m);
-		dprintf(2, "hull-nes, which a nes machine needs (make hull-nes, then put it on "
-		        "PATH): %s\n", strerror(errno));
+		dprintf(2, "hull-nes, which a nes machine needs (make install-nes, or make "
+		        "hull-nes and put it on PATH): %s\n", strerror(errno));
 		_exit(127);
 	}
 	if (pthread_create(&m->reader, NULL, read_workload, m) != 0) {
