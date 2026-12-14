@@ -1250,7 +1250,10 @@ $(BUILD_DIR)/nes/main.o: nes/main.c
 	$(CC) $(CPPFLAGS) $(shell sdl2-config --cflags) $(HOST_CFLAGS) $(WARNINGS) $(DEPFLAGS) -c -o $@ $<
 # $ORIGIN first, so the copy install-nes puts beside its MesenCore.so
 # loads that one and never the build tree's.
-$(HULL_NES): $(BUILD_DIR)/nes/main.o $(BUILD_DIR)/nes/nes.o $(BUILD_DIR)/nes/ines.o | mesen-core
+$(BUILD_DIR)/play/serve.o: play/serve.c play/serve.h
+	@mkdir -p '$(@D)'
+	$(CC) $(CPPFLAGS) $(HOST_CFLAGS) $(WARNINGS) $(DEPFLAGS) -c -o $@ $<
+$(HULL_NES): $(BUILD_DIR)/nes/main.o $(BUILD_DIR)/nes/nes.o $(BUILD_DIR)/nes/ines.o $(BUILD_DIR)/play/serve.o | mesen-core
 	$(MESEN_CXX) $(HOST_CFLAGS) $(LDFLAGS) -o $@ $^ -Wl,-rpath,'$$ORIGIN' -L'$(MESEN_LIBDIR)' -l:MesenCore.so \
 		$(HULL_NES_RPATH_FLAG) $(shell sdl2-config --libs) -pthread
 
@@ -1277,7 +1280,7 @@ $(BUILD_DIR)/test/iso_test: $(TEST_ISO_OBJS) $(BUILD_DIR)/engine/iso.o $(GEN_DIR
 
 -include $(SEXPR_OBJS:.o=.d) $(AGENT_OBJS:.o=.d) $(SPEC_OBJS:.o=.d) $(PLAN_OBJS:.o=.d) \
          $(ENGINE_OBJS:.o=.d) $(STORE_OBJS:.o=.d) $(OCI_OBJS:.o=.d) $(CLI_OBJS:.o=.d) $(CORE_OBJS:.o=.d) \
-         $(TEST_OBJS:.o=.d) $(BUILD_DIR)/nes/ines.d $(BUILD_DIR)/nes/nes.d $(BUILD_DIR)/nes/main.d $(BUILD_DIR)/test/nes_conformance_test.d $(BUILD_DIR)/test/nes_test.d \
+         $(TEST_OBJS:.o=.d) $(BUILD_DIR)/nes/ines.d $(BUILD_DIR)/nes/nes.d $(BUILD_DIR)/nes/main.d $(BUILD_DIR)/play/serve.d $(BUILD_DIR)/test/nes_conformance_test.d $(BUILD_DIR)/test/nes_test.d \
          $(BUILD_DIR)/agent/agent.d
 
 # --- checks -----------------------------------------------------------------

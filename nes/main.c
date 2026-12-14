@@ -73,6 +73,7 @@
 #include <SDL.h>
 
 #include "nes.h"
+#include "../play/serve.h"
 
 /* A request: its word and up to two arguments, each a word, a number or
  * a string (the string kept in place, unescaped -- only hex is sent). */
@@ -511,195 +512,40 @@ static int battery_write(nes *m, battery *b)
 	return ok ? 0 : -1;
 }
 
-/* --view's viewers. */
-enum { VIEWERS = 8, FRAME_BYTES = 256 * 240 * 3 };
-
-typedef struct viewer {
-	int     fd;                 /* -1: a free slot */
-	uint8_t held;               /* its pad 1 buttons */
-	size_t  sent;               /* of the frame under way; FRAME_BYTES: none */
-	size_t  header;             /* of the header line, still to send */
-} viewer;
+/* --view and --sound (play/serve.h): a viewer's bytes are pad 1's
+ * buttons as it holds them, the last byte the one that counts; a viewer
+ * that goes lets go of its own. */
+enum { FRAME_BYTES = 256 * 240 * 3 };
 
 static const char view_header[] = "hull-nes view 1 256 240 rgb\n";
-
-static int view_listen(const char *path)
-{
-	struct sockaddr_un at;
-	struct stat        st;
-	int                fd;
-
-	if (strlen(path) >= sizeof at.sun_path) {
-		fprintf(stderr, "hull-nes: %s is too long for a socket's path\n", path);
-		return -1;
-	}
-	/* A socket left by a run that was killed; nothing else is removed. */
-	if (lstat(path, &st) == 0 && S_ISSOCK(st.st_mode))
-		unlink(path);
-	memset(&at, 0, sizeof at);
-	at.sun_family = AF_UNIX;
-	memcpy(at.sun_path, path, strlen(path) + 1);
-	fd = socket(AF_UNIX, SOCK_STREAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0);
-	if (fd < 0 || bind(fd, (struct sockaddr *)&at, sizeof at) != 0 || listen(fd, VIEWERS) != 0) {
-		fprintf(stderr, "hull-nes: cannot serve views at %s: %s\n", path, strerror(errno));
-		if (fd >= 0)
-			close(fd);
-		return -1;
-	}
-	return fd;
-}
-
-/* New viewers taken, what each holds read, and the frame sent on to
- * those that have finished the last. Returns the buttons they hold. */
-static uint8_t view_serve(int listener, viewer *v, const uint8_t *rgb, int changed)
-{
-	uint8_t held = 0;
-	int     fd;
-
-	while (listener >= 0 && (fd = accept4(listener, NULL, NULL, SOCK_NONBLOCK | SOCK_CLOEXEC)) >= 0) {
-		int i = 0;
-		while (i < VIEWERS && v[i].fd >= 0)
-			i++;
-		if (i == VIEWERS) {
-			close(fd);
-			continue;
-		}
-		v[i] = (viewer){ fd, 0, 0, sizeof view_header - 1 };
-	}
-	for (int i = 0; i < VIEWERS; i++) {
-		uint8_t in[64];
-		ssize_t n;
-		int     gone = 0;
-
-		if (v[i].fd < 0)
-			continue;
-		while ((n = read(v[i].fd, in, sizeof in)) > 0)
-			v[i].held = in[n - 1];
-		if (n == 0 || (n < 0 && errno != EAGAIN && errno != EINTR))
-			gone = 1;
-		while (!gone && v[i].header > 0) {
-			n = send(v[i].fd, view_header + sizeof view_header - 1 - v[i].header, v[i].header,
-			         MSG_NOSIGNAL);
-			if (n > 0)
-				v[i].header -= (size_t)n;
-			else if (n < 0 && errno != EAGAIN && errno != EINTR)
-				gone = 1;
-			else
-				break;
-		}
-		/* A new viewer is sent the frame as it stands, changed or not. */
-		if (!gone && v[i].header == 0 && v[i].sent == FRAME_BYTES && changed)
-			v[i].sent = 0;
-		while (!gone && v[i].header == 0 && v[i].sent < FRAME_BYTES) {
-			n = send(v[i].fd, rgb + v[i].sent, FRAME_BYTES - v[i].sent, MSG_NOSIGNAL);
-			if (n > 0)
-				v[i].sent += (size_t)n;
-			else if (n < 0 && errno != EAGAIN && errno != EINTR)
-				gone = 1;
-			else
-				break;
-		}
-		if (gone) {
-			close(v[i].fd);
-			v[i].fd = -1;
-			continue;
-		}
-		held |= v[i].held;
-	}
-	return held;
-}
-
-/* --sound's listeners: what of a frame's samples one could not take yet. */
-typedef struct listener {
-	int     fd;                 /* -1: a free slot */
-	size_t  header;             /* of the header line, still to send */
-	uint8_t rest[8192];
-	size_t  resting;
-} listener;
-
 static const char sound_header[] = "hull-nes sound 1 48000 2 s16le\n";
 
-static int send_some(int fd, const void *data, size_t length, size_t *sent)
-{
-	ssize_t n = send(fd, data, length, MSG_NOSIGNAL | MSG_DONTWAIT);
+static uint8_t viewers_held[PLAY_CLIENTS];
 
-	if (n >= 0) {
-		*sent = (size_t)n;
-		return 0;
-	}
-	*sent = 0;
-	return errno == EAGAIN || errno == EINTR ? 0 : -1;
+static void viewer_input(void *context, int i, const uint8_t *bytes, size_t length)
+{
+	(void)context;
+	viewers_held[i] = bytes[length - 1];
 }
 
-static void sound_serve(int sounds, listener *l, const int16_t *samples, size_t count)
+static void viewer_gone(void *context, int i)
 {
-	const uint8_t *bytes = (const uint8_t *)samples;
-	const size_t   length = count * sizeof samples[0];
-	int            fd;
-
-	while (sounds >= 0 && (fd = accept4(sounds, NULL, NULL, SOCK_NONBLOCK | SOCK_CLOEXEC)) >= 0) {
-		int i = 0;
-		while (i < VIEWERS && l[i].fd >= 0)
-			i++;
-		if (i == VIEWERS) {
-			close(fd);
-			continue;
-		}
-		l[i].fd = fd;
-		l[i].header = sizeof sound_header - 1;
-		l[i].resting = 0;
-	}
-	for (int i = 0; i < VIEWERS; i++) {
-		size_t sent;
-		int    gone = 0;
-
-		if (l[i].fd < 0)
-			continue;
-		if (l[i].header > 0) {
-			gone = send_some(l[i].fd, sound_header + sizeof sound_header - 1 - l[i].header,
-			                 l[i].header, &sent) != 0;
-			l[i].header -= sent;
-		}
-		if (!gone && l[i].header == 0 && l[i].resting > 0) {
-			gone = send_some(l[i].fd, l[i].rest, l[i].resting, &sent) != 0;
-			memmove(l[i].rest, l[i].rest + sent, l[i].resting - sent);
-			l[i].resting -= sent;
-		}
-		/* This frame's, whole, only to one with nothing left over. */
-		if (!gone && l[i].header == 0 && l[i].resting == 0 && length > 0) {
-			gone = send_some(l[i].fd, bytes, length, &sent) != 0;
-			if (!gone && sent < length && length - sent <= sizeof l[i].rest) {
-				memcpy(l[i].rest, bytes + sent, length - sent);
-				l[i].resting = length - sent;
-			} else if (!gone && sent < length) {
-				gone = 1;      /* cannot keep the sample whole */
-			}
-		}
-		if (gone) {
-			close(l[i].fd);
-			l[i].fd = -1;
-		}
-	}
+	(void)context;
+	viewers_held[i] = 0;
 }
 
 static int play(nes *m, long frames, const char *screenshot, battery *save, const char *view,
                 const char *sound)
 {
-	static uint8_t rgb[FRAME_BYTES], last[FRAME_BYTES];
-	static listener hearers[VIEWERS];
-	viewer viewers[VIEWERS];
-	int    listener = -1;
-	int    sounds = -1;
+	static uint8_t rgb[FRAME_BYTES];
+	static play_view  views;
+	static play_sound sounds;
 
-	for (int i = 0; i < VIEWERS; i++) {
-		viewers[i].fd = -1;
-		hearers[i].fd = -1;
-	}
-	if (sound && (sounds = view_listen(sound)) < 0)
-		sound = NULL;
 	/* A socket that cannot be served costs the views, not the game. */
-	if (view && (listener = view_listen(view)) < 0)
-		view = NULL;
+	play_sound_open(&sounds, "hull-nes", sound, sound_header);
+	play_view_open(&views, "hull-nes", view, view_header, FRAME_BYTES);
+	views.input = viewer_input;
+	views.gone = viewer_gone;
 	static uint32_t picture[256 * 240];
 	static int16_t  samples[2 * 48000];
 	char why[256];
@@ -734,7 +580,7 @@ static int play(nes *m, long frames, const char *screenshot, battery *save, cons
 		want.samples = 1024;
 		speaker = SDL_OpenAudioDevice(NULL, 0, &want, &have, 0);
 	}
-	if (speaker || sounds >= 0)
+	if (speaker || sounds.listener >= 0)
 		nes_audio(m, 1);
 	if (speaker) {
 		SDL_PauseAudioDevice(speaker, 0);
@@ -769,29 +615,23 @@ static int play(nes *m, long frames, const char *screenshot, battery *save, cons
 			break;
 		}
 		nes_picture(m, picture);
-		if (listener >= 0) {
-			int busy = 0, changed;
+		if (views.listener >= 0) {
 			for (size_t i = 0; i < 256 * 240; i++) {
 				rgb[3 * i]     = (uint8_t)(picture[i] >> 16);
 				rgb[3 * i + 1] = (uint8_t)(picture[i] >> 8);
 				rgb[3 * i + 2] = (uint8_t)picture[i];
 			}
-			/* `last` is what viewers are sent from, so it is not
-			 * changed under one still part-way through it: that frame
-			 * is dropped and the next compared again. */
-			for (int i = 0; i < VIEWERS; i++)
-				busy |= viewers[i].fd >= 0 && viewers[i].sent > 0 && viewers[i].sent < FRAME_BYTES;
-			changed = !busy && memcmp(rgb, last, sizeof rgb) != 0;
-			if (changed)
-				memcpy(last, rgb, sizeof rgb);
-			viewed = view_serve(listener, viewers, last, changed);
+			play_view_frame(&views, rgb);
+			viewed = 0;
+			for (int i = 0; i < PLAY_CLIENTS; i++)
+				viewed |= viewers_held[i];
 		}
 		if (count % 300 == 299)       /* about five seconds */
 			battery_write(m, save);
 		size_t n = 0;
-		if (speaker || sounds >= 0) {
+		if (speaker || sounds.listener >= 0) {
 			n = nes_audio_drain(m, samples, sizeof samples / sizeof samples[0]);
-			sound_serve(sounds, hearers, samples, n);
+			play_sound_frame(&sounds, samples, n);
 		}
 		if (speaker) {
 			/* Behind by more than a fifth of a second: drop, not lag. */
@@ -811,20 +651,8 @@ static int play(nes *m, long frames, const char *screenshot, battery *save, cons
 	}
 	if (battery_write(m, save) != 0)
 		status = 1;
-	for (int i = 0; i < VIEWERS; i++)
-		if (viewers[i].fd >= 0)
-			close(viewers[i].fd);
-	if (listener >= 0) {
-		close(listener);
-		unlink(view);
-	}
-	for (int i = 0; i < VIEWERS; i++)
-		if (hearers[i].fd >= 0)
-			close(hearers[i].fd);
-	if (sounds >= 0) {
-		close(sounds);
-		unlink(sound);
-	}
+	play_view_close(&views);
+	play_sound_close(&sounds);
 	if (screenshot) {
 		FILE *f = fopen(screenshot, "wb");
 		if (!f) {
