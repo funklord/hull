@@ -1,3 +1,11 @@
+hull (0.90-017) unstable; urgency=medium
+
+  * hull-gui's New makes an Apple II from its disk image.
+  * The Apple II's joystick: the Alt keys its Open and Solid Apple keys,
+    the keypad its stick, on its window, in hull-gui and over ssh.
+
+ -- Nabeel Sowan <nabeel@vibes.se>  Mon, 14 Dec 2026 18:21:50 +0100
+
 hull (0.90-016) unstable; urgency=medium
 
   * The Apple II: (backend apple2), a micro class, AppleWin's core in a
