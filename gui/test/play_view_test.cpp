@@ -223,6 +223,26 @@ int main(int argc, char **argv)
 		check(kept(dir.filePath("sent.a2desk")) == QByteArray("Ab\x03\x0d\x08\x1b!", 7),
 		      "keys are typed as an Apple II's codes, letting go says nothing, F1 is no key of its");
 		check(view.pad() == 0x00, "and no pad is sent");
+		/* Its joystick: Alt the Open Apple key, the keypad's arrows the
+		 * stick, a byte from $80 for each change; a main arrow stays a
+		 * key typed. */
+		key(&view, QEvent::KeyPress, Qt::Key_Alt);
+		{
+			QKeyEvent left(QEvent::KeyPress, Qt::Key_Left, Qt::KeypadModifier);
+			QApplication::sendEvent(&view, &left);
+			QKeyEvent repeat(QEvent::KeyRelease, Qt::Key_Left, Qt::KeypadModifier, QString(), true);
+			QApplication::sendEvent(&view, &repeat);
+		}
+		check(view.stick() == 0x05, "Alt and the keypad's left hold the button and the stick");
+		key(&view, QEvent::KeyRelease, Qt::Key_Alt);
+		{
+			QKeyEvent left(QEvent::KeyRelease, Qt::Key_Left, Qt::KeypadModifier);
+			QApplication::sendEvent(&view, &left);
+		}
+		check(view.stick() == 0x00, "and let go, they are released");
+		wait_for([&] { return kept(dir.filePath("sent.a2desk")).size() == 11; }, 3000);
+		check(kept(dir.filePath("sent.a2desk")).mid(7) == QByteArray("\x81\x85\x84\x80", 4),
+		      "each change one byte from $80, an autorepeat's release none");
 		view.show();
 		key(&view, QEvent::KeyPress, Qt::Key_Escape);
 		check(view.isVisible(), "a window of its own, Escape is the Apple II's and does not close it");

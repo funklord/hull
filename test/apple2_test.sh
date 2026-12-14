@@ -39,6 +39,9 @@ disk=$dir/boot.dsk
 
 python3 -I "$(dirname "$0")/apple2_boot_disk.py" "$disk" || { echo "apple2_test: no disk" >&2; exit 1; }
 abs_disk=$(realpath "$disk")
+python3 -I "$(dirname "$0")/apple2_boot_disk.py" --stick "$dir/stick.dsk" ||
+	{ echo "apple2_test: no stick disk" >&2; exit 1; }
+abs_stick=$dir/stick.dsk
 
 # run [FLAG...]: hull-apple2 booting the disk, requests from stdin, from
 # a directory of its own so anything it leaves is seen.
@@ -78,6 +81,17 @@ out=$(printf '(frames 120)\n(type "XYZ")\n(frames 10)\n(load "%s")\n(frame)\n(te
 	| run --disk1 "$abs_disk")
 check "a load puts the machine back as saved" "$out" '^\(text "HULL BOOT[^"]*" "AB +" '
 check "a bad blob is refused" "$out" '^\(error "\(load '
+
+# The joystick: the stick disk keeps the buttons ($C061, $C062, bit 7,
+# $80 while held) and both paddles (by the ROM's PREAD) at $0300.
+out=$(printf '(frames 120)\n(memory 768 4)\n(stick 1)\n(frames 5)\n(memory 768 4)\n(stick 2)\n(frames 5)\n(memory 768 4)\n(stick 4)\n(frames 10)\n(memory 768 4)\n(stick 40)\n(frames 10)\n(memory 768 4)\n(stick 0)\n(frames 10)\n(memory 768 4)\n(stick 99)\n' |
+	run --disk1 "$abs_stick")
+memory=$(printf '%s\n' "$out" | sed -n 's/^(memory "\(.*\)")$/\1/p' | tr '\n' ' ')
+check "the stick is centred and its buttons up until held" "$memory" '^00007f7f '
+check "(stick 1) holds the Open Apple key, (stick 2) the Solid" "$memory" '^00007f7f 80007f7f 00807f7f '
+check "the stick at its left, then its right and bottom" "$memory" ' 0000007f 0000ffff '
+check "and 0 lets go" "$memory" ' 00007f7f $'
+check "bits past the stick's are refused" "$out" '^\(error "\(stick N\)'
 
 out=$(printf '(insert 2 "%s")\n(insert 1 "%s/none.dsk")\n(insert 3 "x")\n(eject 1)\n(eject 2)\n' \
 	"$abs_disk" "$dir" | run --disk1 "$abs_disk")
@@ -174,6 +188,45 @@ check "then sends whole frames, the screen lit" "$out" '^frame 645120 lit [0-9]{
 check "text typed by control and a viewer's key reached the program" "$out" '^hi!'
 check "the sound socket says its format" "$out" '^sound hull-apple2 sound 1 44100 2 s16le$'
 check "the sockets are gone when it ends" "$(ls "$dir"/*.sock 2>/dev/null | wc -l)" '^0$'
+
+# A viewer holds the joystick by a byte from $80, and lets go by leaving.
+SDL_VIDEODRIVER=dummy SDL_AUDIODRIVER=dummy timeout 120 "$abs_apple2" --roms "$abs_roms" --window \
+	--frames 900 --disk1 "$abs_stick" --control "$dir/control.sock" --view "$dir/view.sock" \
+	>/dev/null 2>&1 &
+window=$!
+out=$(timeout 60 python3 - "$dir" <<'EOF'
+import os, socket, sys, time
+d = sys.argv[1]
+for _ in range(200):
+	if all(os.path.exists(f"{d}/{n}.sock") for n in ("control", "view")):
+		break
+	time.sleep(0.05)
+time.sleep(2.5)                      # the disk boots
+
+def ask(line):
+	c = socket.socket(socket.AF_UNIX)
+	c.connect(f"{d}/control.sock")
+	c.sendall(line.encode() + b"\n")
+	reply = b""
+	while not reply.endswith(b"\n"):
+		reply += c.recv(65536)
+	c.close()
+	return reply.decode().strip()
+
+v = socket.socket(socket.AF_UNIX)
+v.connect(f"{d}/view.sock")
+v.sendall(b"\x81")                   # button 0, held
+time.sleep(0.5)
+print("held", ask("(memory 768 1)"))
+v.close()
+time.sleep(0.5)
+print("gone", ask("(memory 768 1)"))
+EOF
+)
+kill "$window" 2>/dev/null
+wait "$window" 2>/dev/null
+check "a viewer's byte from \$80 holds the joystick" "$out" '^held \(memory "80"\)$'
+check "and its leaving lets go" "$out" '^gone \(memory "00"\)$'
 
 rm -rf "${dir:?}"
 echo "apple2_test: $cases cases, $failures failed"

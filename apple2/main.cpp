@@ -31,6 +31,10 @@
  *   (type "TEXT")             queued into the keyboard, a key each time
  *                             the program takes one; \n is Return
  *   (key N)                   one key as typed, N the Apple II's code
+ *   (stick N)                 the joystick held: N's bits 1 and 2 the
+ *                             buttons (the Open and Solid Apple keys), 4 8
+ *                             16 32 the stick at its left, right, top and
+ *                             bottom; 0 lets go
  *   (cpu)                     (cpu (pc N) (a N) (x N) (y N) (p N) (s N) (cycles N))
  *   (memory ADDR LENGTH)      main RAM, hex
  *   (text)                    the 40-column text screen, page 1, as 24 strings
@@ -51,8 +55,10 @@
  * Apple II's, its sound on the default device where one opens. --view
  * and --sound serve the picture and sound as hull-nes's do
  * (play/serve.h), the header "hull-apple2 view 1 W H rgb" and
- * "hull-apple2 sound 1 44100 2 s16le"; each byte a viewer writes is a
- * key typed. --control SOCKET takes the requests above from whoever
+ * "hull-apple2 sound 1 44100 2 s16le"; each byte a viewer writes below
+ * $80 is a key typed, and from $80 the joystick as it holds it, the low
+ * bits (stick N)'s. On the window the Alt keys are the Apple keys and
+ * the keypad, with Num Lock off, the stick. --control SOCKET takes the requests above from whoever
  * connects, between frames -- how `hull type` and `hull media change`
  * reach a running machine.
  *
@@ -218,7 +224,39 @@ void audio_sample(int16_t left, int16_t right)
 
 void input_poll() {}
 
-int16_t input_state(unsigned, unsigned, unsigned, unsigned) { return 0; }
+/* The joystick: its two buttons -- the Open and Solid Apple keys -- and
+ * its stick pushed to an edge, as STICK_ bits; what the window's keys, a
+ * (stick N) request and each viewer hold, joined. AppleWin reads it as a
+ * libretro joypad on port 0: A and B the buttons, the pad the stick. */
+enum {
+	STICK_BUTTON0 = 1, STICK_BUTTON1 = 2, STICK_LEFT = 4, STICK_RIGHT = 8, STICK_UP = 16,
+	STICK_DOWN = 32, STICK_ALL = 63
+};
+uint8_t stick_keys, stick_asked, stick_viewers[PLAY_CLIENTS];
+
+uint8_t stick_now()
+{
+	uint8_t held = uint8_t(stick_keys | stick_asked);
+	for (uint8_t v : stick_viewers)
+		held = uint8_t(held | v);
+	return held;
+}
+
+int16_t input_state(unsigned port, unsigned device, unsigned, unsigned id)
+{
+	if (port != 0 || device != RETRO_DEVICE_JOYPAD)
+		return 0;
+	const uint8_t held = stick_now();
+	switch (id) {
+	case RETRO_DEVICE_ID_JOYPAD_A:     return (held & STICK_BUTTON0) != 0;
+	case RETRO_DEVICE_ID_JOYPAD_B:     return (held & STICK_BUTTON1) != 0;
+	case RETRO_DEVICE_ID_JOYPAD_LEFT:  return (held & STICK_LEFT) != 0;
+	case RETRO_DEVICE_ID_JOYPAD_RIGHT: return (held & STICK_RIGHT) != 0;
+	case RETRO_DEVICE_ID_JOYPAD_UP:    return (held & STICK_UP) != 0;
+	case RETRO_DEVICE_ID_JOYPAD_DOWN:  return (held & STICK_DOWN) != 0;
+	default:                           return 0;
+	}
+}
 
 /* --- requests ----------------------------------------------------------- */
 
@@ -383,6 +421,13 @@ std::string answer(const request &r, bool &quit)
 		if (a.size() != 1 || !r.quoted[0])
 			return "(error \"(type \\\"TEXT\\\")\")";
 		hull_apple2_type(a[0].c_str());
+		return "(ok)";
+	}
+	if (r.word == "stick") {
+		if (a.size() != 1 || !number(a[0], n) || n > STICK_ALL)
+			return "(error \"(stick N): N the bits held, 1 and 2 the buttons, 4 8 16 32 left right "
+			       "up down\")";
+		stick_asked = uint8_t(n);
 		return "(ok)";
 	}
 	if (r.word == "key") {
@@ -551,11 +596,21 @@ void stop(int) { stopping = 1; }
 
 static const char sound_header[] = "hull-apple2 sound 1 44100 2 s16le\n";
 
-void viewer_typed(void *, int, const uint8_t *bytes, size_t length)
+/* A viewer's bytes: below $80 a key typed; from $80 the joystick as it
+ * holds it, the low six bits STICK_ bits. A viewer that goes lets go. */
+void viewer_typed(void *, int i, const uint8_t *bytes, size_t length)
 {
-	for (size_t i = 0; i < length; i++)
-		if (bytes[i] < 0x80)
-			hull_apple2_key(bytes[i]);
+	for (size_t at = 0; at < length; at++) {
+		if (bytes[at] < 0x80)
+			hull_apple2_key(bytes[at]);
+		else
+			stick_viewers[i] = uint8_t(bytes[at] & STICK_ALL);
+	}
+}
+
+void viewer_gone(void *, int i)
+{
+	stick_viewers[i] = 0;
 }
 
 /* A key from the window's keyboard, as the Apple II's code; 0 for none. */
@@ -589,7 +644,7 @@ int play(long frames, const char *screenshot, const char *view, const char *soun
 	play_sound_open(&sounds, "hull-apple2", sound, sound_header);
 	play_view_open(&views, "hull-apple2", view, view_header.c_str(), size_t(width) * height * 3);
 	views.input = viewer_typed;
-	views.gone = nullptr;
+	views.gone = viewer_gone;
 	if (control_path) {
 		ctl.listener = play_listen("hull-apple2", control_path);
 		ctl.path = ctl.listener >= 0 ? control_path : nullptr;
@@ -651,6 +706,18 @@ int play(long frames, const char *screenshot, const char *view, const char *soun
 				if (key)
 					hull_apple2_key(key);
 			}
+		}
+		/* The Alt keys are the Apple keys, as on AppleWin's own window;
+		 * the keypad, with Num Lock off so it types nothing, the stick. */
+		{
+			const Uint8 *down = SDL_GetKeyboardState(nullptr);
+			const bool   pad = !(SDL_GetModState() & KMOD_NUM);
+			stick_keys = uint8_t((down[SDL_SCANCODE_LALT] ? STICK_BUTTON0 : 0) |
+			                     (down[SDL_SCANCODE_RALT] ? STICK_BUTTON1 : 0) |
+			                     (pad && down[SDL_SCANCODE_KP_4] ? STICK_LEFT : 0) |
+			                     (pad && down[SDL_SCANCODE_KP_6] ? STICK_RIGHT : 0) |
+			                     (pad && down[SDL_SCANCODE_KP_8] ? STICK_UP : 0) |
+			                     (pad && down[SDL_SCANCODE_KP_2] ? STICK_DOWN : 0));
 		}
 		control_serve(ctl);
 		samples.clear();
@@ -853,6 +920,8 @@ int main(int argc, char **argv)
 	}
 	retro_system_av_info av;
 	retro_get_system_av_info(&av);
+	/* The joystick on port 0, centred until something holds it. */
+	retro_set_controller_port_device(0, RETRO_DEVICE_JOYPAD);
 	width = av.geometry.base_width;
 	height = av.geometry.base_height;
 	picture.assign(size_t(width) * height, 0);

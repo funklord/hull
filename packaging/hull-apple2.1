@@ -60,7 +60,9 @@ in hull's source.
 With
 .BR \-\-window ,
 it plays the machine on a window at 60 frames a second, with its sound
-where an audio device opens. The keyboard is the Apple II's.
+where an audio device opens. The keyboard is the Apple II's; the Alt
+keys are its Open and Solid Apple keys, the joystick's buttons, and the
+keypad, with Num Lock off, is the stick.
 .PP
 A hull machine of
 .B (backend apple2)
@@ -123,7 +125,8 @@ as a PPM.
 with
 .BR \-\-window ,
 serve the picture to viewers on a Unix socket: a header line, then
-whole 560 by 384 RGB frames; each byte a viewer writes is a key typed.
+whole 560 by 384 RGB frames; each byte a viewer writes below $80 is a
+key typed, and from $80 the joystick as it holds it.
 .TP
 .BI \-\-sound " SOCKET"
 with

@@ -636,6 +636,7 @@ it and reads its 6502, memory and screen.
 | Cards | `(slot4 mockingboard)` and the rest: Video HD in slot 3; Mockingboard, mouse or Phasor in 4; Z80 SoftCard, Mockingboard, Phasor or SAM in 5; the hard disk in 7 |
 | Disks | `.dsk`, `.do`, `.po`, `.nib`, `.woz` (copy protection read at bit level), `.hdv`, `.2mg`; the images never written: with `(tuning (apple2 (state DIR)))` a written disk is a copy kept there, without it the disks are write-protected |
 | Screen | `(display window)`, an SDL window, the keyboard the Apple II's; without one it runs unseen |
+| Joystick | the Alt keys its buttons, the Open and Solid Apple keys, and the keypad its stick, on the window and in hull-gui |
 | Sound | heard with a window, and in hull-gui's view of it on a desktop; `hull exec ID -- sound` streams it |
 | While it runs | `hull type ID 'RUN'`, `hull key ID ret ctrl-c`, `hull media change ID floppy NEXT.dsk`, `hull screenshot ID FILE` |
 | Over ssh | `(ssh true)`: `ssh NAME.hull` shows it on your terminal, drawn by hull-tui, F12 to leave; needs the host's sshd and hull-gui |

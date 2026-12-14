@@ -72,6 +72,28 @@ int apple_key(const QKeyEvent *event)
 	return -1;
 }
 
+/* A key's bit in an Apple II's joystick, hull-apple2's (stick N): the
+ * Alt keys its buttons, the Open and Solid Apple keys, as AppleWin's own
+ * window has them; the keypad's arrows its stick. 0 for any other key,
+ * the main arrows staying the Apple II's own arrow keys. */
+quint8 stick_bit(const QKeyEvent *event)
+{
+	switch (event->key()) {
+	case Qt::Key_Alt:   return 1;
+	case Qt::Key_AltGr: return 2;
+	default:            break;
+	}
+	if (!(event->modifiers() & Qt::KeypadModifier))
+		return 0;
+	switch (event->key()) {
+	case Qt::Key_Left:  return 4;
+	case Qt::Key_Right: return 8;
+	case Qt::Key_Up:    return 16;
+	case Qt::Key_Down:  return 32;
+	default:            return 0;
+	}
+}
+
 /* Where no release is reported, a press holds this long -- past a
  * terminal's delay before it repeats a key -- and each repeat this much
  * more. */
@@ -83,7 +105,8 @@ constexpr qint64 repeat_hold_ms = 150;
 QString play_view::keys_note(const QString &engine)
 {
 	if (engine == QStringLiteral("apple2"))
-		return QStringLiteral("the keyboard is the Apple II's");
+		return QStringLiteral("the keyboard is the Apple II's, the Alt keys its Apple keys and the "
+		                      "keypad its joystick");
 	return QStringLiteral("arrows, X for A, Z for B, Enter Start, Space Select");
 }
 
@@ -274,6 +297,11 @@ void play_view::keyPressEvent(QKeyEvent *event)
 		close();
 		return;
 	}
+	if (machine == apple2 && stick_bit(event) != 0) {
+		stick_held = static_cast<quint8>(stick_held | stick_bit(event));
+		send_stick();
+		return;
+	}
 	if (machine == apple2) {
 		const int key = apple_key(event);
 		if (key < 0 || view == nullptr || view->state() != QProcess::Running) {
@@ -306,8 +334,15 @@ void play_view::keyPressEvent(QKeyEvent *event)
 
 void play_view::keyReleaseEvent(QKeyEvent *event)
 {
-	/* An Apple II's keyboard sends a key as it is pressed; letting go
-	 * says nothing. */
+	/* An Apple II's keyboard sends a key as it is pressed, letting go
+	 * saying nothing; its joystick is let go of as a NES's pad is. */
+	if (machine == apple2 && stick_bit(event) != 0) {
+		if (!event->isAutoRepeat()) {
+			stick_held = static_cast<quint8>(stick_held & ~stick_bit(event));
+			send_stick();
+		}
+		return;
+	}
 	const int b = machine == nes ? button(event) : -1;
 
 	if (b < 0) {
@@ -337,6 +372,8 @@ void play_view::focusOutEvent(QFocusEvent *event)
 #endif
 	held = 0;
 	send_pad();
+	stick_held = 0;
+	send_stick();
 	raster_base::focusOutEvent(event);
 }
 
@@ -364,6 +401,18 @@ void play_view::expire()
 	if (held == 0)
 		expiry->stop();
 	send_pad();
+}
+
+/* An Apple II's joystick as hull-apple2's view takes it: a byte from $80,
+ * the low six bits held. */
+void play_view::send_stick()
+{
+	if (machine != apple2 || stick_held == stick_sent || view == nullptr ||
+	    view->state() != QProcess::Running)
+		return;
+	stick_sent = stick_held;
+	const char byte = static_cast<char>(0x80 | stick_sent);
+	view->write(&byte, 1);
 }
 
 void play_view::send_pad()

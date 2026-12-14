@@ -40,6 +40,7 @@ public:
 	 * whether its sound is asked for (on a desktop, not under qtty). */
 	int          frames() const { return drawn; }
 	quint8       pad() const { return sent; }
+	quint8       stick() const { return stick_sent; }
 	QImage       picture() const { return frame; }
 	bool         hearing() const { return listen != nullptr; }
 	machine_kind kind() const { return machine; }
@@ -64,6 +65,7 @@ private:
 	void read_sound();
 	void expire();
 	void send_pad();
+	void send_stick();
 	void read_keys();
 	bool closing_key(const QKeyEvent *event) const;
 
@@ -86,6 +88,10 @@ private:
 	 * lets go where the keyboard says nothing of releases. */
 	quint8    held = 0;
 	quint8    sent = 0;
+	/* An Apple II's joystick (hull-apple2's (stick N) bits): its buttons
+	 * the Alt keys, its stick the keypad's arrows. */
+	quint8    stick_held = 0;
+	quint8    stick_sent = 0;
 	bool      releases = false;
 	qint64    until[8] = {};
 	QElapsedTimer clock;
