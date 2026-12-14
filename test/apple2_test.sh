@@ -1,0 +1,206 @@
+#!/bin/sh
+# apple2_test.sh -- hull-apple2 (apple2/main.cpp): its requests on stdin,
+# its window, view and control sockets. Arguments: the hull-apple2
+# program and a directory of Apple II ROMs, AppleWin's file names -- the
+# check uses the copies in the applewin checkout, which hull never builds
+# in or installs. The disk it boots is written here: a boot sector that
+# prints HULL BOOT and puts each key it reads on the second line, so no
+# software is needed. Writes only under $BUILD_DIR/test/apple2, removed
+# at its start and end; every run is bounded by timeout, and ends at end
+# of input or after its --frames.
+
+set -u
+
+hull_apple2=$1
+roms=$2
+dir=${BUILD_DIR:?}/test/apple2
+case $dir in
+*/test/apple2) ;;
+*) echo "apple2_test: $dir is not a test/apple2 directory" >&2; exit 2 ;;
+esac
+cases=0
+failures=0
+
+check() {
+	cases=$((cases + 1))
+	if ! printf '%s\n' "$2" | grep -Eq -- "$3"; then
+		failures=$((failures + 1))
+		printf 'FAIL: %s\n' "$1"
+		printf '%s\n' "$2" | cut -c1-300 | sed 's/^/    /'
+	fi
+}
+
+rm -rf "${dir:?}"
+mkdir -p "$dir/work"
+dir=$(cd "$dir" && pwd)     # absolute: the runs below change directory
+abs_apple2=$(realpath "$hull_apple2")
+abs_roms=$(realpath "$roms")
+disk=$dir/boot.dsk
+
+# The boot sector, at $0800 once the Disk II's ROM has read it:
+#   0800 01              one sector
+#   0801 A2 00           LDX #0
+#   0803 BD 20 08        LDA $0820,X     the message
+#   0806 F0 06           BEQ $080E
+#   0808 9D 00 04        STA $0400,X     the first line
+#   080B E8              INX
+#   080C D0 F5           BNE $0803
+#   080E A2 00           LDX #0
+#   0810 AD 00 C0        LDA $C000       a key?
+#   0813 10 FB           BPL $0810
+#   0815 8D 10 C0        STA $C010       taken
+#   0818 9D 80 04        STA $0480,X     onto the second line
+#   081B E8              INX
+#   081C 4C 10 08        JMP $0810
+#   0820 "HULL BOOT", high bit set, then 0
+# then the rest of a 140 KiB DOS-order image, zero.
+python3 - "$disk" <<'EOF'
+import sys
+code = bytes([0x01, 0xA2, 0x00, 0xBD, 0x20, 0x08, 0xF0, 0x06, 0x9D, 0x00, 0x04, 0xE8,
+              0xD0, 0xF5, 0xA2, 0x00, 0xAD, 0x00, 0xC0, 0x10, 0xFB, 0x8D, 0x10, 0xC0,
+              0x9D, 0x80, 0x04, 0xE8, 0x4C, 0x10, 0x08])
+message = bytes(c | 0x80 for c in b"HULL BOOT") + b"\0"
+sector = code + bytes(0x20 - len(code)) + message
+with open(sys.argv[1], "wb") as f:
+	f.write(sector + bytes(143360 - len(sector)))
+EOF
+abs_disk=$(realpath "$disk")
+
+# run [FLAG...]: hull-apple2 booting the disk, requests from stdin, from
+# a directory of its own so anything it leaves is seen.
+run() {
+	(cd "$dir/work" && timeout 120 "$abs_apple2" --roms "$abs_roms" "$@" 2>>"$dir/stderr")
+}
+
+out=$(cd / && printf '' | timeout 120 "$abs_apple2" --roms "$abs_roms" 2>/dev/null)
+check "it starts from another directory (the core found by its RUNPATH)" "$out" \
+	'^\(ready \(version "hull-apple2 [^"]*"\) \(model "apple2e-enhanced"\) \(width 560\) \(height 384\)\)$'
+check "end of input ends it, nothing more said" "$(printf '%s\n' "$out" | wc -l)" '^1$'
+
+out=$(printf '(version)\n' | run)
+check "the version names the core" "$out" '^\(version "hull-apple2 .*, AppleWin [0-9.]+"\)$'
+
+out=$(cd "$dir/work" && printf '' | timeout 60 "$abs_apple2" --roms "$dir/none" 2>&1; echo "status $?")
+check "with no ROMs it says which and where" "$out" \
+	'^\(error "no Apple2e_Enhanced.rom in .*/none: hull ships none of Apple.s ROMs'
+check "and fails" "$out" '^status 1$'
+
+out=$(printf '(frames 120)\n(text)\n(memory 1024 9)\n(cpu)\n' | run --disk1 "$abs_disk")
+check "frames run, (ok cycles)" "$out" '^\(ok [0-9]{6,}\)$'
+check "the disk booted: its message on the first line" "$out" '^\(text "HULL BOOT      Apple //e  '
+check "memory is hex, the screen's bytes" "$out" '^\(memory "c8d5cccca0c2cfcfd4"\)$'
+check "cpu is a list of fields" "$out" \
+	'^\(cpu \(pc 20[0-9]{2}\) \(a [0-9]+\) \(x [0-9]+\) \(y [0-9]+\) \(p [0-9]+\) \(s [0-9]+\) \(cycles [0-9]+\)\)$'
+
+out=$(printf '(frames 120)\n(type "hello\\nWORLD")\n(frames 30)\n(text)\n(key 33)\n(frame)\n(text)\n' | run --disk1 "$abs_disk")
+check "typed text reaches the program a key at a time, Return included" "$out" \
+	'^\(text "HULL BOOT[^"]*" "helloMWORLD +" '
+check "one key as typed" "$out" '^\(text "HULL BOOT[^"]*" "helloMWORLD! +" '
+
+out=$(printf '(frames 120)\n(type "AB")\n(frames 10)\n(save)\n' | run --disk1 "$abs_disk")
+state=$(printf '%s\n' "$out" | sed -n 's/^(save "\([0-9a-f]*\)")$/\1/p')
+check "save is one hex blob" "$state" '^[0-9a-f]{2000,}$'
+out=$(printf '(frames 120)\n(type "XYZ")\n(frames 10)\n(load "%s")\n(frame)\n(text)\n(load "zz")\n' "$state" \
+	| run --disk1 "$abs_disk")
+check "a load puts the machine back as saved" "$out" '^\(text "HULL BOOT[^"]*" "AB +" '
+check "a bad blob is refused" "$out" '^\(error "\(load '
+
+out=$(printf '(insert 2 "%s")\n(insert 1 "%s/none.dsk")\n(insert 3 "x")\n(eject 1)\n(eject 2)\n' \
+	"$abs_disk" "$dir" | run --disk1 "$abs_disk")
+check "an image into drive 2" "$(printf '%s\n' "$out" | sed -n 2p)" '^\(ok\)$'
+check "a missing image is refused" "$out" '^\(error "cannot insert .*none.dsk"\)$'
+check "a drive but 1 or 2 is refused" "$out" '^\(error "\(insert DRIVE'
+check "a drive is emptied" "$(printf '%s\n' "$out" | sed -n 5,6p | tr '\n' ' ')" '^\(ok\) \(ok\) $'
+
+out=$(printf '(frobnicate)\nnonsense\n(type 12)\n(frames 0)\n(memory 65535 2)\n' | run)
+check "an unknown request is an error" "$out" '^\(error "unknown request \(frobnicate\)"\)$'
+check "a line that is not a list is an error" "$out" '^\(error "a request is a list"\)$'
+check "(type) takes a string" "$out" '^\(error "\(type '
+check "frames counts from 1" "$out" '^\(error "\(frames N\)'
+check "memory stays in RAM" "$out" '^\(error "\(memory ADDR LENGTH\)'
+
+out=$(printf '(frames 90)\n(text)\n' | run --model apple2-plus)
+check "the Apple ][+ starts" "$out" '^\(ready .*\(model "apple2-plus"\)'
+check "with its own banner" "$out" '^\(text "  +APPLE \]\['
+out=$(printf '' | run --model apple2c 2>&1; echo "status $?")
+check "an unknown model is refused" "$(cat "$dir/stderr")" 'no model apple2c'
+out=$(printf '' | run --slot 4=z80; echo "status $?")
+check "a card its slot cannot hold is refused" "$(cat "$dir/stderr")" 'no card 4=z80'
+
+# A ROM directory the user filled: the model's ROM alone still starts
+# (the Disk II's missing, so no disk boots), and a dump that is not the
+# one AppleWin knows is used and said.
+mkdir -p "$dir/mine"
+cp "$abs_roms/Apple2e_Enhanced.rom" "$abs_roms/Apple2e_Enhanced_Video.rom" "$dir/mine/"
+out=$(cd "$dir/work" && printf '(frames 60)\n(text)\n' | timeout 120 "$abs_apple2" --roms "$dir/mine" 2>&1)
+check "the model's ROM alone starts the machine" "$out" '^\(text "  +Apple //e'
+printf '\377' | dd of="$dir/mine/Apple2e_Enhanced_Video.rom" bs=1 seek=100 conv=notrunc 2>/dev/null
+out=$(cd "$dir/work" && printf '' | timeout 120 "$abs_apple2" --roms "$dir/mine" 2>&1 >/dev/null)
+check "a dump with another CRC is said, and used" "$out" \
+	'Apple2e_Enhanced_Video.rom has CRC [0-9a-f]{8}, not the 2651014d AppleWin knows; using it'
+
+check "nothing is left in the directory it ran in" "$(ls -A "$dir/work" | wc -l)" '^0$'
+
+# The window, under SDL's dummy video: a screenshot of the booted disk,
+# and the control socket typing into it as `hull type` would.
+out=$(cd "$dir/work" && SDL_VIDEODRIVER=dummy SDL_AUDIODRIVER=dummy timeout 120 "$abs_apple2" \
+	--roms "$abs_roms" --window --frames 120 --screenshot "$dir/shot.ppm" --disk1 "$abs_disk" 2>&1; echo "status $?")
+check "the window runs its frames and ends" "$out" '^status 0$'
+check "its screenshot is the screen's size" "$(head -c 15 "$dir/shot.ppm" | tr '\n' ' ')" '^P6 560 384 255 '
+
+SDL_VIDEODRIVER=dummy SDL_AUDIODRIVER=dummy timeout 120 "$abs_apple2" --roms "$abs_roms" --window \
+	--frames 900 --disk1 "$abs_disk" --control "$dir/control.sock" --view "$dir/view.sock" \
+	--sound "$dir/sound.sock" >/dev/null 2>&1 &
+window=$!
+out=$(timeout 60 python3 - "$dir" <<'EOF'
+import os, socket, sys, time
+d = sys.argv[1]
+for _ in range(200):
+	if all(os.path.exists(f"{d}/{n}.sock") for n in ("control", "view", "sound")):
+		break
+	time.sleep(0.05)
+time.sleep(2.5)                      # the disk boots
+
+def ask(s, line):
+	s.sendall(line.encode() + b"\n")
+	reply = b""
+	while not reply.endswith(b"\n"):
+		reply += s.recv(65536)
+	return reply.decode().strip()
+
+c = socket.socket(socket.AF_UNIX)
+c.connect(f"{d}/control.sock")
+print(ask(c, '(type "hi")'))
+v = socket.socket(socket.AF_UNIX)
+v.connect(f"{d}/view.sock")
+v.sendall(b"!")                      # a key, typed by a viewer
+header = b""
+while not header.endswith(b"\n"):
+	header += v.recv(1)
+print("view", header.decode().strip())
+frame = b""
+while len(frame) < 560 * 384 * 3:
+	frame += v.recv(560 * 384 * 3 - len(frame))
+print("frame", len(frame), "lit", sum(1 for i in range(0, len(frame), 3) if frame[i] > 128))
+time.sleep(0.5)
+print(ask(c, "(text)").split('" "')[1])
+s = socket.socket(socket.AF_UNIX)
+s.connect(f"{d}/sound.sock")
+line = b""
+while not line.endswith(b"\n"):
+	line += s.recv(1)
+print("sound", line.decode().strip())
+EOF
+)
+kill "$window" 2>/dev/null
+wait "$window" 2>/dev/null
+check "the control socket answers a request" "$out" '^\(ok\)$'
+check "the view socket says its picture's size" "$out" '^view hull-apple2 view 1 560 384 rgb$'
+check "then sends whole frames, the screen lit" "$out" '^frame 645120 lit [0-9]{3,}$'
+check "text typed by control and a viewer's key reached the program" "$out" '^hi!'
+check "the sound socket says its format" "$out" '^sound hull-apple2 sound 1 44100 2 s16le$'
+check "the sockets are gone when it ends" "$(ls "$dir"/*.sock 2>/dev/null | wc -l)" '^0$'
+
+rm -rf "${dir:?}"
+echo "apple2_test: $cases cases, $failures failed"
+[ "$failures" -eq 0 ]

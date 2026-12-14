@@ -1,0 +1,76 @@
+diff --git a/source/frontends/libretro/game.cpp b/source/frontends/libretro/game.cpp
+index 294c9a97..c07c85c1 100644
+--- a/source/frontends/libretro/game.cpp
++++ b/source/frontends/libretro/game.cpp
+@@ -48,7 +48,8 @@ namespace ra2
+         , myKeyboardType(KeyboardType::ASCII)
+         , myMouseSpeed(1.0)
+     {
+-        myLoggerContext = std::make_unique<LoggerContext>(true);
++        // hull: no AppleWin.log in the directory hull-apple2 was started in.
++        myLoggerContext = std::make_unique<LoggerContext>(false);
+         myRegistry = createRetroRegistry();
+         myRegistryContext = std::make_unique<RegistryContext>(myRegistry);
+ 
+diff --git a/source/frontends/libretro/libretro.cpp b/source/frontends/libretro/libretro.cpp
+index 0f6af53c..8a8a218d 100644
+--- a/source/frontends/libretro/libretro.cpp
++++ b/source/frontends/libretro/libretro.cpp
+@@ -502,3 +502,57 @@ size_t retro_get_memory_size(unsigned id)
+         return 0;
+     };
+ }
++
++// hull: what hull-apple2 needs past the libretro interface, which has a
++// keyboard only as a PC's keys. Text typed into the Apple II's own
++// keyboard latch, queued as AppleWin's paste is so none is lost while
++// the program is busy; one key as typed by hand; and the 6502 and the
++// cycle count, for tests and introspection.
++#include "CPU.h"
++#include "CardManager.h"
++#include "Disk.h"
++#include "linux/keyboardbuffer.h"
++
++extern "C" __attribute__((visibility("default"))) void hull_apple2_type(const char *text)
++{
++    addTextToBuffer(text);
++}
++
++extern "C" __attribute__((visibility("default"))) void hull_apple2_key(unsigned char key)
++{
++    addKeyToBuffer(key);
++}
++
++extern "C" __attribute__((visibility("default"))) void hull_apple2_cpu(
++    unsigned short *pc, unsigned char *a, unsigned char *x, unsigned char *y, unsigned char *p,
++    unsigned char *s, unsigned long long *cycles)
++{
++    *pc = regs.pc;
++    *a = regs.a;
++    *x = regs.x;
++    *y = regs.y;
++    *p = regs.ps;
++    *s = static_cast<unsigned char>(regs.sp);
++    *cycles = g_nCumulativeCycles;
++}
++
++// An image into a drive while it runs -- Disk II drive 0 or 1, or a hard
++// disk where the image is not a floppy's -- and a drive emptied, as
++// `hull media change` asks. Writes go to a copy in the save directory,
++// as the core keeps them. False where there is no machine or the image
++// is refused.
++extern "C" __attribute__((visibility("default"))) bool hull_apple2_insert(int drive, const char *path)
++{
++    return ourGame && (drive == DRIVE_1 || drive == DRIVE_2)
++           && ourGame->getDiskControl().insertDisk(static_cast<Drive_e>(drive), path);
++}
++
++extern "C" __attribute__((visibility("default"))) bool hull_apple2_eject(int drive)
++{
++    Disk2InterfaceCard *card = dynamic_cast<Disk2InterfaceCard *>(GetCardMgr().GetObj(SLOT6));
++
++    if (!ourGame || !card || (drive != DRIVE_1 && drive != DRIVE_2))
++        return false;
++    card->EjectDisk(drive);
++    return true;
++}

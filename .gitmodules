@@ -8,3 +8,7 @@
 	path = mesen2
 	url = https://github.com/SourMesen/Mesen2
 	ignore = dirty
+[submodule "applewin"]
+	path = applewin
+	url = https://github.com/audetto/AppleWin
+	ignore = dirty

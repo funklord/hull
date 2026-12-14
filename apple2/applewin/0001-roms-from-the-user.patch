@@ -1,0 +1,238 @@
+diff --git a/resource/CMakeLists.txt b/resource/CMakeLists.txt
+index 5b2050c7..21a37326 100644
+--- a/resource/CMakeLists.txt
++++ b/resource/CMakeLists.txt
+@@ -1,44 +1,19 @@
+ include(CMakeResources.cmake)
+ 
++# hull: only AppleWin's own firmware, logo and font are built in. The
++# ROMs -- Apple's and the other makers' -- and the character sets made
++# from them are the user's dumps, read at run time from the directory
++# HULL_APPLE2_ROMS names (common2/gnuframe.cpp). The imgui font is the
++# SDL frontend's, a link into a submodule hull does not fetch.
+ add_resources(source_files apple2roms
+-  IDR_DISK2_13SECTOR_FW               "DISK2-13sector.rom"
+-  IDR_DISK2_16SECTOR_FW               "DISK2.rom"
+-  IDR_SSC_FW                          "SSC.rom"
+   IDR_HDDRVR_FW                       "Hddrvr.bin"
+   IDR_HDDRVR_V2_FW                    "Hddrvr-v2.bin"
+   IDR_HDC_SMARTPORT_FW                "HDC-SmartPort.bin"
+-  IDR_PRINTDRVR_FW                    "Parallel.rom"
+-  IDR_MOCKINGBOARD_D_FW               "Mockingboard-D.rom"
+-  IDR_MOUSEINTERFACE_FW               "MouseInterface.rom"
+-  IDR_THUNDERCLOCKPLUS_FW             "ThunderClockPlus.rom"
+-  IDR_TKCLOCK_FW                      "TKClock.rom"
+-
+-  IDR_APPLE2_ROM                      "Apple2.rom"
+-  IDR_APPLE2_PLUS_ROM                 "Apple2_Plus.rom"
+-  IDR_APPLE2_JPLUS_ROM                "Apple2_JPlus.rom"
+-  IDR_APPLE2E_ROM                     "Apple2e.rom"
+-  IDR_APPLE2E_ENHANCED_ROM            "Apple2e_Enhanced.rom"
+-  IDR_PRAVETS_82_ROM                  "PRAVETS82.ROM"
+-  IDR_PRAVETS_8M_ROM                  "PRAVETS8M.ROM"
+-  IDR_PRAVETS_8C_ROM                  "PRAVETS8C.ROM"
+-  IDR_TK3000_2E_ROM                   "TK3000e.rom"
+-  IDR_BASE_64A_ROM                    "Base64A.rom"
+-  IDR_FREEZES_F8_ROM                  "Freezes_Non-autostart_F8_Rom.rom"
+-
+-  IDR_APPLE2_VIDEO_ROM                "Apple2_Video.rom"
+-  IDR_APPLE2_JPLUS_VIDEO_ROM          "Apple2_JPlus_Video.rom"
+-  IDR_APPLE2E_ENHANCED_VIDEO_ROM      "Apple2e_Enhanced_Video.rom"
+-  IDR_BASE64A_VIDEO_ROM               "Base64A_German_Video.rom"
+-
+-  IDB_CHARSET82                       "CHARSET82.bmp"
+-  IDB_CHARSET8M                       "CHARSET8M.bmp"
+-  IDB_CHARSET8C                       "CHARSET8C.bmp"
+ 
+   IDB_APPLEWIN                        "ApplewinLogo.bmp"
+   IDC_APPLEWIN_ICON                   "APPLEWIN.ICO"
+ 
+   IDB_DEBUG_FONT_7_by_8               "debug6502.ttf"
+-  IDB_IMGUI_FONT_COUSINE              "Cousine-Regular.ttf"
+   )
+ 
+ add_library(apple2roms STATIC
+diff --git a/source/frontends/common2/CMakeLists.txt b/source/frontends/common2/CMakeLists.txt
+index 7134b563..d9dc210b 100644
+--- a/source/frontends/common2/CMakeLists.txt
++++ b/source/frontends/common2/CMakeLists.txt
+@@ -42,6 +42,7 @@ target_include_directories(common2 PRIVATE
+ target_link_libraries(common2 PRIVATE
+   appleii
+   apple2roms
++  zlib2
+   )
+ 
+ file(RELATIVE_PATH ROOT_PATH ${CMAKE_BINARY_DIR} ${CMAKE_SOURCE_DIR})
+diff --git a/source/frontends/common2/gnuframe.cpp b/source/frontends/common2/gnuframe.cpp
+index 388f7bde..9e25026d 100644
+--- a/source/frontends/common2/gnuframe.cpp
++++ b/source/frontends/common2/gnuframe.cpp
+@@ -2,6 +2,7 @@
+ #include "frontends/common2/gnuframe.h"
+ #include "frontends/common2/utils.h"
+ #include "apple2roms_data.h"
++#include "../resource/resource.h"
+ 
+ #ifdef __APPLE__
+ #include "mach-o/dyld.h"
+@@ -10,7 +11,14 @@
+ #include "Core.h"
+ #include "common_config.h"
+ 
++#include <cstdio>
++#include <cstdlib>
+ #include <filesystem>
++#include <fstream>
++#include <iterator>
++#include <map>
++#include <vector>
++#include <zlib.h>
+ 
+ namespace
+ {
+@@ -45,10 +53,16 @@ namespace
+ 
+         // why a vector? there used to be multiple alternatives to try..
+         std::vector<std::filesystem::path> paths;
++        // hull: the program is not in AppleWin's build tree, so its root
++        // may not be there; then there is no such folder, not an error.
++        std::error_code missing;
+         if (std::filesystem::exists(executable))
+         {
+-            const auto root = std::filesystem::canonical(executable.parent_path() / ROOT_PATH);
+-            paths.push_back(root);
++            const auto root = std::filesystem::canonical(executable.parent_path() / ROOT_PATH, missing);
++            if (!missing)
++            {
++                paths.push_back(root);
++            }
+         }
+ 
+         for (const auto &path : paths)
+@@ -80,14 +94,93 @@ namespace common2
+         LogFileOutput("Program Dir: '%s'\n", g_sProgramDir.c_str());
+     }
+ 
++    /* hull: the ROMs are the user's dumps, read once from the directory
++     * HULL_APPLE2_ROMS names, by AppleWin's own file names. A file that is
++     * not there is a resource that is not there -- every caller copes
++     * with that, and the model's own ROM is refused by its caller -- and
++     * one whose CRC is not the dump AppleWin was tested with is used, with
++     * a warning, since a revision or a patched ROM may be meant. */
++    namespace
++    {
++        struct user_rom
++        {
++            WORD id;
++            const char *file;
++            uint32_t crc;
++        };
++
++        const user_rom user_roms[] = {
++            {IDR_DISK2_13SECTOR_FW, "DISK2-13sector.rom", 0xd34eb2ff},
++            {IDR_DISK2_16SECTOR_FW, "DISK2.rom", 0xce7144f6},
++            {IDR_SSC_FW, "SSC.rom", 0xb7539d4c},
++            {IDR_PRINTDRVR_FW, "Parallel.rom", 0x2813909e},
++            {IDR_MOCKINGBOARD_D_FW, "Mockingboard-D.rom", 0x277b1813},
++            {IDR_MOUSEINTERFACE_FW, "MouseInterface.rom", 0x0bcd1e8e},
++            {IDR_THUNDERCLOCKPLUS_FW, "ThunderClockPlus.rom", 0x1b99c4e3},
++            {IDR_TKCLOCK_FW, "TKClock.rom", 0x769646cd},
++            {IDR_APPLE2_ROM, "Apple2.rom", 0x2af3a6c1},
++            {IDR_APPLE2_PLUS_ROM, "Apple2_Plus.rom", 0x1d05c1b1},
++            {IDR_APPLE2_JPLUS_ROM, "Apple2_JPlus.rom", 0x74387fee},
++            {IDR_APPLE2E_ROM, "Apple2e.rom", 0x281592e5},
++            {IDR_APPLE2E_ENHANCED_ROM, "Apple2e_Enhanced.rom", 0x1d70b193},
++            {IDR_PRAVETS_82_ROM, "PRAVETS82.ROM", 0x85da8337},
++            {IDR_PRAVETS_8M_ROM, "PRAVETS8M.ROM", 0xcaf613ef},
++            {IDR_PRAVETS_8C_ROM, "PRAVETS8C.ROM", 0x59b1fa01},
++            {IDR_TK3000_2E_ROM, "TK3000e.rom", 0x5b1e8ab2},
++            {IDR_BASE_64A_ROM, "Base64A.rom", 0x40ad9664},
++            {IDR_FREEZES_F8_ROM, "Freezes_Non-autostart_F8_Rom.rom", 0xe47e2259},
++            {IDR_APPLE2_VIDEO_ROM, "Apple2_Video.rom", 0x64f415c6},
++            {IDR_APPLE2_JPLUS_VIDEO_ROM, "Apple2_JPlus_Video.rom", 0x487104b5},
++            {IDR_APPLE2E_ENHANCED_VIDEO_ROM, "Apple2e_Enhanced_Video.rom", 0x2651014d},
++            {IDR_BASE64A_VIDEO_ROM, "Base64A_German_Video.rom", 0xa3a51de9},
++            {IDB_CHARSET82, "CHARSET82.bmp", 0x33f1d263},
++            {IDB_CHARSET8M, "CHARSET8M.bmp", 0x9abb0337},
++            {IDB_CHARSET8C, "CHARSET8C.bmp", 0xa41a9c96},
++        };
++
++        std::map<WORD, std::vector<unsigned char>> user_rom_cache;
++    } // namespace
++
+     std::pair<const unsigned char *, unsigned int> GNUFrame::GetResourceData(WORD id) const
+     {
+         const auto it = apple2roms::data.find(id);
+-        if (it == apple2roms::data.end())
++        if (it != apple2roms::data.end())
++        {
++            return it->second;
++        }
++        const auto cached = user_rom_cache.find(id);
++        if (cached != user_rom_cache.end())
++        {
++            return {cached->second.data(), static_cast<unsigned int>(cached->second.size())};
++        }
++        for (const user_rom &rom : user_roms)
+         {
+-            throw std::runtime_error("Cannot locate resource: " + std::to_string(id));
++            if (rom.id != id)
++            {
++                continue;
++            }
++            const char *dir = std::getenv("HULL_APPLE2_ROMS");
++            if (!dir || !*dir)
++            {
++                return {nullptr, 0};
++            }
++            std::ifstream in(std::filesystem::path(dir) / rom.file, std::ios::binary);
++            if (!in)
++            {
++                return {nullptr, 0};
++            }
++            std::vector<unsigned char> bytes(
++                (std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
++            const uint32_t crc = crc32(0, bytes.data(), static_cast<uInt>(bytes.size()));
++            if (crc != rom.crc)
++            {
++                std::fprintf(stderr, "apple2: %s/%s has CRC %08x, not the %08x AppleWin knows; using it\n",
++                             dir, rom.file, crc, rom.crc);
++            }
++            auto &kept = user_rom_cache[id] = std::move(bytes);
++            return {kept.data(), static_cast<unsigned int>(kept.size())};
+         }
+-        return it->second;
++        return {nullptr, 0};
+     }
+ 
+     std::string GNUFrame::Video_GetScreenShotFolder() const
+diff --git a/source/linux/linuxframe.cpp b/source/linux/linuxframe.cpp
+index fdf9aec5..8b590c5a 100644
+--- a/source/linux/linuxframe.cpp
++++ b/source/linux/linuxframe.cpp
+@@ -130,6 +130,11 @@ BYTE *LinuxFrame::GetResource(WORD id, LPCSTR lpType, uint32_t expectedSize)
+ {
+     const auto resource = GetResourceData(id);
+ 
++    // hull: a ROM the user has not given is absent; every caller copes.
++    if (!resource.first)
++    {
++        return nullptr;
++    }
+     if (resource.second != expectedSize)
+     {
+         throw std::runtime_error(
+@@ -144,6 +149,12 @@ BYTE *LinuxFrame::GetResource(WORD id, LPCSTR lpType, uint32_t expectedSize)
+ void LinuxFrame::GetBitmap(WORD id, LONG cb, LPVOID lpvBits)
+ {
+     const auto resource = GetResourceData(id);
++    // hull: a character set the user has not given is blank.
++    if (!resource.first)
++    {
++        memset(lpvBits, 0, cb);
++        return;
++    }
+     if (!GetBitmapFromResource(resource, cb, lpvBits))
+     {
+         throw std::runtime_error("Cannot process bitmap resource " + std::to_string(id));

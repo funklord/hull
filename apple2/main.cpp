@@ -1,0 +1,849 @@
+/*
+ * main.cpp -- hull-apple2: an Apple II, by AppleWin, out of process
+ * (project.md #apple2).
+ *
+ *   hull-apple2 [machine flags] [--disk1 IMAGE] [--disk2 IMAGE] [--hdd IMAGE]
+ *
+ * The machine flags:
+ *
+ *   --roms DIR          the user's own ROM dumps, by AppleWin's file names
+ *                       (Apple2e_Enhanced.rom, DISK2.rom, ...): hull ships
+ *                       none. The model's ROM must be there; a card's
+ *                       missing ROM leaves the card without it.
+ *   --model M           apple2, apple2-plus, apple2e, apple2e-enhanced (the
+ *                       default)
+ *   --slot N=CARD       slot 3: empty, videohd; 4: empty, mockingboard (the
+ *                       default), mouse, phasor; 5: empty, z80, mockingboard,
+ *                       phasor, sam; 7: empty, hdd. Slot 6 is the Disk II.
+ *   --saves DIR         where a disk that is written is kept: the core
+ *                       writes to a copy there, never to the image given.
+ *                       Without it the disks are write-protected.
+ *
+ * Reads one request per line on stdin and writes one reply per line on
+ * stdout, both s-expressions, as hull-nes does:
+ *
+ *   (ready (version "...") (model "...") (width W) (height H))
+ *
+ * or (error "why") and exit status 1, then requests:
+ *
+ *   (frame) (frames N)        run one frame, or N; (ok CYCLES)
+ *   (type "TEXT")             queued into the keyboard, a key each time
+ *                             the program takes one; \n is Return
+ *   (key N)                   one key as typed, N the Apple II's code
+ *   (cpu)                     (cpu (pc N) (a N) (x N) (y N) (p N) (s N) (cycles N))
+ *   (memory ADDR LENGTH)      main RAM, hex
+ *   (text)                    the 40-column text screen, page 1, as 24 strings
+ *   (insert DRIVE "IMAGE")    DRIVE 1 or 2; an image not a floppy's goes to
+ *                             the hard disk
+ *   (eject DRIVE)
+ *   (save) (load "HEX")       the whole machine
+ *   (version) (quit)
+ *
+ * A reply is (ok ...), the block named as the request was, or (error
+ * "why"). End of input ends it as (quit) does.
+ *
+ *   hull-apple2 --window [--frames N] [--screenshot PATH] [--view SOCKET]
+ *               [--sound SOCKET] [--control SOCKET] [machine flags] [disks]
+ *
+ * plays it on an SDL window at 60 frames a second, the keyboard the
+ * Apple II's, its sound on the default device where one opens. --view
+ * and --sound serve the picture and sound as hull-nes's do
+ * (play/serve.h), the header "hull-apple2 view 1 W H rgb" and
+ * "hull-apple2 sound 1 44100 2 s16le"; each byte a viewer writes is a
+ * key typed. --control SOCKET takes the requests above from whoever
+ * connects, between frames -- how `hull type` and `hull media change`
+ * reach a running machine.
+ *
+ * A separate program, because it links the GPL-2-or-later core: hull
+ * itself never does.
+ */
+#include <cctype>
+#include <cerrno>
+#include <cstdarg>
+#include <cstdint>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <string>
+#include <vector>
+
+#include <csignal>
+#include <fcntl.h>
+#include <sys/socket.h>
+#include <unistd.h>
+
+#include <SDL.h>
+
+#include "libretro.h"
+
+#include "../play/serve.h"
+
+/* hull's calls into the core (apple2/applewin/0002-hull-calls.patch). */
+extern "C" {
+void hull_apple2_type(const char *text);
+void hull_apple2_key(unsigned char key);
+void hull_apple2_cpu(unsigned short *pc, unsigned char *a, unsigned char *x, unsigned char *y,
+                     unsigned char *p, unsigned char *s, unsigned long long *cycles);
+bool hull_apple2_insert(int drive, const char *path);
+bool hull_apple2_eject(int drive);
+}
+
+namespace {
+
+/* --- the machine asked for ---------------------------------------------- */
+
+struct model_name {
+	const char *name;
+	const char *option;     /* AppleWin's value for applewin_machine */
+	const char *rom;        /* the file it needs */
+};
+
+const model_name models[] = {
+	{ "apple2", "Apple II (original)", "Apple2.rom" },
+	{ "apple2-plus", "Apple II Plus", "Apple2_Plus.rom" },
+	{ "apple2e", "Apple //e (original)", "Apple2e.rom" },
+	{ "apple2e-enhanced", "Apple //e (enhanced)", "Apple2e_Enhanced.rom" },
+};
+
+struct card_name {
+	int         slot;
+	const char *name;
+	const char *option;
+};
+
+const card_name cards[] = {
+	{ 3, "empty", "Empty" },       { 3, "videohd", "Video HD" },
+	{ 4, "empty", "Empty" },       { 4, "mockingboard", "Mockingboard C" },
+	{ 4, "mouse", "Mouse Card" },  { 4, "phasor", "Phasor" },
+	{ 5, "empty", "Empty" },       { 5, "z80", "Z80 SoftCard" },
+	{ 5, "mockingboard", "Mockingboard C" },
+	{ 5, "phasor", "Phasor" },     { 5, "sam", "SAM" },
+	{ 7, "empty", "Empty" },       { 7, "hdd", "Hard Disk Controller" },
+};
+
+struct settings {
+	const model_name *model = &models[3];
+	const char       *slot[8] = {};  /* AppleWin's values; NULL: its default */
+	std::string       saves;
+};
+
+settings asked;
+
+/* --- the libretro host -------------------------------------------------- */
+
+std::vector<uint32_t> picture;      /* XRGB8888, width x height */
+unsigned              width, height;
+std::vector<int16_t>  samples;      /* this frame's, stereo */
+bool                  verbose = getenv("HULL_APPLE2_LOG") != nullptr;
+
+void log_line(enum retro_log_level level, const char *format, ...)
+{
+	if (level < RETRO_LOG_WARN && !verbose)
+		return;
+	va_list args;
+	va_start(args, format);
+	fputs("hull-apple2: ", stderr);
+	vfprintf(stderr, format, args);
+	va_end(args);
+}
+
+bool environment(unsigned command, void *data)
+{
+	switch (command) {
+	case RETRO_ENVIRONMENT_GET_LOG_INTERFACE:
+		static_cast<retro_log_callback *>(data)->log = log_line;
+		return true;
+	case RETRO_ENVIRONMENT_SET_PIXEL_FORMAT:
+		return *static_cast<const retro_pixel_format *>(data) == RETRO_PIXEL_FORMAT_XRGB8888;
+	case RETRO_ENVIRONMENT_GET_SAVE_DIRECTORY:
+		if (asked.saves.empty())
+			return false;
+		*static_cast<const char **>(data) = asked.saves.c_str();
+		return true;
+	case RETRO_ENVIRONMENT_GET_VARIABLE: {
+		retro_variable *v = static_cast<retro_variable *>(data);
+		v->value = nullptr;
+		if (!strcmp(v->key, "applewin_machine"))
+			v->value = asked.model->option;
+		else if (!strncmp(v->key, "applewin_slot", 13) && v->key[13] >= '0' && v->key[13] <= '7'
+		         && !v->key[14])
+			v->value = asked.slot[v->key[13] - '0'];
+		else if (!strcmp(v->key, "applewin_floppy_write_protect"))
+			v->value = asked.saves.empty() ? "Enabled" : "Disabled";
+		return v->value != nullptr;
+	}
+	case RETRO_ENVIRONMENT_SET_VARIABLES:
+	case RETRO_ENVIRONMENT_SET_INPUT_DESCRIPTORS:
+	case RETRO_ENVIRONMENT_SET_CONTROLLER_INFO:
+	case RETRO_ENVIRONMENT_SET_KEYBOARD_CALLBACK:
+	case RETRO_ENVIRONMENT_SET_SUPPORT_NO_GAME:
+	case RETRO_ENVIRONMENT_SET_MEMORY_MAPS:
+	case RETRO_ENVIRONMENT_SET_SUPPORT_ACHIEVEMENTS:
+		return true;
+	case RETRO_ENVIRONMENT_SET_MESSAGE:
+		if (verbose)
+			fprintf(stderr, "hull-apple2: %s\n", static_cast<const retro_message *>(data)->msg);
+		return true;
+	default:
+		return false;
+	}
+}
+
+void video(const void *data, unsigned w, unsigned h, size_t pitch)
+{
+	if (!data)
+		return;     /* the same frame again */
+	if (w != width || h != height) {
+		width = w;
+		height = h;
+		picture.assign(size_t(w) * h, 0);
+	}
+	for (unsigned y = 0; y < h; y++)
+		memcpy(&picture[size_t(y) * w], static_cast<const uint8_t *>(data) + y * pitch, w * 4u);
+}
+
+size_t audio_batch(const int16_t *data, size_t frames)
+{
+	samples.insert(samples.end(), data, data + frames * 2);
+	return frames;
+}
+
+void audio_sample(int16_t left, int16_t right)
+{
+	samples.push_back(left);
+	samples.push_back(right);
+}
+
+void input_poll() {}
+
+int16_t input_state(unsigned, unsigned, unsigned, unsigned) { return 0; }
+
+/* --- requests ----------------------------------------------------------- */
+
+/* A request: its word and up to two arguments, each a number or a string. */
+struct request {
+	std::string word;
+	std::vector<std::string> args;
+	std::vector<bool> quoted;
+};
+
+bool parse(const std::string &line, request &out, std::string &why)
+{
+	size_t i = 0;
+	auto   skip = [&] { while (i < line.size() && isspace((unsigned char)line[i])) i++; };
+
+	out = request();
+	skip();
+	if (i >= line.size() || line[i] != '(') {
+		why = "a request is a list";
+		return false;
+	}
+	i++;
+	skip();
+	while (i < line.size() && line[i] != ')' && !isspace((unsigned char)line[i]))
+		out.word += line[i++];
+	for (;;) {
+		skip();
+		if (i >= line.size()) {
+			why = "the list is not closed";
+			return false;
+		}
+		if (line[i] == ')')
+			break;
+		std::string arg;
+		if (line[i] == '"') {
+			for (i++; i < line.size() && line[i] != '"'; i++) {
+				if (line[i] == '\\' && i + 1 < line.size()) {
+					char c = line[++i];
+					arg += c == 'n' ? '\n' : c == 'r' ? '\r' : c == 't' ? '\t' : c;
+				} else {
+					arg += line[i];
+				}
+			}
+			if (i >= line.size()) {
+				why = "a string is not closed";
+				return false;
+			}
+			i++;
+			out.quoted.push_back(true);
+		} else {
+			while (i < line.size() && line[i] != ')' && !isspace((unsigned char)line[i]))
+				arg += line[i++];
+			out.quoted.push_back(false);
+		}
+		out.args.push_back(arg);
+	}
+	return !out.word.empty() || (why = "a request has a word", false);
+}
+
+std::string quote(const std::string &text)
+{
+	std::string out = "\"";
+	for (unsigned char c : text) {
+		if (c == '"' || c == '\\')
+			out += '\\', out += char(c);
+		else if (c == '\n')
+			out += "\\n";
+		else if (c < 0x20 || c > 0x7e)
+			out += '?';
+		else
+			out += char(c);
+	}
+	return out + "\"";
+}
+
+bool number(const std::string &text, unsigned long long &out)
+{
+	char *end;
+	errno = 0;
+	out = strtoull(text.c_str(), &end, 0);
+	return !text.empty() && !*end && errno == 0;
+}
+
+std::string hex(const uint8_t *bytes, size_t length)
+{
+	static const char digits[] = "0123456789abcdef";
+	std::string out;
+	out.reserve(length * 2);
+	for (size_t i = 0; i < length; i++) {
+		out += digits[bytes[i] >> 4];
+		out += digits[bytes[i] & 15];
+	}
+	return out;
+}
+
+bool unhex(const std::string &text, std::vector<uint8_t> &out)
+{
+	if (text.size() % 2)
+		return false;
+	out.clear();
+	for (size_t i = 0; i < text.size(); i += 2) {
+		int high = isxdigit((unsigned char)text[i]) ? (text[i] <= '9' ? text[i] - '0' : (text[i] | 32) - 'a' + 10) : -1;
+		int low = isxdigit((unsigned char)text[i + 1])
+		              ? (text[i + 1] <= '9' ? text[i + 1] - '0' : (text[i + 1] | 32) - 'a' + 10) : -1;
+		if (high < 0 || low < 0)
+			return false;
+		out.push_back(uint8_t(high << 4 | low));
+	}
+	return true;
+}
+
+unsigned long long cycles_now()
+{
+	unsigned short     pc;
+	unsigned char      a, x, y, p, s;
+	unsigned long long cycles;
+	hull_apple2_cpu(&pc, &a, &x, &y, &p, &s, &cycles);
+	return cycles;
+}
+
+/* One character of the text screen: the Apple II's screen code, normal,
+ * inverse or flashing, as the ASCII it shows. */
+char screen_char(uint8_t code)
+{
+	uint8_t c = code & 0x7f;
+	if (code < 0x80)
+		c = code & 0x3f;            /* inverse and flashing: upper case only */
+	if (c < 0x20)
+		c = uint8_t(c + 0x40);
+	return c == 0x7f ? ' ' : char(c);
+}
+
+/* The reply to one request, or "" for (quit). */
+std::string answer(const request &r, bool &quit)
+{
+	unsigned long long n, m;
+	const std::vector<std::string> &a = r.args;
+
+	quit = false;
+	if (r.word == "quit") {
+		quit = true;
+		return "(ok)";
+	}
+	if (r.word == "version") {
+		retro_system_info info;
+		retro_get_system_info(&info);
+		return "(version " + quote(std::string("hull-apple2 ") + HULL_VERSION + ", AppleWin "
+		                           + info.library_version) + ")";
+	}
+	if (r.word == "frame" || r.word == "frames") {
+		n = 1;
+		if (r.word == "frames" && (a.size() != 1 || !number(a[0], n) || n == 0 || n > 36000))
+			return "(error \"(frames N): N from 1 to 36000\")";
+		unsigned long long before = cycles_now();
+		for (unsigned long long i = 0; i < n; i++) {
+			samples.clear();
+			retro_run();
+		}
+		return "(ok " + std::to_string(cycles_now() - before) + ")";
+	}
+	if (r.word == "type") {
+		if (a.size() != 1 || !r.quoted[0])
+			return "(error \"(type \\\"TEXT\\\")\")";
+		hull_apple2_type(a[0].c_str());
+		return "(ok)";
+	}
+	if (r.word == "key") {
+		if (a.size() != 1 || !number(a[0], n) || n > 0x7f)
+			return "(error \"(key N): N from 0 to 127\")";
+		hull_apple2_key(static_cast<unsigned char>(n));
+		return "(ok)";
+	}
+	if (r.word == "cpu") {
+		unsigned short     pc;
+		unsigned char      ra, x, y, p, s;
+		unsigned long long cycles;
+		hull_apple2_cpu(&pc, &ra, &x, &y, &p, &s, &cycles);
+		char out[160];
+		snprintf(out, sizeof out, "(cpu (pc %u) (a %u) (x %u) (y %u) (p %u) (s %u) (cycles %llu))", pc,
+		         ra, x, y, p, s, cycles);
+		return out;
+	}
+	if (r.word == "memory") {
+		const uint8_t *ram = static_cast<const uint8_t *>(retro_get_memory_data(RETRO_MEMORY_SYSTEM_RAM));
+		size_t         size = retro_get_memory_size(RETRO_MEMORY_SYSTEM_RAM);
+		if (a.size() != 2 || !number(a[0], n) || !number(a[1], m) || n > size || m > size - n)
+			return "(error \"(memory ADDR LENGTH): within main RAM\")";
+		return "(memory \"" + hex(ram + n, m) + "\")";
+	}
+	if (r.word == "text") {
+		const uint8_t *ram = static_cast<const uint8_t *>(retro_get_memory_data(RETRO_MEMORY_SYSTEM_RAM));
+		std::string out = "(text";
+		for (int row = 0; row < 24; row++) {
+			const uint8_t *line = ram + 0x400 + 0x80 * (row % 8) + 0x28 * (row / 8);
+			std::string    text;
+			for (int col = 0; col < 40; col++)
+				text += screen_char(line[col]);
+			out += " " + quote(text);
+		}
+		return out + ")";
+	}
+	if (r.word == "insert") {
+		if (a.size() != 2 || !number(a[0], n) || (n != 1 && n != 2) || !r.quoted[1])
+			return "(error \"(insert DRIVE \\\"IMAGE\\\"): DRIVE 1 or 2\")";
+		if (!hull_apple2_insert(int(n - 1), a[1].c_str()))
+			return "(error " + quote("cannot insert " + a[1]) + ")";
+		return "(ok)";
+	}
+	if (r.word == "eject") {
+		if (a.size() != 1 || !number(a[0], n) || (n != 1 && n != 2))
+			return "(error \"(eject DRIVE): DRIVE 1 or 2\")";
+		if (!hull_apple2_eject(int(n - 1)))
+			return "(error \"no Disk II to eject from\")";
+		return "(ok)";
+	}
+	if (r.word == "save") {
+		std::vector<uint8_t> blob(retro_serialize_size());
+		if (blob.empty() || !retro_serialize(blob.data(), blob.size()))
+			return "(error \"the machine cannot be saved\")";
+		return "(save \"" + hex(blob.data(), blob.size()) + "\")";
+	}
+	if (r.word == "load") {
+		std::vector<uint8_t> blob;
+		if (a.size() != 1 || !unhex(a[0], blob))
+			return "(error \"(load \\\"HEX\\\")\")";
+		if (!retro_unserialize(blob.data(), blob.size()))
+			return "(error \"the blob is refused\")";
+		return "(ok)";
+	}
+	return "(error " + quote("unknown request (" + r.word + ")") + ")";
+}
+
+std::string serve_line(const std::string &line, bool &quit)
+{
+	request     r;
+	std::string why;
+	quit = false;
+	if (!parse(line, r, why))
+		return "(error " + quote(why) + ")";
+	return answer(r, quit);
+}
+
+/* --- --control ------------------------------------------------------- */
+
+/* One client at a time; its requests answered between frames. */
+struct control {
+	int         listener = -1;
+	int         fd = -1;
+	std::string in, out;
+	const char *path = nullptr;
+};
+
+void control_serve(control &c)
+{
+	int fd;
+	while (c.listener >= 0 && (fd = accept4(c.listener, nullptr, nullptr, SOCK_NONBLOCK | SOCK_CLOEXEC)) >= 0) {
+		if (c.fd >= 0) {
+			close(fd);  /* one at a time */
+			continue;
+		}
+		c.fd = fd;
+		c.in.clear();
+		c.out.clear();
+	}
+	if (c.fd < 0)
+		return;
+	char    buffer[4096];
+	ssize_t n;
+	bool    gone = false;
+	while ((n = read(c.fd, buffer, sizeof buffer)) > 0)
+		c.in.append(buffer, size_t(n));
+	if (n == 0 || (n < 0 && errno != EAGAIN && errno != EINTR))
+		gone = true;
+	size_t end;
+	while ((end = c.in.find('\n')) != std::string::npos) {
+		bool quit;
+		c.out += serve_line(c.in.substr(0, end), quit) + "\n";
+		c.in.erase(0, end + 1);
+		if (quit)
+			gone = true;
+	}
+	while (!c.out.empty()) {
+		n = send(c.fd, c.out.data(), c.out.size(), MSG_NOSIGNAL | MSG_DONTWAIT);
+		if (n > 0)
+			c.out.erase(0, size_t(n));
+		else
+			break;
+	}
+	if (gone && c.out.empty()) {
+		close(c.fd);
+		c.fd = -1;
+	}
+}
+
+/* --- --window ------------------------------------------------------- */
+
+/* Asked to stop -- the engine's stop, a test's kill -- the window ends as
+ * if closed, its sockets removed. */
+volatile sig_atomic_t stopping;
+
+void stop(int) { stopping = 1; }
+
+static const char sound_header[] = "hull-apple2 sound 1 44100 2 s16le\n";
+
+void viewer_typed(void *, int, const uint8_t *bytes, size_t length)
+{
+	for (size_t i = 0; i < length; i++)
+		if (bytes[i] < 0x80)
+			hull_apple2_key(bytes[i]);
+}
+
+/* A key from the window's keyboard, as the Apple II's code; 0 for none. */
+unsigned char apple_key(const SDL_KeyboardEvent &k)
+{
+	switch (k.keysym.sym) {
+	case SDLK_RETURN: case SDLK_KP_ENTER: return 0x0d;
+	case SDLK_BACKSPACE: case SDLK_LEFT: return 0x08;
+	case SDLK_RIGHT: return 0x15;
+	case SDLK_UP: return 0x0b;
+	case SDLK_DOWN: return 0x0a;
+	case SDLK_ESCAPE: return 0x1b;
+	case SDLK_TAB: return 0x09;
+	case SDLK_DELETE: return 0x7f;
+	default: break;
+	}
+	if ((k.keysym.mod & KMOD_CTRL) && k.keysym.sym >= SDLK_a && k.keysym.sym <= SDLK_z)
+		return static_cast<unsigned char>(k.keysym.sym - SDLK_a + 1);
+	return 0;
+}
+
+int play(long frames, const char *screenshot, const char *view, const char *sound,
+         const char *control_path)
+{
+	play_view  views;
+	play_sound sounds;
+	control    ctl;
+
+	std::string view_header = "hull-apple2 view 1 " + std::to_string(width) + " "
+	                          + std::to_string(height) + " rgb\n";
+	play_sound_open(&sounds, "hull-apple2", sound, sound_header);
+	play_view_open(&views, "hull-apple2", view, view_header.c_str(), size_t(width) * height * 3);
+	views.input = viewer_typed;
+	views.gone = nullptr;
+	if (control_path) {
+		ctl.listener = play_listen("hull-apple2", control_path);
+		ctl.path = ctl.listener >= 0 ? control_path : nullptr;
+	}
+
+	if (SDL_Init(SDL_INIT_VIDEO | SDL_INIT_EVENTS) != 0) {
+		fprintf(stderr, "hull-apple2: no screen: %s\n", SDL_GetError());
+		return 1;
+	}
+	SDL_Window   *window = SDL_CreateWindow("hull-apple2", SDL_WINDOWPOS_UNDEFINED, SDL_WINDOWPOS_UNDEFINED,
+	                                        int(width) * 2, int(height) * 2, SDL_WINDOW_RESIZABLE);
+	SDL_Renderer *renderer = window ? SDL_CreateRenderer(window, -1, 0) : nullptr;
+	SDL_Texture  *texture = renderer ? SDL_CreateTexture(renderer, SDL_PIXELFORMAT_ARGB8888,
+	                                                     SDL_TEXTUREACCESS_STREAMING, int(width), int(height))
+	                                 : nullptr;
+	if (!texture) {
+		fprintf(stderr, "hull-apple2: no window: %s\n", SDL_GetError());
+		SDL_Quit();
+		return 1;
+	}
+	SDL_RenderSetLogicalSize(renderer, int(width), int(height));
+	SDL_StartTextInput();
+
+	SDL_AudioDeviceID speaker = 0;
+	if (SDL_InitSubSystem(SDL_INIT_AUDIO) == 0) {
+		SDL_AudioSpec want, have;
+		SDL_zero(want);
+		want.freq = 44100;
+		want.format = AUDIO_S16SYS;
+		want.channels = 2;
+		want.samples = 1024;
+		speaker = SDL_OpenAudioDevice(nullptr, 0, &want, &have, 0);
+	}
+	if (speaker)
+		SDL_PauseAudioDevice(speaker, 0);
+	else
+		fprintf(stderr, "hull-apple2: no sound: %s\n", SDL_GetError());
+
+	std::vector<uint8_t> rgb(size_t(width) * height * 3);
+	const double period = 1.0 / 60.0;
+	double       frequency = double(SDL_GetPerformanceFrequency());
+	double       next = double(SDL_GetPerformanceCounter()) / frequency;
+	long         count = 0;
+	struct sigaction ask = {};
+	ask.sa_handler = stop;
+	sigaction(SIGTERM, &ask, nullptr);
+	sigaction(SIGINT, &ask, nullptr);
+	for (bool running = true; running && !stopping && (frames <= 0 || count < frames); count++) {
+		SDL_Event event;
+		while (SDL_PollEvent(&event)) {
+			if (event.type == SDL_QUIT) {
+				running = false;
+			} else if (event.type == SDL_TEXTINPUT) {
+				for (const char *t = event.text.text; *t; t++)
+					if ((unsigned char)*t >= 0x20 && (unsigned char)*t < 0x7f)
+						hull_apple2_key(static_cast<unsigned char>(*t));
+			} else if (event.type == SDL_KEYDOWN) {
+				unsigned char key = apple_key(event.key);
+				if (key)
+					hull_apple2_key(key);
+			}
+		}
+		control_serve(ctl);
+		samples.clear();
+		retro_run();
+		if (views.listener >= 0 && picture.size() == size_t(width) * height) {
+			for (size_t i = 0; i < picture.size(); i++) {
+				rgb[3 * i] = uint8_t(picture[i] >> 16);
+				rgb[3 * i + 1] = uint8_t(picture[i] >> 8);
+				rgb[3 * i + 2] = uint8_t(picture[i]);
+			}
+			play_view_frame(&views, rgb.data());
+		}
+		play_sound_frame(&sounds, samples.data(), samples.size());
+		if (speaker && SDL_GetQueuedAudioSize(speaker) < 44100u * 4u / 5u)
+			SDL_QueueAudio(speaker, samples.data(), Uint32(samples.size() * sizeof samples[0]));
+		SDL_UpdateTexture(texture, nullptr, picture.data(), int(width * 4));
+		SDL_RenderClear(renderer);
+		SDL_RenderCopy(renderer, texture, nullptr, nullptr);
+		SDL_RenderPresent(renderer);
+		next += period;
+		double now = double(SDL_GetPerformanceCounter()) / frequency;
+		if (next > now)
+			SDL_Delay(Uint32((next - now) * 1000.0));
+		else if (now - next > 0.25)
+			next = now;
+	}
+	int status = 0;
+	play_view_close(&views);
+	play_sound_close(&sounds);
+	if (ctl.fd >= 0)
+		close(ctl.fd);
+	if (ctl.listener >= 0) {
+		close(ctl.listener);
+		unlink(ctl.path);
+	}
+	if (screenshot) {
+		FILE *f = fopen(screenshot, "wb");
+		if (!f) {
+			fprintf(stderr, "hull-apple2: cannot write %s\n", screenshot);
+			status = 1;
+		} else {
+			fprintf(f, "P6\n%u %u\n255\n", width, height);
+			for (uint32_t pixel : picture) {
+				fputc(int(pixel >> 16 & 0xff), f);
+				fputc(int(pixel >> 8 & 0xff), f);
+				fputc(int(pixel & 0xff), f);
+			}
+			if (fclose(f) != 0)
+				status = 1;
+		}
+	}
+	if (speaker)
+		SDL_CloseAudioDevice(speaker);
+	SDL_DestroyTexture(texture);
+	SDL_DestroyRenderer(renderer);
+	SDL_DestroyWindow(window);
+	SDL_Quit();
+	return status;
+}
+
+int usage()
+{
+	fprintf(stderr,
+	        "usage: hull-apple2 [--roms DIR] [--model M] [--slot N=CARD]... [--saves DIR]\n"
+	        "                   [--disk1 IMAGE] [--disk2 IMAGE] [--hdd IMAGE]\n"
+	        "       hull-apple2 --window [--frames N] [--screenshot PATH] [--view SOCKET]\n"
+	        "                   [--sound SOCKET] [--control SOCKET] [the same]\n"
+	        "requests on stdin, one per line; see apple2/main.cpp\n");
+	return 2;
+}
+
+} // namespace
+
+int main(int argc, char **argv)
+{
+	const char *roms = nullptr, *disk1 = nullptr, *disk2 = nullptr, *hdd = nullptr;
+	const char *screenshot = nullptr, *view = nullptr, *sound = nullptr, *control_path = nullptr;
+	bool        window = false;
+	long        frames = 0;
+
+	for (int i = 1; i < argc; i++) {
+		std::string flag = argv[i];
+		const char *value = i + 1 < argc ? argv[i + 1] : nullptr;
+		if (flag == "--window") {
+			window = true;
+			continue;
+		}
+		if (!value)
+			return usage();
+		i++;
+		if (flag == "--roms") {
+			roms = value;
+		} else if (flag == "--model") {
+			asked.model = nullptr;
+			for (const model_name &m : models)
+				if (!strcmp(m.name, value))
+					asked.model = &m;
+			if (!asked.model) {
+				fprintf(stderr, "hull-apple2: no model %s: apple2, apple2-plus, apple2e, apple2e-enhanced\n",
+				        value);
+				return 2;
+			}
+		} else if (flag == "--slot") {
+			const char *card = strchr(value, '=');
+			int         slot = value[0] - '0';
+			bool        found = false;
+			for (const card_name &c : cards)
+				if (card && card == value + 1 && c.slot == slot && !strcmp(c.name, card + 1)) {
+					asked.slot[slot] = c.option;
+					found = true;
+				}
+			if (!found) {
+				fprintf(stderr, "hull-apple2: no card %s: slot 3 empty|videohd, 4 empty|mockingboard|mouse|"
+				                "phasor, 5 empty|z80|mockingboard|phasor|sam, 7 empty|hdd\n", value);
+				return 2;
+			}
+		} else if (flag == "--saves") {
+			asked.saves = value;
+		} else if (flag == "--disk1") {
+			disk1 = value;
+		} else if (flag == "--disk2") {
+			disk2 = value;
+		} else if (flag == "--hdd") {
+			hdd = value;
+		} else if (flag == "--frames") {
+			frames = atol(value);
+		} else if (flag == "--screenshot") {
+			screenshot = value;
+		} else if (flag == "--view") {
+			view = value;
+		} else if (flag == "--sound") {
+			sound = value;
+		} else if (flag == "--control") {
+			control_path = value;
+		} else {
+			return usage();
+		}
+	}
+	if (hdd && !asked.slot[7])
+		asked.slot[7] = "Hard Disk Controller";
+
+	/* The model's own ROM is checked here, so a missing one is said
+	 * plainly; the core would end the process on it. */
+	std::string rom_dir = roms ? roms : "";
+	if (rom_dir.empty()) {
+		const char *data = getenv("XDG_DATA_HOME");
+		const char *home = getenv("HOME");
+		if (data && *data)
+			rom_dir = std::string(data) + "/hull/apple2-roms";
+		else if (home)
+			rom_dir = std::string(home) + "/.local/share/hull/apple2-roms";
+	}
+	std::string model_rom = rom_dir + "/" + asked.model->rom;
+	if (access(model_rom.c_str(), R_OK) != 0) {
+		std::string why = "no " + std::string(asked.model->rom) + " in " + rom_dir
+		                  + ": hull ships none of Apple's ROMs; put your own dumps there, or name"
+		                    " their directory with --roms";
+		if (window)
+			fprintf(stderr, "hull-apple2: %s\n", why.c_str());
+		else
+			printf("(error %s)\n", quote(why).c_str());
+		return 1;
+	}
+	setenv("HULL_APPLE2_ROMS", rom_dir.c_str(), 1);
+
+	retro_set_environment(environment);
+	retro_set_video_refresh(video);
+	retro_set_audio_sample(audio_sample);
+	retro_set_audio_sample_batch(audio_batch);
+	retro_set_input_poll(input_poll);
+	retro_set_input_state(input_state);
+	retro_init();
+
+	retro_game_info game = {};
+	game.path = disk1;
+	if (!retro_load_game(disk1 ? &game : nullptr)) {
+		std::string why = disk1 ? std::string("cannot start with ") + disk1 : "the machine does not start";
+		if (window)
+			fprintf(stderr, "hull-apple2: %s\n", why.c_str());
+		else
+			printf("(error %s)\n", quote(why).c_str());
+		return 1;
+	}
+	bool ok = true;
+	if (disk2 && !hull_apple2_insert(1, disk2)) {
+		fprintf(stderr, "hull-apple2: cannot insert %s\n", disk2);
+		ok = false;
+	}
+	if (hdd && !hull_apple2_insert(0, hdd)) {
+		fprintf(stderr, "hull-apple2: cannot insert %s\n", hdd);
+		ok = false;
+	}
+	retro_system_av_info av;
+	retro_get_system_av_info(&av);
+	width = av.geometry.base_width;
+	height = av.geometry.base_height;
+	picture.assign(size_t(width) * height, 0);
+
+	int status = 0;
+	if (!ok) {
+		status = 1;
+	} else if (window) {
+		status = play(frames, screenshot, view, sound, control_path);
+	} else {
+		printf("(ready (version %s) (model %s) (width %u) (height %u))\n",
+		       quote(std::string("hull-apple2 ") + HULL_VERSION).c_str(), quote(asked.model->name).c_str(),
+		       width, height);
+		fflush(stdout);
+		std::string line;
+		int         c;
+		bool        quit = false;
+		while (!quit && (c = getchar()) != EOF) {
+			if (c != '\n') {
+				line += char(c);
+				continue;
+			}
+			std::string reply = serve_line(line, quit);
+			line.clear();
+			puts(reply.c_str());
+			fflush(stdout);
+		}
+	}
+	retro_unload_game();
+	retro_deinit();
+	return status;
+}

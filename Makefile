@@ -456,7 +456,7 @@ TEST_BINS = $(BUILD_DIR)/test/sexpr_test $(BUILD_DIR)/test/framing_test \
 CPPFLAGS += -I. -Isexpr -Iagent -Ispec -Iplan -Iengine -Istore -Ioci -Icli -Icore -I$(GEN_DIR) -I$(SITU_RUNTIME)
 
 .PHONY: esp-qemu-lora check-tsan qemu-emmc
-.PHONY: all install uninstall deb deb-clean screenshots gui check-gui kernel limine nss root install-root check check-docker check-pc check-android check-cuttlefish check-hw check-broker check-broker-wire check-virtiofs check-images check-legacy check-windows kernel-check kernel-cves check-remote check-qemu check-screen check-86box check-arm64-host check-riscv64-host check-s390x-host check-ppc64le-host check-root check-systemd check-vfio check-disk check-usb check-usbredir check-vhost vhost-device dosemu2 cross-ppc64le qemu-ppc check-board check-sanitize sanitize-run check-fuzz check-flip check-nes hull-nes mesen-core test vectors style style-source style-tool style-docs contract hooks clean help install-nss install-nes install-apparmor FORCE
+.PHONY: all install uninstall deb deb-clean screenshots gui check-gui kernel limine nss root install-root check check-docker check-pc check-android check-cuttlefish check-hw check-broker check-broker-wire check-virtiofs check-images check-legacy check-windows kernel-check kernel-cves check-remote check-qemu check-screen check-86box check-arm64-host check-riscv64-host check-s390x-host check-ppc64le-host check-root check-systemd check-vfio check-disk check-usb check-usbredir check-vhost vhost-device dosemu2 cross-ppc64le qemu-ppc check-board check-sanitize sanitize-run check-fuzz check-flip check-nes hull-nes mesen-core apple2-core hull-apple2 check-apple2 install-apple2 test vectors style style-source style-tool style-docs contract hooks clean help install-nss install-nes install-apparmor FORCE
 
 # The software: hull, and the agent its vm and emu engines boot. The NSS
 # module is a helper beside it, which nothing in hull needs to run and
@@ -878,6 +878,29 @@ mesen-core:
 	$(MAKE) -C mesen2 core
 	@echo "built $(MESEN_CORE)"
 
+# The Apple II core (project.md #apple2): AppleWin, from audetto's Linux
+# port (`applewin`, a submodule, GPL-2-or-later), built as its libretro
+# core into the build tree by its CMake -- the networking cards' pcap and
+# slirp off, no frontend but libretro. hull's changes,
+# apple2/applewin/NNNN-*.patch, are applied first, as Mesen's are: the
+# ROMs read from the user's directory and none built in, and the calls
+# hull-apple2 needs past libretro (typed text, a drive's image, the 6502).
+# Not in the default build; GPL-2-or-later, packaged apart as hull-nes is.
+APPLEWIN_BUILD   = $(BUILD_DIR)/applewin
+APPLEWIN_CORE    = $(APPLEWIN_BUILD)/source/frontends/libretro/applewin_libretro.so
+APPLEWIN_PATCHES = $(sort $(wildcard apple2/applewin/*.patch))
+APPLEWIN_LIBDIR  = $(abspath $(dir $(APPLEWIN_CORE)))
+apple2-core:
+	@test -f applewin/CMakeLists.txt || { echo 'applewin is not checked out: git submodule update --init applewin' >&2; exit 1; }
+	@for p in $(APPLEWIN_PATCHES); do \
+		if git -C applewin apply --reverse --check "../$$p" 2>/dev/null; then :; \
+		else git -C applewin apply "../$$p" && echo "applied $$p" || exit 1; fi; \
+	done
+	@test -f '$(APPLEWIN_BUILD)/Makefile' || cmake -S applewin -B '$(APPLEWIN_BUILD)' \
+		-DBUILD_LIBRETRO=ON -DENABLE_NETWORKING=OFF -DCMAKE_BUILD_TYPE=RelWithDebInfo
+	$(MAKE) -C '$(APPLEWIN_BUILD)' applewin_libretro
+	@echo "built $(APPLEWIN_CORE)"
+
 kernel-cves: $(KERNEL_BIN)
 	if [ -d '$(KERNEL_VULNS)/.git' ]; then \
 		git -C '$(KERNEL_VULNS)' fetch -q --depth 1 origin && git -C '$(KERNEL_VULNS)' reset -q --hard FETCH_HEAD; \
@@ -1257,6 +1280,23 @@ $(HULL_NES): $(BUILD_DIR)/nes/main.o $(BUILD_DIR)/nes/nes.o $(BUILD_DIR)/nes/ine
 	$(MESEN_CXX) $(HOST_CFLAGS) $(LDFLAGS) -o $@ $^ -Wl,-rpath,'$$ORIGIN' -L'$(MESEN_LIBDIR)' -l:MesenCore.so \
 		$(HULL_NES_RPATH_FLAG) $(shell sdl2-config --libs) -pthread
 
+# hull-apple2: the Apple II out of process (apple2/main.cpp), a libretro
+# frontend over AppleWin's core and hull's calls into it. Linked to the
+# GPL-2-or-later core, so built by its own target and never by `all`;
+# the core is found beside it ($ORIGIN) or, from the build, in its tree.
+HULL_APPLE2 = $(BUILD_DIR)/hull-apple2
+HULL_APPLE2_BUILD_RPATH ?= $(APPLEWIN_LIBDIR)
+HULL_APPLE2_RPATH_FLAG   = $(if $(HULL_APPLE2_BUILD_RPATH),-Wl$(comma)-rpath$(comma)'$(HULL_APPLE2_BUILD_RPATH)')
+hull-apple2: $(HULL_APPLE2)
+$(BUILD_DIR)/apple2/main.o: apple2/main.cpp play/serve.h VERSION | apple2-core
+	@mkdir -p '$(@D)'
+	$(CXX) --std=c++17 $(CPPFLAGS) $(shell sdl2-config --cflags) -ffunction-sections -fdata-sections $(CXXFLAGS) \
+		-Wall -Wextra -DHULL_VERSION='"$(VERSION)"' \
+		-Iapplewin/source/frontends/libretro/libretro-common/include $(DEPFLAGS) -c -o $@ $<
+$(HULL_APPLE2): $(BUILD_DIR)/apple2/main.o $(BUILD_DIR)/play/serve.o | apple2-core
+	$(CXX) $(HOST_CFLAGS) $(LDFLAGS) -o $@ $^ -Wl,-rpath,'$$ORIGIN' -L'$(APPLEWIN_LIBDIR)' -l:applewin_libretro.so \
+		$(HULL_APPLE2_RPATH_FLAG) $(shell sdl2-config --libs)
+
 # install-nes: hull-nes and the core it links, MesenCore.so, beside hull
 # in HULL_LIBEXEC, with bin/hull-nes a link to it -- on PATH, where respec
 # and (backend nes) look for it. Its own target, as hull-nes is: the core
@@ -1280,7 +1320,7 @@ $(BUILD_DIR)/test/iso_test: $(TEST_ISO_OBJS) $(BUILD_DIR)/engine/iso.o $(GEN_DIR
 
 -include $(SEXPR_OBJS:.o=.d) $(AGENT_OBJS:.o=.d) $(SPEC_OBJS:.o=.d) $(PLAN_OBJS:.o=.d) \
          $(ENGINE_OBJS:.o=.d) $(STORE_OBJS:.o=.d) $(OCI_OBJS:.o=.d) $(CLI_OBJS:.o=.d) $(CORE_OBJS:.o=.d) \
-         $(TEST_OBJS:.o=.d) $(BUILD_DIR)/nes/ines.d $(BUILD_DIR)/nes/nes.d $(BUILD_DIR)/nes/main.d $(BUILD_DIR)/play/serve.d $(BUILD_DIR)/test/nes_conformance_test.d $(BUILD_DIR)/test/nes_test.d \
+         $(TEST_OBJS:.o=.d) $(BUILD_DIR)/nes/ines.d $(BUILD_DIR)/nes/nes.d $(BUILD_DIR)/nes/main.d $(BUILD_DIR)/play/serve.d $(BUILD_DIR)/apple2/main.d $(BUILD_DIR)/test/nes_conformance_test.d $(BUILD_DIR)/test/nes_test.d \
          $(BUILD_DIR)/agent/agent.d
 
 # --- checks -----------------------------------------------------------------
@@ -1383,6 +1423,15 @@ check-nes: $(BUILD_DIR)/test/nes_test $(BUILD_DIR)/test/nes_conformance_test $(H
 	for rom in official_only instr_misc instr_timing ppu_vbl_nmi; do \
 		$(BUILD_DIR)/test/nes_conformance_test blargg "$(NES_ROMS)/$$rom.nes" || exit 1; \
 	done
+
+# The Apple II (project.md #apple2): hull-apple2 over the AppleWin core
+# (`apple2-core`, minutes the first time), its requests, window and
+# sockets, booting a disk the test writes. AppleWin's own copies of the
+# ROMs in the checkout stand in for the user's dumps; neither hull's
+# build nor its packages carry them.
+APPLE2_TEST_ROMS ?= applewin/resource
+check-apple2: $(HULL_APPLE2)
+	BUILD_DIR='$(BUILD_DIR)' sh test/apple2_test.sh '$(HULL_APPLE2)' '$(APPLE2_TEST_ROMS)'
 
 check-flip: $(HULL) $(AGENT_BIN) $(PROBE) $(BUILD_DIR)/test/tree_tar
 	BUILD_DIR='$(BUILD_DIR)' sh test/flip_test.sh '$(HULL)' '$(PROBE)' \
