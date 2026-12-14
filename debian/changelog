@@ -1,3 +1,10 @@
+hull (0.90-020) unstable; urgency=medium
+
+  * hull-gui: Settings changes what New asked -- a Linux machine's
+    hostname, working directory and overlay, and SSH.
+
+ -- Nabeel Sowan <nabeel@vibes.se>  Mon, 14 Dec 2026 22:39:34 +0100
+
 hull (0.90-019) unstable; urgency=medium
 
   * hull-gui: Settings offers each kind of machine what its engine takes,
