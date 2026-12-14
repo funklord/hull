@@ -29,6 +29,16 @@
 
 static const QString default_choice = QStringLiteral("Default");
 
+/* A (medium ...) record as a line of a Storage list: its type and source. */
+static QString medium_line(const QString &record)
+{
+	const QString w = QStringLiteral("(machine ") + record + QLatin1Char(')');
+	const QString type = spec_value(w, { QStringLiteral("medium"), QStringLiteral("type") });
+	const QString source = spec_value(w, { QStringLiteral("medium"), QStringLiteral("source") });
+
+	return type.isEmpty() || source.isEmpty() ? QString() : QStringLiteral("%1  %2").arg(type, source);
+}
+
 settings_dialog::settings_dialog(const QString &file_path, bool pc, const QString &hull_path,
                                  QWidget *parent)
     : QDialog(parent), file(file_path), hull(hull_path)
@@ -55,29 +65,113 @@ settings_dialog::settings_dialog(const QString &file_path, bool pc, const QStrin
 	 * are taken out once filled. */
 	for (const char *title : { "System", "Display", "Storage", "Audio", "Network", "Shared Folders" })
 		page(QString::fromLatin1(title));
+	/* What the machine is decides what it takes, as the engines declare:
+	 * a NES and an Apple II have no memory, processors, network, ports or
+	 * shared folders to set; a DOS PC no network or ports. A backend may
+	 * name the class or its engine. */
+	const QString backend = spec_value(text, { QStringLiteral("backend") });
+	const bool    apple2 = backend == QStringLiteral("apple2") || backend == QStringLiteral("micro");
+	const bool    nes = backend == QStringLiteral("nes") || backend == QStringLiteral("console");
+	const bool    dos = backend == QStringLiteral("dos") || backend == QStringLiteral("dosbox") ||
+	                    backend == QStringLiteral("dosemu");
+	const bool    played = apple2 || nes;
+	const bool    vm = backend == QStringLiteral("vm") || backend == QStringLiteral("emu") ||
+	                   backend == QStringLiteral("qemu");
+
 	page(QStringLiteral("System"));
-	add(QStringLiteral("&Memory:"), { QStringLiteral("memory") },
-	    { QStringLiteral("256M"), QStringLiteral("512M"), QStringLiteral("1G"), QStringLiteral("2G"),
-	      QStringLiteral("4G"), QStringLiteral("8G"), QStringLiteral("16G") },
-	    true, true);
-	add(QStringLiteral("&Processors:"), { QStringLiteral("cpus") },
-	    { QStringLiteral("1"), QStringLiteral("2"), QStringLiteral("4"), QStringLiteral("6"),
-	      QStringLiteral("8") },
-	    true, false);
+	if (!played) {
+		add(QStringLiteral("&Memory:"), { QStringLiteral("memory") },
+		    { QStringLiteral("256M"), QStringLiteral("512M"), QStringLiteral("1G"), QStringLiteral("2G"),
+		      QStringLiteral("4G"), QStringLiteral("8G"), QStringLiteral("16G") },
+		    true, true);
+		add(QStringLiteral("&Processors:"), { QStringLiteral("cpus") },
+		    { QStringLiteral("1"), QStringLiteral("2"), QStringLiteral("4"), QStringLiteral("6"),
+		      QStringLiteral("8") },
+		    true, false);
+	}
 	/* What it runs, New's Command again: Default is the image's own. A
-	 * PC or a phone boots and runs nothing of the file's. */
-	if (!pc && spec_value(text, { QStringLiteral("backend") }) != QStringLiteral("mobile") &&
+	 * PC or a phone boots and runs nothing of the file's, an Apple II its
+	 * disks; a NES's is its ROM and hull-nes's flags. */
+	if (!pc && !apple2 && spec_value(text, { QStringLiteral("backend") }) != QStringLiteral("mobile") &&
 	    !spec_value(text, { QStringLiteral("source") }).startsWith(QStringLiteral("\"android:")) &&
 	    !spec_value(text, { QStringLiteral("source") }).startsWith(QStringLiteral("\"cuttlefish:")) &&
 	    !spec_value(text, { QStringLiteral("source") }).startsWith(QStringLiteral("\"phone:")))
 		add(QStringLiteral("&Command:"), { QStringLiteral("command") },
 		    { QStringLiteral("sleep infinity") }, true, false, true);
-	page(QStringLiteral("Network"));
-	add(QStringLiteral("&Network:"), { QStringLiteral("network") },
-	    { QStringLiteral("nat"), QStringLiteral("none") }, false, false);
+	if (!played && !dos) {
+		page(QStringLiteral("Network"));
+		add(QStringLiteral("&Network:"), { QStringLiteral("network") },
+		    { QStringLiteral("nat"), QStringLiteral("none") }, false, false);
+	}
 	page(QStringLiteral("Display"));
+	/* A NES's and an Apple II's screen is their program's window, the
+	 * view hull-gui shows being the same program's. */
 	add(QStringLiteral("&Screen:"), { QStringLiteral("display") },
-	    { QStringLiteral("window"), QStringLiteral("vnc"), QStringLiteral("local") }, false, false);
+	    played ? QStringList{ QStringLiteral("window") }
+	           : QStringList{ QStringLiteral("window"), QStringLiteral("vnc"), QStringLiteral("local") },
+	    false, false);
+	/* 3D, as New offers it: a vm's or emu's by qemu's own tuning, a
+	 * PC's by its own; a vm's sound, a PC's card being below. */
+	if (vm) {
+		add(QStringLiteral("&3D:"), { QStringLiteral("tuning"), QStringLiteral("qemu"), QStringLiteral("gpu") },
+		    { QStringLiteral("2d"), QStringLiteral("virgl"), QStringLiteral("venus") }, false, false);
+		page(QStringLiteral("Audio"));
+		add(QStringLiteral("S&ound:"), { QStringLiteral("tuning"), QStringLiteral("qemu"), QStringLiteral("sound") },
+		    { QStringLiteral("virtio"), QStringLiteral("none") }, false, false);
+	}
+	/* An Apple II's own, (tuning (apple2 ...)): its model, the cards in
+	 * its slots -- which a slot can hold is the engine's to say, and the
+	 * planner checks it on OK -- the user's ROM dumps and where a disk it
+	 * writes is kept; its disks below. */
+	if (apple2) {
+		const QStringList a2 = { QStringLiteral("tuning"), QStringLiteral("apple2") };
+
+		page(QStringLiteral("System"));
+		add(QStringLiteral("&Model:"), a2 + QStringList{ QStringLiteral("model") },
+		    { QStringLiteral("apple2e-enhanced"), QStringLiteral("apple2e"), QStringLiteral("apple2-plus"),
+		      QStringLiteral("apple2") },
+		    false, false);
+		add(QStringLiteral("Slot &3:"), a2 + QStringList{ QStringLiteral("slot3") },
+		    { QStringLiteral("empty"), QStringLiteral("videohd") }, false, false);
+		add(QStringLiteral("Slot &4:"), a2 + QStringList{ QStringLiteral("slot4") },
+		    { QStringLiteral("mockingboard"), QStringLiteral("mouse"), QStringLiteral("phasor"),
+		      QStringLiteral("empty") },
+		    false, false);
+		add(QStringLiteral("Slot &5:"), a2 + QStringList{ QStringLiteral("slot5") },
+		    { QStringLiteral("empty"), QStringLiteral("z80"), QStringLiteral("mockingboard"),
+		      QStringLiteral("phasor"), QStringLiteral("sam") },
+		    false, false);
+		add(QStringLiteral("Slot &7:"), a2 + QStringList{ QStringLiteral("slot7") },
+		    { QStringLiteral("empty"), QStringLiteral("hdd") }, false, false);
+		add(QStringLiteral("&ROMs:"), a2 + QStringList{ QStringLiteral("roms") }, {}, true, true);
+		fields.last().box->setToolTip(QStringLiteral("A folder of your own ROM dumps, by AppleWin's "
+		                                             "file names; hull ships none of Apple's. Default: "
+		                                             "~/.local/share/hull/apple2-roms"));
+		page(QStringLiteral("Storage"));
+		add(QStringLiteral("&Written disks kept in:"), a2 + QStringList{ QStringLiteral("state") },
+		    { QStringLiteral("./") }, true, true);
+		fields.last().box->setToolTip(QStringLiteral("Where a disk the machine writes is kept, a "
+		                                             "copy; Default: write-protected disks"));
+
+		auto *add_floppy = new QPushButton(QStringLiteral("Add &Floppy..."));
+		auto *add_hard = new QPushButton(QStringLiteral("Add &Hard Disk..."));
+
+		media = record_list(QStringLiteral("Disks:"), QStringLiteral("media"), medium_line,
+		                    { add_floppy, add_hard });
+		connect(add_floppy, &QPushButton::clicked, this, [this]() { add_medium(QStringLiteral("floppy")); });
+		connect(add_hard, &QPushButton::clicked, this, [this]() { add_medium(QStringLiteral("disk")); });
+	}
+	/* A DOS PC's floppies and discs, A: and B:, D: on. */
+	if (dos) {
+		auto *add_floppy = new QPushButton(QStringLiteral("Add &Floppy..."));
+		auto *add_disc = new QPushButton(QStringLiteral("Add D&isc..."));
+
+		page(QStringLiteral("Storage"));
+		media = record_list(QStringLiteral("Floppies and discs:"), QStringLiteral("media"), medium_line,
+		                    { add_floppy, add_disc });
+		connect(add_floppy, &QPushButton::clicked, this, [this]() { add_medium(QStringLiteral("floppy")); });
+		connect(add_disc, &QPushButton::clicked, this, [this]() { add_medium(QStringLiteral("cdrom")); });
+	}
 	/* A phone's own, (tuning (mobile ...)): its screen's shape, which an
 	 * app is tested against, its GPU and how it runs. Told by its backend
 	 * or by its source's kind, a phone's alone. */
@@ -134,6 +228,9 @@ settings_dialog::settings_dialog(const QString &file_path, bool pc, const QStrin
 		      QStringLiteral("es1370"), QStringLiteral("adlib"), QStringLiteral("gus"),
 		      QStringLiteral("none") },
 		    false, false);
+		page(QStringLiteral("Display"));
+		add(QStringLiteral("&3D:"), { QStringLiteral("tuning"), QStringLiteral("pc"), QStringLiteral("gpu") },
+		    { QStringLiteral("virgl"), QStringLiteral("venus") }, false, false);
 		page(QStringLiteral("System"));
 		add(QStringLiteral("&Pointer:"),
 		    { QStringLiteral("tuning"), QStringLiteral("pc"), QStringLiteral("pointer") },
@@ -211,10 +308,7 @@ settings_dialog::settings_dialog(const QString &file_path, bool pc, const QStrin
 	/* A vm's or emu's media, its NOR flash and its eMMC (project.md
 	 * section 3.15), each added by an image of a size the engine takes,
 	 * made in the machine's folder on OK. */
-	const QString backend = spec_value(text, { QStringLiteral("backend") });
-
-	if (!pc && (backend == QStringLiteral("vm") || backend == QStringLiteral("emu") ||
-	            backend == QStringLiteral("qemu"))) {
+	if (!pc && vm) {
 		auto *add_flash = new QPushButton(QStringLiteral("Add &Flash..."));
 		auto *add_emmc = new QPushButton(QStringLiteral("Add &eMMC..."));
 
@@ -234,10 +328,11 @@ settings_dialog::settings_dialog(const QString &file_path, bool pc, const QStrin
 		connect(add_flash, &QPushButton::clicked, this, [this]() { add_storage(QStringLiteral("nor")); });
 		connect(add_emmc, &QPushButton::clicked, this, [this]() { add_storage(QStringLiteral("emmc")); });
 	}
-	/* Every class's: VirtualBox's Port Forwarding and Shared Folders. */
-	{
+	/* Every class's that has them: VirtualBox's Port Forwarding and
+	 * Shared Folders. A DOS PC shares folders as drives, and has no
+	 * network for a port. */
+	if (!played && !dos) {
 		auto *add_port_button = new QPushButton(QStringLiteral("Add P&ort..."));
-		auto *add_folder_button = new QPushButton(QStringLiteral("Add &Folder..."));
 
 		page(QStringLiteral("Network"));
 		ports = record_list(QStringLiteral("Forwarded ports:"), QStringLiteral("ports"),
@@ -254,6 +349,10 @@ settings_dialog::settings_dialog(const QString &file_path, bool pc, const QStrin
 		                    },
 		                    { add_port_button });
 		connect(add_port_button, &QPushButton::clicked, this, &settings_dialog::add_port);
+	}
+	if (!played) {
+		auto *add_folder_button = new QPushButton(QStringLiteral("Add &Folder..."));
+
 		page(QStringLiteral("Shared Folders"));
 		folders = record_list(QStringLiteral("Shared folders:"), QStringLiteral("volumes"),
 		                      [](const QString &record) {
@@ -397,10 +496,15 @@ QString settings_dialog::folder_path(const QString &chosen)
 /* A disk or disc image, by a file dialog. */
 void settings_dialog::add_medium(const QString &type)
 {
+	const bool    floppy = type == QStringLiteral("floppy");
 	const QString image = QFileDialog::getOpenFileName(
-	    this, type == QStringLiteral("disk") ? QStringLiteral("Add Disk") : QStringLiteral("Add Disc"),
-	    QFileInfo(file).absolutePath(), type == QStringLiteral("disk") ?
-	            QStringLiteral("Disk images (*.qcow2 *.img *.raw *.vdi *.vmdk *.vhd *.vhdx);;All files (*)") :
+	    this, floppy ? QStringLiteral("Add Floppy") : type == QStringLiteral("disk") ? QStringLiteral("Add Disk")
+	                                                                               : QStringLiteral("Add Disc"),
+	    QFileInfo(file).absolutePath(),
+	    floppy ? QStringLiteral("Floppy images (*.img *.ima *.dsk *.do *.po *.nib *.woz);;All files (*)") :
+	    type == QStringLiteral("disk") ?
+	            QStringLiteral("Disk images (*.qcow2 *.img *.raw *.vdi *.vmdk *.vhd *.vhdx *.hdv *.2mg);;"
+	                           "All files (*)") :
 	            QStringLiteral("Disc images (*.iso);;All files (*)"));
 	const QString path = image.isEmpty() ? QString() : folder_path(image);
 

@@ -1,0 +1,202 @@
+/* settings_test.cpp -- Settings (gui/src/settings_dialog.h) on a machine
+ * of each kind: what each is offered, as its engine takes it, and what a
+ * change writes. Arguments: hull, whose planner checks a change, and a
+ * scratch directory the test writes its machines in. Run offscreen by
+ * `make check-gui`. */
+
+#include "settings_dialog.h"
+
+#include <QApplication>
+#include <QComboBox>
+#include <QDir>
+#include <QFile>
+#include <QLabel>
+#include <QSet>
+
+#include <cstdio>
+
+static int cases;
+static int failures;
+
+static void check(bool ok, const char *what, const QString &said = QString())
+{
+	cases++;
+	if (!ok) {
+		failures++;
+		std::printf("FAIL: %s\n", what);
+		if (!said.isEmpty())
+			std::printf("    %s\n", said.toLocal8Bit().constData());
+	}
+}
+
+static QString write(const QString &dir, const QString &name, const QString &text)
+{
+	const QString path = dir + QLatin1Char('/') + name + QStringLiteral(".conf");
+	QFile         file(path);
+
+	file.open(QIODevice::WriteOnly | QIODevice::Truncate);
+	file.write(text.toUtf8());
+	return path;
+}
+
+static QString read(const QString &path)
+{
+	QFile file(path);
+	return file.open(QIODevice::ReadOnly) ? QString::fromUtf8(file.readAll()) : QString();
+}
+
+/* The labels of the fields and lists a dialog offers, mnemonics taken out. */
+static QSet<QString> offered(const settings_dialog &dialog)
+{
+	QSet<QString> labels;
+
+	for (const QLabel *label : dialog.findChildren<QLabel *>()) {
+		QString text = label->text();
+
+		text.remove(QLatin1Char('&'));
+		if (text.endsWith(QLatin1Char(':')))
+			labels << text.chopped(1);
+	}
+	return labels;
+}
+
+static QComboBox *field(const settings_dialog &dialog, const QString &label)
+{
+	for (const QLabel *l : dialog.findChildren<QLabel *>())
+		if (QString(l->text()).remove(QLatin1Char('&')) == label + QLatin1Char(':'))
+			return qobject_cast<QComboBox *>(l->buddy());
+	return nullptr;
+}
+
+static QString list(const QSet<QString> &labels)
+{
+	QStringList sorted(labels.begin(), labels.end());
+	sorted.sort();
+	return sorted.join(QStringLiteral(", "));
+}
+
+int main(int argc, char **argv)
+{
+	qputenv("QT_QPA_PLATFORM", "offscreen");
+	QApplication app(argc, argv);
+
+	if (argc != 3) {
+		std::fprintf(stderr, "usage: settings_test HULL SCRATCH\n");
+		return 2;
+	}
+	const QString hull = QString::fromLocal8Bit(argv[1]);
+	const QString dir = QString::fromLocal8Bit(argv[2]);
+
+	QDir().mkpath(dir + QStringLiteral("/apple"));
+	QDir().mkpath(dir + QStringLiteral("/game"));
+	QDir().mkpath(dir + QStringLiteral("/c"));
+	QDir().mkpath(dir + QStringLiteral("/rootfs"));
+
+	/* An Apple II: its model, cards, ROMs, written disks and disks; none
+	 * of what its engine refuses. */
+	{
+		const QString path = write(dir, QStringLiteral("apple2"),
+		                           QStringLiteral("(machine (backend apple2) (source \"dir:./apple\"))\n"));
+		settings_dialog dialog(path, false, hull);
+		const QSet<QString> labels = offered(dialog);
+
+		check(dialog.usable(), "an Apple II's file opens");
+		for (const char *want : { "Model", "Slot 3", "Slot 4", "Slot 5", "Slot 7", "ROMs",
+		                          "Written disks kept in", "Disks", "Screen" })
+			check(labels.contains(QString::fromLatin1(want)), want, list(labels));
+		for (const char *refused : { "Memory", "Processors", "Command", "Network", "Forwarded ports",
+		                             "Shared folders", "3D" })
+			check(!labels.contains(QString::fromLatin1(refused)), refused, list(labels));
+		QComboBox *screen = field(dialog, QStringLiteral("Screen"));
+		check(screen != nullptr && screen->findText(QStringLiteral("vnc")) < 0 &&
+		          screen->findText(QStringLiteral("window")) > 0,
+		      "an Apple II's screen is its window alone");
+
+		dialog.accept();
+		check(read(path) == QStringLiteral("(machine (backend apple2) (source \"dir:./apple\"))\n"),
+		      "an untouched OK writes nothing", read(path));
+	}
+	{
+		const QString path = write(dir, QStringLiteral("apple2b"),
+		                           QStringLiteral("(machine (backend apple2) (source \"dir:./apple\"))\n"));
+		settings_dialog dialog(path, false, hull);
+		QComboBox      *model = field(dialog, QStringLiteral("Model"));
+		QComboBox      *slot4 = field(dialog, QStringLiteral("Slot 4"));
+
+		check(model != nullptr && slot4 != nullptr, "the model and slot 4 are fields");
+		if (model != nullptr && slot4 != nullptr) {
+			model->setCurrentIndex(model->findText(QStringLiteral("apple2-plus")));
+			slot4->setCurrentIndex(slot4->findText(QStringLiteral("mouse")));
+			dialog.accept();
+		}
+		const QString written = read(path);
+		check(written.contains(QStringLiteral("(model apple2-plus)")) &&
+		          written.contains(QStringLiteral("(slot4 mouse)")) &&
+		          written.contains(QStringLiteral("(tuning (apple2")),
+		      "a model and a card are written as (tuning (apple2 ...))", written);
+	}
+
+	/* A NES: its command, the ROM and hull-nes's flags, and its window. */
+	{
+		const QString path = write(dir, QStringLiteral("nes"),
+		                           QStringLiteral("(machine (backend nes) (source \"dir:./game\") "
+		                                          "(command \"smb.nes\"))\n"));
+		settings_dialog dialog(path, false, hull);
+		const QSet<QString> labels = offered(dialog);
+
+		check(labels.contains(QStringLiteral("Command")) && labels.contains(QStringLiteral("Screen")),
+		      "a NES has its command and screen", list(labels));
+		for (const char *refused : { "Memory", "Processors", "Network", "Forwarded ports", "Shared folders" })
+			check(!labels.contains(QString::fromLatin1(refused)), refused, list(labels));
+	}
+
+	/* A DOS PC: its floppies and discs, its folders as drives; no network. */
+	{
+		const QString path = write(dir, QStringLiteral("dos"),
+		                           QStringLiteral("(machine (backend dosbox) (source \"dir:./c\"))\n"));
+		settings_dialog dialog(path, false, hull);
+		const QSet<QString> labels = offered(dialog);
+
+		check(labels.contains(QStringLiteral("Floppies and discs")) &&
+		          labels.contains(QStringLiteral("Shared folders")) &&
+		          labels.contains(QStringLiteral("Memory")),
+		      "a DOS PC has its floppies, discs, folders and memory", list(labels));
+		check(!labels.contains(QStringLiteral("Network")) &&
+		          !labels.contains(QStringLiteral("Forwarded ports")),
+		      "and no network or ports", list(labels));
+	}
+
+	/* A vm: 3D and sound, as New writes them, and a change written. */
+	{
+		const QString path = write(dir, QStringLiteral("vm"),
+		                           QStringLiteral("(machine (backend vm) (source \"dir:./rootfs\"))\n"));
+		settings_dialog dialog(path, false, hull);
+		const QSet<QString> labels = offered(dialog);
+		QComboBox          *sound = field(dialog, QStringLiteral("Sound"));
+
+		check(labels.contains(QStringLiteral("3D")) && labels.contains(QStringLiteral("Sound")) &&
+		          labels.contains(QStringLiteral("Memory")) && labels.contains(QStringLiteral("Network")),
+		      "a vm has 3D and sound beside its memory and network", list(labels));
+		if (sound != nullptr) {
+			sound->setCurrentIndex(sound->findText(QStringLiteral("virtio")));
+			dialog.accept();
+		}
+		check(read(path).contains(QStringLiteral("(tuning (qemu (sound virtio)))")),
+		      "a vm's sound is written as qemu's tuning", read(path));
+	}
+
+	/* A PC: its 3D beside its card, sound and chipset. */
+	{
+		const QString path = write(dir, QStringLiteral("pc"),
+		                           QStringLiteral("(machine (backend pc) (source \"dir:./rootfs\"))\n"));
+		settings_dialog dialog(path, true, hull);
+		const QSet<QString> labels = offered(dialog);
+
+		check(labels.contains(QStringLiteral("3D")) && labels.contains(QStringLiteral("Sound")) &&
+		          labels.contains(QStringLiteral("Chipset")),
+		      "a PC has 3D, its sound card and its chipset", list(labels));
+	}
+
+	std::printf("settings_test: %d cases, %d failed\n", cases, failures);
+	return failures == 0 ? 0 : 1;
+}

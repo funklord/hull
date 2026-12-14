@@ -1131,6 +1131,23 @@ void main_window::show_details()
 	line("Chipset", value({ QStringLiteral("tuning"), QStringLiteral("pc"), QStringLiteral("machine") }));
 	line("Firmware", value({ QStringLiteral("tuning"), QStringLiteral("pc"), QStringLiteral("firmware") }));
 	line("TPM", value({ QStringLiteral("tuning"), QStringLiteral("pc"), QStringLiteral("tpm") }));
+	/* An Apple II's model and cards, and the folders it reads its ROMs
+	 * from and keeps written disks in. */
+	{
+		const QStringList a2 = { QStringLiteral("tuning"), QStringLiteral("apple2") };
+		QStringList       cards;
+
+		line("Model", value(a2 + QStringList{ QStringLiteral("model") }));
+		for (const char *slot : { "slot3", "slot4", "slot5", "slot7" }) {
+			const QString card = value(a2 + QStringList{ QString::fromLatin1(slot) });
+
+			if (!card.isEmpty())
+				cards << QStringLiteral("%1 %2").arg(QString::fromLatin1(slot).mid(4), card);
+		}
+		line("Cards", cards.join(QStringLiteral(", ")));
+		line("ROMs", value(a2 + QStringList{ QStringLiteral("roms") }));
+		line("Disks kept", value(a2 + QStringList{ QStringLiteral("state") }));
+	}
 	{
 		/* Its words, each a string as written, shown as a shell line. */
 		static const QRegularExpression word(QStringLiteral("\"((?:[^\"\\\\]|\\\\.)*)\""));
@@ -1167,6 +1184,16 @@ void main_window::show_details()
 				     "Floppy" : type == QStringLiteral("usb") ? "USB stick" : "Disk",
 				     of(m, { QStringLiteral("source") }));
 			}
+		}
+	}
+	{
+		const QString card = value({ QStringLiteral("tuning"), QStringLiteral("pc"), QStringLiteral("sound") });
+		const QString vm_sound = value({ QStringLiteral("tuning"), QStringLiteral("qemu"), QStringLiteral("sound") });
+
+		if (!card.isEmpty() || !vm_sound.isEmpty()) {
+			section("Audio");
+			line("Card", card);
+			line("Sound", vm_sound);
 		}
 	}
 	{

@@ -564,6 +564,21 @@ $(LIST_TEST): $(BUILD_DIR)/test/gui-list/Makefile gui/test/machine_list_test.cpp
               gui/src/machine_list.cpp gui/src/machine_list.h
 	$(MAKE) -C '$(BUILD_DIR)/test/gui-list'
 
+# Settings on a machine of each kind (gui/test/settings_test.cpp), against
+# hull's planner; its machines written in a directory of its own, emptied
+# before and after it runs.
+SETTINGS_TEST = $(BUILD_DIR)/test/gui/settings_test
+
+$(BUILD_DIR)/test/gui-settings/Makefile: gui/test/settings_test.pro $(QMAKE_PATHS)
+	@mkdir -p '$(@D)'
+	cd '$(@D)' && $(QMAKE) '$(CURDIR)/gui/test/settings_test.pro' \
+	    HULL_BUILD='$(abspath $(BUILD_DIR))'
+
+$(SETTINGS_TEST): $(BUILD_DIR)/test/gui-settings/Makefile gui/test/settings_test.cpp \
+                  gui/src/settings_dialog.cpp gui/src/settings_dialog.h \
+                  gui/src/machine_list.cpp gui/src/machine_list.h
+	$(MAKE) -C '$(BUILD_DIR)/test/gui-settings'
+
 $(BUILD_DIR)/test/gui-build/Makefile: gui/test/core_link_test.pro $(QMAKE_PATHS)
 	@mkdir -p '$(@D)'
 	cd '$(@D)' && $(QMAKE) '$(CURDIR)/gui/test/core_link_test.pro' \
@@ -582,9 +597,13 @@ screenshots: $(HULL) $(GUI_BIN)
 
 # The agent too: the mouse case boots a vm, and a fresh BUILD_DIR had none,
 # its tablet case failing "hull-agent beside hull cannot be read" (2026-12-11).
-check-gui: $(HULL) $(AGENT_BIN) $(GUI_BIN) $(LINK_TEST) $(LIST_TEST) $(PROBE)
+check-gui: $(HULL) $(AGENT_BIN) $(GUI_BIN) $(LINK_TEST) $(LIST_TEST) $(SETTINGS_TEST) $(PROBE)
 	@if [ -z '$(GUI_QTTY)' ]; then echo 'check-gui: needs qtty/, for the snapshot' >&2; \
 	    exit 1; fi
+	rm -rf '$(BUILD_DIR)/test/gui-settings/scratch'
+	mkdir -p '$(BUILD_DIR)/test/gui-settings/scratch'
+	timeout 120 '$(SETTINGS_TEST)' '$(abspath $(HULL))' '$(abspath $(BUILD_DIR))/test/gui-settings/scratch'
+	rm -rf '$(BUILD_DIR)/test/gui-settings/scratch'
 	BUILD_DIR='$(BUILD_DIR)' sh test/gui_test.sh '$(abspath $(HULL))' '$(abspath $(GUI_BIN))' \
 	    '$(abspath $(LINK_TEST))' '$(abspath $(PROBE))' '$(abspath $(LIST_TEST))'
 
