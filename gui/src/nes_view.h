@@ -28,6 +28,8 @@ public:
 	int     frames() const { return drawn; }
 	quint8  pad() const { return sent; }
 	QImage  picture() const { return frame; }
+	/* Whether its sound is asked for: on a desktop, not under qtty. */
+	bool    hearing() const { return listen != nullptr; }
 
 signals:
 	/* The view's stream ended: the machine stopped, or hull could not
@@ -44,6 +46,7 @@ protected:
 
 private:
 	void read_frames();
+	void read_sound();
 	void expire();
 	void send_pad();
 
@@ -62,6 +65,11 @@ private:
 	qint64    until[8] = {};
 	QElapsedTimer clock;
 	QTimer   *expiry = nullptr;
+	/* Its sound, `hull exec ID -- sound`, played where a device is. */
+	QProcess   *listen = nullptr;
+	QByteArray  heard;
+	bool        heard_header = false;
+	void       *speaker = nullptr;   /* ALSA's snd_pcm_t, opened where it can be */
 };
 
 #endif

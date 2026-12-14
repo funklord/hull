@@ -18,6 +18,10 @@ hull-nes \- a NES, played on a window or driven an instruction at a time
 .IR N ]
 .RB [ \-\-screenshot
 .IR PATH ]
+.RB [ \-\-view
+.IR SOCKET ]
+.RB [ \-\-sound
+.IR SOCKET ]
 .RI [ flags ]
 .I ROM
 .br
@@ -89,6 +93,18 @@ with
 write the last frame to
 .I PATH
 as a PPM.
+.TP
+.BI \-\-view " SOCKET"
+with
+.BR \-\-window ,
+serve the game to viewers on a Unix socket: a header line, then whole
+256 by 240 RGB frames; each byte a viewer writes is pad 1's buttons.
+.TP
+.BI \-\-sound " SOCKET"
+with
+.BR \-\-window ,
+serve its sound likewise: a header line, then 48 kHz stereo 16-bit
+little-endian samples as each frame mixes them.
 .SH EXIT STATUS
 0 when the game or the requests end normally; 1 when the image is
 refused or the machine stops; 2 for a usage error.

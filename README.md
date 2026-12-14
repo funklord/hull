@@ -608,7 +608,7 @@ an instruction at a time and reads its whole state.
 |---|---|
 | Install | the `hull-nes` package from `make deb`, or `make install-nes`: `hull-nes` and `MesenCore.so`, apart from `hull` because the core is GPL-3 |
 | Screen | `(display window)`, an SDL window, the keyboard pad 1 (arrows, X for A, Z for B, Enter, Right Shift); without one it runs unseen |
-| Sound | heard with a window |
+| Sound | heard with a window, and in hull-gui's view of it on a desktop; `hull exec ID -- sound` streams it |
 | Saves | a battery cartridge's in `GAME.sav` beside the ROM, read at the start, written as it changes and at the end |
 | Scripted | `(command "GAME.nes" --frames 600 --screenshot end.ppm)`: played that long, its last picture written in the directory |
 | Mappers | NROM, MMC1, UxROM and CNROM are held by the tests; Mesen plays the rest |

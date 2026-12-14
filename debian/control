@@ -4,7 +4,8 @@ Priority: optional
 Maintainer: Nabeel Sowan <nabeel@vibes.se>
 Homepage: https://github.com/funklord/hull
 Build-Depends: debhelper-compat (= 13), python3, situc (>= 1.01), gcc, make, libssl-dev, zlib1g-dev,
- libzstd-dev, liblzma-dev, qt6-base-dev, qmake6, g++, libgio-2.0-dev, libegl-dev, clang, libsdl2-dev
+ libzstd-dev, liblzma-dev, qt6-base-dev, qmake6, g++, libgio-2.0-dev, libegl-dev, clang, libsdl2-dev,
+ libasound2-dev
 Rules-Requires-Root: no
 
 Package: hull

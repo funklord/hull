@@ -199,6 +199,36 @@ kill -TERM "$pid" 2>/dev/null
 wait "$pid"
 check "the socket is removed when the game ends" "$(ls "$dir"/view.sock 2>&1)" 'No such file'
 
+# --sound: a listener reads a line and then the mix, 48 kHz stereo. The
+# tone ROM sounds 440 Hz, so a second of it crosses its mean about 880
+# times.
+"$nes_test" --write-tone-rom "$dir/tone.nes" || { echo "nes_wire_test: no tone ROM" >&2; exit 1; }
+cat > "$dir/hear.py" <<'PY'
+import socket, struct, sys
+s = socket.socket(socket.AF_UNIX)
+s.settimeout(10)
+s.connect(sys.argv[1])
+f = s.makefile('rb')
+print(f.readline().decode().strip())
+data = f.read(48000 * 4)
+left = struct.unpack('<%dh' % (len(data) // 2), data)[0::2]
+mean = sum(left) / max(len(left), 1)
+print(len(data), max(left) - min(left), sum(1 for a, b in zip(left, left[1:]) if (a - mean) * (b - mean) < 0))
+PY
+SDL_VIDEODRIVER=dummy SDL_AUDIODRIVER=dummy timeout 60 "$hull_nes" --window --frames 300 \
+	--sound "$dir/sound.sock" "$dir/tone.nes" > /dev/null 2>&1 &
+pid=$!
+tries=0
+until [ -S "$dir/sound.sock" ] || [ "$tries" -ge 50 ]; do tries=$((tries + 1)); sleep 0.1; done
+out=$(timeout 20 python3 -I "$dir/hear.py" "$dir/sound.sock" 2>&1)
+check "a listener is told what it will be sent" "$out" '^hull-nes sound 1 48000 2 s16le$'
+heard=$(printf '%s\n' "$out" | sed -n 2p)
+check "and sent a second of the mix" "$heard" '^192000 '
+check "which is the tone, at its pitch" "$heard" '^192000 ([1-9][0-9]{3,}) (8[2-9][0-9]|9[0-3][0-9])$'
+kill -TERM "$pid" 2>/dev/null
+wait "$pid"
+check "the socket is removed when the game ends" "$(ls "$dir"/sound.sock 2>&1)" 'No such file'
+
 # Installed (make install-nes): hull-nes beside a copy of its core, as in
 # HULL_LIBEXEC, loads that copy by $ORIGIN, not the build tree's.
 core=$(ldd "$abs_nes" | awk '$1 == "MesenCore.so" { print $3 }')

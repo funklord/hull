@@ -146,8 +146,13 @@ out=$(cd "$dir" && XDG_RUNTIME_DIR=$dir/run timeout 30 python3 -I "$dir/view.py"
 check "hull exec ID -- view gives the machine's picture" "$(printf '%s\n' "$out" | head -n 2 | tr '\n' ' ')" \
 	'^hull-nes view 1 256 240 rgb 64b0ff $'
 check "and what it is sent is pad 1" "$(printf '%s\n' "$out" | sed -n '3,4p' | tr '\n' ' ')" '^b53120 64b0ff $'
+out=$(cd "$dir" && XDG_RUNTIME_DIR=$dir/run timeout 10 "$hull" exec "$id" -- sound 2>/dev/null | head -c 65536 |
+	{ IFS= read -r line; printf '%s\n' "$line"; wc -c; })
+check "hull exec ID -- sound gives the machine's sound" "$(printf '%s\n' "$out" | tr '\n' ' ')" \
+	'^hull-nes sound 1 48000 2 s16le +[0-9]+ $'
+check "a stream of it" "$(printf '%s\n' "$out" | sed -n 2p | tr -d ' ')" '^65505$'
 out=$(cd "$dir" && XDG_RUNTIME_DIR=$dir/run timeout 30 "$hull" exec "$id" -- ls 2>&1; echo "status $?")
-check "any other command is refused, saying what there is" "$out" '`view` is its picture and pad 1'
+check "any other command is refused, saying what there is" "$out" '`view` is its picture and pad 1, `sound` its sound'
 
 # hull-gui plays it as well, where it is built beside hull: its Screen tab
 # on a desktop -- an Xvfb of the test's own, never the user's display --

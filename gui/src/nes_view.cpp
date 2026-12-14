@@ -8,6 +8,8 @@
 #include <QProcess>
 #include <QTimer>
 
+#include <alsa/asoundlib.h>
+
 namespace {
 
 constexpr int frame_bytes = 256 * 240 * 3;
@@ -62,11 +64,18 @@ nes_view::nes_view(const QString &hull, const QString &id, QWidget *parent)
 
 nes_view::~nes_view()
 {
+	if (listen != nullptr) {
+		listen->disconnect(this);
+		listen->kill();
+		listen->waitForFinished(2000);
+	}
 	if (view != nullptr) {
 		view->disconnect(this);
 		view->kill();
 		view->waitForFinished(2000);
 	}
+	if (speaker != nullptr)
+		snd_pcm_close(static_cast<snd_pcm_t *>(speaker));
 }
 
 bool nes_view::open(QString *why)
@@ -81,7 +90,54 @@ bool nes_view::open(QString *why)
 			*why = QStringLiteral("%1 could not be started").arg(hull);
 		return false;
 	}
+	/* Its sound on a desktop where ALSA's default device opens -- the
+	 * sound server's, by its ALSA plugin, or the card's; a tenth of a
+	 * second of delay past the frames' own jitter. A terminal under qtty,
+	 * over ssh above all, has nowhere to play it. */
+	snd_pcm_t *pcm = nullptr;
+	if (!qApp->property("hull_tui").toBool() &&
+	    snd_pcm_open(&pcm, "default", SND_PCM_STREAM_PLAYBACK, SND_PCM_NONBLOCK) == 0) {
+		if (snd_pcm_set_params(pcm, SND_PCM_FORMAT_S16_LE, SND_PCM_ACCESS_RW_INTERLEAVED, 2, 48000,
+		                       1, 100000) != 0) {
+			snd_pcm_close(pcm);
+			pcm = nullptr;
+		}
+	}
+	if (pcm != nullptr) {
+		speaker = pcm;
+		listen = new QProcess(this);
+		listen->setStandardErrorFile(QProcess::nullDevice());
+		connect(listen, &QProcess::readyReadStandardOutput, this, &nes_view::read_sound);
+		listen->start(hull, { QStringLiteral("exec"), id, QStringLiteral("--"),
+		                      QStringLiteral("sound") });
+	}
 	return true;
+}
+
+void nes_view::read_sound()
+{
+	heard += listen->readAllStandardOutput();
+	if (!heard_header) {
+		const qsizetype end = heard.indexOf('\n');
+		if (end < 0)
+			return;
+		if (heard.left(end) != "hull-nes sound 1 48000 2 s16le") {
+			listen->kill();
+			return;
+		}
+		heard.remove(0, end + 1);
+		heard_header = true;
+	}
+	/* Whole frames of samples, and only what the device has room for:
+	 * behind, it drops rather than lags; an underrun is recovered. */
+	auto *pcm = static_cast<snd_pcm_t *>(speaker);
+	const snd_pcm_uframes_t frames = static_cast<snd_pcm_uframes_t>(heard.size() / 4);
+	if (frames > 0) {
+		snd_pcm_sframes_t wrote = snd_pcm_writei(pcm, heard.constData(), frames);
+		if (wrote == -EPIPE || wrote == -ESTRPIPE)
+			snd_pcm_recover(pcm, static_cast<int>(wrote), 1);
+	}
+	heard.remove(0, heard.size() / 4 * 4);
 }
 
 void nes_view::read_frames()

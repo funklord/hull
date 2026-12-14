@@ -76,6 +76,12 @@ int main(int argc, char **argv)
 		QFile script(hull);
 		script.open(QIODevice::WriteOnly);
 		script.write(QStringLiteral("#!/bin/sh\n"
+		                            "if [ \"$1 $3 $4\" = 'exec -- sound' ]; then\n"
+		                            "  : > '%1/asked.'\"$2\"\n"
+		                            "  printf 'hull-nes sound 1 48000 2 s16le\\n'\n"
+		                            "  head -c 19200 /dev/zero\n"
+		                            "  exec sleep 30\n"
+		                            "fi\n"
 		                            "[ \"$1 $3 $4\" = 'exec -- view' ] || exit 2\n"
 		                            "printf 'hull-nes view 1 256 240 rgb\\n'\n"
 		                            "cat '%1/frame'\n"
@@ -90,6 +96,11 @@ int main(int argc, char **argv)
 
 		check(view.open(&why), "the view starts");
 		check(wait_for([&] { return view.frames() == 1; }, 5000), "the frame is read");
+		/* Its sound is asked for where Qt finds an output to play it on. */
+		wait_for([&] { return !view.hearing() || QFile::exists(dir.filePath("asked.desk")); }, 3000);
+		check(view.hearing() == QFile::exists(dir.filePath("asked.desk")),
+		      "its sound is asked for where it can be played, and only there");
+		std::printf("nes_view_test: sound %s here\n", view.hearing() ? "asked" : "not asked, no output");
 		check(view.picture().pixel(0, 0) == qRgb(0x11, 0x22, 0x33) &&
 		      view.picture().pixel(255, 239) == qRgb(0x11, 0x22, 0x33), "and drawn as sent");
 		key(&view, QEvent::KeyPress, Qt::Key_X);
@@ -149,6 +160,9 @@ int main(int argc, char **argv)
 		}
 		check(view.pad() == 0x01, "and qtty's made-up release does not let it go");
 		check(wait_for([&] { return view.pad() == 0x00; }, 1500), "the hold does");
+		wait_for([] { return false; }, 300);
+		check(!view.hearing() && !QFile::exists(dir.filePath("asked.qtty")),
+		      "under qtty no sound is asked for");
 		app.setProperty("hull_tui", false);
 	}
 

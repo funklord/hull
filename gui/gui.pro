@@ -35,6 +35,10 @@ QMAKE_LFLAGS += -Wl,--gc-sections
 # imported where they are (dmabuf_view.cpp).
 CONFIG += link_pkgconfig
 PKGCONFIG += gio-unix-2.0 egl
+# A NES game's sound in its view, by ALSA's default device (nes_view.cpp):
+# Qt Multimedia speaks only to PulseAudio, and a desktop with no sound
+# server would hear nothing.
+PKGCONFIG += alsa
 QT += openglwidgets
 
 ROOT = $$PWD/..

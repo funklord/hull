@@ -48,6 +48,12 @@
  * (NES_A ... NES_RIGHT), held with the keyboard's and other viewers';
  * its buttons are let go when it disconnects.
  *
+ * --sound SOCKET serves the game's sound likewise (`hull exec ID --
+ * sound`): a line, "hull-nes sound 1 48000 2 s16le", then the samples as
+ * each frame mixes them, stereo, 16-bit little-endian. A listener still
+ * taking the last frame's misses this one's whole, never part of a
+ * sample. Nothing it writes is read.
+ *
  * A separate program, because it links the GPL-3 core: hull itself never
  * does.
  */
@@ -603,14 +609,94 @@ static uint8_t view_serve(int listener, viewer *v, const uint8_t *rgb, int chang
 	return held;
 }
 
-static int play(nes *m, long frames, const char *screenshot, battery *save, const char *view)
+/* --sound's listeners: what of a frame's samples one could not take yet. */
+typedef struct listener {
+	int     fd;                 /* -1: a free slot */
+	size_t  header;             /* of the header line, still to send */
+	uint8_t rest[8192];
+	size_t  resting;
+} listener;
+
+static const char sound_header[] = "hull-nes sound 1 48000 2 s16le\n";
+
+static int send_some(int fd, const void *data, size_t length, size_t *sent)
+{
+	ssize_t n = send(fd, data, length, MSG_NOSIGNAL | MSG_DONTWAIT);
+
+	if (n >= 0) {
+		*sent = (size_t)n;
+		return 0;
+	}
+	*sent = 0;
+	return errno == EAGAIN || errno == EINTR ? 0 : -1;
+}
+
+static void sound_serve(int sounds, listener *l, const int16_t *samples, size_t count)
+{
+	const uint8_t *bytes = (const uint8_t *)samples;
+	const size_t   length = count * sizeof samples[0];
+	int            fd;
+
+	while (sounds >= 0 && (fd = accept4(sounds, NULL, NULL, SOCK_NONBLOCK | SOCK_CLOEXEC)) >= 0) {
+		int i = 0;
+		while (i < VIEWERS && l[i].fd >= 0)
+			i++;
+		if (i == VIEWERS) {
+			close(fd);
+			continue;
+		}
+		l[i].fd = fd;
+		l[i].header = sizeof sound_header - 1;
+		l[i].resting = 0;
+	}
+	for (int i = 0; i < VIEWERS; i++) {
+		size_t sent;
+		int    gone = 0;
+
+		if (l[i].fd < 0)
+			continue;
+		if (l[i].header > 0) {
+			gone = send_some(l[i].fd, sound_header + sizeof sound_header - 1 - l[i].header,
+			                 l[i].header, &sent) != 0;
+			l[i].header -= sent;
+		}
+		if (!gone && l[i].header == 0 && l[i].resting > 0) {
+			gone = send_some(l[i].fd, l[i].rest, l[i].resting, &sent) != 0;
+			memmove(l[i].rest, l[i].rest + sent, l[i].resting - sent);
+			l[i].resting -= sent;
+		}
+		/* This frame's, whole, only to one with nothing left over. */
+		if (!gone && l[i].header == 0 && l[i].resting == 0 && length > 0) {
+			gone = send_some(l[i].fd, bytes, length, &sent) != 0;
+			if (!gone && sent < length && length - sent <= sizeof l[i].rest) {
+				memcpy(l[i].rest, bytes + sent, length - sent);
+				l[i].resting = length - sent;
+			} else if (!gone && sent < length) {
+				gone = 1;      /* cannot keep the sample whole */
+			}
+		}
+		if (gone) {
+			close(l[i].fd);
+			l[i].fd = -1;
+		}
+	}
+}
+
+static int play(nes *m, long frames, const char *screenshot, battery *save, const char *view,
+                const char *sound)
 {
 	static uint8_t rgb[FRAME_BYTES], last[FRAME_BYTES];
+	static listener hearers[VIEWERS];
 	viewer viewers[VIEWERS];
 	int    listener = -1;
+	int    sounds = -1;
 
-	for (int i = 0; i < VIEWERS; i++)
+	for (int i = 0; i < VIEWERS; i++) {
 		viewers[i].fd = -1;
+		hearers[i].fd = -1;
+	}
+	if (sound && (sounds = view_listen(sound)) < 0)
+		sound = NULL;
 	/* A socket that cannot be served costs the views, not the game. */
 	if (view && (listener = view_listen(view)) < 0)
 		view = NULL;
@@ -648,8 +734,9 @@ static int play(nes *m, long frames, const char *screenshot, battery *save, cons
 		want.samples = 1024;
 		speaker = SDL_OpenAudioDevice(NULL, 0, &want, &have, 0);
 	}
-	if (speaker) {
+	if (speaker || sounds >= 0)
 		nes_audio(m, 1);
+	if (speaker) {
 		SDL_PauseAudioDevice(speaker, 0);
 	} else {
 		fprintf(stderr, "hull-nes: no sound: %s\n", SDL_GetError());
@@ -701,8 +788,12 @@ static int play(nes *m, long frames, const char *screenshot, battery *save, cons
 		}
 		if (count % 300 == 299)       /* about five seconds */
 			battery_write(m, save);
+		size_t n = 0;
+		if (speaker || sounds >= 0) {
+			n = nes_audio_drain(m, samples, sizeof samples / sizeof samples[0]);
+			sound_serve(sounds, hearers, samples, n);
+		}
 		if (speaker) {
-			size_t n = nes_audio_drain(m, samples, sizeof samples / sizeof samples[0]);
 			/* Behind by more than a fifth of a second: drop, not lag. */
 			if (SDL_GetQueuedAudioSize(speaker) < 48000u * 4u / 5u)
 				SDL_QueueAudio(speaker, samples, (Uint32)(n * sizeof samples[0]));
@@ -726,6 +817,13 @@ static int play(nes *m, long frames, const char *screenshot, battery *save, cons
 	if (listener >= 0) {
 		close(listener);
 		unlink(view);
+	}
+	for (int i = 0; i < VIEWERS; i++)
+		if (hearers[i].fd >= 0)
+			close(hearers[i].fd);
+	if (sounds >= 0) {
+		close(sounds);
+		unlink(sound);
 	}
 	if (screenshot) {
 		FILE *f = fopen(screenshot, "wb");
@@ -756,7 +854,8 @@ static int usage(void)
 {
 	fprintf(stderr, "usage: hull-nes [--ram zero|ff] [--open-bus] [--undocumented] [--decimal]\n"
 	                "                [--frame-irq] [--bus-conflicts on|off] ROM\n"
-	                "       hull-nes --window [--frames N] [--screenshot PATH] [--view SOCKET] [flags] ROM\n"
+	                "       hull-nes --window [--frames N] [--screenshot PATH] [--view SOCKET] [--sound SOCKET]\n"
+	                "                [flags] ROM\n"
 	                "requests on stdin, one per line; see nes/main.c\n");
 	return 2;
 }
@@ -772,6 +871,7 @@ int main(int argc, char **argv)
 	long frames = 0;
 	const char *screenshot = NULL;
 	const char *view = NULL;
+	const char *sound = NULL;
 
 	nes_pins_default(&want);
 	for (i = 1; i < argc && argv[i][0] == '-'; i++) {
@@ -797,6 +897,8 @@ int main(int argc, char **argv)
 			screenshot = argv[++i];
 		} else if (!strcmp(flag, "--view") && i + 1 < argc) {
 			view = argv[++i];
+		} else if (!strcmp(flag, "--sound") && i + 1 < argc) {
+			sound = argv[++i];
 		} else if (!strcmp(flag, "--open-bus")) {
 			want.no_open_bus = 0;
 		} else if (!strcmp(flag, "--undocumented")) {
@@ -832,7 +934,7 @@ int main(int argc, char **argv)
 	if (window) {
 		static battery save;
 		battery_open(m, argv[i], &save);
-		int status = play(m, frames, screenshot, &save, view);
+		int status = play(m, frames, screenshot, &save, view, sound);
 		free(save.path);
 		nes_free(m);
 		return status;

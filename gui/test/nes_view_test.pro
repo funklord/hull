@@ -5,7 +5,8 @@
 TEMPLATE = app
 TARGET = nes_view_test
 QT += widgets
-CONFIG += c++17 console
+CONFIG += c++17 console link_pkgconfig
+PKGCONFIG += alsa
 CONFIG -= app_bundle
 
 isEmpty(HULL_BUILD): error("nes_view_test.pro: HULL_BUILD is not set; build with `make check-nes`")

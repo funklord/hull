@@ -222,6 +222,8 @@ static void remove_dir(hull_machine *m)
 	unlink(path);
 	snprintf(path, sizeof path, "%s/view.sock", m->dir);
 	unlink(path);
+	snprintf(path, sizeof path, "%s/sound.sock", m->dir);
+	unlink(path);
 	rmdir(m->dir);
 	m->dir[0] = '\0';
 }
@@ -425,18 +427,23 @@ static void exec_child(const hull_machine *m)
 			envp[next++] = xauthority;
 		}
 	}
-	/* --view: the game served to viewers, `hull exec ID -- view`, on a
-	 * socket in the engine's own directory. */
+	/* --view and --sound: the game and its sound served to viewers,
+	 * `hull exec ID -- view` and `-- sound`, on sockets in the engine's
+	 * own directory. */
 	{
 		char  view[4200 + 16];
-		char *args[MAX_ARGS + 3u];
+		char  sound[4200 + 16];
+		char *args[MAX_ARGS + 5u];
 		unsigned n = 0u;
 
 		snprintf(view, sizeof view, "%s/view.sock", m->dir);
+		snprintf(sound, sizeof sound, "%s/sound.sock", m->dir);
 		args[n++] = m->argv[0];
 		args[n++] = m->argv[1];
 		args[n++] = "--view";
 		args[n++] = view;
+		args[n++] = "--sound";
+		args[n++] = sound;
 		for (unsigned i = 2u; i < MAX_ARGS && m->argv[i] != NULL; i++)
 			args[n++] = m->argv[i];
 		args[n] = NULL;
@@ -625,9 +632,9 @@ static void *deliver_view(void *arg)
 	return NULL;
 }
 
-/* `view` alone: nothing of hull's runs in a NES to run a command. The
- * socket is hull-nes's, made a moment after it starts, so it is waited
- * for a little. */
+/* `view` or `sound` alone: nothing of hull's runs in a NES to run a
+ * command. The socket is hull-nes's, made a moment after it starts, so
+ * it is waited for a little. */
 static hull_status nes_exec(hull_core *core, hull_machine *m, hull_buf spec, hull_stream **out,
                             hull_error *error)
 {
@@ -645,17 +652,19 @@ static hull_status nes_exec(hull_core *core, hull_machine *m, hull_buf spec, hul
 		while (count < 2u && hull_sexpr_next(&doc, &word, &word))
 			words[count++] = hull_access_text(&doc, &word);
 	}
-	asked = count == 1u && words[0] != NULL && strcmp(words[0], "view") == 0;
+	asked = count == 1u && words[0] != NULL ? strcmp(words[0], "view") == 0 ? 1 :
+	        strcmp(words[0], "sound") == 0 ? 2 : 0 : 0;
 	for (unsigned i = 0u; i < count; i++)
 		free(words[i]);
 	if (!asked)
 		return fail(error, HULL_ERR_UNSUPPORTED, "nothing of hull's runs in a NES to run a "
-		            "command: `view` is its picture and pad 1, the one thing there is");
+		            "command: `view` is its picture and pad 1, `sound` its sound");
 	memset(&at, 0, sizeof at);
 	at.sun_family = AF_UNIX;
 	pthread_mutex_lock(&m->lock);
 	if (m->done || m->pid <= 0 ||
-	    (size_t)snprintf(at.sun_path, sizeof at.sun_path, "%s/view.sock", m->dir) >= sizeof at.sun_path) {
+	    (size_t)snprintf(at.sun_path, sizeof at.sun_path, "%s/%s.sock", m->dir,
+	                     asked == 1 ? "view" : "sound") >= sizeof at.sun_path) {
 		int gone = m->done || m->pid <= 0;
 
 		pthread_mutex_unlock(&m->lock);
@@ -675,7 +684,7 @@ static hull_status nes_exec(hull_core *core, hull_machine *m, hull_buf spec, hul
 		nanosleep(&pause, NULL);
 	}
 	if (fd < 0)
-		return fail(error, HULL_ERR_GONE, "hull-nes serves no view: it is not running, or too old");
+		return fail(error, HULL_ERR_GONE, "hull-nes serves no view or sound: it is not running, or too old");
 	if ((st = calloc(1u, sizeof *st)) == NULL) {
 		close(fd);
 		return fail(error, HULL_ERR_INTERNAL, "out of memory");
