@@ -56,7 +56,7 @@ static void add32(QByteArray &b, quint32 v)
 }
 
 vnc_view::vnc_view(const QString &host, quint16 at_port, QWidget *parent)
-    : QWidget(parent), address(host), port(at_port)
+    : raster_base(parent), address(host), port(at_port)
 {
 	setMinimumSize(320, 240);
 	setFocusPolicy(Qt::StrongFocus);
@@ -497,5 +497,5 @@ bool vnc_view::event(QEvent *event)
 		event->accept();
 		return true;
 	}
-	return QWidget::event(event);
+	return raster_base::event(event);
 }

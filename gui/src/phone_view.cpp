@@ -31,7 +31,7 @@ static const size_t HEADER = 24u;
 
 phone_view::phone_view(const QString &hull_program, const QString &machine_id,
                        const QString &frame_link, QWidget *parent)
-    : QWidget(parent), hull(hull_program), id(machine_id), link(frame_link)
+    : raster_base(parent), hull(hull_program), id(machine_id), link(frame_link)
 {
 	setMinimumSize(180, 320);
 	setCursor(Qt::PointingHandCursor);
@@ -223,7 +223,7 @@ void phone_view::mouseReleaseEvent(QMouseEvent *event)
 void phone_view::keyPressEvent(QKeyEvent *event)
 {
 	if (!input->key(event))
-		QWidget::keyPressEvent(event);
+		raster_base::keyPressEvent(event);
 }
 
 /* Tab is the phone's, not focus's. */

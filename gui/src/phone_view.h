@@ -12,7 +12,7 @@
 #include <QPoint>
 #include <QString>
 #include <QStringList>
-#include <QWidget>
+#include "raster_base.h"
 
 class QKeyEvent;
 class QProcess;
@@ -46,7 +46,7 @@ private:
 	QProcess          *sending = nullptr;
 };
 
-class phone_view : public QWidget {
+class phone_view : public raster_base {
 	Q_OBJECT
 
 public:

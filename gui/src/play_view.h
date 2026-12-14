@@ -13,13 +13,19 @@
 #include <QElapsedTimer>
 #include <QImage>
 #include <QString>
-#include <QWidget>
+
+#include "raster_base.h"
 
 class QKeyEvent;
 class QProcess;
 class QTimer;
+#ifdef HULL_QTTY
+namespace Qtty {
+class KeyboardState;
+}
+#endif
 
-class play_view : public QWidget {
+class play_view : public raster_base {
 	Q_OBJECT
 
 public:
@@ -58,6 +64,7 @@ private:
 	void read_sound();
 	void expire();
 	void send_pad();
+	void read_keys();
 	bool closing_key(const QKeyEvent *event) const;
 
 	QString      hull;
@@ -69,8 +76,14 @@ private:
 	int          columns = 0, rows = 0;   /* the frame's size, from the header */
 	QImage       frame;
 	int          drawn = 0;
-	/* A NES's pad 1: the buttons held, and when each lets go where the
-	 * keyboard says nothing of releases (a terminal's). */
+#ifdef HULL_QTTY
+	/* Built with qtty, the keys held are its keyboard state's: real
+	 * releases where the terminal reports them (kitty's protocol) or the
+	 * desktop does, a hold where it does not. */
+	Qtty::KeyboardState *keys = nullptr;
+#endif
+	/* A NES's pad 1: the buttons held, and, built without qtty, when each
+	 * lets go where the keyboard says nothing of releases. */
 	quint8    held = 0;
 	quint8    sent = 0;
 	bool      releases = false;

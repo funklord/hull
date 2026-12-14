@@ -11,12 +11,12 @@
 #include <QHash>
 #include <QImage>
 #include <QString>
-#include <QWidget>
+#include "raster_base.h"
 
 class QSocketNotifier;
 class phone_input;
 
-class vnc_view : public QWidget {
+class vnc_view : public raster_base {
 	Q_OBJECT
 
 public:

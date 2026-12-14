@@ -108,6 +108,7 @@ HEADERS += \
 	src/icons.h \
 	src/phone_view.h \
 	src/play_view.h \
+	src/raster_base.h \
 	src/vnc_view.h
 
 # The headers the compiler reads are the ones an object depends on: qmake's

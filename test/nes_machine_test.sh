@@ -204,8 +204,13 @@ def pump(seconds):
 			if not data:
 				return
 			out += data
+# The game's most common colour, the letterbox's black around it left
+# out: drawn as pixels, the whole view is sent the first time and only
+# the game's cells after, so black would win the first count alone.
 def colour(part):
-	seen = collections.Counter(re.findall(rb'\x1b\[[34]8;([0-9;]+)m', part)).most_common(1)
+	black = (b'5;16', b'5;0', b'2;0;0;0')
+	seen = collections.Counter(c for c in re.findall(rb'\x1b\[[34]8;([0-9;]+)m', part)
+	                           if c not in black).most_common(1)
 	return seen[0][0].decode() if seen else 'none'
 pump(8)
 listed = len(out)
@@ -299,8 +304,13 @@ def pump(seconds):
 			if not data:
 				return
 			out += data
+# The game's most common colour, the letterbox's black around it left
+# out: drawn as pixels, the whole view is sent the first time and only
+# the game's cells after, so black would win the first count alone.
 def colour(part):
-	seen = collections.Counter(re.findall(rb'\x1b\[[34]8;([0-9;]+)m', part)).most_common(1)
+	black = (b'5;16', b'5;0', b'2;0;0;0')
+	seen = collections.Counter(c for c in re.findall(rb'\x1b\[[34]8;([0-9;]+)m', part)
+	                           if c not in black).most_common(1)
 	return seen[0][0].decode() if seen else 'none'
 pump(8)
 before = len(out)

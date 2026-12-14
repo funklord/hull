@@ -10,6 +10,10 @@
 
 #include <alsa/asoundlib.h>
 
+#ifdef HULL_QTTY
+#include <qtty/keyboard.h>
+#endif
+
 namespace {
 
 /* A key's button, its bit in a NES's pad 1 (nes/nes.h's NES_A ...
@@ -84,7 +88,7 @@ QString play_view::keys_note(const QString &engine)
 }
 
 play_view::play_view(const QString &hull, const QString &id, QWidget *parent)
-    : QWidget(parent), hull(hull), id(id)
+    : raster_base(parent), hull(hull), id(id)
 {
 	setFocusPolicy(Qt::StrongFocus);
 	setMinimumSize(256, 192);
@@ -93,6 +97,32 @@ play_view::play_view(const QString &hull, const QString &id, QWidget *parent)
 	expiry = new QTimer(this);
 	expiry->setInterval(30);
 	connect(expiry, &QTimer::timeout, this, &play_view::expire);
+#ifdef HULL_QTTY
+	keys = new Qtty::KeyboardState(this);
+	connect(keys, &Qtty::KeyboardState::pressed, this, &play_view::read_keys);
+	connect(keys, &Qtty::KeyboardState::released, this, &play_view::read_keys);
+#endif
+}
+
+/* A NES's pad as qtty's keyboard state holds it. */
+void play_view::read_keys()
+{
+#ifdef HULL_QTTY
+	static const int pad_keys[8][2] = {
+		{ Qt::Key_X, 0 }, { Qt::Key_Z, 0 }, { Qt::Key_Space, Qt::Key_Shift },
+		{ Qt::Key_Return, Qt::Key_Enter }, { Qt::Key_Up, 0 }, { Qt::Key_Down, 0 },
+		{ Qt::Key_Left, 0 }, { Qt::Key_Right, 0 },
+	};
+	quint8 now = 0;
+
+	if (machine != nes)
+		return;
+	for (int b = 0; b < 8; b++)
+		if (keys->is_down(pad_keys[b][0]) || (pad_keys[b][1] != 0 && keys->is_down(pad_keys[b][1])))
+			now = static_cast<quint8>(now | (1u << b));
+	held = now;
+	send_pad();
+#endif
 }
 
 play_view::~play_view()
@@ -247,7 +277,7 @@ void play_view::keyPressEvent(QKeyEvent *event)
 	if (machine == apple2) {
 		const int key = apple_key(event);
 		if (key < 0 || view == nullptr || view->state() != QProcess::Running) {
-			QWidget::keyPressEvent(event);
+			raster_base::keyPressEvent(event);
 			return;
 		}
 		const char byte = static_cast<char>(key);
@@ -257,9 +287,13 @@ void play_view::keyPressEvent(QKeyEvent *event)
 	const int b = machine == nes ? button(event) : -1;
 
 	if (b < 0) {
-		QWidget::keyPressEvent(event);
+		raster_base::keyPressEvent(event);
 		return;
 	}
+#ifdef HULL_QTTY
+	/* The keyboard state has it, and read_keys() the pad. */
+	return;
+#endif
 	if (!releases) {
 		const bool again = held & (1u << b);
 		until[b] = clock.elapsed() + (again ? repeat_hold_ms : first_hold_ms);
@@ -277,9 +311,12 @@ void play_view::keyReleaseEvent(QKeyEvent *event)
 	const int b = machine == nes ? button(event) : -1;
 
 	if (b < 0) {
-		QWidget::keyReleaseEvent(event);
+		raster_base::keyReleaseEvent(event);
 		return;
 	}
+#ifdef HULL_QTTY
+	return;
+#endif
 	/* A desktop's autorepeat is a release and a press together; only a
 	 * real release lets go, and says releases are reported here. Under
 	 * qtty none is real: a terminal reports none, and qtty makes one up
@@ -295,16 +332,19 @@ void play_view::keyReleaseEvent(QKeyEvent *event)
 
 void play_view::focusOutEvent(QFocusEvent *event)
 {
+#ifdef HULL_QTTY
+	keys->clear();
+#endif
 	held = 0;
 	send_pad();
-	QWidget::focusOutEvent(event);
+	raster_base::focusOutEvent(event);
 }
 
 /* The keyboard is the machine's from the start: a window of its own, as
  * `--play`'s under qtty, is given the focus only once shown. */
 void play_view::showEvent(QShowEvent *event)
 {
-	QWidget::showEvent(event);
+	raster_base::showEvent(event);
 	setFocus();
 }
 
