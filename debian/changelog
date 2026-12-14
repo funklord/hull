@@ -1,3 +1,14 @@
+hull (0.90-012) unstable; urgency=medium
+
+  * hull-nes is packaged, a package of its own beside hull and hull-gui,
+    with the Mesen2 core it links (GPL-3) and a manual page.
+  * A nes machine is watched and played from elsewhere: `hull exec ID --
+    view`, hull-gui's Screen tab, `hull-gui --play ID`, and with (ssh
+    true) `ssh ID.hull`, the game drawn on the ssh terminal by hull-tui
+    and the keyboard its pad.
+
+ -- Nabeel Sowan <nabeel@vibes.se>  Mon, 14 Dec 2026 02:48:00 +0100
+
 hull (0.90-011) unstable; urgency=medium
 
   * (backend nes), the console class: a NES game from a directory,
