@@ -1,3 +1,13 @@
+hull (0.90-014) unstable; urgency=medium
+
+  * hull-nes: the NES is heard -- its sound had been silence, the
+    emulator's channel volumes left at 0.
+  * A game played in hull-gui -- its Screen tab, F8, --play -- is heard
+    on a desktop, by ALSA's default device; `hull exec ID -- sound`
+    streams it. hull-gui now depends on libasound.
+
+ -- Nabeel Sowan <nabeel@vibes.se>  Mon, 14 Dec 2026 05:34:55 +0100
+
 hull (0.90-013) unstable; urgency=medium
 
   * hull-gui: Screen (F8) on a nes machine opens its game as a window of
