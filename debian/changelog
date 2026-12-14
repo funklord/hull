@@ -1,3 +1,16 @@
+hull (0.90-016) unstable; urgency=medium
+
+  * The Apple II: (backend apple2), a micro class, AppleWin's core in a
+    package of its own, hull-apple2. Floppies and a hard disk as media,
+    the model and cards by tuning, typing, keys, disk changes and
+    screenshots while it runs, its view and sound in hull-gui and over
+    ssh. None of Apple's ROMs is included: the user's own dumps are read.
+  * hull-gui: its views of a machine's screen are drawn by qtty's
+    RasterWidget on a terminal, and a NES's pad has real key releases
+    where the terminal reports them.
+
+ -- Nabeel Sowan <nabeel@vibes.se>  Mon, 14 Dec 2026 17:30:06 +0100
+
 hull (0.90-015) unstable; urgency=medium
 
   * hull-nes: the picture after a frame is that frame's -- the oracle's
