@@ -54,13 +54,17 @@ draw on the terminal.
 draw on the desktop.
 .TP
 .BI \-\-play " ID"
-a running NES machine's game as the whole window, the keyboard its pad
+a running NES machine's game, or a running Apple II, as the whole window.
+A NES's keyboard is its pad
 (the arrows, X for A, Z for B, Enter for Start, Space for Select),
-Escape to close; on a desktop its sound plays on ALSA's default device. On a terminal a key is held a moment, as a terminal
-says nothing of letting a key go. It is what
+Escape to close; on a terminal a key is held a moment, as a terminal
+says nothing of letting a key go.
+An Apple II's keyboard is its own, every key typed into it, Escape
+among them, and F12 closes it.
+On a desktop the sound plays on ALSA's default device. It is what
 .B ssh
 .IB ID .hull
-opens on a nes machine with
+opens on a nes or apple2 machine with
 .BR "(ssh true)" .
 .SH ENVIRONMENT
 .TP

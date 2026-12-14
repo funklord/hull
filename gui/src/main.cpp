@@ -25,7 +25,7 @@
 #include "askpass.h"
 #include "core_link.h"
 #include "main_window.h"
-#include "nes_view.h"
+#include "play_view.h"
 #include "icons.h"
 
 #ifdef HULL_QTTY
@@ -171,8 +171,9 @@ int main(int argc, char **argv)
 	parser.addOption(host_option);
 	QCommandLineOption play_option(
 	    QStringLiteral("play"),
-	    QStringLiteral("A NES machine's game, by its id, as the whole window: the keyboard its "
-	                   "pad, Escape to close. What `ssh NAME.hull` opens on a nes machine."),
+	    QStringLiteral("A NES's game or an Apple II, by its id, as the whole window: the "
+	                   "keyboard the pad, Escape to close, or the Apple II's own, F12 to close. "
+	                   "What `ssh NAME.hull` opens on either."),
 	    QStringLiteral("id"));
 	parser.addOption(play_option);
 	parser.addPositionalArgument(QStringLiteral("file"),
@@ -208,14 +209,14 @@ int main(int argc, char **argv)
 	}
 
 	if (parser.isSet(play_option)) {
-		nes_view play(hull_program(parser.value(hull_option)), parser.value(play_option));
+		play_view play(hull_program(parser.value(hull_option)), parser.value(play_option));
 		QString  why;
 
 		if (!play.open(&why)) {
 			fprintf(stderr, "hull-gui: %s\n", why.toLocal8Bit().constData());
 			return 1;
 		}
-		QObject::connect(&play, &nes_view::ended, &application, &QApplication::quit);
+		QObject::connect(&play, &play_view::ended, &application, &QApplication::quit);
 		play.setWindowTitle(parser.value(play_option));
 		play.setFocus();
 #ifdef HULL_QTTY

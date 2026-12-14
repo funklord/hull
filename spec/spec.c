@@ -712,6 +712,26 @@ static const key virtualbox_keys[] = {
 };
 static const schema virtualbox = TABLE(virtualbox_keys);
 
+/* An Apple II's model and cards (project.md #apple2), hull-apple2's
+ * names; which card a slot can hold is AppleWin's and checked there. */
+static const char *const apple2_model_values[] = {
+	"apple2", "apple2-plus", "apple2e", "apple2e-enhanced", NULL
+};
+static const char *const apple2_card_values[] = {
+	"empty", "videohd", "mockingboard", "mouse", "phasor", "z80", "sam", "hdd", NULL
+};
+static const key apple2_keys[] = {
+	{ .name = "model", .type = CHOICE, .choices = apple2_model_values },
+	{ .name = "slot3", .type = CHOICE, .choices = apple2_card_values },
+	{ .name = "slot4", .type = CHOICE, .choices = apple2_card_values },
+	{ .name = "slot5", .type = CHOICE, .choices = apple2_card_values },
+	{ .name = "slot7", .type = CHOICE, .choices = apple2_card_values },
+	/* The user's ROM dumps, and where written disks are kept. */
+	{ .name = "roms",  .type = STRING, .value = nonempty },
+	{ .name = "state", .type = STRING, .value = nonempty },
+};
+static const schema apple2 = TABLE(apple2_keys);
+
 static const key tuning_keys[] = {
 	{ .name = "vm",         .type = RECORD, .record = &vm },
 	{ .name = "86box",      .type = RECORD, .record = &box86 },
@@ -721,6 +741,7 @@ static const key tuning_keys[] = {
 	{ .name = "virtualbox", .type = RECORD, .record = &virtualbox },
 	{ .name = "pc",         .type = RECORD, .record = &pc },
 	{ .name = "mobile",     .type = RECORD, .record = &mobile },
+	{ .name = "apple2",     .type = RECORD, .record = &apple2 },
 	{ .name = "docker",     .type = RESERVED },
 	{ .name = "vmware",     .type = RESERVED },
 	{ .name = "hyperv",     .type = RESERVED },

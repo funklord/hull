@@ -23,7 +23,11 @@
  * an agent of hull's (section 5.4). */
 /* console, since 2026-12-13: a game console, the NES first (section
  * 5.0, nes) -- a cartridge and a pad, none of the other classes' rows. */
-static const char *const classes[] = { "ns", "vm", "emu", "dos", "pc", "hw", "mobile", "console" };
+/* micro, since 2026-12-14: a home microcomputer, the Apple II first
+ * (project.md #apple2) -- its ROMs, disks, keyboard and screen; neither a
+ * console's cartridge and pad nor a pc's hardware and network. */
+static const char *const classes[] = { "ns", "vm", "emu", "dos", "pc", "hw", "mobile", "console",
+                                       "micro" };
 
 #define CLASS_COUNT (sizeof classes / sizeof classes[0])
 

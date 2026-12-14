@@ -20,7 +20,7 @@
 #include "snapshots_dialog.h"
 #include "screen_window.h"
 #include "phone_view.h"
-#include "nes_view.h"
+#include "play_view.h"
 #include "vnc_view.h"
 #include "icons.h"
 
@@ -848,8 +848,10 @@ void main_window::update_screen_tab()
 	 * through the next Start of the same id, the new run never shown. */
 	/* A NES has no address, having no network: its game is reached by
 	 * its id. */
+	/* A NES or an Apple II: played by its view, whatever its address. */
 	const bool    nes = i >= 0 && i < rows.size() && rows[i].is_held &&
-	                    rows[i].held.engine == QStringLiteral("nes");
+	                    (rows[i].held.engine == QStringLiteral("nes") ||
+	                     rows[i].held.engine == QStringLiteral("apple2"));
 	const bool    running = i >= 0 && i < rows.size() && rows[i].is_held &&
 	                        state_live(rows[i].held.state) &&
 	                        (nes || !rows[i].held.address.isEmpty());
@@ -865,20 +867,20 @@ void main_window::update_screen_tab()
 		screen_note->setText(QStringLiteral("The machine is not running."));
 		return;
 	}
-	/* A NES's game, by `hull exec ID -- view`: the keyboard its pad. */
+	/* A NES's game or an Apple II, by `hull exec ID -- view`: the
+	 * keyboard its pad, or its own. */
 	if (nes) {
-		auto   *view = new nes_view(hull, id, screen_tab);
+		auto   *view = new play_view(hull, id, screen_tab);
 		QString why;
 
 		if (!view->open(&why)) {
 			delete view;
-			screen_note->setText(QStringLiteral("%1's game cannot be shown: %2").arg(id, why));
+			screen_note->setText(QStringLiteral("%1 cannot be shown: %2").arg(id, why));
 			return;
 		}
 		embedded = view;
 		embedded_id = id;
-		screen_note->setText(QStringLiteral("%1 -- arrows, X for A, Z for B, Enter Start, Space "
-		                                    "Select").arg(id));
+		screen_note->setText(QStringLiteral("%1 -- %2").arg(id, play_view::keys_note(rows[i].held.engine)));
 		static_cast<QVBoxLayout *>(screen_tab->layout())->addWidget(view, 1);
 		view->show();
 		view->setFocus();
@@ -2484,24 +2486,27 @@ void main_window::open_screen()
 	const QString address = rows[i].held.address;
 	const QString at = address + QStringLiteral(":5900");
 
-	/* A NES's game, a window of its own on the desktop or the terminal
-	 * alike: hull-tui has no Screen tab, so this is its way to play. */
-	if (rows[i].held.engine == QStringLiteral("nes")) {
-		auto   *window = new nes_view(hull, id);
-		QString why;
+	/* A NES's game or an Apple II, a window of its own on the desktop or
+	 * the terminal alike: hull-tui has no Screen tab, so this is its way
+	 * to play. */
+	const QString engine = rows[i].held.engine;
+	if (engine == QStringLiteral("nes") || engine == QStringLiteral("apple2")) {
+		const bool apple = engine == QStringLiteral("apple2");
+		auto      *window = new play_view(hull, id);
+		QString    why;
 
 		if (!window->open(&why)) {
 			delete window;
-			say(QStringLiteral("%1's game cannot be shown: %2").arg(id, why));
+			say(QStringLiteral("%1 cannot be shown: %2").arg(id, why));
 			return;
 		}
 		window->setAttribute(Qt::WA_DeleteOnClose);
 		window->setWindowTitle(QStringLiteral("%1 -- hull").arg(id));
-		connect(window, &nes_view::ended, window, &QWidget::close);
-		window->resize(768, 720);
+		connect(window, &play_view::ended, window, &QWidget::close);
+		window->resize(apple ? 1120 : 768, apple ? 768 : 720);
 		window->show();
-		say(QStringLiteral("%1's game: arrows, X for A, Z for B, Enter Start, Space Select; "
-		                   "Escape closes it").arg(id));
+		say(QStringLiteral("%1: %2; %3 closes it").arg(id, play_view::keys_note(engine),
+		                                              apple ? QStringLiteral("F12") : QStringLiteral("Escape")));
 		return;
 	}
 

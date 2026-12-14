@@ -7437,9 +7437,9 @@ static int media_change(const char *id, const char *drive, const char *image)
 		fprintf(stderr, "hull: media change: no machine %s\n", id);
 		return 125;
 	}
-	if (strcmp(listed_engine, "qemu-pc") != 0) {
-		fprintf(stderr, "hull: media change: %s is on %s; a pc machine's drives are what change\n",
-		        id, listed_engine);
+	if (strcmp(listed_engine, "qemu-pc") != 0 && strcmp(listed_engine, "apple2") != 0) {
+		fprintf(stderr, "hull: media change: %s is on %s; a pc machine's drives, and an Apple "
+		        "II's, are what change\n", id, listed_engine);
 		return 125;
 	}
 	if (image == NULL)
@@ -7465,9 +7465,11 @@ static int pc_machine(const char *what, const char *id)
 		fprintf(stderr, "hull: %s: no machine %s\n", what, id);
 		return 125;
 	}
-	if (strcmp(listed_engine, "qemu-pc") != 0 && strcmp(listed_engine, "virtualbox-pc") != 0) {
-		fprintf(stderr, "hull: %s: %s is on %s; a pc machine's keyboard and screen are hull's to "
-		        "reach, anything else's own being a shell\n", what, id, listed_engine);
+	if (strcmp(listed_engine, "qemu-pc") != 0 && strcmp(listed_engine, "virtualbox-pc") != 0 &&
+	    strcmp(listed_engine, "apple2") != 0) {
+		fprintf(stderr, "hull: %s: %s is on %s; a pc machine's keyboard and screen, and an Apple "
+		        "II's, are hull's to reach, anything else's own being a shell\n", what, id,
+		        listed_engine);
 		return 125;
 	}
 	return 0;
@@ -7524,6 +7526,13 @@ static int type_in(const char *id, const char *text)
 
 	if ((status = pc_machine("type", id)) != 0)
 		return status;
+	/* An Apple II's keyboard is ASCII: the text goes as it is, typed into
+	 * the machine as its program takes each key. */
+	if (strcmp(listed_engine, "apple2") == 0) {
+		char *typed[2] = { "type", (char *)text };
+
+		return text[0] == '\0' ? 0 : exec_in(id, typed, 2, 0, 0u);
+	}
 	for (const char *c = text; *c != '\0'; c++) {
 		char        key[32];
 		const char *hit;
@@ -11522,6 +11531,7 @@ int main(int argc, char **argv)
 	    hull_registry_add(&registry, hull_engine_chroot(NULL), &reason) != HULL_REGISTRY_OK ||
 	    hull_registry_add(&registry, hull_engine_dosbox(NULL), &reason) != HULL_REGISTRY_OK ||
 	    hull_registry_add(&registry, hull_engine_nes(NULL), &reason) != HULL_REGISTRY_OK ||
+	    hull_registry_add(&registry, hull_engine_apple2(NULL), &reason) != HULL_REGISTRY_OK ||
 	    hull_registry_add(&registry, hull_engine_dosemu(NULL), &reason) != HULL_REGISTRY_OK ||
 	    hull_registry_add(&registry, hull_engine_hw(NULL), &reason) != HULL_REGISTRY_OK ||
 	    hull_registry_add(&registry, hull_engine_qemu_pc(NULL), &reason) != HULL_REGISTRY_OK ||

@@ -3,6 +3,7 @@
  * (project.md #apple2).
  *
  *   hull-apple2 [machine flags] [--disk1 IMAGE] [--disk2 IMAGE] [--hdd IMAGE]
+ *   hull-apple2 --version
  *
  * The machine flags:
  *
@@ -36,6 +37,7 @@
  *   (insert DRIVE "IMAGE")    DRIVE 1 or 2; an image not a floppy's goes to
  *                             the hard disk
  *   (eject DRIVE)
+ *   (screenshot "PATH")       the picture as it stands, a PPM
  *   (save) (load "HEX")       the whole machine
  *   (version) (quit)
  *
@@ -432,6 +434,22 @@ std::string answer(const request &r, bool &quit)
 			return "(error \"no Disk II to eject from\")";
 		return "(ok)";
 	}
+	if (r.word == "screenshot") {
+		if (a.size() != 1 || !r.quoted[0] || a[0].empty())
+			return "(error \"(screenshot \\\"PATH\\\")\")";
+		FILE *f = fopen(a[0].c_str(), "wb");
+		if (!f)
+			return "(error " + quote("cannot write " + a[0] + ": " + strerror(errno)) + ")";
+		fprintf(f, "P6\n%u %u\n255\n", width, height);
+		for (uint32_t pixel : picture) {
+			fputc(int(pixel >> 16 & 0xff), f);
+			fputc(int(pixel >> 8 & 0xff), f);
+			fputc(int(pixel & 0xff), f);
+		}
+		if (fclose(f) != 0)
+			return "(error " + quote("cannot write " + a[0]) + ")";
+		return "(ok)";
+	}
 	if (r.word == "save") {
 		std::vector<uint8_t> blob(retro_serialize_size());
 		if (blob.empty() || !retro_serialize(blob.data(), blob.size()))
@@ -461,7 +479,9 @@ std::string serve_line(const std::string &line, bool &quit)
 
 /* --- --control ------------------------------------------------------- */
 
-/* One client at a time; its requests answered between frames. */
+/* One client at a time, its requests answered between frames; the next
+ * waits in the listener's backlog until it is done, so requests made one
+ * after another -- `hull key`'s, each a connection -- are all answered. */
 struct control {
 	int         listener = -1;
 	int         fd = -1;
@@ -469,20 +489,10 @@ struct control {
 	const char *path = nullptr;
 };
 
-void control_serve(control &c)
+/* The client's requests read and answered; it is closed once it is gone
+ * and has had its answers. */
+void control_client(control &c)
 {
-	int fd;
-	while (c.listener >= 0 && (fd = accept4(c.listener, nullptr, nullptr, SOCK_NONBLOCK | SOCK_CLOEXEC)) >= 0) {
-		if (c.fd >= 0) {
-			close(fd);  /* one at a time */
-			continue;
-		}
-		c.fd = fd;
-		c.in.clear();
-		c.out.clear();
-	}
-	if (c.fd < 0)
-		return;
 	char    buffer[4096];
 	ssize_t n;
 	bool    gone = false;
@@ -502,12 +512,32 @@ void control_serve(control &c)
 		n = send(c.fd, c.out.data(), c.out.size(), MSG_NOSIGNAL | MSG_DONTWAIT);
 		if (n > 0)
 			c.out.erase(0, size_t(n));
+		else if (n < 0 && errno != EAGAIN && errno != EINTR)
+			c.out.clear(), gone = true;
 		else
 			break;
 	}
 	if (gone && c.out.empty()) {
 		close(c.fd);
 		c.fd = -1;
+	}
+}
+
+void control_serve(control &c)
+{
+	/* A few clients a frame at most, so a stream of them cannot stall it. */
+	for (int round = 0; round < 8 && c.listener >= 0; round++) {
+		if (c.fd < 0) {
+			int fd = accept4(c.listener, nullptr, nullptr, SOCK_NONBLOCK | SOCK_CLOEXEC);
+			if (fd < 0)
+				return;
+			c.fd = fd;
+			c.in.clear();
+			c.out.clear();
+		}
+		control_client(c);
+		if (c.fd >= 0)
+			return;
 	}
 }
 
@@ -688,6 +718,7 @@ int usage()
 	        "                   [--disk1 IMAGE] [--disk2 IMAGE] [--hdd IMAGE]\n"
 	        "       hull-apple2 --window [--frames N] [--screenshot PATH] [--view SOCKET]\n"
 	        "                   [--sound SOCKET] [--control SOCKET] [the same]\n"
+	        "       hull-apple2 --version\n"
 	        "requests on stdin, one per line; see apple2/main.cpp\n");
 	return 2;
 }
@@ -704,6 +735,13 @@ int main(int argc, char **argv)
 	for (int i = 1; i < argc; i++) {
 		std::string flag = argv[i];
 		const char *value = i + 1 < argc ? argv[i + 1] : nullptr;
+		if (flag == "--version") {
+			retro_system_info info;
+			retro_set_environment(environment);  /* its log is hull-apple2's, quiet */
+			retro_get_system_info(&info);
+			printf("hull-apple2 %s (AppleWin %s)\n", HULL_VERSION, info.library_version);
+			return 0;
+		}
 		if (flag == "--window") {
 			window = true;
 			continue;

@@ -1,11 +1,13 @@
-/* nes_view_test.cpp -- nes_view (gui/src/nes_view.h) against a stand-in
- * hull: a script answering `exec ID -- view` with the view's header and
- * one frame of $112233, then keeping every byte it is sent. Run offscreen
- * by `make check-nes`; everything is in a temporary directory of its own.
- * Checks the frame drawn, keys to pad 1 with releases reported (a
- * desktop's) and without them (a terminal's, under qtty). */
+/* play_view_test.cpp -- play_view (gui/src/play_view.h) against a
+ * stand-in hull: a script answering `exec ID -- view` with the view's
+ * header and one frame of $112233, a NES's or, for an id starting a2, an
+ * Apple II's, then keeping every byte it is sent. Run offscreen by `make
+ * check-nes`; everything is in a temporary directory of its own. Checks
+ * the frame drawn, keys to a NES's pad 1 with releases reported (a
+ * desktop's) and without them (a terminal's, under qtty), and keys typed
+ * into an Apple II. */
 
-#include "nes_view.h"
+#include "play_view.h"
 
 #include <QApplication>
 #include <QElapsedTimer>
@@ -60,13 +62,19 @@ int main(int argc, char **argv)
 	QTemporaryDir dir;
 
 	if (!dir.isValid()) {
-		std::printf("nes_view_test: no temporary directory\n");
+		std::printf("play_view_test: no temporary directory\n");
 		return 1;
 	}
 	{
 		QFile frame(dir.filePath("frame"));
 		frame.open(QIODevice::WriteOnly);
 		for (int i = 0; i < 256 * 240; i++)
+			frame.write("\x11\x22\x33", 3);
+	}
+	{
+		QFile frame(dir.filePath("frame2"));
+		frame.open(QIODevice::WriteOnly);
+		for (int i = 0; i < 560 * 384; i++)
 			frame.write("\x11\x22\x33", 3);
 	}
 	/* hull exec ID -- view: the header, the frame, then what it is sent
@@ -76,6 +84,20 @@ int main(int argc, char **argv)
 		QFile script(hull);
 		script.open(QIODevice::WriteOnly);
 		script.write(QStringLiteral("#!/bin/sh\n"
+		                            "case $2 in\n"
+		                            "a2*)\n"
+		                            "  if [ \"$1 $3 $4\" = 'exec -- sound' ]; then\n"
+		                            "    : > '%1/asked.'\"$2\"\n"
+		                            "    printf 'hull-apple2 sound 1 44100 2 s16le\\n'\n"
+		                            "    exec sleep 30\n"
+		                            "  fi\n"
+		                            "  printf 'hull-apple2 view 1 560 384 rgb\\n'\n"
+		                            "  cat '%1/frame2'\n"
+		                            "  exec cat > '%1/sent.'\"$2\" ;;\n"
+		                            "bad*)\n"
+		                            "  printf 'hull-nes view 1 999 240 rgb\\n'\n"
+		                            "  exec sleep 30 ;;\n"
+		                            "esac\n"
 		                            "if [ \"$1 $3 $4\" = 'exec -- sound' ]; then\n"
 		                            "  : > '%1/asked.'\"$2\"\n"
 		                            "  printf 'hull-nes sound 1 48000 2 s16le\\n'\n"
@@ -91,7 +113,7 @@ int main(int argc, char **argv)
 
 	/* A desktop's: releases reported. */
 	{
-		nes_view view(hull, QStringLiteral("desk"));
+		play_view view(hull, QStringLiteral("desk"));
 		QString  why;
 
 		check(view.open(&why), "the view starts");
@@ -100,7 +122,7 @@ int main(int argc, char **argv)
 		wait_for([&] { return !view.hearing() || QFile::exists(dir.filePath("asked.desk")); }, 3000);
 		check(view.hearing() == QFile::exists(dir.filePath("asked.desk")),
 		      "its sound is asked for where it can be played, and only there");
-		std::printf("nes_view_test: sound %s here\n", view.hearing() ? "asked" : "not asked, no output");
+		std::printf("play_view_test: sound %s here\n", view.hearing() ? "asked" : "not asked, no output");
 		check(view.picture().pixel(0, 0) == qRgb(0x11, 0x22, 0x33) &&
 		      view.picture().pixel(255, 239) == qRgb(0x11, 0x22, 0x33), "and drawn as sent");
 		key(&view, QEvent::KeyPress, Qt::Key_X);
@@ -123,7 +145,7 @@ int main(int argc, char **argv)
 
 	/* A terminal's, under qtty: no release ever reported. */
 	{
-		nes_view view(hull, QStringLiteral("tty"));
+		play_view view(hull, QStringLiteral("tty"));
 		QString  why;
 
 		view.open(&why);
@@ -144,7 +166,7 @@ int main(int argc, char **argv)
 	 * release is made up at once after every press. */
 	{
 		app.setProperty("hull_tui", true);
-		nes_view view(hull, QStringLiteral("qtty"));
+		play_view view(hull, QStringLiteral("qtty"));
 		QString  why;
 
 		view.open(&why);
@@ -166,6 +188,58 @@ int main(int argc, char **argv)
 		app.setProperty("hull_tui", false);
 	}
 
-	std::printf("nes_view_test: %d cases, %d failed\n", cases, failures);
+	/* An Apple II: its own size, and the keyboard typing into it, a key
+	 * as an Apple II's code as it is pressed. */
+	{
+		play_view view(hull, QStringLiteral("a2desk"));
+		QString   why;
+
+		view.open(&why);
+		check(wait_for([&] { return view.frames() == 1; }, 5000), "an Apple II's frame is read");
+		check(view.kind() == play_view::apple2, "the header says it is an Apple II");
+		check(view.picture().size() == QSize(560, 384) &&
+		      view.picture().pixel(559, 383) == qRgb(0x11, 0x22, 0x33), "at its own size");
+		wait_for([&] { return !view.hearing() || QFile::exists(dir.filePath("asked.a2desk")); }, 3000);
+		check(view.hearing() == QFile::exists(dir.filePath("asked.a2desk")),
+		      "its sound, at its own rate, is asked for where it can be played");
+		{
+			QKeyEvent a(QEvent::KeyPress, Qt::Key_A, Qt::ShiftModifier, QStringLiteral("A"));
+			QApplication::sendEvent(&view, &a);
+			QKeyEvent b(QEvent::KeyPress, Qt::Key_B, Qt::NoModifier, QStringLiteral("b"));
+			QApplication::sendEvent(&view, &b);
+			QKeyEvent c(QEvent::KeyPress, Qt::Key_C, Qt::ControlModifier, QStringLiteral("\x03"));
+			QApplication::sendEvent(&view, &c);
+		}
+		key(&view, QEvent::KeyRelease, Qt::Key_A);
+		key(&view, QEvent::KeyPress, Qt::Key_Return);
+		key(&view, QEvent::KeyPress, Qt::Key_Left);
+		key(&view, QEvent::KeyPress, Qt::Key_Escape);
+		key(&view, QEvent::KeyPress, Qt::Key_F1);
+		{
+			QKeyEvent typed(QEvent::KeyPress, 0, Qt::NoModifier, QStringLiteral("!"));
+			QApplication::sendEvent(&view, &typed);
+		}
+		wait_for([&] { return kept(dir.filePath("sent.a2desk")).size() == 7; }, 3000);
+		check(kept(dir.filePath("sent.a2desk")) == QByteArray("Ab\x03\x0d\x08\x1b!", 7),
+		      "keys are typed as an Apple II's codes, letting go says nothing, F1 is no key of its");
+		check(view.pad() == 0x00, "and no pad is sent");
+		view.show();
+		key(&view, QEvent::KeyPress, Qt::Key_Escape);
+		check(view.isVisible(), "a window of its own, Escape is the Apple II's and does not close it");
+		key(&view, QEvent::KeyPress, Qt::Key_F12);
+		check(!view.isVisible(), "F12 does");
+	}
+
+	/* A header that is not a view's it knows ends the view. */
+	{
+		play_view view(hull, QStringLiteral("bad"));
+		QString   why;
+
+		view.open(&why);
+		wait_for([] { return false; }, 500);
+		check(view.frames() == 0 && view.kind() == play_view::unknown, "a NES of another size is refused");
+	}
+
+	std::printf("play_view_test: %d cases, %d failed\n", cases, failures);
 	return failures == 0 ? 0 : 1;
 }

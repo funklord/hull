@@ -114,7 +114,7 @@ PLAN_OBJS = $(BUILD_DIR)/plan/matrix.o $(BUILD_DIR)/plan/registry.o \
 # lives; `hull --version` prints it.
 ENGINE_OBJS = $(BUILD_DIR)/engine/docker.o $(BUILD_DIR)/engine/qemu.o \
               $(BUILD_DIR)/engine/chroot.o $(BUILD_DIR)/engine/dos.o \
-              $(BUILD_DIR)/engine/dosbox.o $(BUILD_DIR)/engine/nes.o $(BUILD_DIR)/engine/dosemu.o $(BUILD_DIR)/engine/android.o $(BUILD_DIR)/engine/pc.o $(BUILD_DIR)/engine/nbd.o \
+              $(BUILD_DIR)/engine/dosbox.o $(BUILD_DIR)/engine/nes.o $(BUILD_DIR)/engine/apple2.o $(BUILD_DIR)/engine/dosemu.o $(BUILD_DIR)/engine/android.o $(BUILD_DIR)/engine/pc.o $(BUILD_DIR)/engine/nbd.o \
               $(BUILD_DIR)/engine/hw.o \
               $(BUILD_DIR)/engine/iso.o \
               $(BUILD_DIR)/engine/media.o \
@@ -636,6 +636,8 @@ help:
 	@echo '  check-gui     hull-gui as text, and its requests, against a core of its own'
 	@echo '  check-nes     the NES oracle over the vendored Mesen2 core, and nestest and blargg'"'"'s ROMs (builds it, fetches)'
 	@echo '  hull-nes      the NES oracle as a program, s-expressions on stdio (builds the core)'
+	@echo '  check-apple2  the Apple II: hull-apple2 and (backend apple2) machines over the AppleWin core'
+	@echo '  hull-apple2   the Apple II as a program, s-expressions on stdio (builds the core)'
 	@echo '  check-flip    one hull.conf, rsync'"'"'d, run on chroot, vm, emu and docker'
 	@echo '  test      build and run the reader tests, the vectors, then the gate'"'"'s'
 	@echo '  vectors   the described schemas against bytes they must accept and refuse'
@@ -1290,7 +1292,7 @@ HULL_APPLE2_RPATH_FLAG   = $(if $(HULL_APPLE2_BUILD_RPATH),-Wl$(comma)-rpath$(co
 hull-apple2: $(HULL_APPLE2)
 $(BUILD_DIR)/apple2/main.o: apple2/main.cpp play/serve.h VERSION | apple2-core
 	@mkdir -p '$(@D)'
-	$(CXX) --std=c++17 $(CPPFLAGS) $(shell sdl2-config --cflags) -ffunction-sections -fdata-sections $(CXXFLAGS) \
+	$(CXX) --std=c++17 $(CPPFLAGS) $(shell sdl2-config --cflags) -ffunction-sections -fdata-sections $(CFLAGS) \
 		-Wall -Wextra -DHULL_VERSION='"$(VERSION)"' \
 		-Iapplewin/source/frontends/libretro/libretro-common/include $(DEPFLAGS) -c -o $@ $<
 $(HULL_APPLE2): $(BUILD_DIR)/apple2/main.o $(BUILD_DIR)/play/serve.o | apple2-core
@@ -1400,22 +1402,23 @@ check-docker: $(HULL) $(PROBE) $(BUILD_DIR)/test/tree_tar $(ROOT_BIN)
 # cache): nestest against its log instruction by instruction, and
 # blargg's instr_test, instr_misc, instr_timing and ppu_vbl_nmi.
 NES_ROMS = $(or $(XDG_CACHE_HOME),$(HOME)/.cache)/hull/nes-test-roms
-# nes_view, hull-gui's game view, against a stand-in hull: where Qt is.
-NES_VIEW_TEST = $(BUILD_DIR)/test/nes-view-build/nes_view_test
+# play_view, hull-gui's view of a NES or an Apple II, against a stand-in
+# hull: where Qt is.
+PLAY_VIEW_TEST = $(BUILD_DIR)/test/play-view-build/play_view_test
 
-$(BUILD_DIR)/test/nes-view-build/Makefile: gui/test/nes_view_test.pro $(QMAKE_PATHS)
+$(BUILD_DIR)/test/play-view-build/Makefile: gui/test/play_view_test.pro $(QMAKE_PATHS)
 	@mkdir -p '$(@D)'
-	cd '$(@D)' && $(QMAKE) '$(CURDIR)/gui/test/nes_view_test.pro' \
+	cd '$(@D)' && $(QMAKE) '$(CURDIR)/gui/test/play_view_test.pro' \
 	    HULL_BUILD='$(abspath $(BUILD_DIR))'
 
-$(NES_VIEW_TEST): $(BUILD_DIR)/test/nes-view-build/Makefile gui/test/nes_view_test.cpp \
-                  gui/src/nes_view.cpp gui/src/nes_view.h
-	$(MAKE) -C '$(BUILD_DIR)/test/nes-view-build'
+$(PLAY_VIEW_TEST): $(BUILD_DIR)/test/play-view-build/Makefile gui/test/play_view_test.cpp \
+                  gui/src/play_view.cpp gui/src/play_view.h
+	$(MAKE) -C '$(BUILD_DIR)/test/play-view-build'
 
 check-nes: $(BUILD_DIR)/test/nes_test $(BUILD_DIR)/test/nes_conformance_test $(HULL_NES) $(HULL) \
-           $(if $(INSTALL_GUI),$(NES_VIEW_TEST))
+           $(if $(INSTALL_GUI),$(PLAY_VIEW_TEST))
 	$(BUILD_DIR)/test/nes_test
-	$(if $(INSTALL_GUI),timeout 60 $(NES_VIEW_TEST),@echo 'check-nes: no qmake, nes_view not tested')
+	$(if $(INSTALL_GUI),timeout 60 $(PLAY_VIEW_TEST),@echo 'check-nes: no qmake, play_view not tested')
 	BUILD_DIR='$(BUILD_DIR)' sh test/nes_wire_test.sh '$(HULL_NES)' '$(BUILD_DIR)/test/nes_test'
 	BUILD_DIR='$(BUILD_DIR)' sh test/nes_machine_test.sh '$(HULL)' '$(HULL_NES)' '$(BUILD_DIR)/test/nes_test'
 	sh test/nes_roms.sh '$(NES_ROMS)'
@@ -1430,8 +1433,9 @@ check-nes: $(BUILD_DIR)/test/nes_test $(BUILD_DIR)/test/nes_conformance_test $(H
 # ROMs in the checkout stand in for the user's dumps; neither hull's
 # build nor its packages carry them.
 APPLE2_TEST_ROMS ?= applewin/resource
-check-apple2: $(HULL_APPLE2)
+check-apple2: $(HULL_APPLE2) $(HULL)
 	BUILD_DIR='$(BUILD_DIR)' sh test/apple2_test.sh '$(HULL_APPLE2)' '$(APPLE2_TEST_ROMS)'
+	BUILD_DIR='$(BUILD_DIR)' sh test/apple2_machine_test.sh '$(HULL)' '$(HULL_APPLE2)' '$(APPLE2_TEST_ROMS)'
 
 check-flip: $(HULL) $(AGENT_BIN) $(PROBE) $(BUILD_DIR)/test/tree_tar
 	BUILD_DIR='$(BUILD_DIR)' sh test/flip_test.sh '$(HULL)' '$(PROBE)' \

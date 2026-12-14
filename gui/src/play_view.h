@@ -1,0 +1,87 @@
+/* play_view.h -- a played machine in hull-gui's Screen tab, its F8 window
+ * and `--play`: a NES's game (project.md section 5.0, nes) or an Apple
+ * II (#apple2). `hull exec ID -- view` gives its frames, drawn as they
+ * come, and takes its keyboard; `-- sound` its sound, played on a
+ * desktop. The header the view opens with says which machine it is, so
+ * the keyboard is a NES's pad 1 or an Apple II's keys -- wherever the
+ * window is, on the desktop or on a terminal under qtty, over ssh. */
+
+#ifndef HULL_GUI_PLAY_VIEW_H
+#define HULL_GUI_PLAY_VIEW_H
+
+#include <QByteArray>
+#include <QElapsedTimer>
+#include <QImage>
+#include <QString>
+#include <QWidget>
+
+class QKeyEvent;
+class QProcess;
+class QTimer;
+
+class play_view : public QWidget {
+	Q_OBJECT
+
+public:
+	/* Which machine the view said it is, from its header. */
+	enum machine_kind { unknown, nes, apple2 };
+
+	play_view(const QString &hull, const QString &id, QWidget *parent = nullptr);
+	~play_view() override;
+	/* Starts the view; false, `why` saying why, where it cannot. */
+	bool open(QString *why);
+	/* For tests: frames drawn, pad 1 as last sent, the picture, and
+	 * whether its sound is asked for (on a desktop, not under qtty). */
+	int          frames() const { return drawn; }
+	quint8       pad() const { return sent; }
+	QImage       picture() const { return frame; }
+	bool         hearing() const { return listen != nullptr; }
+	machine_kind kind() const { return machine; }
+	/* What a machine's keyboard is, for the window that shows it. */
+	static QString keys_note(const QString &engine);
+
+signals:
+	/* The view's stream ended: the machine stopped, or hull could not
+	 * reach it. */
+	void ended();
+
+protected:
+	void paintEvent(QPaintEvent *event) override;
+	void keyPressEvent(QKeyEvent *event) override;
+	void keyReleaseEvent(QKeyEvent *event) override;
+	void focusOutEvent(QFocusEvent *event) override;
+	void showEvent(QShowEvent *event) override;
+	bool focusNextPrevChild(bool next) override;
+
+private:
+	void read_frames();
+	void read_sound();
+	void expire();
+	void send_pad();
+	bool closing_key(const QKeyEvent *event) const;
+
+	QString      hull;
+	QString      id;
+	QProcess    *view = nullptr;
+	QByteArray   pending;
+	bool         headed = false;
+	machine_kind machine = unknown;
+	int          columns = 0, rows = 0;   /* the frame's size, from the header */
+	QImage       frame;
+	int          drawn = 0;
+	/* A NES's pad 1: the buttons held, and when each lets go where the
+	 * keyboard says nothing of releases (a terminal's). */
+	quint8    held = 0;
+	quint8    sent = 0;
+	bool      releases = false;
+	qint64    until[8] = {};
+	QElapsedTimer clock;
+	QTimer   *expiry = nullptr;
+	/* Its sound, `hull exec ID -- sound`, played where a device is. */
+	QProcess   *listen = nullptr;
+	QByteArray  heard;
+	bool        heard_header = false;
+	void       *speaker = nullptr;   /* ALSA's snd_pcm_t, opened where it can be */
+};
+
+#endif

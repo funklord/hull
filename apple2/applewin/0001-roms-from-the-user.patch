@@ -1,15 +1,16 @@
 diff --git a/resource/CMakeLists.txt b/resource/CMakeLists.txt
-index 5b2050c7..21a37326 100644
+index 5b2050c7..f6b3b7d2 100644
 --- a/resource/CMakeLists.txt
 +++ b/resource/CMakeLists.txt
-@@ -1,44 +1,19 @@
+@@ -1,44 +1,15 @@
  include(CMakeResources.cmake)
  
-+# hull: only AppleWin's own firmware, logo and font are built in. The
-+# ROMs -- Apple's and the other makers' -- and the character sets made
-+# from them are the user's dumps, read at run time from the directory
-+# HULL_APPLE2_ROMS names (common2/gnuframe.cpp). The imgui font is the
-+# SDL frontend's, a link into a submodule hull does not fetch.
++# hull: only AppleWin's own firmware is built in, its hard-disk drivers
++# assembled from firmware/. The ROMs -- Apple's and the other makers' --
++# and the character sets made from them are the user's dumps, read at run
++# time from the directory HULL_APPLE2_ROMS names (common2/gnuframe.cpp).
++# The logo, icon and fonts are the Windows, SDL and Qt frontends', which
++# the libretro core does not use.
  add_resources(source_files apple2roms
 -  IDR_DISK2_13SECTOR_FW               "DISK2-13sector.rom"
 -  IDR_DISK2_16SECTOR_FW               "DISK2.rom"
@@ -43,11 +44,11 @@ index 5b2050c7..21a37326 100644
 -  IDB_CHARSET82                       "CHARSET82.bmp"
 -  IDB_CHARSET8M                       "CHARSET8M.bmp"
 -  IDB_CHARSET8C                       "CHARSET8C.bmp"
- 
-   IDB_APPLEWIN                        "ApplewinLogo.bmp"
-   IDC_APPLEWIN_ICON                   "APPLEWIN.ICO"
- 
-   IDB_DEBUG_FONT_7_by_8               "debug6502.ttf"
+-
+-  IDB_APPLEWIN                        "ApplewinLogo.bmp"
+-  IDC_APPLEWIN_ICON                   "APPLEWIN.ICO"
+-
+-  IDB_DEBUG_FONT_7_by_8               "debug6502.ttf"
 -  IDB_IMGUI_FONT_COUSINE              "Cousine-Regular.ttf"
    )
  
