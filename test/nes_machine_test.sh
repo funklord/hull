@@ -112,7 +112,7 @@ check "on the run's display" "$seen" '^DISPLAY=:0$'
 # the core -- what hull-gui's Play reads. The pad ROM's backdrop is
 # $64B0FF, $B53120 while A is held.
 "$nes_test" --write-pad-rom "$dir/game/pad.nes" || { echo "nes_machine_test: no pad ROM" >&2; exit 1; }
-printf '(machine (backend nes) (source "dir:./game") (command "pad.nes" "--frames" "1800"))\n' > "$dir/viewed.conf"
+printf '(machine (backend nes) (source "dir:./game") (command "pad.nes" "--frames" "3600"))\n' > "$dir/viewed.conf"
 (cd "$dir" && XDG_RUNTIME_DIR=$dir/run HULL_CORE_IDLE=1 PATH=$dir/bin:$PATH \
 	exec timeout 60 "$hull" run -f "$dir/viewed.conf" > /dev/null 2>&1) &
 viewed=$!
@@ -148,6 +148,90 @@ check "hull exec ID -- view gives the machine's picture" "$(printf '%s\n' "$out"
 check "and what it is sent is pad 1" "$(printf '%s\n' "$out" | sed -n '3,4p' | tr '\n' ' ')" '^b53120 64b0ff $'
 out=$(cd "$dir" && XDG_RUNTIME_DIR=$dir/run timeout 30 "$hull" exec "$id" -- ls 2>&1; echo "status $?")
 check "any other command is refused, saying what there is" "$out" '`view` is its picture and pad 1'
+
+# hull-gui plays it as well, where it is built beside hull: its Screen tab
+# on a desktop -- an Xvfb of the test's own, never the user's display --
+# and on a terminal, hull-tui, F8 opening the game, A held by typing x.
+gui=$(dirname "$hull")/hull-gui
+if [ -x "$gui" ]; then
+	mkdir -p "$dir/gui-home" "$dir/gui-config"
+	winx=""
+	for n in $(seq 140 199); do
+		[ -e "/tmp/.X$n-lock" ] || [ -e "/tmp/.X11-unix/X$n" ] || { winx=$n; break; }
+	done
+	if command -v Xvfb > /dev/null && [ -n "$winx" ] && python3 -c 'import PIL' 2> /dev/null; then
+		timeout 60 Xvfb ":$winx" -ac -nolisten tcp -screen 0 1280x1024x24 > /dev/null 2>&1 &
+		xvfb=$!
+		sleep 2
+		(cd "$dir" && HOME=$dir/gui-home XDG_CONFIG_HOME=$dir/gui-config XDG_RUNTIME_DIR=$dir/run \
+			DISPLAY=":$winx" QT_QPA_PLATFORM=xcb timeout 60 "$gui" --hull "$hull" \
+			--picture "$dir/tab.png" --select "$id" --tab Screen > /dev/null 2>&1)
+		kill "$xvfb" 2> /dev/null
+		wait "$xvfb" 2> /dev/null
+		out=$(python3 -c '
+import sys
+from PIL import Image
+im = Image.open(sys.argv[1]).convert("RGB")
+near = sum(1 for (r, g, b) in im.getdata() if abs(r - 0x64) < 12 and abs(g - 0xb0) < 12 and abs(b - 0xff) < 12)
+print(near)' "$dir/tab.png" 2>&1)
+		check "hull-gui's Screen tab draws the game, 256 by 240 at least" "$out" '^(6[1-9][0-9]{3}|[7-9][0-9]{4}|[0-9]{6,})$'
+	else
+		echo "nes_machine_test: no Xvfb, free display or PIL: the Screen tab not drawn"
+	fi
+	cat > "$dir/tui.py" <<'PY'
+import collections, fcntl, os, pty, re, select, struct, sys, termios, time
+pid, fd = pty.fork()
+if pid == 0:
+	os.environ['TERM'] = 'xterm-256color'
+	os.execv(sys.argv[1], sys.argv[1:])
+fcntl.ioctl(fd, termios.TIOCSWINSZ, struct.pack('HHHH', 40, 120, 0, 0))
+out = b''
+def pump(seconds):
+	global out
+	end = time.time() + seconds
+	while time.time() < end:
+		ready, _, _ = select.select([fd], [], [], 0.1)
+		if ready:
+			try:
+				data = os.read(fd, 65536)
+			except OSError:
+				return
+			if not data:
+				return
+			out += data
+def colour(part):
+	seen = collections.Counter(re.findall(rb'\x1b\[[34]8;([0-9;]+)m', part)).most_common(1)
+	return seen[0][0].decode() if seen else 'none'
+pump(8)
+listed = len(out)
+os.write(fd, b'\x1b[19~')
+pump(4)
+shown = len(out)
+for i in range(20):
+	os.write(fd, b'x')
+	pump(0.05)
+held = len(out)
+pump(2)
+os.write(fd, b'\x1b')
+pump(2)
+print('before', colour(out[listed:shown][-60000:]))
+print('held', colour(out[shown:held][-60000:]))
+print('after', colour(out[held:][-60000:]))
+os.kill(pid, 15)
+PY
+	out=$(cd "$dir" && HOME=$dir/gui-home XDG_CONFIG_HOME=$dir/gui-config XDG_RUNTIME_DIR=$dir/run \
+		timeout 60 python3 -I "$dir/tui.py" "$gui" --hull "$hull" --tui 2>&1)
+	was=$(printf '%s\n' "$out" | sed -n 's/^before //p')
+	held=$(printf '%s\n' "$out" | sed -n 's/^held //p')
+	after=$(printf '%s\n' "$out" | sed -n 's/^after //p')
+	check "hull-tui's F8 opens the game on the terminal" "$was" '^[0-9;]+$'
+	[ -n "$was" ] && [ "$was" != "$held" ] ||
+		check "and x held there is A, the picture changing" "$was = $held" '^$'
+	check "and let go, it comes back" "$after" "^$was\$"
+else
+	echo "nes_machine_test: no hull-gui beside hull: the GUI not tried"
+fi
+
 (cd "$dir" && XDG_RUNTIME_DIR=$dir/run timeout 30 "$hull" stop "$id" > /dev/null 2>&1)
 wait "$viewed"
 

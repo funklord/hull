@@ -319,7 +319,7 @@ void main_window::build_actions()
 	screen_action->setIcon(themed_icon(QStringLiteral("video-display"), QStringLiteral("screen")));
 	screen_action->setShortcut(QKeySequence(QStringLiteral("F8")));
 	screen_action->setToolTip(QStringLiteral("The machine's screen, where (display vnc) gives "
-	                                         "one, in a VNC client"));
+	                                         "one, in a VNC client; a NES's game, played"));
 	connect(screen_action, &QAction::triggered, this, &main_window::open_screen);
 	commit_action = new QAction(QStringLiteral("Commit to Image..."), this);
 	commit_action->setShortcut(QKeySequence(QStringLiteral("F6")));
@@ -2483,6 +2483,27 @@ void main_window::open_screen()
 	const QString id = rows[i].id;
 	const QString address = rows[i].held.address;
 	const QString at = address + QStringLiteral(":5900");
+
+	/* A NES's game, a window of its own on the desktop or the terminal
+	 * alike: hull-tui has no Screen tab, so this is its way to play. */
+	if (rows[i].held.engine == QStringLiteral("nes")) {
+		auto   *window = new nes_view(hull, id);
+		QString why;
+
+		if (!window->open(&why)) {
+			delete window;
+			say(QStringLiteral("%1's game cannot be shown: %2").arg(id, why));
+			return;
+		}
+		window->setAttribute(Qt::WA_DeleteOnClose);
+		window->setWindowTitle(QStringLiteral("%1 -- hull").arg(id));
+		connect(window, &nes_view::ended, window, &QWidget::close);
+		window->resize(768, 720);
+		window->show();
+		say(QStringLiteral("%1's game: arrows, X for A, Z for B, Enter Start, Space Select; "
+		                   "Escape closes it").arg(id));
+		return;
+	}
 
 	/* Here first: (display local) has no VNC at all. */
 	const QString runtime = QString::fromLocal8Bit(qgetenv("XDG_RUNTIME_DIR"));
