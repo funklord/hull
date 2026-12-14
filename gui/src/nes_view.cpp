@@ -1,0 +1,188 @@
+/* nes_view.cpp -- a NES machine's game in the Screen tab; nes_view.h. */
+
+#include "nes_view.h"
+
+#include <QKeyEvent>
+#include <QPainter>
+#include <QProcess>
+#include <QTimer>
+
+namespace {
+
+constexpr int frame_bytes = 256 * 240 * 3;
+const char    header[] = "hull-nes view 1 256 240 rgb";
+
+/* A key's button, its bit in pad 1 (nes/nes.h's NES_A ... NES_RIGHT), or
+ * -1: the window's own keys stay the window's. */
+int button(int key)
+{
+	switch (key) {
+	case Qt::Key_X:      return 0;          /* A */
+	case Qt::Key_Z:      return 1;          /* B */
+	case Qt::Key_Space:
+	case Qt::Key_Shift:  return 2;          /* Select */
+	case Qt::Key_Return:
+	case Qt::Key_Enter:  return 3;          /* Start */
+	case Qt::Key_Up:     return 4;
+	case Qt::Key_Down:   return 5;
+	case Qt::Key_Left:   return 6;
+	case Qt::Key_Right:  return 7;
+	default:             return -1;
+	}
+}
+
+/* Where no release is reported, a press holds this long -- past a
+ * terminal's delay before it repeats a key -- and each repeat this much
+ * more. */
+constexpr qint64 first_hold_ms  = 550;
+constexpr qint64 repeat_hold_ms = 150;
+
+}
+
+nes_view::nes_view(const QString &hull, const QString &id, QWidget *parent)
+    : QWidget(parent), hull(hull), id(id)
+{
+	setFocusPolicy(Qt::StrongFocus);
+	setMinimumSize(256, 240);
+	setAttribute(Qt::WA_OpaquePaintEvent);
+	clock.start();
+	expiry = new QTimer(this);
+	expiry->setInterval(30);
+	connect(expiry, &QTimer::timeout, this, &nes_view::expire);
+}
+
+nes_view::~nes_view()
+{
+	if (view != nullptr) {
+		view->disconnect(this);
+		view->kill();
+		view->waitForFinished(2000);
+	}
+}
+
+bool nes_view::open(QString *why)
+{
+	view = new QProcess(this);
+	view->setStandardErrorFile(QProcess::nullDevice());
+	connect(view, &QProcess::readyReadStandardOutput, this, &nes_view::read_frames);
+	view->start(hull, { QStringLiteral("exec"), id, QStringLiteral("--"), QStringLiteral("view") });
+	if (!view->waitForStarted(5000)) {
+		if (why != nullptr)
+			*why = QStringLiteral("%1 could not be started").arg(hull);
+		return false;
+	}
+	return true;
+}
+
+void nes_view::read_frames()
+{
+	pending += view->readAllStandardOutput();
+	if (!headed) {
+		const qsizetype end = pending.indexOf('\n');
+		if (end < 0)
+			return;
+		if (pending.left(end) != header) {
+			pending.clear();
+			view->kill();
+			return;
+		}
+		pending.remove(0, end + 1);
+		headed = true;
+	}
+	if (pending.size() < frame_bytes)
+		return;
+	/* The newest whole frame; any before it are passed over. */
+	const qsizetype whole = pending.size() / frame_bytes * frame_bytes;
+	frame = QImage(reinterpret_cast<const uchar *>(pending.constData()) + whole - frame_bytes,
+	               256, 240, 256 * 3, QImage::Format_RGB888).copy();
+	pending.remove(0, whole);
+	drawn++;
+	update();
+}
+
+void nes_view::paintEvent(QPaintEvent *)
+{
+	QPainter painter(this);
+
+	painter.fillRect(rect(), Qt::black);
+	if (frame.isNull())
+		return;
+	/* The largest whole multiple that fits, else the largest fit: a
+	 * NES's pixels stay square and sharp where they can. */
+	const int whole = qMin(width() / 256, height() / 240);
+	QSize     size = whole >= 1 ? QSize(256 * whole, 240 * whole) :
+	                 QSize(256, 240).scaled(this->size(), Qt::KeepAspectRatio);
+	QRect     at(QPoint((width() - size.width()) / 2, (height() - size.height()) / 2), size);
+
+	painter.drawImage(at, frame);
+}
+
+void nes_view::keyPressEvent(QKeyEvent *event)
+{
+	const int b = button(event->key());
+
+	if (b < 0) {
+		QWidget::keyPressEvent(event);
+		return;
+	}
+	if (!releases) {
+		const bool again = held & (1u << b);
+		until[b] = clock.elapsed() + (again ? repeat_hold_ms : first_hold_ms);
+		if (!expiry->isActive())
+			expiry->start();
+	}
+	held = static_cast<quint8>(held | (1u << b));
+	send_pad();
+}
+
+void nes_view::keyReleaseEvent(QKeyEvent *event)
+{
+	const int b = button(event->key());
+
+	if (b < 0) {
+		QWidget::keyReleaseEvent(event);
+		return;
+	}
+	/* A desktop's autorepeat is a release and a press together; only a
+	 * real release lets go, and says releases are reported here. */
+	if (event->isAutoRepeat())
+		return;
+	releases = true;
+	expiry->stop();
+	held = static_cast<quint8>(held & ~(1u << b));
+	send_pad();
+}
+
+void nes_view::focusOutEvent(QFocusEvent *event)
+{
+	held = 0;
+	send_pad();
+	QWidget::focusOutEvent(event);
+}
+
+/* Arrows and Tab are the pad's while the game has the focus. */
+bool nes_view::focusNextPrevChild(bool)
+{
+	return false;
+}
+
+void nes_view::expire()
+{
+	const qint64 now = clock.elapsed();
+
+	for (int b = 0; b < 8; b++)
+		if ((held & (1u << b)) && until[b] <= now)
+			held = static_cast<quint8>(held & ~(1u << b));
+	if (held == 0)
+		expiry->stop();
+	send_pad();
+}
+
+void nes_view::send_pad()
+{
+	if (held == sent || view == nullptr || view->state() != QProcess::Running)
+		return;
+	sent = held;
+	const char byte = static_cast<char>(sent);
+	view->write(&byte, 1);
+}

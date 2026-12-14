@@ -86,6 +86,7 @@ SOURCES += \
 	src/dmabuf_view.cpp \
 	src/icons.cpp \
 	src/phone_view.cpp \
+	src/nes_view.cpp \
 	src/vnc_view.cpp
 
 HEADERS += \
@@ -102,6 +103,7 @@ HEADERS += \
 	src/dmabuf_view.h \
 	src/icons.h \
 	src/phone_view.h \
+	src/nes_view.h \
 	src/vnc_view.h
 
 # The headers the compiler reads are the ones an object depends on: qmake's

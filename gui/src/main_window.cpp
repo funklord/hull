@@ -20,6 +20,7 @@
 #include "snapshots_dialog.h"
 #include "screen_window.h"
 #include "phone_view.h"
+#include "nes_view.h"
 #include "vnc_view.h"
 #include "icons.h"
 
@@ -845,8 +846,13 @@ void main_window::update_screen_tab()
 	 * has no screen, and a view kept for it -- a phone's frame mapped
 	 * from its last run, a VNC link the server closed -- was kept on
 	 * through the next Start of the same id, the new run never shown. */
+	/* A NES has no address, having no network: its game is reached by
+	 * its id. */
+	const bool    nes = i >= 0 && i < rows.size() && rows[i].is_held &&
+	                    rows[i].held.engine == QStringLiteral("nes");
 	const bool    running = i >= 0 && i < rows.size() && rows[i].is_held &&
-	                        state_live(rows[i].held.state) && !rows[i].held.address.isEmpty();
+	                        state_live(rows[i].held.state) &&
+	                        (nes || !rows[i].held.address.isEmpty());
 	const QString id = running ? rows[i].id : QString();
 
 	if (embedded != nullptr && (!showing || id != embedded_id)) {
@@ -857,6 +863,25 @@ void main_window::update_screen_tab()
 		return;
 	if (!running) {
 		screen_note->setText(QStringLiteral("The machine is not running."));
+		return;
+	}
+	/* A NES's game, by `hull exec ID -- view`: the keyboard its pad. */
+	if (nes) {
+		auto   *view = new nes_view(hull, id, screen_tab);
+		QString why;
+
+		if (!view->open(&why)) {
+			delete view;
+			screen_note->setText(QStringLiteral("%1's game cannot be shown: %2").arg(id, why));
+			return;
+		}
+		embedded = view;
+		embedded_id = id;
+		screen_note->setText(QStringLiteral("%1 -- arrows, X for A, Z for B, Enter Start, Space "
+		                                    "Select").arg(id));
+		static_cast<QVBoxLayout *>(screen_tab->layout())->addWidget(view, 1);
+		view->show();
+		view->setFocus();
 		return;
 	}
 	const QString runtime = QString::fromLocal8Bit(qgetenv("XDG_RUNTIME_DIR"));

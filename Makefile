@@ -1356,8 +1356,22 @@ check-docker: $(HULL) $(PROBE) $(BUILD_DIR)/test/tree_tar $(ROOT_BIN)
 # cache): nestest against its log instruction by instruction, and
 # blargg's instr_test, instr_misc, instr_timing and ppu_vbl_nmi.
 NES_ROMS = $(or $(XDG_CACHE_HOME),$(HOME)/.cache)/hull/nes-test-roms
-check-nes: $(BUILD_DIR)/test/nes_test $(BUILD_DIR)/test/nes_conformance_test $(HULL_NES) $(HULL)
+# nes_view, hull-gui's game view, against a stand-in hull: where Qt is.
+NES_VIEW_TEST = $(BUILD_DIR)/test/nes-view-build/nes_view_test
+
+$(BUILD_DIR)/test/nes-view-build/Makefile: gui/test/nes_view_test.pro $(QMAKE_PATHS)
+	@mkdir -p '$(@D)'
+	cd '$(@D)' && $(QMAKE) '$(CURDIR)/gui/test/nes_view_test.pro' \
+	    HULL_BUILD='$(abspath $(BUILD_DIR))'
+
+$(NES_VIEW_TEST): $(BUILD_DIR)/test/nes-view-build/Makefile gui/test/nes_view_test.cpp \
+                  gui/src/nes_view.cpp gui/src/nes_view.h
+	$(MAKE) -C '$(BUILD_DIR)/test/nes-view-build'
+
+check-nes: $(BUILD_DIR)/test/nes_test $(BUILD_DIR)/test/nes_conformance_test $(HULL_NES) $(HULL) \
+           $(if $(INSTALL_GUI),$(NES_VIEW_TEST))
 	$(BUILD_DIR)/test/nes_test
+	$(if $(INSTALL_GUI),timeout 60 $(NES_VIEW_TEST),@echo 'check-nes: no qmake, nes_view not tested')
 	BUILD_DIR='$(BUILD_DIR)' sh test/nes_wire_test.sh '$(HULL_NES)' '$(BUILD_DIR)/test/nes_test'
 	BUILD_DIR='$(BUILD_DIR)' sh test/nes_machine_test.sh '$(HULL)' '$(HULL_NES)' '$(BUILD_DIR)/test/nes_test'
 	sh test/nes_roms.sh '$(NES_ROMS)'
