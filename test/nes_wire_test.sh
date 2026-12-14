@@ -121,6 +121,35 @@ colours=$(tail -c 184320 "$dir/shot.ppm" 2>/dev/null | od -An -v -tx1 -w3 | sort
 check "the picture is the backdrop, \$21 as \$64B0FF" "$colours" '^64b0ff$'
 check "the screenshot is 256 by 240" "$(head -c 15 "$dir/shot.ppm" 2>/dev/null | tr '\n' ' ')" '^P6 256 240 255 $'
 
+# A battery cartridge played keeps its save RAM in GAME.sav beside it:
+# its program adds one to $6000 at each power-on.
+"$nes_test" --write-battery-rom "$dir/bat.nes" || { echo "nes_wire_test: no battery ROM" >&2; exit 1; }
+play() {
+	SDL_VIDEODRIVER=dummy SDL_AUDIODRIVER=dummy timeout 60 "$hull_nes" --window "$@" 2>&1
+	echo "status $?"
+}
+first() { od -An -tu1 -N1 "$1" 2>/dev/null | tr -d ' '; }
+out=$(play --frames 10 "$dir/bat.nes")
+check "a battery game played writes its save beside it" "$out $(stat -c %s "$dir/bat.sav" 2>/dev/null)" '^status 0 8192$'
+was=$(first "$dir/bat.sav")
+out=$(play --frames 10 "$dir/bat.nes")
+check "the next run loads it and writes it again" "$(first "$dir/bat.sav")" "^$((was + 1))\$"
+SDL_VIDEODRIVER=dummy SDL_AUDIODRIVER=dummy timeout 60 "$hull_nes" --window "$dir/bat.nes" 2>/dev/null &
+pid=$!
+sleep 2
+kill -TERM "$pid"
+wait "$pid"
+check "a run ended by TERM, as hull stop ends it, writes it too" "$(first "$dir/bat.sav")" "^$((was + 2))\$"
+out=$(printf '(prg-ram)\n' | timeout 60 "$hull_nes" "$dir/bat.nes")
+check "the oracle never loads it: its power-on stays pinned" "$out" '^\(prg-ram "(00|ff)'
+head -c 100 /dev/zero > "$dir/bat.sav"
+out=$(play --frames 10 "$dir/bat.nes")
+check "a save of another size is not loaded, and says so" "$out" 'bat.sav is 100 bytes, the cartridge keeps 8192'
+check "and is not written over" "$(stat -c %s "$dir/bat.sav")" '^100$'
+rm -f "$dir/program.sav"
+out=$(play --frames 10 "$rom")
+check "a cartridge with no battery writes none" "$(ls "$dir"/program.sav 2>&1)" 'No such file'
+
 # Installed (make install-nes): hull-nes beside a copy of its core, as in
 # HULL_LIBEXEC, loads that copy by $ORIGIN, not the build tree's.
 core=$(ldd "$abs_nes" | awk '$1 == "MesenCore.so" { print $3 }')

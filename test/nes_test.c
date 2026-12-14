@@ -137,6 +137,30 @@ static size_t build_mmc1(uint8_t *rom)
 	return len;
 }
 
+/*
+ * MMC1 with a battery, for hull-nes's GAME.sav: each power-on adds one to
+ * the save RAM's first byte, so a run that loaded the last run's save
+ * leaves one more there.
+ *
+ *   C000 EE 00 60  INC $6000
+ *   C003 4C 03 C0  JMP $C003
+ */
+static size_t build_battery(uint8_t *rom)
+{
+	static const uint8_t code[] = {0xee, 0x00, 0x60, 0x4c, 0x03, 0xc0};
+	size_t len = 16u + 2u * 16384u;
+	uint8_t *last = rom + 16 + 16384;
+
+	memset(rom, 0, len);
+	memcpy(rom, "NES\x1a\x02\x00\x12", 7);
+	memcpy(last, code, sizeof code);
+	for (int v = 0x3ffa; v < 0x4000; v += 2) {
+		last[v] = 0x00;
+		last[v + 1] = 0xc0;
+	}
+	return len;
+}
+
 /* A one-bank NROM image with `code` at $8000 and every vector there. */
 static size_t build_nrom(uint8_t *rom, const uint8_t *code, size_t n)
 {
@@ -287,10 +311,15 @@ int main(int argc, char **argv)
 	uint8_t palette[32];
 	size_t len = build_rom(rom);
 
-	/* `nes_test --write-rom PATH`: the program, for the wire test. */
-	if (argc == 3 && !strcmp(argv[1], "--write-rom")) {
+	/* `nes_test --write-rom PATH`: the program, for the wire test;
+	 * --write-battery-rom PATH the battery cartridge. */
+	if (argc == 3 && (!strcmp(argv[1], "--write-rom") || !strcmp(argv[1], "--write-battery-rom"))) {
+		static uint8_t battery[16 + 2 * 16384];
+		const uint8_t *image = rom;
+		if (!strcmp(argv[1], "--write-battery-rom"))
+			len = build_battery(battery), image = battery;
 		FILE *f = fopen(argv[2], "wb");
-		if (!f || fwrite(rom, 1, len, f) != len || fclose(f) != 0)
+		if (!f || fwrite(image, 1, len, f) != len || fclose(f) != 0)
 			return 1;
 		return 0;
 	}

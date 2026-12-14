@@ -53,6 +53,11 @@ check "the plan names the console class" "$out" 'machine on nes \(console\)'
 colours=$(tail -c 184320 "$dir/game/shot.ppm" 2>/dev/null | od -An -v -tx1 -w3 | sort -u | tr -d ' ')
 check "its picture, written in its directory, is the program's backdrop" "$colours" '^64b0ff$'
 
+"$nes_test" --write-battery-rom "$dir/game/bat.nes" || { echo "nes_machine_test: no battery ROM" >&2; exit 1; }
+out=$(run battery '"bat.nes" "--frames" "10"')
+check "a battery game's save is kept in the machine's directory" \
+	"$out $(stat -c %s "$dir/game/bat.sav" 2>/dev/null)" '^status 0 8192$'
+
 out=$(run pins '"prog.nes" "--frames" "10" "--ram" "ff" "--undocumented" "--bus-conflicts" "off"')
 check "hull-nes's pin flags are passed on" "$out" '^status 0$'
 

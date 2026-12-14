@@ -226,6 +226,13 @@ void nes_cpu(const nes *machine, nes_cpu_state *out);
 
 void   nes_cpu_ram(const nes *machine, uint8_t out[2048]);
 void   nes_prg_ram(const nes *machine, uint8_t out[8192]);
+/* A battery cartridge's save RAM, what a game keeps across power-off:
+ * nes_save_ram copies at most `cap` bytes and returns its size, 0 for a
+ * cartridge with no battery; nes_set_save_ram puts back exactly that many
+ * bytes, -1 for another size or no battery. For playing (hull-nes
+ * --window); the oracle never loads one, so its power-on stays pinned. */
+size_t nes_save_ram(const nes *machine, uint8_t *out, size_t cap);
+int    nes_set_save_ram(nes *machine, const uint8_t *data, size_t length);
 /* The mapper's registers, its own layout, newest-written order; the count
  * written, at most `cap`. The layout is per mapper and fixed:
  *   MMC1 (1): shift_count, shift_value, control, chr0, chr1, prg -- the

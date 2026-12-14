@@ -417,7 +417,79 @@ static int answer(nes *m, request *r)
 
 /* The game on a window until it is closed or `frames` have run (0: no
  * limit); the last picture written to `screenshot` where given. */
-static int play(nes *m, long frames, const char *screenshot)
+/*
+ * A battery cartridge's save, when played: its save RAM kept in GAME.sav
+ * beside GAME.nes, as emulators keep it, so a game saved in one run is
+ * there in the next. Read at the start; written when it has changed, every
+ * few seconds and at the end, through a temporary file renamed over it.
+ * A file of another size is left alone and nothing is written over it.
+ */
+typedef struct battery {
+	char    *path;              /* NULL: no battery, or not to be written */
+	uint8_t  last[65536];
+	size_t   length;
+} battery;
+
+static void battery_open(nes *m, const char *rom, battery *b)
+{
+	b->path = NULL;
+	b->length = nes_save_ram(m, b->last, sizeof b->last);
+	if (b->length == 0 || b->length > sizeof b->last)
+		return;
+	size_t n = strlen(rom);
+	const char *slash = strrchr(rom, '/');
+	const char *dot = strrchr(rom, '.');
+	if (dot && (!slash || dot > slash))
+		n = (size_t)(dot - rom);
+	if (!(b->path = malloc(n + 5)))
+		return;
+	memcpy(b->path, rom, n);
+	memcpy(b->path + n, ".sav", 5);
+
+	size_t got;
+	uint8_t *saved = read_file(b->path, &got);
+	if (!saved)
+		return;          /* none yet: the cartridge's RAM as it powered on */
+	if (got != b->length || nes_set_save_ram(m, saved, got) != 0) {
+		fprintf(stderr, "hull-nes: %s is %zu bytes, the cartridge keeps %zu: "
+		        "not loaded, and not written over\n", b->path, got, b->length);
+		free(b->path);
+		b->path = NULL;
+	} else {
+		memcpy(b->last, saved, got);
+	}
+	free(saved);
+}
+
+static int battery_write(nes *m, battery *b)
+{
+	static uint8_t now[65536];
+	if (!b->path || nes_save_ram(m, now, sizeof now) != b->length ||
+	    !memcmp(now, b->last, b->length))
+		return 0;
+	size_t n = strlen(b->path);
+	char *temporary = malloc(n + 5);
+	if (!temporary)
+		return -1;
+	memcpy(temporary, b->path, n);
+	memcpy(temporary + n, ".new", 5);
+	FILE *f = fopen(temporary, "wb");
+	int ok = f && fwrite(now, 1, b->length, f) == b->length;
+	if (f && fclose(f) != 0)
+		ok = 0;
+	if (ok && rename(temporary, b->path) != 0)
+		ok = 0;
+	if (!ok) {
+		fprintf(stderr, "hull-nes: cannot write %s\n", b->path);
+		remove(temporary);
+	} else {
+		memcpy(b->last, now, b->length);
+	}
+	free(temporary);
+	return ok ? 0 : -1;
+}
+
+static int play(nes *m, long frames, const char *screenshot, battery *save)
 {
 	static uint32_t picture[256 * 240];
 	static int16_t  samples[2 * 48000];
@@ -486,6 +558,8 @@ static int play(nes *m, long frames, const char *screenshot)
 			break;
 		}
 		nes_picture(m, picture);
+		if (count % 300 == 299)       /* about five seconds */
+			battery_write(m, save);
 		if (speaker) {
 			size_t n = nes_audio_drain(m, samples, sizeof samples / sizeof samples[0]);
 			/* Behind by more than a fifth of a second: drop, not lag. */
@@ -503,6 +577,8 @@ static int play(nes *m, long frames, const char *screenshot)
 		else if (now - next > 0.25)
 			next = now;      /* fallen behind: start the pacing again */
 	}
+	if (battery_write(m, save) != 0)
+		status = 1;
 	if (screenshot) {
 		FILE *f = fopen(screenshot, "wb");
 		if (!f) {
@@ -603,7 +679,10 @@ int main(int argc, char **argv)
 		return 1;
 	}
 	if (window) {
-		int status = play(m, frames, screenshot);
+		static battery save;
+		battery_open(m, argv[i], &save);
+		int status = play(m, frames, screenshot, &save);
+		free(save.path);
 		nes_free(m);
 		return status;
 	}

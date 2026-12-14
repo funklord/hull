@@ -542,6 +542,28 @@ extern "C" void nes_cpu_ram(const nes *machine, uint8_t out[2048])
 	copy_memory(machine, MemoryType::NesInternalRam, out, 2048);
 }
 
+extern "C" size_t nes_save_ram(const nes *machine, uint8_t *out, size_t cap)
+{
+	if (!machine->header.battery)
+		return 0;
+	ConsoleMemoryInfo info = machine->emu->GetMemory(MemoryType::NesSaveRam);
+	if (!info.Memory)
+		return 0;
+	memcpy(out, info.Memory, info.Size < cap ? info.Size : cap);
+	return info.Size;
+}
+
+extern "C" int nes_set_save_ram(nes *machine, const uint8_t *data, size_t length)
+{
+	if (!machine->header.battery)
+		return -1;
+	ConsoleMemoryInfo info = machine->emu->GetMemory(MemoryType::NesSaveRam);
+	if (!info.Memory || info.Size != length)
+		return -1;
+	memcpy(info.Memory, data, length);
+	return 0;
+}
+
 /* Work RAM where the board has it, else its battery-backed RAM. */
 extern "C" void nes_prg_ram(const nes *machine, uint8_t out[8192])
 {
