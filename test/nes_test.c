@@ -525,6 +525,44 @@ int main(int argc, char **argv)
 		}
 	}
 
+	/* The picture after a frame is that frame's, not the one before it.
+	 * The pad program writes the backdrop in vblank, so a colour read
+	 * after frame k was there for all of frame k's lines: its picture
+	 * must be in it at k. Mesen swaps its buffers at the pre-render
+	 * line, not at 240, and "previous" answered a frame late (respec,
+	 * 2026-12-14). */
+	{
+		static uint8_t  pad_rom[16 + 16384 + 8192];
+		static uint8_t  shown[256 * 240];
+		static uint32_t rgb[256 * 240];
+		uint32_t        colours[512];
+		size_t          plen = build_nrom(pad_rom, pad_program, sizeof pad_program);
+		nes            *p = nes_new(pad_rom, plen, NULL, NULL, why, sizeof why);
+		int             lagged = 0, compared = 0, changed = 0;
+
+		check(p != NULL, "the pad ROM loads");
+		if (p) {
+			nes_palette_rgb(p, colours);
+			for (int i = 0; i < 12; i++) {
+				nes_input(p, 0, i >= 5 && i < 8 ? 0x01 : 0x00);
+				nes_frame(p, why, sizeof why);
+				uint8_t was = palette[0];
+				nes_palette(p, palette);
+				changed += i > 0 && palette[0] != was;
+				nes_framebuffer(p, shown);
+				nes_picture(p, rgb);
+				if (i >= 4) {
+					compared++;
+					lagged += shown[0] != palette[0] || shown[256 * 240 - 1] != palette[0]
+					          || rgb[0] != colours[palette[0]];
+				}
+			}
+			check(changed >= 2, "pressing and letting go of A changed the backdrop");
+			check(compared && !lagged, "the picture after a frame is that frame's own");
+			nes_free(p);
+		}
+	}
+
 	/* Two machines from one image are the same machine. */
 	{
 		nes *n = nes_new(rom, len, NULL, NULL, why, sizeof why);

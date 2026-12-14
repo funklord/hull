@@ -627,12 +627,25 @@ extern "C" size_t nes_chr_ram(const nes *machine, uint8_t *out, size_t cap)
 	return 0;
 }
 
-/* The last COMPLETE frame: Mesen swaps its output buffers at line 240, so
- * from vblank on the finished picture is the one it calls previous. The
- * emphasis bits above the six-bit index are dropped. */
+/* The last COMPLETE frame. Mesen swaps its output buffers as the
+ * pre-render line begins (NesPpu.cpp, ProcessScanlineFirstCycle), not at
+ * 240, which only sends the frame: from line 240 through vblank the
+ * finished picture is the current buffer, and only from the pre-render
+ * line on, the next being drawn, is it the one Mesen calls previous.
+ * Taking previous always answered a frame late after nes_frame, which
+ * stops in vblank (respec, 2026-12-14). */
+static uint16_t *finished_buffer(const nes *machine)
+{
+	NesPpuState state;
+
+	machine->ppu->GetState(state);
+	return machine->ppu->GetScreenBuffer(state.Scanline < 240);
+}
+
+/* The emphasis bits above the six-bit index are dropped. */
 extern "C" void nes_framebuffer(const nes *machine, uint8_t out[256 * 240])
 {
-	uint16_t *buffer = machine->ppu->GetScreenBuffer(true);
+	uint16_t *buffer = finished_buffer(machine);
 	for (size_t i = 0; i < 256 * 240; i++)
 		out[i] = (uint8_t)(buffer[i] & 0x3f);
 }
@@ -767,7 +780,7 @@ extern "C" void nes_picture(const nes *machine, uint32_t out[256 * 240])
 {
 	uint32_t palette[512];
 	nes_palette_rgb(machine, palette);
-	uint16_t *buffer = machine->ppu->GetScreenBuffer(true);
+	uint16_t *buffer = finished_buffer(machine);
 	for (size_t i = 0; i < 256 * 240; i++)
 		out[i] = palette[buffer[i] & 0x1ff];
 }
