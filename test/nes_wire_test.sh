@@ -185,12 +185,14 @@ SDL_VIDEODRIVER=dummy SDL_AUDIODRIVER=dummy timeout 60 "$hull_nes" --window --fr
 pid=$!
 tries=0
 until [ -S "$dir/view.sock" ] || [ "$tries" -ge 50 ]; do tries=$((tries + 1)); sleep 0.1; done
-out=$(timeout 20 python3 -I "$dir/view.py" "$dir/view.sock" read 1 read 0 read 2>&1)
+# The first read waits for the backdrop: a viewer may connect before the
+# program has set it, and is sent the power-on picture first.
+out=$(timeout 20 python3 -I "$dir/view.py" "$dir/view.sock" until=64b0ff 1 read 0 read 2>&1)
 check "a viewer is told what it will be sent" "$out" '^hull-nes view 1 256 240 rgb$'
 check "and sent the frame as it stands" "$(printf '%s\n' "$out" | sed -n 2p)" '^64b0ff$'
 check "a button it holds is pad 1's" "$(printf '%s\n' "$out" | sed -n 3p)" '^b53120$'
 check "and let go, is let go" "$(printf '%s\n' "$out" | sed -n 4p)" '^64b0ff$'
-out=$(timeout 20 python3 -I "$dir/view.py" "$dir/view.sock" read 1 read close 2>&1)
+out=$(timeout 20 python3 -I "$dir/view.py" "$dir/view.sock" until=64b0ff 1 read close 2>&1)
 out=$(timeout 20 python3 -I "$dir/view.py" "$dir/view.sock" until=64b0ff 2>&1)
 check "a viewer that goes holding a button lets it go" "$(printf '%s\n' "$out" | tail -n 1)" '^64b0ff$'
 kill -TERM "$pid" 2>/dev/null

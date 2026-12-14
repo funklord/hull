@@ -127,7 +127,11 @@ print(p.stdout.readline().decode().strip())
 def frame():
 	data = p.stdout.read(256 * 240 * 3)
 	return data[:3].hex() if len(data) == 256 * 240 * 3 else 'short'
-print(frame())
+# The power-on picture may come first, before the program's backdrop.
+seen = frame()
+while seen not in ('64b0ff', 'short'):
+	seen = frame()
+print(seen)
 p.stdin.write(b'\x01'); p.stdin.flush()
 print(frame())
 p.stdin.write(b'\x00'); p.stdin.flush()
