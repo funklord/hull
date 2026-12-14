@@ -738,7 +738,8 @@ $(BUILD_DIR)/nes/%.o: nes/%.c
 
 MESEN_CXX      ?= clang++
 MESEN_INCLUDES  = -Imesen2 -Imesen2/Core -Imesen2/Utilities $(shell sdl2-config --cflags 2>/dev/null)
-$(BUILD_DIR)/nes/nes.o: nes/nes.cpp | mesen-core
+# VERSION too: hull-nes --version is compiled in here.
+$(BUILD_DIR)/nes/nes.o: nes/nes.cpp VERSION | mesen-core
 	@mkdir -p '$(@D)'
 	$(MESEN_CXX) --std=c++17 -fPIC $(CPPFLAGS) -ffunction-sections -fdata-sections $(CFLAGS) -DHULL_VERSION='"$(VERSION)"' \
 		$(MESEN_INCLUDES) $(DEPFLAGS) -c -o $@ $<
