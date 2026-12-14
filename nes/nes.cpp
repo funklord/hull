@@ -777,6 +777,11 @@ extern "C" void nes_audio(nes *machine, int on)
 	machine->audio_on = on != 0;
 	machine->emu->GetSettings()->GetAudioConfig().SampleRate = 48000;
 	machine->emu->GetSettings()->GetAudioConfig().DisableDynamicSampleRate = true;
+	/* Mesen's NES channel volumes default to 0 -- its UI sets them to
+	 * 100 -- so the mix was silence, a tone included, until set here.
+	 * The mixer reads them each frame; nothing but the mix uses them. */
+	for (uint32_t &volume : machine->emu->GetSettings()->GetNesConfig().ChannelVolumes)
+		volume = 100;
 	machine->emu->GetSoundMixer()->RegisterAudioDevice(on ? &machine->audio : nullptr);
 	if (!on)
 		machine->audio.samples.clear();

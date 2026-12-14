@@ -187,6 +187,22 @@ static const uint8_t pad_program[] = {
 	0x4c, 0x0a, 0x80
 };
 
+/*
+ * NROM that sounds a tone for --sound: pulse 1 on, duty 75%, constant
+ * volume 15, period $0FD (about 440 Hz), then a loop.
+ *
+ *   8000 A9 01 8D 15 40      $4015 = 1, pulse 1 on
+ *   8005 A9 BF 8D 00 40      $4000 = $BF
+ *   800A A9 FD 8D 02 40      $4002 = $FD, period low
+ *   800F A9 00 8D 03 40      $4003 = 0, period high and the length loaded
+ *   8014 4C 14 80            JMP $8014
+ */
+static const uint8_t tone_program[] = {
+	0xa9, 0x01, 0x8d, 0x15, 0x40, 0xa9, 0xbf, 0x8d, 0x00, 0x40,
+	0xa9, 0xfd, 0x8d, 0x02, 0x40, 0xa9, 0x00, 0x8d, 0x03, 0x40,
+	0x4c, 0x14, 0x80
+};
+
 /* A one-bank NROM image with `code` at $8000 and every vector there. */
 static size_t build_nrom(uint8_t *rom, const uint8_t *code, size_t n)
 {
@@ -339,15 +355,18 @@ int main(int argc, char **argv)
 
 	/* `nes_test --write-rom PATH`: the program, for the wire test;
 	 * --write-battery-rom PATH the battery cartridge, --write-pad-rom
-	 * PATH the one whose backdrop shows pad 1's A. */
+	 * PATH the one whose backdrop shows pad 1's A, --write-tone-rom PATH
+	 * one sounding a tone. */
 	if (argc == 3 && (!strcmp(argv[1], "--write-rom") || !strcmp(argv[1], "--write-battery-rom") ||
-	                  !strcmp(argv[1], "--write-pad-rom"))) {
+	                  !strcmp(argv[1], "--write-pad-rom") || !strcmp(argv[1], "--write-tone-rom"))) {
 		static uint8_t battery[16 + 2 * 16384];
 		const uint8_t *image = rom;
 		if (!strcmp(argv[1], "--write-battery-rom"))
 			len = build_battery(battery), image = battery;
 		if (!strcmp(argv[1], "--write-pad-rom"))
 			len = build_nrom(rom, pad_program, sizeof pad_program);
+		if (!strcmp(argv[1], "--write-tone-rom"))
+			len = build_nrom(rom, tone_program, sizeof tone_program);
 		FILE *f = fopen(argv[2], "wb");
 		if (!f || fwrite(image, 1, len, f) != len || fclose(f) != 0)
 			return 1;
@@ -473,6 +492,37 @@ int main(int argc, char **argv)
 		nes_audio(m, 0);
 		nes_frame(m, why, sizeof why);
 		check(nes_audio_drain(m, pcm, 16) == 0, "off again, nothing is kept");
+	}
+
+	/* And it is heard: the tone ROM's pulse 1 at period $0FD, 1.79 MHz /
+	 * (16 x 254) = 440 Hz, about 880 crossings of its mean a second.
+	 * Mesen's channel volumes default to 0, which gave silence. */
+	{
+		static uint8_t tone[16 + 16384 + 8192];
+		static int16_t pcm[4 * 48000];
+		size_t         tlen = build_nrom(tone, tone_program, sizeof tone_program);
+		nes           *t = nes_new(tone, tlen, NULL, NULL, why, sizeof why);
+
+		check(t != NULL, "the tone ROM loads");
+		if (t) {
+			nes_audio(t, 1);
+			for (int i = 0; i < 60; i++)
+				nes_frame(t, why, sizeof why);
+			size_t n = nes_audio_drain(t, pcm, sizeof pcm / sizeof pcm[0]);
+			long   sum = 0;
+			int    low = 0, high = 0, crossings = 0;
+			for (size_t i = 0; i < n; i += 2) {
+				sum += pcm[i];
+				low = pcm[i] < low ? pcm[i] : low;
+				high = pcm[i] > high ? pcm[i] : high;
+			}
+			long mean = n ? sum / (long)(n / 2) : 0;
+			for (size_t i = 2; i < n; i += 2)
+				crossings += (pcm[i - 2] - mean) * (pcm[i] - mean) < 0;
+			check(high - low > 1000, "a tone is heard, not silence");
+			check(crossings > 820 && crossings < 940, "at its pitch, 440 Hz");
+			nes_free(t);
+		}
 	}
 
 	/* Two machines from one image are the same machine. */
