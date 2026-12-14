@@ -78,6 +78,7 @@
 #include "setup.h"
 #include "import.h"
 #include "dial.h"
+#include "line.h"
 #include "matrix.h"
 #include "names.h"
 #include "plan.h"
@@ -185,6 +186,7 @@ static void usage(FILE *out)
 	      "       hull snapshot ls FILE | hull snapshot take|restore|delete FILE|ID NAME\n"
 	      "       hull disk write FILE DEVICE|IMAGE\n"
 	      "       hull key ID KEY... | hull type ID TEXT | hull screenshot ID FILE\n"
+	      "       hull line NAME [--wait SECONDS]\n"
 	      "       hull board ls POOL | hull board fix NAME\n"
 	      "       hull vagrant box add NAME FILE\n"
 	      "       hull setup windows [--index N] [--user NAME] [--virtualbox] [--screen] [--drivers VIRTIO-WIN.iso]\n"
@@ -1780,11 +1782,13 @@ static int resolve_one(const options *o, const hull_registry *registry, const hu
 	planned = hull_plan_build(&plan, spec, machine, name, o->base, &choice,
 	                          registry->host_arch, o->tokens, print_resolution, &r);
 	if (planned != HULL_PLAN_OK && planned != HULL_PLAN_REJECTED) {
-		fprintf(stderr, "%s: %s on %s: %s\n", o->file, shown,
+		fprintf(stderr, "%s: %s on %s: %s%s%s\n", o->file, shown,
 		        choice.engine->caps->engine_name,
 		        planned == HULL_PLAN_ERR_SIZE ? "the machine is too large to plan" :
 		        planned == HULL_PLAN_ERR_CLASS ? "the engine does not implement the class" :
-		        "the plan failed its own check, which is a bug in hull");
+		        "the plan failed its own check, which is a bug in hull",
+		        planned == HULL_PLAN_ERR_INTERNAL && plan.reason != NULL ? ": " : "",
+		        planned == HULL_PLAN_ERR_INTERNAL && plan.reason != NULL ? plan.reason : "");
 		return 2;
 	}
 	if (o->resolved)
@@ -7639,6 +7643,84 @@ static int phone_screenshot(const char *id, const char *file)
 
 /* `hull screenshot ID FILE`: the machine's screen, a PNG qemu writes, or
  * a phone's own screencap, which `-` sends to stdout. */
+/* `hull line NAME`: this terminal, or this program's stdin and stdout, a
+ * port on the serial line NAME (project.md section 8, Lines), by the
+ * line's socket. On a terminal it is raw, every key the line's, and
+ * Ctrl-] leaves, as telnet's escape does. From a pipe it ends once its
+ * input has and the line has been quiet `wait` seconds since. */
+static int line_attach(const char *name, double wait)
+{
+	struct sockaddr_un at;
+	struct termios     was, raw;
+	int                fd, tty = isatty(0);
+	int                input_open = 1;
+	int                status = 0;
+	char               path[sizeof at.sun_path];
+
+	if (hull_line_path(name, path, sizeof path) != 0) {
+		fprintf(stderr, "hull: line: `%s` is not a line's name (letters, digits, - and _), or "
+		        "XDG_RUNTIME_DIR is unset\n", name);
+		return 125;
+	}
+	memset(&at, 0, sizeof at);
+	at.sun_family = AF_UNIX;
+	memcpy(at.sun_path, path, strlen(path) + 1u);
+	if ((fd = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0)) < 0 ||
+	    connect(fd, (struct sockaddr *)&at, sizeof at) != 0) {
+		fprintf(stderr, "hull: line: no line %s: a line is there once a machine on it has "
+		        "started, until its core ends\n", name);
+		if (fd >= 0)
+			close(fd);
+		return 125;
+	}
+	if (tty && tcgetattr(0, &was) == 0) {
+		raw = was;
+		cfmakeraw(&raw);
+		tcsetattr(0, TCSANOW, &raw);
+		fprintf(stderr, "hull: on line %s; Ctrl-] leaves\r\n", name);
+	} else {
+		tty = 0;
+	}
+	for (;;) {
+		struct pollfd fds[2] = { { fd, POLLIN, 0 }, { 0, POLLIN, 0 } };
+		unsigned char buffer[4096];
+		ssize_t       n;
+		int           ready = poll(fds, input_open ? 2u : 1u,
+		                           input_open ? -1 : (int)(wait * 1000.0));
+
+		if (ready < 0 && errno == EINTR)
+			continue;
+		if (ready == 0)
+			break;       /* the input ended and the line has been quiet */
+		if (fds[0].revents) {
+			n = read(fd, buffer, sizeof buffer);
+			if (n <= 0)
+				break;
+			if (write(1, buffer, (size_t)n) != n) {
+				status = 1;
+				break;
+			}
+		}
+		if (input_open && fds[1].revents) {
+			n = read(0, buffer, sizeof buffer);
+			if (n <= 0) {
+				input_open = 0;
+				continue;
+			}
+			if (tty && memchr(buffer, 0x1d, (size_t)n) != NULL)
+				break;
+			if (send(fd, buffer, (size_t)n, MSG_NOSIGNAL) != n) {
+				status = 1;
+				break;
+			}
+		}
+	}
+	if (tty)
+		tcsetattr(0, TCSANOW, &was);
+	close(fd);
+	return status;
+}
+
 static int screenshot_of(const char *id, const char *file)
 {
 	char  directory[PATH_MAX];
@@ -11388,6 +11470,9 @@ int main(int argc, char **argv)
 		return key_in(argv[2], argv + 3, argc - 3);
 	if (strcmp(command, "type") == 0 && argc == 4 && argv[2][0] != '-')
 		return type_in(argv[2], argv[3]);
+	if (strcmp(command, "line") == 0 && (argc == 3 || (argc == 5 && strcmp(argv[3], "--wait") == 0)) &&
+	    argv[2][0] != '-')
+		return line_attach(argv[2], argc == 5 ? strtod(argv[4], NULL) : 1.0);
 	if (strcmp(command, "screenshot") == 0 && argc == 4 && argv[2][0] != '-')
 		return screenshot_of(argv[2], argv[3]);
 	if (strcmp(command, "disk") == 0 && argc == 5 && strcmp(argv[2], "write") == 0)

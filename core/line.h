@@ -1,0 +1,35 @@
+/*
+ * line.h -- serial lines (project.md section 8, Lines): what a segment is
+ * to a NIC, a line is to a serial port. A relay in the core for each
+ * line, named by the machines that join it: every byte a port sends is
+ * given to every other port, so two ports are a null-modem cable and more
+ * share the line as a bus does. Each line is also a Unix socket,
+ * $XDG_RUNTIME_DIR/hull/lines/NAME.sock, where anything else -- `hull
+ * line NAME`, a terminal program by socat, a host's own serial port by
+ * socat -- connects as one more port.
+ */
+
+#ifndef HULL_LINE_H
+#define HULL_LINE_H
+
+#include <stddef.h>
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+/* A port on the line `name`, the line made where it is not yet: the
+ * machine's end of a stream socket, which carries the line's bytes as
+ * they are, unframed, and which the machine closes when it is done. The
+ * fd, or -1 with the reason in `why`. */
+int hull_line_port(const char *name, char *why, size_t cap);
+
+/* The path of the line's socket, for `name`, into `out`: 0, or -1 where
+ * the name is not a line's or XDG_RUNTIME_DIR is unset. */
+int hull_line_path(const char *name, char *out, size_t cap);
+
+#ifdef __cplusplus
+}
+#endif
+
+#endif

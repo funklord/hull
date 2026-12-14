@@ -811,6 +811,13 @@ static const schema fault_link = TABLE(fault_link_keys);
  * each in the subnet, the IPv6 one, or both, and each other's names. */
 static hull_spec_status segment_across(walk *w, const hull_sexpr_form *record,
                                        const hull_sexpr_form *found, uint64_t present);
+/* A serial line's port on the machine (project.md section 8, Lines):
+ * the first is COM1 or ttyS0; without one, the next its engine has free. */
+static const key line_keys[] = {
+	{ .name = "port", .type = COUNT },
+};
+static const schema line_record = TABLE(line_keys);
+
 static const key segment_keys[] = {
 	{ .name = "subnet", .type = STRING, .value = subnet },
 	{ .name = "subnet6", .type = STRING, .value = subnet6 },
@@ -974,8 +981,12 @@ static const key machine_keys[] = {
 	{ .name = "ends_run",      .type = BOOLEAN },
 	{ .name = "arguments",     .type = STRINGS, .nonempty = 1 },
 	/* What powers it on once its guest has powered off (section 4.11).
-	 * Last: machine_across() finds keys by their place (MACHINE_*). */
+	 * machine_across() finds keys by their place (MACHINE_*): a key is
+	 * added after the last, never between. */
 	{ .name = "wake",          .type = SYMBOLS, .nonempty = 1, .value = wake_word },
+	/* Serial lines (section 8, Lines), after wake so no key before
+	 * moves. */
+	{ .name = "lines",         .type = NAMES, .record = &line_record, .names = label },
 };
 static hull_spec_status machine_across(walk *w, const hull_sexpr_form *record,
                                        const hull_sexpr_form *found, uint64_t present);

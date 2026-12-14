@@ -120,6 +120,7 @@
 #define NETWORK_FD   3       /* passt's socket, in qemu */
 #define SEGMENT_FD   4       /* the first segment's port, in qemu */
 #define MAX_SEGMENTS 8u
+#define MAX_LINES    4u      /* serial lines, an ISA port each */
 /* section 5.2. With its PIC left on, a microvm on hull's kernel dies before
  * the console and qemu exits 0, 40 boots of 40, measured. No serial port of
  * its own: the console is hvc0. */
@@ -261,6 +262,10 @@ struct hull_machine {
 	char            *segment[MAX_SEGMENTS];     /* Appendix D's, by name */
 	int              segment_fd[MAX_SEGMENTS];  /* their ports, until qemu has them */
 	unsigned         segment_count;
+	char            *line[MAX_LINES];           /* serial lines (section 8, Lines), by name */
+	unsigned         line_index[MAX_LINES];     /* the ISA port each is, ttyS0 being 0 */
+	int              line_fd[MAX_LINES];        /* their ports, until qemu has them */
+	unsigned         line_count;
 	pid_t            passt;        /* passt's daemon, by the socket it holds, or 0 */
 	pid_t            redir[HULL_MAX_DEVICES]; /* a remote USB device's ssh, or 0 */
 	pid_t            vhost[HULL_MAX_DEVICES]; /* a GPIO or I2C device's vhost-device daemon, or 0 */
@@ -978,6 +983,9 @@ static int guest_needs_avx(const hull_machine *m)
 }
 
 /* J.1's `memory`, "2G" or "512M" or bytes, in MiB; 0 if it is not one. */
+static const char *read_lines(hull_machine *m, const hull_sexpr_doc *doc,
+                              const hull_sexpr_form *machine);
+
 static const char *read_plan(hull_machine *m, const hull_sexpr_doc *doc)
 {
 	hull_sexpr_form top;
@@ -1506,6 +1514,12 @@ static const char *read_plan(hull_machine *m, const hull_sexpr_doc *doc)
 	free(text);
 	if (m->segment_count != 0u && m->address_text[0] == '\0')
 		return "the plan gives its segments no address to draw a MAC from";
+	{
+		const char *why = read_lines(m, doc, &machine);
+
+		if (why != NULL)
+			return why;
+	}
 	/* Its tap is named for its 127.107.x.y, which the core keeps unique,
 	 * and on hull0 its address is drawn from it as chroot's is. */
 	if (m->bridge) {
@@ -2595,6 +2609,90 @@ static const char *start_network(hull_machine *m)
 	return NULL;
 }
 
+/* (lines NAME (NAME (port N)) ...): a 16550 each, ttyS0 to ttyS3, its
+ * port given or the lowest the machine's host serial ports and the
+ * other lines leave. The guest's console is hvc0, so ttyS0 is free. */
+static const char *read_lines(hull_machine *m, const hull_sexpr_doc *doc,
+                              const hull_sexpr_form *machine)
+{
+	hull_sexpr_form entry, item;
+	unsigned        taken = 0u;   /* ISA ports in use, a bit each */
+	unsigned        asked[MAX_LINES];
+	int             more;
+
+	if (!hull_access_find(doc, machine, "lines", &entry))
+		return NULL;
+	if (m->arm64 || m->riscv64 || m->s390x || m->arm || m->ppc64le)
+		return "serial lines are an x86 machine's ISA ports, which this arch has not";
+	if (m->transport == 3)
+		return "the agent's UART takes the first ISA port: a machine with serial lines takes the "
+		       "agent by vsock or virtio-serial";
+	/* Host serial ports are ttyS0 on, in their order. */
+	for (unsigned i = 0u; i < m->device_count; i++)
+		if (m->device[i].kind == HULL_DEVICE_SERIAL)
+			taken = (taken << 1) | 1u;
+	hull_sexpr_child(doc, &entry, &item);
+	for (more = hull_sexpr_next(doc, &item, &item); more; more = hull_sexpr_next(doc, &item, &item)) {
+		hull_sexpr_form port;
+		char           *text;
+
+		if (m->line_count == MAX_LINES)
+			return "a vm has four serial ports: (lines ...) names more";
+		if ((m->line[m->line_count] = hull_access_segment_name(doc, &item)) == NULL)
+			return "a line's name is not text";
+		asked[m->line_count] = 0u;
+		if (item.kind == HULL_SEXPR_LIST && hull_access_find(doc, &item, "port", &port) &&
+		    (text = hull_access_value(doc, &item, "port")) != NULL) {
+			asked[m->line_count] = (unsigned)strtoul(text, NULL, 10);
+			free(text);
+			if (asked[m->line_count] < 1u || asked[m->line_count] > 4u)
+				return "a line's port is 1 to 4, COM1 to COM4, ttyS0 to ttyS3";
+			if (taken & (1u << (asked[m->line_count] - 1u)))
+				return "two serial ports of the machine are given one port";
+			taken |= 1u << (asked[m->line_count] - 1u);
+		}
+		m->line_count++;
+	}
+	for (unsigned i = 0u; i < m->line_count; i++) {
+		unsigned at = 0u;
+
+		if (asked[i] != 0u) {
+			m->line_index[i] = asked[i] - 1u;
+			continue;
+		}
+		while (at < 4u && (taken & (1u << at)))
+			at++;
+		if (at == 4u)
+			return "a vm has four serial ports, and its lines and host serial ports want more";
+		taken |= 1u << at;
+		m->line_index[i] = at;
+	}
+	return NULL;
+}
+
+/* A port on each of the machine's lines, from the core's relay, for one
+ * qemu, as its segments' ports are had. A reason, or NULL. */
+static const char *open_lines(hull_machine *m)
+{
+	for (unsigned i = 0u; i < m->line_count; i++) {
+		if (host->struct_size < offsetof(hull_host_ops, line) + sizeof host->line || host->line == NULL)
+			return "the core has no serial lines";
+		m->line_fd[i] = host->line(m->core, m->line[i], m->detail, sizeof m->detail);
+		if (m->line_fd[i] < 0)
+			return m->detail;
+	}
+	return NULL;
+}
+
+static void close_lines(hull_machine *m)
+{
+	for (unsigned i = 0u; i < MAX_LINES; i++) {
+		if (m->line_fd[i] >= 0)
+			close(m->line_fd[i]);
+		m->line_fd[i] = -1;
+	}
+}
+
 /* A port on each of the machine's segments, from the core's switch, for
  * one qemu: each attempt's qemu has its own, and the port goes with the
  * qemu that held it. A reason, or NULL. */
@@ -3030,6 +3128,8 @@ static pid_t spawn(hull_machine *m, const char *kernel, const char *modules_dir,
 	char        vsock[64];
 	char        agent_chardev[4500];
 	char        monitor_chardev[64];
+	char        line_chardev[MAX_LINES][64];
+	char        line_device[MAX_LINES][64];
 	char        display_chardev[4300];
 	char        audiodev[48];
 	char        swap[9000];
@@ -3052,7 +3152,7 @@ static pid_t spawn(hull_machine *m, const char *kernel, const char *modules_dir,
 	char        shared_memory[96];
 	char        mmio[MICROVM_TRANSPORTS][128];
 	unsigned    mmio_count = 0u;
-	const char *argv[100 + 4u * MAX_VOLUMES + 4u * MAX_SEGMENTS + 4u * HULL_MAX_DEVICES + 2u];
+	const char *argv[100 + 4u * MAX_VOLUMES + 4u * MAX_SEGMENTS + 4u * HULL_MAX_DEVICES + 4u * MAX_LINES + 2u];
 	unsigned    serial = 0u;
 	unsigned    parallel = 0u;
 	int         usb = 0;
@@ -3294,6 +3394,18 @@ static pid_t spawn(hull_machine *m, const char *kernel, const char *modules_dir,
 		argv[n++] = monitor_chardev;
 		argv[n++] = "-mon";
 		argv[n++] = "chardev=monitor,mode=control";
+	}
+	/* Its serial lines, a 16550 each on the core's relay, at the
+	 * descriptors after the monitor's. */
+	for (unsigned i = 0u; i < m->line_count; i++) {
+		snprintf(line_chardev[i], sizeof line_chardev[i], "socket,id=line%u,fd=%u", i,
+		         SEGMENT_FD + m->segment_count + (cid == 0u ? 1u : 0u) + (m->monitor_peer >= 0 ? 1u : 0u) + i);
+		snprintf(line_device[i], sizeof line_device[i], "isa-serial,chardev=line%u,index=%u", i,
+		         m->line_index[i]);
+		argv[n++] = "-chardev";
+		argv[n++] = line_chardev[i];
+		argv[n++] = "-device";
+		argv[n++] = line_device[i];
 	}
 	/* Its devices (section 4.13). A USB device on an xHCI controller of
 	 * the guest's, by the host's bus and port, so it is followed when it
@@ -3667,6 +3779,7 @@ static pid_t spawn(hull_machine *m, const char *kernel, const char *modules_dir,
 			int      moved[MAX_SEGMENTS];
 			int      moved_agent = -1;
 			int      moved_monitor = -1;
+			int      moved_line[MAX_LINES];
 			unsigned after = SEGMENT_FD + m->segment_count;
 
 			if (m->network >= 0 && (moved_network = fcntl(m->network, F_DUPFD, 64)) < 0)
@@ -3679,6 +3792,9 @@ static pid_t spawn(hull_machine *m, const char *kernel, const char *modules_dir,
 			if (m->monitor_peer >= 0 &&
 			    (moved_monitor = fcntl(m->monitor_peer, F_DUPFD, 64)) < 0)
 				_exit(126);
+			for (unsigned i = 0u; i < m->line_count; i++)
+				if ((moved_line[i] = fcntl(m->line_fd[i], F_DUPFD, 64)) < 0)
+					_exit(126);
 			if (moved_network >= 0 ? dup2(moved_network, NETWORK_FD) < 0 :
 			                         close(NETWORK_FD) != 0 && errno != EBADF)
 				_exit(126);  /* (network none): no passt */
@@ -3691,6 +3807,10 @@ static pid_t spawn(hull_machine *m, const char *kernel, const char *modules_dir,
 			/* And the monitor's after it, as spawn's argv names it. */
 			if (moved_monitor >= 0 && dup2(moved_monitor, (int)after++) < 0)
 				_exit(126);
+			/* Each serial line's port after it, as spawn's argv names them. */
+			for (unsigned i = 0u; i < m->line_count; i++)
+				if (dup2(moved_line[i], (int)after++) < 0)
+					_exit(126);
 			syscall(SYS_close_range, after, ~0u, 0u);
 		}
 		if ((m->host_overlay || m->staged) &&
@@ -3873,7 +3993,7 @@ static int micro_fits(const hull_machine *m, char *kernel, size_t cap)
 
 	if (m->profile_full || m->sleep || m->iommu || m->arm64 || m->riscv64 || m->s390x || m->arm ||
 	    m->emu || m->screen || m->flash_count != 0u || m->emmc_path != NULL ||
-	    m->device_count != 0u ||
+	    m->device_count != 0u || m->line_count != 0u ||
 	    m->transport == 3 ||
 	    transports > MICROVM_TRANSPORTS || !qemu_has_microvm())
 		return 0;
@@ -4893,6 +5013,8 @@ static hull_status qemu_create(hull_core *core, hull_buf plan, hull_machine **ou
 		m->listeners[i] = -1;
 	for (unsigned i = 0u; i < MAX_SEGMENTS; i++)
 		m->segment_fd[i] = -1;
+	for (unsigned i = 0u; i < MAX_LINES; i++)
+		m->line_fd[i] = -1;
 	pthread_mutex_init(&m->lock, NULL);
 	pthread_mutex_init(&m->send_lock, NULL);
 	pthread_cond_init(&m->done_cond, NULL);
@@ -5558,9 +5680,11 @@ static int launch(hull_machine *m, const char *kernel, const char *mbuf, int sha
 			snprintf(m->detail, sizeof m->detail, "%s", reason);
 		return -2;
 	}
-	if ((reason = open_segments(m)) != NULL) {
+	if ((reason = open_segments(m)) != NULL || (reason = open_lines(m)) != NULL) {
 		close(m->network);
 		m->network = -1;
+		close_segments(m);
+		close_lines(m);
 		return -2;
 	}
 	if (cid == 0u && (m->agent_listen = agent_socket(m)) < 0) {
@@ -5568,6 +5692,7 @@ static int launch(hull_machine *m, const char *kernel, const char *mbuf, int sha
 		close(m->network);
 		m->network = -1;
 		close_segments(m);
+		close_lines(m);
 		return -2;
 	}
 	/* A sleeping or waking machine's monitor, for its wake
@@ -5603,6 +5728,7 @@ static int launch(hull_machine *m, const char *kernel, const char *mbuf, int sha
 	close(m->network);
 	m->network = -1;
 	close_segments(m);
+	close_lines(m);
 	if (m->qemu < 0)
 		return -2;
 	return dial(m, cid);
@@ -7280,6 +7406,10 @@ static const hull_cap_entry entries[] = {
 	{ "init",               HULL_SUP_NATIVE,
 	  "the image's init is PID 1, the agent a child of it, and its poweroff ends the machine",
 	  NULL },
+	{ "lines",              HULL_SUP_NATIVE,
+	  "a 16550 for each, ttyS0 to ttyS3 in the guest, its port given or the lowest free, on "
+	  "the core's relay: two machines on a line are a null-modem cable, and anything else "
+	  "joins by the line's socket (hull line NAME); an x86 machine's, not under microvm", NULL },
 	{ "segments",           HULL_SUP_NATIVE,
 	  "a NIC each after passt's, eth1 on, on the core's switch, with no address given", NULL },
 	{ "impair",             HULL_SUP_NATIVE,

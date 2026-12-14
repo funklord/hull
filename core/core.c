@@ -63,6 +63,7 @@
 #include "registry.h"
 #include "rootmode.h"
 #include "segment.h"
+#include "line.h"
 #include "groups.h"
 #include "wire.h"
 
@@ -521,6 +522,13 @@ static int on_segment(hull_core *core, const char *key, char *why, size_t cap)
 	return fd;
 }
 
+/* A port on a serial line, the line made in the core where it is not yet. */
+static int on_line(hull_core *core, const char *name, char *why, size_t cap)
+{
+	(void)core;
+	return hull_line_port(name, why, cap);
+}
+
 static const hull_host_ops host_ops = {
 	.struct_size = sizeof (hull_host_ops),
 	.on_data     = on_data,
@@ -529,6 +537,7 @@ static const hull_host_ops host_ops = {
 	.on_state    = on_state,
 	.log         = on_log,
 	.segment     = on_segment,
+	.line        = on_line,
 };
 
 /* --- answering ----------------------------------------------------------- */

@@ -162,6 +162,10 @@ struct hull_machine {
 	unsigned        port_count;
 	char           *segment[PC_MAX_SEGMENTS];  /* Appendix D's wires, by name */
 	int             segment_fd[PC_MAX_SEGMENTS];
+	char           *line[3];        /* serial lines (section 8, Lines), COM2 to COM4 */
+	unsigned        line_index[3];  /* the ISA port each is, COM1 being 0 */
+	int             line_fd[3];     /* their ports, until qemu has them */
+	unsigned        line_count;
 	char           *lora;           /* (tuning (pc (lora NAME))): the air its radio is on */
 	char           *smc;            /* (tuning (pc (smc PATH))): the file holding Apple's SMC key */
 	char            osk[65];        /* and the key, read from it as the machine starts */
@@ -394,6 +398,11 @@ static void release(hull_machine *m)
 		free(m->segment[i]);
 		if (m->segment_fd[i] >= 0)
 			close(m->segment_fd[i]);
+	}
+	for (unsigned i = 0u; i < m->line_count; i++) {
+		free(m->line[i]);
+		if (m->line_fd[i] >= 0)
+			close(m->line_fd[i]);
 	}
 	free(m->ssh_dir);
 	free(m->memory);
@@ -1481,6 +1490,51 @@ static const char *read_network(hull_machine *m, const hull_sexpr_doc *doc,
 		if (m->address[0] == '\0')
 			return "the plan gives its segments no address to draw a MAC from";
 	}
+	/* Serial lines: a 16550 each, COM2 to COM4, COM1 being the PC's
+	 * console; its port given or the lowest free. An x86 PC's on qemu. */
+	if (hull_access_find(doc, machine, "lines", &entry)) {
+		unsigned taken = 1u;   /* COM1 */
+		unsigned asked[3];
+
+		if (m->box || m->arm64 || is_mac(m->machine_type) || board_named(m->machine_type) != NULL)
+			return "serial lines are an x86 PC's ISA ports, on qemu's engine";
+		hull_sexpr_child(doc, &entry, &item);
+		while (hull_sexpr_next(doc, &item, &item)) {
+			char *text;
+
+			if (m->line_count == 3u)
+				return "a PC's COM2 to COM4 are three: (lines ...) names more";
+			m->line_fd[m->line_count] = -1;
+			if ((m->line[m->line_count] = hull_access_segment_name(doc, &item)) == NULL)
+				return "a line's name is not text";
+			asked[m->line_count] = 0u;
+			if (item.kind == HULL_SEXPR_LIST && (text = hull_access_value(doc, &item, "port")) != NULL) {
+				asked[m->line_count] = (unsigned)strtoul(text, NULL, 10);
+				free(text);
+				if (asked[m->line_count] == 1u)
+					return "COM1 is a PC's console, the run's output and `hull exec ID -- console`: "
+					       "a line is COM2 to COM4";
+				if (asked[m->line_count] < 2u || asked[m->line_count] > 4u)
+					return "a line's port is 1 to 4, COM1 to COM4";
+				if (taken & (1u << (asked[m->line_count] - 1u)))
+					return "two serial ports of the machine are given one port";
+				taken |= 1u << (asked[m->line_count] - 1u);
+			}
+			m->line_count++;
+		}
+		for (unsigned i = 0u; i < m->line_count; i++) {
+			unsigned at = 0u;
+
+			if (asked[i] != 0u) {
+				m->line_index[i] = asked[i] - 1u;
+				continue;
+			}
+			while (at < 4u && (taken & (1u << at)))
+				at++;
+			taken |= 1u << at;
+			m->line_index[i] = at;
+		}
+	}
 	if (!hull_access_find(doc, machine, "ports", &entry))
 		return NULL;
 	if (!m->network)
@@ -2360,6 +2414,21 @@ static void exec_pc(const hull_machine *m)
 	argv[n++] = monitor;
 	argv[n++] = "-mon";
 	argv[n++] = "chardev=monitor,mode=control";
+	/* Its serial lines, a 16550 each on the core's relay, COM2 on. */
+	for (unsigned i = 0u; i < m->line_count; i++) {
+		char *chardev = malloc(64u);
+		char *device = malloc(64u);
+		int   fd = fcntl(m->line_fd[i], F_DUPFD, 3);
+
+		if (chardev == NULL || device == NULL || fd < 0)
+			return;
+		snprintf(chardev, 64u, "socket,id=line%u,fd=%d", i, fd);
+		snprintf(device, 64u, "isa-serial,chardev=line%u,index=%u", i, m->line_index[i]);
+		argv[n++] = "-chardev";
+		argv[n++] = chardev;
+		argv[n++] = "-device";
+		argv[n++] = device;
+	}
 	/* (cpu ...): a model a system needs, Windows 11's SSE4.2 and POPCNT
 	 * that qemu's own qemu64 lacks, or an old one an old system expects;
 	 * none, qemu's default, as a system was installed under before the
@@ -3223,6 +3292,10 @@ static int launch(hull_machine *m)
 		close(m->segment_fd[i]);
 		m->segment_fd[i] = -1;
 	}
+	for (unsigned i = 0u; i < m->line_count; i++) {
+		close(m->line_fd[i]);
+		m->line_fd[i] = -1;
+	}
 	if (m->lora_fd >= 0) {
 		close(m->lora_fd);
 		m->lora_fd = -1;
@@ -3473,6 +3546,15 @@ static hull_status pc_start(hull_core *core, hull_machine *m, hull_error *error)
 	/* The radio's air: a segment of the core's switch of its own, lora-NAME,
 	 * which no Ethernet segment's name can be, carrying its packets as
 	 * frames of type 0x88b5 to every other radio on it. */
+	/* A port on each serial line, from the core's relay. */
+	for (unsigned i = 0u; i < m->line_count; i++) {
+		static char detail[256];
+
+		if (host->struct_size < offsetof(hull_host_ops, line) + sizeof host->line || host->line == NULL)
+			return fail(error, HULL_ERR_RUNTIME, "the core has no serial lines");
+		if ((m->line_fd[i] = host->line(m->core, m->line[i], detail, sizeof detail)) < 0)
+			return fail(error, HULL_ERR_RUNTIME, detail);
+	}
 	if (m->lora != NULL) {
 		static char detail[256];
 		char        key[80];
@@ -4928,6 +5010,10 @@ static const hull_cap_entry entries[] = {
 	  "forwarding, no exit status of what is typed, one at a time, and the user logs in as "
 	  "the host's user. A port forwarded to the guest's own sshd goes first, whole. Refused "
 	  "where the host has no sshd", NULL },
+	{ "lines",              HULL_SUP_NATIVE,
+	  "a 16550 for each, COM2 to COM4, COM1 being the console, its port given or the lowest "
+	  "free, on the core's relay: two machines on a line are a null-modem cable, and anything "
+	  "else joins by the line's socket (hull line NAME); an x86 PC's", NULL },
 	{ "segments",           HULL_SUP_NATIVE,
 	  "a card on each, of (tuning (pc (nic ...))), beside any (network nat), its address the "
 	  "guest's own to set, nothing of hull's running there to give it one", NULL },

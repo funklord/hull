@@ -52,6 +52,13 @@
  *   dns N       N's A record from resolv.conf's first nameserver, asked
  *               as a stub resolver asks; or the rcode
  *   ptr A       the name a PTR lookup of address A gives there
+ *   sendline PATH T  T and a newline written to the serial port PATH, raw:
+ *               sendline=sent
+ *   getline PATH the first line opening with # that the serial port PATH
+ *               is given in 20 s, without the #: getline=TEXT, or
+ *               getline=timeout. A line's start sent before the port was
+ *               opened is lost when its UART is reset, as a real one's
+ *               is, so a fragment is passed over by its want of a #
  *   stdin       the first line of its stdin
  *   count       all of its stdin: how many bytes, and their FNV-1a hash
  *   spew N      N bytes on stdout, from a xorshift that does not repeat
@@ -1393,6 +1400,54 @@ int main(int argc, char **argv)
 #else
 			printf("cpu=not x86_64\n");
 #endif
+		} else if (strcmp(step, "sendline") == 0 || strcmp(step, "getline") == 0) {
+			/* A serial port, raw: no echo, no line discipline, the
+			 * bytes as they come (section 8, Lines). */
+			int            fd = open(arg, O_RDWR | O_NOCTTY | O_CLOEXEC);
+			struct termios tio;
+
+			if (fd >= 0 && tcgetattr(fd, &tio) == 0) {
+				cfmakeraw(&tio);
+				tcsetattr(fd, TCSANOW, &tio);
+			}
+			if (fd < 0) {
+				printf("%s=%s\n", step, strerror(errno));
+			} else if (step[0] == 's') {
+				char   line[512];
+				size_t n = (size_t)snprintf(line, sizeof line, "%s\n", i + 2 < argc ? argv[i + 2] : "");
+
+				printf("sendline=%s\n", write(fd, line, n) == (ssize_t)n ? "sent" : strerror(errno));
+				tcdrain(fd);
+				i++;
+			} else {
+				char   line[512];
+				size_t got = 0u;
+				time_t end = time(NULL) + 20;
+
+				int    whole = 0;
+
+				while (!whole && time(NULL) < end) {
+					struct pollfd p = { fd, POLLIN, 0 };
+
+					if (poll(&p, 1, 200) <= 0)
+						continue;
+					if (read(fd, line + got, 1) != 1)
+						break;
+					if (line[got] == '\n') {
+						whole = got > 0u && line[0] == '#';
+						if (!whole)
+							got = 0u;    /* a fragment, or a line not ours */
+						continue;
+					}
+					if (line[got] != '\r' && got < sizeof line - 2u)
+						got++;
+				}
+				line[whole ? got : 0u] = '\0';
+				printf("getline=%s\n", whole ? line + 1 : "timeout");
+			}
+			if (fd >= 0)
+				close(fd);
+			i++;
 		} else if (strcmp(step, "read") == 0) {
 			FILE *file = fopen(arg, "r");
 

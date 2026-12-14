@@ -157,6 +157,13 @@ typedef struct hull_host_ops {
 	 * the core's switch drops the port then. The fd, or -1 with the
 	 * reason in `why`. */
 	int  (*segment)  (hull_core*, const char *key, char *why, size_t cap);
+
+	/* Appended (rule 4): read it only where struct_size reaches it.
+	 * A port on the serial line `name` (project.md section 8, Lines), for
+	 * one serial port: the machine's end of a stream socket carrying the
+	 * line's bytes unframed, which the engine closes when the machine is
+	 * done. The fd, or -1 with the reason in `why`. */
+	int  (*line)     (hull_core*, const char *name, char *why, size_t cap);
 } hull_host_ops;
 
 /* ---- Engine operations ---------------------------------------------------

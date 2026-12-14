@@ -1,0 +1,311 @@
+/*
+ * line.c -- the core's serial lines (line.h): one thread relays every
+ * line's bytes, each port's to every other port, a port's own buffer
+ * bounding what waits for it. A port too slow to take what waits loses
+ * what comes after, counted, as a UART overruns; the others go on.
+ */
+
+#define _GNU_SOURCE
+
+#include <errno.h>
+#include <fcntl.h>
+#include <poll.h>
+#include <pthread.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/socket.h>
+#include <sys/stat.h>
+#include <sys/un.h>
+#include <unistd.h>
+
+#include "line.h"
+
+#define MAX_LINES      64
+#define MAX_LINE_PORTS 16
+#define PORT_BUFFER    16384
+
+typedef struct port {
+	int           fd;              /* -1: a free slot */
+	unsigned char out[PORT_BUFFER];
+	size_t        waiting;
+	unsigned long dropped;
+} port;
+
+typedef struct line {
+	char name[64];
+	char path[108];
+	int  listener;
+	port ports[MAX_LINE_PORTS];
+} line;
+
+static pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
+static line           *lines[MAX_LINES];
+static int             running;
+static int             wake[2] = { -1, -1 };
+
+static void say(char *why, size_t cap, const char *text)
+{
+	if (why != NULL && cap > 0u)
+		snprintf(why, cap, "%s", text);
+}
+
+/* A line's name: what a segment's may be, a label's letters. */
+static int valid(const char *name)
+{
+	size_t n = strlen(name);
+
+	if (n == 0u || n > 40u)
+		return 0;
+	for (const char *c = name; *c != '\0'; c++)
+		if (!((*c >= 'a' && *c <= 'z') || (*c >= '0' && *c <= '9') || *c == '-' || *c == '_'))
+			return 0;
+	return 1;
+}
+
+int hull_line_path(const char *name, char *out, size_t cap)
+{
+	const char *runtime = getenv("XDG_RUNTIME_DIR");
+
+	if (!valid(name) || runtime == NULL || runtime[0] != '/')
+		return -1;
+	return (size_t)snprintf(out, cap, "%s/hull/lines/%s.sock", runtime, name) < cap ? 0 : -1;
+}
+
+static void close_port(port *p)
+{
+	close(p->fd);
+	p->fd = -1;
+	p->waiting = 0u;
+	p->dropped = 0u;
+}
+
+static int add_port(line *l, int fd)
+{
+	for (unsigned i = 0u; i < MAX_LINE_PORTS; i++) {
+		if (l->ports[i].fd < 0) {
+			l->ports[i].fd = fd;
+			l->ports[i].waiting = 0u;
+			l->ports[i].dropped = 0u;
+			fcntl(fd, F_SETFL, O_NONBLOCK);
+			return 0;
+		}
+	}
+	return -1;
+}
+
+/* What port `from` sent, given to every other port of its line. */
+static void spread(line *l, unsigned from, const unsigned char *bytes, size_t n)
+{
+	for (unsigned i = 0u; i < MAX_LINE_PORTS; i++) {
+		port  *p = &l->ports[i];
+		size_t room;
+
+		if (i == from || p->fd < 0)
+			continue;
+		room = sizeof p->out - p->waiting;
+		if (room < n)
+			p->dropped += n - room;
+		memcpy(p->out + p->waiting, bytes, n < room ? n : room);
+		p->waiting += n < room ? n : room;
+	}
+}
+
+static void flush(port *p)
+{
+	while (p->waiting > 0u) {
+		ssize_t n = send(p->fd, p->out, p->waiting, MSG_NOSIGNAL | MSG_DONTWAIT);
+
+		if (n <= 0) {
+			if (n < 0 && errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR)
+				close_port(p);
+			return;
+		}
+		memmove(p->out, p->out + n, p->waiting - (size_t)n);
+		p->waiting -= (size_t)n;
+	}
+}
+
+static void *serve(void *arg)
+{
+	struct pollfd fds[1 + MAX_LINES * (1 + MAX_LINE_PORTS)];
+	line         *of[sizeof fds / sizeof fds[0]];
+	int           which[sizeof fds / sizeof fds[0]];   /* -1 the listener, else the port */
+
+	(void)arg;
+	for (;;) {
+		nfds_t count = 1u;
+
+		fds[0].fd = wake[0];
+		fds[0].events = POLLIN;
+		pthread_mutex_lock(&lock);
+		for (unsigned k = 0u; k < MAX_LINES; k++) {
+			line *l = lines[k];
+
+			if (l == NULL)
+				continue;
+			if (l->listener >= 0) {
+				fds[count] = (struct pollfd){ l->listener, POLLIN, 0 };
+				of[count] = l;
+				which[count++] = -1;
+			}
+			for (unsigned i = 0u; i < MAX_LINE_PORTS; i++) {
+				if (l->ports[i].fd < 0)
+					continue;
+				fds[count] = (struct pollfd){ l->ports[i].fd,
+				                              (short)(POLLIN | (l->ports[i].waiting ? POLLOUT : 0)), 0 };
+				of[count] = l;
+				which[count++] = (int)i;
+			}
+		}
+		pthread_mutex_unlock(&lock);
+		if (poll(fds, count, -1) < 0 && errno != EINTR)
+			continue;
+		pthread_mutex_lock(&lock);
+		if (fds[0].revents & POLLIN) {
+			char drain[64];
+
+			while (read(wake[0], drain, sizeof drain) > 0)
+				;
+		}
+		for (nfds_t j = 1u; j < count; j++) {
+			line *l = of[j];
+
+			if (fds[j].revents == 0)
+				continue;
+			if (which[j] < 0) {
+				int fd = accept4(l->listener, NULL, NULL, SOCK_CLOEXEC);
+
+				if (fd >= 0 && add_port(l, fd) != 0)
+					close(fd);   /* the line is full */
+				continue;
+			}
+			port *p = &l->ports[which[j]];
+
+			if (p->fd != fds[j].fd)
+				continue;    /* closed and taken again this round */
+			if (fds[j].revents & POLLOUT)
+				flush(p);
+			if (p->fd >= 0 && (fds[j].revents & (POLLIN | POLLHUP | POLLERR))) {
+				unsigned char buffer[4096];
+				ssize_t       n = recv(p->fd, buffer, sizeof buffer, MSG_DONTWAIT);
+
+				if (n > 0) {
+					spread(l, (unsigned)which[j], buffer, (size_t)n);
+					for (unsigned i = 0u; i < MAX_LINE_PORTS; i++)
+						if (l->ports[i].fd >= 0 && l->ports[i].waiting > 0u)
+							flush(&l->ports[i]);
+				} else if (n == 0 || (errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR)) {
+					close_port(p);
+				}
+			}
+		}
+		pthread_mutex_unlock(&lock);
+	}
+	return NULL;
+}
+
+/* The line `name`, made with its socket where it is not yet. Under the lock. */
+static line *find_or_make(const char *name, char *why, size_t cap)
+{
+	struct sockaddr_un at;
+	line              *l;
+	char               dir[sizeof at.sun_path];
+	char              *slash;
+
+	for (unsigned k = 0u; k < MAX_LINES; k++)
+		if (lines[k] != NULL && strcmp(lines[k]->name, name) == 0)
+			return lines[k];
+	if ((l = calloc(1u, sizeof *l)) == NULL) {
+		say(why, cap, "out of memory");
+		return NULL;
+	}
+	snprintf(l->name, sizeof l->name, "%s", name);
+	for (unsigned i = 0u; i < MAX_LINE_PORTS; i++)
+		l->ports[i].fd = -1;
+	l->listener = -1;
+	if (hull_line_path(name, l->path, sizeof l->path) != 0) {
+		free(l);
+		say(why, cap, "a line's name is letters, digits, - and _, at most 40, and XDG_RUNTIME_DIR "
+		              "must be set");
+		return NULL;
+	}
+	/* Its directory, the runtime's own hull/ under it; a socket a run
+	 * before left there is taken over. */
+	snprintf(dir, sizeof dir, "%s", l->path);
+	if ((slash = strrchr(dir, '/')) != NULL) {
+		*slash = '\0';
+		char *parent = strrchr(dir, '/');
+		if (parent != NULL) {
+			*parent = '\0';
+			mkdir(dir, 0700);
+			*parent = '/';
+		}
+		mkdir(dir, 0700);
+	}
+	unlink(l->path);
+	memset(&at, 0, sizeof at);
+	at.sun_family = AF_UNIX;
+	memcpy(at.sun_path, l->path, strlen(l->path) + 1u);
+	if ((l->listener = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC | SOCK_NONBLOCK, 0)) < 0 ||
+	    bind(l->listener, (struct sockaddr *)&at, sizeof at) != 0 || listen(l->listener, 8) != 0) {
+		say(why, cap, "the line's socket cannot be made");
+		if (l->listener >= 0)
+			close(l->listener);
+		free(l);
+		return NULL;
+	}
+	for (unsigned k = 0u; k < MAX_LINES; k++) {
+		if (lines[k] == NULL) {
+			lines[k] = l;
+			return l;
+		}
+	}
+	close(l->listener);
+	unlink(l->path);
+	free(l);
+	say(why, cap, "too many lines");
+	return NULL;
+}
+
+int hull_line_port(const char *name, char *why, size_t cap)
+{
+	int   pair[2];
+	line *l;
+
+	if (!valid(name)) {
+		say(why, cap, "a line's name is letters, digits, - and _, at most 40");
+		return -1;
+	}
+	if (socketpair(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0, pair) != 0) {
+		say(why, cap, strerror(errno));
+		return -1;
+	}
+	pthread_mutex_lock(&lock);
+	if (!running) {
+		pthread_t thread;
+
+		if (pipe2(wake, O_CLOEXEC | O_NONBLOCK) != 0 || pthread_create(&thread, NULL, serve, NULL) != 0) {
+			pthread_mutex_unlock(&lock);
+			close(pair[0]);
+			close(pair[1]);
+			say(why, cap, "the lines' relay could not be started");
+			return -1;
+		}
+		pthread_detach(thread);
+		running = 1;
+	}
+	if ((l = find_or_make(name, why, cap)) == NULL || add_port(l, pair[0]) != 0) {
+		pthread_mutex_unlock(&lock);
+		if (l != NULL)
+			say(why, cap, "the line has sixteen ports, all taken");
+		close(pair[0]);
+		close(pair[1]);
+		return -1;
+	}
+	pthread_mutex_unlock(&lock);
+	if (write(wake[1], "", 1) < 0 && errno != EAGAIN) {
+		/* the relay sees the port at its next round anyway */
+	}
+	return pair[1];
+}
