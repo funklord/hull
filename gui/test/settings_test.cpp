@@ -11,6 +11,7 @@
 #include <QDir>
 #include <QFile>
 #include <QLabel>
+#include <QListWidget>
 #include <QSet>
 
 #include <cstdio>
@@ -206,6 +207,31 @@ int main(int argc, char **argv)
 		          read(path).contains(QStringLiteral("(ssh true)")),
 		      "a hostname and SSH are written", read(path));
 	}
+	/* A vm's init and environment: a variable the file has shown as
+	 * NAME=value, an init chosen written as the path it is. */
+	{
+		const QString path = write(dir, QStringLiteral("vm3"),
+		                           QStringLiteral("(machine (backend vm) (source \"dir:./rootfs\")\n"
+		                                          "  (env (FOO \"bar baz\")))\n"));
+		settings_dialog dialog(path, false, hull);
+		const QSet<QString> labels = offered(dialog);
+		QComboBox          *init = field(dialog, QStringLiteral("Init"));
+		bool                shown = false;
+
+		check(labels.contains(QStringLiteral("Init")) && labels.contains(QStringLiteral("Environment")),
+		      "a vm has its init and environment", list(labels));
+		for (const QListWidget *l : dialog.findChildren<QListWidget *>())
+			for (int i = 0; i < l->count(); i++)
+				shown |= l->item(i)->text() == QStringLiteral("FOO=bar baz");
+		check(shown, "a variable shown as NAME=value");
+		if (init != nullptr) {
+			init->setCurrentIndex(init->findText(QStringLiteral("/sbin/init")));
+			dialog.accept();
+		}
+		check(read(path).contains(QStringLiteral("(init \"/sbin/init\")")) &&
+		          read(path).contains(QStringLiteral("(env (FOO \"bar baz\"))")),
+		      "an init written, the environment kept as it was", read(path));
+	}
 	{
 		const QString path = write(dir, QStringLiteral("apple2c"),
 		                           QStringLiteral("(machine (backend apple2) (source \"dir:./apple\"))\n"));
@@ -213,7 +239,8 @@ int main(int argc, char **argv)
 		const QSet<QString> labels = offered(dialog);
 
 		check(labels.contains(QStringLiteral("SSH")) && !labels.contains(QStringLiteral("Hostname")) &&
-		          !labels.contains(QStringLiteral("Changes to the source")),
+		          !labels.contains(QStringLiteral("Changes to the source")) &&
+		          !labels.contains(QStringLiteral("Environment")) && !labels.contains(QStringLiteral("Init")),
 		      "an Apple II has its door and no hostname or overlay", list(labels));
 	}
 	{

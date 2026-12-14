@@ -116,6 +116,23 @@ settings_dialog::settings_dialog(const QString &file_path, bool pc, const QStrin
 		    { QStringLiteral("overlay"), QStringLiteral("direct") }, false, false);
 		fields.last().box->setToolTip(QStringLiteral("overlay: the source kept as it is, the machine's "
 		                                             "writes elsewhere; direct: written in place"));
+		/* Its init, the image's own by Default -- a path in it, systemd's
+		 * or another -- and its environment, a variable a line. */
+		add(QStringLiteral("&Init:"), { QStringLiteral("init") },
+		    { QStringLiteral("/sbin/init"), QStringLiteral("/lib/systemd/systemd") }, true, true);
+		auto *add_variable = new QPushButton(QStringLiteral("Add &Variable..."));
+
+		env = record_list(QStringLiteral("Environment:"), QStringLiteral("env"),
+		                  [](const QString &record) {
+			                  static const QRegularExpression variable(
+			                      QStringLiteral("^\\(\\s*([A-Za-z_][A-Za-z0-9_]*)\\s+\"((?:[^\"\\\\]|\\\\.)*)\"\\s*\\)$"));
+			                  const QRegularExpressionMatch m = variable.match(record.trimmed());
+
+			                  return m.hasMatch() ? QStringLiteral("%1=%2").arg(m.captured(1), m.captured(2))
+			                                      : QString();
+		                  },
+		                  { add_variable });
+		connect(add_variable, &QPushButton::clicked, this, &settings_dialog::add_variable);
 	}
 
 	if (!played && !dos) {
@@ -653,6 +670,30 @@ void settings_dialog::add_port()
 
 /* A folder of the host's at a path in the machine, as VirtualBox's Shared
  * Folders: read and write, or read-only. */
+/* An environment variable, NAME=value, as a record of (env ...). */
+void settings_dialog::add_variable()
+{
+	static const QRegularExpression name_value(QStringLiteral("^([A-Za-z_][A-Za-z0-9_]*)=(.*)$"));
+	bool          given = false;
+	const QString line = QInputDialog::getText(this, QStringLiteral("Add Variable"),
+	                                           QStringLiteral("NAME=value:"), QLineEdit::Normal,
+	                                           QString(), &given);
+	const QRegularExpressionMatch m = name_value.match(line);
+
+	if (!given)
+		return;
+	if (!m.hasMatch() || m.captured(2).contains(QRegularExpression(QStringLiteral("[\\x00-\\x1f]")))) {
+		error->setText(QStringLiteral("%1: a variable is NAME=value, its name letters, digits and _, "
+		                              "its value one line").arg(line));
+		return;
+	}
+	QString value = m.captured(2);
+
+	value.replace(QLatin1Char('\\'), QStringLiteral("\\\\")).replace(QLatin1Char('"'), QStringLiteral("\\\""));
+	add_record(env, QStringLiteral("(%1 \"%2\")").arg(m.captured(1), value),
+	           QStringLiteral("%1=%2").arg(m.captured(1), m.captured(2)));
+}
+
 void settings_dialog::add_folder()
 {
 	const QString chosen = QFileDialog::getExistingDirectory(this, QStringLiteral("Add Folder"),

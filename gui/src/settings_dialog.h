@@ -70,6 +70,7 @@ private:
 	void resize_medium();
 	void add_port();
 	void add_folder();
+	void add_variable();
 
 	QString      file;
 	QString      text;
@@ -88,6 +89,7 @@ private:
 	QMap<QString, QString> formats;    /* and its format, as qemu-img named it */
 	QMap<QString, qint64>  creates;    /* a vm's new flash or eMMC image, made this large on OK */
 	QListWidget   *ports = nullptr;    /* its forwarded ports */
+	QListWidget   *env = nullptr;      /* its environment, NAME=value */
 	QListWidget   *folders = nullptr;  /* its shared folders, (volumes ...) */
 	QLabel      *error;
 	bool         ok = false;
