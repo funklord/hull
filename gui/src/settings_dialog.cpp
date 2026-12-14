@@ -98,6 +98,26 @@ settings_dialog::settings_dialog(const QString &file_path, bool pc, const QStrin
 	    !spec_value(text, { QStringLiteral("source") }).startsWith(QStringLiteral("\"phone:")))
 		add(QStringLiteral("&Command:"), { QStringLiteral("command") },
 		    { QStringLiteral("sleep infinity") }, true, false, true);
+	/* What New asks and Settings had no way to change after: a Linux
+	 * machine's hostname, working directory and whether its source is
+	 * kept as it is; and SSH, the agent's for those, the door for a PC,
+	 * a NES and an Apple II. */
+	const bool phone = spec_value(text, { QStringLiteral("backend") }) == QStringLiteral("mobile") ||
+	                   spec_value(text, { QStringLiteral("source") }).startsWith(QStringLiteral("\"android:")) ||
+	                   spec_value(text, { QStringLiteral("source") }).startsWith(QStringLiteral("\"cuttlefish:")) ||
+	                   spec_value(text, { QStringLiteral("source") }).startsWith(QStringLiteral("\"phone:"));
+	const bool linux_machine = !pc && !played && !dos && !phone;
+
+	if (linux_machine) {
+		add(QStringLiteral("Host&name:"), { QStringLiteral("hostname") }, {}, true, true);
+		add(QStringLiteral("&Working directory:"), { QStringLiteral("workdir") }, { QStringLiteral("/") }, true,
+		    true);
+		add(QStringLiteral("Chan&ges to the source:"), { QStringLiteral("mutable") },
+		    { QStringLiteral("overlay"), QStringLiteral("direct") }, false, false);
+		fields.last().box->setToolTip(QStringLiteral("overlay: the source kept as it is, the machine's "
+		                                             "writes elsewhere; direct: written in place"));
+	}
+
 	if (!played && !dos) {
 		page(QStringLiteral("Network"));
 		add(QStringLiteral("&Network:"), { QStringLiteral("network") },
@@ -372,6 +392,15 @@ settings_dialog::settings_dialog(const QString &file_path, bool pc, const QStrin
 		                      },
 		                      { add_folder_button });
 		connect(add_folder_button, &QPushButton::clicked, this, &settings_dialog::add_folder);
+	}
+	/* SSH last on System, after a PC's own fields, whose order is
+	 * VirtualBox's. */
+	if (!dos && !phone) {
+		page(QStringLiteral("System"));
+		add(QStringLiteral("&SSH:"), { QStringLiteral("ssh") },
+		    linux_machine ? QStringList{ QStringLiteral("true"), QStringLiteral("false"), QStringLiteral("dropbear") }
+		                  : QStringList{ QStringLiteral("true"), QStringLiteral("false") },
+		    false, false);
 	}
 	for (int i = pages->count() - 1; i >= 0; i--)
 		if (pages->widget(i)->findChildren<QWidget *>().isEmpty())

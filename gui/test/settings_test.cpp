@@ -184,6 +184,47 @@ int main(int argc, char **argv)
 		check(read(path).contains(QStringLiteral("(tuning (qemu (sound virtio)))")),
 		      "a vm's sound is written as qemu's tuning", read(path));
 	}
+	/* What New asks, changed after: a vm's hostname, working directory,
+	 * overlay and SSH; an Apple II's SSH, its door, and no hostname; a
+	 * DOS PC's neither. */
+	{
+		const QString path = write(dir, QStringLiteral("vm2"),
+		                           QStringLiteral("(machine (backend vm) (source \"dir:./rootfs\"))\n"));
+		settings_dialog dialog(path, false, hull);
+		const QSet<QString> labels = offered(dialog);
+		QComboBox          *name = field(dialog, QStringLiteral("Hostname"));
+		QComboBox          *ssh = field(dialog, QStringLiteral("SSH"));
+
+		for (const char *want : { "Hostname", "Working directory", "Changes to the source", "SSH" })
+			check(labels.contains(QString::fromLatin1(want)), want, list(labels));
+		if (name != nullptr && ssh != nullptr) {
+			name->setEditText(QStringLiteral("box"));
+			ssh->setCurrentIndex(ssh->findText(QStringLiteral("true")));
+			dialog.accept();
+		}
+		check(read(path).contains(QStringLiteral("(hostname \"box\")")) &&
+		          read(path).contains(QStringLiteral("(ssh true)")),
+		      "a hostname and SSH are written", read(path));
+	}
+	{
+		const QString path = write(dir, QStringLiteral("apple2c"),
+		                           QStringLiteral("(machine (backend apple2) (source \"dir:./apple\"))\n"));
+		settings_dialog dialog(path, false, hull);
+		const QSet<QString> labels = offered(dialog);
+
+		check(labels.contains(QStringLiteral("SSH")) && !labels.contains(QStringLiteral("Hostname")) &&
+		          !labels.contains(QStringLiteral("Changes to the source")),
+		      "an Apple II has its door and no hostname or overlay", list(labels));
+	}
+	{
+		const QString path = write(dir, QStringLiteral("dos2"),
+		                           QStringLiteral("(machine (backend dosbox) (source \"dir:./c\"))\n"));
+		settings_dialog dialog(path, false, hull);
+		const QSet<QString> labels = offered(dialog);
+
+		check(!labels.contains(QStringLiteral("SSH")) && !labels.contains(QStringLiteral("Hostname")),
+		      "a DOS PC has no SSH or hostname", list(labels));
+	}
 
 	/* A PC: its 3D beside its card, sound and chipset. */
 	{
