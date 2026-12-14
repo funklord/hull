@@ -83,7 +83,11 @@ out=$(run missing '"absent.nes" "--frames" "10"')
 check "a ROM not there ends the run non-zero" "$out" '^status [1-9]'
 check "and hull-nes says why" "$out" 'cannot read'
 
-out=$(run nopath '"prog.nes" "--frames" "10"' /usr/bin:/bin "$dir/run-nopath")
+# A PATH of the test's own holding only `timeout`, which runs hull: the
+# hull-nes package puts hull-nes in /usr/bin.
+mkdir -p "$dir/no-nes"
+ln -sf "$(command -v timeout)" "$dir/no-nes/timeout"
+out=$(run nopath '"prog.nes" "--frames" "10"' "$dir/no-nes" "$dir/run-nopath")
 check "without hull-nes on PATH the run says how to get it" "$out" 'make hull-nes'
 check "and ends 127" "$out" '^status 127$'
 
