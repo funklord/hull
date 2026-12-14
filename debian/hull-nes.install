@@ -1,0 +1,4 @@
+usr/bin/hull-nes
+usr/libexec/hull/hull-nes
+usr/libexec/hull/MesenCore.so
+usr/share/man/man1/hull-nes.1

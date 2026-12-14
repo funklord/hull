@@ -860,8 +860,14 @@ MESEN_PATCHES   = $(sort $(wildcard nes/mesen2/*.patch))
 # path with a slash in it is looked for against the working directory and
 # the RUNPATH is never read (respec found hull-nes starting only from
 # hull's root).
-MESEN_LINK      = -L'$(abspath $(dir $(MESEN_CORE)))' -l:MesenCore.so \
-                  -Wl,-rpath,'$(abspath $(dir $(MESEN_CORE)))'
+MESEN_LIBDIR    = $(abspath $(dir $(MESEN_CORE)))
+MESEN_LINK      = -L'$(MESEN_LIBDIR)' -l:MesenCore.so -Wl,-rpath,'$(MESEN_LIBDIR)'
+# hull-nes finds the core beside it ($ORIGIN) and, run from the build,
+# in mesen2's tree; the package empties this, so no checkout's path is
+# compiled into what it ships.
+comma := ,
+HULL_NES_BUILD_RPATH ?= $(MESEN_LIBDIR)
+HULL_NES_RPATH_FLAG   = $(if $(HULL_NES_BUILD_RPATH),-Wl$(comma)-rpath$(comma)'$(HULL_NES_BUILD_RPATH)')
 mesen-core:
 	@test -f mesen2/makefile || { echo 'mesen2 is not checked out: git submodule update --init mesen2' >&2; exit 1; }
 	@for p in $(MESEN_PATCHES); do \
@@ -1060,7 +1066,7 @@ uninstall:
 	rm -f '$(DESTDIR)$(PREFIX)/bin/hull' '$(DESTDIR)$(PREFIX)/bin/hull-gui' \
 	    '$(DESTDIR)$(PREFIX)/bin/hull-tui' '$(DESTDIR)$(PREFIX)/bin/hull-nes' \
 	    '$(DESTDIR)$(PREFIX)/share/man/man1/hull.1' '$(DESTDIR)$(PREFIX)/share/man/man1/hull-gui.1' \
-	    '$(DESTDIR)$(PREFIX)/share/man/man1/hull-tui.1' \
+	    '$(DESTDIR)$(PREFIX)/share/man/man1/hull-tui.1' '$(DESTDIR)$(PREFIX)/share/man/man1/hull-nes.1' \
 	    '$(DESTDIR)$(PREFIX)/share/applications/$(GUI_ID).desktop' \
 	    '$(DESTDIR)$(PREFIX)/share/icons/hicolor/scalable/apps/$(GUI_ID).svg'
 	@for n in $(ICON_SIZES); do \
@@ -1084,7 +1090,7 @@ uninstall:
 # A from-clean package is `make clean deb`.
 DEB_DIR       ?= $(BUILD_DIR)/deb
 DEB_BUILD_DIR ?= build-deb
-DEB_PACKAGES   = hull hull-dbgsym hull-gui hull-gui-dbgsym
+DEB_PACKAGES   = hull hull-dbgsym hull-gui hull-gui-dbgsym hull-nes hull-nes-dbgsym
 
 # debian/files, which dpkg-buildpackage appends to, would list every earlier
 # build's packages; DEB_DIR keeps this version's alone, an earlier one's
@@ -1106,9 +1112,10 @@ deb:
 	@check='$(DEB_BUILD_DIR)/version-check'; rm -rf "$$check"; mkdir -p "$$check" && \
 	dpkg-deb -x '$(DEB_DIR)'/hull_$(VERSION)_*.deb "$$check" && \
 	dpkg-deb -x '$(DEB_DIR)'/hull-gui_$(VERSION)_*.deb "$$check" && \
-	for p in hull hull-gui; do \
+	dpkg-deb -x '$(DEB_DIR)'/hull-nes_$(VERSION)_*.deb "$$check" && \
+	for p in hull hull-gui hull-nes; do \
 		said=$$(QT_QPA_PLATFORM=offscreen timeout 20 "$$check/usr/libexec/hull/$$p" --version | head -n 1); \
-		[ "$$said" = "$$p $(VERSION)" ] || \
+		case $$said in "$$p $(VERSION)"|"$$p $(VERSION) ("*) ;; *) false ;; esac || \
 			{ echo "deb: the packaged $$p says '$$said', VERSION $(VERSION)" >&2; exit 1; }; \
 		echo "deb: $$said"; \
 	done; rm -rf "$$check"
@@ -1243,7 +1250,8 @@ $(BUILD_DIR)/nes/main.o: nes/main.c
 # $ORIGIN first, so the copy install-nes puts beside its MesenCore.so
 # loads that one and never the build tree's.
 $(HULL_NES): $(BUILD_DIR)/nes/main.o $(BUILD_DIR)/nes/nes.o $(BUILD_DIR)/nes/ines.o | mesen-core
-	$(MESEN_CXX) $(HOST_CFLAGS) -o $@ $^ -Wl,-rpath,'$$ORIGIN' $(MESEN_LINK) $(shell sdl2-config --libs) -pthread
+	$(MESEN_CXX) $(HOST_CFLAGS) $(LDFLAGS) -o $@ $^ -Wl,-rpath,'$$ORIGIN' -L'$(MESEN_LIBDIR)' -l:MesenCore.so \
+		$(HULL_NES_RPATH_FLAG) $(shell sdl2-config --libs) -pthread
 
 # install-nes: hull-nes and the core it links, MesenCore.so, beside hull
 # in HULL_LIBEXEC, with bin/hull-nes a link to it -- on PATH, where respec
@@ -1254,6 +1262,7 @@ install-nes: $(HULL_NES)
 	install -D -m 0644 '$(MESEN_CORE)' '$(DESTDIR)$(HULL_LIBEXEC)/MesenCore.so'
 	install -d '$(DESTDIR)$(PREFIX)/bin'
 	ln -sf '$(HULL_LIBEXEC)/hull-nes' '$(DESTDIR)$(PREFIX)/bin/hull-nes'
+	install -D -m 0644 packaging/hull-nes.1 '$(DESTDIR)$(PREFIX)/share/man/man1/hull-nes.1'
 
 $(BUILD_DIR)/test/nes_conformance_test: $(BUILD_DIR)/test/nes_conformance_test.o $(BUILD_DIR)/nes/nes.o $(BUILD_DIR)/nes/ines.o | mesen-core
 	$(MESEN_CXX) $(HOST_CFLAGS) -o $@ $^ $(MESEN_LINK) -pthread

@@ -202,7 +202,7 @@ reason, and where one exists, the `--accept` token that takes it anyway).
 | `docker` | ns | namespaces | the host's | a Docker daemon | written, optional |
 | `dosbox` | dos | full PC emulation | DOS | dosbox | written |
 | `dosemu` | dos | DOS on the host's CPU | FreeDOS (fdpp) | dosemu2 | written |
-| `nes` | console | a NES and its cartridge, Mesen2's core | none | `make install-nes`: SDL2, clang, the vendored Mesen2 | written |
+| `nes` | console | a NES and its cartridge, Mesen2's core | none | the `hull-nes` package, or `make install-nes` | written |
 | `qemu-pc` | pc | a whole PC, by KVM or emulated | the guest's own | qemu | written |
 | `virtualbox` | vm | hardware virtualization, inside a qemu vm | its own | VirtualBox's `vboxdrv`, `/dev/kvm`, `hull virtualbox fetch` | written |
 | `virtualbox-pc` | pc | a whole PC under VirtualBox, inside a qemu vm | the guest's own | as `virtualbox`; `(backend virtualbox)` with a PC's media | written |
@@ -606,7 +606,7 @@ an instruction at a time and reads its whole state.
 
 | | |
 |---|---|
-| Install | `make install-nes`: `hull-nes` and `MesenCore.so` into `PREFIX`, apart from `install` because the core is GPL-3 |
+| Install | the `hull-nes` package from `make deb`, or `make install-nes`: `hull-nes` and `MesenCore.so`, apart from `hull` because the core is GPL-3 |
 | Screen | `(display window)`, an SDL window, the keyboard pad 1 (arrows, X for A, Z for B, Enter, Right Shift); without one it runs unseen |
 | Sound | heard with a window |
 | Saves | a battery cartridge's in `GAME.sav` beside the ROM, read at the start, written as it changes and at the end |

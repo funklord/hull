@@ -1,6 +1,6 @@
 #!/usr/bin/make -f
 #
-# hull and hull-gui by dh, from the root Makefile's own targets.
+# hull, hull-gui and hull-nes by dh, from the root Makefile's own targets.
 
 # -Os, the size rule, which dpkg's -O2 would replace: appended, so it
 # comes last and wins. The section flags are outside CFLAGS and stay.
@@ -26,8 +26,10 @@ HULL_TREE = BUILD_DIR='$(DEB_BUILD_DIR)' ARM64_CC= RISCV64_CC= S390X_CC= ARM_CC=
 %:
 	dh $@
 
+# hull-nes, whose RUNPATH is $ORIGIN alone here: MesenCore.so beside it,
+# and no checkout's path in what is shipped.
 override_dh_auto_build:
-	$(MAKE) all nss gui $(HULL_TREE)
+	$(MAKE) all nss gui hull-nes HULL_NES_BUILD_RPATH= $(HULL_TREE)
 
 override_dh_auto_install:
 	$(MAKE) install DESTDIR=$(CURDIR)/debian/tmp PREFIX=/usr $(HULL_TREE)
@@ -35,6 +37,7 @@ override_dh_auto_install:
 	    $(HULL_TREE)
 	$(MAKE) install-apparmor DESTDIR=$(CURDIR)/debian/tmp HULL_BIN=/usr/libexec/hull/hull \
 	    $(HULL_TREE)
+	$(MAKE) install-nes DESTDIR=$(CURDIR)/debian/tmp PREFIX=/usr HULL_NES_BUILD_RPATH= $(HULL_TREE)
 
 # dh_auto_clean would run the Makefile's clean, the plain build's objects
 # with it; the package's own tree alone. `make deb` passes -nc and runs
@@ -57,3 +60,9 @@ override_dh_auto_test:
 # package's to touch.
 override_dh_clean:
 	dh_clean -Xbuild/
+
+# dwz reads neither clang's DWARF 5 (.debug_addr) in hull-nes nor a
+# MesenCore.so Mesen's makefile builds with no debug information; it only
+# compacts what dh_strip keeps, so hull-nes's is kept as it is.
+override_dh_dwz:
+	dh_dwz -Nhull-nes

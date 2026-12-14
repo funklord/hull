@@ -17,3 +17,4 @@ build/
 /debian/tmp/
 /debian/hull/
 /debian/hull-gui/
+/debian/hull-nes/

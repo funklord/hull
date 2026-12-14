@@ -1,0 +1,97 @@
+.TH HULL-NES 1 "2026-12-14" "hull" "User Commands"
+.SH NAME
+hull-nes \- a NES, played on a window or driven an instruction at a time
+.SH SYNOPSIS
+.B hull-nes
+.RB [ \-\-ram
+.BR zero | ff ]
+.RB [ \-\-open\-bus ]
+.RB [ \-\-undocumented ]
+.RB [ \-\-decimal ]
+.RB [ \-\-frame\-irq ]
+.RB [ \-\-bus\-conflicts
+.BR on | off ]
+.I ROM
+.br
+.B hull-nes \-\-window
+.RB [ \-\-frames
+.IR N ]
+.RB [ \-\-screenshot
+.IR PATH ]
+.RI [ flags ]
+.I ROM
+.br
+.B hull-nes \-\-version
+.SH DESCRIPTION
+.B hull-nes
+is hull's NES, around the Mesen2 emulator's core, which it links.
+.I ROM
+is an iNES or NES 2.0 image.
+.PP
+Without
+.BR \-\-window ,
+it reads one request per line on standard input and answers each with
+one s-expression on standard output: step an instruction or a frame,
+run to a CPU cycle, set a pad, save and load the whole machine, and
+read its CPU, memory, PPU, mapper registers and a log of every bus
+access. It begins with
+.B (ready ...)
+and ends at end of input. The requests are listed at the head of
+.I nes/main.c
+in hull's source. Used this way it never loads a save, so a machine
+starts the same every time.
+.PP
+With
+.BR \-\-window ,
+it plays the game on a window at the NES's frame rate, with its sound
+where an audio device opens. The keyboard is pad 1: the arrows, X for A,
+Z for B, Enter for Start, Right Shift for Select. A cartridge with a
+battery keeps its save in
+.I GAME.sav
+beside
+.IR GAME.nes ,
+read at the start and written as it changes and at the end.
+.PP
+A hull machine of
+.B (backend nes)
+runs
+.B hull-nes \-\-window
+for a ROM in its directory.
+.SH OPTIONS
+.TP
+.BR \-\-ram " zero|ff"
+fill RAM with zeroes or with $FF at power-on.
+.TP
+.B \-\-open\-bus
+.TQ
+.B \-\-undocumented
+.TQ
+.B \-\-decimal
+.TQ
+.B \-\-frame\-irq
+ask for the hardware's behaviour where hull-nes would otherwise refuse
+or pin it: open-bus reads, undocumented opcodes, decimal-mode arithmetic
+and the APU's frame IRQ.
+.TP
+.BR \-\-bus\-conflicts " on|off"
+whether a UxROM or CNROM board has bus conflicts; on by default.
+.TP
+.BI \-\-frames " N"
+with
+.BR \-\-window ,
+end after
+.I N
+frames.
+.TP
+.BI \-\-screenshot " PATH"
+with
+.BR \-\-window ,
+write the last frame to
+.I PATH
+as a PPM.
+.SH EXIT STATUS
+0 when the game or the requests end normally; 1 when the image is
+refused or the machine stops; 2 for a usage error.
+.SH SEE ALSO
+.BR hull (1),
+.BR hull-gui (1)

@@ -4,7 +4,7 @@ Priority: optional
 Maintainer: Nabeel Sowan <nabeel@vibes.se>
 Homepage: https://github.com/funklord/hull
 Build-Depends: debhelper-compat (= 13), python3, situc (>= 1.01), gcc, make, libssl-dev, zlib1g-dev,
- libzstd-dev, liblzma-dev, qt6-base-dev, qmake6, g++, libgio-2.0-dev, libegl-dev
+ libzstd-dev, liblzma-dev, qt6-base-dev, qmake6, g++, libgio-2.0-dev, libegl-dev, clang, libsdl2-dev
 Rules-Requires-Root: no
 
 Package: hull
@@ -34,3 +34,17 @@ Description: machine manager window for hull, on the desktop or a terminal
  output, resources, networks, terminals and screens. It imports and clones
  VirtualBox and VMware machines into folders of their own. hull-tui is the
  same window drawn on a terminal.
+
+Package: hull-nes
+Architecture: amd64
+Depends: ${shlibs:Depends}, ${misc:Depends}
+Suggests: hull
+Description: NES for hull, played or driven an instruction at a time
+ hull-nes runs a NES game from its ROM, around the Mesen2 emulator's core:
+ on a window with its sound, a battery cartridge's save kept beside the
+ ROM, or on standard input and output, one request per line, stepping it
+ by instruction, frame or cycle and reading its whole state. A hull
+ machine of (backend nes) plays a game with it.
+ .
+ The Mesen2 core it links, MesenCore.so, is built from Mesen2's source
+ and is under Mesen2's own terms, the GNU GPL version 3.
