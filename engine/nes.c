@@ -10,7 +10,8 @@
  * never does, so the machine is a process, as DOSBox is. Under (display
  * window) its window is on the run's X display; without one it runs
  * under SDL's dummy video, a machine with no screen that plays on until
- * --frames or `hull stop`. Its sound is none yet.
+ * --frames or `hull stop`. Its sound is heard with the window, on the
+ * user's sound server, and is none without one.
  *
  * hull-nes is looked for on the core's PATH (`make install-nes` puts it there).
  */
@@ -310,7 +311,9 @@ static void exec_child(const hull_machine *m)
 	char        path_entry[8200];
 	char        display[300];
 	char        xauthority[4200];
+	char        runtime[4200];
 	const char *path = getenv("PATH");
+	const char *runtime_dir = getenv("XDG_RUNTIME_DIR");
 	char       *envp[] = { home, path_entry, "SDL_VIDEODRIVER=dummy", "SDL_AUDIODRIVER=dummy",
 	                       NULL, NULL, NULL, NULL };
 
@@ -321,12 +324,21 @@ static void exec_child(const hull_machine *m)
 	 * bus or shader cache let start in the machine's directory. */
 	if (m->display != NULL) {
 		snprintf(display, sizeof display, "DISPLAY=%s", m->display);
+		size_t next = 5u;
+
 		envp[2] = display;
-		envp[4] = "DBUS_SESSION_BUS_ADDRESS=disabled:";
-		envp[5] = "MESA_SHADER_CACHE_DISABLE=true";
+		envp[3] = "DBUS_SESSION_BUS_ADDRESS=disabled:";
+		envp[4] = "MESA_SHADER_CACHE_DISABLE=true";
+		/* Heard where it is seen, as a pc's card is: SDL picks the
+		 * user's sound server from the core's runtime directory, ALSA
+		 * without one, and plays on silent where none opens. */
+		if (runtime_dir != NULL && runtime_dir[0] == '/') {
+			snprintf(runtime, sizeof runtime, "XDG_RUNTIME_DIR=%s", runtime_dir);
+			envp[next++] = runtime;
+		}
 		if (m->xauthority != NULL) {
 			snprintf(xauthority, sizeof xauthority, "XAUTHORITY=%s", m->xauthority);
-			envp[6] = xauthority;
+			envp[next++] = xauthority;
 		}
 	}
 	hull_access_execute(m->argv, envp);
@@ -478,8 +490,8 @@ static const hull_cap_entry entries[] = {
 	  "a NES has no directories of its own: hull-nes runs in the machine's", NULL },
 	{ "network.none",       HULL_SUP_NATIVE,   "a NES has no network", NULL },
 	{ "display.window",     HULL_SUP_NATIVE,
-	  "hull-nes's window on the X display the run was given, the keyboard pad 1; its sound "
-	  "none yet", NULL },
+	  "hull-nes's window on the X display the run was given, the keyboard pad 1, its sound "
+	  "on the user's sound server", NULL },
 	{ "security.no_new_privs", HULL_SUP_NATIVE, "set on the hull-nes process", NULL },
 	{ "on_disconnect.stop", HULL_SUP_NATIVE,   NULL, NULL },
 	{ "on_disconnect.keep", HULL_SUP_REJECTED,

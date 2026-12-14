@@ -607,6 +607,7 @@ an instruction at a time and reads its whole state.
 |---|---|
 | Install | `make install-nes`: `hull-nes` and `MesenCore.so` into `PREFIX`, apart from `install` because the core is GPL-3 |
 | Screen | `(display window)`, an SDL window, the keyboard pad 1 (arrows, X for A, Z for B, Enter, Right Shift); without one it runs unseen |
+| Sound | heard with a window |
 | Scripted | `(command "GAME.nes" --frames 600 --screenshot end.ppm)`: played that long, its last picture written in the directory |
 | Mappers | NROM, MMC1, UxROM and CNROM are held by the tests; Mesen plays the rest |
 | Held to | nestest, instruction by instruction, and blargg's CPU and PPU timing ROMs (`make check-nes`) |

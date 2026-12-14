@@ -82,6 +82,23 @@ out=$(run nopath '"prog.nes" "--frames" "10"' /usr/bin:/bin "$dir/run-nopath")
 check "without hull-nes on PATH the run says how to get it" "$out" 'make hull-nes'
 check "and ends 127" "$out" '^status 127$'
 
+# Sound is heard where the game is seen: under (display window) hull-nes
+# is given the core's runtime directory, where SDL finds the user's sound
+# server, and audio is no longer forced to SDL's dummy. A stand-in
+# hull-nes writes the environment it was given into the test's.
+mkdir -p "$dir/bin-env" "$dir/run-env"
+chmod 700 "$dir/run-env"
+printf '#!/bin/sh\nenv > "%s/env.txt"\n' "$dir" > "$dir/bin-env/hull-nes"
+chmod 755 "$dir/bin-env/hull-nes"
+printf '(machine (backend nes) (source "dir:./game") (display window) (command "prog.nes"))\n' > "$dir/window.conf"
+out=$(cd "$dir" && DISPLAY=:0 XDG_RUNTIME_DIR=$dir/run-env HULL_CORE_IDLE=1 PATH=$dir/bin-env:$PATH \
+	timeout 60 "$hull" run -f "$dir/window.conf" 2>&1; echo "status $?")
+check "a windowed nes machine runs" "$out" '^status 0$'
+seen=$(sort "$dir/env.txt" 2>/dev/null)
+check "with the core's runtime directory, for its sound" "$seen" "^XDG_RUNTIME_DIR=$dir/run-env\$"
+check "and SDL's audio not forced to dummy" "$(printf '%s\n' "$seen" | grep -c '^SDL_AUDIODRIVER=') $seen" '^0 '
+check "on the run's display" "$seen" '^DISPLAY=:0$'
+
 out=$(cd "$dir" && XDG_RUNTIME_DIR=$dir/run timeout 30 "$hull" ps 2>&1)
 check "no nes machine is left running" "$(printf '%s\n' "$out" | grep -c ' nes .*running') $out" '^0 '
 
