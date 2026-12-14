@@ -1,0 +1,163 @@
+diff --git a/source/CPU.cpp b/source/CPU.cpp
+index 587c6497..db71e421 100644
+--- a/source/CPU.cpp
++++ b/source/CPU.cpp
+@@ -213,6 +213,15 @@ void SetIrqOnLastOpcodeCycle()
+ 
+ //
+ 
++// hull: the write log's hook and the PC of the instruction under way
++// (apple2/applewin/0004); no hook, no cost but the test.
++extern "C" {
++__attribute__((visibility("default")))
++void (*hull_apple2_write_hook)(unsigned short pc, unsigned short addr, unsigned char value,
++                               unsigned long long cycle) = nullptr;
++}
++unsigned short hull_apple2_opcode_pc;
++
+ #include "CPU/cpu_general.inl"
+ #include "CPU/cpu_instructions.inl"
+ 
+diff --git a/source/CPU/cpu6502.h b/source/CPU/cpu6502.h
+index d6e38945..6f114278 100644
+--- a/source/CPU/cpu6502.h
++++ b/source/CPU/cpu6502.h
+@@ -105,7 +105,8 @@ static uint32_t Cpu6502(uint32_t uTotalCycles, const bool bVideoUpdate)
+ 		{
+ 			const UINT uZ80Cycles = z80_mainloop(uTotalCycles, uExecutedCycles); CYC(uZ80Cycles)
+ 		}
+-		else if (NMI(uExecutedCycles, flagc, flagn, flagv, flagz) || IRQ(uExecutedCycles, flagc, flagn, flagv, flagz))
++		else if ((hull_apple2_opcode_pc = regs.pc, NMI(uExecutedCycles, flagc, flagn, flagv, flagz)) ||
++		         IRQ(uExecutedCycles, flagc, flagn, flagv, flagz))
+ 		{
+ 			// Allow AppleWin debugger's single-stepping to just step the pending IRQ
+ 		}
+diff --git a/source/CPU/cpu65C02.h b/source/CPU/cpu65C02.h
+index 5b52670d..f3b8721a 100644
+--- a/source/CPU/cpu65C02.h
++++ b/source/CPU/cpu65C02.h
+@@ -105,7 +105,8 @@ static uint32_t Cpu65C02(uint32_t uTotalCycles, const bool bVideoUpdate)
+ 		{
+ 			const UINT uZ80Cycles = z80_mainloop(uTotalCycles, uExecutedCycles); CYC(uZ80Cycles)
+ 		}
+-		else if (NMI(uExecutedCycles, flagc, flagn, flagv, flagz) || IRQ(uExecutedCycles, flagc, flagn, flagv, flagz))
++		else if ((hull_apple2_opcode_pc = regs.pc, NMI(uExecutedCycles, flagc, flagn, flagv, flagz)) ||
++		         IRQ(uExecutedCycles, flagc, flagn, flagv, flagz))
+ 		{
+ 			// Allow AppleWin debugger's single-stepping to just step the pending IRQ
+ 		}
+diff --git a/source/CPU/cpu_general.inl b/source/CPU/cpu_general.inl
+index b7ddd49b..396ad752 100644
+--- a/source/CPU/cpu_general.inl
++++ b/source/CPU/cpu_general.inl
+@@ -54,10 +54,22 @@ Foundation, Inc., 59 Temple Place, Suite 330, Boston, MA  02111-1307  USA
+ 			*(memshadow[_6502_STACK_PAGE]-_6502_STACK_BEGIN+((regs.sp >= _6502_STACK_END) ? (regs.sp = _6502_STACK_BEGIN) : ++regs.sp)) \
+ 		)
+ 
+-#define _PUSH(a) *(mem+regs.sp--) = (a);									    \
++// hull: every write the 6502 makes, handed to hull-apple2's log when it
++// asks (apple2/applewin/0004): the instruction's PC, the address, the
++// value and the cycle, counted from power-on.
++extern "C" void (*hull_apple2_write_hook)(unsigned short pc, unsigned short addr, unsigned char value,
++                                          unsigned long long cycle);
++extern unsigned short hull_apple2_opcode_pc;
++#define HULL_WRITE(addr_, value_)																	\
++			if (hull_apple2_write_hook)																\
++				hull_apple2_write_hook(hull_apple2_opcode_pc, (WORD)(addr_), (BYTE)(value_),		\
++				                       g_nCumulativeCycles + uExecutedCycles);
++
++#define _PUSH(a) HULL_WRITE(regs.sp, a) *(mem+regs.sp--) = (a);									    \
+ 		 if (regs.sp < _6502_STACK_BEGIN)									    \
+ 		   regs.sp = _6502_STACK_END;
+ #define _PUSH_ALT(a) {															\
++			HULL_WRITE(regs.sp, a)												\
+ 			LPBYTE page = memwrite[_6502_STACK_PAGE];							\
+ 			if (page) {															\
+ 				*(page+(regs.sp & 0xFF)) = (BYTE)(a);							\
+@@ -95,6 +107,7 @@ Foundation, Inc., 59 Temple Place, Suite 330, Boston, MA  02111-1307  USA
+ 
+ #define _WRITE(a) {																		\
+ 			{																			\
++				HULL_WRITE(addr, a)														\
+ 				memdirty[addr >> 8] = 0xFF;												\
+ 				LPBYTE page = memwrite[addr >> 8];										\
+ 				if (page)																\
+@@ -105,6 +118,7 @@ Foundation, Inc., 59 Temple Place, Suite 330, Boston, MA  02111-1307  USA
+ 		}
+ #define _WRITE_ALT(a) {																	\
+ 			{																			\
++				HULL_WRITE(addr, a)														\
+ 				memdirty[addr >> 8] = 0xFF;												\
+ 				LPBYTE page = memwrite[addr >> 8];										\
+ 				if (page) {																\
+@@ -117,6 +131,7 @@ Foundation, Inc., 59 Temple Place, Suite 330, Boston, MA  02111-1307  USA
+ 			}																			\
+ 		}
+ #define _WRITE_WITH_IO_F8xx(a) {											/* GH#827 */\
++			HULL_WRITE(addr, a)															\
+ 			if (addr >= 0xF800)															\
+ 				IO_F8xx(regs.pc,addr,1,(BYTE)(a),uExecutedCycles);						\
+ 			else {																		\
+diff --git a/source/Memory.cpp b/source/Memory.cpp
+index 43e12154..8517ec6d 100644
+--- a/source/Memory.cpp
++++ b/source/Memory.cpp
+@@ -2280,11 +2280,58 @@ void MemInitializeFromSnapshot()
+ 	}
+ }
+ 
++// hull: with a seed set, the power-on RAM and the Monitor's seed are the
++// same at every start -- the wall clock was the one thing a run took from
++// outside (apple2/applewin/0004).
++static bool     hull_apple2_seeded;
++static uint32_t hull_apple2_state;
++
++extern "C" __attribute__((visibility("default"))) void hull_apple2_seed(unsigned int seed)
++{
++	hull_apple2_seeded = true;
++	hull_apple2_state = seed;
++}
++
+ inline uint32_t getRandomTime()
+ {
++	if (hull_apple2_seeded)
++	{
++		hull_apple2_state = hull_apple2_state * 1103515245u + 12345u;
++		return hull_apple2_state;
++	}
+ 	return rand() ^ timeGetTime(); // We can't use g_nCumulativeCycles as it will be zero on a fresh execution.
+ }
+ 
++// hull: RAM by space -- 0 main, 1 aux (a //e's), each its whole 64K as the
++// machine keeps it, the $D000 card's bank 1 at $C000..$CFFF; 2 what the
++// 6502 reads now, ROM where ROM is mapped, the I/O page as last left in
++// the view and not read. False where the space is not there.
++extern "C" __attribute__((visibility("default")))
++bool hull_apple2_read(int space, unsigned int addr, unsigned char *out, unsigned int length)
++{
++	if (addr > 0x10000 || length > 0x10000 - addr)
++		return false;
++	if (space == 2)
++	{
++		BackMainImage();	// dirty pages flushed, so each page's mapping is current
++		for (unsigned int i = 0; i < length; i++)
++		{
++			const unsigned int at = addr + i;
++			const LPBYTE page = memshadow[at >> 8];
++
++			out[i] = page ? page[at & 0xFF] : 0;
++		}
++		return true;
++	}
++	if (space == 1 && !IsAppleIIeOrAbove(GetApple2Type()))
++		return false;
++	LPBYTE bank = MemGetBankPtr(space == 1 ? 1 : 0, true);
++	if (!bank || (space != 0 && space != 1))
++		return false;
++	memcpy(out, bank + addr, length);
++	return true;
++}
++
+ //===========================================================================
+ 
+ // Called by:

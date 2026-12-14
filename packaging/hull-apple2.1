@@ -11,6 +11,8 @@ hull-apple2 \- an Apple II, played on a window or driven by requests
 .IR N = CARD ]...
 .RB [ \-\-saves
 .IR DIR ]
+.RB [ \-\-seed
+.IR N | time ]
 .RB [ \-\-disk1
 .IR IMAGE ]
 .RB [ \-\-disk2
@@ -50,7 +52,8 @@ Without
 .BR \-\-window ,
 it reads one request per line on standard input and answers each with
 one s-expression on standard output: run frames, type text, press a
-key, read the 6502, main memory or the text screen, change a disk, take
+key, read the 6502, memory -- main, auxiliary or what the 6502 sees --
+or the text screen, log every write the 6502 makes, change a disk, take
 a screenshot, save and load the whole machine. It begins with
 .B (ready ...)
 and ends at end of input. The requests are listed at the head of
@@ -98,6 +101,13 @@ Slot 6 is the Disk II.
 .BI \-\-saves " DIR"
 where a disk the machine writes is kept, a copy, so the image given is
 never written; without it the disks are write-protected.
+.TP
+.BI \-\-seed " N" | time
+the power-on RAM's pattern and the Monitor's seed from
+.IR N ,
+1 by default, so every start is the same;
+.B time
+takes them from the clock.
 .TP
 .BI \-\-disk1 " IMAGE"
 .TQ

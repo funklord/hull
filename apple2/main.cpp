@@ -16,6 +16,9 @@
  *   --slot N=CARD       slot 3: empty, videohd; 4: empty, mockingboard (the
  *                       default), mouse, phasor; 5: empty, z80, mockingboard,
  *                       phasor, sam; 7: empty, hdd. Slot 6 is the Disk II.
+ *   --seed N            the power-on RAM's pattern and the Monitor's seed
+ *                       from N (1 by default), so every start is the same;
+ *                       `time` takes them from the clock, as AppleWin does
  *   --saves DIR         where a disk that is written is kept: the core
  *                       writes to a copy there, never to the image given.
  *                       Without it the disks are write-protected.
@@ -37,6 +40,13 @@
  *                             bottom; 0 lets go
  *   (cpu)                     (cpu (pc N) (a N) (x N) (y N) (p N) (s N) (cycles N))
  *   (memory ADDR LENGTH)      main RAM, hex
+ *   (memory SPACE ADDR LENGTH)  main or aux, each its 64K as the machine
+ *                             keeps it (the $D000 card's bank 1 at $C000),
+ *                             or cpu, what the 6502 reads now
+ *   (log on) (log off)        record every write the 6502 makes
+ *   (drain)                   (writes (dropped N) (PC ADDR VALUE CYCLE) ...),
+ *                             oldest first, the log emptied; PC the
+ *                             instruction's, CYCLE counted from power-on
  *   (text)                    the 40-column text screen, page 1, as 24 strings
  *   (insert DRIVE "IMAGE")    DRIVE 1 or 2; an image not a floppy's goes to
  *                             the hard disk
@@ -94,6 +104,10 @@ void hull_apple2_cpu(unsigned short *pc, unsigned char *a, unsigned char *x, uns
                      unsigned char *p, unsigned char *s, unsigned long long *cycles);
 bool hull_apple2_insert(int drive, const char *path);
 bool hull_apple2_eject(int drive);
+void hull_apple2_seed(unsigned int seed);
+bool hull_apple2_read(int space, unsigned int addr, unsigned char *out, unsigned int length);
+extern void (*hull_apple2_write_hook)(unsigned short pc, unsigned short addr, unsigned char value,
+                                      unsigned long long cycle);
 }
 
 namespace {
@@ -377,6 +391,27 @@ unsigned long long cycles_now()
 	return cycles;
 }
 
+/* The write log, (log on) to (drain): every write the 6502 makes, as
+ * hull-nes's access log is respec's -- its instruction's PC, the address,
+ * the value and the cycle. A million at most between drains, the rest
+ * counted as dropped. */
+struct logged_write {
+	unsigned short     pc, address;
+	unsigned char      value;
+	unsigned long long cycle;
+};
+std::vector<logged_write> write_log;
+unsigned long long        write_log_dropped;
+
+void log_write(unsigned short pc, unsigned short address, unsigned char value, unsigned long long cycle)
+{
+	if (write_log.size() >= 1000000) {
+		write_log_dropped++;
+		return;
+	}
+	write_log.push_back({ pc, address, value, cycle });
+}
+
 /* One character of the text screen: the Apple II's screen code, normal,
  * inverse or flashing, as the ASCII it shows. */
 char screen_char(uint8_t code)
@@ -447,11 +482,38 @@ std::string answer(const request &r, bool &quit)
 		return out;
 	}
 	if (r.word == "memory") {
-		const uint8_t *ram = static_cast<const uint8_t *>(retro_get_memory_data(RETRO_MEMORY_SYSTEM_RAM));
-		size_t         size = retro_get_memory_size(RETRO_MEMORY_SYSTEM_RAM);
-		if (a.size() != 2 || !number(a[0], n) || !number(a[1], m) || n > size || m > size - n)
-			return "(error \"(memory ADDR LENGTH): within main RAM\")";
-		return "(memory \"" + hex(ram + n, m) + "\")";
+		/* (memory ADDR LENGTH) is main RAM; (memory SPACE ADDR LENGTH)
+		 * names it: main or aux, each 64K as the machine keeps it -- the
+		 * $D000 card's bank 1 at $C000..$CFFF, its bank 2 and the high
+		 * RAM at $D000 on -- or cpu, what the 6502 reads now. */
+		int         space = 0;
+		size_t      at = 0;
+		if (a.size() == 3) {
+			space = a[0] == "main" ? 0 : a[0] == "aux" ? 1 : a[0] == "cpu" ? 2 : -1;
+			at = 1;
+		}
+		if ((a.size() != 2 && a.size() != 3) || space < 0 || !number(a[at], n) || !number(a[at + 1], m) ||
+		    n > 0x10000 || m > 0x10000 - n)
+			return "(error \"(memory [main|aux|cpu] ADDR LENGTH): within 64K\")";
+		std::vector<uint8_t> bytes(m);
+		if (!hull_apple2_read(space, unsigned(n), bytes.data(), unsigned(m)))
+			return "(error \"no such memory: aux is a //e's\")";
+		return "(memory \"" + hex(bytes.data(), m) + "\")";
+	}
+	if (r.word == "log") {
+		if (a.size() != 1 || (a[0] != "on" && a[0] != "off"))
+			return "(error \"(log on) or (log off)\")";
+		hull_apple2_write_hook = a[0] == "on" ? log_write : nullptr;
+		return "(ok)";
+	}
+	if (r.word == "drain") {
+		std::string out = "(writes (dropped " + std::to_string(write_log_dropped) + ")";
+		for (const logged_write &w : write_log)
+			out += " (" + std::to_string(w.pc) + " " + std::to_string(w.address) + " " +
+			       std::to_string(w.value) + " " + std::to_string(w.cycle) + ")";
+		write_log.clear();
+		write_log_dropped = 0;
+		return out + ")";
 	}
 	if (r.word == "text") {
 		const uint8_t *ram = static_cast<const uint8_t *>(retro_get_memory_data(RETRO_MEMORY_SYSTEM_RAM));
@@ -781,7 +843,7 @@ int play(long frames, const char *screenshot, const char *view, const char *soun
 int usage()
 {
 	fprintf(stderr,
-	        "usage: hull-apple2 [--roms DIR] [--model M] [--slot N=CARD]... [--saves DIR]\n"
+	        "usage: hull-apple2 [--roms DIR] [--model M] [--slot N=CARD]... [--saves DIR] [--seed N|time]\n"
 	        "                   [--disk1 IMAGE] [--disk2 IMAGE] [--hdd IMAGE]\n"
 	        "       hull-apple2 --window [--frames N] [--screenshot PATH] [--view SOCKET]\n"
 	        "                   [--sound SOCKET] [--control SOCKET] [the same]\n"
@@ -798,6 +860,8 @@ int main(int argc, char **argv)
 	const char *screenshot = nullptr, *view = nullptr, *sound = nullptr, *control_path = nullptr;
 	bool        window = false;
 	long        frames = 0;
+	unsigned    seed = 1;
+	bool        seed_from_clock = false;
 
 	for (int i = 1; i < argc; i++) {
 		std::string flag = argv[i];
@@ -848,6 +912,13 @@ int main(int argc, char **argv)
 			disk1 = value;
 		} else if (flag == "--disk2") {
 			disk2 = value;
+		} else if (flag == "--seed") {
+			/* The power-on RAM and the Monitor's seed from N, the same at
+			 * every start; `time`, from the clock, as AppleWin has it. */
+			if (!strcmp(value, "time"))
+				seed_from_clock = true;
+			else
+				seed = unsigned(strtoul(value, nullptr, 0));
 		} else if (flag == "--hdd") {
 			hdd = value;
 		} else if (flag == "--frames") {
@@ -891,6 +962,8 @@ int main(int argc, char **argv)
 	}
 	setenv("HULL_APPLE2_ROMS", rom_dir.c_str(), 1);
 
+	if (!seed_from_clock)
+		hull_apple2_seed(seed);
 	retro_set_environment(environment);
 	retro_set_video_refresh(video);
 	retro_set_audio_sample(audio_sample);

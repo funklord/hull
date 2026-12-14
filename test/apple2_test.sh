@@ -82,6 +82,33 @@ out=$(printf '(frames 120)\n(type "XYZ")\n(frames 10)\n(load "%s")\n(frame)\n(te
 check "a load puts the machine back as saved" "$out" '^\(text "HULL BOOT[^"]*" "AB +" '
 check "a bad blob is refused" "$out" '^\(error "\(load '
 
+# As respec's oracle (its note of 2026-12-14): a start the same every
+# time, by the seed, and not by the clock; every write the 6502 makes;
+# and the memory by space, the 6502's own view reading the ROM.
+reproduced=$(for i in 1 2; do printf '(frames 300)\n(memory main 0 65536)\n(memory aux 0 65536)\n(cpu)\n' |
+	run --disk1 "$abs_disk" | cksum; done | sort -u | wc -l)
+check "two starts are the same, main and aux RAM and the 6502" "$reproduced" '^1$'
+clocked=$(for i in 1 2; do printf '(frames 300)\n(memory main 0 65536)\n' |
+	run --seed time --disk1 "$abs_disk" | cksum; done | sort -u | wc -l)
+check "--seed time takes the power-on RAM from the clock" "$clocked" '^2$'
+out=$(printf '(frames 120)\n(log on)\n(key 65)\n(frames 2)\n(drain)\n(drain)\n(log off)\n(key 66)\n(frames 2)\n(drain)\n' |
+	run --disk1 "$abs_disk")
+check "the log has each write: the strobe at \$C010, the key at \$0480, their PCs" "$out" \
+	'^\(writes \(dropped 0\) \(2069 49168 193 [0-9]+\) \(2072 1152 193 [0-9]+\)\)$'
+cycles=$(printf '%s\n' "$out" | sed -n 's/^(writes (dropped 0) (2069 49168 193 \([0-9]*\)) (2072 1152 193 \([0-9]*\)))$/\1 \2/p')
+check "each at its cycle, a store's write its last" "$(echo "$cycles" | awk '{ print $2 - $1 }')" '^4$'
+check "a drain empties it, and off records nothing" \
+	"$(printf '%s\n' "$out" | grep -c '^(writes (dropped 0))$')" '^2$'
+rom=$(od -An -tx1 -j 15360 -N 4 "$abs_roms/Apple2e_Enhanced.rom" | tr -d ' \n')
+out=$(printf '(frames 120)\n(memory cpu 64512 4)\n(memory 1024 9)\n(memory main 1024 9)\n(memory aux 0 4)\n(memory rom 0 4)\n(memory main 65535 2)\n' |
+	run --disk1 "$abs_disk")
+check "the 6502's view reads the ROM where it is mapped" "$out" "^\\(memory \"$rom\"\\)\$"
+check "main RAM by its name is main RAM" "$(printf '%s\n' "$out" | grep -c '^(memory "c8d5cccca0c2cfcfd4")$')" '^2$'
+check "a //e has its aux RAM" "$out" '^\(memory "[0-9a-f]{8}"\)$'
+check "a space with no name is refused" "$out" '^\(error "\(memory \[main\|aux\|cpu\]'
+out=$(printf '(memory aux 0 4)\n' | run --model apple2-plus)
+check "a II plus has no aux RAM" "$out" '^\(error "no such memory'
+
 # The joystick: the stick disk keeps the buttons ($C061, $C062, bit 7,
 # $80 while held) and both paddles (by the ROM's PREAD) at $0300.
 out=$(printf '(frames 120)\n(memory 768 4)\n(stick 1)\n(frames 5)\n(memory 768 4)\n(stick 2)\n(frames 5)\n(memory 768 4)\n(stick 4)\n(frames 10)\n(memory 768 4)\n(stick 40)\n(frames 10)\n(memory 768 4)\n(stick 0)\n(frames 10)\n(memory 768 4)\n(stick 99)\n' |
@@ -105,7 +132,7 @@ check "an unknown request is an error" "$out" '^\(error "unknown request \(frobn
 check "a line that is not a list is an error" "$out" '^\(error "a request is a list"\)$'
 check "(type) takes a string" "$out" '^\(error "\(type '
 check "frames counts from 1" "$out" '^\(error "\(frames N\)'
-check "memory stays in RAM" "$out" '^\(error "\(memory ADDR LENGTH\)'
+check "memory stays in its 64K" "$out" '^\(error "\(memory \[main\|aux\|cpu\] ADDR LENGTH\): within 64K'
 
 out=$(printf '(frames 90)\n(text)\n' | run --model apple2-plus)
 check "the Apple ][+ starts" "$out" '^\(ready .*\(model "apple2-plus"\)'
