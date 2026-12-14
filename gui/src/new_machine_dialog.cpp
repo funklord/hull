@@ -152,6 +152,7 @@ new_machine_dialog::new_machine_dialog(const QString &hull_path, const QStringLi
 		{ "virtualbox", "a whole PC, in VirtualBox" },
 		{ "mobile", "an Android phone" },
 		{ "nes", "a NES game: its ROM in the source folder, its file name the command" },
+		{ "apple2", "an Apple II, from its disk image, with your own ROM dumps" },
 	};
 	for (const auto &pair : backends)
 		backend->addItem(QStringLiteral("%1: %2").arg(QString::fromLatin1(pair[0]), QString::fromLatin1(pair[1])),
@@ -202,6 +203,31 @@ new_machine_dialog::new_machine_dialog(const QString &hull_path, const QStringLi
 
 				if (!chosen.isEmpty())
 					installer->setText(chosen);
+			});
+			row->addWidget(browse);
+		}
+	}
+	/* An Apple II's floppy, chosen as the installer is. */
+	floppy = new QLineEdit;
+	floppy->setPlaceholderText(QStringLiteral("a disk image, .dsk .do .po .nib .woz, for drive 1"));
+	floppy_row = new QWidget;
+	{
+		auto *row = new QHBoxLayout(floppy_row);
+
+		row->setContentsMargins(0, 0, 0, 0);
+		row->addWidget(floppy, 1);
+		if (QGuiApplication::platformName() != QStringLiteral("offscreen")) {
+			/* Bro&wse as the installer's: never shown together. */
+			auto *browse = new QPushButton(QStringLiteral("Bro&wse..."));
+
+			connect(browse, &QPushButton::clicked, this, [this]() {
+				const QString chosen = QFileDialog::getOpenFileName(
+				    this, QStringLiteral("Apple II disk"), QDir::homePath(),
+				    QStringLiteral("Apple II disks (*.dsk *.do *.po *.nib *.woz *.DSK *.DO *.PO *.NIB "
+				                   "*.WOZ);;All files (*)"));
+
+				if (!chosen.isEmpty())
+					floppy->setText(chosen);
 			});
 			row->addWidget(browse);
 		}
@@ -278,6 +304,8 @@ new_machine_dialog::new_machine_dialog(const QString &hull_path, const QStringLi
 	form->addRow(QStringLiteral("&Backend:"), backend);
 	form->addRow(QStringLiteral("&Installer disc:"), installer_row);
 	qobject_cast<QLabel *>(form->labelForField(installer_row))->setBuddy(installer);
+	form->addRow(QStringLiteral("Flopp&y:"), floppy_row);
+	qobject_cast<QLabel *>(form->labelForField(floppy_row))->setBuddy(floppy);
 	form->addRow(QStringLiteral("&Guest:"), guest);
 	form->addRow(QStringLiteral("Unatt&ended:"), unattended);
 	form->addRow(QStringLiteral("&Account:"), account);
@@ -294,14 +322,21 @@ new_machine_dialog::new_machine_dialog(const QString &hull_path, const QStringLi
 		 * media and runs no command of the file's, and has no overlay
 		 * or agent for SSH. Its source only where it has no media. */
 		form->setRowVisible(source, !pc || (disk->value() == 0 && installer->text().isEmpty()));
-		form->setRowVisible(command, !pc);
 		/* A NES game has no overlay, agent, memory or processors to
 		 * choose, and is shown on hull-nes's own window. */
 		const bool nes = backend->currentData().toString() == QStringLiteral("nes");
+		/* An Apple II likewise, its disk its own row, no command but
+		 * hull-apple2's, and its door to ssh into. */
+		const bool apple = backend->currentData().toString() == QStringLiteral("apple2");
 
-		form->setRowVisible(overlay, !pc && !nes && backend->currentData().toString() != QStringLiteral("mobile"));
+		form->setRowVisible(floppy_row, apple);
+		form->setRowVisible(command, !pc && !apple);
+		form->setRowVisible(overlay, !pc && !nes && !apple &&
+		                             backend->currentData().toString() != QStringLiteral("mobile"));
 		form->setRowVisible(ssh, !pc && !nes && backend->currentData().toString() != QStringLiteral("mobile"));
-		if (nes && screen->currentData().toString().isEmpty())
+		form->setRowVisible(gpu, !apple);
+		form->setRowVisible(sound, !apple);
+		if ((nes || apple) && screen->currentData().toString().isEmpty())
 			screen->setCurrentIndex(screen->findData(QStringLiteral("window")));
 		if (pc && disk->value() == 0 && installer->text().isEmpty())
 			disk->setValue(32);
@@ -321,8 +356,8 @@ new_machine_dialog::new_machine_dialog(const QString &hull_path, const QStringLi
 		form->setRowVisible(account, taken && windows);
 		form->setRowVisible(drivers, taken && windows);
 		form->setRowVisible(disk, pc && !taken);
-		form->setRowVisible(memory, !taken && !nes);
-		form->setRowVisible(cpus, !taken && !nes);
+		form->setRowVisible(memory, !taken && !nes && !apple);
+		form->setRowVisible(cpus, !taken && !nes && !apple);
 		/* An installer is watched: a PC is shown, here, unless told. */
 		if (pc && screen->currentData().toString().isEmpty())
 			screen->setCurrentIndex(screen->findData(QStringLiteral("local")));
@@ -564,6 +599,23 @@ void new_machine_dialog::accept()
 	machine.display = screen->currentData().toString();
 	machine.gpu = gpu->currentData().toString();
 	machine.sound = sound->isChecked();
+	if (machine.backend == QStringLiteral("apple2")) {
+		/* Its hidden rows, whatever was in them before apple2 was chosen;
+		 * its sound comes with its window. */
+		machine.command.clear();
+		machine.overlay = false;
+		machine.memory.clear();
+		machine.cpus = 0;
+		machine.gpu.clear();
+		machine.sound = false;
+		machine.floppy = floppy->text().trimmed();
+		if (!machine.floppy.isEmpty())
+			machine.floppy = QFileInfo(machine.floppy).absoluteFilePath();
+		if (!machine.floppy.isEmpty() && !QFileInfo(machine.floppy).isFile()) {
+			problem->setText(QStringLiteral("%1: no such file").arg(machine.floppy));
+			return;
+		}
+	}
 	if (is_pc_backend(machine.backend)) {
 		/* Its hidden rows, whatever was in them before pc was chosen. */
 		machine.command.clear();

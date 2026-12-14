@@ -507,6 +507,10 @@ QString spec_text(const new_machine &machine, QString *why)
 		                      "virtualbox backend");
 		return QString();
 	}
+	if (!machine.floppy.isEmpty() && machine.backend != QStringLiteral("apple2")) {
+		*why = QStringLiteral("a floppy image is an Apple II's: choose the apple2 backend");
+		return QString();
+	}
 	if (machine.source.isEmpty() && !own_media) {
 		*why = QStringLiteral("a machine needs a source");
 		return QString();
@@ -583,8 +587,14 @@ QString spec_text(const new_machine &machine, QString *why)
 		text += QStringLiteral("  (network nat)\n  (media%1)\n").arg(media);
 	}
 	/* One (tuning ...): a PC's keys are its own, VirtualBox's PC's too, a
-	 * vm's qemu's. */
-	if (is_pc_backend(machine.backend)) {
+	 * vm's qemu's. An Apple II's floppy is in drive 1, and what it writes
+	 * to a disk is kept beside its file, the image left as it is. */
+	if (machine.backend == QStringLiteral("apple2")) {
+		if (!machine.floppy.isEmpty())
+			text += QStringLiteral("  (media (medium (type floppy) (source %1)))\n")
+			            .arg(quoted(QStringLiteral("image:") + machine.floppy, &ok));
+		text += QStringLiteral("  (tuning (apple2 (state \"./\")))\n");
+	} else if (is_pc_backend(machine.backend)) {
 		QString pc;
 
 		/* What Windows 11 needs (section 5.0), the CPU's own and the

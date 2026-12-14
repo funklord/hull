@@ -109,6 +109,9 @@ struct new_machine {
 	 * file, which the caller makes. Either replaces `source`. */
 	QString     installer;
 	int         disk_gigabytes = 0;
+	/* An Apple II's floppy, a disk image in drive 1, the machine's
+	 * written disks kept beside its file (#apple2). */
+	QString     floppy;
 	/* `command` is New's, written to keep up a machine whose image's own
 	 * command is a lone shell (is_lone_shell), and the file says why. */
 	bool        kept_up = false;

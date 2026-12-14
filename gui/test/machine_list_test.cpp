@@ -125,6 +125,34 @@ int main(int argc, char **argv)
 		          said.contains(QStringLiteral("(command \"smb.nes\")")),
 		      "its backend and ROM read back", said);
 	}
+	/* An Apple II, as New writes one: its floppy in drive 1, its written
+	 * disks kept beside its file, planned on the micro class. */
+	QDir().mkpath(scratch + QStringLiteral("/apple2/apple"));
+	{
+		QFile disk(scratch + QStringLiteral("/apple2/game.dsk"));
+		disk.open(QIODevice::WriteOnly);
+		disk.write(QByteArray(143360, '\0'));
+	}
+	{
+		new_machine m;
+		int         code = 0;
+
+		m.backend = QStringLiteral("apple2");
+		m.source = QStringLiteral("dir:./apple");
+		m.floppy = scratch + QStringLiteral("/apple2/game.dsk");
+		const QString said = written(scratch + QStringLiteral("/apple2"), m, &code, hull);
+
+		check(code == 0, "a written apple2 machine plans", said);
+		check(said.contains(QStringLiteral("(backend apple2)")) &&
+		          said.contains(QStringLiteral("(type floppy)")) &&
+		          said.contains(QStringLiteral("game.dsk")) &&
+		          said.contains(QStringLiteral("(state")),
+		      "its backend, floppy and state read back", said);
+		m.backend = QStringLiteral("nes");
+		QString why;
+		check(spec_text(m, &why).isEmpty() && why.contains(QStringLiteral("Apple II")),
+		      "a floppy on another backend is refused", why);
+	}
 	/* The planner's refusals, which New and Settings ask before writing:
 	 * a screen a container cannot show named by its field, a plain one
 	 * none, and no planner to ask no verdict. */

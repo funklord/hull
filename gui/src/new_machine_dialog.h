@@ -61,6 +61,8 @@ private:
 	QCheckBox *sound;
 	QLineEdit *installer;
 	QWidget   *installer_row;
+	QLineEdit *floppy;        /* an Apple II's disk image */
+	QWidget   *floppy_row;
 	QComboBox *guest;
 	bool       guest_chosen = false;  /* the user picked a guest: not read off the disc */
 	QSpinBox  *disk;
