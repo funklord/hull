@@ -13,7 +13,8 @@
  * so only what a program writes through DOS is the machine's output,
  * never what it draws on the screen.
  *
- * DOSBox runs with SDL's dummy video and audio, no window and no sound.
+ * DOSBox runs with SDL's dummy video and audio, no window and no sound,
+ * unless (display window) gives it both.
  */
 
 #define _GNU_SOURCE
@@ -115,24 +116,35 @@ static void exec_child(const hull_machine *m)
 	{
 		char        display[300];
 		char        xauthority[4200];
+		char        runtime[4200];
+		const char *runtime_dir = getenv("XDG_RUNTIME_DIR");
 		char *const argv[] = { "dosbox", "-conf", conf, NULL };
 		char       *envp[] = { home, path_entry, "SDL_VIDEODRIVER=dummy", "SDL_AUDIODRIVER=dummy",
 		                       NULL, NULL, NULL, NULL };
 
 		/* (display window): its screen a window on the run's display,
-		 * its sound still none. Measured, X11 had SDL ask for a session
-		 * bus, D-Bus making .dbus/ in its HOME, the machine's directory,
-		 * to autolaunch one, and Mesa wrote its shader cache there: the
+		 * and its sound heard, as a pc's card is where its screen is:
+		 * SDL finds the user's sound server in the core's runtime
+		 * directory, ALSA without one, and DOSBox plays on silent where
+		 * none opens. Measured, X11 had SDL ask for a session bus,
+		 * D-Bus making .dbus/ in its HOME, the machine's directory, to
+		 * autolaunch one, and Mesa wrote its shader cache there: the
 		 * directory was left behind. Neither is wanted, so neither is
 		 * let start. */
 		if (m->display != NULL) {
+			size_t next = 5u;
+
 			snprintf(display, sizeof display, "DISPLAY=%s", m->display);
 			envp[2] = display;
-			envp[4] = "DBUS_SESSION_BUS_ADDRESS=disabled:";
-			envp[5] = "MESA_SHADER_CACHE_DISABLE=true";
+			envp[3] = "DBUS_SESSION_BUS_ADDRESS=disabled:";
+			envp[4] = "MESA_SHADER_CACHE_DISABLE=true";
+			if (runtime_dir != NULL && runtime_dir[0] == '/') {
+				snprintf(runtime, sizeof runtime, "XDG_RUNTIME_DIR=%s", runtime_dir);
+				envp[next++] = runtime;
+			}
 			if (m->xauthority != NULL) {
 				snprintf(xauthority, sizeof xauthority, "XAUTHORITY=%s", m->xauthority);
-				envp[6] = xauthority;
+				envp[next++] = xauthority;
 			}
 		}
 		hull_access_execute(argv, envp);
@@ -203,7 +215,7 @@ static const hull_cap_entry entries[] = {
 	{ "network.none",       HULL_SUP_NATIVE,   "a DOS machine here has no network", NULL },
 	{ "display.window",     HULL_SUP_NATIVE,
 	  "DOSBox's own window on the X display the run was given, DISPLAY where hull ran; "
-	  "its sound still none", NULL },
+	  "its sound on the user's sound server", NULL },
 	{ "memory",             HULL_SUP_NATIVE,
 	  "DOSBox's memsize, its RAM, 1 to 63 MB; cpus has no DOSBox equivalent, cycles being "
 	  "its speed", NULL },

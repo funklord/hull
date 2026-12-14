@@ -562,6 +562,7 @@ is a DOS command line, run from a batch of hull's.
 | Volumes | `/d` to `/z` as drives, `/h` hull's | `/g` to `/z`, `D:` to `F:` being dosemu2's |
 | CD-ROM | a `dir:` collection, with audio tracks, or an ISO `image:` | a `dir:` collection, data only |
 | Paths | no DOS syntax characters | no spaces either |
+| Window | `(display window)`: DOSBox's own, its sound heard | none |
 | Needs | `dosbox` (Debian packages it) | `dosemu`, built from source on Debian |
 
 **When you want it:** a DOS program, a build tool or a test of one, run

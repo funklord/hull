@@ -5117,6 +5117,17 @@ for dosengine in dosbox dosemu; do
 			xwininfo -display ":$winx" -root -tree 2>/dev/null | grep -q 'Program: *LOOP' ||
 				fail "(display window) gave no DOSBox window on the run's display" \
 					"$(xwininfo -display ":$winx" -root -tree 2>&1 | head -20)"
+			# Heard where it is seen: the windowed DOSBox has the core's
+			# runtime directory, for its sound server, and no forced audio.
+			dosenv=""
+			for p in $(pgrep -x dosbox -u "$(id -u)"); do
+				e=$(tr '\0' '\n' < "/proc/$p/environ" 2>/dev/null)
+				case $e in *"HOME=$XDG_RUNTIME_DIR/hull/dosbox-"*) dosenv=$e ;; esac
+			done
+			cases=$((cases + 1))
+			{ printf '%s\n' "$dosenv" | grep -qx "XDG_RUNTIME_DIR=$XDG_RUNTIME_DIR" &&
+			  ! printf '%s\n' "$dosenv" | grep -q '^SDL_AUDIODRIVER='; } ||
+				fail "(display window) gave DOSBox no runtime directory for its sound" "$dosenv"
 			winid=$("$hull" ps | awk '$3 == "dosbox" {print $1; exit}')
 			timeout 10 "$hull" kill -s KILL "${winid:-none}" > /dev/null 2>&1
 			wait "$winrun" 2>/dev/null
