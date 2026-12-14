@@ -1,3 +1,15 @@
+hull (0.90-019) unstable; urgency=medium
+
+  * hull-gui: Settings offers each kind of machine what its engine takes,
+    an Apple II's model, cards, ROMs and disks, a DOS PC's floppies and
+    discs, a vm's 3D and sound, and nothing it refuses; Details shows an
+    Apple II's and an Audio section.
+  * hull-apple2: the same start every time (--seed), a log of every
+    write the 6502 makes, and memory read by space, main, aux or the
+    6502's view.
+
+ -- Nabeel Sowan <nabeel@vibes.se>  Mon, 14 Dec 2026 20:52:17 +0100
+
 hull (0.90-018) unstable; urgency=medium
 
   * hull-gui on a terminal: a picture in kitty no longer scrolls the
