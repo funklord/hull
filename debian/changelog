@@ -1,3 +1,11 @@
+hull (0.90-018) unstable; urgency=medium
+
+  * hull-gui on a terminal: a picture in kitty no longer scrolls the
+    screen at its right edge, and a machine's screen keeps its shape
+    where the terminal reports its cell (qtty 91dc35f).
+
+ -- Nabeel Sowan <nabeel@vibes.se>  Mon, 14 Dec 2026 19:45:22 +0100
+
 hull (0.90-017) unstable; urgency=medium
 
   * hull-gui's New makes an Apple II from its disk image.
