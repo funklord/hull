@@ -39,14 +39,30 @@
  * the window ends it. --frames ends it after N frames and --screenshot
  * writes the last as a PPM, for a test under SDL's dummy video.
  *
+ * --view SOCKET also serves the game to viewers (hull-gui's Play, over
+ * `hull exec ID -- view`): a viewer that connects to the Unix socket
+ * reads one line, "hull-nes view 1 256 240 rgb", then whole frames of
+ * 256 x 240 x 3 bytes, a frame the same as the last sent not sent again
+ * and a frame dropped rather than queued for a viewer still reading the
+ * last. Each byte a viewer writes is pad 1's buttons as it holds them
+ * (NES_A ... NES_RIGHT), held with the keyboard's and other viewers';
+ * its buttons are let go when it disconnects.
+ *
  * A separate program, because it links the GPL-3 core: hull itself never
  * does.
  */
-#define _POSIX_C_SOURCE 200809L
+#define _GNU_SOURCE
 #include <ctype.h>
+#include <errno.h>
+#include <fcntl.h>
+#include <signal.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/socket.h>
+#include <sys/stat.h>
+#include <sys/un.h>
+#include <unistd.h>
 
 #include <SDL.h>
 
@@ -489,8 +505,115 @@ static int battery_write(nes *m, battery *b)
 	return ok ? 0 : -1;
 }
 
-static int play(nes *m, long frames, const char *screenshot, battery *save)
+/* --view's viewers. */
+enum { VIEWERS = 8, FRAME_BYTES = 256 * 240 * 3 };
+
+typedef struct viewer {
+	int     fd;                 /* -1: a free slot */
+	uint8_t held;               /* its pad 1 buttons */
+	size_t  sent;               /* of the frame under way; FRAME_BYTES: none */
+	size_t  header;             /* of the header line, still to send */
+} viewer;
+
+static const char view_header[] = "hull-nes view 1 256 240 rgb\n";
+
+static int view_listen(const char *path)
 {
+	struct sockaddr_un at;
+	struct stat        st;
+	int                fd;
+
+	if (strlen(path) >= sizeof at.sun_path) {
+		fprintf(stderr, "hull-nes: %s is too long for a socket's path\n", path);
+		return -1;
+	}
+	/* A socket left by a run that was killed; nothing else is removed. */
+	if (lstat(path, &st) == 0 && S_ISSOCK(st.st_mode))
+		unlink(path);
+	memset(&at, 0, sizeof at);
+	at.sun_family = AF_UNIX;
+	memcpy(at.sun_path, path, strlen(path) + 1);
+	fd = socket(AF_UNIX, SOCK_STREAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0);
+	if (fd < 0 || bind(fd, (struct sockaddr *)&at, sizeof at) != 0 || listen(fd, VIEWERS) != 0) {
+		fprintf(stderr, "hull-nes: cannot serve views at %s: %s\n", path, strerror(errno));
+		if (fd >= 0)
+			close(fd);
+		return -1;
+	}
+	return fd;
+}
+
+/* New viewers taken, what each holds read, and the frame sent on to
+ * those that have finished the last. Returns the buttons they hold. */
+static uint8_t view_serve(int listener, viewer *v, const uint8_t *rgb, int changed)
+{
+	uint8_t held = 0;
+	int     fd;
+
+	while (listener >= 0 && (fd = accept4(listener, NULL, NULL, SOCK_NONBLOCK | SOCK_CLOEXEC)) >= 0) {
+		int i = 0;
+		while (i < VIEWERS && v[i].fd >= 0)
+			i++;
+		if (i == VIEWERS) {
+			close(fd);
+			continue;
+		}
+		v[i] = (viewer){ fd, 0, 0, sizeof view_header - 1 };
+	}
+	for (int i = 0; i < VIEWERS; i++) {
+		uint8_t in[64];
+		ssize_t n;
+		int     gone = 0;
+
+		if (v[i].fd < 0)
+			continue;
+		while ((n = read(v[i].fd, in, sizeof in)) > 0)
+			v[i].held = in[n - 1];
+		if (n == 0 || (n < 0 && errno != EAGAIN && errno != EINTR))
+			gone = 1;
+		while (!gone && v[i].header > 0) {
+			n = send(v[i].fd, view_header + sizeof view_header - 1 - v[i].header, v[i].header,
+			         MSG_NOSIGNAL);
+			if (n > 0)
+				v[i].header -= (size_t)n;
+			else if (n < 0 && errno != EAGAIN && errno != EINTR)
+				gone = 1;
+			else
+				break;
+		}
+		/* A new viewer is sent the frame as it stands, changed or not. */
+		if (!gone && v[i].header == 0 && v[i].sent == FRAME_BYTES && changed)
+			v[i].sent = 0;
+		while (!gone && v[i].header == 0 && v[i].sent < FRAME_BYTES) {
+			n = send(v[i].fd, rgb + v[i].sent, FRAME_BYTES - v[i].sent, MSG_NOSIGNAL);
+			if (n > 0)
+				v[i].sent += (size_t)n;
+			else if (n < 0 && errno != EAGAIN && errno != EINTR)
+				gone = 1;
+			else
+				break;
+		}
+		if (gone) {
+			close(v[i].fd);
+			v[i].fd = -1;
+			continue;
+		}
+		held |= v[i].held;
+	}
+	return held;
+}
+
+static int play(nes *m, long frames, const char *screenshot, battery *save, const char *view)
+{
+	static uint8_t rgb[FRAME_BYTES], last[FRAME_BYTES];
+	viewer viewers[VIEWERS];
+	int    listener = -1;
+
+	for (int i = 0; i < VIEWERS; i++)
+		viewers[i].fd = -1;
+	/* A socket that cannot be served costs the views, not the game. */
+	if (view && (listener = view_listen(view)) < 0)
+		view = NULL;
 	static uint32_t picture[256 * 240];
 	static int16_t  samples[2 * 48000];
 	char why[256];
@@ -538,6 +661,7 @@ static int play(nes *m, long frames, const char *screenshot, battery *save)
 	double next = (double)SDL_GetPerformanceCounter() / frequency;
 	int status = 0;
 	long count = 0;
+	uint8_t viewed = 0;
 	for (int running = 1; running && (frames <= 0 || count < frames); count++) {
 		SDL_Event event;
 		while (SDL_PollEvent(&event))
@@ -551,13 +675,30 @@ static int play(nes *m, long frames, const char *screenshot, battery *save)
 		                         | (keys[SDL_SCANCODE_DOWN] ? NES_DOWN : 0)
 		                         | (keys[SDL_SCANCODE_LEFT] ? NES_LEFT : 0)
 		                         | (keys[SDL_SCANCODE_RIGHT] ? NES_RIGHT : 0));
-		nes_input(m, 0, held);
+		nes_input(m, 0, (uint8_t)(held | viewed));
 		if (nes_frame(m, why, sizeof why) < 0) {
 			fprintf(stderr, "hull-nes: the machine stopped: %s\n", why);
 			status = 1;
 			break;
 		}
 		nes_picture(m, picture);
+		if (listener >= 0) {
+			int busy = 0, changed;
+			for (size_t i = 0; i < 256 * 240; i++) {
+				rgb[3 * i]     = (uint8_t)(picture[i] >> 16);
+				rgb[3 * i + 1] = (uint8_t)(picture[i] >> 8);
+				rgb[3 * i + 2] = (uint8_t)picture[i];
+			}
+			/* `last` is what viewers are sent from, so it is not
+			 * changed under one still part-way through it: that frame
+			 * is dropped and the next compared again. */
+			for (int i = 0; i < VIEWERS; i++)
+				busy |= viewers[i].fd >= 0 && viewers[i].sent > 0 && viewers[i].sent < FRAME_BYTES;
+			changed = !busy && memcmp(rgb, last, sizeof rgb) != 0;
+			if (changed)
+				memcpy(last, rgb, sizeof rgb);
+			viewed = view_serve(listener, viewers, last, changed);
+		}
 		if (count % 300 == 299)       /* about five seconds */
 			battery_write(m, save);
 		if (speaker) {
@@ -579,6 +720,13 @@ static int play(nes *m, long frames, const char *screenshot, battery *save)
 	}
 	if (battery_write(m, save) != 0)
 		status = 1;
+	for (int i = 0; i < VIEWERS; i++)
+		if (viewers[i].fd >= 0)
+			close(viewers[i].fd);
+	if (listener >= 0) {
+		close(listener);
+		unlink(view);
+	}
 	if (screenshot) {
 		FILE *f = fopen(screenshot, "wb");
 		if (!f) {
@@ -608,7 +756,7 @@ static int usage(void)
 {
 	fprintf(stderr, "usage: hull-nes [--ram zero|ff] [--open-bus] [--undocumented] [--decimal]\n"
 	                "                [--frame-irq] [--bus-conflicts on|off] ROM\n"
-	                "       hull-nes --window [--frames N] [--screenshot PATH] [flags] ROM\n"
+	                "       hull-nes --window [--frames N] [--screenshot PATH] [--view SOCKET] [flags] ROM\n"
 	                "requests on stdin, one per line; see nes/main.c\n");
 	return 2;
 }
@@ -623,6 +771,7 @@ int main(int argc, char **argv)
 	int window = 0;
 	long frames = 0;
 	const char *screenshot = NULL;
+	const char *view = NULL;
 
 	nes_pins_default(&want);
 	for (i = 1; i < argc && argv[i][0] == '-'; i++) {
@@ -646,6 +795,8 @@ int main(int argc, char **argv)
 				return usage();
 		} else if (!strcmp(flag, "--screenshot") && i + 1 < argc) {
 			screenshot = argv[++i];
+		} else if (!strcmp(flag, "--view") && i + 1 < argc) {
+			view = argv[++i];
 		} else if (!strcmp(flag, "--open-bus")) {
 			want.no_open_bus = 0;
 		} else if (!strcmp(flag, "--undocumented")) {
@@ -681,7 +832,7 @@ int main(int argc, char **argv)
 	if (window) {
 		static battery save;
 		battery_open(m, argv[i], &save);
-		int status = play(m, frames, screenshot, &save);
+		int status = play(m, frames, screenshot, &save, view);
 		free(save.path);
 		nes_free(m);
 		return status;

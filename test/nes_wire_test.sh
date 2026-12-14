@@ -150,6 +150,53 @@ rm -f "$dir/program.sav"
 out=$(play --frames 10 "$rom")
 check "a cartridge with no battery writes none" "$(ls "$dir"/program.sav 2>&1)" 'No such file'
 
+# --view: a viewer on the socket reads the header and whole frames, and
+# what it writes is pad 1. The pad ROM's backdrop is $21 ($64B0FF), and
+# $16 ($B53120) while A is held. view.py reads the next frame's first
+# pixel after each step; a frame the same as the last is not sent, so
+# each step waits for a change.
+"$nes_test" --write-pad-rom "$dir/pad.nes" || { echo "nes_wire_test: no pad ROM" >&2; exit 1; }
+cat > "$dir/view.py" <<'PY'
+import socket, sys
+s = socket.socket(socket.AF_UNIX)
+s.settimeout(10)
+s.connect(sys.argv[1])
+f = s.makefile('rb')
+print(f.readline().decode().strip())
+def frame():
+	data = f.read(256 * 240 * 3)
+	return data[:3].hex() if len(data) == 256 * 240 * 3 else 'short'
+for step in sys.argv[2:]:
+	if step == 'read':
+		print(frame())
+	elif step.startswith('until='):
+		seen = frame()
+		while seen not in (step[6:], 'short'):
+			seen = frame()
+		print(seen)
+	elif step == 'close':
+		s.close()
+		break
+	else:
+		s.send(bytes([int(step)]))
+PY
+SDL_VIDEODRIVER=dummy SDL_AUDIODRIVER=dummy timeout 60 "$hull_nes" --window --frames 900 \
+	--view "$dir/view.sock" "$dir/pad.nes" > /dev/null 2>&1 &
+pid=$!
+tries=0
+until [ -S "$dir/view.sock" ] || [ "$tries" -ge 50 ]; do tries=$((tries + 1)); sleep 0.1; done
+out=$(timeout 20 python3 -I "$dir/view.py" "$dir/view.sock" read 1 read 0 read 2>&1)
+check "a viewer is told what it will be sent" "$out" '^hull-nes view 1 256 240 rgb$'
+check "and sent the frame as it stands" "$(printf '%s\n' "$out" | sed -n 2p)" '^64b0ff$'
+check "a button it holds is pad 1's" "$(printf '%s\n' "$out" | sed -n 3p)" '^b53120$'
+check "and let go, is let go" "$(printf '%s\n' "$out" | sed -n 4p)" '^64b0ff$'
+out=$(timeout 20 python3 -I "$dir/view.py" "$dir/view.sock" read 1 read close 2>&1)
+out=$(timeout 20 python3 -I "$dir/view.py" "$dir/view.sock" until=64b0ff 2>&1)
+check "a viewer that goes holding a button lets it go" "$(printf '%s\n' "$out" | tail -n 1)" '^64b0ff$'
+kill -TERM "$pid" 2>/dev/null
+wait "$pid"
+check "the socket is removed when the game ends" "$(ls "$dir"/view.sock 2>&1)" 'No such file'
+
 # Installed (make install-nes): hull-nes beside a copy of its core, as in
 # HULL_LIBEXEC, loads that copy by $ORIGIN, not the build tree's.
 core=$(ldd "$abs_nes" | awk '$1 == "MesenCore.so" { print $3 }')

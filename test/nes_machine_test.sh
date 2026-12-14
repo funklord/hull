@@ -104,6 +104,45 @@ check "with the core's runtime directory, for its sound" "$seen" "^XDG_RUNTIME_D
 check "and SDL's audio not forced to dummy" "$(printf '%s\n' "$seen" | grep -c '^SDL_AUDIODRIVER=') $seen" '^0 '
 check "on the run's display" "$seen" '^DISPLAY=:0$'
 
+# `hull exec ID -- view`: a running machine's picture and pad 1, through
+# the core -- what hull-gui's Play reads. The pad ROM's backdrop is
+# $64B0FF, $B53120 while A is held.
+"$nes_test" --write-pad-rom "$dir/game/pad.nes" || { echo "nes_machine_test: no pad ROM" >&2; exit 1; }
+printf '(machine (backend nes) (source "dir:./game") (command "pad.nes" "--frames" "1800"))\n' > "$dir/viewed.conf"
+(cd "$dir" && XDG_RUNTIME_DIR=$dir/run HULL_CORE_IDLE=1 PATH=$dir/bin:$PATH \
+	exec timeout 60 "$hull" run -f "$dir/viewed.conf" > /dev/null 2>&1) &
+viewed=$!
+id=""
+tries=0
+while [ -z "$id" ] && [ "$tries" -lt 50 ]; do
+	id=$(cd "$dir" && XDG_RUNTIME_DIR=$dir/run timeout 10 "$hull" ps 2>/dev/null |
+	     awk '$3 == "nes" && /running/ { print $1; exit }')
+	tries=$((tries + 1))
+	[ -n "$id" ] || sleep 0.1
+done
+cat > "$dir/view.py" <<'PY'
+import subprocess, sys
+p = subprocess.Popen(sys.argv[1:], stdin=subprocess.PIPE, stdout=subprocess.PIPE)
+print(p.stdout.readline().decode().strip())
+def frame():
+	data = p.stdout.read(256 * 240 * 3)
+	return data[:3].hex() if len(data) == 256 * 240 * 3 else 'short'
+print(frame())
+p.stdin.write(b'\x01'); p.stdin.flush()
+print(frame())
+p.stdin.write(b'\x00'); p.stdin.flush()
+print(frame())
+p.kill()
+PY
+out=$(cd "$dir" && XDG_RUNTIME_DIR=$dir/run timeout 30 python3 -I "$dir/view.py" "$hull" exec "$id" -- view 2>&1)
+check "hull exec ID -- view gives the machine's picture" "$(printf '%s\n' "$out" | head -n 2 | tr '\n' ' ')" \
+	'^hull-nes view 1 256 240 rgb 64b0ff $'
+check "and what it is sent is pad 1" "$(printf '%s\n' "$out" | sed -n '3,4p' | tr '\n' ' ')" '^b53120 64b0ff $'
+out=$(cd "$dir" && XDG_RUNTIME_DIR=$dir/run timeout 30 "$hull" exec "$id" -- ls 2>&1; echo "status $?")
+check "any other command is refused, saying what there is" "$out" '`view` is its picture and pad 1'
+(cd "$dir" && XDG_RUNTIME_DIR=$dir/run timeout 30 "$hull" stop "$id" > /dev/null 2>&1)
+wait "$viewed"
+
 out=$(cd "$dir" && XDG_RUNTIME_DIR=$dir/run timeout 30 "$hull" ps 2>&1)
 check "no nes machine is left running" "$(printf '%s\n' "$out" | grep -c ' nes .*running') $out" '^0 '
 

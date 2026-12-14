@@ -161,6 +161,32 @@ static size_t build_battery(uint8_t *rom)
 	return len;
 }
 
+/*
+ * NROM whose backdrop shows pad 1's A, for hull-nes --view: each vblank
+ * it reads the pad and writes $3F00 -- $16 while A is held, $21 when not.
+ *
+ *   8000 2C 02 20 10 FB      BIT $2002 / BPL, twice: the PPU warms up
+ *   800A 2C 02 20 10 FB      loop: wait for vblank
+ *   800F A9 01 8D 16 40 A9 00 8D 16 40   strobe the pad
+ *   8019 AD 16 40 29 01      LDA $4016 / AND #1: A
+ *   801E F0 04 A2 16 D0 02 A2 21          X = A ? $16 : $21
+ *   8026 A9 3F 8D 06 20 A9 00 8D 06 20   $2006 = $3F00
+ *   8030 8E 07 20            STX $2007
+ *   8033 A9 00 8D 06 20 8D 06 20         $2006 = 0, the backdrop shown
+ *   803B 4C 0A 80            JMP loop
+ */
+static const uint8_t pad_program[] = {
+	0x2c, 0x02, 0x20, 0x10, 0xfb, 0x2c, 0x02, 0x20, 0x10, 0xfb,
+	0x2c, 0x02, 0x20, 0x10, 0xfb,
+	0xa9, 0x01, 0x8d, 0x16, 0x40, 0xa9, 0x00, 0x8d, 0x16, 0x40,
+	0xad, 0x16, 0x40, 0x29, 0x01,
+	0xf0, 0x04, 0xa2, 0x16, 0xd0, 0x02, 0xa2, 0x21,
+	0xa9, 0x3f, 0x8d, 0x06, 0x20, 0xa9, 0x00, 0x8d, 0x06, 0x20,
+	0x8e, 0x07, 0x20,
+	0xa9, 0x00, 0x8d, 0x06, 0x20, 0x8d, 0x06, 0x20,
+	0x4c, 0x0a, 0x80
+};
+
 /* A one-bank NROM image with `code` at $8000 and every vector there. */
 static size_t build_nrom(uint8_t *rom, const uint8_t *code, size_t n)
 {
@@ -312,12 +338,16 @@ int main(int argc, char **argv)
 	size_t len = build_rom(rom);
 
 	/* `nes_test --write-rom PATH`: the program, for the wire test;
-	 * --write-battery-rom PATH the battery cartridge. */
-	if (argc == 3 && (!strcmp(argv[1], "--write-rom") || !strcmp(argv[1], "--write-battery-rom"))) {
+	 * --write-battery-rom PATH the battery cartridge, --write-pad-rom
+	 * PATH the one whose backdrop shows pad 1's A. */
+	if (argc == 3 && (!strcmp(argv[1], "--write-rom") || !strcmp(argv[1], "--write-battery-rom") ||
+	                  !strcmp(argv[1], "--write-pad-rom"))) {
 		static uint8_t battery[16 + 2 * 16384];
 		const uint8_t *image = rom;
 		if (!strcmp(argv[1], "--write-battery-rom"))
 			len = build_battery(battery), image = battery;
+		if (!strcmp(argv[1], "--write-pad-rom"))
+			len = build_nrom(rom, pad_program, sizeof pad_program);
 		FILE *f = fopen(argv[2], "wb");
 		if (!f || fwrite(image, 1, len, f) != len || fclose(f) != 0)
 			return 1;

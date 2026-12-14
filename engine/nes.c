@@ -26,7 +26,9 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/prctl.h>
+#include <sys/socket.h>
 #include <sys/stat.h>
+#include <sys/un.h>
 #include <sys/wait.h>
 #include <time.h>
 #include <unistd.h>
@@ -55,6 +57,14 @@ struct hull_machine {
 	pthread_cond_t   done_cond;
 	int              done;
 	int              paused;
+};
+
+/* `hull exec ID -- view`: a connection to hull-nes's view socket. */
+struct hull_stream {
+	hull_machine *machine;
+	hull_core    *core;
+	int           socket;
+	pthread_t     thread;
 };
 
 static hull_status fail(hull_error *error, hull_status code, const char *detail)
@@ -206,6 +216,8 @@ static void remove_dir(hull_machine *m)
 		return;
 	snprintf(path, sizeof path, "%s/emulator.log", m->dir);
 	unlink(path);
+	snprintf(path, sizeof path, "%s/view.sock", m->dir);
+	unlink(path);
 	rmdir(m->dir);
 	m->dir[0] = '\0';
 }
@@ -341,7 +353,23 @@ static void exec_child(const hull_machine *m)
 			envp[next++] = xauthority;
 		}
 	}
-	hull_access_execute(m->argv, envp);
+	/* --view: the game served to viewers, `hull exec ID -- view`, on a
+	 * socket in the engine's own directory. */
+	{
+		char  view[4200 + 16];
+		char *args[MAX_ARGS + 3u];
+		unsigned n = 0u;
+
+		snprintf(view, sizeof view, "%s/view.sock", m->dir);
+		args[n++] = m->argv[0];
+		args[n++] = m->argv[1];
+		args[n++] = "--view";
+		args[n++] = view;
+		for (unsigned i = 2u; i < MAX_ARGS && m->argv[i] != NULL; i++)
+			args[n++] = m->argv[i];
+		args[n] = NULL;
+		hull_access_execute(args, envp);
+	}
 }
 
 static hull_status nes_start(hull_core *core, hull_machine *m, hull_error *error)
@@ -502,6 +530,124 @@ static const hull_cap_entry entries[] = {
 
 static const char *const classes[] = { "console", NULL };
 
+static void *deliver_view(void *arg)
+{
+	hull_stream *st = arg;
+	uint8_t      buffer[65536];
+	ssize_t      n;
+
+	while ((n = read(st->socket, buffer, sizeof buffer)) > 0 || (n < 0 && errno == EINTR))
+		if (n > 0)
+			host->on_data(st->core, st, 1, buffer, (size_t)n);
+	host->on_exit(st->core, st->machine, st, 0, 0);
+	return NULL;
+}
+
+/* `view` alone: nothing of hull's runs in a NES to run a command. The
+ * socket is hull-nes's, made a moment after it starts, so it is waited
+ * for a little. */
+static hull_status nes_exec(hull_core *core, hull_machine *m, hull_buf spec, hull_stream **out,
+                            hull_error *error)
+{
+	hull_sexpr_doc     doc;
+	hull_sexpr_form    message, argv, word;
+	char              *words[2] = { NULL, NULL };
+	unsigned           count = 0u;
+	int                asked, fd = -1;
+	struct sockaddr_un at;
+	hull_stream       *st;
+
+	if (hull_sexpr_open(&doc, spec.data, spec.len, HULL_SEXPR_CANONICAL, NULL) == HULL_SEXPR_OK &&
+	    hull_sexpr_first(&doc, &message) && hull_access_find(&doc, &message, "argv", &argv)) {
+		hull_sexpr_child(&doc, &argv, &word);
+		while (count < 2u && hull_sexpr_next(&doc, &word, &word))
+			words[count++] = hull_access_text(&doc, &word);
+	}
+	asked = count == 1u && words[0] != NULL && strcmp(words[0], "view") == 0;
+	for (unsigned i = 0u; i < count; i++)
+		free(words[i]);
+	if (!asked)
+		return fail(error, HULL_ERR_UNSUPPORTED, "nothing of hull's runs in a NES to run a "
+		            "command: `view` is its picture and pad 1, the one thing there is");
+	memset(&at, 0, sizeof at);
+	at.sun_family = AF_UNIX;
+	pthread_mutex_lock(&m->lock);
+	if (m->done || m->pid <= 0 ||
+	    (size_t)snprintf(at.sun_path, sizeof at.sun_path, "%s/view.sock", m->dir) >= sizeof at.sun_path) {
+		int gone = m->done || m->pid <= 0;
+
+		pthread_mutex_unlock(&m->lock);
+		return fail(error, gone ? HULL_ERR_GONE : HULL_ERR_RUNTIME, gone ?
+		            "the machine is not running" : "the view's socket path is too long");
+	}
+	pthread_mutex_unlock(&m->lock);
+	for (int tries = 0; tries < 50; tries++) {
+		struct timespec pause = { 0, POLL_NS };
+
+		if ((fd = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0)) < 0)
+			break;
+		if (connect(fd, (struct sockaddr *)&at, sizeof at) == 0)
+			break;
+		close(fd);
+		fd = -1;
+		nanosleep(&pause, NULL);
+	}
+	if (fd < 0)
+		return fail(error, HULL_ERR_GONE, "hull-nes serves no view: it is not running, or too old");
+	if ((st = calloc(1u, sizeof *st)) == NULL) {
+		close(fd);
+		return fail(error, HULL_ERR_INTERNAL, "out of memory");
+	}
+	st->machine = m;
+	st->core    = core;
+	st->socket  = fd;
+	if (pthread_create(&st->thread, NULL, deliver_view, st) != 0) {
+		close(fd);
+		free(st);
+		return fail(error, HULL_ERR_INTERNAL, "the view's thread could not start");
+	}
+	*out = st;
+	return HULL_OK;
+}
+
+static hull_status nes_stream_write(hull_core *core, hull_stream *st, const uint8_t *data,
+                                    size_t length, hull_error *error)
+{
+	(void)core;
+	while (length > 0u) {
+		ssize_t n = send(st->socket, data, length, MSG_NOSIGNAL);
+
+		if (n < 0 && errno == EINTR)
+			continue;
+		if (n <= 0)
+			return fail(error, HULL_ERR_GONE, "the machine is not running");
+		data += n;
+		length -= (size_t)n;
+	}
+	return HULL_OK;
+}
+
+/* A viewer's input ending ends nothing: it may still be watching, and
+ * hull-nes takes a closed input for a viewer gone. */
+static hull_status nes_stream_eof(hull_core *core, hull_stream *st, hull_error *error)
+{
+	(void)core;
+	(void)st;
+	(void)error;
+	return HULL_OK;
+}
+
+static hull_status nes_stream_close(hull_core *core, hull_stream *st, hull_error *error)
+{
+	(void)core;
+	(void)error;
+	shutdown(st->socket, SHUT_RDWR);
+	pthread_join(st->thread, NULL);
+	close(st->socket);
+	free(st);
+	return HULL_OK;
+}
+
 static const hull_capabilities caps = {
 	.struct_size    = sizeof (hull_capabilities),
 	.engine_name    = "nes",
@@ -523,6 +669,10 @@ static const hull_engine_ops ops = {
 	.signal      = nes_signal,
 	.stats       = nes_stats,
 	.pause       = nes_pause,
+	.exec         = nes_exec,
+	.stream_write = nes_stream_write,
+	.stream_eof   = nes_stream_eof,
+	.stream_close = nes_stream_close,
 };
 
 static const hull_engine engine = {
