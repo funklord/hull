@@ -129,6 +129,29 @@ int main(int argc, char **argv)
 		check(view.pad() == 0x00, "a key that is no button is not the pad's");
 	}
 
+	/* Under qtty: a printable comes as its text alone, key code 0, and a
+	 * release is made up at once after every press. */
+	{
+		app.setProperty("hull_tui", true);
+		nes_view view(hull, QStringLiteral("qtty"));
+		QString  why;
+
+		view.open(&why);
+		wait_for([&] { return view.frames() == 1; }, 5000);
+		{
+			QKeyEvent press(QEvent::KeyPress, 0, Qt::NoModifier, QStringLiteral("x"));
+			QApplication::sendEvent(&view, &press);
+		}
+		check(view.pad() == 0x01, "x as text alone is A");
+		{
+			QKeyEvent release(QEvent::KeyRelease, 0, Qt::NoModifier, QStringLiteral("x"));
+			QApplication::sendEvent(&view, &release);
+		}
+		check(view.pad() == 0x01, "and qtty's made-up release does not let it go");
+		check(wait_for([&] { return view.pad() == 0x00; }, 1500), "the hold does");
+		app.setProperty("hull_tui", false);
+	}
+
 	std::printf("nes_view_test: %d cases, %d failed\n", cases, failures);
 	return failures == 0 ? 0 : 1;
 }

@@ -29,11 +29,17 @@ public:
 	quint8  pad() const { return sent; }
 	QImage  picture() const { return frame; }
 
+signals:
+	/* The view's stream ended: the machine stopped, or hull could not
+	 * reach it. */
+	void ended();
+
 protected:
 	void paintEvent(QPaintEvent *event) override;
 	void keyPressEvent(QKeyEvent *event) override;
 	void keyReleaseEvent(QKeyEvent *event) override;
 	void focusOutEvent(QFocusEvent *event) override;
+	void showEvent(QShowEvent *event) override;
 	bool focusNextPrevChild(bool next) override;
 
 private:

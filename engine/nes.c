@@ -57,6 +57,8 @@ struct hull_machine {
 	pthread_cond_t   done_cond;
 	int              done;
 	int              paused;
+	char            *ssh_dir;          /* (ssh true): the core's material and the door's */
+	char             sshd[64];
 };
 
 /* `hull exec ID -- view`: a connection to hull-nes's view socket. */
@@ -64,6 +66,7 @@ struct hull_stream {
 	hull_machine *machine;
 	hull_core    *core;
 	int           socket;
+	pid_t         child;    /* a door's sshd, or 0 */
 	pthread_t     thread;
 };
 
@@ -82,6 +85,7 @@ static void release(hull_machine *m)
 	free(m->root);
 	free(m->display);
 	free(m->xauthority);
+	free(m->ssh_dir);
 	for (unsigned i = 0u; i < MAX_ARGS; i++)
 		free(m->argv[i]);
 	pthread_mutex_destroy(&m->lock);
@@ -241,6 +245,74 @@ static const char *make_dir(hull_machine *m)
 	return NULL;
 }
 
+/* (ssh true): the host's OpenSSH found and door.conf written beside the
+ * core's material, its one command hull-tui's view of the game, as a pc
+ * machine's door is its serial console: NULL, or why not. */
+static const char *read_door(hull_machine *m, const hull_sexpr_doc *doc)
+{
+	static const char *const places[] = { "/usr/sbin/sshd", "/usr/local/sbin/sshd", "/sbin/sshd",
+	                                      NULL };
+	hull_sexpr_form top;
+	const char     *runtime = getenv("XDG_RUNTIME_DIR");
+	const char     *id;
+	char            self[4096];
+	char            gui[4200];
+	char            path[4400];
+	ssize_t         n = readlink("/proc/self/exe", self, sizeof self - 1u);
+	char           *slash;
+	FILE           *conf;
+	int             fd;
+
+	if (!hull_sexpr_first(doc, &top) ||
+	    (m->ssh_dir = hull_access_value(doc, &top, "ssh_dir")) == NULL)
+		return NULL;
+	for (const char *const *place = places; *place != NULL && m->sshd[0] == '\0'; place++)
+		if (access(*place, X_OK) == 0)
+			snprintf(m->sshd, sizeof m->sshd, "%s", *place);
+	if (m->sshd[0] == '\0')
+		return "(ssh true) on a nes machine is the host's OpenSSH in front of the game, and this "
+		       "host has no sshd: its openssh-server package gives one";
+	if (n <= 0 || runtime == NULL || strpbrk(runtime, "\"\\\n") != NULL)
+		return "(ssh true): the door's command cannot be written";
+	self[n] = '\0';
+	if (strpbrk(self, "\"\\\n") != NULL || (slash = strrchr(self, '/')) == NULL)
+		return "(ssh true): hull's path cannot go in the door's command";
+	/* hull-gui beside hull, as hull finds its other parts. */
+	snprintf(gui, sizeof gui, "%.*s/hull-gui", (int)(slash - self), self);
+	if (access(gui, X_OK) != 0)
+		return "(ssh true) on a nes machine opens hull-tui's view of the game, and there is no "
+		       "hull-gui beside hull: the hull-gui package, or `make gui`, gives one";
+	id = strrchr(m->ssh_dir, '/');
+	id = id != NULL ? id + 1 : m->ssh_dir;
+	snprintf(path, sizeof path, "%s/door.conf", m->ssh_dir);
+	if ((fd = open(path, O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC | O_NOFOLLOW, 0400)) < 0 ||
+	    (conf = fdopen(fd, "w")) == NULL) {
+		if (fd >= 0)
+			close(fd);
+		return "(ssh true): the door's configuration cannot be written";
+	}
+	/* The one command, with nothing else the host's sshd could give:
+	 * this is a door to a game, not a login to the host. */
+	fprintf(conf, "HostKey %s/host_key\n"
+	        "AuthorizedKeysFile %s/authorized_keys\n"
+	        "PidFile none\n"
+	        "UsePAM no\n"
+	        "StrictModes no\n"
+	        "PubkeyAuthentication yes\n"
+	        "PasswordAuthentication no\n"
+	        "KbdInteractiveAuthentication no\n"
+	        "AllowTcpForwarding no\n"
+	        "AllowStreamLocalForwarding no\n"
+	        "AllowAgentForwarding no\n"
+	        "X11Forwarding no\n"
+	        "PermitTunnel no\n"
+	        "PermitUserRC no\n"
+	        "PermitUserEnvironment no\n"
+	        "ForceCommand exec env XDG_RUNTIME_DIR=\"%s\" \"%s\" --hull \"%s\" --tui --play %s\n",
+	        m->ssh_dir, m->ssh_dir, runtime, gui, self, id);
+	return fclose(conf) == 0 ? NULL : "(ssh true): the door's configuration cannot be written";
+}
+
 static hull_status nes_create(hull_core *core, hull_buf plan, hull_machine **out,
                               hull_error *error)
 {
@@ -259,7 +331,7 @@ static hull_status nes_create(hull_core *core, hull_buf plan, hull_machine **out
 	m->pid  = -1;
 	pthread_mutex_init(&m->lock, NULL);
 	pthread_cond_init(&m->done_cond, NULL);
-	if ((reason = read_plan(m, &doc, &machine)) == NULL)
+	if ((reason = read_plan(m, &doc, &machine)) == NULL && (reason = read_door(m, &doc)) == NULL)
 		reason = make_dir(m);
 	if (reason != NULL) {
 		snprintf(said, sizeof said, "%s", reason);
@@ -467,8 +539,13 @@ static hull_status nes_signal(hull_core *core, hull_machine *m, hull_stream *str
                               hull_error *error)
 {
 	(void)core;
-	if (stream != NULL)
-		return fail(error, HULL_ERR_UNSUPPORTED, "a nes machine has no commands but its game");
+	(void)error;
+	/* A signal to a stream -- a view, the door -- ends it; the game goes
+	 * on, as a pc's does when its console is let go. */
+	if (stream != NULL) {
+		shutdown(stream->socket, SHUT_RDWR);
+		return HULL_OK;
+	}
 	pthread_mutex_lock(&m->lock);
 	if (!m->done && m->pid > 0)
 		kill(m->pid, signum);
@@ -517,6 +594,11 @@ static const hull_cap_entry entries[] = {
 	{ "workdir",            HULL_SUP_EMULATED,
 	  "a NES has no directories of its own: hull-nes runs in the machine's", NULL },
 	{ "network.none",       HULL_SUP_NATIVE,   "a NES has no network", NULL },
+	{ "ssh",                HULL_SUP_EMULATED,
+	  "the host's OpenSSH in front of the game: `ssh NAME.hull` opens hull-tui's view of it on "
+	  "the terminal, the keyboard pad 1; the machine's name and host key as on every engine, "
+	  "the user logging in as the host's user; nothing else, no sftp, no forwarding. Refused "
+	  "where the host has no sshd", NULL },
 	{ "display.window",     HULL_SUP_NATIVE,
 	  "hull-nes's window on the X display the run was given, the keyboard pad 1, its sound "
 	  "on the user's sound server", NULL },
@@ -610,6 +692,71 @@ static hull_status nes_exec(hull_core *core, hull_machine *m, hull_buf spec, hul
 	return HULL_OK;
 }
 
+/* The host's sshd on one end of a new socket, `sshd -i`, as inetd would
+ * run it: the other end, or -1. The user's own, so it logs in the user
+ * alone, and its configuration is the door's. */
+static int open_door(const hull_machine *m, pid_t *child)
+{
+	int  pair[2];
+	char conf[4400];
+
+	snprintf(conf, sizeof conf, "%s/door.conf", m->ssh_dir);
+	if (socketpair(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0, pair) != 0)
+		return -1;
+	*child = fork();
+	if (*child < 0) {
+		close(pair[0]);
+		close(pair[1]);
+		return -1;
+	}
+	if (*child == 0) {
+		int null = open("/dev/null", O_WRONLY);
+
+		if (null < 0 || dup2(pair[1], 0) < 0 || dup2(pair[1], 1) < 0 || dup2(null, 2) < 0 ||
+		    setsid() < 0)
+			_exit(126);
+		close_range(3u, ~0u, 0);
+		execl(m->sshd, m->sshd, "-i", "-f", conf, (char *)NULL);
+		_exit(127);
+	}
+	close(pair[1]);
+	return pair[0];
+}
+
+/* Port 22, the door, where the machine has one: a NES has no other port. */
+static hull_status nes_dial(hull_core *core, hull_machine *m, uint16_t port, hull_stream **out,
+                            hull_error *error)
+{
+	hull_stream *st;
+	pid_t        child = 0;
+	int          fd;
+
+	if (port != 22u || m->ssh_dir == NULL)
+		return fail(error, HULL_ERR_GONE, port == 22u ? "this machine has no door: (ssh true)" :
+		            "a NES has no port but (ssh true)'s 22");
+	if ((fd = open_door(m, &child)) < 0)
+		return fail(error, HULL_ERR_RUNTIME, "the door's sshd could not be started");
+	if ((st = calloc(1u, sizeof *st)) == NULL) {
+		close(fd);
+		kill(child, SIGKILL);
+		waitpid(child, NULL, 0);
+		return fail(error, HULL_ERR_INTERNAL, "out of memory");
+	}
+	st->machine = m;
+	st->core    = core;
+	st->socket  = fd;
+	st->child   = child;
+	if (pthread_create(&st->thread, NULL, deliver_view, st) != 0) {
+		close(fd);
+		kill(child, SIGKILL);
+		waitpid(child, NULL, 0);
+		free(st);
+		return fail(error, HULL_ERR_INTERNAL, "the connection's thread could not start");
+	}
+	*out = st;
+	return HULL_OK;
+}
+
 static hull_status nes_stream_write(hull_core *core, hull_stream *st, const uint8_t *data,
                                     size_t length, hull_error *error)
 {
@@ -628,12 +775,13 @@ static hull_status nes_stream_write(hull_core *core, hull_stream *st, const uint
 }
 
 /* A viewer's input ending ends nothing: it may still be watching, and
- * hull-nes takes a closed input for a viewer gone. */
+ * hull-nes takes a closed input for a viewer gone. A door's is sshd's. */
 static hull_status nes_stream_eof(hull_core *core, hull_stream *st, hull_error *error)
 {
 	(void)core;
-	(void)st;
 	(void)error;
+	if (st->child > 0)
+		shutdown(st->socket, SHUT_WR);
 	return HULL_OK;
 }
 
@@ -644,6 +792,10 @@ static hull_status nes_stream_close(hull_core *core, hull_stream *st, hull_error
 	shutdown(st->socket, SHUT_RDWR);
 	pthread_join(st->thread, NULL);
 	close(st->socket);
+	if (st->child > 0) {
+		kill(st->child, SIGTERM);
+		waitpid(st->child, NULL, 0);
+	}
 	free(st);
 	return HULL_OK;
 }
@@ -673,6 +825,7 @@ static const hull_engine_ops ops = {
 	.stream_write = nes_stream_write,
 	.stream_eof   = nes_stream_eof,
 	.stream_close = nes_stream_close,
+	.dial         = nes_dial,
 };
 
 static const hull_engine engine = {

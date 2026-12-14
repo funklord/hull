@@ -11,6 +11,11 @@ hull-gui, hull-tui \- manage hull's machines from one window, on the desktop or 
 .B hull-tui
 .RI [ FILE ...]
 .br
+.B hull-gui
+.RB [ \-\-tui ]
+.B \-\-play
+.I ID
+.br
 .B hull-gui \-\-version
 .SH DESCRIPTION
 .B hull-gui
@@ -47,6 +52,16 @@ draw on the terminal.
 .TP
 .B \-\-gui
 draw on the desktop.
+.TP
+.BI \-\-play " ID"
+a running NES machine's game as the whole window, the keyboard its pad
+(the arrows, X for A, Z for B, Enter for Start, Space for Select),
+Escape to close. On a terminal a key is held a moment, as a terminal
+says nothing of letting a key go. It is what
+.B ssh
+.IB ID .hull
+opens on a nes machine with
+.BR "(ssh true)" .
 .SH ENVIRONMENT
 .TP
 .B HULL_THEME

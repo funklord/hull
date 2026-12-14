@@ -613,7 +613,9 @@ an instruction at a time and reads its whole state.
 | Scripted | `(command "GAME.nes" --frames 600 --screenshot end.ppm)`: played that long, its last picture written in the directory |
 | Mappers | NROM, MMC1, UxROM and CNROM are held by the tests; Mesen plays the rest |
 | Held to | nestest, instruction by instruction, and blargg's CPU and PPU timing ROMs (`make check-nes`) |
-| Refused | network, volumes, ports, SSH, `hull exec` |
+| Over ssh | `(ssh true)`: `ssh NAME.hull` plays it on your terminal, drawn by hull-tui, Escape to leave; needs the host's sshd and hull-gui |
+| Watched | `hull exec ID -- view` streams its frames and takes pad 1; hull-gui's Screen tab plays it, and `hull-gui --play ID` |
+| Refused | network, volumes, ports, any other `hull exec` |
 
 ## android-emulator — an Android phone
 

@@ -2,6 +2,7 @@
 
 #include "nes_view.h"
 
+#include <QApplication>
 #include <QKeyEvent>
 #include <QPainter>
 #include <QProcess>
@@ -13,9 +14,17 @@ constexpr int frame_bytes = 256 * 240 * 3;
 const char    header[] = "hull-nes view 1 256 240 rgb";
 
 /* A key's button, its bit in pad 1 (nes/nes.h's NES_A ... NES_RIGHT), or
- * -1: the window's own keys stay the window's. */
-int button(int key)
+ * -1: the window's own keys stay the window's. qtty gives a typed
+ * printable as its text alone, the key code 0, so that is read too. */
+int button(const QKeyEvent *event)
 {
+	int key = event->key();
+
+	if (key == 0 && event->text().size() == 1) {
+		const QChar c = event->text().at(0).toLower();
+		key = c == QLatin1Char('x') ? Qt::Key_X : c == QLatin1Char('z') ? Qt::Key_Z :
+		      c == QLatin1Char(' ') ? Qt::Key_Space : 0;
+	}
 	switch (key) {
 	case Qt::Key_X:      return 0;          /* A */
 	case Qt::Key_Z:      return 1;          /* B */
@@ -65,6 +74,7 @@ bool nes_view::open(QString *why)
 	view = new QProcess(this);
 	view->setStandardErrorFile(QProcess::nullDevice());
 	connect(view, &QProcess::readyReadStandardOutput, this, &nes_view::read_frames);
+	connect(view, &QProcess::finished, this, &nes_view::ended);
 	view->start(hull, { QStringLiteral("exec"), id, QStringLiteral("--"), QStringLiteral("view") });
 	if (!view->waitForStarted(5000)) {
 		if (why != nullptr)
@@ -119,8 +129,13 @@ void nes_view::paintEvent(QPaintEvent *)
 
 void nes_view::keyPressEvent(QKeyEvent *event)
 {
-	const int b = button(event->key());
+	const int b = button(event);
 
+	/* Escape closes a view that is a window of its own, `--play`'s. */
+	if (b < 0 && event->key() == Qt::Key_Escape && isWindow()) {
+		close();
+		return;
+	}
 	if (b < 0) {
 		QWidget::keyPressEvent(event);
 		return;
@@ -137,15 +152,18 @@ void nes_view::keyPressEvent(QKeyEvent *event)
 
 void nes_view::keyReleaseEvent(QKeyEvent *event)
 {
-	const int b = button(event->key());
+	const int b = button(event);
 
 	if (b < 0) {
 		QWidget::keyReleaseEvent(event);
 		return;
 	}
 	/* A desktop's autorepeat is a release and a press together; only a
-	 * real release lets go, and says releases are reported here. */
-	if (event->isAutoRepeat())
+	 * real release lets go, and says releases are reported here. Under
+	 * qtty none is real: a terminal reports none, and qtty makes one up
+	 * right after each press (its section 5.5), which would end every
+	 * press before the game had read it. */
+	if (event->isAutoRepeat() || qApp->property("hull_tui").toBool())
 		return;
 	releases = true;
 	expiry->stop();
@@ -158,6 +176,14 @@ void nes_view::focusOutEvent(QFocusEvent *event)
 	held = 0;
 	send_pad();
 	QWidget::focusOutEvent(event);
+}
+
+/* The keyboard is the pad's from the start: a window of its own, as
+ * `--play`'s under qtty, is given the focus only once shown. */
+void nes_view::showEvent(QShowEvent *event)
+{
+	QWidget::showEvent(event);
+	setFocus();
 }
 
 /* Arrows and Tab are the pad's while the game has the focus. */

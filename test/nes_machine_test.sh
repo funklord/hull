@@ -143,6 +143,102 @@ check "any other command is refused, saying what there is" "$out" '`view` is its
 (cd "$dir" && XDG_RUNTIME_DIR=$dir/run timeout 30 "$hull" stop "$id" > /dev/null 2>&1)
 wait "$viewed"
 
+# (ssh true): `ssh NAME.hull` opens hull-tui's view of the game on the
+# ssh terminal, through `hull proxy-ssh` and the host's sshd as the door,
+# as pc_test drives a PC's. On a pseudo-terminal of the test's own, `x`
+# typed as a terminal repeats it: the pad ROM's backdrop must change
+# while it is held and come back after. The colours are whatever qtty
+# makes of $64B0FF and $B53120 for this terminal, so they are compared,
+# not named.
+if [ -x /usr/sbin/sshd ] && command -v ssh > /dev/null && command -v ssh-keygen > /dev/null &&
+   [ -x "$(dirname "$hull")/hull-gui" ]; then
+	mkdir -p "$dir/home/.ssh" "$dir/data"
+	chmod 700 "$dir/home" "$dir/home/.ssh"
+	ssh-keygen -q -t ed25519 -N '' -f "$dir/home/.ssh/id_ed25519"
+	printf '(machine (backend nes) (source "dir:./game") (ssh true) (command "pad.nes" "--frames" "3600"))\n' \
+		> "$dir/door.conf"
+	# The core keeps a host key in memory only, so a tmpfs of the user's.
+	door_run=$(mktemp -d /dev/shm/hull-nes.XXXXXX)
+	(cd "$dir" && HOME=$dir/home XDG_DATA_HOME=$dir/data XDG_RUNTIME_DIR=$door_run HULL_CORE_IDLE=1 \
+		PATH=$dir/bin:$PATH exec timeout 120 "$hull" run -f "$dir/door.conf" > "$dir/door.out" 2>&1) &
+	doored=$!
+	pub=""
+	tries=0
+	while [ -z "$pub" ] && [ "$tries" -lt 50 ]; do
+		pub=$(find "$dir/data/hull/machines" -name host_key.pub 2>/dev/null | head -n 1)
+		tries=$((tries + 1))
+		[ -n "$pub" ] || sleep 0.2
+	done
+	id=$(basename "$(dirname "$pub")")
+	printf '%s.hull %s\n' "$id" "$(cut -d' ' -f1,2 "$pub")" > "$dir/known"
+	cat > "$dir/door" <<WRAP
+#!/bin/sh
+exec "$(command -v ssh)" -F /dev/null -i "$dir/home/.ssh/id_ed25519" -o IdentitiesOnly=yes \
+	-o BatchMode=yes -o StrictHostKeyChecking=yes -o UserKnownHostsFile="$dir/known" \
+	-o ProxyCommand="env XDG_RUNTIME_DIR=$door_run $hull proxy-ssh %h" "\$@"
+WRAP
+	chmod +x "$dir/door"
+	me=$(id -un)
+	timeout 20 "$dir/door" -T "$me@$id.hull" touch "$dir/pwned" > /dev/null 2>&1
+	check "the door runs no command on the host" "$(ls "$dir"/pwned 2>&1)" 'No such file'
+	cat > "$dir/tty.py" <<'PY'
+import collections, fcntl, os, pty, re, select, struct, sys, termios, time
+pid, fd = pty.fork()
+if pid == 0:
+	os.environ['TERM'] = 'xterm-256color'
+	os.execv(sys.argv[1], sys.argv[1:])
+fcntl.ioctl(fd, termios.TIOCSWINSZ, struct.pack('HHHH', 40, 120, 0, 0))
+out = b''
+def pump(seconds):
+	global out
+	end = time.time() + seconds
+	while time.time() < end:
+		ready, _, _ = select.select([fd], [], [], 0.1)
+		if ready:
+			try:
+				data = os.read(fd, 65536)
+			except OSError:
+				return
+			if not data:
+				return
+			out += data
+def colour(part):
+	seen = collections.Counter(re.findall(rb'\x1b\[[34]8;([0-9;]+)m', part)).most_common(1)
+	return seen[0][0].decode() if seen else 'none'
+pump(8)
+before = len(out)
+for i in range(20):
+	os.write(fd, b'x')
+	pump(0.05)
+held = len(out)
+pump(2)
+os.write(fd, b'\x1b')
+pump(4)
+print('before', colour(out[max(0, before - 60000):before]))
+print('held', colour(out[max(before, held - 60000):held]))
+print('after', colour(out[-60000:]))
+PY
+	out=$(timeout 40 python3 -I "$dir/tty.py" "$dir/door" -tt "$me@$id.hull" 2>&1)
+	was=$(printf '%s\n' "$out" | sed -n 's/^before //p')
+	held=$(printf '%s\n' "$out" | sed -n 's/^held //p')
+	after=$(printf '%s\n' "$out" | sed -n 's/^after //p')
+	check "ssh to a nes machine draws its game on the terminal" "$was" '^[0-9;]+$'
+	check "and A typed there is pad 1's" "$was $held" '^([^ ]+) ([^ ]+)$'
+	[ "$was" != "$held" ] || check "the picture changed while A was held" "$was = $held" '^$'
+	check "and is let go when it is not typed" "$was $after" "^$was $was\$"
+	out=$(XDG_RUNTIME_DIR=$door_run timeout 10 "$hull" ps 2>&1)
+	check "leaving it leaves the game running" "$out" "^$id .* nes .*running"
+	XDG_RUNTIME_DIR=$door_run timeout 30 "$hull" stop "$id" > /dev/null 2>&1
+	wait "$doored"
+	tries=0
+	while [ -S "$door_run/hull/core.sock" ] && [ "$tries" -lt 50 ]; do tries=$((tries + 1)); sleep 0.2; done
+	case $door_run in
+	/dev/shm/hull-nes.*) rm -rf "$door_run" ;;
+	esac
+else
+	echo "nes_machine_test: no sshd, ssh or hull-gui beside hull: the door not tried"
+fi
+
 out=$(cd "$dir" && XDG_RUNTIME_DIR=$dir/run timeout 30 "$hull" ps 2>&1)
 check "no nes machine is left running" "$(printf '%s\n' "$out" | grep -c ' nes .*running') $out" '^0 '
 
