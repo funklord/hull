@@ -1,0 +1,22 @@
+diff --git a/CMakeLists.txt b/CMakeLists.txt
+index 63d656c9..b1e2794b 100644
+--- a/CMakeLists.txt
++++ b/CMakeLists.txt
+@@ -47,8 +47,15 @@ execute_process(
+ 
+ include_directories(source)
+ 
+-add_subdirectory(libyaml)
+-add_subdirectory(zlib)
++# hull: the system's libyaml and zlib, not the copies AppleWin carries, as
++# a Debian package must; the targets keep AppleWin's names.
++find_package(PkgConfig REQUIRED)
++find_package(ZLIB REQUIRED)
++pkg_check_modules(YAML REQUIRED IMPORTED_TARGET yaml-0.1)
++add_library(yaml INTERFACE)
++target_link_libraries(yaml INTERFACE PkgConfig::YAML)
++add_library(zlib2 INTERFACE)
++target_link_libraries(zlib2 INTERFACE ZLIB::ZLIB)
+ add_subdirectory(minizip)
+ add_subdirectory(spng)
+ add_subdirectory(source)

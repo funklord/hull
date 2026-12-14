@@ -646,9 +646,10 @@ help:
 	@echo '  hooks     install the commit-msg hook from tool/hooks/'
 	@echo '  install   hull, what it reads beside itself and hull-gui, under PREFIX'
 	@echo '  uninstall what install wrote, by name'
-	@echo '  deb       Debian packages of hull and hull-gui, into DEB_DIR (build/deb)'
+	@echo '  deb       Debian packages of hull, hull-gui, hull-nes and hull-apple2, into DEB_DIR (build/deb)'
 	@echo '  screenshots  the README'"'"'s picture of hull-gui, from this build, into doc/screenshot'
 	@echo '  install-nes  hull-nes and the GPL-3 core it links, under PREFIX (not in install)'
+	@echo '  install-apple2  hull-apple2 and the GPL-2+ core it links, under PREFIX (no ROMs; not in install)'
 	@echo '  install-nss  as root: libnss_hull.so.2 into NSS_LIBDIR, for *.hull names'
 	@echo '  install-apparmor  as root: a profile letting hull make user namespaces'
 	@echo '  install-root  as root: hull-root setuid into ROOT_HELPER, and its listing'"'"'s'
@@ -1091,6 +1092,7 @@ uninstall:
 	*) echo "uninstall: refusing HULL_LIBEXEC '$(HULL_LIBEXEC)', not /.../hull" >&2; exit 1 ;; esac
 	rm -f '$(DESTDIR)$(PREFIX)/bin/hull' '$(DESTDIR)$(PREFIX)/bin/hull-gui' \
 	    '$(DESTDIR)$(PREFIX)/bin/hull-tui' '$(DESTDIR)$(PREFIX)/bin/hull-nes' \
+	    '$(DESTDIR)$(PREFIX)/bin/hull-apple2' '$(DESTDIR)$(PREFIX)/share/man/man1/hull-apple2.1' \
 	    '$(DESTDIR)$(PREFIX)/share/man/man1/hull.1' '$(DESTDIR)$(PREFIX)/share/man/man1/hull-gui.1' \
 	    '$(DESTDIR)$(PREFIX)/share/man/man1/hull-tui.1' '$(DESTDIR)$(PREFIX)/share/man/man1/hull-nes.1' \
 	    '$(DESTDIR)$(PREFIX)/share/applications/$(GUI_ID).desktop' \
@@ -1099,7 +1101,7 @@ uninstall:
 		echo "rm -f $(DESTDIR)$(PREFIX)/share/icons/hicolor/$${n}x$${n}/apps/$(GUI_ID).png"; \
 		rm -f '$(DESTDIR)$(PREFIX)'/share/icons/hicolor/$${n}x$${n}/apps/$(GUI_ID).png; \
 	done
-	@for f in $(INSTALL_FILES) hull-gui hull-nes MesenCore.so; do \
+	@for f in $(INSTALL_FILES) hull-gui hull-nes MesenCore.so hull-apple2 applewin_libretro.so; do \
 		echo "rm -f $(DESTDIR)$(HULL_LIBEXEC)/$$f"; rm -f '$(DESTDIR)$(HULL_LIBEXEC)'/$$f; \
 	done
 	@for d in $(INSTALL_DIRS); do \
@@ -1116,7 +1118,8 @@ uninstall:
 # A from-clean package is `make clean deb`.
 DEB_DIR       ?= $(BUILD_DIR)/deb
 DEB_BUILD_DIR ?= build-deb
-DEB_PACKAGES   = hull hull-dbgsym hull-gui hull-gui-dbgsym hull-nes hull-nes-dbgsym
+DEB_PACKAGES   = hull hull-dbgsym hull-gui hull-gui-dbgsym hull-nes hull-nes-dbgsym \
+                 hull-apple2 hull-apple2-dbgsym
 
 # debian/files, which dpkg-buildpackage appends to, would list every earlier
 # build's packages; DEB_DIR keeps this version's alone, an earlier one's
@@ -1139,7 +1142,8 @@ deb:
 	dpkg-deb -x '$(DEB_DIR)'/hull_$(VERSION)_*.deb "$$check" && \
 	dpkg-deb -x '$(DEB_DIR)'/hull-gui_$(VERSION)_*.deb "$$check" && \
 	dpkg-deb -x '$(DEB_DIR)'/hull-nes_$(VERSION)_*.deb "$$check" && \
-	for p in hull hull-gui hull-nes; do \
+	dpkg-deb -x '$(DEB_DIR)'/hull-apple2_$(VERSION)_*.deb "$$check" && \
+	for p in hull hull-gui hull-nes hull-apple2; do \
 		said=$$(QT_QPA_PLATFORM=offscreen timeout 20 "$$check/usr/libexec/hull/$$p" --version | head -n 1); \
 		case $$said in "$$p $(VERSION)"|"$$p $(VERSION) ("*) ;; *) false ;; esac || \
 			{ echo "deb: the packaged $$p says '$$said', VERSION $(VERSION)" >&2; exit 1; }; \
@@ -1309,6 +1313,17 @@ install-nes: $(HULL_NES)
 	install -d '$(DESTDIR)$(PREFIX)/bin'
 	ln -sf '$(HULL_LIBEXEC)/hull-nes' '$(DESTDIR)$(PREFIX)/bin/hull-nes'
 	install -D -m 0644 packaging/hull-nes.1 '$(DESTDIR)$(PREFIX)/share/man/man1/hull-nes.1'
+
+# install-apple2: hull-apple2 and the core it links, applewin_libretro.so,
+# beside hull in HULL_LIBEXEC, bin/hull-apple2 a link to it, as
+# install-nes. Its own target: the core is GPL-2-or-later, and `install`
+# and the hull package carry none of it (#apple2). No ROM goes with it.
+install-apple2: $(HULL_APPLE2)
+	install -D -m 0755 '$(HULL_APPLE2)' '$(DESTDIR)$(HULL_LIBEXEC)/hull-apple2'
+	install -D -m 0644 '$(APPLEWIN_CORE)' '$(DESTDIR)$(HULL_LIBEXEC)/applewin_libretro.so'
+	install -d '$(DESTDIR)$(PREFIX)/bin'
+	ln -sf '$(HULL_LIBEXEC)/hull-apple2' '$(DESTDIR)$(PREFIX)/bin/hull-apple2'
+	install -D -m 0644 packaging/hull-apple2.1 '$(DESTDIR)$(PREFIX)/share/man/man1/hull-apple2.1'
 
 $(BUILD_DIR)/test/nes_conformance_test: $(BUILD_DIR)/test/nes_conformance_test.o $(BUILD_DIR)/nes/nes.o $(BUILD_DIR)/nes/ines.o | mesen-core
 	$(MESEN_CXX) $(HOST_CFLAGS) -o $@ $^ $(MESEN_LINK) -pthread

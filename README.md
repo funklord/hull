@@ -203,6 +203,7 @@ reason, and where one exists, the `--accept` token that takes it anyway).
 | `dosbox` | dos | full PC emulation | DOS | dosbox | written |
 | `dosemu` | dos | DOS on the host's CPU | FreeDOS (fdpp) | dosemu2 | written |
 | `nes` | console | a NES and its cartridge, Mesen2's core | none | the `hull-nes` package, or `make install-nes` | written |
+| `apple2` | micro | an Apple II, II plus or IIe, AppleWin's core | none | the `hull-apple2` package, or `make install-apple2`, and your own ROM dumps | written |
 | `qemu-pc` | pc | a whole PC, by KVM or emulated | the guest's own | qemu | written |
 | `virtualbox` | vm | hardware virtualization, inside a qemu vm | its own | VirtualBox's `vboxdrv`, `/dev/kvm`, `hull virtualbox fetch` | written |
 | `virtualbox-pc` | pc | a whole PC under VirtualBox, inside a qemu vm | the guest's own | as `virtualbox`; `(backend virtualbox)` with a PC's media | written |
@@ -615,6 +616,30 @@ an instruction at a time and reads its whole state.
 | Held to | nestest, instruction by instruction, and blargg's CPU and PPU timing ROMs (`make check-nes`) |
 | Over ssh | `(ssh true)`: `ssh NAME.hull` plays it on your terminal, drawn by hull-tui, Escape to leave; needs the host's sshd and hull-gui |
 | Watched | `hull exec ID -- view` streams its frames and takes pad 1; hull-gui plays it in its Screen tab, F8 opens it as a window (the way in hull-tui), and `hull-gui --play ID` |
+| Refused | network, volumes, ports, any other `hull exec` |
+
+## apple2 — an Apple II, a home computer
+
+`(backend apple2)` runs an Apple II from its disk images:
+`(media (medium (type floppy) (source "image:./GAME.dsk")))` puts a
+floppy in drive 1 of its Disk II, a second in drive 2, and a `(type
+disk)` is its hard disk. The engine runs `hull-apple2`, hull's program
+around AppleWin's core, as a child of its own; `hull-apple2` alone
+speaks s-expressions on stdin and stdout, for a program that types into
+it and reads its 6502, memory and screen.
+
+| | |
+|---|---|
+| Install | the `hull-apple2` package from `make deb`, or `make install-apple2`: `hull-apple2` and `applewin_libretro.so`, apart from `hull` because the core is GPL-2-or-later |
+| ROMs | **none of Apple's comes with it**: your own dumps, by AppleWin's file names, in `~/.local/share/hull/apple2-roms` or `(tuning (apple2 (roms DIR)))`; the model's ROM is needed, a card's missing ROM leaves the card without it |
+| Models | `(tuning (apple2 (model apple2e-enhanced)))`, or `apple2`, `apple2-plus`, `apple2e`; no IIc |
+| Cards | `(slot4 mockingboard)` and the rest: Video HD in slot 3; Mockingboard, mouse or Phasor in 4; Z80 SoftCard, Mockingboard, Phasor or SAM in 5; the hard disk in 7 |
+| Disks | `.dsk`, `.do`, `.po`, `.nib`, `.woz` (copy protection read at bit level), `.hdv`, `.2mg`; the images never written: with `(tuning (apple2 (state DIR)))` a written disk is a copy kept there, without it the disks are write-protected |
+| Screen | `(display window)`, an SDL window, the keyboard the Apple II's; without one it runs unseen |
+| Sound | heard with a window, and in hull-gui's view of it on a desktop; `hull exec ID -- sound` streams it |
+| While it runs | `hull type ID 'RUN'`, `hull key ID ret ctrl-c`, `hull media change ID floppy NEXT.dsk`, `hull screenshot ID FILE` |
+| Over ssh | `(ssh true)`: `ssh NAME.hull` shows it on your terminal, drawn by hull-tui, F12 to leave; needs the host's sshd and hull-gui |
+| Watched | `hull exec ID -- view` streams its frames and takes its keys; hull-gui shows it in its Screen tab, F8 opens it as a window, and `hull-gui --play ID` |
 | Refused | network, volumes, ports, any other `hull exec` |
 
 ## android-emulator — an Android phone

@@ -50,6 +50,74 @@ Copyright: Igor Pavlov
 License: public-domain
  The LZMA SDK's files state: "Igor Pavlov : Public domain".
 
+Files: applewin/*
+Copyright: 1994-1996 Michael O'Brien
+ 1999-2001 Oliver Schmidt
+ 2002-2010 Tom Charlesworth, Michael Pohoreski
+ and AppleWin's other authors
+License: GPL-2+
+Comment: AppleWin, from audetto/AppleWin's Linux port, vendored as a
+ submodule and built into applewin_libretro.so, which only the
+ hull-apple2 package carries; its source files state version 2 of the
+ GPL "or (at your option) any later version". Apple's ROMs, which the
+ checkout holds in resource/, are not built into it and are not in any
+ package: hull-apple2 reads the user's own. The components below are
+ built into the same library.
+
+Files: applewin/source/Z80VICE/*
+Copyright: Andreas Boose and the VICE team
+License: GPL-2+
+Comment: From VICE, the Versatile Commodore Emulator, as its files state.
+
+Files: applewin/libyaml/*
+Copyright: 2017-2020 Ingy döt Net
+ 2006-2016 Kirill Simonov
+License: Expat
+
+Files: applewin/zlib/*
+Copyright: 1995-2026 Jean-loup Gailly and Mark Adler
+License: Zlib
+ This software is provided 'as-is', without any express or implied
+ warranty. In no event will the authors be held liable for any damages
+ arising from the use of this software.
+ .
+ Permission is granted to anyone to use this software for any purpose,
+ including commercial applications, and to alter it and redistribute it
+ freely, subject to the following restrictions:
+ .
+ 1. The origin of this software must not be misrepresented; you must not
+    claim that you wrote the original software. If you use this software
+    in a product, an acknowledgment in the product documentation would be
+    appreciated but is not required.
+ 2. Altered source versions must be plainly marked as such, and must not
+    be misrepresented as being the original software.
+ 3. This notice may not be removed or altered from any source
+    distribution.
+
+Files: applewin/minizip/*
+Copyright: 1998-2026 Gilles Vollant
+ 2007-2008 Even Rouault
+License: Zlib
+Comment: unzip.h states its conditions of use and distribution "are the
+ same than zlib".
+
+Files: applewin/spng/*
+Copyright: 1995-2019 The PNG Reference Library Authors
+ 2018-2019 Cosmin Truta
+ 2000-2002, 2004, 2006-2018 Glenn Randers-Pehrson
+License: BSD-2-Clause and libpng-2.0
+Comment: As spng.c's SPDX line states, (BSD-2-Clause AND libpng-2.0);
+ spng.h's says BSD-2-Clause. The texts are in the files' own headers.
+
+Files: applewin/source/frontends/libretro/libretro-common/*
+Copyright: 2010-2024 The RetroArch team
+License: Expat
+Comment: libretro.h, the API header, as its own statement says.
+
+License: GPL-2+
+ On Debian systems, the full text of the GNU General Public License
+ version 2 can be found in /usr/share/common-licenses/GPL-2.
+
 License: GPL-3
  On Debian systems, the full text of the GNU General Public License
  version 3 can be found in /usr/share/common-licenses/GPL-3.

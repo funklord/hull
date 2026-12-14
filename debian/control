@@ -5,7 +5,7 @@ Maintainer: Nabeel Sowan <nabeel@vibes.se>
 Homepage: https://github.com/funklord/hull
 Build-Depends: debhelper-compat (= 13), python3, situc (>= 1.01), gcc, make, libssl-dev, zlib1g-dev,
  libzstd-dev, liblzma-dev, qt6-base-dev, qmake6, g++, libgio-2.0-dev, libegl-dev, clang, libsdl2-dev,
- libasound2-dev
+ libasound2-dev, cmake, xxd, libyaml-dev
 Rules-Requires-Root: no
 
 Package: hull
@@ -49,3 +49,20 @@ Description: NES for hull, played or driven an instruction at a time
  .
  The Mesen2 core it links, MesenCore.so, is built from Mesen2's source
  and is under Mesen2's own terms, the GNU GPL version 3.
+
+Package: hull-apple2
+Architecture: amd64
+Depends: ${shlibs:Depends}, ${misc:Depends}
+Suggests: hull
+Description: Apple II for hull, played or driven by requests
+ hull-apple2 runs an Apple II -- the original, the II plus, the IIe or the
+ enhanced IIe -- around AppleWin's core: on a window with its sound, its
+ floppies and hard disk images in its drives, or on standard input and
+ output, one request per line, typing into it, changing its disks and
+ reading its 6502, memory and screen. A hull machine of (backend apple2)
+ runs one with it.
+ .
+ None of Apple's ROMs is included: hull-apple2 reads the user's own dumps.
+ The AppleWin core it links, applewin_libretro.so, is built from
+ AppleWin's source and is under AppleWin's own terms, the GNU GPL version
+ 2 or later.

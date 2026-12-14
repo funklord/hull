@@ -1,0 +1,145 @@
+.TH HULL-APPLE2 1 "2026-12-14" "hull" "User Commands"
+.SH NAME
+hull-apple2 \- an Apple II, played on a window or driven by requests
+.SH SYNOPSIS
+.B hull-apple2
+.RB [ \-\-roms
+.IR DIR ]
+.RB [ \-\-model
+.IR MODEL ]
+.RB [ \-\-slot
+.IR N = CARD ]...
+.RB [ \-\-saves
+.IR DIR ]
+.RB [ \-\-disk1
+.IR IMAGE ]
+.RB [ \-\-disk2
+.IR IMAGE ]
+.RB [ \-\-hdd
+.IR IMAGE ]
+.br
+.B hull-apple2 \-\-window
+.RB [ \-\-frames
+.IR N ]
+.RB [ \-\-screenshot
+.IR PATH ]
+.RB [ \-\-view
+.IR SOCKET ]
+.RB [ \-\-sound
+.IR SOCKET ]
+.RB [ \-\-control
+.IR SOCKET ]
+.RI [ "the same flags" ]
+.br
+.B hull-apple2 \-\-version
+.SH DESCRIPTION
+.B hull-apple2
+is hull's Apple II, around AppleWin's core, which it links.
+.PP
+None of Apple's ROMs comes with it. The model's ROM and those of the
+cards it has are read from a directory of the user's own dumps, by
+AppleWin's file names:
+.IR Apple2e_Enhanced.rom ,
+.IR Apple2e_Enhanced_Video.rom ,
+.I DISK2.rom
+for the Disk II, and so on. The model's ROM must be there; a card whose
+ROM is missing has none. A dump that is not the one AppleWin knows is
+used, and said on standard error.
+.PP
+Without
+.BR \-\-window ,
+it reads one request per line on standard input and answers each with
+one s-expression on standard output: run frames, type text, press a
+key, read the 6502, main memory or the text screen, change a disk, take
+a screenshot, save and load the whole machine. It begins with
+.B (ready ...)
+and ends at end of input. The requests are listed at the head of
+.I apple2/main.cpp
+in hull's source.
+.PP
+With
+.BR \-\-window ,
+it plays the machine on a window at 60 frames a second, with its sound
+where an audio device opens. The keyboard is the Apple II's.
+.PP
+A hull machine of
+.B (backend apple2)
+runs
+.B hull-apple2 \-\-window
+with its disks.
+.SH OPTIONS
+.TP
+.BI \-\-roms " DIR"
+the user's ROM dumps;
+.I $XDG_DATA_HOME/hull/apple2-roms
+by default.
+.TP
+.BI \-\-model " MODEL"
+.BR apple2 ,
+.BR apple2-plus ,
+.B apple2e
+or
+.BR apple2e-enhanced ,
+the default.
+.TP
+.BI \-\-slot " N" = CARD
+a card in a slot: 3
+.BR empty | videohd ;
+4
+.BR empty | mockingboard | mouse | phasor ,
+a Mockingboard by default; 5
+.BR empty | z80 | mockingboard | phasor | sam ;
+7
+.BR empty | hdd .
+Slot 6 is the Disk II.
+.TP
+.BI \-\-saves " DIR"
+where a disk the machine writes is kept, a copy, so the image given is
+never written; without it the disks are write-protected.
+.TP
+.BI \-\-disk1 " IMAGE"
+.TQ
+.BI \-\-disk2 " IMAGE"
+a floppy in drive 1 or 2 of the Disk II: .dsk, .do, .po, .nib or .woz.
+.TP
+.BI \-\-hdd " IMAGE"
+a hard disk, .hdv or .2mg, on the card in slot 7.
+.TP
+.BI \-\-frames " N"
+with
+.BR \-\-window ,
+end after
+.I N
+frames.
+.TP
+.BI \-\-screenshot " PATH"
+with
+.BR \-\-window ,
+write the last frame to
+.I PATH
+as a PPM.
+.TP
+.BI \-\-view " SOCKET"
+with
+.BR \-\-window ,
+serve the picture to viewers on a Unix socket: a header line, then
+whole 560 by 384 RGB frames; each byte a viewer writes is a key typed.
+.TP
+.BI \-\-sound " SOCKET"
+with
+.BR \-\-window ,
+serve its sound likewise: a header line, then 44.1 kHz stereo 16-bit
+little-endian samples as each frame mixes them.
+.TP
+.BI \-\-control " SOCKET"
+with
+.BR \-\-window ,
+take the requests above from whoever connects, one at a time, between
+frames.
+.SH EXIT STATUS
+0 when the window or the requests end normally; 1 when the machine
+cannot start, its ROM missing among the reasons; 2 for a usage error.
+.SH SEE ALSO
+.BR hull (1),
+.BR hull-gui (1),
+.BR hull-nes (1)
