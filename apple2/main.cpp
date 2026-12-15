@@ -44,9 +44,12 @@
  *                             keeps it (the $D000 card's bank 1 at $C000),
  *                             or cpu, what the 6502 reads now
  *   (log on) (log off)        record every write the 6502 makes
+ *   (log on regs)             and the registers as its instruction began
  *   (drain)                   (writes (dropped N) (PC ADDR VALUE CYCLE) ...),
  *                             oldest first, the log emptied; PC the
- *                             instruction's, CYCLE counted from power-on
+ *                             instruction's, CYCLE counted from power-on;
+ *                             under (log on regs), (PC ADDR VALUE CYCLE A X
+ *                             Y P S), P as PHP would push it
  *   (text)                    the 40-column text screen, page 1, as 24 strings
  *   (insert DRIVE "IMAGE")    DRIVE 1 or 2; an image not a floppy's goes to
  *                             the hard disk
@@ -108,6 +111,8 @@ void hull_apple2_seed(unsigned int seed);
 bool hull_apple2_read(int space, unsigned int addr, unsigned char *out, unsigned int length);
 extern void (*hull_apple2_write_hook)(unsigned short pc, unsigned short addr, unsigned char value,
                                       unsigned long long cycle);
+extern int hull_apple2_regs_wanted;
+extern unsigned char hull_apple2_opcode_regs[5];
 }
 
 namespace {
@@ -399,6 +404,7 @@ struct logged_write {
 	unsigned short     pc, address;
 	unsigned char      value;
 	unsigned long long cycle;
+	unsigned char      regs[5];   /* A X Y P S, under (log on regs) */
 };
 std::vector<logged_write> write_log;
 unsigned long long        write_log_dropped;
@@ -409,7 +415,9 @@ void log_write(unsigned short pc, unsigned short address, unsigned char value, u
 		write_log_dropped++;
 		return;
 	}
-	write_log.push_back({ pc, address, value, cycle });
+	write_log.push_back({ pc, address, value, cycle, {} });
+	if (hull_apple2_regs_wanted)
+		memcpy(write_log.back().regs, hull_apple2_opcode_regs, sizeof write_log.back().regs);
 }
 
 /* One character of the text screen: the Apple II's screen code, normal,
@@ -501,8 +509,10 @@ std::string answer(const request &r, bool &quit)
 		return "(memory \"" + hex(bytes.data(), m) + "\")";
 	}
 	if (r.word == "log") {
-		if (a.size() != 1 || (a[0] != "on" && a[0] != "off"))
-			return "(error \"(log on) or (log off)\")";
+		if (a.empty() || a.size() > 2 || (a[0] != "on" && a[0] != "off") ||
+		    (a.size() == 2 && (a[0] != "on" || a[1] != "regs")))
+			return "(error \"(log on), (log on regs) or (log off)\")";
+		hull_apple2_regs_wanted = a.size() == 2;
 		hull_apple2_write_hook = a[0] == "on" ? log_write : nullptr;
 		return "(ok)";
 	}
@@ -510,7 +520,10 @@ std::string answer(const request &r, bool &quit)
 		std::string out = "(writes (dropped " + std::to_string(write_log_dropped) + ")";
 		for (const logged_write &w : write_log)
 			out += " (" + std::to_string(w.pc) + " " + std::to_string(w.address) + " " +
-			       std::to_string(w.value) + " " + std::to_string(w.cycle) + ")";
+			       std::to_string(w.value) + " " + std::to_string(w.cycle) +
+			       (hull_apple2_regs_wanted ? " " + std::to_string(w.regs[0]) + " " + std::to_string(w.regs[1]) +
+			        " " + std::to_string(w.regs[2]) + " " + std::to_string(w.regs[3]) + " " +
+			        std::to_string(w.regs[4]) : std::string()) + ")";
 		write_log.clear();
 		write_log_dropped = 0;
 		return out + ")";

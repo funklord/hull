@@ -1,8 +1,8 @@
 diff --git a/source/CPU.cpp b/source/CPU.cpp
-index 587c6497..db71e421 100644
+index 587c6497..1fd177e2 100644
 --- a/source/CPU.cpp
 +++ b/source/CPU.cpp
-@@ -213,6 +213,15 @@ void SetIrqOnLastOpcodeCycle()
+@@ -213,6 +213,20 @@ void SetIrqOnLastOpcodeCycle()
  
  //
  
@@ -14,12 +14,17 @@ index 587c6497..db71e421 100644
 +                               unsigned long long cycle) = nullptr;
 +}
 +unsigned short hull_apple2_opcode_pc;
++// And, while hull-apple2 asks, A, X, Y, P and S as the instruction began.
++extern "C" {
++__attribute__((visibility("default"))) int hull_apple2_regs_wanted = 0;
++__attribute__((visibility("default"))) unsigned char hull_apple2_opcode_regs[5];
++}
 +
  #include "CPU/cpu_general.inl"
  #include "CPU/cpu_instructions.inl"
  
 diff --git a/source/CPU/cpu6502.h b/source/CPU/cpu6502.h
-index d6e38945..6f114278 100644
+index d6e38945..6a64a760 100644
 --- a/source/CPU/cpu6502.h
 +++ b/source/CPU/cpu6502.h
 @@ -105,7 +105,8 @@ static uint32_t Cpu6502(uint32_t uTotalCycles, const bool bVideoUpdate)
@@ -27,13 +32,13 @@ index d6e38945..6f114278 100644
  			const UINT uZ80Cycles = z80_mainloop(uTotalCycles, uExecutedCycles); CYC(uZ80Cycles)
  		}
 -		else if (NMI(uExecutedCycles, flagc, flagn, flagv, flagz) || IRQ(uExecutedCycles, flagc, flagn, flagv, flagz))
-+		else if ((hull_apple2_opcode_pc = regs.pc, NMI(uExecutedCycles, flagc, flagn, flagv, flagz)) ||
++		else if ((HULL_OPCODE_START(), NMI(uExecutedCycles, flagc, flagn, flagv, flagz)) ||
 +		         IRQ(uExecutedCycles, flagc, flagn, flagv, flagz))
  		{
  			// Allow AppleWin debugger's single-stepping to just step the pending IRQ
  		}
 diff --git a/source/CPU/cpu65C02.h b/source/CPU/cpu65C02.h
-index 5b52670d..f3b8721a 100644
+index 5b52670d..35a0cb0c 100644
 --- a/source/CPU/cpu65C02.h
 +++ b/source/CPU/cpu65C02.h
 @@ -105,7 +105,8 @@ static uint32_t Cpu65C02(uint32_t uTotalCycles, const bool bVideoUpdate)
@@ -41,16 +46,16 @@ index 5b52670d..f3b8721a 100644
  			const UINT uZ80Cycles = z80_mainloop(uTotalCycles, uExecutedCycles); CYC(uZ80Cycles)
  		}
 -		else if (NMI(uExecutedCycles, flagc, flagn, flagv, flagz) || IRQ(uExecutedCycles, flagc, flagn, flagv, flagz))
-+		else if ((hull_apple2_opcode_pc = regs.pc, NMI(uExecutedCycles, flagc, flagn, flagv, flagz)) ||
++		else if ((HULL_OPCODE_START(), NMI(uExecutedCycles, flagc, flagn, flagv, flagz)) ||
 +		         IRQ(uExecutedCycles, flagc, flagn, flagv, flagz))
  		{
  			// Allow AppleWin debugger's single-stepping to just step the pending IRQ
  		}
 diff --git a/source/CPU/cpu_general.inl b/source/CPU/cpu_general.inl
-index b7ddd49b..396ad752 100644
+index b7ddd49b..4f491af5 100644
 --- a/source/CPU/cpu_general.inl
 +++ b/source/CPU/cpu_general.inl
-@@ -54,10 +54,22 @@ Foundation, Inc., 59 Temple Place, Suite 330, Boston, MA  02111-1307  USA
+@@ -54,10 +54,35 @@ Foundation, Inc., 59 Temple Place, Suite 330, Boston, MA  02111-1307  USA
  			*(memshadow[_6502_STACK_PAGE]-_6502_STACK_BEGIN+((regs.sp >= _6502_STACK_END) ? (regs.sp = _6502_STACK_BEGIN) : ++regs.sp)) \
  		)
  
@@ -61,6 +66,19 @@ index b7ddd49b..396ad752 100644
 +extern "C" void (*hull_apple2_write_hook)(unsigned short pc, unsigned short addr, unsigned char value,
 +                                          unsigned long long cycle);
 +extern unsigned short hull_apple2_opcode_pc;
++extern "C" int hull_apple2_regs_wanted;
++extern "C" unsigned char hull_apple2_opcode_regs[5];
++// At an instruction's start: its PC, and its registers where they are
++// asked for, P from the loop's own flags, which regs.ps has only later.
++#define HULL_OPCODE_START()																	\
++	(hull_apple2_opcode_pc = regs.pc,														\
++	 hull_apple2_regs_wanted ?																\
++	 (hull_apple2_opcode_regs[0] = regs.a, hull_apple2_opcode_regs[1] = regs.x,				\
++	  hull_apple2_opcode_regs[2] = regs.y,													\
++	  hull_apple2_opcode_regs[3] = (BYTE)((regs.ps & ~(AF_SIGN | AF_OVERFLOW | AF_ZERO | AF_CARRY)) |	\
++	                                     (flagn ? AF_SIGN : 0) | (flagv ? AF_OVERFLOW : 0) |		\
++	                                     (flagz ? AF_ZERO : 0) | (flagc ? AF_CARRY : 0)),		\
++	  hull_apple2_opcode_regs[4] = (BYTE)regs.sp, 0) : 0)
 +#define HULL_WRITE(addr_, value_)																	\
 +			if (hull_apple2_write_hook)																\
 +				hull_apple2_write_hook(hull_apple2_opcode_pc, (WORD)(addr_), (BYTE)(value_),		\
@@ -74,7 +92,7 @@ index b7ddd49b..396ad752 100644
  			LPBYTE page = memwrite[_6502_STACK_PAGE];							\
  			if (page) {															\
  				*(page+(regs.sp & 0xFF)) = (BYTE)(a);							\
-@@ -95,6 +107,7 @@ Foundation, Inc., 59 Temple Place, Suite 330, Boston, MA  02111-1307  USA
+@@ -95,6 +120,7 @@ Foundation, Inc., 59 Temple Place, Suite 330, Boston, MA  02111-1307  USA
  
  #define _WRITE(a) {																		\
  			{																			\
@@ -82,7 +100,7 @@ index b7ddd49b..396ad752 100644
  				memdirty[addr >> 8] = 0xFF;												\
  				LPBYTE page = memwrite[addr >> 8];										\
  				if (page)																\
-@@ -105,6 +118,7 @@ Foundation, Inc., 59 Temple Place, Suite 330, Boston, MA  02111-1307  USA
+@@ -105,6 +131,7 @@ Foundation, Inc., 59 Temple Place, Suite 330, Boston, MA  02111-1307  USA
  		}
  #define _WRITE_ALT(a) {																	\
  			{																			\
@@ -90,7 +108,7 @@ index b7ddd49b..396ad752 100644
  				memdirty[addr >> 8] = 0xFF;												\
  				LPBYTE page = memwrite[addr >> 8];										\
  				if (page) {																\
-@@ -117,6 +131,7 @@ Foundation, Inc., 59 Temple Place, Suite 330, Boston, MA  02111-1307  USA
+@@ -117,6 +144,7 @@ Foundation, Inc., 59 Temple Place, Suite 330, Boston, MA  02111-1307  USA
  			}																			\
  		}
  #define _WRITE_WITH_IO_F8xx(a) {											/* GH#827 */\

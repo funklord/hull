@@ -99,6 +99,22 @@ cycles=$(printf '%s\n' "$out" | sed -n 's/^(writes (dropped 0) (2069 49168 193 \
 check "each at its cycle, a store's write its last" "$(echo "$cycles" | awk '{ print $2 - $1 }')" '^4$'
 check "a drain empties it, and off records nothing" \
 	"$(printf '%s\n' "$out" | grep -c '^(writes (dropped 0))$')" '^2$'
+# (log on regs), respec's of 2026-12-15: A X Y P S as the instruction
+# began. At $0815 and $0818 the key's $C1 in A and X at 0; P from LDA
+# $C000, N set and Z clear. A JSR's pushes carry X as the call had it.
+out=$(printf '(frames 120)\n(log on regs)\n(key 65)\n(frames 2)\n(drain)\n(log on)\n(key 66)\n(frames 2)\n(drain)\n' |
+	run --disk1 "$abs_disk")
+check "under regs, each write carries A X Y P S as its instruction began" "$out" \
+	'^\(writes \(dropped 0\) \(2069 49168 193 [0-9]+ 193 0 [0-9]+ [0-9]+ [0-9]+\) \(2072 1152 193 [0-9]+ 193 0 [0-9]+ [0-9]+ [0-9]+\)\)$'
+check "P as LDA \$C000 of a key left it: N set, Z clear" \
+	"$(printf '%s\n' "$out" | grep '^(writes' | head -n 1 | sed -n 's/^(writes (dropped 0) (2069 49168 193 [0-9]* 193 0 [0-9]* \([0-9]*\) .*/\1/p' |
+	   awk '{ print ($1 >= 128 && int($1 / 2) % 2 == 0) ? "yes" : "no" }')" '^yes$'
+check "(log on) after it is the plain log again" "$(printf '%s\n' "$out" | tail -n 1)" \
+	'^\(writes \(dropped 0\) \(2069 49168 194 [0-9]+\) \(2072 1153 194 [0-9]+\)\)$'
+out=$(printf '(frames 120)\n(log on regs)\n(frames 1)\n(drain)\n' | run --disk1 "$abs_stick")
+check "a JSR's pushes carry the X it was called with: 0, then 1" \
+	"$(printf '%s\n' "$out" | grep -o '(20\(67\|75\) \(2[5-9][0-9]\|[34][0-9][0-9]\|50[0-9]\|51[01]\) [0-9]* [0-9]* [0-9]* [01] ' |
+	   tr -d '(' | awk '{ print $1, $6 }' | sort -u | tr '\n' ' ')" '^2067 0 2075 1 $'
 rom=$(od -An -tx1 -j 15360 -N 4 "$abs_roms/Apple2e_Enhanced.rom" | tr -d ' \n')
 out=$(printf '(frames 120)\n(memory cpu 64512 4)\n(memory 1024 9)\n(memory main 1024 9)\n(memory aux 0 4)\n(memory rom 0 4)\n(memory main 65535 2)\n' |
 	run --disk1 "$abs_disk")
