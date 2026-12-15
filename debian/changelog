@@ -1,3 +1,15 @@
+hull (0.90-021) unstable; urgency=medium
+
+  * Serial lines, as segments are for Ethernet: (lines "modem") puts a
+    machine's serial port on a line of hull's -- vms, PCs and DOS
+    machines -- and anything else joins by the line's socket, `hull line`.
+  * DOS machines on a segment speak IPX on it, as Ethernet frames.
+  * A NES, an Apple II or a DOS machine can be one of several in a file.
+  * hull-apple2: (log on regs), the registers with each logged write.
+  * hull-gui: Details shows a machine's serial lines.
+
+ -- Nabeel Sowan <nabeel@vibes.se>  Tue, 15 Dec 2026 02:39:43 +0100
+
 hull (0.90-020) unstable; urgency=medium
 
   * hull-gui: Settings changes what New asked -- a Linux machine's
