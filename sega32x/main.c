@@ -23,19 +23,35 @@
  *          (height H) (rom (size N) (name "...")))
  *   (frame) (frames N)        run one frame, or N; (ok FRAMES), from power-on
  *   (pad PORT BUTTON ...)     as hull-genesis's, its bits the same
- *   (cpu)                     the 68000's registers, as hull-genesis's (cpu)
- *                             without its clocks
+ *   (cpu)                     the 68000's registers, as hull-genesis's (cpu),
+ *                             (cycles N) its clocks from power-on
  *   (cpu master) (cpu slave)  an SH-2's: (cpu (r0 N) ... (r15 N) (pc N)
  *                             (pr N) (sr N) (gbr N) (vbr N) (mach N)
  *                             (macl N))
  *   (memory SPACE ADDR LEN)   rom, ram (the 68000's 64K), sdram (the SH-2s'
  *                             256K) or dram (the 32X's two frame buffers,
  *                             128K each, one after the other), big-endian
+ *   (step) (step N)           the 68000 run N instructions (1), inside a frame
+ *                             if it ends there; answered as (cpu), or (limit
+ *                             N) after 600 frames that ran none of them
+ *   (until PC [MAX])          the machine run until the 68000 is about to
+ *   (until (PC ...) [MAX])    execute an instruction at PC (or one of up to
+ *                             16), stopped there: (reached CYCLES), the list
+ *                             form (reached PC CYCLES); or after MAX frames
+ *                             (600) have ended, (limit MAX)
+ *   (cpu set (REG N) ...)     the 68000's registers, d0-d7 a0-a7 pc sr
+ *   (poke SPACE ADDR "HEX")   bytes into ram, sdram or dram, as (memory)
+ *   (log on) (log off)        the 68000's writes kept, at most 2^18, then
+ *   (drain)                   (writes (dropped N) (w PC ADDR VALUE SIZE
+ *                             CYCLE) ...), and the log emptied
  *   (save) (load "HEX")       the whole machine, its frame count with it, as
  *                             (state "HEX"): PicoDrive's state, eight bytes
  *                             of the count before it; a state it refuses is
  *                             said, the machine as it was
  *   (screenshot "PATH")       the picture the last frame drew, a PPM
+ *
+ * A stop is inside a frame (see run_on); (frames N) finishes one stopped
+ * in, as its first, and (save) and (load) wait for its end.
  *   (version) (quit)
  *
  * --window plays it as hull-genesis's does: the keyboard pad 1, --view's
@@ -67,6 +83,7 @@
 #include <string.h>
 #include <strings.h>
 #include <sys/mman.h>
+#include <ucontext.h>
 #include <unistd.h>
 
 #ifndef HULL_VERSION
@@ -187,6 +204,21 @@ static void sound_out(int length)
 	sample_count = length / 4;
 }
 
+/* The 68000's clocks from power-on. PicoDrive counts them in 32 bits,
+ * which wrap in about nine minutes, so the count is carried on here at
+ * every frame's end and every look. */
+static uint64_t cycles_total;
+static uint32_t cycles_seen;
+
+static uint64_t cycles_now(void)
+{
+	uint32_t now = (uint32_t)SekCyclesDone();
+
+	cycles_total += (uint32_t)(now - cycles_seen);
+	cycles_seen = now;
+	return cycles_total;
+}
+
 static void run_frame(void)
 {
 	PicoIn.pad[0] = pad_held[0];
@@ -194,6 +226,194 @@ static void run_frame(void)
 	sample_count = 0;
 	PicoFrame();
 	frames_done++;
+	cycles_now();
+}
+
+/* --- the 68000's writes, (log on) and (drain) ---------------------------- */
+
+typedef struct entry {
+	uint32_t pc;
+	uint32_t address;
+	uint32_t value;
+	uint8_t  size;      /* bytes */
+	uint64_t cycle;
+} entry;
+
+#define LOG_CAPACITY (1u << 18)
+
+static entry   *log_entries;
+static int      logging;
+static size_t   log_count;
+static uint64_t log_dropped;
+static uint32_t at_pc;
+
+/* PicoDrive's, from pico/memory.c, which no header of its declares. */
+extern void (*pm68k_write_memory_8)(unsigned int address, unsigned char value);
+extern void (*pm68k_write_memory_16)(unsigned int address, unsigned short value);
+extern void (*pm68k_write_memory_32)(unsigned int address, unsigned int value);
+
+static void (*real_write8)(unsigned int, unsigned char);
+static void (*real_write16)(unsigned int, unsigned short);
+static void (*real_write32)(unsigned int, unsigned int);
+
+static void record(uint32_t address, uint32_t value, uint8_t size)
+{
+	entry *e;
+
+	if (log_count == LOG_CAPACITY) {
+		log_dropped++;
+		return;
+	}
+	e = &log_entries[log_count++];
+	e->pc      = at_pc;
+	e->address = address & 0xFFFFFFu;
+	e->value   = value;
+	e->size    = size;
+	e->cycle   = cycles_now();
+}
+
+static void logged_write8(unsigned int address, unsigned char value)
+{
+	record(address, value, 1);
+	real_write8(address, value);
+}
+
+static void logged_write16(unsigned int address, unsigned short value)
+{
+	record(address, value, 2);
+	real_write16(address, value);
+}
+
+static void logged_write32(unsigned int address, unsigned int value)
+{
+	record(address, value, 4);
+	real_write32(address, value);
+}
+
+/* PicoDrive sets its write handlers again when the memory map changes --
+ * the 32X switched on among them -- so they are taken again whenever they
+ * are not the log's. */
+static void wrap_writes(void)
+{
+	if (pm68k_write_memory_8 != logged_write8) {
+		real_write8 = pm68k_write_memory_8;
+		pm68k_write_memory_8 = logged_write8;
+	}
+	if (pm68k_write_memory_16 != logged_write16) {
+		real_write16 = pm68k_write_memory_16;
+		pm68k_write_memory_16 = logged_write16;
+	}
+	if (pm68k_write_memory_32 != logged_write32) {
+		real_write32 = pm68k_write_memory_32;
+		pm68k_write_memory_32 = logged_write32;
+	}
+}
+
+static void unwrap_writes(void)
+{
+	if (pm68k_write_memory_8 == logged_write8)
+		pm68k_write_memory_8 = real_write8;
+	if (pm68k_write_memory_16 == logged_write16)
+		pm68k_write_memory_16 = real_write16;
+	if (pm68k_write_memory_32 == logged_write32)
+		pm68k_write_memory_32 = real_write32;
+}
+
+static void drain(void)
+{
+	fprintf(out, "(writes (dropped %llu)", (unsigned long long)log_dropped);
+	for (size_t i = 0; i < log_count; i++) {
+		const entry *e = &log_entries[i];
+
+		fprintf(out, " (w %u %u %u %u %llu)", e->pc, e->address, e->value, e->size,
+		        (unsigned long long)e->cycle);
+	}
+	fprintf(out, ")\n");
+	log_count   = 0;
+	log_dropped = 0;
+}
+
+/* --- stopping inside a frame: (step) and (until) ------------------------- */
+
+/* The frames run in a context of their own, on a stack of their own, so
+ * that the 68000's instruction hook can stop the machine between two
+ * instructions anywhere in a frame -- with its VDP, Z80 and SH-2s where
+ * they are -- and the next request that runs it carry on from there.
+ * Where a frame stands is in PicoDrive's frame loop's own locals, which no
+ * state holds, so a frame stopped in is finished before (save) or (load).
+ * --window and its frames run as they always did: nothing stops there. */
+#define FRAMES_STACK (8u << 20)
+
+static ucontext_t requests_context, frames_context;
+static void      *frames_stack;
+static int        in_frame;        /* stopped inside one */
+static int        frame_ended;     /* the last switch back was at a frame's end */
+static uint64_t   fired;           /* the hook's calls, one before each instruction */
+static uint64_t   stop_at;         /* (step): the call to stop at; 0 none */
+static uint32_t   until_pc[16];
+static int        until_count;
+static uint32_t   reached;
+
+static void frames_loop(void)
+{
+	for (;;) {
+		run_frame();
+		frame_ended = 1;
+		swapcontext(&frames_context, &requests_context);
+	}
+}
+
+/* Musashi's, before each instruction (the Makefile turns it on): where
+ * the log's writes come from, and where a stop asked for is met. */
+void hull_m68k_instruction_hook(void)
+{
+	uint32_t pc;
+	int      stop = 0;
+
+	fired++;
+	if (!logging && !stop_at && until_count == 0)
+		return;
+	pc = (uint32_t)SekPc & 0xFFFFFFu;
+	if (logging) {
+		at_pc = pc;
+		wrap_writes();
+	}
+	if (stop_at != 0 && fired == stop_at)
+		stop = 1;
+	for (int i = 0; !stop && i < until_count; i++)
+		if (until_pc[i] == pc) {
+			stop    = 1;
+			reached = pc;
+		}
+	if (!stop || frames_stack == NULL)
+		return;
+	frame_ended = 0;
+	swapcontext(&frames_context, &requests_context);
+}
+
+/* The machine run until the frame under way ends, 1, or a stop is met
+ * inside it, 0; -1 where the frames' stack cannot be had. */
+static int run_on(void)
+{
+	if (frames_stack == NULL) {
+		void *stack = mmap(NULL, FRAMES_STACK, PROT_READ | PROT_WRITE,
+		                   MAP_PRIVATE | MAP_ANONYMOUS | MAP_STACK, -1, 0);
+
+		if (stack == MAP_FAILED) {
+			SAY("error", "no stack of %u bytes for the frames: %s", FRAMES_STACK, strerror(errno));
+			return -1;
+		}
+		getcontext(&frames_context);
+		frames_context.uc_stack.ss_sp   = stack;
+		frames_context.uc_stack.ss_size = FRAMES_STACK;
+		frames_context.uc_link          = NULL;
+		makecontext(&frames_context, frames_loop, 0);
+		frames_stack = stack;
+	}
+	frame_ended = 0;
+	swapcontext(&requests_context, &frames_context);
+	in_frame = !frame_ended;
+	return frame_ended;
 }
 
 static void put_text(const char *text)
@@ -245,7 +465,8 @@ static void put_cpu(void)
 	fprintf(out, "(cpu");
 	for (int i = 0; i < 16; i++)
 		fprintf(out, " (%s %u)", names[i], (unsigned)SekDar(i));
-	fprintf(out, " (pc %u) (sr %u))\n", (unsigned)SekPc, (unsigned)SekSr);
+	fprintf(out, " (pc %u) (sr %u) (cycles %llu))\n", (unsigned)SekPc, (unsigned)SekSr,
+	        (unsigned long long)cycles_now());
 }
 
 static void put_sh2(const SH2 *sh2)
@@ -296,6 +517,48 @@ static void read_space(const char *name, unsigned long long address, unsigned lo
 		fputc_out(digits[b & 15]);
 	}
 	fprintf(out, "\")\n");
+}
+
+/* (poke SPACE ADDR "HEX"): bytes written into ram, sdram or dram as
+ * (memory) reads them, big-endian; the ROM is not written. */
+static void poke_space(const char *name, unsigned long long address, const char *hex)
+{
+	uint8_t           *base;
+	unsigned long long size;
+	size_t             n = strlen(hex);
+
+	if (strcmp(name, "ram") == 0) {
+		if (address >= 0xE00000u && address <= 0xFFFFFFu)
+			address &= 0xFFFFu;
+		base = PicoMem.ram, size = sizeof PicoMem.ram;
+	} else if (strcmp(name, "sdram") == 0 || strcmp(name, "dram") == 0) {
+		if (Pico32xMem == NULL || !(PicoIn.AHW & PAHW_32X)) {
+			reply_error("sdram and dram are a 32X's, and it is not switched on");
+			return;
+		}
+		if (strcmp(name, "sdram") == 0)
+			base = Pico32xMem->sdram, size = sizeof Pico32xMem->sdram;
+		else
+			base = (uint8_t *)Pico32xMem->dram, size = sizeof Pico32xMem->dram;
+	} else {
+		reply_error("the spaces written are ram, sdram and dram");
+		return;
+	}
+	if (n == 0 || n % 2 != 0 || strspn(hex, "0123456789abcdefABCDEF") != n) {
+		reply_error("(poke SPACE ADDR \"HEX\"), an even count of hex digits");
+		return;
+	}
+	if (address > size || n / 2 > size - address) {
+		reply_error("that range is past the space's end");
+		return;
+	}
+	for (size_t i = 0; i < n / 2; i++) {
+		char pair[3] = { hex[2 * i], hex[2 * i + 1], 0 };
+
+		base[(address + i) ^ 1u] = (uint8_t)strtoul(pair, NULL, 16);
+	}
+	SAY("debug", "%zu bytes poked into %s at %llu", n / 2, name, address);
+	fprintf(out, "(ok %zu)\n", n / 2);
 }
 
 /* The picture, at the size the VDP's mode gave it, centred in 320 x 240
@@ -746,7 +1009,97 @@ static int words(char *line, char **word, int cap)
 	return n;
 }
 
-static int answer(char **w, int n)
+/* (cpu set REG N ...), the parentheses gone: every pair read before any
+ * is set. */
+static void cpu_set(char **w, int n)
+{
+	static const char *const names[] = { "d0", "d1", "d2", "d3", "d4", "d5", "d6", "d7",
+	                                     "a0", "a1", "a2", "a3", "a4", "a5", "a6", "a7", "pc", "sr" };
+	int                regs[16];
+	unsigned long long values[16];
+	int                count = 0;
+
+	for (int i = 2; i < n; i += 2) {
+		int k = 0;
+
+		while (k < 18 && strcmp(w[i], names[k]) != 0)
+			k++;
+		if (i + 1 >= n || k == 18 || count == 16 || number(w[i + 1], &values[count]) != 0 ||
+		    values[count] > 0xFFFFFFFFull) {
+			reply_error("(cpu set (REG N) ...), REG of d0-d7 a0-a7 pc sr");
+			return;
+		}
+		regs[count++] = k;
+	}
+	for (int k = 0; k < count; k++)
+		m68k_set_reg(regs[k] == 16 ? M68K_REG_PC : regs[k] == 17 ? M68K_REG_SR
+		                                           : (m68k_register_t)(M68K_REG_D0 + regs[k]),
+		             (unsigned)values[k]);
+	SAY("debug", "%d of the 68000's registers set", count);
+	put_cpu();
+}
+
+/* (until PC [MAX]) or, `listed`, (until (PC ...) [MAX]): the machine run
+ * until the 68000 is about to execute an instruction at one of them, or
+ * MAX frames (600 if not given) have ended. */
+static void run_until(char **w, int n, int listed)
+{
+	unsigned long long value, max = 600, ended = 0;
+	int                last = n;
+
+	until_count = 0;
+	if (!listed && n == 3) {
+		if (number(w[2], &max) != 0 || max == 0) {
+			reply_error("(until PC [MAX]) or (until (PC ...) [MAX]), MAX frames from 1");
+			return;
+		}
+		last = 2;
+	}
+	if (listed && n >= 3 && listed < n) {
+		if (number(w[listed], &max) != 0 || max == 0 || listed != n - 1) {
+			reply_error("(until PC [MAX]) or (until (PC ...) [MAX]), MAX frames from 1");
+			return;
+		}
+		last = listed;
+	}
+	for (int i = 1; i < last; i++) {
+		if (number(w[i], &value) != 0 || value > 0xFFFFFFu || until_count == 16) {
+			reply_error("(until PC [MAX]) or (until (PC ...) [MAX]), up to 16 addresses of the 68000's");
+			until_count = 0;
+			return;
+		}
+		until_pc[until_count++] = (uint32_t)value;
+	}
+	if (until_count == 0) {
+		reply_error("(until PC [MAX]) or (until (PC ...) [MAX])");
+		return;
+	}
+	stop_at = 0;
+	for (;;) {
+		int r = run_on();
+
+		if (r < 0) {
+			reply_error("the frames cannot be stopped inside: no stack for them");
+			break;
+		}
+		if (r == 0) {
+			SAY("debug", "the 68000 reached %u after %llu frames' ends", reached, ended);
+			if (listed)
+				fprintf(out, "(reached %u %llu)\n", reached, (unsigned long long)cycles_now());
+			else
+				fprintf(out, "(reached %llu)\n", (unsigned long long)cycles_now());
+			break;
+		}
+		if (++ended == max) {
+			SAY("debug", "no address of %d reached in %llu frames", until_count, max);
+			fprintf(out, "(limit %llu)\n", ended);
+			break;
+		}
+	}
+	until_count = 0;
+}
+
+static int answer(char **w, int n, int listed)
 {
 	unsigned long long a = 0, b = 0;
 
@@ -765,9 +1118,67 @@ static int answer(char **w, int n)
 			reply_error("(frames N)");
 			return 0;
 		}
+		/* A frame stopped in is finished, and is the first. */
+		stop_at     = 0;
+		until_count = 0;
 		for (unsigned long long i = 0; i < a; i++)
-			run_frame();
+			if (run_on() < 0) {
+				reply_error("the frames cannot be run: no stack for them");
+				return 0;
+			}
 		fprintf(out, "(ok %llu)\n", (unsigned long long)frames_done);
+	} else if (strcmp(w[0], "step") == 0) {
+		a = 1;
+		if (n > 2 || (n == 2 && (number(w[1], &a) != 0 || a == 0))) {
+			reply_error("(step) or (step N), N from 1");
+			return 0;
+		}
+		/* From a stop, the instruction there is the first; from a frame's
+		 * end, the hook's next call is the first instruction's, not yet
+		 * run. */
+		stop_at     = fired + a + (in_frame ? 0 : 1);
+		until_count = 0;
+		/* A 68000 halted by STOP, its interrupts masked, runs nothing: 600
+		 * frames' ends, ten seconds of the machine's, and it is said. */
+		{
+			unsigned long long ended = 0;
+			int                r;
+
+			while ((r = run_on()) == 1 && ++ended < 600)
+				;
+			stop_at = 0;
+			if (r == 1) {
+				SAY("warning", "(step %llu) ran 600 frames without the 68000 running them", a);
+				fprintf(out, "(limit %llu)\n", ended);
+				return 0;
+			}
+			if (r < 0) {
+				reply_error("the frames cannot be stopped inside: no stack for them");
+				return 0;
+			}
+		}
+		put_cpu();
+	} else if (strcmp(w[0], "until") == 0) {
+		run_until(w, n, listed);
+	} else if (strcmp(w[0], "cpu") == 0 && n >= 2 && strcmp(w[1], "set") == 0) {
+		cpu_set(w, n);
+	} else if (strcmp(w[0], "poke") == 0 && n == 4 && number(w[2], &a) == 0) {
+		poke_space(w[1], a, w[3]);
+	} else if (strcmp(w[0], "log") == 0 && n == 2 && strcmp(w[1], "on") == 0) {
+		if (log_entries == NULL && (log_entries = calloc(LOG_CAPACITY, sizeof *log_entries)) == NULL) {
+			reply_error("out of memory for the log");
+			return 0;
+		}
+		logging = 1;
+		wrap_writes();
+		SAY("info", "logging the 68000's writes, at most %u held", LOG_CAPACITY);
+		fprintf(out, "(ok)\n");
+	} else if (strcmp(w[0], "log") == 0 && n == 2 && strcmp(w[1], "off") == 0) {
+		logging = 0;
+		unwrap_writes();
+		fprintf(out, "(ok)\n");
+	} else if (strcmp(w[0], "drain") == 0 && n == 1) {
+		drain();
 	} else if (strcmp(w[0], "pad") == 0) {
 		static const struct { const char *name; uint16_t bit; } buttons[] = {
 			{ "up", 0x001 }, { "down", 0x002 }, { "left", 0x004 }, { "right", 0x008 }, { "b", 0x010 },
@@ -806,10 +1217,14 @@ static int answer(char **w, int n)
 			put_sh2(strcmp(w[1], "master") == 0 ? &msh2 : &ssh2);
 	} else if (strcmp(w[0], "memory") == 0 && n == 4 && number(w[2], &a) == 0 && number(w[3], &b) == 0) {
 		read_space(w[1], a, b);
+	} else if ((strcmp(w[0], "save") == 0 || strcmp(w[0], "load") == 0) && in_frame) {
+		/* Where a frame stands is no state's: finished first. */
+		reply_error("the machine is stopped inside a frame, which no state holds: (frames 1) ends it");
 	} else if (strcmp(w[0], "save") == 0 && n == 1) {
 		save_state();
 	} else if (strcmp(w[0], "load") == 0 && n == 2) {
 		load_state(w[1]);
+		cycles_seen = (uint32_t)SekCyclesDone();
 	} else if (strcmp(w[0], "screenshot") == 0 && n == 2) {
 		if (screenshot(w[1]) != 0)
 			reply_error(strerror(errno));
@@ -988,7 +1403,7 @@ int main(int argc, char **argv)
 	}
 	fprintf(out, ")))\n");
 	for (;;) {
-		char   *w[16];
+		char   *w[32];
 		ssize_t got = getline(&line, &cap, stdin);
 		int     n;
 
@@ -998,12 +1413,26 @@ int main(int argc, char **argv)
 			line[--got] = 0;
 		if (got == 0)
 			continue;
-		n = words(line, w, 16);
+		/* (until (PC ...) [MAX]): where the list ends, which words() does
+		 * not keep -- the index of the word after it, or 0. */
+		int listed = 0;
+		{
+			const char *open = strstr(line, "(until (");
+			const char *close = open != NULL ? strchr(open + 8, ')') : NULL;
+
+			if (close != NULL) {
+				listed = 1;
+				for (const char *p = open + 8; p < close; p++)
+					if (*p != ' ' && (p == open + 8 || p[-1] == ' '))
+						listed++;
+			}
+		}
+		n = words(line, w, 32);
 		if (n < 0) {
 			reply_error("a request is (WORD ...), one to a line");
 			continue;
 		}
-		if (answer(w, n))
+		if (answer(w, n, listed))
 			break;
 	}
 	free(line);

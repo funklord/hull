@@ -350,6 +350,45 @@ PY
 	check_cd "a state too short is refused" '^short \(error "\(load \\"HEX\\"\), a state \(save\) gave"\)$'
 	check_cd "one PicoDrive refuses is said" '^refused \(error "PicoDrive refused the state"\)$'
 	check_cd "and the machine goes on as it was" '^still \(ok 3\)$'
+	# Stepping and the log, inside a frame: the 68000's code is move.b
+	# #1,$A15101 at $200, move.b #3,$A15101 at $208, bra.s to itself at
+	# $210. (step) runs the first, the log holding its write; (until)
+	# stops at the loop; (cpu set) moves it, (poke) writes RAM, and a
+	# state is refused until (frames 1) has ended the frame stopped in.
+	out=$(printf '%s\n' '(log on)' '(step)' '(drain)' '(step 2)' '(until 528)' '(save)' \
+		'(until (512 9999) 2)' '(frames 1)' '(cpu set (d3 77) (pc 512))' '(step)' '(poke ram 16 "beef")' '(memory ram 16 2)' \
+		'(until 528 x)' '(drain)' |
+		XDG_DATA_HOME=$dir/none timeout 30 "$hull32x" "$dir/test.32x" 2> /dev/null | tail -n +2)
+	line() { printf '%s\n' "$out" | sed -n "$1p"; }
+	cases=$((cases + 1))
+	line 1 | grep -q '^(ok)$' || fail "(log on) is taken" "$out"
+	cases=$((cases + 1))
+	line 2 | grep -Eq '^\(cpu \(d0 0\) .*\(pc 520\) \(sr [0-9]+\) \(cycles [1-9][0-9]*\)\)$' ||
+		fail "(step) runs one instruction, the 68000 then at \$208" "$(line 2)"
+	cases=$((cases + 1))
+	line 3 | grep -Eq '^\(writes \(dropped 0\) \(w 512 10572033 1 1 [0-9]+\)\)$' ||
+		fail "the log holds its write: pc, address, value, size, clock" "$(line 3)"
+	cases=$((cases + 1))
+	line 4 | grep -Eq '\(pc 528\)' || fail "(step 2) runs two more, to the loop" "$(line 4)"
+	cases=$((cases + 1))
+	line 5 | grep -Eq '^\(reached [0-9]+\)$' || fail "(until PC) stops at the next arrival there" "$(line 5)"
+	cases=$((cases + 1))
+	line 6 | grep -q 'stopped inside a frame' || fail "no state of a frame stopped in" "$(line 6)"
+	cases=$((cases + 1))
+	line 7 | grep -q '^(limit 2)$' || fail "(until (PC ...) MAX) gives up after MAX frames, at a frame's end" "$(line 7)"
+	cases=$((cases + 1))
+	line 8 | grep -Eq '^\(ok [0-9]+\)$' || fail "(frames 1) ends it" "$(line 8)"
+	cases=$((cases + 1))
+	line 9 | grep -Eq '\(d3 77\) .*\(pc 512\)' || fail "(cpu set) sets registers, pc among them" "$(line 9)"
+	cases=$((cases + 1))
+	line 10 | grep -Eq '\(d3 77\) .*\(pc 520\)' || fail "and the 68000 runs on from there" "$(line 10)"
+	cases=$((cases + 1))
+	line 11 | grep -q '^(ok 2)$' && line 12 | grep -q '^(memory "beef")$' || fail "(poke) writes RAM as (memory) reads it" "$out"
+	cases=$((cases + 1))
+	line 13 | grep -q 'MAX frames from 1' || fail "a bad (until) is said" "$(line 13)"
+	cases=$((cases + 1))
+	line 14 | grep -Eq '^\(writes \(dropped 0\) \(w 520 10572033 3 1 [0-9]+\) \(w 512 10572033 1 1 [0-9]+\)\)$' ||
+		fail "the log holds the writes since: \$208's, and the moved 68000's" "$(line 14)"
 	out=$(timeout 10 "$hull32x" "$dir/absent.32x" < /dev/null 2>&1; echo "status $?")
 	check_cd "a ROM not there is said so, status 1" 'absent.32x cannot be read'
 	check_cd "and ends 1" '^status 1$'

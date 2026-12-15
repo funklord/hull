@@ -43,10 +43,12 @@ it plays the game on a window at the console's frame rate, its sound on
 the default device where one opens, the keyboard pad 1 as
 .BR hull-genesis (1)
 has it. Without it, it reads one request per line on standard input and
-answers each with one s-expression on standard output: run frames, hold
-the pads' buttons, read the 68000's and each SH-2's registers, read the
-cartridge's ROM, the 68000's RAM, the SH-2s' SDRAM and the 32X's frame
-buffers, take a screenshot. It begins with
+answers each with one s-expression on standard output: run frames, step
+the 68000 or run until it reaches an address, stopped inside the frame,
+hold the pads' buttons, read and set the 68000's registers, read each
+SH-2's, read and write the 68000's RAM, the SH-2s' SDRAM and the 32X's
+frame buffers, read the cartridge's ROM, log the 68000's writes, take a
+screenshot. It begins with
 .B (ready ...)
 and ends at end of input or
 .BR (quit) .

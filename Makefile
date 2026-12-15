@@ -1586,10 +1586,27 @@ $(PICO_GEN)/m68kops.c: $(PICO_GEN)/m68kmake $(PICO_DIR)/cpu/musashi/m68k_in.c
 $(PICO_GEN)/m68kops.h: $(PICO_GEN)/m68kops.c
 $(PICO_GEN)/m68kops.o: $(PICO_GEN)/m68kops.c $(PICO_STAMP)
 	$(CC) $(filter-out -I%,$(CPPFLAGS)) $(PICO_CFLAGS) -w $(DEPFLAGS) -c -o $@ $<
-$(BUILD_DIR)/picodrive/cpu/musashi/m68kcpu.o: $(PICO_GEN)/m68kops.h
+# Musashi's instruction hook, which PicoDrive builds off, on for hull-32x's
+# (step) and (until): PicoDrive's m68kconf.h copied with the hook on and
+# calling hull_m68k_instruction_hook, given to m68kcpu.c alone -- the one
+# file that expands the hook -- by -include, so the copy's include guard
+# keeps the original's body out. The submodule is not touched. The sed is
+# checked: both lines changed, or the build stops saying so. Its lines end
+# in CR LF, which the copy drops.
+$(PICO_GEN)/hull_m68kconf.h: $(PICO_DIR)/cpu/musashi/m68kconf.h | picodrive-core
+	@mkdir -p '$(@D)'
+	sed -e 's/\r$$//' \
+	    -e 's/^#define M68K_INSTRUCTION_HOOK  *OPT_OFF$$/#define M68K_INSTRUCTION_HOOK OPT_SPECIFY_HANDLER/' \
+	    -e 's/^#define M68K_INSTRUCTION_CALLBACK() instruction_hook()$$/void hull_m68k_instruction_hook(void);\n#define M68K_INSTRUCTION_CALLBACK() hull_m68k_instruction_hook()/' \
+	    '$<' > '$@.new'
+	@test "$$(grep -c '^#define M68K_INSTRUCTION_HOOK OPT_SPECIFY_HANDLER$$' '$@.new') $$(grep -c 'CALLBACK() hull_m68k_instruction_hook()$$' '$@.new')" = '1 1' || \
+		{ echo "$@: PicoDrive's m68kconf.h no longer has the two lines hull-32x turns its hook on by" >&2; rm -f '$@.new'; exit 1; }
+	mv '$@.new' '$@'
+$(BUILD_DIR)/picodrive/cpu/musashi/m68kcpu.o: $(PICO_GEN)/m68kops.h $(PICO_GEN)/hull_m68kconf.h
+$(BUILD_DIR)/picodrive/cpu/musashi/m68kcpu.o: PICO_HOOK = -include $(PICO_GEN)/hull_m68kconf.h
 $(BUILD_DIR)/picodrive/%.o: $(PICO_DIR)/%.c $(PICO_STAMP) | picodrive-core $(PICO_GEN)/m68kops.h
 	@mkdir -p '$(@D)'
-	$(CC) $(filter-out -I%,$(CPPFLAGS)) $(PICO_CFLAGS) -w $(DEPFLAGS) -c -o $@ $<
+	$(CC) $(filter-out -I%,$(CPPFLAGS)) $(PICO_CFLAGS) $(PICO_HOOK) -w $(DEPFLAGS) -c -o $@ $<
 $(BUILD_DIR)/sega32x/main.o: sega32x/main.c play/serve.h VERSION $(PICO_STAMP) | picodrive-core
 	@mkdir -p '$(@D)'
 	$(CC) $(filter-out -I%,$(CPPFLAGS)) -D_GNU_SOURCE -isystem $(PICO_DIR) -isystem $(PICO_DIR)/pico $(PICO_CFLAGS) \
