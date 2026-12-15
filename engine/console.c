@@ -29,6 +29,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <strings.h>
 #include <sys/prctl.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
@@ -57,6 +58,11 @@ typedef struct console {
 	const char *const *valued;      /* and those that take a value */
 	const char *const *named;       /* of those, the ones whose value names a file in the directory */
 	const char        *bios;        /* a default directory under the user's data home, or NULL */
+	/* A second program for some ROMs: the 32X's, hull-32x, for a .32x. */
+	const char        *other_ending;
+	const char        *other_program;
+	const char        *other_bios;
+	const char        *other_refuses; /* a flag the second program does not take */
 } console;
 
 struct hull_machine {
@@ -229,8 +235,29 @@ static const char *read_plan(hull_machine *m, const hull_sexpr_doc *doc,
 			i++;
 		}
 	}
+	/* Which program: a 32X cartridge is hull-32x's, PicoDrive's, the
+	 * console's own core having no 32X. */
+	const char *program = m->kind->program;
+	const char *bios_dir = m->kind->bios;
+
+	if (why == NULL && m->kind->other_ending != NULL) {
+		size_t length = strlen(words[0]), ending = strlen(m->kind->other_ending);
+
+		if (length > ending && strcasecmp(words[0] + length - ending, m->kind->other_ending) == 0) {
+			program  = m->kind->other_program;
+			bios_dir = m->kind->other_bios;
+			for (unsigned i = 1u; i < count; i++)
+				if (strcmp(words[i], m->kind->other_refuses) == 0) {
+					snprintf(m->detail, sizeof m->detail, "%s is not %s's: a %s cartridge plays on it",
+					         words[i], program, m->kind->other_ending);
+					why = m->detail;
+				}
+			if (why == NULL)
+				host->log(m->core, 1, "a 32X cartridge: played by hull-32x");
+		}
+	}
 	if (why == NULL) {
-		m->argv[n++] = strdup(m->kind->program);
+		m->argv[n++] = strdup(program);
 		m->argv[n++] = strdup("--window");
 		int given_bios = 0;
 
@@ -248,15 +275,15 @@ static const char *read_plan(hull_machine *m, const hull_sexpr_doc *doc,
 		/* A console that boots from the user's own BIOS (a Mega CD's)
 		 * reads it from the user's data home when the machine names none:
 		 * the program's HOME is the machine's directory, not the user's. */
-		if (m->kind->bios != NULL && !given_bios) {
+		if (bios_dir != NULL && !given_bios) {
 			const char *data = getenv("XDG_DATA_HOME");
 			const char *home = getenv("HOME");
 			char        dir[8300];
 
 			if (data != NULL && data[0] == '/')
-				snprintf(dir, sizeof dir, "%s/hull/%s", data, m->kind->bios);
+				snprintf(dir, sizeof dir, "%s/hull/%s", data, bios_dir);
 			else if (home != NULL && home[0] == '/')
-				snprintf(dir, sizeof dir, "%s/.local/share/hull/%s", home, m->kind->bios);
+				snprintf(dir, sizeof dir, "%s/.local/share/hull/%s", home, bios_dir);
 			else
 				dir[0] = '\0';
 			if (dir[0] != '\0') {
@@ -548,7 +575,7 @@ static hull_status console_start(hull_core *core, hull_machine *m, hull_error *e
 			_exit(126);
 		close_range(3u, ~0u, 0);
 		exec_child(m);
-		dprintf(2, "%s, which a %s machine needs (%s): %s\n", m->kind->program, m->kind->engine,
+		dprintf(2, "%s, which a %s machine needs (%s): %s\n", m->argv[0], m->kind->engine,
 		        m->kind->install, strerror(errno));
 		_exit(127);
 	}
@@ -903,10 +930,10 @@ static const hull_cap_entry genesis_entries[] = {
 	{ "projection.bind",    HULL_SUP_NATIVE,   "the ROM read from the directory", NULL },
 	{ "writeback.none",     HULL_SUP_NATIVE,   NULL, NULL },
 	{ "command",            HULL_SUP_EMULATED,
-	  "the ROM or a Mega CD disc (GAME.cue, GAME.iso), a file in the directory, then any of "
-	  "hull-genesis's flags: --region, --seed N, --frames N, --screenshot NAME, --bios DIR (a "
-	  "disc's BIOS, the user's own dump; by default the user's $XDG_DATA_HOME/hull/megacd-bios)",
-	  NULL },
+	  "the ROM, a Mega CD disc (GAME.cue, GAME.iso) or a 32X cartridge (GAME.32x, played by "
+	  "hull-32x), a file in the directory, then any of hull-genesis's flags: --region, --seed N "
+	  "(not a 32X's), --frames N, --screenshot NAME, --bios DIR (a disc's BIOS or a 32X's, the "
+	  "user's own dumps; by default the user's $XDG_DATA_HOME/hull/megacd-bios or 32x-bios)", NULL },
 	{ "workdir",            HULL_SUP_EMULATED,
 	  "a Mega Drive has no directories of its own: hull-genesis runs in the machine's", NULL },
 	{ "network.none",       HULL_SUP_NATIVE,   "a Mega Drive here has no network", NULL },
@@ -958,6 +985,10 @@ static const console genesis_console = {
 	.valued  = genesis_valued,
 	.named   = genesis_named,
 	.bios    = "megacd-bios",
+	.other_ending  = ".32x",
+	.other_program = "hull-32x",
+	.other_bios    = "32x-bios",
+	.other_refuses = "--seed",
 };
 
 static hull_status nes_create(hull_core *core, hull_buf plan, hull_machine **out, hull_error *error)

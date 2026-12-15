@@ -9,6 +9,7 @@
 set -u
 
 genesis=$1
+hull32x=${2:-}
 dir=${BUILD_DIR:?}/test/genesis
 case $dir in
 */test/genesis) ;;
@@ -287,6 +288,39 @@ print(px[at:at + 3].hex())' "$dir/cd.ppm" 2>&1)
 [ "$green" = 00ee00 ] || fail "the BIOS's green backdrop is drawn" "$green"
 cases=$((cases + 1))
 [ ! -e "$dir/mcd/disc.brm" ] || fail "an untouched backup RAM is written" "$(ls -l "$dir/mcd")"
+
+# The 32X, hull-32x over PicoDrive, where it is given: a cartridge of the
+# test's own (sega32x_rom.py) whose master SH-2 writes $CAFEF00D to
+# SDRAM $06001000 and waits at $06000006, no BIOS needed.
+if [ -n "$hull32x" ]; then
+	timeout 30 python3 -I "$(dirname "$0")/sega32x_rom.py" "$dir/test.32x" || fail "the 32X cartridge was not made" ""
+	out=$(printf '(frames 30)\n(memory sdram 4096 4)\n(cpu master)\n(cpu)\n(memory dram 0 2)\n(memory vram 0 2)\n(version)\n' |
+		XDG_DATA_HOME=$dir/none timeout 30 "$hull32x" "$dir/test.32x" 2> "$dir/32x.err")
+	first=$(printf '%s\n' "$out" | head -n 1)
+	cases=$((cases + 1))
+	printf '%s\n' "$first" | grep -Eq '^\(ready \(version "[^"]+"\) \(model "32x"\) \(region "usa"\) .*\(rom \(size 32768\) \(name "HULL 32X TEST"\)\)\)$' ||
+		fail "hull-32x's first line is its ready, PicoDrive's own print kept off it" "$out"
+	check_cd "the master SH-2 wrote SDRAM" '^\(memory "cafef00d"\)$'
+	check_cd "and waits at its loop, its registers as loaded" \
+		'^\(cpu \(r0 [0-9]+\) \(r1 100667392\) \(r2 3405705229\) .*\(pc 100663302\) '
+	check_cd "the 68000's registers" '^\(cpu \(d0 0\) .*\(pc 528\) '
+	check_cd "the frame buffers' space" '^\(memory "[0-9a-f]{4}"\)$'
+	check_cd "a space that is not one" 'the spaces are rom, ram, sdram and dram'
+	check_cd "its version" '^\(version "hull-32x [^"]+ \(PicoDrive\)"\)$'
+	cases=$((cases + 1))
+	grep -q 'the 32X is switched on by the cartridge' "$dir/32x.err" &&
+		grep -q "the 32X's BIOS PicoDrive's own work" "$dir/32x.err" || fail "stderr says the 32X came on, BIOS-less" "$(cat "$dir/32x.err")"
+	SDL_VIDEODRIVER=dummy SDL_AUDIODRIVER=dummy XDG_DATA_HOME=$dir/none timeout 30 "$hull32x" --window \
+		--frames 20 --screenshot "$dir/32x.ppm" "$dir/test.32x" > /dev/null 2>&1
+	cases=$((cases + 1))
+	[ "$(head -c 11 "$dir/32x.ppm" 2>/dev/null)" = "$(printf 'P6\n320 240')" ] ||
+		fail "hull-32x plays on the window, its picture 320 x 240" "$(head -c 20 "$dir/32x.ppm" | od -c | head -2)"
+	out=$(timeout 10 "$hull32x" "$dir/absent.32x" < /dev/null 2>&1; echo "status $?")
+	check_cd "a ROM not there is said so, status 1" 'absent.32x cannot be read'
+	check_cd "and ends 1" '^status 1$'
+else
+	echo "genesis_test: no hull-32x given: the 32X not tried"
+fi
 
 echo "genesis_test: $cases cases, $failures failed"
 [ "$failures" -eq 0 ] && rm -rf "${dir:?}"

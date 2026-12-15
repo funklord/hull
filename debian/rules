@@ -30,7 +30,7 @@ HULL_TREE = BUILD_DIR='$(DEB_BUILD_DIR)' ARM64_CC= RISCV64_CC= S390X_CC= ARM_CC=
 # hull-nes and hull-apple2, whose RUNPATH is $ORIGIN alone here: the core
 # each links beside it, and no checkout's path in what is shipped.
 override_dh_auto_build:
-	$(MAKE) all nss gui hull-nes hull-apple2 hull-genesis HULL_NES_BUILD_RPATH= HULL_APPLE2_BUILD_RPATH= \
+	$(MAKE) all nss gui hull-nes hull-apple2 hull-genesis hull-32x HULL_NES_BUILD_RPATH= HULL_APPLE2_BUILD_RPATH= \
 	    $(HULL_TREE)
 
 override_dh_auto_install:

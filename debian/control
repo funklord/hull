@@ -80,7 +80,8 @@ Description: Mega Drive for hull, driven a frame or an instruction at a time
  memories, every write logged with the instruction that made it, and the
  whole machine saved and loaded. A Mega CD disc plays as well, as a cue
  sheet, an ISO or a CHD, from the user's own BIOS dump. A hull machine of
- (backend genesis) plays a game with it.
+ (backend genesis) plays a game with it. hull-32x, beside it, runs a 32X
+ cartridge around PicoDrive's core, the same way.
  .
- Genesis Plus GX is linked in, unmodified, and is under its own terms:
- not to be sold or used in a commercial product or activity.
+ Genesis Plus GX and PicoDrive are linked in, unmodified, each under its
+ own terms: not to be sold or used in a commercial product or activity.

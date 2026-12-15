@@ -300,7 +300,8 @@ void play_view::read_sound()
 		bool                    ok = false;
 		const unsigned          rate = words.size() == 6 ? words[3].toUInt(&ok) : 0u;
 		if (!ok || words[1] != "sound" || words[2] != "1" || words[4] != "2" || words[5] != "s16le" ||
-		    (words[0] != "hull-nes" && words[0] != "hull-apple2" && words[0] != "hull-genesis") ||
+		    (words[0] != "hull-nes" && words[0] != "hull-apple2" && words[0] != "hull-genesis" &&
+		     words[0] != "hull-32x") ||
 		    rate < 8000 || rate > 192000 ||
 		    snd_pcm_set_params(pcm, SND_PCM_FORMAT_S16_LE, SND_PCM_ACCESS_RW_INTERLEAVED, 2, rate, 1,
 		                       100000) != 0) {
@@ -336,7 +337,7 @@ void play_view::read_frames()
 			rows = words[4].toInt(&h_ok);
 		}
 		machine = words.value(0) == "hull-nes" ? nes : words.value(0) == "hull-apple2" ? apple2 :
-		          words.value(0) == "hull-genesis" ? genesis : unknown;
+		          words.value(0) == "hull-genesis" || words.value(0) == "hull-32x" ? genesis : unknown;
 		if (machine == unknown || !w_ok || !h_ok || words[1] != "view" || words[2] != "1" ||
 		    words[5] != "rgb" || columns < 1 || rows < 1 || columns > 4096 || rows > 4096 ||
 		    (machine == nes && (columns != 256 || rows != 240)) ||

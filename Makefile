@@ -456,7 +456,7 @@ TEST_BINS = $(BUILD_DIR)/test/sexpr_test $(BUILD_DIR)/test/framing_test \
 CPPFLAGS += -I. -Isexpr -Iagent -Ispec -Iplan -Iengine -Istore -Ioci -Icli -Icore -I$(GEN_DIR) -I$(SITU_RUNTIME)
 
 .PHONY: esp-qemu-lora check-tsan qemu-emmc
-.PHONY: all install uninstall deb deb-clean screenshots gui check-gui kernel limine nss root install-root check check-docker check-pc check-android check-cuttlefish check-hw check-broker check-broker-wire check-virtiofs check-images check-legacy check-windows kernel-check kernel-cves check-remote check-qemu check-screen check-86box check-arm64-host check-riscv64-host check-s390x-host check-ppc64le-host check-root check-systemd check-vfio check-disk check-usb check-usbredir check-vhost vhost-device dosemu2 cross-ppc64le qemu-ppc check-board check-sanitize sanitize-run check-fuzz check-flip check-line check-nes hull-nes mesen-core apple2-core hull-apple2 check-apple2 install-apple2 hull-genesis genesis-core check-genesis install-genesis test vectors style style-source style-tool style-docs contract hooks clean help install-nss install-nes install-apparmor FORCE
+.PHONY: all install uninstall deb deb-clean screenshots gui check-gui kernel limine nss root install-root check check-docker check-pc check-android check-cuttlefish check-hw check-broker check-broker-wire check-virtiofs check-images check-legacy check-windows kernel-check kernel-cves check-remote check-qemu check-screen check-86box check-arm64-host check-riscv64-host check-s390x-host check-ppc64le-host check-root check-systemd check-vfio check-disk check-usb check-usbredir check-vhost vhost-device dosemu2 cross-ppc64le qemu-ppc check-board check-sanitize sanitize-run check-fuzz check-flip check-line check-nes hull-nes mesen-core apple2-core hull-apple2 check-apple2 install-apple2 hull-genesis genesis-core check-genesis install-genesis hull-32x picodrive-core test vectors style style-source style-tool style-docs contract hooks clean help install-nss install-nes install-apparmor FORCE
 
 # The software: hull, and the agent its vm and emu engines boot. The NSS
 # module is a helper beside it, which nothing in hull needs to run and
@@ -671,7 +671,8 @@ help:
 	@echo '  screenshots  the README'"'"'s picture of hull-gui, from this build, into doc/screenshot'
 	@echo '  install-nes  hull-nes and the GPL-3 core it links, under PREFIX (not in install)'
 	@echo '  install-apple2  hull-apple2 and the GPL-2+ core it links, under PREFIX (no ROMs; not in install)'
-	@echo '  install-genesis hull-genesis, the core linked in, under PREFIX (not in install)'
+	@echo '  install-genesis hull-genesis and hull-32x, the cores linked in, under PREFIX (not in install)'
+	@echo '  hull-32x      the 32X as a program, by PicoDrive (picodrive, a submodule)'
 	@echo '  install-nss  as root: libnss_hull.so.2 into NSS_LIBDIR, for *.hull names'
 	@echo '  install-apparmor  as root: a profile letting hull make user namespaces'
 	@echo '  install-root  as root: hull-root setuid into ROOT_HELPER, and its listing'"'"'s'
@@ -1116,6 +1117,7 @@ uninstall:
 	    '$(DESTDIR)$(PREFIX)/bin/hull-tui' '$(DESTDIR)$(PREFIX)/bin/hull-nes' \
 	    '$(DESTDIR)$(PREFIX)/bin/hull-apple2' '$(DESTDIR)$(PREFIX)/share/man/man1/hull-apple2.1' \
 	    '$(DESTDIR)$(PREFIX)/bin/hull-genesis' '$(DESTDIR)$(PREFIX)/share/man/man1/hull-genesis.1' \
+	    '$(DESTDIR)$(PREFIX)/bin/hull-32x' '$(DESTDIR)$(PREFIX)/share/man/man1/hull-32x.1' \
 	    '$(DESTDIR)$(PREFIX)/share/man/man1/hull.1' '$(DESTDIR)$(PREFIX)/share/man/man1/hull-gui.1' \
 	    '$(DESTDIR)$(PREFIX)/share/man/man1/hull-tui.1' '$(DESTDIR)$(PREFIX)/share/man/man1/hull-nes.1' \
 	    '$(DESTDIR)$(PREFIX)/share/applications/$(GUI_ID).desktop' \
@@ -1124,7 +1126,7 @@ uninstall:
 		echo "rm -f $(DESTDIR)$(PREFIX)/share/icons/hicolor/$${n}x$${n}/apps/$(GUI_ID).png"; \
 		rm -f '$(DESTDIR)$(PREFIX)'/share/icons/hicolor/$${n}x$${n}/apps/$(GUI_ID).png; \
 	done
-	@for f in $(INSTALL_FILES) hull-gui hull-nes MesenCore.so hull-apple2 applewin_libretro.so hull-genesis; do \
+	@for f in $(INSTALL_FILES) hull-gui hull-nes MesenCore.so hull-apple2 applewin_libretro.so hull-genesis hull-32x; do \
 		echo "rm -f $(DESTDIR)$(HULL_LIBEXEC)/$$f"; rm -f '$(DESTDIR)$(HULL_LIBEXEC)'/$$f; \
 	done
 	@for d in $(INSTALL_DIRS); do \
@@ -1167,7 +1169,7 @@ deb:
 	dpkg-deb -x '$(DEB_DIR)'/hull-nes_$(VERSION)_*.deb "$$check" && \
 	dpkg-deb -x '$(DEB_DIR)'/hull-apple2_$(VERSION)_*.deb "$$check" && \
 	dpkg-deb -x '$(DEB_DIR)'/hull-genesis_$(VERSION)_*.deb "$$check" && \
-	for p in hull hull-gui hull-nes hull-apple2 hull-genesis; do \
+	for p in hull hull-gui hull-nes hull-apple2 hull-genesis hull-32x; do \
 		said=$$(QT_QPA_PLATFORM=offscreen timeout 20 "$$check/usr/libexec/hull/$$p" --version | head -n 1); \
 		case $$said in "$$p $(VERSION)"|"$$p $(VERSION) ("*) ;; *) false ;; esac || \
 			{ echo "deb: the packaged $$p says '$$said', VERSION $(VERSION)" >&2; exit 1; }; \
@@ -1424,7 +1426,8 @@ $(BUILD_DIR)/test/iso_test: $(TEST_ISO_OBJS) $(BUILD_DIR)/engine/iso.o $(GEN_DIR
 -include $(SEXPR_OBJS:.o=.d) $(AGENT_OBJS:.o=.d) $(SPEC_OBJS:.o=.d) $(PLAN_OBJS:.o=.d) \
          $(ENGINE_OBJS:.o=.d) $(STORE_OBJS:.o=.d) $(OCI_OBJS:.o=.d) $(CLI_OBJS:.o=.d) $(CORE_OBJS:.o=.d) \
          $(TEST_OBJS:.o=.d) $(BUILD_DIR)/nes/ines.d $(BUILD_DIR)/nes/nes.d $(BUILD_DIR)/nes/main.d $(BUILD_DIR)/play/serve.d $(BUILD_DIR)/apple2/main.d $(BUILD_DIR)/test/nes_conformance_test.d $(BUILD_DIR)/test/nes_test.d \
-         $(BUILD_DIR)/agent/agent.d $(BUILD_DIR)/genesis/main.d $(GENPLUS_OBJS:.o=.d)
+         $(BUILD_DIR)/agent/agent.d $(BUILD_DIR)/genesis/main.d $(GENPLUS_OBJS:.o=.d) \
+         $(BUILD_DIR)/sega32x/main.d $(PICO_OBJS:.o=.d)
 
 # --- checks -----------------------------------------------------------------
 
@@ -1528,21 +1531,91 @@ check-nes: $(BUILD_DIR)/test/nes_test $(BUILD_DIR)/test/nes_conformance_test $(H
 		$(BUILD_DIR)/test/nes_conformance_test blargg "$(NES_ROMS)/$$rom.nes" || exit 1; \
 	done
 
+# hull-32x: the 32X (sega32x/main.c, project.md #genesis), by PicoDrive
+# (`picodrive`, a submodule, its emu2413 a submodule of its own). Genesis
+# Plus GX has no 32X; PicoDrive has, under the same terms, and is its own
+# program as the two cores' 68000s would clash in one. Its core as its
+# common.mak lists it: Musashi for the 68000 (its opcode table generated
+# by Musashi's m68kmake into the build tree), CZ80, the SH-2s' interpreter
+# (no recompiler), no CHD. Musashi, not PicoDrive's default FAME: FAME's
+# terms ask for its own document shipped with any copy and speak only of
+# an unmodified one, where Musashi's are those the package already takes
+# on from Genesis Plus GX -- and Musashi is respec's 68000 reference.
+# Built with hull-genesis and installed with it.
+HULL_32X        = $(BUILD_DIR)/hull-32x
+PICO_DIR        = picodrive
+PICO_SOURCES    = $(addprefix $(PICO_DIR)/,pico/pico.c pico/cart.c pico/memory.c pico/state.c pico/sek.c \
+                  pico/z80if.c pico/videoport.c pico/draw2.c pico/draw.c pico/mode4.c pico/misc.c pico/eeprom.c \
+                  pico/patch.c pico/debug.c pico/media.c pico/sms.c \
+                  pico/cd/mcd.c pico/cd/memory.c pico/cd/sek.c pico/cd/cdc.c pico/cd/cdd.c pico/cd/cd_image.c \
+                  pico/cd/cd_parse.c pico/cd/gfx.c pico/cd/gfx_dma.c pico/cd/misc.c pico/cd/pcm.c pico/cd/megasd.c \
+                  pico/32x/32x.c pico/32x/memory.c pico/32x/draw.c pico/32x/sh2soc.c pico/32x/pwm.c \
+                  pico/pico/pico.c pico/pico/memory.c pico/pico/xpcm.c \
+                  pico/carthw/carthw.c pico/carthw/eeprom_spi.c \
+                  pico/carthw/svp/svp.c pico/carthw/svp/memory.c pico/carthw/svp/ssp16.c \
+                  pico/sound/sound.c pico/sound/resampler.c pico/sound/sn76496.c pico/sound/ym2612.c \
+                  pico/sound/ym2413.c pico/sound/vgm.c pico/sound/mix.c \
+                  cpu/musashi/m68kcpu.c cpu/cz80/cz80.c cpu/drc/cmn.c cpu/sh2/sh2.c cpu/sh2/mame/sh2pico.c \
+                  unzip/unzip.c)
+PICO_GEN        = $(BUILD_DIR)/picodrive/gen
+PICO_OBJS       = $(patsubst $(PICO_DIR)/%.c,$(BUILD_DIR)/picodrive/%.o,$(PICO_SOURCES)) $(PICO_GEN)/m68kops.o
+# -O2 -falign-functions=2 is load-bearing, the one place the size rule
+# (-Os) gives way: PicoDrive keeps its memory handlers in maps as an
+# address shifted right by one, so a handler at an odd address is
+# dispatched one byte wrong -- the 32X's own switch was never reached. Its
+# Makefile asks for the alignment, and GCC 14 ignores -falign-functions
+# under -Os (measured: a function's section aligned to 1 byte, to 2 under
+# -O2). Last, so it wins over CFLAGS' -O, the package's included.
+PICO_CFLAGS     = -std=gnu11 -ffunction-sections -fdata-sections $(CFLAGS) -O2 -falign-functions=2 -DEMU_M68K \
+                  -D_USE_CZ80 -I$(PICO_GEN) -I$(PICO_DIR) -I$(PICO_DIR)/pico -I$(PICO_DIR)/cpu/musashi \
+                  -include stdint.h
+PICO_STAMP      = $(BUILD_DIR)/picodrive/flags
+PICO_FLAGS_NOW  = $(strip $(CC) $(filter-out -I%,$(CPPFLAGS)) $(PICO_CFLAGS))
+$(PICO_STAMP): $(if $(subst x$(PICO_FLAGS_NOW)x,,x$(strip $(file <$(PICO_STAMP)))x),FORCE)
+	$(shell mkdir -p '$(@D)')$(file >$@,$(PICO_FLAGS_NOW))
+hull-32x: $(HULL_32X)
+picodrive-core:
+	@test -f $(PICO_DIR)/pico/pico.c || { echo 'picodrive is not checked out: git submodule update --init picodrive' >&2; exit 1; }
+	@test -f $(PICO_DIR)/pico/sound/emu2413/emu2413.c || { echo 'its emu2413 is not: git -C picodrive submodule update --init pico/sound/emu2413' >&2; exit 1; }
+# Musashi's opcode handlers, generated by its own m68kmake, a host tool.
+$(PICO_GEN)/m68kmake: $(PICO_DIR)/cpu/musashi/m68kmake.c | picodrive-core
+	@mkdir -p '$(@D)'
+	$(CC) -o $@ $<
+$(PICO_GEN)/m68kops.c: $(PICO_GEN)/m68kmake $(PICO_DIR)/cpu/musashi/m68k_in.c
+	'$(PICO_GEN)/m68kmake' '$(PICO_GEN)/' '$(PICO_DIR)/cpu/musashi/m68k_in.c' > /dev/null
+$(PICO_GEN)/m68kops.h: $(PICO_GEN)/m68kops.c
+$(PICO_GEN)/m68kops.o: $(PICO_GEN)/m68kops.c $(PICO_STAMP)
+	$(CC) $(filter-out -I%,$(CPPFLAGS)) $(PICO_CFLAGS) -w $(DEPFLAGS) -c -o $@ $<
+$(BUILD_DIR)/picodrive/cpu/musashi/m68kcpu.o: $(PICO_GEN)/m68kops.h
+$(BUILD_DIR)/picodrive/%.o: $(PICO_DIR)/%.c $(PICO_STAMP) | picodrive-core $(PICO_GEN)/m68kops.h
+	@mkdir -p '$(@D)'
+	$(CC) $(filter-out -I%,$(CPPFLAGS)) $(PICO_CFLAGS) -w $(DEPFLAGS) -c -o $@ $<
+$(BUILD_DIR)/sega32x/main.o: sega32x/main.c play/serve.h VERSION $(PICO_STAMP) | picodrive-core
+	@mkdir -p '$(@D)'
+	$(CC) $(filter-out -I%,$(CPPFLAGS)) -D_GNU_SOURCE -isystem $(PICO_DIR) -isystem $(PICO_DIR)/pico $(PICO_CFLAGS) \
+		$(shell sdl2-config --cflags) -Wall -Wextra \
+		-DHULL_VERSION='"$(VERSION)"' $(DEPFLAGS) -c -o $@ $<
+$(HULL_32X): $(BUILD_DIR)/sega32x/main.o $(BUILD_DIR)/play/serve.o $(PICO_OBJS)
+	$(CC) $(HOST_CFLAGS) $(LDFLAGS) -o $@ $^ $(shell sdl2-config --libs) -lz -lm
+
 # install-genesis: hull-genesis beside hull in HULL_LIBEXEC, bin/hull-genesis
 # a link to it, as install-apple2 does; the core is linked in, not beside
 # it. Its own target: `install` and the hull package carry none of it.
-install-genesis: $(HULL_GENESIS)
+install-genesis: $(HULL_GENESIS) $(HULL_32X)
 	install -D -m 0755 '$(HULL_GENESIS)' '$(DESTDIR)$(HULL_LIBEXEC)/hull-genesis'
+	install -D -m 0755 '$(HULL_32X)' '$(DESTDIR)$(HULL_LIBEXEC)/hull-32x'
 	install -d '$(DESTDIR)$(PREFIX)/bin'
 	ln -sf '$(HULL_LIBEXEC)/hull-genesis' '$(DESTDIR)$(PREFIX)/bin/hull-genesis'
+	ln -sf '$(HULL_LIBEXEC)/hull-32x' '$(DESTDIR)$(PREFIX)/bin/hull-32x'
 	install -D -m 0644 packaging/hull-genesis.1 '$(DESTDIR)$(PREFIX)/share/man/man1/hull-genesis.1'
+	install -D -m 0644 packaging/hull-32x.1 '$(DESTDIR)$(PREFIX)/share/man/man1/hull-32x.1'
 
 # The Mega Drive (project.md #genesis): hull-genesis's requests over
 # Genesis Plus GX, against a cartridge the suite assembles by hand; then
 # (backend genesis) machines, played as the core's children, their view,
 # pad and sound through `hull exec`.
-check-genesis: $(HULL_GENESIS) $(HULL)
-	BUILD_DIR='$(BUILD_DIR)' sh test/genesis_test.sh '$(HULL_GENESIS)'
+check-genesis: $(HULL_GENESIS) $(HULL_32X) $(HULL)
+	BUILD_DIR='$(BUILD_DIR)' sh test/genesis_test.sh '$(HULL_GENESIS)' '$(HULL_32X)'
 	BUILD_DIR='$(BUILD_DIR)' sh test/genesis_machine_test.sh '$(HULL)' '$(HULL_GENESIS)'
 
 # The Apple II (project.md #apple2): hull-apple2 over the AppleWin core
@@ -2136,7 +2209,9 @@ clean: deb-clean
 	        $(FUZZ_FILES) \
 	        $(FLIP_TEST_FILES) $(NSS_LIB) $(BUILD_DIR)/hull.apparmor $(CLIENT_LIB) $(GUI_BIN) $(QMAKE_PATHS) \
 	        $(GUI_TEST_FILES) \
-	        $(HULL_GENESIS) $(BUILD_DIR)/genesis/main.o $(BUILD_DIR)/genesis/main.d $(GENPLUS_OBJS) $(GENPLUS_OBJS:.o=.d)
+	        $(HULL_GENESIS) $(BUILD_DIR)/genesis/main.o $(BUILD_DIR)/genesis/main.d $(GENPLUS_OBJS) $(GENPLUS_OBJS:.o=.d) \
+	        $(HULL_32X) $(BUILD_DIR)/sega32x/main.o $(BUILD_DIR)/sega32x/main.d $(PICO_OBJS) $(PICO_OBJS:.o=.d) \
+	        $(PICO_GEN)/m68kmake $(PICO_GEN)/m68kops.c $(PICO_GEN)/m68kops.h $(PICO_STAMP) $(GENPLUS_STAMP)
 	@# qmake's builds, each cleaned by its own Makefile, which names its files.
 	@# The guard shares the line: make runs a line holding $(MAKE) even under
 	@# -n or -t, and a dry run would otherwise clean.

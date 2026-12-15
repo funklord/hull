@@ -16,3 +16,7 @@
 	path = genplus
 	url = https://github.com/libretro/Genesis-Plus-GX
 	ignore = dirty
+[submodule "picodrive"]
+	path = picodrive
+	url = https://github.com/notaz/picodrive
+	ignore = dirty

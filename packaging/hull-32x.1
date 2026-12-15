@@ -1,0 +1,116 @@
+.TH HULL-32X 1 "2026-12-15" "hull" "User Commands"
+.SH NAME
+hull-32x \- a Mega Drive with its 32X, driven by requests or played on a window
+.SH SYNOPSIS
+.B hull-32x
+.RB [ \-\-region
+.IR auto | usa | europe | japan ]
+.RB [ \-\-bios
+.IR DIR ]
+.I ROM
+.br
+.B hull-32x \-\-window
+.RB [ \-\-frames
+.IR N ]
+.RB [ \-\-screenshot
+.IR PATH ]
+.RB [ \-\-view
+.IR SOCKET ]
+.RB [ \-\-sound
+.IR SOCKET ]
+.RI [ "the same flags" ]
+.I ROM
+.br
+.B hull-32x \-\-version
+.SH DESCRIPTION
+.B hull-32x
+is hull's 32X, a Mega Drive with Sega's 32X on it, around PicoDrive's
+core, which it links. A hull machine of
+.B (backend genesis)
+plays a
+.I .32x
+cartridge with it, as it plays a Mega Drive's with
+.BR hull-genesis (1).
+.PP
+A 32X game runs without Sega's 32X BIOS: PicoDrive does the BIOS's work
+itself. Where you have dumps of your own,
+.B \-\-bios
+gives them.
+.PP
+With
+.BR \-\-window ,
+it plays the game on a window at the console's frame rate, its sound on
+the default device where one opens, the keyboard pad 1 as
+.BR hull-genesis (1)
+has it. Without it, it reads one request per line on standard input and
+answers each with one s-expression on standard output: run frames, hold
+the pads' buttons, read the 68000's and each SH-2's registers, read the
+cartridge's ROM, the 68000's RAM, the SH-2s' SDRAM and the 32X's frame
+buffers, take a screenshot. It begins with
+.B (ready ...)
+and ends at end of input or
+.BR (quit) .
+The requests are listed at the head of
+.I sega32x/main.c
+in hull's source.
+.SH OPTIONS
+.TP
+.BI \-\-region " REGION"
+the console's region:
+.B auto
+(the cartridge's own, the default),
+.BR usa ,
+.B europe
+or
+.BR japan .
+.TP
+.BI \-\-bios " DIR"
+read your own 32X BIOS dumps from
+.IR DIR ,
+by default
+.IR $XDG_DATA_HOME/hull/32x-bios :
+.I 32X_G_BIOS.BIN
+(the 68000's),
+.I 32X_M_BIOS.BIN
+and
+.I 32X_S_BIOS.BIN
+(the two SH-2s'), each used where it is there.
+.TP
+.BI \-\-frames " N"
+with
+.BR \-\-window ,
+end after
+.I N
+frames.
+.TP
+.BI \-\-screenshot " PATH"
+with
+.BR \-\-window ,
+write the last frame to
+.I PATH
+as a PPM.
+.TP
+.BI \-\-view " SOCKET"
+with
+.BR \-\-window ,
+serve the picture to viewers on a Unix socket, as
+.BR hull-genesis (1)
+does.
+.TP
+.BI \-\-sound " SOCKET"
+with
+.BR \-\-window ,
+serve its sound likewise.
+.TP
+.B \-\-version
+say the version and end.
+.SH EXIT STATUS
+0 when the window or the requests end normally; 1 when the cartridge
+cannot be loaded or no window opens; 2 for a usage error.
+.SH COPYRIGHT
+PicoDrive is under its own terms: it may not be sold, nor used in a
+commercial product or activity. Its components' terms are in
+.IR /usr/share/doc/hull-genesis/copyright .
+.SH SEE ALSO
+.BR hull (1),
+.BR hull-genesis (1)

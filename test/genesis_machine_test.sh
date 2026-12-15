@@ -199,6 +199,21 @@ out=$(cd "$dir" && XDG_RUNTIME_DIR=$dir/run-data XDG_DATA_HOME=$dir/data HULL_CO
 check "naming none, the user's own data home's BIOS boots a cue sheet's disc" \
 	"$(printf '%s\n' "$out" | tr '\n' ' ')" 'a Mega CD disc of 2 tracks.*its BIOS from .*/data/hull/megacd-bios.* status 0 $'
 
+# A 32X cartridge as a genesis machine: played by hull-32x, PicoDrive's,
+# beside hull-genesis on PATH; --seed, hull-genesis's alone, refused.
+if [ -x "$(dirname "$hull_genesis")/hull-32x" ]; then
+	ln -sf "$(dirname "$hull_genesis")/hull-32x" "$dir/bin/hull-32x"
+	timeout 30 python3 -I "$(dirname "$0")/sega32x_rom.py" "$dir/game/test.32x" || echo "genesis_machine_test: no 32X cartridge" >&2
+	out=$(run x32 '"test.32x" "--frames" "30" "--screenshot" "x32.ppm"')
+	check "a 32X cartridge plays as a genesis machine, by hull-32x" "$out" '^status 0$'
+	check "its 32X switched on" "$out" 'hull-32x: info: the 32X is switched on by the cartridge'
+	check "its picture the view's 320 x 240" "$(head -c 11 "$dir/game/x32.ppm" 2>/dev/null | tr '\n' ' ')" '^P6 320 240 ?$'
+	out=$(run seeded32 '"test.32x" "--seed" "3"')
+	check "--seed is refused for a 32X cartridge" "$out" '--seed is not hull-32x.s: a .32x cartridge plays on it'
+else
+	echo "genesis_machine_test: no hull-32x beside hull-genesis: the 32X not tried"
+fi
+
 # A PATH of the test's own holding only `timeout`, which runs hull: the
 # hull-genesis package puts hull-genesis in /usr/bin.
 mkdir -p "$dir/no-genesis"

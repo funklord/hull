@@ -263,6 +263,129 @@ License: MIT-0
  TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION WITH THE
  SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
 
+Files: picodrive/*
+Copyright: 2004 fDave
+ 2006-2013 notaz (Grazvydas Ignotas)
+ 2019-2026 irixxxx
+ and PicoDrive's other authors, as its AUTHORS names them
+License: PicoDrive
+Comment: PicoDrive, vendored unmodified as a submodule, its emu2413 a
+ submodule of its own, linked into hull-32x, which only the hull-genesis
+ package carries. Its files say "the terms of MAME license", which its
+ COPYING states. Built: its core, Musashi for the 68000 (not FAME, not
+ built), CZ80, the SH-2 interpreter, its unzip; no CHD, no recompiler.
+ The components below are built into the same program, each under its
+ own terms.
+
+Files: picodrive/cpu/musashi/*
+Copyright: 1998-2007 Karl Stenerud
+License: Musashi
+Comment: Musashi, as PicoDrive carries it; its m68kops.c generated from
+ m68k_in.c by its m68kmake at build time.
+
+Files: picodrive/cpu/sh2/mame/*
+Copyright: Juergen Buchmueller
+License: SH2-Buchmueller
+Comment: The portable SH-2 emulator, as sh2.c states.
+
+Files: picodrive/cpu/cz80/*
+Copyright: 2004-2005 Stephane Dallongeville
+License: PicoDrive
+Comment: CZ80, modified by NJ; its files state no terms of their own.
+
+Files: picodrive/pico/sound/emu2413/*
+Copyright: 2001-2019 Mitsutaka Okazaki
+License: Expat
+Comment: emu2413, as its LICENSE states.
+
+Files: picodrive/pico/sound/vgm.c
+Copyright: PicoDrive's authors
+License: Expat
+Comment: As its SPDX line states.
+
+Files: picodrive/pico/sound/resampler.c
+Copyright: 2022 irixxxx
+License: GPL-2+ or PicoDrive
+Comment: As it states, "any of these licenses (at your option)"; its SINC
+ filter generation is from the blipper library, under the terms the file
+ quotes.
+
+Files: picodrive/pico/carthw/svp/ssp16.c
+Copyright: 2008 Grazvydas "notaz" Ignotas
+License: BSD-3-Clause-notaz
+Comment: The SSP160x interpreter, as it states.
+
+License: PicoDrive
+ Redistribution and use of this code or any derivative works are
+ permitted provided that the following conditions are met:
+ .
+ * Redistributions may not be sold, nor may they be used in a commercial
+ product or activity.
+ .
+ * Redistributions that are modified from the original source must
+ include the complete source code, including the source code for all
+ components used by a binary built from the modified sources. However, as
+ a special exception, the source code distributed need not include
+ anything that is normally distributed (in either source or binary form)
+ with the major components (compiler, kernel, and so on) of the operating
+ system on which the executable runs, unless that component itself
+ accompanies the executable.
+ .
+ * Redistributions must reproduce the above copyright notice, this list of
+ conditions and the following disclaimer in the documentation and/or other
+ materials provided with the distribution.
+ .
+ THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS "AS
+ IS" AND ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED TO,
+ THE IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR A PARTICULAR
+ PURPOSE ARE DISCLAIMED. IN NO EVENT SHALL THE COPYRIGHT OWNER OR
+ CONTRIBUTORS BE LIABLE FOR ANY DIRECT, INDIRECT, INCIDENTAL, SPECIAL,
+ EXEMPLARY, OR CONSEQUENTIAL DAMAGES (INCLUDING, BUT NOT LIMITED TO,
+ PROCUREMENT OF SUBSTITUTE GOODS OR SERVICES; LOSS OF USE, DATA, OR
+ PROFITS; OR BUSINESS INTERRUPTION) HOWEVER CAUSED AND ON ANY THEORY OF
+ LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY, OR TORT (INCLUDING
+ NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE OF THIS
+ SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
+
+License: SH2-Buchmueller
+ - This source code is released as freeware for non-commercial purposes.
+ - You are free to use and redistribute this code in modified or
+   unmodified form, provided you list me in the credits.
+ - If you modify this source code, you must add a notice to each modified
+   source file that it has been changed.  If you're a nice person, you
+   will clearly mark each change too.  :)
+ - If you wish to use this for commercial purposes, please contact me at
+   pullmoll@t-online.de
+ - The author of this copywritten work reserves the right to change the
+   terms of its usage and license at any time, including retroactively
+ - This entire notice must remain in the source code.
+
+License: BSD-3-Clause-notaz
+ Redistribution and use in source and binary forms, with or without
+ modification, are permitted provided that the following conditions are
+ met:
+ .
+ * Redistributions of source code must retain the above copyright
+   notice, this list of conditions and the following disclaimer.
+ * Redistributions in binary form must reproduce the above copyright
+   notice, this list of conditions and the following disclaimer in the
+   documentation and/or other materials provided with the distribution.
+ * Neither the name of the organization nor the names of its
+   contributors may be used to endorse or promote products derived from
+   this software without specific prior written permission.
+ .
+ THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS "AS
+ IS" AND ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED TO,
+ THE IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR A PARTICULAR
+ PURPOSE ARE DISCLAIMED. IN NO EVENT SHALL COPYRIGHT HOLDER OR
+ CONTRIBUTORS BE LIABLE FOR ANY DIRECT, INDIRECT, INCIDENTAL, SPECIAL,
+ EXEMPLARY, OR CONSEQUENTIAL DAMAGES (INCLUDING, BUT NOT LIMITED TO,
+ PROCUREMENT OF SUBSTITUTE GOODS OR SERVICES; LOSS OF USE, DATA, OR
+ PROFITS; OR BUSINESS INTERRUPTION) HOWEVER CAUSED AND ON ANY THEORY OF
+ LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY, OR TORT (INCLUDING
+ NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE OF THIS
+ SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
+
 License: GenesisPlusGX
  Redistribution and use of this code or any derivative works are
  permitted provided that the following conditions are met:

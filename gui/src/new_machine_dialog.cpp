@@ -152,8 +152,8 @@ new_machine_dialog::new_machine_dialog(const QString &hull_path, const QStringLi
 		{ "virtualbox", "a whole PC, in VirtualBox" },
 		{ "mobile", "an Android phone" },
 		{ "nes", "a NES game: its ROM in the source folder, its file name the command" },
-		{ "genesis", "a Mega Drive game or Mega CD disc: its ROM or .cue in the source folder, its file "
-		             "name the command" },
+		{ "genesis", "a Mega Drive, Mega CD or 32X game: its ROM, .cue or .32x in the source folder, "
+		             "its file name the command" },
 		{ "apple2", "an Apple II, from its disk image, with your own ROM dumps" },
 	};
 	for (const auto &pair : backends)
