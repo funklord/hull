@@ -422,8 +422,32 @@ PY
 	cases=$((cases + 1))
 	line 13 | grep -q 'MAX frames from 1' || fail "a bad (until) is said" "$(line 13)"
 	cases=$((cases + 1))
-	line 14 | grep -Eq '^\(writes \(dropped 0\) \(w 520 10572033 3 1 [0-9]+\) \(w 512 10572033 1 1 [0-9]+\)\)$' ||
-		fail "the log holds the writes since: \$208's, and the moved 68000's" "$(line 14)"
+	# The SH-2s' writes between them, (m ...) and (s ...).
+	line 14 | grep -Eq '^\(writes \(dropped 0\) \(w 520 10572033 3 1 [0-9]+\) .*\(w 512 10572033 1 1 [0-9]+\)\)$' ||
+		fail "the log holds the 68000's writes since: \$208's, and the moved 68000's" "$(line 14)"
+	# The SH-2s: the 68000 switches the 32X on, (until master) stops the
+	# master before its loop's bra at $06000006, after its mov.l has
+	# written SDRAM, which the log holds as the master's (m); a step goes
+	# to the bra's delay slot, the next back to the bra; the slave is met
+	# at the same loop; and an SH-2 of a 32X not yet on is said.
+	out=$(printf '%s\n' '(step master)' '(log on)' '(step 2)' '(until master 100663302 30)' '(memory sdram 4096 4)' \
+		'(drain)' '(step master)' '(step master)' '(until slave (100663302) 5)' '(step)' |
+		XDG_DATA_HOME=$dir/none timeout 30 "$hull32x" "$dir/test.32x" 2> /dev/null | tail -n +2)
+	cases=$((cases + 1))
+	line 1 | grep -q 'not switched on' || fail "an SH-2 of a 32X not on is said" "$(line 1)"
+	cases=$((cases + 1))
+	line 4 | grep -Eq '^\(reached [0-9]+\)$' && line 5 | grep -q '^(memory "cafef00d")$' ||
+		fail "(until master PC) stops the master at its loop, SDRAM written" "$out"
+	cases=$((cases + 1))
+	line 6 | grep -Eq '\(m 100663300 100667392 3405705229 4 [0-9]+\)' ||
+		fail "the log holds the master's write, its mov.l's address" "$(line 6)"
+	cases=$((cases + 1))
+	line 7 | grep -Eq '\(ppc 100663304\)\)$' && line 8 | grep -Eq '\(ppc 100663302\)\)$' ||
+		fail "(step master) goes to the bra's delay slot, and back to the bra" "$out"
+	cases=$((cases + 1))
+	line 9 | grep -Eq '^\(reached 100663302 [0-9]+\)$' || fail "(until slave (PC ...)) meets the slave" "$(line 9)"
+	cases=$((cases + 1))
+	line 10 | grep -Eq '^\(cpu \(d0 0\) .*\(pc 528\)' || fail "and the 68000 steps on after an SH-2's stop" "$(line 10)"
 	out=$(timeout 10 "$hull32x" "$dir/absent.32x" < /dev/null 2>&1; echo "status $?")
 	check_cd "a ROM not there is said so, status 1" 'absent.32x cannot be read'
 	check_cd "and ends 1" '^status 1$'

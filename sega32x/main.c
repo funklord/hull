@@ -27,23 +27,32 @@
  *                             (cycles N) its clocks from power-on
  *   (cpu master) (cpu slave)  an SH-2's: (cpu (r0 N) ... (r15 N) (pc N)
  *                             (pr N) (sr N) (gbr N) (vbr N) (mach N)
- *                             (macl N))
+ *                             (macl N) (ppc N)), ppc its last fetch: at a
+ *                             stop before one of its instructions, that
+ *                             one's address
  *   (memory SPACE ADDR LEN)   rom, ram (the 68000's 64K), sdram (the SH-2s'
  *                             256K) or dram (the 32X's two frame buffers,
  *                             128K each, one after the other), big-endian
- *   (step) (step N)           the 68000 run N instructions (1), inside a frame
- *                             if it ends there; answered as (cpu), or (limit
- *                             N) after 600 frames that ran none of them
- *   (until PC [MAX])          the machine run until the 68000 is about to
- *   (until (PC ...) [MAX])    execute an instruction at PC (or one of up to
- *                             16), stopped there: (reached CYCLES), the list
- *                             form (reached PC CYCLES); or after MAX frames
- *                             (600) have ended, (limit MAX)
+ *   (step [CPU] [N])          N instructions (1) of the 68000, or of CPU,
+ *                             master or slave, the SH-2 named; stopped
+ *                             inside a frame if it ends there; answered as
+ *                             (cpu) or (cpu CPU), or (limit N) after 600
+ *                             frames that ran none of them
+ *   (until [CPU] PC [MAX])    the machine run until the 68000 (or CPU) is
+ *   (until [CPU] (PC ...) [MAX])  about to execute an instruction at PC (or
+ *                             one of up to 16), stopped there: (reached
+ *                             CYCLES), the list form (reached PC CYCLES); or
+ *                             after MAX frames (600) have ended, (limit MAX).
+ *                             An SH-2's CYCLES are in the 68000's clocks
  *   (cpu set (REG N) ...)     the 68000's registers, d0-d7 a0-a7 pc sr
  *   (poke SPACE ADDR "HEX")   bytes into ram, sdram or dram, as (memory)
- *   (log on) (log off)        the 68000's writes kept, at most 2^18, then
- *   (drain)                   (writes (dropped N) (w PC ADDR VALUE SIZE
- *                             CYCLE) ...), and the log emptied
+ *   (log on) (log off)        the 68000's writes kept, and the SH-2s', at
+ *   (drain)                   most 2^18, then (writes (dropped N) (w PC ADDR
+ *                             VALUE SIZE CYCLE) ...), and the log emptied:
+ *                             w the 68000's, m and s the master's and the
+ *                             slave's, CYCLE the 68000's clock (an SH-2's PC
+ *                             0 for what PicoDrive writes in its name, the
+ *                             BIOS's initial load)
  *   (save) (load "HEX")       the whole machine, its frame count with it, as
  *                             (state "HEX"): PicoDrive's state, eight bytes
  *                             of the count before it; a state it refuses is
@@ -232,6 +241,7 @@ static void run_frame(void)
 /* --- the 68000's writes, (log on) and (drain) ---------------------------- */
 
 typedef struct entry {
+	char     who;       /* w the 68000, m and s the master and slave SH-2s */
 	uint32_t pc;
 	uint32_t address;
 	uint32_t value;
@@ -265,11 +275,20 @@ static void record(uint32_t address, uint32_t value, uint8_t size)
 		return;
 	}
 	e = &log_entries[log_count++];
+	e->who     = 'w';
 	e->pc      = at_pc;
 	e->address = address & 0xFFFFFFu;
 	e->value   = value;
 	e->size    = size;
 	e->cycle   = cycles_now();
+}
+
+/* A clock in PicoDrive's 68000 reference clocks, 32 bits, as the 64-bit
+ * count: the SH-2s run in slices about the 68000's time. */
+static uint64_t clock_of(uint32_t reference)
+{
+	cycles_now();
+	return cycles_total + (uint64_t)(int64_t)(int32_t)(reference - cycles_seen);
 }
 
 static void logged_write8(unsigned int address, unsigned char value)
@@ -325,7 +344,7 @@ static void drain(void)
 	for (size_t i = 0; i < log_count; i++) {
 		const entry *e = &log_entries[i];
 
-		fprintf(out, " (w %u %u %u %u %llu)", e->pc, e->address, e->value, e->size,
+		fprintf(out, " (%c %u %u %u %u %llu)", e->who, e->pc, e->address, e->value, e->size,
 		        (unsigned long long)e->cycle);
 	}
 	fprintf(out, ")\n");
@@ -352,7 +371,9 @@ static uint64_t   fired;           /* the hook's calls, one before each instruct
 static uint64_t   stop_at;         /* (step): the call to stop at; 0 none */
 static uint32_t   until_pc[16];
 static int        until_count;
+static int        until_cpu;       /* 0 the 68000, 1 the master SH-2, 2 the slave */
 static uint32_t   reached;
+static int        stopped_cpu;     /* whose instruction the machine is stopped before */
 
 static void frames_loop(void)
 {
@@ -371,7 +392,7 @@ void hull_m68k_instruction_hook(void)
 	int      stop = 0;
 
 	fired++;
-	if (!logging && !stop_at && until_count == 0)
+	if (!logging && !stop_at && (until_count == 0 || until_cpu != 0))
 		return;
 	pc = (uint32_t)SekPc & 0xFFFFFFu;
 	if (logging) {
@@ -380,7 +401,7 @@ void hull_m68k_instruction_hook(void)
 	}
 	if (stop_at != 0 && fired == stop_at)
 		stop = 1;
-	for (int i = 0; !stop && i < until_count; i++)
+	for (int i = 0; !stop && until_cpu == 0 && i < until_count; i++)
 		if (until_pc[i] == pc) {
 			stop    = 1;
 			reached = pc;
@@ -388,7 +409,91 @@ void hull_m68k_instruction_hook(void)
 	if (!stop || frames_stack == NULL)
 		return;
 	frame_ended = 0;
+	stopped_cpu = 0;
 	swapcontext(&frames_context, &requests_context);
+}
+
+/* The SH-2s, PicoDrive's interpreter: no hook of their own, so the link
+ * wraps the reads and writes it makes through pico/32x/memory.c (the
+ * Makefile's --wrap). An instruction is fetched by a 16-bit read at the
+ * address the interpreter has just put in ppc, and that read is their
+ * hook: a stop there is before the instruction, and on going on the
+ * fetch reads what is there then. A fetch is told from a data read at the
+ * same address by the interpreter's state: pc is the address for an
+ * ordinary fetch, delay is for a delay slot's. MAME's BRA reads the word
+ * at ppc again for its busy-loop hack, pc moved on and delay 0 -- which
+ * this leaves out, and which counted as a fetch made a branch to itself
+ * three instructions. */
+u32 REGPARM(2) __real_p32x_sh2_read16(u32 a, SH2 *sh2);
+void REGPARM(3) __real_p32x_sh2_write8(u32 a, u32 d, SH2 *sh2);
+void REGPARM(3) __real_p32x_sh2_write16(u32 a, u32 d, SH2 *sh2);
+void REGPARM(3) __real_p32x_sh2_write32(u32 a, u32 d, SH2 *sh2);
+u32 REGPARM(2) __wrap_p32x_sh2_read16(u32 a, SH2 *sh2);
+void REGPARM(3) __wrap_p32x_sh2_write8(u32 a, u32 d, SH2 *sh2);
+void REGPARM(3) __wrap_p32x_sh2_write16(u32 a, u32 d, SH2 *sh2);
+void REGPARM(3) __wrap_p32x_sh2_write32(u32 a, u32 d, SH2 *sh2);
+
+static uint64_t sh2_fired[2];
+static uint64_t sh2_stop_at[2];
+
+u32 REGPARM(2) __wrap_p32x_sh2_read16(u32 a, SH2 *sh2)
+{
+	if (a == sh2->ppc && (a == sh2->pc || a == sh2->delay)) {
+		int who = sh2->is_slave ? 1 : 0;
+		int stop = 0;
+
+		sh2_fired[who]++;
+		if (sh2_stop_at[who] != 0 && sh2_fired[who] == sh2_stop_at[who])
+			stop = 1;
+		for (int i = 0; !stop && until_cpu == who + 1 && i < until_count; i++)
+			if (until_pc[i] == a) {
+				stop    = 1;
+				reached = a;
+			}
+		if (stop && frames_stack != NULL) {
+			frame_ended = 0;
+			stopped_cpu = who + 1;
+			swapcontext(&frames_context, &requests_context);
+		}
+	}
+	return __real_p32x_sh2_read16(a, sh2);
+}
+
+static void record_sh2(SH2 *sh2, u32 a, u32 d, uint8_t size)
+{
+	entry *e;
+
+	if (!logging)
+		return;
+	if (log_count == LOG_CAPACITY) {
+		log_dropped++;
+		return;
+	}
+	e = &log_entries[log_count++];
+	e->who     = sh2->is_slave ? 's' : 'm';
+	e->pc      = sh2->ppc;
+	e->address = a;
+	e->value   = size == 4 ? d : size == 2 ? d & 0xFFFFu : d & 0xFFu;
+	e->size    = size;
+	e->cycle   = clock_of(sh2_cycles_done_m68k(sh2));
+}
+
+void REGPARM(3) __wrap_p32x_sh2_write8(u32 a, u32 d, SH2 *sh2)
+{
+	record_sh2(sh2, a, d, 1);
+	__real_p32x_sh2_write8(a, d, sh2);
+}
+
+void REGPARM(3) __wrap_p32x_sh2_write16(u32 a, u32 d, SH2 *sh2)
+{
+	record_sh2(sh2, a, d, 2);
+	__real_p32x_sh2_write16(a, d, sh2);
+}
+
+void REGPARM(3) __wrap_p32x_sh2_write32(u32 a, u32 d, SH2 *sh2)
+{
+	record_sh2(sh2, a, d, 4);
+	__real_p32x_sh2_write32(a, d, sh2);
 }
 
 /* The machine run until the frame under way ends, 1, or a stop is met
@@ -474,8 +579,10 @@ static void put_sh2(const SH2 *sh2)
 	fprintf(out, "(cpu");
 	for (int i = 0; i < 16; i++)
 		fprintf(out, " (r%d %u)", i, sh2->r[i]);
-	fprintf(out, " (pc %u) (pr %u) (sr %u) (gbr %u) (vbr %u) (mach %u) (macl %u))\n", sh2->pc, sh2->pr,
-	       sh2->sr, sh2->gbr, sh2->vbr, sh2->mach, sh2->macl);
+	/* ppc: the instruction last fetched -- at a stop before one of this
+	 * SH-2's, that one's address, pc having moved on past it. */
+	fprintf(out, " (pc %u) (pr %u) (sr %u) (gbr %u) (vbr %u) (mach %u) (macl %u) (ppc %u))\n", sh2->pc,
+	       sh2->pr, sh2->sr, sh2->gbr, sh2->vbr, sh2->mach, sh2->macl, sh2->ppc);
 }
 
 /* A space's bytes, big-endian. PicoDrive keeps each a 16-bit word at a
@@ -1039,42 +1146,43 @@ static void cpu_set(char **w, int n)
 	put_cpu();
 }
 
-/* (until PC [MAX]) or, `listed`, (until (PC ...) [MAX]): the machine run
- * until the 68000 is about to execute an instruction at one of them, or
- * MAX frames (600 if not given) have ended. */
+/* (until [master|slave] PC [MAX]) or, `listed`, (until [master|slave]
+ * (PC ...) [MAX]): the machine run until the 68000 (or that SH-2) is
+ * about to execute an instruction at one of them, or MAX frames (600 if
+ * not given) have ended. `listed` is the index of the word after the
+ * list, or 0. */
 static void run_until(char **w, int n, int listed)
 {
 	unsigned long long value, max = 600, ended = 0;
-	int                last = n;
+	int                first = 1, last, cpu = 0;
+	SH2               *sh2 = NULL;
 
 	until_count = 0;
-	if (!listed && n == 3) {
-		if (number(w[2], &max) != 0 || max == 0) {
-			reply_error("(until PC [MAX]) or (until (PC ...) [MAX]), MAX frames from 1");
+	if (n > 1 && (strcmp(w[1], "master") == 0 || strcmp(w[1], "slave") == 0)) {
+		cpu   = w[1][0] == 'm' ? 1 : 2;
+		sh2   = cpu == 1 ? &msh2 : &ssh2;
+		first = 2;
+		if (!(PicoIn.AHW & PAHW_32X)) {
+			reply_error("the SH-2s are a 32X's, and it is not switched on");
 			return;
 		}
-		last = 2;
 	}
-	if (listed && n >= 3 && listed < n) {
-		if (number(w[listed], &max) != 0 || max == 0 || listed != n - 1) {
-			reply_error("(until PC [MAX]) or (until (PC ...) [MAX]), MAX frames from 1");
-			return;
-		}
-		last = listed;
+	last = listed ? listed : first + 1;
+	if (last > n || last <= first || (last < n && (last != n - 1 || number(w[last], &max) != 0 || max == 0))) {
+		reply_error("(until [master|slave] PC [MAX]) or (until [master|slave] (PC ...) [MAX]), MAX frames from 1");
+		return;
 	}
-	for (int i = 1; i < last; i++) {
-		if (number(w[i], &value) != 0 || value > 0xFFFFFFu || until_count == 16) {
-			reply_error("(until PC [MAX]) or (until (PC ...) [MAX]), up to 16 addresses of the 68000's");
+	for (int i = first; i < last; i++) {
+		if (number(w[i], &value) != 0 || value > (cpu ? 0xFFFFFFFFull : 0xFFFFFFull) || until_count == 16) {
+			reply_error("(until ...), up to 16 addresses of the CPU's");
 			until_count = 0;
 			return;
 		}
 		until_pc[until_count++] = (uint32_t)value;
 	}
-	if (until_count == 0) {
-		reply_error("(until PC [MAX]) or (until (PC ...) [MAX])");
-		return;
-	}
-	stop_at = 0;
+	until_cpu   = cpu;
+	stop_at     = 0;
+	sh2_stop_at[0] = sh2_stop_at[1] = 0;
 	for (;;) {
 		int r = run_on();
 
@@ -1083,11 +1191,14 @@ static void run_until(char **w, int n, int listed)
 			break;
 		}
 		if (r == 0) {
-			SAY("debug", "the 68000 reached %u after %llu frames' ends", reached, ended);
+			uint64_t clock = sh2 != NULL ? clock_of(sh2_cycles_done_m68k(sh2)) : cycles_now();
+
+			SAY("debug", "%s reached %u after %llu frames' ends", cpu == 0 ? "the 68000" :
+			    cpu == 1 ? "the master SH-2" : "the slave SH-2", reached, ended);
 			if (listed)
-				fprintf(out, "(reached %u %llu)\n", reached, (unsigned long long)cycles_now());
+				fprintf(out, "(reached %u %llu)\n", reached, (unsigned long long)clock);
 			else
-				fprintf(out, "(reached %llu)\n", (unsigned long long)cycles_now());
+				fprintf(out, "(reached %llu)\n", (unsigned long long)clock);
 			break;
 		}
 		if (++ended == max) {
@@ -1097,6 +1208,56 @@ static void run_until(char **w, int n, int listed)
 		}
 	}
 	until_count = 0;
+	until_cpu   = 0;
+}
+
+/* (step [master|slave] [N]): N of that CPU's instructions (1). From a stop
+ * before one of its own, that one is the first; otherwise its next is.
+ * 600 frames' ends running none -- a 68000 halted by STOP, an SH-2 asleep
+ * -- is said. */
+static void step(char **w, int n)
+{
+	unsigned long long a = 1, ended = 0;
+	int                cpu = 0, first = 1, r;
+
+	if (n > 1 && (strcmp(w[1], "master") == 0 || strcmp(w[1], "slave") == 0)) {
+		cpu   = w[1][0] == 'm' ? 1 : 2;
+		first = 2;
+		if (!(PicoIn.AHW & PAHW_32X)) {
+			reply_error("the SH-2s are a 32X's, and it is not switched on");
+			return;
+		}
+	}
+	if (n > first + 1 || (n == first + 1 && (number(w[first], &a) != 0 || a == 0))) {
+		reply_error("(step [master|slave] [N]), N from 1");
+		return;
+	}
+	{
+		int from_own = in_frame && stopped_cpu == cpu;
+
+		stop_at = sh2_stop_at[0] = sh2_stop_at[1] = 0;
+		if (cpu == 0)
+			stop_at = fired + a + (from_own ? 0 : 1);
+		else
+			sh2_stop_at[cpu - 1] = sh2_fired[cpu - 1] + a + (from_own ? 0 : 1);
+	}
+	until_count = 0;
+	while ((r = run_on()) == 1 && ++ended < 600)
+		;
+	stop_at = sh2_stop_at[0] = sh2_stop_at[1] = 0;
+	if (r < 0) {
+		reply_error("the frames cannot be stopped inside: no stack for them");
+		return;
+	}
+	if (r == 1) {
+		SAY("warning", "(step %llu) ran 600 frames without the CPU running them", a);
+		fprintf(out, "(limit %llu)\n", ended);
+		return;
+	}
+	if (cpu == 0)
+		put_cpu();
+	else
+		put_sh2(cpu == 1 ? &msh2 : &ssh2);
 }
 
 static int answer(char **w, int n, int listed)
@@ -1121,6 +1282,7 @@ static int answer(char **w, int n, int listed)
 		/* A frame stopped in is finished, and is the first. */
 		stop_at     = 0;
 		until_count = 0;
+		sh2_stop_at[0] = sh2_stop_at[1] = 0;
 		for (unsigned long long i = 0; i < a; i++)
 			if (run_on() < 0) {
 				reply_error("the frames cannot be run: no stack for them");
@@ -1128,36 +1290,7 @@ static int answer(char **w, int n, int listed)
 			}
 		fprintf(out, "(ok %llu)\n", (unsigned long long)frames_done);
 	} else if (strcmp(w[0], "step") == 0) {
-		a = 1;
-		if (n > 2 || (n == 2 && (number(w[1], &a) != 0 || a == 0))) {
-			reply_error("(step) or (step N), N from 1");
-			return 0;
-		}
-		/* From a stop, the instruction there is the first; from a frame's
-		 * end, the hook's next call is the first instruction's, not yet
-		 * run. */
-		stop_at     = fired + a + (in_frame ? 0 : 1);
-		until_count = 0;
-		/* A 68000 halted by STOP, its interrupts masked, runs nothing: 600
-		 * frames' ends, ten seconds of the machine's, and it is said. */
-		{
-			unsigned long long ended = 0;
-			int                r;
-
-			while ((r = run_on()) == 1 && ++ended < 600)
-				;
-			stop_at = 0;
-			if (r == 1) {
-				SAY("warning", "(step %llu) ran 600 frames without the 68000 running them", a);
-				fprintf(out, "(limit %llu)\n", ended);
-				return 0;
-			}
-			if (r < 0) {
-				reply_error("the frames cannot be stopped inside: no stack for them");
-				return 0;
-			}
-		}
-		put_cpu();
+		step(w, n);
 	} else if (strcmp(w[0], "until") == 0) {
 		run_until(w, n, listed);
 	} else if (strcmp(w[0], "cpu") == 0 && n >= 2 && strcmp(w[1], "set") == 0) {
@@ -1413,18 +1546,25 @@ int main(int argc, char **argv)
 			line[--got] = 0;
 		if (got == 0)
 			continue;
-		/* (until (PC ...) [MAX]): where the list ends, which words() does
-		 * not keep -- the index of the word after it, or 0. */
+		/* (until [master|slave] (PC ...) [MAX]): where the list ends,
+		 * which words() does not keep -- the index of the word after it,
+		 * or 0. */
 		int listed = 0;
-		{
-			const char *open = strstr(line, "(until (");
-			const char *close = open != NULL ? strchr(open + 8, ')') : NULL;
+		if (strncmp(line, "(until", 6) == 0) {
+			int depth = 0, count = 0, in_word = 0;
 
-			if (close != NULL) {
-				listed = 1;
-				for (const char *p = open + 8; p < close; p++)
-					if (*p != ' ' && (p == open + 8 || p[-1] == ' '))
-						listed++;
+			for (const char *p = line; *p && listed == 0; p++) {
+				if (*p == '(' || *p == ')') {
+					if (*p == ')' && depth == 2)
+						listed = count;
+					depth += *p == '(' ? 1 : -1;
+					in_word = 0;
+				} else if (*p == ' ' || *p == '\t') {
+					in_word = 0;
+				} else if (!in_word) {
+					count++;
+					in_word = 1;
+				}
 			}
 		}
 		n = words(line, w, 32);

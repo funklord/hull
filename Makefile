@@ -1612,8 +1612,12 @@ $(BUILD_DIR)/sega32x/main.o: sega32x/main.c play/serve.h VERSION $(PICO_STAMP) |
 	$(CC) $(filter-out -I%,$(CPPFLAGS)) -D_GNU_SOURCE -isystem $(PICO_DIR) -isystem $(PICO_DIR)/pico $(PICO_CFLAGS) \
 		$(shell sdl2-config --cflags) -Wall -Wextra \
 		-DHULL_VERSION='"$(VERSION)"' $(DEPFLAGS) -c -o $@ $<
+# The SH-2s' fetches and writes, through hull-32x's own wrappers (its
+# (step master), (until slave ...) and log): PicoDrive's interpreter has no
+# hook, and the link puts one between it and pico/32x/memory.c.
+PICO_WRAP       = $(foreach f,p32x_sh2_read16 p32x_sh2_write8 p32x_sh2_write16 p32x_sh2_write32,-Wl,--wrap=$(f))
 $(HULL_32X): $(BUILD_DIR)/sega32x/main.o $(BUILD_DIR)/play/serve.o $(PICO_OBJS)
-	$(CC) $(HOST_CFLAGS) $(LDFLAGS) -o $@ $^ $(shell sdl2-config --libs) -lz -lm
+	$(CC) $(HOST_CFLAGS) $(LDFLAGS) $(PICO_WRAP) -o $@ $^ $(shell sdl2-config --libs) -lz -lm
 
 # install-genesis: hull-genesis beside hull in HULL_LIBEXEC, bin/hull-genesis
 # a link to it, as install-apple2 does; the core is linked in, not beside

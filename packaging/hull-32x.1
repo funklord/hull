@@ -44,11 +44,12 @@ the default device where one opens, the keyboard pad 1 as
 .BR hull-genesis (1)
 has it. Without it, it reads one request per line on standard input and
 answers each with one s-expression on standard output: run frames, step
-the 68000 or run until it reaches an address, stopped inside the frame,
+the 68000 or either SH-2 or run until one reaches an address, stopped
+inside the frame,
 hold the pads' buttons, read and set the 68000's registers, read each
 SH-2's, read and write the 68000's RAM, the SH-2s' SDRAM and the 32X's
-frame buffers, read the cartridge's ROM, log the 68000's writes, take a
-screenshot. It begins with
+frame buffers, read the cartridge's ROM, log the 68000's and the SH-2s'
+writes, take a screenshot. It begins with
 .B (ready ...)
 and ends at end of input or
 .BR (quit) .
