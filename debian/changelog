@@ -1,3 +1,13 @@
+hull (0.90-025) unstable; urgency=medium
+
+  * The Mega CD on (backend genesis): a disc -- a cue sheet, an ISO with
+    its WAV or Ogg tracks, or a CHD -- plays from your own BIOS dump, in
+    $XDG_DATA_HOME/hull/megacd-bios or a directory the machine names.
+    hull-genesis reads the Mega CD's PRG-RAM, word RAM, backup RAM and
+    second 68000, and keeps a disc's backup RAM beside it.
+
+ -- Nabeel Sowan <nabeel@vibes.se>  Tue, 15 Dec 2026 10:23:06 +0100
+
 hull (0.90-024) unstable; urgency=medium
 
   * (backend genesis): a Mega Drive game played as a hull machine, in
