@@ -1,3 +1,10 @@
+hull (0.90-022) unstable; urgency=medium
+
+  * hull-gui: Settings has Serial Ports -- a vm's, a PC's or a DOS PC's
+    serial lines, by name, at a COM port chosen or the lowest free.
+
+ -- Nabeel Sowan <nabeel@vibes.se>  Tue, 15 Dec 2026 03:33:23 +0100
+
 hull (0.90-021) unstable; urgency=medium
 
   * Serial lines, as segments are for Ethernet: (lines "modem") puts a
