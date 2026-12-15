@@ -1,3 +1,12 @@
+hull (0.90-028) unstable; urgency=medium
+
+  * hull snapshot and hull stop --save reach a played NES, Apple II, Mega
+    Drive or 32X as they reach a PC: snapshots of the whole machine kept
+    beside the game, restored on it running or made the next start's.
+  * hull-32x answers (save) and (load), as hull-genesis does.
+
+ -- Nabeel Sowan <nabeel@vibes.se>  Tue, 15 Dec 2026 14:11:52 +0100
+
 hull (0.90-027) unstable; urgency=medium
 
   * The 32X on (backend genesis): a .32x cartridge plays as a Mega Drive
