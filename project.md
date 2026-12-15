@@ -1820,7 +1820,7 @@ Decides: genesis-core
 Asked by respec (its inbox 2026-12-15, on the holder's word): a Mega Drive in hull-apple2's shape, an execution oracle for Rings of Power (1991), its graphics being what respec cannot find statically. **The holder settled through respec that its 68000 reference is the Musashi core inside hull-genesis**, so respec holds its own 68000 to Musashi an instruction at a time as well as frame by frame.
 
 - **The core: Genesis Plus GX** (`genplus`, a submodule, pinned), which carries Musashi for the 68000. Considered beside it: **BlastEm** (GPL-3, accurate, but a 68000 of its own, not Musashi); **PicoDrive** (MAME's non-commercial terms, and its 68000 Cyclone or FAME); **Musashi alone** (MIT in its own repository) for the stepping half, with no Mega Drive around it. Genesis Plus GX is the one with Musashi and the whole machine, and it reaches what respec wants without a patch: `-DHOOK_CPU` gives each 68000 read and write and each instruction's start, and each write to VRAM, CRAM and VSRAM with the address it lands at; the memories are globals; `m68k_run(cycles + 1)` runs one instruction.
-- **Its licence is its own**: redistribution may not be sold or used commercially, and a modified build must ship the complete source of every component in it. So **hull-genesis is built by its own target from the fetched source and is in no package and no install target.** Whether it ever is, is open (*genesis-package*, below).
+- **Its licence is its own**: redistribution may not be sold or used commercially, and a modified build must ship the complete source of every component in it. hull-genesis is built by its own target, never by `all`, and carried by **a package of its own, `hull-genesis`** (*genesis-package*, below).
 - **hull-genesis links the core's C directly, not through libretro**, as respec needs Musashi's registers, stepping and the VDP's memories, which libretro does not carry. `make hull-genesis` compiles the core's sources and the SDL port's frontend files that use no SDL into the build tree: the cartridge's machine, no CD images (libchdr) and no Ogg (tremor), `-fcommon` because `cpuhook.h` defines its pointer in each file that includes it.
 - **The protocol** is hull-apple2's: `(ready ...)` first, then `(frame)`, `(frames N)`, `(step N)` (the 68000 alone, against the bus as it stands, the VDP and Z80 waiting), `(pad PORT BUTTON ...)`, `(cpu)` with the 68000's clocks from power-on and the last step's instruction's, `(cpu set (REG N) ...)`, `(memory rom|ram|vram|cram|vsram|z80 ADDR LEN)` in the machine's byte order (CRAM as the 68000 writes it), `(poke rom|ram|z80 ADDR "HEX")`, `(log on [regs])` and `(drain)` (the 68000's writes and the VDP's, each with the instruction's PC and clock), `(save)`, `(load)`, `(screenshot)`, `--seed N`, `--region`. Written out in `genesis/main.c`'s head.
   - **Clocks are the 68000's**, the core counting master clocks, seven to one; the count runs from power-on and goes with a state.
@@ -1832,10 +1832,13 @@ Asked by respec (its inbox 2026-12-15, on the holder's word): a Mega Drive in hu
 
 #### Packaging hull-genesis {#genesis-package}
 
-Status:  open
+Status:  settled 2026-12-15
 Decides: genesis-package
 
-**Whether hull ships hull-genesis in a package is the holder's decision**: Genesis Plus GX's licence forbids selling it or using it commercially, and a modified build must carry the complete source of everything in it -- terms a hull package carrying it would take on. Until then it is built by `make hull-genesis` from the fetched source, for use on the machine that built it. Best guess: a package of its own as hull-apple2's is, if the holder accepts the terms.
+**The holder, 2026-12-15: "Make it a separate package."** Genesis Plus GX's licence forbids selling it or using it commercially, and a modified build must carry the complete source of everything in it; the holder took those terms on for a package of hull-genesis alone, as hull-apple2 carries AppleWin's GPL. So `make install-genesis` puts it beside hull in `HULL_LIBEXEC` with `bin/hull-genesis` a link, `make deb` builds the `hull-genesis` package, and neither `install` nor the hull package carries it.
+
+- **The core is linked in unmodified**, from the pinned submodule, with no patch of hull's: the clause on modified sources is not met by hull's own frontend beside it. A patch to the core would bring it in, and with it the whole source in whatever carries the binary.
+- **`debian/copyright` reproduces the notice**, as the licence asks, and the terms of each component built in: Musashi and the Z80 core (non-commercial), the SVP's (non-commercial), Nuked OPN2, Blip_Buffer and the NTSC filter (LGPL-2.1+), minimp3 (CC0), unzip (zlib's terms). Not built, so not listed: libchdr and tremor.
 
 #### Others admitted
 

@@ -602,7 +602,7 @@ static int answer(request *r)
 	}
 	if (strcmp(word, "version") == 0) {
 		printf("(version ");
-		put_text("hull-genesis " HULL_VERSION ", Genesis Plus GX");
+		put_text("hull-genesis " HULL_VERSION " (Genesis Plus GX)");
 		printf(")\n");
 	} else if (strcmp(word, "frame") == 0 || strcmp(word, "frames") == 0) {
 		a = 1;
@@ -786,7 +786,7 @@ int main(int argc, char **argv)
 
 	for (int i = 1; i < argc; i++) {
 		if (strcmp(argv[i], "--version") == 0) {
-			printf("hull-genesis %s, Genesis Plus GX\n", HULL_VERSION);
+			printf("hull-genesis %s (Genesis Plus GX)\n", HULL_VERSION);
 			return 0;
 		} else if (strcmp(argv[i], "--seed") == 0 && i + 1 < argc) {
 			if (number(argv[++i], &seed) != 0)

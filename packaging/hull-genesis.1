@@ -1,0 +1,64 @@
+.TH HULL-GENESIS 1 "2026-12-15" "hull" "User Commands"
+.SH NAME
+hull-genesis \- a Mega Drive, driven a frame or an instruction at a time
+.SH SYNOPSIS
+.B hull-genesis
+.RB [ \-\-region
+.IR auto | usa | europe | japan ]
+.RB [ \-\-seed
+.IR N ]
+.I ROM
+.br
+.B hull-genesis \-\-version
+.SH DESCRIPTION
+.B hull-genesis
+is hull's Mega Drive (Genesis), around Genesis Plus GX's core, which it
+links; its 68000 is Musashi.
+.PP
+It reads one request per line on standard input and answers each with
+one s-expression on standard output: run frames, hold the pads' buttons,
+step the 68000 an instruction at a time with the clocks each took, read
+and set its registers, read the cartridge's ROM, work RAM, VRAM, CRAM,
+VSRAM and the Z80's RAM in the machine's own byte order, poke the ROM and
+the RAMs, log every write the 68000 makes and every write to the VDP's
+memories with the instruction that made it, take a screenshot, save and
+load the whole machine. It begins with
+.B (ready ...)
+and ends at end of input or
+.BR (quit) .
+The requests are listed at the head of
+.I genesis/main.c
+in hull's source.
+.PP
+What it does is said on standard error, one line each.
+.SH OPTIONS
+.TP
+.BI \-\-region " REGION"
+the console's region:
+.B auto
+(the cartridge's own, the default),
+.BR usa ,
+.B europe
+(a PAL machine) or
+.BR japan .
+.TP
+.BI \-\-seed " N"
+fill the 68000's and the Z80's RAM at power-on from
+.IR N ,
+as a real console's come up holding whatever they hold; without it, or
+with 0, they come up zeroed. Each start of one cartridge with one seed is
+the same.
+.TP
+.B \-\-version
+say the version and end.
+.SH EXIT STATUS
+0 when the requests end normally; 1 when the cartridge cannot be loaded;
+2 for a usage error.
+.SH COPYRIGHT
+Genesis Plus GX is under its own terms: it may not be sold, nor used in a
+commercial product or activity. Its components' terms are in
+.IR /usr/share/doc/hull-genesis/copyright .
+.SH SEE ALSO
+.BR hull (1),
+.BR hull-nes (1),
+.BR hull-apple2 (1)

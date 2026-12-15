@@ -114,6 +114,127 @@ Copyright: 2010-2024 The RetroArch team
 License: Expat
 Comment: libretro.h, the API header, as its own statement says.
 
+Files: genplus/*
+Copyright: 1998-2003 Charles MacDonald
+ 2007-2026 Eke-Eke
+ Some portions Nicola Salmoria and the MAME team
+License: GenesisPlusGX
+Comment: Genesis Plus GX, vendored unmodified as a submodule and linked
+ into hull-genesis, which only the hull-genesis package carries. Of it,
+ the cartridge machine is built: the core, the SDL port's config.c,
+ error.c, fileio.c and unzip.c, and none of the SDL port's main.c, CD
+ image (libchdr) or Ogg (tremor) code. The components below are built
+ into the same program, each under its own terms.
+
+Files: genplus/core/m68k/*
+Copyright: Karl Stenerud
+License: Musashi
+Comment: Musashi 3.32, modified for Genesis Plus GX by Eke-Eke, as
+ m68k.h states.
+
+Files: genplus/core/z80/*
+Copyright: Juergen Buchmueller
+License: Z80-Buchmueller
+Comment: Portable Z80 emulator V3.9, as z80.c states.
+
+Files: genplus/core/cart_hw/svp/*
+Copyright: 2008 Grazvydas "notaz" Ignotas
+License: SVP-notaz
+Comment: The SSP160x interpreter and SVP memory controller, modified for
+ Genesis Plus GX by Eke-Eke, as ssp16.c and svp.c state.
+
+Files: genplus/core/sound/ym3438.c genplus/core/sound/ym3438.h
+Copyright: 2017-2022 Alexey Khokholov (Nuke.YKT)
+License: LGPL-2.1+
+Comment: Nuked OPN2.
+
+Files: genplus/core/sound/blip_buf.c genplus/core/sound/blip_buf.h
+ genplus/core/ntsc/*
+Copyright: 2003-2009 Shay Green
+License: LGPL-2.1+
+Comment: Blip_Buffer and the NTSC filter library, as their files state.
+
+Files: genplus/core/sound/minimp3/*
+Copyright: none claimed
+License: CC0-1.0
+Comment: minimp3 (https://github.com/lieff/minimp3), built in through
+ yx5200.c: "To the extent possible under law, the author(s) have
+ dedicated all copyright and related and neighboring rights to this
+ software to the public domain worldwide."
+
+Files: genplus/sdl/unzip.c genplus/sdl/unzip.h
+Copyright: 1998 Gilles Vollant
+License: Zlib
+Comment: unzip.h states its conditions of use and distribution "are the
+ same than zlib".
+
+License: GenesisPlusGX
+ Redistribution and use of this code or any derivative works are
+ permitted provided that the following conditions are met:
+ .
+ * Redistributions may not be sold, nor may they be used in a commercial
+ product or activity.
+ .
+ * Redistributions that are modified from the original source must
+ include the complete source code, including the source code for all
+ components used by a binary built from the modified sources. However, as
+ a special exception, the source code distributed need not include
+ anything that is normally distributed (in either source or binary form)
+ with the major components (compiler, kernel, and so on) of the operating
+ system on which the executable runs, unless that component itself
+ accompanies the executable.
+ .
+ * Redistributions must reproduce the above copyright notice, this list of
+ conditions and the following disclaimer in the documentation and/or other
+ materials provided with the distribution.
+ .
+ THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS "AS
+ IS" AND ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED TO,
+ THE IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR A PARTICULAR
+ PURPOSE ARE DISCLAIMED. IN NO EVENT SHALL THE COPYRIGHT OWNER OR
+ CONTRIBUTORS BE LIABLE FOR ANY DIRECT, INDIRECT, INCIDENTAL, SPECIAL,
+ EXEMPLARY, OR CONSEQUENTIAL DAMAGES (INCLUDING, BUT NOT LIMITED TO,
+ PROCUREMENT OF SUBSTITUTE GOODS OR SERVICES; LOSS OF USE, DATA, OR
+ PROFITS; OR BUSINESS INTERRUPTION) HOWEVER CAUSED AND ON ANY THEORY OF
+ LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY, OR TORT (INCLUDING
+ NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE OF THIS
+ SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
+
+License: Musashi
+ This code may be freely used for non-commercial purposes as long as this
+ copyright notice remains unaltered in the source code and any binary
+ files containing this code in compiled form.
+ .
+ All other licensing terms must be negotiated with the author (Karl
+ Stenerud).
+
+License: Z80-Buchmueller
+ - This source code is released as freeware for non-commercial purposes.
+ - You are free to use and redistribute this code in modified or
+   unmodified form, provided you list me in the credits.
+ - If you modify this source code, you must add a notice to each modified
+   source file that it has been changed.  If you're a nice person, you
+   will clearly mark each change too.  :)
+ - If you wish to use this for commercial purposes, please contact me at
+   pullmoll@t-online.de
+ - The author of this copywritten work reserves the right to change the
+   terms of its usage and license at any time, including retroactively
+ - This entire notice must remain in the source code.
+
+License: SVP-notaz
+ Free for non-commercial use.
+ .
+ For commercial use, separate licencing terms must be obtained.
+
+License: LGPL-2.1+
+ On Debian systems, the full text of the GNU Lesser General Public
+ License version 2.1 can be found in
+ /usr/share/common-licenses/LGPL-2.1.
+
+License: CC0-1.0
+ On Debian systems, the full text of the CC0 1.0 Universal license can be
+ found in /usr/share/common-licenses/CC0-1.0.
+
 License: GPL-2+
  On Debian systems, the full text of the GNU General Public License
  version 2 can be found in /usr/share/common-licenses/GPL-2.

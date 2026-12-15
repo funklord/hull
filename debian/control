@@ -66,3 +66,18 @@ Description: Apple II for hull, played or driven by requests
  The AppleWin core it links, applewin_libretro.so, is built from
  AppleWin's source and is under AppleWin's own terms, the GNU GPL version
  2 or later.
+
+Package: hull-genesis
+Architecture: amd64
+Depends: ${shlibs:Depends}, ${misc:Depends}
+Suggests: hull
+Description: Mega Drive for hull, driven a frame or an instruction at a time
+ hull-genesis runs a Mega Drive (Genesis) cartridge around Genesis Plus
+ GX's core, on standard input and output, one request per line: frames,
+ the controller pads, the 68000 stepped an instruction at a time with its
+ clocks, its registers set and read, the 68000's, the VDP's and the Z80's
+ memories, every write logged with the instruction that made it, and the
+ whole machine saved and loaded.
+ .
+ Genesis Plus GX is linked in, unmodified, and is under its own terms:
+ not to be sold or used in a commercial product or activity.

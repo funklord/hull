@@ -1,6 +1,6 @@
 #!/usr/bin/make -f
 #
-# hull, hull-gui, hull-nes and hull-apple2 by dh, from the root Makefile's
+# hull, hull-gui, hull-nes, hull-apple2 and hull-genesis by dh, from the root Makefile's
 # own targets.
 
 # -Os, the size rule, which dpkg's -O2 would replace: appended, so it
@@ -30,7 +30,7 @@ HULL_TREE = BUILD_DIR='$(DEB_BUILD_DIR)' ARM64_CC= RISCV64_CC= S390X_CC= ARM_CC=
 # hull-nes and hull-apple2, whose RUNPATH is $ORIGIN alone here: the core
 # each links beside it, and no checkout's path in what is shipped.
 override_dh_auto_build:
-	$(MAKE) all nss gui hull-nes hull-apple2 HULL_NES_BUILD_RPATH= HULL_APPLE2_BUILD_RPATH= \
+	$(MAKE) all nss gui hull-nes hull-apple2 hull-genesis HULL_NES_BUILD_RPATH= HULL_APPLE2_BUILD_RPATH= \
 	    $(HULL_TREE)
 
 override_dh_auto_install:
@@ -42,6 +42,7 @@ override_dh_auto_install:
 	$(MAKE) install-nes DESTDIR=$(CURDIR)/debian/tmp PREFIX=/usr HULL_NES_BUILD_RPATH= $(HULL_TREE)
 	$(MAKE) install-apple2 DESTDIR=$(CURDIR)/debian/tmp PREFIX=/usr HULL_APPLE2_BUILD_RPATH= \
 	    $(HULL_TREE)
+	$(MAKE) install-genesis DESTDIR=$(CURDIR)/debian/tmp PREFIX=/usr $(HULL_TREE)
 
 # dh_auto_clean would run the Makefile's clean, the plain build's objects
 # with it; the package's own tree alone. `make deb` passes -nc and runs

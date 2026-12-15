@@ -179,7 +179,7 @@ cases=$((cases + 1))
 	fail "a frame in mode 5 is not a 256 x 224 picture" "$(head -c 20 "$dir/shot2.ppm" | od -c | head -2)"
 has "a request it does not take" 28 'not a request'
 has "a count that is not one" 29 '\(frames N\)'
-has "its version" 30 '^\(version "hull-genesis [^"]+, Genesis Plus GX"\)$'
+has "its version" 30 '^\(version "hull-genesis [^"]+ \(Genesis Plus GX\)"\)$'
 has "quit" 31 '^\(ok\)$'
 has "and it exits 0" status '^0$'
 cases=$((cases + 1))
@@ -215,7 +215,7 @@ cases=$((cases + 1))
 printf '%s\n' "$out" | grep -q '(region "europe") (pal 1)' || fail "--region europe is a PAL Mega Drive" "$out"
 out=$(timeout 10 "$genesis" --version 2>&1)
 cases=$((cases + 1))
-printf '%s\n' "$out" | grep -Eq '^hull-genesis [^ ]+, Genesis Plus GX$' || fail "--version" "$out"
+printf '%s\n' "$out" | grep -Eq '^hull-genesis [^ ]+ \(Genesis Plus GX\)$' || fail "--version" "$out"
 
 echo "genesis_test: $cases cases, $failures failed"
 [ "$failures" -eq 0 ] && rm -rf "${dir:?}"
