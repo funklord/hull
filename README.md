@@ -115,6 +115,14 @@ them has:
   dropped, rewritten or replayed by pattern, or injected; and any link
   can be captured to a pcap file, with counts of what happened to every
   frame -- in the spec, or at runtime by `hull segment NAME`.
+- **DOS on the network.** A DOS machine on a segment speaks IPX on it,
+  as Ethernet frames a DOS PC with Novell's drivers would send.
+- **Serial lines, as segments are for Ethernet.** `(lines "modem")`
+  puts a machine's serial port on a line of hull's: two machines on one
+  are a null-modem cable -- vms, PCs and DOS machines alike -- and
+  anything else joins by the line's socket: `hull line NAME` at a
+  terminal or in a pipe, a pty through socat for a terminal program,
+  or a real serial port of the host the same way.
 - **A kernel of its own when the test needs one.** A vm boots hull's
   own small kernel, with the modules network tests load --
   `mac80211_hwsim` radios, `pppoe`, nftables -- or the host's kernel

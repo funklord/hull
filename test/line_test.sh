@@ -135,6 +135,101 @@ check "and the line's socket is there" "$(ls "$dir/run/hull/lines/" 2>&1)" '^pcl
 (cd "$dir" && timeout 30 "$hull" stop "$(timeout 10 "$hull" ps 2>/dev/null | awk '/qemu-pc/ { print $1; exit }')" > /dev/null 2>&1)
 wait "$pc"
 
+# DOS on DOSBox: one line, its COM1, DOSBox's null modem on the socket
+# it is handed. A batch says a line to COM1 until the test has heard it.
+if command -v dosbox > /dev/null 2>&1; then
+	mkdir -p "$dir/dos"
+	printf '@echo off\r\n' > "$dir/dos/SEND.BAT"
+	for i in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20; do
+		printf 'echo #from-dos> COM1\r\n' >> "$dir/dos/SEND.BAT"
+	done
+	out=$(cd "$dir" && printf '(machine (source "dir:./dos") (backend dosbox) (lines "a" "b") (command "send"))\n' > dos2.conf &&
+		timeout 60 "$hull" run -f dos2.conf 2>&1; echo "status $?")
+	check "a dos machine is on one line" "$out" 'a dos machine is on one serial line'
+	printf '(machine (source "dir:./dos") (backend dosbox) (lines "dosline") (command "send"))\n' > "$dir/dos.conf"
+	(cd "$dir" && exec timeout 120 "$hull" run -f dos.conf > "$dir/dos.out" 2>&1) &
+	dos=$!
+	heard=$(timeout 100 python3 -I - "$dir/run/hull/lines/dosline.sock" <<'PY'
+import os, socket, sys, time
+path = sys.argv[1]
+end = time.time() + 90
+while not os.path.exists(path) and time.time() < end:
+	time.sleep(0.2)
+s = socket.socket(socket.AF_UNIX)
+s.connect(path)
+s.settimeout(0.5)
+got = b""
+while b"#from-dos" not in got and time.time() < end:
+	try:
+		got += s.recv(4096)
+	except socket.timeout:
+		pass
+print(got.decode(errors="replace").strip())
+PY
+)
+	wait "$dos"
+	check "DOS's COM1 reaches outside software on the line's socket" "$heard" '#from-dos'
+fi
+# The other way needs a program reading the port, DOSBox's COPY reading
+# no device: getline.asm, as the probe's step, assembled by nasm.
+if command -v dosbox > /dev/null 2>&1 && command -v nasm > /dev/null 2>&1; then
+	nasm -f bin -o "$dir/dos/GETLINE.COM" "$(dirname "$0")/getline.asm"
+	printf '(machine (source "dir:./dos") (backend dosbox) (lines (dosin (port 2))) (command "getline"))\n' > "$dir/dosin.conf"
+	(cd "$dir" && exec timeout 120 "$hull" run -f dosin.conf > "$dir/dosin.out" 2>&1) &
+	dos=$!
+	timeout 100 python3 -I - "$dir/run/hull/lines/dosin.sock" "$dir/dosin.out" <<'PY'
+import os, socket, sys, time
+path, out = sys.argv[1], sys.argv[2]
+end = time.time() + 90
+while not os.path.exists(path) and time.time() < end:
+	time.sleep(0.2)
+s = socket.socket(socket.AF_UNIX)
+s.connect(path)
+while time.time() < end and b"#to-dos" not in open(out, "rb").read():
+	try:
+		s.sendall(b"#to-dos\r\n")
+	except BrokenPipeError:
+		break
+	time.sleep(1)
+PY
+	wait "$dos"
+	check "outside software reaches DOS's COM2, the port it named" "$(cat "$dir/dosin.out")" '#to-dos'
+fi
+
+# IPX on a segment (section 8, IPX): DOSBox's IPX as Ethernet II frames
+# of type 0x8137. Two DOS machines, one sending and one listening, by
+# ipx.asm; then a frame put on the segment by `hull segment inject`, as a
+# DOS PC's NIC would send it, read by DOS.
+if command -v dosbox > /dev/null 2>&1 && command -v nasm > /dev/null 2>&1; then
+	nasm -f bin -DSEND -o "$dir/dos/IPXSEND.COM" "$(dirname "$0")/ipx.asm"
+	nasm -f bin -o "$dir/dos/IPXRECV.COM" "$(dirname "$0")/ipx.asm"
+	out=$(cd "$dir" && printf '(machine (source "dir:./dos") (backend dosbox) (segments "a" "b") (command "ipxrecv"))\n' > ipx2.conf &&
+		timeout 60 "$hull" run -f ipx2.conf 2>&1; echo "status $?")
+	check "a dos machine is on one segment" "$out" 'a dos machine is on one segment'
+	cat > "$dir/ipx.conf" <<'EOF'
+(machines
+  (listens (source "dir:./dos") (backend dosbox) (segments "ipxlan") (command "ipxrecv"))
+  (sends (source "dir:./dos") (backend dosbox) (segments "ipxlan") (command "ipxsend")))
+EOF
+	out=$(cd "$dir" && timeout 120 "$hull" run -f ipx.conf 2>&1)
+	check "two DOS machines on a segment speak IPX" "$out" '#ipx-hello'
+	printf '(machine (source "dir:./dos") (backend dosbox) (segments "ipxwire") (command "ipxrecv"))\n' > "$dir/ipxwire.conf"
+	(cd "$dir" && exec timeout 120 "$hull" run -f ipxwire.conf > "$dir/ipxwire.out" 2>&1) &
+	dos=$!
+	# Every node's, from 02:00:00:00:00:99, type 0x8137; IPX of 42 bytes
+	# to socket 4545h of every node of network 0: "#ipx-wire!" CR LF.
+	frame=ffffffffffff0200000000998137ffff002a0004'00000000ffffffffffff4545'00000000020000000099'4545'23697078'2d776972'65210d0a
+	frame=$(printf '%s' "$frame" | tr -d "'")
+	tries=0
+	while [ "$tries" -lt 40 ] && ! grep -q '#ipx' "$dir/ipxwire.out"; do
+		tries=$((tries + 1))
+		(cd "$dir" && timeout 10 "$hull" segment ipxwire inject all "frame=$frame" > /dev/null 2>&1)
+		sleep 1
+	done
+	wait "$dos"
+	check "a frame of type 0x8137 on the segment reaches DOS's IPX" "$(cat "$dir/ipxwire.out")" '#ipx-wire!'
+fi
+
 check "no qemu of the test's is left" "$(pgrep -f "qemu-system.*$dir" | wc -l)" '^0$'
 rm -rf "${dir:?}"
 echo "line_test: $cases cases, $failures failed"

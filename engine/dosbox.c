@@ -87,7 +87,19 @@ static int write_files(const hull_machine *m)
 	/* (memory ...): DOSBox's memsize, its megabytes of RAM. */
 	if (m->memory_mib != 0u)
 		ADD("[dosbox]\nmemsize=%lu\n\n", m->memory_mib);
+	/* Its serial line: DOSBox's null modem, a client of the engine's
+	 * port (dos.c, listen_line, says why not the socket DOSBox could
+	 * inherit), transparent, so the bytes are the UART's and nothing of
+	 * DOSBox's own framing, which only another DOSBox would read. */
+	if (m->line != NULL)
+		ADD("[serial]\nserial%u=nullmodem server:127.0.0.1 port:%u transparent:1\n\n",
+		    m->line_port, m->line_tcp_port);
+	/* Its IPX, on the segment by the engine's relay (dos.c, relay_ipx). */
+	if (m->segment != NULL)
+		ADD("[ipx]\nipx=true\n\n");
 	ADD("[autoexec]\nmount c \"%s\"\nmount h \"%s\"\n", m->root, m->dir);
+	if (m->segment != NULL)
+		ADD("ipxnet connect 127.0.0.1 %u\n", m->ipx_udp_port);
 	for (unsigned i = 0u; i < m->volume_count; i++)
 		ADD("mount %c \"%s\"\n", m->volume_drive[i], m->volume_host[i]);
 	for (unsigned i = 0u; i < m->media_count; i++)
@@ -168,6 +180,8 @@ static const hull_dos_engine flavour = {
 	.memory_most  = 63,
 	.write_files  = write_files,
 	.exec_child   = exec_child,
+	.lines        = 1,
+	.ipx          = 1,
 	.end_code     = end_code,
 };
 
@@ -224,6 +238,15 @@ static const hull_cap_entry entries[] = {
 	{ "on_disconnect.keep", HULL_SUP_REJECTED,
 	  "not yet: DOSBox is a child of the core, and dies with it", NULL },
 	{ "hostname",           HULL_SUP_REJECTED, "DOS has no hostname", NULL },
+	{ "segments",           HULL_SUP_EMULATED,
+	  "one, by IPX alone: DOSBox's IPX, its node the machine's MAC, its packets on the "
+	  "segment as Ethernet II frames of type 0x8137, as a DOS PC's NIC with Novell's drivers "
+	  "sends them; DOSBox has no Ethernet card, so nothing of IP, and a subnet gives the "
+	  "machine no address", NULL },
+	{ "lines",              HULL_SUP_NATIVE,
+	  "one, a COM port (COM1 unless (port N)) as DOSBox's null modem, by a TCP port of "
+	  "127.0.0.1 taking the user's connection alone: two machines on a line are a cable, "
+	  "and anything else joins by the line's socket (hull line NAME)", NULL },
 
 	{ NULL,                 HULL_SUP_NATIVE,   NULL, NULL },
 };

@@ -66,6 +66,27 @@ struct hull_machine {
 	int              done;             /* the emulator has been reaped */
 	int              paused;
 	int              unmade;           /* C: had no `makes` before the emulator ran */
+	/* (lines ...): its one serial line (section 8, Lines), the COM port
+	 * on it, the core's end, and the emulator's way to it: a TCP port of
+	 * 127.0.0.1 it connects to, which the relay thread joins to the line
+	 * for a connection of the user's alone. */
+	char            *line;
+	unsigned         line_port;
+	int              line_fd;
+	int              line_listen;
+	unsigned         line_tcp_port;
+	pthread_t        line_relay;
+	int              line_relaying;
+	/* (segments ...): its one segment, for IPX (section 8, IPX): the
+	 * machine's MAC on it, the switch's port, and the UDP port of
+	 * 127.0.0.1 the emulator's IPX joins as DOSBox's IPXNET client. */
+	char            *segment;
+	unsigned char    mac[6];
+	int              segment_fd;
+	int              ipx_udp;
+	unsigned         ipx_udp_port;
+	pthread_t        ipx_relay;
+	int              ipx_relaying;
 };
 
 struct hull_dos_engine {
@@ -84,6 +105,11 @@ struct hull_dos_engine {
 	/* The workload's end from what the emulator left and its wait status:
 	 * the code, or -1 where it says nothing. */
 	int (*end_code)(const hull_machine *m, int wstatus);
+	/* It puts a COM port on a serial line, by a TCP port of 127.0.0.1
+	 * it connects to: m->line_tcp_port. */
+	int         lines;
+	/* Its IPX joins a segment, by DOSBox's IPXNET at m->ipx_udp_port. */
+	int         ipx;
 };
 
 /* The batch's file `name`, upper case as DOS names it, or lower case as

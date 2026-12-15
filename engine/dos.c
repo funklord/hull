@@ -20,16 +20,20 @@
 
 #define _GNU_SOURCE
 
+#include <arpa/inet.h>
 #include <ctype.h>
 #include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <ftw.h>
+#include <netinet/in.h>
+#include <poll.h>
 #include <signal.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/prctl.h>
+#include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/wait.h>
 #include <time.h>
@@ -72,6 +76,16 @@ static void release(hull_machine *m)
 	free(m->workdir);
 	free(m->display);
 	free(m->xauthority);
+	free(m->line);
+	if (m->line_fd >= 0)
+		close(m->line_fd);
+	if (m->line_listen >= 0)
+		close(m->line_listen);
+	free(m->segment);
+	if (m->segment_fd >= 0)
+		close(m->segment_fd);
+	if (m->ipx_udp >= 0)
+		close(m->ipx_udp);
 	for (unsigned i = 0u; i < HULL_DOS_MAX_ARGS; i++)
 		free(m->argv[i]);
 	for (unsigned i = 0u; i < HULL_DOS_MAX_ENV; i++)
@@ -474,6 +488,48 @@ static const char *read_plan(hull_machine *m, const hull_sexpr_doc *doc,
 			}
 		}
 	}
+	/* (lines ...): one, DOSBox inheriting one socket; COM1 unless the
+	 * line names another, a DOS PC's console being its screen. */
+	if (hull_access_find(doc, machine, "lines", &entry)) {
+		char *port = NULL;
+
+		hull_sexpr_child(doc, &entry, &item);
+		if (!m->engine->lines)
+			return "this engine puts no COM port on a serial line";
+		if (!hull_sexpr_next(doc, &item, &item))
+			return "(lines) names no line";
+		if ((m->line = hull_access_segment_name(doc, &item)) == NULL)
+			return "a line's name is not text";
+		m->line_port = 1u;
+		if (item.kind == HULL_SEXPR_LIST && (port = hull_access_value(doc, &item, "port")) != NULL) {
+			m->line_port = (unsigned)strtoul(port, NULL, 10);
+			free(port);
+			if (m->line_port < 1u || m->line_port > 4u)
+				return "a line's port is 1 to 4, COM1 to COM4";
+		}
+		if (hull_sexpr_next(doc, &item, &item))
+			return "a dos machine is on one serial line: DOSBox is handed one socket";
+	}
+	/* (segments ...): one, its IPX's network, the machine's MAC drawn
+	 * from its address as a vm's NIC's is. */
+	if (hull_access_find(doc, machine, "segments", &entry)) {
+		hull_sexpr_form top;
+		char           *address;
+
+		hull_sexpr_child(doc, &entry, &item);
+		if (!m->engine->ipx)
+			return "this engine puts no network on a segment";
+		if (!hull_sexpr_next(doc, &item, &item))
+			return "(segments) names no segment";
+		if ((m->segment = hull_access_segment_name(doc, &item)) == NULL)
+			return "a segment's name is not text";
+		if (hull_sexpr_next(doc, &item, &item))
+			return "a dos machine is on one segment: DOSBox has one IPX";
+		if (!hull_sexpr_first(doc, &top) || (address = hull_access_value(doc, &top, "address")) == NULL)
+			return "the plan gives its segment no address to draw a MAC from";
+		hull_access_segment_mac(address, m->segment, 0u, m->mac);
+		free(address);
+	}
 	return read_media(m, doc, machine);
 }
 
@@ -704,6 +760,251 @@ static const char *project_media(hull_machine *m)
 	return NULL;
 }
 
+/* The machine's serial line (section 8, Lines). DOSBox 0.74 takes a
+ * socket it inherits (-socket) and sends on it, but receives nothing:
+ * its log names a Unix socket "Connected to 255.127.0.0", its own copy
+ * of SDL_net's socket record half filled, so it reads as a server's,
+ * which may not receive. Measured 2026-12-14, a program reading COM2's
+ * UART heard nothing in 20 s by the inherited socket and the line at
+ * once by TCP. So the emulator is a client of a TCP port of 127.0.0.1
+ * the engine listens on, and since any local user could connect to it,
+ * a connection is taken only from a socket of the user's, by its owner
+ * in /proc/net/tcp; others are closed. */
+static int listen_line(hull_machine *m)
+{
+	struct sockaddr_in at = { .sin_family = AF_INET, .sin_addr.s_addr = htonl(INADDR_LOOPBACK) };
+	socklen_t          size = sizeof at;
+
+	m->line_listen = socket(AF_INET, SOCK_STREAM | SOCK_CLOEXEC, 0);
+	if (m->line_listen < 0 || bind(m->line_listen, (struct sockaddr *)&at, sizeof at) != 0 ||
+	    listen(m->line_listen, 4) != 0 ||
+	    getsockname(m->line_listen, (struct sockaddr *)&at, &size) != 0)
+		return -1;
+	m->line_tcp_port = ntohs(at.sin_port);
+	return 0;
+}
+
+/* The owner of the socket at 127.0.0.1:`port` that `table`, /proc/net/tcp
+ * or /proc/net/udp, lists, or -1: bound to 127.0.0.1, or to every
+ * address, as DOSBox's IPX socket is (SDL_net's UDP open). */
+static long socket_owner(const char *table, unsigned port)
+{
+	FILE    *f = fopen(table, "re");
+	char     line[512];
+	long     owner = -1;
+
+	if (f == NULL)
+		return -1;
+	while (owner < 0 && fgets(line, sizeof line, f) != NULL) {
+		unsigned address;
+		unsigned local;
+		unsigned uid;
+
+		if (sscanf(line, " %*u: %8X:%4X %*8X:%*4X %*X %*X:%*X %*X:%*X %*X %u", &address, &local,
+		           &uid) == 3 && local == port &&
+		    (address == htonl(INADDR_LOOPBACK) || address == htonl(INADDR_ANY)))
+			owner = (long)uid;
+	}
+	fclose(f);
+	return owner;
+}
+
+/* All of `n` bytes to a socket, or -1. */
+static int send_all(int fd, const uint8_t *data, size_t n)
+{
+	while (n > 0u) {
+		ssize_t sent = send(fd, data, n, MSG_NOSIGNAL);
+
+		if (sent < 0 && errno == EINTR)
+			continue;
+		if (sent <= 0)
+			return -1;
+		data += sent;
+		n -= (size_t)sent;
+	}
+	return 0;
+}
+
+/* IPX on the machine's segment (section 8, IPX). DOSBox's IPXNET client
+ * registers with an IPX header to socket 2 of node 0, and takes the node
+ * and network the answer's destination names as its own: here the
+ * machine's MAC on the segment and network 0, this one. A packet of its
+ * after that goes on the segment as an Ethernet II frame of type 0x8137,
+ * as a DOS PC's NIC with Novell's drivers sends IPX, to the node it
+ * names; a frame of that type for the MAC, or for every node, comes
+ * back to it. One client, the user's, by its owner in /proc/net/udp. */
+static int open_ipx(hull_machine *m)
+{
+	struct sockaddr_in at = { .sin_family = AF_INET, .sin_addr.s_addr = htonl(INADDR_LOOPBACK) };
+	socklen_t          size = sizeof at;
+
+	m->ipx_udp = socket(AF_INET, SOCK_DGRAM | SOCK_CLOEXEC, 0);
+	if (m->ipx_udp < 0 || bind(m->ipx_udp, (struct sockaddr *)&at, sizeof at) != 0 ||
+	    getsockname(m->ipx_udp, (struct sockaddr *)&at, &size) != 0)
+		return -1;
+	m->ipx_udp_port = ntohs(at.sin_port);
+	return 0;
+}
+
+#define IPX_HEADER 30u
+#define ETHER_HEADER 14u
+
+static void *relay_ipx(void *arg)
+{
+	static const uint8_t every[6] = { 0xff, 0xff, 0xff, 0xff, 0xff, 0xff };
+	hull_machine        *m = arg;
+	struct sockaddr_in   client = { 0 };
+	int                  known = 0;
+	uint8_t              packet[2048];
+	uint8_t              frames[8192];
+	size_t               have = 0u;
+
+	for (;;) {
+		struct pollfd p[2] = { { m->ipx_udp, POLLIN, 0 }, { m->segment_fd, POLLIN, 0 } };
+		int           done;
+
+		pthread_mutex_lock(&m->lock);
+		done = m->done;
+		pthread_mutex_unlock(&m->lock);
+		if (done)
+			break;
+		if (poll(p, 2, 200) <= 0)
+			continue;
+		if (p[0].revents & POLLIN) {
+			struct sockaddr_in from;
+			socklen_t          size = sizeof from;
+			ssize_t            n = recvfrom(m->ipx_udp, packet + 4u + ETHER_HEADER,
+			                                sizeof packet - 4u - ETHER_HEADER, 0,
+			                                (struct sockaddr *)&from, &size);
+			uint8_t           *ipx = packet + 4u + ETHER_HEADER;
+			int                ours = known && from.sin_port == client.sin_port &&
+			                          from.sin_addr.s_addr == client.sin_addr.s_addr;
+			static const uint8_t none[6] = { 0 };
+
+			if (n < (ssize_t)IPX_HEADER)
+				continue;
+			if (ipx[16] == 0 && ipx[17] == 2 && memcmp(ipx + 10, none, 6u) == 0) {
+				uint8_t answer[IPX_HEADER] = { 0xff, 0xff, 0, IPX_HEADER, 0, 0 };
+
+				/* A registration: the first of the user's is the client. */
+				if (!ours && (known || socket_owner("/proc/net/udp", ntohs(from.sin_port)) != (long)getuid()))
+					continue;
+				client = from;
+				known = 1;
+				memcpy(answer + 10, m->mac, 6u);
+				answer[17] = 2;
+				answer[21] = 1;
+				answer[29] = 2;
+				sendto(m->ipx_udp, answer, sizeof answer, 0, (struct sockaddr *)&client, sizeof client);
+				continue;
+			}
+			if (ours) {
+				size_t   length = ETHER_HEADER + (size_t)n;
+				uint8_t *frame = packet + 4u;
+
+				memcpy(frame, ipx + 10, 6u);
+				memcpy(frame + 6, m->mac, 6u);
+				frame[12] = 0x81;
+				frame[13] = 0x37;
+				if (length < 60u) {
+					memset(frame + length, 0, 60u - length);
+					length = 60u;
+				}
+				packet[0] = (uint8_t)(length >> 24);
+				packet[1] = (uint8_t)(length >> 16);
+				packet[2] = (uint8_t)(length >> 8);
+				packet[3] = (uint8_t)length;
+				if (send_all(m->segment_fd, packet, 4u + length) != 0)
+					break;
+			}
+		}
+		if (p[1].revents & (POLLIN | POLLHUP | POLLERR)) {
+			ssize_t n = read(m->segment_fd, frames + have, sizeof frames - have);
+
+			if (n <= 0)
+				break;
+			have += (size_t)n;
+			/* Each frame its length, four bytes big-endian, before it. */
+			while (have >= 4u) {
+				size_t         length = (size_t)frames[0] << 24 | (size_t)frames[1] << 16 |
+				                        (size_t)frames[2] << 8 | frames[3];
+				const uint8_t *frame = frames + 4u;
+
+				if (length > sizeof frames - 4u) {
+					have = 0u;   /* none of ours is so long: start again */
+					break;
+				}
+				if (have < 4u + length)
+					break;
+				if (known && length >= ETHER_HEADER + IPX_HEADER && frame[12] == 0x81 &&
+				    frame[13] == 0x37 && (memcmp(frame, m->mac, 6u) == 0 || memcmp(frame, every, 6u) == 0)) {
+					size_t ipx_length = (size_t)frame[ETHER_HEADER + 2u] << 8 | frame[ETHER_HEADER + 3u];
+
+					if (ipx_length >= IPX_HEADER && ipx_length <= length - ETHER_HEADER)
+						sendto(m->ipx_udp, frame + ETHER_HEADER, ipx_length, 0,
+						       (struct sockaddr *)&client, sizeof client);
+				}
+				memmove(frames, frames + 4u + length, have - 4u - length);
+				have -= 4u + length;
+			}
+		}
+	}
+	return NULL;
+}
+
+/* The emulator's connection joined to the line, until the machine ends.
+ * What the line carries while the emulator is not connected is lost, as
+ * on a cable nobody has plugged in. */
+static void *relay_line(void *arg)
+{
+	hull_machine *m = arg;
+	int           tcp = -1;
+	uint8_t       buffer[4096];
+
+	for (;;) {
+		struct pollfd p[2] = { { tcp >= 0 ? tcp : m->line_listen, POLLIN, 0 },
+		                       { m->line_fd, POLLIN, 0 } };
+		int           done;
+		ssize_t       n;
+
+		pthread_mutex_lock(&m->lock);
+		done = m->done;
+		pthread_mutex_unlock(&m->lock);
+		if (done)
+			break;
+		if (poll(p, 2, 200) <= 0)
+			continue;
+		if (tcp < 0 && (p[0].revents & POLLIN)) {
+			struct sockaddr_in peer;
+			socklen_t          size = sizeof peer;
+			int                c = accept4(m->line_listen, (struct sockaddr *)&peer, &size, SOCK_CLOEXEC);
+
+			if (c >= 0 && socket_owner("/proc/net/tcp", ntohs(peer.sin_port)) == (long)getuid())
+				tcp = c;
+			else if (c >= 0)
+				close(c);
+		} else if (tcp >= 0 && (p[0].revents & (POLLIN | POLLHUP | POLLERR))) {
+			n = read(tcp, buffer, sizeof buffer);
+			if (n <= 0 || send_all(m->line_fd, buffer, (size_t)n) != 0) {
+				close(tcp);
+				tcp = -1;
+			}
+		}
+		if (p[1].revents & (POLLIN | POLLHUP | POLLERR)) {
+			n = read(m->line_fd, buffer, sizeof buffer);
+			if (n <= 0)
+				break;
+			if (tcp >= 0 && send_all(tcp, buffer, (size_t)n) != 0) {
+				close(tcp);
+				tcp = -1;
+			}
+		}
+	}
+	if (tcp >= 0)
+		close(tcp);
+	return NULL;
+}
+
 hull_status hull_dos_create(const hull_dos_engine *engine, hull_core *core, hull_buf plan,
                             hull_machine **out, hull_error *error)
 {
@@ -721,6 +1022,10 @@ hull_status hull_dos_create(const hull_dos_engine *engine, hull_core *core, hull
 	m->engine = engine;
 	m->core   = core;
 	m->pid    = -1;
+	m->line_fd = -1;
+	m->line_listen = -1;
+	m->segment_fd = -1;
+	m->ipx_udp = -1;
 	pthread_mutex_init(&m->lock, NULL);
 	pthread_cond_init(&m->done_cond, NULL);
 	if ((reason = read_plan(m, &doc, &machine)) == NULL &&
@@ -729,6 +1034,10 @@ hull_status hull_dos_create(const hull_dos_engine *engine, hull_core *core, hull
 			reason = "the directory cannot be copied for the overlay";
 		else if ((reason = project_media(m)) != NULL)
 			;
+		else if (m->line != NULL && listen_line(m) != 0)
+			reason = "no TCP port of 127.0.0.1 could be had for the machine's serial line";
+		else if (m->segment != NULL && open_ipx(m) != 0)
+			reason = "no UDP port of 127.0.0.1 could be had for the machine's IPX";
 		else if (engine->write_files(m) != 0)
 			reason = "the machine's batch cannot be written";
 	}
@@ -955,6 +1264,26 @@ hull_status hull_dos_start(hull_core *core, hull_machine *m, hull_error *error)
 	(void)core;
 	snprintf(log, sizeof log, "%s/emulator.log", m->dir);
 	m->unmade = m->engine->makes != NULL && !holds(m, m->engine->makes);
+	/* Its serial line's port, from the core's relay. */
+	if (m->line != NULL) {
+		static char detail[256];
+
+		if (hull_dos_host->struct_size < offsetof(hull_host_ops, line) + sizeof hull_dos_host->line ||
+		    hull_dos_host->line == NULL)
+			return fail(error, HULL_ERR_RUNTIME, "the core has no serial lines");
+		if ((m->line_fd = hull_dos_host->line(m->core, m->line, detail, sizeof detail)) < 0)
+			return fail(error, HULL_ERR_RUNTIME, detail);
+	}
+	/* And its segment's, from the core's switch. */
+	if (m->segment != NULL) {
+		static char detail[256];
+
+		if (hull_dos_host->struct_size < offsetof(hull_host_ops, segment) + sizeof hull_dos_host->segment ||
+		    hull_dos_host->segment == NULL)
+			return fail(error, HULL_ERR_RUNTIME, "the core has no switch for a segment");
+		if ((m->segment_fd = hull_dos_host->segment(m->core, m->segment, detail, sizeof detail)) < 0)
+			return fail(error, HULL_ERR_RUNTIME, detail);
+	}
 	m->pid = fork();
 	if (m->pid < 0)
 		return fail(error, HULL_ERR_RUNTIME, "the emulator could not be started");
@@ -972,6 +1301,10 @@ hull_status hull_dos_start(hull_core *core, hull_machine *m, hull_error *error)
 		        strerror(errno));
 		_exit(127);
 	}
+	if (m->line_fd >= 0 && pthread_create(&m->line_relay, NULL, relay_line, m) == 0)
+		m->line_relaying = 1;
+	if (m->segment_fd >= 0 && pthread_create(&m->ipx_relay, NULL, relay_ipx, m) == 0)
+		m->ipx_relaying = 1;
 	if (pthread_create(&m->reader, NULL, read_workload, m) != 0) {
 		kill(m->pid, SIGKILL);
 		waitpid(m->pid, NULL, 0);
@@ -1036,7 +1369,14 @@ hull_status hull_dos_destroy(hull_core *core, hull_machine *m, hull_error *error
 	} else if (m->pid > 0) {
 		kill(m->pid, SIGKILL);
 		waitpid(m->pid, NULL, 0);
+		pthread_mutex_lock(&m->lock);
+		m->done = 1;
+		pthread_mutex_unlock(&m->lock);
 	}
+	if (m->line_relaying)
+		pthread_join(m->line_relay, NULL);
+	if (m->ipx_relaying)
+		pthread_join(m->ipx_relay, NULL);
 	remove_dir(m);
 	release(m);
 	return HULL_OK;
