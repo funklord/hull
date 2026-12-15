@@ -102,6 +102,22 @@ with
 .BR \-\-window ,
 serve its sound likewise.
 .TP
+.BI \-\-control " SOCKET"
+with
+.BR \-\-window ,
+take a request a connection between frames, (save-to "PATH") and
+(load-from "PATH"), the whole machine's state written to a file or read
+back: how
+.B hull snapshot
+and
+.B hull stop \-\-save
+reach a played machine.
+.TP
+.BI \-\-resume " STATE"
+with
+.BR \-\-window ,
+start from a state so written, and remove the file once it is loaded.
+.TP
 .B \-\-version
 say the version and end.
 .SH EXIT STATUS

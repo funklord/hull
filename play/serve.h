@@ -76,6 +76,24 @@ int play_view_open(play_view *v, const char *program, const char *path, const ch
 void play_view_frame(play_view *v, const uint8_t *frame);
 void play_view_close(play_view *v);
 
+/* A control socket: one request a connection, a line, answered with a
+ * line by `answer` between frames -- how the engine asks a played machine
+ * to save or load its state (`hull snapshot`). A client that sends no
+ * line within a second is let go. */
+typedef struct play_control {
+	int         listener;       /* -1: not serving */
+	const char *path;
+	const char *program;
+} play_control;
+
+int  play_control_open(play_control *c, const char *program, const char *path);
+/* Each waiting request answered: `answer` writes its reply, a line
+ * without its newline, into `reply` of `cap` bytes. */
+void play_control_poll(play_control *c, void (*answer)(void *context, const char *line,
+                                                       char *reply, size_t cap),
+                       void *context);
+void play_control_close(play_control *c);
+
 int  play_sound_open(play_sound *s, const char *program, const char *path, const char *header);
 void play_sound_frame(play_sound *s, const int16_t *samples, size_t count);
 void play_sound_close(play_sound *s);

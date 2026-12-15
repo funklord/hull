@@ -105,6 +105,22 @@ with
 .BR \-\-window ,
 serve its sound likewise: a header line, then 48 kHz stereo 16-bit
 little-endian samples as each frame mixes them.
+.TP
+.BI \-\-control " SOCKET"
+with
+.BR \-\-window ,
+take a request a connection between frames, (save-to "PATH") and
+(load-from "PATH"), the whole machine's state written to a file or read
+back: how
+.B hull snapshot
+and
+.B hull stop \-\-save
+reach a played machine.
+.TP
+.BI \-\-resume " STATE"
+with
+.BR \-\-window ,
+start from a state so written, and remove the file once it is loaded.
 .SH EXIT STATUS
 0 when the game or the requests end normally; 1 when the image is
 refused or the machine stops; 2 for a usage error.

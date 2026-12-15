@@ -8366,12 +8366,117 @@ static int snapshot_running(const char *verb, const char *id, const char *name)
 		fprintf(stderr, "hull: snapshot: no file or running machine %s\n", id);
 		return 125;
 	}
-	if (strcmp(listed_engine, "qemu-pc") != 0) {
-		fprintf(stderr, "hull: snapshot: %s is on %s; a snapshot is of a pc machine's disks\n",
-		        id, listed_engine);
+	/* A pc's disks, or a console's state, its program's (engine/console.c). */
+	if (strcmp(listed_engine, "qemu-pc") != 0 && strcmp(listed_engine, "genesis") != 0 &&
+	    strcmp(listed_engine, "nes") != 0 && strcmp(listed_engine, "apple2") != 0) {
+		fprintf(stderr, "hull: snapshot: %s is on %s; a snapshot is of a pc machine's disks or "
+		        "a console's state\n", id, listed_engine);
 		return 125;
 	}
 	return exec_in(id, words, 3, 0, 0u);
+}
+
+/* `hull snapshot ls|take|restore|delete FILE [NAME]` of a stopped console
+ * machine's file: its states, GAME.snapshots/NAME.state beside its ROM in
+ * the machine's directory, which the running machine's program writes.
+ * Take needs the machine running, a stopped one holding nothing but its
+ * power-on; restore makes the state the one its next start resumes from,
+ * hull-saved, as a pc's next start resumes from its saved state. */
+static int console_snapshot(const char *verb, const char *file, hull_spec *spec, const char *name)
+{
+	char           source[4200];
+	char           rom[4200];
+	char           dir[8600];
+	char           path[8900];
+	char           saved[8900];
+	const char    *slash = strrchr(file, '/');
+	const char    *dot;
+	int            base;
+
+	char           backend[16];
+
+	/* An Apple II has disks, not a ROM: its states are its directory's,
+	 * apple2.snapshots (engine/apple2.c). */
+	if (record_value(spec, &spec->machine, "backend", backend, sizeof backend) &&
+	    (strcmp(backend, "apple2") == 0 || strcmp(backend, "micro") == 0))
+		snprintf(rom, sizeof rom, "apple2");
+	else if (!record_value(spec, &spec->machine, "command", rom, sizeof rom))
+		rom[0] = '\0';
+	if (!record_value(spec, &spec->machine, "source", source, sizeof source) ||
+	    strncmp(source, "dir:", 4u) != 0 || rom[0] == '\0') {
+		fprintf(stderr, "%s: a console's snapshots are beside its ROM, and the file names no "
+		        "dir: source or (command \"GAME\")\n", file);
+		return 125;
+	}
+	dot  = strrchr(rom, '.');
+	base = dot != NULL && strchr(dot, '/') == NULL ? (int)(dot - rom) : (int)strlen(rom);
+	if (source[4] == '/')
+		snprintf(dir, sizeof dir, "%s/%.*s.snapshots", source + 4, base, rom);
+	else
+		snprintf(dir, sizeof dir, "%.*s%s%s/%.*s.snapshots", slash != NULL ? (int)(slash - file) : 1,
+		         slash != NULL ? file : ".", "/", source + 4, base, rom);
+	snprintf(saved, sizeof saved, "%s/hull-saved.state", dir);
+	if (strcmp(verb, "ls") == 0) {
+		DIR           *d = opendir(dir);
+		struct dirent *entry;
+
+		if (d == NULL)
+			return 0;   /* none taken yet */
+		while ((entry = readdir(d)) != NULL) {
+			size_t      n = strlen(entry->d_name);
+			struct stat st;
+			char        when[64] = "";
+
+			if (n <= 6u || strcmp(entry->d_name + n - 6u, ".state") != 0)
+				continue;
+			snprintf(path, sizeof path, "%s/%s", dir, entry->d_name);
+			if (stat(path, &st) == 0)
+				strftime(when, sizeof when, "%Y-%m-%d %H:%M:%S", localtime(&st.st_mtime));
+			printf("%.*s\t%s\n", (int)(n - 6u), entry->d_name, when);
+		}
+		closedir(d);
+		return 0;
+	}
+	snprintf(path, sizeof path, "%s/%s.state", dir, name);
+	if (strcmp(verb, "take") == 0) {
+		fprintf(stderr, "hull: snapshot: a stopped console holds nothing but its power-on: take "
+		        "one of it running, `hull snapshot take ID %s`\n", name);
+		return 125;
+	}
+	if (access(path, R_OK) != 0) {
+		fprintf(stderr, "hull: snapshot: %s has no snapshot %s\n", dir, name);
+		return 1;
+	}
+	if (strcmp(verb, "delete") == 0) {
+		if (unlink(path) != 0) {
+			fprintf(stderr, "hull: snapshot: %s: %s\n", path, strerror(errno));
+			return 1;
+		}
+		return 0;
+	}
+	/* restore: the state copied to hull-saved, which the next start
+	 * resumes from and spends. */
+	if (strcmp(name, "hull-saved") != 0) {
+		FILE  *in = fopen(path, "rb");
+		FILE  *out = fopen(saved, "wb");
+		char   chunk[65536];
+		size_t got;
+		int    ok = in != NULL && out != NULL;
+
+		while (ok && (got = fread(chunk, 1, sizeof chunk, in)) > 0)
+			ok = fwrite(chunk, 1, got, out) == got;
+		if (in != NULL)
+			fclose(in);
+		if (out != NULL && fclose(out) != 0)
+			ok = 0;
+		if (!ok) {
+			fprintf(stderr, "hull: snapshot: %s cannot be written: %s\n", saved, strerror(errno));
+			unlink(saved);
+			return 1;
+		}
+	}
+	fprintf(stderr, "hull: snapshot: the machine's next start resumes from %s\n", name);
+	return 0;
 }
 
 /* `hull snapshot ls|take|restore|delete FILE [NAME]`: a stopped pc
@@ -8422,6 +8527,14 @@ static int snapshot(const char *verb, const char *file, const char *name)
 		        error.path[0] != '\0' ? ": " : "", error.reason);
 		free(data);
 		return 125;
+	}
+	if (spec.has_machine && record_value(&spec, &spec.machine, "backend", backend, sizeof backend) &&
+	    (strcmp(backend, "genesis") == 0 || strcmp(backend, "nes") == 0 || strcmp(backend, "console") == 0 ||
+	     strcmp(backend, "apple2") == 0 || strcmp(backend, "micro") == 0)) {
+		int done = console_snapshot(verb, file, &spec, name);
+
+		free(data);
+		return done;
 	}
 	if (!spec.has_machine || !record_value(&spec, &spec.machine, "backend", backend,
 	                                       sizeof backend) || strcmp(backend, "pc") != 0) {

@@ -30,7 +30,8 @@
  * what a lockstep compare reads each frame, the pictures left out. End
  * of input ends the program as (quit) does; it never forks.
  *
- *   hull-nes --window [--frames N] [--screenshot PATH] [pin flags] ROM
+ *   hull-nes --window [--frames N] [--screenshot PATH] [--control SOCKET]
+ *            [--resume STATE] [pin flags] ROM
  *
  * plays it instead: the picture on an SDL window, as the dos class's
  * DOSBox shows its own, at the NES's frame rate; the keyboard is pad 1
@@ -47,6 +48,13 @@
  * last. Each byte a viewer writes is pad 1's buttons as it holds them
  * (NES_A ... NES_RIGHT), held with the keyboard's and other viewers';
  * its buttons are let go when it disconnects.
+ *
+ * --control SOCKET takes, from whoever connects, one request a connection
+ * between frames: (save-to "PATH") writes the whole machine's state to
+ * PATH and (load-from "PATH") takes one back, (ok) or (error "why") --
+ * how `hull snapshot` and `hull stop --save` reach a played NES.
+ * --resume STATE starts from a state so written and removes the file once
+ * it is loaded.
  *
  * --sound SOCKET serves the game's sound likewise (`hull exec ID --
  * sound`): a line, "hull-nes sound 1 48000 2 s16le", then the samples as
@@ -534,9 +542,94 @@ static void viewer_gone(void *context, int i)
 	viewers_held[i] = 0;
 }
 
-static int play(nes *m, long frames, const char *screenshot, battery *save, const char *view,
-                const char *sound)
+/* --- the machine's state in a file: hull snapshot's ----------------------- */
+
+static nes *controlled;
+
+/* Written whole by a rename: 0, or -1 with `why`. */
+static int write_state_file(nes *m, const char *path, char *why, size_t cap)
 {
+	size_t   n = nes_state_size(m);
+	uint8_t *blob = malloc(n);
+	char     temporary[4400];
+	FILE    *f;
+	int      ok;
+
+	if (blob == NULL || strlen(path) > sizeof temporary - 5) {
+		snprintf(why, cap, blob == NULL ? "out of memory" : "the state's path is too long");
+		free(blob);
+		return -1;
+	}
+	nes_save(m, blob);
+	snprintf(temporary, sizeof temporary, "%s.new", path);
+	f  = fopen(temporary, "wb");
+	ok = f && fwrite(blob, 1, n, f) == n;
+	if (f && fclose(f) != 0)
+		ok = 0;
+	if (ok && rename(temporary, path) != 0)
+		ok = 0;
+	free(blob);
+	if (!ok) {
+		snprintf(why, cap, "%s cannot be written: %s", path, strerror(errno));
+		remove(temporary);
+		return -1;
+	}
+	fprintf(stderr, "hull-nes: the machine's state written to %s, %zu bytes\n", path, n);
+	return 0;
+}
+
+static int read_state_file(nes *m, const char *path, char *why, size_t cap)
+{
+	size_t   n;
+	uint8_t *blob = read_file(path, &n);
+	char     refused[256];
+
+	if (!blob) {
+		snprintf(why, cap, "%s cannot be read: %s", path, strerror(errno));
+		return -1;
+	}
+	if (nes_load(m, blob, n, refused, sizeof refused) < 0) {
+		snprintf(why, cap, "%s is not a state of this machine's: %s", path, refused);
+		free(blob);
+		return -1;
+	}
+	free(blob);
+	fprintf(stderr, "hull-nes: the machine's state read from %s, %zu bytes\n", path, n);
+	return 0;
+}
+
+static void control_answer(void *context, const char *line, char *reply, size_t cap)
+{
+	char        path[4200];
+	char        why[4400];
+	const char *open = strchr(line, '"'), *close = open ? strchr(open + 1, '"') : NULL;
+	int         save = !strncmp(line, "(save-to ", 9), load = !strncmp(line, "(load-from ", 11);
+
+	(void)context;
+	if ((!save && !load) || !close || (size_t)(close - open - 1) >= sizeof path) {
+		snprintf(reply, cap, "(error \"the requests are (save-to \\\"PATH\\\") and (load-from \\\"PATH\\\")\")");
+		return;
+	}
+	snprintf(path, sizeof path, "%.*s", (int)(close - open - 1), open + 1);
+	if ((save ? write_state_file(controlled, path, why, sizeof why)
+	          : read_state_file(controlled, path, why, sizeof why)) == 0) {
+		snprintf(reply, cap, "(ok)");
+	} else {
+		for (char *q = why; *q; q++)
+			if (*q == '"' || *q == '\\')
+				*q = '\'';
+		snprintf(reply, cap, "(error \"%s\")", why);
+		fprintf(stderr, "hull-nes: %s\n", why);
+	}
+}
+
+static int play(nes *m, long frames, const char *screenshot, battery *save, const char *view,
+                const char *sound, const char *control)
+{
+	static play_control controls;
+
+	controlled = m;
+	play_control_open(&controls, "hull-nes", control);
 	static uint8_t rgb[FRAME_BYTES];
 	static play_view  views;
 	static play_sound sounds;
@@ -609,6 +702,7 @@ static int play(nes *m, long frames, const char *screenshot, battery *save, cons
 		                         | (keys[SDL_SCANCODE_LEFT] ? NES_LEFT : 0)
 		                         | (keys[SDL_SCANCODE_RIGHT] ? NES_RIGHT : 0));
 		nes_input(m, 0, (uint8_t)(held | viewed));
+		play_control_poll(&controls, control_answer, NULL);
 		if (nes_frame(m, why, sizeof why) < 0) {
 			fprintf(stderr, "hull-nes: the machine stopped: %s\n", why);
 			status = 1;
@@ -653,6 +747,7 @@ static int play(nes *m, long frames, const char *screenshot, battery *save, cons
 		status = 1;
 	play_view_close(&views);
 	play_sound_close(&sounds);
+	play_control_close(&controls);
 	if (screenshot) {
 		FILE *f = fopen(screenshot, "wb");
 		if (!f) {
@@ -683,6 +778,7 @@ static int usage(void)
 	fprintf(stderr, "usage: hull-nes [--ram zero|ff] [--open-bus] [--undocumented] [--decimal]\n"
 	                "                [--frame-irq] [--bus-conflicts on|off] ROM\n"
 	                "       hull-nes --window [--frames N] [--screenshot PATH] [--view SOCKET] [--sound SOCKET]\n"
+	                "                [--control SOCKET] [--resume STATE]\n"
 	                "                [flags] ROM\n"
 	                "requests on stdin, one per line; see nes/main.c\n");
 	return 2;
@@ -700,6 +796,8 @@ int main(int argc, char **argv)
 	const char *screenshot = NULL;
 	const char *view = NULL;
 	const char *sound = NULL;
+	const char *control = NULL;
+	const char *resume = NULL;
 
 	nes_pins_default(&want);
 	for (i = 1; i < argc && argv[i][0] == '-'; i++) {
@@ -727,6 +825,10 @@ int main(int argc, char **argv)
 			view = argv[++i];
 		} else if (!strcmp(flag, "--sound") && i + 1 < argc) {
 			sound = argv[++i];
+		} else if (!strcmp(flag, "--control") && i + 1 < argc) {
+			control = argv[++i];
+		} else if (!strcmp(flag, "--resume") && i + 1 < argc) {
+			resume = argv[++i];
 		} else if (!strcmp(flag, "--open-bus")) {
 			want.no_open_bus = 0;
 		} else if (!strcmp(flag, "--undocumented")) {
@@ -762,7 +864,21 @@ int main(int argc, char **argv)
 	if (window) {
 		static battery save;
 		battery_open(m, argv[i], &save);
-		int status = play(m, frames, screenshot, &save, view, sound);
+		/* A state to start from, hull stop --save's: loaded, then gone. */
+		if (resume) {
+			if (read_state_file(m, resume, why, sizeof why) != 0) {
+				fprintf(stderr, "hull-nes: the saved state cannot be resumed: %s; `hull snapshot "
+				        "delete FILE hull-saved` discards it\n", why);
+				nes_free(m);
+				return 1;
+			}
+			if (unlink(resume) != 0)
+				fprintf(stderr, "hull-nes: %s was resumed and cannot be removed: %s\n", resume,
+				        strerror(errno));
+			else
+				fprintf(stderr, "hull-nes: resumed from %s, which is spent\n", resume);
+		}
+		int status = play(m, frames, screenshot, &save, view, sound, control);
 		free(save.path);
 		nes_free(m);
 		return status;

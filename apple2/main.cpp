@@ -433,6 +433,54 @@ char screen_char(uint8_t code)
 }
 
 /* The reply to one request, or "" for (quit). */
+/* The whole machine's state in a file, hull snapshot's: written whole by
+ * a rename. */
+static bool save_state_file(const std::string &path, std::string &why)
+{
+	std::vector<uint8_t> blob(retro_serialize_size());
+	if (blob.empty() || !retro_serialize(blob.data(), blob.size())) {
+		why = "the machine cannot be saved";
+		return false;
+	}
+	const std::string temporary = path + ".new";
+	FILE             *f = fopen(temporary.c_str(), "wb");
+	bool              ok = f && fwrite(blob.data(), 1, blob.size(), f) == blob.size();
+	if (f && fclose(f) != 0)
+		ok = false;
+	if (ok && rename(temporary.c_str(), path.c_str()) != 0)
+		ok = false;
+	if (!ok) {
+		why = path + " cannot be written: " + strerror(errno);
+		remove(temporary.c_str());
+		return false;
+	}
+	fprintf(stderr, "hull-apple2: the machine's state written to %s, %zu bytes\n", path.c_str(),
+	        blob.size());
+	return true;
+}
+
+static bool load_state_file(const std::string &path, std::string &why)
+{
+	FILE *f = fopen(path.c_str(), "rb");
+	if (!f) {
+		why = path + " cannot be read: " + strerror(errno);
+		return false;
+	}
+	std::vector<uint8_t> blob;
+	uint8_t              chunk[65536];
+	size_t               got;
+	while ((got = fread(chunk, 1, sizeof chunk, f)) > 0)
+		blob.insert(blob.end(), chunk, chunk + got);
+	fclose(f);
+	if (blob.empty() || !retro_unserialize(blob.data(), blob.size())) {
+		why = path + " is not a state of this machine's: the core refused it";
+		return false;
+	}
+	fprintf(stderr, "hull-apple2: the machine's state read from %s, %zu bytes\n", path.c_str(),
+	        blob.size());
+	return true;
+}
+
 std::string answer(const request &r, bool &quit)
 {
 	unsigned long long n, m;
@@ -568,6 +616,15 @@ std::string answer(const request &r, bool &quit)
 		}
 		if (fclose(f) != 0)
 			return "(error " + quote("cannot write " + a[0]) + ")";
+		return "(ok)";
+	}
+	/* hull snapshot's, over --control: the state to a file and back. */
+	if (r.word == "save-to" || r.word == "load-from") {
+		if (a.size() != 1)
+			return "(error \"(save-to \\\"PATH\\\") or (load-from \\\"PATH\\\")\")";
+		std::string why;
+		if (r.word == "save-to" ? !save_state_file(a[0], why) : !load_state_file(a[0], why))
+			return "(error " + quote(why) + ")";
 		return "(ok)";
 	}
 	if (r.word == "save") {
@@ -871,6 +928,7 @@ int main(int argc, char **argv)
 {
 	const char *roms = nullptr, *disk1 = nullptr, *disk2 = nullptr, *hdd = nullptr;
 	const char *screenshot = nullptr, *view = nullptr, *sound = nullptr, *control_path = nullptr;
+	const char *resume = nullptr;
 	bool        window = false;
 	long        frames = 0;
 	unsigned    seed = 1;
@@ -944,6 +1002,8 @@ int main(int argc, char **argv)
 			sound = value;
 		} else if (flag == "--control") {
 			control_path = value;
+		} else if (flag == "--resume") {
+			resume = value;
 		} else {
 			return usage();
 		}
@@ -1016,7 +1076,20 @@ int main(int argc, char **argv)
 	if (!ok) {
 		status = 1;
 	} else if (window) {
-		status = play(frames, screenshot, view, sound, control_path);
+		/* A state to start from, hull stop --save's: loaded, then gone. */
+		std::string why;
+		if (resume && !load_state_file(resume, why)) {
+			fprintf(stderr, "hull-apple2: the saved state cannot be resumed: %s; `hull snapshot "
+			        "delete FILE hull-saved` discards it\n", why.c_str());
+			status = 1;
+		} else {
+			if (resume && unlink(resume) != 0)
+				fprintf(stderr, "hull-apple2: %s was resumed and cannot be removed: %s\n", resume,
+				        strerror(errno));
+			else if (resume)
+				fprintf(stderr, "hull-apple2: resumed from %s, which is spent\n", resume);
+			status = play(frames, screenshot, view, sound, control_path);
+		}
 	} else {
 		printf("(ready (version %s) (model %s) (width %u) (height %u))\n",
 		       quote(std::string("hull-apple2 ") + HULL_VERSION).c_str(), quote(asked.model->name).c_str(),

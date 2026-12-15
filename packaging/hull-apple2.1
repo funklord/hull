@@ -148,7 +148,17 @@ little-endian samples as each frame mixes them.
 with
 .BR \-\-window ,
 take the requests above from whoever connects, one at a time, between
-frames.
+frames, and (save-to "PATH") and (load-from "PATH"), the whole machine's
+state written to a file or read back: how
+.B hull snapshot
+and
+.B hull stop \-\-save
+reach a played machine.
+.TP
+.BI \-\-resume " STATE"
+with
+.BR \-\-window ,
+start from a state so written, and remove the file once it is loaded.
 .SH EXIT STATUS
 0 when the window or the requests end normally; 1 when the machine
 cannot start, its ROM missing among the reasons; 2 for a usage error.

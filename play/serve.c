@@ -10,6 +10,7 @@
 #include <string.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
+#include <sys/time.h>
 #include <sys/un.h>
 #include <unistd.h>
 
@@ -40,6 +41,65 @@ int play_listen(const char *program, const char *path)
 		return -1;
 	}
 	return fd;
+}
+
+/* --- the control socket -------------------------------------------------- */
+
+int play_control_open(play_control *c, const char *program, const char *path)
+{
+	c->program  = program;
+	c->path     = path;
+	c->listener = path != NULL ? play_listen(program, path) : -1;
+	return path == NULL || c->listener >= 0 ? 0 : -1;
+}
+
+void play_control_poll(play_control *c, void (*answer)(void *context, const char *line,
+                                                       char *reply, size_t cap),
+                       void *context)
+{
+	/* A few a frame at most, so a stream of them cannot stall the game. */
+	for (int round = 0; round < 4 && c->listener >= 0; round++) {
+		struct timeval wait = { 1, 0 };
+		char           line[8192];
+		char           reply[8192];
+		size_t         have = 0;
+		int            fd = accept4(c->listener, NULL, NULL, SOCK_CLOEXEC);
+
+		if (fd < 0)
+			return;
+		setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &wait, sizeof wait);
+		while (have < sizeof line - 1) {
+			ssize_t n = read(fd, line + have, sizeof line - 1 - have);
+
+			if (n <= 0)
+				break;
+			have += (size_t)n;
+			if (memchr(line, '\n', have) != NULL)
+				break;
+		}
+		line[have] = 0;
+		if (strchr(line, '\n') != NULL) {
+			*strchr(line, '\n') = 0;
+			reply[0] = 0;
+			answer(context, line, reply, sizeof reply - 1);
+			strcat(reply, "\n");
+			if (send(fd, reply, strlen(reply), MSG_NOSIGNAL) < 0)
+				fprintf(stderr, "%s: a control client went before its answer: %s\n", c->program,
+				        strerror(errno));
+		} else {
+			fprintf(stderr, "%s: a control client sent no request\n", c->program);
+		}
+		close(fd);
+	}
+}
+
+void play_control_close(play_control *c)
+{
+	if (c->listener >= 0) {
+		close(c->listener);
+		unlink(c->path);
+	}
+	c->listener = -1;
 }
 
 /* --- the picture --------------------------------------------------------- */

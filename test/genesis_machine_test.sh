@@ -214,6 +214,16 @@ else
 	echo "genesis_machine_test: no hull-32x beside hull-genesis: the 32X not tried"
 fi
 
+# Snapshots, hull's own subsystem, on a Mega Drive cartridge and, where
+# hull-32x is, a 32X one (console_snapshots.sh).
+. "$(dirname "$0")/console_snapshots.sh"
+printf '(machine (backend genesis) (source "dir:./game") (command "pad.md" "--frames" "3600"))\n' > "$dir/snap-md.conf"
+console_snapshots pad.md "$dir/snap-md.conf" genesis "$dir/game/pad.snapshots" "$dir/run-snap"
+if [ -x "$dir/bin/hull-32x" ]; then
+	printf '(machine (backend genesis) (source "dir:./game") (command "test.32x" "--frames" "3600"))\n' > "$dir/snap-32x.conf"
+	console_snapshots test.32x "$dir/snap-32x.conf" genesis "$dir/game/test.snapshots" "$dir/run-snap32"
+fi
+
 # A PATH of the test's own holding only `timeout`, which runs hull: the
 # hull-genesis package puts hull-genesis in /usr/bin.
 mkdir -p "$dir/no-genesis"

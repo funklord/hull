@@ -87,7 +87,8 @@
  * -DHULL_NO_LOG it says nothing there.
  *
  *   hull-genesis --window [--frames N] [--screenshot PATH] [--view SOCKET]
- *                [--sound SOCKET] [--region R] [--seed N] ROM
+ *                [--sound SOCKET] [--control SOCKET] [--resume STATE]
+ *                [--region R] [--seed N] ROM
  *
  * plays it instead, on an SDL window at the console's frame rate, its
  * sound on the default device where one opens. The keyboard is pad 1:
@@ -107,6 +108,13 @@
  * changed every 300 frames (five seconds) and as it ends, a TERM -- `hull
  * stop` -- ending it so. Requests on stdin read and write none, so each
  * start of a test is the same.
+ *
+ * --control SOCKET takes, from whoever connects, one request a connection,
+ * between frames: (save-to "PATH") writes the whole machine's state to
+ * PATH, as (save) gives it, and (load-from "PATH") takes one back;
+ * (ok) or (error "why"). It is how `hull snapshot` and `hull stop --save`
+ * reach a played machine. --resume STATE starts from a state so written,
+ * and removes the file once it is loaded: `hull stop --save`'s hull-saved.
  *
  * A separate program, because it links Genesis Plus GX, whose licence is
  * its own: hull itself never does.
@@ -857,6 +865,101 @@ static int answer(request *r)
 	return 0;
 }
 
+/* --- the machine's state in a file: hull snapshot's ----------------------- */
+
+/* Written whole by a rename, so a snapshot is never half one: 0, or -1
+ * with `why`. */
+static int write_state_file(const char *path, char *why, size_t cap)
+{
+	uint8_t *state;
+	char     temporary[4400];
+	FILE    *f;
+	int      size, ok;
+
+	if (strlen(path) > sizeof temporary - 5u) {
+		snprintf(why, cap, "the state's path is too long");
+		return -1;
+	}
+	if ((state = malloc(STATE_SIZE + 8u)) == NULL) {
+		snprintf(why, cap, "out of memory");
+		return -1;
+	}
+	for (int i = 0; i < 8; i++)
+		state[i] = (uint8_t)(frames_master >> (8 * i));
+	size = state_save(state + 8);
+	snprintf(temporary, sizeof temporary, "%s.new", path);
+	f  = fopen(temporary, "wb");
+	ok = f != NULL && fwrite(state, 1, (size_t)size + 8u, f) == (size_t)size + 8u;
+	if (f != NULL && fclose(f) != 0)
+		ok = 0;
+	if (ok && rename(temporary, path) != 0)
+		ok = 0;
+	free(state);
+	if (!ok) {
+		snprintf(why, cap, "%s cannot be written: %s", path, strerror(errno));
+		remove(temporary);
+		return -1;
+	}
+	SAY("info", "the machine's state written to %s, %d bytes", path, size + 8);
+	return 0;
+}
+
+static int read_state_file(const char *path, char *why, size_t cap)
+{
+	uint8_t *state = calloc(1, STATE_SIZE + 8u);
+	FILE    *f = fopen(path, "rb");
+	size_t   got = 0;
+	uint64_t count = 0;
+
+	if (state == NULL || f == NULL) {
+		snprintf(why, cap, "%s cannot be read: %s", path, state == NULL ? "out of memory" : strerror(errno));
+		free(state);
+		if (f != NULL)
+			fclose(f);
+		return -1;
+	}
+	got = fread(state, 1, STATE_SIZE + 8u, f);
+	fclose(f);
+	for (int i = 0; i < 8; i++)
+		count |= (uint64_t)state[i] << (8 * i);
+	/* The core reads a state's sections and not its length, so a short
+	 * one is padded (calloc) rather than read past. */
+	if (got < 9u || state_load(state + 8) <= 0) {
+		snprintf(why, cap, "%s is not a state of this machine's: the core refused it", path);
+		free(state);
+		return -1;
+	}
+	free(state);
+	frames_master = count;
+	SAY("info", "the machine's state read from %s, %zu bytes", path, got);
+	return 0;
+}
+
+/* --control's requests: (save-to "PATH") and (load-from "PATH"). */
+static void control_answer(void *context, const char *line, char *reply, size_t cap)
+{
+	char        path[4200];
+	char        why[4400];
+	const char *open = strchr(line, '"'), *close = open != NULL ? strchr(open + 1, '"') : NULL;
+	int         save = strncmp(line, "(save-to ", 9) == 0, load = strncmp(line, "(load-from ", 11) == 0;
+
+	(void)context;
+	if ((!save && !load) || close == NULL || (size_t)(close - open - 1) >= sizeof path) {
+		snprintf(reply, cap, "(error \"the requests are (save-to \\\"PATH\\\") and (load-from \\\"PATH\\\")\")");
+		return;
+	}
+	snprintf(path, sizeof path, "%.*s", (int)(close - open - 1), open + 1);
+	if ((save ? write_state_file(path, why, sizeof why) : read_state_file(path, why, sizeof why)) == 0) {
+		snprintf(reply, cap, "(ok)");
+	} else {
+		for (char *q = why; *q; q++)
+			if (*q == '"' || *q == '\\')
+				*q = '\'';
+		snprintf(reply, cap, "(error \"%s\")", why);
+		SAY("error", "%s", why);
+	}
+}
+
 /* --- played on a window ------------------------------------------------ */
 
 /* A cartridge's save RAM or a Mega CD's backup RAM, kept in a file
@@ -1004,9 +1107,10 @@ static void compose(uint32_t *out)
 }
 
 static int play(const char *rom, long frames, const char *screenshot, const char *view,
-                const char *sound)
+                const char *sound, const char *control)
 {
-	static battery    save;
+	static battery      save;
+	static play_control controls;
 	static uint32_t   picture[VIEW_W * VIEW_H];
 	static uint8_t    rgb[VIEW_W * VIEW_H * 3];
 	static int16_t    samples[2 * 4096];
@@ -1026,6 +1130,7 @@ static int play(const char *rom, long frames, const char *screenshot, const char
 	views.input = viewer_input;
 	views.gone  = viewer_gone;
 	battery_open(rom, &save);
+	play_control_open(&controls, "hull-genesis", control);
 	{
 		struct sigaction term;
 
@@ -1100,6 +1205,7 @@ static int play(const char *rom, long frames, const char *screenshot, const char
 			                  (keys[SDL_SCANCODE_D] ? INPUT_Z : 0) |
 			                  (keys[SDL_SCANCODE_LSHIFT] || keys[SDL_SCANCODE_RSHIFT] ? INPUT_MODE : 0));
 			pad_held[0] = (uint16_t)(held | viewed);
+			play_control_poll(&controls, control_answer, NULL);
 			system_frame_gen(0);
 			frames_master += mcycles_vdp;
 			n = audio_update(samples);
@@ -1137,6 +1243,7 @@ static int play(const char *rom, long frames, const char *screenshot, const char
 		status = 1;
 	play_view_close(&views);
 	play_sound_close(&sounds);
+	play_control_close(&controls);
 	if (screenshot != NULL) {
 		FILE *f = fopen(screenshot, "wb");
 
@@ -1167,7 +1274,8 @@ static int usage(void)
 {
 	fprintf(stderr, "usage: hull-genesis [--region auto|usa|europe|japan] [--seed N] [--bios DIR] ROM\n"
 	                "       hull-genesis --window [--frames N] [--screenshot PATH] [--view SOCKET]\n"
-	                "                    [--sound SOCKET] [--region R] [--seed N] ROM\n"
+	                "                    [--sound SOCKET] [--control SOCKET] [--resume STATE]\n"
+	                "                    [--region R] [--seed N] ROM\n"
 	                "       hull-genesis --version\n");
 	return 2;
 }
@@ -1181,7 +1289,7 @@ int main(int argc, char **argv)
 	size_t             cap = 0;
 	int                window = 0;
 	unsigned long long frames = 0;
-	const char        *screenshot = NULL, *view = NULL, *sound = NULL;
+	const char        *screenshot = NULL, *view = NULL, *sound = NULL, *control = NULL, *resume = NULL;
 	char               bios[4096] = "";
 
 	for (int i = 1; i < argc; i++) {
@@ -1200,6 +1308,10 @@ int main(int argc, char **argv)
 			view = argv[++i];
 		} else if (strcmp(argv[i], "--sound") == 0 && i + 1 < argc) {
 			sound = argv[++i];
+		} else if (strcmp(argv[i], "--control") == 0 && i + 1 < argc) {
+			control = argv[++i];
+		} else if (strcmp(argv[i], "--resume") == 0 && i + 1 < argc) {
+			resume = argv[++i];
 		} else if (strcmp(argv[i], "--version") == 0) {
 			printf("hull-genesis %s (Genesis Plus GX)\n", HULL_VERSION);
 			return 0;
@@ -1219,7 +1331,7 @@ int main(int argc, char **argv)
 			rom = argv[i];
 		}
 	}
-	if (rom == NULL || (!window && (frames || screenshot || view || sound)))
+	if (rom == NULL || (!window && (frames || screenshot || view || sound || control || resume)))
 		return usage();
 	setvbuf(stdout, NULL, _IOLBF, 0);
 	error_init();
@@ -1290,7 +1402,24 @@ int main(int argc, char **argv)
 		SAY("info", "%s: %u bytes, region %s%s, power-on RAM %s", rom, (unsigned)cart.romsize,
 		    region_name(), vdp_pal ? " (PAL)" : "", seed ? "from the seed" : "zeroed");
 	if (window) {
-		int status = play(rom, (long)frames, screenshot, view, sound);
+		int status;
+
+		/* A state to start from, hull stop --save's: loaded, then gone,
+		 * so the next start powers on unless saved again. */
+		if (resume != NULL) {
+			char why[4400];
+
+			if (read_state_file(resume, why, sizeof why) != 0) {
+				SAY("error", "the saved state cannot be resumed: %s; `hull snapshot delete FILE "
+				    "hull-saved` discards it", why);
+				return 1;
+			}
+			if (unlink(resume) != 0)
+				SAY("warning", "%s was resumed and cannot be removed: %s", resume, strerror(errno));
+			else
+				SAY("info", "resumed from %s, which is spent", resume);
+		}
+		status = play(rom, (long)frames, screenshot, view, sound, control);
 
 		audio_shutdown();
 		error_shutdown();

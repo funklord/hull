@@ -22,6 +22,7 @@
 
 #define _GNU_SOURCE
 
+#include <ctype.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <pthread.h>
@@ -33,6 +34,7 @@
 #include <sys/prctl.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
+#include <sys/time.h>
 #include <sys/un.h>
 #include <sys/wait.h>
 #include <time.h>
@@ -63,6 +65,7 @@ typedef struct console {
 	const char        *other_program;
 	const char        *other_bios;
 	const char        *other_refuses; /* a flag the second program does not take */
+	int                snapshots;   /* its programs take --control and --resume: hull snapshot */
 } console;
 
 struct hull_machine {
@@ -74,6 +77,7 @@ struct hull_machine {
 	char            *xauthority;
 	char            *argv[MAX_ARGS];   /* the program's, from "--window" to the ROM */
 	char             detail[512];
+	char             snapshots[4400];  /* GAME.snapshots beside the ROM, or "" */
 	pid_t            pid;
 	pthread_t        reader;
 	int              reading;
@@ -235,6 +239,16 @@ static const char *read_plan(hull_machine *m, const hull_sexpr_doc *doc,
 			i++;
 		}
 	}
+	/* Its snapshots, `hull snapshot`'s, beside the ROM: GAME.snapshots,
+	 * each NAME.state; hull-saved.state is `hull stop --save`'s, which the
+	 * next start resumes from. */
+	if (why == NULL && m->kind->snapshots) {
+		const char *dot = strrchr(words[0], '.'), *slash = strrchr(words[0], '/');
+		int         base = dot != NULL && (slash == NULL || dot > slash) ? (int)(dot - words[0])
+		                                                                 : (int)strlen(words[0]);
+
+		snprintf(m->snapshots, sizeof m->snapshots, "%s/%.*s.snapshots", m->root, base, words[0]);
+	}
 	/* Which program: a 32X cartridge is hull-32x's, PicoDrive's, the
 	 * console's own core having no 32X. */
 	const char *program = m->kind->program;
@@ -293,6 +307,16 @@ static const char *read_plan(hull_machine *m, const hull_sexpr_doc *doc,
 				          "naming none");
 			}
 		}
+		if (m->snapshots[0] != '\0') {
+			char saved[4500];
+
+			snprintf(saved, sizeof saved, "%s/hull-saved.state", m->snapshots);
+			if (access(saved, R_OK) == 0) {
+				m->argv[n++] = strdup("--resume");
+				m->argv[n++] = strdup(saved);
+				host->log(m->core, 1, "the machine resumes from its saved state, hull-saved");
+			}
+		}
 		{
 			char path[8300];
 			snprintf(path, sizeof path, "%s/%s", m->root, words[0]);
@@ -318,6 +342,8 @@ static void remove_dir(hull_machine *m)
 	snprintf(path, sizeof path, "%s/view.sock", m->dir);
 	unlink(path);
 	snprintf(path, sizeof path, "%s/sound.sock", m->dir);
+	unlink(path);
+	snprintf(path, sizeof path, "%s/control.sock", m->dir);
 	unlink(path);
 	rmdir(m->dir);
 	m->dir[0] = '\0';
@@ -546,6 +572,13 @@ static void exec_child(const hull_machine *m)
 		args[n++] = view;
 		args[n++] = "--sound";
 		args[n++] = sound;
+		char control[4200 + 16];
+
+		if (m->snapshots[0] != '\0') {
+			snprintf(control, sizeof control, "%s/control.sock", m->dir);
+			args[n++] = "--control";
+			args[n++] = control;
+		}
 		for (unsigned i = 2u; i < MAX_ARGS && m->argv[i] != NULL; i++)
 			args[n++] = m->argv[i];
 		args[n] = NULL;
@@ -736,6 +769,131 @@ static void *deliver_view(void *arg)
 	return NULL;
 }
 
+/* A snapshot's name: letters, digits, '.', '_' and '-', at most 64, as
+ * the CLI's; never a path. */
+static int snapshot_name(const char *name)
+{
+	size_t n = strlen(name);
+
+	if (n == 0u || n > 64u || name[0] == '.')
+		return 0;
+	for (size_t i = 0u; i < n; i++)
+		if (!isalnum((unsigned char)name[i]) && name[i] != '.' && name[i] != '_' && name[i] != '-')
+			return 0;
+	return 1;
+}
+
+/* One request to the program's control socket, its reply line into
+ * `reply`: 0, or -1 with `reply` saying why. */
+static int ask_program(const hull_machine *m, const char *request, char *reply, size_t cap)
+{
+	struct sockaddr_un at;
+	struct timeval     wait = { 10, 0 };
+	size_t             have = 0u;
+	int                fd;
+
+	memset(&at, 0, sizeof at);
+	at.sun_family = AF_UNIX;
+	if ((size_t)snprintf(at.sun_path, sizeof at.sun_path, "%s/control.sock", m->dir) >= sizeof at.sun_path ||
+	    (fd = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0)) < 0) {
+		snprintf(reply, cap, "the program's control socket cannot be reached");
+		return -1;
+	}
+	setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &wait, sizeof wait);
+	if (connect(fd, (struct sockaddr *)&at, sizeof at) != 0 ||
+	    send(fd, request, strlen(request), MSG_NOSIGNAL) < 0) {
+		snprintf(reply, cap, "%s takes no snapshot: its control socket answers nothing (%s)",
+		         m->kind->program, strerror(errno));
+		close(fd);
+		return -1;
+	}
+	while (have < cap - 1u) {
+		ssize_t got = read(fd, reply + have, cap - 1u - have);
+
+		if (got <= 0)
+			break;
+		have += (size_t)got;
+		if (memchr(reply, '\n', have) != NULL)
+			break;
+	}
+	close(fd);
+	reply[have] = '\0';
+	if (strchr(reply, '\n') != NULL)
+		*strchr(reply, '\n') = '\0';
+	if (strcmp(reply, "(ok)") == 0)
+		return 0;
+	if (have == 0u)
+		snprintf(reply, cap, "%s gave no answer within 10 s", m->kind->program);
+	return -1;
+}
+
+/* A stream that has nothing to say and ends 0: a snapshot done. */
+static hull_status finished(hull_core *core, hull_machine *m, hull_stream **out, hull_error *error)
+{
+	int          pair[2];
+	hull_stream *st;
+
+	if (socketpair(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0, pair) != 0 ||
+	    (st = calloc(1u, sizeof *st)) == NULL)
+		return fail(error, HULL_ERR_INTERNAL, "out of memory");
+	close(pair[1]);
+	st->machine = m;
+	st->core    = core;
+	st->socket  = pair[0];
+	if (pthread_create(&st->thread, NULL, deliver_view, st) != 0) {
+		close(pair[0]);
+		free(st);
+		return fail(error, HULL_ERR_INTERNAL, "the snapshot's thread could not start");
+	}
+	*out = st;
+	return HULL_OK;
+}
+
+/* `hull snapshot take|restore|delete ID NAME` of a running console: its
+ * state written to GAME.snapshots/NAME.state by the program, read back
+ * from it, or the file removed. */
+static hull_status snapshot_running(hull_core *core, hull_machine *m, const char *verb,
+                                    const char *name, hull_stream **out, hull_error *error)
+{
+	static char said[4800];
+	char        path[4600];
+	char        request[4700];
+	char        reply[4400];
+
+	if (m->snapshots[0] == '\0')
+		return fail(error, HULL_ERR_UNSUPPORTED, "this console's program takes no snapshot");
+	if (!snapshot_name(name))
+		return fail(error, HULL_ERR_UNSUPPORTED, "a snapshot's name is letters, digits, '.', '_' "
+		            "and '-', at most 64 of them");
+	snprintf(path, sizeof path, "%s/%s.state", m->snapshots, name);
+	if (strcmp(verb, "delete") == 0) {
+		if (unlink(path) != 0) {
+			snprintf(said, sizeof said, "no snapshot %s: %s", name, strerror(errno));
+			return fail(error, HULL_ERR_RUNTIME, said);
+		}
+		host->log(m->core, 1, "a snapshot deleted from a running console");
+		return finished(core, m, out, error);
+	}
+	if (strcmp(verb, "take") != 0 && strcmp(verb, "restore") != 0)
+		return fail(error, HULL_ERR_UNSUPPORTED, "a snapshot is taken, restored or deleted");
+	if (strcmp(verb, "take") == 0 && mkdir(m->snapshots, 0755) != 0 && errno != EEXIST) {
+		snprintf(said, sizeof said, "%s cannot be made: %s", m->snapshots, strerror(errno));
+		return fail(error, HULL_ERR_RUNTIME, said);
+	}
+	if (strcmp(verb, "restore") == 0 && access(path, R_OK) != 0) {
+		snprintf(said, sizeof said, "no snapshot %s: %s has none", name, m->snapshots);
+		return fail(error, HULL_ERR_RUNTIME, said);
+	}
+	snprintf(request, sizeof request, "(%s \"%s\")\n", verb[0] == 't' ? "save-to" : "load-from", path);
+	if (ask_program(m, request, reply, sizeof reply) != 0) {
+		snprintf(said, sizeof said, "the snapshot %s was not %s: %s", name,
+		         verb[0] == 't' ? "taken" : "restored", reply);
+		host->log(m->core, 3, said);
+		return fail(error, HULL_ERR_RUNTIME, said);
+	}
+	return finished(core, m, out, error);
+}
+
 /* `view` or `sound` alone: nothing of hull's runs in a console to run a
  * command. The socket is the program's, made a moment after it starts,
  * so it is waited for a little. */
@@ -744,7 +902,7 @@ static hull_status console_exec(hull_core *core, hull_machine *m, hull_buf spec,
 {
 	hull_sexpr_doc     doc;
 	hull_sexpr_form    message, argv, word;
-	char              *words[2] = { NULL, NULL };
+	char              *words[3] = { NULL, NULL, NULL };
 	unsigned           count = 0u;
 	int                asked, fd = -1;
 	struct sockaddr_un at;
@@ -753,8 +911,17 @@ static hull_status console_exec(hull_core *core, hull_machine *m, hull_buf spec,
 	if (hull_sexpr_open(&doc, spec.data, spec.len, HULL_SEXPR_CANONICAL, NULL) == HULL_SEXPR_OK &&
 	    hull_sexpr_first(&doc, &message) && hull_access_find(&doc, &message, "argv", &argv)) {
 		hull_sexpr_child(&doc, &argv, &word);
-		while (count < 2u && hull_sexpr_next(&doc, &word, &word))
+		while (count < 3u && hull_sexpr_next(&doc, &word, &word))
 			words[count++] = hull_access_text(&doc, &word);
+	}
+	/* `hull snapshot VERB ID NAME`, and `hull stop --save`'s take of
+	 * hull-saved: the program asked to write or read its state. */
+	if (count == 3u && words[0] != NULL && strcmp(words[0], "snapshot") == 0) {
+		hull_status done = snapshot_running(core, m, words[1], words[2], out, error);
+
+		for (unsigned i = 0u; i < count; i++)
+			free(words[i]);
+		return done;
 	}
 	asked = count == 1u && words[0] != NULL ? strcmp(words[0], "view") == 0 ? 1 :
 	        strcmp(words[0], "sound") == 0 ? 2 : 0 : 0;
@@ -973,6 +1140,7 @@ static const console nes_console = {
 	.bare    = nes_bare,
 	.valued  = nes_valued,
 	.named   = nes_named,
+	.snapshots = 1,
 };
 
 static const console genesis_console = {
@@ -989,6 +1157,7 @@ static const console genesis_console = {
 	.other_program = "hull-32x",
 	.other_bios    = "32x-bios",
 	.other_refuses = "--seed",
+	.snapshots     = 1,
 };
 
 static hull_status nes_create(hull_core *core, hull_buf plan, hull_machine **out, hull_error *error)

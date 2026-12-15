@@ -346,6 +346,12 @@ else
 	echo "nes_machine_test: no sshd, ssh or hull-gui beside hull: the door not tried"
 fi
 
+# Snapshots, hull's own subsystem, as every played console has them
+# (console_snapshots.sh): hull-nes's state beside its ROM, pad.snapshots.
+. "$(dirname "$0")/console_snapshots.sh"
+printf '(machine (backend nes) (source "dir:./game") (command "pad.nes" "--frames" "3600"))\n' > "$dir/snap.conf"
+console_snapshots nes "$dir/snap.conf" nes "$dir/game/pad.snapshots" "$dir/run-snap"
+
 out=$(cd "$dir" && XDG_RUNTIME_DIR=$dir/run timeout 30 "$hull" ps 2>&1)
 check "no nes machine is left running" "$(printf '%s\n' "$out" | grep -c ' nes .*running') $out" '^0 '
 

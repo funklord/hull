@@ -541,7 +541,8 @@ static void exec_child(const hull_machine *m)
 		char  view[4200 + 16];
 		char  sound[4200 + 16];
 		char  control[4200 + 16];
-		char *args[MAX_ARGS + 7u];
+		char  saved[8300];
+		char *args[MAX_ARGS + 9u];
 		unsigned n = 0u;
 
 		snprintf(view, sizeof view, "%s/view.sock", m->dir);
@@ -555,6 +556,13 @@ static void exec_child(const hull_machine *m)
 		args[n++] = sound;
 		args[n++] = "--control";
 		args[n++] = control;
+		/* `hull stop --save`'s state: the start resumes from it, and
+		 * hull-apple2 removes it once loaded. */
+		snprintf(saved, sizeof saved, "%s/apple2.snapshots/hull-saved.state", m->root);
+		if (access(saved, R_OK) == 0) {
+			args[n++] = "--resume";
+			args[n++] = saved;
+		}
 		for (unsigned i = 2u; i < MAX_ARGS && m->argv[i] != NULL; i++)
 			args[n++] = m->argv[i];
 		args[n] = NULL;
@@ -972,6 +980,44 @@ static hull_status control(hull_machine *m, char **words, unsigned count, hull_e
 	return ask(m, request, error);
 }
 
+/* `hull snapshot take|restore|delete ID NAME`: the machine's state,
+ * hull-apple2's, in apple2.snapshots/NAME.state in its directory, as a
+ * console's are beside its ROM (engine/console.c). */
+static hull_status snapshot(hull_machine *m, const char *verb, const char *name, hull_error *error)
+{
+	char   dir[4200];
+	char   path[4400];
+	char   text[8800];
+	char   request[9000];
+	size_t n = strlen(name);
+
+	if (n == 0u || n > 64u || name[0] == '.' || strspn(name, "abcdefghijklmnopqrstuvwxyz"
+	                                                         "ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789._-") != n)
+		return fail(error, HULL_ERR_RUNTIME, "a snapshot's name is letters, digits, '.', '_' and "
+		            "'-', at most 64 of them");
+	snprintf(dir, sizeof dir, "%s/apple2.snapshots", m->root);
+	snprintf(path, sizeof path, "%s/%s.state", dir, name);
+	if (strcmp(verb, "delete") == 0) {
+		if (unlink(path) == 0)
+			return HULL_OK;
+		snprintf(m->detail, sizeof m->detail, "no snapshot %s: %s", name, strerror(errno));
+		return fail(error, HULL_ERR_RUNTIME, m->detail);
+	}
+	if (strcmp(verb, "take") == 0 && mkdir(dir, 0755) != 0 && errno != EEXIST) {
+		snprintf(m->detail, sizeof m->detail, "%.200s cannot be made: %s", dir, strerror(errno));
+		return fail(error, HULL_ERR_RUNTIME, m->detail);
+	}
+	if (strcmp(verb, "restore") == 0 && access(path, R_OK) != 0) {
+		snprintf(m->detail, sizeof m->detail, "no snapshot %s in %.200s", name, dir);
+		return fail(error, HULL_ERR_RUNTIME, m->detail);
+	}
+	if ((strcmp(verb, "take") != 0 && strcmp(verb, "restore") != 0) ||
+	    quoted(path, text, sizeof text) != 0)
+		return fail(error, HULL_ERR_RUNTIME, "a snapshot is taken, restored or deleted");
+	snprintf(request, sizeof request, "(%s %s)", verb[0] == 't' ? "save-to" : "load-from", text);
+	return ask(m, request, error);
+}
+
 /* An answer already given: a stream that ends at once. */
 static hull_status finished_stream(hull_core *core, hull_machine *m, hull_stream **out,
                                    hull_error *error)
@@ -1026,8 +1072,10 @@ static hull_status apple2_exec(hull_core *core, hull_machine *m, hull_buf spec, 
 		int ours = count > 0u && words[0] != NULL &&
 		           (strcmp(words[0], "type") == 0 || strcmp(words[0], "key") == 0 ||
 		            strcmp(words[0], "change") == 0 || strcmp(words[0], "screen") == 0);
+		int snapshotting = count == 3u && words[0] != NULL && strcmp(words[0], "snapshot") == 0;
 
-		done = ours ? control(m, words, count, error) :
+		done = snapshotting ? snapshot(m, words[1], words[2], error) :
+		       ours ? control(m, words, count, error) :
 		       fail(error, HULL_ERR_UNSUPPORTED, "nothing of hull's runs in an Apple II to run a "
 		            "command: `view` is its picture and keyboard, `sound` its sound");
 		for (unsigned i = 0u; i < count; i++)

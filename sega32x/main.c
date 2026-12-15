@@ -6,7 +6,8 @@
  *
  *   hull-32x [--region auto|usa|europe|japan] [--bios DIR] ROM
  *   hull-32x --window [--frames N] [--screenshot PATH] [--view SOCKET]
- *            [--sound SOCKET] [the same flags] ROM
+ *            [--sound SOCKET] [--control SOCKET] [--resume STATE]
+ *            [the same flags] ROM
  *   hull-32x --version
  *
  * A 32X game runs without Sega's 32X BIOS: PicoDrive does what the BIOS
@@ -41,7 +42,10 @@
  * "hull-32x view 1 320 240 rgb" frames and the pad's two halves from a
  * viewer, --sound's "hull-32x sound 1 44100 2 s16le". A cartridge's save
  * RAM is kept beside its ROM, GAME.srm, written as it changes, at the
- * end and on TERM. Requests on stdin read and write none.
+ * end and on TERM. Requests on stdin read and write none. --control and
+ * --resume are hull-genesis's: (save-to "PATH") and (load-from "PATH")
+ * from whoever connects, and a state to start from, removed once loaded --
+ * `hull snapshot` and `hull stop --save`.
  *
  * What it does is said on stderr, `hull-32x: LEVEL: TEXT`; built with
  * -DHULL_NO_LOG it says nothing there.
@@ -405,6 +409,88 @@ static void load_state(const char *hex)
 	fprintf(out, "(ok)\n");
 }
 
+/* The machine's state in a file, as (save) gives it: hull snapshot's.
+ * Written whole by a rename. 0, or -1 with `why`. */
+static int write_state_file(const char *path, char *why, size_t cap)
+{
+	char     temporary[4400];
+	FILE    *f;
+	uint8_t  count[8];
+	int      ok;
+
+	if (strlen(path) > sizeof temporary - 5u) {
+		snprintf(why, cap, "the state's path is too long");
+		return -1;
+	}
+	for (int i = 0; i < 8; i++)
+		count[i] = (uint8_t)(frames_done >> (8 * i));
+	snprintf(temporary, sizeof temporary, "%s.new", path);
+	f  = fopen(temporary, "wb");
+	ok = f != NULL && fwrite(count, 1, sizeof count, f) == sizeof count &&
+	     PicoStateFP(f, 1, state_read, state_write, state_eof, state_seek) == 0;
+	if (f != NULL && fclose(f) != 0)
+		ok = 0;
+	if (ok && rename(temporary, path) != 0)
+		ok = 0;
+	if (!ok) {
+		snprintf(why, cap, "%s cannot be written: %s", path, strerror(errno));
+		remove(temporary);
+		return -1;
+	}
+	SAY("info", "the machine's state written to %s", path);
+	return 0;
+}
+
+static int read_state_file(const char *path, char *why, size_t cap)
+{
+	FILE    *f = fopen(path, "rb");
+	uint8_t  count[8];
+	uint64_t frames = 0;
+	int      ok;
+
+	if (f == NULL) {
+		snprintf(why, cap, "%s cannot be read: %s", path, strerror(errno));
+		return -1;
+	}
+	ok = fread(count, 1, sizeof count, f) == sizeof count &&
+	     PicoStateFP(f, 0, state_read, state_write, state_eof, state_seek) == 0;
+	fclose(f);
+	if (!ok) {
+		snprintf(why, cap, "%s is not a state of this machine's: PicoDrive refused it", path);
+		return -1;
+	}
+	for (int i = 0; i < 8; i++)
+		frames |= (uint64_t)count[i] << (8 * i);
+	frames_done = frames;
+	SAY("info", "the machine's state read from %s", path);
+	return 0;
+}
+
+/* --control's requests: (save-to "PATH") and (load-from "PATH"). */
+static void control_answer(void *context, const char *line, char *reply, size_t cap)
+{
+	char        path[4200];
+	char        why[4400];
+	const char *open = strchr(line, '"'), *close = open != NULL ? strchr(open + 1, '"') : NULL;
+	int         save = strncmp(line, "(save-to ", 9) == 0, load = strncmp(line, "(load-from ", 11) == 0;
+
+	(void)context;
+	if ((!save && !load) || close == NULL || (size_t)(close - open - 1) >= sizeof path) {
+		snprintf(reply, cap, "(error \"the requests are (save-to \\\"PATH\\\") and (load-from \\\"PATH\\\")\")");
+		return;
+	}
+	snprintf(path, sizeof path, "%.*s", (int)(close - open - 1), open + 1);
+	if ((save ? write_state_file(path, why, sizeof why) : read_state_file(path, why, sizeof why)) == 0) {
+		snprintf(reply, cap, "(ok)");
+	} else {
+		for (char *q = why; *q; q++)
+			if (*q == '"' || *q == '\\')
+				*q = '\'';
+		snprintf(reply, cap, "(error \"%s\")", why);
+		SAY("error", "%s", why);
+	}
+}
+
 /* --- save RAM beside the ROM -------------------------------------------- */
 
 typedef struct battery {
@@ -496,8 +582,10 @@ static void on_term(int signum)
 	terminated = 1;
 }
 
-static int play(const char *rom, long frames, const char *shot, const char *view, const char *sound)
+static int play(const char *rom, long frames, const char *shot, const char *view, const char *sound,
+                const char *control)
 {
+	static play_control controls;
 	static uint8_t    rgb[FB_W * FB_H * 3];
 	static uint32_t   picture[FB_W * FB_H];
 	static play_view  views;
@@ -517,6 +605,7 @@ static int play(const char *rom, long frames, const char *shot, const char *view
 	views.input = viewer_input;
 	views.gone  = viewer_gone;
 	battery_open(rom, &save);
+	play_control_open(&controls, "hull-32x", control);
 	memset(&term, 0, sizeof term);
 	term.sa_handler = on_term;
 	sigaction(SIGTERM, &term, NULL);
@@ -576,6 +665,7 @@ static int play(const char *rom, long frames, const char *shot, const char *view
 			                         (keys[SDL_SCANCODE_D] ? 0x100 : 0) | (keys[SDL_SCANCODE_S] ? 0x200 : 0) |
 			                         (keys[SDL_SCANCODE_A] ? 0x400 : 0) |
 			                         (keys[SDL_SCANCODE_LSHIFT] || keys[SDL_SCANCODE_RSHIFT] ? 0x800 : 0) | viewed);
+			play_control_poll(&controls, control_answer, NULL);
 			run_frame();
 			compose(rgb);
 			for (size_t i = 0; i < FB_W * FB_H; i++)
@@ -607,6 +697,7 @@ static int play(const char *rom, long frames, const char *shot, const char *view
 		status = 1;
 	play_view_close(&views);
 	play_sound_close(&sounds);
+	play_control_close(&controls);
 	if (shot != NULL && screenshot(shot) != 0) {
 		SAY("error", "%s cannot be written: %s", shot, strerror(errno));
 		status = 1;
@@ -752,14 +843,15 @@ static int usage(void)
 {
 	fprintf(stderr, "usage: hull-32x [--region auto|usa|europe|japan] [--bios DIR] ROM\n"
 	                "       hull-32x --window [--frames N] [--screenshot PATH] [--view SOCKET]\n"
-	                "                [--sound SOCKET] [the same flags] ROM\n"
+	                "                [--sound SOCKET] [--control SOCKET] [--resume STATE]\n"
+	                "                [the same flags] ROM\n"
 	                "       hull-32x --version\n");
 	return 2;
 }
 
 int main(int argc, char **argv)
 {
-	const char        *rom = NULL, *shot = NULL, *view = NULL, *sound = NULL;
+	const char        *rom = NULL, *shot = NULL, *view = NULL, *sound = NULL, *control = NULL, *resume = NULL;
 	char               dir[4096] = "";
 	unsigned long long frames = 0;
 	int                window = 0, region = 0;
@@ -782,6 +874,10 @@ int main(int argc, char **argv)
 			view = argv[++i];
 		} else if (strcmp(argv[i], "--sound") == 0 && i + 1 < argc) {
 			sound = argv[++i];
+		} else if (strcmp(argv[i], "--control") == 0 && i + 1 < argc) {
+			control = argv[++i];
+		} else if (strcmp(argv[i], "--resume") == 0 && i + 1 < argc) {
+			resume = argv[++i];
 		} else if (strcmp(argv[i], "--bios") == 0 && i + 1 < argc) {
 			if (strlen(argv[++i]) >= sizeof dir)
 				return usage();
@@ -800,7 +896,7 @@ int main(int argc, char **argv)
 			rom = argv[i];
 		}
 	}
-	if (rom == NULL || (!window && (frames || shot || view || sound)))
+	if (rom == NULL || (!window && (frames || shot || view || sound || control || resume)))
 		return usage();
 	{
 		int replies = dup(1);
@@ -850,7 +946,23 @@ int main(int argc, char **argv)
 	SAY("info", "%s: %u bytes, region %s%s, the 32X's BIOS %s", rom, (unsigned)Pico.romsize, region_name(),
 	    Pico.m.pal ? " (PAL)" : "", bios[1] != NULL ? "the user's" : "PicoDrive's own work");
 	if (window) {
-		int status = play(rom, (long)frames, shot, view, sound);
+		int status;
+
+		if (resume != NULL) {
+			char why[4400];
+
+			if (read_state_file(resume, why, sizeof why) != 0) {
+				SAY("error", "the saved state cannot be resumed: %s; `hull snapshot delete FILE "
+				    "hull-saved` discards it", why);
+				PicoExit();
+				return 1;
+			}
+			if (unlink(resume) != 0)
+				SAY("warning", "%s was resumed and cannot be removed: %s", resume, strerror(errno));
+			else
+				SAY("info", "resumed from %s, which is spent", resume);
+		}
+		status = play(rom, (long)frames, shot, view, sound, control);
 
 		PicoExit();
 		return status;

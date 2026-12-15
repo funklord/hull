@@ -237,6 +237,13 @@ else
 	echo "apple2_machine_test: no sshd, ssh or hull-gui beside hull: the door not tried"
 fi
 
+# Snapshots, hull's own subsystem, as every played console has them
+# (console_snapshots.sh): hull-apple2's state in its directory,
+# apple2.snapshots.
+. "$(dirname "$0")/console_snapshots.sh"
+printf '(machine (backend apple2) (source "dir:./apple") %s %s (command "--frames" "3600"))\n' "$disks" "$tuning" > "$dir/snap.conf"
+console_snapshots apple2 "$dir/snap.conf" apple2 "$dir/apple/apple2.snapshots" "$dir/run-snap"
+
 rm -rf "${dir:?}"
 echo "apple2_machine_test: $cases cases, $failures failed"
 [ "$failures" -eq 0 ]
