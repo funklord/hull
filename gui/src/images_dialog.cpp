@@ -15,6 +15,8 @@
 #include <QPushButton>
 #include <QScrollBar>
 #include <QTreeWidget>
+#include <QTextBlock>
+#include <QTextDocument>
 #include <QVBoxLayout>
 
 images_dialog::images_dialog(const QString &hull_program, QWidget *parent)
@@ -178,7 +180,16 @@ void images_dialog::run(const QStringList &arguments)
 		log->verticalScrollBar()->setValue(log->verticalScrollBar()->maximum());
 	});
 	connect(busy, &QProcess::finished, this, [this](int code) {
-		log->appendPlainText(QStringLiteral("[exited %1]").arg(code));
+		/* On the line the output's last newline left empty, not after it:
+		 * a blank line between would scroll the command out of a short
+		 * box, which is the line that says what ran. */
+		const QString said = QStringLiteral("[exited %1]").arg(code);
+
+		log->moveCursor(QTextCursor::End);
+		if (log->document()->lastBlock().text().isEmpty())
+			log->insertPlainText(said);
+		else
+			log->appendPlainText(said);
 		busy->deleteLater();
 		busy = nullptr;
 		reload();
