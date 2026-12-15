@@ -76,6 +76,15 @@ static const hull_cap_entry bare_entries[] = {
 	{ NULL, HULL_SUP_NATIVE, NULL, NULL },
 };
 
+/* ns, with no hostname to give, as DOS, a NES or an Apple II: its own
+ * entry first, so it is the one read. */
+static const hull_cap_entry nameless_entries[] = {
+	{ "hostname", HULL_SUP_REJECTED, "no hostname", NULL },
+	COMMON,
+	{ "projection.bind", HULL_SUP_NATIVE, NULL, NULL },
+	{ NULL, HULL_SUP_NATIVE, NULL, NULL },
+};
+
 static const char *const ns_only[] = { "ns", NULL };
 static const char *const vm_emu[]  = { "vm", "emu", NULL };
 static const char *const vm_only[] = { "vm", NULL };
@@ -90,6 +99,7 @@ ENGINE("binder", binder, ns_only, binder_entries);
 ENGINE("both", both, vm_emu, both_entries);
 ENGINE("blocky", blocky, vm_only, blocky_entries);
 ENGINE("bare", bare, vm_only, bare_entries);
+ENGINE("nameless", nameless, ns_only, nameless_entries);
 
 typedef struct seen {
 	char   text[2048];
@@ -217,6 +227,12 @@ static void test_defaults(void)
 	       &binder, "ns", HULL_PLAN_OK,
 	       "(machine (source \"debian:13\") (hostname \"www\") (mutable overlay)"
 	       " (writeback none) (ssh false) (on_disconnect stop)" NS_TAIL);
+	/* Not on an engine that has none to give: the default would be
+	 * refused, and the machine could not be a member at all. */
+	expect(__LINE__, "(machines (dos (source \"debian:13\")))", "dos", &nameless, "ns",
+	       HULL_PLAN_OK,
+	       "(machine (source \"debian:13\") (mutable overlay) (writeback none) (ssh false)"
+	       " (on_disconnect stop)" NS_TAIL);
 }
 
 static void test_tuning(void)

@@ -127,6 +127,15 @@ uint32_t hull_plan_source(const hull_plan *plan, uint32_t offset)
 
 /* --- records ------------------------------------------------------------- */
 
+/* The engine takes (hostname ...), in some form. */
+static int has_hostname(const hull_capabilities *caps)
+{
+	for (const hull_cap_entry *e = caps->entries; e->field != NULL; e++)
+		if (strcmp(e->field, "hostname") == 0)
+			return e->support != HULL_SUP_REJECTED;
+	return 0;   /* undeclared, which the matrix rejects */
+}
+
 static int has(const writer *w, const hull_sexpr_form *record, const char *key)
 {
 	hull_sexpr_form entry;
@@ -326,7 +335,10 @@ static void write_machine(writer *w, const char *projection)
 	put_default(w, "on_disconnect", "(on_disconnect stop)", machine->offset);
 	if (!ref_source(w, &source) && strcmp(w->choice->class_name, "pc") != 0)
 		put_default(w, "workdir", "(workdir \"/\")", machine->offset);
-	if (w->name != NULL && !has(w, machine, "hostname")) {
+	/* A member's name as its hostname, where the engine gives one: a DOS
+	 * PC, a NES or an Apple II has none, and would refuse the default
+	 * it never asked for, so could not be a member at all. */
+	if (w->name != NULL && !has(w, machine, "hostname") && has_hostname(w->choice->engine->caps)) {
 		put(w, " (hostname \"", machine->offset);
 		put(w, w->name, machine->offset);
 		put(w, "\")", machine->offset);
