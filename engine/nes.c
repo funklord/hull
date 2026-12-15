@@ -611,8 +611,8 @@ static const hull_cap_entry entries[] = {
 	  "on the user's sound server", NULL },
 	{ "security.no_new_privs", HULL_SUP_NATIVE, "set on the hull-nes process", NULL },
 	{ "on_disconnect.stop", HULL_SUP_NATIVE,   NULL, NULL },
-	{ "on_disconnect.keep", HULL_SUP_REJECTED,
-	  "not yet: hull-nes is a child of the core, and dies with it", NULL },
+	{ "on_disconnect.keep", HULL_SUP_EMULATED,
+	  "held by the core past its frontend's end; not past the core's own, hull-nes being its child", NULL },
 	{ "hostname",           HULL_SUP_REJECTED, "a NES has no hostname", NULL },
 	{ NULL,                 HULL_SUP_NATIVE,   NULL, NULL },
 };

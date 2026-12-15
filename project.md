@@ -1250,6 +1250,7 @@ Built static as `hull-agent` beside `hull`. PID 1, per B.1:
 - The agent keeps the workload, holds its last 256 KiB of output, and powers off only once an ended workload's exit is told to a host.
 - **A token**, 32 random bytes, since any local user can reach a vsock port: later hosts get only `hello` until `resume` with it. The boot window remains B.2's race.
 - **Taking it back** (§4.10): the pid must be a qemu naming the directory, held by pidfd; ports rebound. Not that qemu: forgotten. An agent not answering: left for a later core.
+- **Held by the core alone, since 2026-12-15:** on qemu-pc, 86Box, virtualbox-pc, DOSBox, dosemu2, hull-nes, hull-apple2 and the Android emulators, keep is declared emulated: a frontend that goes -- `hull run` killed, hull-gui closed -- leaves the machine running, the core staying up while it runs and saying so in its log. The emulator is still the core's child, so a core killed or crashed takes it with it; these engines have no `adopt()`. That half is the larger piece: a PC's QMP and COM1 are socket pairs to the core, and its collections are served by the core's threads, so each would have to move to something that outlives it. Rejected: leaving keep refused on them until both halves were built, since closing the window was what killed a running guest, and that half needed no engine code. `make check-pc` holds it: a kept PC outlives its `hull run` killed outright, one not kept is stopped.
 
 #### Declared
 
@@ -1625,7 +1626,7 @@ A PC of its own media under VirtualBox in an outer qemu vm (`engine/pc.c`, `cli/
 - **Process:** as the user, SDL dummy video and audio without a window, `HOME` the machine's directory, `no_new_privs`, own session, killed with the core.
 - **dosemu2 constraints:** paths go in `lredir_paths` by `-I`, `realpath`ed, so none may hold a space; volumes may not be `/d`, `/e` or `/f` (its own drives); sound off; what it leaves under `.dosemu` is removed; a `C:\TMP` its autoexec made is removed if still empty.
 - **dosemu2 build:** not packaged for Debian 13. Since 2026-11-18 (the holder: hull may run what it downloads), `make dosemu2` runs `tool/dosemu2_build.sh`, seven projects at pinned commits into `dosemu2-7e7f3da` in the user's cache, no package installed; the engine puts its `bin` first on `PATH`.
-- **Not yet:** `(on_disconnect keep)`.
+- **`(on_disconnect keep)`** since 2026-12-15: held by the core past its frontend, not past the core (§4.11, *A kept machine*).
 
 #### qemu-pc (class pc)
 
@@ -2422,7 +2423,7 @@ What is written is the layer beneath the design above, which netcfgd's VM tier a
 - **Named per user, not per file** (decided 2026-10-22 in the implementing session, the holder's to overturn): a file's own segment would join two runs of one file onto one wire. A runner that may run twice names its segments per run.
 - **The switch is the core's**, `core/segment.c`: a learning switch per segment, one thread, each port a stream socket pair framed as qemu's `-netdev stream` (a 32-bit length, then the frame). A stream so that a closed end is a port gone. A port whose socket is full is given nothing more until it drains, so a guest that stops reading drops only its own frames. No path is named, so no other user can join.
 - **Per engine:** qemu takes a port through the `segment` host op. chroot's init makes a tap per segment in the machine's namespace and forks a relay that frames between tap and port, and dies with the machine. Rejected: handing the tap to the core, as the design had it; the relay keeps the switch unchanged. docker (since 2026-11-13): hull-agent, run by `docker exec` as the container's root with `NET_ADMIN` and `/dev/net/tun` in the bounding set only, takes the ports by `SCM_RIGHTS` and makes the taps (`engine/nic.c`, shared with chroot); the image's entrypoint is held by `hull-agent wait-nics` until they exist. The workload holds no capability; siblings go into docker's `ExtraHosts`, `.1` into `Dns`, IPv6 on where a segment has it. Docker had been kept off segments by the holder on 2026-10-28, for the cost of a second implementation; this way is the same switch, so `impair`, `tamper`, capture and `.1` hold.
-- **Refused beside segments:** `(on_disconnect keep)` (the switch goes with the core) and `(network host)`.
+- **Refused beside segments:** `(on_disconnect keep)` where the machine would outlive the core (vm, chroot, docker), since the switch goes with it; an engine whose machine ends with the core takes both. And `(network host)`.
 - **Capacity:** 256 machines a segment, 256 a file, 512 for the core.
 - **A whole file** is `hull run` on a `(machines …)` file with no NAME (§4.8); `(after …)` and `(ready …)` order the start (§4.8, J.1).
 

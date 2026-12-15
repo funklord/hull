@@ -1789,6 +1789,48 @@ cases=$((cases + 1))
 "$hull" ps 2>/dev/null | grep -Eq '^pccut .* exited$' ||
 	fail "the pc was not ended by its power cut" "$("$hull" ps 2>&1)"
 
+# (on_disconnect keep): a PC's qemu is the core's child, so the core
+# holds it past its frontend's end, and only then. `hull run` killed
+# outright is the frontend gone; a kept PC runs on until `hull stop`, one
+# not kept is stopped. Each run is its own process, killed by the test.
+for kept in keep stop; do
+	qemu-img create -q -f qcow2 "$root/k$kept.qcow2" 16M
+	printf '(machine (backend pc) (hostname "pc%s") (source "media:disk") (mutable direct)\n  (on_disconnect %s) (media (medium (type disk) (source "image:./k%s.qcow2"))))\n' \
+		"$kept" "$kept" "$kept" > "$root/k$kept.conf"
+	(cd "$root" && exec "$hull" run -f "k$kept.conf" > "$root/k$kept.out" 2>&1) &
+	front=$!
+	tries=0
+	until "$hull" ps 2>/dev/null | grep -Eq "^pc$kept .* running\$" || [ "$tries" -ge 60 ]; do
+		tries=$((tries + 1))
+		sleep 1
+	done
+	kill -KILL "$front" 2>/dev/null
+	wait "$front" 2>/dev/null
+	# A kept one is looked at after 3 s; one not kept, once it is being
+	# stopped: its power button pressed, which a blank disk never answers,
+	# so it is stopping for the grace and then exited.
+	wait_s=30
+	[ "$kept" = keep ] && wait_s=3
+	tries=0
+	until [ "$tries" -ge "$wait_s" ] || "$hull" ps 2>/dev/null | grep -Eq "^pc$kept .* (stopping|exited)\$"; do
+		tries=$((tries + 1))
+		sleep 1
+	done
+	cases=$((cases + 1))
+	if [ "$kept" = keep ]; then
+		"$hull" ps 2>/dev/null | grep -Eq '^pckeep .* running$' ||
+			fail "a kept pc did not outlive its frontend" "$("$hull" ps 2>&1)"
+		says 'the core says it kept the pc' "$(cat "$root/run/hull/core.log" 2>&1)" \
+			"pckeep's frontend has gone; the machine runs on"
+		timeout 30 "$hull" stop pckeep > /dev/null 2>&1
+	else
+		"$hull" ps 2>/dev/null | grep -Eq '^pcstop .* (stopping|exited)$' ||
+			fail "a pc not kept outlived its frontend" "$("$hull" ps 2>&1)"
+	fi
+done
+out=$("$hull" plan --explain -f "$root/kkeep.conf" 2>&1)
+says 'the plan says what keeping a pc costs' "$out" "not past the core's own, qemu being its child"
+
 printf 'pc: %s cases, %s failed\n' "$cases" "$failures"
 [ "$failures" = 0 ] && rm -rf "$dir"
 [ "$failures" = 0 ]

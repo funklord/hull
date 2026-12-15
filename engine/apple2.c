@@ -748,8 +748,8 @@ static const hull_cap_entry entries[] = {
 	  "image never changes; without it the disks are write-protected", NULL },
 	{ "security.no_new_privs", HULL_SUP_NATIVE, "set on the hull-apple2 process", NULL },
 	{ "on_disconnect.stop", HULL_SUP_NATIVE,   NULL, NULL },
-	{ "on_disconnect.keep", HULL_SUP_REJECTED,
-	  "not yet: hull-apple2 is a child of the core, and dies with it", NULL },
+	{ "on_disconnect.keep", HULL_SUP_EMULATED,
+	  "held by the core past its frontend's end; not past the core's own, hull-apple2 being its child", NULL },
 	{ "ssh",                HULL_SUP_EMULATED,
 	  "the host's OpenSSH in front of the machine: `ssh NAME.hull` opens hull-tui's view of it "
 	  "on the terminal, the keyboard the Apple II's, F12 to leave; the machine's name and host "

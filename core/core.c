@@ -5688,8 +5688,17 @@ static void disconnect(client *c)
 		s->stop_count = kept;
 		if (s->owner == c) {
 			s->owner = NULL;
-			if (!s->keep)
+			if (!s->keep) {
 				stop_machine(s, s->stop_ms);
+			} else if (!s->exited) {
+				char line[200];
+
+				snprintf(line, sizeof line, "%s's frontend has gone; the machine runs on, as "
+				         "(on_disconnect keep) says, %s", s->id,
+				         s->kept ? "and a core after this one takes it back"
+				                 : "until this core ends");
+				on_log(NULL, 2, line);
+			}
 		}
 	}
 	hull_wire_close(&c->wire);

@@ -235,8 +235,8 @@ static const hull_cap_entry entries[] = {
 	  "its speed", NULL },
 	{ "security.no_new_privs", HULL_SUP_NATIVE, "set on the DOSBox process", NULL },
 	{ "on_disconnect.stop", HULL_SUP_NATIVE,   NULL, NULL },
-	{ "on_disconnect.keep", HULL_SUP_REJECTED,
-	  "not yet: DOSBox is a child of the core, and dies with it", NULL },
+	{ "on_disconnect.keep", HULL_SUP_EMULATED,
+	  "held by the core past its frontend's end; not past the core's own, DOSBox being its child", NULL },
 	{ "hostname",           HULL_SUP_REJECTED, "DOS has no hostname", NULL },
 	{ "segments",           HULL_SUP_EMULATED,
 	  "one, by IPX alone: DOSBox's IPX, its node the machine's MAC, its packets on the "

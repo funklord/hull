@@ -5162,8 +5162,8 @@ static const hull_cap_entry entries[] = {
 	  NULL },
 	{ "security.no_new_privs", HULL_SUP_NATIVE, "set on the qemu process", NULL },
 	{ "on_disconnect.stop", HULL_SUP_NATIVE,   NULL, NULL },
-	{ "on_disconnect.keep", HULL_SUP_REJECTED,
-	  "not yet: qemu is a child of the core, and dies with it", NULL },
+	{ "on_disconnect.keep", HULL_SUP_EMULATED,
+	  "held by the core past its frontend's end; not past the core's own, qemu being its child", NULL },
 	{ "hostname",           HULL_SUP_EMULATED, "the machine's name to hull, and its window's where "
 	  "it has one; the guest's own name, a board's or a PC's, is its firmware's or system's", NULL },
 
@@ -5251,6 +5251,8 @@ static const hull_cap_entry box_entries[] = {
 	  "86Box's directory for the machine: its settings and its CMOS, kept", NULL },
 	{ "security.no_new_privs", HULL_SUP_NATIVE, NULL, NULL },
 	{ "on_disconnect.stop", HULL_SUP_NATIVE,   NULL, NULL },
+	{ "on_disconnect.keep", HULL_SUP_EMULATED,
+	  "held by the core past its frontend's end; not past the core's own, 86Box being its child", NULL },
 	{ "hostname",           HULL_SUP_NATIVE,   "the machine's name, its OS's own", NULL },
 	{ NULL, 0, NULL, NULL },
 };
@@ -5385,6 +5387,8 @@ static const hull_cap_entry vbox_pc_entries[] = {
 	{ "pc.vga.none",        HULL_SUP_NATIVE,   NULL, NULL },
 	{ "security.no_new_privs", HULL_SUP_NATIVE, NULL, NULL },
 	{ "on_disconnect.stop", HULL_SUP_NATIVE,   NULL, NULL },
+	{ "on_disconnect.keep", HULL_SUP_EMULATED,
+	  "held by the core past its frontend's end; not past the core's own, VirtualBox being its child", NULL },
 	{ "hostname",           HULL_SUP_NATIVE,   "the machine's name, its OS's own", NULL },
 	{ NULL, 0, NULL, NULL },
 };

@@ -3607,8 +3607,8 @@ static const hull_cap_entry entries[] = {
 	  "the emulator's own window on the run's X display, its touch the mouse's", NULL },
 	{ "security.no_new_privs", HULL_SUP_NATIVE, "set on the emulator", NULL },
 	{ "on_disconnect.stop", HULL_SUP_NATIVE,   NULL, NULL },
-	{ "on_disconnect.keep", HULL_SUP_REJECTED,
-	  "not yet: the emulator is a child of the core, and dies with it", NULL },
+	{ "on_disconnect.keep", HULL_SUP_EMULATED,
+	  "held by the core past its frontend's end; not past the core's own, the emulator being its child", NULL },
 	{ "hostname",           HULL_SUP_EMULATED, "the machine's name to hull; the phone's own is its "
 	  "build's", NULL },
 	{ NULL,                 HULL_SUP_NATIVE,   NULL, NULL },
@@ -3721,8 +3721,8 @@ static const hull_cap_entry cuttlefish_entries[] = {
 	  "machine's address, port 5900", NULL },
 	{ "security.no_new_privs", HULL_SUP_NATIVE, "set on launch_cvd", NULL },
 	{ "on_disconnect.stop", HULL_SUP_NATIVE,   NULL, NULL },
-	{ "on_disconnect.keep", HULL_SUP_REJECTED,
-	  "not yet: launch_cvd is a child of the core, and dies with it", NULL },
+	{ "on_disconnect.keep", HULL_SUP_EMULATED,
+	  "held by the core past its frontend's end; not past the core's own, launch_cvd being its child", NULL },
 	{ "hostname",           HULL_SUP_EMULATED, "the machine's name to hull; the phone's own is its "
 	  "build's", NULL },
 	{ NULL,                 HULL_SUP_NATIVE,   NULL, NULL },
