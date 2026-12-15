@@ -12,8 +12,6 @@
 #include <QByteArray>
 #include <QElapsedTimer>
 #include <QImage>
-#include <QList>
-#include <QMap>
 #include <QString>
 
 #include "raster_base.h"
@@ -41,18 +39,14 @@ public:
 	/* For tests: frames drawn, pad 1 as last sent, the picture, and
 	 * whether its sound is asked for (on a desktop, not under qtty). */
 	int          frames() const { return drawn; }
-	/* For tests: pictures held for their sound, and shown when it was
-	 * heard rather than as they came. */
-	int          synced() const { return held_for_sound; }
+	/* For tests: sound blocks dropped on a desktop, its speaker holding
+	 * more than three frames already. */
+	int          sound_drops() const { return sound_dropped; }
 	quint16      pad() const { return sent; }
 	quint8       stick() const { return stick_sent; }
 	QImage       picture() const { return frame; }
 	bool         hearing() const { return listen != nullptr; }
 	machine_kind kind() const { return machine; }
-	/* Where frame `number`'s sound starts, given where each frame's
-	 * started and a frame's length in sample frames; -1 where no sound is
-	 * known near it. */
-	static qint64 position_for(const QMap<quint64, qint64> &starts, qint64 per_frame, quint64 number);
 	/* What a machine's keyboard is, for the window that shows it. */
 	static QString keys_note(const QString &engine);
 
@@ -73,8 +67,6 @@ private:
 	void read_frames();
 	void read_sound();
 	void show_picture(const QImage &image, quint64 number);
-	qint64 sound_position(quint64 number) const { return position_for(sound_starts, per_frame, number); }
-	void show_heard();
 	void expire();
 	void send_pad();
 	void send_stick();
@@ -120,23 +112,11 @@ private:
 	 * rather than at this host. 0: none. */
 	int         terminal_stream = 0;
 	void        listen_to_terminal();
-	/* The two streams' common clock, the frame numbers both carry: where
-	 * each frame's sound starts in what was given to the speaker or the
-	 * terminal, in sample frames, and how many that is so far. A picture
-	 * is shown when its frame's sound is heard: on a terminal by qtty
-	 * holding it (Qtty::audio_sync_next_frame), on a desktop by holding
-	 * it here until ALSA has played that far. */
-	QMap<quint64, qint64> sound_starts;
-	qint64      given = 0;
-	qint64      per_frame = 0;
-	struct waiting_picture {
-		QImage  image;
-		qint64  position;
-		qint64  since;
-	};
-	QList<waiting_picture> waiting;
-	QTimer     *pacer = nullptr;
-	int         held_for_sound = 0;
+	/* The frame the picture shown is, by the number the view stream
+	 * carries (play/serve.h). */
+	quint64     shown_frame = 0;
+	unsigned    sound_rate = 0;
+	int         sound_dropped = 0;
 };
 
 #endif

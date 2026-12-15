@@ -363,13 +363,15 @@ PY
 		timeout 60 python3 -I "$dir/tui.py" "$gui" --hull "$hull" --tui 2>&1)
 	check "hull-tui's F8 opens a sound stream on a terminal that plays it" "$out" '^opened yes$'
 	check "and sends it the game's sound" "$out" '^pcm [1-9][0-9]*$'
-	check "each picture held until its frame's sound is heard" "$out" '^at [1-9][0-9]*$'
+	# Never held for the sound: a game's controls answer in its picture
+	# (the holder, 2026-12-16).
+	check "no picture held back for its sound" "$out" '^at 0$'
 fi
 
 # (ssh true): `ssh NAME.hull` plays the game on the ssh terminal, as the
 # NES's door does (nes_machine_test.sh) -- the picture, and on a terminal
-# that answers the media query, as BeerSSH does, its sound and each
-# picture held to it. The answers are written ahead, as tui.py's are.
+# that answers the media query, as BeerSSH does, its sound, the picture
+# never held for it. The answers are written ahead, as tui.py's are.
 if [ -x /usr/sbin/sshd ] && command -v ssh > /dev/null && command -v ssh-keygen > /dev/null &&
    [ -x "$gui" ]; then
 	mkdir -p "$dir/door-home/.ssh" "$dir/door-data"
@@ -401,7 +403,7 @@ WRAP
 	out=$(NO_F8=1 timeout 40 python3 -I "$dir/tui.py" "$dir/door" -tt "$(id -un)@$door_id.hull" 2>&1)
 	check "ssh to a Mega Drive machine plays its sound on the terminal" "$out" '^opened yes$'
 	check "sending it the game's sound" "$out" '^pcm [1-9][0-9]*$'
-	check "and holding each picture until its frame's sound is heard" "$out" '^at [1-9][0-9]*$'
+	check "and no picture held back for it" "$out" '^at 0$'
 	check "the game drawn there" "$out" '^drawn yes$'
 	out=$(XDG_RUNTIME_DIR=$door_run timeout 10 "$hull" ps 2>&1)
 	check "leaving it leaves the game running" "$out" "^$door_id .* genesis .*running"

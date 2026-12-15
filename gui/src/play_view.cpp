@@ -282,9 +282,11 @@ void play_view::read_sound()
 				opened = (terminal_stream = Qtty::audio_open(int(rate), 2)) != 0;
 			else
 #endif
-			/* A tenth of a second of delay past the frames' own jitter. */
+			/* 60 ms of buffer: room for the frames' own jitter, and
+			 * little lag behind the picture. */
 			opened = snd_pcm_set_params(static_cast<snd_pcm_t *>(speaker), SND_PCM_FORMAT_S16_LE,
-			                            SND_PCM_ACCESS_RW_INTERLEAVED, 2, rate, 1, 100000) == 0;
+			                            SND_PCM_ACCESS_RW_INTERLEAVED, 2, rate, 1, 60000) == 0;
+			sound_rate = rate;
 		}
 		if (!opened) {
 			listen->kill();
@@ -293,42 +295,40 @@ void play_view::read_sound()
 		heard.remove(0, end + 1);
 		heard_header = true;
 	}
-	/* Each whole block: where its frame's sound starts noted, then its
-	 * samples given out. Behind, the speaker or qtty takes less, and the
-	 * rest is dropped rather than left to lag; what was taken is the
-	 * clock the pictures are held to. */
+	/* Each whole block given out as it comes: the picture is never held
+	 * for it (a game wants its picture now, the controls answering in
+	 * it). On a desktop the sound is kept close behind the picture
+	 * instead: a block is dropped while ALSA already holds more than
+	 * three frames, 50 ms, rather than let the sound drift later and
+	 * later. A terminal's own buffer is its lag. */
 	qsizetype at = 0;
 	while (heard.size() - at >= 12) {
 		const auto *head = reinterpret_cast<const uchar *>(heard.constData() + at);
-		quint64     number = 0;
 		quint32     count = 0;
-		for (int i = 0; i < 8; i++)
-			number |= quint64(head[i]) << (8 * i);
 		for (int i = 0; i < 4; i++)
 			count |= quint32(head[8 + i]) << (8 * i);
 		if (heard.size() - at - 12 < qsizetype(count) * 4)
 			break;
 		const char *pcm_bytes = heard.constData() + at + 12;
-		sound_starts.insert(number, given);
-		while (sound_starts.size() > 240)
-			sound_starts.erase(sound_starts.begin());
-		per_frame = count;
-		qint64 took = 0;
 #ifdef HULL_QTTY
 		if (speaker == nullptr) {
-			took = Qtty::audio_write(terminal_stream, QByteArray::fromRawData(pcm_bytes, qsizetype(count) * 4)) / 4;
+			Qtty::audio_write(terminal_stream, QByteArray::fromRawData(pcm_bytes, qsizetype(count) * 4));
 		} else
 #endif
 		if (count > 0) {
 			auto             *pcm = static_cast<snd_pcm_t *>(speaker);
-			snd_pcm_sframes_t wrote = snd_pcm_writei(pcm, pcm_bytes, count);
-			if (wrote == -EPIPE || wrote == -ESTRPIPE) {
-				snd_pcm_recover(pcm, static_cast<int>(wrote), 1);
-				wrote = snd_pcm_writei(pcm, pcm_bytes, count);
+			snd_pcm_sframes_t queued = 0;
+
+			if (snd_pcm_delay(pcm, &queued) == 0 && queued > sound_rate / 20) {
+				sound_dropped++;
+			} else {
+				snd_pcm_sframes_t wrote = snd_pcm_writei(pcm, pcm_bytes, count);
+				if (wrote == -EPIPE || wrote == -ESTRPIPE) {
+					snd_pcm_recover(pcm, static_cast<int>(wrote), 1);
+					snd_pcm_writei(pcm, pcm_bytes, count);
+				}
 			}
-			took = wrote > 0 ? qint64(wrote) : 0;
 		}
-		given += took;
 		at += 12 + qsizetype(count) * 4;
 	}
 	heard.remove(0, at);
@@ -377,84 +377,17 @@ void play_view::read_frames()
 	show_picture(image, number);
 }
 
-/* Where frame `number`'s sound starts in what was given out, or -1 where
- * no sound is known near it: a frame whose sound has not come yet is
- * reckoned on from the last that has, a frame's worth a frame. */
-qint64 play_view::position_for(const QMap<quint64, qint64> &starts, qint64 per_frame, quint64 number)
-{
-	if (starts.isEmpty() || per_frame <= 0)
-		return -1;
-	const auto found = starts.constFind(number);
-	if (found != starts.constEnd())
-		return found.value();
-	const quint64 last = starts.lastKey();
-	if (number < starts.firstKey() || number > last + 30)
-		return -1;
-	return number > last ? starts.last() + qint64(number - last) * per_frame : -1;
-}
-
+/* A picture shown as it comes, never held for its sound: a game's
+ * controls answer in its picture, and a picture held for the sound's
+ * buffer was that buffer late -- 100 ms on a desktop, a terminal's
+ * whole buffer over ssh (the holder, 2026-12-16, "controls were poorly
+ * read"). The frame number stays the streams' common clock. */
 void play_view::show_picture(const QImage &image, quint64 number)
 {
-	const qint64 position = sound_position(number);
-#ifdef HULL_QTTY
-	/* On a terminal that plays the sound, the terminal holds the picture
-	 * until it has played the frame's: qtty says when, on the frame it
-	 * writes next. */
-	if (terminal_stream != 0) {
-		if (position >= 0) {
-			Qtty::audio_sync_next_frame(terminal_stream, position);
-			held_for_sound++;
-		}
-		frame = image;
-		drawn++;
-		update();
-		return;
-	}
-#endif
-	if (speaker == nullptr || position < 0) {
-		frame = image;
-		drawn++;
-		update();
-		return;
-	}
-	/* On a desktop: held here until ALSA has played that far, a quarter
-	 * of a second at most, so a stalled sound does not stall the game. */
-	waiting.append({ image, position, clock.isValid() ? clock.elapsed() : 0 });
-	if (waiting.size() > 30)
-		waiting.removeFirst();
-	if (pacer == nullptr) {
-		pacer = new QTimer(this);
-		pacer->setInterval(4);
-		connect(pacer, &QTimer::timeout, this, &play_view::show_heard);
-	}
-	if (!pacer->isActive())
-		pacer->start();
-	show_heard();
-}
-
-/* The newest held picture whose sound ALSA has played, or that has
- * waited its quarter of a second; those before it passed over. */
-void play_view::show_heard()
-{
-	auto             *pcm = static_cast<snd_pcm_t *>(speaker);
-	snd_pcm_sframes_t queued = 0;
-	if (pcm == nullptr || snd_pcm_delay(pcm, &queued) != 0)
-		queued = 0;
-	const qint64 heard_to = given - qint64(queued);
-	const qint64 now = clock.isValid() ? clock.elapsed() : 0;
-	int          shown = -1;
-	for (int i = 0; i < waiting.size(); i++)
-		if (waiting[i].position <= heard_to || now - waiting[i].since >= 250)
-			shown = i;
-	if (shown >= 0) {
-		frame = waiting[shown].image;
-		waiting.erase(waiting.begin(), waiting.begin() + shown + 1);
-		held_for_sound++;
-		drawn++;
-		update();
-	}
-	if (waiting.isEmpty() && pacer != nullptr)
-		pacer->stop();
+	shown_frame = number;
+	frame = image;
+	drawn++;
+	update();
 }
 
 void play_view::paintEvent(QPaintEvent *)

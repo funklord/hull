@@ -125,23 +125,6 @@ int main(int argc, char **argv)
 		script.setPermissions(QFile::ReadOwner | QFile::WriteOwner | QFile::ExeOwner);
 	}
 
-	/* The streams' common clock: a picture's frame found among the sound
-	 * blocks' starts, or reckoned on a frame's worth a frame past the last
-	 * heard, and none where nothing is known near it. */
-	{
-		QMap<quint64, qint64> starts;
-
-		check(play_view::position_for(starts, 800, 5) == -1, "no sound yet, no position");
-		starts.insert(5, 0);
-		starts.insert(6, 800);
-		starts.insert(7, 1500);   /* the speaker took less of frame 6's */
-		check(play_view::position_for(starts, 800, 7) == 1500, "a frame heard is where its sound began");
-		check(play_view::position_for(starts, 800, 9) == 3100, "one not heard yet is reckoned on from the last");
-		check(play_view::position_for(starts, 800, 4) == -1, "one before the first known has none");
-		check(play_view::position_for(starts, 800, 40) == -1, "nor one far past the last");
-		check(play_view::position_for(starts, 0, 7) == -1, "nor any before a frame's length is known");
-	}
-
 	/* A desktop's: releases reported. */
 	{
 		play_view view(hull, QStringLiteral("desk"));
