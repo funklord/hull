@@ -103,6 +103,11 @@ private:
 	QByteArray  heard;
 	bool        heard_header = false;
 	void       *speaker = nullptr;   /* ALSA's snd_pcm_t, opened where it can be */
+	/* Or, under qtty, the terminal's: a stream of qtty's audio, where the
+	 * terminal plays sound (BeerSSH's media APC), the person being at it
+	 * rather than at this host. 0: none. */
+	int         terminal_stream = 0;
+	void        listen_to_terminal();
 };
 
 #endif

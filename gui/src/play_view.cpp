@@ -11,6 +11,7 @@
 #include <alsa/asoundlib.h>
 
 #ifdef HULL_QTTY
+#include <qtty/audio.h>
 #include <qtty/keyboard.h>
 #endif
 
@@ -203,6 +204,10 @@ play_view::~play_view()
 	}
 	if (speaker != nullptr)
 		snd_pcm_close(static_cast<snd_pcm_t *>(speaker));
+#ifdef HULL_QTTY
+	if (terminal_stream != 0)
+		Qtty::audio_close(terminal_stream);
+#endif
 }
 
 bool play_view::open(QString *why)
@@ -231,12 +236,59 @@ bool play_view::open(QString *why)
 		listen->start(hull, { QStringLiteral("exec"), id, QStringLiteral("--"),
 		                      QStringLiteral("sound") });
 	}
+#ifdef HULL_QTTY
+	/* Under qtty its sound goes to the terminal, where that plays it:
+	 * asked once qtty drives the terminal and it has answered, not now. */
+	if (qApp->property("hull_tui").toBool())
+		QTimer::singleShot(500, this, &play_view::listen_to_terminal);
+#endif
 	return true;
+}
+
+/* The machine's sound to the terminal, through qtty's audio, where the
+ * terminal plays sound; nothing where it does not. */
+void play_view::listen_to_terminal()
+{
+#ifdef HULL_QTTY
+	if (listen != nullptr || !Qtty::audio_available())
+		return;
+	listen = new QProcess(this);
+	listen->setStandardErrorFile(QProcess::nullDevice());
+	connect(listen, &QProcess::readyReadStandardOutput, this, &play_view::read_sound);
+	listen->start(hull, { QStringLiteral("exec"), id, QStringLiteral("--"), QStringLiteral("sound") });
+#endif
 }
 
 void play_view::read_sound()
 {
 	heard += listen->readAllStandardOutput();
+#ifdef HULL_QTTY
+	/* To the terminal: its stream opened at the sound's own rate, then
+	 * whole frames offered as they come; what qtty does not take, a
+	 * second and more ahead, is dropped rather than left to lag. */
+	if (speaker == nullptr) {
+		if (!heard_header) {
+			const qsizetype end = heard.indexOf('\n');
+			if (end < 0)
+				return;
+			const QList<QByteArray> words = heard.left(end).split(' ');
+			bool                    ok = false;
+			const int               rate = words.size() == 6 ? words[3].toInt(&ok) : 0;
+			if (!ok || words[1] != "sound" || words[4] != "2" || words[5] != "s16le" ||
+			    (terminal_stream = Qtty::audio_open(rate, 2)) == 0) {
+				listen->kill();
+				return;
+			}
+			heard.remove(0, end + 1);
+			heard_header = true;
+		}
+		const qsizetype whole = heard.size() / 4 * 4;
+		if (whole > 0)
+			Qtty::audio_write(terminal_stream, heard.left(whole));
+		heard.remove(0, whole);
+		return;
+	}
+#endif
 	auto *pcm = static_cast<snd_pcm_t *>(speaker);
 	if (!heard_header) {
 		const qsizetype end = heard.indexOf('\n');

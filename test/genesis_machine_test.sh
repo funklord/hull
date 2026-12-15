@@ -285,6 +285,49 @@ else
 	echo "genesis_machine_test: no hull-gui beside hull, Xvfb, free display or PIL: the Screen tab not drawn"
 fi
 
+# And on a terminal, hull-tui's F8: the game's sound goes to a terminal
+# that plays sound (BeerSSH's media APC), through qtty's audio. The test's
+# pseudo-terminal has answered qtty's queries as such a terminal before
+# it starts, as qtty's own suite does; what qtty writes back must open a
+# stream at the game's 44.1 kHz and send it PCM.
+if [ -x "$gui" ]; then
+	mkdir -p "$dir/gui-home" "$dir/gui-config"
+	cat > "$dir/tui.py" <<'PY'
+import fcntl, os, pty, select, struct, sys, termios, time
+pid, fd = pty.fork()
+if pid == 0:
+	os.environ['TERM'] = 'xterm-256color'
+	os.execv(sys.argv[1], sys.argv[1:])
+fcntl.ioctl(fd, termios.TIOCSWINSZ, struct.pack('HHHH', 40, 120, 0, 0))
+os.write(fd, b'\x1b[?2026;1$y\x1b_media;a=q;v=1,pcm=s16le,rates=8000-96000,ch=1:2\x1b\\\x1b[?62;22c')
+out = b''
+def pump(seconds):
+	global out
+	end = time.time() + seconds
+	while time.time() < end:
+		ready, _, _ = select.select([fd], [], [], 0.1)
+		if ready:
+			try:
+				data = os.read(fd, 65536)
+			except OSError:
+				return
+			if not data:
+				return
+			out += data
+pump(8)
+os.write(fd, b'\x1b[19~')
+pump(6)
+opened = b'\x1b_media;a=open,s=1,rate=44100,ch=2,fmt=s16le\x1b\\' in out
+print('opened', 'yes' if opened else 'no')
+print('pcm', out.count(b'\x1b_media;a=pcm,s=1;'))
+os.kill(pid, 15)
+PY
+	out=$(cd "$dir" && HOME=$dir/gui-home XDG_CONFIG_HOME=$dir/gui-config XDG_RUNTIME_DIR=$dir/run \
+		timeout 60 python3 -I "$dir/tui.py" "$gui" --hull "$hull" --tui 2>&1)
+	check "hull-tui's F8 opens a sound stream on a terminal that plays it" "$out" '^opened yes$'
+	check "and sends it the game's sound" "$out" '^pcm [1-9][0-9]*$'
+fi
+
 (cd "$dir" && XDG_RUNTIME_DIR=$dir/run timeout 30 "$hull" stop "$id" > /dev/null 2>&1)
 wait "$viewed"
 
