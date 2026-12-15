@@ -1,3 +1,13 @@
+hull (0.90-030) unstable; urgency=medium
+
+  * A played machine's picture is held until its sound is heard: on a
+    terminal that plays sound, over ssh or under hull-tui, and on a
+    desktop. Its view and sound streams carry frame numbers for it.
+  * qtty's pictures stay inside their cells, and sixel pictures are
+    scaled to them.
+
+ -- Nabeel Sowan <nabeel@vibes.se>  Tue, 15 Dec 2026 15:54:08 +0100
+
 hull (0.90-029) unstable; urgency=medium
 
   * hull-gui's Snapshots (F2) for a played NES, Mega Drive, 32X or Apple
