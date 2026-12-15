@@ -272,8 +272,8 @@ void main_window::build_actions()
 	connect(settings_action, &QAction::triggered, this, &main_window::edit_settings);
 	snapshots_action = new QAction(QStringLiteral("Snapshots..."), this);
 	snapshots_action->setShortcut(QKeySequence(QStringLiteral("F2")));
-	snapshots_action->setToolTip(QStringLiteral("A stopped pc machine's disks kept as they are, "
-	                                            "to go back to"));
+	snapshots_action->setToolTip(tr("A pc machine's disks, or a played console's whole state, "
+	                                "kept as they are, to go back to"));
 	connect(snapshots_action, &QAction::triggered, this, &main_window::show_snapshots);
 	clone_action = new QAction(QStringLiteral("Clone..."), this);
 	clone_action->setToolTip(QStringLiteral("Copy a machine in ~/hull, its disks with it, "
@@ -763,7 +763,7 @@ void main_window::plan_of(int index)
 				                                                    "exited %1)\n")
 				                                        .arg(code);
 				r.id = machine_id_of(r.added, hostname_in(resolved));
-				if (name.isEmpty() && is_pc(r))
+				if (name.isEmpty() && (is_pc(r) || is_played(r)))
 					saved_of(file);
 			}
 		rebuild();
@@ -784,6 +784,16 @@ void main_window::plan_of(int index)
 bool main_window::is_pc(const row &r)
 {
 	return r.explain.contains(QStringLiteral(" (pc): "));
+}
+
+/* Whether a row's machine is a played one whose state `hull snapshot`
+ * keeps: an NES or a Mega Drive, "machine on nes (console): ...", or an
+ * Apple II, "machine on apple2 (micro): ...". */
+bool main_window::is_played(const row &r)
+{
+	return r.explain.contains(QStringLiteral("machine on nes (console): ")) ||
+	       r.explain.contains(QStringLiteral("machine on genesis (console): ")) ||
+	       r.explain.contains(QStringLiteral("machine on apple2 (micro): "));
 }
 
 /* Whether a pc machine's file names a disk holding a saved state, as
@@ -978,7 +988,7 @@ void main_window::update_actions()
 	 * VirtualBox takes either; the CLI says why where its disks keep
 	 * none. A paused one cannot answer. */
 	snapshots_action->setEnabled(any && !rows[i].added.file.isEmpty() && rows[i].added.name.isEmpty() &&
-	                             is_pc(rows[i]) &&
+	                             (is_pc(rows[i]) || is_played(rows[i])) &&
 	                             state != QStringLiteral("paused"));
 	/* A stopped machine's disks: a running one's are being written. */
 	export_action->setEnabled(any && !rows[i].added.file.isEmpty() && !held &&
@@ -1547,7 +1557,8 @@ void main_window::show_snapshots()
 	if (title.isEmpty())
 		title = QFileInfo(rows[i].added.file).absoluteDir().dirName();
 	const bool       running = rows[i].is_held && rows[i].held.state == QStringLiteral("running");
-	snapshots_dialog dialog(hull, rows[i].added.file, title, running ? rows[i].id : QString(), this);
+	snapshots_dialog dialog(hull, rows[i].added.file, title, running ? rows[i].id : QString(),
+	                        is_played(rows[i]), this);
 
 	dialog.exec();
 }

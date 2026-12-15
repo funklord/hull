@@ -18,9 +18,10 @@
 #include <QVBoxLayout>
 
 snapshots_dialog::snapshots_dialog(const QString &hull_program, const QString &machine_file,
-                                   const QString &title, const QString &running, QWidget *parent)
+                                   const QString &title, const QString &running, bool played_machine,
+                                   QWidget *parent)
     : QDialog(parent), hull(hull_program), file(machine_file),
-      target(running.isEmpty() ? machine_file : running)
+      target(running.isEmpty() ? machine_file : running), played(played_machine)
 {
 	setWindowTitle(running.isEmpty() ? QStringLiteral("Snapshots of %1").arg(title)
 	                                 : QStringLiteral("Snapshots of %1, running").arg(title));
@@ -43,6 +44,17 @@ snapshots_dialog::snapshots_dialog(const QString &hull_program, const QString &m
 	delete_button = new QPushButton(QStringLiteral("&Delete"));
 	delete_button->setToolTip(QStringLiteral("hull snapshot delete: the snapshot, the disks "
 	                                         "as they are kept"));
+	if (played) {
+		take_button->setToolTip(target == file ? tr("A stopped machine holds nothing but its "
+		                                            "power-on: start it to take one")
+		                                       : tr("hull snapshot take: the whole machine as it "
+		                                            "is now, under the name given"));
+		restore_button->setToolTip(target == file ? tr("hull snapshot restore: the machine's "
+		                                               "next start carries on from the snapshot")
+		                                          : tr("hull snapshot restore: the machine back "
+		                                               "where it was at the snapshot"));
+		delete_button->setToolTip(tr("hull snapshot delete: the snapshot's file, beside the game"));
+	}
 	connect(take_button, &QPushButton::clicked, this, [this]() {
 		bool          given = false;
 		/* A name offered as VirtualBox offers "Snapshot N": the time,
@@ -64,7 +76,10 @@ snapshots_dialog::snapshots_dialog(const QString &hull_program, const QString &m
 			return;
 		const QString name = item->text(0);
 
-		const QString asked = target == file ?
+		const QString asked = played && target == file ?
+		    tr("Start the machine from %1 next time? Where it was when it stopped is "
+		       "lost, unless a snapshot keeps it.").arg(name) :
+		    target == file ?
 		    QStringLiteral("Put every disk back as %1 had it? What was written since is lost, "
 		                   "unless a snapshot keeps it.").arg(name) :
 		    QStringLiteral("Put the running machine back where it was at %1? What it did "
@@ -82,9 +97,11 @@ snapshots_dialog::snapshots_dialog(const QString &hull_program, const QString &m
 		const QString name = item->text(0);
 
 		if (QMessageBox::question(this, QStringLiteral("Delete Snapshot"),
-		                          QStringLiteral("Delete the snapshot %1? The disks stay as "
-		                                         "they are.")
-		                              .arg(name)) == QMessageBox::Yes)
+		                          played ? tr("Delete the snapshot %1? The machine stays as it "
+		                                      "is.").arg(name)
+		                                 : QStringLiteral("Delete the snapshot %1? The disks stay as "
+		                                                  "they are.")
+		                                       .arg(name)) == QMessageBox::Yes)
 			run({ QStringLiteral("snapshot"), QStringLiteral("delete"), target, name });
 	});
 
@@ -143,7 +160,7 @@ void snapshots_dialog::selected_changed()
 {
 	const bool any = list->currentItem() != nullptr;
 
-	take_button->setEnabled(busy == nullptr);
+	take_button->setEnabled(busy == nullptr && !(played && target == file));
 	restore_button->setEnabled(any && busy == nullptr);
 	delete_button->setEnabled(any && busy == nullptr);
 }

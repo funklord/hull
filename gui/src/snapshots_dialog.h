@@ -22,9 +22,12 @@ class snapshots_dialog : public QDialog {
 
 public:
 	/* `running`, the machine's id where it runs: its snapshots are then
-	 * taken, restored and deleted on it, its memory with its disks. */
+	 * taken, restored and deleted on it, its memory with its disks.
+	 * `played`, a console or an Apple II: a snapshot is its whole state,
+	 * kept beside its game, and is taken only while it runs. */
 	snapshots_dialog(const QString &hull_program, const QString &file, const QString &title,
-	                 const QString &running = QString(), QWidget *parent = nullptr);
+	                 const QString &running = QString(), bool played = false,
+	                 QWidget *parent = nullptr);
 
 private:
 	void reload();
@@ -34,6 +37,7 @@ private:
 	QString         hull;
 	QString         file;
 	QString         target;   /* the file, or the running machine's id */
+	bool            played;
 	QTreeWidget    *list;
 	QPlainTextEdit *log;
 	QPushButton    *take_button;

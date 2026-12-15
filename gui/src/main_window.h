@@ -84,6 +84,7 @@ private:
 	void plan_of(int index);
 	void saved_of(const QString &file);
 	static bool is_pc(const row &r);
+	static bool is_played(const row &r);
 	int  current() const;
 	void start();
 	void stop();

@@ -295,6 +295,19 @@ if command -v qemu-img > /dev/null; then
 	has "$("$hull" snapshot ls "$dir/settings.conf" 2>&1)" '^[0-9]{4}-[0-9]{2}-[0-9]{2}-[0-9]{4}	' \
 		"Snapshots took one, named by the time"
 fi
+# Snapshots (F2) on a stopped Mega Drive machine, one state beside its
+# ROM: Take is off, a stopped console holding only its power-on, so Tab
+# reaches Restore; Space, Yes with Enter, and the state is the one its
+# next start resumes from, hull-saved.
+mkdir -p "$dir/played/game/pad.snapshots"
+head -c 32768 /dev/zero > "$dir/played/game/pad.md"
+printf 'state' > "$dir/played/game/pad.snapshots/kept.state"
+printf '(machine (backend genesis) (hostname "gui-played") (source "dir:./game") (command "pad.md"))\n' \
+	> "$dir/played/hull.conf"
+keys "$dir" "b'\\x1bOQ'" "b'\\t'" "b' '" "b'\\r'" "b'\\x1b'" -- "$dir/played/hull.conf"
+has "$(ls "$dir/played/game/pad.snapshots" 2>&1 | tr '\n' ' ')" '^hull-saved.state kept.state $' \
+	"Snapshots of a stopped console make one its next start's"
+rm -rf "${dir:?}/played"
 # A phone's own settings, (tuning (mobile ...)): its acceleration the
 # third field of System, Down past Default, auto and kvm to tcg; and its
 # screen's width on Display, the second field there -- Shift+Tab to the
