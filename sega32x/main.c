@@ -30,6 +30,10 @@
  *   (memory SPACE ADDR LEN)   rom, ram (the 68000's 64K), sdram (the SH-2s'
  *                             256K) or dram (the 32X's two frame buffers,
  *                             128K each, one after the other), big-endian
+ *   (save) (load "HEX")       the whole machine, its frame count with it, as
+ *                             (state "HEX"): PicoDrive's state, eight bytes
+ *                             of the count before it; a state it refuses is
+ *                             said, the machine as it was
  *   (screenshot "PATH")       the picture the last frame drew, a PPM
  *   (version) (quit)
  *
@@ -321,6 +325,84 @@ static int screenshot(const char *path)
 	fprintf(f, "P6\n%d %d\n255\n", FB_W, FB_H);
 	fwrite(rgb, 1, sizeof rgb, f);
 	return fclose(f);
+}
+
+/* --- the whole machine, saved and loaded --------------------------------- */
+
+/* PicoDrive's state through a stdio stream: a memory one here. */
+static size_t state_read(void *p, size_t size, size_t n, void *file) { return fread(p, size, n, file); }
+static size_t state_write(void *p, size_t size, size_t n, void *file) { return fwrite(p, size, n, file); }
+static size_t state_eof(void *file) { return (size_t)feof((FILE *)file); }
+static int    state_seek(void *file, long offset, int whence) { return fseek(file, offset, whence); }
+
+static void save_state(void)
+{
+	static const char digits[] = "0123456789abcdef";
+	char             *data = NULL;
+	size_t            length = 0;
+	FILE             *f = open_memstream(&data, &length);
+	uint8_t           count[8];
+	int               ok;
+
+	for (int i = 0; i < 8; i++)
+		count[i] = (uint8_t)(frames_done >> (8 * i));
+	ok = f != NULL && fwrite(count, 1, sizeof count, f) == sizeof count &&
+	     PicoStateFP(f, 1, state_read, state_write, state_eof, state_seek) == 0;
+	if (f != NULL && fclose(f) != 0)
+		ok = 0;
+	if (!ok) {
+		SAY("error", "the machine's state could not be saved: PicoDrive refused, or memory ran out");
+		reply_error("the state could not be saved");
+		free(data);
+		return;
+	}
+	SAY("debug", "a state saved, %zu bytes, at frame %llu", length, (unsigned long long)frames_done);
+	fprintf(out, "(state \"");
+	for (size_t i = 0; i < length; i++) {
+		fputc(digits[(uint8_t)data[i] >> 4], out);
+		fputc(digits[(uint8_t)data[i] & 15], out);
+	}
+	fprintf(out, "\")\n");
+	free(data);
+}
+
+static void load_state(const char *hex)
+{
+	size_t   n = strlen(hex), length = n / 2;
+	uint8_t *data;
+	FILE    *f;
+	uint64_t count = 0;
+	int      ok;
+
+	if (n % 2 != 0 || length < 9 || (data = malloc(length)) == NULL) {
+		reply_error("(load \"HEX\"), a state (save) gave");
+		return;
+	}
+	for (size_t i = 0; i < length; i++) {
+		char pair[3] = { hex[2 * i], hex[2 * i + 1], 0 };
+
+		if (!isxdigit((unsigned char)pair[0]) || !isxdigit((unsigned char)pair[1])) {
+			free(data);
+			reply_error("(load \"HEX\"), a state (save) gave");
+			return;
+		}
+		data[i] = (uint8_t)strtoul(pair, NULL, 16);
+	}
+	for (int i = 0; i < 8; i++)
+		count |= (uint64_t)data[i] << (8 * i);
+	f  = fmemopen(data + 8, length - 8, "rb");
+	ok = f != NULL && PicoStateFP(f, 0, state_read, state_write, state_eof, state_seek) == 0;
+	if (f != NULL)
+		fclose(f);
+	free(data);
+	if (!ok) {
+		SAY("error", "a state of %zu bytes was refused by PicoDrive", length);
+		reply_error("PicoDrive refused the state");
+		return;
+	}
+	frames_done = count;
+	SAY("debug", "a state loaded, %zu bytes, at frame %llu", length, (unsigned long long)frames_done);
+	fprintf(out, "(ok)\n");
 }
 
 /* --- save RAM beside the ROM -------------------------------------------- */
@@ -631,6 +713,10 @@ static int answer(char **w, int n)
 			put_sh2(strcmp(w[1], "master") == 0 ? &msh2 : &ssh2);
 	} else if (strcmp(w[0], "memory") == 0 && n == 4 && number(w[2], &a) == 0 && number(w[3], &b) == 0) {
 		read_space(w[1], a, b);
+	} else if (strcmp(w[0], "save") == 0 && n == 1) {
+		save_state();
+	} else if (strcmp(w[0], "load") == 0 && n == 2) {
+		load_state(w[1]);
 	} else if (strcmp(w[0], "screenshot") == 0 && n == 2) {
 		if (screenshot(w[1]) != 0)
 			reply_error(strerror(errno));

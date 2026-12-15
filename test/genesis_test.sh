@@ -315,6 +315,41 @@ if [ -n "$hull32x" ]; then
 	cases=$((cases + 1))
 	[ "$(head -c 11 "$dir/32x.ppm" 2>/dev/null)" = "$(printf 'P6\n320 240')" ] ||
 		fail "hull-32x plays on the window, its picture 320 x 240" "$(head -c 20 "$dir/32x.ppm" | od -c | head -2)"
+	# (save) and (load): a state taken at frame 1, before the SH-2 has
+	# written, brings back the empty SDRAM and the frame count after 30
+	# more; a state PicoDrive refuses is said, the machine as it was.
+	out=$(timeout 60 python3 -I - "$hull32x" "$dir/test.32x" "$dir/none" <<'PY'
+import os, subprocess, sys
+env = dict(os.environ, XDG_DATA_HOME=sys.argv[3])
+p = subprocess.Popen(sys.argv[1:3], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                     stderr=subprocess.DEVNULL, text=True, env=env)
+def r(line):
+	p.stdin.write(line + "\n")
+	p.stdin.flush()
+	return p.stdout.readline().strip()
+p.stdout.readline()
+r("(frame)")
+state = r("(save)")
+print("saved", "yes" if state.startswith('(state "') else state[:60])
+r("(frames 30)")
+print("before", r("(memory sdram 4096 4)"))
+print("load", r("(load " + state[len("(state "):-1] + ")"))
+print("after", r("(memory sdram 4096 4)"))
+print("count", r("(frame)"))
+print("short", r('(load "00")'))
+print("refused", r('(load "' + "00" * 64 + '")'))
+print("still", r("(frame)"))
+p.stdin.close()
+PY
+)
+	check_cd "(save) gives the whole machine as a state" '^saved yes$'
+	check_cd "frames on, the master SH-2 has written" '^before \(memory "cafef00d"\)$'
+	check_cd "and the state loads" '^load \(ok\)$'
+	check_cd "bringing back SDRAM as it was" '^after \(memory "00000000"\)$'
+	check_cd "and the frame count with it" '^count \(ok 2\)$'
+	check_cd "a state too short is refused" '^short \(error "\(load \\"HEX\\"\), a state \(save\) gave"\)$'
+	check_cd "one PicoDrive refuses is said" '^refused \(error "PicoDrive refused the state"\)$'
+	check_cd "and the machine goes on as it was" '^still \(ok 3\)$'
 	out=$(timeout 10 "$hull32x" "$dir/absent.32x" < /dev/null 2>&1; echo "status $?")
 	check_cd "a ROM not there is said so, status 1" 'absent.32x cannot be read'
 	check_cd "and ends 1" '^status 1$'
