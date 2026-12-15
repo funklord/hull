@@ -2,8 +2,16 @@
  * main.c -- hull-genesis: a Mega Drive (Genesis), by Genesis Plus GX, out
  * of process (project.md #genesis).
  *
- *   hull-genesis [--region auto|usa|europe|japan] [--seed N] ROM
+ *   hull-genesis [--region auto|usa|europe|japan] [--seed N] [--bios DIR] ROM
  *   hull-genesis --version
+ *
+ * ROM is a cartridge's image, or a Mega CD disc's: GAME.cue with its
+ * tracks beside it, or a cooked GAME.iso. A disc boots from the Mega
+ * CD's BIOS, the user's own dump -- hull carries none -- read from
+ * --bios DIR, by default $XDG_DATA_HOME/hull/megacd-bios, under the
+ * names Genesis Plus GX's SDL port gives them: bios_CD_U.bin (USA),
+ * bios_CD_E.bin (Europe), bios_CD_J.bin (Japan), the disc's region
+ * choosing.
  *
  * --seed N fills the 68000's and the Z80's RAM at power-on from N, as a
  * real console's come up holding whatever they hold; without it (or with
@@ -15,8 +23,11 @@
  * byte blocks one hex string, memory in the machine's own byte order
  * (big-endian, CRAM as the 68000 writes it, BBB0GGG0RRR0). First:
  *
- *   (ready (version "...") (model "genesis") (region R) (pal 0|1)
+ *   (ready (version "...") (model "genesis"|"mega-cd") (region R) (pal 0|1)
  *          (width W) (height H) (rom (size N) (name "...")))
+ *
+ * a disc's (disc (tracks N) (name "...")) in place of (rom ...), N the
+ * tracks the image holds;
  *
  * W and H the picture's at power-on, the VDP's mode 4, until a program
  * sets its own mode;
@@ -40,10 +51,14 @@
  *                            last (step)'s last instruction took (0 when
  *                            no step has run)
  *   (cpu set (REG N) ...)    REG of d0-d7 a0-a7 pc sr usp ssp
- *   (memory SPACE ADDR LEN)  SPACE rom, ram, vram, cram, vsram or z80; ram's
- *                            ADDR is its offset or its 68000 address, from
- *                            $E00000 (mirrored) or $FF0000. (memory ADDR LEN)
- *                            is ram's
+ *   (cpu sub)                a Mega CD's second 68000, its registers as
+ *                            (cpu)'s, read only, with no clocks
+ *   (memory SPACE ADDR LEN)  SPACE rom, ram, vram, cram, vsram or z80, and a
+ *                            Mega CD's prg (its 512K PRG-RAM), wram (its
+ *                            word RAM as 2M mode lays it out) and bram (its
+ *                            8K backup RAM); ram's ADDR is its offset or its
+ *                            68000 address, from $E00000 (mirrored) or
+ *                            $FF0000. (memory ADDR LEN) is ram's
  *   (poke SPACE ADDR "HEX")  written into rom, ram or z80; the VDP's
  *   (poke ADDR "HEX")        memories are written through the VDP's ports,
  *                            whose caches a poke would leave stale
@@ -86,10 +101,12 @@
  * 1 to 64), one from $80 its Start, Z, Y, X and Mode (bits 1 to 16); its
  * buttons are let go when it goes. --sound SOCKET serves the sound,
  * "hull-genesis sound 1 44100 2 s16le" and then the samples. A cartridge
- * with save RAM keeps it beside the ROM, GAME.srm for GAME.md: read as it
- * starts, written when it has changed every 300 frames (five seconds) and
- * as it ends, a TERM -- `hull stop` -- ending it so. Requests on stdin
- * read and write none, so each start of a test is the same.
+ * with save RAM keeps it beside the ROM, GAME.srm for GAME.md, and a
+ * Mega CD its backup RAM beside the disc, GAME.brm for GAME.cue (formatted
+ * empty where there is none yet): read as it starts, written when it has
+ * changed every 300 frames (five seconds) and as it ends, a TERM -- `hull
+ * stop` -- ending it so. Requests on stdin read and write none, so each
+ * start of a test is the same.
  *
  * A separate program, because it links Genesis Plus GX, whose licence is
  * its own: hull itself never does.
@@ -113,6 +130,8 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <strings.h>
+#include <unistd.h>
 
 #ifndef HULL_VERSION
 #define HULL_VERSION "unknown"
@@ -143,6 +162,9 @@ int         log_error;
 md_ntsc_t  *md_ntsc;
 sms_ntsc_t *sms_ntsc;
 uint8_t     cart_size;
+
+/* The Mega CD's BIOS for each region, genesis/osd.h's CD_BIOS_*. */
+char hull_cd_bios[3][4200];
 
 /* The 68000 runs on the master clock, seven to its own. */
 #define MASTER_PER_CPU 7u
@@ -388,6 +410,18 @@ static const char *region_name(void)
 	}
 }
 
+/* The disc's own tracks: those with a file behind them. Genesis Plus GX
+ * fills out the TOC of a disc with no audio tracks with silent ones, as
+ * some games will not start without them, and those are not counted. */
+static int disc_tracks(void)
+{
+	int n = 0;
+
+	for (int i = 0; i < cdd.toc.last; i++)
+		n += cdd.toc.tracks[i].fd != NULL;
+	return n;
+}
+
 static void run_frames(unsigned long long n)
 {
 	for (unsigned long long i = 0; i < n; i++) {
@@ -412,6 +446,18 @@ static void put_cpu(void)
 	       m68k_get_reg(M68K_REG_PC), m68k_get_reg(M68K_REG_SR), m68k_get_reg(M68K_REG_USP),
 	       m68k_get_reg(M68K_REG_ISP), m68k.stopped ? 1 : 0,
 	       (unsigned long long)(master_now() / MASTER_PER_CPU), last_took);
+}
+
+/* A Mega CD's second 68000: its registers, as Musashi's second core has
+ * them; its clock is the CD's, not counted here. */
+static void put_sub_cpu(void)
+{
+	printf("(cpu");
+	for (int i = 0; i < 16; i++)
+		printf(" (%s %u)", reg_names[i], s68k_get_reg((m68k_register_t)(M68K_REG_D0 + i)));
+	printf(" (pc %u) (sr %u) (usp %u) (ssp %u) (stopped %d))\n", s68k_get_reg(M68K_REG_PC),
+	       s68k_get_reg(M68K_REG_SR), s68k_get_reg(M68K_REG_USP), s68k_get_reg(M68K_REG_ISP),
+	       s68k.stopped ? 1 : 0);
 }
 
 static int reg_named(const char *name, m68k_register_t *out)
@@ -458,8 +504,19 @@ static uint8_t *space(const char *name, unsigned long long *address, unsigned lo
 		base = vsram, size = 0x50u;
 	} else if (strcmp(name, "z80") == 0) {
 		base = zram, size = sizeof zram;
+	} else if (strcmp(name, "prg") == 0 || strcmp(name, "wram") == 0 || strcmp(name, "bram") == 0) {
+		if (system_hw != SYSTEM_MCD) {
+			*why = "prg, wram and bram are a Mega CD's, and this machine has none";
+			return NULL;
+		}
+		if (strcmp(name, "prg") == 0)
+			base = scd.prg_ram, size = sizeof scd.prg_ram, *swapped = 1;
+		else if (strcmp(name, "wram") == 0)
+			base = scd.word_ram_2M, size = sizeof scd.word_ram_2M, *swapped = 1;
+		else
+			base = scd.bram, size = sizeof scd.bram;
 	} else {
-		*why = "the spaces are rom, ram, vram, cram, vsram and z80";
+		*why = "the spaces are rom, ram, vram, cram, vsram and z80, and a Mega CD's prg, wram and bram";
 		return NULL;
 	}
 	if (*address > size || length > size - *address) {
@@ -652,6 +709,12 @@ static int answer(request *r)
 		put_cpu();
 	} else if (strcmp(word, "cpu") == 0 && n == 0) {
 		put_cpu();
+	} else if (strcmp(word, "cpu") == 0 && n == 1 && strcmp(arg[0], "sub") == 0) {
+		if (system_hw != SYSTEM_MCD) {
+			reply_error("(cpu sub) is a Mega CD's second 68000, and this machine has none");
+			return 0;
+		}
+		put_sub_cpu();
 	} else if (strcmp(word, "cpu") == 0 && strcmp(arg[0], "set") == 0) {
 		int i = 1;
 
@@ -796,38 +859,67 @@ static int answer(request *r)
 
 /* --- played on a window ------------------------------------------------ */
 
-/* The cartridge's save RAM, kept in a file beside its ROM. */
+/* A cartridge's save RAM or a Mega CD's backup RAM, kept in a file
+ * beside its image. */
 typedef struct battery {
-	char   *path;                 /* NULL: the cartridge keeps none */
-	uint8_t last[sizeof sram.sram];
+	char    *path;                /* NULL: nothing to keep */
+	uint8_t *data;
+	size_t   size;
+	uint8_t  last[0x10000];
 } battery;
+
+/* A Mega CD's backup RAM, formatted and empty: its last 64 bytes, as
+ * Genesis Plus GX's SDL port writes them for a RAM never used. */
+static void format_backup_ram(void)
+{
+	static const uint8_t format[0x40] = {
+		0x5f, 0x5f, 0x5f, 0x5f, 0x5f, 0x5f, 0x5f, 0x5f, 0x5f, 0x5f, 0x5f, 0x00, 0x00, 0x00, 0x00, 0x40,
+		0x00, 0x7d, 0x00, 0x7d, 0x00, 0x7d, 0x00, 0x7d, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+		0x53, 0x45, 0x47, 0x41, 0x5f, 0x43, 0x44, 0x5f, 0x52, 0x4f, 0x4d, 0x00, 0x01, 0x00, 0x00, 0x00,
+		0x52, 0x41, 0x4d, 0x5f, 0x43, 0x41, 0x52, 0x54, 0x52, 0x49, 0x44, 0x47, 0x45, 0x5f, 0x5f, 0x5f,
+	};
+
+	memset(scd.bram, 0, sizeof scd.bram - sizeof format);
+	memcpy(scd.bram + sizeof scd.bram - sizeof format, format, sizeof format);
+}
 
 static void battery_open(const char *rom, battery *b)
 {
 	size_t      n = strlen(rom);
 	const char *slash = strrchr(rom, '/');
 	const char *dot = strrchr(rom, '.');
+	const char *ending = system_hw == SYSTEM_MCD ? ".brm" : ".srm";
 	FILE       *f;
 
 	b->path = NULL;
-	if (!sram.on)
+	if (system_hw == SYSTEM_MCD)
+		b->data = scd.bram, b->size = sizeof scd.bram;
+	else if (sram.on)
+		b->data = sram.sram, b->size = sizeof sram.sram;
+	else
 		return;
 	if (dot != NULL && (slash == NULL || dot > slash))
 		n = (size_t)(dot - rom);
 	if ((b->path = malloc(n + 5)) == NULL)
 		return;
 	memcpy(b->path, rom, n);
-	memcpy(b->path + n, ".srm", 5);
+	memcpy(b->path + n, ending, 5);
 	if ((f = fopen(b->path, "rb")) == NULL) {
-		/* None yet: the cartridge's RAM as it powered on. */
-		SAY("info", "no save at %s yet: the cartridge's RAM as it powered on", b->path);
+		/* None yet: the cartridge's RAM as it powered on, a Mega CD's
+		 * formatted and empty, as a new console's is. */
+		if (system_hw == SYSTEM_MCD)
+			format_backup_ram();
+		SAY("info", "no save at %s yet: %s", b->path,
+		    system_hw == SYSTEM_MCD ? "the backup RAM formatted and empty"
+		                            : "the cartridge's RAM as it powered on");
 	} else {
-		size_t got = fread(sram.sram, 1, sizeof sram.sram, f);
+		size_t got = fread(b->data, 1, b->size, f);
 
 		fclose(f);
-		SAY("info", "save RAM read from %s, %zu bytes", b->path, got);
+		SAY("info", "%s read from %s, %zu bytes", system_hw == SYSTEM_MCD ? "backup RAM" : "save RAM",
+		    b->path, got);
 	}
-	memcpy(b->last, sram.sram, sizeof b->last);
+	memcpy(b->last, b->data, b->size);
 }
 
 /* Written where it changed, by a rename: 0, or -1 said. */
@@ -837,22 +929,22 @@ static int battery_write(battery *b)
 	FILE *f;
 	int   ok;
 
-	if (b->path == NULL || memcmp(sram.sram, b->last, sizeof b->last) == 0)
+	if (b->path == NULL || memcmp(b->data, b->last, b->size) == 0)
 		return 0;
 	snprintf(temporary, sizeof temporary, "%s.new", b->path);
 	f  = fopen(temporary, "wb");
-	ok = f != NULL && fwrite(sram.sram, 1, sizeof sram.sram, f) == sizeof sram.sram;
+	ok = f != NULL && fwrite(b->data, 1, b->size, f) == b->size;
 	if (f != NULL && fclose(f) != 0)
 		ok = 0;
 	if (ok && rename(temporary, b->path) != 0)
 		ok = 0;
 	if (!ok) {
-		SAY("error", "the save RAM cannot be written to %s: %s; kept in memory, tried again",
+		SAY("error", "the save cannot be written to %s: %s; kept in memory, tried again",
 		    b->path, strerror(errno));
 		remove(temporary);
 		return -1;
 	}
-	memcpy(b->last, sram.sram, sizeof b->last);
+	memcpy(b->last, b->data, b->size);
 	return 0;
 }
 
@@ -1073,7 +1165,7 @@ static int play(const char *rom, long frames, const char *screenshot, const char
 
 static int usage(void)
 {
-	fprintf(stderr, "usage: hull-genesis [--region auto|usa|europe|japan] [--seed N] ROM\n"
+	fprintf(stderr, "usage: hull-genesis [--region auto|usa|europe|japan] [--seed N] [--bios DIR] ROM\n"
 	                "       hull-genesis --window [--frames N] [--screenshot PATH] [--view SOCKET]\n"
 	                "                    [--sound SOCKET] [--region R] [--seed N] ROM\n"
 	                "       hull-genesis --version\n");
@@ -1090,6 +1182,7 @@ int main(int argc, char **argv)
 	int                window = 0;
 	unsigned long long frames = 0;
 	const char        *screenshot = NULL, *view = NULL, *sound = NULL;
+	char               bios[4096] = "";
 
 	for (int i = 1; i < argc; i++) {
 		if (strcmp(argv[i], "--window") == 0) {
@@ -1099,6 +1192,10 @@ int main(int argc, char **argv)
 				return usage();
 		} else if (strcmp(argv[i], "--screenshot") == 0 && i + 1 < argc) {
 			screenshot = argv[++i];
+		} else if (strcmp(argv[i], "--bios") == 0 && i + 1 < argc) {
+			if (strlen(argv[++i]) >= sizeof bios)
+				return usage();
+			snprintf(bios, sizeof bios, "%s", argv[i]);
 		} else if (strcmp(argv[i], "--view") == 0 && i + 1 < argc) {
 			view = argv[++i];
 		} else if (strcmp(argv[i], "--sound") == 0 && i + 1 < argc) {
@@ -1140,12 +1237,43 @@ int main(int argc, char **argv)
 	bitmap.pitch  = 720 * 2;
 	bitmap.data   = (uint8 *)screen;
 	bitmap.viewport.changed = 3;
+	/* The Mega CD's BIOS: the user's own directory, or its default. */
+	if (bios[0] == '\0') {
+		const char *data = getenv("XDG_DATA_HOME");
+		const char *home = getenv("HOME");
+
+		if (data != NULL && data[0] == '/')
+			snprintf(bios, sizeof bios, "%s/hull/megacd-bios", data);
+		else if (home != NULL && home[0] == '/')
+			snprintf(bios, sizeof bios, "%s/.local/share/hull/megacd-bios", home);
+	}
+	snprintf(hull_cd_bios[0], sizeof hull_cd_bios[0], "%s/bios_CD_U.bin", bios);
+	snprintf(hull_cd_bios[1], sizeof hull_cd_bios[1], "%s/bios_CD_E.bin", bios);
+	snprintf(hull_cd_bios[2], sizeof hull_cd_bios[2], "%s/bios_CD_J.bin", bios);
 	if (!load_rom((char *)rom)) {
-		SAY("error", "%s was not loaded as a cartridge", rom);
-		reply_error("the ROM could not be loaded");
+		const char *dot = strrchr(rom, '.');
+		int         disc = dot != NULL && (strcasecmp(dot, ".cue") == 0 || strcasecmp(dot, ".iso") == 0 ||
+		                                   strcasecmp(dot, ".bin") == 0 || strcasecmp(dot, ".chd") == 0);
+		int         any = access(hull_cd_bios[0], R_OK) == 0 || access(hull_cd_bios[1], R_OK) == 0 ||
+		                  access(hull_cd_bios[2], R_OK) == 0;
+		static char why[4400];
+
+		if (access(rom, R_OK) != 0)
+			snprintf(why, sizeof why, "%s cannot be read: %s", rom, strerror(errno));
+		else if (disc && !any)
+			snprintf(why, sizeof why, "a Mega CD disc boots from the console's BIOS, and %s has "
+			         "none: the user's own dump, as bios_CD_U.bin (USA), bios_CD_E.bin (Europe) or "
+			         "bios_CD_J.bin (Japan)", bios[0] ? bios : "no BIOS directory was given and");
+		else if (disc)
+			snprintf(why, sizeof why, "the disc could not be loaded, or its region's BIOS in %s "
+			         "(bios_CD_U.bin, bios_CD_E.bin, bios_CD_J.bin) is not there", bios);
+		else
+			snprintf(why, sizeof why, "the ROM could not be loaded");
+		SAY("error", "%s was not loaded: %s", rom, why);
+		reply_error(why);
 		return 1;
 	}
-	if (system_hw != SYSTEM_MD && system_hw != SYSTEM_PICO) {
+	if (system_hw != SYSTEM_MD && system_hw != SYSTEM_PICO && system_hw != SYSTEM_MCD) {
 		SAY("error", "%s is a system %#x cartridge, not a Mega Drive's", rom, (unsigned)system_hw);
 		reply_error("not a Mega Drive cartridge");
 		return 1;
@@ -1154,8 +1282,13 @@ int main(int argc, char **argv)
 	system_init();
 	system_reset();
 	power_on_ram(seed);
-	SAY("info", "%s: %u bytes, region %s%s, power-on RAM %s", rom, (unsigned)cart.romsize, region_name(),
-	    vdp_pal ? " (PAL)" : "", seed ? "from the seed" : "zeroed");
+	if (system_hw == SYSTEM_MCD)
+		SAY("info", "%s: a Mega CD disc of %d tracks%s, region %s%s, its BIOS from %s", rom, disc_tracks(),
+		    disc_tracks() < cdd.toc.last ? ", silent ones in its TOC after them" : "",
+		    region_name(), vdp_pal ? " (PAL)" : "", bios);
+	else
+		SAY("info", "%s: %u bytes, region %s%s, power-on RAM %s", rom, (unsigned)cart.romsize,
+		    region_name(), vdp_pal ? " (PAL)" : "", seed ? "from the seed" : "zeroed");
 	if (window) {
 		int status = play(rom, (long)frames, screenshot, view, sound);
 
@@ -1165,8 +1298,15 @@ int main(int argc, char **argv)
 	}
 	printf("(ready (version ");
 	put_text(HULL_VERSION);
-	printf(") (model \"genesis\") (region \"%s\") (pal %d) (width %d) (height %d) (rom (size %u) (name ",
-	       region_name(), vdp_pal ? 1 : 0, bitmap.viewport.w, bitmap.viewport.h, (unsigned)cart.romsize);
+	printf(") (model \"%s\") (region \"%s\") (pal %d) (width %d) (height %d) ",
+	       system_hw == SYSTEM_MCD ? "mega-cd" : "genesis", region_name(), vdp_pal ? 1 : 0,
+	       bitmap.viewport.w, bitmap.viewport.h);
+	/* A cartridge's size and name, or a disc's tracks and name: its
+	 * header is the disc's own, read from its first sector. */
+	if (system_hw == SYSTEM_MCD)
+		printf("(disc (tracks %d) (name ", disc_tracks());
+	else
+		printf("(rom (size %u) (name ", (unsigned)cart.romsize);
 	{
 		char name[49];
 		int  end;

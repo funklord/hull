@@ -55,6 +55,8 @@ typedef struct console {
 	const char        *install;     /* how the program comes to be on PATH */
 	const char *const *bare;        /* the program's flags a machine may give */
 	const char *const *valued;      /* and those that take a value */
+	const char *const *named;       /* of those, the ones whose value names a file in the directory */
+	const char        *bios;        /* a default directory under the user's data home, or NULL */
 } console;
 
 struct hull_machine {
@@ -125,6 +127,15 @@ static int flag_takes(const console *kind, const char *flag)
 		if (strcmp(flag, kind->valued[i]) == 0)
 			return 1;
 	return -1;
+}
+
+/* Whether a flag's value names something in the machine's directory. */
+static int flag_names(const console *kind, const char *flag)
+{
+	for (unsigned i = 0u; kind->named[i] != NULL; i++)
+		if (strcmp(flag, kind->named[i]) == 0)
+			return 1;
+	return 0;
 }
 
 /* Those flags, for a message: "--a, --b, ...". */
@@ -211,8 +222,9 @@ static const char *read_plan(hull_machine *m, const hull_sexpr_doc *doc,
 		} else if (takes && i + 1u >= count) {
 			snprintf(m->detail, sizeof m->detail, "%s needs a value", words[i]);
 			why = m->detail;
-		} else if (takes && strcmp(words[i], "--screenshot") == 0 && !inside(words[i + 1u])) {
-			why = "--screenshot names a file in the machine's directory";
+		} else if (takes && flag_names(m->kind, words[i]) && !inside(words[i + 1u])) {
+			snprintf(m->detail, sizeof m->detail, "%s names a file in the machine's directory", words[i]);
+			why = m->detail;
 		} else if (takes) {
 			i++;
 		}
@@ -220,13 +232,38 @@ static const char *read_plan(hull_machine *m, const hull_sexpr_doc *doc,
 	if (why == NULL) {
 		m->argv[n++] = strdup(m->kind->program);
 		m->argv[n++] = strdup("--window");
+		int given_bios = 0;
+
 		for (unsigned i = 1u; i < count; i++) {
-			if (i > 1u && strcmp(words[i - 1u], "--screenshot") == 0) {
+			if (strcmp(words[i], "--bios") == 0)
+				given_bios = 1;
+			if (i > 1u && flag_names(m->kind, words[i - 1u])) {
 				char path[8300];
 				snprintf(path, sizeof path, "%s/%s", m->root, words[i]);
 				m->argv[n++] = strdup(path);
 			} else {
 				m->argv[n++] = strdup(words[i]);
+			}
+		}
+		/* A console that boots from the user's own BIOS (a Mega CD's)
+		 * reads it from the user's data home when the machine names none:
+		 * the program's HOME is the machine's directory, not the user's. */
+		if (m->kind->bios != NULL && !given_bios) {
+			const char *data = getenv("XDG_DATA_HOME");
+			const char *home = getenv("HOME");
+			char        dir[8300];
+
+			if (data != NULL && data[0] == '/')
+				snprintf(dir, sizeof dir, "%s/hull/%s", data, m->kind->bios);
+			else if (home != NULL && home[0] == '/')
+				snprintf(dir, sizeof dir, "%s/.local/share/hull/%s", home, m->kind->bios);
+			else
+				dir[0] = '\0';
+			if (dir[0] != '\0') {
+				m->argv[n++] = strdup("--bios");
+				m->argv[n++] = strdup(dir);
+				host->log(m->core, 1, "the console's BIOS directory is the user's own, the machine "
+				          "naming none");
 			}
 		}
 		{
@@ -866,8 +903,10 @@ static const hull_cap_entry genesis_entries[] = {
 	{ "projection.bind",    HULL_SUP_NATIVE,   "the ROM read from the directory", NULL },
 	{ "writeback.none",     HULL_SUP_NATIVE,   NULL, NULL },
 	{ "command",            HULL_SUP_EMULATED,
-	  "the ROM, a file in the directory, then any of hull-genesis's flags: --region, --seed N, "
-	  "--frames N, --screenshot NAME", NULL },
+	  "the ROM or a Mega CD disc (GAME.cue, GAME.iso), a file in the directory, then any of "
+	  "hull-genesis's flags: --region, --seed N, --frames N, --screenshot NAME, --bios DIR (a "
+	  "disc's BIOS, the user's own dump; by default the user's $XDG_DATA_HOME/hull/megacd-bios)",
+	  NULL },
 	{ "workdir",            HULL_SUP_EMULATED,
 	  "a Mega Drive has no directories of its own: hull-genesis runs in the machine's", NULL },
 	{ "network.none",       HULL_SUP_NATIVE,   "a Mega Drive here has no network", NULL },
@@ -893,7 +932,10 @@ static const char *const nes_bare[]     = { "--open-bus", "--undocumented", "--d
 static const char *const nes_valued[]   = { "--ram", "--bus-conflicts", "--frames", "--screenshot",
                                             NULL };
 static const char *const genesis_bare[]   = { NULL };
-static const char *const genesis_valued[] = { "--region", "--seed", "--frames", "--screenshot", NULL };
+static const char *const genesis_valued[] = { "--region", "--seed", "--frames", "--screenshot", "--bios",
+                                              NULL };
+static const char *const nes_named[]      = { "--screenshot", NULL };
+static const char *const genesis_named[]  = { "--screenshot", "--bios", NULL };
 
 static const console nes_console = {
 	.engine  = "nes",
@@ -903,6 +945,7 @@ static const console nes_console = {
 	.install = "make install-nes, or make hull-nes and put it on PATH",
 	.bare    = nes_bare,
 	.valued  = nes_valued,
+	.named   = nes_named,
 };
 
 static const console genesis_console = {
@@ -913,6 +956,8 @@ static const console genesis_console = {
 	.install = "make install-genesis, or make hull-genesis and put it on PATH",
 	.bare    = genesis_bare,
 	.valued  = genesis_valued,
+	.named   = genesis_named,
+	.bios    = "megacd-bios",
 };
 
 static hull_status nes_create(hull_core *core, hull_buf plan, hull_machine **out, hull_error *error)

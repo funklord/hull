@@ -126,7 +126,7 @@ check "a machine with no command says it needs its ROM" "$out" 'needs \(command 
 
 out=$(run missing '"absent.md" "--frames" "10"')
 check "a ROM not there ends the run 1" "$out" '^status 1$'
-check "and hull-genesis says why" "$out" 'was not loaded as a cartridge'
+check "and hull-genesis says why" "$out" 'absent.md cannot be read: No such file or directory'
 
 printf '(machine (backend genesis) (source "dir:./game") (hostname "md") (command "pad.md"))\n' > "$dir/named.conf"
 out=$(cd "$dir" && timeout 60 "$hull" plan --explain -f "$dir/named.conf" 2>&1)
@@ -178,6 +178,26 @@ wait "$endless"
 check "hull stop's TERM ends it saving" \
 	"$(od -An -tx1 -j1 -N1 "$dir/game/save.srm" 2>/dev/null | tr -d ' ') $(tr '\n' ' ' < "$dir/endless.out")" \
 	'^5a .*asked to end \(TERM\)'
+
+# A Mega CD disc as a machine (genesis_mcd.py): the BIOS a directory in
+# the machine's, named by --bios, or the user's own data home's when the
+# machine names none -- a core of its own for that, a core keeping the
+# environment of the run that started it.
+mkdir -p "$dir/game/bios" "$dir/run-data" "$dir/data/hull/megacd-bios"
+chmod 700 "$dir/run-data"
+timeout 30 python3 -I "$(dirname "$0")/genesis_mcd.py" "$dir/game" || echo "genesis_machine_test: no test disc" >&2
+out=$(run disc '"disc.iso" "--bios" "bios" "--frames" "20" "--screenshot" "cd.ppm"')
+check "a Mega CD disc plays as a genesis machine" "$out" '^status 0$'
+check "booted from the BIOS the machine names" "$out" 'a Mega CD disc of 1 tracks.*its BIOS from .*/game/bios'
+check "the BIOS's green backdrop is its picture" "$(colour "$dir/game/cd.ppm")" '^00ee00$'
+out=$(run outside '"disc.iso" "--bios" "/etc"')
+check "a BIOS outside the machine's directory is refused" "$out" '--bios names a file in the machine.s directory'
+cp "$dir/game/bios/bios_CD_U.bin" "$dir/data/hull/megacd-bios/"
+printf '(machine (backend genesis) (source "dir:./game") (command "tracks.cue" "--frames" "10"))\n' > "$dir/home.conf"
+out=$(cd "$dir" && XDG_RUNTIME_DIR=$dir/run-data XDG_DATA_HOME=$dir/data HULL_CORE_IDLE=1 PATH=$dir/bin:$PATH \
+	timeout 60 "$hull" run -f "$dir/home.conf" 2>&1; echo "status $?")
+check "naming none, the user's own data home's BIOS boots a cue sheet's disc" \
+	"$(printf '%s\n' "$out" | tr '\n' ' ')" 'a Mega CD disc of 2 tracks.*its BIOS from .*/data/hull/megacd-bios.* status 0 $'
 
 # A PATH of the test's own holding only `timeout`, which runs hull: the
 # hull-genesis package puts hull-genesis in /usr/bin.

@@ -205,7 +205,7 @@ cases=$((cases + 1))
 printf 'not a rom' > "$dir/junk.txt"
 out=$(timeout 20 "$genesis" "$dir/nothing.md" < /dev/null 2>&1; echo "status $?")
 cases=$((cases + 1))
-printf '%s\n' "$out" | grep -q '(error "the ROM could not be loaded")' &&
+printf '%s\n' "$out" | grep -q 'nothing.md cannot be read: No such file or directory")' &&
 	printf '%s\n' "$out" | grep -q 'status 1' || fail "a missing ROM is said so, status 1" "$out"
 out=$(timeout 20 "$genesis" --region mars "$dir/test.md" < /dev/null 2>&1; echo "status $?")
 cases=$((cases + 1))
@@ -216,6 +216,77 @@ printf '%s\n' "$out" | grep -q '(region "europe") (pal 1)' || fail "--region eur
 out=$(timeout 10 "$genesis" --version 2>&1)
 cases=$((cases + 1))
 printf '%s\n' "$out" | grep -Eq '^hull-genesis [^ ]+ \(Genesis Plus GX\)$' || fail "--version" "$out"
+
+# The Mega CD (genesis_mcd.py): a disc boots from a BIOS of the test's
+# own, which writes $CAFE to PRG-RAM through the main 68000's window and
+# turns the backdrop green.
+mkdir -p "$dir/mcd/bios" "$dir/mcd/none" "$dir/data/hull/megacd-bios"
+timeout 30 python3 -I "$(dirname "$0")/genesis_mcd.py" "$dir/mcd" || fail "the test disc was not made" ""
+cd_talk() { # REQUESTS FLAGS...: the replies, the ready line first
+	requests=$1
+	shift
+	# The requests are the format: they hold no %, and \\n ends each.
+	printf "$requests" | timeout 30 "$genesis" "$@" 2>&1
+}
+out=$(cd_talk '(frames 5)\n(memory prg 0 2)\n(cpu sub)\n(memory bram 0 8192)\n(memory wram 0 2)\n' \
+	--bios "$dir/mcd/bios" "$dir/mcd/disc.iso")
+check_cd() { # NAME PATTERN
+	cases=$((cases + 1))
+	printf '%s\n' "$out" | grep -Eq -- "$2" || fail "$1" "$out"
+}
+check_cd "a disc is a Mega CD, its tracks and name the image's" \
+	'^\(ready .*\(model "mega-cd"\) \(region "usa"\) .*\(disc \(tracks 1\) \(name "HULL TEST DISC"\)\)\)$'
+check_cd "the region read from the disc" 'region usa, its BIOS from'
+check_cd "the BIOS ran, PRG-RAM written through the main 68000's window" '^\(memory "cafe"\)$'
+check_cd "the sub 68000's registers, held in reset" '^\(cpu \(d0 0\) .*\(stopped [01]\)\)$'
+check_cd "its 8K backup RAM" '^\(memory "[0-9a-f]{16384}"\)$'
+check_cd "its word RAM" '^\(memory "[0-9a-f]{4}"\)$'
+out=$(cd_talk '(quit)\n' --bios "$dir/mcd/bios" "$dir/mcd/tracks.cue")
+check_cd "a cue sheet's tracks, data and audio" '\(disc \(tracks 2\) \(name "HULL TEST DISC"\)\)'
+out=$(cd_talk '(frames 3)\n(memory prg 0 2)\n' --bios "$dir/mcd/bios" "$dir/mcd/disc.chd")
+check_cd "a CHD's tracks and name, read by libchdr" '\(disc \(tracks 2\) \(name "HULL TEST DISC"\)\)'
+check_cd "and the disc boots from it" '^\(memory "cafe"\)$'
+# An audio track as Ogg Vorbis beside the image, named as dumps name
+# them (disc02.ogg), decoded by tremor: where sox and oggenc are here.
+if command -v sox > /dev/null && command -v oggenc > /dev/null; then
+	mkdir -p "$dir/ogg"
+	cp "$dir/mcd/disc.iso" "$dir/ogg/oggdisc.iso"
+	sox -n -r 44100 -c 2 -b 16 "$dir/ogg/tone.wav" synth 2 sine 440 2> /dev/null
+	oggenc -Q -o "$dir/ogg/oggdisc02.ogg" "$dir/ogg/tone.wav"
+	rm -f "$dir/ogg/tone.wav"
+	out=$(cd_talk '(quit)\n' --bios "$dir/mcd/bios" "$dir/ogg/oggdisc.iso")
+	check_cd "an Ogg audio track beside the image is the disc's second" '\(disc \(tracks 2\)'
+else
+	echo "genesis_test: no sox or oggenc: an Ogg audio track not tried"
+fi
+out=$(cd_talk '(memory prg 0 2)\n(cpu sub)\n' "$dir/test.md")
+check_cd "a cartridge has no PRG-RAM" 'prg, wram and bram are a Mega CD.s'
+check_cd "nor a second 68000" 'a Mega CD.s second 68000, and this machine has none'
+out=$(cd_talk '' --bios "$dir/mcd/none" "$dir/mcd/disc.iso"; echo "status $?")
+check_cd "a disc with no BIOS is refused, saying what is wanted" \
+	'boots from the console.s BIOS, and .*/mcd/none has none: the user.s own dump, as bios_CD_U.bin'
+check_cd "and ends 1" '^status 1$'
+cp "$dir/mcd/bios/bios_CD_U.bin" "$dir/data/hull/megacd-bios/"
+out=$(printf '(memory prg 0 2)\n(frames 2)\n(memory prg 0 2)\n' |
+	XDG_DATA_HOME=$dir/data timeout 30 "$genesis" "$dir/mcd/disc.iso" 2>&1)
+check_cd "without --bios the user's own data home is read" '/data/hull/megacd-bios'
+check_cd "and the disc boots from it" '^\(memory "cafe"\)$'
+# Played on the window, the BIOS's green backdrop; backup RAM formatted
+# and, untouched, not written.
+SDL_VIDEODRIVER=dummy SDL_AUDIODRIVER=dummy timeout 30 "$genesis" --window --frames 20 \
+	--screenshot "$dir/cd.ppm" --bios "$dir/mcd/bios" "$dir/mcd/disc.iso" > "$dir/cd.out" 2>&1
+out="$(cat "$dir/cd.out") status $?"
+check_cd "a disc plays on the window" 'backup RAM formatted and empty'
+cases=$((cases + 1))
+green=$(timeout 20 python3 -I -c '
+import sys
+d = open(sys.argv[1], "rb").read()
+px = d[d.index(b"255\n") + 4:]
+at = (120 * 320 + 160) * 3
+print(px[at:at + 3].hex())' "$dir/cd.ppm" 2>&1)
+[ "$green" = 00ee00 ] || fail "the BIOS's green backdrop is drawn" "$green"
+cases=$((cases + 1))
+[ ! -e "$dir/mcd/disc.brm" ] || fail "an untouched backup RAM is written" "$(ls -l "$dir/mcd")"
 
 echo "genesis_test: $cases cases, $failures failed"
 [ "$failures" -eq 0 ] && rm -rf "${dir:?}"

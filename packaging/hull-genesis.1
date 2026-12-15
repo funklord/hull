@@ -7,6 +7,8 @@ hull-genesis \- a Mega Drive, driven a frame or an instruction at a time
 .IR auto | usa | europe | japan ]
 .RB [ \-\-seed
 .IR N ]
+.RB [ \-\-bios
+.IR DIR ]
 .I ROM
 .br
 .B hull-genesis \-\-window
@@ -28,6 +30,12 @@ is hull's Mega Drive (Genesis), around Genesis Plus GX's core, which it
 links; its 68000 is Musashi. A hull machine of
 .B (backend genesis)
 plays a game with it, in hull-gui's Screen tab among other places.
+.PP
+.I ROM
+is a cartridge's image or a Mega CD disc's: a cue sheet with its tracks
+beside it, a cooked ISO, or a CHD. A disc boots from the Mega CD's BIOS,
+the user's own dump, which hull does not carry: see
+.BR \-\-bios .
 .PP
 With
 .BR \-\-window ,
@@ -75,6 +83,19 @@ fill the 68000's and the Z80's RAM at power-on from
 as a real console's come up holding whatever they hold; without it, or
 with 0, they come up zeroed. Each start of one cartridge with one seed is
 the same.
+.TP
+.BI \-\-bios " DIR"
+read a Mega CD's BIOS from
+.IR DIR ,
+by default
+.IR $XDG_DATA_HOME/hull/megacd-bios ,
+as
+.I bios_CD_U.bin
+(USA),
+.I bios_CD_E.bin
+(Europe) or
+.I bios_CD_J.bin
+(Japan), the disc's region choosing.
 .TP
 .BI \-\-frames " N"
 with

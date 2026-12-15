@@ -1342,21 +1342,47 @@ $(HULL_APPLE2): $(BUILD_DIR)/apple2/main.o $(BUILD_DIR)/play/serve.o | apple2-co
 HULL_GENESIS      = $(BUILD_DIR)/hull-genesis
 GENPLUS_DIRS      = core core/z80 core/m68k core/ntsc core/sound core/input_hw core/cd_hw \
                     core/cart_hw core/cart_hw/svp core/debug
+# The Mega CD's audio tracks as Ogg Vorbis, by tremor, and its CHD images,
+# by libchdr with its LZMA: the copies in the core's own tree, whose
+# headers its cdd.h names. That libchdr decodes FLAC by dr_flac, a header
+# its tree does not carry and the libretro port's copy does; the old
+# libFLAC beside it is not built.
+GENPLUS_CHD       = genplus/core/cd_hw/libchdr
 GENPLUS_SOURCES   = $(foreach d,$(GENPLUS_DIRS),$(wildcard genplus/$(d)/*.c)) \
-                    genplus/sdl/config.c genplus/sdl/error.c genplus/sdl/fileio.c genplus/sdl/unzip.c
+                    genplus/sdl/config.c genplus/sdl/error.c genplus/sdl/fileio.c genplus/sdl/unzip.c \
+                    $(wildcard genplus/core/sound/tremor/*.c) $(wildcard $(GENPLUS_CHD)/src/*.c) \
+                    $(wildcard $(GENPLUS_CHD)/deps/lzma/*.c)
 GENPLUS_OBJS      = $(patsubst genplus/%.c,$(BUILD_DIR)/genplus/%.o,$(GENPLUS_SOURCES))
 GENPLUS_DEFINES   = -DLSB_FIRST -DUSE_16BPP_RENDERING -DMAXROMSIZE=33554432 -DHAVE_YM3438_CORE \
-                    -DHAVE_OPLL_CORE -DHOOK_CPU -DHAVE_ALLOCA_H
-GENPLUS_INCLUDES  = -Igenesis -Igenplus/sdl $(foreach d,$(GENPLUS_DIRS) core/sound/minimp3,-Igenplus/$(d))
+                    -DHAVE_OPLL_CORE -DHOOK_CPU -DHAVE_ALLOCA_H -DUSE_LIBTREMOR -DUSE_LIBCHDR \
+                    -D_7ZIP_ST -DFLAC__NO_DLL -DFLAC__HAS_OGG=0 -DHAVE_LROUND -DHAVE_STDINT_H \
+                    -DHAVE_STDLIB_H -DHAVE_SYS_PARAM_H -DPACKAGE_VERSION='"1.3.2"'
+GENPLUS_INCLUDES  = -Igenesis -Igenplus/sdl $(foreach d,$(GENPLUS_DIRS) core/sound/minimp3,-Igenplus/$(d)) \
+                    -Igenplus/core/sound/tremor -I$(GENPLUS_CHD)/src -I$(GENPLUS_CHD)/deps/lzma \
+                    -Igenplus/libretro/deps/libchdr/include
 GENPLUS_CFLAGS    = -std=gnu11 -fcommon -include stdint.h -ffunction-sections -fdata-sections $(CFLAGS) $(GENPLUS_DEFINES) \
                     $(GENPLUS_INCLUDES)
 hull-genesis: $(HULL_GENESIS)
 genesis-core:
 	@test -f genplus/core/system.c || { echo 'genplus is not checked out: git submodule update --init genplus' >&2; exit 1; }
-$(BUILD_DIR)/genplus/%.o: genplus/%.c | genesis-core
+# hull-genesis's osd.h stands in front of the port's for the core's files,
+# so an object built before it, which names the port's alone, is rebuilt.
+# And the core's flags are a stamp its objects depend on: a define taken
+# up -- tremor's, libchdr's -- rebuilds them, in this build tree and the
+# package's, where make alone would keep objects built without it. The
+# stamp is written only when the flags differ from what it holds, so a
+# second make writes nothing.
+GENPLUS_STAMP     = $(BUILD_DIR)/genplus/flags
+GENPLUS_FLAGS_NOW = $(strip $(CC) $(filter-out -I%,$(CPPFLAGS)) $(GENPLUS_CFLAGS))
+$(GENPLUS_STAMP): $(if $(subst x$(GENPLUS_FLAGS_NOW)x,,x$(strip $(file <$(GENPLUS_STAMP)))x),FORCE)
+	$(shell mkdir -p '$(@D)')$(file >$@,$(GENPLUS_FLAGS_NOW))
+$(BUILD_DIR)/genplus/%.o: genplus/%.c genesis/osd.h genesis/main.h $(GENPLUS_STAMP) | genesis-core
 	@mkdir -p '$(@D)'
 	$(CC) $(filter-out -I%,$(CPPFLAGS)) $(GENPLUS_CFLAGS) -w $(DEPFLAGS) -c -o $@ $<
-$(BUILD_DIR)/genesis/main.o: genesis/main.c genesis/main.h play/serve.h VERSION | genesis-core
+# libchdr's own files, with what its copy here assumes (genesis/chd_shim.h).
+$(BUILD_DIR)/genplus/core/cd_hw/libchdr/%.o: GENPLUS_CFLAGS += -include genesis/chd_shim.h
+$(BUILD_DIR)/genplus/core/cd_hw/libchdr/%.o: genesis/chd_shim.h
+$(BUILD_DIR)/genesis/main.o: genesis/main.c genesis/main.h genesis/osd.h play/serve.h VERSION $(GENPLUS_STAMP) | genesis-core
 	@mkdir -p '$(@D)'
 	$(CC) $(filter-out -I%,$(CPPFLAGS)) $(GENPLUS_CFLAGS) $(shell sdl2-config --cflags) -Wall -Wextra \
 		-DHULL_VERSION='"$(VERSION)"' $(DEPFLAGS) -c -o $@ $<

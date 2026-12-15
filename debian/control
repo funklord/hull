@@ -78,8 +78,9 @@ Description: Mega Drive for hull, driven a frame or an instruction at a time
  the controller pads, the 68000 stepped an instruction at a time with its
  clocks, its registers set and read, the 68000's, the VDP's and the Z80's
  memories, every write logged with the instruction that made it, and the
- whole machine saved and loaded. A hull machine of (backend genesis)
- plays a game with it.
+ whole machine saved and loaded. A Mega CD disc plays as well, as a cue
+ sheet, an ISO or a CHD, from the user's own BIOS dump. A hull machine of
+ (backend genesis) plays a game with it.
  .
  Genesis Plus GX is linked in, unmodified, and is under its own terms:
  not to be sold or used in a commercial product or activity.
