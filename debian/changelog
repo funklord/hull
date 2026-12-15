@@ -1,3 +1,15 @@
+hull (0.90-034) unstable; urgency=medium
+
+  * hull-gui: Play a Game (Ctrl+G) chooses a NES, Mega Drive, 32X, Mega CD
+    or Apple II game from a library of your folders -- by the titles in
+    the games' headers, zipped ones read inside, searched and sorted --
+    makes a machine for it and starts it; a game dropped on the window
+    does the same. New and Settings choose a console's game the same way.
+  * New no longer gives a console a hostname, which its engine refused.
+  * Images' and Snapshots' output keeps the command that ran in sight.
+
+ -- Nabeel Sowan <nabeel@vibes.se>  Wed, 16 Dec 2026 00:16:49 +0100
+
 hull (0.90-033) unstable; urgency=medium
 
   * hull-apple2: (step) and (until PC [MAX]), the 6502 stopped between
