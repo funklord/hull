@@ -576,8 +576,26 @@ $(BUILD_DIR)/test/gui-settings/Makefile: gui/test/settings_test.pro $(QMAKE_PATH
 
 $(SETTINGS_TEST): $(BUILD_DIR)/test/gui-settings/Makefile gui/test/settings_test.cpp \
                   gui/src/settings_dialog.cpp gui/src/settings_dialog.h \
-                  gui/src/machine_list.cpp gui/src/machine_list.h
+                  gui/src/machine_list.cpp gui/src/machine_list.h \
+                  gui/src/game_browser.cpp gui/src/game_browser.h gui/src/game_info.cpp gui/src/game_info.h \
+                  gui/src/icons.cpp gui/src/icons.h
 	$(MAKE) -C '$(BUILD_DIR)/test/gui-settings'
+
+# The game library (gui/test/game_browser_test.cpp): games' headers, zips,
+# the browser and New made from a game, in a home of its own, emptied
+# before and after it runs.
+GAMES_TEST = $(BUILD_DIR)/test/gui/game_browser_test
+
+$(BUILD_DIR)/test/gui-games/Makefile: gui/test/game_browser_test.pro $(QMAKE_PATHS)
+	@mkdir -p '$(@D)'
+	cd '$(@D)' && $(QMAKE) '$(CURDIR)/gui/test/game_browser_test.pro' \
+	    HULL_BUILD='$(abspath $(BUILD_DIR))'
+
+$(GAMES_TEST): $(BUILD_DIR)/test/gui-games/Makefile gui/test/game_browser_test.cpp \
+               gui/src/game_browser.cpp gui/src/game_browser.h gui/src/game_info.cpp gui/src/game_info.h \
+               gui/src/new_machine_dialog.cpp gui/src/new_machine_dialog.h gui/src/icons.cpp gui/src/icons.h \
+               gui/src/machine_list.cpp gui/src/machine_list.h
+	$(MAKE) -C '$(BUILD_DIR)/test/gui-games'
 
 $(BUILD_DIR)/test/gui-build/Makefile: gui/test/core_link_test.pro $(QMAKE_PATHS)
 	@mkdir -p '$(@D)'
@@ -597,13 +615,17 @@ screenshots: $(HULL) $(GUI_BIN)
 
 # The agent too: the mouse case boots a vm, and a fresh BUILD_DIR had none,
 # its tablet case failing "hull-agent beside hull cannot be read" (2026-12-11).
-check-gui: $(HULL) $(AGENT_BIN) $(GUI_BIN) $(LINK_TEST) $(LIST_TEST) $(SETTINGS_TEST) $(PROBE)
+check-gui: $(HULL) $(AGENT_BIN) $(GUI_BIN) $(LINK_TEST) $(LIST_TEST) $(SETTINGS_TEST) $(GAMES_TEST) $(PROBE)
 	@if [ -z '$(GUI_QTTY)' ]; then echo 'check-gui: needs qtty/, for the snapshot' >&2; \
 	    exit 1; fi
 	rm -rf '$(BUILD_DIR)/test/gui-settings/scratch'
 	mkdir -p '$(BUILD_DIR)/test/gui-settings/scratch'
 	timeout 120 '$(SETTINGS_TEST)' '$(abspath $(HULL))' '$(abspath $(BUILD_DIR))/test/gui-settings/scratch'
 	rm -rf '$(BUILD_DIR)/test/gui-settings/scratch'
+	rm -rf '$(BUILD_DIR)/test/gui-games/home'
+	mkdir -p '$(BUILD_DIR)/test/gui-games/home'
+	timeout 120 '$(GAMES_TEST)' '$(abspath $(HULL))' '$(abspath $(BUILD_DIR))/test/gui-games/home'
+	rm -rf '$(BUILD_DIR)/test/gui-games/home'
 	BUILD_DIR='$(BUILD_DIR)' sh test/gui_test.sh '$(abspath $(HULL))' '$(abspath $(GUI_BIN))' \
 	    '$(abspath $(LINK_TEST))' '$(abspath $(PROBE))' '$(abspath $(LIST_TEST))'
 

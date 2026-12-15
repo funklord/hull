@@ -272,10 +272,11 @@ keys "$dir" "b'\\x18'" "b'\\r'" -- "$dir/settings.conf"
 has "$(tar tf "$dir/home/gui-export.ova" 2>&1)" '^gui-export\.ovf$' "Export Appliance wrote the .ova"
 has "$(tar tf "$dir/home/gui-export.ova" 2>&1)" '^gui-export-disk1\.vmdk$' "with the machine's disk"
 # Import, VirtualBox's Import Appliance, of that .ova: by the menu bar
-# (F10, Machine, the third item down), Ctrl+I being Tab on a terminal;
-# the path typed, its folder in ~/hull offered and taken. hull import
-# converts the disk to qcow2 there, and the machine is added.
-keys "$dir" "b'\\x1b[21~'" "b'\\x1b[B'" "b'\\x1b[B'" "b'\\x1b[B'" "b'\\r'" \
+# (F10, Machine, the fourth item down: New, Play a Game, Add, Import),
+# Ctrl+I being Tab on a terminal; the path typed, its folder in ~/hull
+# offered and taken. hull import converts the disk to qcow2 there, and the
+# machine is added.
+keys "$dir" "b'\\x1b[21~'" "b'\\x1b[B'" "b'\\x1b[B'" "b'\\x1b[B'" "b'\\x1b[B'" "b'\\r'" \
 	"b'$dir/home/gui-export.ova'" "b'\\r'" "b'\\r'" -- "$dir/settings.conf"
 has "$out" 'imported into .*/hull/gui-export' "Import brings the appliance into ~/hull"
 has "$(ls "$dir/home/hull/gui-export" 2>&1)" '^gui-export-disk1\.qcow2$' "its disk converted"

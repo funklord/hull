@@ -50,6 +50,9 @@ public:
 
 protected:
 	void closeEvent(QCloseEvent *event) override;
+	/* A game's file dropped on the window: New for it, ready to play. */
+	void dragEnterEvent(QDragEnterEvent *event) override;
+	void dropEvent(QDropEvent *event) override;
 
 private:
 	/* Where a run's secret asks for a passphrase (askpass.h). */
@@ -111,6 +114,9 @@ private:
 	void ask_add();
 	void ask_import();
 	void ask_new(const QString &source = QString());
+	/* Play a Game: one chosen from the library (or `path`, given), a
+	 * machine made for it by New, filled in, then started. */
+	void ask_game(const QString &path = QString());
 	void show_images();
 	void say(const QString &text);
 	void follow_logs();
@@ -142,6 +148,7 @@ private:
 	QLabel         *core_state;
 	QTimer         *poll;
 	QAction        *new_action;
+	QAction        *game_action;
 	QAction        *add_action;
 	QAction        *import_action;
 	QAction        *export_action;

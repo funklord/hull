@@ -23,6 +23,8 @@
 #include "play_view.h"
 #include "vnc_view.h"
 #include "icons.h"
+#include "game_browser.h"
+#include "game_info.h"
 
 #include <QAction>
 #include <QApplication>
@@ -36,6 +38,9 @@
 #include <QDateTime>
 #include <QDesktopServices>
 #include <QUrl>
+#include <QMimeData>
+#include <QDragEnterEvent>
+#include <QDropEvent>
 #include <QDir>
 #include <QFile>
 #include <QFileDialog>
@@ -106,6 +111,7 @@ main_window::main_window(const QString &hull_program, QWidget *parent)
     : QMainWindow(parent), hull(hull_program)
 {
 	setWindowTitle(QStringLiteral("hull"));
+	setAcceptDrops(true);
 	/* Another host's core: named in the title, and ssh's own questions, a
 	 * password or a host key not yet known, asked here in a dialog. */
 	if (!core_request::remote().isEmpty()) {
@@ -245,6 +251,16 @@ void main_window::build_actions()
 	new_action->setShortcut(QKeySequence(QStringLiteral("Ctrl+N")));
 	new_action->setToolTip(QStringLiteral("Write a new machine's hull.conf and add it"));
 	connect(new_action, &QAction::triggered, this, [this]() { ask_new(); });
+	/* A game in two steps: chosen from the library, then New filled in
+	 * for it -- the console, the game, a name from its title. Ctrl+G,
+	 * off qtty's editing keys. */
+	game_action = new QAction(tr("Play a Game..."), this);
+	game_action->setIcon(themed_icon(QStringLiteral("input-gaming"), QStringLiteral("game")));
+	game_action->setShortcut(QKeySequence(QStringLiteral("Ctrl+G")));
+	game_action->setToolTip(tr("Choose a NES, Mega Drive, 32X, Mega CD or Apple II game, make "
+	                           "a machine for it and start it; a game's file dropped on the window "
+	                           "does the same"));
+	connect(game_action, &QAction::triggered, this, [this]() { ask_game(); });
 	add_action = new QAction(QStringLiteral("Add..."), this);
 	add_action->setIcon(themed_icon(QStringLiteral("list-add"), QStringLiteral("add")));
 	add_action->setShortcut(QKeySequence(QStringLiteral("Ctrl+O")));
@@ -363,6 +379,7 @@ void main_window::build_actions()
 
 	QMenu *machine = menuBar()->addMenu(QStringLiteral("&Machine"));
 	machine->addAction(new_action);
+	machine->addAction(game_action);
 	machine->addAction(add_action);
 	machine->addAction(import_action);
 	machine->addAction(export_action);
@@ -497,6 +514,7 @@ void main_window::build_actions()
 	bar->setIconSize(QSize(24, 24));
 	bar->setMovable(false);
 	bar->addAction(new_action);
+	bar->addAction(game_action);
 	bar->addAction(add_action);
 	bar->addAction(settings_action);
 	bar->addSeparator();
@@ -1682,6 +1700,51 @@ void main_window::ask_new(const QString &source)
 		say(QStringLiteral("wrote %1").arg(dialog.written()));
 		add_machine(dialog.written(), QString());
 	}
+}
+
+void main_window::ask_game(const QString &given)
+{
+	QString path = given;
+
+	if (path.isEmpty()) {
+		game_browser library(QString(), game_info::none, this);
+
+		if (library.exec() != QDialog::Accepted)
+			return;
+		path = library.chosen();
+	}
+	new_machine_dialog dialog(hull, {}, QString(), this);
+
+	dialog.setWindowTitle(tr("New Machine for a Game"));
+	dialog.set_game(path);
+	if (dialog.exec() != QDialog::Accepted || !dialog.installs().isEmpty())
+		return;
+	say(tr("wrote %1; starting it").arg(dialog.written()));
+	add_machine(dialog.written(), QString());
+	/* Selected by add_machine: started, its game on the Screen tab. */
+	start();
+}
+
+void main_window::dragEnterEvent(QDragEnterEvent *event)
+{
+	const QList<QUrl> urls = event->mimeData()->urls();
+
+	if (urls.size() == 1 && urls.first().isLocalFile() &&
+	    read_game(urls.first().toLocalFile()).kind != game_info::none)
+		event->acceptProposedAction();
+}
+
+void main_window::dropEvent(QDropEvent *event)
+{
+	const QList<QUrl> urls = event->mimeData()->urls();
+
+	if (urls.size() != 1 || !urls.first().isLocalFile())
+		return;
+	const QString path = urls.first().toLocalFile();
+
+	event->acceptProposedAction();
+	/* After the drop has returned to its source. */
+	QTimer::singleShot(0, this, [this, path]() { ask_game(path); });
 }
 
 /* An unattended install that ended 0, powered off by its first logon's

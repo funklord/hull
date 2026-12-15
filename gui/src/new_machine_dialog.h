@@ -36,8 +36,13 @@ public:
 	QString installs() const { return installed_system; }
 
 	void accept() override;
+	/* A game's file, chosen before the dialog opens (Play a Game, a ROM
+	 * dropped on the window): its backend, game and name filled in. */
+	void set_game(const QString &path);
 
 private:
+	/* The library (game_browser.h), its choice put in the Game row. */
+	void choose_game();
 	/* `image` fetched into the store, once the user agrees, its progress
 	 * shown; whether the store has it now. */
 	bool pull(const QString &image);
@@ -61,6 +66,10 @@ private:
 	QCheckBox *sound;
 	QLineEdit *installer;
 	QWidget   *installer_row;
+	QLineEdit *game;          /* a console's ROM or disc, its file */
+	QWidget   *game_row;
+	QCheckBox *copy_game;     /* kept in the machine's folder, its saves beside it */
+	QLabel    *game_about;    /* the game's title and console, read from it */
 	QLineEdit *floppy;        /* an Apple II's disk image */
 	QWidget   *floppy_row;
 	QComboBox *guest;

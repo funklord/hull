@@ -126,6 +126,27 @@ static QIcon painted(const QString &kind)
 		p.drawRoundedRect(QRectF(9, 3, 14, 26), 3, 3);
 		p.setBrush(QColor(0x3d, 0x7e, 0xb8));
 		p.drawRect(QRectF(11, 6, 10, 18));
+	} else if (kind == QStringLiteral("folder")) {
+		/* A folder: its tab, then its body. */
+		p.setBrush(QColor(0xd8, 0xa8, 0x40));
+		p.drawRoundedRect(QRectF(4, 7, 11, 6), 2, 2);
+		p.drawRoundedRect(QRectF(4, 10, 24, 16), 2, 2);
+	} else if (kind == QStringLiteral("game")) {
+		/* A pad: its body, a cross on the left, two buttons on the right. */
+		p.setBrush(QColor(0x50, 0x50, 0x58));
+		p.drawRoundedRect(QRectF(3, 9, 26, 14), 6, 6);
+		p.setBrush(QColor(0xe0, 0xe0, 0xe0));
+		p.drawRect(QRectF(7, 15, 8, 2));
+		p.drawRect(QRectF(10, 12, 2, 8));
+		p.setBrush(QColor(0xc8, 0x3c, 0x3c));
+		p.drawEllipse(QRectF(19, 16, 4, 4));
+		p.drawEllipse(QRectF(23, 12, 4, 4));
+	} else if (kind == QStringLiteral("disc")) {
+		/* A disc: silver, its hole. */
+		p.setBrush(QColor(0xb0, 0xb4, 0xbc));
+		p.drawEllipse(QRectF(4, 4, 24, 24));
+		p.setCompositionMode(QPainter::CompositionMode_Clear);
+		p.drawEllipse(QRectF(13, 13, 6, 6));
 	} else if (kind == QStringLiteral("container")) {
 		/* A crate, its lid a darker band. */
 		p.setBrush(QColor(0xc8, 0x8a, 0x3c));

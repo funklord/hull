@@ -44,6 +44,8 @@ QT += openglwidgets
 ROOT = $$PWD/..
 INCLUDEPATH += $$ROOT/core $$ROOT/agent $$ROOT/sexpr $$ROOT/cli $$HULL_BUILD/gen $$SITU_RUNTIME
 LIBS += $$HULL_BUILD/libhull_client.a
+# zlib: a zipped game read and unzipped (src/game_info.cpp).
+LIBS += -lz
 PRE_TARGETDEPS += $$HULL_BUILD/libhull_client.a
 # The version as a header qmake writes, which main.cpp includes, so that a
 # new VERSION rebuilds it: on the command line, as DEFINES, the object kept
@@ -79,6 +81,8 @@ SOURCES += \
 	src/askpass.cpp \
 	src/core_link.cpp \
 	src/images_dialog.cpp \
+	src/game_browser.cpp \
+	src/game_info.cpp \
 	src/snapshots_dialog.cpp \
 	src/machine_list.cpp \
 	src/main.cpp \
@@ -97,6 +101,8 @@ HEADERS += \
 	src/askpass.h \
 	src/core_link.h \
 	src/images_dialog.h \
+	src/game_browser.h \
+	src/game_info.h \
 	src/snapshots_dialog.h \
 	src/machine_list.h \
 	src/main_window.h \

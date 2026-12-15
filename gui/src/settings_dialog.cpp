@@ -25,9 +25,14 @@
 #include <QTabWidget>
 #include <QVBoxLayout>
 
+#include "game_browser.h"
+#include "game_info.h"
+#include "icons.h"
 #include "machine_list.h"
 
 static const QString default_choice = QStringLiteral("Default");
+
+static QString source_folder(const QString &text, const QString &file);
 
 /* A (medium ...) record as a line of a Storage list: its type and source. */
 static QString medium_line(const QString &record)
@@ -90,6 +95,28 @@ settings_dialog::settings_dialog(const QString &file_path, bool pc, const QStrin
 		    { QStringLiteral("1"), QStringLiteral("2"), QStringLiteral("4"), QStringLiteral("6"),
 		      QStringLiteral("8") },
 		    true, false);
+	}
+	/* A console's game, as New chooses it: shown by its title, changed
+	 * from the library; its file the command's first word, its flags
+	 * after it kept. */
+	if (nes) {
+		auto *row = new QHBoxLayout;
+		auto *change = new QPushButton(themed_icon(QStringLiteral("input-gaming"), QStringLiteral("game")),
+		                               tr("Change &Game..."));
+
+		game_backend = backend == QStringLiteral("console") ? QString() : backend;
+		game_shown = new QLabel;
+		game_shown->setWordWrap(true);
+		row->addWidget(game_shown, 1);
+		row->addWidget(change);
+		form->addRow(tr("Game:"), row);
+		connect(change, &QPushButton::clicked, this, [this]() {
+			game_browser library(QString(), game_backend == QStringLiteral("nes") ? game_info::nes : game_info::none,
+			                     this);
+
+			if (library.exec() == QDialog::Accepted)
+				set_game(library.chosen());
+		});
 	}
 	/* What it runs, New's Command again: Default is the image's own. A
 	 * PC or a phone boots and runs nothing of the file's, an Apple II its
@@ -466,6 +493,7 @@ settings_dialog::settings_dialog(const QString &file_path, bool pc, const QStrin
 	error = new QLabel;
 	error->setWordWrap(true);
 	layout->addWidget(error);
+	show_game();
 
 	auto *buttons = new QDialogButtonBox(QDialogButtonBox::Ok | QDialogButtonBox::Cancel);
 
@@ -854,7 +882,46 @@ void settings_dialog::accept()
 		if (now != r.was)
 			changed = spec_with(changed, { r.key }, now.join(QStringLiteral("\n    ")), &problem);
 	}
+	/* A game changed: in the machine's own ./game where it keeps its game
+	 * there (New's way) or the game is zipped, which hull's programs do
+	 * not read; else played where it is, its folder the source. A file
+	 * there already is used as it is. */
+	QString game_made;
+
+	if (!game_chosen.isEmpty() && problem.isEmpty() && !changed.isNull()) {
+		const QString   dir = QFileInfo(file).absolutePath();
+		const game_info info = read_game(game_chosen);
+		const bool      here = source_folder(text, file) == QDir::cleanPath(dir + QStringLiteral("/game")) ||
+		                  !info.inner.isEmpty();
+		QString         source;
+
+		if (here) {
+			const QString into = dir + QStringLiteral("/game/") +
+			                     (info.inner.isEmpty() ? QFileInfo(game_chosen).fileName() : info.inner);
+			QString       why_not;
+
+			if (!QFileInfo::exists(into)) {
+				if (!QDir().mkpath(dir + QStringLiteral("/game")) ||
+				    (info.inner.isEmpty() ? !QFile::copy(game_chosen, into)
+				                          : !extract_game(game_chosen, info.inner, into, &why_not))) {
+					error->setText(tr("%1 could not be put in %2 %3").arg(game_chosen, into, why_not));
+					return;
+				}
+				game_made = into;
+			}
+			source = QStringLiteral("dir:./game");
+		} else {
+			source = QStringLiteral("dir:") + QFileInfo(game_chosen).absolutePath();
+		}
+		changed = spec_with(changed, { QStringLiteral("source") },
+		                    QLatin1Char('"') + QString(source).replace(QLatin1Char('\\'), QStringLiteral("\\\\"))
+		                                           .replace(QLatin1Char('"'), QStringLiteral("\\\"")) +
+		                        QLatin1Char('"'),
+		                    &problem);
+	}
 	if (!problem.isEmpty() || changed.isNull()) {
+		if (!game_made.isEmpty())
+			QFile::remove(game_made);
 		error->setText(problem);
 		return;
 	}
@@ -874,6 +941,8 @@ void settings_dialog::accept()
 		if (asked_was && asked_now && !now.isEmpty()) {
 			error->setText(QStringLiteral("Its engine does not take this: %1")
 			                   .arg(now.join(QStringLiteral("; "))));
+			if (!game_made.isEmpty())
+				QFile::remove(game_made);
 			return;
 		}
 	}
@@ -923,4 +992,64 @@ void settings_dialog::accept()
 		}
 	}
 	QDialog::accept();
+}
+
+/* Where a dir: source names, from the machine's folder. */
+static QString source_folder(const QString &text, const QString &file)
+{
+	QString source = spec_value(text, { QStringLiteral("source") });
+
+	if (source.size() >= 2 && source.startsWith(QLatin1Char('"')) && source.endsWith(QLatin1Char('"')))
+		source = source.mid(1, source.size() - 2);
+	if (!source.startsWith(QStringLiteral("dir:")))
+		return QString();
+	/* Cleaned: dir:./game is NAME/./game until it is. */
+	return QDir::cleanPath(QDir(QFileInfo(file).absolutePath()).absoluteFilePath(source.mid(4)));
+}
+
+void settings_dialog::show_game()
+{
+	if (game_shown == nullptr)
+		return;
+	const QStringList command = command_in(text);
+	const QString     path = !game_chosen.isEmpty() ? game_chosen
+	                         : command.isEmpty() ? QString()
+	                                             : QDir(source_folder(text, file)).filePath(command.first());
+	const game_info   info = read_game(path);
+
+	game_shown->setText(info.kind == game_info::none
+	                        ? (path.isEmpty() ? tr("none chosen") : tr("%1, not a game it plays").arg(QFileInfo(path).fileName()))
+	                        : tr("%1, %2%3").arg(info.title, info.console(),
+	                                             game_chosen.isEmpty() ? QString() : tr(" (on OK)")));
+}
+
+bool settings_dialog::set_game(const QString &path)
+{
+	const game_info info = read_game(path);
+
+	if (info.kind == game_info::none || (!game_backend.isEmpty() && info.backend() != game_backend)) {
+		error->setText(tr("%1 is not a game this machine's console plays").arg(QFileInfo(path).fileName()));
+		return false;
+	}
+	game_chosen = QFileInfo(path).absoluteFilePath();
+	/* The command's first word the game's file, its flags kept. */
+	for (field &f : fields) {
+		if (f.path != QStringList{ QStringLiteral("command") })
+			continue;
+		QStringList words = QProcess::splitCommand(f.box->currentText() == default_choice ? QString()
+		                                                                                    : f.box->currentText());
+		const QString name = info.inner.isEmpty() ? QFileInfo(path).fileName() : info.inner;
+
+		if (words.isEmpty())
+			words << name;
+		else
+			words[0] = name;
+		for (QString &word : words)
+			if (word.contains(QLatin1Char(' ')))
+				word = QLatin1Char('"') + word + QLatin1Char('"');
+		f.box->setEditText(words.join(QLatin1Char(' ')));
+	}
+	error->clear();
+	show_game();
+	return true;
 }

@@ -625,6 +625,7 @@ an instruction at a time and reads its whole state.
 | Held to | nestest, instruction by instruction, and blargg's CPU and PPU timing ROMs (`make check-nes`) |
 | Over ssh | `(ssh true)`: `ssh NAME.hull` plays it on your terminal, drawn by hull-tui, Escape to leave; needs the host's sshd and hull-gui |
 | Watched | `hull exec ID -- view` streams its frames and takes pad 1; hull-gui plays it in its Screen tab, F8 opens it as a window (the way in hull-tui), and `hull-gui --play ID` |
+| Chosen | hull-gui's Play a Game (Ctrl+G), or a ROM dropped on its window: a library of your game folders by the titles in the games' headers, zips read inside, searched; the machine made in `~/hull/NAME` with the game copied or unzipped beside it, and started |
 | Refused | network, volumes, ports, any other `hull exec` |
 
 ## apple2 — an Apple II, a home computer

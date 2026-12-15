@@ -151,6 +151,48 @@ int main(int argc, char **argv)
 			check(!labels.contains(QString::fromLatin1(refused)), refused, list(labels));
 	}
 
+	/* A NES's game changed: shown by its title, the new one copied into
+	 * the machine's ./game, which it keeps its game in, the command's
+	 * flags kept. */
+	{
+		QByteArray rom(16 + 16384 + 8192, '\0');
+
+		rom.replace(0, 4, QByteArray("NES\x1a", 4));
+		rom[4] = 1;
+		rom[5] = 1;
+		QDir().mkpath(dir + QStringLiteral("/elsewhere"));
+		{
+			QFile first(dir + QStringLiteral("/game/first.nes"));
+			QFile second(dir + QStringLiteral("/elsewhere/Second Game (USA).nes"));
+
+			first.open(QIODevice::WriteOnly);
+			first.write(rom);
+			second.open(QIODevice::WriteOnly);
+			second.write(rom);
+		}
+		const QString path = write(dir, QStringLiteral("nesgame"),
+		                           QStringLiteral("(machine (backend nes) (source \"dir:./game\") "
+		                                          "(command \"first.nes\" \"--frames\" \"10\"))\n"));
+		settings_dialog dialog(path, false, hull);
+		QString         shown;
+
+		for (const QLabel *label : dialog.findChildren<QLabel *>())
+			if (label->text().contains(QStringLiteral("NES")))
+				shown = label->text();
+		check(offered(dialog).contains(QStringLiteral("Game")) && shown == QStringLiteral("first, NES"),
+		      "a NES's Settings shows its game, by title and console", shown);
+		check(dialog.set_game(dir + QStringLiteral("/elsewhere/Second Game (USA).nes")), "Change Game takes another");
+		check(!dialog.set_game(dir + QStringLiteral("/nes.conf")), "and refuses what is no game");
+		dialog.accept();
+		const QString now = read(path);
+
+		check(now.contains(QStringLiteral("(command \"Second Game (USA).nes\" \"--frames\" \"10\")")) &&
+		          now.contains(QStringLiteral("(source \"dir:./game\")")),
+		      "its command's first word the new game, its flags kept", now);
+		check(QFile(dir + QStringLiteral("/game/Second Game (USA).nes")).size() == rom.size(),
+		      "the game copied into the machine's ./game");
+	}
+
 	/* A DOS PC: its floppies and discs, its folders as drives; no network. */
 	{
 		const QString path = write(dir, QStringLiteral("dos"),

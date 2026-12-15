@@ -38,6 +38,10 @@ public:
 	/* Whether the file was opened as one machine; else `problem()` says why. */
 	bool usable() const { return ok; }
 	QString problem() const { return why; }
+	/* A console's game changed to `path`, as Change Game does once one is
+	 * chosen: written on OK. False, the dialog saying why, where it is no
+	 * game this machine's backend plays. */
+	bool set_game(const QString &path);
 
 	void accept() override;
 
@@ -72,6 +76,9 @@ private:
 	void add_folder();
 	void add_variable();
 	void add_line();
+	/* The game a console plays, read from its source folder and its
+	 * command's first word, shown in the Game row. */
+	void show_game();
 
 	QString      file;
 	QString      text;
@@ -94,6 +101,9 @@ private:
 	QListWidget   *folders = nullptr;  /* its shared folders, (volumes ...) */
 	QListWidget   *lines = nullptr;    /* its serial lines, (lines ...) */
 	QLabel      *error;
+	QLabel      *game_shown = nullptr;   /* a console's game: its title and console */
+	QString      game_backend;           /* a console's backend, its games' */
+	QString      game_chosen;            /* the game Change Game chose, made the machine's on OK */
 	bool         ok = false;
 	QString      why;
 };

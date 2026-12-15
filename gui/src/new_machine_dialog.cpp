@@ -28,6 +28,9 @@
 
 #include <memory>
 
+#include "game_browser.h"
+#include "game_info.h"
+#include "icons.h"
 #include "machine_list.h"
 
 /* Each real phone adb has, phone:SERIAL, by the user's own adb, which
@@ -151,9 +154,8 @@ new_machine_dialog::new_machine_dialog(const QString &hull_path, const QStringLi
 		{ "qemu", "vm or emu, by qemu" },
 		{ "virtualbox", "a whole PC, in VirtualBox" },
 		{ "mobile", "an Android phone" },
-		{ "nes", "a NES game: its ROM in the source folder, its file name the command" },
-		{ "genesis", "a Mega Drive, Mega CD or 32X game: its ROM, .cue or .32x in the source folder, "
-		             "its file name the command" },
+		{ "nes", "a NES game, chosen below" },
+		{ "genesis", "a Mega Drive, 32X or Mega CD game, chosen below" },
 		{ "apple2", "an Apple II, from its disk image, with your own ROM dumps" },
 	};
 	for (const auto &pair : backends)
@@ -209,6 +211,60 @@ new_machine_dialog::new_machine_dialog(const QString &hull_path, const QStringLi
 			row->addWidget(browse);
 		}
 	}
+	/* A console's game, chosen from the library rather than typed as a
+	 * file in a folder: its title and console shown under it, as the
+	 * header says them. */
+	game = new QLineEdit;
+	game->setPlaceholderText(tr("a NES, Mega Drive, 32X or Mega CD game"));
+	game_row = new QWidget;
+	{
+		auto *row = new QHBoxLayout(game_row);
+		auto *choose = new QPushButton(themed_icon(QStringLiteral("input-gaming"), QStringLiteral("game")),
+		                               tr("Choose &Game..."));
+
+		row->setContentsMargins(0, 0, 0, 0);
+		row->addWidget(game, 1);
+		connect(choose, &QPushButton::clicked, this, &new_machine_dialog::choose_game);
+		row->addWidget(choose);
+	}
+	game_about = new QLabel;
+	game_about->setWordWrap(true);
+	copy_game = new QCheckBox(tr("&Keep a copy in the machine's folder, its saves and snapshots beside it"));
+	copy_game->setChecked(true);
+	connect(game, &QLineEdit::textChanged, this, [this](const QString &text) {
+		const game_info info = read_game(text.trimmed());
+
+		if (text.trimmed().isEmpty()) {
+			game_about->clear();
+			return;
+		}
+		if (info.kind == game_info::none) {
+			game_about->setText(tr("Not a game hull plays: a NES, Mega Drive, 32X or Mega CD one"));
+			return;
+		}
+		game_about->setText(tr("%1, %2%3")
+		                        .arg(info.title, info.console(),
+		                             info.region.isEmpty() ? QString() : QStringLiteral(", ") + info.region));
+		/* A disc's tracks stay where they are: a .cue names files beside
+		 * it, and a disc is large. A cartridge is copied; a zipped one
+		 * unzipped, which it must be, hull's programs reading the game
+		 * itself. */
+		copy_game->setEnabled(info.kind != game_info::mega_cd && info.inner.isEmpty());
+		copy_game->setChecked(info.kind != game_info::mega_cd);
+		copy_game->setText(info.inner.isEmpty()
+		                       ? tr("&Keep a copy in the machine's folder, its saves and snapshots beside it")
+		                       : tr("Unzipped into the machine's folder, its saves and snapshots beside it"));
+		/* Its backend, and a name from its title until one is typed. */
+		const int at = backend->findData(info.backend());
+
+		if (at >= 0 && backend->currentIndex() != at)
+			backend->setCurrentIndex(at);
+		if (!name->isModified()) {
+			name->setText(game_machine_name(info.title));
+			if (!folder->isModified())
+				folder->setText(machines_home() + QLatin1Char('/') + name->text());
+		}
+	});
 	/* An Apple II's floppy, chosen as the installer is. */
 	floppy = new QLineEdit;
 	floppy->setPlaceholderText(QStringLiteral("a disk image, .dsk .do .po .nib .woz, for drive 1"));
@@ -219,17 +275,18 @@ new_machine_dialog::new_machine_dialog(const QString &hull_path, const QStringLi
 		row->setContentsMargins(0, 0, 0, 0);
 		row->addWidget(floppy, 1);
 		if (QGuiApplication::platformName() != QStringLiteral("offscreen")) {
-			/* Bro&wse as the installer's: never shown together. */
+			/* Bro&wse as the installer's: never shown together. The
+			 * library's, as a console's game is chosen, its disks by
+			 * their kind. */
 			auto *browse = new QPushButton(QStringLiteral("Bro&wse..."));
 
 			connect(browse, &QPushButton::clicked, this, [this]() {
-				const QString chosen = QFileDialog::getOpenFileName(
-				    this, QStringLiteral("Apple II disk"), QDir::homePath(),
-				    QStringLiteral("Apple II disks (*.dsk *.do *.po *.nib *.woz *.DSK *.DO *.PO *.NIB "
-				                   "*.WOZ);;All files (*)"));
+				game_browser library(floppy->text().isEmpty() ? QString()
+				                                              : QFileInfo(floppy->text().trimmed()).absolutePath(),
+				                     game_info::apple2, this);
 
-				if (!chosen.isEmpty())
-					floppy->setText(chosen);
+				if (library.exec() == QDialog::Accepted)
+					floppy->setText(library.chosen());
 			});
 			row->addWidget(browse);
 		}
@@ -306,6 +363,10 @@ new_machine_dialog::new_machine_dialog(const QString &hull_path, const QStringLi
 	form->addRow(QStringLiteral("&Backend:"), backend);
 	form->addRow(QStringLiteral("&Installer disc:"), installer_row);
 	qobject_cast<QLabel *>(form->labelForField(installer_row))->setBuddy(installer);
+	form->addRow(tr("Ga&me:"), game_row);
+	qobject_cast<QLabel *>(form->labelForField(game_row))->setBuddy(game);
+	form->addRow(QString(), game_about);
+	form->addRow(QString(), copy_game);
 	form->addRow(QStringLiteral("Flopp&y:"), floppy_row);
 	qobject_cast<QLabel *>(form->labelForField(floppy_row))->setBuddy(floppy);
 	form->addRow(QStringLiteral("&Guest:"), guest);
@@ -333,12 +394,19 @@ new_machine_dialog::new_machine_dialog(const QString &hull_path, const QStringLi
 		const bool apple = backend->currentData().toString() == QStringLiteral("apple2");
 
 		form->setRowVisible(floppy_row, apple);
-		form->setRowVisible(command, !pc && !apple);
+		/* A console's game its own row, its folder and file name made
+		 * from it: no source or command to type. */
+		form->setRowVisible(game_row, nes);
+		form->setRowVisible(game_about, nes);
+		form->setRowVisible(copy_game, nes);
+		if (nes)
+			form->setRowVisible(source, false);
+		form->setRowVisible(command, !pc && !apple && !nes);
 		form->setRowVisible(overlay, !pc && !nes && !apple &&
 		                             backend->currentData().toString() != QStringLiteral("mobile"));
-		form->setRowVisible(ssh, !pc && !nes && backend->currentData().toString() != QStringLiteral("mobile"));
-		form->setRowVisible(gpu, !apple);
-		form->setRowVisible(sound, !apple);
+		form->setRowVisible(ssh, !pc && backend->currentData().toString() != QStringLiteral("mobile"));
+		form->setRowVisible(gpu, !apple && !nes);
+		form->setRowVisible(sound, !apple && !nes);
 		if ((nes || apple) && screen->currentData().toString().isEmpty())
 			screen->setCurrentIndex(screen->findData(QStringLiteral("window")));
 		if (pc && disk->value() == 0 && installer->text().isEmpty())
@@ -440,12 +508,20 @@ new_machine_dialog::new_machine_dialog(const QString &hull_path, const QStringLi
 	auto phone_hide = [this, form]() {
 		const bool phone = backend->currentData().toString() == QStringLiteral("mobile");
 
-		form->setRowVisible(gpu, !phone);
-		form->setRowVisible(sound, !phone);
+		/* A played console's screen is its program's, sound and all; it
+		 * has no overlay; and SSH is its door, the game on a terminal. */
+		const bool played = backend->currentData().toString() == QStringLiteral("nes") ||
+		                    backend->currentData().toString() == QStringLiteral("genesis") ||
+		                    backend->currentData().toString() == QStringLiteral("apple2");
+
+		form->setRowVisible(gpu, !phone && !played);
+		form->setRowVisible(sound, !phone && !played);
 		const bool pc = is_pc_backend(backend->currentData().toString());
 
-		form->setRowVisible(overlay, !phone && !pc);
+		form->setRowVisible(overlay, !phone && !pc && !played);
 		form->setRowVisible(ssh, !phone && !pc);
+		ssh->setText(played ? tr("&SSH into it: `ssh NAME.hull` plays it on a terminal")
+		                    : QStringLiteral("&SSH into it (hull ssh)"));
 		if (phone) {
 			gpu->setCurrentIndex(0);
 			sound->setChecked(false);
@@ -602,6 +678,38 @@ void new_machine_dialog::accept()
 	machine.display = screen->currentData().toString();
 	machine.gpu = gpu->currentData().toString();
 	machine.sound = sound->isChecked();
+	/* A console's game: its folder the source, its file the command; or a
+	 * copy in the machine's own folder, ./game. */
+	QString copy_from;
+
+	if (machine.backend == QStringLiteral("nes") || machine.backend == QStringLiteral("genesis")) {
+		const QString   chosen = game->text().trimmed();
+		const game_info info = read_game(chosen);
+
+		machine.overlay = false;
+		machine.memory.clear();
+		machine.cpus = 0;
+		machine.gpu.clear();
+		machine.sound = false;
+		if (chosen.isEmpty()) {
+			problem->setText(tr("Choose the game it plays"));
+			game->setFocus();
+			return;
+		}
+		if (info.kind == game_info::none || info.backend() != machine.backend) {
+			problem->setText(tr("%1 is not a game the %2 backend plays").arg(chosen, machine.backend));
+			return;
+		}
+		const QFileInfo file(chosen);
+
+		machine.command = { info.inner.isEmpty() ? file.fileName() : info.inner };
+		if (!info.inner.isEmpty() || copy_game->isChecked()) {
+			machine.source = QStringLiteral("dir:./game");
+			copy_from = file.absoluteFilePath();
+		} else {
+			machine.source = QStringLiteral("dir:") + file.absolutePath();
+		}
+	}
 	if (machine.backend == QStringLiteral("apple2")) {
 		/* Its hidden rows, whatever was in them before apple2 was chosen;
 		 * its sound comes with its window. */
@@ -651,6 +759,31 @@ void new_machine_dialog::accept()
 		problem->setText(QStringLiteral("%1 could not be made").arg(dir));
 		return;
 	}
+	/* The game's copy first, the planner reading the folder it names. */
+	const game_info copy_info = copy_from.isEmpty() ? game_info() : read_game(copy_from);
+	const QString   copied = copy_from.isEmpty() ? QString()
+	                         : dir + QStringLiteral("/game/") +
+	                               (copy_info.inner.isEmpty() ? QFileInfo(copy_from).fileName() : copy_info.inner);
+	auto undo_copy = [copied, dir]() {
+		if (!copied.isEmpty()) {
+			QFile::remove(copied);
+			QDir().rmdir(dir + QStringLiteral("/game"));
+		}
+	};
+
+	if (!copied.isEmpty()) {
+		QString why_not;
+
+		if (QFileInfo::exists(copied) || !QDir().mkpath(dir + QStringLiteral("/game")) ||
+		    (copy_info.inner.isEmpty() ? !QFile::copy(copy_from, copied)
+		                               : !extract_game(copy_from, copy_info.inner, copied, &why_not))) {
+			problem->setText(why_not.isEmpty() ? tr("%1 could not be copied to %2").arg(copy_from, copied)
+			                                   : tr("%1 could not be unzipped: %2").arg(copy_from, why_not));
+			QDir().rmdir(dir + QStringLiteral("/game"));
+			QDir().rmdir(dir);
+			return;
+		}
+	}
 	/* Only what the planner takes every field of: a choice its engine
 	 * does not have -- a screen a container cannot show -- said here, with
 	 * nothing made, rather than at Start. A planner that cannot be asked
@@ -666,6 +799,7 @@ void new_machine_dialog::accept()
 			refused = planner_refusals(hull, text, dir, &asked);
 		else if (!problem->text().isEmpty()) {
 			/* The pull's own failure, kept on screen. */
+			undo_copy();
 			QDir().rmdir(dir);
 			return;
 		}
@@ -674,6 +808,7 @@ void new_machine_dialog::accept()
 	if (asked && !refused.isEmpty()) {
 		problem->setText(QStringLiteral("Its engine does not take this: %1")
 		                     .arg(refused.join(QStringLiteral("; "))));
+		undo_copy();
 		QDir().rmdir(dir);
 		return;
 	}
@@ -718,6 +853,7 @@ void new_machine_dialog::accept()
 	    out.write(text.toUtf8()) != text.toUtf8().size() || !out.flush()) {
 		problem->setText(QStringLiteral("%1: %2").arg(path, out.errorString()));
 		out.remove();
+		undo_copy();
 		if (machine.disk_gigabytes > 0)
 			QFile::remove(disk_path);
 		return;
@@ -725,4 +861,32 @@ void new_machine_dialog::accept()
 	out.close();
 	file = path;
 	QDialog::accept();
+}
+
+void new_machine_dialog::choose_game()
+{
+	const QString given = game->text().trimmed();
+	game_browser  library(given.isEmpty() ? QString() : QFileInfo(given).absolutePath(), game_info::none, this);
+
+	if (library.exec() != QDialog::Accepted)
+		return;
+	set_game(library.chosen());
+}
+
+void new_machine_dialog::set_game(const QString &path)
+{
+	const game_info info = read_game(path);
+
+	/* An Apple II's disk: its own backend and row, its name as a game's. */
+	if (info.kind == game_info::apple2) {
+		backend->setCurrentIndex(backend->findData(QStringLiteral("apple2")));
+		floppy->setText(path);
+		if (!name->isModified()) {
+			name->setText(game_machine_name(info.title));
+			if (!folder->isModified())
+				folder->setText(machines_home() + QLatin1Char('/') + name->text());
+		}
+		return;
+	}
+	game->setText(path);
 }

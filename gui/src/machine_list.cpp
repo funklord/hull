@@ -541,7 +541,10 @@ QString spec_text(const new_machine &machine, QString *why)
 	}
 	/* Not a phone's: its name is its build's, which the planner holds
 	 * it to, and its folder names it in the list (machine_id_of). */
-	if (!machine.hostname.isEmpty() && machine.backend != QStringLiteral("mobile"))
+	/* Nor a played console's, which has none: its folder names it. */
+	if (!machine.hostname.isEmpty() && machine.backend != QStringLiteral("mobile") &&
+	    machine.backend != QStringLiteral("nes") && machine.backend != QStringLiteral("genesis") &&
+	    machine.backend != QStringLiteral("apple2"))
 		text += QStringLiteral("  (hostname %1)\n").arg(quoted(machine.hostname, &ok));
 	if (!machine.backend.isEmpty())
 		text += QStringLiteral("  (backend %1)\n").arg(machine.backend);
