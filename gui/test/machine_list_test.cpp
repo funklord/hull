@@ -86,6 +86,13 @@ int main(int argc, char **argv)
 	check(hostname_in(QStringLiteral("(machine (source \"dir:.\") (hostname \"gui-a\") (x y))")) ==
 	          QStringLiteral("gui-a"),
 	      "hostname read from a resolved line");
+	check(names_in(QStringLiteral("(machine (lines \"modem\" (printer (port 3)) \"modem\") "
+	                              "(segments \"lan\"))"), QStringLiteral("lines")) ==
+	          QStringList({ QStringLiteral("modem"), QStringLiteral("printer") }),
+	      "serial lines read from a resolved line, bare or with a port, each once");
+	check(segments_in(QStringLiteral("(machine (lines \"modem\") (segments \"lan\" (wan (subnet \"x\"))))")) ==
+	          QStringList({ QStringLiteral("lan"), QStringLiteral("wan") }),
+	      "segments read beside lines, not taking theirs");
 
 	/* Written, then read back by the real planner. */
 	QDir().mkpath(scratch + QStringLiteral("/plain/rootfs"));

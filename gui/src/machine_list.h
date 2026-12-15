@@ -86,8 +86,10 @@ QString spec_with(const QString &text, const QStringList &path, const QString &v
 /* The hostname a `hull plan --resolved` line says, "" where none. */
 QString hostname_in(const QString &resolved);
 
-/* The segments a `hull plan --resolved` line names, `(segments "a" (b
- * ...))`, each once, in order; none where it names none. */
+/* The names a `hull plan --resolved` line's form `key` holds, as
+ * `(segments "a" (b ...))` or `(lines "a" (b (port 3)))`, each once, in
+ * order; none where it has no such form. */
+QStringList names_in(const QString &resolved, const QString &key);
 QStringList segments_in(const QString &resolved);
 
 /* A machine as New writes it: each field left empty, 0 or false is left

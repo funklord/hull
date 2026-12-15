@@ -629,7 +629,12 @@ QString spec_text(const new_machine &machine, QString *why)
 
 QStringList segments_in(const QString &resolved)
 {
-	const int   start = resolved.indexOf(QStringLiteral("(segments "));
+	return names_in(resolved, QStringLiteral("segments"));
+}
+
+QStringList names_in(const QString &resolved, const QString &key)
+{
+	const int   start = resolved.indexOf(QLatin1Char('(') + key + QLatin1Char(' '));
 	QStringList names;
 	int         depth = 0;
 

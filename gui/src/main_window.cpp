@@ -1201,6 +1201,7 @@ void main_window::show_details()
 		const QString     nic = value({ QStringLiteral("tuning"), QStringLiteral("pc"), QStringLiteral("nic") });
 		const QStringList ports = spec_forms(spec, { QStringLiteral("ports") });
 		const QStringList segments = segments_in(spec);
+		const QStringList lines = names_in(spec, QStringLiteral("lines"));
 		QStringList       shown;
 
 		for (const QString &p : ports) {
@@ -1211,12 +1212,14 @@ void main_window::show_details()
 			                                          proto.isEmpty() ? QString()
 			                                                          : QLatin1Char('/') + proto);
 		}
-		if (!network.isEmpty() || !nic.isEmpty() || !shown.isEmpty() || !segments.isEmpty()) {
+		if (!network.isEmpty() || !nic.isEmpty() || !shown.isEmpty() || !segments.isEmpty() ||
+		    !lines.isEmpty()) {
 			section("Network");
 			line("Network", network);
 			line("Card", nic);
 			line("Ports", shown.join(QStringLiteral(", ")));
 			line("Segments", segments.join(QStringLiteral(", ")));
+			line("Serial lines", lines.join(QStringLiteral(", ")));
 		}
 	}
 	if (!r.accepted.isEmpty()) {
