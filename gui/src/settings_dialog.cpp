@@ -442,6 +442,19 @@ settings_dialog::settings_dialog(const QString &file_path, bool pc, const QStrin
 		                  : QStringList{ QStringLiteral("true"), QStringLiteral("false") },
 		    false, false);
 	}
+	/* What the machine does when the run that started it goes -- hull-gui
+	 * quitting, or `hull run` killed: stopped, the default, or kept
+	 * running in hull's core. A phone's is its owner's, and takes
+	 * neither. Last, after SSH, so the fields before it keep their
+	 * order. */
+	if (!phone) {
+		page(QStringLiteral("System"));
+		add(tr("On &disconnect:"), { QStringLiteral("on_disconnect") },
+		    { QStringLiteral("stop"), QStringLiteral("keep") }, false, false);
+		fields.last().box->setToolTip(tr("When hull-gui quits or the run that started the machine "
+		                                 "ends: stop the machine (Default), or keep it running in "
+		                                 "hull's core until it is stopped or the core ends"));
+	}
 	for (int i = pages->count() - 1; i >= 0; i--)
 		if (pages->widget(i)->findChildren<QWidget *>().isEmpty())
 			delete pages->widget(i);

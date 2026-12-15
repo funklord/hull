@@ -281,6 +281,46 @@ int main(int argc, char **argv)
 		check(!labels.contains(QStringLiteral("SSH")) && !labels.contains(QStringLiteral("Hostname")),
 		      "a DOS PC has no SSH or hostname", list(labels));
 	}
+	/* On disconnect: keep written as chosen, on a DOS PC as on any
+	 * machine whose engine the core holds; Default then takes the key
+	 * away, the machine following the build's default again. A phone's
+	 * is its owner's, and has none. */
+	{
+		const QString path = write(dir, QStringLiteral("dos3"),
+		                           QStringLiteral("(machine (backend dosbox) (source \"dir:./c\"))\n"));
+		{
+			settings_dialog dialog(path, false, hull);
+			QComboBox      *kept = field(dialog, QStringLiteral("On disconnect"));
+
+			check(kept != nullptr && kept->findText(QStringLiteral("keep")) > 0 &&
+			          kept->findText(QStringLiteral("stop")) > 0,
+			      "a DOS PC offers keep and stop on disconnect", list(offered(dialog)));
+			if (kept != nullptr) {
+				kept->setCurrentIndex(kept->findText(QStringLiteral("keep")));
+				dialog.accept();
+			}
+		}
+		check(read(path).contains(QStringLiteral("(on_disconnect keep)")), "keep is written", read(path));
+		{
+			settings_dialog dialog(path, false, hull);
+			QComboBox      *kept = field(dialog, QStringLiteral("On disconnect"));
+
+			check(kept != nullptr && kept->currentText() == QStringLiteral("keep"), "and shown again");
+			if (kept != nullptr) {
+				kept->setCurrentIndex(0);
+				dialog.accept();
+			}
+		}
+		check(!read(path).contains(QStringLiteral("on_disconnect")), "Default takes it away", read(path));
+	}
+	{
+		const QString path = write(dir, QStringLiteral("phone"),
+		                           QStringLiteral("(machine (backend mobile) (source \"phone:serial\"))\n"));
+		settings_dialog dialog(path, false, hull);
+
+		check(!offered(dialog).contains(QStringLiteral("On disconnect")),
+		      "a phone has no on-disconnect choice", list(offered(dialog)));
+	}
 
 	/* A PC: its 3D beside its card, sound and chipset. */
 	{
