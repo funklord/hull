@@ -35,10 +35,24 @@
  * or (error "why") and exit status 1, then requests:
  *
  *   (frame) (frames N)       run one frame, or N, the whole machine;
- *                            (ok CYCLES), the 68000's clocks from power-on
+ *                            (ok CYCLES), the 68000's clocks from power-on;
+ *                            a frame stopped in by (until) is finished, as
+ *                            the first
  *   (step) (step N)          run the 68000 alone for N instructions (1),
  *                            against the bus as it stands, the VDP and the
- *                            Z80 waiting; answers as (cpu) does
+ *                            Z80 waiting; answers as (cpu) does. Stopped
+ *                            inside a frame by (until), it runs on inside
+ *                            it, the whole machine with it; (limit N)
+ *                            after 600 frames that ran none of them
+ *   (until PC [MAX])         run the whole machine until the 68000 is about
+ *   (until (PC ...) [MAX])   to execute an instruction at PC (or one of up
+ *                            to 16), stopped there inside the frame, where
+ *                            (cpu), (cpu set), (memory) and (poke) act and
+ *                            (frames) or (until) carry on: (reached
+ *                            CYCLES), the list form (reached PC CYCLES); or
+ *                            after MAX frames (600) have ended, (limit
+ *                            MAX). (save) and (load) wait for the frame's
+ *                            end, which no state holds
  *   (pad PORT BUTTON ...)    PORT 1 or 2 holds those buttons, of up down
  *                            left right a b c start x y z mode; none lets
  *                            go. (pad PORT N) holds N's bits, up 1 down 2
@@ -141,6 +155,8 @@
 #include <stdlib.h>
 #include <string.h>
 #include <strings.h>
+#include <sys/mman.h>
+#include <ucontext.h>
 #include <unistd.h>
 
 #ifndef HULL_VERSION
@@ -211,6 +227,7 @@ typedef struct entry {
 #define LOG_CAPACITY (1u << 18)
 
 static entry   *log_entries;
+static int      logging;    /* (log on): the hook is set for stops too, so it asks */
 static size_t   log_count;
 static uint64_t log_dropped;
 static int      log_regs;
@@ -222,6 +239,8 @@ static void record(char kind, int width, unsigned address, unsigned value)
 {
 	entry *e;
 
+	if (!logging)
+		return;
 	if (log_count == LOG_CAPACITY) {
 		log_dropped++;
 		return;
@@ -237,10 +256,15 @@ static void record(char kind, int width, unsigned address, unsigned value)
 		memcpy(e->regs, at_regs, sizeof e->regs);
 }
 
+static void stop_here(unsigned address);
+
 static void hook(hook_type_t type, int width, unsigned int address, unsigned int value)
 {
 	switch (type) {
 	case HOOK_M68K_E:
+		stop_here(address);
+		if (!logging)
+			break;
 		at_pc    = address;
 		at_cycle = master_now();
 		if (log_regs) {
@@ -432,16 +456,113 @@ static int disc_tracks(void)
 	return n;
 }
 
-static void run_frames(unsigned long long n)
+static void run_frame(void)
 {
-	for (unsigned long long i = 0; i < n; i++) {
-		static int16_t samples[2 * 4096];
+	static int16_t samples[2 * 4096];
 
-		system_frame_gen(0);
-		frames_master += mcycles_vdp;
-		/* The sound is mixed, and dropped: nobody listens here. */
-		audio_update(samples);
+	system_frame_gen(0);
+	frames_master += mcycles_vdp;
+	/* The sound is mixed, and dropped: nobody listens here. */
+	audio_update(samples);
+}
+
+/* --- stopping inside a frame: (until) ------------------------------------ */
+
+/* As hull-32x's (sega32x/main.c): the frames run in a context of their
+ * own, on a stack of their own, so the 68000's execution hook can stop
+ * the machine between two instructions anywhere in a frame and the next
+ * request that runs it carry on from there. Where a frame stands is in
+ * Genesis Plus GX's frame function's locals, which no state holds, so a
+ * frame stopped in is finished before (save) or (load). --window runs as
+ * it did. (step) from a frame's end runs the instruction outside any
+ * frame, as it always has, respec's traces being made so; from a stop it
+ * goes on inside the frame. */
+#define FRAMES_STACK (8u << 20)
+
+static ucontext_t requests_context, frames_context;
+static void      *frames_stack;
+static int        in_frame;        /* stopped inside one */
+static int        frame_ended;
+static uint64_t   fired;           /* the hook's calls, one before each instruction */
+static uint64_t   stop_at;         /* (step) from a stop: the call to stop at; 0 none */
+static uint64_t   fired_master;    /* the master clock at the last call */
+static unsigned   until_pc[16];
+static int        until_count;
+static unsigned   reached;
+
+/* The hook is set while something needs it: the log, or a stop. */
+static void hook_needed(void)
+{
+	set_cpu_hook(logging || stop_at != 0 || until_count > 0 ? hook : NULL);
+}
+
+static void stop_here(unsigned address)
+{
+	unsigned pc = address & 0xFFFFFFu;
+	uint64_t now = master_now();
+	int      stop = 0;
+
+	fired++;
+	if (stop_at != 0 && fired == stop_at) {
+		stop      = 1;
+		last_took = (unsigned)((now - fired_master) / MASTER_PER_CPU);
 	}
+	fired_master = now;
+	for (int i = 0; !stop && i < until_count; i++)
+		if (until_pc[i] == pc) {
+			stop    = 1;
+			reached = pc;
+		}
+	if (!stop || frames_stack == NULL)
+		return;
+	frame_ended = 0;
+	swapcontext(&frames_context, &requests_context);
+}
+
+static void frames_loop(void)
+{
+	for (;;) {
+		run_frame();
+		frame_ended = 1;
+		swapcontext(&frames_context, &requests_context);
+	}
+}
+
+/* The machine run until the frame under way ends, 1, or a stop is met
+ * inside it, 0; -1 where the frames' stack cannot be had. */
+static int run_on(void)
+{
+	if (frames_stack == NULL) {
+		void *stack = mmap(NULL, FRAMES_STACK, PROT_READ | PROT_WRITE,
+		                   MAP_PRIVATE | MAP_ANONYMOUS | MAP_STACK, -1, 0);
+
+		if (stack == MAP_FAILED) {
+			SAY("error", "no stack of %u bytes for the frames: %s", FRAMES_STACK, strerror(errno));
+			return -1;
+		}
+		getcontext(&frames_context);
+		frames_context.uc_stack.ss_sp   = stack;
+		frames_context.uc_stack.ss_size = FRAMES_STACK;
+		frames_context.uc_link          = NULL;
+		makecontext(&frames_context, frames_loop, 0);
+		frames_stack = stack;
+	}
+	hook_needed();
+	frame_ended = 0;
+	swapcontext(&requests_context, &frames_context);
+	in_frame = !frame_ended;
+	return frame_ended;
+}
+
+/* N frames; a frame stopped in is finished, as the first. 0, or -1. */
+static int run_frames(unsigned long long n)
+{
+	stop_at     = 0;
+	until_count = 0;
+	for (unsigned long long i = 0; i < n; i++)
+		if (run_on() < 0)
+			return -1;
+	return 0;
 }
 
 static const char *const reg_names[] = { "d0", "d1", "d2", "d3", "d4", "d5", "d6", "d7",
@@ -702,7 +823,10 @@ static int answer(request *r)
 			reply_error("(frames N)");
 			return 0;
 		}
-		run_frames(a);
+		if (run_frames(a) != 0) {
+			reply_error("the frames cannot be run: no stack for them");
+			return 0;
+		}
 		printf("(ok %llu)\n", (unsigned long long)(master_now() / MASTER_PER_CPU));
 	} else if (strcmp(word, "step") == 0) {
 		a = 1;
@@ -710,13 +834,80 @@ static int answer(request *r)
 			reply_error("(step) or (step N)");
 			return 0;
 		}
-		for (unsigned long long i = 0; i < a; i++) {
-			uint64_t before = master_now();
+		if (in_frame) {
+			/* From a stop, inside the frame: the instruction there is the
+			 * first; 600 frames' ends running none of them is said. */
+			unsigned long long ended = 0;
+			int                got;
 
-			m68k_run((unsigned)m68k.cycles + 1u);
-			last_took = (unsigned)((master_now() - before) / MASTER_PER_CPU);
+			stop_at     = fired + a;
+			until_count = 0;
+			while ((got = run_on()) == 1 && ++ended < 600)
+				;
+			stop_at = 0;
+			hook_needed();
+			if (got == 1) {
+				SAY("warning", "(step %llu) ran 600 frames without the 68000 running them", a);
+				printf("(limit %llu)\n", ended);
+				return 0;
+			}
+		} else {
+			for (unsigned long long i = 0; i < a; i++) {
+				uint64_t before = master_now();
+
+				m68k_run((unsigned)m68k.cycles + 1u);
+				last_took = (unsigned)((master_now() - before) / MASTER_PER_CPU);
+			}
 		}
 		put_cpu();
+	} else if (strcmp(word, "until") == 0) {
+		/* (until PC [MAX]) or (until (PC ...) [MAX]): run until the 68000
+		 * is about to execute an instruction at one of them, stopped there
+		 * inside the frame, or MAX frames (600) have ended. */
+		unsigned long long max = 600, ended = 0;
+		int                listed = n >= 1 && strcmp(arg[0], "(") == 0;
+		int                i = listed ? 1 : 0;
+		int                got;
+
+		until_count = 0;
+		while (i < n && strcmp(arg[i], ")") != 0 && (listed || i == 0)) {
+			if (number(arg[i], &a) != 0 || a > 0xFFFFFFull || until_count == 16) {
+				until_count = 0;
+				reply_error("(until PC [MAX]) or (until (PC ...) [MAX]), up to 16 of the 68000's addresses");
+				return 0;
+			}
+			until_pc[until_count++] = (unsigned)a;
+			i++;
+		}
+		if (listed && (i >= n || strcmp(arg[i], ")") != 0))
+			until_count = 0;
+		i += listed;
+		if (until_count > 0 && i < n && (i != n - 1 || number(arg[i], &max) != 0 || max == 0))
+			until_count = 0;
+		if (until_count == 0) {
+			reply_error("(until PC [MAX]) or (until (PC ...) [MAX]), MAX frames from 1");
+			return 0;
+		}
+		stop_at = 0;
+		while ((got = run_on()) == 1 && ++ended < max)
+			;
+		until_count = 0;
+		hook_needed();
+		if (got < 0) {
+			reply_error("the frames cannot be stopped inside: no stack for them");
+		} else if (got == 1) {
+			SAY("debug", "no address reached in %llu frames", ended);
+			printf("(limit %llu)\n", ended);
+		} else {
+			SAY("debug", "the 68000 reached %u after %llu frames' ends", reached, ended);
+			if (listed)
+				printf("(reached %u %llu)\n", reached, (unsigned long long)(master_now() / MASTER_PER_CPU));
+			else
+				printf("(reached %llu)\n", (unsigned long long)(master_now() / MASTER_PER_CPU));
+		}
+	} else if ((strcmp(word, "save") == 0 || strcmp(word, "load") == 0) && in_frame) {
+		/* Where a frame stands is no state's: finished first. */
+		reply_error("the machine is stopped inside a frame, which no state holds: (frames 1) ends it");
 	} else if (strcmp(word, "cpu") == 0 && n == 0) {
 		put_cpu();
 	} else if (strcmp(word, "cpu") == 0 && n == 1 && strcmp(arg[0], "sub") == 0) {
@@ -796,11 +987,13 @@ static int answer(request *r)
 				reply_error("out of memory for the log");
 				return 0;
 			}
-			set_cpu_hook(hook);
+			logging = 1;
+			hook_needed();
 			SAY("info", "logging writes%s, at most %u held", log_regs ? " and registers" : "",
 			    LOG_CAPACITY);
 		} else if (n == 1 && strcmp(arg[0], "off") == 0) {
-			set_cpu_hook(NULL);
+			logging = 0;
+			hook_needed();
 		} else {
 			reply_error("(log on), (log on regs) or (log off)");
 			return 0;

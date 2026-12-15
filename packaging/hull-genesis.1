@@ -52,7 +52,8 @@ for Mode.
 .PP
 Without it, it reads one request per line on standard input and answers each with
 one s-expression on standard output: run frames, hold the pads' buttons,
-step the 68000 an instruction at a time with the clocks each took, read
+step the 68000 an instruction at a time with the clocks each took, run
+until it reaches an address, stopped there inside the frame, read
 and set its registers, read the cartridge's ROM, work RAM, VRAM, CRAM,
 VSRAM and the Z80's RAM in the machine's own byte order, poke the ROM and
 the RAMs, log every write the 68000 makes and every write to the VDP's

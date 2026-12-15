@@ -289,6 +289,41 @@ print(px[at:at + 3].hex())' "$dir/cd.ppm" 2>&1)
 cases=$((cases + 1))
 [ ! -e "$dir/mcd/disc.brm" ] || fail "an untouched backup RAM is written" "$(ls -l "$dir/mcd")"
 
+# (until), respec's ask: the counter loop's addq at $242 reached, the
+# counter read there and the next arrival 30 clocks on (addq 20, bra 10);
+# a step from that stop, inside the frame, to the bra; no state of a frame
+# stopped in; a list of addresses answered with the one reached; MAX
+# frames given up on; and the log holding the loop's write between two
+# arrivals.
+out=$(printf '%s\n' '(until 578)' '(memory ram 2 2)' '(until 578)' '(memory ram 2 2)' '(step)' '(save)' \
+	'(until (584 9999) 3)' '(until (9999) 2)' '(frames 1)' '(log on)' '(until 578)' '(until 578)' '(drain)' \
+	'(until 578 0)' |
+	timeout 30 "$genesis" "$dir/test.md" 2> /dev/null | tail -n +2)
+gline() { printf '%s\n' "$out" | sed -n "$1p"; }
+first=$(gline 1 | sed -n 's/^(reached \([0-9]*\))$/\1/p')
+second=$(gline 3 | sed -n 's/^(reached \([0-9]*\))$/\1/p')
+cases=$((cases + 1))
+[ -n "$first" ] && [ "$(gline 2)" = '(memory "0000")' ] || fail "(until PC) stops before the instruction there runs" "$out"
+cases=$((cases + 1))
+[ -n "$second" ] && [ $((second - first)) -eq 30 ] && [ "$(gline 4)" = '(memory "0001")' ] ||
+	fail "and the next (until) one turn of the loop on, 30 clocks" "$out"
+cases=$((cases + 1))
+# 20 clocks, or 22 where the 68000's refresh delay falls in it.
+gline 5 | grep -Eq '\(pc 584\) .*\(last 2[02]\)\)$' || fail "(step) from a stop runs the addq, 20 clocks, inside the frame" "$(gline 5)"
+cases=$((cases + 1))
+gline 6 | grep -q 'stopped inside a frame' || fail "no state of a frame stopped in" "$(gline 6)"
+cases=$((cases + 1))
+gline 7 | grep -Eq '^\(reached 584 [0-9]+\)$' || fail "(until (PC ...)) says which was reached" "$(gline 7)"
+cases=$((cases + 1))
+gline 8 | grep -q '^(limit 2)$' || fail "(until (PC) MAX) gives up after MAX frames" "$(gline 8)"
+cases=$((cases + 1))
+gline 9 | grep -Eq '^\(ok [0-9]+\)$' && gline 10 | grep -q '^(ok)$' || fail "(frames 1) and (log on) after" "$out"
+cases=$((cases + 1))
+gline 13 | grep -Eq '^\(writes \(dropped 0\) \(w 578 16711682 [0-9]+ 2 [0-9]+\)\)$' ||
+	fail "the log holds the loop's one write between two arrivals" "$(gline 13)"
+cases=$((cases + 1))
+gline 14 | grep -q 'MAX frames from 1' || fail "a MAX of 0 is refused" "$(gline 14)"
+
 # The 32X, hull-32x over PicoDrive, where it is given: a cartridge of the
 # test's own (sega32x_rom.py) whose master SH-2 writes $CAFEF00D to
 # SDRAM $06001000 and waits at $06000006, no BIOS needed.
