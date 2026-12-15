@@ -262,64 +262,76 @@ void play_view::listen_to_terminal()
 void play_view::read_sound()
 {
 	heard += listen->readAllStandardOutput();
-#ifdef HULL_QTTY
-	/* To the terminal: its stream opened at the sound's own rate, then
-	 * whole frames offered as they come; what qtty does not take, a
-	 * second and more ahead, is dropped rather than left to lag. */
-	if (speaker == nullptr) {
-		if (!heard_header) {
-			const qsizetype end = heard.indexOf('\n');
-			if (end < 0)
-				return;
-			const QList<QByteArray> words = heard.left(end).split(' ');
-			bool                    ok = false;
-			const int               rate = words.size() == 6 ? words[3].toInt(&ok) : 0;
-			if (!ok || words[1] != "sound" || words[4] != "2" || words[5] != "s16le" ||
-			    (terminal_stream = Qtty::audio_open(rate, 2)) == 0) {
-				listen->kill();
-				return;
-			}
-			heard.remove(0, end + 1);
-			heard_header = true;
-		}
-		const qsizetype whole = heard.size() / 4 * 4;
-		if (whole > 0)
-			Qtty::audio_write(terminal_stream, heard.left(whole));
-		heard.remove(0, whole);
-		return;
-	}
-#endif
-	auto *pcm = static_cast<snd_pcm_t *>(speaker);
 	if (!heard_header) {
 		const qsizetype end = heard.indexOf('\n');
 		if (end < 0)
 			return;
-		/* "PROGRAM sound 1 RATE 2 s16le", a tenth of a second of delay
-		 * past the frames' own jitter. */
+		/* "PROGRAM sound 2 RATE 2 s16le", then blocks (play/serve.h). */
 		const QList<QByteArray> words = heard.left(end).split(' ');
 		bool                    ok = false;
 		const unsigned          rate = words.size() == 6 ? words[3].toUInt(&ok) : 0u;
-		if (!ok || words[1] != "sound" || words[2] != "1" || words[4] != "2" || words[5] != "s16le" ||
-		    (words[0] != "hull-nes" && words[0] != "hull-apple2" && words[0] != "hull-genesis" &&
-		     words[0] != "hull-32x") ||
-		    rate < 8000 || rate > 192000 ||
-		    snd_pcm_set_params(pcm, SND_PCM_FORMAT_S16_LE, SND_PCM_ACCESS_RW_INTERLEAVED, 2, rate, 1,
-		                       100000) != 0) {
+		bool                    opened = false;
+		if (ok && words[1] == "sound" && words[2] == "2" && words[4] == "2" && words[5] == "s16le" &&
+		    (words[0] == "hull-nes" || words[0] == "hull-apple2" || words[0] == "hull-genesis" ||
+		     words[0] == "hull-32x") &&
+		    rate >= 8000 && rate <= 192000) {
+#ifdef HULL_QTTY
+			/* To the terminal, under qtty: its stream at the sound's own
+			 * rate. */
+			if (speaker == nullptr)
+				opened = (terminal_stream = Qtty::audio_open(int(rate), 2)) != 0;
+			else
+#endif
+			/* A tenth of a second of delay past the frames' own jitter. */
+			opened = snd_pcm_set_params(static_cast<snd_pcm_t *>(speaker), SND_PCM_FORMAT_S16_LE,
+			                            SND_PCM_ACCESS_RW_INTERLEAVED, 2, rate, 1, 100000) == 0;
+		}
+		if (!opened) {
 			listen->kill();
 			return;
 		}
 		heard.remove(0, end + 1);
 		heard_header = true;
 	}
-	/* Whole frames of samples, and only what the device has room for:
-	 * behind, it drops rather than lags; an underrun is recovered. */
-	const snd_pcm_uframes_t frames = static_cast<snd_pcm_uframes_t>(heard.size() / 4);
-	if (frames > 0) {
-		snd_pcm_sframes_t wrote = snd_pcm_writei(pcm, heard.constData(), frames);
-		if (wrote == -EPIPE || wrote == -ESTRPIPE)
-			snd_pcm_recover(pcm, static_cast<int>(wrote), 1);
+	/* Each whole block: where its frame's sound starts noted, then its
+	 * samples given out. Behind, the speaker or qtty takes less, and the
+	 * rest is dropped rather than left to lag; what was taken is the
+	 * clock the pictures are held to. */
+	qsizetype at = 0;
+	while (heard.size() - at >= 12) {
+		const auto *head = reinterpret_cast<const uchar *>(heard.constData() + at);
+		quint64     number = 0;
+		quint32     count = 0;
+		for (int i = 0; i < 8; i++)
+			number |= quint64(head[i]) << (8 * i);
+		for (int i = 0; i < 4; i++)
+			count |= quint32(head[8 + i]) << (8 * i);
+		if (heard.size() - at - 12 < qsizetype(count) * 4)
+			break;
+		const char *pcm_bytes = heard.constData() + at + 12;
+		sound_starts.insert(number, given);
+		while (sound_starts.size() > 240)
+			sound_starts.erase(sound_starts.begin());
+		per_frame = count;
+		qint64 took = 0;
+#ifdef HULL_QTTY
+		if (speaker == nullptr) {
+			took = Qtty::audio_write(terminal_stream, QByteArray::fromRawData(pcm_bytes, qsizetype(count) * 4)) / 4;
+		} else
+#endif
+		if (count > 0) {
+			auto             *pcm = static_cast<snd_pcm_t *>(speaker);
+			snd_pcm_sframes_t wrote = snd_pcm_writei(pcm, pcm_bytes, count);
+			if (wrote == -EPIPE || wrote == -ESTRPIPE) {
+				snd_pcm_recover(pcm, static_cast<int>(wrote), 1);
+				wrote = snd_pcm_writei(pcm, pcm_bytes, count);
+			}
+			took = wrote > 0 ? qint64(wrote) : 0;
+		}
+		given += took;
+		at += 12 + qsizetype(count) * 4;
 	}
-	heard.remove(0, heard.size() / 4 * 4);
+	heard.remove(0, at);
 }
 
 void play_view::read_frames()
@@ -329,7 +341,8 @@ void play_view::read_frames()
 		const qsizetype end = pending.indexOf('\n');
 		if (end < 0)
 			return;
-		/* "hull-nes view 1 256 240 rgb", or hull-apple2's with its size. */
+		/* "hull-nes view 2 256 240 rgb", or hull-apple2's with its size:
+		 * then each frame after its number (play/serve.h). */
 		const QList<QByteArray> words = pending.left(end).split(' ');
 		bool                    w_ok = false, h_ok = false;
 		if (words.size() == 6) {
@@ -338,7 +351,7 @@ void play_view::read_frames()
 		}
 		machine = words.value(0) == "hull-nes" ? nes : words.value(0) == "hull-apple2" ? apple2 :
 		          words.value(0) == "hull-genesis" || words.value(0) == "hull-32x" ? genesis : unknown;
-		if (machine == unknown || !w_ok || !h_ok || words[1] != "view" || words[2] != "1" ||
+		if (machine == unknown || !w_ok || !h_ok || words[1] != "view" || words[2] != "2" ||
 		    words[5] != "rgb" || columns < 1 || rows < 1 || columns > 4096 || rows > 4096 ||
 		    (machine == nes && (columns != 256 || rows != 240)) ||
 		    (machine == genesis && (columns != 320 || rows != 240))) {
@@ -350,16 +363,98 @@ void play_view::read_frames()
 		pending.remove(0, end + 1);
 		headed = true;
 	}
-	const qsizetype frame_bytes = qsizetype(columns) * rows * 3;
-	if (pending.size() < frame_bytes)
+	const qsizetype record = 8 + qsizetype(columns) * rows * 3;
+	if (pending.size() < record)
 		return;
 	/* The newest whole frame; any before it are passed over. */
-	const qsizetype whole = pending.size() / frame_bytes * frame_bytes;
-	frame = QImage(reinterpret_cast<const uchar *>(pending.constData()) + whole - frame_bytes,
-	               columns, rows, columns * 3, QImage::Format_RGB888).copy();
+	const qsizetype whole = pending.size() / record * record;
+	const uchar    *at = reinterpret_cast<const uchar *>(pending.constData()) + whole - record;
+	quint64         number = 0;
+	for (int i = 0; i < 8; i++)
+		number |= quint64(at[i]) << (8 * i);
+	const QImage image = QImage(at + 8, columns, rows, columns * 3, QImage::Format_RGB888).copy();
 	pending.remove(0, whole);
-	drawn++;
-	update();
+	show_picture(image, number);
+}
+
+/* Where frame `number`'s sound starts in what was given out, or -1 where
+ * no sound is known near it: a frame whose sound has not come yet is
+ * reckoned on from the last that has, a frame's worth a frame. */
+qint64 play_view::position_for(const QMap<quint64, qint64> &starts, qint64 per_frame, quint64 number)
+{
+	if (starts.isEmpty() || per_frame <= 0)
+		return -1;
+	const auto found = starts.constFind(number);
+	if (found != starts.constEnd())
+		return found.value();
+	const quint64 last = starts.lastKey();
+	if (number < starts.firstKey() || number > last + 30)
+		return -1;
+	return number > last ? starts.last() + qint64(number - last) * per_frame : -1;
+}
+
+void play_view::show_picture(const QImage &image, quint64 number)
+{
+	const qint64 position = sound_position(number);
+#ifdef HULL_QTTY
+	/* On a terminal that plays the sound, the terminal holds the picture
+	 * until it has played the frame's: qtty says when, on the frame it
+	 * writes next. */
+	if (terminal_stream != 0) {
+		if (position >= 0) {
+			Qtty::audio_sync_next_frame(terminal_stream, position);
+			held_for_sound++;
+		}
+		frame = image;
+		drawn++;
+		update();
+		return;
+	}
+#endif
+	if (speaker == nullptr || position < 0) {
+		frame = image;
+		drawn++;
+		update();
+		return;
+	}
+	/* On a desktop: held here until ALSA has played that far, a quarter
+	 * of a second at most, so a stalled sound does not stall the game. */
+	waiting.append({ image, position, clock.isValid() ? clock.elapsed() : 0 });
+	if (waiting.size() > 30)
+		waiting.removeFirst();
+	if (pacer == nullptr) {
+		pacer = new QTimer(this);
+		pacer->setInterval(4);
+		connect(pacer, &QTimer::timeout, this, &play_view::show_heard);
+	}
+	if (!pacer->isActive())
+		pacer->start();
+	show_heard();
+}
+
+/* The newest held picture whose sound ALSA has played, or that has
+ * waited its quarter of a second; those before it passed over. */
+void play_view::show_heard()
+{
+	auto             *pcm = static_cast<snd_pcm_t *>(speaker);
+	snd_pcm_sframes_t queued = 0;
+	if (pcm == nullptr || snd_pcm_delay(pcm, &queued) != 0)
+		queued = 0;
+	const qint64 heard_to = given - qint64(queued);
+	const qint64 now = clock.isValid() ? clock.elapsed() : 0;
+	int          shown = -1;
+	for (int i = 0; i < waiting.size(); i++)
+		if (waiting[i].position <= heard_to || now - waiting[i].since >= 250)
+			shown = i;
+	if (shown >= 0) {
+		frame = waiting[shown].image;
+		waiting.erase(waiting.begin(), waiting.begin() + shown + 1);
+		held_for_sound++;
+		drawn++;
+		update();
+	}
+	if (waiting.isEmpty() && pacer != nullptr)
+		pacer->stop();
 }
 
 void play_view::paintEvent(QPaintEvent *)

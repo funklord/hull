@@ -39,8 +39,8 @@
  *   (version) (quit)
  *
  * --window plays it as hull-genesis's does: the keyboard pad 1, --view's
- * "hull-32x view 1 320 240 rgb" frames and the pad's two halves from a
- * viewer, --sound's "hull-32x sound 1 44100 2 s16le". A cartridge's save
+ * "hull-32x view 2 320 240 rgb" frames and the pad's two halves from a
+ * viewer, --sound's "hull-32x sound 2 44100 2 s16le". A cartridge's save
  * RAM is kept beside its ROM, GAME.srm, written as it changes, at the
  * end and on TERM. Requests on stdin read and write none. --control and
  * --resume are hull-genesis's: (save-to "PATH") and (load-from "PATH")
@@ -551,8 +551,8 @@ static int battery_write(battery *b)
 
 /* --- played on a window ------------------------------------------------- */
 
-static const char view_header[]  = "hull-32x view 1 320 240 rgb\n";
-static const char sound_header[] = "hull-32x sound 1 44100 2 s16le\n";
+static const char view_header[]  = "hull-32x view 2 320 240 rgb\n";
+static const char sound_header[] = "hull-32x sound 2 44100 2 s16le\n";
 
 static uint8_t viewers_low[PLAY_CLIENTS];
 static uint8_t viewers_high[PLAY_CLIENTS];
@@ -586,6 +586,7 @@ static int play(const char *rom, long frames, const char *shot, const char *view
                 const char *control)
 {
 	static play_control controls;
+	uint64_t          played = 0;
 	static uint8_t    rgb[FB_W * FB_H * 3];
 	static uint32_t   picture[FB_W * FB_H];
 	static play_view  views;
@@ -667,17 +668,18 @@ static int play(const char *rom, long frames, const char *shot, const char *view
 			                         (keys[SDL_SCANCODE_LSHIFT] || keys[SDL_SCANCODE_RSHIFT] ? 0x800 : 0) | viewed);
 			play_control_poll(&controls, control_answer, NULL);
 			run_frame();
+			played++;      /* the streams' clock: a picture and its sound share it */
 			compose(rgb);
 			for (size_t i = 0; i < FB_W * FB_H; i++)
 				picture[i] = (uint32_t)rgb[3 * i] << 16 | (uint32_t)rgb[3 * i + 1] << 8 | rgb[3 * i + 2];
 			if (views.listener >= 0) {
-				play_view_frame(&views, rgb);
+				play_view_frame(&views, rgb, played);
 				viewed = 0;
 				for (int i = 0; i < PLAY_CLIENTS; i++)
 					viewed |= (uint16_t)(viewers_low[i] | viewers_high[i] << 7);
 			}
 			if (sample_count > 0)
-				play_sound_frame(&sounds, samples, (size_t)sample_count * 2u);
+				play_sound_frame(&sounds, samples, (size_t)sample_count * 2u, played);
 			if (speaker && sample_count > 0 && SDL_GetQueuedAudioSize(speaker) < 44100u * 4u / 5u)
 				SDL_QueueAudio(speaker, samples, (Uint32)sample_count * 4u);
 			SDL_UpdateTexture(texture, NULL, picture, FB_W * (int)sizeof picture[0]);

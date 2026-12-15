@@ -129,7 +129,7 @@ import subprocess, sys
 p = subprocess.Popen(sys.argv[1:], stdin=subprocess.PIPE, stdout=subprocess.PIPE)
 print(p.stdout.readline().decode().strip())
 def frame():
-	data = p.stdout.read(256 * 240 * 3)
+	data = p.stdout.read(8 + 256 * 240 * 3)[8:]
 	return data[:3].hex() if len(data) == 256 * 240 * 3 else 'short'
 # The power-on picture may come first, before the program's backdrop.
 seen = frame()
@@ -144,12 +144,12 @@ p.kill()
 PY
 out=$(cd "$dir" && XDG_RUNTIME_DIR=$dir/run timeout 30 python3 -I "$dir/view.py" "$hull" exec "$id" -- view 2>&1)
 check "hull exec ID -- view gives the machine's picture" "$(printf '%s\n' "$out" | head -n 2 | tr '\n' ' ')" \
-	'^hull-nes view 1 256 240 rgb 64b0ff $'
+	'^hull-nes view 2 256 240 rgb 64b0ff $'
 check "and what it is sent is pad 1" "$(printf '%s\n' "$out" | sed -n '3,4p' | tr '\n' ' ')" '^b53120 64b0ff $'
 out=$(cd "$dir" && XDG_RUNTIME_DIR=$dir/run timeout 10 "$hull" exec "$id" -- sound 2>/dev/null | head -c 65536 |
 	{ IFS= read -r line; printf '%s\n' "$line"; wc -c; })
 check "hull exec ID -- sound gives the machine's sound" "$(printf '%s\n' "$out" | tr '\n' ' ')" \
-	'^hull-nes sound 1 48000 2 s16le +[0-9]+ $'
+	'^hull-nes sound 2 48000 2 s16le +[0-9]+ $'
 check "a stream of it" "$(printf '%s\n' "$out" | sed -n 2p | tr -d ' ')" '^65505$'
 out=$(cd "$dir" && XDG_RUNTIME_DIR=$dir/run timeout 30 "$hull" exec "$id" -- ls 2>&1; echo "status $?")
 check "any other command is refused, saying what there is" "$out" '`view` is its picture and pad 1, `sound` its sound'

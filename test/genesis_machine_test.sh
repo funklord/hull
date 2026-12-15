@@ -253,7 +253,7 @@ p = subprocess.Popen(sys.argv[1:], stdin=subprocess.PIPE, stdout=subprocess.PIPE
 print(p.stdout.readline().decode().strip())
 # The middle pixel of a frame, inside the picture whatever its width.
 def frame():
-	data = p.stdout.read(320 * 240 * 3)
+	data = p.stdout.read(8 + 320 * 240 * 3)[8:]
 	at = (120 * 320 + 160) * 3
 	return data[at:at + 3].hex() if len(data) == 320 * 240 * 3 else 'short'
 def until(want, tries=120):
@@ -271,13 +271,13 @@ p.kill()
 PY
 out=$(cd "$dir" && XDG_RUNTIME_DIR=$dir/run timeout 40 python3 -I "$dir/view.py" "$hull" exec "$id" -- view 2>&1)
 check "hull exec ID -- view gives the machine's picture" "$(printf '%s\n' "$out" | head -n 2 | tr '\n' ' ')" \
-	'^hull-genesis view 1 320 240 rgb 0000ee $'
+	'^hull-genesis view 2 320 240 rgb 0000ee $'
 check "and what it is sent is pad 1: B held, then let go" "$(printf '%s\n' "$out" | sed -n '3,4p' | tr '\n' ' ')" \
 	'^ee0000 0000ee $'
 out=$(cd "$dir" && XDG_RUNTIME_DIR=$dir/run timeout 10 "$hull" exec "$id" -- sound 2>/dev/null | head -c 65536 |
 	{ IFS= read -r line; printf '%s\n' "$line"; wc -c; })
 check "hull exec ID -- sound gives the machine's sound" "$(printf '%s\n' "$out" | tr '\n' ' ')" \
-	'^hull-genesis sound 1 44100 2 s16le +[0-9]+ $'
+	'^hull-genesis sound 2 44100 2 s16le +[0-9]+ $'
 out=$(cd "$dir" && XDG_RUNTIME_DIR=$dir/run timeout 30 "$hull" exec "$id" -- ls 2>&1; echo "status $?")
 check "any other command is refused, saying what there is" "$out" \
 	'nothing of hull.s runs in a Mega Drive to run a command: `view` is its picture and pad 1'
@@ -340,17 +340,80 @@ def pump(seconds):
 				return
 			out += data
 pump(8)
-os.write(fd, b'\x1b[19~')
+if not os.environ.get('NO_F8'):     # the door opens on the game itself
+	os.write(fd, b'\x1b[19~')
 pump(6)
+# B held and let go, x typed as a terminal repeats it, three times: the
+# picture changes while the sound runs, and a picture is sent only when
+# it changes, so these are the pictures held to their sound.
+for _ in range(3):
+	for i in range(20):
+		os.write(fd, b'x')
+		pump(0.05)
+	pump(1)
 opened = b'\x1b_media;a=open,s=1,rate=44100,ch=2,fmt=s16le\x1b\\' in out
 print('opened', 'yes' if opened else 'no')
 print('pcm', out.count(b'\x1b_media;a=pcm,s=1;'))
+print('at', out.count(b'\x1b_media;a=at,s=1,t='))
+import re
+print('drawn', 'yes' if len(re.findall(rb'\x1b\[[34]8;[0-9;]+m', out)) > 100 else 'no')
 os.kill(pid, 15)
 PY
 	out=$(cd "$dir" && HOME=$dir/gui-home XDG_CONFIG_HOME=$dir/gui-config XDG_RUNTIME_DIR=$dir/run \
 		timeout 60 python3 -I "$dir/tui.py" "$gui" --hull "$hull" --tui 2>&1)
 	check "hull-tui's F8 opens a sound stream on a terminal that plays it" "$out" '^opened yes$'
 	check "and sends it the game's sound" "$out" '^pcm [1-9][0-9]*$'
+	check "each picture held until its frame's sound is heard" "$out" '^at [1-9][0-9]*$'
+fi
+
+# (ssh true): `ssh NAME.hull` plays the game on the ssh terminal, as the
+# NES's door does (nes_machine_test.sh) -- the picture, and on a terminal
+# that answers the media query, as BeerSSH does, its sound and each
+# picture held to it. The answers are written ahead, as tui.py's are.
+if [ -x /usr/sbin/sshd ] && command -v ssh > /dev/null && command -v ssh-keygen > /dev/null &&
+   [ -x "$gui" ]; then
+	mkdir -p "$dir/door-home/.ssh" "$dir/door-data"
+	chmod 700 "$dir/door-home" "$dir/door-home/.ssh"
+	ssh-keygen -q -t ed25519 -N '' -f "$dir/door-home/.ssh/id_ed25519"
+	printf '(machine (backend genesis) (source "dir:./game") (ssh true) (command "pad.md" "--frames" "3600"))\n' \
+		> "$dir/door.conf"
+	# The core keeps a host key in memory only, so a tmpfs of the user's.
+	door_run=$(mktemp -d /dev/shm/hull-genesis.XXXXXX)
+	(cd "$dir" && HOME=$dir/door-home XDG_DATA_HOME=$dir/door-data XDG_RUNTIME_DIR=$door_run HULL_CORE_IDLE=1 \
+		PATH=$dir/bin:$PATH exec timeout 120 "$hull" run -f "$dir/door.conf" > "$dir/door.out" 2>&1) &
+	doored=$!
+	pub=""
+	tries=0
+	while [ -z "$pub" ] && [ "$tries" -lt 50 ]; do
+		pub=$(find "$dir/door-data/hull/machines" -name host_key.pub 2>/dev/null | head -n 1)
+		tries=$((tries + 1))
+		[ -n "$pub" ] || sleep 0.2
+	done
+	door_id=$(basename "$(dirname "$pub")")
+	printf '%s.hull %s\n' "$door_id" "$(cut -d' ' -f1,2 "$pub")" > "$dir/known"
+	cat > "$dir/door" <<WRAP
+#!/bin/sh
+exec "$(command -v ssh)" -F /dev/null -i "$dir/door-home/.ssh/id_ed25519" -o IdentitiesOnly=yes \
+	-o BatchMode=yes -o StrictHostKeyChecking=yes -o UserKnownHostsFile="$dir/known" \
+	-o ProxyCommand="env XDG_RUNTIME_DIR=$door_run $hull proxy-ssh %h" "\$@"
+WRAP
+	chmod +x "$dir/door"
+	out=$(NO_F8=1 timeout 40 python3 -I "$dir/tui.py" "$dir/door" -tt "$(id -un)@$door_id.hull" 2>&1)
+	check "ssh to a Mega Drive machine plays its sound on the terminal" "$out" '^opened yes$'
+	check "sending it the game's sound" "$out" '^pcm [1-9][0-9]*$'
+	check "and holding each picture until its frame's sound is heard" "$out" '^at [1-9][0-9]*$'
+	check "the game drawn there" "$out" '^drawn yes$'
+	out=$(XDG_RUNTIME_DIR=$door_run timeout 10 "$hull" ps 2>&1)
+	check "leaving it leaves the game running" "$out" "^$door_id .* genesis .*running"
+	XDG_RUNTIME_DIR=$door_run timeout 30 "$hull" stop "$door_id" > /dev/null 2>&1
+	wait "$doored"
+	tries=0
+	while [ -S "$door_run/hull/core.sock" ] && [ "$tries" -lt 50 ]; do tries=$((tries + 1)); sleep 0.2; done
+	case $door_run in
+	/dev/shm/hull-genesis.*) rm -rf "$door_run" ;;
+	esac
+else
+	echo "genesis_machine_test: no sshd, ssh or hull-gui beside hull: the door not tried"
 fi
 
 (cd "$dir" && XDG_RUNTIME_DIR=$dir/run timeout 30 "$hull" stop "$id" > /dev/null 2>&1)

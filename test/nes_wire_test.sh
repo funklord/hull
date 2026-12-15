@@ -164,7 +164,7 @@ s.connect(sys.argv[1])
 f = s.makefile('rb')
 print(f.readline().decode().strip())
 def frame():
-	data = f.read(256 * 240 * 3)
+	data = f.read(8 + 256 * 240 * 3)[8:]
 	return data[:3].hex() if len(data) == 256 * 240 * 3 else 'short'
 for step in sys.argv[2:]:
 	if step == 'read':
@@ -188,7 +188,7 @@ until [ -S "$dir/view.sock" ] || [ "$tries" -ge 50 ]; do tries=$((tries + 1)); s
 # The first read waits for the backdrop: a viewer may connect before the
 # program has set it, and is sent the power-on picture first.
 out=$(timeout 20 python3 -I "$dir/view.py" "$dir/view.sock" until=64b0ff 1 read 0 read 2>&1)
-check "a viewer is told what it will be sent" "$out" '^hull-nes view 1 256 240 rgb$'
+check "a viewer is told what it will be sent" "$out" '^hull-nes view 2 256 240 rgb$'
 check "and sent the frame as it stands" "$(printf '%s\n' "$out" | sed -n 2p)" '^64b0ff$'
 check "a button it holds is pad 1's" "$(printf '%s\n' "$out" | sed -n 3p)" '^b53120$'
 check "and let go, is let go" "$(printf '%s\n' "$out" | sed -n 4p)" '^64b0ff$'
@@ -210,7 +210,17 @@ s.settimeout(10)
 s.connect(sys.argv[1])
 f = s.makefile('rb')
 print(f.readline().decode().strip())
-data = f.read(48000 * 4)
+# Blocks: the frame number, the count of sample frames, the samples.
+data, numbers = b'', []
+while len(data) < 48000 * 4:
+	head = f.read(12)
+	if len(head) < 12:
+		break
+	number, count = struct.unpack('<QI', head)
+	numbers.append(number)
+	data += f.read(count * 4)
+data = data[:48000 * 4]
+print('numbered', all(b == a + 1 for a, b in zip(numbers, numbers[1:])) and len(numbers) > 30)
 left = struct.unpack('<%dh' % (len(data) // 2), data)[0::2]
 mean = sum(left) / max(len(left), 1)
 print(len(data), max(left) - min(left), sum(1 for a, b in zip(left, left[1:]) if (a - mean) * (b - mean) < 0))
@@ -221,8 +231,9 @@ pid=$!
 tries=0
 until [ -S "$dir/sound.sock" ] || [ "$tries" -ge 50 ]; do tries=$((tries + 1)); sleep 0.1; done
 out=$(timeout 20 python3 -I "$dir/hear.py" "$dir/sound.sock" 2>&1)
-check "a listener is told what it will be sent" "$out" '^hull-nes sound 1 48000 2 s16le$'
-heard=$(printf '%s\n' "$out" | sed -n 2p)
+check "a listener is told what it will be sent" "$out" '^hull-nes sound 2 48000 2 s16le$'
+check "each frame's block after its number, one after another" "$(printf '%s\n' "$out" | sed -n 2p)" '^numbered True$'
+heard=$(printf '%s\n' "$out" | sed -n 3p)
 check "and sent a second of the mix" "$heard" '^192000 '
 check "which is the tone, at its pitch" "$heard" '^192000 ([1-9][0-9]{3,}) (8[2-9][0-9]|9[0-3][0-9])$'
 kill -TERM "$pid" 2>/dev/null

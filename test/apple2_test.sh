@@ -210,8 +210,10 @@ while not header.endswith(b"\n"):
 	header += v.recv(1)
 print("view", header.decode().strip())
 frame = b""
-while len(frame) < 560 * 384 * 3:
-	frame += v.recv(560 * 384 * 3 - len(frame))
+while len(frame) < 8 + 560 * 384 * 3:
+	frame += v.recv(8 + 560 * 384 * 3 - len(frame))
+print("number", int.from_bytes(frame[:8], "little"))
+frame = frame[8:]
 print("frame", len(frame), "lit", sum(1 for i in range(0, len(frame), 3) if frame[i] > 128))
 time.sleep(0.5)
 print(ask(c, "(text)").split('" "')[1])
@@ -226,10 +228,11 @@ EOF
 kill "$window" 2>/dev/null
 wait "$window" 2>/dev/null
 check "the control socket answers a request" "$out" '^\(ok\)$'
-check "the view socket says its picture's size" "$out" '^view hull-apple2 view 1 560 384 rgb$'
+check "the view socket says its picture's size" "$out" '^view hull-apple2 view 2 560 384 rgb$'
+check "each after its frame number" "$out" '^number [1-9][0-9]*$'
 check "then sends whole frames, the screen lit" "$out" '^frame 645120 lit [0-9]{3,}$'
 check "text typed by control and a viewer's key reached the program" "$out" '^hi!'
-check "the sound socket says its format" "$out" '^sound hull-apple2 sound 1 44100 2 s16le$'
+check "the sound socket says its format" "$out" '^sound hull-apple2 sound 2 44100 2 s16le$'
 check "the sockets are gone when it ends" "$(ls "$dir"/*.sock 2>/dev/null | wc -l)" '^0$'
 
 # A viewer holds the joystick by a byte from $80, and lets go by leaving.

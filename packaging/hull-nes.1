@@ -98,13 +98,16 @@ as a PPM.
 with
 .BR \-\-window ,
 serve the game to viewers on a Unix socket: a header line, then whole
-256 by 240 RGB frames; each byte a viewer writes is pad 1's buttons.
+256 by 240 RGB frames, each after its frame number (eight bytes,
+little-endian); each byte a viewer writes is pad 1's buttons.
 .TP
 .BI \-\-sound " SOCKET"
 with
 .BR \-\-window ,
-serve its sound likewise: a header line, then 48 kHz stereo 16-bit
-little-endian samples as each frame mixes them.
+serve its sound likewise: a header line, then each frame's 48 kHz stereo
+16-bit little-endian samples as it mixes them, after its frame number
+(eight bytes) and its count of sample frames (four bytes). The frame
+numbers are what keeps a picture and its sound together.
 .TP
 .BI \-\-control " SOCKET"
 with

@@ -117,7 +117,7 @@ int play_view_open(play_view *v, const char *program, const char *path, const ch
 		v->viewers[i].fd = -1;
 	if (!path)
 		return 0;
-	v->last = calloc(1, frame_bytes);
+	v->last = calloc(1, 8u + frame_bytes);
 	if (!v->last || (v->listener = play_listen(program, path)) < 0) {
 		free(v->last);
 		v->last = NULL;
@@ -135,9 +135,15 @@ static void viewer_gone(play_view *v, int i)
 		v->gone(v->context, i);
 }
 
-void play_view_frame(play_view *v, const uint8_t *frame)
+static void put_le(uint8_t *at, uint64_t value, int bytes)
 {
-	const size_t whole = v->frame_bytes;
+	for (int i = 0; i < bytes; i++)
+		at[i] = (uint8_t)(value >> (8 * i));
+}
+
+void play_view_frame(play_view *v, const uint8_t *frame, uint64_t number)
+{
+	const size_t whole = 8u + v->frame_bytes;
 	const size_t header = strlen(v->header);
 	int          busy = 0, changed, fd;
 
@@ -148,9 +154,11 @@ void play_view_frame(play_view *v, const uint8_t *frame)
 	 * compared again. */
 	for (int i = 0; i < PLAY_CLIENTS; i++)
 		busy |= v->viewers[i].fd >= 0 && v->viewers[i].sent > 0 && v->viewers[i].sent < whole;
-	changed = !busy && memcmp(frame, v->last, whole) != 0;
-	if (changed)
-		memcpy(v->last, frame, whole);
+	changed = !busy && memcmp(frame, v->last + 8, v->frame_bytes) != 0;
+	if (changed) {
+		put_le(v->last, number, 8);
+		memcpy(v->last + 8, frame, v->frame_bytes);
+	}
 
 	while ((fd = accept4(v->listener, NULL, NULL, SOCK_NONBLOCK | SOCK_CLOEXEC)) >= 0) {
 		int i = 0;
@@ -247,15 +255,25 @@ static int send_some(int fd, const void *data, size_t length, size_t *sent)
 	return errno == EAGAIN || errno == EINTR ? 0 : -1;
 }
 
-void play_sound_frame(play_sound *s, const int16_t *samples, size_t count)
+void play_sound_frame(play_sound *s, const int16_t *samples, size_t count, uint64_t number)
 {
-	const uint8_t *bytes = (const uint8_t *)samples;
-	const size_t   length = count * sizeof samples[0];
+	static uint8_t block[12u + 16384u];
+	const uint8_t *bytes = block;
+	size_t         length = 12u + count * sizeof samples[0];
 	const size_t   header = strlen(s->header);
 	int            fd;
 
 	if (s->listener < 0)
 		return;
+	/* The block whole: its frame, its sample frames (two channels), the
+	 * samples. One larger than a block can be is not sent. */
+	if (length > sizeof block) {
+		length = 0;
+	} else {
+		put_le(block, number, 8);
+		put_le(block + 8, count / 2u, 4);
+		memcpy(block + 12, samples, count * sizeof samples[0]);
+	}
 	while ((fd = accept4(s->listener, NULL, NULL, SOCK_NONBLOCK | SOCK_CLOEXEC)) >= 0) {
 		int i = 0;
 		while (i < PLAY_CLIENTS && s->listeners[i].fd >= 0)
@@ -285,7 +303,7 @@ void play_sound_frame(play_sound *s, const int16_t *samples, size_t count)
 			l->resting -= sent;
 		}
 		/* This frame's, whole, only to one with nothing left over. */
-		if (!gone && l->header == 0 && l->resting == 0 && length > 0) {
+		if (!gone && l->header == 0 && l->resting == 0 && length > 0 && count > 0) {
 			gone = send_some(l->fd, bytes, length, &sent) != 0;
 			if (!gone && sent < length && length - sent <= sizeof l->rest) {
 				memcpy(l->rest, bytes + sent, length - sent);

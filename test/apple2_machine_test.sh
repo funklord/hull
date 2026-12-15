@@ -137,10 +137,10 @@ check "a drive an Apple II has not is refused" "$out" 'floppy and floppy2'
 out=$(h exec "$id" -- ls)
 check "any other command is refused, saying what there is" "$out" '`view` is its picture and keyboard'
 out=$(cd "$dir" && XDG_RUNTIME_DIR=$dir/run timeout 10 "$hull" exec "$id" -- view 2>/dev/null |
-	head -c 645151 | { IFS= read -r line; printf '%s\n' "$line"; wc -c; })
+	head -c 645159 | { IFS= read -r line; printf '%s\n' "$line"; wc -c; })
 check "hull exec ID -- view gives its picture" "$(printf '%s\n' "$out" | tr '\n' ' ')" \
-	'^hull-apple2 view 1 560 384 rgb +[0-9]+ $'
-check "a whole frame of it" "$(printf '%s\n' "$out" | sed -n 2p | tr -d ' ')" '^645120$'
+	'^hull-apple2 view 2 560 384 rgb +[0-9]+ $'
+check "a whole frame of it, after its number" "$(printf '%s\n' "$out" | sed -n 2p | tr -d ' ')" '^645128$'
 (cd "$dir" && XDG_RUNTIME_DIR=$dir/run timeout 30 "$hull" stop "$id" > /dev/null 2>&1)
 wait "$running"
 check "the images given are unchanged" "$(cmp "$dir/apple/boot.dsk" "$dir/apple/other.dsk" && echo same)" '^same$'

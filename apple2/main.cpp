@@ -67,8 +67,8 @@
  * plays it on an SDL window at 60 frames a second, the keyboard the
  * Apple II's, its sound on the default device where one opens. --view
  * and --sound serve the picture and sound as hull-nes's do
- * (play/serve.h), the header "hull-apple2 view 1 W H rgb" and
- * "hull-apple2 sound 1 44100 2 s16le"; each byte a viewer writes below
+ * (play/serve.h), the header "hull-apple2 view 2 W H rgb" and
+ * "hull-apple2 sound 2 44100 2 s16le"; each byte a viewer writes below
  * $80 is a key typed, and from $80 the joystick as it holds it, the low
  * bits (stick N)'s. On the window the Alt keys are the Apple keys and
  * the keypad, with Num Lock off, the stick. --control SOCKET takes the requests above from whoever
@@ -726,7 +726,7 @@ volatile sig_atomic_t stopping;
 
 void stop(int) { stopping = 1; }
 
-static const char sound_header[] = "hull-apple2 sound 1 44100 2 s16le\n";
+static const char sound_header[] = "hull-apple2 sound 2 44100 2 s16le\n";
 
 /* A viewer's bytes: below $80 a key typed; from $80 the joystick as it
  * holds it, the low six bits STICK_ bits. A viewer that goes lets go. */
@@ -767,11 +767,12 @@ unsigned char apple_key(const SDL_KeyboardEvent &k)
 int play(long frames, const char *screenshot, const char *view, const char *sound,
          const char *control_path)
 {
+	uint64_t   played = 0;
 	play_view  views;
 	play_sound sounds;
 	control    ctl;
 
-	std::string view_header = "hull-apple2 view 1 " + std::to_string(width) + " "
+	std::string view_header = "hull-apple2 view 2 " + std::to_string(width) + " "
 	                          + std::to_string(height) + " rgb\n";
 	play_sound_open(&sounds, "hull-apple2", sound, sound_header);
 	play_view_open(&views, "hull-apple2", view, view_header.c_str(), size_t(width) * height * 3);
@@ -854,15 +855,16 @@ int play(long frames, const char *screenshot, const char *view, const char *soun
 		control_serve(ctl);
 		samples.clear();
 		retro_run();
+		played++;      // the streams' clock: a picture and its sound share it
 		if (views.listener >= 0 && picture.size() == size_t(width) * height) {
 			for (size_t i = 0; i < picture.size(); i++) {
 				rgb[3 * i] = uint8_t(picture[i] >> 16);
 				rgb[3 * i + 1] = uint8_t(picture[i] >> 8);
 				rgb[3 * i + 2] = uint8_t(picture[i]);
 			}
-			play_view_frame(&views, rgb.data());
+			play_view_frame(&views, rgb.data(), played);
 		}
-		play_sound_frame(&sounds, samples.data(), samples.size());
+		play_sound_frame(&sounds, samples.data(), samples.size(), played);
 		if (speaker && SDL_GetQueuedAudioSize(speaker) < 44100u * 4u / 5u)
 			SDL_QueueAudio(speaker, samples.data(), Uint32(samples.size() * sizeof samples[0]));
 		SDL_UpdateTexture(texture, nullptr, picture.data(), int(width * 4));

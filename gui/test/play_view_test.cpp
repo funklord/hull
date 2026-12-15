@@ -68,18 +68,21 @@ int main(int argc, char **argv)
 	{
 		QFile frame(dir.filePath("frame"));
 		frame.open(QIODevice::WriteOnly);
+		frame.write("\x07\0\0\0\0\0\0\0", 8);   /* its frame number, 7 */
 		for (int i = 0; i < 256 * 240; i++)
 			frame.write("\x11\x22\x33", 3);
 	}
 	{
 		QFile frame(dir.filePath("frame2"));
 		frame.open(QIODevice::WriteOnly);
+		frame.write("\x07\0\0\0\0\0\0\0", 8);   /* its frame number, 7 */
 		for (int i = 0; i < 560 * 384; i++)
 			frame.write("\x11\x22\x33", 3);
 	}
 	{
 		QFile frame(dir.filePath("frame3"));
 		frame.open(QIODevice::WriteOnly);
+		frame.write("\x07\0\0\0\0\0\0\0", 8);   /* its frame number, 7 */
 		for (int i = 0; i < 320 * 240; i++)
 			frame.write("\x11\x22\x33", 3);
 	}
@@ -94,32 +97,49 @@ int main(int argc, char **argv)
 		                            "a2*)\n"
 		                            "  if [ \"$1 $3 $4\" = 'exec -- sound' ]; then\n"
 		                            "    : > '%1/asked.'\"$2\"\n"
-		                            "    printf 'hull-apple2 sound 1 44100 2 s16le\\n'\n"
+		                            "    printf 'hull-apple2 sound 2 44100 2 s16le\\n'\n"
 		                            "    exec sleep 30\n"
 		                            "  fi\n"
-		                            "  printf 'hull-apple2 view 1 560 384 rgb\\n'\n"
+		                            "  printf 'hull-apple2 view 2 560 384 rgb\\n'\n"
 		                            "  cat '%1/frame2'\n"
 		                            "  exec cat > '%1/sent.'\"$2\" ;;\n"
 		                            "md*)\n"
 		                            "  [ \"$1 $3 $4\" = 'exec -- view' ] || exec sleep 30\n"
-		                            "  printf 'hull-genesis view 1 320 240 rgb\\n'\n"
+		                            "  printf 'hull-genesis view 2 320 240 rgb\\n'\n"
 		                            "  cat '%1/frame3'\n"
 		                            "  exec cat > '%1/sent.'\"$2\" ;;\n"
 		                            "bad*)\n"
-		                            "  printf 'hull-nes view 1 999 240 rgb\\n'\n"
+		                            "  printf 'hull-nes view 2 999 240 rgb\\n'\n"
 		                            "  exec sleep 30 ;;\n"
 		                            "esac\n"
 		                            "if [ \"$1 $3 $4\" = 'exec -- sound' ]; then\n"
 		                            "  : > '%1/asked.'\"$2\"\n"
-		                            "  printf 'hull-nes sound 1 48000 2 s16le\\n'\n"
+		                            "  printf 'hull-nes sound 2 48000 2 s16le\\n'\n"
 		                            "  head -c 19200 /dev/zero\n"
 		                            "  exec sleep 30\n"
 		                            "fi\n"
 		                            "[ \"$1 $3 $4\" = 'exec -- view' ] || exit 2\n"
-		                            "printf 'hull-nes view 1 256 240 rgb\\n'\n"
+		                            "printf 'hull-nes view 2 256 240 rgb\\n'\n"
 		                            "cat '%1/frame'\n"
 		                            "exec cat > '%1/sent.'\"$2\"\n").arg(dir.path()).toUtf8());
 		script.setPermissions(QFile::ReadOwner | QFile::WriteOwner | QFile::ExeOwner);
+	}
+
+	/* The streams' common clock: a picture's frame found among the sound
+	 * blocks' starts, or reckoned on a frame's worth a frame past the last
+	 * heard, and none where nothing is known near it. */
+	{
+		QMap<quint64, qint64> starts;
+
+		check(play_view::position_for(starts, 800, 5) == -1, "no sound yet, no position");
+		starts.insert(5, 0);
+		starts.insert(6, 800);
+		starts.insert(7, 1500);   /* the speaker took less of frame 6's */
+		check(play_view::position_for(starts, 800, 7) == 1500, "a frame heard is where its sound began");
+		check(play_view::position_for(starts, 800, 9) == 3100, "one not heard yet is reckoned on from the last");
+		check(play_view::position_for(starts, 800, 4) == -1, "one before the first known has none");
+		check(play_view::position_for(starts, 800, 40) == -1, "nor one far past the last");
+		check(play_view::position_for(starts, 0, 7) == -1, "nor any before a frame's length is known");
 	}
 
 	/* A desktop's: releases reported. */

@@ -42,8 +42,8 @@
  *
  * --view SOCKET also serves the game to viewers (hull-gui's Play, over
  * `hull exec ID -- view`): a viewer that connects to the Unix socket
- * reads one line, "hull-nes view 1 256 240 rgb", then whole frames of
- * 256 x 240 x 3 bytes, a frame the same as the last sent not sent again
+ * reads one line, "hull-nes view 2 256 240 rgb", then whole frames of
+ * 256 x 240 x 3 bytes, each after its frame number (play/serve.h), a frame the same as the last sent not sent again
  * and a frame dropped rather than queued for a viewer still reading the
  * last. Each byte a viewer writes is pad 1's buttons as it holds them
  * (NES_A ... NES_RIGHT), held with the keyboard's and other viewers';
@@ -57,10 +57,10 @@
  * it is loaded.
  *
  * --sound SOCKET serves the game's sound likewise (`hull exec ID --
- * sound`): a line, "hull-nes sound 1 48000 2 s16le", then the samples as
- * each frame mixes them, stereo, 16-bit little-endian. A listener still
- * taking the last frame's misses this one's whole, never part of a
- * sample. Nothing it writes is read.
+ * sound`): a line, "hull-nes sound 2 48000 2 s16le", then each frame's
+ * samples as it mixes them, stereo, 16-bit little-endian, a block after
+ * the frame's number and its count of sample frames. A listener still
+ * taking the last block misses this one whole, never part of a block. Nothing it writes is read.
  *
  * A separate program, because it links the GPL-3 core: hull itself never
  * does.
@@ -525,8 +525,8 @@ static int battery_write(nes *m, battery *b)
  * that goes lets go of its own. */
 enum { FRAME_BYTES = 256 * 240 * 3 };
 
-static const char view_header[] = "hull-nes view 1 256 240 rgb\n";
-static const char sound_header[] = "hull-nes sound 1 48000 2 s16le\n";
+static const char view_header[] = "hull-nes view 2 256 240 rgb\n";
+static const char sound_header[] = "hull-nes sound 2 48000 2 s16le\n";
 
 static uint8_t viewers_held[PLAY_CLIENTS];
 
@@ -627,6 +627,7 @@ static int play(nes *m, long frames, const char *screenshot, battery *save, cons
                 const char *sound, const char *control)
 {
 	static play_control controls;
+	uint64_t            played = 0;
 
 	controlled = m;
 	play_control_open(&controls, "hull-nes", control);
@@ -709,13 +710,14 @@ static int play(nes *m, long frames, const char *screenshot, battery *save, cons
 			break;
 		}
 		nes_picture(m, picture);
+		played++;      /* the streams' clock: a picture and its sound share it */
 		if (views.listener >= 0) {
 			for (size_t i = 0; i < 256 * 240; i++) {
 				rgb[3 * i]     = (uint8_t)(picture[i] >> 16);
 				rgb[3 * i + 1] = (uint8_t)(picture[i] >> 8);
 				rgb[3 * i + 2] = (uint8_t)picture[i];
 			}
-			play_view_frame(&views, rgb);
+			play_view_frame(&views, rgb, played);
 			viewed = 0;
 			for (int i = 0; i < PLAY_CLIENTS; i++)
 				viewed |= viewers_held[i];
@@ -725,7 +727,7 @@ static int play(nes *m, long frames, const char *screenshot, battery *save, cons
 		size_t n = 0;
 		if (speaker || sounds.listener >= 0) {
 			n = nes_audio_drain(m, samples, sizeof samples / sizeof samples[0]);
-			play_sound_frame(&sounds, samples, n);
+			play_sound_frame(&sounds, samples, n, played);
 		}
 		if (speaker) {
 			/* Behind by more than a fifth of a second: drop, not lag. */

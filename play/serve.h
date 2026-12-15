@@ -5,15 +5,21 @@
  * hull-apple2, which link it; hull itself does not.
  *
  * A view socket: a viewer reads one line, the program's header (as
- * "hull-nes view 1 256 240 rgb"), then whole frames of the size given,
- * a frame the same as the last sent not sent again and a frame dropped
- * rather than queued for a viewer still reading the last. What a viewer
+ * "hull-nes view 2 256 240 rgb"), then whole frames of the size given,
+ * each after its frame number (eight bytes, little-endian, counted from
+ * the program's start), a frame the same as the last sent not sent again
+ * and a frame dropped rather than queued for a viewer still reading the
+ * last. What a viewer
  * writes is handed to the program as it arrives, and the program is told
  * when that viewer goes, so it can let go of what it held.
  *
- * A sound socket: a line, then the samples as each frame mixes them. A
- * listener still taking the last frame's misses this one's whole, never
- * part of a sample. Nothing it writes is read.
+ * A sound socket: a line (as "hull-nes sound 2 48000 2 s16le"), then
+ * each frame's samples as it mixes them, a block: its frame number (eight
+ * bytes), the count of its sample frames (four bytes, both little-endian),
+ * then the samples. A listener still taking the last block misses this
+ * one whole, never part of a block. Nothing it writes is read. The frame
+ * numbers are the two streams' common clock: a player holds a picture
+ * until the sound of its frame is heard (gui/src/play_view.cpp).
  */
 #ifndef HULL_PLAY_SERVE_H
 #define HULL_PLAY_SERVE_H
@@ -38,7 +44,7 @@ typedef struct play_view {
 	const char  *path;
 	const char  *header;        /* the line, newline included */
 	size_t       frame_bytes;
-	uint8_t     *last;          /* what viewers are sent from */
+	uint8_t     *last;          /* what viewers are sent from: the number, then the frame */
 	play_viewer  viewers[PLAY_CLIENTS];
 	/* Bytes viewer `i` wrote, and that it is gone. Either may be NULL. */
 	void       (*input)(void *context, int i, const uint8_t *bytes, size_t length);
@@ -50,7 +56,7 @@ typedef struct play_view {
 typedef struct play_listener {
 	int     fd;                 /* -1: a free slot */
 	size_t  header;
-	uint8_t rest[8192];
+	uint8_t rest[16384 + 12];
 	size_t  resting;
 } play_listener;
 
@@ -73,7 +79,7 @@ int play_view_open(play_view *v, const char *program, const char *path, const ch
                    size_t frame_bytes);
 /* This frame offered: viewers taken, what they wrote handed on, and the
  * frame sent to those that have finished the last, if it changed. */
-void play_view_frame(play_view *v, const uint8_t *frame);
+void play_view_frame(play_view *v, const uint8_t *frame, uint64_t number);
 void play_view_close(play_view *v);
 
 /* A control socket: one request a connection, a line, answered with a
@@ -95,7 +101,7 @@ void play_control_poll(play_control *c, void (*answer)(void *context, const char
 void play_control_close(play_control *c);
 
 int  play_sound_open(play_sound *s, const char *program, const char *path, const char *header);
-void play_sound_frame(play_sound *s, const int16_t *samples, size_t count);
+void play_sound_frame(play_sound *s, const int16_t *samples, size_t count, uint64_t number);
 void play_sound_close(play_sound *s);
 
 #ifdef __cplusplus

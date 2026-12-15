@@ -101,7 +101,9 @@
  * it holds it: one under $80 its up, down, left, right, B, C and A (bits
  * 1 to 64), one from $80 its Start, Z, Y, X and Mode (bits 1 to 16); its
  * buttons are let go when it goes. --sound SOCKET serves the sound,
- * "hull-genesis sound 1 44100 2 s16le" and then the samples. A cartridge
+ * "hull-genesis sound 2 44100 2 s16le" and then each frame's samples as a
+ * block after its number (play/serve.h), the pictures numbered the same.
+ * A cartridge
  * with save RAM keeps it beside the ROM, GAME.srm for GAME.md, and a
  * Mega CD its backup RAM beside the disc, GAME.brm for GAME.cue (formatted
  * empty where there is none yet): read as it starts, written when it has
@@ -1062,8 +1064,8 @@ static void on_term(int signum)
 #define VIEW_W 320
 #define VIEW_H 240
 
-static const char view_header[]  = "hull-genesis view 1 320 240 rgb\n";
-static const char sound_header[] = "hull-genesis sound 1 44100 2 s16le\n";
+static const char view_header[]  = "hull-genesis view 2 320 240 rgb\n";
+static const char sound_header[] = "hull-genesis sound 2 44100 2 s16le\n";
 
 /* Each viewer's pad 1, its two halves (genesis/main.c's head). */
 static uint8_t viewers_low[PLAY_CLIENTS];
@@ -1111,6 +1113,7 @@ static int play(const char *rom, long frames, const char *screenshot, const char
 {
 	static battery      save;
 	static play_control controls;
+	uint64_t            played = 0;
 	static uint32_t   picture[VIEW_W * VIEW_H];
 	static uint8_t    rgb[VIEW_W * VIEW_H * 3];
 	static int16_t    samples[2 * 4096];
@@ -1209,6 +1212,7 @@ static int play(const char *rom, long frames, const char *screenshot, const char
 			system_frame_gen(0);
 			frames_master += mcycles_vdp;
 			n = audio_update(samples);
+			played++;      /* the streams' clock: a picture and its sound share it */
 			compose(picture);
 			if (views.listener >= 0) {
 				for (size_t i = 0; i < VIEW_W * VIEW_H; i++) {
@@ -1216,13 +1220,13 @@ static int play(const char *rom, long frames, const char *screenshot, const char
 					rgb[3 * i + 1] = (uint8_t)(picture[i] >> 8);
 					rgb[3 * i + 2] = (uint8_t)picture[i];
 				}
-				play_view_frame(&views, rgb);
+				play_view_frame(&views, rgb, played);
 				viewed = 0;
 				for (int i = 0; i < PLAY_CLIENTS; i++)
 					viewed |= (uint16_t)(viewers_low[i] | viewers_high[i] << 7);
 			}
 			if (n > 0)
-				play_sound_frame(&sounds, samples, (size_t)n * 2u);
+				play_sound_frame(&sounds, samples, (size_t)n * 2u, played);
 			/* Behind by more than a fifth of a second: drop, not lag. */
 			if (speaker && n > 0 && SDL_GetQueuedAudioSize(speaker) < 44100u * 4u / 5u)
 				SDL_QueueAudio(speaker, samples, (Uint32)((size_t)n * 4u));
