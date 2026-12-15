@@ -30,7 +30,17 @@
  *
  * or (error "why") and exit status 1, then requests:
  *
- *   (frame) (frames N)        run one frame, or N; (ok CYCLES)
+ *   (frame) (frames N)        run one frame, or N; (ok CYCLES); a frame
+ *                             stopped in is finished, as the first
+ *   (step) (step N)           N of the 6502's instructions (1), stopped
+ *                             inside the frame; answered as (cpu), or (limit
+ *                             N) after 600 frames that ran none
+ *   (until PC [MAX])          the machine run until the 6502 is about to
+ *   (until (PC ...) [MAX])    execute an instruction at PC (or one of up to
+ *                             16), stopped there: (reached CYCLES), the list
+ *                             form (reached PC CYCLES); or after MAX frames
+ *                             (600) have ended, (limit MAX). (save) and
+ *                             (load) wait for the frame's end
  *   (type "TEXT")             queued into the keyboard, a key each time
  *                             the program takes one; \n is Return
  *   (key N)                   one key as typed, N the Apple II's code
@@ -90,7 +100,9 @@
 
 #include <csignal>
 #include <fcntl.h>
+#include <sys/mman.h>
 #include <sys/socket.h>
+#include <ucontext.h>
 #include <unistd.h>
 
 #include <SDL.h>
@@ -113,6 +125,7 @@ extern void (*hull_apple2_write_hook)(unsigned short pc, unsigned short addr, un
                                       unsigned long long cycle);
 extern int hull_apple2_regs_wanted;
 extern unsigned char hull_apple2_opcode_regs[5];
+extern void (*hull_apple2_step_hook)(unsigned short pc, unsigned long long cycle);   /* 0005 */
 }
 
 namespace {
@@ -325,6 +338,17 @@ bool parse(const std::string &line, request &out, std::string &why)
 			}
 			i++;
 			out.quoted.push_back(true);
+		} else if (line[i] == '(') {
+			/* A list inside, as (until (PC ...)): one argument, its
+			 * brackets kept; no deeper. */
+			while (i < line.size() && line[i] != ')')
+				arg += line[i++];
+			if (i >= line.size()) {
+				why = "the list is not closed";
+				return false;
+			}
+			arg += line[i++];
+			out.quoted.push_back(false);
 		} else {
 			while (i < line.size() && line[i] != ')' && !isspace((unsigned char)line[i]))
 				arg += line[i++];
@@ -432,6 +456,108 @@ char screen_char(uint8_t code)
 	return c == 0x7f ? ' ' : char(c);
 }
 
+/* --- stopping inside a frame: (step) and (until) ------------------------- */
+
+/* As hull-genesis's and hull-32x's: the frames run in a context of their
+ * own, on a stack of their own, and the core's step hook (0005), called
+ * before each instruction while one is asked for, switches back to the
+ * requests when a stop is met, between two of the 6502's instructions
+ * with the rest of the machine where it is. The next request that runs
+ * the machine switches back in. Where a frame stands is the core's loop's
+ * locals, which no state holds, so (save) and (load) wait for its end.
+ * An interrupt's entry is a pass through the hook with no instruction of
+ * the program's, and counts as one. --window runs as it always did. */
+constexpr size_t frames_stack_size = 8u << 20;
+
+ucontext_t             requests_context, frames_context;
+void                  *frames_stack;
+bool                   in_frame;           /* stopped inside one */
+bool                   frame_ended;
+unsigned long long     fired;              /* the hook's calls while it is set */
+unsigned long long     stop_at;            /* (step): the call to stop at; 0 none */
+std::vector<unsigned>  until_pcs;
+unsigned               reached;
+unsigned short         stop_pc;            /* the 6502 at the stop: its PC, */
+unsigned long long     stop_cycle;         /* the cycle from power-on, */
+unsigned char          stop_regs[5];       /* A X Y P S, P from the loop's flags */
+
+void step_hook(unsigned short pc, unsigned long long cycle)
+{
+	bool stop = false;
+
+	fired++;
+	if (stop_at != 0 && fired == stop_at)
+		stop = true;
+	for (unsigned u : until_pcs)
+		if (!stop && u == pc) {
+			stop    = true;
+			reached = pc;
+		}
+	if (!stop || frames_stack == nullptr)
+		return;
+	stop_pc    = pc;
+	stop_cycle = cycle;
+	memcpy(stop_regs, hull_apple2_opcode_regs, sizeof stop_regs);
+	frame_ended = false;
+	swapcontext(&frames_context, &requests_context);
+}
+
+void frames_loop()
+{
+	for (;;) {
+		samples.clear();
+		retro_run();
+		frame_ended = true;
+		swapcontext(&frames_context, &requests_context);
+	}
+}
+
+/* The machine run until the frame under way ends, 1, or a stop is met
+ * inside it, 0; -1 where the frames' stack cannot be had. The hook is set
+ * only while a stop is asked for. */
+int run_on()
+{
+	if (frames_stack == nullptr) {
+		void *stack = mmap(nullptr, frames_stack_size, PROT_READ | PROT_WRITE,
+		                   MAP_PRIVATE | MAP_ANONYMOUS | MAP_STACK, -1, 0);
+		if (stack == MAP_FAILED) {
+			fprintf(stderr, "hull-apple2: no stack of %zu bytes for the frames: %s\n", frames_stack_size,
+			        strerror(errno));
+			return -1;
+		}
+		getcontext(&frames_context);
+		frames_context.uc_stack.ss_sp   = stack;
+		frames_context.uc_stack.ss_size = frames_stack_size;
+		frames_context.uc_link          = nullptr;
+		makecontext(&frames_context, frames_loop, 0);
+		frames_stack = stack;
+	}
+	hull_apple2_step_hook = stop_at != 0 || !until_pcs.empty() ? step_hook : nullptr;
+	frame_ended = false;
+	swapcontext(&requests_context, &frames_context);
+	in_frame = !frame_ended;
+	return frame_ended ? 1 : 0;
+}
+
+/* (cpu): at a stop, the 6502 as the hook saw it, the core's own registers
+ * then holding the flags in its loop's locals; else the core's. */
+std::string put_cpu()
+{
+	unsigned short     pc;
+	unsigned char      ra, x, y, p, s;
+	unsigned long long cycles;
+	if (in_frame) {
+		pc = stop_pc, ra = stop_regs[0], x = stop_regs[1], y = stop_regs[2], p = stop_regs[3];
+		s = stop_regs[4], cycles = stop_cycle;
+	} else {
+		hull_apple2_cpu(&pc, &ra, &x, &y, &p, &s, &cycles);
+	}
+	char out[160];
+	snprintf(out, sizeof out, "(cpu (pc %u) (a %u) (x %u) (y %u) (p %u) (s %u) (cycles %llu))", pc, ra, x,
+	         y, p, s, cycles);
+	return out;
+}
+
 /* The reply to one request, or "" for (quit). */
 /* The whole machine's state in a file, hull snapshot's: written whole by
  * a rename. */
@@ -501,12 +627,82 @@ std::string answer(const request &r, bool &quit)
 		n = 1;
 		if (r.word == "frames" && (a.size() != 1 || !number(a[0], n) || n == 0 || n > 36000))
 			return "(error \"(frames N): N from 1 to 36000\")";
-		unsigned long long before = cycles_now();
-		for (unsigned long long i = 0; i < n; i++) {
-			samples.clear();
-			retro_run();
-		}
+		/* A frame stopped in is finished, and is the first. */
+		unsigned long long before = in_frame ? stop_cycle : cycles_now();
+		stop_at = 0;
+		until_pcs.clear();
+		for (unsigned long long i = 0; i < n; i++)
+			if (run_on() < 0)
+				return "(error \"the frames cannot be run: no stack for them\")";
 		return "(ok " + std::to_string(cycles_now() - before) + ")";
+	}
+	if (r.word == "step") {
+		/* (step [N]): N of the 6502's instructions (1); from a stop the
+		 * one there is the first. 600 frames' ends running none is said. */
+		n = 1;
+		if (a.size() > 1 || (a.size() == 1 && (!number(a[0], n) || n == 0)))
+			return "(error \"(step [N]), N from 1\")";
+		stop_at = fired + n + (in_frame ? 0 : 1);
+		until_pcs.clear();
+		int got;
+		unsigned long long ended = 0;
+		while ((got = run_on()) == 1 && ++ended < 600)
+			;
+		stop_at = 0;
+		hull_apple2_step_hook = nullptr;
+		if (got < 0)
+			return "(error \"the frames cannot be stopped inside: no stack for them\")";
+		if (got == 1) {
+			fprintf(stderr, "hull-apple2: (step %llu) ran 600 frames without the 6502 running them\n", n);
+			return "(limit " + std::to_string(ended) + ")";
+		}
+		return put_cpu();
+	}
+	if (r.word == "until") {
+		/* (until PC [MAX]) or (until (PC ...) [MAX]): the machine run until
+		 * the 6502 is about to execute an instruction at one of them,
+		 * stopped there, or MAX frames (600) have ended. */
+		const bool listed = !a.empty() && !a[0].empty() && a[0][0] == '(';
+		unsigned long long max = 600, ended = 0, pc;
+		until_pcs.clear();
+		if (a.empty() || a.size() > 2 || (a.size() == 2 && (!number(a[1], max) || max == 0)))
+			return "(error \"(until PC [MAX]) or (until (PC ...) [MAX]), MAX frames from 1\")";
+		std::vector<std::string> pcs;
+		if (listed) {
+			std::string inner = a[0].substr(1, a[0].size() - 2), word;
+			for (char c : inner + " ") {
+				if (isspace((unsigned char)c)) {
+					if (!word.empty())
+						pcs.push_back(word);
+					word.clear();
+				} else {
+					word += c;
+				}
+			}
+		} else {
+			pcs.push_back(a[0]);
+		}
+		for (const std::string &text : pcs) {
+			if (!number(text, pc) || pc > 0xFFFF || until_pcs.size() == 16) {
+				until_pcs.clear();
+				return "(error \"(until ...), up to 16 of the 6502's addresses\")";
+			}
+			until_pcs.push_back(unsigned(pc));
+		}
+		if (until_pcs.empty())
+			return "(error \"(until PC [MAX]) or (until (PC ...) [MAX])\")";
+		stop_at = 0;
+		int got;
+		while ((got = run_on()) == 1 && ++ended < max)
+			;
+		until_pcs.clear();
+		hull_apple2_step_hook = nullptr;
+		if (got < 0)
+			return "(error \"the frames cannot be stopped inside: no stack for them\")";
+		if (got == 1)
+			return "(limit " + std::to_string(ended) + ")";
+		return listed ? "(reached " + std::to_string(reached) + " " + std::to_string(stop_cycle) + ")"
+		              : "(reached " + std::to_string(stop_cycle) + ")";
 	}
 	if (r.word == "type") {
 		if (a.size() != 1 || !r.quoted[0])
@@ -527,16 +723,11 @@ std::string answer(const request &r, bool &quit)
 		hull_apple2_key(static_cast<unsigned char>(n));
 		return "(ok)";
 	}
-	if (r.word == "cpu") {
-		unsigned short     pc;
-		unsigned char      ra, x, y, p, s;
-		unsigned long long cycles;
-		hull_apple2_cpu(&pc, &ra, &x, &y, &p, &s, &cycles);
-		char out[160];
-		snprintf(out, sizeof out, "(cpu (pc %u) (a %u) (x %u) (y %u) (p %u) (s %u) (cycles %llu))", pc,
-		         ra, x, y, p, s, cycles);
-		return out;
-	}
+	if (r.word == "cpu")
+		return put_cpu();
+	if ((r.word == "save" || r.word == "load" || r.word == "save-to" || r.word == "load-from") && in_frame)
+		/* Where a frame stands is no state's: finished first. */
+		return "(error \"the machine is stopped inside a frame, which no state holds: (frames 1) ends it\")";
 	if (r.word == "memory") {
 		/* (memory ADDR LENGTH) is main RAM; (memory SPACE ADDR LENGTH)
 		 * names it: main or aux, each 64K as the machine keeps it -- the

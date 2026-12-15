@@ -69,6 +69,31 @@ check "memory is hex, the screen's bytes" "$out" '^\(memory "c8d5cccca0c2cfcfd4"
 check "cpu is a list of fields" "$out" \
 	'^\(cpu \(pc 20[0-9]{2}\) \(a [0-9]+\) \(x [0-9]+\) \(y [0-9]+\) \(p [0-9]+\) \(s [0-9]+\) \(cycles [0-9]+\)\)$'
 
+# Stepping, inside a frame: the boot sector's key loop is LDA $C000 at
+# $0810 (2064), BPL $0810 at $0813 (2067), STA $C010 at $0815 (2069),
+# STA $0480,X at $0818, INX at $081B, JMP at $081C (2076). (until) stops
+# before LDA, (step) goes to BPL in 4 cycles and back in 3; the list form
+# names which was reached; no key, (until 2069 2) gives up after two
+# frames; a state is refused mid-frame; a key typed, (until 2069) arrives
+# and three steps store it, X then 1 and $0480 the key.
+out=$(printf '%s\n' '(until 2064)' '(step)' '(step)' '(save)' '(until (2064 2067) 5)' '(until 2069 2)' \
+	'(frames 1)' '(key 65)' '(until 2069)' '(step 3)' '(memory 1152 1)' '(until 70000)' '(step 0)' |
+	run --disk1 "$abs_disk" | tail -n +2)
+sline() { printf '%s\n' "$out" | sed -n "$1p"; }
+first=$(sline 1 | sed -n 's/^(reached \([0-9]*\))$/\1/p')
+check "(until PC) stops before the instruction there" "$(sline 1) $(sline 2)" '^\(reached [0-9]+\) \(cpu \(pc 2067\) '
+check "(step) runs the LDA, 4 cycles" "$(( $(sline 2 | sed -n 's/.*(cycles \([0-9]*\)))$/\1/p') - first ))" '^4$'
+check "and the BPL back, 3 more" "$(sline 3)" '^\(cpu \(pc 2064\) .*\(cycles '"$((first + 7))"'\)\)$'
+check "no state of a frame stopped in" "$(sline 4)" 'stopped inside a frame'
+check "(until (PC ...)) says which was reached" "$(sline 5)" '^\(reached 2067 [0-9]+\)$'
+check "(until PC MAX) gives up after MAX frames" "$(sline 6)" '^\(limit 2\)$'
+check "(frames 1) ends the frame stopped in" "$(sline 7)" '^\(ok [0-9]+\)$'
+check "a key typed, the loop goes on to store it" "$(sline 9)" '^\(reached [0-9]+\)$'
+check "three steps store it: X 1, the key in A, at the JMP" "$(sline 10)" '^\(cpu \(pc 2076\) \(a 193\) \(x 1\) '
+check "and $0480 holds it" "$(sline 11)" '^\(memory "c1"\)$'
+check "an address past 64K is refused" "$(sline 12)" "6502's addresses"
+check "and a step of none" "$(sline 13)" 'N from 1'
+
 out=$(printf '(frames 120)\n(type "hello\\nWORLD")\n(frames 30)\n(text)\n(key 33)\n(frame)\n(text)\n' | run --disk1 "$abs_disk")
 check "typed text reaches the program a key at a time, Return included" "$out" \
 	'^\(text "HULL BOOT[^"]*" "helloMWORLD +" '

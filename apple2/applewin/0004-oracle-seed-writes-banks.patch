@@ -1,8 +1,8 @@
 diff --git a/source/CPU.cpp b/source/CPU.cpp
-index 587c6497..1fd177e2 100644
+index 587c6497..846632a9 100644
 --- a/source/CPU.cpp
 +++ b/source/CPU.cpp
-@@ -213,6 +213,20 @@ void SetIrqOnLastOpcodeCycle()
+@@ -213,6 +213,26 @@ void SetIrqOnLastOpcodeCycle()
  
  //
  
@@ -18,6 +18,12 @@ index 587c6497..1fd177e2 100644
 +extern "C" {
 +__attribute__((visibility("default"))) int hull_apple2_regs_wanted = 0;
 +__attribute__((visibility("default"))) unsigned char hull_apple2_opcode_regs[5];
++// hull: before each instruction, while hull-apple2 steps the 6502
++// (apple2/applewin/0005): its PC and the cycle from power-on, the
++// registers in hull_apple2_opcode_regs. hull-apple2 may stop the machine
++// inside the call and go on later; nothing here changes for that.
++__attribute__((visibility("default")))
++void (*hull_apple2_step_hook)(unsigned short pc, unsigned long long cycle) = nullptr;
 +}
 +
  #include "CPU/cpu_general.inl"
@@ -52,10 +58,10 @@ index 5b52670d..35a0cb0c 100644
  			// Allow AppleWin debugger's single-stepping to just step the pending IRQ
  		}
 diff --git a/source/CPU/cpu_general.inl b/source/CPU/cpu_general.inl
-index b7ddd49b..4f491af5 100644
+index b7ddd49b..b6f0a363 100644
 --- a/source/CPU/cpu_general.inl
 +++ b/source/CPU/cpu_general.inl
-@@ -54,10 +54,35 @@ Foundation, Inc., 59 Temple Place, Suite 330, Boston, MA  02111-1307  USA
+@@ -54,10 +54,39 @@ Foundation, Inc., 59 Temple Place, Suite 330, Boston, MA  02111-1307  USA
  			*(memshadow[_6502_STACK_PAGE]-_6502_STACK_BEGIN+((regs.sp >= _6502_STACK_END) ? (regs.sp = _6502_STACK_BEGIN) : ++regs.sp)) \
  		)
  
@@ -68,17 +74,21 @@ index b7ddd49b..4f491af5 100644
 +extern unsigned short hull_apple2_opcode_pc;
 +extern "C" int hull_apple2_regs_wanted;
 +extern "C" unsigned char hull_apple2_opcode_regs[5];
++extern "C" void (*hull_apple2_step_hook)(unsigned short pc, unsigned long long cycle);
 +// At an instruction's start: its PC, and its registers where they are
-+// asked for, P from the loop's own flags, which regs.ps has only later.
++// asked for, P from the loop's own flags, which regs.ps has only later;
++// then the step hook, where hull-apple2 steps (apple2/applewin/0005).
 +#define HULL_OPCODE_START()																	\
 +	(hull_apple2_opcode_pc = regs.pc,														\
-+	 hull_apple2_regs_wanted ?																\
++	 hull_apple2_regs_wanted || hull_apple2_step_hook ?										\
 +	 (hull_apple2_opcode_regs[0] = regs.a, hull_apple2_opcode_regs[1] = regs.x,				\
 +	  hull_apple2_opcode_regs[2] = regs.y,													\
 +	  hull_apple2_opcode_regs[3] = (BYTE)((regs.ps & ~(AF_SIGN | AF_OVERFLOW | AF_ZERO | AF_CARRY)) |	\
 +	                                     (flagn ? AF_SIGN : 0) | (flagv ? AF_OVERFLOW : 0) |		\
 +	                                     (flagz ? AF_ZERO : 0) | (flagc ? AF_CARRY : 0)),		\
-+	  hull_apple2_opcode_regs[4] = (BYTE)regs.sp, 0) : 0)
++	  hull_apple2_opcode_regs[4] = (BYTE)regs.sp, 0) : 0,									\
++	 hull_apple2_step_hook ?																\
++	 (hull_apple2_step_hook(regs.pc, g_nCumulativeCycles + uExecutedCycles), 0) : 0)
 +#define HULL_WRITE(addr_, value_)																	\
 +			if (hull_apple2_write_hook)																\
 +				hull_apple2_write_hook(hull_apple2_opcode_pc, (WORD)(addr_), (BYTE)(value_),		\
@@ -92,7 +102,7 @@ index b7ddd49b..4f491af5 100644
  			LPBYTE page = memwrite[_6502_STACK_PAGE];							\
  			if (page) {															\
  				*(page+(regs.sp & 0xFF)) = (BYTE)(a);							\
-@@ -95,6 +120,7 @@ Foundation, Inc., 59 Temple Place, Suite 330, Boston, MA  02111-1307  USA
+@@ -95,6 +124,7 @@ Foundation, Inc., 59 Temple Place, Suite 330, Boston, MA  02111-1307  USA
  
  #define _WRITE(a) {																		\
  			{																			\
@@ -100,7 +110,7 @@ index b7ddd49b..4f491af5 100644
  				memdirty[addr >> 8] = 0xFF;												\
  				LPBYTE page = memwrite[addr >> 8];										\
  				if (page)																\
-@@ -105,6 +131,7 @@ Foundation, Inc., 59 Temple Place, Suite 330, Boston, MA  02111-1307  USA
+@@ -105,6 +135,7 @@ Foundation, Inc., 59 Temple Place, Suite 330, Boston, MA  02111-1307  USA
  		}
  #define _WRITE_ALT(a) {																	\
  			{																			\
@@ -108,7 +118,7 @@ index b7ddd49b..4f491af5 100644
  				memdirty[addr >> 8] = 0xFF;												\
  				LPBYTE page = memwrite[addr >> 8];										\
  				if (page) {																\
-@@ -117,6 +144,7 @@ Foundation, Inc., 59 Temple Place, Suite 330, Boston, MA  02111-1307  USA
+@@ -117,6 +148,7 @@ Foundation, Inc., 59 Temple Place, Suite 330, Boston, MA  02111-1307  USA
  			}																			\
  		}
  #define _WRITE_WITH_IO_F8xx(a) {											/* GH#827 */\
