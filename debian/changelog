@@ -1,3 +1,11 @@
+hull (0.90-035) unstable; urgency=medium
+
+  * A played machine's picture is shown at once again, so its controls
+    answer without delay; its sound is kept within three frames of the
+    picture on a desktop, rather than the picture waiting for the sound.
+
+ -- Nabeel Sowan <nabeel@vibes.se>  Wed, 16 Dec 2026 00:33:07 +0100
+
 hull (0.90-034) unstable; urgency=medium
 
   * hull-gui: Play a Game (Ctrl+G) chooses a NES, Mega Drive, 32X, Mega CD
