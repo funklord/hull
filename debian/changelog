@@ -1,3 +1,12 @@
+hull (0.90-024) unstable; urgency=medium
+
+  * (backend genesis): a Mega Drive game played as a hull machine, in
+    hull-gui's Screen tab, its F8 window and --play, on a terminal over
+    ssh, its pad and sound with it. hull-genesis plays on a window of its
+    own as well, and keeps a cartridge's save RAM beside its ROM.
+
+ -- Nabeel Sowan <nabeel@vibes.se>  Tue, 15 Dec 2026 08:10:39 +0100
+
 hull (0.90-023) unstable; urgency=medium
 
   * hull-genesis, a package of its own: a Mega Drive around Genesis Plus
