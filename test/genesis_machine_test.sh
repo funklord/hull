@@ -236,6 +236,35 @@ check "hull exec ID -- sound gives the machine's sound" "$(printf '%s\n' "$out" 
 out=$(cd "$dir" && XDG_RUNTIME_DIR=$dir/run timeout 30 "$hull" exec "$id" -- ls 2>&1; echo "status $?")
 check "any other command is refused, saying what there is" "$out" \
 	'nothing of hull.s runs in a Mega Drive to run a command: `view` is its picture and pad 1'
+# hull-gui plays it as well, where it is built beside hull: its Screen tab
+# on an Xvfb of the test's own, never the user's display, drawing the
+# blue backdrop.
+gui=$(dirname "$hull")/hull-gui
+winx=""
+for n in $(seq 140 199); do
+	[ -e "/tmp/.X$n-lock" ] || [ -e "/tmp/.X11-unix/X$n" ] || { winx=$n; break; }
+done
+if [ -x "$gui" ] && command -v Xvfb > /dev/null && [ -n "$winx" ] && python3 -c 'import PIL' 2> /dev/null; then
+	mkdir -p "$dir/gui-home" "$dir/gui-config"
+	timeout 60 Xvfb ":$winx" -ac -nolisten tcp -screen 0 1280x1024x24 > /dev/null 2>&1 &
+	xvfb=$!
+	sleep 2
+	(cd "$dir" && HOME=$dir/gui-home XDG_CONFIG_HOME=$dir/gui-config XDG_RUNTIME_DIR=$dir/run \
+		DISPLAY=":$winx" QT_QPA_PLATFORM=xcb timeout 60 "$gui" --hull "$hull" \
+		--picture "$dir/tab.png" --select "$id" --tab Screen > /dev/null 2>&1)
+	kill "$xvfb" 2> /dev/null
+	wait "$xvfb" 2> /dev/null
+	out=$(python3 -c '
+import sys
+from PIL import Image
+im = Image.open(sys.argv[1]).convert("RGB")
+print(sum(1 for (r, g, b) in im.getdata() if r < 12 and g < 12 and abs(b - 0xee) < 12))' "$dir/tab.png" 2>&1)
+	# The picture's 256 x 224 at least, the view's 320 x 240 holding it.
+	check "hull-gui's Screen tab draws the game, 256 by 224 at least" "$out" '^(5[7-9][0-9]{3}|[6-9][0-9]{4}|[0-9]{6,})$'
+else
+	echo "genesis_machine_test: no hull-gui beside hull, Xvfb, free display or PIL: the Screen tab not drawn"
+fi
+
 (cd "$dir" && XDG_RUNTIME_DIR=$dir/run timeout 30 "$hull" stop "$id" > /dev/null 2>&1)
 wait "$viewed"
 
