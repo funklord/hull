@@ -211,6 +211,7 @@ reason, and where one exists, the `--accept` token that takes it anyway).
 | `dosbox` | dos | full PC emulation | DOS | dosbox | written |
 | `dosemu` | dos | DOS on the host's CPU | FreeDOS (fdpp) | dosemu2 | written |
 | `nes` | console | a NES and its cartridge, Mesen2's core | none | the `hull-nes` package, or `make install-nes` | written |
+| `genesis` | console | a Mega Drive (Genesis) and its cartridge, Genesis Plus GX's core | none | the `hull-genesis` package, or `make install-genesis` | written |
 | `apple2` | micro | an Apple II, II plus or IIe, AppleWin's core | none | the `hull-apple2` package, or `make install-apple2`, and your own ROM dumps | written |
 | `qemu-pc` | pc | a whole PC, by KVM or emulated | the guest's own | qemu | written |
 | `virtualbox` | vm | hardware virtualization, inside a qemu vm | its own | VirtualBox's `vboxdrv`, `/dev/kvm`, `hull virtualbox fetch` | written |

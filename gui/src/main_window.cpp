@@ -848,9 +848,11 @@ void main_window::update_screen_tab()
 	 * through the next Start of the same id, the new run never shown. */
 	/* A NES has no address, having no network: its game is reached by
 	 * its id. */
-	/* A NES or an Apple II: played by its view, whatever its address. */
+	/* A NES, a Mega Drive or an Apple II: played by its view, whatever
+	 * its address. */
 	const bool    nes = i >= 0 && i < rows.size() && rows[i].is_held &&
 	                    (rows[i].held.engine == QStringLiteral("nes") ||
+	                     rows[i].held.engine == QStringLiteral("genesis") ||
 	                     rows[i].held.engine == QStringLiteral("apple2"));
 	const bool    running = i >= 0 && i < rows.size() && rows[i].is_held &&
 	                        state_live(rows[i].held.state) &&
@@ -2516,11 +2518,12 @@ void main_window::open_screen()
 	const QString address = rows[i].held.address;
 	const QString at = address + QStringLiteral(":5900");
 
-	/* A NES's game or an Apple II, a window of its own on the desktop or
-	 * the terminal alike: hull-tui has no Screen tab, so this is its way
-	 * to play. */
+	/* A NES's or a Mega Drive's game or an Apple II, a window of its own
+	 * on the desktop or the terminal alike: hull-tui has no Screen tab, so
+	 * this is its way to play. */
 	const QString engine = rows[i].held.engine;
-	if (engine == QStringLiteral("nes") || engine == QStringLiteral("apple2")) {
+	if (engine == QStringLiteral("nes") || engine == QStringLiteral("genesis") ||
+	    engine == QStringLiteral("apple2")) {
 		const bool apple = engine == QStringLiteral("apple2");
 		auto      *window = new play_view(hull, id);
 		QString    why;

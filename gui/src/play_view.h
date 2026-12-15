@@ -1,9 +1,9 @@
 /* play_view.h -- a played machine in hull-gui's Screen tab, its F8 window
- * and `--play`: a NES's game (project.md section 5.0, nes) or an Apple
- * II (#apple2). `hull exec ID -- view` gives its frames, drawn as they
+ * and `--play`: a NES's or a Mega Drive's game (project.md section 5.0,
+ * nes; #genesis) or an Apple II (#apple2). `hull exec ID -- view` gives its frames, drawn as they
  * come, and takes its keyboard; `-- sound` its sound, played on a
  * desktop. The header the view opens with says which machine it is, so
- * the keyboard is a NES's pad 1 or an Apple II's keys -- wherever the
+ * the keyboard is a console's pad 1 or an Apple II's keys -- wherever the
  * window is, on the desktop or on a terminal under qtty, over ssh. */
 
 #ifndef HULL_GUI_PLAY_VIEW_H
@@ -30,7 +30,7 @@ class play_view : public raster_base {
 
 public:
 	/* Which machine the view said it is, from its header. */
-	enum machine_kind { unknown, nes, apple2 };
+	enum machine_kind { unknown, nes, apple2, genesis };
 
 	play_view(const QString &hull, const QString &id, QWidget *parent = nullptr);
 	~play_view() override;
@@ -39,7 +39,7 @@ public:
 	/* For tests: frames drawn, pad 1 as last sent, the picture, and
 	 * whether its sound is asked for (on a desktop, not under qtty). */
 	int          frames() const { return drawn; }
-	quint8       pad() const { return sent; }
+	quint16      pad() const { return sent; }
 	quint8       stick() const { return stick_sent; }
 	QImage       picture() const { return frame; }
 	bool         hearing() const { return listen != nullptr; }
@@ -84,16 +84,18 @@ private:
 	 * desktop does, a hold where it does not. */
 	Qtty::KeyboardState *keys = nullptr;
 #endif
-	/* A NES's pad 1: the buttons held, and, built without qtty, when each
-	 * lets go where the keyboard says nothing of releases. */
-	quint8    held = 0;
-	quint8    sent = 0;
+	/* A console's pad 1: the buttons held -- a NES's eight, or a Mega
+	 * Drive's twelve, Genesis Plus GX's INPUT_ bits -- and, built without
+	 * qtty, when each lets go where the keyboard says nothing of
+	 * releases. */
+	quint16   held = 0;
+	quint16   sent = 0;
 	/* An Apple II's joystick (hull-apple2's (stick N) bits): its buttons
 	 * the Alt keys, its stick the keypad's arrows. */
 	quint8    stick_held = 0;
 	quint8    stick_sent = 0;
 	bool      releases = false;
-	qint64    until[8] = {};
+	qint64    until[12] = {};
 	QElapsedTimer clock;
 	QTimer   *expiry = nullptr;
 	/* Its sound, `hull exec ID -- sound`, played where a device is. */

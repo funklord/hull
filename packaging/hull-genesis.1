@@ -9,13 +9,40 @@ hull-genesis \- a Mega Drive, driven a frame or an instruction at a time
 .IR N ]
 .I ROM
 .br
+.B hull-genesis \-\-window
+.RB [ \-\-frames
+.IR N ]
+.RB [ \-\-screenshot
+.IR PATH ]
+.RB [ \-\-view
+.IR SOCKET ]
+.RB [ \-\-sound
+.IR SOCKET ]
+.RI [ "the same flags" ]
+.I ROM
+.br
 .B hull-genesis \-\-version
 .SH DESCRIPTION
 .B hull-genesis
 is hull's Mega Drive (Genesis), around Genesis Plus GX's core, which it
-links; its 68000 is Musashi.
+links; its 68000 is Musashi. A hull machine of
+.B (backend genesis)
+plays a game with it, in hull-gui's Screen tab among other places.
 .PP
-It reads one request per line on standard input and answers each with
+With
+.BR \-\-window ,
+it plays the game on a window at the console's frame rate, its sound on
+the default device where one opens. The keyboard is pad 1: the arrows,
+.BR Z ", " X " and " C
+for A, B and C,
+.B Enter
+for Start,
+.BR A ", " S " and " D
+for X, Y and Z, and
+.B Shift
+for Mode.
+.PP
+Without it, it reads one request per line on standard input and answers each with
 one s-expression on standard output: run frames, hold the pads' buttons,
 step the 68000 an instruction at a time with the clocks each took, read
 and set its registers, read the cartridge's ROM, work RAM, VRAM, CRAM,
@@ -49,10 +76,38 @@ as a real console's come up holding whatever they hold; without it, or
 with 0, they come up zeroed. Each start of one cartridge with one seed is
 the same.
 .TP
+.BI \-\-frames " N"
+with
+.BR \-\-window ,
+end after
+.I N
+frames.
+.TP
+.BI \-\-screenshot " PATH"
+with
+.BR \-\-window ,
+write the last frame to
+.I PATH
+as a PPM.
+.TP
+.BI \-\-view " SOCKET"
+with
+.BR \-\-window ,
+serve the picture to viewers on a Unix socket: a header line, then whole
+320 by 240 RGB frames, the console's picture centred in them; each byte a
+viewer writes is half of pad 1 as it holds it.
+.TP
+.BI \-\-sound " SOCKET"
+with
+.BR \-\-window ,
+serve its sound likewise: a header line, then 44.1 kHz stereo 16-bit
+little-endian samples as each frame mixes them.
+.TP
 .B \-\-version
 say the version and end.
 .SH EXIT STATUS
-0 when the requests end normally; 1 when the cartridge cannot be loaded;
+0 when the window or the requests end normally; 1 when the cartridge
+cannot be loaded or no window opens;
 2 for a usage error.
 .SH COPYRIGHT
 Genesis Plus GX is under its own terms: it may not be sold, nor used in a

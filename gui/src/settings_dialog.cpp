@@ -72,7 +72,8 @@ settings_dialog::settings_dialog(const QString &file_path, bool pc, const QStrin
 	 * name the class or its engine. */
 	const QString backend = spec_value(text, { QStringLiteral("backend") });
 	const bool    apple2 = backend == QStringLiteral("apple2") || backend == QStringLiteral("micro");
-	const bool    nes = backend == QStringLiteral("nes") || backend == QStringLiteral("console");
+	const bool    nes = backend == QStringLiteral("nes") || backend == QStringLiteral("console") ||
+	                    backend == QStringLiteral("genesis");
 	const bool    dos = backend == QStringLiteral("dos") || backend == QStringLiteral("dosbox") ||
 	                    backend == QStringLiteral("dosemu");
 	const bool    played = apple2 || nes;

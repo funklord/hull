@@ -44,6 +44,38 @@ int button(const QKeyEvent *event)
 	}
 }
 
+/* A key's button on a Mega Drive's pad 1, its bit in hull-genesis's pad
+ * (Genesis Plus GX's INPUT_UP ... INPUT_MODE), or -1: Z X C its A B C,
+ * Enter Start, A S D its X Y Z, Shift Mode, as hull-genesis's own window
+ * has them. */
+int genesis_button(const QKeyEvent *event)
+{
+	int key = event->key();
+
+	if (key == 0 && event->text().size() == 1) {
+		const QChar c = event->text().at(0).toLower();
+		key = c == QLatin1Char('z') ? Qt::Key_Z : c == QLatin1Char('x') ? Qt::Key_X :
+		      c == QLatin1Char('c') ? Qt::Key_C : c == QLatin1Char('a') ? Qt::Key_A :
+		      c == QLatin1Char('s') ? Qt::Key_S : c == QLatin1Char('d') ? Qt::Key_D : 0;
+	}
+	switch (key) {
+	case Qt::Key_Up:     return 0;
+	case Qt::Key_Down:   return 1;
+	case Qt::Key_Left:   return 2;
+	case Qt::Key_Right:  return 3;
+	case Qt::Key_X:      return 4;          /* B */
+	case Qt::Key_C:      return 5;          /* C */
+	case Qt::Key_Z:      return 6;          /* A */
+	case Qt::Key_Return:
+	case Qt::Key_Enter:  return 7;          /* Start */
+	case Qt::Key_D:      return 8;          /* Z */
+	case Qt::Key_S:      return 9;          /* Y */
+	case Qt::Key_A:      return 10;         /* X */
+	case Qt::Key_Shift:  return 11;         /* Mode */
+	default:             return -1;
+	}
+}
+
 /* A key as an Apple II's code, what hull-apple2 types; -1 for none. Its
  * keyboard is ASCII: the text a key gives, or a control code. */
 int apple_key(const QKeyEvent *event)
@@ -107,6 +139,8 @@ QString play_view::keys_note(const QString &engine)
 	if (engine == QStringLiteral("apple2"))
 		return QStringLiteral("the keyboard is the Apple II's, the Alt keys its Apple keys and the "
 		                      "keypad its joystick");
+	if (engine == QStringLiteral("genesis"))
+		return QStringLiteral("arrows, Z X C for A B C, Enter Start, A S D for X Y Z, Shift Mode");
 	return QStringLiteral("arrows, X for A, Z for B, Enter Start, Space Select");
 }
 
@@ -127,22 +161,29 @@ play_view::play_view(const QString &hull, const QString &id, QWidget *parent)
 #endif
 }
 
-/* A NES's pad as qtty's keyboard state holds it. */
+/* A console's pad as qtty's keyboard state holds it. */
 void play_view::read_keys()
 {
 #ifdef HULL_QTTY
-	static const int pad_keys[8][2] = {
+	static const int nes_keys[8][2] = {
 		{ Qt::Key_X, 0 }, { Qt::Key_Z, 0 }, { Qt::Key_Space, Qt::Key_Shift },
 		{ Qt::Key_Return, Qt::Key_Enter }, { Qt::Key_Up, 0 }, { Qt::Key_Down, 0 },
 		{ Qt::Key_Left, 0 }, { Qt::Key_Right, 0 },
 	};
-	quint8 now = 0;
+	static const int genesis_keys[12][2] = {
+		{ Qt::Key_Up, 0 }, { Qt::Key_Down, 0 }, { Qt::Key_Left, 0 }, { Qt::Key_Right, 0 },
+		{ Qt::Key_X, 0 }, { Qt::Key_C, 0 }, { Qt::Key_Z, 0 }, { Qt::Key_Return, Qt::Key_Enter },
+		{ Qt::Key_D, 0 }, { Qt::Key_S, 0 }, { Qt::Key_A, 0 }, { Qt::Key_Shift, 0 },
+	};
+	const int (*pad_keys)[2] = machine == genesis ? genesis_keys : nes_keys;
+	const int buttons = machine == genesis ? 12 : 8;
+	quint16   now = 0;
 
-	if (machine != nes)
+	if (machine != nes && machine != genesis)
 		return;
-	for (int b = 0; b < 8; b++)
+	for (int b = 0; b < buttons; b++)
 		if (keys->is_down(pad_keys[b][0]) || (pad_keys[b][1] != 0 && keys->is_down(pad_keys[b][1])))
-			now = static_cast<quint8>(now | (1u << b));
+			now = static_cast<quint16>(now | (1u << b));
 	held = now;
 	send_pad();
 #endif
@@ -207,7 +248,8 @@ void play_view::read_sound()
 		bool                    ok = false;
 		const unsigned          rate = words.size() == 6 ? words[3].toUInt(&ok) : 0u;
 		if (!ok || words[1] != "sound" || words[2] != "1" || words[4] != "2" || words[5] != "s16le" ||
-		    (words[0] != "hull-nes" && words[0] != "hull-apple2") || rate < 8000 || rate > 192000 ||
+		    (words[0] != "hull-nes" && words[0] != "hull-apple2" && words[0] != "hull-genesis") ||
+		    rate < 8000 || rate > 192000 ||
 		    snd_pcm_set_params(pcm, SND_PCM_FORMAT_S16_LE, SND_PCM_ACCESS_RW_INTERLEAVED, 2, rate, 1,
 		                       100000) != 0) {
 			listen->kill();
@@ -241,10 +283,12 @@ void play_view::read_frames()
 			columns = words[3].toInt(&w_ok);
 			rows = words[4].toInt(&h_ok);
 		}
-		machine = words.value(0) == "hull-nes" ? nes : words.value(0) == "hull-apple2" ? apple2 : unknown;
+		machine = words.value(0) == "hull-nes" ? nes : words.value(0) == "hull-apple2" ? apple2 :
+		          words.value(0) == "hull-genesis" ? genesis : unknown;
 		if (machine == unknown || !w_ok || !h_ok || words[1] != "view" || words[2] != "1" ||
 		    words[5] != "rgb" || columns < 1 || rows < 1 || columns > 4096 || rows > 4096 ||
-		    (machine == nes && (columns != 256 || rows != 240))) {
+		    (machine == nes && (columns != 256 || rows != 240)) ||
+		    (machine == genesis && (columns != 320 || rows != 240))) {
 			machine = unknown;
 			pending.clear();
 			view->kill();
@@ -282,8 +326,8 @@ void play_view::paintEvent(QPaintEvent *)
 }
 
 /* The key that closes a view that is a window of its own, `--play`'s:
- * Escape for a NES, which has none; F12 for an Apple II, whose Escape is
- * its own. */
+ * Escape for a console, which has none; F12 for an Apple II, whose Escape
+ * is its own. */
 bool play_view::closing_key(const QKeyEvent *event) const
 {
 	if (!isWindow())
@@ -312,7 +356,7 @@ void play_view::keyPressEvent(QKeyEvent *event)
 		view->write(&byte, 1);
 		return;
 	}
-	const int b = machine == nes ? button(event) : -1;
+	const int b = machine == nes ? button(event) : machine == genesis ? genesis_button(event) : -1;
 
 	if (b < 0) {
 		raster_base::keyPressEvent(event);
@@ -328,7 +372,7 @@ void play_view::keyPressEvent(QKeyEvent *event)
 		if (!expiry->isActive())
 			expiry->start();
 	}
-	held = static_cast<quint8>(held | (1u << b));
+	held = static_cast<quint16>(held | (1u << b));
 	send_pad();
 }
 
@@ -343,7 +387,7 @@ void play_view::keyReleaseEvent(QKeyEvent *event)
 		}
 		return;
 	}
-	const int b = machine == nes ? button(event) : -1;
+	const int b = machine == nes ? button(event) : machine == genesis ? genesis_button(event) : -1;
 
 	if (b < 0) {
 		raster_base::keyReleaseEvent(event);
@@ -361,7 +405,7 @@ void play_view::keyReleaseEvent(QKeyEvent *event)
 		return;
 	releases = true;
 	expiry->stop();
-	held = static_cast<quint8>(held & ~(1u << b));
+	held = static_cast<quint16>(held & ~(1u << b));
 	send_pad();
 }
 
@@ -395,9 +439,9 @@ void play_view::expire()
 {
 	const qint64 now = clock.elapsed();
 
-	for (int b = 0; b < 8; b++)
+	for (int b = 0; b < 12; b++)
 		if ((held & (1u << b)) && until[b] <= now)
-			held = static_cast<quint8>(held & ~(1u << b));
+			held = static_cast<quint16>(held & ~(1u << b));
 	if (held == 0)
 		expiry->stop();
 	send_pad();
@@ -415,11 +459,27 @@ void play_view::send_stick()
 	view->write(&byte, 1);
 }
 
+/* Pad 1 as the view takes it: a NES's a byte; a Mega Drive's two halves,
+ * each a byte -- under $80 up, down, left, right, B, C and A, from $80
+ * Start, Z, Y, X and Mode -- only the half that changed sent. */
 void play_view::send_pad()
 {
-	if (machine != nes || held == sent || view == nullptr || view->state() != QProcess::Running)
+	if ((machine != nes && machine != genesis) || held == sent || view == nullptr ||
+	    view->state() != QProcess::Running)
 		return;
+	if (machine == nes) {
+		sent = held;
+		const char byte = static_cast<char>(sent);
+		view->write(&byte, 1);
+		return;
+	}
+	if ((held ^ sent) & 0x7Fu) {
+		const char low = static_cast<char>(held & 0x7Fu);
+		view->write(&low, 1);
+	}
+	if ((held ^ sent) & 0xF80u) {
+		const char high = static_cast<char>(0x80u | ((held >> 7) & 0x1Fu));
+		view->write(&high, 1);
+	}
 	sent = held;
-	const char byte = static_cast<char>(sent);
-	view->write(&byte, 1);
 }

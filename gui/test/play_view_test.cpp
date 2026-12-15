@@ -1,11 +1,11 @@
 /* play_view_test.cpp -- play_view (gui/src/play_view.h) against a
  * stand-in hull: a script answering `exec ID -- view` with the view's
  * header and one frame of $112233, a NES's or, for an id starting a2, an
- * Apple II's, then keeping every byte it is sent. Run offscreen by `make
+ * Apple II's, or md, a Mega Drive's, then keeping every byte it is sent. Run offscreen by `make
  * check-nes`; everything is in a temporary directory of its own. Checks
  * the frame drawn, keys to a NES's pad 1 with releases reported (a
- * desktop's) and without them (a terminal's, under qtty), and keys typed
- * into an Apple II. */
+ * desktop's) and without them (a terminal's, under qtty), keys typed
+ * into an Apple II, and a Mega Drive's pad sent in its two halves. */
 
 #include "play_view.h"
 
@@ -77,6 +77,12 @@ int main(int argc, char **argv)
 		for (int i = 0; i < 560 * 384; i++)
 			frame.write("\x11\x22\x33", 3);
 	}
+	{
+		QFile frame(dir.filePath("frame3"));
+		frame.open(QIODevice::WriteOnly);
+		for (int i = 0; i < 320 * 240; i++)
+			frame.write("\x11\x22\x33", 3);
+	}
 	/* hull exec ID -- view: the header, the frame, then what it is sent
 	 * kept in a file named for the id, until it is killed. */
 	const QString hull = dir.filePath("hull");
@@ -93,6 +99,11 @@ int main(int argc, char **argv)
 		                            "  fi\n"
 		                            "  printf 'hull-apple2 view 1 560 384 rgb\\n'\n"
 		                            "  cat '%1/frame2'\n"
+		                            "  exec cat > '%1/sent.'\"$2\" ;;\n"
+		                            "md*)\n"
+		                            "  [ \"$1 $3 $4\" = 'exec -- view' ] || exec sleep 30\n"
+		                            "  printf 'hull-genesis view 1 320 240 rgb\\n'\n"
+		                            "  cat '%1/frame3'\n"
 		                            "  exec cat > '%1/sent.'\"$2\" ;;\n"
 		                            "bad*)\n"
 		                            "  printf 'hull-nes view 1 999 240 rgb\\n'\n"
@@ -248,6 +259,35 @@ int main(int argc, char **argv)
 		check(view.isVisible(), "a window of its own, Escape is the Apple II's and does not close it");
 		key(&view, QEvent::KeyPress, Qt::Key_F12);
 		check(!view.isVisible(), "F12 does");
+	}
+
+	/* A Mega Drive: its 320 x 240, and its twelve buttons sent as two
+	 * halves, a byte under $80 for up, down, left, right, B, C and A and
+	 * one from $80 for Start, Z, Y, X and Mode, each only as it changes. */
+	{
+		play_view view(hull, QStringLiteral("mddesk"));
+		QString   why;
+
+		view.open(&why);
+		check(wait_for([&] { return view.frames() == 1; }, 5000), "a Mega Drive's frame is read");
+		check(view.kind() == play_view::genesis, "the header says it is a Mega Drive");
+		check(view.picture().size() == QSize(320, 240), "at 320 x 240");
+		key(&view, QEvent::KeyPress, Qt::Key_Z);
+		check(view.pad() == 0x40, "Z is A");
+		key(&view, QEvent::KeyPress, Qt::Key_Return);
+		check(view.pad() == 0xC0, "Enter Start, with A held");
+		key(&view, QEvent::KeyPress, Qt::Key_A);
+		check(view.pad() == 0x4C0, "A is X");
+		key(&view, QEvent::KeyRelease, Qt::Key_Z);
+		key(&view, QEvent::KeyRelease, Qt::Key_Return);
+		key(&view, QEvent::KeyRelease, Qt::Key_A);
+		check(view.pad() == 0x000, "and all let go");
+		wait_for([&] { return kept(dir.filePath("sent.mddesk")).size() == 6; }, 3000);
+		check(kept(dir.filePath("sent.mddesk")) == QByteArray("\x40\x81\x89\x00\x88\x80", 6),
+		      "each change the half it touched: A, Start, X, then each let go");
+		view.show();
+		key(&view, QEvent::KeyPress, Qt::Key_Escape);
+		check(!view.isVisible(), "a window of its own, Escape closes it");
 	}
 
 	/* A header that is not a view's it knows ends the view. */

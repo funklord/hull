@@ -1,19 +1,23 @@
 /*
- * nes.c -- the console class's NES engine, `(backend nes)` (project.md
- * section 5.0, nes): a game played on a window, as the dos class plays
- * DOSBox's.
+ * console.c -- the console class's engines: the NES, `(backend nes)`
+ * (project.md section 5.0, nes), and the Mega Drive, `(backend genesis)`
+ * (#genesis). A game played on a window, as the dos class plays DOSBox's;
+ * one body, each console a description of its program, its flags and its
+ * words.
  *
  * The machine's directory holds the game: (command "GAME.nes" FLAG...)
- * names its ROM there and any of hull-nes's flags -- the pins, --frames N,
- * --screenshot NAME (written in the directory). The engine runs `hull-nes
- * --window` as a child: hull-nes links the vendored GPL-3 core and hull
- * never does, so the machine is a process, as DOSBox is. Under (display
- * window) its window is on the run's X display; without one it runs
- * under SDL's dummy video, a machine with no screen that plays on until
- * --frames or `hull stop`. Its sound is heard with the window, on the
- * user's sound server, and is none without one.
+ * names its ROM there and any of the program's flags a machine may give
+ * (--frames N and --screenshot NAME, written in the directory, among
+ * them). The engine runs `hull-nes --window` or `hull-genesis --window`
+ * as a child: each links a core under its own terms, GPL-3 or Genesis
+ * Plus GX's, and hull never does, so the machine is a process, as DOSBox
+ * is. Under (display window) its window is on the run's X display;
+ * without one it runs under SDL's dummy video, a machine with no screen
+ * that plays on until --frames or `hull stop`. Its sound is heard with
+ * the window, on the user's sound server, and is none without one.
  *
- * hull-nes is looked for on the core's PATH (`make install-nes` puts it there).
+ * The program is looked for on the core's PATH (`make install-nes`,
+ * `make install-genesis` or their packages put it there).
  */
 
 #define _GNU_SOURCE
@@ -42,13 +46,25 @@
 
 static const hull_host_ops *host;
 
+/* What tells one console's engine from another's. */
+typedef struct console {
+	const char        *engine;      /* "nes": the backend, and the directory's prefix */
+	const char        *program;     /* "hull-nes" */
+	const char        *noun;        /* "a NES", for what is said */
+	const char        *rom;         /* "GAME.nes", an example */
+	const char        *install;     /* how the program comes to be on PATH */
+	const char *const *bare;        /* the program's flags a machine may give */
+	const char *const *valued;      /* and those that take a value */
+} console;
+
 struct hull_machine {
+	const console   *kind;
 	hull_core       *core;
 	char             dir[4096];        /* the engine's own, under the runtime dir: its log */
 	char            *root;             /* the game's directory */
 	char            *display;          /* (display window): the run's X display, or NULL */
 	char            *xauthority;
-	char            *argv[MAX_ARGS];   /* hull-nes's, from "--window" to the ROM */
+	char            *argv[MAX_ARGS];   /* the program's, from "--window" to the ROM */
 	char             detail[512];
 	pid_t            pid;
 	pthread_t        reader;
@@ -61,7 +77,7 @@ struct hull_machine {
 	char             sshd[64];
 };
 
-/* `hull exec ID -- view`: a connection to hull-nes's view socket. */
+/* `hull exec ID -- view`: a connection to the program's view socket. */
 struct hull_stream {
 	hull_machine *machine;
 	hull_core    *core;
@@ -99,21 +115,27 @@ static int inside(const char *name)
 	return name[0] != '\0' && name[0] != '/' && strstr(name, "..") == NULL;
 }
 
-/* hull-nes's flags a machine may give, and whether each takes a value. */
-static int flag_takes(const char *flag)
+/* The program's flags a machine may give, and whether each takes a value. */
+static int flag_takes(const console *kind, const char *flag)
 {
-	static const char *const bare[]  = { "--open-bus", "--undocumented", "--decimal",
-	                                     "--frame-irq", NULL };
-	static const char *const value[] = { "--ram", "--bus-conflicts", "--frames", "--screenshot",
-	                                     NULL };
-
-	for (unsigned i = 0u; bare[i] != NULL; i++)
-		if (strcmp(flag, bare[i]) == 0)
+	for (unsigned i = 0u; kind->bare[i] != NULL; i++)
+		if (strcmp(flag, kind->bare[i]) == 0)
 			return 0;
-	for (unsigned i = 0u; value[i] != NULL; i++)
-		if (strcmp(flag, value[i]) == 0)
+	for (unsigned i = 0u; kind->valued[i] != NULL; i++)
+		if (strcmp(flag, kind->valued[i]) == 0)
 			return 1;
 	return -1;
+}
+
+/* Those flags, for a message: "--a, --b, ...". */
+static void flags_said(const console *kind, char *out, size_t cap)
+{
+	size_t n = 0u;
+
+	out[0] = '\0';
+	for (int list = 0; list < 2; list++)
+		for (const char *const *f = list == 0 ? kind->valued : kind->bare; *f != NULL && n < cap; f++)
+			n += (size_t)snprintf(out + n, cap - n, "%s%s", n > 0u ? ", " : "", *f);
 }
 
 static const char *read_plan(hull_machine *m, const hull_sexpr_doc *doc,
@@ -128,7 +150,9 @@ static const char *read_plan(hull_machine *m, const hull_sexpr_doc *doc,
 
 	if (source == NULL || strncmp(source, "dir:", 4u) != 0 || source[4] == '\0') {
 		free(source);
-		return "a nes machine runs a dir source, the directory its game is in";
+		snprintf(m->detail, sizeof m->detail, "a %s machine runs a dir source, the directory its "
+		         "game is in", m->kind->engine);
+		return m->detail;
 	}
 	m->root = hull_access_path(doc, source + 4);
 	free(source);
@@ -150,14 +174,19 @@ static const char *read_plan(hull_machine *m, const hull_sexpr_doc *doc,
 		}
 		free(display);
 	}
-	if (!hull_access_find(doc, machine, "command", &entry))
-		return "a nes machine needs (command \"GAME.nes\"), its ROM in the directory";
+	if (!hull_access_find(doc, machine, "command", &entry)) {
+		snprintf(m->detail, sizeof m->detail, "a %s machine needs (command \"%s\"), its ROM in "
+		         "the directory", m->kind->engine, m->kind->rom);
+		return m->detail;
+	}
 	hull_sexpr_child(doc, &entry, &item);
 	while (hull_sexpr_next(doc, &item, &item)) {
 		if (count + 1u >= MAX_ARGS - 4u) {
 			for (unsigned i = 0u; i < count; i++)
 				free(words[i]);
-			return "the command has more words than a nes machine takes";
+			snprintf(m->detail, sizeof m->detail, "the command has more words than a %s machine "
+			         "takes", m->kind->engine);
+			return m->detail;
 		}
 		if ((words[count] = hull_access_text(doc, &item)) == NULL) {
 			for (unsigned i = 0u; i < count; i++)
@@ -170,12 +199,14 @@ static const char *read_plan(hull_machine *m, const hull_sexpr_doc *doc,
 	if (count == 0u || !inside(words[0]))
 		why = "the command's first word is the ROM, a file in the machine's directory";
 	for (unsigned i = 1u; why == NULL && i < count; i++) {
-		int takes = flag_takes(words[i]);
+		int takes = flag_takes(m->kind, words[i]);
 
 		if (takes < 0) {
-			snprintf(m->detail, sizeof m->detail, "%s is not a flag hull-nes takes from a "
-			         "machine: --ram, --open-bus, --undocumented, --decimal, --frame-irq, "
-			         "--bus-conflicts, --frames, --screenshot", words[i]);
+			char flags[300];
+
+			flags_said(m->kind, flags, sizeof flags);
+			snprintf(m->detail, sizeof m->detail, "%s is not a flag %s takes from a machine: %s",
+			         words[i], m->kind->program, flags);
 			why = m->detail;
 		} else if (takes && i + 1u >= count) {
 			snprintf(m->detail, sizeof m->detail, "%s needs a value", words[i]);
@@ -187,7 +218,7 @@ static const char *read_plan(hull_machine *m, const hull_sexpr_doc *doc,
 		}
 	}
 	if (why == NULL) {
-		m->argv[n++] = strdup("hull-nes");
+		m->argv[n++] = strdup(m->kind->program);
 		m->argv[n++] = strdup("--window");
 		for (unsigned i = 1u; i < count; i++) {
 			if (i > 1u && strcmp(words[i - 1u], "--screenshot") == 0) {
@@ -238,7 +269,7 @@ static const char *make_dir(hull_machine *m)
 		return "XDG_RUNTIME_DIR is not set";
 	snprintf(parent, sizeof parent, "%s/hull", runtime);
 	mkdir(parent, 0700);
-	snprintf(m->dir, sizeof m->dir, "%s/nes-%ld-%u", parent, (long)getpid(),
+	snprintf(m->dir, sizeof m->dir, "%s/%s-%ld-%u", parent, m->kind->engine, (long)getpid(),
 	         __atomic_add_fetch(&counter, 1u, __ATOMIC_RELAXED));
 	if (mkdir(m->dir, 0700) != 0) {
 		m->dir[0] = '\0';
@@ -271,9 +302,12 @@ static const char *read_door(hull_machine *m, const hull_sexpr_doc *doc)
 	for (const char *const *place = places; *place != NULL && m->sshd[0] == '\0'; place++)
 		if (access(*place, X_OK) == 0)
 			snprintf(m->sshd, sizeof m->sshd, "%s", *place);
-	if (m->sshd[0] == '\0')
-		return "(ssh true) on a nes machine is the host's OpenSSH in front of the game, and this "
-		       "host has no sshd: its openssh-server package gives one";
+	if (m->sshd[0] == '\0') {
+		snprintf(m->detail, sizeof m->detail, "(ssh true) on a %s machine is the host's OpenSSH in "
+		         "front of the game, and this host has no sshd: its openssh-server package gives "
+		         "one", m->kind->engine);
+		return m->detail;
+	}
 	if (n <= 0 || runtime == NULL || strpbrk(runtime, "\"\\\n") != NULL)
 		return "(ssh true): the door's command cannot be written";
 	self[n] = '\0';
@@ -281,9 +315,12 @@ static const char *read_door(hull_machine *m, const hull_sexpr_doc *doc)
 		return "(ssh true): hull's path cannot go in the door's command";
 	/* hull-gui beside hull, as hull finds its other parts. */
 	snprintf(gui, sizeof gui, "%.*s/hull-gui", (int)(slash - self), self);
-	if (access(gui, X_OK) != 0)
-		return "(ssh true) on a nes machine opens hull-tui's view of the game, and there is no "
-		       "hull-gui beside hull: the hull-gui package, or `make gui`, gives one";
+	if (access(gui, X_OK) != 0) {
+		snprintf(m->detail, sizeof m->detail, "(ssh true) on a %s machine opens hull-tui's view of "
+		         "the game, and there is no hull-gui beside hull: the hull-gui package, or `make "
+		         "gui`, gives one", m->kind->engine);
+		return m->detail;
+	}
 	id = strrchr(m->ssh_dir, '/');
 	id = id != NULL ? id + 1 : m->ssh_dir;
 	snprintf(path, sizeof path, "%s/door.conf", m->ssh_dir);
@@ -315,8 +352,8 @@ static const char *read_door(hull_machine *m, const hull_sexpr_doc *doc)
 	return fclose(conf) == 0 ? NULL : "(ssh true): the door's configuration cannot be written";
 }
 
-static hull_status nes_create(hull_core *core, hull_buf plan, hull_machine **out,
-                              hull_error *error)
+static hull_status create(const console *kind, hull_core *core, hull_buf plan, hull_machine **out,
+                          hull_error *error)
 {
 	static char     said[512];
 	hull_sexpr_doc  doc;
@@ -329,6 +366,7 @@ static hull_status nes_create(hull_core *core, hull_buf plan, hull_machine **out
 		return fail(error, HULL_ERR_UNSUPPORTED, "the plan is not canonical");
 	if ((m = calloc(1u, sizeof *m)) == NULL)
 		return fail(error, HULL_ERR_INTERNAL, "out of memory");
+	m->kind = kind;
 	m->core = core;
 	m->pid  = -1;
 	pthread_mutex_init(&m->lock, NULL);
@@ -345,7 +383,7 @@ static hull_status nes_create(hull_core *core, hull_buf plan, hull_machine **out
 	return HULL_OK;
 }
 
-/* What hull-nes wrote past `*sent`, handed on as the machine's output. */
+/* What the program wrote past `*sent`, handed on as the machine's output. */
 static void hand_on(hull_machine *m, off_t *sent)
 {
 	uint8_t buffer[65536];
@@ -451,7 +489,7 @@ static void exec_child(const hull_machine *m)
 	}
 }
 
-static hull_status nes_start(hull_core *core, hull_machine *m, hull_error *error)
+static hull_status console_start(hull_core *core, hull_machine *m, hull_error *error)
 {
 	char  log[4200];
 	pid_t parent = getpid();
@@ -459,8 +497,10 @@ static hull_status nes_start(hull_core *core, hull_machine *m, hull_error *error
 	(void)core;
 	snprintf(log, sizeof log, "%s/emulator.log", m->dir);
 	m->pid = fork();
-	if (m->pid < 0)
-		return fail(error, HULL_ERR_RUNTIME, "hull-nes could not be started");
+	if (m->pid < 0) {
+		host->log(m->core, 3, "a console's program could not be forked");
+		return fail(error, HULL_ERR_RUNTIME, "the console's program could not be started");
+	}
 	if (m->pid == 0) {
 		int null = open("/dev/null", O_RDONLY);
 		int out = open(log, O_WRONLY | O_CREAT | O_TRUNC, 0600);
@@ -471,8 +511,8 @@ static hull_status nes_start(hull_core *core, hull_machine *m, hull_error *error
 			_exit(126);
 		close_range(3u, ~0u, 0);
 		exec_child(m);
-		dprintf(2, "hull-nes, which a nes machine needs (make install-nes, or make "
-		        "hull-nes and put it on PATH): %s\n", strerror(errno));
+		dprintf(2, "%s, which a %s machine needs (%s): %s\n", m->kind->program, m->kind->engine,
+		        m->kind->install, strerror(errno));
 		_exit(127);
 	}
 	if (pthread_create(&m->reader, NULL, read_workload, m) != 0) {
@@ -505,7 +545,7 @@ static int wait_done(hull_machine *m, int ms)
 	return done;
 }
 
-static hull_status nes_stop(hull_core *core, hull_machine *m, int timeout_ms, hull_error *error)
+static hull_status console_stop(hull_core *core, hull_machine *m, int timeout_ms, hull_error *error)
 {
 	(void)core;
 	(void)error;
@@ -526,12 +566,12 @@ static hull_status nes_stop(hull_core *core, hull_machine *m, int timeout_ms, hu
 	return HULL_OK;
 }
 
-static hull_status nes_destroy(hull_core *core, hull_machine *m, hull_error *error)
+static hull_status console_destroy(hull_core *core, hull_machine *m, hull_error *error)
 {
 	if (m == NULL)
 		return HULL_OK;
 	if (m->reading) {
-		nes_stop(core, m, 0, error);
+		console_stop(core, m, 0, error);
 		pthread_join(m->reader, NULL);
 	} else if (m->pid > 0) {
 		kill(m->pid, SIGKILL);
@@ -542,7 +582,7 @@ static hull_status nes_destroy(hull_core *core, hull_machine *m, hull_error *err
 	return HULL_OK;
 }
 
-static hull_status nes_signal(hull_core *core, hull_machine *m, hull_stream *stream, int signum,
+static hull_status console_signal(hull_core *core, hull_machine *m, hull_stream *stream, int signum,
                               hull_error *error)
 {
 	(void)core;
@@ -560,7 +600,7 @@ static hull_status nes_signal(hull_core *core, hull_machine *m, hull_stream *str
 	return HULL_OK;
 }
 
-static hull_status nes_pause(hull_core *core, hull_machine *m, int paused, hull_error *error)
+static hull_status console_pause(hull_core *core, hull_machine *m, int paused, hull_error *error)
 {
 	int gone;
 
@@ -573,7 +613,7 @@ static hull_status nes_pause(hull_core *core, hull_machine *m, int paused, hull_
 	return gone ? fail(error, HULL_ERR_GONE, "the machine is not running") : HULL_OK;
 }
 
-static hull_status nes_stats(hull_core *core, hull_machine *m, hull_buf *out, hull_error *error)
+static hull_status console_stats(hull_core *core, hull_machine *m, hull_buf *out, hull_error *error)
 {
 	static unsigned char encoded[128];
 	hull_usage           usage;
@@ -591,7 +631,7 @@ static hull_status nes_stats(hull_core *core, hull_machine *m, hull_buf *out, hu
 	return out->len == 0u ? fail(error, HULL_ERR_INTERNAL, "stats do not fit") : HULL_OK;
 }
 
-static const hull_cap_entry entries[] = {
+static const hull_cap_entry nes_entries[] = {
 	{ "source.dir.direct",  HULL_SUP_NATIVE,   "the directory the game's ROM is in", NULL },
 	{ "projection.bind",    HULL_SUP_NATIVE,   "the ROM read from the directory", NULL },
 	{ "writeback.none",     HULL_SUP_NATIVE,   NULL, NULL },
@@ -632,10 +672,10 @@ static void *deliver_view(void *arg)
 	return NULL;
 }
 
-/* `view` or `sound` alone: nothing of hull's runs in a NES to run a
- * command. The socket is hull-nes's, made a moment after it starts, so
- * it is waited for a little. */
-static hull_status nes_exec(hull_core *core, hull_machine *m, hull_buf spec, hull_stream **out,
+/* `view` or `sound` alone: nothing of hull's runs in a console to run a
+ * command. The socket is the program's, made a moment after it starts,
+ * so it is waited for a little. */
+static hull_status console_exec(hull_core *core, hull_machine *m, hull_buf spec, hull_stream **out,
                             hull_error *error)
 {
 	hull_sexpr_doc     doc;
@@ -656,9 +696,13 @@ static hull_status nes_exec(hull_core *core, hull_machine *m, hull_buf spec, hul
 	        strcmp(words[0], "sound") == 0 ? 2 : 0 : 0;
 	for (unsigned i = 0u; i < count; i++)
 		free(words[i]);
-	if (!asked)
-		return fail(error, HULL_ERR_UNSUPPORTED, "nothing of hull's runs in a NES to run a "
-		            "command: `view` is its picture and pad 1, `sound` its sound");
+	if (!asked) {
+		static char said[256];
+
+		snprintf(said, sizeof said, "nothing of hull's runs in %s to run a command: `view` is its "
+		         "picture and pad 1, `sound` its sound", m->kind->noun);
+		return fail(error, HULL_ERR_UNSUPPORTED, said);
+	}
 	memset(&at, 0, sizeof at);
 	at.sun_family = AF_UNIX;
 	pthread_mutex_lock(&m->lock);
@@ -683,8 +727,13 @@ static hull_status nes_exec(hull_core *core, hull_machine *m, hull_buf spec, hul
 		fd = -1;
 		nanosleep(&pause, NULL);
 	}
-	if (fd < 0)
-		return fail(error, HULL_ERR_GONE, "hull-nes serves no view or sound: it is not running, or too old");
+	if (fd < 0) {
+		static char said[256];
+
+		snprintf(said, sizeof said, "%s serves no view or sound: it is not running, or too old",
+		         m->kind->program);
+		return fail(error, HULL_ERR_GONE, said);
+	}
 	if ((st = calloc(1u, sizeof *st)) == NULL) {
 		close(fd);
 		return fail(error, HULL_ERR_INTERNAL, "out of memory");
@@ -732,17 +781,20 @@ static int open_door(const hull_machine *m, pid_t *child)
 	return pair[0];
 }
 
-/* Port 22, the door, where the machine has one: a NES has no other port. */
-static hull_status nes_dial(hull_core *core, hull_machine *m, uint16_t port, hull_stream **out,
+/* Port 22, the door, where the machine has one: a console has no other port. */
+static hull_status console_dial(hull_core *core, hull_machine *m, uint16_t port, hull_stream **out,
                             hull_error *error)
 {
 	hull_stream *st;
 	pid_t        child = 0;
 	int          fd;
 
-	if (port != 22u || m->ssh_dir == NULL)
-		return fail(error, HULL_ERR_GONE, port == 22u ? "this machine has no door: (ssh true)" :
-		            "a NES has no port but (ssh true)'s 22");
+	if (port != 22u || m->ssh_dir == NULL) {
+		static char said[256];
+
+		snprintf(said, sizeof said, "%s has no port but (ssh true)'s 22", m->kind->noun);
+		return fail(error, HULL_ERR_GONE, port == 22u ? "this machine has no door: (ssh true)" : said);
+	}
 	if ((fd = open_door(m, &child)) < 0)
 		return fail(error, HULL_ERR_RUNTIME, "the door's sshd could not be started");
 	if ((st = calloc(1u, sizeof *st)) == NULL) {
@@ -766,7 +818,7 @@ static hull_status nes_dial(hull_core *core, hull_machine *m, uint16_t port, hul
 	return HULL_OK;
 }
 
-static hull_status nes_stream_write(hull_core *core, hull_stream *st, const uint8_t *data,
+static hull_status console_stream_write(hull_core *core, hull_stream *st, const uint8_t *data,
                                     size_t length, hull_error *error)
 {
 	(void)core;
@@ -784,8 +836,8 @@ static hull_status nes_stream_write(hull_core *core, hull_stream *st, const uint
 }
 
 /* A viewer's input ending ends nothing: it may still be watching, and
- * hull-nes takes a closed input for a viewer gone. A door's is sshd's. */
-static hull_status nes_stream_eof(hull_core *core, hull_stream *st, hull_error *error)
+ * the program takes a closed input for a viewer gone. A door's is sshd's. */
+static hull_status console_stream_eof(hull_core *core, hull_stream *st, hull_error *error)
 {
 	(void)core;
 	(void)error;
@@ -794,7 +846,7 @@ static hull_status nes_stream_eof(hull_core *core, hull_stream *st, hull_error *
 	return HULL_OK;
 }
 
-static hull_status nes_stream_close(hull_core *core, hull_stream *st, hull_error *error)
+static hull_status console_stream_close(hull_core *core, hull_stream *st, hull_error *error)
 {
 	(void)core;
 	(void)error;
@@ -809,45 +861,133 @@ static hull_status nes_stream_close(hull_core *core, hull_stream *st, hull_error
 	return HULL_OK;
 }
 
-static const hull_capabilities caps = {
-	.struct_size    = sizeof (hull_capabilities),
-	.engine_name    = "nes",
-	.engine_version = "0.1",
-	.classes        = classes,
-	.entries        = entries,
-	.media_types    = NULL,
-	.migration      = HULL_MIG_PINNED,
-	.arches         = NULL,
-	.requires_root  = 0,
+static const hull_cap_entry genesis_entries[] = {
+	{ "source.dir.direct",  HULL_SUP_NATIVE,   "the directory the game's ROM is in", NULL },
+	{ "projection.bind",    HULL_SUP_NATIVE,   "the ROM read from the directory", NULL },
+	{ "writeback.none",     HULL_SUP_NATIVE,   NULL, NULL },
+	{ "command",            HULL_SUP_EMULATED,
+	  "the ROM, a file in the directory, then any of hull-genesis's flags: --region, --seed N, "
+	  "--frames N, --screenshot NAME", NULL },
+	{ "workdir",            HULL_SUP_EMULATED,
+	  "a Mega Drive has no directories of its own: hull-genesis runs in the machine's", NULL },
+	{ "network.none",       HULL_SUP_NATIVE,   "a Mega Drive here has no network", NULL },
+	{ "ssh",                HULL_SUP_EMULATED,
+	  "the host's OpenSSH in front of the game: `ssh NAME.hull` opens hull-tui's view of it on "
+	  "the terminal, the keyboard pad 1; the machine's name and host key as on every engine, "
+	  "the user logging in as the host's user; nothing else, no sftp, no forwarding. Refused "
+	  "where the host has no sshd", NULL },
+	{ "display.window",     HULL_SUP_NATIVE,
+	  "hull-genesis's window on the X display the run was given, the keyboard pad 1, its sound "
+	  "on the user's sound server", NULL },
+	{ "security.no_new_privs", HULL_SUP_NATIVE, "set on the hull-genesis process", NULL },
+	{ "on_disconnect.stop", HULL_SUP_NATIVE,   NULL, NULL },
+	{ "on_disconnect.keep", HULL_SUP_EMULATED,
+	  "held by the core past its frontend's end; not past the core's own, hull-genesis being its child",
+	  NULL },
+	{ "hostname",           HULL_SUP_REJECTED, "a Mega Drive has no hostname", NULL },
+	{ NULL,                 HULL_SUP_NATIVE,   NULL, NULL },
 };
 
-static const hull_engine_ops ops = {
-	.struct_size = sizeof (hull_engine_ops),
-	.create      = nes_create,
-	.start       = nes_start,
-	.stop        = nes_stop,
-	.destroy     = nes_destroy,
-	.signal      = nes_signal,
-	.stats       = nes_stats,
-	.pause       = nes_pause,
-	.exec         = nes_exec,
-	.stream_write = nes_stream_write,
-	.stream_eof   = nes_stream_eof,
-	.stream_close = nes_stream_close,
-	.dial         = nes_dial,
+static const char *const nes_bare[]     = { "--open-bus", "--undocumented", "--decimal",
+                                            "--frame-irq", NULL };
+static const char *const nes_valued[]   = { "--ram", "--bus-conflicts", "--frames", "--screenshot",
+                                            NULL };
+static const char *const genesis_bare[]   = { NULL };
+static const char *const genesis_valued[] = { "--region", "--seed", "--frames", "--screenshot", NULL };
+
+static const console nes_console = {
+	.engine  = "nes",
+	.program = "hull-nes",
+	.noun    = "a NES",
+	.rom     = "GAME.nes",
+	.install = "make install-nes, or make hull-nes and put it on PATH",
+	.bare    = nes_bare,
+	.valued  = nes_valued,
 };
 
-static const hull_engine engine = {
+static const console genesis_console = {
+	.engine  = "genesis",
+	.program = "hull-genesis",
+	.noun    = "a Mega Drive",
+	.rom     = "GAME.md",
+	.install = "make install-genesis, or make hull-genesis and put it on PATH",
+	.bare    = genesis_bare,
+	.valued  = genesis_valued,
+};
+
+static hull_status nes_create(hull_core *core, hull_buf plan, hull_machine **out, hull_error *error)
+{
+	return create(&nes_console, core, plan, out, error);
+}
+
+static hull_status genesis_create(hull_core *core, hull_buf plan, hull_machine **out,
+                                  hull_error *error)
+{
+	return create(&genesis_console, core, plan, out, error);
+}
+
+#define CAPS(name, table)                                \
+	{                                                  \
+		.struct_size    = sizeof (hull_capabilities),  \
+		.engine_name    = name,                        \
+		.engine_version = "0.1",                       \
+		.classes        = classes,                     \
+		.entries        = table,                       \
+		.media_types    = NULL,                        \
+		.migration      = HULL_MIG_PINNED,             \
+		.arches         = NULL,                        \
+		.requires_root  = 0,                           \
+	}
+
+static const hull_capabilities nes_caps     = CAPS("nes", nes_entries);
+static const hull_capabilities genesis_caps = CAPS("genesis", genesis_entries);
+
+#define OPS(make)                                     \
+	{                                                 \
+		.struct_size  = sizeof (hull_engine_ops),     \
+		.create       = make,                         \
+		.start        = console_start,                \
+		.stop         = console_stop,                 \
+		.destroy      = console_destroy,              \
+		.signal       = console_signal,               \
+		.stats        = console_stats,                \
+		.pause        = console_pause,                \
+		.exec         = console_exec,                 \
+		.stream_write = console_stream_write,         \
+		.stream_eof   = console_stream_eof,           \
+		.stream_close = console_stream_close,         \
+		.dial         = console_dial,                 \
+	}
+
+static const hull_engine_ops nes_ops     = OPS(nes_create);
+static const hull_engine_ops genesis_ops = OPS(genesis_create);
+
+static const hull_engine nes_engine = {
 	.struct_size = sizeof (hull_engine),
 	.abi_major   = HULL_ABI_MAJOR,
 	.abi_minor   = HULL_ABI_MINOR,
-	.caps        = &caps,
-	.ops         = &ops,
+	.caps        = &nes_caps,
+	.ops         = &nes_ops,
+};
+
+static const hull_engine genesis_engine = {
+	.struct_size = sizeof (hull_engine),
+	.abi_major   = HULL_ABI_MAJOR,
+	.abi_minor   = HULL_ABI_MINOR,
+	.caps        = &genesis_caps,
+	.ops         = &genesis_ops,
 };
 
 const hull_engine *hull_engine_nes(const hull_host_ops *host_ops)
 {
 	if (host_ops != NULL)
 		host = host_ops;
-	return &engine;
+	return &nes_engine;
+}
+
+const hull_engine *hull_engine_genesis(const hull_host_ops *host_ops)
+{
+	if (host_ops != NULL)
+		host = host_ops;
+	return &genesis_engine;
 }

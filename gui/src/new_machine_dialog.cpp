@@ -152,6 +152,7 @@ new_machine_dialog::new_machine_dialog(const QString &hull_path, const QStringLi
 		{ "virtualbox", "a whole PC, in VirtualBox" },
 		{ "mobile", "an Android phone" },
 		{ "nes", "a NES game: its ROM in the source folder, its file name the command" },
+		{ "genesis", "a Mega Drive game: its ROM in the source folder, its file name the command" },
 		{ "apple2", "an Apple II, from its disk image, with your own ROM dumps" },
 	};
 	for (const auto &pair : backends)
@@ -322,9 +323,10 @@ new_machine_dialog::new_machine_dialog(const QString &hull_path, const QStringLi
 		 * media and runs no command of the file's, and has no overlay
 		 * or agent for SSH. Its source only where it has no media. */
 		form->setRowVisible(source, !pc || (disk->value() == 0 && installer->text().isEmpty()));
-		/* A NES game has no overlay, agent, memory or processors to
-		 * choose, and is shown on hull-nes's own window. */
-		const bool nes = backend->currentData().toString() == QStringLiteral("nes");
+		/* A NES or Mega Drive game has no overlay, agent, memory or
+		 * processors to choose, and is shown on its program's window. */
+		const bool nes = backend->currentData().toString() == QStringLiteral("nes") ||
+		                 backend->currentData().toString() == QStringLiteral("genesis");
 		/* An Apple II likewise, its disk its own row, no command but
 		 * hull-apple2's, and its door to ssh into. */
 		const bool apple = backend->currentData().toString() == QStringLiteral("apple2");

@@ -71,6 +71,26 @@
  * What it does is said on stderr, `hull-genesis: LEVEL: TEXT`; built with
  * -DHULL_NO_LOG it says nothing there.
  *
+ *   hull-genesis --window [--frames N] [--screenshot PATH] [--view SOCKET]
+ *                [--sound SOCKET] [--region R] [--seed N] ROM
+ *
+ * plays it instead, on an SDL window at the console's frame rate, its
+ * sound on the default device where one opens. The keyboard is pad 1:
+ * the arrows, Z X C for A B C, Enter Start, A S D for X Y Z, Shift Mode.
+ * --frames ends it after N frames and --screenshot writes the last as a
+ * PPM, for a test under SDL's dummy video. --view SOCKET serves the
+ * picture as hull-nes's does (play/serve.h): the line "hull-genesis view
+ * 1 320 240 rgb", then 320 x 240 frames, the VDP's picture centred in
+ * them whatever its mode. Each byte a viewer writes is half of pad 1 as
+ * it holds it: one under $80 its up, down, left, right, B, C and A (bits
+ * 1 to 64), one from $80 its Start, Z, Y, X and Mode (bits 1 to 16); its
+ * buttons are let go when it goes. --sound SOCKET serves the sound,
+ * "hull-genesis sound 1 44100 2 s16le" and then the samples. A cartridge
+ * with save RAM keeps it beside the ROM, GAME.srm for GAME.md: read as it
+ * starts, written when it has changed every 300 frames (five seconds) and
+ * as it ends, a TERM -- `hull stop` -- ending it so. Requests on stdin
+ * read and write none, so each start of a test is the same.
+ *
  * A separate program, because it links Genesis Plus GX, whose licence is
  * its own: hull itself never does.
  */
@@ -81,9 +101,14 @@
 #include "md_ntsc.h"
 #include "sms_ntsc.h"
 
+#include <SDL.h>
+
+#include "../play/serve.h"
+
 #include <ctype.h>
 #include <stdarg.h>
 #include <errno.h>
+#include <signal.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -769,9 +794,288 @@ static int answer(request *r)
 	return 0;
 }
 
+/* --- played on a window ------------------------------------------------ */
+
+/* The cartridge's save RAM, kept in a file beside its ROM. */
+typedef struct battery {
+	char   *path;                 /* NULL: the cartridge keeps none */
+	uint8_t last[sizeof sram.sram];
+} battery;
+
+static void battery_open(const char *rom, battery *b)
+{
+	size_t      n = strlen(rom);
+	const char *slash = strrchr(rom, '/');
+	const char *dot = strrchr(rom, '.');
+	FILE       *f;
+
+	b->path = NULL;
+	if (!sram.on)
+		return;
+	if (dot != NULL && (slash == NULL || dot > slash))
+		n = (size_t)(dot - rom);
+	if ((b->path = malloc(n + 5)) == NULL)
+		return;
+	memcpy(b->path, rom, n);
+	memcpy(b->path + n, ".srm", 5);
+	if ((f = fopen(b->path, "rb")) == NULL) {
+		/* None yet: the cartridge's RAM as it powered on. */
+		SAY("info", "no save at %s yet: the cartridge's RAM as it powered on", b->path);
+	} else {
+		size_t got = fread(sram.sram, 1, sizeof sram.sram, f);
+
+		fclose(f);
+		SAY("info", "save RAM read from %s, %zu bytes", b->path, got);
+	}
+	memcpy(b->last, sram.sram, sizeof b->last);
+}
+
+/* Written where it changed, by a rename: 0, or -1 said. */
+static int battery_write(battery *b)
+{
+	char  temporary[4200];
+	FILE *f;
+	int   ok;
+
+	if (b->path == NULL || memcmp(sram.sram, b->last, sizeof b->last) == 0)
+		return 0;
+	snprintf(temporary, sizeof temporary, "%s.new", b->path);
+	f  = fopen(temporary, "wb");
+	ok = f != NULL && fwrite(sram.sram, 1, sizeof sram.sram, f) == sizeof sram.sram;
+	if (f != NULL && fclose(f) != 0)
+		ok = 0;
+	if (ok && rename(temporary, b->path) != 0)
+		ok = 0;
+	if (!ok) {
+		SAY("error", "the save RAM cannot be written to %s: %s; kept in memory, tried again",
+		    b->path, strerror(errno));
+		remove(temporary);
+		return -1;
+	}
+	memcpy(b->last, sram.sram, sizeof b->last);
+	return 0;
+}
+
+static volatile sig_atomic_t terminated;
+
+static void on_term(int signum)
+{
+	(void)signum;
+	terminated = 1;
+}
+
+#define VIEW_W 320
+#define VIEW_H 240
+
+static const char view_header[]  = "hull-genesis view 1 320 240 rgb\n";
+static const char sound_header[] = "hull-genesis sound 1 44100 2 s16le\n";
+
+/* Each viewer's pad 1, its two halves (genesis/main.c's head). */
+static uint8_t viewers_low[PLAY_CLIENTS];
+static uint8_t viewers_high[PLAY_CLIENTS];
+
+static void viewer_input(void *context, int i, const uint8_t *bytes, size_t length)
+{
+	(void)context;
+	for (size_t k = 0; k < length; k++) {
+		if (bytes[k] & 0x80u)
+			viewers_high[i] = bytes[k] & 0x1Fu;
+		else
+			viewers_low[i] = bytes[k] & 0x7Fu;
+	}
+}
+
+static void viewer_gone(void *context, int i)
+{
+	(void)context;
+	viewers_low[i]  = 0;
+	viewers_high[i] = 0;
+}
+
+/* The VDP's picture, at whatever size its mode gives it, centred in the
+ * view's 320 x 240 on black. */
+static void compose(uint32_t *out)
+{
+	int w = bitmap.viewport.w < VIEW_W ? bitmap.viewport.w : VIEW_W;
+	int h = bitmap.viewport.h < VIEW_H ? bitmap.viewport.h : VIEW_H;
+	int x0 = (VIEW_W - w) / 2, y0 = (VIEW_H - h) / 2;
+
+	memset(out, 0, VIEW_W * VIEW_H * sizeof *out);
+	for (int y = 0; y < h; y++)
+		for (int x = 0; x < w; x++) {
+			uint16_t p = screen[(y + bitmap.viewport.y) * bitmap.width + x + bitmap.viewport.x];
+
+			out[(y + y0) * VIEW_W + x + x0] = (uint32_t)(((p >> 11) & 31u) * 255u / 31u) << 16 |
+			                                  (uint32_t)(((p >> 5) & 63u) * 255u / 63u) << 8 |
+			                                  (uint32_t)((p & 31u) * 255u / 31u);
+		}
+}
+
+static int play(const char *rom, long frames, const char *screenshot, const char *view,
+                const char *sound)
+{
+	static battery    save;
+	static uint32_t   picture[VIEW_W * VIEW_H];
+	static uint8_t    rgb[VIEW_W * VIEW_H * 3];
+	static int16_t    samples[2 * 4096];
+	static play_view  views;
+	static play_sound sounds;
+	SDL_Window       *window;
+	SDL_Renderer     *renderer;
+	SDL_Texture      *texture;
+	SDL_AudioDeviceID speaker = 0;
+	int               status = 0;
+	long              count = 0;
+	uint16_t          viewed = 0;
+
+	/* A socket that cannot be served costs the views, not the game. */
+	play_sound_open(&sounds, "hull-genesis", sound, sound_header);
+	play_view_open(&views, "hull-genesis", view, view_header, sizeof rgb);
+	views.input = viewer_input;
+	views.gone  = viewer_gone;
+	battery_open(rom, &save);
+	{
+		struct sigaction term;
+
+		memset(&term, 0, sizeof term);
+		term.sa_handler = on_term;
+		sigaction(SIGTERM, &term, NULL);
+	}
+	if (SDL_Init(SDL_INIT_VIDEO | SDL_INIT_EVENTS) != 0) {
+		SAY("error", "no screen: %s", SDL_GetError());
+		return 1;
+	}
+	window   = SDL_CreateWindow("hull-genesis", SDL_WINDOWPOS_UNDEFINED, SDL_WINDOWPOS_UNDEFINED,
+	                            VIEW_W * 3, VIEW_H * 3, SDL_WINDOW_RESIZABLE);
+	renderer = window != NULL ? SDL_CreateRenderer(window, -1, 0) : NULL;
+	texture  = renderer != NULL ? SDL_CreateTexture(renderer, SDL_PIXELFORMAT_ARGB8888,
+	                                               SDL_TEXTUREACCESS_STREAMING, VIEW_W, VIEW_H) : NULL;
+	if (texture == NULL) {
+		SAY("error", "no window: %s", SDL_GetError());
+		SDL_Quit();
+		return 1;
+	}
+	SDL_RenderSetLogicalSize(renderer, VIEW_W, VIEW_H);
+	/* Sound where a device opens, the core's 44.1 kHz stereo mix queued a
+	 * frame at a time; with none the game plays on silent. */
+	if (SDL_InitSubSystem(SDL_INIT_AUDIO) == 0) {
+		SDL_AudioSpec want, have;
+
+		SDL_zero(want);
+		want.freq     = 44100;
+		want.format   = AUDIO_S16SYS;
+		want.channels = 2;
+		want.samples  = 1024;
+		speaker = SDL_OpenAudioDevice(NULL, 0, &want, &have, 0);
+	}
+	if (speaker)
+		SDL_PauseAudioDevice(speaker, 0);
+	else
+		SAY("note", "no sound device, playing on silent: %s", SDL_GetError());
+	{
+		/* The console's own rate: NTSC's 59.92 or PAL's 49.70 a second. */
+		const double period = vdp_pal ? 1.0 / 49.701459 : 1.0 / 59.922743;
+		const double frequency = (double)SDL_GetPerformanceFrequency();
+		double       next = (double)SDL_GetPerformanceCounter() / frequency;
+
+		SAY("info", "playing at %.2f frames a second%s%s", 1.0 / period, view ? ", viewed" : "",
+		    sound ? ", heard by listeners" : "");
+		for (int running = 1; running && (frames <= 0 || count < frames); count++) {
+			SDL_Event    event;
+			const Uint8 *keys;
+			uint16_t     held;
+			int          n;
+			double       now;
+
+			while (SDL_PollEvent(&event))
+				if (event.type == SDL_QUIT)
+					running = 0;
+			if (terminated) {
+				SAY("info", "asked to end (TERM)");
+				break;
+			}
+			if (count % 300 == 299)
+				battery_write(&save);
+			keys = SDL_GetKeyboardState(NULL);
+			held = (uint16_t)((keys[SDL_SCANCODE_UP] ? INPUT_UP : 0) |
+			                  (keys[SDL_SCANCODE_DOWN] ? INPUT_DOWN : 0) |
+			                  (keys[SDL_SCANCODE_LEFT] ? INPUT_LEFT : 0) |
+			                  (keys[SDL_SCANCODE_RIGHT] ? INPUT_RIGHT : 0) |
+			                  (keys[SDL_SCANCODE_Z] ? INPUT_A : 0) | (keys[SDL_SCANCODE_X] ? INPUT_B : 0) |
+			                  (keys[SDL_SCANCODE_C] ? INPUT_C : 0) |
+			                  (keys[SDL_SCANCODE_RETURN] ? INPUT_START : 0) |
+			                  (keys[SDL_SCANCODE_A] ? INPUT_X : 0) | (keys[SDL_SCANCODE_S] ? INPUT_Y : 0) |
+			                  (keys[SDL_SCANCODE_D] ? INPUT_Z : 0) |
+			                  (keys[SDL_SCANCODE_LSHIFT] || keys[SDL_SCANCODE_RSHIFT] ? INPUT_MODE : 0));
+			pad_held[0] = (uint16_t)(held | viewed);
+			system_frame_gen(0);
+			frames_master += mcycles_vdp;
+			n = audio_update(samples);
+			compose(picture);
+			if (views.listener >= 0) {
+				for (size_t i = 0; i < VIEW_W * VIEW_H; i++) {
+					rgb[3 * i]     = (uint8_t)(picture[i] >> 16);
+					rgb[3 * i + 1] = (uint8_t)(picture[i] >> 8);
+					rgb[3 * i + 2] = (uint8_t)picture[i];
+				}
+				play_view_frame(&views, rgb);
+				viewed = 0;
+				for (int i = 0; i < PLAY_CLIENTS; i++)
+					viewed |= (uint16_t)(viewers_low[i] | viewers_high[i] << 7);
+			}
+			if (n > 0)
+				play_sound_frame(&sounds, samples, (size_t)n * 2u);
+			/* Behind by more than a fifth of a second: drop, not lag. */
+			if (speaker && n > 0 && SDL_GetQueuedAudioSize(speaker) < 44100u * 4u / 5u)
+				SDL_QueueAudio(speaker, samples, (Uint32)((size_t)n * 4u));
+			SDL_UpdateTexture(texture, NULL, picture, VIEW_W * (int)sizeof picture[0]);
+			SDL_RenderClear(renderer);
+			SDL_RenderCopy(renderer, texture, NULL, NULL);
+			SDL_RenderPresent(renderer);
+			next += period;
+			now = (double)SDL_GetPerformanceCounter() / frequency;
+			if (next > now)
+				SDL_Delay((Uint32)((next - now) * 1000.0));
+			else if (now - next > 0.25)
+				next = now;      /* fallen behind: the pacing starts again */
+		}
+	}
+	SAY("info", "stopped after %ld frames", count);
+	if (battery_write(&save) != 0)
+		status = 1;
+	play_view_close(&views);
+	play_sound_close(&sounds);
+	if (screenshot != NULL) {
+		FILE *f = fopen(screenshot, "wb");
+
+		if (f == NULL) {
+			SAY("error", "%s cannot be written: %s", screenshot, strerror(errno));
+			status = 1;
+		} else {
+			fprintf(f, "P6\n%d %d\n255\n", VIEW_W, VIEW_H);
+			for (size_t i = 0; i < VIEW_W * VIEW_H; i++) {
+				fputc((int)(picture[i] >> 16 & 0xff), f);
+				fputc((int)(picture[i] >> 8 & 0xff), f);
+				fputc((int)(picture[i] & 0xff), f);
+			}
+			if (fclose(f) != 0)
+				status = 1;
+		}
+	}
+	if (speaker)
+		SDL_CloseAudioDevice(speaker);
+	SDL_DestroyTexture(texture);
+	SDL_DestroyRenderer(renderer);
+	SDL_DestroyWindow(window);
+	SDL_Quit();
+	return status;
+}
+
 static int usage(void)
 {
 	fprintf(stderr, "usage: hull-genesis [--region auto|usa|europe|japan] [--seed N] ROM\n"
+	                "       hull-genesis --window [--frames N] [--screenshot PATH] [--view SOCKET]\n"
+	                "                    [--sound SOCKET] [--region R] [--seed N] ROM\n"
 	                "       hull-genesis --version\n");
 	return 2;
 }
@@ -783,9 +1087,23 @@ int main(int argc, char **argv)
 	int                region = 0;
 	char              *line = NULL;
 	size_t             cap = 0;
+	int                window = 0;
+	unsigned long long frames = 0;
+	const char        *screenshot = NULL, *view = NULL, *sound = NULL;
 
 	for (int i = 1; i < argc; i++) {
-		if (strcmp(argv[i], "--version") == 0) {
+		if (strcmp(argv[i], "--window") == 0) {
+			window = 1;
+		} else if (strcmp(argv[i], "--frames") == 0 && i + 1 < argc) {
+			if (number(argv[++i], &frames) != 0)
+				return usage();
+		} else if (strcmp(argv[i], "--screenshot") == 0 && i + 1 < argc) {
+			screenshot = argv[++i];
+		} else if (strcmp(argv[i], "--view") == 0 && i + 1 < argc) {
+			view = argv[++i];
+		} else if (strcmp(argv[i], "--sound") == 0 && i + 1 < argc) {
+			sound = argv[++i];
+		} else if (strcmp(argv[i], "--version") == 0) {
 			printf("hull-genesis %s (Genesis Plus GX)\n", HULL_VERSION);
 			return 0;
 		} else if (strcmp(argv[i], "--seed") == 0 && i + 1 < argc) {
@@ -804,7 +1122,7 @@ int main(int argc, char **argv)
 			rom = argv[i];
 		}
 	}
-	if (rom == NULL)
+	if (rom == NULL || (!window && (frames || screenshot || view || sound)))
 		return usage();
 	setvbuf(stdout, NULL, _IOLBF, 0);
 	error_init();
@@ -838,6 +1156,13 @@ int main(int argc, char **argv)
 	power_on_ram(seed);
 	SAY("info", "%s: %u bytes, region %s%s, power-on RAM %s", rom, (unsigned)cart.romsize, region_name(),
 	    vdp_pal ? " (PAL)" : "", seed ? "from the seed" : "zeroed");
+	if (window) {
+		int status = play(rom, (long)frames, screenshot, view, sound);
+
+		audio_shutdown();
+		error_shutdown();
+		return status;
+	}
 	printf("(ready (version ");
 	put_text(HULL_VERSION);
 	printf(") (model \"genesis\") (region \"%s\") (pal %d) (width %d) (height %d) (rom (size %u) (name ",

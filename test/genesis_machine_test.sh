@@ -1,0 +1,247 @@
+#!/bin/sh
+# genesis_machine_test.sh -- `(backend genesis)`, the console class's
+# Mega Drive (engine/console.c, project.md #genesis): a machine whose
+# directory holds a ROM, played by hull-genesis as the core's child under
+# SDL's dummy video, its picture, pad 1 and sound reached by `hull exec ID
+# -- view` and `-- sound` as hull-gui reaches them. Arguments: hull and
+# hull-genesis. It writes only under $BUILD_DIR/test/genesis-machine,
+# removed at its start and at a pass; its core is its own (a runtime
+# directory of its own, HULL_CORE_IDLE=1, so it ends once idle), and every
+# run is bounded by timeout and by --frames.
+
+set -u
+
+hull=$(realpath "$1")
+hull_genesis=$(realpath "$2")
+dir=${BUILD_DIR:?}/test/genesis-machine
+case $dir in
+*/test/genesis-machine) ;;
+*) echo "genesis_machine_test: $dir is not a test/genesis-machine directory" >&2; exit 2 ;;
+esac
+cases=0
+failures=0
+
+check() {
+	cases=$((cases + 1))
+	if ! printf '%s\n' "$2" | grep -Eq -- "$3"; then
+		failures=$((failures + 1))
+		printf 'FAIL: %s\n' "$1"
+		printf '%s\n' "$2" | cut -c1-300 | sed 's/^/    /'
+	fi
+}
+
+rm -rf "${dir:?}"
+mkdir -p "$dir/game" "$dir/run" "$dir/run-nopath" "$dir/bin"
+chmod 700 "$dir/run" "$dir/run-nopath"
+dir=$(realpath "$dir")
+ln -s "$hull_genesis" "$dir/bin/hull-genesis"
+
+# The pad cartridge, assembled by hand: display on in mode 5, the
+# backdrop CRAM's colour 0, which every frame it sets blue ($0E00), or
+# red ($000E) while pad 1's B is held -- read with TH high at $A10003,
+# bit 4, low when pressed. Register 0's $04 first, as a cartridge's is:
+# clear, as at power-on, the VDP keeps only each colour's lowest bit.
+#   $200 move.w #$8004,$C00004 / #$8144 / #$8F02 / #$8700
+#                               full colour, display, increment, backdrop
+#   $220 move.b #$40,$A10009    port 1's TH an output
+#   $228 move.b #$40,$A10003    and high
+#   $230 move.l #$C0000000,$C00004
+#   $23A move.w #$0E00,d0
+#   $23E btst #4,$A10003
+#   $246 bne.s $24C
+#   $248 move.w #$000E,d0
+#   $24C move.w d0,$C00000
+#   $252 bra.s $230
+timeout 30 python3 -I - "$dir/game/pad.md" <<'PY'
+import struct, sys
+rom = bytearray(0x8000)
+struct.pack_into(">II", rom, 0, 0x00FFFE00, 0x200)
+for v in range(2, 64):
+	struct.pack_into(">I", rom, 4 * v, 0x300)
+def text(at, s, n):
+	rom[at:at + n] = s.ljust(n).encode()
+text(0x100, "SEGA GENESIS", 16)
+text(0x110, "(C)HULL 2026.DEC", 16)
+text(0x120, "HULL PAD TEST", 48)
+text(0x150, "HULL PAD TEST", 48)
+text(0x180, "GM 00000000-00", 14)
+text(0x190, "J", 16)
+struct.pack_into(">IIII", rom, 0x1A0, 0, 0x7FFF, 0xFF0000, 0xFFFFFF)
+text(0x1B0, "", 64)
+text(0x1F0, "JUE", 16)
+code = bytes.fromhex(
+	"33FC800400C00004" "33FC814400C00004" "33FC8F0200C00004" "33FC870000C00004"
+	"13FC004000A10009" "13FC004000A10003"
+	"23FCC000000000C00004" "303C0E00" "0839000400A10003" "6604" "303C000E" "33C000C00000" "60DC")
+rom[0x200:0x200 + len(code)] = code
+rom[0x300:0x302] = bytes.fromhex("4E73")
+open(sys.argv[1], "wb").write(rom)
+PY
+
+# run NAME COMMAND-WORDS [PATH RUNTIME]: a machine of the game's
+# directory, its output and exit status. A core keeps the environment of
+# the run that started it, so another PATH needs a runtime, and a core,
+# of its own.
+run() {
+	printf '(machine (backend genesis) (source "dir:./game") (command %s))\n' "$2" > "$dir/$1.conf"
+	(cd "$dir" && XDG_RUNTIME_DIR=${4:-$dir/run} HULL_CORE_IDLE=1 PATH=${3:-$dir/bin:$PATH} \
+		timeout 60 "$hull" run -f "$dir/$1.conf" 2>&1; echo "status $?")
+}
+# The most common colour of a PPM's pixels, black left out (the view's
+# bars beside a 256-wide picture).
+colour() {
+	timeout 20 python3 -I -c '
+import collections, sys
+d = open(sys.argv[1], "rb").read()
+head, rest = d.split(b"\n", 1)
+dims, rest = rest.split(b"\n", 1)
+_, px = rest.split(b"\n", 1)
+c = collections.Counter(px[i:i + 3] for i in range(0, len(px), 3) if px[i:i + 3] != b"\0\0\0")
+print(c.most_common(1)[0][0].hex() if c else "none")' "$1" 2>&1
+}
+
+out=$(run plays '"pad.md" "--frames" "30" "--screenshot" "shot.ppm"')
+check "a genesis machine plays its frames and ends 0" "$out" '^status 0$'
+check "the plan names the console class" "$out" 'machine on genesis \(console\)'
+check "its picture, written in its directory, is the view's 320 x 240" \
+	"$(head -c 11 "$dir/game/shot.ppm" 2>/dev/null | tr '\n' ' ')" '^P6 320 240 ?$'
+blue=$(colour "$dir/game/shot.ppm")
+check "and the cartridge's blue backdrop" "$blue" '^0000ee$'
+
+out=$(run seeded '"pad.md" "--frames" "5" "--region" "europe" "--seed" "3"')
+check "hull-genesis's flags are passed on" "$out" '^status 0$'
+check "and the machine's log says them" "$out" 'region europe \(PAL\), power-on RAM from the seed'
+
+out=$(run flag '"pad.md" "--window"')
+check "a flag hull-genesis does not take from a machine is refused" "$out" \
+	'--window is not a flag hull-genesis takes from a machine: --region, --seed, --frames, --screenshot'
+check "and the run does not start" "$out" '^status 125$'
+
+out=$(run escape '"../pad.md"')
+check "a ROM outside the directory is refused" "$out" 'the ROM, a file in the machine.s directory'
+
+printf '(machine (backend genesis) (source "dir:./game"))\n' > "$dir/bare.conf"
+out=$(cd "$dir" && XDG_RUNTIME_DIR=$dir/run HULL_CORE_IDLE=1 timeout 60 "$hull" run -f "$dir/bare.conf" 2>&1; echo "status $?")
+check "a machine with no command says it needs its ROM" "$out" 'needs \(command "GAME.md"\)'
+
+out=$(run missing '"absent.md" "--frames" "10"')
+check "a ROM not there ends the run 1" "$out" '^status 1$'
+check "and hull-genesis says why" "$out" 'was not loaded as a cartridge'
+
+printf '(machine (backend genesis) (source "dir:./game") (hostname "md") (command "pad.md"))\n' > "$dir/named.conf"
+out=$(cd "$dir" && timeout 60 "$hull" plan --explain -f "$dir/named.conf" 2>&1)
+check "a Mega Drive has no hostname" "$out" 'hostname: rejected: a Mega Drive has no hostname'
+
+# A cartridge with save RAM ("RA" in its header, $200001 to $203FFF,
+# odd bytes) that writes $5A to its first byte and waits: its save is
+# kept beside it, GAME.srm, read by the next run and written when `hull
+# stop` ends one that has no frame limit.
+timeout 30 python3 -I - "$dir/game/save.md" <<'PY'
+import struct, sys
+rom = bytearray(0x8000)
+struct.pack_into(">II", rom, 0, 0x00FFFE00, 0x200)
+for v in range(2, 64):
+	struct.pack_into(">I", rom, 4 * v, 0x300)
+rom[0x100:0x110] = b"SEGA GENESIS    "
+rom[0x120:0x150] = b"HULL SAVE TEST".ljust(48)
+rom[0x150:0x180] = b"HULL SAVE TEST".ljust(48)
+struct.pack_into(">IIII", rom, 0x1A0, 0, 0x7FFF, 0xFF0000, 0xFFFFFF)
+rom[0x1B0:0x1B4] = b"RA\xf8\x20"
+struct.pack_into(">II", rom, 0x1B4, 0x200001, 0x203FFF)
+rom[0x1F0:0x200] = b"JUE".ljust(16)
+code = bytes.fromhex("13FC005A00200001" "60FE")
+rom[0x200:0x200 + len(code)] = code
+rom[0x300:0x302] = bytes.fromhex("4E73")
+open(sys.argv[1], "wb").write(rom)
+PY
+out=$(run saves '"save.md" "--frames" "10"')
+check "a cartridge with save RAM plays" "$out" '^status 0$'
+check "its save kept beside it, the byte it wrote" \
+	"$(od -An -tx1 -j1 -N1 "$dir/game/save.srm" 2>/dev/null | tr -d ' ') $(stat -c %s "$dir/game/save.srm" 2>/dev/null)" '^5a 65536$'
+out=$(run again '"save.md" "--frames" "2"')
+check "the next run reads it" "$out" 'save RAM read from .*save.srm, 65536 bytes'
+rm -f "$dir/game/save.srm"
+printf '(machine (backend genesis) (source "dir:./game") (command "save.md"))\n' > "$dir/endless.conf"
+(cd "$dir" && XDG_RUNTIME_DIR=$dir/run HULL_CORE_IDLE=1 PATH=$dir/bin:$PATH \
+	exec timeout 60 "$hull" run -f "$dir/endless.conf" > "$dir/endless.out" 2>&1) &
+endless=$!
+tries=0
+until (cd "$dir" && XDG_RUNTIME_DIR=$dir/run timeout 10 "$hull" ps 2>/dev/null) | grep -q 'genesis .*running' ||
+      [ "$tries" -ge 50 ]; do
+	tries=$((tries + 1))
+	sleep 0.2
+done
+sleep 1
+endless_id=$(cd "$dir" && XDG_RUNTIME_DIR=$dir/run timeout 10 "$hull" ps 2>/dev/null | awk '$3 == "genesis" && /running/ { print $1; exit }')
+(cd "$dir" && XDG_RUNTIME_DIR=$dir/run timeout 30 "$hull" stop "$endless_id" > /dev/null 2>&1)
+wait "$endless"
+check "hull stop's TERM ends it saving" \
+	"$(od -An -tx1 -j1 -N1 "$dir/game/save.srm" 2>/dev/null | tr -d ' ') $(tr '\n' ' ' < "$dir/endless.out")" \
+	'^5a .*asked to end \(TERM\)'
+
+# A PATH of the test's own holding only `timeout`, which runs hull: the
+# hull-genesis package puts hull-genesis in /usr/bin.
+mkdir -p "$dir/no-genesis"
+ln -sf "$(command -v timeout)" "$dir/no-genesis/timeout"
+out=$(run nopath '"pad.md" "--frames" "10"' "$dir/no-genesis" "$dir/run-nopath")
+check "without hull-genesis on PATH the run says how to get it" "$out" 'make install-genesis'
+check "and ends 127" "$out" '^status 127$'
+
+# `hull exec ID -- view`: a running machine's picture and pad 1, through
+# the core -- what hull-gui's Screen tab, F8 and --play read. B is the
+# low half's $10: the backdrop red while it is held.
+printf '(machine (backend genesis) (source "dir:./game") (command "pad.md" "--frames" "3600"))\n' > "$dir/viewed.conf"
+(cd "$dir" && XDG_RUNTIME_DIR=$dir/run HULL_CORE_IDLE=1 PATH=$dir/bin:$PATH \
+	exec timeout 90 "$hull" run -f "$dir/viewed.conf" > /dev/null 2>&1) &
+viewed=$!
+id=""
+tries=0
+while [ -z "$id" ] && [ "$tries" -lt 50 ]; do
+	id=$(cd "$dir" && XDG_RUNTIME_DIR=$dir/run timeout 10 "$hull" ps 2>/dev/null |
+	     awk '$3 == "genesis" && /running/ { print $1; exit }')
+	tries=$((tries + 1))
+	[ -n "$id" ] || sleep 0.1
+done
+cat > "$dir/view.py" <<'PY'
+import subprocess, sys
+p = subprocess.Popen(sys.argv[1:], stdin=subprocess.PIPE, stdout=subprocess.PIPE)
+print(p.stdout.readline().decode().strip())
+# The middle pixel of a frame, inside the picture whatever its width.
+def frame():
+	data = p.stdout.read(320 * 240 * 3)
+	at = (120 * 320 + 160) * 3
+	return data[at:at + 3].hex() if len(data) == 320 * 240 * 3 else 'short'
+def until(want, tries=120):
+	seen = frame()
+	while seen != want and seen != 'short' and tries > 0:
+		seen = frame()
+		tries -= 1
+	return seen
+print(until('0000ee'))
+p.stdin.write(b'\x10'); p.stdin.flush()
+print(until('ee0000'))
+p.stdin.write(b'\x00'); p.stdin.flush()
+print(until('0000ee'))
+p.kill()
+PY
+out=$(cd "$dir" && XDG_RUNTIME_DIR=$dir/run timeout 40 python3 -I "$dir/view.py" "$hull" exec "$id" -- view 2>&1)
+check "hull exec ID -- view gives the machine's picture" "$(printf '%s\n' "$out" | head -n 2 | tr '\n' ' ')" \
+	'^hull-genesis view 1 320 240 rgb 0000ee $'
+check "and what it is sent is pad 1: B held, then let go" "$(printf '%s\n' "$out" | sed -n '3,4p' | tr '\n' ' ')" \
+	'^ee0000 0000ee $'
+out=$(cd "$dir" && XDG_RUNTIME_DIR=$dir/run timeout 10 "$hull" exec "$id" -- sound 2>/dev/null | head -c 65536 |
+	{ IFS= read -r line; printf '%s\n' "$line"; wc -c; })
+check "hull exec ID -- sound gives the machine's sound" "$(printf '%s\n' "$out" | tr '\n' ' ')" \
+	'^hull-genesis sound 1 44100 2 s16le +[0-9]+ $'
+out=$(cd "$dir" && XDG_RUNTIME_DIR=$dir/run timeout 30 "$hull" exec "$id" -- ls 2>&1; echo "status $?")
+check "any other command is refused, saying what there is" "$out" \
+	'nothing of hull.s runs in a Mega Drive to run a command: `view` is its picture and pad 1'
+(cd "$dir" && XDG_RUNTIME_DIR=$dir/run timeout 30 "$hull" stop "$id" > /dev/null 2>&1)
+wait "$viewed"
+
+out=$(cd "$dir" && XDG_RUNTIME_DIR=$dir/run timeout 30 "$hull" ps 2>&1)
+check "no genesis machine is left running" "$(printf '%s\n' "$out" | grep -c ' genesis .*running') $out" '^0 '
+
+printf 'genesis_machine_test: %d cases, %d failed\n' "$cases" "$failures"
+[ "$failures" -eq 0 ] && rm -rf "${dir:?}"
+[ "$failures" -eq 0 ]

@@ -114,7 +114,7 @@ PLAN_OBJS = $(BUILD_DIR)/plan/matrix.o $(BUILD_DIR)/plan/registry.o \
 # lives; `hull --version` prints it.
 ENGINE_OBJS = $(BUILD_DIR)/engine/docker.o $(BUILD_DIR)/engine/qemu.o \
               $(BUILD_DIR)/engine/chroot.o $(BUILD_DIR)/engine/dos.o \
-              $(BUILD_DIR)/engine/dosbox.o $(BUILD_DIR)/engine/nes.o $(BUILD_DIR)/engine/apple2.o $(BUILD_DIR)/engine/dosemu.o $(BUILD_DIR)/engine/android.o $(BUILD_DIR)/engine/pc.o $(BUILD_DIR)/engine/nbd.o \
+              $(BUILD_DIR)/engine/dosbox.o $(BUILD_DIR)/engine/console.o $(BUILD_DIR)/engine/apple2.o $(BUILD_DIR)/engine/dosemu.o $(BUILD_DIR)/engine/android.o $(BUILD_DIR)/engine/pc.o $(BUILD_DIR)/engine/nbd.o \
               $(BUILD_DIR)/engine/hw.o \
               $(BUILD_DIR)/engine/iso.o \
               $(BUILD_DIR)/engine/media.o \
@@ -1331,7 +1331,8 @@ $(HULL_APPLE2): $(BUILD_DIR)/apple2/main.o $(BUILD_DIR)/play/serve.o | apple2-co
 # #genesis), linked with Genesis Plus GX (`genplus`, a submodule) built
 # from its own sources -- the cartridge's machine, no CD images (libchdr)
 # and no Ogg (tremor) -- and the SDL port's frontend files that use no
-# SDL. Its CPU hook (-DHOOK_CPU) is how hull-genesis logs the 68000's and
+# SDL; hull-genesis's own window (--window) is SDL 2's, as hull-nes's is,
+# and its view and sound play/serve.c's. Its CPU hook (-DHOOK_CPU) is how hull-genesis logs the 68000's and
 # the VDP's writes. The core's licence is its own, non-commercial: built
 # by its own target, never by `all`, installed by install-genesis and
 # carried by a package of its own (#genesis-package). The CPPFLAGS it
@@ -1355,11 +1356,12 @@ genesis-core:
 $(BUILD_DIR)/genplus/%.o: genplus/%.c | genesis-core
 	@mkdir -p '$(@D)'
 	$(CC) $(filter-out -I%,$(CPPFLAGS)) $(GENPLUS_CFLAGS) -w $(DEPFLAGS) -c -o $@ $<
-$(BUILD_DIR)/genesis/main.o: genesis/main.c genesis/main.h VERSION | genesis-core
+$(BUILD_DIR)/genesis/main.o: genesis/main.c genesis/main.h play/serve.h VERSION | genesis-core
 	@mkdir -p '$(@D)'
-	$(CC) $(filter-out -I%,$(CPPFLAGS)) $(GENPLUS_CFLAGS) -Wall -Wextra -DHULL_VERSION='"$(VERSION)"' $(DEPFLAGS) -c -o $@ $<
-$(HULL_GENESIS): $(BUILD_DIR)/genesis/main.o $(GENPLUS_OBJS)
-	$(CC) $(HOST_CFLAGS) $(LDFLAGS) -o $@ $^ -lz -lm
+	$(CC) $(filter-out -I%,$(CPPFLAGS)) $(GENPLUS_CFLAGS) $(shell sdl2-config --cflags) -Wall -Wextra \
+		-DHULL_VERSION='"$(VERSION)"' $(DEPFLAGS) -c -o $@ $<
+$(HULL_GENESIS): $(BUILD_DIR)/genesis/main.o $(BUILD_DIR)/play/serve.o $(GENPLUS_OBJS)
+	$(CC) $(HOST_CFLAGS) $(LDFLAGS) -o $@ $^ $(shell sdl2-config --libs) -lz -lm
 
 # install-nes: hull-nes and the core it links, MesenCore.so, beside hull
 # in HULL_LIBEXEC, with bin/hull-nes a link to it -- on PATH, where respec
@@ -1510,9 +1512,12 @@ install-genesis: $(HULL_GENESIS)
 	install -D -m 0644 packaging/hull-genesis.1 '$(DESTDIR)$(PREFIX)/share/man/man1/hull-genesis.1'
 
 # The Mega Drive (project.md #genesis): hull-genesis's requests over
-# Genesis Plus GX, against a cartridge the suite assembles by hand.
-check-genesis: $(HULL_GENESIS)
+# Genesis Plus GX, against a cartridge the suite assembles by hand; then
+# (backend genesis) machines, played as the core's children, their view,
+# pad and sound through `hull exec`.
+check-genesis: $(HULL_GENESIS) $(HULL)
 	BUILD_DIR='$(BUILD_DIR)' sh test/genesis_test.sh '$(HULL_GENESIS)'
+	BUILD_DIR='$(BUILD_DIR)' sh test/genesis_machine_test.sh '$(HULL)' '$(HULL_GENESIS)'
 
 # The Apple II (project.md #apple2): hull-apple2 over the AppleWin core
 # (`apple2-core`, minutes the first time), its requests, window and

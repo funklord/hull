@@ -1,6 +1,6 @@
 #!/bin/sh
 # nes_machine_test.sh -- `(backend nes)`, the console class's engine
-# (engine/nes.c): a machine whose directory holds a ROM, played by
+# (engine/console.c): a machine whose directory holds a ROM, played by
 # hull-nes as the core's child under SDL's dummy video. Arguments: hull,
 # hull-nes and nes_test (which writes the test program's ROM). It writes
 # only under $BUILD_DIR/test/nes-machine, removed at its start and end;
