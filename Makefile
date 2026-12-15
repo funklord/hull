@@ -456,7 +456,7 @@ TEST_BINS = $(BUILD_DIR)/test/sexpr_test $(BUILD_DIR)/test/framing_test \
 CPPFLAGS += -I. -Isexpr -Iagent -Ispec -Iplan -Iengine -Istore -Ioci -Icli -Icore -I$(GEN_DIR) -I$(SITU_RUNTIME)
 
 .PHONY: esp-qemu-lora check-tsan qemu-emmc
-.PHONY: all install uninstall deb deb-clean screenshots gui check-gui kernel limine nss root install-root check check-docker check-pc check-android check-cuttlefish check-hw check-broker check-broker-wire check-virtiofs check-images check-legacy check-windows kernel-check kernel-cves check-remote check-qemu check-screen check-86box check-arm64-host check-riscv64-host check-s390x-host check-ppc64le-host check-root check-systemd check-vfio check-disk check-usb check-usbredir check-vhost vhost-device dosemu2 cross-ppc64le qemu-ppc check-board check-sanitize sanitize-run check-fuzz check-flip check-line check-nes hull-nes mesen-core apple2-core hull-apple2 check-apple2 install-apple2 test vectors style style-source style-tool style-docs contract hooks clean help install-nss install-nes install-apparmor FORCE
+.PHONY: all install uninstall deb deb-clean screenshots gui check-gui kernel limine nss root install-root check check-docker check-pc check-android check-cuttlefish check-hw check-broker check-broker-wire check-virtiofs check-images check-legacy check-windows kernel-check kernel-cves check-remote check-qemu check-screen check-86box check-arm64-host check-riscv64-host check-s390x-host check-ppc64le-host check-root check-systemd check-vfio check-disk check-usb check-usbredir check-vhost vhost-device dosemu2 cross-ppc64le qemu-ppc check-board check-sanitize sanitize-run check-fuzz check-flip check-line check-nes hull-nes mesen-core apple2-core hull-apple2 check-apple2 install-apple2 hull-genesis genesis-core check-genesis test vectors style style-source style-tool style-docs contract hooks clean help install-nss install-nes install-apparmor FORCE
 
 # The software: hull, and the agent its vm and emu engines boot. The NSS
 # module is a helper beside it, which nothing in hull needs to run and
@@ -657,6 +657,8 @@ help:
 	@echo '  hull-nes      the NES oracle as a program, s-expressions on stdio (builds the core)'
 	@echo '  check-apple2  the Apple II: hull-apple2 and (backend apple2) machines over the AppleWin core'
 	@echo '  hull-apple2   the Apple II as a program, s-expressions on stdio (builds the core)'
+	@echo '  check-genesis the Mega Drive: hull-genesis over Genesis Plus GX'
+	@echo '  hull-genesis  the Mega Drive as a program, s-expressions on stdio (genplus, a submodule)'
 	@echo '  check-flip    one hull.conf, rsync'"'"'d, run on chroot, vm, emu and docker'
 	@echo '  test      build and run the reader tests, the vectors, then the gate'"'"'s'
 	@echo '  vectors   the described schemas against bytes they must accept and refuse'
@@ -1322,6 +1324,38 @@ $(HULL_APPLE2): $(BUILD_DIR)/apple2/main.o $(BUILD_DIR)/play/serve.o | apple2-co
 	$(CXX) $(HOST_CFLAGS) $(LDFLAGS) -o $@ $^ -Wl,-rpath,'$$ORIGIN' -L'$(APPLEWIN_LIBDIR)' -l:applewin_libretro.so \
 		$(HULL_APPLE2_RPATH_FLAG) $(shell sdl2-config --libs)
 
+# hull-genesis: a Mega Drive out of process (genesis/main.c, project.md
+# #genesis), linked with Genesis Plus GX (`genplus`, a submodule) built
+# from its own sources -- the cartridge's machine, no CD images (libchdr)
+# and no Ogg (tremor) -- and the SDL port's frontend files that use no
+# SDL. Its CPU hook (-DHOOK_CPU) is how hull-genesis logs the 68000's and
+# the VDP's writes. The core's licence is its own, non-commercial: built
+# by its own target, never by `all`, and installed by none.
+# cpuhook.h defines its pointer in every file that includes it, so the
+# objects are -fcommon.
+HULL_GENESIS      = $(BUILD_DIR)/hull-genesis
+GENPLUS_DIRS      = core core/z80 core/m68k core/ntsc core/sound core/input_hw core/cd_hw \
+                    core/cart_hw core/cart_hw/svp core/debug
+GENPLUS_SOURCES   = $(foreach d,$(GENPLUS_DIRS),$(wildcard genplus/$(d)/*.c)) \
+                    genplus/sdl/config.c genplus/sdl/error.c genplus/sdl/fileio.c genplus/sdl/unzip.c
+GENPLUS_OBJS      = $(patsubst genplus/%.c,$(BUILD_DIR)/genplus/%.o,$(GENPLUS_SOURCES))
+GENPLUS_DEFINES   = -DLSB_FIRST -DUSE_16BPP_RENDERING -DMAXROMSIZE=33554432 -DHAVE_YM3438_CORE \
+                    -DHAVE_OPLL_CORE -DHOOK_CPU -DHAVE_ALLOCA_H
+GENPLUS_INCLUDES  = -Igenesis -Igenplus/sdl $(foreach d,$(GENPLUS_DIRS) core/sound/minimp3,-Igenplus/$(d))
+GENPLUS_CFLAGS    = -std=gnu11 -fcommon -include stdint.h -ffunction-sections -fdata-sections $(CFLAGS) $(GENPLUS_DEFINES) \
+                    $(GENPLUS_INCLUDES)
+hull-genesis: $(HULL_GENESIS)
+genesis-core:
+	@test -f genplus/core/system.c || { echo 'genplus is not checked out: git submodule update --init genplus' >&2; exit 1; }
+$(BUILD_DIR)/genplus/%.o: genplus/%.c | genesis-core
+	@mkdir -p '$(@D)'
+	$(CC) $(GENPLUS_CFLAGS) -w $(DEPFLAGS) -c -o $@ $<
+$(BUILD_DIR)/genesis/main.o: genesis/main.c genesis/main.h VERSION | genesis-core
+	@mkdir -p '$(@D)'
+	$(CC) $(GENPLUS_CFLAGS) -Wall -Wextra -DHULL_VERSION='"$(VERSION)"' $(DEPFLAGS) -c -o $@ $<
+$(HULL_GENESIS): $(BUILD_DIR)/genesis/main.o $(GENPLUS_OBJS)
+	$(CC) $(HOST_CFLAGS) $(LDFLAGS) -o $@ $^ -lz -lm
+
 # install-nes: hull-nes and the core it links, MesenCore.so, beside hull
 # in HULL_LIBEXEC, with bin/hull-nes a link to it -- on PATH, where respec
 # and (backend nes) look for it. Its own target, as hull-nes is: the core
@@ -1357,7 +1391,7 @@ $(BUILD_DIR)/test/iso_test: $(TEST_ISO_OBJS) $(BUILD_DIR)/engine/iso.o $(GEN_DIR
 -include $(SEXPR_OBJS:.o=.d) $(AGENT_OBJS:.o=.d) $(SPEC_OBJS:.o=.d) $(PLAN_OBJS:.o=.d) \
          $(ENGINE_OBJS:.o=.d) $(STORE_OBJS:.o=.d) $(OCI_OBJS:.o=.d) $(CLI_OBJS:.o=.d) $(CORE_OBJS:.o=.d) \
          $(TEST_OBJS:.o=.d) $(BUILD_DIR)/nes/ines.d $(BUILD_DIR)/nes/nes.d $(BUILD_DIR)/nes/main.d $(BUILD_DIR)/play/serve.d $(BUILD_DIR)/apple2/main.d $(BUILD_DIR)/test/nes_conformance_test.d $(BUILD_DIR)/test/nes_test.d \
-         $(BUILD_DIR)/agent/agent.d
+         $(BUILD_DIR)/agent/agent.d $(BUILD_DIR)/genesis/main.d $(GENPLUS_OBJS:.o=.d)
 
 # --- checks -----------------------------------------------------------------
 
@@ -1460,6 +1494,11 @@ check-nes: $(BUILD_DIR)/test/nes_test $(BUILD_DIR)/test/nes_conformance_test $(H
 	for rom in official_only instr_misc instr_timing ppu_vbl_nmi; do \
 		$(BUILD_DIR)/test/nes_conformance_test blargg "$(NES_ROMS)/$$rom.nes" || exit 1; \
 	done
+
+# The Mega Drive (project.md #genesis): hull-genesis's requests over
+# Genesis Plus GX, against a cartridge the suite assembles by hand.
+check-genesis: $(HULL_GENESIS)
+	BUILD_DIR='$(BUILD_DIR)' sh test/genesis_test.sh '$(HULL_GENESIS)'
 
 # The Apple II (project.md #apple2): hull-apple2 over the AppleWin core
 # (`apple2-core`, minutes the first time), its requests, window and
@@ -2051,7 +2090,8 @@ clean: deb-clean
 	        $(DOCKER_TEST_FILES) $(QEMU_TEST_FILES) $(ROOT_TEST_FILES) $(ROOTVM_TEST_FILES) $(SYSTEMD_TEST_FILES) $(VFIO_TEST_FILES) $(USB_TEST_FILES) $(BOARD_TEST_FILES) \
 	        $(FUZZ_FILES) \
 	        $(FLIP_TEST_FILES) $(NSS_LIB) $(BUILD_DIR)/hull.apparmor $(CLIENT_LIB) $(GUI_BIN) $(QMAKE_PATHS) \
-	        $(GUI_TEST_FILES)
+	        $(GUI_TEST_FILES) \
+	        $(HULL_GENESIS) $(BUILD_DIR)/genesis/main.o $(BUILD_DIR)/genesis/main.d $(GENPLUS_OBJS) $(GENPLUS_OBJS:.o=.d)
 	@# qmake's builds, each cleaned by its own Makefile, which names its files.
 	@# The guard shares the line: make runs a line holding $(MAKE) even under
 	@# -n or -t, and a dry run would otherwise clean.

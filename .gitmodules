@@ -12,3 +12,7 @@
 	path = applewin
 	url = https://github.com/audetto/AppleWin
 	ignore = dirty
+[submodule "genplus"]
+	path = genplus
+	url = https://github.com/libretro/Genesis-Plus-GX
+	ignore = dirty

@@ -1,0 +1,884 @@
+/*
+ * main.c -- hull-genesis: a Mega Drive (Genesis), by Genesis Plus GX, out
+ * of process (project.md #genesis).
+ *
+ *   hull-genesis [--region auto|usa|europe|japan] [--seed N] ROM
+ *   hull-genesis --version
+ *
+ * --seed N fills the 68000's and the Z80's RAM at power-on from N, as a
+ * real console's come up holding whatever they hold; without it (or with
+ * 0) they come up zeroed, as the core has them. Either way every start
+ * of one ROM with one seed is the same.
+ *
+ * Reads one request per line on stdin and writes one reply per line on
+ * stdout, both s-expressions, as hull-apple2 does. Numbers are decimal,
+ * byte blocks one hex string, memory in the machine's own byte order
+ * (big-endian, CRAM as the 68000 writes it, BBB0GGG0RRR0). First:
+ *
+ *   (ready (version "...") (model "genesis") (region R) (pal 0|1)
+ *          (width W) (height H) (rom (size N) (name "...")))
+ *
+ * W and H the picture's at power-on, the VDP's mode 4, until a program
+ * sets its own mode;
+ *
+ * or (error "why") and exit status 1, then requests:
+ *
+ *   (frame) (frames N)       run one frame, or N, the whole machine;
+ *                            (ok CYCLES), the 68000's clocks from power-on
+ *   (step) (step N)          run the 68000 alone for N instructions (1),
+ *                            against the bus as it stands, the VDP and the
+ *                            Z80 waiting; answers as (cpu) does
+ *   (pad PORT BUTTON ...)    PORT 1 or 2 holds those buttons, of up down
+ *                            left right a b c start x y z mode; none lets
+ *                            go. (pad PORT N) holds N's bits, up 1 down 2
+ *                            left 4 right 8 b 16 c 32 a 64 start 128 z 256
+ *                            y 512 x 1024 mode 2048
+ *   (cpu)                    (cpu (d0 N) ... (d7 N) (a0 N) ... (a7 N) (pc N)
+ *                            (sr N) (usp N) (ssp N) (stopped 0|1)
+ *                            (cycles N) (last N)), cycles the 68000's
+ *                            clocks from power-on and last the clocks the
+ *                            last (step)'s last instruction took (0 when
+ *                            no step has run)
+ *   (cpu set (REG N) ...)    REG of d0-d7 a0-a7 pc sr usp ssp
+ *   (memory SPACE ADDR LEN)  SPACE rom, ram, vram, cram, vsram or z80; ram's
+ *                            ADDR is its offset or its 68000 address, from
+ *                            $E00000 (mirrored) or $FF0000. (memory ADDR LEN)
+ *                            is ram's
+ *   (poke SPACE ADDR "HEX")  written into rom, ram or z80; the VDP's
+ *   (poke ADDR "HEX")        memories are written through the VDP's ports,
+ *                            whose caches a poke would leave stale
+ *   (log on) (log off)       record every write the 68000 makes, and every
+ *                            write to the VDP's memories with the address it
+ *                            lands at
+ *   (log on regs)            and the 68000's registers as each instruction
+ *                            began
+ *   (drain)                  (writes (dropped N) ENTRY ...), oldest first,
+ *                            the log emptied; an ENTRY is (w PC ADDR VALUE
+ *                            SIZE CYCLE) for the 68000's, SIZE in bytes, or
+ *                            (vram|cram|vsram PC ADDR VALUE CYCLE) for the
+ *                            VDP's; PC and CYCLE the instruction's start,
+ *                            CYCLE in 68000 clocks from power-on. Under (log
+ *                            on regs) a 68000 entry ends with D0-D7 A0-A7 SR
+ *   (save) (load "HEX")      the whole machine, its clock count with it
+ *   (screenshot "PATH")      the picture the last frame drew, a PPM, at the
+ *                            size the VDP's mode gave it
+ *   (version) (quit)
+ *
+ * A reply is (ok ...), the block named as the request was, or (error
+ * "why"). End of input ends it as (quit) does. A write the 68000 makes
+ * while taking an exception is filed under the instruction it interrupted.
+ *
+ * What it does is said on stderr, `hull-genesis: LEVEL: TEXT`; built with
+ * -DHULL_NO_LOG it says nothing there.
+ *
+ * A separate program, because it links Genesis Plus GX, whose licence is
+ * its own: hull itself never does.
+ */
+#define _GNU_SOURCE
+#include "shared.h"
+#include "debug/cpuhook.h"
+#include "m68k.h"
+#include "md_ntsc.h"
+#include "sms_ntsc.h"
+
+#include <ctype.h>
+#include <stdarg.h>
+#include <errno.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+#ifndef HULL_VERSION
+#define HULL_VERSION "unknown"
+#endif
+
+#ifdef HULL_NO_LOG
+#define SAY(level, ...) ((void)0)
+#else
+#define SAY(level, ...) say(level, __VA_ARGS__)
+static void say(const char *level, const char *format, ...) __attribute__((format(printf, 2, 3)));
+static void say(const char *level, const char *format, ...)
+{
+	va_list ap;
+
+	fprintf(stderr, "hull-genesis: %s: ", level);
+	va_start(ap, format);
+	vfprintf(stderr, format, ap);
+	va_end(ap);
+	fputc('\n', stderr);
+}
+#endif
+
+/* What the SDL port's frontend files ask of main (genesis/main.h), and
+ * what the core asks of any frontend: no NTSC filter, and no Mega CD
+ * RAM cartridge, this being a cartridge's machine. */
+int         debug_on;
+int         log_error;
+md_ntsc_t  *md_ntsc;
+sms_ntsc_t *sms_ntsc;
+uint8_t     cart_size;
+
+/* The 68000 runs on the master clock, seven to its own. */
+#define MASTER_PER_CPU 7u
+
+static uint16_t pad_held[2];
+static uint64_t frames_master;   /* master clocks of the frames finished */
+static unsigned last_took;       /* the last step's last instruction, CPU clocks */
+static uint16_t *screen;
+
+int sdl_input_update(void)
+{
+	input.pad[0] = pad_held[0];
+	input.pad[4] = pad_held[1];
+	return 1;
+}
+
+static uint64_t master_now(void)
+{
+	return frames_master + (uint64_t)(int64_t)m68k.cycles;
+}
+
+/* --- the write log ------------------------------------------------------ */
+
+typedef struct entry {
+	char     kind;      /* w, v (vram), c (cram), s (vsram) */
+	uint8_t  size;
+	uint32_t pc;
+	uint32_t address;
+	uint32_t value;
+	uint64_t cycle;     /* master clocks */
+	uint32_t regs[17];  /* d0-d7 a0-a7 sr, under (log on regs) */
+} entry;
+
+#define LOG_CAPACITY (1u << 18)
+
+static entry   *log_entries;
+static size_t   log_count;
+static uint64_t log_dropped;
+static int      log_regs;
+static uint32_t at_pc;
+static uint64_t at_cycle;
+static uint32_t at_regs[17];
+
+static void record(char kind, int width, unsigned address, unsigned value)
+{
+	entry *e;
+
+	if (log_count == LOG_CAPACITY) {
+		log_dropped++;
+		return;
+	}
+	e = &log_entries[log_count++];
+	e->kind    = kind;
+	e->size    = (uint8_t)width;
+	e->pc      = at_pc;
+	e->address = address;
+	e->value   = value;
+	e->cycle   = at_cycle;
+	if (log_regs && kind == 'w')
+		memcpy(e->regs, at_regs, sizeof e->regs);
+}
+
+static void hook(hook_type_t type, int width, unsigned int address, unsigned int value)
+{
+	switch (type) {
+	case HOOK_M68K_E:
+		at_pc    = address;
+		at_cycle = master_now();
+		if (log_regs) {
+			for (int i = 0; i < 16; i++)
+				at_regs[i] = m68k_get_reg((m68k_register_t)(M68K_REG_D0 + i));
+			at_regs[16] = m68k_get_reg(M68K_REG_SR);
+		}
+		break;
+	case HOOK_M68K_W:
+		record('w', width, address & 0xFFFFFFu, value);
+		break;
+	case HOOK_VRAM_W:
+		record('v', width, address, value);
+		break;
+	case HOOK_CRAM_W:
+		/* Told packed, BBBGGGRRR: logged as the 68000 wrote it. */
+		record('c', width, address,
+		       ((value & 0x1C0u) << 3) | ((value & 0x038u) << 2) | ((value & 0x007u) << 1));
+		break;
+	case HOOK_VSRAM_W:
+		record('s', width, address, value);
+		break;
+	default:
+		break;
+	}
+}
+
+/* --- the protocol's pieces ---------------------------------------------- */
+
+static void put_text(const char *text)
+{
+	putchar('"');
+	for (; *text; text++) {
+		if (*text == '"' || *text == '\\')
+			putchar('\\');
+		putchar(*text);
+	}
+	putchar('"');
+}
+
+static void reply_error(const char *why)
+{
+	printf("(error ");
+	put_text(why);
+	printf(")\n");
+}
+
+static void put_hex(const uint8_t *bytes, size_t length)
+{
+	static const char digits[] = "0123456789abcdef";
+
+	putchar('"');
+	for (size_t i = 0; i < length; i++) {
+		putchar(digits[bytes[i] >> 4]);
+		putchar(digits[bytes[i] & 15]);
+	}
+	putchar('"');
+}
+
+static int unhex(const char *text, uint8_t **out, size_t *length)
+{
+	size_t   n = strlen(text);
+	uint8_t *bytes;
+
+	if (n % 2)
+		return -1;
+	if ((bytes = malloc(n / 2 + 1)) == NULL)
+		return -1;
+	for (size_t i = 0; i < n / 2; i++) {
+		char pair[3] = { text[2 * i], text[2 * i + 1], 0 };
+
+		if (!isxdigit((unsigned char)pair[0]) || !isxdigit((unsigned char)pair[1])) {
+			free(bytes);
+			return -1;
+		}
+		bytes[i] = (uint8_t)strtoul(pair, NULL, 16);
+	}
+	*out    = bytes;
+	*length = n / 2;
+	return 0;
+}
+
+/* A request as tokens: "(" and ")" as themselves, a string with its
+ * quotes taken off (only hex and paths are sent, so nothing in one is
+ * escaped), everything else a word; each copied, NUL-ended, into the
+ * request's own buffer. */
+#define MAX_TOKENS 96
+
+typedef struct request {
+	int   count;
+	char *token[MAX_TOKENS];
+	char  quoted[MAX_TOKENS];
+	char *text;
+} request;
+
+static int tokens(const char *line, request *r)
+{
+	const char *p = line;
+	char       *out;
+	int         depth = 0;
+
+	memset(r, 0, sizeof *r);
+	/* Each token at most its own length and a NUL; a bracket is two. */
+	if ((r->text = out = malloc(2u * strlen(line) + 2u)) == NULL)
+		return -1;
+	while (*p) {
+		const char *start;
+		size_t      length;
+
+		if (isspace((unsigned char)*p)) {
+			p++;
+			continue;
+		}
+		if (r->count == MAX_TOKENS)
+			return -1;
+		if (*p == '(' || *p == ')') {
+			depth += *p == '(' ? 1 : -1;
+			if (depth < 0)
+				return -1;
+			start = p++, length = 1;
+		} else if (*p == '"') {
+			start = ++p;
+			while (*p && *p != '"')
+				p++;
+			if (*p != '"')
+				return -1;
+			length = (size_t)(p++ - start);
+			r->quoted[r->count] = 1;
+		} else {
+			start = p;
+			while (*p && !isspace((unsigned char)*p) && *p != '(' && *p != ')' && *p != '"')
+				p++;
+			length = (size_t)(p - start);
+		}
+		memcpy(out, start, length);
+		out[length] = 0;
+		r->token[r->count++] = out;
+		out += length + 1u;
+	}
+	if (depth != 0 || r->count < 3 || strcmp(r->token[0], "(") != 0 || r->quoted[0] ||
+	    strcmp(r->token[r->count - 1], ")") != 0)
+		return -1;
+	return 0;
+}
+
+static void release(request *r)
+{
+	free(r->text);
+	r->text = NULL;
+}
+
+static int number(const char *text, unsigned long long *out)
+{
+	char *end;
+
+	if (text == NULL || !isdigit((unsigned char)*text))
+		return -1;
+	errno = 0;
+	*out = strtoull(text, &end, 10);
+	return *end || errno ? -1 : 0;
+}
+
+/* --- the machine -------------------------------------------------------- */
+
+static const char *region_name(void)
+{
+	switch (region_code) {
+	case REGION_USA:
+		return "usa";
+	case REGION_EUROPE:
+		return "europe";
+	case REGION_JAPAN_NTSC:
+	case REGION_JAPAN_PAL:
+		return "japan";
+	default:
+		return "unknown";
+	}
+}
+
+static void run_frames(unsigned long long n)
+{
+	for (unsigned long long i = 0; i < n; i++) {
+		static int16_t samples[2 * 4096];
+
+		system_frame_gen(0);
+		frames_master += mcycles_vdp;
+		/* The sound is mixed, and dropped: nobody listens here. */
+		audio_update(samples);
+	}
+}
+
+static const char *const reg_names[] = { "d0", "d1", "d2", "d3", "d4", "d5", "d6", "d7",
+                                         "a0", "a1", "a2", "a3", "a4", "a5", "a6", "a7" };
+
+static void put_cpu(void)
+{
+	printf("(cpu");
+	for (int i = 0; i < 16; i++)
+		printf(" (%s %u)", reg_names[i], m68k_get_reg((m68k_register_t)(M68K_REG_D0 + i)));
+	printf(" (pc %u) (sr %u) (usp %u) (ssp %u) (stopped %d) (cycles %llu) (last %u))\n",
+	       m68k_get_reg(M68K_REG_PC), m68k_get_reg(M68K_REG_SR), m68k_get_reg(M68K_REG_USP),
+	       m68k_get_reg(M68K_REG_ISP), m68k.stopped ? 1 : 0,
+	       (unsigned long long)(master_now() / MASTER_PER_CPU), last_took);
+}
+
+static int reg_named(const char *name, m68k_register_t *out)
+{
+	for (int i = 0; i < 16; i++)
+		if (strcmp(name, reg_names[i]) == 0) {
+			*out = (m68k_register_t)(M68K_REG_D0 + i);
+			return 0;
+		}
+	if (strcmp(name, "pc") == 0)
+		*out = M68K_REG_PC;
+	else if (strcmp(name, "sr") == 0)
+		*out = M68K_REG_SR;
+	else if (strcmp(name, "usp") == 0)
+		*out = M68K_REG_USP;
+	else if (strcmp(name, "ssp") == 0)
+		*out = M68K_REG_ISP;
+	else
+		return -1;
+	return 0;
+}
+
+/* A space's bytes as the machine has them, `address` its own; NULL where
+ * the range is not in it. `swapped` where the core keeps it a 16-bit
+ * word at a time in the host's order, so that byte A is at A ^ 1. */
+static uint8_t *space(const char *name, unsigned long long *address, unsigned long long length,
+                      int *swapped, const char **why)
+{
+	uint8_t           *base;
+	unsigned long long size;
+
+	*swapped = 0;
+	if (strcmp(name, "ram") == 0) {
+		if (*address >= 0xE00000u && *address <= 0xFFFFFFu)
+			*address &= 0xFFFFu;
+		base = work_ram, size = sizeof work_ram, *swapped = 1;
+	} else if (strcmp(name, "rom") == 0) {
+		base = cart.rom, size = cart.romsize, *swapped = 1;
+	} else if (strcmp(name, "vram") == 0) {
+		base = vram, size = 0x10000u, *swapped = 1;
+	} else if (strcmp(name, "cram") == 0) {
+		base = cram, size = 0x80u;
+	} else if (strcmp(name, "vsram") == 0) {
+		base = vsram, size = 0x50u;
+	} else if (strcmp(name, "z80") == 0) {
+		base = zram, size = sizeof zram;
+	} else {
+		*why = "the spaces are rom, ram, vram, cram, vsram and z80";
+		return NULL;
+	}
+	if (*address > size || length > size - *address) {
+		*why = "that range is past the space's end";
+		return NULL;
+	}
+	return base;
+}
+
+static int read_space(const char *name, unsigned long long address, unsigned long long length)
+{
+	const char *why = NULL;
+	int         swapped;
+	uint8_t    *base = space(name, &address, length, &swapped, &why);
+	uint8_t    *out;
+
+	if (base == NULL) {
+		reply_error(why);
+		return 0;
+	}
+	if ((out = malloc(length + 1u)) == NULL) {
+		reply_error("out of memory");
+		return 0;
+	}
+	for (unsigned long long i = 0; i < length; i++) {
+		unsigned long long a = address + i;
+
+		if (strcmp(name, "cram") == 0) {
+			/* The core packs a colour into 9 bits, BBBGGGRRR: given back
+			 * as the 68000 wrote it, a big-endian word BBB0GGG0RRR0. */
+			uint16_t packed = *(uint16_t *)&cram[a & 0x7Eu];
+			uint16_t word = (uint16_t)(((packed & 0x1C0u) << 3) | ((packed & 0x038u) << 2) |
+			                           ((packed & 0x007u) << 1));
+
+			out[i] = (uint8_t)(a & 1u ? word : word >> 8);
+		} else if (strcmp(name, "vsram") == 0) {
+			uint16_t word = *(uint16_t *)&vsram[a & 0x7Eu];
+
+			out[i] = (uint8_t)(a & 1u ? word : word >> 8);
+		} else {
+			out[i] = base[swapped ? a ^ 1u : a];
+		}
+	}
+	printf("(memory ");
+	put_hex(out, length);
+	printf(")\n");
+	free(out);
+	return 0;
+}
+
+static int poke_space(const char *name, unsigned long long address, const char *hex)
+{
+	const char *why = NULL;
+	uint8_t    *bytes;
+	size_t      length;
+	int         swapped;
+	uint8_t    *base;
+
+	if (strcmp(name, "ram") != 0 && strcmp(name, "rom") != 0 && strcmp(name, "z80") != 0) {
+		reply_error("a poke goes into rom, ram or z80: the VDP's memories are written through "
+		            "its ports, whose caches a poke would leave stale");
+		return 0;
+	}
+	if (unhex(hex, &bytes, &length) != 0) {
+		reply_error("the bytes are not hex");
+		return 0;
+	}
+	if ((base = space(name, &address, length, &swapped, &why)) == NULL) {
+		free(bytes);
+		reply_error(why);
+		return 0;
+	}
+	for (size_t i = 0; i < length; i++)
+		base[swapped ? (address + i) ^ 1u : address + i] = bytes[i];
+	free(bytes);
+	printf("(ok %zu)\n", length);
+	return 0;
+}
+
+static int screenshot(const char *path)
+{
+	FILE *f = fopen(path, "wb");
+	int   w = bitmap.viewport.w, h = bitmap.viewport.h;
+
+	if (f == NULL) {
+		reply_error(strerror(errno));
+		return 0;
+	}
+	fprintf(f, "P6\n%d %d\n255\n", w, h);
+	for (int y = 0; y < h; y++)
+		for (int x = 0; x < w; x++) {
+			uint16_t p = screen[(y + bitmap.viewport.y) * bitmap.width + x + bitmap.viewport.x];
+			uint8_t  rgb[3] = { (uint8_t)(((p >> 11) & 31u) * 255u / 31u),
+			                    (uint8_t)(((p >> 5) & 63u) * 255u / 63u),
+			                    (uint8_t)((p & 31u) * 255u / 31u) };
+
+			fwrite(rgb, 1, 3, f);
+		}
+	if (fclose(f) != 0) {
+		reply_error(strerror(errno));
+		return 0;
+	}
+	printf("(ok)\n");
+	return 0;
+}
+
+static void drain(void)
+{
+	static const char *const vdp[] = { ['v'] = "vram", ['c'] = "cram", ['s'] = "vsram" };
+
+	printf("(writes (dropped %llu)", (unsigned long long)log_dropped);
+	for (size_t i = 0; i < log_count; i++) {
+		const entry *e = &log_entries[i];
+
+		if (e->kind == 'w') {
+			printf(" (w %u %u %u %u %llu", e->pc, e->address, e->value, e->size,
+			       (unsigned long long)(e->cycle / MASTER_PER_CPU));
+			if (log_regs)
+				for (int r = 0; r < 17; r++)
+					printf(" %u", e->regs[r]);
+			putchar(')');
+		} else {
+			printf(" (%s %u %u %u %llu)", vdp[(unsigned char)e->kind], e->pc, e->address, e->value,
+			       (unsigned long long)(e->cycle / MASTER_PER_CPU));
+		}
+	}
+	printf(")\n");
+	log_count   = 0;
+	log_dropped = 0;
+}
+
+static void power_on_ram(unsigned long long seed)
+{
+	uint64_t x = seed;
+
+	if (seed == 0)
+		return;
+	/* xorshift64: the same bytes for the same seed. */
+	for (size_t i = 0; i < sizeof work_ram + sizeof zram; i++) {
+		x ^= x << 13;
+		x ^= x >> 7;
+		x ^= x << 17;
+		if (i < sizeof work_ram)
+			work_ram[i] = (uint8_t)x;
+		else
+			zram[i - sizeof work_ram] = (uint8_t)x;
+	}
+}
+
+/* A request answered: 1 to end. */
+static int answer(request *r)
+{
+	const char *word = r->token[1];
+	int         n    = r->count - 3;     /* arguments, between word and ")" */
+	char      **arg  = r->token + 2;
+	unsigned long long a = 0, b = 0;
+
+	if (r->quoted[1]) {
+		reply_error("a request is (WORD ...)");
+		return 0;
+	}
+	if (strcmp(word, "quit") == 0) {
+		printf("(ok)\n");
+		return 1;
+	}
+	if (strcmp(word, "version") == 0) {
+		printf("(version ");
+		put_text("hull-genesis " HULL_VERSION ", Genesis Plus GX");
+		printf(")\n");
+	} else if (strcmp(word, "frame") == 0 || strcmp(word, "frames") == 0) {
+		a = 1;
+		if (strcmp(word, "frames") == 0 && (n != 1 || number(arg[0], &a) != 0)) {
+			reply_error("(frames N)");
+			return 0;
+		}
+		run_frames(a);
+		printf("(ok %llu)\n", (unsigned long long)(master_now() / MASTER_PER_CPU));
+	} else if (strcmp(word, "step") == 0) {
+		a = 1;
+		if (n > 1 || (n == 1 && number(arg[0], &a) != 0)) {
+			reply_error("(step) or (step N)");
+			return 0;
+		}
+		for (unsigned long long i = 0; i < a; i++) {
+			uint64_t before = master_now();
+
+			m68k_run((unsigned)m68k.cycles + 1u);
+			last_took = (unsigned)((master_now() - before) / MASTER_PER_CPU);
+		}
+		put_cpu();
+	} else if (strcmp(word, "cpu") == 0 && n == 0) {
+		put_cpu();
+	} else if (strcmp(word, "cpu") == 0 && strcmp(arg[0], "set") == 0) {
+		int i = 1;
+
+		/* (cpu set (REG N) ...): every pair read before any is set. */
+		m68k_register_t regs[32];
+		unsigned        values[32];
+		int             count = 0;
+
+		while (i < n) {
+			if (i + 3 >= n + 1 || strcmp(arg[i], "(") != 0 || count == 32 ||
+			    reg_named(arg[i + 1], &regs[count]) != 0 || number(arg[i + 2], &a) != 0 ||
+			    a > 0xFFFFFFFFull || strcmp(arg[i + 3], ")") != 0) {
+				reply_error("(cpu set (REG N) ...), REG of d0-d7 a0-a7 pc sr usp ssp");
+				return 0;
+			}
+			values[count++] = (unsigned)a;
+			i += 4;
+		}
+		for (int k = 0; k < count; k++)
+			m68k_set_reg(regs[k], values[k]);
+		put_cpu();
+	} else if (strcmp(word, "pad") == 0) {
+		uint16_t held = 0;
+
+		if (n < 1 || number(arg[0], &a) != 0 || a < 1 || a > 2) {
+			reply_error("(pad PORT BUTTON ...), PORT 1 or 2");
+			return 0;
+		}
+		if (n == 2 && number(arg[1], &b) == 0) {
+			held = (uint16_t)(b & 0xFFFu);
+		} else {
+			static const struct { const char *name; uint16_t bit; } buttons[] = {
+				{ "up", INPUT_UP }, { "down", INPUT_DOWN }, { "left", INPUT_LEFT },
+				{ "right", INPUT_RIGHT }, { "a", INPUT_A }, { "b", INPUT_B }, { "c", INPUT_C },
+				{ "start", INPUT_START }, { "x", INPUT_X }, { "y", INPUT_Y }, { "z", INPUT_Z },
+				{ "mode", INPUT_MODE },
+			};
+
+			for (int i = 1; i < n; i++) {
+				size_t k = 0;
+
+				while (k < sizeof buttons / sizeof buttons[0] && strcmp(arg[i], buttons[k].name) != 0)
+					k++;
+				if (k == sizeof buttons / sizeof buttons[0]) {
+					reply_error("a button is up, down, left, right, a, b, c, start, x, y, z or mode");
+					return 0;
+				}
+				held |= buttons[k].bit;
+			}
+		}
+		pad_held[a - 1] = held;
+		printf("(ok %u)\n", held);
+	} else if (strcmp(word, "memory") == 0) {
+		if (n == 2 && number(arg[0], &a) == 0 && number(arg[1], &b) == 0)
+			return read_space("ram", a, b);
+		if (n == 3 && number(arg[1], &a) == 0 && number(arg[2], &b) == 0)
+			return read_space(arg[0], a, b);
+		reply_error("(memory [SPACE] ADDR LEN)");
+	} else if (strcmp(word, "poke") == 0) {
+		if (n == 2 && number(arg[0], &a) == 0 && r->quoted[3])
+			return poke_space("ram", a, arg[1]);
+		if (n == 3 && number(arg[1], &a) == 0 && r->quoted[4])
+			return poke_space(arg[0], a, arg[2]);
+		reply_error("(poke [SPACE] ADDR \"HEX\")");
+	} else if (strcmp(word, "log") == 0) {
+		if (n >= 1 && strcmp(arg[0], "on") == 0 && (n == 1 || (n == 2 && strcmp(arg[1], "regs") == 0))) {
+			log_regs = n == 2;
+			if (log_entries == NULL && (log_entries = calloc(LOG_CAPACITY, sizeof *log_entries)) == NULL) {
+				reply_error("out of memory for the log");
+				return 0;
+			}
+			set_cpu_hook(hook);
+			SAY("info", "logging writes%s, at most %u held", log_regs ? " and registers" : "",
+			    LOG_CAPACITY);
+		} else if (n == 1 && strcmp(arg[0], "off") == 0) {
+			set_cpu_hook(NULL);
+		} else {
+			reply_error("(log on), (log on regs) or (log off)");
+			return 0;
+		}
+		printf("(ok)\n");
+	} else if (strcmp(word, "drain") == 0) {
+		drain();
+	} else if (strcmp(word, "save") == 0) {
+		uint8_t *state = malloc(STATE_SIZE + 8u);
+		int      size;
+
+		if (state == NULL) {
+			reply_error("out of memory");
+			return 0;
+		}
+		for (int i = 0; i < 8; i++)
+			state[i] = (uint8_t)(frames_master >> (8 * i));
+		size = state_save(state + 8);
+		printf("(state ");
+		put_hex(state, (size_t)size + 8u);
+		printf(")\n");
+		free(state);
+	} else if (strcmp(word, "load") == 0) {
+		uint8_t *state;
+		size_t   length;
+
+		if (n != 1 || !r->quoted[2] || unhex(arg[0], &state, &length) != 0 || length < 9u ||
+		    length > STATE_SIZE + 8u) {
+			reply_error("(load \"HEX\"), a state (save) gave");
+			return 0;
+		}
+		{
+			/* The core reads a state's sections and not its length, so a
+			 * short one is padded rather than read past. */
+			uint8_t *padded = calloc(1, STATE_SIZE + 8u);
+
+			if (padded == NULL) {
+				free(state);
+				reply_error("out of memory");
+				return 0;
+			}
+			memcpy(padded, state, length);
+			free(state);
+			if (state_load(padded + 8) <= 0) {
+				free(padded);
+				reply_error("the core refused the state");
+				return 0;
+			}
+			frames_master = 0;
+			for (int i = 0; i < 8; i++)
+				frames_master |= (uint64_t)padded[i] << (8 * i);
+			free(padded);
+		}
+		printf("(ok)\n");
+	} else if (strcmp(word, "screenshot") == 0) {
+		if (n != 1 || !r->quoted[2]) {
+			reply_error("(screenshot \"PATH\")");
+			return 0;
+		}
+		return screenshot(arg[0]);
+	} else {
+		reply_error("not a request hull-genesis takes");
+	}
+	return 0;
+}
+
+static int usage(void)
+{
+	fprintf(stderr, "usage: hull-genesis [--region auto|usa|europe|japan] [--seed N] ROM\n"
+	                "       hull-genesis --version\n");
+	return 2;
+}
+
+int main(int argc, char **argv)
+{
+	const char        *rom = NULL;
+	unsigned long long seed = 0;
+	int                region = 0;
+	char              *line = NULL;
+	size_t             cap = 0;
+
+	for (int i = 1; i < argc; i++) {
+		if (strcmp(argv[i], "--version") == 0) {
+			printf("hull-genesis %s, Genesis Plus GX\n", HULL_VERSION);
+			return 0;
+		} else if (strcmp(argv[i], "--seed") == 0 && i + 1 < argc) {
+			if (number(argv[++i], &seed) != 0)
+				return usage();
+		} else if (strcmp(argv[i], "--region") == 0 && i + 1 < argc) {
+			const char *r = argv[++i];
+
+			region = strcmp(r, "auto") == 0 ? 0 : strcmp(r, "usa") == 0 ? 1 :
+			         strcmp(r, "europe") == 0 ? 2 : strcmp(r, "japan") == 0 ? 3 : -1;
+			if (region < 0)
+				return usage();
+		} else if (argv[i][0] == '-' || rom != NULL) {
+			return usage();
+		} else {
+			rom = argv[i];
+		}
+	}
+	if (rom == NULL)
+		return usage();
+	setvbuf(stdout, NULL, _IOLBF, 0);
+	error_init();
+	set_config_defaults();
+	config.region_detect = (uint8)region;
+	system_bios = 0;
+	memset(boot_rom, 0xFF, sizeof boot_rom);
+	if ((screen = calloc(720u * 576u, sizeof *screen)) == NULL) {
+		reply_error("out of memory");
+		return 1;
+	}
+	memset(&bitmap, 0, sizeof bitmap);
+	bitmap.width  = 720;
+	bitmap.height = 576;
+	bitmap.pitch  = 720 * 2;
+	bitmap.data   = (uint8 *)screen;
+	bitmap.viewport.changed = 3;
+	if (!load_rom((char *)rom)) {
+		SAY("error", "%s was not loaded as a cartridge", rom);
+		reply_error("the ROM could not be loaded");
+		return 1;
+	}
+	if (system_hw != SYSTEM_MD && system_hw != SYSTEM_PICO) {
+		SAY("error", "%s is a system %#x cartridge, not a Mega Drive's", rom, (unsigned)system_hw);
+		reply_error("not a Mega Drive cartridge");
+		return 1;
+	}
+	audio_init(44100, 0);
+	system_init();
+	system_reset();
+	power_on_ram(seed);
+	SAY("info", "%s: %u bytes, region %s%s, power-on RAM %s", rom, (unsigned)cart.romsize, region_name(),
+	    vdp_pal ? " (PAL)" : "", seed ? "from the seed" : "zeroed");
+	printf("(ready (version ");
+	put_text(HULL_VERSION);
+	printf(") (model \"genesis\") (region \"%s\") (pal %d) (width %d) (height %d) (rom (size %u) (name ",
+	       region_name(), vdp_pal ? 1 : 0, bitmap.viewport.w, bitmap.viewport.h, (unsigned)cart.romsize);
+	{
+		char name[49];
+		int  end;
+
+		memcpy(name, rominfo.international[0] != ' ' ? rominfo.international : rominfo.domestic, 48);
+		name[48] = 0;
+		for (end = 47; end >= 0 && (name[end] == ' ' || name[end] == 0); end--)
+			name[end] = 0;
+		for (int i = 0; name[i]; i++)
+			if (!isprint((unsigned char)name[i]))
+				name[i] = '?';
+		put_text(name);
+	}
+	printf(")))\n");
+	for (;;) {
+		request r;
+		ssize_t got = getline(&line, &cap, stdin);
+		int     done;
+
+		if (got < 0)
+			break;
+		if (got > 0 && line[got - 1] == '\n')
+			line[--got] = 0;
+		if (got == 0)
+			continue;
+		if (tokens(line, &r) != 0) {
+			release(&r);
+			reply_error("a request is (WORD ...), one to a line");
+			continue;
+		}
+		done = answer(&r);
+		release(&r);
+		if (done)
+			break;
+	}
+	free(line);
+	audio_shutdown();
+	error_shutdown();
+	return 0;
+}
