@@ -1,3 +1,18 @@
+hull (0.90-023) unstable; urgency=medium
+
+  * hull-genesis, a package of its own: a Mega Drive around Genesis Plus
+    GX, whose 68000 is Musashi, driven by requests -- frames, pads, the
+    68000 stepped an instruction at a time with its clocks, its registers
+    and the machine's memories read and set, every write logged with the
+    instruction that made it, the whole machine saved and loaded. Under
+    Genesis Plus GX's own terms: not to be sold or used commercially.
+  * (on_disconnect keep) on a PC, DOS, NES, Apple II or Android emulator
+    machine: it runs on in hull's core when its frontend goes, hull-gui
+    quitting among them, though not past the core's own end.
+  * hull-gui: Settings' System page ends with On disconnect, stop or keep.
+
+ -- Nabeel Sowan <nabeel@vibes.se>  Tue, 15 Dec 2026 06:40:28 +0100
+
 hull (0.90-022) unstable; urgency=medium
 
   * hull-gui: Settings has Serial Ports -- a vm's, a PC's or a DOS PC's
