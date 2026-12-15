@@ -462,6 +462,12 @@ static void on_log(hull_core *core, int level, const char *message)
 		fprintf(stderr, "hull core: %s\n", message);
 }
 
+/* The serial lines' log, the engines'. */
+static void on_line_log(int level, const char *message)
+{
+	on_log(NULL, level, message);
+}
+
 /* The port is labelled with its machine's id, which `hull segment` names
  * it by and an impairment is asked for. */
 static int on_segment(hull_core *core, const char *key, char *why, size_t cap)
@@ -526,6 +532,7 @@ static int on_segment(hull_core *core, const char *key, char *why, size_t cap)
 static int on_line(hull_core *core, const char *name, char *why, size_t cap)
 {
 	(void)core;
+	hull_line_logger(on_line_log);
 	return hull_line_port(name, why, cap);
 }
 

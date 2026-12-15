@@ -11,6 +11,7 @@
 #include <fcntl.h>
 #include <poll.h>
 #include <pthread.h>
+#include <stdarg.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -43,6 +44,25 @@ static pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
 static line           *lines[MAX_LINES];
 static int             running;
 static int             wake[2] = { -1, -1 };
+static void          (*logger)(int level, const char *text);
+
+void hull_line_logger(void (*log)(int level, const char *text))
+{
+	logger = log;
+}
+
+static void say_log(int level, const char *format, ...)
+{
+	char    text[512];
+	va_list args;
+
+	if (logger == NULL)
+		return;
+	va_start(args, format);
+	vsnprintf(text, sizeof text, format, args);
+	va_end(args);
+	logger(level, text);
+}
 
 static void say(char *why, size_t cap, const char *text)
 {
@@ -72,8 +92,13 @@ int hull_line_path(const char *name, char *out, size_t cap)
 	return (size_t)snprintf(out, cap, "%s/hull/lines/%s.sock", runtime, name) < cap ? 0 : -1;
 }
 
-static void close_port(port *p)
+static void close_port(line *l, port *p)
 {
+	if (p->dropped > 0u)
+		say_log(2, "serial line %s: a port closed having lost %lu bytes it took too slowly",
+		        l->name, p->dropped);
+	else
+		say_log(0, "serial line %s: a port closed", l->name);
 	close(p->fd);
 	p->fd = -1;
 	p->waiting = 0u;
@@ -104,21 +129,25 @@ static void spread(line *l, unsigned from, const unsigned char *bytes, size_t n)
 		if (i == from || p->fd < 0)
 			continue;
 		room = sizeof p->out - p->waiting;
-		if (room < n)
+		if (room < n) {
+			if (p->dropped == 0u)
+				say_log(2, "serial line %s: a port takes too slowly, %zu bytes waiting for it; "
+				        "what more comes is lost until it catches up", l->name, p->waiting);
 			p->dropped += n - room;
+		}
 		memcpy(p->out + p->waiting, bytes, n < room ? n : room);
 		p->waiting += n < room ? n : room;
 	}
 }
 
-static void flush(port *p)
+static void flush(line *l, port *p)
 {
 	while (p->waiting > 0u) {
 		ssize_t n = send(p->fd, p->out, p->waiting, MSG_NOSIGNAL | MSG_DONTWAIT);
 
 		if (n <= 0) {
 			if (n < 0 && errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR)
-				close_port(p);
+				close_port(l, p);
 			return;
 		}
 		memmove(p->out, p->out + n, p->waiting - (size_t)n);
@@ -176,8 +205,13 @@ static void *serve(void *arg)
 			if (which[j] < 0) {
 				int fd = accept4(l->listener, NULL, NULL, SOCK_CLOEXEC);
 
-				if (fd >= 0 && add_port(l, fd) != 0)
-					close(fd);   /* the line is full */
+				if (fd >= 0 && add_port(l, fd) != 0) {
+					say_log(2, "serial line %s: a connection to its socket refused: its %d ports "
+					        "are all taken", l->name, MAX_LINE_PORTS);
+					close(fd);
+				} else if (fd >= 0) {
+					say_log(1, "serial line %s: a connection joined it by its socket", l->name);
+				}
 				continue;
 			}
 			port *p = &l->ports[which[j]];
@@ -185,7 +219,7 @@ static void *serve(void *arg)
 			if (p->fd != fds[j].fd)
 				continue;    /* closed and taken again this round */
 			if (fds[j].revents & POLLOUT)
-				flush(p);
+				flush(l, p);
 			if (p->fd >= 0 && (fds[j].revents & (POLLIN | POLLHUP | POLLERR))) {
 				unsigned char buffer[4096];
 				ssize_t       n = recv(p->fd, buffer, sizeof buffer, MSG_DONTWAIT);
@@ -194,9 +228,9 @@ static void *serve(void *arg)
 					spread(l, (unsigned)which[j], buffer, (size_t)n);
 					for (unsigned i = 0u; i < MAX_LINE_PORTS; i++)
 						if (l->ports[i].fd >= 0 && l->ports[i].waiting > 0u)
-							flush(&l->ports[i]);
+							flush(l, &l->ports[i]);
 				} else if (n == 0 || (errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR)) {
-					close_port(p);
+					close_port(l, p);
 				}
 			}
 		}
@@ -249,7 +283,11 @@ static line *find_or_make(const char *name, char *why, size_t cap)
 	memcpy(at.sun_path, l->path, strlen(l->path) + 1u);
 	if ((l->listener = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC | SOCK_NONBLOCK, 0)) < 0 ||
 	    bind(l->listener, (struct sockaddr *)&at, sizeof at) != 0 || listen(l->listener, 8) != 0) {
-		say(why, cap, "the line's socket cannot be made");
+		char text[300];
+
+		snprintf(text, sizeof text, "the line's socket %s cannot be made: %s", l->path, strerror(errno));
+		say(why, cap, text);
+		say_log(3, "serial line %s: %s", name, text);
 		if (l->listener >= 0)
 			close(l->listener);
 		free(l);
@@ -258,6 +296,7 @@ static line *find_or_make(const char *name, char *why, size_t cap)
 	for (unsigned k = 0u; k < MAX_LINES; k++) {
 		if (lines[k] == NULL) {
 			lines[k] = l;
+			say_log(1, "serial line %s made, its socket %s", name, l->path);
 			return l;
 		}
 	}
@@ -265,6 +304,7 @@ static line *find_or_make(const char *name, char *why, size_t cap)
 	unlink(l->path);
 	free(l);
 	say(why, cap, "too many lines");
+	say_log(2, "serial line %s refused: the core has %d lines already", name, MAX_LINES);
 	return NULL;
 }
 

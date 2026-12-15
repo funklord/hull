@@ -24,6 +24,10 @@ extern "C" {
  * fd, or -1 with the reason in `why`. */
 int hull_line_port(const char *name, char *why, size_t cap);
 
+/* Where the lines log: `log(level, text)`, level 0 debug to 3 error, as
+ * hull_host_ops' log. Unset, they say nothing. */
+void hull_line_logger(void (*log)(int level, const char *text));
+
 /* The path of the line's socket, for `name`, into `out`: 0, or -1 where
  * the name is not a line's or XDG_RUNTIME_DIR is unset. */
 int hull_line_path(const char *name, char *out, size_t cap);

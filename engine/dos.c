@@ -29,6 +29,7 @@
 #include <netinet/in.h>
 #include <poll.h>
 #include <signal.h>
+#include <stdarg.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -809,6 +810,18 @@ static long socket_owner(const char *table, unsigned port)
 	return owner;
 }
 
+/* An entry in the core's log, level 0 debug to 3 error. */
+static void say_log(const hull_machine *m, int level, const char *format, ...)
+{
+	char    text[512];
+	va_list args;
+
+	va_start(args, format);
+	vsnprintf(text, sizeof text, format, args);
+	va_end(args);
+	hull_dos_host->log(m->core, level, text);
+}
+
 /* All of `n` bytes to a socket, or -1. */
 static int send_all(int fd, const uint8_t *data, size_t n)
 {
@@ -887,8 +900,20 @@ static void *relay_ipx(void *arg)
 				uint8_t answer[IPX_HEADER] = { 0xff, 0xff, 0, IPX_HEADER, 0, 0 };
 
 				/* A registration: the first of the user's is the client. */
-				if (!ours && (known || socket_owner("/proc/net/udp", ntohs(from.sin_port)) != (long)getuid()))
-					continue;
+				if (!ours) {
+					long owner = known ? -1 : socket_owner("/proc/net/udp", ntohs(from.sin_port));
+
+					if (known || owner != (long)getuid()) {
+						say_log(m, 2, "IPX on segment %s: a registration from 127.0.0.1:%u refused: %s",
+						        m->segment, ntohs(from.sin_port),
+						        known ? "the machine's emulator has registered already"
+						              : "its owner is not the user");
+						continue;
+					}
+					say_log(m, 1, "IPX on segment %s: the emulator registered from 127.0.0.1:%u, "
+					        "its node %02x:%02x:%02x:%02x:%02x:%02x", m->segment, ntohs(from.sin_port),
+					        m->mac[0], m->mac[1], m->mac[2], m->mac[3], m->mac[4], m->mac[5]);
+				}
 				client = from;
 				known = 1;
 				memcpy(answer + 10, m->mac, 6u);
@@ -914,15 +939,21 @@ static void *relay_ipx(void *arg)
 				packet[1] = (uint8_t)(length >> 16);
 				packet[2] = (uint8_t)(length >> 8);
 				packet[3] = (uint8_t)length;
-				if (send_all(m->segment_fd, packet, 4u + length) != 0)
+				if (send_all(m->segment_fd, packet, 4u + length) != 0) {
+					say_log(m, 2, "IPX on segment %s: the switch's port would not take a frame "
+					        "(%s); IPX stops", m->segment, strerror(errno));
 					break;
+				}
 			}
 		}
 		if (p[1].revents & (POLLIN | POLLHUP | POLLERR)) {
 			ssize_t n = read(m->segment_fd, frames + have, sizeof frames - have);
 
-			if (n <= 0)
+			if (n <= 0) {
+				say_log(m, 2, "IPX on segment %s: the switch's port ended (%s); IPX stops",
+				        m->segment, n < 0 ? strerror(errno) : "closed");
 				break;
+			}
 			have += (size_t)n;
 			/* Each frame its length, four bytes big-endian, before it. */
 			while (have >= 4u) {
@@ -931,7 +962,10 @@ static void *relay_ipx(void *arg)
 				const uint8_t *frame = frames + 4u;
 
 				if (length > sizeof frames - 4u) {
-					have = 0u;   /* none of ours is so long: start again */
+					say_log(m, 2, "IPX on segment %s: the switch framed %zu bytes, more than the "
+					        "%zu a frame here holds; what was read is dropped", m->segment, length,
+					        sizeof frames - 4u);
+					have = 0u;
 					break;
 				}
 				if (have < 4u + length)
@@ -978,23 +1012,42 @@ static void *relay_line(void *arg)
 			struct sockaddr_in peer;
 			socklen_t          size = sizeof peer;
 			int                c = accept4(m->line_listen, (struct sockaddr *)&peer, &size, SOCK_CLOEXEC);
+			long               owner;
 
-			if (c >= 0 && socket_owner("/proc/net/tcp", ntohs(peer.sin_port)) == (long)getuid())
+			if (c < 0)
+				continue;
+			owner = socket_owner("/proc/net/tcp", ntohs(peer.sin_port));
+			if (owner == (long)getuid()) {
 				tcp = c;
-			else if (c >= 0)
+				say_log(m, 1, "serial line %s: the emulator's COM%u connected from 127.0.0.1:%u",
+				        m->line, m->line_port, ntohs(peer.sin_port));
+			} else {
+				say_log(m, 2, "serial line %s: a connection to 127.0.0.1:%u refused, from "
+				        "127.0.0.1:%u, whose owner is uid %ld, not the user's %ld",
+				        m->line, m->line_tcp_port, ntohs(peer.sin_port), owner, (long)getuid());
 				close(c);
+			}
 		} else if (tcp >= 0 && (p[0].revents & (POLLIN | POLLHUP | POLLERR))) {
 			n = read(tcp, buffer, sizeof buffer);
 			if (n <= 0 || send_all(m->line_fd, buffer, (size_t)n) != 0) {
+				say_log(m, 1, "serial line %s: the emulator's connection ended (%s); its COM%u is "
+				        "off the line until it connects again", m->line,
+				        n < 0 ? strerror(errno) : n == 0 ? "closed" : "the line's port would not take it",
+				        m->line_port);
 				close(tcp);
 				tcp = -1;
 			}
 		}
 		if (p[1].revents & (POLLIN | POLLHUP | POLLERR)) {
 			n = read(m->line_fd, buffer, sizeof buffer);
-			if (n <= 0)
+			if (n <= 0) {
+				say_log(m, 2, "serial line %s: the core's port for it ended (%s); the machine is "
+				        "off the line", m->line, n < 0 ? strerror(errno) : "closed");
 				break;
+			}
 			if (tcp >= 0 && send_all(tcp, buffer, (size_t)n) != 0) {
+				say_log(m, 1, "serial line %s: the emulator's connection would not take %zd bytes "
+				        "(%s); closed", m->line, n, strerror(errno));
 				close(tcp);
 				tcp = -1;
 			}

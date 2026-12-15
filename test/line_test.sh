@@ -132,6 +132,28 @@ while [ -z "$args" ] && [ "$tries" -lt 100 ]; do
 done
 check "a PC's line is COM2, a 16550 on the line" "$args" '^isa-serial,chardev=line0,index=1$'
 check "and the line's socket is there" "$(ls "$dir/run/hull/lines/" 2>&1)" '^pcline.sock$'
+# The machine holds one of the line's sixteen ports: fifteen connections
+# fit, a sixteenth is closed, and the core's log says why.
+out=$(timeout 30 python3 -I - "$dir/run/hull/lines/pcline.sock" <<'PY'
+import socket, sys, time
+held = []
+for i in range(16):
+	s = socket.socket(socket.AF_UNIX)
+	s.connect(sys.argv[1])
+	held.append(s)
+time.sleep(1)
+for name, s in (("fifteenth", held[-2]), ("sixteenth", held[-1])):
+	s.settimeout(2)
+	try:
+		print(name, "closed" if s.recv(1) == b"" else "open")
+	except socket.timeout:
+		print(name, "open")
+PY
+)
+check "a line takes sixteen ports, the machine's among them, and closes one more" \
+	"$(printf '%s\n' "$out" | tr '\n' ' ')" '^fifteenth open sixteenth closed $'
+check "and the core's log says why" "$(cat "$dir/run/hull/core.log" 2>&1)" \
+	'serial line pcline: a connection to its socket refused: its 16 ports are all taken'
 (cd "$dir" && timeout 30 "$hull" stop "$(timeout 10 "$hull" ps 2>/dev/null | awk '/qemu-pc/ { print $1; exit }')" > /dev/null 2>&1)
 wait "$pc"
 
