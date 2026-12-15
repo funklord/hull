@@ -52,8 +52,8 @@ private:
 	};
 
 	/* The page `title` the rows after it go on, as VirtualBox's Settings
-	 * groups them: System, Display, Storage, Audio, Network, Shared
-	 * Folders. */
+	 * groups them: System, Display, Storage, Audio, Network, Serial
+	 * Ports, Shared Folders. */
 	void page(const QString &title);
 	void add(const QString &label, const QStringList &path, const QStringList &choices,
 	         bool editable, bool quoted, bool words = false);
@@ -62,7 +62,7 @@ private:
 	 * Remove beside it; written back whole where the list changed. */
 	QListWidget *record_list(const QString &label, const QString &key,
 	                         const std::function<QString(const QString &)> &describe,
-	                         const QList<QPushButton *> &adds);
+	                         const QList<QPushButton *> &adds, bool atoms = false);
 	void         add_record(QListWidget *list, const QString &record, const QString &shown);
 	QString      folder_path(const QString &chosen);
 	void add_medium(const QString &type);
@@ -71,6 +71,7 @@ private:
 	void add_port();
 	void add_folder();
 	void add_variable();
+	void add_line();
 
 	QString      file;
 	QString      text;
@@ -91,6 +92,7 @@ private:
 	QListWidget   *ports = nullptr;    /* its forwarded ports */
 	QListWidget   *env = nullptr;      /* its environment, NAME=value */
 	QListWidget   *folders = nullptr;  /* its shared folders, (volumes ...) */
+	QListWidget   *lines = nullptr;    /* its serial lines, (lines ...) */
 	QLabel      *error;
 	bool         ok = false;
 	QString      why;

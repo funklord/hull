@@ -78,8 +78,10 @@ QString with_hostname(const QString &text, const QString &hostname);
 QString spec_value(const QString &text, const QStringList &path);
 
 /* The forms inside the form at `path`, each its text as written -- a
- * (media ...)'s (medium ...) records -- in order; none where it is absent. */
-QStringList spec_forms(const QString &text, const QStringList &path);
+ * (media ...)'s (medium ...) records -- in order; none where it is absent.
+ * With `atoms`, its strings and symbols too, as a (lines ...)'s bare
+ * names, so a list written back keeps them. */
+QStringList spec_forms(const QString &text, const QStringList &path, bool atoms = false);
 QString spec_with(const QString &text, const QStringList &path, const QString &value,
                   QString *why);
 

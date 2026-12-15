@@ -232,6 +232,34 @@ int main(int argc, char **argv)
 		          read(path).contains(QStringLiteral("(env (FOO \"bar baz\"))")),
 		      "an init written, the environment kept as it was", read(path));
 	}
+	/* A vm's serial lines: a bare name and one with its port, each shown;
+	 * one removed, the bare one written back as it was. An Apple II has
+	 * no serial port to put on one. */
+	{
+		const QString path = write(dir, QStringLiteral("vmlines"),
+		                           QStringLiteral("(machine (backend vm) (source \"dir:./rootfs\")\n"
+		                                          "  (lines \"modem\" (printer (port 3))))\n"));
+		settings_dialog dialog(path, false, hull);
+		const QSet<QString> labels = offered(dialog);
+		QListWidget        *lines = nullptr;
+
+		check(labels.contains(QStringLiteral("Serial lines")), "a vm has serial lines", list(labels));
+		for (QListWidget *l : dialog.findChildren<QListWidget *>())
+			if (l->accessibleName() == QStringLiteral("Serial lines"))
+				lines = l;
+		check(lines != nullptr && lines->count() == 2 &&
+		          lines->item(0)->text() == QStringLiteral("modem, the lowest port free") &&
+		          lines->item(1)->text() == QStringLiteral("printer at COM3"),
+		      "each line shown, bare or at its port",
+		      lines == nullptr ? QString() : QString::number(lines->count()));
+		if (lines != nullptr && lines->count() == 2) {
+			delete lines->item(1);
+			dialog.accept();
+		}
+		check(read(path).contains(QStringLiteral("(lines \"modem\")")) &&
+		          !read(path).contains(QStringLiteral("printer")),
+		      "a line removed, the bare one kept as it was", read(path));
+	}
 	{
 		const QString path = write(dir, QStringLiteral("apple2c"),
 		                           QStringLiteral("(machine (backend apple2) (source \"dir:./apple\"))\n"));
@@ -240,8 +268,9 @@ int main(int argc, char **argv)
 
 		check(labels.contains(QStringLiteral("SSH")) && !labels.contains(QStringLiteral("Hostname")) &&
 		          !labels.contains(QStringLiteral("Changes to the source")) &&
-		          !labels.contains(QStringLiteral("Environment")) && !labels.contains(QStringLiteral("Init")),
-		      "an Apple II has its door and no hostname or overlay", list(labels));
+		          !labels.contains(QStringLiteral("Environment")) && !labels.contains(QStringLiteral("Init")) &&
+		          !labels.contains(QStringLiteral("Serial lines")),
+		      "an Apple II has its door and no hostname, overlay or serial line", list(labels));
 	}
 	{
 		const QString path = write(dir, QStringLiteral("dos2"),

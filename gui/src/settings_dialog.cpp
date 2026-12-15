@@ -63,7 +63,8 @@ settings_dialog::settings_dialog(const QString &file_path, bool pc, const QStrin
 	setLayout(layout);
 	/* VirtualBox's pages, in its order; those a machine has nothing on
 	 * are taken out once filled. */
-	for (const char *title : { "System", "Display", "Storage", "Audio", "Network", "Shared Folders" })
+	for (const char *title : { "System", "Display", "Storage", "Audio", "Network", "Serial Ports",
+	                           "Shared Folders" })
 		page(QString::fromLatin1(title));
 	/* What the machine is decides what it takes, as the engines declare:
 	 * a NES and an Apple II have no memory, processors, network, ports or
@@ -387,6 +388,28 @@ settings_dialog::settings_dialog(const QString &file_path, bool pc, const QStrin
 		                    { add_port_button });
 		connect(add_port_button, &QPushButton::clicked, this, &settings_dialog::add_port);
 	}
+	/* VirtualBox's Serial Ports: each a line of hull's, by its name, at
+	 * the port given or the lowest free -- a vm's, a PC's and a DOS
+	 * PC's, the machines whose engines put a UART on one. */
+	if (vm || pc || dos) {
+		auto *add_line_button = new QPushButton(QStringLiteral("Add &Line..."));
+
+		page(QStringLiteral("Serial Ports"));
+		lines = record_list(QStringLiteral("Serial lines:"), QStringLiteral("lines"),
+		                    [](const QString &record) {
+			                    static const QRegularExpression bare(QStringLiteral("^\"([^\"]*)\"$"));
+			                    static const QRegularExpression ported(
+			                        QStringLiteral("^\\(\\s*([A-Za-z0-9_-]+)\\s+\\(port\\s+([1-4])\\)\\s*\\)$"));
+			                    const QRegularExpressionMatch b = bare.match(record.trimmed());
+			                    const QRegularExpressionMatch p = ported.match(record.trimmed());
+
+			                    return b.hasMatch() ? QStringLiteral("%1, the lowest port free").arg(b.captured(1)) :
+			                           p.hasMatch() ? QStringLiteral("%1 at COM%2").arg(p.captured(1), p.captured(2))
+			                                        : QString();
+		                    },
+		                    { add_line_button }, true);
+		connect(add_line_button, &QPushButton::clicked, this, &settings_dialog::add_line);
+	}
 	if (!played) {
 		auto *add_folder_button = new QPushButton(QStringLiteral("Add &Folder..."));
 
@@ -486,12 +509,12 @@ void settings_dialog::add(const QString &label, const QStringList &path, const Q
 
 QListWidget *settings_dialog::record_list(const QString &label, const QString &key,
                                           const std::function<QString(const QString &)> &describe,
-                                          const QList<QPushButton *> &adds)
+                                          const QList<QPushButton *> &adds, bool atoms)
 {
 	auto *list = new QListWidget;
 	auto *row = new QHBoxLayout;
 	auto *remove = new QPushButton(QStringLiteral("&Remove"));
-	const QStringList was = spec_forms(text, { key });
+	const QStringList was = spec_forms(text, { key }, atoms);
 
 	for (const QString &record : was) {
 		const QString shown = describe(record);
@@ -692,6 +715,40 @@ void settings_dialog::add_variable()
 	value.replace(QLatin1Char('\\'), QStringLiteral("\\\\")).replace(QLatin1Char('"'), QStringLiteral("\\\""));
 	add_record(env, QStringLiteral("(%1 \"%2\")").arg(m.captured(1), value),
 	           QStringLiteral("%1=%2").arg(m.captured(1), m.captured(2)));
+}
+
+/* A serial line by its name, a line of hull's, as (segments ...) names a
+ * wire: at a port the user picks, or the lowest free. */
+void settings_dialog::add_line()
+{
+	static const QRegularExpression label(QStringLiteral("^[a-z0-9_-]{1,40}$"));
+	bool          given = false;
+	const QString name = QInputDialog::getText(this, QStringLiteral("Add Line"),
+	                                           QStringLiteral("The line's name:"), QLineEdit::Normal,
+	                                           QString(), &given)
+	                         .trimmed();
+
+	if (!given)
+		return;
+	if (!label.match(name).hasMatch()) {
+		error->setText(QStringLiteral("%1: a line's name is lower-case letters, digits, - and _, at "
+		                              "most 40").arg(name));
+		return;
+	}
+	const QString port = QInputDialog::getItem(this, QStringLiteral("Add Line"), QStringLiteral("Its port:"),
+	                                           { QStringLiteral("The lowest free"), QStringLiteral("COM1"),
+	                                             QStringLiteral("COM2"), QStringLiteral("COM3"),
+	                                             QStringLiteral("COM4") },
+	                                           0, false, &given);
+
+	if (!given)
+		return;
+	if (port.startsWith(QStringLiteral("COM")))
+		add_record(lines, QStringLiteral("(%1 (port %2))").arg(name, port.mid(3)),
+		           QStringLiteral("%1 at %2").arg(name, port));
+	else
+		add_record(lines, QLatin1Char('"') + name + QLatin1Char('"'),
+		           QStringLiteral("%1, the lowest port free").arg(name));
 }
 
 void settings_dialog::add_folder()

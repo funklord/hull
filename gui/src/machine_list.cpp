@@ -175,7 +175,7 @@ QString spec_value(const QString &text, const QStringList &path)
 	return text.mid(start, end - start).trimmed();
 }
 
-QStringList spec_forms(const QString &text, const QStringList &path)
+QStringList spec_forms(const QString &text, const QStringList &path, bool atoms)
 {
 	QStringList forms;
 	int         at = machine_form(text, nullptr);
@@ -199,7 +199,11 @@ QStringList spec_forms(const QString &text, const QStringList &path)
 			forms << text.mid(i, end - i);
 			i = end;
 		} else {
-			i = skip_atom(text, i);
+			const int end = skip_atom(text, i);
+
+			if (atoms && end > i)
+				forms << text.mid(i, end - i);
+			i = end;
 		}
 	}
 	return forms;
