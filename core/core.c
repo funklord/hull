@@ -5864,6 +5864,10 @@ static int listen_at(const char *dir, const char *path)
  */
 #define PLACE_CHECK_MS 1000LL
 
+/* What a going core gives its machines past their own grace, the engine's
+ * KILL after it and its tidying among it. */
+#define LAST_STOP_MS 60000LL
+
 static struct stat place_lock;
 static struct stat place_socket;
 static int         place_said_lock;
@@ -5929,6 +5933,7 @@ static int core_loop(const char *host_arch, const char *broker_dir)
 	int                lock;
 	int                listener;
 	int                logged = 0;
+	long long          going_until;
 	long long          place_checked = monotonic_ms();
 
 	/* Which build this is, before anything could replace its file. */
@@ -6230,11 +6235,25 @@ static int core_loop(const char *host_arch, const char *broker_dir)
 	for (unsigned i = 0u; i < MAX_MACHINES; i++)
 		if (machines[i].used && !machines[i].exited)
 			stop_machine(&machines[i], machines[i].stop_ms);
+	going_until = monotonic_ms() + LAST_STOP_MS;
+	for (unsigned i = 0u; i < MAX_MACHINES; i++)
+		if (machines[i].used && !machines[i].exited &&
+		    going_until < monotonic_ms() + machines[i].stop_ms + LAST_STOP_MS)
+			going_until = monotonic_ms() + machines[i].stop_ms + LAST_STOP_MS;
+	/* Each given its own grace and the engine's KILL after it. A second
+	 * signal ends the wait for the machines' ends, not the machines: it
+	 * had the core leave, and their frontends say it went away. */
 	while (running_machines()) {
 		struct pollfd fd = { wake[0], POLLIN, 0 };
+		long long     left = going_until - monotonic_ms();
 
-		if (poll(&fd, 1u, 30000) <= 0)
+		if (left <= 0) {
+			fprintf(stderr, "hull core %ld: a machine told to stop has not ended in its time; "
+			        "leaving it\n", (long)getpid());
 			break;
+		}
+		if (poll(&fd, 1u, left < 1000 ? (int)left : 1000) <= 0)
+			continue;
 		drain_events();
 		flush_all();
 	}

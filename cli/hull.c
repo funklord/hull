@@ -2004,6 +2004,19 @@ static void interrupt(int signal)
 	interrupted = 1;
 }
 
+/* The two interrupt() takes held back, the mask before into `waiting` for
+ * ppoll(): one that comes between the look at `interrupted` and the wait
+ * ends the wait, where it had been acted on at the machine's next word. */
+static void hold_interrupts(sigset_t *waiting)
+{
+	sigset_t held;
+
+	sigemptyset(&held);
+	sigaddset(&held, SIGINT);
+	sigaddset(&held, SIGTERM);
+	sigprocmask(SIG_BLOCK, &held, waiting);
+}
+
 /* Why no runtime directory was chosen, where XDG_RUNTIME_DIR named none. */
 static char runtime_why[512];
 
@@ -2293,7 +2306,7 @@ static void write_all(int fd, const uint8_t *data, size_t n)
  * turned into the status `run` exits with. `stop_id`, when set, is the
  * machine a SIGINT or SIGTERM stops. Returns the status, 0 for a plain
  * end, or 125 for an error, which is printed. */
-static int follow(hull_wire *wire, uint32_t ch, const char *stop_id)
+static int follow_held(hull_wire *wire, uint32_t ch, const char *stop_id, const sigset_t *waiting)
 {
 	int stopping = 0;
 
@@ -2307,9 +2320,16 @@ static int follow(hull_wire *wire, uint32_t ch, const char *stop_id)
 			stopping = 1;
 			send_request(wire, "(4:stop", ch + 1u, stop_id, "(10:timeout_ms2:-1)");
 		}
-		status = hull_wire_read(wire, &body);
-		if (status == HULL_WIRE_WAIT)
-			continue;
+		status = hull_wire_next(wire, &body);
+		if (status == HULL_WIRE_WAIT) {
+			struct pollfd ready = { wire->fd, POLLIN, 0 };
+
+			if (ppoll(&ready, 1u, NULL, waiting) < 0 && errno == EINTR)
+				continue;
+			status = hull_wire_fill(wire);
+			if (status == HULL_WIRE_OK || status == HULL_WIRE_WAIT)
+				continue;
+		}
 		if (status != HULL_WIRE_OK) {
 			fprintf(stderr, "hull: the core went away\n");
 			return 125;
@@ -2352,6 +2372,21 @@ static int follow(hull_wire *wire, uint32_t ch, const char *stop_id)
 			return 0;
 		}
 	}
+}
+
+static int follow(hull_wire *wire, uint32_t ch, const char *stop_id)
+{
+	sigset_t waiting;
+	int      status;
+
+	if (stop_id == NULL) {
+		sigprocmask(SIG_SETMASK, NULL, &waiting);
+		return follow_held(wire, ch, NULL, &waiting);
+	}
+	hold_interrupts(&waiting);
+	status = follow_held(wire, ch, stop_id, &waiting);
+	sigprocmask(SIG_SETMASK, &waiting, NULL);
+	return status;
 }
 
 /* The machine's id: its name in (machines ...), else its hostname, else
@@ -3553,6 +3588,7 @@ static int run_all(options *o, const hull_registry *registry, hull_spec *spec, u
 	static uint8_t  waits[HULL_NAMES_MEMBERS][HULL_NAMES_MEMBERS / 8u];
 	hull_sexpr_form entry;
 	hull_wire       wire;
+	sigset_t         waiting;
 	struct sigaction action;
 	unsigned        count = 0u;
 	unsigned        left;
@@ -3654,6 +3690,7 @@ static int run_all(options *o, const hull_registry *registry, hull_spec *spec, u
 		return 125;
 	}
 
+	hold_interrupts(&waiting);
 	for (left = count; left > 0u;) {
 		hull_sexpr_doc   body;
 		hull_sexpr_form  value;
@@ -3756,7 +3793,9 @@ static int run_all(options *o, const hull_registry *registry, hull_spec *spec, u
 				if (wait_ms < 0 || due < wait_ms)
 					wait_ms = (int)due;
 			}
-			if (poll(&ready, 1u, wait_ms) <= 0)
+			struct timespec due = { wait_ms / 1000, wait_ms % 1000 * 1000000L };
+
+			if (ppoll(&ready, 1u, wait_ms < 0 ? NULL : &due, &waiting) <= 0)
 				continue;
 			read = hull_wire_fill(&wire);
 			if (read == HULL_WIRE_OK || read == HULL_WIRE_WAIT)
@@ -3934,6 +3973,7 @@ static int run_all(options *o, const hull_registry *registry, hull_spec *spec, u
 					}
 		}
 	}
+	sigprocmask(SIG_SETMASK, &waiting, NULL);
 	hull_wire_close(&wire);
 	for (unsigned i = 0u; i < count; i++) {
 		hull_msg_free(&requests[i]);

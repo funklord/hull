@@ -3163,6 +3163,8 @@ got=$?
 # going core has stopped listening, and the new one waits for its lock.
 # The going core takes two seconds over its machine, which catches the
 # TERM it is stopped with and sleeps.
+# A second TERM meanwhile does not have it leave its machine's frontend
+# with "the core went away", 125, as it did until 2026-12-16.
 conf slow '(command "/probe" "trap" "sleep" "2" "say" "slow")' '(hostname "slow")'
 (cd / && exec timeout -k 2 20 "$hull_abs" run -f "$root/slow.conf" > "$root/slow.out" 2>&1) &
 slow=$!
@@ -3174,10 +3176,12 @@ done
 core=$(head -1 "$XDG_RUNTIME_DIR/hull/core.lock" 2>/dev/null)
 [ -n "$core" ] && kill -TERM "$core"
 sleep 0.3
+[ -n "$core" ] && kill -TERM "$core"
 from_root 0 '^pid=2$' -f "$root/pid.conf"
 wait "$slow"
+got=$?
 cases=$((cases + 1))
-grep -q '^slow$' "$root/slow.out" ||
+[ "$got" = 0 ] && grep -q '^slow$' "$root/slow.out" ||
 	fail "the going core's machine did not end as it chose" "$(cat "$root/slow.out")"
 
 # What cannot be planned or started is 125, and says why.

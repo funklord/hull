@@ -776,6 +776,8 @@ int hull_vbox_pc(const char *work, const char *agent, const char *const *setting
 	ssize_t     n = readlink("/proc/self/exe", self, sizeof self - 1u);
 	pid_t       outer;
 	pid_t       link;
+	sigset_t    held;
+	sigset_t    was;
 	time_t      deadline;
 	FILE       *file;
 	FILE       *attach;
@@ -1083,27 +1085,37 @@ int hull_vbox_pc(const char *work, const char *agent, const char *const *setting
 			goto done;
 		}
 	}
+	/* The stop and a child's end held back and taken by sigwaitinfo(), so
+	 * neither is missed between the look and the wait; what is started
+	 * here is started with them let in, as its own mask is this one's. */
+	sigemptyset(&held);
+	sigaddset(&held, SIGTERM);
+	sigaddset(&held, SIGCHLD);
+	sigprocmask(SIG_BLOCK, &held, &was);
 	for (;;) {
 		int   gone;
-		pid_t ended = waitpid(-1, &gone, 0);
+		pid_t ended = waitpid(-1, &gone, WNOHANG);
 
-		if (ended < 0 && errno == EINTR && pc_stopping == 1) {
+		if (ended == 0 && (pc_stopping == 1 || sigwaitinfo(&held, NULL) == SIGTERM)) {
 			const char *const argv[] = { self, "exec", "share", "--", "/bin/sh", "-c",
 			                             "HOME=/root VBOX_USER_HOME=/share/vbox "
 			                             "/usr/lib/virtualbox/VBoxManage controlvm hull "
 			                             "acpipowerbutton", NULL };
 
 			pc_stopping = 2;
+			sigprocmask(SIG_SETMASK, &was, NULL);
 			start(argv, -1, -1);
+			sigprocmask(SIG_BLOCK, &held, NULL);
 			continue;
 		}
-		if (ended < 0 && errno == EINTR)
+		if (ended == 0 || (ended < 0 && errno == EINTR))
 			continue;
 		if (ended < 0 || ended == outer) {
 			status = ended == outer && WIFEXITED(gone) ? WEXITSTATUS(gone) : 1;
 			break;
 		}
 	}
+	sigprocmask(SIG_SETMASK, &was, NULL);
 	kill(link, SIGTERM);
 	finish(link);
 done:

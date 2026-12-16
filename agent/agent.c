@@ -3515,23 +3515,18 @@ static int wait_nics(const char *first, const char *count, char **command)
 /* --- (init PATH) in a container ------------------------------------------ */
 
 /* The process signals are passed to, and the one that was signalled. */
-static volatile sig_atomic_t passed_signal;
-
-static void note_signal(int signum)
+/* The signals a stop or `hull kill` sends, to be passed on, and SIGCHLD,
+ * held back into `held`, the mask before into `was`, for wait_passing():
+ * caught by a handler, one that came before the wait was passed on only
+ * after another, if ever. */
+static void hold_passed(sigset_t *held, sigset_t *was)
 {
-	passed_signal = signum;
-}
+	static const int which[] = { SIGTERM, SIGINT, SIGHUP, SIGQUIT, SIGUSR1, SIGUSR2, SIGCHLD };
 
-/* The signals a stop or `hull kill` sends, caught to be passed on. */
-static void catch_passed(void)
-{
-	static const int which[] = { SIGTERM, SIGINT, SIGHUP, SIGQUIT, SIGUSR1, SIGUSR2 };
-	struct sigaction on = { 0 };
-
-	on.sa_handler = note_signal;
-	sigemptyset(&on.sa_mask);
+	sigemptyset(held);
 	for (unsigned i = 0u; i < sizeof which / sizeof which[0]; i++)
-		sigaction(which[i], &on, NULL);
+		sigaddset(held, which[i]);
+	sigprocmask(SIG_BLOCK, held, was);
 }
 
 /* A wait status as a shell gives it: the code, or 128 and the signal. */
@@ -3583,6 +3578,36 @@ static pid_t child_named(pid_t pid, const char *name)
 	return found;
 }
 
+/* `child` waited for, whatever else is orphaned here reaped meanwhile,
+ * and each signal of `held` passed to it -- or, `through`, to hull's init
+ * under it, kept until that is there. Its wait status; -1 where it is no
+ * child of this process. */
+static int wait_passing(pid_t child, const sigset_t *held, int through)
+{
+	int kept = 0;
+
+	for (;;) {
+		const struct timespec soon = { 0, 50000000L };
+		int                   status;
+		int                   signal;
+		pid_t                 ended;
+		pid_t                 to;
+
+		while ((ended = waitpid(-1, &status, WNOHANG)) > 0)
+			if (ended == child)
+				return status;
+		if (ended < 0 && errno != EINTR)
+			return -1;
+		signal = kept != 0 ? sigtimedwait(held, NULL, &soon) : sigwaitinfo(held, NULL);
+		if (signal > 0 && signal != SIGCHLD)
+			kept = signal;
+		if (kept != 0 && (to = through ? child_named(child, "hull-init") : child) > 0) {
+			kill(to, kept);
+			kept = 0;
+		}
+	}
+}
+
 /* hull's init, the image's init's child: the workload run and waited for,
  * a stop's signal passed to it, its code written to `report`, and then
  * the image's own shutdown asked for, the namespace ended after the
@@ -3590,12 +3615,15 @@ static pid_t child_named(pid_t pid, const char *name)
 static void handed_init(char **command, int report)
 {
 	pid_t workload;
-	int   status = 0;
+	int   status;
 	char  code;
+	sigset_t held;
+	sigset_t was;
 
 	prctl(PR_SET_CHILD_SUBREAPER, 1L, 0L, 0L, 0L);
+	/* Before the name a stop finds this by. */
+	hold_passed(&held, &was);
 	prctl(PR_SET_NAME, "hull-init", 0L, 0L, 0L);
-	catch_passed();
 	workload = fork();
 	if (workload == 0) {
 		sigset_t none;
@@ -3612,23 +3640,8 @@ static void handed_init(char **command, int report)
 		fprintf(stderr, "hull: %s: %s\n", command[0], strerror(errno));
 		_exit(errno == ENOENT ? 127 : 126);
 	}
-	for (;;) {
-		pid_t ended = wait(&status);
-
-		if (ended == workload)
-			break;
-		if (ended < 0 && errno == EINTR) {
-			if (passed_signal != 0 && workload > 0)
-				kill(workload, passed_signal);
-			passed_signal = 0;
-			continue;
-		}
-		if (ended < 0 && errno == ECHILD) {
-			status = 125 << 8;
-			break;
-		}
-	}
-	code = (char)status_code(workload > 0 ? status : 125 << 8);
+	status = workload > 0 ? wait_passing(workload, &held, 0) : -1;
+	code = (char)status_code(status >= 0 ? status : 125 << 8);
 	if (write(report, &code, 1u) != 1) {
 		/* the outer process then reads PID 1's end instead */
 	}
@@ -3666,6 +3679,8 @@ static int init_in_container(const char *init, char **command)
 	char  map[64];
 	int   report[2];
 	pid_t first;
+	sigset_t held;
+	sigset_t was;
 	int   status = 0;
 	char  code;
 	uid_t uid = getuid();
@@ -3760,23 +3775,9 @@ static int init_in_container(const char *init, char **command)
 		handed_init(command, report[1]);
 	}
 	close(report[1]);
-	catch_passed();
-	for (;;) {
-		pid_t ended = waitpid(first, &status, 0);
-
-		if (ended == first)
-			break;
-		if (ended < 0 && errno == EINTR) {
-			pid_t handed = child_named(first, "hull-init");
-
-			if (passed_signal != 0 && handed > 0)
-				kill(handed, passed_signal);
-			passed_signal = 0;
-			continue;
-		}
-		if (ended < 0)
-			return 125;
-	}
+	hold_passed(&held, &was);
+	if ((status = wait_passing(first, &held, 1)) < 0)
+		return 125;
 	if (read(report[0], &code, 1u) == 1)
 		return (unsigned char)code;
 	/* PID 1 ended under its workload: the image's init gave up, as
@@ -3839,6 +3840,8 @@ static int enter_machine(char **command)
 	int   fds[3];
 	char  cwd[4096];
 	pid_t child;
+	sigset_t held;
+	sigset_t was;
 	int   status = 0;
 
 	if (command[0] == NULL)
@@ -3869,30 +3872,20 @@ static int enter_machine(char **command)
 	if (chdir(cwd) != 0 && chdir("/") != 0) {
 		/* the root is there */
 	}
+	hold_passed(&held, &was);
 	child = fork();
 	if (child < 0)
 		return 125;
 	if (child == 0) {
+		sigprocmask(SIG_SETMASK, &was, NULL);
 		/* Not left in the machine when the exec is ended by a KILL. */
 		prctl(PR_SET_PDEATHSIG, SIGKILL, 0L, 0L, 0L);
 		execvp(command[0], command);
 		fprintf(stderr, "hull: %s: %s\n", command[0], strerror(errno));
 		_exit(errno == ENOENT ? 127 : 126);
 	}
-	catch_passed();
-	for (;;) {
-		pid_t ended = waitpid(child, &status, 0);
-
-		if (ended == child)
-			return status_code(status);
-		if (ended < 0 && errno == EINTR) {
-			if (passed_signal != 0)
-				kill(child, passed_signal);
-			passed_signal = 0;
-			continue;
-		}
-		return 125;
-	}
+	status = wait_passing(child, &held, 0);
+	return status >= 0 ? status_code(status) : 125;
 }
 
 int main(int argc, char **argv)

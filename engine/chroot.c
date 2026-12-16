@@ -1902,12 +1902,28 @@ static void hold(int signal)
 	pending = signal;
 }
 
+/* What a stop, `hull kill` or an exec's frontend sends, passed on. */
+static const int forwarded[] = { SIGTERM, SIGINT, SIGHUP, SIGQUIT, SIGUSR1, SIGUSR2 };
+
+/* Those and SIGCHLD held back, into `held`, the mask before into `was`:
+ * a wait that lets them in itself, ppoll() or sigwaitinfo(), cannot miss
+ * one that comes between the look at what has come and the wait. */
+static void hold_back(sigset_t *held, sigset_t *was)
+{
+	sigemptyset(held);
+	sigaddset(held, SIGCHLD);
+	for (unsigned i = 0u; i < sizeof forwarded / sizeof forwarded[0]; i++)
+		sigaddset(held, forwarded[i]);
+	sigprocmask(SIG_BLOCK, held, was);
+}
+
 /*
  * The machine's PID 1. Everything up to the workload's exec happens here,
  * so the workload inherits it; then the workload runs as PID 2 and this
- * waits. A signal forwarded is checked before each wait and on every
- * interrupted one: one that lands just before a wait blocks is forwarded
- * at the next wakeup, and stop's SIGKILL is the backstop either way.
+ * waits. Until 2026-12-16 a signal that landed between the look at
+ * `pending` and the wait was passed on only at the next wakeup, which a
+ * quiet workload never gave: a stop then took its whole timeout, and a
+ * workload whose SIGCHLD landed there had ended and was never said to.
  */
 /* The init's relaying, past the workload's start. Static, since the init
  * is forked from a threaded process and must not allocate. */
@@ -1922,12 +1938,17 @@ static void note_child(int signal)
 }
 
 /* All of `n` bytes to `fd`, through EINTR, forwarding a pending signal
- * meanwhile. 0, or -1 once the core has gone. */
+ * meanwhile, those relay() holds back let in for it. 0, or -1 once the
+ * core has gone. */
 static int relay_write(int fd, const void *bytes, size_t n, pid_t workload)
 {
 	const uint8_t *at = bytes;
+	sigset_t       none, held;
+	int            gone = 0;
 
-	while (n > 0u) {
+	sigemptyset(&none);
+	sigprocmask(SIG_SETMASK, &none, &held);
+	while (n > 0u && !gone) {
 		ssize_t wrote = write(fd, at, n);
 
 		if (pending != 0) {
@@ -1936,12 +1957,14 @@ static int relay_write(int fd, const void *bytes, size_t n, pid_t workload)
 		}
 		if (wrote < 0 && errno == EINTR)
 			continue;
-		if (wrote <= 0)
-			return -1;
-		at += wrote;
-		n -= (size_t)wrote;
+		gone = wrote <= 0;
+		if (!gone) {
+			at += wrote;
+			n -= (size_t)wrote;
+		}
 	}
-	return 0;
+	sigprocmask(SIG_SETMASK, &held, NULL);
+	return gone ? -1 : 0;
 }
 
 static int send_frame(int fd, int kind, int which, const void *bytes, size_t n, pid_t workload)
@@ -2139,7 +2162,11 @@ static void relay(int conn, int listener, int out, int err, pid_t workload)
 	size_t  heard = 0u;
 	int     status = 0;
 	int     ended = 0;
+	sigset_t held;
+	sigset_t waiting;
 
+	/* Held outside ppoll() and relay_write(), which a full socket blocks. */
+	hold_back(&held, &waiting);
 	for (;;) {
 		struct pollfd fds[4] = { { out, POLLIN, 0 }, { err, POLLIN, 0 },
 		                         { conn, POLLIN, 0 }, { conn < 0 ? listener : -1, POLLIN, 0 } };
@@ -2170,10 +2197,14 @@ static void relay(int conn, int listener, int out, int err, pid_t workload)
 			if (idle && listener < 0)
 				finish();
 		}
-		if (poll(fds, 4u, ended ? 200 : -1) < 0) {
-			if (errno == EINTR)
-				continue;
-			_exit(126);
+		{
+			const struct timespec while_ended = { 0, 200000000L };
+
+			if (ppoll(fds, 4u, ended ? &while_ended : NULL, &waiting) < 0) {
+				if (errno == EINTR)
+					continue;
+				_exit(126);
+			}
 		}
 		for (which = 1; which <= 2; which++) {
 			struct pollfd *f = &fds[which - 1];
@@ -2394,7 +2425,6 @@ static void join_segments(const hull_machine *m, int report)
 static void run_init(const hull_machine *m, uid_t uid, gid_t gid, int conn, int dir_fd,
                      int report, int mapped)
 {
-	static const int forwarded[] = { SIGTERM, SIGINT, SIGHUP, SIGQUIT, SIGUSR1, SIGUSR2 };
 	struct sigaction action;
 	struct stat      st;
 	char             map[64];
@@ -4569,8 +4599,7 @@ static void run_helper(const hull_machine *m, char *const *argv, const int *ns, 
 {
 	static const int kinds[] = { CLONE_NEWUSER, CLONE_NEWNS, CLONE_NEWUTS, CLONE_NEWPID,
 	                             CLONE_NEWNET };
-	static const int forwarded[] = { SIGTERM, SIGINT, SIGHUP, SIGQUIT, SIGUSR1, SIGUSR2 };
-	struct sigaction action;
+	sigset_t         held, was;
 	int              status = 0;
 	pid_t            command;
 	int              keep[12] = { ns[0], ns[1], ns[2], ns[3], ns[4], root, in, out, err, report,
@@ -4578,10 +4607,7 @@ static void run_helper(const hull_machine *m, char *const *argv, const int *ns, 
 
 	/* Held from the start: a signal before the command exists is
 	 * forwarded once it does, rather than ending the helper. */
-	memset(&action, 0, sizeof action);
-	action.sa_handler = hold;
-	for (unsigned i = 0u; i < sizeof forwarded / sizeof forwarded[0]; i++)
-		sigaction(forwarded[i], &action, NULL);
+	hold_back(&held, &was);
 	close_others(keep, 11u);
 	/* The net namespace only where the machine has its own: the host's is
 	 * not this user namespace's to join. */
@@ -4594,9 +4620,7 @@ static void run_helper(const hull_machine *m, char *const *argv, const int *ns, 
 	if (command < 0)
 		child_fail(report, "fork");
 	if (command == 0) {
-		action.sa_handler = SIG_DFL;
-		for (unsigned i = 0u; i < sizeof forwarded / sizeof forwarded[0]; i++)
-			sigaction(forwarded[i], &action, NULL);
+		sigprocmask(SIG_SETMASK, &was, NULL);
 		if (prctl(PR_SET_PDEATHSIG, SIGKILL, 0L, 0L, 0L) != 0 || dup2(in, 0) < 0 ||
 		    dup2(out, 1) < 0 || dup2(err, 2) < 0 || setsid() < 0)
 			child_fail(report, "the command's stdio");
@@ -4623,12 +4647,14 @@ static void run_helper(const hull_machine *m, char *const *argv, const int *ns, 
 	}
 	close(report);
 	for (;;) {
-		if (pending != 0) {
-			kill(command, (int)pending);
-			pending = 0;
-		}
-		if (waitpid(command, &status, 0) == command || errno != EINTR)
+		pid_t ended = waitpid(command, &status, WNOHANG);
+		int   signal;
+
+		if (ended == command || (ended < 0 && errno != EINTR))
 			break;
+		signal = sigwaitinfo(&held, NULL);
+		if (signal > 0 && signal != SIGCHLD)
+			kill(command, signal);
 	}
 	if (write(status_pipe, &status, sizeof status) != (ssize_t)sizeof status)
 		_exit(126);
