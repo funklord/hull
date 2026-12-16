@@ -73,6 +73,7 @@ protected:
 	void keyReleaseEvent(QKeyEvent *event) override;
 	void focusOutEvent(QFocusEvent *event) override;
 	void showEvent(QShowEvent *event) override;
+	void resizeEvent(QResizeEvent *event) override;
 	bool focusNextPrevChild(bool next) override;
 
 private:

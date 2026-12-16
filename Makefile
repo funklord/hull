@@ -1538,7 +1538,7 @@ $(BUILD_DIR)/test/play-view-build/Makefile: gui/test/play_view_test.pro $(QMAKE_
 	    HULL_BUILD='$(abspath $(BUILD_DIR))'
 
 $(PLAY_VIEW_TEST): $(BUILD_DIR)/test/play-view-build/Makefile gui/test/play_view_test.cpp \
-                  gui/src/play_view.cpp gui/src/play_view.h
+                  gui/src/play_view.cpp gui/src/play_view.h gui/src/raster_base.h
 	$(MAKE) -C '$(BUILD_DIR)/test/play-view-build'
 
 check-nes: $(BUILD_DIR)/test/nes_test $(BUILD_DIR)/test/nes_conformance_test $(HULL_NES) $(HULL) \

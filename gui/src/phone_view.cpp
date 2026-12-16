@@ -106,6 +106,7 @@ void phone_view::ask_picture()
 		if (good) {
 			frame = picture;
 			points = picture.size();
+			screen_cap(this, shown(), frame);
 			update();
 		}
 		timer->start(good ? 200 : 1000);
@@ -167,6 +168,7 @@ void phone_view::poll_frame()
 	part = now;
 	frame = QImage(map + HEADER, (int)width, (int)height, (qsizetype)width * 4,
 	               QImage::Format_RGBA8888).copy(part);
+	screen_cap(this, shown(), frame);
 	update();
 }
 
@@ -198,7 +200,7 @@ void phone_view::paintEvent(QPaintEvent *event)
 	(void)event;
 	painter.fillRect(rect(), Qt::black);
 	if (!frame.isNull())
-		painter.drawImage(shown(), frame);
+		screen_draw(painter, shown(), frame);
 }
 
 void phone_view::mousePressEvent(QMouseEvent *event)

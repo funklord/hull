@@ -272,6 +272,7 @@ bool vnc_view::step()
 		}
 		if (rects_left == 0) {
 			rects_left = -1;
+			screen_cap(this, shown(), frame);
 			update();
 			ask(true);
 			return true;
@@ -348,7 +349,7 @@ void vnc_view::paintEvent(QPaintEvent *event)
 	(void)event;
 	painter.fillRect(rect(), Qt::black);
 	if (!frame.isNull())
-		painter.drawImage(shown(), frame);
+		screen_draw(painter, shown(), frame);
 	if (at_stage == CLOSED) {
 		painter.setPen(Qt::white);
 		painter.drawText(rect(), Qt::AlignCenter, toolTip());

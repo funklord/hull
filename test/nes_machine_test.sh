@@ -238,6 +238,38 @@ PY
 	[ -n "$was" ] && [ "$was" != "$held" ] ||
 		check "and x held there is A, the picture changing" "$was = $held" '^$'
 	check "and let go, it comes back" "$after" "^$was\$"
+	# On a terminal that shows pictures -- the answers kitty gives, its
+	# cells 10 x 20 pixels -- the game's goes out at the console's own
+	# pixels, 256 x 240 and black beside it, the whole view 400 x 267 --
+	# not the terminal's 1200 x 800, to which it is enlarged there.
+	cat > "$dir/kitty.py" <<'PY'
+import fcntl, os, pty, re, select, struct, sys, termios, time
+pid, fd = pty.fork()
+if pid == 0:
+	os.environ['TERM'] = 'xterm-kitty'
+	os.execv(sys.argv[1], sys.argv[1:])
+fcntl.ioctl(fd, termios.TIOCSWINSZ, struct.pack('HHHH', 40, 120, 1200, 800))
+os.write(fd, b'\x1b_Gi=31;OK\x1b\\\x1b_Gi=32;OK\x1b\\\x1b_Gi=33;EINVAL:no\x1b\\'
+             b'\x1b[4;800;1200t\x1b[6;20;10t\x1b[?62;22c')
+out = b''
+end = time.time() + 12
+while time.time() < end:
+	if select.select([fd], [], [], 0.1)[0]:
+		try:
+			out += os.read(fd, 65536)
+		except OSError:
+			break
+sizes = []
+for keys in re.findall(rb'\x1b_G([^;\x1b]*)', out):
+	k = dict(x.split(b'=', 1) for x in keys.split(b',') if b'=' in x)
+	if k.get(b'a') in (b't', b'T') and int(k.get(b's', b'0')) > 1:
+		sizes.append((int(k[b's']), int(k[b'v'])))
+print('last %dx%d' % sizes[-1] if sizes else 'none')
+os.kill(pid, 15)
+PY
+	out=$(cd "$dir" && HOME=$dir/gui-home XDG_CONFIG_HOME=$dir/gui-config XDG_RUNTIME_DIR=$dir/run \
+		timeout 60 python3 -I "$dir/kitty.py" "$gui" --hull "$hull" --tui --play "$id" 2>&1)
+	check "a terminal that shows pictures is sent the console's own pixels" "$out" '^last 40[0-9]x26[0-9]$'
 else
 	echo "nes_machine_test: no hull-gui beside hull: the GUI not tried"
 fi

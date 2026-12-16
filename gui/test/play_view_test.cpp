@@ -14,6 +14,7 @@
 #include <QFile>
 #include <QKeyEvent>
 #include <QPaintEvent>
+#include <QPainter>
 #include <QTemporaryDir>
 #include <QThread>
 
@@ -371,6 +372,27 @@ int main(int argc, char **argv)
 		      && whole.pixelColor(327, 269) == QColor(0x44, 0x55, 0x66), "the second picture from corner to corner");
 		check(whole.pixelColor(71, 30) == QColor(Qt::black) && whole.pixelColor(328, 269) == QColor(Qt::black)
 		      && whole.pixelColor(0, 0) == QColor(Qt::black), "and black around it");
+	}
+
+	/* Painted at a scale that brings the picture to its own size but for
+	 * a rounding, as a terminal's capped picture is, each of its pixels
+	 * comes out once: 256 x 240 in 771 x 723 drawn on 258 x 242. */
+	{
+		QImage checks(256, 240, QImage::Format_RGB888);
+		for (int y = 0; y < 240; y++)
+			for (int x = 0; x < 256; x++)
+				checks.setPixelColor(x, y, (x ^ y) & 1 ? QColor(Qt::white) : QColor(0x20, 0x40, 0x60));
+		QImage sent(258, 242, QImage::Format_RGB32);
+		sent.fill(Qt::black);
+		{
+			QPainter painter(&sent);
+			painter.scale(258.0 / 771, 242.0 / 723);
+			screen_draw(painter, QRect(1, 1, 768, 720), checks);
+			painter.fillRect(QRect(768, 720, 3, 3), Qt::red);
+		}
+		check(sent.copy(0, 0, 256, 240) == checks.convertToFormat(QImage::Format_RGB32),
+		      "a capped picture is the machine's, pixel for pixel");
+		check(sent.pixelColor(257, 241) == QColor(Qt::red), "and the painter's scale as it was after it");
 	}
 
 	/* A header that is not a view's it knows ends the view. */

@@ -407,6 +407,7 @@ void play_view::show_picture(const QImage &image, quint64 number)
 	shown_frame = number;
 	frame = image;
 	drawn++;
+	screen_cap(this, picture_rect(), frame);
 	/* The picture alone, the black around it as it was: at a desktop's
 	 * full size that is more than half of each frame's drawing. A
 	 * terminal's frame is qtty's to compare, whole. */
@@ -439,7 +440,7 @@ void play_view::paintEvent(QPaintEvent *event)
 
 	for (const QRect &border : QRegion(event->rect()).subtracted(at))
 		painter.fillRect(border, Qt::black);
-	painter.drawImage(at, frame);
+	screen_draw(painter, at, frame);
 }
 
 /* The key that closes a view that is a window of its own, `--play`'s:
@@ -544,6 +545,13 @@ void play_view::showEvent(QShowEvent *event)
 {
 	raster_base::showEvent(event);
 	setFocus();
+}
+
+void play_view::resizeEvent(QResizeEvent *event)
+{
+	raster_base::resizeEvent(event);
+	if (!frame.isNull())
+		screen_cap(this, picture_rect(), frame);
 }
 
 /* Arrows and Tab are the machine's while it has the focus. */
