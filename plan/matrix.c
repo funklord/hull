@@ -320,6 +320,16 @@ static void resolve_fidelity(resolver *r, const hull_sexpr_form *entry)
 	}
 }
 
+/* A raw flash's keys and their field ids (project.md section 3.15). */
+static const struct {
+	const char *key;
+	const char *id;
+} flash_keys[] = {
+	{ "page", "media.page" },   { "block", "media.block" },
+	{ "bad", "media.bad" },     { "worn", "media.worn" },
+	{ "power_cut", "media.power_cut" },
+};
+
 /* `(media (medium (type cdrom) ...))`: the key, then each type against the
  * engine's media_types (J.4), and a listed medium's source by its scheme,
  * `media.dir` or `media.image`, an engine able to mount one and not the
@@ -340,12 +350,15 @@ static void resolve_media(resolver *r, const hull_sexpr_form *entry)
 		hull_sexpr_form head;
 		hull_sexpr_form value;
 		int             disk;
+		int             flash;
 
 		hull_spec_find(r->spec, &medium, "type", &type);
 		hull_sexpr_child(&r->spec->doc, &type, &head);
 		hull_sexpr_next(&r->spec->doc, &head, &value);
 		disk = value.content_length == 4u &&
 		       memcmp(r->spec->doc.data + value.content, "disk", 4u) == 0;
+		flash = hull_sexpr_is(&r->spec->doc, &value, "nand") ||
+		        hull_sexpr_is(&r->spec->doc, &value, "nor");
 		if (!listed(r->caps->media_types, &r->spec->doc, &value)) {
 			emit(r, "media", HULL_OUTCOME_REJECTED,
 			     "the engine does not list this medium type", NULL, medium.offset);
@@ -367,6 +380,16 @@ static void resolve_media(resolver *r, const hull_sexpr_form *entry)
 		/* A size of its own: a disk larger than its collection. */
 		if (hull_spec_find(r->spec, &medium, "size", &head))
 			resolve(r, "media.size", head.offset);
+		/* A raw flash's geometry and faults: a flash's alone. */
+		for (size_t which = 0u; which < sizeof flash_keys / sizeof flash_keys[0]; which++) {
+			if (!hull_spec_find(r->spec, &medium, flash_keys[which].key, &head))
+				continue;
+			if (flash)
+				resolve(r, flash_keys[which].id, head.offset);
+			else
+				emit(r, flash_keys[which].id, HULL_OUTCOME_REJECTED,
+				     "a raw flash's, a medium of (type nand) or (type nor)", NULL, head.offset);
+		}
 		/* What a disk answers ATA's IDENTIFY with: a disk's alone. */
 		for (int which = 0; which < 2; which++) {
 			const char *key = which == 0 ? "model" : "serial";

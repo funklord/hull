@@ -385,6 +385,15 @@ static const char *size(const uint8_t *text, uint32_t length)
 	       "must be a size above zero: digits, then K, M, G or T or nothing";
 }
 
+/* A flash's erase block by its number, from 0. */
+static const char *block_number(const uint8_t *text, uint32_t length)
+{
+	for (uint32_t i = 0u; i < length; i++)
+		if (!is_digit(text[i]))
+			return "must be an erase block's number, from 0";
+	return length == 0u || length > 9u ? "must be an erase block's number, from 0" : NULL;
+}
+
 /* A disk's ATA IDENTIFY text: printable ASCII, of at most `most`
  * characters, a backslash's escape counted as the one it stands for. */
 static const char *identify_text(const uint8_t *text, uint32_t length, uint32_t most)
@@ -592,6 +601,14 @@ static const key medium_keys[] = {
 	 * its two boot partitions, and its RPMB area, this large. */
 	{ .name = "boot",   .type = STRING, .value = size },
 	{ .name = "rpmb",   .type = STRING, .value = size },
+	/* A flash's geometry and faults (project.md section 3.15): a NAND's
+	 * page, its erase block, the blocks that are bad and those that fail
+	 * to erase or program, and the program or erase its power goes in. */
+	{ .name = "page",      .type = STRING,  .value = size },
+	{ .name = "block",     .type = STRING,  .value = size },
+	{ .name = "bad",       .type = SYMBOLS, .nonempty = 1, .value = block_number },
+	{ .name = "worn",      .type = SYMBOLS, .nonempty = 1, .value = block_number },
+	{ .name = "power_cut", .type = COUNT },
 	/* A disk's ATA IDENTIFY, on qemu's x86 PC (engine/pc.c). */
 	{ .name = "model",  .type = STRING, .value = disk_model },
 	{ .name = "serial", .type = STRING, .value = disk_serial },

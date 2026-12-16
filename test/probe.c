@@ -19,6 +19,9 @@
  *   owner PATH  PATH's owner, group and mode, not following a link
  *   kind PATH   PATH's kind, and a character device's major:minor
  *   read PATH   PATH's first line
+ *   flash PATH OP  one operation on the raw flash PATH, an mtd: erase:B its
+ *               block B, fill:AT:BYTE a page of BYTE (hex) at AT, byte:AT
+ *               the byte there, 1 before it where ECC failed, bad:B whether B is bad, mark:B mark it
  *   direct PATH whether PATH opens for reading with O_DIRECT, as a
  *               database or `dd iflag=direct` opens it
  *   load PATH   whether the module PATH, under /lib/modules/RELEASE, loads
@@ -77,7 +80,8 @@
  *   nnp         whether no_new_privs is set
  *   session     whether it leads a session of its own
  *   pid         its pid
- *   procs       how many processes /proc lists, or -1 without one
+ *   procs       how many processes /proc lists, a kernel's own threads
+ *               left out, or -1 without one
  *   orphan      leave a grandchild to the machine's init, which ends a
  *               second later, and wait two for the init to reap it
  *   exit N      exit with N           die         end by SIGTERM
@@ -159,6 +163,7 @@
 #include <sys/utsname.h>
 #include <sys/wait.h>
 #include <sys/xattr.h>
+#include <mtd/mtd-user.h>
 #include <termios.h>
 #include <time.h>
 #include <unistd.h>
@@ -1458,6 +1463,51 @@ int main(int argc, char **argv)
 			if (file != NULL)
 				fclose(file);
 			i++;
+		} else if (strcmp(step, "flash") == 0 && i + 2 < argc) {
+			struct mtd_info_user  info = { 0 };
+			struct erase_info_user whole;
+			unsigned long long    at = 0ull;
+			unsigned              byte = 0u;
+			unsigned char         page[16384];
+			char                  what[8] = "";
+			int                   fd = open(arg, O_RDWR | O_CLOEXEC);
+			long                  got = -1;
+
+			sscanf(argv[i + 2], "%7[a-z]:%llu:%x", what, &at, &byte);
+			if (fd >= 0 && ioctl(fd, MEMGETINFO, &info) == 0) {
+				loff_t block = (loff_t)(at * info.erasesize);
+
+				whole = (struct erase_info_user){ (unsigned)block, info.erasesize };
+				memset(page, (int)byte, sizeof page);
+				if (strcmp(what, "erase") == 0)
+					got = ioctl(fd, MEMERASE, &whole);
+				else if (strcmp(what, "bad") == 0)
+					got = ioctl(fd, MEMGETBADBLOCK, &block);
+				else if (strcmp(what, "mark") == 0)
+					got = ioctl(fd, MEMSETBADBLOCK, &block);
+				else if (strcmp(what, "fill") == 0)
+					got = pwrite(fd, page, info.writesize > 1u ? info.writesize : 64u, (off_t)at) > 0 ?
+					      0 : -1;
+				else if (strcmp(what, "byte") == 0) {
+					/* A read the chip's ECC could not mend still gives its
+					 * bytes here, and is counted: 0x100 with them. */
+					struct mtd_ecc_stats before = { 0 };
+					struct mtd_ecc_stats after = { 0 };
+
+					ioctl(fd, ECCGETSTATS, &before);
+					if (pread(fd, page, 1u, (off_t)at) == 1 && ioctl(fd, ECCGETSTATS, &after) == 0)
+						got = page[0] | (after.failed != before.failed ? 0x100 : 0);
+				}
+			}
+			if (got < 0)
+				printf("flash=%s %s\n", argv[i + 2], strerror(errno));
+			else
+				printf("flash=%s %lx\n", argv[i + 2], (unsigned long)got);
+			/* Said before the next operation, which may be the last. */
+			fflush(stdout);
+			if (fd >= 0)
+				close(fd);
+			i += 2;
 		} else if (strcmp(step, "direct") == 0) {
 			int fd = open(arg, O_RDONLY | O_DIRECT | O_CLOEXEC);
 
@@ -1655,8 +1705,27 @@ int main(int argc, char **argv)
 			struct dirent *entry;
 			int            count = 0;
 
-			while (proc != NULL && (entry = readdir(proc)) != NULL)
-				count += entry->d_name[0] >= '1' && entry->d_name[0] <= '9';
+			while (proc != NULL && (entry = readdir(proc)) != NULL) {
+				char          path[300];
+				char          stat[512] = "";
+				const char   *after;
+				unsigned long flags = 0ul;
+				FILE         *file;
+
+				if (entry->d_name[0] < '1' || entry->d_name[0] > '9')
+					continue;
+				snprintf(path, sizeof path, "/proc/%s/stat", entry->d_name);
+				if ((file = fopen(path, "r")) == NULL)
+					continue;
+				if (fgets(stat, sizeof stat, file) == NULL)
+					stat[0] = '\0';
+				fclose(file);
+				/* A kernel's own threads come and go by themselves:
+				 * PF_KTHREAD, in the seventh field past the name. */
+				if ((after = strrchr(stat, ')')) != NULL)
+					sscanf(after + 1, " %*c %*d %*d %*d %*d %*d %lu", &flags);
+				count += (flags & 0x200000ul) == 0ul;
+			}
 			printf("procs=%d\n", proc != NULL ? count : -1);
 			if (proc != NULL)
 				closedir(proc);

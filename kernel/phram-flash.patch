@@ -1,0 +1,316 @@
+phram: flash=, a NOR or NAND over the memory, and a power cut in it
+
+phram's MTD is memory: a write sets any byte, no block is bad, and a
+power cut is wherever the host happened to kill the machine. A firmware
+update is tested against flash -- pages, erase blocks, blocks that are
+bad or wear out -- and against the power going at each step of it.
+
+flash= makes such a one of the same memory. Programs and erases are
+counted in a state region shared with the host, and the one named as the
+cut is torn half way and the machine reset, so the same cut can be made
+again, and every cut of an update tried in turn (project.md section
+3.15). In phram rather than beside it: the mapping is phram's, and hull's
+agent loads one module for either.
+
+--- a/drivers/mtd/devices/phram.c
++++ b/drivers/mtd/devices/phram.c
+@@ -24,6 +24,8 @@
+ #include <linux/list.h>
+ #include <linux/module.h>
+ #include <linux/moduleparam.h>
++#include <linux/mutex.h>
++#include <linux/reboot.h>
+ #include <linux/slab.h>
+ #include <linux/mtd/mtd.h>
+ #include <asm/div64.h>
+@@ -365,6 +367,282 @@
+ #endif
+ }
+ 
++/*
++ * flash=: not memory but a flash over it, for testing firmware updates on
++ * memory a virtual machine shares with a file of its host's. A program
++ * only clears bits and an erase sets a whole block's; a NAND is written by
++ * the page and has blocks that are bad or wear out. Every program and
++ * erase is counted, and the one given as the cut is torn: its first half
++ * done, the rest as it was, every later one never begun, and the machine
++ * reset. Each is
++ *   flash=NAME,nor|nand,START,SIZE,PAGE,BLOCK,STATE,STATE_SIZE,CUT
++ * in bytes and physical addresses, CUT 0 for none.
++ */
++
++/*
++ * The state the host keeps beside the image, shared with it as the image
++ * is: engine/qemu.c reads and writes the same layout. The blocks follow
++ * at PHRAM_FLASH_BLOCKS, a letter each: '.' good, 'b' bad, 'w' worn, one
++ * that reads and fails to erase or program.
++ */
++#define PHRAM_FLASH_MAGIC  "phflash1"
++#define PHRAM_FLASH_BLOCKS 4096
++#define PHRAM_FLASH_TORN   256
++
++struct phram_flash_state {
++	char   magic[8];
++	__le64 operations;              /* programs and erases begun in this run */
++	__le64 cut;                     /* the one power was cut in, 0 for none */
++	__le64 cut_at;                  /* its offset */
++	__le32 cut_erase;               /* 1 an erase, 0 a program */
++	__le32 page, block;
++	__le32 torn_next;
++	/* NAND pages a cut left half programmed, which answer a read with an
++	 * ECC error until their block is erased: each its number and one, 0
++	 * an empty place, the oldest replaced. */
++	__le64 torn[PHRAM_FLASH_TORN];
++};
++
++struct phram_flash {
++	struct mtd_info mtd;
++	struct list_head list;
++	u8 *data;
++	struct phram_flash_state *state;
++	char *blocks;
++	u64 cut;
++	u32 unit;                       /* what one program writes */
++	bool nand;
++};
++
++static LIST_HEAD(flashes);
++/* One power supply: an operation at a time, and after the cut none. */
++static DEFINE_MUTEX(power);
++
++static struct phram_flash *flash_of(struct mtd_info *mtd)
++{
++	return container_of(mtd, struct phram_flash, mtd);
++}
++
++/* Whether this operation, now counted, is the one the power goes in. */
++static bool power_goes(struct phram_flash *f)
++{
++	u64 n = le64_to_cpu(f->state->operations) + 1;
++
++	f->state->operations = cpu_to_le64(n);
++	return f->cut != 0 && n == f->cut;
++}
++
++/* Never returns, `power` held for good: no other operation begins. */
++static void cut_power(struct phram_flash *f, loff_t at, bool erase)
++{
++	f->state->cut_at = cpu_to_le64(at);
++	f->state->cut_erase = cpu_to_le32(erase);
++	f->state->cut = f->state->operations;
++	mb();	/* all of it stored before the machine goes */
++	emergency_restart();
++	for (;;)
++		cpu_relax();
++}
++
++static void program(u8 *to, const u8 *from, size_t len)
++{
++	while (len--)
++		*to++ &= *from++;
++}
++
++static void tear(struct phram_flash *f, u64 page)
++{
++	u32 next = le32_to_cpu(f->state->torn_next) % PHRAM_FLASH_TORN;
++
++	f->state->torn[next] = cpu_to_le64(page + 1);
++	f->state->torn_next = cpu_to_le32(next + 1);
++}
++
++static int phram_flash_write(struct mtd_info *mtd, loff_t to, size_t len,
++			    size_t *retlen, const u_char *buf)
++{
++	struct phram_flash *f = flash_of(mtd);
++
++	*retlen = 0;
++	if (f->nand && (to | len) & (mtd->writesize - 1))
++		return -EINVAL;
++	while (len) {
++		size_t n = min_t(size_t, len, f->unit - ((u32)to & (f->unit - 1)));
++
++		if (f->blocks[(u64)to >> mtd->erasesize_shift] != '.')
++			return -EIO;
++		mutex_lock(&power);
++		if (power_goes(f)) {
++			program(f->data + to, buf, n / 2);
++			if (f->nand)
++				tear(f, (u64)to >> mtd->writesize_shift);
++			cut_power(f, to, false);
++		}
++		program(f->data + to, buf, n);
++		mutex_unlock(&power);
++		to += n;
++		buf += n;
++		len -= n;
++		*retlen += n;
++	}
++	return 0;
++}
++
++static int phram_flash_read(struct mtd_info *mtd, loff_t from, size_t len,
++			   size_t *retlen, u_char *buf)
++{
++	struct phram_flash *f = flash_of(mtd);
++	int i;
++
++	memcpy(buf, f->data + from, len);
++	*retlen = len;
++	if (!f->nand || !len)
++		return 0;
++	for (i = 0; i < PHRAM_FLASH_TORN; i++) {
++		u64 page = le64_to_cpu(f->state->torn[i]);
++
++		if (page && page - 1 >= (u64)from >> mtd->writesize_shift &&
++		    page - 1 <= (u64)(from + len - 1) >> mtd->writesize_shift) {
++			mtd->ecc_stats.failed++;
++			return -EBADMSG;
++		}
++	}
++	return 0;
++}
++
++static int phram_flash_erase(struct mtd_info *mtd, struct erase_info *instr)
++{
++	struct phram_flash *f = flash_of(mtd);
++	u64 at;
++	int i;
++
++	for (at = instr->addr; at < instr->addr + instr->len; at += mtd->erasesize) {
++		u64 block = at >> mtd->erasesize_shift;
++
++		if (f->blocks[block] != '.') {
++			instr->fail_addr = at;
++			return -EIO;
++		}
++		mutex_lock(&power);
++		if (power_goes(f)) {
++			memset(f->data + at, 0xff, mtd->erasesize / 2);
++			cut_power(f, at, true);
++		}
++		memset(f->data + at, 0xff, mtd->erasesize);
++		for (i = 0; f->nand && i < PHRAM_FLASH_TORN; i++) {
++			u64 page = le64_to_cpu(f->state->torn[i]);
++
++			if (page && (page - 1) >> (mtd->erasesize_shift - mtd->writesize_shift) == block)
++				f->state->torn[i] = 0;
++		}
++		mutex_unlock(&power);
++	}
++	return 0;
++}
++
++static int phram_flash_isbad(struct mtd_info *mtd, loff_t at)
++{
++	return flash_of(mtd)->blocks[(u64)at >> mtd->erasesize_shift] == 'b';
++}
++
++static int phram_flash_markbad(struct mtd_info *mtd, loff_t at)
++{
++	flash_of(mtd)->blocks[(u64)at >> mtd->erasesize_shift] = 'b';
++	return 0;
++}
++
++static int add_flash(const char *name, bool nand, u64 start, u64 size, u32 page,
++		     u32 block, u64 state, u64 state_size, u64 cut)
++{
++	struct phram_flash *f;
++	int ret = -EINVAL;
++
++	if (!size || !is_power_of_2(block) || block > size || (size & (block - 1)) ||
++	    !is_power_of_2(page) || page > block ||
++	    state_size < PHRAM_FLASH_BLOCKS + div_u64(size, block))
++		return ret;
++	f = kzalloc(sizeof(*f), GFP_KERNEL);
++	if (!f)
++		return -ENOMEM;
++	ret = -ENOMEM;
++	f->mtd.name = kstrdup(name, GFP_KERNEL);
++	f->data = memremap(start, size, MEMREMAP_WB);
++	f->state = memremap(state, state_size, MEMREMAP_WB);
++	if (!f->mtd.name || !f->data || !f->state)
++		goto out;
++	ret = -EINVAL;
++	if (memcmp(f->state->magic, PHRAM_FLASH_MAGIC, sizeof(f->state->magic)))
++		goto out;
++	f->blocks = (char *)f->state + PHRAM_FLASH_BLOCKS;
++	f->nand = nand;
++	f->cut = cut;
++	f->mtd.owner = THIS_MODULE;
++	f->mtd.type = nand ? MTD_NANDFLASH : MTD_NORFLASH;
++	f->mtd.flags = nand ? MTD_CAP_NANDFLASH : MTD_CAP_NORFLASH;
++	f->mtd.size = size;
++	f->mtd.erasesize = block;
++	f->mtd.writesize = nand ? page : 1;
++	/* A NOR chip's write buffer, 64 bytes. */
++	f->mtd.writebufsize = nand ? page : 64;
++	f->unit = f->mtd.writebufsize;
++	f->mtd._erase = phram_flash_erase;
++	f->mtd._read = phram_flash_read;
++	f->mtd._write = phram_flash_write;
++	if (nand) {
++		f->mtd._block_isbad = phram_flash_isbad;
++		f->mtd._block_markbad = phram_flash_markbad;
++		f->mtd.ecc_strength = 4;
++		f->mtd.ecc_step_size = 512;
++		f->mtd.bitflip_threshold = 3;
++	}
++	ret = mtd_device_register(&f->mtd, NULL, 0);
++	if (ret)
++		goto out;
++	list_add_tail(&f->list, &flashes);
++	return 0;
++out:
++	if (f->state)
++		memunmap(f->state);
++	if (f->data)
++		memunmap(f->data);
++	kfree(f->mtd.name);
++	kfree(f);
++	return ret;
++}
++
++static int phram_flash_param(const char *val, const struct kernel_param *kp)
++{
++	char name[32], type[8];
++	u64 start, size, state, state_size, cut;
++	u32 page, block;
++	int ret = -EINVAL;
++
++	if (sscanf(val, "%31[^,],%7[^,],%llu,%llu,%u,%u,%llu,%llu,%llu", name, type,
++		   &start, &size, &page, &block, &state, &state_size, &cut) == 9)
++		ret = add_flash(name, !strcmp(type, "nand"), start, size, page, block,
++				state, state_size, cut);
++	if (ret)
++		pr_err("flash=%s: error %d\n", val, ret);
++	return ret;
++}
++
++module_param_call(flash, phram_flash_param, NULL, NULL, 0200);
++MODULE_PARM_DESC(flash, "Memory region to make a flash of. \"flash=<name>,nor|nand,<start>,<length>,<page>,<block>,<state>,<state length>,<cut>\"");
++
++static void remove_flashes(void)
++{
++	struct phram_flash *f, *next;
++
++	list_for_each_entry_safe(f, next, &flashes, list) {
++		mtd_device_unregister(&f->mtd);
++		list_del(&f->list);
++		memunmap(f->state);
++		memunmap(f->data);
++		kfree(f->mtd.name);
++		kfree(f);
++	}
++}
++
+ module_param_call(phram, phram_param_call, NULL, NULL, 0200);
+ MODULE_PARM_DESC(phram, "Memory region to map. \"phram=<name>,<start>,<length>[,<erasesize>]\"");
+ 
+@@ -430,6 +708,7 @@
+ static void __exit cleanup_phram(void)
+ {
+ 	unregister_devices();
++	remove_flashes();
+ 	platform_driver_unregister(&phram_driver);
+ }
+ 

@@ -389,6 +389,99 @@ conf norbad '(backend vm) (media (medium (type nor) (source "image:./norvm.conf"
 boot norbad
 name=norbad
 has 125 'power of two in size'
+# A NAND, (type nand), and a power cut at a given operation, (power_cut N),
+# on hull's own kernel, whose phram models both (kernel/phram-flash.patch):
+# 16 blocks of 4 pages of 512 bytes would be under the least image, so 1 MiB
+# in blocks of 16K, 64 of them, pages of 2K.
+conf nandfull '(backend vm) (media (medium (type nand) (source "image:./nand.img"))) (tuning (vm (profile full)))'
+truncate -s 0 "$root/nand.img"
+truncate -s 1M "$root/nand.img"
+rm -f "$root/nand.img.bad"
+boot nandfull
+name=nandfull
+has 125 "is hull's own kernel's"
+conf nandpast '(backend vm) (media (medium (type nand) (source "image:./nand.img") (block "16K") (bad 64)))'
+boot nandpast
+name=nandpast
+has 125 "names a block past its image's last"
+conf norpage '(backend vm) (media (medium (type nor) (source "image:./nand.img") (page "2K")))'
+boot norpage
+name=norpage
+has 125 'a NOR flash has no pages'
+conf cdrombad '(backend vm) (media (medium (type emmc) (source "image:./nand.img") (bad 1)))'
+boot cdrombad
+name=emmcbadblock
+has 125 "media.bad: rejected: a raw flash's"
+if [ -r "$(dirname "$hull")/vmlinuz-hull" ]; then
+	nand='(type nand) (source "image:./nand.img") (block "16K") (bad 3) (worn 5)'
+	conf nand "(backend vm) (mutable overlay) (media (medium $nand))" \
+		'(command "/probe" "read" "/sys/class/mtd/mtd0/type" "read" "/sys/class/mtd/mtd0/writesize"' \
+		'"read" "/sys/class/mtd/mtd0/erasesize" "flash" "/dev/mtd0" "erase:1"' \
+		'"flash" "/dev/mtd0" "byte:16384" "flash" "/dev/mtd0" "fill:16384:a5"' \
+		'"flash" "/dev/mtd0" "fill:16384:5f" "flash" "/dev/mtd0" "byte:16384"' \
+		'"flash" "/dev/mtd0" "bad:3" "flash" "/dev/mtd0" "bad:4" "flash" "/dev/mtd0" "mark:4"' \
+		'"flash" "/dev/mtd0" "erase:5" "exit" "7")'
+	name=nand
+	boot nand 120
+	has 7 '^read=nand$'
+	has 7 '^read=2048$'
+	has 7 '^read=16384$'
+	has 7 '^flash=erase:1 0$'
+	has 7 '^flash=byte:16384 ff$'
+	has 7 '^flash=fill:16384:5f 0$'
+	# A program clears bits and sets none: a5 and 5f are 05.
+	has 7 '^flash=byte:16384 5$'
+	has 7 '^flash=bad:3 1$'
+	has 7 '^flash=bad:4 0$'
+	has 7 '^flash=mark:4 0$'
+	has 7 '^flash=erase:5 Input/output error$'
+	# The block marked bad is bad in the next run; the one the spec named
+	# and no longer does is not.
+	conf nandkept '(backend vm) (mutable overlay) (media (medium (type nand) (source "image:./nand.img") (block "16K")' \
+		'(power_cut 99)))' \
+		'(command "/probe" "flash" "/dev/mtd0" "bad:4" "flash" "/dev/mtd0" "bad:3" "flash" "/dev/mtd0" "erase:5")'
+	name=nandkept
+	boot nandkept 120
+	has 0 '^flash=bad:4 1$'
+	has 0 '^flash=bad:3 0$'
+	has 0 '^flash=erase:5 0$'
+	has 0 '^hull: flash0: 1 operations, its power cut at 99 not reached$'
+	# The third operation torn: the erase and the first page done, the
+	# second page's first half, its rest erased, and nothing after it.
+	conf nandcut '(backend vm) (mutable overlay) (media (medium (type nand) (source "image:./nand.img") (block "16K")' \
+		'(power_cut 3)))' \
+		'(command "/probe" "flash" "/dev/mtd0" "erase:8" "flash" "/dev/mtd0" "fill:131072:11"' \
+		'"flash" "/dev/mtd0" "fill:133120:22" "say" "past the cut" "flash" "/dev/mtd0" "fill:135168:33")'
+	name=nandcut
+	boot nandcut 120
+	has 137 '^hull: flash0: power cut at operation 3, half way through the program at 0x20800, block 8$'
+	refute_out 'past the cut'
+	cases=$((cases + 1))
+	out=$(od -An -v -tx1 -w1024 -j 131072 -N 6144 "$root/nand.img" | cut -c2-3 | tr '\n' ' ')
+	[ "$out" = '11 11 22 ff ff ff ' ] || fail "nandcut: the flash is not as the cut left it" "$out"
+	# The torn page is an ECC error, counted beside its bytes, until its
+	# block is erased.
+	conf nandtorn '(backend vm) (mutable overlay) (media (medium (type nand) (source "image:./nand.img") (block "16K")))' \
+		'(command "/probe" "flash" "/dev/mtd0" "byte:131072" "flash" "/dev/mtd0" "byte:133120"' \
+		'"flash" "/dev/mtd0" "erase:8" "flash" "/dev/mtd0" "byte:133121")'
+	name=nandtorn
+	boot nandtorn 120
+	has 0 '^flash=byte:131072 11$'
+	has 0 '^flash=byte:133120 122$'
+	has 0 '^flash=byte:133121 ff$'
+	# A NOR's erase torn: its first half erased, the rest as it was.
+	head -c 1048576 /dev/zero > "$root/norcut.img"
+	conf norcut '(backend vm) (mutable overlay) (media (medium (type nor) (source "image:./norcut.img") (power_cut 1)))' \
+		'(command "/probe" "flash" "/dev/mtd0" "erase:0" "say" "past the cut")'
+	name=norcut
+	boot norcut 120
+	has 137 '^hull: flash0: power cut at operation 1, half way through the erase at 0x0, block 0$'
+	cases=$((cases + 1))
+	out=$(od -An -v -tx1 -w65536 -N 131072 "$root/norcut.img" | cut -c2-3 | tr '\n' ' ')
+	[ "$out" = 'ff 00 ' ] || fail "norcut: the flash is not as the cut left it" "$out"
+else
+	printf 'qemu: a NAND and a power cut not tried: `make kernel` has not built hull'"'"'s kernel\n'
+fi
 
 # (stop_signal ...): what the agent sends a workload that a stop ends.
 conf stopq '(backend vm) (command "/probe" "say" "up" "trap") (stop_signal "SIGQUIT") (hostname "stopq")'

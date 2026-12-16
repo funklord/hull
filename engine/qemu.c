@@ -177,6 +177,23 @@ struct hull_machine {
 	unsigned long long flash_size[HULL_QEMU_MAX_FLASH];
 	char             flash_object[HULL_QEMU_MAX_FLASH][4400];
 	char             flash_device[HULL_QEMU_MAX_FLASH][64];
+	/* Where any is a NAND or has a fault asked of it, all are modelled
+	 * by hull's phram (kernel/phram-flash.patch) and have a state shared
+	 * with the guest as the image is: a NAND's beside its image, its bad
+	 * blocks the chip's, a NOR's the run's own. */
+	int              flash_modelled;
+	struct {
+		int                nand;
+		unsigned           page;         /* 1 for a NOR */
+		unsigned           block;
+		unsigned long long cut;          /* the operation power goes in, 0 none */
+		char              *bad;          /* blocks by number, a space between */
+		char              *worn;
+		char               state[4400];
+		unsigned long long state_size;
+		char               object[4600];
+		char               device[64];
+	} flash_model[HULL_QEMU_MAX_FLASH];
 	/* (media (medium (type emmc) ...)): one eMMC behind an SDHCI
 	 * controller, its image holding the two boot partitions and RPMB
 	 * before the user area, as qemu reads it; the qemu that has a
@@ -529,8 +546,11 @@ static void release(hull_machine *m)
 	free(m->xauthority);
 	free(m->composefs);
 	free(m->verity_disk);
-	for (unsigned i = 0u; i < m->flash_count; i++)
+	for (unsigned i = 0u; i < m->flash_count; i++) {
 		free(m->flash_path[i]);
+		free(m->flash_model[i].bad);
+		free(m->flash_model[i].worn);
+	}
 	free(m->emmc_path);
 	for (unsigned i = 0u; i < m->volume_count; i++) {
 		free(m->volume_host[i]);
@@ -739,6 +759,233 @@ static const char *read_emmc(hull_machine *m, const hull_sexpr_doc *doc, const h
 	return NULL;
 }
 
+/* The blocks a flash's `key` names, "5 17", NULL for none. */
+static char *flash_blocks(const hull_sexpr_doc *doc, const hull_sexpr_form *medium, const char *key)
+{
+	hull_sexpr_form entry;
+	hull_sexpr_form value;
+	char           *list;
+	size_t          used = 0u;
+
+	if (!hull_access_find(doc, medium, key, &entry) || (list = malloc(entry.extent + 1u)) == NULL)
+		return NULL;
+	list[0] = '\0';
+	hull_sexpr_child(doc, &entry, &value);
+	while (hull_sexpr_next(doc, &value, &value)) {
+		char *text = hull_access_text(doc, &value);
+
+		if (text != NULL)
+			used += (size_t)snprintf(list + used, entry.extent + 1u - used, "%s%s", used != 0u ? " " : "",
+			                         text);
+		free(text);
+	}
+	return list;
+}
+
+/* Each block of `list` marked `mark` in `blocks`, `count` of them; 0
+ * where one is not the flash's. `blocks` may be NULL, to ask that alone. */
+static int mark_blocks(const char *list, char mark, char *blocks, unsigned long long count)
+{
+	while (list != NULL && *list != '\0') {
+		char              *end;
+		unsigned long long block = strtoull(list, &end, 10);
+
+		if (block >= count)
+			return 0;
+		if (blocks != NULL)
+			blocks[block] = mark;
+		list = *end == ' ' ? end + 1 : end;
+	}
+	return 1;
+}
+
+/* A flash's geometry and faults, of the medium `item`; its image is
+ * `size` bytes. NULL, or why they cannot be. */
+static const char *read_flash_model(hull_machine *m, const hull_sexpr_doc *doc,
+                                    const hull_sexpr_form *item, int nand, unsigned long long size)
+{
+	unsigned           i = m->flash_count;
+	char              *page = hull_access_value(doc, item, "page");
+	char              *block = hull_access_value(doc, item, "block");
+	char              *cut = hull_access_value(doc, item, "power_cut");
+	unsigned long long page_size = page != NULL ? size_of(page) : 2048ull;
+	unsigned long long block_size = block != NULL ? size_of(block) : 131072ull;
+	const char        *wrong = NULL;
+
+	m->flash_model[i].nand = nand;
+	m->flash_model[i].cut = cut != NULL ? strtoull(cut, NULL, 10) : 0ull;
+	m->flash_model[i].bad = flash_blocks(doc, item, "bad");
+	m->flash_model[i].worn = flash_blocks(doc, item, "worn");
+	if (!nand && page != NULL)
+		wrong = "a NOR flash has no pages: (page ...) is a NAND's";
+	else if (!nand && m->flash_model[i].bad != NULL)
+		wrong = "a NOR flash has no bad blocks, which are a NAND's; (worn ...) is either's";
+	else if (nand && ((page_size & (page_size - 1ull)) != 0ull || page_size < 512ull || page_size > 16384ull))
+		wrong = "a NAND's (page ...) is a power of two from 512 to 16K";
+	else if ((block_size & (block_size - 1ull)) != 0ull || block_size < 4096ull ||
+	         block_size > 4ull << 20 || block_size > size || (nand && block_size < 4ull * page_size))
+		wrong = "a flash's (block ...) is a power of two from 4K to 4M, four of a NAND's pages at "
+		        "least, and no larger than its image";
+	else if (!mark_blocks(m->flash_model[i].bad, 'B', NULL, size / block_size) ||
+	         !mark_blocks(m->flash_model[i].worn, 'W', NULL, size / block_size))
+		wrong = "a flash's (bad ...) or (worn ...) names a block past its image's last";
+	m->flash_model[i].page = nand ? (unsigned)page_size : 1u;
+	m->flash_model[i].block = (unsigned)block_size;
+	if (nand || cut != NULL || block != NULL || m->flash_model[i].worn != NULL)
+		m->flash_modelled = 1;
+	free(page);
+	free(block);
+	free(cut);
+	if (wrong != NULL) {
+		free(m->flash_model[i].bad);
+		free(m->flash_model[i].worn);
+		m->flash_model[i].bad = NULL;
+		m->flash_model[i].worn = NULL;
+	}
+	return wrong;
+}
+
+/*
+ * A modelled flash's state, the layout kernel/phram-flash.patch has:
+ * a header of 4 KiB -- magic, the operations begun, the one power was cut
+ * in, its offset and whether it was an erase, the geometry, the pages left
+ * torn -- and a letter a block. Little-endian.
+ */
+#define FLASH_MAGIC      "phflash1"
+#define FLASH_OPERATIONS 8u
+#define FLASH_CUT        16u
+#define FLASH_CUT_AT     24u
+#define FLASH_CUT_ERASE  32u
+#define FLASH_PAGE       36u
+#define FLASH_BLOCK      40u
+#define FLASH_BLOCKS     4096u
+
+static unsigned long long get_le(const uint8_t *at, unsigned bytes)
+{
+	unsigned long long n = 0ull;
+
+	while (bytes-- != 0u)
+		n = n << 8 | at[bytes];
+	return n;
+}
+
+static void put_le(uint8_t *at, unsigned bytes, unsigned long long n)
+{
+	for (; bytes-- != 0u; n >>= 8)
+		*at++ = (uint8_t)n;
+}
+
+/*
+ * Each modelled flash's state made ready for a run: a NAND's kept beside
+ * its image, IMAGE.bad, with the blocks the guest has marked bad and the
+ * pages a cut left torn, the spec's own marks (in capitals) put afresh;
+ * a NOR's the run's. The counts begin at 0. NULL, or why not.
+ */
+static const char *ready_flashes(hull_machine *m)
+{
+	static char why[500];
+
+	for (unsigned i = 0u; m->flash_modelled && i < m->flash_count; i++) {
+		unsigned long long count = m->flash_size[i] / m->flash_model[i].block;
+		unsigned long long size = 8192ull;
+		uint8_t           *state;
+		int                fd;
+
+		while (size < FLASH_BLOCKS + count)
+			size *= 2ull;
+		m->flash_model[i].state_size = size;
+		if (m->flash_model[i].nand)
+			snprintf(m->flash_model[i].state, sizeof m->flash_model[i].state, "%s.bad", m->flash_path[i]);
+		else
+			snprintf(m->flash_model[i].state, sizeof m->flash_model[i].state, "%s/flash%u.state", m->dir, i);
+		fd = open(m->flash_model[i].state, O_RDWR | O_CREAT | O_CLOEXEC | O_NOFOLLOW, 0666);
+		state = calloc(1u, size);
+		if (fd < 0 || state == NULL) {
+			snprintf(why, sizeof why, "%.300s, where the flash's bad blocks are kept: %s",
+			         m->flash_model[i].state, strerror(errno));
+			if (fd >= 0)
+				close(fd);
+			free(state);
+			return why;
+		}
+		if (pread(fd, state, size, 0) != (ssize_t)size || memcmp(state, FLASH_MAGIC, 8u) != 0 ||
+		    get_le(state + FLASH_PAGE, 4u) != m->flash_model[i].page ||
+		    get_le(state + FLASH_BLOCK, 4u) != m->flash_model[i].block) {
+			struct stat st;
+
+			/* Only a file of its own is written over: an empty one, or a
+			 * state of another geometry, whose blocks are not these. */
+			if (fstat(fd, &st) != 0 || (st.st_size != 0 && memcmp(state, FLASH_MAGIC, 8u) != 0)) {
+				snprintf(why, sizeof why, "%.380s is not a flash's state, and hull does not write over it",
+				         m->flash_model[i].state);
+				close(fd);
+				free(state);
+				return why;
+			}
+			memset(state, 0, size);
+			memcpy(state, FLASH_MAGIC, 8u);
+			put_le(state + FLASH_PAGE, 4u, m->flash_model[i].page);
+			put_le(state + FLASH_BLOCK, 4u, m->flash_model[i].block);
+			memset(state + FLASH_BLOCKS, '.', count);
+		}
+		put_le(state + FLASH_OPERATIONS, 8u, 0ull);
+		put_le(state + FLASH_CUT, 8u, 0ull);
+		for (unsigned long long b = 0ull; b < count; b++)
+			if (state[FLASH_BLOCKS + b] == 'B' || state[FLASH_BLOCKS + b] == 'W')
+				state[FLASH_BLOCKS + b] = '.';
+		mark_blocks(m->flash_model[i].worn, 'W', (char *)state + FLASH_BLOCKS, count);
+		mark_blocks(m->flash_model[i].bad, 'B', (char *)state + FLASH_BLOCKS, count);
+		if (ftruncate(fd, (off_t)size) != 0 || pwrite(fd, state, size, 0) != (ssize_t)size) {
+			snprintf(why, sizeof why, "%.380s: %s", m->flash_model[i].state, strerror(errno));
+			close(fd);
+			free(state);
+			return why;
+		}
+		close(fd);
+		free(state);
+	}
+	return NULL;
+}
+
+/* What became of each flash's (power_cut N), said on the run's stderr:
+ * where in the flash it fell, or how many operations the run had, from
+ * which a test takes every N there is. 1 where the power was cut. */
+static int say_flash_cuts(hull_machine *m)
+{
+	int cut = 0;
+
+	for (unsigned i = 0u; m->flash_modelled && i < m->flash_count; i++) {
+		uint8_t state[64];
+		char    said[300];
+		int     length;
+		int     fd = open(m->flash_model[i].state, O_RDONLY | O_CLOEXEC);
+
+		if (fd < 0 || pread(fd, state, sizeof state, 0) != (ssize_t)sizeof state) {
+			if (fd >= 0)
+				close(fd);
+			continue;
+		}
+		close(fd);
+		if (get_le(state + FLASH_CUT, 8u) != 0ull) {
+			unsigned long long at = get_le(state + FLASH_CUT_AT, 8u);
+
+			cut = 1;
+			length = snprintf(said, sizeof said,
+			                  "hull: flash%u: power cut at operation %llu, half way through the %s at "
+			                  "0x%llx, block %llu\n", i, get_le(state + FLASH_CUT, 8u),
+			                  get_le(state + FLASH_CUT_ERASE, 4u) != 0ull ? "erase" : "program", at,
+			                  at / m->flash_model[i].block);
+		} else if (m->flash_model[i].cut != 0ull) {
+			length = snprintf(said, sizeof said,
+			                  "hull: flash%u: %llu operations, its power cut at %llu not reached\n", i,
+			                  get_le(state + FLASH_OPERATIONS, 8u), m->flash_model[i].cut);
+		} else
+			continue;
+		host->on_data(m->core, NULL, 2, (const uint8_t *)said, (size_t)length);
+	}
+	return cut;
+}
+
 static const char *read_flash(hull_machine *m, const hull_sexpr_doc *doc,
                               const hull_sexpr_form *machine)
 {
@@ -756,21 +1003,24 @@ static const char *read_flash(hull_machine *m, const hull_sexpr_doc *doc,
 
 		if (type != NULL && strcmp(type, "emmc") == 0)
 			wrong = read_emmc(m, doc, &item, source);
-		else if (type == NULL || strcmp(type, "nor") != 0)
-			wrong = "a vm's medium is a NOR flash, (type nor), or an eMMC, (type emmc)";
+		else if (type == NULL || (strcmp(type, "nor") != 0 && strcmp(type, "nand") != 0))
+			wrong = "a vm's medium is a raw flash, (type nor) or (type nand), or an eMMC, (type emmc)";
 		else if (source == NULL || strncmp(source, "image:", 6u) != 0)
-			wrong = "a NOR flash's source is an image: file, its contents";
+			wrong = "a flash's source is an image: file, its contents";
 		else if (m->flash_count == HULL_QEMU_MAX_FLASH)
-			wrong = "a machine has four NOR flashes at most";
+			wrong = "a machine has four raw flashes at most";
 		else if (m->riscv64 || m->s390x || m->arm || m->ppc64le)
-			wrong = "a NOR flash is an x86 or arm64 machine's: phram over shared memory on a PCI bus";
+			wrong = "a raw flash is an x86 or arm64 machine's: phram over shared memory on a PCI bus";
 		else {
 			char *path = hull_access_path(doc, source + 6);
 
 			if (path == NULL || stat(path, &st) != 0 || !S_ISREG(st.st_mode))
-				wrong = "a NOR flash's image: is no file here: make one, e.g. truncate -s 32M flash.img";
+				wrong = "a flash's image: is no file here: make one, e.g. truncate -s 32M flash.img";
 			else if (st.st_size < (off_t)1 << 20 || (st.st_size & (st.st_size - 1)) != 0)
-				wrong = "a NOR flash's image is a power of two in size, from 1 MiB, as ivshmem maps it";
+				wrong = "a flash's image is a power of two in size, from 1 MiB, as ivshmem maps it";
+			else
+				wrong = read_flash_model(m, doc, &item, strcmp(type, "nand") == 0,
+				                         (unsigned long long)st.st_size);
 			if (wrong == NULL) {
 				m->flash_path[m->flash_count] = path;
 				m->flash_size[m->flash_count] = (unsigned long long)st.st_size;
@@ -2281,6 +2531,11 @@ static const char *write_initramfs(const hull_machine *m, const char *modules, i
 				extra[extra_count++] = wanted[w];
 		}
 	}
+	if (m->flash_modelled && load_modules) {
+		free(data);
+		return "a NAND, or a flash with a block size, worn blocks or a power cut, is hull's own "
+		       "kernel's: `make kernel` builds it beside hull, and (profile full) does not boot it";
+	}
 	if (load_modules && (reason = find_modules(modules, extra, extra_count, 1, &list)) != NULL) {
 		free(data);
 		return reason;
@@ -3152,7 +3407,7 @@ static pid_t spawn(hull_machine *m, const char *kernel, const char *modules_dir,
 	char        shared_memory[96];
 	char        mmio[MICROVM_TRANSPORTS][128];
 	unsigned    mmio_count = 0u;
-	const char *argv[100 + 4u * MAX_VOLUMES + 4u * MAX_SEGMENTS + 4u * HULL_MAX_DEVICES + 4u * MAX_LINES + 2u];
+	const char *argv[100 + 4u * HULL_QEMU_MAX_FLASH + 4u * MAX_VOLUMES + 4u * MAX_SEGMENTS + 4u * HULL_MAX_DEVICES + 4u * MAX_LINES + 2u];
 	unsigned    serial = 0u;
 	unsigned    parallel = 0u;
 	int         usb = 0;
@@ -3289,6 +3544,18 @@ static pid_t spawn(hull_machine *m, const char *kernel, const char *modules_dir,
 		argv[n++] = m->flash_object[i];
 		argv[n++] = "-device";
 		argv[n++] = m->flash_device[i];
+		if (!m->flash_modelled)
+			continue;
+		escaped(path, sizeof path, m->flash_model[i].state);
+		snprintf(m->flash_model[i].object, sizeof m->flash_model[i].object,
+		         "memory-backend-file,id=flashstate%u,mem-path=%s,size=%llu,share=on", i, path,
+		         m->flash_model[i].state_size);
+		snprintf(m->flash_model[i].device, sizeof m->flash_model[i].device,
+		         "ivshmem-plain,memdev=flashstate%u", i);
+		argv[n++] = "-object";
+		argv[n++] = m->flash_model[i].object;
+		argv[n++] = "-device";
+		argv[n++] = m->flash_model[i].device;
 	}
 	argv[n++] = "-accel";
 	argv[n++] = m->emu ? "tcg" : "kvm";
@@ -3373,6 +3640,11 @@ static pid_t spawn(hull_machine *m, const char *kernel, const char *modules_dir,
 	if (m->flash_count != 0u)
 		snprintf(m->append + strlen(m->append), sizeof m->append - strlen(m->append),
 		         " hull.flash=%u", m->flash_count);
+	/* How each is modelled, for the agent to give phram. */
+	for (unsigned i = 0u; m->flash_modelled && i < m->flash_count; i++)
+		snprintf(m->append + strlen(m->append), sizeof m->append - strlen(m->append), "%s%s,%u,%u,%llu",
+		         i == 0u ? " hull.flashes=" : "/", m->flash_model[i].nand ? "nand" : "nor",
+		         m->flash_model[i].page, m->flash_model[i].block, m->flash_model[i].cut);
 	if (m->emmc_path != NULL)
 		snprintf(m->append + strlen(m->append), sizeof m->append - strlen(m->append), " hull.emmc=1");
 	argv[n++] = m->append;
@@ -4970,7 +5242,11 @@ boot:
 	}
 	if (m->wake >= 0 && eventfd_write(m->wake, 1u) != 0)
 		host->log(m->core, 3, "the machine's forwarder could not be woken");
-	if (m->exited && m->signal != 0) {
+	if (say_flash_cuts(m)) {
+		/* As `hull stop --power-cut` ends it. */
+		host->log(m->core, 1, "the machine's power was cut by its flash's (power_cut ...)");
+		host->on_exit(m->core, m, NULL, -1, SIGKILL);
+	} else if (m->exited && m->signal != 0) {
 		host->on_exit(m->core, m, NULL, -1, m->signal);
 	} else if (m->exited) {
 		host->on_exit(m->core, m, NULL, m->code, 0);
@@ -5108,6 +5384,11 @@ static void remove_files(const char *dir)
 
 	for (unsigned i = 0u; i < sizeof files / sizeof files[0]; i++) {
 		snprintf(path, sizeof path, "%s/%s", dir, files[i]);
+		unlink(path);
+	}
+	/* A modelled NOR's state (ready_flashes). */
+	for (unsigned i = 0u; i < HULL_QEMU_MAX_FLASH; i++) {
+		snprintf(path, sizeof path, "%s/flash%u.state", dir, i);
 		unlink(path);
 	}
 	/* A daemon's socket and the lock it keeps beside it. */
@@ -6061,6 +6342,7 @@ static hull_status qemu_start(hull_core *core, hull_machine *m, hull_error *erro
 	    (reason = start_vhost(m)) != NULL ||
 	    (m->block_root && (reason = build_root_image(m)) != NULL) ||
 	    (m->sleep && (reason = make_swap(m)) != NULL) ||
+	    (reason = ready_flashes(m)) != NULL ||
 	    (reason = write_initramfs(m, mbuf, load_modules)) != NULL ||
 	    (reason = open_listeners(m)) != NULL) {
 		if (reason != m->detail)
@@ -7370,10 +7652,18 @@ static const hull_cap_entry entries[] = {
 	{ "ssh.dropbear",       HULL_SUP_NATIVE,
 	  "the dropbear `hull sshd fetch` keeps, whatever sshd the image has", NULL },
 	{ "media",              HULL_SUP_NATIVE,
-	  "a NOR flash, (type nor): the image: file the guest's /dev/mtdN, phram over memory shared "
+	  "a raw flash, (type nor) or (type nand): the image: file the guest's /dev/mtdN, phram over memory shared "
 	  "with the file, so a machine killed mid-write is a power cut to flash; x86 on q35 or "
 	  "arm64 on virt, hull's own kernel taking UBI too", NULL },
 	{ "media.image",        HULL_SUP_NATIVE,   "the flash's or eMMC's contents, a file", NULL },
+	{ "media.page",         HULL_SUP_NATIVE,   "a NAND's page, what one program writes; 2K", NULL },
+	{ "media.block",        HULL_SUP_NATIVE,   "a raw flash's erase block; 128K", NULL },
+	{ "media.bad",          HULL_SUP_NATIVE,
+	  "a NAND's bad blocks; those the guest marks are kept in IMAGE.bad, beside the image", NULL },
+	{ "media.worn",         HULL_SUP_NATIVE,   "blocks that read and fail to erase or program", NULL },
+	{ "media.power_cut",    HULL_SUP_NATIVE,
+	  "the machine's power cut half way through the flash's Nth program or erase, on hull's own "
+	  "kernel; a run that ends first says how many it had", NULL },
 	{ "media.boot",         HULL_SUP_NATIVE,   "an eMMC's two boot partitions, each this large; 4M", NULL },
 	{ "media.rpmb",         HULL_SUP_NATIVE,   "an eMMC's RPMB area, this large; none where not given", NULL },
 	{ "media.dir",          HULL_SUP_REJECTED, "a flash's contents are an image: file, written in place", NULL },
@@ -7519,7 +7809,7 @@ static const char *const qemu_arches[] = { "amd64", "arm64", "riscv64", "s390x",
                                              NULL };
 
 /* A vm's media: NOR flash (section 3.15). */
-static const char *const qemu_media[] = { "nor", "emmc", NULL };
+static const char *const qemu_media[] = { "nor", "nand", "emmc", NULL };
 
 static const hull_capabilities caps = {
 	.struct_size    = sizeof (hull_capabilities),

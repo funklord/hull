@@ -441,7 +441,10 @@ static int by_name(const void *a, const void *b)
  * phram's devices for the NOR flashes the engine gives, hull.flash=N
  * (project.md section 3.15): the first N ivshmem devices in PCI order,
  * which is the media's, each "phram=flashI,START,SIZE,131072", its BAR 2
- * the file's bytes. Into `out`, empty where there are none.
+ * the file's bytes. Into `out`, empty where there are none. Where the
+ * engine models them, hull.flashes=TYPE,PAGE,BLOCK,CUT a flash with `/`
+ * between, each is two devices, its image and its state, and
+ * "flash=..." (kernel/phram-flash.patch).
  */
 static void flash_params(char *out, size_t cap)
 {
@@ -453,9 +456,16 @@ static void flash_params(char *out, size_t cap)
 	unsigned       count = 0u;
 	unsigned       found = 0u;
 
+	char           models[400];
+	char          *model = NULL;
+	char          *rest = NULL;
+	char           begun[200] = "";
+
 	out[0] = '\0';
 	if (!cmdline_value("hull.flash", value, sizeof value) || (want = (unsigned)atoi(value)) == 0u)
 		return;
+	if (cmdline_value("hull.flashes", models, sizeof models))
+		model = strtok_r(models, "/", &rest);
 	if ((bus = opendir("/sys/bus/pci/devices")) == NULL)
 		return;
 	while ((entry = readdir(bus)) != NULL && count < 64u)
@@ -483,10 +493,31 @@ static void flash_params(char *out, size_t cap)
 			ours = 0;
 		snprintf(path, sizeof path, "/sys/bus/pci/devices/%s/resource", names[i]);
 		if (ours && found < want && (f = fopen(path, "r")) != NULL) {
-			for (int bar = 0; bar <= 2 && fgets(line, sizeof line, f) != NULL; bar++)
-				if (bar == 2 && sscanf(line, "%llx %llx %llx", &start, &end, &flags) == 3 && end > start)
+			for (int bar = 0; bar <= 2 && fgets(line, sizeof line, f) != NULL; bar++) {
+				if (bar != 2 || sscanf(line, "%llx %llx %llx", &start, &end, &flags) != 3 || end <= start) {
+					continue;
+				} else if (model == NULL) {
 					snprintf(out + strlen(out), cap - strlen(out), "%sphram=flash%u,0x%llx,%llu,131072",
 					         out[0] != '\0' ? " " : "", found++, start, end - start + 1ull);
+				} else if (begun[0] == '\0') {
+					/* Its image; its state is the next device. */
+					char     type[8] = "";
+					unsigned page = 0u, block = 0u;
+
+					sscanf(model, "%7[^,],%u,%u", type, &page, &block);
+					snprintf(begun, sizeof begun, "%sflash=flash%u,%s,%llu,%llu,%u,%u",
+					         out[0] != '\0' ? " " : "", found, type, start, end - start + 1ull,
+					         page, block);
+				} else {
+					const char *cut = strrchr(model, ',');
+
+					snprintf(out + strlen(out), cap - strlen(out), "%s,%llu,%llu,%s", begun, start,
+					         end - start + 1ull, cut != NULL ? cut + 1 : "0");
+					begun[0] = '\0';
+					found++;
+					model = strtok_r(NULL, "/", &rest);
+				}
+			}
 			fclose(f);
 		}
 		free(names[i]);
@@ -549,6 +580,10 @@ static void load_modules(void)
 	}
 	if (list != NULL)
 		fclose(list);
+	/* A phram without flash= ignores it, said in the kernel's log alone,
+	 * and the workload would find no flash. */
+	if (strstr(flash, "flash=flash") != NULL && access("/sys/class/mtd/mtd0", F_OK) != 0)
+		say("flash", "this kernel's phram made none: `make kernel` builds hull's with flash=");
 }
 
 /*
