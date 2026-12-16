@@ -117,6 +117,9 @@
  * buttons are let go when it goes. --sound SOCKET serves the sound,
  * "hull-genesis sound 2 44100 2 s16le" and then each frame's samples as a
  * block after its number (play/serve.h), the pictures numbered the same.
+ * It serves a stepped machine's too, without --window: a block as each
+ * frame ends, however the requests ran it, numbered from 1; a listener
+ * that does not keep up misses blocks, and the stepping never waits.
  * A cartridge
  * with save RAM keeps it beside the ROM, GAME.srm for GAME.md, and a
  * Mega CD its backup RAM beside the disc, GAME.brm for GAME.cue (formatted
@@ -456,14 +459,22 @@ static int disc_tracks(void)
 	return n;
 }
 
+/* --sound without --window: a stepped machine's sound, a block as each
+ * frame ends, numbered from the first run. */
+static play_sound stepped_sound;
+
 static void run_frame(void)
 {
-	static int16_t samples[2 * 4096];
+	static int16_t  samples[2 * 4096];
+	static uint64_t stepped;
+	int             n;
 
 	system_frame_gen(0);
 	frames_master += mcycles_vdp;
-	/* The sound is mixed, and dropped: nobody listens here. */
-	audio_update(samples);
+	n = audio_update(samples);
+	stepped++;
+	if (n > 0)
+		play_sound_frame(&stepped_sound, samples, (size_t)n * 2u, stepped);
 }
 
 /* --- stopping inside a frame: (until) ------------------------------------ */
@@ -1485,7 +1496,8 @@ static int play(const char *rom, long frames, const char *screenshot, const char
 
 static int usage(void)
 {
-	fprintf(stderr, "usage: hull-genesis [--region auto|usa|europe|japan] [--seed N] [--bios DIR] ROM\n"
+	fprintf(stderr, "usage: hull-genesis [--region auto|usa|europe|japan] [--seed N] [--bios DIR]\n"
+	                "                    [--sound SOCKET] ROM\n"
 	                "       hull-genesis --window [--frames N] [--screenshot PATH] [--view SOCKET]\n"
 	                "                    [--sound SOCKET] [--control SOCKET] [--resume STATE]\n"
 	                "                    [--region R] [--seed N] ROM\n"
@@ -1544,7 +1556,7 @@ int main(int argc, char **argv)
 			rom = argv[i];
 		}
 	}
-	if (rom == NULL || (!window && (frames || screenshot || view || sound || control || resume)))
+	if (rom == NULL || (!window && (frames || screenshot || view || control || resume)))
 		return usage();
 	setvbuf(stdout, NULL, _IOLBF, 0);
 	error_init();
@@ -1638,6 +1650,11 @@ int main(int argc, char **argv)
 		error_shutdown();
 		return status;
 	}
+	/* Served before (ready ...), so one who waits for that can connect. */
+	if (play_sound_open(&stepped_sound, "hull-genesis", sound, sound_header) != 0) {
+		reply_error("the --sound socket could not be made");
+		return 1;
+	}
 	printf("(ready (version ");
 	put_text(HULL_VERSION);
 	printf(") (model \"%s\") (region \"%s\") (pal %d) (width %d) (height %d) ",
@@ -1685,6 +1702,7 @@ int main(int argc, char **argv)
 			break;
 	}
 	free(line);
+	play_sound_close(&stepped_sound);
 	audio_shutdown();
 	error_shutdown();
 	return 0;

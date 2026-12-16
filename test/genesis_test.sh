@@ -455,6 +455,49 @@ else
 	echo "genesis_test: no hull-32x given: the 32X not tried"
 fi
 
+# --sound SOCKET without --window: a stepped machine's sound, a block a
+# frame, numbered from 1 whether (frames) or (until) ran it, a frame a
+# stop fell inside once, as it ends. 44,100 a second over 59.92 frames is
+# 735 or 736 a block. The listener reads between requests, as a block it
+# is not ready for is not kept.
+out=$(timeout 30 python3 -I - "$genesis" "$dir/test.md" "$dir/sound" <<'PY'
+import socket, struct, subprocess, sys
+p = subprocess.Popen([sys.argv[1], "--sound", sys.argv[3], sys.argv[2]], stdin=subprocess.PIPE,
+                     stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True)
+def ask(line):
+	p.stdin.write(line + "\n")
+	p.stdin.flush()
+	return p.stdout.readline().strip()
+p.stdout.readline()
+s = socket.socket(socket.AF_UNIX)
+s.connect(sys.argv[3])
+s.settimeout(10)
+f = s.makefile("rb")
+blocks = []
+def block():
+	number, count = struct.unpack("<QI", f.read(12))
+	f.read(4 * count)
+	blocks.append((number, count))
+ask("(frames 1)")
+print(f.readline().decode().strip())
+block()
+ask("(frames 1)")
+block()
+print(ask("(until 578)"))
+ask("(frames 1)")
+block()
+print(" ".join(str(n) for n, _ in blocks), all(700 < c < 800 for _, c in blocks))
+p.stdin.close()
+print("status", p.wait(10))
+PY
+)
+cases=$((cases + 1))
+line 1 | grep -qx 'hull-genesis sound 2 44100 2 s16le' && line 2 | grep -Eq '^\(reached [0-9]+\)$' &&
+	line 3 | grep -qx '1 2 3 True' && line 4 | grep -qx 'status 0' ||
+	fail "a stepped machine's sound is served, a block a frame" "$out"
+cases=$((cases + 1))
+[ ! -e "$dir/sound" ] || fail "and its socket goes with it" "$(ls -l "$dir/sound")"
+
 echo "genesis_test: $cases cases, $failures failed"
 [ "$failures" -eq 0 ] && rm -rf "${dir:?}"
 [ "$failures" -eq 0 ]
