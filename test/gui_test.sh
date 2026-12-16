@@ -243,12 +243,13 @@ if command -v qemu-img > /dev/null; then
 fi
 # Every class's ports and shared folders: on a chroot machine's Network
 # page, the second after System and Display, the port's Remove the fourth
-# Tab, OK the next, the folder kept.
+# Tab, OK the fourth past it -- over the networks' list, its Add and its Remove
+# -- the folder kept.
 printf '(machine (hostname "gui-ports") (source "dir:./rootfs")\n  (ports (port (host 8080) (guest 80)))\n  (volumes (volume (host "./rootfs") (guest "/data") (mode ro))))\n' \
 	> "$dir/settings.conf"
 rm -rf "${dir:?}/settings/config"
 mkdir -p "$dir/settings/config"
-keys "$dir" "b'\\x1bOR'" "b'\\x1b[Z'" "b'\\x1b[C'" "b'\\x1b[C'" "b'\\t'" "b'\\t'" "b'\\t'" "b'\\t'" "b' '" "b'\\t'" "b' '" -- "$dir/settings.conf"
+keys "$dir" "b'\\x1bOR'" "b'\\x1b[Z'" "b'\\x1b[C'" "b'\\x1b[C'" "b'\\t'" "b'\\t'" "b'\\t'" "b'\\t'" "b' '" "b'\\t'" "b'\\t'" "b'\\t'" "b'\\t'" "b' '" -- "$dir/settings.conf"
 cases=$((cases + 1))
 if grep -q '(ports' "$dir/settings.conf" || ! grep -q '(volume (host "./rootfs") (guest "/data") (mode ro))' \
 	"$dir/settings.conf"; then

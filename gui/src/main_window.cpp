@@ -2839,8 +2839,8 @@ void main_window::ask_ports()
 		network_note->setText(rows[i].resolved.isEmpty()
 		                          ? QStringLiteral("Its plan is not known here: add its hull.conf "
 		                                           "to see its segments.")
-		                          : QStringLiteral("On no segment of hull's: (segments ...) puts "
-		                                           "a machine on a wire of its own."));
+		                          : tr("On no network with other machines: Settings, on its "
+		                             "Network page, puts it on one."));
 		return;
 	}
 	network_note->setText(rows[i].is_held ? QString()

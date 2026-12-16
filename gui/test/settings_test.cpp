@@ -10,9 +10,12 @@
 #include <QComboBox>
 #include <QDir>
 #include <QFile>
+#include <QInputDialog>
 #include <QLabel>
 #include <QListWidget>
+#include <QPushButton>
 #include <QSet>
+#include <QTimer>
 
 #include <cstdio>
 
@@ -301,6 +304,59 @@ int main(int argc, char **argv)
 		check(read(path).contains(QStringLiteral("(lines \"modem\")")) &&
 		          !read(path).contains(QStringLiteral("printer")),
 		      "a line removed, the bare one kept as it was", read(path));
+	}
+	/* A machine's networks: bare, addressed, and one saying more, which is
+	 * shown as written and kept; the bare one removed. */
+	{
+		const QString path = write(dir, QStringLiteral("segments"),
+		                           QStringLiteral("(machine (backend chroot) (source \"dir:./rootfs\")\n"
+		                                          "  (segments \"lab\" (dmz (subnet \"10.77.0.0/24\"))\n"
+		                                          "    (wan (subnet \"10.78.0.0/24\") (gateway true))))\n"));
+		settings_dialog dialog(path, false, hull);
+		QListWidget    *networks = nullptr;
+
+		for (QListWidget *l : dialog.findChildren<QListWidget *>())
+			if (l->accessibleName() == QStringLiteral("Networks between machines"))
+				networks = l;
+		check(networks != nullptr && networks->count() == 3 &&
+		          networks->item(0)->text() == QStringLiteral("lab") &&
+		          networks->item(1)->text() == QStringLiteral("dmz, addressed from 10.77.0.0/24") &&
+		          networks->item(2)->text().contains(QStringLiteral("(gateway true)")),
+		      "each network shown, bare, addressed, or as it is written",
+		      networks == nullptr ? QString() : QString::number(networks->count()));
+		if (networks != nullptr && networks->count() == 3) {
+			/* A network added through its two questions, the second's
+			 * answer a subnet; then one whose subnet has host bits. */
+			const auto answer = [](const QString &text) {
+				for (QWidget *w : QApplication::topLevelWidgets())
+					if (auto *asked = qobject_cast<QInputDialog *>(w); asked != nullptr && asked->isVisible()) {
+						asked->setTextValue(text);
+						asked->accept();
+						return;
+					}
+			};
+			const auto ask = [&](const QString &name, const QString &subnet) {
+				QTimer::singleShot(100, &dialog, [=] {
+					QTimer::singleShot(100, qApp, [=] { answer(subnet); });
+					answer(name);
+				});
+				for (QPushButton *b : dialog.findChildren<QPushButton *>())
+					if (b->text() == QStringLiteral("Add Net&work..."))
+						b->click();
+			};
+
+			delete networks->item(0);
+			ask(QStringLiteral("backbone"), QStringLiteral("10.9.0.0/16"));
+			ask(QStringLiteral("wrong"), QStringLiteral("10.9.0.1/16"));
+			check(networks->count() == 3, "a subnet with host bits is refused",
+			      QString::number(networks->count()));
+			dialog.accept();
+		}
+		check(read(path).contains(QStringLiteral("(dmz (subnet \"10.77.0.0/24\"))")) &&
+		          read(path).contains(QStringLiteral("(wan (subnet \"10.78.0.0/24\") (gateway true))")) &&
+		          read(path).contains(QStringLiteral("(backbone (subnet \"10.9.0.0/16\"))")) &&
+		          !read(path).contains(QStringLiteral("\"lab\"")),
+		      "one removed, one added, the others kept as they were written", read(path));
 	}
 	{
 		const QString path = write(dir, QStringLiteral("apple2c"),

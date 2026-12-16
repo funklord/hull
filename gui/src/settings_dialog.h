@@ -76,6 +76,7 @@ private:
 	void add_folder();
 	void add_variable();
 	void add_line();
+	void add_segment();
 	/* The game a console plays, read from its source folder and its
 	 * command's first word, shown in the Game row. */
 	void show_game();
@@ -100,6 +101,7 @@ private:
 	QListWidget   *env = nullptr;      /* its environment, NAME=value */
 	QListWidget   *folders = nullptr;  /* its shared folders, (volumes ...) */
 	QListWidget   *lines = nullptr;    /* its serial lines, (lines ...) */
+	QListWidget   *segments = nullptr; /* the networks it is on, (segments ...) */
 	QLabel      *error;
 	QLabel      *game_shown = nullptr;   /* a console's game: its title and console */
 	QString      game_backend;           /* a console's backend, its games' */

@@ -291,6 +291,8 @@ for n in $(seq 140 199); do
 done
 if [ -x "$gui" ] && command -v Xvfb > /dev/null && [ -n "$winx" ] && python3 -c 'import PIL' 2> /dev/null; then
 	mkdir -p "$dir/gui-home" "$dir/gui-config"
+	# Its sound to nowhere: ALSA's default device is the user's speakers.
+	printf 'pcm.!default { type null }\n' > "$dir/gui-home/.asoundrc"
 	timeout 60 Xvfb ":$winx" -ac -nolisten tcp -screen 0 1280x1024x24 > /dev/null 2>&1 &
 	xvfb=$!
 	sleep 2

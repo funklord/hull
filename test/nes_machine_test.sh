@@ -160,6 +160,8 @@ check "any other command is refused, saying what there is" "$out" '`view` is its
 gui=$(dirname "$hull")/hull-gui
 if [ -x "$gui" ]; then
 	mkdir -p "$dir/gui-home" "$dir/gui-config"
+	# Its sound to nowhere: ALSA's default device is the user's speakers.
+	printf 'pcm.!default { type null }\n' > "$dir/gui-home/.asoundrc"
 	winx=""
 	for n in $(seq 140 199); do
 		[ -e "/tmp/.X$n-lock" ] || [ -e "/tmp/.X11-unix/X$n" ] || { winx=$n; break; }

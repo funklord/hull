@@ -416,6 +416,29 @@ settings_dialog::settings_dialog(const QString &file_path, bool pc, const QStrin
 		                    { add_port_button });
 		connect(add_port_button, &QPushButton::clicked, this, &settings_dialog::add_port);
 	}
+	/* VirtualBox's Internal Network: a network of hull's by its name, which
+	 * every machine naming it is on, and the subnet hull addresses them
+	 * from where one is given. A record saying more than that -- IPv6, a
+	 * gateway -- is shown as it is written, and kept. */
+	if (!played && !phone) {
+		auto *add_segment_button = new QPushButton(tr("Add Net&work..."));
+
+		page(QStringLiteral("Network"));
+		segments = record_list(tr("Networks between machines:"), QStringLiteral("segments"),
+		                       [](const QString &record) {
+			                       static const QRegularExpression bare(QStringLiteral("^\"([^\"]*)\"$"));
+			                       static const QRegularExpression addressed(
+			                           QStringLiteral("^\\(\\s*([a-z0-9-]+)\\s+\\(subnet\\s+\"([^\"]*)\"\\)\\s*\\)$"));
+			                       const QRegularExpressionMatch b = bare.match(record.trimmed());
+			                       const QRegularExpressionMatch a = addressed.match(record.trimmed());
+
+			                       return b.hasMatch() ? b.captured(1) :
+			                              a.hasMatch() ? tr("%1, addressed from %2").arg(a.captured(1), a.captured(2))
+			                                           : QString();
+		                       },
+		                       { add_segment_button }, true);
+		connect(add_segment_button, &QPushButton::clicked, this, &settings_dialog::add_segment);
+	}
 	/* VirtualBox's Serial Ports: each a line of hull's, by its name, at
 	 * the port given or the lowest free -- a vm's, a PC's and a DOS
 	 * PC's, the machines whose engines put a UART on one. */
@@ -791,6 +814,63 @@ void settings_dialog::add_line()
 	else
 		add_record(lines, QLatin1Char('"') + name + QLatin1Char('"'),
 		           QStringLiteral("%1, the lowest port free").arg(name));
+}
+
+/* An IPv4 network as (subnet ...) takes one: a.b.c.d/n, n from 8 to 29,
+ * the host bits clear. */
+static bool is_subnet(const QString &text)
+{
+	static const QRegularExpression shape(QStringLiteral("^(\\d{1,3})\\.(\\d{1,3})\\.(\\d{1,3})\\.(\\d{1,3})/(\\d{1,2})$"));
+	const QRegularExpressionMatch   m = shape.match(text);
+	quint32                         address = 0;
+
+	if (!m.hasMatch())
+		return false;
+	for (int i = 1; i <= 4; i++) {
+		if (m.captured(i).toUInt() > 255 || (m.captured(i).size() > 1 && m.captured(i).startsWith(QLatin1Char('0'))))
+			return false;
+		address = address << 8 | m.captured(i).toUInt();
+	}
+	const uint prefix = m.captured(5).toUInt();
+
+	return prefix >= 8 && prefix <= 29 && (address & (0xffffffffu >> prefix)) == 0;
+}
+
+/* A network between machines, a segment of hull's, by its name; and its
+ * subnet, or none, the machines then addressing themselves. */
+void settings_dialog::add_segment()
+{
+	static const QRegularExpression label(QStringLiteral("^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$"));
+	bool          given = false;
+	const QString name = QInputDialog::getText(this, tr("Add Network"),
+	                                           tr("Its name, the same on every machine on it:"),
+	                                           QLineEdit::Normal, QString(), &given)
+	                         .trimmed();
+
+	if (!given)
+		return;
+	if (!label.match(name).hasMatch()) {
+		error->setText(tr("%1: a network's name is lower-case letters, digits and inner -, at most 63").arg(name));
+		return;
+	}
+	const QString subnet = QInputDialog::getText(this, tr("Add Network"),
+	                                             tr("Its subnet, as 10.77.0.0/24, for hull to address and "
+	                                                "name its machines; empty for none:"),
+	                                             QLineEdit::Normal, QString(), &given)
+	                           .trimmed();
+
+	if (!given)
+		return;
+	if (subnet.isEmpty()) {
+		add_record(segments, QLatin1Char('"') + name + QLatin1Char('"'), name);
+		return;
+	}
+	if (!is_subnet(subnet)) {
+		error->setText(tr("%1: a subnet is a.b.c.d/n, n from 8 to 29, with nothing past its first n bits").arg(subnet));
+		return;
+	}
+	add_record(segments, QStringLiteral("(%1 (subnet \"%2\"))").arg(name, subnet),
+	           tr("%1, addressed from %2").arg(name, subnet));
 }
 
 void settings_dialog::add_folder()
