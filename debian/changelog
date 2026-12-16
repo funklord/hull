@@ -1,3 +1,20 @@
+hull (0.90-038) unstable; urgency=medium
+
+  * A stop, a Ctrl+C or a workload's end that came at the wrong instant on
+    a busy host is no longer missed: a chroot machine took its whole stop
+    timeout, or never ended.
+  * A core told twice to go still waits for its machines.
+  * A game on a terminal costs a tenth of the processor it did, at twice
+    the pictures; a VM's and a phone's screen go the same way.
+  * hull-gui's Settings puts a machine on a network with others.
+  * (time_limit "30m") stops a machine that has run so long, its status
+    124; (tmpfs "/tmp:size=1G") bounds a tmpfs.
+  * (medium (type nand) ...), and (power_cut N) on a flash: the power cut
+    half way through its Nth program or erase, for testing updates. On
+    hull's own kernel, rebuilt by `make kernel`.
+
+ -- Nabeel Sowan <nabeel@vibes.se>  Wed, 16 Dec 2026 22:51:34 +0100
+
 hull (0.90-037) unstable; urgency=medium
 
   * A key pressed in a played game shows in its very next frame, in 15 ms
