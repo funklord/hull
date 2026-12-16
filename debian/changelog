@@ -1,3 +1,12 @@
+hull (0.90-037) unstable; urgency=medium
+
+  * A key pressed in a played game shows in its very next frame, in 15 ms
+    where it took 44; a tap shorter than a frame counts.
+  * The game takes less of the processor, and so does drawing it in
+    hull-gui.
+
+ -- Nabeel Sowan <nabeel@vibes.se>  Wed, 16 Dec 2026 15:49:11 +0100
+
 hull (0.90-036) unstable; urgency=medium
 
   * A played machine is heard again in hull-gui; 0.90-035 was silent.
