@@ -1438,7 +1438,7 @@ install-apple2: $(HULL_APPLE2)
 $(BUILD_DIR)/test/nes_conformance_test: $(BUILD_DIR)/test/nes_conformance_test.o $(BUILD_DIR)/nes/nes.o $(BUILD_DIR)/nes/ines.o | mesen-core
 	$(MESEN_CXX) $(HOST_CFLAGS) -o $@ $^ $(MESEN_LINK) -pthread
 
-$(BUILD_DIR)/test/nes_test: $(BUILD_DIR)/test/nes_test.o $(BUILD_DIR)/nes/nes.o $(BUILD_DIR)/nes/ines.o | mesen-core
+$(BUILD_DIR)/test/nes_test: $(BUILD_DIR)/test/nes_test.o $(BUILD_DIR)/nes/nes.o $(BUILD_DIR)/nes/ines.o $(BUILD_DIR)/play/serve.o | mesen-core
 	$(MESEN_CXX) $(HOST_CFLAGS) -o $@ $^ $(MESEN_LINK) -pthread
 
 $(BUILD_DIR)/test/iso_test: $(TEST_ISO_OBJS) $(BUILD_DIR)/engine/iso.o $(GEN_DIR)/disc.o \

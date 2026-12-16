@@ -4,11 +4,14 @@
  * 2C02's own rather than the core's word for it.
  */
 
+#define _POSIX_C_SOURCE 200809L
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <time.h>
 
 #include "../nes/nes.h"
+#include "../play/serve.h"
 
 static int cases;
 static int failures;
@@ -561,6 +564,57 @@ int main(int argc, char **argv)
 			check(compared && !lagged, "the picture after a frame is that frame's own");
 			nes_free(p);
 		}
+	}
+
+	/* Playing: a button pressed now is in the very next frame (the pad
+	 * program's backdrop turns red while A is held), where nes_input's
+	 * waits for the boundary after it. And the core keeps no pace of its
+	 * own: with its limiter sixty frames take a second, whatever runs
+	 * them, so the best of three is far under one. */
+	{
+		static uint8_t  pad_rom[16 + 16384 + 8192];
+		static uint32_t rgb[256 * 240];
+		size_t          plen = build_nrom(pad_rom, pad_program, sizeof pad_program);
+		nes            *p = nes_new(pad_rom, plen, NULL, NULL, why, sizeof why);
+		double          best = 1e9;
+
+		check(p != NULL, "the pad ROM loads to be played");
+		if (p) {
+			for (int i = 0; i < 10; i++)
+				nes_frame(p, why, sizeof why);
+			nes_picture(p, rgb);
+			const uint32_t before = rgb[0];
+			nes_input_now(p, 0, NES_A);
+			nes_frame(p, why, sizeof why);
+			nes_picture(p, rgb);
+			check(rgb[0] != before, "a button pressed now shows in the next frame");
+			nes_input_now(p, 0, 0);
+			nes_frame(p, why, sizeof why);
+			nes_picture(p, rgb);
+			check(rgb[0] == before, "and let go now, in the one after");
+			for (int run = 0; run < 3; run++) {
+				struct timespec a, b;
+				clock_gettime(CLOCK_MONOTONIC, &a);
+				for (int i = 0; i < 60; i++)
+					nes_frame(p, why, sizeof why);
+				clock_gettime(CLOCK_MONOTONIC, &b);
+				const double took = (double)(b.tv_sec - a.tv_sec) + (double)(b.tv_nsec - a.tv_nsec) / 1e9;
+				if (took < best)
+					best = took;
+			}
+			check(best < 0.8, "sixty frames take less than their second: no pace of the core's own");
+			nes_free(p);
+		}
+	}
+
+	/* A viewer's pad for one frame: a tap counts, and of two opposite
+	 * directions the one held wins over the one tapped. */
+	{
+		static const uint16_t pairs[2] = { NES_UP | NES_DOWN, NES_LEFT | NES_RIGHT };
+
+		check(play_pad(0, NES_A, pairs) == NES_A, "a tap let go within the frame is a press");
+		check(play_pad(NES_RIGHT, NES_RIGHT | NES_LEFT, pairs) == NES_RIGHT, "left let go for right is right alone");
+		check(play_pad(NES_RIGHT, NES_A, pairs) == (NES_RIGHT | NES_A), "a tap adds to what is held");
 	}
 
 	/* Two machines from one image are the same machine. */

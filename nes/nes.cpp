@@ -22,6 +22,7 @@
 #include "Shared/MemoryType.h"
 #include "Shared/SaveStateManager.h"
 #include "NES/NesConsole.h"
+#include "NES/NesControlManager.h"
 #include "NES/NesCpu.h"
 #include "NES/BaseNesPpu.h"
 #include "NES/NesMemoryManager.h"
@@ -277,7 +278,12 @@ extern "C" nes *nes_new(const uint8_t *rom, size_t length, const nes_pins *want,
 	machine->emu->Initialize(false);
 	EmuSettings *settings = machine->emu->GetSettings();
 	settings->SetFlag(EmulationFlags::TestMode);
-	settings->SetFlag(EmulationFlags::MaximumSpeed);
+	/* No pace of the core's own: its limiter slept a frame's time inside
+	 * every nes_frame, after taking the pads and before the picture was
+	 * done. Not the MaximumSpeed flag, which loading a ROM clears (its
+	 * rewind manager does): the speed itself, 0 for unlimited. Who plays
+	 * paces its own loop. */
+	settings->GetEmulationConfig().EmulationSpeed = 0;
 	NesConfig &config = settings->GetNesConfig();
 	config.RamPowerOnState = asked.ram_fill ? RamState::AllOnes : RamState::AllZeros;
 	config.RandomizeMapperPowerOnState = false;
@@ -656,6 +662,14 @@ extern "C" void nes_input(nes *machine, unsigned port, uint8_t buttons)
 {
 	if (port < 2)
 		machine->input.buttons[port] = buttons;
+}
+
+extern "C" void nes_input_now(nes *machine, unsigned port, uint8_t buttons)
+{
+	if (port >= 2)
+		return;
+	machine->input.buttons[port] = buttons;
+	machine->console->GetControlManager()->UpdateInputState();
 }
 
 extern "C" int nes_nmi_delivered(const nes *machine)

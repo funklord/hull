@@ -5,6 +5,7 @@
  */
 #define _GNU_SOURCE
 #include <errno.h>
+#include <poll.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -12,6 +13,7 @@
 #include <sys/stat.h>
 #include <sys/time.h>
 #include <sys/un.h>
+#include <time.h>
 #include <unistd.h>
 
 #include "serve.h"
@@ -141,6 +143,41 @@ static void put_le(uint8_t *at, uint64_t value, int bytes)
 		at[i] = (uint8_t)(value >> (8 * i));
 }
 
+/* What viewer `i` wrote, handed on. -1: it is gone. */
+static int viewer_read(play_view *v, int i)
+{
+	uint8_t in[256];
+	ssize_t n;
+
+	while ((n = read(v->viewers[i].fd, in, sizeof in)) > 0)
+		if (v->input)
+			v->input(v->context, i, in, (size_t)n);
+	return n == 0 || (errno != EAGAIN && errno != EINTR) ? -1 : 0;
+}
+
+/* The header and the frame under way, as much as viewer `i` takes now.
+ * -1: it is gone. */
+static int viewer_send(play_view *v, int i)
+{
+	play_viewer *c = &v->viewers[i];
+	const size_t whole = 8u + v->frame_bytes;
+	const size_t header = strlen(v->header);
+
+	while (c->header > 0 || c->sent < whole) {
+		const ssize_t n = c->header > 0
+		    ? send(c->fd, v->header + header - c->header, c->header, MSG_NOSIGNAL)
+		    : send(c->fd, v->last + c->sent, whole - c->sent, MSG_NOSIGNAL);
+
+		if (n < 0)
+			return errno == EAGAIN || errno == EINTR ? 0 : -1;
+		if (c->header > 0)
+			c->header -= (size_t)n;
+		else
+			c->sent += (size_t)n;
+	}
+	return 0;
+}
+
 void play_view_frame(play_view *v, const uint8_t *frame, uint64_t number)
 {
 	const size_t whole = 8u + v->frame_bytes;
@@ -172,42 +209,70 @@ void play_view_frame(play_view *v, const uint8_t *frame, uint64_t number)
 	}
 	for (int i = 0; i < PLAY_CLIENTS; i++) {
 		play_viewer *c = &v->viewers[i];
-		uint8_t      in[256];
-		ssize_t      n;
-		int          gone = 0;
 
 		if (c->fd < 0)
 			continue;
-		while ((n = read(c->fd, in, sizeof in)) > 0)
-			if (v->input)
-				v->input(v->context, i, in, (size_t)n);
-		if (n == 0 || (n < 0 && errno != EAGAIN && errno != EINTR))
-			gone = 1;
-		while (!gone && c->header > 0) {
-			n = send(c->fd, v->header + header - c->header, c->header, MSG_NOSIGNAL);
-			if (n > 0)
-				c->header -= (size_t)n;
-			else if (n < 0 && errno != EAGAIN && errno != EINTR)
-				gone = 1;
-			else
-				break;
-		}
 		/* A new viewer starts on the frame as it stands, changed or not;
 		 * one that has the last is sent this one if it changed. */
-		if (!gone && c->header == 0 && c->sent == whole && changed)
+		if (c->header == 0 && c->sent == whole && changed)
 			c->sent = 0;
-		while (!gone && c->header == 0 && c->sent < whole) {
-			n = send(c->fd, v->last + c->sent, whole - c->sent, MSG_NOSIGNAL);
-			if (n > 0)
-				c->sent += (size_t)n;
-			else if (n < 0 && errno != EAGAIN && errno != EINTR)
-				gone = 1;
-			else
-				break;
-		}
-		if (gone)
+		if (viewer_read(v, i) != 0 || viewer_send(v, i) != 0)
 			viewer_gone(v, i);
 	}
+}
+
+static double seconds_now(void)
+{
+	struct timespec t;
+
+	clock_gettime(CLOCK_MONOTONIC, &t);
+	return (double)t.tv_sec + (double)t.tv_nsec / 1e9;
+}
+
+void play_view_wait(play_view *v, double seconds)
+{
+	const double until = seconds_now() + seconds;
+
+	for (;;) {
+		struct pollfd   fds[PLAY_CLIENTS];
+		int             who[PLAY_CLIENTS];
+		struct timespec left;
+		nfds_t          n = 0;
+		double          wait = until - seconds_now();
+
+		if (wait <= 0)
+			return;
+		for (int i = 0; v->listener >= 0 && i < PLAY_CLIENTS; i++) {
+			const play_viewer *c = &v->viewers[i];
+
+			if (c->fd < 0)
+				continue;
+			who[n] = i;
+			fds[n].fd = c->fd;
+			fds[n].events = POLLIN;
+			if (c->header > 0 || c->sent < 8u + v->frame_bytes)
+				fds[n].events |= POLLOUT;
+			fds[n++].revents = 0;
+		}
+		left.tv_sec = (time_t)wait;
+		left.tv_nsec = (long)((wait - (double)left.tv_sec) * 1e9);
+		if (ppoll(fds, n, &left, NULL) <= 0)
+			continue;       /* the time is up, or a signal: looked at above */
+		for (nfds_t k = 0; k < n; k++)
+			if ((fds[k].revents & (POLLIN | POLLHUP | POLLERR) && viewer_read(v, who[k]) != 0) ||
+			    (fds[k].revents & POLLOUT && viewer_send(v, who[k]) != 0))
+				viewer_gone(v, who[k]);
+	}
+}
+
+uint16_t play_pad(uint16_t held, uint16_t tapped, const uint16_t pairs[2])
+{
+	uint16_t now = held | tapped;
+
+	for (int i = 0; i < 2; i++)
+		if ((now & pairs[i]) == pairs[i])
+			now = (uint16_t)(now & ~(tapped & ~held & pairs[i]));
+	return now;
 }
 
 void play_view_close(play_view *v)

@@ -79,6 +79,7 @@ private:
 	void read_frames();
 	void read_sound();
 	void show_picture(const QImage &image, quint64 number);
+	QRect picture_rect() const;
 	void expire();
 	void send_pad();
 	void send_stick();

@@ -990,6 +990,10 @@ int play(long frames, const char *screenshot, const char *view, const char *soun
 		return 1;
 	}
 	SDL_RenderSetLogicalSize(renderer, int(width), int(height));
+	/* Run unseen, as under a viewer, the window is SDL's dummy: nothing is
+	 * drawn on it, which took half of each frame, and slept as a screen's
+	 * refresh would, with the frame's keys already read. */
+	const bool seen = strcmp(SDL_GetCurrentVideoDriver(), "dummy") != 0;
 	SDL_StartTextInput();
 
 	SDL_AudioDeviceID speaker = 0;
@@ -1058,14 +1062,16 @@ int play(long frames, const char *screenshot, const char *view, const char *soun
 		play_sound_frame(&sounds, samples.data(), samples.size(), played);
 		if (speaker && SDL_GetQueuedAudioSize(speaker) < 44100u * 4u / 5u)
 			SDL_QueueAudio(speaker, samples.data(), Uint32(samples.size() * sizeof samples[0]));
-		SDL_UpdateTexture(texture, nullptr, picture.data(), int(width * 4));
-		SDL_RenderClear(renderer);
-		SDL_RenderCopy(renderer, texture, nullptr, nullptr);
-		SDL_RenderPresent(renderer);
+		if (seen) {
+			SDL_UpdateTexture(texture, nullptr, picture.data(), int(width * 4));
+			SDL_RenderClear(renderer);
+			SDL_RenderCopy(renderer, texture, nullptr, nullptr);
+			SDL_RenderPresent(renderer);
+		}
 		next += period;
 		double now = double(SDL_GetPerformanceCounter()) / frequency;
 		if (next > now)
-			SDL_Delay(Uint32((next - now) * 1000.0));
+			play_view_wait(&views, next - now);
 		else if (now - next > 0.25)
 			next = now;
 	}

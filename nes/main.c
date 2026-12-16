@@ -529,11 +529,26 @@ static const char view_header[] = "hull-nes view 2 256 240 rgb\n";
 static const char sound_header[] = "hull-nes sound 2 48000 2 s16le\n";
 
 static uint8_t viewers_held[PLAY_CLIENTS];
+static uint8_t viewers_tapped;      /* pressed since the last frame, let go or not */
 
 static void viewer_input(void *context, int i, const uint8_t *bytes, size_t length)
 {
 	(void)context;
 	viewers_held[i] = bytes[length - 1];
+	for (size_t k = 0; k < length; k++)
+		viewers_tapped |= bytes[k];
+}
+
+/* Pad 1 for this frame, as the viewers have it. */
+static uint8_t viewers_pad(void)
+{
+	static const uint16_t pairs[2] = { NES_UP | NES_DOWN, NES_LEFT | NES_RIGHT };
+	uint16_t held = 0, tapped = viewers_tapped;
+
+	for (int i = 0; i < PLAY_CLIENTS; i++)
+		held |= viewers_held[i];
+	viewers_tapped = 0;
+	return (uint8_t)play_pad(held, tapped, pairs);
 }
 
 static void viewer_gone(void *context, int i)
@@ -661,6 +676,10 @@ static int play(nes *m, long frames, const char *screenshot, battery *save, cons
 		return 1;
 	}
 	SDL_RenderSetLogicalSize(renderer, 256, 240);
+	/* Run unseen, as under a viewer, the window is SDL's dummy: nothing is
+	 * drawn on it, which took half of each frame, and slept as a screen's
+	 * refresh would, with the frame's keys already read. */
+	const int seen = strcmp(SDL_GetCurrentVideoDriver(), "dummy") != 0;
 
 	/* Sound where a device opens, the core's 48 kHz stereo mix queued a
 	 * frame at a time; with none the game plays on silent. */
@@ -688,7 +707,6 @@ static int play(nes *m, long frames, const char *screenshot, battery *save, cons
 	double next = (double)SDL_GetPerformanceCounter() / frequency;
 	int status = 0;
 	long count = 0;
-	uint8_t viewed = 0;
 	for (int running = 1; running && (frames <= 0 || count < frames); count++) {
 		SDL_Event event;
 		while (SDL_PollEvent(&event))
@@ -702,7 +720,7 @@ static int play(nes *m, long frames, const char *screenshot, battery *save, cons
 		                         | (keys[SDL_SCANCODE_DOWN] ? NES_DOWN : 0)
 		                         | (keys[SDL_SCANCODE_LEFT] ? NES_LEFT : 0)
 		                         | (keys[SDL_SCANCODE_RIGHT] ? NES_RIGHT : 0));
-		nes_input(m, 0, (uint8_t)(held | viewed));
+		nes_input_now(m, 0, (uint8_t)(held | viewers_pad()));
 		play_control_poll(&controls, control_answer, NULL);
 		if (nes_frame(m, why, sizeof why) < 0) {
 			fprintf(stderr, "hull-nes: the machine stopped: %s\n", why);
@@ -718,9 +736,6 @@ static int play(nes *m, long frames, const char *screenshot, battery *save, cons
 				rgb[3 * i + 2] = (uint8_t)picture[i];
 			}
 			play_view_frame(&views, rgb, played);
-			viewed = 0;
-			for (int i = 0; i < PLAY_CLIENTS; i++)
-				viewed |= viewers_held[i];
 		}
 		if (count % 300 == 299)       /* about five seconds */
 			battery_write(m, save);
@@ -734,14 +749,16 @@ static int play(nes *m, long frames, const char *screenshot, battery *save, cons
 			if (SDL_GetQueuedAudioSize(speaker) < 48000u * 4u / 5u)
 				SDL_QueueAudio(speaker, samples, (Uint32)(n * sizeof samples[0]));
 		}
-		SDL_UpdateTexture(texture, NULL, picture, 256 * (int)sizeof picture[0]);
-		SDL_RenderClear(renderer);
-		SDL_RenderCopy(renderer, texture, NULL, NULL);
-		SDL_RenderPresent(renderer);
+		if (seen) {
+			SDL_UpdateTexture(texture, NULL, picture, 256 * (int)sizeof picture[0]);
+			SDL_RenderClear(renderer);
+			SDL_RenderCopy(renderer, texture, NULL, NULL);
+			SDL_RenderPresent(renderer);
+		}
 		next += period;
 		double now = (double)SDL_GetPerformanceCounter() / frequency;
 		if (next > now)
-			SDL_Delay((Uint32)((next - now) * 1000.0));
+			play_view_wait(&views, next - now);
 		else if (now - next > 0.25)
 			next = now;      /* fallen behind: start the pacing again */
 	}

@@ -80,6 +80,16 @@ int play_view_open(play_view *v, const char *program, const char *path, const ch
 /* This frame offered: viewers taken, what they wrote handed on, and the
  * frame sent to those that have finished the last, if it changed. */
 void play_view_frame(play_view *v, const uint8_t *frame, uint64_t number);
+/* The rest of a frame's time, `seconds`, waited out with the viewers in
+ * hand rather than asleep: what they write handed on as it comes, so the
+ * next frame has the newest, and what is left of a frame, where a socket
+ * did not take it whole, sent as soon as it does. */
+void play_view_wait(play_view *v, double seconds);
+/* A pad for one frame: the buttons held, and those `tapped`, pressed and
+ * let go since the last, so a tap shorter than a frame, or one whose two
+ * bytes came together over ssh, is still a press. `pairs`: the two pairs
+ * of opposite directions, of which a tap gives way to what is held. */
+uint16_t play_pad(uint16_t held, uint16_t tapped, const uint16_t pairs[2]);
 void play_view_close(play_view *v);
 
 /* A control socket: one request a connection, a line, answered with a

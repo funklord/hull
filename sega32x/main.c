@@ -926,6 +926,7 @@ static const char sound_header[] = "hull-32x sound 2 44100 2 s16le\n";
 
 static uint8_t viewers_low[PLAY_CLIENTS];
 static uint8_t viewers_high[PLAY_CLIENTS];
+static uint16_t viewers_tapped;     /* pressed since the last frame, let go or not */
 
 static void viewer_input(void *context, int i, const uint8_t *bytes, size_t length)
 {
@@ -935,7 +936,20 @@ static void viewer_input(void *context, int i, const uint8_t *bytes, size_t leng
 			viewers_high[i] = bytes[k] & 0x1Fu;
 		else
 			viewers_low[i] = bytes[k] & 0x7Fu;
+		viewers_tapped |= (uint16_t)(viewers_low[i] | viewers_high[i] << 7);
 	}
+}
+
+/* Pad 1 for this frame, as the viewers have it. */
+static uint16_t viewers_pad(void)
+{
+	static const uint16_t pairs[2] = { 0x003, 0x00C };
+	uint16_t held = 0, tapped = viewers_tapped;
+
+	for (int i = 0; i < PLAY_CLIENTS; i++)
+		held |= (uint16_t)(viewers_low[i] | viewers_high[i] << 7);
+	viewers_tapped = 0;
+	return play_pad(held, tapped, pairs);
 }
 
 static void viewer_gone(void *context, int i)
@@ -968,7 +982,6 @@ static int play(const char *rom, long frames, const char *shot, const char *view
 	SDL_AudioDeviceID speaker = 0;
 	int               status = 0;
 	long              count = 0;
-	uint16_t          viewed = 0;
 	struct sigaction  term;
 
 	play_sound_open(&sounds, "hull-32x", sound, sound_header);
@@ -995,6 +1008,10 @@ static int play(const char *rom, long frames, const char *shot, const char *view
 		return 1;
 	}
 	SDL_RenderSetLogicalSize(renderer, FB_W, FB_H);
+	/* Run unseen, as under a viewer, the window is SDL's dummy: nothing is
+	 * drawn on it, which took half of each frame, and slept as a screen's
+	 * refresh would, with the frame's keys already read. */
+	const int seen = strcmp(SDL_GetCurrentVideoDriver(), "dummy") != 0;
 	if (SDL_InitSubSystem(SDL_INIT_AUDIO) == 0) {
 		SDL_AudioSpec want, have;
 
@@ -1035,7 +1052,7 @@ static int play(const char *rom, long frames, const char *shot, const char *view
 			                         (keys[SDL_SCANCODE_Z] ? 0x040 : 0) | (keys[SDL_SCANCODE_RETURN] ? 0x080 : 0) |
 			                         (keys[SDL_SCANCODE_D] ? 0x100 : 0) | (keys[SDL_SCANCODE_S] ? 0x200 : 0) |
 			                         (keys[SDL_SCANCODE_A] ? 0x400 : 0) |
-			                         (keys[SDL_SCANCODE_LSHIFT] || keys[SDL_SCANCODE_RSHIFT] ? 0x800 : 0) | viewed);
+			                         (keys[SDL_SCANCODE_LSHIFT] || keys[SDL_SCANCODE_RSHIFT] ? 0x800 : 0) | viewers_pad());
 			play_control_poll(&controls, control_answer, NULL);
 			run_frame();
 			played++;      /* the streams' clock: a picture and its sound share it */
@@ -1044,22 +1061,21 @@ static int play(const char *rom, long frames, const char *shot, const char *view
 				picture[i] = (uint32_t)rgb[3 * i] << 16 | (uint32_t)rgb[3 * i + 1] << 8 | rgb[3 * i + 2];
 			if (views.listener >= 0) {
 				play_view_frame(&views, rgb, played);
-				viewed = 0;
-				for (int i = 0; i < PLAY_CLIENTS; i++)
-					viewed |= (uint16_t)(viewers_low[i] | viewers_high[i] << 7);
 			}
 			if (sample_count > 0)
 				play_sound_frame(&sounds, samples, (size_t)sample_count * 2u, played);
 			if (speaker && sample_count > 0 && SDL_GetQueuedAudioSize(speaker) < 44100u * 4u / 5u)
 				SDL_QueueAudio(speaker, samples, (Uint32)sample_count * 4u);
-			SDL_UpdateTexture(texture, NULL, picture, FB_W * (int)sizeof picture[0]);
-			SDL_RenderClear(renderer);
-			SDL_RenderCopy(renderer, texture, NULL, NULL);
-			SDL_RenderPresent(renderer);
+			if (seen) {
+				SDL_UpdateTexture(texture, NULL, picture, FB_W * (int)sizeof picture[0]);
+				SDL_RenderClear(renderer);
+				SDL_RenderCopy(renderer, texture, NULL, NULL);
+				SDL_RenderPresent(renderer);
+			}
 			next += period;
 			now = (double)SDL_GetPerformanceCounter() / frequency;
 			if (next > now)
-				SDL_Delay((Uint32)((next - now) * 1000.0));
+				play_view_wait(&views, next - now);
 			else if (now - next > 0.25)
 				next = now;
 		}

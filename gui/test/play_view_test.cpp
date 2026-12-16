@@ -13,6 +13,7 @@
 #include <QElapsedTimer>
 #include <QFile>
 #include <QKeyEvent>
+#include <QPaintEvent>
 #include <QTemporaryDir>
 #include <QThread>
 
@@ -87,6 +88,13 @@ int main(int argc, char **argv)
 		for (int i = 0; i < 320 * 240; i++)
 			frame.write("\x11\x22\x33", 3);
 	}
+	{
+		QFile frame(dir.filePath("frame4"));
+		frame.open(QIODevice::WriteOnly);
+		frame.write("\x08\0\0\0\0\0\0\0", 8);
+		for (int i = 0; i < 256 * 240; i++)
+			frame.write("\x44\x55\x66", 3);
+	}
 	/* hull exec ID -- view: the header, the frame, then what it is sent
 	 * kept in a file named for the id, until it is killed. */
 	const QString hull = dir.filePath("hull");
@@ -109,6 +117,13 @@ int main(int argc, char **argv)
 		                            "  printf 'hull-genesis view 2 320 240 rgb\\n'\n"
 		                            "  cat '%1/frame3'\n"
 		                            "  exec cat > '%1/sent.'\"$2\" ;;\n"
+		                            "two*)\n"
+		                            "  [ \"$1 $3 $4\" = 'exec -- view' ] || exec sleep 30\n"
+		                            "  printf 'hull-nes view 2 256 240 rgb\\n'\n"
+		                            "  cat '%1/frame'\n"
+		                            "  sleep 1\n"
+		                            "  cat '%1/frame4'\n"
+		                            "  exec sleep 30 ;;\n"
 		                            "bad*)\n"
 		                            "  printf 'hull-nes view 2 999 240 rgb\\n'\n"
 		                            "  exec sleep 30 ;;\n"
@@ -325,6 +340,37 @@ int main(int argc, char **argv)
 		view.show();
 		key(&view, QEvent::KeyPress, Qt::Key_Escape);
 		check(!view.isVisible(), "a window of its own, Escape closes it");
+	}
+
+	/* A frame after the first draws the picture's own rectangle alone,
+	 * black still around it: 256 x 240 in the middle of 400 x 300. */
+	{
+		struct : QObject {
+			QRegion last;
+			bool eventFilter(QObject *, QEvent *event) override
+			{
+				if (event->type() == QEvent::Paint)
+					last = static_cast<QPaintEvent *>(event)->region();
+				return false;
+			}
+		} paints;
+		play_view view(hull, QStringLiteral("two"));
+		QString   why;
+
+		view.resize(400, 300);
+		view.installEventFilter(&paints);
+		view.open(&why);
+		view.show();
+		check(wait_for([&] { return view.frames() == 1; }, 5000), "the first of two frames is read");
+		wait_for([] { return false; }, 200);
+		check(wait_for([&] { return view.frames() == 2; }, 5000), "and the second");
+		wait_for([] { return false; }, 100);
+		check(paints.last == QRegion(72, 30, 256, 240), "only the picture is drawn again");
+		const QImage whole = view.grab().toImage();
+		check(whole.pixelColor(72, 30) == QColor(0x44, 0x55, 0x66)
+		      && whole.pixelColor(327, 269) == QColor(0x44, 0x55, 0x66), "the second picture from corner to corner");
+		check(whole.pixelColor(71, 30) == QColor(Qt::black) && whole.pixelColor(328, 269) == QColor(Qt::black)
+		      && whole.pixelColor(0, 0) == QColor(Qt::black), "and black around it");
 	}
 
 	/* A header that is not a view's it knows ends the view. */

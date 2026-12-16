@@ -121,6 +121,10 @@ const nes_header *nes_header_of(const nes *machine);
 /* The buttons held on controller `port` (0 or 1), applied at the next
  * frame boundary: respec's input is a frame-keyed script. */
 void nes_input(nes *machine, unsigned port, uint8_t buttons);
+/* The same, applied now: for playing (hull-nes --window), where the
+ * boundary nes_frame stops at has just taken the buttons of the frame to
+ * come, and nes_input's would be a frame late. */
+void nes_input_now(nes *machine, unsigned port, uint8_t buttons);
 
 /* --- advancing: by instruction, by frame, or to an absolute cycle -------- */
 

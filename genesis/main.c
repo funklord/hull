@@ -1263,6 +1263,7 @@ static const char sound_header[] = "hull-genesis sound 2 44100 2 s16le\n";
 /* Each viewer's pad 1, its two halves (genesis/main.c's head). */
 static uint8_t viewers_low[PLAY_CLIENTS];
 static uint8_t viewers_high[PLAY_CLIENTS];
+static uint16_t viewers_tapped;     /* pressed since the last frame, let go or not */
 
 static void viewer_input(void *context, int i, const uint8_t *bytes, size_t length)
 {
@@ -1272,7 +1273,20 @@ static void viewer_input(void *context, int i, const uint8_t *bytes, size_t leng
 			viewers_high[i] = bytes[k] & 0x1Fu;
 		else
 			viewers_low[i] = bytes[k] & 0x7Fu;
+		viewers_tapped |= (uint16_t)(viewers_low[i] | viewers_high[i] << 7);
 	}
+}
+
+/* Pad 1 for this frame, as the viewers have it. */
+static uint16_t viewers_pad(void)
+{
+	static const uint16_t pairs[2] = { INPUT_UP | INPUT_DOWN, INPUT_LEFT | INPUT_RIGHT };
+	uint16_t held = 0, tapped = viewers_tapped;
+
+	for (int i = 0; i < PLAY_CLIENTS; i++)
+		held |= (uint16_t)(viewers_low[i] | viewers_high[i] << 7);
+	viewers_tapped = 0;
+	return play_pad(held, tapped, pairs);
 }
 
 static void viewer_gone(void *context, int i)
@@ -1318,7 +1332,6 @@ static int play(const char *rom, long frames, const char *screenshot, const char
 	SDL_AudioDeviceID speaker = 0;
 	int               status = 0;
 	long              count = 0;
-	uint16_t          viewed = 0;
 
 	/* A socket that cannot be served costs the views, not the game. */
 	play_sound_open(&sounds, "hull-genesis", sound, sound_header);
@@ -1349,6 +1362,10 @@ static int play(const char *rom, long frames, const char *screenshot, const char
 		return 1;
 	}
 	SDL_RenderSetLogicalSize(renderer, VIEW_W, VIEW_H);
+	/* Run unseen, as under a viewer, the window is SDL's dummy: nothing is
+	 * drawn on it, which took half of each frame, and slept as a screen's
+	 * refresh would, with the frame's keys already read. */
+	const int seen = strcmp(SDL_GetCurrentVideoDriver(), "dummy") != 0;
 	/* Sound where a device opens, the core's 44.1 kHz stereo mix queued a
 	 * frame at a time; with none the game plays on silent. */
 	if (SDL_InitSubSystem(SDL_INIT_AUDIO) == 0) {
@@ -1400,7 +1417,7 @@ static int play(const char *rom, long frames, const char *screenshot, const char
 			                  (keys[SDL_SCANCODE_A] ? INPUT_X : 0) | (keys[SDL_SCANCODE_S] ? INPUT_Y : 0) |
 			                  (keys[SDL_SCANCODE_D] ? INPUT_Z : 0) |
 			                  (keys[SDL_SCANCODE_LSHIFT] || keys[SDL_SCANCODE_RSHIFT] ? INPUT_MODE : 0));
-			pad_held[0] = (uint16_t)(held | viewed);
+			pad_held[0] = (uint16_t)(held | viewers_pad());
 			play_control_poll(&controls, control_answer, NULL);
 			system_frame_gen(0);
 			frames_master += mcycles_vdp;
@@ -1414,23 +1431,22 @@ static int play(const char *rom, long frames, const char *screenshot, const char
 					rgb[3 * i + 2] = (uint8_t)picture[i];
 				}
 				play_view_frame(&views, rgb, played);
-				viewed = 0;
-				for (int i = 0; i < PLAY_CLIENTS; i++)
-					viewed |= (uint16_t)(viewers_low[i] | viewers_high[i] << 7);
 			}
 			if (n > 0)
 				play_sound_frame(&sounds, samples, (size_t)n * 2u, played);
 			/* Behind by more than a fifth of a second: drop, not lag. */
 			if (speaker && n > 0 && SDL_GetQueuedAudioSize(speaker) < 44100u * 4u / 5u)
 				SDL_QueueAudio(speaker, samples, (Uint32)((size_t)n * 4u));
-			SDL_UpdateTexture(texture, NULL, picture, VIEW_W * (int)sizeof picture[0]);
-			SDL_RenderClear(renderer);
-			SDL_RenderCopy(renderer, texture, NULL, NULL);
-			SDL_RenderPresent(renderer);
+			if (seen) {
+				SDL_UpdateTexture(texture, NULL, picture, VIEW_W * (int)sizeof picture[0]);
+				SDL_RenderClear(renderer);
+				SDL_RenderCopy(renderer, texture, NULL, NULL);
+				SDL_RenderPresent(renderer);
+			}
 			next += period;
 			now = (double)SDL_GetPerformanceCounter() / frequency;
 			if (next > now)
-				SDL_Delay((Uint32)((next - now) * 1000.0));
+				play_view_wait(&views, next - now);
 			else if (now - next > 0.25)
 				next = now;      /* fallen behind: the pacing starts again */
 		}

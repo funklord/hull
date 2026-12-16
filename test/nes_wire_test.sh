@@ -174,6 +174,8 @@ for step in sys.argv[2:]:
 		while seen not in (step[6:], 'short'):
 			seen = frame()
 		print(seen)
+	elif step == 'tap':
+		s.send(b'\x01\x00')
 	elif step == 'close':
 		s.close()
 		break
@@ -195,6 +197,9 @@ check "and let go, is let go" "$(printf '%s\n' "$out" | sed -n 4p)" '^64b0ff$'
 out=$(timeout 20 python3 -I "$dir/view.py" "$dir/view.sock" until=64b0ff 1 read close 2>&1)
 out=$(timeout 20 python3 -I "$dir/view.py" "$dir/view.sock" until=64b0ff 2>&1)
 check "a viewer that goes holding a button lets it go" "$(printf '%s\n' "$out" | tail -n 1)" '^64b0ff$'
+# Pressed and let go in one write, as ssh may bring them together.
+out=$(timeout 20 python3 -I "$dir/view.py" "$dir/view.sock" until=64b0ff tap read read 2>&1)
+check "a tap shorter than a frame is still pressed" "$(printf '%s\n' "$out" | tail -n 2 | tr '\n' ' ')" '^b53120 64b0ff $'
 kill -TERM "$pid" 2>/dev/null
 wait "$pid"
 check "the socket is removed when the game ends" "$(ls "$dir"/view.sock 2>&1)" 'No such file'

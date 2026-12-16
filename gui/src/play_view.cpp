@@ -4,6 +4,7 @@
 
 #include <QApplication>
 #include <QKeyEvent>
+#include <QPaintEvent>
 #include <QPainter>
 #include <QProcess>
 #include <QTimer>
@@ -300,9 +301,9 @@ void play_view::read_sound()
 			 * rate. */
 			if (speaker == nullptr)
 				opened = (terminal_stream = Qtty::audio_open(int(rate), 2)) != 0;
-			else
 #endif
-			opened = open_speaker(static_cast<snd_pcm_t *>(speaker), rate);
+			if (speaker != nullptr)
+				opened = open_speaker(static_cast<snd_pcm_t *>(speaker), rate);
 			sound_rate = rate;
 		}
 		if (!opened) {
@@ -328,11 +329,10 @@ void play_view::read_sound()
 			break;
 		const char *pcm_bytes = heard.constData() + at + 12;
 #ifdef HULL_QTTY
-		if (speaker == nullptr) {
+		if (speaker == nullptr)
 			Qtty::audio_write(terminal_stream, QByteArray::fromRawData(pcm_bytes, qsizetype(count) * 4));
-		} else
 #endif
-		if (count > 0) {
+		if (speaker != nullptr && count > 0) {
 			auto             *pcm = static_cast<snd_pcm_t *>(speaker);
 			snd_pcm_sframes_t queued = 0;
 
@@ -402,25 +402,43 @@ void play_view::read_frames()
  * read"). The frame number stays the streams' common clock. */
 void play_view::show_picture(const QImage &image, quint64 number)
 {
+	const bool same = !frame.isNull() && frame.size() == image.size();
+
 	shown_frame = number;
 	frame = image;
 	drawn++;
-	update();
+	/* The picture alone, the black around it as it was: at a desktop's
+	 * full size that is more than half of each frame's drawing. A
+	 * terminal's frame is qtty's to compare, whole. */
+	if (same && !qApp->property("hull_tui").toBool())
+		update(picture_rect());
+	else
+		update();
 }
 
-void play_view::paintEvent(QPaintEvent *)
+/* Where the picture goes: the largest whole multiple that fits, else the
+ * largest fit, so the machine's pixels stay square and sharp where they
+ * can. */
+QRect play_view::picture_rect() const
+{
+	const int   whole = qMin(width() / frame.width(), height() / frame.height());
+	const QSize size = whole >= 1 ? frame.size() * whole : frame.size().scaled(this->size(), Qt::KeepAspectRatio);
+
+	return QRect(QPoint((width() - size.width()) / 2, (height() - size.height()) / 2), size);
+}
+
+void play_view::paintEvent(QPaintEvent *event)
 {
 	QPainter painter(this);
 
-	painter.fillRect(rect(), Qt::black);
-	if (frame.isNull())
+	if (frame.isNull()) {
+		painter.fillRect(rect(), Qt::black);
 		return;
-	/* The largest whole multiple that fits, else the largest fit: the
-	 * machine's pixels stay square and sharp where they can. */
-	const int whole = qMin(width() / frame.width(), height() / frame.height());
-	QSize     size = whole >= 1 ? frame.size() * whole : frame.size().scaled(this->size(), Qt::KeepAspectRatio);
-	QRect     at(QPoint((width() - size.width()) / 2, (height() - size.height()) / 2), size);
+	}
+	const QRect at = picture_rect();
 
+	for (const QRect &border : QRegion(event->rect()).subtracted(at))
+		painter.fillRect(border, Qt::black);
 	painter.drawImage(at, frame);
 }
 
