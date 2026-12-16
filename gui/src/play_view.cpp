@@ -213,9 +213,15 @@ play_view::~play_view()
 bool play_view::open(QString *why)
 {
 	view = new QProcess(this);
-	view->setStandardErrorFile(QProcess::nullDevice());
 	connect(view, &QProcess::readyReadStandardOutput, this, &play_view::read_frames);
-	connect(view, &QProcess::finished, this, &play_view::ended);
+	connect(view, &QProcess::readyReadStandardError, this, [this]() {
+		said = (said + QString::fromLocal8Bit(view->readAllStandardError())).right(2000);
+	});
+	connect(view, &QProcess::finished, this, [this]() {
+		if (said.trimmed().isEmpty())
+			said = tr("%1 gave no picture").arg(id);
+		emit ended();
+	});
 	view->start(hull, { QStringLiteral("exec"), id, QStringLiteral("--"), QStringLiteral("view") });
 	if (!view->waitForStarted(5000)) {
 		if (why != nullptr)
@@ -259,6 +265,20 @@ void play_view::listen_to_terminal()
 #endif
 }
 
+/* 100 ms of buffer, playing from sound_start_ms of it on: ALSA's own
+ * start, a full buffer, is later than the sound is ever let get. */
+static bool open_speaker(snd_pcm_t *pcm, unsigned rate)
+{
+	snd_pcm_sw_params_t *sw;
+
+	if (snd_pcm_set_params(pcm, SND_PCM_FORMAT_S16_LE, SND_PCM_ACCESS_RW_INTERLEAVED, 2, rate, 1, 100000) != 0)
+		return false;
+	snd_pcm_sw_params_alloca(&sw);
+	return snd_pcm_sw_params_current(pcm, sw) == 0 &&
+	       snd_pcm_sw_params_set_start_threshold(pcm, sw, rate * play_view::sound_start_ms / 1000) == 0 &&
+	       snd_pcm_sw_params(pcm, sw) == 0;
+}
+
 void play_view::read_sound()
 {
 	heard += listen->readAllStandardOutput();
@@ -282,10 +302,7 @@ void play_view::read_sound()
 				opened = (terminal_stream = Qtty::audio_open(int(rate), 2)) != 0;
 			else
 #endif
-			/* 60 ms of buffer: room for the frames' own jitter, and
-			 * little lag behind the picture. */
-			opened = snd_pcm_set_params(static_cast<snd_pcm_t *>(speaker), SND_PCM_FORMAT_S16_LE,
-			                            SND_PCM_ACCESS_RW_INTERLEAVED, 2, rate, 1, 60000) == 0;
+			opened = open_speaker(static_cast<snd_pcm_t *>(speaker), rate);
 			sound_rate = rate;
 		}
 		if (!opened) {
@@ -298,8 +315,8 @@ void play_view::read_sound()
 	/* Each whole block given out as it comes: the picture is never held
 	 * for it (a game wants its picture now, the controls answering in
 	 * it). On a desktop the sound is kept close behind the picture
-	 * instead: a block is dropped while ALSA already holds more than
-	 * three frames, 50 ms, rather than let the sound drift later and
+	 * instead: a block is dropped where the device is playing and holds
+	 * sound_limit_ms already, rather than let the sound drift later and
 	 * later. A terminal's own buffer is its lag. */
 	qsizetype at = 0;
 	while (heard.size() - at >= 12) {
@@ -319,7 +336,8 @@ void play_view::read_sound()
 			auto             *pcm = static_cast<snd_pcm_t *>(speaker);
 			snd_pcm_sframes_t queued = 0;
 
-			if (snd_pcm_delay(pcm, &queued) == 0 && queued > sound_rate / 20) {
+			if (snd_pcm_delay(pcm, &queued) == 0 &&
+			    !takes_sound(snd_pcm_state(pcm) == SND_PCM_STATE_RUNNING, queued, sound_rate)) {
 				sound_dropped++;
 			} else {
 				snd_pcm_sframes_t wrote = snd_pcm_writei(pcm, pcm_bytes, count);

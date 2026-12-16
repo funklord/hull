@@ -39,14 +39,26 @@ public:
 	/* For tests: frames drawn, pad 1 as last sent, the picture, and
 	 * whether its sound is asked for (on a desktop, not under qtty). */
 	int          frames() const { return drawn; }
-	/* For tests: sound blocks dropped on a desktop, its speaker holding
-	 * more than three frames already. */
+	/* A desktop's speaker: it plays once it holds sound_start_ms, and a
+	 * block is given it unless it is playing and holds sound_limit_ms.
+	 * One not playing yet is always given more, or it never would: 0.90-035
+	 * dropped at 50 ms what had to reach 64 ms to start, and was silent. */
+	static constexpr unsigned sound_start_ms = 40;
+	static constexpr unsigned sound_limit_ms = 80;
+	static bool takes_sound(bool playing, qint64 queued, unsigned rate)
+	{
+		return !playing || queued <= qint64(rate) * sound_limit_ms / 1000;
+	}
+	/* For tests: sound blocks dropped on a desktop. */
 	int          sound_drops() const { return sound_dropped; }
 	quint16      pad() const { return sent; }
 	quint8       stick() const { return stick_sent; }
 	QImage       picture() const { return frame; }
 	bool         hearing() const { return listen != nullptr; }
 	machine_kind kind() const { return machine; }
+	/* Why the view ended having shown nothing, hull's own words for it --
+	 * the machine is not running, most often -- or empty. */
+	QString      refusal() const { return drawn > 0 ? QString() : said; }
 	/* What a machine's keyboard is, for the window that shows it. */
 	static QString keys_note(const QString &engine);
 
@@ -76,6 +88,7 @@ private:
 	QString      hull;
 	QString      id;
 	QProcess    *view = nullptr;
+	QString      said;            /* the view's stderr, for refusal() */
 	QByteArray   pending;
 	bool         headed = false;
 	machine_kind machine = unknown;

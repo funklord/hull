@@ -329,7 +329,8 @@ void main_window::build_actions()
 	terminal_action = new QAction(QStringLiteral("Terminal"), this);
 	terminal_action->setIcon(themed_icon(QStringLiteral("utilities-terminal"), QStringLiteral("terminal")));
 	terminal_action->setShortcut(QKeySequence(QStringLiteral("F7")));
-	terminal_action->setToolTip(QStringLiteral("A shell in the machine: hull exec -t ID /bin/sh"));
+	terminal_action->setToolTip(tr("A shell in the machine, hull exec -t ID /bin/sh; a console's game, "
+	                               "played on a terminal"));
 	connect(terminal_action, &QAction::triggered, this, &main_window::open_terminal);
 	screen_action = new QAction(QStringLiteral("Screen"), this);
 	screen_action->setIcon(themed_icon(QStringLiteral("video-display"), QStringLiteral("screen")));
@@ -2515,9 +2516,22 @@ void main_window::open_terminal()
 	if (i < 0 || i >= rows.size() || !rows[i].is_held)
 		return;
 	const QString id = rows[i].id;
-	const QString script = QStringLiteral(
-	    "\"$0\" exec -t \"$1\" /bin/sh || { echo; echo 'press Enter to close'; read x; }");
-	const QStringList shell = { QStringLiteral("/bin/sh"), QStringLiteral("-c"), script, hull, id };
+	/* A played console has no shell: a terminal on it is its game, drawn
+	 * there as `ssh NAME.hull` draws it -- on this one, what F8 opens. */
+	const QString engine = rows[i].held.engine;
+	const bool    played = engine == QStringLiteral("nes") || engine == QStringLiteral("genesis") ||
+	                    engine == QStringLiteral("apple2");
+
+	if (played && on_terminal()) {
+		open_screen();
+		return;
+	}
+	const QString script =
+	    (played ? QStringLiteral("\"$2\" --hull \"$0\" --tui --play \"$1\"")
+	            : QStringLiteral("\"$0\" exec -t \"$1\" /bin/sh")) +
+	    QStringLiteral(" || { echo; echo 'press Enter to close'; read x; }");
+	const QStringList shell = { QStringLiteral("/bin/sh"), QStringLiteral("-c"), script, hull, id,
+		                    QCoreApplication::applicationFilePath() };
 
 	if (on_terminal()) {
 #ifdef HULL_QTTY
@@ -2529,6 +2543,10 @@ void main_window::open_terminal()
 
 	if (!qEnvironmentVariableIsEmpty("TERMINAL"))
 		candidates << qEnvironmentVariable("TERMINAL");
+	/* A game wants a terminal that draws pictures and plays sound, which
+	 * BeerSSH does; another draws it in coloured blocks, silent. */
+	if (played)
+		candidates << QStringLiteral("beerssh");
 	candidates << QStringLiteral("x-terminal-emulator") << QStringLiteral("xterm");
 	for (const QString &candidate : candidates) {
 		const QString found = QStandardPaths::findExecutable(candidate);

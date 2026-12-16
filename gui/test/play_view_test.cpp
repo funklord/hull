@@ -17,6 +17,7 @@
 #include <QThread>
 
 #include <cstdio>
+#include <utility>
 
 static int cases;
 static int failures;
@@ -123,6 +124,39 @@ int main(int argc, char **argv)
 		                            "cat '%1/frame'\n"
 		                            "exec cat > '%1/sent.'\"$2\"\n").arg(dir.path()).toUtf8());
 		script.setPermissions(QFile::ReadOwner | QFile::WriteOwner | QFile::ExeOwner);
+	}
+
+	/* The speaker's queue, a second of frames at each program's own block
+	 * sizes -- a NES's 804 and 805, not 800, were what never started --
+	 * given at their own rate, then a tenth faster: playing within three
+	 * blocks, never dry, never past the limit and a block. */
+	for (const auto &feed : { std::pair<unsigned, int>{ 48000, 800 }, { 48000, 805 }, { 48000, 960 },
+	                          { 44100, 735 }, { 44100, 737 }, { 44100, 882 } }) {
+		for (const double played_share : { 1.0, 0.9 }) {
+			const unsigned rate = feed.first;
+			const int      block = feed.second;
+			double         queued = 0, most = 0;
+			bool           playing = false, dry = false;
+			int            started = -1, dropped = 0;
+
+			for (int i = 0; i < 600; i++) {
+				if (play_view::takes_sound(playing, qint64(queued), rate))
+					queued += block;
+				else
+					dropped++;
+				if (!playing && queued >= rate * play_view::sound_start_ms / 1000) {
+					playing = true;
+					started = i;
+				}
+				most = qMax(most, queued);
+				if (playing)
+					queued -= block * played_share;
+				dry = dry || queued < 0;
+			}
+			check(started >= 0 && started <= 3 && !dry, "the speaker starts on its sound and is kept fed");
+			check(most <= rate * play_view::sound_limit_ms / 1000.0 + block && (played_share < 1) == (dropped > 0),
+			      "its lag bounded, a block dropped only where it grows");
+		}
 	}
 
 	/* A desktop's: releases reported. */

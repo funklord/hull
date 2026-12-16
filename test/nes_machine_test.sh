@@ -335,8 +335,24 @@ PY
 	check "and is let go when it is not typed" "$was $after" "^$was $was\$"
 	out=$(XDG_RUNTIME_DIR=$door_run timeout 10 "$hull" ps 2>&1)
 	check "leaving it leaves the game running" "$out" "^$id .* nes .*running"
+	# hull ssh, as anyone would: the user logged in and the host key the
+	# one hull pins -- this ssh adds an identity and nothing of either.
+	mkdir -p "$dir/sshbin"
+	cat > "$dir/sshbin/ssh" <<WRAP
+#!/bin/sh
+exec "$(command -v ssh)" -F /dev/null -i "$dir/home/.ssh/id_ed25519" -o IdentitiesOnly=yes -o BatchMode=yes "\$@"
+WRAP
+	chmod +x "$dir/sshbin/ssh"
+	out=$(PATH=$dir/sshbin:$PATH XDG_DATA_HOME=$dir/data XDG_RUNTIME_DIR=$door_run \
+		timeout 40 python3 -I "$dir/tty.py" "$hull" ssh "$id" 2>&1)
+	check "hull ssh draws the game too" "$(printf '%s\n' "$out" | sed -n 's/^before //p')" "^$was\$"
 	XDG_RUNTIME_DIR=$door_run timeout 30 "$hull" stop "$id" > /dev/null 2>&1
 	wait "$doored"
+	# One not running: said, and failed, not a blank screen that closes.
+	out=$(XDG_RUNTIME_DIR=$door_run QT_QPA_PLATFORM=offscreen timeout 20 \
+		"$(dirname "$hull")/hull-gui" --hull "$hull" --play "$id" 2>&1; echo "status $?")
+	check "playing a machine that is not running says so" "$(printf '%s\n' "$out" | tr '\n' ' ')" \
+		"hull-gui: $id cannot be played: hull: .* status 1 \$"
 	tries=0
 	while [ -S "$door_run/hull/core.sock" ] && [ "$tries" -lt 50 ]; do tries=$((tries + 1)); sleep 0.2; done
 	case $door_run in

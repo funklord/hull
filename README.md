@@ -623,7 +623,7 @@ an instruction at a time and reads its whole state.
 | Scripted | `(command "GAME.nes" --frames 600 --screenshot end.ppm)`: played that long, its last picture written in the directory |
 | Mappers | NROM, MMC1, UxROM and CNROM are held by the tests; Mesen plays the rest |
 | Held to | nestest, instruction by instruction, and blargg's CPU and PPU timing ROMs (`make check-nes`) |
-| Over ssh | `(ssh true)`: `ssh NAME.hull` plays it on your terminal, drawn by hull-tui, Escape to leave; needs the host's sshd and hull-gui |
+| On a terminal | `(ssh true)`: `ssh NAME.hull` or `hull ssh NAME` plays it, drawn by hull-tui, Escape to leave; needs the host's sshd and hull-gui. hull-gui's Terminal (F7) does it here, in BeerSSH where that is installed, which draws pictures and plays sound |
 | Watched | `hull exec ID -- view` streams its frames and takes pad 1; hull-gui plays it in its Screen tab, F8 opens it as a window (the way in hull-tui), and `hull-gui --play ID` |
 | Chosen | hull-gui's Play a Game (Ctrl+G), or a ROM dropped on its window: a library of your game folders by the titles in the games' headers, zips read inside, searched; the machine made in `~/hull/NAME` with the game copied or unzipped beside it, and started |
 | Refused | network, volumes, ports, any other `hull exec` |

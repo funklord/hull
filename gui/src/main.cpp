@@ -219,12 +219,25 @@ int main(int argc, char **argv)
 		QObject::connect(&play, &play_view::ended, &application, &QApplication::quit);
 		play.setWindowTitle(parser.value(play_option));
 		play.setFocus();
+		int status;
 #ifdef HULL_QTTY
 		if (tui)
-			return Qtty::exec(application, play);
+			status = Qtty::exec(application, play);
+		else
 #endif
-		play.showMaximized();
-		return application.exec();
+		{
+			play.showMaximized();
+			status = application.exec();
+		}
+		/* Ended with nothing shown: said once the screen is the shell's
+		 * again, where a blank one that closed said nothing. */
+		if (!play.refusal().isEmpty()) {
+			fprintf(stderr, "hull-gui: %s cannot be played: %s\n",
+			        parser.value(play_option).toLocal8Bit().constData(),
+			        play.refusal().trimmed().toLocal8Bit().constData());
+			return 1;
+		}
+		return status;
 	}
 
 	main_window window(hull_program(parser.value(hull_option)));
