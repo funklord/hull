@@ -140,6 +140,11 @@ struct hull_machine {
 	char            *tmpfs[MAX_TMPFS];  /* (tmpfs ...), each a path in the machine */
 	char             tmpfs_options[MAX_TMPFS][48];
 	unsigned         tmpfs_count;
+	char            *scratch[HULL_MAX_SCRATCH];  /* (scratch ...)'s places, one tmpfs's */
+	unsigned         scratch_count;
+	char             scratch_size[24];
+	unsigned long long processes;  /* (processes N), or 0 */
+	unsigned         cpu_weight;   /* (cpu_weight N), or 0 */
 	char            *hostname;   /* or NULL */
 	char            *init;       /* (init PATH): the image's init, PID 1 once handed to */
 	char             binfmt[400]; /* a foreign arch's binfmt_misc registration, or "" */
@@ -354,6 +359,8 @@ static void cgroup_settle(const char *base)
 		cgroup_write(base, "cgroup.subtree_control", "-cpu");
 	if (cgroup_has(base, "cgroup.subtree_control", "memory"))
 		cgroup_write(base, "cgroup.subtree_control", "-memory");
+	if (cgroup_has(base, "cgroup.subtree_control", "pids"))
+		cgroup_write(base, "cgroup.subtree_control", "-pids");
 	if (cgroup_move(rest, base) == 0)
 		rmdir(rest);
 }
@@ -412,6 +419,8 @@ static void release(hull_machine *m)
 		free(m->sysctl[i]);
 	for (unsigned i = 0u; i < m->tmpfs_count; i++)
 		free(m->tmpfs[i]);
+	for (unsigned i = 0u; i < m->scratch_count; i++)
+		free(m->scratch[i]);
 	free(m->hostname);
 	free(m->init);
 	free(m->secrets);
@@ -863,6 +872,21 @@ static const char *read_plan(hull_machine *m, const hull_sexpr_doc *doc)
 		m->memory = bytes_of(source);
 		free(source);
 	}
+
+	if ((source = hull_access_value(doc, &machine, "processes")) != NULL) {
+		m->processes = strtoull(source, NULL, 10);
+		free(source);
+	}
+	if ((source = hull_access_value(doc, &machine, "cpu_weight")) != NULL) {
+		unsigned long long weight = strtoull(source, NULL, 10);
+
+		free(source);
+		if (weight > 10000ull)
+			return "(cpu_weight N) is from 1 to 10000, the host's own work being 100";
+		m->cpu_weight = (unsigned)weight;
+	}
+	m->scratch_count = hull_access_scratch(doc, &machine, m->scratch, m->scratch_size,
+	                                       sizeof m->scratch_size);
 
 	/* (network nat), or no (network ...), is a namespace of the machine's
 	 * own with pasta's NAT out, as passt's is a vm's and docker's bridge a
@@ -1331,6 +1355,38 @@ static void mount_tmpfs(const hull_machine *m, int holding, int report)
 	}
 }
 
+/* Whether `path` is in a (tmpfs ...) or a (scratch ...) place, memory of
+ * the machine's own, where what is made is not in the user's tree. */
+static int in_tmpfs(const hull_machine *m, const char *path)
+{
+	for (unsigned i = 0u; i < m->tmpfs_count; i++)
+		if (hull_access_within(path, m->tmpfs[i]))
+			return 1;
+	for (unsigned i = 0u; i < m->scratch_count; i++)
+		if (hull_access_within(path, m->scratch[i]))
+			return 1;
+	return 0;
+}
+
+/* (scratch ...): before the volumes where one lies in a place of its, as a
+ * tmpfs is, else over them. */
+static void mount_scratch(const hull_machine *m, int holding, int report)
+{
+	const char *failed;
+	int         holds = 0;
+
+	for (unsigned i = 0u; i < m->scratch_count; i++)
+		for (unsigned v = 0u; v < m->volume_count; v++)
+			holds |= hull_access_within(m->volume_guest[v], m->scratch[i]);
+	if (m->scratch_count == 0u || holds != holding)
+		return;
+	for (unsigned i = 0u; i < m->scratch_count && m->overlay; i++)
+		if (make_path(m->scratch[i]) != 0)
+			child_fail(report, m->scratch[i]);
+	if ((failed = hull_access_scratch_mount("", m->scratch, m->scratch_count, m->scratch_size)) != NULL)
+		child_fail(report, failed);
+}
+
 /* `tree` over `path`, a file of the machine's: made where it is absent or
  * a link and the root's writes are an overlay's, which a link's target
  * outside the machine would not be, and refused where the tree is the
@@ -1379,30 +1435,6 @@ static int write_file(const char *path, const char *text)
 	n = write(fd, text, strlen(text));
 	close(fd);
 	return n == (ssize_t)strlen(text) ? 0 : -1;
-}
-
-/* The flags a bind remount must keep, or the kernel refuses it in a user
- * namespace: they are locked by the mount the namespace was copied from. */
-static unsigned long locked_flags(const char *path)
-{
-	struct statvfs st;
-	unsigned long  flags = 0u;
-
-	if (statvfs(path, &st) != 0)
-		return 0u;
-	if (st.f_flag & ST_NOSUID)
-		flags |= MS_NOSUID;
-	if (st.f_flag & ST_NODEV)
-		flags |= MS_NODEV;
-	if (st.f_flag & ST_NOEXEC)
-		flags |= MS_NOEXEC;
-	if (st.f_flag & ST_NOATIME)
-		flags |= MS_NOATIME;
-	if (st.f_flag & ST_NODIRATIME)
-		flags |= MS_NODIRATIME;
-	if (st.f_flag & ST_RELATIME)
-		flags |= MS_RELATIME;
-	return flags;
 }
 
 /*
@@ -2584,15 +2616,20 @@ static void run_init(const hull_machine *m, uid_t uid, gid_t gid, int conn, int 
 		host_tree = open_tree(AT_FDCWD, "/", OPEN_TREE_CLONE | OPEN_TREE_CLOEXEC | AT_RECURSIVE);
 		if (host_tree < 0)
 			child_fail(report, "a copy of the host's / to pivot to");
+		/* And what is mounted beneath it, as a read-only volume's is:
+		 * the top alone left the host's /dev/shm, /boot and the rest
+		 * written through. */
 		if (m->readonly_root &&
-		    mount_setattr(host_tree, "", AT_EMPTY_PATH, &readonly, sizeof readonly) != 0)
+		    mount_setattr(host_tree, "", AT_EMPTY_PATH | AT_RECURSIVE, &readonly, sizeof readonly) != 0)
 			child_fail(report, "making the root read-only");
 	} else if (!m->overlay && mount(m->root, m->root, NULL, MS_BIND | MS_REC, NULL) != 0)
 		child_fail(report, "binding the root");
-	else if (m->readonly_root &&
-	         mount(NULL, m->root, NULL, MS_BIND | MS_REMOUNT | MS_RDONLY | locked_flags(m->root),
-	               NULL) != 0)
-		child_fail(report, "making the root read-only");
+	else if (m->readonly_root) {
+		struct mount_attr readonly = { .attr_set = MOUNT_ATTR_RDONLY };
+
+		if (mount_setattr(AT_FDCWD, m->root, AT_RECURSIVE, &readonly, sizeof readonly) != 0)
+			child_fail(report, "making the root read-only");
+	}
 	/* A volume that is a stack is staged in the machine's directory, on a
 	 * tmpfs of this namespace's, so that on the host it stays empty; the
 	 * stack holds its own clones of the layers and the upper, and so
@@ -2797,6 +2834,11 @@ static void run_init(const hull_machine *m, uid_t uid, gid_t gid, int conn, int 
 		else if (!host_root && m->device_count != 0u)
 			child_fail(report, "(devices ...) are bound into the machine's /dev, and its tree has "
 			                   "no /dev");
+		/* The host's is read-only with the rest of its /, and shared
+		 * memory is a program's to write: one of the machine's own. */
+		if (host_root && m->readonly_root && stat("dev/shm", &st) == 0 && S_ISDIR(st.st_mode) &&
+		    mount("tmpfs", "dev/shm", "tmpfs", MS_NOSUID | MS_NODEV, m->shm_options) != 0)
+			child_fail(report, "a /dev/shm of the machine's own");
 		if (syscall(SYS_pivot_root, ".", ".") != 0 || umount2(".", MNT_DETACH) != 0)
 			child_fail(report, "pivot_root");
 		if (chdir("/") != 0)
@@ -2814,6 +2856,7 @@ static void run_init(const hull_machine *m, uid_t uid, gid_t gid, int conn, int 
 	/* By path, as docker mounts: what a volume lies in before it, /run for
 	 * a secret at /run/secrets, the rest after. */
 	mount_tmpfs(m, 1, report);
+	mount_scratch(m, 1, report);
 	if (secrets >= 0 || ssh_tree >= 0) {
 		/* A tmpfs at /run for the material, hiding the dir's own /run (FHS
 		 * empties it each boot); a dir with no /run cannot have either. */
@@ -2831,9 +2874,9 @@ static void run_init(const hull_machine *m, uid_t uid, gid_t gid, int conn, int 
 		 * it would be made in the user's own tree, so it is refused,
 		 * naming it as the guest path. */
 		if (stat(m->volume_guest[i], &place) != 0 && errno == ENOENT) {
-			if (!m->overlay) {
+			if (!m->overlay && !in_tmpfs(m, m->volume_guest[i])) {
 				snprintf(step, sizeof step, "volume %s: the guest path is not in the machine, "
-				         "and is made only above an overlay", m->volume_guest[i]);
+				         "and is made only above an overlay or in a tmpfs", m->volume_guest[i]);
 				errno = ENOENT;
 				child_fail(report, step);
 			}
@@ -2890,6 +2933,7 @@ static void run_init(const hull_machine *m, uid_t uid, gid_t gid, int conn, int 
 			child_fail(report, m->sysctl[i]);
 	}
 	mount_tmpfs(m, 0, report);
+	mount_scratch(m, 0, report);
 	if (secrets >= 0) {
 		if (mkdir("/run/hull/secrets", 0700) != 0 ||
 		    move_mount(secrets, "", AT_FDCWD, "/run/hull/secrets", MOVE_MOUNT_F_EMPTY_PATH) != 0)
@@ -3043,6 +3087,7 @@ static int read_full(int fd, void *bytes, size_t n)
 }
 
 static void end_pasta(hull_machine *m);
+static void say_limits(hull_machine *m);
 
 static void *read_workload(void *arg)
 {
@@ -3100,6 +3145,7 @@ static void *read_workload(void *arg)
 	m->done = 1;
 	pthread_cond_broadcast(&m->done_cond);
 	pthread_mutex_unlock(&m->lock);
+	say_limits(m);
 	/* Its ports free before anyone hears it has ended. */
 	end_pasta(m);
 	if (!said && m->adopted)
@@ -3275,22 +3321,35 @@ static int make_cgroup(hull_machine *m, const char *base)
  */
 static const char *own_limits(hull_machine *m)
 {
+	const struct {
+		const char *name;
+		int         wanted;
+	} controllers[] = {
+		{ "cpu",    m->cpus != 0u || m->cpu_weight != 0u },
+		{ "memory", m->memory != 0u },
+		{ "pids",   m->processes != 0u },
+	};
 	const char *why = NULL;
 	char        base[4200];
 	char        rest[4300];
 	char        text[48];
-	int         cpu = m->cpus != 0u;
-	int         memory = m->memory != 0u;
+	size_t      at = 0u;
 
 	if (own_cgroup(base, sizeof base) != 0)
 		return "this core's cgroup is not the user's to write";
-	if ((cpu && !cgroup_has(base, "cgroup.controllers", "cpu")) ||
-	    (memory && !cgroup_has(base, "cgroup.controllers", "memory")))
-		return "this core's cgroup is the user's and was given no cpu and memory controllers";
+	text[0] = '\0';
 	pthread_mutex_lock(&cgroup_lock);
-	if ((cpu && !cgroup_has(base, "cgroup.subtree_control", "cpu")) ||
-	    (memory && !cgroup_has(base, "cgroup.subtree_control", "memory"))) {
-		snprintf(text, sizeof text, "%s%s", cpu ? "+cpu" : "", memory ? " +memory" : "");
+	for (size_t i = 0u; i < sizeof controllers / sizeof controllers[0] && why == NULL; i++) {
+		if (!controllers[i].wanted)
+			continue;
+		if (!cgroup_has(base, "cgroup.controllers", controllers[i].name))
+			why = "this core's cgroup is the user's and was not given the cpu, memory and pids "
+			      "controllers the limits want";
+		else if (!cgroup_has(base, "cgroup.subtree_control", controllers[i].name))
+			at += (size_t)snprintf(text + at, sizeof text - at, "%s+%s", at != 0u ? " " : "",
+			                       controllers[i].name);
+	}
+	if (why == NULL && at != 0u) {
 		snprintf(rest, sizeof rest, "%s/" CGROUP_REST, base);
 		/* Emptied first, not where the kernel asks for it alone: cpu, a
 		 * threaded controller, it gives with processes there, and then
@@ -3301,20 +3360,85 @@ static const char *own_limits(hull_machine *m)
 	}
 	if (why == NULL && make_cgroup(m, base) != 0)
 		why = "a cgroup could not be made below this core's";
-	if (why == NULL && cpu) {
+	if (why == NULL && m->cpus != 0u) {
 		snprintf(text, sizeof text, "%llu 100000", (unsigned long long)m->cpus * 100000ull);
 		if (cgroup_write(m->cgroup, "cpu.max", text) != 0)
 			why = "cpu.max could not be written";
 	}
-	if (why == NULL && memory) {
+	if (why == NULL && m->cpu_weight != 0u) {
+		snprintf(text, sizeof text, "%u", m->cpu_weight);
+		if (cgroup_write(m->cgroup, "cpu.weight", text) != 0)
+			why = "cpu.weight could not be written";
+	}
+	if (why == NULL && m->memory != 0u) {
+		char swap[4400];
+
 		snprintf(text, sizeof text, "%llu", (unsigned long long)m->memory);
 		if (cgroup_write(m->cgroup, "memory.max", text) != 0)
 			why = "memory.max could not be written";
+		/* A ceiling, not one with the host's swap above it. A kernel
+		 * with no swap accounting has no such file. */
+		snprintf(swap, sizeof swap, "%s/memory.swap.max", m->cgroup);
+		if (why == NULL && access(swap, F_OK) == 0 && cgroup_write(m->cgroup, "memory.swap.max", "0") != 0)
+			why = "memory.swap.max could not be written";
+	}
+	if (why == NULL && m->processes != 0u) {
+		snprintf(text, sizeof text, "%llu", m->processes);
+		if (cgroup_write(m->cgroup, "pids.max", text) != 0)
+			why = "pids.max could not be written";
 	}
 	if (why != NULL && m->cgroup[0] == '\0')
 		cgroup_settle(base);
 	pthread_mutex_unlock(&cgroup_lock);
 	return why;
+}
+
+static int limited(const hull_machine *m)
+{
+	return m->cpus != 0u || m->memory != 0u || m->processes != 0u || m->cpu_weight != 0u;
+}
+
+/* The machine's own cgroup's count of `event` in `file`, 0 where there is
+ * none: what its limits did to it. */
+static unsigned long long cgroup_event(const hull_machine *m, const char *file, const char *event)
+{
+	char               path[4400];
+	char               line[128];
+	size_t             n = strlen(event);
+	unsigned long long count = 0ull;
+	FILE              *in;
+
+	if (m->cgroup[0] == '\0' ||
+	    (size_t)snprintf(path, sizeof path, "%s/%s", m->cgroup, file) >= sizeof path ||
+	    (in = fopen(path, "re")) == NULL)
+		return 0ull;
+	while (fgets(line, sizeof line, in) != NULL)
+		if (strncmp(line, event, n) == 0 && line[n] == ' ')
+			count = strtoull(line + n + 1u, NULL, 10);
+	fclose(in);
+	return count;
+}
+
+/* Which of its limits the machine met, on its stderr: a program killed for
+ * memory, or refused a fork, says nothing of why itself. */
+static void say_limits(hull_machine *m)
+{
+	const unsigned long long killed = cgroup_event(m, "memory.events", "oom_kill");
+	const unsigned long long refused = cgroup_event(m, "pids.events", "max");
+	char                     said[200];
+
+	if (killed != 0ull) {
+		int n = snprintf(said, sizeof said, "hull: %llu process%s killed at the machine's (memory ...), "
+		                 "%llu bytes, its tmpfs counted\n", killed, killed == 1ull ? "" : "es", m->memory);
+
+		host->on_data(m->core, NULL, 2, (const uint8_t *)said, (size_t)n);
+	}
+	if (refused != 0ull) {
+		int n = snprintf(said, sizeof said, "hull: %llu fork%s refused at the machine's (processes %llu)\n",
+		                 refused, refused == 1ull ? "" : "s", m->processes);
+
+		host->on_data(m->core, NULL, 2, (const uint8_t *)said, (size_t)n);
+	}
 }
 
 /*
@@ -3335,8 +3459,10 @@ static const char *start_limits(hull_machine *m, char *why, size_t cap)
 	char        count[4];
 	char        quota[24];
 	char        memory[24];
+	char        weight[16];
+	char        tasks[24];
 	char        said[160];
-	const char *argv[28];
+	const char *argv[40];
 	unsigned    n = 0u;
 	unsigned    properties = 1u;
 
@@ -3369,6 +3495,23 @@ static const char *start_limits(hull_machine *m, char *why, size_t cap)
 		argv[n++] = "MemoryMax";
 		argv[n++] = "t";
 		argv[n++] = memory;
+		argv[n++] = "MemorySwapMax";
+		argv[n++] = "t";
+		argv[n++] = "0";
+		properties += 2u;
+	}
+	if (m->cpu_weight != 0u) {
+		snprintf(weight, sizeof weight, "%u", m->cpu_weight);
+		argv[n++] = "CPUWeight";
+		argv[n++] = "t";
+		argv[n++] = weight;
+		properties++;
+	}
+	if (m->processes != 0u) {
+		snprintf(tasks, sizeof tasks, "%llu", m->processes);
+		argv[n++] = "TasksMax";
+		argv[n++] = "t";
+		argv[n++] = tasks;
 		properties++;
 	}
 	/* An image's init gets the scope delegated, its cgroups its own to
@@ -3383,11 +3526,12 @@ static const char *start_limits(hull_machine *m, char *why, size_t cap)
 	argv[n] = NULL;
 	snprintf(count, sizeof count, "%u", properties);
 	if (hull_hostnet_run(argv, said, sizeof said) != 0) {
-		const char *own = m->cpus != 0u || m->memory != 0u ? own_limits(m) : "no limit is asked";
+		const char *own = limited(m) ? own_limits(m) : "no limit is asked";
 
 		if (own == NULL)
 			return NULL;
-		snprintf(why, cap, "cpus and memory are a systemd scope, and the %s manager gave none: %s; nor "
+		snprintf(why, cap, "cpus, memory, processes and cpu_weight are a systemd scope's, and the %s "
+		         "manager gave none: %s; nor "
 		         "a cgroup of hull's own: %s. `hull doctor` says how one is given", getuid() == 0 ? "system's" : "user's", said, own);
 		return why;
 	}
@@ -3880,10 +4024,10 @@ static hull_status chroot_start(hull_core *core, hull_machine *m, hull_error *er
 	    (net = start_pasta(m, net_why, sizeof net_why)) != NULL)
 		kill(m->pid, SIGKILL);
 	/* Its limits too, so nothing it runs is ever outside them. */
-	if (net == NULL && (m->cpus != 0u || m->memory != 0u) &&
+	if (net == NULL && limited(m) &&
 	    (net = start_limits(m, net_why, sizeof net_why)) != NULL)
 		kill(m->pid, SIGKILL);
-	else if (net == NULL && m->init != NULL && m->cpus == 0u && m->memory == 0u)
+	else if (net == NULL && m->init != NULL && !limited(m))
 		start_cgroup(m);
 	if (write(mapped[1], m->many ? "M" : wanted ? "O" : "S", 1u) != 1) {
 		/* The child reads its end closed and says so on the report. */
@@ -5208,6 +5352,12 @@ static const hull_cap_entry entries[] = {
 	  "a systemd scope's CPUQuota, N CPUs' time a second, or a delegated cgroup's cpu.max", NULL },
 	{ "memory",                 HULL_SUP_NATIVE,
 	  "a ceiling, a systemd scope's MemoryMax, or a delegated cgroup's memory.max", NULL },
+	{ "processes",              HULL_SUP_NATIVE,
+	  "a systemd scope's TasksMax, or a delegated cgroup's pids.max", NULL },
+	{ "cpu_weight",             HULL_SUP_NATIVE,
+	  "a systemd scope's CPUWeight, or a delegated cgroup's cpu.weight", NULL },
+	{ "scratch",                HULL_SUP_NATIVE,
+	  "one tmpfs, a directory of it bound at each place, its size theirs together", NULL },
 	{ "ssh",                    HULL_SUP_NATIVE,
 	  "the image's own sshd, or where it has none the dropbear `hull sshd fetch` keeps, "
 	  "supervised at a high port on the machine's 127.107 address, bound there on the host "

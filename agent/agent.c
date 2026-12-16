@@ -950,6 +950,45 @@ static const char *mount_tmpfs(const hull_sexpr_doc *doc, const hull_sexpr_form 
 	return NULL;
 }
 
+/* (scratch ...), as chroot mounts it: one tmpfs at all its places, before
+ * the volumes where one lies in a place of its. */
+static const char *mount_scratch(const hull_sexpr_doc *doc, const hull_sexpr_form *machine, int holding)
+{
+	static char     reason[4400];
+	char           *paths[HULL_MAX_SCRATCH];
+	char            size[24];
+	char            at[4400];
+	unsigned        count = hull_access_scratch(doc, machine, paths, size, sizeof size);
+	const char     *failed = NULL;
+	hull_sexpr_form volumes;
+	hull_sexpr_form volume;
+	int             holds = 0;
+
+	if (count != 0u && hull_access_find(doc, machine, "volumes", &volumes)) {
+		hull_sexpr_child(doc, &volumes, &volume);
+		while (hull_sexpr_next(doc, &volume, &volume)) {
+			char *guest = hull_access_value(doc, &volume, "guest");
+
+			for (unsigned i = 0u; i < count && guest != NULL; i++)
+				holds |= hull_access_within(guest, paths[i]);
+			free(guest);
+		}
+	}
+	if (count != 0u && holds == holding) {
+		for (unsigned i = 0u; i < count; i++) {
+			snprintf(at, sizeof at, "/machine%s", paths[i]);
+			run_made |= strcmp(at, "/machine/run") == 0;
+			make_path(at);
+		}
+		if ((failed = hull_access_scratch_mount("/machine", paths, count, size)) != NULL)
+			snprintf(reason, sizeof reason, "(scratch ...) could not be mounted at %s: %s", failed,
+			         strerror(errno));
+	}
+	for (unsigned i = 0u; i < count; i++)
+		free(paths[i]);
+	return failed != NULL ? reason : NULL;
+}
+
 /* Whether volume `place` is a file, one of hull.files=0,2. */
 static int file_volume(unsigned place)
 {
@@ -1807,7 +1846,8 @@ static const char *apply(const hull_sexpr_doc *doc, const hull_sexpr_form *machi
 	}
 	/* By path, as docker mounts: what a volume lies in before it, /run for a
 	 * secret at /run/secrets, the rest after. */
-	if ((reason = mount_tmpfs(doc, machine, 1)) != NULL)
+	if ((reason = mount_tmpfs(doc, machine, 1)) != NULL ||
+	    (reason = mount_scratch(doc, machine, 1)) != NULL)
 		return reason;
 	if (!run_made && init_ == NULL && (secrets != NULL || ssh != NULL) &&
 	    hull_access_find(doc, machine, "volumes", &entry)) {
@@ -1906,7 +1946,8 @@ static const char *apply(const hull_sexpr_doc *doc, const hull_sexpr_form *machi
 		else
 			run_made = 1;
 	}
-	if ((reason = mount_tmpfs(doc, machine, 0)) != NULL)
+	if ((reason = mount_tmpfs(doc, machine, 0)) != NULL ||
+	    (reason = mount_scratch(doc, machine, 0)) != NULL)
 		return reason;
 	/* (hosts ...) after what the machine's /etc/hosts says by now, its own or
 	 * its segments', and (dns ...) over its resolver. */

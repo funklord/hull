@@ -21,6 +21,19 @@ int hull_access_within(const char *path, const char *under);
  * mount's options into `options`. */
 void hull_access_tmpfs(char *text, char *options, size_t cap);
 
+/* (scratch (size S) (paths ...)): what it says, the paths `limit` at most
+ * and theirs to free. How many, 0 where there is none; `size` the text. */
+#define HULL_MAX_SCRATCH 16u
+unsigned hull_access_scratch(const hull_sexpr_doc *doc, const hull_sexpr_form *machine,
+                             char *paths[HULL_MAX_SCRATCH], char *size, size_t cap);
+
+/* One tmpfs of `size` bound at each of the paths, each already there below
+ * `prefix`: an empty directory of its own, 1777, all of them together no
+ * larger. NULL, or the path that could not be, errno why. Allocates
+ * nothing. */
+const char *hull_access_scratch_mount(const char *prefix, char *const *paths, unsigned count,
+                                      const char *size);
+
 /* The name a volume that is a file has in the directory a vm's engine
  * shares it in, which the agent binds from. */
 #define HULL_FILE_VOLUME "file"

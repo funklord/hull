@@ -10,6 +10,8 @@
 #include <stdio.h>
 #include <signal.h>
 #include <stdlib.h>
+#include <sys/mount.h>
+#include <sys/stat.h>
 #include <sys/resource.h>
 #include <arpa/inet.h>
 #include <string.h>
@@ -870,6 +872,60 @@ void hull_access_tmpfs(char *text, char *options, size_t cap)
 	if (size != NULL)
 		*size = '\0';
 	snprintf(options, cap, "mode=1777%s%s", size != NULL ? ",size=" : "", size != NULL ? size + 6 : "");
+}
+
+unsigned hull_access_scratch(const hull_sexpr_doc *doc, const hull_sexpr_form *machine,
+                             char *paths[HULL_MAX_SCRATCH], char *size, size_t cap)
+{
+	hull_sexpr_form entry;
+	hull_sexpr_form list;
+	hull_sexpr_form item;
+	unsigned        count = 0u;
+	char           *text;
+
+	if (!hull_access_find(doc, machine, "scratch", &entry) ||
+	    (text = hull_access_value(doc, &entry, "size")) == NULL)
+		return 0u;
+	snprintf(size, cap, "%s", text);
+	free(text);
+	if (!hull_access_find(doc, &entry, "paths", &list))
+		return 0u;
+	hull_sexpr_child(doc, &list, &item);
+	while (count < HULL_MAX_SCRATCH && hull_sexpr_next(doc, &item, &item))
+		if ((paths[count] = hull_access_text(doc, &item)) != NULL)
+			count++;
+	return count;
+}
+
+const char *hull_access_scratch_mount(const char *prefix, char *const *paths, unsigned count,
+                                      const char *size)
+{
+	char first[4400];
+	char at[4500];
+	char options[48];
+	int  trees[HULL_MAX_SCRATCH];
+
+	/* Made at the first, its directories taken from there by themselves,
+	 * and each put where it goes once the whole is no longer anywhere. */
+	snprintf(first, sizeof first, "%s%s", prefix, paths[0]);
+	snprintf(options, sizeof options, "mode=0755,size=%s", size);
+	if (mount("tmpfs", first, "tmpfs", MS_NOSUID | MS_NODEV, options) != 0)
+		return paths[0];
+	for (unsigned i = 0u; i < count; i++) {
+		snprintf(at, sizeof at, "%s/%u", first, i);
+		if (mkdir(at, 0700) != 0 || chmod(at, 01777) != 0 ||
+		    (trees[i] = open_tree(AT_FDCWD, at, OPEN_TREE_CLONE | OPEN_TREE_CLOEXEC)) < 0)
+			return paths[i];
+	}
+	if (umount2(first, MNT_DETACH) != 0)
+		return paths[0];
+	for (unsigned i = 0u; i < count; i++) {
+		snprintf(at, sizeof at, "%s%s", prefix, paths[i]);
+		if (move_mount(trees[i], "", AT_FDCWD, at, MOVE_MOUNT_F_EMPTY_PATH) != 0)
+			return paths[i];
+		close(trees[i]);
+	}
+	return NULL;
 }
 
 int hull_access_within(const char *path, const char *under)

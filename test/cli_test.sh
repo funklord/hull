@@ -963,7 +963,7 @@ conf vollink '(command "/probe" "read" "/mnt/in")' \
 	'(volumes (volume (host "./data") (guest "/mnt-link")))'
 from_root 0 '^read=from the host$' -f "$root/vollink.conf"
 conf volmissing '(command "/probe")' '(volumes (volume (host "./data") (guest "/absent")))'
-from_root 125 'volume /absent: the guest path is not in the machine, and is made only above an overlay' \
+from_root 125 'volume /absent: the guest path is not in the machine, and is made only above an overlay or in a tmpfs' \
 	-f "$root/volmissing.conf"
 # Above an overlay it is made, in the overlay's upper, and the dir keeps
 # no trace of it.
@@ -2799,12 +2799,34 @@ user_conf tmpfssized '(command "/probe" "fsflags" "/scratch" "write" "/scratch/x
 from_root 0 '^fsflags=.* size=3$' -f "$root/tmpfssized.conf"
 user_conf tmpfsbad '(command "/probe") (tmpfs "/scratch:size=3m")'
 from_root 125 'must be a size above zero' -f "$root/tmpfsbad.conf"
+# The host's own / read-only, what is mounted beneath it with it: until
+# 2026-12-17 the host's /dev/shm was written through. The machine's own
+# /dev/shm takes a write the host does not see; the other is in this build
+# tree, on a filesystem of its own where /home is one.
+mark=hull-ro-$$
+printf '(machine (source "dir:/") (mutable direct) (hostname "rohost") (network none) (security (readonly_root true)) (command "%s" "write" "/dev/shm/%s" "write" "%s/%s"))\n' \
+	"$(cd "$root/userfs" && pwd)/probe" "$mark" "$root" "$mark" > "$root/rohost.conf"
+from_root 0 '^write=ok$' -f "$root/rohost.conf"
+from_root 0 '^write=Read-only file system$' -f "$root/rohost.conf"
+cases=$((cases + 1))
+[ ! -e "/dev/shm/$mark" ] && [ ! -e "$root/$mark" ] ||
+	fail "a read-only machine on the host's / wrote what is mounted beneath it" "$(ls -l /dev/shm/"$mark" "$root/$mark" 2>&1)"
+rm -f "/dev/shm/$mark" "$root/$mark"
+# (scratch ...): empty places of one size together, over the host's own
+# tree, a volume's path made in one; the third 3 MB does not fit in 8.
+printf '(machine (source "dir:/") (mutable direct) (hostname "scr") (network none) (security (readonly_root true)) (scratch (size "8M") (paths "/home" "/tmp" "/run")) (volumes (volume (host "%s") (guest "/home/kit") (mode ro))) (command "/bin/sh" "-c" "ls /home /run; ls /home/kit/probe; for d in /home /tmp /run; do head -c 3000000 /dev/zero > $d/f 2> /dev/null && echo fits $d; done; df -m /tmp | tail -1"))\n' \
+	"$(cd "$root/userfs" && pwd)" > "$root/scr.conf"
+from_root 0 '^/home/kit/probe$' -f "$root/scr.conf"
+from_root 0 '^fits /tmp$' -f "$root/scr.conf"
+from_root 0 '^tmpfs +8 ' -f "$root/scr.conf"
+cases=$((cases + 1))
+! "$hull" run -f "$root/scr.conf" 2>&1 | grep -q '^fits /run$' || fail "each scratch place had the size by itself" ''
 # (time_limit ...): the core stops it, whatever it is doing, says so, and
 # its status is 124; one that ends first is as it was.
-user_conf limited '(command "/probe" "say" "up" "trap" "ticks" "400") (time_limit "2s") (stop_grace "1s")'
-from_root 124 'hull: its time limit is up' -f "$root/limited.conf"
-user_conf unlimited '(command "/probe" "exit" "6") (time_limit "1h")'
-from_root 6 '' -f "$root/unlimited.conf"
+user_conf timed '(command "/probe" "say" "up" "trap" "ticks" "400") (time_limit "2s") (stop_grace "1s")'
+from_root 124 'hull: its time limit is up' -f "$root/timed.conf"
+user_conf untimed '(command "/probe" "exit" "6") (time_limit "1h")'
+from_root 6 '' -f "$root/untimed.conf"
 user_conf tmpfsmade '(command "/probe" "write" "/made/deep/x") (tmpfs "/made/deep")'
 from_root 0 '^write=ok$' -f "$root/tmpfsmade.conf"
 cases=$((cases + 1))
@@ -4133,7 +4155,7 @@ rm -f "$root/home/.config/hull/pools.conf"
 # that refuses, and one that says yes and never moves the init, which is
 # refused rather than run unlimited. Measured for real where a manager
 # answers on the user's bus.
-conf limited '(cpus 2) (memory "64M") (command "/probe" "read" "/proc/self/cgroup")'
+conf limited '(cpus 2) (memory "64M") (processes 50) (cpu_weight 10) (command "/probe" "read" "/proc/self/cgroup")'
 expect 0 'cpus: native: a systemd scope.s CPUQuota, N CPUs. time a second, or a delegated cgroup.s cpu\.max' \
 	"$hull" plan --explain -f "$root/limited.conf"
 expect 0 'memory: native: a ceiling, a systemd scope.s MemoryMax' \
@@ -4145,7 +4167,7 @@ printf '#!/bin/sh\necho "Failed to connect to bus: No such file or directory" >&
 	> "$root/limtools/busctl"
 chmod +x "$root/limtools/busctl"
 limit=20
-expect 125 'cpus and memory are a systemd scope, and the user.s manager gave none: Failed to connect to bus' \
+expect 125 'cpus, memory, processes and cpu_weight are a systemd scope.s, and the user.s manager gave none: Failed to connect to bus.*hull doctor' \
 	env PATH="$root/limtools:$PATH" XDG_RUNTIME_DIR="$root/limrun" "$hull" run -f "$root/limited.conf"
 printf '#!/bin/sh\nprintf "%%s\\n" "$*" > "%s/busctl.args"\necho "o \\"/org/freedesktop/systemd1/job/1\\""\n' \
 	"$root" > "$root/limtools/busctl"
@@ -4153,7 +4175,7 @@ limit=20
 expect 125 'cpus and memory: the scope hull-[0-9]+\.scope did not take the machine.s init in 5 s' \
 	env PATH="$root/limtools:$PATH" XDG_RUNTIME_DIR="$root/limrun" "$hull" run -f "$root/limited.conf"
 cases=$((cases + 1))
-grep -Eq '^--user call org\.freedesktop\.systemd1 /org/freedesktop/systemd1 org\.freedesktop\.systemd1\.Manager StartTransientUnit ssa\(sv\)a\(sa\(sv\)\) hull-[0-9]+\.scope fail 3 PIDs au 1 [0-9]+ CPUQuotaPerSecUSec t 2000000 MemoryMax t 67108864 0$' \
+grep -Eq '^--user call org\.freedesktop\.systemd1 /org/freedesktop/systemd1 org\.freedesktop\.systemd1\.Manager StartTransientUnit ssa\(sv\)a\(sa\(sv\)\) hull-[0-9]+\.scope fail 6 PIDs au 1 [0-9]+ CPUQuotaPerSecUSec t 2000000 MemoryMax t 67108864 MemorySwapMax t 0 CPUWeight t 10 TasksMax t 50 0$' \
 	"$root/busctl.args" 2>/dev/null ||
 	fail "cpus and memory: the manager asked for something else" "$(cat "$root/busctl.args" 2>&1)"
 # The probe reads a file's first line, which is the unified hierarchy's

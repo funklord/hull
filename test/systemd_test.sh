@@ -109,11 +109,23 @@ limited() { # NAME LIMITS COMMAND
 	sleep 1
 	echo "== \$1 left=\$(cd /sys/fs/cgroup/delegated && ls -d */ 2> /dev/null) shell=\$(cat /proc/self/cgroup) below=\$(cat /sys/fs/cgroup/delegated/cgroup.subtree_control)"
 }
-echo "+cpu +memory" > /sys/fs/cgroup/cgroup.subtree_control
+echo "+cpu +memory +pids" > /sys/fs/cgroup/cgroup.subtree_control
 limited fits '(memory "64M")' 'head -c 20000000 /dev/zero | tail -c 20000000 | wc -c'
 limited exceeds '(memory "64M")' 'head -c 200000000 /dev/zero | tail -c 200000000 | wc -c'
 limited onecpu '(cpus 1)' "\$busy"
 limited anycpu '' "\$busy"
+limited forks '(processes 20)' 'for i in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20 21 22 23 24 25; do sleep 2 & done; wait'
+# What the cgroup was given, read while a machine sleeps in it: the one
+# above ends at its first refused fork.
+limited asks '(processes 20) (cpu_weight 10) (memory "64M")' 'sleep 6' > /tmp/asks.out &
+for i in \$(seq 1 75); do
+	set -- /sys/fs/cgroup/delegated/hull-[0-9]*
+	[ -f "\$1/pids.max" ] && [ "\$(cat "\$1/pids.max")" = 20 ] && break
+	sleep 0.2
+done
+echo "given=\$(cat "\$1/pids.max" "\$1/cpu.weight" "\$1/memory.swap.max" 2>&1 | tr '\n' ' ')"
+wait
+cat /tmp/asks.out
 # Kept, its core killed, taken back by the next and stopped: the next
 # core removes the machine's cgroup, which only the first made.
 mkdir -p /tmp/run4 && chown $uid:$gid /tmp/run4 && chmod 700 /tmp/run4
@@ -184,13 +196,22 @@ part fits | grep -qx '20000000' && part fits | grep -qx 'status=0' ||
 cases=$((cases + 1))
 part exceeds | grep -qx 'status=[0-9]*' && ! part exceeds | grep -qx '200000000' ||
 	fail "a machine past its memory was not stopped" "$out"
+# And says which limit it was, as the killed program does not.
+cases=$((cases + 1))
+part exceeds | grep -q 'hull: 1 process killed at the machine.s (memory ...), 67108864 bytes' &&
+	! part fits | grep -q 'killed at the machine' ||
+	fail "a machine was not told it met its memory's limit, or was without meeting it" "$out"
+cases=$((cases + 1))
+part forks | grep -Eq 'hull: [0-9]+ forks? refused at the machine.s \(processes 20\)' &&
+	printf '%s\n' "$out" | grep -q '^given=20 10 0 ' ||
+	fail "processes, cpu_weight and no swap were not the cgroup's, or not said" "$out"
 # times' last line is the children's, user then system: 0m3.01s 0m0.00s.
 busy_of() { part "$1" | sed -n 's/^0m\([0-9]*\)\.[0-9]*s .*/\1/p' | tail -1; }
 cases=$((cases + 1))
 [ "$(busy_of onecpu)" -le 3 ] 2> /dev/null && [ "$(busy_of anycpu)" -ge 5 ] 2> /dev/null ||
 	fail "two loops of 3 s took $(busy_of onecpu) s of one CPU and $(busy_of anycpu) s of any" "$out"
 cases=$((cases + 1))
-[ "$(printf '%s\n' "$out" | grep -cx '== [a-z]* left= shell=0::/delegated below=')" = 4 ] ||
+[ "$(printf '%s\n' "$out" | grep -cx '== [a-z]* left= shell=0::/delegated below=')" = 6 ] ||
 	fail "the user's cgroup was not put back as it was after a machine with limits" "$out"
 # The control: with no cgroup the user may write, systemd never comes up
 # -- as PID 1 it gives up, ending the machine -- which is what the

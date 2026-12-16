@@ -1808,7 +1808,18 @@ static const char *build(hull_machine *m, const hull_sexpr_doc *doc,
 		free(value);
 	}
 	if ((value = hull_access_value(doc, machine, "memory")) != NULL) {
-		addf(&body, ",\"Memory\":%llu", bytes_of(value));
+		addf(&body, ",\"Memory\":%llu,\"MemorySwap\":%llu", bytes_of(value), bytes_of(value));
+		free(value);
+	}
+	if ((value = hull_access_value(doc, machine, "processes")) != NULL) {
+		addf(&body, ",\"PidsLimit\":%llu", strtoull(value, NULL, 10));
+		free(value);
+	}
+	/* Docker's shares are 1024 where a cgroup's weight is 100. */
+	if ((value = hull_access_value(doc, machine, "cpu_weight")) != NULL) {
+		unsigned long long shares = strtoull(value, NULL, 10) * 1024ull / 100ull;
+
+		addf(&body, ",\"CpuShares\":%llu", shares < 2ull ? 2ull : shares);
 		free(value);
 	}
 	/* Each node at its own path, and again at the path the spec gave
@@ -4710,6 +4721,9 @@ static const hull_cap_entry entries[] = {
 	/* ns: cgroups, memory a ceiling (6). */
 	{ "cpus",               HULL_SUP_NATIVE,   NULL, NULL },
 	{ "memory",             HULL_SUP_NATIVE,   "a ceiling, not an allocation", NULL },
+	{ "processes",          HULL_SUP_NATIVE,   "the container's PidsLimit", NULL },
+	{ "cpu_weight",         HULL_SUP_NATIVE,   "the container's CpuShares, 1024 where the weight is 100", NULL },
+	{ "scratch",            HULL_SUP_REJECTED, "docker sizes each tmpfs by itself: (tmpfs \"/PATH:size=N\")", NULL },
 
 	/* Section 7: no capabilities, and none granted to a workload that is
 	 * not root, which is docker's rule and not ours to bend. */

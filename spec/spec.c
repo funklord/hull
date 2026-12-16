@@ -601,6 +601,13 @@ static const key security_keys[] = {
 };
 static const schema security = TABLE(security_keys);
 
+/* (scratch ...): one tmpfs, its size over all its places together. */
+static const key scratch_keys[] = {
+	{ .name = "size",  .type = STRING,  .required = 1, .value = size },
+	{ .name = "paths", .type = STRINGS, .required = 1, .nonempty = 1, .value = absolute },
+};
+static const schema scratch = TABLE(scratch_keys);
+
 /* J.3: what follows a secret's name. */
 static const key secret_keys[] = {
 	{ .name = "source", .type = STRING, .required = 1, .value = secret_source },
@@ -1020,6 +1027,12 @@ static const key machine_keys[] = {
 	/* The core's, whatever the engine: stopped once it has run this long,
 	 * its status 124 as timeout(1)'s. */
 	{ .name = "time_limit",    .type = STRING, .value = duration },
+	/* Empty places to write in, all of one size together. */
+	{ .name = "scratch",       .type = RECORD, .record = &scratch },
+	/* Beside cpus and memory: how many processes it may have, and its
+	 * share of a busy processor against the host's 100. */
+	{ .name = "processes",     .type = COUNT },
+	{ .name = "cpu_weight",    .type = COUNT },
 	/* Serial lines (section 8, Lines), after wake so no key before
 	 * moves. */
 	{ .name = "lines",         .type = NAMES, .record = &line_record, .names = label },

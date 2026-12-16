@@ -291,29 +291,29 @@ where nothing else is available, since it needs only user namespaces.
   systemd manager gives no scope and the core's cgroup is not the
   user's; `hull doctor` says how either is had.
 - **A test run on the host's own programs, with nothing installed in a
-  tree:** an overlay cannot stand on `/`, whose mounts a user may not
-  uncover, so give it a directory of links and the host's `/usr` and
-  `/etc` read-only. `/home` is not there, `/tmp` is bounded, and the run
-  ends by itself:
+  tree:** the host's `/`, read-only with all that is mounted beneath it,
+  and empty places over what a run should neither see nor fill. The
+  source goes in at a path of its own, `(processes N)` and `(memory
+  "16G")` bound the rest where `hull doctor` says limits can be given,
+  and the run ends by itself. An overlay cannot stand on `/`, whose
+  mounts a user may not uncover.
 
-  ```
-  mkdir -p box/usr box/etc box/proc box/sys box/dev box/root box/work
-  for d in bin sbin lib lib64; do ln -s usr/$d box/$d; done
-  ```
   ```scheme
-  (machine (source "dir:./box") (mutable overlay) (workdir "/work")
-    (volumes (volume (host "/usr") (guest "/usr") (mode ro))
-             (volume (host "/etc") (guest "/etc") (mode ro))
-             (volume (host "./src") (guest "/work")))
-    (tmpfs "/tmp:size=1G") (time_limit "30m")
+  (machine (source "dir:/") (network none) (workdir "/home/src")
+    (security (readonly_root true))
+    (scratch (size "8G") (paths "/home" "/tmp" "/var/tmp" "/dev/shm" "/run"))
+    (volumes (volume (host "./src") (guest "/home/src")))
+    (time_limit "30m")
     (command "make" "check"))
   ```
 - `(network bridge)` needs root: a core run as root, or root mode, where
   the host's owner lists the plan and hull-root puts the machine's NIC
   on the bridge. `(segments …)` cannot go with `(network host)`, a NIC
   needing a namespace of the user's own.
-- A machine whose root is the host's own `/` cannot nest a user
-  namespace; any other root can.
+- `(source "dir:/")` in place is the host's own system; with `(security
+  (readonly_root true))` nothing of it can be written, what is mounted
+  beneath included, and `(tmpfs "/home" "/tmp" "/run")` puts empty places
+  over what a run should neither see nor write.
 
 ## qemu as vm — a KVM machine of its own
 
