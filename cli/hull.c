@@ -9973,6 +9973,7 @@ static int ssh_client(const char *id, const char *pub)
 	self[n] = '\0';
 	if (pinned) {
 		FILE *pf = fopen(pub, "r");
+		char  entry[8400];      /* not `line`, which type and key point into */
 		char *type;
 		char *key;
 
@@ -9990,8 +9991,8 @@ static int ssh_client(const char *id, const char *pub)
 		snprintf(known, sizeof known, "/tmp/hull-known.XXXXXX");
 		if ((fd = mkstemp(known)) < 0)
 			return -1;
-		snprintf(line, sizeof line, "%s.hull %s %s\n", id, type, key);
-		if (write(fd, line, strlen(line)) != (ssize_t)strlen(line)) {
+		snprintf(entry, sizeof entry, "%s.hull %s %s\n", id, type, key);
+		if (write(fd, entry, strlen(entry)) != (ssize_t)strlen(entry)) {
 			close(fd);
 			unlink(known);
 			return -1;
@@ -10000,10 +10001,13 @@ static int ssh_client(const char *id, const char *pub)
 		snprintf(hosts, sizeof hosts, "UserKnownHostsFile=%s", known);
 	}
 	snprintf(proxy, sizeof proxy, "ProxyCommand=\"%s\" proxy-ssh %%h", self);
-	/* The door on a pc machine is the host's sshd, run as the user, which
-	 * logs in the user alone; a guest's own sshd is the guest's root. */
+	/* The door on a pc or a played console is the host's sshd, run as the
+	 * user, which logs in the user alone; a guest's own sshd is the
+	 * guest's root. */
 	{
-		struct passwd *who = strcmp(listed_engine, "qemu-pc") == 0 ? getpwuid(getuid()) : NULL;
+		int            door = strcmp(listed_engine, "qemu-pc") == 0 || strcmp(listed_engine, "nes") == 0 ||
+		                      strcmp(listed_engine, "genesis") == 0 || strcmp(listed_engine, "apple2") == 0;
+		struct passwd *who = door ? getpwuid(getuid()) : NULL;
 
 		snprintf(target, sizeof target, "%s@%s.hull", who != NULL ? who->pw_name : "root", id);
 	}
