@@ -23,7 +23,7 @@ agent loads one module for either.
  #include <linux/slab.h>
  #include <linux/mtd/mtd.h>
  #include <asm/div64.h>
-@@ -365,6 +367,282 @@
+@@ -364,6 +366,285 @@
  #endif
  }
  
@@ -42,8 +42,9 @@ agent loads one module for either.
 +/*
 + * The state the host keeps beside the image, shared with it as the image
 + * is: engine/qemu.c reads and writes the same layout. The blocks follow
-+ * at PHRAM_FLASH_BLOCKS, a letter each: '.' good, 'b' bad, 'w' worn, one
-+ * that reads and fails to erase or program.
++ * at PHRAM_FLASH_BLOCKS, a letter each: '.' good, 'b' marked bad here, 'B'
++ * bad by the host's word, 'W' worn, one that reads and fails to erase or
++ * program.
 + */
 +#define PHRAM_FLASH_MAGIC  "phflash1"
 +#define PHRAM_FLASH_BLOCKS 4096
@@ -202,7 +203,9 @@ agent loads one module for either.
 +
 +static int phram_flash_isbad(struct mtd_info *mtd, loff_t at)
 +{
-+	return flash_of(mtd)->blocks[(u64)at >> mtd->erasesize_shift] == 'b';
++	char block = flash_of(mtd)->blocks[(u64)at >> mtd->erasesize_shift];
++
++	return block == 'b' || block == 'B';
 +}
 +
 +static int phram_flash_markbad(struct mtd_info *mtd, loff_t at)
@@ -306,7 +309,7 @@ agent loads one module for either.
  module_param_call(phram, phram_param_call, NULL, NULL, 0200);
  MODULE_PARM_DESC(phram, "Memory region to map. \"phram=<name>,<start>,<length>[,<erasesize>]\"");
  
-@@ -430,6 +708,7 @@
+@@ -429,6 +710,7 @@
  static void __exit cleanup_phram(void)
  {
  	unregister_devices();
