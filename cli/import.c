@@ -1821,21 +1821,35 @@ static void compose_volume(svc *s, char *spec)
 	sb_str(&s->volumes, ")");
 }
 
-/* `/path` or `/path:size=64m`: the path; its options said and left. */
+/* `/path` or `/path:size=64m,mode=...`: the path and its size, as
+ * (tmpfs ...) takes one; its other options said and left. */
 static void compose_tmpfs(svc *s, char *spec)
 {
 	char *options = strchr(spec, ':');
+	char  place[4200];
+	char  sized[40] = "";
 
-	if (options != NULL) {
-		*options = '\0';
-		svc_note(s, "tmpfs options not translated", options + 1);
-	}
+	if (options != NULL)
+		*options++ = '\0';
 	if (spec[0] != '/') {
 		svc_note(s, "tmpfs not translated", spec);
 		return;
 	}
+	for (char *save = NULL, *option = options != NULL ? strtok_r(options, ",", &save) : NULL;
+	     option != NULL; option = strtok_r(NULL, ",", &save)) {
+		const char *size = strncmp(option, "size=", 5u) == 0 ? option + 5 : "";
+		size_t      digits = strspn(size, "0123456789");
+
+		if (digits != 0u && digits < 19u && size[0] != '0' &&
+		    (size[digits] == '\0' || (strchr("kKmMgG", size[digits]) != NULL && size[digits + 1u] == '\0')))
+			snprintf(sized, sizeof sized, ":size=%.*s%c", (int)digits, size,
+			         toupper((unsigned char)size[digits]));
+		else
+			svc_note(s, "tmpfs option not translated", option);
+	}
+	snprintf(place, sizeof place, "%s%s", spec, sized);
 	sb_str(&s->tmpfs, " ");
-	sb_quoted(&s->tmpfs, spec);
+	sb_quoted(&s->tmpfs, place);
 }
 
 static void compose_word(sb *list, const char *word)

@@ -288,7 +288,26 @@ where nothing else is available, since it needs only user namespaces.
   `(upper PATH)`, or put them in the image with `hull build`, whose steps
   are stored on disk.
 - `cpus` and `memory` are refused, not run unlimited, where the user's
-  systemd manager gives no scope; a host without systemd has none yet.
+  systemd manager gives no scope and the core's cgroup is not the
+  user's; `hull doctor` says how either is had.
+- **A test run on the host's own programs, with nothing installed in a
+  tree:** an overlay cannot stand on `/`, whose mounts a user may not
+  uncover, so give it a directory of links and the host's `/usr` and
+  `/etc` read-only. `/home` is not there, `/tmp` is bounded, and the run
+  ends by itself:
+
+  ```
+  mkdir -p box/usr box/etc box/proc box/sys box/dev box/root box/work
+  for d in bin sbin lib lib64; do ln -s usr/$d box/$d; done
+  ```
+  ```scheme
+  (machine (source "dir:./box") (mutable overlay) (workdir "/work")
+    (volumes (volume (host "/usr") (guest "/usr") (mode ro))
+             (volume (host "/etc") (guest "/etc") (mode ro))
+             (volume (host "./src") (guest "/work")))
+    (tmpfs "/tmp:size=1G") (time_limit "30m")
+    (command "make" "check"))
+  ```
 - `(network bridge)` needs root: a core run as root, or root mode, where
   the host's owner lists the plan and hull-root puts the machine's NIC
   on the bridge. `(segments …)` cannot go with `(network host)`, a NIC

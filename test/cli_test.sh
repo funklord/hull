@@ -361,15 +361,15 @@ services:
     expose: ["8080"]
     tmpfs:
       - /run
-      - /tmp:size=64m
+      - /tmp:size=64m,mode=1770
   one:
     image: alpine
     tmpfs: /cache
     privileged: true
 COMPOSE
-expect 0 '\(security \(readonly_root true\)\) \(tmpfs "/run" "/tmp"\)' "$hull" import "$dir/vars/ro.yaml"
+expect 0 '\(security \(readonly_root true\)\) \(tmpfs "/run" "/tmp:size=64M"\)' "$hull" import "$dir/vars/ro.yaml"
 expect 0 '\(tmpfs "/cache"\)' "$hull" import "$dir/vars/ro.yaml"
-expect 0 '; tmpfs options not translated: size=64m' "$hull" import "$dir/vars/ro.yaml"
+expect 0 '; tmpfs option not translated: mode=1770' "$hull" import "$dir/vars/ro.yaml"
 expect 0 '; privileged not translated: true' "$hull" import "$dir/vars/ro.yaml"
 cases=$((cases + 1))
 "$hull" import "$dir/vars/ro.yaml" | grep -Eq 'key not translated: (init|expose|privileged|read_only|tmpfs)' &&
@@ -2795,6 +2795,16 @@ sed -i 's/ (mutable overlay)//' "$root/tmpfsro.conf"
 from_root 0 '^write=ok$' -f "$root/tmpfsro.conf"
 cases=$((cases + 1))
 [ ! -e "$root/userfs/scratch/x" ] || fail 'a tmpfs wrote through to the tree' ''
+user_conf tmpfssized '(command "/probe" "fsflags" "/scratch" "write" "/scratch/x") (tmpfs "/scratch:size=3M")'
+from_root 0 '^fsflags=.* size=3$' -f "$root/tmpfssized.conf"
+user_conf tmpfsbad '(command "/probe") (tmpfs "/scratch:size=3m")'
+from_root 125 'must be a size above zero' -f "$root/tmpfsbad.conf"
+# (time_limit ...): the core stops it, whatever it is doing, says so, and
+# its status is 124; one that ends first is as it was.
+user_conf limited '(command "/probe" "say" "up" "trap" "ticks" "400") (time_limit "2s") (stop_grace "1s")'
+from_root 124 'hull: its time limit is up' -f "$root/limited.conf"
+user_conf unlimited '(command "/probe" "exit" "6") (time_limit "1h")'
+from_root 6 '' -f "$root/unlimited.conf"
 user_conf tmpfsmade '(command "/probe" "write" "/made/deep/x") (tmpfs "/made/deep")'
 from_root 0 '^write=ok$' -f "$root/tmpfsmade.conf"
 cases=$((cases + 1))
@@ -4401,6 +4411,8 @@ deadline = time.time() + 20
 while time.time() < deadline:
     try:
         s = socket.create_connection((sys.argv[1], 18096), 2)
+        # It answers once, and on a busy host later than two seconds.
+        s.settimeout(15)
         s.sendall(b\"hello\\n\")
         reply = s.recv(100).decode().strip()
         # The forwarder takes a connection before the machine listens,

@@ -863,6 +863,15 @@ int hull_access_sysctl(const char *text, char *path, size_t cap, const char **va
 	return 0;
 }
 
+void hull_access_tmpfs(char *text, char *options, size_t cap)
+{
+	char *size = strstr(text, ":size=");
+
+	if (size != NULL)
+		*size = '\0';
+	snprintf(options, cap, "mode=1777%s%s", size != NULL ? ",size=" : "", size != NULL ? size + 6 : "");
+}
+
 int hull_access_within(const char *path, const char *under)
 {
 	size_t length = strlen(under);

@@ -293,11 +293,12 @@ for class in vm emu; do
 	name="user$class"
 	boot "user$class" 120
 	has 0 '^uid=4321$'
-	conf "tmpfs$class" "(backend $class) (command \"/probe\" \"write\" \"/scratch/x\")" \
-		'(tmpfs "/scratch") (security (readonly_root true))'
+	conf "tmpfs$class" "(backend $class) (command \"/probe\" \"write\" \"/scratch/x\" \"fsflags\" \"/scratch\")" \
+		'(tmpfs "/scratch:size=3M") (security (readonly_root true))'
 	name="tmpfs$class"
 	boot "tmpfs$class" 120
 	has 0 '^write=ok$'
+	has 0 '^fsflags=.* size=3$'
 done
 
 # What a container has made for it and devtmpfs does not: the links scripts

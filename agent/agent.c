@@ -914,9 +914,12 @@ static const char *mount_tmpfs(const hull_sexpr_doc *doc, const hull_sexpr_form 
 	hull_sexpr_child(doc, &entry, &item);
 	while (hull_sexpr_next(doc, &item, &item)) {
 		char  at[4200];
+		char  options[48];
 		char *path = hull_access_text(doc, &item);
 		int   holds = 0;
 
+		if (path != NULL)
+			hull_access_tmpfs(path, options, sizeof options);
 		if (path == NULL || path[0] != '/' || strstr(path, "..") != NULL) {
 			free(path);
 			return "a tmpfs path is not one the agent mounts";
@@ -938,7 +941,7 @@ static const char *mount_tmpfs(const hull_sexpr_doc *doc, const hull_sexpr_form 
 			continue;
 		run_made |= strcmp(at, "/machine/run") == 0;
 		make_path(at);
-		if (mount("tmpfs", at, "tmpfs", MS_NOSUID | MS_NODEV, "mode=1777") != 0) {
+		if (mount("tmpfs", at, "tmpfs", MS_NOSUID | MS_NODEV, options) != 0) {
 			snprintf(reason, sizeof reason, "a tmpfs could not be mounted at %s: %s",
 			         at + strlen("/machine"), strerror(errno));
 			return reason;

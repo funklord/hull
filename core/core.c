@@ -142,6 +142,8 @@ struct hull_core {
 
 struct slot {
 	int              stop_ms;     /* a stop's grace where the caller names none */
+	long long        ends_at;     /* (time_limit ...): when it is stopped, 0 never */
+	int              timed_out;   /* it was: its exit is 124 */
 	unsigned         stops_live;  /* stop threads holding its handle, under stop_lock */
 	int                used;
 	unsigned           generation;  /* counts the machines this slot has held */
@@ -999,6 +1001,17 @@ static void wake_machine(slot *s)
  * takes longer than compose's 10 seconds, which everything else gets
  * (the holder's word, 2026-12-08). At most the ten minutes a stop may
  * ask. The spec has checked its form: digits and one of s, m, h, d or w. */
+static long long duration_ms(const char *text)
+{
+	char     *end;
+	long long n = strtoll(text, &end, 10);
+
+	if (n > 100000000ll)
+		n = 100000000ll;
+	return n * 1000 * (*end == 'm' ? 60 : *end == 'h' ? 3600 : *end == 'd' ? 86400 :
+	                   *end == 'w' ? 604800 : 1);
+}
+
 static int stop_grace(hull_buf plan)
 {
 	hull_sexpr_doc  doc;
@@ -1018,14 +1031,27 @@ static int stop_grace(hull_buf plan)
 	if (hull_sexpr_open(&doc, plan.data, plan.len, HULL_SEXPR_CANONICAL, NULL) == HULL_SEXPR_OK &&
 	    hull_sexpr_first(&doc, &machine) && hull_access_find(&doc, &machine, "machine", &machine) &&
 	    (text = hull_access_value(&doc, &machine, "stop_grace")) != NULL) {
-		char     *end;
-		long long n = strtoll(text, &end, 10);
-
-		ms = n * 1000 * (*end == 'm' ? 60 : *end == 'h' ? 3600 : *end == 'd' ? 86400 :
-		                 *end == 'w' ? 604800 : 1);
+		ms = duration_ms(text);
 		free(text);
 	}
 	return ms > 600000 ? 600000 : (int)ms;
+}
+
+/* A plan's (time_limit ...) in milliseconds, 0 for none. */
+static long long time_limit(hull_buf plan)
+{
+	hull_sexpr_doc  doc;
+	hull_sexpr_form machine;
+	char           *text;
+	long long       ms = 0;
+
+	if (hull_sexpr_open(&doc, plan.data, plan.len, HULL_SEXPR_CANONICAL, NULL) == HULL_SEXPR_OK &&
+	    hull_sexpr_first(&doc, &machine) && hull_access_find(&doc, &machine, "machine", &machine) &&
+	    (text = hull_access_value(&doc, &machine, "time_limit")) != NULL) {
+		ms = duration_ms(text);
+		free(text);
+	}
+	return ms;
 }
 
 static void stop_machine(slot *s, int timeout_ms)
@@ -1074,8 +1100,8 @@ static void machine_exited(slot *s, int code, int signal)
 
 	forget_machine(s);
 	s->exited = 1;
-	s->code   = s->lease_ended ? 79 : code;
-	s->signal = s->lease_ended ? 0 : signal;
+	s->code   = s->timed_out ? 124 : s->lease_ended ? 79 : code;
+	s->signal = s->timed_out || s->lease_ended ? 0 : signal;
 	snprintf(s->state, sizeof s->state, "exited");
 	/* Its followers hear the exit once they have read to the end. */
 	for (unsigned i = 0u; i < s->stop_count; i++)
@@ -1906,6 +1932,8 @@ static void keep_machine(slot *s)
 	hull_msg_text(&m, s->broker_lease);
 	hull_msg_raw(&m, ")(4:cpus");
 	hull_msg_number(&m, s->cpus);
+	hull_msg_raw(&m, ")(7:ends_at");
+	hull_msg_number(&m, s->ends_at);
 	hull_msg_raw(&m, ")(6:memory");
 	hull_msg_number(&m, s->memory_mib);
 	hull_msg_raw(&m, ")(4:pool");
@@ -2022,6 +2050,8 @@ static int adopt_one(const char *id)
 		/* Monotonic, which a core after this one on this boot reads alike. */
 		if (hull_msg_find(&doc, "broker_end", &held) && hull_msg_long(&doc, &held, &number))
 			s->broker_end = number;
+		if (hull_msg_find(&doc, "ends_at", &held) && hull_msg_long(&doc, &held, &number))
+			s->ends_at = number;
 		if (hull_msg_find(&doc, "memory", &held) && hull_msg_long(&doc, &held, &number))
 			s->memory_mib = (unsigned)number;
 		if (hull_msg_find(&doc, "cpus", &held) && hull_msg_long(&doc, &held, &number))
@@ -3663,6 +3693,10 @@ static void handle_run(client *c, uint32_t ch, const hull_sexpr_doc *body)
 	}
 	snprintf(s->root_hash, sizeof s->root_hash, "%s", granted_root);
 	s->stop_ms = stop_grace(plan);
+	s->ends_at = time_limit(plan);
+	if (s->ends_at != 0)
+		s->ends_at += monotonic_ms();
+	s->timed_out = 0;
 	created = engine->ops->create(&s->core, plan, &s->handle, &error);
 	free(addressed);
 	if (created != HULL_OK) {
@@ -5254,6 +5288,14 @@ static void end_leases_due(void)
 			s->broker_end = 0;
 			keep_log(s, 2, (const uint8_t *)line, sizeof line - 1u);
 			s->lease_ended = 1;
+			stop_machine(s, s->stop_ms);
+		}
+		if (s->used && !s->exited && s->ends_at != 0 && monotonic_ms() >= s->ends_at) {
+			static const char line[] = "hull: its time limit is up, (time_limit ...): stopped\n";
+
+			s->ends_at = 0;
+			keep_log(s, 2, (const uint8_t *)line, sizeof line - 1u);
+			s->timed_out = 1;
 			stop_machine(s, s->stop_ms);
 		}
 	}

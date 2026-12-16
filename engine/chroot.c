@@ -138,6 +138,7 @@ struct hull_machine {
 	unsigned         sysctl_count;
 	int              stop_signal;  /* what a stop sends first */
 	char            *tmpfs[MAX_TMPFS];  /* (tmpfs ...), each a path in the machine */
+	char             tmpfs_options[MAX_TMPFS][48];
 	unsigned         tmpfs_count;
 	char            *hostname;   /* or NULL */
 	char            *init;       /* (init PATH): the image's init, PID 1 once handed to */
@@ -644,6 +645,8 @@ static const char *read_plan(hull_machine *m, const hull_sexpr_doc *doc)
 				return "the machine has too many tmpfs paths";
 			if ((m->tmpfs[m->tmpfs_count++] = hull_access_text(doc, &item)) == NULL)
 				return "a tmpfs path holds a NUL byte";
+			hull_access_tmpfs(m->tmpfs[m->tmpfs_count - 1u], m->tmpfs_options[m->tmpfs_count - 1u],
+			                  sizeof m->tmpfs_options[0]);
 		}
 	}
 	{
@@ -1323,7 +1326,7 @@ static void mount_tmpfs(const hull_machine *m, int holding, int report)
 			continue;
 		if (m->overlay && make_path(m->tmpfs[i]) != 0)
 			child_fail(report, m->tmpfs[i]);
-		if (mount("tmpfs", m->tmpfs[i], "tmpfs", MS_NOSUID | MS_NODEV, "mode=1777") != 0)
+		if (mount("tmpfs", m->tmpfs[i], "tmpfs", MS_NOSUID | MS_NODEV, m->tmpfs_options[i]) != 0)
 			child_fail(report, m->tmpfs[i]);
 	}
 }
@@ -1720,6 +1723,13 @@ static void layer(const hull_machine *m, int report)
 	char        work_dir[4200] = "work";
 	size_t      at;
 
+	/* A directory with mounts beneath it, the host's / above all: neither
+	 * this clone nor the overlay is a user namespace's to make, since
+	 * either would uncover what they hide. */
+	if (tree < 0 && m->composefs == NULL && errno == EINVAL)
+		child_refuse(report, "the source has other filesystems mounted beneath it, and an overlay over "
+		                     "one is root's to make: for the host's own programs, a directory of its "
+		                     "own with /usr and /etc as read-only volumes");
 	if (m->composefs == NULL && (tree < 0 || fstat(tree, &lower) != 0))
 		child_fail(report, "the overlay's lower layer");
 	/* Every layer cloned while its path is still the host's, before the
@@ -3378,7 +3388,7 @@ static const char *start_limits(hull_machine *m, char *why, size_t cap)
 		if (own == NULL)
 			return NULL;
 		snprintf(why, cap, "cpus and memory are a systemd scope, and the %s manager gave none: %s; nor "
-		         "a cgroup of hull's own: %s", getuid() == 0 ? "system's" : "user's", said, own);
+		         "a cgroup of hull's own: %s. `hull doctor` says how one is given", getuid() == 0 ? "system's" : "user's", said, own);
 		return why;
 	}
 	{

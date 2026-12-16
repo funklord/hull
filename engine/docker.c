@@ -1583,12 +1583,15 @@ static const char *build(hull_machine *m, const hull_sexpr_doc *doc,
 		for (more = hull_sexpr_next(doc, &path, &path); more;
 		     more = hull_sexpr_next(doc, &path, &path)) {
 			char *text_ = hull_access_text(doc, &path);
+			char  options[48];
 
 			if (text_ == NULL)
 				continue;
+			hull_access_tmpfs(text_, options, sizeof options);
 			add_text(&body, first ? "" : ",");
 			add_json(&body, text_);
-			add_text(&body, ":\"\"");
+			add_text(&body, ":");
+			add_json(&body, options);
 			first = 0;
 			free(text_);
 		}

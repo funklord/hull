@@ -17,6 +17,10 @@
 /* Whether `path` is `under` or in it, both a machine's. */
 int hull_access_within(const char *path, const char *under);
 
+/* A (tmpfs ...) string, "/path" or "/path:size=64M", cut to its path, the
+ * mount's options into `options`. */
+void hull_access_tmpfs(char *text, char *options, size_t cap);
+
 /* The name a volume that is a file has in the directory a vm's engine
  * shares it in, which the agent binds from. */
 #define HULL_FILE_VOLUME "file"

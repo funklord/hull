@@ -152,9 +152,25 @@ static const char *nonempty(const uint8_t *text, uint32_t length)
 	return length == 0u ? "may not be empty" : NULL;
 }
 
+static const char *size(const uint8_t *text, uint32_t length);
+
 static const char *absolute(const uint8_t *text, uint32_t length)
 {
 	return length != 0u && text[0] == '/' ? NULL : "must be an absolute path";
+}
+
+/* A tmpfs: its path, and `:size=N` after it where it has one. */
+static const char *tmpfs_place(const uint8_t *text, uint32_t length)
+{
+	static const char mark[] = ":size=";
+	uint32_t          n = (uint32_t)sizeof mark - 1u;
+
+	if (length == 0u || text[0] != '/')
+		return "must be an absolute path, and :size=64M after it for a size";
+	for (uint32_t i = 0u; i + n <= length; i++)
+		if (memcmp(text + i, mark, n) == 0)
+			return size(text + i + n, length - i - n);
+	return NULL;
 }
 
 /* A USB vendor or product id: four hex digits, as lsusb prints them. */
@@ -986,7 +1002,7 @@ static const key machine_keys[] = {
 	{ .name = "pool",          .type = STRING, .value = label },
 	{ .name = "display",       .type = CHOICE, .choices = display_values },
 	{ .name = "user",          .type = STRING, .value = nonempty },
-	{ .name = "tmpfs",         .type = STRINGS, .value = absolute },
+	{ .name = "tmpfs",         .type = STRINGS, .value = tmpfs_place },
 	{ .name = "stop_signal",   .type = STRING, .value = nonempty },
 	{ .name = "stop_grace",    .type = STRING, .value = duration },
 	{ .name = "hosts",         .type = STRINGS, .value = nonempty },
@@ -1001,6 +1017,9 @@ static const key machine_keys[] = {
 	 * machine_across() finds keys by their place (MACHINE_*): a key is
 	 * added after the last, never between. */
 	{ .name = "wake",          .type = SYMBOLS, .nonempty = 1, .value = wake_word },
+	/* The core's, whatever the engine: stopped once it has run this long,
+	 * its status 124 as timeout(1)'s. */
+	{ .name = "time_limit",    .type = STRING, .value = duration },
 	/* Serial lines (section 8, Lines), after wake so no key before
 	 * moves. */
 	{ .name = "lines",         .type = NAMES, .record = &line_record, .names = label },
