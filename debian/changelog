@@ -1,3 +1,10 @@
+hull (0.90-040) unstable; urgency=medium
+
+  * hull-gui's Pools menu has Runs: a window of what runs here and on other
+    hosts, whose it is by its labels, and how the last runs ended.
+
+ -- Nabeel Sowan <nabeel@vibes.se>  Thu, 17 Dec 2026 02:20:34 +0100
+
 hull (0.90-039) unstable; urgency=medium
 
   * `hull runs` shows what runs, for how long and whose it is, and how the
