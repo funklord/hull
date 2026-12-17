@@ -3027,8 +3027,7 @@ static int compose_tree(hull_yaml *y, hull_yaml_node **root)
 			if ((made->item[i] = without_extensions(y, made->item[i], "extends")) == NULL ||
 			    env_from_here(y, made->item[i]) != 0)
 				return -1;
-			for (size_t k = 0u; k < sizeof lists / sizeof lists[0]; k++)
-			{
+			for (size_t k = 0u; k < sizeof lists / sizeof lists[0]; k++) {
 				const hull_yaml_node *files = k < 2u ? hull_yaml_find(*root, lists[k]) : NULL;
 
 				if (short_forms(y, made->item[i], made->key[i], lists[k],
