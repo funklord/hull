@@ -684,6 +684,25 @@ open(sys.argv[2], "wb").write(d + b"\xff" * (4 * 1024 * 1024 - len(d)))' "$c3" "
 		printf '%s\n' "$said" | grep -q '^wifi True 10\.0\.2\.15' ||
 			fail "an ESP32-C3 running MicroPython did not join the WiFi and get an address" "$said"
 		joins_wpa c3w esp32-c3-devkitm-1 c3.fw
+		# Its sleep, light and deep, by the timer.
+		printf '(machine (backend pc) (hostname "c3s") (source "image:./c3.fw") (tuning (pc (machine esp32c3) (icount 3))))\n' \
+			> "$root/c3s.conf"
+		(cd "$root" && XDG_RUNTIME_DIR=$root/run-lora HULL_ESP_LORA_QEMU=$LORA_QEMU \
+			exec timeout -k 2 200 "$hull" run -f "$root/c3s.conf" > "$root/c3s.out" 2>&1) &
+		runner=$!
+		tries=0
+		until grep -aq 'MicroPython v' "$root/c3s.out" 2> /dev/null || [ "$tries" -ge 120 ]; do
+			tries=$((tries + 1))
+			sleep 0.5
+		done
+		sleep 2
+		said=$(XDG_RUNTIME_DIR=$root/run-lora timeout 150 python3 -I "$(cd "$(dirname "$0")" && pwd)/board/mp_sleep.py" "$hull" c3s timer 2>&1)
+		XDG_RUNTIME_DIR=$root/run-lora timeout 30 "$hull" stop c3s > /dev/null 2>&1
+		wait "$runner"
+		cases=$((cases + 2))
+		printf '%s\n' "$said" | grep -qx 'light is True True' || fail "an ESP32-C3 sleeps lightly as long as asked" "$said"
+		printf '%s\n' "$said" | grep -qx "deep DSLEEP True is True True b'kept'" ||
+			fail "an ESP32-C3 sleeps deeply, wakes by its timer, and its RTC memory is kept" "$said"
 		printf '(machines\n  (ca (backend pc) (source "image:./c3.fw") (segments "air3") (tuning (pc (machine esp32-c3-devkitm-1) (nic wifi) (icount 3))))\n  (cb (backend pc) (source "image:./c3b.fw") (segments "air3") (tuning (pc (machine esp32-c3-devkitm-1) (nic wifi) (icount 3)))))\n' \
 			> "$root/air3.conf"
 		(cd "$root" && XDG_RUNTIME_DIR=$root/run-lora HULL_ESP_LORA_QEMU=$LORA_QEMU \
