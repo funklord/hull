@@ -1038,6 +1038,10 @@ the file; `hull runs --label tree=hydra` shows those runs alone, `--all`
 the newest 500, and `--json` gives them to a program. A reboot forgets
 them.
 
+hull-gui has the same as a window to leave open, Pools, then Runs:
+grouped by any label, with each run's usual time beside its own, and
+other hosts' runs among them where it is given their `ssh://` address.
+
 ## Another host
 
 `hull -H ssh://user@host/srv/app run` runs the file here on a core

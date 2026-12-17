@@ -15,6 +15,7 @@
 #include "askpass.h"
 #include "images_dialog.h"
 #include "pools_dialog.h"
+#include "runs_dialog.h"
 #include "new_machine_dialog.h"
 #include "settings_dialog.h"
 #include "snapshots_dialog.h"
@@ -467,6 +468,17 @@ void main_window::build_actions()
 
 		dialog.resize(760, 480);
 		dialog.exec();
+	});
+	/* A window beside this one, left open to watch. No letter of its own:
+	 * on a terminal an entry's is taken with its menu closed, and Alt+R is
+	 * the Network tab's. */
+	QAction *runs = pool_menu->addAction(tr("Runs..."));
+	runs->setToolTip(tr("What runs, whose it is, and how the last runs ended: hull runs"));
+	connect(runs, &QAction::triggered, this, [this]() {
+		auto *dialog = new runs_dialog(hull, this);
+
+		dialog->setAttribute(Qt::WA_DeleteOnClose);
+		dialog->show();
 	});
 
 	QMenu   *help = menuBar()->addMenu(QStringLiteral("&Help"));

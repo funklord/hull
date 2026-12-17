@@ -4,18 +4,23 @@
  * scratch directory the test writes its machines in. Run offscreen by
  * `make check-gui`. */
 
+#include "runs_dialog.h"
 #include "settings_dialog.h"
 
 #include <QApplication>
 #include <QComboBox>
+#include <QDateTime>
 #include <QDir>
+#include <QElapsedTimer>
 #include <QFile>
 #include <QInputDialog>
 #include <QLabel>
 #include <QListWidget>
 #include <QPushButton>
 #include <QSet>
+#include <QSettings>
 #include <QTimer>
+#include <QTreeWidget>
 
 #include <cstdio>
 
@@ -82,6 +87,9 @@ static QString list(const QSet<QString> &labels)
 int main(int argc, char **argv)
 {
 	qputenv("QT_QPA_PLATFORM", "offscreen");
+	/* hull-gui's settings are the test's own, never the user's. */
+	if (argc == 3)
+		qputenv("XDG_CONFIG_HOME", QByteArray(argv[2]) + "/config");
 	QApplication app(argc, argv);
 
 	if (argc != 3) {
@@ -430,6 +438,67 @@ int main(int argc, char **argv)
 		check(labels.contains(QStringLiteral("3D")) && labels.contains(QStringLiteral("Sound")) &&
 		          labels.contains(QStringLiteral("Chipset")),
 		      "a PC has 3D, its sound card and its chipset", list(labels));
+	}
+
+	/* The Runs window over a stand-in hull: one host's runs, another that
+	 * does not answer. The run past its usual time and the silent host are
+	 * said first; grouped by a label, each under its value. */
+	{
+		const QString fake = dir + QStringLiteral("/fake-hull");
+		const qint64  now = QDateTime::currentSecsSinceEpoch();
+		const auto    line = [now](const char *id, qint64 began, qint64 took, int status, const char *why,
+		                        const char *session) {
+			return QStringLiteral("{\"id\":\"%1\",\"state\":\"%2\",\"started\":%3,\"ended\":%4,\"status\":%5,"
+			                      "\"why\":\"%6\",\"command\":[\"make\",\"check\"],"
+			                      "\"labels\":{\"session\":\"%7\",\"tree\":\"hydra\"}}")
+			    .arg(QString::fromLatin1(id), took < 0 ? QStringLiteral("running") : QStringLiteral("ended"))
+			    .arg(now - began).arg(took < 0 ? 0 : now - began + took).arg(status)
+			    .arg(QString::fromLatin1(why), QString::fromLatin1(session));
+		};
+		QFile script(fake);
+
+		script.open(QIODevice::WriteOnly);
+		script.write("#!/bin/sh\n[ \"$1\" = -H ] && { echo 'ssh: no route to host' >&2; exit 255; }\ncat <<'RUNS'\n[");
+		script.write((line("long", 600, -1, 0, "", "ann") + QLatin1Char(',') + line("a", 4000, 60, 0, "ended", "bo") +
+		              QLatin1Char(',') + line("b", 5000, 70, 0, "ended", "bo") + QLatin1Char(',') +
+		              line("c", 900, 30, 124, "time limit", "ann")).toUtf8());
+		script.write("]\nRUNS\n");
+		script.close();
+		script.setPermissions(QFile::ReadOwner | QFile::WriteOwner | QFile::ExeOwner);
+		{
+			QSettings kept(QStringLiteral("hull"), QStringLiteral("hull-gui"));
+
+			kept.setValue(QStringLiteral("runs/hosts"), QStringLiteral("gone"));
+			kept.setValue(QStringLiteral("runs/group"), QString());
+		}
+		runs_dialog  dialog(fake);
+		auto        *tree = dialog.findChild<QTreeWidget *>();
+		QLabel      *summary = nullptr;
+		QElapsedTimer waited;
+
+		for (QLabel *l : dialog.findChildren<QLabel *>())
+			if (l->accessibleName() == QStringLiteral("Summary"))
+				summary = l;
+		waited.start();
+		while (waited.elapsed() < 8000 && !(summary->text().contains(QStringLiteral("no route")) &&
+		                                    tree->topLevelItemCount() == 4))
+			QApplication::processEvents(QEventLoop::AllEvents, 50);
+		check(summary->text().startsWith(QStringLiteral("gone: ssh: no route to host. long")) &&
+		          summary->text().contains(QStringLiteral("usually 1m10s")) &&
+		          summary->text().contains(QStringLiteral("1 running")) &&
+		          summary->text().contains(QStringLiteral("1 failed in the last hour")),
+		      "what is wrong is said first: a silent host, a run past its usual time", summary->text());
+		check(tree->topLevelItemCount() == 4 &&
+		          tree->topLevelItem(0)->text(1) == QStringLiteral("running, long") &&
+		          tree->topLevelItem(3)->text(1) == QStringLiteral("time limit, 124"),
+		      "what runs first, and why one ended", QString::number(tree->topLevelItemCount()));
+		auto *group = dialog.findChild<QComboBox *>();
+
+		group->setCurrentIndex(group->findData(QStringLiteral("session")));
+		emit group->activated(group->currentIndex());
+		check(tree->topLevelItemCount() == 2 && tree->topLevelItem(0)->text(0) == QStringLiteral("ann") &&
+		          tree->topLevelItem(0)->childCount() == 2 && tree->topLevelItem(1)->childCount() == 2,
+		      "by session, each session's together", QString::number(tree->topLevelItemCount()));
 	}
 
 	std::printf("settings_test: %d cases, %d failed\n", cases, failures);

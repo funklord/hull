@@ -301,6 +301,16 @@ for class in vm emu; do
 	has 0 '^fsflags=.* size=3$'
 done
 
+# (scratch ...): two places of one size together, as on chroot.
+conf scratchvm '(backend vm) (command "/probe" "fsflags" "/a" "fsflags" "/b/c" "write" "/b/c/x") (mutable overlay)' \
+	'(scratch (size "3M") (paths "/a" "/b/c"))'
+name=scratchvm
+boot scratchvm 120
+has 0 '^fsflags=.* size=3$'
+has 0 '^write=ok$'
+cases=$((cases + 1))
+[ "$(printf '%s\n' "$out" | grep -c ' size=3$')" = 2 ] || fail "scratchvm: not both places of the one size" "$out"
+
 # What a container has made for it and devtmpfs does not: the links scripts
 # write to, shared memory, and for a user its own stdio by path.
 conf devlinks '(backend vm) (mutable overlay) (user "4321") (command "/probe" "write" "/dev/stderr" "write" "/dev/stdout" "write" "/dev/shm/x")'

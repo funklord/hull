@@ -576,6 +576,7 @@ $(BUILD_DIR)/test/gui-settings/Makefile: gui/test/settings_test.pro $(QMAKE_PATH
 
 $(SETTINGS_TEST): $(BUILD_DIR)/test/gui-settings/Makefile gui/test/settings_test.cpp \
                   gui/src/settings_dialog.cpp gui/src/settings_dialog.h \
+                  gui/src/runs_dialog.cpp gui/src/runs_dialog.h \
                   gui/src/machine_list.cpp gui/src/machine_list.h \
                   gui/src/game_browser.cpp gui/src/game_browser.h gui/src/game_info.cpp gui/src/game_info.h \
                   gui/src/icons.cpp gui/src/icons.h

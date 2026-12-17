@@ -18,9 +18,9 @@ QMAKE_CXXFLAGS += -ffunction-sections -fdata-sections -Wall -Wextra
 QMAKE_LFLAGS += -Wl,--gc-sections
 INCLUDEPATH += $$PWD/../src
 
-SOURCES += settings_test.cpp ../src/settings_dialog.cpp ../src/machine_list.cpp ../src/game_browser.cpp \
+SOURCES += settings_test.cpp ../src/settings_dialog.cpp ../src/runs_dialog.cpp ../src/machine_list.cpp ../src/game_browser.cpp \
            ../src/game_info.cpp ../src/icons.cpp
-HEADERS += ../src/settings_dialog.h ../src/machine_list.h ../src/game_browser.h ../src/game_info.h \
+HEADERS += ../src/settings_dialog.h ../src/runs_dialog.h ../src/machine_list.h ../src/game_browser.h ../src/game_info.h \
            ../src/icons.h
 LIBS += -lz
 
