@@ -782,6 +782,8 @@ static const key pc_keys[] = {
 	{ .name = "initrd",  .type = STRING, .value = nonempty },
 	{ .name = "append",  .type = STRING, .value = nonempty },
 	{ .name = "icount",  .type = COUNT },
+	/* The program or erase of a board's flash its power goes in. */
+	{ .name = "power_cut", .type = COUNT },
 	{ .name = "lora",    .type = STRING, .value = nonempty },
 	{ .name = "wifi",    .type = RECORD, .record = &wifi },
 	{ .name = "i2c",     .type = ENTRIES, .record = &i2c, .entry = "device" },

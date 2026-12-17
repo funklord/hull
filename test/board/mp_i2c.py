@@ -23,8 +23,15 @@ def heard():
 def ask(text, seconds=30):
 	"""The line the board's answer is on, begun by `= `, or nothing."""
 	start = len(heard())
-	console.stdin.write(text.encode() + b"\r")
-	console.stdin.flush()
+	line = text.encode() + b"\r"
+	# No faster than it is echoed: the ESP8266's MicroPython has 256 bytes
+	# for what is typed, and loses what comes on top.
+	for at in range(0, len(line), 64):
+		console.stdin.write(line[at:at + 64])
+		console.stdin.flush()
+		typed = time.monotonic() + 10
+		while len(heard()) - start < min(at + 64, len(line)) and time.monotonic() < typed:
+			time.sleep(0.02)
 	end = time.monotonic() + seconds
 	while time.monotonic() < end:
 		time.sleep(0.2)

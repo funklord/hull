@@ -201,6 +201,7 @@ struct hull_machine {
 	int             wifi_given;
 	i2c_part        i2c[I2C_MAX];   /* what a board has on its bus */
 	unsigned        i2c_count;
+	long            power_cut;      /* (power_cut N): the flash operation the power goes in, or 0 */
 	char           *lora;           /* (tuning (pc (lora NAME))): the air its radio is on */
 	char           *smc;            /* (tuning (pc (smc PATH))): the file holding Apple's SMC key */
 	char            osk[65];        /* and the key, read from it as the machine starts */
@@ -935,8 +936,8 @@ static int prepare_state(hull_machine *m)
 		         "SX1276: `make esp-qemu-lora install-esp-qemu` in its source\n");
 		return -1;
 	}
-	if (m->i2c_count > 0u && b != NULL && esp_own_emulator(b, from, sizeof from) != 0) {
-		snprintf(m->why, sizeof m->why, "(i2c ...) needs hull's own build of Espressif's qemu: "
+	if ((m->i2c_count > 0u || m->power_cut > 0) && b != NULL && esp_own_emulator(b, from, sizeof from) != 0) {
+		snprintf(m->why, sizeof m->why, "(i2c ...) and (power_cut N) need hull's own build of Espressif's qemu: "
 		         "`make esp-qemu-lora install-esp-qemu` in its source\n");
 		return -1;
 	}
@@ -1844,6 +1845,12 @@ static const char *read_door(hull_machine *m, const hull_sexpr_doc *doc)
 	return fclose(conf) == 0 ? NULL : "(ssh true): the door's configuration cannot be written";
 }
 
+/* Whether a power cut within a flash operation can be had of the board. */
+static int flash_cuts(const board *b)
+{
+	return b != NULL && b->chip != NULL && (esp_wifi_chip(b) || strcmp(b->chip, "esp32s3") == 0);
+}
+
 /* (tuning (pc (i2c (device ...)))): a board's parts, each at its kind's usual
  * address and by its kind's name where the file says no other. */
 static const char *read_i2c(hull_machine *m, const hull_sexpr_doc *doc, const hull_sexpr_form *pc)
@@ -1854,7 +1861,7 @@ static const char *read_i2c(hull_machine *m, const hull_sexpr_doc *doc, const hu
 
 	if (!hull_access_find(doc, pc, "i2c", &entry))
 		return NULL;
-	if (b == NULL || b->chip == NULL || !(esp_wifi_chip(b) || strcmp(b->chip, "esp32s3") == 0))
+	if (!flash_cuts(b))
 		return "(i2c ...) is of a board with an ESP32, C3, C6, S3 or ESP8266";
 	hull_sexpr_child(doc, &entry, &item);
 	while (hull_sexpr_next(doc, &item, &item)) {
@@ -2047,6 +2054,12 @@ static const char *read_plan(hull_machine *m, const hull_sexpr_doc *doc,
 				if (icount != NULL)
 					m->icount = (int)strtol(icount, NULL, 10);
 				free(icount);
+				{
+					char *cut = hull_access_value(doc, &pc, "power_cut");
+
+					m->power_cut = cut != NULL ? strtol(cut, NULL, 10) : 0;
+					free(cut);
+				}
 				if (m->icount > 10)
 					return "(icount N) is 0 to 10, an instruction 2^N ns long";
 			}
@@ -2101,6 +2114,8 @@ static const char *read_plan(hull_machine *m, const hull_sexpr_doc *doc,
 
 		if ((m->initrd != NULL || m->append != NULL) && !malta)
 			return "(initrd ...) and (append ...) are a Linux's on a malta, its kernel the image: source";
+		if (m->power_cut > 0 && !flash_cuts(b))
+			return "(power_cut N) is of an ESP32's, C3's, C6's, S3's or ESP8266's flash, and a NAND's in (media ...)";
 		if (m->icount >= 0 && (b == NULL || strcmp(b->emulator, "ucsim_51") == 0))
 			return "(icount N) is the clock of a board on qemu";
 	}
@@ -2292,6 +2307,7 @@ static void exec_board(const hull_machine *m, const board *b)
 	char  efuse[4500];
 	char  wifi_file[4500];
 	char  icount[24];
+	char  cut[40];
 	char  memory[24];
 	char  emulator[4200];
 	char  rom[4200];
@@ -2404,6 +2420,11 @@ static void exec_board(const hull_machine *m, const board *b)
 	}
 	argv[n++] = "-display";
 	argv[n++] = "none";
+	if (m->power_cut > 0) {
+		snprintf(cut, sizeof cut, "flash-cut=%ld", m->power_cut);
+		argv[n++] = "-machine";
+		argv[n++] = cut;
+	}
 	if (m->icount >= 0) {
 		snprintf(icount, sizeof icount, "shift=%d", m->icount);
 		argv[n++] = "-icount";
@@ -5318,6 +5339,30 @@ static hull_status pc_exec(hull_core *core, hull_machine *m, hull_buf spec, hull
 			free(words[i]);
 		return done == HULL_OK ? said_stream(core, m, said, out, error) : done;
 	}
+	/* `power_cut N`: the power goes in the Nth program or erase of the
+	 * board's flash from now, and comes back. */
+	if (words[0] != NULL && strcmp(words[0], "power_cut") == 0) {
+		char        *end = NULL;
+		long         number = words[1] != NULL ? strtol(words[1], &end, 10) : 0;
+		char         command[160];
+		const char  *wrong;
+		hull_status  done = HULL_OK;
+
+		snprintf(command, sizeof command, "{\"execute\":\"qom-set\",\"arguments\":{\"path\":"
+		         "\"/machine\",\"property\":\"flash-cut\",\"value\":%ld}}\n", number);
+		if (!flash_cuts(board_named(m->machine_type)))
+			done = fail(error, HULL_ERR_UNSUPPORTED, "`power_cut N` is of the flash of an ESP32, C3, C6, S3 or "
+			            "ESP8266");
+		else if (words[1] == NULL || end == words[1] || *end != '\0' || number < 1 || number > 1000000000L ||
+		         words[2] != NULL)
+			done = fail(error, HULL_ERR_RUNTIME, "`power_cut N`: the power goes in the Nth program or erase of "
+			            "the flash from now");
+		else if ((wrong = qmp(m, command)) != NULL)
+			done = fail(error, HULL_ERR_RUNTIME, wrong);
+		for (unsigned i = 0u; i < count; i++)
+			free(words[i]);
+		return done == HULL_OK ? finished_stream(core, m, out, error) : done;
+	}
 	/* `adc N LEVEL`, 0 to 4095: what an input of the ADC converts to. */
 	if (words[0] != NULL && strcmp(words[0], "adc") == 0) {
 		hull_status done = drive_adc(m, words[1], words[2], error);
@@ -5744,6 +5789,9 @@ static const hull_cap_entry entries[] = {
 	  "a TPM 2.0 in software, swtpm's, CRB on q35 and TIS on pc", NULL },
 	{ "pc.initrd.path", HULL_SUP_NATIVE, "a malta's, with a Linux kernel its image: source", NULL },
 	{ "pc.append.path", HULL_SUP_NATIVE, "that kernel's command line", NULL },
+	{ "pc.power_cut",   HULL_SUP_EMULATED,
+	  "the power goes in the middle of that program or erase of the board's flash, each bit of it changed "
+	  "already or not, and comes back: the board starts again from its reset", NULL },
 	{ "pc.icount",      HULL_SUP_NATIVE,
 	  "a board's clock counts its instructions, 2^N ns each, and waits for wall time where it is ahead: "
 	  "its delays and watchdogs hold on a loaded host", NULL },
