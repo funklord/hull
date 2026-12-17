@@ -615,7 +615,7 @@ open(sys.argv[2], "wb").write(d + b"\xff" * (4 * 1024 * 1024 - len(d)))' "$c6" "
 		printf '(machine (backend pc) (hostname "c6mp") (source "image:./c6mp.fw") (tuning (pc (machine esp32c6) (icount 3))))\n' \
 			> "$root/c6mp.conf"
 		(cd "$root" && XDG_RUNTIME_DIR=$root/run-lora HULL_ESP_LORA_QEMU=$LORA_QEMU \
-			exec timeout -k 2 400 "$hull" run -f "$root/c6mp.conf" > "$root/c6mp.out" 2>&1) &
+			exec timeout -k 2 600 "$hull" run -f "$root/c6mp.conf" > "$root/c6mp.out" 2>&1) &
 		runner=$!
 		tries=0
 		until grep -aq 'MicroPython v' "$root/c6mp.out" 2> /dev/null || [ "$tries" -ge 120 ]; do
@@ -634,8 +634,11 @@ open(sys.argv[2], "wb").write(d + b"\xff" * (4 * 1024 * 1024 - len(d)))' "$c6" "
 			done
 		} | XDG_RUNTIME_DIR=$root/run-lora timeout 60 "$hull" exec c6mp -- console > /dev/null 2>&1
 		said=$(XDG_RUNTIME_DIR=$root/run-lora timeout 100 python3 -I "$(cd "$(dirname "$0")" && pwd)/board/mp_pin.py" "$hull" c6mp "$root/c6mp.out" 2>&1)
-		bus=$(XDG_RUNTIME_DIR=$root/run-lora timeout 90 python3 -I "$(cd "$(dirname "$0")" && pwd)/board/mp_bus.py" "$hull" c6mp 2>&1)
-		cases=$((cases + 2))
+		bus=$(XDG_RUNTIME_DIR=$root/run-lora timeout 200 python3 -I "$(cd "$(dirname "$0")" && pwd)/board/mp_bus.py" "$hull" c6mp dma wifi 2>&1)
+		cases=$((cases + 4))
+		printf '%s\n' "$bus" | grep -qx 'dma is 00000000 00000001 00430001 00000000' ||
+			fail "a C6's DMA is refused, and let through, as its APM says" "$bus"
+		printf '%s\n' "$bus" | grep -q '^wifi is True \[\]' || fail "a C6's WiFi does not start and find nothing" "$bus"
 		printf '%s\n' "$bus" | grep -qx 'clock is 80000000 160000000' || fail "a C6's clock is not what it was set to" "$bus"
 		printf '%s\n' "$bus" | grep -qxF 'i2c found []' || fail "a C6's I2C controller does not scan an empty bus" "$bus"
 		# Asleep and woken, by the timer and by a pin's EXT1.
@@ -654,6 +657,38 @@ open(sys.argv[2], "wb").write(d + b"\xff" * (4 * 1024 * 1024 - len(d)))' "$c6" "
 			fail "MicroPython's own image did not start on an ESP32-C6" "$(tail -5 "$root/c6mp.out")"
 		tr -d '\r' < "$root/c6mp.out" | grep -aqx 'read 32776 0' ||
 			fail "a C6's ADC did not read what hull drove its input with" "$pins $(tail -5 "$root/c6mp.out")"
+		# Its WiFi with a network there, on the access point the ESP32 and
+		# C3 have: WPA2, two of them on a segment, and it the access point.
+		joins_wpa c6w esp32-c6-devkitc-1 c6mp.fw
+		cp "$root/c6mp.fw" "$root/c6b.fw"
+		printf '(machines\n  (c6x (backend pc) (source "image:./c6mp.fw") (segments "air6") (tuning (pc (machine esp32-c6-devkitc-1) (nic wifi) (icount 3))))\n  (c6y (backend pc) (source "image:./c6b.fw") (segments "air6") (tuning (pc (machine xiao-esp32c6) (nic wifi) (icount 3)))))\n' \
+			> "$root/air6.conf"
+		(cd "$root" && XDG_RUNTIME_DIR=$root/run-lora HULL_ESP_LORA_QEMU=$LORA_QEMU \
+			exec timeout -k 2 300 "$hull" run -f "$root/air6.conf" > "$root/air6.out" 2>&1) &
+		runner=$!
+		tries=0
+		until [ "$(grep -ac 'MicroPython v' "$root/air6.out" 2> /dev/null)" -ge 2 ] || [ "$tries" -ge 160 ]; do
+			tries=$((tries + 1))
+			sleep 0.5
+		done
+		sleep 2
+		said=$(XDG_RUNTIME_DIR=$root/run-lora timeout 170 python3 -I "$(cd "$(dirname "$0")" && pwd)/board/mp_wire.py" "$hull" c6x c6y 2>&1)
+		XDG_RUNTIME_DIR=$root/run-lora timeout 30 "$hull" stop c6x > /dev/null 2>&1
+		XDG_RUNTIME_DIR=$root/run-lora timeout 30 "$hull" stop c6y > /dev/null 2>&1
+		wait "$runner"
+		cases=$((cases + 2))
+		printf '%s\n' "$said" | grep -q "^heard b'over the air'" ||
+			fail "two ESP32-C6s on one segment by WiFi did not hear each other" "$said"
+		printf '(machine (backend pc) (hostname "c6ap") (source "image:./c6mp.fw") (network nat) (ports (port (host 8098) (guest 80))) (tuning (pc (machine esp32-c6-devkitc-1) (wifi (station_password "board secret")) (icount 3))))\n' \
+			> "$root/c6ap.conf"
+		(cd "$root" && XDG_RUNTIME_DIR=$root/run-lora HULL_ESP_LORA_QEMU=$LORA_QEMU \
+			exec timeout -k 2 240 "$hull" run -f "$root/c6ap.conf" > "$root/c6ap.out" 2>&1) &
+		runner=$!
+		said=$(XDG_RUNTIME_DIR=$root/run-lora timeout 200 python3 -I "$(cd "$(dirname "$0")" && pwd)/board/mp_ap.py" "$hull" c6ap "$root/c6ap.out" 8098 'board secret' 2>&1)
+		XDG_RUNTIME_DIR=$root/run-lora timeout 30 "$hull" stop c6ap > /dev/null 2>&1
+		wait "$runner"
+		printf '%s\n' "$said" | grep -qx "got 30000, heard b'hello board'" ||
+			fail "an ESP32-C6's own WPA2 access point is joined and served through" "$said"
 	else
 		printf 'board: no C6 firmware tried: MicroPython for the C6 not fetched\n'
 	fi

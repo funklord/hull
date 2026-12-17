@@ -2161,6 +2161,10 @@ ESP_PATCH_NEW = hw/misc/sx127x.c \
                 hw/misc/esp_saradc.c \
                 include/hw/misc/esp_saradc.h \
                 hw/i2c/esp_i2c_v2.c \
+                hw/misc/esp32c6_apm.c \
+                hw/misc/esp32c6_wifi.c \
+                include/hw/misc/esp32c6_wifi.h \
+                include/hw/misc/esp32c6_apm.h \
                 include/hw/i2c/esp_i2c_v2.h \
                 hw/net/esp32_emac.c \
                 include/hw/net/esp32_emac.h \

@@ -561,7 +561,7 @@ static int esp_lora_emulator(char *out, size_t cap)
 	return access(out, X_OK);
 }
 
-/* The same build's RISC-V qemu, for an ESP32-C3's WiFi: beside the
+/* The same build's RISC-V qemu, for a C3's or C6's WiFi: beside the
  * Xtensa one HULL_ESP_LORA_QEMU names, as make esp-qemu-lora puts it. */
 static int esp_lora_riscv(char *out, size_t cap)
 {
@@ -606,17 +606,23 @@ static int esp_own_emulator(const board *b, char *out, size_t cap)
 	       esp_lora_emulator(out, cap);
 }
 
-/* Whether the board's chip has lcgamboa's WiFi: the ESP32's, and the C3's. */
-static int esp_wifi_chip(const board *b)
+/* The RISC-V chips with a WiFi here, whose efuses are laid out alike. */
+static int esp_riscv_wifi(const board *b)
 {
-	return b != NULL && b->chip != NULL &&
-	       (strcmp(b->chip, "esp32") == 0 || strcmp(b->chip, "esp32c3") == 0);
+	return strcmp(b->chip, "esp32c3") == 0 || strcmp(b->chip, "esp32c6") == 0;
 }
 
-/* qemu for a board with WiFi: the C3's RISC-V build or the ESP32's. */
+/* Whether the board's chip has WiFi here: the ESP32's and the C3's,
+ * lcgamboa's, and the C6's, on his access point. */
+static int esp_wifi_chip(const board *b)
+{
+	return b != NULL && b->chip != NULL && (strcmp(b->chip, "esp32") == 0 || esp_riscv_wifi(b));
+}
+
+/* qemu for a board with WiFi: the RISC-V build or the ESP32's. */
 static int esp_wifi_emulator(const board *b, char *out, size_t cap)
 {
-	return strcmp(b->chip, "esp32c3") == 0 ? esp_lora_riscv(out, cap) : esp_lora_emulator(out, cap);
+	return esp_riscv_wifi(b) ? esp_lora_riscv(out, cap) : esp_lora_emulator(out, cap);
 }
 
 /*
@@ -718,7 +724,7 @@ static uint8_t esp_mac_crc(const uint8_t mac[6])
  * ESPEfuseBlocks, 336 bytes: BLK0's six words, then BLK1, whose first 48
  * bits are the MAC the same way round, no CRC; and the chip revision v0.3
  * and efuse block version 1.3 qemu sets where it is given no file, which
- * ESP-IDF 5 requires of a C3. 0, or -1 with m->why.
+ * ESP-IDF 5 requires of a C3. A C6's are the same with neither. 0, or -1 with m->why.
  */
 static int esp_efuse(hull_machine *m, const board *b)
 {
@@ -729,15 +735,17 @@ static int esp_efuse(hull_machine *m, const board *b)
 	int     good;
 
 	hull_access_segment_mac(m->address, m->segment_count > 0u ? m->segment[0] : "wifi", 0u, mac);
-	if (strcmp(b->chip, "esp32c3") == 0) {
+	if (esp_riscv_wifi(b)) {
 		uint32_t revision = 3u << 24 | 3u << 18;   /* BLK_VERSION_MINOR, WAFER_VER_MINOR_LO */
 
 		size = sizeof efuse;
 		for (unsigned i = 0u; i < 6u; i++)
 			efuse[24u + i] = mac[5u - i];
-		for (unsigned i = 0u; i < 4u; i++)
-			efuse[36u + i] = (uint8_t)(revision >> (8u * i));
-		efuse[64] = 1u;                              /* BLK_VERSION_MAJOR */
+		if (strcmp(b->chip, "esp32c3") == 0) {
+			for (unsigned i = 0u; i < 4u; i++)
+				efuse[36u + i] = (uint8_t)(revision >> (8u * i));
+			efuse[64] = 1u;                      /* BLK_VERSION_MAJOR */
+		}
 	} else {
 		for (unsigned i = 0u; i < 6u; i++)
 			efuse[4u + i] = mac[5u - i];
@@ -1909,7 +1917,7 @@ static const char *read_plan(hull_machine *m, const hull_sexpr_doc *doc,
 		}
 	}
 	if (m->wifi_given && !esp_wifi_chip(board_named(m->machine_type)))
-		return "(wifi ...) is the access point beside an ESP32's or an ESP32-C3's WiFi, and this has none";
+		return "(wifi ...) is the access point beside an ESP32's, C3's or C6's WiFi, and this has none";
 	{
 		const board *b = board_named(m->machine_type);
 		int          malta = b != NULL && b->chip != NULL && strcmp(b->chip, "malta") == 0;
@@ -1995,7 +2003,7 @@ static const char *read_plan(hull_machine *m, const hull_sexpr_doc *doc,
 			if (m->nic != NULL && (!esp_chip_card(m) || !esp_wifi_chip(board_named(m->machine_type)) ||
 			                       (strcmp(m->nic, "emac") == 0 &&
 			                        strcmp(board_named(m->machine_type)->chip, "esp32") != 0)))
-				return "a board's Ethernet is its chip's: no (nic …) but an ESP32's or a C3's (nic wifi), "
+				return "a board's Ethernet is its chip's: no (nic …) but an ESP32's, C3's or C6's (nic wifi), "
 				       "and an ESP32's (nic emac), its own MAC with a LAN8720";
 		} else if (m->network || m->segment_count != 0u || m->port_count != 0u) {
 			return "a board's serial port is its one way in: no network, segments or ports";
@@ -2117,7 +2125,9 @@ static void exec_board(const hull_machine *m, const board *b)
 	int   monitor_fd;
 	int   wifi = m->nic != NULL && strcmp(m->nic, "wifi") == 0;
 	int   emac = m->nic != NULL && strcmp(m->nic, "emac") == 0;
-	const char *wifi_model = emac ? "esp32_emac" : b != NULL && b->chip != NULL && strcmp(b->chip, "esp32c3") == 0 ? "esp32c3_wifi" : "esp32_wifi";
+	const char *chip = b != NULL && b->chip != NULL ? b->chip : "";
+	const char *wifi_model = emac ? "esp32_emac" : strcmp(chip, "esp32c3") == 0 ? "esp32c3_wifi" :
+	                         strcmp(chip, "esp32c6") == 0 ? "esp32c6_wifi" : "esp32_wifi";
 
 	/* s51: the UART on descriptors 3 and 4, the machine's stdin and
 	 * stdout; its command console on a pipe whose writing end it holds
@@ -2295,7 +2305,7 @@ static void exec_board(const hull_machine *m, const board *b)
 			argv[n++] = "-drive";
 			argv[n++] = efuse;
 			argv[n++] = "-global";
-			argv[n++] = strcmp(b->chip, "esp32c3") == 0 ?
+			argv[n++] = esp_riscv_wifi(b) ?
 			            "driver=nvram.esp32c3.efuse,property=drive,value=efuse" :
 			            "driver=nvram.esp32.efuse,property=drive,value=efuse";
 		}
@@ -5330,7 +5340,7 @@ static const hull_cap_entry entries[] = {
 	  "a board's clock counts its instructions, 2^N ns each, and waits for wall time where it is ahead: "
 	  "its delays and watchdogs hold on a loaded host", NULL },
 	{ "pc.wifi",        HULL_SUP_EMULATED,
-	  "an access point inside the emulator beside an ESP32's or an ESP32-C3's WiFi, open or WPA2, on the "
+	  "an access point inside the emulator beside an ESP32's, C3's or C6's WiFi, open or WPA2, on the "
 	  "machine's network; nothing is sent by radio, and frames are not encrypted", NULL },
 	{ "pc.lora.path", HULL_SUP_EMULATED,
 	  "an SX1276 LoRa radio on a Heltec WiFi LoRa 32 or a TTGO LoRa32, on the named air with "

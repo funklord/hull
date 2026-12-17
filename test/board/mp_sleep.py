@@ -79,7 +79,7 @@ if how != "timer":
 	ask(f"esp32.wake_on_{how}({pins}, esp32.WAKEUP_ALL_LOW)", rb">>> ", 10)
 	print("pin held", repr(ask("machine.deepsleep()", asleep_reset, 4)))
 	pin(number, "0")
-	reset = until(asleep_reset, 10)
+	reset = until(asleep_reset, 40)
 	again()
 	print("pin", reset, ask(f"print('is', machine.wake_reason() == machine.{reason}, Pin({number}).value())",
 	                        rb"is (True|False) \d", 10))

@@ -166,6 +166,66 @@ index 5442747..95e3360 100644
  }
  
  static const TypeInfo esp32c6_uart_info = {
+diff --git a/hw/dma/esp_gdma.c b/hw/dma/esp_gdma.c
+index 5b778dd..1143e5b 100644
+--- a/hw/dma/esp_gdma.c
++++ b/hw/dma/esp_gdma.c
+@@ -148,6 +148,9 @@ static void esp_gdma_reset_fifo(DmaConfigState* s)
+  */
+ static bool esp_gdma_read_descr(ESPGdmaState *s, uint32_t addr, GdmaLinkedList* out)
+ {
++    if (s->allows && !s->allows(s->allows_opaque, s->master, addr, sizeof(GdmaLinkedList), false)) {
++        return false;
++    }
+     MemTxResult res = dma_memory_read(&s->dma_as, addr, out, sizeof(GdmaLinkedList), MEMTXATTRS_UNSPECIFIED);
+     return res == MEMTX_OK;
+ }
+@@ -178,12 +181,18 @@ static bool esp_gdma_write_descr(ESPGdmaState *s, uint32_t addr, GdmaLinkedList*
+  */
+ static bool esp_gdma_read_guest(ESPGdmaState *s, uint32_t addr, void* data, uint32_t len)
+ {
++    if (s->allows && !s->allows(s->allows_opaque, s->master, addr, len, false)) {
++        return false;
++    }
+     MemTxResult res = dma_memory_read(&s->dma_as, addr, data, len, MEMTXATTRS_UNSPECIFIED);
+     return res == MEMTX_OK;
+ }
+ 
+ static bool esp_gdma_write_guest(ESPGdmaState *s, uint32_t addr, void* data, uint32_t len)
+ {
++    if (s->allows && !s->allows(s->allows_opaque, s->master, addr, len, true)) {
++        return false;
++    }
+     MemTxResult res = dma_memory_write(&s->dma_as, addr, data, len, MEMTXATTRS_UNSPECIFIED);
+     return res == MEMTX_OK;
+ }
+@@ -302,6 +311,8 @@ bool esp_gdma_read_channel(ESPGdmaState *s, uint32_t chan, uint8_t* buffer, uint
+ {
+     DmaConfigState* state = &s->ch_conf[ESP_GDMA_OUT_IDX][chan];
+ 
++    s->master = FIELD_EX32(state->peripheral, GDMA_PERI_SEL, PERI_SEL);
++
+     state->link &= R_GDMA_OUT_LINK_ADDR_MASK;
+ 
+     /* Same goes for the status */
+@@ -422,6 +433,8 @@ bool esp_gdma_write_channel(ESPGdmaState *s, uint32_t chan, uint8_t* buffer, uin
+ {
+     DmaConfigState* state = &s->ch_conf[ESP_GDMA_IN_IDX][chan];
+ 
++    s->master = FIELD_EX32(state->peripheral, GDMA_PERI_SEL, PERI_SEL);
++
+     /* Clear the (RE)START fields, i.e., only keep the link address */
+     state->link &= R_GDMA_OUT_LINK_ADDR_MASK;
+ 
+@@ -552,6 +565,8 @@ static void esp_gdma_check_and_start_mem_transfer(ESPGdmaState *s, uint32_t chan
+ {
+     DmaConfigState* state_in  = &s->ch_conf[ESP_GDMA_IN_IDX][chan];
+     DmaConfigState* state_out = &s->ch_conf[ESP_GDMA_OUT_IDX][chan];
++
++    s->master = FIELD_EX32(state_out->peripheral, GDMA_PERI_SEL, PERI_SEL);
+     /* Keep the distinction between start and restart because it influences the first descriptor to process */
+     const bool in_start    = FIELD_EX32(state_in->link,  GDMA_IN_LINK,  START)    ? true : false;
+     const bool in_restart  = FIELD_EX32(state_in->link,  GDMA_IN_LINK,  RESTART)  ? true : false;
 diff --git a/hw/gpio/esp32_gpio.c b/hw/gpio/esp32_gpio.c
 index 5e25782..cd2c24a 100644
 --- a/hw/gpio/esp32_gpio.c
@@ -4462,10 +4522,10 @@ index 14c045c..c977305 100644
      qdev_init_gpio_in(DEVICE(s), esp32c3_reset_request, ESP32C3_COUNT_RESET);
 diff --git a/hw/misc/esp32c3_wifi.c b/hw/misc/esp32c3_wifi.c
 new file mode 100644
-index 0000000..7d38fc2
+index 0000000..62f9692
 --- /dev/null
 +++ b/hw/misc/esp32c3_wifi.c
-@@ -0,0 +1,270 @@
+@@ -0,0 +1,274 @@
 +#include "qemu/osdep.h"
 +#include "qemu/log.h"
 +#include "qemu/error-report.h"
@@ -4616,6 +4676,10 @@ index 0000000..7d38fc2
 +}
 +// frame from ap to esp32
 +void Esp32_sendFrame(Esp32WifiState *s, mac80211_frame *frame,int length, int signal_strength) {    
++    if (s->c6) {
++        esp32c6_wifi_receive(s, frame, length, signal_strength);
++        return;
++    }
 +    if(s->dma_inlink_address==0) return;
 +    uint8_t *header=malloc(sizeof(wifi_pkt_rx_ctrl_c3_t)+length);
 +    memset(header,0,sizeof(wifi_pkt_rx_ctrl_c3_t)+length);
@@ -4736,6 +4800,209 @@ index 0000000..7d38fc2
 +}
 +
 +type_init(esp32C3_wifi_register_types)
+diff --git a/hw/misc/esp32c6_apm.c b/hw/misc/esp32c6_apm.c
+new file mode 100644
+index 0000000..e177a8c
+--- /dev/null
++++ b/hw/misc/esp32c6_apm.c
+@@ -0,0 +1,197 @@
++/*
++ * esp32c6_apm.c -- the ESP32-C6's access permission management (APM), as it
++ * stands in a DMA's way. Every master has a security mode (TEE_Mn_MODE), and
++ * all but the CPU's start in the least trusted; HP_APM holds sixteen regions
++ * with what each mode may do there, and at reset its one region in use is all
++ * of memory with nothing allowed. So a DMA is refused until firmware opens a
++ * region, trusts the master, or switches the check off in FUNC_CTRL, as
++ * ESP-IDF's bootloader does and firmware of one's own forgets. Registers per
++ * ESP-IDF's soc/esp32c6/register/soc/{hp_apm,tee}_reg.h; what a refusal reads
++ * as, and the LP two's reset values, hal9001 measured on a chip (2026-12-17).
++ *
++ * Checked: GDMA's reads and writes, on path M1, where the chip showed the
++ * radio's. Not: the CPUs', and the low-power side, whose registers are kept.
++ *
++ * This code is licensed under the GPL version 2 or later, as QEMU's is.
++ */
++
++#include "qemu/osdep.h"
++#include "qemu/log.h"
++#include "qemu/module.h"
++#include "hw/irq.h"
++#include "hw/misc/esp32c6_apm.h"
++
++#define FILTER_EN       (0x00 / 4)
++#define REGION(n)       ((0x04 + 0x0c * (n)) / 4)   /* start, end, attributes */
++#define REGIONS         16
++#define FUNC_CTRL       (0xc4 / 4)
++#define M1_STATUS       (0xd8 / 4)
++#define M1_STATUS_CLR   (0xdc / 4)
++#define M1_INFO0        (0xe0 / 4)
++#define M1_INFO1        (0xe4 / 4)
++#define INT_EN          (0x108 / 4)
++#define M1              BIT(1)
++#define MASTER_GDMA     16      /* and the peripheral's number added */
++
++static void update_irq(Esp32c6ApmState *s)
++{
++    qemu_set_irq(s->irq, s->hp[M1_STATUS] != 0 && (s->hp[INT_EN] & M1));
++}
++
++bool esp32c6_apm_allows_gdma(void *opaque, uint32_t peripheral, uint32_t addr, uint32_t length, bool write)
++{
++    Esp32c6ApmState *s = opaque;
++    uint32_t master = (MASTER_GDMA + peripheral) & 31;
++    uint32_t mode = s->tee[master] & 3;
++    uint32_t last = addr + (length ? length - 1 : 0);
++    uint32_t in = 0;
++
++    if (!(s->hp[FUNC_CTRL] & M1) || mode == 0) {
++        return true;
++    }
++    for (int i = 0; i < REGIONS; i++) {
++        const uint32_t *region = &s->hp[REGION(i)];
++
++        if (((s->hp[FILTER_EN] >> i) & 1) && addr >= region[0] && last <= region[1]) {
++            /* Four bits a mode: execute, write, read. */
++            if ((region[2] >> (4 * (mode - 1))) & (write ? BIT(1) : BIT(2))) {
++                return true;
++            }
++            in |= BIT(i);
++        }
++    }
++    qemu_log_mask(LOG_GUEST_ERROR, "esp32c6_apm: GDMA for peripheral %u may not %s 0x%08x: HP_APM allows it nothing "
++                  "there\n", peripheral, write ? "write" : "read", addr);
++    /* The first refusal stands until it is cleared. */
++    if (s->hp[M1_STATUS] == 0) {
++        s->hp[M1_STATUS] = in ? BIT(0) : BIT(1);
++        s->hp[M1_INFO0] = in | mode << 16 | master << 18;
++        s->hp[M1_INFO1] = addr;
++        update_irq(s);
++    }
++    return false;
++}
++
++static uint64_t tee_read(void *opaque, hwaddr addr, unsigned size)
++{
++    Esp32c6ApmState *s = opaque;
++
++    return addr / 4 < ARRAY_SIZE(s->tee) ? s->tee[addr / 4] : 0;
++}
++
++static void tee_write(void *opaque, hwaddr addr, uint64_t value, unsigned size)
++{
++    Esp32c6ApmState *s = opaque;
++
++    if (addr / 4 < ARRAY_SIZE(s->tee)) {
++        s->tee[addr / 4] = value & 3;
++    }
++}
++
++static uint64_t hp_read(void *opaque, hwaddr addr, unsigned size)
++{
++    Esp32c6ApmState *s = opaque;
++
++    return addr < 0x800 ? s->hp[addr / 4] : s->lp0[(addr - 0x800) / 4];
++}
++
++static void hp_write(void *opaque, hwaddr addr, uint64_t value, unsigned size)
++{
++    Esp32c6ApmState *s = opaque;
++
++    if (addr >= 0x800) {
++        s->lp0[(addr - 0x800) / 4] = value;
++        return;
++    }
++    switch (addr / 4) {
++    case M1_STATUS:
++    case M1_INFO0:
++    case M1_INFO1:
++        return;
++    case M1_STATUS_CLR:
++        if (value & 1) {
++            s->hp[M1_STATUS] = s->hp[M1_INFO0] = s->hp[M1_INFO1] = 0;
++        }
++        break;
++    default:
++        s->hp[addr / 4] = value;
++        break;
++    }
++    update_irq(s);
++}
++
++static uint64_t lp_read(void *opaque, hwaddr addr, unsigned size)
++{
++    return ESP32C6_APM(opaque)->lp[addr / 4];
++}
++
++static void lp_write(void *opaque, hwaddr addr, uint64_t value, unsigned size)
++{
++    ESP32C6_APM(opaque)->lp[addr / 4] = value;
++}
++
++#define APM_OPS(name) \
++static const MemoryRegionOps name##_ops = { \
++    .read = name##_read, \
++    .write = name##_write, \
++    .endianness = DEVICE_LITTLE_ENDIAN, \
++    .impl = { .min_access_size = 4, .max_access_size = 4 }, \
++}
++APM_OPS(tee);
++APM_OPS(hp);
++APM_OPS(lp);
++
++static void esp32c6_apm_reset_hold(Object *obj, ResetType type)
++{
++    Esp32c6ApmState *s = ESP32C6_APM(obj);
++    uint32_t *const all[] = { s->hp, s->lp0, s->lp };
++
++    /* The CPU and REGDMA are trusted, the rest least of all. */
++    for (int i = 0; i < ARRAY_SIZE(s->tee); i++) {
++        s->tee[i] = i == 0 || i == 2 ? 0 : 3;
++    }
++    for (int i = 0; i < ARRAY_SIZE(all); i++) {
++        memset(all[i], 0, 0x800);
++        all[i][FILTER_EN] = 1;
++        for (int n = 0; n < (all[i] == s->hp ? REGIONS : 4); n++) {
++            all[i][REGION(n) + 1] = 0xffffffff;
++        }
++    }
++    s->hp[FUNC_CTRL] = 0xf;
++    s->lp0[FUNC_CTRL] = 1;
++    update_irq(s);
++}
++
++static void esp32c6_apm_init(Object *obj)
++{
++    Esp32c6ApmState *s = ESP32C6_APM(obj);
++    SysBusDevice *sbd = SYS_BUS_DEVICE(obj);
++
++    memory_region_init_io(&s->tee_mr, obj, &tee_ops, s, "esp32c6.tee", 0x1000);
++    memory_region_init_io(&s->hp_mr, obj, &hp_ops, s, "esp32c6.hp_apm", 0x1000);
++    memory_region_init_io(&s->lp_mr, obj, &lp_ops, s, "esp32c6.lp_apm", 0x800);
++    sysbus_init_mmio(sbd, &s->tee_mr);
++    sysbus_init_mmio(sbd, &s->hp_mr);
++    sysbus_init_mmio(sbd, &s->lp_mr);
++    sysbus_init_irq(sbd, &s->irq);
++}
++
++static void esp32c6_apm_class_init(ObjectClass *klass, void *data)
++{
++    RESETTABLE_CLASS(klass)->phases.hold = esp32c6_apm_reset_hold;
++}
++
++static const TypeInfo esp32c6_apm_info = {
++    .name = TYPE_ESP32C6_APM,
++    .parent = TYPE_SYS_BUS_DEVICE,
++    .instance_size = sizeof(Esp32c6ApmState),
++    .instance_init = esp32c6_apm_init,
++    .class_init = esp32c6_apm_class_init,
++};
++
++static void esp32c6_apm_register_types(void)
++{
++    type_register_static(&esp32c6_apm_info);
++}
++
++type_init(esp32c6_apm_register_types)
 diff --git a/hw/misc/esp32c6_cache.c b/hw/misc/esp32c6_cache.c
 index a15e32d..c18dc05 100644
 --- a/hw/misc/esp32c6_cache.c
@@ -4770,6 +5037,29 @@ index a15e32d..c18dc05 100644
  }
  
  
+diff --git a/hw/misc/esp32c6_i2c_ana_mst.c b/hw/misc/esp32c6_i2c_ana_mst.c
+index c6bbc3d..a038c1c 100644
+--- a/hw/misc/esp32c6_i2c_ana_mst.c
++++ b/hw/misc/esp32c6_i2c_ana_mst.c
+@@ -46,8 +46,16 @@ static uint32_t i2c_ana_read_value(ESP32C6I2cAnaMstState *s, uint32_t ctrl)
+ {
+     const uint8_t block    = FIELD_EX32(ctrl, I2C0_CTRL, BLOCK);
+     const uint8_t reg_addr = FIELD_EX32(ctrl, I2C0_CTRL, REG_ADDR);
+-    return (uint32_t)s->regs[block][reg_addr & 0x0F]
+-           << R_I2C0_CTRL_WRDATA_SHIFT;
++    uint32_t value = s->regs[block][reg_addr & 0x0F];
++
++    /* What the PHY library waits for: the radio's PLL calibrated, and its
++     * sigma-delta modulator answering. */
++    if (block == 0x62 && reg_addr == 0x0e) {
++        value |= 0x80;
++    } else if (block == 0x63 && reg_addr == 0) {
++        value = 0x5b;
++    }
++    return value << R_I2C0_CTRL_WRDATA_SHIFT;
+ }
+ 
+ static void i2c_ana_write_value(ESP32C6I2cAnaMstState *s, uint32_t ctrl)
 diff --git a/hw/misc/esp32c6_lp.c b/hw/misc/esp32c6_lp.c
 index 5e70bcb..b11fa69 100644
 --- a/hw/misc/esp32c6_lp.c
@@ -5030,6 +5320,111 @@ index 5e70bcb..b11fa69 100644
  
      s->reset_reason = ESP32C6_CHIP_POWER_ON;
  }
+diff --git a/hw/misc/esp32c6_modem.c b/hw/misc/esp32c6_modem.c
+index 60eac17..815dae0 100644
+--- a/hw/misc/esp32c6_modem.c
++++ b/hw/misc/esp32c6_modem.c
+@@ -10,9 +10,12 @@
+ 
+ #include "qemu/osdep.h"
+ #include "qemu/module.h"
++#include "qemu/timer.h"
+ #include "hw/sysbus.h"
+ #include "hw/misc/esp32c6_modem.h"
+ 
++extern int esp32_wifi_channel;      /* what the WiFi model is tuned to, 0 for nothing */
++
+ #define CLK_CONF_OFF            0x18
+ #define CLK_CONF_FORCE_ON_OFF   0x1c
+ #define RST_CONF_OFF            0x24
+@@ -72,6 +75,71 @@ static const MemoryRegionOps esp32c6_modem_ops = {
+     .endianness = DEVICE_LITTLE_ENDIAN,
+ };
+ 
++/* The radio's own registers, no radio behind them: kept as they are written,
++ * so that firmware that starts it gets through the PHY library's calibrations,
++ * which wait for hardware, most without a limit, and finds no network rather
++ * than hanging. What each wait asks for is so at once; which they are is read
++ * off the chip's ROM and the library as ESP-IDF 5.4 has it. */
++#define RADIO_TIME          0xd000      /* microseconds, which bound the other waits */
++#define RADIO_TUNE          0x00c0      /* from bit 7, the frequency: seen as firmware scans */
++#define RADIO_FREQUENCY     0x00c4      /* bit 15: the synthesiser is being set */
++#define RADIO_CHANNEL       0x00cc      /* bit 8: the synthesiser has the channel */
++#define RADIO_TXDC          0x0418      /* bits 22 and 24: the DC offsets are measured */
++#define RADIO_IQ            0x04a0      /* bit 16: the receiver's estimate is made */
++#define RADIO_POWER         0x0814      /* bits 14 to 16 and 24 to 26: the detectors are idle, 7 */
++#define RADIO_TONE          0x0910      /* bit 31: busy */
++#define RADIO_MAC_RESET     0x4ddc      /* bit 0: the MAC has come out of reset */
++
++static uint64_t esp32c6_radio_read(void *opaque, hwaddr addr, unsigned int size)
++{
++    uint32_t kept = ESP32C6_MODEM(opaque)->radio_regs[addr / 4];
++
++    switch (addr) {
++    case RADIO_TIME:
++        return (uint32_t)qemu_clock_get_us(QEMU_CLOCK_VIRTUAL);
++    case RADIO_CHANNEL:
++        return kept | 1u << 8;
++    case RADIO_TXDC:
++        return kept | 1u << 22 | 1u << 24;
++    case RADIO_IQ:
++        return kept | 1u << 16;
++    case RADIO_POWER:
++        return kept | 7u << 14 | 7u << 24;
++    case RADIO_FREQUENCY:
++        return kept & ~(1u << 15);
++    case RADIO_TONE:
++        return kept & ~(1u << 31);
++    case RADIO_MAC_RESET:
++        return kept | 1;
++    default:
++        return kept;
++    }
++}
++
++static void esp32c6_radio_write(void *opaque, hwaddr addr, uint64_t value, unsigned int size)
++{
++    ESP32C6_MODEM(opaque)->radio_regs[addr / 4] = value;
++    if (addr == RADIO_TUNE) {
++        int above = (value >> 7) & 0x7f;        /* MHz above 2400 */
++
++        esp32_wifi_channel = above == 84 ? 14 : above >= 12 && above <= 72 ? (above - 7) / 5 : 0;
++    }
++}
++
++static const MemoryRegionOps esp32c6_radio_ops = {
++    .read = esp32c6_radio_read,
++    .write = esp32c6_radio_write,
++    .endianness = DEVICE_LITTLE_ENDIAN,
++    .impl = { .min_access_size = 4, .max_access_size = 4 },
++};
++
++static void esp32c6_modem_reset_hold(Object *obj, ResetType type)
++{
++    ESP32C6ModemState *s = ESP32C6_MODEM(obj);
++
++    memset(s->radio_regs, 0, sizeof(s->radio_regs));
++}
++
+ static void esp32c6_modem_realize(DeviceState *dev, Error **errp)
+ {
+     ESP32C6ModemState *s = ESP32C6_MODEM(dev);
+@@ -88,12 +156,15 @@ static void esp32c6_modem_init(Object *obj)
+                           TYPE_ESP32C6_MODEM, ESP32C6_MODEM_IO_SIZE);
+ 
+     sysbus_init_mmio(sbd, &s->iomem);
++    memory_region_init_io(&s->radio, obj, &esp32c6_radio_ops, s, "esp32c6.radio", sizeof(s->radio_regs));
++    sysbus_init_mmio(sbd, &s->radio);
+ }
+ 
+ static void esp32c6_modem_class_init(ObjectClass *klass, void *data)
+ {
+     DeviceClass *dc = DEVICE_CLASS(klass);
+     dc->realize = esp32c6_modem_realize;
++    RESETTABLE_CLASS(klass)->phases.hold = esp32c6_modem_reset_hold;
+ }
+ 
+ static const TypeInfo esp32c6_modem_info = {
 diff --git a/hw/misc/esp32c6_pcr.c b/hw/misc/esp32c6_pcr.c
 index 68d452e..e3b7a5a 100644
 --- a/hw/misc/esp32c6_pcr.c
@@ -5139,6 +5534,312 @@ index 3501197..dc31738 100644
          uint32_t page_number = mmu_val & C6_MMU_PAGE_NUM_MASK;
          uint32_t physical_offset = page_number * page_size;
  #if SPI_MEM_DEBUG
+diff --git a/hw/misc/esp32c6_wifi.c b/hw/misc/esp32c6_wifi.c
+new file mode 100644
+index 0000000..76f36e4
+--- /dev/null
++++ b/hw/misc/esp32c6_wifi.c
+@@ -0,0 +1,300 @@
++/*
++ * esp32c6_wifi.c -- the ESP32-C6's WiFi MAC, at 0x600a4000: its interrupts,
++ * its ring of receive descriptors and its send queues, joined to the access
++ * point of esp32_wifi_ap.c as the ESP32's and the C3's are. What is sent or
++ * received is a whole 802.11 frame; there is no rate, air time or HE here, and
++ * encryption is the access point's doing, as if the MAC had done it.
++ *
++ * The registers are as Espressif's own driver uses them (esp32-wifi-lib's
++ * libpp.a for the C6, its hal_mac_* and wDev_* functions) and as hal9001 found
++ * them on a chip (2026-12-17); the header before each frame received is
++ * ESP-IDF's esp_wifi_rxctrl_t for this MAC, esp_wifi_he_types.h.
++ *
++ * This code is licensed under the GPL version 2 or later, as QEMU's is.
++ */
++
++#include "qemu/osdep.h"
++#include "qemu/log.h"
++#include "qemu/module.h"
++#include "qemu/timer.h"
++#include "exec/address-spaces.h"
++#include "hw/irq.h"
++#include "hw/misc/esp32c6_wifi.h"
++#include "esp32_wlan_packet.h"
++
++enum {
++    ADDRESS0 = 0x05c,           /* interface i's own, 8 bytes apart; bit 16 of the second word: valid */
++    RX_CONTROL = 0x080,         /* bit 31: on; bit 0: go on from the last descriptor, whose link is new */
++    RX_BASE = 0x084,
++    RX_NEXT = 0x088,
++    RX_LAST = 0x08c,
++    INT_ENABLE = 0xc40,
++    INT_RAW = 0xc44,
++    INT_STATUS = 0xc48,
++    INT_CLEAR = 0xc4c,
++    TXQ_FAILED_CLEAR = 0xcac,   /* collisions and timeouts, of which there are none */
++    TXQ_FAILED = 0xcb0,
++    TXQ_DONE_CLEAR = 0xcb4,
++    TXQ_DONE = 0xcb8,
++    TXQ0 = 0xd6c,               /* queue q is 16 bytes lower each; bits 31 and 30 start it */
++    MAC_RESET = 0xddc,          /* bit 0: out of reset */
++};
++#define TX_QUEUES       11
++#define TX_START        0xc0000000u
++#define INT_RECEIVED    0x4000
++#define INT_SENT        0x80
++#define RAM             0x40800000u
++#define TX_HEADER       8       /* before each frame sent: its length, with its checksum, and flags */
++
++/* A descriptor: its sizes are 14 bits here, 12 on the chips before. */
++typedef struct QEMU_PACKED {
++    uint32_t word;              /* size, length from bit 14, end of frame bit 30, the MAC's own bit 31 */
++    uint32_t buffer;
++    uint32_t next;
++} Descriptor;
++#define DESC_SIZE(w)    ((w) & 0x3fff)
++#define DESC_LENGTH(w)  (((w) >> 14) & 0x3fff)
++#define DESC_END        BIT(30)
++#define DESC_OWNED      BIT(31)
++
++/* The header before each frame, esp_wifi_rxctrl_t, what of it is said. */
++#define RX_HEADER       92
++enum {
++    H_RSSI = 0, H_RATE = 1, H_MATCH = 3, H_GROUP = 11, H_TIME = 12, H_NOISE = 20, H_CHANNEL = 21, H_FORMAT = 39,
++    H_LENGTH = 84, H_DUMPED = 86
++};
++
++static void update_irq(Esp32c6WifiState *c)
++{
++    Esp32WifiState *s = ESP32_WIFI(c);
++
++    qemu_set_irq(s->irq, (s->raw_interrupt & c->regs[INT_ENABLE / 4]) != 0);
++}
++
++static void raise_event(Esp32WifiState *s, uint32_t event)
++{
++    s->raw_interrupt |= event;
++    update_irq(ESP32C6_WIFI(s));
++}
++
++static bool read_descriptor(uint32_t at, Descriptor *d)
++{
++    if (address_space_read(&address_space_memory, at, MEMTXATTRS_UNSPECIFIED, d, sizeof(*d)) != MEMTX_OK) {
++        return false;
++    }
++    d->word = le32_to_cpu(d->word);
++    d->buffer = le32_to_cpu(d->buffer);
++    d->next = le32_to_cpu(d->next);
++    return true;
++}
++
++/* A frame off the queue `q`, its descriptors a chain, to the access point. */
++static void transmit(Esp32c6WifiState *c, unsigned q, uint32_t value)
++{
++    Esp32WifiState *s = ESP32_WIFI(c);
++    mac80211_frame frame = { 0 };
++    uint32_t at = RAM | (value & 0xfffff);
++    uint32_t length = 0;
++    uint8_t whole[TX_HEADER + offsetof(mac80211_frame, frame_length)];
++    Descriptor d;
++
++    /* Bounded by the frame: a chain that joins itself ends when it is full. */
++    for (int i = 0; i < 64 && read_descriptor(at, &d); i++) {
++        uint32_t n = DESC_LENGTH(d.word);
++
++        if (length + n > sizeof(whole)) {
++            qemu_log_mask(LOG_GUEST_ERROR, "esp32c6_wifi: a frame of more than %u bytes to send, dropped\n", length);
++            length = 0;
++            break;
++        }
++        address_space_read(&address_space_memory, d.buffer, MEMTXATTRS_UNSPECIFIED, whole + length, n);
++        length += n;
++        if ((d.word & DESC_END) || d.next == 0) {
++            break;
++        }
++        at = d.next;
++    }
++    if (length > TX_HEADER) {
++        frame.frame_length = length - TX_HEADER;
++        memcpy(&frame, whole + TX_HEADER, frame.frame_length);
++        Esp32_WLAN_handle_frame(s, &frame);
++    }
++    c->regs[TXQ_DONE / 4] |= 1u << q;
++    raise_event(s, INT_SENT);
++}
++
++static bool is_own(Esp32c6WifiState *c, int interface, const uint8_t *address)
++{
++    const uint32_t *own = &c->regs[(ADDRESS0 + 8 * interface) / 4];
++    uint8_t bytes[6];
++
++    stl_le_p(bytes, own[0]);
++    stw_le_p(bytes + 4, own[1] & 0xffff);
++    return (own[1] & BIT(16)) && memcmp(bytes, address, 6) == 0;
++}
++
++void esp32c6_wifi_receive(Esp32WifiState *s, mac80211_frame *frame, int length, int signal)
++{
++    Esp32c6WifiState *c = ESP32C6_WIFI(s);
++    g_autofree uint8_t *whole = g_malloc0(RX_HEADER + length);
++    bool group = frame->destination_address[0] & 1;
++    uint32_t written;
++    Descriptor d;
++
++    if (!(c->regs[RX_CONTROL / 4] & BIT(31)) || c->next == 0) {
++        return;
++    }
++    /* Nowhere to put it, and it is lost, as on the air. */
++    if (!read_descriptor(c->next, &d) || !(d.word & DESC_OWNED) || d.buffer == 0 ||
++        DESC_SIZE(d.word) < RX_HEADER + length) {
++        qemu_log_mask(LOG_GUEST_ERROR, "esp32c6_wifi: descriptor %08x (%08x) has no room for a frame of %d bytes\n",
++                      c->next, d.word, length);
++        return;
++    }
++    whole[H_RSSI] = (uint8_t)(int8_t)signal;
++    whole[H_RATE] = 11;                                 /* 6 Mbit/s */
++    for (int i = 0; i < 2; i++) {
++        /* Of interface i: to its address, or to a group and from its network. */
++        if (is_own(c, i, frame->destination_address) ||
++            (group && (c->regs[(ADDRESS0 + 8 * i) / 4 + 1] & BIT(16)))) {
++            whole[H_MATCH] |= 0x10 << i;
++        }
++    }
++    whole[H_GROUP] = group ? 0x80 : 0;
++    stl_le_p(whole + H_TIME, (uint32_t)qemu_clock_get_us(QEMU_CLOCK_VIRTUAL));
++    whole[H_NOISE] = (uint8_t)-97;
++    whole[H_CHANNEL] = esp32_wifi_channel & 0xf;
++    whole[H_FORMAT] = 1;                                /* 802.11g */
++    stw_le_p(whole + H_LENGTH, length);
++    stw_le_p(whole + H_DUMPED, length - 4);
++    memcpy(whole + RX_HEADER, frame, length);
++    address_space_write(&address_space_memory, d.buffer, MEMTXATTRS_UNSPECIFIED, whole, RX_HEADER + length);
++    written = cpu_to_le32(DESC_SIZE(d.word) | (RX_HEADER + length) << 14 | DESC_END);
++    address_space_write(&address_space_memory, c->next, MEMTXATTRS_UNSPECIFIED, &written, sizeof(written));
++    c->last = c->next;
++    c->next = d.next;
++    raise_event(s, INT_RECEIVED);
++}
++
++static uint64_t esp32c6_wifi_read(void *opaque, hwaddr addr, unsigned size)
++{
++    Esp32c6WifiState *c = opaque;
++    Esp32WifiState *s = ESP32_WIFI(c);
++
++    switch (addr) {
++    case RX_NEXT:
++        return c->next & 0xfffff;
++    case RX_LAST:
++        return c->last & 0xfffff;
++    case INT_RAW:
++        return s->raw_interrupt;
++    case INT_STATUS:
++        return s->raw_interrupt & c->regs[INT_ENABLE / 4];
++    case TXQ_FAILED:
++    case TXQ_FAILED_CLEAR:
++    case TXQ_DONE_CLEAR:
++        return 0;
++    case MAC_RESET:
++        return c->regs[addr / 4] | 1;
++    default:
++        return c->regs[addr / 4];
++    }
++}
++
++static void esp32c6_wifi_write(void *opaque, hwaddr addr, uint64_t value, unsigned size)
++{
++    Esp32c6WifiState *c = opaque;
++    Esp32WifiState *s = ESP32_WIFI(c);
++    Descriptor d;
++
++    switch (addr) {
++    case RX_CONTROL:
++        c->regs[RX_CONTROL / 4] = value & ~1u;
++        if ((value & 1) && c->next == 0 && c->last != 0 && read_descriptor(c->last, &d)) {
++            c->next = d.next;
++        }
++        return;
++    case RX_BASE:
++        c->regs[RX_BASE / 4] = value;
++        c->next = value;
++        c->last = 0;
++        return;
++    case RX_NEXT:
++    case RX_LAST:
++    case INT_RAW:
++    case INT_STATUS:
++    case TXQ_DONE:
++        return;
++    case INT_ENABLE:
++        c->regs[INT_ENABLE / 4] = value;
++        update_irq(c);
++        return;
++    case INT_CLEAR:
++        s->raw_interrupt &= ~value;
++        update_irq(c);
++        return;
++    case TXQ_DONE_CLEAR:
++        c->regs[TXQ_DONE / 4] &= ~value;
++        return;
++    default:
++        c->regs[addr / 4] = value;
++        /* Queues count downwards from the first's. */
++        if (addr <= TXQ0 && addr > TXQ0 - 16 * TX_QUEUES && (TXQ0 - addr) % 16 == 0 &&
++            (value & TX_START) == TX_START) {
++            c->regs[addr / 4] = value & ~TX_START;
++            transmit(c, (TXQ0 - addr) / 16, value);
++        }
++        return;
++    }
++}
++
++static const MemoryRegionOps esp32c6_wifi_ops = {
++    .read = esp32c6_wifi_read,
++    .write = esp32c6_wifi_write,
++    .endianness = DEVICE_LITTLE_ENDIAN,
++    .impl = { .min_access_size = 4, .max_access_size = 4 },
++};
++
++static void esp32c6_wifi_reset_hold(Object *obj, ResetType type)
++{
++    Esp32c6WifiState *c = ESP32C6_WIFI(obj);
++
++    memset(c->regs, 0, sizeof(c->regs));
++    c->next = c->last = 0;
++    ESP32_WIFI(obj)->raw_interrupt = 0;
++    update_irq(c);
++}
++
++static void esp32c6_wifi_realize(DeviceState *dev, Error **errp)
++{
++    Esp32WifiState *s = ESP32_WIFI(dev);
++
++    s->c6 = true;
++    memory_region_init_io(&s->iomem, OBJECT(dev), &esp32c6_wifi_ops, dev, TYPE_ESP32C6_WIFI, ESP32C6_WIFI_SIZE);
++    sysbus_init_mmio(SYS_BUS_DEVICE(dev), &s->iomem);
++    sysbus_init_irq(SYS_BUS_DEVICE(dev), &s->irq);
++    Esp32_WLAN_setup_ap(dev, s);
++}
++
++static void esp32c6_wifi_class_init(ObjectClass *klass, void *data)
++{
++    DeviceClass *dc = DEVICE_CLASS(klass);
++
++    dc->realize = esp32c6_wifi_realize;
++    dc->desc = "ESP32-C6 WiFi";
++    RESETTABLE_CLASS(klass)->phases.hold = esp32c6_wifi_reset_hold;
++}
++
++static const TypeInfo esp32c6_wifi_info = {
++    .name = TYPE_ESP32C6_WIFI,
++    .parent = TYPE_ESP32_WIFI,
++    .instance_size = sizeof(Esp32c6WifiState),
++    .class_init = esp32c6_wifi_class_init,
++};
++
++static void esp32c6_wifi_register_types(void)
++{
++    type_register_static(&esp32c6_wifi_info);
++}
++
++type_init(esp32c6_wifi_register_types)
 diff --git a/hw/misc/esp32s3_rtc_cntl.c b/hw/misc/esp32s3_rtc_cntl.c
 index 76076c7..b076c01 100644
 --- a/hw/misc/esp32s3_rtc_cntl.c
@@ -5664,7 +6365,7 @@ index 0000000..75cafda
 +
 +type_init(esp_saradc_register_types)
 diff --git a/hw/misc/meson.build b/hw/misc/meson.build
-index dc9ff35..b3b2cb0 100644
+index dc9ff35..37c9db5 100644
 --- a/hw/misc/meson.build
 +++ b/hw/misc/meson.build
 @@ -145,7 +145,16 @@ system_ss.add(when: 'CONFIG_XTENSA_ESP32', if_true: files(
@@ -5702,7 +6403,7 @@ index dc9ff35..b3b2cb0 100644
  ))
  
  system_ss.add(when: 'CONFIG_RISCV_ESP32C5', if_true: files(
-@@ -227,6 +244,7 @@ system_ss.add(when: 'CONFIG_RISCV_ESP32P4', if_true: files(
+@@ -227,11 +244,14 @@ system_ss.add(when: 'CONFIG_RISCV_ESP32P4', if_true: files(
  system_ss.add(when: 'CONFIG_RISCV_ESP32C6', if_true: files(
    'esp32c6_cache.c',
    'esp32c6_i2c_ana_mst.c',
@@ -5710,7 +6411,14 @@ index dc9ff35..b3b2cb0 100644
    'esp32c6_intpri.c',
    'esp32c6_jtag.c',
    'esp32c6_lp.c',
-@@ -258,6 +276,7 @@ system_ss.add(when: 'CONFIG_RISCV_ESP32H2', if_true: files(
+   'esp32c6_modem.c',
+   'esp32c6_pcr.c',
++  'esp32c6_apm.c',
++  'esp32c6_wifi.c',
+   'esp32c6_spi_mem.c',
+   'esp_sha.c',
+   'esp32c3_sha.c',
+@@ -258,6 +278,7 @@ system_ss.add(when: 'CONFIG_RISCV_ESP32H2', if_true: files(
  
  system_ss.add(when: 'CONFIG_XTENSA_ESP32S3', if_true: files(
    'esp32s3_cache.c',
@@ -7509,7 +8217,7 @@ index a3346cf..1021e05 100644
              s->sys_ext_dev_enc_dec_ctrl = value;
              break;
 diff --git a/hw/riscv/esp32c6.c b/hw/riscv/esp32c6.c
-index d6b493b..352d413 100644
+index d6b493b..d0f7244 100644
 --- a/hw/riscv/esp32c6.c
 +++ b/hw/riscv/esp32c6.c
 @@ -35,6 +35,7 @@
@@ -7520,19 +8228,21 @@ index d6b493b..352d413 100644
  #include "hw/misc/esp32c6_jtag.h"
  #include "hw/misc/esp32c6_modem.h"
  #include "hw/misc/unimp.h"
-@@ -51,8 +52,11 @@
+@@ -51,8 +52,13 @@
  #include "hw/timer/esp32c6_timg.h"
  #include "hw/timer/esp32c6_systimer.h"
  #include "hw/ssi/esp32c6_spi.h"
 +#include "hw/i2c/esp_i2c_v2.h"
 +#include "hw/ssi/esp32s3_gpspi.h"
  #include "hw/dma/esp32c6_gdma.h"
++#include "hw/misc/esp32c6_apm.h"
++#include "hw/misc/esp32c6_wifi.h"
  
 +#define C6_GPIO_INTR_SOURCE 30  /* ESP-IDF's ETS_GPIO_INTR_SOURCE */
  #define ESP32C6_RESET_ADDRESS       0x40000000
  #define ESP32C6_RESET_GPIO_NAME     "esp32c6.machine.reset_gpio"
  #define MB (1024*1024)
-@@ -120,6 +124,21 @@ static void esp32c6_reset_request(void *opaque, int n, int level)
+@@ -120,6 +126,21 @@ static void esp32c6_reset_request(void *opaque, int n, int level)
      }
  }
  
@@ -7554,7 +8264,7 @@ index d6b493b..352d413 100644
  static void esp32c6_init_spi_flash(Esp32C6MachineState *ms, BlockBackend *blk)
  {
      DeviceState *spi_master = DEVICE(&ms->spi1);
-@@ -295,6 +314,7 @@ static void esp32c6_machine_init(MachineState *machine)
+@@ -295,6 +316,7 @@ static void esp32c6_machine_init(MachineState *machine)
  
      qdev_init_gpio_in_named(DEVICE(&ms->soc), esp32c6_reset_request,
                             ESP32C6_RESET_GPIO_NAME, 1);
@@ -7562,7 +8272,7 @@ index d6b493b..352d413 100644
  
      /* Initialize child objects */
      for (int i = 0; i < ESP32C6_UART_COUNT; ++i) {
-@@ -379,9 +399,13 @@ static void esp32c6_machine_init(MachineState *machine)
+@@ -379,9 +401,13 @@ static void esp32c6_machine_init(MachineState *machine)
  
      /* GPIO */
      {
@@ -7576,7 +8286,7 @@ index d6b493b..352d413 100644
      }
  
      /* Cache (EXTMEM) */
-@@ -419,6 +443,13 @@ static void esp32c6_machine_init(MachineState *machine)
+@@ -419,6 +445,13 @@ static void esp32c6_machine_init(MachineState *machine)
          qdev_connect_gpio_out_named(DEVICE(&ms->lp), ESP32C6_LP_RESET_GPIO, 0,
                                      qdev_get_gpio_in_named(DEVICE(&ms->soc),
                                          ESP32C6_RESET_GPIO_NAME, 0));
@@ -7590,7 +8300,7 @@ index d6b493b..352d413 100644
      }
  
      /* SPI0 MEM controller (MMU, timing calibration) */
-@@ -432,6 +463,16 @@ static void esp32c6_machine_init(MachineState *machine)
+@@ -432,6 +465,16 @@ static void esp32c6_machine_init(MachineState *machine)
          memory_region_add_subregion_overlap(sys_mem, ESP32C6_SPI_MEM_BASE, mr, 0);
      }
  
@@ -7607,10 +8317,48 @@ index d6b493b..352d413 100644
      /* I2C Analog Master */
      {
          sysbus_realize(SYS_BUS_DEVICE(&ms->i2c_ana_mst), &error_fatal);
-@@ -453,6 +494,25 @@ static void esp32c6_machine_init(MachineState *machine)
+@@ -453,6 +496,63 @@ static void esp32c6_machine_init(MachineState *machine)
          }
      }
  
++    /* Its WiFi, where -nic model=esp32c6_wifi asks for it, over the radio's
++     * registers that otherwise only keep what is written; its address is the
++     * efuse's, as the chip's own is. */
++    {
++        NICInfo *nd = qemu_find_nic_info(TYPE_ESP32C6_WIFI, false, NULL);
++
++        if (nd != NULL) {
++            const uint8_t *mac = (const uint8_t *)&ms->efuse.parent.parent.efuses.blocks.rd_mac_spi_sys_0;
++            DeviceState *wifi = qdev_new(TYPE_ESP32C6_WIFI);
++
++            object_property_add_child(OBJECT(machine), "wifi", OBJECT(wifi));
++            device_cold_reset(DEVICE(&ms->efuse));
++            for (int i = 0; i < 6; i++) {
++                ESP32_WIFI(wifi)->macaddr[i] = mac[5 - i];
++            }
++            qdev_set_nic_properties(wifi, nd);
++            sysbus_realize_and_unref(SYS_BUS_DEVICE(wifi), &error_fatal);
++            memory_region_add_subregion_overlap(sys_mem, 0x600a4000,
++                                                sysbus_mmio_get_region(SYS_BUS_DEVICE(wifi), 0), 0);
++            sysbus_connect_irq(SYS_BUS_DEVICE(wifi), 0, qdev_get_gpio_in(intmatrix_dev, 0));
++        }
++    }
++
++    /* Who may reach which memory, which a DMA meets. */
++    {
++        DeviceState *apm = qdev_new(TYPE_ESP32C6_APM);
++        SysBusDevice *sbd = SYS_BUS_DEVICE(apm);
++
++        object_property_add_child(OBJECT(machine), "apm", OBJECT(apm));
++        sysbus_realize_and_unref(sbd, &error_fatal);
++        memory_region_add_subregion_overlap(sys_mem, 0x60098000, sysbus_mmio_get_region(sbd, 0), 0);
++        memory_region_add_subregion_overlap(sys_mem, 0x60099000, sysbus_mmio_get_region(sbd, 1), 0);
++        memory_region_add_subregion_overlap(sys_mem, 0x600b3800, sysbus_mmio_get_region(sbd, 2), 0);
++        sysbus_connect_irq(sbd, 0, qdev_get_gpio_in(intmatrix_dev, C6_ETS_HP_APM_M1_INTR_SOURCE));
++        ESP_GDMA(&ms->gdma)->allows = esp32c6_apm_allows_gdma;
++        ESP_GDMA(&ms->gdma)->allows_opaque = apm;
++    }
++
 +    /* The I2C controller and SPI2, the buses a board's own parts are on. */
 +    {
 +        DeviceState *i2c = qdev_new(TYPE_ESP_I2C_V2);
@@ -7633,6 +8381,15 @@ index d6b493b..352d413 100644
      /* SHA */
      {
          ms->sha.parent.parent.gdma = ESP_GDMA(&ms->gdma);
+@@ -494,6 +594,8 @@ static void esp32c6_machine_init(MachineState *machine)
+     /* MODEM_LPCON (modem clock control) */
+     {
+         sysbus_realize(SYS_BUS_DEVICE(&ms->modem), &error_fatal);
++        memory_region_add_subregion_overlap(sys_mem, 0x600a0000,
++                                            sysbus_mmio_get_region(SYS_BUS_DEVICE(&ms->modem), 1), -10);
+         MemoryRegion *mr = sysbus_mmio_get_region(SYS_BUS_DEVICE(&ms->modem), 0);
+         memory_region_add_subregion_overlap(sys_mem, ESP32C6_MODEM_BASE, mr, 0);
+     }
 diff --git a/hw/ssi/esp32_spi.c b/hw/ssi/esp32_spi.c
 index 65ca666..5f24133 100644
 --- a/hw/ssi/esp32_spi.c
@@ -8720,6 +9477,23 @@ index e49532e..adeec9b 100644
 +REG32(ESP32C6_UART_TOUT_CONF, 0x64)
 +    FIELD(ESP32C6_UART_TOUT_CONF, RX_TOUT_EN, 0, 1)
 +    FIELD(ESP32C6_UART_TOUT_CONF, RX_TOUT_THRHD, 2, 10)
+diff --git a/include/hw/dma/esp_gdma.h b/include/hw/dma/esp_gdma.h
+index 406711d..bcf89d0 100644
+--- a/include/hw/dma/esp_gdma.h
++++ b/include/hw/dma/esp_gdma.h
+@@ -121,6 +121,12 @@ typedef struct ESPGdmaState {
+     /* Keep a pointer to the SoC DRAM */
+     MemoryRegion* soc_mr;
+     AddressSpace dma_as;
++    /* A chip with access permissions asks here, set by the machine, before
++     * each read or write; NULL allows all. `master` is the peripheral the
++     * channel at work is bound to. */
++    bool (*allows)(void *opaque, uint32_t peripheral, uint32_t addr, uint32_t length, bool write);
++    void *allows_opaque;
++    uint32_t master;
+ } ESPGdmaState;
+ 
+ 
 diff --git a/include/hw/gpio/esp32_gpio.h b/include/hw/gpio/esp32_gpio.h
 index 39d8733..1b23c6f 100644
 --- a/include/hw/gpio/esp32_gpio.h
@@ -8986,10 +9760,10 @@ index 32c240e..1ae74da 100644
      FIELD(RTC_CNTL_OPTIONS0, SW_PROCPU_RESET, 5, 1)
 diff --git a/include/hw/misc/esp32_wifi.h b/include/hw/misc/esp32_wifi.h
 new file mode 100644
-index 0000000..86c0541
+index 0000000..2f7c154
 --- /dev/null
 +++ b/include/hw/misc/esp32_wifi.h
-@@ -0,0 +1,165 @@
+@@ -0,0 +1,167 @@
 +#pragma once
 +
 +#include "hw/hw.h"
@@ -9047,6 +9821,7 @@ index 0000000..86c0541
 +    uint8_t softap_macaddr[6];       
 +
 +    uint8_t mode;  
++    bool c6;        /* an ESP32-C6's, esp32c6_wifi.c */
 +    bool access_points_off;
 +    /* An access point of the user's own naming, open without a password. */
 +    char *wifi_ssid;
@@ -9066,6 +9841,7 @@ index 0000000..86c0541
 +void Esp32_WLAN_class_init(ObjectClass *klass);
 +void Esp32_sendFrame(Esp32WifiState *s, struct mac80211_frame *frame,int length, int signal_strength);
 +void Esp32_WLAN_frame_delivered(Esp32WifiState *s);
++void esp32c6_wifi_receive(Esp32WifiState *s, struct mac80211_frame *frame, int length, int signal);
 +
 +REG32(WIFI_BSSID_ADDR_FST_0, 0x000);
 +REG32(WIFI_BSSID_ADDR_SND_0, 0x004);
@@ -9262,6 +10038,40 @@ index 0000000..256caee
 +REG32(C3_WIFI_TX_DURATION, 0x318);
 +REG32(C3_WIFI_OFFSET_REG, 0xc64);
 +
+diff --git a/include/hw/misc/esp32c6_apm.h b/include/hw/misc/esp32c6_apm.h
+new file mode 100644
+index 0000000..0b62211
+--- /dev/null
++++ b/include/hw/misc/esp32c6_apm.h
+@@ -0,0 +1,28 @@
++/*
++ * esp32c6_apm.h -- the ESP32-C6's access permission management: which master
++ * may reach which memory. hull's.
++ */
++#pragma once
++
++#include "hw/sysbus.h"
++
++#define TYPE_ESP32C6_APM "misc.esp32c6.apm"
++OBJECT_DECLARE_SIMPLE_TYPE(Esp32c6ApmState, ESP32C6_APM)
++
++#define ESP32C6_APM_REGS (0x800 / 4)
++
++struct Esp32c6ApmState {
++    SysBusDevice parent_obj;
++    MemoryRegion tee_mr;
++    MemoryRegion hp_mr;         /* HP_APM, then LP_APM0 */
++    MemoryRegion lp_mr;
++    qemu_irq irq;               /* path M1's */
++    uint32_t tee[32];
++    uint32_t hp[ESP32C6_APM_REGS];
++    uint32_t lp0[ESP32C6_APM_REGS];
++    uint32_t lp[ESP32C6_APM_REGS];
++};
++
++/* Whether GDMA for the peripheral its channel is bound to may read, or write,
++ * the `length` bytes at `addr`; refused, it is recorded as the chip does. */
++bool esp32c6_apm_allows_gdma(void *opaque, uint32_t peripheral, uint32_t addr, uint32_t length, bool write);
 diff --git a/include/hw/misc/esp32c6_lp.h b/include/hw/misc/esp32c6_lp.h
 index 4c005ca..ec4bea5 100644
 --- a/include/hw/misc/esp32c6_lp.h
@@ -9297,6 +10107,19 @@ index 4c005ca..ec4bea5 100644
 +    Esp32GpioState *gpio;       /* set by the machine */
 +    ESPTimgState *timg[2];
  } ESP32C6LpState;
+diff --git a/include/hw/misc/esp32c6_modem.h b/include/hw/misc/esp32c6_modem.h
+index 2a2c73a..d2b5179 100644
+--- a/include/hw/misc/esp32c6_modem.h
++++ b/include/hw/misc/esp32c6_modem.h
+@@ -20,6 +20,8 @@
+ typedef struct {
+     SysBusDevice parent;
+     MemoryRegion iomem;
++    MemoryRegion radio;
++    uint32_t radio_regs[0xf000 / 4];    /* 0x600a0000 to 0x600aefff */
+     uint32_t clk_conf;
+     uint32_t clk_conf_force_on;
+     uint32_t rst_conf;
 diff --git a/include/hw/misc/esp32c6_pcr.h b/include/hw/misc/esp32c6_pcr.h
 index 44c5e85..7fbc2a9 100644
 --- a/include/hw/misc/esp32c6_pcr.h
@@ -9308,10 +10131,14 @@ index 44c5e85..7fbc2a9 100644
 +    uint32_t regs[0x13c / 4];
  } ESP32C6PcrState;
 diff --git a/include/hw/misc/esp32c6_reg.h b/include/hw/misc/esp32c6_reg.h
-index 702453c..5725a8d 100644
+index 702453c..ce66e31 100644
 --- a/include/hw/misc/esp32c6_reg.h
 +++ b/include/hw/misc/esp32c6_reg.h
-@@ -52,6 +52,7 @@
+@@ -49,9 +49,11 @@
+ #define C6_ETS_EFUSE_INTR_SOURCE                14
+ #define C6_ETS_FROM_CPU_INTR0_SOURCE            22
+ #define C6_ETS_GPIO_INTR_SOURCE                 30
++#define C6_ETS_HP_APM_M1_INTR_SOURCE            36
  #define C6_ETS_UART0_INTR_SOURCE                43
  #define C6_ETS_UART1_INTR_SOURCE                44
  #define C6_ETS_USB_SERIAL_JTAG_INTR_SOURCE      48
@@ -9319,6 +10146,31 @@ index 702453c..5725a8d 100644
  #define C6_ETS_TG0_T0_LEVEL_INTR_SOURCE         51
  #define C6_ETS_TG0_WDT_LEVEL_INTR_SOURCE        53
  #define C6_ETS_TG1_T0_LEVEL_INTR_SOURCE         54
+diff --git a/include/hw/misc/esp32c6_wifi.h b/include/hw/misc/esp32c6_wifi.h
+new file mode 100644
+index 0000000..ecf778e
+--- /dev/null
++++ b/include/hw/misc/esp32c6_wifi.h
+@@ -0,0 +1,19 @@
++/*
++ * esp32c6_wifi.h -- the ESP32-C6's WiFi MAC, on the access point lcgamboa's
++ * model of the ESP32 and C3 has. hull's.
++ */
++#pragma once
++
++#include "hw/misc/esp32_wifi.h"
++
++#define TYPE_ESP32C6_WIFI "esp32c6_wifi"
++OBJECT_DECLARE_SIMPLE_TYPE(Esp32c6WifiState, ESP32C6_WIFI)
++
++#define ESP32C6_WIFI_SIZE 0x2000
++
++struct Esp32c6WifiState {
++    Esp32WifiState parent_obj;
++    uint32_t regs[ESP32C6_WIFI_SIZE / 4];
++    uint32_t next;      /* the descriptor the next frame received goes to, or 0 */
++    uint32_t last;      /* and the one the last went to */
++};
 diff --git a/include/hw/misc/esp32s3_rtc_cntl.h b/include/hw/misc/esp32s3_rtc_cntl.h
 index 45bd7e2..9f60e36 100644
 --- a/include/hw/misc/esp32s3_rtc_cntl.h
