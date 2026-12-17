@@ -1,3 +1,15 @@
+hull (0.90-042) unstable; urgency=medium
+
+  * (needs (commands ...) (packages ...)): a run on a host's own / says what
+    it must find there, and a host without it ends the run 69, naming it.
+  * (spare "16G") on a pool holds a run back while the host has not the
+    memory for it and that much besides.
+  * hull runs and the Runs window show what a run's scratch holds.
+  * hull-genesis, hull-32x and hull-apple2: (until (PC ...)) takes any number
+    of addresses, where it took sixteen.
+
+ -- Nabeel Sowan <nabeel@vibes.se>  Thu, 17 Dec 2026 04:57:16 +0100
+
 hull (0.90-041) unstable; urgency=medium
 
   * hull -H HOST no longer has that host's core replaced by every command,
