@@ -261,6 +261,14 @@ if [ $# -gt 0 ]; then
 			*-net-nat) nat=$image ;;
 			*-net-wire-a) wire_a=$image ;;
 			*-net-wire-b) wire_b=$image ;;
+			# On hull's own build alone; with no boot ROM, as the
+			# suite's data directory has none.
+			esp8266) [ -z "${LORA_QEMU:-}" ] || {
+				HULL_ESP_LORA_QEMU=$LORA_QEMU
+				export HULL_ESP_LORA_QEMU
+				board d1 d1-mini "$image"
+				unset HULL_ESP_LORA_QEMU
+			} ;;
 			*) board "$name" "$name" "$image" ;;
 			esac
 		done
@@ -743,6 +751,49 @@ open(sys.argv[2], "wb").write(d + b"\xff" * (4 * 1024 * 1024 - len(d)))' "$c6" "
 		printf '%s\n' "$bus" | grep -qx 'watchdog rst:0x7 (TG0WDT_SYS_RST)' || fail "an S3's watchdog does not reset it" "$bus"
 	else
 		printf 'board: no S3 firmware tried: MicroPython for the S3 not fetched\n'
+	fi
+	# An ESP8266 with firmware not ours, which calls the chip's boot ROM:
+	# without one that is said; with the user's, where they have put one,
+	# MicroPython starts, its files kept in flash, its pins, ADC and
+	# deep sleep as the others'.
+	e8=${BUILD_DIR:?}/test/board-data/ESP8266_GENERIC-20250415-v1.25.0.bin
+	[ -f "$e8" ] || curl -fsS -m 200 -o "$e8.part" \
+		https://micropython.org/resources/firmware/ESP8266_GENERIC-20250415-v1.25.0.bin &&
+		mv "$e8.part" "$e8" 2> /dev/null
+	if [ -f "$e8" ] && printf '0dc124cc782d0e5f810b06a9e946e02a18ab1e36d67a94a077c3e89dab9a55c6  %s\n' "$e8" | sha256sum -c --quiet > /dev/null 2>&1; then
+		cp "$e8" "$root/e8.fw"
+		printf '(machine (backend pc) (hostname "e8") (source "image:./e8.fw") (tuning (pc (machine nodemcu-v2) (icount 3))))\n' > "$root/e8.conf"
+		mkdir -p "$root/run-norom"
+		chmod 700 "$root/run-norom"
+		out=$(cd "$root" && XDG_RUNTIME_DIR=$root/run-norom HULL_ESP_LORA_QEMU=$LORA_QEMU timeout -k 2 15 "$hull" run -f "$root/e8.conf" 2>&1)
+		cases=$((cases + 1))
+		printf '%s\n' "$out" | grep -q "called the chip's boot ROM" || fail "firmware that wants the ESP8266's boot ROM says so" "$out"
+		if [ -f "${ESP8266_ROM:-/nonexistent}" ]; then
+			mkdir -p "$root/run-rom" "$root/romdata/hull"
+			chmod 700 "$root/run-rom"
+			cp "$ESP8266_ROM" "$root/romdata/hull/esp8266-rom.bin"
+			(cd "$root" && XDG_RUNTIME_DIR=$root/run-rom XDG_DATA_HOME=$root/romdata HULL_ESP_LORA_QEMU=$LORA_QEMU \
+				exec timeout -k 2 200 "$hull" run -f "$root/e8.conf" > "$root/e8.out" 2>&1) &
+			runner=$!
+			tries=0
+			until grep -aq 'MicroPython v' "$root/e8.out" 2> /dev/null || [ "$tries" -ge 120 ]; do
+				tries=$((tries + 1))
+				sleep 0.5
+			done
+			sleep 2
+			said=$(XDG_RUNTIME_DIR=$root/run-rom timeout 120 python3 -I "$(cd "$(dirname "$0")" && pwd)/board/mp_8266.py" "$hull" e8 2>&1)
+			XDG_RUNTIME_DIR=$root/run-rom timeout 30 "$hull" stop e8 > /dev/null 2>&1
+			wait "$runner"
+			cases=$((cases + 4))
+			printf '%s\n' "$said" | grep -qx 'file is 4194304 kept' || fail "an ESP8266 keeps a file in its flash" "$said"
+			printf '%s\n' "$said" | grep -qx 'adc is 512' || fail "an ESP8266's ADC reads what hull drives it with" "$said"
+			printf '%s\n' "$said" | grep -qx 'pin is 0 1 1' || fail "an ESP8266's pin is pressed, read and interrupts" "$said"
+			printf '%s\n' "$said" | grep -qx "deep is True b'kept' kept" || fail "an ESP8266 sleeps deeply and wakes by its timer" "$said"
+		else
+			printf 'board: no MicroPython on an ESP8266: ESP8266_ROM names no boot ROM\n'
+		fi
+	else
+		printf 'board: no ESP8266 firmware tried: MicroPython for it not fetched\n'
 	fi
 	# An ESP32-C3's WiFi, lcgamboa's C3 model in the RISC-V qemu make
 	# esp-qemu-lora builds beside the Xtensa one: MicroPython's published

@@ -252,6 +252,10 @@ typedef struct board {
 #define ESP_RV(name, chip, flash, boot) \
 	{ name, "qemu-system-riscv32", ESP_LOAD, chip, flash, boot, "open_eth" }
 
+/* The chip before them, on hull's build of the same qemu alone. */
+#define ESP8266(name, flash) \
+	{ name, "qemu-system-xtensa", ESP_LOAD, "esp8266", flash, 0u, NULL }
+
 static const board boards[] = {
 	{ "arduino-uno",          "qemu-system-avr", "-bios", NULL, 0u, 0u, NULL },
 	{ "arduino-duemilanove",  "qemu-system-avr", "-bios", NULL, 0u, 0u, NULL },
@@ -299,12 +303,38 @@ static const board boards[] = {
 	ESP_RV("esp32h2", "esp32h2", 0u, 0u),
 	ESP_RV("esp32-h2-devkitm-1", "esp32h2", 4u, 0u),
 	ESP_RV("esp32p4", "esp32p4", 0u, 0x2000u),
+	ESP8266("esp8266", 0u),
+	ESP8266("esp-01", 1u),
+	ESP8266("nodemcu-v2", 4u),
+	ESP8266("d1-mini", 4u),
 	ESP_RV("esp32-p4-function-ev-board", "esp32p4", 16u, 0x2000u),
 };
 
 static int is_esp(const board *b)
 {
 	return b != NULL && strcmp(b->load, ESP_LOAD) == 0;
+}
+
+static int is_esp8266(const board *b)
+{
+	return is_esp(b) && strcmp(b->chip, "esp8266") == 0;
+}
+
+/* The ESP8266's boot ROM, Espressif's and so the user's to put there, read
+ * off a chip: $XDG_DATA_HOME/hull/esp8266-rom.bin, 64 kB, into `out`. 0, or
+ * -1 where there is none, and the firmware is started without. */
+static int esp8266_rom(char *out, size_t cap)
+{
+	const char *data = getenv("XDG_DATA_HOME");
+	const char *home = getenv("HOME");
+	struct stat is;
+	int         n;
+
+	if (data != NULL && data[0] == '/')
+		n = snprintf(out, cap, "%s/hull/esp8266-rom.bin", data);
+	else
+		n = snprintf(out, cap, "%s/.local/share/hull/esp8266-rom.bin", home != NULL ? home : "");
+	return n > 0 && (size_t)n < cap && stat(out, &is) == 0 && is.st_size == 65536 ? 0 : -1;
 }
 
 /* The boards with an SX1276 on VSPI, NSS on GPIO 18, NRESET on 14 and DIO0
@@ -626,6 +656,53 @@ static int esp_wifi_emulator(const board *b, char *out, size_t cap)
 }
 
 /*
+ * What esptool.py and a module's maker do to an ESP8266's flash, done to the
+ * run's copy: the image's header says how large the flash is, where its SDK
+ * looks for its settings and leaves the rest alone, and a build's says 1 MB
+ * or less; and 16 kB below that end are the radio's constants, without which
+ * the SDK restarts for ever. Those here are its version, 5 and 8, and a 26
+ * MHz crystal, the rest 0, there being no radio. Neither is touched where the
+ * image has its own. 0, or -1.
+ */
+static int esp8266_flash(const char *path)
+{
+	uint8_t     header[4];
+	uint8_t     constants[128] = { 0 };
+	uint8_t     there[sizeof constants];
+	struct stat is;
+	off_t       at;
+	int         good = -1;
+	int         fd = open(path, O_RDWR | O_CLOEXEC);
+
+	if (fd < 0)
+		return -1;
+	constants[0] = 5u;
+	constants[1] = 8u;
+	constants[48] = 1u;
+	if (fstat(fd, &is) == 0 && pread(fd, header, sizeof header, 0) == (ssize_t)sizeof header) {
+		/* The size is the upper half of the fourth byte: 2 is 1 MB, 3 is
+		 * 2 MB, 4 is 4, and 8 and 9 are 8 and 16. */
+		unsigned code = is.st_size >> 20 == 1 ? 2u : is.st_size >> 20 == 2 ? 3u : is.st_size >> 20 == 4 ? 4u :
+		                is.st_size >> 20 == 8 ? 8u : 9u;
+
+		header[3] = (uint8_t)(code << 4 | (header[3] & 0xfu));
+		at = is.st_size - 0x4000;
+		if (pwrite(fd, header, sizeof header, 0) == (ssize_t)sizeof header &&
+		    pread(fd, there, sizeof there, at) == (ssize_t)sizeof there) {
+			good = 0;
+			for (unsigned i = 0u; i < sizeof there; i++)
+				if (there[i] != 0xffu)
+					good = 1;          /* its own: left as they are */
+			if (good == 0 && pwrite(fd, constants, sizeof constants, at) != (ssize_t)sizeof constants)
+				good = -1;
+		}
+	}
+	if (close(fd) != 0)
+		good = -1;
+	return good < 0 ? -1 : 0;
+}
+
+/*
  * An ESP32's flash for this run: the firmware, a whole flash image, copied
  * into the run directory and filled out with erased flash, 0xff, to the
  * board's size, or for a bare chip to the smallest of 4, 8 and 16 MB that
@@ -690,6 +767,8 @@ static int esp_flash(hull_machine *m, const board *b)
 			good = 0;
 	}
 	close(in);
+	if (good && is_esp8266(b) && esp8266_flash(run_file(m, "flash.bin")) != 0)
+		good = 0;
 	if (!good) {
 		snprintf(m->why, sizeof m->why, "the board's flash could not be made in the run "
 		         "directory\n");
@@ -818,6 +897,11 @@ static int prepare_state(hull_machine *m)
 	if (m->lora != NULL && esp_lora_emulator(from, sizeof from) != 0) {
 		snprintf(m->why, sizeof m->why, "a LoRa radio needs Espressif's qemu built with hull's "
 		         "SX1276: `make esp-qemu-lora install-esp-qemu` in its source\n");
+		return -1;
+	}
+	if (is_esp8266(b) && esp_lora_emulator(from, sizeof from) != 0) {
+		snprintf(m->why, sizeof m->why, "an ESP8266 is in hull's own build of Espressif's qemu alone: "
+		         "`make esp-qemu-lora install-esp-qemu` in its source\n");
 		return -1;
 	}
 	if (esp_chip_card(m) && b != NULL && esp_wifi_emulator(b, from, sizeof from) != 0) {
@@ -2120,6 +2204,7 @@ static void exec_board(const hull_machine *m, const board *b)
 	char  netdev[64];
 	char  monitor[48];
 	char  serial2[48];
+	char  boot_rom[4400];
 	char *argv[56];
 	int   n = 0;
 	int   monitor_fd;
@@ -2298,6 +2383,10 @@ static void exec_board(const hull_machine *m, const board *b)
 			return;
 		}
 		argv[0] = emulator;
+		if (is_esp8266(b) && esp8266_rom(boot_rom, sizeof boot_rom) == 0) {
+			argv[n++] = "-bios";
+			argv[n++] = boot_rom;
+		}
 		/* Its WiFi's MAC, from the efuse esp_efuse made. */
 		if (wifi || emac) {
 			snprintf(efuse, sizeof efuse, "file=%.4400s,if=none,format=raw,id=efuse",
@@ -4809,9 +4898,19 @@ static hull_status drive_adc(hull_machine *m, const char *input, const char *lev
 	unsigned long value = level != NULL ? strtoul(level, &stop, 10) : 9999u;
 	const char   *wrong;
 
+	/* An ESP8266 has the one input, and reads 1023 at its most. */
+	if (is_esp8266(b)) {
+		if (input == NULL || level == NULL || strcmp(input, "0") != 0 || stop == level || *stop != '\0' ||
+		    value > 1023u)
+			return fail(error, HULL_ERR_RUNTIME, "`adc 0 LEVEL`: an ESP8266's one input, and what it "
+			            "converts to, 0 to 1023");
+		snprintf(command, sizeof command, "{\"execute\":\"qom-set\",\"arguments\":{\"path\":"
+		         "\"/machine/soc\",\"property\":\"adc\",\"value\":\"%lu\"}}\n", value);
+		return (wrong = qmp(m, command)) == NULL ? HULL_OK : fail(error, HULL_ERR_RUNTIME, wrong);
+	}
 	if (!is_esp(b) || (strcmp(b->chip, "esp32c3") != 0 && strcmp(b->chip, "esp32c6") != 0 &&
 	                   strcmp(b->chip, "esp32s3") != 0))
-		return fail(error, HULL_ERR_UNSUPPORTED, "`adc` is an ESP32-C3's, C6's or S3's");
+		return fail(error, HULL_ERR_UNSUPPORTED, "`adc` is an ESP32-C3's, C6's or S3's, or an ESP8266's");
 	if (input == NULL || level == NULL || end == input || *end != '\0' || stop == level || *stop != '\0' ||
 	    number > 15u || value > 4095u)
 		return fail(error, HULL_ERR_RUNTIME, "`adc N LEVEL`: ADC1's input N, and what it converts to, 0 to 4095");
@@ -4833,8 +4932,9 @@ static hull_status drive_pin(hull_machine *m, const char *pin, const char *level
 	const char   *wrong;
 
 	if (!is_esp(b) || (strcmp(b->chip, "esp32") != 0 && strcmp(b->chip, "esp32c3") != 0 &&
-	                   strcmp(b->chip, "esp32c6") != 0 && strcmp(b->chip, "esp32s3") != 0))
-		return fail(error, HULL_ERR_UNSUPPORTED, "`pin` is an ESP32's, C3's, C6's or S3's");
+	                   strcmp(b->chip, "esp32c6") != 0 && strcmp(b->chip, "esp32s3") != 0 &&
+	                   strcmp(b->chip, "esp8266") != 0))
+		return fail(error, HULL_ERR_UNSUPPORTED, "`pin` is an ESP32's, C3's, C6's or S3's, or an ESP8266's");
 	if (pin == NULL || level == NULL || end == pin || *end != '\0' || number > 39u ||
 	    (strcmp(level, "0") != 0 && strcmp(level, "1") != 0 && strcmp(level, "off") != 0))
 		return fail(error, HULL_ERR_RUNTIME, "`pin N 0`, `pin N 1`, or `pin N off` for nothing "
@@ -4842,7 +4942,7 @@ static hull_status drive_pin(hull_machine *m, const char *pin, const char *level
 	snprintf(command, sizeof command, "{\"execute\":\"qom-set\",\"arguments\":{\"path\":"
 	         "\"%s\",\"property\":\"drive\",\"value\":\"%lu=%s\"}}\n",
 	         strcmp(b->chip, "esp32") == 0 || strcmp(b->chip, "esp32s3") == 0 ? "/machine/soc/gpio" :
-	                                                                            "/machine/gpio", number,
+	         is_esp8266(b) ? "/machine/soc" : "/machine/gpio", number,
 	         strcmp(level, "off") == 0 ? "" : level);
 	if ((wrong = qmp(m, command)) != NULL)
 		return fail(error, HULL_ERR_RUNTIME, strstr(wrong, "drive") != NULL ?
@@ -5229,6 +5329,10 @@ static hull_status pc_stats(hull_core *core, hull_machine *m, hull_buf *out, hul
                    "`console 2`"
 #define BOARD_NOTE "a microcontroller board, booted from its firmware, the image: source; " \
                    "its first UART the machine's serial port, its console"
+#define ESP8266_NOTE "an ESP8266 on hull's build of Espressif's qemu (make esp-qemu-lora), booted from its " \
+                     "firmware, the image: source, from flash 0; its UART0 the machine's serial port; no radio. " \
+                     "Its boot ROM is yours to read off a chip into ~/.local/share/hull/esp8266-rom.bin: without " \
+                     "it only firmware that calls none of it runs"
 #define ESP_NOTE "an Espressif chip on Espressif's qemu (hull esp fetch), booted from its " \
                  "firmware, the image: source, a whole flash image; its UART0 the machine's " \
                  "serial port, its console; no radio"
@@ -5395,6 +5499,10 @@ static const hull_cap_entry entries[] = {
 	  "an ESP32-S3 with an SX1276 on SPI2 (NSS 7, NRESET 8, DIO0 9), its radio by (lora NAME)",
 	  NULL },
 	{ "pc.machine.esp32c3", HULL_SUP_NATIVE, ESP_NOTE, NULL },
+	{ "pc.machine.esp8266", HULL_SUP_NATIVE, ESP8266_NOTE, NULL },
+	{ "pc.machine.esp-01", HULL_SUP_NATIVE, ESP8266_NOTE, NULL },
+	{ "pc.machine.nodemcu-v2", HULL_SUP_NATIVE, ESP8266_NOTE, NULL },
+	{ "pc.machine.d1-mini", HULL_SUP_NATIVE, ESP8266_NOTE, NULL },
 	{ "pc.machine.esp32-c3-devkitm-1", HULL_SUP_NATIVE, ESP_NOTE, NULL },
 	{ "pc.machine.xiao-esp32c3", HULL_SUP_NATIVE, ESP_NOTE, NULL },
 	{ "pc.machine.esp32c5", HULL_SUP_NATIVE, ESP_NOTE, NULL },

@@ -6,7 +6,7 @@
  * does; position-independent, no literals or calls, each constant built
  * by shifts. Loaded by the chip's ROM as its bootloader, one segment,
  * test/board/esp_image.py making the flash image. S3 selects the S3's
- * UART0 and its RAM. a2 the UART, a4 the line's buffer, a7 its end.
+ * UART0 and its RAM, E8266 the ESP8266's. a2 the UART, a4 the line's buffer, a7 its end.
  */
 	.macro put r
 91:	l32i	a6, a2, 0x1c
@@ -22,7 +22,15 @@
 	.text
 	.global	start
 start:
-#ifdef S3
+#if defined(E8266)
+	movi	a2, 6
+	slli	a2, a2, 28
+	movi	a4, 1
+	slli	a4, a4, 30
+	movi	a3, 3
+	slli	a3, a3, 15
+	sub	a4, a4, a3
+#elif defined(S3)
 	movi	a2, 6
 	slli	a2, a2, 28
 	movi	a4, 0x3fc

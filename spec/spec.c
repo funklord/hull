@@ -708,6 +708,7 @@ static const char *const pc_machine_values[] = {
 	"heltec-wifi-lora-32-v3", "xiao-esp32s3", "lilygo-t-display-s3", "lilygo-t3-s3", "esp32c3",
 	"esp32-c3-devkitm-1", "xiao-esp32c3", "esp32c5", "esp32c6", "esp32-c6-devkitc-1",
 	"xiao-esp32c6", "esp32c61", "esp32h2", "esp32-h2-devkitm-1", "esp32p4",
+	"esp8266", "esp-01", "nodemcu-v2", "d1-mini",
 	"esp32-p4-function-ev-board", NULL
 };
 static const char *const pc_vga_values[]     = { "std", "cirrus", "vmware", "virtio", "vbox", "none",

@@ -9402,6 +9402,1300 @@ index 97ddd1e..3314152 100644
          case A_SYSTEM_BT_LPCK_DIV_INT:
              s->bt_lpck_div_int = value & 0xFFF;   /* 12-bit divider */
              break;
+diff --git a/hw/xtensa/esp8266.c b/hw/xtensa/esp8266.c
+new file mode 100644
+index 0000000..d41c53f
+--- /dev/null
++++ b/hw/xtensa/esp8266.c
+@@ -0,0 +1,1275 @@
++/*
++ * esp8266.c -- the ESP8266: one lx106 CPU, 96 kB of data RAM, 64 kB for code,
++ * its SPI flash seen a megabyte at a time through the cache, two UARTs, the
++ * FRC1 and FRC2 timers, GPIO 0 to 16, the second SPI as a master, the watchdog,
++ * the ADC, and the RTC with deep sleep. hull's.
++ *
++ * Registers are per Espressif's ESP8266_RTOS_SDK (components/esp8266/include)
++ * and, where that says nothing, as Max Filippov's machine of 2015 found them
++ * (github.com/OSLL/qemu-xtensa, branch xtensa-esp8266).
++ *
++ * The boot ROM is Espressif's and not here: `-bios FILE` gives one, read off a
++ * chip, 64 kB, and most firmware calls into it. Without one the machine does
++ * what it would: the image at the flash's start is put in RAM and entered, and
++ * of its functions there are the reset and, doing nothing, the cache's on and
++ * off, the flash being seen from the start.
++ *
++ * Not here: WiFi, SDIO, I2S, the pin multiplexer's effect (every pin is always
++ * its GPIO's too), and the error a byte read of code memory is on the chip.
++ *
++ * This code is licensed under the GPL version 2 or later, as QEMU's is.
++ */
++
++#include "qemu/osdep.h"
++#include "qapi/error.h"
++#include "qemu/error-report.h"
++#include "qemu/guest-random.h"
++#include "qemu/log.h"
++#include "qemu/timer.h"
++#include "qemu/units.h"
++#include "cpu.h"
++#include "chardev/char-fe.h"
++#include "exec/address-spaces.h"
++#include "hw/boards.h"
++#include "hw/clock.h"
++#include "hw/irq.h"
++#include "hw/loader.h"
++#include "hw/qdev-clock.h"
++#include "hw/qdev-properties.h"
++#include "hw/qdev-properties-system.h"
++#include "hw/ssi/ssi.h"
++#include "hw/sysbus.h"
++#include "sysemu/block-backend.h"
++#include "sysemu/blockdev.h"
++#include "sysemu/reset.h"
++#include "sysemu/runstate.h"
++#include "sysemu/sysemu.h"
++
++#define ROM_BASE    0x40000000u
++#define ROM_SIZE    (64 * KiB)
++#define IRAM_BASE   0x40100000u
++#define IRAM_SIZE   (64 * KiB)
++#define DRAM_BASE   0x3ffe8000u
++#define DRAM_SIZE   (96 * KiB)
++#define FLASH_BASE  0x40200000u
++#define FLASH_SEEN  (1 * MiB)
++#define RTC_HZ      150000u
++#define NO_ROM      0x7fc       /* written where there is no ROM to call */
++
++/* The CPU's interrupts by their numbers; qemu's external line for each. */
++enum { LINE_SPI = 2, LINE_GPIO = 4, LINE_UART = 5, LINE_WDT = 6, LINE_FRC1 = 7, LINE_FRC2 = 8 };
++
++enum ResetCause { CAUSE_POWER = 1, CAUSE_EXTERNAL = 2, CAUSE_SOFTWARE = 3, CAUSE_WATCHDOG = 4, CAUSE_SLEEP = 5 };
++
++#define TYPE_ESP8266_SOC "esp8266.soc"
++OBJECT_DECLARE_SIMPLE_TYPE(Esp8266Soc, ESP8266_SOC)
++
++typedef struct {
++    Esp8266Soc *soc;
++    CharBackend chr;
++    QEMUTimer *quiet;           /* what came and is less than the threshold */
++    uint32_t regs[0x80 / 4];
++    uint8_t fifo[128];
++    unsigned first, used;
++} Uart;
++
++typedef struct {
++    Esp8266Soc *soc;
++    QEMUTimer *timer;
++    bool up;                    /* FRC2, 32 bits, its alarm a register */
++    uint32_t load, control, alarm;
++    uint32_t base;              /* its count at base_ns */
++    int64_t base_ns;
++    int line;
++} Frc;
++
++struct Esp8266Soc {
++    SysBusDevice parent_obj;
++    XtensaCPU *cpu;
++    Clock *clock;
++    qemu_irq *lines;
++    MemoryRegion rom, iram, dram, flash, seen, io, radio, dport, wdev;
++
++    Uart uart[2];
++    Frc frc[2];
++    BlockBackend *blk;
++    char *rom_file;
++    uint8_t *image;             /* the flash, whole */
++    uint32_t flash_size;
++    bool write_enabled;
++    uint32_t spi[2][0x100 / 4];
++    SSIBus *bus;
++    qemu_irq select;
++
++    uint32_t out, enable, status, strap;
++    uint32_t pins[16];
++    uint32_t driven, level;     /* what the board puts on pins 0 to 16 */
++    uint32_t rtc_out, rtc_enable;
++
++    uint32_t dport_regs[0x40];
++    uint32_t wdev_regs[0x10000 / 4];
++    uint32_t io_regs[0x1000 / 4];
++    uint32_t radio_regs[0xe000 / 4];        /* 0x60002000 to 0x6000ffff */
++    uint32_t rtc_memory[0x300 / 4];
++    uint8_t analogue[256][256];
++    uint32_t adc_level;
++
++    uint32_t wdt[6];
++    bool wdt_second;
++    bool deep, woken;
++    QEMUTimer *wdt_timer;
++    QEMUTimer *wake_timer;
++    uint32_t cause, next_cause;
++    uint32_t apb_hz;
++};
++
++/* --- clocks ------------------------------------------------------------------ */
++
++static int64_t now_ns(void)
++{
++    return qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
++}
++
++static uint32_t frc_count(Frc *t);
++static void frc_arm(Frc *t);
++
++/* The PLL is at 52 MHz on a 26 MHz crystal as the ROM leaves it, and at 80 once
++ * firmware writes the two analogue registers it does that by; the CPU's clock
++ * is it, or twice it. */
++static void clocks_changed(Esp8266Soc *s)
++{
++    uint32_t apb = s->analogue[103][1] == 136 && s->analogue[103][2] == 145 ? 80000000 : 52000000;
++
++    for (int i = 0; i < 2; i++) {
++        s->frc[i].base = frc_count(&s->frc[i]);
++        s->frc[i].base_ns = now_ns();
++    }
++    s->apb_hz = apb;
++    clock_update_hz(s->clock, s->dport_regs[0x14 / 4] & 1 ? 2 * apb : apb);
++    for (int i = 0; i < 2; i++) {
++        frc_arm(&s->frc[i]);
++    }
++}
++
++static uint32_t rtc_count(void)
++{
++    return muldiv64(now_ns(), RTC_HZ, NANOSECONDS_PER_SECOND);
++}
++
++static void restart(Esp8266Soc *s, uint32_t cause)
++{
++    s->next_cause = cause;
++    qemu_system_reset_request(SHUTDOWN_CAUSE_GUEST_RESET);
++}
++
++/* --- UART -------------------------------------------------------------------- */
++
++enum {
++    U_FIFO, U_INT_RAW, U_INT_ST, U_INT_ENA, U_INT_CLR, U_CLKDIV, U_AUTOBAUD, U_STATUS, U_CONF0, U_CONF1,
++    U_DATE = 0x78 / 4, U_ID
++};
++#define U_RX_FULL   BIT(0)
++#define U_TX_EMPTY  BIT(1)
++#define U_RX_OVER   BIT(4)
++#define U_RX_QUIET  BIT(8)
++
++static uint32_t uart_raw(Uart *u)
++{
++    /* The two levels stand while they hold; what is sent is gone at once. */
++    return u->regs[U_INT_RAW] | (u->used >= MAX(u->regs[U_CONF1] & 0x7f, 1) ? U_RX_FULL : 0) | U_TX_EMPTY;
++}
++
++static void uart_update(Esp8266Soc *s)
++{
++    uint32_t status = 0;
++
++    for (int i = 0; i < 2; i++) {
++        if (uart_raw(&s->uart[i]) & s->uart[i].regs[U_INT_ENA]) {
++            status |= i ? BIT(2) : BIT(0);
++        }
++    }
++    s->dport_regs[0x20 / 4] = status;
++    qemu_set_irq(s->lines[LINE_UART], status != 0);
++}
++
++static int uart_can_receive(void *opaque)
++{
++    Uart *u = opaque;
++
++    return sizeof(u->fifo) - u->used;
++}
++
++static void uart_take(Uart *u, const uint8_t *buf, int size)
++{
++    for (int i = 0; i < size; i++) {
++        if (u->used == sizeof(u->fifo)) {
++            u->regs[U_INT_RAW] |= U_RX_OVER;
++            break;
++        }
++        u->fifo[(u->first + u->used++) % sizeof(u->fifo)] = buf[i];
++    }
++    /* Fewer than the threshold are told of once the line has been quiet. */
++    if (u->regs[U_CONF1] & BIT(31)) {
++        timer_mod(u->quiet, now_ns() + SCALE_MS);
++    }
++    uart_update(u->soc);
++}
++
++static void uart_receive(void *opaque, const uint8_t *buf, int size)
++{
++    uart_take(opaque, buf, size);
++}
++
++static void uart_is_quiet(void *opaque)
++{
++    Uart *u = opaque;
++
++    if (u->used) {
++        u->regs[U_INT_RAW] |= U_RX_QUIET;
++        uart_update(u->soc);
++    }
++}
++
++static uint32_t uart_read(Uart *u, unsigned reg)
++{
++    uint32_t value = 0;
++
++    switch (reg) {
++    case U_FIFO:
++        if (u->used) {
++            value = u->fifo[u->first];
++            u->first = (u->first + 1) % sizeof(u->fifo);
++            u->used--;
++            uart_update(u->soc);
++            qemu_chr_fe_accept_input(&u->chr);
++        }
++        return value;
++    case U_INT_RAW:
++        return uart_raw(u);
++    case U_INT_ST:
++        return uart_raw(u) & u->regs[U_INT_ENA];
++    case U_STATUS:
++        return u->used;
++    case U_DATE:
++        return 0x62000;
++    case U_ID:
++        return 0x500;
++    default:
++        return reg < ARRAY_SIZE(u->regs) ? u->regs[reg] : 0;
++    }
++}
++
++static void uart_write(Uart *u, unsigned reg, uint32_t value)
++{
++    uint8_t byte = value;
++
++    switch (reg) {
++    case U_FIFO:
++        if (u->regs[U_CONF0] & BIT(14)) {
++            uart_take(u, &byte, 1);
++        } else {
++            qemu_chr_fe_write_all(&u->chr, &byte, 1);
++        }
++        return;
++    case U_INT_CLR:
++        u->regs[U_INT_RAW] &= ~value;
++        break;
++    case U_INT_RAW:
++    case U_INT_ST:
++    case U_STATUS:
++        return;
++    case U_CONF0:
++        if (value & BIT(17)) {
++            u->used = 0;
++            qemu_chr_fe_accept_input(&u->chr);
++        }
++        /* fall through */
++    default:
++        if (reg < ARRAY_SIZE(u->regs)) {
++            u->regs[reg] = value;
++        }
++    }
++    uart_update(u->soc);
++}
++
++/* --- timers ------------------------------------------------------------------ */
++
++#define FRC_ENABLED BIT(7)
++#define FRC_RELOADS BIT(6)
++
++static uint32_t frc_hz(Frc *t)
++{
++    static const uint32_t by[4] = { 1, 16, 256, 256 };
++
++    return (t->soc->apb_hz ? t->soc->apb_hz : 52000000) / by[(t->control >> 2) & 3];
++}
++
++static uint32_t frc_count(Frc *t)
++{
++    uint64_t passed = muldiv64(now_ns() - t->base_ns, frc_hz(t), NANOSECONDS_PER_SECOND);
++
++    if (!(t->control & FRC_ENABLED)) {
++        return t->base;
++    }
++    return t->up ? t->base + (uint32_t)passed : passed >= t->base ? 0 : t->base - passed;
++}
++
++/* To go off when FRC1 reaches 0, or FRC2 its alarm. */
++static void frc_arm(Frc *t)
++{
++    uint64_t left = t->up ? (uint32_t)(t->alarm - frc_count(t)) : frc_count(t);
++
++    if (!(t->control & FRC_ENABLED)) {
++        timer_del(t->timer);
++        return;
++    }
++    if (left == 0) {
++        left = t->up ? 1ull << 32 : 1;
++    }
++    timer_mod(t->timer, now_ns() + muldiv64(left, NANOSECONDS_PER_SECOND, frc_hz(t)) + 1);
++}
++
++static void frc_expired(void *opaque)
++{
++    Frc *t = opaque;
++
++    /* An edge, which the CPU sees where DPORT lets it. */
++    if (t->soc->dport_regs[0x04 / 4] & (t->up ? BIT(2) : BIT(1))) {
++        qemu_irq_pulse(t->soc->lines[t->line]);
++    }
++    if (t->up) {
++        frc_arm(t);
++    } else {
++        t->base = t->control & FRC_RELOADS ? t->load : 0x7fffff;
++        t->base_ns = now_ns();
++        frc_arm(t);
++    }
++}
++
++static uint32_t frc_read(Esp8266Soc *s, unsigned addr)
++{
++    Frc *t = &s->frc[addr >= 0x20];
++
++    switch (addr & 0x1f) {
++    case 0x00:
++        return t->load;
++    case 0x04:
++        return frc_count(t);
++    case 0x08:
++        return t->control;
++    case 0x10:
++        return t->alarm;
++    default:
++        return 0;
++    }
++}
++
++static void frc_write(Esp8266Soc *s, unsigned addr, uint32_t value)
++{
++    Frc *t = &s->frc[addr >= 0x20];
++
++    switch (addr & 0x1f) {
++    case 0x00:
++        t->load = t->up ? value : value & 0x7fffff;
++        t->base = t->load;
++        t->base_ns = now_ns();
++        break;
++    case 0x08:
++        t->base = frc_count(t);
++        t->base_ns = now_ns();
++        t->control = value;
++        break;
++    case 0x10:
++        t->alarm = value;
++        break;
++    default:
++        return;
++    }
++    frc_arm(t);
++}
++
++/* --- flash and SPI ------------------------------------------------------------- */
++
++enum {
++    S_CMD = 0x00 / 4, S_ADDR = 0x04 / 4, S_CTRL = 0x08 / 4, S_RD_STATUS = 0x10 / 4, S_USER = 0x1c / 4,
++    S_USER1 = 0x20 / 4, S_USER2 = 0x24 / 4, S_SLAVE = 0x30 / 4, S_W0 = 0x40 / 4
++};
++
++/* Which megabyte the CPU sees, and whether any, by DPORT's cache register and
++ * the flash controller's own enable. */
++static void flash_shown(Esp8266Soc *s)
++{
++    uint32_t cache = s->dport_regs[0x0c / 4];
++    uint32_t at = ((cache >> 16) & 7) * 2 * MiB + (cache & BIT(25) ? MiB : 0);
++    bool on = !s->rom_file || ((cache & BIT(8)) && (s->spi[0][S_CTRL] & BIT(17)));
++
++    memory_region_transaction_begin();
++    memory_region_set_enabled(&s->seen, on && at < s->flash_size);
++    if (at < s->flash_size) {
++        memory_region_set_alias_offset(&s->seen, at);
++    }
++    memory_region_transaction_commit();
++}
++
++static void flash_changed(Esp8266Soc *s, uint32_t at, uint32_t length)
++{
++    memory_region_flush_rom_device(&s->flash, at, length);
++    if (s->blk && blk_is_writable(s->blk) && blk_pwrite(s->blk, at, length, s->image + at, 0) < 0) {
++        error_report("esp8266: the flash image could not be written");
++    }
++}
++
++static void flash_erase(Esp8266Soc *s, uint32_t at, uint32_t length)
++{
++    at &= ~(length - 1);
++    if (s->write_enabled && at < s->flash_size) {
++        length = MIN(length, s->flash_size - at);
++        memset(s->image + at, 0xff, length);
++        flash_changed(s, at, length);
++    }
++    s->write_enabled = false;
++}
++
++/* One command to the flash chip: `out` sent, then `in` read. */
++static void flash_command(Esp8266Soc *s, const uint8_t *out, unsigned n_out, uint8_t *in, unsigned n_in)
++{
++    uint32_t at = n_out >= 4 ? out[1] << 16 | out[2] << 8 | out[3] : 0;
++
++    memset(in, 0xff, n_in);
++    switch (n_out ? out[0] : 0) {
++    case 0x06:
++        s->write_enabled = true;
++        break;
++    case 0x04:
++        s->write_enabled = false;
++        break;
++    case 0x05:
++        memset(in, s->write_enabled ? 2 : 0, n_in);
++        break;
++    case 0x35:
++    case 0x01:
++    case 0x31:
++        memset(in, 0, n_in);
++        s->write_enabled = false;
++        break;
++    case 0x9f:
++        for (unsigned i = 0; i < n_in; i++) {
++            in[i] = i == 0 ? 0xef : i == 1 ? 0x40 : i == 2 ? ctz32(s->flash_size) : 0;
++        }
++        break;
++    case 0x03:
++    case 0x0b:
++    case 0x3b:
++    case 0x6b:
++    case 0xbb:
++    case 0xeb:
++        for (unsigned i = 0; i < n_in; i++) {
++            in[i] = s->image[(at + i) % s->flash_size];
++        }
++        break;
++    case 0x02:
++        if (s->write_enabled && n_out > 4 && at + n_out - 4 <= s->flash_size) {
++            for (unsigned i = 4; i < n_out; i++) {
++                /* A page wraps in itself, and bits are only cleared. */
++                s->image[(at & ~0xffu) | ((at + i - 4) & 0xff)] &= out[i];
++            }
++            flash_changed(s, at & ~0xffu, 256);
++        }
++        s->write_enabled = false;
++        break;
++    case 0x20:
++        flash_erase(s, at, 4 * KiB);
++        break;
++    case 0x52:
++        flash_erase(s, at, 32 * KiB);
++        break;
++    case 0xd8:
++        flash_erase(s, at, 64 * KiB);
++        break;
++    case 0xc7:
++    case 0x60:
++        flash_erase(s, 0, s->flash_size);
++        break;
++    }
++}
++
++static void spi_exchange(Esp8266Soc *s, int n, const uint8_t *out, unsigned n_out, uint8_t *in, unsigned n_in,
++                         bool together)
++{
++    if (n == 0) {
++        flash_command(s, out, n_out, in, n_in);
++        return;
++    }
++    qemu_set_irq(s->select, 0);
++    for (unsigned i = 0; i < n_out || i < (together ? n_in : 0); i++) {
++        uint8_t got = ssi_transfer(s->bus, i < n_out ? out[i] : 0xff);
++
++        if (together && i < n_in) {
++            in[i] = got;
++        }
++    }
++    for (unsigned i = 0; !together && i < n_in; i++) {
++        in[i] = ssi_transfer(s->bus, 0xff);
++    }
++    qemu_set_irq(s->select, 1);
++}
++
++/* The flash controller's own commands, by the bit that starts each. */
++static void spi_start(Esp8266Soc *s, int n, uint32_t command)
++{
++    uint32_t *r = s->spi[n];
++    uint32_t at = r[S_ADDR] & 0xffffff, length = r[S_ADDR] >> 24;
++    uint8_t out[4 + 4 + 64 + 32] = { 0 }, in[64] = { 0 }, *w = (uint8_t *)&r[S_W0];
++    unsigned n_out = 0, n_in = 0, in_at = 0;
++    bool together = false;
++    static const struct { uint8_t bit, code; bool addressed; } simple[] = {
++        { 30, 0x06 }, { 29, 0x04 }, { 24, 0x20, true }, { 23, 0xd8, true }, { 22, 0xc7 },
++    };
++
++    out[1] = at >> 16;
++    out[2] = at >> 8;
++    out[3] = at;
++    for (int i = 0; i < ARRAY_SIZE(simple); i++) {
++        if (command & (1u << simple[i].bit)) {
++            /* Its erase takes the address; ESP-IDF's enables writing itself. */
++            out[0] = simple[i].code;
++            spi_exchange(s, n, out, simple[i].addressed ? 4 : 1, in, 0, false);
++        }
++    }
++    if (command & BIT(31)) {
++        out[0] = 0x03;
++        spi_exchange(s, n, out, 4, w, MIN(length, 64), false);
++    } else if (command & BIT(28)) {
++        out[0] = 0x9f;
++        spi_exchange(s, n, out, 1, in, 3, false);
++        r[S_W0] = in[0] | in[1] << 8 | in[2] << 16;
++    } else if (command & BIT(27)) {
++        out[0] = 0x05;
++        spi_exchange(s, n, out, 1, in, 1, false);
++        r[S_RD_STATUS] = (r[S_RD_STATUS] & ~0xffu) | in[0];
++    } else if (command & BIT(26)) {
++        out[0] = 0x01;
++        spi_exchange(s, n, out, 2, in, 0, false);
++    } else if (command & BIT(25)) {
++        out[0] = 0x02;
++        memcpy(out + 4, w, MIN(length, 64));
++        spi_exchange(s, n, out, 4 + MIN(length, 64), in, 0, false);
++    } else if (command & BIT(18)) {
++        uint32_t user = r[S_USER], user1 = r[S_USER1], user2 = r[S_USER2];
++
++        if (user & BIT(31)) {
++            for (unsigned i = 0; i < ((user2 >> 28) + 8) / 8; i++) {
++                out[n_out++] = user2 >> (8 * i);
++            }
++        }
++        if (user & BIT(30)) {
++            unsigned bits = (user1 >> 26) + 1;
++
++            /* Its high bits first, from the top of the register. */
++            for (unsigned i = 0; i < DIV_ROUND_UP(bits, 8) && i < 4; i++) {
++                out[n_out++] = r[S_ADDR] >> (24 - 8 * i);
++            }
++        }
++        if (user & BIT(29)) {
++            n_out += ((user1 & 0xff) + 8) / 8;
++        }
++        if (user & BIT(27)) {
++            unsigned bytes = MIN((((user1 >> 17) & 0x1ff) + 8) / 8, 64);
++
++            memcpy(out + n_out, w + (user & BIT(25) ? 32 : 0), user & BIT(25) ? MIN(bytes, 32) : bytes);
++            n_out += bytes;
++        }
++        if (user & (BIT(28) | BIT(0))) {
++            together = user & BIT(0);
++            n_in = MIN(((together ? (user1 >> 17) & 0x1ff : (user1 >> 8) & 0x1ff) + 8) / 8, 64);
++            in_at = user & BIT(24) ? 32 : 0;
++            n_in = MIN(n_in, 64 - in_at);
++        }
++        spi_exchange(s, n, out, n_out, in, n_in, together);
++        memcpy(w + in_at, in, n_in);
++        r[S_SLAVE] |= BIT(4);
++    }
++    qemu_set_irq(s->lines[LINE_SPI], (s->spi[1][S_SLAVE] & BIT(4)) && (s->spi[1][S_SLAVE] & BIT(9)));
++}
++
++static void spi_write(Esp8266Soc *s, int n, unsigned reg, uint32_t value)
++{
++    if (reg == S_CMD) {
++        spi_start(s, n, value);
++        return;
++    }
++    s->spi[n][reg] = value;
++    if (reg == S_CTRL && n == 0) {
++        flash_shown(s);
++    } else if (reg == S_SLAVE) {
++        qemu_set_irq(s->lines[LINE_SPI], (s->spi[1][S_SLAVE] & BIT(4)) && (s->spi[1][S_SLAVE] & BIT(9)));
++    }
++}
++
++/* --- pins ---------------------------------------------------------------------- */
++
++/* What each reads: what it puts out itself, else what the board puts on it,
++ * else high where its pull-up is on, as the pads of 0 and 2 and the UART's are. */
++static uint32_t pins_read(Esp8266Soc *s)
++{
++    static const uint8_t pad[16] = { 13, 6, 14, 5, 15, 16, 7, 8, 9, 10, 11, 12, 1, 2, 3, 4 };
++    uint32_t pulled = 0;
++
++    for (int i = 0; i < 16; i++) {
++        pulled |= s->io_regs[(0x800 + 4 * pad[i]) / 4] & BIT(7) ? 1u << i : 0;
++    }
++    return ((s->out & s->enable) | (s->level & s->driven & ~s->enable) | (pulled & ~s->driven & ~s->enable)) & 0xffff;
++}
++
++static void pins_changed(Esp8266Soc *s, uint32_t was)
++{
++    uint32_t is = pins_read(s);
++
++    for (int i = 0; i < 16; i++) {
++        unsigned type = (s->pins[i] >> 7) & 7;
++        bool high = (is >> i) & 1, changed = ((is ^ was) >> i) & 1;
++
++        if ((type == 1 && changed && high) || (type == 2 && changed && !high) || (type == 3 && changed) ||
++            (type == 4 && !high) || (type == 5 && high)) {
++            s->status |= 1u << i;
++        }
++    }
++    qemu_set_irq(s->lines[LINE_GPIO], s->status != 0);
++}
++
++static void pins_write(Esp8266Soc *s, unsigned addr, uint32_t value)
++{
++    uint32_t was = pins_read(s);
++
++    switch (addr) {
++    case 0x00: s->out = value; break;
++    case 0x04: s->out |= value; break;
++    case 0x08: s->out &= ~value; break;
++    case 0x0c: s->enable = value; break;
++    case 0x10: s->enable |= value; break;
++    case 0x14: s->enable &= ~value; break;
++    case 0x1c: s->status = value; break;
++    case 0x20: s->status |= value; break;
++    case 0x24: s->status &= ~value; break;
++    case 0x28 ... 0x64: s->pins[(addr - 0x28) / 4] = value; break;
++    default: s->io_regs[(0x300 + addr) / 4] = value; return;
++    }
++    pins_changed(s, was);
++}
++
++static uint32_t pins_register(Esp8266Soc *s, unsigned addr)
++{
++    switch (addr) {
++    case 0x00: return s->out;
++    case 0x0c: return s->enable;
++    case 0x18: return pins_read(s) | s->strap << 16;
++    case 0x1c: return s->status;
++    case 0x28 ... 0x64: return s->pins[(addr - 0x28) / 4];
++    /* The RTC's clock measured against the crystal's: done, and the count. */
++    case 0x70: return BIT(31) | (s->io_regs[0x36c / 4] & 0x3ff) * (s->apb_hz / RTC_HZ);
++    default: return s->io_regs[(0x300 + addr) / 4];
++    }
++}
++
++/* "4=0", "4=1" or "4=": something on the board drives a pin, or lets it go. */
++static void soc_set_drive(Object *obj, const char *value, Error **errp)
++{
++    Esp8266Soc *s = ESP8266_SOC(obj);
++    uint32_t was = pins_read(s);
++    char *end;
++    unsigned long pin = strtoul(value, &end, 10);
++
++    if (end == value || *end != '=' || pin > 16 || (end[1] && ((end[1] != '0' && end[1] != '1') || end[2]))) {
++        error_setg(errp, "drive is PIN=0, PIN=1 or PIN=, a pin 0 to 16");
++        return;
++    }
++    s->driven = deposit32(s->driven, pin, 1, end[1] != 0);
++    s->level = deposit32(s->level, pin, 1, end[1] == '1');
++    pins_changed(s, was);
++}
++
++static void soc_set_adc(Object *obj, const char *value, Error **errp)
++{
++    unsigned level;
++    char end;
++
++    if (sscanf(value, "%u%c", &level, &end) != 1 || level > 1023) {
++        error_setg(errp, "adc is what the one input converts to, 0 to 1023");
++        return;
++    }
++    ESP8266_SOC(obj)->adc_level = level;
++}
++
++static char *soc_get_nothing(Object *obj, Error **errp)
++{
++    return g_strdup("");
++}
++
++/* --- watchdog -------------------------------------------------------------------- */
++
++static void wdt_arm(Esp8266Soc *s)
++{
++    /* Two stages, each 2^n times 0.8192 ms. */
++    if (s->wdt[0] & 1) {
++        timer_mod(s->wdt_timer, now_ns() + (819200ll << (s->wdt[s->wdt_second ? 2 : 1] & 15)));
++    } else {
++        timer_del(s->wdt_timer);
++    }
++}
++
++static void wdt_expired(void *opaque)
++{
++    Esp8266Soc *s = opaque;
++
++    if (s->wdt_second) {
++        restart(s, CAUSE_WATCHDOG);
++        return;
++    }
++    s->wdt_second = true;
++    if (s->dport_regs[0x04 / 4] & BIT(0)) {
++        qemu_irq_pulse(s->lines[LINE_WDT]);
++    }
++    wdt_arm(s);
++}
++
++static void wdt_write(Esp8266Soc *s, unsigned addr, uint32_t value)
++{
++    if (addr >= sizeof(s->wdt)) {
++        return;
++    }
++    s->wdt[addr / 4] = value;
++    if (addr == 0x00 || (addr == 0x14 && (value & 0xff) == 0x73)) {
++        s->wdt_second = false;
++        wdt_arm(s);
++    }
++}
++
++/* --- RTC ------------------------------------------------------------------------- */
++
++static void rtc_awake(void *opaque)
++{
++    Esp8266Soc *s = opaque;
++
++    if (s->deep) {
++        /* Pin 16 pulls the chip's reset low, on a board that can wake. */
++        restart(s, CAUSE_SLEEP);
++        return;
++    }
++    s->woken = true;
++    for (int i = 0; i < 2; i++) {
++        s->frc[i].base_ns = now_ns();
++        frc_arm(&s->frc[i]);
++    }
++    wdt_arm(s);
++    /* A halt the core never got to take must not stop it again. */
++    cpu_reset_interrupt(CPU(s->cpu), CPU_INTERRUPT_HALT);
++    xtensa_runstall(&s->cpu->env, false);
++}
++
++static uint32_t rtc_read(Esp8266Soc *s, unsigned addr)
++{
++    switch (addr) {
++    case 0x14:
++        return s->cause;
++    case 0x18:
++        return s->io_regs[addr / 4 + 0x700 / 4] | (s->woken || s->cause == CAUSE_SLEEP ? 1 << 8 : 0);
++    case 0x1c:
++        return rtc_count();
++    case 0x28:
++        return 1;
++    case 0x8c:
++        return s->rtc_enable & 1 ? s->rtc_out & 1 : (s->driven & s->level) >> 16 & 1;
++    default:
++        return s->io_regs[(0x700 + addr) / 4];
++    }
++}
++
++static void rtc_write(Esp8266Soc *s, unsigned addr, uint32_t value)
++{
++    s->io_regs[(0x700 + addr) / 4] = value;
++    switch (addr) {
++    case NO_ROM - 0x700:
++        if (!s->rom_file) {
++            error_report("esp8266: the firmware called the chip's boot ROM, from 0x%08x, and there is none here: "
++                         "-bios gives one, or under hull ~/.local/share/hull/esp8266-rom.bin", value);
++        }
++        break;
++    case 0x00:
++        if (value & BIT(31)) {
++            restart(s, CAUSE_SOFTWARE);
++        }
++        break;
++    case 0x08:
++        if (value & BIT(20)) {
++            /* A time just past, which the count has gone by, is now. */
++            int32_t ticks = MAX((int32_t)(s->io_regs[0x704 / 4] - rtc_count()), 0);
++
++            s->io_regs[0x708 / 4] &= ~BIT(20);
++            s->woken = false;
++            /* As the SDK puts it to deep sleep, the digital part off. */
++            s->deep = s->io_regs[0x744 / 4] & BIT(5);
++            /* Everything but the RTC loses its power. 0 is until a reset. */
++            if (s->io_regs[0x704 / 4] != 0) {
++                timer_mod(s->wake_timer, now_ns() + muldiv64(ticks, NANOSECONDS_PER_SECOND, RTC_HZ));
++            }
++            timer_del(s->wdt_timer);
++            timer_del(s->frc[0].timer);
++            timer_del(s->frc[1].timer);
++            xtensa_runstall(&s->cpu->env, true);
++        }
++        break;
++    case 0x68:
++        s->rtc_out = value;
++        break;
++    case 0x74:
++        s->rtc_enable = value;
++        break;
++    }
++}
++
++/* --- the rest of the registers ------------------------------------------------------ */
++
++static uint64_t io_read(void *opaque, hwaddr addr, unsigned size)
++{
++    Esp8266Soc *s = opaque;
++    uint32_t level;
++
++    if (addr >= 0x1000) {
++        return s->rtc_memory[(addr - 0x1000) / 4];
++    }
++    switch (addr) {
++    case 0x000 ... 0x07f:
++        return uart_read(&s->uart[0], addr / 4);
++    case 0xf00 ... 0xf7f:
++        return uart_read(&s->uart[1], (addr - 0xf00) / 4);
++    case 0x100 ... 0x1ff:
++        return s->spi[1][(addr - 0x100) / 4];
++    case 0x200 ... 0x2ff:
++        return s->spi[0][(addr - 0x200) / 4];
++    case 0x300 ... 0x3ff:
++        return pins_register(s, addr - 0x300);
++    case 0x600 ... 0x6ff:
++        return frc_read(s, addr - 0x600);
++    case 0x700 ... 0x7ff:
++        return rtc_read(s, addr - 0x700);
++    case 0x900 ... 0x917:
++        return s->wdt[(addr - 0x900) / 4];
++    /* The radio's parts, whose waits are over at once. */
++    case 0x57c:
++        return s->io_regs[addr / 4] | BIT(31);
++    case 0xd4c:
++        return s->io_regs[addr / 4] | BIT(24);
++    case 0xd50:
++        return s->io_regs[addr / 4] & ~(7u << 24);
++    case 0xd80 ... 0xd9f:
++        /* Eight conversions, 11 bits and inverted; the SDK takes 21 from the
++         * low byte, stretches it by 279/256, halves the mean of them, and
++         * stretches that, so that 1 V reads 1024: undone here. */
++        level = DIV_ROUND_UP(s->adc_level * 512, 279);
++        return ~((level & 0x700) | (level & 0xff ? DIV_ROUND_UP((level & 0xff) * 256, 279) + 21 : 0));
++    default:
++        return s->io_regs[addr / 4];
++    }
++}
++
++static void io_write(void *opaque, hwaddr addr, uint64_t value, unsigned size)
++{
++    Esp8266Soc *s = opaque;
++    uint32_t was;
++
++    if (addr >= 0x1000) {
++        s->rtc_memory[(addr - 0x1000) / 4] = value;
++        return;
++    }
++    switch (addr) {
++    case 0x000 ... 0x07f:
++        uart_write(&s->uart[0], addr / 4, value);
++        return;
++    case 0xf00 ... 0xf7f:
++        uart_write(&s->uart[1], (addr - 0xf00) / 4, value);
++        return;
++    case 0x100 ... 0x1ff:
++        spi_write(s, 1, (addr - 0x100) / 4, value);
++        return;
++    case 0x200 ... 0x2ff:
++        spi_write(s, 0, (addr - 0x200) / 4, value);
++        return;
++    case 0x300 ... 0x3ff:
++        pins_write(s, addr - 0x300, value);
++        return;
++    case 0x600 ... 0x6ff:
++        frc_write(s, addr - 0x600, value);
++        return;
++    case 0x700 ... 0x7ff:
++        rtc_write(s, addr - 0x700, value);
++        return;
++    case 0x800 ... 0x8ff:
++        was = pins_read(s);
++        s->io_regs[addr / 4] = value;
++        pins_changed(s, was);
++        return;
++    case 0x900 ... 0x9ff:
++        wdt_write(s, addr - 0x900, value);
++        return;
++    case 0xd00 ... 0xd1f:
++        /* The analogue parts' bus, one master each: block, register, data,
++         * and bit 24 to write; done at once, so never busy. */
++        if (value & BIT(24)) {
++            s->analogue[value & 0xff][(value >> 8) & 0xff] = value >> 16;
++            if ((value & 0xff) == 103) {
++                clocks_changed(s);
++            }
++        }
++        s->io_regs[addr / 4] = (value & 0xffff) | s->analogue[value & 0xff][(value >> 8) & 0xff] << 16;
++        return;
++    default:
++        s->io_regs[addr / 4] = value;
++    }
++}
++
++static uint64_t dport_read(void *opaque, hwaddr addr, unsigned size)
++{
++    Esp8266Soc *s = opaque;
++    uint32_t value = addr / 4 < ARRAY_SIZE(s->dport_regs) ? s->dport_regs[addr / 4] : 0;
++
++    /* The cache's invalidation, over as it is asked for. */
++    return addr == 0x0c ? value | BIT(1) : value;
++}
++
++static void dport_write(void *opaque, hwaddr addr, uint64_t value, unsigned size)
++{
++    Esp8266Soc *s = opaque;
++
++    if (addr / 4 >= ARRAY_SIZE(s->dport_regs) || addr == 0x20) {
++        return;
++    }
++    s->dport_regs[addr / 4] = value;
++    if (addr == 0x0c) {
++        flash_shown(s);
++    } else if (addr == 0x14) {
++        clocks_changed(s);
++    }
++}
++
++/* The WiFi's, no WiFi behind it: kept, with its microseconds and randomness. */
++static uint64_t wdev_read(void *opaque, hwaddr addr, unsigned size)
++{
++    Esp8266Soc *s = opaque;
++    uint32_t value;
++
++    switch (addr) {
++    case 0x0c00:
++    case 0x1004:
++        return (uint32_t)(now_ns() / SCALE_US);
++    case 0x1008:
++        return (uint64_t)(now_ns() / SCALE_US) >> 32;
++    case 0x0e44:
++        qemu_guest_getrandom_nofail(&value, sizeof(value));
++        return value;
++    default:
++        return s->wdev_regs[addr / 4];
++    }
++}
++
++static void wdev_write(void *opaque, hwaddr addr, uint64_t value, unsigned size)
++{
++    ESP8266_SOC(opaque)->wdev_regs[addr / 4] = value;
++}
++
++/* The baseband's and the radio's, kept too. */
++static uint64_t radio_read(void *opaque, hwaddr addr, unsigned size)
++{
++    return ESP8266_SOC(opaque)->radio_regs[addr / 4];
++}
++
++static void radio_write(void *opaque, hwaddr addr, uint64_t value, unsigned size)
++{
++    ESP8266_SOC(opaque)->radio_regs[addr / 4] = value;
++}
++
++#define SOC_OPS(name) \
++static const MemoryRegionOps name##_ops = { \
++    .read = name##_read, \
++    .write = name##_write, \
++    .endianness = DEVICE_LITTLE_ENDIAN, \
++    .impl = { .min_access_size = 4, .max_access_size = 4 }, \
++}
++SOC_OPS(io);
++SOC_OPS(radio);
++SOC_OPS(dport);
++SOC_OPS(wdev);
++
++/* The flash is written by its commands, never by a store. */
++static uint64_t flash_read(void *opaque, hwaddr addr, unsigned size)
++{
++    return 0;
++}
++
++static void flash_write(void *opaque, hwaddr addr, uint64_t value, unsigned size)
++{
++    qemu_log_mask(LOG_GUEST_ERROR, "esp8266: a store to the flash at 0x%08x\n", (unsigned)addr);
++}
++
++SOC_OPS(flash);
++
++/* --- start ---------------------------------------------------------------------- */
++
++/* What the ROM does, where there is none: each piece of the image put where it
++ * says, and its entry. 0 where it is no image. */
++static uint32_t load_image(Esp8266Soc *s)
++{
++    uint32_t at = 8;
++
++    if (s->image[0] != 0xe9) {
++        return 0;
++    }
++    for (int i = 0; i < s->image[1] && at + 8 <= s->flash_size; i++) {
++        uint32_t to = ldl_le_p(s->image + at), length = ldl_le_p(s->image + at + 4);
++
++        at += 8;
++        if (length > s->flash_size - at) {
++            return 0;
++        }
++        address_space_write_rom(&address_space_memory, to, MEMTXATTRS_UNSPECIFIED, s->image + at, length);
++        at += length;
++    }
++    return ldl_le_p(s->image + 4);
++}
++
++static void soc_cpu_reset(void *opaque)
++{
++    Esp8266Soc *s = opaque;
++    uint32_t entry;
++
++    xtensa_runstall(&s->cpu->env, false);
++    xtensa_select_static_vectors(&s->cpu->env, 1);
++    cpu_reset(CPU(s->cpu));
++    if (!s->rom_file && (entry = load_image(s)) != 0) {
++        s->cpu->env.pc = entry;
++        s->cpu->env.regs[1] = DRAM_BASE + DRAM_SIZE - 16;
++    }
++}
++
++static void soc_reset_hold(Object *obj, ResetType type)
++{
++    Esp8266Soc *s = ESP8266_SOC(obj);
++    uint32_t kept[4];
++
++    s->cause = s->next_cause ? s->next_cause : CAUSE_POWER;
++    s->next_cause = 0;
++    /* The RTC's own four registers and memory outlive any reset but power's. */
++    memcpy(kept, &s->io_regs[0x730 / 4], sizeof(kept));
++    memset(s->io_regs, 0, sizeof(s->io_regs));
++    memcpy(&s->io_regs[0x730 / 4], kept, sizeof(kept));
++    memset(s->dport_regs, 0, sizeof(s->dport_regs));
++    memset(s->wdev_regs, 0, sizeof(s->wdev_regs));
++    memset(s->radio_regs, 0, sizeof(s->radio_regs));
++    memset(s->analogue, 0, sizeof(s->analogue));
++    memset(s->spi, 0, sizeof(s->spi));
++    s->analogue[98][7] = 0xff;
++    /* The factory's address, 02:68:75 and three of the ESP8266's kind. */
++    s->dport_regs[0x50 / 4] = 0x01000000;
++    s->dport_regs[0x54 / 4] = 0x02000203;
++    s->dport_regs[0x58 / 4] = 0x00008000;
++    s->dport_regs[0x5c / 4] = 0x00026875;
++    s->out = s->enable = s->status = 0;
++    memset(s->pins, 0, sizeof(s->pins));
++    s->strap = 3 | 7 << 13;                 /* to start from the flash */
++    for (int i = 0x804; i <= 0x840; i += 4) {
++        s->io_regs[i / 4] = BIT(7);
++    }
++    s->io_regs[0x810 / 4] = 0;              /* pin 15, held low on every board */
++    s->write_enabled = false;
++    s->wdt_second = false;
++    memset(s->wdt, 0, sizeof(s->wdt));
++    timer_del(s->wdt_timer);
++    timer_del(s->wake_timer);
++    for (int i = 0; i < 2; i++) {
++        Uart *u = &s->uart[i];
++        Frc *t = &s->frc[i];
++
++        memset(u->regs, 0, sizeof(u->regs));
++        u->regs[U_CLKDIV] = 0x2b6;
++        u->regs[U_CONF0] = 0x1c;
++        u->regs[U_CONF1] = 0x6060;
++        u->used = 0;
++        timer_del(u->quiet);
++        t->load = t->control = t->base = t->alarm = 0;
++        t->base_ns = now_ns();
++        timer_del(t->timer);
++    }
++    flash_shown(s);
++    clocks_changed(s);
++    uart_update(s);
++    qemu_set_irq(s->lines[LINE_GPIO], 0);
++    qemu_set_irq(s->lines[LINE_SPI], 0);
++}
++
++static void soc_realize(DeviceState *dev, Error **errp)
++{
++    /* Without a ROM: 0x40000080, where a program jumps to start over, asks the
++     * RTC for it; and the cache's functions return. */
++    static const uint8_t again[] = { 0x21, 0xfc, 0xff, 0x31, 0xfc, 0xff, 0x32, 0x62, 0x00, 0x06, 0xff, 0xff };
++    static const uint8_t returns[] = { 0x0d, 0xf0 };
++    /* And anything else of it called says that it is not here: a0, where from,
++     * to a register of this machine's own. */
++    static const uint8_t missing[] = { 0x21, 0xfa, 0xff, 0x02, 0x62, 0x00, 0x06, 0xff, 0xff };
++    Esp8266Soc *s = ESP8266_SOC(dev);
++    MemoryRegion *mem = get_system_memory();
++    uint8_t *rom;
++    int64_t size;
++
++    s->cpu = XTENSA_CPU(object_new(XTENSA_CPU_TYPE_NAME("lx106")));
++    object_property_add_child(OBJECT(dev), "cpu", OBJECT(s->cpu));
++    qdev_connect_clock_in(DEVICE(s->cpu), "clk-in", s->clock);
++    if (!qdev_realize(DEVICE(s->cpu), NULL, errp)) {
++        return;
++    }
++    s->lines = xtensa_get_extints(&s->cpu->env);
++
++    memory_region_init_rom(&s->rom, OBJECT(dev), "esp8266.rom", ROM_SIZE, &error_fatal);
++    memory_region_init_ram(&s->iram, OBJECT(dev), "esp8266.iram", IRAM_SIZE, &error_fatal);
++    memory_region_init_ram(&s->dram, OBJECT(dev), "esp8266.dram", DRAM_SIZE, &error_fatal);
++    memory_region_add_subregion(mem, ROM_BASE, &s->rom);
++    memory_region_add_subregion(mem, IRAM_BASE, &s->iram);
++    memory_region_add_subregion(mem, DRAM_BASE, &s->dram);
++    rom = memory_region_get_ram_ptr(&s->rom);
++    if (s->rom_file) {
++        if (load_image_size(s->rom_file, rom, ROM_SIZE) != ROM_SIZE) {
++            error_setg(errp, "%s is no ESP8266 boot ROM, which is 64 kB", s->rom_file);
++            return;
++        }
++    } else {
++        for (uint32_t at = 0; at < ROM_SIZE; at += 4) {
++            stl_le_p(rom + at, ((0x90 - (at + 4)) & 0x3ffff) << 6 | 6);     /* j 0x90 */
++        }
++        stl_le_p(rom + 0x78, 0x60000000 + NO_ROM);
++        memcpy(rom + 0x90, missing, sizeof(missing));
++        stl_le_p(rom + 0x70, 0x60000700);
++        stl_le_p(rom + 0x74, 0x80000000);
++        memcpy(rom + 0x80, again, sizeof(again));
++        memcpy(rom + 0x4678, returns, sizeof(returns));
++        memcpy(rom + 0x47f0, returns, sizeof(returns));
++    }
++
++    size = s->blk ? blk_getlength(s->blk) : 4 * MiB;
++    if (size < 512 * KiB || size > 16 * MiB || !is_power_of_2(size)) {
++        error_setg(errp, "an ESP8266's flash is 512 kB, or 1, 2, 4, 8 or 16 MB, and this is %" PRId64 " bytes", size);
++        return;
++    }
++    s->flash_size = size;
++    memory_region_init_rom_device(&s->flash, OBJECT(dev), &flash_ops, s, "esp8266.flash", size, &error_fatal);
++    s->image = memory_region_get_ram_ptr(&s->flash);
++    memset(s->image, 0xff, size);
++    if (s->blk) {
++        uint64_t perm = BLK_PERM_CONSISTENT_READ | (blk_supports_write_perm(s->blk) ? BLK_PERM_WRITE : 0);
++
++        if (blk_set_perm(s->blk, perm, BLK_PERM_ALL, errp) < 0) {
++            return;
++        }
++        if (blk_pread(s->blk, 0, size, s->image, 0) < 0) {
++            error_setg(errp, "the flash image could not be read");
++            return;
++        }
++    }
++    memory_region_init_alias(&s->seen, OBJECT(dev), "esp8266.flash-seen", &s->flash, 0, MIN(size, FLASH_SEEN));
++    memory_region_add_subregion(mem, FLASH_BASE, &s->seen);
++
++    memory_region_init_io(&s->io, OBJECT(dev), &io_ops, s, "esp8266.io", 0x1300);
++    memory_region_init_io(&s->dport, OBJECT(dev), &dport_ops, s, "esp8266.dport", 0x10000);
++    memory_region_init_io(&s->wdev, OBJECT(dev), &wdev_ops, s, "esp8266.wdev", 0x10000);
++    memory_region_init_io(&s->radio, OBJECT(dev), &radio_ops, s, "esp8266.radio", 0xe000);
++    memory_region_add_subregion(mem, 0x60000000, &s->io);
++    memory_region_add_subregion(mem, 0x60002000, &s->radio);
++    memory_region_add_subregion(mem, 0x3ff00000, &s->dport);
++    memory_region_add_subregion(mem, 0x3ff20000, &s->wdev);
++
++    for (int i = 0; i < 2; i++) {
++        qemu_chr_fe_set_handlers(&s->uart[i].chr, uart_can_receive, uart_receive, NULL, NULL, &s->uart[i], NULL, true);
++    }
++    qemu_register_reset(soc_cpu_reset, s);
++}
++
++static void soc_init(Object *obj)
++{
++    Esp8266Soc *s = ESP8266_SOC(obj);
++
++    s->clock = clock_new(obj, "cpu-clk");
++    clock_set_hz(s->clock, 52000000);
++    s->bus = ssi_create_bus(DEVICE(obj), "spi");
++    qdev_init_gpio_out_named(DEVICE(obj), &s->select, SSI_GPIO_CS, 1);
++    for (int i = 0; i < 2; i++) {
++        s->uart[i].soc = s;
++        s->uart[i].quiet = timer_new_ns(QEMU_CLOCK_VIRTUAL, uart_is_quiet, &s->uart[i]);
++        s->frc[i].soc = s;
++        s->frc[i].up = i == 1;
++        s->frc[i].line = i ? LINE_FRC2 : LINE_FRC1;
++        s->frc[i].timer = timer_new_ns(QEMU_CLOCK_VIRTUAL, frc_expired, &s->frc[i]);
++    }
++    s->wdt_timer = timer_new_ns(QEMU_CLOCK_VIRTUAL, wdt_expired, s);
++    s->wake_timer = timer_new_ns(QEMU_CLOCK_VIRTUAL, rtc_awake, s);
++    object_property_add_str(obj, "drive", soc_get_nothing, soc_set_drive);
++    object_property_add_str(obj, "adc", soc_get_nothing, soc_set_adc);
++}
++
++static Property soc_properties[] = {
++    DEFINE_PROP_CHR("serial0", Esp8266Soc, uart[0].chr),
++    DEFINE_PROP_CHR("serial1", Esp8266Soc, uart[1].chr),
++    DEFINE_PROP_DRIVE("flash", Esp8266Soc, blk),
++    DEFINE_PROP_STRING("rom", Esp8266Soc, rom_file),
++    DEFINE_PROP_END_OF_LIST(),
++};
++
++static void soc_class_init(ObjectClass *klass, void *data)
++{
++    DeviceClass *dc = DEVICE_CLASS(klass);
++
++    dc->realize = soc_realize;
++    dc->user_creatable = false;
++    device_class_set_props(dc, soc_properties);
++    RESETTABLE_CLASS(klass)->phases.hold = soc_reset_hold;
++}
++
++static const TypeInfo soc_info = {
++    .name = TYPE_ESP8266_SOC,
++    .parent = TYPE_SYS_BUS_DEVICE,
++    .instance_size = sizeof(Esp8266Soc),
++    .instance_init = soc_init,
++    .class_init = soc_class_init,
++};
++
++static void soc_register_types(void)
++{
++    type_register_static(&soc_info);
++}
++
++type_init(soc_register_types)
++
++static void esp8266_init(MachineState *machine)
++{
++    DriveInfo *flash = drive_get(IF_MTD, 0, 0);
++    DeviceState *soc = qdev_new(TYPE_ESP8266_SOC);
++
++    object_property_add_child(OBJECT(machine), "soc", OBJECT(soc));
++    qdev_prop_set_chr(soc, "serial0", serial_hd(0));
++    qdev_prop_set_chr(soc, "serial1", serial_hd(1));
++    if (flash) {
++        qdev_prop_set_drive_err(soc, "flash", blk_by_legacy_dinfo(flash), &error_fatal);
++    }
++    if (machine->firmware) {
++        qdev_prop_set_string(soc, "rom", machine->firmware);
++    }
++    sysbus_realize_and_unref(SYS_BUS_DEVICE(soc), &error_fatal);
++}
++
++static void esp8266_machine_init(MachineClass *mc)
++{
++    mc->desc = "Espressif ESP8266";
++    mc->init = esp8266_init;
++    mc->max_cpus = 1;
++    mc->default_cpus = 1;
++    mc->default_cpu_type = XTENSA_CPU_TYPE_NAME("lx106");
++    mc->default_ram_size = 0;
++}
++
++DEFINE_MACHINE("esp8266", esp8266_machine_init)
+diff --git a/hw/xtensa/meson.build b/hw/xtensa/meson.build
+index c1deccb..366252b 100644
+--- a/hw/xtensa/meson.build
++++ b/hw/xtensa/meson.build
+@@ -7,7 +7,7 @@ xtensa_ss.add(files(
+ xtensa_ss.add(when: 'CONFIG_XTENSA_SIM', if_true: files('sim.c'))
+ xtensa_ss.add(when: 'CONFIG_XTENSA_VIRT', if_true: files('virt.c'))
+ xtensa_ss.add(when: 'CONFIG_XTENSA_XTFPGA', if_true: files('xtfpga.c'))
+-xtensa_ss.add(when: 'CONFIG_XTENSA_ESP32', if_true: files('esp32.c', 'esp32_intc.c'))
++xtensa_ss.add(when: 'CONFIG_XTENSA_ESP32', if_true: files('esp32.c', 'esp32_intc.c', 'esp8266.c'))
+ xtensa_ss.add(when: 'CONFIG_XTENSA_ESP32S3', if_true: files(
+   'esp32s3_clk.c',
+   'esp32s3_intc.c',
 diff --git a/include/hw/char/esp32c5_uart.h b/include/hw/char/esp32c5_uart.h
 index 659bf8c..7162ba3 100644
 --- a/include/hw/char/esp32c5_uart.h

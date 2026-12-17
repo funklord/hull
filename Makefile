@@ -303,7 +303,7 @@ BOARD_OBJCOPY ?= llvm-objcopy
 ESP_RV_CHIPS = esp32c3:0x40380000:5:0x0:0x60000000 esp32c5:0x40810000:23:0x2000:0x60000000 \
                esp32c6:0x40810000:13:0x0:0x60000000 esp32c61:0x40810000:20:0x0:0x60000000 \
                esp32h2:0x40810000:16:0x0:0x60000000 esp32p4:0x4ff10000:18:0x2000:0x500ca000
-ESP_XT_CHIPS = esp32:0x40080400:0:0x1000: esp32s3:0x40380000:9:0x0:-DS3
+ESP_XT_CHIPS = esp32:0x40080400:0:0x1000: esp32s3:0x40380000:9:0x0:-DS3 esp8266:0x40100000:8266:0x0:-DE8266
 ESP_RV_OK  := $(and $(shell command -v $(BOARD_ARM_CC) 2>/dev/null),$(BOARD_ARM_LD),$(shell command -v $(BOARD_OBJCOPY) 2>/dev/null))
 ESP_XT_OK  := $(and $(shell command -v $(BOARD_ARM_CC) 2>/dev/null),$(shell command -v $(BOARD_MC) 2>/dev/null),$(shell command -v $(BOARD_OBJCOPY) 2>/dev/null))
 esp_name    = $(word 1,$(subst :, ,$(1)))
@@ -2043,7 +2043,7 @@ check-board: $(HULL) $(BOARD_AVR) $(BOARD_ARM) $(BOARD_8051) $(BOARD_ESP) $(BOAR
 		LORA_FW='$(if $(BOARD_LORA),$(BUILD_DIR)/test/board-fw)' \
 		LORA_QEMU='$(if $(wildcard $(ESP_QEMU_LORA)),$(abspath $(ESP_QEMU_LORA)))' \
 		MALTA_FW='$(if $(BOARD_MALTA),$(BUILD_DIR)/test/board-fw)' \
-		MALTA_LINUX='$(MALTA_LINUX)' \
+		MALTA_LINUX='$(MALTA_LINUX)' ESP8266_ROM='$(ESP8266_ROM)' \
 		sh test/board_test.sh '$(HULL)' '$(BOARD_AVR)' '$(BOARD_ARM)' \
 		'$(BOARD_8051)' $(strip $(BOARD_ESP))
 
@@ -2148,7 +2148,8 @@ esp-qemu-lora: $(ESP_QEMU_LORA)
 
 # The files engine/esp-lora.patch adds, reset and removed before it is
 # applied again: its radios, its S3 SPI2, and lcgamboa's WiFi.
-ESP_PATCH_NEW = hw/misc/sx127x.c \
+ESP_PATCH_NEW = hw/xtensa/esp8266.c \
+                hw/misc/sx127x.c \
                 hw/misc/sx126x.c \
                 hw/misc/esp32_ana.c \
                 hw/misc/esp32_fe.c \
