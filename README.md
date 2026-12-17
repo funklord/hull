@@ -1050,6 +1050,32 @@ far end, whose core it starts. `/srv/app` is what the file's relative
 paths mean there, the directory you `rsync`ed. `HULL_HOST` says the same
 for a whole shell, and `ps`, `exec`, `logs` and `stop` go with it.
 
+Every command to a host shares one ssh connection, kept a minute past the
+last, so a script may ask as often as it likes; `HULL_SSH_CONTROL=` turns
+that off.
+
+**Files of this side for a run there**, with nothing left on either disk:
+the machine waits for them on a pipe of its own, and they go in by `hull
+exec`. With `run.conf`
+
+```scheme
+(machine (source "dir:/") (hostname "there") (network none)
+  (security (readonly_root true))
+  (scratch (size "8G") (paths "/home" "/tmp" "/var/tmp" "/dev/shm" "/run"))
+  (command "/bin/sh" "-c"
+    "mkfifo /run/go; mkdir /home/src; read go < /run/go; cd /home/src; exec make check"))
+```
+
+```
+hull -H ssh://nas run -f run.conf &
+until hull -H ssh://nas exec there -- test -p /run/go 2> /dev/null; do sleep 0.2; done
+tar -cf - . | hull -H ssh://nas exec there -- sh -c 'tar -oxf - -C /home/src && echo go > /run/go'
+wait $!
+```
+
+The command's output, errors and status are `hull run`'s here, and where
+`hull run` is killed the machine there goes with it.
+
 ## A window, or the same on a terminal
 
 ![hull-gui listing three machines -- board and winxp on qemu-pc, web on chroot -- with web's plan in the Details tab: each field of its hull.conf and whether the engine runs it natively or emulates it](doc/screenshot/hull-gui.png)

@@ -70,20 +70,32 @@ int hull_dial_parse(const char *url, hull_dial_target *out, char *why, size_t ca
 	return 0;
 }
 
+/* Where ssh keeps the connection every dial of a host shares, as its
+ * option into `out`: HULL_SSH_CONTROL's, none where that is empty, and
+ * where it is unset a socket in the user's runtime directory. A connection
+ * a command is many for a script that loops or a window that polls, and
+ * an sshd answers many by refusing the whole address, other programs' with
+ * it (the NAS, 2026-12-17). ssh's %C is 40 characters and it adds 17 while
+ * it makes the socket, of the 107 an address holds. */
+static int shared_path(char *out, size_t cap)
+{
+	static const char leaf[] = "/hull-ssh-%C";
+	const char       *control = getenv("HULL_SSH_CONTROL");
+	const char       *runtime = getenv("XDG_RUNTIME_DIR");
+
+	if (control != NULL)
+		return control[0] != '\0' && (size_t)snprintf(out, cap, "-oControlPath=%s", control) < cap;
+	return runtime != NULL && runtime[0] == '/' && strlen(runtime) + sizeof leaf - 3u + 40u + 17u <= 107u &&
+	       (size_t)snprintf(out, cap, "-oControlPath=%s%s", runtime, leaf) < cap;
+}
+
 static int dial_with(const hull_dial_target *remote, const char *command, int batch,
                      pid_t *ssh_child)
 {
-	const char *control = getenv("HULL_SSH_CONTROL");
 	char        control_path[4200];
+	int         shared = shared_path(control_path, sizeof control_path);
 	int         pair[2];
 	pid_t       child;
-
-	/* One ssh connection for many dials, as a window polling its core
-	 * needs: HULL_SSH_CONTROL names the socket ssh shares it on. */
-	if (control != NULL && control[0] != '\0' &&
-	    (size_t)snprintf(control_path, sizeof control_path, "-oControlPath=%s", control) >=
-	        sizeof control_path)
-		control = NULL;
 
 	if (socketpair(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0, pair) != 0)
 		return -1;
@@ -101,7 +113,7 @@ static int dial_with(const hull_dial_target *remote, const char *command, int ba
 			_exit(126);
 		argv[n++] = "ssh";
 		argv[n++] = "-T";
-		if (control != NULL && control[0] != '\0') {
+		if (shared) {
 			argv[n++] = "-oControlMaster=auto";
 			argv[n++] = control_path;
 			argv[n++] = "-oControlPersist=60";
@@ -157,16 +169,13 @@ size_t hull_dial_quote(char *out, size_t cap, const char *word)
 
 int hull_dial_exec_command(const hull_dial_target *remote, const char *command)
 {
-	const char *control = getenv("HULL_SSH_CONTROL");
 	char        control_path[4200];
 	char       *ssh[16];
 	int         n = 0;
 
 	ssh[n++] = "ssh";
 	ssh[n++] = "-T";
-	if (control != NULL && control[0] != '\0' &&
-	    (size_t)snprintf(control_path, sizeof control_path, "-oControlPath=%s", control) <
-	        sizeof control_path) {
+	if (shared_path(control_path, sizeof control_path)) {
 		ssh[n++] = "-oControlMaster=auto";
 		ssh[n++] = control_path;
 		ssh[n++] = "-oControlPersist=60";

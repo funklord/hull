@@ -2216,7 +2216,11 @@ static int connect_core(hull_wire *wire, int start)
 {
 	char           exe[64];
 	int            given_way = 0;
-	int            plain = 0;   /* the hello of a core from before builds were said */
+	/* The hello of a core from before builds were said, and another host's:
+	 * told this one's executable, which is none of its files, an idle core
+	 * there went for a newer build on every command, and was dialled until
+	 * it had gone, a hundred ssh logins in two seconds. */
+	int            plain = remote_given;
 	hull_msg       hello;
 	hull_sexpr_doc body;
 	int            fd;
@@ -2326,8 +2330,15 @@ again:
 					        "runs the next command starts a core that has it\n",
 					        group);
 			}
-			if (!hull_wire_same_build(core_commit, core_exe != NULL ? core_exe : "", HULL_VERSION,
-			                          exe))
+			/* Another host's is its own build, and its executable no file
+			 * of this one's: the versions alone are compared. */
+			if (remote_given) {
+				if (!hull_wire_same_build(core_commit, "", HULL_VERSION, ""))
+					fprintf(stderr, "hull: warning: the core on %s is hull %s, and this is %s: what one of "
+					        "them has and the other has not is refused or does nothing\n",
+					        remote.destination, core_commit, HULL_VERSION);
+			} else if (!hull_wire_same_build(core_commit, core_exe != NULL ? core_exe : "", HULL_VERSION,
+			                                 exe))
 				fprintf(stderr,
 				        "hull: warning: the running core is another build than this: %s%s%s; a "
 				        "machine planned here runs on the core's engine, so a newer feature may "

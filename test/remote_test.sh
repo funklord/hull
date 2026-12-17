@@ -120,6 +120,21 @@ cases=$((cases + 1))
 cases=$((cases + 1))
 [ ! -e "$root/near/hull/core.sock" ] || fail 'and none here' "$(ls -la "$root/near/hull")"
 
+# Two hosts' executables are never one file, so this side's as a copy of
+# its own, as another host's is: the far core is not told it is another
+# build, and so does not go for a newer one, which each command after had
+# to start again, dialling until the old had gone (2026-12-17). Its pid is
+# the same before and after, and nothing is warned of.
+cp "$hull" "$root/near/hull-copy"
+cp "$(dirname "$hull")/hull-agent" "$root/near/" 2> /dev/null
+"$hull" -H "$url" ps > /dev/null 2>&1
+had=$(head -1 "$far/hull/core.lock" 2> /dev/null)
+out=$("$root/near/hull-copy" -H "$url" ps 2>&1)
+cases=$((cases + 1))
+[ -n "$had" ] && [ "$(head -1 "$far/hull/core.lock" 2> /dev/null)" = "$had" ] &&
+	! printf '%s\n' "$out" | grep -q warning ||
+	fail "a command from another host's hull had the far core replaced" "was $had, is $(head -1 "$far/hull/core.lock" 2>&1): $out"
+
 # The file is here, the tree there, and the machine's output and status
 # come back.
 cases=$((cases + 1))

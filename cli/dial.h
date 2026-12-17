@@ -24,8 +24,9 @@ int hull_dial_parse(const char *url, hull_dial_target *out, char *why, size_t ca
 int hull_dial_host(const hull_dial_target *remote);
 
 /* As hull_dial_host(), ssh's pid into `ssh_child` for a long-lived caller
- * to reap. With HULL_SSH_CONTROL set, every dial shares one connection
- * on that socket (ssh's ControlMaster), kept 60 s past the last. */
+ * to reap. Every dial of a host shares one connection, ssh's
+ * ControlMaster, its socket in the runtime directory or where
+ * HULL_SSH_CONTROL says (empty: none), kept 60 s past the last. */
 int hull_dial_host_child(const hull_dial_target *remote, pid_t *ssh_child);
 
 /* `hull ARGV...` run on the far host, by ssh, in place of this process:
