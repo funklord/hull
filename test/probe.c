@@ -1126,8 +1126,10 @@ int main(int argc, char **argv)
 	{
 		const char *base = strrchr(argv[0], '/') != NULL ? strrchr(argv[0], '/') + 1 : argv[0];
 
+		/* No sync first: that waits for every writer on the host, and on
+		 * a busy one the test timed that, 4 s and 12 s of it, and not the
+		 * engine. */
 		if (strcmp(base, "poweroff") == 0) {
-			sync();
 			reboot(RB_POWER_OFF);
 			return 1;
 		}
