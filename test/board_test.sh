@@ -634,6 +634,9 @@ open(sys.argv[2], "wb").write(d + b"\xff" * (4 * 1024 * 1024 - len(d)))' "$c6" "
 			done
 		} | XDG_RUNTIME_DIR=$root/run-lora timeout 60 "$hull" exec c6mp -- console > /dev/null 2>&1
 		said=$(XDG_RUNTIME_DIR=$root/run-lora timeout 100 python3 -I "$(cd "$(dirname "$0")" && pwd)/board/mp_pin.py" "$hull" c6mp "$root/c6mp.out" 2>&1)
+		bus=$(XDG_RUNTIME_DIR=$root/run-lora timeout 90 python3 -I "$(cd "$(dirname "$0")" && pwd)/board/mp_bus.py" "$hull" c6mp 2>&1)
+		cases=$((cases + 1))
+		printf '%s\n' "$bus" | grep -qxF 'i2c found []' || fail "a C6's I2C controller does not scan an empty bus" "$bus"
 		# Asleep and woken, by the timer and by a pin's EXT1.
 		slept=$(XDG_RUNTIME_DIR=$root/run-lora timeout 200 python3 -I "$(cd "$(dirname "$0")" && pwd)/board/mp_sleep.py" "$hull" c6mp ext1 2>&1)
 		XDG_RUNTIME_DIR=$root/run-lora timeout 30 "$hull" stop c6mp > /dev/null 2>&1
@@ -652,6 +655,51 @@ open(sys.argv[2], "wb").write(d + b"\xff" * (4 * 1024 * 1024 - len(d)))' "$c6" "
 			fail "a C6's ADC did not read what hull drove its input with" "$pins $(tail -5 "$root/c6mp.out")"
 	else
 		printf 'board: no C6 firmware tried: MicroPython for the C6 not fetched\n'
+	fi
+	# An ESP32-S3 with firmware not ours, which wants PSRAM: a Heltec V3's
+	# radio read over SPI by DMA, I2C, the ADC, a pin, and the watchdog.
+	s3=${BUILD_DIR:?}/test/board-data/ESP32_GENERIC_S3-20250415-v1.25.0.bin
+	[ -f "$s3" ] || curl -fsS -m 200 -o "$s3.part" \
+		https://micropython.org/resources/firmware/ESP32_GENERIC_S3-20250415-v1.25.0.bin &&
+		mv "$s3.part" "$s3" 2> /dev/null
+	if [ -f "$s3" ] && printf '3f25a6c4f6fa6d68c8959152c9fa0962c90ef2dab5cccc984e42b5bc5c63fea3  %s\n' "$s3" | sha256sum -c --quiet > /dev/null 2>&1; then
+		cp "$s3" "$root/s3mp.fw"
+		printf '(machine (backend pc) (hostname "s3mp") (memory "8M") (source "image:./s3mp.fw") (tuning (pc (machine heltec-wifi-lora-32-v3) (lora "s3") (icount 3))))\n' \
+			> "$root/s3mp.conf"
+		(cd "$root" && XDG_RUNTIME_DIR=$root/run-lora HULL_ESP_LORA_QEMU=$LORA_QEMU \
+			exec timeout -k 2 300 "$hull" run -f "$root/s3mp.conf" > "$root/s3mp.out" 2>&1) &
+		runner=$!
+		tries=0
+		until grep -aq 'MicroPython v' "$root/s3mp.out" 2> /dev/null || [ "$tries" -ge 120 ]; do
+			tries=$((tries + 1))
+			sleep 0.5
+		done
+		sleep 2
+		pins=$(XDG_RUNTIME_DIR=$root/run-lora timeout 20 "$hull" exec s3mp -- adc 3 2048 2>&1)
+		{
+			sleep 1
+			printf "from machine import ADC, Pin; print('read', ADC(Pin(4)).read_u16(), ADC(Pin(5)).read_u16())\r"
+			tries=0
+			until tr -d '\r' < "$root/s3mp.out" | grep -aq '^read ' || [ "$tries" -ge 80 ]; do
+				tries=$((tries + 1))
+				sleep 0.5
+			done
+		} | XDG_RUNTIME_DIR=$root/run-lora timeout 60 "$hull" exec s3mp -- console > /dev/null 2>&1
+		said=$(XDG_RUNTIME_DIR=$root/run-lora timeout 100 python3 -I "$(cd "$(dirname "$0")" && pwd)/board/mp_pin.py" "$hull" s3mp "$root/s3mp.out" 2>&1)
+		bus=$(XDG_RUNTIME_DIR=$root/run-lora timeout 120 python3 -I "$(cd "$(dirname "$0")" && pwd)/board/mp_bus.py" "$hull" s3mp radio watchdog 2>&1)
+		XDG_RUNTIME_DIR=$root/run-lora timeout 30 "$hull" stop s3mp > /dev/null 2>&1
+		wait "$runner"
+		cases=$((cases + 6))
+		grep -aq 'ESP32S3 module with ESP32S3' "$root/s3mp.out" ||
+			fail "MicroPython's own image did not start on an ESP32-S3" "$(tail -5 "$root/s3mp.out")"
+		tr -d '\r' < "$root/s3mp.out" | grep -aqx 'read 32776 0' ||
+			fail "an S3's ADC did not read what hull drove its input with" "$pins $(tail -5 "$root/s3mp.out")"
+		printf '%s\n' "$said" | grep -qx 'pin 1 0 1, interrupts 2' || fail "an S3's pin is pressed, read and interrupts" "$said"
+		printf '%s\n' "$bus" | grep -qxF 'i2c found []' || fail "an S3's I2C controller does not scan an empty bus" "$bus"
+		printf '%s\n' "$bus" | grep -qx 'radio is 1424' || fail "an S3 does not read its SX1262 by DMA" "$bus"
+		printf '%s\n' "$bus" | grep -qx 'watchdog rst:0x7 (TG0WDT_SYS_RST)' || fail "an S3's watchdog does not reset it" "$bus"
+	else
+		printf 'board: no S3 firmware tried: MicroPython for the S3 not fetched\n'
 	fi
 	# An ESP32-C3's WiFi, lcgamboa's C3 model in the RISC-V qemu make
 	# esp-qemu-lora builds beside the Xtensa one: MicroPython's published

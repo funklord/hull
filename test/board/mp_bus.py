@@ -1,0 +1,60 @@
+"""mp_bus.py -- MicroPython on an ESP32-S3, C3 or C6 board under hull, at its
+buses (test/board_test.sh): over `hull exec -t ID -- console`, an I2C bus with
+nothing on it scanned; with "radio" the sync word of a Heltec V3's SX1262 read
+over SPI2, which ESP-IDF moves by DMA; with "watchdog" the first timer group's
+watchdog left to bite. One line for each. Usage: mp_bus.py HULL ID
+[radio|watchdog]... Bounded: every wait ends, and the console is closed."""
+import os
+import pty
+import re
+import select
+import subprocess
+import sys
+import time
+
+hull, machine = sys.argv[1], sys.argv[2]
+primary, secondary = pty.openpty()
+child = subprocess.Popen([hull, "exec", "-t", machine, "--", "console"],
+                         stdin=secondary, stdout=secondary, stderr=secondary)
+os.close(secondary)
+said = b""
+
+
+def ask(text, mark, seconds):
+	"""What came that `mark`, a pattern, matches, having typed `text`."""
+	global said
+	start = len(said)
+	for byte in (text + "\r").encode():
+		os.write(primary, bytes([byte]))
+		time.sleep(0.005)
+	end = time.monotonic() + seconds
+	while time.monotonic() < end and not re.search(mark, said[start:]):
+		ready, _, _ = select.select([primary], [], [], 0.2)
+		if ready:
+			try:
+				said += os.read(primary, 4096)
+			except OSError:
+				break
+	found = re.search(mark, said[start:])
+	return found.group(0).decode(errors="replace") if found else "nothing"
+
+
+time.sleep(1)
+ask("", rb">>> ", 10)
+ask("import machine; from machine import I2C, SPI, Pin, mem32", rb">>> ", 10)
+print("i2c", ask("print('found', I2C(0, scl=Pin(6), sda=Pin(7)).scan())", rb"found \[.*\]", 40))
+if "radio" in sys.argv[3:]:
+	ask("s = SPI(1, 1000000, sck=Pin(9), mosi=Pin(10), miso=Pin(11)); n = Pin(8, Pin.OUT, value=1); b = bytearray(6)",
+	    rb">>> ", 10)
+	ask("n(0); s.write_readinto(bytes([0x1d, 7, 0x40, 0, 0, 0]), b); n(1)", rb">>> ", 10)
+	print("radio", ask("print('is', b[4:].hex())", rb"is [0-9a-f]{4}", 10))
+if "watchdog" in sys.argv[3:]:
+	ask("w = 0x6001f000; mem32[w + 0x64] = 0x50d83aa1; mem32[w + 0x4c] = 80000 << 16; mem32[w + 0x50] = 500", rb">>> ", 10)
+	print("watchdog", ask("mem32[w + 0x48] = 0x80000000 | 3 << 29 | 1 << 22", rb"rst:0x\w+ \(\w+\)", 20))
+child.terminate()
+try:
+	child.wait(5)
+except subprocess.TimeoutExpired:
+	child.kill()
+sys.stdout.flush()
+sys.stderr.write("\n" + said.decode(errors="replace").replace("\r", ""))

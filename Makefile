@@ -2160,6 +2160,8 @@ ESP_PATCH_NEW = hw/misc/sx127x.c \
                 hw/misc/esp32_wpa.h \
                 hw/misc/esp_saradc.c \
                 include/hw/misc/esp_saradc.h \
+                hw/i2c/esp_i2c_v2.c \
+                include/hw/i2c/esp_i2c_v2.h \
                 hw/net/esp32_emac.c \
                 include/hw/net/esp32_emac.h \
                 hw/misc/esp32_wlan.h \

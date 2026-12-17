@@ -416,6 +416,308 @@ index 5e25782..cd2c24a 100644
  }
  
  static Property esp32_gpio_properties[] = {
+diff --git a/hw/i2c/esp_i2c_v2.c b/hw/i2c/esp_i2c_v2.c
+new file mode 100644
+index 0000000..e76982a
+--- /dev/null
++++ b/hw/i2c/esp_i2c_v2.c
+@@ -0,0 +1,281 @@
++/*
++ * esp_i2c_v2.c -- the I2C controller of the ESP32-S3, C3 and C6, as a
++ * master: TRANS_START runs the command list, COMD0 to COMD7, at once, its
++ * bytes out of and into the two 32-byte FIFOs, until a STOP or an END, after
++ * which the next list goes on with the bus held. The ESP32's is another part,
++ * its commands numbered differently. Registers per ESP-IDF's
++ * soc/esp32c3/register/soc/i2c_reg.h; no slave mode, no bytes by address.
++ */
++
++#include "qemu/osdep.h"
++#include "qemu/log.h"
++#include "qemu/module.h"
++#include "hw/irq.h"
++#include "hw/i2c/esp_i2c_v2.h"
++
++#define CTR         (0x04 / 4)
++#define SR          (0x08 / 4)
++#define FIFO_CONF   (0x18 / 4)
++#define DATA        (0x1c / 4)
++#define INT_RAW     (0x20 / 4)
++#define INT_CLR     (0x24 / 4)
++#define INT_ENA     (0x28 / 4)
++#define INT_STATUS  (0x2c / 4)
++#define COMD0       (0x58 / 4)
++#define COMD7       (0x74 / 4)
++#define SCL_SP_CONF (0x80 / 4)
++
++#define CTR_TRANS_START  (1u << 5)
++#define CTR_FSM_RST      (1u << 10)
++#define CTR_CONF_UPDATE  (1u << 11)
++#define FIFO_RX_RST      (1u << 12)
++#define FIFO_TX_RST      (1u << 13)
++#define SCL_RST_SLV_EN   (1u << 0)
++#define INT_RXFIFO_WM    (1u << 0)
++#define INT_TXFIFO_WM    (1u << 1)
++#define INT_RXFIFO_OVF   (1u << 2)
++#define INT_END_DETECT   (1u << 3)
++#define INT_TXFIFO_UDF   (1u << 6)
++#define INT_COMPLETE     (1u << 7)
++#define INT_TRANS_START  (1u << 9)
++#define INT_NACK         (1u << 10)
++#define INT_TXFIFO_OVF   (1u << 11)
++#define INT_RXFIFO_UDF   (1u << 12)
++
++#define COMD_ACK_CHECK   (1u << 8)
++#define COMD_ACK_EXPECT  (1u << 9)
++#define COMD_DONE        (1u << 31)
++
++enum { COMD_WRITE = 1, COMD_STOP = 2, COMD_READ = 3, COMD_END = 4, COMD_RESTART = 6 };
++
++/* The two levels stand for as long as they hold, as the hardware's do. */
++static uint32_t int_raw(EspI2cV2State *s)
++{
++    uint32_t raw = s->regs[INT_RAW];
++
++    if (fifo8_num_used(&s->rx) > (s->regs[FIFO_CONF] & 0x1f)) {
++        raw |= INT_RXFIFO_WM;
++    }
++    if (fifo8_num_used(&s->tx) < ((s->regs[FIFO_CONF] >> 5) & 0x1f)) {
++        raw |= INT_TXFIFO_WM;
++    }
++    return raw;
++}
++
++static void update_irq(EspI2cV2State *s)
++{
++    qemu_set_irq(s->irq, (int_raw(s) & s->regs[INT_ENA]) != 0);
++}
++
++static void release(EspI2cV2State *s)
++{
++    i2c_end_transfer(s->bus);
++    s->addressed = false;
++}
++
++/* One WRITE: its first byte after a start is the address. False where a byte
++ * that had to be acknowledged was not. */
++static bool write_bytes(EspI2cV2State *s, uint32_t command)
++{
++    bool checked = (command & COMD_ACK_CHECK) && !(command & COMD_ACK_EXPECT);
++
++    for (unsigned n = command & 0xff; n > 0; n--) {
++        uint8_t byte;
++        int refused;
++
++        if (fifo8_is_empty(&s->tx)) {
++            s->regs[INT_RAW] |= INT_TXFIFO_UDF;
++            return true;
++        }
++        byte = fifo8_pop(&s->tx);
++        if (s->addressed) {
++            refused = i2c_send(s->bus, byte);
++        } else {
++            refused = i2c_start_transfer(s->bus, byte >> 1, byte & 1);
++            s->addressed = !refused;
++        }
++        if (refused && checked) {
++            s->regs[INT_RAW] |= INT_NACK;
++            return false;
++        }
++    }
++    return true;
++}
++
++static void read_bytes(EspI2cV2State *s, uint32_t command)
++{
++    for (unsigned n = command & 0xff; n > 0; n--) {
++        /* Nobody there: the line floats high. */
++        uint8_t byte = s->addressed ? i2c_recv(s->bus) : 0xff;
++
++        if (fifo8_is_full(&s->rx)) {
++            s->regs[INT_RAW] |= INT_RXFIFO_OVF;
++        } else {
++            fifo8_push(&s->rx, byte);
++        }
++    }
++}
++
++static void run(EspI2cV2State *s)
++{
++    s->regs[INT_RAW] |= INT_TRANS_START;
++    for (int i = COMD0; i <= COMD7; i++) {
++        uint32_t command = s->regs[i];
++
++        switch ((command >> 11) & 7) {
++        case COMD_RESTART:
++            release(s);
++            break;
++        case COMD_WRITE:
++            if (!write_bytes(s, command)) {
++                release(s);
++                return;
++            }
++            break;
++        case COMD_READ:
++            read_bytes(s, command);
++            break;
++        case COMD_STOP:
++            release(s);
++            s->regs[i] |= COMD_DONE;
++            s->regs[INT_RAW] |= INT_COMPLETE;
++            return;
++        case COMD_END:
++            s->regs[i] |= COMD_DONE;
++            s->regs[INT_RAW] |= INT_END_DETECT;
++            return;
++        default:
++            qemu_log_mask(LOG_GUEST_ERROR, "esp_i2c_v2: command %d is %08x, none it knows\n", i - COMD0, command);
++            return;
++        }
++        s->regs[i] |= COMD_DONE;
++    }
++}
++
++static uint64_t esp_i2c_v2_read(void *opaque, hwaddr addr, unsigned size)
++{
++    EspI2cV2State *s = opaque;
++    uint64_t value;
++
++    switch (addr / 4) {
++    case SR:
++        return (s->addressed ? 1u << 4 : 0) | fifo8_num_used(&s->rx) << 8 | fifo8_num_used(&s->tx) << 18;
++    case DATA:
++        if (fifo8_is_empty(&s->rx)) {
++            s->regs[INT_RAW] |= INT_RXFIFO_UDF;
++            return 0;
++        }
++        value = fifo8_pop(&s->rx);
++        update_irq(s);
++        return value;
++    case INT_RAW:
++        return int_raw(s);
++    case INT_STATUS:
++        return int_raw(s) & s->regs[INT_ENA];
++    case INT_CLR:
++        return 0;
++    default:
++        return addr / 4 < ESP_I2C_V2_REGS ? s->regs[addr / 4] : 0;
++    }
++}
++
++static void esp_i2c_v2_write(void *opaque, hwaddr addr, uint64_t value, unsigned size)
++{
++    EspI2cV2State *s = opaque;
++    unsigned reg = addr / 4;
++
++    if (reg >= ESP_I2C_V2_REGS) {
++        return;
++    }
++    switch (reg) {
++    case CTR:
++        s->regs[CTR] = value & ~(CTR_TRANS_START | CTR_FSM_RST | CTR_CONF_UPDATE);
++        if (value & CTR_FSM_RST) {
++            release(s);
++        }
++        if (value & CTR_TRANS_START) {
++            run(s);
++        }
++        break;
++    case FIFO_CONF:
++        s->regs[FIFO_CONF] = value;
++        if (value & FIFO_RX_RST) {
++            fifo8_reset(&s->rx);
++        }
++        if (value & FIFO_TX_RST) {
++            fifo8_reset(&s->tx);
++        }
++        break;
++    case DATA:
++        if (fifo8_is_full(&s->tx)) {
++            s->regs[INT_RAW] |= INT_TXFIFO_OVF;
++        } else {
++            fifo8_push(&s->tx, value);
++        }
++        break;
++    case INT_CLR:
++        s->regs[INT_RAW] &= ~value;
++        break;
++    case SR:
++    case INT_RAW:
++    case INT_STATUS:
++        break;
++    case SCL_SP_CONF:
++        /* The pulses that free a stuck bus are over at once. */
++        s->regs[reg] = value & ~SCL_RST_SLV_EN;
++        break;
++    default:
++        s->regs[reg] = value;
++        break;
++    }
++    update_irq(s);
++}
++
++static const MemoryRegionOps esp_i2c_v2_ops = {
++    .read = esp_i2c_v2_read,
++    .write = esp_i2c_v2_write,
++    .endianness = DEVICE_LITTLE_ENDIAN,
++};
++
++static void esp_i2c_v2_reset_hold(Object *obj, ResetType type)
++{
++    EspI2cV2State *s = ESP_I2C_V2(obj);
++
++    memset(s->regs, 0, sizeof(s->regs));
++    fifo8_reset(&s->rx);
++    fifo8_reset(&s->tx);
++    s->addressed = false;
++    update_irq(s);
++}
++
++static void esp_i2c_v2_init(Object *obj)
++{
++    EspI2cV2State *s = ESP_I2C_V2(obj);
++
++    memory_region_init_io(&s->iomem, obj, &esp_i2c_v2_ops, s, TYPE_ESP_I2C_V2, 0x1000);
++    sysbus_init_mmio(SYS_BUS_DEVICE(obj), &s->iomem);
++    sysbus_init_irq(SYS_BUS_DEVICE(obj), &s->irq);
++    s->bus = i2c_init_bus(DEVICE(s), "i2c");
++    fifo8_create(&s->rx, 32);
++    fifo8_create(&s->tx, 32);
++}
++
++static void esp_i2c_v2_class_init(ObjectClass *klass, void *data)
++{
++    RESETTABLE_CLASS(klass)->phases.hold = esp_i2c_v2_reset_hold;
++}
++
++static const TypeInfo esp_i2c_v2_info = {
++    .name = TYPE_ESP_I2C_V2,
++    .parent = TYPE_SYS_BUS_DEVICE,
++    .instance_size = sizeof(EspI2cV2State),
++    .instance_init = esp_i2c_v2_init,
++    .class_init = esp_i2c_v2_class_init,
++};
++
++static void esp_i2c_v2_register_types(void)
++{
++    type_register_static(&esp_i2c_v2_info);
++}
++
++type_init(esp_i2c_v2_register_types)
+diff --git a/hw/i2c/meson.build b/hw/i2c/meson.build
+index e72dca0..b0d9b65 100644
+--- a/hw/i2c/meson.build
++++ b/hw/i2c/meson.build
+@@ -16,7 +16,9 @@ i2c_ss.add(when: 'CONFIG_ARM_SBCON_I2C', if_true: files('arm_sbcon_i2c.c'))
+ i2c_ss.add(when: 'CONFIG_OMAP', if_true: files('omap_i2c.c'))
+ i2c_ss.add(when: 'CONFIG_PPC4XX', if_true: files('ppc4xx_i2c.c'))
+ i2c_ss.add(when: 'CONFIG_XTENSA_ESP32', if_true: files('esp32_i2c.c'))
+-i2c_ss.add(when: 'CONFIG_XTENSA_ESP32S3', if_true: files('esp32_i2c.c'))
++i2c_ss.add(when: 'CONFIG_XTENSA_ESP32S3', if_true: files('esp32_i2c.c', 'esp_i2c_v2.c'))
++i2c_ss.add(when: 'CONFIG_RISCV_ESP32C3', if_true: files('esp_i2c_v2.c'))
++i2c_ss.add(when: 'CONFIG_RISCV_ESP32C6', if_true: files('esp_i2c_v2.c'))
+ i2c_ss.add(when: 'CONFIG_PCA954X', if_true: files('i2c_mux_pca954x.c'))
+ i2c_ss.add(when: 'CONFIG_PMBUS', if_true: files('pmbus_device.c'))
+ i2c_ss.add(when: 'CONFIG_BCM2835_I2C', if_true: files('bcm2835_i2c.c'))
 diff --git a/hw/misc/esp32_ana.c b/hw/misc/esp32_ana.c
 new file mode 100644
 index 0000000..37124ac
@@ -4839,12 +5141,12 @@ index 3501197..dc31738 100644
  #if SPI_MEM_DEBUG
 diff --git a/hw/misc/esp_saradc.c b/hw/misc/esp_saradc.c
 new file mode 100644
-index 0000000..45ab87b
+index 0000000..75cafda
 --- /dev/null
 +++ b/hw/misc/esp_saradc.c
-@@ -0,0 +1,145 @@
+@@ -0,0 +1,191 @@
 +/*
-+ * The SAR ADC of the ESP32-C3 and the ESP32-C6, as its one-time conversions
++ * The SAR ADC of the ESP32-C3, C6 and S3, as its one-time conversions
 + * go: started, done at once, its value read. ESP-IDF calibrates it as an
 + * application starts and polls for the conversion's end, so that without it
 + * no such application got past that on a C6.
@@ -4853,6 +5155,10 @@ index 0000000..45ab87b
 + * channel 0 and "2.0=2048" for ADC2's; 0 until then, which is also what the
 + * calibration's grounded input gives. Not modelled: the digital controller's
 + * continuous conversions by DMA, the filters, and its interrupt.
++ *
++ * The S3 converts one at a time through its RTC controller instead, SENS, a
++ * region of its own here: a start bit and a channel as one bit of a mask in,
++ * the end and the value out, all in one register for each ADC.
 + *
 + * This code is licensed under the GPL version 2 or later, as QEMU's is.
 + */
@@ -4929,6 +5235,45 @@ index 0000000..45ab87b
 +    .impl = { .min_access_size = 4, .max_access_size = 4 },
 +};
 +
++REG32(SENS_MEAS1_CTRL2, 0x0c)
++    FIELD(SENS_MEAS1_CTRL2, DATA, 0, 16)
++    FIELD(SENS_MEAS1_CTRL2, DONE, 16, 1)
++    FIELD(SENS_MEAS1_CTRL2, START, 17, 1)
++    FIELD(SENS_MEAS1_CTRL2, PADS, 19, 12)
++REG32(SENS_MEAS2_CTRL2, 0x30)
++
++static uint64_t esp_sens_read(void *opaque, hwaddr addr, unsigned int size)
++{
++    return ESP_SARADC(opaque)->sens_regs[addr / 4];
++}
++
++static void esp_sens_write(void *opaque, hwaddr addr, uint64_t value, unsigned int size)
++{
++    EspSaradcState *s = ESP_SARADC(opaque);
++    uint32_t was = s->sens_regs[addr / 4];
++    uint32_t pads;
++
++    if (addr == A_SENS_MEAS1_CTRL2 || addr == A_SENS_MEAS2_CTRL2) {
++        const uint32_t result = R_SENS_MEAS1_CTRL2_DATA_MASK | R_SENS_MEAS1_CTRL2_DONE_MASK;
++
++        value = (value & ~result) | (was & result);
++        pads = FIELD_EX32(value, SENS_MEAS1_CTRL2, PADS);
++        if (FIELD_EX32(value, SENS_MEAS1_CTRL2, START) && !FIELD_EX32(was, SENS_MEAS1_CTRL2, START)) {
++            value = FIELD_DP32(value, SENS_MEAS1_CTRL2, DONE, 1);
++            value = FIELD_DP32(value, SENS_MEAS1_CTRL2, DATA,
++                               pads ? s->level[addr == A_SENS_MEAS2_CTRL2][ctz32(pads)] : 0);
++        }
++    }
++    s->sens_regs[addr / 4] = value;
++}
++
++static const MemoryRegionOps esp_sens_ops = {
++    .read = esp_sens_read,
++    .write = esp_sens_write,
++    .endianness = DEVICE_LITTLE_ENDIAN,
++    .impl = { .min_access_size = 4, .max_access_size = 4 },
++};
++
 +static void esp_saradc_set_drive(Object *obj, const char *value, Error **errp)
 +{
 +    EspSaradcState *s = ESP_SARADC(obj);
@@ -4958,6 +5303,7 @@ index 0000000..45ab87b
 +    EspSaradcState *s = ESP_SARADC(obj);
 +
 +    memset(s->regs, 0, sizeof(s->regs));
++    memset(s->sens_regs, 0, sizeof(s->sens_regs));
 +}
 +
 +static void esp_saradc_init(Object *obj)
@@ -4966,6 +5312,8 @@ index 0000000..45ab87b
 +
 +    memory_region_init_io(&s->iomem, obj, &esp_saradc_ops, s, TYPE_ESP_SARADC, ESP_SARADC_IO_SIZE);
 +    sysbus_init_mmio(SYS_BUS_DEVICE(obj), &s->iomem);
++    memory_region_init_io(&s->sens, obj, &esp_sens_ops, s, "esp.sens", sizeof(s->sens_regs));
++    sysbus_init_mmio(SYS_BUS_DEVICE(obj), &s->sens);
 +    object_property_add_str(obj, "drive", esp_saradc_get_drive, esp_saradc_set_drive);
 +}
 +
@@ -4989,7 +5337,7 @@ index 0000000..45ab87b
 +
 +type_init(esp_saradc_register_types)
 diff --git a/hw/misc/meson.build b/hw/misc/meson.build
-index dc9ff35..9eeb98e 100644
+index dc9ff35..b3b2cb0 100644
 --- a/hw/misc/meson.build
 +++ b/hw/misc/meson.build
 @@ -145,7 +145,16 @@ system_ss.add(when: 'CONFIG_XTENSA_ESP32', if_true: files(
@@ -5035,6 +5383,14 @@ index dc9ff35..9eeb98e 100644
    'esp32c6_intpri.c',
    'esp32c6_jtag.c',
    'esp32c6_lp.c',
+@@ -258,6 +276,7 @@ system_ss.add(when: 'CONFIG_RISCV_ESP32H2', if_true: files(
+ 
+ system_ss.add(when: 'CONFIG_XTENSA_ESP32S3', if_true: files(
+   'esp32s3_cache.c',
++  'esp_saradc.c',
+   'ssi_psram.c',
+   'esp_sha.c',
+   'esp32s3_sha.c',
 diff --git a/hw/misc/sx126x.c b/hw/misc/sx126x.c
 new file mode 100644
 index 0000000..d417881
@@ -6542,11 +6898,40 @@ index 00a9e9d..b2ce85f 100644
  system_ss.add(when: 'CONFIG_XGMAC', if_true: files('xgmac.c'))
  system_ss.add(when: 'CONFIG_MIPSNET', if_true: files('mipsnet.c'))
  system_ss.add(when: 'CONFIG_XILINX_AXI', if_true: files('xilinx_axienet.c'))
+diff --git a/hw/riscv/Kconfig b/hw/riscv/Kconfig
+index f0ddccb..016769c 100644
+--- a/hw/riscv/Kconfig
++++ b/hw/riscv/Kconfig
+@@ -116,6 +116,9 @@ config RISCV_ESP32C3
+     bool
+     default y
+     depends on RISCV32
++    select I2C
++    select SSI
++    select TMP105
+     select OPENCORES_ETH
+     select UNIMP
+     select ESP_RGB
+@@ -124,6 +127,9 @@ config RISCV_ESP32C6
+     bool
+     default y
+     depends on RISCV32
++    select I2C
++    select SSI
++    select TMP105
+     select OPENCORES_ETH
+     select UNIMP
+ 
 diff --git a/hw/riscv/esp32c3.c b/hw/riscv/esp32c3.c
-index f3a824c..5e8d1e5 100644
+index f3a824c..436adbd 100644
 --- a/hw/riscv/esp32c3.c
 +++ b/hw/riscv/esp32c3.c
-@@ -50,6 +50,12 @@
+@@ -47,9 +47,17 @@
+ #include "hw/misc/esp32c3_ds.h"
+ #include "hw/misc/esp32c3_xts_aes.h"
+ #include "hw/misc/esp32c3_jtag.h"
++#include "hw/i2c/esp_i2c_v2.h"
++#include "hw/ssi/esp32s3_gpspi.h"
  #include "hw/dma/esp32c3_gdma.h"
  #include "hw/display/esp_rgb.h"
  #include "hw/net/can/esp32c3_twai.h"
@@ -6559,7 +6944,7 @@ index f3a824c..5e8d1e5 100644
  
  #define ESP32C3_IO_WARNING          0
  
-@@ -90,12 +96,23 @@ struct Esp32C3MachineState {
+@@ -90,12 +98,23 @@ struct Esp32C3MachineState {
      ESP32C3UsbJtagState jtag;
      ESPRgbState rgb;
      Esp32C3TWAIState twai;
@@ -6583,7 +6968,7 @@ index f3a824c..5e8d1e5 100644
  
  /* Temporary macro to mark the CPU as in non-debugging mode */
  #define A_ASSIST_DEBUG_CORE_0_DEBUG_MODE_REG    0x098
-@@ -150,6 +167,8 @@ static uint64_t esp32c3_io_read(void *opaque, hwaddr addr, unsigned int size)
+@@ -150,6 +169,8 @@ static uint64_t esp32c3_io_read(void *opaque, hwaddr addr, unsigned int size)
      } else if (addr + ESP32C3_IO_START_ADDR == DR_REG_SYSCON_BASE + A_SYSCON_ORIGIN_REG) {
          /* Return "QEMU" as a 32-bit value */
          return 0x51454d55;
@@ -6592,7 +6977,7 @@ index f3a824c..5e8d1e5 100644
      } else if (addr + ESP32C3_IO_START_ADDR == DR_REG_SYSCON_BASE + A_SYSCON_RND_DATA_REG) {
          /* Return a random 32-bit value */
          static bool init = false;
-@@ -170,6 +189,9 @@ static uint64_t esp32c3_io_read(void *opaque, hwaddr addr, unsigned int size)
+@@ -170,6 +191,9 @@ static uint64_t esp32c3_io_read(void *opaque, hwaddr addr, unsigned int size)
  
  static void esp32c3_io_write(void *opaque, hwaddr addr, uint64_t value, unsigned int size)
  {
@@ -6602,7 +6987,7 @@ index f3a824c..5e8d1e5 100644
  #if ESP32C3_IO_WARNING
          warn_report("[ESP32-C3] Unsupported write $%08lx = %08lx\n", ESP32C3_IO_START_ADDR + addr, value);
  #endif
-@@ -184,6 +206,21 @@ static const MemoryRegionOps esp32c3_io_ops = {
+@@ -184,6 +208,21 @@ static const MemoryRegionOps esp32c3_io_ops = {
  };
  
  
@@ -6624,7 +7009,7 @@ index f3a824c..5e8d1e5 100644
  /**
   * @brief Callback invoked when SoC's ESP32C3_RESET_GPIO_NAME pin is toggled
   */
-@@ -395,6 +432,7 @@ static void esp32c3_machine_init(MachineState *machine)
+@@ -395,6 +434,7 @@ static void esp32c3_machine_init(MachineState *machine)
  
      /* Initialize the main I/O of the CPU that waits for "reset" requests */
      qdev_init_gpio_in_named(DEVICE(&ms->soc), esp32c3_reset_request, ESP32C3_RESET_GPIO_NAME, 1);
@@ -6632,7 +7017,7 @@ index f3a824c..5e8d1e5 100644
  
      /* Initialize the I/O peripherals */
      for (int i = 0; i < ESP32C3_UART_COUNT; ++i) {
-@@ -427,6 +465,13 @@ static void esp32c3_machine_init(MachineState *machine)
+@@ -427,6 +467,13 @@ static void esp32c3_machine_init(MachineState *machine)
      object_initialize_child(OBJECT(machine), "jtag", &ms->jtag, TYPE_ESP32C3_JTAG);
      object_initialize_child(OBJECT(machine), "rgb", &ms->rgb, TYPE_ESP_RGB);
      object_initialize_child(OBJECT(machine), "twai", &ms->twai, TYPE_ESP32C3_TWAI);
@@ -6646,7 +7031,7 @@ index f3a824c..5e8d1e5 100644
  
      /* Realize all the I/O peripherals we depend on */
  
-@@ -490,9 +535,20 @@ static void esp32c3_machine_init(MachineState *machine)
+@@ -490,9 +537,20 @@ static void esp32c3_machine_init(MachineState *machine)
  
      /* GPIO realization */
      {
@@ -6667,7 +7052,33 @@ index f3a824c..5e8d1e5 100644
      }
  
      /* (Extmem) Cache realization */
-@@ -659,6 +715,47 @@ static void esp32c3_machine_init(MachineState *machine)
+@@ -586,6 +644,25 @@ static void esp32c3_machine_init(MachineState *machine)
+ 
+     }
+ 
++    /* The I2C controller and SPI2, the buses a board's own parts are on. */
++    {
++        DeviceState *i2c = qdev_new(TYPE_ESP_I2C_V2);
++        DeviceState *spi2 = qdev_new(TYPE_ESP32S3_GPSPI);
++
++        object_property_add_child(OBJECT(machine), "i2c0", OBJECT(i2c));
++        sysbus_realize_and_unref(SYS_BUS_DEVICE(i2c), &error_fatal);
++        memory_region_add_subregion_overlap(sys_mem, DR_REG_I2C_EXT_BASE,
++                                            sysbus_mmio_get_region(SYS_BUS_DEVICE(i2c), 0), 0);
++        sysbus_connect_irq(SYS_BUS_DEVICE(i2c), 0, qdev_get_gpio_in(intmatrix_dev, ETS_I2C_EXT0_INTR_SOURCE));
++
++        object_property_add_child(OBJECT(machine), "spi2", OBJECT(spi2));
++        ESP32S3_GPSPI(spi2)->gdma = ESP_GDMA(&ms->gdma);
++        sysbus_realize_and_unref(SYS_BUS_DEVICE(spi2), &error_fatal);
++        memory_region_add_subregion_overlap(sys_mem, DR_REG_SPI2_BASE,
++                                            sysbus_mmio_get_region(SYS_BUS_DEVICE(spi2), 0), 0);
++        sysbus_connect_irq(SYS_BUS_DEVICE(spi2), 0, qdev_get_gpio_in(intmatrix_dev, ETS_SPI2_INTR_SOURCE));
++    }
++
+     /* SHA realization */
+     {
+         ms->sha.parent.gdma = ESP_GDMA(&ms->gdma);
+@@ -659,6 +736,47 @@ static void esp32c3_machine_init(MachineState *machine)
      memory_region_add_subregion_overlap(sys_mem, DR_REG_TWAI_BASE, twai_mr, 0);
      sysbus_connect_irq(SYS_BUS_DEVICE(&ms->twai), 0,
                         qdev_get_gpio_in(DEVICE(&ms->intmatrix), ETS_TWAI_INTR_SOURCE));
@@ -6771,7 +7182,7 @@ index a3346cf..1021e05 100644
              s->sys_ext_dev_enc_dec_ctrl = value;
              break;
 diff --git a/hw/riscv/esp32c6.c b/hw/riscv/esp32c6.c
-index d6b493b..ff7aa40 100644
+index d6b493b..352d413 100644
 --- a/hw/riscv/esp32c6.c
 +++ b/hw/riscv/esp32c6.c
 @@ -35,6 +35,7 @@
@@ -6782,15 +7193,19 @@ index d6b493b..ff7aa40 100644
  #include "hw/misc/esp32c6_jtag.h"
  #include "hw/misc/esp32c6_modem.h"
  #include "hw/misc/unimp.h"
-@@ -53,6 +54,7 @@
+@@ -51,8 +52,11 @@
+ #include "hw/timer/esp32c6_timg.h"
+ #include "hw/timer/esp32c6_systimer.h"
  #include "hw/ssi/esp32c6_spi.h"
++#include "hw/i2c/esp_i2c_v2.h"
++#include "hw/ssi/esp32s3_gpspi.h"
  #include "hw/dma/esp32c6_gdma.h"
  
 +#define C6_GPIO_INTR_SOURCE 30  /* ESP-IDF's ETS_GPIO_INTR_SOURCE */
  #define ESP32C6_RESET_ADDRESS       0x40000000
  #define ESP32C6_RESET_GPIO_NAME     "esp32c6.machine.reset_gpio"
  #define MB (1024*1024)
-@@ -120,6 +122,21 @@ static void esp32c6_reset_request(void *opaque, int n, int level)
+@@ -120,6 +124,21 @@ static void esp32c6_reset_request(void *opaque, int n, int level)
      }
  }
  
@@ -6812,7 +7227,7 @@ index d6b493b..ff7aa40 100644
  static void esp32c6_init_spi_flash(Esp32C6MachineState *ms, BlockBackend *blk)
  {
      DeviceState *spi_master = DEVICE(&ms->spi1);
-@@ -295,6 +312,7 @@ static void esp32c6_machine_init(MachineState *machine)
+@@ -295,6 +314,7 @@ static void esp32c6_machine_init(MachineState *machine)
  
      qdev_init_gpio_in_named(DEVICE(&ms->soc), esp32c6_reset_request,
                             ESP32C6_RESET_GPIO_NAME, 1);
@@ -6820,7 +7235,7 @@ index d6b493b..ff7aa40 100644
  
      /* Initialize child objects */
      for (int i = 0; i < ESP32C6_UART_COUNT; ++i) {
-@@ -379,9 +397,13 @@ static void esp32c6_machine_init(MachineState *machine)
+@@ -379,9 +399,13 @@ static void esp32c6_machine_init(MachineState *machine)
  
      /* GPIO */
      {
@@ -6834,7 +7249,7 @@ index d6b493b..ff7aa40 100644
      }
  
      /* Cache (EXTMEM) */
-@@ -419,6 +441,13 @@ static void esp32c6_machine_init(MachineState *machine)
+@@ -419,6 +443,13 @@ static void esp32c6_machine_init(MachineState *machine)
          qdev_connect_gpio_out_named(DEVICE(&ms->lp), ESP32C6_LP_RESET_GPIO, 0,
                                      qdev_get_gpio_in_named(DEVICE(&ms->soc),
                                          ESP32C6_RESET_GPIO_NAME, 0));
@@ -6848,7 +7263,7 @@ index d6b493b..ff7aa40 100644
      }
  
      /* SPI0 MEM controller (MMU, timing calibration) */
-@@ -432,6 +461,16 @@ static void esp32c6_machine_init(MachineState *machine)
+@@ -432,6 +463,16 @@ static void esp32c6_machine_init(MachineState *machine)
          memory_region_add_subregion_overlap(sys_mem, ESP32C6_SPI_MEM_BASE, mr, 0);
      }
  
@@ -6865,6 +7280,32 @@ index d6b493b..ff7aa40 100644
      /* I2C Analog Master */
      {
          sysbus_realize(SYS_BUS_DEVICE(&ms->i2c_ana_mst), &error_fatal);
+@@ -453,6 +494,25 @@ static void esp32c6_machine_init(MachineState *machine)
+         }
+     }
+ 
++    /* The I2C controller and SPI2, the buses a board's own parts are on. */
++    {
++        DeviceState *i2c = qdev_new(TYPE_ESP_I2C_V2);
++        DeviceState *spi2 = qdev_new(TYPE_ESP32S3_GPSPI);
++
++        object_property_add_child(OBJECT(machine), "i2c0", OBJECT(i2c));
++        sysbus_realize_and_unref(SYS_BUS_DEVICE(i2c), &error_fatal);
++        memory_region_add_subregion_overlap(sys_mem, 0x60004000,
++                                            sysbus_mmio_get_region(SYS_BUS_DEVICE(i2c), 0), 0);
++        sysbus_connect_irq(SYS_BUS_DEVICE(i2c), 0, qdev_get_gpio_in(intmatrix_dev, C6_ETS_I2C_EXT0_INTR_SOURCE));
++
++        object_property_add_child(OBJECT(machine), "spi2", OBJECT(spi2));
++        ESP32S3_GPSPI(spi2)->gdma = ESP_GDMA(&ms->gdma);
++        sysbus_realize_and_unref(SYS_BUS_DEVICE(spi2), &error_fatal);
++        memory_region_add_subregion_overlap(sys_mem, 0x60081000,
++                                            sysbus_mmio_get_region(SYS_BUS_DEVICE(spi2), 0), 0);
++        sysbus_connect_irq(SYS_BUS_DEVICE(spi2), 0, qdev_get_gpio_in(intmatrix_dev, C6_ETS_SPI2_INTR_SOURCE));
++    }
++
+     /* SHA */
+     {
+         ms->sha.parent.parent.gdma = ESP_GDMA(&ms->gdma);
 diff --git a/hw/ssi/esp32_spi.c b/hw/ssi/esp32_spi.c
 index 65ca666..5f24133 100644
 --- a/hw/ssi/esp32_spi.c
@@ -6885,10 +7326,10 @@ index 65ca666..5f24133 100644
      }
 diff --git a/hw/ssi/esp32s3_gpspi.c b/hw/ssi/esp32s3_gpspi.c
 new file mode 100644
-index 0000000..1f33e46
+index 0000000..9c94142
 --- /dev/null
 +++ b/hw/ssi/esp32s3_gpspi.c
-@@ -0,0 +1,221 @@
+@@ -0,0 +1,241 @@
 +/*
 + * esp32s3_gpspi.c -- the ESP32-S3's GPSPI2 as a master: a user command
 + * (SPI_CMD's USR) runs its phases in order, each a byte at a time on the
@@ -6897,10 +7338,13 @@ index 0000000..1f33e46
 + * them full duplex, W8 on where a HIGHPART bit says -- with CS0 asserted
 + * unless MISC disables it, and released after unless CS_KEEP_ACTIVE.
 + * Then USR clears and TRANS_DONE is raised. Registers per ESP-IDF's
-+ * soc/esp32s3/register/soc/spi_reg.h; no DMA, no slave mode.
++ * soc/esp32s3/register/soc/spi_reg.h, which the C3's and C6's agree with.
++ * With DMA_CONF's enables the data are the DMA channel's instead, the one
++ * GDMA binds to SPI2, as ESP-IDF's driver has them. No slave mode.
 + */
 +
 +#include "qemu/osdep.h"
++#include "qemu/log.h"
 +#include "qemu/module.h"
 +#include "hw/irq.h"
 +#include "hw/sysbus.h"
@@ -6914,6 +7358,7 @@ index 0000000..1f33e46
 +#define USER2      (0x18 / 4)
 +#define MS_DLEN    (0x1c / 4)
 +#define MISC       (0x20 / 4)
++#define DMA_CONF   (0x30 / 4)
 +#define INT_ENA    (0x34 / 4)
 +#define INT_CLR    (0x38 / 4)
 +#define INT_RAW    (0x3c / 4)
@@ -6932,6 +7377,8 @@ index 0000000..1f33e46
 +#define USER_MISO_HIGH   (1u << 24)
 +#define MISC_CS_KEEP     (1u << 30)
 +#define TRANS_DONE       (1u << 12)
++#define DMA_RX_ENA       (1u << 27)
++#define DMA_TX_ENA       (1u << 28)
 +
 +static void gpspi_update_irq(Esp32s3GpspiState *s)
 +{
@@ -6996,13 +7443,27 @@ index 0000000..1f33e46
 +        unsigned out_base = (user & USER_MOSI_HIGH) ? 32 : 0;
 +        unsigned in_base = (user & USER_MISO_HIGH) ? 32 : 0;
 +
-+        for (unsigned i = 0; i < bytes; i++) {
-+            uint8_t out = (user & USER_MOSI) ? w_get(s, out_base, i) : 0xff;
-+            uint8_t in = (uint8_t)ssi_transfer(s->spi, out);
++        bool dma_out = s->gdma && (user & USER_MOSI) && (s->regs[DMA_CONF] & DMA_TX_ENA);
++        bool dma_in = s->gdma && (user & USER_MISO) && (s->regs[DMA_CONF] & DMA_RX_ENA);
++        g_autofree uint8_t *sent = g_malloc0(bytes);
++        g_autofree uint8_t *got = g_malloc0(bytes);
++        uint32_t chan;
 +
-+            if (user & USER_MISO) {
-+                w_set(s, in_base, i, in);
++        if (dma_out && !(esp_gdma_get_channel_periph(s->gdma, GDMA_SPI2, ESP_GDMA_OUT_IDX, &chan) &&
++                         esp_gdma_read_channel(s->gdma, chan, sent, bytes))) {
++            qemu_log_mask(LOG_GUEST_ERROR, "gpspi: no DMA channel gives SPI2 the %u bytes it is to send\n", bytes);
++        }
++        for (unsigned i = 0; i < bytes; i++) {
++            uint8_t out = !(user & USER_MOSI) ? 0xff : dma_out ? sent[i] : w_get(s, out_base, i);
++
++            got[i] = (uint8_t)ssi_transfer(s->spi, out);
++            if ((user & USER_MISO) && !dma_in) {
++                w_set(s, in_base, i, got[i]);
 +            }
++        }
++        if (dma_in && !(esp_gdma_get_channel_periph(s->gdma, GDMA_SPI2, ESP_GDMA_IN_IDX, &chan) &&
++                        esp_gdma_write_channel(s->gdma, chan, got, bytes))) {
++            qemu_log_mask(LOG_GUEST_ERROR, "gpspi: no DMA channel takes the %u bytes SPI2 received\n", bytes);
 +        }
 +    }
 +    if (!(s->regs[MISC] & MISC_CS_KEEP)) {
@@ -7044,6 +7505,7 @@ index 0000000..1f33e46
 +        gpspi_update_irq(s);
 +        break;
 +    case INT_SET:
++    case INT_RAW:           /* the C3 has no INT_SET, and is set here */
 +        s->regs[INT_RAW] |= (uint32_t)value;
 +        gpspi_update_irq(s);
 +        break;
@@ -7051,7 +7513,6 @@ index 0000000..1f33e46
 +        s->regs[INT_ENA] = (uint32_t)value;
 +        gpspi_update_irq(s);
 +        break;
-+    case INT_RAW:
 +    case INT_ST:
 +        break;
 +    default:
@@ -7111,12 +7572,21 @@ index 0000000..1f33e46
 +
 +type_init(gpspi_register_types)
 diff --git a/hw/ssi/meson.build b/hw/ssi/meson.build
-index 4c12114..c254062 100644
+index 4c12114..7c40ec1 100644
 --- a/hw/ssi/meson.build
 +++ b/hw/ssi/meson.build
-@@ -18,7 +18,7 @@ system_ss.add(when: 'CONFIG_RISCV_ESP32H4', if_true: files('esp32c3_spi.c', 'esp
+@@ -11,14 +11,14 @@ system_ss.add(when: 'CONFIG_XILINX_SPIPS', if_true: files('xilinx_spips.c'))
+ system_ss.add(when: 'CONFIG_XLNX_VERSAL', if_true: files('xlnx-versal-ospi.c'))
+ system_ss.add(when: 'CONFIG_IMX', if_true: files('imx_spi.c'))
+ system_ss.add(when: 'CONFIG_XTENSA_ESP32', if_true: files('esp32_spi.c'))
+-system_ss.add(when: 'CONFIG_RISCV_ESP32C3', if_true: files('esp32c3_spi.c'))
++system_ss.add(when: 'CONFIG_RISCV_ESP32C3', if_true: files('esp32c3_spi.c', 'esp32s3_gpspi.c'))
+ system_ss.add(when: 'CONFIG_RISCV_ESP32C5', if_true: files('esp32c3_spi.c', 'esp32c5_spi.c'))
+ system_ss.add(when: 'CONFIG_RISCV_ESP32C61', if_true: files('esp32c3_spi.c', 'esp32c61_spi.c'))
+ system_ss.add(when: 'CONFIG_RISCV_ESP32H4', if_true: files('esp32c3_spi.c', 'esp32h4_spi.c'))
  system_ss.add(when: 'CONFIG_RISCV_ESP32P4', if_true: files('esp32c3_spi.c', 'esp32p4_spi.c'))
- system_ss.add(when: 'CONFIG_RISCV_ESP32C6', if_true: files('esp32c3_spi.c', 'esp32c6_spi.c'))
+-system_ss.add(when: 'CONFIG_RISCV_ESP32C6', if_true: files('esp32c3_spi.c', 'esp32c6_spi.c'))
++system_ss.add(when: 'CONFIG_RISCV_ESP32C6', if_true: files('esp32c3_spi.c', 'esp32c6_spi.c', 'esp32s3_gpspi.c'))
  system_ss.add(when: 'CONFIG_RISCV_ESP32H2', if_true: files('esp32c3_spi.c', 'esp32h2_spi.c'))
 -system_ss.add(when: 'CONFIG_XTENSA_ESP32S3', if_true: files('esp32s3_spi.c'))
 +system_ss.add(when: 'CONFIG_XTENSA_ESP32S3', if_true: files('esp32s3_spi.c', 'esp32s3_gpspi.c'))
@@ -7545,10 +8015,19 @@ index c3cf32e..b6bf409 100644
  
  static const TypeInfo esp32_info = {
 diff --git a/hw/xtensa/esp32s3.c b/hw/xtensa/esp32s3.c
-index 5a60acf..72f6ceb 100644
+index 5a60acf..1163312 100644
 --- a/hw/xtensa/esp32s3.c
 +++ b/hw/xtensa/esp32s3.c
-@@ -61,6 +61,9 @@
+@@ -22,6 +22,8 @@
+ #include "hw/misc/unimp.h"
+ #include "hw/irq.h"
+ #include "hw/i2c/i2c.h"
++#include "hw/i2c/esp_i2c_v2.h"
++#include "hw/misc/esp_saradc.h"
+ #include "hw/qdev-properties.h"
+ 
+ #include "qemu/osdep.h"
+@@ -61,6 +63,9 @@
  #include "hw/timer/esp32s3_timg.h"
  #include "hw/timer/esp32s3_systimer.h"
  #include "hw/gpio/esp32s3_gpio.h"
@@ -7558,7 +8037,7 @@ index 5a60acf..72f6ceb 100644
  #include "hw/misc/esp32s3_xts_aes.h"
  #include "hw/misc/esp32s3_pms.h"
  #include "hw/net/can/esp32s3_twai.h"
-@@ -123,6 +126,7 @@ typedef struct Esp32s3SocState {
+@@ -123,6 +128,7 @@ typedef struct Esp32s3SocState {
      Esp32s3IntMatrixState intmatrix;
      ESP32S3UARTState uart[ESP32S3_UART_COUNT];
      ESP32S3GPIOState gpio;
@@ -7566,7 +8045,7 @@ index 5a60acf..72f6ceb 100644
      Esp32s3RngState rng;
      Esp32S3TWAIState twai;
  
-@@ -194,6 +198,19 @@ static void esp32s3_dig_reset(void *opaque, int n, int level)
+@@ -194,6 +200,19 @@ static void esp32s3_dig_reset(void *opaque, int n, int level)
      }
  }
  
@@ -7586,7 +8065,7 @@ index 5a60acf..72f6ceb 100644
  /*
   * Hold a core while RTC_CNTL stalls it, or while it waits out a reset by the
   * other core (below). The stall is RTC state: resetting the core does not
-@@ -422,6 +439,9 @@ struct Esp32s3MachineState {
+@@ -422,6 +441,9 @@ struct Esp32s3MachineState {
  
      Esp32s3SocState esp32s3;
      DeviceState *flash_dev;
@@ -7596,7 +8075,7 @@ index 5a60acf..72f6ceb 100644
  };
  #define TYPE_ESP32S3_MACHINE MACHINE_TYPE_NAME("esp32s3")
  
-@@ -661,6 +681,7 @@ static void esp32s3_soc_init(Object *obj)
+@@ -661,6 +683,7 @@ static void esp32s3_soc_init(Object *obj)
  
      qdev_init_gpio_in_named(DEVICE(s), esp32s3_dig_reset,  ESP32S3_RTC_DIG_RESET_GPIO, 1);
      qdev_init_gpio_in_named(DEVICE(s), esp32s3_cpu_reset,  ESP32S3_RTC_CPU_RESET_GPIO, ESP32S3_CPU_COUNT);
@@ -7604,7 +8083,7 @@ index 5a60acf..72f6ceb 100644
      qdev_init_gpio_in_named(DEVICE(s), esp32s3_cpu_stall,  ESP32S3_RTC_CPU_STALL_GPIO, ESP32S3_CPU_COUNT);
      qdev_init_gpio_in_named(DEVICE(s), esp32s3_clk_update, ESP32S3_RTC_CLK_UPDATE_GPIO, 1);
  
-@@ -716,6 +737,85 @@ static void esp32s3_soc_add_unimp_device(MemoryRegion *dest, const char* name, h
+@@ -716,6 +739,85 @@ static void esp32s3_soc_add_unimp_device(MemoryRegion *dest, const char* name, h
      g_free(name_apb);
  }
  
@@ -7690,7 +8169,7 @@ index 5a60acf..72f6ceb 100644
  static void esp32s3_machine_init(MachineState *machine)
  {
      DriveInfo *dinfo = drive_get(IF_MTD, 0, 0);
-@@ -756,6 +856,7 @@ static void esp32s3_machine_init(MachineState *machine)
+@@ -756,6 +858,7 @@ static void esp32s3_machine_init(MachineState *machine)
      object_initialize_child(OBJECT(ss), "efuse", &ss->efuse, TYPE_ESP32S3_EFUSE);
      object_initialize_child(OBJECT(ss), "jtag", &ss->jtag, TYPE_ESP32C3_JTAG);
      object_initialize_child(OBJECT(ss), "gpio", &ss->gpio, TYPE_ESP32S3_GPIO);
@@ -7698,7 +8177,7 @@ index 5a60acf..72f6ceb 100644
      object_initialize_child(OBJECT(ss), "rng", &ss->rng, TYPE_ESP32S3_RNG);
  
      object_initialize_child(OBJECT(ss), "clock", &ss->clock, TYPE_ESP32S3_CLOCK);
-@@ -856,6 +957,8 @@ static void esp32s3_machine_init(MachineState *machine)
+@@ -856,6 +959,8 @@ static void esp32s3_machine_init(MachineState *machine)
          /* Connect the Watchdog interrupt line to the interrupt matrix */
          qdev_connect_gpio_out_named(DEVICE(&ss->timg[0]), ESP32S3_WDT_IRQ_INTERRUPT, 0,
                                      qdev_get_gpio_in(intmatrix_dev, ETS_TG0_WDT_LEVEL_INTR_SOURCE));
@@ -7707,7 +8186,7 @@ index 5a60acf..72f6ceb 100644
      }
      {
          sysbus_realize(SYS_BUS_DEVICE(&ss->timg[1]), &error_fatal);
-@@ -870,6 +973,8 @@ static void esp32s3_machine_init(MachineState *machine)
+@@ -870,6 +975,8 @@ static void esp32s3_machine_init(MachineState *machine)
          /* Connect the Watchdog interrupt line to the interrupt matrix */
          qdev_connect_gpio_out_named(DEVICE(&ss->timg[1]), ESP32S3_WDT_IRQ_INTERRUPT, 0,
                                      qdev_get_gpio_in(intmatrix_dev, ETS_TG1_WDT_LEVEL_INTR_SOURCE));
@@ -7716,7 +8195,7 @@ index 5a60acf..72f6ceb 100644
      }
  
      /* System timer */
-@@ -884,11 +989,37 @@ static void esp32s3_machine_init(MachineState *machine)
+@@ -884,11 +991,64 @@ static void esp32s3_machine_init(MachineState *machine)
      }
  
  
@@ -7739,14 +8218,41 @@ index 5a60acf..72f6ceb 100644
 +        ss->gpio.parent.acpu_int_off = 0x5c;
 +        ss->gpio.parent.pcpu_int_off = 0x5c;
 +        ss->gpio.parent.pin_off = 0x74;
++        ss->gpio.parent.iomux_first = 4;
++        ss->gpio.parent.num_gpios = ESP_GPIO_MAX_PINS;
          sysbus_realize(SYS_BUS_DEVICE(&ss->gpio), &error_fatal);
          MemoryRegion *mr = sysbus_mmio_get_region(SYS_BUS_DEVICE(&ss->gpio), 0);
          memory_region_add_subregion_overlap(sys_mem, DR_REG_GPIO_BASE, mr, 0);
++        memory_region_add_subregion_overlap(sys_mem, DR_REG_IO_MUX_BASE,
++                                            sysbus_mmio_get_region(SYS_BUS_DEVICE(&ss->gpio), 1), 0);
 +        sysbus_connect_irq(SYS_BUS_DEVICE(&ss->gpio), 0,
 +                           qdev_get_gpio_in(intmatrix_dev, ETS_GPIO_INTR_SOURCE));
 +    }
++    /* The ADC, which ESP-IDF calibrates as an application starts. */
++    {
++        DeviceState *saradc = qdev_new(TYPE_ESP_SARADC);
++
++        object_property_add_child(OBJECT(ms), "saradc", OBJECT(saradc));
++        sysbus_realize_and_unref(SYS_BUS_DEVICE(saradc), &error_fatal);
++        memory_region_add_subregion_overlap(sys_mem, 0x60040000,
++                                            sysbus_mmio_get_region(SYS_BUS_DEVICE(saradc), 0), 0);
++        memory_region_add_subregion_overlap(sys_mem, DR_REG_SENS_BASE,
++                                            sysbus_mmio_get_region(SYS_BUS_DEVICE(saradc), 1), 0);
++    }
++    /* Its two I2C controllers. */
++    for (int i = 0; i < 2; i++) {
++        DeviceState *i2c = qdev_new(TYPE_ESP_I2C_V2);
++
++        object_property_add_child(OBJECT(ss), i ? "i2c1" : "i2c0", OBJECT(i2c));
++        sysbus_realize_and_unref(SYS_BUS_DEVICE(i2c), &error_fatal);
++        memory_region_add_subregion_overlap(sys_mem, i ? DR_REG_I2C1_EXT_BASE : DR_REG_I2C_EXT_BASE,
++                                            sysbus_mmio_get_region(SYS_BUS_DEVICE(i2c), 0), 0);
++        sysbus_connect_irq(SYS_BUS_DEVICE(i2c), 0,
++                           qdev_get_gpio_in(intmatrix_dev, ETS_I2C_EXT0_INTR_SOURCE + i));
++    }
 +    /* SPI2, the general-purpose bus a board's radio is on (hull's). */
 +    {
++        ss->gpspi2.gdma = ESP_GDMA(&ss->gdma);
 +        sysbus_realize(SYS_BUS_DEVICE(&ss->gpspi2), &error_fatal);
 +        MemoryRegion *mr = sysbus_mmio_get_region(SYS_BUS_DEVICE(&ss->gpspi2), 0);
 +        memory_region_add_subregion_overlap(sys_mem, DR_REG_SPI2_BASE, mr, 0);
@@ -7755,7 +8261,7 @@ index 5a60acf..72f6ceb 100644
      }
  
      {
-@@ -1003,6 +1134,10 @@ static void esp32s3_machine_init(MachineState *machine)
+@@ -1003,6 +1163,10 @@ static void esp32s3_machine_init(MachineState *machine)
      esp32s3_soc_add_unimp_device(sys_mem, "esp32s3.iomux", DR_REG_IO_MUX_BASE, 0x2000);
  
      
@@ -7766,7 +8272,7 @@ index 5a60acf..72f6ceb 100644
      esp32s3_machine_init_sd(ss);
  
      /* Need MMU initialized prior to ELF loading,
-@@ -1114,6 +1249,15 @@ static void esp32s3_machine_class_init(ObjectClass *oc, void *data)
+@@ -1114,6 +1278,15 @@ static void esp32s3_machine_class_init(ObjectClass *oc, void *data)
      mc->default_cpus = 2;
      mc->default_ram_size = 0;
      mc->fixup_ram_size = esp32s3_fixup_ram_size;
@@ -7905,6 +8411,37 @@ index 39d8733..1b23c6f 100644
  typedef struct Esp32GpioClass {
      SysBusDeviceClass parent_class;
  } Esp32GpioClass;
+diff --git a/include/hw/i2c/esp_i2c_v2.h b/include/hw/i2c/esp_i2c_v2.h
+new file mode 100644
+index 0000000..a708f0d
+--- /dev/null
++++ b/include/hw/i2c/esp_i2c_v2.h
+@@ -0,0 +1,25 @@
++/*
++ * esp_i2c_v2.h -- the I2C controller of the ESP32-S3, C3 and C6, as a
++ * master. hull's, for a sensor on a board's bus.
++ */
++#pragma once
++
++#include "hw/sysbus.h"
++#include "hw/i2c/i2c.h"
++#include "qemu/fifo8.h"
++
++#define TYPE_ESP_I2C_V2 "esp.i2c.v2"
++OBJECT_DECLARE_SIMPLE_TYPE(EspI2cV2State, ESP_I2C_V2)
++
++#define ESP_I2C_V2_REGS (0x100 / 4)
++
++struct EspI2cV2State {
++    SysBusDevice parent_obj;
++    MemoryRegion iomem;
++    qemu_irq irq;
++    I2CBus *bus;
++    Fifo8 rx;
++    Fifo8 tx;
++    bool addressed;     /* a device has answered and the bus is held */
++    uint32_t regs[ESP_I2C_V2_REGS];
++};
 diff --git a/include/hw/misc/esp32_ana.h b/include/hw/misc/esp32_ana.h
 new file mode 100644
 index 0000000..47d4a6a
@@ -8413,12 +8950,24 @@ index 44c5e85..7fbc2a9 100644
      MemoryRegion iomem;
 +    uint32_t regs[0x13c / 4];
  } ESP32C6PcrState;
+diff --git a/include/hw/misc/esp32c6_reg.h b/include/hw/misc/esp32c6_reg.h
+index 702453c..5725a8d 100644
+--- a/include/hw/misc/esp32c6_reg.h
++++ b/include/hw/misc/esp32c6_reg.h
+@@ -52,6 +52,7 @@
+ #define C6_ETS_UART0_INTR_SOURCE                43
+ #define C6_ETS_UART1_INTR_SOURCE                44
+ #define C6_ETS_USB_SERIAL_JTAG_INTR_SOURCE      48
++#define C6_ETS_I2C_EXT0_INTR_SOURCE             50
+ #define C6_ETS_TG0_T0_LEVEL_INTR_SOURCE         51
+ #define C6_ETS_TG0_WDT_LEVEL_INTR_SOURCE        53
+ #define C6_ETS_TG1_T0_LEVEL_INTR_SOURCE         54
 diff --git a/include/hw/misc/esp_saradc.h b/include/hw/misc/esp_saradc.h
 new file mode 100644
-index 0000000..80e8bc6
+index 0000000..e266a33
 --- /dev/null
 +++ b/include/hw/misc/esp_saradc.h
-@@ -0,0 +1,19 @@
+@@ -0,0 +1,21 @@
 +#pragma once
 +
 +#include "hw/sysbus.h"
@@ -8435,6 +8984,8 @@ index 0000000..80e8bc6
 +    SysBusDevice parent_obj;
 +
 +    MemoryRegion iomem;
++    MemoryRegion sens;          /* the S3's, which its firmware converts by */
++    uint32_t sens_regs[0x200 / 4];
 +    uint32_t regs[ESP_SARADC_IO_SIZE / 4];
 +    uint16_t level[2][ESP_SARADC_CHANNELS]; /* what each channel converts to, 0 to 4095 */
 +};
@@ -8488,19 +9039,20 @@ index d7e41fe..c94a9eb 100644
      qemu_irq irqs[ESP32C3_SYSTEM_CPU_INTR_COUNT];
 diff --git a/include/hw/ssi/esp32s3_gpspi.h b/include/hw/ssi/esp32s3_gpspi.h
 new file mode 100644
-index 0000000..4d8360a
+index 0000000..df5edee
 --- /dev/null
 +++ b/include/hw/ssi/esp32s3_gpspi.h
-@@ -0,0 +1,23 @@
+@@ -0,0 +1,25 @@
 +/*
-+ * esp32s3_gpspi.h -- the ESP32-S3's general-purpose SPI controller,
-+ * GPSPI2, as a master driven by the CPU's user commands through W0-W15;
-+ * no DMA. hull's, for a radio on the S3's SPI bus.
++ * esp32s3_gpspi.h -- the general-purpose SPI controller of the ESP32-S3,
++ * C3 and C6, GPSPI2, as a master, its data through W0-W15 or by DMA.
++ * hull's, for a radio or a display on a board's SPI bus.
 + */
 +#pragma once
 +
 +#include "hw/sysbus.h"
 +#include "hw/ssi/ssi.h"
++#include "hw/dma/esp_gdma.h"
 +
 +#define TYPE_ESP32S3_GPSPI "ssi.esp32s3.gpspi"
 +#define ESP32S3_GPSPI(obj) OBJECT_CHECK(Esp32s3GpspiState, (obj), TYPE_ESP32S3_GPSPI)
@@ -8513,6 +9065,7 @@ index 0000000..4d8360a
 +    qemu_irq irq;
 +    qemu_irq cs[6];
 +    SSIBus *spi;
++    ESPGdmaState *gdma;     /* set by the machine: its DMA, or none */
 +    uint32_t regs[ESP32S3_GPSPI_REGS];
 +} Esp32s3GpspiState;
 diff --git a/include/hw/timer/esp32_timg.h b/include/hw/timer/esp32_timg.h

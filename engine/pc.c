@@ -576,6 +576,20 @@ static int esp_lora_riscv(char *out, size_t cap)
 	return access(out, X_OK);
 }
 
+/* Whether (memory ...) says something of a board: a Malta's RAM, or the
+ * PSRAM beside an ESP32 or ESP32-S3, which qemu gives none unasked. */
+static int takes_memory(const board *b)
+{
+	return b->chip != NULL && (strcmp(b->chip, "malta") == 0 || strcmp(b->chip, "esp32") == 0 ||
+	                           strcmp(b->chip, "esp32s3") == 0);
+}
+
+static int psram_size(const board *b, unsigned mib)
+{
+	return mib == 2u || mib == 4u ||
+	       (strcmp(b->chip, "esp32") != 0 && (mib == 8u || mib == 16u || mib == 32u));
+}
+
 /* Whether the machine's card is one of the chip's own that hull's build alone
  * has: its WiFi, or an ESP32's Ethernet MAC. */
 static int esp_chip_card(const hull_machine *m)
@@ -1991,10 +2005,13 @@ static const char *read_plan(hull_machine *m, const hull_sexpr_doc *doc,
 			return "a board has no screen or sound of qemu's: its serial port is what it says";
 		if (m->smc != NULL)
 			return "a board has no Apple SMC: (smc PATH) is a Mac's, on a q35 PC";
-		if ((m->memory != NULL && (board_named(m->machine_type)->chip == NULL ||
-		                           strcmp(board_named(m->machine_type)->chip, "malta") != 0)) ||
-		    m->cpus != NULL || m->cpu != NULL)
-			return "a board's memory and CPU are its microcontroller's, but a malta's (memory ...)";
+		if ((m->memory != NULL && !takes_memory(board_named(m->machine_type))) || m->cpus != NULL ||
+		    m->cpu != NULL)
+			return "a board's memory and CPU are its microcontroller's, but a malta's (memory ...) and an "
+			       "ESP32's or ESP32-S3's, which is its PSRAM";
+		if (m->memory != NULL && is_esp(board_named(m->machine_type)) &&
+		    !psram_size(board_named(m->machine_type), hull_size_mib(m->memory)))
+			return "an ESP32's PSRAM is 2M, 4M, 8M, 16M or 32M, and an ESP32's own 4M at most";
 		if (m->tpm || m->firmware != NULL || m->secure || m->state != NULL || m->boot_key != 0)
 			return "a board's firmware is its image: no BIOS, TPM, state or boot key";
 		return NULL;
@@ -2252,6 +2269,11 @@ static void exec_board(const hull_machine *m, const board *b)
 	argv[n++] = "-mon";
 	argv[n++] = "chardev=monitor,mode=control";
 	if (is_esp(b)) {
+		if (m->memory != NULL) {
+			snprintf(memory, sizeof memory, "%u", hull_size_mib(m->memory));
+			argv[n++] = "-m";
+			argv[n++] = memory;
+		}
 		argv[n++] = "-drive";
 		snprintf(drive, sizeof drive, "file=%.4400s,if=mtd,format=raw", run_file(m, "flash.bin"));
 		argv[n++] = drive;
@@ -4777,8 +4799,9 @@ static hull_status drive_adc(hull_machine *m, const char *input, const char *lev
 	unsigned long value = level != NULL ? strtoul(level, &stop, 10) : 9999u;
 	const char   *wrong;
 
-	if (!is_esp(b) || (strcmp(b->chip, "esp32c3") != 0 && strcmp(b->chip, "esp32c6") != 0))
-		return fail(error, HULL_ERR_UNSUPPORTED, "`adc` is an ESP32-C3's or an ESP32-C6's");
+	if (!is_esp(b) || (strcmp(b->chip, "esp32c3") != 0 && strcmp(b->chip, "esp32c6") != 0 &&
+	                   strcmp(b->chip, "esp32s3") != 0))
+		return fail(error, HULL_ERR_UNSUPPORTED, "`adc` is an ESP32-C3's, C6's or S3's");
 	if (input == NULL || level == NULL || end == input || *end != '\0' || stop == level || *stop != '\0' ||
 	    number > 15u || value > 4095u)
 		return fail(error, HULL_ERR_RUNTIME, "`adc N LEVEL`: ADC1's input N, and what it converts to, 0 to 4095");
@@ -4800,15 +4823,16 @@ static hull_status drive_pin(hull_machine *m, const char *pin, const char *level
 	const char   *wrong;
 
 	if (!is_esp(b) || (strcmp(b->chip, "esp32") != 0 && strcmp(b->chip, "esp32c3") != 0 &&
-	                   strcmp(b->chip, "esp32c6") != 0))
-		return fail(error, HULL_ERR_UNSUPPORTED, "`pin` is an ESP32's, an ESP32-C3's or an ESP32-C6's");
+	                   strcmp(b->chip, "esp32c6") != 0 && strcmp(b->chip, "esp32s3") != 0))
+		return fail(error, HULL_ERR_UNSUPPORTED, "`pin` is an ESP32's, C3's, C6's or S3's");
 	if (pin == NULL || level == NULL || end == pin || *end != '\0' || number > 39u ||
 	    (strcmp(level, "0") != 0 && strcmp(level, "1") != 0 && strcmp(level, "off") != 0))
 		return fail(error, HULL_ERR_RUNTIME, "`pin N 0`, `pin N 1`, or `pin N off` for nothing "
 		            "driving it; N from 0 to 39");
 	snprintf(command, sizeof command, "{\"execute\":\"qom-set\",\"arguments\":{\"path\":"
 	         "\"%s\",\"property\":\"drive\",\"value\":\"%lu=%s\"}}\n",
-	         strcmp(b->chip, "esp32") == 0 ? "/machine/soc/gpio" : "/machine/gpio", number,
+	         strcmp(b->chip, "esp32") == 0 || strcmp(b->chip, "esp32s3") == 0 ? "/machine/soc/gpio" :
+	                                                                            "/machine/gpio", number,
 	         strcmp(level, "off") == 0 ? "" : level);
 	if ((wrong = qmp(m, command)) != NULL)
 		return fail(error, HULL_ERR_RUNTIME, strstr(wrong, "drive") != NULL ?
@@ -5277,7 +5301,7 @@ static const hull_cap_entry entries[] = {
 	{ "display.local",      HULL_SUP_NATIVE,
 	  "the screen, keyboard and mouse in hull-gui by qemu's D-Bus display, this host only, "
 	  "its frames shared", NULL },
-	{ "memory",             HULL_SUP_NATIVE,   NULL, NULL },
+	{ "memory",             HULL_SUP_NATIVE,   "a PC's or a Malta's RAM; an ESP32's or ESP32-S3's PSRAM", NULL },
 	{ "stop_grace",         HULL_SUP_NATIVE,
 	  "a PC's power button pressed, its guest given the grace to act on it, then TERM; a "
 	  "board's or a Mac's TERM, then KILL after it", NULL },
