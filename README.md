@@ -1028,14 +1028,15 @@ end by themselves: stopped, at their time limit, or their asker gone.
 ```
 $ hull run --label tree=hydra --label what="make check"
 $ hull runs
-ID                   STATE                  TIME    AGO      WHAT
-hydra                running                4m12s            tree=hydra what=make check
-situ                 124 time limit         30m00s  8m03s    tree=situ what=make check
+ID                   STATE                  TIME    AGO     CPU    MEMORY WHAT
+hydra                running                4m12s           31m02s 5210M  tree=hydra what=make check
+situ                 124 time limit         30m00s  8m03s   28m51s 811M   tree=situ what=make check
 ```
 
 A label is any name and value, `--label` or `(labels (tree "hydra"))` in
 the file; `hull runs --label tree=hydra` shows those runs alone, `--all`
-the newest 500, and `--json` gives them to a program. A reboot forgets
+the newest 500, `--summary` is one line for a status bar, and `--json`
+gives them to a program. A reboot forgets
 them.
 
 hull-gui has the same as a window to leave open, Pools, then Runs:

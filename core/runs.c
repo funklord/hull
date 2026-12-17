@@ -30,6 +30,9 @@ typedef struct run {
 	long      asker;               /* the pid that asked, or 0 */
 	long long started, ended;      /* seconds since 1970; 0: it runs */
 	int       code, signal;
+	long long cpu, memory, peak;   /* microseconds, bytes now, bytes at most; 0 unmeasured */
+	long long looked;              /* when that was, seconds since 1970 */
+	const char *pool;              /* whose line it waits in, or NULL: hull_runs_waiting() */
 	char      why[40];
 } run;
 
@@ -93,13 +96,21 @@ static void write_run(hull_msg *m, const run *r)
 		add_number(m, "(4:code", r->code);
 	if (r->command != NULL)
 		hull_msg_bytes(m, r->command, r->command_length);
+	if (r->cpu != 0)
+		add_number(m, "(3:cpu", r->cpu);
 	if (r->ended != 0)
 		add_number(m, "(5:ended", r->ended);
 	add_word(m, "(6:engine", r->engine);
 	add_word(m, "(2:id", r->id);
 	if (r->labels != NULL)
 		hull_msg_bytes(m, r->labels, r->labels_length);
+	if (r->memory != 0 && r->ended == 0)
+		add_number(m, "(6:memory", r->memory);
 	add_number(m, "(6:number", r->number);
+	if (r->peak != 0)
+		add_number(m, "(4:peak", r->peak);
+	if (r->pool != NULL)
+		add_word(m, "(4:pool", r->pool);
 	if (r->ended != 0)
 		add_number(m, "(6:signal", r->signal);
 	add_number(m, "(7:started", r->started);
@@ -132,10 +143,10 @@ static void read_run(const uint8_t *data, size_t length)
 		snprintf(r->why, sizeof r->why, "%s", text);
 	free(text);
 	{
-		static const char *const keys[] = { "asker", "started", "ended", "code", "signal" };
-		long long                values[5] = { 0 };
+		static const char *const keys[] = { "asker", "started", "ended", "code", "signal", "cpu", "peak" };
+		long long                values[7] = { 0 };
 
-		for (unsigned i = 0u; i < 5u; i++) {
+		for (unsigned i = 0u; i < 7u; i++) {
 			text = hull_access_value(&doc, &list, keys[i]);
 			values[i] = text != NULL ? strtoll(text, NULL, 10) : 0;
 			free(text);
@@ -145,6 +156,8 @@ static void read_run(const uint8_t *data, size_t length)
 		r->ended   = values[2];
 		r->code    = (int)values[3];
 		r->signal  = (int)values[4];
+		r->cpu     = values[5];
+		r->peak    = values[6];
 	}
 	r->command = entry_bytes(&doc, &list, "command", &r->command_length);
 	r->labels  = entry_bytes(&doc, &list, "labels", &r->labels_length);
@@ -242,6 +255,32 @@ long long hull_runs_begin(const char *id, const char *engine, const char *class_
 	return r->number;
 }
 
+void hull_runs_usage(long long number, long long cpu, long long memory)
+{
+	run *r = place(number);
+
+	if (number <= 0 || r->number != number)
+		return;
+	r->cpu    = cpu;
+	r->memory = memory;
+	r->looked = (long long)time(NULL);
+	if (memory > r->peak)
+		r->peak = memory;
+}
+
+void hull_runs_waiting(hull_msg *m, const char *id, const char *pool, const hull_sexpr_doc *plan,
+                       const hull_sexpr_form *machine, long asker, long long since)
+{
+	run r = { .asker = asker, .started = since, .pool = pool };
+
+	snprintf(r.id, sizeof r.id, "%s", id);
+	r.command = entry_bytes(plan, machine, "command", &r.command_length);
+	r.labels  = entry_bytes(plan, machine, "labels", &r.labels_length);
+	write_run(m, &r);
+	free(r.command);
+	free(r.labels);
+}
+
 void hull_runs_end(long long number, int code, int signal, const char *why)
 {
 	run *r = place(number);
@@ -253,6 +292,10 @@ void hull_runs_end(long long number, int code, int signal, const char *why)
 	r->ended  = (long long)time(NULL);
 	r->code   = code;
 	r->signal = signal;
+	/* Its CPU as last seen is what it took only where that was near its
+	 * end: a short run's would be a figure of its first second. */
+	if ((r->ended - r->looked) * 10 > r->ended - r->started)
+		r->cpu = 0;
 	snprintf(r->why, sizeof r->why, "%s", why);
 	if (runs_path[0] == '\0')
 		return;

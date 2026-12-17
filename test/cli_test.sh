@@ -2822,7 +2822,7 @@ expect 3 '' env XDG_RUNTIME_DIR="$runs_dir" HULL_CORE_IDLE=1 "$hull" run -f "$ro
 (XDG_RUNTIME_DIR="$runs_dir" HULL_CORE_IDLE=1 exec "$hull" run -f "$root/runb.conf" --label session=hull > "$root/runb.out" 2>&1) &
 asker=$!
 tries=0
-until XDG_RUNTIME_DIR="$runs_dir" "$hull" runs 2> /dev/null | grep -Eq '^runb +running +[0-9]+s +session=hull$' || [ "$tries" -ge 40 ]; do
+until XDG_RUNTIME_DIR="$runs_dir" "$hull" runs 2> /dev/null | grep -Eq '^runb +running +[0-9]+s .* session=hull$' || [ "$tries" -ge 40 ]; do
 	tries=$((tries + 1))
 	sleep 0.25
 done
@@ -2836,7 +2836,7 @@ while [ -S "$runs_dir/hull/core.sock" ] && [ "$tries" -lt 60 ]; do
 	sleep 0.25
 done
 expect 0 '^runa +3 .* tree=situ' env XDG_RUNTIME_DIR="$runs_dir" HULL_CORE_IDLE=1 "$hull" runs
-expect 0 '^runb +143 asker gone +[0-9]+s +[0-9ms]+ +session=hull$' env XDG_RUNTIME_DIR="$runs_dir" HULL_CORE_IDLE=1 "$hull" runs
+expect 0 '^runb +143 asker gone +[0-9]+s .* session=hull$' env XDG_RUNTIME_DIR="$runs_dir" HULL_CORE_IDLE=1 "$hull" runs
 cases=$((cases + 1))
 out=$(XDG_RUNTIME_DIR="$runs_dir" HULL_CORE_IDLE=1 "$hull" runs --json --label tree=situ 2>&1 | python3 -c '
 import json, sys

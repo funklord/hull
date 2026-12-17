@@ -19,6 +19,15 @@ void hull_runs_open(const char *dir);
 long long hull_runs_begin(const char *id, const char *engine, const char *class_name,
                           const hull_sexpr_doc *plan, const hull_sexpr_form *machine, long asker);
 
+/* What it has used so far: CPU in microseconds, and bytes of memory now,
+ * whose highest is kept. */
+void hull_runs_usage(long long run, long long cpu, long long memory);
+
+/* A run that waits in the line of `pool`, as hull_runs_write() writes one,
+ * since `since` seconds of 1970: no record of it yet. */
+void hull_runs_waiting(hull_msg *m, const char *id, const char *pool, const hull_sexpr_doc *plan,
+                       const hull_sexpr_form *machine, long asker, long long since);
+
 /* It ended, `why` in a word or two; 0 is no run. */
 void hull_runs_end(long long run, int code, int signal, const char *why);
 

@@ -34,7 +34,8 @@ private:
 	/* One run of `hull runs --json`. */
 	struct run {
 		QString                host;     /* "" this one, else the ssh:// URL */
-		QString                id, why, command;
+		QString                id, why, command, pool;
+		double                 cpu = 0, peak = 0;   /* seconds and bytes, 0 unmeasured */
 		bool                   running = false;
 		qint64                 started = 0, ended = 0;
 		int                    status = 0;

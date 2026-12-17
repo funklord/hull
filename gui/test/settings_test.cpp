@@ -462,6 +462,8 @@ int main(int argc, char **argv)
 		script.write((line("long", 600, -1, 0, "", "ann") + QLatin1Char(',') + line("a", 4000, 60, 0, "ended", "bo") +
 		              QLatin1Char(',') + line("b", 5000, 70, 0, "ended", "bo") + QLatin1Char(',') +
 		              line("c", 900, 30, 124, "time limit", "ann")).toUtf8());
+		script.write(QStringLiteral(",{\"id\":\"next\",\"state\":\"waiting\",\"pool\":\"tests\",\"started\":%1,"
+		                            "\"command\":[\"make\"],\"labels\":{\"session\":\"bo\"}}").arg(now - 5).toUtf8());
 		script.write("]\nRUNS\n");
 		script.close();
 		script.setPermissions(QFile::ReadOwner | QFile::WriteOwner | QFile::ExeOwner);
@@ -481,23 +483,24 @@ int main(int argc, char **argv)
 				summary = l;
 		waited.start();
 		while (waited.elapsed() < 8000 && !(summary->text().contains(QStringLiteral("no route")) &&
-		                                    tree->topLevelItemCount() == 4))
+		                                    tree->topLevelItemCount() == 5))
 			QApplication::processEvents(QEventLoop::AllEvents, 50);
 		check(summary->text().startsWith(QStringLiteral("gone: ssh: no route to host. long")) &&
 		          summary->text().contains(QStringLiteral("usually 1m10s")) &&
-		          summary->text().contains(QStringLiteral("1 running")) &&
+		          summary->text().contains(QStringLiteral("1 running, 1 waiting")) &&
 		          summary->text().contains(QStringLiteral("1 failed in the last hour")),
 		      "what is wrong is said first: a silent host, a run past its usual time", summary->text());
-		check(tree->topLevelItemCount() == 4 &&
+		check(tree->topLevelItemCount() == 5 &&
+		          tree->topLevelItem(1)->text(1) == QStringLiteral("waiting for tests") &&
 		          tree->topLevelItem(0)->text(1) == QStringLiteral("running, long") &&
-		          tree->topLevelItem(3)->text(1) == QStringLiteral("time limit, 124"),
+		          tree->topLevelItem(4)->text(1) == QStringLiteral("time limit, 124"),
 		      "what runs first, and why one ended", QString::number(tree->topLevelItemCount()));
 		auto *group = dialog.findChild<QComboBox *>();
 
 		group->setCurrentIndex(group->findData(QStringLiteral("session")));
 		emit group->activated(group->currentIndex());
 		check(tree->topLevelItemCount() == 2 && tree->topLevelItem(0)->text(0) == QStringLiteral("ann") &&
-		          tree->topLevelItem(0)->childCount() == 2 && tree->topLevelItem(1)->childCount() == 2,
+		          tree->topLevelItem(0)->childCount() == 2 && tree->topLevelItem(1)->childCount() == 3,
 		      "by session, each session's together", QString::number(tree->topLevelItemCount()));
 	}
 

@@ -150,7 +150,7 @@ static void usage(FILE *out)
 	      "       hull reserve POOL [--count N] [--member NAME]... [--kind board|slot]\n"
 	      "                    [--arch A] [--for D] [--wait D|--no-wait] | hull release ID\n"
 	      "       hull pool ls [POOL] [--json] | hull lease ls [--json]\n"
-	      "       hull runs [--json] [--all] [--label KEY=VALUE]...\n"
+	      "       hull runs [--json|--summary] [--all] [--label KEY=VALUE]...\n"
 	      "       hull broker DIR | hull broker-dial --dir DIR [--as NAME]\n"
 	      "       hull pack [--against DIR|REF] DIR|REF FILE | hull unpack FILE|- DIR\n"
 	      "       hull export --tar DIR|REF FILE|-\n"
@@ -6301,8 +6301,9 @@ static long long run_number(const hull_sexpr_doc *body, const hull_sexpr_form *r
 /* `hull runs`: each machine run the core has the record of, what runs
  * first and then what ended lately, or with `all` every one kept; only
  * those with each label of `o`. A run's output is `hull logs`'s. */
-static int list_runs(const options *o, int json, int all)
+static int list_runs(const options *o, int json, int all, int summary)
 {
+	unsigned        counts[3] = { 0u, 0u, 0u };   /* running, waiting, failed within the hour */
 	hull_wire       wire;
 	hull_msg        m = { 0 };
 	hull_sexpr_doc  body;
@@ -6320,8 +6321,8 @@ static int list_runs(const options *o, int json, int all)
 		return status;
 	if (json)
 		printf("[");
-	else
-		printf("%-20s %-22s %-7s %-8s %s\n", "ID", "STATE", "TIME", "AGO", "WHAT");
+	else if (!summary)
+		printf("%-20s %-22s %-7s %-7s %-6s %-6s %s\n", "ID", "STATE", "TIME", "AGO", "CPU", "MEMORY", "WHAT");
 	for (int running = 1; running >= 0; running--) {
 		unsigned ended_shown = 0u;
 
@@ -6332,8 +6333,9 @@ static int list_runs(const options *o, int json, int all)
 			hull_sexpr_form list;
 			hull_sexpr_form item;
 			long long       started, ended, code, sig;
-			char           *id, *engine, *why;
-			char            state[64], took[24], ago[24] = "";
+			long long       cpu, memory;
+			char           *id, *engine, *why, *pool;
+			char            state[80], took[24], ago[24] = "", spent[24] = "", used[24] = "";
 			int             wanted = 1;
 
 			if (run.kind != HULL_SEXPR_LIST || !hull_sexpr_child(&body, &run, &head) ||
@@ -6361,16 +6363,43 @@ static int list_runs(const options *o, int json, int all)
 			id = hull_access_value(&body, &run, "id");
 			engine = hull_access_value(&body, &run, "engine");
 			why = hull_access_value(&body, &run, "why");
+			pool = hull_access_value(&body, &run, "pool");
+			cpu = run_number(&body, &run, "cpu");
+			/* The most it had, as that is what a limit or a host must hold. */
+			memory = run_number(&body, &run, "peak");
 			ended_shown += !running;
-			if (json) {
+			counts[0] += running && pool == NULL;
+			counts[1] += pool != NULL;
+			counts[2] += !running && (code != 0 || sig != 0) && now - ended < 3600;
+			if (summary) {
+				;
+			} else if (json) {
 				int first = 1;
 
 				printf("%s{\"id\":", shown > 0u ? "," : "");
 				json_text((const uint8_t *)(id != NULL ? id : ""), strlen(id != NULL ? id : ""));
 				printf(",\"engine\":");
 				json_text((const uint8_t *)(engine != NULL ? engine : ""), strlen(engine != NULL ? engine : ""));
-				printf(",\"state\":\"%s\",\"asker\":%lld,\"started\":%lld,\"ended\":", running ? "running" : "ended",
-				       run_number(&body, &run, "asker"), started);
+				printf(",\"state\":\"%s\",\"asker\":%lld,\"started\":%lld,", pool != NULL ? "waiting" :
+				       running ? "running" : "ended", run_number(&body, &run, "asker"), started);
+				printf("\"pool\":");
+				if (pool != NULL)
+					json_text((const uint8_t *)pool, strlen(pool));
+				else
+					printf("null");
+				/* Seconds and bytes, null where it was never measured. */
+				if (cpu != 0)
+					printf(",\"cpu\":%lld.%02lld", cpu / 1000000, cpu / 10000 % 100);
+				else
+					printf(",\"cpu\":null");
+				if (running && run_number(&body, &run, "memory") != 0)
+					printf(",\"memory\":%lld", run_number(&body, &run, "memory"));
+				else
+					printf(",\"memory\":null");
+				if (memory != 0)
+					printf(",\"peak\":%lld,\"ended\":", memory);
+				else
+					printf(",\"peak\":null,\"ended\":");
 				if (running)
 					printf("null,\"status\":null,\"why\":null");
 				else {
@@ -6404,7 +6433,9 @@ static int list_runs(const options *o, int json, int all)
 				}
 				printf("}}");
 			} else {
-				if (running)
+				if (pool != NULL)
+					snprintf(state, sizeof state, "waiting for %.60s", pool);
+				else if (running)
 					snprintf(state, sizeof state, "running");
 				else if (why != NULL && strcmp(why, "ended") != 0)
 					snprintf(state, sizeof state, "%lld %s", sig != 0 ? 128 + sig : code, why);
@@ -6413,7 +6444,13 @@ static int list_runs(const options *o, int json, int all)
 				span_text((running ? now : ended) - started, took, sizeof took);
 				if (!running)
 					span_text(now - ended, ago, sizeof ago);
-				printf("%-20s %-22s %-7s %-8s", id != NULL ? id : "", state, took, ago);
+				if (cpu != 0)
+					span_text(cpu / 1000000, spent, sizeof spent);
+				if (memory >= 10ll << 30)
+					snprintf(used, sizeof used, "%lldG", memory >> 30);
+				else if (memory != 0)
+					snprintf(used, sizeof used, "%lldM", (memory + (1 << 20) - 1) >> 20);
+				printf("%-20s %-22s %-7s %-7s %-6s %-6s", id != NULL ? id : "", state, took, ago, spent, used);
 				/* Its labels, and without any its command. */
 				if (hull_access_find(&body, &run, "labels", &list)) {
 					hull_sexpr_child(&body, &list, &item);
@@ -6441,8 +6478,11 @@ static int list_runs(const options *o, int json, int all)
 			free(id);
 			free(engine);
 			free(why);
+			free(pool);
 		}
 	}
+	if (summary)
+		printf("%u running, %u waiting, %u failed in the last hour\n", counts[0], counts[1], counts[2]);
 	if (json)
 		printf("]\n");
 	hull_wire_close(&wire);
@@ -11880,10 +11920,13 @@ int main(int argc, char **argv)
 		static options wanted;
 		int            json = 0;
 		int            all = 0;
+		int            summary = 0;
 
 		for (int i = 2; i < argc; i++) {
 			if (strcmp(argv[i], "--json") == 0)
 				json = 1;
+			else if (strcmp(argv[i], "--summary") == 0)
+				summary = 1;
 			else if (strcmp(argv[i], "--all") == 0)
 				all = 1;
 			else if (strcmp(argv[i], "--label") == 0 && i + 1 < argc && strchr(argv[i + 1], '=') != NULL &&
@@ -11894,7 +11937,7 @@ int main(int argc, char **argv)
 				return 2;
 			}
 		}
-		return list_runs(&wanted, json, all || json);
+		return list_runs(&wanted, json && !summary, all || json || summary, summary);
 	}
 	if (strcmp(command, "manifest") == 0 && argc == 4 && strcmp(argv[2], "show") == 0)
 		return show_manifest(argv[3]);

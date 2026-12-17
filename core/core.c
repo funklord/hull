@@ -80,6 +80,7 @@
  * the word that frees what they wait for has to be able to get in. At 32,
  * under MAX_WAITING's 64, a full line turned a holder's release away at the
  * door, so nothing could ever come back. */
+#define SAMPLE_MS        10000LL /* between looks at what a machine uses (sample_usage) */
 #define MAX_CLIENTS      256u
 #define MAX_MACHINES     512u   /* the user's, every file's together */
 #define MAX_ATTACHED     16u
@@ -146,6 +147,8 @@ struct slot {
 	long long        ends_at;     /* (time_limit ...): when it is stopped, 0 never */
 	int              timed_out;   /* it was: its exit is 124 */
 	long long        run;         /* its record (runs.h) */
+	long long        sampled;     /* when its usage was last looked at, and what that took */
+	long long        sample_cost;
 	const char      *stopped_by;  /* why it was told to stop, or NULL */
 	unsigned         stops_live;  /* stop threads holding its handle, under stop_lock */
 	int                used;
@@ -3740,6 +3743,8 @@ static void handle_run(client *c, uint32_t ch, const hull_sexpr_doc *body)
 	}
 	keep_machine(s);
 	s->stopped_by = NULL;
+	s->sampled = monotonic_ms() - SAMPLE_MS + 1000;   /* first a second from now */
+	s->sample_cost = 0;
 	s->run = hull_runs_begin(s->id, engine->caps->engine_name, s->class_name, &plan_doc, &machine,
 	                         (long)c->pid);
 	send_started(c, ch, s);
@@ -4223,55 +4228,78 @@ static void handle_wake(client *c, uint32_t ch, const hull_sexpr_doc *body)
 		send_simple(c, "(4:done", ch);
 }
 
+/* What the host spends on a machine, or with `guest` what it spends inside:
+ * CPU, storage io and memory, as its engine measures them. NULL, or why
+ * not. */
+static const char *measure_machine(slot *s, int guest, long long values[3])
+{
+	static const char *const keys[] = { "cpu", "io", "memory" };
+	static hull_error error;
+	hull_buf          out = { NULL, 0u };
+	hull_sexpr_doc    stats;
+	hull_status     (*measure)(hull_core *, hull_machine *, hull_buf *, hull_error *);
+
+	error = (hull_error){ .struct_size = sizeof error };
+	if (s->exited || s->handle == NULL)
+		return "the machine is not running";
+	measure = guest ? s->engine->ops->guest_stats : s->engine->ops->stats;
+	if (measure == NULL)
+		return guest ? "that engine has no view of a machine from inside" :
+		               "that engine does not measure a machine";
+	if (measure(&s->core, s->handle, &out, &error) != HULL_OK)
+		return error.detail != NULL ? error.detail : "refused";
+	if (hull_sexpr_open(&stats, out.data, out.len, HULL_SEXPR_CANONICAL, NULL) != HULL_SEXPR_OK ||
+	    !hull_msg_is(&stats, "stats"))
+		return "the engine's stats are not (stats ...)";
+	for (unsigned i = 0u; i < 3u; i++) {
+		hull_sexpr_form value;
+
+		if (!hull_msg_find(&stats, keys[i], &value) || !hull_msg_long(&stats, &value, &values[i]))
+			return "the engine's stats lack a figure";
+	}
+	return NULL;
+}
+
+/* Each running machine's usage into its run's record, where it was last
+ * measured `age` ms ago: the core's own look every SAMPLE_MS, for the
+ * highest an ended one had, and a fresher one for who asks. What a look
+ * costs is spaced a hundred times as far, so that a machine of thousands
+ * of processes does not take the core with it. */
+static void sample_usage(long long age)
+{
+	for (unsigned i = 0u; i < MAX_MACHINES; i++) {
+		slot     *s = &machines[i];
+		long long values[3];
+		long long began = monotonic_ms();
+
+		if (!s->used || s->exited || s->run == 0 ||
+		    began - s->sampled < (s->sample_cost * 100 > age ? s->sample_cost * 100 : age))
+			continue;
+		if (measure_machine(s, 0, values) == NULL)
+			hull_runs_usage(s->run, values[0], values[2]);
+		s->sampled = monotonic_ms();
+		s->sample_cost = s->sampled - began;
+	}
+}
+
 /* What the host spends on a running machine, as its engine measures it:
  * the engine's `(stats (cpu n) (io n) (memory n))`, on this channel. */
 static void handle_stats(client *c, uint32_t ch, const hull_sexpr_doc *body)
 {
-	static const char *const keys[] = { "cpu", "io", "memory" };
 	static const char *const opens[] = { "(3:cpu", ")(2:io", ")(6:memory" };
-	hull_error     error = { .struct_size = sizeof error };
-	slot          *s = named(c, ch, body);
-	hull_buf       out = { NULL, 0u };
-	hull_sexpr_doc stats;
-	hull_msg       m = { 0 };
-	long long      values[3];
+	slot           *s = named(c, ch, body);
+	hull_sexpr_form value;
+	hull_msg        m = { 0 };
+	long long       values[3];
+	const char     *why;
 
 	if (s == NULL)
 		return;
-	if (s->exited || s->handle == NULL) {
-		send_error(c, ch, "the machine is not running");
+	why = measure_machine(s, hull_msg_find(body, "guest", &value) && hull_sexpr_is(body, &value, "true"),
+	                      values);
+	if (why != NULL) {
+		send_error(c, ch, why);
 		return;
-	}
-	{
-		hull_sexpr_form value;
-		int             guest = hull_msg_find(body, "guest", &value) &&
-		                        hull_sexpr_is(body, &value, "true");
-		hull_status (*measure)(hull_core *, hull_machine *, hull_buf *, hull_error *);
-
-		measure = guest ? s->engine->ops->guest_stats : s->engine->ops->stats;
-		if (measure == NULL) {
-			send_error(c, ch, guest ? "that engine has no view of a machine from inside" :
-			                          "that engine does not measure a machine");
-			return;
-		}
-		if (measure(&s->core, s->handle, &out, &error) != HULL_OK) {
-			send_error(c, ch, error.detail != NULL ? error.detail : "refused");
-			return;
-		}
-	}
-	if (hull_sexpr_open(&stats, out.data, out.len, HULL_SEXPR_CANONICAL, NULL) != HULL_SEXPR_OK ||
-	    !hull_msg_is(&stats, "stats")) {
-		send_error(c, ch, "the engine's stats are not (stats ...)");
-		return;
-	}
-	for (unsigned i = 0u; i < 3u; i++) {
-		hull_sexpr_form value;
-
-		if (!hull_msg_find(&stats, keys[i], &value) ||
-		    !hull_msg_long(&stats, &value, &values[i])) {
-			send_error(c, ch, "the engine's stats lack a figure");
-			return;
-		}
 	}
 	hull_msg_raw(&m, "(5:stats");
 	hull_msg_channel(&m, ch);
@@ -5344,8 +5372,25 @@ static void handle_runs(client *c, uint32_t ch)
 {
 	hull_msg m = { 0 };
 
+	sample_usage(2000);
 	hull_msg_raw(&m, "(4:runs");
 	hull_msg_channel(&m, ch);
+	/* What waits in a pool's line, first: it is nobody's slot yet. */
+	for (unsigned i = 0u; i < MAX_WAITING && !broker_mode; i++) {
+		const waiting  *w = &waiters[i];
+		hull_sexpr_doc  body;
+		hull_sexpr_form value;
+		hull_sexpr_doc  plan;
+		hull_sexpr_form machine;
+		char            id[64];
+
+		if (w->used && hull_sexpr_open(&body, w->body, w->length, HULL_SEXPR_CANONICAL, NULL) == HULL_SEXPR_OK &&
+		    hull_msg_is(&body, "run") && hull_msg_find(&body, "machine", &value) &&
+		    hull_msg_string(&body, &value, id, sizeof id) && hull_msg_find(&body, "plan", &value) &&
+		    hull_access_machine(&plan, body.data + value.offset, value.extent, &machine))
+			hull_runs_waiting(&m, id, w->pool, &plan, &machine, (long)clients[w->client].pid,
+			                  (long long)time(NULL) - (monotonic_ms() - w->since) / 1000);
+	}
 	hull_runs_write(&m);
 	hull_msg_raw(&m, ")");
 	send_to(c, &m);
@@ -6215,6 +6260,7 @@ static int core_loop(const char *host_arch, const char *broker_dir)
 			}
 		}
 		end_leases_due();
+		sample_usage(SAMPLE_MS);
 		admit_waiting();
 		if (!broker_mode)
 			settle_held();

@@ -64,7 +64,7 @@ runs_dialog::runs_dialog(const QString &hull_program, QWidget *parent)
 	summary->setWordWrap(true);
 	summary->setAccessibleName(tr("Summary"));
 	tree = new QTreeWidget;
-	tree->setHeaderLabels({ tr("Run"), tr("State"), tr("Time"), tr("Usual"), tr("Ago"), tr("Host"), tr("Command") });
+	tree->setHeaderLabels({ tr("Run"), tr("State"), tr("Time"), tr("Usual"), tr("Ago"), tr("Host"), tr("CPU"), tr("Memory"), tr("Command") });
 	tree->setAccessibleName(tr("Runs"));
 	connect(tree, &QTreeWidget::currentItemChanged, this, [this]() {
 		const QTreeWidgetItem *item = tree->currentItem();
@@ -215,6 +215,11 @@ void runs_dialog::answered(const QString &host, QProcess *asked)
 		for (const QJsonValue &word : o.value(QStringLiteral("command")).toArray())
 			words << word.toString();
 		r.command = words.join(QLatin1Char(' '));
+		r.pool = o.value(QStringLiteral("pool")).toString();
+		r.cpu = o.value(QStringLiteral("cpu")).toDouble();
+		r.peak = o.value(QStringLiteral("peak")).toDouble();
+		if (o.value(QStringLiteral("state")).toString() == QStringLiteral("waiting"))
+			r.running = true;
 		for (auto it = labels.begin(); it != labels.end(); ++it)
 			r.labels.insert(it.key(), it.value().toString());
 		list << r;
@@ -261,7 +266,7 @@ void runs_dialog::show_runs()
 	const bool             many = hosts().size() > 1;
 	QHash<QString, QTreeWidgetItem *> groups;
 	QStringList            wrong;
-	int                    running = 0, failed = 0;
+	int                    running = 0, waiting = 0, failed = 0;
 
 	/* Every label seen is something to group by. */
 	for (const QList<run> &list : std::as_const(runs))
@@ -285,7 +290,7 @@ void runs_dialog::show_runs()
 					continue;
 				const qint64 took = (r.running ? now : r.ended) - r.started;
 				const qint64 normal = usual(r);
-				const bool   over = r.running && normal >= 0 && took > normal * 3 / 2 + 10;
+				const bool   over = r.running && r.pool.isEmpty() && normal >= 0 && took > normal * 3 / 2 + 10;
 				QString      name = r.id;
 				QStringList  labels;
 
@@ -296,15 +301,18 @@ void runs_dialog::show_runs()
 					name += QStringLiteral("  ") + labels.join(QStringLiteral(", "));
 				auto *item = new QTreeWidgetItem(
 				    { name,
-				      r.running ? (over ? tr("running, long") : tr("running"))
+				      !r.pool.isEmpty() ? tr("waiting for %1").arg(r.pool) : r.running ? (over ? tr("running, long") : tr("running"))
 				                : r.why == QStringLiteral("ended") || r.why.isEmpty()
 				                      ? (r.status == 0 ? tr("done") : tr("failed, %1").arg(r.status))
 				                      : QStringLiteral("%1, %2").arg(r.why).arg(r.status),
 				      span_text(took), normal >= 0 ? span_text(normal) : QString(),
-				      r.running ? QString() : span_text(now - r.ended), host_name(host), r.command });
+				      r.running ? QString() : span_text(now - r.ended), host_name(host),
+				      r.cpu > 0 ? span_text(qint64(r.cpu)) : QString(),
+				      r.peak > 0 ? tr("%1 MiB").arg(qint64(r.peak / 1048576) + 1) : QString(), r.command });
 
 				item->setData(0, Qt::UserRole, r.id);
-				item->setData(1, Qt::UserRole, r.running);
+				item->setData(1, Qt::UserRole, r.running && r.pool.isEmpty());
+				item->setTextAlignment(7, Qt::AlignRight | Qt::AlignVCenter);
 				item->setData(2, Qt::UserRole, host + QLatin1Char('\n') + r.id + QLatin1Char('\n') +
 				                                   QString::number(r.started));
 				item->setData(3, Qt::UserRole, host);
@@ -314,7 +322,8 @@ void runs_dialog::show_runs()
 					bold.setBold(true);
 					item->setFont(1, bold);
 				}
-				running += r.running;
+				running += r.running && r.pool.isEmpty();
+				waiting += !r.pool.isEmpty();
 				failed += !r.running && r.status != 0 && now - r.ended < 3600;
 				if (over)
 					wrong << tr("%1 has run %2, usually %3").arg(name, span_text(took), span_text(normal));
@@ -345,6 +354,7 @@ void runs_dialog::show_runs()
 		wrong.prepend(tr("%1: %2").arg(host_name(it.key()), it.value()));
 	summary->setText((wrong.isEmpty() ? QString() : wrong.join(QStringLiteral(". ")) + QStringLiteral(". ")) +
 	                 tr("%n running", nullptr, running) + QStringLiteral(", ") +
+	                 (waiting > 0 ? tr("%n waiting", nullptr, waiting) + QStringLiteral(", ") : QString()) +
 	                 tr("%n failed in the last hour", nullptr, failed) + QLatin1Char('.'));
 	const QTreeWidgetItem *item = tree->currentItem();
 	const bool             one = item != nullptr && !item->data(0, Qt::UserRole).toString().isEmpty();
