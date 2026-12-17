@@ -124,6 +124,32 @@ struct hull_stream {
 	pthread_t     thread;
 };
 
+/* A part on a board's I2C bus, by the name `hull exec ID -- i2c` has for it. */
+#define I2C_MAX 8u
+#define I2C_PICTURE 8400u        /* 128 pixels by 64, a digit each */
+#define I2C_SAID    13000u       /* and as half blocks, of three bytes */
+typedef struct i2c_part {
+	const struct i2c_kind *kind;
+	char                   name[32];
+	char                   address[8];
+} i2c_part;
+
+/* The kinds: qemu's name for each, its usual address, and what can be set of
+ * it, t a temperature, h a humidity, p a pressure, or s, a screen's picture. */
+static const struct i2c_kind {
+	const char *name;
+	const char *device;
+	const char *address;
+	const char *has;
+} i2c_kinds[] = {
+	{ "sht31",    "sht31",        "0x44", "th" },
+	{ "bme280",   "bme280",       "0x76", "thp" },
+	{ "tmp105",   "tmp105",       "0x48", "t" },
+	{ "ds1338",   "ds1338",       "0x68", "" },
+	{ "at24c256", "at24c-eeprom", "0x50", "" },
+	{ "ssd1306",  "ssd1306",      "0x3c", "s" },
+};
+
 struct hull_machine {
 	hull_core      *core;
 	medium          media[PC_MAX_MEDIA];
@@ -173,6 +199,8 @@ struct hull_machine {
 	char           *wifi_password;  /* point beside an ESP32, open without a password */
 	char           *station_password;  /* and what the board's own access point is joined by */
 	int             wifi_given;
+	i2c_part        i2c[I2C_MAX];   /* what a board has on its bus */
+	unsigned        i2c_count;
 	char           *lora;           /* (tuning (pc (lora NAME))): the air its radio is on */
 	char           *smc;            /* (tuning (pc (smc PATH))): the file holding Apple's SMC key */
 	char            osk[65];        /* and the key, read from it as the machine starts */
@@ -905,6 +933,11 @@ static int prepare_state(hull_machine *m)
 	if (m->lora != NULL && esp_lora_emulator(from, sizeof from) != 0) {
 		snprintf(m->why, sizeof m->why, "a LoRa radio needs Espressif's qemu built with hull's "
 		         "SX1276: `make esp-qemu-lora install-esp-qemu` in its source\n");
+		return -1;
+	}
+	if (m->i2c_count > 0u && b != NULL && esp_own_emulator(b, from, sizeof from) != 0) {
+		snprintf(m->why, sizeof m->why, "(i2c ...) needs hull's own build of Espressif's qemu: "
+		         "`make esp-qemu-lora install-esp-qemu` in its source\n");
 		return -1;
 	}
 	if (is_esp8266(b) && esp_lora_emulator(from, sizeof from) != 0) {
@@ -1811,6 +1844,58 @@ static const char *read_door(hull_machine *m, const hull_sexpr_doc *doc)
 	return fclose(conf) == 0 ? NULL : "(ssh true): the door's configuration cannot be written";
 }
 
+/* (tuning (pc (i2c (device ...)))): a board's parts, each at its kind's usual
+ * address and by its kind's name where the file says no other. */
+static const char *read_i2c(hull_machine *m, const hull_sexpr_doc *doc, const hull_sexpr_form *pc)
+{
+	const board     *b = board_named(m->machine_type);
+	hull_sexpr_form  entry;
+	hull_sexpr_form  item;
+
+	if (!hull_access_find(doc, pc, "i2c", &entry))
+		return NULL;
+	if (b == NULL || b->chip == NULL || !(esp_wifi_chip(b) || strcmp(b->chip, "esp32s3") == 0))
+		return "(i2c ...) is of a board with an ESP32, C3, C6, S3 or ESP8266";
+	hull_sexpr_child(doc, &entry, &item);
+	while (hull_sexpr_next(doc, &item, &item)) {
+		char       *type = hull_access_value(doc, &item, "type");
+		char       *address = hull_access_value(doc, &item, "address");
+		char       *name = hull_access_value(doc, &item, "name");
+		i2c_part   *part = &m->i2c[m->i2c_count];
+		const char *wrong = NULL;
+
+		if (m->i2c_count == I2C_MAX)
+			wrong = "there are too many parts on the I2C bus: eight at most";
+		for (size_t i = 0u; wrong == NULL && type != NULL && i < sizeof i2c_kinds / sizeof i2c_kinds[0]; i++)
+			if (strcmp(type, i2c_kinds[i].name) == 0)
+				part->kind = &i2c_kinds[i];
+		if (wrong == NULL && part->kind == NULL)
+			wrong = "a part's type is sht31, bme280, tmp105, ds1338, at24c256 or ssd1306";
+		if (wrong == NULL) {
+			const char *called = name != NULL ? name : part->kind->name;
+
+			if (strlen(called) >= sizeof part->name)
+				wrong = "a part's name is 31 letters at most";
+			snprintf(part->name, sizeof part->name, "%s", called);
+			snprintf(part->address, sizeof part->address, "%s", address != NULL ? address : part->kind->address);
+			for (unsigned i = 0u; i < m->i2c_count; i++) {
+				if (strcmp(m->i2c[i].name, part->name) == 0)
+					wrong = "two parts on the I2C bus have one name: (name ...) tells them apart";
+				if (strcmp(m->i2c[i].address, part->address) == 0)
+					wrong = "two parts on the I2C bus have one address: (address ...) moves one, where the "
+					        "part can be moved";
+			}
+			m->i2c_count++;
+		}
+		free(type);
+		free(address);
+		free(name);
+		if (wrong != NULL)
+			return wrong;
+	}
+	return NULL;
+}
+
 /* What the plan asks, read into `m`: NULL, or why it cannot be run. */
 static const char *read_plan(hull_machine *m, const hull_sexpr_doc *doc,
                              const hull_sexpr_form *machine)
@@ -2004,7 +2089,7 @@ static const char *read_plan(hull_machine *m, const hull_sexpr_doc *doc,
 				m->tablet = pointer != NULL && strcmp(pointer, "tablet") == 0;
 				free(pointer);
 			}
-			if ((wrong = read_firmware(m, doc, &pc)) != NULL)
+			if ((wrong = read_firmware(m, doc, &pc)) != NULL || (wrong = read_i2c(m, doc, &pc)) != NULL)
 				return wrong;
 		}
 	}
@@ -2216,6 +2301,7 @@ static void exec_board(const hull_machine *m, const board *b)
 	char  monitor[48];
 	char  serial2[48];
 	char  boot_rom[4400];
+	char  parts[40u + I2C_MAX * 64u];
 	char *argv[56];
 	int   n = 0;
 	int   monitor_fd;
@@ -2394,6 +2480,15 @@ static void exec_board(const hull_machine *m, const board *b)
 			return;
 		}
 		argv[0] = emulator;
+		if (m->i2c_count > 0u) {
+			size_t at = (size_t)snprintf(parts, sizeof parts, "esp-parts,id=parts,parts=");
+
+			for (unsigned i = 0u; i < m->i2c_count && at < sizeof parts; i++)
+				at += (size_t)snprintf(parts + at, sizeof parts - at, "%s%s=%s:%s", i > 0u ? ",," : "",
+				                       m->i2c[i].name, m->i2c[i].kind->device, m->i2c[i].address);
+			argv[n++] = "-device";
+			argv[n++] = parts;
+		}
 		if (is_esp8266(b) && esp8266_rom(boot_rom, sizeof boot_rom) == 0) {
 			argv[n++] = "-bios";
 			argv[n++] = boot_rom;
@@ -4083,7 +4178,7 @@ static int monitor_answer(hull_machine *m, char *why, size_t cap)
 static int monitor_answer_for(hull_machine *m, char *why, size_t cap, long left, char *said,
                               size_t said_cap)
 {
-	char   line[2048];
+	char   line[12288];      /* a board's screen, a digit a pixel, the longest */
 	size_t have = 0u;
 
 	while (left > 0) {
@@ -4116,7 +4211,9 @@ static int monitor_answer_for(hull_machine *m, char *why, size_t cap, long left,
 			if (strncmp(line, "{\"return\"", 9u) == 0) {
 				const char *text = strstr(line, "\"return\": \"");
 
-				if (said != NULL && said_cap > 0u)
+				if (said != NULL && text == NULL && strspn(line + 11, "-0123456789") > 0u)
+					snprintf(said, said_cap, "%.*s", (int)strspn(line + 11, "-0123456789"), line + 11);
+				else if (said != NULL && said_cap > 0u)
 					snprintf(said, said_cap, "%.*s",
 					         text != NULL ? (int)strcspn(text + 11, "\"\\") : 0,
 					         text != NULL ? text + 11 : "");
@@ -4870,10 +4967,10 @@ static hull_status join_second(hull_core *core, hull_machine *m, hull_stream **o
 
 static void *deliver_socket(void *arg);
 
-/* A stream with nothing to say: a socket whose far end has gone, so it ends
- * at once, status 0, by a dial's own path. */
-static hull_status finished_stream(hull_core *core, hull_machine *m, hull_stream **out,
-                                   hull_error *error)
+/* A stream that says `text` and no more: a socket whose far end has gone, so
+ * it ends at once, status 0, by a dial's own path. */
+static hull_status said_stream(hull_core *core, hull_machine *m, const char *text, hull_stream **out,
+                               hull_error *error)
 {
 	hull_stream *st = calloc(1u, sizeof *st);
 	int          ends[2];
@@ -4883,6 +4980,13 @@ static hull_status finished_stream(hull_core *core, hull_machine *m, hull_stream
 	if (socketpair(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0, ends) != 0) {
 		free(st);
 		return fail(error, HULL_ERR_RUNTIME, "a socket for the answer could not be made");
+	}
+	/* Nobody reads yet, and what is said is far less than a socket holds. */
+	if (send(ends[1], text, strlen(text), MSG_NOSIGNAL) != (ssize_t)strlen(text)) {
+		close(ends[0]);
+		close(ends[1]);
+		free(st);
+		return fail(error, HULL_ERR_RUNTIME, "the answer could not be said");
 	}
 	close(ends[1]);
 	st->machine = m;
@@ -4897,6 +5001,124 @@ static hull_status finished_stream(hull_core *core, hull_machine *m, hull_stream
 	}
 	*out = st;
 	return HULL_OK;
+}
+
+static hull_status finished_stream(hull_core *core, hull_machine *m, hull_stream **out, hull_error *error)
+{
+	return said_stream(core, m, "", out, error);
+}
+
+/* A part's property, read by QMP as text into `said`. 1 where it was. */
+static int i2c_read(hull_machine *m, const i2c_part *part, const char *property, char *said, size_t cap)
+{
+	char command[256];
+	int  size = snprintf(command, sizeof command, "{\"execute\":\"qom-get\",\"arguments\":{\"path\":"
+	                     "\"/machine/peripheral/parts/%s\",\"property\":\"%s\"}}\n", part->name, property);
+	int  good;
+
+	pthread_mutex_lock(&m->monitor_lock);
+	good = send(m->monitor, command, (size_t)size, MSG_NOSIGNAL) == size &&
+	       monitor_answer_for(m, m->monitor_why, sizeof m->monitor_why, 5000L, said, cap) == 1;
+	pthread_mutex_unlock(&m->monitor_lock);
+	return good;
+}
+
+/* What a sensor measures, in the unit a person gives it and the one qemu's
+ * part has it in. */
+static const struct {
+	char        letter;
+	const char *name;
+	const char *unit;
+	double      times;
+	double      least;
+	double      most;
+} measures[] = {
+	{ 't', "temperature", "C",   1000.0, -55.0, 130.0 },
+	{ 'h', "humidity",    "%",   1000.0, 0.0,   100.0 },
+	{ 'p', "pressure",    "hPa", 100.0,  300.0, 1100.0 },
+};
+
+/* A display's picture, "WIDTH HEIGHT DIGITS" of qemu's part, as lines of half
+ * blocks, two rows of pixels each. */
+static void i2c_picture(const char *picture, char *said, size_t cap)
+{
+	static const char *const blocks[] = { " ", "\xe2\x96\x80", "\xe2\x96\x84", "\xe2\x96\x88" };
+	unsigned                 width;
+	unsigned                 height;
+	int                      start;
+	size_t                   at = 0u;
+
+	if (sscanf(picture, "%u %u %n", &width, &height, &start) != 2 || width > 256u || height > 256u ||
+	    strlen(picture + start) != (size_t)width * height)
+		return;
+	picture += start;
+	for (unsigned y = 0u; y < height; y += 2u) {
+		for (unsigned x = 0u; x < width && at < cap; x++) {
+			unsigned both = (picture[y * width + x] == '1' ? 1u : 0u) +
+			                (y + 1u < height && picture[(y + 1u) * width + x] == '1' ? 2u : 0u);
+
+			at += (size_t)snprintf(said + at, cap - at, "%s", blocks[both]);
+		}
+		if (at < cap)
+			at += (size_t)snprintf(said + at, cap - at, "\n");
+	}
+}
+
+/* `i2c`: the parts, a line each; `i2c NAME`, what one is at, or shows;
+ * `i2c NAME WHAT VALUE`, the world a sensor measures changed. */
+static hull_status i2c_command(hull_machine *m, char *const *words, char *said, size_t cap, hull_error *error)
+{
+	const i2c_part *part = NULL;
+	size_t          at = 0u;
+
+	if (m->i2c_count == 0u)
+		return fail(error, HULL_ERR_UNSUPPORTED, "this machine has nothing on an I2C bus: "
+		            "(tuning (pc (i2c (device (type sht31))))) puts a part on a board's");
+	if (words[0] == NULL) {
+		for (unsigned i = 0u; i < m->i2c_count && at < cap; i++)
+			at += (size_t)snprintf(said + at, cap - at, "%s %s %s\n", m->i2c[i].name, m->i2c[i].kind->name,
+			                       m->i2c[i].address);
+		return HULL_OK;
+	}
+	for (unsigned i = 0u; i < m->i2c_count; i++)
+		if (strcmp(m->i2c[i].name, words[0]) == 0)
+			part = &m->i2c[i];
+	if (part == NULL)
+		return fail(error, HULL_ERR_RUNTIME, "no part of that name is on the board's I2C bus: `i2c` lists them");
+	if (words[1] == NULL) {
+		char value[I2C_PICTURE];
+
+		if (strchr(part->kind->has, 's') != NULL) {
+			if (!i2c_read(m, part, "picture", value, sizeof value))
+				return fail(error, HULL_ERR_RUNTIME, "the display's picture could not be read");
+			i2c_picture(value, said, cap);
+		}
+		for (size_t i = 0u; i < sizeof measures / sizeof measures[0]; i++)
+			if (strchr(part->kind->has, measures[i].letter) != NULL &&
+			    i2c_read(m, part, measures[i].name, value, sizeof value))
+				at += (size_t)snprintf(said + at, cap - at, "%s %.2f %s\n", measures[i].name,
+				                       strtod(value, NULL) / measures[i].times, measures[i].unit);
+		return HULL_OK;
+	}
+	for (size_t i = 0u; i < sizeof measures / sizeof measures[0]; i++) {
+		char        command[256];
+		char       *end = NULL;
+		double      value = words[2] != NULL ? strtod(words[2], &end) : 0.0;
+		const char *wrong;
+
+		if (strchr(part->kind->has, measures[i].letter) == NULL || strcmp(words[1], measures[i].name) != 0)
+			continue;
+		if (words[2] == NULL || end == words[2] || *end != '\0' || words[3] != NULL ||
+		    !(value >= measures[i].least && value <= measures[i].most))
+			return fail(error, HULL_ERR_RUNTIME, "`i2c NAME temperature C`, -55 to 130, `humidity PERCENT`, "
+			            "or `pressure HPA`, 300 to 1100");
+		snprintf(command, sizeof command, "{\"execute\":\"qom-set\",\"arguments\":{\"path\":"
+		         "\"/machine/peripheral/parts/%s\",\"property\":\"%s\",\"value\":%ld}}\n", part->name,
+		         measures[i].name, (long)(value * measures[i].times + (value < 0.0 ? -0.5 : 0.5)));
+		return (wrong = qmp(m, command)) == NULL ? HULL_OK : fail(error, HULL_ERR_RUNTIME, wrong);
+	}
+	return fail(error, HULL_ERR_RUNTIME, "that part measures no such thing: an sht31 temperature and humidity, "
+	            "a bme280 pressure too, a tmp105 temperature");
 }
 
 /* `hull snapshot take|restore|delete ID NAME` of a running PC: its disks
@@ -5032,7 +5254,7 @@ static hull_status pc_exec(hull_core *core, hull_machine *m, hull_buf spec, hull
 	hull_sexpr_form argv;
 	hull_sexpr_form word;
 	hull_stream    *st;
-	char           *words[3] = { NULL, NULL, NULL };
+	char           *words[6] = { NULL, NULL, NULL, NULL, NULL, NULL };
 	unsigned        count = 0u;
 	int             ends[2];
 	int             asked;
@@ -5040,7 +5262,7 @@ static hull_status pc_exec(hull_core *core, hull_machine *m, hull_buf spec, hull
 	if (hull_sexpr_open(&doc, spec.data, spec.len, HULL_SEXPR_CANONICAL, NULL) == HULL_SEXPR_OK &&
 	    hull_sexpr_first(&doc, &message) && hull_access_find(&doc, &message, "argv", &argv)) {
 		hull_sexpr_child(&doc, &argv, &word);
-		while (count < 3u && hull_sexpr_next(&doc, &word, &word))
+		while (count < 5u && hull_sexpr_next(&doc, &word, &word))
 			words[count++] = hull_access_text(&doc, &word);
 	}
 	/* 86Box has no monitor of qemu's to ask; VirtualBox's media and
@@ -5086,6 +5308,15 @@ static hull_status pc_exec(hull_core *core, hull_machine *m, hull_buf spec, hull
 		for (unsigned i = 0u; i < count; i++)
 			free(words[i]);
 		return done == HULL_OK ? finished_stream(core, m, out, error) : done;
+	}
+	/* `i2c [NAME [WHAT VALUE]]`: the parts on a board's bus. */
+	if (words[0] != NULL && strcmp(words[0], "i2c") == 0) {
+		char        said[I2C_SAID] = "";
+		hull_status done = i2c_command(m, words + 1, said, sizeof said, error);
+
+		for (unsigned i = 0u; i < count; i++)
+			free(words[i]);
+		return done == HULL_OK ? said_stream(core, m, said, out, error) : done;
 	}
 	/* `adc N LEVEL`, 0 to 4095: what an input of the ADC converts to. */
 	if (words[0] != NULL && strcmp(words[0], "adc") == 0) {
@@ -5516,6 +5747,10 @@ static const hull_cap_entry entries[] = {
 	{ "pc.icount",      HULL_SUP_NATIVE,
 	  "a board's clock counts its instructions, 2^N ns each, and waits for wall time where it is ahead: "
 	  "its delays and watchdogs hold on a loaded host", NULL },
+	{ "pc.i2c",         HULL_SUP_EMULATED,
+	  "sensors, a clock, an EEPROM and a display on the board's first I2C controller, or an ESP8266's pins 4 "
+	  "(data) and 5 (clock), by their datasheets' registers; their readings are set by `hull exec ID -- i2c`, "
+	  "and the EEPROM begins erased each run", NULL },
 	{ "pc.wifi",        HULL_SUP_EMULATED,
 	  "an access point inside the emulator beside the WiFi of an ESP32, C3, C6 or ESP8266, open or WPA2, on the "
 	  "machine's network; nothing is sent by radio, and frames are not encrypted", NULL },

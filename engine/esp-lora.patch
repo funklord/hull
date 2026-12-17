@@ -166,6 +166,239 @@ index 5442747..95e3360 100644
  }
  
  static const TypeInfo esp32c6_uart_info = {
+diff --git a/hw/display/meson.build b/hw/display/meson.build
+index 36a9ace..8315e7c 100644
+--- a/hw/display/meson.build
++++ b/hw/display/meson.build
+@@ -13,6 +13,8 @@ system_ss.add(when: 'CONFIG_JAZZ_LED', if_true: files('jazz_led.c'))
+ system_ss.add(when: 'CONFIG_PL110', if_true: files('pl110.c'))
+ system_ss.add(when: 'CONFIG_SII9022', if_true: files('sii9022.c'))
+ system_ss.add(when: 'CONFIG_SSD0303', if_true: files('ssd0303.c'))
++system_ss.add(when: 'CONFIG_XTENSA_ESP32', if_true: files('ssd1306.c'))
++system_ss.add(when: 'CONFIG_RISCV_ESP32C3', if_true: files('ssd1306.c'))
+ system_ss.add(when: 'CONFIG_SSD0323', if_true: files('ssd0323.c'))
+ system_ss.add(when: 'CONFIG_XEN_BUS', if_true: files('xenfb.c'))
+ 
+diff --git a/hw/display/ssd1306.c b/hw/display/ssd1306.c
+new file mode 100644
+index 0000000..812496c
+--- /dev/null
++++ b/hw/display/ssd1306.c
+@@ -0,0 +1,214 @@
++/*
++ * ssd1306.c -- Solomon Systech's SSD1306 on I2C, with the OLED it is sold on:
++ * 128 pixels by 64, or by as many as the firmware says it has. hull's. The
++ * picture is the glass as its usual module is held, where a driver sets the
++ * segments and the rows turned round (0xa1 and 0xc8): so one that sets neither
++ * is seen upside down, as there. Contrast, timing and scrolling are taken and
++ * change nothing. What it shows is its property "picture": the width, the
++ * height and a digit a pixel, 1 lit, from the top left -- not a console, which
++ * Espressif's build of QEMU leaves out.
++ *
++ * This code is licensed under the GPL version 2 or later, as QEMU's is.
++ */
++
++#include "qemu/osdep.h"
++#include "qemu/log.h"
++#include "qemu/module.h"
++#include "hw/i2c/i2c.h"
++
++#define TYPE_SSD1306 "ssd1306"
++OBJECT_DECLARE_SIMPLE_TYPE(Ssd1306State, SSD1306)
++
++#define WIDTH   128
++#define PAGES   8
++
++struct Ssd1306State {
++    I2CSlave parent_obj;
++    uint8_t ram[PAGES][WIDTH];
++    uint8_t command[7];
++    uint8_t got, wanted;        /* of a command: bytes there, and to come */
++    enum { CONTROL, ONE_COMMAND, ONE_DATA, COMMANDS, DATA } state;
++    uint8_t mode;               /* 0 along a page and on, 1 down the pages, 2 within a page */
++    uint8_t column, page;
++    uint8_t column_start, column_end, page_start, page_end;
++    uint8_t start, offset, rows;
++    bool on, inverse, all, segments_turned, rows_turned;
++};
++
++static void ssd1306_data(Ssd1306State *s, uint8_t byte)
++{
++    /* The segments are turned as a byte comes, not as it is shown. */
++    s->ram[s->page][s->segments_turned ? s->column : WIDTH - 1 - s->column] = byte;
++    if (s->mode == 1) {
++        if (s->page != s->page_end) {
++            s->page = (s->page + 1) % PAGES;
++            return;
++        }
++        s->page = s->page_start;
++        s->column = s->column == s->column_end ? s->column_start : (s->column + 1) % WIDTH;
++    } else if (s->mode == 0) {
++        if (s->column != s->column_end) {
++            s->column = (s->column + 1) % WIDTH;
++            return;
++        }
++        s->column = s->column_start;
++        s->page = s->page == s->page_end ? s->page_start : (s->page + 1) % PAGES;
++    } else {
++        s->column = (s->column + 1) % WIDTH;
++    }
++}
++
++/* How many bytes follow a command's first. */
++static int ssd1306_follow(uint8_t command)
++{
++    switch (command) {
++    case 0x20: case 0x81: case 0x8d: case 0xa8: case 0xd3: case 0xd5: case 0xd9: case 0xda: case 0xdb:
++        return 1;
++    case 0x21: case 0x22: case 0xa3:
++        return 2;
++    case 0x29: case 0x2a:
++        return 5;
++    case 0x26: case 0x27:
++        return 6;
++    default:
++        return 0;
++    }
++}
++
++static void ssd1306_command(Ssd1306State *s)
++{
++    const uint8_t *c = s->command;
++
++    switch (c[0]) {
++    case 0x00 ... 0x0f: s->column = (s->column & 0x70) | c[0]; break;
++    case 0x10 ... 0x17: s->column = (s->column & 0x0f) | (c[0] & 7) << 4; break;
++    case 0x20: s->mode = c[1] & 3; break;
++    case 0x21:
++        s->column = s->column_start = c[1] & 0x7f;
++        s->column_end = c[2] & 0x7f;
++        break;
++    case 0x22:
++        s->page = s->page_start = c[1] & 7;
++        s->page_end = c[2] & 7;
++        break;
++    case 0x40 ... 0x7f: s->start = c[0] & 0x3f; break;
++    case 0xa0: case 0xa1: s->segments_turned = c[0] & 1; break;
++    case 0xa4: case 0xa5: s->all = c[0] & 1; break;
++    case 0xa6: case 0xa7: s->inverse = c[0] & 1; break;
++    case 0xa8:
++        if ((c[1] & 0x3f) >= 15) {
++            s->rows = (c[1] & 0x3f) + 1;
++        }
++        break;
++    case 0xae: case 0xaf: s->on = c[0] & 1; break;
++    case 0xb0 ... 0xb7: s->page = c[0] & 7; break;
++    case 0xc0: case 0xc8: s->rows_turned = c[0] == 0xc8; break;
++    case 0xd3: s->offset = c[1] & 0x3f; break;
++    case 0x26: case 0x27: case 0x29: case 0x2a: case 0x2e: case 0x2f: case 0x81: case 0x8d: case 0xa3:
++    case 0xd5: case 0xd9: case 0xda: case 0xdb: case 0xe3:
++        break;
++    default:
++        qemu_log_mask(LOG_GUEST_ERROR, "ssd1306: command %02x is none it knows\n", c[0]);
++    }
++}
++
++static int ssd1306_send(I2CSlave *i2c, uint8_t byte)
++{
++    Ssd1306State *s = SSD1306(i2c);
++
++    switch (s->state) {
++    case CONTROL:       /* bit 7: one byte, then another of these; bit 6: for the picture */
++        s->state = byte & 0x80 ? (byte & 0x40 ? ONE_DATA : ONE_COMMAND) : (byte & 0x40 ? DATA : COMMANDS);
++        break;
++    case ONE_DATA:
++        s->state = CONTROL;
++        /* fall through */
++    case DATA:
++        ssd1306_data(s, byte);
++        break;
++    case ONE_COMMAND:
++        s->state = CONTROL;
++        /* fall through */
++    case COMMANDS:
++        if (s->got == 0) {
++            s->wanted = ssd1306_follow(byte);
++        } else {
++            s->wanted--;
++        }
++        s->command[s->got++] = byte;
++        if (s->wanted == 0) {
++            ssd1306_command(s);
++            s->got = 0;
++        }
++        break;
++    }
++    return 0;
++}
++
++static uint8_t ssd1306_recv(I2CSlave *i2c)
++{
++    /* Its status: bit 6, the display is off. */
++    return SSD1306(i2c)->on ? 0 : 0x40;
++}
++
++static int ssd1306_event(I2CSlave *i2c, enum i2c_event event)
++{
++    if (event == I2C_START_SEND) {
++        SSD1306(i2c)->state = CONTROL;
++    }
++    return 0;
++}
++
++static char *ssd1306_picture(Object *obj, Error **errp)
++{
++    Ssd1306State *s = SSD1306(obj);
++    GString *picture = g_string_new(NULL);
++
++    g_string_printf(picture, "%d %d ", WIDTH, s->rows);
++    for (int y = 0; y < s->rows; y++) {
++        int at = ((s->rows_turned ? y : s->rows - 1 - y) + s->start + s->offset) % (PAGES * 8);
++
++        for (int x = 0; x < WIDTH; x++) {
++            bool lit = (s->ram[at / 8][x] >> (at % 8)) & 1;
++
++            g_string_append_c(picture, s->on && ((lit || s->all) != s->inverse) ? '1' : '0');
++        }
++    }
++    return g_string_free(picture, FALSE);
++}
++
++static void ssd1306_init(Object *obj)
++{
++    Ssd1306State *s = SSD1306(obj);
++
++    s->mode = 2;
++    s->column_end = WIDTH - 1;
++    s->page_end = PAGES - 1;
++    s->rows = PAGES * 8;
++}
++
++static void ssd1306_class_init(ObjectClass *class, void *data)
++{
++    I2CSlaveClass *k = I2C_SLAVE_CLASS(class);
++
++    DEVICE_CLASS(class)->desc = "SSD1306 OLED, 128x64";
++    k->event = ssd1306_event;
++    k->send = ssd1306_send;
++    k->recv = ssd1306_recv;
++    object_class_property_add_str(class, "picture", ssd1306_picture, NULL);
++}
++
++static const TypeInfo ssd1306_info = {
++    .name = TYPE_SSD1306,
++    .parent = TYPE_I2C_SLAVE,
++    .instance_size = sizeof(Ssd1306State),
++    .instance_init = ssd1306_init,
++    .class_init = ssd1306_class_init,
++};
++
++static void ssd1306_register_types(void)
++{
++    type_register_static(&ssd1306_info);
++}
++
++type_init(ssd1306_register_types)
 diff --git a/hw/dma/esp_gdma.c b/hw/dma/esp_gdma.c
 index 5b778dd..1143e5b 100644
 --- a/hw/dma/esp_gdma.c
@@ -763,17 +996,484 @@ index 0000000..e76982a
 +}
 +
 +type_init(esp_i2c_v2_register_types)
+diff --git a/hw/i2c/esp_parts.c b/hw/i2c/esp_parts.c
+new file mode 100644
+index 0000000..52bd549
+--- /dev/null
++++ b/hw/i2c/esp_parts.c
+@@ -0,0 +1,459 @@
++/*
++ * esp_parts.c -- what a board has on its I2C bus, for hull: two sensors, an
++ * SHT31 and a BME280, as their datasheets have them, and esp-parts, a device
++ * that puts these and qemu's own (tmp105, ds1338, at24c-eeprom, ssd1306) on the
++ * machine's first I2C bus. The controllers' buses are not where -device looks
++ * for one, so the parts are named in one string,
++ *
++ *     -device esp-parts,id=parts,parts=NAME=TYPE:ADDRESS[,,NAME=TYPE:ADDRESS...]
++ *
++ * and each is a child of that device by its NAME, its properties the world it
++ * measures: temperature in thousandths of a degree, humidity in thousandths of
++ * a per cent, pressure in pascals.
++ *
++ * This code is licensed under the GPL version 2 or later, as QEMU's is.
++ */
++
++#include "qemu/osdep.h"
++#include "qemu/bswap.h"
++#include "qemu/cutils.h"
++#include "qemu/log.h"
++#include "qemu/module.h"
++#include "qapi/error.h"
++#include "qapi/visitor.h"
++#include "hw/i2c/i2c.h"
++#include "hw/qdev-properties.h"
++
++/* --- the world a sensor is in ------------------------------------------------------- */
++
++typedef struct Air {
++    int64_t temperature, humidity, pressure;
++} Air;
++
++static void air_get(Object *obj, Visitor *v, const char *name, void *opaque, Error **errp)
++{
++    visit_type_int(v, name, (int64_t *)((char *)obj + (uintptr_t)opaque), errp);
++}
++
++static void air_set(Object *obj, Visitor *v, const char *name, void *opaque, Error **errp)
++{
++    visit_type_int(v, name, (int64_t *)((char *)obj + (uintptr_t)opaque), errp);
++}
++
++static void air_property(ObjectClass *class, const char *name, size_t at)
++{
++    object_class_property_add(class, name, "int", air_get, air_set, NULL, (void *)(uintptr_t)at);
++}
++
++/* --- SHT31 -------------------------------------------------------------------------- */
++
++#define TYPE_SHT31 "sht31"
++OBJECT_DECLARE_SIMPLE_TYPE(Sht31State, SHT31)
++
++struct Sht31State {
++    I2CSlave parent_obj;
++    Air air;
++    uint8_t command[2], answer[6];
++    uint8_t got, at, length;
++    bool heater, alerted, periodic;
++};
++
++static uint8_t sht31_crc(const uint8_t *two)
++{
++    uint8_t crc = 0xff;
++
++    for (int i = 0; i < 16; i++) {
++        bool bit = (crc >> 7) ^ ((two[i / 8] >> (7 - i % 8)) & 1);
++
++        crc = crc << 1 ^ (bit ? 0x31 : 0);
++    }
++    return crc;
++}
++
++static void sht31_answer(Sht31State *s, int n, int64_t word)
++{
++    stw_be_p(s->answer + 3 * n, MIN(MAX(word, 0), 0xffff));
++    s->answer[3 * n + 2] = sht31_crc(s->answer + 3 * n);
++    s->length = 3 * n + 3;
++    s->at = 0;
++}
++
++static void sht31_measure(Sht31State *s)
++{
++    sht31_answer(s, 0, ((s->air.temperature + 45000) * 65535 + 87500) / 175000);
++    sht31_answer(s, 1, (s->air.humidity * 65535 + 50000) / 100000);
++}
++
++static void sht31_command(Sht31State *s)
++{
++    uint16_t command = lduw_be_p(s->command);
++
++    s->length = 0;
++    switch (command) {
++    case 0x2c06: case 0x2c0d: case 0x2c10: case 0x2400: case 0x240b: case 0x2416:
++        sht31_measure(s);
++        break;
++    case 0xe000:                        /* the last of the periodic ones */
++        if (s->periodic) {
++            sht31_measure(s);
++        }
++        break;
++    case 0x3093:
++        s->periodic = false;
++        break;
++    case 0x30a2:
++        s->periodic = s->heater = false;
++        s->alerted = true;
++        break;
++    case 0x306d:
++    case 0x3066:
++        s->heater = command == 0x306d;
++        break;
++    case 0x3041:
++        s->alerted = false;
++        break;
++    case 0xf32d:                        /* bit 4, a reset since it was cleared */
++        sht31_answer(s, 0, (s->alerted ? 0x8010 : 0) | (s->heater ? 0x2000 : 0));
++        break;
++    case 0x3780:                        /* its serial number */
++        sht31_answer(s, 0, 0x4855);
++        sht31_answer(s, 1, 0x4c4c);
++        break;
++    default:
++        if (s->command[0] == 0x27 || (s->command[0] >= 0x20 && s->command[0] <= 0x23)) {
++            s->periodic = true;
++        } else {
++            qemu_log_mask(LOG_GUEST_ERROR, "sht31: command %04x is none it knows\n", command);
++        }
++    }
++}
++
++static int sht31_event(I2CSlave *i2c, enum i2c_event event)
++{
++    Sht31State *s = SHT31(i2c);
++
++    if (event == I2C_START_SEND) {
++        s->got = 0;
++    } else if (event == I2C_START_RECV) {
++        s->at = 0;
++        return s->length == 0;          /* nothing measured: not acknowledged */
++    }
++    return 0;
++}
++
++static int sht31_send(I2CSlave *i2c, uint8_t byte)
++{
++    Sht31State *s = SHT31(i2c);
++
++    if (s->got < 2) {
++        s->command[s->got++] = byte;
++        if (s->got == 2) {
++            sht31_command(s);
++        }
++    }
++    return 0;
++}
++
++static uint8_t sht31_recv(I2CSlave *i2c)
++{
++    Sht31State *s = SHT31(i2c);
++
++    return s->at < s->length ? s->answer[s->at++] : 0xff;
++}
++
++static void sht31_init(Object *obj)
++{
++    Sht31State *s = SHT31(obj);
++
++    s->air = (Air){ .temperature = 21000, .humidity = 45000 };
++    s->alerted = true;
++}
++
++static void sht31_class_init(ObjectClass *class, void *data)
++{
++    I2CSlaveClass *k = I2C_SLAVE_CLASS(class);
++
++    k->event = sht31_event;
++    k->send = sht31_send;
++    k->recv = sht31_recv;
++    DEVICE_CLASS(class)->desc = "Sensirion SHT31, temperature and humidity";
++    air_property(class, "temperature", offsetof(Sht31State, air.temperature));
++    air_property(class, "humidity", offsetof(Sht31State, air.humidity));
++}
++
++/* --- BME280 ------------------------------------------------------------------------- */
++
++#define TYPE_BME280 "bme280"
++OBJECT_DECLARE_SIMPLE_TYPE(Bme280State, BME280)
++
++struct Bme280State {
++    I2CSlave parent_obj;
++    Air air;
++    uint8_t regs[256];
++    uint8_t at;
++    bool pointed;
++};
++
++enum { B_CHIP = 0xd0, B_RESET = 0xe0, B_HUMIDITY = 0xf2, B_STATUS = 0xf3, B_MEASURE = 0xf4, B_CONFIG = 0xf5, B_DATA = 0xf7 };
++
++/* One chip's calibration: the datasheet's example, and a common humidity one. */
++static const struct {
++    double t1, t2, t3, p1, p2, p3, p4, p5, p6, p7, p8, p9, h1, h2, h3, h4, h5, h6;
++} cal = { 27504, 26435, -1000, 36477, -10685, 3024, 2855, 140, -7, 15500, -14600, 6000, 75, 362, 0, 321, 50, 30 };
++
++/* What a driver makes of a reading, the datasheet's formulas; `fine` is the
++ * temperature they share. */
++static double bme280_fine(double raw)
++{
++    double a = (raw / 16384 - cal.t1 / 1024) * cal.t2, b = raw / 131072 - cal.t1 / 8192;
++
++    return a + b * b * cal.t3;
++}
++
++static double bme280_pascals(double raw, double fine)
++{
++    double a = fine / 2 - 64000, b = a * a * cal.p6 / 32768 + a * cal.p5 * 2, p;
++
++    b = b / 4 + cal.p4 * 65536;
++    a = (1 + (cal.p3 * a * a / 524288 + cal.p2 * a) / 524288 / 32768) * cal.p1;
++    p = (1048576 - raw - b / 4096) * 6250 / a;
++    return p + (cal.p9 * p * p / 2147483648.0 + p * cal.p8 / 32768 + cal.p7) / 16;
++}
++
++static double bme280_percent(double raw, double fine)
++{
++    double h = fine - 76800;
++
++    h = (raw - (cal.h4 * 64 + cal.h5 / 16384 * h)) *
++        (cal.h2 / 65536 * (1 + cal.h6 / 67108864 * h * (1 + cal.h3 / 67108864 * h)));
++    return h * (1 - cal.h1 * h / 524288);
++}
++
++/* The reading of `bits` that comes nearest `wanted`, by halving. */
++static uint32_t bme280_reading(int bits, double wanted, double fine, double (*made)(double raw, double fine), bool falls)
++{
++    uint32_t low = 0, high = (1u << bits) - 1;
++
++    while (low < high) {
++        uint32_t middle = (low + high) / 2;
++
++        if ((made(middle, fine) < wanted) != falls) {
++            low = middle + 1;
++        } else {
++            high = middle;
++        }
++    }
++    return low;
++}
++
++static double bme280_degrees(double raw, double fine)
++{
++    return bme280_fine(raw) / 5120;
++}
++
++static void bme280_measure(Bme280State *s)
++{
++    uint8_t *data = s->regs + B_DATA;
++    bool temperature = s->regs[B_MEASURE] >> 5, pressure = (s->regs[B_MEASURE] >> 2) & 7;
++    bool humidity = s->regs[B_HUMIDITY] & 7;
++    uint32_t t = bme280_reading(20, s->air.temperature / 1000.0, 0, bme280_degrees, false);
++    double fine = bme280_fine(t);
++    uint32_t p = bme280_reading(20, s->air.pressure, fine, bme280_pascals, true);
++    uint32_t h = bme280_reading(16, s->air.humidity / 1000.0, fine, bme280_percent, false);
++
++    /* What is not measured reads so. */
++    t = temperature ? t : 0x80000;
++    p = pressure ? p : 0x80000;
++    h = humidity ? h : 0x8000;
++    data[0] = p >> 12;
++    data[1] = p >> 4;
++    data[2] = p << 4;
++    data[3] = t >> 12;
++    data[4] = t >> 4;
++    data[5] = t << 4;
++    data[6] = h >> 8;
++    data[7] = h;
++}
++
++static void bme280_reset(Bme280State *s)
++{
++    const int16_t words[] = { (int16_t)(uint16_t)27504, 26435, -1000, (int16_t)(uint16_t)36477, -10685, 3024, 2855, 140,
++                              -7, 15500, -14600, 6000 };
++
++    memset(s->regs, 0, sizeof(s->regs));
++    for (int i = 0; i < ARRAY_SIZE(words); i++) {
++        stw_le_p(s->regs + 0x88 + 2 * i, words[i]);
++    }
++    s->regs[0xa1] = cal.h1;
++    stw_le_p(s->regs + 0xe1, (int)cal.h2);
++    s->regs[0xe3] = cal.h3;
++    s->regs[0xe4] = (int)cal.h4 >> 4;
++    s->regs[0xe5] = ((int)cal.h4 & 15) | ((int)cal.h5 & 15) << 4;
++    s->regs[0xe6] = (int)cal.h5 >> 4;
++    s->regs[0xe7] = cal.h6;
++    s->regs[B_CHIP] = 0x60;
++    bme280_measure(s);
++}
++
++static int bme280_event(I2CSlave *i2c, enum i2c_event event)
++{
++    Bme280State *s = BME280(i2c);
++
++    if (event == I2C_START_SEND) {
++        s->pointed = false;
++    } else if (event == I2C_START_RECV && s->at >= 0xf0 && (s->regs[B_MEASURE] & 3)) {
++        /* A burst is of one measurement; a forced one is the last. */
++        bme280_measure(s);
++        if ((s->regs[B_MEASURE] & 3) != 3) {
++            s->regs[B_MEASURE] &= ~3;
++        }
++    }
++    return 0;
++}
++
++static int bme280_send(I2CSlave *i2c, uint8_t byte)
++{
++    Bme280State *s = BME280(i2c);
++
++    if (!s->pointed) {
++        s->at = byte;
++        s->pointed = true;
++        return 0;
++    }
++    /* Register and value by turns: the address does not move of itself. */
++    s->pointed = false;
++    if (s->at == B_RESET && byte == 0xb6) {
++        bme280_reset(s);
++    } else if (s->at == B_HUMIDITY || s->at == B_MEASURE || s->at == B_CONFIG) {
++        s->regs[s->at] = byte;
++    }
++    return 0;
++}
++
++static uint8_t bme280_recv(I2CSlave *i2c)
++{
++    Bme280State *s = BME280(i2c);
++
++    return s->regs[s->at++];
++}
++
++static void bme280_init(Object *obj)
++{
++    Bme280State *s = BME280(obj);
++
++    s->air = (Air){ .temperature = 21000, .humidity = 45000, .pressure = 101325 };
++    bme280_reset(s);
++}
++
++static void bme280_class_init(ObjectClass *class, void *data)
++{
++    I2CSlaveClass *k = I2C_SLAVE_CLASS(class);
++
++    k->event = bme280_event;
++    k->send = bme280_send;
++    k->recv = bme280_recv;
++    DEVICE_CLASS(class)->desc = "Bosch BME280, temperature, humidity and pressure";
++    air_property(class, "temperature", offsetof(Bme280State, air.temperature));
++    air_property(class, "humidity", offsetof(Bme280State, air.humidity));
++    air_property(class, "pressure", offsetof(Bme280State, air.pressure));
++}
++
++/* --- the parts ---------------------------------------------------------------------- */
++
++#define TYPE_ESP_PARTS "esp-parts"
++OBJECT_DECLARE_SIMPLE_TYPE(EspPartsState, ESP_PARTS)
++
++struct EspPartsState {
++    DeviceState parent_obj;
++    char *parts;
++};
++
++/* The first I2C bus: the one of a controller named i2c0, or the only one. */
++static int find_bus(Object *obj, void *opaque)
++{
++    I2CBus **bus = opaque;
++
++    if (object_dynamic_cast(obj, TYPE_I2C_BUS)) {
++        g_autofree char *path = object_get_canonical_path(obj);
++
++        if (*bus == NULL || strstr(path, "i2c0") != NULL) {
++            *bus = I2C_BUS(obj);
++        }
++    }
++    return 0;
++}
++
++static void parts_realize(DeviceState *dev, Error **errp)
++{
++    EspPartsState *s = ESP_PARTS(dev);
++    g_auto(GStrv) parts = g_strsplit(s->parts ? s->parts : "", ",", -1);
++    I2CBus *bus = NULL;
++    BusChild *kid, *next;
++
++    object_child_foreach_recursive(object_get_root(), find_bus, &bus);
++    if (bus == NULL) {
++        error_setg(errp, "this machine has no I2C bus to put parts on");
++        return;
++    }
++    /* Espressif's machine has a TMP105 of its own accord, which no board has. */
++    QTAILQ_FOREACH_SAFE(kid, &BUS(bus)->children, sibling, next) {
++        object_unparent(OBJECT(kid->child));
++    }
++    for (char **part = parts; *part; part++) {
++        g_auto(GStrv) words = g_strsplit_set(*part, "=:", -1);
++        unsigned address;
++        DeviceState *made;
++
++        if (g_strv_length(words) != 3 || qemu_strtoui(words[2], NULL, 0, &address) < 0 || address > 0x7f) {
++            error_setg(errp, "a part is NAME=TYPE:ADDRESS, and this is %s", *part);
++            return;
++        }
++        QTAILQ_FOREACH(kid, &BUS(bus)->children, sibling) {
++            if (I2C_SLAVE(kid->child)->address == address) {
++                error_setg(errp, "two parts have the I2C address 0x%02x", address);
++                return;
++            }
++        }
++        if (!object_class_dynamic_cast(object_class_by_name(words[1]), TYPE_I2C_SLAVE)) {
++            error_setg(errp, "no I2C part is called %s", words[1]);
++            return;
++        }
++        made = DEVICE(i2c_slave_new(words[1], address));
++        if (strcmp(words[1], "at24c-eeprom") == 0) {
++            qdev_prop_set_uint32(made, "rom-size", 32768);      /* a 24C256 */
++        }
++        if (strcmp(words[1], "tmp105") == 0) {
++            object_property_set_int(OBJECT(made), "temperature", 21000, &error_abort);
++        }
++        object_property_add_child(OBJECT(dev), words[0], OBJECT(made));
++        if (!i2c_slave_realize_and_unref(I2C_SLAVE(made), bus, errp)) {
++            return;
++        }
++    }
++}
++
++static const Property parts_properties[] = {
++    DEFINE_PROP_STRING("parts", EspPartsState, parts),
++    DEFINE_PROP_END_OF_LIST(),
++};
++
++static void parts_class_init(ObjectClass *class, void *data)
++{
++    DeviceClass *dc = DEVICE_CLASS(class);
++
++    dc->realize = parts_realize;
++    dc->desc = "what is on the board's I2C bus";
++    dc->hotpluggable = false;
++    device_class_set_props(dc, parts_properties);
++}
++
++static const TypeInfo esp_parts_types[] = {
++    { .name = TYPE_SHT31, .parent = TYPE_I2C_SLAVE, .instance_size = sizeof(Sht31State),
++      .instance_init = sht31_init, .class_init = sht31_class_init },
++    { .name = TYPE_BME280, .parent = TYPE_I2C_SLAVE, .instance_size = sizeof(Bme280State),
++      .instance_init = bme280_init, .class_init = bme280_class_init },
++    { .name = TYPE_ESP_PARTS, .parent = TYPE_DEVICE, .instance_size = sizeof(EspPartsState),
++      .class_init = parts_class_init },
++};
++
++DEFINE_TYPES(esp_parts_types)
 diff --git a/hw/i2c/meson.build b/hw/i2c/meson.build
-index e72dca0..b0d9b65 100644
+index e72dca0..67b08fe 100644
 --- a/hw/i2c/meson.build
 +++ b/hw/i2c/meson.build
-@@ -16,7 +16,9 @@ i2c_ss.add(when: 'CONFIG_ARM_SBCON_I2C', if_true: files('arm_sbcon_i2c.c'))
+@@ -15,8 +15,10 @@ i2c_ss.add(when: 'CONFIG_SMBUS_EEPROM', if_true: files('smbus_eeprom.c'))
+ i2c_ss.add(when: 'CONFIG_ARM_SBCON_I2C', if_true: files('arm_sbcon_i2c.c'))
  i2c_ss.add(when: 'CONFIG_OMAP', if_true: files('omap_i2c.c'))
  i2c_ss.add(when: 'CONFIG_PPC4XX', if_true: files('ppc4xx_i2c.c'))
- i2c_ss.add(when: 'CONFIG_XTENSA_ESP32', if_true: files('esp32_i2c.c'))
+-i2c_ss.add(when: 'CONFIG_XTENSA_ESP32', if_true: files('esp32_i2c.c'))
 -i2c_ss.add(when: 'CONFIG_XTENSA_ESP32S3', if_true: files('esp32_i2c.c'))
++i2c_ss.add(when: 'CONFIG_XTENSA_ESP32', if_true: files('esp32_i2c.c', 'esp_parts.c'))
 +i2c_ss.add(when: 'CONFIG_XTENSA_ESP32S3', if_true: files('esp32_i2c.c', 'esp_i2c_v2.c'))
-+i2c_ss.add(when: 'CONFIG_RISCV_ESP32C3', if_true: files('esp_i2c_v2.c'))
++i2c_ss.add(when: 'CONFIG_RISCV_ESP32C3', if_true: files('esp_i2c_v2.c', 'esp_parts.c'))
 +i2c_ss.add(when: 'CONFIG_RISCV_ESP32C6', if_true: files('esp_i2c_v2.c'))
  i2c_ss.add(when: 'CONFIG_PCA954X', if_true: files('i2c_mux_pca954x.c'))
  i2c_ss.add(when: 'CONFIG_PMBUS', if_true: files('pmbus_device.c'))
@@ -8320,10 +9020,10 @@ index 00a9e9d..b2ce85f 100644
  system_ss.add(when: 'CONFIG_MIPSNET', if_true: files('mipsnet.c'))
  system_ss.add(when: 'CONFIG_XILINX_AXI', if_true: files('xilinx_axienet.c'))
 diff --git a/hw/riscv/Kconfig b/hw/riscv/Kconfig
-index f0ddccb..016769c 100644
+index f0ddccb..3741ab7 100644
 --- a/hw/riscv/Kconfig
 +++ b/hw/riscv/Kconfig
-@@ -116,6 +116,9 @@ config RISCV_ESP32C3
+@@ -116,14 +116,23 @@ config RISCV_ESP32C3
      bool
      default y
      depends on RISCV32
@@ -8333,7 +9033,11 @@ index f0ddccb..016769c 100644
      select OPENCORES_ETH
      select UNIMP
      select ESP_RGB
-@@ -124,6 +127,9 @@ config RISCV_ESP32C6
++    select AT24C
++    select DS1338
++    select BITBANG_I2C
+ 
+ config RISCV_ESP32C6
      bool
      default y
      depends on RISCV32
@@ -9187,6 +9891,20 @@ index f36eaab..c8310a4 100644
  static inline uint64_t esp_wdt_ext_clk_frequency(ESPWdtState* wdt)
  {
      ESPTimgState *s = container_of(wdt, ESPTimgState, wdt);
+diff --git a/hw/xtensa/Kconfig b/hw/xtensa/Kconfig
+index 5866207..eef1567 100644
+--- a/hw/xtensa/Kconfig
++++ b/hw/xtensa/Kconfig
+@@ -32,6 +32,9 @@ config XTENSA_ESP32
+     select TMP105
+     select LED
+     select ESP_RGB
++    select AT24C
++    select DS1338
++    select BITBANG_I2C
+ 
+ config XTENSA_ESP32S3
+     bool
 diff --git a/hw/xtensa/esp32.c b/hw/xtensa/esp32.c
 index c3cf32e..b6bf409 100644
 --- a/hw/xtensa/esp32.c
@@ -9844,10 +10562,10 @@ index 97ddd1e..3314152 100644
              break;
 diff --git a/hw/xtensa/esp8266.c b/hw/xtensa/esp8266.c
 new file mode 100644
-index 0000000..887d9a0
+index 0000000..8165b7e
 --- /dev/null
 +++ b/hw/xtensa/esp8266.c
-@@ -0,0 +1,1362 @@
+@@ -0,0 +1,1414 @@
 +/*
 + * esp8266.c -- the ESP8266: one lx106 CPU, 96 kB of data RAM, 64 kB for code,
 + * its SPI flash seen a megabyte at a time through the cache, two UARTs, the
@@ -9883,6 +10601,7 @@ index 0000000..887d9a0
 +#include "hw/boards.h"
 +#include "hw/clock.h"
 +#include "hw/irq.h"
++#include "hw/i2c/bitbang_i2c.h"
 +#include "hw/loader.h"
 +#include "hw/misc/esp8266_wifi.h"
 +#include "hw/qdev-clock.h"
@@ -9977,6 +10696,10 @@ index 0000000..887d9a0
 +    bool wifi_wants;            /* the WiFi's interrupt, and whether it stands as the NMI */
 +    bool nmi;
 +    QEMUTimer *nmi_rises;
++    I2CBus *i2c;                /* on two pins, worked by the firmware itself */
++    bitbang_i2c_interface wire;
++    uint32_t sda, scl;
++    bool wire_data;
 +    uint8_t address[3];         /* the last half of its MAC, after 18:fe:34 */
 +    uint32_t apb_hz;
 +};
@@ -10466,17 +11189,35 @@ index 0000000..887d9a0
 +
 +/* --- pins ---------------------------------------------------------------------- */
 +
++static bool wired(Esp8266Soc *s)
++{
++    return !QTAILQ_EMPTY(&BUS(s->i2c)->children);
++}
++
 +/* What each reads: what it puts out itself, else what the board puts on it,
 + * else high where its pull-up is on, as the pads of 0 and 2 and the UART's are. */
 +static uint32_t pins_read(Esp8266Soc *s)
 +{
 +    static const uint8_t pad[16] = { 13, 6, 14, 5, 15, 16, 7, 8, 9, 10, 11, 12, 1, 2, 3, 4 };
-+    uint32_t pulled = 0;
++    uint32_t pulled = 0, drives = s->enable, is;
 +
 +    for (int i = 0; i < 16; i++) {
 +        pulled |= s->io_regs[(0x800 + 4 * pad[i]) / 4] & BIT(7) ? 1u << i : 0;
 +    }
-+    return ((s->out & s->enable) | (s->level & s->driven & ~s->enable) | (pulled & ~s->driven & ~s->enable)) & 0xffff;
++    /* An output with its open drain set pulls down and no more. */
++    for (int i = 0; i < 16; i++) {
++        if ((s->pins[i] & BIT(2)) && (s->out & s->enable & (1u << i))) {
++            drives &= ~(1u << i);
++            pulled |= 1u << i;
++        }
++    }
++    is = (s->out & drives) | (s->driven & s->level & ~drives) | (pulled & ~s->driven & ~drives);
++    /* The bus has its pull-ups, and its parts hold the data line down. */
++    if (wired(s)) {
++        is |= ~drives & (1u << s->scl);
++        is = deposit32(is, s->sda, 1, s->wire_data && !(drives & ~s->out & (1u << s->sda)));
++    }
++    return is & 0xffff;
 +}
 +
 +static void pins_changed(Esp8266Soc *s, uint32_t was)
@@ -10493,6 +11234,25 @@ index 0000000..887d9a0
 +        }
 +    }
 +    qemu_set_irq(s->lines[LINE_GPIO], s->status != 0);
++}
++
++/* The bus hears the two lines as the firmware leaves them: each low where it
++ * pulls it down. Where both moved at once the data did while the clock was low. */
++static void wire_changed(Esp8266Soc *s)
++{
++    uint32_t low = s->enable & ~s->out;
++    int clock = !(low & (1u << s->scl)), data = !(low & (1u << s->sda));
++
++    if (!wired(s)) {
++        return;
++    }
++    if (!clock) {
++        bitbang_i2c_set(&s->wire, BITBANG_I2C_SCL, 0);
++    }
++    s->wire_data = bitbang_i2c_set(&s->wire, BITBANG_I2C_SDA, data);
++    if (clock) {
++        s->wire_data = bitbang_i2c_set(&s->wire, BITBANG_I2C_SCL, 1);
++    }
 +}
 +
 +static void pins_write(Esp8266Soc *s, unsigned addr, uint32_t value)
@@ -10512,6 +11272,7 @@ index 0000000..887d9a0
 +    case 0x28 ... 0x64: s->pins[(addr - 0x28) / 4] = value; break;
 +    default: s->io_regs[(0x300 + addr) / 4] = value; return;
 +    }
++    wire_changed(s);
 +    pins_changed(s, was);
 +}
 +
@@ -11039,6 +11800,13 @@ index 0000000..887d9a0
 +        return;
 +    }
 +    s->lines = xtensa_get_extints(&s->cpu->env);
++    if (s->sda > 15 || s->scl > 15 || s->sda == s->scl) {
++        error_setg(errp, "the I2C bus is on two of the pins 0 to 15");
++        return;
++    }
++    s->i2c = i2c_init_bus(dev, "i2c");
++    bitbang_i2c_init(&s->wire, s->i2c);
++    s->wire_data = true;
 +    qdev_init_gpio_in_named(dev, wifi_irq, "wifi", 1);
 +    s->nmi_rises = timer_new_ns(QEMU_CLOCK_VIRTUAL, nmi_rises, s);
 +
@@ -11132,6 +11900,8 @@ index 0000000..887d9a0
 +    DEFINE_PROP_CHR("serial1", Esp8266Soc, uart[1].chr),
 +    DEFINE_PROP_DRIVE("flash", Esp8266Soc, blk),
 +    DEFINE_PROP_STRING("rom", Esp8266Soc, rom_file),
++    DEFINE_PROP_UINT32("sda", Esp8266Soc, sda, 4),
++    DEFINE_PROP_UINT32("scl", Esp8266Soc, scl, 5),
 +    DEFINE_PROP_END_OF_LIST(),
 +};
 +

@@ -747,6 +747,25 @@ static const key wifi_keys[] = {
 };
 static const schema wifi = TABLE(wifi_keys);
 
+/* What is on a board's I2C bus: each part's address where it is not the usual
+ * one, and its name where there are two of a kind. */
+static const char *const i2c_values[] = { "sht31", "bme280", "tmp105", "ds1338", "at24c256", "ssd1306", NULL };
+
+static const char *i2c_address(const uint8_t *text, uint32_t length)
+{
+	int good = length == 4u && text[0] == '0' && text[1] == 'x' && text[2] >= '0' && text[2] <= '7' &&
+	           memchr("0123456789abcdef", text[3], 16u) != NULL && text[3] != '\0';
+
+	return good ? NULL : "must be an I2C address, \"0x00\" to \"0x7f\"";
+}
+
+static const key i2c_keys[] = {
+	{ .name = "type",    .type = CHOICE, .required = 1, .choices = i2c_values },
+	{ .name = "address", .type = STRING, .value = i2c_address },
+	{ .name = "name",    .type = SYMBOL, .value = identifier },
+};
+static const schema i2c = TABLE(i2c_keys);
+
 static const key pc_keys[] = {
 	{ .name = "sound",    .type = CHOICE, .choices = pc_sound_values },
 	{ .name = "firmware", .type = CHOICE, .choices = pc_firmware_values },
@@ -765,6 +784,7 @@ static const key pc_keys[] = {
 	{ .name = "icount",  .type = COUNT },
 	{ .name = "lora",    .type = STRING, .value = nonempty },
 	{ .name = "wifi",    .type = RECORD, .record = &wifi },
+	{ .name = "i2c",     .type = ENTRIES, .record = &i2c, .entry = "device" },
 	{ .name = "gpu",     .type = CHOICE, .choices = gpu_values },
 	{ .name = "pointer", .type = CHOICE, .choices = pc_pointer_values },
 	{ .name = "smc",     .type = STRING, .value = nonempty },

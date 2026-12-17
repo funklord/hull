@@ -478,6 +478,31 @@ if [ -n "${LORA_QEMU:-}" ] && [ -n "${esp:-}" ] && [ -L "$root/cache/hull/${esp#
 		printf '%s\n' "$said" | grep -q '^wifi True 10\.0\.2\.15' || fail "WPA2 is joined by its password, on $2" "$said"
 		[ "$seen" -ge 1 ] && [ "$lines" = 0 ] || fail "the WPA2 password is in a file, on no command line" "$seen emulators, $lines lines with it"
 	}
+	# reads_i2c NAME MACHINE IMAGE SCL SDA [RUN [DATA]]: the parts on its bus,
+	# set from here and read by MicroPython, and what it draws read back.
+	reads_i2c() {
+		run=$root/${6:-run-lora}
+		printf '(machine (backend pc) (hostname "%s") (source "image:./%s") (tuning (pc (machine %s) (icount 3) (i2c (device (type sht31)) (device (type bme280)) (device (type at24c256)) (device (type ssd1306))))))\n' \
+			"$1" "$3" "$2" > "$root/$1.conf"
+		(cd "$root" && XDG_RUNTIME_DIR=$run XDG_DATA_HOME=${7:-$root/data} HULL_ESP_LORA_QEMU=$LORA_QEMU \
+			exec timeout -k 2 280 "$hull" run -f "$root/$1.conf" > "$root/$1.out" 2>&1) &
+		runner=$!
+		tries=0
+		until grep -aq 'MicroPython v' "$root/$1.out" 2> /dev/null || [ "$tries" -ge 120 ]; do
+			tries=$((tries + 1))
+			sleep 0.5
+		done
+		sleep 2
+		said=$(XDG_RUNTIME_DIR=$run timeout 190 python3 -I "$(cd "$(dirname "$0")" && pwd)/board/mp_i2c.py" "$hull" "$1" "$root/$1.out" "$4" "$5" 2>&1)
+		XDG_RUNTIME_DIR=$run timeout 30 "$hull" stop "$1" > /dev/null 2>&1
+		wait "$runner"
+		cases=$((cases + 1))
+		[ "$said" = "scan ['0x3c', '0x44', '0x50', '0x76']
+eeprom b'kept'
+sht31 -12.5 87.5
+bme280 31.3 987.5
+display 32 ' ██               ▀██     ▀██' {'▄'}" ] || fail "the sensors, EEPROM and display on the I2C bus of $2" "$said"
+	}
 	# Each under (icount 3): by wall time a loaded host had the chips' own
 	# watchdogs reset them, three times in the suite's first day of these.
 	# An ESP32's WiFi, (nic wifi): MicroPython's published image for the
@@ -673,6 +698,7 @@ open(sys.argv[2], "wb").write(d + b"\xff" * (4 * 1024 * 1024 - len(d)))' "$c6" "
 		# Its WiFi with a network there, on the access point the ESP32 and
 		# C3 have: WPA2, two of them on a segment, and it the access point.
 		joins_wpa c6w esp32-c6-devkitc-1 c6mp.fw
+		reads_i2c c6i esp32-c6-devkitc-1 c6mp.fw 6 7
 		cp "$root/c6mp.fw" "$root/c6b.fw"
 		printf '(machines\n  (c6x (backend pc) (source "image:./c6mp.fw") (segments "air6") (tuning (pc (machine esp32-c6-devkitc-1) (nic wifi) (icount 3))))\n  (c6y (backend pc) (source "image:./c6b.fw") (segments "air6") (tuning (pc (machine xiao-esp32c6) (nic wifi) (icount 3)))))\n' \
 			> "$root/air6.conf"
@@ -798,6 +824,7 @@ open(sys.argv[2], "wb").write(d + b"\xff" * (4 * 1024 * 1024 - len(d)))' "$c6" "
 			# password than that it is still connecting), two on a segment,
 			# and its own access point.
 			joins_wpa e8w d1-mini e8.fw run-rom 1 "$root/romdata"
+			reads_i2c e8i d1-mini e8.fw 5 4 run-rom "$root/romdata"
 			e8() {
 				(cd "$root" && XDG_RUNTIME_DIR=$root/run-rom XDG_DATA_HOME=$root/romdata HULL_ESP_LORA_QEMU=$LORA_QEMU \
 					exec timeout -k 2 300 "$hull" run -f "$root/$1.conf" > "$root/$1.out" 2>&1) &
@@ -982,6 +1009,14 @@ cases=$((cases + 1))
 out=$(cd "$root" && timeout 30 "$hull" run -f "$root/net.conf" 2>&1)
 printf '%s\n' "$out" | grep -q "serial port is its one way in" ||
 	fail "a board with a network was not refused" "$out"
+for parts in 'arduino-uno) (i2c (device (type sht31))|is of a board with an ESP32' \
+	'esp32c6) (i2c (device (type sht31)) (device (type sht31) (name two))|two parts on the I2C bus have one address' \
+	'esp32c6) (i2c (device (type sht31)) (device (type sht31) (address "0x45"))|two parts on the I2C bus have one name'; do
+	printf '(machine (source "image:none.fw") (backend pc) (tuning (pc (machine %s))))\n' "${parts%%|*}" > "$root/parts.conf"
+	cases=$((cases + 1))
+	out=$(cd "$root" && timeout 30 "$hull" run -f "$root/parts.conf" 2>&1)
+	printf '%s\n' "$out" | grep -q "${parts#*|}" || fail "refused: ${parts#*|}" "$out"
+done
 
 printf 'board: %u cases, %u failed\n' "$cases" "$failures"
 [ "$failures" -eq 0 ]
