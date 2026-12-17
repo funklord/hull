@@ -573,6 +573,13 @@ static int esp_lora_riscv(char *out, size_t cap)
 	return access(out, X_OK);
 }
 
+/* Whether the machine's card is one of the chip's own that hull's build alone
+ * has: its WiFi, or an ESP32's Ethernet MAC. */
+static int esp_chip_card(const hull_machine *m)
+{
+	return m->nic != NULL && (strcmp(m->nic, "wifi") == 0 || strcmp(m->nic, "emac") == 0);
+}
+
 /* hull's build for any of these boards, where it is there: of the release's
  * own source and more of the chips in it, sleep among it, so it is taken
  * before the release's. */
@@ -786,8 +793,8 @@ static int prepare_state(hull_machine *m)
 		         "SX1276: `make esp-qemu-lora install-esp-qemu` in its source\n");
 		return -1;
 	}
-	if (m->nic != NULL && strcmp(m->nic, "wifi") == 0 && b != NULL && esp_wifi_emulator(b, from, sizeof from) != 0) {
-		snprintf(m->why, sizeof m->why, "an ESP32's WiFi needs Espressif's qemu built with hull's "
+	if (esp_chip_card(m) && b != NULL && esp_wifi_emulator(b, from, sizeof from) != 0) {
+		snprintf(m->why, sizeof m->why, "an ESP32's WiFi or (nic emac) needs Espressif's qemu built with hull's "
 		         "patch: `make esp-qemu-lora install-esp-qemu` in its source\n");
 		return -1;
 	}
@@ -1962,9 +1969,11 @@ static const char *read_plan(hull_machine *m, const hull_sexpr_doc *doc,
 				return "a board has one Ethernet: (network nat) or one segment, not both";
 			/* An ESP32's WiFi, its own MAC to an access point in qemu,
 			 * in place of its Ethernet, on the same network. */
-			if (m->nic != NULL && (strcmp(m->nic, "wifi") != 0 ||
-			                       !esp_wifi_chip(board_named(m->machine_type))))
-				return "a board's Ethernet is its chip's: no (nic …) but an ESP32's or a C3's (nic wifi)";
+			if (m->nic != NULL && (!esp_chip_card(m) || !esp_wifi_chip(board_named(m->machine_type)) ||
+			                       (strcmp(m->nic, "emac") == 0 &&
+			                        strcmp(board_named(m->machine_type)->chip, "esp32") != 0)))
+				return "a board's Ethernet is its chip's: no (nic …) but an ESP32's or a C3's (nic wifi), "
+				       "and an ESP32's (nic emac), its own MAC with a LAN8720";
 		} else if (m->network || m->segment_count != 0u || m->port_count != 0u) {
 			return "a board's serial port is its one way in: no network, segments or ports";
 		}
@@ -2081,7 +2090,8 @@ static void exec_board(const hull_machine *m, const board *b)
 	int   n = 0;
 	int   monitor_fd;
 	int   wifi = m->nic != NULL && strcmp(m->nic, "wifi") == 0;
-	const char *wifi_model = b != NULL && b->chip != NULL && strcmp(b->chip, "esp32c3") == 0 ? "esp32c3_wifi" : "esp32_wifi";
+	int   emac = m->nic != NULL && strcmp(m->nic, "emac") == 0;
+	const char *wifi_model = emac ? "esp32_emac" : b != NULL && b->chip != NULL && strcmp(b->chip, "esp32c3") == 0 ? "esp32c3_wifi" : "esp32_wifi";
 
 	/* s51: the UART on descriptors 3 and 4, the machine's stdin and
 	 * stdout; its command console on a pipe whose writing end it holds
@@ -2243,12 +2253,12 @@ static void exec_board(const hull_machine *m, const board *b)
 			strncat(rom, "/qemu/share/qemu", sizeof rom - strlen(rom) - 1u);
 			argv[n++] = "-L";
 			argv[n++] = rom;
-		} else if (m->lora != NULL || wifi || esp_emulator(b, emulator, sizeof emulator) != 0) {
+		} else if (m->lora != NULL || wifi || emac || esp_emulator(b, emulator, sizeof emulator) != 0) {
 			return;
 		}
 		argv[0] = emulator;
 		/* Its WiFi's MAC, from the efuse esp_efuse made. */
-		if (wifi) {
+		if (wifi || emac) {
 			snprintf(efuse, sizeof efuse, "file=%.4400s,if=none,format=raw,id=efuse",
 			         run_file(m, "efuse.bin"));
 			argv[n++] = "-drive";
@@ -2273,7 +2283,7 @@ static void exec_board(const hull_machine *m, const board *b)
 	 * is the machine's own and no -device. */
 	if (b->nic != NULL && m->network) {
 		size_t at = (size_t)snprintf(nic, sizeof nic, "user,model=%s",
-		                             wifi ? wifi_model : b->nic);
+		                             wifi || emac ? wifi_model : b->nic);
 
 		for (unsigned i = 0u; i < m->port_count && at < sizeof nic; i++)
 			at += (size_t)snprintf(nic + at, sizeof nic - at, ",hostfwd=%s:%s:%u-:%u",
@@ -2292,7 +2302,7 @@ static void exec_board(const hull_machine *m, const board *b)
 		hull_access_segment_mac(m->address, m->segment[0], 0u, mac);
 		snprintf(netdev, sizeof netdev, "stream,id=s0,addr.type=fd,addr.str=%d", fd);
 		snprintf(nic, sizeof nic, "nic,model=%s,netdev=s0,"
-		         "macaddr=%02x:%02x:%02x:%02x:%02x:%02x", wifi ? wifi_model : b->nic,
+		         "macaddr=%02x:%02x:%02x:%02x:%02x:%02x", wifi || emac ? wifi_model : b->nic,
 		         mac[0], mac[1], mac[2], mac[3], mac[4], mac[5]);
 		argv[n++] = "-netdev";
 		argv[n++] = netdev;
@@ -5389,6 +5399,9 @@ static const hull_cap_entry entries[] = {
 	  "Apple's SMC, qemu's isa-applesmc, its key read from the file as the machine starts, "
 	  "with a USB keyboard and tablet on an xHCI, macOS having no PS/2 or UHCI driver", NULL },
 	{ "pc.nic.virtio", HULL_SUP_NATIVE, NULL, NULL },
+	{ "pc.nic.emac", HULL_SUP_NATIVE,
+	  "an ESP32's own Ethernet MAC and a LAN8720 on it, as the WT32-ETH01 and the Olimex ESP32-POE have: for "
+	  "firmware made for such a board, where the default card is one only Espressif's qemu has", NULL },
 	{ "pc.nic.wifi", HULL_SUP_NATIVE,
 	  "an ESP32's WiFi, ESP-IDF's own driver against the chip's MAC, joined to an open access "
 	  "point in qemu, PICSimLabWifi, bridged to the board's network; hull's patched qemu",

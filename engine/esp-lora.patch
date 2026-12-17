@@ -5152,6 +5152,529 @@ index 0000000..6c31fb6
 +}
 +
 +type_init(sx127x_register_types)
+diff --git a/hw/net/esp32_emac.c b/hw/net/esp32_emac.c
+new file mode 100644
+index 0000000..7924fdb
+--- /dev/null
++++ b/hw/net/esp32_emac.c
+@@ -0,0 +1,505 @@
++/*
++ * The ESP32's Ethernet: Synopsys's DesignWare MAC with its DMA, and a LAN8720
++ * PHY, as boards such as the WT32-ETH01 and the Olimex ESP32-POE carry, so that
++ * firmware for those boards runs as it is. The register names are the chip's
++ * reference manual's, the bits ESP-IDF's.
++ *
++ * Both descriptor forms, four words and eight, chained or in a ring; checksums
++ * put in as a frame is sent, where the descriptor asks; the address filter by
++ * the first address, broadcast, all multicast or everything. A frame goes as
++ * soon as it is told to: nothing is timed, and the clock the PHY gives is
++ * taken to be there. The PHY answers at addresses 0 and 1, the two the boards
++ * use, since which is a board's wiring. Not modelled: the hash and the further
++ * address filters, received checksums' status, flow control, time stamps,
++ * power management and the PHY's interrupt.
++ *
++ * This code is licensed under the GPL version 2 or later, as QEMU's is.
++ */
++
++#include "qemu/osdep.h"
++#include <zlib.h>
++#include "qemu/module.h"
++#include "exec/address-spaces.h"
++#include "hw/irq.h"
++#include "hw/net/esp32_emac.h"
++#include "hw/qdev-properties.h"
++#include "net/checksum.h"
++#include "net/eth.h"
++
++#define EMAC_IO_SIZE 0x1400
++#define EXT_AT       0x800
++#define MAC_AT       0x1000
++
++enum { DMA_BUSMODE, DMA_TXPOLL, DMA_RXPOLL, DMA_RXBASE, DMA_TXBASE, DMA_STATUS, DMA_OPERATION, DMA_INTEN,
++       DMA_CURTX = 18, DMA_CURRX };
++enum { MAC_CONFIG, MAC_FILTER, MAC_MIIADDR = 4, MAC_MIIDATA, MAC_ADDR0HIGH = 16, MAC_ADDR0LOW };
++
++#define BUS_SWR      (1u << 0)
++#define BUS_ATDS     (1u << 7)
++#define ST_TI        (1u << 0)
++#define ST_TU        (1u << 2)
++#define ST_RI        (1u << 6)
++#define ST_RU        (1u << 7)
++#define ST_AIS       (1u << 15)
++#define ST_NIS       (1u << 16)
++#define ST_NORMAL    (ST_TI | ST_TU | ST_RI | 1u << 14)
++#define ST_ABNORMAL  (1u << 1 | 1u << 3 | 1u << 4 | 1u << 5 | ST_RU | 1u << 8 | 1u << 9 | 1u << 10 | 1u << 13)
++#define ST_CLEARED   (ST_NORMAL | ST_ABNORMAL | ST_AIS | ST_NIS)
++#define OP_SR        (1u << 1)
++#define OP_ST        (1u << 13)
++#define OP_FTF       (1u << 20)
++#define CFG_RE       (1u << 2)
++#define CFG_TE       (1u << 3)
++#define CFG_LM       (1u << 12)
++#define FF_PR        (1u << 0)
++#define FF_PAM       (1u << 4)
++#define FF_DBF       (1u << 5)
++#define FF_RA        (1u << 31)
++#define MII_BUSY     (1u << 0)
++#define MII_WRITE    (1u << 1)
++
++#define DES_OWN      (1u << 31)
++#define TDES0_IC     (1u << 30)
++#define TDES0_LS     (1u << 29)
++#define TDES0_FS     (1u << 28)
++#define TDES0_CIC(d) (((d) >> 22) & 3)
++#define TDES0_TER    (1u << 21)
++#define TDES0_TCH    (1u << 20)
++#define RDES0_FS     (1u << 9)
++#define RDES0_LS     (1u << 8)
++#define RDES0_DE     (1u << 14)
++#define RDES0_ES     (1u << 15)
++#define RDES1_RCH    (1u << 14)
++#define RDES1_RER    (1u << 15)
++#define RDES1_DIC    (1u << 31)
++
++static void emac_update_irq(Esp32EmacState *s)
++{
++    uint32_t live = s->dma[DMA_STATUS] & s->dma[DMA_INTEN];
++
++    s->dma[DMA_STATUS] &= ~(ST_NIS | ST_AIS);
++    if (live & ST_NORMAL) {
++        s->dma[DMA_STATUS] |= ST_NIS;
++    }
++    if (live & ST_ABNORMAL) {
++        s->dma[DMA_STATUS] |= ST_AIS;
++    }
++    qemu_set_irq(s->irq, (s->dma[DMA_STATUS] & s->dma[DMA_INTEN] & (ST_NIS | ST_AIS)) != 0);
++}
++
++static void emac_raise(Esp32EmacState *s, uint32_t what)
++{
++    s->dma[DMA_STATUS] |= what;
++    emac_update_irq(s);
++}
++
++static void desc_read(uint32_t at, uint32_t word[4])
++{
++    address_space_read(&address_space_memory, at, MEMTXATTRS_UNSPECIFIED, word, 16);
++    for (int i = 0; i < 4; i++) {
++        word[i] = le32_to_cpu(word[i]);
++    }
++}
++
++static void desc_give(uint32_t at, uint32_t word0)
++{
++    word0 = cpu_to_le32(word0);
++    address_space_write(&address_space_memory, at, MEMTXATTRS_UNSPECIFIED, &word0, 4);
++}
++
++/* The one after it: named, the list's first again at its end, or the next in
++ * the ring, past the words the bus mode has it skip. */
++static uint32_t desc_next(Esp32EmacState *s, uint32_t at, bool chained, bool last, uint32_t named, uint32_t base)
++{
++    uint32_t skip = ((s->dma[DMA_BUSMODE] >> 2) & 0x1f) * 4;
++
++    return chained ? named : last ? base : at + ((s->dma[DMA_BUSMODE] & BUS_ATDS) ? 32 : 16) + skip;
++}
++
++/* --- sending ---------------------------------------------------------------- */
++
++static void tx_take(Esp32EmacState *s, uint32_t from, uint32_t length)
++{
++    if (s->tx_length + length > sizeof(s->tx_frame)) {
++        s->tx_broken = true;
++        return;
++    }
++    address_space_read(&address_space_memory, from, MEMTXATTRS_UNSPECIFIED, s->tx_frame + s->tx_length, length);
++    s->tx_length += length;
++}
++
++static void emac_send(Esp32EmacState *s)
++{
++    static const int wanted[4] = { 0, CSUM_IP, CSUM_IP | CSUM_TCP | CSUM_UDP, CSUM_IP | CSUM_TCP | CSUM_UDP };
++
++    /* A list of descriptors that goes round with every one given is the
++     * guest's to write: no more are followed at once than any real one has. */
++    for (int seen = 0; seen < 1024; seen++) {
++        uint32_t d[4];
++
++        if (!(s->dma[DMA_OPERATION] & OP_ST) || !(s->mac[MAC_CONFIG] & CFG_TE)) {
++            return;
++        }
++        desc_read(s->tx_desc, d);
++        if (!(d[0] & DES_OWN)) {
++            emac_raise(s, ST_TU);
++            return;
++        }
++        if (d[0] & TDES0_FS) {
++            s->tx_length = 0;
++            s->tx_broken = false;
++        }
++        tx_take(s, d[2], d[1] & 0x1fff);
++        if (!(d[0] & TDES0_TCH)) {
++            tx_take(s, d[3], (d[1] >> 16) & 0x1fff);
++        }
++        if (d[0] & TDES0_LS) {
++            if (!s->tx_broken && s->tx_length >= 14) {
++                if (s->tx_length < 60) {
++                    memset(s->tx_frame + s->tx_length, 0, 60 - s->tx_length);
++                    s->tx_length = 60;
++                }
++                if (TDES0_CIC(d[0])) {
++                    net_checksum_calculate(s->tx_frame, s->tx_length, wanted[TDES0_CIC(d[0])]);
++                }
++                if (s->mac[MAC_CONFIG] & CFG_LM) {
++                    qemu_receive_packet(qemu_get_queue(s->nic), s->tx_frame, s->tx_length);
++                } else {
++                    qemu_send_packet(qemu_get_queue(s->nic), s->tx_frame, s->tx_length);
++                }
++            }
++            s->tx_length = 0;
++        }
++        desc_give(s->tx_desc, d[0] & ~DES_OWN);
++        s->tx_desc = desc_next(s, s->tx_desc, d[0] & TDES0_TCH, d[0] & TDES0_TER, d[3], s->dma[DMA_TXBASE]);
++        if (d[0] & TDES0_IC) {
++            emac_raise(s, ST_TI);
++        }
++    }
++}
++
++/* --- receiving -------------------------------------------------------------- */
++
++static bool emac_listens(Esp32EmacState *s)
++{
++    return (s->dma[DMA_OPERATION] & OP_SR) && (s->mac[MAC_CONFIG] & CFG_RE);
++}
++
++static bool emac_can_receive(NetClientState *nc)
++{
++    Esp32EmacState *s = qemu_get_nic_opaque(nc);
++    uint32_t d[4];
++
++    if (!emac_listens(s)) {
++        return false;
++    }
++    desc_read(s->rx_desc, d);
++    return d[0] & DES_OWN;
++}
++
++static bool emac_wants(Esp32EmacState *s, const uint8_t *frame)
++{
++    uint32_t filter = s->mac[MAC_FILTER];
++    uint32_t low = s->mac[MAC_ADDR0LOW], high = s->mac[MAC_ADDR0HIGH];
++    uint8_t own[6] = { low, low >> 8, low >> 16, low >> 24, high, high >> 8 };
++
++    if (filter & (FF_PR | FF_RA)) {
++        return true;
++    }
++    if (is_broadcast_ether_addr(frame)) {
++        return !(filter & FF_DBF);
++    }
++    return is_multicast_ether_addr(frame) ? (filter & FF_PAM) != 0 : memcmp(frame, own, 6) == 0;
++}
++
++static ssize_t emac_receive(NetClientState *nc, const uint8_t *data, size_t size)
++{
++    Esp32EmacState *s = qemu_get_nic_opaque(nc);
++    uint8_t frame[2048];
++    uint32_t length, done = 0, first = RDES0_FS;
++    bool tell = false;
++
++    if (!emac_listens(s)) {
++        return -1;
++    }
++    if (size < 14 || size > sizeof(frame) - 4 || !emac_wants(s, data)) {
++        return size;
++    }
++    memcpy(frame, data, size);
++    length = MAX(size, 60);
++    memset(frame + size, 0, length - size);
++    stl_le_p(frame + length, crc32(0, frame, length));
++    length += 4;
++    while (done < length) {
++        uint32_t d[4], room, give;
++
++        desc_read(s->rx_desc, d);
++        if (!(d[0] & DES_OWN)) {
++            emac_raise(s, ST_RU);
++            /* Nothing of it taken yet, it is kept for when there is room; cut
++             * short, it is lost, as the chip loses it. */
++            return first ? 0 : size;
++        }
++        room = d[1] & 0x1fff;
++        give = MIN(room, length - done);
++        address_space_write(&address_space_memory, d[2], MEMTXATTRS_UNSPECIFIED, frame + done, give);
++        done += give;
++        if (!(d[1] & RDES1_RCH)) {
++            room = (d[1] >> 16) & 0x1fff;
++            give = MIN(room, length - done);
++            address_space_write(&address_space_memory, d[3], MEMTXATTRS_UNSPECIFIED, frame + done, give);
++            done += give;
++        } else if (room == 0) {
++            return size;
++        }
++        tell |= !(d[1] & RDES1_DIC);
++        desc_give(s->rx_desc, first | (done == length ? RDES0_LS : 0) | length << 16);
++        first = 0;
++        s->rx_desc = desc_next(s, s->rx_desc, d[1] & RDES1_RCH, d[1] & RDES1_RER, d[3], s->dma[DMA_RXBASE]);
++    }
++    if (tell) {
++        emac_raise(s, ST_RI);
++    }
++    return size;
++}
++
++/* --- the LAN8720 ------------------------------------------------------------ */
++
++static void phy_reset(Esp32EmacState *s)
++{
++    memset(s->phy, 0, sizeof(s->phy));
++    s->phy[0] = 0x3100;                 /* 100 Mb/s, full duplex, negotiating */
++    s->phy[1] = 0x7809;
++    s->phy[2] = 0x0007;                 /* SMSC's, and the LAN8720A */
++    s->phy[3] = 0xc0f1;
++    s->phy[4] = 0x01e1;
++    s->phy[18] = 0x00e1;
++}
++
++static uint16_t phy_read(Esp32EmacState *s, int reg)
++{
++    bool up = !qemu_get_queue(s->nic)->link_down;
++
++    switch (reg) {
++    case 1:
++        return s->phy[1] | (up ? 0x0024 : 0);   /* the link, and negotiated */
++    case 5:
++        return up ? 0x45e1 : 0;
++    case 6:
++        return up ? 1 : 0;
++    case 17:
++        return s->phy[17] | (up ? 2 : 0);       /* ENERGYON */
++    case 31:
++        return up ? 0x1058 : 0;                 /* negotiated: 100 Mb/s, full duplex */
++    default:
++        return s->phy[reg];
++    }
++}
++
++static void phy_write(Esp32EmacState *s, int reg, uint16_t value)
++{
++    if (reg == 0 && (value & 0x8000)) {
++        phy_reset(s);
++    } else if (reg == 0) {
++        s->phy[0] = value & ~0x0200;            /* restarting is over at once */
++    } else if (reg == 4 || reg == 17 || reg == 18 || reg == 27 || reg == 30) {
++        s->phy[reg] = value;
++    }
++}
++
++static void emac_mdio(Esp32EmacState *s, uint32_t value)
++{
++    int address = (value >> 11) & 0x1f, reg = (value >> 6) & 0x1f;
++
++    if (!(value & MII_BUSY)) {
++        return;
++    }
++    if (value & MII_WRITE) {
++        if (address < 2) {
++            phy_write(s, reg, s->mac[MAC_MIIDATA]);
++        }
++    } else {
++        s->mac[MAC_MIIDATA] = address < 2 ? phy_read(s, reg) : 0xffff;
++    }
++}
++
++/* --- the registers ---------------------------------------------------------- */
++
++static void emac_reset_registers(Esp32EmacState *s)
++{
++    memset(s->dma, 0, sizeof(s->dma));
++    memset(s->mac, 0, sizeof(s->mac));
++    s->dma[DMA_BUSMODE] = 0x00020100;
++    s->mac[MAC_CONFIG] = 0x00008000;
++    s->mac[MAC_ADDR0HIGH] = 0x8000ffff;
++    s->mac[MAC_ADDR0LOW] = 0xffffffff;
++    s->tx_length = 0;
++    emac_update_irq(s);
++}
++
++static uint64_t emac_read(void *opaque, hwaddr addr, unsigned size)
++{
++    Esp32EmacState *s = ESP32_EMAC(opaque);
++
++    if (addr >= MAC_AT) {
++        return addr - MAC_AT < sizeof(s->mac) ? s->mac[(addr - MAC_AT) / 4] : 0;
++    }
++    if (addr >= EXT_AT) {
++        return addr - EXT_AT < sizeof(s->ext) ? s->ext[(addr - EXT_AT) / 4] : 0;
++    }
++    switch (addr / 4) {
++    case DMA_CURTX:
++        return s->tx_desc;
++    case DMA_CURRX:
++        return s->rx_desc;
++    case DMA_STATUS:
++        /* Stopped, or waiting: for a descriptor, for a packet. */
++        return s->dma[DMA_STATUS] | ((s->dma[DMA_OPERATION] & OP_ST) ? 6u << 20 : 0) |
++               ((s->dma[DMA_OPERATION] & OP_SR) ? 3u << 17 : 0);
++    default:
++        return addr < sizeof(s->dma) ? s->dma[addr / 4] : 0;
++    }
++}
++
++static void emac_write(void *opaque, hwaddr addr, uint64_t value, unsigned size)
++{
++    Esp32EmacState *s = ESP32_EMAC(opaque);
++    uint32_t reg = addr / 4;
++
++    if (addr >= MAC_AT) {
++        reg = (addr - MAC_AT) / 4;
++        if (reg >= ARRAY_SIZE(s->mac)) {
++            return;
++        }
++        if (reg == MAC_MIIADDR) {
++            s->mac[reg] = value & ~MII_BUSY;
++            emac_mdio(s, value);
++            return;
++        }
++        s->mac[reg] = value;
++        if (reg == MAC_CONFIG) {
++            emac_send(s);
++            qemu_flush_queued_packets(qemu_get_queue(s->nic));
++        }
++        return;
++    }
++    if (addr >= EXT_AT) {
++        if (addr - EXT_AT < sizeof(s->ext)) {
++            s->ext[(addr - EXT_AT) / 4] = value;
++        }
++        return;
++    }
++    if (reg >= ARRAY_SIZE(s->dma)) {
++        return;
++    }
++    switch (reg) {
++    case DMA_BUSMODE:
++        if (value & BUS_SWR) {
++            emac_reset_registers(s);
++            return;
++        }
++        s->dma[reg] = value;
++        break;
++    case DMA_TXPOLL:
++        emac_send(s);
++        break;
++    case DMA_RXPOLL:
++        qemu_flush_queued_packets(qemu_get_queue(s->nic));
++        break;
++    case DMA_RXBASE:
++        s->dma[reg] = s->rx_desc = value & ~3u;
++        break;
++    case DMA_TXBASE:
++        s->dma[reg] = s->tx_desc = value & ~3u;
++        break;
++    case DMA_STATUS:
++        s->dma[reg] &= ~(value & ST_CLEARED);
++        emac_update_irq(s);
++        break;
++    case DMA_OPERATION:
++        s->dma[reg] = value & ~OP_FTF;
++        emac_send(s);
++        qemu_flush_queued_packets(qemu_get_queue(s->nic));
++        break;
++    case DMA_INTEN:
++        s->dma[reg] = value;
++        emac_update_irq(s);
++        break;
++    default:
++        s->dma[reg] = value;
++    }
++}
++
++static const MemoryRegionOps emac_ops = {
++    .read = emac_read,
++    .write = emac_write,
++    .endianness = DEVICE_LITTLE_ENDIAN,
++    .impl = { .min_access_size = 4, .max_access_size = 4 },
++};
++
++static NetClientInfo emac_net_info = {
++    .type = NET_CLIENT_DRIVER_NIC,
++    .size = sizeof(NICState),
++    .can_receive = emac_can_receive,
++    .receive = emac_receive,
++};
++
++static void emac_reset_hold(Object *obj, ResetType type)
++{
++    Esp32EmacState *s = ESP32_EMAC(obj);
++
++    memset(s->ext, 0, sizeof(s->ext));
++    s->tx_desc = s->rx_desc = 0;
++    emac_reset_registers(s);
++    phy_reset(s);
++}
++
++static void emac_realize(DeviceState *dev, Error **errp)
++{
++    Esp32EmacState *s = ESP32_EMAC(dev);
++
++    qemu_macaddr_default_if_unset(&s->conf.macaddr);
++    s->nic = qemu_new_nic(&emac_net_info, &s->conf, object_get_typename(OBJECT(s)), dev->id,
++                          &dev->mem_reentrancy_guard, s);
++    qemu_format_nic_info_str(qemu_get_queue(s->nic), s->conf.macaddr.a);
++}
++
++static void emac_init(Object *obj)
++{
++    Esp32EmacState *s = ESP32_EMAC(obj);
++
++    memory_region_init_io(&s->iomem, obj, &emac_ops, s, TYPE_ESP32_EMAC, EMAC_IO_SIZE);
++    sysbus_init_mmio(SYS_BUS_DEVICE(obj), &s->iomem);
++    sysbus_init_irq(SYS_BUS_DEVICE(obj), &s->irq);
++}
++
++static Property emac_properties[] = {
++    DEFINE_NIC_PROPERTIES(Esp32EmacState, conf),
++    DEFINE_PROP_END_OF_LIST(),
++};
++
++static void emac_class_init(ObjectClass *klass, void *data)
++{
++    DeviceClass *dc = DEVICE_CLASS(klass);
++
++    dc->realize = emac_realize;
++    dc->desc = "ESP32 Ethernet MAC with a LAN8720";
++    set_bit(DEVICE_CATEGORY_NETWORK, dc->categories);
++    device_class_set_props(dc, emac_properties);
++    RESETTABLE_CLASS(klass)->phases.hold = emac_reset_hold;
++}
++
++static const TypeInfo emac_info = {
++    .name = TYPE_ESP32_EMAC,
++    .parent = TYPE_SYS_BUS_DEVICE,
++    .instance_size = sizeof(Esp32EmacState),
++    .instance_init = emac_init,
++    .class_init = emac_class_init,
++};
++
++static void emac_register_types(void)
++{
++    type_register_static(&emac_info);
++}
++
++type_init(emac_register_types)
+diff --git a/hw/net/meson.build b/hw/net/meson.build
+index 00a9e9d..b2ce85f 100644
+--- a/hw/net/meson.build
++++ b/hw/net/meson.build
+@@ -21,6 +21,7 @@ system_ss.add(when: 'CONFIG_SMC91C111', if_true: files('smc91c111.c'))
+ system_ss.add(when: 'CONFIG_LAN9118', if_true: files('lan9118.c'))
+ system_ss.add(when: 'CONFIG_NE2000_ISA', if_true: files('ne2000-isa.c'))
+ system_ss.add(when: 'CONFIG_OPENCORES_ETH', if_true: files('opencores_eth.c'))
++system_ss.add(when: 'CONFIG_XTENSA_ESP32', if_true: files('esp32_emac.c'))
+ system_ss.add(when: 'CONFIG_XGMAC', if_true: files('xgmac.c'))
+ system_ss.add(when: 'CONFIG_MIPSNET', if_true: files('mipsnet.c'))
+ system_ss.add(when: 'CONFIG_XILINX_AXI', if_true: files('xilinx_axienet.c'))
 diff --git a/hw/riscv/esp32c3.c b/hw/riscv/esp32c3.c
 index f3a824c..a8e29db 100644
 --- a/hw/riscv/esp32c3.c
@@ -5597,10 +6120,18 @@ index f0f0d64..99fa127 100644
  {
      return ws->protect_reg != ESP32_TIMG_WDT_PROTECT_WORD;
 diff --git a/hw/xtensa/esp32.c b/hw/xtensa/esp32.c
-index c3cf32e..319f188 100644
+index c3cf32e..b6bf409 100644
 --- a/hw/xtensa/esp32.c
 +++ b/hw/xtensa/esp32.c
-@@ -26,6 +26,9 @@
+@@ -10,6 +10,7 @@
+ 
+ #include "qemu/osdep.h"
+ #include "qemu/log.h"
++#include "hw/net/esp32_emac.h"
+ #include "hw/qdev-clock.h"
+ #include "qemu/error-report.h"
+ #include "qemu/units.h"
+@@ -26,6 +27,9 @@
  #include "hw/qdev-properties.h"
  #include "hw/xtensa/esp32.h"
  #include "hw/misc/ssi_psram.h"
@@ -5610,7 +6141,7 @@ index c3cf32e..319f188 100644
  #include "hw/sd/dwc_sdmmc.h"
  #include "core-esp32/core-isa.h"
  #include "qemu/datadir.h"
-@@ -229,6 +232,15 @@ static void esp32_cpu_stall(void* opaque, int n, int level)
+@@ -229,6 +233,15 @@ static void esp32_cpu_stall(void* opaque, int n, int level)
      }
  }
  
@@ -5626,7 +6157,7 @@ index c3cf32e..319f188 100644
  static void esp32_clk_update(void* opaque, int n, int level)
  {
      Esp32SocState *s = ESP32_SOC(opaque);
-@@ -252,6 +264,21 @@ static void esp32_clk_update(void* opaque, int n, int level)
+@@ -252,6 +265,21 @@ static void esp32_clk_update(void* opaque, int n, int level)
      clock_update_hz(s->cpu_clk, cpu_clk_freq);
  }
  
@@ -5648,7 +6179,7 @@ index c3cf32e..319f188 100644
  static void esp32_soc_add_periph_device(MemoryRegion *dest, void* dev, hwaddr dport_base_addr)
  {
      MemoryRegion *mr = sysbus_mmio_get_region(SYS_BUS_DEVICE(dev), 0);
-@@ -271,6 +298,38 @@ static void esp32_soc_add_unimp_device(MemoryRegion *dest, const char* name, hwa
+@@ -271,6 +299,38 @@ static void esp32_soc_add_unimp_device(MemoryRegion *dest, const char* name, hwa
      g_free(name_apb);
  }
  
@@ -5687,7 +6218,7 @@ index c3cf32e..319f188 100644
  static void esp32_soc_realize(DeviceState *dev, Error **errp)
  {
      Esp32SocState *s = ESP32_SOC(dev);
-@@ -332,6 +391,20 @@ static void esp32_soc_realize(DeviceState *dev, Error **errp)
+@@ -332,6 +392,20 @@ static void esp32_soc_realize(DeviceState *dev, Error **errp)
  
      memory_region_init_alias(rtcfast_d, NULL, "esp32.rtcfast_d", rtcfast_i, 0, memmap[ESP32_MEMREGION_RTCFAST_D].size);
      memory_region_add_subregion(&s->cpu_specific_mem[0], memmap[ESP32_MEMREGION_RTCFAST_D].base, rtcfast_d);
@@ -5708,7 +6239,7 @@ index c3cf32e..319f188 100644
  
      for (int i = 0; i < ms->smp.cpus; ++i) {
          qdev_realize(DEVICE(&s->cpu[i]), NULL, &error_fatal);
-@@ -414,6 +487,8 @@ static void esp32_soc_realize(DeviceState *dev, Error **errp)
+@@ -414,6 +488,8 @@ static void esp32_soc_realize(DeviceState *dev, Error **errp)
                                  qdev_get_gpio_in_named(dev, ESP32_RTC_DIG_RESET_GPIO, 0));
      qdev_connect_gpio_out_named(DEVICE(&s->rtc_cntl), ESP32_RTC_CLK_UPDATE_GPIO, 0,
                                  qdev_get_gpio_in_named(dev, ESP32_RTC_CLK_UPDATE_GPIO, 0));
@@ -5717,7 +6248,7 @@ index c3cf32e..319f188 100644
      for (int i = 0; i < ms->smp.cpus; ++i) {
          qdev_connect_gpio_out_named(DEVICE(&s->rtc_cntl), ESP32_RTC_CPU_RESET_GPIO, i,
                                      qdev_get_gpio_in_named(dev, ESP32_RTC_CPU_RESET_GPIO, i));
-@@ -421,8 +496,35 @@ static void esp32_soc_realize(DeviceState *dev, Error **errp)
+@@ -421,8 +497,35 @@ static void esp32_soc_realize(DeviceState *dev, Error **errp)
                                      qdev_get_gpio_in_named(dev, ESP32_RTC_CPU_STALL_GPIO, i));
      }
  
@@ -5753,7 +6284,7 @@ index c3cf32e..319f188 100644
  
      for (int i = 0; i < ESP32_UART_COUNT; ++i) {
          const hwaddr uart_base[] = {DR_REG_UART_BASE, DR_REG_UART1_BASE, DR_REG_UART2_BASE};
-@@ -525,7 +627,18 @@ static void esp32_soc_realize(DeviceState *dev, Error **errp)
+@@ -525,7 +628,18 @@ static void esp32_soc_realize(DeviceState *dev, Error **errp)
      esp32_soc_add_periph_device(sys_mem, &s->rgb, DR_REG_FRAMEBUF_BASE);
      memory_region_add_subregion_overlap(sys_mem, esp32_memmap[ESP32_MEMREGION_FRAMEBUF].base, &s->rgb.vram, 0);
  
@@ -5773,7 +6304,7 @@ index c3cf32e..319f188 100644
      esp32_soc_add_unimp_device(sys_mem, "esp32.rtcio", DR_REG_RTCIO_BASE, 0x400);
      esp32_soc_add_unimp_device(sys_mem, "esp32.rtcio", DR_REG_SENS_BASE, 0x400);
      esp32_soc_add_unimp_device(sys_mem, "esp32.iomux", DR_REG_IO_MUX_BASE, 0x2000);
-@@ -654,6 +767,12 @@ static void esp32_soc_init(Object *obj)
+@@ -654,6 +768,12 @@ static void esp32_soc_init(Object *obj)
      object_initialize_child(obj, "rsa", &s->rsa, TYPE_ESP32_RSA);
  
      object_initialize_child(obj, "efuse", &s->efuse, TYPE_ESP32_EFUSE);
@@ -5786,7 +6317,7 @@ index c3cf32e..319f188 100644
  
      object_initialize_child(obj, "flash_enc", &s->flash_enc, TYPE_ESP32_FLASH_ENCRYPTION);
  
-@@ -665,6 +784,7 @@ static void esp32_soc_init(Object *obj)
+@@ -665,6 +785,7 @@ static void esp32_soc_init(Object *obj)
      qdev_init_gpio_in_named(DEVICE(s), esp32_cpu_reset, ESP32_RTC_CPU_RESET_GPIO, ESP32_CPU_COUNT);
      qdev_init_gpio_in_named(DEVICE(s), esp32_cpu_stall, ESP32_RTC_CPU_STALL_GPIO, ESP32_CPU_COUNT);
      qdev_init_gpio_in_named(DEVICE(s), esp32_clk_update, ESP32_RTC_CLK_UPDATE_GPIO, 1);
@@ -5794,7 +6325,7 @@ index c3cf32e..319f188 100644
      qdev_init_gpio_in_named(DEVICE(s), esp32_timg_cpu_reset, ESP32_TIMG_WDT_CPU_RESET_GPIO, 2);
      qdev_init_gpio_in_named(DEVICE(s), esp32_timg_sys_reset, ESP32_TIMG_WDT_SYS_RESET_GPIO, 2);
  }
-@@ -710,6 +830,8 @@ struct Esp32MachineState {
+@@ -710,6 +831,8 @@ struct Esp32MachineState {
  
      Esp32SocState esp32;
      DeviceState *flash_dev;
@@ -5803,7 +6334,28 @@ index c3cf32e..319f188 100644
  };
  #define TYPE_ESP32_MACHINE MACHINE_TYPE_NAME("esp32")
  
-@@ -790,6 +912,23 @@ static void esp32_machine_init_openeth(Esp32SocState *ss)
+@@ -777,6 +900,20 @@ static void esp32_machine_init_openeth(Esp32SocState *ss)
+     hwaddr desc_base = reg_base + 0x400;
+     qemu_irq irq = qdev_get_gpio_in(DEVICE(&ss->intmatrix), ETS_ETH_MAC_INTR_SOURCE);
+ 
++    /* The chip's own MAC where the run asks for it, at the address the
++     * invented one takes otherwise, which is the default as it was. */
++    NICInfo *nd = qemu_find_nic_info(TYPE_ESP32_EMAC, false, NULL);
++    if (nd) {
++        DeviceState *emac = qdev_new(TYPE_ESP32_EMAC);
++
++        qdev_set_nic_properties(emac, nd);
++        sysbus_realize_and_unref(SYS_BUS_DEVICE(emac), &error_fatal);
++        ss->eth = emac;
++        esp32_soc_add_periph_device(sys_mem, emac, reg_base);
++        sysbus_connect_irq(SYS_BUS_DEVICE(emac), 0, irq);
++        return;
++    }
++
+     DeviceState* open_eth_dev = qemu_create_nic_device("open_eth", true, NULL);
+     if (!open_eth_dev) {
+         return;
+@@ -790,6 +927,23 @@ static void esp32_machine_init_openeth(Esp32SocState *ss)
      memory_region_add_subregion(sys_mem, desc_base, sysbus_mmio_get_region(sbd, 1));
  }
  
@@ -5827,7 +6379,7 @@ index c3cf32e..319f188 100644
  static void esp32_machine_init_sd(Esp32SocState *ss)
  {
      DriveInfo *dinfo = drive_get(IF_SD, 0, 0);
-@@ -806,6 +945,65 @@ static void esp32_machine_init_sd(Esp32SocState *ss)
+@@ -806,6 +960,65 @@ static void esp32_machine_init_sd(Esp32SocState *ss)
      }
  }
  
@@ -5893,7 +6445,7 @@ index c3cf32e..319f188 100644
  static void esp32_machine_init(MachineState *machine)
  {
      BlockBackend* blk = NULL;
-@@ -844,6 +1042,11 @@ static void esp32_machine_init(MachineState *machine)
+@@ -844,6 +1057,11 @@ static void esp32_machine_init(MachineState *machine)
      esp32_machine_init_i2c(ss);
  
      esp32_machine_init_openeth(ss);
@@ -5905,7 +6457,7 @@ index c3cf32e..319f188 100644
  
      esp32_machine_init_sd(ss);
  
-@@ -946,6 +1149,12 @@ static void esp32_machine_class_init(ObjectClass *oc, void *data)
+@@ -946,6 +1164,12 @@ static void esp32_machine_class_init(ObjectClass *oc, void *data)
      mc->default_cpus = 2;
      mc->default_ram_size = 0;
      mc->fixup_ram_size = esp32_fixup_ram_size;
@@ -6673,6 +7225,39 @@ index 0000000..80e8bc6
 +    MemoryRegion iomem;
 +    uint32_t regs[ESP_SARADC_IO_SIZE / 4];
 +    uint16_t level[2][ESP_SARADC_CHANNELS]; /* what each channel converts to, 0 to 4095 */
++};
+diff --git a/include/hw/net/esp32_emac.h b/include/hw/net/esp32_emac.h
+new file mode 100644
+index 0000000..30c3f9a
+--- /dev/null
++++ b/include/hw/net/esp32_emac.h
+@@ -0,0 +1,27 @@
++#pragma once
++
++#include "hw/sysbus.h"
++#include "net/net.h"
++
++#define TYPE_ESP32_EMAC "esp32_emac"
++OBJECT_DECLARE_SIMPLE_TYPE(Esp32EmacState, ESP32_EMAC)
++
++/* The ESP32's Ethernet MAC, Synopsys's, and a LAN8720 on its RMII. */
++struct Esp32EmacState {
++    SysBusDevice parent_obj;
++
++    MemoryRegion iomem;         /* 0x3FF69000: the DMA, its extension, the MAC */
++    qemu_irq irq;
++    NICState *nic;
++    NICConf conf;
++
++    uint32_t dma[64];
++    uint32_t ext[16];
++    uint32_t mac[64];
++    uint32_t tx_desc;           /* the descriptor each side stands at */
++    uint32_t rx_desc;
++    uint16_t phy[32];
++    uint8_t tx_frame[2048];
++    uint32_t tx_length;
++    bool tx_broken;             /* a frame with more in it than one may have */
 +};
 diff --git a/include/hw/ssi/esp32s3_gpspi.h b/include/hw/ssi/esp32s3_gpspi.h
 new file mode 100644
