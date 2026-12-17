@@ -1407,7 +1407,7 @@ $(BUILD_DIR)/genplus/%.o: genplus/%.c genesis/osd.h genesis/main.h $(GENPLUS_STA
 # libchdr's own files, with what its copy here assumes (genesis/chd_shim.h).
 $(BUILD_DIR)/genplus/core/cd_hw/libchdr/%.o: GENPLUS_CFLAGS += -include genesis/chd_shim.h
 $(BUILD_DIR)/genplus/core/cd_hw/libchdr/%.o: genesis/chd_shim.h
-$(BUILD_DIR)/genesis/main.o: genesis/main.c genesis/main.h genesis/osd.h play/serve.h VERSION $(GENPLUS_STAMP) | genesis-core
+$(BUILD_DIR)/genesis/main.o: genesis/main.c genesis/main.h genesis/osd.h play/serve.h play/until.h VERSION $(GENPLUS_STAMP) | genesis-core
 	@mkdir -p '$(@D)'
 	$(CC) $(filter-out -I%,$(CPPFLAGS)) $(GENPLUS_CFLAGS) $(shell sdl2-config --cflags) -Wall -Wextra \
 		-DHULL_VERSION='"$(VERSION)"' $(DEPFLAGS) -c -o $@ $<
@@ -1630,7 +1630,7 @@ $(BUILD_DIR)/picodrive/cpu/musashi/m68kcpu.o: PICO_HOOK = -include $(PICO_GEN)/h
 $(BUILD_DIR)/picodrive/%.o: $(PICO_DIR)/%.c $(PICO_STAMP) | picodrive-core $(PICO_GEN)/m68kops.h
 	@mkdir -p '$(@D)'
 	$(CC) $(filter-out -I%,$(CPPFLAGS)) $(PICO_CFLAGS) $(PICO_HOOK) -w $(DEPFLAGS) -c -o $@ $<
-$(BUILD_DIR)/sega32x/main.o: sega32x/main.c play/serve.h VERSION $(PICO_STAMP) | picodrive-core
+$(BUILD_DIR)/sega32x/main.o: sega32x/main.c play/serve.h play/until.h VERSION $(PICO_STAMP) | picodrive-core
 	@mkdir -p '$(@D)'
 	$(CC) $(filter-out -I%,$(CPPFLAGS)) -D_GNU_SOURCE -isystem $(PICO_DIR) -isystem $(PICO_DIR)/pico $(PICO_CFLAGS) \
 		$(shell sdl2-config --cflags) -Wall -Wextra \

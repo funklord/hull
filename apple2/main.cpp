@@ -36,8 +36,8 @@
  *                             inside the frame; answered as (cpu), or (limit
  *                             N) after 600 frames that ran none
  *   (until PC [MAX])          the machine run until the 6502 is about to
- *   (until (PC ...) [MAX])    execute an instruction at PC (or one of up to
- *                             16), stopped there: (reached CYCLES), the list
+ *   (until (PC ...) [MAX])    execute an instruction at PC (or at one of
+ *                             them), stopped there: (reached CYCLES), the list
  *                             form (reached PC CYCLES); or after MAX frames
  *                             (600) have ended, (limit MAX). (save) and
  *                             (load) wait for the frame's end
@@ -88,6 +88,7 @@
  * A separate program, because it links the GPL-2-or-later core: hull
  * itself never does.
  */
+#include <algorithm>
 #include <cctype>
 #include <cerrno>
 #include <cstdarg>
@@ -475,7 +476,7 @@ bool                   in_frame;           /* stopped inside one */
 bool                   frame_ended;
 unsigned long long     fired;              /* the hook's calls while it is set */
 unsigned long long     stop_at;            /* (step): the call to stop at; 0 none */
-std::vector<unsigned>  until_pcs;
+std::vector<unsigned>  until_pcs;          /* ascending, for step_hook */
 unsigned               reached;
 unsigned short         stop_pc;            /* the 6502 at the stop: its PC, */
 unsigned long long     stop_cycle;         /* the cycle from power-on, */
@@ -488,11 +489,10 @@ void step_hook(unsigned short pc, unsigned long long cycle)
 	fired++;
 	if (stop_at != 0 && fired == stop_at)
 		stop = true;
-	for (unsigned u : until_pcs)
-		if (!stop && u == pc) {
-			stop    = true;
-			reached = pc;
-		}
+	if (!stop && std::binary_search(until_pcs.begin(), until_pcs.end(), pc)) {
+		stop    = true;
+		reached = pc;
+	}
 	if (!stop || frames_stack == nullptr)
 		return;
 	stop_pc    = pc;
@@ -683,14 +683,15 @@ std::string answer(const request &r, bool &quit)
 			pcs.push_back(a[0]);
 		}
 		for (const std::string &text : pcs) {
-			if (!number(text, pc) || pc > 0xFFFF || until_pcs.size() == 16) {
+			if (!number(text, pc) || pc > 0xFFFF) {
 				until_pcs.clear();
-				return "(error \"(until ...), up to 16 of the 6502's addresses\")";
+				return "(error \"(until ...), of the 6502's addresses\")";
 			}
 			until_pcs.push_back(unsigned(pc));
 		}
 		if (until_pcs.empty())
 			return "(error \"(until PC [MAX]) or (until (PC ...) [MAX])\")";
+		std::sort(until_pcs.begin(), until_pcs.end());
 		stop_at = 0;
 		int got;
 		while ((got = run_on()) == 1 && ++ended < max)

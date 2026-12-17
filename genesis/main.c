@@ -45,8 +45,8 @@
  *                            it, the whole machine with it; (limit N)
  *                            after 600 frames that ran none of them
  *   (until PC [MAX])         run the whole machine until the 68000 is about
- *   (until (PC ...) [MAX])   to execute an instruction at PC (or one of up
- *                            to 16), stopped there inside the frame, where
+ *   (until (PC ...) [MAX])   to execute an instruction at PC (or at one
+ *                            of them), stopped there inside the frame, where
  *                            (cpu), (cpu set), (memory) and (poke) act and
  *                            (frames) or (until) carry on: (reached
  *                            CYCLES), the list form (reached PC CYCLES); or
@@ -148,6 +148,7 @@
 #include <SDL.h>
 
 #include "../play/serve.h"
+#include "../play/until.h"
 
 #include <ctype.h>
 #include <stdarg.h>
@@ -354,13 +355,12 @@ static int unhex(const char *text, uint8_t **out, size_t *length)
  * quotes taken off (only hex and paths are sent, so nothing in one is
  * escaped), everything else a word; each copied, NUL-ended, into the
  * request's own buffer. */
-#define MAX_TOKENS 96
 
 typedef struct request {
-	int   count;
-	char *token[MAX_TOKENS];
-	char  quoted[MAX_TOKENS];
-	char *text;
+	int    count;
+	char **token;
+	char  *quoted;
+	char  *text;
 } request;
 
 static int tokens(const char *line, request *r)
@@ -371,7 +371,10 @@ static int tokens(const char *line, request *r)
 
 	memset(r, 0, sizeof *r);
 	/* Each token at most its own length and a NUL; a bracket is two. */
-	if ((r->text = out = malloc(2u * strlen(line) + 2u)) == NULL)
+	r->text   = out = malloc(2u * strlen(line) + 2u);
+	r->token  = calloc(strlen(line) + 1u, sizeof *r->token);
+	r->quoted = calloc(strlen(line) + 1u, 1u);
+	if (r->text == NULL || r->token == NULL || r->quoted == NULL)
 		return -1;
 	while (*p) {
 		const char *start;
@@ -381,8 +384,6 @@ static int tokens(const char *line, request *r)
 			p++;
 			continue;
 		}
-		if (r->count == MAX_TOKENS)
-			return -1;
 		if (*p == '(' || *p == ')') {
 			depth += *p == '(' ? 1 : -1;
 			if (depth < 0)
@@ -416,7 +417,9 @@ static int tokens(const char *line, request *r)
 static void release(request *r)
 {
 	free(r->text);
-	r->text = NULL;
+	free(r->token);
+	free(r->quoted);
+	memset(r, 0, sizeof *r);
 }
 
 static int number(const char *text, unsigned long long *out)
@@ -497,14 +500,13 @@ static int        frame_ended;
 static uint64_t   fired;           /* the hook's calls, one before each instruction */
 static uint64_t   stop_at;         /* (step) from a stop: the call to stop at; 0 none */
 static uint64_t   fired_master;    /* the master clock at the last call */
-static unsigned   until_pc[16];
-static int        until_count;
+static until_list until;
 static unsigned   reached;
 
 /* The hook is set while something needs it: the log, or a stop. */
 static void hook_needed(void)
 {
-	set_cpu_hook(logging || stop_at != 0 || until_count > 0 ? hook : NULL);
+	set_cpu_hook(logging || stop_at != 0 || until.count > 0 ? hook : NULL);
 }
 
 static void stop_here(unsigned address)
@@ -519,11 +521,10 @@ static void stop_here(unsigned address)
 		last_took = (unsigned)((now - fired_master) / MASTER_PER_CPU);
 	}
 	fired_master = now;
-	for (int i = 0; !stop && i < until_count; i++)
-		if (until_pc[i] == pc) {
-			stop    = 1;
-			reached = pc;
-		}
+	if (!stop && until_has(&until, pc)) {
+		stop    = 1;
+		reached = pc;
+	}
 	if (!stop || frames_stack == NULL)
 		return;
 	frame_ended = 0;
@@ -569,7 +570,7 @@ static int run_on(void)
 static int run_frames(unsigned long long n)
 {
 	stop_at     = 0;
-	until_count = 0;
+	until.count = 0;
 	for (unsigned long long i = 0; i < n; i++)
 		if (run_on() < 0)
 			return -1;
@@ -852,7 +853,7 @@ static int answer(request *r)
 			int                got;
 
 			stop_at     = fired + a;
-			until_count = 0;
+			until.count = 0;
 			while ((got = run_on()) == 1 && ++ended < 600)
 				;
 			stop_at = 0;
@@ -880,29 +881,33 @@ static int answer(request *r)
 		int                i = listed ? 1 : 0;
 		int                got;
 
-		until_count = 0;
+		until.count = 0;
 		while (i < n && strcmp(arg[i], ")") != 0 && (listed || i == 0)) {
-			if (number(arg[i], &a) != 0 || a > 0xFFFFFFull || until_count == 16) {
-				until_count = 0;
-				reply_error("(until PC [MAX]) or (until (PC ...) [MAX]), up to 16 of the 68000's addresses");
+			if (number(arg[i], &a) != 0 || a > 0xFFFFFFull) {
+				until.count = 0;
+				reply_error("(until PC [MAX]) or (until (PC ...) [MAX]), of the 68000's addresses");
 				return 0;
 			}
-			until_pc[until_count++] = (unsigned)a;
+			if (until_add(&until, (uint32_t)a) != 0) {
+				until.count = 0;
+				reply_error("(until ...): no memory for its addresses");
+				return 0;
+			}
 			i++;
 		}
 		if (listed && (i >= n || strcmp(arg[i], ")") != 0))
-			until_count = 0;
+			until.count = 0;
 		i += listed;
-		if (until_count > 0 && i < n && (i != n - 1 || number(arg[i], &max) != 0 || max == 0))
-			until_count = 0;
-		if (until_count == 0) {
+		if (until.count > 0 && i < n && (i != n - 1 || number(arg[i], &max) != 0 || max == 0))
+			until.count = 0;
+		if (until.count == 0) {
 			reply_error("(until PC [MAX]) or (until (PC ...) [MAX]), MAX frames from 1");
 			return 0;
 		}
 		stop_at = 0;
 		while ((got = run_on()) == 1 && ++ended < max)
 			;
-		until_count = 0;
+		until.count = 0;
 		hook_needed();
 		if (got < 0) {
 			reply_error("the frames cannot be stopped inside: no stack for them");

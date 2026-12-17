@@ -91,6 +91,8 @@ check "(frames 1) ends the frame stopped in" "$(sline 7)" '^\(ok [0-9]+\)$'
 check "a key typed, the loop goes on to store it" "$(sline 9)" '^\(reached [0-9]+\)$'
 check "three steps store it: X 1, the key in A, at the JMP" "$(sline 10)" '^\(cpu \(pc 2076\) \(a 193\) \(x 1\) '
 check "and $0480 holds it" "$(sline 11)" '^\(memory "c1"\)$'
+out2=$(printf '%s\n' "(until ($(echo $(seq 9999 -2 9401)) 2067 11))" | run --disk1 "$abs_disk" | tail -n +2)
+check "(until) at 302 addresses, in any order" "$out2" '^\(reached 2067 [0-9]+\)$'
 check "an address past 64K is refused" "$(sline 12)" "6502's addresses"
 check "and a step of none" "$(sline 13)" 'N from 1'
 

@@ -40,7 +40,7 @@
  *                             frames that ran none of them
  *   (until [CPU] PC [MAX])    the machine run until the 68000 (or CPU) is
  *   (until [CPU] (PC ...) [MAX])  about to execute an instruction at PC (or
- *                             one of up to 16), stopped there: (reached
+ *                             at one of them), stopped there: (reached
  *                             CYCLES), the list form (reached PC CYCLES); or
  *                             after MAX frames (600) have ended, (limit MAX).
  *                             An SH-2's CYCLES are in the 68000's clocks
@@ -81,6 +81,7 @@
 #include <SDL.h>
 
 #include "../play/serve.h"
+#include "../play/until.h"
 
 #include <ctype.h>
 #include <errno.h>
@@ -369,8 +370,7 @@ static int        in_frame;        /* stopped inside one */
 static int        frame_ended;     /* the last switch back was at a frame's end */
 static uint64_t   fired;           /* the hook's calls, one before each instruction */
 static uint64_t   stop_at;         /* (step): the call to stop at; 0 none */
-static uint32_t   until_pc[16];
-static int        until_count;
+static until_list until;
 static int        until_cpu;       /* 0 the 68000, 1 the master SH-2, 2 the slave */
 static uint32_t   reached;
 static int        stopped_cpu;     /* whose instruction the machine is stopped before */
@@ -392,7 +392,7 @@ void hull_m68k_instruction_hook(void)
 	int      stop = 0;
 
 	fired++;
-	if (!logging && !stop_at && (until_count == 0 || until_cpu != 0))
+	if (!logging && !stop_at && (until.count == 0 || until_cpu != 0))
 		return;
 	pc = (uint32_t)SekPc & 0xFFFFFFu;
 	if (logging) {
@@ -401,11 +401,10 @@ void hull_m68k_instruction_hook(void)
 	}
 	if (stop_at != 0 && fired == stop_at)
 		stop = 1;
-	for (int i = 0; !stop && until_cpu == 0 && i < until_count; i++)
-		if (until_pc[i] == pc) {
-			stop    = 1;
-			reached = pc;
-		}
+	if (!stop && until_cpu == 0 && until_has(&until, pc)) {
+		stop    = 1;
+		reached = pc;
+	}
 	if (!stop || frames_stack == NULL)
 		return;
 	frame_ended = 0;
@@ -445,11 +444,10 @@ u32 REGPARM(2) __wrap_p32x_sh2_read16(u32 a, SH2 *sh2)
 		sh2_fired[who]++;
 		if (sh2_stop_at[who] != 0 && sh2_fired[who] == sh2_stop_at[who])
 			stop = 1;
-		for (int i = 0; !stop && until_cpu == who + 1 && i < until_count; i++)
-			if (until_pc[i] == a) {
-				stop    = 1;
-				reached = a;
-			}
+		if (!stop && until_cpu == who + 1 && until_has(&until, a)) {
+			stop    = 1;
+			reached = a;
+		}
 		if (stop && frames_stack != NULL) {
 			frame_ended = 0;
 			stopped_cpu = who + 1;
@@ -1173,7 +1171,7 @@ static void run_until(char **w, int n, int listed)
 	int                first = 1, last, cpu = 0;
 	SH2               *sh2 = NULL;
 
-	until_count = 0;
+	until.count = 0;
 	if (n > 1 && (strcmp(w[1], "master") == 0 || strcmp(w[1], "slave") == 0)) {
 		cpu   = w[1][0] == 'm' ? 1 : 2;
 		sh2   = cpu == 1 ? &msh2 : &ssh2;
@@ -1189,12 +1187,16 @@ static void run_until(char **w, int n, int listed)
 		return;
 	}
 	for (int i = first; i < last; i++) {
-		if (number(w[i], &value) != 0 || value > (cpu ? 0xFFFFFFFFull : 0xFFFFFFull) || until_count == 16) {
-			reply_error("(until ...), up to 16 addresses of the CPU's");
-			until_count = 0;
+		if (number(w[i], &value) != 0 || value > (cpu ? 0xFFFFFFFFull : 0xFFFFFFull)) {
+			reply_error("(until ...), of the CPU's addresses");
+			until.count = 0;
 			return;
 		}
-		until_pc[until_count++] = (uint32_t)value;
+		if (until_add(&until, (uint32_t)value) != 0) {
+			reply_error("(until ...): no memory for its addresses");
+			until.count = 0;
+			return;
+		}
 	}
 	until_cpu   = cpu;
 	stop_at     = 0;
@@ -1218,12 +1220,12 @@ static void run_until(char **w, int n, int listed)
 			break;
 		}
 		if (++ended == max) {
-			SAY("debug", "no address of %d reached in %llu frames", until_count, max);
+			SAY("debug", "no address of %d reached in %llu frames", until.count, max);
 			fprintf(out, "(limit %llu)\n", ended);
 			break;
 		}
 	}
-	until_count = 0;
+	until.count = 0;
 	until_cpu   = 0;
 }
 
@@ -1257,7 +1259,7 @@ static void step(char **w, int n)
 		else
 			sh2_stop_at[cpu - 1] = sh2_fired[cpu - 1] + a + (from_own ? 0 : 1);
 	}
-	until_count = 0;
+	until.count = 0;
 	while ((r = run_on()) == 1 && ++ended < 600)
 		;
 	stop_at = sh2_stop_at[0] = sh2_stop_at[1] = 0;
@@ -1297,7 +1299,7 @@ static int answer(char **w, int n, int listed)
 		}
 		/* A frame stopped in is finished, and is the first. */
 		stop_at     = 0;
-		until_count = 0;
+		until.count = 0;
 		sh2_stop_at[0] = sh2_stop_at[1] = 0;
 		for (unsigned long long i = 0; i < a; i++)
 			if (run_on() < 0) {
@@ -1552,7 +1554,7 @@ int main(int argc, char **argv)
 	}
 	fprintf(out, ")))\n");
 	for (;;) {
-		char   *w[32];
+		char  **w;
 		ssize_t got = getline(&line, &cap, stdin);
 		int     n;
 
@@ -1583,12 +1585,18 @@ int main(int argc, char **argv)
 				}
 			}
 		}
-		n = words(line, w, 32);
-		if (n < 0) {
-			reply_error("a request is (WORD ...), one to a line");
+		/* No more words than characters. */
+		if ((w = calloc((size_t)got + 1u, sizeof *w)) == NULL) {
+			reply_error("no memory for a request this long");
 			continue;
 		}
-		if (answer(w, n, listed))
+		int done = 0;
+		if ((n = words(line, w, (int)got)) < 0)
+			reply_error("a request is (WORD ...), one to a line");
+		else
+			done = answer(w, n, listed);
+		free(w);
+		if (done)
 			break;
 	}
 	free(line);

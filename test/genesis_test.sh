@@ -316,6 +316,14 @@ cases=$((cases + 1))
 gline 7 | grep -Eq '^\(reached 584 [0-9]+\)$' || fail "(until (PC ...)) says which was reached" "$(gline 7)"
 cases=$((cases + 1))
 gline 8 | grep -q '^(limit 2)$' || fail "(until (PC) MAX) gives up after MAX frames" "$(gline 8)"
+# As many addresses as are asked for, in any order (respec's, one for each
+# of a game's rules): 300 of them, the loop's among the last, and none.
+many=$(seq 9999 -2 9401)
+cases=$((cases + 1))
+printf '%s\n' "(until ($(echo $many) 584 11) 3)" "(until ($(echo $many)) 2)" |
+	timeout 30 "$genesis" "$dir/test.md" 2> /dev/null | tail -n +2 > "$dir/many"
+sed -n 1p "$dir/many" | grep -Eq '^\(reached 584 [0-9]+\)$' && sed -n 2p "$dir/many" | grep -q '^(limit 2)$' ||
+	fail "(until) at 302 addresses stops at its own and at no other" "$(cat "$dir/many")"
 cases=$((cases + 1))
 gline 9 | grep -Eq '^\(ok [0-9]+\)$' && gline 10 | grep -q '^(ok)$' || fail "(frames 1) and (log on) after" "$out"
 cases=$((cases + 1))
@@ -425,6 +433,12 @@ PY
 	# The SH-2s' writes between them, (m ...) and (s ...).
 	line 14 | grep -Eq '^\(writes \(dropped 0\) \(w 520 10572033 3 1 [0-9]+\) .*\(w 512 10572033 1 1 [0-9]+\)\)$' ||
 		fail "the log holds the 68000's writes since: \$208's, and the moved 68000's" "$(line 14)"
+	cases=$((cases + 1))
+	printf '%s\n' "(until ($(echo $many) 528 11) 3)" "(until ($(echo $many)) 2)" "(until master ($(echo $many) 100663302) 30)" |
+		XDG_DATA_HOME=$dir/none timeout 30 "$hull32x" "$dir/test.32x" 2> /dev/null | tail -n +2 > "$dir/many"
+	sed -n 1p "$dir/many" | grep -Eq '^\(reached 528 [0-9]+\)$' && sed -n 2p "$dir/many" | grep -q '^(limit 2)$' &&
+		sed -n 3p "$dir/many" | grep -Eq '^\(reached 100663302 [0-9]+\)$' ||
+		fail "(until) at 302 addresses, the 68000's and the master's" "$(cat "$dir/many")"
 	# The SH-2s: the 68000 switches the 32X on, (until master) stops the
 	# master before its loop's bra at $06000006, after its mov.l has
 	# written SDRAM, which the log holds as the master's (m); a step goes
