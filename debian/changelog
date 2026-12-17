@@ -1,3 +1,12 @@
+hull (0.90-043) unstable; urgency=medium
+
+  * /etc/init.d/hull gives each user named in /etc/hull/users a cgroup of
+    their own at boot, and their hull core starts in it: a machine's memory,
+    cpus and processes are limited with neither systemd nor root. With nobody
+    named, or under systemd, it does nothing.
+
+ -- Nabeel Sowan <nabeel@vibes.se>  Thu, 17 Dec 2026 05:20:50 +0100
+
 hull (0.90-042) unstable; urgency=medium
 
   * (needs (commands ...) (packages ...)): a run on a host's own / says what
