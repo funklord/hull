@@ -924,6 +924,8 @@ pool's `(capacity N)` and its slots, a hw machine on its boards.
 - `(memory "16G")` and `(cpus 8)` on a pool cap what its running machines
   declare between them. A run past that waits as for a slot, and a machine
   declaring neither is refused.
+- `(spare "16G")` on a pool holds a run back while the host has not the run's
+  `(memory ...)` and that much besides, whatever is using the rest.
 - `hull reserve bench --for 30m` gives the lease an end. A machine still under
   it is stopped and exits 79, as it does if the lease is released.
 - `hull pool ls bench` lists the entries in the order they fill, with who
@@ -1030,10 +1032,13 @@ end by themselves: stopped, at their time limit, or their asker gone.
 ```
 $ hull run --label tree=hydra --label what="make check"
 $ hull runs
-ID                   STATE                  TIME    AGO     CPU    MEMORY WHAT
-hydra                running                4m12s           31m02s 5210M  tree=hydra what=make check
-situ                 124 time limit         30m00s  8m03s   28m51s 811M   tree=situ what=make check
+ID                   STATE                  TIME    AGO     CPU    MEMORY DISK      WHAT
+hydra                running                4m12s           31m02s 5210M  903/8192M tree=hydra what=make check
+situ                 124 time limit         30m00s  8m03s   28m51s 811M             tree=situ what=make check
 ```
+
+MEMORY is the most it has had, and DISK the same of its `(scratch ...)`,
+looked at every ten seconds.
 
 A label is any name and value, `--label` or `(labels (tree "hydra"))` in
 the file; `hull runs --label tree=hydra` shows those runs alone, `--all`

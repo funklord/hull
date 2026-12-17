@@ -36,6 +36,7 @@ private:
 		QString                host;     /* "" this one, else the ssh:// URL */
 		QString                id, why, command, pool;
 		double                 cpu = 0, peak = 0;   /* seconds and bytes, 0 unmeasured */
+		double                 disk = 0, disk_of = 0;   /* of its scratch, 0 without one */
 		bool                   running = false;
 		qint64                 started = 0, ended = 0;
 		int                    status = 0;

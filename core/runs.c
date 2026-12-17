@@ -31,6 +31,7 @@ typedef struct run {
 	long long started, ended;      /* seconds since 1970; 0: it runs */
 	int       code, signal;
 	long long cpu, memory, peak;   /* microseconds, bytes now, bytes at most; 0 unmeasured */
+	long long disk, disk_of;       /* bytes of its scratch at most, and its size; 0 none */
 	long long looked;              /* when that was, seconds since 1970 */
 	const char *pool;              /* whose line it waits in, or NULL: hull_runs_waiting() */
 	char      why[40];
@@ -98,6 +99,10 @@ static void write_run(hull_msg *m, const run *r)
 		hull_msg_bytes(m, r->command, r->command_length);
 	if (r->cpu != 0)
 		add_number(m, "(3:cpu", r->cpu);
+	if (r->disk_of != 0) {
+		add_number(m, "(4:disk", r->disk);
+		add_number(m, "(7:disk_of", r->disk_of);
+	}
 	if (r->ended != 0)
 		add_number(m, "(5:ended", r->ended);
 	add_word(m, "(6:engine", r->engine);
@@ -143,10 +148,11 @@ static void read_run(const uint8_t *data, size_t length)
 		snprintf(r->why, sizeof r->why, "%s", text);
 	free(text);
 	{
-		static const char *const keys[] = { "asker", "started", "ended", "code", "signal", "cpu", "peak" };
-		long long                values[7] = { 0 };
+		static const char *const keys[] = { "asker", "started", "ended", "code", "signal", "cpu", "peak",
+		                                    "disk", "disk_of" };
+		long long                values[9] = { 0 };
 
-		for (unsigned i = 0u; i < 7u; i++) {
+		for (unsigned i = 0u; i < 9u; i++) {
 			text = hull_access_value(&doc, &list, keys[i]);
 			values[i] = text != NULL ? strtoll(text, NULL, 10) : 0;
 			free(text);
@@ -158,6 +164,8 @@ static void read_run(const uint8_t *data, size_t length)
 		r->signal  = (int)values[4];
 		r->cpu     = values[5];
 		r->peak    = values[6];
+		r->disk    = values[7];
+		r->disk_of = values[8];
 	}
 	r->command = entry_bytes(&doc, &list, "command", &r->command_length);
 	r->labels  = entry_bytes(&doc, &list, "labels", &r->labels_length);
@@ -255,7 +263,7 @@ long long hull_runs_begin(const char *id, const char *engine, const char *class_
 	return r->number;
 }
 
-void hull_runs_usage(long long number, long long cpu, long long memory)
+void hull_runs_usage(long long number, long long cpu, long long memory, long long disk, long long disk_of)
 {
 	run *r = place(number);
 
@@ -266,6 +274,9 @@ void hull_runs_usage(long long number, long long cpu, long long memory)
 	r->looked = (long long)time(NULL);
 	if (memory > r->peak)
 		r->peak = memory;
+	if (disk > r->disk)
+		r->disk = disk;
+	r->disk_of = disk_of;
 }
 
 void hull_runs_waiting(hull_msg *m, const char *id, const char *pool, const hull_sexpr_doc *plan,

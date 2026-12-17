@@ -113,12 +113,21 @@ size_t hull_usage_encode(const hull_usage *usage, unsigned char *out, size_t cap
 	char cpu[24];
 	char io[24];
 	char memory[24];
+	char disk[80] = "";
 	int  n;
 
 	snprintf(cpu, sizeof cpu, "%llu", usage->cpu);
 	snprintf(io, sizeof io, "%llu", usage->io);
 	snprintf(memory, sizeof memory, "%llu", usage->memory);
-	n = snprintf((char *)out, cap, "(5:stats(3:cpu%zu:%s)(2:io%zu:%s)(6:memory%zu:%s))",
-	             strlen(cpu), cpu, strlen(io), io, strlen(memory), memory);
+	if (usage->disk_of != 0u) {
+		char used[24];
+		char of[24];
+
+		snprintf(used, sizeof used, "%llu", usage->disk);
+		snprintf(of, sizeof of, "%llu", usage->disk_of);
+		snprintf(disk, sizeof disk, "(4:disk%zu:%s)(7:disk_of%zu:%s)", strlen(used), used, strlen(of), of);
+	}
+	n = snprintf((char *)out, cap, "(5:stats(3:cpu%zu:%s)%s(2:io%zu:%s)(6:memory%zu:%s))",
+	             strlen(cpu), cpu, disk, strlen(io), io, strlen(memory), memory);
 	return n < 0 || (size_t)n >= cap ? 0u : (size_t)n;
 }

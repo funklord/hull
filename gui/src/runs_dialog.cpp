@@ -64,7 +64,7 @@ runs_dialog::runs_dialog(const QString &hull_program, QWidget *parent)
 	summary->setWordWrap(true);
 	summary->setAccessibleName(tr("Summary"));
 	tree = new QTreeWidget;
-	tree->setHeaderLabels({ tr("Run"), tr("State"), tr("Time"), tr("Usual"), tr("Ago"), tr("Host"), tr("CPU"), tr("Memory"), tr("Command") });
+	tree->setHeaderLabels({ tr("Run"), tr("State"), tr("Time"), tr("Usual"), tr("Ago"), tr("Host"), tr("CPU"), tr("Memory"), tr("Disk"), tr("Command") });
 	tree->setAccessibleName(tr("Runs"));
 	connect(tree, &QTreeWidget::currentItemChanged, this, [this]() {
 		const QTreeWidgetItem *item = tree->currentItem();
@@ -218,6 +218,8 @@ void runs_dialog::answered(const QString &host, QProcess *asked)
 		r.pool = o.value(QStringLiteral("pool")).toString();
 		r.cpu = o.value(QStringLiteral("cpu")).toDouble();
 		r.peak = o.value(QStringLiteral("peak")).toDouble();
+		r.disk = o.value(QStringLiteral("disk")).toDouble();
+		r.disk_of = o.value(QStringLiteral("disk_of")).toDouble();
 		if (o.value(QStringLiteral("state")).toString() == QStringLiteral("waiting"))
 			r.running = true;
 		for (auto it = labels.begin(); it != labels.end(); ++it)
@@ -308,11 +310,15 @@ void runs_dialog::show_runs()
 				      span_text(took), normal >= 0 ? span_text(normal) : QString(),
 				      r.running ? QString() : span_text(now - r.ended), host_name(host),
 				      r.cpu > 0 ? span_text(qint64(r.cpu)) : QString(),
-				      r.peak > 0 ? tr("%1 MiB").arg(qint64(r.peak / 1048576) + 1) : QString(), r.command });
+				      r.peak > 0 ? tr("%1 MiB").arg(qint64(r.peak / 1048576) + 1) : QString(),
+				      r.disk_of > 0 ? tr("%1 of %2 MiB").arg(qint64(r.disk / 1048576)).arg(qint64(r.disk_of / 1048576))
+				                    : QString(),
+				      r.command });
 
 				item->setData(0, Qt::UserRole, r.id);
 				item->setData(1, Qt::UserRole, r.running && r.pool.isEmpty());
 				item->setTextAlignment(7, Qt::AlignRight | Qt::AlignVCenter);
+				item->setTextAlignment(8, Qt::AlignRight | Qt::AlignVCenter);
 				item->setData(2, Qt::UserRole, host + QLatin1Char('\n') + r.id + QLatin1Char('\n') +
 				                                   QString::number(r.started));
 				item->setData(3, Qt::UserRole, host);
@@ -327,6 +333,10 @@ void runs_dialog::show_runs()
 				failed += !r.running && r.status != 0 && now - r.ended < 3600;
 				if (over)
 					wrong << tr("%1 has run %2, usually %3").arg(name, span_text(took), span_text(normal));
+				/* A scratch all but full explains what it then fails by. */
+				if (r.disk_of > 0 && r.disk >= r.disk_of * 0.98 &&
+				    (r.running || (r.status != 0 && now - r.ended < 3600)))
+					wrong << tr("%1 has filled its disk").arg(name);
 				if (by.isEmpty()) {
 					tree->addTopLevelItem(item);
 				} else {

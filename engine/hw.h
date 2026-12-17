@@ -36,6 +36,7 @@ typedef struct hull_pool {
 	long long   capacity;  /* (capacity N), unnamed slots at priority 0; or 0 */
 	unsigned    memory_mib;  /* (memory "16G"), what its machines may declare in all; or 0 */
 	unsigned    cpus;        /* (cpus N), the same; or 0 */
+	unsigned    spare_mib;   /* (spare "16G"), what the host keeps available past a run's memory; or 0 */
 	char        broker[1100];  /* (broker "URL"): it is that broker's to give, or "" */
 	unsigned    count;
 	hull_member members[HULL_POOL_MEMBERS];  /* in the order they fill */

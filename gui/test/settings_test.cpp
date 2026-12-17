@@ -461,7 +461,9 @@ int main(int argc, char **argv)
 		script.write("#!/bin/sh\n[ \"$1\" = -H ] && { echo 'ssh: no route to host' >&2; exit 255; }\ncat <<'RUNS'\n[");
 		script.write((line("long", 600, -1, 0, "", "ann") + QLatin1Char(',') + line("a", 4000, 60, 0, "ended", "bo") +
 		              QLatin1Char(',') + line("b", 5000, 70, 0, "ended", "bo") + QLatin1Char(',') +
-		              line("c", 900, 30, 124, "time limit", "ann")).toUtf8());
+		              line("c", 900, 30, 124, "time limit", "ann")
+		                  .replace(QStringLiteral("\"why\""),
+		                           QStringLiteral("\"disk\":8589930000,\"disk_of\":8589934592,\"why\""))).toUtf8());
 		script.write(QStringLiteral(",{\"id\":\"next\",\"state\":\"waiting\",\"pool\":\"tests\",\"started\":%1,"
 		                            "\"command\":[\"make\"],\"labels\":{\"session\":\"bo\"}}").arg(now - 5).toUtf8());
 		script.write("]\nRUNS\n");
@@ -495,6 +497,10 @@ int main(int argc, char **argv)
 		          tree->topLevelItem(0)->text(1) == QStringLiteral("running, long") &&
 		          tree->topLevelItem(4)->text(1) == QStringLiteral("time limit, 124"),
 		      "what runs first, and why one ended", QString::number(tree->topLevelItemCount()));
+		check(summary->text().contains(QStringLiteral("has filled its disk")) &&
+		          tree->topLevelItem(4)->text(8) == QStringLiteral("8191 of 8192 MiB") &&
+		          tree->topLevelItem(0)->text(8).isEmpty(),
+		      "a run that failed with its disk full is said", summary->text() + tree->topLevelItem(4)->text(8));
 		auto *group = dialog.findChild<QComboBox *>();
 
 		group->setCurrentIndex(group->findData(QStringLiteral("session")));

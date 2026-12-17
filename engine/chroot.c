@@ -40,6 +40,7 @@
 #include <pwd.h>
 #include <fcntl.h>
 #include <arpa/inet.h>
+#include <linux/magic.h>
 #include <linux/netlink.h>
 #include <linux/if_tun.h>
 #include <net/if.h>
@@ -59,6 +60,7 @@
 #include <sys/reboot.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
+#include <sys/vfs.h>
 #include <sys/sysmacros.h>
 #include <sys/statvfs.h>
 #include <sys/resource.h>
@@ -5266,6 +5268,17 @@ static hull_status chroot_stats(hull_core *core, hull_machine *m, hull_buf *out,
 	pthread_mutex_lock(&m->lock);
 	usage = m->spent;
 	read_all = m->started && !m->done && hull_usage_namespace(m->pid, &usage);
+	/* Its scratch, one tmpfs, so any of its places tells of all. */
+	if (read_all && m->scratch_count > 0u) {
+		struct statfs fs;
+		char          place[4400];
+
+		snprintf(place, sizeof place, "/proc/%ld/root%s", (long)m->pid, m->scratch[0]);
+		if (statfs(place, &fs) == 0 && fs.f_type == TMPFS_MAGIC) {
+			usage.disk_of = (unsigned long long)fs.f_blocks * (unsigned long long)fs.f_bsize;
+			usage.disk    = (unsigned long long)(fs.f_blocks - fs.f_bfree) * (unsigned long long)fs.f_bsize;
+		}
+	}
 	pthread_mutex_unlock(&m->lock);
 	if (!read_all)
 		return fail(error, HULL_ERR_GONE, "the machine is not running");

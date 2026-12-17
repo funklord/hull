@@ -6334,7 +6334,7 @@ static int list_runs(const options *o, int json, int all, int summary)
 	if (json)
 		printf("[");
 	else if (!summary)
-		printf("%-20s %-22s %-7s %-7s %-6s %-6s %s\n", "ID", "STATE", "TIME", "AGO", "CPU", "MEMORY", "WHAT");
+		printf("%-20s %-22s %-7s %-7s %-6s %-6s %-9s %s\n", "ID", "STATE", "TIME", "AGO", "CPU", "MEMORY", "DISK", "WHAT");
 	for (int running = 1; running >= 0; running--) {
 		unsigned ended_shown = 0u;
 
@@ -6408,6 +6408,11 @@ static int list_runs(const options *o, int json, int all, int summary)
 					printf(",\"memory\":%lld", run_number(&body, &run, "memory"));
 				else
 					printf(",\"memory\":null");
+				if (run_number(&body, &run, "disk_of") != 0)
+					printf(",\"disk\":%lld,\"disk_of\":%lld", run_number(&body, &run, "disk"),
+					       run_number(&body, &run, "disk_of"));
+				else
+					printf(",\"disk\":null,\"disk_of\":null");
 				if (memory != 0)
 					printf(",\"peak\":%lld,\"ended\":", memory);
 				else
@@ -6462,7 +6467,19 @@ static int list_runs(const options *o, int json, int all, int summary)
 					snprintf(used, sizeof used, "%lldG", memory >> 30);
 				else if (memory != 0)
 					snprintf(used, sizeof used, "%lldM", (memory + (1 << 20) - 1) >> 20);
-				printf("%-20s %-22s %-7s %-7s %-6s %-6s", id != NULL ? id : "", state, took, ago, spent, used);
+				{
+					long long disk = run_number(&body, &run, "disk");
+					long long of = run_number(&body, &run, "disk_of");
+					char      at[40] = "";
+					int       big = of >= 10ll << 30;
+
+					/* Of its scratch, the most it held and its size. */
+					if (of != 0)
+						snprintf(at, sizeof at, "%lld/%lld%c", disk >> (big ? 30 : 20), of >> (big ? 30 : 20),
+						         big ? 'G' : 'M');
+					printf("%-20s %-22s %-7s %-7s %-6s %-6s %-9s", id != NULL ? id : "", state, took, ago,
+					       spent, used, at);
+				}
 				/* Its labels, and without any its command. */
 				if (hull_access_find(&body, &run, "labels", &list)) {
 					hull_sexpr_child(&body, &list, &item);

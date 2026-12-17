@@ -7276,7 +7276,7 @@ static void add_virtiofsd(const hull_machine *m, hull_usage *usage)
  * lock, so that qemu's pid is still qemu's. */
 static hull_status qemu_stats(hull_core *core, hull_machine *m, hull_buf *out, hull_error *error)
 {
-	hull_usage usage = { 0u, 0u, 0u };
+	hull_usage usage = { 0 };
 	int        read_all;
 
 	(void)core;

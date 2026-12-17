@@ -302,6 +302,9 @@ int hull_pool_read(const char *name, hull_pool *pool)
 		field(&doc, &entry, "memory", capacity, sizeof capacity);
 		if (capacity[0] != '\0' && (pool->memory_mib = hull_size_mib(capacity)) == 0u)
 			snprintf(pool->wrong, sizeof pool->wrong, "(memory %s) is not a size", capacity);
+		field(&doc, &entry, "spare", capacity, sizeof capacity);
+		if (capacity[0] != '\0' && (pool->spare_mib = hull_size_mib(capacity)) == 0u)
+			snprintf(pool->wrong, sizeof pool->wrong, "(spare %s) is not a size", capacity);
 		field(&doc, &entry, "cpus", capacity, sizeof capacity);
 		pool->cpus = (unsigned)strtoul(capacity, &end, 10);
 		if (*end != '\0')

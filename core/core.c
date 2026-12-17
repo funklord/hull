@@ -149,6 +149,7 @@ struct slot {
 	long long        run;         /* its record (runs.h) */
 	long long        sampled;     /* when its usage was last looked at, and what that took */
 	long long        sample_cost;
+	unsigned         used_mib;    /* its memory then, as host_spare() counts it */
 	const char      *stopped_by;  /* why it was told to stop, or NULL */
 	unsigned         stops_live;  /* stop threads holding its handle, under stop_lock */
 	int                used;
@@ -2098,7 +2099,7 @@ static int adopt_one(const char *id)
 	s->kept = 0;
 	s->handle = NULL;
 	s->pool[0] = s->lease[0] = s->member[0] = '\0';
-	s->memory_mib = s->cpus = 0u;
+	s->memory_mib = s->cpus = s->used_mib = 0u;
 	if (status == HULL_ERR_GONE || status == HULL_ERR_UNSUPPORTED) {
 		fprintf(stderr, "hull core: machine %s is forgotten: %s\n", id, why);
 		unlink(path);
@@ -2678,8 +2679,37 @@ static void declared_in(const char *pool, unsigned *memory_mib, unsigned *cpus)
 		}
 }
 
+/* What the host has of memory, `*total`, and what of it a further run may
+ * take, in MiB: what the kernel calls available, less what the machines
+ * here have declared and not yet taken, as two runs asking together would
+ * each see the memory of the other free. 0, or -1 where it cannot be read. */
+static int host_spare(unsigned *total, unsigned *spare)
+{
+	FILE              *f = fopen("/proc/meminfo", "re");
+	char               line[128];
+	unsigned long long all = 0u, available = 0u, promised = 0u;
+
+	if (f == NULL)
+		return -1;
+	while (fgets(line, sizeof line, f) != NULL) {
+		if (sscanf(line, "MemTotal: %llu", &all) != 1)
+			(void)sscanf(line, "MemAvailable: %llu", &available);
+	}
+	fclose(f);
+	if (all == 0u || available == 0u)
+		return -1;
+	for (unsigned i = 0u; i < MAX_MACHINES; i++)
+		if (machines[i].used && !machines[i].exited && machines[i].memory_mib > machines[i].used_mib &&
+		    strcmp(machines[i].class_name, "hw") != 0)
+			promised += machines[i].memory_mib - machines[i].used_mib;
+	available /= 1024u;
+	*total = (unsigned)(all / 1024u);
+	*spare = available > promised ? (unsigned)(available - promised) : 0u;
+	return 0;
+}
+
 /* Whether a run's declared memory and cpus fit what the pool's budget has
- * left: 0 where a line for a person is written, in `text` if it is given. */
+ * left, and what the host has, past the pool's (spare ...): 0 where a line for a person is written, in `text` if it is given. */
 static int within_budget(const char *pool, const hull_pool *p, const want *w, char *text, size_t cap)
 {
 	unsigned memory_mib;
@@ -2697,6 +2727,22 @@ static int within_budget(const char *pool, const hull_pool *p, const want *w, ch
 			snprintf(text, cap, "%u of its %u cpus declared, and this asks %u", cpus, p->cpus,
 			         w->cpus);
 		return 0;
+	}
+	if (p->spare_mib != 0u && w->is_run && w->kind != WANT_BOARD) {
+		unsigned total;
+		unsigned spare;
+
+		if (host_spare(&total, &spare) != 0) {
+			if (text != NULL)
+				snprintf(text, cap, "what memory the host has cannot be read");
+			return 0;
+		}
+		if (spare < (unsigned long long)w->memory_mib + p->spare_mib) {
+			if (text != NULL)
+				snprintf(text, cap, "the host has %uM of memory to give, %uM of it to spare, "
+				         "and this asks %uM", spare, p->spare_mib, w->memory_mib);
+			return 0;
+		}
 	}
 	return 1;
 }
@@ -2772,6 +2818,26 @@ static int over_budget(const char *pool, const hull_pool *p, const want *w, char
 	    (p->cpus != 0u && w->cpus > p->cpus)) {
 		snprintf(why, cap, "pool %s's budget is less than the machine declares", pool);
 		return 1;
+	}
+	if (p->spare_mib != 0u) {
+		unsigned total;
+		unsigned spare;
+
+		if (broker_mode) {
+			snprintf(why, cap, "pool %s's (spare ...) is of the host that runs the machine, and a "
+			         "broker runs none", pool);
+			return 1;
+		}
+		if (w->memory_mib == 0u) {
+			snprintf(why, cap, "pool %s keeps memory of the host to spare: the machine needs its "
+			         "(memory ...)", pool);
+			return 1;
+		}
+		if (host_spare(&total, &spare) == 0 && total < (unsigned long long)w->memory_mib + p->spare_mib) {
+			snprintf(why, cap, "the host's whole memory, %uM, is less than the machine's %uM with "
+			         "pool %s's %uM to spare", total, w->memory_mib, pool, p->spare_mib);
+			return 1;
+		}
 	}
 	return 0;
 }
@@ -2983,7 +3049,7 @@ static void in_use(const char *pool, const hull_pool *p, const want *w, char *te
 			return;
 		}
 	tally(pool, p, w->kind, w->arch, 1, &used, &total);
-	if (used < total && !within_budget(pool, p, w, text, cap))
+	if ((used < total || is_unlimited(p)) && !within_budget(pool, p, w, text, cap))
 		return;
 	snprintf(text, cap, "%u of %u in use", used, total);
 }
@@ -3127,7 +3193,7 @@ static unsigned place_of(const waiting *w)
 static void say_waiting(waiting *w)
 {
 	static hull_pool p;
-	char             busy[100] = "";
+	char             busy[160] = "";
 	char             line[300];
 	int              n;
 
@@ -3404,7 +3470,7 @@ static void handle_run(client *c, uint32_t ch, const hull_sexpr_doc *body)
 				static hull_pool p;
 				want             asked = { .kind = WANT_SOFTWARE, .count = 1u, .is_run = 1,
 				                           .memory_mib = memory_mib, .cpus = cpus };
-				char             busy[100];
+				char             busy[160];
 
 				/* It has its place and neither waits nor takes another, so
 				 * a budget spent stops it here: a run past it would spend
@@ -3489,7 +3555,7 @@ static void handle_run(client *c, uint32_t ch, const hull_sexpr_doc *body)
 					wait = strtoll(text, NULL, 10);
 				free(text);
 				if (wait == 0) {
-					char busy[100];
+					char busy[160];
 
 					in_use(pool_name, &p, &asked, busy, sizeof busy);
 					snprintf(why, sizeof why, "no slot of pool %s: %s, and the run does not "
@@ -3631,6 +3697,7 @@ static void handle_run(client *c, uint32_t ch, const hull_sexpr_doc *body)
 	s->broker_end = broker_left > 0 ? monotonic_ms() + broker_left * 1000 : 0;
 	/* What a broker gave counts there, and not in this core's own pool. */
 	s->memory_mib = broker_lease[0] != '\0' ? 0u : memory_mib;
+	s->used_mib   = 0u;
 	s->cpus       = broker_lease[0] != '\0' ? 0u : cpus;
 	free(class_name);
 	/* Its arch, for what is committed of it while it runs; the host's is
@@ -4252,7 +4319,7 @@ static void handle_wake(client *c, uint32_t ch, const hull_sexpr_doc *body)
 /* What the host spends on a machine, or with `guest` what it spends inside:
  * CPU, storage io and memory, as its engine measures them. NULL, or why
  * not. */
-static const char *measure_machine(slot *s, int guest, long long values[3])
+static const char *measure_machine(slot *s, int guest, long long values[5])
 {
 	static const char *const keys[] = { "cpu", "io", "memory" };
 	static hull_error error;
@@ -4278,6 +4345,15 @@ static const char *measure_machine(slot *s, int guest, long long values[3])
 		if (!hull_msg_find(&stats, keys[i], &value) || !hull_msg_long(&stats, &value, &values[i]))
 			return "the engine's stats lack a figure";
 	}
+	values[3] = values[4] = 0;
+	{
+		hull_sexpr_form value;
+
+		if (hull_msg_find(&stats, "disk", &value))
+			(void)hull_msg_long(&stats, &value, &values[3]);
+		if (hull_msg_find(&stats, "disk_of", &value))
+			(void)hull_msg_long(&stats, &value, &values[4]);
+	}
 	return NULL;
 }
 
@@ -4290,14 +4366,17 @@ static void sample_usage(long long age)
 {
 	for (unsigned i = 0u; i < MAX_MACHINES; i++) {
 		slot     *s = &machines[i];
-		long long values[3];
+		long long values[5];
 		long long began = monotonic_ms();
 
 		if (!s->used || s->exited || s->run == 0 ||
 		    began - s->sampled < (s->sample_cost * 100 > age ? s->sample_cost * 100 : age))
 			continue;
-		if (measure_machine(s, 0, values) == NULL)
-			hull_runs_usage(s->run, values[0], values[2]);
+		if (measure_machine(s, 0, values) == NULL) {
+			hull_runs_usage(s->run, values[0], values[2], values[3], values[4]);
+			/* Its scratch is memory too. */
+			s->used_mib = (unsigned)((values[2] + values[3]) >> 20);
+		}
 		s->sampled = monotonic_ms();
 		s->sample_cost = s->sampled - began;
 	}
@@ -4311,7 +4390,7 @@ static void handle_stats(client *c, uint32_t ch, const hull_sexpr_doc *body)
 	slot           *s = named(c, ch, body);
 	hull_sexpr_form value;
 	hull_msg        m = { 0 };
-	long long       values[3];
+	long long       values[5];
 	const char     *why;
 
 	if (s == NULL)
@@ -5020,7 +5099,7 @@ static void handle_lease_ask(client *c, uint32_t ch, const hull_sexpr_doc *body)
 	if (ahead_of(pool, &asked, since) > 0u ||
 	    !pick(pool, &p, &asked, since, picked, &picked_count)) {
 		if (wait == 0) {
-			char busy[100];
+			char busy[160];
 
 			in_use(pool, &p, &asked, busy, sizeof busy);
 			snprintf(why, sizeof why, "no slot of pool %s: %s, and the lease does not wait",

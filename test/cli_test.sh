@@ -1355,7 +1355,8 @@ expect 125 'no such machine' "$hull" exec nobody /probe
 cases=$((cases + 1))
 timeout -s KILL 1 "$hull" exec execd /probe say exec wait > /dev/null 2>&1
 sleep 0.5
-count=$(ps -eo args= | grep -c '^/probe ')
+# The machine's own and this one's alone: another suite's are /probe too.
+count=$(ps -eo args= | grep -Ec '^/probe (wait|say exec wait)$')
 [ "$count" = 1 ] || fail "a command outlived the frontend that ran it" "$(ps -eo pid=,args= | awk '$2 == "/probe"')"
 # A command ends with its machine, and its frontend hears so: 137, the
 # SIGKILL it got as the helper went. The core first said nothing, and the
@@ -2919,6 +2920,13 @@ if grep -q "^$(id -un):" /etc/subuid 2> /dev/null && command -v newuidmap > /dev
 	from_root 0 "^read= *0 +$(id -u) +1\$" -f "$root/strangerro.conf"
 	from_root 0 "^read= *2000 +$(id -u) +1\$" -f "$root/strangerrw.conf"
 fi
+# What its scratch holds is in its run's record: the size given, and 5 MiB
+# written being 5 of it, once the core has looked, which it does a second
+# in and when asked.
+printf '(machine (source "dir:/") (hostname "disked") (network none) (security (readonly_root true)) (scratch (size "16M") (paths "/tmp")) (command "/bin/sh" "-c" "head -c 5242880 /dev/zero > /tmp/x; echo written; sleep 4"))\n' > "$root/disked.conf"
+from_root 0 '^written$' -f "$root/disked.conf"
+expect 0 '^disked +0 .* 5/16M +' "$hull" runs
+expect 0 '"id":"disked".*"disk":5[0-9]+,"disk_of":16777216,' "$hull" runs --json
 # (needs ...): what the host must have for a run on its own /, 69 with what
 # it lacks, by kind; with any other root, whose tools are its own, refused.
 needs() { printf '(machine (source "%s") (hostname "needs") (network none) (security (readonly_root true)) (needs %s) (command "/bin/echo" "ran"))\n' "$1" "$2" > "$root/needs.conf"; }
@@ -4031,7 +4039,9 @@ expect 0 '^default +1 +1 +0$' "$hull" pool ls
 expect 75 'no slot of pool default: 1 of 1 in use' "$hull" run --no-wait -f "$root/pdefault2.conf"
 wait "$pdefault" 2>/dev/null
 expect 0 '^ran$' "$hull" run --no-wait -f "$root/pdefault2.conf"
-cat > "$root/home/.config/hull/pools.conf" <<'CONF'
+# What the host has but 8 MiB: more than it has available, whatever runs.
+spare_full=$(awk '/^MemTotal/ { print int($2 / 1024) - 24 }' /proc/meminfo)
+cat > "$root/home/.config/hull/pools.conf" <<CONF
 (pools
   (tmix (capacity 1)
         (members (slot "gpu" (priority -1)) (slot "plain" (priority 5))))
@@ -4043,7 +4053,10 @@ cat > "$root/home/.config/hull/pools.conf" <<'CONF'
   (tboth (members (slot "both" (by_name true) (priority 1))))
   (tword (members (slot "word" (by_name maybe))))
   (tend (capacity 1))
-  (tbudget (capacity 4) (memory "1G") (cpus 3)))
+  (tbudget (capacity 4) (memory "1G") (cpus 3))
+  (tspare (spare "64M"))
+  (tfull (spare "${spare_full}M"))
+  (thuge (spare "900000G")))
 CONF
 expect 0 '^plain +slot +- +5 +free +-$' "$hull" pool ls tmix
 expect 0 '^gpu +slot +- +-1 +free +-$' "$hull" pool ls tmix
@@ -4243,6 +4256,21 @@ conf phuge '(pool "tbudget") (hostname "phuge") (memory "2G") (cpus 1) (command 
 conf pnone '(pool "tbudget") (hostname "pnone") (command "/probe" "say" "ran")'
 expect 125 'pool tbudget.s budget is less than the machine declares' "$hull" run -f "$root/phuge.conf"
 expect 125 'the machine needs its \(memory ...\) and \(cpus ...\)' "$hull" run -f "$root/pnone.conf"
+# The host's own memory, (spare ...), the pool otherwise the limit of nothing:
+# a run the host has room for goes; where the host has not what is to be
+# spared now, 75, or a wait that says so; more than the host ever has, or a
+# run that does not say what it takes, is refused.
+conf pspare '(pool "tspare") (hostname "pspare") (memory "16M") (command "/probe" "say" "ran")'
+conf pfull '(pool "tfull") (hostname "pfull") (memory "16M") (command "/probe" "say" "ran")'
+conf pnever '(pool "thuge") (hostname "pnever") (memory "16M") (command "/probe" "say" "ran")'
+conf punsaid '(pool "tspare") (hostname "punsaid") (command "/probe" "say" "ran")'
+expect 75 'no slot of pool tfull: the host has [0-9]+M of memory to give, [0-9]+M of it to spare, and this asks 16M' \
+	"$hull" run --no-wait -f "$root/pfull.conf"
+expect 75 'waiting for a slot of pool tfull: the host has' "$hull" run --wait 1s -f "$root/pfull.conf"
+expect 125 "the host's whole memory, [0-9]+M, is less than the machine's 16M with pool thuge's" "$hull" run -f "$root/pnever.conf"
+expect 125 'pool tspare keeps memory of the host to spare: the machine needs its \(memory' "$hull" run -f "$root/punsaid.conf"
+# Past its pool: what stops it then, if anything, is this host's cgroup.
+refute 'no slot of pool|the host has|keeps memory' "$hull" run --no-wait -f "$root/pspare.conf"
 # --json: the same records as an array, read back by a JSON parser.
 jsoned=$(timeout 20 "$hull" reserve tmix --member gpu --for 1h)
 cases=$((cases + 1))
