@@ -19,6 +19,8 @@ mkdir -p "$dir"
 # machine and client.
 XDG_RUNTIME_DIR=$(cd "${BUILD_DIR:?}" && pwd)/test/run
 export XDG_RUNTIME_DIR
+# No core of a host's keeper: what is refused without one is tested here.
+export HULL_KEEPER=
 export HULL_CORE_IDLE=1
 # No daemon: the core this suite starts reaches no docker, so that its gc
 # looks at nothing of the account's.

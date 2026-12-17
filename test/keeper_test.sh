@@ -1,0 +1,105 @@
+#!/bin/sh
+# keeper_test.sh HULL: debian/hull.init and `hull keeper` (cli/keeper.c,
+# project.md section 4.10), under names of its own beside an installed one:
+# a core started in the user's cgroup, a machine's limits held there, a
+# keeper restarted under a running machine, a stop that leaves nothing, and
+# who it refuses. Wants sudo without a password, cgroup v2 and no systemd,
+# and is skipped, saying so, without them. Everything it starts ends by
+# itself or is stopped by the trap.
+set -u
+hull=$(cd "$(dirname "$1")" && pwd)/$(basename "$1")
+root=$(cd "$(dirname "$0")/.." && pwd)
+cases=0
+failures=0
+if ! sudo -n true 2> /dev/null || [ ! -e /sys/fs/cgroup/cgroup.controllers ] || [ -d /run/systemd/system ] ||
+   [ "$(id -u)" = 0 ]; then
+	echo "keeper_test: skipped: it wants a user with sudo without a password, cgroup v2 and no systemd"
+	exit 0
+fi
+id=$(id -u)
+name=hull-test-$$
+group=/sys/fs/cgroup/$name
+dir=$(mktemp -d "${TMPDIR:-/tmp}/hull-keeper.XXXXXX") || exit 1
+export XDG_RUNTIME_DIR="$dir/run" HULL_CORE_IDLE=1 HULL_KEEPER="/run/$name/$id/keeper.sock"
+mkdir "$dir/run"
+id -un > "$dir/users"
+sed -e "s#^program=.*#program=$hull#; s#^users=.*#users=$dir/users#; s#^run=.*#run=/run/$name#; s#\$top/hull#\$top/$name#g" \
+	"$root/debian/hull.init" > "$dir/init"
+
+clean() {
+	trap - EXIT
+	sudo -n sh "$dir/init" stop
+	tries=0
+	while pgrep -u "$id" -f "^$hull core|^hull core" > "$dir/cores" && [ "$tries" -lt 50 ] &&
+	      grep -qs "$name" $(sed 's#.*#/proc/&/cgroup#' "$dir/cores"); do
+		sleep 0.2
+		tries=$((tries + 1))
+	done
+	sudo -n find "$group" -depth -type d -exec rmdir {} + 2> /dev/null
+	sudo -n rm -rf "/run/${name:?}"
+	rm -rf "${dir:?}"
+}
+trap clean EXIT
+trap 'exit 1' INT TERM
+
+fail() {
+	failures=$((failures + 1))
+	printf 'FAIL: %s\n' "$1"
+	printf '%s\n' "$2" | sed 's/^/    /'
+}
+check() { # WHAT TEXT PATTERN
+	cases=$((cases + 1))
+	printf '%s\n' "$2" | grep -Eq -- "$3" || fail "$1" "$2"
+}
+conf() { # NAME LIMITS SCRIPT
+	printf '(machine (source "dir:/") (hostname "%s") (network none) (security (readonly_root true)) %s (scratch (size "32M") (paths "/tmp")) (command "/bin/sh" "-c" "%s"))\n' \
+		"$1" "$2" "$3" > "$dir/$1.conf"
+}
+run() { timeout 30 "$hull" run -f "$dir/$1.conf" 2>&1; }
+log() { sudo -n cat "/run/$name/$id.log"; }
+
+conf where '(memory "64M") (processes 20) (cpus 2)' 'cat /proc/self/cgroup'
+conf eats '(memory "64M")' 'head -c 200000000 /dev/zero | tail -c 200000000 > /dev/null; echo past'
+conf slow '(memory "64M")' 'sleep 4; echo went on'
+
+out=$(sudo -n sh "$dir/init" start 2>&1; echo "status $?"; sudo -n sh "$dir/init" start 2>&1; echo "again $?"; sh "$dir/init" status)
+check "the service starts" "$out" '^status 0$'
+check "and started again is as it was" "$out" '^again 0$'
+check "and says whose keeper runs" "$out" "^hull: $(id -un): keeper [0-9]+\$"
+check "doctor finds it" "$(timeout 30 "$hull" doctor 2> /dev/null)" "memory limits: cgroup v2, the core started in the user's own"
+check "a machine is below the user's cgroup" "$(run where)" "^0::/$name/$id/core-[0-9]+/hull-[0-9]+\$"
+check "its memory is held to" "$(run eats)" "killed at the machine's \\(memory"
+
+run slow > "$dir/slow.out" &
+slow=$!
+sleep 1
+sudo -n sh "$dir/init" restart
+wait $slow
+check "a machine goes on under a keeper started anew" "$(cat "$dir/slow.out")" '^went on$'
+sleep 3
+check "whose cores get cgroups no other had" "$(run where)" "^0::/$name/$id/core-[2-9]/"
+sleep 3
+left=$(find "$group/$id" -mindepth 1 -type d)
+check "an ended core's cgroup goes, an earlier keeper's too" "$left" "^$group/$id/keeper\$"
+check "and nothing else is there" "$(printf '%s\n' "$left" | wc -l)" '^1$'
+
+# From inside a machine that sees the socket, the user's own uid: refused,
+# as that core would be outside the machine.
+mkdir "$dir/in"
+cp "$dir/where.conf" "$dir/in"
+printf '(machine (source "dir:/") (hostname "inside") (network none) (security (readonly_root true)) (volumes (volume (host "%s") (guest "/mnt") (mode rw))) (env (HULL_KEEPER "%s") (XDG_RUNTIME_DIR "/mnt")) (command "/bin/sh" "-c" "timeout 5 %s run -f /mnt/where.conf; :"))\n' \
+	"$dir/in" "$HULL_KEEPER" "$hull" > "$dir/inside.conf"
+run inside > /dev/null
+check "a process in a machine is refused" "$(log)" 'left to its asker: it is in namespaces of its own'
+sleep 3
+(ulimit -c 0; ulimit -Sn 64; run where > /dev/null)
+check "lower limits are the asker's" "$(log | tail -n 1)" 'info: core [0-9]+ started'
+HULL_KEEPER='' XDG_RUNTIME_DIR="$dir/in" run where > "$dir/none.out"
+check "with no keeper a limit is refused as before" "$(cat "$dir/none.out")" 'nor a cgroup of hull.s own'
+out=$(sudo -n sh "$dir/init" stop 2>&1; echo "status $?"; sh "$dir/init" status)
+check "it stops" "$out" '^status 0$'
+check "and says so" "$out" 'no keeper$'
+: > "$dir/users"
+check "nobody named, it does nothing" "$(sudo -n sh "$dir/init" start 2>&1; echo "status $?"; sh "$dir/init" status)" 'names nobody$'
+echo "keeper_test: $cases cases, $failures failed"
+[ "$failures" = 0 ]

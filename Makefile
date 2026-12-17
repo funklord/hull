@@ -127,7 +127,7 @@ ENGINE_OBJS = $(BUILD_DIR)/engine/docker.o $(BUILD_DIR)/engine/qemu.o \
               $(BUILD_DIR)/engine/storefs.o $(BUILD_DIR)/engine/writeback.o \
               $(BUILD_DIR)/engine/display.o
 CLI_OBJS    = $(BUILD_DIR)/cli/hull.o $(BUILD_DIR)/cli/runtime.o $(BUILD_DIR)/cli/doctor.o \
-              $(BUILD_DIR)/cli/import.o $(BUILD_DIR)/cli/yaml.o $(BUILD_DIR)/cli/export.o $(BUILD_DIR)/cli/disk.o $(BUILD_DIR)/cli/kernel_fetch.o $(BUILD_DIR)/cli/vbox_fetch.o $(BUILD_DIR)/cli/esp_fetch.o $(BUILD_DIR)/cli/86box_fetch.o $(BUILD_DIR)/cli/setup.o $(BUILD_DIR)/cli/vbox_host.o $(BUILD_DIR)/cli/vagrant.o $(BUILD_DIR)/cli/vmconf.o $(BUILD_DIR)/cli/dial.o \
+              $(BUILD_DIR)/cli/import.o $(BUILD_DIR)/cli/yaml.o $(BUILD_DIR)/cli/export.o $(BUILD_DIR)/cli/disk.o $(BUILD_DIR)/cli/kernel_fetch.o $(BUILD_DIR)/cli/vbox_fetch.o $(BUILD_DIR)/cli/esp_fetch.o $(BUILD_DIR)/cli/86box_fetch.o $(BUILD_DIR)/cli/setup.o $(BUILD_DIR)/cli/vbox_host.o $(BUILD_DIR)/cli/vagrant.o $(BUILD_DIR)/cli/vmconf.o $(BUILD_DIR)/cli/dial.o $(BUILD_DIR)/cli/keeper.o \
               $(BUILD_DIR)/cli/sshd_fetch.o $(BUILD_DIR)/cli/sources_fetch.o \
               $(BUILD_DIR)/cli/bootdriver.o
 # Section 3's optional store, which only the commands that name it use.
@@ -456,7 +456,7 @@ TEST_BINS = $(BUILD_DIR)/test/sexpr_test $(BUILD_DIR)/test/framing_test \
 CPPFLAGS += -I. -Isexpr -Iagent -Ispec -Iplan -Iengine -Istore -Ioci -Icli -Icore -I$(GEN_DIR) -I$(SITU_RUNTIME)
 
 .PHONY: esp-qemu-lora check-tsan qemu-emmc
-.PHONY: all install uninstall deb deb-clean screenshots gui check-gui kernel limine nss root install-root check check-docker check-pc check-android check-cuttlefish check-hw check-broker check-broker-wire check-virtiofs check-images check-legacy check-windows kernel-check kernel-cves check-remote check-qemu check-screen check-86box check-arm64-host check-riscv64-host check-s390x-host check-ppc64le-host check-root check-systemd check-vfio check-disk check-usb check-usbredir check-vhost vhost-device dosemu2 cross-ppc64le qemu-ppc check-board check-sanitize sanitize-run check-fuzz check-flip check-line check-nes hull-nes mesen-core apple2-core hull-apple2 check-apple2 install-apple2 hull-genesis genesis-core check-genesis install-genesis hull-32x picodrive-core test vectors style style-source style-tool style-docs contract hooks clean help install-nss install-nes install-apparmor FORCE
+.PHONY: all install uninstall deb deb-clean screenshots gui check-gui kernel limine nss root install-root check check-docker check-pc check-android check-cuttlefish check-hw check-broker check-broker-wire check-virtiofs check-images check-legacy check-windows kernel-check kernel-cves check-remote check-keeper check-qemu check-screen check-86box check-arm64-host check-riscv64-host check-s390x-host check-ppc64le-host check-root check-systemd check-vfio check-disk check-usb check-usbredir check-vhost vhost-device dosemu2 cross-ppc64le qemu-ppc check-board check-sanitize sanitize-run check-fuzz check-flip check-line check-nes hull-nes mesen-core apple2-core hull-apple2 check-apple2 install-apple2 hull-genesis genesis-core check-genesis install-genesis hull-32x picodrive-core test vectors style style-source style-tool style-docs contract hooks clean help install-nss install-nes install-apparmor FORCE
 
 # The software: hull, and the agent its vm and emu engines boot. The NSS
 # module is a helper beside it, which nothing in hull needs to run and
@@ -656,6 +656,7 @@ help:
 	@echo '  check-windows Windows 11'"'"'s evaluation installed by hull setup windows, then ssh'
 	@echo '  check-images  published images and a compose project, on chroot and a vm'
 	@echo '  check-remote  hull -H over a private sshd on 127.0.0.1'
+	@echo '  check-keeper  the boot service for a user'"'"'s cgroup, with sudo'
 	@echo '  check-hw      a board: private sshds power hooks start, and a hull vm'
 	@echo '  check-broker  a pool between two users, over a real sshd'
 	@echo '  check-virtualbox  hull run on VirtualBox, inside a vm, as the user'
@@ -1681,6 +1682,11 @@ check-virtualbox: $(HULL) $(AGENT_BIN) $(PROBE)
 
 check-remote: $(HULL) $(AGENT_BIN) $(PROBE)
 	BUILD_DIR='$(BUILD_DIR)' sh test/remote_test.sh '$(HULL)' '$(PROBE)' '$(wildcard $(GUI_BIN))'
+
+# The boot service that starts a user's core in a cgroup of theirs, under
+# names of its own; with sudo, and skipped without.
+check-keeper: $(HULL)
+	sh test/keeper_test.sh '$(HULL)'
 
 # Serial lines (project.md section 8, Lines): the core's relay, a vm's
 # 16550 on it, outside software on the line's socket, two vms on a line.

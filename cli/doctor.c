@@ -30,6 +30,7 @@
 
 #include "builtin.h"
 #include "doctor.h"
+#include "keeper.h"
 #include "kernel.h"
 #include "sshd.h"
 #include "vbox.h"
@@ -222,6 +223,10 @@ static void cgroups(void)
 			return;
 		}
 	}
+	if (hull_keeper_there()) {
+		line("ok", "cpu and memory limits", "cgroup v2, the core started in the user's own by hull's boot service");
+		return;
+	}
 	if (user_manager()) {
 		line("ok", "cpu and memory limits", "cgroup v2, by a scope of the user's systemd");
 		return;
@@ -235,8 +240,8 @@ static void cgroups(void)
 	     "refused unless the user's systemd gives it a scope; a vm's hold, being qemu's own");
 	fix("systemd's user@.service delegates it at login; without systemd, pam_cgfs "
 	    "(apt install libpam-cgfs) in the session's PAM stack does, for a login or an ssh session");
-	fix("for a service with no login, its init script makes a cgroup, chowns it to the user, "
-	    "and starts the service in it");
+	fix("or without systemd, the user's name in /etc/hull/users and, as root, "
+	    "`/etc/init.d/hull restart`, hull's package's: it needs no login");
 }
 
 static void ports(void)

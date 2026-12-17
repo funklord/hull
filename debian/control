@@ -10,7 +10,7 @@ Rules-Requires-Root: no
 
 Package: hull
 Architecture: any
-Depends: ${shlibs:Depends}, ${misc:Depends}
+Depends: ${shlibs:Depends}, ${misc:Depends}, procps
 Recommends: qemu-system-x86, qemu-utils, passt, uidmap, virtiofsd
 Suggests: hull-gui
 Description: runs one machine spec as a container, a VM or an emulation

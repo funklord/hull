@@ -1,0 +1,128 @@
+#!/bin/sh
+### BEGIN INIT INFO
+# Provides:          hull
+# Required-Start:    $local_fs $remote_fs
+# Required-Stop:     $local_fs $remote_fs
+# Should-Start:      cgroups cgroupfs-mount elogind
+# Default-Start:     2 3 4 5
+# Default-Stop:      0 1 6
+# Short-Description: A cgroup for each hull user's core
+# Description:       Each user named in /etc/hull/users, one to a line, gets a
+#                    cgroup of their own and a process of theirs in it that
+#                    starts their hull core there, so that a machine's memory,
+#                    cpus and processes can be limited without root.
+### END INIT INFO
+
+# Does nothing without /etc/hull/users, and nothing under systemd, whose
+# user manager gives a scope. Stopping it ends no core and no machine.
+
+PATH=/usr/sbin:/usr/bin:/sbin:/bin
+program=/usr/libexec/hull/hull
+users=/etc/hull/users
+top=/sys/fs/cgroup
+run=/run/hull
+
+[ -x "$program" ] || exit 0
+
+pid_of() { # USER-ID: the keeper's pid where it runs, runuser its parent
+	pgrep -o -u "$1" -xf "$program keeper $run/$1"
+}
+
+start_user() { # NAME
+	if ! id=$(id -u "$1" 2> /dev/null); then
+		echo "hull: $users: no user $1" >&2
+		return 1
+	fi
+	[ "$id" != 0 ] || { echo "hull: $users: root needs no keeper" >&2; return 1; }
+	[ -z "$(pid_of "$id")" ] || return 0
+	group=$(id -g "$1")
+	mkdir -p "$run/$id" "$top/hull/$id/keeper" || return 1
+	echo "+cpu +memory +pids" > "$top/hull/cgroup.subtree_control" || return 1
+	chown "$id:$group" "$run/$id" && chmod 0700 "$run/$id" || return 1
+	for at in "$top/hull/$id" "$top/hull/$id/keeper"; do
+		chown "$id:$group" "$at" "$at/cgroup.procs" "$at/cgroup.subtree_control" "$at/cgroup.threads" || return 1
+	done
+	# Into the cgroup as root, then the user, by runuser: the groups and
+	# the limits.conf of a login, and no login's session.
+	sh -c 'echo 0 > "$1/cgroup.procs" && cd / &&
+		exec setsid runuser -u "$2" -- "$3" keeper "$4"' hull-keeper \
+		"$top/hull/$id/keeper" "$1" "$program" "$run/$id" \
+		< /dev/null > "$run/$id.log" 2>&1 &
+	tries=0
+	until [ -S "$run/$id/keeper.sock" ] || [ "$tries" -ge 50 ]; do
+		sleep 0.1
+		tries=$((tries + 1))
+	done
+	[ -S "$run/$id/keeper.sock" ] && return 0
+	echo "hull: no keeper for $1: $(tail -n 1 "$run/$id.log" 2> /dev/null)" >&2
+	return 1
+}
+
+start() {
+	[ -s "$users" ] || return 0
+	[ ! -d /run/systemd/system ] || return 0
+	# elogind mounts it where no init script does, and neither need be here.
+	if [ -d "$top" ] && ! grep -q " $top cgroup2\{0,1\} " /proc/mounts && [ ! -e "$top/cgroup.controllers" ]; then
+		mount -t cgroup2 -o nosuid,nodev,noexec,nsdelegate cgroup2 "$top" 2> /dev/null
+	fi
+	if [ ! -e "$top/cgroup.controllers" ]; then
+		echo "hull: no cgroup v2 at $top" >&2
+		return 1
+	fi
+	mkdir -p "$run" "$top/hull" && chmod 0755 "$run" || return 1
+	echo "+cpu +memory +pids" > "$top/cgroup.subtree_control" || return 1
+	failed=0
+	while read -r name rest; do
+		case $name in
+		'' | '#'*) ;;
+		*) start_user "$name" < /dev/null || failed=1 ;;
+		esac
+	done < "$users"
+	return $failed
+}
+
+stop() {
+	for dir in "$run"/*/; do
+		[ -d "$dir" ] || continue
+		id=$(basename "$dir")
+		pid=$(pid_of "$id")
+		if [ -n "$pid" ]; then
+			kill "$pid"
+			tries=0
+			while [ -e "/proc/$pid" ] && [ "$tries" -lt 50 ]; do
+				sleep 0.1
+				tries=$((tries + 1))
+			done
+		fi
+	done
+}
+
+status() {
+	all=0
+	any=1
+	while read -r name rest; do
+		case $name in
+		'' | '#'*) continue ;;
+		esac
+		any=0
+		if pid=$(pid_of "$(id -u "$name" 2> /dev/null)") && [ -n "$pid" ]; then
+			echo "hull: $name: keeper $pid"
+		else
+			echo "hull: $name: no keeper"
+			all=3
+		fi
+	done 2> /dev/null < "$users"
+	[ "$any" = 0 ] || { echo "hull: $users names nobody"; return 3; }
+	return $all
+}
+
+case $1 in
+start) start ;;
+stop) stop ;;
+restart | force-reload) stop; start ;;
+status) status ;;
+*)
+	echo "usage: $0 {start|stop|restart|force-reload|status}" >&2
+	exit 2
+	;;
+esac

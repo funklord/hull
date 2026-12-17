@@ -78,3 +78,8 @@ override_dh_fixperms:
 	dh_fixperms
 	chmod 0644 debian/hull-nes/usr/libexec/hull/MesenCore.so \
 	    debian/hull-apple2/usr/libexec/hull/applewin_libretro.so
+
+# A keeper that cannot start costs limits and no more, and is said: never
+# a failed install.
+override_dh_installinit:
+	dh_installinit --error-handler=true

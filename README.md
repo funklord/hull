@@ -262,8 +262,10 @@ where nothing else is available, since it needs only user namespaces.
 - Host devices with `(devices …)`, bound in by their nodes, at the host's
   own timing.
 - `cpus` and `memory` as ceilings, by a systemd scope from the user's
-  manager, or with no systemd in a cgroup delegated to the user; where
-  there is neither, `hull doctor` names the fix.
+  manager, or with no systemd in a cgroup of the user's own, which the
+  package's boot service gives each user named in `/etc/hull/users`
+  (one to a line, then `/etc/init.d/hull restart` as root). Where there
+  is neither, such a machine is refused, and `hull doctor` names the fix.
 - Nested namespaces work inside it: `unshare -rn` and rootless tools run
   in a machine.
 - A foreign architecture's tree, `(arch arm64)` (or arm, riscv64,

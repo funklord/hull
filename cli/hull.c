@@ -78,6 +78,7 @@
 #include "setup.h"
 #include "import.h"
 #include "dial.h"
+#include "keeper.h"
 #include "line.h"
 #include "matrix.h"
 #include "names.h"
@@ -2179,6 +2180,9 @@ static void start_core(void)
 	if (!runtime_path(dir, sizeof dir, "") || !runtime_path(log, sizeof log, "core.log"))
 		return;
 	mkdir(dir, 0700);
+	/* In the user's own cgroup where the host gives them one. */
+	if (hull_keeper_ask(log))
+		return;
 	child = fork();
 	if (child == 0) {
 		if (fork() == 0) {
@@ -11594,6 +11598,8 @@ int main(int argc, char **argv)
 		return broker_dial(argc, argv);
 	if (strcmp(command, "broker-settle") == 0 && argc == 3)
 		return broker_settle(argv[2]);
+	if (strcmp(command, "keeper") == 0 && argc == 3)
+		return hull_keeper_run(argv[2]);
 	if (strcmp(command, "core") == 0 && argc == 2)
 		return hull_core_run(host_arch());
 	if (strcmp(command, "ps") == 0 && argc == 2)
