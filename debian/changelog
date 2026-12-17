@@ -1,3 +1,17 @@
+hull (0.90-041) unstable; urgency=medium
+
+  * hull -H HOST no longer has that host's core replaced by every command,
+    2.5 s and many ssh logins each, which had its sshd refuse this address;
+    every command to a host shares one connection. Both ends want this.
+  * A run on a host that is off ends 69 within ten seconds.
+  * hull runs and hull-gui's Runs show CPU, memory and what waits for a pool;
+    `hull runs --summary` is a line for a status bar.
+  * A machine whose end left something on the host says so and is no success.
+  * (user ...) on the host's own /, read-only, is a uid of your subordinate
+    range and not you.
+
+ -- Nabeel Sowan <nabeel@vibes.se>  Thu, 17 Dec 2026 03:26:15 +0100
+
 hull (0.90-040) unstable; urgency=medium
 
   * hull-gui's Pools menu has Runs: a window of what runs here and on other
