@@ -1,3 +1,20 @@
+hull (0.90-047) unstable; urgency=medium
+
+  * hull up and hull build take Dockerfiles as most are written: COPY of a
+    directory over one that is there, and of a file into one; ENV with quotes
+    and with $PATH; RUN with several --mount options; an ENTRYPOINT without the
+    base image's CMD. A volume filled from its image has its files' owners.
+    Docker's own examples run, databases and all.
+  * Sensors, a clock, an EEPROM and a display on a board's I2C bus, (i2c ...);
+    hull exec ID -- i2c sets what they measure and shows what is drawn.
+  * An ESP32-S3 has WiFi.
+  * hull exec ID -- power_cut N: the power goes in the middle of the Nth write
+    of a board's flash from then, and comes back.
+  * An ESP32-C6's software reset resets it.
+  * On a terminal, hull-gui no longer stops answering after a message box.
+
+ -- Nabeel Sowan <nabeel@vibes.se>  Thu, 17 Dec 2026 23:01:36 +0100
+
 hull (0.90-046) unstable; urgency=medium
 
   * An ESP32-C6 has WiFi: it joins (wifi (ssid "S") (password "P")), by WPA2
