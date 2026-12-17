@@ -118,9 +118,11 @@ static int dial_with(const hull_dial_target *remote, const char *command, int ba
 			argv[n++] = control_path;
 			argv[n++] = "-oControlPersist=60";
 		}
+		/* A host that is off says nothing, and TCP waits two minutes for
+		 * it: a caller with another to try wants to know. */
+		argv[n++] = "-oConnectTimeout=10";
 		if (batch) {
 			argv[n++] = "-oBatchMode=yes";
-			argv[n++] = "-oConnectTimeout=15";
 			argv[n++] = "-oServerAliveInterval=15";
 			argv[n++] = "-oServerAliveCountMax=3";
 		}
@@ -180,6 +182,7 @@ int hull_dial_exec_command(const hull_dial_target *remote, const char *command)
 		ssh[n++] = control_path;
 		ssh[n++] = "-oControlPersist=60";
 	}
+	ssh[n++] = "-oConnectTimeout=10";
 	if (remote->port[0] != '\0') {
 		ssh[n++] = "-p";
 		ssh[n++] = (char *)remote->port;

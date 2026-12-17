@@ -114,6 +114,30 @@ expect 2 'no host' "$hull" -H ssh:// ps
 expect 2 'not a number' "$hull" -H ssh://h:x ps
 expect 2 'Connection refused' "$hull" -H ssh://127.0.0.1:1 ps
 
+# A run there says the host was not to be had by a status of its own, 69,
+# for a caller with another: refused at once, and within its ten seconds
+# where the host takes the connection and says nothing, as one that is off
+# says nothing.
+expect 69 'Connection refused' "$hull" -H ssh://127.0.0.1:1 run -f "$root/here/hull.conf"
+timeout 60 python3 -c '
+import socket, sys, time
+s = socket.socket()
+s.bind(("127.0.0.1", 0))
+s.listen(4)
+print(s.getsockname()[1], flush=True)
+time.sleep(50)' > "$root/mute.port" &
+mute=$!
+n=0
+until [ -s "$root/mute.port" ] || [ "$n" -ge 50 ]; do
+	sleep 0.1
+	n=$((n + 1))
+done
+began=$(date +%s)
+expect 69 '' "$hull" -H "ssh://127.0.0.1:$(cat "$root/mute.port")" run -f "$root/here/hull.conf"
+cases=$((cases + 1))
+[ $(($(date +%s) - began)) -le 20 ] || fail 'a host that says nothing held a run too long' "$(($(date +%s) - began)) s"
+kill "$mute" 2> /dev/null
+
 expect 0 '^ID' "$hull" -H "$url" ps
 cases=$((cases + 1))
 [ -S "$far/hull/core.sock" ] || fail 'a core was started at the far end' "$(ls -la "$far")"

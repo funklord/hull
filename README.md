@@ -1079,6 +1079,18 @@ wait $!
 The command's output, errors and status are `hull run`'s here, and where
 `hull run` is killed the machine there goes with it.
 
+**The first host with room:** with a pool of the same name on each, its
+capacity what that host should carry at once, `--no-wait` ends a run 75
+where the pool is full, and a host that cannot be reached is 69 within
+about ten seconds, so a caller tries the next:
+
+```
+for host in nas ml350; do
+        hull -H "ssh://$host" run --no-wait -f run.conf; status=$?
+        [ "$status" = 75 ] || [ "$status" = 69 ] || break
+done
+```
+
 ## A window, or the same on a terminal
 
 ![hull-gui listing three machines -- board and winxp on qemu-pc, web on chroot -- with web's plan in the Details tab: each field of its hull.conf and whether the engine runs it natively or emulates it](doc/screenshot/hull-gui.png)

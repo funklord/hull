@@ -140,6 +140,11 @@ static int refused_status(const char *reason)
 	return strncmp(reason, "no slot of pool ", 16u) == 0 ? 75 : 125;
 }
 
+/* A run whose core could not be had: 69, EX_UNAVAILABLE, where that is
+ * another host's, which is off or not let in, so that a caller with a
+ * second host tries it; here 125. */
+static int no_core_status(void);
+
 static void usage(FILE *out)
 {
 	fputs("usage: hull plan [-f FILE] [--backend B] [--accept TOKEN]... [--explain]"
@@ -2114,6 +2119,11 @@ static int runtime_path(char *out, size_t cap, const char *leaf)
 
 static int dial_local(void);
 
+static int no_core_status(void)
+{
+	return remote_given ? 69 : 125;
+}
+
 /* The local core, or with -H the far one through ssh. */
 static int dial_core(void)
 {
@@ -3777,7 +3787,7 @@ static int run_all(options *o, const hull_registry *registry, hull_spec *spec, u
 			hull_msg_free(&requests[i]);
 			hull_msg_free(&probes[i]);
 		}
-		return 125;
+		return no_core_status();
 	}
 
 	hold_interrupts(&waiting);
@@ -4235,7 +4245,7 @@ static int run(options *o, const hull_registry *registry, const char *name)
 	sigaction(SIGTERM, &action, NULL);
 	if (connect_core(&wire, 1) != 0) {
 		hull_msg_free(&request);
-		return 125;
+		return no_core_status();
 	}
 	if (request.failed || hull_wire_send(wire.fd, &request) != 0) {
 		fprintf(stderr, "hull: the run could not be sent\n");
