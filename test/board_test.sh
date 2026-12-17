@@ -456,8 +456,8 @@ if [ -n "${LORA_QEMU:-}" ] && [ -n "${esp:-}" ] && [ -L "$root/cache/hull/${esp#
 	# no command line.
 	joins_wpa() {
 		run=$root/${4:-run-lora}
-		printf '(machine (backend pc) (hostname "%s") (source "image:./%s") (network nat) (tuning (pc (machine %s) (wifi (ssid "home net") (password "correct, \\"horse")) (icount 3))))\n' \
-			"$1" "$3" "$2" > "$root/$1.conf"
+		printf '(machine (backend pc) (hostname "%s") (source "image:./%s") (network nat) %s(tuning (pc (machine %s) (wifi (ssid "home net") (password "correct, \\"horse")) (icount 3))))\n' \
+			"$1" "$3" "${7:+(memory \"$7\") }" "$2" > "$root/$1.conf"
 		(cd "$root" && XDG_RUNTIME_DIR=$run XDG_DATA_HOME=${6:-$root/data} HULL_ESP_LORA_QEMU=$LORA_QEMU \
 			exec timeout -k 2 200 "$hull" run -f "$root/$1.conf" > "$root/$1.out" 2>&1) &
 		runner=$!
@@ -804,6 +804,38 @@ open(sys.argv[2], "wb").write(d + b"\xff" * (4 * 1024 * 1024 - len(d)))' "$c6" "
 		printf '%s\n' "$bus" | grep -qxF 'i2c found []' || fail "an S3's I2C controller does not scan an empty bus" "$bus"
 		printf '%s\n' "$bus" | grep -qx 'radio is 1424' || fail "an S3 does not read its SX1262 by DMA" "$bus"
 		printf '%s\n' "$bus" | grep -qx 'watchdog rst:0x7 (TG0WDT_SYS_RST)' || fail "an S3's watchdog does not reset it" "$bus"
+		# Its WiFi: WPA2, two on a segment, and itself the access point. The
+		# image wants PSRAM, which (memory) is.
+		joins_wpa s3w esp32-s3-devkitc-1 s3mp.fw run-lora 202 "" 8M
+		cp "$root/s3mp.fw" "$root/s3b.fw"
+		printf '(machines\n  (s3x (backend pc) (memory "8M") (source "image:./s3mp.fw") (segments "air3") (tuning (pc (machine esp32-s3-devkitc-1) (nic wifi) (icount 3))))\n  (s3y (backend pc) (memory "8M") (source "image:./s3b.fw") (segments "air3") (tuning (pc (machine xiao-esp32s3) (nic wifi) (icount 3)))))\n' \
+			> "$root/air3.conf"
+		(cd "$root" && XDG_RUNTIME_DIR=$root/run-lora HULL_ESP_LORA_QEMU=$LORA_QEMU \
+			exec timeout -k 2 400 "$hull" run -f "$root/air3.conf" > "$root/air3.out" 2>&1) &
+		runner=$!
+		tries=0
+		until [ "$(grep -ac 'MicroPython v' "$root/air3.out" 2> /dev/null)" -ge 2 ] || [ "$tries" -ge 240 ]; do
+			tries=$((tries + 1))
+			sleep 0.5
+		done
+		sleep 2
+		wired=$(XDG_RUNTIME_DIR=$root/run-lora timeout 170 python3 -I "$(cd "$(dirname "$0")" && pwd)/board/mp_wire.py" "$hull" s3x s3y 2>&1)
+		XDG_RUNTIME_DIR=$root/run-lora timeout 30 "$hull" stop s3x > /dev/null 2>&1
+		XDG_RUNTIME_DIR=$root/run-lora timeout 30 "$hull" stop s3y > /dev/null 2>&1
+		wait "$runner"
+		printf '(machine (backend pc) (hostname "s3ap") (memory "8M") (source "image:./s3mp.fw") (network nat) (ports (port (host 8094) (guest 80))) (tuning (pc (machine esp32-s3-devkitc-1) (wifi (station_password "board secret")) (icount 3))))\n' \
+			> "$root/s3ap.conf"
+		(cd "$root" && XDG_RUNTIME_DIR=$root/run-lora HULL_ESP_LORA_QEMU=$LORA_QEMU \
+			exec timeout -k 2 300 "$hull" run -f "$root/s3ap.conf" > "$root/s3ap.out" 2>&1) &
+		runner=$!
+		served=$(XDG_RUNTIME_DIR=$root/run-lora timeout 260 python3 -I "$(cd "$(dirname "$0")" && pwd)/board/mp_ap.py" "$hull" s3ap "$root/s3ap.out" 8094 'board secret' 2>&1)
+		XDG_RUNTIME_DIR=$root/run-lora timeout 30 "$hull" stop s3ap > /dev/null 2>&1
+		wait "$runner"
+		cases=$((cases + 2))
+		printf '%s\n' "$wired" | grep -q "^heard b'over the air'" ||
+			fail "two ESP32-S3s on one segment by WiFi did not hear each other" "$wired"
+		printf '%s\n' "$served" | grep -qx "got 30000, heard b'hello board'" ||
+			fail "an ESP32-S3's own WPA2 access point is joined and served through" "$served"
 	else
 		printf 'board: no S3 firmware tried: MicroPython for the S3 not fetched\n'
 	fi
