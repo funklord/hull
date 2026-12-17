@@ -166,6 +166,8 @@ struct hull_machine {
 	unsigned        line_index[3];  /* the ISA port each is, COM1 being 0 */
 	int             line_fd[3];     /* their ports, until qemu has them */
 	unsigned        line_count;
+	char           *wifi_ssid;      /* (tuning (pc (wifi (ssid S) (password P)))): the access */
+	char           *wifi_password;  /* point beside an ESP32, open without a password */
 	char           *lora;           /* (tuning (pc (lora NAME))): the air its radio is on */
 	char           *smc;            /* (tuning (pc (smc PATH))): the file holding Apple's SMC key */
 	char            osk[65];        /* and the key, read from it as the machine starts */
@@ -416,6 +418,8 @@ static void release(hull_machine *m)
 	free(m->firmware);
 	free(m->nic);
 	free(m->lora);
+	free(m->wifi_ssid);
+	free(m->wifi_password);
 	free(m->smc);
 	if (m->lora_fd >= 0)
 		close(m->lora_fd);
@@ -522,16 +526,21 @@ static int esp_emulator(const board *b, char *out, size_t cap)
 }
 
 /* The qemu an ESP32 with a LoRa radio runs on: Espressif's, built from its
- * source with hull's engine/esp-lora.patch by `make esp-qemu-lora`, named
- * by HULL_ESP_LORA_QEMU. Its ROMs are the fetched release's. 0, or -1
- * where it is not there. */
+ * source with hull's engine/esp-lora.patch by `make esp-qemu-lora`: where
+ * HULL_ESP_LORA_QEMU names it, or beside the fetched release, in hull/bin,
+ * where `make install-esp-qemu` puts it. Its ROMs are the release's. 0, or
+ * -1 where it is not there. */
 static int esp_lora_emulator(char *out, size_t cap)
 {
 	const char *named = getenv("HULL_ESP_LORA_QEMU");
+	char        dir[4096];
 
-	if (named == NULL || named[0] != '/')
+	if (named != NULL && named[0] == '/')
+		snprintf(out, cap, "%s", named);
+	else if (hull_esp_dir(dir, sizeof dir) == 0)
+		snprintf(out, cap, "%.4096s/hull/bin/qemu-system-xtensa", dir);
+	else
 		return -1;
-	snprintf(out, cap, "%s", named);
 	return access(out, X_OK);
 }
 
@@ -548,6 +557,15 @@ static int esp_lora_riscv(char *out, size_t cap)
 		return -1;
 	strcpy(slash, "/qemu-system-riscv32");
 	return access(out, X_OK);
+}
+
+/* hull's build for any of these boards, where it is there: of the release's
+ * own source and more of the chips in it, sleep among it, so it is taken
+ * before the release's. */
+static int esp_own_emulator(const board *b, char *out, size_t cap)
+{
+	return strcmp(b->emulator, "qemu-system-riscv32") == 0 ? esp_lora_riscv(out, cap) :
+	       esp_lora_emulator(out, cap);
 }
 
 /* Whether the board's chip has lcgamboa's WiFi: the ESP32's, and the C3's. */
@@ -699,6 +717,26 @@ static int esp_efuse(hull_machine *m, const board *b)
 	return 0;
 }
 
+/* The access point's name and password, a line each, for the emulator to
+ * read: on its command line every user of the host could. 0, or -1 with
+ * m->why. */
+static int esp_wifi_file(hull_machine *m)
+{
+	int out = open(run_file(m, "wifi.txt"), O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0600);
+	int good;
+
+	if (out < 0) {
+		snprintf(m->why, sizeof m->why, "the access point's file could not be made in the run directory\n");
+		return -1;
+	}
+	good = dprintf(out, "%s\n%s\n", m->wifi_ssid, m->wifi_password != NULL ? m->wifi_password : "") > 0;
+	if (close(out) != 0 || !good) {
+		snprintf(m->why, sizeof m->why, "the access point's file could not be made in the run directory\n");
+		return -1;
+	}
+	return 0;
+}
+
 /* The files swtpm keeps in its state directory, by name, for copying and
  * removing them. */
 static const char *const tpm_files[] = { "tpm2-00.permall", ".lock" };
@@ -725,12 +763,12 @@ static int prepare_state(hull_machine *m)
 	}
 	if (m->lora != NULL && esp_lora_emulator(from, sizeof from) != 0) {
 		snprintf(m->why, sizeof m->why, "a LoRa radio needs Espressif's qemu built with hull's "
-		         "SX1276, `make esp-qemu-lora`, and HULL_ESP_LORA_QEMU naming it\n");
+		         "SX1276: `make esp-qemu-lora install-esp-qemu` in its source\n");
 		return -1;
 	}
 	if (m->nic != NULL && strcmp(m->nic, "wifi") == 0 && b != NULL && esp_wifi_emulator(b, from, sizeof from) != 0) {
 		snprintf(m->why, sizeof m->why, "an ESP32's WiFi needs Espressif's qemu built with hull's "
-		         "patch, `make esp-qemu-lora`, and HULL_ESP_LORA_QEMU naming it\n");
+		         "patch: `make esp-qemu-lora install-esp-qemu` in its source\n");
 		return -1;
 	}
 	/* A screen by VNC has its D-Bus display's monitor here too. */
@@ -766,6 +804,8 @@ static int prepare_state(hull_machine *m)
 	}
 	if (is_esp(b)) {
 		if (esp_flash(m, b) != 0)
+			return -1;
+		if (m->wifi_ssid != NULL && esp_wifi_file(m) != 0)
 			return -1;
 		return m->nic != NULL && strcmp(m->nic, "wifi") == 0 ? esp_efuse(m, b) : 0;
 	}
@@ -889,6 +929,7 @@ static void release_state(hull_machine *m)
 	unlink(run_file(m, "firmware.ihx"));
 	unlink(run_file(m, "flash.bin"));
 	unlink(run_file(m, "efuse.bin"));
+	unlink(run_file(m, "wifi.txt"));
 	unlink(run_file(m, "display.qmp"));
 	/* 86Box's, where it ran from the run's directory: its settings, its
 	 * log and its CMOS, nvr/ITS-MACHINE.nvr. */
@@ -1776,6 +1817,21 @@ static const char *read_plan(hull_machine *m, const hull_sexpr_doc *doc,
 			m->sound        = hull_access_value(doc, &pc, "sound");
 			m->lora         = hull_access_value(doc, &pc, "lora");
 			{
+				hull_sexpr_form wifi;
+
+				if (hull_access_find(doc, &pc, "wifi", &wifi)) {
+					m->wifi_ssid     = hull_access_value(doc, &wifi, "ssid");
+					m->wifi_password = hull_access_value(doc, &wifi, "password");
+					/* It is of the WiFi, which it is enough to say once. */
+					if (m->nic == NULL)
+						m->nic = strdup("wifi");
+					if (m->wifi_ssid == NULL || m->nic == NULL)
+						return "out of memory";
+					if (strcmp(m->nic, "wifi") != 0)
+						return "(wifi ...) is the access point beside an ESP32's WiFi, not beside another card";
+				}
+			}
+			{
 				char *pointer = hull_access_value(doc, &pc, "pointer");
 
 				m->tablet = pointer != NULL && strcmp(pointer, "tablet") == 0;
@@ -1785,6 +1841,8 @@ static const char *read_plan(hull_machine *m, const hull_sexpr_doc *doc,
 				return wrong;
 		}
 	}
+	if (m->wifi_ssid != NULL && !esp_wifi_chip(board_named(m->machine_type)))
+		return "(wifi ...) is the access point beside an ESP32's or an ESP32-C3's WiFi, and this has none";
 	/* A LoRa radio, on the boards that carry an SX1276 as a Heltec's is
 	 * wired, and a name for its air. */
 	if (m->lora != NULL && !has_sx1276(board_named(m->machine_type)))
@@ -1961,8 +2019,8 @@ static void exec_board(const hull_machine *m, const board *b)
 {
 	char  drive[4500];
 	char  efuse[4500];
+	char  wifi_file[4500];
 	char  emulator[4200];
-	char  lora_emulator[4200];
 	char  rom[4200];
 	char  air[64];
 	char  nic[96u + PC_MAX_PORTS * 64u];
@@ -2049,11 +2107,9 @@ static void exec_board(const hull_machine *m, const board *b)
 	if (m->lora != NULL) {
 		int fd = fcntl(m->lora_fd, F_DUPFD, 3);
 
-		if (fd < 0 || esp_lora_emulator(lora_emulator, sizeof lora_emulator) != 0 ||
-		    hull_esp_dir(rom, sizeof rom) != 0)
+		if (fd < 0)
 			return;
 		snprintf(air, sizeof air, "socket,id=air,fd=%d", fd);
-		strncat(rom, "/qemu/share/qemu", sizeof rom - strlen(rom) - 1u);
 		/* The chip's machine, its radio on the air: an ESP32's on VSPI, an
 		 * S3's on SPI2 (engine/esp-lora.patch). */
 		{
@@ -2066,8 +2122,6 @@ static void exec_board(const hull_machine *m, const board *b)
 		}
 		argv[n++] = "-chardev";
 		argv[n++] = air;
-		argv[n++] = "-L";
-		argv[n++] = rom;
 	}
 	argv[n++] = "-display";
 	argv[n++] = "none";
@@ -2096,11 +2150,17 @@ static void exec_board(const hull_machine *m, const board *b)
 		argv[n++] = "-drive";
 		snprintf(drive, sizeof drive, "file=%.4400s,if=mtd,format=raw", run_file(m, "flash.bin"));
 		argv[n++] = drive;
-		if (esp_emulator(b, emulator, sizeof emulator) != 0)
+		if (esp_own_emulator(b, emulator, sizeof emulator) == 0) {
+			/* Built apart from the chips' ROMs, which are the release's. */
+			if (hull_esp_dir(rom, sizeof rom) != 0)
+				return;
+			strncat(rom, "/qemu/share/qemu", sizeof rom - strlen(rom) - 1u);
+			argv[n++] = "-L";
+			argv[n++] = rom;
+		} else if (m->lora != NULL || wifi || esp_emulator(b, emulator, sizeof emulator) != 0) {
 			return;
-		if (wifi && esp_wifi_emulator(b, lora_emulator, sizeof lora_emulator) != 0)
-			return;
-		argv[0] = m->lora != NULL || wifi ? lora_emulator : emulator;
+		}
+		argv[0] = emulator;
 		/* Its WiFi's MAC, from the efuse esp_efuse made. */
 		if (wifi) {
 			snprintf(efuse, sizeof efuse, "file=%.4400s,if=none,format=raw,id=efuse",
@@ -2111,6 +2171,12 @@ static void exec_board(const hull_machine *m, const board *b)
 			argv[n++] = strcmp(b->chip, "esp32c3") == 0 ?
 			            "driver=nvram.esp32c3.efuse,property=drive,value=efuse" :
 			            "driver=nvram.esp32.efuse,property=drive,value=efuse";
+		}
+		if (m->wifi_ssid != NULL) {
+			snprintf(wifi_file, sizeof wifi_file, "driver=esp32_wifi,property=wifi-file,value=%.4400s",
+			         run_file(m, "wifi.txt"));
+			argv[n++] = "-global";
+			argv[n++] = wifi_file;
 		}
 	} else {
 		argv[n++] = (char *)b->load;
@@ -4593,6 +4659,30 @@ static hull_status live_snapshot(hull_machine *m, const char *verb, const char *
 	return HULL_OK;
 }
 
+static hull_status drive_pin(hull_machine *m, const char *pin, const char *level, hull_error *error)
+{
+	const board  *b = board_named(m->machine_type);
+	char          command[200];
+	char         *end = NULL;
+	unsigned long number = pin != NULL ? strtoul(pin, &end, 10) : 99u;
+	const char   *wrong;
+
+	if (!is_esp(b) || (strcmp(b->chip, "esp32") != 0 && strcmp(b->chip, "esp32c3") != 0))
+		return fail(error, HULL_ERR_UNSUPPORTED, "`pin` is an ESP32's or an ESP32-C3's");
+	if (pin == NULL || level == NULL || end == pin || *end != '\0' || number > 39u ||
+	    (strcmp(level, "0") != 0 && strcmp(level, "1") != 0 && strcmp(level, "off") != 0))
+		return fail(error, HULL_ERR_RUNTIME, "`pin N 0`, `pin N 1`, or `pin N off` for nothing "
+		            "driving it; N from 0 to 39");
+	snprintf(command, sizeof command, "{\"execute\":\"qom-set\",\"arguments\":{\"path\":"
+	         "\"/machine/soc/gpio\",\"property\":\"drive\",\"value\":\"%lu=%s\"}}\n", number,
+	         strcmp(level, "off") == 0 ? "" : level);
+	if ((wrong = qmp(m, command)) != NULL)
+		return fail(error, HULL_ERR_RUNTIME, strstr(wrong, "drive") != NULL ?
+		            "pins are driven on hull's own build of Espressif's qemu alone: "
+		            "`make esp-qemu-lora install-esp-qemu` in hull's source" : wrong);
+	return HULL_OK;
+}
+
 static hull_status pc_exec(hull_core *core, hull_machine *m, hull_buf spec, hull_stream **out,
                            hull_error *error)
 {
@@ -4651,6 +4741,15 @@ static hull_status pc_exec(hull_core *core, hull_machine *m, hull_buf spec, hull
 		                                         press(m, words[1], error)) :
 		                   m->box == 2 ? screenshot_vbox(m, words[1], error) :
 		                   screenshot(m, words[1], error);
+
+		for (unsigned i = 0u; i < count; i++)
+			free(words[i]);
+		return done == HULL_OK ? finished_stream(core, m, out, error) : done;
+	}
+	/* `pin N 0`, `1` or `off`: an ESP32's pin as a button or a sensor on the
+	 * board would drive it, which is also what wakes it from sleep. */
+	if (words[0] != NULL && strcmp(words[0], "pin") == 0) {
+		hull_status done = drive_pin(m, words[1], words[2], error);
 
 		for (unsigned i = 0u; i < count; i++)
 			free(words[i]);
@@ -5056,6 +5155,9 @@ static const hull_cap_entry entries[] = {
 	  "machine's own copy", NULL },
 	{ "pc.tpm", HULL_SUP_EMULATED,
 	  "a TPM 2.0 in software, swtpm's, CRB on q35 and TIS on pc", NULL },
+	{ "pc.wifi",        HULL_SUP_EMULATED,
+	  "an access point inside the emulator beside an ESP32's or an ESP32-C3's WiFi, open or WPA2, on the "
+	  "machine's network; nothing is sent by radio, and frames are not encrypted", NULL },
 	{ "pc.lora.path", HULL_SUP_EMULATED,
 	  "an SX1276 LoRa radio on a Heltec WiFi LoRa 32 or a TTGO LoRa32, on the named air with "
 	  "every other radio on it: no range, loss or collisions, its time on air kept, DIO0 read or "

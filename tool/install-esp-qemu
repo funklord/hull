@@ -1,0 +1,21 @@
+#!/bin/sh
+# install-esp-qemu DIR: hull's build of Espressif's qemu, from DIR (`make
+# esp-qemu-lora`), into the user's cache beside the release `hull esp fetch`
+# put there, whose chips' ROMs it runs on.
+set -eu
+
+from=$1
+cache=${XDG_CACHE_HOME:-$HOME/.cache}/hull
+release=$(find "$cache" -maxdepth 1 -name 'esp-qemu-*' -type d | sort | tail -n 1)
+if [ -z "$release" ] || [ ! -d "$release/qemu" ]; then
+	echo "install-esp-qemu: hull esp fetch first: the chips' ROMs are the release's" >&2
+	exit 1
+fi
+mkdir -p "$release/hull/bin"
+for file in build/qemu-system-xtensa build-riscv/qemu-system-riscv32; do
+	name=$(basename "$file")
+	# Beside and renamed: a machine may be running the one there.
+	install -s -m 0755 "$from/$file" "$release/hull/bin/$name.new"
+	mv "$release/hull/bin/$name.new" "$release/hull/bin/$name"
+	echo "$release/hull/bin/$name"
+done

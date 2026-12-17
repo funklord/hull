@@ -1,5 +1,5 @@
 diff --git a/hw/gpio/esp32_gpio.c b/hw/gpio/esp32_gpio.c
-index 5e25782..5c2f15a 100644
+index 5e25782..b01564e 100644
 --- a/hw/gpio/esp32_gpio.c
 +++ b/hw/gpio/esp32_gpio.c
 @@ -21,6 +21,20 @@
@@ -23,7 +23,7 @@ index 5e25782..5c2f15a 100644
  static uint64_t esp32_gpio_read(void *opaque, hwaddr addr, unsigned int size)
  {
      Esp32GpioState *s = ESP32_GPIO(opaque);
-@@ -32,15 +46,76 @@ static uint64_t esp32_gpio_read(void *opaque, hwaddr addr, unsigned int size)
+@@ -32,15 +46,132 @@ static uint64_t esp32_gpio_read(void *opaque, hwaddr addr, unsigned int size)
          r = s->gpio_out;
      } else if (s->enable_off && addr == s->enable_off) {
          r = s->gpio_enable;
@@ -35,12 +35,15 @@ index 5e25782..5c2f15a 100644
 +        r = s->status & esp32_gpio_enabled(s, 1u << 15);
 +    } else if (s->pin_off && addr >= s->pin_off && addr < s->pin_off + 4 * ESP_GPIO_MAX_PINS) {
 +        r = s->pin_regs[(addr - s->pin_off) / 4];
++    } else if (s->in_off && addr == s->in_off + 4) {
++        /* Pins 32 to 39, inputs alone here. */
++        r = (s->in_level & s->in_driven) >> 32;
      } else if (s->in_off && addr == s->in_off) {
          /* Output-enabled pins loop back; undriven pins reflect pull-up state */
          r = (s->gpio_out & s->gpio_enable) |
 -            (s->gpio_pullup & ~s->gpio_enable);
-+            (s->in_level & s->in_driven & ~s->gpio_enable) |
-+            (s->gpio_pullup & ~s->gpio_enable & ~s->in_driven);
++            ((uint32_t)(s->in_level & s->in_driven) & ~s->gpio_enable) |
++            (s->gpio_pullup & ~s->gpio_enable & ~(uint32_t)s->in_driven);
      }
  
      return r;
@@ -80,17 +83,70 @@ index 5e25782..5c2f15a 100644
 +                                       esp32_gpio_enabled(s, 1u << 15))) != 0);
 +}
 +
++bool esp32_gpio_wakes(Esp32GpioState *s)
++{
++    for (int pin = 0; pin < ESP_GPIO_MAX_PINS; pin++) {
++        unsigned type = (s->pin_regs[pin] >> 7) & 7;
++        int level = (s->in_level >> pin) & 1;
++
++        if ((s->pin_regs[pin] & (1u << 10)) && ((s->in_driven >> pin) & 1) &&
++            ((type == 4 && !level) || (type == 5 && level))) {
++            return true;
++        }
++    }
++    return false;
++}
++
++/* "33=0", "33=1" or "33=" for nothing: the pin as something on the board
++ * drives it, by QOM. */
++static void esp32_gpio_set_drive(Object *obj, const char *value, Error **errp)
++{
++    Esp32GpioState *s = ESP32_GPIO(obj);
++    char *end;
++    unsigned long pin = strtoul(value, &end, 10);
++
++    if (end == value || *end != '=' || pin >= ESP_GPIO_MAX_PINS ||
++        (end[1] && (end[2] || (end[1] != '0' && end[1] != '1')))) {
++        error_setg(errp, "drive is PIN=0, PIN=1 or PIN=, PIN 0 to 39");
++        return;
++    }
++    if (end[1]) {
++        qemu_set_irq(qdev_get_gpio_in_named(DEVICE(obj), "in", pin), end[1] == '1');
++    } else {
++        s->in_driven &= ~(1ull << pin);
++        qemu_irq_pulse(s->in_changed);
++    }
++}
++
++static char *esp32_gpio_get_drive(Object *obj, Error **errp)
++{
++    Esp32GpioState *s = ESP32_GPIO(obj);
++    GString *text = g_string_new(NULL);
++
++    for (int pin = 0; pin < ESP_GPIO_MAX_PINS; pin++) {
++        if ((s->in_driven >> pin) & 1) {
++            g_string_append_printf(text, "%s%d=%d", text->len ? " " : "", pin,
++                                   (int)((s->in_level >> pin) & 1));
++        }
++    }
++    return g_string_free(text, false);
++}
++
 +static void esp32_gpio_in(void *opaque, int pin, int level)
 +{
 +    Esp32GpioState *s = ESP32_GPIO(opaque);
 +    int before = (s->in_level >> pin) & 1;
 +    unsigned type = (s->pin_regs[pin] >> 7) & 7;
 +
-+    s->in_driven |= 1u << pin;
++    s->in_driven |= 1ull << pin;
 +    if (level) {
-+        s->in_level |= 1u << pin;
++        s->in_level |= 1ull << pin;
 +    } else {
-+        s->in_level &= ~(1u << pin);
++        s->in_level &= ~(1ull << pin);
++    }
++    qemu_irq_pulse(s->in_changed);
++    if (pin > 31) {
++        return;             /* read, and waking; its interrupt is not here */
 +    }
 +    if (level != before && ((type == 1 && level) || (type == 2 && !level) || type == 3)) {
 +        s->status |= 1u << pin;
@@ -101,7 +157,7 @@ index 5e25782..5c2f15a 100644
  static void esp32_gpio_write(void *opaque, hwaddr addr,
                         uint64_t value, unsigned int size)
  {
-@@ -58,7 +133,17 @@ static void esp32_gpio_write(void *opaque, hwaddr addr,
+@@ -58,7 +189,17 @@ static void esp32_gpio_write(void *opaque, hwaddr addr,
          s->gpio_enable |= (uint32_t)value;
      } else if (s->enable_w1tc_off && addr == s->enable_w1tc_off) {
          s->gpio_enable &= ~(uint32_t)value;
@@ -119,13 +175,15 @@ index 5e25782..5c2f15a 100644
  }
  
  static const MemoryRegionOps gpio_ops = {
-@@ -124,6 +209,9 @@ static void esp32_gpio_init(Object *obj)
+@@ -124,6 +265,11 @@ static void esp32_gpio_init(Object *obj)
      sysbus_init_mmio(sbd, &s->iomux);
  
      sysbus_init_irq(sbd, &s->irq);
 +    s->out_seen = 0xffffffffu;
 +    qdev_init_gpio_out_named(DEVICE(obj), s->out, "out", 32);
-+    qdev_init_gpio_in_named(DEVICE(obj), esp32_gpio_in, "in", 32);
++    qdev_init_gpio_in_named(DEVICE(obj), esp32_gpio_in, "in", ESP_GPIO_MAX_PINS);
++    qdev_init_gpio_out_named(DEVICE(obj), &s->in_changed, "in-changed", 1);
++    object_property_add_str(obj, "drive", esp32_gpio_get_drive, esp32_gpio_set_drive);
  }
  
  static Property esp32_gpio_properties[] = {
@@ -366,6 +424,316 @@ index 0000000..c14b281
 +}
 +
 +type_init(esp32_phya_register_types)
+diff --git a/hw/misc/esp32_rtc_cntl.c b/hw/misc/esp32_rtc_cntl.c
+index 5e43732..fde33f5 100644
+--- a/hw/misc/esp32_rtc_cntl.c
++++ b/hw/misc/esp32_rtc_cntl.c
+@@ -20,10 +20,167 @@
+ #include "hw/qdev-properties.h"
+ #include "hw/misc/esp32_reg.h"
+ #include "hw/misc/esp32_rtc_cntl.h"
++#include "exec/address-spaces.h"
++#include <zlib.h>
+ 
+ static void esp32_rtc_update_cpu_stall(Esp32RtcCntlState* s);
+ static void esp32_rtc_update_clk(Esp32RtcCntlState* s);
+ 
++/* --- sleep --------------------------------------------------------------- */
++
++static uint64_t esp32_rtc_now(Esp32RtcCntlState *s)
++{
++    return muldiv64(qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) - s->time_base_ns,
++                    s->rtc_slowclk_freq, NANOSECONDS_PER_SECOND);
++}
++
++static uint64_t esp32_rtc_alarm(Esp32RtcCntlState *s)
++{
++    return s->slp_timer[0] | (uint64_t)(s->slp_timer[1] & 0xffff) << 32;
++}
++
++/* The pins at the level asked of them, by the RTC's own numbers. One that
++ * nothing drives wakes nothing: on a board it would float. */
++static uint32_t esp32_rtc_pins_at(Esp32RtcCntlState *s, int level)
++{
++    static const uint8_t gpio_of[18] = { 36, 37, 38, 39, 34, 35, 25, 26, 33, 32, 4, 0, 2, 15, 13, 12, 14, 27 };
++    uint32_t at = 0;
++
++    for (int i = 0; s->gpio && i < 18; i++) {
++        if (((s->gpio->in_driven >> gpio_of[i]) & 1) &&
++            (int)((s->gpio->in_level >> gpio_of[i]) & 1) == level) {
++            at |= 1u << i;
++        }
++    }
++    return at;
++}
++
++/* Which of the sources enabled ask for it to be awake now. */
++static uint32_t esp32_rtc_wakers(Esp32RtcCntlState *s)
++{
++    uint32_t wakers = 0;
++    uint32_t sel = FIELD_EX32(s->ext_wakeup1, RTC_CNTL_EXT_WAKEUP1, SEL);
++    int low = !FIELD_EX32(s->ext_wakeup_conf, RTC_CNTL_EXT_WAKEUP_CONF, EXT_WAKEUP1_LV);
++    uint32_t pin0 = s->ext_wakeup0 >> 27;
++
++    /* MAIN_TIMER_ALARM_EN is not asked: ESP-IDF leaves it 0 on this chip,
++     * and its timer wakes it. */
++    if (esp32_rtc_now(s) >= esp32_rtc_alarm(s)) {
++        wakers |= ESP32_WAKE_TIMER;
++    }
++    if (pin0 < 18 &&
++        (esp32_rtc_pins_at(s, FIELD_EX32(s->ext_wakeup_conf, RTC_CNTL_EXT_WAKEUP_CONF,
++                                         EXT_WAKEUP0_LV)) >> pin0) & 1) {
++        wakers |= ESP32_WAKE_EXT0;
++    }
++    /* All of them low, or any of them high. */
++    if (sel && (low ? (esp32_rtc_pins_at(s, 0) & sel) == sel : (esp32_rtc_pins_at(s, 1) & sel) != 0)) {
++        wakers |= ESP32_WAKE_EXT1;
++    }
++    if (!s->deep && s->gpio && esp32_gpio_wakes(s->gpio)) {
++        wakers |= ESP32_WAKE_GPIO;
++    }
++    return wakers & s->wakeup_ena;
++}
++
++static void esp32_rtc_wake(Esp32RtcCntlState *s, uint32_t cause)
++{
++    s->wakeup_cause = cause;
++    if (cause & ESP32_WAKE_EXT1) {
++        uint32_t sel = FIELD_EX32(s->ext_wakeup1, RTC_CNTL_EXT_WAKEUP1, SEL);
++
++        s->ext_wakeup1_status = sel & esp32_rtc_pins_at(s, FIELD_EX32(s->ext_wakeup_conf,
++                                                        RTC_CNTL_EXT_WAKEUP_CONF, EXT_WAKEUP1_LV));
++    }
++    s->state0_reg = FIELD_DP32(s->state0_reg, RTC_CNTL_STATE0, SLEEP_EN, 0);
++    s->int_raw |= R_RTC_CNTL_INT_RAW_SLP_WAKEUP_MASK;
++    s->asleep = false;
++    qemu_set_irq(s->asleep_out, 0);
++    timer_del(s->wake_timer);
++    if (s->deep) {
++        /* The digital part was off: it begins anew, and the RTC's memory,
++         * its clock and these registers are as they were. */
++        s->reset_cause[0] = ESP32_DEEPSLEEP_RESET;
++        s->reset_cause[1] = ESP32_DEEPSLEEP_RESET;
++        qemu_irq_pulse(s->dig_reset_req);
++    }
++    esp32_rtc_update_cpu_stall(s);
++}
++
++/* Asleep: woken by what asks for it, or a look again when the alarm is due. */
++static void esp32_rtc_look(void *opaque)
++{
++    Esp32RtcCntlState *s = opaque;
++    uint32_t wakers;
++
++    if (!s->asleep) {
++        return;
++    }
++    if ((wakers = esp32_rtc_wakers(s)) != 0) {
++        esp32_rtc_wake(s, wakers);
++    } else if (s->wakeup_ena & ESP32_WAKE_TIMER) {
++        /* Rounded up, so that the tick has come when it is looked at. */
++        timer_mod(s->wake_timer, s->time_base_ns +
++                  muldiv64(esp32_rtc_alarm(s) + 1, NANOSECONDS_PER_SECOND, s->rtc_slowclk_freq));
++    }
++}
++
++static void esp32_rtc_pins_changed(void *opaque, int n, int level)
++{
++    if (level) {
++        esp32_rtc_look(opaque);
++    }
++}
++
++static void esp32_rtc_sleep(Esp32RtcCntlState *s)
++{
++    bool refuses;
++
++    s->deep = FIELD_EX32(s->dig_pwc_reg, RTC_CNTL_DIG_PWC, DG_WRAP_PD_EN);
++    refuses = s->deep ? FIELD_EX32(s->slp_reject_conf, RTC_CNTL_SLP_REJECT_CONF, DEEP_SLP_REJECT_EN) :
++                        FIELD_EX32(s->slp_reject_conf, RTC_CNTL_SLP_REJECT_CONF, LIGHT_SLP_REJECT_EN);
++    if (refuses && FIELD_EX32(s->slp_reject_conf, RTC_CNTL_SLP_REJECT_CONF, GPIO_REJECT_EN) &&
++        (esp32_rtc_wakers(s) & (ESP32_WAKE_GPIO | ESP32_WAKE_EXT0 | ESP32_WAKE_EXT1))) {
++        s->state0_reg = FIELD_DP32(s->state0_reg, RTC_CNTL_STATE0, SLEEP_EN, 0);
++        s->int_raw |= R_RTC_CNTL_INT_RAW_SLP_REJECT_MASK;
++        return;
++    }
++    s->asleep = true;
++    qemu_set_irq(s->asleep_out, 1);
++    esp32_rtc_update_cpu_stall(s);
++    esp32_rtc_look(s);
++}
++
++/* The CRC of the RTC's fast memory, which the ROM compares before it runs the
++ * wake stub there. The ROM asks this same unit, so that it is one sum both
++ * times is what matters; the polynomial is zlib's and not known to be the
++ * chip's. */
++static void esp32_rtc_mem_crc(Esp32RtcCntlState *s)
++{
++    uint32_t from = FIELD_EX32(s->mem_conf, RTC_MEM_CONF, CRC_ADDR) * 4;
++    uint32_t length = (FIELD_EX32(s->mem_conf, RTC_MEM_CONF, CRC_LEN) + 1) * 4;
++    g_autofree uint8_t *data = g_malloc0(length);
++
++    address_space_read(first_cpu->as, 0x3ff80000 + from, MEMTXATTRS_UNSPECIFIED, data, length);
++    s->mem_crc = crc32(0, data, length);
++}
++
++static uint64_t esp32_rtc_ext0_read(void *opaque, hwaddr addr, unsigned int size)
++{
++    return ESP32_RTC_CNTL(opaque)->ext_wakeup0;
++}
++
++static void esp32_rtc_ext0_write(void *opaque, hwaddr addr, uint64_t value, unsigned int size)
++{
++    ESP32_RTC_CNTL(opaque)->ext_wakeup0 = value;
++}
++
++static const MemoryRegionOps esp32_rtc_ext0_ops = {
++    .read = esp32_rtc_ext0_read,
++    .write = esp32_rtc_ext0_write,
++    .endianness = DEVICE_LITTLE_ENDIAN,
++};
++
+ static uint64_t esp32_rtc_cntl_read(void *opaque, hwaddr addr, unsigned int size)
+ {
+     Esp32RtcCntlState *s = ESP32_RTC_CNTL(opaque);
+@@ -42,6 +199,48 @@ static uint64_t esp32_rtc_cntl_read(void *opaque, hwaddr addr, unsigned int size
+         r = s->time_reg >> 32;
+         break;
+ 
++    case A_RTC_CNTL_SLP_TIMER0:
++    case A_RTC_CNTL_SLP_TIMER1:
++        r = s->slp_timer[(addr - A_RTC_CNTL_SLP_TIMER0) / 4];
++        break;
++    case A_RTC_CNTL_STATE0:
++        r = s->state0_reg;
++        break;
++    case A_RTC_CNTL_WAKEUP_STATE:
++        r = FIELD_DP32(r, RTC_CNTL_WAKEUP_STATE, WAKEUP_CAUSE, s->wakeup_cause);
++        r = FIELD_DP32(r, RTC_CNTL_WAKEUP_STATE, WAKEUP_ENA, s->wakeup_ena);
++        break;
++    case A_RTC_CNTL_INT_ENA:
++        r = s->int_ena;
++        break;
++    case A_RTC_CNTL_INT_RAW:
++        r = s->int_raw;
++        break;
++    case A_RTC_CNTL_INT_ST:
++        r = s->int_raw & s->int_ena;
++        break;
++    case A_RTC_CNTL_EXT_WAKEUP_CONF:
++        r = s->ext_wakeup_conf;
++        break;
++    case A_RTC_CNTL_SLP_REJECT_CONF:
++        r = s->slp_reject_conf;
++        break;
++    case A_RTC_CNTL_DIG_PWC:
++        r = s->dig_pwc_reg;
++        break;
++    case A_RTC_CNTL_EXT_WAKEUP1:
++        r = s->ext_wakeup1;
++        break;
++    case A_RTC_CNTL_EXT_WAKEUP1_STATUS:
++        r = s->ext_wakeup1_status;
++        break;
++    case A_RTC_MEM_CONF:
++        r = s->mem_conf;
++        break;
++    case A_RTC_MEM_CRC_RES:
++        r = s->mem_crc;
++        break;
++
+     case A_RTC_CNTL_RESET_STATE:
+         r = FIELD_DP32(r, RTC_CNTL_RESET_STATE, RESET_CAUSE_PROCPU, s->reset_cause[0]);
+         r = FIELD_DP32(r, RTC_CNTL_RESET_STATE, RESET_CAUSE_APPCPU, s->reset_cause[1]);
+@@ -104,9 +303,49 @@ static void esp32_rtc_cntl_write(void *opaque, hwaddr addr, uint64_t value,
+ 
+     case A_RTC_CNTL_TIME_UPDATE:
+         if (value & R_RTC_CNTL_TIME_UPDATE_UPDATE_MASK) {
+-            s->time_reg = muldiv64(
+-                qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) - s->time_base_ns,
+-                s->rtc_slowclk_freq, NANOSECONDS_PER_SECOND);
++            s->time_reg = esp32_rtc_now(s);
++        }
++        break;
++
++    case A_RTC_CNTL_SLP_TIMER0:
++    case A_RTC_CNTL_SLP_TIMER1:
++        s->slp_timer[(addr - A_RTC_CNTL_SLP_TIMER0) / 4] = value;
++        break;
++    case A_RTC_CNTL_STATE0:
++        s->state0_reg = value;
++        if (FIELD_EX32(value, RTC_CNTL_STATE0, SLEEP_EN)) {
++            esp32_rtc_sleep(s);
++        }
++        break;
++    case A_RTC_CNTL_WAKEUP_STATE:
++        s->wakeup_ena = FIELD_EX32(value, RTC_CNTL_WAKEUP_STATE, WAKEUP_ENA);
++        break;
++    case A_RTC_CNTL_INT_ENA:
++        s->int_ena = value;
++        break;
++    case A_RTC_CNTL_INT_CLR:
++        s->int_raw &= ~value;
++        break;
++    case A_RTC_CNTL_EXT_WAKEUP_CONF:
++        s->ext_wakeup_conf = value;
++        break;
++    case A_RTC_CNTL_SLP_REJECT_CONF:
++        s->slp_reject_conf = value;
++        break;
++    case A_RTC_CNTL_DIG_PWC:
++        s->dig_pwc_reg = value;
++        break;
++    case A_RTC_CNTL_EXT_WAKEUP1:
++        s->ext_wakeup1 = value & ~R_RTC_CNTL_EXT_WAKEUP1_STATUS_CLR_MASK;
++        if (FIELD_EX32(value, RTC_CNTL_EXT_WAKEUP1, STATUS_CLR)) {
++            s->ext_wakeup1_status = 0;
++        }
++        break;
++    case A_RTC_MEM_CONF:
++        s->mem_conf = value & ~R_RTC_MEM_CONF_CRC_FINISH_MASK;
++        if (FIELD_EX32(value, RTC_MEM_CONF, CRC_START)) {
++            esp32_rtc_mem_crc(s);
++            s->mem_conf |= R_RTC_MEM_CONF_CRC_FINISH_MASK;
+         }
+         break;
+ 
+@@ -155,8 +394,8 @@ static void esp32_rtc_update_cpu_stall(Esp32RtcCntlState* s)
+ 
+     const uint32_t stall_magic_val = 0x86;
+ 
+-    s->cpu_stall_state[0] = procpu_stall == stall_magic_val;
+-    s->cpu_stall_state[1] = appcpu_stall == stall_magic_val;
++    s->cpu_stall_state[0] = procpu_stall == stall_magic_val || s->asleep;
++    s->cpu_stall_state[1] = appcpu_stall == stall_magic_val || s->asleep;
+ 
+     qemu_set_irq(s->cpu_stall_req[0], s->cpu_stall_state[0]);
+     qemu_set_irq(s->cpu_stall_req[1], s->cpu_stall_state[1]);
+@@ -182,6 +421,11 @@ static void esp32_rtc_cntl_reset_hold(Object *obj, ResetType type)
+     Esp32RtcCntlState *s = ESP32_RTC_CNTL(obj);
+ 
+     s->time_base_ns = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
++    s->asleep = false;
++    qemu_set_irq(s->asleep_out, 0);
++    s->wakeup_cause = 0;
++    s->int_raw = 0;
++    timer_del(s->wake_timer);
+ }
+ 
+ static void esp32_rtc_cntl_realize(DeviceState *dev, Error **errp)
+@@ -196,6 +440,12 @@ static void esp32_rtc_cntl_init(Object *obj)
+     memory_region_init_io(&s->iomem, obj, &esp32_rtc_cntl_ops, s,
+                           TYPE_ESP32_RTC_CNTL, ESP32_RTC_CNTL_SIZE);
+     sysbus_init_mmio(sbd, &s->iomem);
++    memory_region_init_io(&s->ext0_iomem, obj, &esp32_rtc_ext0_ops, s,
++                          TYPE_ESP32_RTC_CNTL ".ext0", 4);
++    sysbus_init_mmio(sbd, &s->ext0_iomem);
++    s->wake_timer = timer_new_ns(QEMU_CLOCK_VIRTUAL, esp32_rtc_look, s);
++    qdev_init_gpio_in_named(DEVICE(sbd), esp32_rtc_pins_changed, ESP32_RTC_PINS_GPIO, 1);
++    qdev_init_gpio_out_named(DEVICE(sbd), &s->asleep_out, ESP32_RTC_ASLEEP_GPIO, 1);
+     sysbus_init_irq(sbd, &s->irq);
+     qdev_init_gpio_out_named(DEVICE(sbd), &s->dig_reset_req, ESP32_RTC_DIG_RESET_GPIO, 1);
+     qdev_init_gpio_out_named(DEVICE(sbd), &s->cpu_reset_req[0], ESP32_RTC_CPU_RESET_GPIO, ESP32_CPU_COUNT);
 diff --git a/hw/misc/esp32_wifi.c b/hw/misc/esp32_wifi.c
 new file mode 100644
 index 0000000..856836b
@@ -828,10 +1196,10 @@ index 0000000..856836b
 +type_init(esp32_wifi_register_types)
 diff --git a/hw/misc/esp32_wifi_ap.c b/hw/misc/esp32_wifi_ap.c
 new file mode 100644
-index 0000000..1f5d492
+index 0000000..7e3e931
 --- /dev/null
 +++ b/hw/misc/esp32_wifi_ap.c
-@@ -0,0 +1,1081 @@
+@@ -0,0 +1,1157 @@
 +/**
 + * QEMU WLAN access point emulation
 + *
@@ -867,12 +1235,14 @@ index 0000000..1f5d492
 +#include "qom/object.h"
 +#include "net/net.h"
 +#include "qemu/timer.h"
++#include "qapi/error.h"
 +
 +#include "hw/irq.h"
 +#include "hw/misc/esp32_wifi.h"
 +#include "hw/misc/esp32_phya.h"
 +#include "esp32_wlan.h"
 +#include "esp32_wlan_packet.h"
++#include "esp32_wpa.h"
 +
 +// 50ms between beacons
 +#define BEACON_TIME 500000000
@@ -900,10 +1270,68 @@ index 0000000..1f5d492
 +access_point_info access_points[]={
 +    {"PICSimLabWifi",1,-25,{0x10,0x01,0x00,0xc4,0x0a,0x56}},
 +    {"Espressif",5,-30,{0x10,0x01,0x00,0xc4,0x0a,0x51}},
-+    {"MasseyWifi",10,-40,{0x10,0x01,0x00,0xc4,0x0a,0x52}}
++    {"MasseyWifi",10,-40,{0x10,0x01,0x00,0xc4,0x0a,0x52}},
++    /* The user's own, where wifi-ssid names one; the last, as it may not be. */
++    {NULL,6,-25,{0x10,0x01,0x00,0xc4,0x0a,0x57}}
 +};
 +
-+int nb_aps=sizeof(access_points)/sizeof(access_point_info);
++int nb_aps=sizeof(access_points)/sizeof(access_point_info) - 1;
++
++static char *esp32_wifi_get_ssid(Object *obj, Error **errp)
++{
++    return g_strdup(ESP32_WIFI(obj)->wifi_ssid);
++}
++
++static void esp32_wifi_set_ssid(Object *obj, const char *value, Error **errp)
++{
++    if (!value[0] || strlen(value) > 32) {
++        error_setg(errp, "wifi-ssid is 1 to 32 bytes");
++        return;
++    }
++    g_free(ESP32_WIFI(obj)->wifi_ssid);
++    ESP32_WIFI(obj)->wifi_ssid = g_strdup(value);
++    access_points[ARRAY_SIZE(access_points) - 1].ssid = ESP32_WIFI(obj)->wifi_ssid;
++    nb_aps = ARRAY_SIZE(access_points);
++}
++
++static char *esp32_wifi_get_password(Object *obj, Error **errp)
++{
++    return g_strdup("");                /* not told to who asks */
++}
++
++static void esp32_wifi_set_password(Object *obj, const char *value, Error **errp)
++{
++    if (strlen(value) < 8 || strlen(value) > 63) {
++        error_setg(errp, "wifi-password is 8 to 63 bytes, as WPA2's is");
++        return;
++    }
++    g_free(ESP32_WIFI(obj)->wifi_password);
++    ESP32_WIFI(obj)->wifi_password = g_strdup(value);
++}
++
++/* Both from a file, the network's name its first line and its password, if it
++ * has one, its second: a command line is everybody's to read. */
++static char *esp32_wifi_get_file(Object *obj, Error **errp)
++{
++    return g_strdup("");
++}
++
++static void esp32_wifi_set_file(Object *obj, const char *value, Error **errp)
++{
++    ERRP_GUARD();
++    g_autofree char *text = NULL;
++    g_auto(GStrv) lines = NULL;
++
++    if (!g_file_get_contents(value, &text, NULL, NULL)) {
++        error_setg(errp, "wifi-file: %s cannot be read", value);
++        return;
++    }
++    lines = g_strsplit(text, "\n", 3);
++    esp32_wifi_set_ssid(obj, lines[0] ? lines[0] : "", errp);
++    if (!*errp && lines[0] && lines[1] && lines[1][0]) {
++        esp32_wifi_set_password(obj, lines[1], errp);
++    }
++}
 +
 +/* The access points can be switched off, as a router is when it restarts: while
 + * the property access-points-off is set, they send no beacons and answer
@@ -925,6 +1353,10 @@ index 0000000..1f5d492
 +    object_class_property_add_bool(klass, "access-points-off",
 +                                   esp32_wifi_get_access_points_off,
 +                                   esp32_wifi_set_access_points_off);
++    object_class_property_add_str(klass, "wifi-ssid", esp32_wifi_get_ssid, esp32_wifi_set_ssid);
++    object_class_property_add_str(klass, "wifi-password", esp32_wifi_get_password,
++                                  esp32_wifi_set_password);
++    object_class_property_add_str(klass, "wifi-file", esp32_wifi_get_file, esp32_wifi_set_file);
 +}
 +
 +static void esp32_wifi_send_deauth(Esp32WifiState *s)
@@ -1140,6 +1572,7 @@ index 0000000..1f5d492
 +    struct mac80211_frame *frame;
 +    Esp32WifiState *s = (Esp32WifiState *)opaque;
 +    esp32_softap_tick(s);
++    esp32_wpa_tick(s);
 +    static int deauths_left;
 +    static bool was_off;
 +    if (s->access_points_off && s->mode == Esp32_Mode_Station) {
@@ -1173,7 +1606,8 @@ index 0000000..1f5d492
 +          int ap = (i + s->beacon_ap)%nb_aps;
 +          if (access_points[ap].channel==esp32_wifi_channel) {
 +              memcpy(s->ap_macaddr,access_points[ap].mac_address,6);
-+              frame = Esp32_WLAN_create_beacon_frame(&access_points[ap]);
++              frame = Esp32_WLAN_create_beacon_frame(&access_points[ap],
++                                                     esp32_wpa_password(s, &access_points[ap]) != NULL);
 +              Esp32_WLAN_init_ap_frame(s, frame);
 +              Esp32_WLAN_insert_frame(s, frame);
 +              break;
@@ -1593,6 +2027,10 @@ index 0000000..1f5d492
 +        if (s->mode == Esp32_Mode_Station && s->ap_state == Esp32_WLAN__STATE_ASSOCIATED) {
 +            /* From-DS: addr3 is the real sender, as on a bridged network. */
 +            memcpy(frame->bssid_address, &buf[6], 6);
++            if (!esp32_wpa_to_station(s, frame)) {
++                free(frame);
++                return size;
++            }
 +        }
 +        Esp32_WLAN_insert_frame(s, frame);
 +    }
@@ -1610,6 +2048,7 @@ index 0000000..1f5d492
 +
 +void Esp32_WLAN_reset_ap(Esp32WifiState *s) {
 +    esp32_softap_drop("reset");
++    esp32_wpa_stop(s);
 +    esp32_wifi_channel = 0;
 +    s->ap_state = Esp32_WLAN__STATE_NOT_AUTHENTICATED;
 +    s->beacon_ap=0;
@@ -1804,7 +2243,7 @@ index 0000000..1f5d492
 +            switch(frame->frame_control.sub_type) {
 +                case IEEE80211_TYPE_MGT_SUBTYPE_PROBE_REQ:
 +                    DEBUG_PRINT_AP(("Received probe request!\n"));
-+                    reply = Esp32_WLAN_create_probe_response(ap_info);
++                    reply = Esp32_WLAN_create_probe_response(ap_info, esp32_wpa_password(s, ap_info) != NULL);
 +                    break;
 +                case IEEE80211_TYPE_MGT_SUBTYPE_AUTHENTICATION:
 +                    DEBUG_PRINT_AP(("Received authentication req!\n"));
@@ -1829,6 +2268,10 @@ index 0000000..1f5d492
 +                memcpy(reply->destination_address, frame->source_address, 6);
 +                Esp32_WLAN_init_ap_frame(s, reply);
 +                Esp32_WLAN_insert_frame(s, reply);
++                if (frame->frame_control.sub_type == IEEE80211_TYPE_MGT_SUBTYPE_ASSOCIATION_REQ &&
++                    s->ap_state == Esp32_WLAN__STATE_ASSOCIATED) {
++                    esp32_wpa_start(s, ap_info);
++                }
 +            }
 +        }
 +    }
@@ -1841,7 +2284,8 @@ index 0000000..1f5d492
 +        return;
 +    }
 +    if ((frame->frame_control.type == IEEE80211_TYPE_DATA) &&
-+        (frame->frame_control.sub_type == IEEE80211_TYPE_DATA_SUBTYPE_DATA)) {
++        (frame->frame_control.sub_type == IEEE80211_TYPE_DATA_SUBTYPE_DATA) &&
++        (s->ap_state != Esp32_WLAN__STATE_ASSOCIATED || esp32_wpa_from_station(s, frame))) {
 +        if(s->ap_state == Esp32_WLAN__STATE_STA_DHCP) {
 +            dhcp_request_t *req=(dhcp_request_t *)&frame->data_and_fcs[8];
 +            // check for a dhcp offer
@@ -2201,10 +2645,10 @@ index 0000000..474c92d
 +#endif // esp32_wlan_h
 diff --git a/hw/misc/esp32_wlan_packet.c b/hw/misc/esp32_wlan_packet.c
 new file mode 100644
-index 0000000..fa0e3d4
+index 0000000..4f7fbaa
 --- /dev/null
 +++ b/hw/misc/esp32_wlan_packet.c
-@@ -0,0 +1,306 @@
+@@ -0,0 +1,313 @@
 +/**
 + * QEMU WLAN access point emulation
 + *
@@ -2240,6 +2684,7 @@ index 0000000..fa0e3d4
 +
 +#include "esp32_wlan.h"
 +#include "esp32_wlan_packet.h"
++#include "esp32_wpa.h"
 +
 +// the frame checksum isn't used so just put zero in there.
 +void insertCRC(mac80211_frame *frame) {
@@ -2307,18 +2752,21 @@ index 0000000..fa0e3d4
 +    add_tag(frame,IEEE80211_BEACON_PARAM_SSID,strlen(ssid),(uint8_t *)ssid);
 +}
 +
-+mac80211_frame *Esp32_WLAN_create_beacon_frame(access_point_info *ap) {
++mac80211_frame *Esp32_WLAN_create_beacon_frame(access_point_info *ap, bool wpa) {
 +    mac80211_frame *frame=new_frame(IEEE80211_TYPE_MGT,IEEE80211_TYPE_MGT_SUBTYPE_BEACON);
 +    frame->signal_strength=ap->sigstrength;
 +    memcpy(frame->destination_address,BROADCAST,6);
 +    frame->beacon_info.timestamp=qemu_clock_get_ns(QEMU_CLOCK_REALTIME)/1000;
 +    frame->beacon_info.interval=1000;
-+    frame->beacon_info.capability=1;
++    frame->beacon_info.capability=wpa ? 0x11 : 1;
 +    frame->pos=12;
 +    add_ssid(frame,ap->ssid);
 +    add_rates(frame);
 +    add_tag(frame,IEEE80211_BEACON_PARAM_CHANNEL,1,(uint8_t[]){ap->channel});
 +    add_tag(frame,IEEE80211_BEACON_PARAM_TIM,4,(uint8_t[]){4,1,3,0,0});
++    if (wpa) {
++        add_data(frame, sizeof(esp32_wpa_rsn), (uint8_t *)esp32_wpa_rsn);
++    }
 +    return frame;
 +}
 +
@@ -2403,15 +2851,18 @@ index 0000000..fa0e3d4
 +    return frame;
 +}
 +
-+mac80211_frame *Esp32_WLAN_create_probe_response(access_point_info *ap) {
++mac80211_frame *Esp32_WLAN_create_probe_response(access_point_info *ap, bool wpa) {
 +    mac80211_frame *frame=new_frame(IEEE80211_TYPE_MGT,IEEE80211_TYPE_MGT_SUBTYPE_PROBE_RESP);
 +    frame->beacon_info.timestamp=qemu_clock_get_ns(QEMU_CLOCK_REALTIME)/1000;
 +    frame->beacon_info.interval=1000;
-+    frame->beacon_info.capability=1;
++    frame->beacon_info.capability=wpa ? 0x11 : 1;
 +    frame->pos=12;
 +    add_ssid(frame,ap->ssid);
 +    add_rates(frame);
 +    add_tag(frame,IEEE80211_BEACON_PARAM_CHANNEL,1,(uint8_t[]){ap->channel});
++    if (wpa) {
++        add_data(frame, sizeof(esp32_wpa_rsn), (uint8_t *)esp32_wpa_rsn);
++    }
 +    return frame;
 +}
 +
@@ -2513,7 +2964,7 @@ index 0000000..fa0e3d4
 +}
 diff --git a/hw/misc/esp32_wlan_packet.h b/hw/misc/esp32_wlan_packet.h
 new file mode 100644
-index 0000000..53e64bb
+index 0000000..5c06b6d
 --- /dev/null
 +++ b/hw/misc/esp32_wlan_packet.h
 @@ -0,0 +1,56 @@
@@ -2556,8 +3007,8 @@ index 0000000..53e64bb
 +void Esp32_WLAN_init_ap_frame(Esp32WifiState *s, struct mac80211_frame *frame);
 +int Esp32_WLAN_dumpFrame(struct mac80211_frame *frame, int frame_len, char *filename);
 +void Esp32_WLAN_insert_frame(Esp32WifiState *s, struct mac80211_frame *frame);
-+struct mac80211_frame *Esp32_WLAN_create_beacon_frame(access_point_info *ap);
-+struct mac80211_frame *Esp32_WLAN_create_probe_response(access_point_info *ap);
++struct mac80211_frame *Esp32_WLAN_create_beacon_frame(access_point_info *ap, bool wpa);
++struct mac80211_frame *Esp32_WLAN_create_probe_response(access_point_info *ap, bool wpa);
 +struct mac80211_frame *Esp32_WLAN_create_probe_request(access_point_info *ap);
 +struct mac80211_frame *Esp32_WLAN_create_authentication_request(void);
 +struct mac80211_frame *Esp32_WLAN_create_authentication_response(access_point_info *ap);
@@ -2573,6 +3024,366 @@ index 0000000..53e64bb
 +void insertCRC(mac80211_frame *frame);
 +
 +#endif // esp32_wlan_packet_h
+diff --git a/hw/misc/esp32_wpa.c b/hw/misc/esp32_wpa.c
+new file mode 100644
+index 0000000..7cdf8c0
+--- /dev/null
++++ b/hw/misc/esp32_wpa.c
+@@ -0,0 +1,314 @@
++/*
++ * WPA2-Personal as an access point does it: the RSN element, the four-way
++ * handshake (IEEE 802.11-2016, 12.7.6) with CCMP for both keys, and the packet
++ * numbers of the frames after it.
++ *
++ * Nothing is encrypted in the air, as there is none: the ESP32's MAC encrypts
++ * and decrypts in hardware, below what the guest's memory holds and this model
++ * sees, so a protected frame here is the plain one with its CCMP header. What
++ * the guest's software does is done in full - the PMK from the password, the
++ * PTK, the MICs and the wrapped group key - so a wrong password fails as it
++ * does at a real access point: the station's second message does not verify.
++ *
++ * This code is licensed under the GPL version 2 or later, as QEMU's is.
++ */
++
++#include "qemu/osdep.h"
++#include "qapi/error.h"
++#include "qemu/guest-random.h"
++#include "qemu/timer.h"
++#include "crypto/cipher.h"
++#include "crypto/hmac.h"
++#include "crypto/pbkdf.h"
++#include "esp32_wpa.h"
++#include "esp32_wlan_packet.h"
++
++#define KEY_VERSION_AES 0x0002      /* HMAC-SHA1-128 and AES key wrap */
++#define KEY_PAIRWISE    0x0008
++#define KEY_INSTALL     0x0040
++#define KEY_ACK         0x0080
++#define KEY_MIC         0x0100
++#define KEY_SECURE      0x0200
++#define KEY_ENCRYPTED   0x1000
++
++#define EAPOL_FIXED 99              /* an EAPOL-Key frame without its data */
++#define AT_INFO     5
++#define AT_KEYLEN   7
++#define AT_REPLAY   9
++#define AT_NONCE    17
++#define AT_MIC      81
++#define AT_DATALEN  97
++
++#define RESEND_NS   1000000000LL
++#define RESENDS     4
++
++enum { WPA_OFF, WPA_SENT_1, WPA_SENT_3, WPA_OPEN };
++
++const uint8_t esp32_wpa_rsn[22] = {
++    0x30, 20, 1, 0,
++    0x00, 0x0f, 0xac, 4,            /* the group's cipher, CCMP */
++    1, 0, 0x00, 0x0f, 0xac, 4,      /* the pair's, CCMP */
++    1, 0, 0x00, 0x0f, 0xac, 2,      /* by a password */
++    0, 0
++};
++
++static struct {
++    int state;
++    uint8_t ap[6];
++    uint8_t pmk[32];
++    uint8_t ptk[48];                /* KCK, KEK, TK */
++    uint8_t gtk[16];
++    uint8_t anonce[32];
++    uint64_t replay;
++    uint64_t sent_pn;
++    int resends;
++    int64_t last_sent;
++} wpa;
++
++static void say(const char *text)
++{
++    printf("esp32_wifi: WPA2: %s\n", text);
++    fflush(stdout);
++}
++
++static void hmac_sha1(const uint8_t *key, size_t nkey, const uint8_t *data, size_t length,
++                      uint8_t out[20])
++{
++    g_autoptr(QCryptoHmac) hmac = qcrypto_hmac_new(QCRYPTO_HASH_ALGO_SHA1, key, nkey, &error_abort);
++    size_t size = 20;
++
++    qcrypto_hmac_bytes(hmac, (const char *)data, length, &out, &size, &error_abort);
++}
++
++/* 12.7.1.3: PRF-384 over the two addresses and the two nonces, the lesser of
++ * each first. */
++static void make_ptk(const uint8_t *station, const uint8_t *snonce)
++{
++    static const char label[] = "Pairwise key expansion";
++    uint8_t data[sizeof(label) + 76 + 1];
++    uint8_t *at = data + sizeof(label);
++    uint8_t block[20];
++    int low = memcmp(wpa.ap, station, 6) < 0;
++
++    memcpy(data, label, sizeof(label));             /* with its NUL */
++    memcpy(at, low ? wpa.ap : station, 6);
++    memcpy(at + 6, low ? station : wpa.ap, 6);
++    low = memcmp(wpa.anonce, snonce, 32) < 0;
++    memcpy(at + 12, low ? wpa.anonce : snonce, 32);
++    memcpy(at + 44, low ? snonce : wpa.anonce, 32);
++    for (int i = 0; i < 3; i++) {
++        at[76] = i;
++        hmac_sha1(wpa.pmk, 32, data, sizeof(data), block);
++        memcpy(wpa.ptk + 20 * i, block, MIN(20, 48 - 20 * i));
++    }
++}
++
++/* RFC 3394's key wrap of n 8-byte blocks, with the KEK: n + 1 blocks. */
++static void wrap(const uint8_t *plain, int n, uint8_t *out)
++{
++    g_autoptr(QCryptoCipher) aes = qcrypto_cipher_new(QCRYPTO_CIPHER_ALGO_AES_128, QCRYPTO_CIPHER_MODE_ECB,
++                                                      wpa.ptk + 16, 16, &error_abort);
++    uint8_t block[16];
++
++    memset(out, 0xa6, 8);
++    memcpy(out + 8, plain, 8 * n);
++    for (int j = 0; j < 6; j++) {
++        for (int i = 1; i <= n; i++) {
++            memcpy(block, out, 8);
++            memcpy(block + 8, out + 8 * i, 8);
++            qcrypto_cipher_encrypt(aes, block, block, 16, &error_abort);
++            block[7] ^= n * j + i;
++            memcpy(out, block, 8);
++            memcpy(out + 8 * i, block + 8, 8);
++        }
++    }
++}
++
++/* An EAPOL-Key frame to the station, with a MIC where the PTK is known. */
++static void send_key(Esp32WifiState *s, int info, const uint8_t *data, int length)
++{
++    uint8_t packet[14 + EAPOL_FIXED + 128] = { 0 };
++    uint8_t *key = packet + 14;
++    mac80211_frame *frame;
++
++    packet[12] = 0x88;
++    packet[13] = 0x8e;
++    key[0] = 2;                                     /* 802.1X-2004 */
++    key[1] = 3;                                     /* EAPOL-Key */
++    stw_be_p(key + 2, EAPOL_FIXED - 4 + length);
++    key[4] = 2;                                     /* RSN's descriptor */
++    stw_be_p(key + AT_INFO, info);
++    stw_be_p(key + AT_KEYLEN, 16);
++    stq_be_p(key + AT_REPLAY, ++wpa.replay);
++    memcpy(key + AT_NONCE, wpa.anonce, 32);
++    stw_be_p(key + AT_DATALEN, length);
++    memcpy(key + EAPOL_FIXED, data, length);
++    if (info & KEY_MIC) {
++        uint8_t mic[20];
++
++        hmac_sha1(wpa.ptk, 16, key, EAPOL_FIXED + length, mic);
++        memcpy(key + AT_MIC, mic, 16);
++    }
++    wpa.last_sent = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
++    frame = Esp32_WLAN_create_data_packet(s, packet, 14 + EAPOL_FIXED + length);
++    Esp32_WLAN_init_ap_frame(s, frame);
++    memcpy(frame->source_address, wpa.ap, 6);
++    memcpy(frame->bssid_address, wpa.ap, 6);
++    frame->signal_strength = -25;
++    Esp32_WLAN_insert_frame(s, frame);
++}
++
++static void send_1(Esp32WifiState *s)
++{
++    send_key(s, KEY_VERSION_AES | KEY_PAIRWISE | KEY_ACK, NULL, 0);
++    wpa.state = WPA_SENT_1;
++}
++
++/* The RSN element again, and the group's key, padded and wrapped. */
++static void send_3(Esp32WifiState *s)
++{
++    uint8_t plain[48] = { 0 };
++    uint8_t wrapped[56];
++    static const uint8_t kde[8] = { 0xdd, 22, 0x00, 0x0f, 0xac, 1, 1, 0 };
++
++    memcpy(plain, esp32_wpa_rsn, 22);
++    memcpy(plain + 22, kde, 8);
++    memcpy(plain + 30, wpa.gtk, 16);
++    plain[46] = 0xdd;
++    wrap(plain, 6, wrapped);
++    send_key(s, KEY_VERSION_AES | KEY_PAIRWISE | KEY_INSTALL | KEY_ACK | KEY_MIC | KEY_SECURE | KEY_ENCRYPTED,
++             wrapped, sizeof(wrapped));
++    wpa.state = WPA_SENT_3;
++}
++
++const char *esp32_wpa_password(Esp32WifiState *s, const access_point_info *ap)
++{
++    return s->wifi_password && s->wifi_password[0] && ap && s->wifi_ssid && ap->ssid == s->wifi_ssid ?
++           s->wifi_password : NULL;
++}
++
++void esp32_wpa_stop(Esp32WifiState *s)
++{
++    memset(&wpa, 0, sizeof(wpa));
++}
++
++void esp32_wpa_start(Esp32WifiState *s, const access_point_info *ap)
++{
++    const char *password = esp32_wpa_password(s, ap);
++
++    esp32_wpa_stop(s);
++    if (!password) {
++        return;
++    }
++    memcpy(wpa.ap, ap->mac_address, 6);
++    qcrypto_pbkdf2(QCRYPTO_HASH_ALGO_SHA1, (const uint8_t *)password, strlen(password),
++                   (const uint8_t *)ap->ssid, strlen(ap->ssid), 4096, wpa.pmk, 32, &error_abort);
++    qemu_guest_getrandom_nofail(wpa.anonce, sizeof(wpa.anonce));
++    qemu_guest_getrandom_nofail(wpa.gtk, sizeof(wpa.gtk));
++    send_1(s);
++}
++
++/* The station's side of the handshake: its second message and its fourth. */
++static void from_handshake(Esp32WifiState *s, const uint8_t *station, uint8_t *key, int room)
++{
++    uint8_t theirs[16], mic[20];
++    int info, length;
++
++    if (room < EAPOL_FIXED || key[1] != 3) {
++        return;
++    }
++    info = lduw_be_p(key + AT_INFO);
++    length = 4 + lduw_be_p(key + 2);
++    if (length < EAPOL_FIXED || length > room || (info & KEY_ACK) || !(info & KEY_MIC) ||
++        ldq_be_p(key + AT_REPLAY) != wpa.replay) {
++        return;
++    }
++    if (wpa.state == WPA_SENT_1) {
++        make_ptk(station, key + AT_NONCE);
++    } else if (wpa.state != WPA_SENT_3) {
++        return;
++    }
++    memcpy(theirs, key + AT_MIC, 16);
++    memset(key + AT_MIC, 0, 16);
++    hmac_sha1(wpa.ptk, 16, key, length, mic);
++    if (memcmp(theirs, mic, 16)) {
++        say("the station's password is not this network's");
++        return;
++    }
++    if (wpa.state == WPA_SENT_1) {
++        wpa.resends = 0;
++        send_3(s);
++    } else if (info & KEY_SECURE) {
++        wpa.state = WPA_OPEN;
++        say("the station has its keys");
++    }
++}
++
++bool esp32_wpa_from_station(Esp32WifiState *s, mac80211_frame *frame)
++{
++    if (wpa.state == WPA_OFF) {
++        return true;
++    }
++    if (frame->frame_control.flags & 0x40) {
++        if (wpa.state != WPA_OPEN || frame->frame_length < IEEE80211_HEADER_SIZE + 16) {
++            return false;
++        }
++        memmove(frame->data_and_fcs, frame->data_and_fcs + 8, sizeof(frame->data_and_fcs) - 8);
++        frame->frame_length -= 8;
++        frame->frame_control.flags &= ~0x40;
++    } else if (frame->data_and_fcs[6] != 0x88 || frame->data_and_fcs[7] != 0x8e) {
++        return false;
++    }
++    if (frame->data_and_fcs[6] == 0x88 && frame->data_and_fcs[7] == 0x8e) {
++        from_handshake(s, frame->source_address, frame->data_and_fcs + 8,
++                       (int)frame->frame_length - IEEE80211_HEADER_SIZE - 8);
++        return false;
++    }
++    return true;
++}
++
++bool esp32_wpa_to_station(Esp32WifiState *s, mac80211_frame *frame)
++{
++    uint64_t pn;
++    int length = frame->frame_length - IEEE80211_HEADER_SIZE;
++
++    if (wpa.state == WPA_OFF) {
++        return true;
++    }
++    if (wpa.state != WPA_OPEN || length < 0 || length + 24 > sizeof(frame->data_and_fcs)) {
++        return false;
++    }
++    /* The CCMP header: the packet number, its low two bytes first. Its MIC of
++     * eight follows the data, which the guest cuts off unread. */
++    pn = ++wpa.sent_pn;
++    memmove(frame->data_and_fcs + 8, frame->data_and_fcs, length);
++    frame->data_and_fcs[0] = pn;
++    frame->data_and_fcs[1] = pn >> 8;
++    frame->data_and_fcs[2] = 0;
++    frame->data_and_fcs[3] = 0x20;                  /* an extended IV, key 0 */
++    stl_le_p(frame->data_and_fcs + 4, pn >> 16);
++    memset(frame->data_and_fcs + 8 + length, 0, 8);
++    frame->frame_length += 16;
++    frame->frame_control.flags |= 0x40;
++    return true;
++}
++
++void esp32_wpa_tick(Esp32WifiState *s)
++{
++    if ((wpa.state != WPA_SENT_1 && wpa.state != WPA_SENT_3) ||
++        qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) - wpa.last_sent < RESEND_NS) {
++        return;
++    }
++    if (++wpa.resends > RESENDS) {
++        say("the handshake is given up");
++        esp32_wpa_stop(s);
++        wpa.state = WPA_SENT_1;                     /* nothing passes */
++        wpa.last_sent = INT64_MAX;
++        return;
++    }
++    if (wpa.state == WPA_SENT_1) {
++        send_1(s);
++    } else {
++        send_3(s);
++    }
++}
+diff --git a/hw/misc/esp32_wpa.h b/hw/misc/esp32_wpa.h
+new file mode 100644
+index 0000000..72eab92
+--- /dev/null
++++ b/hw/misc/esp32_wpa.h
+@@ -0,0 +1,34 @@
++/*
++ * The access point's side of WPA2-Personal, for the Wi-Fi the ESP32 models
++ * have (esp32_wpa.c).
++ */
++#ifndef ESP32_WPA_H
++#define ESP32_WPA_H
++
++#include "esp32_wlan.h"
++#include "hw/misc/esp32_wifi.h"
++
++/* The RSN element the access point announces, 22 bytes with its header. */
++extern const uint8_t esp32_wpa_rsn[22];
++
++/* The password of `ap`, or NULL for an open one. */
++const char *esp32_wpa_password(Esp32WifiState *s, const access_point_info *ap);
++
++/* A station associated with `ap`: the handshake begins anew. */
++void esp32_wpa_start(Esp32WifiState *s, const access_point_info *ap);
++/* It left, or the machine was reset: no key is held. */
++void esp32_wpa_stop(Esp32WifiState *s);
++
++/* A data frame from the station to the access point it joined, its CCMP
++ * header taken off. True where it goes on to the network; false where it was
++ * the handshake's, or is not let past it. */
++bool esp32_wpa_from_station(Esp32WifiState *s, mac80211_frame *frame);
++
++/* A data frame to the station, made a protected one. False where there is no
++ * key yet, and it is not to be sent. */
++bool esp32_wpa_to_station(Esp32WifiState *s, mac80211_frame *frame);
++
++/* Each tick of the beacons': a message unanswered is sent again. */
++void esp32_wpa_tick(Esp32WifiState *s);
++
++#endif
 diff --git a/hw/misc/esp32c3_ana.c b/hw/misc/esp32c3_ana.c
 new file mode 100644
 index 0000000..4857ce4
@@ -2943,10 +3754,10 @@ index 0000000..7d38fc2
 +
 +type_init(esp32C3_wifi_register_types)
 diff --git a/hw/misc/meson.build b/hw/misc/meson.build
-index dc9ff35..40788e3 100644
+index dc9ff35..85d3065 100644
 --- a/hw/misc/meson.build
 +++ b/hw/misc/meson.build
-@@ -145,7 +145,15 @@ system_ss.add(when: 'CONFIG_XTENSA_ESP32', if_true: files(
+@@ -145,7 +145,16 @@ system_ss.add(when: 'CONFIG_XTENSA_ESP32', if_true: files(
    'esp32_aes.c',
    'esp32_ledc.c',
    'esp32_flash_enc.c',
@@ -2959,11 +3770,12 @@ index dc9ff35..40788e3 100644
 +  'esp32_phya.c',
 +  'esp32_wifi.c',
 +  'esp32_wifi_ap.c',
++  'esp32_wpa.c',
 +  'esp32_wlan_packet.c'
  ))
  
  system_ss.add(when: 'CONFIG_RISCV_ESP32C3', if_true: files(
-@@ -155,7 +163,13 @@ system_ss.add(when: 'CONFIG_RISCV_ESP32C3', if_true: files(
+@@ -155,7 +164,14 @@ system_ss.add(when: 'CONFIG_RISCV_ESP32C3', if_true: files(
    'esp32c3_jtag.c',
    'esp32c3_rtc_cntl.c',
    'esp_hmac.c',
@@ -2971,6 +3783,7 @@ index dc9ff35..40788e3 100644
 +  'esp32c3_hmac.c',
 +  'esp32c3_wifi.c',
 +  'esp32_wifi_ap.c',
++  'esp32_wpa.c',
 +  'esp32_wlan_packet.c',
 +  'esp32c3_ana.c',
 +  'esp32_phya.c',
@@ -4331,8 +5144,43 @@ index 4c12114..c254062 100644
  system_ss.add(when: 'CONFIG_IBEX', if_true: files('ibex_spi_host.c'))
  system_ss.add(when: 'CONFIG_BCM2835_SPI', if_true: files('bcm2835_spi.c'))
  system_ss.add(when: 'CONFIG_PNV_SPI', if_true: files('pnv_spi.c'))
+diff --git a/hw/timer/esp32_timg.c b/hw/timer/esp32_timg.c
+index f0f0d64..99fa127 100644
+--- a/hw/timer/esp32_timg.c
++++ b/hw/timer/esp32_timg.c
+@@ -486,6 +486,30 @@ static void esp32_timg_timer_update_alarm(Esp32TimgTimerState *ts, uint64_t ns_n
+     timer_mod_anticipate_ns(&ts->alarm_timer, ns_now + ns_to_alarm);
+ }
+ 
++void esp32_timg_set_asleep(Esp32TimgState *s, bool asleep)
++{
++    QEMUTimer *timers[4] = { &s->t0.alarm_timer, &s->t1.alarm_timer, &s->lact.alarm_timer,
++                             &s->wdt.stage_timer };
++    uint64_t *bases[4] = { &s->t0.ns_base, &s->t1.ns_base, &s->lact.ns_base, &s->wdt.ns_base };
++    int64_t now = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
++
++    if (asleep == (s->asleep_ns != 0)) {
++        return;
++    }
++    for (int i = 0; i < 4; i++) {
++        if (asleep) {
++            s->left_ns[i] = timer_pending(timers[i]) ? timer_expire_time_ns(timers[i]) - now : -1;
++            timer_del(timers[i]);
++        } else {
++            *bases[i] += now - s->asleep_ns;
++            if (s->left_ns[i] >= 0) {
++                timer_mod_ns(timers[i], now + s->left_ns[i]);
++            }
++        }
++    }
++    s->asleep_ns = asleep ? now : 0;
++}
++
+ static bool esp32_timg_wdt_protected(Esp32TimgWdtState *ws)
+ {
+     return ws->protect_reg != ESP32_TIMG_WDT_PROTECT_WORD;
 diff --git a/hw/xtensa/esp32.c b/hw/xtensa/esp32.c
-index c3cf32e..b0bee95 100644
+index c3cf32e..319f188 100644
 --- a/hw/xtensa/esp32.c
 +++ b/hw/xtensa/esp32.c
 @@ -26,6 +26,9 @@
@@ -4345,7 +5193,45 @@ index c3cf32e..b0bee95 100644
  #include "hw/sd/dwc_sdmmc.h"
  #include "core-esp32/core-isa.h"
  #include "qemu/datadir.h"
-@@ -271,6 +274,38 @@ static void esp32_soc_add_unimp_device(MemoryRegion *dest, const char* name, hwa
+@@ -229,6 +232,15 @@ static void esp32_cpu_stall(void* opaque, int n, int level)
+     }
+ }
+ 
++static void esp32_asleep(void *opaque, int n, int level)
++{
++    Esp32SocState *s = ESP32_SOC(opaque);
++
++    for (int i = 0; i < ESP32_TIMG_COUNT; ++i) {
++        esp32_timg_set_asleep(&s->timg[i], level);
++    }
++}
++
+ static void esp32_clk_update(void* opaque, int n, int level)
+ {
+     Esp32SocState *s = ESP32_SOC(opaque);
+@@ -252,6 +264,21 @@ static void esp32_clk_update(void* opaque, int n, int level)
+     clock_update_hz(s->cpu_clk, cpu_clk_freq);
+ }
+ 
++static uint64_t esp32_no_rtcfast_read(void *opaque, hwaddr addr, unsigned int size)
++{
++    return 0;
++}
++
++static void esp32_no_rtcfast_write(void *opaque, hwaddr addr, uint64_t value, unsigned int size)
++{
++}
++
++static const MemoryRegionOps esp32_no_rtcfast_ops = {
++    .read = esp32_no_rtcfast_read,
++    .write = esp32_no_rtcfast_write,
++    .endianness = DEVICE_LITTLE_ENDIAN,
++};
++
+ static void esp32_soc_add_periph_device(MemoryRegion *dest, void* dev, hwaddr dport_base_addr)
+ {
+     MemoryRegion *mr = sysbus_mmio_get_region(SYS_BUS_DEVICE(dev), 0);
+@@ -271,6 +298,38 @@ static void esp32_soc_add_unimp_device(MemoryRegion *dest, const char* name, hwa
      g_free(name_apb);
  }
  
@@ -4384,7 +5270,37 @@ index c3cf32e..b0bee95 100644
  static void esp32_soc_realize(DeviceState *dev, Error **errp)
  {
      Esp32SocState *s = ESP32_SOC(dev);
-@@ -421,8 +456,28 @@ static void esp32_soc_realize(DeviceState *dev, Error **errp)
+@@ -332,6 +391,20 @@ static void esp32_soc_realize(DeviceState *dev, Error **errp)
+ 
+     memory_region_init_alias(rtcfast_d, NULL, "esp32.rtcfast_d", rtcfast_i, 0, memmap[ESP32_MEMREGION_RTCFAST_D].size);
+     memory_region_add_subregion(&s->cpu_specific_mem[0], memmap[ESP32_MEMREGION_RTCFAST_D].base, rtcfast_d);
++    /* The APP CPU has no way to it, and is not stopped for trying: ESP-IDF's
++     * esp_sleep_start reads a count kept there on whichever CPU calls it, as
++     * MicroPython does on this one. What the chip gives it is not known; here
++     * it reads 0, and what it writes is lost. */
++    for (int i = 1; i < ms->smp.cpus; ++i) {
++        MemoryRegion *none = g_new(MemoryRegion, 2);
++
++        memory_region_init_io(&none[0], NULL, &esp32_no_rtcfast_ops, s, "esp32.no-rtcfast_i",
++                              memmap[ESP32_MEMREGION_RTCFAST_I].size);
++        memory_region_add_subregion(&s->cpu_specific_mem[i], memmap[ESP32_MEMREGION_RTCFAST_I].base, &none[0]);
++        memory_region_init_io(&none[1], NULL, &esp32_no_rtcfast_ops, s, "esp32.no-rtcfast_d",
++                              memmap[ESP32_MEMREGION_RTCFAST_D].size);
++        memory_region_add_subregion(&s->cpu_specific_mem[i], memmap[ESP32_MEMREGION_RTCFAST_D].base, &none[1]);
++    }
+ 
+     for (int i = 0; i < ms->smp.cpus; ++i) {
+         qdev_realize(DEVICE(&s->cpu[i]), NULL, &error_fatal);
+@@ -414,6 +487,8 @@ static void esp32_soc_realize(DeviceState *dev, Error **errp)
+                                 qdev_get_gpio_in_named(dev, ESP32_RTC_DIG_RESET_GPIO, 0));
+     qdev_connect_gpio_out_named(DEVICE(&s->rtc_cntl), ESP32_RTC_CLK_UPDATE_GPIO, 0,
+                                 qdev_get_gpio_in_named(dev, ESP32_RTC_CLK_UPDATE_GPIO, 0));
++    qdev_connect_gpio_out_named(DEVICE(&s->rtc_cntl), ESP32_RTC_ASLEEP_GPIO, 0,
++                                qdev_get_gpio_in_named(dev, ESP32_RTC_ASLEEP_GPIO, 0));
+     for (int i = 0; i < ms->smp.cpus; ++i) {
+         qdev_connect_gpio_out_named(DEVICE(&s->rtc_cntl), ESP32_RTC_CPU_RESET_GPIO, i,
+                                     qdev_get_gpio_in_named(dev, ESP32_RTC_CPU_RESET_GPIO, i));
+@@ -421,8 +496,35 @@ static void esp32_soc_realize(DeviceState *dev, Error **errp)
                                      qdev_get_gpio_in_named(dev, ESP32_RTC_CPU_STALL_GPIO, i));
      }
  
@@ -4408,12 +5324,19 @@ index c3cf32e..b0bee95 100644
 +    s->gpio.pin_off = 0x88;
      qdev_realize(DEVICE(&s->gpio), &s->periph_bus, &error_fatal);
      esp32_soc_add_periph_device(sys_mem, &s->gpio, DR_REG_GPIO_BASE);
++    /* The pins that wake it from sleep, and the one RTCIO register that
++     * says which pin alone does, over the rest, which is not modelled. */
++    s->rtc_cntl.gpio = &s->gpio;
++    qdev_connect_gpio_out_named(DEVICE(&s->gpio), "in-changed", 0,
++                                qdev_get_gpio_in_named(DEVICE(&s->rtc_cntl), ESP32_RTC_PINS_GPIO, 0));
++    memory_region_add_subregion_overlap(sys_mem, DR_REG_RTCIO_BASE + 0xbc,
++                                        sysbus_mmio_get_region(SYS_BUS_DEVICE(&s->rtc_cntl), 1), 1);
 +    sysbus_connect_irq(SYS_BUS_DEVICE(&s->gpio), 0,
 +                       qdev_get_gpio_in(intmatrix_dev, ETS_GPIO_INTR_SOURCE));
  
      for (int i = 0; i < ESP32_UART_COUNT; ++i) {
          const hwaddr uart_base[] = {DR_REG_UART_BASE, DR_REG_UART1_BASE, DR_REG_UART2_BASE};
-@@ -525,7 +580,18 @@ static void esp32_soc_realize(DeviceState *dev, Error **errp)
+@@ -525,7 +627,18 @@ static void esp32_soc_realize(DeviceState *dev, Error **errp)
      esp32_soc_add_periph_device(sys_mem, &s->rgb, DR_REG_FRAMEBUF_BASE);
      memory_region_add_subregion_overlap(sys_mem, esp32_memmap[ESP32_MEMREGION_FRAMEBUF].base, &s->rgb.vram, 0);
  
@@ -4433,7 +5356,7 @@ index c3cf32e..b0bee95 100644
      esp32_soc_add_unimp_device(sys_mem, "esp32.rtcio", DR_REG_RTCIO_BASE, 0x400);
      esp32_soc_add_unimp_device(sys_mem, "esp32.rtcio", DR_REG_SENS_BASE, 0x400);
      esp32_soc_add_unimp_device(sys_mem, "esp32.iomux", DR_REG_IO_MUX_BASE, 0x2000);
-@@ -654,6 +720,12 @@ static void esp32_soc_init(Object *obj)
+@@ -654,6 +767,12 @@ static void esp32_soc_init(Object *obj)
      object_initialize_child(obj, "rsa", &s->rsa, TYPE_ESP32_RSA);
  
      object_initialize_child(obj, "efuse", &s->efuse, TYPE_ESP32_EFUSE);
@@ -4446,7 +5369,15 @@ index c3cf32e..b0bee95 100644
  
      object_initialize_child(obj, "flash_enc", &s->flash_enc, TYPE_ESP32_FLASH_ENCRYPTION);
  
-@@ -710,6 +782,8 @@ struct Esp32MachineState {
+@@ -665,6 +784,7 @@ static void esp32_soc_init(Object *obj)
+     qdev_init_gpio_in_named(DEVICE(s), esp32_cpu_reset, ESP32_RTC_CPU_RESET_GPIO, ESP32_CPU_COUNT);
+     qdev_init_gpio_in_named(DEVICE(s), esp32_cpu_stall, ESP32_RTC_CPU_STALL_GPIO, ESP32_CPU_COUNT);
+     qdev_init_gpio_in_named(DEVICE(s), esp32_clk_update, ESP32_RTC_CLK_UPDATE_GPIO, 1);
++    qdev_init_gpio_in_named(DEVICE(s), esp32_asleep, ESP32_RTC_ASLEEP_GPIO, 1);
+     qdev_init_gpio_in_named(DEVICE(s), esp32_timg_cpu_reset, ESP32_TIMG_WDT_CPU_RESET_GPIO, 2);
+     qdev_init_gpio_in_named(DEVICE(s), esp32_timg_sys_reset, ESP32_TIMG_WDT_SYS_RESET_GPIO, 2);
+ }
+@@ -710,6 +830,8 @@ struct Esp32MachineState {
  
      Esp32SocState esp32;
      DeviceState *flash_dev;
@@ -4455,7 +5386,7 @@ index c3cf32e..b0bee95 100644
  };
  #define TYPE_ESP32_MACHINE MACHINE_TYPE_NAME("esp32")
  
-@@ -790,6 +864,23 @@ static void esp32_machine_init_openeth(Esp32SocState *ss)
+@@ -790,6 +912,23 @@ static void esp32_machine_init_openeth(Esp32SocState *ss)
      memory_region_add_subregion(sys_mem, desc_base, sysbus_mmio_get_region(sbd, 1));
  }
  
@@ -4479,7 +5410,7 @@ index c3cf32e..b0bee95 100644
  static void esp32_machine_init_sd(Esp32SocState *ss)
  {
      DriveInfo *dinfo = drive_get(IF_SD, 0, 0);
-@@ -806,6 +897,65 @@ static void esp32_machine_init_sd(Esp32SocState *ss)
+@@ -806,6 +945,65 @@ static void esp32_machine_init_sd(Esp32SocState *ss)
      }
  }
  
@@ -4545,7 +5476,7 @@ index c3cf32e..b0bee95 100644
  static void esp32_machine_init(MachineState *machine)
  {
      BlockBackend* blk = NULL;
-@@ -844,6 +994,11 @@ static void esp32_machine_init(MachineState *machine)
+@@ -844,6 +1042,11 @@ static void esp32_machine_init(MachineState *machine)
      esp32_machine_init_i2c(ss);
  
      esp32_machine_init_openeth(ss);
@@ -4557,7 +5488,7 @@ index c3cf32e..b0bee95 100644
  
      esp32_machine_init_sd(ss);
  
-@@ -946,6 +1101,12 @@ static void esp32_machine_class_init(ObjectClass *oc, void *data)
+@@ -946,6 +1149,12 @@ static void esp32_machine_class_init(ObjectClass *oc, void *data)
      mc->default_cpus = 2;
      mc->default_ram_size = 0;
      mc->fixup_ram_size = esp32_fixup_ram_size;
@@ -4763,10 +5694,10 @@ index 5a60acf..fea000e 100644
  
  static const TypeInfo esp32s3_info = {
 diff --git a/include/hw/gpio/esp32_gpio.h b/include/hw/gpio/esp32_gpio.h
-index 39d8733..5158717 100644
+index 39d8733..be43c49 100644
 --- a/include/hw/gpio/esp32_gpio.h
 +++ b/include/hw/gpio/esp32_gpio.h
-@@ -41,6 +41,27 @@ typedef struct Esp32GpioState {
+@@ -41,11 +41,37 @@ typedef struct Esp32GpioState {
      uint32_t enable_w1tc_off;
      uint32_t in_off;        /* GPIO_IN_REG offset */
  
@@ -4774,8 +5705,9 @@ index 39d8733..5158717 100644
 +     * output, "in" drives a pin from outside where it is no output. */
 +    qemu_irq out[32];
 +    uint32_t out_seen;      /* the levels "out" last gave */
-+    uint32_t in_driven;     /* pins an "in" line has driven */
-+    uint32_t in_level;
++    uint64_t in_driven;     /* pins an "in" line has driven, 0 to 39 */
++    uint64_t in_level;
++    qemu_irq in_changed;    /* pulsed as one of them does, for the sleeping RTC */
 +
 +    /* Interrupts on pins 0-31 driven by "in" lines, where the chip's
 +     * offsets are given: each pin's register (its type, 1 rising, 2
@@ -4794,6 +5726,15 @@ index 39d8733..5158717 100644
      /* IO_MUX state */
      uint32_t iomux_regs[ESP_GPIO_MAX_PINS];
      uint32_t num_gpios;
+ } Esp32GpioState;
+ 
++/* Whether a pin enabled to wake light sleep, bit 10 of its register, is at
++ * the level it asks for. */
++bool esp32_gpio_wakes(Esp32GpioState *s);
++
+ typedef struct Esp32GpioClass {
+     SysBusDeviceClass parent_class;
+ } Esp32GpioClass;
 diff --git a/include/hw/misc/esp32_ana.h b/include/hw/misc/esp32_ana.h
 new file mode 100644
 index 0000000..47d4a6a
@@ -4879,12 +5820,112 @@ index 5394732..991d1e2 100644
  #define DR_REG_WDEV_BASE                        0x3ff75000
  
  #define APB_REG_BASE                            0x60000000
+diff --git a/include/hw/misc/esp32_rtc_cntl.h b/include/hw/misc/esp32_rtc_cntl.h
+index 32c240e..1ae74da 100644
+--- a/include/hw/misc/esp32_rtc_cntl.h
++++ b/include/hw/misc/esp32_rtc_cntl.h
+@@ -3,6 +3,7 @@
+ #include "hw/hw.h"
+ #include "hw/sysbus.h"
+ #include "hw/registerfields.h"
++#include "hw/gpio/esp32_gpio.h"
+ 
+ #define TYPE_ESP32_RTC_CNTL "misc.esp32.rtc_cntl"
+ #define ESP32_RTC_CNTL(obj) OBJECT_CHECK(Esp32RtcCntlState, (obj), TYPE_ESP32_RTC_CNTL)
+@@ -11,6 +12,8 @@
+ #define ESP32_RTC_CPU_RESET_GPIO    "cpu-reset"
+ #define ESP32_RTC_CPU_STALL_GPIO    "cpu-stall"
+ #define ESP32_RTC_CLK_UPDATE_GPIO   "clk-update"
++#define ESP32_RTC_PINS_GPIO         "pins-changed"
++#define ESP32_RTC_ASLEEP_GPIO       "asleep"
+ 
+ typedef enum Esp32ResetCause {
+     ESP32_POWERON_RESET = 1,
+@@ -56,6 +59,7 @@ typedef struct Esp32RtcCntlState {
+     qemu_irq cpu_reset_req[ESP32_CPU_COUNT];
+     qemu_irq cpu_stall_req[ESP32_CPU_COUNT];
+     qemu_irq clk_update;
++    qemu_irq asleep_out;
+     bool cpu_stall_state[ESP32_CPU_COUNT];
+ 
+     uint32_t xtal_apb_freq;
+@@ -73,8 +77,70 @@ typedef struct Esp32RtcCntlState {
+     uint32_t scratch_reg[ESP32_RTC_CNTL_SCRATCH_REG_COUNT];
+     Esp32ResetCause reset_cause[ESP32_CPU_COUNT];
+     bool stat_vector_sel[ESP32_CPU_COUNT];
++
++    /* Sleep: from SLEEP_EN until what wakes it, its CPUs stopped. */
++    MemoryRegion ext0_iomem;    /* RTCIO's one register of it */
++    Esp32GpioState *gpio;       /* whose pins wake it */
++    QEMUTimer *wake_timer;
++    bool asleep;
++    bool deep;
++    uint32_t slp_timer[2];
++    uint32_t state0_reg;
++    uint32_t dig_pwc_reg;
++    uint32_t wakeup_ena;
++    uint32_t wakeup_cause;
++    uint32_t int_ena;
++    uint32_t int_raw;
++    uint32_t ext_wakeup_conf;
++    uint32_t slp_reject_conf;
++    uint32_t ext_wakeup1;
++    uint32_t ext_wakeup1_status;
++    uint32_t ext_wakeup0;
++    uint32_t mem_conf;
++    uint32_t mem_crc;
+ } Esp32RtcCntlState;
+ 
++REG32(RTC_CNTL_SLP_TIMER0, 0x04)
++REG32(RTC_CNTL_SLP_TIMER1, 0x08)
++    FIELD(RTC_CNTL_SLP_TIMER1, MAIN_TIMER_ALARM_EN, 16, 1)
++REG32(RTC_CNTL_STATE0, 0x18)
++    FIELD(RTC_CNTL_STATE0, SLEEP_EN, 31, 1)
++REG32(RTC_CNTL_WAKEUP_STATE, 0x38)
++    FIELD(RTC_CNTL_WAKEUP_STATE, WAKEUP_CAUSE, 0, 11)
++    FIELD(RTC_CNTL_WAKEUP_STATE, WAKEUP_ENA, 11, 11)
++REG32(RTC_CNTL_INT_ENA, 0x3c)
++REG32(RTC_CNTL_INT_RAW, 0x40)
++    FIELD(RTC_CNTL_INT_RAW, SLP_WAKEUP, 0, 1)
++    FIELD(RTC_CNTL_INT_RAW, SLP_REJECT, 1, 1)
++    FIELD(RTC_CNTL_INT_RAW, MAIN_TIMER, 8, 1)
++REG32(RTC_CNTL_INT_ST, 0x44)
++REG32(RTC_CNTL_INT_CLR, 0x48)
++REG32(RTC_CNTL_EXT_WAKEUP_CONF, 0x60)
++    FIELD(RTC_CNTL_EXT_WAKEUP_CONF, EXT_WAKEUP0_LV, 30, 1)
++    FIELD(RTC_CNTL_EXT_WAKEUP_CONF, EXT_WAKEUP1_LV, 31, 1)
++REG32(RTC_CNTL_SLP_REJECT_CONF, 0x64)
++    FIELD(RTC_CNTL_SLP_REJECT_CONF, GPIO_REJECT_EN, 24, 1)
++    FIELD(RTC_CNTL_SLP_REJECT_CONF, LIGHT_SLP_REJECT_EN, 26, 1)
++    FIELD(RTC_CNTL_SLP_REJECT_CONF, DEEP_SLP_REJECT_EN, 27, 1)
++REG32(RTC_CNTL_DIG_PWC, 0x84)
++    FIELD(RTC_CNTL_DIG_PWC, DG_WRAP_PD_EN, 31, 1)
++REG32(RTC_CNTL_EXT_WAKEUP1, 0xcc)
++    FIELD(RTC_CNTL_EXT_WAKEUP1, SEL, 0, 18)
++    FIELD(RTC_CNTL_EXT_WAKEUP1, STATUS_CLR, 18, 1)
++REG32(RTC_CNTL_EXT_WAKEUP1_STATUS, 0xd0)
++REG32(RTC_MEM_CONF, 0x100)
++    FIELD(RTC_MEM_CONF, CRC_START, 8, 1)
++    FIELD(RTC_MEM_CONF, CRC_ADDR, 9, 11)
++    FIELD(RTC_MEM_CONF, CRC_LEN, 20, 11)
++    FIELD(RTC_MEM_CONF, CRC_FINISH, 31, 1)
++REG32(RTC_MEM_CRC_RES, 0x104)
++
++/* What wakes it, the bits of WAKEUP_ENA and WAKEUP_CAUSE. */
++#define ESP32_WAKE_EXT0  (1u << 0)
++#define ESP32_WAKE_EXT1  (1u << 1)
++#define ESP32_WAKE_GPIO  (1u << 2)
++#define ESP32_WAKE_TIMER (1u << 3)
++
+ REG32(RTC_CNTL_OPTIONS0, 0x00)
+     FIELD(RTC_CNTL_OPTIONS0, SW_SYS_RESET, 31, 1)
+     FIELD(RTC_CNTL_OPTIONS0, SW_PROCPU_RESET, 5, 1)
 diff --git a/include/hw/misc/esp32_wifi.h b/include/hw/misc/esp32_wifi.h
 new file mode 100644
-index 0000000..aed765b
+index 0000000..3f075a5
 --- /dev/null
 +++ b/include/hw/misc/esp32_wifi.h
-@@ -0,0 +1,160 @@
+@@ -0,0 +1,163 @@
 +#pragma once
 +
 +#include "hw/hw.h"
@@ -4943,6 +5984,9 @@ index 0000000..aed765b
 +
 +    uint8_t mode;  
 +    bool access_points_off;
++    /* An access point of the user's own naming, open without a password. */
++    char *wifi_ssid;
++    char *wifi_password;
 +
 +} Esp32WifiState;
 +
@@ -5142,6 +6186,28 @@ index 0000000..4d8360a
 +    SSIBus *spi;
 +    uint32_t regs[ESP32S3_GPSPI_REGS];
 +} Esp32s3GpspiState;
+diff --git a/include/hw/timer/esp32_timg.h b/include/hw/timer/esp32_timg.h
+index dbf554a..fd0480f 100644
+--- a/include/hw/timer/esp32_timg.h
++++ b/include/hw/timer/esp32_timg.h
+@@ -97,8 +97,17 @@ typedef struct Esp32TimgState {
+     Esp32TimgCalClkSel rtc_cal_clk_sel;
+     uint32_t rtc_cal_max;
+     uint32_t rtc_cal_value;
++
++    /* While the chip sleeps: since when, 0 awake, and what each timer had to
++     * go, -1 for one not running. */
++    int64_t asleep_ns;
++    int64_t left_ns[4];
+ } Esp32TimgState;
+ 
++/* The chip goes to light or deep sleep, or is awake again: its clock is
++ * stopped meanwhile, and with it the counters and the watchdog. */
++void esp32_timg_set_asleep(Esp32TimgState *s, bool asleep);
++
+ #define ESP32_TIMG_WDT_CPU_RESET_GPIO   "mwdt-cpu-reset"
+ #define ESP32_TIMG_WDT_SYS_RESET_GPIO   "mwdt-sys-reset"
+ 
 diff --git a/include/hw/xtensa/esp32.h b/include/hw/xtensa/esp32.h
 index 2493bd6..efba13d 100644
 --- a/include/hw/xtensa/esp32.h

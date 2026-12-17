@@ -723,6 +723,26 @@ static const char *const pc_pointer_values[] = { "ps2", "tablet", NULL };
 static const char *const pc_sound_values[] = { "none", "sb16", "adlib", "gus", "es1370", "ac97",
                                                "hda", NULL };
 
+/* The access point beside an ESP32: its name, and WPA2's password where it
+ * asks one. One line each of a file, so neither holds a newline. */
+static const char *wifi_name(const uint8_t *text, uint32_t length)
+{
+	return length >= 1u && length <= 32u && memchr(text, '\n', length) == NULL ? NULL :
+	       "must be a network's name, 1 to 32 bytes";
+}
+
+static const char *wifi_password(const uint8_t *text, uint32_t length)
+{
+	return length >= 8u && length <= 63u && memchr(text, '\n', length) == NULL ? NULL :
+	       "must be a WPA2 password, 8 to 63 bytes";
+}
+
+static const key wifi_keys[] = {
+	{ .name = "ssid",     .type = STRING, .required = 1, .value = wifi_name },
+	{ .name = "password", .type = STRING, .value = wifi_password },
+};
+static const schema wifi = TABLE(wifi_keys);
+
 static const key pc_keys[] = {
 	{ .name = "sound",    .type = CHOICE, .choices = pc_sound_values },
 	{ .name = "firmware", .type = CHOICE, .choices = pc_firmware_values },
@@ -735,6 +755,7 @@ static const key pc_keys[] = {
 	{ .name = "state",   .type = STRING, .value = nonempty },
 	{ .name = "boot_key", .type = COUNT },
 	{ .name = "lora",    .type = STRING, .value = nonempty },
+	{ .name = "wifi",    .type = RECORD, .record = &wifi },
 	{ .name = "gpu",     .type = CHOICE, .choices = gpu_values },
 	{ .name = "pointer", .type = CHOICE, .choices = pc_pointer_values },
 	{ .name = "smc",     .type = STRING, .value = nonempty },

@@ -3,7 +3,8 @@
 its serial port would, the station started, PICSimLabWifi -- the open
 access point hull's patched qemu models -- joined, and its address asked.
 Prints what the REPL said. Usage: mp_wifi.py HULL ID. Bounded: every wait
-ends, and the console is closed at the end."""
+ends, and the console is closed at the end. With NAME PASSWORD after ID,
+that network, and the station's status where it did not join."""
 import os
 import pty
 import select
@@ -12,6 +13,7 @@ import sys
 import time
 
 hull, machine = sys.argv[1], sys.argv[2]
+name, password = sys.argv[3:5] if len(sys.argv) > 4 else ("PICSimLabWifi", "")
 primary, secondary = pty.openpty()
 child = subprocess.Popen([hull, "exec", "-t", machine, "--", "console"],
                          stdin=secondary, stdout=secondary, stderr=secondary)
@@ -42,10 +44,13 @@ read(1)
 type_line("", 1)
 type_line("import network", 1)
 type_line("w = network.WLAN(network.STA_IF); w.active(True)", 6)
-type_line("w.connect('PICSimLabWifi', '')", 1)
+# One trying yet, with a password refused before, takes no other.
+type_line("w.disconnect()", 2)
+type_line("w.connect(%r, %r)" % (name, password), 1)
 for _ in range(30):
-	type_line("print('wifi', w.isconnected(), w.ifconfig()[0])", 1)
-	if b"wifi True" in said:
+	type_line("print('wifi', w.isconnected(), w.ifconfig()[0], w.status())", 1)
+	# 202 is its WRONG_PASSWORD, for which it goes on trying.
+	if b"wifi True" in said or b"0.0.0.0 202" in said:
 		break
 child.terminate()
 try:

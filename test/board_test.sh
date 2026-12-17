@@ -359,6 +359,33 @@ fi
 if [ -n "${LORA_QEMU:-}" ] && [ -n "${esp:-}" ] && [ -L "$root/cache/hull/${esp##*/}" ]; then
 	mkdir -p "$root/run-lora"
 	chmod 700 "$root/run-lora"
+	# WPA2, (wifi (ssid S) (password P)): NAME BOARD FIRMWARE, a network of
+	# the file's own naming joined by its password, and not by another,
+	# which the firmware's own supplicant says is wrong; the password is on
+	# no command line.
+	joins_wpa() {
+		printf '(machine (backend pc) (hostname "%s") (source "image:./%s") (network nat) (tuning (pc (machine %s) (wifi (ssid "home net") (password "correct, \\"horse")))))\n' \
+			"$1" "$3" "$2" > "$root/$1.conf"
+		(cd "$root" && XDG_RUNTIME_DIR=$root/run-lora HULL_ESP_LORA_QEMU=$LORA_QEMU \
+			exec timeout -k 2 200 "$hull" run -f "$root/$1.conf" > "$root/$1.out" 2>&1) &
+		runner=$!
+		tries=0
+		until grep -aq 'MicroPython v' "$root/$1.out" 2> /dev/null || [ "$tries" -ge 120 ]; do
+			tries=$((tries + 1))
+			sleep 0.5
+		done
+		sleep 2
+		# The emulator is there to be seen, and what it was told is not.
+		seen=$(ps -eo args= | grep -c 'wifi-file,value=[^ ]*[w]ifi.txt') lines=$(ps -eo args= | grep -c '[c]orrect, "horse')
+		wrong=$(XDG_RUNTIME_DIR=$root/run-lora timeout 90 python3 -I "$(cd "$(dirname "$0")" && pwd)/board/mp_wifi.py" "$hull" "$1" 'home net' 'battery staple' 2>&1)
+		said=$(XDG_RUNTIME_DIR=$root/run-lora timeout 90 python3 -I "$(cd "$(dirname "$0")" && pwd)/board/mp_wifi.py" "$hull" "$1" 'home net' 'correct, "horse' 2>&1)
+		XDG_RUNTIME_DIR=$root/run-lora timeout 30 "$hull" stop "$1" > /dev/null 2>&1
+		wait "$runner"
+		cases=$((cases + 3))
+		printf '%s\n' "$wrong" | grep -q '^wifi False 0\.0\.0\.0 202' || fail "a wrong WPA2 password is refused, on $2" "$wrong"
+		printf '%s\n' "$said" | grep -q '^wifi True 10\.0\.2\.15' || fail "WPA2 is joined by its password, on $2" "$said"
+		[ "$seen" -ge 1 ] && [ "$lines" = 0 ] || fail "the WPA2 password is in a file, on no command line" "$seen emulators, $lines lines with it"
+	}
 	# An ESP32's WiFi, (nic wifi): MicroPython's published image for the
 	# ESP32, fetched once and checked, its station joining the open access
 	# point hull's patched qemu models, by the console, and given an
@@ -394,6 +421,31 @@ open(sys.argv[2], "wb").write(img + b"\xff" * (4 * 1024 * 1024 - len(img)))' "$m
 		cases=$((cases + 1))
 		printf '%s\n' "$said" | grep -q '^wifi True 10\.0\.2\.15' ||
 			fail "an ESP32 running MicroPython did not join the WiFi and get an address" "$said"
+		joins_wpa mpw heltec-wifi-lora-32 mp.fw
+		# Asleep: light and deep by the timer, the RTC's memory kept, and
+		# deep until a pin is driven, on a board that asked for no radio.
+		printf '(machine (backend pc) (hostname "mps") (source "image:./mp.fw") (tuning (pc (machine esp32-devkitc))))\n' \
+			> "$root/mps.conf"
+		(cd "$root" && XDG_RUNTIME_DIR=$root/run-lora HULL_ESP_LORA_QEMU=$LORA_QEMU \
+			exec timeout -k 2 240 "$hull" run -f "$root/mps.conf" > "$root/mps.out" 2>&1) &
+		runner=$!
+		tries=0
+		until grep -aq 'MicroPython v' "$root/mps.out" 2> /dev/null || [ "$tries" -ge 120 ]; do
+			tries=$((tries + 1))
+			sleep 0.5
+		done
+		sleep 2
+		said=$(XDG_RUNTIME_DIR=$root/run-lora timeout 200 python3 -I "$(cd "$(dirname "$0")" && pwd)/board/mp_sleep.py" "$hull" mps 2>&1)
+		pins=$(XDG_RUNTIME_DIR=$root/run-lora timeout 20 "$hull" exec mps -- pin 40 1 2>&1)
+		XDG_RUNTIME_DIR=$root/run-lora timeout 30 "$hull" stop mps > /dev/null 2>&1
+		wait "$runner"
+		cases=$((cases + 5))
+		printf '%s\n' "$said" | grep -qx 'light is True True' || fail "an ESP32 sleeps lightly as long as asked" "$said"
+		printf '%s\n' "$said" | grep -qx "deep DEEPSLEEP_RESET True is True True b'kept'" ||
+			fail "an ESP32 sleeps deeply, wakes by its timer, and its RTC memory is kept" "$said"
+		printf '%s\n' "$said" | grep -qx "pin held ''" || fail "a pin not at its level wakes nothing" "$said"
+		printf '%s\n' "$said" | grep -qx 'pin DEEPSLEEP_RESET is True 0' || fail "hull's pin wakes an ESP32" "$said"
+		printf '%s\n' "$pins" | grep -q 'N from 0 to 39' || fail "a pin there is not is refused" "$pins"
 		# Two on one segment by WiFi: each joins the access point in its
 		# own qemu, which is bridged onto the segment, so a datagram from
 		# one reaches the other over the air and the wire between.
@@ -454,6 +506,7 @@ open(sys.argv[2], "wb").write(d + b"\xff" * (4 * 1024 * 1024 - len(d)))' "$c3" "
 		cases=$((cases + 1))
 		printf '%s\n' "$said" | grep -q '^wifi True 10\.0\.2\.15' ||
 			fail "an ESP32-C3 running MicroPython did not join the WiFi and get an address" "$said"
+		joins_wpa c3w esp32-c3-devkitm-1 c3.fw
 		printf '(machines\n  (ca (backend pc) (source "image:./c3.fw") (segments "air3") (tuning (pc (machine esp32-c3-devkitm-1) (nic wifi))))\n  (cb (backend pc) (source "image:./c3b.fw") (segments "air3") (tuning (pc (machine esp32-c3-devkitm-1) (nic wifi)))))\n' \
 			> "$root/air3.conf"
 		(cd "$root" && XDG_RUNTIME_DIR=$root/run-lora HULL_ESP_LORA_QEMU=$LORA_QEMU \
