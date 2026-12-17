@@ -63,6 +63,7 @@
 #include "disk.h"
 #include "export.h"
 #include "hostnet.h"
+#include "idmap.h"
 #include "kernel_fetch.h"
 #include "sshd_fetch.h"
 #include "media.h"
@@ -1073,6 +1074,101 @@ static int volume_taken(const char *path)
 	return stat(path, &st) == 0 && S_ISDIR(st.st_mode) && st.st_uid != getuid() && st.st_uid != 0u;
 }
 
+/* What fills a volume given the owners it has in the image, `under` the path
+ * there, so that a service run as a user of the image's own, a database's
+ * `user: postgres`, can write in it: in a user namespace with the user's
+ * subordinate ids, as a machine's is. Without a range of them it stays the
+ * user's, a machine's root, as everything of a tree on disk is. */
+static void own_volume(hull_store *store, const char *name, const char *under, const char *path)
+{
+	hull_owner *owners = NULL;
+	size_t      count = 0u;
+	size_t      kept = 0u;
+	size_t      length = strlen(under);
+	char        why[512];
+	char        answer = 0;
+	int         ready[2];
+	int         decide[2];
+	int         list;
+	pid_t       pid;
+
+	if (hull_store_given(store, name, &owners, &count, why, sizeof why) != 0)
+		return;
+	for (size_t i = 0u; i < count; i++) {
+		hull_owner row = owners[i];
+
+		if (strncmp(row.path, under, length) != 0 || (row.path[length] != '/' && row.path[length] != '\0'))
+			continue;
+		memmove(row.path, row.path + length, strlen(row.path + length) + 1u);
+		owners[i] = owners[kept];
+		owners[kept++] = row;
+	}
+	list = memfd_create("owners", MFD_CLOEXEC);
+	if (kept == 0u || list < 0 || hull_owners_write(list, owners, kept) != 0 || lseek(list, 0, SEEK_SET) != 0 ||
+	    pipe2(ready, O_CLOEXEC) != 0) {
+		if (list >= 0)
+			close(list);
+		hull_owners_free(owners, count);
+		return;
+	}
+	hull_owners_free(owners, count);
+	if (pipe2(decide, O_CLOEXEC) != 0) {
+		close(list), close(ready[0]), close(ready[1]);
+		return;
+	}
+	if ((pid = fork()) == 0) {
+		close(ready[0]), close(decide[1]);
+		if (unshare(CLONE_NEWUSER) != 0 || write(ready[1], "r", 1u) != 1 || read(decide[0], &answer, 1u) != 1 ||
+		    answer != 'M' || setresgid(0, 0, 0) != 0 || setresuid(0, 0, 0) != 0)
+			_exit(1);
+		_exit(hull_give_owners(list, path, 2) == 0u ? 0 : 1);
+	}
+	close(ready[1]), close(decide[0]), close(list);
+	if (pid > 0 && read(ready[0], &answer, 1u) == 1) {
+		answer = hull_map_many(pid, getuid(), getgid()) ? 'M' : 'S';
+		if (write(decide[1], &answer, 1u) != 1) {
+			/* the child reads its end closed, and leaves things be */
+		}
+	}
+	close(ready[0]), close(decide[1]);
+	while (pid > 0 && waitpid(pid, NULL, 0) < 0 && errno == EINTR)
+		;
+}
+
+static int record_text(const hull_spec *spec, const hull_sexpr_form *record, const char *key,
+                       char *out, size_t cap);
+
+/* Whether the machine's program is another user's than its root's, by its own
+ * (user ...) or the image's. Its root can write in a volume as it is, and give
+ * it away itself, as a database's image does; and what is in it stays the
+ * user's here, to be read and changed. */
+static int runs_as_other(const hull_spec *spec, const hull_sexpr_form *machine, hull_store *store, const char *name)
+{
+	char            user[256] = "";
+	char            why[512];
+	uint8_t        *runtime = NULL;
+	size_t          length = 0u;
+	hull_sexpr_doc  doc;
+	hull_sexpr_form top;
+	hull_sexpr_form found;
+
+	if (!record_text(spec, machine, "user", user, sizeof user) &&
+	    hull_store_runtime(store, name, &runtime, &length, why, sizeof why) == 0 && runtime != NULL &&
+	    hull_sexpr_open(&doc, runtime, length, HULL_SEXPR_CANONICAL, NULL) == HULL_SEXPR_OK &&
+	    hull_sexpr_first(&doc, &top) && record_find(&doc, &top, "user", &found)) {
+		hull_sexpr_form value;
+
+		if (hull_sexpr_child(&doc, &found, &value) && hull_sexpr_next(&doc, &value, &value) &&
+		    value.content_length < sizeof user) {
+			memcpy(user, doc.data + value.content, value.content_length);
+			user[value.content_length] = '\0';
+		}
+	}
+	free(runtime);
+	user[strcspn(user, ":")] = '\0';
+	return user[0] != '\0' && strcmp(user, "root") != 0 && strcmp(user, "0") != 0;
+}
+
 /*
  * Each `(volume (host H) (guest G) (fill image))` of a machine on the
  * stored tree `name`, at a run: where H is not there or empty, it is
@@ -1161,6 +1257,15 @@ static int fill_volumes(const char *file, const hull_spec *spec, const hull_sexp
 			fprintf(stderr, "%s: volume %s: %s\n", file, path, why);
 			return -1;
 		}
+		/* The user's own group, not one a setgid directory above gave it, which
+		 * the machine's user namespace does not map: a database could then not
+		 * take its directory for its own. */
+		if (chown(path, (uid_t)-1, getgid()) != 0) {
+			fprintf(stderr, "%s: volume %s: %s\n", file, path, strerror(errno));
+			return -1;
+		}
+		if (runs_as_other(spec, machine, store, name))
+			own_volume(store, name, under, path);
 		fprintf(stderr, "hull: volume %s filled from %s's /%s, being empty\n", path, name, under);
 	}
 	return 0;
@@ -4495,39 +4600,212 @@ static int copy_file(int root, const char *from, const char *to, char *why, size
 	return 0;
 }
 
-/* A directory's committed tree into the tree at `to`, which must be absent
- * or empty there. */
-static int copy_tree(hull_store *store, int root, const step_input *in, const char *to, char *why,
+/* One entry of a tree no longer its former owner's, replaced by a copy, which
+ * is root's. `dir` is its directory and `leaf` its name there. */
+static void owner_gone(int root, int dir, const char *leaf, hull_owner *owners, size_t *count)
+{
+	char    link[64];
+	char    top[4400];
+	char    at[8600];
+	ssize_t top_length;
+	ssize_t length;
+
+	snprintf(link, sizeof link, "/proc/self/fd/%d", root);
+	top_length = readlink(link, top, sizeof top);
+	snprintf(link, sizeof link, "/proc/self/fd/%d", dir);
+	length = readlink(link, at, sizeof at - 1u);
+	if (top_length <= 0 || top_length == (ssize_t)sizeof top || length < top_length ||
+	    memcmp(at, top, (size_t)top_length) != 0)
+		return;
+	at[length] = '\0';
+	for (size_t i = 0u; i < *count; i++) {
+		const char *under = at + top_length;
+		size_t      n;
+
+		under += strspn(under, "/");
+		n = strlen(under);
+		if (strncmp(owners[i].path, under, n) != 0 || (n > 0u && owners[i].path[n] != '/') ||
+		    strcmp(owners[i].path + n + (n > 0u ? 1u : 0u), leaf) != 0)
+			continue;
+		free(owners[i].path);
+		free(owners[i].capability);
+		memmove(&owners[i], &owners[i + 1u], (*count - i - 1u) * sizeof *owners);
+		(*count)--;
+		return;
+	}
+}
+
+/* What the directory `from` holds, moved into the tree at `to`, a directory
+ * there: a directory onto one that is there goes into it, and everything else
+ * takes the place of what has its name, as COPY does. The tree's own symlinks
+ * are followed to a directory, within the tree and never out of it, so that a
+ * copy to /lib lands in usr/lib where that is what /lib is; a symlink in a
+ * file's place is replaced. `from` is the caller's own and is left emptied. */
+static int merge_dir(int root, int from, const char *to, hull_owner *owners, size_t *owner_count, char *why,
                      size_t cap)
 {
-	char        copy[4096];
-	char        target[4200];
-	char        name[80];
-	const char *leaf;
-	uint64_t    skipped = 0u;
-	int         dir = in_tree(root, to, copy, sizeof copy, &leaf, 1);
-	int         result;
+	struct open_how how = { .flags = O_RDONLY | O_DIRECTORY | O_CLOEXEC,
+	                        .resolve = RESOLVE_IN_ROOT | RESOLVE_NO_MAGICLINKS };
+	struct dirent  *entry;
+	DIR            *list;
+	int             dir = (int)syscall(SYS_openat2, root, *to != '\0' ? to : ".", &how, sizeof how);
+	int             result = 0;
 
-	if (dir < 0) {
-		snprintf(why, cap, "%s: %s", to, dir == -2 ? "not a path the tree can hold" :
+	if (dir < 0 || (list = fdopendir(dup(from))) == NULL) {
+		snprintf(why, cap, "/%s: %s", to, errno == ENOTDIR ? "a directory is copied onto what is not one" :
 		         strerror(errno));
+		if (dir >= 0)
+			close(dir);
 		return -1;
 	}
-	snprintf(target, sizeof target, "/proc/self/fd/%d/%s", dir, leaf);
-	snprintf(name, sizeof name, "sha256:%s", in->manifest);
-	result = hull_store_materialize(store, name, target, &skipped, why, cap);
-	/* The directory itself has the mode its source has, as its contents
-	 * have theirs from the manifest. */
-	if (result == 0) {
+	while (result == 0 && (entry = readdir(list)) != NULL) {
+		const char *name = entry->d_name;
 		struct stat st;
+		struct stat there;
+		int         is_there;
 
-		if (stat(in->path, &st) != 0 || chmod(target, st.st_mode & 07777) != 0) {
-			snprintf(why, cap, "%s: %s", to, strerror(errno));
+		if (strcmp(name, ".") == 0 || strcmp(name, "..") == 0)
+			continue;
+		is_there = fstatat(dir, name, &there, AT_SYMLINK_NOFOLLOW) == 0;
+		if (fstatat(from, name, &st, AT_SYMLINK_NOFOLLOW) != 0) {
 			result = -1;
+		} else if (S_ISDIR(st.st_mode) && is_there) {
+			char under[4096];
+			int  inner;
+
+			if ((size_t)snprintf(under, sizeof under, "%s%s%s", to, *to != '\0' ? "/" : "", name) >=
+			    sizeof under) {
+				errno = ENAMETOOLONG;
+				result = -1;
+				break;
+			}
+			/* Read and emptied whatever its own mode says. */
+			inner = fchmodat(from, name, 0700, 0) == 0 ?
+			        openat(from, name, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC) : -1;
+			result = inner < 0 ? -1 : merge_dir(root, inner, under, owners, owner_count, why, cap);
+			if (inner >= 0)
+				close(inner);
+			if (result != 0 && inner >= 0)
+				break;       /* said beneath */
+		} else if (!S_ISDIR(st.st_mode) && is_there && S_ISDIR(there.st_mode)) {
+			snprintf(why, cap, "/%s%s%s: a file is copied onto a directory", to, *to != '\0' ? "/" : "", name);
+			result = -1;
+			break;
+		} else {
+			/* A directory is moved only by who may write in it. */
+			int moved = !S_ISDIR(st.st_mode) || fchmodat(from, name, 0700, 0) == 0;
+
+			moved = moved && renameat(from, name, dir, name) == 0 &&
+			        (!S_ISDIR(st.st_mode) || fchmodat(dir, name, st.st_mode & 07777, 0) == 0);
+			result = moved ? 0 : -1;
+			if (moved && is_there)
+				owner_gone(root, dir, name, owners, owner_count);
+		}
+		if (result != 0) {
+			snprintf(why, cap, "/%s%s%s: %s", to, *to != '\0' ? "/" : "", name, strerror(errno));
+			break;
 		}
 	}
+	closedir(list);
 	close(dir);
 	return result;
+}
+
+/* The directory `laid`, the caller's, as the tree's `to`: moved there where
+ * nothing is, its contents merged into the directory that is. */
+static int lay_tree(int root, const char *laid, const char *to, hull_owner *owners, size_t *owner_count, char *why,
+                    size_t cap)
+{
+	char        copy[4096];
+	const char *leaf = "";
+	struct stat st;
+	int         dir;
+	int         from;
+	int         result;
+
+	while (*to == '/')
+		to++;
+	if (*to != '\0') {
+		if ((dir = in_tree(root, to, copy, sizeof copy, &leaf, 1)) < 0) {
+			snprintf(why, cap, "/%s: %s", to, dir == -2 ? "not a path the tree can hold" : strerror(errno));
+			return -1;
+		}
+		if (fstatat(dir, leaf, &st, AT_SYMLINK_NOFOLLOW) != 0) {
+			mode_t mode = stat(laid, &st) == 0 ? st.st_mode & 07777 : 0755;
+
+			result = chmod(laid, 0700) == 0 && renameat(AT_FDCWD, laid, dir, leaf) == 0 &&
+			         fchmodat(dir, leaf, mode, 0) == 0 ? 0 : -1;
+			if (result != 0)
+				snprintf(why, cap, "/%s: %s", to, strerror(errno));
+			close(dir);
+			return result;
+		}
+		close(dir);
+	}
+	if (chmod(laid, 0700) != 0 || (from = open(laid, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)) < 0) {
+		snprintf(why, cap, "%.4000s: %s", laid, strerror(errno));
+		return -1;
+	}
+	result = merge_dir(root, from, to, owners, owner_count, why, cap);
+	close(from);
+	return result;
+}
+
+/* The step's workdir, made in the tree where it is missing, as docker makes a
+ * WORKDIR. 1, or 0 with `why`. */
+static int make_workdir(int root, const char *step, const char *workdir, char *why, size_t cap)
+{
+	char        copy[4096];
+	const char *leaf;
+	int         above;
+	int         made;
+
+	if (strcmp(workdir, "/") == 0)
+		return 1;
+	above = in_tree(root, workdir, copy, sizeof copy, &leaf, 1);
+	made  = above >= 0 && (mkdirat(above, leaf, 0755) == 0 || errno == EEXIST);
+	if (!made)
+		snprintf(why, cap, "step %s: its workdir %s: %s", step, workdir,
+		         above == -2 ? "not a path the tree can hold" : strerror(errno));
+	if (above >= 0)
+		close(above);
+	return made;
+}
+
+/* A file copied to what is a directory of the tree goes into it, though no
+ * slash says so: `to` the place it has there. */
+static void into_directory(int root, const step_input *in, char *to, size_t cap)
+{
+	struct open_how how = { .flags = O_PATH | O_DIRECTORY | O_CLOEXEC,
+	                        .resolve = RESOLVE_IN_ROOT | RESOLVE_NO_MAGICLINKS };
+	const char     *leaf = strrchr(in->path, '/');
+	const char     *under = to + strspn(to, "/");
+	int             fd;
+
+	if (in->manifest[0] != '\0' || leaf == NULL || *under == '\0' ||
+	    (fd = (int)syscall(SYS_openat2, root, under, &how, sizeof how)) < 0)
+		return;
+	close(fd);
+	if (strlen(to) + strlen(leaf) < cap)
+		strcat(to, leaf);
+}
+
+/* A directory's committed tree made at `laid`, a path not there yet, with the
+ * mode its source has, as its contents have theirs from the manifest. */
+static int lay_copy(hull_store *store, const step_input *in, const char *laid, char *why, size_t cap)
+{
+	char        name[80];
+	uint64_t    skipped = 0u;
+	struct stat st;
+
+	snprintf(name, sizeof name, "sha256:%s", in->manifest);
+	if (hull_store_materialize(store, name, laid, &skipped, why, cap) != 0)
+		return -1;
+	if (stat(in->path, &st) != 0 || chmod(laid, st.st_mode & 07777) != 0) {
+		snprintf(why, cap, "%.4000s: %s", laid, strerror(errno));
+		return -1;
+	}
+	return 0;
 }
 
 /* Whether `(key true)` is in `record`. */
@@ -4538,19 +4816,13 @@ static int record_true(const hull_spec *spec, const hull_sexpr_form *record, con
 	return record_text(spec, record, key, text, sizeof text) && strcmp(text, "true") == 0;
 }
 
-/* A tar's contents at `to`, a new or empty directory of the tree, by the
- * layer reader: what the user cannot make, a device or an owner, is said
- * and left out, and `..` and links out of the tree refused, which a host
- * tar would not hold to. Into one that holds files is refused: merging
- * would write through whatever links the tree already has. */
-static int unpack_tar(int root, const char *from, const char *to, char *why, size_t cap)
+/* A tar's contents at `laid`, a path not there yet, by the layer reader: what
+ * the user cannot make, a device or an owner, is said and left out, and `..`
+ * and links out of the tree refused, which a host tar would not hold to. */
+static int unpack_tar(const char *from, const char *laid, char *why, size_t cap)
 {
-	char         target[4300];
-	char         copy[4096];
-	const char  *leaf = "";
 	uint64_t     skipped = 0u;
 	hull_unpack *u;
-	int          dir = -1;
 	int          fd = open(from, O_RDONLY | O_CLOEXEC);
 	int          result = -1;
 
@@ -4558,44 +4830,16 @@ static int unpack_tar(int root, const char *from, const char *to, char *why, siz
 		snprintf(why, cap, "%s: %s", from, strerror(errno));
 		return -1;
 	}
-	if (strcmp(to, "/") == 0) {
-		snprintf(target, sizeof target, "/proc/self/fd/%d", root);
-	} else {
-		if ((dir = in_tree(root, to, copy, sizeof copy, &leaf, 1)) < 0) {
-			snprintf(why, cap, "%s: not a path the tree can hold", to);
-			close(fd);
-			return -1;
-		}
-		if (mkdirat(dir, leaf, 0755) != 0 && errno != EEXIST) {
-			snprintf(why, cap, "%s: %s", to, strerror(errno));
-			goto done;
-		}
-		snprintf(target, sizeof target, "/proc/self/fd/%d/%s", dir, leaf);
+	if (mkdir(laid, 0755) != 0) {
+		snprintf(why, cap, "%.4000s: %s", laid, strerror(errno));
+		close(fd);
+		return -1;
 	}
-	{
-		DIR           *there = opendir(target);
-		struct dirent *entry;
-		int            empty = there != NULL;
-
-		while (there != NULL && (entry = readdir(there)) != NULL)
-			if (strcmp(entry->d_name, ".") != 0 && strcmp(entry->d_name, "..") != 0)
-				empty = 0;
-		if (there != NULL)
-			closedir(there);
-		if (!empty) {
-			snprintf(why, cap, "%s: a tar is unpacked into a new or empty directory, and this "
-			         "holds files", to);
-			goto done;
-		}
+	if ((u = hull_unpack_begin(laid, why, cap)) != NULL) {
+		result = hull_unpack_layer(u, fd, &skipped, why, cap);
+		if (hull_unpack_end(u, result == 0 ? why : (char[64]){ 0 }, result == 0 ? cap : 64u) != 0)
+			result = -1;
 	}
-	if ((u = hull_unpack_begin(target, why, cap)) == NULL)
-		goto done;
-	result = hull_unpack_layer(u, fd, &skipped, why, cap);
-	if (hull_unpack_end(u, result == 0 ? why : (char[64]){ 0 }, result == 0 ? cap : 64u) != 0)
-		result = -1;
-done:
-	if (dir >= 0)
-		close(dir);
 	close(fd);
 	return result;
 }
@@ -4684,11 +4928,10 @@ static int exclude_entry(const char *path, const struct stat *st, int kind, stru
 	return 0;
 }
 
-/* (exclude ...) on the tree just copied to `to`. */
-static void exclude_from(int root, const char *from, const char *to, char *const *patterns,
-                         unsigned count)
+/* (exclude ...) on the tree just laid at `laid`, before it goes among what is
+ * there: a node_modules the build made is not the context's, left out. */
+static void exclude_from(const char *from, const char *laid, char *const *patterns, unsigned count)
 {
-	char        target[4400];
 	char        prefix[4200] = "";
 	size_t      n = strlen(from);
 
@@ -4696,15 +4939,11 @@ static void exclude_from(int root, const char *from, const char *to, char *const
 		from += 2;
 	if (strcmp(from, ".") != 0 && n > 0u)
 		snprintf(prefix, sizeof prefix, "%s/", from);
-	snprintf(target, sizeof target, "/proc/self/fd/%d%s", root, to);
-	n = strlen(target);
-	while (n > 1u && target[n - 1u] == '/')
-		target[--n] = '\0';
 	exclude_patterns = patterns;
 	exclude_count    = count;
 	exclude_prefix   = prefix;
-	exclude_skip     = n;
-	nftw(target, exclude_entry, 16, FTW_DEPTH | FTW_PHYS);
+	exclude_skip     = strlen(laid);
+	nftw(laid, exclude_entry, 16, FTW_DEPTH | FTW_PHYS);
 }
 
 /* "7d" and its kind as seconds, or 0. */
@@ -4723,87 +4962,173 @@ static long long seconds_of(const char *text)
 	}
 }
 
-/* The env a step runs with: the parent's runtime's, each name the step's
- * own (env ...) gives replaced by its value, then PATH where neither gives
- * one, and SOURCE_DATE_EPOCH, for toolchains that honour it. */
-static void step_env(text_buf *t, const uint8_t *runtime, size_t runtime_length,
-                     const hull_spec *spec, const hull_sexpr_form *step)
-{
-	hull_sexpr_doc  doc;
-	hull_sexpr_form top;
-	hull_sexpr_form env;
-	hull_sexpr_form own;
-	int             has_own = hull_spec_find(spec, step, "env", &own);
-	int             has_path = 0;
+typedef struct named_text {
+	char *name;
+	char *value;
+} named_text;
 
-	add_text(t, " (env");
-	if (has_own) {
+static int named_order(const void *a, const void *b)
+{
+	return strcmp(((const named_text *)a)->name, ((const named_text *)b)->name);
+}
+
+#define MAX_ENV_PAIRS 1024u
+#define DEFAULT_PATH  "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
+
+/* `name`'s value among `items`, PATH's where none gives it, or NULL. */
+static const char *env_called(const named_text *items, size_t count, const char *name, size_t length)
+{
+	for (size_t i = 0u; i < count; i++)
+		if (items[i].name != NULL && items[i].value != NULL && strlen(items[i].name) == length &&
+		    memcmp(items[i].name, name, length) == 0)
+			return items[i].value;
+	return length == 4u && memcmp(name, "PATH", 4u) == 0 ? DEFAULT_PATH : NULL;
+}
+
+/* `text` with each $NAME and ${NAME} put in from `items`, and nothing for a
+ * name that is not among them, as Docker's ENV has it: a new string. `$$` is a
+ * `$`, and one before anything else stays. */
+static char *env_expanded(const char *text, const named_text *items, size_t count)
+{
+	text_buf out = { 0 };
+
+	while (*text != '\0') {
+		const char *name = text + 1;
+		int         braced = text[0] == '$' && *name == '{';
+		size_t      length;
+		const char *value;
+
+		if (text[0] == '$' && text[1] == '$') {
+			add_bytes(&out, "$", 1u);
+			text += 2;
+			continue;
+		}
+		name += braced;
+		length = strspn(name, "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789_");
+		if (text[0] != '$' || length == 0u || (*name >= '0' && *name <= '9') || (braced && name[length] != '}')) {
+			add_bytes(&out, text++, 1u);
+			continue;
+		}
+		if ((value = env_called(items, count, name, length)) != NULL)
+			add_text(&out, value);
+		text = name + length + (braced ? 1u : 0u);
+	}
+	add_bytes(&out, "", 1u);
+	return (char *)out.data;
+}
+
+/* `name` is `value`, both the list's from here, over what it was. */
+static void env_set(named_text *items, size_t *count, char *name, char *value)
+{
+	for (size_t i = 0u; name != NULL && i < *count; i++)
+		if (items[i].name != NULL && strcmp(items[i].name, name) == 0) {
+			free(items[i].name);
+			free(items[i].value);
+			items[i] = items[--*count];
+			break;
+		}
+	if (*count == MAX_ENV_PAIRS) {
+		free(name);
+		free(value);
+		return;
+	}
+	items[*count].name    = name;
+	items[(*count)++].value = value;
+}
+
+/* The env of a step or an image: that of `from`, the parent's runtime or NULL,
+ * then `own`'s (env ...) and (expand_env ...) over it by name, the second's
+ * $NAMEs the parent's. Into `items`, MAX_ENV_PAIRS of them, the caller's to
+ * free. */
+static size_t env_pairs(const hull_sexpr_doc *doc, const hull_sexpr_form *from, const hull_spec *spec,
+                        const hull_sexpr_form *own, named_text *items)
+{
+	static const char *const keys[] = { "expand_env", "env" };
+	named_text              *mine = calloc(MAX_ENV_PAIRS, sizeof *mine);
+	size_t                   mine_count = 0u;
+	size_t                   count = 0u;
+	hull_sexpr_form          found;
+
+	if (from != NULL && record_find(doc, from, "env", &found)) {
 		hull_sexpr_form pair;
 		int             more;
 
-		hull_sexpr_child(&spec->doc, &own, &pair);
-		for (more = hull_sexpr_next(&spec->doc, &pair, &pair); more;
+		hull_sexpr_child(doc, &found, &pair);
+		for (more = hull_sexpr_next(doc, &pair, &pair); more && count < MAX_ENV_PAIRS;
+		     more = hull_sexpr_next(doc, &pair, &pair)) {
+			hull_sexpr_form key;
+			hull_sexpr_form value;
+
+			hull_sexpr_child(doc, &pair, &key);
+			hull_sexpr_next(doc, &key, &value);
+			items[count].name = strndup((const char *)doc->data + key.content, key.content_length);
+			items[count++].value = strndup((const char *)doc->data + value.content, value.content_length);
+		}
+	}
+	/* All put in from the parent's before any of them is over it. */
+	for (unsigned k = 0u; mine != NULL && k < 2u; k++) {
+		hull_sexpr_form pair;
+		int             more;
+
+		if (!hull_spec_find(spec, own, keys[k], &found))
+			continue;
+		hull_sexpr_child(&spec->doc, &found, &pair);
+		for (more = hull_sexpr_next(&spec->doc, &pair, &pair); more && mine_count < MAX_ENV_PAIRS;
 		     more = hull_sexpr_next(&spec->doc, &pair, &pair)) {
 			hull_sexpr_form key;
 			hull_sexpr_form value;
 			char            text[8192];
 			size_t          n;
-			size_t          before = t->length;
 
 			hull_sexpr_child(&spec->doc, &pair, &key);
 			hull_sexpr_next(&spec->doc, &key, &value);
-			if (hull_sexpr_value(&spec->doc, &value, (uint8_t *)text, sizeof text - 1u, &n) !=
-			    HULL_SEXPR_OK)
+			if (hull_sexpr_value(&spec->doc, &value, (uint8_t *)text, sizeof text - 1u, &n) != HULL_SEXPR_OK)
 				continue;
-			has_path |= hull_sexpr_is(&spec->doc, &key, "PATH");
-			add_text(t, " (");
-			add_bytes(t, spec->doc.data + key.content, key.content_length);
-			add_text(t, " ");
-			if (add_quoted(t, (const uint8_t *)text, n) != 0)
-				cut_text(t, before);
-			else
-				add_text(t, ")");
+			text[n] = '\0';
+			mine[mine_count].name = strndup((const char *)spec->doc.data + key.content, key.content_length);
+			mine[mine_count++].value = k == 0u ? env_expanded(text, items, count) : strdup(text);
 		}
 	}
-	if (runtime != NULL &&
-	    hull_sexpr_open(&doc, runtime, runtime_length, HULL_SEXPR_CANONICAL, NULL) == HULL_SEXPR_OK &&
-	    hull_sexpr_first(&doc, &top) && record_find(&doc, &top, "env", &env)) {
-		hull_sexpr_form pair;
-		int             more;
+	for (size_t i = 0u; i < mine_count; i++)
+		env_set(items, &count, mine[i].name, mine[i].value);
+	free(mine);
+	return count;
+}
 
-		hull_sexpr_child(&doc, &env, &pair);
-		for (more = hull_sexpr_next(&doc, &pair, &pair); more;
-		     more = hull_sexpr_next(&doc, &pair, &pair)) {
-			hull_sexpr_form key;
-			hull_sexpr_form value;
-			size_t          before = t->length;
+/* The env a step runs with, then PATH where neither it nor its parent gives
+ * one, and SOURCE_DATE_EPOCH, for toolchains that honour it. */
+static void step_env(text_buf *t, const uint8_t *runtime, size_t runtime_length,
+                     const hull_spec *spec, const hull_sexpr_form *step)
+{
+	static named_text items[MAX_ENV_PAIRS];
+	hull_sexpr_doc    doc;
+	hull_sexpr_form   top;
+	int               has_parent = runtime != NULL &&
+	                               hull_sexpr_open(&doc, runtime, runtime_length, HULL_SEXPR_CANONICAL, NULL) ==
+	                               HULL_SEXPR_OK && hull_sexpr_first(&doc, &top);
+	size_t            count = env_pairs(&doc, has_parent ? &top : NULL, spec, step, items);
+	int               has_path = 0;
 
-			hull_sexpr_form mine;
-			char            name[256];
+	add_text(t, " (env");
+	for (size_t i = 0u; i < count; i++) {
+		size_t before = t->length;
 
-			hull_sexpr_child(&doc, &pair, &key);
-			hull_sexpr_next(&doc, &key, &value);
-			if (!is_key(doc.data + key.content, key.content_length) ||
-			    key.content_length >= sizeof name ||
-			    (key.content_length == 17u &&
-			     memcmp(doc.data + key.content, "SOURCE_DATE_EPOCH", 17u) == 0))
-				continue;
-			memcpy(name, doc.data + key.content, key.content_length);
-			name[key.content_length] = '\0';
-			if (has_own && hull_spec_find(spec, &own, name, &mine))
-				continue;  /* the step's own */
-			has_path |= key.content_length == 4u && memcmp(doc.data + key.content, "PATH", 4u) == 0;
+		if (items[i].name != NULL && items[i].value != NULL && strcmp(items[i].name, "SOURCE_DATE_EPOCH") != 0 &&
+		    is_key((const uint8_t *)items[i].name, strlen(items[i].name))) {
+			has_path |= strcmp(items[i].name, "PATH") == 0;
 			add_text(t, " (");
-			add_bytes(t, doc.data + key.content, key.content_length);
+			add_text(t, items[i].name);
 			add_text(t, " ");
-			if (add_quoted(t, doc.data + value.content, value.content_length) != 0)
+			if (add_quoted(t, (const uint8_t *)items[i].value, strlen(items[i].value)) != 0)
 				cut_text(t, before);
 			else
 				add_text(t, ")");
 		}
+		free(items[i].name);
+		free(items[i].value);
 	}
 	if (!has_path)
-		add_text(t, " (PATH \"/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin\")");
+		add_text(t, " (PATH \"" DEFAULT_PATH "\")");
 	add_text(t, " (SOURCE_DATE_EPOCH \"0\"))");
 }
 
@@ -4815,16 +5140,6 @@ static void add_atom(text_buf *t, const void *bytes, size_t n)
 	snprintf(length, sizeof length, "%zu:", n);
 	add_text(t, length);
 	add_bytes(t, bytes, n);
-}
-
-typedef struct named_text {
-	char *name;
-	char *value;
-} named_text;
-
-static int named_order(const void *a, const void *b)
-{
-	return strcmp(((const named_text *)a)->name, ((const named_text *)b)->name);
 }
 
 /* Each string of the spec's `(key "a" ...)` into `items`, as names. */
@@ -4901,9 +5216,11 @@ static int build_runtime(const hull_spec *spec, const hull_sexpr_form *own, cons
 	add_text(out, "(7:runtime");
 	for (unsigned k = 0u; k < 2u; k++) {
 		count = 0u;
+		/* An entrypoint of the build's own leaves the base's command, the
+		 * arguments of another program, behind, as Docker's does. */
 		if (hull_spec_find(spec, own, lists[k], &found))
 			spec_words(spec, own, lists[k], items, &count, 1024u);
-		else
+		else if (k != 0u || !hull_spec_find(spec, own, "entrypoint", &found))
 			canonical_words(&doc, from, lists[k], items, &count, 1024u);
 		if (count > 0u) {
 			add_text(out, opens[k]);
@@ -4915,56 +5232,7 @@ static int build_runtime(const hull_spec *spec, const hull_sexpr_form *own, cons
 			free(items[i].name);
 	}
 	/* env: the base's pairs, then the build's over them by name. */
-	count = 0u;
-	if (from != NULL && record_find(&doc, from, "env", &found)) {
-		hull_sexpr_form pair;
-		int             more;
-
-		hull_sexpr_child(&doc, &found, &pair);
-		for (more = hull_sexpr_next(&doc, &pair, &pair); more && count < 1024u;
-		     more = hull_sexpr_next(&doc, &pair, &pair)) {
-			hull_sexpr_form key;
-			hull_sexpr_form value;
-
-			hull_sexpr_child(&doc, &pair, &key);
-			hull_sexpr_next(&doc, &key, &value);
-			items[count].name = strndup((const char *)doc.data + key.content, key.content_length);
-			items[count].value = strndup((const char *)doc.data + value.content,
-			                             value.content_length);
-			count++;
-		}
-	}
-	if (hull_spec_find(spec, own, "env", &found)) {
-		hull_sexpr_form pair;
-		int             more;
-
-		hull_sexpr_child(&spec->doc, &found, &pair);
-		for (more = hull_sexpr_next(&spec->doc, &pair, &pair); more && count < 1024u;
-		     more = hull_sexpr_next(&spec->doc, &pair, &pair)) {
-			hull_sexpr_form key;
-			hull_sexpr_form value;
-			char            text[8192];
-			size_t          n;
-			char           *name;
-
-			hull_sexpr_child(&spec->doc, &pair, &key);
-			hull_sexpr_next(&spec->doc, &key, &value);
-			if (hull_sexpr_value(&spec->doc, &value, (uint8_t *)text, sizeof text - 1u, &n) !=
-			    HULL_SEXPR_OK)
-				continue;
-			name = strndup((const char *)spec->doc.data + key.content, key.content_length);
-			for (size_t i = 0u; name != NULL && i < count; i++)
-				if (strcmp(items[i].name, name) == 0) {
-					free(items[i].name);
-					free(items[i].value);
-					items[i] = items[--count];
-					break;
-				}
-			items[count].name = name;
-			items[count].value = strndup(text, n);
-			count++;
-		}
-	}
+	count = env_pairs(&doc, from, spec, own, items);
 	qsort(items, count, sizeof items[0], named_order);
 	if (count > 0u) {
 		add_text(out, "(3:env");
@@ -5567,6 +5835,25 @@ next_pass:
 		hull_sha256_update(&h, "hull build step 2\n", 18u);
 		hull_sha256_update(&h, parent, 64u);
 		hull_sha256_update(&h, canonical, canonical_length);
+		/* Until 2026-12-17 a file copied to the step's own workdir, no slash
+		 * after it, became a file of that name: not what was kept of one. */
+		{
+			char workdir[4096];
+
+			if (record_text(&spec, &step, "workdir", workdir, sizeof workdir) &&
+			    hull_spec_find(&spec, &step, "copy", &entry)) {
+				int go;
+
+				hull_sexpr_child(&spec.doc, &entry, &item);
+				for (go = hull_sexpr_next(&spec.doc, &item, &item); go;
+				     go = hull_sexpr_next(&spec.doc, &item, &item)) {
+					char to[4096];
+
+					if (record_text(&spec, &item, "to", to, sizeof to) && strcmp(to, workdir) == 0)
+						hull_sha256_update(&h, "into the workdir\n", 17u);
+				}
+			}
+		}
 		for (unsigned i = 0u; i < input_count; i++) {
 			hull_sha256_update(&h, inputs[i].digest, 32u);
 			if (inputs[i].capable)
@@ -5635,6 +5922,13 @@ next_pass:
 			snprintf(owners_path, sizeof owners_path, "%s/owners.list", scratch);
 			snprintf(tar_path, sizeof tar_path, "%s/tree.tar", scratch);
 			ok = ok && hull_store_given(&store, named, &owners, &owner_count, why, sizeof why) == 0;
+			/* The workdir before the copies, which may be into it. */
+			{
+				char workdir[4096];
+
+				if (ok && record_text(&spec, &step, "workdir", workdir, sizeof workdir))
+					ok = make_workdir(root, name, workdir, why, sizeof why);
+			}
 			/* The copies, each its committed tree or its file, at its to. */
 			if (ok && hull_spec_find(&spec, &step, "copy", &entry)) {
 				int go;
@@ -5649,17 +5943,24 @@ next_pass:
 				for (go = hull_sexpr_next(&spec.doc, &item, &item); go && ok;
 				     go = hull_sexpr_next(&spec.doc, &item, &item), first++) {
 					char to[4096];
+					char laid[4500];
 
+					snprintf(laid, sizeof laid, "%s/laid", scratch);
 					record_text(&spec, &item, "to", to, sizeof to);
 					if (record_true(&spec, &item, "unpack")) {
-						ok = unpack_tar(root, inputs[first].path, to, why, sizeof why) == 0;
+						ok = unpack_tar(inputs[first].path, laid, why, sizeof why) == 0 &&
+						     lay_tree(root, laid, to, owners, &owner_count, why, sizeof why) == 0;
+						hull_store_remove_tree(AT_FDCWD, laid);
 						continue;
 					}
 					copied_to(&inputs[first], to, sizeof to);
-					ok = inputs[first].manifest[0] != '\0' ?
-					     copy_tree(&store, root, &inputs[first], to, why, sizeof why) == 0 :
-					     copy_file(root, inputs[first].path, to, why, sizeof why) == 0;
-					if (ok && inputs[first].manifest[0] != '\0') {
+					into_directory(root, &inputs[first], to, sizeof to);
+					if (inputs[first].manifest[0] == '\0') {
+						ok = copy_file(root, inputs[first].path, to, why, sizeof why) == 0;
+						continue;
+					}
+					ok = lay_copy(&store, &inputs[first], laid, why, sizeof why) == 0;
+					if (ok) {
 						char           *patterns[512];
 						unsigned        patterns_count = 0u;
 						hull_sexpr_form list;
@@ -5682,11 +5983,13 @@ next_pass:
 								if ((patterns[patterns_count] = strdup(text)) != NULL)
 									patterns_count++;
 							}
-							exclude_from(root, from, to, patterns, patterns_count);
+							exclude_from(from, laid, patterns, patterns_count);
 							for (unsigned p = 0u; p < patterns_count; p++)
 								free(patterns[p]);
 						}
+						ok = lay_tree(root, laid, to, owners, &owner_count, why, sizeof why) == 0;
 					}
+					hull_store_remove_tree(AT_FDCWD, laid);
 				}
 			}
 			if (ok && copied != 0u && hull_spec_find(&spec, &step, "copy", &entry)) {
@@ -5707,6 +6010,7 @@ next_pass:
 					record_text(&spec, &item, "from", from, sizeof from);
 					record_text(&spec, &item, "to", to, sizeof to);
 					copied_to(&inputs[first], to, sizeof to);
+					into_directory(root, &inputs[first], to, sizeof to);
 					if (tree_place(root, to, sizeof to) != 0)
 						continue;
 					ok = stage_capabilities(&store, stage, from, to, NULL, &owners, &owner_count,
@@ -5756,19 +6060,7 @@ next_pass:
 				/* The step's own, made in the tree where it is missing, as
 				 * docker makes a WORKDIR. */
 				record_text(&spec, &step, "workdir", workdir, sizeof workdir);
-				if (strcmp(workdir, "/") != 0) {
-					char        copy[4096];
-					const char *leaf;
-					int         above = in_tree(root, workdir, copy, sizeof copy, &leaf, 1);
-
-					if (above < 0 || (mkdirat(above, leaf, 0755) != 0 && errno != EEXIST)) {
-						snprintf(why, sizeof why, "step %s: its workdir %s: %s", name, workdir,
-						         above == -2 ? "not a path the tree can hold" : strerror(errno));
-						ok = 0;
-					}
-					if (above >= 0)
-						close(above);
-				}
+				ok = make_workdir(root, name, workdir, why, sizeof why);
 				add_text(&conf, "(machine (source ");
 				add_text(&conf, "\"dir:");
 				add_text(&conf, root_path);

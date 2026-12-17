@@ -513,7 +513,85 @@ mkdir "$root/ad/full/held"
 printf 'FROM dir:./full\nADD rootfs.tar /held\n' > "$root/ad/over"
 cp "$root/ad/ctx/rootfs.tar" "$root/ad/rootfs.tar"
 timeout 10 "$hull" import "$root/ad/over" > "$root/ad/over.conf"
-expect 1 'a tar is unpacked into a new or empty directory' "$hull" build -f "$root/ad/over.conf" added/2
+expect 0 '' "$hull" build -f "$root/ad/over.conf" added/2
+expect 0 '' "$hull" materialize added/2:latest "$root/ad/over-tree"
+check 'a tar is unpacked among what is there' [ -f "$root/ad/over-tree/held/already" ]
+check 'and is there' grep -q 'in the base' "$root/ad/over-tree/held/etc/from-tar"
+
+# COPY . . after COPY of one file, as most Dockerfiles are written: the
+# directory goes into the one that is there, a file takes the place of its
+# namesake and a symlink's, a link to a directory is followed within the tree,
+# what .dockerignore names is left as the image had it, and a file on a
+# directory is refused. And RUN with several --mount options on lines of
+# their own, the command after them alone.
+mkdir -p "$root/mg/ctx/sub/deep" "$root/mg/ctx/lib" "$root/mg/ctx/kept"
+echo new > "$root/mg/ctx/one"
+echo two > "$root/mg/ctx/sub/two"
+echo deep > "$root/mg/ctx/sub/deep/three"
+echo lib > "$root/mg/ctx/lib/so"
+echo context > "$root/mg/ctx/kept/mine"
+printf 'kept\nfull\nDockerfile\n' > "$root/mg/ctx/.dockerignore"
+cp -a "$root/b/base" "$root/mg/ctx/full"
+mkdir -p "$root/mg/ctx/full/app/sub" "$root/mg/ctx/full/app/kept" "$root/mg/ctx/full/app/usr/lib"
+echo old > "$root/mg/ctx/full/app/one"
+echo here > "$root/mg/ctx/full/app/sub/here"
+echo image > "$root/mg/ctx/full/app/kept/mine"
+ln -s usr/lib "$root/mg/ctx/full/app/lib"
+ln -s ../../../../../../../../../../../../usr/lib "$root/mg/ctx/full/app/sub/deep"
+chmod 750 "$root/mg/ctx/full/app/sub"
+printf 'FROM dir:./full\nWORKDIR /made\nCOPY one /made\nCOPY one /app/sub\nWORKDIR /app\nCOPY one ./\nCOPY . .\n' > "$root/mg/ctx/Dockerfile"
+timeout 10 "$hull" import "$root/mg/ctx/Dockerfile" > "$root/mg/ctx/hull.conf"
+expect 0 '' "$hull" build -f "$root/mg/ctx/hull.conf" merged/1
+expect 0 '' "$hull" materialize merged/1:latest "$root/mg/tree"
+check 'a file copied to a WORKDIR goes into it, no slash after' grep -qx new "$root/mg/tree/made/one"
+check 'and into a directory there' grep -qx new "$root/mg/tree/app/sub/one"
+check 'a copied file replaces' grep -qx new "$root/mg/tree/app/one"
+check 'a copied directory goes into the one there' [ "$(cat "$root/mg/tree/app/sub/here" "$root/mg/tree/app/sub/two" | tr '\n' ' ')" = 'here two ' ]
+check 'whose mode stays' [ "$(stat -c %A "$root/mg/tree/app/sub" | cut -c 2-5,8-10)" = rwxr--- ]
+check 'through a link to a directory of the tree' [ -L "$root/mg/tree/app/lib" ]
+check 'into that directory' grep -qx lib "$root/mg/tree/app/usr/lib/so"
+check 'a link out of the tree is kept in it' [ ! -e /usr/lib/three ]
+check 'and its place within is used' grep -qx deep "$root/mg/tree/usr/lib/three"
+check 'the ignored stays as the image had it' grep -qx image "$root/mg/tree/app/kept/mine"
+rm -r "$root/mg/ctx/sub" && echo file > "$root/mg/ctx/sub"
+expect 1 'a file is copied onto a directory' "$hull" build -f "$root/mg/ctx/hull.conf" merged/2
+printf 'FROM dir:./full\nRUN --mount=type=cache,target=/a \\\n    --mount=type=cache,target=/b \\\n    echo ran\n' > "$root/mg/ctx/Dockerfile"
+# An ENTRYPOINT of the file's own leaves the base image's CMD behind.
+mkdir -p "$root/ep"
+cp -a "$root/b/base" "$root/ep/base"
+printf 'FROM dir:./base AS with\nCMD ["given", "to the base"]\nFROM with\nENTRYPOINT ["/bin/sh"]\n' > "$root/ep/Dockerfile"
+timeout 10 "$hull" import "$root/ep/Dockerfile" > "$root/ep/hull.conf"
+expect 0 '' "$hull" build -f "$root/ep/hull.conf" entry/1
+"$hull" manifest show entry/1:latest > "$root/ep/shown"
+check 'ENTRYPOINT is the file own' grep -qF '(entrypoint /bin/sh)' "$root/ep/shown"
+check 'and the base CMD is gone' sh -c '! grep -q "to the base" "$1"' - "$root/ep/shown"
+
+# ENV by Docker's word rules: quotes off, spaces within them kept, an earlier
+# ENV or ARG put in wherever Docker does, and what only the base image has, PATH
+# first, by the build, over it.
+mkdir -p "$root/en"
+cp -a "$root/b/base" "$root/en/base"
+echo x > "$root/en/x"
+cat > "$root/en/Dockerfile" <<'D'
+FROM dir:./base
+ARG V=1.2
+ENV VENV=/opt/venv PLAIN=a
+ENV PATH="$VENV/bin:$PATH" SAID='not $VENV' SPACED="a b" ESC=a\ b${V}
+ENV PATH=/more:$PATH
+ENV OLD form with $PLAIN
+ENV GONE=${NOWHERE}/x BOTH='$a'$PATH
+WORKDIR $VENV
+COPY x ${VENV}/y
+D
+timeout 10 "$hull" import "$root/en/Dockerfile" > "$root/en/hull.conf"
+expect 0 '' "$hull" build -f "$root/en/hull.conf" env/1
+"$hull" manifest show env/1:latest > "$root/en/shown"
+for want in '(PATH /more:/opt/venv/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin)' '(SAID "not $VENV")' \
+	'(SPACED "a b")' '(ESC "a b1.2")' '(OLD "form with a")' '(GONE /x)' \
+	'(BOTH "$a/more:/opt/venv/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin")' '(workdir /opt/venv)' '(path "opt/venv/y")'; do
+	check "ENV gives $want" grep -qF -- "$want" "$root/en/shown"
+done
+check 'RUN takes several mounts' sh -c '"$1" import "$2" | grep -qF "(run \"echo ran\")"' - "$hull" "$root/mg/ctx/Dockerfile"
 
 # A compose build's args and target reach the Dockerfile, and a service
 # of a profile not asked for is left out, as `docker compose up` does.

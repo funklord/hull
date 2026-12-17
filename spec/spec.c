@@ -1162,6 +1162,8 @@ static const key step_keys[] = {
 	{ .name = "env",     .type = MAP, .names = env_name },
 	{ .name = "workdir", .type = STRING, .value = absolute },
 	{ .name = "user",    .type = STRING, .value = nonempty },
+	/* Env whose $NAME is put in from the parent's, as Docker's ENV has it. */
+	{ .name = "expand_env", .type = MAP, .names = env_name },
 };
 static const schema step = TABLE_ACROSS(step_keys, step_across);
 
@@ -1180,6 +1182,7 @@ static const key runtime_keys[] = {
 	{ .name = "user",        .type = STRING, .value = nonempty },
 	{ .name = "volumes",     .type = STRINGS, .value = absolute },
 	{ .name = "workdir",     .type = STRING, .value = absolute },
+	{ .name = "expand_env",  .type = MAP, .names = env_name },
 };
 static const schema runtime = TABLE(runtime_keys);
 

@@ -379,6 +379,64 @@ static const char *image_stage(build *b, const char *image)
 /* ENV accumulated so far, as the entries of an (env ...) record, and the
  * current (workdir ...) -- a RUN step gets both, since a Dockerfile's ENV
  * and WORKDIR reach every later instruction. */
+/* A `$` that is a letter, quoted or escaped, in an ENV's value while the file
+ * is read: no name begins there. */
+#define LETTER_DOLLAR '\001'
+
+/* `text` with each of those as `as`, into a buffer of its own. */
+static const char *dollars(const char *text, const char *as)
+{
+	static char out[LINE_CAP];
+	size_t      at = 0u;
+
+	for (; *text != '\0' && at + 3u < sizeof out; text++) {
+		if (*text != LETTER_DOLLAR)
+			out[at++] = *text;
+		else
+			at += (size_t)snprintf(out + at, sizeof out - at, "%s", as);
+	}
+	out[at] = '\0';
+	return out;
+}
+
+/* Whether `value` still names a variable: none of the Dockerfile's, so the
+ * base image's, which the build puts in. */
+static int names_variable(const char *value)
+{
+	for (const char *at = value; (at = strchr(at, '$')) != NULL; at++)
+		if (isalpha((unsigned char)at[1]) || at[1] == '_' ||
+		    (at[1] == '{' && (isalpha((unsigned char)at[2]) || at[2] == '_')))
+			return 1;
+	return 0;
+}
+
+/* The ENVs so far as `(env ...)`, and as `(expand_env ...)` those the base
+ * image has a part in, each after `lead`. `more` is whether the first is
+ * already begun. */
+static void env_maps(const build *b, sb *out, const char *lead, int more)
+{
+	for (unsigned expanded = 0u; expanded < 2u; expanded++) {
+		int begun = more && expanded == 0u;
+
+		for (unsigned i = 0u; i < b->env_count; i++) {
+			if (names_variable(b->env_value[i]) != (int)expanded)
+				continue;
+			if (!begun) {
+				sb_str(out, lead);
+				sb_str(out, expanded ? "(expand_env" : "(env");
+				begun = 1;
+			}
+			sb_str(out, " (");
+			sb_str(out, b->env_name[i]);
+			sb_str(out, " ");
+			sb_quoted(out, dollars(b->env_value[i], expanded ? "$$" : "$"));
+			sb_str(out, ")");
+		}
+		if (begun)
+			sb_str(out, ")");
+	}
+}
+
 static void step_context(build *b, sb *out)
 {
 	unsigned args = 0u;
@@ -386,29 +444,24 @@ static void step_context(build *b, sb *out)
 	/* An ARG is a RUN's environment and no part of the image's. */
 	for (unsigned i = 0u; i < b->arg_count; i++)
 		args += (unsigned)b->arg[i].given;
-	if (b->env_count > 0u || args > 0u) {
-		sb_str(out, " (env");
-		for (unsigned i = 0u; i < b->arg_count; i++) {
+	{
+		int begun = 0;
+
+		for (unsigned i = 0u; args > 0u && i < b->arg_count; i++) {
 			int shadowed = !b->arg[i].given;
 
 			for (unsigned e = 0u; e < b->env_count; e++)
 				shadowed |= strcmp(b->env_name[e], b->arg[i].name) == 0;
 			if (shadowed)
 				continue;
-			sb_str(out, " (");
+			sb_str(out, begun ? " (" : " (env (");
+			begun = 1;
 			sb_str(out, b->arg[i].name);
 			sb_str(out, " ");
 			sb_quoted(out, b->arg[i].value);
 			sb_str(out, ")");
 		}
-		for (unsigned i = 0u; i < b->env_count; i++) {
-			sb_str(out, " (");
-			sb_str(out, b->env_name[i]);
-			sb_str(out, " ");
-			sb_quoted(out, b->env_value[i]);
-			sb_str(out, ")");
-		}
-		sb_str(out, ")");
+		env_maps(b, out, " ", begun);
 	}
 	if (b->workdir[0] != '\0') {
 		sb_str(out, " (workdir ");
@@ -605,21 +658,21 @@ static char *run_options(build *b, char *arg)
 		arg = end != NULL ? end + 1 : arg + strlen(arg);
 		if (end != NULL)
 			*end = '\0';
+		/* The next may be on a line of its own, indented. */
+		arg += strspn(arg, " \t\n");
 		if (strncmp(word, "--mount=", 8u) == 0 &&
 		    (strstr(word, "type=cache") != NULL || strstr(word, "type=tmpfs") != NULL))
 			continue;
 		if (strncmp(word, "--mount=", 8u) == 0 &&
 		    (strstr(word, "type=bind") != NULL || strstr(word, "type=") == NULL)) {
 			run_bind(b, word + 8);
-			arg += strspn(arg, " \t");
 			continue;
 		}
 		if (strncmp(word, "--security=", 11u) == 0 || strcmp(word, "--network=default") == 0)
 			continue;
 		note(&b->steps, "RUN option not translated", word);
-		arg += strspn(arg, " \t");
 	}
-	return arg + strspn(arg, " \t");
+	return arg;
 }
 
 static void do_run(build *b, char *arg)
@@ -685,17 +738,7 @@ static void do_run(build *b, char *arg)
  * CMD and the rest gathered in `after`, into `rt`. */
 static void stage_runtime(const build *b, sb *rt, const sb *after)
 {
-	if (b->env_count > 0u) {
-		sb_str(rt, "\n    (env");
-		for (unsigned i = 0u; i < b->env_count; i++) {
-			sb_str(rt, " (");
-			sb_str(rt, b->env_name[i]);
-			sb_str(rt, " ");
-			sb_quoted(rt, b->env_value[i]);
-			sb_str(rt, ")");
-		}
-		sb_str(rt, ")");
-	}
+	env_maps(b, rt, "\n    ", 0);
 	if (b->workdir[0] != '\0') {
 		sb_str(rt, "\n    (workdir ");
 		sb_quoted(rt, b->workdir);
@@ -904,30 +947,99 @@ static void do_copy(build *b, const char *instr, char *arg)
 		after_copy(b, "chmod", chmod_to, landed);
 }
 
+static void expand_vars(const build *b, const char *text, char *out, size_t cap);
+
+/* The next of ENV's NAME=value words from `*at`, as Docker's parser has them:
+ * spaces within quotes are the value's, quotes come off, a backslash takes the
+ * next letter as it is, and $NAME is put in but within single quotes. 0 at the
+ * end. */
+static int env_word(const build *b, const char **at, char *out, size_t cap)
+{
+	static char part[4096];
+	char        quote = '\0';
+	size_t      n = 0u;
+	size_t      written = 0u;
+
+	*at += strspn(*at, " \t\n");
+	if (**at == '\0')
+		return 0;
+	out[0] = '\0';
+	for (;; (*at)++) {
+		char c = **at;
+		int  plain = quote == '\'' || (c == '\\' && (*at)[1] != '\0');
+		int  ends = c == '\0' || (quote == '\0' && (c == ' ' || c == '\t' || c == '\n'));
+		int  turns = quote != '\0' ? c == quote : c == '\'' || c == '"';
+
+		/* What has gone before a piece not to be read for names is. */
+		if ((ends || turns || plain) && n > 0u) {
+			part[n] = '\0';
+			expand_vars(b, part, out + written, cap - written);
+			written += strlen(out + written);
+			n = 0u;
+		}
+		if (ends)
+			return 1;
+		if (turns) {
+			quote = quote != '\0' ? '\0' : c;
+		} else if (plain) {
+			if (c == '\\' && quote != '\'')
+				c = *++(*at);
+			if (written + 1u < cap) {
+				out[written++] = c == '$' ? LETTER_DOLLAR : c;
+				out[written] = '\0';
+			}
+		} else if (n + 1u < sizeof part) {
+			part[n++] = c;
+		}
+	}
+}
+
 static void do_env(build *b, char *arg)
 {
-	char *space = strchr(arg, ' ');
-	char *eq    = strchr(arg, '=');
+	char       *space = strchr(arg, ' ');
+	char       *eq    = strchr(arg, '=');
+	char        word[2048];
+	const char *at = arg;
 
 	if (eq != NULL && (space == NULL || eq < space)) {
-		char *save;
+		/* Each by what was set before the line: a word's neighbours are not. */
+		static build before;
 
-		for (char *w = strtok_r(arg, " \t", &save); w != NULL; w = strtok_r(NULL, " \t", &save)) {
-			char *v = strchr(w, '=');
+		before = *b;
+		while (env_word(&before, &at, word, sizeof word)) {
+			char *v = strchr(word, '=');
 
-			if (v == NULL)
-				note(&b->steps, "ENV pair without a value not translated", w);
-			else {
+			if (v == NULL) {
+				note(&b->steps, "ENV pair without a value not translated", word);
+			} else {
 				*v = '\0';
-				set_env(b, w, v + 1);
+				set_env(b, word, v + 1);
 			}
 		}
 	} else if (space != NULL) {
 		*space = '\0';
-		set_env(b, arg, trim(space + 1));
+		expand_vars(b, trim(space + 1), word, sizeof word);
+		set_env(b, arg, word);
 	} else {
 		note(&b->steps, "ENV without a value not translated", arg);
 	}
+}
+
+/* `text` with the stage's ENVs and ARGs put in, an ENV before an ARG of its
+ * name. */
+static void expand_vars(const build *b, const char *text, char *out, size_t cap)
+{
+	static build_arg all[MAX_ENV + MAX_ARGS];
+	unsigned         count = 0u;
+
+	for (unsigned i = 0u; i < b->env_count; i++, count++) {
+		snprintf(all[count].name, sizeof all[count].name, "%.127s", b->env_name[i]);
+		snprintf(all[count].value, sizeof all[count].value, "%s", b->env_value[i]);
+		all[count].given = 1;
+	}
+	memcpy(&all[count], b->arg, b->arg_count * sizeof *all);
+	count += b->arg_count;
+	expand_args(all, count, text, out, cap);
 }
 
 /* A `<<NAME` at `s`, `<<-NAME` with its lines' leading tabs dropped, or
@@ -1186,8 +1298,10 @@ static int import_dockerfile(FILE *file)
 				expand_args(b.global, b.global_count, s, expanded, sizeof expanded);
 				s = expanded;
 			} else if (strcmp(instr, "RUN") != 0 && strcmp(instr, "CMD") != 0 &&
-			           strcmp(instr, "ENTRYPOINT") != 0) {
-				expand_args(b.arg, b.arg_count, s, expanded, sizeof expanded);
+			           strcmp(instr, "ENTRYPOINT") != 0 && strcmp(instr, "ENV") != 0 &&
+			           strcmp(instr, "SHELL") != 0 && strcmp(instr, "HEALTHCHECK") != 0) {
+				expand_vars(&b, s, expanded, sizeof expanded);
+				snprintf(expanded, sizeof expanded, "%s", dollars(expanded, "$"));
 				s = expanded;
 			}
 			if (strcmp(instr, "FROM") == 0) {

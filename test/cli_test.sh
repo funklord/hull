@@ -3898,11 +3898,28 @@ cases=$((cases + 1))
 printf '%s\n' "$out" | grep -q '^read=deeper$' && [ -f "$root/fillvol/sub/more" ] &&
 	printf '%s\n' "$out" | grep -q 'volume .*fillvol filled from tar/' ||
 	fail "an empty volume was not filled from the image" "$out"
+cases=$((cases + 1))
+[ "$(stat -c %g "$root/fillvol")" = "$(id -g)" ] ||
+	fail "a filled volume has the group of a setgid directory above it" "$(ls -ld "$root/fillvol")"
 printf 'mine\n' > "$root/fillvol/conf"
 from_root 0 '^read=mine$' -f "$root/fill.conf"
 refute 'filled from' sh -c 'cd / && exec "$0" run -f "$1"' \
 	"$(cd "$(dirname "$hull")" && pwd)/$(basename "$hull")" "$root/fill.conf"
 chmod -R u+w "$root/fillvol" 2>/dev/null
+rm -rf "$root/fillvol"
+# For a service run as a user of the image's, a database's, with the owners
+# it has there, where the user has ids to give: it can write in it.
+if grep -q "^$(id -un):" /etc/subuid 2> /dev/null && command -v newuidmap > /dev/null; then
+	tar -C "$root/filltree" --owner=70 --group=70 -cf "$root/filltree.tar" .
+	sed 's|(command .*|(command "/probe" "write" "/etc/app/mine" "x") (user "70"))|' "$root/fill.conf" > "$root/fill2.conf"
+	from_root 0 '' -f "$root/fill2.conf"
+	cases=$((cases + 1))
+	[ "$(stat -c %u "$root/fillvol/sub")" = "$(stat -c %u "$root/fillvol")" ] &&
+		[ "$(stat -c %u "$root/fillvol/sub")" != "$(id -u)" ] ||
+		fail "a filled volume has the owners its directory has in the image" "$(ls -lan "$root/fillvol")"
+	# Whose it is not to remove but as they are given.
+	unshare --user --map-auto --map-root-user rm -rf "$root/fillvol"
+fi
 rm -rf "$root/filltree" "$root/fillvol" "$root/filltree.tar"
 # And a pack: source, the same tree packed by hull pack. On chroot it is
 # served from the pack itself, by FUSE, nothing read into the store
