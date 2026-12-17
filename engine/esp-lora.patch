@@ -167,7 +167,7 @@ index 5442747..95e3360 100644
  
  static const TypeInfo esp32c6_uart_info = {
 diff --git a/hw/gpio/esp32_gpio.c b/hw/gpio/esp32_gpio.c
-index 5e25782..b01564e 100644
+index 5e25782..cd2c24a 100644
 --- a/hw/gpio/esp32_gpio.c
 +++ b/hw/gpio/esp32_gpio.c
 @@ -21,6 +21,20 @@
@@ -191,7 +191,7 @@ index 5e25782..b01564e 100644
  static uint64_t esp32_gpio_read(void *opaque, hwaddr addr, unsigned int size)
  {
      Esp32GpioState *s = ESP32_GPIO(opaque);
-@@ -32,15 +46,132 @@ static uint64_t esp32_gpio_read(void *opaque, hwaddr addr, unsigned int size)
+@@ -32,15 +46,165 @@ static uint64_t esp32_gpio_read(void *opaque, hwaddr addr, unsigned int size)
          r = s->gpio_out;
      } else if (s->enable_off && addr == s->enable_off) {
          r = s->gpio_enable;
@@ -200,7 +200,7 @@ index 5e25782..b01564e 100644
 +    } else if (s->acpu_int_off && addr == s->acpu_int_off) {
 +        r = s->status & esp32_gpio_enabled(s, 1u << 13);
 +    } else if (s->pcpu_int_off && addr == s->pcpu_int_off) {
-+        r = s->status & esp32_gpio_enabled(s, 1u << 15);
++        r = s->status & esp32_gpio_enabled(s, 1u << s->pcpu_int_bit);
 +    } else if (s->pin_off && addr >= s->pin_off && addr < s->pin_off + 4 * ESP_GPIO_MAX_PINS) {
 +        r = s->pin_regs[(addr - s->pin_off) / 4];
 +    } else if (s->in_off && addr == s->in_off + 4) {
@@ -248,7 +248,7 @@ index 5e25782..b01564e 100644
 +        }
 +    }
 +    qemu_set_irq(s->irq, (s->status & (esp32_gpio_enabled(s, 1u << 13) |
-+                                       esp32_gpio_enabled(s, 1u << 15))) != 0);
++                                       esp32_gpio_enabled(s, 1u << s->pcpu_int_bit))) != 0);
 +}
 +
 +bool esp32_gpio_wakes(Esp32GpioState *s)
@@ -300,6 +300,39 @@ index 5e25782..b01564e 100644
 +    return g_string_free(text, false);
 +}
 +
++/* The pins the firmware drives, as "8=1 9=0". */
++static char *esp32_gpio_get_driven(Object *obj, Error **errp)
++{
++    Esp32GpioState *s = ESP32_GPIO(obj);
++    GString *text = g_string_new(NULL);
++
++    for (int pin = 0; pin < 32; pin++) {
++        if ((s->gpio_enable >> pin) & 1) {
++            g_string_append_printf(text, "%s%d=%u", text->len ? " " : "", pin, (s->gpio_out >> pin) & 1);
++        }
++    }
++    return g_string_free(text, false);
++}
++
++void esp32_gpio_riscv(Esp32GpioState *s)
++{
++    s->out_off = 0x04;
++    s->out_w1ts_off = 0x08;
++    s->out_w1tc_off = 0x0c;
++    s->enable_off = 0x20;
++    s->enable_w1ts_off = 0x24;
++    s->enable_w1tc_off = 0x28;
++    s->in_off = 0x3c;
++    s->status_off = 0x44;
++    s->status_w1ts_off = 0x48;
++    s->status_w1tc_off = 0x4c;
++    s->pcpu_int_off = 0x5c;
++    s->pcpu_int_bit = 13;
++    s->pin_off = 0x74;
++    s->num_gpios = 31;
++    s->iomux_first = 4;
++}
++
 +static void esp32_gpio_in(void *opaque, int pin, int level)
 +{
 +    Esp32GpioState *s = ESP32_GPIO(opaque);
@@ -325,7 +358,7 @@ index 5e25782..b01564e 100644
  static void esp32_gpio_write(void *opaque, hwaddr addr,
                         uint64_t value, unsigned int size)
  {
-@@ -58,7 +189,17 @@ static void esp32_gpio_write(void *opaque, hwaddr addr,
+@@ -58,7 +222,17 @@ static void esp32_gpio_write(void *opaque, hwaddr addr,
          s->gpio_enable |= (uint32_t)value;
      } else if (s->enable_w1tc_off && addr == s->enable_w1tc_off) {
          s->gpio_enable &= ~(uint32_t)value;
@@ -343,7 +376,33 @@ index 5e25782..b01564e 100644
  }
  
  static const MemoryRegionOps gpio_ops = {
-@@ -124,6 +265,11 @@ static void esp32_gpio_init(Object *obj)
+@@ -70,8 +244,8 @@ static const MemoryRegionOps gpio_ops = {
+ static uint64_t esp32_iomux_read(void *opaque, hwaddr addr, unsigned int size)
+ {
+     Esp32GpioState *s = ESP32_GPIO(opaque);
+-    int pin = addr / 4;
+-    if (pin < s->num_gpios) {
++    int pin = ((int)addr - (int)s->iomux_first) / 4;
++    if (addr >= s->iomux_first && pin < s->num_gpios) {
+         return s->iomux_regs[pin];
+     }
+     return 0;
+@@ -81,9 +255,12 @@ static void esp32_iomux_write(void *opaque, hwaddr addr,
+                               uint64_t value, unsigned int size)
+ {
+     Esp32GpioState *s = ESP32_GPIO(opaque);
+-    int pin = addr / 4;
+-    if (pin < s->num_gpios) {
++    int pin = ((int)addr - (int)s->iomux_first) / 4;
++    if (addr >= s->iomux_first && pin < s->num_gpios) {
+         s->iomux_regs[pin] = (uint32_t)value;
++        if (pin > 31) {
++            return;
++        }
+         if (value & (1 << ESP_IOMUX_FUN_PU_BIT)) {
+             s->gpio_pullup |= (1u << pin);
+         } else {
+@@ -124,6 +301,13 @@ static void esp32_gpio_init(Object *obj)
      sysbus_init_mmio(sbd, &s->iomux);
  
      sysbus_init_irq(sbd, &s->irq);
@@ -352,6 +411,8 @@ index 5e25782..b01564e 100644
 +    qdev_init_gpio_in_named(DEVICE(obj), esp32_gpio_in, "in", ESP_GPIO_MAX_PINS);
 +    qdev_init_gpio_out_named(DEVICE(obj), &s->in_changed, "in-changed", 1);
 +    object_property_add_str(obj, "drive", esp32_gpio_get_drive, esp32_gpio_set_drive);
++    object_property_add_str(obj, "driven", esp32_gpio_get_driven, NULL);
++    s->pcpu_int_bit = 15;
  }
  
  static Property esp32_gpio_properties[] = {
@@ -1364,10 +1425,10 @@ index 0000000..856836b
 +type_init(esp32_wifi_register_types)
 diff --git a/hw/misc/esp32_wifi_ap.c b/hw/misc/esp32_wifi_ap.c
 new file mode 100644
-index 0000000..7e3e931
+index 0000000..13c2d5a
 --- /dev/null
 +++ b/hw/misc/esp32_wifi_ap.c
-@@ -0,0 +1,1157 @@
+@@ -0,0 +1,1201 @@
 +/**
 + * QEMU WLAN access point emulation
 + *
@@ -1477,8 +1538,19 @@ index 0000000..7e3e931
 +    ESP32_WIFI(obj)->wifi_password = g_strdup(value);
 +}
 +
++static void esp32_wifi_set_station_password(Object *obj, const char *value, Error **errp)
++{
++    if (strlen(value) < 8 || strlen(value) > 63) {
++        error_setg(errp, "station-password is 8 to 63 bytes, as WPA2's is");
++        return;
++    }
++    g_free(ESP32_WIFI(obj)->station_password);
++    ESP32_WIFI(obj)->station_password = g_strdup(value);
++}
++
 +/* Both from a file, the network's name its first line and its password, if it
-+ * has one, its second: a command line is everybody's to read. */
++ * has one, its second, either empty; and station-password its third: a
++ * command line is everybody's to read. */
 +static char *esp32_wifi_get_file(Object *obj, Error **errp)
 +{
 +    return g_strdup("");
@@ -1494,10 +1566,15 @@ index 0000000..7e3e931
 +        error_setg(errp, "wifi-file: %s cannot be read", value);
 +        return;
 +    }
-+    lines = g_strsplit(text, "\n", 3);
-+    esp32_wifi_set_ssid(obj, lines[0] ? lines[0] : "", errp);
++    lines = g_strsplit(text, "\n", 4);
++    if (lines[0] && lines[0][0]) {
++        esp32_wifi_set_ssid(obj, lines[0], errp);
++    }
 +    if (!*errp && lines[0] && lines[1] && lines[1][0]) {
 +        esp32_wifi_set_password(obj, lines[1], errp);
++    }
++    if (!*errp && lines[0] && lines[1] && lines[2] && lines[2][0]) {
++        esp32_wifi_set_station_password(obj, lines[2], errp);
 +    }
 +}
 +
@@ -1524,6 +1601,8 @@ index 0000000..7e3e931
 +    object_class_property_add_str(klass, "wifi-ssid", esp32_wifi_get_ssid, esp32_wifi_set_ssid);
 +    object_class_property_add_str(klass, "wifi-password", esp32_wifi_get_password,
 +                                  esp32_wifi_set_password);
++    object_class_property_add_str(klass, "station-password", esp32_wifi_get_password,
++                                  esp32_wifi_set_station_password);
 +    object_class_property_add_str(klass, "wifi-file", esp32_wifi_get_file, esp32_wifi_set_file);
 +}
 +
@@ -1561,6 +1640,8 @@ index 0000000..7e3e931
 +    uint8_t peer[6];        /* a host using its own MAC, e.g. slirp */
 +    bool peer_set;
 +    bool native;            /* a host has used the station's MAC */
++    bool secure;            /* it asks for WPA2 */
++    bool barred;            /* and no password was given for it */
 +} softap;
 +static const uint8_t softap_station[6] = {0x02, 0x53, 0x36, 0x30, 0x00, 0x02};
 +#define SOFTAP_RETRY_NS 1000000000LL
@@ -1581,7 +1662,7 @@ index 0000000..7e3e931
 +static void esp32_softap_try(Esp32WifiState *s)
 +{
 +    int64_t now = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
-+    if (now - softap.last_try < SOFTAP_RETRY_NS) {
++    if (softap.barred || now - softap.last_try < SOFTAP_RETRY_NS) {
 +        return;
 +    }
 +    softap.last_try = now;
@@ -1590,7 +1671,14 @@ index 0000000..7e3e931
 +    } else if (softap.state == SOFTAP_ASSOCIATING) {
 +        access_point_info ap = { .ssid = softap.ssid, .channel = esp32_wifi_channel, .sigstrength = -30 };
 +        memcpy(ap.mac_address, softap.bssid, 6);
-+        esp32_softap_send(s, Esp32_WLAN_create_association_request(&ap));
++        struct mac80211_frame *ask = Esp32_WLAN_create_association_request(&ap);
++        if (softap.secure) {
++            ask->data_and_fcs[0] |= 0x10;                   /* privacy */
++            memcpy(ask->data_and_fcs + ask->frame_length - IEEE80211_HEADER_SIZE, esp32_wpa_rsn,
++                   sizeof(esp32_wpa_rsn));
++            ask->frame_length += sizeof(esp32_wpa_rsn);
++        }
++        esp32_softap_send(s, ask);
 +    }
 +}
 +
@@ -1630,7 +1718,11 @@ index 0000000..7e3e931
 +            strcpy(softap.ssid, ssid);
 +            softap.state = SOFTAP_AUTHENTICATING;
 +            softap.last_try = 0;
-+            printf("esp32_wifi: guest SoftAP %s up\n", ssid);
++            /* Privacy, in the beacon's capabilities. */
++            softap.secure = (frame->data_and_fcs[10] & 0x10) != 0;
++            softap.barred = !esp32_wpa_sta_start(s, softap.bssid, softap_station, ssid, softap.secure);
++            printf("esp32_wifi: guest SoftAP %s up%s\n", ssid,
++                   softap.barred ? ", and station-password gives no password for it" : "");
 +            fflush(stdout);
 +        }
 +        softap.last_beacon = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
@@ -1663,6 +1755,7 @@ index 0000000..7e3e931
 +        case IEEE80211_TYPE_MGT_SUBTYPE_DISASSOCIATION:
 +            softap.state = SOFTAP_AUTHENTICATING;
 +            softap.last_try = 0;
++            esp32_wpa_sta_start(s, softap.bssid, softap_station, softap.ssid, softap.secure);
 +            break;
 +        }
 +        return true;
@@ -1670,7 +1763,15 @@ index 0000000..7e3e931
 +    if (type == IEEE80211_TYPE_DATA && sub == IEEE80211_TYPE_DATA_SUBTYPE_DATA &&
 +        softap.state == SOFTAP_ASSOCIATED) {
 +        /* from-DS: addr1 the destination, addr2 the BSSID, addr3 the source. */
++        struct mac80211_frame *answer;
 +        unsigned char ethernet_frame[1518];
++        if (!esp32_wpa_sta_from_ap(s, frame, &answer)) {
++            if (answer) {
++                answer->frame_control.flags = 0x01;         /* to-DS */
++                esp32_softap_send(s, answer);
++            }
++            return true;
++        }
 +        unsigned long size = frame->frame_length - IEEE80211_HEADER_SIZE - 4 - 8 + 22;
 +        if (size > sizeof(ethernet_frame) - 14) {
 +            size = sizeof(ethernet_frame) - 14;
@@ -1731,6 +1832,10 @@ index 0000000..7e3e931
 +    memcpy(frame->bssid_address, buf, 6);                /* addr3: the destination */
 +    frame->sequence_control.sequence_number = softap.seq++;
 +    frame->signal_strength = -30;
++    if (!esp32_wpa_sta_to_ap(frame)) {
++        free(frame);
++        return true;
++    }
 +    Esp32_WLAN_insert_frame(s, frame);
 +    return true;
 +}
@@ -3194,10 +3299,10 @@ index 0000000..5c06b6d
 +#endif // esp32_wlan_packet_h
 diff --git a/hw/misc/esp32_wpa.c b/hw/misc/esp32_wpa.c
 new file mode 100644
-index 0000000..7cdf8c0
+index 0000000..f5b64ed
 --- /dev/null
 +++ b/hw/misc/esp32_wpa.c
-@@ -0,0 +1,314 @@
+@@ -0,0 +1,443 @@
 +/*
 + * WPA2-Personal as an access point does it: the RSN element, the four-way
 + * handshake (IEEE 802.11-2016, 12.7.6) with CCMP for both keys, and the packet
@@ -3282,25 +3387,71 @@ index 0000000..7cdf8c0
 +
 +/* 12.7.1.3: PRF-384 over the two addresses and the two nonces, the lesser of
 + * each first. */
-+static void make_ptk(const uint8_t *station, const uint8_t *snonce)
++static void make_ptk(const uint8_t pmk[32], const uint8_t *ap, const uint8_t *station, const uint8_t *anonce,
++                     const uint8_t *snonce, uint8_t ptk[48])
 +{
 +    static const char label[] = "Pairwise key expansion";
 +    uint8_t data[sizeof(label) + 76 + 1];
 +    uint8_t *at = data + sizeof(label);
 +    uint8_t block[20];
-+    int low = memcmp(wpa.ap, station, 6) < 0;
++    int low = memcmp(ap, station, 6) < 0;
 +
 +    memcpy(data, label, sizeof(label));             /* with its NUL */
-+    memcpy(at, low ? wpa.ap : station, 6);
-+    memcpy(at + 6, low ? station : wpa.ap, 6);
-+    low = memcmp(wpa.anonce, snonce, 32) < 0;
-+    memcpy(at + 12, low ? wpa.anonce : snonce, 32);
-+    memcpy(at + 44, low ? snonce : wpa.anonce, 32);
++    memcpy(at, low ? ap : station, 6);
++    memcpy(at + 6, low ? station : ap, 6);
++    low = memcmp(anonce, snonce, 32) < 0;
++    memcpy(at + 12, low ? anonce : snonce, 32);
++    memcpy(at + 44, low ? snonce : anonce, 32);
 +    for (int i = 0; i < 3; i++) {
 +        at[76] = i;
-+        hmac_sha1(wpa.pmk, 32, data, sizeof(data), block);
-+        memcpy(wpa.ptk + 20 * i, block, MIN(20, 48 - 20 * i));
++        hmac_sha1(pmk, 32, data, sizeof(data), block);
++        memcpy(ptk + 20 * i, block, MIN(20, 48 - 20 * i));
 +    }
++}
++
++/* Whether a frame's MIC is the one the KCK gives; the frame's is left 0. */
++static bool mic_holds(const uint8_t *kck, uint8_t *key, int length)
++{
++    uint8_t theirs[16], mic[20];
++
++    memcpy(theirs, key + AT_MIC, 16);
++    memset(key + AT_MIC, 0, 16);
++    hmac_sha1(kck, 16, key, length, mic);
++    return memcmp(theirs, mic, 16) == 0;
++}
++
++/* The CCMP header before the data, its packet number's low two bytes first,
++ * and room for the MIC of eight after it, which who receives cuts off unread.
++ * False where the frame would not hold them. */
++static bool protect(mac80211_frame *frame, uint64_t pn)
++{
++    int length = frame->frame_length - IEEE80211_HEADER_SIZE;
++
++    if (length < 0 || length + 24 > (int)sizeof(frame->data_and_fcs)) {
++        return false;
++    }
++    memmove(frame->data_and_fcs + 8, frame->data_and_fcs, length);
++    frame->data_and_fcs[0] = pn;
++    frame->data_and_fcs[1] = pn >> 8;
++    frame->data_and_fcs[2] = 0;
++    frame->data_and_fcs[3] = 0x20;                  /* an extended IV, key 0 */
++    stl_le_p(frame->data_and_fcs + 4, pn >> 16);
++    memset(frame->data_and_fcs + 8 + length, 0, 8);
++    frame->frame_length += 16;
++    frame->frame_control.flags |= 0x40;
++    return true;
++}
++
++static void unprotect(mac80211_frame *frame)
++{
++    memmove(frame->data_and_fcs, frame->data_and_fcs + 8, sizeof(frame->data_and_fcs) - 8);
++    frame->frame_length -= 8;
++    frame->frame_control.flags &= ~0x40;
++}
++
++static bool is_eapol(const mac80211_frame *frame)
++{
++    return frame->data_and_fcs[6] == 0x88 && frame->data_and_fcs[7] == 0x8e;
 +}
 +
 +/* RFC 3394's key wrap of n 8-byte blocks, with the KEK: n + 1 blocks. */
@@ -3411,7 +3562,6 @@ index 0000000..7cdf8c0
 +/* The station's side of the handshake: its second message and its fourth. */
 +static void from_handshake(Esp32WifiState *s, const uint8_t *station, uint8_t *key, int room)
 +{
-+    uint8_t theirs[16], mic[20];
 +    int info, length;
 +
 +    if (room < EAPOL_FIXED || key[1] != 3) {
@@ -3424,14 +3574,11 @@ index 0000000..7cdf8c0
 +        return;
 +    }
 +    if (wpa.state == WPA_SENT_1) {
-+        make_ptk(station, key + AT_NONCE);
++        make_ptk(wpa.pmk, wpa.ap, station, wpa.anonce, key + AT_NONCE, wpa.ptk);
 +    } else if (wpa.state != WPA_SENT_3) {
 +        return;
 +    }
-+    memcpy(theirs, key + AT_MIC, 16);
-+    memset(key + AT_MIC, 0, 16);
-+    hmac_sha1(wpa.ptk, 16, key, length, mic);
-+    if (memcmp(theirs, mic, 16)) {
++    if (!mic_holds(wpa.ptk, key, length)) {
 +        say("the station's password is not this network's");
 +        return;
 +    }
@@ -3453,13 +3600,11 @@ index 0000000..7cdf8c0
 +        if (wpa.state != WPA_OPEN || frame->frame_length < IEEE80211_HEADER_SIZE + 16) {
 +            return false;
 +        }
-+        memmove(frame->data_and_fcs, frame->data_and_fcs + 8, sizeof(frame->data_and_fcs) - 8);
-+        frame->frame_length -= 8;
-+        frame->frame_control.flags &= ~0x40;
-+    } else if (frame->data_and_fcs[6] != 0x88 || frame->data_and_fcs[7] != 0x8e) {
++        unprotect(frame);
++    } else if (!is_eapol(frame)) {
 +        return false;
 +    }
-+    if (frame->data_and_fcs[6] == 0x88 && frame->data_and_fcs[7] == 0x8e) {
++    if (is_eapol(frame)) {
 +        from_handshake(s, frame->source_address, frame->data_and_fcs + 8,
 +                       (int)frame->frame_length - IEEE80211_HEADER_SIZE - 8);
 +        return false;
@@ -3469,28 +3614,117 @@ index 0000000..7cdf8c0
 +
 +bool esp32_wpa_to_station(Esp32WifiState *s, mac80211_frame *frame)
 +{
-+    uint64_t pn;
-+    int length = frame->frame_length - IEEE80211_HEADER_SIZE;
++    return wpa.state == WPA_OFF || (wpa.state == WPA_OPEN && protect(frame, ++wpa.sent_pn));
++}
 +
-+    if (wpa.state == WPA_OFF) {
++/* --- the host's side as a station of the guest's access point --------------- */
++
++static struct {
++    bool secure;
++    bool open;
++    uint8_t ap[6];
++    uint8_t station[6];
++    uint8_t pmk[32];
++    uint8_t ptk[48];
++    uint8_t snonce[32];
++    uint64_t sent_pn;
++} sta;
++
++void esp32_wpa_sta_stop(void)
++{
++    memset(&sta, 0, sizeof(sta));
++}
++
++bool esp32_wpa_sta_start(Esp32WifiState *s, const uint8_t *bssid, const uint8_t *station, const char *ssid,
++                         bool secure)
++{
++    esp32_wpa_sta_stop();
++    if (!secure) {
 +        return true;
 +    }
-+    if (wpa.state != WPA_OPEN || length < 0 || length + 24 > sizeof(frame->data_and_fcs)) {
++    if (!s->station_password || !s->station_password[0]) {
 +        return false;
 +    }
-+    /* The CCMP header: the packet number, its low two bytes first. Its MIC of
-+     * eight follows the data, which the guest cuts off unread. */
-+    pn = ++wpa.sent_pn;
-+    memmove(frame->data_and_fcs + 8, frame->data_and_fcs, length);
-+    frame->data_and_fcs[0] = pn;
-+    frame->data_and_fcs[1] = pn >> 8;
-+    frame->data_and_fcs[2] = 0;
-+    frame->data_and_fcs[3] = 0x20;                  /* an extended IV, key 0 */
-+    stl_le_p(frame->data_and_fcs + 4, pn >> 16);
-+    memset(frame->data_and_fcs + 8 + length, 0, 8);
-+    frame->frame_length += 16;
-+    frame->frame_control.flags |= 0x40;
++    sta.secure = true;
++    memcpy(sta.ap, bssid, 6);
++    memcpy(sta.station, station, 6);
++    qcrypto_pbkdf2(QCRYPTO_HASH_ALGO_SHA1, (const uint8_t *)s->station_password, strlen(s->station_password),
++                   (const uint8_t *)ssid, strlen(ssid), 4096, sta.pmk, 32, &error_abort);
++    qemu_guest_getrandom_nofail(sta.snonce, sizeof(sta.snonce));
 +    return true;
++}
++
++/* The second message or the fourth, to the frame that asked for it. */
++static mac80211_frame *sta_answer(Esp32WifiState *s, const uint8_t *asked, int info, const uint8_t *data, int length)
++{
++    uint8_t packet[14 + EAPOL_FIXED + 32] = { 0 };
++    uint8_t *key = packet + 14, mic[20];
++
++    packet[12] = 0x88;
++    packet[13] = 0x8e;
++    key[0] = 1;
++    key[1] = 3;
++    stw_be_p(key + 2, EAPOL_FIXED - 4 + length);
++    key[4] = 2;
++    stw_be_p(key + AT_INFO, info);
++    memcpy(key + AT_REPLAY, asked + AT_REPLAY, 8);
++    if (length) {
++        memcpy(key + AT_NONCE, sta.snonce, 32);
++        memcpy(key + EAPOL_FIXED, data, length);
++    }
++    stw_be_p(key + AT_DATALEN, length);
++    hmac_sha1(sta.ptk, 16, key, EAPOL_FIXED + length, mic);
++    memcpy(key + AT_MIC, mic, 16);
++    return Esp32_WLAN_create_data_packet(s, packet, 14 + EAPOL_FIXED + length);
++}
++
++bool esp32_wpa_sta_from_ap(Esp32WifiState *s, mac80211_frame *frame, mac80211_frame **answer)
++{
++    uint8_t *key = frame->data_and_fcs + 8;
++    int info, length;
++
++    *answer = NULL;
++    if (!sta.secure) {
++        return true;
++    }
++    if (frame->frame_control.flags & 0x40) {
++        if (!sta.open || frame->frame_length < IEEE80211_HEADER_SIZE + 16) {
++            return false;
++        }
++        unprotect(frame);
++    }
++    if (!is_eapol(frame)) {
++        return sta.open;
++    }
++    length = 4 + lduw_be_p(key + 2);
++    if (length < EAPOL_FIXED || length > (int)frame->frame_length - IEEE80211_HEADER_SIZE - 8 || key[1] != 3) {
++        return false;
++    }
++    info = lduw_be_p(key + AT_INFO);
++    if (!(info & KEY_PAIRWISE) || !(info & KEY_ACK)) {
++        return false;
++    }
++    if (!(info & KEY_MIC)) {
++        make_ptk(sta.pmk, sta.ap, sta.station, key + AT_NONCE, sta.snonce, sta.ptk);
++        sta.open = false;
++        *answer = sta_answer(s, key, KEY_VERSION_AES | KEY_PAIRWISE | KEY_MIC, esp32_wpa_rsn, 22);
++    } else if (!mic_holds(sta.ptk, key, length)) {
++        say("the guest's access point has another password than station-password");
++    } else {
++        /* The group's key is in it, and not wanted: nothing is encrypted. */
++        *answer = sta_answer(s, key, KEY_VERSION_AES | KEY_PAIRWISE | KEY_MIC | KEY_SECURE, NULL, 0);
++        if (!sta.open) {
++            say("the host's station has the keys of the guest's access point");
++        }
++        sta.open = true;
++        sta.sent_pn = 0;
++    }
++    return false;
++}
++
++bool esp32_wpa_sta_to_ap(mac80211_frame *frame)
++{
++    return !sta.secure || (sta.open && protect(frame, ++sta.sent_pn));
 +}
 +
 +void esp32_wpa_tick(Esp32WifiState *s)
@@ -3514,10 +3748,10 @@ index 0000000..7cdf8c0
 +}
 diff --git a/hw/misc/esp32_wpa.h b/hw/misc/esp32_wpa.h
 new file mode 100644
-index 0000000..72eab92
+index 0000000..d017622
 --- /dev/null
 +++ b/hw/misc/esp32_wpa.h
-@@ -0,0 +1,34 @@
+@@ -0,0 +1,52 @@
 +/*
 + * The access point's side of WPA2-Personal, for the Wi-Fi the ESP32 models
 + * have (esp32_wpa.c).
@@ -3547,6 +3781,24 @@ index 0000000..72eab92
 +/* A data frame to the station, made a protected one. False where there is no
 + * key yet, and it is not to be sent. */
 +bool esp32_wpa_to_station(Esp32WifiState *s, mac80211_frame *frame);
++
++/* --- and the other way: the host's side as a station of the guest's own access
++ * point, by the password station-password gives. --- */
++
++/* A station begins anew with the access point `bssid` named `ssid`, which asks
++ * for WPA2 or does not. False where it does and no password was given. */
++bool esp32_wpa_sta_start(Esp32WifiState *s, const uint8_t *bssid, const uint8_t *station, const char *ssid,
++                         bool secure);
++void esp32_wpa_sta_stop(void);
++
++/* A data frame the guest's access point sent it, its CCMP header taken off.
++ * True where it goes on to the network. An answer of the handshake's is made
++ * in `*answer`, to be sent to the access point. */
++bool esp32_wpa_sta_from_ap(Esp32WifiState *s, mac80211_frame *frame, mac80211_frame **answer);
++
++/* A data frame to the access point, made a protected one; false, not to be
++ * sent, before there is a key. */
++bool esp32_wpa_sta_to_ap(mac80211_frame *frame);
 +
 +/* Each tick of the beacons': a message unanswered is sent again. */
 +void esp32_wpa_tick(Esp32WifiState *s);
@@ -5676,7 +5928,7 @@ index 00a9e9d..b2ce85f 100644
  system_ss.add(when: 'CONFIG_MIPSNET', if_true: files('mipsnet.c'))
  system_ss.add(when: 'CONFIG_XILINX_AXI', if_true: files('xilinx_axienet.c'))
 diff --git a/hw/riscv/esp32c3.c b/hw/riscv/esp32c3.c
-index f3a824c..a8e29db 100644
+index f3a824c..99cfea4 100644
 --- a/hw/riscv/esp32c3.c
 +++ b/hw/riscv/esp32c3.c
 @@ -50,6 +50,12 @@
@@ -5749,7 +6001,21 @@ index f3a824c..a8e29db 100644
  
      /* Realize all the I/O peripherals we depend on */
  
-@@ -659,6 +688,47 @@ static void esp32c3_machine_init(MachineState *machine)
+@@ -490,9 +519,13 @@ static void esp32c3_machine_init(MachineState *machine)
+ 
+     /* GPIO realization */
+     {
++        esp32_gpio_riscv(ESP32_GPIO(&ms->gpio));
+         sysbus_realize(SYS_BUS_DEVICE(&ms->gpio), &error_fatal);
+         MemoryRegion *mr = sysbus_mmio_get_region(SYS_BUS_DEVICE(&ms->gpio), 0);
+         memory_region_add_subregion_overlap(sys_mem, DR_REG_GPIO_BASE, mr, 0);
++        memory_region_add_subregion_overlap(sys_mem, DR_REG_IO_MUX_BASE,
++                                            sysbus_mmio_get_region(SYS_BUS_DEVICE(&ms->gpio), 1), 0);
++        sysbus_connect_irq(SYS_BUS_DEVICE(&ms->gpio), 0, qdev_get_gpio_in(intmatrix_dev, ETS_GPIO_INTR_SOURCE));
+     }
+ 
+     /* (Extmem) Cache realization */
+@@ -659,6 +692,47 @@ static void esp32c3_machine_init(MachineState *machine)
      memory_region_add_subregion_overlap(sys_mem, DR_REG_TWAI_BASE, twai_mr, 0);
      sysbus_connect_irq(SYS_BUS_DEVICE(&ms->twai), 0,
                         qdev_get_gpio_in(DEVICE(&ms->intmatrix), ETS_TWAI_INTR_SOURCE));
@@ -5798,7 +6064,7 @@ index f3a824c..a8e29db 100644
  
  
 diff --git a/hw/riscv/esp32c6.c b/hw/riscv/esp32c6.c
-index d6b493b..512edb3 100644
+index d6b493b..9657f8e 100644
 --- a/hw/riscv/esp32c6.c
 +++ b/hw/riscv/esp32c6.c
 @@ -35,6 +35,7 @@
@@ -5809,7 +6075,29 @@ index d6b493b..512edb3 100644
  #include "hw/misc/esp32c6_jtag.h"
  #include "hw/misc/esp32c6_modem.h"
  #include "hw/misc/unimp.h"
-@@ -432,6 +433,16 @@ static void esp32c6_machine_init(MachineState *machine)
+@@ -53,6 +54,7 @@
+ #include "hw/ssi/esp32c6_spi.h"
+ #include "hw/dma/esp32c6_gdma.h"
+ 
++#define C6_GPIO_INTR_SOURCE 30  /* ESP-IDF's ETS_GPIO_INTR_SOURCE */
+ #define ESP32C6_RESET_ADDRESS       0x40000000
+ #define ESP32C6_RESET_GPIO_NAME     "esp32c6.machine.reset_gpio"
+ #define MB (1024*1024)
+@@ -379,9 +381,13 @@ static void esp32c6_machine_init(MachineState *machine)
+ 
+     /* GPIO */
+     {
++        esp32_gpio_riscv(ESP32_GPIO(&ms->gpio));
+         sysbus_realize(SYS_BUS_DEVICE(&ms->gpio), &error_fatal);
+         MemoryRegion *mr = sysbus_mmio_get_region(SYS_BUS_DEVICE(&ms->gpio), 0);
+         memory_region_add_subregion_overlap(sys_mem, DR_REG_GPIO_BASE, mr, 0);
++        memory_region_add_subregion_overlap(sys_mem, 0x60090000,
++                                            sysbus_mmio_get_region(SYS_BUS_DEVICE(&ms->gpio), 1), 0);
++        sysbus_connect_irq(SYS_BUS_DEVICE(&ms->gpio), 0, qdev_get_gpio_in(intmatrix_dev, C6_GPIO_INTR_SOURCE));
+     }
+ 
+     /* Cache (EXTMEM) */
+@@ -432,6 +438,16 @@ static void esp32c6_machine_init(MachineState *machine)
          memory_region_add_subregion_overlap(sys_mem, ESP32C6_SPI_MEM_BASE, mr, 0);
      }
  
@@ -6738,10 +7026,10 @@ index e49532e..adeec9b 100644
 +    FIELD(ESP32C6_UART_TOUT_CONF, RX_TOUT_EN, 0, 1)
 +    FIELD(ESP32C6_UART_TOUT_CONF, RX_TOUT_THRHD, 2, 10)
 diff --git a/include/hw/gpio/esp32_gpio.h b/include/hw/gpio/esp32_gpio.h
-index 39d8733..be43c49 100644
+index 39d8733..1b23c6f 100644
 --- a/include/hw/gpio/esp32_gpio.h
 +++ b/include/hw/gpio/esp32_gpio.h
-@@ -41,11 +41,37 @@ typedef struct Esp32GpioState {
+@@ -41,11 +41,43 @@ typedef struct Esp32GpioState {
      uint32_t enable_w1tc_off;
      uint32_t in_off;        /* GPIO_IN_REG offset */
  
@@ -6766,12 +7054,18 @@ index 39d8733..be43c49 100644
 +    uint32_t status_w1tc_off;
 +    uint32_t acpu_int_off;
 +    uint32_t pcpu_int_off;
++    uint32_t pcpu_int_bit;  /* a pin's enable for the PRO CPU: 15, or 13 on one with one CPU */
 +
      /* IO_MUX state */
      uint32_t iomux_regs[ESP_GPIO_MAX_PINS];
      uint32_t num_gpios;
++    uint32_t iomux_first;   /* where pin 0's register is: 0, or 4 on the RISC-V ones */
  } Esp32GpioState;
  
++/* A RISC-V chip's, the C3's and the C6's alike: its registers' places, before
++ * it is realized. Without, its pins are nothing but the strapping. */
++void esp32_gpio_riscv(Esp32GpioState *s);
++
 +/* Whether a pin enabled to wake light sleep, bit 10 of its register, is at
 + * the level it asks for. */
 +bool esp32_gpio_wakes(Esp32GpioState *s);
@@ -6966,10 +7260,10 @@ index 32c240e..1ae74da 100644
      FIELD(RTC_CNTL_OPTIONS0, SW_PROCPU_RESET, 5, 1)
 diff --git a/include/hw/misc/esp32_wifi.h b/include/hw/misc/esp32_wifi.h
 new file mode 100644
-index 0000000..3f075a5
+index 0000000..86c0541
 --- /dev/null
 +++ b/include/hw/misc/esp32_wifi.h
-@@ -0,0 +1,163 @@
+@@ -0,0 +1,165 @@
 +#pragma once
 +
 +#include "hw/hw.h"
@@ -7031,6 +7325,8 @@ index 0000000..3f075a5
 +    /* An access point of the user's own naming, open without a password. */
 +    char *wifi_ssid;
 +    char *wifi_password;
++    /* What the host's side joins the guest's own access point by. */
++    char *station_password;
 +
 +} Esp32WifiState;
 +

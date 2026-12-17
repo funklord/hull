@@ -171,6 +171,8 @@ struct hull_machine {
 	int             icount;         /* (tuning (pc (icount N))): an instruction is 2^N ns; -1 wall time */
 	char           *wifi_ssid;      /* (tuning (pc (wifi (ssid S) (password P)))): the access */
 	char           *wifi_password;  /* point beside an ESP32, open without a password */
+	char           *station_password;  /* and what the board's own access point is joined by */
+	int             wifi_given;
 	char           *lora;           /* (tuning (pc (lora NAME))): the air its radio is on */
 	char           *smc;            /* (tuning (pc (smc PATH))): the file holding Apple's SMC key */
 	char            osk[65];        /* and the key, read from it as the machine starts */
@@ -434,6 +436,7 @@ static void release(hull_machine *m)
 	free(m->initrd);
 	free(m->append);
 	free(m->wifi_password);
+	free(m->station_password);
 	free(m->smc);
 	if (m->lora_fd >= 0)
 		close(m->lora_fd);
@@ -750,7 +753,9 @@ static int esp_wifi_file(hull_machine *m)
 		snprintf(m->why, sizeof m->why, "the access point's file could not be made in the run directory\n");
 		return -1;
 	}
-	good = dprintf(out, "%s\n%s\n", m->wifi_ssid, m->wifi_password != NULL ? m->wifi_password : "") > 0;
+	good = dprintf(out, "%s\n%s\n%s\n", m->wifi_ssid != NULL ? m->wifi_ssid : "",
+	               m->wifi_password != NULL ? m->wifi_password : "",
+	               m->station_password != NULL ? m->station_password : "") > 0;
 	if (close(out) != 0 || !good) {
 		snprintf(m->why, sizeof m->why, "the access point's file could not be made in the run directory\n");
 		return -1;
@@ -832,9 +837,9 @@ static int prepare_state(hull_machine *m)
 	if (is_esp(b)) {
 		if (esp_flash(m, b) != 0)
 			return -1;
-		if (m->wifi_ssid != NULL && esp_wifi_file(m) != 0)
+		if (m->wifi_given && esp_wifi_file(m) != 0)
 			return -1;
-		return m->nic != NULL && strcmp(m->nic, "wifi") == 0 ? esp_efuse(m, b) : 0;
+		return esp_chip_card(m) ? esp_efuse(m, b) : 0;
 	}
 	if (m->state != NULL && m->direct && mkdir(m->state, 0700) != 0 && errno != EEXIST) {
 		snprintf(m->why, sizeof m->why, "%s: %s\n", m->state, strerror(errno));
@@ -1866,10 +1871,14 @@ static const char *read_plan(hull_machine *m, const hull_sexpr_doc *doc,
 				if (hull_access_find(doc, &pc, "wifi", &wifi)) {
 					m->wifi_ssid     = hull_access_value(doc, &wifi, "ssid");
 					m->wifi_password = hull_access_value(doc, &wifi, "password");
+					m->station_password = hull_access_value(doc, &wifi, "station_password");
+					m->wifi_given    = 1;
+					if (m->wifi_password != NULL && m->wifi_ssid == NULL)
+						return "(wifi (password ...)) is of the network (ssid ...) names";
 					/* It is of the WiFi, which it is enough to say once. */
 					if (m->nic == NULL)
 						m->nic = strdup("wifi");
-					if (m->wifi_ssid == NULL || m->nic == NULL)
+					if (m->nic == NULL)
 						return "out of memory";
 					if (strcmp(m->nic, "wifi") != 0)
 						return "(wifi ...) is the access point beside an ESP32's WiFi, not beside another card";
@@ -1885,7 +1894,7 @@ static const char *read_plan(hull_machine *m, const hull_sexpr_doc *doc,
 				return wrong;
 		}
 	}
-	if (m->wifi_ssid != NULL && !esp_wifi_chip(board_named(m->machine_type)))
+	if (m->wifi_given && !esp_wifi_chip(board_named(m->machine_type)))
 		return "(wifi ...) is the access point beside an ESP32's or an ESP32-C3's WiFi, and this has none";
 	{
 		const board *b = board_named(m->machine_type);
@@ -2268,7 +2277,7 @@ static void exec_board(const hull_machine *m, const board *b)
 			            "driver=nvram.esp32c3.efuse,property=drive,value=efuse" :
 			            "driver=nvram.esp32.efuse,property=drive,value=efuse";
 		}
-		if (m->wifi_ssid != NULL) {
+		if (m->wifi_given) {
 			snprintf(wifi_file, sizeof wifi_file, "driver=esp32_wifi,property=wifi-file,value=%.4400s",
 			         run_file(m, "wifi.txt"));
 			argv[n++] = "-global";
@@ -4790,14 +4799,16 @@ static hull_status drive_pin(hull_machine *m, const char *pin, const char *level
 	unsigned long number = pin != NULL ? strtoul(pin, &end, 10) : 99u;
 	const char   *wrong;
 
-	if (!is_esp(b) || (strcmp(b->chip, "esp32") != 0 && strcmp(b->chip, "esp32c3") != 0))
-		return fail(error, HULL_ERR_UNSUPPORTED, "`pin` is an ESP32's or an ESP32-C3's");
+	if (!is_esp(b) || (strcmp(b->chip, "esp32") != 0 && strcmp(b->chip, "esp32c3") != 0 &&
+	                   strcmp(b->chip, "esp32c6") != 0))
+		return fail(error, HULL_ERR_UNSUPPORTED, "`pin` is an ESP32's, an ESP32-C3's or an ESP32-C6's");
 	if (pin == NULL || level == NULL || end == pin || *end != '\0' || number > 39u ||
 	    (strcmp(level, "0") != 0 && strcmp(level, "1") != 0 && strcmp(level, "off") != 0))
 		return fail(error, HULL_ERR_RUNTIME, "`pin N 0`, `pin N 1`, or `pin N off` for nothing "
 		            "driving it; N from 0 to 39");
 	snprintf(command, sizeof command, "{\"execute\":\"qom-set\",\"arguments\":{\"path\":"
-	         "\"/machine/soc/gpio\",\"property\":\"drive\",\"value\":\"%lu=%s\"}}\n", number,
+	         "\"%s\",\"property\":\"drive\",\"value\":\"%lu=%s\"}}\n",
+	         strcmp(b->chip, "esp32") == 0 ? "/machine/soc/gpio" : "/machine/gpio", number,
 	         strcmp(level, "off") == 0 ? "" : level);
 	if ((wrong = qmp(m, command)) != NULL)
 		return fail(error, HULL_ERR_RUNTIME, strstr(wrong, "drive") != NULL ?

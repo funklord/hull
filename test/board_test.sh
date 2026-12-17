@@ -507,6 +507,19 @@ open(sys.argv[2], "wb").write(img + b"\xff" * (4 * 1024 * 1024 - len(img)))' "$m
 		printf '%s\n' "$said" | grep -q '^wifi True 10\.0\.2\.15' ||
 			fail "an ESP32 running MicroPython did not join the WiFi and get an address" "$said"
 		joins_wpa mpw heltec-wifi-lora-32 mp.fw
+		# The board itself the access point, WPA2, joined from hull's side by
+		# station_password, and a port forwarded to a server on it.
+		printf '(machine (backend pc) (hostname "mpa2") (source "image:./mp.fw") (network nat) (ports (port (host 8099) (guest 80))) (tuning (pc (machine esp32-devkitc) (wifi (station_password "board secret")) (icount 3))))\n' \
+			> "$root/mpa2.conf"
+		(cd "$root" && XDG_RUNTIME_DIR=$root/run-lora HULL_ESP_LORA_QEMU=$LORA_QEMU \
+			exec timeout -k 2 240 "$hull" run -f "$root/mpa2.conf" > "$root/mpa2.out" 2>&1) &
+		runner=$!
+		said=$(XDG_RUNTIME_DIR=$root/run-lora timeout 200 python3 -I "$(cd "$(dirname "$0")" && pwd)/board/mp_ap.py" "$hull" mpa2 "$root/mpa2.out" 8099 'board secret' 2>&1)
+		XDG_RUNTIME_DIR=$root/run-lora timeout 30 "$hull" stop mpa2 > /dev/null 2>&1
+		wait "$runner"
+		cases=$((cases + 1))
+		printf '%s\n' "$said" | grep -qx "got 30000, heard b'hello board'" ||
+			fail "an ESP32's own WPA2 access point is joined and served through" "$said"
 		# Its own Ethernet MAC and a LAN8720, (nic emac), by Espressif's
 		# driver: the link, an address, and the MAC of the chip's fuses,
 		# which is their first and three.
@@ -620,9 +633,11 @@ open(sys.argv[2], "wb").write(d + b"\xff" * (4 * 1024 * 1024 - len(d)))' "$c6" "
 				sleep 0.5
 			done
 		} | XDG_RUNTIME_DIR=$root/run-lora timeout 60 "$hull" exec c6mp -- console > /dev/null 2>&1
+		said=$(XDG_RUNTIME_DIR=$root/run-lora timeout 100 python3 -I "$(cd "$(dirname "$0")" && pwd)/board/mp_pin.py" "$hull" c6mp "$root/c6mp.out" 2>&1)
 		XDG_RUNTIME_DIR=$root/run-lora timeout 30 "$hull" stop c6mp > /dev/null 2>&1
 		wait "$runner"
-		cases=$((cases + 2))
+		cases=$((cases + 3))
+		printf '%s\n' "$said" | grep -qx 'pin 1 0 1, interrupts 2' || fail "a C6's pin is pressed, read and interrupts" "$said"
 		grep -aq 'ESP32C6 module with ESP32C6' "$root/c6mp.out" ||
 			fail "MicroPython's own image did not start on an ESP32-C6" "$(tail -5 "$root/c6mp.out")"
 		tr -d '\r' < "$root/c6mp.out" | grep -aqx 'read 32776 0' ||
@@ -660,6 +675,9 @@ open(sys.argv[2], "wb").write(d + b"\xff" * (4 * 1024 * 1024 - len(d)))' "$c3" "
 		done
 		sleep 2
 		said=$(XDG_RUNTIME_DIR=$root/run-lora timeout 90 python3 -I "$(cd "$(dirname "$0")" && pwd)/board/mp_wifi.py" "$hull" c3 2>&1)
+		pins=$(XDG_RUNTIME_DIR=$root/run-lora timeout 100 python3 -I "$(cd "$(dirname "$0")" && pwd)/board/mp_pin.py" "$hull" c3 "$root/c3.out" 2>&1)
+		cases=$((cases + 1))
+		printf '%s\n' "$pins" | grep -qx 'pin 1 0 1, interrupts 2' || fail "a C3's pin is pressed, read and interrupts" "$pins"
 		XDG_RUNTIME_DIR=$root/run-lora timeout 30 "$hull" stop c3 > /dev/null 2>&1
 		wait "$runner"
 		cases=$((cases + 1))

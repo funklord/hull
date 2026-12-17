@@ -739,8 +739,10 @@ static const char *wifi_password(const uint8_t *text, uint32_t length)
 }
 
 static const key wifi_keys[] = {
-	{ .name = "ssid",     .type = STRING, .required = 1, .value = wifi_name },
+	{ .name = "ssid",     .type = STRING, .value = wifi_name },
 	{ .name = "password", .type = STRING, .value = wifi_password },
+	/* What hull's side joins the board's own access point by. */
+	{ .name = "station_password", .type = STRING, .value = wifi_password },
 };
 static const schema wifi = TABLE(wifi_keys);
 
