@@ -459,7 +459,7 @@ TEST_BINS = $(BUILD_DIR)/test/sexpr_test $(BUILD_DIR)/test/framing_test \
 CPPFLAGS += -I. -Isexpr -Iagent -Ispec -Iplan -Iengine -Istore -Ioci -Icli -Icore -I$(GEN_DIR) -I$(SITU_RUNTIME)
 
 .PHONY: esp-qemu-lora check-tsan qemu-emmc
-.PHONY: all install uninstall deb deb-clean screenshots gui check-gui kernel limine nss root install-root check check-docker check-pc check-android check-cuttlefish check-hw check-broker check-broker-wire check-virtiofs check-images check-legacy check-windows kernel-check kernel-cves check-remote check-keeper install-esp-qemu check-qemu check-screen check-86box check-arm64-host check-riscv64-host check-s390x-host check-ppc64le-host check-root check-systemd check-vfio check-disk check-usb check-usbredir check-vhost vhost-device dosemu2 cross-ppc64le qemu-ppc qemu-mips check-board check-sanitize sanitize-run check-fuzz check-flip check-line check-nes hull-nes mesen-core apple2-core hull-apple2 check-apple2 install-apple2 hull-genesis genesis-core check-genesis install-genesis hull-32x picodrive-core test vectors style style-source style-tool style-docs contract hooks clean help install-nss install-nes install-apparmor FORCE
+.PHONY: all install uninstall deb deb-clean screenshots gui check-gui kernel limine nss root install-root check check-docker check-pc check-android check-cuttlefish check-hw check-broker check-broker-wire check-virtiofs check-images check-legacy check-windows kernel-check kernel-cves check-remote check-keeper install-esp-qemu esp-patch check-qemu check-screen check-86box check-arm64-host check-riscv64-host check-s390x-host check-ppc64le-host check-root check-systemd check-vfio check-disk check-usb check-usbredir check-vhost vhost-device dosemu2 cross-ppc64le qemu-ppc qemu-mips check-board check-sanitize sanitize-run check-fuzz check-flip check-line check-nes hull-nes mesen-core apple2-core hull-apple2 check-apple2 install-apple2 hull-genesis genesis-core check-genesis install-genesis hull-32x picodrive-core test vectors style style-source style-tool style-docs contract hooks clean help install-nss install-nes install-apparmor FORCE
 
 # The software: hull, and the agent its vm and emu engines boot. The NSS
 # module is a helper beside it, which nothing in hull needs to run and
@@ -2157,6 +2157,8 @@ ESP_PATCH_NEW = hw/misc/sx127x.c \
                 hw/misc/esp32_wlan_packet.c \
                 hw/misc/esp32_wpa.c \
                 hw/misc/esp32_wpa.h \
+                hw/misc/esp_saradc.c \
+                include/hw/misc/esp_saradc.h \
                 hw/misc/esp32_wlan.h \
                 hw/misc/esp32_wlan_packet.h \
                 include/hw/misc/esp32_wifi.h \
@@ -2190,6 +2192,14 @@ $(ESP_QEMU_LORA): engine/esp-lora.patch
 		--enable-gcrypt --disable-werror --disable-docs > configure.log
 	ninja -C '$(BUILD_DIR)/esp-qemu-lora/build-riscv' -j $(ESP_QEMU_JOBS) qemu-system-riscv32
 	ln -sfn ../build-riscv/qemu-system-riscv32 '$(BUILD_DIR)/esp-qemu-lora/build/qemu-system-riscv32'
+
+# The patch made again from the checkout, after work in it: every file of
+# ESP_PATCH_NEW named to git first, as `esp-qemu-lora` forgets them, and any
+# file it does not know refused, which would be left out without a word.
+esp-patch:
+	cd '$(BUILD_DIR)/esp-qemu-lora/src' && git add -N -- $(ESP_PATCH_NEW) && \
+		! git status --porcelain | grep '^??' && \
+		git diff > '$(abspath engine/esp-lora.patch)'
 
 # It in the user's cache, beside the release `hull esp fetch` put there, where
 # an installed hull finds it. Copied beside and renamed, as a machine may be

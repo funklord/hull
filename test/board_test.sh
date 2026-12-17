@@ -506,6 +506,48 @@ open(sys.argv[2], "wb").write(img + b"\xff" * (4 * 1024 * 1024 - len(img)))' "$m
 	else
 		printf 'board: no WiFi tried: MicroPython for the ESP32 not fetched\n'
 	fi
+	# An ESP32-C6 with firmware not ours: MicroPython's published image
+	# starts, which wants the ADC, and reads what its input is told.
+	c6=${BUILD_DIR:?}/test/board-data/ESP32_GENERIC_C6-20250415-v1.25.0.bin
+	[ -f "$c6" ] || curl -fsS -m 200 -o "$c6.part" \
+		https://micropython.org/resources/firmware/ESP32_GENERIC_C6-20250415-v1.25.0.bin &&
+		mv "$c6.part" "$c6" 2> /dev/null
+	if [ -f "$c6" ] && printf '6b5c2898dd07f7a6a7372715808613f5b3244a2e871ece37ed9b5a9ed3ae4878  %s\n' "$c6" | sha256sum -c --quiet > /dev/null 2>&1; then
+		python3 -I -c '
+import sys
+d = open(sys.argv[1], "rb").read()
+open(sys.argv[2], "wb").write(d + b"\xff" * (4 * 1024 * 1024 - len(d)))' "$c6" "$root/c6mp.fw"
+		printf '(machine (backend pc) (hostname "c6mp") (source "image:./c6mp.fw") (tuning (pc (machine esp32c6))))\n' \
+			> "$root/c6mp.conf"
+		(cd "$root" && XDG_RUNTIME_DIR=$root/run-lora HULL_ESP_LORA_QEMU=$LORA_QEMU \
+			exec timeout -k 2 120 "$hull" run -f "$root/c6mp.conf" > "$root/c6mp.out" 2>&1) &
+		runner=$!
+		tries=0
+		until grep -aq 'MicroPython v' "$root/c6mp.out" 2> /dev/null || [ "$tries" -ge 120 ]; do
+			tries=$((tries + 1))
+			sleep 0.5
+		done
+		sleep 2
+		pins=$(XDG_RUNTIME_DIR=$root/run-lora timeout 20 "$hull" exec c6mp -- adc 2 2048 2>&1)
+		{
+			sleep 1
+			printf "from machine import ADC, Pin; print('read', ADC(Pin(2)).read_u16(), ADC(Pin(3)).read_u16())\r"
+			tries=0
+			until tr -d '\r' < "$root/c6mp.out" | grep -aq '^read ' || [ "$tries" -ge 80 ]; do
+				tries=$((tries + 1))
+				sleep 0.5
+			done
+		} | XDG_RUNTIME_DIR=$root/run-lora timeout 60 "$hull" exec c6mp -- console > /dev/null 2>&1
+		XDG_RUNTIME_DIR=$root/run-lora timeout 30 "$hull" stop c6mp > /dev/null 2>&1
+		wait "$runner"
+		cases=$((cases + 2))
+		grep -aq 'ESP32C6 module with ESP32C6' "$root/c6mp.out" ||
+			fail "MicroPython's own image did not start on an ESP32-C6" "$(tail -5 "$root/c6mp.out")"
+		tr -d '\r' < "$root/c6mp.out" | grep -aqx 'read 32776 0' ||
+			fail "a C6's ADC did not read what hull drove its input with" "$pins $(tail -5 "$root/c6mp.out")"
+	else
+		printf 'board: no C6 firmware tried: MicroPython for the C6 not fetched\n'
+	fi
 	# An ESP32-C3's WiFi, lcgamboa's C3 model in the RISC-V qemu make
 	# esp-qemu-lora builds beside the Xtensa one: MicroPython's published
 	# image for the C3, a whole flash from 0, joining on NAT, then two on

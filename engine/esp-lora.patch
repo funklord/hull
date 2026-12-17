@@ -1,3 +1,171 @@
+diff --git a/hw/char/esp32c5_uart.c b/hw/char/esp32c5_uart.c
+index 07559c1..eb937d3 100644
+--- a/hw/char/esp32c5_uart.c
++++ b/hw/char/esp32c5_uart.c
+@@ -15,10 +15,51 @@ static void esp32c5_uart_init(Object *obj)
+ {
+ }
+ 
++/* The receive timeout, in a register of its own here and not in the C3's: left
++ * out, what came and did not fill the FIFO to its threshold was told to nobody
++ * until more did, and a console answered one line behind. */
++static void esp32c5_uart_write(void *opaque, hwaddr addr, uint64_t value, unsigned int size)
++{
++    ESP32C5UARTClass *class = ESP32C5_UART_GET_CLASS(opaque);
++    ESP32C5UARTState *s = ESP32C5_UART(opaque);
++    ESP32UARTState *base = &s->parent.parent;
++
++    switch (addr) {
++    case A_ESP32C5_UART_CONF1:
++        s->parent.conf1 = value;
++        base->rx_full_threshold = FIELD_EX32(value, ESP32C5_UART_CONF1, RXFIFO_FULL_THRHD);
++        base->tx_empty_threshold = FIELD_EX32(value, ESP32C5_UART_CONF1, TXFIFO_EMPTY_THRHD);
++        break;
++    case A_ESP32C5_UART_TOUT_CONF:
++        s->tout_conf = value;
++        base->rx_tout_ena = FIELD_EX32(value, ESP32C5_UART_TOUT_CONF, RX_TOUT_EN) != 0;
++        base->rx_tout_thres = FIELD_EX32(value, ESP32C5_UART_TOUT_CONF, RX_TOUT_THRHD);
++        break;
++    default:
++        class->parent_uart_write(opaque, addr, value, size);
++        return;
++    }
++    esp32_uart_set_rx_timeout(base);
++    esp32_uart_update_irq(base);
++}
++
++static uint64_t esp32c5_uart_read(void *opaque, hwaddr addr, unsigned int size)
++{
++    return addr == A_ESP32C5_UART_TOUT_CONF ? ESP32C5_UART(opaque)->tout_conf :
++           ESP32C5_UART_GET_CLASS(opaque)->parent_uart_read(opaque, addr, size);
++}
++
+ static void esp32c5_uart_class_init(ObjectClass *klass, void *data)
+ {
+     ESP32C3_UART_CLASS(klass)->rxd_cnt_reg = ESP32C6_UART_RXD_CNT_REG;
+     ESP32_UART_CLASS(klass)->rxfifo_rst_mask = R_ESP32C6_UART_CONF0_SYNC_RXFIFO_RST_MASK;
++    ESP32C5UARTClass *own = ESP32C5_UART_CLASS(klass);
++    ESP32UARTClass *esp32 = ESP32_UART_CLASS(klass);
++
++    own->parent_uart_write = esp32->uart_write;
++    own->parent_uart_read = esp32->uart_read;
++    esp32->uart_write = esp32c5_uart_write;
++    esp32->uart_read = esp32c5_uart_read;
+ }
+ 
+ static const TypeInfo esp32c5_uart_info = {
+diff --git a/hw/char/esp32c61_uart.c b/hw/char/esp32c61_uart.c
+index f9e1209..525f054 100644
+--- a/hw/char/esp32c61_uart.c
++++ b/hw/char/esp32c61_uart.c
+@@ -11,10 +11,51 @@
+ #include "qemu/module.h"
+ #include "hw/char/esp32c61_uart.h"
+ 
++/* The receive timeout, in a register of its own here and not in the C3's: left
++ * out, what came and did not fill the FIFO to its threshold was told to nobody
++ * until more did, and a console answered one line behind. */
++static void esp32c61_uart_write(void *opaque, hwaddr addr, uint64_t value, unsigned int size)
++{
++    ESP32C61UARTClass *class = ESP32C61_UART_GET_CLASS(opaque);
++    ESP32C61UARTState *s = ESP32C61_UART(opaque);
++    ESP32UARTState *base = &s->parent.parent;
++
++    switch (addr) {
++    case A_ESP32C61_UART_CONF1:
++        s->parent.conf1 = value;
++        base->rx_full_threshold = FIELD_EX32(value, ESP32C61_UART_CONF1, RXFIFO_FULL_THRHD);
++        base->tx_empty_threshold = FIELD_EX32(value, ESP32C61_UART_CONF1, TXFIFO_EMPTY_THRHD);
++        break;
++    case A_ESP32C61_UART_TOUT_CONF:
++        s->tout_conf = value;
++        base->rx_tout_ena = FIELD_EX32(value, ESP32C61_UART_TOUT_CONF, RX_TOUT_EN) != 0;
++        base->rx_tout_thres = FIELD_EX32(value, ESP32C61_UART_TOUT_CONF, RX_TOUT_THRHD);
++        break;
++    default:
++        class->parent_uart_write(opaque, addr, value, size);
++        return;
++    }
++    esp32_uart_set_rx_timeout(base);
++    esp32_uart_update_irq(base);
++}
++
++static uint64_t esp32c61_uart_read(void *opaque, hwaddr addr, unsigned int size)
++{
++    return addr == A_ESP32C61_UART_TOUT_CONF ? ESP32C61_UART(opaque)->tout_conf :
++           ESP32C61_UART_GET_CLASS(opaque)->parent_uart_read(opaque, addr, size);
++}
++
+ static void esp32c61_uart_class_init(ObjectClass *klass, void *data)
+ {
+     ESP32C3_UART_CLASS(klass)->rxd_cnt_reg = ESP32C6_UART_RXD_CNT_REG;
+     ESP32_UART_CLASS(klass)->rxfifo_rst_mask = R_ESP32C6_UART_CONF0_SYNC_RXFIFO_RST_MASK;
++    ESP32C61UARTClass *own = ESP32C61_UART_CLASS(klass);
++    ESP32UARTClass *esp32 = ESP32_UART_CLASS(klass);
++
++    own->parent_uart_write = esp32->uart_write;
++    own->parent_uart_read = esp32->uart_read;
++    esp32->uart_write = esp32c61_uart_write;
++    esp32->uart_read = esp32c61_uart_read;
+ }
+ 
+ static const TypeInfo esp32c61_uart_info = {
+diff --git a/hw/char/esp32c6_uart.c b/hw/char/esp32c6_uart.c
+index 5442747..95e3360 100644
+--- a/hw/char/esp32c6_uart.c
++++ b/hw/char/esp32c6_uart.c
+@@ -15,10 +15,51 @@ static void esp32c6_uart_init(Object *obj)
+ {
+ }
+ 
++/* The receive timeout, in a register of its own here and not in the C3's: left
++ * out, what came and did not fill the FIFO to its threshold was told to nobody
++ * until more did, and a console answered one line behind. */
++static void esp32c6_uart_write(void *opaque, hwaddr addr, uint64_t value, unsigned int size)
++{
++    ESP32C6UARTClass *class = ESP32C6_UART_GET_CLASS(opaque);
++    ESP32C6UARTState *s = ESP32C6_UART(opaque);
++    ESP32UARTState *base = &s->parent.parent;
++
++    switch (addr) {
++    case A_ESP32C6_UART_CONF1:
++        s->parent.conf1 = value;
++        base->rx_full_threshold = FIELD_EX32(value, ESP32C6_UART_CONF1, RXFIFO_FULL_THRHD);
++        base->tx_empty_threshold = FIELD_EX32(value, ESP32C6_UART_CONF1, TXFIFO_EMPTY_THRHD);
++        break;
++    case A_ESP32C6_UART_TOUT_CONF:
++        s->tout_conf = value;
++        base->rx_tout_ena = FIELD_EX32(value, ESP32C6_UART_TOUT_CONF, RX_TOUT_EN) != 0;
++        base->rx_tout_thres = FIELD_EX32(value, ESP32C6_UART_TOUT_CONF, RX_TOUT_THRHD);
++        break;
++    default:
++        class->parent_uart_write(opaque, addr, value, size);
++        return;
++    }
++    esp32_uart_set_rx_timeout(base);
++    esp32_uart_update_irq(base);
++}
++
++static uint64_t esp32c6_uart_read(void *opaque, hwaddr addr, unsigned int size)
++{
++    return addr == A_ESP32C6_UART_TOUT_CONF ? ESP32C6_UART(opaque)->tout_conf :
++           ESP32C6_UART_GET_CLASS(opaque)->parent_uart_read(opaque, addr, size);
++}
++
+ static void esp32c6_uart_class_init(ObjectClass *klass, void *data)
+ {
+     ESP32C3_UART_CLASS(klass)->rxd_cnt_reg = ESP32C6_UART_RXD_CNT_REG;
+     ESP32_UART_CLASS(klass)->rxfifo_rst_mask = R_ESP32C6_UART_CONF0_SYNC_RXFIFO_RST_MASK;
++    ESP32C6UARTClass *own = ESP32C6_UART_CLASS(klass);
++    ESP32UARTClass *esp32 = ESP32_UART_CLASS(klass);
++
++    own->parent_uart_write = esp32->uart_write;
++    own->parent_uart_read = esp32->uart_read;
++    esp32->uart_write = esp32c6_uart_write;
++    esp32->uart_read = esp32c6_uart_read;
+ }
+ 
+ static const TypeInfo esp32c6_uart_info = {
 diff --git a/hw/gpio/esp32_gpio.c b/hw/gpio/esp32_gpio.c
 index 5e25782..b01564e 100644
 --- a/hw/gpio/esp32_gpio.c
@@ -3753,8 +3921,208 @@ index 0000000..7d38fc2
 +}
 +
 +type_init(esp32C3_wifi_register_types)
+diff --git a/hw/misc/esp32c6_cache.c b/hw/misc/esp32c6_cache.c
+index a15e32d..c18dc05 100644
+--- a/hw/misc/esp32c6_cache.c
++++ b/hw/misc/esp32c6_cache.c
+@@ -37,7 +37,7 @@ static uint64_t esp32c6_cache_read(void *opaque, hwaddr addr, unsigned int size)
+ 
+     switch (addr) {
+         case A_EXTMEM_C6_L1_CACHE_CTRL:
+-            r = s->icache_enable;
++            r = s->regs[index];
+             break;
+ 
+         case A_EXTMEM_C6_L1_CACHE_FREEZE_CTRL:
+@@ -84,7 +84,11 @@ static void esp32c6_cache_write(void *opaque, hwaddr addr, uint64_t value,
+     if (index < ESP32C6_CACHE_REG_COUNT) {
+         switch (addr) {
+             case A_EXTMEM_C6_L1_CACHE_CTRL:
+-                s->icache_enable = value & 1;
++                /* SHUT_IBUS and SHUT_DBUS. Code and data share one window of one
++                 * region here, so that it goes with both and not with one. */
++                s->regs[index] = value;
++                s->icache_enable = !(value & 1);
++                memory_region_set_enabled(&s->cache, (value & 3) != 3);
+                 break;
+ 
+             case A_EXTMEM_C6_L1_CACHE_FREEZE_CTRL:
+@@ -138,6 +142,7 @@ static void esp32c6_cache_reset_hold(Object *obj, ResetType type)
+ {
+     ESP32C6CacheState *s = ESP32C6_CACHE(obj);
+     memset(s->regs, 0, sizeof(s->regs));
++    memory_region_set_enabled(&s->cache, true);
+ }
+ 
+ 
+diff --git a/hw/misc/esp32c6_spi_mem.c b/hw/misc/esp32c6_spi_mem.c
+index 3501197..dc31738 100644
+--- a/hw/misc/esp32c6_spi_mem.c
++++ b/hw/misc/esp32c6_spi_mem.c
+@@ -56,7 +56,9 @@ static void esp32c6_spi_mem_load_page(ESP32C6SpiMemState *s, uint32_t entry_inde
+     if (virtual_offset + page_size > memory_region_size(s->dcache_mr)) {
+         return;
+     }
+-    if (mmu_val != 0) {
++    /* An entry without its valid bit, SOC_MMU_VALID, maps nothing, whatever
++     * its page: firmware that forgets it would run here and not on a chip. */
++    if (mmu_val & C6_MMU_VALID_BIT) {
+         uint32_t page_number = mmu_val & C6_MMU_PAGE_NUM_MASK;
+         uint32_t physical_offset = page_number * page_size;
+ #if SPI_MEM_DEBUG
+diff --git a/hw/misc/esp_saradc.c b/hw/misc/esp_saradc.c
+new file mode 100644
+index 0000000..45ab87b
+--- /dev/null
++++ b/hw/misc/esp_saradc.c
+@@ -0,0 +1,145 @@
++/*
++ * The SAR ADC of the ESP32-C3 and the ESP32-C6, as its one-time conversions
++ * go: started, done at once, its value read. ESP-IDF calibrates it as an
++ * application starts and polls for the conversion's end, so that without it
++ * no such application got past that on a C6.
++ *
++ * What a channel converts to is told by QOM, "drive" as "0=2048" for ADC1's
++ * channel 0 and "2.0=2048" for ADC2's; 0 until then, which is also what the
++ * calibration's grounded input gives. Not modelled: the digital controller's
++ * continuous conversions by DMA, the filters, and its interrupt.
++ *
++ * This code is licensed under the GPL version 2 or later, as QEMU's is.
++ */
++
++#include "qemu/osdep.h"
++#include "qapi/error.h"
++#include "qemu/module.h"
++#include "hw/misc/esp_saradc.h"
++
++REG32(SARADC_ONETIME_SAMPLE, 0x20)
++    FIELD(SARADC_ONETIME_SAMPLE, CHANNEL, 25, 4)
++    FIELD(SARADC_ONETIME_SAMPLE, START, 29, 1)
++    FIELD(SARADC_ONETIME_SAMPLE, SAR2, 30, 1)
++    FIELD(SARADC_ONETIME_SAMPLE, SAR1, 31, 1)
++REG32(SARADC_SAR1DATA, 0x2c)
++REG32(SARADC_SAR2DATA, 0x30)
++REG32(SARADC_INT_ENA, 0x40)
++REG32(SARADC_INT_RAW, 0x44)
++    FIELD(SARADC_INT_RAW, ADC2_DONE, 30, 1)
++    FIELD(SARADC_INT_RAW, ADC1_DONE, 31, 1)
++REG32(SARADC_INT_ST, 0x48)
++REG32(SARADC_INT_CLR, 0x4c)
++
++static uint64_t esp_saradc_read(void *opaque, hwaddr addr, unsigned int size)
++{
++    EspSaradcState *s = ESP_SARADC(opaque);
++
++    if (addr == A_SARADC_INT_ST) {
++        return s->regs[R_SARADC_INT_RAW] & s->regs[R_SARADC_INT_ENA];
++    }
++    return s->regs[addr / 4];
++}
++
++static void esp_saradc_write(void *opaque, hwaddr addr, uint64_t value, unsigned int size)
++{
++    EspSaradcState *s = ESP_SARADC(opaque);
++    uint32_t was = s->regs[addr / 4];
++    uint32_t channel;
++
++    switch (addr) {
++    case A_SARADC_SAR1DATA:
++    case A_SARADC_SAR2DATA:
++    case A_SARADC_INT_RAW:
++    case A_SARADC_INT_ST:
++        return;
++    case A_SARADC_INT_CLR:
++        s->regs[R_SARADC_INT_RAW] &= ~value;
++        return;
++    case A_SARADC_ONETIME_SAMPLE:
++        s->regs[addr / 4] = value;
++        if (!FIELD_EX32(value, SARADC_ONETIME_SAMPLE, START) || FIELD_EX32(was, SARADC_ONETIME_SAMPLE, START)) {
++            return;
++        }
++        /* Twelve bits, and above them the channel they are of. */
++        channel = FIELD_EX32(value, SARADC_ONETIME_SAMPLE, CHANNEL);
++        if (FIELD_EX32(value, SARADC_ONETIME_SAMPLE, SAR1)) {
++            s->regs[R_SARADC_SAR1DATA] = channel << 13 | s->level[0][channel];
++            s->regs[R_SARADC_INT_RAW] |= R_SARADC_INT_RAW_ADC1_DONE_MASK;
++        }
++        if (FIELD_EX32(value, SARADC_ONETIME_SAMPLE, SAR2)) {
++            s->regs[R_SARADC_SAR2DATA] = channel << 13 | s->level[1][channel];
++            s->regs[R_SARADC_INT_RAW] |= R_SARADC_INT_RAW_ADC2_DONE_MASK;
++        }
++        return;
++    default:
++        s->regs[addr / 4] = value;
++    }
++}
++
++static const MemoryRegionOps esp_saradc_ops = {
++    .read = esp_saradc_read,
++    .write = esp_saradc_write,
++    .endianness = DEVICE_LITTLE_ENDIAN,
++    .impl = { .min_access_size = 4, .max_access_size = 4 },
++};
++
++static void esp_saradc_set_drive(Object *obj, const char *value, Error **errp)
++{
++    EspSaradcState *s = ESP_SARADC(obj);
++    unsigned unit = 1, channel, level;
++    char end;
++
++    if (sscanf(value, "%u.%u=%u%c", &unit, &channel, &level, &end) != 3) {
++        unit = 1;
++        if (sscanf(value, "%u=%u%c", &channel, &level, &end) != 2) {
++            unit = 0;
++        }
++    }
++    if (unit < 1 || unit > 2 || channel >= ESP_SARADC_CHANNELS || level > 4095) {
++        error_setg(errp, "drive is CHANNEL=LEVEL or 2.CHANNEL=LEVEL, LEVEL 0 to 4095");
++        return;
++    }
++    s->level[unit - 1][channel] = level;
++}
++
++static char *esp_saradc_get_drive(Object *obj, Error **errp)
++{
++    return g_strdup("");
++}
++
++static void esp_saradc_reset_hold(Object *obj, ResetType type)
++{
++    EspSaradcState *s = ESP_SARADC(obj);
++
++    memset(s->regs, 0, sizeof(s->regs));
++}
++
++static void esp_saradc_init(Object *obj)
++{
++    EspSaradcState *s = ESP_SARADC(obj);
++
++    memory_region_init_io(&s->iomem, obj, &esp_saradc_ops, s, TYPE_ESP_SARADC, ESP_SARADC_IO_SIZE);
++    sysbus_init_mmio(SYS_BUS_DEVICE(obj), &s->iomem);
++    object_property_add_str(obj, "drive", esp_saradc_get_drive, esp_saradc_set_drive);
++}
++
++static void esp_saradc_class_init(ObjectClass *klass, void *data)
++{
++    RESETTABLE_CLASS(klass)->phases.hold = esp_saradc_reset_hold;
++}
++
++static const TypeInfo esp_saradc_info = {
++    .name = TYPE_ESP_SARADC,
++    .parent = TYPE_SYS_BUS_DEVICE,
++    .instance_size = sizeof(EspSaradcState),
++    .instance_init = esp_saradc_init,
++    .class_init = esp_saradc_class_init,
++};
++
++static void esp_saradc_register_types(void)
++{
++    type_register_static(&esp_saradc_info);
++}
++
++type_init(esp_saradc_register_types)
 diff --git a/hw/misc/meson.build b/hw/misc/meson.build
-index dc9ff35..85d3065 100644
+index dc9ff35..9eeb98e 100644
 --- a/hw/misc/meson.build
 +++ b/hw/misc/meson.build
 @@ -145,7 +145,16 @@ system_ss.add(when: 'CONFIG_XTENSA_ESP32', if_true: files(
@@ -3775,13 +4143,14 @@ index dc9ff35..85d3065 100644
  ))
  
  system_ss.add(when: 'CONFIG_RISCV_ESP32C3', if_true: files(
-@@ -155,7 +164,14 @@ system_ss.add(when: 'CONFIG_RISCV_ESP32C3', if_true: files(
+@@ -155,7 +164,15 @@ system_ss.add(when: 'CONFIG_RISCV_ESP32C3', if_true: files(
    'esp32c3_jtag.c',
    'esp32c3_rtc_cntl.c',
    'esp_hmac.c',
 -  'esp32c3_hmac.c'
 +  'esp32c3_hmac.c',
 +  'esp32c3_wifi.c',
++  'esp_saradc.c',
 +  'esp32_wifi_ap.c',
 +  'esp32_wpa.c',
 +  'esp32_wlan_packet.c',
@@ -3791,6 +4160,14 @@ index dc9ff35..85d3065 100644
  ))
  
  system_ss.add(when: 'CONFIG_RISCV_ESP32C5', if_true: files(
+@@ -227,6 +244,7 @@ system_ss.add(when: 'CONFIG_RISCV_ESP32P4', if_true: files(
+ system_ss.add(when: 'CONFIG_RISCV_ESP32C6', if_true: files(
+   'esp32c6_cache.c',
+   'esp32c6_i2c_ana_mst.c',
++  'esp_saradc.c',
+   'esp32c6_intpri.c',
+   'esp32c6_jtag.c',
+   'esp32c6_lp.c',
 diff --git a/hw/misc/sx126x.c b/hw/misc/sx126x.c
 new file mode 100644
 index 0000000..d417881
@@ -4776,22 +5153,23 @@ index 0000000..6c31fb6
 +
 +type_init(sx127x_register_types)
 diff --git a/hw/riscv/esp32c3.c b/hw/riscv/esp32c3.c
-index f3a824c..ee75320 100644
+index f3a824c..a8e29db 100644
 --- a/hw/riscv/esp32c3.c
 +++ b/hw/riscv/esp32c3.c
-@@ -50,6 +50,11 @@
+@@ -50,6 +50,12 @@
  #include "hw/dma/esp32c3_gdma.h"
  #include "hw/display/esp_rgb.h"
  #include "hw/net/can/esp32c3_twai.h"
 +#include "hw/misc/esp32c3_wifi.h"
 +#include "hw/misc/esp32c3_ana.h"
++#include "hw/misc/esp_saradc.h"
 +#include "hw/misc/esp32_phya.h"
 +#include "hw/misc/esp32_fe.h"
 +#include "hw/misc/unimp.h"
  
  #define ESP32C3_IO_WARNING          0
  
-@@ -90,12 +95,23 @@ struct Esp32C3MachineState {
+@@ -90,12 +96,23 @@ struct Esp32C3MachineState {
      ESP32C3UsbJtagState jtag;
      ESPRgbState rgb;
      Esp32C3TWAIState twai;
@@ -4815,7 +5193,7 @@ index f3a824c..ee75320 100644
  
  /* Temporary macro to mark the CPU as in non-debugging mode */
  #define A_ASSIST_DEBUG_CORE_0_DEBUG_MODE_REG    0x098
-@@ -150,6 +166,8 @@ static uint64_t esp32c3_io_read(void *opaque, hwaddr addr, unsigned int size)
+@@ -150,6 +167,8 @@ static uint64_t esp32c3_io_read(void *opaque, hwaddr addr, unsigned int size)
      } else if (addr + ESP32C3_IO_START_ADDR == DR_REG_SYSCON_BASE + A_SYSCON_ORIGIN_REG) {
          /* Return "QEMU" as a 32-bit value */
          return 0x51454d55;
@@ -4824,7 +5202,7 @@ index f3a824c..ee75320 100644
      } else if (addr + ESP32C3_IO_START_ADDR == DR_REG_SYSCON_BASE + A_SYSCON_RND_DATA_REG) {
          /* Return a random 32-bit value */
          static bool init = false;
-@@ -170,6 +188,9 @@ static uint64_t esp32c3_io_read(void *opaque, hwaddr addr, unsigned int size)
+@@ -170,6 +189,9 @@ static uint64_t esp32c3_io_read(void *opaque, hwaddr addr, unsigned int size)
  
  static void esp32c3_io_write(void *opaque, hwaddr addr, uint64_t value, unsigned int size)
  {
@@ -4834,7 +5212,7 @@ index f3a824c..ee75320 100644
  #if ESP32C3_IO_WARNING
          warn_report("[ESP32-C3] Unsupported write $%08lx = %08lx\n", ESP32C3_IO_START_ADDR + addr, value);
  #endif
-@@ -427,6 +448,13 @@ static void esp32c3_machine_init(MachineState *machine)
+@@ -427,6 +449,13 @@ static void esp32c3_machine_init(MachineState *machine)
      object_initialize_child(OBJECT(machine), "jtag", &ms->jtag, TYPE_ESP32C3_JTAG);
      object_initialize_child(OBJECT(machine), "rgb", &ms->rgb, TYPE_ESP_RGB);
      object_initialize_child(OBJECT(machine), "twai", &ms->twai, TYPE_ESP32C3_TWAI);
@@ -4848,7 +5226,7 @@ index f3a824c..ee75320 100644
  
      /* Realize all the I/O peripherals we depend on */
  
-@@ -659,6 +687,37 @@ static void esp32c3_machine_init(MachineState *machine)
+@@ -659,6 +688,47 @@ static void esp32c3_machine_init(MachineState *machine)
      memory_region_add_subregion_overlap(sys_mem, DR_REG_TWAI_BASE, twai_mr, 0);
      sysbus_connect_irq(SYS_BUS_DEVICE(&ms->twai), 0,
                         qdev_get_gpio_in(DEVICE(&ms->intmatrix), ETS_TWAI_INTR_SOURCE));
@@ -4858,6 +5236,16 @@ index f3a824c..ee75320 100644
 +     * and front-end blocks its driver calibrates against; FE2, which no
 +     * model has, reads as zero. */
 +    NICInfo *nd = qemu_find_nic_info(TYPE_ESP32C3_WIFI, false, NULL);
++    /* The ADC. */
++    {
++        DeviceState *saradc = qdev_new(TYPE_ESP_SARADC);
++
++        object_property_add_child(OBJECT(machine), "saradc", OBJECT(saradc));
++        sysbus_realize_and_unref(SYS_BUS_DEVICE(saradc), &error_fatal);
++        memory_region_add_subregion_overlap(sys_mem, DR_REG_APB_SARADC_BASE,
++                                            sysbus_mmio_get_region(SYS_BUS_DEVICE(saradc), 0), 0);
++    }
++
 +    if (nd != NULL) {
 +        uint8_t *mac = (uint8_t *) &ms->efuse.parent.efuses.blocks.rd_mac_spi_sys_0;
 +
@@ -4886,6 +5274,35 @@ index f3a824c..ee75320 100644
  }
  
  
+diff --git a/hw/riscv/esp32c6.c b/hw/riscv/esp32c6.c
+index d6b493b..512edb3 100644
+--- a/hw/riscv/esp32c6.c
++++ b/hw/riscv/esp32c6.c
+@@ -35,6 +35,7 @@
+ #include "hw/misc/esp32c6_lp.h"
+ #include "hw/misc/esp32c6_spi_mem.h"
+ #include "hw/misc/esp32c6_i2c_ana_mst.h"
++#include "hw/misc/esp_saradc.h"
+ #include "hw/misc/esp32c6_jtag.h"
+ #include "hw/misc/esp32c6_modem.h"
+ #include "hw/misc/unimp.h"
+@@ -432,6 +433,16 @@ static void esp32c6_machine_init(MachineState *machine)
+         memory_region_add_subregion_overlap(sys_mem, ESP32C6_SPI_MEM_BASE, mr, 0);
+     }
+ 
++    /* The ADC, which ESP-IDF calibrates as an application starts. */
++    {
++        DeviceState *saradc = qdev_new(TYPE_ESP_SARADC);
++
++        object_property_add_child(OBJECT(machine), "saradc", OBJECT(saradc));
++        sysbus_realize_and_unref(SYS_BUS_DEVICE(saradc), &error_fatal);
++        memory_region_add_subregion_overlap(sys_mem, 0x6000e000,
++                                            sysbus_mmio_get_region(SYS_BUS_DEVICE(saradc), 0), 0);
++    }
++
+     /* I2C Analog Master */
+     {
+         sysbus_realize(SYS_BUS_DEVICE(&ms->i2c_ana_mst), &error_fatal);
 diff --git a/hw/ssi/esp32_spi.c b/hw/ssi/esp32_spi.c
 index 65ca666..5f24133 100644
 --- a/hw/ssi/esp32_spi.c
@@ -5693,6 +6110,81 @@ index 5a60acf..fea000e 100644
  }
  
  static const TypeInfo esp32s3_info = {
+diff --git a/include/hw/char/esp32c5_uart.h b/include/hw/char/esp32c5_uart.h
+index 659bf8c..7162ba3 100644
+--- a/include/hw/char/esp32c5_uart.h
++++ b/include/hw/char/esp32c5_uart.h
+@@ -18,8 +18,20 @@
+ 
+ typedef struct ESP32C5UARTState {
+     ESP32C3UARTState parent;
++
++    uint32_t tout_conf;
+ } ESP32C5UARTState;
+ 
+ typedef struct ESP32C5UARTClass {
+     ESP32C3UARTClass parent_class;
++
++    void (*parent_uart_write)(void *opaque, hwaddr addr, uint64_t value, unsigned int size);
++    uint64_t (*parent_uart_read)(void *opaque, hwaddr addr, unsigned int size);
+ } ESP32C5UARTClass;
++
++REG32(ESP32C5_UART_CONF1, 0x24)
++    FIELD(ESP32C5_UART_CONF1, RXFIFO_FULL_THRHD, 0, 8)
++    FIELD(ESP32C5_UART_CONF1, TXFIFO_EMPTY_THRHD, 8, 8)
++REG32(ESP32C5_UART_TOUT_CONF, 0x64)
++    FIELD(ESP32C5_UART_TOUT_CONF, RX_TOUT_EN, 0, 1)
++    FIELD(ESP32C5_UART_TOUT_CONF, RX_TOUT_THRHD, 2, 10)
+diff --git a/include/hw/char/esp32c61_uart.h b/include/hw/char/esp32c61_uart.h
+index b75a91a..9e351fa 100644
+--- a/include/hw/char/esp32c61_uart.h
++++ b/include/hw/char/esp32c61_uart.h
+@@ -18,8 +18,20 @@
+ 
+ typedef struct ESP32C61UARTState {
+     ESP32C3UARTState parent;
++
++    uint32_t tout_conf;
+ } ESP32C61UARTState;
+ 
+ typedef struct ESP32C61UARTClass {
+     ESP32C3UARTClass parent_class;
++
++    void (*parent_uart_write)(void *opaque, hwaddr addr, uint64_t value, unsigned int size);
++    uint64_t (*parent_uart_read)(void *opaque, hwaddr addr, unsigned int size);
+ } ESP32C61UARTClass;
++
++REG32(ESP32C61_UART_CONF1, 0x24)
++    FIELD(ESP32C61_UART_CONF1, RXFIFO_FULL_THRHD, 0, 8)
++    FIELD(ESP32C61_UART_CONF1, TXFIFO_EMPTY_THRHD, 8, 8)
++REG32(ESP32C61_UART_TOUT_CONF, 0x64)
++    FIELD(ESP32C61_UART_TOUT_CONF, RX_TOUT_EN, 0, 1)
++    FIELD(ESP32C61_UART_TOUT_CONF, RX_TOUT_THRHD, 2, 10)
+diff --git a/include/hw/char/esp32c6_uart.h b/include/hw/char/esp32c6_uart.h
+index e49532e..adeec9b 100644
+--- a/include/hw/char/esp32c6_uart.h
++++ b/include/hw/char/esp32c6_uart.h
+@@ -18,8 +18,20 @@
+ 
+ typedef struct ESP32C6UARTState {
+     ESP32C3UARTState parent;
++
++    uint32_t tout_conf;
+ } ESP32C6UARTState;
+ 
+ typedef struct ESP32C6UARTClass {
+     ESP32C3UARTClass parent_class;
++
++    void (*parent_uart_write)(void *opaque, hwaddr addr, uint64_t value, unsigned int size);
++    uint64_t (*parent_uart_read)(void *opaque, hwaddr addr, unsigned int size);
+ } ESP32C6UARTClass;
++
++REG32(ESP32C6_UART_CONF1, 0x24)
++    FIELD(ESP32C6_UART_CONF1, RXFIFO_FULL_THRHD, 0, 8)
++    FIELD(ESP32C6_UART_CONF1, TXFIFO_EMPTY_THRHD, 8, 8)
++REG32(ESP32C6_UART_TOUT_CONF, 0x64)
++    FIELD(ESP32C6_UART_TOUT_CONF, RX_TOUT_EN, 0, 1)
++    FIELD(ESP32C6_UART_TOUT_CONF, RX_TOUT_THRHD, 2, 10)
 diff --git a/include/hw/gpio/esp32_gpio.h b/include/hw/gpio/esp32_gpio.h
 index 39d8733..be43c49 100644
 --- a/include/hw/gpio/esp32_gpio.h
@@ -6157,6 +6649,31 @@ index 0000000..256caee
 +REG32(C3_WIFI_TX_DURATION, 0x318);
 +REG32(C3_WIFI_OFFSET_REG, 0xc64);
 +
+diff --git a/include/hw/misc/esp_saradc.h b/include/hw/misc/esp_saradc.h
+new file mode 100644
+index 0000000..80e8bc6
+--- /dev/null
++++ b/include/hw/misc/esp_saradc.h
+@@ -0,0 +1,19 @@
++#pragma once
++
++#include "hw/sysbus.h"
++#include "hw/registerfields.h"
++
++#define TYPE_ESP_SARADC "misc.esp.saradc"
++OBJECT_DECLARE_SIMPLE_TYPE(EspSaradcState, ESP_SARADC)
++
++#define ESP_SARADC_IO_SIZE  0x400
++#define ESP_SARADC_CHANNELS 16
++
++/* The ESP32-C3's and the ESP32-C6's APB_SARADC, whose registers are alike. */
++struct EspSaradcState {
++    SysBusDevice parent_obj;
++
++    MemoryRegion iomem;
++    uint32_t regs[ESP_SARADC_IO_SIZE / 4];
++    uint16_t level[2][ESP_SARADC_CHANNELS]; /* what each channel converts to, 0 to 4095 */
++};
 diff --git a/include/hw/ssi/esp32s3_gpspi.h b/include/hw/ssi/esp32s3_gpspi.h
 new file mode 100644
 index 0000000..4d8360a

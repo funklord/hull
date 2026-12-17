@@ -4691,6 +4691,30 @@ static hull_status live_snapshot(hull_machine *m, const char *verb, const char *
 	return HULL_OK;
 }
 
+static hull_status drive_adc(hull_machine *m, const char *input, const char *level, hull_error *error)
+{
+	const board  *b = board_named(m->machine_type);
+	char          command[200];
+	char         *end = NULL;
+	char         *stop = NULL;
+	unsigned long number = input != NULL ? strtoul(input, &end, 10) : 99u;
+	unsigned long value = level != NULL ? strtoul(level, &stop, 10) : 9999u;
+	const char   *wrong;
+
+	if (!is_esp(b) || (strcmp(b->chip, "esp32c3") != 0 && strcmp(b->chip, "esp32c6") != 0))
+		return fail(error, HULL_ERR_UNSUPPORTED, "`adc` is an ESP32-C3's or an ESP32-C6's");
+	if (input == NULL || level == NULL || end == input || *end != '\0' || stop == level || *stop != '\0' ||
+	    number > 15u || value > 4095u)
+		return fail(error, HULL_ERR_RUNTIME, "`adc N LEVEL`: ADC1's input N, and what it converts to, 0 to 4095");
+	snprintf(command, sizeof command, "{\"execute\":\"qom-set\",\"arguments\":{\"path\":"
+	         "\"/machine/saradc\",\"property\":\"drive\",\"value\":\"%lu=%lu\"}}\n", number, value);
+	if ((wrong = qmp(m, command)) != NULL)
+		return fail(error, HULL_ERR_RUNTIME, strstr(wrong, "not found") != NULL ?
+		            "the ADC is in hull's own build of Espressif's qemu alone: "
+		            "`make esp-qemu-lora install-esp-qemu` in hull's source" : wrong);
+	return HULL_OK;
+}
+
 static hull_status drive_pin(hull_machine *m, const char *pin, const char *level, hull_error *error)
 {
 	const board  *b = board_named(m->machine_type);
@@ -4773,6 +4797,14 @@ static hull_status pc_exec(hull_core *core, hull_machine *m, hull_buf spec, hull
 		                                         press(m, words[1], error)) :
 		                   m->box == 2 ? screenshot_vbox(m, words[1], error) :
 		                   screenshot(m, words[1], error);
+
+		for (unsigned i = 0u; i < count; i++)
+			free(words[i]);
+		return done == HULL_OK ? finished_stream(core, m, out, error) : done;
+	}
+	/* `adc N LEVEL`, 0 to 4095: what an input of the ADC converts to. */
+	if (words[0] != NULL && strcmp(words[0], "adc") == 0) {
+		hull_status done = drive_adc(m, words[1], words[2], error);
 
 		for (unsigned i = 0u; i < count; i++)
 			free(words[i]);
