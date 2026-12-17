@@ -42,6 +42,14 @@ void                 save_added(const QList<added_machine> &list);
 QStringList load_removed();
 void        save_removed(const QStringList &files);
 
+/* The other hosts whose machines and runs are shown beside this one's,
+ * each ssh://[USER@]HOST[:PORT][/DIR]; given without ssh:// too. */
+QStringList other_hosts();
+void        save_other_hosts(const QString &typed);
+
+/* A host as a person names it: its URL with no ssh://. */
+QString host_word(const QString &host);
+
 /* Each HOME/NAME/hull.conf, in name order, neither in `added` nor in
  * `removed`: the machines found in the home. */
 QList<added_machine> found_in(const QString &home, const QList<added_machine> &added,

@@ -14,6 +14,7 @@
 #define _GNU_SOURCE
 
 #include <errno.h>
+#include <fcntl.h>
 #include <poll.h>
 #include <signal.h>
 #include <stdio.h>
@@ -90,17 +91,27 @@ static int shared_path(char *out, size_t cap)
 }
 
 static int dial_with(const hull_dial_target *remote, const char *command, int batch,
-                     pid_t *ssh_child)
+                     pid_t *ssh_child, int *said)
 {
 	char        control_path[4200];
 	int         shared = shared_path(control_path, sizeof control_path);
 	int         pair[2];
+	int         words[2] = { -1, -1 };
 	pid_t       child;
 
 	if (socketpair(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0, pair) != 0)
 		return -1;
+	if (said != NULL && pipe2(words, O_CLOEXEC | O_NONBLOCK) != 0) {
+		close(pair[0]);
+		close(pair[1]);
+		return -1;
+	}
 	child = fork();
 	if (child < 0) {
+		if (said != NULL) {
+			close(words[0]);
+			close(words[1]);
+		}
 		close(pair[0]);
 		close(pair[1]);
 		return -1;
@@ -109,7 +120,8 @@ static int dial_with(const hull_dial_target *remote, const char *command, int ba
 		char *argv[22];
 		int   n = 0;
 
-		if (dup2(pair[1], 0) < 0 || dup2(pair[1], 1) < 0)
+		if (dup2(pair[1], 0) < 0 || dup2(pair[1], 1) < 0 ||
+		    (said != NULL && dup2(words[1], 2) < 0))
 			_exit(126);
 		argv[n++] = "ssh";
 		argv[n++] = "-T";
@@ -139,6 +151,10 @@ static int dial_with(const hull_dial_target *remote, const char *command, int ba
 		_exit(127);
 	}
 	close(pair[1]);
+	if (said != NULL) {
+		close(words[1]);
+		*said = words[0];
+	}
 	if (ssh_child != NULL)
 		*ssh_child = child;
 	return pair[0];
@@ -224,7 +240,7 @@ int hull_dial_host(const hull_dial_target *remote)
 	return hull_dial_host_child(remote, NULL);
 }
 
-int hull_dial_host_child(const hull_dial_target *remote, pid_t *ssh_child)
+static int dial_core_of(const hull_dial_target *remote, int batch, pid_t *ssh_child, int *said)
 {
 	const char *far = getenv("HULL_REMOTE_HULL");
 	char        command[1100];
@@ -232,7 +248,17 @@ int hull_dial_host_child(const hull_dial_target *remote, pid_t *ssh_child)
 	if (far == NULL || far[0] == '\0')
 		far = "hull";
 	snprintf(command, sizeof command, "%s dial", far);
-	return dial_with(remote, command, 0, ssh_child);
+	return dial_with(remote, command, batch, ssh_child, said);
+}
+
+int hull_dial_host_child(const hull_dial_target *remote, pid_t *ssh_child)
+{
+	return dial_core_of(remote, 0, ssh_child, NULL);
+}
+
+int hull_dial_host_quiet(const hull_dial_target *remote, pid_t *ssh_child, int *said)
+{
+	return dial_core_of(remote, 1, ssh_child, said);
 }
 
 int hull_dial_broker(const hull_dial_target *remote)
@@ -256,7 +282,7 @@ int hull_dial_broker(const hull_dial_target *remote)
 	}
 	command[at++] = '\'';
 	command[at] = '\0';
-	return dial_with(remote, command, 1, NULL);
+	return dial_with(remote, command, 1, NULL, NULL);
 }
 
 /* Every byte of `n` to `fd`: 0, or -1. */

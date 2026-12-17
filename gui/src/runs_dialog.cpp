@@ -3,6 +3,7 @@
  */
 
 #include "runs_dialog.h"
+#include "machine_list.h"
 
 #include <QComboBox>
 #include <QDateTime>
@@ -51,7 +52,7 @@ static QSettings &stored()
 
 static QString host_name(const QString &host)
 {
-	return host.isEmpty() ? runs_dialog::tr("this host") : host.mid(host.startsWith(QStringLiteral("ssh://")) ? 6 : 0);
+	return host.isEmpty() ? runs_dialog::tr("this host") : host_word(host);
 }
 
 runs_dialog::runs_dialog(const QString &hull_program, QWidget *parent)
@@ -89,12 +90,18 @@ runs_dialog::runs_dialog(const QString &hull_program, QWidget *parent)
 		stored().setValue(QStringLiteral("runs/group"), group->currentData());
 		show_runs();
 	});
-	others = new QLineEdit(settings.value(QStringLiteral("runs/hosts")).toString());
-	others->setPlaceholderText(tr("other hosts: ssh://nas, with a space between"));
+	{
+		QStringList words;
+
+		for (const QString &host : other_hosts())
+			words << host_word(host);
+		others = new QLineEdit(words.join(QLatin1Char(' ')));
+	}
+	others->setPlaceholderText(tr("other hosts: nas user@box, with a space between"));
 	others->setAccessibleName(tr("Other hosts"));
 	others->setToolTip(tr("Asked by hull -H URL runs, over your ssh, while this window is open"));
 	connect(others, &QLineEdit::editingFinished, this, [this]() {
-		stored().setValue(QStringLiteral("runs/hosts"), others->text().simplified());
+		save_other_hosts(others->text());
 		reload();
 	});
 
@@ -138,15 +145,7 @@ runs_dialog::~runs_dialog()
 
 QStringList runs_dialog::hosts() const
 {
-	QStringList all = { QString() };
-
-	for (QString host : others->text().split(QLatin1Char(' '), Qt::SkipEmptyParts)) {
-		if (!host.startsWith(QStringLiteral("ssh://")))
-			host.prepend(QStringLiteral("ssh://"));
-		if (!all.contains(host))
-			all << host;
-	}
-	return all;
+	return QStringList { QString() } + other_hosts();
 }
 
 /* Each host asked, but one still answering the last time: a host that is

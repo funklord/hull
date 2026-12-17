@@ -1107,6 +1107,10 @@ done
 
 - the machines you added, a `hull.conf` each, those in folders of their
   own in `~/hull`, and every machine the core runs, whoever started it;
+- the machines of other hosts beside them, named under Machine > Other
+  Hosts and asked over your ssh keys: their state, output and use, Stop,
+  Power Off, Pause and a Terminal from here, and Open Its Host for a
+  window on that host with everything else;
 - each one's plan, state, address, output and what it spends, and its
   screen in a tab beside them;
 - Start, Stop (the PC's power button, Power Off offered when its guest

@@ -46,6 +46,8 @@ public:
 	void select_machine(const QString &id) { wanted = id; }
 
 	/* Ask the core what it holds now; `after` runs once it has answered. */
+	/* Whether another host has yet to say what it holds, or that it cannot. */
+	bool asking_hosts() const;
 	void refresh(std::function<void()> after = nullptr);
 
 protected:
@@ -67,6 +69,7 @@ private:
 	/* One row: an added machine, a machine the core holds, or both. */
 	struct row {
 		added_machine added;       /* file empty where only the core has it */
+		QString       host;        /* another host's, ssh://..., "" the window's own core's */
 		QString       id;          /* the run's id, by the CLI's rule */
 		QString       resolved;    /* `hull plan --resolved`'s line */
 		QString       explain;     /* `hull plan --explain`'s, or why not */
@@ -108,7 +111,11 @@ private:
 	void edit_settings();
 	void remove_machine();
 	void clone_machine();
-	void power_off(const QString &id);
+	void power_off(const QString &id, const QString &host);
+	void refresh_hosts(bool again);
+	void show_core_state();
+	void ask_hosts();
+	void open_host();
 	void export_appliance();
 	void show_snapshots();
 	void ask_add();
@@ -146,6 +153,15 @@ private:
 	QLineEdit      *segment_words;
 	int             ports_pending = 0;
 	QLabel         *core_state;
+	QString         core_says;      /* of the window's own core */
+	struct host_state {
+		core_request *asking = nullptr;
+		bool          answered = false;
+		int           machines = 0;
+		QString       silent;       /* why it did not answer */
+		qint64        again = 0;    /* when one that did not is asked next */
+	};
+	QHash<QString, host_state> hosts;
 	QTimer         *poll;
 	QAction        *new_action;
 	QAction        *game_action;
@@ -163,6 +179,7 @@ private:
 	QAction        *pause_action;
 	QAction        *resume_action;
 	QAction        *refresh_action;
+	QAction        *host_action;
 	QAction        *terminal_action;
 	QAction        *commit_action;
 	QAction        *medium_action;

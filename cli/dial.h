@@ -29,6 +29,10 @@ int hull_dial_host(const hull_dial_target *remote);
  * HULL_SSH_CONTROL says (empty: none), kept 60 s past the last. */
 int hull_dial_host_child(const hull_dial_target *remote, pid_t *ssh_child);
 
+/* As hull_dial_host_child(), for a host asked in the background: nothing
+ * prompts, and what ssh says goes to `said`, a descriptor to read. */
+int hull_dial_host_quiet(const hull_dial_target *remote, pid_t *ssh_child, int *said);
+
 /* `hull ARGV...` run on the far host, by ssh, in place of this process:
  * its output and status are the far command's. For the store commands,
  * whose arguments are refs and not files of this side. Returns only

@@ -104,6 +104,8 @@ core_request::core_request(QObject *parent) : QObject(parent)
 core_request::~core_request()
 {
 	delete notifier;
+	if (said >= 0)
+		close(said);
 	if (wire != nullptr) {
 		hull_wire_close(wire);
 		delete wire;
@@ -111,7 +113,7 @@ core_request::~core_request()
 }
 
 core_request *core_request::send(QObject *parent, const char *type, const QString &machine,
-                                 const QByteArray &rest, int timeout_ms)
+                                 const QByteArray &rest, int timeout_ms, const QString &host)
 {
 	core_request *request = new core_request(parent);
 	hull_msg      m = {};
@@ -119,7 +121,20 @@ core_request *core_request::send(QObject *parent, const char *type, const QStrin
 	int           fd;
 
 	reap_ssh();
-	fd = remote_url.isEmpty() ? dial_core() : hull_dial_host_child(&remote_target, &ssh);
+	if (host.isEmpty()) {
+		fd = remote_url.isEmpty() ? dial_core() : hull_dial_host_child(&remote_target, &ssh);
+	} else {
+		hull_dial_target target;
+		char             why[1200];
+
+		if (hull_dial_parse(host.toUtf8().constData(), &target, why, sizeof why) != 0) {
+			const QString reason = QString::fromUtf8(why);
+
+			QTimer::singleShot(0, request, [request, reason]() { request->end(lost, reason); });
+			return request;
+		}
+		fd = hull_dial_host_quiet(&target, &ssh, &request->said);
+	}
 	if (ssh > 0)
 		ssh_children << ssh;
 
@@ -191,6 +206,19 @@ void core_request::end(outcome how, const QString &reason)
 		notifier->setEnabled(false);
 	if (deadline != nullptr)
 		deadline->stop();
+	/* A host not reached: why is ssh's to say, or the far shell's. */
+	if (how == lost && !greeted && said >= 0) {
+		char          words[2048];
+		const ssize_t n = read(said, words, sizeof words);
+		const QString last = n > 0 ? QString::fromUtf8(words, n).trimmed().section(QLatin1Char('\n'), -1).trimmed()
+		                           : QString();
+
+		if (!last.isEmpty()) {
+			emit finished(how, last);
+			deleteLater();
+			return;
+		}
+	}
 	emit finished(how, reason);
 	deleteLater();
 }

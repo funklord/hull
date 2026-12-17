@@ -256,7 +256,7 @@ int main(int argc, char **argv)
 
 		/* As --snapshot waits: the plans run, and a list asked after. */
 		QObject::connect(wait, &QTimer::timeout, &window, [&window, wait, &waited, file, settle]() {
-			bool busy = false;
+			bool busy = window.asking_hosts();
 
 			for (QProcess *p : window.findChildren<QProcess *>())
 				busy = busy || p->state() != QProcess::NotRunning;
@@ -292,7 +292,7 @@ int main(int argc, char **argv)
 		int     waited = 0;
 
 		QObject::connect(wait, &QTimer::timeout, &window, [&window, wait, &waited, cols, rows]() {
-			bool busy = false;
+			bool busy = window.asking_hosts();
 
 			for (QProcess *p : window.findChildren<QProcess *>())
 				busy = busy || p->state() != QProcess::NotRunning;

@@ -103,6 +103,12 @@ static QString core_word()
 	return QStringLiteral("core on ") + host.section(QLatin1Char('/'), 0, 0);
 }
 
+/* A machine as it is said: "web", or "web on nas" for another host's. */
+static QString machine_word(const QString &id, const QString &host)
+{
+	return host.isEmpty() ? id : QStringLiteral("%1 on %2").arg(id, host_word(host));
+}
+
 static bool on_terminal()
 {
 	return QGuiApplication::platformName() == QStringLiteral("offscreen");
@@ -122,11 +128,12 @@ main_window::main_window(const QString &hull_program, QWidget *parent)
 	}
 
 	tree = new QTreeWidget;
-	tree->setColumnCount(3);
+	tree->setColumnCount(4);
 	tree->setHeaderLabels({ QStringLiteral("Machine"), QStringLiteral("State"),
-	                        QStringLiteral("Backend") });
+	                        QStringLiteral("Backend"), tr("Host") });
 	tree->setRootIsDecorated(false);
 	tree->setUniformRowHeights(true);
+	tree->header()->moveSection(3, 2);
 	tree->header()->setStretchLastSection(true);
 	/* Its three columns whole beside details that do not wrap, which
 	 * would otherwise take the width: about 36 characters, cells under
@@ -218,11 +225,13 @@ main_window::main_window(const QString &hull_program, QWidget *parent)
 	poll = new QTimer(this);
 	connect(poll, &QTimer::timeout, this, [this]() {
 		refresh();
+		refresh_hosts(false);
 		ask_stats();
 		ask_ports();
 	});
 	poll->start(2000);
 	refresh();
+	refresh_hosts(true);
 }
 
 main_window::~main_window()
@@ -374,7 +383,15 @@ void main_window::build_actions()
 			if (!rows[i].added.file.isEmpty())
 				plan_of(i);
 		refresh();
+		refresh_hosts(true);
 	});
+	host_action = new QAction(tr("Open Its Host"), this);
+	host_action->setToolTip(tr("Another host's machine: a window on that host's hull, with its images, "
+	                           "pools and everything else: hull-gui -H URL"));
+	connect(host_action, &QAction::triggered, this, &main_window::open_host);
+	QAction *hosts_action = new QAction(tr("Other Hosts..."), this);
+	hosts_action->setToolTip(tr("Hosts whose machines are listed beside this one's, over your ssh"));
+	connect(hosts_action, &QAction::triggered, this, &main_window::ask_hosts);
 	QAction *quit = new QAction(QStringLiteral("Quit"), this);
 	quit->setShortcut(QKeySequence(QStringLiteral("Ctrl+Q")));
 	connect(quit, &QAction::triggered, this, &QWidget::close);
@@ -406,6 +423,8 @@ void main_window::build_actions()
 	machine->addAction(screenshot_action);
 	machine->addAction(install_action);
 	machine->addSeparator();
+	machine->addAction(hosts_action);
+	machine->addAction(host_action);
 	machine->addAction(refresh_action);
 	machine->addSeparator();
 	machine->addAction(quit);
@@ -431,6 +450,7 @@ void main_window::build_actions()
 	context->addAction(clone_action);
 	context->addAction(remove_action);
 	context->addSeparator();
+	context->addAction(host_action);
 	context->addAction(refresh_action);
 	tree->setContextMenuPolicy(Qt::CustomContextMenu);
 	connect(tree, &QWidget::customContextMenuRequested, this, [this, context](const QPoint &at) {
@@ -451,6 +471,8 @@ void main_window::build_actions()
 			start_action->trigger();
 		else if (screen_action->isEnabled())
 			screen_action->trigger();
+		else if (host_action->isEnabled())
+			host_action->trigger();
 	});
 
 	QMenu   *store = menuBar()->addMenu(QStringLiteral("&Store"));
@@ -558,7 +580,7 @@ int main_window::current() const
  * rebuild -- the core's list answered, a plan merged -- so an index into
  * them names whichever machine is there now, and the selection jumped
  * to another (measured 2026-12-01: --select scr-k showed scr-v). */
-enum { role_file = Qt::UserRole + 1, role_name, role_id };
+enum { role_file = Qt::UserRole + 1, role_name, role_id, role_host };
 
 void main_window::rebuild()
 {
@@ -566,6 +588,7 @@ void main_window::rebuild()
 	const QString    keep_file = was != nullptr ? was->data(0, role_file).toString() : QString();
 	const QString    keep_name = was != nullptr ? was->data(0, role_name).toString() : QString();
 	const QString    keep_id = was != nullptr ? was->data(0, role_id).toString() : QString();
+	const QString    keep_host = was != nullptr ? was->data(0, role_host).toString() : QString();
 	QTreeWidgetItem *select = nullptr;
 
 	tree->blockSignals(true);
@@ -573,6 +596,7 @@ void main_window::rebuild()
 	for (int i = 0; i < rows.size(); i++) {
 		const row &r = rows[i];
 		QString    state = r.is_held ? r.held.state :
+		                   !r.host.isEmpty() ? tr("no answer") :
 		                   r.saved ? QStringLiteral("saved") : QStringLiteral("stopped");
 		QString    backend;
 
@@ -593,11 +617,13 @@ void main_window::rebuild()
 				          QStringLiteral(")");
 		}
 		QTreeWidgetItem *item = new QTreeWidgetItem(
-		    { r.id.isEmpty() ? QFileInfo(r.added.file).fileName() : r.id, state, backend });
+		    { r.id.isEmpty() ? QFileInfo(r.added.file).fileName() : r.id, state, backend,
+		      host_word(r.host) });
 		item->setData(0, Qt::UserRole, i);
 		item->setData(0, role_file, r.added.file);
 		item->setData(0, role_name, r.added.name);
 		item->setData(0, role_id, r.id);
+		item->setData(0, role_host, r.host);
 		/* Its kind by its class, its state as a dot, as VirtualBox's list
 		 * marks each machine running, paused or off. On a desktop: a
 		 * terminal's cell is worth more than a picture. */
@@ -614,13 +640,13 @@ void main_window::rebuild()
 			                             kind));
 			item->setIcon(1, state_icon(state));
 		}
-		item->setToolTip(0, r.added.file.isEmpty() ? QStringLiteral("held by the core")
+		item->setToolTip(0, r.added.file.isEmpty() ? machine_word(QStringLiteral("held by the core"), r.host)
 		                                          : r.added.file);
 		tree->addTopLevelItem(item);
 		/* By its file and name; one the core alone held, by its id -- a
 		 * row of the core's own first, else the added one it merged into. */
 		if ((!keep_file.isEmpty() && r.added.file == keep_file && r.added.name == keep_name) ||
-		    (keep_file.isEmpty() && !keep_id.isEmpty() && r.id == keep_id &&
+		    (keep_file.isEmpty() && !keep_id.isEmpty() && r.id == keep_id && r.host == keep_host &&
 		     (select == nullptr || r.added.file.isEmpty())))
 			select = item;
 		if (!wanted.isEmpty() && r.id == wanted) {
@@ -628,14 +654,21 @@ void main_window::rebuild()
 			wanted.clear();
 		}
 	}
-	for (int c = 0; c < 2; c++)
-		tree->resizeColumnToContents(c);
+	/* Where other hosts are listed, which one is beside the state, and
+	 * the list wide enough to show it. */
+	tree->setColumnHidden(3, hosts.isEmpty());
+	tree->setMinimumWidth(tree->fontMetrics().horizontalAdvance(
+	    QString(hosts.isEmpty() || on_terminal() ? 36 : 46, QLatin1Char('x'))));
+	for (int c : { 0, 1, 3 })
+		if (!tree->isColumnHidden(c))
+			tree->resizeColumnToContents(c);
 	if (select == nullptr && tree->topLevelItemCount() > 0)
 		select = tree->topLevelItem(0);
 	tree->setCurrentItem(select);
 	tree->blockSignals(false);
 	if (was == nullptr || select == nullptr || select->data(0, role_file) != keep_file ||
-	    select->data(0, role_name) != keep_name || select->data(0, role_id) != keep_id)
+	    select->data(0, role_name) != keep_name || select->data(0, role_id) != keep_id ||
+	    select->data(0, role_host) != keep_host)
 		selected_changed();
 	else {
 		update_actions();
@@ -682,11 +715,15 @@ void main_window::refresh(std::function<void()> after)
 				next.append(r);
 			}
 		}
+		for (const row &r : rows)
+			if (!r.host.isEmpty())
+				next.append(r);
 		rows = next;
-		core_state->setText(QStringLiteral("%1: %2 machine%3")
-		                        .arg(core_word())
-		                        .arg(held.size())
-		                        .arg(held.size() == 1 ? QString() : QStringLiteral("s")));
+		core_says = QStringLiteral("%1: %2 machine%3")
+		                .arg(core_word())
+		                .arg(held.size())
+		                .arg(held.size() == 1 ? QString() : QStringLiteral("s"));
+		show_core_state();
 		rebuild();
 	});
 	connect(request, &core_request::finished, this,
@@ -696,20 +733,161 @@ void main_window::refresh(std::function<void()> after)
 			        bool changed = false;
 
 			        for (int i = rows.size() - 1; i >= 0; i--) {
+				        if (!rows[i].host.isEmpty())
+					        continue;
 				        changed = changed || rows[i].is_held;
 				        rows[i].is_held = false;
 				        if (rows[i].added.file.isEmpty())
 					        rows.removeAt(i);
 			        }
-			        core_state->setText(core_word() + QStringLiteral(": not running"));
+			        core_says = core_word() + QStringLiteral(": not running");
+			        show_core_state();
 			        if (changed)
 				        rebuild();
 		        } else if (how != core_request::done) {
-			        core_state->setText(core_word() + QStringLiteral(": ") + reason);
+			        core_says = core_word() + QStringLiteral(": ") + reason;
+			        show_core_state();
 		        }
 		        if (after)
 			        after();
 	        });
+}
+
+bool main_window::asking_hosts() const
+{
+	for (const QString &host : other_hosts())
+		if (!hosts.value(host).answered && hosts.value(host).silent.isEmpty())
+			return true;
+	return false;
+}
+
+/* The window's own core, then each other host: how many machines, or
+ * that it did not answer, the reason in the tooltip. */
+void main_window::show_core_state()
+{
+	QStringList words { core_says };
+	QStringList whys;
+
+	for (const QString &host : other_hosts()) {
+		const host_state state = hosts.value(host);
+
+		if (!state.silent.isEmpty()) {
+			words << tr("%1: no answer").arg(host_word(host));
+			whys << QStringLiteral("%1: %2").arg(host_word(host), state.silent);
+		} else if (state.answered) {
+			words << QStringLiteral("%1: %2").arg(host_word(host)).arg(state.machines);
+		} else {
+			words << tr("%1: asked").arg(host_word(host));
+		}
+	}
+	core_state->setText(words.join(QStringLiteral("; ")));
+	core_state->setToolTip(whys.join(QLatin1Char('\n')));
+}
+
+/* Each other host's core asked what it holds, but one still answering the
+ * last time, and one that did not answer half a minute later or on
+ * Refresh (`again`): a host that is off holds up no other. Its machines
+ * stay listed while it is silent, with nothing to press. */
+void main_window::refresh_hosts(bool again)
+{
+	const QStringList wanted_hosts = other_hosts();
+	bool              gone = false;
+
+	for (const QString &host : hosts.keys()) {
+		if (wanted_hosts.contains(host))
+			continue;
+		if (core_request *request = hosts.take(host).asking) {
+			request->disconnect(this);
+			request->deleteLater();
+		}
+		for (int i = rows.size() - 1; i >= 0; i--)
+			if (rows[i].host == host)
+				rows.removeAt(i);
+		gone = true;
+	}
+	if (gone) {
+		rebuild();
+		show_core_state();
+	}
+	for (const QString &host : wanted_hosts) {
+		const bool  first = !hosts.contains(host);
+		host_state &state = hosts[host];
+
+		if (state.asking != nullptr || (!again && QDateTime::currentMSecsSinceEpoch() < state.again))
+			continue;
+		core_request *request = core_request::send(this, "(4:list", QString(), QByteArray(), 15000, host);
+
+		state.asking = request;
+		if (first)
+			show_core_state();
+		connect(request, &core_request::machines, this, [this, host](const QList<machine_row> &held) {
+			for (int i = rows.size() - 1; i >= 0; i--)
+				if (rows[i].host == host)
+					rows.removeAt(i);
+			for (const machine_row &m : held) {
+				row r;
+
+				r.host = host;
+				r.id = m.id;
+				r.held = m;
+				r.is_held = true;
+				rows.append(r);
+			}
+			hosts[host].answered = true;
+			hosts[host].machines = int(held.size());
+			rebuild();
+		});
+		connect(request, &core_request::finished, this,
+		        [this, host](core_request::outcome how, const QString &reason) {
+			        host_state &asked = hosts[host];
+
+			        asked.asking = nullptr;
+			        asked.silent = how == core_request::done ? QString() : reason;
+			        asked.again = how == core_request::done ? 0 : QDateTime::currentMSecsSinceEpoch() + 30000;
+			        if (how != core_request::done) {
+				        for (row &r : rows)
+					        if (r.host == host)
+						        r.is_held = false;
+				        rebuild();
+			        }
+			        show_core_state();
+		        });
+	}
+}
+
+void main_window::ask_hosts()
+{
+	QStringList words;
+	bool        ok = false;
+
+	for (const QString &host : other_hosts())
+		words << host_word(host);
+	const QString typed = QInputDialog::getText(
+	    this, tr("Other Hosts"),
+	    tr("Hosts whose machines are listed here too, as ssh names them, with a space between.\n"
+	       "Each needs hull, and a key ssh uses without asking:"),
+	    QLineEdit::Normal, words.join(QLatin1Char(' ')), &ok);
+
+	if (!ok)
+		return;
+	save_other_hosts(typed);
+	refresh_hosts(true);
+	rebuild();
+	show_core_state();
+}
+
+/* A window of its own on the selected machine's host, for what this one
+ * does not do from afar: screens, images, pools, a start. */
+void main_window::open_host()
+{
+	const int i = current();
+
+	if (i < 0 || i >= rows.size() || rows[i].host.isEmpty())
+		return;
+	if (QProcess::startDetached(QCoreApplication::applicationFilePath(),
+	                            { QStringLiteral("--hull"), hull, QStringLiteral("-H"), rows[i].host,
+	                              QStringLiteral("--select"), rows[i].id }))
+		say(tr("a window on %1").arg(host_word(rows[i].host)));
 }
 
 /*
@@ -892,11 +1070,12 @@ void main_window::update_screen_tab()
 	 * its id. */
 	/* A NES, a Mega Drive or an Apple II: played by its view, whatever
 	 * its address. */
+	const bool    far = i >= 0 && i < rows.size() && !rows[i].host.isEmpty();
 	const bool    nes = i >= 0 && i < rows.size() && rows[i].is_held &&
 	                    (rows[i].held.engine == QStringLiteral("nes") ||
 	                     rows[i].held.engine == QStringLiteral("genesis") ||
 	                     rows[i].held.engine == QStringLiteral("apple2"));
-	const bool    running = i >= 0 && i < rows.size() && rows[i].is_held &&
+	const bool    running = i >= 0 && i < rows.size() && rows[i].is_held && !far &&
 	                        state_live(rows[i].held.state) &&
 	                        (nes || !rows[i].held.address.isEmpty());
 	const QString id = running ? rows[i].id : QString();
@@ -908,7 +1087,8 @@ void main_window::update_screen_tab()
 	if (!showing || embedded != nullptr)
 		return;
 	if (!running) {
-		screen_note->setText(QStringLiteral("The machine is not running."));
+		screen_note->setText(far ? tr("On %1: Machine, then Open Its Host, is a window there.").arg(host_word(rows[i].host))
+		                         : QStringLiteral("The machine is not running."));
 		return;
 	}
 	/* A NES's game or an Apple II, by `hull exec ID -- view`: the
@@ -1011,7 +1191,11 @@ void main_window::update_actions()
 	 * its shutdown above all. An exited or stopped machine stays listed
 	 * until its run's frontend has gone, and there is nothing to stop. */
 	const bool held = state_live(state);
+	/* What reads or writes files of this side, or a screen, is for this
+	 * window's own core. */
+	const bool far = any && !rows[i].host.isEmpty();
 
+	host_action->setEnabled(far && !on_terminal());
 	remove_action->setEnabled(any && !rows[i].added.file.isEmpty());
 	clone_action->setEnabled(any && in_own_folder(rows[i].added.file) &&
 	                         rows[i].added.name.isEmpty() && !held && rows[i].run == nullptr);
@@ -1039,7 +1223,7 @@ void main_window::update_actions()
 	/* Stop asks the guest; one already stopping is past asking. */
 	stop_action->setEnabled(held && state != QStringLiteral("stopping"));
 	/* A running PC on qemu: its monitor saves the state. */
-	save_action->setEnabled(state == QStringLiteral("running") &&
+	save_action->setEnabled(state == QStringLiteral("running") && !far &&
 	                        rows[i].held.engine == QStringLiteral("qemu-pc"));
 	kill_action->setEnabled(held);
 	/* The engines with a power to cut (section 3.15): a vm's or emu's
@@ -1049,23 +1233,24 @@ void main_window::update_actions()
 	cut_action->setEnabled(held && cuttable.contains(rows[i].held.engine));
 	pause_action->setEnabled(state == QStringLiteral("running"));
 	resume_action->setEnabled(held && state == QStringLiteral("paused"));
-	terminal_action->setEnabled(state == QStringLiteral("running"));
+	terminal_action->setEnabled(state == QStringLiteral("running") && !(far && rows[i].held.machine_class != QStringLiteral("ns") &&
+	                              rows[i].held.machine_class != QStringLiteral("vm")));
 	/* Not where the engine keeps no tree of hull's -- a PC's disk, a
 	 * board's flash, a phone's images -- which `hull commit` refuses. */
 	static const QStringList treeless = { QStringLiteral("qemu-pc"), QStringLiteral("virtualbox-pc"),
 		                              QStringLiteral("86box"), QStringLiteral("board"),
 		                              QStringLiteral("android-emulator"), QStringLiteral("cuttlefish"),
 		                              QStringLiteral("android-device") };
-	commit_action->setEnabled(state == QStringLiteral("running") &&
+	commit_action->setEnabled(state == QStringLiteral("running") && !far &&
 	                          !treeless.contains(rows[i].held.engine));
-	medium_action->setEnabled(state == QStringLiteral("running") &&
+	medium_action->setEnabled(state == QStringLiteral("running") && !far &&
 	                          rows[i].held.engine == QStringLiteral("qemu-pc"));
-	screen_action->setEnabled(state == QStringLiteral("running") && !rows[i].held.address.isEmpty());
+	screen_action->setEnabled(state == QStringLiteral("running") && !far && !rows[i].held.address.isEmpty());
 	keys_action->setEnabled(medium_action->isEnabled());
 	screenshot_action->setEnabled(medium_action->isEnabled() ||
-	                              (state == QStringLiteral("running") &&
+	                              (state == QStringLiteral("running") && !far &&
 	                               rows[i].held.machine_class == QStringLiteral("mobile")));
-	install_action->setEnabled(state == QStringLiteral("running") &&
+	install_action->setEnabled(state == QStringLiteral("running") && !far &&
 	                           rows[i].held.machine_class == QStringLiteral("mobile"));
 }
 
@@ -1142,6 +1327,7 @@ void main_window::show_details()
 	}
 	section("General");
 	line("Name", r.id);
+	line("Host", host_word(r.host));
 	if (r.is_held)
 		line("Engine", r.held.engine + QStringLiteral(" (") + r.held.machine_class +
 		               QLatin1Char(')'));
@@ -1162,7 +1348,8 @@ void main_window::show_details()
 		line("File", r.added.file.startsWith(home) ? QStringLiteral("~/") + r.added.file.mid(home.size())
 		                                           : r.added.file);
 	}
-	line("State", r.is_held ? r.held.state : QStringLiteral("stopped"));
+	line("State", r.is_held ? r.held.state : r.host.isEmpty() ? QStringLiteral("stopped")
+	                                                          : hosts.value(r.host).silent);
 	if (r.is_held) {
 		line("Address", r.held.address);
 		line("Arch", r.held.arch);
@@ -1296,7 +1483,7 @@ void main_window::show_details()
 		for (const QString &l : explain.trimmed().split(QLatin1Char('\n')))
 			text += QStringLiteral("  ") + l + QLatin1Char('\n');
 	}
-	if (r.added.file.isEmpty())
+	if (r.added.file.isEmpty() && r.host.isEmpty())
 		text += QStringLiteral("\nStarted outside this window; add its hull.conf to start it "
 		                       "again from here.\n");
 	if (details->toPlainText() != text)
@@ -1334,7 +1521,7 @@ void main_window::follow_logs()
 	if (i < 0 || i >= rows.size() || !rows[i].is_held)
 		return;
 	logs_of = rows[i].id;
-	logs = core_request::send(this, "(4:logs", logs_of, QByteArray("(6:follow4:true)"), 0);
+	logs = core_request::send(this, "(4:logs", logs_of, QByteArray("(6:follow4:true)"), 0, rows[i].host);
 	connect(logs, &core_request::output, this, [this](int, const QByteArray &bytes) {
 		output->moveCursor(QTextCursor::End);
 		output->insertPlainText(QString::fromUtf8(bytes));
@@ -1361,14 +1548,15 @@ void main_window::ask_stats()
 		return;
 	}
 	const QString id = rows[i].id;
-	core_request *request = core_request::send(this, "(5:stats", id, QByteArray(), 5000);
+	const QString host = rows[i].host;
+	core_request *request = core_request::send(this, "(5:stats", id, QByteArray(), host.isEmpty() ? 5000 : 15000, host);
 
-	connect(request, &core_request::stats, this, [this, id](qint64 cpu, qint64 io, qint64 memory) {
+	connect(request, &core_request::stats, this, [this, id, host](qint64 cpu, qint64 io, qint64 memory) {
 		const int       now_i = current();
 		struct timespec now;
 		QString         rate;
 
-		if (now_i < 0 || now_i >= rows.size() || rows[now_i].id != id)
+		if (now_i < 0 || now_i >= rows.size() || rows[now_i].id != id || rows[now_i].host != host)
 			return;
 		clock_gettime(CLOCK_MONOTONIC, &now);
 		const qint64 at = (qint64)now.tv_sec * 1000000 + now.tv_nsec / 1000;
@@ -2143,16 +2331,18 @@ void main_window::stop()
 
 	if (i < 0 || i >= rows.size() || !rows[i].is_held)
 		return;
-	const QString id = rows[i].id;
+	const QString machine = rows[i].id;
+	const QString host = rows[i].host;
+	const QString id = machine_word(machine, host);
 	/* -1: the machine's own grace, as `hull stop` without --timeout. */
 	QPointer<core_request> request =
-	    core_request::send(this, "(4:stop", id, QByteArray("(10:timeout_ms2:-1)"), 0);
+	    core_request::send(this, "(4:stop", machine, QByteArray("(10:timeout_ms2:-1)"), 0, host);
 	/* Stop is the guest's to act on -- a PC's power button, a workload's
 	 * TERM -- and its grace can be minutes, so a stop still waiting after
 	 * a moment says so, and offers Power Off, which does not wait; the
 	 * question goes when the machine does. */
 	say(QStringLiteral("stopping %1").arg(id));
-	QTimer::singleShot(stop_patience_ms, this, [this, id, request]() {
+	QTimer::singleShot(stop_patience_ms, this, [this, id, machine, host, request]() {
 		if (request.isNull())
 			return;
 		QMessageBox *box = new QMessageBox(QMessageBox::Question, QStringLiteral("Stop"),
@@ -2167,9 +2357,9 @@ void main_window::stop()
 		box->setAttribute(Qt::WA_DeleteOnClose);
 		box->setDefaultButton(off);
 		say(QStringLiteral("%1: waiting for its guest to stop").arg(id));
-		connect(box, &QMessageBox::buttonClicked, this, [this, id, off](QAbstractButton *button) {
+		connect(box, &QMessageBox::buttonClicked, this, [this, machine, host, off](QAbstractButton *button) {
 			if (button == off)
-				power_off(id);
+				power_off(machine, host);
 		});
 		connect(request.data(), &QObject::destroyed, box, &QWidget::close);
 		box->open();
@@ -2179,6 +2369,7 @@ void main_window::stop()
 		        say(how == core_request::done ? QStringLiteral("%1 stopped").arg(id)
 		                                      : QStringLiteral("%1: %2").arg(id, reason));
 		        refresh();
+		        refresh_hosts(false);
 	        });
 }
 
@@ -2219,20 +2410,22 @@ void main_window::kill_machine()
 
 	if (i < 0 || i >= rows.size() || !rows[i].is_held)
 		return;
-	power_off(rows[i].id);
+	power_off(rows[i].id, rows[i].host);
 }
 
 /* KILL, the plug pulled: the workload, or a PC's emulator, at once. */
-void main_window::power_off(const QString &id)
+void main_window::power_off(const QString &machine, const QString &host)
 {
+	const QString id = machine_word(machine, host);
 	core_request *request =
-	    core_request::send(this, "(4:kill", id, QByteArray("(6:signal4:KILL)"), 10000);
+	    core_request::send(this, "(4:kill", machine, QByteArray("(6:signal4:KILL)"), 10000, host);
 
 	connect(request, &core_request::finished, this,
 	        [this, id](core_request::outcome how, const QString &reason) {
 		        say(how == core_request::done ? QStringLiteral("%1 powered off").arg(id)
 		                                      : QStringLiteral("%1: %2").arg(id, reason));
 		        refresh();
+		        refresh_hosts(false);
 	        });
 }
 
@@ -2245,14 +2438,17 @@ void main_window::cut_power()
 
 	if (i < 0 || i >= rows.size() || !rows[i].is_held)
 		return;
-	const QString id = rows[i].id;
-	core_request *request = core_request::send(this, "(3:cut", id, QByteArray(), 10000);
+	const QString machine = rows[i].id;
+	const QString host = rows[i].host;
+	const QString id = machine_word(machine, host);
+	core_request *request = core_request::send(this, "(3:cut", machine, QByteArray(), 10000, host);
 
 	connect(request, &core_request::finished, this,
 	        [this, id](core_request::outcome how, const QString &reason) {
 		        say(how == core_request::done ? QStringLiteral("%1's power cut").arg(id)
 		                                      : QStringLiteral("%1: %2").arg(id, reason));
 		        refresh();
+		        refresh_hosts(false);
 	        });
 }
 
@@ -2262,9 +2458,11 @@ void main_window::pause_machine(bool paused)
 
 	if (i < 0 || i >= rows.size() || !rows[i].is_held)
 		return;
-	const QString id = rows[i].id;
+	const QString machine = rows[i].id;
+	const QString host = rows[i].host;
+	const QString id = machine_word(machine, host);
 	core_request *request =
-	    core_request::send(this, paused ? "(5:pause" : "(7:unpause", id, QByteArray(), 10000);
+	    core_request::send(this, paused ? "(5:pause" : "(7:unpause", machine, QByteArray(), 10000, host);
 
 	connect(request, &core_request::finished, this,
 	        [this, id, paused](core_request::outcome how, const QString &reason) {
@@ -2273,6 +2471,7 @@ void main_window::pause_machine(bool paused)
 		                                                         : QStringLiteral("resumed"))
 		                : QStringLiteral("%1: %2").arg(id, reason));
 		        refresh();
+		        refresh_hosts(false);
 	        });
 }
 
@@ -2541,10 +2740,10 @@ void main_window::open_terminal()
 	}
 	const QString script =
 	    (played ? QStringLiteral("\"$2\" --hull \"$0\" --tui --play \"$1\"")
-	            : QStringLiteral("\"$0\" exec -t \"$1\" /bin/sh")) +
+	            : QStringLiteral("\"$0\" ${3:+-H \"$3\"} exec -t \"$1\" /bin/sh")) +
 	    QStringLiteral(" || { echo; echo 'press Enter to close'; read x; }");
 	const QStringList shell = { QStringLiteral("/bin/sh"), QStringLiteral("-c"), script, hull, id,
-		                    QCoreApplication::applicationFilePath() };
+		                    QCoreApplication::applicationFilePath(), rows[i].host };
 
 	if (on_terminal()) {
 #ifdef HULL_QTTY
@@ -2565,7 +2764,7 @@ void main_window::open_terminal()
 		const QString found = QStandardPaths::findExecutable(candidate);
 
 		if (!found.isEmpty() && QProcess::startDetached(found, QStringList{ QStringLiteral("-e") } + shell)) {
-			say(QStringLiteral("a terminal on %1").arg(id));
+			say(QStringLiteral("a terminal on %1").arg(machine_word(id, rows[i].host)));
 			return;
 		}
 	}

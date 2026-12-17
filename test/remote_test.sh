@@ -259,6 +259,23 @@ if [ -n "$gui" ] && [ -x "$gui" ]; then
 	cases=$((cases + 1))
 	printf '%s\n' "$out" | grep -q "core on 127.0.0.1:$port: 1 machine" ||
 		fail 'and names the far host in its status bar' "$out"
+	# A window on this side's own core, told of the far host and of one
+	# nobody is at: the machine listed with its host, its state and its
+	# details, the silent host said, and Power Off reaching the far core.
+	mkdir -p "$root/hosthome/.config/hull"
+	printf '[runs]\nhosts=127.0.0.1:%s 127.0.0.1:1\n' "$port" > "$root/hosthome/.config/hull/hull-gui.conf"
+	HOME=$root/hosthome XDG_CONFIG_HOME=$root/hosthome/.config timeout 90 python3 -I "$(dirname "$0")/gui_keys.py" \
+		"$gui" "$hull" "$root/here" "$root/hosts.txt" "b''" "b''" > /dev/null 2>&1
+	cases=$((cases + 3))
+	grep -Eq "$id .*running.*127.0.0.1:$port" "$root/hosts.txt" ||
+		fail "hull-gui lists another host's machine $id beside its own" "$(tr -s ' ' < "$root/hosts.txt" | tail -40)"
+	grep -q "127.0.0.1:$port: 1; 127.0.0.1:1: no answer" "$root/hosts.txt" ||
+		fail 'and says how many each host has, and which did not answer' "$(tr -s ' ' < "$root/hosts.txt" | tail -5)"
+	HOME=$root/hosthome XDG_CONFIG_HOME=$root/hosthome/.config timeout 90 python3 -I "$(dirname "$0")/gui_keys.py" \
+		"$gui" "$hull" "$root/here" "$root/hosts2.txt" "b''" "b'\\x14'" "b''" > /dev/null 2>&1
+	if timeout 20 "$hull" -H "$url" ps 2> /dev/null | grep -q running; then
+		fail "Stop in that window stops the far host's machine" "$(tr -s ' ' < "$root/hosts2.txt" | tail -40)"
+	fi
 	timeout 20 "$hull" -H "$url" stop --timeout 1 "$id" > /dev/null 2>&1
 	wait "$run"
 	# Start (Ctrl+S) on a file of this side, its tree there: the far

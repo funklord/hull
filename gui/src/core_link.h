@@ -52,10 +52,13 @@ public:
 	 * `rest` canonical entries, sorted around `machine` as the protocol
 	 * wants -- `follow` sorts before it, the rest after. The request
 	 * deletes itself after finished(); `timeout_ms` 0 waits for ever, as a
-	 * followed log does.
+	 * followed log does. `host` is another host's core, ssh://..., beside
+	 * the window's own: asked in the background, so nothing prompts, and
+	 * ssh's last word is the reason where it cannot be reached.
 	 */
 	static core_request *send(QObject *parent, const char *type, const QString &machine,
-	                          const QByteArray &rest, int timeout_ms = 10000);
+	                          const QByteArray &rest, int timeout_ms = 10000,
+	                          const QString &host = QString());
 
 	~core_request() override;
 
@@ -82,6 +85,7 @@ private:
 	bool take(const void *body);
 
 	hull_wire       *wire = nullptr;
+	int              said = -1;  /* what another host's ssh says */
 	QSocketNotifier *notifier = nullptr;
 	QTimer          *deadline = nullptr;
 	bool             greeted = false;

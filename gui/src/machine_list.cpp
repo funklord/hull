@@ -60,6 +60,34 @@ void save_added(const QList<added_machine> &list)
 	s.sync();
 }
 
+/* The key is the Runs window's, where the hosts were first asked for. */
+QStringList other_hosts()
+{
+	QStringList all;
+
+	for (QString host : settings().value(QStringLiteral("runs/hosts")).toString().split(QLatin1Char(' '), Qt::SkipEmptyParts)) {
+		if (!host.startsWith(QStringLiteral("ssh://")))
+			host.prepend(QStringLiteral("ssh://"));
+		if (!all.contains(host))
+			all << host;
+	}
+	return all;
+}
+
+void save_other_hosts(const QString &typed)
+{
+	if (typed.simplified().isEmpty())
+		settings().remove(QStringLiteral("runs/hosts"));
+	else
+		settings().setValue(QStringLiteral("runs/hosts"), typed.simplified());
+	settings().sync();
+}
+
+QString host_word(const QString &host)
+{
+	return host.mid(host.startsWith(QStringLiteral("ssh://")) ? 6 : 0);
+}
+
 /* --- Settings' editor ------------------------------------------------ */
 
 namespace {
