@@ -1098,7 +1098,7 @@ VKEY
 		mkdir -p "$dir/ic-a/.trinity/share/config" "$dir/ic-b"
 		printf '[Icons]\nTheme=oxygen\n' > "$dir/ic-a/.trinity/share/config/kdeglobals"
 		for h in ic-a ic-b; do
-			HOME=$dir/$h XDG_CONFIG_HOME=$dir/$h/config XDG_CURRENT_DESKTOP=TDE HULL_THEME=light \
+			HOME=$dir/$h TDEHOME=$dir/$h/.trinity XDG_CONFIG_HOME=$dir/$h/config XDG_CURRENT_DESKTOP=TDE HULL_THEME=light \
 				timeout 60 xvfb-run -a -s '-screen 0 1280x800x24' env QT_QPA_PLATFORM=xcb \
 				"$gui" --hull "$hull" --gui --picture "$dir/$h.png" > /dev/null 2>&1
 		done

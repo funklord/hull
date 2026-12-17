@@ -1,84 +1,14 @@
 /*
- * icons.cpp -- see icons.h.
- *
- * Measured on TDE (Qt 6.8, xcb, no platform theme): Qt reports `hicolor`,
- * which holds application icons alone, so QIcon::fromTheme() came back
- * null for every action; with the theme TDE's kdeglobals names
- * (crystalsvg) they draw. hydra's theme.cpp does the same; a second
- * copy, which is what moves a piece into qtkit (harmonization.md).
+ * icons.cpp -- see icons.h. Which theme they come from is qtkit's to find
+ * (qtkit_icons.h), as it follows the desktop's colours.
  */
 
 #include "icons.h"
 
-#include <QDir>
-#include <QFile>
 #include <QHash>
 #include <QPainter>
 #include <QPainterPath>
 #include <QPixmap>
-#include <QSettings>
-#include <QStandardPaths>
-
-/* Can the theme draw an ordinary action icon? `hicolor` cannot. */
-static bool theme_draws()
-{
-	if (QIcon::themeName().isEmpty())
-		return false;
-	const QIcon probe = QIcon::fromTheme(QStringLiteral("document-open"));
-
-	return !probe.isNull() && !probe.availableSizes().isEmpty();
-}
-
-/* The theme a KDE 3 or TDE kdeglobals names in [Icons], "" for none. */
-static QString kdeglobals_theme()
-{
-	const QString home = QDir::homePath();
-
-	for (const QString &path : { home + QStringLiteral("/.trinity/share/config/kdeglobals"),
-	                             home + QStringLiteral("/.kde/share/config/kdeglobals") }) {
-		if (!QFile::exists(path))
-			continue;
-		QSettings file(path, QSettings::IniFormat);
-		const QString name = file.value(QStringLiteral("Icons/Theme")).toString();
-
-		if (!name.isEmpty())
-			return name;
-	}
-	return QString();
-}
-
-void icons_follow_desktop()
-{
-	QStringList paths = QIcon::themeSearchPaths();
-
-	/* Every XDG data directory's icons, which a Qt with no platform
-	 * plugin does not all search. */
-	for (const QString &dir : QStandardPaths::locateAll(QStandardPaths::GenericDataLocation,
-	                                                    QStringLiteral("icons"),
-	                                                    QStandardPaths::LocateDirectory))
-		if (!paths.contains(dir))
-			paths << dir;
-	for (const QString &dir : { QStringLiteral("/opt/trinity/share/icons"),
-	                            QDir::homePath() + QStringLiteral("/.icons") })
-		if (!paths.contains(dir) && QFile::exists(dir))
-			paths << dir;
-	if (paths != QIcon::themeSearchPaths())
-		QIcon::setThemeSearchPaths(paths);
-	if (theme_draws())
-		return;
-	QIcon::setFallbackThemeName(QStringLiteral("hicolor"));
-	/* Present is not usable: Adwaita is installed nearly everywhere and
-	 * carries symbolic icons alone, so each is set and asked. */
-	for (const QString &candidate : { kdeglobals_theme(), QStringLiteral("crystalsvg"),
-	                                  QStringLiteral("breeze"), QStringLiteral("oxygen") }) {
-		if (candidate.isEmpty())
-			continue;
-		QIcon::setThemeName(candidate);
-		if (theme_draws())
-			return;
-	}
-	QIcon::setThemeName(QString());
-}
 
 /* A plain glyph for `kind`, in the palette's text colour's grey. */
 static QIcon painted(const QString &kind)

@@ -26,7 +26,6 @@
 #include "core_link.h"
 #include "main_window.h"
 #include "play_view.h"
-#include "icons.h"
 
 #ifdef HULL_QTTY
 #include <qtty/qtty.h>
@@ -120,7 +119,6 @@ int main(int argc, char **argv)
 	 * overrides. A terminal has its own colours. */
 	if (!tui) {
 		qtkit_follow_desktop(application, "HULL_THEME");
-		icons_follow_desktop();
 	}
 	/* Whether qtty draws the window: offscreen alone does not say, as
 	 * --picture draws on it too. Read by what a cell cannot show. */

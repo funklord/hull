@@ -521,10 +521,11 @@ void main_window::build_actions()
 
 	QToolBar *bar = addToolBar(QStringLiteral("Machine"));
 	bar->setObjectName(QStringLiteral("machine"));
-	/* As VirtualBox's manager: each action its icon with its word under
-	 * it, Settings beside New and Add. */
-	bar->setToolButtonStyle(Qt::ToolButtonTextUnderIcon);
-	bar->setIconSize(QSize(24, 24));
+	/* One row, each action its icon with its word beside it, Settings
+	 * beside New and Add: under it, as VirtualBox's manager has it, the
+	 * bar was twice as tall as the desktop's own (the holder, 2026-12-17). */
+	bar->setToolButtonStyle(Qt::ToolButtonTextBesideIcon);
+	bar->setIconSize(QSize(22, 22));
 	bar->setMovable(false);
 	bar->addAction(new_action);
 	bar->addAction(game_action);

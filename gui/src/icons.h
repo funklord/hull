@@ -8,11 +8,6 @@
 #include <QIcon>
 #include <QString>
 
-/* The icon theme set where Qt's own draws nothing -- on TDE, where Qt
- * names `hicolor` and every toolbar icon is blank: the theme kdeglobals
- * names, else one installed that carries action icons. Once, at start. */
-void icons_follow_desktop();
-
 /* A freedesktop icon by `name`, else a painted `fallback`: "start",
  * "stop", "pause", "new", "add", "settings", "terminal", "screen",
  * "container", "computer", "board", "phone", "folder", "game", "disc". */
