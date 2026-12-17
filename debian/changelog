@@ -1,3 +1,17 @@
+hull (0.90-044) unstable; urgency=medium
+
+  * An ESP32 or ESP32-C3 joins a WiFi network of the file's naming, WPA2 too,
+    (wifi (ssid "S") (password "P")); an ESP32 sleeps and is woken by its timer
+    or a pin; standard firmware starts on an ESP32-C6. These want hull's build
+    of the emulator: make esp-qemu-lora install-esp-qemu in the source.
+  * hull exec ID -- pin N 0|1|off, and adc N LEVEL, drive a board's inputs.
+  * MIPS's Malta, malta and maltael, with firmware or with a Linux of its own;
+    (icount N) has a board's clock count its instructions.
+  * hull-gui is as compact as the desktop's own programs.
+  * A signal to a second console ends that one and not the first.
+
+ -- Nabeel Sowan <nabeel@vibes.se>  Thu, 17 Dec 2026 08:08:57 +0100
+
 hull (0.90-043) unstable; urgency=medium
 
   * /etc/init.d/hull gives each user named in /etc/hull/users a cgroup of
