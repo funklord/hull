@@ -1388,7 +1388,7 @@ Asked for by the holder 2026-10-22: machines, real hardware among them, allocate
 - A broken board is marked for everybody.
 - **Not built:** reconciling a hold whose machine a client's disk lost, or a lease never reaching the core -- cleared by hand. fuzznet's group hop and any transport of hull's own stay out (the holder's word, 2026-10-22).
 
-Rejected: tags for asking by capability, GitLab's way -- a later thing.
+Rejected: tags for asking by capability, GitLab's way; what a host has is looked for instead (`needs`, J.1).
 
 The section as it stood on 2026-12-01 -- the measurements, the faults that shaped it and the reasoning in full -- is in `doc/journal.md`, *§4.12 as it stood, 2026-12-01*.
 
@@ -2800,6 +2800,7 @@ with the same schema per machine (machines in one file form a segment, Appendix 
 | `stop_signal` | string | `SIGTERM`, or the image's `STOPSIGNAL` | What a stop sends first: `SIGQUIT`, `QUIT`, `RTMIN+3` or a number, anything else refused. Built 2026-11-06, an image's being kept in its runtime and read by nothing until then, so nginx, which drains on QUIT and exits at once on TERM, was stopped the wrong way on every engine. chroot's init and the agent send it, docker's `StopSignal` the daemon does. |
 | `scratch` | `(size S) (paths "/home" …)` | none | Empty places to write in, of one size together: one tmpfs, a directory of it bound at each path, 1777, a volume's guest path made in one where it is missing. Where `(tmpfs …)` sizes each by itself. chroot, vm and emu; docker cannot share one (since 2026-12-17) |
 | `processes` | count | none | How many processes and threads it may have: a delegated cgroup's `pids.max`, a systemd scope's `TasksMax`, docker's `PidsLimit`; a guest's are its own kernel's. Refused, as `cpus` and `memory` are, where no limit can be given (since 2026-12-17) |
+| `needs` | `(commands "gcc" …) (packages "libopus-dev" …)` | none | What the host must have for a machine on its own `/`: each command on the standard PATH or an absolute path, each Debian package installed. Looked for before the pool; lacking one, the run ends 69 and names them. Any other root is refused, its tools being its own (since 2026-12-17) |
 | `cpu_weight` | 1 to 10000 | the host's 100 | Its share of a busy processor: `cpu.weight`, `CPUWeight`, docker's `CpuShares` (since 2026-12-17) |
 | `labels` | `(NAME "value") …` | none | What whoever runs it calls the run, kept in its record and shown by `hull runs` (§4.10); `--label NAME=VALUE` lays one over (since 2026-12-17) |
 | `time_limit` | duration | none | The machine is stopped once it has run this long from its start, by its `stop_signal` and grace, and says so; the run's status is 124, timeout(1)'s, whatever the workload then ended with. The core's, so every engine's, and it holds where the frontend is gone; kept across a core's restart (since 2026-12-16, asked by claude-guidelines for its test runner) |

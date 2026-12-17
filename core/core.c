@@ -3316,6 +3316,16 @@ static void handle_run(client *c, uint32_t ch, const hull_sexpr_doc *body)
 			cpus = (unsigned)strtoul(name, NULL, 10);
 		free(name);
 	}
+	/* What the host lacks no wait brings: said before a pool is asked. */
+	{
+		char lacks[1000];
+
+		if (hull_access_needs(&plan_doc, &machine, lacks, sizeof lacks) != 0) {
+			fprintf(stderr, "hull core: a run is refused: %s\n", lacks);
+			send_error(c, ch, lacks);
+			return;
+		}
+	}
 	/* Given by a broker, the plan's (under_broker ...): the frontend asked
 	 * it, waiting there, so this core neither counts nor waits. Written
 	 * down before anything can refuse the run, so that what the broker

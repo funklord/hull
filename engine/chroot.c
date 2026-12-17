@@ -5393,6 +5393,8 @@ static const hull_cap_entry entries[] = {
 	  "a systemd scope's TasksMax, or a delegated cgroup's pids.max", NULL },
 	{ "cpu_weight",             HULL_SUP_NATIVE,
 	  "a systemd scope's CPUWeight, or a delegated cgroup's cpu.weight", NULL },
+	{ "needs",                  HULL_SUP_NATIVE,
+	  "looked for on the host before the run takes its place in a pool", NULL },
 	{ "scratch",                HULL_SUP_NATIVE,
 	  "one tmpfs, a directory of it bound at each place, its size theirs together", NULL },
 	{ "ssh",                    HULL_SUP_NATIVE,

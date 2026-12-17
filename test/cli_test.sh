@@ -2919,6 +2919,21 @@ if grep -q "^$(id -un):" /etc/subuid 2> /dev/null && command -v newuidmap > /dev
 	from_root 0 "^read= *0 +$(id -u) +1\$" -f "$root/strangerro.conf"
 	from_root 0 "^read= *2000 +$(id -u) +1\$" -f "$root/strangerrw.conf"
 fi
+# (needs ...): what the host must have for a run on its own /, 69 with what
+# it lacks, by kind; with any other root, whose tools are its own, refused.
+needs() { printf '(machine (source "%s") (hostname "needs") (network none) (security (readonly_root true)) (needs %s) (command "/bin/echo" "ran"))\n' "$1" "$2" > "$root/needs.conf"; }
+needs dir:/ '(commands "sh" "/etc/passwd")'
+from_root 0 '^ran$' -f "$root/needs.conf"
+needs dir:/ '(commands "sh" "no-such-command" "/no/file")'
+from_root 69 '^hull: [^ ]+ lacks what the run needs: commands no-such-command /no/file$' -f "$root/needs.conf"
+if [ -e /var/lib/dpkg/status ]; then
+	needs dir:/ '(commands "no-such-command") (packages "dpkg" "no-such-package")'
+	from_root 69 'lacks what the run needs: commands no-such-command; packages no-such-package$' -f "$root/needs.conf"
+fi
+needs dir:/ '(packages "a;b")'
+from_root 125 'machine.needs.packages: must be a Debian package.s name' -f "$root/needs.conf"
+needs "dir:$(cd "$root/rootfs" && pwd)" '(commands "sh")'
+from_root 125 'is of the host.s tools' -f "$root/needs.conf"
 # (scratch ...): empty places of one size together, over the host's own
 # tree, a volume's path made in one; the third 3 MB does not fit in 8.
 printf '(machine (source "dir:/") (mutable direct) (hostname "scr") (network none) (security (readonly_root true)) (scratch (size "8M") (paths "/home" "/tmp" "/run")) (volumes (volume (host "%s") (guest "/home/kit") (mode ro))) (command "/bin/sh" "-c" "ls /home /run; ls /home/kit/probe; for d in /home /tmp /run; do head -c 3000000 /dev/zero > $d/f 2> /dev/null && echo fits $d; done; df -m /tmp | tail -1"))\n' \

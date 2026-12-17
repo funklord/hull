@@ -13,6 +13,7 @@
 #include <stdlib.h>
 #include <sys/mount.h>
 #include <sys/stat.h>
+#include <sys/utsname.h>
 #include <sys/resource.h>
 #include <arpa/inet.h>
 #include <string.h>
@@ -892,6 +893,125 @@ void hull_access_tmpfs(char *text, char *options, size_t cap)
 	if (size != NULL)
 		*size = '\0';
 	snprintf(options, cap, "mode=1777%s%s", size != NULL ? ",size=" : "", size != NULL ? size + 6 : "");
+}
+
+/* A command as a shell in the machine would find it, by the PATH hull
+ * gives one that has none of its own. */
+static int host_command(const char *name)
+{
+	static const char *const places[] = { "/usr/local/sbin", "/usr/local/bin", "/usr/sbin", "/usr/bin",
+	                                      "/sbin", "/bin" };
+	char path[4200];
+	struct stat st;
+
+	if (name[0] == '/')
+		return access(name, F_OK) == 0;
+	for (size_t i = 0u; i < sizeof places / sizeof *places; i++) {
+		snprintf(path, sizeof path, "%s/%s", places[i], name);
+		if (stat(path, &st) == 0 && S_ISREG(st.st_mode) && access(path, X_OK) == 0)
+			return 1;
+	}
+	return 0;
+}
+
+/* Marks in `have` each of the packages dpkg has installed, read from its
+ * own list: no process to wait for. 0, or -1 without such a list. */
+static int host_packages(char *const *names, unsigned count, uint8_t *have)
+{
+	FILE   *f = fopen("/var/lib/dpkg/status", "re");
+	char   *line = NULL;
+	size_t  cap = 0u;
+	ssize_t got;
+	int     at = -1;
+
+	if (f == NULL)
+		return -1;
+	while ((got = getline(&line, &cap, f)) > 0) {
+		if (line[got - 1] == '\n')
+			line[got - 1] = '\0';
+		if (strncmp(line, "Package: ", 9u) == 0) {
+			at = -1;
+			for (unsigned i = 0u; i < count; i++)
+				if (strcmp(names[i], line + 9) == 0)
+					at = (int)i;
+		} else if (at >= 0 && strncmp(line, "Status: ", 8u) == 0) {
+			const char *last = strrchr(line, ' ');
+
+			if (strcmp(last, " installed") == 0)
+				have[at] = 1u;
+		}
+	}
+	free(line);
+	fclose(f);
+	return 0;
+}
+
+int hull_access_needs(const hull_sexpr_doc *doc, const hull_sexpr_form *machine, char *why, size_t cap)
+{
+	static const char *const kinds[] = { "commands", "packages" };
+	hull_sexpr_form needs;
+	struct utsname  host;
+	char            lacking[2][400] = { "", "" };
+	char           *source;
+
+	if (!hull_access_find(doc, machine, "needs", &needs))
+		return 0;
+	source = hull_access_value(doc, machine, "source");
+	{
+		struct stat here;
+		struct stat top;
+		int         own = source != NULL && strncmp(source, "dir:", 4u) == 0 &&
+		                  stat(source + 4, &here) == 0 && stat("/", &top) == 0 &&
+		                  here.st_dev == top.st_dev && here.st_ino == top.st_ino;
+
+		free(source);
+		if (!own) {
+			snprintf(why, cap, "(needs ...) is of the host's tools, which a machine has only on the "
+			         "host's own /, (source \"dir:/\")");
+			return -1;
+		}
+	}
+	for (unsigned k = 0u; k < 2u; k++) {
+		char            *names[64];
+		uint8_t          have[64] = { 0 };
+		unsigned         count = 0u;
+		hull_sexpr_form  list;
+		hull_sexpr_form  item;
+
+		if (!hull_access_find(doc, &needs, kinds[k], &list))
+			continue;
+		hull_sexpr_child(doc, &list, &item);
+		while (hull_sexpr_next(doc, &item, &item)) {
+			if (count == 64u) {
+				while (count > 0u)
+					free(names[--count]);
+				snprintf(why, cap, "(needs (%s ...)) names 64 at most", kinds[k]);
+				return -1;
+			}
+			if ((names[count] = hull_access_text(doc, &item)) != NULL)
+				count++;
+		}
+		if (k == 1u)
+			(void)host_packages(names, count, have);
+		for (unsigned i = 0u; i < count; i++) {
+			size_t length = strlen(lacking[k]);
+
+			if (k == 0u)
+				have[i] = (uint8_t)host_command(names[i]);
+			if (!have[i])
+				snprintf(lacking[k] + length, sizeof lacking[k] - length, " %s", names[i]);
+			free(names[i]);
+		}
+	}
+	if (lacking[0][0] == '\0' && lacking[1][0] == '\0')
+		return 0;
+	if (uname(&host) != 0)
+		snprintf(host.nodename, sizeof host.nodename, "this host");
+	snprintf(why, cap, "%s lacks what the run needs:%s%s%s%s%s", host.nodename,
+	         lacking[0][0] != '\0' ? " commands" : "", lacking[0],
+	         lacking[0][0] != '\0' && lacking[1][0] != '\0' ? ";" : "",
+	         lacking[1][0] != '\0' ? " packages" : "", lacking[1]);
+	return 1;
 }
 
 unsigned hull_access_scratch(const hull_sexpr_doc *doc, const hull_sexpr_form *machine,

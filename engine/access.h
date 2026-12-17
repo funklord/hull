@@ -25,6 +25,12 @@ int hull_access_left(const char *dir, char *out, size_t cap);
  * mount's options into `options`. */
 void hull_access_tmpfs(char *text, char *options, size_t cap);
 
+/* (needs (commands ...) (packages ...)): what of it this host lacks, in
+ * `why` as a sentence for a person: 1, or 0 where it has it all or
+ * nothing is asked. -1 with `why` where the machine's root is not the
+ * host's own /, whose tools it would not see. */
+int hull_access_needs(const hull_sexpr_doc *doc, const hull_sexpr_form *machine, char *why, size_t cap);
+
 /* (scratch (size S) (paths ...)): what it says, the paths `limit` at most
  * and theirs to free. How many, 0 where there is none; `size` the text. */
 #define HULL_MAX_SCRATCH 16u

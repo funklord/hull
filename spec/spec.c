@@ -608,6 +608,34 @@ static const key scratch_keys[] = {
 };
 static const schema scratch = TABLE(scratch_keys);
 
+/* A command's name, or an absolute path. */
+static const char *command_word(const uint8_t *text, uint32_t length)
+{
+	if (length != 0u && text[0] == '/')
+		return NULL;
+	for (uint32_t i = 0u; i < length; i++)
+		if (text[i] == '/' || text[i] <= ' ')
+			return "must be a command's name, or an absolute path";
+	return length != 0u ? NULL : "must be a command's name, or an absolute path";
+}
+
+/* A Debian package's name, as its policy has it. */
+static const char *package_name(const uint8_t *text, uint32_t length)
+{
+	for (uint32_t i = 0u; i < length; i++)
+		if (!((text[i] >= 'a' && text[i] <= 'z') || (text[i] >= '0' && text[i] <= '9') ||
+		      (i > 0u && (text[i] == '+' || text[i] == '-' || text[i] == '.'))))
+			return "must be a Debian package's name";
+	return length >= 2u ? NULL : "must be a Debian package's name";
+}
+
+/* (needs ...): what the host must have. */
+static const key needs_keys[] = {
+	{ .name = "commands", .type = STRINGS, .nonempty = 1, .value = command_word },
+	{ .name = "packages", .type = STRINGS, .nonempty = 1, .value = package_name },
+};
+static const schema needs = TABLE(needs_keys);
+
 /* J.3: what follows a secret's name. */
 static const key secret_keys[] = {
 	{ .name = "source", .type = STRING, .required = 1, .value = secret_source },
@@ -1035,6 +1063,8 @@ static const key machine_keys[] = {
 	/* What whoever runs it calls the run, kept in its record. */
 	{ .name = "labels",        .type = MAP, .names = env_name },
 	{ .name = "cpu_weight",    .type = COUNT },
+	/* What a run on the host's own / must find there. */
+	{ .name = "needs",         .type = RECORD, .record = &needs },
 	/* Serial lines (section 8, Lines), after wake so no key before
 	 * moves. */
 	{ .name = "lines",         .type = NAMES, .record = &line_record, .names = label },

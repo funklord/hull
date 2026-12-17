@@ -133,11 +133,13 @@ typedef struct report {
 } report;
 
 /* A run the core refused: 75, EX_TEMPFAIL, where its pool had no slot
- * within its wait, which a pipeline may try again (section 4.12); else
- * 125, as every refusal before it. The statuses are an interface. */
+ * within its wait, which a pipeline may try again (section 4.12); 69,
+ * EX_UNAVAILABLE, where the host has not what the run needs, which another
+ * may; else 125, as every refusal before it. The statuses are an interface. */
 static int refused_status(const char *reason)
 {
-	return strncmp(reason, "no slot of pool ", 16u) == 0 ? 75 : 125;
+	return strncmp(reason, "no slot of pool ", 16u) == 0 ? 75 :
+	       strstr(reason, " lacks what the run needs:") != NULL ? 69 : 125;
 }
 
 /* A run whose core could not be had: 69, EX_UNAVAILABLE, where that is

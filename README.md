@@ -1082,7 +1082,8 @@ The command's output, errors and status are `hull run`'s here, and where
 **The first host with room:** with a pool of the same name on each, its
 capacity what that host should carry at once, `--no-wait` ends a run 75
 where the pool is full, and a host that cannot be reached is 69 within
-about ten seconds, so a caller tries the next:
+about ten seconds, as is one without what the run's `(needs (commands
+"clang") (packages "libopus-dev"))` names, so a caller tries the next:
 
 ```
 for host in nas ml350; do
