@@ -4468,6 +4468,360 @@ index a15e32d..c18dc05 100644
  }
  
  
+diff --git a/hw/misc/esp32c6_lp.c b/hw/misc/esp32c6_lp.c
+index 5e70bcb..b11fa69 100644
+--- a/hw/misc/esp32c6_lp.c
++++ b/hw/misc/esp32c6_lp.c
+@@ -40,14 +40,6 @@ REG32(LP_AON_CPUCORE0_CFG,   0x1038)
+ #define LP_RTC_I2C_BASE  0x1800
+ #define LP_RTC_I2C_END   0x1900
+ 
+-/*
+- * The LP timer in the ESP32-C6 is sourced from a slow clock that runs at
+- * roughly 150 kHz (RTC_SLOW_CLK).  One tick therefore takes ~6667 ns
+- * (1 / 150 kHz). We approximate the counter from the QEMU virtual clock
+- * by dividing the elapsed time in ns by this period.
+- */
+-#define ESP32C6_LP_TIMER_TICK_NS 6667
+-
+ static void esp32c6_lp_reset_request(void *opaque, int n, int level)
+ {
+     ESP32C6LpState *s = ESP32C6_LP(opaque);
+@@ -58,10 +50,203 @@ static void esp32c6_lp_reset_request(void *opaque, int n, int level)
+     }
+ }
+ 
++/* --- the PMU's sleep ---------------------------------------------------------- */
++
++/* Offsets and bits of ESP-IDF's pmu_reg.h, lp_timer_reg.h and lp_aon_reg.h. */
++enum {
++    PMU_HP_SLEEP_DIG_POWER = 0x068, PMU_WAKEUP_CNTL0 = 0x120, PMU_WAKEUP_CNTL7 = 0x13c, PMU_WAKEUP_STATUS0 = 0x140,
++    PMU_WAKEUP_STATUS1 = 0x144, PMU_INT_RAW = 0x15c, PMU_INT_ST = 0x160, PMU_INT_ENA = 0x164, PMU_INT_CLR = 0x168,
++    LP_TIMER_TAR0_LOW = 0xc00, LP_TIMER_TAR1_HIGH = 0xc0c, LP_TIMER_BUF1_LOW = 0xc1c, LP_TIMER_BUF1_HIGH = 0xc20,
++    LP_AON_EXT_WAKEUP = 0x1040
++};
++#define INT_WAKEUP   BIT(31)
++#define INT_REJECT   BIT(30)
++#define WAKE_EXT1    BIT(1)
++#define WAKE_GPIO    BIT(2)
++#define WAKE_TIMER   BIT(4)
++
++/* The slow clock, at the rate the timer group's calibration measures. */
++static uint64_t lp_now(void)
++{
++    return muldiv64(qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL), ESP_RC_SLOW_FREQ, NANOSECONDS_PER_SECOND);
++}
++
++/* The first alarm: the CPU's; the second is the LP core's, which is not here. */
++static uint64_t lp_alarm(ESP32C6LpState *s)
++{
++    return s->alarm[0] | (uint64_t)(s->alarm[1] & 0xffff) << 32;
++}
++
++/* Pins 0 to 7, which EXT1 watches in any sleep: those chosen that are at the
++ * level they ask for. One that nothing drives wakes nothing. */
++static uint32_t lp_pins_at(ESP32C6LpState *s)
++{
++    uint32_t chosen = (s->ext_wakeup >> 15) & 0xff;
++    uint32_t level = (s->ext_wakeup >> 23) & 0xff;
++
++    if (!s->gpio) {
++        return 0;
++    }
++    return chosen & (uint32_t)s->gpio->in_driven & ~((uint32_t)s->gpio->in_level ^ level);
++}
++
++static uint32_t lp_wakers(ESP32C6LpState *s)
++{
++    uint32_t wakers = (s->alarm[1] & BIT(31)) && lp_now() >= lp_alarm(s) ? WAKE_TIMER : 0;
++
++    if (lp_pins_at(s)) {
++        wakers |= WAKE_EXT1;
++    }
++    if (!s->deep && s->gpio && esp32_gpio_wakes(s->gpio)) {
++        wakers |= WAKE_GPIO;
++    }
++    return wakers & s->wakeup_cntl[2];
++}
++
++/* The timer groups stand still, and the machine stops its CPU. */
++static void lp_stand_still(ESP32C6LpState *s, bool asleep)
++{
++    qemu_set_irq(s->asleep_out, asleep);
++    for (int i = 0; i < 2; i++) {
++        if (s->timg[i]) {
++            esp_timg_set_asleep(s->timg[i], asleep);
++        }
++    }
++}
++
++/* Asleep: woken by what asks for it, or a look again when the alarm is due. */
++static void lp_look(void *opaque)
++{
++    ESP32C6LpState *s = opaque;
++    uint32_t wakers;
++
++    if (!s->asleep) {
++        return;
++    }
++    if ((wakers = lp_wakers(s)) == 0) {
++        if ((s->wakeup_cntl[2] & WAKE_TIMER) && (s->alarm[1] & BIT(31))) {
++            timer_mod(s->wake_timer, muldiv64(lp_alarm(s) + 1, NANOSECONDS_PER_SECOND, ESP_RC_SLOW_FREQ));
++        }
++        return;
++    }
++    s->wakeup_cause = wakers;
++    s->ext_wakeup = (s->ext_wakeup & ~0xffu) | lp_pins_at(s);
++    s->int_raw |= INT_WAKEUP;
++    s->asleep = false;
++    timer_del(s->wake_timer);
++    lp_stand_still(s, false);
++    if (s->deep) {
++        esp32c6_lp_reset_request(s, ESP32C6_CORE_DEEP_SLEEP, 1);
++    }
++}
++
++static void lp_pins_changed(void *opaque, int n, int level)
++{
++    if (level) {
++        lp_look(opaque);
++    }
++}
++
++static void lp_sleep(ESP32C6LpState *s)
++{
++    uint32_t refusing;
++
++    /* Deep where the whole digital part is to lose its power. */
++    s->deep = (s->sleep_dig_power >> 31) & 1;
++    refusing = s->wakeup_cntl[1] & BIT(31) ? lp_wakers(s) & s->wakeup_cntl[1] & 0x7fffffff : 0;
++    if (refusing) {
++        s->reject_cause = refusing;
++        s->int_raw |= INT_REJECT;
++        return;
++    }
++    s->asleep = true;
++    lp_stand_still(s, true);
++    lp_look(s);
++}
++
++static bool lp_sleep_read(ESP32C6LpState *s, hwaddr addr, uint64_t *value)
++{
++    switch (addr) {
++    case PMU_HP_SLEEP_DIG_POWER:
++        *value = s->sleep_dig_power;
++        return true;
++    case PMU_WAKEUP_CNTL0 ... PMU_WAKEUP_CNTL7:
++        *value = s->wakeup_cntl[(addr - PMU_WAKEUP_CNTL0) / 4];
++        return true;
++    case PMU_WAKEUP_STATUS0:
++        *value = s->wakeup_cause;
++        return true;
++    case PMU_WAKEUP_STATUS1:
++        *value = s->reject_cause;
++        return true;
++    case PMU_INT_RAW:
++        *value = s->int_raw;
++        return true;
++    case PMU_INT_ST:
++        *value = s->int_raw & s->int_ena;
++        return true;
++    case PMU_INT_ENA:
++        *value = s->int_ena;
++        return true;
++    case LP_TIMER_TAR0_LOW ... LP_TIMER_TAR1_HIGH:
++        *value = s->alarm[(addr - LP_TIMER_TAR0_LOW) / 4];
++        return true;
++    case LP_TIMER_BUF1_LOW:
++        *value = (uint32_t)s->lp_timer_previous;
++        return true;
++    case LP_TIMER_BUF1_HIGH:
++        *value = (s->lp_timer_previous >> 32) & 0xffff;
++        return true;
++    case LP_AON_EXT_WAKEUP:
++        *value = s->ext_wakeup;
++        return true;
++    default:
++        return false;
++    }
++}
++
++static bool lp_sleep_write(ESP32C6LpState *s, hwaddr addr, uint32_t value)
++{
++    switch (addr) {
++    case PMU_HP_SLEEP_DIG_POWER:
++        s->sleep_dig_power = value;
++        return true;
++    case PMU_WAKEUP_CNTL0 ... PMU_WAKEUP_CNTL7:
++        /* The request to sleep and the clearing of the cause are done at once. */
++        s->wakeup_cntl[(addr - PMU_WAKEUP_CNTL0) / 4] =
++            addr == PMU_WAKEUP_CNTL0 || addr == PMU_WAKEUP_CNTL0 + 16 ? value & ~BIT(31) : value;
++        if (addr == PMU_WAKEUP_CNTL0 + 16 && (value & BIT(31))) {
++            s->reject_cause = 0;
++        }
++        if (addr == PMU_WAKEUP_CNTL0 && (value & BIT(31))) {
++            lp_sleep(s);
++        }
++        return true;
++    case PMU_INT_ENA:
++        s->int_ena = value;
++        return true;
++    case PMU_INT_CLR:
++        s->int_raw &= ~value;
++        return true;
++    case LP_TIMER_TAR0_LOW ... LP_TIMER_TAR1_HIGH:
++        s->alarm[(addr - LP_TIMER_TAR0_LOW) / 4] = value;
++        return true;
++    case LP_AON_EXT_WAKEUP:
++        s->ext_wakeup = (value & 0xffff8000) | (value & BIT(14) ? 0 : s->ext_wakeup & 0xff);
++        return true;
++    default:
++        return false;
++    }
++}
++
+ static uint64_t esp32c6_lp_read(void *opaque, hwaddr addr, unsigned int size)
+ {
+     ESP32C6LpState *s = ESP32C6_LP(opaque);
++    uint64_t value;
+ 
++    if (lp_sleep_read(s, addr, &value)) {
++        return value;
++    }
+     switch (addr) {
+     case A_LP_CLKRST_RESET_CAUSE:
+         return s->reset_reason;
+@@ -90,11 +275,14 @@ static void esp32c6_lp_write(void *opaque, hwaddr addr, uint64_t value,
+ {
+     ESP32C6LpState *s = ESP32C6_LP(opaque);
+ 
++    if (lp_sleep_write(s, addr, value)) {
++        return;
++    }
+     switch (addr) {
+     case A_LP_TIMER_UPDATE:
+         if (FIELD_EX32(value, LP_TIMER_UPDATE, MAIN_TIMER_UPDATE)) {
+-            s->lp_timer_counter =
+-                qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) / ESP32C6_LP_TIMER_TICK_NS;
++            s->lp_timer_previous = s->lp_timer_counter;
++            s->lp_timer_counter = lp_now();
+         }
+         break;
+ 
+@@ -123,6 +311,9 @@ static void esp32c6_lp_reset_hold(Object *obj, ResetType type)
+     static bool first_boot = true;
+     ESP32C6LpState *s = ESP32C6_LP(obj);
+ 
++    s->asleep = false;
++    timer_del(s->wake_timer);
++    lp_stand_still(s, false);
+     if (first_boot) {
+         s->reset_reason = ESP32C6_CHIP_POWER_ON;
+         /* Value expected by IDF early-boot code */
+@@ -144,6 +335,9 @@ static void esp32c6_lp_init(Object *obj)
+     sysbus_init_mmio(sbd, &s->iomem);
+     qdev_init_gpio_in(DEVICE(s), esp32c6_lp_reset_request, ESP32C6_RESET_REASON_MAX);
+     qdev_init_gpio_out_named(DEVICE(s), &s->cpu_reset, ESP32C6_LP_RESET_GPIO, 1);
++    s->wake_timer = timer_new_ns(QEMU_CLOCK_VIRTUAL, lp_look, s);
++    qdev_init_gpio_in_named(DEVICE(s), lp_pins_changed, "pins-changed", 1);
++    qdev_init_gpio_out_named(DEVICE(s), &s->asleep_out, "asleep", 1);
+ 
+     s->reset_reason = ESP32C6_CHIP_POWER_ON;
+ }
+diff --git a/hw/misc/esp32c6_pcr.c b/hw/misc/esp32c6_pcr.c
+index 68d452e..e3b7a5a 100644
+--- a/hw/misc/esp32c6_pcr.c
++++ b/hw/misc/esp32c6_pcr.c
+@@ -30,6 +30,7 @@ REG32(PCR_SYSCLK_CONF,   0x110)
+     FIELD(PCR_SYSCLK_CONF, HS_DIV_NUM,    8,  8)
+     FIELD(PCR_SYSCLK_CONF, SOC_CLK_SEL,   16, 2)
+     FIELD(PCR_SYSCLK_CONF, CLK_XTAL_FREQ, 24, 7)
++REG32(PCR_SYSCLK_FREQ_QUERY_0, 0x124)
+ REG32(SYSCON_ORIGIN,     0x3F8) /* QEMU magic identifier "QEMU" */
+ 
+ /* SOC_CLK_SEL values (matching IDF's SOC_CPU_CLK_SRC_*) */
+@@ -49,16 +50,9 @@ REG32(SYSCON_ORIGIN,     0x3F8) /* QEMU magic identifier "QEMU" */
+ 
+ static uint64_t esp32c6_pcr_read(void *opaque, hwaddr addr, unsigned int size)
+ {
+-    switch (addr) {
+-    case A_PCR_MSPI_CLK_CONF: {
+-        uint32_t r = 0;
+-        r = FIELD_DP32(r, PCR_MSPI_CLK_CONF, FAST_HS_DIV_NUM,
+-                       PCR_MSPI_FAST_HS_DIV_DEFAULT);
+-        r = FIELD_DP32(r, PCR_MSPI_CLK_CONF, FAST_LS_DIV_NUM,
+-                       PCR_MSPI_FAST_LS_DIV_DEFAULT);
+-        return r;
+-    }
++    ESP32C6PcrState *s = ESP32C6_PCR(opaque);
+ 
++    switch (addr) {
+     case A_SYSCON_RND_DATA: {
+         static bool init;
+         if (!init) {
+@@ -68,27 +62,43 @@ static uint64_t esp32c6_pcr_read(void *opaque, hwaddr addr, unsigned int size)
+         return rand();
+     }
+ 
+-    case A_PCR_SYSCLK_CONF: {
+-        uint32_t r = 0;
+-        r = FIELD_DP32(r, PCR_SYSCLK_CONF, CLK_XTAL_FREQ,
+-                       PCR_SYSCLK_CRYSTAL_FREQ_MHZ);
+-        r = FIELD_DP32(r, PCR_SYSCLK_CONF, SOC_CLK_SEL, PCR_SYSCLK_SEL_PLL);
+-        r = FIELD_DP32(r, PCR_SYSCLK_CONF, HS_DIV_NUM,
+-                       PCR_SYSCLK_HS_DIV_DEFAULT);
+-        return r;
+-    }
+-
+     case A_SYSCON_ORIGIN:
+         return SYSCON_ORIGIN_QEMU_MAGIC;
+ 
+     default:
+-        return 0;
++        return addr < sizeof(s->regs) ? s->regs[addr / 4] : 0;
+     }
+ }
+ 
++static void esp32c6_pcr_reset_hold(Object *obj, ResetType type)
++{
++    ESP32C6PcrState *s = ESP32C6_PCR(obj);
++    uint32_t r = 0;
++
++    memset(s->regs, 0, sizeof(s->regs));
++    r = FIELD_DP32(r, PCR_MSPI_CLK_CONF, FAST_HS_DIV_NUM, PCR_MSPI_FAST_HS_DIV_DEFAULT);
++    r = FIELD_DP32(r, PCR_MSPI_CLK_CONF, FAST_LS_DIV_NUM, PCR_MSPI_FAST_LS_DIV_DEFAULT);
++    s->regs[A_PCR_MSPI_CLK_CONF / 4] = r;
++    r = FIELD_DP32(0, PCR_SYSCLK_CONF, CLK_XTAL_FREQ, PCR_SYSCLK_CRYSTAL_FREQ_MHZ);
++    r = FIELD_DP32(r, PCR_SYSCLK_CONF, SOC_CLK_SEL, PCR_SYSCLK_SEL_PLL);
++    r = FIELD_DP32(r, PCR_SYSCLK_CONF, HS_DIV_NUM, PCR_SYSCLK_HS_DIV_DEFAULT);
++    s->regs[A_PCR_SYSCLK_CONF / 4] = r;
++    s->regs[A_PCR_SYSCLK_FREQ_QUERY_0 / 4] = 20 | 480 << 8;
++}
++
+ static void esp32c6_pcr_write(void *opaque, hwaddr addr, uint64_t value,
+                               unsigned int size)
+ {
++    ESP32C6PcrState *s = ESP32C6_PCR(opaque);
++
++    /* Kept, and nothing runs at another speed for it: firmware reads the
++     * clock it chose back, and waits for it to be so. */
++    if (addr == A_PCR_SYSCLK_CONF) {
++        s->regs[addr / 4] = FIELD_DP32(s->regs[addr / 4], PCR_SYSCLK_CONF, SOC_CLK_SEL,
++                                       FIELD_EX32(value, PCR_SYSCLK_CONF, SOC_CLK_SEL));
++    } else if (addr < sizeof(s->regs) && addr != A_PCR_SYSCLK_FREQ_QUERY_0) {
++        s->regs[addr / 4] = value;
++    }
+ }
+ 
+ static const MemoryRegionOps esp32c6_pcr_ops = {
+@@ -110,6 +120,7 @@ static void esp32c6_pcr_init(Object *obj)
+ 
+ static void esp32c6_pcr_class_init(ObjectClass *klass, void *data)
+ {
++    RESETTABLE_CLASS(klass)->phases.hold = esp32c6_pcr_reset_hold;
+ }
+ 
+ static const TypeInfo esp32c6_pcr_info = {
 diff --git a/hw/misc/esp32c6_spi_mem.c b/hw/misc/esp32c6_spi_mem.c
 index 3501197..dc31738 100644
 --- a/hw/misc/esp32c6_spi_mem.c
@@ -6417,7 +6771,7 @@ index a3346cf..1021e05 100644
              s->sys_ext_dev_enc_dec_ctrl = value;
              break;
 diff --git a/hw/riscv/esp32c6.c b/hw/riscv/esp32c6.c
-index d6b493b..9657f8e 100644
+index d6b493b..ff7aa40 100644
 --- a/hw/riscv/esp32c6.c
 +++ b/hw/riscv/esp32c6.c
 @@ -35,6 +35,7 @@
@@ -6436,7 +6790,37 @@ index d6b493b..9657f8e 100644
  #define ESP32C6_RESET_ADDRESS       0x40000000
  #define ESP32C6_RESET_GPIO_NAME     "esp32c6.machine.reset_gpio"
  #define MB (1024*1024)
-@@ -379,9 +381,13 @@ static void esp32c6_machine_init(MachineState *machine)
+@@ -120,6 +122,21 @@ static void esp32c6_reset_request(void *opaque, int n, int level)
+     }
+ }
+ 
++/* Asleep, the CPU runs nothing and no interrupt wakes it. It is running as it
++ * puts itself to sleep, so running is what it goes back to. */
++static void esp32c6_asleep_apply(CPUState *cs, run_on_cpu_data data)
++{
++    ESP_CPU(cs)->stalled = data.host_int;
++    cs->halted = data.host_int;
++}
++
++static void esp32c6_asleep(void *opaque, int n, int level)
++{
++    if (ESP_CPU(opaque)->stalled != (level != 0)) {
++        async_run_on_cpu(CPU(opaque), esp32c6_asleep_apply, RUN_ON_CPU_HOST_INT(level != 0));
++    }
++}
++
+ static void esp32c6_init_spi_flash(Esp32C6MachineState *ms, BlockBackend *blk)
+ {
+     DeviceState *spi_master = DEVICE(&ms->spi1);
+@@ -295,6 +312,7 @@ static void esp32c6_machine_init(MachineState *machine)
+ 
+     qdev_init_gpio_in_named(DEVICE(&ms->soc), esp32c6_reset_request,
+                            ESP32C6_RESET_GPIO_NAME, 1);
++    qdev_init_gpio_in_named(DEVICE(&ms->soc), esp32c6_asleep, "asleep", 1);
+ 
+     /* Initialize child objects */
+     for (int i = 0; i < ESP32C6_UART_COUNT; ++i) {
+@@ -379,9 +397,13 @@ static void esp32c6_machine_init(MachineState *machine)
  
      /* GPIO */
      {
@@ -6450,7 +6834,21 @@ index d6b493b..9657f8e 100644
      }
  
      /* Cache (EXTMEM) */
-@@ -432,6 +438,16 @@ static void esp32c6_machine_init(MachineState *machine)
+@@ -419,6 +441,13 @@ static void esp32c6_machine_init(MachineState *machine)
+         qdev_connect_gpio_out_named(DEVICE(&ms->lp), ESP32C6_LP_RESET_GPIO, 0,
+                                     qdev_get_gpio_in_named(DEVICE(&ms->soc),
+                                         ESP32C6_RESET_GPIO_NAME, 0));
++        ms->lp.gpio = ESP32_GPIO(&ms->gpio);
++        ms->lp.timg[0] = ESP_TIMG(&ms->timg[0]);
++        ms->lp.timg[1] = ESP_TIMG(&ms->timg[1]);
++        qdev_connect_gpio_out_named(DEVICE(&ms->lp), "asleep", 0,
++                                    qdev_get_gpio_in_named(DEVICE(&ms->soc), "asleep", 0));
++        qdev_connect_gpio_out_named(DEVICE(&ms->gpio), "in-changed", 0,
++                                    qdev_get_gpio_in_named(DEVICE(&ms->lp), "pins-changed", 0));
+     }
+ 
+     /* SPI0 MEM controller (MMU, timing calibration) */
+@@ -432,6 +461,16 @@ static void esp32c6_machine_init(MachineState *machine)
          memory_region_add_subregion_overlap(sys_mem, ESP32C6_SPI_MEM_BASE, mr, 0);
      }
  
@@ -7970,6 +8368,51 @@ index 0000000..256caee
 +REG32(C3_WIFI_TX_DURATION, 0x318);
 +REG32(C3_WIFI_OFFSET_REG, 0xc64);
 +
+diff --git a/include/hw/misc/esp32c6_lp.h b/include/hw/misc/esp32c6_lp.h
+index 4c005ca..ec4bea5 100644
+--- a/include/hw/misc/esp32c6_lp.h
++++ b/include/hw/misc/esp32c6_lp.h
+@@ -10,6 +10,8 @@
+ #pragma once
+ 
+ #include "hw/sysbus.h"
++#include "hw/gpio/esp32_gpio.h"
++#include "hw/timer/esp_timg.h"
+ 
+ #define TYPE_ESP32C6_LP "esp32c6.lp"
+ #define ESP32C6_LP(obj) OBJECT_CHECK(ESP32C6LpState, (obj), TYPE_ESP32C6_LP)
+@@ -47,4 +49,21 @@ typedef struct {
+     uint32_t aon_store[10];
+     ESP32C6ResetReason reset_reason;
+     qemu_irq cpu_reset;
++
++    /* The PMU's sleep, the LP timer that ends it, and the pins that do. */
++    uint64_t lp_timer_previous;
++    uint32_t alarm[4];          /* LP_TIMER_TAR0 and 1, low and high */
++    uint32_t sleep_dig_power;
++    uint32_t wakeup_cntl[8];
++    uint32_t wakeup_cause;
++    uint32_t reject_cause;
++    uint32_t int_raw;
++    uint32_t int_ena;
++    uint32_t ext_wakeup;
++    bool asleep;
++    bool deep;
++    QEMUTimer *wake_timer;
++    qemu_irq asleep_out;
++    Esp32GpioState *gpio;       /* set by the machine */
++    ESPTimgState *timg[2];
+ } ESP32C6LpState;
+diff --git a/include/hw/misc/esp32c6_pcr.h b/include/hw/misc/esp32c6_pcr.h
+index 44c5e85..7fbc2a9 100644
+--- a/include/hw/misc/esp32c6_pcr.h
++++ b/include/hw/misc/esp32c6_pcr.h
+@@ -19,4 +19,5 @@
+ typedef struct {
+     SysBusDevice parent;
+     MemoryRegion iomem;
++    uint32_t regs[0x13c / 4];
+ } ESP32C6PcrState;
 diff --git a/include/hw/misc/esp_saradc.h b/include/hw/misc/esp_saradc.h
 new file mode 100644
 index 0000000..80e8bc6

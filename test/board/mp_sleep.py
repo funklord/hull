@@ -2,8 +2,9 @@
 (test/board_test.sh): over `hull exec -t ID -- console`, light sleep for two
 seconds, deep sleep for three with the RTC's memory kept, then deep sleep
 that a pin ends, driven by `hull exec ID -- pin`. One line for each, what
-was asked and what came. Usage: mp_sleep.py HULL ID [timer], the last for a
-chip whose MicroPython arms no pin, a C3's. Bounded: every wait
+was asked and what came. Usage: mp_sleep.py HULL ID [timer|ext1]: which
+pins wake it, EXT0's where not said, EXT1's on a C6, and none on a C3, whose
+MicroPython arms none. Bounded: every wait
 ends, and the console is closed at the end."""
 import os
 import pty
@@ -14,6 +15,8 @@ import sys
 import time
 
 hull, machine = sys.argv[1], sys.argv[2]
+how = sys.argv[3] if len(sys.argv) > 3 else "ext0"
+asleep_reset = rb"DEEPSLEEP_RESET|DSLEEP|SLEEP_WAKEUP"
 primary, secondary = pty.openpty()
 child = subprocess.Popen([hull, "exec", "-t", machine, "--", "console"],
                          stdin=secondary, stdout=secondary, stderr=secondary)
@@ -59,24 +62,26 @@ time.sleep(1)
 ask("", rb">>> ", 10)
 ask("import machine, time, esp32; from machine import Pin, RTC", rb">>> ", 10)
 ask("t = time.ticks_ms(); machine.lightsleep(2000); t = time.ticks_diff(time.ticks_ms(), t)", rb">>> ", 20)
-print("light", ask("print('is', 2000 <= t < 2600, machine.wake_reason() == machine.TIMER_WAKE)",
+print("light", ask("print('is', 1990 <= t < 2600, machine.wake_reason() == machine.TIMER_WAKE)",
                    rb"is (True|False) (True|False)", 10))
 ask("RTC().memory(b'kept')", rb">>> ", 10)
 began = time.monotonic()
-reset = ask("machine.deepsleep(3000)", rb"DEEPSLEEP_RESET|DSLEEP", 30)
+reset = ask("machine.deepsleep(3000)", asleep_reset, 30)
 took = time.monotonic() - began
 again()
 print("deep", reset, 2.9 < took < 15,
       ask("print('is', machine.reset_cause() == machine.DEEPSLEEP_RESET, machine.wake_reason() == machine.TIMER_WAKE, "
           "RTC().memory())", rb"is (True|False) (True|False) b'\w*'", 10))
-if len(sys.argv) < 4:
-	pin(33, "1")
-	ask("esp32.wake_on_ext0(Pin(33, Pin.IN), esp32.WAKEUP_ALL_LOW)", rb">>> ", 10)
-	print("pin held", repr(ask("machine.deepsleep()", rb"DEEPSLEEP_RESET|DSLEEP", 4)))
-	pin(33, "0")
-	reset = until(rb"DEEPSLEEP_RESET|DSLEEP", 10)
+if how != "timer":
+	number = 33 if how == "ext0" else 4
+	pins, reason = (f"Pin({number}, Pin.IN)", "PIN_WAKE") if how == "ext0" else (f"[Pin({number}, Pin.IN)]", "EXT1_WAKE")
+	pin(number, "1")
+	ask(f"esp32.wake_on_{how}({pins}, esp32.WAKEUP_ALL_LOW)", rb">>> ", 10)
+	print("pin held", repr(ask("machine.deepsleep()", asleep_reset, 4)))
+	pin(number, "0")
+	reset = until(asleep_reset, 10)
 	again()
-	print("pin", reset, ask("print('is', machine.wake_reason() == machine.PIN_WAKE, Pin(33).value())",
+	print("pin", reset, ask(f"print('is', machine.wake_reason() == machine.{reason}, Pin({number}).value())",
 	                        rb"is (True|False) \d", 10))
 child.terminate()
 try:

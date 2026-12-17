@@ -615,7 +615,7 @@ open(sys.argv[2], "wb").write(d + b"\xff" * (4 * 1024 * 1024 - len(d)))' "$c6" "
 		printf '(machine (backend pc) (hostname "c6mp") (source "image:./c6mp.fw") (tuning (pc (machine esp32c6) (icount 3))))\n' \
 			> "$root/c6mp.conf"
 		(cd "$root" && XDG_RUNTIME_DIR=$root/run-lora HULL_ESP_LORA_QEMU=$LORA_QEMU \
-			exec timeout -k 2 120 "$hull" run -f "$root/c6mp.conf" > "$root/c6mp.out" 2>&1) &
+			exec timeout -k 2 400 "$hull" run -f "$root/c6mp.conf" > "$root/c6mp.out" 2>&1) &
 		runner=$!
 		tries=0
 		until grep -aq 'MicroPython v' "$root/c6mp.out" 2> /dev/null || [ "$tries" -ge 120 ]; do
@@ -634,10 +634,18 @@ open(sys.argv[2], "wb").write(d + b"\xff" * (4 * 1024 * 1024 - len(d)))' "$c6" "
 			done
 		} | XDG_RUNTIME_DIR=$root/run-lora timeout 60 "$hull" exec c6mp -- console > /dev/null 2>&1
 		said=$(XDG_RUNTIME_DIR=$root/run-lora timeout 100 python3 -I "$(cd "$(dirname "$0")" && pwd)/board/mp_pin.py" "$hull" c6mp "$root/c6mp.out" 2>&1)
+		# Asleep and woken, by the timer and by a pin's EXT1.
+		slept=$(XDG_RUNTIME_DIR=$root/run-lora timeout 200 python3 -I "$(cd "$(dirname "$0")" && pwd)/board/mp_sleep.py" "$hull" c6mp ext1 2>&1)
 		XDG_RUNTIME_DIR=$root/run-lora timeout 30 "$hull" stop c6mp > /dev/null 2>&1
 		wait "$runner"
 		cases=$((cases + 3))
 		printf '%s\n' "$said" | grep -qx 'pin 1 0 1, interrupts 2' || fail "a C6's pin is pressed, read and interrupts" "$said"
+		cases=$((cases + 3))
+		printf '%s\n' "$slept" | grep -qx 'light is True True' || fail "an ESP32-C6 sleeps lightly as long as asked" "$slept"
+		printf '%s\n' "$slept" | grep -qx "deep SLEEP_WAKEUP True is True True b'kept'" ||
+			fail "an ESP32-C6 sleeps deeply, wakes by its timer, and its RTC memory is kept" "$slept"
+		{ printf '%s\n' "$slept" | grep -qx "pin held ''" && printf '%s\n' "$slept" | grep -qx 'pin SLEEP_WAKEUP is True 0'; } ||
+			fail "an ESP32-C6 sleeps until a pin wakes it" "$slept"
 		grep -aq 'ESP32C6 module with ESP32C6' "$root/c6mp.out" ||
 			fail "MicroPython's own image did not start on an ESP32-C6" "$(tail -5 "$root/c6mp.out")"
 		tr -d '\r' < "$root/c6mp.out" | grep -aqx 'read 32776 0' ||
