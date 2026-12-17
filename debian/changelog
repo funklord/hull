@@ -1,3 +1,15 @@
+hull (0.90-045) unstable; urgency=medium
+
+  * hull-gui lists and controls the machines of other hosts beside this one's:
+    Machine, Other Hosts names them.
+  * An ESP32 on its own Ethernet, (nic emac), and as a WiFi access point.
+  * The ESP32-C3, C6 and S3 sleep, light and deep; an ESP32-S3 starts standard
+    firmware, (memory "8M") its PSRAM; I2C and SPI on all three. These want
+    hull's build of the emulator: make esp-qemu-lora install-esp-qemu.
+  * hull exec ID -- pin and adc take an ESP32-S3, C3 and C6.
+
+ -- Nabeel Sowan <nabeel@vibes.se>  Thu, 17 Dec 2026 12:18:14 +0100
+
 hull (0.90-044) unstable; urgency=medium
 
   * An ESP32 or ESP32-C3 joins a WiFi network of the file's naming, WPA2 too,
