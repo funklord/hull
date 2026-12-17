@@ -293,6 +293,41 @@ else
 	printf 'board: no ESP32 tried: no clang, lld, llvm-mc and llvm-objcopy\n'
 fi
 
+# MIPS's Malta, malta big endian and maltael little: the board's own UART the
+# console, its first `console 2`, and its reset register starting the
+# firmware again in the same run. Debian's qemu-system-mips, installed or
+# `make qemu-mips`'s in the user's cache.
+mips=${HULL_TEST_CACHE:-$HOME/.cache}/hull/qemu-system-mips
+if [ -n "${MALTA_FW:-}" ] && { [ -x /usr/bin/qemu-system-mips ] || [ -x "$mips/usr/bin/qemu-system-mips" ]; }; then
+	mkdir -p "$root/cache/hull"
+	[ ! -d "$mips" ] || ln -sfn "$mips" "$root/cache/hull/qemu-system-mips"
+	for order in malta maltael; do
+		cp "$MALTA_FW/echo_$order.elf" "$root/$order.fw"
+		printf '(machine (backend pc) (hostname "%s") (source "image:./%s.fw") (stop_grace "1s") (tuning (pc (machine %s))))\n' \
+			"$order" "$order" "$order" > "$root/$order.conf"
+		(cd "$root" && exec timeout -k 2 90 "$hull" run -f "$root/$order.conf" > "$root/$order.out" 2>&1) &
+		runner=$!
+		tries=0
+		until grep -q '^ready' "$root/$order.out" 2> /dev/null || [ "$tries" -ge 60 ]; do
+			tries=$((tries + 1))
+			sleep 0.5
+		done
+		{ printf 'hello board\r'; sleep 1; printf 'uart1\r'; sleep 1; printf 'reset\r'; sleep 2; printf 'after it\r'; sleep 1; } |
+			timeout 20 "$hull" exec "$order" -- console > /dev/null 2>&1
+		second=$( (sleep 2) | timeout 10 "$hull" exec "$order" -- console 2 2>&1)
+		timeout 30 "$hull" stop "$order" > /dev/null 2>&1
+		wait "$runner"
+		out=$(tr -d '\r' < "$root/$order.out")
+		cases=$((cases + 3))
+		printf '%s\n' "$out" | grep -qx 'said hello board' || fail "a $order says back what it is told" "$out"
+		printf '%s\n' "$second" | tr -d '\r' | grep -qx 'first' || fail "a $order's first UART is console 2" "$second"
+		[ "$(printf '%s\n' "$out" | grep -cx ready)" = 2 ] && printf '%s\n' "$out" | grep -qx 'said after it' ||
+			fail "a $order's reset starts it again in the same run" "$out"
+	done
+else
+	printf 'board: no Malta tried: no qemu-system-mips (make qemu-mips) or no clang for MIPS\n'
+fi
+
 # Two Heltec WiFi LoRa 32s by radio, on Espressif's qemu built with hull's
 # SX1276 (make esp-qemu-lora, LORA_QEMU) and firmware by Espressif's GCC
 # (LORA_FW): the first sends "ping", the second answers "pong", each

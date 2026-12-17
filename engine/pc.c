@@ -260,6 +260,9 @@ static const board boards[] = {
 	{ "lm3s811evb",           "qemu-system-arm", "-kernel", NULL, 0u, 0u, NULL },
 	{ "microbit",             "qemu-system-arm", "-kernel", NULL, 0u, 0u, NULL },
 	{ "mps2-an385",           "qemu-system-arm", "-kernel", NULL, 0u, 0u, "lan9118" },
+	/* MIPS's, a name for each byte order, which is the emulator's. */
+	{ "malta",                "qemu-system-mips", "-kernel", "malta", 0u, 0u, "pcnet" },
+	{ "maltael",              "qemu-system-mipsel", "-kernel", "malta", 0u, 0u, "pcnet" },
 	{ "b-l475e-iot01a",       "qemu-system-arm", "-kernel", NULL, 0u, 0u, NULL },
 	/* An 8051, by SDCC's simulator, s51: its 8052 core, which the AT89
 	 * parts share, at the 11.0592 MHz crystal a UART's rates divide. */
@@ -341,22 +344,28 @@ static int is_mac(const char *machine_type)
 	       (strcmp(machine_type, "mac99") == 0 || strcmp(machine_type, "g3beige") == 0);
 }
 
-/* qemu-system-ppc, Debian's where installed, else the package `make
- * qemu-ppc` unpacks into the user's cache, as a ppc64le vm finds it
- * (engine/qemu.c). 0, or -1 where neither is there. */
-static int mac_emulator(char *out, size_t cap)
+/* One of Debian's emulators, `name`, where installed, else from the
+ * package, `package`, that `make qemu-ppc` or `qemu-mips` unpacks into the
+ * user's cache, as a ppc64le vm finds its own (engine/qemu.c). 0, or -1
+ * where neither is there. */
+static int debian_emulator(const char *package, const char *name, char *out, size_t cap)
 {
 	const char *cache = getenv("XDG_CACHE_HOME");
 	const char *home = getenv("HOME");
 
-	snprintf(out, cap, "/usr/bin/qemu-system-ppc");
+	snprintf(out, cap, "/usr/bin/%s", name);
 	if (access(out, X_OK) == 0)
 		return 0;
 	if (cache != NULL && cache[0] == '/')
-		snprintf(out, cap, "%s/hull/qemu-system-ppc/usr/bin/qemu-system-ppc", cache);
+		snprintf(out, cap, "%s/hull/%s/usr/bin/%s", cache, package, name);
 	else if (home != NULL && home[0] == '/')
-		snprintf(out, cap, "%s/.cache/hull/qemu-system-ppc/usr/bin/qemu-system-ppc", home);
+		snprintf(out, cap, "%s/.cache/hull/%s/usr/bin/%s", home, package, name);
 	return access(out, X_OK) == 0 ? 0 : -1;
+}
+
+static int mac_emulator(char *out, size_t cap)
+{
+	return debian_emulator("qemu-system-ppc", "qemu-system-ppc", out, cap);
 }
 
 static const hull_host_ops *host;
@@ -759,6 +768,12 @@ static int prepare_state(hull_machine *m)
 	if (is_esp(b) && esp_emulator(b, from, sizeof from) != 0) {
 		snprintf(m->why, sizeof m->why, "%s runs on Espressif's qemu, which is not fetched: "
 		         "hull esp fetch\n", b->name);
+		return -1;
+	}
+	if (b != NULL && b->chip != NULL && strcmp(b->chip, "malta") == 0 &&
+	    debian_emulator("qemu-system-mips", b->emulator, from, sizeof from) != 0) {
+		snprintf(m->why, sizeof m->why, "%s runs under Debian's qemu-system-mips, which is not installed: "
+		         "`make qemu-mips` in hull's source unpacks it into the cache\n", b->name);
 		return -1;
 	}
 	if (m->lora != NULL && esp_lora_emulator(from, sizeof from) != 0) {
@@ -2125,13 +2140,30 @@ static void exec_board(const hull_machine *m, const board *b)
 	}
 	argv[n++] = "-display";
 	argv[n++] = "none";
+	/* A Malta's third UART is the board's own, on its CBUS, and the firmware's;
+	 * the first is what a Linux on it would have, its `console 2` here. `serial2` is
+	 * qemu's own name for the third. */
+	if (strcmp(b->chip != NULL ? b->chip : "", "malta") == 0) {
+		int fd = m->serial2_peer >= 0 ? fcntl(m->serial2_peer, F_DUPFD, 3) : -1;
+
+		if (fd < 0 || debian_emulator("qemu-system-mips", b->emulator, emulator, sizeof emulator) != 0)
+			return;
+		argv[0] = emulator;
+		snprintf(serial2, sizeof serial2, "socket,id=first,fd=%d", fd);
+		argv[n++] = "-chardev";
+		argv[n++] = serial2;
+		argv[n++] = "-serial";
+		argv[n++] = "chardev:first";
+		argv[n++] = "-serial";
+		argv[n++] = "null";
+	}
 	argv[n++] = "-serial";
 	argv[n++] = "stdio";
 	/* The second UART, `hull exec ID -- console 2`: a socket nobody reads
 	 * until a console joins it, so what the board says there waits, as
 	 * far as the socket holds, rather than being lost. A board with one
 	 * UART leaves qemu's second serial port unused. */
-	if (m->serial2_peer >= 0) {
+	if (m->serial2_peer >= 0 && strcmp(b->chip != NULL ? b->chip : "", "malta") != 0) {
 		int fd = fcntl(m->serial2_peer, F_DUPFD, 3);
 
 		if (fd < 0)
@@ -5048,6 +5080,9 @@ static hull_status pc_stats(hull_core *core, hull_machine *m, hull_buf *out, hul
 	return out->len == 0u ? fail(error, HULL_ERR_INTERNAL, "stats do not fit") : HULL_OK;
 }
 
+#define MALTA_NOTE "MIPS's Malta, a 24Kf with 128 MB, malta big endian and maltael little, booted from an ELF, " \
+                   "the image: source; its own UART, the third, the machine's serial port, and the first " \
+                   "`console 2`"
 #define BOARD_NOTE "a microcontroller board, booted from its firmware, the image: source; " \
                    "its first UART the machine's serial port, its console"
 #define ESP_NOTE "an Espressif chip on Espressif's qemu (hull esp fetch), booted from its " \
@@ -5192,6 +5227,8 @@ static const hull_cap_entry entries[] = {
 	  "an 8051 by SDCC's simulator, s51, its 8052 core at 11.0592 MHz, booted from its firmware, "
 	  "the image: source, an Intel hex; its UART the machine's serial port, its console", NULL },
 	{ "pc.machine.mps2-an385", HULL_SUP_NATIVE, BOARD_NOTE, NULL },
+	{ "pc.machine.malta", HULL_SUP_NATIVE, MALTA_NOTE, NULL },
+	{ "pc.machine.maltael", HULL_SUP_NATIVE, MALTA_NOTE, NULL },
 	{ "pc.machine.b-l475e-iot01a", HULL_SUP_NATIVE, BOARD_NOTE, NULL },
 	{ "pc.machine.esp32", HULL_SUP_NATIVE, ESP_NOTE, NULL },
 	{ "pc.machine.esp32-devkitc", HULL_SUP_NATIVE, ESP_NOTE, NULL },

@@ -1734,13 +1734,14 @@ A whole PC whose system is its own -- old Windows, OS/2, a period Linux, anythin
   | Board | Emulator | Firmware | CPU |
   |---|---|---|---|
   | `arduino-uno`, `arduino-duemilanove`, `arduino-mega`, `arduino-mega-2560-v3` | `qemu-system-avr` | ELF, `-bios` | AVR |
+  | `malta`, `maltael`, big endian and little (since 2026-12-17) | `qemu-system-mips`, Debian's or `make qemu-mips`'s in the cache | ELF, `-kernel` | MIPS 24Kf, 128 MB |
   | `stm32vldiscovery`, `netduino2`, `netduinoplus2`, `olimex-stm32-h405`, `lm3s6965evb`, `lm3s811evb`, `microbit`, `mps2-an385`, `b-l475e-iot01a` | `qemu-system-arm` | ELF, `-kernel` | Cortex-M0, M3, M4 |
   | `at89c51ed2` | SDCC's `s51` (`ucsim_51`), where installed | Intel hex | 8052 core at 11.0592 MHz |
   | `esp32`; `esp32-devkitc`, `esp32-cam`, `heltec-wifi-lora-32` (V1), `ttgo-lora32` (4 MB); `heltec-wifi-lora-32-v2` (8 MB); `m5stack-core` (16 MB) | Espressif's `qemu-system-xtensa`, `hull esp fetch` | whole flash image | ESP32, Xtensa LX6 |
   | `esp32s3`; `esp32-s3-devkitc-1`, `heltec-wifi-lora-32-v3`, `xiao-esp32s3` (8 MB); `lilygo-t-display-s3` (16 MB) | the same | the same | ESP32-S3, Xtensa LX7 |
   | `esp32c3`, `esp32c5`, `esp32c6`, `esp32c61`, `esp32h2`, `esp32p4`; `esp32-c3-devkitm-1`, `xiao-esp32c3`, `xiao-esp32c6`, `esp32-h2-devkitm-1` (4 MB); `esp32-c6-devkitc-1` (8 MB); `esp32-p4-function-ev-board` (16 MB) | Espressif's `qemu-system-riscv32`, the same | the same | RISC-V |
 
-- Refused at start: drives, screen, sound, memory, CPU, BIOS, TPM, state, boot key; a network except on boards with a card -- `lm3s6965evb` (`stellaris_enet`), `mps2-an385` (`lan9118`), every ESP32 (`open_eth`, `(network nat)` or one segment, not both).
+- Refused at start: drives, screen, sound, memory, CPU, BIOS, TPM, state, boot key; a network except on boards with a card -- `lm3s6965evb` (`stellaris_enet`), `mps2-an385` (`lan9118`), the Maltas (`pcnet`), every ESP32 (`open_eth`, `(network nat)` or one segment, not both).
 - **ESP32s:** Espressif's fork, never taken from PATH: `hull esp fetch` (`cli/esp_fetch.c`, pins in `engine/esp.h`) into the user's cache, sha256-checked. The image is copied and padded with `0xff` to the board's flash size, the user's file never written; one with no bootloader magic is refused. The chip is emulated, not the board: no Bluetooth, no OLED.
 - **`engine/esp-lora.patch`**, built by `make esp-qemu-lora`, named by `HULL_ESP_LORA_QEMU` in the core's environment:
   - `(tuning (pc (lora NAME)))`: an SX1276 (Heltec V1/V2, TTGO, `lilygo-t3-s3`) or SX1262 (`heltec-wifi-lora-32-v3`) on air NAME, the core's segment `lora-NAME`. Heard by matching frequency, SF, bandwidth, sync word, IQ; time on air kept; no range, collisions or loss; FSK not modelled.
@@ -1753,6 +1754,7 @@ A whole PC whose system is its own -- old Windows, OS/2, a period Linux, anythin
   - **hull's build is taken for any ESP32 board where it is there**, not only for one with a radio: named by HULL_ESP_LORA_QEMU, or in the cache beside the release, `esp-qemu-VERSION/hull/bin`, where `make install-esp-qemu` puts both emulators. hal9001 looks for them there too.
   - Not added: `esp32h4` (UART0 not found), `esp32s2` (not in the fork), ESP8266 (nothing maintained emulates it). **Not yet:** the SSD1306 OLED; a fetched rather than built LoRa qemu.
 - **MSP430 is not emulated:** qemu has no target and no simulator is installed.
+- **MIPS's Malta, since 2026-12-17** (the holder, to hal9001: "Tell hull how to implement this"): for a hal9001 that takes a machine over from a running Linux by kexec, first on older MIPS routers. The board's own UART, its third, is the machine's output and `console`; the first, a Linux's, is `console 2`. The board's reset register starts the firmware again in the same run. `pcnet` is its card, on NAT or a segment, not yet tried with a driver. **Open, waits for hal9001's word on a kernel that can kexec** (Debian's MIPS one cannot: SMP without CPS): the same board with a kernel, an initramfs and a command line, the two consoles swapped, and no agent.
 - **Console** is 8-bit clean (since 2026-11-26, for fuzznet); `-t` is for a person, a program uses pipes or socat for a pty. `hull exec ID -- console 2` is qemu's second serial port, buffered in a socket until joined; s51 and PCs refuse it.
 - **hull wakes qemu by QMP after each console write** (`wake_board`): qemu stops watching a UART that cannot yet take a byte, and a polling firmware never wakes it.
 - **s51:** firmware linked as `firmware.ihx` (s51 loads hex only by `.ihx`, `.hex`, `.ihex` suffix, else silently nothing); its stderr discarded, its warnings landing inside the firmware's output.

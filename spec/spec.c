@@ -702,6 +702,7 @@ static const char *const pc_machine_values[] = {
 	"arduino-uno", "arduino-duemilanove", "arduino-mega", "arduino-mega-2560-v3",
 	"stm32vldiscovery", "netduino2", "netduinoplus2", "olimex-stm32-h405", "lm3s6965evb",
 	"lm3s811evb", "microbit", "mps2-an385", "b-l475e-iot01a", "at89c51ed2",
+	"malta", "maltael",
 	"esp32", "esp32-devkitc", "esp32-cam", "heltec-wifi-lora-32", "heltec-wifi-lora-32-v2",
 	"ttgo-lora32", "m5stack-core", "esp32s3", "esp32-s3-devkitc-1",
 	"heltec-wifi-lora-32-v3", "xiao-esp32s3", "lilygo-t-display-s3", "lilygo-t3-s3", "esp32c3",

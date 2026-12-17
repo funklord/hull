@@ -279,6 +279,9 @@ BOARD_8051 := $(if $(shell command -v $(SDCC) 2>/dev/null),$(BUILD_DIR)/test/boa
 LM3S_NETS   = nat wire-a wire-b
 BOARD_LM3S := $(if $(BOARD_ARM),$(foreach b,lm3s mps2,$(foreach w,$(LM3S_NETS),$(BUILD_DIR)/test/board-fw/$(b)-net-$(w).elf)) \
               $(BUILD_DIR)/test/board-fw/raw_mps2.elf)
+# MIPS's Malta in both byte orders, by the same clang, whose MIPS target
+# Debian's has, on Debian's qemu-system-mips, installed or `make qemu-mips`'s.
+BOARD_MALTA := $(if $(BOARD_ARM),$(BUILD_DIR)/test/board-fw/echo_malta.elf $(BUILD_DIR)/test/board-fw/echo_maltael.elf)
 # Two Heltec WiFi LoRa 32s talking by radio: firmware by Espressif's GCC
 # where it is installed, on Espressif's qemu built with hull's SX1276 by
 # `make esp-qemu-lora`, which fetches its source at the release hull pins.
@@ -314,7 +317,7 @@ ESP_NET_wire-b = -DIP=0x0a4d0002u -DPEER=0x0a4d0001u -DMAC=0x02u
 BOARD_ESP  += $(if $(ESP_RV_OK),$(foreach w,$(ESP_NETS),$(BUILD_DIR)/test/board-fw/esp32c3-net-$(w).flash))
 ESP_ALL     = $(foreach c,$(ESP_RV_CHIPS) $(ESP_XT_CHIPS),$(call esp_name,$(c))) \
               $(foreach w,$(ESP_NETS),esp32c3-net-$(w))
-BOARD_TEST_FILES = $(addprefix $(BUILD_DIR)/test/board-fw/, echo_avr.elf echo_stm32.o echo_stm32.elf \
+BOARD_TEST_FILES = $(addprefix $(BUILD_DIR)/test/board-fw/, echo_avr.elf echo_malta.o echo_malta.elf echo_maltael.o echo_maltael.elf echo_stm32.o echo_stm32.elf \
                    echo_8051.ihx echo_8051.rel echo_8051.lk echo_8051.map echo_8051.mem \
                    echo_8051.lst echo_8051.rst echo_8051.sym echo_8051.asm \
                    $(foreach n,$(ESP_ALL),$(n).flash $(n).o $(n).elf $(n).bin $(n).s) \
@@ -456,7 +459,7 @@ TEST_BINS = $(BUILD_DIR)/test/sexpr_test $(BUILD_DIR)/test/framing_test \
 CPPFLAGS += -I. -Isexpr -Iagent -Ispec -Iplan -Iengine -Istore -Ioci -Icli -Icore -I$(GEN_DIR) -I$(SITU_RUNTIME)
 
 .PHONY: esp-qemu-lora check-tsan qemu-emmc
-.PHONY: all install uninstall deb deb-clean screenshots gui check-gui kernel limine nss root install-root check check-docker check-pc check-android check-cuttlefish check-hw check-broker check-broker-wire check-virtiofs check-images check-legacy check-windows kernel-check kernel-cves check-remote check-keeper install-esp-qemu check-qemu check-screen check-86box check-arm64-host check-riscv64-host check-s390x-host check-ppc64le-host check-root check-systemd check-vfio check-disk check-usb check-usbredir check-vhost vhost-device dosemu2 cross-ppc64le qemu-ppc check-board check-sanitize sanitize-run check-fuzz check-flip check-line check-nes hull-nes mesen-core apple2-core hull-apple2 check-apple2 install-apple2 hull-genesis genesis-core check-genesis install-genesis hull-32x picodrive-core test vectors style style-source style-tool style-docs contract hooks clean help install-nss install-nes install-apparmor FORCE
+.PHONY: all install uninstall deb deb-clean screenshots gui check-gui kernel limine nss root install-root check check-docker check-pc check-android check-cuttlefish check-hw check-broker check-broker-wire check-virtiofs check-images check-legacy check-windows kernel-check kernel-cves check-remote check-keeper install-esp-qemu check-qemu check-screen check-86box check-arm64-host check-riscv64-host check-s390x-host check-ppc64le-host check-root check-systemd check-vfio check-disk check-usb check-usbredir check-vhost vhost-device dosemu2 cross-ppc64le qemu-ppc qemu-mips check-board check-sanitize sanitize-run check-fuzz check-flip check-line check-nes hull-nes mesen-core apple2-core hull-apple2 check-apple2 install-apple2 hull-genesis genesis-core check-genesis install-genesis hull-32x picodrive-core test vectors style style-source style-tool style-docs contract hooks clean help install-nss install-nes install-apparmor FORCE
 
 # The software: hull, and the agent its vm and emu engines boot. The NSS
 # module is a helper beside it, which nothing in hull needs to run and
@@ -1964,6 +1967,15 @@ qemu-ppc:
 		"qemu-system-ppc=$$(dpkg-query -W -f '$${Version}' qemu-system-common)"
 	for deb in '$(QEMU_PPC_ROOT)'/debs/*.deb; do dpkg-deb -x "$$deb" '$(QEMU_PPC_ROOT)'; done
 
+# Debian's qemu for MIPS, big and little endian, for the malta boards, where it
+# is not installed: unpacked the same way.
+QEMU_MIPS_ROOT := $(or $(XDG_CACHE_HOME),$(HOME)/.cache)/hull/qemu-system-mips
+qemu-mips:
+	@mkdir -p '$(QEMU_MIPS_ROOT)/debs'
+	cd '$(QEMU_MIPS_ROOT)/debs' && apt-get download \
+		"qemu-system-mips=$$(dpkg-query -W -f '$${Version}' qemu-system-common)"
+	for deb in '$(QEMU_MIPS_ROOT)'/debs/*.deb; do dpkg-deb -x "$$deb" '$(QEMU_MIPS_ROOT)'; done
+
 # rust-vmm's vhost-device-gpio and vhost-device-i2c, which serve a vm a
 # GPIO chip or an I2C bus of the host's (section 4.13): built by cargo at a
 # pinned commit into the user's cache, where the qemu engine looks first,
@@ -2026,16 +2038,25 @@ check-usb: $(HULL) $(AGENT_BIN) $(PROBE)
 # Microcontroller boards as pc machines: firmware of test/board's, run on
 # qemu's Uno and STM32VLDISCOVERY, SDCC's s51 and Espressif's qemu's
 # ESP32s, no KVM.
-check-board: $(HULL) $(BOARD_AVR) $(BOARD_ARM) $(BOARD_8051) $(BOARD_ESP) $(BOARD_LM3S) $(BOARD_LORA)
+check-board: $(HULL) $(BOARD_AVR) $(BOARD_ARM) $(BOARD_8051) $(BOARD_ESP) $(BOARD_LM3S) $(BOARD_LORA) $(BOARD_MALTA)
 	BUILD_DIR='$(BUILD_DIR)' LM3S_NET='$(if $(BOARD_LM3S),$(BUILD_DIR)/test/board-fw)' \
 		LORA_FW='$(if $(BOARD_LORA),$(BUILD_DIR)/test/board-fw)' \
 		LORA_QEMU='$(if $(wildcard $(ESP_QEMU_LORA)),$(abspath $(ESP_QEMU_LORA)))' \
+		MALTA_FW='$(if $(BOARD_MALTA),$(BUILD_DIR)/test/board-fw)' \
 		sh test/board_test.sh '$(HULL)' '$(BOARD_AVR)' '$(BOARD_ARM)' \
 		'$(BOARD_8051)' $(strip $(BOARD_ESP))
 
 $(BUILD_DIR)/test/board-fw/echo_avr.elf: test/board/echo_avr.c
 	@mkdir -p '$(@D)'
 	$(BOARD_AVR_CC) -mmcu=atmega328p -Os -Wall -Wextra -o $@ $<
+
+$(BUILD_DIR)/test/board-fw/echo_malta.elf: BOARD_MIPS = mips
+$(BUILD_DIR)/test/board-fw/echo_maltael.elf: BOARD_MIPS = mipsel
+$(BUILD_DIR)/test/board-fw/echo_malta.elf $(BUILD_DIR)/test/board-fw/echo_maltael.elf: test/board/echo_malta.c test/board/malta.ld
+	@mkdir -p '$(@D)'
+	$(BOARD_ARM_CC) --target=$(BOARD_MIPS)-none-elf -march=mips32r2 -msoft-float -mno-abicalls -fno-pic -G0 \
+		-ffreestanding -Os -Wall -Wextra -c -o $(@:.elf=.o) $<
+	$(BOARD_ARM_LD) -T test/board/malta.ld -o $@ $(@:.elf=.o)
 
 $(BUILD_DIR)/test/board-fw/echo_stm32.elf: test/board/echo_stm32.c test/board/stm32f100.ld
 	@mkdir -p '$(@D)'
