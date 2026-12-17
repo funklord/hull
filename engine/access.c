@@ -4,6 +4,7 @@
 
 #define _POSIX_C_SOURCE 200809L
 
+#include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <limits.h>
@@ -863,6 +864,25 @@ int hull_access_sysctl(const char *text, char *path, size_t cap, const char **va
 	path[at] = '\0';
 	*value = equals + 1;
 	return 0;
+}
+
+int hull_access_left(const char *dir, char *out, size_t cap)
+{
+	DIR           *list;
+	struct dirent *entry;
+	struct stat    st;
+	size_t         at;
+
+	if (dir[0] == '\0' || lstat(dir, &st) != 0)
+		return 0;
+	at = (size_t)snprintf(out, cap, "%s", dir);
+	list = opendir(dir);
+	for (unsigned n = 0u; n < 4u && list != NULL && at < cap && (entry = readdir(list)) != NULL;)
+		if (strcmp(entry->d_name, ".") != 0 && strcmp(entry->d_name, "..") != 0)
+			at += (size_t)snprintf(out + at, cap - at, "%s%s", n++ == 0u ? ", with " : ", ", entry->d_name);
+	if (list != NULL)
+		closedir(list);
+	return 1;
 }
 
 void hull_access_tmpfs(char *text, char *options, size_t cap)

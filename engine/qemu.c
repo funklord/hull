@@ -6765,8 +6765,21 @@ static hull_status qemu_destroy(hull_core *core, hull_machine *m, hull_error *er
 	hull_stack_unwork(m->upper_work);
 	for (unsigned i = 0u; i < m->volume_count; i++)
 		hull_stack_unwork(m->volume_stack[i].upper_work);
-	remove_dir(m);
-	release(m);
+	{
+		static char why[600];
+		char        dir[sizeof m->dir];
+		char        left[400];
+
+		snprintf(dir, sizeof dir, "%s", m->dir);
+		remove_dir(m);
+		release(m);
+		/* A file nobody removes by name is a machine's leavings on the
+		 * host, as a flash's state once was. */
+		if (hull_access_left(dir, left, sizeof left)) {
+			snprintf(why, sizeof why, "left behind: %s", left);
+			return fail(error, HULL_ERR_RUNTIME, why);
+		}
+	}
 	return HULL_OK;
 }
 

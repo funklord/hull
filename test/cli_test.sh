@@ -2799,6 +2799,25 @@ user_conf tmpfssized '(command "/probe" "fsflags" "/scratch" "write" "/scratch/x
 from_root 0 '^fsflags=.* size=3$' -f "$root/tmpfssized.conf"
 user_conf tmpfsbad '(command "/probe") (tmpfs "/scratch:size=3m")'
 from_root 125 'must be a size above zero' -f "$root/tmpfsbad.conf"
+# An end that leaves something is said and is no success: a file put in
+# the machine's directory on the host, which its engine knows nothing of.
+# One that ends well beside it is as it was.
+left_dir=$(mktemp -d "$root/left.XXXXXX")
+user_conf leaves '(hostname "leaves") (command "/probe" "say" "up" "sleep" "3")'
+(tries=0
+until set -- "$left_dir"/hull/chroot-*; [ -d "$1" ] || [ "$tries" -ge 100 ]; do
+	tries=$((tries + 1))
+	sleep 0.1
+done
+: > "$1/stray") &
+expect 125 'hull: left behind: .*/hull/chroot-[0-9-]*, with stray$' \
+	env XDG_RUNTIME_DIR="$left_dir" HULL_CORE_IDLE=1 "$hull" run -f "$root/leaves.conf"
+wait $!
+expect 0 '^leaves +125 left behind ' env XDG_RUNTIME_DIR="$left_dir" HULL_CORE_IDLE=1 "$hull" runs
+expect 0 '^up$' env XDG_RUNTIME_DIR="$left_dir" HULL_CORE_IDLE=1 "$hull" run -f "$root/leaves.conf"
+rm -f "$left_dir"/hull/chroot-*/stray
+rmdir "$left_dir"/hull/chroot-* 2> /dev/null
+
 # The host's own / read-only, what is mounted beneath it with it: until
 # 2026-12-17 the host's /dev/shm was written through. The machine's own
 # /dev/shm takes a write the host does not see; the other is in this build
@@ -2856,6 +2875,50 @@ out=$(XDG_RUNTIME_DIR="$runs_dir" HULL_CORE_IDLE=1 "$hull" runs 2>&1)
 printf '%s\n' "$out" | grep -q '^runa ' && ! printf '%s\n' "$out" | grep -q '^runb ' ||
 	fail "a torn record took the whole ones with it, or was read" "$out"
 expect 2 'label is KEY=VALUE' "$hull" run -f "$root/runa.conf" --label bad
+# What a run uses, and one waiting in a pool's line.
+mkdir -p "$runs_dir/config/hull"
+echo '(pools (one (capacity 1)))' > "$runs_dir/config/hull/pools.conf"
+# A core keeps the environment of who started it, so the last one first.
+tries=0
+while [ -S "$runs_dir/hull/core.sock" ] && [ "$tries" -lt 60 ]; do
+	tries=$((tries + 1))
+	sleep 0.25
+done
+pair=
+for n in first second; do
+	user_conf "run$n" "(hostname \"run$n\") (pool \"one\") (command \"/probe\" \"say\" \"up\" \"ticks\" \"400\")"
+	(XDG_RUNTIME_DIR="$runs_dir" XDG_CONFIG_HOME="$runs_dir/config" HULL_CORE_IDLE=1 exec "$hull" run -f "$root/run$n.conf" > /dev/null 2>&1) &
+	pair="$pair $!"
+	sleep 1
+done
+tries=0
+until out=$(XDG_RUNTIME_DIR="$runs_dir" "$hull" runs 2>&1) &&
+	printf '%s\n' "$out" | grep -Eq '^runfirst +running +[0-9]+s .*[0-9]+M ' || [ "$tries" -ge 40 ]; do
+	tries=$((tries + 1))
+	sleep 0.25
+done
+cases=$((cases + 1))
+[ "$tries" -lt 40 ] && printf '%s\n' "$out" | grep -Eq '^runsecond +waiting for one ' ||
+	fail "hull runs does not say what a run uses, or what waits" "$out"
+expect 0 '^1 running, 1 waiting, [0-9]+ failed in the last hour$' env XDG_RUNTIME_DIR="$runs_dir" "$hull" runs --summary
+# shellcheck disable=SC2086
+kill -KILL $pair
+# shellcheck disable=SC2086
+wait $pair 2> /dev/null
+# (user ...) on the host's own / read-only: a uid of the user's range, its
+# map the range's, root the user; with a volume it may write, the user
+# under another number, as any tree of theirs has it. The map's first line
+# tells which. Where the host gives the user no range there is none to be.
+if grep -q "^$(id -un):" /etc/subuid 2> /dev/null && command -v newuidmap > /dev/null; then
+	for mode in ro rw; do
+		printf '(machine (source "dir:/") (mutable direct) (hostname "stranger") (network none) (security (readonly_root true)) (user "2000:2000") (scratch (size "8M") (paths "/home" "/tmp")) (volumes (volume (host "%s") (guest "/home/kit") (mode %s))) (command "/home/kit/probe" "uid" "read" "/proc/self/uid_map" "write" "/tmp/x"))\n' \
+			"$(cd "$root/userfs" && pwd)" "$mode" > "$root/stranger$mode.conf"
+		from_root 0 '^uid=2000$' -f "$root/stranger$mode.conf"
+		from_root 0 '^write=ok$' -f "$root/stranger$mode.conf"
+	done
+	from_root 0 "^read= *0 +$(id -u) +1\$" -f "$root/strangerro.conf"
+	from_root 0 "^read= *2000 +$(id -u) +1\$" -f "$root/strangerrw.conf"
+fi
 # (scratch ...): empty places of one size together, over the host's own
 # tree, a volume's path made in one; the third 3 MB does not fit in 8.
 printf '(machine (source "dir:/") (mutable direct) (hostname "scr") (network none) (security (readonly_root true)) (scratch (size "8M") (paths "/home" "/tmp" "/run")) (volumes (volume (host "%s") (guest "/home/kit") (mode ro))) (command "/bin/sh" "-c" "ls /home /run; ls /home/kit/probe; for d in /home /tmp /run; do head -c 3000000 /dev/zero > $d/f 2> /dev/null && echo fits $d; done; df -m /tmp | tail -1"))\n' \

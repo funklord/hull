@@ -3891,6 +3891,26 @@ static const char *stage_composefs(hull_machine *m)
 	return NULL;
 }
 
+/* Whether a machine in place runs its (user ...) as a uid of the user's
+ * range and not as the user: on the host's own /, read-only, with no
+ * volume it may write. Nothing there is the user's own to write, nothing
+ * of it can be written, and whoever asked for another user wants what it
+ * leaves and may read told apart from theirs. Any other tree is the
+ * user's, whose files such a uid could not read or would own. */
+static int strangers(const hull_machine *m)
+{
+	struct stat here;
+	struct stat top;
+
+	if (!m->readonly_root || m->user == NULL || stat(m->root, &here) != 0 || stat("/", &top) != 0 ||
+	    here.st_dev != top.st_dev || here.st_ino != top.st_ino)
+		return 0;
+	for (unsigned i = 0u; i < m->volume_count; i++)
+		if (!m->volume_readonly[i])
+			return 0;
+	return 1;
+}
+
 static hull_status chroot_start(hull_core *core, hull_machine *m, hull_error *error)
 {
 	int         pair[2];
@@ -4008,7 +4028,7 @@ static hull_status chroot_start(hull_core *core, hull_machine *m, hull_error *er
 		/* Nor with a volume's upper kept, on the user's disk too. */
 		for (unsigned i = 0u; i < m->volume_count; i++)
 			kept = kept || m->volume_stack[i].upper != NULL;
-		wanted = m->overlay && !m->readonly_root && !kept;
+		wanted = ((m->overlay && !m->readonly_root) || strangers(m)) && !kept;
 		m->many = wanted && hull_map_many(m->pid, uid, gid);
 	}
 	/* Its network before the init goes on, so the workload starts with
@@ -4293,11 +4313,28 @@ static hull_status chroot_destroy(hull_core *core, hull_machine *m, hull_error *
 	hull_stack_unwork(m->upper_work);
 	for (unsigned i = 0u; i < m->volume_count; i++)
 		hull_stack_unwork(m->volume_stack[i].upper_work);
-	if (m->dir[0] != '\0') {
-		mark_adopted(m->dir, 0);
-		remove_dir(m->dir);
+	{
+		/* Its directory and its cgroup, both gone or said: what stays
+		 * is a process that outlived the machine, or files on the
+		 * host's disk, which nobody else would look for. */
+		static char why[600];
+		char        cgroup[sizeof m->cgroup];
+		char        left[400] = "";
+
+		snprintf(cgroup, sizeof cgroup, "%s", m->cgroup);
+		if (m->dir[0] != '\0') {
+			mark_adopted(m->dir, 0);
+			remove_dir(m->dir);
+			hull_access_left(m->dir, left, sizeof left);
+		}
+		release(m);
+		if (left[0] == '\0' && cgroup[0] != '\0' && access(cgroup, F_OK) == 0)
+			snprintf(left, sizeof left, "%.360s, its processes not all ended", cgroup);
+		if (left[0] != '\0') {
+			snprintf(why, sizeof why, "left behind: %s", left);
+			return fail(error, HULL_ERR_RUNTIME, why);
+		}
 	}
-	release(m);
 	return HULL_OK;
 }
 

@@ -1116,8 +1116,6 @@ static void machine_exited(slot *s, int code, int signal)
 	s->exited = 1;
 	s->code   = s->timed_out ? 124 : s->lease_ended ? 79 : code;
 	s->signal = s->timed_out || s->lease_ended ? 0 : signal;
-	hull_runs_end(s->run, s->code, s->signal, s->stopped_by != NULL ? s->stopped_by : "ended");
-	s->run = 0;
 	snprintf(s->state, sizeof s->state, "exited");
 	/* Its followers hear the exit once they have read to the end. */
 	for (unsigned i = 0u; i < s->stop_count; i++)
@@ -1137,9 +1135,22 @@ static void machine_exited(slot *s, int code, int signal)
 		while (s->stops_live > 0u)
 			pthread_cond_wait(&stop_done, &stop_lock);
 		pthread_mutex_unlock(&stop_lock);
-		s->engine->ops->destroy(&s->core, s->handle, &error);
+		/* An end that left something on the host is no clean one, and is
+		 * said: a run that ended well otherwise is 125. */
+		if (s->engine->ops->destroy(&s->core, s->handle, &error) != HULL_OK) {
+			char line[700];
+			int  n = snprintf(line, sizeof line, "hull: %s\n", error.detail != NULL ? error.detail :
+			                  "the engine could not remove all of the machine");
+
+			keep_log(s, 2, (const uint8_t *)line, n < (int)sizeof line ? (size_t)n : sizeof line - 1u);
+			if (s->code == 0 && s->signal == 0)
+				s->code = 125;
+			s->stopped_by = "left behind";
+		}
 		s->handle = NULL;
 	}
+	hull_runs_end(s->run, s->code, s->signal, s->stopped_by != NULL ? s->stopped_by : "ended");
+	s->run = 0;
 	forget_secrets(s);
 	forget_ssh(s);
 }

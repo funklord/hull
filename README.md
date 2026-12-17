@@ -296,11 +296,13 @@ where nothing else is available, since it needs only user namespaces.
   source goes in at a path of its own, `(processes N)` and `(memory
   "16G")` bound the rest where `hull doctor` says limits can be given,
   and the run ends by itself. An overlay cannot stand on `/`, whose
-  mounts a user may not uncover.
+  mounts a user may not uncover. Where no volume is writable, `(user
+  "1000:1000")` runs it as a user of your subordinate range and not as
+  you, so that it can read and leave nothing of yours.
 
   ```scheme
   (machine (source "dir:/") (network none) (workdir "/home/src")
-    (security (readonly_root true))
+    (security (readonly_root true) (no_new_privs true))
     (scratch (size "8G") (paths "/home" "/tmp" "/var/tmp" "/dev/shm" "/run"))
     (volumes (volume (host "./src") (guest "/home/src")))
     (time_limit "30m")
