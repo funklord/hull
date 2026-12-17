@@ -64,6 +64,7 @@
 #include "rootmode.h"
 #include "segment.h"
 #include "line.h"
+#include "runs.h"
 #include "groups.h"
 #include "wire.h"
 
@@ -144,6 +145,8 @@ struct slot {
 	int              stop_ms;     /* a stop's grace where the caller names none */
 	long long        ends_at;     /* (time_limit ...): when it is stopped, 0 never */
 	int              timed_out;   /* it was: its exit is 124 */
+	long long        run;         /* its record (runs.h) */
+	const char      *stopped_by;  /* why it was told to stop, or NULL */
 	unsigned         stops_live;  /* stop threads holding its handle, under stop_lock */
 	int                used;
 	unsigned           generation;  /* counts the machines this slot has held */
@@ -1089,6 +1092,14 @@ static void stop_machine(slot *s, int timeout_ms)
 	snprintf(s->state, sizeof s->state, "stopping");
 }
 
+/* stop_machine() for a reason its record gives, the first it had. */
+static void stop_for(slot *s, int timeout_ms, const char *why)
+{
+	if (s->stopped_by == NULL)
+		s->stopped_by = why;
+	stop_machine(s, timeout_ms);
+}
+
 static void forget_machine(slot *s);
 static void forget_secrets(slot *s);
 static void forget_ssh(slot *s);
@@ -1102,6 +1113,8 @@ static void machine_exited(slot *s, int code, int signal)
 	s->exited = 1;
 	s->code   = s->timed_out ? 124 : s->lease_ended ? 79 : code;
 	s->signal = s->timed_out || s->lease_ended ? 0 : signal;
+	hull_runs_end(s->run, s->code, s->signal, s->stopped_by != NULL ? s->stopped_by : "ended");
+	s->run = 0;
 	snprintf(s->state, sizeof s->state, "exited");
 	/* Its followers hear the exit once they have read to the end. */
 	for (unsigned i = 0u; i < s->stop_count; i++)
@@ -3726,6 +3739,9 @@ static void handle_run(client *c, uint32_t ch, const hull_sexpr_doc *body)
 		return;
 	}
 	keep_machine(s);
+	s->stopped_by = NULL;
+	s->run = hull_runs_begin(s->id, engine->caps->engine_name, s->class_name, &plan_doc, &machine,
+	                         (long)c->pid);
 	send_started(c, ch, s);
 	if (moved_from[0] != '\0') {
 		char notice[200];
@@ -3801,7 +3817,7 @@ static void handle_stop(client *c, uint32_t ch, const hull_sexpr_doc *body)
 	}
 	if (s->stop_count < MAX_STOPS)
 		s->stops[s->stop_count++] = (follower){ c, ch, 0u, 0u, 0 };
-	stop_machine(s, timeout > 600000 ? 600000 : (int)timeout);
+	stop_for(s, timeout > 600000 ? 600000 : (int)timeout, "stopped");
 }
 
 /* A command in a running machine; the request itself is the engine's
@@ -4180,8 +4196,10 @@ static void handle_power_cut(client *c, uint32_t ch, const hull_sexpr_doc *body)
 		send_error(c, ch, "that engine has no power to cut: hull stop ends it");
 	else if (ops->power_cut(&s->core, s->handle, &error) != HULL_OK)
 		send_error(c, ch, error.detail != NULL ? error.detail : "refused");
-	else
+	else {
+		s->stopped_by = "power cut";   /* its end is an event, seen after this */
 		send_simple(c, "(4:done", ch);
+	}
 }
 
 /* A sleeping machine's guest woken by its engine. */
@@ -5244,7 +5262,7 @@ static void end_lease(lease *l, const char *why)
 				if (n > 0)
 					keep_log(s, 2, (const uint8_t *)line, (size_t)n);  /* its followers read it there */
 				s->lease_ended = 1;
-				stop_machine(s, s->stop_ms);
+				stop_for(s, s->stop_ms, "lease ended");
 			}
 		}
 	}
@@ -5288,7 +5306,7 @@ static void end_leases_due(void)
 			s->broker_end = 0;
 			keep_log(s, 2, (const uint8_t *)line, sizeof line - 1u);
 			s->lease_ended = 1;
-			stop_machine(s, s->stop_ms);
+			stop_for(s, s->stop_ms, "lease ended");
 		}
 		if (s->used && !s->exited && s->ends_at != 0 && monotonic_ms() >= s->ends_at) {
 			static const char line[] = "hull: its time limit is up, (time_limit ...): stopped\n";
@@ -5296,7 +5314,7 @@ static void end_leases_due(void)
 			s->ends_at = 0;
 			keep_log(s, 2, (const uint8_t *)line, sizeof line - 1u);
 			s->timed_out = 1;
-			stop_machine(s, s->stop_ms);
+			stop_for(s, s->stop_ms, "time limit");
 		}
 	}
 }
@@ -5321,6 +5339,18 @@ static void handle_free(client *c, uint32_t ch, const hull_sexpr_doc *body)
 
 /* `(leases (ch n))`: each lease, `(lease (count N) (ends T) (id ID) (machines N)
  * (pool P))`. */
+/* `(runs (ch n))`: each run's record, the newest first (runs.h). */
+static void handle_runs(client *c, uint32_t ch)
+{
+	hull_msg m = { 0 };
+
+	hull_msg_raw(&m, "(4:runs");
+	hull_msg_channel(&m, ch);
+	hull_runs_write(&m);
+	hull_msg_raw(&m, ")");
+	send_to(c, &m);
+}
+
 static void handle_leases(client *c, uint32_t ch)
 {
 	hull_msg m = { 0 };
@@ -5640,6 +5670,8 @@ static void handle(client *c, const hull_sexpr_doc *body)
 		handle_logs(c, (uint32_t)ch, body);
 	} else if (hull_msg_is(body, "stop")) {
 		handle_stop(c, (uint32_t)ch, body);
+	} else if (hull_msg_is(body, "runs")) {
+		handle_runs(c, (uint32_t)ch);
 	} else if (hull_msg_is(body, "list")) {
 		handle_list(c, (uint32_t)ch);
 	} else if (hull_msg_is(body, "exec")) {
@@ -5731,7 +5763,7 @@ static void disconnect(client *c)
 		if (s->owner == c) {
 			s->owner = NULL;
 			if (!s->keep) {
-				stop_machine(s, s->stop_ms);
+				stop_for(s, s->stop_ms, "asker gone");
 			} else if (!s->exited) {
 				char line[200];
 
@@ -6099,6 +6131,8 @@ static int core_loop(const char *host_arch, const char *broker_dir)
 		return 1;
 	}
 	snprintf(lease_dir, sizeof lease_dir, "%s/leases", dir);
+	if (!broker_mode)
+		hull_runs_open(dir);
 	if (mkdir(lease_dir, 0700) != 0 && errno != EEXIST)
 		lease_dir[0] = '\0';  /* no lease can be kept, so none is given */
 	else
@@ -6276,7 +6310,7 @@ static int core_loop(const char *host_arch, const char *broker_dir)
 	/* Every machine still running is stopped, and waited for. */
 	for (unsigned i = 0u; i < MAX_MACHINES; i++)
 		if (machines[i].used && !machines[i].exited)
-			stop_machine(&machines[i], machines[i].stop_ms);
+			stop_for(&machines[i], machines[i].stop_ms, "core going");
 	going_until = monotonic_ms() + LAST_STOP_MS;
 	for (unsigned i = 0u; i < MAX_MACHINES; i++)
 		if (machines[i].used && !machines[i].exited &&

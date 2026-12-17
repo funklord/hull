@@ -2812,6 +2812,50 @@ cases=$((cases + 1))
 [ ! -e "/dev/shm/$mark" ] && [ ! -e "$root/$mark" ] ||
 	fail "a read-only machine on the host's / wrote what is mounted beneath it" "$(ls -l /dev/shm/"$mark" "$root/$mark" 2>&1)"
 rm -f "/dev/shm/$mark" "$root/$mark"
+# hull runs: each run's record, with its labels, how it ended and why,
+# from a core after the one that had it; the command line's labels are
+# over the file's.
+runs_dir=$(mktemp -d "$root/runs.XXXXXX")
+user_conf runa '(hostname "runa") (command "/probe" "exit" "3") (labels (tree "hydra") (kept "yes"))'
+user_conf runb '(hostname "runb") (command "/probe" "say" "up" "ticks" "400")'
+expect 3 '' env XDG_RUNTIME_DIR="$runs_dir" HULL_CORE_IDLE=1 "$hull" run -f "$root/runa.conf" --label 'what=make "check"' --label tree=situ
+(XDG_RUNTIME_DIR="$runs_dir" HULL_CORE_IDLE=1 exec "$hull" run -f "$root/runb.conf" --label session=hull > "$root/runb.out" 2>&1) &
+asker=$!
+tries=0
+until XDG_RUNTIME_DIR="$runs_dir" "$hull" runs 2> /dev/null | grep -Eq '^runb +running +[0-9]+s +session=hull$' || [ "$tries" -ge 40 ]; do
+	tries=$((tries + 1))
+	sleep 0.25
+done
+cases=$((cases + 1))
+[ "$tries" -lt 40 ] || fail "hull runs does not show what runs, by its label" "$(XDG_RUNTIME_DIR="$runs_dir" "$hull" runs 2>&1)"
+kill -KILL "$asker"
+wait "$asker" 2> /dev/null
+tries=0
+while [ -S "$runs_dir/hull/core.sock" ] && [ "$tries" -lt 60 ]; do
+	tries=$((tries + 1))
+	sleep 0.25
+done
+expect 0 '^runa +3 .* tree=situ' env XDG_RUNTIME_DIR="$runs_dir" HULL_CORE_IDLE=1 "$hull" runs
+expect 0 '^runb +143 asker gone +[0-9]+s +[0-9ms]+ +session=hull$' env XDG_RUNTIME_DIR="$runs_dir" HULL_CORE_IDLE=1 "$hull" runs
+cases=$((cases + 1))
+out=$(XDG_RUNTIME_DIR="$runs_dir" HULL_CORE_IDLE=1 "$hull" runs --json --label tree=situ 2>&1 | python3 -c '
+import json, sys
+r = json.load(sys.stdin)
+print(len(r), r[0]["id"], r[0]["status"], r[0]["why"], r[0]["command"], sorted(r[0]["labels"].items()))' 2>&1)
+[ "$out" = "1 runa 3 ended ['/probe', 'exit', '3'] [('kept', 'yes'), ('tree', 'situ'), ('what', 'make \"check\"')]" ] ||
+	fail "hull runs --json is not the one run of its label, whole" "$out"
+tries=0
+while [ -S "$runs_dir/hull/core.sock" ] && [ "$tries" -lt 60 ]; do
+	tries=$((tries + 1))
+	sleep 0.25
+done
+# A file cut short, as by a core killed while it wrote: what is whole is kept.
+cases=$((cases + 1))
+truncate -s -20 "$runs_dir/hull/runs"
+out=$(XDG_RUNTIME_DIR="$runs_dir" HULL_CORE_IDLE=1 "$hull" runs 2>&1)
+printf '%s\n' "$out" | grep -q '^runa ' && ! printf '%s\n' "$out" | grep -q '^runb ' ||
+	fail "a torn record took the whole ones with it, or was read" "$out"
+expect 2 'label is KEY=VALUE' "$hull" run -f "$root/runa.conf" --label bad
 # (scratch ...): empty places of one size together, over the host's own
 # tree, a volume's path made in one; the third 3 MB does not fit in 8.
 printf '(machine (source "dir:/") (mutable direct) (hostname "scr") (network none) (security (readonly_root true)) (scratch (size "8M") (paths "/home" "/tmp" "/run")) (volumes (volume (host "%s") (guest "/home/kit") (mode ro))) (command "/bin/sh" "-c" "ls /home /run; ls /home/kit/probe; for d in /home /tmp /run; do head -c 3000000 /dev/zero > $d/f 2> /dev/null && echo fits $d; done; df -m /tmp | tail -1"))\n' \

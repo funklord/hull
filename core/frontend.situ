@@ -40,6 +40,7 @@ const INJECT   = ('6' << 24) | (':' << 16) | ('i' << 8) | 'n';
 const CAPTURE  = ('7' << 24) | (':' << 16) | ('c' << 8) | 'a';
 const LEASE    = ('5' << 24) | (':' << 16) | ('l' << 8) | 'e';
 const FREE     = ('4' << 24) | (':' << 16) | ('f' << 8) | 'r';
+const RUNS     = ('4' << 24) | (':' << 16) | ('r' << 8) | 'u';
 const LEASES   = ('6' << 24) | (':' << 16) | ('l' << 8) | 'e';
 const POOLS    = ('5' << 24) | (':' << 16) | ('p' << 8) | 'o';  // PORTS's, the other way
 const SLOTS    = ('5' << 24) | (':' << 16) | ('s' << 8) | 'l';
@@ -90,6 +91,7 @@ struct client_message {
 		case LEASE:   lease_ask     lease;
 		case FREE:    free_lease    free;
 		case LEASES:  leases_ask    leases;
+		case RUNS:    runs_ask      runs;
 		case POOLS:   pools_ask     pools;
 		case MEMBERS: members_ask   members;
 		case CLAIM:   claim_ask     claim;
@@ -260,6 +262,13 @@ struct free_lease {
 // The leases the core holds, answered `leases`.
 struct leases_ask {
 	preamble u8[8] = "6:leases";
+	channel  ch;
+	u8  close  [must_eq = ')'];
+}
+
+// Each machine run's record, answered `runs`.
+struct runs_ask {
+	preamble u8[6] = "4:runs";
 	channel  ch;
 	u8  close  [must_eq = ')'];
 }
@@ -585,6 +594,7 @@ struct core_message {
 		case PORTS:     ports       ports;
 		case LEASE:     leased      lease;
 		case LEASES:    leases      leases;
+		case RUNS:      runs        runs;
 		case SLOTS:     slots       slots;
 		case MEMBERS:   members     members;
 		case CLAIM:     claimed     claim;
@@ -793,6 +803,14 @@ struct claimed {
 // `leases`' answer: each lease, its id, pool, count, end and machines, framed.
 struct leases {
 	preamble u8[8] = "6:leases";
+	channel  ch;
+	form     items[]  until ")";
+}
+
+// `runs`' answer: each run, the newest first, its asker's pid, command,
+// labels, start, and where it has ended its end, status and why, framed.
+struct runs {
+	preamble u8[6] = "4:runs";
 	channel  ch;
 	form     items[]  until ")";
 }

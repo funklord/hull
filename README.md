@@ -1019,6 +1019,25 @@ job can run it first.
 - **A service.** `hull systemd` writes a user unit that runs a machine
   under the user's own systemd.
 
+## What ran, and how it ended
+
+`hull runs` shows each machine running, whose it is and for how long, and
+the last twenty that ended, with their status and why where they did not
+end by themselves: stopped, at their time limit, or their asker gone.
+
+```
+$ hull run --label tree=hydra --label what="make check"
+$ hull runs
+ID                   STATE                  TIME    AGO      WHAT
+hydra                running                4m12s            tree=hydra what=make check
+situ                 124 time limit         30m00s  8m03s    tree=situ what=make check
+```
+
+A label is any name and value, `--label` or `(labels (tree "hydra"))` in
+the file; `hull runs --label tree=hydra` shows those runs alone, `--all`
+the newest 500, and `--json` gives them to a program. A reboot forgets
+them.
+
 ## Another host
 
 `hull -H ssh://user@host/srv/app run` runs the file here on a core

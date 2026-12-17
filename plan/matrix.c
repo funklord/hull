@@ -547,6 +547,7 @@ hull_matrix_status hull_matrix_resolve(const hull_spec *spec, const hull_sexpr_f
 		         hull_sexpr_is(&spec->doc, &key, "restart") ||
 		         hull_sexpr_is(&spec->doc, &key, "env_file") ||
 		         hull_sexpr_is(&spec->doc, &key, "time_limit") ||
+		         hull_sexpr_is(&spec->doc, &key, "labels") ||
 		         hull_sexpr_is(&spec->doc, &key, "pool")) {
 			char id[ID_SIZE];
 

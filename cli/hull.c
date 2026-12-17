@@ -96,6 +96,8 @@
 #define MAX_TOKENS    32u
 #define MAX_BACKENDS  16u
 
+#define HULL_MAX_LABELS 16u
+
 typedef struct options {
 	const char *file;
 	const char *backends[MAX_BACKENDS + 1u];
@@ -106,6 +108,8 @@ typedef struct options {
 	int         resolved;
 	int         root_hash;  /* plan --root-hash: each machine's, to accept */
 	long long   wait;       /* run --wait D in seconds, 0 --no-wait, -1 for ever (4.12) */
+	const char *labels[HULL_MAX_LABELS];  /* run and up --label KEY=VALUE, over the file's */
+	unsigned    label_count;
 	const char *lease;      /* run --lease ID: a slot of that lease's, or NULL */
 	const char *over[HULL_MAX_OVER];   /* compose files laid over it, in order */
 	unsigned    over_count;
@@ -146,6 +150,7 @@ static void usage(FILE *out)
 	      "       hull reserve POOL [--count N] [--member NAME]... [--kind board|slot]\n"
 	      "                    [--arch A] [--for D] [--wait D|--no-wait] | hull release ID\n"
 	      "       hull pool ls [POOL] [--json] | hull lease ls [--json]\n"
+	      "       hull runs [--json] [--all] [--label KEY=VALUE]...\n"
 	      "       hull broker DIR | hull broker-dial --dir DIR [--as NAME]\n"
 	      "       hull pack [--against DIR|REF] DIR|REF FILE | hull unpack FILE|- DIR\n"
 	      "       hull export --tar DIR|REF FILE|-\n"
@@ -1827,6 +1832,80 @@ static int resolve_one(const options *o, const hull_registry *registry, const hu
 	if (root_changed(&r))
 		return 77;
 	return r.rejected != 0u;
+}
+
+/* Whether a label of the command line's is the one `name` names. */
+static int label_given(const options *o, const uint8_t *name, size_t length)
+{
+	for (unsigned i = 0u; i < o->label_count; i++)
+		if (strcspn(o->labels[i], "=") == length && memcmp(o->labels[i], name, length) == 0)
+			return 1;
+	return 0;
+}
+
+/* The file with --label's on each machine, over any of its own of the same
+ * name: in its (labels ...) where it has one, else one before its end, on
+ * no line of its own, so a fault is still named by the file's. */
+static int with_labels(const options *o, uint8_t *data, size_t *length)
+{
+	hull_spec       spec;
+	hull_sexpr_form machine;
+	text_buf        text = { 0 };
+	size_t          at = 0u;
+	int             more;
+
+	if (o->label_count == 0u || hull_spec_open(&spec, data, *length, NULL) != HULL_SPEC_OK)
+		return 0;
+	if (spec.has_machines)
+		hull_sexpr_child(&spec.doc, &spec.machines, &machine);
+	for (more = spec.has_machine ? (machine = spec.machine, 1) :
+	            spec.has_machines && hull_sexpr_next(&spec.doc, &machine, &machine);
+	     more; more = !spec.has_machine && hull_sexpr_next(&spec.doc, &machine, &machine)) {
+		hull_sexpr_form entry;
+		hull_sexpr_form label;
+		hull_sexpr_form name;
+		size_t          to = machine.offset + machine.extent - 1u;
+		int             has = hull_spec_find(&spec, &machine, "labels", &entry);
+
+		if (has)
+			to = entry.offset;
+		add_bytes(&text, data + at, to - at);
+		add_text(&text, " (labels");
+		if (has) {
+			hull_sexpr_child(&spec.doc, &entry, &label);
+			while (hull_sexpr_next(&spec.doc, &label, &label)) {
+				if (!hull_sexpr_child(&spec.doc, &label, &name) ||
+				    label_given(o, data + name.content, name.content_length))
+					continue;
+				add_text(&text, " ");
+				add_bytes(&text, data + label.offset, label.extent);
+			}
+		}
+		for (unsigned i = 0u; i < o->label_count; i++) {
+			size_t n = strcspn(o->labels[i], "=");
+
+			add_text(&text, " (");
+			add_bytes(&text, o->labels[i], n);
+			add_text(&text, " ");
+			if (!text.failed &&
+			    add_quoted(&text, (const uint8_t *)o->labels[i] + n + 1u, strlen(o->labels[i] + n + 1u)) != 0)
+				text.failed = 1;
+			add_text(&text, ")");
+		}
+		add_text(&text, ")");
+		at = has ? entry.offset + entry.extent : to;
+	}
+	add_bytes(&text, data + at, *length - at);
+	if (text.failed || text.length > MAX_FILE) {
+		fprintf(stderr, "%s: --label: a value is text, and the file with it at most %u bytes\n", o->file,
+		        (unsigned)MAX_FILE);
+		free(text.data);
+		return -1;
+	}
+	memcpy(data, text.data, text.length);
+	*length = text.length;
+	free(text.data);
+	return 0;
 }
 
 /* The file with its emulated phone a real one, --phone SERIAL, so that one
@@ -4102,6 +4181,10 @@ static int run(options *o, const hull_registry *registry, const char *name)
 		free(data);
 		return 125;
 	}
+	if (with_labels(o, data, &length) != 0) {
+		free(data);
+		return 125;
+	}
 	if (store_sources(o->file, data, &length, 1, o->backends, o->backend_count) != 0) {
 		free(data);
 		return 125;
@@ -6152,6 +6235,207 @@ static int list_machines(const char *want, char *arch, size_t cap)
 	}
 	hull_wire_close(&wire);
 	return want != NULL ? 1 : 0;
+}
+
+/* A string of a message as JSON's, its controls escaped. */
+static void json_text(const uint8_t *text, size_t n)
+{
+	putchar('"');
+	for (size_t i = 0u; i < n; i++) {
+		if (text[i] == '"' || text[i] == '\\')
+			printf("\\%c", text[i]);
+		else if (text[i] < 0x20u)
+			printf("\\u%04x", text[i]);
+		else
+			putchar(text[i]);
+	}
+	putchar('"');
+}
+
+/* Seconds as a person reads them: 9s, 4m05s, 2h10m, 3d04h. */
+static void span_text(long long s, char *out, size_t cap)
+{
+	if (s < 0)
+		s = 0;
+	if (s < 60)
+		snprintf(out, cap, "%llds", s);
+	else if (s < 3600)
+		snprintf(out, cap, "%lldm%02llds", s / 60, s % 60);
+	else if (s < 86400)
+		snprintf(out, cap, "%lldh%02lldm", s / 3600, s / 60 % 60);
+	else
+		snprintf(out, cap, "%lldd%02lldh", s / 86400, s / 3600 % 24);
+}
+
+static int ask_core(hull_wire *wire, hull_msg *m, hull_sexpr_doc *body, int *status, int start);
+
+/* A string of a message on a line of a terminal's: its controls spaces. */
+static void print_text(const hull_sexpr_doc *body, const hull_sexpr_form *text, size_t most)
+{
+	for (size_t i = 0u; i < text->content_length && i < most; i++)
+		putchar(body->data[text->content + i] < 0x20u || body->data[text->content + i] == 0x7fu ?
+		        ' ' : body->data[text->content + i]);
+}
+
+/* One of a run's numbers, 0 where it has none. */
+static long long run_number(const hull_sexpr_doc *body, const hull_sexpr_form *run, const char *key)
+{
+	char     *text = hull_access_value(body, run, key);
+	long long n = text != NULL ? strtoll(text, NULL, 10) : 0;
+
+	free(text);
+	return n;
+}
+
+/* `hull runs`: each machine run the core has the record of, what runs
+ * first and then what ended lately, or with `all` every one kept; only
+ * those with each label of `o`. A run's output is `hull logs`'s. */
+static int list_runs(const options *o, int json, int all)
+{
+	hull_wire       wire;
+	hull_msg        m = { 0 };
+	hull_sexpr_doc  body;
+	hull_sexpr_form message;
+	hull_sexpr_form run;
+	int             status;
+	unsigned        shown = 0u;
+	long long       now = (long long)time(NULL);
+
+	hull_msg_raw(&m, "(4:runs");
+	hull_msg_channel(&m, 1u);
+	hull_msg_raw(&m, ")");
+	/* The core is started to say, as for leases: the records outlive it. */
+	if (ask_core(&wire, &m, &body, &status, 1) != 0)
+		return status;
+	if (json)
+		printf("[");
+	else
+		printf("%-20s %-22s %-7s %-8s %s\n", "ID", "STATE", "TIME", "AGO", "WHAT");
+	for (int running = 1; running >= 0; running--) {
+		unsigned ended_shown = 0u;
+
+		hull_sexpr_first(&body, &message);
+		hull_sexpr_child(&body, &message, &run);
+		while (hull_sexpr_next(&body, &run, &run)) {
+			hull_sexpr_form head;
+			hull_sexpr_form list;
+			hull_sexpr_form item;
+			long long       started, ended, code, sig;
+			char           *id, *engine, *why;
+			char            state[64], took[24], ago[24] = "";
+			int             wanted = 1;
+
+			if (run.kind != HULL_SEXPR_LIST || !hull_sexpr_child(&body, &run, &head) ||
+			    !hull_sexpr_is(&body, &head, "run"))
+				continue;
+			ended = run_number(&body, &run, "ended");
+			if ((ended == 0) != running || (!running && !all && ended_shown == 20u))
+				continue;
+			for (unsigned i = 0u; i < o->label_count && wanted; i++) {
+				char   key[64];
+				size_t n = strcspn(o->labels[i], "=");
+				char  *value = NULL;
+
+				snprintf(key, sizeof key, "%.*s", (int)(n < 63u ? n : 63u), o->labels[i]);
+				wanted = hull_access_find(&body, &run, "labels", &list) &&
+				         (value = hull_access_value(&body, &list, key)) != NULL &&
+				         strcmp(value, o->labels[i] + n + 1u) == 0;
+				free(value);
+			}
+			if (!wanted)
+				continue;
+			started = run_number(&body, &run, "started");
+			code = run_number(&body, &run, "code");
+			sig = run_number(&body, &run, "signal");
+			id = hull_access_value(&body, &run, "id");
+			engine = hull_access_value(&body, &run, "engine");
+			why = hull_access_value(&body, &run, "why");
+			ended_shown += !running;
+			if (json) {
+				int first = 1;
+
+				printf("%s{\"id\":", shown > 0u ? "," : "");
+				json_text((const uint8_t *)(id != NULL ? id : ""), strlen(id != NULL ? id : ""));
+				printf(",\"engine\":");
+				json_text((const uint8_t *)(engine != NULL ? engine : ""), strlen(engine != NULL ? engine : ""));
+				printf(",\"state\":\"%s\",\"asker\":%lld,\"started\":%lld,\"ended\":", running ? "running" : "ended",
+				       run_number(&body, &run, "asker"), started);
+				if (running)
+					printf("null,\"status\":null,\"why\":null");
+				else {
+					printf("%lld,\"status\":%lld,\"why\":", ended, sig != 0 ? 128 + sig : code);
+					json_text((const uint8_t *)(why != NULL ? why : ""), strlen(why != NULL ? why : ""));
+				}
+				printf(",\"command\":[");
+				if (hull_access_find(&body, &run, "command", &list)) {
+					hull_sexpr_child(&body, &list, &item);
+					for (first = 1; hull_sexpr_next(&body, &item, &item); first = 0) {
+						printf("%s", first ? "" : ",");
+						json_text(body.data + item.content, item.content_length);
+					}
+				}
+				printf("],\"labels\":{");
+				if (hull_access_find(&body, &run, "labels", &list)) {
+					hull_sexpr_child(&body, &list, &item);
+					for (first = 1; hull_sexpr_next(&body, &item, &item); first = 0) {
+						hull_sexpr_form key;
+						hull_sexpr_form value;
+
+						hull_sexpr_child(&body, &item, &key);
+						printf("%s", first ? "" : ",");
+						json_text(body.data + key.content, key.content_length);
+						putchar(':');
+						if (hull_sexpr_next(&body, &key, &value))
+							json_text(body.data + value.content, value.content_length);
+						else
+							printf("null");
+					}
+				}
+				printf("}}");
+			} else {
+				if (running)
+					snprintf(state, sizeof state, "running");
+				else if (why != NULL && strcmp(why, "ended") != 0)
+					snprintf(state, sizeof state, "%lld %s", sig != 0 ? 128 + sig : code, why);
+				else
+					snprintf(state, sizeof state, "%lld", sig != 0 ? 128 + sig : code);
+				span_text((running ? now : ended) - started, took, sizeof took);
+				if (!running)
+					span_text(now - ended, ago, sizeof ago);
+				printf("%-20s %-22s %-7s %-8s", id != NULL ? id : "", state, took, ago);
+				/* Its labels, and without any its command. */
+				if (hull_access_find(&body, &run, "labels", &list)) {
+					hull_sexpr_child(&body, &list, &item);
+					while (hull_sexpr_next(&body, &item, &item)) {
+						hull_sexpr_form key;
+						hull_sexpr_form value;
+
+						if (!hull_sexpr_child(&body, &item, &key) || !hull_sexpr_next(&body, &key, &value))
+							continue;
+						putchar(' ');
+						print_text(&body, &key, 64u);
+						putchar('=');
+						print_text(&body, &value, 120u);
+					}
+				} else if (hull_access_find(&body, &run, "command", &list)) {
+					hull_sexpr_child(&body, &list, &item);
+					for (int words = 0; words < 8 && hull_sexpr_next(&body, &item, &item); words++) {
+						putchar(' ');
+						print_text(&body, &item, 60u);
+					}
+				}
+				putchar('\n');
+			}
+			shown++;
+			free(id);
+			free(engine);
+			free(why);
+		}
+	}
+	if (json)
+		printf("]\n");
+	hull_wire_close(&wire);
+	return 0;
 }
 
 /* `hull gc`: what the engines keep that nothing wants, reclaimed by the
@@ -10953,7 +11237,7 @@ static int dial(void)
 static int remote_command(const char *command)
 {
 	static const char *const commands[] = {
-		"run", "up", "plan", "check", "ps", "stop", "kill", "logs", "attach", "exec", "stats",
+		"run", "up", "plan", "check", "ps", "runs", "stop", "kill", "logs", "attach", "exec", "stats",
 		"pause", "unpause", "wake", "segment", "ssh", "proxy-ssh", "lease", "pool", "reserve", "release",
 		NULL
 	};
@@ -11581,6 +11865,26 @@ int main(int argc, char **argv)
 		return load(argv[2], argc == 4 ? argv[3] : NULL);
 	if (strcmp(command, "pull") == 0 && (argc == 3 || argc == 4))
 		return pull(argv[2], argc == 4 ? argv[3] : argv[2], NULL, 0);
+	if (strcmp(command, "runs") == 0) {
+		static options wanted;
+		int            json = 0;
+		int            all = 0;
+
+		for (int i = 2; i < argc; i++) {
+			if (strcmp(argv[i], "--json") == 0)
+				json = 1;
+			else if (strcmp(argv[i], "--all") == 0)
+				all = 1;
+			else if (strcmp(argv[i], "--label") == 0 && i + 1 < argc && strchr(argv[i + 1], '=') != NULL &&
+			         wanted.label_count < HULL_MAX_LABELS)
+				wanted.labels[wanted.label_count++] = argv[++i];
+			else {
+				usage(stderr);
+				return 2;
+			}
+		}
+		return list_runs(&wanted, json, all || json);
+	}
 	if (strcmp(command, "manifest") == 0 && argc == 4 && strcmp(argv[2], "show") == 0)
 		return show_manifest(argv[3]);
 	if (strcmp(command, "manifest") == 0 && argc == 5 && strcmp(argv[2], "composefs") == 0)
@@ -11876,6 +12180,14 @@ int main(int argc, char **argv)
 			}
 		} else if (strcmp(arg, "--no-wait") == 0 && strcmp(command, "run") == 0) {
 			o.wait = 0;
+		} else if (strcmp(arg, "--label") == 0 && i + 1 < argc && strcmp(command, "run") == 0) {
+			const char *label = argv[++i];
+
+			if (strchr(label, '=') == NULL || label[0] == '=' || o.label_count == HULL_MAX_LABELS) {
+				fprintf(stderr, "hull: --label is KEY=VALUE, %u at most\n", HULL_MAX_LABELS);
+				return 2;
+			}
+			o.labels[o.label_count++] = label;
 		} else if (strcmp(arg, "--lease") == 0 && i + 1 < argc && strcmp(command, "run") == 0) {
 			o.lease = argv[++i];
 		} else if (strcmp(arg, "--check") == 0 && strcmp(command, "build") == 0) {

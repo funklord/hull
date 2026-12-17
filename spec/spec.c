@@ -1032,6 +1032,8 @@ static const key machine_keys[] = {
 	/* Beside cpus and memory: how many processes it may have, and its
 	 * share of a busy processor against the host's 100. */
 	{ .name = "processes",     .type = COUNT },
+	/* What whoever runs it calls the run, kept in its record. */
+	{ .name = "labels",        .type = MAP, .names = env_name },
 	{ .name = "cpu_weight",    .type = COUNT },
 	/* Serial lines (section 8, Lines), after wake so no key before
 	 * moves. */
