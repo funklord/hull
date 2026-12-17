@@ -1,6 +1,6 @@
 """mp_bus.py -- MicroPython on an ESP32-S3, C3 or C6 board under hull, at its
-buses (test/board_test.sh): over `hull exec -t ID -- console`, an I2C bus with
-nothing on it scanned; with "radio" the sync word of a Heltec V3's SX1262 read
+buses (test/board_test.sh): over `hull exec -t ID -- console`, its clock set
+and set back, an I2C bus with nothing on it scanned; with "radio" the sync word of a Heltec V3's SX1262 read
 over SPI2, which ESP-IDF moves by DMA; with "watchdog" the first timer group's
 watchdog left to bite. One line for each. Usage: mp_bus.py HULL ID
 [radio|watchdog]... Bounded: every wait ends, and the console is closed."""
@@ -42,6 +42,8 @@ def ask(text, mark, seconds):
 time.sleep(1)
 ask("", rb">>> ", 10)
 ask("import machine; from machine import I2C, SPI, Pin, mem32", rb">>> ", 10)
+print("clock", ask("machine.freq(80000000); f = machine.freq(); machine.freq(160000000); print('is', f, machine.freq())",
+                   rb"is \d+ \d+", 40))
 print("i2c", ask("print('found', I2C(0, scl=Pin(6), sda=Pin(7)).scan())", rb"found \[.*\]", 40))
 if "radio" in sys.argv[3:]:
 	ask("s = SPI(1, 1000000, sck=Pin(9), mosi=Pin(10), miso=Pin(11)); n = Pin(8, Pin.OUT, value=1); b = bytearray(6)",

@@ -635,7 +635,8 @@ open(sys.argv[2], "wb").write(d + b"\xff" * (4 * 1024 * 1024 - len(d)))' "$c6" "
 		} | XDG_RUNTIME_DIR=$root/run-lora timeout 60 "$hull" exec c6mp -- console > /dev/null 2>&1
 		said=$(XDG_RUNTIME_DIR=$root/run-lora timeout 100 python3 -I "$(cd "$(dirname "$0")" && pwd)/board/mp_pin.py" "$hull" c6mp "$root/c6mp.out" 2>&1)
 		bus=$(XDG_RUNTIME_DIR=$root/run-lora timeout 90 python3 -I "$(cd "$(dirname "$0")" && pwd)/board/mp_bus.py" "$hull" c6mp 2>&1)
-		cases=$((cases + 1))
+		cases=$((cases + 2))
+		printf '%s\n' "$bus" | grep -qx 'clock is 80000000 160000000' || fail "a C6's clock is not what it was set to" "$bus"
 		printf '%s\n' "$bus" | grep -qxF 'i2c found []' || fail "a C6's I2C controller does not scan an empty bus" "$bus"
 		# Asleep and woken, by the timer and by a pin's EXT1.
 		slept=$(XDG_RUNTIME_DIR=$root/run-lora timeout 200 python3 -I "$(cd "$(dirname "$0")" && pwd)/board/mp_sleep.py" "$hull" c6mp ext1 2>&1)
@@ -667,7 +668,7 @@ open(sys.argv[2], "wb").write(d + b"\xff" * (4 * 1024 * 1024 - len(d)))' "$c6" "
 		printf '(machine (backend pc) (hostname "s3mp") (memory "8M") (source "image:./s3mp.fw") (tuning (pc (machine heltec-wifi-lora-32-v3) (lora "s3") (icount 3))))\n' \
 			> "$root/s3mp.conf"
 		(cd "$root" && XDG_RUNTIME_DIR=$root/run-lora HULL_ESP_LORA_QEMU=$LORA_QEMU \
-			exec timeout -k 2 300 "$hull" run -f "$root/s3mp.conf" > "$root/s3mp.out" 2>&1) &
+			exec timeout -k 2 600 "$hull" run -f "$root/s3mp.conf" > "$root/s3mp.out" 2>&1) &
 		runner=$!
 		tries=0
 		until grep -aq 'MicroPython v' "$root/s3mp.out" 2> /dev/null || [ "$tries" -ge 120 ]; do
@@ -686,10 +687,17 @@ open(sys.argv[2], "wb").write(d + b"\xff" * (4 * 1024 * 1024 - len(d)))' "$c6" "
 			done
 		} | XDG_RUNTIME_DIR=$root/run-lora timeout 60 "$hull" exec s3mp -- console > /dev/null 2>&1
 		said=$(XDG_RUNTIME_DIR=$root/run-lora timeout 100 python3 -I "$(cd "$(dirname "$0")" && pwd)/board/mp_pin.py" "$hull" s3mp "$root/s3mp.out" 2>&1)
-		bus=$(XDG_RUNTIME_DIR=$root/run-lora timeout 120 python3 -I "$(cd "$(dirname "$0")" && pwd)/board/mp_bus.py" "$hull" s3mp radio watchdog 2>&1)
+		slept=$(XDG_RUNTIME_DIR=$root/run-lora timeout 300 python3 -I "$(cd "$(dirname "$0")" && pwd)/board/mp_sleep.py" "$hull" s3mp ext1 2>&1)
+		bus=$(XDG_RUNTIME_DIR=$root/run-lora timeout 160 python3 -I "$(cd "$(dirname "$0")" && pwd)/board/mp_bus.py" "$hull" s3mp radio watchdog 2>&1)
 		XDG_RUNTIME_DIR=$root/run-lora timeout 30 "$hull" stop s3mp > /dev/null 2>&1
 		wait "$runner"
-		cases=$((cases + 6))
+		cases=$((cases + 10))
+		printf '%s\n' "$bus" | grep -qx 'clock is 80000000 160000000' || fail "an S3's clock is not what it was set to" "$bus"
+		printf '%s\n' "$slept" | grep -qx 'light is True True' || fail "an ESP32-S3 sleeps lightly as long as asked" "$slept"
+		printf '%s\n' "$slept" | grep -qx "deep DSLEEP True is True True b'kept'" ||
+			fail "an ESP32-S3 sleeps deeply, wakes by its timer, and its RTC memory is kept" "$slept"
+		{ printf '%s\n' "$slept" | grep -qx "pin held ''" && printf '%s\n' "$slept" | grep -qx 'pin DSLEEP is True 0'; } ||
+			fail "an ESP32-S3 sleeps until a pin wakes it" "$slept"
 		grep -aq 'ESP32S3 module with ESP32S3' "$root/s3mp.out" ||
 			fail "MicroPython's own image did not start on an ESP32-S3" "$(tail -5 "$root/s3mp.out")"
 		tr -d '\r' < "$root/s3mp.out" | grep -aqx 'read 32776 0' ||
