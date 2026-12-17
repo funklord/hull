@@ -1,3 +1,18 @@
+hull (0.90-039) unstable; urgency=medium
+
+  * `hull runs` shows what runs, for how long and whose it is, and how the
+    last runs ended and why; `--label KEY=VALUE` names a run.
+  * (security (readonly_root true)) covers what is mounted beneath the root:
+    a machine on the host's / wrote its /dev/shm.
+  * (scratch (size "8G") (paths "/home" "/tmp")) gives empty places of one
+    size together; (processes N) and (cpu_weight N) bound a machine beside
+    (memory ...), which has no swap above it and says when it was met.
+  * hull-genesis --sound serves a stepped machine's sound too.
+  * hull's own kernel has cgroup controllers, for limits inside a vm, and a
+    NAND's (bad N) blocks: rebuild it by `make kernel`.
+
+ -- Nabeel Sowan <nabeel@vibes.se>  Thu, 17 Dec 2026 01:04:42 +0100
+
 hull (0.90-038) unstable; urgency=medium
 
   * A stop, a Ctrl+C or a workload's end that came at the wrong instant on
