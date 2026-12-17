@@ -455,9 +455,10 @@ if [ -n "${LORA_QEMU:-}" ] && [ -n "${esp:-}" ] && [ -L "$root/cache/hull/${esp#
 	# which the firmware's own supplicant says is wrong; the password is on
 	# no command line.
 	joins_wpa() {
+		run=$root/${4:-run-lora}
 		printf '(machine (backend pc) (hostname "%s") (source "image:./%s") (network nat) (tuning (pc (machine %s) (wifi (ssid "home net") (password "correct, \\"horse")) (icount 3))))\n' \
 			"$1" "$3" "$2" > "$root/$1.conf"
-		(cd "$root" && XDG_RUNTIME_DIR=$root/run-lora HULL_ESP_LORA_QEMU=$LORA_QEMU \
+		(cd "$root" && XDG_RUNTIME_DIR=$run XDG_DATA_HOME=${6:-$root/data} HULL_ESP_LORA_QEMU=$LORA_QEMU \
 			exec timeout -k 2 200 "$hull" run -f "$root/$1.conf" > "$root/$1.out" 2>&1) &
 		runner=$!
 		tries=0
@@ -468,12 +469,12 @@ if [ -n "${LORA_QEMU:-}" ] && [ -n "${esp:-}" ] && [ -L "$root/cache/hull/${esp#
 		sleep 2
 		# The emulator is there to be seen, and what it was told is not.
 		seen=$(ps -eo args= | grep -c 'wifi-file,value=[^ ]*[w]ifi.txt') lines=$(ps -eo args= | grep -c '[c]orrect, "horse')
-		wrong=$(XDG_RUNTIME_DIR=$root/run-lora timeout 90 python3 -I "$(cd "$(dirname "$0")" && pwd)/board/mp_wifi.py" "$hull" "$1" 'home net' 'battery staple' 2>&1)
-		said=$(XDG_RUNTIME_DIR=$root/run-lora timeout 90 python3 -I "$(cd "$(dirname "$0")" && pwd)/board/mp_wifi.py" "$hull" "$1" 'home net' 'correct, "horse' 2>&1)
-		XDG_RUNTIME_DIR=$root/run-lora timeout 30 "$hull" stop "$1" > /dev/null 2>&1
+		wrong=$(XDG_RUNTIME_DIR=$run timeout 90 python3 -I "$(cd "$(dirname "$0")" && pwd)/board/mp_wifi.py" "$hull" "$1" 'home net' 'battery staple' 2>&1)
+		said=$(XDG_RUNTIME_DIR=$run timeout 90 python3 -I "$(cd "$(dirname "$0")" && pwd)/board/mp_wifi.py" "$hull" "$1" 'home net' 'correct, "horse' 2>&1)
+		XDG_RUNTIME_DIR=$run timeout 30 "$hull" stop "$1" > /dev/null 2>&1
 		wait "$runner"
 		cases=$((cases + 3))
-		printf '%s\n' "$wrong" | grep -q '^wifi False 0\.0\.0\.0 202' || fail "a wrong WPA2 password is refused, on $2" "$wrong"
+		printf '%s\n' "$wrong" | grep -q "^wifi False 0\.0\.0\.0 ${5:-202}" || fail "a wrong WPA2 password is refused, on $2" "$wrong"
 		printf '%s\n' "$said" | grep -q '^wifi True 10\.0\.2\.15' || fail "WPA2 is joined by its password, on $2" "$said"
 		[ "$seen" -ge 1 ] && [ "$lines" = 0 ] || fail "the WPA2 password is in a file, on no command line" "$seen emulators, $lines lines with it"
 	}
@@ -641,6 +642,8 @@ open(sys.argv[2], "wb").write(d + b"\xff" * (4 * 1024 * 1024 - len(d)))' "$c6" "
 				sleep 0.5
 			done
 		} | XDG_RUNTIME_DIR=$root/run-lora timeout 60 "$hull" exec c6mp -- console > /dev/null 2>&1
+		random=$(XDG_RUNTIME_DIR=$root/run-lora timeout 60 python3 -I "$(cd "$(dirname "$0")" && pwd)/board/say.py" "$hull" c6mp "$root/c6mp.out" 20 \
+			"import os; print('random', os.urandom(16) != os.urandom(16))" '^random (True|False)$' 2>&1)
 		said=$(XDG_RUNTIME_DIR=$root/run-lora timeout 100 python3 -I "$(cd "$(dirname "$0")" && pwd)/board/mp_pin.py" "$hull" c6mp "$root/c6mp.out" 2>&1)
 		bus=$(XDG_RUNTIME_DIR=$root/run-lora timeout 200 python3 -I "$(cd "$(dirname "$0")" && pwd)/board/mp_bus.py" "$hull" c6mp dma wifi 2>&1)
 		cases=$((cases + 4))
@@ -661,6 +664,8 @@ open(sys.argv[2], "wb").write(d + b"\xff" * (4 * 1024 * 1024 - len(d)))' "$c6" "
 			fail "an ESP32-C6 sleeps deeply, wakes by its timer, and its RTC memory is kept" "$slept"
 		{ printf '%s\n' "$slept" | grep -qx "pin held ''" && printf '%s\n' "$slept" | grep -qx 'pin SLEEP_WAKEUP is True 0'; } ||
 			fail "an ESP32-C6 sleeps until a pin wakes it" "$slept"
+		cases=$((cases + 1))
+		[ "$random" = 'random True' ] || fail "an ESP32-C6's random numbers differ" "$random"
 		grep -aq 'ESP32C6 module with ESP32C6' "$root/c6mp.out" ||
 			fail "MicroPython's own image did not start on an ESP32-C6" "$(tail -5 "$root/c6mp.out")"
 		tr -d '\r' < "$root/c6mp.out" | grep -aqx 'read 32776 0' ||
@@ -789,6 +794,90 @@ open(sys.argv[2], "wb").write(d + b"\xff" * (4 * 1024 * 1024 - len(d)))' "$c6" "
 			printf '%s\n' "$said" | grep -qx 'adc is 512' || fail "an ESP8266's ADC reads what hull drives it with" "$said"
 			printf '%s\n' "$said" | grep -qx 'pin is 0 1 1' || fail "an ESP8266's pin is pressed, read and interrupts" "$said"
 			printf '%s\n' "$said" | grep -qx "deep is True b'kept' kept" || fail "an ESP8266 sleeps deeply and wakes by its timer" "$said"
+			# Its WiFi, as the others': WPA2 (its SDK says no more of a wrong
+			# password than that it is still connecting), two on a segment,
+			# and its own access point.
+			joins_wpa e8w d1-mini e8.fw run-rom 1 "$root/romdata"
+			e8() {
+				(cd "$root" && XDG_RUNTIME_DIR=$root/run-rom XDG_DATA_HOME=$root/romdata HULL_ESP_LORA_QEMU=$LORA_QEMU \
+					exec timeout -k 2 300 "$hull" run -f "$root/$1.conf" > "$root/$1.out" 2>&1) &
+				runner=$!
+				tries=0
+				until [ "$(grep -ac 'MicroPython v' "$root/$1.out" 2> /dev/null)" -ge "$2" ] || [ "$tries" -ge 160 ]; do
+					tries=$((tries + 1))
+					sleep 0.5
+				done
+				sleep 2
+			}
+			cp "$e8" "$root/e8b.fw"
+			printf '(machines\n  (ea (backend pc) (source "image:./e8.fw") (segments "air8") (tuning (pc (machine nodemcu-v2) (icount 3))))\n  (eb (backend pc) (source "image:./e8b.fw") (segments "air8") (tuning (pc (machine d1-mini) (icount 3)))))\n' \
+				> "$root/air8.conf"
+			e8 air8 2
+			said=$(XDG_RUNTIME_DIR=$root/run-rom timeout 170 python3 -I "$(cd "$(dirname "$0")" && pwd)/board/mp_wire.py" "$hull" ea eb 2>&1)
+			XDG_RUNTIME_DIR=$root/run-rom timeout 30 "$hull" stop ea > /dev/null 2>&1
+			XDG_RUNTIME_DIR=$root/run-rom timeout 30 "$hull" stop eb > /dev/null 2>&1
+			wait "$runner"
+			cases=$((cases + 2))
+			printf '%s\n' "$said" | grep -q "^heard b'over the air'" ||
+				fail "two ESP8266s on one segment by WiFi did not hear each other" "$said"
+			printf '(machine (backend pc) (hostname "e8ap") (source "image:./e8.fw") (network nat) (ports (port (host 8097) (guest 80))) (tuning (pc (machine esp8266) (wifi (station_password "board secret")) (icount 3))))\n' \
+				> "$root/e8ap.conf"
+			e8 e8ap 1
+			said=$(XDG_RUNTIME_DIR=$root/run-rom timeout 200 python3 -I "$(cd "$(dirname "$0")" && pwd)/board/mp_ap.py" "$hull" e8ap "$root/e8ap.out" 8097 'board secret' 2>&1)
+			XDG_RUNTIME_DIR=$root/run-rom timeout 30 "$hull" stop e8ap > /dev/null 2>&1
+			wait "$runner"
+			printf '%s\n' "$said" | grep -qx "got 30000, heard b'hello board'" ||
+				fail "an ESP8266's own WPA2 access point is joined and served through" "$said"
+			# Two that are widely run and by others: Espressif's AT firmware,
+			# on its RTOS SDK, whose driver takes the WiFi's interrupt as the
+			# NMI and its frames over several descriptors, and whose logging on
+			# the second port, read by nobody, once stopped it; and Tasmota, a
+			# home automation device's, set up over its serial port and then
+			# switched over HTTP, its page of full-sized frames.
+			at=${BUILD_DIR:?}/test/board-data/ESP-WROOM-02-AT-V2.2.1.0.zip
+			[ -f "$at" ] || curl -fsS -m 200 -o "$at.part" \
+				https://dl.espressif.com/esp-at/firmwares/esp8266/ESP-WROOM-02-AT-V2.2.1.0.zip &&
+				mv "$at.part" "$at" 2> /dev/null
+			if [ -f "$at" ] && printf '2222a29237d32040ce7d5620cf7e37b9664023301915db22651fbd2e79e3e2f7  %s\n' "$at" | sha256sum -c --quiet > /dev/null 2>&1; then
+				python3 -I -c '
+import sys, zipfile
+z = zipfile.ZipFile(sys.argv[1])
+name, = [n for n in z.namelist() if n.endswith("/factory/factory_WROOM-02.bin")]
+open(sys.argv[2], "wb").write(z.read(name))' "$at" "$root/at8.fw"
+				printf '(machine (backend pc) (hostname "at8") (source "image:./at8.fw") (network nat) (tuning (pc (machine esp8266) (wifi (ssid "home net") (password "correct horse")) (icount 3))))\n' \
+					> "$root/at8.conf"
+				e8 at8 0
+				said=$(XDG_RUNTIME_DIR=$root/run-rom timeout 200 python3 -I "$(cd "$(dirname "$0")" && pwd)/board/say.py" "$hull" at8 "$root/at8.out" 50 \
+					'' '^ready$' 'AT+CWMODE=1' '^OK$' 'AT+CWJAP="home net","correct horse"' '^WIFI GOT IP$' 'AT+PING="10.0.2.2"' '^\+PING:[0-9]+$' 2>&1)
+				second=$(XDG_RUNTIME_DIR=$root/run-rom timeout 4 "$hull" exec at8 -- console 2 < /dev/null | tr -d '\r')
+				XDG_RUNTIME_DIR=$root/run-rom timeout 30 "$hull" stop at8 > /dev/null 2>&1
+				wait "$runner"
+				cases=$((cases + 2))
+				printf '%s\n' "$said" | grep -q '^+PING:' || fail "Espressif's AT firmware joins by WPA2 and pings, on an ESP8266" "$said"
+				{ printf '%s\n' "$second" | grep -q '2nd stage bootloader' && printf '%s\n' "$second" | grep -q 'packets transmitted'; } ||
+					fail "what a board said on its second port is kept for the console that comes" "$second"
+			else
+				printf 'board: no AT firmware tried: it was not fetched\n'
+			fi
+			tas=${BUILD_DIR:?}/test/board-data/tasmota-16.0.0.bin
+			[ -f "$tas" ] || curl -fsS -m 200 -o "$tas.part" http://ota.tasmota.com/tasmota/release-16.0.0/tasmota.bin &&
+				mv "$tas.part" "$tas" 2> /dev/null
+			if [ -f "$tas" ] && printf 'f928bbcd8cec62156a6165828844ff40c406b358c4dba9a4d445bd60056c9b14  %s\n' "$tas" | sha256sum -c --quiet > /dev/null 2>&1; then
+				cp "$tas" "$root/tas.fw"
+				printf '(machine (backend pc) (hostname "tas") (source "image:./tas.fw") (network nat) (ports (port (host 8096) (guest 80))) (tuning (pc (machine d1-mini) (wifi (ssid "home net") (password "correct horse")) (icount 3))))\n' \
+					> "$root/tas.conf"
+				e8 tas 0
+				said=$(XDG_RUNTIME_DIR=$root/run-rom timeout 200 python3 -I "$(cd "$(dirname "$0")" && pwd)/board/say.py" "$hull" tas "$root/tas.out" 60 \
+					'' 'Web server active' 'SetOption128 1' '"SetOption128":"ON"' 'Backlog SSID1 home net; Password1 correct horse' 'IP address 10\.0\.2\.15' 2>&1)
+				at=$(XDG_RUNTIME_DIR=$root/run-rom "$hull" ps | awk '$1 == "tas" { print $2 }')
+				said="$said $(curl -sS -m 20 "http://$at:8096/cm?cmnd=Power%20ON" 2>&1) $(curl -sS -m 20 "http://$at:8096/" 2>&1 | tail -c 40)"
+				XDG_RUNTIME_DIR=$root/run-rom timeout 30 "$hull" stop tas > /dev/null 2>&1
+				wait "$runner"
+				cases=$((cases + 1))
+				case $said in *'{"POWER":"ON"}'*'</html>'*) : ;; *) fail "Tasmota on an ESP8266 joins by WPA2 and is switched over HTTP" "$said" ;; esac
+			else
+				printf 'board: no Tasmota tried: it was not fetched\n'
+			fi
 		else
 			printf 'board: no MicroPython on an ESP8266: ESP8266_ROM names no boot ROM\n'
 		fi

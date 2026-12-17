@@ -1327,10 +1327,10 @@ index 5e43732..fde33f5 100644
      qdev_init_gpio_out_named(DEVICE(sbd), &s->cpu_reset_req[0], ESP32_RTC_CPU_RESET_GPIO, ESP32_CPU_COUNT);
 diff --git a/hw/misc/esp32_wifi.c b/hw/misc/esp32_wifi.c
 new file mode 100644
-index 0000000..856836b
+index 0000000..e5b370b
 --- /dev/null
 +++ b/hw/misc/esp32_wifi.c
-@@ -0,0 +1,454 @@
+@@ -0,0 +1,461 @@
 +#include "qemu/osdep.h"
 +#include "qemu/log.h"
 +#include "qemu/error-report.h"
@@ -1602,6 +1602,9 @@ index 0000000..856836b
 +}
 +
 +void Esp32_WLAN_frame_delivered(Esp32WifiState *s){
++    if (s->receive) {
++        return;
++    }
 +    s->raw_interrupt |= 0x80;
 +    qemu_set_irq(s->irq, 1);
 +}
@@ -1660,6 +1663,10 @@ index 0000000..856836b
 +}
 +// frame from ap to esp32
 +void Esp32_sendFrame(Esp32WifiState *s, mac80211_frame *frame,int length, int signal_strength) {
++    if (s->receive) {
++        s->receive(s, frame, length, signal_strength);
++        return;
++    }
 +    if(s->dma_inlink_address==0) return;
 +    uint8_t *header=malloc(sizeof(wifi_pkt_rx_ctrl_t)+length);
 +    memset(header,0,sizeof(wifi_pkt_rx_ctrl_t)+length);
@@ -1787,10 +1794,10 @@ index 0000000..856836b
 +type_init(esp32_wifi_register_types)
 diff --git a/hw/misc/esp32_wifi_ap.c b/hw/misc/esp32_wifi_ap.c
 new file mode 100644
-index 0000000..13c2d5a
+index 0000000..71e8344
 --- /dev/null
 +++ b/hw/misc/esp32_wifi_ap.c
-@@ -0,0 +1,1201 @@
+@@ -0,0 +1,1224 @@
 +/**
 + * QEMU WLAN access point emulation
 + *
@@ -2003,6 +2010,7 @@ index 0000000..13c2d5a
 +    bool peer_set;
 +    bool native;            /* a host has used the station's MAC */
 +    bool secure;            /* it asks for WPA2 */
++    uint8_t group;          /* in this cipher for the group: 4 CCMP, 2 TKIP, an ESP8266's */
 +    bool barred;            /* and no password was given for it */
 +} softap;
 +static const uint8_t softap_station[6] = {0x02, 0x53, 0x36, 0x30, 0x00, 0x02};
@@ -2036,12 +2044,26 @@ index 0000000..13c2d5a
 +        struct mac80211_frame *ask = Esp32_WLAN_create_association_request(&ap);
 +        if (softap.secure) {
 +            ask->data_and_fcs[0] |= 0x10;                   /* privacy */
-+            memcpy(ask->data_and_fcs + ask->frame_length - IEEE80211_HEADER_SIZE, esp32_wpa_rsn,
++            memcpy(ask->data_and_fcs + ask->frame_length - IEEE80211_HEADER_SIZE, esp32_wpa_sta_rsn(),
 +                   sizeof(esp32_wpa_rsn));
 +            ask->frame_length += sizeof(esp32_wpa_rsn);
 +        }
 +        esp32_softap_send(s, ask);
 +    }
++}
++
++/* The group's cipher in a beacon's RSN element, CCMP where it has none. */
++static uint8_t esp32_softap_group(const struct mac80211_frame *frame)
++{
++    const uint8_t *tags = frame->data_and_fcs;
++    size_t length = frame->frame_length - IEEE80211_HEADER_SIZE;
++
++    for (size_t at = 12; at + 8 <= length; at += 2 + tags[at + 1]) {
++        if (tags[at] == 0x30) {
++            return tags[at + 7];
++        }
++    }
++    return 4;
 +}
 +
 +static void esp32_softap_drop(const char *why)
@@ -2082,7 +2104,9 @@ index 0000000..13c2d5a
 +            softap.last_try = 0;
 +            /* Privacy, in the beacon's capabilities. */
 +            softap.secure = (frame->data_and_fcs[10] & 0x10) != 0;
-+            softap.barred = !esp32_wpa_sta_start(s, softap.bssid, softap_station, ssid, softap.secure);
++            softap.group = esp32_softap_group(frame);
++            softap.barred = !esp32_wpa_sta_start(s, softap.bssid, softap_station, ssid, softap.secure,
++                                                 softap.group);
 +            printf("esp32_wifi: guest SoftAP %s up%s\n", ssid,
 +                   softap.barred ? ", and station-password gives no password for it" : "");
 +            fflush(stdout);
@@ -2109,7 +2133,12 @@ index 0000000..13c2d5a
 +            }
 +            break;
 +        case IEEE80211_TYPE_MGT_SUBTYPE_ASSOCIATION_RESP:
-+            if (softap.state == SOFTAP_ASSOCIATING) {
++            /* Refused, as by one that has the station's last association yet: from
++             * the start again, in a second. */
++            if (softap.state == SOFTAP_ASSOCIATING && lduw_le_p(frame->data_and_fcs + 2) != 0) {
++                softap.state = SOFTAP_AUTHENTICATING;
++                softap.last_try = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
++            } else if (softap.state == SOFTAP_ASSOCIATING) {
 +                softap.state = SOFTAP_ASSOCIATED;
 +            }
 +            break;
@@ -2117,7 +2146,8 @@ index 0000000..13c2d5a
 +        case IEEE80211_TYPE_MGT_SUBTYPE_DISASSOCIATION:
 +            softap.state = SOFTAP_AUTHENTICATING;
 +            softap.last_try = 0;
-+            esp32_wpa_sta_start(s, softap.bssid, softap_station, softap.ssid, softap.secure);
++            esp32_wpa_sta_start(s, softap.bssid, softap_station, softap.ssid, softap.secure,
++                                softap.group);
 +            break;
 +        }
 +        return true;
@@ -2816,8 +2846,8 @@ index 0000000..13c2d5a
 +                // add packet content
 +                ethernet_frame_size = frame->frame_length -IEEE80211_HEADER_SIZE;
 +
-+                if (ethernet_frame_size > sizeof(ethernet_frame)) {
-+                    ethernet_frame_size = sizeof(ethernet_frame);
++                if (ethernet_frame_size > sizeof(ethernet_frame) - 14) {
++                    ethernet_frame_size = sizeof(ethernet_frame) - 14;
 +                }
 +                memcpy(&ethernet_frame[14], &frame->data_and_fcs[0], ethernet_frame_size);
 +                // add size of ethernet header
@@ -2977,8 +3007,8 @@ index 0000000..13c2d5a
 +
 +            // for some reason, the packet is 22 bytes too small (??)
 +            ethernet_frame_size += 22;
-+            if (ethernet_frame_size > sizeof(ethernet_frame)) {
-+                ethernet_frame_size = sizeof(ethernet_frame);
++            if (ethernet_frame_size > sizeof(ethernet_frame) - 14) {
++                ethernet_frame_size = sizeof(ethernet_frame) - 14;
 +            }
 +            memcpy(&ethernet_frame[14], &frame->data_and_fcs[8], ethernet_frame_size);
 +            // add size of ethernet header
@@ -3661,10 +3691,10 @@ index 0000000..5c06b6d
 +#endif // esp32_wlan_packet_h
 diff --git a/hw/misc/esp32_wpa.c b/hw/misc/esp32_wpa.c
 new file mode 100644
-index 0000000..f5b64ed
+index 0000000..9df0658
 --- /dev/null
 +++ b/hw/misc/esp32_wpa.c
-@@ -0,0 +1,443 @@
+@@ -0,0 +1,451 @@
 +/*
 + * WPA2-Personal as an access point does it: the RSN element, the four-way
 + * handshake (IEEE 802.11-2016, 12.7.6) with CCMP for both keys, and the packet
@@ -3988,6 +4018,7 @@ index 0000000..f5b64ed
 +    uint8_t station[6];
 +    uint8_t pmk[32];
 +    uint8_t ptk[48];
++    uint8_t rsn[22];
 +    uint8_t snonce[32];
 +    uint64_t sent_pn;
 +} sta;
@@ -3997,10 +4028,17 @@ index 0000000..f5b64ed
 +    memset(&sta, 0, sizeof(sta));
 +}
 +
++const uint8_t *esp32_wpa_sta_rsn(void)
++{
++    return sta.rsn;
++}
++
 +bool esp32_wpa_sta_start(Esp32WifiState *s, const uint8_t *bssid, const uint8_t *station, const char *ssid,
-+                         bool secure)
++                         bool secure, uint8_t group)
 +{
 +    esp32_wpa_sta_stop();
++    memcpy(sta.rsn, esp32_wpa_rsn, sizeof(sta.rsn));
++    sta.rsn[7] = group;
 +    if (!secure) {
 +        return true;
 +    }
@@ -4069,7 +4107,7 @@ index 0000000..f5b64ed
 +    if (!(info & KEY_MIC)) {
 +        make_ptk(sta.pmk, sta.ap, sta.station, key + AT_NONCE, sta.snonce, sta.ptk);
 +        sta.open = false;
-+        *answer = sta_answer(s, key, KEY_VERSION_AES | KEY_PAIRWISE | KEY_MIC, esp32_wpa_rsn, 22);
++        *answer = sta_answer(s, key, KEY_VERSION_AES | KEY_PAIRWISE | KEY_MIC, sta.rsn, 22);
 +    } else if (!mic_holds(sta.ptk, key, length)) {
 +        say("the guest's access point has another password than station-password");
 +    } else {
@@ -4110,10 +4148,10 @@ index 0000000..f5b64ed
 +}
 diff --git a/hw/misc/esp32_wpa.h b/hw/misc/esp32_wpa.h
 new file mode 100644
-index 0000000..d017622
+index 0000000..7645df7
 --- /dev/null
 +++ b/hw/misc/esp32_wpa.h
-@@ -0,0 +1,52 @@
+@@ -0,0 +1,54 @@
 +/*
 + * The access point's side of WPA2-Personal, for the Wi-Fi the ESP32 models
 + * have (esp32_wpa.c).
@@ -4150,7 +4188,9 @@ index 0000000..d017622
 +/* A station begins anew with the access point `bssid` named `ssid`, which asks
 + * for WPA2 or does not. False where it does and no password was given. */
 +bool esp32_wpa_sta_start(Esp32WifiState *s, const uint8_t *bssid, const uint8_t *station, const char *ssid,
-+                         bool secure);
++                         bool secure, uint8_t group);
++/* The RSN element the station asks with, in the group's cipher it was offered. */
++const uint8_t *esp32_wpa_sta_rsn(void);
 +void esp32_wpa_sta_stop(void);
 +
 +/* A data frame the guest's access point sent it, its CCMP header taken off.
@@ -4522,10 +4562,10 @@ index 14c045c..c977305 100644
      qdev_init_gpio_in(DEVICE(s), esp32c3_reset_request, ESP32C3_COUNT_RESET);
 diff --git a/hw/misc/esp32c3_wifi.c b/hw/misc/esp32c3_wifi.c
 new file mode 100644
-index 0000000..62f9692
+index 0000000..dfc984d
 --- /dev/null
 +++ b/hw/misc/esp32c3_wifi.c
-@@ -0,0 +1,274 @@
+@@ -0,0 +1,277 @@
 +#include "qemu/osdep.h"
 +#include "qemu/log.h"
 +#include "qemu/error-report.h"
@@ -4627,6 +4667,9 @@ index 0000000..62f9692
 +}
 +
 +void Esp32_WLAN_frame_delivered(Esp32WifiState *s){
++    if (s->receive) {
++        return;
++    }
 +    s->raw_interrupt |= 0x80;
 +    qemu_set_irq(s->irq, 1);
 +}
@@ -4676,8 +4719,8 @@ index 0000000..62f9692
 +}
 +// frame from ap to esp32
 +void Esp32_sendFrame(Esp32WifiState *s, mac80211_frame *frame,int length, int signal_strength) {    
-+    if (s->c6) {
-+        esp32c6_wifi_receive(s, frame, length, signal_strength);
++    if (s->receive) {
++        s->receive(s, frame, length, signal_strength);
 +        return;
 +    }
 +    if(s->dma_inlink_address==0) return;
@@ -5536,7 +5579,7 @@ index 3501197..dc31738 100644
  #if SPI_MEM_DEBUG
 diff --git a/hw/misc/esp32c6_wifi.c b/hw/misc/esp32c6_wifi.c
 new file mode 100644
-index 0000000..76f36e4
+index 0000000..44a0738
 --- /dev/null
 +++ b/hw/misc/esp32c6_wifi.c
 @@ -0,0 +1,300 @@
@@ -5675,7 +5718,7 @@ index 0000000..76f36e4
 +    return (own[1] & BIT(16)) && memcmp(bytes, address, 6) == 0;
 +}
 +
-+void esp32c6_wifi_receive(Esp32WifiState *s, mac80211_frame *frame, int length, int signal)
++static void receive(Esp32WifiState *s, mac80211_frame *frame, int length, int signal)
 +{
 +    Esp32c6WifiState *c = ESP32C6_WIFI(s);
 +    g_autofree uint8_t *whole = g_malloc0(RX_HEADER + length);
@@ -5811,7 +5854,7 @@ index 0000000..76f36e4
 +{
 +    Esp32WifiState *s = ESP32_WIFI(dev);
 +
-+    s->c6 = true;
++    s->receive = receive;
 +    memory_region_init_io(&s->iomem, OBJECT(dev), &esp32c6_wifi_ops, dev, TYPE_ESP32C6_WIFI, ESP32C6_WIFI_SIZE);
 +    sysbus_init_mmio(SYS_BUS_DEVICE(dev), &s->iomem);
 +    sysbus_init_irq(SYS_BUS_DEVICE(dev), &s->irq);
@@ -6167,6 +6210,347 @@ index 76076c7..b076c01 100644
      qdev_init_gpio_out_named(DEVICE(sbd), &s->dig_reset_req, ESP32S3_RTC_DIG_RESET_GPIO, 1);
      qdev_init_gpio_out_named(DEVICE(sbd), &s->cpu_reset_req[0], ESP32S3_RTC_CPU_RESET_GPIO, ESP32S3_CPU_COUNT);
      qdev_init_gpio_out_named(DEVICE(sbd), &s->cpu_stall_req[0], ESP32S3_RTC_CPU_STALL_GPIO, ESP32S3_CPU_COUNT);
+diff --git a/hw/misc/esp8266_wifi.c b/hw/misc/esp8266_wifi.c
+new file mode 100644
+index 0000000..0b4e95b
+--- /dev/null
++++ b/hw/misc/esp8266_wifi.c
+@@ -0,0 +1,335 @@
++/*
++ * esp8266_wifi.c -- the ESP8266's WiFi MAC, at 0x3ff20000: its interrupts, its
++ * ring of receive descriptors and its send queues, joined to the access point
++ * of esp32_wifi_ap.c as the ESP32's, C3's and C6's are, which are its
++ * descendants. Whole 802.11 frames, with no rates, air time or loss, and
++ * encryption the access point's doing.
++ *
++ * The registers are as Espressif's own driver uses them (ESP8266_RTOS_SDK's
++ * libpp.a, its wDev_* functions) and as a running one writes them. The header
++ * before a frame received is the SDK's RxControl. The second ring, at 0x0c, for
++ * short frames, is left empty: all go to the first.
++ *
++ * This code is licensed under the GPL version 2 or later, as QEMU's is.
++ */
++
++#include "qemu/osdep.h"
++#include "qemu/guest-random.h"
++#include "qemu/log.h"
++#include "qemu/module.h"
++#include "qemu/timer.h"
++#include "exec/address-spaces.h"
++#include "hw/irq.h"
++#include "hw/misc/esp8266_wifi.h"
++#include "esp32_wlan_packet.h"
++
++enum {
++    RX_CONTROL = 0x0004,        /* bit 31: receiving */
++    RX_BASE = 0x0008,
++    RX_LAST = 0x0014,
++    RX_NEXT = 0x001c,
++    RX_ACTIVITY = 0x01c0,       /* moves with what is in the air: the RTOS SDK's driver
++                                 * resets a receiver where it has stood still */
++    TIME = 0x0c00,
++    INT_ENABLE = 0x0c18,
++    INT_RAW = 0x0c1c,
++    INT_STATUS = 0x0c20,
++    INT_CLEAR = 0x0c24,
++    BSSID0 = 0x0c28,            /* interface i's network, 8 bytes apart */
++    ADDRESS0 = 0x0c48,          /* and its own, 8 bytes apart */
++    ADDRESS_MASK0 = 0x0c5c,     /* bit 16: that address is in use */
++    TX_STATUS = 0x0c84,         /* the queue from bits 8 and 12, how it went from bit 28, 0 well */
++    TXQ0 = 0x0dc4,              /* queue q is 24 bytes lower each; bits 31 and 30 start it */
++    RANDOM = 0x0e44,
++    CLOCK0 = 0x1004,            /* clock i, low and high, 0x44 bytes apart */
++    CLOCK1_CONTROL = 0x1058,    /* bit 26: set to what is in the next two */
++    CLOCK1_LOAD = 0x105c,
++    ALARM0 = 0x1098,            /* bit 31: on; then when, low and high; 0x30 bytes apart */
++    RECEIVED = 0x10fc,          /* when the last frame came */
++    RECEIVED_TOO = 0x1100,
++};
++#define TX_QUEUES       11
++#define TX_START        0xc0000000u
++#define INT_RECEIVED    BIT(8)
++#define INT_STARTED     BIT(18)     /* a frame is going: the older driver insists on it before... */
++#define INT_SENT        BIT(19)     /* ...this, that it is gone */
++#define RX_HEADER       12
++#define RX_STRENGTH     93      /* what the driver takes from the strength, to have dBm */
++/* Of clock 0 and clock 1. */
++#define INT_ALARM(i)    BIT(27 - (i))
++
++static void update(Esp8266WifiState *w)
++{
++    Esp32WifiState *s = ESP32_WIFI(w);
++
++    /* One is told of at a time, in TX_STATUS. */
++    if (w->sent) {
++        uint32_t q = ctz32(w->sent);
++
++        /* The RTOS SDK's driver reads the queue at bit 8, the other SDK's at 12. */
++        w->regs[TX_STATUS / 4] = q << 8 | q << 12;
++        s->raw_interrupt |= INT_STARTED | INT_SENT;
++    }
++    qemu_set_irq(s->irq, (s->raw_interrupt & w->regs[INT_ENABLE / 4]) != 0);
++}
++
++static uint64_t clock_us(Esp8266WifiState *w, int i)
++{
++    return qemu_clock_get_us(QEMU_CLOCK_VIRTUAL) - w->zero_us[i];
++}
++
++static void alarm_set(Esp8266WifiState *w, int i)
++{
++    const uint32_t *r = &w->regs[(ALARM0 + 0x30 * i) / 4];
++    uint64_t when = r[1] | (uint64_t)r[2] << 32;
++
++    if (r[0] & BIT(31)) {
++        timer_mod(w->alarm[i], MAX(when, clock_us(w, i)) + w->zero_us[i]);
++    } else {
++        timer_del(w->alarm[i]);
++    }
++}
++
++static void alarm_rang(Esp8266WifiState *w, int i)
++{
++    w->regs[(ALARM0 + 0x30 * i) / 4] &= ~BIT(31);
++    ESP32_WIFI(w)->raw_interrupt |= INT_ALARM(i);
++    update(w);
++}
++
++static void alarm0_rang(void *opaque)
++{
++    alarm_rang(opaque, 0);
++}
++
++static void alarm1_rang(void *opaque)
++{
++    alarm_rang(opaque, 1);
++}
++
++static bool read_descriptor(uint32_t at, dma_list_item *d)
++{
++    return address_space_read(&address_space_memory, at, MEMTXATTRS_UNSPECIFIED, d, sizeof(*d)) == MEMTX_OK;
++}
++
++static void transmit(Esp8266WifiState *w, unsigned q, uint32_t value)
++{
++    Esp32WifiState *s = ESP32_WIFI(w);
++    mac80211_frame frame = { 0 };
++    uint32_t at = 0x3ffc0000 | (value & 0x3ffff);
++    uint32_t length = 0;
++    dma_list_item d;
++
++    /* Bounded by the frame: a chain that joins itself ends when it is full. */
++    for (int i = 0; i < 64 && read_descriptor(at, &d); i++) {
++        if (length + d.length > offsetof(mac80211_frame, frame_length)) {
++            qemu_log_mask(LOG_GUEST_ERROR, "esp8266_wifi: a frame of more than %u bytes to send, dropped\n", length);
++            length = 0;
++            break;
++        }
++        address_space_read(&address_space_memory, d.address, MEMTXATTRS_UNSPECIFIED, (uint8_t *)&frame + length,
++                           d.length);
++        length += d.length;
++        if (d.eof || d.next == 0) {
++            break;
++        }
++        at = d.next;
++    }
++    if (length != 0) {
++        frame.frame_length = length;
++        Esp32_WLAN_handle_frame(s, &frame);
++    }
++    w->sent |= 1u << q;
++    update(w);
++}
++
++static bool same(const Esp8266WifiState *w, unsigned at, const uint8_t *address)
++{
++    uint8_t bytes[8];
++
++    stl_le_p(bytes, w->regs[at / 4]);
++    stl_le_p(bytes + 4, w->regs[at / 4 + 1]);
++    return memcmp(bytes, address, 6) == 0;
++}
++
++static void receive(Esp32WifiState *s, mac80211_frame *frame, int length, int signal)
++{
++    Esp8266WifiState *w = ESP8266_WIFI(s);
++    g_autofree uint8_t *whole = g_malloc0(RX_HEADER + length);
++    bool group = frame->destination_address[0] & 1;
++    uint32_t first = (uint8_t)(signal + RX_STRENGTH) | 11 << 8 | (group ? BIT(12) : 0) | (length & 0xfff) << 16;
++    dma_list_item d;
++
++    /* The driver links a descriptor it gives back to the one before it. */
++    if (w->next == 0 && w->last != 0 && read_descriptor(w->last, &d)) {
++        w->next = d.next;
++    }
++    if (!(w->regs[RX_CONTROL / 4] & BIT(31)) || w->next == 0) {
++        return;
++    }
++    /* As many descriptors as it fills: the RTOS SDK's are of half a kilobyte. */
++    for (uint32_t at = w->next, room = 0; room < RX_HEADER + length; at = d.next) {
++        if (at == 0 || !read_descriptor(at, &d) || !d.owner || d.address == 0 || d.size == 0) {
++            qemu_log_mask(LOG_GUEST_ERROR, "esp8266_wifi: no room at %08x for a frame of %d bytes\n", w->next, length);
++            return;
++        }
++        room += d.size;
++    }
++    for (int i = 0; i < 2; i++) {
++        bool used = w->regs[(ADDRESS_MASK0 + 8 * i) / 4] & BIT(16);
++
++        if (used && (group || same(w, ADDRESS0 + 8 * i, frame->destination_address))) {
++            first |= BIT(28 + i);
++        }
++        if (used && same(w, BSSID0 + 8 * i, frame->bssid_address)) {
++            first |= BIT(30 + i);
++        }
++    }
++    stl_le_p(whole, first);
++    stl_le_p(whole + 8, (esp32_wifi_channel & 0xf) << 16);
++    memcpy(whole + RX_HEADER, frame, length);
++    for (int done = 0; done < RX_HEADER + length; done += d.length) {
++        read_descriptor(w->next, &d);
++        d.length = MIN(d.size, RX_HEADER + length - done);
++        d.eof = done + d.length == RX_HEADER + length;
++        d.owner = 0;
++        address_space_write(&address_space_memory, d.address, MEMTXATTRS_UNSPECIFIED, whole + done, d.length);
++        address_space_write(&address_space_memory, w->next, MEMTXATTRS_UNSPECIFIED, &d, 4);
++        w->last = w->next;
++        w->next = d.next;
++    }
++    w->received = clock_us(w, 0);
++    s->raw_interrupt |= INT_RECEIVED;
++    update(w);
++}
++
++static uint64_t esp8266_wifi_read(void *opaque, hwaddr addr, unsigned size)
++{
++    Esp8266WifiState *w = opaque;
++    Esp32WifiState *s = ESP32_WIFI(w);
++    uint32_t value;
++
++    switch (addr) {
++    case RX_LAST:
++        return w->last;
++    case RX_NEXT:
++        return w->next;
++    case RX_ACTIVITY:
++    case TIME:
++        return (uint32_t)qemu_clock_get_us(QEMU_CLOCK_VIRTUAL);
++    case CLOCK0:
++    case CLOCK0 + 0x44:
++        return (uint32_t)clock_us(w, addr != CLOCK0);
++    case CLOCK0 + 4:
++    case CLOCK0 + 0x48:
++        return clock_us(w, addr != CLOCK0 + 4) >> 32;
++    case RECEIVED:
++    case RECEIVED_TOO:
++        return w->received;
++    case INT_RAW:
++        return s->raw_interrupt;
++    case INT_STATUS:
++        return s->raw_interrupt & w->regs[INT_ENABLE / 4];
++    case RANDOM:
++        qemu_guest_getrandom_nofail(&value, sizeof(value));
++        return value;
++    default:
++        return w->regs[addr / 4];
++    }
++}
++
++static void esp8266_wifi_write(void *opaque, hwaddr addr, uint64_t value, unsigned size)
++{
++    Esp8266WifiState *w = opaque;
++    Esp32WifiState *s = ESP32_WIFI(w);
++
++    switch (addr) {
++    case RX_LAST:
++    case RX_NEXT:
++    case INT_RAW:
++    case INT_STATUS:
++    case TX_STATUS:
++        return;
++    case RX_BASE:
++        w->next = value;
++        break;
++    case INT_CLEAR:
++        s->raw_interrupt &= ~value;
++        if (value & INT_SENT) {
++            w->sent &= w->sent - 1;
++        }
++        update(w);
++        return;
++    }
++    w->regs[addr / 4] = value;
++    if (addr == INT_ENABLE) {
++        update(w);
++    } else if (addr >= ALARM0 && addr < ALARM0 + 0x3c) {
++        alarm_set(w, addr >= ALARM0 + 0x30);
++    } else if (addr == CLOCK1_CONTROL && (value & BIT(26))) {
++        w->zero_us[1] = qemu_clock_get_us(QEMU_CLOCK_VIRTUAL) -
++                        (int64_t)(w->regs[CLOCK1_LOAD / 4] | (uint64_t)w->regs[CLOCK1_LOAD / 4 + 1] << 32);
++        alarm_set(w, 1);
++    } else if (addr <= TXQ0 && addr > TXQ0 - 24 * TX_QUEUES && (TXQ0 - addr) % 24 == 0 &&
++               (value & TX_START) == TX_START) {
++        w->regs[addr / 4] = value & ~TX_START;
++        transmit(w, (TXQ0 - addr) / 24, value);
++    }
++}
++
++static const MemoryRegionOps esp8266_wifi_ops = {
++    .read = esp8266_wifi_read,
++    .write = esp8266_wifi_write,
++    .endianness = DEVICE_LITTLE_ENDIAN,
++    .impl = { .min_access_size = 4, .max_access_size = 4 },
++};
++
++static void esp8266_wifi_reset_hold(Object *obj, ResetType type)
++{
++    Esp8266WifiState *w = ESP8266_WIFI(obj);
++
++    memset(w->regs, 0, sizeof(w->regs));
++    w->next = w->last = w->sent = w->received = 0;
++    for (int i = 0; i < 2; i++) {
++        w->zero_us[i] = qemu_clock_get_us(QEMU_CLOCK_VIRTUAL);
++        timer_del(w->alarm[i]);
++    }
++    ESP32_WIFI(obj)->raw_interrupt = 0;
++    update(w);
++}
++
++static void esp8266_wifi_realize(DeviceState *dev, Error **errp)
++{
++    Esp32WifiState *s = ESP32_WIFI(dev);
++
++    s->receive = receive;
++    ESP8266_WIFI(dev)->alarm[0] = timer_new_us(QEMU_CLOCK_VIRTUAL, alarm0_rang, dev);
++    ESP8266_WIFI(dev)->alarm[1] = timer_new_us(QEMU_CLOCK_VIRTUAL, alarm1_rang, dev);
++    memory_region_init_io(&s->iomem, OBJECT(dev), &esp8266_wifi_ops, dev, TYPE_ESP8266_WIFI, ESP8266_WIFI_SIZE);
++    sysbus_init_mmio(SYS_BUS_DEVICE(dev), &s->iomem);
++    sysbus_init_irq(SYS_BUS_DEVICE(dev), &s->irq);
++    Esp32_WLAN_setup_ap(dev, s);
++}
++
++static void esp8266_wifi_class_init(ObjectClass *klass, void *data)
++{
++    DeviceClass *dc = DEVICE_CLASS(klass);
++
++    dc->realize = esp8266_wifi_realize;
++    dc->desc = "ESP8266 WiFi";
++    RESETTABLE_CLASS(klass)->phases.hold = esp8266_wifi_reset_hold;
++}
++
++static const TypeInfo esp8266_wifi_info = {
++    .name = TYPE_ESP8266_WIFI,
++    .parent = TYPE_ESP32_WIFI,
++    .instance_size = sizeof(Esp8266WifiState),
++    .class_init = esp8266_wifi_class_init,
++};
++
++static void esp8266_wifi_register_types(void)
++{
++    type_register_static(&esp8266_wifi_info);
++}
++
++type_init(esp8266_wifi_register_types)
 diff --git a/hw/misc/esp_saradc.c b/hw/misc/esp_saradc.c
 new file mode 100644
 index 0000000..75cafda
@@ -6365,10 +6749,10 @@ index 0000000..75cafda
 +
 +type_init(esp_saradc_register_types)
 diff --git a/hw/misc/meson.build b/hw/misc/meson.build
-index dc9ff35..37c9db5 100644
+index dc9ff35..5861a8c 100644
 --- a/hw/misc/meson.build
 +++ b/hw/misc/meson.build
-@@ -145,7 +145,16 @@ system_ss.add(when: 'CONFIG_XTENSA_ESP32', if_true: files(
+@@ -145,7 +145,17 @@ system_ss.add(when: 'CONFIG_XTENSA_ESP32', if_true: files(
    'esp32_aes.c',
    'esp32_ledc.c',
    'esp32_flash_enc.c',
@@ -6380,13 +6764,14 @@ index dc9ff35..37c9db5 100644
 +  'esp32_fe.c',
 +  'esp32_phya.c',
 +  'esp32_wifi.c',
++  'esp8266_wifi.c',
 +  'esp32_wifi_ap.c',
 +  'esp32_wpa.c',
 +  'esp32_wlan_packet.c'
  ))
  
  system_ss.add(when: 'CONFIG_RISCV_ESP32C3', if_true: files(
-@@ -155,7 +164,15 @@ system_ss.add(when: 'CONFIG_RISCV_ESP32C3', if_true: files(
+@@ -155,7 +165,15 @@ system_ss.add(when: 'CONFIG_RISCV_ESP32C3', if_true: files(
    'esp32c3_jtag.c',
    'esp32c3_rtc_cntl.c',
    'esp_hmac.c',
@@ -6403,7 +6788,7 @@ index dc9ff35..37c9db5 100644
  ))
  
  system_ss.add(when: 'CONFIG_RISCV_ESP32C5', if_true: files(
-@@ -227,11 +244,14 @@ system_ss.add(when: 'CONFIG_RISCV_ESP32P4', if_true: files(
+@@ -227,11 +245,15 @@ system_ss.add(when: 'CONFIG_RISCV_ESP32P4', if_true: files(
  system_ss.add(when: 'CONFIG_RISCV_ESP32C6', if_true: files(
    'esp32c6_cache.c',
    'esp32c6_i2c_ana_mst.c',
@@ -6414,11 +6799,12 @@ index dc9ff35..37c9db5 100644
    'esp32c6_modem.c',
    'esp32c6_pcr.c',
 +  'esp32c6_apm.c',
++  'esp32_rng.c',
 +  'esp32c6_wifi.c',
    'esp32c6_spi_mem.c',
    'esp_sha.c',
    'esp32c3_sha.c',
-@@ -258,6 +278,7 @@ system_ss.add(when: 'CONFIG_RISCV_ESP32H2', if_true: files(
+@@ -258,6 +280,7 @@ system_ss.add(when: 'CONFIG_RISCV_ESP32H2', if_true: files(
  
  system_ss.add(when: 'CONFIG_XTENSA_ESP32S3', if_true: files(
    'esp32s3_cache.c',
@@ -8217,18 +8603,21 @@ index a3346cf..1021e05 100644
              s->sys_ext_dev_enc_dec_ctrl = value;
              break;
 diff --git a/hw/riscv/esp32c6.c b/hw/riscv/esp32c6.c
-index d6b493b..d0f7244 100644
+index d6b493b..91c1f0f 100644
 --- a/hw/riscv/esp32c6.c
 +++ b/hw/riscv/esp32c6.c
-@@ -35,6 +35,7 @@
+@@ -35,8 +35,10 @@
  #include "hw/misc/esp32c6_lp.h"
  #include "hw/misc/esp32c6_spi_mem.h"
  #include "hw/misc/esp32c6_i2c_ana_mst.h"
 +#include "hw/misc/esp_saradc.h"
  #include "hw/misc/esp32c6_jtag.h"
  #include "hw/misc/esp32c6_modem.h"
++#include "hw/misc/esp32_rng.h"
  #include "hw/misc/unimp.h"
-@@ -51,8 +52,13 @@
+ #include "hw/char/esp32c6_uart.h"
+ #include "hw/gpio/esp32c6_gpio.h"
+@@ -51,8 +53,13 @@
  #include "hw/timer/esp32c6_timg.h"
  #include "hw/timer/esp32c6_systimer.h"
  #include "hw/ssi/esp32c6_spi.h"
@@ -8242,7 +8631,7 @@ index d6b493b..d0f7244 100644
  #define ESP32C6_RESET_ADDRESS       0x40000000
  #define ESP32C6_RESET_GPIO_NAME     "esp32c6.machine.reset_gpio"
  #define MB (1024*1024)
-@@ -120,6 +126,21 @@ static void esp32c6_reset_request(void *opaque, int n, int level)
+@@ -120,6 +127,21 @@ static void esp32c6_reset_request(void *opaque, int n, int level)
      }
  }
  
@@ -8264,7 +8653,7 @@ index d6b493b..d0f7244 100644
  static void esp32c6_init_spi_flash(Esp32C6MachineState *ms, BlockBackend *blk)
  {
      DeviceState *spi_master = DEVICE(&ms->spi1);
-@@ -295,6 +316,7 @@ static void esp32c6_machine_init(MachineState *machine)
+@@ -295,6 +317,7 @@ static void esp32c6_machine_init(MachineState *machine)
  
      qdev_init_gpio_in_named(DEVICE(&ms->soc), esp32c6_reset_request,
                             ESP32C6_RESET_GPIO_NAME, 1);
@@ -8272,7 +8661,7 @@ index d6b493b..d0f7244 100644
  
      /* Initialize child objects */
      for (int i = 0; i < ESP32C6_UART_COUNT; ++i) {
-@@ -379,9 +401,13 @@ static void esp32c6_machine_init(MachineState *machine)
+@@ -379,9 +402,13 @@ static void esp32c6_machine_init(MachineState *machine)
  
      /* GPIO */
      {
@@ -8286,7 +8675,7 @@ index d6b493b..d0f7244 100644
      }
  
      /* Cache (EXTMEM) */
-@@ -419,6 +445,13 @@ static void esp32c6_machine_init(MachineState *machine)
+@@ -419,6 +446,13 @@ static void esp32c6_machine_init(MachineState *machine)
          qdev_connect_gpio_out_named(DEVICE(&ms->lp), ESP32C6_LP_RESET_GPIO, 0,
                                      qdev_get_gpio_in_named(DEVICE(&ms->soc),
                                          ESP32C6_RESET_GPIO_NAME, 0));
@@ -8300,7 +8689,7 @@ index d6b493b..d0f7244 100644
      }
  
      /* SPI0 MEM controller (MMU, timing calibration) */
-@@ -432,6 +465,16 @@ static void esp32c6_machine_init(MachineState *machine)
+@@ -432,6 +466,16 @@ static void esp32c6_machine_init(MachineState *machine)
          memory_region_add_subregion_overlap(sys_mem, ESP32C6_SPI_MEM_BASE, mr, 0);
      }
  
@@ -8317,7 +8706,7 @@ index d6b493b..d0f7244 100644
      /* I2C Analog Master */
      {
          sysbus_realize(SYS_BUS_DEVICE(&ms->i2c_ana_mst), &error_fatal);
-@@ -453,6 +496,63 @@ static void esp32c6_machine_init(MachineState *machine)
+@@ -453,6 +497,63 @@ static void esp32c6_machine_init(MachineState *machine)
          }
      }
  
@@ -8381,7 +8770,7 @@ index d6b493b..d0f7244 100644
      /* SHA */
      {
          ms->sha.parent.parent.gdma = ESP_GDMA(&ms->gdma);
-@@ -494,6 +594,8 @@ static void esp32c6_machine_init(MachineState *machine)
+@@ -494,6 +595,8 @@ static void esp32c6_machine_init(MachineState *machine)
      /* MODEM_LPCON (modem clock control) */
      {
          sysbus_realize(SYS_BUS_DEVICE(&ms->modem), &error_fatal);
@@ -8390,6 +8779,57 @@ index d6b493b..d0f7244 100644
          MemoryRegion *mr = sysbus_mmio_get_region(SYS_BUS_DEVICE(&ms->modem), 0);
          memory_region_add_subregion_overlap(sys_mem, ESP32C6_MODEM_BASE, mr, 0);
      }
+@@ -552,6 +655,8 @@ static void esp32c6_machine_init(MachineState *machine)
+     /* Catch-all for the entire peripheral address space (priority -1000).
+      * Specific devices mapped above at priority 0 take precedence. */
+     create_unimplemented_device("esp32c6.peripherals", ESP32C6_IO_START_ADDR, 0x100000);
++    /* The random numbers, 0 each time without. */
++    sysbus_mmio_map_overlap(SYS_BUS_DEVICE(sysbus_create_simple(TYPE_ESP32_RNG, -1, NULL)), 0, 0x600b2808, 1);
+     create_unimplemented_device("esp32c6.hp_peri", 0x20000000, 0x100000);
+ }
+ 
+diff --git a/hw/riscv/esp32h2.c b/hw/riscv/esp32h2.c
+index 071d63c..5349b0d 100644
+--- a/hw/riscv/esp32h2.c
++++ b/hw/riscv/esp32h2.c
+@@ -37,6 +37,7 @@
+ #include "hw/misc/esp32h2_i2c_ana_mst.h"
+ #include "hw/misc/esp32h2_jtag.h"
+ #include "hw/misc/esp32h2_modem.h"
++#include "hw/misc/esp32_rng.h"
+ #include "hw/misc/unimp.h"
+ #include "hw/char/esp32h2_uart.h"
+ #include "hw/gpio/esp32h2_gpio.h"
+@@ -568,6 +569,8 @@ static void esp32h2_machine_init(MachineState *machine)
+     }
+ 
+     create_unimplemented_device("esp32h2.peripherals", ESP32H2_IO_START_ADDR, 0x100000);
++    /* The random numbers, 0 each time without. */
++    sysbus_mmio_map_overlap(SYS_BUS_DEVICE(sysbus_create_simple(TYPE_ESP32_RNG, -1, NULL)), 0, 0x600b280c, 1);
+     create_unimplemented_device("esp32h2.hp_peri", 0x20000000, 0x100000);
+ }
+ 
+diff --git a/hw/riscv/esp32p4.c b/hw/riscv/esp32p4.c
+index 7869ee5..0566fa3 100644
+--- a/hw/riscv/esp32p4.c
++++ b/hw/riscv/esp32p4.c
+@@ -46,6 +46,7 @@
+ #include "hw/misc/esp_ecc.h"
+ #include "hw/misc/esp_ecdsa.h"
+ #include "hw/nvram/esp32p4_efuse.h"
++#include "hw/misc/esp32_rng.h"
+ #include "hw/misc/unimp.h"
+ #include "hw/char/esp32p4_uart.h"
+ #include "hw/gpio/esp32p4_gpio.h"
+@@ -933,6 +934,8 @@ static void esp32p4_machine_init(MachineState *machine)
+     create_unimplemented_device("esp32p4.lp_rom", 0x50100000, 0x4000);
+     create_unimplemented_device("esp32p4.clic_area", 0x20000000, 0x1000000);
+     create_unimplemented_device("esp32p4.cpu_peri", 0x3FF00000, 0x20000);
++    /* The random numbers, 0 each time without. */
++    sysbus_mmio_map_overlap(SYS_BUS_DEVICE(sysbus_create_simple(TYPE_ESP32_RNG, -1, NULL)), 0, 0x501101a4, 1);
+ }
+ 
+ static void esp32p4_machine_class_init(ObjectClass *oc, void *data)
 diff --git a/hw/ssi/esp32_spi.c b/hw/ssi/esp32_spi.c
 index 65ca666..5f24133 100644
 --- a/hw/ssi/esp32_spi.c
@@ -9404,10 +9844,10 @@ index 97ddd1e..3314152 100644
              break;
 diff --git a/hw/xtensa/esp8266.c b/hw/xtensa/esp8266.c
 new file mode 100644
-index 0000000..d41c53f
+index 0000000..887d9a0
 --- /dev/null
 +++ b/hw/xtensa/esp8266.c
-@@ -0,0 +1,1275 @@
+@@ -0,0 +1,1362 @@
 +/*
 + * esp8266.c -- the ESP8266: one lx106 CPU, 96 kB of data RAM, 64 kB for code,
 + * its SPI flash seen a megabyte at a time through the cache, two UARTs, the
@@ -9424,7 +9864,7 @@ index 0000000..d41c53f
 + * of its functions there are the reset and, doing nothing, the cache's on and
 + * off, the flash being seen from the start.
 + *
-+ * Not here: WiFi, SDIO, I2S, the pin multiplexer's effect (every pin is always
++ * Its WiFi is hw/misc/esp8266_wifi.c. Not here: SDIO, I2S, the pin multiplexer's effect (every pin is always
 + * its GPIO's too), and the error a byte read of code memory is on the chip.
 + *
 + * This code is licensed under the GPL version 2 or later, as QEMU's is.
@@ -9444,10 +9884,14 @@ index 0000000..d41c53f
 +#include "hw/clock.h"
 +#include "hw/irq.h"
 +#include "hw/loader.h"
++#include "hw/misc/esp8266_wifi.h"
 +#include "hw/qdev-clock.h"
 +#include "hw/qdev-properties.h"
 +#include "hw/qdev-properties-system.h"
 +#include "hw/ssi/ssi.h"
++#include "net/net.h"
++
++extern int esp32_wifi_channel;      /* what the WiFi model is tuned to, 0 for nothing */
 +#include "hw/sysbus.h"
 +#include "sysemu/block-backend.h"
 +#include "sysemu/blockdev.h"
@@ -9467,7 +9911,7 @@ index 0000000..d41c53f
 +#define NO_ROM      0x7fc       /* written where there is no ROM to call */
 +
 +/* The CPU's interrupts by their numbers; qemu's external line for each. */
-+enum { LINE_SPI = 2, LINE_GPIO = 4, LINE_UART = 5, LINE_WDT = 6, LINE_FRC1 = 7, LINE_FRC2 = 8 };
++enum { LINE_WIFI = 0, LINE_SPI = 2, LINE_GPIO = 4, LINE_UART = 5, LINE_WDT = 6, LINE_FRC1 = 7, LINE_FRC2 = 8, LINE_NMI = 12 };
 +
 +enum ResetCause { CAUSE_POWER = 1, CAUSE_EXTERNAL = 2, CAUSE_SOFTWARE = 3, CAUSE_WATCHDOG = 4, CAUSE_SLEEP = 5 };
 +
@@ -9520,7 +9964,7 @@ index 0000000..d41c53f
 +    uint32_t wdev_regs[0x10000 / 4];
 +    uint32_t io_regs[0x1000 / 4];
 +    uint32_t radio_regs[0xe000 / 4];        /* 0x60002000 to 0x6000ffff */
-+    uint32_t rtc_memory[0x300 / 4];
++    uint32_t rtc_memory[0x400 / 4];
 +    uint8_t analogue[256][256];
 +    uint32_t adc_level;
 +
@@ -9530,6 +9974,10 @@ index 0000000..d41c53f
 +    QEMUTimer *wdt_timer;
 +    QEMUTimer *wake_timer;
 +    uint32_t cause, next_cause;
++    bool wifi_wants;            /* the WiFi's interrupt, and whether it stands as the NMI */
++    bool nmi;
++    QEMUTimer *nmi_rises;
++    uint8_t address[3];         /* the last half of its MAC, after 18:fe:34 */
 +    uint32_t apb_hz;
 +};
 +
@@ -10237,6 +10685,23 @@ index 0000000..d41c53f
 +    }
 +}
 +
++/* The channel its radio is tuned to, by the PLL's divider: the frequency in MHz
++ * times 10/78 on a 26 MHz crystal, whose fraction, in 65536ths, is another for
++ * each of the fourteen. */
++static void radio_tuned(Esp8266Soc *s)
++{
++    int fraction = s->analogue[99][5] << 8 | s->analogue[99][4];
++
++    for (int channel = 1; channel <= 14; channel++) {
++        int mhz = channel == 14 ? 2484 : 2407 + 5 * channel;
++        int off = (fraction - (mhz * 10 % 78) * 65536 / 78) & 0xffff;
++
++        if (off < 0x200 || off > 0xfe00) {
++            esp32_wifi_channel = channel;
++        }
++    }
++}
++
 +/* --- the rest of the registers ------------------------------------------------------ */
 +
 +static uint64_t io_read(void *opaque, hwaddr addr, unsigned size)
@@ -10328,6 +10793,8 @@ index 0000000..d41c53f
 +            s->analogue[value & 0xff][(value >> 8) & 0xff] = value >> 16;
 +            if ((value & 0xff) == 103) {
 +                clocks_changed(s);
++            } else if ((value & 0xff) == 99) {
++                radio_tuned(s);
 +            }
 +        }
 +        s->io_regs[addr / 4] = (value & 0xffff) | s->analogue[value & 0xff][(value >> 8) & 0xff] << 16;
@@ -10346,6 +10813,40 @@ index 0000000..d41c53f
 +    return addr == 0x0c ? value | BIT(1) : value;
 +}
 +
++/* The WiFi's interrupt is the CPU's first, or where bit 0 of the DPORT's first
++ * register is set, as the RTOS SDK does, the one that is not masked: taken as it
++ * rises, so that its handler clears that bit and sets it again as it leaves.
++ * It does so a few instructions before it returns, by a register another NMI
++ * would write over: the line rises a moment after the bit is set. */
++static void wifi_update(Esp8266Soc *s)
++{
++    bool nmi = s->wifi_wants && (s->dport_regs[0] & BIT(0));
++
++    qemu_set_irq(s->lines[LINE_WIFI], s->wifi_wants && !(s->dport_regs[0] & BIT(0)));
++    if (nmi != s->nmi) {
++        s->nmi = nmi;
++        if (nmi) {
++            timer_mod(s->nmi_rises, now_ns() + 1000);
++        } else {
++            timer_del(s->nmi_rises);
++            qemu_set_irq(s->lines[LINE_NMI], 0);
++        }
++    }
++}
++
++static void nmi_rises(void *opaque)
++{
++    qemu_set_irq(ESP8266_SOC(opaque)->lines[LINE_NMI], 1);
++}
++
++static void wifi_irq(void *opaque, int n, int level)
++{
++    Esp8266Soc *s = opaque;
++
++    s->wifi_wants = level;
++    wifi_update(s);
++}
++
 +static void dport_write(void *opaque, hwaddr addr, uint64_t value, unsigned size)
 +{
 +    Esp8266Soc *s = opaque;
@@ -10354,7 +10855,9 @@ index 0000000..d41c53f
 +        return;
 +    }
 +    s->dport_regs[addr / 4] = value;
-+    if (addr == 0x0c) {
++    if (addr == 0) {
++        wifi_update(s);
++    } else if (addr == 0x0c) {
 +        flash_shown(s);
 +    } else if (addr == 0x14) {
 +        clocks_changed(s);
@@ -10477,11 +10980,10 @@ index 0000000..d41c53f
 +    memset(s->analogue, 0, sizeof(s->analogue));
 +    memset(s->spi, 0, sizeof(s->spi));
 +    s->analogue[98][7] = 0xff;
-+    /* The factory's address, 02:68:75 and three of the ESP8266's kind. */
-+    s->dport_regs[0x50 / 4] = 0x01000000;
-+    s->dport_regs[0x54 / 4] = 0x02000203;
++    /* The factory's address, whose first half is the chip's maker's. */
++    s->dport_regs[0x50 / 4] = (uint32_t)s->address[2] << 24;
++    s->dport_regs[0x54 / 4] = 0x02000000 | s->address[0] << 8 | s->address[1];
 +    s->dport_regs[0x58 / 4] = 0x00008000;
-+    s->dport_regs[0x5c / 4] = 0x00026875;
 +    s->out = s->enable = s->status = 0;
 +    memset(s->pins, 0, sizeof(s->pins));
 +    s->strap = 3 | 7 << 13;                 /* to start from the flash */
@@ -10513,6 +11015,7 @@ index 0000000..d41c53f
 +    uart_update(s);
 +    qemu_set_irq(s->lines[LINE_GPIO], 0);
 +    qemu_set_irq(s->lines[LINE_SPI], 0);
++    wifi_update(s);
 +}
 +
 +static void soc_realize(DeviceState *dev, Error **errp)
@@ -10536,6 +11039,8 @@ index 0000000..d41c53f
 +        return;
 +    }
 +    s->lines = xtensa_get_extints(&s->cpu->env);
++    qdev_init_gpio_in_named(dev, wifi_irq, "wifi", 1);
++    s->nmi_rises = timer_new_ns(QEMU_CLOCK_VIRTUAL, nmi_rises, s);
 +
 +    memory_region_init_rom(&s->rom, OBJECT(dev), "esp8266.rom", ROM_SIZE, &error_fatal);
 +    memory_region_init_ram(&s->iram, OBJECT(dev), "esp8266.iram", IRAM_SIZE, &error_fatal);
@@ -10585,7 +11090,7 @@ index 0000000..d41c53f
 +    memory_region_init_alias(&s->seen, OBJECT(dev), "esp8266.flash-seen", &s->flash, 0, MIN(size, FLASH_SEEN));
 +    memory_region_add_subregion(mem, FLASH_BASE, &s->seen);
 +
-+    memory_region_init_io(&s->io, OBJECT(dev), &io_ops, s, "esp8266.io", 0x1300);
++    memory_region_init_io(&s->io, OBJECT(dev), &io_ops, s, "esp8266.io", 0x1400);
 +    memory_region_init_io(&s->dport, OBJECT(dev), &dport_ops, s, "esp8266.dport", 0x10000);
 +    memory_region_init_io(&s->wdev, OBJECT(dev), &wdev_ops, s, "esp8266.wdev", 0x10000);
 +    memory_region_init_io(&s->radio, OBJECT(dev), &radio_ops, s, "esp8266.radio", 0xe000);
@@ -10659,6 +11164,7 @@ index 0000000..d41c53f
 +{
 +    DriveInfo *flash = drive_get(IF_MTD, 0, 0);
 +    DeviceState *soc = qdev_new(TYPE_ESP8266_SOC);
++    NICInfo *nd = qemu_find_nic_info(TYPE_ESP8266_WIFI, false, NULL);
 +
 +    object_property_add_child(OBJECT(machine), "soc", OBJECT(soc));
 +    qdev_prop_set_chr(soc, "serial0", serial_hd(0));
@@ -10669,7 +11175,28 @@ index 0000000..d41c53f
 +    if (machine->firmware) {
 +        qdev_prop_set_string(soc, "rom", machine->firmware);
 +    }
++    if (nd) {
++        static const uint8_t maker[3] = { 0x18, 0xfe, 0x34 };
++
++        qemu_macaddr_default_if_unset(&nd->macaddr);
++        memcpy(nd->macaddr.a, maker, 3);
++        memcpy(ESP8266_SOC(soc)->address, nd->macaddr.a + 3, 3);
++    }
 +    sysbus_realize_and_unref(SYS_BUS_DEVICE(soc), &error_fatal);
++
++    /* Its WiFi, where -nic model=esp8266_wifi asks for it, over the registers
++     * that otherwise only keep what is written. */
++    if (nd) {
++        DeviceState *wifi = qdev_new(TYPE_ESP8266_WIFI);
++
++        object_property_add_child(OBJECT(machine), "wifi", OBJECT(wifi));
++        memcpy(ESP32_WIFI(wifi)->macaddr, nd->macaddr.a, 6);
++        qdev_set_nic_properties(wifi, nd);
++        sysbus_realize_and_unref(SYS_BUS_DEVICE(wifi), &error_fatal);
++        memory_region_add_subregion_overlap(get_system_memory(), 0x3ff20000,
++                                            sysbus_mmio_get_region(SYS_BUS_DEVICE(wifi), 0), 1);
++        sysbus_connect_irq(SYS_BUS_DEVICE(wifi), 0, qdev_get_gpio_in_named(soc, "wifi", 0));
++    }
 +}
 +
 +static void esp8266_machine_init(MachineClass *mc)
@@ -11054,7 +11581,7 @@ index 32c240e..1ae74da 100644
      FIELD(RTC_CNTL_OPTIONS0, SW_PROCPU_RESET, 5, 1)
 diff --git a/include/hw/misc/esp32_wifi.h b/include/hw/misc/esp32_wifi.h
 new file mode 100644
-index 0000000..2f7c154
+index 0000000..89344dc
 --- /dev/null
 +++ b/include/hw/misc/esp32_wifi.h
 @@ -0,0 +1,167 @@
@@ -11115,7 +11642,8 @@ index 0000000..2f7c154
 +    uint8_t softap_macaddr[6];       
 +
 +    uint8_t mode;  
-+    bool c6;        /* an ESP32-C6's, esp32c6_wifi.c */
++    /* How a chip with another MAC, an ESP32-C6 or an ESP8266, takes a frame. */
++    void (*receive)(struct Esp32WifiState *s, struct mac80211_frame *frame, int length, int signal);
 +    bool access_points_off;
 +    /* An access point of the user's own naming, open without a password. */
 +    char *wifi_ssid;
@@ -11135,7 +11663,6 @@ index 0000000..2f7c154
 +void Esp32_WLAN_class_init(ObjectClass *klass);
 +void Esp32_sendFrame(Esp32WifiState *s, struct mac80211_frame *frame,int length, int signal_strength);
 +void Esp32_WLAN_frame_delivered(Esp32WifiState *s);
-+void esp32c6_wifi_receive(Esp32WifiState *s, struct mac80211_frame *frame, int length, int signal);
 +
 +REG32(WIFI_BSSID_ADDR_FST_0, 0x000);
 +REG32(WIFI_BSSID_ADDR_SND_0, 0x004);
@@ -11507,6 +12034,36 @@ index 45bd7e2..9f60e36 100644
  } Esp32s3RtcCntlState;
  
  REG32(RTC_CNTL_OPTIONS0, 0x00)
+diff --git a/include/hw/misc/esp8266_wifi.h b/include/hw/misc/esp8266_wifi.h
+new file mode 100644
+index 0000000..a972d7b
+--- /dev/null
++++ b/include/hw/misc/esp8266_wifi.h
+@@ -0,0 +1,24 @@
++/*
++ * esp8266_wifi.h -- the ESP8266's WiFi MAC, on the access point lcgamboa's
++ * model of the ESP32 and C3 has. hull's.
++ */
++#pragma once
++
++#include "hw/misc/esp32_wifi.h"
++
++#define TYPE_ESP8266_WIFI "esp8266_wifi"
++OBJECT_DECLARE_SIMPLE_TYPE(Esp8266WifiState, ESP8266_WIFI)
++
++#define ESP8266_WIFI_SIZE 0x10000
++
++struct Esp8266WifiState {
++    Esp32WifiState parent_obj;
++    uint32_t regs[ESP8266_WIFI_SIZE / 4];
++    uint32_t next;      /* the descriptor the next frame received goes to, or 0 */
++    uint32_t last;      /* and the one the last went to */
++    uint32_t sent;      /* the queues whose frame is gone and not yet told of */
++    uint32_t received;  /* when the last frame came */
++    /* The MAC's two clocks in microseconds, and an alarm on each. */
++    int64_t zero_us[2];
++    QEMUTimer *alarm[2];
++};
 diff --git a/include/hw/misc/esp_saradc.h b/include/hw/misc/esp_saradc.h
 new file mode 100644
 index 0000000..e266a33
@@ -11687,3 +12244,41 @@ index 2493bd6..efba13d 100644
  
      DWCSDMMCState sdmmc;
      DeviceState *eth;
+diff --git a/target/xtensa/translate.c b/target/xtensa/translate.c
+index b511e86..ecb29c6 100644
+--- a/target/xtensa/translate.c
++++ b/target/xtensa/translate.c
+@@ -1631,6 +1631,25 @@ static void translate_l32ex(DisasContext *dc, const OpcodeArg arg[],
+     tcg_gen_mov_i32(cpu_exclusive_val, arg[0].out);
+ }
+ 
++/*
++ * An ESP8266's code memory -- ROM, RAM and flash, from 0x40000000 -- is on its
++ * instruction bus, which loads and stores whole words alone: a byte or half a
++ * word of it is a LoadStoreError, the commonest fault of firmware for the chip.
++ */
++static void gen_esp8266_narrow_check(DisasContext *dc, MemOp mop, TCGv_i32 addr)
++{
++    if ((mop & MO_SIZE) < MO_32 && !strcmp(dc->config->name, "lx106")) {
++        TCGLabel *elsewhere = gen_new_label();
++        TCGv_i32 from = tcg_temp_new_i32();
++
++        tcg_gen_subi_i32(from, addr, 0x40000000);
++        tcg_gen_brcondi_i32(TCG_COND_GEU, from, 0x10000000, elsewhere);
++        gen_helper_exception_cause_vaddr(tcg_env, tcg_constant_i32(dc->pc),
++                                         tcg_constant_i32(LOAD_STORE_ERROR_CAUSE), addr);
++        gen_set_label(elsewhere);
++    }
++}
++
+ static void translate_ldst(DisasContext *dc, const OpcodeArg arg[],
+                            const uint32_t par[])
+ {
+@@ -1638,6 +1657,7 @@ static void translate_ldst(DisasContext *dc, const OpcodeArg arg[],
+     MemOp mop;
+ 
+     tcg_gen_addi_i32(addr, arg[1].in, arg[2].imm);
++    gen_esp8266_narrow_check(dc, par[0], addr);
+     mop = gen_load_store_alignment(dc, par[0], addr);
+ 
+     if (par[2]) {

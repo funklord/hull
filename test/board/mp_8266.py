@@ -20,7 +20,8 @@ said = b""
 
 
 def ask(text, mark, seconds):
-	"""What came that `mark`, a pattern, matches, having typed `text`."""
+	"""What came that `mark`, a pattern, matches, having typed `text`. A prompt
+	may be the last command's, come late: what must be done prints a word."""
 	global said
 	start = len(said)
 	for byte in (text + "\r").encode():
@@ -49,12 +50,12 @@ print("file", ask("print('is', esp.flash_size(), open('a').read())", rb"is \d+ \
 board("adc", "0", "512")
 print("adc", ask("print('is', ADC(0).read())", rb"is \d+\r", 10))
 board("pin", "4", "1")
-ask("h = []; p = Pin(4, Pin.IN); p.irq(lambda q: h.append(1), Pin.IRQ_FALLING)", rb">>> ", 10)
+ask("h = []; p = Pin(4, Pin.IN); p.irq(lambda q: h.append(1), Pin.IRQ_FALLING); print('is set')", rb"is set\r", 10)
 board("pin", "4", "0")
-ask("low = p.value()", rb">>> ", 10)
+ask("low = p.value(); print('is low')", rb"is low\r", 10)
 board("pin", "4", "1")
 print("pin", ask("print('is', low, p.value(), len(h))", rb"is \d \d \d+\r", 10))
-ask("r = RTC(); r.memory(b'kept'); r.irq(trigger=r.ALARM0, wake=machine.DEEPSLEEP); r.alarm(r.ALARM0, 2000)", rb">>> ", 10)
+ask("r = RTC(); r.memory(b'kept'); r.irq(trigger=r.ALARM0, wake=machine.DEEPSLEEP); r.alarm(r.ALARM0, 2000); print('is armed')", rb"is armed\r", 10)
 ask("machine.deepsleep()", rb"MicroPython v", 60)
 ask("import machine", rb">>> ", 10)
 print("deep", ask("print('is', machine.reset_cause() == machine.DEEPSLEEP_RESET, machine.RTC().memory(), open('a').read())",

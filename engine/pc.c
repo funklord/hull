@@ -205,6 +205,8 @@ struct hull_machine {
 	int             serial2;        /* a qemu board's second UART, a socket, or -1 */
 	int             serial2_peer;   /* its other end, for qemu to take */
 	hull_stream    *console2;       /* the one joined to it, or NULL */
+	uint8_t        *second_said;    /* the last of what it said with none joined, SECOND_KEPT at most */
+	size_t          second_length;
 	char           *ssh_dir;        /* (ssh true): the core's material, door.conf beside it */
 	char            sshd[64];       /* and the host's sshd */
 	pthread_t       reader;
@@ -252,9 +254,10 @@ typedef struct board {
 #define ESP_RV(name, chip, flash, boot) \
 	{ name, "qemu-system-riscv32", ESP_LOAD, chip, flash, boot, "open_eth" }
 
-/* The chip before them, on hull's build of the same qemu alone. */
+/* The chip before them, on hull's build of the same qemu alone; its WiFi is
+ * its one way to a network. */
 #define ESP8266(name, flash) \
-	{ name, "qemu-system-xtensa", ESP_LOAD, "esp8266", flash, 0u, NULL }
+	{ name, "qemu-system-xtensa", ESP_LOAD, "esp8266", flash, 0u, "esp8266_wifi" }
 
 static const board boards[] = {
 	{ "arduino-uno",          "qemu-system-avr", "-bios", NULL, 0u, 0u, NULL },
@@ -488,6 +491,7 @@ static void release(hull_machine *m)
 		close(m->monitor);
 	if (m->serial2 >= 0)
 		close(m->serial2);
+	free(m->second_said);
 	if (m->serial2_peer >= 0)
 		close(m->serial2_peer);
 	pthread_mutex_destroy(&m->monitor_lock);
@@ -643,10 +647,11 @@ static int esp_riscv_wifi(const board *b)
 }
 
 /* Whether the board's chip has WiFi here: the ESP32's and the C3's,
- * lcgamboa's, and the C6's, on his access point. */
+ * lcgamboa's, and the C6's and the ESP8266's, on his access point. */
 static int esp_wifi_chip(const board *b)
 {
-	return b != NULL && b->chip != NULL && (strcmp(b->chip, "esp32") == 0 || esp_riscv_wifi(b));
+	return b != NULL && b->chip != NULL && (strcmp(b->chip, "esp32") == 0 ||
+	                                          is_esp8266(b) || esp_riscv_wifi(b));
 }
 
 /* qemu for a board with WiFi: the RISC-V build or the ESP32's. */
@@ -661,14 +666,16 @@ static int esp_wifi_emulator(const board *b, char *out, size_t cap)
  * looks for its settings and leaves the rest alone, and a build's says 1 MB
  * or less; and 16 kB below that end are the radio's constants, without which
  * the SDK restarts for ever. Those here are its version, 5 and 8, and a 26
- * MHz crystal, the rest 0, there being no radio. Neither is touched where the
- * image has its own. 0, or -1.
+ * MHz crystal, the rest 0, there being no radio. They are not written where
+ * the image has its own, nor where it has a partition table: the RTOS SDK's
+ * firmware brings its constants, and its settings may be there. 0, or -1.
  */
 static int esp8266_flash(const char *path)
 {
 	uint8_t     header[4];
 	uint8_t     constants[128] = { 0 };
 	uint8_t     there[sizeof constants];
+	uint8_t     table[2];
 	struct stat is;
 	off_t       at;
 	int         good = -1;
@@ -688,11 +695,12 @@ static int esp8266_flash(const char *path)
 		header[3] = (uint8_t)(code << 4 | (header[3] & 0xfu));
 		at = is.st_size - 0x4000;
 		if (pwrite(fd, header, sizeof header, 0) == (ssize_t)sizeof header &&
-		    pread(fd, there, sizeof there, at) == (ssize_t)sizeof there) {
-			good = 0;
+		    pread(fd, there, sizeof there, at) == (ssize_t)sizeof there &&
+		    pread(fd, table, sizeof table, 0x8000) == (ssize_t)sizeof table) {
+			good = table[0] == 0xaau && table[1] == 0x50u;
 			for (unsigned i = 0u; i < sizeof there; i++)
 				if (there[i] != 0xffu)
-					good = 1;          /* its own: left as they are */
+					good = 1;
 			if (good == 0 && pwrite(fd, constants, sizeof constants, at) != (ssize_t)sizeof constants)
 				good = -1;
 		}
@@ -945,7 +953,7 @@ static int prepare_state(hull_machine *m)
 			return -1;
 		if (m->wifi_given && esp_wifi_file(m) != 0)
 			return -1;
-		return esp_chip_card(m) ? esp_efuse(m, b) : 0;
+		return esp_chip_card(m) && !is_esp8266(b) ? esp_efuse(m, b) : 0;
 	}
 	if (m->state != NULL && m->direct && mkdir(m->state, 0700) != 0 && errno != EEXIST) {
 		snprintf(m->why, sizeof m->why, "%s: %s\n", m->state, strerror(errno));
@@ -2001,7 +2009,7 @@ static const char *read_plan(hull_machine *m, const hull_sexpr_doc *doc,
 		}
 	}
 	if (m->wifi_given && !esp_wifi_chip(board_named(m->machine_type)))
-		return "(wifi ...) is the access point beside an ESP32's, C3's or C6's WiFi, and this has none";
+		return "(wifi ...) is the access point beside the WiFi of an ESP32, C3, C6 or ESP8266, and this has none";
 	{
 		const board *b = board_named(m->machine_type);
 		int          malta = b != NULL && b->chip != NULL && strcmp(b->chip, "malta") == 0;
@@ -2080,6 +2088,9 @@ static const char *read_plan(hull_machine *m, const hull_sexpr_doc *doc,
 		 * ports, or on one segment. Any other board's serial port is all
 		 * it has. */
 		if (board_named(m->machine_type)->nic != NULL) {
+			if (m->nic == NULL && is_esp8266(board_named(m->machine_type)) &&
+			    (m->network || m->segment_count != 0u) && (m->nic = strdup("wifi")) == NULL)
+				return "out of memory";
 			if ((m->network ? 1u : 0u) + m->segment_count > 1u)
 				return "a board has one Ethernet: (network nat) or one segment, not both";
 			/* An ESP32's WiFi, its own MAC to an access point in qemu,
@@ -2087,7 +2098,7 @@ static const char *read_plan(hull_machine *m, const hull_sexpr_doc *doc,
 			if (m->nic != NULL && (!esp_chip_card(m) || !esp_wifi_chip(board_named(m->machine_type)) ||
 			                       (strcmp(m->nic, "emac") == 0 &&
 			                        strcmp(board_named(m->machine_type)->chip, "esp32") != 0)))
-				return "a board's Ethernet is its chip's: no (nic …) but an ESP32's, C3's or C6's (nic wifi), "
+				return "a board's Ethernet is its chip's: no (nic …) but the (nic wifi) of an ESP32, C3, C6 or ESP8266, "
 				       "and an ESP32's (nic emac), its own MAC with a LAN8720";
 		} else if (m->network || m->segment_count != 0u || m->port_count != 0u) {
 			return "a board's serial port is its one way in: no network, segments or ports";
@@ -2212,7 +2223,8 @@ static void exec_board(const hull_machine *m, const board *b)
 	int   emac = m->nic != NULL && strcmp(m->nic, "emac") == 0;
 	const char *chip = b != NULL && b->chip != NULL ? b->chip : "";
 	const char *wifi_model = emac ? "esp32_emac" : strcmp(chip, "esp32c3") == 0 ? "esp32c3_wifi" :
-	                         strcmp(chip, "esp32c6") == 0 ? "esp32c6_wifi" : "esp32_wifi";
+	                         strcmp(chip, "esp32c6") == 0 ? "esp32c6_wifi" :
+	                         strcmp(chip, "esp8266") == 0 ? "esp8266_wifi" : "esp32_wifi";
 
 	/* s51: the UART on descriptors 3 and 4, the machine's stdin and
 	 * stdout; its command console on a pipe whose writing end it holds
@@ -2344,10 +2356,9 @@ static void exec_board(const hull_machine *m, const board *b)
 	}
 	argv[n++] = "-serial";
 	argv[n++] = m->initrd != NULL || m->append != NULL ? "chardev:first" : "stdio";
-	/* The second UART, `hull exec ID -- console 2`: a socket nobody reads
-	 * until a console joins it, so what the board says there waits, as
-	 * far as the socket holds, rather than being lost. A board with one
-	 * UART leaves qemu's second serial port unused. */
+	/* The second UART, `hull exec ID -- console 2`: a socket, read and the
+	 * last of it kept until a console joins it. A board with one UART
+	 * leaves qemu's second serial port unused. */
 	if (m->serial2_peer >= 0 && strcmp(b->chip != NULL ? b->chip : "", "malta") != 0) {
 		int fd = fcntl(m->serial2_peer, F_DUPFD, 3);
 
@@ -2387,8 +2398,9 @@ static void exec_board(const hull_machine *m, const board *b)
 			argv[n++] = "-bios";
 			argv[n++] = boot_rom;
 		}
-		/* Its WiFi's MAC, from the efuse esp_efuse made. */
-		if (wifi || emac) {
+		/* Its WiFi's MAC, from the efuse esp_efuse made; an ESP8266's is the
+		 * card's, below. */
+		if ((wifi || emac) && !is_esp8266(b)) {
 			snprintf(efuse, sizeof efuse, "file=%.4400s,if=none,format=raw,id=efuse",
 			         run_file(m, "efuse.bin"));
 			argv[n++] = "-drive";
@@ -2415,6 +2427,14 @@ static void exec_board(const hull_machine *m, const board *b)
 		size_t at = (size_t)snprintf(nic, sizeof nic, "user,model=%s",
 		                             wifi || emac ? wifi_model : b->nic);
 
+		/* Firmware names itself by its MAC: not the same for each. */
+		if (is_esp8266(b)) {
+			unsigned char mac[6];
+
+			hull_access_segment_mac(m->address, "wifi", 0u, mac);
+			at += (size_t)snprintf(nic + at, sizeof nic - at, ",mac=%02x:%02x:%02x:%02x:%02x:%02x",
+			                       mac[0], mac[1], mac[2], mac[3], mac[4], mac[5]);
+		}
 		for (unsigned i = 0u; i < m->port_count && at < sizeof nic; i++)
 			at += (size_t)snprintf(nic + at, sizeof nic - at, ",hostfwd=%s:%s:%u-:%u",
 			                       m->port_udp[i] ? "udp" : "tcp", m->address,
@@ -3365,27 +3385,67 @@ static void finish(hull_machine *m, int code, int signum)
 	host->on_state(m->core, m, "stopped");
 }
 
+/* What a board's second UART says with no console joined to it, read off its
+ * socket so that the emulator never waits for room in it, and the last of it
+ * kept for the console that comes: bytes sent one at a time filled it after a
+ * few hundred, and the whole board stopped. 0 where there is no more to come. */
+#define SECOND_KEPT 65536u
+static int keep_second(hull_machine *m)
+{
+	uint8_t buffer[4096];
+	ssize_t n = 1;
+
+	pthread_mutex_lock(&m->lock);
+	if (m->console2 == NULL && (n = recv(m->serial2, buffer, sizeof buffer, MSG_DONTWAIT)) > 0) {
+		size_t over;
+
+		if (m->second_said == NULL)
+			m->second_said = malloc(SECOND_KEPT);
+		over = m->second_length + (size_t)n > SECOND_KEPT ? m->second_length + (size_t)n - SECOND_KEPT : 0u;
+		if (m->second_said != NULL) {
+			memmove(m->second_said, m->second_said + over, m->second_length - over);
+			memcpy(m->second_said + m->second_length - over, buffer, (size_t)n);
+			m->second_length += (size_t)n - over;
+		}
+	} else if (n < 0 && (errno == EAGAIN || errno == EINTR)) {
+		n = 1;
+	}
+	pthread_mutex_unlock(&m->lock);
+	return n > 0;
+}
+
 /* The two pipes handed on until both end, then the end said. */
 static void power_watch(hull_machine *m);
 
 static void read_machine(hull_machine *m)
 {
-	struct pollfd fds[2] = { { m->out, POLLIN, 0 }, { m->err, POLLIN, 0 } };
+	struct pollfd fds[3] = { { m->out, POLLIN, 0 }, { m->err, POLLIN, 0 }, { -1, POLLIN, 0 } };
 	uint8_t       buffer[65536];
+	int           second = m->serial2;
 	int           status = 0;
 	int           open_fds = 2;
 	const int     wakes = m->wake_lan || m->wake_rtc;
 
 	while (open_fds > 0) {
+		int joined;
+
 		/* A PC that wakes: qemu stopped by -no-shutdown keeps its pipes
 		 * open, so it is asked, once a second, whether it is off. */
 		if (wakes)
 			power_watch(m);
-		if (poll(fds, 2u, wakes ? 1000 : -1) < 0) {
+		/* A console joined to the second port reads it itself; whether it
+		 * has left is looked at now and then. */
+		pthread_mutex_lock(&m->lock);
+		joined = second >= 0 && m->console2 != NULL;
+		pthread_mutex_unlock(&m->lock);
+		fds[2].fd = joined ? -1 : second;
+		if (poll(fds, 3u, joined ? 200 : wakes ? 1000 : -1) < 0) {
 			if (errno == EINTR)
 				continue;
 			break;
 		}
+		if (fds[2].fd >= 0 && fds[2].revents != 0 && !keep_second(m))
+			second = -1;
 		for (unsigned i = 0u; i < 2u; i++) {
 			ssize_t n;
 
@@ -4715,11 +4775,24 @@ static void *deliver_console(void *arg)
  * the machine's and stays open for the next console. */
 static void *deliver_second(void *arg)
 {
-	hull_stream *st = arg;
-	uint8_t      buffer[4096];
+	hull_stream  *st = arg;
+	hull_machine *m = st->machine;
+	uint8_t       buffer[4096];
+	uint8_t      *said;
+	size_t        length;
 
+	/* What was said before it came. */
+	pthread_mutex_lock(&m->lock);
+	said             = m->second_said;
+	length           = m->second_length;
+	m->second_said   = NULL;
+	m->second_length = 0u;
+	pthread_mutex_unlock(&m->lock);
+	if (length > 0u)
+		host->on_data(st->core, st, 1, said, length);
+	free(said);
 	for (;;) {
-		struct pollfd fds[2] = { { st->machine->serial2, POLLIN, 0 }, { st->from, POLLIN, 0 } };
+		struct pollfd fds[2] = { { m->serial2, POLLIN, 0 }, { st->from, POLLIN, 0 } };
 		ssize_t       n;
 
 		if (poll(fds, 2u, -1) < 0) {
@@ -4731,7 +4804,7 @@ static void *deliver_second(void *arg)
 			break;
 		if (fds[0].revents == 0)
 			continue;
-		n = read(st->machine->serial2, buffer, sizeof buffer);
+		n = read(m->serial2, buffer, sizeof buffer);
 		if (n < 0 && errno == EINTR)
 			continue;
 		if (n <= 0)
@@ -5330,8 +5403,8 @@ static hull_status pc_stats(hull_core *core, hull_machine *m, hull_buf *out, hul
 #define BOARD_NOTE "a microcontroller board, booted from its firmware, the image: source; " \
                    "its first UART the machine's serial port, its console"
 #define ESP8266_NOTE "an ESP8266 on hull's build of Espressif's qemu (make esp-qemu-lora), booted from its " \
-                     "firmware, the image: source, from flash 0; its UART0 the machine's serial port; no radio. " \
-                     "Its boot ROM is yours to read off a chip into ~/.local/share/hull/esp8266-rom.bin: without " \
+                     "firmware, the image: source, from flash 0; its UART0 the machine's serial port, its WiFi on " \
+                     "(network nat) or a segment. Its boot ROM is yours to read off a chip into ~/.local/share/hull/esp8266-rom.bin: without " \
                      "it only firmware that calls none of it runs"
 #define ESP_NOTE "an Espressif chip on Espressif's qemu (hull esp fetch), booted from its " \
                  "firmware, the image: source, a whole flash image; its UART0 the machine's " \
@@ -5444,7 +5517,7 @@ static const hull_cap_entry entries[] = {
 	  "a board's clock counts its instructions, 2^N ns each, and waits for wall time where it is ahead: "
 	  "its delays and watchdogs hold on a loaded host", NULL },
 	{ "pc.wifi",        HULL_SUP_EMULATED,
-	  "an access point inside the emulator beside an ESP32's, C3's or C6's WiFi, open or WPA2, on the "
+	  "an access point inside the emulator beside the WiFi of an ESP32, C3, C6 or ESP8266, open or WPA2, on the "
 	  "machine's network; nothing is sent by radio, and frames are not encrypted", NULL },
 	{ "pc.lora.path", HULL_SUP_EMULATED,
 	  "an SX1276 LoRa radio on a Heltec WiFi LoRa 32 or a TTGO LoRa32, on the named air with "

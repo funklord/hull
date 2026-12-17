@@ -1,4 +1,4 @@
-"""mp_ap.py -- MicroPython's own access point on an ESP32 under hull, WPA2
+"""mp_ap.py -- MicroPython's own access point on an ESP32 or ESP8266 under hull, WPA2
 (test/board_test.sh): made over `hull exec ID -- console`, a server on it at
 the address hull's NAT forwards to, and a client here that is sent 30000
 bytes and says hello. Usage: mp_ap.py HULL ID OUTPUT PORT PASSWORD, OUTPUT
@@ -28,16 +28,18 @@ console = subprocess.Popen([hull, "exec", machine, "--", "console"], stdin=subpr
                            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
 time.sleep(1)
 for line, mark in (
-		("import network, socket; a = network.WLAN(network.AP_IF); print('up', a.active(True))", rb"\nup True"),
+		("import network, socket; a = network.WLAN(network.AP_IF); print('up', a.active(True))", rb"\nup (True|None)"),
 		(f"print('set', a.config(essid='board', password={password!r}, authmode=network.AUTH_WPA2_PSK))", rb"\nset None"),
 		("a.ifconfig(('10.0.2.15', '255.255.255.0', '10.0.2.15', '10.0.2.3')); s = socket.socket(); "
-		 "s.bind(('0.0.0.0', 80)); s.listen(2); print('listens')", rb"\nlistens"),
-		("import time; exec('while not a.status(\"stations\"): time.sleep(.2)'); print('joined')", rb"\njoined")):
+		 "s.bind(('0.0.0.0', 80)); s.listen(2); print('listens')", rb"\nlistens")):
 	console.stdin.write(line.encode() + b"\r")
 	console.stdin.flush()
 	if not wait(mark, 40):
 		print("no", mark)
-console.stdin.write(b"c, w = s.accept(); c.send(b'x' * 30000); print('heard', c.recv(40)); c.close()\r")
+# An ESP8266's a.status('stations') is of those its DHCP server knows.
+if not wait(rb"station has the keys of the guest's access point", 40):
+	print("no station joined")
+console.stdin.write(b"c, w = s.accept(); c.write(b'x' * 30000); print('heard', c.recv(40)); c.close()\r")
 console.stdin.flush()
 address = re.search(r"(?m)^" + re.escape(machine) + r"\s+(127\.107\.\d+\.\d+)", subprocess.run([hull, "ps"], capture_output=True, text=True).stdout)
 got = 0

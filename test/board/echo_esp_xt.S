@@ -6,7 +6,8 @@
  * does; position-independent, no literals or calls, each constant built
  * by shifts. Loaded by the chip's ROM as its bootloader, one segment,
  * test/board/esp_image.py making the flash image. S3 selects the S3's
- * UART0 and its RAM, E8266 the ESP8266's. a2 the UART, a4 the line's buffer, a7 its end.
+ * UART0 and its RAM, E8266 the ESP8266's, which is first to show that a
+ * byte of code memory cannot be read. a2 the UART, a4 the line's buffer, a7 its end.
  */
 	.macro put r
 91:	l32i	a6, a2, 0x1c
@@ -23,6 +24,32 @@
 	.global	start
 start:
 #if defined(E8266)
+	/* Its code memory is read by the word alone: a byte of it is a fault,
+	 * cause 3, without which "ready" is not said. The vectors are here,
+	 * at the start of RAM; the kernel's, 0x30 on, passes over the load. */
+	j	begin
+	.org	0x30
+	.byte	12 << 4, 0xe8, 0x03         /* rsr a12, exccause; llvm-mc lacks these */
+	.byte	13 << 4, 0xb1, 0x03         /* rsr a13, epc1 */
+	addi	a13, a13, 3
+	.byte	13 << 4, 0xb1, 0x13         /* wsr a13, epc1 */
+	.byte	0x00, 0x30, 0x00            /* rfe */
+	.org	0x80
+begin:
+	movi	a12, 1
+	slli	a12, a12, 30
+	movi	a13, 1
+	slli	a13, a13, 20
+	add	a13, a12, a13
+	.byte	13 << 4, 0xe7, 0x13         /* wsr a13, vecbase */
+	movi	a12, 0
+	.byte	12 << 4, 0xe6, 0x13         /* wsr a12, ps */
+	.byte	0x10, 0x20, 0x00            /* rsync */
+	l32i	a14, a13, 0
+	l8ui	a14, a13, 1
+	movi	a13, 3
+stuck:
+	bne	a12, a13, stuck
 	movi	a2, 6
 	slli	a2, a2, 28
 	movi	a4, 1
