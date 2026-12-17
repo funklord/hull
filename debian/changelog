@@ -1,3 +1,19 @@
+hull (0.90-046) unstable; urgency=medium
+
+  * An ESP32-C6 has WiFi: it joins (wifi (ssid "S") (password "P")), by WPA2
+    too, is on the machine's network or a segment, and is an access point.
+  * The ESP8266: esp8266, esp-01, nodemcu-v2 and d1-mini, with their WiFi, pins,
+    ADC, flash and sleep; Tasmota and Espressif's AT firmware run. Its boot ROM
+    is yours to put in ~/.local/share/hull/esp8266-rom.bin. These want hull's
+    build of the emulator: make esp-qemu-lora install-esp-qemu.
+  * An ESP32-C6, H2 and P4 give random numbers; an access point of a firmware's
+    own is joined though it offers TKIP or refuses at first; a full-sized frame
+    from a board's WiFi no longer ends the emulator.
+  * What a board says on its second port is kept for hull exec ID -- console 2,
+    and no longer stops the board when nobody reads it.
+
+ -- Nabeel Sowan <nabeel@vibes.se>  Thu, 17 Dec 2026 17:34:48 +0100
+
 hull (0.90-045) unstable; urgency=medium
 
   * hull-gui lists and controls the machines of other hosts beside this one's:
