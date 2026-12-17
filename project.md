@@ -2921,6 +2921,8 @@ engine** (overrides the class entry). Non-applicable entries warn.
 | `pc.gpu` | `2d` \| `virgl` \| `venus` | `2d` | A screen's 3D on the host's GPU, as `qemu.gpu`: the card is virtio-vga-gl, VGA for the firmware and the boot, beside no other `vga` but `virtio`; the guest needs Mesa's driver, which Windows has none of (§5.2) |
 | `pc.pointer` | `ps2` \| `tablet` | `ps2` | The pointer: a PS/2 mouse, moved by deltas, which hull-gui's screen captures (Right Ctrl releasing), or a USB tablet on a UHCI of its own, its pointer where the viewer's is and nothing captured; every Windows from 98 and every Linux drives it with no driver added |
 | `pc.nic` | `ne2k_pci` \| `ne2k_isa` \| `pcnet` \| `rtl8139` \| `e1000` \| `e1000e` \| `virtio` | `ne2k_pci` | Its network card, with `(network nat)` |
+| `pc.initrd`, `pc.append` | path, string | none | A malta's, its source a Linux kernel: the initramfs and the command line |
+| `pc.icount` | 0 to 10 | none | A board's clock by its instructions, 2^N ns each |
 | `pc.wifi` | `(ssid S) (password P)` | none | The access point beside an ESP32's or a C3's WiFi, `(nic wifi)` implied: open without a password, WPA2 with one of 8 to 63 bytes. A plan shows it: it is an emulated network's and no secret |
 | `pc.sound` | `none` \| `sb16` \| `adlib` \| `gus` \| `es1370` \| `ac97` \| `hda` | `none` | Its sound card, heard with `(display window)` |
 | `pc.firmware` | `bios` \| `uefi` \| `uefi-secure` | `bios` | SeaBIOS, or OVMF with no variable store, so a system boots by its default loader path. `uefi-secure` is Secure Boot, OVMF's secure-boot build under SMM, q35 alone, its variables a copy of Debian's store enrolled with Microsoft's keys, kept in `pc.state` |

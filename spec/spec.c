@@ -755,6 +755,11 @@ static const key pc_keys[] = {
 	{ .name = "tpm",     .type = BOOLEAN },
 	{ .name = "state",   .type = STRING, .value = nonempty },
 	{ .name = "boot_key", .type = COUNT },
+	/* A board's: a Linux on a Malta, its initramfs and its command line,
+	 * and a clock that counts instructions, 2^N ns each. */
+	{ .name = "initrd",  .type = STRING, .value = nonempty },
+	{ .name = "append",  .type = STRING, .value = nonempty },
+	{ .name = "icount",  .type = COUNT },
 	{ .name = "lora",    .type = STRING, .value = nonempty },
 	{ .name = "wifi",    .type = RECORD, .record = &wifi },
 	{ .name = "gpu",     .type = CHOICE, .choices = gpu_values },

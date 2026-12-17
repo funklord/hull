@@ -2043,6 +2043,7 @@ check-board: $(HULL) $(BOARD_AVR) $(BOARD_ARM) $(BOARD_8051) $(BOARD_ESP) $(BOAR
 		LORA_FW='$(if $(BOARD_LORA),$(BUILD_DIR)/test/board-fw)' \
 		LORA_QEMU='$(if $(wildcard $(ESP_QEMU_LORA)),$(abspath $(ESP_QEMU_LORA)))' \
 		MALTA_FW='$(if $(BOARD_MALTA),$(BUILD_DIR)/test/board-fw)' \
+		MALTA_LINUX='$(MALTA_LINUX)' \
 		sh test/board_test.sh '$(HULL)' '$(BOARD_AVR)' '$(BOARD_ARM)' \
 		'$(BOARD_8051)' $(strip $(BOARD_ESP))
 

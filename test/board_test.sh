@@ -314,16 +314,64 @@ if [ -n "${MALTA_FW:-}" ] && { [ -x /usr/bin/qemu-system-mips ] || [ -x "$mips/u
 		done
 		{ printf 'hello board\r'; sleep 1; printf 'uart1\r'; sleep 1; printf 'reset\r'; sleep 2; printf 'after it\r'; sleep 1; } |
 			timeout 20 "$hull" exec "$order" -- console > /dev/null 2>&1
-		second=$( (sleep 2) | timeout 10 "$hull" exec "$order" -- console 2 2>&1)
+		began=$(date +%s)
+		second=$( (sleep 2) | timeout -k 15 4 "$hull" exec "$order" -- console 2 2>&1)
+		took=$(($(date +%s) - began))
 		timeout 30 "$hull" stop "$order" > /dev/null 2>&1
 		wait "$runner"
 		out=$(tr -d '\r' < "$root/$order.out")
 		cases=$((cases + 3))
 		printf '%s\n' "$out" | grep -qx 'said hello board' || fail "a $order says back what it is told" "$out"
 		printf '%s\n' "$second" | tr -d '\r' | grep -qx 'first' || fail "a $order's first UART is console 2" "$second"
+		# A TERM ends that console, which went to the first one instead.
+		cases=$((cases + 1))
+		[ "$took" -lt 15 ] || fail "a second console is ended by its signal" "$took s"
 		[ "$(printf '%s\n' "$out" | grep -cx ready)" = 2 ] && printf '%s\n' "$out" | grep -qx 'said after it' ||
 			fail "a $order's reset starts it again in the same run" "$out"
 	done
+	# The settings of a Linux on it: refused on another board, and the
+	# clock's range; the boot itself needs hal9001's kernel, MALTA_LINUX its
+	# directory: Linux up, kexec into the image there, its reset, Linux
+	# again in the same run, each on its own port.
+	printf '(machine (backend pc) (source "image:./malta.fw") (tuning (pc (machine arduino-uno) (append "x"))))\n' > "$root/noappend.conf"
+	printf '(machine (backend pc) (source "image:./malta.fw") (tuning (pc (machine malta) (icount 11))))\n' > "$root/noclock.conf"
+	cases=$((cases + 2))
+	(cd "$root" && timeout 20 "$hull" run -f noappend.conf 2>&1) | grep -q "are a Linux's on a malta" ||
+		fail "a kernel's command line on a board with none is refused" ""
+	(cd "$root" && timeout 20 "$hull" run -f noclock.conf 2>&1) | grep -q 'is 0 to 10' ||
+		fail "a clock out of range is refused" ""
+	if [ -f "${MALTA_LINUX:-/nonexistent}/vmlinux" ] && [ -f "$MALTA_LINUX/initrd" ]; then
+		cp "$MALTA_LINUX/vmlinux" "$root/vmlinux.fw"
+		cp "$MALTA_LINUX/initrd" "$root/initrd"
+		printf '(machine (backend pc) (hostname "kexec") (source "image:./vmlinux.fw") (memory "256M") (stop_grace "1s") (tuning (pc (machine maltael) (initrd "./initrd") (append "console=ttyS0 rdinit=/init") (icount 3))))\n' \
+			> "$root/kexec.conf"
+		(cd "$root" && exec timeout -k 2 300 "$hull" run -f "$root/kexec.conf" > "$root/kexec.out" 2>&1) &
+		runner=$!
+		linux_up() { # TIMES
+			tries=0
+			until [ "$(grep -ac 'is up' "$root/kexec.out" 2> /dev/null)" -ge "$1" ] || [ "$tries" -ge 240 ]; do
+				tries=$((tries + 1))
+				sleep 0.5
+			done
+			[ "$tries" -lt 240 ]
+		}
+		cases=$((cases + 3))
+		linux_up 1 || fail "Linux boots on a Malta" "$(tail -5 "$root/kexec.out")"
+		tries=0
+		until grep -aq 'Bye' "$root/kexec.out" || [ "$tries" -ge 120 ]; do
+			tries=$((tries + 1))
+			sleep 0.5
+		done
+		second=$({ sleep 8; printf 'echo 1 2 3\r'; sleep 3; printf 'reset\r'; sleep 1; } |
+			timeout -k 5 20 "$hull" exec kexec -- console 2 2>&1 | tr -d '\r')
+		printf '%s\n' "$second" | grep -qx '1 2 3' || fail "the image Linux gave a Malta to answers on its own port" "$second"
+		printed=$(grep -ac 'Linux version' "$root/kexec.out")
+		linux_up 2 && [ "$printed" -ge 1 ] || fail "its reset brings Linux back in the same run" "$(tail -5 "$root/kexec.out")"
+		timeout 30 "$hull" stop kexec > /dev/null 2>&1
+		wait "$runner"
+	else
+		printf 'board: no Linux on a Malta tried: MALTA_LINUX names no kernel\n'
+	fi
 else
 	printf 'board: no Malta tried: no qemu-system-mips (make qemu-mips) or no clang for MIPS\n'
 fi
@@ -459,7 +507,7 @@ open(sys.argv[2], "wb").write(img + b"\xff" * (4 * 1024 * 1024 - len(img)))' "$m
 		joins_wpa mpw heltec-wifi-lora-32 mp.fw
 		# Asleep: light and deep by the timer, the RTC's memory kept, and
 		# deep until a pin is driven, on a board that asked for no radio.
-		printf '(machine (backend pc) (hostname "mps") (source "image:./mp.fw") (tuning (pc (machine esp32-devkitc))))\n' \
+		printf '(machine (backend pc) (hostname "mps") (source "image:./mp.fw") (tuning (pc (machine esp32-devkitc) (icount 3))))\n' \
 			> "$root/mps.conf"
 		(cd "$root" && XDG_RUNTIME_DIR=$root/run-lora HULL_ESP_LORA_QEMU=$LORA_QEMU \
 			exec timeout -k 2 240 "$hull" run -f "$root/mps.conf" > "$root/mps.out" 2>&1) &

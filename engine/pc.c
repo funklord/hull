@@ -166,6 +166,9 @@ struct hull_machine {
 	unsigned        line_index[3];  /* the ISA port each is, COM1 being 0 */
 	int             line_fd[3];     /* their ports, until qemu has them */
 	unsigned        line_count;
+	char           *initrd;         /* (tuning (pc (initrd PATH) (append TEXT))): a Linux on a Malta */
+	char           *append;
+	int             icount;         /* (tuning (pc (icount N))): an instruction is 2^N ns; -1 wall time */
 	char           *wifi_ssid;      /* (tuning (pc (wifi (ssid S) (password P)))): the access */
 	char           *wifi_password;  /* point beside an ESP32, open without a password */
 	char           *lora;           /* (tuning (pc (lora NAME))): the air its radio is on */
@@ -428,6 +431,8 @@ static void release(hull_machine *m)
 	free(m->nic);
 	free(m->lora);
 	free(m->wifi_ssid);
+	free(m->initrd);
+	free(m->append);
 	free(m->wifi_password);
 	free(m->smc);
 	if (m->lora_fd >= 0)
@@ -1818,6 +1823,23 @@ static const char *read_plan(hull_machine *m, const hull_sexpr_doc *doc,
 				}
 			}
 			{
+				char *initrd = hull_access_value(doc, &pc, "initrd");
+				char *icount = hull_access_value(doc, &pc, "icount");
+
+				m->append = hull_access_value(doc, &pc, "append");
+				if (initrd != NULL && (m->initrd = hull_access_path(doc, initrd)) == NULL) {
+					free(initrd);
+					free(icount);
+					return "the initrd's path cannot be read";
+				}
+				free(initrd);
+				if (icount != NULL)
+					m->icount = (int)strtol(icount, NULL, 10);
+				free(icount);
+				if (m->icount > 10)
+					return "(icount N) is 0 to 10, an instruction 2^N ns long";
+			}
+			{
 				char *state = hull_access_value(doc, &pc, "state");
 
 				if (state != NULL) {
@@ -1858,6 +1880,15 @@ static const char *read_plan(hull_machine *m, const hull_sexpr_doc *doc,
 	}
 	if (m->wifi_ssid != NULL && !esp_wifi_chip(board_named(m->machine_type)))
 		return "(wifi ...) is the access point beside an ESP32's or an ESP32-C3's WiFi, and this has none";
+	{
+		const board *b = board_named(m->machine_type);
+		int          malta = b != NULL && b->chip != NULL && strcmp(b->chip, "malta") == 0;
+
+		if ((m->initrd != NULL || m->append != NULL) && !malta)
+			return "(initrd ...) and (append ...) are a Linux's on a malta, its kernel the image: source";
+		if (m->icount >= 0 && (b == NULL || strcmp(b->emulator, "ucsim_51") == 0))
+			return "(icount N) is the clock of a board on qemu";
+	}
 	/* A LoRa radio, on the boards that carry an SX1276 as a Heltec's is
 	 * wired, and a name for its air. */
 	if (m->lora != NULL && !has_sx1276(board_named(m->machine_type)))
@@ -1942,8 +1973,10 @@ static const char *read_plan(hull_machine *m, const hull_sexpr_doc *doc,
 			return "a board has no screen or sound of qemu's: its serial port is what it says";
 		if (m->smc != NULL)
 			return "a board has no Apple SMC: (smc PATH) is a Mac's, on a q35 PC";
-		if (m->memory != NULL || m->cpus != NULL || m->cpu != NULL)
-			return "a board's memory and CPU are its microcontroller's";
+		if ((m->memory != NULL && (board_named(m->machine_type)->chip == NULL ||
+		                           strcmp(board_named(m->machine_type)->chip, "malta") != 0)) ||
+		    m->cpus != NULL || m->cpu != NULL)
+			return "a board's memory and CPU are its microcontroller's, but a malta's (memory ...)";
 		if (m->tpm || m->firmware != NULL || m->secure || m->state != NULL || m->boot_key != 0)
 			return "a board's firmware is its image: no BIOS, TPM, state or boot key";
 		return NULL;
@@ -2035,6 +2068,8 @@ static void exec_board(const hull_machine *m, const board *b)
 	char  drive[4500];
 	char  efuse[4500];
 	char  wifi_file[4500];
+	char  icount[24];
+	char  memory[24];
 	char  emulator[4200];
 	char  rom[4200];
 	char  air[64];
@@ -2042,7 +2077,7 @@ static void exec_board(const hull_machine *m, const board *b)
 	char  netdev[64];
 	char  monitor[48];
 	char  serial2[48];
-	char *argv[40];
+	char *argv[56];
 	int   n = 0;
 	int   monitor_fd;
 	int   wifi = m->nic != NULL && strcmp(m->nic, "wifi") == 0;
@@ -2140,9 +2175,15 @@ static void exec_board(const hull_machine *m, const board *b)
 	}
 	argv[n++] = "-display";
 	argv[n++] = "none";
+	if (m->icount >= 0) {
+		snprintf(icount, sizeof icount, "shift=%d", m->icount);
+		argv[n++] = "-icount";
+		argv[n++] = icount;
+	}
 	/* A Malta's third UART is the board's own, on its CBUS, and the firmware's;
-	 * the first is what a Linux on it would have, its `console 2` here. `serial2` is
-	 * qemu's own name for the third. */
+	 * the first is what a Linux on it has. The machine's output and `console` are
+	 * whose the machine is, the other `console 2`. `serial2` is qemu's own name
+	 * for the third. */
 	if (strcmp(b->chip != NULL ? b->chip : "", "malta") == 0) {
 		int fd = m->serial2_peer >= 0 ? fcntl(m->serial2_peer, F_DUPFD, 3) : -1;
 
@@ -2153,12 +2194,25 @@ static void exec_board(const hull_machine *m, const board *b)
 		argv[n++] = "-chardev";
 		argv[n++] = serial2;
 		argv[n++] = "-serial";
-		argv[n++] = "chardev:first";
+		argv[n++] = m->initrd != NULL || m->append != NULL ? "stdio" : "chardev:first";
 		argv[n++] = "-serial";
 		argv[n++] = "null";
+		if (m->memory != NULL) {
+			snprintf(memory, sizeof memory, "%u", hull_size_mib(m->memory));
+			argv[n++] = "-m";
+			argv[n++] = memory;
+		}
+		if (m->initrd != NULL) {
+			argv[n++] = "-initrd";
+			argv[n++] = m->initrd;
+		}
+		if (m->append != NULL) {
+			argv[n++] = "-append";
+			argv[n++] = m->append;
+		}
 	}
 	argv[n++] = "-serial";
-	argv[n++] = "stdio";
+	argv[n++] = m->initrd != NULL || m->append != NULL ? "chardev:first" : "stdio";
 	/* The second UART, `hull exec ID -- console 2`: a socket nobody reads
 	 * until a console joins it, so what the board says there waits, as
 	 * far as the socket holds, rather than being lost. A board with one
@@ -3609,6 +3663,7 @@ static hull_status create(hull_core *core, hull_buf plan, int box, hull_machine 
 	m->input = -1;
 	m->monitor = -1;
 	m->lora_fd = -1;
+	m->icount = -1;
 	m->serial2 = -1;
 	m->serial2_peer = -1;
 	pthread_mutex_init(&m->lock, NULL);
@@ -3786,6 +3841,8 @@ static hull_status pc_signal(hull_core *core, hull_machine *m, hull_stream *stre
 	if (stream != NULL) {
 		if (stream->socket >= 0)
 			shutdown(stream->socket, SHUT_RDWR);
+		else if (stream->second)
+			(void)!write(stream->to, "", 1u);   /* its own thread's, not the first console's */
 		else
 			end_console(m);
 		return HULL_OK;
@@ -5222,6 +5279,11 @@ static const hull_cap_entry entries[] = {
 	  "machine's own copy", NULL },
 	{ "pc.tpm", HULL_SUP_EMULATED,
 	  "a TPM 2.0 in software, swtpm's, CRB on q35 and TIS on pc", NULL },
+	{ "pc.initrd.path", HULL_SUP_NATIVE, "a malta's, with a Linux kernel its image: source", NULL },
+	{ "pc.append.path", HULL_SUP_NATIVE, "that kernel's command line", NULL },
+	{ "pc.icount",      HULL_SUP_NATIVE,
+	  "a board's clock counts its instructions, 2^N ns each, and waits for wall time where it is ahead: "
+	  "its delays and watchdogs hold on a loaded host", NULL },
 	{ "pc.wifi",        HULL_SUP_EMULATED,
 	  "an access point inside the emulator beside an ESP32's or an ESP32-C3's WiFi, open or WPA2, on the "
 	  "machine's network; nothing is sent by radio, and frames are not encrypted", NULL },
