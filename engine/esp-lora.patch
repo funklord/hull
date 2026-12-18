@@ -470,10 +470,10 @@ index 0000000..4c48a7d
 +}
 diff --git a/hw/core/flash_fault.c b/hw/core/flash_fault.c
 new file mode 100644
-index 0000000..7ac1b7a
+index 0000000..aa3e900
 --- /dev/null
 +++ b/hw/core/flash_fault.c
-@@ -0,0 +1,437 @@
+@@ -0,0 +1,499 @@
 +/*
 + * flash_fault.c -- what goes wrong with a board's non-volatile memory; see
 + * the header.
@@ -482,6 +482,8 @@ index 0000000..7ac1b7a
 + */
 +
 +#include "qemu/osdep.h"
++#include "exec/address-spaces.h"
++#include "exec/memory.h"
 +#include "qemu/cutils.h"
 +#include "qemu/error-report.h"
 +#include "qemu/guest-random.h"
@@ -523,6 +525,13 @@ index 0000000..7ac1b7a
 +static char *supply;
 +static double dip_mean_s;
 +static unsigned dip_percent;
++/* Of the dips nothing catches, the percent that also flip bits of the
++ * board's RAM (dips:MEAN:PERCENT:RAM_PERCENT): stores made below the
++ * voltage the chip works at, which land wrong or not at all. The RAM is
++ * the chip model's to name (flash_fault_ram). */
++static unsigned ram_percent;
++static struct { hwaddr base; uint64_t size; } rams[4];
++static unsigned ram_count;
 +static FlashGuarded *guard_holds;
 +static FlashReset *guard_resets;
 +static void *guard_opaque;
@@ -742,6 +751,51 @@ index 0000000..7ac1b7a
 +
 +/* The next dip, MEAN apart on average and at random, as events that come
 + * at a steady rate are: an exponential interval. */
++void flash_fault_ram(hwaddr base, uint64_t size)
++{
++    if (ram_count < ARRAY_SIZE(rams) && size) {
++        rams[ram_count].base = base;
++        rams[ram_count].size = size;
++        ram_count++;
++    }
++}
++
++/* One to eight bits of the board's RAM flipped, each at an address of its
++ * own, by the same chance -seed repeats. */
++static void garble_ram(double at)
++{
++    uint64_t total = 0;
++    unsigned bits = 1 + (unsigned)(chance() * 8.0);
++    hwaddr first = 0;
++
++    for (unsigned i = 0; i < ram_count; i++) {
++        total += rams[i].size;
++    }
++    if (!total) {
++        return;
++    }
++    for (unsigned n = 0; n < bits; n++) {
++        uint64_t pick = (uint64_t)(chance() * (double)total);
++        unsigned i = 0;
++        hwaddr address;
++        uint8_t byte;
++
++        while (pick >= rams[i].size) {
++            pick -= rams[i].size;
++            i++;
++        }
++        address = rams[i].base + pick;
++        if (n == 0) {
++            first = address;
++        }
++        address_space_read(&address_space_memory, address, MEMTXATTRS_UNSPECIFIED, &byte, 1);
++        byte ^= (uint8_t)(1u << (unsigned)(chance() * 8.0));
++        address_space_write(&address_space_memory, address, MEMTXATTRS_UNSPECIFIED, &byte, 1);
++    }
++    info_report("supply: the dip at %.3f s flipped %u bits of RAM, the first at 0x%" HWADDR_PRIx, at, bits,
++                first);
++}
++
 +static void dip_later(void)
 +{
 +    double s = -dip_mean_s * log(chance());
@@ -758,11 +812,16 @@ index 0000000..7ac1b7a
 +    if (guard_holds && guard_holds(guard_opaque)) {
 +        info_report("supply: a dip at %.3f s, caught by the board's brown-out reset", at);
 +        guard_resets(guard_opaque);
-+    } else if (chance() * 100.0 < dip_percent) {
-+        info_report("supply: a dip at %.3f s, nothing catching it: the flash runs away", at);
-+        flash_fault_cut();
 +    } else {
-+        info_report("supply: a dip at %.3f s, nothing catching it, and the flash held", at);
++        if (chance() * 100.0 < dip_percent) {
++            info_report("supply: a dip at %.3f s, nothing catching it: the flash runs away", at);
++            flash_fault_cut();
++        } else {
++            info_report("supply: a dip at %.3f s, nothing catching it, and the flash held", at);
++        }
++        if (ram_count && chance() * 100.0 < ram_percent) {
++            garble_ram(at);
++        }
 +    }
 +}
 +
@@ -781,10 +840,12 @@ index 0000000..7ac1b7a
 +        return;
 +    }
 +    words = g_strsplit(supply, ":", -1);
-+    if (g_strv_length(words) != 3 || strcmp(words[0], "dips") ||
++    ram_percent = 0;
++    if ((g_strv_length(words) != 3 && g_strv_length(words) != 4) || strcmp(words[0], "dips") ||
 +        qemu_strtod(words[1], NULL, &dip_mean_s) < 0 || dip_mean_s <= 0 ||
-+        qemu_strtoui(words[2], NULL, 10, &dip_percent) < 0 || dip_percent > 100) {
-+        error_report("supply is dips:MEAN_SECONDS:PERCENT, and this is %s", supply);
++        qemu_strtoui(words[2], NULL, 10, &dip_percent) < 0 || dip_percent > 100 ||
++        (words[3] && (qemu_strtoui(words[3], NULL, 10, &ram_percent) < 0 || ram_percent > 100))) {
++        error_report("supply is dips:MEAN_SECONDS:PERCENT[:RAM_PERCENT], and this is %s", supply);
 +        return;
 +    }
 +    dip_timer = timer_new_ns(QEMU_CLOCK_VIRTUAL, dip, NULL);
@@ -903,8 +964,9 @@ index 0000000..7ac1b7a
 +                                          "flips:BLOCKxCOUNT/...;runaway:PAGES[:any][:garbage]");
 +    object_class_property_add_str(machine, "supply", supply_get, supply_set);
 +    object_class_property_set_description(machine, "supply",
-+                                          "a supply that dips at random: dips:MEAN_SECONDS:PERCENT, the "
-+                                          "percent of dips nothing catches that run the flash away");
++                                          "a supply that dips at random: dips:MEAN_SECONDS:PERCENT[:RAM_PERCENT], "
++                                          "the percents of dips nothing catches that run the flash away "
++                                          "and that flip bits of RAM");
 +    object_class_property_add_str(machine, "supply-dip", dip_get, dip_set);
 +    object_class_property_set_description(machine, "supply-dip", "set: the supply dips now");
 +    object_class_property_add_str(machine, "flash-runaway", runaway_get, runaway_set);
@@ -11303,18 +11365,20 @@ index 5866207..eef1567 100644
  config XTENSA_ESP32S3
      bool
 diff --git a/hw/xtensa/esp32.c b/hw/xtensa/esp32.c
-index c3cf32e..b6bf409 100644
+index c3cf32e..6b046a1 100644
 --- a/hw/xtensa/esp32.c
 +++ b/hw/xtensa/esp32.c
-@@ -10,6 +10,7 @@
+@@ -9,7 +9,9 @@
+  */
  
  #include "qemu/osdep.h"
++#include "hw/block/flash_fault.h"
  #include "qemu/log.h"
 +#include "hw/net/esp32_emac.h"
  #include "hw/qdev-clock.h"
  #include "qemu/error-report.h"
  #include "qemu/units.h"
-@@ -26,6 +27,9 @@
+@@ -26,6 +28,9 @@
  #include "hw/qdev-properties.h"
  #include "hw/xtensa/esp32.h"
  #include "hw/misc/ssi_psram.h"
@@ -11324,7 +11388,7 @@ index c3cf32e..b6bf409 100644
  #include "hw/sd/dwc_sdmmc.h"
  #include "core-esp32/core-isa.h"
  #include "qemu/datadir.h"
-@@ -229,6 +233,15 @@ static void esp32_cpu_stall(void* opaque, int n, int level)
+@@ -229,6 +234,15 @@ static void esp32_cpu_stall(void* opaque, int n, int level)
      }
  }
  
@@ -11340,7 +11404,7 @@ index c3cf32e..b6bf409 100644
  static void esp32_clk_update(void* opaque, int n, int level)
  {
      Esp32SocState *s = ESP32_SOC(opaque);
-@@ -252,6 +265,21 @@ static void esp32_clk_update(void* opaque, int n, int level)
+@@ -252,6 +266,21 @@ static void esp32_clk_update(void* opaque, int n, int level)
      clock_update_hz(s->cpu_clk, cpu_clk_freq);
  }
  
@@ -11362,7 +11426,7 @@ index c3cf32e..b6bf409 100644
  static void esp32_soc_add_periph_device(MemoryRegion *dest, void* dev, hwaddr dport_base_addr)
  {
      MemoryRegion *mr = sysbus_mmio_get_region(SYS_BUS_DEVICE(dev), 0);
-@@ -271,6 +299,38 @@ static void esp32_soc_add_unimp_device(MemoryRegion *dest, const char* name, hwa
+@@ -271,6 +300,38 @@ static void esp32_soc_add_unimp_device(MemoryRegion *dest, const char* name, hwa
      g_free(name_apb);
  }
  
@@ -11401,7 +11465,15 @@ index c3cf32e..b6bf409 100644
  static void esp32_soc_realize(DeviceState *dev, Error **errp)
  {
      Esp32SocState *s = ESP32_SOC(dev);
-@@ -332,6 +392,20 @@ static void esp32_soc_realize(DeviceState *dev, Error **errp)
+@@ -307,6 +368,7 @@ static void esp32_soc_realize(DeviceState *dev, Error **errp)
+     memory_region_init_ram(dram, NULL, "esp32.dram",
+                            memmap[ESP32_MEMREGION_DRAM].size, &error_fatal);
+     memory_region_add_subregion(sys_mem, memmap[ESP32_MEMREGION_DRAM].base, dram);
++    flash_fault_ram(memmap[ESP32_MEMREGION_DRAM].base, memmap[ESP32_MEMREGION_DRAM].size);
+ 
+     memory_region_init_ram(iram, NULL, "esp32.iram",
+                            memmap[ESP32_MEMREGION_IRAM].size, &error_fatal);
+@@ -332,6 +394,20 @@ static void esp32_soc_realize(DeviceState *dev, Error **errp)
  
      memory_region_init_alias(rtcfast_d, NULL, "esp32.rtcfast_d", rtcfast_i, 0, memmap[ESP32_MEMREGION_RTCFAST_D].size);
      memory_region_add_subregion(&s->cpu_specific_mem[0], memmap[ESP32_MEMREGION_RTCFAST_D].base, rtcfast_d);
@@ -11422,7 +11494,7 @@ index c3cf32e..b6bf409 100644
  
      for (int i = 0; i < ms->smp.cpus; ++i) {
          qdev_realize(DEVICE(&s->cpu[i]), NULL, &error_fatal);
-@@ -414,6 +488,8 @@ static void esp32_soc_realize(DeviceState *dev, Error **errp)
+@@ -414,6 +490,8 @@ static void esp32_soc_realize(DeviceState *dev, Error **errp)
                                  qdev_get_gpio_in_named(dev, ESP32_RTC_DIG_RESET_GPIO, 0));
      qdev_connect_gpio_out_named(DEVICE(&s->rtc_cntl), ESP32_RTC_CLK_UPDATE_GPIO, 0,
                                  qdev_get_gpio_in_named(dev, ESP32_RTC_CLK_UPDATE_GPIO, 0));
@@ -11431,7 +11503,7 @@ index c3cf32e..b6bf409 100644
      for (int i = 0; i < ms->smp.cpus; ++i) {
          qdev_connect_gpio_out_named(DEVICE(&s->rtc_cntl), ESP32_RTC_CPU_RESET_GPIO, i,
                                      qdev_get_gpio_in_named(dev, ESP32_RTC_CPU_RESET_GPIO, i));
-@@ -421,8 +497,35 @@ static void esp32_soc_realize(DeviceState *dev, Error **errp)
+@@ -421,8 +499,35 @@ static void esp32_soc_realize(DeviceState *dev, Error **errp)
                                      qdev_get_gpio_in_named(dev, ESP32_RTC_CPU_STALL_GPIO, i));
      }
  
@@ -11467,7 +11539,7 @@ index c3cf32e..b6bf409 100644
  
      for (int i = 0; i < ESP32_UART_COUNT; ++i) {
          const hwaddr uart_base[] = {DR_REG_UART_BASE, DR_REG_UART1_BASE, DR_REG_UART2_BASE};
-@@ -525,7 +628,18 @@ static void esp32_soc_realize(DeviceState *dev, Error **errp)
+@@ -525,7 +630,18 @@ static void esp32_soc_realize(DeviceState *dev, Error **errp)
      esp32_soc_add_periph_device(sys_mem, &s->rgb, DR_REG_FRAMEBUF_BASE);
      memory_region_add_subregion_overlap(sys_mem, esp32_memmap[ESP32_MEMREGION_FRAMEBUF].base, &s->rgb.vram, 0);
  
@@ -11487,7 +11559,7 @@ index c3cf32e..b6bf409 100644
      esp32_soc_add_unimp_device(sys_mem, "esp32.rtcio", DR_REG_RTCIO_BASE, 0x400);
      esp32_soc_add_unimp_device(sys_mem, "esp32.rtcio", DR_REG_SENS_BASE, 0x400);
      esp32_soc_add_unimp_device(sys_mem, "esp32.iomux", DR_REG_IO_MUX_BASE, 0x2000);
-@@ -654,6 +768,12 @@ static void esp32_soc_init(Object *obj)
+@@ -654,6 +770,12 @@ static void esp32_soc_init(Object *obj)
      object_initialize_child(obj, "rsa", &s->rsa, TYPE_ESP32_RSA);
  
      object_initialize_child(obj, "efuse", &s->efuse, TYPE_ESP32_EFUSE);
@@ -11500,7 +11572,7 @@ index c3cf32e..b6bf409 100644
  
      object_initialize_child(obj, "flash_enc", &s->flash_enc, TYPE_ESP32_FLASH_ENCRYPTION);
  
-@@ -665,6 +785,7 @@ static void esp32_soc_init(Object *obj)
+@@ -665,6 +787,7 @@ static void esp32_soc_init(Object *obj)
      qdev_init_gpio_in_named(DEVICE(s), esp32_cpu_reset, ESP32_RTC_CPU_RESET_GPIO, ESP32_CPU_COUNT);
      qdev_init_gpio_in_named(DEVICE(s), esp32_cpu_stall, ESP32_RTC_CPU_STALL_GPIO, ESP32_CPU_COUNT);
      qdev_init_gpio_in_named(DEVICE(s), esp32_clk_update, ESP32_RTC_CLK_UPDATE_GPIO, 1);
@@ -11508,7 +11580,7 @@ index c3cf32e..b6bf409 100644
      qdev_init_gpio_in_named(DEVICE(s), esp32_timg_cpu_reset, ESP32_TIMG_WDT_CPU_RESET_GPIO, 2);
      qdev_init_gpio_in_named(DEVICE(s), esp32_timg_sys_reset, ESP32_TIMG_WDT_SYS_RESET_GPIO, 2);
  }
-@@ -710,6 +831,8 @@ struct Esp32MachineState {
+@@ -710,6 +833,8 @@ struct Esp32MachineState {
  
      Esp32SocState esp32;
      DeviceState *flash_dev;
@@ -11517,7 +11589,7 @@ index c3cf32e..b6bf409 100644
  };
  #define TYPE_ESP32_MACHINE MACHINE_TYPE_NAME("esp32")
  
-@@ -777,6 +900,20 @@ static void esp32_machine_init_openeth(Esp32SocState *ss)
+@@ -777,6 +902,20 @@ static void esp32_machine_init_openeth(Esp32SocState *ss)
      hwaddr desc_base = reg_base + 0x400;
      qemu_irq irq = qdev_get_gpio_in(DEVICE(&ss->intmatrix), ETS_ETH_MAC_INTR_SOURCE);
  
@@ -11538,7 +11610,7 @@ index c3cf32e..b6bf409 100644
      DeviceState* open_eth_dev = qemu_create_nic_device("open_eth", true, NULL);
      if (!open_eth_dev) {
          return;
-@@ -790,6 +927,23 @@ static void esp32_machine_init_openeth(Esp32SocState *ss)
+@@ -790,6 +929,23 @@ static void esp32_machine_init_openeth(Esp32SocState *ss)
      memory_region_add_subregion(sys_mem, desc_base, sysbus_mmio_get_region(sbd, 1));
  }
  
@@ -11562,7 +11634,7 @@ index c3cf32e..b6bf409 100644
  static void esp32_machine_init_sd(Esp32SocState *ss)
  {
      DriveInfo *dinfo = drive_get(IF_SD, 0, 0);
-@@ -806,6 +960,65 @@ static void esp32_machine_init_sd(Esp32SocState *ss)
+@@ -806,6 +962,65 @@ static void esp32_machine_init_sd(Esp32SocState *ss)
      }
  }
  
@@ -11628,7 +11700,7 @@ index c3cf32e..b6bf409 100644
  static void esp32_machine_init(MachineState *machine)
  {
      BlockBackend* blk = NULL;
-@@ -844,6 +1057,11 @@ static void esp32_machine_init(MachineState *machine)
+@@ -844,6 +1059,11 @@ static void esp32_machine_init(MachineState *machine)
      esp32_machine_init_i2c(ss);
  
      esp32_machine_init_openeth(ss);
@@ -11640,7 +11712,7 @@ index c3cf32e..b6bf409 100644
  
      esp32_machine_init_sd(ss);
  
-@@ -946,6 +1164,12 @@ static void esp32_machine_class_init(ObjectClass *oc, void *data)
+@@ -946,6 +1166,12 @@ static void esp32_machine_class_init(ObjectClass *oc, void *data)
      mc->default_cpus = 2;
      mc->default_ram_size = 0;
      mc->fixup_ram_size = esp32_fixup_ram_size;
@@ -13532,10 +13604,10 @@ index 0000000..3228f86
 +void flash_cut_property(ObjectClass *machine);
 diff --git a/include/hw/block/flash_fault.h b/include/hw/block/flash_fault.h
 new file mode 100644
-index 0000000..ba3244c
+index 0000000..e00c98a
 --- /dev/null
 +++ b/include/hw/block/flash_fault.h
-@@ -0,0 +1,92 @@
+@@ -0,0 +1,98 @@
 +/*
 + * flash_fault.h -- what goes wrong with a board's non-volatile memory, for
 + * hull: the faults a firmware or a bootloader meets from power-on, put into
@@ -13584,6 +13656,7 @@ index 0000000..ba3244c
 + */
 +#pragma once
 +
++#include "exec/hwaddr.h"
 +#include "qom/object.h"
 +
 +typedef enum FlashKind {
@@ -13612,6 +13685,11 @@ index 0000000..ba3244c
 +
 +/* The power is cut: each chip given runaway runs away. */
 +void flash_fault_cut(void);
++
++/* The board's RAM, which a dip nothing catches may flip bits of
++ * (dips:MEAN:PERCENT:RAM_PERCENT): told by the chip model as it makes it,
++ * up to four regions. */
++void flash_fault_ram(hwaddr base, uint64_t size);
 +
 +/* The board's reset at a dip of its supply: `guarded` says whether it is
 + * on, as the firmware set it, and `reset` does it. One a machine. */

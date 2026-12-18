@@ -843,6 +843,7 @@ static const schema runaway = TABLE(runaway_keys);
 static const key supply_keys[] = {
 	{ .name = "dip_every",       .type = STRING, .required = 1, .value = duration },
 	{ .name = "runaway_percent", .type = COUNT },
+	{ .name = "ram_percent",     .type = COUNT },
 };
 static const schema board_supply = TABLE(supply_keys);
 

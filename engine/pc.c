@@ -1918,16 +1918,19 @@ static int flash_faults_of(const hull_sexpr_doc *doc, const hull_sexpr_form *pc,
 	return at < cap;
 }
 
-/* (tuning (pc (supply (dip_every "30s") (runaway_percent 5)))) as qemu takes it,
- * dips:30:5. "" where there is none, 0 where it is not one. */
+/* (tuning (pc (supply (dip_every "30s") (runaway_percent 5) (ram_percent 20))))
+ * as qemu takes it, dips:30:5:20. "" where there is none, 0 where it is not
+ * one. */
 static int supply_of(const hull_sexpr_doc *doc, const hull_sexpr_form *pc, char *out, size_t cap)
 {
 	hull_sexpr_form supply;
 	char           *every;
 	char           *percent;
+	char           *ram;
 	char           *end = NULL;
 	double          seconds;
 	long            part = 0;
+	long            ram_part = 0;
 	int             fine;
 
 	out[0] = '\0';
@@ -1935,16 +1938,24 @@ static int supply_of(const hull_sexpr_doc *doc, const hull_sexpr_form *pc, char 
 		return 1;
 	every = hull_access_value(doc, &supply, "dip_every");
 	percent = hull_access_value(doc, &supply, "runaway_percent");
+	/* Of the dips nothing catches, the percent that flip bits of the
+	 * board's RAM as well: stores made below the chip's voltage. */
+	ram = hull_access_value(doc, &supply, "ram_percent");
 	seconds = every != NULL ? strtod(every, &end) : 0.0;
 	if (end != NULL && *end != '\0')
 		seconds *= *end == 'm' ? 60.0 : *end == 'h' ? 3600.0 : *end == 'd' ? 86400.0 : *end == 'w' ? 604800.0 : 1.0;
 	if (percent != NULL)
 		part = strtol(percent, NULL, 10);
-	fine = seconds > 0.0 && part >= 0 && part <= 100;
-	if (fine)
+	if (ram != NULL)
+		ram_part = strtol(ram, NULL, 10);
+	fine = seconds > 0.0 && part >= 0 && part <= 100 && ram_part >= 0 && ram_part <= 100;
+	if (fine && ram_part > 0)
+		snprintf(out, cap, "dips:%.3f:%ld:%ld", seconds, part, ram_part);
+	else if (fine)
 		snprintf(out, cap, "dips:%.3f:%ld", seconds, part);
 	free(every);
 	free(percent);
+	free(ram);
 	return fine;
 }
 
@@ -2195,7 +2206,7 @@ static const char *read_plan(hull_machine *m, const hull_sexpr_doc *doc,
 				if (!flash_faults_of(doc, &pc, m->flash_faults, sizeof m->flash_faults))
 					return "(flash ...) says more than a board's flash can be told";
 				if (!supply_of(doc, &pc, m->supply, sizeof m->supply))
-					return "(supply ...)'s runaway_percent is 0 to 100";
+					return "(supply ...)'s runaway_percent and ram_percent are 0 to 100";
 				{
 					char *seed = hull_access_value(doc, &pc, "seed");
 
@@ -6188,7 +6199,8 @@ static const hull_cap_entry entries[] = {
 	{ "pc.supply",      HULL_SUP_EMULATED,
 	  "a board's supply dipping below what its chip works at, at random, on average every (dip_every ...), the "
 	  "machine's own time, the same for the same seed: the board's brown-out reset catches a dip where its "
-	  "firmware turned it on (an ESP32's), and of the rest (runaway_percent ...) run its flash away", NULL },
+	  "firmware turned it on (an ESP32's), and of the rest (runaway_percent ...) run its flash away and "
+	  "(ram_percent ...) flip bits of its RAM (an ESP32's DRAM)", NULL },
 	{ "pc.flash",       HULL_SUP_EMULATED,
 	  "what is wrong with an ESP board's flash from power-on: (worn ...) sectors whose erase leaves bits clear "
 	  "and whose program leaves bits set, (flips ...) sectors with bits lost while it was off; as the chip "

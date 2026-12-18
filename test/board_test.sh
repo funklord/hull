@@ -721,6 +721,33 @@ open(sys.argv[2], "wb").write(d)' "$root/mp.fw" "$root/mpf.fw"
 			cases=$((cases + 1))
 			fail "the fleet's MicroPython image could not be made" "$(cat "$root/unit.made")"
 		fi
+		# (ram_percent 100): a dip nothing catches -- the fleet's firmware
+		# having turned the brown-out reset off -- flips bits of the ESP32's
+		# DRAM as well, stores made below the voltage the chip works at.
+		if [ -s "$root/unit.fw" ]; then
+			printf '(machine (backend pc) (hostname "ramg") (source "image:./unit.fw") (tuning (pc (machine esp32-devkitc) (icount 3) (seed 3) (supply (dip_every "1000s") (ram_percent 100)))))\n' \
+				> "$root/ramg.conf"
+			(cd "$root" && XDG_RUNTIME_DIR=$root/run-lora XDG_DATA_HOME=$root/data HULL_ESP_LORA_QEMU=$LORA_QEMU \
+				exec timeout -k 2 200 "$hull" run -f "$root/ramg.conf" > "$root/ramg.out" 2>&1) &
+			runner=$!
+			tries=0
+			until grep -aq '^up' "$root/ramg.out" 2> /dev/null || [ "$tries" -ge 120 ]; do
+				tries=$((tries + 1))
+				sleep 0.5
+			done
+			XDG_RUNTIME_DIR=$root/run-lora timeout 20 "$hull" exec ramg -- supply dip > /dev/null 2>&1
+			tries=0
+			until grep -aq 'flipped [1-8] bits\? of RAM' "$root/ramg.out" 2> /dev/null || [ "$tries" -ge 40 ]; do
+				tries=$((tries + 1))
+				sleep 0.5
+			done
+			XDG_RUNTIME_DIR=$root/run-lora timeout 30 "$hull" stop ramg > /dev/null 2>&1
+			wait "$runner"
+			cases=$((cases + 1))
+			grep -aq 'flipped [1-8] bits\? of RAM, the first at 0x3ff[a-f][0-9a-f]*' "$root/ramg.out" ||
+				fail "an ESP32's dip, nothing catching it, flipping bits of its DRAM" \
+				     "$(grep -a 'supply\|rst:\|^up' "$root/ramg.out")"
+		fi
 		# The board itself the access point, WPA2, joined from hull's side by
 		# station_password, and a port forwarded to a server on it.
 		printf '(machine (backend pc) (hostname "mpa2") (source "image:./mp.fw") (network nat) (ports (port (host 8099) (guest 80))) (tuning (pc (machine esp32-devkitc) (wifi (station_password "board secret")) (icount 3))))\n' \
