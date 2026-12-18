@@ -503,6 +503,37 @@ sht31 -12.5 87.5
 bme280 31.3 987.5
 display 32 ' ██               ▀██     ▀██' {'▄'}" ] || fail "the sensors, EEPROM and display on the I2C bus of $2" "$said"
 	}
+	# reads_buses NAME MACHINE IMAGE SDA SCL [SECOND]: an SHT31 on a bus on two
+	# pins, which MicroPython's SoftI2C works, read as hull has set it; with
+	# SECOND, "SDA,SCL" of the second controller, a BME280 found there.
+	reads_buses() {
+		if [ -n "${6:-}" ]; then
+			printf '(machine (backend pc) (hostname "%s") (source "image:./%s") (tuning (pc (machine %s) (icount 3) (i2c (device (type sht31) (bus "gpio%s-%s")) (device (type bme280) (bus "i2c1"))))))\n' \
+				"$1" "$3" "$2" "$4" "$5" > "$root/$1.conf"
+		else
+			printf '(machine (backend pc) (hostname "%s") (source "image:./%s") (tuning (pc (machine %s) (icount 3) (i2c (device (type sht31) (bus "gpio%s-%s"))))))\n' \
+				"$1" "$3" "$2" "$4" "$5" > "$root/$1.conf"
+		fi
+		(cd "$root" && XDG_RUNTIME_DIR=$root/run-lora XDG_DATA_HOME=$root/data HULL_ESP_LORA_QEMU=$LORA_QEMU \
+			exec timeout -k 2 200 "$hull" run -f "$root/$1.conf" > "$root/$1.out" 2>&1) &
+		runner=$!
+		tries=0
+		until grep -aq 'MicroPython v' "$root/$1.out" 2> /dev/null || [ "$tries" -ge 120 ]; do
+			tries=$((tries + 1))
+			sleep 0.5
+		done
+		sleep 2
+		said=$(XDG_RUNTIME_DIR=$root/run-lora timeout 150 python3 -I "$(cd "$(dirname "$0")" && pwd)/board/mp_buses.py" \
+			"$hull" "$1" "$root/$1.out" "$4" "$5" ${6:+"$6"} 2>&1)
+		XDG_RUNTIME_DIR=$root/run-lora timeout 30 "$hull" stop "$1" > /dev/null 2>&1
+		wait "$runner"
+		cases=$((cases + 1))
+		want="pins ['0x44']
+sht31 33.5"
+		[ -z "${6:-}" ] || want="$want
+second ['0x76']"
+		[ "$said" = "$want" ] || fail "parts on a bus on two pins${6:+ and on the second controller}, on $2" "$said"
+	}
 	# cuts_power NAME MACHINE IMAGE [RUN [DATA [reset]]]: its power going in the
 	# middle of a flash operation as it writes files.
 	cuts_power() {
@@ -564,6 +595,7 @@ open(sys.argv[2], "wb").write(img + b"\xff" * (4 * 1024 * 1024 - len(img)))' "$m
 		printf '%s\n' "$said" | grep -q '^wifi True 10\.0\.2\.15' ||
 			fail "an ESP32 running MicroPython did not join the WiFi and get an address" "$said"
 		joins_wpa mpw heltec-wifi-lora-32 mp.fw
+		reads_buses mpb2 esp32-devkitc mp.fw 21 22 25,26
 		# The board itself the access point, WPA2, joined from hull's side by
 		# station_password, and a port forwarded to a server on it.
 		printf '(machine (backend pc) (hostname "mpa2") (source "image:./mp.fw") (network nat) (ports (port (host 8099) (guest 80))) (tuning (pc (machine esp32-devkitc) (wifi (station_password "board secret")) (icount 3))))\n' \
@@ -722,6 +754,7 @@ open(sys.argv[2], "wb").write(d + b"\xff" * (4 * 1024 * 1024 - len(d)))' "$c6" "
 		# C3 have: WPA2, two of them on a segment, and it the access point.
 		joins_wpa c6w esp32-c6-devkitc-1 c6mp.fw
 		reads_i2c c6i esp32-c6-devkitc-1 c6mp.fw 6 7
+		reads_buses c6s esp32-c6-devkitc-1 c6mp.fw 2 3
 		cuts_power c6p esp32-c6-devkitc-1 c6mp.fw run-lora "$root/data" reset
 		cp "$root/c6mp.fw" "$root/c6b.fw"
 		printf '(machines\n  (c6x (backend pc) (source "image:./c6mp.fw") (segments "air6") (tuning (pc (machine esp32-c6-devkitc-1) (nic wifi) (icount 3))))\n  (c6y (backend pc) (source "image:./c6b.fw") (segments "air6") (tuning (pc (machine xiao-esp32c6) (nic wifi) (icount 3)))))\n' \
@@ -1081,8 +1114,10 @@ out=$(cd "$root" && timeout 30 "$hull" run -f "$root/net.conf" 2>&1)
 printf '%s\n' "$out" | grep -q "serial port is its one way in" ||
 	fail "a board with a network was not refused" "$out"
 for parts in 'arduino-uno) (i2c (device (type sht31))|is of a board with an ESP32' \
-	'esp32c6) (i2c (device (type sht31)) (device (type sht31) (name two))|two parts on the I2C bus have one address' \
+	'esp32c6) (i2c (device (type sht31)) (device (type sht31) (name two))|two parts on one I2C bus have one address' \
 	'esp32c6) (i2c (device (type sht31)) (device (type sht31) (address "0x45"))|two parts on the I2C bus have one name' \
+	'esp32c6) (i2c (device (type sht31) (bus "i2c1"))|a C3 or C6 has one I2C controller' \
+	'd1-mini) (i2c (device (type sht31) (bus "gpio12-14"))|an ESP8266.s bus is on its pins 4 and 5' \
 	'arduino-uno) (power_cut 3|is of an ESP32'; do
 	printf '(machine (source "image:none.fw") (backend pc) (tuning (pc (machine %s))))\n' "${parts%%|*}" > "$root/parts.conf"
 	cases=$((cases + 1))

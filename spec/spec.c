@@ -759,10 +759,35 @@ static const char *i2c_address(const uint8_t *text, uint32_t length)
 	return good ? NULL : "must be an I2C address, \"0x00\" to \"0x7f\"";
 }
 
+/* The bus a part is on: a controller's, i2c0 (where none is said) or i2c1,
+ * or gpioSDA-SCL, two pins the firmware works itself. */
+static const char *i2c_bus_name(const uint8_t *text, uint32_t length)
+{
+	unsigned pins[2] = { 0u, 0u };
+	unsigned digits[2] = { 0u, 0u };
+	unsigned which = 0u;
+
+	if ((length == 4u && memcmp(text, "i2c0", 4u) == 0) || (length == 4u && memcmp(text, "i2c1", 4u) == 0))
+		return NULL;
+	if (length < 7u || memcmp(text, "gpio", 4u) != 0)
+		return "must be i2c0, i2c1 or gpioSDA-SCL, two of the pins 0 to 31";
+	for (uint32_t i = 4u; i < length; i++) {
+		if (text[i] == '-' && which == 0u && digits[0] > 0u)
+			which = 1u;
+		else if (text[i] >= '0' && text[i] <= '9' && digits[which] < 2u)
+			pins[which] = pins[which] * 10u + (unsigned)(text[i] - '0'), digits[which]++;
+		else
+			return "must be i2c0, i2c1 or gpioSDA-SCL, two of the pins 0 to 31";
+	}
+	return which == 1u && digits[1] > 0u && pins[0] < 32u && pins[1] < 32u && pins[0] != pins[1] ? NULL :
+	       "must be i2c0, i2c1 or gpioSDA-SCL, two of the pins 0 to 31";
+}
+
 static const key i2c_keys[] = {
 	{ .name = "type",    .type = CHOICE, .required = 1, .choices = i2c_values },
 	{ .name = "address", .type = STRING, .value = i2c_address },
 	{ .name = "name",    .type = SYMBOL, .value = identifier },
+	{ .name = "bus",     .type = STRING, .value = i2c_bus_name },
 };
 static const schema i2c = TABLE(i2c_keys);
 

@@ -651,7 +651,7 @@ index 5b778dd..1143e5b 100644
      const bool in_start    = FIELD_EX32(state_in->link,  GDMA_IN_LINK,  START)    ? true : false;
      const bool in_restart  = FIELD_EX32(state_in->link,  GDMA_IN_LINK,  RESTART)  ? true : false;
 diff --git a/hw/gpio/esp32_gpio.c b/hw/gpio/esp32_gpio.c
-index 5e25782..cd2c24a 100644
+index 5e25782..7b7c67a 100644
 --- a/hw/gpio/esp32_gpio.c
 +++ b/hw/gpio/esp32_gpio.c
 @@ -21,6 +21,20 @@
@@ -675,7 +675,7 @@ index 5e25782..cd2c24a 100644
  static uint64_t esp32_gpio_read(void *opaque, hwaddr addr, unsigned int size)
  {
      Esp32GpioState *s = ESP32_GPIO(opaque);
-@@ -32,15 +46,165 @@ static uint64_t esp32_gpio_read(void *opaque, hwaddr addr, unsigned int size)
+@@ -32,15 +46,171 @@ static uint64_t esp32_gpio_read(void *opaque, hwaddr addr, unsigned int size)
          r = s->gpio_out;
      } else if (s->enable_off && addr == s->enable_off) {
          r = s->gpio_enable;
@@ -691,11 +691,19 @@ index 5e25782..cd2c24a 100644
 +        /* Pins 32 to 39, inputs alone here. */
 +        r = (s->in_level & s->in_driven) >> 32;
      } else if (s->in_off && addr == s->in_off) {
-         /* Output-enabled pins loop back; undriven pins reflect pull-up state */
-         r = (s->gpio_out & s->gpio_enable) |
+-        /* Output-enabled pins loop back; undriven pins reflect pull-up state */
+-        r = (s->gpio_out & s->gpio_enable) |
 -            (s->gpio_pullup & ~s->gpio_enable);
-+            ((uint32_t)(s->in_level & s->in_driven) & ~s->gpio_enable) |
-+            (s->gpio_pullup & ~s->gpio_enable & ~(uint32_t)s->in_driven);
++        /* Output-enabled pins loop back; undriven pins reflect pull-up state.
++         * An open-drain output that is high has let go of its pin, which
++         * then reads what is on the line, as a bus's I2C data line held low
++         * by a part: PAD_DRIVER, bit 2 of its GPIO_PINn. */
++        uint32_t released = s->gpio_enable & s->gpio_out & esp32_gpio_enabled(s, 1u << 2);
++        uint32_t outputs = s->gpio_enable & ~released;
++
++        r = (s->gpio_out & outputs) |
++            ((uint32_t)(s->in_level & s->in_driven) & ~outputs) |
++            (s->gpio_pullup & ~outputs & ~(uint32_t)s->in_driven);
      }
  
      return r;
@@ -842,7 +850,7 @@ index 5e25782..cd2c24a 100644
  static void esp32_gpio_write(void *opaque, hwaddr addr,
                         uint64_t value, unsigned int size)
  {
-@@ -58,7 +222,17 @@ static void esp32_gpio_write(void *opaque, hwaddr addr,
+@@ -58,7 +228,17 @@ static void esp32_gpio_write(void *opaque, hwaddr addr,
          s->gpio_enable |= (uint32_t)value;
      } else if (s->enable_w1tc_off && addr == s->enable_w1tc_off) {
          s->gpio_enable &= ~(uint32_t)value;
@@ -860,7 +868,7 @@ index 5e25782..cd2c24a 100644
  }
  
  static const MemoryRegionOps gpio_ops = {
-@@ -70,8 +244,8 @@ static const MemoryRegionOps gpio_ops = {
+@@ -70,8 +250,8 @@ static const MemoryRegionOps gpio_ops = {
  static uint64_t esp32_iomux_read(void *opaque, hwaddr addr, unsigned int size)
  {
      Esp32GpioState *s = ESP32_GPIO(opaque);
@@ -871,7 +879,7 @@ index 5e25782..cd2c24a 100644
          return s->iomux_regs[pin];
      }
      return 0;
-@@ -81,9 +255,12 @@ static void esp32_iomux_write(void *opaque, hwaddr addr,
+@@ -81,9 +261,12 @@ static void esp32_iomux_write(void *opaque, hwaddr addr,
                                uint64_t value, unsigned int size)
  {
      Esp32GpioState *s = ESP32_GPIO(opaque);
@@ -886,7 +894,7 @@ index 5e25782..cd2c24a 100644
          if (value & (1 << ESP_IOMUX_FUN_PU_BIT)) {
              s->gpio_pullup |= (1u << pin);
          } else {
-@@ -124,6 +301,13 @@ static void esp32_gpio_init(Object *obj)
+@@ -124,6 +307,13 @@ static void esp32_gpio_init(Object *obj)
      sysbus_init_mmio(sbd, &s->iomux);
  
      sysbus_init_irq(sbd, &s->irq);
@@ -1189,18 +1197,24 @@ index 0000000..e76982a
 +type_init(esp_i2c_v2_register_types)
 diff --git a/hw/i2c/esp_parts.c b/hw/i2c/esp_parts.c
 new file mode 100644
-index 0000000..52bd549
+index 0000000..2f1c9e7
 --- /dev/null
 +++ b/hw/i2c/esp_parts.c
-@@ -0,0 +1,459 @@
+@@ -0,0 +1,605 @@
 +/*
 + * esp_parts.c -- what a board has on its I2C bus, for hull: two sensors, an
 + * SHT31 and a BME280, as their datasheets have them, and esp-parts, a device
 + * that puts these and qemu's own (tmp105, ds1338, at24c-eeprom, ssd1306) on the
-+ * machine's first I2C bus. The controllers' buses are not where -device looks
-+ * for one, so the parts are named in one string,
++ * machine's first I2C bus, or another. The controllers' buses are not where
++ * -device looks for one, so the parts are named in one string,
 + *
-+ *     -device esp-parts,id=parts,parts=NAME=TYPE:ADDRESS[,,NAME=TYPE:ADDRESS...]
++ *     -device esp-parts,id=parts,parts=NAME=TYPE:ADDRESS[:BUS][,,NAME=...]
++ *
++ * BUS i2c0, the first controller's, where none is said; i2c1, the second's;
++ * or gpioSDA-SCL, a bus on two of the chip's pins that the firmware works
++ * itself, as MicroPython's SoftI2C and Arduino's on any pins do: the pins'
++ * levels from its GPIO, as open drains leave them, and the data line held
++ * low where a part pulls it, which the firmware reads.
 + *
 + * and each is a child of that device by its NAME, its properties the world it
 + * measures: temperature in thousandths of a degree, humidity in thousandths of
@@ -1217,6 +1231,8 @@ index 0000000..52bd549
 +#include "qapi/error.h"
 +#include "qapi/visitor.h"
 +#include "hw/i2c/i2c.h"
++#include "hw/i2c/bitbang_i2c.h"
++#include "hw/irq.h"
 +#include "hw/qdev-properties.h"
 +
 +/* --- the world a sensor is in ------------------------------------------------------- */
@@ -1558,24 +1574,159 @@ index 0000000..52bd549
 +#define TYPE_ESP_PARTS "esp-parts"
 +OBJECT_DECLARE_SIMPLE_TYPE(EspPartsState, ESP_PARTS)
 +
++/* A bus on two pins: what the firmware leaves each line at, 1 let go, and
++ * what its parts put on the data line, the two ANDed as a wire with pull-ups
++ * is, and given back to the pins' inputs for the firmware to read. */
++#define MAX_PIN_BUSES 2
++
++typedef struct PinBus {
++    I2CBus *bus;
++    bitbang_i2c_interface wire;
++    unsigned sda, scl;
++    int firmware_sda, firmware_scl;
++    int parts_sda;
++    qemu_irq sda_in, scl_in;        /* the GPIO's, what the firmware reads */
++    qemu_irq sda_was, scl_was;      /* where the pins' levels went before */
++} PinBus;
++
 +struct EspPartsState {
 +    DeviceState parent_obj;
 +    char *parts;
++    PinBus pins[MAX_PIN_BUSES];
++    unsigned pin_count;
 +};
 +
-+/* The first I2C bus: the one of a controller named i2c0, or the only one. */
++/* A controller's bus: the one whose path names `name`, i2c0 or i2c1; for
++ * i2c0, the first there is where none is named so. Never one of ours. */
++typedef struct BusSearch {
++    const char *name;
++    I2CBus *found;
++    I2CBus *any;
++} BusSearch;
++
 +static int find_bus(Object *obj, void *opaque)
 +{
-+    I2CBus **bus = opaque;
++    BusSearch *search = opaque;
 +
-+    if (object_dynamic_cast(obj, TYPE_I2C_BUS)) {
++    if (object_dynamic_cast(obj, TYPE_I2C_BUS) &&
++        !(BUS(obj)->parent && object_dynamic_cast(OBJECT(BUS(obj)->parent), TYPE_ESP_PARTS))) {
 +        g_autofree char *path = object_get_canonical_path(obj);
 +
-+        if (*bus == NULL || strstr(path, "i2c0") != NULL) {
-+            *bus = I2C_BUS(obj);
++        if (search->any == NULL) {
++            search->any = I2C_BUS(obj);
++        }
++        if (strstr(path, search->name) != NULL) {
++            search->found = I2C_BUS(obj);
 +        }
 +    }
 +    return 0;
++}
++
++static int find_gpio(Object *obj, void *opaque)
++{
++    Object **gpio = opaque;
++
++    if (*gpio == NULL && object_dynamic_cast(obj, "esp32.gpio")) {
++        *gpio = obj;
++    }
++    return 0;
++}
++
++/* The lines as they are now, to the bus: the clock let down first where it
++ * is low, raised after where it is high, so that what moved together moved
++ * while the clock was low; then what is on the lines, to the pins. */
++static void pin_bus_moved(PinBus *b)
++{
++    if (!b->firmware_scl) {
++        bitbang_i2c_set(&b->wire, BITBANG_I2C_SCL, 0);
++    }
++    b->parts_sda = bitbang_i2c_set(&b->wire, BITBANG_I2C_SDA, b->firmware_sda);
++    if (b->firmware_scl) {
++        b->parts_sda = bitbang_i2c_set(&b->wire, BITBANG_I2C_SCL, 1);
++    }
++    qemu_set_irq(b->scl_in, b->firmware_scl);
++    qemu_set_irq(b->sda_in, b->firmware_sda && b->parts_sda);
++}
++
++/* A pin's level from the GPIO, line 2N the Nth bus's data, 2N+1 its clock,
++ * passed on to what it went to before. */
++static void pin_line(void *opaque, int n, int level)
++{
++    PinBus *b = &ESP_PARTS(opaque)->pins[n / 2];
++
++    if (n % 2 == 0) {
++        b->firmware_sda = level;
++        qemu_set_irq(b->sda_was, level);
++    } else {
++        b->firmware_scl = level;
++        qemu_set_irq(b->scl_was, level);
++    }
++    pin_bus_moved(b);
++}
++
++/* The bus named gpioSDA-SCL, made once: NULL and why where it cannot be. */
++static I2CBus *pin_bus(EspPartsState *s, const char *name, Error **errp)
++{
++    unsigned sda, scl;
++    const char *end;
++    Object *gpio = NULL;
++    PinBus *b;
++
++    if (qemu_strtoui(name + 4, &end, 10, &sda) < 0 || *end != '-' ||
++        qemu_strtoui(end + 1, NULL, 10, &scl) < 0 || sda > 31 || scl > 31 || sda == scl) {
++        error_setg(errp, "a bus on pins is gpioSDA-SCL, two of the pins 0 to 31, and this is %s", name);
++        return NULL;
++    }
++    for (unsigned i = 0; i < s->pin_count; i++) {
++        if (s->pins[i].sda == sda && s->pins[i].scl == scl) {
++            return s->pins[i].bus;
++        }
++    }
++    object_child_foreach_recursive(object_get_root(), find_gpio, &gpio);
++    if (gpio == NULL || s->pin_count == MAX_PIN_BUSES) {
++        error_setg(errp, gpio == NULL ? "this machine has no ESP32 GPIO to put a bus on pins on" :
++                   "two buses on pins at most");
++        return NULL;
++    }
++    b = &s->pins[s->pin_count];
++    b->sda = sda;
++    b->scl = scl;
++    b->firmware_sda = b->firmware_scl = b->parts_sda = 1;
++    b->bus = i2c_init_bus(DEVICE(s), s->pin_count == 0 ? "pins0" : "pins1");
++    bitbang_i2c_init(&b->wire, b->bus);
++    b->sda_in = qdev_get_gpio_in_named(DEVICE(gpio), "in", sda);
++    b->scl_in = qdev_get_gpio_in_named(DEVICE(gpio), "in", scl);
++    b->sda_was = qdev_intercept_gpio_out(DEVICE(gpio), qdev_get_gpio_in_named(DEVICE(s), "pin-line",
++                                         2 * s->pin_count), "out", sda);
++    b->scl_was = qdev_intercept_gpio_out(DEVICE(gpio), qdev_get_gpio_in_named(DEVICE(s), "pin-line",
++                                         2 * s->pin_count + 1), "out", scl);
++    s->pin_count++;
++    /* The pull-ups, before the firmware has touched either. */
++    qemu_set_irq(b->scl_in, 1);
++    qemu_set_irq(b->sda_in, 1);
++    return b->bus;
++}
++
++/* The bus a part names. */
++static I2CBus *named_bus(EspPartsState *s, const char *name, Error **errp)
++{
++    BusSearch search = { .name = name };
++
++    if (strncmp(name, "gpio", 4) == 0) {
++        return pin_bus(s, name, errp);
++    }
++    if (strcmp(name, "i2c0") != 0 && strcmp(name, "i2c1") != 0) {
++        error_setg(errp, "a part's bus is i2c0, i2c1 or gpioSDA-SCL, and this is %s", name);
++        return NULL;
++    }
++    object_child_foreach_recursive(object_get_root(), find_bus, &search);
++    if (search.found == NULL && strcmp(name, "i2c0") == 0) {
++        search.found = search.any;
++    }
++    if (search.found == NULL) {
++        error_setg(errp, "this machine has no I2C bus %s to put parts on", name);
++    }
++    return search.found;
 +}
 +
 +static void parts_realize(DeviceState *dev, Error **errp)
@@ -1585,9 +1736,8 @@ index 0000000..52bd549
 +    I2CBus *bus = NULL;
 +    BusChild *kid, *next;
 +
-+    object_child_foreach_recursive(object_get_root(), find_bus, &bus);
-+    if (bus == NULL) {
-+        error_setg(errp, "this machine has no I2C bus to put parts on");
++    qdev_init_gpio_in_named(dev, pin_line, "pin-line", 2 * MAX_PIN_BUSES);
++    if ((bus = named_bus(s, "i2c0", errp)) == NULL) {
 +        return;
 +    }
 +    /* Espressif's machine has a TMP105 of its own accord, which no board has. */
@@ -1599,8 +1749,12 @@ index 0000000..52bd549
 +        unsigned address;
 +        DeviceState *made;
 +
-+        if (g_strv_length(words) != 3 || qemu_strtoui(words[2], NULL, 0, &address) < 0 || address > 0x7f) {
-+            error_setg(errp, "a part is NAME=TYPE:ADDRESS, and this is %s", *part);
++        if ((g_strv_length(words) != 3 && g_strv_length(words) != 4) ||
++            qemu_strtoui(words[2], NULL, 0, &address) < 0 || address > 0x7f) {
++            error_setg(errp, "a part is NAME=TYPE:ADDRESS[:BUS], and this is %s", *part);
++            return;
++        }
++        if ((bus = named_bus(s, words[3] ? words[3] : "i2c0", errp)) == NULL) {
 +            return;
 +        }
 +        QTAILQ_FOREACH(kid, &BUS(bus)->children, sibling) {

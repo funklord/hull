@@ -132,6 +132,7 @@ typedef struct i2c_part {
 	const struct i2c_kind *kind;
 	char                   name[32];
 	char                   address[8];
+	char                   bus[16];   /* i2c0, i2c1 or gpioSDA-SCL */
 } i2c_part;
 
 /* The kinds: qemu's name for each, its usual address, and what can be set of
@@ -1869,6 +1870,7 @@ static const char *read_i2c(hull_machine *m, const hull_sexpr_doc *doc, const hu
 		char       *type = hull_access_value(doc, &item, "type");
 		char       *address = hull_access_value(doc, &item, "address");
 		char       *name = hull_access_value(doc, &item, "name");
+		char       *bus = hull_access_value(doc, &item, "bus");
 		i2c_part   *part = &m->i2c[m->i2c_count];
 		const char *wrong = NULL;
 
@@ -1886,18 +1888,29 @@ static const char *read_i2c(hull_machine *m, const hull_sexpr_doc *doc, const hu
 				wrong = "a part's name is 31 letters at most";
 			snprintf(part->name, sizeof part->name, "%s", called);
 			snprintf(part->address, sizeof part->address, "%s", address != NULL ? address : part->kind->address);
+			snprintf(part->bus, sizeof part->bus, "%s", bus != NULL ? bus : "i2c0");
+			/* What the chip has: an ESP8266 a bus on its pins 4 and 5
+			 * alone, a C3 or C6 one controller, and any of the rest two
+			 * buses on pins besides. */
+			if (strcmp(b->chip, "esp8266") == 0 && strcmp(part->bus, "i2c0") != 0)
+				wrong = "an ESP8266's bus is on its pins 4 and 5, and it has no other: (bus ...) is of the "
+				        "ESP32s";
+			else if (strcmp(part->bus, "i2c1") == 0 &&
+			         (strcmp(b->chip, "esp32c3") == 0 || strcmp(b->chip, "esp32c6") == 0))
+				wrong = "a C3 or C6 has one I2C controller: (bus \"i2c0\"), or two pins, (bus \"gpio6-7\")";
 			for (unsigned i = 0u; i < m->i2c_count; i++) {
 				if (strcmp(m->i2c[i].name, part->name) == 0)
 					wrong = "two parts on the I2C bus have one name: (name ...) tells them apart";
-				if (strcmp(m->i2c[i].address, part->address) == 0)
-					wrong = "two parts on the I2C bus have one address: (address ...) moves one, where the "
-					        "part can be moved";
+				if (strcmp(m->i2c[i].address, part->address) == 0 && strcmp(m->i2c[i].bus, part->bus) == 0)
+					wrong = "two parts on one I2C bus have one address: (address ...) moves one, where the "
+					        "part can be moved, or (bus ...) puts it on another";
 			}
 			m->i2c_count++;
 		}
 		free(type);
 		free(address);
 		free(name);
+		free(bus);
 		if (wrong != NULL)
 			return wrong;
 	}
@@ -2507,8 +2520,9 @@ static void exec_board(const hull_machine *m, const board *b)
 			size_t at = (size_t)snprintf(parts, sizeof parts, "esp-parts,id=parts,parts=");
 
 			for (unsigned i = 0u; i < m->i2c_count && at < sizeof parts; i++)
-				at += (size_t)snprintf(parts + at, sizeof parts - at, "%s%s=%s:%s", i > 0u ? ",," : "",
-				                       m->i2c[i].name, m->i2c[i].kind->device, m->i2c[i].address);
+				at += (size_t)snprintf(parts + at, sizeof parts - at, "%s%s=%s:%s:%s", i > 0u ? ",," : "",
+				                       m->i2c[i].name, m->i2c[i].kind->device, m->i2c[i].address,
+				                       m->i2c[i].bus);
 			argv[n++] = "-device";
 			argv[n++] = parts;
 		}
