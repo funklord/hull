@@ -62,6 +62,7 @@
 #include <sys/prctl.h>
 #include <sys/resource.h>
 #include <sys/socket.h>
+#include <sys/random.h>
 #include <sys/stat.h>
 #include <sys/wait.h>
 #include <time.h>
@@ -212,6 +213,9 @@ struct hull_machine {
 	unsigned        i2c_count;
 	long            power_cut;      /* (power_cut N): the flash operation the power goes in, or 0 */
 	char            flash_faults[1100];  /* (flash ...), as the machine's flash-faults, or "" */
+	char            supply[80];          /* (supply ...), as the machine's supply, or "" */
+	unsigned long   seed;                /* (seed N), or one drawn; what its chance runs from */
+	int             seeded;              /* a seed is passed */
 	char           *lora;           /* (tuning (pc (lora NAME))): the air its radio is on */
 	char           *smc;            /* (tuning (pc (smc PATH))): the file holding Apple's SMC key */
 	char            osk[65];        /* and the key, read from it as the machine starts */
@@ -949,7 +953,7 @@ static int prepare_state(hull_machine *m)
 		         "SX1276: `make esp-qemu-lora install-esp-qemu` in its source\n");
 		return -1;
 	}
-	if ((m->i2c_count > 0u || m->power_cut > 0 || m->flash_faults[0] != '\0') && b != NULL &&
+	if ((m->i2c_count > 0u || m->power_cut > 0 || m->flash_faults[0] != '\0' || m->supply[0] != '\0') && b != NULL &&
 	    esp_own_emulator(b, from, sizeof from) != 0) {
 		snprintf(m->why, sizeof m->why, "(i2c ...) and (power_cut N) need hull's own build of Espressif's qemu: "
 		         "`make esp-qemu-lora install-esp-qemu` in its source\n");
@@ -1902,7 +1906,7 @@ static int flash_faults_of(const hull_sexpr_doc *doc, const hull_sexpr_form *pc,
 			char *from = hull_access_value(doc, &runaway, "from");
 			char *writing = hull_access_value(doc, &runaway, "writing");
 
-			at += (size_t)snprintf(out + at, cap > at ? cap - at : 0u, "%scut-runaway:%s%s%s",
+			at += (size_t)snprintf(out + at, cap > at ? cap - at : 0u, "%srunaway:%s%s%s",
 			                       at > 0u ? ";" : "", pages != NULL ? pages : "1",
 			                       from != NULL && strcmp(from, "any") == 0 ? ":any" : "",
 			                       writing != NULL && strcmp(writing, "garbage") == 0 ? ":garbage" : "");
@@ -1912,6 +1916,36 @@ static int flash_faults_of(const hull_sexpr_doc *doc, const hull_sexpr_form *pc,
 		}
 	}
 	return at < cap;
+}
+
+/* (tuning (pc (supply (dip_every "30s") (runaway_percent 5)))) as qemu takes it,
+ * dips:30:5. "" where there is none, 0 where it is not one. */
+static int supply_of(const hull_sexpr_doc *doc, const hull_sexpr_form *pc, char *out, size_t cap)
+{
+	hull_sexpr_form supply;
+	char           *every;
+	char           *percent;
+	char           *end = NULL;
+	double          seconds;
+	long            part = 0;
+	int             fine;
+
+	out[0] = '\0';
+	if (!hull_access_find(doc, pc, "supply", &supply))
+		return 1;
+	every = hull_access_value(doc, &supply, "dip_every");
+	percent = hull_access_value(doc, &supply, "runaway_percent");
+	seconds = every != NULL ? strtod(every, &end) : 0.0;
+	if (end != NULL && *end != '\0')
+		seconds *= *end == 'm' ? 60.0 : *end == 'h' ? 3600.0 : *end == 'd' ? 86400.0 : *end == 'w' ? 604800.0 : 1.0;
+	if (percent != NULL)
+		part = strtol(percent, NULL, 10);
+	fine = seconds > 0.0 && part >= 0 && part <= 100;
+	if (fine)
+		snprintf(out, cap, "dips:%.3f:%ld", seconds, part);
+	free(every);
+	free(percent);
+	return fine;
 }
 
 /* Whether a power cut within a flash operation can be had of the board. */
@@ -2160,6 +2194,27 @@ static const char *read_plan(hull_machine *m, const hull_sexpr_doc *doc,
 				}
 				if (!flash_faults_of(doc, &pc, m->flash_faults, sizeof m->flash_faults))
 					return "(flash ...) says more than a board's flash can be told";
+				if (!supply_of(doc, &pc, m->supply, sizeof m->supply))
+					return "(supply ...)'s runaway_percent is 0 to 100";
+				{
+					char *seed = hull_access_value(doc, &pc, "seed");
+
+					if (seed != NULL) {
+						m->seed = strtoul(seed, NULL, 10);
+						m->seeded = 1;
+					}
+					free(seed);
+				}
+				/* Chance asked for and no seed given: one drawn, and
+				 * said, so that what it found can be made again. */
+				if (!m->seeded && (m->power_cut > 0 || m->flash_faults[0] != '\0' || m->supply[0] != '\0')) {
+					uint32_t drawn = 0u;
+
+					if (getrandom(&drawn, sizeof drawn, 0) != (ssize_t)sizeof drawn)
+						drawn = (uint32_t)time(NULL);
+					m->seed = drawn;
+					m->seeded = 2;
+				}
 				if (m->icount > 10)
 					return "(icount N) is 0 to 10, an instruction 2^N ns long";
 			}
@@ -2216,6 +2271,8 @@ static const char *read_plan(hull_machine *m, const hull_sexpr_doc *doc,
 			return "(initrd ...) and (append ...) are a Linux's on a malta, its kernel the image: source";
 		if (m->flash_faults[0] != '\0' && !flash_cuts(b))
 			return "(flash ...) is of an ESP32's, C3's, C6's, S3's or ESP8266's flash";
+		if (m->supply[0] != '\0' && !flash_cuts(b))
+			return "(supply ...) is of an ESP32, C3, C6, S3 or ESP8266 board";
 		if (m->power_cut > 0 && !flash_cuts(b))
 			return "(power_cut N) is of an ESP32's, C3's, C6's, S3's or ESP8266's flash, and a NAND's in (media ...)";
 		if (m->icount >= 0 && (b == NULL || strcmp(b->emulator, "ucsim_51") == 0))
@@ -2411,6 +2468,8 @@ static void exec_board(const hull_machine *m, const board *b)
 	char  icount[24];
 	char  cut[40];
 	char  faults[1200];
+	char  supply[100];
+	char  seed[24];
 	char  memory[24];
 	char  emulator[4200];
 	char  rom[4200];
@@ -2535,6 +2594,16 @@ static void exec_board(const hull_machine *m, const board *b)
 		snprintf(faults, sizeof faults, "flash-faults=%s", m->flash_faults);
 		argv[n++] = "-machine";
 		argv[n++] = faults;
+	}
+	if (m->supply[0] != '\0') {
+		snprintf(supply, sizeof supply, "supply=%s", m->supply);
+		argv[n++] = "-machine";
+		argv[n++] = supply;
+	}
+	if (m->seeded) {
+		snprintf(seed, sizeof seed, "%lu", m->seed);
+		argv[n++] = "-seed";
+		argv[n++] = seed;
 	}
 	if (m->icount >= 0) {
 		snprintf(icount, sizeof icount, "shift=%d", m->icount);
@@ -4153,6 +4222,14 @@ static void *run_machine(void *arg)
 	 * the next start boots, or resumes from a later save. */
 	if (m->resume)
 		drop_saved_state(m);
+	if (m->seeded == 2) {
+		char said[160];
+		int  n = snprintf(said, sizeof said, "hull: this run's chance is seed %lu: (seed %lu) in its (tuning (pc ...)) "
+		                  "makes it again\n", m->seed, m->seed);
+
+		if (n > 0)
+			host->on_data(m->core, NULL, 2, (const uint8_t *)said, (size_t)n);
+	}
 	if (m->audio_wanted && !m->box)
 		audio_begins(m);
 	/* qemu's monitor presses them; VirtualBox's outer vm, its own. */
@@ -5651,6 +5728,25 @@ static hull_status pc_exec(hull_core *core, hull_machine *m, hull_buf spec, hull
 			free(words[i]);
 		return done == HULL_OK ? finished_stream(core, m, out, error) : done;
 	}
+	/* `supply dip`: the board's supply sags now, as (supply ...) has it at
+	 * random: its brown-out reset catches it where its firmware turned that
+	 * on, and else its flash runs away as (flash (runaway ...)) says. */
+	if (words[0] != NULL && strcmp(words[0], "supply") == 0) {
+		const char  *wrong;
+		hull_status  done = HULL_OK;
+
+		if (!flash_cuts(board_named(m->machine_type)))
+			done = fail(error, HULL_ERR_UNSUPPORTED, "`supply dip` is of an ESP32, C3, C6, S3 or ESP8266 board");
+		else if (words[1] == NULL || strcmp(words[1], "dip") != 0 || words[2] != NULL)
+			done = fail(error, HULL_ERR_RUNTIME, "`supply dip`: the board's supply sags below what its chip "
+			            "works at, now");
+		else if ((wrong = qmp(m, "{\"execute\":\"qom-set\",\"arguments\":{\"path\":\"/machine\","
+		                         "\"property\":\"supply-dip\",\"value\":\"now\"}}\n")) != NULL)
+			done = fail(error, HULL_ERR_RUNTIME, wrong);
+		for (unsigned i = 0u; i < count; i++)
+			free(words[i]);
+		return done == HULL_OK ? finished_stream(core, m, out, error) : done;
+	}
 	/* `adc N LEVEL`, 0 to 4095: what an input of the ADC converts to. */
 	if (words[0] != NULL && strcmp(words[0], "adc") == 0) {
 		hull_status done = drive_adc(m, words[1], words[2], error);
@@ -6081,6 +6177,10 @@ static const hull_cap_entry entries[] = {
 	  "each sound source -- the PC's speaker, an OPL's FM, the card -- a device of its own, logged as it plays: "
 	  "when it begins and ends, a tone's frequency, silence, its level, close to when it happens", NULL },
 	{ "audio.record",   HULL_SUP_NATIVE,   "each stream of each source kept as a WAV file of its own", NULL },
+	{ "pc.supply",      HULL_SUP_EMULATED,
+	  "a board's supply dipping below what its chip works at, at random, on average every (dip_every ...), the "
+	  "machine's own time, the same for the same seed: the board's brown-out reset catches a dip where its "
+	  "firmware turned it on (an ESP32's), and of the rest (runaway_percent ...) run its flash away", NULL },
 	{ "pc.flash",       HULL_SUP_EMULATED,
 	  "what is wrong with an ESP board's flash from power-on: (worn ...) sectors whose erase leaves bits clear "
 	  "and whose program leaves bits set, (flips ...) sectors with bits lost while it was off; as the chip "
@@ -6088,6 +6188,9 @@ static const hull_cap_entry entries[] = {
 	{ "pc.power_cut",   HULL_SUP_EMULATED,
 	  "the power goes in the middle of that program or erase of the board's flash, each bit of it changed "
 	  "already or not, and comes back: the board starts again from its reset", NULL },
+	{ "pc.seed",        HULL_SUP_NATIVE,
+	  "what a board's chance runs from: which bits a power cut leaves, which a flip takes, when its supply dips; "
+	  "drawn and said where its faults ask for chance and none is given", NULL },
 	{ "pc.icount",      HULL_SUP_NATIVE,
 	  "a board's clock counts its instructions, 2^N ns each, and waits for wall time where it is ahead: "
 	  "its delays and watchdogs hold on a loaded host", NULL },

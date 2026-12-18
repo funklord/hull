@@ -367,10 +367,10 @@ index 0000000..4c48a7d
 +}
 diff --git a/hw/core/flash_fault.c b/hw/core/flash_fault.c
 new file mode 100644
-index 0000000..0e053ce
+index 0000000..7ac1b7a
 --- /dev/null
 +++ b/hw/core/flash_fault.c
-@@ -0,0 +1,321 @@
+@@ -0,0 +1,437 @@
 +/*
 + * flash_fault.c -- what goes wrong with a board's non-volatile memory; see
 + * the header.
@@ -383,6 +383,8 @@ index 0000000..0e053ce
 +#include "qemu/error-report.h"
 +#include "qemu/guest-random.h"
 +#include "qapi/error.h"
++#include "qemu/timer.h"
++#include <math.h>
 +#include "hw/block/flash_fault.h"
 +
 +/* How a runaway goes: pages, from where, with what. */
@@ -406,12 +408,24 @@ index 0000000..0e053ce
 +    void *opaque;
 +    uint64_t last_at;   /* the page last programmed */
 +    uint8_t *last;      /* and its bytes as they were to be */
-+    Runaway cut;        /* cut-runaway, pages 0 for none */
++    Runaway runaway;    /* how it runs away, pages 0 for never */
 +    FlashFault *next;
 +};
 +
 +static char *faults;    /* the machine's "flash-faults" */
 +static FlashFault *chips;
++
++/* The supply: dips MEAN seconds apart on average, PERCENT of those nothing
++ * catches running a flash away; the board's guard; its timer. */
++static char *supply;
++static double dip_mean_s;
++static unsigned dip_percent;
++static FlashGuarded *guard_holds;
++static FlashReset *guard_resets;
++static void *guard_opaque;
++static QEMUTimer *dip_timer;
++
++static void supply_begins(void);
 +
 +/* A byte whose bits are each 1 but one time in sixteen: the cells of a worn
 + * block that did what they were told. */
@@ -564,6 +578,7 @@ index 0000000..0e053ce
 +    memset(f->last, 0, page);
 +    f->next = chips;
 +    chips = f;
++    supply_begins();
 +    items = g_strsplit(faults ? faults : "", ";", -1);
 +    for (char **item = items; *item; item++) {
 +        char *colon = strchr(*item, ':');
@@ -580,8 +595,8 @@ index 0000000..0e053ce
 +            each_block(f, "worn", colon + 1, wear);
 +        } else if (!strcmp(*item, "flips")) {
 +            each_block(f, "flips", colon + 1, flip);
-+        } else if (!strcmp(*item, "cut-runaway")) {
-+            runaway_of(colon + 1, &f->cut);
++        } else if (!strcmp(*item, "runaway")) {
++            runaway_of(colon + 1, &f->runaway);
 +        } else {
 +            error_report("flash-faults: no fault is called %s", *item);
 +        }
@@ -600,10 +615,77 @@ index 0000000..0e053ce
 +void flash_fault_cut(void)
 +{
 +    for (FlashFault *f = chips; f; f = f->next) {
-+        if (f->cut.pages) {
-+            run_away(f, &f->cut);
++        if (f->runaway.pages) {
++            run_away(f, &f->runaway);
 +        }
 +    }
++}
++
++void flash_fault_guard(FlashGuarded *guarded, FlashReset *reset, void *opaque)
++{
++    guard_holds = guarded;
++    guard_resets = reset;
++    guard_opaque = opaque;
++}
++
++/* A number from 0 to 1, by chance, the same for the same -seed. */
++static double chance(void)
++{
++    uint32_t r;
++
++    qemu_guest_getrandom_nofail(&r, sizeof(r));
++    return (r + 0.5) / 4294967296.0;
++}
++
++/* The next dip, MEAN apart on average and at random, as events that come
++ * at a steady rate are: an exponential interval. */
++static void dip_later(void)
++{
++    double s = -dip_mean_s * log(chance());
++
++    timer_mod(dip_timer, qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) + (int64_t)(s * 1e9));
++}
++
++/* The supply sags below what the chip works at: the board's reset catches
++ * it, where it is on; else the flash may run away. */
++static void dip_now(void)
++{
++    double at = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) / 1e9;
++
++    if (guard_holds && guard_holds(guard_opaque)) {
++        info_report("supply: a dip at %.3f s, caught by the board's brown-out reset", at);
++        guard_resets(guard_opaque);
++    } else if (chance() * 100.0 < dip_percent) {
++        info_report("supply: a dip at %.3f s, nothing catching it: the flash runs away", at);
++        flash_fault_cut();
++    } else {
++        info_report("supply: a dip at %.3f s, nothing catching it, and the flash held", at);
++    }
++}
++
++static void dip(void *opaque)
++{
++    dip_now();
++    dip_later();
++}
++
++/* dips:MEAN:PERCENT, the timer started once a chip is there to hear it. */
++static void supply_begins(void)
++{
++    g_auto(GStrv) words = NULL;
++
++    if (dip_timer || !supply || !*supply) {
++        return;
++    }
++    words = g_strsplit(supply, ":", -1);
++    if (g_strv_length(words) != 3 || strcmp(words[0], "dips") ||
++        qemu_strtod(words[1], NULL, &dip_mean_s) < 0 || dip_mean_s <= 0 ||
++        qemu_strtoui(words[2], NULL, 10, &dip_percent) < 0 || dip_percent > 100) {
++        error_report("supply is dips:MEAN_SECONDS:PERCENT, and this is %s", supply);
++        return;
++    }
++    dip_timer = timer_new_ns(QEMU_CLOCK_VIRTUAL, dip, NULL);
++    dip_later();
 +}
 +
 +/* Whether any block of `length` bytes at `at` is worn. */
@@ -664,6 +746,34 @@ index 0000000..0e053ce
 +}
 +
 +/* Set as the machine runs: every chip runs away now. */
++static char *supply_get(Object *obj, Error **errp)
++{
++    return g_strdup(supply ? supply : "");
++}
++
++static void supply_set(Object *obj, const char *value, Error **errp)
++{
++    g_free(supply);
++    supply = g_strdup(value);
++}
++
++/* Set as the machine runs: the supply dips now, as at random, every flash
++ * given a runaway, where nothing catches it, running away (its percent is
++ * the random dips'; one asked for is meant). */
++static char *dip_get(Object *obj, Error **errp)
++{
++    return g_strdup("");
++}
++
++static void dip_set(Object *obj, const char *value, Error **errp)
++{
++    unsigned was = dip_percent;
++
++    dip_percent = 100;
++    dip_now();
++    dip_percent = was;
++}
++
 +static char *runaway_get(Object *obj, Error **errp)
 +{
 +    return g_strdup("");
@@ -687,7 +797,13 @@ index 0000000..0e053ce
 +    object_class_property_add_str(machine, "flash-faults", faults_get, faults_set);
 +    object_class_property_set_description(machine, "flash-faults",
 +                                          "what is wrong with the board's flash: worn:BLOCK/...;"
-+                                          "flips:BLOCKxCOUNT/...;cut-runaway:PAGES[:any][:garbage]");
++                                          "flips:BLOCKxCOUNT/...;runaway:PAGES[:any][:garbage]");
++    object_class_property_add_str(machine, "supply", supply_get, supply_set);
++    object_class_property_set_description(machine, "supply",
++                                          "a supply that dips at random: dips:MEAN_SECONDS:PERCENT, the "
++                                          "percent of dips nothing catches that run the flash away");
++    object_class_property_add_str(machine, "supply-dip", dip_get, dip_set);
++    object_class_property_set_description(machine, "supply-dip", "set: the supply dips now");
 +    object_class_property_add_str(machine, "flash-runaway", runaway_get, runaway_set);
 +    object_class_property_set_description(machine, "flash-runaway",
 +                                          "set: every flash runs away now, PAGES[:any][:garbage]");
@@ -2431,13 +2547,14 @@ index 0000000..c14b281
 +
 +type_init(esp32_phya_register_types)
 diff --git a/hw/misc/esp32_rtc_cntl.c b/hw/misc/esp32_rtc_cntl.c
-index 5e43732..fde33f5 100644
+index 5e43732..e91a758 100644
 --- a/hw/misc/esp32_rtc_cntl.c
 +++ b/hw/misc/esp32_rtc_cntl.c
-@@ -20,10 +20,167 @@
+@@ -20,10 +20,168 @@
  #include "hw/qdev-properties.h"
  #include "hw/misc/esp32_reg.h"
  #include "hw/misc/esp32_rtc_cntl.h"
++#include "hw/block/flash_fault.h"
 +#include "exec/address-spaces.h"
 +#include <zlib.h>
  
@@ -2602,7 +2719,7 @@ index 5e43732..fde33f5 100644
  static uint64_t esp32_rtc_cntl_read(void *opaque, hwaddr addr, unsigned int size)
  {
      Esp32RtcCntlState *s = ESP32_RTC_CNTL(opaque);
-@@ -42,6 +199,48 @@ static uint64_t esp32_rtc_cntl_read(void *opaque, hwaddr addr, unsigned int size
+@@ -42,6 +200,51 @@ static uint64_t esp32_rtc_cntl_read(void *opaque, hwaddr addr, unsigned int size
          r = s->time_reg >> 32;
          break;
  
@@ -2648,10 +2765,13 @@ index 5e43732..fde33f5 100644
 +        r = s->mem_crc;
 +        break;
 +
++    case A_RTC_CNTL_BROWN_OUT:
++        r = s->brown_out;
++        break;
      case A_RTC_CNTL_RESET_STATE:
          r = FIELD_DP32(r, RTC_CNTL_RESET_STATE, RESET_CAUSE_PROCPU, s->reset_cause[0]);
          r = FIELD_DP32(r, RTC_CNTL_RESET_STATE, RESET_CAUSE_APPCPU, s->reset_cause[1]);
-@@ -104,9 +303,49 @@ static void esp32_rtc_cntl_write(void *opaque, hwaddr addr, uint64_t value,
+@@ -104,9 +307,52 @@ static void esp32_rtc_cntl_write(void *opaque, hwaddr addr, uint64_t value,
  
      case A_RTC_CNTL_TIME_UPDATE:
          if (value & R_RTC_CNTL_TIME_UPDATE_UPDATE_MASK) {
@@ -2677,6 +2797,9 @@ index 5e43732..fde33f5 100644
 +        break;
 +    case A_RTC_CNTL_INT_ENA:
 +        s->int_ena = value;
++        break;
++    case A_RTC_CNTL_BROWN_OUT:
++        s->brown_out = value;
 +        break;
 +    case A_RTC_CNTL_INT_CLR:
 +        s->int_raw &= ~value;
@@ -2704,7 +2827,7 @@ index 5e43732..fde33f5 100644
          }
          break;
  
-@@ -155,8 +394,8 @@ static void esp32_rtc_update_cpu_stall(Esp32RtcCntlState* s)
+@@ -155,8 +401,8 @@ static void esp32_rtc_update_cpu_stall(Esp32RtcCntlState* s)
  
      const uint32_t stall_magic_val = 0x86;
  
@@ -2715,7 +2838,7 @@ index 5e43732..fde33f5 100644
  
      qemu_set_irq(s->cpu_stall_req[0], s->cpu_stall_state[0]);
      qemu_set_irq(s->cpu_stall_req[1], s->cpu_stall_state[1]);
-@@ -182,6 +421,11 @@ static void esp32_rtc_cntl_reset_hold(Object *obj, ResetType type)
+@@ -182,10 +428,34 @@ static void esp32_rtc_cntl_reset_hold(Object *obj, ResetType type)
      Esp32RtcCntlState *s = ESP32_RTC_CNTL(obj);
  
      s->time_base_ns = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
@@ -2724,10 +2847,33 @@ index 5e43732..fde33f5 100644
 +    s->wakeup_cause = 0;
 +    s->int_raw = 0;
 +    timer_del(s->wake_timer);
++}
++
++/* For hull's supply: a dip is the brown-out detector's where it is on. */
++static bool esp32_brown_out_on(void *opaque)
++{
++    Esp32RtcCntlState *s = opaque;
++
++    return FIELD_EX32(s->brown_out, RTC_CNTL_BROWN_OUT, ENA);
++}
++
++/* And it resets the chip, which reads why. */
++static void esp32_brown_out_reset(void *opaque)
++{
++    Esp32RtcCntlState *s = opaque;
++
++    s->reset_cause[0] = ESP32_RTCWDT_BROWN_OUT_RESET;
++    s->reset_cause[1] = ESP32_RTCWDT_BROWN_OUT_RESET;
++    qemu_irq_pulse(s->dig_reset_req);
  }
  
  static void esp32_rtc_cntl_realize(DeviceState *dev, Error **errp)
-@@ -196,6 +440,12 @@ static void esp32_rtc_cntl_init(Object *obj)
+ {
++    flash_fault_guard(esp32_brown_out_on, esp32_brown_out_reset, ESP32_RTC_CNTL(dev));
+ }
+ 
+ static void esp32_rtc_cntl_init(Object *obj)
+@@ -196,6 +466,12 @@ static void esp32_rtc_cntl_init(Object *obj)
      memory_region_init_io(&s->iomem, obj, &esp32_rtc_cntl_ops, s,
                            TYPE_ESP32_RTC_CNTL, ESP32_RTC_CNTL_SIZE);
      sysbus_init_mmio(sbd, &s->iomem);
@@ -13211,10 +13357,10 @@ index 0000000..3228f86
 +void flash_cut_property(ObjectClass *machine);
 diff --git a/include/hw/block/flash_fault.h b/include/hw/block/flash_fault.h
 new file mode 100644
-index 0000000..4f33e78
+index 0000000..ba3244c
 --- /dev/null
 +++ b/include/hw/block/flash_fault.h
-@@ -0,0 +1,76 @@
+@@ -0,0 +1,92 @@
 +/*
 + * flash_fault.h -- what goes wrong with a board's non-volatile memory, for
 + * hull: the faults a firmware or a bootloader meets from power-on, put into
@@ -13238,16 +13384,26 @@ index 0000000..4f33e78
 + *                  verify would find
 + *   flips:7x4/9    blocks that come up with bits flipped, 4 in block 7, 1
 + *                  in block 9: charge lost while the board was off
-+ *   cut-runaway:16[:any][:garbage]
-+ *                  when the power is cut (flash-cut), the chip goes on
-+ *                  programming by itself as its supply sags, 16 pages, from
-+ *                  the page it last programmed or from any, with the last
-+ *                  page's data or with garbage, across blocks
++ *   runaway:16[:any][:garbage]
++ *                  how a chip goes on programming by itself as its supply
++ *                  sags below what it works at: 16 pages, from the page it
++ *                  last programmed or from any, with the last page's data or
++ *                  with garbage, across blocks; when the power is cut
++ *                  (flash-cut), and at a dip of the supply nothing caught
 + * Which bits is by chance, the same for the same -seed.
 + *
 + * The machine's property "flash-runaway", set as it runs to the same
 + * 16[:any][:garbage], makes every chip run away so at once: a brownout that
 + * the board's reset did not catch.
++ *
++ * The machine's property "supply", dips:MEAN:PERCENT, is a supply that
++ * sags below the chip's minimum at random, MEAN seconds of the machine's
++ * own time apart on average, seeded by -seed. What a dip does is the
++ * board's own reset's to say, as its firmware set it: where a guard is
++ * given (flash_fault_guard) and holds -- an ESP32's brown-out detector, on --
++ * the chip resets, as cleanly as a reset is; where none holds, the usual
++ * case on a battery unit, whose brown-out reset costs too much current, the
++ * flash runs away PERCENT of the time, as `runaway` says.
 + *
 + * This code is licensed under the GPL version 2 or later, as QEMU's is.
 + */
@@ -13279,8 +13435,14 @@ index 0000000..4f33e78
 +/* A byte programmed at `at`: what a runaway goes on with. */
 +void flash_fault_noted(FlashFault *f, uint64_t at, uint8_t data);
 +
-+/* The power is cut: each chip given cut-runaway runs away. */
++/* The power is cut: each chip given runaway runs away. */
 +void flash_fault_cut(void);
++
++/* The board's reset at a dip of its supply: `guarded` says whether it is
++ * on, as the firmware set it, and `reset` does it. One a machine. */
++typedef bool FlashGuarded(void *opaque);
++typedef void FlashReset(void *opaque);
++void flash_fault_guard(FlashGuarded *guarded, FlashReset *reset, void *opaque);
 +
 +/* After an erase of `length` bytes at `at` was done as a good chip does it:
 + * what a worn block leaves undone. True where any block of it is worn. */
@@ -13548,7 +13710,7 @@ index 5394732..991d1e2 100644
  
  #define APB_REG_BASE                            0x60000000
 diff --git a/include/hw/misc/esp32_rtc_cntl.h b/include/hw/misc/esp32_rtc_cntl.h
-index 32c240e..1ae74da 100644
+index 32c240e..34693fb 100644
 --- a/include/hw/misc/esp32_rtc_cntl.h
 +++ b/include/hw/misc/esp32_rtc_cntl.h
 @@ -3,6 +3,7 @@
@@ -13568,7 +13730,11 @@ index 32c240e..1ae74da 100644
  
  typedef enum Esp32ResetCause {
      ESP32_POWERON_RESET = 1,
-@@ -56,6 +59,7 @@ typedef struct Esp32RtcCntlState {
+@@ -53,9 +56,11 @@ typedef struct Esp32RtcCntlState {
+     MemoryRegion iomem;
+     qemu_irq irq;
+     qemu_irq dig_reset_req;
++    uint32_t brown_out;     /* RTC_CNTL_BROWN_OUT_REG, kept for hull's supply */
      qemu_irq cpu_reset_req[ESP32_CPU_COUNT];
      qemu_irq cpu_stall_req[ESP32_CPU_COUNT];
      qemu_irq clk_update;
@@ -13576,7 +13742,7 @@ index 32c240e..1ae74da 100644
      bool cpu_stall_state[ESP32_CPU_COUNT];
  
      uint32_t xtal_apb_freq;
-@@ -73,8 +77,70 @@ typedef struct Esp32RtcCntlState {
+@@ -73,8 +78,70 @@ typedef struct Esp32RtcCntlState {
      uint32_t scratch_reg[ESP32_RTC_CNTL_SCRATCH_REG_COUNT];
      Esp32ResetCause reset_cause[ESP32_CPU_COUNT];
      bool stat_vector_sel[ESP32_CPU_COUNT];
@@ -13647,6 +13813,17 @@ index 32c240e..1ae74da 100644
  REG32(RTC_CNTL_OPTIONS0, 0x00)
      FIELD(RTC_CNTL_OPTIONS0, SW_SYS_RESET, 31, 1)
      FIELD(RTC_CNTL_OPTIONS0, SW_PROCPU_RESET, 5, 1)
+@@ -109,6 +176,10 @@ REG32(RTC_CNTL_SW_CPU_STALL, 0xac)
+     FIELD(RTC_CNTL_SW_CPU_STALL, APPCPU_C1, 20, 6)
+ 
+ REG32(RTC_CNTL_STORE4, 0xb0)
++/* The brown-out detector, as the firmware sets it: on, and resetting. */
++REG32(RTC_CNTL_BROWN_OUT, 0xd4)
++    FIELD(RTC_CNTL_BROWN_OUT, RST_ENA, 26, 1)
++    FIELD(RTC_CNTL_BROWN_OUT, ENA, 30, 1)
+ REG32(RTC_CNTL_STORE5, 0xb4)
+ REG32(RTC_CNTL_STORE6, 0xb8)
+ REG32(RTC_CNTL_STORE7, 0xbc)
 diff --git a/include/hw/misc/esp32_wifi.h b/include/hw/misc/esp32_wifi.h
 new file mode 100644
 index 0000000..89344dc

@@ -630,6 +630,41 @@ open(sys.argv[2], "wb").write(d)' "$root/mp.fw" "$root/mpf.fw"
 		  grep -aq 'ran away, 20 pages from' "$root/mpf.out" &&
 		  grep -aq 'block 600 came up with 4 of 4 bits flipped' "$root/mpf.out"; } ||
 			fail "an ESP32's flash with a worn sector and lost bits, as MicroPython reads it" "$said"
+		# A dip of its supply, `supply dip`: with ESP-IDF's brown-out
+		# detector on, as its bootloader sets it, the board resets and its
+		# ROM says why; with it off, as a battery unit has it, nothing catches
+		# the dip and the flash runs away, as (flash (runaway ...)) says.
+		printf '(machine (backend pc) (hostname "mpd") (source "image:./mp.fw") (tuning (pc (machine esp32-devkitc) (icount 3) (seed 1) (flash (runaway (pages 4))))))\n' \
+			> "$root/mpd.conf"
+		(cd "$root" && XDG_RUNTIME_DIR=$root/run-lora XDG_DATA_HOME=$root/data HULL_ESP_LORA_QEMU=$LORA_QEMU \
+			exec timeout -k 2 200 "$hull" run -f "$root/mpd.conf" > "$root/mpd.out" 2>&1) &
+		runner=$!
+		tries=0
+		until grep -aq 'MicroPython v' "$root/mpd.out" 2> /dev/null || [ "$tries" -ge 120 ]; do
+			tries=$((tries + 1))
+			sleep 0.5
+		done
+		XDG_RUNTIME_DIR=$root/run-lora timeout 20 "$hull" exec mpd -- supply dip > /dev/null 2>&1
+		tries=0
+		until [ "$(grep -ac 'MicroPython v' "$root/mpd.out")" -ge 2 ] || [ "$tries" -ge 120 ]; do
+			tries=$((tries + 1))
+			sleep 0.5
+		done
+		sleep 1
+		printf 'import machine; machine.mem32[0x3ff480d4] = 0\r' |
+			XDG_RUNTIME_DIR=$root/run-lora timeout 10 "$hull" exec mpd -- console > /dev/null 2>&1
+		sleep 2
+		XDG_RUNTIME_DIR=$root/run-lora timeout 20 "$hull" exec mpd -- supply dip > /dev/null 2>&1
+		sleep 2
+		XDG_RUNTIME_DIR=$root/run-lora timeout 30 "$hull" stop mpd > /dev/null 2>&1
+		wait "$runner"
+		cases=$((cases + 1))
+		{ grep -aq "caught by the board's brown-out reset" "$root/mpd.out" &&
+		  grep -aq 'rst:0xf (RTCWDT_BROWN_OUT_RESET)' "$root/mpd.out" &&
+		  grep -aq 'nothing catching it: the flash runs away' "$root/mpd.out" &&
+		  grep -aq 'ran away, 4 pages from' "$root/mpd.out"; } ||
+			fail "an ESP32's supply dip, caught by its brown-out reset and then, with that off, running its flash away" \
+			     "$(grep -a 'supply\|ran away\|rst:' "$root/mpd.out")"
 		# The board itself the access point, WPA2, joined from hull's side by
 		# station_password, and a port forwarded to a server on it.
 		printf '(machine (backend pc) (hostname "mpa2") (source "image:./mp.fw") (network nat) (ports (port (host 8099) (guest 80))) (tuning (pc (machine esp32-devkitc) (wifi (station_password "board secret")) (icount 3))))\n' \

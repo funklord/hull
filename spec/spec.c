@@ -836,6 +836,16 @@ static const key runaway_keys[] = {
 };
 static const schema runaway = TABLE(runaway_keys);
 
+/* A board's supply, sagging below what its chip works at, at random, on
+ * average every `dip_every`; of the dips nothing catches, `runaway_percent`
+ * run its flash away, as (flash (runaway ...)) says. What catches one is
+ * the board's own brown-out reset, as its firmware set it. */
+static const key supply_keys[] = {
+	{ .name = "dip_every",       .type = STRING, .required = 1, .value = duration },
+	{ .name = "runaway_percent", .type = COUNT },
+};
+static const schema board_supply = TABLE(supply_keys);
+
 static const key board_flash_keys[] = {
 	{ .name = "worn",    .type = SYMBOLS, .nonempty = 1, .value = block_number },
 	{ .name = "flips",   .type = SYMBOLS, .nonempty = 1, .value = flipped_block },
@@ -859,9 +869,13 @@ static const key pc_keys[] = {
 	{ .name = "initrd",  .type = STRING, .value = nonempty },
 	{ .name = "append",  .type = STRING, .value = nonempty },
 	{ .name = "icount",  .type = COUNT },
+	/* What a board's chance runs from -- which bits a cut leaves, when its
+	 * supply dips -- so that a run is made again exactly. */
+	{ .name = "seed",    .type = COUNT },
 	/* The program or erase of a board's flash its power goes in. */
 	{ .name = "power_cut", .type = COUNT },
 	{ .name = "flash",   .type = RECORD, .record = &board_flash },
+	{ .name = "supply",  .type = RECORD, .record = &board_supply },
 	{ .name = "lora",    .type = STRING, .value = nonempty },
 	{ .name = "wifi",    .type = RECORD, .record = &wifi },
 	{ .name = "i2c",     .type = ENTRIES, .record = &i2c, .entry = "device" },
