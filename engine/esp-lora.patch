@@ -12276,10 +12276,10 @@ index 97ddd1e..3314152 100644
              break;
 diff --git a/hw/xtensa/esp8266.c b/hw/xtensa/esp8266.c
 new file mode 100644
-index 0000000..55d6969
+index 0000000..d335612
 --- /dev/null
 +++ b/hw/xtensa/esp8266.c
-@@ -0,0 +1,1447 @@
+@@ -0,0 +1,1459 @@
 +/*
 + * esp8266.c -- the ESP8266: one lx106 CPU, 96 kB of data RAM, 64 kB for code,
 + * its SPI flash seen a megabyte at a time through the cache, two UARTs, the
@@ -13211,6 +13211,17 @@ index 0000000..55d6969
 +
 +/* --- the rest of the registers ------------------------------------------------------ */
 +
++/* hull's power cycle (flash_fault_power_on): the RTC memory as unpowered
++ * SRAM comes up, at random by the seed. The reset's reason needs nothing:
++ * the ROM's reading of this model's registers is a power-on's, "rst
++ * cause:1", after any reset. */
++static void esp8266_power_on(void *opaque)
++{
++    Esp8266Soc *s = opaque;
++
++    qemu_guest_getrandom_nofail(s->rtc_memory, sizeof(s->rtc_memory));
++}
++
 +static uint64_t io_read(void *opaque, hwaddr addr, unsigned size)
 +{
 +    Esp8266Soc *s = opaque;
@@ -13618,6 +13629,7 @@ index 0000000..55d6969
 +        qemu_chr_fe_set_handlers(&s->uart[i].chr, uart_can_receive, uart_receive, NULL, NULL, &s->uart[i], NULL, true);
 +    }
 +    qemu_register_reset(soc_cpu_reset, s);
++    flash_fault_power_on(esp8266_power_on, s);
 +}
 +
 +static void soc_init(Object *obj)

@@ -1199,6 +1199,49 @@ open(sys.argv[2], "wb").write(d + b"\xff" * (4 * 1024 * 1024 - len(d)))' "$c6" "
 			printf '%s\n' "$said" | grep -qx 'adc is 512' || fail "an ESP8266's ADC reads what hull drives it with" "$said"
 			printf '%s\n' "$said" | grep -qx 'pin is 0 1 1' || fail "an ESP8266's pin is pressed, read and interrupts" "$said"
 			printf '%s\n' "$said" | grep -qx "deep is True b'kept' kept" || fail "an ESP8266 sleeps deeply and wakes by its timer" "$said"
+			# Its supply cycled: RTC memory written before is gone with the
+			# power, the ROM saying a power-on, rst cause:1, and MicroPython's
+			# machine.reset_cause() 0, its PWRON_RESET.
+			printf '(machine (backend pc) (hostname "e8p") (source "image:./e8.fw") (tuning (pc (machine esp8266) (icount 3) (seed 2))))\n' \
+				> "$root/e8p.conf"
+			(cd "$root" && XDG_RUNTIME_DIR=$root/run-rom XDG_DATA_HOME=$root/romdata HULL_ESP_LORA_QEMU=$LORA_QEMU \
+				exec timeout -k 2 200 "$hull" run -f "$root/e8p.conf" > "$root/e8p.out" 2>&1) &
+			runner=$!
+			tries=0
+			until grep -aq 'MicroPython v' "$root/e8p.out" 2> /dev/null || [ "$tries" -ge 120 ]; do
+				tries=$((tries + 1))
+				sleep 0.5
+			done
+			sleep 2
+			printf 'import machine; machine.RTC().memory(b"kept"); print("stored", machine.RTC().memory())\r' |
+				XDG_RUNTIME_DIR=$root/run-rom timeout 10 "$hull" exec e8p -- console > /dev/null 2>&1
+			tries=0
+			until grep -aq "^stored b'kept'" "$root/e8p.out" 2> /dev/null || [ "$tries" -ge 40 ]; do
+				tries=$((tries + 1))
+				sleep 0.5
+			done
+			XDG_RUNTIME_DIR=$root/run-rom timeout 20 "$hull" exec e8p -- supply cycle > /dev/null 2>&1
+			tries=0
+			until [ "$(grep -ac 'MicroPython v' "$root/e8p.out")" -ge 2 ] || [ "$tries" -ge 120 ]; do
+				tries=$((tries + 1))
+				sleep 0.5
+			done
+			sleep 2
+			printf 'import machine; print("after", machine.reset_cause(), machine.RTC().memory()[:8])\r' |
+				XDG_RUNTIME_DIR=$root/run-rom timeout 10 "$hull" exec e8p -- console > /dev/null 2>&1
+			tries=0
+			until grep -aq '^after ' "$root/e8p.out" 2> /dev/null || [ "$tries" -ge 40 ]; do
+				tries=$((tries + 1))
+				sleep 0.5
+			done
+			XDG_RUNTIME_DIR=$root/run-rom timeout 30 "$hull" stop e8p > /dev/null 2>&1
+			wait "$runner"
+			cases=$((cases + 1))
+			{ grep -aq "^stored b'kept'" "$root/e8p.out" &&
+			  [ "$(grep -ac 'rst cause:1,' "$root/e8p.out")" -ge 2 ] &&
+			  grep -aq "^after 0 b''" "$root/e8p.out"; } ||
+				fail "an ESP8266's supply cycled: a power-on, its RTC memory gone" \
+				     "$(grep -a 'rst cause\|^stored\|^after\|power off' "$root/e8p.out")"
 			# Its WiFi, as the others': WPA2 (its SDK says no more of a wrong
 			# password than that it is still connecting), two on a segment,
 			# and its own access point.
