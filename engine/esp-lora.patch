@@ -378,7 +378,7 @@ index 0000000..d20feea
 +type_init(esp_bod_register)
 diff --git a/hw/core/flash_cut.c b/hw/core/flash_cut.c
 new file mode 100644
-index 0000000..4c48a7d
+index 0000000..0cfa495
 --- /dev/null
 +++ b/hw/core/flash_cut.c
 @@ -0,0 +1,86 @@
@@ -444,7 +444,7 @@ index 0000000..4c48a7d
 +    warn_report("the power goes in the middle of a flash operation");
 +    /* As the supply sags, a chip given to it goes on programming. */
 +    flash_fault_cut();
-+    qemu_system_reset_request(SHUTDOWN_CAUSE_GUEST_RESET);
++    flash_fault_power_cycle();
 +}
 +
 +static void flash_cut_get(Object *obj, Visitor *v, const char *name, void *opaque, Error **errp)
@@ -470,10 +470,10 @@ index 0000000..4c48a7d
 +}
 diff --git a/hw/core/flash_fault.c b/hw/core/flash_fault.c
 new file mode 100644
-index 0000000..aa3e900
+index 0000000..701bfdd
 --- /dev/null
 +++ b/hw/core/flash_fault.c
-@@ -0,0 +1,499 @@
+@@ -0,0 +1,527 @@
 +/*
 + * flash_fault.c -- what goes wrong with a board's non-volatile memory; see
 + * the header.
@@ -482,6 +482,7 @@ index 0000000..aa3e900
 + */
 +
 +#include "qemu/osdep.h"
++#include "sysemu/runstate.h"
 +#include "exec/address-spaces.h"
 +#include "exec/memory.h"
 +#include "qemu/cutils.h"
@@ -751,6 +752,24 @@ index 0000000..aa3e900
 +
 +/* The next dip, MEAN apart on average and at random, as events that come
 + * at a steady rate are: an exponential interval. */
++static FlashPowerOn *power_on;
++static void *power_on_opaque;
++
++void flash_fault_power_on(FlashPowerOn *on, void *opaque)
++{
++    power_on = on;
++    power_on_opaque = opaque;
++}
++
++void flash_fault_power_cycle(void)
++{
++    if (power_on) {
++        power_on(power_on_opaque);
++    } else {
++        qemu_system_reset_request(SHUTDOWN_CAUSE_GUEST_RESET);
++    }
++}
++
 +void flash_fault_ram(hwaddr base, uint64_t size)
 +{
 +    if (ram_count < ARRAY_SIZE(rams) && size) {
@@ -938,6 +957,12 @@ index 0000000..aa3e900
 +    dip_percent = was;
 +}
 +
++static void cycle_set(Object *obj, const char *value, Error **errp)
++{
++    info_report("supply: the power off and on");
++    flash_fault_power_cycle();
++}
++
 +static char *runaway_get(Object *obj, Error **errp)
 +{
 +    return g_strdup("");
@@ -967,6 +992,9 @@ index 0000000..aa3e900
 +                                          "a supply that dips at random: dips:MEAN_SECONDS:PERCENT[:RAM_PERCENT], "
 +                                          "the percents of dips nothing catches that run the flash away "
 +                                          "and that flip bits of RAM");
++    object_class_property_add_str(machine, "power-cycle", dip_get, cycle_set);
++    object_class_property_set_description(machine, "power-cycle",
++                                          "set: the board's power off and on, a power-on reset");
 +    object_class_property_add_str(machine, "supply-dip", dip_get, dip_set);
 +    object_class_property_set_description(machine, "supply-dip", "set: the supply dips now");
 +    object_class_property_add_str(machine, "flash-runaway", runaway_get, runaway_set);
@@ -11365,20 +11393,21 @@ index 5866207..eef1567 100644
  config XTENSA_ESP32S3
      bool
 diff --git a/hw/xtensa/esp32.c b/hw/xtensa/esp32.c
-index c3cf32e..6b046a1 100644
+index c3cf32e..0603300 100644
 --- a/hw/xtensa/esp32.c
 +++ b/hw/xtensa/esp32.c
-@@ -9,7 +9,9 @@
+@@ -9,7 +9,10 @@
   */
  
  #include "qemu/osdep.h"
++#include "qemu/guest-random.h"
 +#include "hw/block/flash_fault.h"
  #include "qemu/log.h"
 +#include "hw/net/esp32_emac.h"
  #include "hw/qdev-clock.h"
  #include "qemu/error-report.h"
  #include "qemu/units.h"
-@@ -26,6 +28,9 @@
+@@ -26,6 +29,9 @@
  #include "hw/qdev-properties.h"
  #include "hw/xtensa/esp32.h"
  #include "hw/misc/ssi_psram.h"
@@ -11388,7 +11417,38 @@ index c3cf32e..6b046a1 100644
  #include "hw/sd/dwc_sdmmc.h"
  #include "core-esp32/core-isa.h"
  #include "qemu/datadir.h"
-@@ -229,6 +234,15 @@ static void esp32_cpu_stall(void* opaque, int n, int level)
+@@ -148,6 +154,30 @@ static void esp32_timg_sys_reset(void* opaque, int n, int level)
+     }
+ }
+ 
++/* hull's power cycle (a power cut, `supply cycle`): a power-on reset, as
++ * the chip's own POR makes one -- its cause POWERON, its RTC controller as
++ * after power-on, and its RTC memories as unpowered SRAM comes up, at
++ * random, by the chance -seed repeats. */
++static MemoryRegion *esp32_rtc_mems[2];
++
++static void esp32_power_on(void *opaque)
++{
++    Esp32SocState *s = ESP32_SOC(opaque);
++
++    for (int i = 0; i < ESP32_CPU_COUNT; ++i) {
++        s->rtc_cntl.reset_cause[i] = ESP32_POWERON_RESET;
++    }
++    s->rtc_cntl.brown_out = 0;
++    for (int i = 0; i < 2; ++i) {
++        if (esp32_rtc_mems[i]) {
++            qemu_guest_getrandom_nofail(memory_region_get_ram_ptr(esp32_rtc_mems[i]),
++                                        memory_region_size(esp32_rtc_mems[i]));
++        }
++    }
++    s->requested_reset = ESP32_SOC_RESET_ALL;
++    qemu_system_reset_request(SHUTDOWN_CAUSE_GUEST_RESET);
++}
++
+ static void esp32_soc_reset(DeviceState *dev)
+ {
+     Esp32SocState *s = ESP32_SOC(dev);
+@@ -229,6 +259,15 @@ static void esp32_cpu_stall(void* opaque, int n, int level)
      }
  }
  
@@ -11404,7 +11464,7 @@ index c3cf32e..6b046a1 100644
  static void esp32_clk_update(void* opaque, int n, int level)
  {
      Esp32SocState *s = ESP32_SOC(opaque);
-@@ -252,6 +266,21 @@ static void esp32_clk_update(void* opaque, int n, int level)
+@@ -252,6 +291,21 @@ static void esp32_clk_update(void* opaque, int n, int level)
      clock_update_hz(s->cpu_clk, cpu_clk_freq);
  }
  
@@ -11426,7 +11486,7 @@ index c3cf32e..6b046a1 100644
  static void esp32_soc_add_periph_device(MemoryRegion *dest, void* dev, hwaddr dport_base_addr)
  {
      MemoryRegion *mr = sysbus_mmio_get_region(SYS_BUS_DEVICE(dev), 0);
-@@ -271,6 +300,38 @@ static void esp32_soc_add_unimp_device(MemoryRegion *dest, const char* name, hwa
+@@ -271,6 +325,38 @@ static void esp32_soc_add_unimp_device(MemoryRegion *dest, const char* name, hwa
      g_free(name_apb);
  }
  
@@ -11465,7 +11525,7 @@ index c3cf32e..6b046a1 100644
  static void esp32_soc_realize(DeviceState *dev, Error **errp)
  {
      Esp32SocState *s = ESP32_SOC(dev);
-@@ -307,6 +368,7 @@ static void esp32_soc_realize(DeviceState *dev, Error **errp)
+@@ -307,6 +393,7 @@ static void esp32_soc_realize(DeviceState *dev, Error **errp)
      memory_region_init_ram(dram, NULL, "esp32.dram",
                             memmap[ESP32_MEMREGION_DRAM].size, &error_fatal);
      memory_region_add_subregion(sys_mem, memmap[ESP32_MEMREGION_DRAM].base, dram);
@@ -11473,7 +11533,17 @@ index c3cf32e..6b046a1 100644
  
      memory_region_init_ram(iram, NULL, "esp32.iram",
                             memmap[ESP32_MEMREGION_IRAM].size, &error_fatal);
-@@ -332,6 +394,20 @@ static void esp32_soc_realize(DeviceState *dev, Error **errp)
+@@ -323,6 +410,9 @@ static void esp32_soc_realize(DeviceState *dev, Error **errp)
+     memory_region_init_ram(rtcslow, NULL, "esp32.rtcslow",
+                            memmap[ESP32_MEMREGION_RTCSLOW].size, &error_fatal);
+     memory_region_add_subregion(sys_mem, memmap[ESP32_MEMREGION_RTCSLOW].base, rtcslow);
++    esp32_rtc_mems[0] = rtcslow;
++    esp32_rtc_mems[1] = rtcfast_i;   /* rtcfast_d is the same memory, by an alias */
++    flash_fault_power_on(esp32_power_on, s);
+ 
+     /* RTC Fast memory is only accessible by the PRO CPU */
+ 
+@@ -332,6 +422,20 @@ static void esp32_soc_realize(DeviceState *dev, Error **errp)
  
      memory_region_init_alias(rtcfast_d, NULL, "esp32.rtcfast_d", rtcfast_i, 0, memmap[ESP32_MEMREGION_RTCFAST_D].size);
      memory_region_add_subregion(&s->cpu_specific_mem[0], memmap[ESP32_MEMREGION_RTCFAST_D].base, rtcfast_d);
@@ -11494,7 +11564,7 @@ index c3cf32e..6b046a1 100644
  
      for (int i = 0; i < ms->smp.cpus; ++i) {
          qdev_realize(DEVICE(&s->cpu[i]), NULL, &error_fatal);
-@@ -414,6 +490,8 @@ static void esp32_soc_realize(DeviceState *dev, Error **errp)
+@@ -414,6 +518,8 @@ static void esp32_soc_realize(DeviceState *dev, Error **errp)
                                  qdev_get_gpio_in_named(dev, ESP32_RTC_DIG_RESET_GPIO, 0));
      qdev_connect_gpio_out_named(DEVICE(&s->rtc_cntl), ESP32_RTC_CLK_UPDATE_GPIO, 0,
                                  qdev_get_gpio_in_named(dev, ESP32_RTC_CLK_UPDATE_GPIO, 0));
@@ -11503,7 +11573,7 @@ index c3cf32e..6b046a1 100644
      for (int i = 0; i < ms->smp.cpus; ++i) {
          qdev_connect_gpio_out_named(DEVICE(&s->rtc_cntl), ESP32_RTC_CPU_RESET_GPIO, i,
                                      qdev_get_gpio_in_named(dev, ESP32_RTC_CPU_RESET_GPIO, i));
-@@ -421,8 +499,35 @@ static void esp32_soc_realize(DeviceState *dev, Error **errp)
+@@ -421,8 +527,35 @@ static void esp32_soc_realize(DeviceState *dev, Error **errp)
                                      qdev_get_gpio_in_named(dev, ESP32_RTC_CPU_STALL_GPIO, i));
      }
  
@@ -11539,7 +11609,7 @@ index c3cf32e..6b046a1 100644
  
      for (int i = 0; i < ESP32_UART_COUNT; ++i) {
          const hwaddr uart_base[] = {DR_REG_UART_BASE, DR_REG_UART1_BASE, DR_REG_UART2_BASE};
-@@ -525,7 +630,18 @@ static void esp32_soc_realize(DeviceState *dev, Error **errp)
+@@ -525,7 +658,18 @@ static void esp32_soc_realize(DeviceState *dev, Error **errp)
      esp32_soc_add_periph_device(sys_mem, &s->rgb, DR_REG_FRAMEBUF_BASE);
      memory_region_add_subregion_overlap(sys_mem, esp32_memmap[ESP32_MEMREGION_FRAMEBUF].base, &s->rgb.vram, 0);
  
@@ -11559,7 +11629,7 @@ index c3cf32e..6b046a1 100644
      esp32_soc_add_unimp_device(sys_mem, "esp32.rtcio", DR_REG_RTCIO_BASE, 0x400);
      esp32_soc_add_unimp_device(sys_mem, "esp32.rtcio", DR_REG_SENS_BASE, 0x400);
      esp32_soc_add_unimp_device(sys_mem, "esp32.iomux", DR_REG_IO_MUX_BASE, 0x2000);
-@@ -654,6 +770,12 @@ static void esp32_soc_init(Object *obj)
+@@ -654,6 +798,12 @@ static void esp32_soc_init(Object *obj)
      object_initialize_child(obj, "rsa", &s->rsa, TYPE_ESP32_RSA);
  
      object_initialize_child(obj, "efuse", &s->efuse, TYPE_ESP32_EFUSE);
@@ -11572,7 +11642,7 @@ index c3cf32e..6b046a1 100644
  
      object_initialize_child(obj, "flash_enc", &s->flash_enc, TYPE_ESP32_FLASH_ENCRYPTION);
  
-@@ -665,6 +787,7 @@ static void esp32_soc_init(Object *obj)
+@@ -665,6 +815,7 @@ static void esp32_soc_init(Object *obj)
      qdev_init_gpio_in_named(DEVICE(s), esp32_cpu_reset, ESP32_RTC_CPU_RESET_GPIO, ESP32_CPU_COUNT);
      qdev_init_gpio_in_named(DEVICE(s), esp32_cpu_stall, ESP32_RTC_CPU_STALL_GPIO, ESP32_CPU_COUNT);
      qdev_init_gpio_in_named(DEVICE(s), esp32_clk_update, ESP32_RTC_CLK_UPDATE_GPIO, 1);
@@ -11580,7 +11650,7 @@ index c3cf32e..6b046a1 100644
      qdev_init_gpio_in_named(DEVICE(s), esp32_timg_cpu_reset, ESP32_TIMG_WDT_CPU_RESET_GPIO, 2);
      qdev_init_gpio_in_named(DEVICE(s), esp32_timg_sys_reset, ESP32_TIMG_WDT_SYS_RESET_GPIO, 2);
  }
-@@ -710,6 +833,8 @@ struct Esp32MachineState {
+@@ -710,6 +861,8 @@ struct Esp32MachineState {
  
      Esp32SocState esp32;
      DeviceState *flash_dev;
@@ -11589,7 +11659,7 @@ index c3cf32e..6b046a1 100644
  };
  #define TYPE_ESP32_MACHINE MACHINE_TYPE_NAME("esp32")
  
-@@ -777,6 +902,20 @@ static void esp32_machine_init_openeth(Esp32SocState *ss)
+@@ -777,6 +930,20 @@ static void esp32_machine_init_openeth(Esp32SocState *ss)
      hwaddr desc_base = reg_base + 0x400;
      qemu_irq irq = qdev_get_gpio_in(DEVICE(&ss->intmatrix), ETS_ETH_MAC_INTR_SOURCE);
  
@@ -11610,7 +11680,7 @@ index c3cf32e..6b046a1 100644
      DeviceState* open_eth_dev = qemu_create_nic_device("open_eth", true, NULL);
      if (!open_eth_dev) {
          return;
-@@ -790,6 +929,23 @@ static void esp32_machine_init_openeth(Esp32SocState *ss)
+@@ -790,6 +957,23 @@ static void esp32_machine_init_openeth(Esp32SocState *ss)
      memory_region_add_subregion(sys_mem, desc_base, sysbus_mmio_get_region(sbd, 1));
  }
  
@@ -11634,7 +11704,7 @@ index c3cf32e..6b046a1 100644
  static void esp32_machine_init_sd(Esp32SocState *ss)
  {
      DriveInfo *dinfo = drive_get(IF_SD, 0, 0);
-@@ -806,6 +962,65 @@ static void esp32_machine_init_sd(Esp32SocState *ss)
+@@ -806,6 +990,65 @@ static void esp32_machine_init_sd(Esp32SocState *ss)
      }
  }
  
@@ -11700,7 +11770,7 @@ index c3cf32e..6b046a1 100644
  static void esp32_machine_init(MachineState *machine)
  {
      BlockBackend* blk = NULL;
-@@ -844,6 +1059,11 @@ static void esp32_machine_init(MachineState *machine)
+@@ -844,6 +1087,11 @@ static void esp32_machine_init(MachineState *machine)
      esp32_machine_init_i2c(ss);
  
      esp32_machine_init_openeth(ss);
@@ -11712,7 +11782,7 @@ index c3cf32e..6b046a1 100644
  
      esp32_machine_init_sd(ss);
  
-@@ -946,6 +1166,12 @@ static void esp32_machine_class_init(ObjectClass *oc, void *data)
+@@ -946,6 +1194,12 @@ static void esp32_machine_class_init(ObjectClass *oc, void *data)
      mc->default_cpus = 2;
      mc->default_ram_size = 0;
      mc->fixup_ram_size = esp32_fixup_ram_size;
@@ -13604,10 +13674,10 @@ index 0000000..3228f86
 +void flash_cut_property(ObjectClass *machine);
 diff --git a/include/hw/block/flash_fault.h b/include/hw/block/flash_fault.h
 new file mode 100644
-index 0000000..e00c98a
+index 0000000..6029d36
 --- /dev/null
 +++ b/include/hw/block/flash_fault.h
-@@ -0,0 +1,98 @@
+@@ -0,0 +1,106 @@
 +/*
 + * flash_fault.h -- what goes wrong with a board's non-volatile memory, for
 + * hull: the faults a firmware or a bootloader meets from power-on, put into
@@ -13690,6 +13760,14 @@ index 0000000..e00c98a
 + * (dips:MEAN:PERCENT:RAM_PERCENT): told by the chip model as it makes it,
 + * up to four regions. */
 +void flash_fault_ram(hwaddr base, uint64_t size);
++
++/* The board's power off and on: what a power cut and `supply cycle` are.
++ * A chip model that knows its power-on -- its reset's cause, what of its
++ * state goes with the power -- gives it here; else the machine is reset as
++ * its guest would reset it. */
++typedef void FlashPowerOn(void *opaque);
++void flash_fault_power_on(FlashPowerOn *on, void *opaque);
++void flash_fault_power_cycle(void);
 +
 +/* The board's reset at a dip of its supply: `guarded` says whether it is
 + * on, as the firmware set it, and `reset` does it. One a machine. */

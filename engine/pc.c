@@ -5751,8 +5751,16 @@ static hull_status pc_exec(hull_core *core, hull_machine *m, hull_buf spec, hull
 		 * board starting again from its reset with its flash as it is --
 		 * where damage a dip left in it shows (hull fleet). */
 		if (words[1] != NULL && strcmp(words[1], "cycle") == 0 && words[2] == NULL) {
-			host->log(m->core, 6, "a board's supply cycled by `supply cycle`: it starts again from its reset");
-			if ((wrong = qmp(m, "{\"execute\":\"system_reset\"}\n")) != NULL)
+			/* An ESP's emulator makes it a power-on, its reset's cause and
+			 * what goes with the power as the chip's own; elsewhere qemu's
+			 * reset, as the guest would reset. */
+			int power_on = flash_cuts(board_named(m->machine_type));
+
+			host->log(m->core, 6, power_on ? "a board's supply cycled by `supply cycle`: a power-on reset" :
+			          "a board's supply cycled by `supply cycle`: it starts again from its reset");
+			if ((wrong = qmp(m, power_on ? "{\"execute\":\"qom-set\",\"arguments\":{\"path\":\"/machine\","
+			                               "\"property\":\"power-cycle\",\"value\":\"now\"}}\n" :
+			                    "{\"execute\":\"system_reset\"}\n")) != NULL)
 				done = fail(error, HULL_ERR_RUNTIME, wrong);
 		} else if (!flash_cuts(board_named(m->machine_type)))
 			done = fail(error, HULL_ERR_UNSUPPORTED, "`supply dip` is of an ESP32, C3, C6, S3 or ESP8266 board");

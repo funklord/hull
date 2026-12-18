@@ -747,6 +747,48 @@ open(sys.argv[2], "wb").write(d)' "$root/mp.fw" "$root/mpf.fw"
 			grep -aq 'flipped [1-8] bits\? of RAM, the first at 0x3ff[a-f][0-9a-f]*' "$root/ramg.out" ||
 				fail "an ESP32's dip, nothing catching it, flipping bits of its DRAM" \
 				     "$(grep -a 'supply\|rst:\|^up' "$root/ramg.out")"
+			# `supply cycle`, the power off and on, as a battery changed: a
+			# power-on, as the chip's POR makes one -- the ROM says POWERON,
+			# MicroPython's machine.reset_cause() is 1, and its RTC memory,
+			# written before, is gone with the power.
+			printf '(machine (backend pc) (hostname "pwr") (source "image:./unit.fw") (tuning (pc (machine esp32-devkitc) (icount 3) (seed 2))))\n' \
+				> "$root/pwr.conf"
+			(cd "$root" && XDG_RUNTIME_DIR=$root/run-lora XDG_DATA_HOME=$root/data HULL_ESP_LORA_QEMU=$LORA_QEMU \
+				exec timeout -k 2 200 "$hull" run -f "$root/pwr.conf" > "$root/pwr.out" 2>&1) &
+			runner=$!
+			tries=0
+			until grep -aq '^up' "$root/pwr.out" 2> /dev/null || [ "$tries" -ge 120 ]; do
+				tries=$((tries + 1))
+				sleep 0.5
+			done
+			printf 'import machine; machine.RTC().memory(b"kept"); print("stored", machine.RTC().memory())\r' |
+				XDG_RUNTIME_DIR=$root/run-lora timeout 10 "$hull" exec pwr -- console > /dev/null 2>&1
+			tries=0
+			until grep -aq "^stored b'kept'" "$root/pwr.out" 2> /dev/null || [ "$tries" -ge 40 ]; do
+				tries=$((tries + 1))
+				sleep 0.5
+			done
+			XDG_RUNTIME_DIR=$root/run-lora timeout 20 "$hull" exec pwr -- supply cycle > /dev/null 2>&1
+			tries=0
+			until [ "$(grep -ac '^up' "$root/pwr.out")" -ge 2 ] || [ "$tries" -ge 120 ]; do
+				tries=$((tries + 1))
+				sleep 0.5
+			done
+			printf 'import machine; print("after", machine.reset_cause(), machine.RTC().memory())\r' |
+				XDG_RUNTIME_DIR=$root/run-lora timeout 10 "$hull" exec pwr -- console > /dev/null 2>&1
+			tries=0
+			until grep -aq '^after ' "$root/pwr.out" 2> /dev/null || [ "$tries" -ge 40 ]; do
+				tries=$((tries + 1))
+				sleep 0.5
+			done
+			XDG_RUNTIME_DIR=$root/run-lora timeout 30 "$hull" stop pwr > /dev/null 2>&1
+			wait "$runner"
+			cases=$((cases + 1))
+			{ grep -aq "^stored b'kept'" "$root/pwr.out" &&
+			  [ "$(grep -ac '^rst:0x1 (POWERON_RESET)' "$root/pwr.out")" -ge 2 ] &&
+			  grep -aq "^after 1 b''" "$root/pwr.out"; } ||
+				fail "an ESP32's supply cycled: a power-on, its RTC memory gone" \
+				     "$(grep -a 'rst:\|^stored\|^after\|power off' "$root/pwr.out")"
 		fi
 		# The board itself the access point, WPA2, joined from hull's side by
 		# station_password, and a port forwarded to a server on it.
