@@ -380,7 +380,10 @@ static int esp8266_rom(char *out, size_t cap)
 		n = snprintf(out, cap, "%s/hull/esp8266-rom.bin", data);
 	else
 		n = snprintf(out, cap, "%s/.local/share/hull/esp8266-rom.bin", home != NULL ? home : "");
-	return n > 0 && (size_t)n < cap && stat(out, &is) == 0 && is.st_size == 65536 ? 0 : -1;
+	if (n > 0 && (size_t)n < cap && stat(out, &is) == 0 && is.st_size == 65536)
+		return 0;
+	/* Else the one the hull-esp-qemu package carries, beside hull. */
+	return hull_esp8266_packaged_rom(out, cap) == 0 && stat(out, &is) == 0 && is.st_size == 65536 ? 0 : -1;
 }
 
 /* The boards with an SX1276 on VSPI, NSS on GPIO 18, NRESET on 14 and DIO0
@@ -613,12 +616,10 @@ static int copy_file(const char *from, const char *to)
  * -1 where it is not fetched. */
 static int esp_emulator(const board *b, char *out, size_t cap)
 {
-	char dir[4096];
+	char relative[64];
 
-	if (hull_esp_dir(dir, sizeof dir) != 0)
-		return -1;
-	snprintf(out, cap, "%.4096s/qemu/bin/%s", dir, b->emulator);
-	return access(out, X_OK);
+	snprintf(relative, sizeof relative, "qemu/bin/%s", b->emulator);
+	return hull_esp_file(relative, out, cap) == 0 ? access(out, X_OK) : -1;
 }
 
 /* The qemu an ESP32 with a LoRa radio runs on: Espressif's, built from its
@@ -631,11 +632,10 @@ static int esp_lora_emulator(char *out, size_t cap)
 	const char *named = getenv("HULL_ESP_LORA_QEMU");
 	char        dir[4096];
 
+	(void)dir;
 	if (named != NULL && named[0] == '/')
 		snprintf(out, cap, "%s", named);
-	else if (hull_esp_dir(dir, sizeof dir) == 0)
-		snprintf(out, cap, "%.4096s/hull/bin/qemu-system-xtensa", dir);
-	else
+	else if (hull_esp_file("hull/bin/qemu-system-xtensa", out, cap) != 0)
 		return -1;
 	return access(out, X_OK);
 }
@@ -937,9 +937,11 @@ static int prepare_state(hull_machine *m)
 	char         from[4400];
 	char         to[4400];
 
-	if (is_esp(b) && esp_emulator(b, from, sizeof from) != 0) {
-		snprintf(m->why, sizeof m->why, "%s runs on Espressif's qemu, which is not fetched: "
-		         "hull esp fetch\n", b->name);
+	/* The release's own binary, or hull's build of it, which the
+	 * hull-esp-qemu package carries without the release's. */
+	if (is_esp(b) && esp_emulator(b, from, sizeof from) != 0 && esp_own_emulator(b, from, sizeof from) != 0) {
+		snprintf(m->why, sizeof m->why, "%s runs on Espressif's qemu, which is not here: the "
+		         "hull-esp-qemu package, or hull esp fetch\n", b->name);
 		return -1;
 	}
 	if (b != NULL && b->chip != NULL && strcmp(b->chip, "malta") == 0 &&
@@ -950,23 +952,23 @@ static int prepare_state(hull_machine *m)
 	}
 	if (m->lora != NULL && esp_lora_emulator(from, sizeof from) != 0) {
 		snprintf(m->why, sizeof m->why, "a LoRa radio needs Espressif's qemu built with hull's "
-		         "SX1276: `make esp-qemu-lora install-esp-qemu` in its source\n");
+		         "SX1276: the hull-esp-qemu package, or `make esp-qemu-lora install-esp-qemu` in hull's source\n");
 		return -1;
 	}
 	if ((m->i2c_count > 0u || m->power_cut > 0 || m->flash_faults[0] != '\0' || m->supply[0] != '\0') && b != NULL &&
 	    esp_own_emulator(b, from, sizeof from) != 0) {
 		snprintf(m->why, sizeof m->why, "(i2c ...) and (power_cut N) need hull's own build of Espressif's qemu: "
-		         "`make esp-qemu-lora install-esp-qemu` in its source\n");
+		         "the hull-esp-qemu package, or `make esp-qemu-lora install-esp-qemu` in hull's source\n");
 		return -1;
 	}
 	if (is_esp8266(b) && esp_lora_emulator(from, sizeof from) != 0) {
 		snprintf(m->why, sizeof m->why, "an ESP8266 is in hull's own build of Espressif's qemu alone: "
-		         "`make esp-qemu-lora install-esp-qemu` in its source\n");
+		         "the hull-esp-qemu package, or `make esp-qemu-lora install-esp-qemu` in hull's source\n");
 		return -1;
 	}
 	if (esp_chip_card(m) && b != NULL && esp_wifi_emulator(b, from, sizeof from) != 0) {
 		snprintf(m->why, sizeof m->why, "an ESP32's WiFi or (nic emac) needs Espressif's qemu built with hull's "
-		         "patch: `make esp-qemu-lora install-esp-qemu` in its source\n");
+		         "patch: the hull-esp-qemu package, or `make esp-qemu-lora install-esp-qemu` in hull's source\n");
 		return -1;
 	}
 	/* A screen by VNC has its D-Bus display's monitor here too. */
@@ -2683,9 +2685,8 @@ static void exec_board(const hull_machine *m, const board *b)
 		argv[n++] = drive;
 		if (esp_own_emulator(b, emulator, sizeof emulator) == 0) {
 			/* Built apart from the chips' ROMs, which are the release's. */
-			if (hull_esp_dir(rom, sizeof rom) != 0)
+			if (hull_esp_file("qemu/share/qemu", rom, sizeof rom) != 0)
 				return;
-			strncat(rom, "/qemu/share/qemu", sizeof rom - strlen(rom) - 1u);
 			argv[n++] = "-L";
 			argv[n++] = rom;
 		} else if (m->lora != NULL || wifi || emac || esp_emulator(b, emulator, sizeof emulator) != 0) {

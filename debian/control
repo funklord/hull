@@ -7,7 +7,8 @@ Build-Depends: debhelper-compat (= 13), python3, situc (>= 1.01), gcc, make, lib
  libzstd-dev, liblzma-dev, qt6-base-dev, qmake6, g++, libgio-2.0-dev, libegl-dev, clang, libsdl2-dev,
  libasound2-dev, cmake, xxd, libyaml-dev,
  bc [amd64], bison [amd64], flex [amd64], libelf-dev [amd64], kmod [amd64], curl [amd64], xz-utils [amd64],
- patch [amd64]
+ patch [amd64], git [amd64], ninja-build [amd64], python3-venv [amd64], libglib2.0-dev [amd64],
+ libgcrypt20-dev [amd64], libslirp-dev [amd64]
 Rules-Requires-Root: no
 
 Package: hull
@@ -101,3 +102,16 @@ Description: hull's own Linux kernel for the machines it runs, not the host
  virtio sound card, for the audio log; mac80211_hwsim radios, and the rest
  as modules. It is installed beside hull, which finds it there. It is never
  the host's kernel: nothing here boots the machine it is installed on.
+
+Package: hull-esp-qemu
+Architecture: amd64
+Depends: hull (= ${binary:Version}), ${shlibs:Depends}, ${misc:Depends}
+Description: emulator hull runs ESP32, ESP8266 and RISC-V ESP boards on
+ hull-esp-qemu is Espressif's fork of qemu as hull builds it: the ESP32 and
+ S3 in qemu-system-xtensa, the C3 and C6 in qemu-system-riscv32, with
+ hull's additions -- the ESP8266, WiFi on an access point of the machine's
+ naming, LoRa radios, I2C parts and displays, and a board's flash that
+ wears, loses bits, runs away as its supply dips and is cut in the middle
+ of a write -- and the chips' mask ROMs from Espressif's release, and the
+ ESP8266's boot ROM. It is installed beside hull, which uses it where the
+ user's own cache (hull esp fetch, make install-esp-qemu) has none.

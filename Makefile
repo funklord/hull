@@ -460,7 +460,7 @@ TEST_BINS = $(BUILD_DIR)/test/sexpr_test $(BUILD_DIR)/test/framing_test \
 
 CPPFLAGS += -I. -Isexpr -Iagent -Ispec -Iplan -Iengine -Istore -Ioci -Icli -Icore -I$(GEN_DIR) -I$(SITU_RUNTIME)
 
-.PHONY: esp-qemu-lora check-tsan qemu-emmc
+.PHONY: esp-qemu-lora check-tsan qemu-emmc install-esp
 .PHONY: all install uninstall deb deb-clean screenshots gui check-gui kernel limine nss root install-root check check-docker check-pc check-android check-cuttlefish check-hw check-broker check-broker-wire check-virtiofs check-images check-legacy check-windows kernel-check kernel-cves check-remote check-keeper install-esp-qemu esp-patch check-qemu check-screen check-86box check-arm64-host check-riscv64-host check-s390x-host check-ppc64le-host check-root check-systemd check-vfio check-disk check-usb check-usbredir check-vhost vhost-device dosemu2 cross-ppc64le qemu-ppc qemu-mips check-board check-sanitize sanitize-run check-fuzz check-flip check-line check-nes hull-nes mesen-core apple2-core hull-apple2 check-apple2 install-apple2 hull-genesis genesis-core check-genesis install-genesis hull-32x picodrive-core test vectors style style-source style-tool style-docs contract hooks clean help install-nss install-nes install-apparmor FORCE
 
 # The software: hull, and the agent its vm and emu engines boot. The NSS
@@ -1174,7 +1174,8 @@ uninstall:
 DEB_DIR       ?= $(BUILD_DIR)/deb
 DEB_BUILD_DIR ?= build-deb
 DEB_PACKAGES   = hull hull-dbgsym hull-gui hull-gui-dbgsym hull-nes hull-nes-dbgsym \
-                 hull-apple2 hull-apple2-dbgsym hull-genesis hull-genesis-dbgsym hull-kernel
+                 hull-apple2 hull-apple2-dbgsym hull-genesis hull-genesis-dbgsym hull-kernel \
+                 hull-esp-qemu hull-esp-qemu-dbgsym
 
 # debian/files, which dpkg-buildpackage appends to, would list every earlier
 # build's packages; DEB_DIR keeps this version's alone, an earlier one's
@@ -2239,6 +2240,42 @@ esp-patch:
 # running the one there.
 install-esp-qemu: esp-qemu-lora
 	sh tool/install-esp-qemu '$(BUILD_DIR)/esp-qemu-lora'
+
+# The hull-esp-qemu package's tree (the holder's word 2026-12-18, dirigent
+# hull/21): hull's build of the emulator, the chips' ROMs from Espressif's
+# release -- the x86_64 tarballs `hull esp fetch` pins, by the same sha256
+# (engine/esp.h) -- and the ESP8266's boot ROM, under HULL_LIBEXEC/esp-qemu,
+# where hull looks when the user's cache has none (hull_esp_file). The
+# release's own binaries are left out: hull's run every board.
+ESP_RELEASE_URL = https://github.com/espressif/qemu/releases/download/$(ESP_QEMU_TAG)
+ESP_RELEASE_DIR = $(BUILD_DIR)/esp-release
+ESP_RELEASE_TARS = qemu-xtensa-softmmu-esp_develop_9.2.2_20261109-x86_64-linux-gnu.tar.xz=fbc3bffa9fa71192847969a627a584aabe2e86d85bed4902a096ff06c2b8a815 \
+                   qemu-riscv32-softmmu-esp_develop_9.2.2_20261109-x86_64-linux-gnu.tar.xz=afa59465495295b8aa4f804768983fa30b0bbf33d0f68a047f9caa436b9164c0
+ESP8266_ROM_URL    = https://raw.githubusercontent.com/jcmvbkbc/esp-elf-rom/master/bootrom.bin
+ESP8266_ROM_SHA256 = 32f199bf10da9a08c6c4e1b556b29c7606656b8a6d04e4f17d5afa74e5d98c68
+
+$(ESP_RELEASE_DIR)/stamp:
+	@mkdir -p '$(ESP_RELEASE_DIR)'
+	@for pin in $(ESP_RELEASE_TARS); do \
+		file=$${pin%%=*}; sum=$${pin#*=}; \
+		curl -sSfL -o '$(ESP_RELEASE_DIR)'/$$file.part '$(ESP_RELEASE_URL)'/$$file || exit 1; \
+		echo "$$sum  $(ESP_RELEASE_DIR)/$$file.part" | sha256sum -c --quiet || exit 1; \
+		tar -xJf '$(ESP_RELEASE_DIR)'/$$file.part -C '$(ESP_RELEASE_DIR)' qemu/share/qemu || exit 1; \
+		rm -f '$(ESP_RELEASE_DIR)'/$$file.part; \
+	done
+	curl -sSfL -o '$(ESP_RELEASE_DIR)/esp8266-rom.bin.part' '$(ESP8266_ROM_URL)'
+	echo '$(ESP8266_ROM_SHA256)  $(ESP_RELEASE_DIR)/esp8266-rom.bin.part' | sha256sum -c --quiet
+	mv '$(ESP_RELEASE_DIR)/esp8266-rom.bin.part' '$(ESP_RELEASE_DIR)/esp8266-rom.bin'
+	touch '$@'
+
+install-esp: $(ESP_QEMU_LORA) $(ESP_RELEASE_DIR)/stamp
+	install -D -m 0755 '$(BUILD_DIR)/esp-qemu-lora/build/qemu-system-xtensa' \
+	    '$(DESTDIR)$(HULL_LIBEXEC)/esp-qemu/hull/bin/qemu-system-xtensa'
+	install -D -m 0755 '$(BUILD_DIR)/esp-qemu-lora/build-riscv/qemu-system-riscv32' \
+	    '$(DESTDIR)$(HULL_LIBEXEC)/esp-qemu/hull/bin/qemu-system-riscv32'
+	mkdir -p '$(DESTDIR)$(HULL_LIBEXEC)/esp-qemu/qemu/share'
+	cp -R '$(ESP_RELEASE_DIR)/qemu/share/qemu' '$(DESTDIR)$(HULL_LIBEXEC)/esp-qemu/qemu/share/'
+	install -D -m 0644 '$(ESP_RELEASE_DIR)/esp8266-rom.bin' '$(DESTDIR)$(HULL_LIBEXEC)/esp-qemu/esp8266-rom.bin'
 
 # The LM3S6965's and the MPS2 AN385's network firmware, as the
 # ESP32-C3's: NAT and a wire. BOARD, then NAT or WIRE-END.

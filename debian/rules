@@ -29,8 +29,11 @@ HULL_TREE = BUILD_DIR='$(DEB_BUILD_DIR)' ARM64_CC= RISCV64_CC= S390X_CC= ARM_CC=
 
 # hull-nes and hull-apple2, whose RUNPATH is $ORIGIN alone here: the core
 # each links beside it, and no checkout's path in what is shipped.
-# hull-kernel's, the guest kernel, on amd64 alone: its config is x86_64's.
-HULL_KERNEL = $(if $(filter amd64,$(DEB_HOST_ARCH)),kernel)
+# hull-kernel's, the guest kernel, and hull-esp-qemu's emulator, on amd64
+# alone: the kernel's config is x86_64's, and the ROMs' release is pinned
+# for x86_64 (the emulator's tarball fetched beside them is the host's).
+HULL_KERNEL = $(if $(filter amd64,$(DEB_HOST_ARCH)),kernel esp-qemu-lora)
+HULL_ESP    = $(filter amd64,$(DEB_HOST_ARCH))
 
 override_dh_auto_build:
 	$(MAKE) all nss gui hull-nes hull-apple2 hull-genesis hull-32x $(HULL_KERNEL) HULL_NES_BUILD_RPATH= \
@@ -46,6 +49,7 @@ override_dh_auto_install:
 	$(MAKE) install-apple2 DESTDIR=$(CURDIR)/debian/tmp PREFIX=/usr HULL_APPLE2_BUILD_RPATH= \
 	    $(HULL_TREE)
 	$(MAKE) install-genesis DESTDIR=$(CURDIR)/debian/tmp PREFIX=/usr $(HULL_TREE)
+	$(if $(HULL_ESP),$(MAKE) install-esp DESTDIR=$(CURDIR)/debian/tmp PREFIX=/usr $(HULL_TREE))
 
 # dh_auto_clean would run the Makefile's clean, the plain build's objects
 # with it; the package's own tree alone. `make deb` passes -nc and runs
@@ -91,6 +95,10 @@ override_dh_fixperms:
 	# never run here.
 	if [ -d debian/hull-kernel/usr/libexec/hull ]; then \
 		find debian/hull-kernel/usr/libexec/hull -type f -exec chmod 0644 {} +; \
+	fi
+	# The chips' ROMs are read by the emulator, never run.
+	if [ -d debian/hull-esp-qemu/usr/libexec/hull/esp-qemu ]; then \
+		find debian/hull-esp-qemu/usr/libexec/hull/esp-qemu -type f -name '*.bin' -exec chmod 0644 {} +; \
 	fi
 
 # A keeper that cannot start costs limits and no more, and is said: never

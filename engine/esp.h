@@ -14,6 +14,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <unistd.h>
 
 #define HULL_ESP_VERSION "9.2.2-20261109"
 #define HULL_ESP_RELEASE "esp_develop_9.2.2_20261109"
@@ -58,6 +59,52 @@ static inline int hull_esp_dir(char *out, size_t cap)
 	else
 		return -1;
 	return 0;
+}
+
+/* A file of the emulator's, RELATIVE to its directory -- qemu/bin/X, the
+ * release's; hull/bin/X, hull's build; qemu/share/qemu, the chips' ROMs --
+ * into `out`: the user's cache first, where `hull esp fetch` and `make
+ * install-esp-qemu` put them, so that a build of one's own wins; else
+ * beside hull itself, esp-qemu/, where the hull-esp-qemu package puts the
+ * same tree. 0, or -1 where neither has it. */
+static inline int hull_esp_file(const char *relative, char *out, size_t cap)
+{
+	char    dir[4096];
+	char    self[4096];
+	ssize_t n;
+	char   *slash;
+
+	if (hull_esp_dir(dir, sizeof dir) == 0) {
+		snprintf(out, cap, "%.4096s/%s", dir, relative);
+		if (access(out, F_OK) == 0)
+			return 0;
+	}
+	if ((n = readlink("/proc/self/exe", self, sizeof self - 1u)) <= 0)
+		return -1;
+	self[n] = '\0';
+	if ((slash = strrchr(self, '/')) == NULL)
+		return -1;
+	*slash = '\0';
+	snprintf(out, cap, "%.4096s/esp-qemu/%s", self, relative);
+	return access(out, F_OK);
+}
+
+/* The ESP8266's boot ROM the package carries, beside hull: esp-qemu/
+ * esp8266-rom.bin. 0, or -1. */
+static inline int hull_esp8266_packaged_rom(char *out, size_t cap)
+{
+	char    self[4096];
+	ssize_t n = readlink("/proc/self/exe", self, sizeof self - 1u);
+	char   *slash;
+
+	if (n <= 0)
+		return -1;
+	self[n] = '\0';
+	if ((slash = strrchr(self, '/')) == NULL)
+		return -1;
+	*slash = '\0';
+	snprintf(out, cap, "%.4096s/esp-qemu/esp8266-rom.bin", self);
+	return access(out, R_OK);
 }
 
 #endif /* HULL_ENGINE_ESP_H */
