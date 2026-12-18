@@ -405,8 +405,8 @@ console_snapshots nes "$dir/snap.conf" nes "$dir/game/pad.snapshots" "$dir/run-s
 # Its sound logged as it plays, (audio (log ...) (record ...)), tapped off
 # the socket it serves it on: a ROM that sets the APU's first pulse channel
 # to 440 Hz and loops is a tone of about 440 Hz, and the stream is kept. A
-# core of its own, started with ALSA's only device null and SDL's sound a
-# dummy, as hull-nes opens a sound device wherever one opens.
+# machine without a window has SDL's dummy sound from the engine; the core
+# is its own and has ALSA's only device null besides.
 python3 -I - "$dir/game/tone.nes" <<'ROM'
 import sys
 t = round(1789773 / (16 * 440) - 1)

@@ -237,6 +237,17 @@ else
 	echo "apple2_machine_test: no sshd, ssh or hull-gui beside hull: the door not tried"
 fi
 
+# Its speaker logged as it plays, (audio (log ...) (record ...)), tapped off
+# the socket it serves its sound on: the bell an Apple II rings at power-on
+# is a tone near 1 kHz, then silence -- the speaker resting at one level is
+# none. Its sound is SDL's dummy driver's, as a machine without a window's is.
+out=$(run bell "$disks $tuning (audio (log \"bell.log\") (record \"sounds\")) (command \"--frames\" \"120\")")
+check "an Apple II's bell is logged as a tone near 1 kHz" "$(cat "$dir/bell.log" 2>&1)" \
+	'speaker: a tone of (8[5-9][0-9]|9[0-9][0-9]|10[0-4][0-9]) Hz'
+check "and then silence, the speaker at rest" "$(cat "$dir/bell.log" 2>&1)" 'speaker: silence$'
+check "said in its output" "$out" '^hull: audio: [0-9.]+ speaker: begins$'
+check "and its stream kept" "$(ls "$dir/sounds" 2>&1)" '^speaker-001-'
+
 # Snapshots, hull's own subsystem, as every played console has them
 # (console_snapshots.sh): hull-apple2's state in its directory,
 # apple2.snapshots.

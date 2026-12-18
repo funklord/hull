@@ -59,6 +59,7 @@ typedef struct source {
 	unsigned  first_crossing;   /* the window's frames at its first and last */
 	unsigned  last_crossing;
 	int       last_sign;
+	double    resting;                 /* the level it rests at, followed slowly: DC is no sound */
 	/* What was said last, and what two windows running have said since. */
 	int       said_kind;        /* 0 nothing yet, 1 silence, 2 sound */
 	double    said_frequency;
@@ -161,6 +162,7 @@ static void stream_begins(hull_audio_log *l, source *s, long long now)
 	s->window_frames = 0u;
 	s->sum_squares = 0.0;
 	s->crossings = 0u;
+	s->resting = 0.0;
 	s->streams++;
 	snprintf(line, sizeof line, "%.3f %s: begins", (double)s->began_ms / 1000.0, s->name);
 	say_line(l, line);
@@ -257,6 +259,14 @@ static void frame(hull_audio_log *l, source *s, const uint8_t *bytes)
 	for (unsigned c = 0u; c < s->channels; c++)
 		sum += (int16_t)(bytes[2u * c] | bytes[2u * c + 1u] << 8);
 	v = (double)sum / (double)s->channels;
+	/* Measured about where it rests, followed by a one-pole filter of about
+	 * 20 Hz, as a speaker's coupling does: a level held is silence, and a
+	 * square between two levels on one side of nought -- an Apple II's
+	 * speaker toggled -- still crosses its middle. */
+	if (s->frames == 0u)
+		s->resting = v;
+	s->resting += (v - s->resting) * (2.0 * M_PI * 20.0 / (double)(s->rate ? s->rate : 44100u));
+	v -= s->resting;
 	s->sum_squares += v * v;
 	sign = v >= 0.0 ? 1 : -1;
 	/* Across windows too: only a stream's first sample has none before it. */
