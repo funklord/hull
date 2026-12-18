@@ -4,9 +4,11 @@ file system a `version` reading old and a main.py that prints `booted` and
 the version it finds, and where that is old writes the new one beside it and
 renames it over the old -- an update that leaves one or the other whole,
 which is what littlefs promises -- then writes a file `done`, so a cut
-after the rename boots the new. Written by the bare emulator QEMU, typed
+after the rename boots the new. With `fleet` after OUT, for `hull fleet`,
+main.py instead turns the chip's brown-out reset off, as a battery unit's
+firmware might, and prints `up`: a dip then runs the flash away unseen. Written by the bare emulator QEMU, typed
 into MicroPython's prompt a line at a time. Usage: mp_update.py QEMU IMAGE
-OUT. Every wait ends."""
+OUT [fleet]. Every wait ends."""
 import os
 import shutil
 import socket
@@ -15,6 +17,7 @@ import sys
 import time
 
 qemu, image, out = sys.argv[1:4]
+fleet = sys.argv[4:5] == ["fleet"]
 main = """import os
 try:
     v = open('version').read()[:3]
@@ -30,6 +33,11 @@ if v == 'old':
     f.write('updated')
     f.close()
     print('updated')
+"""
+if fleet:
+	main = """import machine
+machine.mem32[0x3ff480d4] = 0
+print('up')
 """
 shutil.copyfile(image, out)
 listening = socket.socket()

@@ -269,6 +269,53 @@ static int one_run(const char *self, const char *conf, const boot *boots, unsign
 	return result;
 }
 
+/* FILE's text with its first machine's (hostname "NAME"), in place of one
+ * already there: a run's own name, by which `hull exec` reaches it. */
+char *hull_cuts_spec_named(const char *text, const char *name, char *why, size_t cap)
+{
+	hull_sexpr_doc   doc;
+	hull_sexpr_form  form, head, item, item_head;
+	hull_sexpr_error error;
+	size_t           length = strlen(text);
+	size_t           at = 0u, drop = 0u;
+	char             insert[200];
+	char            *out;
+	int              found = 0;
+
+	if (hull_sexpr_open(&doc, (const uint8_t *)text, length, HULL_SEXPR_READABLE, &error) != HULL_SEXPR_OK) {
+		snprintf(why, cap, "line %u: %s", error.line, error.reason != NULL ? error.reason : "not read");
+		return NULL;
+	}
+	for (int more = hull_sexpr_first(&doc, &form); more && !found; more = hull_sexpr_next(&doc, &form, &form)) {
+		if (form.kind != HULL_SEXPR_LIST || !hull_sexpr_child(&doc, &form, &head) ||
+		    !hull_sexpr_is(&doc, &head, "machine"))
+			continue;
+		found = 1;
+		at = form.offset + form.extent - 1u;
+		snprintf(insert, sizeof insert, " (hostname \"%s\")", name);
+		for (int m = hull_sexpr_next(&doc, &head, &item); m; m = hull_sexpr_next(&doc, &item, &item))
+			if (item.kind == HULL_SEXPR_LIST && hull_sexpr_child(&doc, &item, &item_head) &&
+			    hull_sexpr_is(&doc, &item_head, "hostname")) {
+				at = item.offset;
+				drop = item.extent;
+				snprintf(insert, sizeof insert, "(hostname \"%s\")", name);
+			}
+	}
+	if (!found) {
+		snprintf(why, cap, "it has no (machine ...)");
+		return NULL;
+	}
+	if ((out = malloc(length - drop + strlen(insert) + 1u)) == NULL) {
+		snprintf(why, cap, "out of memory");
+		return NULL;
+	}
+	memcpy(out, text, at);
+	memcpy(out + at, insert, strlen(insert));
+	memcpy(out + at + strlen(insert), text + at + drop, length - at - drop);
+	out[length - drop + strlen(insert)] = '\0';
+	return out;
+}
+
 uint8_t *hull_cuts_read(const char *file, size_t *length, char *why, size_t cap)
 {
 	uint8_t *data = NULL;

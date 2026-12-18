@@ -61,6 +61,7 @@
 #include "doctor.h"
 #include "groups.h"
 #include "cuts.h"
+#include "fleet.h"
 #include "disk.h"
 #include "export.h"
 #include "hostnet.h"
@@ -213,6 +214,8 @@ static void usage(FILE *out)
 	      "       hull disk write FILE DEVICE|IMAGE\n"
 	      "       hull cuts [-f FILE] --boots NAME PATTERN... [--from N] [--to N] [--every N]\n"
 	      "                 [--before SECONDS] [--after SECONDS] [--logs DIR]\n"
+	      "       hull fleet [-f FILE] --units N --for SECONDS --alive PATTERN [--reset PATTERN]\n"
+	      "                  [--first SEED] [--after SECONDS] [--logs DIR]\n"
 	      "       hull key ID KEY... | hull type ID TEXT | hull screenshot ID FILE\n"
 	      "       hull line NAME [--wait SECONDS]\n"
 	      "       hull board ls POOL | hull board fix NAME\n"
@@ -12554,6 +12557,8 @@ int main(int argc, char **argv)
 		return screenshot_of(argv[2], argv[3]);
 	if (strcmp(command, "cuts") == 0)
 		return hull_cuts(argc, argv);
+	if (strcmp(command, "fleet") == 0)
+		return hull_fleet(argc, argv);
 	if (strcmp(command, "disk") == 0 && argc == 5 && strcmp(argv[2], "write") == 0)
 		return disk_write(argv[3], argv[4]);
 	if (strcmp(command, "media") == 0 && argc == 5 && strcmp(argv[2], "export") == 0)

@@ -688,6 +688,39 @@ open(sys.argv[2], "wb").write(d)' "$root/mp.fw" "$root/mpf.fw"
 			cases=$((cases + 1))
 			fail "the updating MicroPython image could not be made" "$(cat "$root/upd.made")"
 		fi
+		# `hull fleet`: units of a board whose firmware turned its brown-out
+		# reset off, each a life of 30 s, then its supply cycled. Every dip
+		# running the whole flash away, a dip a second, is a dead unit, the
+		# bootloader finding no application; a supply that never dips is a
+		# live one. Each
+		# verdict holds whatever the host's load, which sets how many dips a
+		# life has and not whether one comes.
+		if timeout -k 5 300 python3 -I "$(cd "$(dirname "$0")" && pwd)/board/mp_update.py" "$LORA_QEMU" \
+			"$root/mp.fw" "$root/unit.fw" fleet > "$root/unit.made" 2>&1; then
+			for verdict in dead alive; do
+				case $verdict in
+				dead)  supply='(supply (dip_every "1s") (runaway_percent 100)) (flash (runaway (pages 16384) (from any) (writing garbage)))' ;;
+				alive) supply='' ;;
+				esac
+				printf '(machine (backend pc) (source "image:./unit.fw") (tuning (pc (machine esp32-devkitc) (icount 3) %s)))\n' \
+					"$supply" > "$root/unit.conf"
+				said=$(cd "$root" && XDG_RUNTIME_DIR=$root/run-lora XDG_DATA_HOME=$root/data HULL_ESP_LORA_QEMU=$LORA_QEMU \
+					timeout -k 5 300 "$hull" fleet -f "$root/unit.conf" --units 1 --for 30 --after 30 --alive '^up' 2>&1)
+				status=$?
+				cases=$((cases + 1))
+				case $verdict in
+				dead)  { [ "$status" -eq 1 ] && printf '%s\n' "$said" | grep -q '^unit 1: dead, not up 30 s after' &&
+				         printf '%s\n' "$said" | grep -q '^hull fleet: 1 of 1 units dead'; } ||
+				           fail "hull fleet: a unit whose flash ran away is dead after a power cycle" "$status $said" ;;
+				alive) { [ "$status" -eq 0 ] && printf '%s\n' "$said" | grep -q '^unit 1: alive, up ' &&
+				         printf '%s\n' "$said" | grep -q '^hull fleet: 0 of 1 units dead'; } ||
+				           fail "hull fleet: a unit whose flash held is alive after a power cycle" "$status $said" ;;
+				esac
+			done
+		else
+			cases=$((cases + 1))
+			fail "the fleet's MicroPython image could not be made" "$(cat "$root/unit.made")"
+		fi
 		# The board itself the access point, WPA2, joined from hull's side by
 		# station_password, and a port forwarded to a server on it.
 		printf '(machine (backend pc) (hostname "mpa2") (source "image:./mp.fw") (network nat) (ports (port (host 8099) (guest 80))) (tuning (pc (machine esp32-devkitc) (wifi (station_password "board secret")) (icount 3))))\n' \

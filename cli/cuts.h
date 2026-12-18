@@ -23,4 +23,8 @@ uint8_t *hull_cuts_read(const char *file, size_t *length, char *why, size_t cap)
  * caller. */
 char *hull_cuts_spec_with(const uint8_t *data, size_t length, const char *key_name, long n, char *why, size_t cap);
 
+/* TEXT with its machine's (hostname "NAME"), in place of one already
+ * there; NULL with `why`. Freed by the caller. */
+char *hull_cuts_spec_named(const char *text, const char *name, char *why, size_t cap);
+
 #endif

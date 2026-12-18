@@ -5736,11 +5736,18 @@ static hull_status pc_exec(hull_core *core, hull_machine *m, hull_buf spec, hull
 		const char  *wrong;
 		hull_status  done = HULL_OK;
 
-		if (!flash_cuts(board_named(m->machine_type)))
+		/* `supply cycle`: the power off and on, a battery changed, the
+		 * board starting again from its reset with its flash as it is --
+		 * where damage a dip left in it shows (hull fleet). */
+		if (words[1] != NULL && strcmp(words[1], "cycle") == 0 && words[2] == NULL) {
+			host->log(m->core, 6, "a board's supply cycled by `supply cycle`: it starts again from its reset");
+			if ((wrong = qmp(m, "{\"execute\":\"system_reset\"}\n")) != NULL)
+				done = fail(error, HULL_ERR_RUNTIME, wrong);
+		} else if (!flash_cuts(board_named(m->machine_type)))
 			done = fail(error, HULL_ERR_UNSUPPORTED, "`supply dip` is of an ESP32, C3, C6, S3 or ESP8266 board");
 		else if (words[1] == NULL || strcmp(words[1], "dip") != 0 || words[2] != NULL)
 			done = fail(error, HULL_ERR_RUNTIME, "`supply dip`: the board's supply sags below what its chip "
-			            "works at, now");
+			            "works at, now; `supply cycle`: its power off and on");
 		else if ((wrong = qmp(m, "{\"execute\":\"qom-set\",\"arguments\":{\"path\":\"/machine\","
 		                         "\"property\":\"supply-dip\",\"value\":\"now\"}}\n")) != NULL)
 			done = fail(error, HULL_ERR_RUNTIME, wrong);
