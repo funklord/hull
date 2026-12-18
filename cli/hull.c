@@ -60,6 +60,7 @@
 #include "core.h"
 #include "doctor.h"
 #include "groups.h"
+#include "cuts.h"
 #include "disk.h"
 #include "export.h"
 #include "hostnet.h"
@@ -210,6 +211,8 @@ static void usage(FILE *out)
 	      "       hull media change ID DRIVE [IMAGE]\n"
 	      "       hull snapshot ls FILE | hull snapshot take|restore|delete FILE|ID NAME\n"
 	      "       hull disk write FILE DEVICE|IMAGE\n"
+	      "       hull cuts [-f FILE] --boots NAME PATTERN... [--from N] [--to N] [--every N]\n"
+	      "                 [--before SECONDS] [--after SECONDS] [--logs DIR]\n"
 	      "       hull key ID KEY... | hull type ID TEXT | hull screenshot ID FILE\n"
 	      "       hull line NAME [--wait SECONDS]\n"
 	      "       hull board ls POOL | hull board fix NAME\n"
@@ -12549,6 +12552,8 @@ int main(int argc, char **argv)
 		return line_attach(argv[2], argc == 5 ? strtod(argv[4], NULL) : 1.0);
 	if (strcmp(command, "screenshot") == 0 && argc == 4 && argv[2][0] != '-')
 		return screenshot_of(argv[2], argv[3]);
+	if (strcmp(command, "cuts") == 0)
+		return hull_cuts(argc, argv);
 	if (strcmp(command, "disk") == 0 && argc == 5 && strcmp(argv[2], "write") == 0)
 		return disk_write(argv[3], argv[4]);
 	if (strcmp(command, "media") == 0 && argc == 5 && strcmp(argv[2], "export") == 0)

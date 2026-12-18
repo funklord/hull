@@ -1,0 +1,74 @@
+"""mp_update.py -- an ESP32's MicroPython flash that updates itself at each
+boot, for `hull cuts` (test/board_test.sh): IMAGE copied to OUT, and in its
+file system a `version` reading old and a main.py that prints `booted` and
+the version it finds, and where that is old writes the new one beside it and
+renames it over the old -- an update that leaves one or the other whole,
+which is what littlefs promises -- then writes a file `done`, so a cut
+after the rename boots the new. Written by the bare emulator QEMU, typed
+into MicroPython's prompt a line at a time. Usage: mp_update.py QEMU IMAGE
+OUT. Every wait ends."""
+import os
+import shutil
+import socket
+import subprocess
+import sys
+import time
+
+qemu, image, out = sys.argv[1:4]
+main = """import os
+try:
+    v = open('version').read()[:3]
+except OSError:
+    v = 'gone'
+print('booted', v)
+if v == 'old':
+    f = open('version.new', 'w')
+    f.write('new' + 'n' * 6000)
+    f.close()
+    os.rename('version.new', 'version')
+    f = open('done', 'w')
+    f.write('updated')
+    f.close()
+    print('updated')
+"""
+shutil.copyfile(image, out)
+listening = socket.socket()
+listening.bind(("127.0.0.1", 0))
+port = listening.getsockname()[1]
+listening.close()
+roms = os.path.join(os.path.dirname(os.path.dirname(os.path.dirname(qemu))), "qemu", "share", "qemu")
+emulator = subprocess.Popen([qemu, "-nodefaults", "-no-user-config", "-machine", "esp32", "-display", "none",
+                             "-icount", "shift=3", "-serial", "tcp:127.0.0.1:%d,server=on,wait=off" % port,
+                             "-drive", "file=%s,if=mtd,format=raw" % out, "-L", roms],
+                            stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+try:
+	time.sleep(0.5)
+	line = socket.create_connection(("127.0.0.1", port), timeout=10)
+	line.settimeout(0.2)
+	said = b""
+
+	def wait(token, seconds):
+		global said
+		end = time.monotonic() + seconds
+		while time.monotonic() < end and token not in said:
+			try:
+				said += line.recv(4096)
+			except socket.timeout:
+				pass
+		return token in said
+
+	if not wait(b">>> ", 60):
+		sys.exit("mp_update: no prompt")
+	# Each file closed: littlefs keeps what a file held at its close.
+	for typed in (b"f = open('version', 'w'); f.write('old' + 'o' * 6000); f.close()",
+	              b"f = open('main.py', 'w'); f.write(" + repr(main).encode() + b"); f.close()",
+	              b"import os; print('sizes', [os.stat(n)[6] for n in ('main.py', 'version')])"):
+		said = b""
+		line.sendall(typed + b"\r\n")
+		if not wait(b"\r\n>>> ", 60):
+			sys.exit("mp_update: no answer to " + typed.decode()[:40])
+	if b"sizes [" not in said or b", 6003]" not in said:
+		sys.exit("mp_update: the files are not there: " + said.decode(errors="replace")[-200:])
+finally:
+	emulator.kill()
+	emulator.wait()

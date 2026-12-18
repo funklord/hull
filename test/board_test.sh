@@ -665,6 +665,29 @@ open(sys.argv[2], "wb").write(d)' "$root/mp.fw" "$root/mpf.fw"
 		  grep -aq 'ran away, 4 pages from' "$root/mpd.out"; } ||
 			fail "an ESP32's supply dip, caught by its brown-out reset and then, with that off, running its flash away" \
 			     "$(grep -a 'supply\|ran away\|rst:' "$root/mpd.out")"
+		# `hull cuts`: an update by MicroPython at each boot -- a file written
+		# beside the old and renamed over it, then a file `done` -- the power
+		# cut in operations 99, 101 and 103, and what each booted. The rename
+		# is the update's 100th operation: a cut in it or before boots the
+		# old, one after it the new, and there is no 105th.
+		if timeout -k 5 300 python3 -I "$(cd "$(dirname "$0")" && pwd)/board/mp_update.py" "$LORA_QEMU" \
+			"$root/mp.fw" "$root/upd.fw" > "$root/upd.made" 2>&1; then
+			printf '(machine (backend pc) (source "image:./upd.fw") (tuning (pc (machine esp32-devkitc) (icount 3) (seed 1))))\n' \
+				> "$root/upd.conf"
+			said=$(cd "$root" && XDG_RUNTIME_DIR=$root/run-lora XDG_DATA_HOME=$root/data HULL_ESP_LORA_QEMU=$LORA_QEMU \
+				timeout -k 5 900 "$hull" cuts -f "$root/upd.conf" --boots old 'booted old' --boots new 'booted new' \
+				--from 99 --every 2 --before 60 2>&1)
+			cases=$((cases + 1))
+			{ printf '%s\n' "$said" | grep -q '^cut 99: old$' &&
+			  printf '%s\n' "$said" | grep -q '^cut 101: new$' &&
+			  printf '%s\n' "$said" | grep -q '^cut 105: no such operation within 60 s' &&
+			  printf '%s\n' "$said" | grep -q '^hull cuts: 99 to 103: old 1, new 2, nothing 0$' &&
+			  ! ls "$root"/.upd.conf.cut-* > /dev/null 2>&1; } ||
+				fail "hull cuts: an update cut before its rename boots the old, after it the new" "$said"
+		else
+			cases=$((cases + 1))
+			fail "the updating MicroPython image could not be made" "$(cat "$root/upd.made")"
+		fi
 		# The board itself the access point, WPA2, joined from hull's side by
 		# station_password, and a port forwarded to a server on it.
 		printf '(machine (backend pc) (hostname "mpa2") (source "image:./mp.fw") (network nat) (ports (port (host 8099) (guest 80))) (tuning (pc (machine esp32-devkitc) (wifi (station_password "board secret")) (icount 3))))\n' \
