@@ -2937,8 +2937,8 @@ static int refused(const char *pool, const hull_pool *p, want *w, const char *cl
 		return 1;
 	}
 	if (total == 0u && w->kind == WANT_SOFTWARE && hosts > 0u) {
-		snprintf(why, cap, "pool %s is of hosts, and a run is sent to one by `hull run` of one "
-		         "machine, named where the file has several", pool);
+		snprintf(why, cap, "pool %s is of hosts, and a run is sent to one by `hull run`, a file "
+		         "of machines whole where each names that pool", pool);
 		return 1;
 	}
 	if (total == 0u && w->kind == WANT_SOFTWARE) {

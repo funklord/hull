@@ -972,7 +972,8 @@ hull: pool farm placed the run on nas.2, ssh://nas
 - A host without what the run's `(needs (commands "clang"))` names, or one
   that does not answer, is passed over for the next; where none has it the
   run ends 69 and says so. A workload's own 69 is its own, and not run again.
-- A file of several machines is not placed: name one, `hull run -f FILE NAME`.
+- A file of several machines goes to one host whole, as long as each of them
+  names the pool; `hull run -f FILE NAME` places one of them alone.
 - `hull pool host farm nas ssh://nas --capacity 4` puts a host in a pool, or
   changes it, and `hull pool remove farm nas` takes it out; the rest of
   `pools.conf`, comments included, stays as you wrote it. hull-gui's Pools

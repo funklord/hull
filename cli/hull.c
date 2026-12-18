@@ -7278,8 +7278,9 @@ static int reserve(int argc, char **argv)
 }
 
 /* The (pool ...) of the machine `name` of the spec in `file`, or of its one
- * machine where `name` is NULL: malloc'd, or NULL for none. */
-static char *spec_pool(const char *file, const char *name)
+ * machine where `name` is NULL, or of every machine of its (machines ...):
+ * malloc'd, or NULL for none. Where those name more than one, `*mixed`. */
+static char *spec_pool(const char *file, const char *name, int *mixed)
 {
 	size_t          length = 0u;
 	uint8_t        *data = spec_text(file, &length);
@@ -7288,12 +7289,29 @@ static char *spec_pool(const char *file, const char *name)
 	hull_sexpr_form machine;
 	char           *pool = NULL;
 
+	*mixed = 0;
 	if (data != NULL && hull_spec_open(&spec, data, length, &error) == HULL_SPEC_OK) {
 		if (spec.has_machine && name == NULL)
 			pool = spec_text_of(&spec, &spec.machine, "pool");
 		else if (spec.has_machines && name != NULL &&
 		         hull_spec_find(&spec, &spec.machines, name, &machine))
 			pool = spec_text_of(&spec, &machine, "pool");
+		else if (spec.has_machines && name == NULL) {
+			int first = 1;
+
+			hull_sexpr_child(&spec.doc, &spec.machines, &machine);
+			while (hull_sexpr_next(&spec.doc, &machine, &machine)) {
+				char *its = spec_text_of(&spec, &machine, "pool");
+
+				if (first)
+					pool = its, its = NULL;
+				else if ((pool == NULL) != (its == NULL) ||
+				         (pool != NULL && strcmp(pool, its) != 0))
+					*mixed = 1;
+				first = 0;
+				free(its);
+			}
+		}
 	}
 	free(data);
 	return pool;
@@ -7313,7 +7331,8 @@ static char *spec_pool(const char *file, const char *name)
 static int place_run(const options *o, const char *name)
 {
 	static hull_pool   p;
-	char              *pool = spec_pool(o->file, name);
+	int                mixed = 0;
+	char              *pool = spec_pool(o->file, name, &mixed);
 	const hull_member *host = NULL;
 	unsigned           hosts = 0u;
 	char               why[300];
@@ -7328,6 +7347,14 @@ static int place_run(const options *o, const char *name)
 	if (hosts == 0u) {
 		free(pool);
 		return 0;
+	}
+	/* A file of machines goes to one host whole, its segments being one
+	 * host's: so they name the one pool, or the run is refused. */
+	if (mixed) {
+		fprintf(stderr, "hull: pool %s is of hosts, and a file of machines goes to one of them whole: "
+		        "every machine of it names that pool\n", pool);
+		free(pool);
+		return 125;
 	}
 	/* The line is this host's core, whichever host the last place was. */
 	remote_given = 0;

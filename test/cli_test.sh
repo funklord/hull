@@ -4120,9 +4120,13 @@ cmp -s "$root/pools.before" "$root/home/.config/hull/pools.conf" ||
 expect 1 'one word' "$hull" pool host thosts 'a b' local
 expect 1 'ssh://' "$hull" pool host thosts h3 ftp://h3
 expect 1 'pool thosts has no member h9' "$hull" pool remove thosts h9
-printf '(machines (one (source "dir:./rootfs") (backend chroot) (pool "thosts") (command "/probe" "say" "x")))\n' > "$root/hmany.conf"
-expect 125 'pool thosts is of hosts, and a run is sent to one by .hull run. of one machine' \
-	sh -c 'cd / && exec "$0" run -f "$1"' "$hull_abs" "$root/hmany.conf"
+# A file of machines in it goes to one host whole, its segments being one
+# host's; one whose machines name different pools is refused.
+printf '(machines (one (source "dir:./rootfs") (backend chroot) (pool "thosts") (command "/probe" "say" "x"))\n  (two (source "dir:./rootfs") (backend chroot) (pool "thosts") (command "/probe" "say" "y")))\n' > "$root/hmany.conf"
+expect 0 '^two \| y$' sh -c 'cd / && exec "$0" run -f "$1"' "$hull_abs" "$root/hmany.conf"
+printf '(machines (one (source "dir:./rootfs") (backend chroot) (pool "thosts") (command "/probe" "say" "x"))\n  (two (source "dir:./rootfs") (backend chroot) (command "/probe" "say" "y")))\n' > "$root/hmixed.conf"
+expect 125 'a file of machines goes to one of them whole: every machine of it names that pool' \
+	sh -c 'cd / && exec "$0" run -f "$1"' "$hull_abs" "$root/hmixed.conf"
 tries=0
 while "$hull" ps 2>/dev/null | grep -Eq '^hp1 .* running$' && [ "$tries" -lt 40 ]; do
 	tries=$((tries + 1))
