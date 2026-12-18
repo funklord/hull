@@ -1537,6 +1537,7 @@ typedef struct svc {
 	char ulimit_name[32];  /* the name a nested soft: or hard: is under */
 	char ulimit_soft[32];
 	int  read_only;        /* from read_only: */
+	int  no_new_privs;     /* from security_opt: no-new-privileges */
 	hull_build_arg build_arg[HULL_MAX_BUILD_ARGS];
 	unsigned build_arg_count;
 	int  args_indent;      /* where build's args: key is, or -1 */
@@ -2299,7 +2300,8 @@ static void svc_flush(svc *s, sb *out)
 		sb_str(out, ")");
 	}
 	if (s->read_only)
-		sb_str(out, " (security (readonly_root true))");
+		sb_str(out, s->no_new_privs ? " (security (readonly_root true))" :
+		                              " (security (readonly_root true) (no_new_privs false))");
 	if (s->arch[0] != '\0') {
 		sb_str(out, " (arch ");
 		sb_str(out, s->arch);
@@ -2394,6 +2396,11 @@ static void svc_flush(svc *s, sb *out)
 		         total < 1000 ? 1 : (total + 999) / 1000);
 		sb_str(out, text);
 	}
+	/* Docker sets no_new_privs only where a file asks, and an image counts on
+	 * that: pgAdmin's binds its port by a file capability, sudo and ping by
+	 * setuid. In the machine's user namespace neither reaches the host. */
+	if (!s->read_only && !s->no_new_privs)
+		sb_str(out, "\n    (security (no_new_privs false))");
 	sb_add(out, s->notes.data ? s->notes.data : "", s->notes.len);
 	sb_str(out, "\n  )");
 	svc_reset(s);
@@ -3516,10 +3523,13 @@ static void compose_device(svc *s, char *spec)
 	sb_quoted(&s->devices, spec);
 }
 
-/* no-new-privileges is what every machine has; the rest is docker's. */
+/* no-new-privileges asked for, as a machine has it unless told; the rest is
+ * docker's. */
 static void compose_security_opt(svc *s, const char *word)
 {
-	if (strcmp(word, "no-new-privileges:true") != 0 && strcmp(word, "no-new-privileges") != 0)
+	if (strcmp(word, "no-new-privileges:true") == 0 || strcmp(word, "no-new-privileges") == 0)
+		s->no_new_privs = 1;
+	else if (strcmp(word, "no-new-privileges:false") != 0)
 		svc_note(s, "security_opt not translated", word);
 }
 

@@ -369,7 +369,13 @@ services:
     tmpfs: /cache
     privileged: true
 COMPOSE
-expect 0 '\(security \(readonly_root true\)\) \(tmpfs "/run" "/tmp:size=64M"\)' "$hull" import "$dir/vars/ro.yaml"
+expect 0 '\(security \(readonly_root true\) \(no_new_privs false\)\) \(tmpfs "/run" "/tmp:size=64M"\)' "$hull" import "$dir/vars/ro.yaml"
+# no_new_privs as Docker has it: set where the file asks, and not otherwise.
+printf 'services:\n  plain:\n    image: alpine\n  asks:\n    image: alpine\n    security_opt: [no-new-privileges:true]\n' > "$dir/vars/nnp.yaml"
+expect 0 '^    \(security \(no_new_privs false\)\)$' "$hull" import "$dir/vars/nnp.yaml"
+cases=$((cases + 1))
+[ "$("$hull" import "$dir/vars/nnp.yaml" | grep -c no_new_privs)" = 1 ] ||
+	fail "no_new_privs is set where the file asks, and not otherwise" "$("$hull" import "$dir/vars/nnp.yaml")"
 expect 0 '\(tmpfs "/cache"\)' "$hull" import "$dir/vars/ro.yaml"
 expect 0 '; tmpfs option not translated: mode=1770' "$hull" import "$dir/vars/ro.yaml"
 expect 0 '; privileged not translated: true' "$hull" import "$dir/vars/ro.yaml"
