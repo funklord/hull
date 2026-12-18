@@ -5,13 +5,15 @@ Maintainer: Nabeel Sowan <nabeel@vibes.se>
 Homepage: https://github.com/funklord/hull
 Build-Depends: debhelper-compat (= 13), python3, situc (>= 1.01), gcc, make, libssl-dev, zlib1g-dev,
  libzstd-dev, liblzma-dev, qt6-base-dev, qmake6, g++, libgio-2.0-dev, libegl-dev, clang, libsdl2-dev,
- libasound2-dev, cmake, xxd, libyaml-dev
+ libasound2-dev, cmake, xxd, libyaml-dev,
+ bc [amd64], bison [amd64], flex [amd64], libelf-dev [amd64], kmod [amd64], curl [amd64], xz-utils [amd64],
+ patch [amd64]
 Rules-Requires-Root: no
 
 Package: hull
 Architecture: any
 Depends: ${shlibs:Depends}, ${misc:Depends}, procps
-Recommends: qemu-system-x86, qemu-utils, passt, uidmap, virtiofsd
+Recommends: qemu-system-x86, qemu-utils, passt, uidmap, virtiofsd, hull-kernel
 Suggests: hull-gui
 Description: runs one machine spec as a container, a VM or an emulation
  hull reads a machine from a plain hull.conf beside the directory it runs,
@@ -23,8 +25,8 @@ Description: runs one machine spec as a container, a VM or an emulation
  .
  This package carries hull, its guest agent for the host's architecture
  and the NSS module that names machines, which /etc/nsswitch.conf must
- list to be used. hull's own guest kernel is `make kernel`'s and is not
- packaged: a vm boots the host's kernel until it is built.
+ list to be used. hull's own guest kernel is hull-kernel's: without it a
+ vm boots the host's kernel.
 
 Package: hull-gui
 Architecture: any
@@ -85,3 +87,17 @@ Description: Mega Drive for hull, driven a frame or an instruction at a time
  .
  Genesis Plus GX and PicoDrive are linked in, unmodified, each under its
  own terms: not to be sold or used in a commercial product or activity.
+
+Package: hull-kernel
+Architecture: amd64
+Depends: hull (= ${binary:Version}), ${misc:Depends}
+Description: hull's own Linux kernel for the machines it runs, not the host
+ hull-kernel is the kernel a hull vm boots in place of the host's: a small
+ Linux, every driver a vm boots with built in, booted in about a second,
+ under KVM as a microvm entered directly. It carries what hull's machines
+ test that a distribution's kernel lacks or has elsewhere: phram patched to
+ be a raw flash for UBI, with NAND pages, bad blocks, bit flips and a power
+ cut at a given program or erase; the virtio GPIO and I2C drivers; the
+ virtio sound card, for the audio log; mac80211_hwsim radios, and the rest
+ as modules. It is installed beside hull, which finds it there. It is never
+ the host's kernel: nothing here boots the machine it is installed on.

@@ -1174,7 +1174,7 @@ uninstall:
 DEB_DIR       ?= $(BUILD_DIR)/deb
 DEB_BUILD_DIR ?= build-deb
 DEB_PACKAGES   = hull hull-dbgsym hull-gui hull-gui-dbgsym hull-nes hull-nes-dbgsym \
-                 hull-apple2 hull-apple2-dbgsym hull-genesis hull-genesis-dbgsym
+                 hull-apple2 hull-apple2-dbgsym hull-genesis hull-genesis-dbgsym hull-kernel
 
 # debian/files, which dpkg-buildpackage appends to, would list every earlier
 # build's packages; DEB_DIR keeps this version's alone, an earlier one's
@@ -1199,6 +1199,10 @@ deb:
 	dpkg-deb -x '$(DEB_DIR)'/hull-nes_$(VERSION)_*.deb "$$check" && \
 	dpkg-deb -x '$(DEB_DIR)'/hull-apple2_$(VERSION)_*.deb "$$check" && \
 	dpkg-deb -x '$(DEB_DIR)'/hull-genesis_$(VERSION)_*.deb "$$check" && \
+	{ ! ls '$(DEB_DIR)'/hull-kernel_$(VERSION)_*.deb > /dev/null 2>&1 || \
+	  { dpkg-deb -c '$(DEB_DIR)'/hull-kernel_$(VERSION)_*.deb | grep -q 'usr/libexec/hull/vmlinuz-hull$$' && \
+	    dpkg-deb -c '$(DEB_DIR)'/hull-kernel_$(VERSION)_*.deb | grep -q 'modules-hull/lib/modules/.*/modules.dep$$'; } || \
+	  { echo "deb: hull-kernel lacks vmlinuz-hull or its modules" >&2; exit 1; }; } && \
 	for p in hull hull-gui hull-nes hull-apple2 hull-genesis hull-32x; do \
 		said=$$(QT_QPA_PLATFORM=offscreen timeout 20 "$$check/usr/libexec/hull/$$p" --version | head -n 1); \
 		case $$said in "$$p $(VERSION)"|"$$p $(VERSION) ("*) ;; *) false ;; esac || \

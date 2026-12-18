@@ -29,9 +29,12 @@ HULL_TREE = BUILD_DIR='$(DEB_BUILD_DIR)' ARM64_CC= RISCV64_CC= S390X_CC= ARM_CC=
 
 # hull-nes and hull-apple2, whose RUNPATH is $ORIGIN alone here: the core
 # each links beside it, and no checkout's path in what is shipped.
+# hull-kernel's, the guest kernel, on amd64 alone: its config is x86_64's.
+HULL_KERNEL = $(if $(filter amd64,$(DEB_HOST_ARCH)),kernel)
+
 override_dh_auto_build:
-	$(MAKE) all nss gui hull-nes hull-apple2 hull-genesis hull-32x HULL_NES_BUILD_RPATH= HULL_APPLE2_BUILD_RPATH= \
-	    $(HULL_TREE)
+	$(MAKE) all nss gui hull-nes hull-apple2 hull-genesis hull-32x $(HULL_KERNEL) HULL_NES_BUILD_RPATH= \
+	    HULL_APPLE2_BUILD_RPATH= $(HULL_TREE)
 
 override_dh_auto_install:
 	$(MAKE) install DESTDIR=$(CURDIR)/debian/tmp PREFIX=/usr $(HULL_TREE)
@@ -70,7 +73,13 @@ override_dh_clean:
 # MesenCore.so Mesen's makefile builds with no debug information; it only
 # compacts what dh_strip keeps, so hull-nes's is kept as it is.
 override_dh_dwz:
-	dh_dwz -Nhull-nes
+	dh_dwz -Nhull-nes -Nhull-kernel
+
+# hull-kernel's vmlinux-hull and modules are stripped as they are built,
+# and a guest's kernel is no program of this host's: nothing to strip, and
+# no -dbgsym of it.
+override_dh_strip:
+	dh_strip -Nhull-kernel
 
 # dh_fixperms makes what is under usr/libexec executable; the cores the
 # players load are libraries, not programs.
@@ -78,6 +87,11 @@ override_dh_fixperms:
 	dh_fixperms
 	chmod 0644 debian/hull-nes/usr/libexec/hull/MesenCore.so \
 	    debian/hull-apple2/usr/libexec/hull/applewin_libretro.so
+	# A guest's kernel and its modules are read by qemu and the guest,
+	# never run here.
+	if [ -d debian/hull-kernel/usr/libexec/hull ]; then \
+		find debian/hull-kernel/usr/libexec/hull -type f -exec chmod 0644 {} +; \
+	fi
 
 # A keeper that cannot start costs limits and no more, and is said: never
 # a failed install.

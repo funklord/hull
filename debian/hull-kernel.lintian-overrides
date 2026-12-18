@@ -1,0 +1,3 @@
+# vmlinux-hull is a Linux kernel, an ELF qemu enters directly (PVH) as a
+# hull vm's kernel: static by nature, and not a program of this host.
+hull-kernel: statically-linked-binary [usr/libexec/hull/vmlinux-hull]
