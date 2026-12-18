@@ -596,6 +596,40 @@ open(sys.argv[2], "wb").write(img + b"\xff" * (4 * 1024 * 1024 - len(img)))' "$m
 			fail "an ESP32 running MicroPython did not join the WiFi and get an address" "$said"
 		joins_wpa mpw heltec-wifi-lora-32 mp.fw
 		reads_buses mpb2 esp32-devkitc mp.fw 21 22 25,26
+		# Its flash damaged from power-on, (flash (worn 610) (flips 600x4)):
+		# the zeroed sector 600 comes up with four bits set, the worn 610's
+		# erase leaves bits clear and its write bits set, 620 is sound; and
+		# `flash runaway 20` programs on from the page last written.
+		python3 -I -c '
+import sys
+d = bytearray(open(sys.argv[1], "rb").read())
+d[600 * 4096:601 * 4096] = bytes(4096)
+open(sys.argv[2], "wb").write(d)' "$root/mp.fw" "$root/mpf.fw"
+		printf '(machine (backend pc) (hostname "mpf") (source "image:./mpf.fw") (tuning (pc (machine esp32-devkitc) (icount 3) (flash (worn 610) (flips 600x4)))))\n' \
+			> "$root/mpf.conf"
+		(cd "$root" && XDG_RUNTIME_DIR=$root/run-lora XDG_DATA_HOME=$root/data HULL_ESP_LORA_QEMU=$LORA_QEMU \
+			exec timeout -k 2 200 "$hull" run -f "$root/mpf.conf" > "$root/mpf.out" 2>&1) &
+		runner=$!
+		tries=0
+		until grep -aq 'MicroPython v' "$root/mpf.out" 2> /dev/null || [ "$tries" -ge 120 ]; do
+			tries=$((tries + 1))
+			sleep 0.5
+		done
+		sleep 2
+		said=$(XDG_RUNTIME_DIR=$root/run-lora timeout 150 python3 -I "$(cd "$(dirname "$0")" && pwd)/board/mp_flash.py" \
+			"$hull" mpf "$root/mpf.out" 600 610 620 2>&1)
+		XDG_RUNTIME_DIR=$root/run-lora timeout 30 "$hull" stop mpf > /dev/null 2>&1
+		wait "$runner"
+		cases=$((cases + 1))
+		erased=$(printf '%s\n' "$said" | sed -n 's/^worn erased //p')
+		written=$(printf '%s\n' "$said" | sed -n 's/^worn written //p')
+		{ printf '%s\n' "$said" | grep -qx 'flipped 4' && printf '%s\n' "$said" | grep -qx 'good written 4096' &&
+		  [ "${erased:-x}" -ge 1000 ] 2> /dev/null && [ "$erased" -lt 4096 ] &&
+		  [ "${written:-x}" -ge 1000 ] 2> /dev/null && [ "$written" -lt 4096 ] &&
+		  printf '%s\n' "$said" | grep -qx 'runaway 0 16 1024' &&
+		  grep -aq 'ran away, 20 pages from' "$root/mpf.out" &&
+		  grep -aq 'block 600 came up with 4 of 4 bits flipped' "$root/mpf.out"; } ||
+			fail "an ESP32's flash with a worn sector and lost bits, as MicroPython reads it" "$said"
 		# The board itself the access point, WPA2, joined from hull's side by
 		# station_password, and a port forwarded to a server on it.
 		printf '(machine (backend pc) (hostname "mpa2") (source "image:./mp.fw") (network nat) (ports (port (host 8099) (guest 80))) (tuning (pc (machine esp32-devkitc) (wifi (station_password "board secret")) (icount 3))))\n' \

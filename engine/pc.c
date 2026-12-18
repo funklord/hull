@@ -203,6 +203,7 @@ struct hull_machine {
 	i2c_part        i2c[I2C_MAX];   /* what a board has on its bus */
 	unsigned        i2c_count;
 	long            power_cut;      /* (power_cut N): the flash operation the power goes in, or 0 */
+	char            flash_faults[1100];  /* (flash ...), as the machine's flash-faults, or "" */
 	char           *lora;           /* (tuning (pc (lora NAME))): the air its radio is on */
 	char           *smc;            /* (tuning (pc (smc PATH))): the file holding Apple's SMC key */
 	char            osk[65];        /* and the key, read from it as the machine starts */
@@ -938,7 +939,8 @@ static int prepare_state(hull_machine *m)
 		         "SX1276: `make esp-qemu-lora install-esp-qemu` in its source\n");
 		return -1;
 	}
-	if ((m->i2c_count > 0u || m->power_cut > 0) && b != NULL && esp_own_emulator(b, from, sizeof from) != 0) {
+	if ((m->i2c_count > 0u || m->power_cut > 0 || m->flash_faults[0] != '\0') && b != NULL &&
+	    esp_own_emulator(b, from, sizeof from) != 0) {
 		snprintf(m->why, sizeof m->why, "(i2c ...) and (power_cut N) need hull's own build of Espressif's qemu: "
 		         "`make esp-qemu-lora install-esp-qemu` in its source\n");
 		return -1;
@@ -1847,6 +1849,59 @@ static const char *read_door(hull_machine *m, const hull_sexpr_doc *doc)
 	return fclose(conf) == 0 ? NULL : "(ssh true): the door's configuration cannot be written";
 }
 
+/* (tuning (pc (flash (worn 3 5) (flips 600x4 601)))) as Espressif's qemu
+ * built by hull takes it, the machine's flash-faults: worn:3/5;flips:600x4/601.
+ * "" where there is none. 0 where it does not fit. */
+static int flash_faults_of(const hull_sexpr_doc *doc, const hull_sexpr_form *pc, char *out, size_t cap)
+{
+	static const char *const keys[] = { "worn", "flips" };
+	hull_sexpr_form          flash;
+	size_t                   at = 0u;
+
+	out[0] = '\0';
+	if (!hull_access_find(doc, pc, "flash", &flash))
+		return 1;
+	for (size_t k = 0u; k < sizeof keys / sizeof keys[0]; k++) {
+		hull_sexpr_form entry;
+		hull_sexpr_form item;
+		const char     *between = ":";
+
+		if (!hull_access_find(doc, &flash, keys[k], &entry) || !hull_sexpr_child(doc, &entry, &item))
+			continue;
+		at += (size_t)snprintf(out + at, cap > at ? cap - at : 0u, "%s%s", at > 0u ? ";" : "", keys[k]);
+		while (hull_sexpr_next(doc, &item, &item)) {
+			char   value[24];
+			size_t n = 0u;
+
+			if (hull_sexpr_value(doc, &item, (uint8_t *)value, sizeof value - 1u, &n) != HULL_SEXPR_OK)
+				return 0;
+			value[n] = '\0';
+			at += (size_t)snprintf(out + at, cap > at ? cap - at : 0u, "%s%s", between, value);
+			between = "/";
+		}
+		if (at >= cap)
+			return 0;
+	}
+	{
+		hull_sexpr_form runaway;
+
+		if (hull_access_find(doc, &flash, "runaway", &runaway)) {
+			char *pages = hull_access_value(doc, &runaway, "pages");
+			char *from = hull_access_value(doc, &runaway, "from");
+			char *writing = hull_access_value(doc, &runaway, "writing");
+
+			at += (size_t)snprintf(out + at, cap > at ? cap - at : 0u, "%scut-runaway:%s%s%s",
+			                       at > 0u ? ";" : "", pages != NULL ? pages : "1",
+			                       from != NULL && strcmp(from, "any") == 0 ? ":any" : "",
+			                       writing != NULL && strcmp(writing, "garbage") == 0 ? ":garbage" : "");
+			free(pages);
+			free(from);
+			free(writing);
+		}
+	}
+	return at < cap;
+}
+
 /* Whether a power cut within a flash operation can be had of the board. */
 static int flash_cuts(const board *b)
 {
@@ -2074,6 +2129,8 @@ static const char *read_plan(hull_machine *m, const hull_sexpr_doc *doc,
 					m->power_cut = cut != NULL ? strtol(cut, NULL, 10) : 0;
 					free(cut);
 				}
+				if (!flash_faults_of(doc, &pc, m->flash_faults, sizeof m->flash_faults))
+					return "(flash ...) says more than a board's flash can be told";
 				if (m->icount > 10)
 					return "(icount N) is 0 to 10, an instruction 2^N ns long";
 			}
@@ -2128,6 +2185,8 @@ static const char *read_plan(hull_machine *m, const hull_sexpr_doc *doc,
 
 		if ((m->initrd != NULL || m->append != NULL) && !malta)
 			return "(initrd ...) and (append ...) are a Linux's on a malta, its kernel the image: source";
+		if (m->flash_faults[0] != '\0' && !flash_cuts(b))
+			return "(flash ...) is of an ESP32's, C3's, C6's, S3's or ESP8266's flash";
 		if (m->power_cut > 0 && !flash_cuts(b))
 			return "(power_cut N) is of an ESP32's, C3's, C6's, S3's or ESP8266's flash, and a NAND's in (media ...)";
 		if (m->icount >= 0 && (b == NULL || strcmp(b->emulator, "ucsim_51") == 0))
@@ -2322,6 +2381,7 @@ static void exec_board(const hull_machine *m, const board *b)
 	char  wifi_file[4500];
 	char  icount[24];
 	char  cut[40];
+	char  faults[1200];
 	char  memory[24];
 	char  emulator[4200];
 	char  rom[4200];
@@ -2332,7 +2392,7 @@ static void exec_board(const hull_machine *m, const board *b)
 	char  serial2[48];
 	char  boot_rom[4400];
 	char  parts[40u + I2C_MAX * 64u];
-	char *argv[56];
+	char *argv[80];   /* more than every branch below can add together */
 	int   n = 0;
 	int   monitor_fd;
 	int   wifi = m->nic != NULL && strcmp(m->nic, "wifi") == 0;
@@ -2439,6 +2499,13 @@ static void exec_board(const hull_machine *m, const board *b)
 		snprintf(cut, sizeof cut, "flash-cut=%ld", m->power_cut);
 		argv[n++] = "-machine";
 		argv[n++] = cut;
+	}
+	/* What is wrong with its flash from power-on: one value, its parts by
+	 * ';' and '/', which qemu's -machine reads with no comma in it. */
+	if (m->flash_faults[0] != '\0') {
+		snprintf(faults, sizeof faults, "flash-faults=%s", m->flash_faults);
+		argv[n++] = "-machine";
+		argv[n++] = faults;
 	}
 	if (m->icount >= 0) {
 		snprintf(icount, sizeof icount, "shift=%d", m->icount);
@@ -5404,6 +5471,42 @@ static hull_status pc_exec(hull_core *core, hull_machine *m, hull_buf spec, hull
 			free(words[i]);
 		return done == HULL_OK ? finished_stream(core, m, out, error) : done;
 	}
+	/* `flash runaway PAGES [any] [garbage]`: the board's flash programs by
+	 * itself now, as in a brownout its reset did not catch -- PAGES pages
+	 * from the page it last programmed, or any, with that page's bytes or
+	 * garbage. */
+	if (words[0] != NULL && strcmp(words[0], "flash") == 0) {
+		char        *end = NULL;
+		long         pages = words[1] != NULL && words[2] != NULL ? strtol(words[2], &end, 10) : 0;
+		int          any = 0;
+		int          garbage = 0;
+		int          wrong_word = 0;
+		char         command[200];
+		const char  *wrong;
+		hull_status  done = HULL_OK;
+
+		for (unsigned i = 3u; i < count && words[i] != NULL; i++) {
+			any |= strcmp(words[i], "any") == 0;
+			garbage |= strcmp(words[i], "garbage") == 0;
+			wrong_word |= strcmp(words[i], "any") != 0 && strcmp(words[i], "garbage") != 0;
+		}
+		snprintf(command, sizeof command, "{\"execute\":\"qom-set\",\"arguments\":{\"path\":"
+		         "\"/machine\",\"property\":\"flash-runaway\",\"value\":\"%ld%s%s\"}}\n", pages,
+		         any ? ":any" : "", garbage ? ":garbage" : "");
+		if (!flash_cuts(board_named(m->machine_type)))
+			done = fail(error, HULL_ERR_UNSUPPORTED, "`flash runaway` is of the flash of an ESP32, C3, C6, S3 or "
+			            "ESP8266");
+		else if (words[1] == NULL || strcmp(words[1], "runaway") != 0 || end == words[2] || end == NULL ||
+		         *end != '\0' || pages < 1 || pages > 1000000L || wrong_word)
+			done = fail(error, HULL_ERR_RUNTIME, "`flash runaway PAGES [any] [garbage]`: the flash programs "
+			            "PAGES pages by itself now, from the page it last programmed or any, with its bytes "
+			            "or garbage");
+		else if ((wrong = qmp(m, command)) != NULL)
+			done = fail(error, HULL_ERR_RUNTIME, wrong);
+		for (unsigned i = 0u; i < count; i++)
+			free(words[i]);
+		return done == HULL_OK ? finished_stream(core, m, out, error) : done;
+	}
 	/* `adc N LEVEL`, 0 to 4095: what an input of the ADC converts to. */
 	if (words[0] != NULL && strcmp(words[0], "adc") == 0) {
 		hull_status done = drive_adc(m, words[1], words[2], error);
@@ -5830,6 +5933,10 @@ static const hull_cap_entry entries[] = {
 	  "a TPM 2.0 in software, swtpm's, CRB on q35 and TIS on pc", NULL },
 	{ "pc.initrd.path", HULL_SUP_NATIVE, "a malta's, with a Linux kernel its image: source", NULL },
 	{ "pc.append.path", HULL_SUP_NATIVE, "that kernel's command line", NULL },
+	{ "pc.flash",       HULL_SUP_EMULATED,
+	  "what is wrong with an ESP board's flash from power-on: (worn ...) sectors whose erase leaves bits clear "
+	  "and whose program leaves bits set, (flips ...) sectors with bits lost while it was off; as the chip "
+	  "would, whatever reads or writes it", NULL },
 	{ "pc.power_cut",   HULL_SUP_EMULATED,
 	  "the power goes in the middle of that program or erase of the board's flash, each bit of it changed "
 	  "already or not, and comes back: the board starts again from its reset", NULL },

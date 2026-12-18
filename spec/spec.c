@@ -410,6 +410,26 @@ static const char *block_number(const uint8_t *text, uint32_t length)
 	return length == 0u || length > 9u ? "must be an erase block's number, from 0" : NULL;
 }
 
+/* A block whose bits a board's flash lost while it was off: BLOCK, one
+ * bit, or BLOCKxCOUNT. */
+static const char *flipped_block(const uint8_t *text, uint32_t length)
+{
+	uint32_t i = 0u;
+	uint32_t digits = 0u;
+
+	while (i < length && is_digit(text[i]))
+		i++;
+	if (i == 0u || i > 9u)
+		return "must be a block's number, or BLOCKxCOUNT, 600x4";
+	if (i == length)
+		return NULL;
+	if (text[i] != 'x')
+		return "must be a block's number, or BLOCKxCOUNT, 600x4";
+	for (i++; i < length && is_digit(text[i]); i++)
+		digits++;
+	return i == length && digits > 0u && digits <= 6u ? NULL : "must be a block's number, or BLOCKxCOUNT, 600x4";
+}
+
 /* A disk's ATA IDENTIFY text: printable ASCII, of at most `most`
  * characters, a backslash's escape counted as the one it stands for. */
 static const char *identify_text(const uint8_t *text, uint32_t length, uint32_t most)
@@ -794,6 +814,27 @@ static const key i2c_keys[] = {
 };
 static const schema i2c = TABLE(i2c_keys);
 
+/* What is wrong with a board's flash from power-on (project.md section
+ * 5.0): blocks, its 4K sectors, worn out, and bits lost while it was off. */
+/* A flash that goes on programming by itself as its supply sags, when the
+ * power is cut: how many pages, from the page last programmed or any, and
+ * with its bytes or garbage. */
+static const char *const runaway_from_values[] = { "last", "any", NULL };
+static const char *const runaway_writing_values[] = { "last", "garbage", NULL };
+static const key runaway_keys[] = {
+	{ .name = "pages",   .type = COUNT, .required = 1 },
+	{ .name = "from",    .type = CHOICE, .choices = runaway_from_values },
+	{ .name = "writing", .type = CHOICE, .choices = runaway_writing_values },
+};
+static const schema runaway = TABLE(runaway_keys);
+
+static const key board_flash_keys[] = {
+	{ .name = "worn",    .type = SYMBOLS, .nonempty = 1, .value = block_number },
+	{ .name = "flips",   .type = SYMBOLS, .nonempty = 1, .value = flipped_block },
+	{ .name = "runaway", .type = RECORD, .record = &runaway },
+};
+static const schema board_flash = TABLE(board_flash_keys);
+
 static const key pc_keys[] = {
 	{ .name = "sound",    .type = CHOICE, .choices = pc_sound_values },
 	{ .name = "firmware", .type = CHOICE, .choices = pc_firmware_values },
@@ -812,6 +853,7 @@ static const key pc_keys[] = {
 	{ .name = "icount",  .type = COUNT },
 	/* The program or erase of a board's flash its power goes in. */
 	{ .name = "power_cut", .type = COUNT },
+	{ .name = "flash",   .type = RECORD, .record = &board_flash },
 	{ .name = "lora",    .type = STRING, .value = nonempty },
 	{ .name = "wifi",    .type = RECORD, .record = &wifi },
 	{ .name = "i2c",     .type = ENTRIES, .record = &i2c, .entry = "device" },

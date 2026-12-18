@@ -1,27 +1,29 @@
 diff --git a/hw/block/m25p80.c b/hw/block/m25p80.c
-index 4f8ef70..31faf9a 100644
+index 4f8ef70..09e7f86 100644
 --- a/hw/block/m25p80.c
 +++ b/hw/block/m25p80.c
-@@ -25,6 +25,7 @@
+@@ -25,6 +25,8 @@
  #include "qemu/units.h"
  #include "sysemu/block-backend.h"
  #include "hw/block/block.h"
 +#include "hw/block/flash_cut.h"
++#include "hw/block/flash_fault.h"
  #include "hw/block/flash.h"
  #include "hw/qdev-properties.h"
  #include "hw/qdev-properties-system.h"
-@@ -493,6 +494,10 @@ struct Flash {
+@@ -493,6 +495,11 @@ struct Flash {
      uint32_t len;
      uint32_t pos;
      bool data_read_loop;
 +    /* A page being programmed, and where the power goes in it, what was there. */
 +    bool programming;
 +    uint8_t *before;
++    FlashFault *fault;      /* what is wrong with its cells, for hull */
 +    uint32_t before_at;
      uint8_t needed_bytes;
      uint8_t cmd_in_progress;
      uint32_t cur_addr;
-@@ -650,6 +655,15 @@ static void flash_erase(Flash *s, int offset, FlashCMD cmd)
+@@ -650,10 +657,29 @@ static void flash_erase(Flash *s, int offset, FlashCMD cmd)
          qemu_log_mask(LOG_GUEST_ERROR, "M25P80: erase with write protect!\n");
          return;
      }
@@ -35,9 +37,23 @@ index 4f8ef70..31faf9a 100644
 +        return;
 +    }
      memset(s->storage + offset, 0xff, len);
++    flash_fault_erased(s->fault, offset, len);
      flash_sync_area(s, offset, len);
  }
-@@ -676,6 +690,16 @@ void flash_write8(Flash *s, uint32_t addr, uint8_t data)
+ 
++/* What the fault engine changed, written through by the whole sectors of
++ * the image it lies in, which is how the image is written. */
++static void flash_fault_changed(void *opaque, uint64_t at, uint64_t length)
++{
++    uint64_t from = QEMU_ALIGN_DOWN(at, BDRV_SECTOR_SIZE);
++
++    flash_sync_area(opaque, from, QEMU_ALIGN_UP(at + length, BDRV_SECTOR_SIZE) - from);
++}
++
+ static inline void flash_sync_dirty(Flash *s, int64_t newpage)
+ {
+     if (s->dirty_page >= 0 && s->dirty_page != newpage) {
+@@ -676,6 +702,16 @@ void flash_write8(Flash *s, uint32_t addr, uint8_t data)
          qemu_log_mask(LOG_GUEST_ERROR, "M25P80: write with write protect!\n");
          return;
      }
@@ -54,7 +70,16 @@ index 4f8ef70..31faf9a 100644
  
      if (block_protect_value > 0) {
          uint32_t num_protected_sectors = 1 << (block_protect_value - 1);
-@@ -1572,6 +1596,13 @@ static int m25p80_cs(SSIPeripheral *ss, bool select)
+@@ -706,6 +742,8 @@ void flash_write8(Flash *s, uint32_t addr, uint8_t data)
+     } else {
+         s->storage[s->cur_addr] &= data;
+     }
++    flash_fault_programmed(s->fault, s->cur_addr, &prev, 1);
++    flash_fault_noted(s->fault, s->cur_addr, data);
+ 
+     flash_sync_dirty(s, page);
+     s->dirty_page = page;
+@@ -1572,6 +1610,13 @@ static int m25p80_cs(SSIPeripheral *ss, bool select)
          s->len = 0;
          s->pos = 0;
          s->state = STATE_IDLE;
@@ -68,6 +93,18 @@ index 4f8ef70..31faf9a 100644
          flash_sync_dirty(s, -1);
          s->data_read_loop = false;
      }
+@@ -1713,6 +1758,11 @@ static void m25p80_realize(SSIPeripheral *ss, Error **errp)
+         memset(s->storage, 0xFF, s->size);
+     }
+ 
++    /* Its faults, by the 4K sector most firmware erases, or its own. */
++    s->fault = flash_fault_attach("spi", FLASH_NOR, s->storage, s->size,
++                                  (s->pi->flags & ER_4K) ? 4 * KiB : s->pi->sector_size,
++                                  s->pi->page_size, flash_fault_changed, s);
++
+     qdev_init_gpio_in_named(DEVICE(s),
+                             m25p80_write_protect_pin_irq_handler, "WP#", 1);
+ }
 diff --git a/hw/char/esp32c5_uart.c b/hw/char/esp32c5_uart.c
 index 07559c1..eb937d3 100644
 --- a/hw/char/esp32c5_uart.c
@@ -238,10 +275,10 @@ index 5442747..95e3360 100644
  static const TypeInfo esp32c6_uart_info = {
 diff --git a/hw/core/flash_cut.c b/hw/core/flash_cut.c
 new file mode 100644
-index 0000000..85c3fc1
+index 0000000..4c48a7d
 --- /dev/null
 +++ b/hw/core/flash_cut.c
-@@ -0,0 +1,83 @@
+@@ -0,0 +1,86 @@
 +/*
 + * flash_cut.c -- a flash whose power goes in the middle of an operation; see
 + * the header.
@@ -255,6 +292,7 @@ index 0000000..85c3fc1
 +#include "qapi/error.h"
 +#include "qapi/visitor.h"
 +#include "hw/block/flash_cut.h"
++#include "hw/block/flash_fault.h"
 +#include "sysemu/reset.h"
 +#include "sysemu/runstate.h"
 +
@@ -301,6 +339,8 @@ index 0000000..85c3fc1
 +{
 +    is_cut = true;
 +    warn_report("the power goes in the middle of a flash operation");
++    /* As the supply sags, a chip given to it goes on programming. */
++    flash_fault_cut();
 +    qemu_system_reset_request(SHUTDOWN_CAUSE_GUEST_RESET);
 +}
 +
@@ -325,35 +365,365 @@ index 0000000..85c3fc1
 +    object_class_property_set_description(machine, "flash-cut",
 +                                          "the power goes in the Nth program or erase of the flash from now");
 +}
+diff --git a/hw/core/flash_fault.c b/hw/core/flash_fault.c
+new file mode 100644
+index 0000000..0e053ce
+--- /dev/null
++++ b/hw/core/flash_fault.c
+@@ -0,0 +1,321 @@
++/*
++ * flash_fault.c -- what goes wrong with a board's non-volatile memory; see
++ * the header.
++ *
++ * This code is licensed under the GPL version 2 or later, as QEMU's is.
++ */
++
++#include "qemu/osdep.h"
++#include "qemu/cutils.h"
++#include "qemu/error-report.h"
++#include "qemu/guest-random.h"
++#include "qapi/error.h"
++#include "hw/block/flash_fault.h"
++
++/* How a runaway goes: pages, from where, with what. */
++typedef struct Runaway {
++    uint64_t pages;
++    bool any;           /* from any page, not the last programmed */
++    bool garbage;       /* random bytes, not the last page's */
++} Runaway;
++
++struct FlashFault {
++    char *name;
++    FlashKind kind;
++    uint8_t *storage;
++    uint64_t size;
++    uint32_t block;
++    uint32_t page;
++    uint64_t blocks;
++    uint8_t *worn;      /* a byte a block: 1 where it is worn out, 2 once a
++                         * program there has been said this run */
++    FlashChanged *changed;
++    void *opaque;
++    uint64_t last_at;   /* the page last programmed */
++    uint8_t *last;      /* and its bytes as they were to be */
++    Runaway cut;        /* cut-runaway, pages 0 for none */
++    FlashFault *next;
++};
++
++static char *faults;    /* the machine's "flash-faults" */
++static FlashFault *chips;
++
++/* A byte whose bits are each 1 but one time in sixteen: the cells of a worn
++ * block that did what they were told. */
++static uint8_t mostly_ones(void)
++{
++    uint8_t r[4];
++
++    qemu_guest_getrandom_nofail(r, sizeof(r));
++    return r[0] | r[1] | r[2] | r[3];
++}
++
++/* The numbers of `value`, blocks separated by '/', each with an 'x' and a
++ * count where it has one: each given to `take` with its count, 1 where it
++ * says none. False where one is no block of the chip. */
++static bool each_block(FlashFault *f, const char *key, const char *value,
++                       void (*take)(FlashFault *f, uint64_t block, uint64_t count))
++{
++    g_auto(GStrv) blocks = g_strsplit(value, "/", -1);
++
++    for (char **b = blocks; *b; b++) {
++        const char *end;
++        uint64_t block, count = 1;
++
++        if (qemu_strtou64(*b, &end, 10, &block) < 0 || block >= f->blocks ||
++            (*end == 'x' && qemu_strtou64(end + 1, NULL, 10, &count) < 0) ||
++            (*end != '\0' && *end != 'x')) {
++            error_report("flash %s: %s:%s names no block of its %" PRIu64, f->name, key, value,
++                         f->blocks);
++            return false;
++        }
++        take(f, block, count);
++    }
++    return true;
++}
++
++/* PAGES[:any][:garbage] into `r`. */
++static bool runaway_of(const char *value, Runaway *r)
++{
++    g_auto(GStrv) words = g_strsplit(value, ":", -1);
++
++    *r = (Runaway){ 0 };
++    if (!words[0] || qemu_strtou64(words[0], NULL, 10, &r->pages) < 0 || !r->pages) {
++        error_report("flash: a runaway is PAGES[:any][:garbage], and this is %s", value);
++        return false;
++    }
++    for (char **w = words + 1; *w; w++) {
++        if (!strcmp(*w, "any")) {
++            r->any = true;
++        } else if (!strcmp(*w, "garbage")) {
++            r->garbage = true;
++        } else {
++            error_report("flash: a runaway is PAGES[:any][:garbage], and this is %s", value);
++            r->pages = 0;
++            return false;
++        }
++    }
++    return true;
++}
++
++static void wear(FlashFault *f, uint64_t block, uint64_t count)
++{
++    f->worn[block] = 1;
++}
++
++/* `count` bits of `block` as charge lost while the board was off leaves
++ * them: a NOR's or a NAND's programmed cell reads erased again, a FRAM's
++ * or an MRAM's cell turns either way. */
++static void flip(FlashFault *f, uint64_t block, uint64_t count)
++{
++    uint8_t *at = f->storage + block * f->block;
++    uint64_t bits = (uint64_t)f->block * 8, done = 0;
++
++    for (uint64_t tries = 0; done < count && tries < count * 64; tries++) {
++        uint64_t r;
++        uint64_t bit;
++
++        qemu_guest_getrandom_nofail(&r, sizeof(r));
++        bit = r % bits;
++        if ((f->kind == FLASH_NOR || f->kind == FLASH_NAND) && (at[bit / 8] & (1u << (bit % 8)))) {
++            continue;       /* erased already: nothing to lose */
++        }
++        at[bit / 8] ^= 1u << (bit % 8);
++        done++;
++    }
++    if (f->changed) {
++        f->changed(f->opaque, block * f->block, f->block);
++    }
++    info_report("flash %s: block %" PRIu64 " came up with %" PRIu64 " of %" PRIu64 " bits flipped",
++                f->name, block, done, count);
++}
++
++/* The chip programming by itself as its supply sags: `r->pages` pages,
++ * from the page after the one last programmed or from one by chance, with
++ * that page's bytes or garbage, over whatever blocks they fall in -- a
++ * worn one's too, a bad block's too; erase is not what a runaway does. */
++static void run_away(FlashFault *f, const Runaway *r)
++{
++    g_autofree uint8_t *bytes = g_malloc(f->page);
++    uint64_t pages = f->size / f->page;
++    uint64_t at;
++
++    if (r->any) {
++        uint64_t chance;
++
++        qemu_guest_getrandom_nofail(&chance, sizeof(chance));
++        at = chance % pages;
++    } else {
++        at = f->last_at / f->page;
++    }
++    info_report("flash %s: ran away, %" PRIu64 " pages from 0x%" PRIx64 " with %s", f->name, r->pages,
++                at * f->page, r->garbage ? "garbage" : "the last page's bytes");
++    for (uint64_t n = 0; n < r->pages; n++, at = (at + 1) % pages) {
++        uint8_t *to = f->storage + at * f->page;
++
++        if (r->garbage) {
++            qemu_guest_getrandom_nofail(bytes, f->page);
++        } else {
++            memcpy(bytes, f->last, f->page);
++        }
++        for (uint32_t i = 0; i < f->page; i++) {
++            to[i] = (f->kind == FLASH_NOR || f->kind == FLASH_NAND) ? to[i] & bytes[i] : bytes[i];
++        }
++        if (f->changed) {
++            f->changed(f->opaque, at * f->page, f->page);
++        }
++    }
++}
++
++FlashFault *flash_fault_attach(const char *name, FlashKind kind, uint8_t *storage, uint64_t size,
++                               uint32_t block, uint32_t page, FlashChanged *changed, void *opaque)
++{
++    g_auto(GStrv) items = NULL;
++    FlashFault *f;
++
++    if (!block || !page || size % block || size % page) {
++        return NULL;
++    }
++    f = g_new0(FlashFault, 1);
++    f->name = g_strdup(name);
++    f->kind = kind;
++    f->storage = storage;
++    f->size = size;
++    f->block = block;
++    f->page = page;
++    f->blocks = size / block;
++    f->worn = g_malloc0(f->blocks);
++    f->changed = changed;
++    f->opaque = opaque;
++    f->last = g_malloc(page);
++    memset(f->last, 0, page);
++    f->next = chips;
++    chips = f;
++    items = g_strsplit(faults ? faults : "", ";", -1);
++    for (char **item = items; *item; item++) {
++        char *colon = strchr(*item, ':');
++
++        if (!**item) {
++            continue;
++        }
++        if (!colon) {
++            error_report("flash-faults: %s is no KEY:VALUE", *item);
++            continue;
++        }
++        *colon = '\0';
++        if (!strcmp(*item, "worn")) {
++            each_block(f, "worn", colon + 1, wear);
++        } else if (!strcmp(*item, "flips")) {
++            each_block(f, "flips", colon + 1, flip);
++        } else if (!strcmp(*item, "cut-runaway")) {
++            runaway_of(colon + 1, &f->cut);
++        } else {
++            error_report("flash-faults: no fault is called %s", *item);
++        }
++    }
++    return f;
++}
++
++void flash_fault_noted(FlashFault *f, uint64_t at, uint8_t data)
++{
++    if (f) {
++        f->last_at = at - at % f->page;
++        f->last[at % f->page] = data;
++    }
++}
++
++void flash_fault_cut(void)
++{
++    for (FlashFault *f = chips; f; f = f->next) {
++        if (f->cut.pages) {
++            run_away(f, &f->cut);
++        }
++    }
++}
++
++/* Whether any block of `length` bytes at `at` is worn. */
++static bool worn_within(FlashFault *f, uint64_t at, uint64_t length)
++{
++    for (uint64_t b = at / f->block; length && b <= (at + length - 1) / f->block && b < f->blocks; b++) {
++        if (f->worn[b]) {
++            return true;
++        }
++    }
++    return false;
++}
++
++bool flash_fault_erased(FlashFault *f, uint64_t at, uint64_t length)
++{
++    if (!f || !worn_within(f, at, length)) {
++        return false;
++    }
++    for (uint64_t i = at; i < at + length && i < f->size; i++) {
++        if (f->worn[i / f->block]) {
++            f->storage[i] &= mostly_ones();
++        }
++    }
++    info_report("flash %s: the erase at 0x%" PRIx64 " was of a worn block, and left bits clear",
++                f->name, at);
++    return true;
++}
++
++bool flash_fault_programmed(FlashFault *f, uint64_t at, const uint8_t *before, uint64_t length)
++{
++    if (!f || !worn_within(f, at, length)) {
++        return false;
++    }
++    for (uint64_t i = 0; i < length && at + i < f->size; i++) {
++        if (f->worn[(at + i) / f->block]) {
++            /* The bits that were to clear and did not, one in sixteen. */
++            f->storage[at + i] |= before[i] & ~f->storage[at + i] & (uint8_t)~mostly_ones();
++        }
++    }
++    /* Said once a block a run: a chip programmed a byte at a time would
++     * say it for each. */
++    if (f->worn[at / f->block] == 1) {
++        f->worn[at / f->block] = 2;
++        info_report("flash %s: a program in worn block %" PRIu64 " left bits set", f->name, at / f->block);
++    }
++    return true;
++}
++
++static char *faults_get(Object *obj, Error **errp)
++{
++    return g_strdup(faults ? faults : "");
++}
++
++static void faults_set(Object *obj, const char *value, Error **errp)
++{
++    g_free(faults);
++    faults = g_strdup(value);
++}
++
++/* Set as the machine runs: every chip runs away now. */
++static char *runaway_get(Object *obj, Error **errp)
++{
++    return g_strdup("");
++}
++
++static void runaway_set(Object *obj, const char *value, Error **errp)
++{
++    Runaway r;
++
++    if (!runaway_of(value, &r)) {
++        error_setg(errp, "flash-runaway is PAGES[:any][:garbage]");
++        return;
++    }
++    for (FlashFault *f = chips; f; f = f->next) {
++        run_away(f, &r);
++    }
++}
++
++void flash_fault_property(ObjectClass *machine)
++{
++    object_class_property_add_str(machine, "flash-faults", faults_get, faults_set);
++    object_class_property_set_description(machine, "flash-faults",
++                                          "what is wrong with the board's flash: worn:BLOCK/...;"
++                                          "flips:BLOCKxCOUNT/...;cut-runaway:PAGES[:any][:garbage]");
++    object_class_property_add_str(machine, "flash-runaway", runaway_get, runaway_set);
++    object_class_property_set_description(machine, "flash-runaway",
++                                          "set: every flash runs away now, PAGES[:any][:garbage]");
++}
 diff --git a/hw/core/machine.c b/hw/core/machine.c
-index f29fe95..aadccef 100644
+index f29fe95..79f382e 100644
 --- a/hw/core/machine.c
 +++ b/hw/core/machine.c
-@@ -14,6 +14,7 @@
+@@ -14,6 +14,8 @@
  #include "qemu/units.h"
  #include "qemu/accel.h"
  #include "sysemu/replay.h"
 +#include "hw/block/flash_cut.h"
++#include "hw/block/flash_fault.h"
  #include "hw/boards.h"
  #include "hw/loader.h"
  #include "qemu/error-report.h"
-@@ -1057,6 +1058,7 @@ static void machine_class_init(ObjectClass *oc, void *data)
+@@ -1057,6 +1059,8 @@ static void machine_class_init(ObjectClass *oc, void *data)
  {
      MachineClass *mc = MACHINE_CLASS(oc);
  
 +    flash_cut_property(oc);
++    flash_fault_property(oc);
      /* Default 128 MB as guest ram size */
      mc->default_ram_size = 128 * MiB;
      mc->rom_file_has_mr = true;
 diff --git a/hw/core/meson.build b/hw/core/meson.build
-index 9fd0b5a..fab90ac 100644
+index 9fd0b5a..3ea3be1 100644
 --- a/hw/core/meson.build
 +++ b/hw/core/meson.build
-@@ -35,6 +35,7 @@ system_ss.add(files(
+@@ -35,6 +35,8 @@ system_ss.add(files(
    'machine-hmp-cmds.c',
    'machine-qmp-cmds.c',
    'machine.c',
 +  'flash_cut.c',
++  'flash_fault.c',
    'nmi.c',
    'null-machine.c',
    'numa.c',
@@ -11339,10 +11709,10 @@ index 97ddd1e..3314152 100644
              break;
 diff --git a/hw/xtensa/esp8266.c b/hw/xtensa/esp8266.c
 new file mode 100644
-index 0000000..4d54bc4
+index 0000000..55d6969
 --- /dev/null
 +++ b/hw/xtensa/esp8266.c
-@@ -0,0 +1,1434 @@
+@@ -0,0 +1,1447 @@
 +/*
 + * esp8266.c -- the ESP8266: one lx106 CPU, 96 kB of data RAM, 64 kB for code,
 + * its SPI flash seen a megabyte at a time through the cache, two UARTs, the
@@ -11379,6 +11749,7 @@ index 0000000..4d54bc4
 +#include "hw/clock.h"
 +#include "hw/irq.h"
 +#include "hw/block/flash_cut.h"
++#include "hw/block/flash_fault.h"
 +#include "hw/i2c/bitbang_i2c.h"
 +#include "hw/loader.h"
 +#include "hw/misc/esp8266_wifi.h"
@@ -11446,6 +11817,7 @@ index 0000000..4d54bc4
 +    BlockBackend *blk;
 +    char *rom_file;
 +    uint8_t *image;             /* the flash, whole */
++    FlashFault *fault;          /* what is wrong with its cells, for hull */
 +    uint32_t flash_size;
 +    bool write_enabled;
 +    uint32_t spi[2][0x100 / 4];
@@ -11789,6 +12161,7 @@ index 0000000..4d54bc4
 +            flash_cut_erase(s->image + at, length);
 +        } else {
 +            memset(s->image + at, 0xff, length);
++            flash_fault_erased(s->fault, at, length);
 +        }
 +        flash_changed(s, at, length);
 +        if (cut) {
@@ -11796,6 +12169,12 @@ index 0000000..4d54bc4
 +        }
 +    }
 +    s->write_enabled = false;
++}
++
++/* What the fault engine changed, written through. */
++static void fault_changed(void *opaque, uint64_t at, uint64_t length)
++{
++    flash_changed(opaque, at, length);
 +}
 +
 +/* One command to the flash chip: `out` sent, then `in` read. */
@@ -11844,9 +12223,12 @@ index 0000000..4d54bc4
 +            for (unsigned i = 4; i < n_out; i++) {
 +                /* A page wraps in itself, and bits are only cleared. */
 +                s->image[(at & ~0xffu) | ((at + i - 4) & 0xff)] &= out[i];
++                flash_fault_noted(s->fault, (at & ~0xffu) | ((at + i - 4) & 0xff), out[i]);
 +            }
 +            if (cut) {
 +                flash_cut_program(s->image + (at & ~0xffu), before, 256);
++            } else {
++                flash_fault_programmed(s->fault, at & ~0xffu, before, 256);
 +            }
 +            flash_changed(s, at & ~0xffu, 256);
 +            if (cut) {
@@ -12652,6 +13034,7 @@ index 0000000..4d54bc4
 +            return;
 +        }
 +    }
++    s->fault = flash_fault_attach("spi", FLASH_NOR, s->image, size, 4 * KiB, 256, fault_changed, s);
 +    memory_region_init_alias(&s->seen, OBJECT(dev), "esp8266.flash-seen", &s->flash, 0, MIN(size, FLASH_SEEN));
 +    memory_region_add_subregion(mem, FLASH_BASE, &s->seen);
 +
@@ -12826,6 +13209,88 @@ index 0000000..3228f86
 +void flash_cut_power(void);
 +
 +void flash_cut_property(ObjectClass *machine);
+diff --git a/include/hw/block/flash_fault.h b/include/hw/block/flash_fault.h
+new file mode 100644
+index 0000000..4f33e78
+--- /dev/null
++++ b/include/hw/block/flash_fault.h
+@@ -0,0 +1,76 @@
++/*
++ * flash_fault.h -- what goes wrong with a board's non-volatile memory, for
++ * hull: the faults a firmware or a bootloader meets from power-on, put into
++ * the chip models themselves, whatever drives them -- a boot ROM, a
++ * bootloader, an RTOS or Linux.
++ *
++ * One engine for every kind of memory a board keeps its firmware and data
++ * in. Each kind behaves as its cells do:
++ *   NOR   erased by blocks to 1s, programmed by clearing bits; a cell that
++ *         loses its charge reads 1 again
++ *   NAND  the same by pages, with a spare area and ECC beside each page
++ *   FRAM  and MRAM written a byte at a time, any value over any, no erase
++ * The chip model tells the engine each operation; the engine says what the
++ * cells did.
++ *
++ * The faults come from the machine's property "flash-faults", a list of
++ * KEY:VALUE separated by ';', blocks counted in the chip's erase unit (its
++ * 4K sector on a NOR; a FRAM or MRAM's 4K too):
++ *   worn:3/5       blocks whose cells are worn out: an erase leaves some
++ *                  bits clear and a program some set, as the chip's
++ *                  verify would find
++ *   flips:7x4/9    blocks that come up with bits flipped, 4 in block 7, 1
++ *                  in block 9: charge lost while the board was off
++ *   cut-runaway:16[:any][:garbage]
++ *                  when the power is cut (flash-cut), the chip goes on
++ *                  programming by itself as its supply sags, 16 pages, from
++ *                  the page it last programmed or from any, with the last
++ *                  page's data or with garbage, across blocks
++ * Which bits is by chance, the same for the same -seed.
++ *
++ * The machine's property "flash-runaway", set as it runs to the same
++ * 16[:any][:garbage], makes every chip run away so at once: a brownout that
++ * the board's reset did not catch.
++ *
++ * This code is licensed under the GPL version 2 or later, as QEMU's is.
++ */
++#pragma once
++
++#include "qom/object.h"
++
++typedef enum FlashKind {
++    FLASH_NOR,
++    FLASH_NAND,
++    FLASH_FRAM,
++    FLASH_MRAM,
++} FlashKind;
++
++typedef struct FlashFault FlashFault;
++
++/* What the chip model does to keep `length` bytes at `at` that the engine
++ * changed: write them through to its image. */
++typedef void FlashChanged(void *opaque, uint64_t at, uint64_t length);
++
++/* A chip of `size` bytes at `storage`, erased by `block` bytes (or written
++ * a byte at a time where it has no erase) and programmed by `page`: its
++ * faults from the machine's property, and the damage it powers on with done
++ * to `storage` now, `changed` told. NULL where it is given none. `name` is
++ * for what is said. */
++FlashFault *flash_fault_attach(const char *name, FlashKind kind, uint8_t *storage, uint64_t size,
++                               uint32_t block, uint32_t page, FlashChanged *changed, void *opaque);
++
++/* A byte programmed at `at`: what a runaway goes on with. */
++void flash_fault_noted(FlashFault *f, uint64_t at, uint8_t data);
++
++/* The power is cut: each chip given cut-runaway runs away. */
++void flash_fault_cut(void);
++
++/* After an erase of `length` bytes at `at` was done as a good chip does it:
++ * what a worn block leaves undone. True where any block of it is worn. */
++bool flash_fault_erased(FlashFault *f, uint64_t at, uint64_t length);
++
++/* After a program of `length` bytes at `at`, `before` what was there: what
++ * a worn block leaves undone. True where any block of it is worn. */
++bool flash_fault_programmed(FlashFault *f, uint64_t at, const uint8_t *before, uint64_t length);
++
++void flash_fault_property(ObjectClass *machine);
 diff --git a/include/hw/char/esp32c5_uart.h b/include/hw/char/esp32c5_uart.h
 index 659bf8c..7162ba3 100644
 --- a/include/hw/char/esp32c5_uart.h
