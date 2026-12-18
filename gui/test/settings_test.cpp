@@ -4,6 +4,7 @@
  * scratch directory the test writes its machines in. Run offscreen by
  * `make check-gui`. */
 
+#include "parts_dialog.h"
 #include "runs_dialog.h"
 #include "settings_dialog.h"
 
@@ -11,6 +12,7 @@
 #include <QComboBox>
 #include <QDateTime>
 #include <QDir>
+#include <QDoubleSpinBox>
 #include <QElapsedTimer>
 #include <QFile>
 #include <QInputDialog>
@@ -508,6 +510,75 @@ int main(int argc, char **argv)
 		check(tree->topLevelItemCount() == 2 && tree->topLevelItem(0)->text(0) == QStringLiteral("ann") &&
 		          tree->topLevelItem(0)->childCount() == 2 && tree->topLevelItem(1)->childCount() == 3,
 		      "by session, each session's together", QString::number(tree->topLevelItemCount()));
+	}
+
+	/* Board Parts over a stand-in hull: a sensor's measures shown and one
+	 * set, as `i2c NAME WHAT VALUE`; a display's picture drawn from `i2c
+	 * NAME picture`, a pixel to four. */
+	{
+		const QString fake = dir + QStringLiteral("/fake-parts");
+		const QString asked = dir + QStringLiteral("/parts-asked");
+		QFile         script(fake);
+
+		script.open(QIODevice::WriteOnly);
+		script.write(QStringLiteral(
+		                 "#!/bin/sh\n"
+		                 "[ \"$1 $2 $3 $4\" = 'exec b1 -- i2c' ] || exit 2\n"
+		                 "shift 4\n"
+		                 "case \"$*\" in\n"
+		                 "'') printf 'outdoor sht31 0x45\\noled ssd1306 0x3c\\n' ;;\n"
+		                 "outdoor) printf 'temperature 21.50 C\\nhumidity 40.00 %%\\n' ;;\n"
+		                 "'outdoor temperature '*) echo \"$*\" >> '%1' ;;\n"
+		                 "oled) printf '\\342\\226\\200\\n' ;;\n"
+		                 "'oled picture') printf '2 2\\n10\\n01\\n' ;;\n"
+		                 "*) echo 'no such thing' >&2; exit 1 ;;\n"
+		                 "esac\n")
+		                 .arg(asked)
+		                 .toUtf8());
+		script.close();
+		script.setPermissions(QFile::ReadOwner | QFile::WriteOwner | QFile::ExeOwner);
+		parts_dialog  dialog(fake, QStringLiteral("b1"));
+		auto         *tree = dialog.findChild<QTreeWidget *>();
+		QLabel       *picture = nullptr;
+
+		for (QLabel *l : dialog.findChildren<QLabel *>())
+			if (l->accessibleName() == QStringLiteral("Picture"))
+				picture = l;
+		QApplication::processEvents();
+		check(tree->topLevelItemCount() == 2 && tree->topLevelItem(0)->text(0) == QStringLiteral("outdoor") &&
+		          tree->topLevelItem(1)->text(1) == QStringLiteral("ssd1306"),
+		      "the board's parts listed", QString::number(tree->topLevelItemCount()));
+		QDoubleSpinBox *temperature = nullptr;
+
+		for (QDoubleSpinBox *box : dialog.findChildren<QDoubleSpinBox *>())
+			if (box->accessibleName() == QStringLiteral("temperature"))
+				temperature = box;
+		check(temperature != nullptr && temperature->value() == 21.5 &&
+		          dialog.findChildren<QDoubleSpinBox *>().size() == 2,
+		      "a sensor's measures shown, each in a box",
+		      temperature != nullptr ? QString::number(temperature->value()) : QStringLiteral("none"));
+		if (temperature != nullptr) {
+			temperature->setValue(30.25);
+			for (QPushButton *set : temperature->parentWidget()->findChildren<QPushButton *>())
+				set->click();
+		}
+		QFile record(asked);
+
+		record.open(QIODevice::ReadOnly);
+		const QString recorded = QString::fromUtf8(record.readAll()).trimmed();
+
+		check(recorded == QStringLiteral("outdoor temperature 30.25"), "Set gave the sensor the box's value",
+		      recorded);
+		check(picture != nullptr && picture->pixmap().isNull(), "a sensor shows no picture");
+		tree->setCurrentItem(tree->topLevelItem(1));
+		QApplication::processEvents();
+		const QImage drawn = picture != nullptr ? picture->pixmap().toImage() : QImage();
+
+		check(drawn.width() == 8 && drawn.height() == 8 && drawn.pixel(1, 1) == qRgb(255, 255, 255) &&
+		          drawn.pixel(5, 1) == qRgb(0, 0, 0) && drawn.pixel(6, 6) == qRgb(255, 255, 255),
+		      "a display's picture drawn a pixel to four",
+		      QStringLiteral("%1x%2").arg(drawn.width()).arg(drawn.height()));
+		check(dialog.findChildren<QDoubleSpinBox *>().isEmpty(), "a display has no measures");
 	}
 
 	std::printf("settings_test: %d cases, %d failed\n", cases, failures);

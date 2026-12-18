@@ -5110,6 +5110,29 @@ static hull_status i2c_command(hull_machine *m, char *const *words, char *said, 
 			part = &m->i2c[i];
 	if (part == NULL)
 		return fail(error, HULL_ERR_RUNTIME, "no part of that name is on the board's I2C bus: `i2c` lists them");
+	/* `i2c NAME picture`: a display's pixels as they are, WIDTH HEIGHT on
+	 * a line and a line of 0s and 1s each row, for a program to draw. */
+	if (words[1] != NULL && strcmp(words[1], "picture") == 0 && words[2] == NULL) {
+		char     value[I2C_PICTURE];
+		unsigned width = 0u;
+		unsigned height = 0u;
+		int      start = 0;
+
+		if (strchr(part->kind->has, 's') == NULL)
+			return fail(error, HULL_ERR_RUNTIME, "that part shows nothing: a picture is a display's");
+		if (!i2c_read(m, part, "picture", value, sizeof value) ||
+		    sscanf(value, "%u %u %n", &width, &height, &start) != 2 || width > 256u || height > 256u ||
+		    strlen(value + start) != (size_t)width * height)
+			return fail(error, HULL_ERR_RUNTIME, "the display's picture could not be read");
+		at = (size_t)snprintf(said, cap, "%u %u\n", width, height);
+		for (unsigned y = 0u; y < height && at + width + 1u < cap; y++) {
+			memcpy(said + at, value + start + (size_t)y * width, width);
+			at += width;
+			said[at++] = '\n';
+			said[at] = '\0';
+		}
+		return HULL_OK;
+	}
 	if (words[1] == NULL) {
 		char value[I2C_PICTURE];
 

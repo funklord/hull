@@ -88,6 +88,7 @@ SOURCES += \
 	src/main.cpp \
 	src/main_window.cpp \
 	src/new_machine_dialog.cpp \
+	src/parts_dialog.cpp \
 	src/pools_dialog.cpp \
 	src/runs_dialog.cpp \
 	src/settings_dialog.cpp \
@@ -108,6 +109,7 @@ HEADERS += \
 	src/machine_list.h \
 	src/main_window.h \
 	src/new_machine_dialog.h \
+	src/parts_dialog.h \
 	src/pools_dialog.h \
 	src/runs_dialog.h \
 	src/settings_dialog.h \

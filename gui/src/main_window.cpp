@@ -15,6 +15,7 @@
 #include "askpass.h"
 #include "images_dialog.h"
 #include "pools_dialog.h"
+#include "parts_dialog.h"
 #include "runs_dialog.h"
 #include "new_machine_dialog.h"
 #include "settings_dialog.h"
@@ -376,6 +377,20 @@ void main_window::build_actions()
 	install_action->setToolTip(QStringLiteral("An .apk installed on a running phone, its permissions "
 	                                          "granted: hull exec ID -- pm install -r -g -S SIZE < FILE"));
 	connect(install_action, &QAction::triggered, this, &main_window::install_app);
+	parts_action = new QAction(tr("Board Parts..."), this);
+	parts_action->setToolTip(tr("The parts on a running board's I2C bus: a display as it shows, a "
+	                            "sensor's measures set to the world it should see, as hull exec ID "
+	                            "-- i2c does"));
+	connect(parts_action, &QAction::triggered, this, [this]() {
+		const int i = current();
+
+		if (i < 0 || i >= rows.size() || !rows[i].is_held)
+			return;
+		auto *dialog = new parts_dialog(hull, rows[i].held.id, this);
+
+		dialog->setAttribute(Qt::WA_DeleteOnClose);
+		dialog->show();
+	});
 	refresh_action = new QAction(QStringLiteral("Refresh"), this);
 	refresh_action->setShortcut(QKeySequence(QStringLiteral("F5")));
 	connect(refresh_action, &QAction::triggered, this, [this]() {
@@ -422,6 +437,7 @@ void main_window::build_actions()
 	machine->addAction(keys_action);
 	machine->addAction(screenshot_action);
 	machine->addAction(install_action);
+	machine->addAction(parts_action);
 	machine->addSeparator();
 	machine->addAction(hosts_action);
 	machine->addAction(host_action);
@@ -1250,6 +1266,10 @@ void main_window::update_actions()
 	screenshot_action->setEnabled(medium_action->isEnabled() ||
 	                              (state == QStringLiteral("running") && !far &&
 	                               rows[i].held.machine_class == QStringLiteral("mobile")));
+	/* A board's parts, of a board on this host: a PC's bus is said to have
+	 * none by the CLI, in the window. */
+	parts_action->setEnabled(state == QStringLiteral("running") && !far &&
+	                         rows[i].held.engine == QStringLiteral("qemu-pc"));
 	install_action->setEnabled(state == QStringLiteral("running") && !far &&
 	                           rows[i].held.machine_class == QStringLiteral("mobile"));
 }

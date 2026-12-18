@@ -1,0 +1,212 @@
+/*
+ * parts_dialog.cpp -- see parts_dialog.h.
+ */
+
+#include "parts_dialog.h"
+
+#include <QDialogButtonBox>
+#include <QDoubleSpinBox>
+#include <QFormLayout>
+#include <QHBoxLayout>
+#include <QImage>
+#include <QLabel>
+#include <QPixmap>
+#include <QProcess>
+#include <QPushButton>
+#include <QTimer>
+#include <QTreeWidget>
+#include <QVBoxLayout>
+
+/* What a sensor measures, as `i2c NAME` says it, and the range the engine
+ * takes when it is set. */
+struct measure_range {
+	const char *name;
+	double      least;
+	double      most;
+};
+
+static const measure_range ranges[] = {
+	{ "temperature", -55.0, 130.0 },
+	{ "humidity", 0.0, 100.0 },
+	{ "pressure", 300.0, 1100.0 },
+};
+
+parts_dialog::parts_dialog(const QString &hull_program, const QString &machine, QWidget *parent)
+    : QDialog(parent), hull(hull_program), id(machine)
+{
+	setWindowTitle(tr("Parts of %1").arg(machine));
+	parts = new QTreeWidget;
+	parts->setHeaderLabels({ tr("Part"), tr("Kind"), tr("Address") });
+	parts->setRootIsDecorated(false);
+	connect(parts, &QTreeWidget::currentItemChanged, this, &parts_dialog::reload_chosen);
+	picture = new QLabel;
+	picture->setAccessibleName(QStringLiteral("Picture"));
+	picture->setAlignment(Qt::AlignCenter);
+	measures_box = new QWidget;
+	measures = new QFormLayout(measures_box);
+	said = new QLabel;
+	said->setWordWrap(true);
+	QDialogButtonBox *close = new QDialogButtonBox(QDialogButtonBox::Close);
+	connect(close, &QDialogButtonBox::rejected, this, &QDialog::reject);
+
+	QVBoxLayout *layout = new QVBoxLayout(this);
+	layout->addWidget(new QLabel(tr("On the board's I2C bus:")));
+	layout->addWidget(parts, 1);
+	layout->addWidget(picture);
+	layout->addWidget(measures_box);
+	layout->addWidget(said);
+	layout->addWidget(close);
+
+	poll = new QTimer(this);
+	connect(poll, &QTimer::timeout, this, &parts_dialog::reload_chosen);
+	poll->start(1000);
+	reload_parts();
+}
+
+/* `hull exec ID -- i2c WORDS...`: its output, or what it said was wrong. */
+bool parts_dialog::ask(const QStringList &words, QString *out, QString *error)
+{
+	QProcess exec;
+
+	exec.setStandardInputFile(QProcess::nullDevice());
+	exec.start(hull, QStringList{ QStringLiteral("exec"), id, QStringLiteral("--"), QStringLiteral("i2c") } + words);
+	if (!exec.waitForFinished(10000) || exec.exitStatus() != QProcess::NormalExit || exec.exitCode() != 0) {
+		*error = QString::fromUtf8(exec.readAllStandardError()).trimmed();
+		if (error->isEmpty())
+			*error = tr("hull exec %1 -- i2c did not answer").arg(id);
+		return false;
+	}
+	*out = QString::fromUtf8(exec.readAllStandardOutput());
+	return true;
+}
+
+/* The parts, a line each, NAME KIND ADDRESS. */
+void parts_dialog::reload_parts()
+{
+	QString out;
+	QString error;
+
+	parts->clear();
+	if (!ask({}, &out, &error)) {
+		said->setText(error);
+		return;
+	}
+	for (const QString &line : out.split(QLatin1Char('\n'), Qt::SkipEmptyParts)) {
+		const QStringList cells = line.split(QLatin1Char(' '), Qt::SkipEmptyParts);
+
+		if (cells.size() == 3)
+			parts->addTopLevelItem(new QTreeWidgetItem(cells));
+	}
+	for (int c = 0; c < parts->columnCount(); c++)
+		parts->resizeColumnToContents(c);
+	if (parts->topLevelItemCount() > 0)
+		parts->setCurrentItem(parts->topLevelItem(0));
+}
+
+/* The chosen part: its picture where it shows one, drawn a pixel to four;
+ * its measures, each with a box to set it, the boxes left alone while one
+ * has the focus, so that what is being typed is not written over. */
+void parts_dialog::reload_chosen()
+{
+	QTreeWidgetItem *chosen = parts->currentItem();
+	QString          out;
+	QString          error;
+
+	if (chosen == nullptr) {
+		picture->clear();
+		return;
+	}
+	const QString name = chosen->text(0);
+
+	if (!ask({ name }, &out, &error)) {
+		said->setText(error);
+		return;
+	}
+	said->clear();
+	/* The measures, `WHAT VALUE UNIT` a line; a display's own lines are
+	 * its picture in half blocks, which the picture below draws. */
+	QStringList                   names;
+	QList<QPair<double, QString>> values;
+	bool                          shows = false;
+
+	for (const QString &line : out.split(QLatin1Char('\n'), Qt::SkipEmptyParts)) {
+		const QStringList cells = line.split(QLatin1Char(' '), Qt::SkipEmptyParts);
+		bool              number = false;
+		bool              known = false;
+		const double      value = cells.size() == 3 ? cells[1].toDouble(&number) : 0.0;
+
+		for (const measure_range &r : ranges)
+			if (number && cells[0] == QLatin1String(r.name)) {
+				names << cells[0];
+				values << qMakePair(value, cells[2]);
+				known = true;
+			}
+		shows |= !known;
+	}
+	if (name != shown || names != measured) {
+		while (measures->rowCount() > 0)
+			measures->removeRow(0);
+		for (int i = 0; i < names.size(); i++) {
+			const QString   what = names[i];
+			QDoubleSpinBox *box = new QDoubleSpinBox;
+			QPushButton    *set = new QPushButton(tr("Set"));
+			QWidget        *row = new QWidget;
+			QHBoxLayout    *pair = new QHBoxLayout(row);
+
+			for (const measure_range &r : ranges)
+				if (what == QLatin1String(r.name))
+					box->setRange(r.least, r.most);
+			box->setDecimals(2);
+			box->setSuffix(QLatin1Char(' ') + values[i].second);
+			box->setAccessibleName(what);
+			box->setValue(values[i].first);
+			pair->setContentsMargins(0, 0, 0, 0);
+			pair->addWidget(box, 1);
+			pair->addWidget(set);
+			connect(set, &QPushButton::clicked, this, [this, what, box]() { set_measure(what, box->value()); });
+			measures->addRow(what + QLatin1Char(':'), row);
+		}
+		shown    = name;
+		measured = names;
+	} else {
+		for (int i = 0; i < names.size(); i++)
+			for (QDoubleSpinBox *box : measures_box->findChildren<QDoubleSpinBox *>())
+				if (box->accessibleName() == names[i] && !box->hasFocus())
+					box->setValue(values[i].first);
+	}
+	/* A display, which said its picture in half blocks: its pixels. */
+	if (!shows || !ask({ name, QStringLiteral("picture") }, &out, &error)) {
+		picture->clear();
+		return;
+	}
+	const QStringList rows = out.split(QLatin1Char('\n'), Qt::SkipEmptyParts);
+	const QStringList size = rows.isEmpty() ? QStringList() : rows[0].split(QLatin1Char(' '));
+	const int         width = size.size() == 2 ? size[0].toInt() : 0;
+	const int         height = size.size() == 2 ? size[1].toInt() : 0;
+
+	if (width <= 0 || height <= 0 || rows.size() != height + 1) {
+		picture->clear();
+		return;
+	}
+	QImage image(width, height, QImage::Format_RGB32);
+
+	for (int y = 0; y < height; y++)
+		for (int x = 0; x < width; x++)
+			image.setPixel(x, y, x < rows[y + 1].size() && rows[y + 1][x] == QLatin1Char('1') ? qRgb(255, 255, 255)
+			                                                                                  : qRgb(0, 0, 0));
+	picture->setPixmap(QPixmap::fromImage(image.scaled(width * 4, height * 4)));
+}
+
+/* `i2c NAME WHAT VALUE`: the world the sensor measures changed. */
+void parts_dialog::set_measure(const QString &what, double value)
+{
+	QString out;
+	QString error;
+
+	if (parts->currentItem() == nullptr)
+		return;
+	if (!ask({ parts->currentItem()->text(0), what, QString::number(value, 'f', 2) }, &out, &error))
+		said->setText(error);
+	else
+		said->setText(tr("%1 set to %2").arg(what, QString::number(value, 'f', 2)));
+}

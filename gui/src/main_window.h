@@ -186,6 +186,7 @@ private:
 	QAction        *keys_action;
 	QAction        *screenshot_action;
 	QAction        *install_action;
+	QAction        *parts_action;
 	QAction        *screen_action;
 	QAction        *edit_action;
 	QAction        *settings_action;
