@@ -1,3 +1,25 @@
+hull (0.90-050) unstable; urgency=medium
+
+  * Sound a test can read: (audio (log "sound.log") (record "sounds")) logs
+    each sound source as it plays -- "0.404 speaker: a tone of 1000 Hz, -3
+    dBFS", silence, levels -- and keeps each stream as a WAV. A PC's speaker,
+    its card's FM and its card are each a device of their own; a vm's virtio
+    sound card, a NES's, a Mega Drive's and an Apple II's speaker the same.
+  * Bad flash from power-on, in the boards' flash chips: (flash (worn 610)
+    (flips 600x4) (runaway (pages 16))), a supply that dips at random,
+    (supply (dip_every "30s") (runaway_percent 5)), caught where the board's
+    firmware turned its brown-out reset on (ESP32, C3, C6, S3) and running
+    the flash away where not; (seed N) makes a run again. hull exec ID --
+    supply dip, supply cycle and flash runaway N. The ESP emulator from make
+    esp-qemu-lora.
+  * hull cuts: the power cut in each flash operation of an update in turn,
+    and what booted after each.
+  * hull fleet: many units of a board, each its own chance, and how many no
+    longer boot once their power is cycled.
+  * hull-kernel: hull's own guest kernel, packaged, with virtio sound.
+
+ -- Nabeel Sowan <nabeel@vibes.se>  Fri, 18 Dec 2026 15:53:32 +0100
+
 hull (0.90-049) unstable; urgency=medium
 
   * A NAND's blocks may flip bits, (bitflips 9): every read of one is mended by
