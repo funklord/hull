@@ -988,6 +988,49 @@ open(sys.argv[2], "wb").write(d + b"\xff" * (4 * 1024 * 1024 - len(d)))' "$c6" "
 		{ grep -aq "caught by the board's brown-out reset" "$root/c6d.out" &&
 		  [ "$(grep -ac 'MicroPython v' "$root/c6d.out")" -ge 2 ]; } ||
 			fail "an ESP32-C6's supply dip, caught by its brown-out reset" "$(grep -a 'supply\|rst:\|MicroPython' "$root/c6d.out")"
+		# A C6's supply cycled: a power-on, as on an ESP32 -- the ROM says
+		# POWERON, MicroPython's machine.reset_cause() is 1, its RTC memory
+		# gone with the power.
+		printf '(machine (backend pc) (hostname "c6p") (source "image:./c6mp.fw") (tuning (pc (machine esp32-c6-devkitc-1) (icount 3) (seed 2))))\n' \
+			> "$root/c6p.conf"
+		(cd "$root" && XDG_RUNTIME_DIR=$root/run-lora XDG_DATA_HOME=$root/data HULL_ESP_LORA_QEMU=$LORA_QEMU \
+			exec timeout -k 2 200 "$hull" run -f "$root/c6p.conf" > "$root/c6p.out" 2>&1) &
+		runner=$!
+		tries=0
+		until grep -aq 'MicroPython v' "$root/c6p.out" 2> /dev/null || [ "$tries" -ge 120 ]; do
+			tries=$((tries + 1))
+			sleep 0.5
+		done
+		sleep 2
+		printf 'import machine; machine.RTC().memory(b"kept"); print("stored", machine.RTC().memory())\r' |
+			XDG_RUNTIME_DIR=$root/run-lora timeout 10 "$hull" exec c6p -- console > /dev/null 2>&1
+		tries=0
+		until grep -aq "^stored b'kept'" "$root/c6p.out" 2> /dev/null || [ "$tries" -ge 40 ]; do
+			tries=$((tries + 1))
+			sleep 0.5
+		done
+		XDG_RUNTIME_DIR=$root/run-lora timeout 20 "$hull" exec c6p -- supply cycle > /dev/null 2>&1
+		tries=0
+		until [ "$(grep -ac 'MicroPython v' "$root/c6p.out")" -ge 2 ] || [ "$tries" -ge 120 ]; do
+			tries=$((tries + 1))
+			sleep 0.5
+		done
+		sleep 2
+		printf 'import machine; print("after", machine.reset_cause(), machine.RTC().memory())\r' |
+			XDG_RUNTIME_DIR=$root/run-lora timeout 10 "$hull" exec c6p -- console > /dev/null 2>&1
+		tries=0
+		until grep -aq '^after ' "$root/c6p.out" 2> /dev/null || [ "$tries" -ge 40 ]; do
+			tries=$((tries + 1))
+			sleep 0.5
+		done
+		XDG_RUNTIME_DIR=$root/run-lora timeout 30 "$hull" stop c6p > /dev/null 2>&1
+		wait "$runner"
+		cases=$((cases + 1))
+		{ grep -aq "^stored b'kept'" "$root/c6p.out" &&
+		  [ "$(grep -ac '^rst:0x1 (POWERON)' "$root/c6p.out")" -ge 2 ] &&
+		  grep -aq "^after 1 b''" "$root/c6p.out"; } ||
+			fail "an ESP32-C6's supply cycled: a power-on, its RTC memory gone" \
+			     "$(grep -a 'rst:\|^stored\|^after\|power off' "$root/c6p.out")"
 		cuts_power c6p esp32-c6-devkitc-1 c6mp.fw run-lora "$root/data" reset
 		cp "$root/c6mp.fw" "$root/c6b.fw"
 		printf '(machines\n  (c6x (backend pc) (source "image:./c6mp.fw") (segments "air6") (tuning (pc (machine esp32-c6-devkitc-1) (nic wifi) (icount 3))))\n  (c6y (backend pc) (source "image:./c6b.fw") (segments "air6") (tuning (pc (machine xiao-esp32c6) (nic wifi) (icount 3)))))\n' \
