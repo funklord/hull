@@ -1,3 +1,22 @@
+hull (0.90-048) unstable; urgency=medium
+
+  * One pool over several hosts: (host "nas" (address "ssh://nas") (capacity 4))
+    among a pool's members, and a run goes whole to whichever host has a place
+    first, all runs in one line. A host without what (needs ...) names, or that
+    does not answer, is passed over for the next. hull pool host and hull pool
+    remove change pools.conf; hull-gui's Pools window shows each host's places
+    and adds and removes hosts.
+  * hull-gui's Board Parts: a running board's display as it shows, and its
+    sensors' measures, each set from a box.
+  * A board's I2C part may be on two pins the firmware works itself, (bus
+    "gpio21-22"), or on an ESP32's second controller, (bus "i2c1").
+  * hull esp fetch fetches the ESP8266's boot ROM too.
+  * hull up gives a service no_new_privs only where its file asks, as Docker
+    does: pgAdmin's example is at its port.
+  * A run waiting for a pool's slot ends when it is sent TERM.
+
+ -- Nabeel Sowan <nabeel@vibes.se>  Fri, 18 Dec 2026 03:37:24 +0100
+
 hull (0.90-047) unstable; urgency=medium
 
   * hull up and hull build take Dockerfiles as most are written: COPY of a
