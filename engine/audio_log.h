@@ -37,4 +37,15 @@ void hull_audio_log_hush(hull_audio_log *log);
 /* What was captured last read and said, the thread ended. */
 void hull_audio_log_stop(hull_audio_log *log);
 
+/* A played machine's sound socket (play/serve.h: a line "NAME sound 2 RATE
+ * CHANNELS s16le", then blocks of a frame number, a count of sample frames
+ * and the samples) copied to `wav_path` as it comes, as qemu's wavcapture
+ * writes one, for a log to follow: the socket waited for up to ten seconds,
+ * read on a thread of its own until it ends or the tap is stopped. NULL and
+ * why. */
+typedef struct hull_audio_tap hull_audio_tap;
+
+hull_audio_tap *hull_audio_tap_start(const char *socket_path, const char *wav_path, char *why, size_t cap);
+void hull_audio_tap_stop(hull_audio_tap *tap);
+
 #endif

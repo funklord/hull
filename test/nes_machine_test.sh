@@ -402,6 +402,34 @@ fi
 printf '(machine (backend nes) (source "dir:./game") (command "pad.nes" "--frames" "3600"))\n' > "$dir/snap.conf"
 console_snapshots nes "$dir/snap.conf" nes "$dir/game/pad.snapshots" "$dir/run-snap"
 
+# Its sound logged as it plays, (audio (log ...) (record ...)), tapped off
+# the socket it serves it on: a ROM that sets the APU's first pulse channel
+# to 440 Hz and loops is a tone of about 440 Hz, and the stream is kept. A
+# core of its own, started with ALSA's only device null and SDL's sound a
+# dummy, as hull-nes opens a sound device wherever one opens.
+python3 -I - "$dir/game/tone.nes" <<'ROM'
+import sys
+t = round(1789773 / (16 * 440) - 1)
+body = bytes([0x78, 0xD8, 0xA9, 0x01, 0x8D, 0x15, 0x40, 0xA9, 0xBF, 0x8D, 0x00, 0x40, 0xA9, 0x08, 0x8D, 0x01, 0x40,
+              0xA9, t & 0xff, 0x8D, 0x02, 0x40, 0xA9, (t >> 8) & 7, 0x8D, 0x03, 0x40])
+here = 0xC000 + len(body)
+prg = bytearray(16384)
+prg[:len(body) + 3] = body + bytes([0x4C, here & 0xff, here >> 8])
+prg[0x3ffa:0x4000] = bytes([0x00, 0xC0, 0x00, 0xC0, 0x00, 0xC0])
+open(sys.argv[1], "wb").write(b"NES\x1a" + bytes([1, 1, 0, 0]) + bytes(8) + prg + bytes(8192))
+ROM
+printf 'pcm.!default { type null }\n' > "$dir/null-alsa.conf"
+printf '(machine (backend nes) (source "dir:./game") (command "tone.nes") (audio (log "tone.log") (record "sounds")))\n' \
+	> "$dir/tone.conf"
+mkdir -p "$dir/run-tone"
+chmod 700 "$dir/run-tone"
+(cd "$dir" && ALSA_CONFIG_PATH=$dir/null-alsa.conf SDL_AUDIODRIVER=dummy XDG_RUNTIME_DIR=$dir/run-tone \
+	timeout 5 "$hull" run -f "$dir/tone.conf" > "$dir/tone.out" 2>&1)
+check "a NES's sound is logged as it plays: a tone of about 440 Hz" "$(cat "$dir/tone.log" 2>&1)" \
+	'nes: a tone of 4(3[5-9]|4[0-5]) Hz'
+check "and said in its output" "$(cat "$dir/tone.out")" '^hull: audio: [0-9.]+ nes: begins$'
+check "and its stream kept" "$(ls "$dir/sounds" 2>&1)" '^nes-001-'
+
 out=$(cd "$dir" && XDG_RUNTIME_DIR=$dir/run timeout 30 "$hull" ps 2>&1)
 check "no nes machine is left running" "$(printf '%s\n' "$out" | grep -c ' nes .*running') $out" '^0 '
 

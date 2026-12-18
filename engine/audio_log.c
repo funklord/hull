@@ -25,7 +25,10 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/socket.h>
 #include <sys/stat.h>
+#include <sys/un.h>
+#include <poll.h>
 #include <time.h>
 #include <unistd.h>
 
@@ -403,6 +406,152 @@ hull_audio_log *hull_audio_log_start(const char *const *names, const char *const
 		return NULL;
 	}
 	return l;
+}
+
+/* --- a played machine's sound socket, tapped ------------------------------------ */
+
+struct hull_audio_tap {
+	char      socket_path[4200];
+	char      wav_path[4200];
+	pthread_t thread;
+	int       stop;                 /* asked to end, by a pipe the thread polls */
+	int       wake[2];
+};
+
+/* All of `n` bytes from `fd`, or 0 at its end or the tap's: 1 read. */
+static int read_all(hull_audio_tap *t, int fd, uint8_t *to, size_t n)
+{
+	while (n > 0u) {
+		struct pollfd p[2] = { { fd, POLLIN, 0 }, { t->wake[0], POLLIN, 0 } };
+		ssize_t       got;
+
+		if (poll(p, 2u, -1) < 0) {
+			if (errno == EINTR)
+				continue;
+			return 0;
+		}
+		if (p[1].revents != 0)
+			return 0;
+		got = read(fd, to, n);
+		if (got < 0 && errno == EINTR)
+			continue;
+		if (got <= 0)
+			return 0;
+		to += got;
+		n -= (size_t)got;
+	}
+	return 1;
+}
+
+static void *tap(void *opaque)
+{
+	hull_audio_tap    *t = opaque;
+	struct sockaddr_un address = { .sun_family = AF_UNIX };
+	struct timespec    pause = { 0, 100000000L };
+	char               line[128];
+	size_t             length = 0u;
+	unsigned           rate = 0u;
+	unsigned           channels = 0u;
+	uint8_t            header[WAV_HEADER];
+	FILE              *out = NULL;
+	int                fd = -1;
+
+	char               dir[4200];
+	char              *slash;
+	int                at = -1;
+
+	/* By its directory, whatever the path's length: a socket's own path
+	 * has room for 107 bytes. */
+	snprintf(dir, sizeof dir, "%s", t->socket_path);
+	if ((slash = strrchr(dir, '/')) == NULL)
+		return NULL;
+	*slash = '\0';
+	for (int tries = 0; tries < 100 && fd < 0 && !t->stop; tries++) {
+		if (at < 0)
+			at = open(dir[0] != '\0' ? dir : "/", O_PATH | O_DIRECTORY | O_CLOEXEC);
+		snprintf(address.sun_path, sizeof address.sun_path, "/proc/self/fd/%d/%.60s", at, slash + 1);
+		fd = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
+		if (fd >= 0 && (at < 0 || connect(fd, (struct sockaddr *)&address, sizeof address) != 0)) {
+			close(fd);
+			fd = -1;
+			nanosleep(&pause, NULL);
+		}
+	}
+	if (at >= 0)
+		close(at);
+	if (fd < 0)
+		return NULL;
+	/* Its line, then its blocks. */
+	while (length + 1u < sizeof line && read_all(t, fd, (uint8_t *)line + length, 1u) && line[length] != '\n')
+		length++;
+	line[length] = '\0';
+	if (sscanf(line, "%*s sound 2 %u %u s16le", &rate, &channels) != 2 || rate == 0u || channels == 0u ||
+	    channels > 2u || (out = fopen(t->wav_path, "we")) == NULL) {
+		close(fd);
+		return NULL;
+	}
+	wav_header(header, rate, channels, 0u);
+	fwrite(header, 1u, sizeof header, out);
+	fflush(out);
+	for (;;) {
+		uint8_t  block[12];
+		uint32_t frames;
+		uint8_t  samples[65536];
+		size_t   left;
+
+		if (!read_all(t, fd, block, sizeof block))
+			break;
+		frames = (uint32_t)block[8] | (uint32_t)block[9] << 8 | (uint32_t)block[10] << 16 | (uint32_t)block[11] << 24;
+		for (left = (size_t)frames * channels * 2u; left > 0u;) {
+			size_t n = left < sizeof samples ? left : sizeof samples;
+
+			if (!read_all(t, fd, samples, n))
+				goto done;
+			fwrite(samples, 1u, n, out);
+			left -= n;
+		}
+		fflush(out);
+	}
+done:
+	fclose(out);
+	close(fd);
+	return NULL;
+}
+
+hull_audio_tap *hull_audio_tap_start(const char *socket_path, const char *wav_path, char *why, size_t cap)
+{
+	hull_audio_tap *t = calloc(1u, sizeof *t);
+
+	if (t == NULL || pipe2(t->wake, O_CLOEXEC) != 0) {
+		snprintf(why, cap, "the sound's tap could not be made: %s", strerror(errno));
+		free(t);
+		return NULL;
+	}
+	snprintf(t->socket_path, sizeof t->socket_path, "%s", socket_path);
+	snprintf(t->wav_path, sizeof t->wav_path, "%s", wav_path);
+	unlink(wav_path);
+	if (pthread_create(&t->thread, NULL, tap, t) != 0) {
+		snprintf(why, cap, "the sound's tap could not be started");
+		close(t->wake[0]);
+		close(t->wake[1]);
+		free(t);
+		return NULL;
+	}
+	return t;
+}
+
+void hull_audio_tap_stop(hull_audio_tap *t)
+{
+	if (t == NULL)
+		return;
+	t->stop = 1;
+	if (write(t->wake[1], "x", 1u) != 1) {
+		/* the thread ends at its socket's end anyway */
+	}
+	pthread_join(t->thread, NULL);
+	close(t->wake[0]);
+	close(t->wake[1]);
+	free(t);
 }
 
 void hull_audio_log_hush(hull_audio_log *l)

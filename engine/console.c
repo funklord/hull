@@ -41,6 +41,7 @@
 #include <unistd.h>
 
 #include "access.h"
+#include "audio_log.h"
 #include "builtin.h"
 #include "usage.h"
 
@@ -87,6 +88,12 @@ struct hull_machine {
 	int              paused;
 	char            *ssh_dir;          /* (ssh true): the core's material and the door's */
 	char             sshd[64];
+	/* (audio ...): its sound, tapped off its socket and logged. */
+	int              audio_wanted;
+	char            *audio_log;
+	char            *audio_record;
+	hull_audio_tap  *tap;
+	hull_audio_log  *audio;
 };
 
 /* `hull exec ID -- view`: a connection to the program's view socket. */
@@ -114,6 +121,8 @@ static void release(hull_machine *m)
 	free(m->display);
 	free(m->xauthority);
 	free(m->ssh_dir);
+	free(m->audio_log);
+	free(m->audio_record);
 	for (unsigned i = 0u; i < MAX_ARGS; i++)
 		free(m->argv[i]);
 	pthread_mutex_destroy(&m->lock);
@@ -177,6 +186,19 @@ static const char *read_plan(hull_machine *m, const hull_sexpr_doc *doc,
 	}
 	m->root = hull_access_path(doc, source + 4);
 	free(source);
+	/* (audio (log PATH) (record DIR)), each against the spec's directory. */
+	if (hull_access_find(doc, machine, "audio", &entry)) {
+		char *log = hull_access_value(doc, &entry, "log");
+		char *record = hull_access_value(doc, &entry, "record");
+
+		m->audio_wanted = 1;
+		m->audio_log = log != NULL ? hull_access_path(doc, log) : NULL;
+		m->audio_record = record != NULL ? hull_access_path(doc, record) : NULL;
+		free(log);
+		free(record);
+		if ((log != NULL && m->audio_log == NULL) || (record != NULL && m->audio_record == NULL))
+			return "the audio log's or recording's path cannot be read";
+	}
 	if (m->root == NULL)
 		return "the plan's source is not there";
 	{
@@ -491,6 +513,48 @@ static void hand_on(hull_machine *m, off_t *sent)
 	close(fd);
 }
 
+/* A line of the audio log, said in the machine's output as it comes. */
+static void audio_said(void *context, const char *line)
+{
+	hull_machine *m = context;
+	char          said[300];
+	int           n = snprintf(said, sizeof said, "hull: audio: %s\n", line);
+
+	if (n > 0)
+		host->on_data(m->core, NULL, 2, (const uint8_t *)said, (size_t)n >= sizeof said ? sizeof said - 1u : (size_t)n);
+}
+
+/* Its sound tapped off its socket into its directory, and logged from there,
+ * by the console's name. */
+static void audio_begins(hull_machine *m)
+{
+	char        socket_path[4200];
+	char        wav[4200];
+	char        why[300];
+	const char *names[1] = { m->kind->engine };
+	const char *paths[1] = { wav };
+
+	snprintf(socket_path, sizeof socket_path, "%s/sound.sock", m->dir);
+	snprintf(wav, sizeof wav, "%s/sound.wav", m->dir);
+	if ((m->tap = hull_audio_tap_start(socket_path, wav, why, sizeof why)) == NULL ||
+	    (m->audio = hull_audio_log_start(names, paths, 1u, m->audio_log, m->audio_record, audio_said, m, why,
+	                                     sizeof why)) == NULL)
+		audio_said(m, why);
+}
+
+/* The last of it said, before the machine's end is. */
+static void audio_ends(hull_machine *m)
+{
+	char wav[4200];
+
+	hull_audio_tap_stop(m->tap);
+	m->tap = NULL;
+	hull_audio_log_stop(m->audio);
+	m->audio = NULL;
+	snprintf(wav, sizeof wav, "%s/sound.wav", m->dir);
+	unlink(wav);
+}
+
 static void *read_workload(void *arg)
 {
 	hull_machine   *m = arg;
@@ -507,6 +571,7 @@ static void *read_workload(void *arg)
 		nanosleep(&pause, NULL);
 	}
 	hand_on(m, &sent);
+	audio_ends(m);
 	pthread_mutex_lock(&m->lock);
 	m->done = 1;
 	pthread_cond_broadcast(&m->done_cond);
@@ -618,6 +683,8 @@ static hull_status console_start(hull_core *core, hull_machine *m, hull_error *e
 		return fail(error, HULL_ERR_INTERNAL, "the reader thread could not start");
 	}
 	m->reading = 1;
+	if (m->audio_wanted)
+		audio_begins(m);
 	host->on_state(m->core, m, "running");
 	return HULL_OK;
 }
@@ -738,6 +805,9 @@ static const hull_cap_entry nes_entries[] = {
 	{ "workdir",            HULL_SUP_EMULATED,
 	  "a NES has no directories of its own: hull-nes runs in the machine's", NULL },
 	{ "network.none",       HULL_SUP_NATIVE,   "a NES has no network", NULL },
+	{ "audio.log",          HULL_SUP_NATIVE,
+	  "its sound logged as it plays, from the socket it serves it on: tones, silence, levels, close to when", NULL },
+	{ "audio.record",       HULL_SUP_NATIVE,   "its sound kept as a WAV", NULL },
 	{ "ssh",                HULL_SUP_EMULATED,
 	  "the host's OpenSSH in front of the game: `ssh NAME.hull` opens hull-tui's view of it on "
 	  "the terminal, the keyboard pad 1; the machine's name and host key as on every engine, "
