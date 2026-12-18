@@ -750,6 +750,20 @@ open(sys.argv[2], "wb").write(d + b"\xff" * (4 * 1024 * 1024 - len(d)))' "$c6" "
 			fail "MicroPython's own image did not start on an ESP32-C6" "$(tail -5 "$root/c6mp.out")"
 		tr -d '\r' < "$root/c6mp.out" | grep -aqx 'read 32776 0' ||
 			fail "a C6's ADC did not read what hull drove its input with" "$pins $(tail -5 "$root/c6mp.out")"
+		# A guest's SoftAP reached from the host side, as hal9001 asked: qemu
+		# run bare, its WiFi NIC on a UDP netdev, and the model's host station
+		# (02:53:36:30:00:02) taking a lease from MicroPython's DHCP server on
+		# its open access point, then pinging it.
+		if [ -n "${LORA_QEMU:-}" ] && [ -x "$(dirname "$LORA_QEMU")/qemu-system-riscv32" ]; then
+			cases=$((cases + 1))
+			said=$(timeout -k 5 280 python3 -I "$(cd "$(dirname "$0")" && pwd)/board/softap_client.py" \
+				"$(dirname "$LORA_QEMU")/qemu-system-riscv32" "$root/c6mp.fw" 2>&1)
+			{ printf '%s\n' "$said" | grep -qx 'lease 192\.168\.4\.[0-9]*' &&
+			  printf '%s\n' "$said" | grep -qx 'ping 192\.168\.4\.1 ok'; } ||
+				fail "the host side did not join a C6's SoftAP, take a lease and ping it" "$said"
+		else
+			printf 'board: no SoftAP client tried: ESP_QEMU_LORA names no qemu with a riscv32 beside it\n'
+		fi
 		# Its WiFi with a network there, on the access point the ESP32 and
 		# C3 have: WPA2, two of them on a segment, and it the access point.
 		joins_wpa c6w esp32-c6-devkitc-1 c6mp.fw
