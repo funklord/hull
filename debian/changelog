@@ -1,3 +1,13 @@
+hull (0.90-052) unstable; urgency=medium
+
+  * hull-esp-qemu: the emulator ESP boards run on, packaged, with the chips'
+    ROMs and the ESP8266's; no build of one's own needed.
+  * hull's guest kernel powers off on its power button, and a stop the
+    machine's agent does not answer presses it rather than cutting the
+    power.
+
+ -- Nabeel Sowan <nabeel@vibes.se>  Fri, 18 Dec 2026 21:27:35 +0100
+
 hull (0.90-051) unstable; urgency=medium
 
   * The virtualbox engine runs again where the host has VirtualBox installed:
