@@ -273,6 +273,109 @@ index 5442747..95e3360 100644
  }
  
  static const TypeInfo esp32c6_uart_info = {
+diff --git a/hw/core/esp_bod.c b/hw/core/esp_bod.c
+new file mode 100644
+index 0000000..d20feea
+--- /dev/null
++++ b/hw/core/esp_bod.c
+@@ -0,0 +1,97 @@
++/*
++ * esp_bod.c -- an Espressif chip's brown-out detector's control register,
++ * kept, for hull's supply (hw/block/flash_fault.h): where the chip's model
++ * has nothing at its address, what the firmware writes there was lost, and
++ * whether its brown-out reset is on is what decides what a dip of the
++ * supply does. The register is 4 bytes, mapped over what is there; the
++ * detector is on where any bit of `on-mask` is set -- a C6's interrupt or
++ * reset enable (LP_ANA_BOD_MODE0_CNTL, bits 29 and 31), a C3's or S3's
++ * RTC_CNTL_BROWN_OUT_ENA (bit 30) -- and a dip it catches resets the
++ * machine, as a power cut does. The ESP32's own lives in its RTC controller,
++ * which also gives the reset its reason.
++ *
++ * This code is licensed under the GPL version 2 or later, as QEMU's is.
++ */
++
++#include "qemu/osdep.h"
++#include "qemu/module.h"
++#include "hw/sysbus.h"
++#include "hw/qdev-properties.h"
++#include "hw/block/flash_fault.h"
++#include "sysemu/runstate.h"
++
++#define TYPE_ESP_BOD "esp-bod"
++OBJECT_DECLARE_SIMPLE_TYPE(EspBodState, ESP_BOD)
++
++struct EspBodState {
++    SysBusDevice parent_obj;
++    MemoryRegion iomem;
++    uint32_t value;
++    uint32_t on_mask;
++};
++
++static uint64_t bod_read(void *opaque, hwaddr addr, unsigned int size)
++{
++    return ESP_BOD(opaque)->value;
++}
++
++static void bod_write(void *opaque, hwaddr addr, uint64_t value, unsigned int size)
++{
++    ESP_BOD(opaque)->value = (uint32_t)value;
++}
++
++static const MemoryRegionOps bod_ops = {
++    .read = bod_read,
++    .write = bod_write,
++    .endianness = DEVICE_LITTLE_ENDIAN,
++    .valid = { .min_access_size = 4, .max_access_size = 4 },
++};
++
++static bool bod_on(void *opaque)
++{
++    EspBodState *s = opaque;
++
++    return (s->value & s->on_mask) != 0;
++}
++
++static void bod_resets(void *opaque)
++{
++    qemu_system_reset_request(SHUTDOWN_CAUSE_GUEST_RESET);
++}
++
++static void bod_realize(DeviceState *dev, Error **errp)
++{
++    EspBodState *s = ESP_BOD(dev);
++
++    memory_region_init_io(&s->iomem, OBJECT(dev), &bod_ops, s, TYPE_ESP_BOD, 4);
++    sysbus_init_mmio(SYS_BUS_DEVICE(dev), &s->iomem);
++    flash_fault_guard(bod_on, bod_resets, s);
++}
++
++static const Property bod_properties[] = {
++    DEFINE_PROP_UINT32("on-mask", EspBodState, on_mask, 0),
++    DEFINE_PROP_END_OF_LIST(),
++};
++
++static void bod_class_init(ObjectClass *class, void *data)
++{
++    DeviceClass *dc = DEVICE_CLASS(class);
++
++    dc->realize = bod_realize;
++    dc->desc = "an Espressif chip's brown-out detector's control, kept";
++    device_class_set_props(dc, bod_properties);
++}
++
++static const TypeInfo esp_bod_info = {
++    .name = TYPE_ESP_BOD,
++    .parent = TYPE_SYS_BUS_DEVICE,
++    .instance_size = sizeof(EspBodState),
++    .class_init = bod_class_init,
++};
++
++static void esp_bod_register(void)
++{
++    type_register_static(&esp_bod_info);
++}
++
++type_init(esp_bod_register)
 diff --git a/hw/core/flash_cut.c b/hw/core/flash_cut.c
 new file mode 100644
 index 0000000..4c48a7d
@@ -831,15 +934,16 @@ index f29fe95..79f382e 100644
      mc->default_ram_size = 128 * MiB;
      mc->rom_file_has_mr = true;
 diff --git a/hw/core/meson.build b/hw/core/meson.build
-index 9fd0b5a..3ea3be1 100644
+index 9fd0b5a..be3a15f 100644
 --- a/hw/core/meson.build
 +++ b/hw/core/meson.build
-@@ -35,6 +35,8 @@ system_ss.add(files(
+@@ -35,6 +35,9 @@ system_ss.add(files(
    'machine-hmp-cmds.c',
    'machine-qmp-cmds.c',
    'machine.c',
 +  'flash_cut.c',
 +  'flash_fault.c',
++  'esp_bod.c',
    'nmi.c',
    'null-machine.c',
    'numa.c',
@@ -10297,7 +10401,7 @@ index f0ddccb..3741ab7 100644
      select UNIMP
  
 diff --git a/hw/riscv/esp32c3.c b/hw/riscv/esp32c3.c
-index f3a824c..436adbd 100644
+index f3a824c..efd2476 100644
 --- a/hw/riscv/esp32c3.c
 +++ b/hw/riscv/esp32c3.c
 @@ -47,9 +47,17 @@
@@ -10383,7 +10487,25 @@ index f3a824c..436adbd 100644
  /**
   * @brief Callback invoked when SoC's ESP32C3_RESET_GPIO_NAME pin is toggled
   */
-@@ -395,6 +434,7 @@ static void esp32c3_machine_init(MachineState *machine)
+@@ -323,6 +362,17 @@ static void esp32c3_load_firmware(MachineState *machine)
+ }
+ 
+ 
++/* hull's supply: the brown-out detector's control kept, RTC_CNTL_BROWN_OUT:
++ * on by RTC_CNTL_BROWN_OUT_ENA (bit 30). */
++static void esp32c3_bod(hwaddr at, uint32_t on_mask)
++{
++    DeviceState *bod = qdev_new("esp-bod");
++
++    qdev_prop_set_uint32(bod, "on-mask", on_mask);
++    sysbus_realize_and_unref(SYS_BUS_DEVICE(bod), &error_fatal);
++    sysbus_mmio_map_overlap(SYS_BUS_DEVICE(bod), 0, at, 3);
++}
++
+ static void esp32c3_machine_init(MachineState *machine)
+ {
+     /* First thing to do is to check if a drive format and a file ahve been passed through the command line.
+@@ -395,6 +445,7 @@ static void esp32c3_machine_init(MachineState *machine)
  
      /* Initialize the main I/O of the CPU that waits for "reset" requests */
      qdev_init_gpio_in_named(DEVICE(&ms->soc), esp32c3_reset_request, ESP32C3_RESET_GPIO_NAME, 1);
@@ -10391,7 +10513,7 @@ index f3a824c..436adbd 100644
  
      /* Initialize the I/O peripherals */
      for (int i = 0; i < ESP32C3_UART_COUNT; ++i) {
-@@ -427,6 +467,13 @@ static void esp32c3_machine_init(MachineState *machine)
+@@ -427,6 +478,13 @@ static void esp32c3_machine_init(MachineState *machine)
      object_initialize_child(OBJECT(machine), "jtag", &ms->jtag, TYPE_ESP32C3_JTAG);
      object_initialize_child(OBJECT(machine), "rgb", &ms->rgb, TYPE_ESP_RGB);
      object_initialize_child(OBJECT(machine), "twai", &ms->twai, TYPE_ESP32C3_TWAI);
@@ -10405,7 +10527,15 @@ index f3a824c..436adbd 100644
  
      /* Realize all the I/O peripherals we depend on */
  
-@@ -490,9 +537,20 @@ static void esp32c3_machine_init(MachineState *machine)
+@@ -463,6 +521,7 @@ static void esp32c3_machine_init(MachineState *machine)
+         sysbus_realize(SYS_BUS_DEVICE(&ms->rtccntl), &error_fatal);
+         MemoryRegion *mr = sysbus_mmio_get_region(SYS_BUS_DEVICE(&ms->rtccntl), 0);
+         memory_region_add_subregion_overlap(sys_mem, DR_REG_RTCCNTL_BASE, mr, 0);
++        esp32c3_bod(DR_REG_RTCCNTL_BASE + 0xd8, BIT(30));
+         /* Connect CNTL's reset-request GPIO to the SoC's reset GPIO */
+         qdev_connect_gpio_out_named(DEVICE(&ms->rtccntl), ESP32C3_RTC_CPU_RESET_GPIO, 0,
+                                     qdev_get_gpio_in_named(DEVICE(&ms->soc), ESP32C3_RESET_GPIO_NAME, 0));
+@@ -490,9 +549,20 @@ static void esp32c3_machine_init(MachineState *machine)
  
      /* GPIO realization */
      {
@@ -10426,7 +10556,7 @@ index f3a824c..436adbd 100644
      }
  
      /* (Extmem) Cache realization */
-@@ -586,6 +644,25 @@ static void esp32c3_machine_init(MachineState *machine)
+@@ -586,6 +656,25 @@ static void esp32c3_machine_init(MachineState *machine)
  
      }
  
@@ -10452,7 +10582,7 @@ index f3a824c..436adbd 100644
      /* SHA realization */
      {
          ms->sha.parent.gdma = ESP_GDMA(&ms->gdma);
-@@ -659,6 +736,47 @@ static void esp32c3_machine_init(MachineState *machine)
+@@ -659,6 +748,47 @@ static void esp32c3_machine_init(MachineState *machine)
      memory_region_add_subregion_overlap(sys_mem, DR_REG_TWAI_BASE, twai_mr, 0);
      sysbus_connect_irq(SYS_BUS_DEVICE(&ms->twai), 0,
                         qdev_get_gpio_in(DEVICE(&ms->intmatrix), ETS_TWAI_INTR_SOURCE));
@@ -10556,7 +10686,7 @@ index a3346cf..1021e05 100644
              s->sys_ext_dev_enc_dec_ctrl = value;
              break;
 diff --git a/hw/riscv/esp32c6.c b/hw/riscv/esp32c6.c
-index d6b493b..91c1f0f 100644
+index d6b493b..5c81b1b 100644
 --- a/hw/riscv/esp32c6.c
 +++ b/hw/riscv/esp32c6.c
 @@ -35,8 +35,10 @@
@@ -10606,7 +10736,24 @@ index d6b493b..91c1f0f 100644
  static void esp32c6_init_spi_flash(Esp32C6MachineState *ms, BlockBackend *blk)
  {
      DeviceState *spi_master = DEVICE(&ms->spi1);
-@@ -295,6 +317,7 @@ static void esp32c6_machine_init(MachineState *machine)
+@@ -236,6 +258,16 @@ static void esp32c6_load_firmware(MachineState *machine)
+     }
+ }
+ 
++/* hull's supply: the brown-out detector's control kept, LP_ANA_BOD_MODE0_CNTL: on by its interrupt (bit 29) or its reset (31). */
++static void esp32c6_bod(hwaddr at, uint32_t on_mask)
++{
++    DeviceState *bod = qdev_new("esp-bod");
++
++    qdev_prop_set_uint32(bod, "on-mask", on_mask);
++    sysbus_realize_and_unref(SYS_BUS_DEVICE(bod), &error_fatal);
++    sysbus_mmio_map_overlap(SYS_BUS_DEVICE(bod), 0, at, 3);
++}
++
+ static void esp32c6_machine_init(MachineState *machine)
+ {
+     BlockBackend *blk = NULL;
+@@ -295,6 +327,7 @@ static void esp32c6_machine_init(MachineState *machine)
  
      qdev_init_gpio_in_named(DEVICE(&ms->soc), esp32c6_reset_request,
                             ESP32C6_RESET_GPIO_NAME, 1);
@@ -10614,7 +10761,7 @@ index d6b493b..91c1f0f 100644
  
      /* Initialize child objects */
      for (int i = 0; i < ESP32C6_UART_COUNT; ++i) {
-@@ -379,9 +402,13 @@ static void esp32c6_machine_init(MachineState *machine)
+@@ -379,9 +412,13 @@ static void esp32c6_machine_init(MachineState *machine)
  
      /* GPIO */
      {
@@ -10628,7 +10775,7 @@ index d6b493b..91c1f0f 100644
      }
  
      /* Cache (EXTMEM) */
-@@ -419,6 +446,13 @@ static void esp32c6_machine_init(MachineState *machine)
+@@ -419,6 +456,13 @@ static void esp32c6_machine_init(MachineState *machine)
          qdev_connect_gpio_out_named(DEVICE(&ms->lp), ESP32C6_LP_RESET_GPIO, 0,
                                      qdev_get_gpio_in_named(DEVICE(&ms->soc),
                                          ESP32C6_RESET_GPIO_NAME, 0));
@@ -10642,7 +10789,7 @@ index d6b493b..91c1f0f 100644
      }
  
      /* SPI0 MEM controller (MMU, timing calibration) */
-@@ -432,6 +466,16 @@ static void esp32c6_machine_init(MachineState *machine)
+@@ -432,6 +476,16 @@ static void esp32c6_machine_init(MachineState *machine)
          memory_region_add_subregion_overlap(sys_mem, ESP32C6_SPI_MEM_BASE, mr, 0);
      }
  
@@ -10659,7 +10806,7 @@ index d6b493b..91c1f0f 100644
      /* I2C Analog Master */
      {
          sysbus_realize(SYS_BUS_DEVICE(&ms->i2c_ana_mst), &error_fatal);
-@@ -453,6 +497,63 @@ static void esp32c6_machine_init(MachineState *machine)
+@@ -453,6 +507,63 @@ static void esp32c6_machine_init(MachineState *machine)
          }
      }
  
@@ -10723,7 +10870,7 @@ index d6b493b..91c1f0f 100644
      /* SHA */
      {
          ms->sha.parent.parent.gdma = ESP_GDMA(&ms->gdma);
-@@ -494,6 +595,8 @@ static void esp32c6_machine_init(MachineState *machine)
+@@ -494,6 +605,8 @@ static void esp32c6_machine_init(MachineState *machine)
      /* MODEM_LPCON (modem clock control) */
      {
          sysbus_realize(SYS_BUS_DEVICE(&ms->modem), &error_fatal);
@@ -10732,12 +10879,13 @@ index d6b493b..91c1f0f 100644
          MemoryRegion *mr = sysbus_mmio_get_region(SYS_BUS_DEVICE(&ms->modem), 0);
          memory_region_add_subregion_overlap(sys_mem, ESP32C6_MODEM_BASE, mr, 0);
      }
-@@ -552,6 +655,8 @@ static void esp32c6_machine_init(MachineState *machine)
+@@ -552,6 +665,9 @@ static void esp32c6_machine_init(MachineState *machine)
      /* Catch-all for the entire peripheral address space (priority -1000).
       * Specific devices mapped above at priority 0 take precedence. */
      create_unimplemented_device("esp32c6.peripherals", ESP32C6_IO_START_ADDR, 0x100000);
 +    /* The random numbers, 0 each time without. */
 +    sysbus_mmio_map_overlap(SYS_BUS_DEVICE(sysbus_create_simple(TYPE_ESP32_RNG, -1, NULL)), 0, 0x600b2808, 1);
++    esp32c6_bod(0x600b2c00, BIT(29) | BIT(31));
      create_unimplemented_device("esp32c6.hp_peri", 0x20000000, 0x100000);
  }
  
@@ -11506,7 +11654,7 @@ index c3cf32e..b6bf409 100644
  
  static const TypeInfo esp32_info = {
 diff --git a/hw/xtensa/esp32s3.c b/hw/xtensa/esp32s3.c
-index 5a60acf..67a260a 100644
+index 5a60acf..2429b0e 100644
 --- a/hw/xtensa/esp32s3.c
 +++ b/hw/xtensa/esp32s3.c
 @@ -22,6 +22,8 @@
@@ -11574,7 +11722,24 @@ index 5a60acf..67a260a 100644
  };
  #define TYPE_ESP32S3_MACHINE MACHINE_TYPE_NAME("esp32s3")
  
-@@ -661,6 +684,7 @@ static void esp32s3_soc_init(Object *obj)
+@@ -453,6 +476,8 @@ static void esp32s3_init_openeth(Esp32s3SocState *ms)
+ }
+ 
+ 
++static void esp32s3_bod(hwaddr at, uint32_t on_mask);
++
+ static void esp32s3_soc_realize(DeviceState *dev, Error **errp)
+ {
+     Esp32s3SocState *s = ESP32S3_SOC(dev);
+@@ -509,6 +534,7 @@ static void esp32s3_soc_realize(DeviceState *dev, Error **errp)
+ 
+     qdev_realize(DEVICE(&s->rtc_cntl), &s->rtc_bus, &error_fatal);
+     esp32s3_soc_add_periph_device(sys_mem, &s->rtc_cntl, DR_REG_RTCCNTL_BASE);
++    esp32s3_bod(DR_REG_RTCCNTL_BASE + 0xe8, BIT(30));
+ 
+     qdev_connect_gpio_out_named(DEVICE(&s->rtc_cntl), ESP32S3_RTC_DIG_RESET_GPIO, 0,
+                                 qdev_get_gpio_in_named(dev, ESP32S3_RTC_DIG_RESET_GPIO, 0));
+@@ -661,6 +687,7 @@ static void esp32s3_soc_init(Object *obj)
  
      qdev_init_gpio_in_named(DEVICE(s), esp32s3_dig_reset,  ESP32S3_RTC_DIG_RESET_GPIO, 1);
      qdev_init_gpio_in_named(DEVICE(s), esp32s3_cpu_reset,  ESP32S3_RTC_CPU_RESET_GPIO, ESP32S3_CPU_COUNT);
@@ -11582,7 +11747,7 @@ index 5a60acf..67a260a 100644
      qdev_init_gpio_in_named(DEVICE(s), esp32s3_cpu_stall,  ESP32S3_RTC_CPU_STALL_GPIO, ESP32S3_CPU_COUNT);
      qdev_init_gpio_in_named(DEVICE(s), esp32s3_clk_update, ESP32S3_RTC_CLK_UPDATE_GPIO, 1);
  
-@@ -716,6 +740,85 @@ static void esp32s3_soc_add_unimp_device(MemoryRegion *dest, const char* name, h
+@@ -716,6 +743,95 @@ static void esp32s3_soc_add_unimp_device(MemoryRegion *dest, const char* name, h
      g_free(name_apb);
  }
  
@@ -11665,10 +11830,20 @@ index 5a60acf..67a260a 100644
 +    ESP32S3_MACHINE(obj)->lora_pins = g_strdup(value);
 +}
 +
++/* hull's supply: the brown-out detector's control kept, RTC_CNTL_BROWN_OUT: on by RTC_CNTL_BROWN_OUT_ENA (bit 30). */
++static void esp32s3_bod(hwaddr at, uint32_t on_mask)
++{
++    DeviceState *bod = qdev_new("esp-bod");
++
++    qdev_prop_set_uint32(bod, "on-mask", on_mask);
++    sysbus_realize_and_unref(SYS_BUS_DEVICE(bod), &error_fatal);
++    sysbus_mmio_map_overlap(SYS_BUS_DEVICE(bod), 0, at, 3);
++}
++
  static void esp32s3_machine_init(MachineState *machine)
  {
      DriveInfo *dinfo = drive_get(IF_MTD, 0, 0);
-@@ -756,6 +859,7 @@ static void esp32s3_machine_init(MachineState *machine)
+@@ -756,6 +872,7 @@ static void esp32s3_machine_init(MachineState *machine)
      object_initialize_child(OBJECT(ss), "efuse", &ss->efuse, TYPE_ESP32S3_EFUSE);
      object_initialize_child(OBJECT(ss), "jtag", &ss->jtag, TYPE_ESP32C3_JTAG);
      object_initialize_child(OBJECT(ss), "gpio", &ss->gpio, TYPE_ESP32S3_GPIO);
@@ -11676,7 +11851,7 @@ index 5a60acf..67a260a 100644
      object_initialize_child(OBJECT(ss), "rng", &ss->rng, TYPE_ESP32S3_RNG);
  
      object_initialize_child(OBJECT(ss), "clock", &ss->clock, TYPE_ESP32S3_CLOCK);
-@@ -856,6 +960,8 @@ static void esp32s3_machine_init(MachineState *machine)
+@@ -856,6 +973,8 @@ static void esp32s3_machine_init(MachineState *machine)
          /* Connect the Watchdog interrupt line to the interrupt matrix */
          qdev_connect_gpio_out_named(DEVICE(&ss->timg[0]), ESP32S3_WDT_IRQ_INTERRUPT, 0,
                                      qdev_get_gpio_in(intmatrix_dev, ETS_TG0_WDT_LEVEL_INTR_SOURCE));
@@ -11685,7 +11860,7 @@ index 5a60acf..67a260a 100644
      }
      {
          sysbus_realize(SYS_BUS_DEVICE(&ss->timg[1]), &error_fatal);
-@@ -870,6 +976,8 @@ static void esp32s3_machine_init(MachineState *machine)
+@@ -870,6 +989,8 @@ static void esp32s3_machine_init(MachineState *machine)
          /* Connect the Watchdog interrupt line to the interrupt matrix */
          qdev_connect_gpio_out_named(DEVICE(&ss->timg[1]), ESP32S3_WDT_IRQ_INTERRUPT, 0,
                                      qdev_get_gpio_in(intmatrix_dev, ETS_TG1_WDT_LEVEL_INTR_SOURCE));
@@ -11694,7 +11869,7 @@ index 5a60acf..67a260a 100644
      }
  
      /* System timer */
-@@ -884,16 +992,108 @@ static void esp32s3_machine_init(MachineState *machine)
+@@ -884,16 +1005,108 @@ static void esp32s3_machine_init(MachineState *machine)
      }
  
  
@@ -11805,7 +11980,7 @@ index 5a60acf..67a260a 100644
  
      }
  
-@@ -1003,6 +1203,10 @@ static void esp32s3_machine_init(MachineState *machine)
+@@ -1003,6 +1216,10 @@ static void esp32s3_machine_init(MachineState *machine)
      esp32s3_soc_add_unimp_device(sys_mem, "esp32s3.iomux", DR_REG_IO_MUX_BASE, 0x2000);
  
      
@@ -11816,7 +11991,7 @@ index 5a60acf..67a260a 100644
      esp32s3_machine_init_sd(ss);
  
      /* Need MMU initialized prior to ELF loading,
-@@ -1114,6 +1318,15 @@ static void esp32s3_machine_class_init(ObjectClass *oc, void *data)
+@@ -1114,6 +1331,15 @@ static void esp32s3_machine_class_init(ObjectClass *oc, void *data)
      mc->default_cpus = 2;
      mc->default_ram_size = 0;
      mc->fixup_ram_size = esp32s3_fixup_ram_size;

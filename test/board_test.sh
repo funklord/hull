@@ -838,6 +838,31 @@ open(sys.argv[2], "wb").write(d + b"\xff" * (4 * 1024 * 1024 - len(d)))' "$c6" "
 		joins_wpa c6w esp32-c6-devkitc-1 c6mp.fw
 		reads_i2c c6i esp32-c6-devkitc-1 c6mp.fw 6 7
 		reads_buses c6s esp32-c6-devkitc-1 c6mp.fw 2 3
+		# A C6's supply dipping, `supply dip`: ESP-IDF's bootloader turns its
+		# brown-out detector on (LP_ANA_BOD_MODE0_CNTL), so the dip resets it
+		# and MicroPython starts again.
+		printf '(machine (backend pc) (hostname "c6d") (source "image:./c6mp.fw") (tuning (pc (machine esp32-c6-devkitc-1) (icount 3) (seed 1))))\n' \
+			> "$root/c6d.conf"
+		(cd "$root" && XDG_RUNTIME_DIR=$root/run-lora XDG_DATA_HOME=$root/data HULL_ESP_LORA_QEMU=$LORA_QEMU \
+			exec timeout -k 2 200 "$hull" run -f "$root/c6d.conf" > "$root/c6d.out" 2>&1) &
+		runner=$!
+		tries=0
+		until grep -aq 'MicroPython v' "$root/c6d.out" 2> /dev/null || [ "$tries" -ge 120 ]; do
+			tries=$((tries + 1))
+			sleep 0.5
+		done
+		XDG_RUNTIME_DIR=$root/run-lora timeout 20 "$hull" exec c6d -- supply dip > /dev/null 2>&1
+		tries=0
+		until [ "$(grep -ac 'MicroPython v' "$root/c6d.out")" -ge 2 ] || [ "$tries" -ge 120 ]; do
+			tries=$((tries + 1))
+			sleep 0.5
+		done
+		XDG_RUNTIME_DIR=$root/run-lora timeout 30 "$hull" stop c6d > /dev/null 2>&1
+		wait "$runner"
+		cases=$((cases + 1))
+		{ grep -aq "caught by the board's brown-out reset" "$root/c6d.out" &&
+		  [ "$(grep -ac 'MicroPython v' "$root/c6d.out")" -ge 2 ]; } ||
+			fail "an ESP32-C6's supply dip, caught by its brown-out reset" "$(grep -a 'supply\|rst:\|MicroPython' "$root/c6d.out")"
 		cuts_power c6p esp32-c6-devkitc-1 c6mp.fw run-lora "$root/data" reset
 		cp "$root/c6mp.fw" "$root/c6b.fw"
 		printf '(machines\n  (c6x (backend pc) (source "image:./c6mp.fw") (segments "air6") (tuning (pc (machine esp32-c6-devkitc-1) (nic wifi) (icount 3))))\n  (c6y (backend pc) (source "image:./c6b.fw") (segments "air6") (tuning (pc (machine xiao-esp32c6) (nic wifi) (icount 3)))))\n' \
