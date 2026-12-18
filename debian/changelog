@@ -1,3 +1,15 @@
+hull (0.90-051) unstable; urgency=medium
+
+  * The virtualbox engine runs again where the host has VirtualBox installed:
+    hull's VirtualBox is bound over the host's in its outer vm, where
+    removing the host's failed and no machine started.
+  * A dip nothing catches may flip bits of a board's RAM too, (supply
+    (ram_percent 20)).
+  * On an ESP32 a power cut and supply cycle are a power-on: the reset's
+    cause POWERON, RTC memory as unpowered SRAM comes up.
+
+ -- Nabeel Sowan <nabeel@vibes.se>  Fri, 18 Dec 2026 18:11:01 +0100
+
 hull (0.90-050) unstable; urgency=medium
 
   * Sound a test can read: (audio (log "sound.log") (record "sounds")) logs
