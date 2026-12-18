@@ -17,6 +17,12 @@
 
 #define HULL_ESP_VERSION "9.2.2-20261109"
 #define HULL_ESP_RELEASE "esp_develop_9.2.2_20261109"
+/* The ESP8266's boot ROM, Espressif's, the public copy read off a chip by
+ * the maintainer of its qemu port; `hull esp fetch` puts it where the pc
+ * engine looks, on the holder's word (2026-12-17: "hull fetches anything a
+ * user needs"). */
+#define HULL_ESP8266_ROM_URL    "https://raw.githubusercontent.com/jcmvbkbc/esp-elf-rom/master/bootrom.bin"
+#define HULL_ESP8266_ROM_SHA256 "32f199bf10da9a08c6c4e1b556b29c7606656b8a6d04e4f17d5afa74e5d98c68"
 #define HULL_ESP_URL     "https://github.com/espressif/qemu/releases/download/esp-develop-9.2.2-20261109/"
 
 /* A release tarball for one host and one emulator, its sha256 the one

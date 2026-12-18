@@ -352,9 +352,9 @@ static int is_esp8266(const board *b)
 	return is_esp(b) && strcmp(b->chip, "esp8266") == 0;
 }
 
-/* The ESP8266's boot ROM, Espressif's and so the user's to put there, read
- * off a chip: $XDG_DATA_HOME/hull/esp8266-rom.bin, 64 kB, into `out`. 0, or
- * -1 where there is none, and the firmware is started without. */
+/* The ESP8266's boot ROM, which `hull esp fetch` puts there, or the user
+ * read off a chip: $XDG_DATA_HOME/hull/esp8266-rom.bin, 64 kB, into `out`.
+ * 0, or -1 where there is none, and the firmware is started without. */
 static int esp8266_rom(char *out, size_t cap)
 {
 	const char *data = getenv("XDG_DATA_HOME");
@@ -5684,8 +5684,8 @@ static hull_status pc_stats(hull_core *core, hull_machine *m, hull_buf *out, hul
                    "its first UART the machine's serial port, its console"
 #define ESP8266_NOTE "an ESP8266 on hull's build of Espressif's qemu (make esp-qemu-lora), booted from its " \
                      "firmware, the image: source, from flash 0; its UART0 the machine's serial port, its WiFi on " \
-                     "(network nat) or a segment. Its boot ROM is yours to read off a chip into ~/.local/share/hull/esp8266-rom.bin: without " \
-                     "it only firmware that calls none of it runs"
+                     "(network nat) or a segment. Its boot ROM is fetched by hull esp fetch into ~/.local/share/hull/esp8266-rom.bin: " \
+                     "without it only firmware that calls none of it runs"
 #define ESP_NOTE "an Espressif chip on Espressif's qemu (hull esp fetch), booted from its " \
                  "firmware, the image: source, a whole flash image; its UART0 the machine's " \
                  "serial port, its console; no radio"

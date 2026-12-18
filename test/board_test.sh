@@ -852,13 +852,27 @@ open(sys.argv[2], "wb").write(d + b"\xff" * (4 * 1024 * 1024 - len(d)))' "$c6" "
 		printf '(machine (backend pc) (hostname "e8") (source "image:./e8.fw") (tuning (pc (machine nodemcu-v2) (icount 3))))\n' > "$root/e8.conf"
 		mkdir -p "$root/run-norom"
 		chmod 700 "$root/run-norom"
-		out=$(cd "$root" && XDG_RUNTIME_DIR=$root/run-norom HULL_ESP_LORA_QEMU=$LORA_QEMU timeout -k 2 15 "$hull" run -f "$root/e8.conf" 2>&1)
+		# A data directory of its own: the suite's has the ROM `hull esp
+		# fetch` put there.
+		mkdir -p "$root/norom-data"
+		out=$(cd "$root" && XDG_RUNTIME_DIR=$root/run-norom XDG_DATA_HOME=$root/norom-data HULL_ESP_LORA_QEMU=$LORA_QEMU \
+			timeout -k 2 15 "$hull" run -f "$root/e8.conf" 2>&1)
 		cases=$((cases + 1))
 		printf '%s\n' "$out" | grep -q "called the chip's boot ROM" || fail "firmware that wants the ESP8266's boot ROM says so" "$out"
+		# The boot ROM: ESP8266_ROM's file, else as a user has it, by
+		# `hull esp fetch`, which fetches it against its pin.
+		mkdir -p "$root/run-rom" "$root/romdata/hull"
+		chmod 700 "$root/run-rom"
 		if [ -f "${ESP8266_ROM:-/nonexistent}" ]; then
-			mkdir -p "$root/run-rom" "$root/romdata/hull"
-			chmod 700 "$root/run-rom"
 			cp "$ESP8266_ROM" "$root/romdata/hull/esp8266-rom.bin"
+		else
+			cases=$((cases + 1))
+			out=$(XDG_DATA_HOME=$root/romdata XDG_CACHE_HOME=${HULL_TEST_CACHE:-$HOME/.cache} timeout 120 "$hull" esp fetch 2>&1) &&
+				[ "$(sha256sum < "$root/romdata/hull/esp8266-rom.bin" | cut -d' ' -f1)" = \
+				  32f199bf10da9a08c6c4e1b556b29c7606656b8a6d04e4f17d5afa74e5d98c68 ] ||
+				fail "hull esp fetch fetches the ESP8266's boot ROM as pinned" "$out"
+		fi
+		if [ -f "$root/romdata/hull/esp8266-rom.bin" ]; then
 			(cd "$root" && XDG_RUNTIME_DIR=$root/run-rom XDG_DATA_HOME=$root/romdata HULL_ESP_LORA_QEMU=$LORA_QEMU \
 				exec timeout -k 2 200 "$hull" run -f "$root/e8.conf" > "$root/e8.out" 2>&1) &
 			runner=$!
@@ -963,7 +977,7 @@ open(sys.argv[2], "wb").write(z.read(name))' "$at" "$root/at8.fw"
 				printf 'board: no Tasmota tried: it was not fetched\n'
 			fi
 		else
-			printf 'board: no MicroPython on an ESP8266: ESP8266_ROM names no boot ROM\n'
+			printf 'board: no MicroPython on an ESP8266: no boot ROM, ESP8266_ROM names none and hull esp fetch had none\n'
 		fi
 	else
 		printf 'board: no ESP8266 firmware tried: MicroPython for it not fetched\n'

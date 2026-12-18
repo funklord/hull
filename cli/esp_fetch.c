@@ -4,7 +4,9 @@
  * downloaded over https, each checked against its sha256 and unpacked as
  * the user into $XDG_CACHE_HOME/hull/esp-qemu-VERSION, where an ESP32
  * board's machine runs it from. Built beside where it goes and renamed
- * in, so a fetch cut short leaves nothing that looks whole.
+ * in, so a fetch cut short leaves nothing that looks whole. And the
+ * ESP8266's boot ROM, pinned there too, into $XDG_DATA_HOME/hull, where
+ * the pc engine gives it an ESP8266 board.
  */
 
 #define _GNU_SOURCE
@@ -23,6 +25,57 @@
 #include "esp_fetch.h"
 #include "kernel_fetch.h"
 #include "store.h"
+
+/* The ESP8266's boot ROM into $XDG_DATA_HOME/hull/esp8266-rom.bin, unless
+ * one of 64 kB is there: fetched beside it and renamed in. */
+static int fetch_esp8266_rom(char *why, size_t cap)
+{
+	const char *data = getenv("XDG_DATA_HOME");
+	const char *home = getenv("HOME");
+	char        dir[4096];
+	char        rom[4200];
+	char        part[4300];
+	struct stat is;
+	int         n;
+
+	if (data != NULL && data[0] == '/')
+		n = snprintf(dir, sizeof dir, "%s/hull", data);
+	else if (home != NULL && home[0] == '/')
+		n = snprintf(dir, sizeof dir, "%s/.local/share/hull", home);
+	else {
+		snprintf(why, cap, "neither XDG_DATA_HOME nor HOME names a place for the ESP8266's boot ROM");
+		return -1;
+	}
+	if (n < 0 || (size_t)n >= sizeof dir) {
+		snprintf(why, cap, "the place for the ESP8266's boot ROM is too long a path");
+		return -1;
+	}
+	snprintf(rom, sizeof rom, "%s/esp8266-rom.bin", dir);
+	if (stat(rom, &is) == 0 && is.st_size == 65536)
+		return 0;
+	for (char *slash = strchr(dir + 1, '/'); ; slash = strchr(slash + 1, '/')) {
+		if (slash != NULL)
+			*slash = '\0';
+		if (mkdir(dir, 0755) != 0 && errno != EEXIST) {
+			snprintf(why, cap, "%s: %s", dir, strerror(errno));
+			return -1;
+		}
+		if (slash == NULL)
+			break;
+		*slash = '/';
+	}
+	snprintf(part, sizeof part, "%s.part-%ld", rom, (long)getpid());
+	fprintf(stderr, "hull: fetching the ESP8266's boot ROM, 64 kB: %s\n", HULL_ESP8266_ROM_URL);
+	if (hull_fetch_file(HULL_ESP8266_ROM_URL, HULL_ESP8266_ROM_SHA256, part, why, cap) != 0)
+		return -1;
+	if (chmod(part, 0644) != 0 || rename(part, rom) != 0) {
+		snprintf(why, cap, "%s: %s", rom, strerror(errno));
+		unlink(part);
+		return -1;
+	}
+	fprintf(stderr, "hull: the ESP8266's boot ROM is %s\n", rom);
+	return 0;
+}
 
 int hull_esp_fetch(char *why, size_t cap)
 {
@@ -45,6 +98,8 @@ int hull_esp_fetch(char *why, size_t cap)
 		snprintf(why, cap, "neither XDG_CACHE_HOME nor HOME names a place for Espressif's qemu");
 		return -1;
 	}
+	if (fetch_esp8266_rom(why, cap) != 0)
+		return -1;
 	snprintf(made, sizeof made, "%s/%s", dir, made_by[1]);
 	if (access(made, X_OK) == 0) {
 		printf("%s\n", dir);
