@@ -2543,7 +2543,13 @@ _Static_assert(MAX_WAITING * 2u <= MAX_CLIENTS, "a line must leave room for what
 
 /* What a run or a lease asks of a pool: `count` entries, the `named` of
  * them by name and the rest whichever fills first, of the kind asked. */
-enum { WANT_ANY, WANT_SOFTWARE, WANT_BOARD };
+enum { WANT_ANY, WANT_SOFTWARE, WANT_BOARD, WANT_HOST };
+
+/* A member's kind as pools.conf and a lease's file say it. */
+static const char *kind_name(int kind)
+{
+	return kind == HULL_BOARD ? "board" : kind == HULL_HOST ? "host" : "slot";
+}
 
 typedef struct want {
 	int      kind;
@@ -2582,7 +2588,7 @@ static int broker_mode;   /* this is `hull broker`: no machines, its leases for 
 /* An entry of a pool by name, held by a lease. */
 typedef struct held_member {
 	char name[64];
-	int  board;
+	int  kind;    /* HULL_SLOT, HULL_BOARD or HULL_HOST */
 } held_member;
 
 /* A lease (section 4.12): `count` slots of `pool`, held until released,
@@ -2610,6 +2616,10 @@ typedef struct lease {
 	 * back what nobody has acted on. */
 	long long   unheld_until;
 	const void *told;
+	/* A run's own, `run` 1 asked of a user's core: its place on a host
+	 * (section 4.12), held while the frontend that asked is connected, and
+	 * on no disk, so that a frontend however it ends gives it back. */
+	const void *bound;
 } lease;
 
 static lease leases[MAX_LEASES];
@@ -2728,7 +2738,7 @@ static int within_budget(const char *pool, const hull_pool *p, const want *w, ch
 			         w->cpus);
 		return 0;
 	}
-	if (p->spare_mib != 0u && w->is_run && w->kind != WANT_BOARD) {
+	if (p->spare_mib != 0u && w->is_run && (w->kind == WANT_SOFTWARE || w->kind == WANT_ANY)) {
 		unsigned total;
 		unsigned spare;
 
@@ -2773,7 +2783,9 @@ static void machine_arch(const hull_sexpr_doc *doc, const hull_sexpr_form *machi
 /* Of `kind`, and of `arch` where both it and a board say one. */
 static int member_fits(const hull_member *m, int kind, const char *arch)
 {
-	return (kind == WANT_ANY || m->board == (kind == WANT_BOARD)) &&
+	int wanted = kind == WANT_BOARD ? HULL_BOARD : kind == WANT_HOST ? HULL_HOST : HULL_SLOT;
+
+	return (kind == WANT_ANY || m->kind == wanted) &&
 	       (arch == NULL || arch[0] == '\0' || m->arch[0] == '\0' || strcmp(m->arch, arch) == 0);
 }
 
@@ -2783,7 +2795,7 @@ static void tally(const char *pool, const hull_pool *p, int kind, const char *ar
                   unsigned *used, unsigned *total)
 {
 	*used = *total = 0u;
-	if (kind != WANT_BOARD) {
+	if (kind == WANT_SOFTWARE || kind == WANT_ANY) {
 		*total = (unsigned)p->capacity;
 		*used  = unnamed_held(pool);
 	}
@@ -2855,6 +2867,7 @@ static int refused(const char *pool, const hull_pool *p, want *w, const char *cl
 	unsigned every;
 	unsigned boards = 0u;
 	unsigned slots = 0u;
+	unsigned hosts = 0u;
 	unsigned kept = 0u;   /* of those named, what only a name is given */
 
 	if (p->wrong[0] != '\0') {
@@ -2874,8 +2887,7 @@ static int refused(const char *pool, const hull_pool *p, want *w, const char *cl
 			return 1;
 		}
 		if (!member_fits(m, w->kind, NULL)) {
-			snprintf(why, cap, "member %s of pool %s is a %s", m->name, pool,
-			         m->board ? "board" : "slot");
+			snprintf(why, cap, "member %s of pool %s is a %s", m->name, pool, kind_name(m->kind));
 			return 1;
 		}
 		if (!member_fits(m, w->kind, w->arch)) {
@@ -2888,14 +2900,22 @@ static int refused(const char *pool, const hull_pool *p, want *w, const char *cl
 				snprintf(why, cap, "member %s is named twice", m->name);
 				return 1;
 			}
-		boards += m->board ? 1u : 0u;
-		slots  += m->board ? 0u : 1u;
+		boards += m->kind == HULL_BOARD ? 1u : 0u;
+		slots  += m->kind == HULL_SLOT ? 1u : 0u;
+		hosts  += m->kind == HULL_HOST ? 1u : 0u;
 		kept   += m->by_name ? 1u : 0u;
 	}
-	if (w->kind == WANT_ANY && w->named == w->count && w->named > 0u && (boards == 0u || slots == 0u))
-		w->kind = boards > 0u ? WANT_BOARD : WANT_SOFTWARE;
+	/* Named, and all of one kind: a lease of that kind. */
+	if (w->kind == WANT_ANY && w->named == w->count && w->named > 0u &&
+	    (boards == w->named || slots == w->named || hosts == w->named))
+		w->kind = boards == w->named ? WANT_BOARD : hosts == w->named ? WANT_HOST : WANT_SOFTWARE;
 	if (w->is_run && w->kind == WANT_SOFTWARE && over_budget(pool, p, w, why, cap))
 		return 1;
+	if (is_unlimited(p) && w->kind == WANT_HOST) {
+		snprintf(why, cap, "pool %s has no hosts to send a run to: (members (host \"NAME\" "
+		         "(address \"ssh://HOST\"))) in pools.conf", pool);
+		return 1;
+	}
 	if (is_unlimited(p)) {
 		if (w->kind != WANT_BOARD)
 			return 0;
@@ -2903,9 +2923,11 @@ static int refused(const char *pool, const hull_pool *p, want *w, const char *cl
 		         "pools.conf", pool);
 		return 1;
 	}
-	boards = 0u;
-	for (unsigned i = 0u; i < p->count; i++)
-		boards += p->members[i].board ? 1u : 0u;
+	boards = hosts = 0u;
+	for (unsigned i = 0u; i < p->count; i++) {
+		boards += p->members[i].kind == HULL_BOARD ? 1u : 0u;
+		hosts  += p->members[i].kind == HULL_HOST ? 1u : 0u;
+	}
 	tally(pool, p, w->kind, w->arch, 0, &used, &every);
 	tally(pool, p, w->kind, w->arch, 1, &used, &total);
 	total += kept;
@@ -2914,10 +2936,21 @@ static int refused(const char *pool, const hull_pool *p, want *w, const char *cl
 		         "NAME`, the names in `hull pool ls %s`", pool, pool, pool);
 		return 1;
 	}
+	if (total == 0u && w->kind == WANT_SOFTWARE && hosts > 0u) {
+		snprintf(why, cap, "pool %s is of hosts, and a run is sent to one by `hull run` of one "
+		         "machine, named where the file has several", pool);
+		return 1;
+	}
 	if (total == 0u && w->kind == WANT_SOFTWARE) {
 		snprintf(why, cap, "pool %s has nothing for a %s machine, only boards: a (capacity N) or "
 		         "a (slot ...) of its members in pools.conf", pool,
 		         class_name != NULL ? class_name : "software");
+		return 1;
+	}
+	if (total == 0u && w->kind == WANT_HOST) {
+		snprintf(why, cap, hosts == 0u ?
+		         "pool %s has no hosts to send a run to: (members (host \"NAME\" (address \"ssh://HOST\"))) "
+		         "in pools.conf" : "pool %s gives its hosts only by name", pool);
 		return 1;
 	}
 	if (total == 0u && boards == 0u) {
@@ -2994,11 +3027,11 @@ static int pick(const char *pool, const hull_pool *p, const want *w, long long s
 	unsigned needed = w->count - w->named;
 	unsigned unnamed = 0u;
 	unsigned taken = 0u;
-	int      unnamed_done = w->kind == WANT_BOARD;
+	int      unnamed_done = w->kind == WANT_BOARD || w->kind == WANT_HOST;
 
 	if (!within_budget(pool, p, w, NULL, 0u))
 		return 0;
-	if (w->kind != WANT_BOARD) {
+	if (w->kind == WANT_SOFTWARE || w->kind == WANT_ANY) {
 		unsigned held = unnamed_held(pool);
 
 		unnamed = is_unlimited(p) ? needed :
@@ -3010,7 +3043,7 @@ static int pick(const char *pool, const hull_pool *p, const want *w, long long s
 		if (m == NULL || m->broken || is_held(m->name))
 			return 0;
 		snprintf(out[taken].name, sizeof out[taken].name, "%s", m->name);
-		out[taken++].board = m->board;
+		out[taken++].kind = m->kind;
 	}
 	for (unsigned i = 0u; needed > 0u && i <= p->count; i++) {
 		const hull_member *m = i < p->count ? &p->members[i] : NULL;
@@ -3030,7 +3063,7 @@ static int pick(const char *pool, const hull_pool *p, const want *w, long long s
 		    is_held(m->name) || named_ahead(pool, m->name, since))
 			continue;
 		snprintf(out[taken].name, sizeof out[taken].name, "%s", m->name);
-		out[taken++].board = m->board;
+		out[taken++].kind = m->kind;
 		needed--;
 	}
 	*out_count = taken;
@@ -3079,7 +3112,7 @@ static int lease_entry(const lease *l, int board, char *member, size_t cap)
 	unsigned unnamed = 0u;
 
 	for (unsigned k = 0u; k < l->held_count; k++) {
-		int taken = l->held[k].board != board;
+		int taken = l->held[k].kind != (board ? HULL_BOARD : HULL_SLOT);
 
 		for (unsigned i = 0u; i < MAX_MACHINES && !taken; i++)
 			taken = machines[i].used && !machines[i].exited &&
@@ -3118,7 +3151,7 @@ static int save_lease(const lease *l)
 		ok = ok && fprintf(file, "holder %s\nmemory %u\ncpus %u\nrun %d\nclaims %u\n", l->holder,
 		                   l->memory_mib, l->cpus, l->run, l->unnamed_claimed) > 0;
 	for (unsigned i = 0u; ok && i < l->held_count; i++)
-		ok = fprintf(file, "member %s %s %d\n", l->held[i].board ? "board" : "slot",
+		ok = fprintf(file, "member %s %s %d\n", kind_name(l->held[i].kind),
 		             l->held[i].name, l->claimed[i]) > 0;
 	ok = fclose(file) == 0 && ok;
 	if (!ok || rename(made, path) != 0) {
@@ -3159,7 +3192,8 @@ static void load_leases(void)
 			for (int claimed = 0; l.held_count < HULL_POOL_MEMBERS &&
 			     fscanf(file, " member %7s %63s %d", kind, l.held[l.held_count].name, &claimed) == 3;
 			     l.held_count++) {
-				l.held[l.held_count].board = strcmp(kind, "board") == 0;
+				l.held[l.held_count].kind = strcmp(kind, "board") == 0 ? HULL_BOARD :
+				                            strcmp(kind, "host") == 0 ? HULL_HOST : HULL_SLOT;
 				l.claimed[l.held_count] = claimed != 0;
 			}
 			leases[n++] = l;
@@ -5064,6 +5098,7 @@ static void handle_lease_ask(client *c, uint32_t ch, const hull_sexpr_doc *body)
 	asked.memory_mib = (unsigned)memory;
 	asked.cpus = (unsigned)cpus;
 	asked.kind  = strcmp(kind, "board") == 0 ? WANT_BOARD :
+	              strcmp(kind, "host") == 0  ? WANT_HOST :
 	              strcmp(kind, "slot") == 0  ? WANT_SOFTWARE : WANT_ANY;
 	/* A run's arch, which a board saying one must be (section 4.12). */
 	if (hull_msg_find(body, "arch", &value) &&
@@ -5145,7 +5180,9 @@ static void handle_lease_ask(client *c, uint32_t ch, const hull_sexpr_doc *body)
 			l->unheld_until = monotonic_ms() + BROKER_HOLD_MS;
 			l->told         = c;
 		}
-		if (!broker_mode && save_lease(l) != 0) {
+		if (!broker_mode && run != 0)
+			l->bound = c;
+		if (!broker_mode && run == 0 && save_lease(l) != 0) {
 			*l = (lease){ 0 };
 			send_error(c, ch, "the lease could not be kept in hull/leases");
 			return;
@@ -5238,6 +5275,14 @@ static void handle_hold(client *c, uint32_t ch, const hull_sexpr_doc *body)
 	send_simple(c, "(4:done", ch);
 }
 
+/* The leases that were `c`'s run's own, now that it has gone. */
+static void bound_back(const client *c)
+{
+	for (unsigned i = 0u; i < MAX_LEASES; i++)
+		if (leases[i].used && leases[i].bound == c)
+			end_lease(&leases[i], "the run it was for ended");
+}
+
 /* What `c` was told and has not held, now that it has gone. */
 static void unheld_back(const client *c)
 {
@@ -5282,7 +5327,7 @@ static void handle_claim(client *c, uint32_t ch, const hull_sexpr_doc *body)
 	for (unsigned i = 0u; i < l->held_count && member == NULL; i++) {
 		const hull_member *held = pool != NULL ? member_of(pool, l->held[i].name) : NULL;
 
-		if (l->held[i].board == board && !l->claimed[i] &&
+		if (l->held[i].kind == (board ? HULL_BOARD : HULL_SLOT) && !l->claimed[i] &&
 		    (held == NULL || member_fits(held, WANT_BOARD, arch))) {
 			l->claimed[i] = 1;
 			member = l->held[i].name;
@@ -5330,7 +5375,7 @@ static void handle_broken(client *c, uint32_t ch, const hull_sexpr_doc *body)
 	    hull_msg_string(body, &value, member, sizeof member) &&
 	    (l = find_lease(id)) != NULL && may_touch(c, l))
 		for (unsigned i = 0u; i < l->held_count; i++)
-			held |= l->held[i].board && strcmp(l->held[i].name, member) == 0;
+			held |= l->held[i].kind == HULL_BOARD && strcmp(l->held[i].name, member) == 0;
 	if (!held) {
 		send_error(c, ch, "no such lease is held");
 		return;
@@ -5618,7 +5663,7 @@ static void handle_members(client *c, uint32_t ch, const hull_sexpr_doc *body)
 		hull_msg_raw(&m, ")(6:holder");
 		hull_msg_text(&m, holder != NULL ? holder : "");
 		hull_msg_raw(&m, ")(4:kind");
-		hull_msg_text(&m, entry->board ? "board" : "slot");
+		hull_msg_text(&m, kind_name(entry->kind));
 		hull_msg_raw(&m, ")(4:name");
 		hull_msg_text(&m, entry->name);
 		hull_msg_raw(&m, ")(8:priority");
@@ -5939,6 +5984,7 @@ static void flush_all(void)
 	for (unsigned i = 0u; i < MAX_CLIENTS; i++)
 		if (clients[i].used && (clients[i].dead || clients[i].closing)) {
 			unheld_back(&clients[i]);
+			bound_back(&clients[i]);
 			disconnect(&clients[i]);
 		}
 }

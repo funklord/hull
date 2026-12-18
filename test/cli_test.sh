@@ -4041,6 +4041,93 @@ out=$(cd / && timeout 30 "$hull_abs" run -f "$root/pnext.conf" 2>&1)
 	fail "a run that waits for a slot did not say so, or did not run once it freed" "$out"
 wait "$pholder" 2>/dev/null
 expect 125 'pool nosuchpool is not one the user.s pools.conf names' "$hull" run -f "$root/pnowhere.conf"
+# A pool of hosts (section 4.12): a run is placed on one of its hosts
+# before it is planned, "local" this one, by a place the frontend holds
+# while it is connected; the next waits in line for it, or is 75 where it
+# does not wait; a frontend killed gives its place back; a file of
+# several machines in such a pool is told how a run is placed.
+printf '(pools (thosts (members (host "h1" (address "local")))))\n' > "$root/home/.config/hull/pools.conf"
+conf hp1 '(pool "thosts") (hostname "hp1") (command "/probe" "say" "ready" "sleep" "4")'
+conf hp2 '(pool "thosts") (hostname "hp2") (command "/probe" "say" "ran")'
+rm -f "$root/hp1.out"
+(cd / && exec timeout -k 2 30 "$hull_abs" run -f "$root/hp1.conf" > "$root/hp1.out" 2>&1) &
+hp1=$!
+tries=0
+until grep -q '^ready$' "$root/hp1.out" 2>/dev/null || [ "$tries" -ge 40 ]; do
+	tries=$((tries + 1))
+	sleep 0.25
+done
+cases=$((cases + 1))
+grep -q '^hull: pool thosts placed the run on h1, this host$' "$root/hp1.out" ||
+	fail "a run of a pool of hosts was not placed on its one host" "$(cat "$root/hp1.out")"
+expect 0 '^h1 +host +- +0 +leased +lease-[0-9a-f]{8}$' "$hull" pool ls thosts
+expect 75 'no slot of pool thosts: 1 of 1 in use, and the lease does not wait' \
+	sh -c 'cd / && exec "$0" run --no-wait -f "$1"' "$hull_abs" "$root/hp2.conf"
+cases=$((cases + 1))
+out=$(cd / && timeout 30 "$hull_abs" run -f "$root/hp2.conf" 2>&1)
+[ $? = 0 ] && printf '%s\n' "$out" | grep -q 'waiting for a slot of pool thosts' &&
+	printf '%s\n' "$out" | grep -q 'placed the run on h1' && printf '%s\n' "$out" | grep -qx 'ran' ||
+	fail "a run in a pool of hosts did not wait for the place, or did not run once it freed" "$out"
+wait "$hp1" 2>/dev/null
+rm -f "$root/hp1.out"
+(cd / && exec "$hull_abs" run -f "$root/hp1.conf" > "$root/hp1.out" 2>&1) &
+hp1=$!
+tries=0
+until grep -q '^ready$' "$root/hp1.out" 2>/dev/null || [ "$tries" -ge 40 ]; do
+	tries=$((tries + 1))
+	sleep 0.25
+done
+kill -KILL "$hp1"
+wait "$hp1" 2>/dev/null
+cases=$((cases + 1))
+tries=0
+until "$hull" pool ls 2>/dev/null | grep -Eq '^thosts +1 +0 +0$' || [ "$tries" -ge 40 ]; do
+	tries=$((tries + 1))
+	sleep 0.25
+done
+"$hull" pool ls 2>/dev/null | grep -Eq '^thosts +1 +0 +0$' ||
+	fail "a frontend killed did not give its place on a host back" "$("$hull" pool ls 2>&1)"
+# A host that lacks what the run needs is passed over, and with none left
+# the run ends 69 saying so; a workload's own 69 is its status, the
+# workload run once.
+# (needs ...) is of the host's own tools, so the machine is the host's /.
+printf '(machine (source "dir:/") (backend chroot) (pool "thosts") (hostname "hneed") (needs (commands "no-such-tool-anywhere")) (command "/bin/echo" "ran"))\n' \
+	> "$root/hneed.conf"
+cases=$((cases + 1))
+out=$(cd / && timeout 30 "$hull_abs" run -f "$root/hneed.conf" 2>&1)
+[ $? = 69 ] && printf '%s\n' "$out" | grep -q 'lacks what the run needs: commands no-such-tool-anywhere' &&
+	printf '%s\n' "$out" | grep -q '^hull: no host of pool thosts could run it' &&
+	! printf '%s\n' "$out" | grep -qx 'ran' ||
+	fail "a run no host of its pool could run did not end 69 saying so" "$out"
+conf h69 '(pool "thosts") (hostname "h69") (command "/probe" "say" "once" "exit" "69")'
+cases=$((cases + 1))
+out=$(cd / && timeout 30 "$hull_abs" run -f "$root/h69.conf" 2>&1)
+[ $? = 69 ] && [ "$(printf '%s\n' "$out" | grep -cx 'once')" = 1 ] &&
+	[ "$(printf '%s\n' "$out" | grep -c 'placed the run on')" = 1 ] ||
+	fail "a workload's own 69 on a placed run was taken for a host's and run again" "$out"
+# pools.conf changed by hull pool host and hull pool remove where the
+# change is, a comment and the rest kept: back as it was, byte for byte.
+printf '; mine\n(pools\n  (thosts (members   ; hosts\n    (host "h1" (address "local")))))\n' \
+	> "$root/home/.config/hull/pools.conf"
+cp "$root/home/.config/hull/pools.conf" "$root/pools.before"
+expect 0 '' "$hull" pool host thosts h2 ssh://nowhere.invalid --capacity 2
+expect 0 '^h2\.2 +host +- +0 +free' "$hull" pool ls thosts
+expect 0 '' "$hull" pool remove thosts h2.1
+cases=$((cases + 1))
+cmp -s "$root/pools.before" "$root/home/.config/hull/pools.conf" ||
+	fail "pool host then pool remove did not leave pools.conf as it was" \
+	     "$(cat "$root/home/.config/hull/pools.conf")"
+expect 1 'one word' "$hull" pool host thosts 'a b' local
+expect 1 'ssh://' "$hull" pool host thosts h3 ftp://h3
+expect 1 'pool thosts has no member h9' "$hull" pool remove thosts h9
+printf '(machines (one (source "dir:./rootfs") (backend chroot) (pool "thosts") (command "/probe" "say" "x")))\n' > "$root/hmany.conf"
+expect 125 'pool thosts is of hosts, and a run is sent to one by .hull run. of one machine' \
+	sh -c 'cd / && exec "$0" run -f "$1"' "$hull_abs" "$root/hmany.conf"
+tries=0
+while "$hull" ps 2>/dev/null | grep -Eq '^hp1 .* running$' && [ "$tries" -lt 40 ]; do
+	tries=$((tries + 1))
+	sleep 0.25
+done
 # Leases: a pool of two, one slot leased and its id alone on stdout; the
 # lease and the pool listed; a machine run under the lease, a second
 # refused it; a lease of more than the pool has refused; the lease's

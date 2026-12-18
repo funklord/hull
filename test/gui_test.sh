@@ -622,9 +622,30 @@ printf '%s\n' '(pools (gui-boards (members (board "gui-gb" (address "127.0.0.1")
 mkdir -p "$XDG_DATA_HOME/hull/boards"
 echo 'no answer' > "$XDG_DATA_HOME/hull/boards/gui-gb.broken"
 keys "$dir" "b'\\x1bp'" "b'\\x1b[B'" "b'\\r'" "b'\\x1bf'"
-has "$out" 'gui-gb +127\.0\.0\.1 +broken' "Pools lists the broken board"
+has "$out" 'gui-gb +board +0 +broken' "Pools lists the broken board"
 out=$(timeout 10 "$hull" board ls gui-boards 2>&1)
 has "$out" '^gui-gb .* up$' "Fix put the board back"
+# A pool of hosts: each place of each host listed, as hull pool ls has it.
+printf '%s\n' '(pools (gui-hosts (members (host "gui-h" (address "local") (capacity 2)))))' \
+	> "$XDG_CONFIG_HOME/hull/pools.conf"
+keys "$dir" "b'\\x1bp'" "b'\\x1b[B'" "b'\\r'"
+has "$out" 'gui-h\.1 +host +0 +free' "Pools lists a host's first place"
+has "$out" 'gui-h\.2 +host +0 +free' "Pools lists a host's second place"
+# Add Host and Remove change pools.conf as hull pool host and hull pool
+# remove do, the rest of the file as it was: a host beside gui-h, then
+# gui-h taken out by its first place, the first member listed.
+keys "$dir" "b'\\x1bp'" "b'\\x1b[B'" "b'\\r'" "b'\\x1bh'" "b'gui-n'" "b'\\t'" "b'local'" "b'\\r'"
+cases=$((cases + 1))
+grep -q '(host "gui-n" (address "local"))' "$XDG_CONFIG_HOME/hull/pools.conf" &&
+	grep -q '(host "gui-h" (address "local") (capacity 2))' "$XDG_CONFIG_HOME/hull/pools.conf" ||
+	fail "Add Host did not put a host in pools.conf beside the other" \
+	     "$(cat "$XDG_CONFIG_HOME/hull/pools.conf")"
+keys "$dir" "b'\\x1bp'" "b'\\x1b[B'" "b'\\r'" "b'\\x1bm'" "b'\\r'"
+cases=$((cases + 1))
+grep -q '(host "gui-n" (address "local"))' "$XDG_CONFIG_HOME/hull/pools.conf" &&
+	! grep -q '"gui-h"' "$XDG_CONFIG_HOME/hull/pools.conf" ||
+	fail "Remove did not take out the host of the place chosen, and that alone" \
+	     "$(cat "$XDG_CONFIG_HOME/hull/pools.conf")"
 rm -f "$XDG_CONFIG_HOME/hull/pools.conf"
 
 # Saved: the list again, with no file given.

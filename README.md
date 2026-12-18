@@ -936,6 +936,46 @@ pool's `(capacity N)` and its slots, a hw machine on its boards.
   machine in a pool of only boards, or a hw machine in a pool with none.
 - A request waiting for one named entry holds up nothing else in the pool.
 
+### One line over several hosts
+
+A pool of hosts sends each run whole to whichever of them has a place first,
+as `-H` would, every run waiting in one line, first come first served. The
+line is your own core's, so the runs are yours; the hosts need nothing but
+hull and your ssh login.
+
+```scheme
+(pools
+  (farm (members
+    (host "here" (address "local") (capacity 6))      ; this host, six at once
+    (host "nas"  (address "ssh://nas") (capacity 4)))))
+```
+
+```scheme
+(machine (pool "farm") (source "dir:/") (command "make" "check"))
+```
+
+```
+$ hull run -f check.conf
+hull: waiting for a slot of pool farm: 10 of 10 in use, place 1 in line, waited 0s
+hull: pool farm placed the run on nas.2, ssh://nas
+```
+
+- A host's `(capacity N)` is how many runs it takes at once, 1 by default;
+  `hull pool ls farm` lists each place, `nas.1` to `nas.4`, and who holds it.
+- The place is held while `hull run` is: however it ends, killed included,
+  the next in line gets it.
+- On the host the run is that host's like any other: its own pools, its own
+  limits, and paths meaning what `-H` makes them mean.
+- `--wait D` and `--no-wait` are the line's, 75 where no place came.
+- A host without what the run's `(needs (commands "clang"))` names, or one
+  that does not answer, is passed over for the next; where none has it the
+  run ends 69 and says so. A workload's own 69 is its own, and not run again.
+- A file of several machines is not placed: name one, `hull run -f FILE NAME`.
+- `hull pool host farm nas ssh://nas --capacity 4` puts a host in a pool, or
+  changes it, and `hull pool remove farm nas` takes it out; the rest of
+  `pools.conf`, comments included, stays as you wrote it. hull-gui's Pools
+  window lists each place and has the same as Add Host and Remove.
+
 ### A pool shared between people or hosts
 
 Each user's core sees only that user's machines, so a shared bench needs one

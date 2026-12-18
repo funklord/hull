@@ -196,8 +196,9 @@ static void add_member(hull_pool *pool, const hull_sexpr_doc *doc, const hull_se
 
 	if (item->kind != HULL_SEXPR_LIST || !hull_sexpr_child(doc, item, &head))
 		return;
-	m.board = hull_sexpr_is(doc, &head, "board");
-	if ((!m.board && !hull_sexpr_is(doc, &head, "slot")) || !hull_sexpr_next(doc, &head, &name) ||
+	m.kind = hull_sexpr_is(doc, &head, "board") ? HULL_BOARD :
+	         hull_sexpr_is(doc, &head, "host") ? HULL_HOST : HULL_SLOT;
+	if ((m.kind == HULL_SLOT && !hull_sexpr_is(doc, &head, "slot")) || !hull_sexpr_next(doc, &head, &name) ||
 	    hull_sexpr_value(doc, &name, (uint8_t *)m.name, sizeof m.name - 1u, &n) != HULL_SEXPR_OK)
 		return;
 	m.name[n] = '\0';
@@ -227,7 +228,45 @@ static void add_member(hull_pool *pool, const hull_sexpr_doc *doc, const hull_se
 	}
 	if (m.by_name)
 		m.priority = INT_MIN;
-	if (m.board) {
+	if (m.kind == HULL_HOST) {
+		char     capacity[24];
+		long     places;
+
+		field(doc, item, "address", m.address, sizeof m.address);
+		if (m.address[0] == '\0' ||
+		    (strcmp(m.address, "local") != 0 && strncmp(m.address, "ssh://", 6u) != 0) ||
+		    strpbrk(m.address, " \t\r\n") != NULL) {
+			snprintf(pool->wrong, sizeof pool->wrong, "host %s has no (address \"ssh://HOST\") "
+			         "or (address \"local\")", m.name);
+			return;
+		}
+		field(doc, item, "capacity", capacity, sizeof capacity);
+		places = capacity[0] != '\0' ? strtol(capacity, &end, 10) : 1;
+		if ((capacity[0] != '\0' && *end != '\0') || places < 1 ||
+		    places > (long)(HULL_POOL_MEMBERS - pool->count)) {
+			snprintf(pool->wrong, sizeof pool->wrong, "host %s: (capacity %s) is not a count the "
+			         "pool has room for", m.name, capacity);
+			return;
+		}
+		/* One member a place, each its own name, so that a place is held as a
+		 * board is: NAME where there is one, NAME.1 to NAME.N where more. */
+		if (places > 1 && strlen(m.name) > 52u) {
+			snprintf(pool->wrong, sizeof pool->wrong, "host %s: its name is too long", m.name);
+			return;
+		}
+		for (long i = 1; i <= places; i++) {
+			hull_member place = m;
+
+			if (places > 1)
+				snprintf(place.name, sizeof place.name, "%.52s.%u", m.name, (unsigned)i);
+			for (at = pool->count; at > 0u && pool->members[at - 1u].priority < place.priority; at--)
+				pool->members[at] = pool->members[at - 1u];
+			pool->members[at] = place;
+			pool->count++;
+		}
+		return;
+	}
+	if (m.kind == HULL_BOARD) {
 		field(doc, item, "address", address, sizeof address);
 		if (address[0] == '\0') {
 			snprintf(pool->wrong, sizeof pool->wrong, "board %s has no (address ...)", m.name);

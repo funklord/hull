@@ -73,6 +73,7 @@
 #include "vbox_fetch.h"
 #include "vbox_host.h"
 #include "esp_fetch.h"
+#include "pool_edit.h"
 #include "sources_fetch.h"
 #include "bootdriver.h"
 #include "86box_fetch.h"
@@ -138,10 +139,18 @@ typedef struct report {
  * within its wait, which a pipeline may try again (section 4.12); 69,
  * EX_UNAVAILABLE, where the host has not what the run needs, which another
  * may; else 125, as every refusal before it. The statuses are an interface. */
+/* Set where a 69 was hull's own, a host that lacked what the run needs or
+ * whose core could not be had, and not a workload's exit status: what a
+ * run placed on a host may go on to the next for (section 4.12). */
+static int host_unavailable;
+
 static int refused_status(const char *reason)
 {
-	return strncmp(reason, "no slot of pool ", 16u) == 0 ? 75 :
-	       strstr(reason, " lacks what the run needs:") != NULL ? 69 : 125;
+	if (strstr(reason, " lacks what the run needs:") != NULL) {
+		host_unavailable = 1;
+		return 69;
+	}
+	return strncmp(reason, "no slot of pool ", 16u) == 0 ? 75 : 125;
 }
 
 /* A run whose core could not be had: 69, EX_UNAVAILABLE, where that is
@@ -159,6 +168,8 @@ static void usage(FILE *out)
 	      "       hull reserve POOL [--count N] [--member NAME]... [--kind board|slot]\n"
 	      "                    [--arch A] [--for D] [--wait D|--no-wait] | hull release ID\n"
 	      "       hull pool ls [POOL] [--json] | hull lease ls [--json]\n"
+	      "       hull pool host POOL NAME ssh://HOST|local [--capacity N]\n"
+	      "       hull pool remove POOL [NAME]\n"
 	      "       hull runs [--json|--summary] [--all] [--label KEY=VALUE]...\n"
 	      "       hull broker DIR | hull broker-dial --dir DIR [--as NAME]\n"
 	      "       hull pack [--against DIR|REF] DIR|REF FILE | hull unpack FILE|- DIR\n"
@@ -1468,6 +1479,17 @@ static void lone_arguments(uint8_t *data, size_t *length)
 static hull_dial_target remote;
 static int              remote_given;
 
+/* A run of a pool of hosts (section 4.12): its place, a lease of this
+ * user's core that ends when this connection does, however this process
+ * ends, held open for the run's whole length and not read again; and each
+ * place tried before it, kept so that the core gives the next another. */
+static hull_wire placed[64];
+static unsigned  placed_count;
+static int       is_placed;
+static char      tried[64][128];  /* the addresses of hosts that could not run it */
+static unsigned  tried_count;
+static char      placing[128];    /* the address of the host it is placed on */
+
 /* Whether the atom `form` begins with `prefix`. */
 static int scheme_is(const hull_sexpr_doc *doc, const hull_sexpr_form *form, const char *prefix)
 {
@@ -2228,6 +2250,7 @@ static int dial_local(void);
 
 static int no_core_status(void)
 {
+	host_unavailable = remote_given;
 	return remote_given ? 69 : 125;
 }
 
@@ -3406,6 +3429,20 @@ static int prepare_run(options *o, const hull_registry *registry, hull_spec *spe
 		fprintf(stderr, "%s: %s: not run: its display does not fit in its plan\n", o->file,
 		        shown);
 		return 125;
+	}
+	/* A run placed on a host has its place, the pool's, and is there
+	 * the far core's like any other: the pool is this host's word. */
+	if (is_placed) {
+		hull_sexpr_doc  doc;
+		hull_sexpr_form machine_form;
+		hull_sexpr_form entry;
+
+		if (hull_access_machine(&doc, plan.canonical, plan.canonical_length, &machine_form) &&
+		    hull_access_find(&doc, &machine_form, "pool", &entry)) {
+			memmove(plan.canonical + entry.offset, plan.canonical + entry.offset + entry.extent,
+			        plan.canonical_length - entry.offset - entry.extent);
+			plan.canonical_length -= entry.extent;
+		}
 	}
 	/* A pool of a broker's is asked here (section 4.12). */
 	int broker_given = 0;
@@ -7237,6 +7274,136 @@ static int reserve(int argc, char **argv)
 	}
 	hull_wire_close(&wire);
 	printf("%s\n", id);
+	return 0;
+}
+
+/* The (pool ...) of the machine `name` of the spec in `file`, or of its one
+ * machine where `name` is NULL: malloc'd, or NULL for none. */
+static char *spec_pool(const char *file, const char *name)
+{
+	size_t          length = 0u;
+	uint8_t        *data = spec_text(file, &length);
+	hull_spec       spec;
+	hull_spec_error error;
+	hull_sexpr_form machine;
+	char           *pool = NULL;
+
+	if (data != NULL && hull_spec_open(&spec, data, length, &error) == HULL_SPEC_OK) {
+		if (spec.has_machine && name == NULL)
+			pool = spec_text_of(&spec, &spec.machine, "pool");
+		else if (spec.has_machines && name != NULL &&
+		         hull_spec_find(&spec, &spec.machines, name, &machine))
+			pool = spec_text_of(&spec, &machine, "pool");
+	}
+	free(data);
+	return pool;
+}
+
+/*
+ * A run of a pool of hosts (section 4.12), placed before it is planned:
+ * this user's core keeps the pool's line, first come first served, and
+ * gives a place on one of its hosts, a lease that ends with this
+ * connection; the run then goes there as -H sends it, or stays here for a
+ * host whose address is "local". The wait is the run's --wait. Asked again
+ * after a host could not run it, the places tried are kept, so that the
+ * core gives another, and one on a host tried is kept too and the next
+ * asked for, until no host is left untried. Nothing for a machine of no
+ * such pool. 0, or the run's status.
+ */
+static int place_run(const options *o, const char *name)
+{
+	static hull_pool   p;
+	char              *pool = spec_pool(o->file, name);
+	const hull_member *host = NULL;
+	unsigned           hosts = 0u;
+	char               why[300];
+	int                status = 0;
+
+	if (pool == NULL || hull_pool_read(pool, &p) != 0 || p.broker[0] != '\0') {
+		free(pool);
+		return 0;
+	}
+	for (unsigned i = 0u; i < p.count; i++)
+		hosts += p.members[i].kind == HULL_HOST ? 1u : 0u;
+	if (hosts == 0u) {
+		free(pool);
+		return 0;
+	}
+	/* The line is this host's core, whichever host the last place was. */
+	remote_given = 0;
+	unsetenv("HULL_HOST");
+	for (;;) {
+		hull_msg        m = { 0 };
+		hull_sexpr_doc  body;
+		hull_sexpr_form value;
+		char            member[64] = "";
+		unsigned        untried = 0u;
+		int             again = 0;
+
+		for (unsigned i = 0u; i < p.count; i++) {
+			int seen = 0;
+
+			for (unsigned k = 0u; k < tried_count && !seen; k++)
+				seen = strcmp(tried[k], p.members[i].address) == 0;
+			untried += p.members[i].kind == HULL_HOST && !seen ? 1u : 0u;
+		}
+		if (untried == 0u || placed_count == sizeof placed / sizeof placed[0]) {
+			fprintf(stderr, "hull: no host of pool %s could run it: each lacked what it needs, "
+			        "or did not answer\n", pool);
+			free(pool);
+			return 69;
+		}
+		hull_msg_raw(&m, "(5:lease");
+		hull_msg_channel(&m, 1u);
+		hull_msg_raw(&m, "(5:count1:1)(4:cpus1:0)(3:for1:0)(4:kind4:host)(7:members0:)"
+		             "(6:memory1:0)(3:run1:1)(4:pool");
+		hull_msg_text(&m, pool);
+		hull_msg_raw(&m, ")");
+		if (o->wait >= 0) {
+			hull_msg_raw(&m, "(4:wait");
+			hull_msg_number(&m, o->wait);
+			hull_msg_raw(&m, ")");
+		}
+		hull_msg_raw(&m, ")");
+		if (ask_core(&placed[placed_count], &m, &body, &status, 1) != 0) {
+			free(pool);
+			return status;
+		}
+		host = NULL;
+		if (hull_msg_is(&body, "lease") && hull_msg_find(&body, "member", &value))
+			hull_msg_string(&body, &value, member, sizeof member);
+		for (unsigned i = 0u; i < p.count && host == NULL; i++)
+			if (p.members[i].kind == HULL_HOST && strcmp(p.members[i].name, member) == 0)
+				host = &p.members[i];
+		if (host == NULL) {
+			fprintf(stderr, "hull: pool %s gave the run no host of its own: \"%s\"\n", pool,
+			        member);
+			hull_wire_close(&placed[placed_count]);
+			free(pool);
+			return 125;
+		}
+		placed_count++;
+		for (unsigned k = 0u; k < tried_count && !again; k++)
+			again = strcmp(tried[k], host->address) == 0;
+		if (!again)
+			break;
+	}
+	is_placed = 1;
+	snprintf(placing, sizeof placing, "%s", host->address);
+	if (strcmp(host->address, "local") == 0) {
+		fprintf(stderr, "hull: pool %s placed the run on %s, this host\n", pool, host->name);
+	} else {
+		fprintf(stderr, "hull: pool %s placed the run on %s, %s\n", pool, host->name,
+		        host->address);
+		if (hull_dial_parse(host->address, &remote, why, sizeof why) != 0) {
+			fprintf(stderr, "hull: pool %s, host %s: %s\n", pool, host->name, why);
+			free(pool);
+			return 125;
+		}
+		remote_given = 1;
+		setenv("HULL_HOST", host->address, 1);
+	}
+	free(pool);
 	return 0;
 }
 
@@ -12225,6 +12392,38 @@ int main(int argc, char **argv)
 		}
 		return name != NULL ? pool_members(name, json) : list_of(pools, json);
 	}
+	/* pools.conf changed where the change is (section 4.12): a host put
+	 * in a pool, or changed; a member or a pool taken out. */
+	if (strcmp(command, "pool") == 0 && argc >= 3 && strcmp(argv[2], "host") == 0) {
+		long  capacity = 1;
+		char *end = NULL;
+		char  why[700];
+
+		if (argc == 8 && strcmp(argv[6], "--capacity") == 0)
+			capacity = strtol(argv[7], &end, 10);
+		if ((argc != 6 && argc != 8) || (argc == 8 && (end == argv[7] || *end != '\0'))) {
+			usage(stderr);
+			return 2;
+		}
+		if (hull_pool_edit_host(argv[3], argv[4], argv[5], capacity, why, sizeof why) != 0) {
+			fprintf(stderr, "hull: pool host: %s\n", why);
+			return 1;
+		}
+		return 0;
+	}
+	if (strcmp(command, "pool") == 0 && argc >= 3 && strcmp(argv[2], "remove") == 0) {
+		char why[700];
+
+		if (argc != 4 && argc != 5) {
+			usage(stderr);
+			return 2;
+		}
+		if (hull_pool_edit_remove(argv[3], argc == 5 ? argv[4] : NULL, why, sizeof why) != 0) {
+			fprintf(stderr, "hull: pool remove: %s\n", why);
+			return 1;
+		}
+		return 0;
+	}
 	if (strcmp(command, "images") == 0 && argc == 2)
 		return images();
 	if (strcmp(command, "remote-sources") == 0)
@@ -12619,6 +12818,15 @@ int main(int argc, char **argv)
 		        "docker-compose.yml or Vagrantfile here; -f names one\n");
 		return 125;
 	}
+	/* A machine of a pool of hosts is placed on one first, which may make
+	 * it the far host's as -H does (section 4.12). */
+	if (strcmp(command, "run") == 0 && !up && !remote_given && o.lease == NULL &&
+	    !hull_import_is_compose(o.file) && !hull_vagrant_is_file(o.file)) {
+		int status = place_run(&o, name);
+
+		if (status != 0)
+			return status;
+	}
 	/* A file read here, its relative paths meaning the far directory's:
 	 * the same directory rsync'd there, section 4.10. */
 	o.base = remote_given && remote.dir[0] != '\0' ? strdup(remote.dir) : base_of(o.file);
@@ -12645,7 +12853,24 @@ int main(int argc, char **argv)
 			if (up_begin(o.file, detach, &ended) != 0)
 				return ended;
 		}
-		return run(&o, &registry, name);
+		{
+			int status = run(&o, &registry, name);
+
+			/* Placed on a host that could not run it, hull saying so and
+			 * not its workload: the next host of the pool (section 4.12). */
+			while (is_placed && status == 69 && host_unavailable &&
+			       tried_count < sizeof tried / sizeof tried[0]) {
+				snprintf(tried[tried_count++], sizeof tried[0], "%s", placing);
+				host_unavailable = 0;
+				if ((status = place_run(&o, name)) != 0)
+					return status;
+				o.base = remote_given && remote.dir[0] != '\0' ? strdup(remote.dir) : base_of(o.file);
+				if (o.base == NULL)
+					return 125;
+				status = run(&o, &registry, name);
+			}
+			return status;
+		}
 	}
 	if (strcmp(command, "systemd") == 0)
 		return systemd_unit(&o, name);

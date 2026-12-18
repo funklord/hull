@@ -21,11 +21,17 @@ typedef struct hull_board {
 
 #define HULL_POOL_MEMBERS 64u
 
-/* An entry of a pool's (members ...): a board, or a (slot ...), a named
- * place for a software machine. What a machine is stays its spec's. */
+/* What a member is: a named place for a software machine, a board, or a
+ * host a run is sent to whole, as -H sends it. */
+enum { HULL_SLOT = 0, HULL_BOARD = 1, HULL_HOST = 2 };
+
+/* An entry of a pool's (members ...): a board, a (slot ...), or a place on
+ * a (host ...), one each of its (capacity N), named NAME.1 to NAME.N where
+ * N is more than 1. What a machine is stays its spec's. */
 typedef struct hull_member {
 	char name[64];
-	int  board;     /* a (board ...), or 0 for a (slot ...) */
+	int  kind;      /* HULL_SLOT, HULL_BOARD or HULL_HOST */
+	char address[128];  /* a host's: ssh://[USER@]HOST[:PORT][/DIR], or "local" for this one */
 	int  priority;  /* the higher fills first; 0 where it says none */
 	int  by_name;   /* (by_name true): given only to what names it, and last in the list */
 	int  broken;    /* a board marked broken */
