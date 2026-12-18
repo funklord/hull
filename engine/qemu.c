@@ -3699,11 +3699,13 @@ static pid_t spawn(hull_machine *m, const char *kernel, const char *modules_dir,
 		         m->flash_model[i].page, m->flash_model[i].block, m->flash_model[i].cut);
 	if (m->emmc_path != NULL)
 		snprintf(m->append + strlen(m->append), sizeof m->append - strlen(m->append), " hull.emmc=1");
-	/* hull's kernel powers off on its ACPI button (kernel/button-poweroff.patch),
-	 * and forces it 10 s after a press the orderly one has not finished:
-	 * what a stop presses where the agent does not answer it. */
+	/* hull's kernel powers off on its power button -- x86's ACPI one,
+	 * arm64 virt's GPIO key (kernel/button-poweroff.patch) -- and forces
+	 * it 10 s after a press the orderly one has not finished: what a stop
+	 * presses where the agent does not answer it. */
 	if (m->kernel_hull)
-		snprintf(m->append + strlen(m->append), sizeof m->append - strlen(m->append), " button.poweroff_force=10");
+		snprintf(m->append + strlen(m->append), sizeof m->append - strlen(m->append),
+		         " power_button.poweroff_force=10");
 	argv[n++] = m->append;
 	argv[n++] = "-device";
 	argv[n++] = "virtio-serial-pci";
