@@ -2192,8 +2192,7 @@ static volatile sig_atomic_t interrupted;
 
 static void interrupt(int signal)
 {
-	(void)signal;
-	interrupted = 1;
+	interrupted = signal;
 }
 
 /* The two interrupt() takes held back, the mask before into `waiting` for
@@ -2545,8 +2544,15 @@ static int follow_held(hull_wire *wire, uint32_t ch, const char *stop_id, const 
 			fprintf(stderr, "hull: the core went away\n");
 			return 125;
 		}
-		if (!hull_msg_find(&body, "ch", &value) || !hull_msg_long(&body, &value, &channel) ||
-		    channel != (long long)ch)
+		if (!hull_msg_find(&body, "ch", &value) || !hull_msg_long(&body, &value, &channel))
+			continue;
+		/* A stop refused names no machine to stop: the run was still in
+		 * its pool's line, which leaving takes it out of. */
+		if (stopping && channel == (long long)ch + 1 && hull_msg_is(&body, "error")) {
+			fprintf(stderr, "hull: stopped while waiting for a slot of its pool\n");
+			return 128 + (int)interrupted;
+		}
+		if (channel != (long long)ch)
 			continue;
 		if (hull_msg_is(&body, "data")) {
 			hull_sexpr_form buf;

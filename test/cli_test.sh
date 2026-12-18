@@ -3988,7 +3988,7 @@ rm -f "$root/home/.config/hull/policy.conf"
 # runs once the slot frees. A pool pools.conf does not name is refused.
 mkdir -p "$root/home/.config/hull"
 printf '(pools (tpool (capacity 1)))\n' > "$root/home/.config/hull/pools.conf"
-conf pholder '(pool "tpool") (hostname "pholder") (command "/probe" "say" "ready" "sleep" "4")'
+conf pholder '(pool "tpool") (hostname "pholder") (command "/probe" "say" "ready" "sleep" "6")'
 conf pnext '(pool "tpool") (hostname "pnext") (command "/probe" "say" "ran")'
 conf pnowhere '(pool "nosuchpool") (hostname "pnowhere") (command "/probe" "say" "ran")'
 conf pnext2 '(pool "tcap") (hostname "pnext2") (command "/probe" "say" "ran")'
@@ -4008,6 +4008,32 @@ out=$(cd / && timeout 30 "$hull_abs" run --wait 1s -f "$root/pnext.conf" 2>&1)
 [ $? = 75 ] && printf '%s\n' "$out" | grep -q 'waiting for a slot of pool tpool: 1 of 1 in use, place 1 in line' &&
 	printf '%s\n' "$out" | grep -q 'no slot of pool tpool within 1s' ||
 	fail "a run that waits a second for a slot did not say so and end 75" "$out"
+# A run in line that is sent TERM leaves the line and ends 143, as
+# timeout(1) expects, rather than waiting on for a slot.
+cases=$((cases + 1))
+(cd / && exec "$hull_abs" run -f "$root/pnext.conf" > "$root/pterm.out" 2>&1) &
+pterm=$!
+tries=0
+until grep -q 'waiting for a slot' "$root/pterm.out" 2>/dev/null || [ "$tries" -ge 40 ]; do
+	tries=$((tries + 1))
+	sleep 0.1
+done
+kill -TERM "$pterm"
+tries=0
+while kill -0 "$pterm" 2>/dev/null && [ "$tries" -lt 50 ]; do
+	tries=$((tries + 1))
+	sleep 0.1
+done
+if kill -0 "$pterm" 2>/dev/null; then
+	kill -KILL "$pterm"
+	fail "a run in its pool's line did not end on TERM" "$(cat "$root/pterm.out")"
+else
+	wait "$pterm"
+	status=$?
+	[ "$status" = 143 ] && grep -q 'stopped while waiting for a slot' "$root/pterm.out" ||
+		fail "a run in its pool's line sent TERM did not say so and end 143 (it ended $status)" \
+		     "$(cat "$root/pterm.out")"
+fi
 cases=$((cases + 1))
 out=$(cd / && timeout 30 "$hull_abs" run -f "$root/pnext.conf" 2>&1)
 [ $? = 0 ] && printf '%s\n' "$out" | grep -q 'waiting for a slot of pool tpool' &&
