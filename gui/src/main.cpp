@@ -20,6 +20,7 @@
 #include <string.h>
 #include <unistd.h>
 
+#include <qtkit/qtkit_plain.h>
 #include <qtkit/theme.h>
 
 #include "askpass.h"
@@ -123,6 +124,10 @@ int main(int argc, char **argv)
 	/* Whether qtty draws the window: offscreen alone does not say, as
 	 * --picture draws on it too. Read by what a cell cannot show. */
 	application.setProperty("hull_tui", tui);
+	/* A machine, file or host called "<b>..." is shown as named, not as
+	 * markup: labels plain unless they say otherwise, which the game
+	 * browser's details do, and tooltips as written. */
+	qtkit_show_words_as_written(application);
 
 	QCommandLineParser parser;
 	parser.setApplicationDescription(
