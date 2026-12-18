@@ -480,6 +480,24 @@ if [ -r "$(dirname "$hull")/vmlinuz-hull" ]; then
 	has 0 '^flash=byte:131072 11$'
 	has 0 '^flash=byte:133120 122$'
 	has 0 '^flash=byte:133121 ff$'
+	# A block that flips bits (bitflips N): each read of it mended by the
+	# ECC at its threshold, counted beside its bytes (0x200), which UBI
+	# takes for a block to scrub; its neighbour not; erased, it holds.
+	conf nandflip '(backend vm) (mutable overlay) (media (medium (type nand) (source "image:./nand.img") (block "16K")' \
+		'(bitflips 9)))' \
+		'(command "/probe" "flash" "/dev/mtd0" "byte:147456" "flash" "/dev/mtd0" "byte:163840"' \
+		'"flash" "/dev/mtd0" "erase:9" "flash" "/dev/mtd0" "byte:147456")'
+	name=nandflip
+	boot nandflip 120
+	# Whatever earlier cases left in them: the flag is the point.
+	has 0 '^flash=byte:147456 2[0-9a-f]{2}$'
+	has 0 '^flash=byte:163840 [0-9a-f]{1,2}$'
+	has 0 '^flash=erase:9 0$'
+	has 0 '^flash=byte:147456 ff$'
+	conf norflip '(backend vm) (media (medium (type nor) (source "image:./nand.img") (bitflips 1)))'
+	boot norflip
+	name=norflip
+	has 125 'a NOR flash has no ECC to mend bit flips'
 	# A NOR's erase torn: its first half erased, the rest as it was.
 	head -c 1048576 /dev/zero > "$root/norcut.img"
 	conf norcut '(backend vm) (mutable overlay) (media (medium (type nor) (source "image:./norcut.img") (power_cut 1)))' \

@@ -1492,13 +1492,15 @@ int main(int argc, char **argv)
 					      0 : -1;
 				else if (strcmp(what, "byte") == 0) {
 					/* A read the chip's ECC could not mend still gives its
-					 * bytes here, and is counted: 0x100 with them. */
+					 * bytes here, and is counted: 0x100 with them; one it
+					 * mended, 0x200. */
 					struct mtd_ecc_stats before = { 0 };
 					struct mtd_ecc_stats after = { 0 };
 
 					ioctl(fd, ECCGETSTATS, &before);
 					if (pread(fd, page, 1u, (off_t)at) == 1 && ioctl(fd, ECCGETSTATS, &after) == 0)
-						got = page[0] | (after.failed != before.failed ? 0x100 : 0);
+						got = page[0] | (after.failed != before.failed ? 0x100 : 0) |
+						      (after.corrected != before.corrected ? 0x200 : 0);
 				}
 			}
 			if (got < 0)

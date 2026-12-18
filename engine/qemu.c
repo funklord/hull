@@ -189,6 +189,7 @@ struct hull_machine {
 		unsigned long long cut;          /* the operation power goes in, 0 none */
 		char              *bad;          /* blocks by number, a space between */
 		char              *worn;
+		char              *flips;        /* a NAND's blocks that flip bits */
 		char               state[4400];
 		unsigned long long state_size;
 		char               object[4600];
@@ -550,6 +551,7 @@ static void release(hull_machine *m)
 		free(m->flash_path[i]);
 		free(m->flash_model[i].bad);
 		free(m->flash_model[i].worn);
+		free(m->flash_model[i].flips);
 	}
 	free(m->emmc_path);
 	for (unsigned i = 0u; i < m->volume_count; i++) {
@@ -816,10 +818,13 @@ static const char *read_flash_model(hull_machine *m, const hull_sexpr_doc *doc,
 	m->flash_model[i].cut = cut != NULL ? strtoull(cut, NULL, 10) : 0ull;
 	m->flash_model[i].bad = flash_blocks(doc, item, "bad");
 	m->flash_model[i].worn = flash_blocks(doc, item, "worn");
+	m->flash_model[i].flips = flash_blocks(doc, item, "bitflips");
 	if (!nand && page != NULL)
 		wrong = "a NOR flash has no pages: (page ...) is a NAND's";
 	else if (!nand && m->flash_model[i].bad != NULL)
 		wrong = "a NOR flash has no bad blocks, which are a NAND's; (worn ...) is either's";
+	else if (!nand && m->flash_model[i].flips != NULL)
+		wrong = "a NOR flash has no ECC to mend bit flips: (bitflips ...) is a NAND's";
 	else if (nand && ((page_size & (page_size - 1ull)) != 0ull || page_size < 512ull || page_size > 16384ull))
 		wrong = "a NAND's (page ...) is a power of two from 512 to 16K";
 	else if ((block_size & (block_size - 1ull)) != 0ull || block_size < 4096ull ||
@@ -827,11 +832,13 @@ static const char *read_flash_model(hull_machine *m, const hull_sexpr_doc *doc,
 		wrong = "a flash's (block ...) is a power of two from 4K to 4M, four of a NAND's pages at "
 		        "least, and no larger than its image";
 	else if (!mark_blocks(m->flash_model[i].bad, 'B', NULL, size / block_size) ||
-	         !mark_blocks(m->flash_model[i].worn, 'W', NULL, size / block_size))
-		wrong = "a flash's (bad ...) or (worn ...) names a block past its image's last";
+	         !mark_blocks(m->flash_model[i].worn, 'W', NULL, size / block_size) ||
+	         !mark_blocks(m->flash_model[i].flips, 'F', NULL, size / block_size))
+		wrong = "a flash's (bad ...), (worn ...) or (bitflips ...) names a block past its image's last";
 	m->flash_model[i].page = nand ? (unsigned)page_size : 1u;
 	m->flash_model[i].block = (unsigned)block_size;
-	if (nand || cut != NULL || block != NULL || m->flash_model[i].worn != NULL)
+	if (nand || cut != NULL || block != NULL || m->flash_model[i].worn != NULL ||
+	    m->flash_model[i].flips != NULL)
 		m->flash_modelled = 1;
 	free(page);
 	free(block);
@@ -839,8 +846,10 @@ static const char *read_flash_model(hull_machine *m, const hull_sexpr_doc *doc,
 	if (wrong != NULL) {
 		free(m->flash_model[i].bad);
 		free(m->flash_model[i].worn);
+		free(m->flash_model[i].flips);
 		m->flash_model[i].bad = NULL;
 		m->flash_model[i].worn = NULL;
+		m->flash_model[i].flips = NULL;
 	}
 	return wrong;
 }
@@ -931,8 +940,11 @@ static const char *ready_flashes(hull_machine *m)
 		put_le(state + FLASH_OPERATIONS, 8u, 0ull);
 		put_le(state + FLASH_CUT, 8u, 0ull);
 		for (unsigned long long b = 0ull; b < count; b++)
-			if (state[FLASH_BLOCKS + b] == 'B' || state[FLASH_BLOCKS + b] == 'W')
+			if (state[FLASH_BLOCKS + b] == 'B' || state[FLASH_BLOCKS + b] == 'W' ||
+			    state[FLASH_BLOCKS + b] == 'F')
 				state[FLASH_BLOCKS + b] = '.';
+		/* Flipping first, so that a block named bad or worn too is that. */
+		mark_blocks(m->flash_model[i].flips, 'F', (char *)state + FLASH_BLOCKS, count);
 		mark_blocks(m->flash_model[i].worn, 'W', (char *)state + FLASH_BLOCKS, count);
 		mark_blocks(m->flash_model[i].bad, 'B', (char *)state + FLASH_BLOCKS, count);
 		if (ftruncate(fd, (off_t)size) != 0 || pwrite(fd, state, size, 0) != (ssize_t)size) {
@@ -7677,6 +7689,8 @@ static const hull_cap_entry entries[] = {
 	{ "media.bad",          HULL_SUP_NATIVE,
 	  "a NAND's bad blocks; those the guest marks are kept in IMAGE.bad, beside the image", NULL },
 	{ "media.worn",         HULL_SUP_NATIVE,   "blocks that read and fail to erase or program", NULL },
+	{ "media.bitflips",     HULL_SUP_NATIVE,
+	  "a NAND's blocks whose every read the ECC mends at its threshold, -EUCLEAN, until erased", NULL },
 	{ "media.power_cut",    HULL_SUP_NATIVE,
 	  "the machine's power cut half way through the flash's Nth program or erase, on hull's own "
 	  "kernel; a run that ends first says how many it had", NULL },

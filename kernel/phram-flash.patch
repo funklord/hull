@@ -12,6 +12,11 @@ again, and every cut of an update tried in turn (project.md section
 3.15). In phram rather than beside it: the mapping is phram's, and hull's
 agent loads one module for either.
 
+A NAND's block may also flip bits: each read of it is mended by the ECC
+at the threshold, so the MTD core reports -EUCLEAN and UBI moves the
+block's data and erases it, after which it holds. A host marks such a
+block 'F' in the state, as it marks bad and worn ones.
+
 --- a/drivers/mtd/devices/phram.c
 +++ b/drivers/mtd/devices/phram.c
 @@ -24,6 +24,8 @@
@@ -23,7 +28,7 @@ agent loads one module for either.
  #include <linux/slab.h>
  #include <linux/mtd/mtd.h>
  #include <asm/div64.h>
-@@ -364,6 +366,285 @@
+@@ -364,6 +366,308 @@
  #endif
  }
  
@@ -44,11 +49,15 @@ agent loads one module for either.
 + * is: engine/qemu.c reads and writes the same layout. The blocks follow
 + * at PHRAM_FLASH_BLOCKS, a letter each: '.' good, 'b' marked bad here, 'B'
 + * bad by the host's word, 'W' worn, one that reads and fails to erase or
-+ * program.
++ * program, 'F' a NAND's that flips bits, whose every read the ECC corrects
++ * at PHRAM_FLASH_FLIPS until the block is erased.
 + */
 +#define PHRAM_FLASH_MAGIC  "phflash1"
 +#define PHRAM_FLASH_BLOCKS 4096
 +#define PHRAM_FLASH_TORN   256
++/* Corrected in a read of a flipping block: the threshold, so that the
++ * read is -EUCLEAN and UBI moves the block's data away and erases it. */
++#define PHRAM_FLASH_FLIPS  3
 +
 +struct phram_flash_state {
 +	char   magic[8];
@@ -82,6 +91,13 @@ agent loads one module for either.
 +static struct phram_flash *flash_of(struct mtd_info *mtd)
 +{
 +	return container_of(mtd, struct phram_flash, mtd);
++}
++
++/* Whether a block takes a program or an erase: a good one, or a NAND's
++ * that flips bits, which is good to write. */
++static bool writable(struct phram_flash *f, u64 block)
++{
++	return f->blocks[block] == '.' || f->blocks[block] == 'F';
 +}
 +
 +/* Whether this operation, now counted, is the one the power goes in. */
@@ -130,7 +146,7 @@ agent loads one module for either.
 +	while (len) {
 +		size_t n = min_t(size_t, len, f->unit - ((u32)to & (f->unit - 1)));
 +
-+		if (f->blocks[(u64)to >> mtd->erasesize_shift] != '.')
++		if (!writable(f, (u64)to >> mtd->erasesize_shift))
 +			return -EIO;
 +		mutex_lock(&power);
 +		if (power_goes(f)) {
@@ -153,12 +169,22 @@ agent loads one module for either.
 +			   size_t *retlen, u_char *buf)
 +{
 +	struct phram_flash *f = flash_of(mtd);
++	u64 block;
++	int flips = 0;
 +	int i;
 +
 +	memcpy(buf, f->data + from, len);
 +	*retlen = len;
 +	if (!f->nand || !len)
 +		return 0;
++	/* The bytes as they were written, the ECC having mended them, and the
++	 * most it mended in a step said: the MTD core makes -EUCLEAN of it. */
++	for (block = (u64)from >> mtd->erasesize_shift;
++	     block <= (u64)(from + len - 1) >> mtd->erasesize_shift; block++)
++		if (f->blocks[block] == 'F')
++			flips = PHRAM_FLASH_FLIPS;
++	if (flips)
++		mtd->ecc_stats.corrected += flips;
 +	for (i = 0; i < PHRAM_FLASH_TORN; i++) {
 +		u64 page = le64_to_cpu(f->state->torn[i]);
 +
@@ -168,7 +194,7 @@ agent loads one module for either.
 +			return -EBADMSG;
 +		}
 +	}
-+	return 0;
++	return flips;
 +}
 +
 +static int phram_flash_erase(struct mtd_info *mtd, struct erase_info *instr)
@@ -180,7 +206,7 @@ agent loads one module for either.
 +	for (at = instr->addr; at < instr->addr + instr->len; at += mtd->erasesize) {
 +		u64 block = at >> mtd->erasesize_shift;
 +
-+		if (f->blocks[block] != '.') {
++		if (!writable(f, block)) {
 +			instr->fail_addr = at;
 +			return -EIO;
 +		}
@@ -190,6 +216,8 @@ agent loads one module for either.
 +			cut_power(f, at, true);
 +		}
 +		memset(f->data + at, 0xff, mtd->erasesize);
++		/* Erased, its cells hold again: no more flips this run. */
++		f->blocks[block] = '.';
 +		for (i = 0; f->nand && i < PHRAM_FLASH_TORN; i++) {
 +			u64 page = le64_to_cpu(f->state->torn[i]);
 +
@@ -309,7 +337,7 @@ agent loads one module for either.
  module_param_call(phram, phram_param_call, NULL, NULL, 0200);
  MODULE_PARM_DESC(phram, "Memory region to map. \"phram=<name>,<start>,<length>[,<erasesize>]\"");
  
-@@ -429,6 +710,7 @@
+@@ -429,6 +733,7 @@
  static void __exit cleanup_phram(void)
  {
  	unregister_devices();

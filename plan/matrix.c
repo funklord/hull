@@ -327,6 +327,7 @@ static const struct {
 } flash_keys[] = {
 	{ "page", "media.page" },   { "block", "media.block" },
 	{ "bad", "media.bad" },     { "worn", "media.worn" },
+	{ "bitflips", "media.bitflips" },
 	{ "power_cut", "media.power_cut" },
 };
 

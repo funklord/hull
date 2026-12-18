@@ -659,6 +659,9 @@ static const key medium_keys[] = {
 	{ .name = "block",     .type = STRING,  .value = size },
 	{ .name = "bad",       .type = SYMBOLS, .nonempty = 1, .value = block_number },
 	{ .name = "worn",      .type = SYMBOLS, .nonempty = 1, .value = block_number },
+	/* A NAND's blocks whose reads the ECC mends at its threshold, so that
+	 * UBI scrubs them; until each is erased, each run. */
+	{ .name = "bitflips",  .type = SYMBOLS, .nonempty = 1, .value = block_number },
 	{ .name = "power_cut", .type = COUNT },
 	/* A disk's ATA IDENTIFY, on qemu's x86 PC (engine/pc.c). */
 	{ .name = "model",  .type = STRING, .value = disk_model },

@@ -375,7 +375,9 @@ for testing network software against real layer 2.
   `hull stop` would sync first. JFFS2 survives it; UBI and UBIFS too
   on hull's own kernel (`make kernel`), whose phram is patched for UBI.
 - `(type nand)` in its place is a NAND, with `(page "2K")`, `(block
-  "128K")` and blocks that are `(bad 7)` or `(worn 5)`; and on either,
+  "128K")` and blocks that are `(bad 7)`, `(worn 5)`, or `(bitflips 9)`,
+  whose reads the ECC mends until UBI moves their data and erases them;
+  and on either,
   `(power_cut 1234)` cuts the power half way through the 1234th program
   or erase and says where. Run an update once with a large number to
   learn how many it takes, then once for each. Both want hull's own
