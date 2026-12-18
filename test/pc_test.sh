@@ -1831,6 +1831,40 @@ done
 out=$("$hull" plan --explain -f "$root/kkeep.conf" 2>&1)
 says 'the plan says what keeping a pc costs' "$out" "not past the core's own, qemu being its child"
 
+# Each of a PC's legacy sound sources a device of its own, logged apart as it
+# plays (audio ...): a boot sector beeps the speaker, then plays a note on an
+# AdLib; the log has each in its own lines, with its tone and when, the
+# machine's output the same, and each stream kept as a WAV.
+nasm -f bin -o "$root/sound.bin" "$here/pc_sound.asm" || exit 1
+rm -f "$root/sound.img" "$root/sound.log"
+rm -rf "$root/sounds"
+truncate -s 1474560 "$root/sound.img"
+dd if="$root/sound.bin" of="$root/sound.img" conv=notrunc status=none
+conf '(hostname "pc-sound") (source "media:floppy") (media (medium (type floppy) (source "image:./sound.img")))' \
+	'(tuning (pc (sound adlib))) (audio (log "sound.log") (record "sounds"))'
+(timeout 60 "$hull" run -f "$root/hull.conf" > "$root/sound.out" 2>&1) &
+runner=$!
+tries=0
+until grep -q 'fm: silence' "$root/sound.log" 2> /dev/null || [ "$tries" -ge 60 ]; do
+	tries=$((tries + 1))
+	sleep 0.25
+done
+timeout 10 "$hull" kill -s KILL pc-sound > /dev/null 2>&1
+wait "$runner"
+log=$(cat "$root/sound.log" 2> /dev/null)
+cases=$((cases + 1))
+speaker_ends=$(printf '%s\n' "$log" | sed -n 's/^\([0-9.]*\) speaker: ends, \(0\.3[01][0-9]\) s$/\1/p')
+fm_begins=$(printf '%s\n' "$log" | sed -n 's/^\([0-9.]*\) fm: begins$/\1/p')
+{ printf '%s\n' "$log" | grep -Eq '^[0-9.]+ speaker: a tone of 1000 Hz, -[0-9]+ dBFS$' &&
+  printf '%s\n' "$log" | grep -Eq '^[0-9.]+ fm: a tone of 3(0[5-9]|1[0-4]) Hz, -[0-9]+ dBFS$' &&
+  [ -n "$speaker_ends" ] && [ -n "$fm_begins" ] &&
+  awk -v a="$speaker_ends" -v b="$fm_begins" 'BEGIN { exit !(b - a > 0.15 && b - a < 0.3) }'; } ||
+	fail "a PC's speaker and AdLib were not logged apart, each with its tone and when" "$log"
+says 'the audio log in the machine'"'"'s output too' "$(cat "$root/sound.out")" 'hull: audio: '
+cases=$((cases + 1))
+ls "$root/sounds"/speaker-001-*.wav "$root/sounds"/fm-001-*.wav > /dev/null 2>&1 ||
+	fail "each source's stream was not kept as a WAV" "$(ls "$root/sounds" 2>&1)"
+
 printf 'pc: %s cases, %s failed\n' "$cases" "$failures"
 [ "$failures" = 0 ] && rm -rf "$dir"
 [ "$failures" = 0 ]

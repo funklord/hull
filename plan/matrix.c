@@ -540,6 +540,9 @@ hull_matrix_status hull_matrix_resolve(const hull_spec *spec, const hull_sexpr_f
 			resolve_tuning(&r, &entry);
 		else if (hull_sexpr_is(&spec->doc, &key, "security"))
 			resolve_record(&r, "security", &entry);
+		/* audio.log and audio.record, which an engine logs or not. */
+		else if (hull_sexpr_is(&spec->doc, &key, "audio"))
+			resolve_record(&r, "audio", &entry);
 		/* devices.usb, devices.serial and the rest: each kind an engine
 		 * may pass or not, whatever the devices it names. */
 		else if (hull_sexpr_is(&spec->doc, &key, "devices"))

@@ -68,6 +68,7 @@
 #include <unistd.h>
 
 #include "access.h"
+#include "audio_log.h"
 #include "builtin.h"
 #include "esp.h"
 #include "iso.h"
@@ -168,6 +169,13 @@ struct hull_machine {
 	char           *cpu;        /* (tuning (pc (cpu ...))), or NULL for qemu's own */
 	char           *accel;
 	char           *sound;          /* (tuning (pc (sound ...))), or NULL */
+	/* (audio ...): each sound source captured and logged as it plays. */
+	int             audio_wanted;
+	char           *audio_log;      /* its (log ...), resolved, or NULL */
+	char           *audio_record;   /* its (record ...), resolved, or NULL */
+	hull_audio_log *audio;
+	unsigned        audio_count;
+	char            audio_names[HULL_AUDIO_SOURCES][16];
 	int             tablet;         /* (tuning (pc (pointer tablet))): a USB tablet */
 	char           *firmware;       /* OVMF's path, for (firmware uefi), or NULL for SeaBIOS */
 	int             secure;         /* (firmware uefi-secure): OVMF's secure boot, Microsoft's keys */
@@ -493,6 +501,8 @@ static void release(hull_machine *m)
 	free(m->state);
 	free(m->accel);
 	free(m->sound);
+	free(m->audio_log);
+	free(m->audio_record);
 	free(m->firmware);
 	free(m->nic);
 	free(m->lora);
@@ -956,7 +966,9 @@ static int prepare_state(hull_machine *m)
 		return -1;
 	}
 	/* A screen by VNC has its D-Bus display's monitor here too. */
-	if (!m->secure && !m->arm64 && !m->tpm && !s51 && !is_esp(b) && !m->vnc && !m->local && !m->box)
+	/* And the sound captures of an (audio ...) machine. */
+	if (!m->secure && !m->arm64 && !m->tpm && !s51 && !is_esp(b) && !m->vnc && !m->local && !m->box &&
+	    !m->audio_wanted)
 		return 0;
 	if (m->cache[0] == '\0' && make_cache(m) != NULL) {
 		snprintf(m->why, sizeof m->why, "the cache directory for the machine's state cannot be made\n");
@@ -1986,6 +1998,23 @@ static const char *read_plan(hull_machine *m, const hull_sexpr_doc *doc,
 
 	m->direct = mutable_text != NULL && strcmp(mutable_text, "direct") == 0;
 	free(mutable_text);
+	/* (audio (log PATH) (record DIR)), each against the spec's directory. */
+	{
+		hull_sexpr_form audio;
+
+		if (hull_access_find(doc, machine, "audio", &audio)) {
+			char *log = hull_access_value(doc, &audio, "log");
+			char *record = hull_access_value(doc, &audio, "record");
+
+			m->audio_wanted = 1;
+			m->audio_log = log != NULL ? hull_access_path(doc, log) : NULL;
+			m->audio_record = record != NULL ? hull_access_path(doc, record) : NULL;
+			free(log);
+			free(record);
+			if ((log != NULL && m->audio_log == NULL) || (record != NULL && m->audio_record == NULL))
+				return "the audio log's or recording's path cannot be read";
+		}
+	}
 	{
 		char *arch = hull_access_value(doc, machine, "arch");
 
@@ -3062,30 +3091,55 @@ static void exec_pc(const hull_machine *m)
 	 * video, or where hull-gui shows the screen, on the host's sound
 	 * server or ALSA; and playing to nothing by VNC alone: a system still
 	 * finds the card it was installed with. */
-	if (m->sound != NULL && strcmp(m->sound, "none") != 0) {
-		static char card[48];
-		static __thread char audiodev[48];
-
+	/* Each source of sound a sound device of its own, on an audiodev of its
+	 * own, so that each is heard and, under (audio ...), logged apart (the
+	 * holder, 2026-12-18): the PC's speaker, which every PC has and was
+	 * silent here; an OPL's FM, alone as an AdLib or beside an SB16, which
+	 * had one on the card; and the card's own wave output. */
+	if (!m->box) {
+		static __thread char speaker[64];
+		static __thread char fm[64];
+		static __thread char card_dev[64];
+		static __thread char card[48];
 		const char *backend = m->display != NULL ? "sdl" : m->local ? hull_audio_backend() : "none";
-
 		/* ALSA's default device on a desktop with no sound server is
 		 * dmix, playback alone: every capture voice a guest's driver
 		 * opens fails, and its lines filled the machine's output so
 		 * that a running PC looked like one that had failed to start
 		 * (the holder's Windows XP, 2026-12-06). Playback only there. */
-		snprintf(audiodev, sizeof audiodev, "%s,id=sound%s", backend,
-		         strcmp(backend, "alsa") == 0 ? ",in.dev=null" : "");
+		const char *playback = strcmp(backend, "alsa") == 0 ? ",in.dev=null" : "";
+		int         has_card = m->sound != NULL && strcmp(m->sound, "none") != 0;
+		int         has_fm = has_card && (strcmp(m->sound, "adlib") == 0 || strcmp(m->sound, "sb16") == 0);
+
+		snprintf(speaker, sizeof speaker, "%s,id=speaker%s", backend, playback);
 		argv[n++] = "-audiodev";
-		argv[n++] = audiodev;
-		if (strcmp(m->sound, "hda") == 0) {
+		argv[n++] = speaker;
+		argv[n++] = "-machine";
+		argv[n++] = "pcspk-audiodev=speaker";
+		if (has_fm) {
+			snprintf(fm, sizeof fm, "%s,id=fm%s", backend, playback);
+			argv[n++] = "-audiodev";
+			argv[n++] = fm;
 			argv[n++] = "-device";
-			argv[n++] = "intel-hda";
-			snprintf(card, sizeof card, "hda-output,audiodev=sound");
-		} else {
-			snprintf(card, sizeof card, "%s,audiodev=sound", m->sound);
-		}
-		argv[n++] = "-device";
-		argv[n++] = card;
+			argv[n++] = "adlib,audiodev=fm";
+			}
+		if (has_card && strcmp(m->sound, "adlib") != 0) {
+			snprintf(card_dev, sizeof card_dev, "%s,id=card%s", backend, playback);
+			argv[n++] = "-audiodev";
+			argv[n++] = card_dev;
+			if (strcmp(m->sound, "hda") == 0) {
+				argv[n++] = "-device";
+				argv[n++] = "intel-hda";
+				snprintf(card, sizeof card, "hda-output,audiodev=card");
+			} else {
+				snprintf(card, sizeof card, "%s,audiodev=card", m->sound);
+			}
+			argv[n++] = "-device";
+			argv[n++] = card;
+			}
+		/* Paused until each is captured, so a beep at power-on is in it. */
+		if (m->audio_wanted)
+			argv[n++] = "-S";
 	}
 	if (m->firmware != NULL) {
 		argv[n++] = "-bios";
@@ -3975,6 +4029,91 @@ static void drop_saved_state(hull_machine *m)
 	}
 }
 
+static const char *qmp(hull_machine *m, const char *command);
+static int hmp(hull_machine *m, const char *command, char *said, size_t cap);
+
+/* A line of the audio log, said in the machine's output as it comes. */
+static void audio_said(void *context, const char *line)
+{
+	hull_machine *m = context;
+	char          said[300];
+	int           n = snprintf(said, sizeof said, "hull: audio: %s\n", line);
+
+	if (n > 0)
+		host->on_data(m->core, NULL, 2, (const uint8_t *)said, (size_t)n > sizeof said ? sizeof said - 1u : (size_t)n);
+}
+
+/* Each source captured into the machine's directory, its log begun, and the
+ * machine, paused until then, let go. Whatever fails is said, and the
+ * machine runs on. */
+static void audio_begins(hull_machine *m)
+{
+	const char *names[HULL_AUDIO_SOURCES];
+	const char *paths[HULL_AUDIO_SOURCES];
+	static __thread char captured[HULL_AUDIO_SOURCES][4400];
+	char        why[300];
+	const char *wrong;
+	int         has_card = m->sound != NULL && strcmp(m->sound, "none") != 0;
+
+	/* As launch() made them: the speaker always, the FM of an AdLib or an
+	 * SB16, and a card's own. */
+	m->audio_count = 0u;
+	snprintf(m->audio_names[m->audio_count++], sizeof m->audio_names[0], "speaker");
+	if (has_card && (strcmp(m->sound, "adlib") == 0 || strcmp(m->sound, "sb16") == 0))
+		snprintf(m->audio_names[m->audio_count++], sizeof m->audio_names[0], "fm");
+	if (has_card && strcmp(m->sound, "adlib") != 0)
+		snprintf(m->audio_names[m->audio_count++], sizeof m->audio_names[0], "card");
+	for (unsigned i = 0u; i < m->audio_count; i++) {
+		char command[4600];
+		char said[200];
+
+		snprintf(captured[i], sizeof captured[i], "%s", run_file(m, m->audio_names[i]));
+		snprintf(captured[i] + strlen(captured[i]), sizeof captured[i] - strlen(captured[i]), ".wav");
+		unlink(captured[i]);
+		/* What HMP prints is its refusal; a capture made prints nothing. */
+		snprintf(command, sizeof command, "wavcapture %s %s", captured[i], m->audio_names[i]);
+		if (!hmp(m, command, said, sizeof said))
+			audio_said(m, "a capture could not be asked for: qemu's monitor did not answer");
+		else if (said[0] != '\0')
+			audio_said(m, said);
+		names[i] = m->audio_names[i];
+		paths[i] = captured[i];
+	}
+	{
+		hull_audio_log *log = hull_audio_log_start(names, paths, m->audio_count, m->audio_log, m->audio_record,
+		                                           audio_said, m, why, sizeof why);
+
+		if (log == NULL)
+			audio_said(m, why);
+		/* Under the lock, as pc_stop hushes it under the lock. */
+		pthread_mutex_lock(&m->lock);
+		m->audio = log;
+		pthread_mutex_unlock(&m->lock);
+	}
+	if ((wrong = qmp(m, "{\"execute\":\"cont\"}\n")) != NULL)
+		audio_said(m, wrong);
+}
+
+/* The last of each source read and said, and its capture removed. */
+static void audio_ends(hull_machine *m)
+{
+	hull_audio_log *log;
+
+	pthread_mutex_lock(&m->lock);
+	log = m->audio;
+	m->audio = NULL;
+	pthread_mutex_unlock(&m->lock);
+	if (log == NULL)
+		return;
+	hull_audio_log_stop(log);
+	for (unsigned i = 0u; i < m->audio_count; i++) {
+		char path[4400];
+
+		snprintf(path, sizeof path, "%s.wav", run_file(m, m->audio_names[i]));
+		unlink(path);
+	}
+}
+
 static void *run_machine(void *arg)
 {
 	hull_machine *m = arg;
@@ -4014,9 +4153,12 @@ static void *run_machine(void *arg)
 	 * the next start boots, or resumes from a later save. */
 	if (m->resume)
 		drop_saved_state(m);
+	if (m->audio_wanted && !m->box)
+		audio_begins(m);
 	/* qemu's monitor presses them; VirtualBox's outer vm, its own. */
 	pressing = m->boot_key > 0 && !m->box && pthread_create(&m->presser, NULL, press_keys, m) == 0;
 	read_machine(m);
+	audio_ends(m);
 	if (pressing)
 		pthread_join(m->presser, NULL);
 	release_state(m);
@@ -4204,6 +4346,8 @@ static hull_status pc_stop(hull_core *core, hull_machine *m, int timeout_ms, hul
 		return HULL_OK;
 	pthread_mutex_lock(&m->lock);
 	if (!m->done && m->pid > 0) {
+		/* What qemu writes as it is killed is its own flush. */
+		hull_audio_log_hush(m->audio);
 		if (m->paused)
 			kill(m->pid, SIGCONT);
 		kill(m->pid, SIGTERM);
@@ -4360,7 +4504,7 @@ static const char *monitor_say(hull_machine *m, const char *command, char *why, 
 /* What HMP's `command` printed, into `said`: 1, or 0 with nothing said. */
 static int hmp(hull_machine *m, const char *command, char *said, size_t cap)
 {
-	char        text[400];
+	char        text[4800];
 	const char *wrong;
 
 	snprintf(text, sizeof text, "{\"execute\":\"human-monitor-command\",\"arguments\":"
@@ -5933,6 +6077,10 @@ static const hull_cap_entry entries[] = {
 	  "a TPM 2.0 in software, swtpm's, CRB on q35 and TIS on pc", NULL },
 	{ "pc.initrd.path", HULL_SUP_NATIVE, "a malta's, with a Linux kernel its image: source", NULL },
 	{ "pc.append.path", HULL_SUP_NATIVE, "that kernel's command line", NULL },
+	{ "audio.log",      HULL_SUP_NATIVE,
+	  "each sound source -- the PC's speaker, an OPL's FM, the card -- a device of its own, logged as it plays: "
+	  "when it begins and ends, a tone's frequency, silence, its level, close to when it happens", NULL },
+	{ "audio.record",   HULL_SUP_NATIVE,   "each stream of each source kept as a WAV file of its own", NULL },
 	{ "pc.flash",       HULL_SUP_EMULATED,
 	  "what is wrong with an ESP board's flash from power-on: (worn ...) sectors whose erase leaves bits clear "
 	  "and whose program leaves bits set, (flips ...) sectors with bits lost while it was off; as the chip "

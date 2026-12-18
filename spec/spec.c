@@ -613,6 +613,14 @@ static const key device_keys[] = {
 static const schema devices = TABLE(device_keys);
 
 /* J.2 */
+/* What the machine's sound sources play, logged as they play: a file the
+ * lines go to, and a directory each stream is kept in as a WAV file. */
+static const key audio_keys[] = {
+	{ .name = "log",    .type = STRING, .value = nonempty },
+	{ .name = "record", .type = STRING, .value = nonempty },
+};
+static const schema audio = TABLE(audio_keys);
+
 static const key security_keys[] = {
 	{ .name = "readonly_root", .type = BOOLEAN },
 	{ .name = "no_new_privs",  .type = BOOLEAN },
@@ -1190,6 +1198,9 @@ static const key machine_keys[] = {
 	/* Serial lines (section 8, Lines), after wake so no key before
 	 * moves. */
 	{ .name = "lines",         .type = NAMES, .record = &line_record, .names = label },
+	/* What its sound sources play, logged (section 5.0): last, so that no
+	 * key before it moves. */
+	{ .name = "audio",         .type = RECORD, .record = &audio },
 };
 static hull_spec_status machine_across(walk *w, const hull_sexpr_form *record,
                                        const hull_sexpr_form *found, uint64_t present);

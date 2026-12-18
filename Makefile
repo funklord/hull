@@ -125,7 +125,7 @@ ENGINE_OBJS = $(BUILD_DIR)/engine/docker.o $(BUILD_DIR)/engine/qemu.o \
               $(BUILD_DIR)/engine/tree.o $(BUILD_DIR)/engine/user.o $(BUILD_DIR)/engine/hostnet.o \
               $(BUILD_DIR)/engine/hostdev.o $(BUILD_DIR)/engine/rootmode.o \
               $(BUILD_DIR)/engine/storefs.o $(BUILD_DIR)/engine/writeback.o \
-              $(BUILD_DIR)/engine/display.o
+              $(BUILD_DIR)/engine/display.o $(BUILD_DIR)/engine/audio_log.o
 CLI_OBJS    = $(BUILD_DIR)/cli/hull.o $(BUILD_DIR)/cli/runtime.o $(BUILD_DIR)/cli/doctor.o \
               $(BUILD_DIR)/cli/import.o $(BUILD_DIR)/cli/yaml.o $(BUILD_DIR)/cli/export.o $(BUILD_DIR)/cli/disk.o $(BUILD_DIR)/cli/kernel_fetch.o $(BUILD_DIR)/cli/vbox_fetch.o $(BUILD_DIR)/cli/esp_fetch.o $(BUILD_DIR)/cli/pool_edit.o $(BUILD_DIR)/cli/86box_fetch.o $(BUILD_DIR)/cli/setup.o $(BUILD_DIR)/cli/vbox_host.o $(BUILD_DIR)/cli/vagrant.o $(BUILD_DIR)/cli/vmconf.o $(BUILD_DIR)/cli/dial.o $(BUILD_DIR)/cli/keeper.o \
               $(BUILD_DIR)/cli/sshd_fetch.o $(BUILD_DIR)/cli/sources_fetch.o \
@@ -137,7 +137,7 @@ OCI_OBJS    = $(BUILD_DIR)/oci/json.o $(BUILD_DIR)/oci/https.o $(BUILD_DIR)/oci/
               $(BUILD_DIR)/oci/pull.o $(BUILD_DIR)/oci/push.o
 # The holder's choice, 2026-10-21 (section 3.5): TLS by OpenSSL, layers by zlib;
 # and by section 9's rule, packs by libzstd and a fetched kernel's package by liblzma.
-PULL_LIBS   = -lssl -lcrypto -lz -lzstd -llzma
+PULL_LIBS   = -lssl -lcrypto -lz -lzstd -llzma -lm
 
 # The per-user core, and the frontend protocol it speaks (section 4.10),
 # validated by C situ generates from core/frontend.situ.
@@ -442,11 +442,12 @@ TEST_IDMAP_OBJS   = $(BUILD_DIR)/test/idmap_test.o
 TEST_ACCESS_OBJS  = $(BUILD_DIR)/test/access_test.o
 TEST_TAKE_OBJS    = $(BUILD_DIR)/test/take_test.o
 TEST_INES_OBJS    = $(BUILD_DIR)/test/nes_ines_test.o
+TEST_AUDIO_OBJS   = $(BUILD_DIR)/test/audio_log_test.o
 TEST_OBJS = $(TEST_SEXPR_OBJS) $(TEST_FRAMING_OBJS) $(TEST_SPEC_OBJS) $(TEST_MATRIX_OBJS) \
             $(TEST_REGISTRY_OBJS) $(TEST_PLAN_OBJS) $(TEST_WIRE_OBJS) $(TEST_SHA256_OBJS) $(TEST_VERITY_OBJS) \
             $(TEST_TREE_OBJS) $(TEST_JSON_OBJS) $(TEST_RUNTIME_OBJS) $(TEST_SEGMENT_OBJS) \
             $(TEST_HOSTDEV_OBJS) $(TEST_ISO_OBJS) $(TEST_IDMAP_OBJS) $(TEST_TAKE_OBJS) \
-            $(TEST_ACCESS_OBJS) $(TEST_INES_OBJS)
+            $(TEST_ACCESS_OBJS) $(TEST_INES_OBJS) $(TEST_AUDIO_OBJS)
 TEST_BINS = $(BUILD_DIR)/test/sexpr_test $(BUILD_DIR)/test/framing_test \
             $(BUILD_DIR)/test/spec_test $(BUILD_DIR)/test/matrix_test \
             $(BUILD_DIR)/test/registry_test $(BUILD_DIR)/test/plan_test \
@@ -454,7 +455,8 @@ TEST_BINS = $(BUILD_DIR)/test/sexpr_test $(BUILD_DIR)/test/framing_test \
             $(BUILD_DIR)/test/tree_tar $(BUILD_DIR)/test/json_test $(BUILD_DIR)/test/runtime_test \
             $(BUILD_DIR)/test/segment_test $(BUILD_DIR)/test/hostdev_test \
             $(BUILD_DIR)/test/iso_test $(BUILD_DIR)/test/idmap_test $(BUILD_DIR)/test/take_test \
-            $(BUILD_DIR)/test/access_test $(BUILD_DIR)/test/nes_ines_test
+            $(BUILD_DIR)/test/access_test $(BUILD_DIR)/test/nes_ines_test \
+            $(BUILD_DIR)/test/audio_log_test
 
 CPPFLAGS += -I. -Isexpr -Iagent -Ispec -Iplan -Iengine -Istore -Ioci -Icli -Icore -I$(GEN_DIR) -I$(SITU_RUNTIME)
 
@@ -1315,6 +1317,9 @@ $(BUILD_DIR)/test/segment_test: $(TEST_SEGMENT_OBJS) $(BUILD_DIR)/core/segment.o
                                 $(BUILD_DIR)/situ/situ.o
 	$(CC) $(HOST_CFLAGS) -o $@ $^ -pthread
 
+$(BUILD_DIR)/test/audio_log_test: $(TEST_AUDIO_OBJS) $(BUILD_DIR)/engine/audio_log.o
+	$(CC) $(HOST_CFLAGS) -o $@ $^ -pthread -lm
+
 $(BUILD_DIR)/test/hostdev_test: $(TEST_HOSTDEV_OBJS) $(BUILD_DIR)/engine/hostdev.o
 	$(CC) $(HOST_CFLAGS) -o $@ $^ -pthread
 
@@ -1492,6 +1497,8 @@ test: $(TEST_BINS) $(HULL) $(AGENT_BIN) $(PROBE) $(ARM64_PROBE) $(NSS_LIB) $(ROO
 	BUILD_DIR='$(BUILD_DIR)' sh test/media_test.sh '$(HULL)' '$(PROBE)'
 	BUILD_DIR='$(BUILD_DIR)' $(BUILD_DIR)/test/take_test
 	$(BUILD_DIR)/test/nes_ines_test
+	mkdir -p '$(BUILD_DIR)/test/audio'
+	$(BUILD_DIR)/test/audio_log_test '$(BUILD_DIR)/test/audio'
 	BUILD_DIR='$(BUILD_DIR)' sh test/disk_test.sh '$(HULL)'
 	BUILD_DIR='$(BUILD_DIR)' sh test/cli_test.sh '$(HULL)'
 	BUILD_DIR='$(BUILD_DIR)' sh test/nss_test.sh '$(HULL)' '$(NSS_LIB)'
