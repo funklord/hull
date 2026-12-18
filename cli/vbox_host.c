@@ -52,8 +52,13 @@
  * VirtualBox's hardening holds every directory above its files to root,
  * which a share of the host's tree shows as nobody, and its files to
  * root's with their setuid bits, which only its package has: the host's
- * are --x to others and cannot be read. Its arguments: the guest's
- * memory, its processors, and its network. */
+ * are --x to others and cannot be read. Nor removed: on the host's
+ * 6.12.121 kernel `rm -rf` of them in the overlay is refused, and the mv
+ * after it put hull's copy inside the host's directory, VBoxManage then
+ * "not found" (2026-12-18, check-virtualbox 25 of 58 failing) -- so hull's
+ * copy is bound over the host's path, which hardening insists on, and the
+ * host's files are left as they are. Its arguments: the guest's memory,
+ * its processors, and its network. */
 static const char script[] =
     "#!/bin/sh\n"
     "memory=$1 cpus=$2 network=$3\n"
@@ -61,8 +66,7 @@ static const char script[] =
     "insmod /lib/modules/$release/misc/vboxdrv.ko || {\n"
     "	echo \"no vboxdrv.ko for $release: the host's VirtualBox $4 builds it\"; exit 1; }\n"
     "cp -a /vbox/usr/lib/virtualbox /usr/lib/virtualbox.hull || exit 1\n"
-    "rm -rf /usr/lib/virtualbox\n"
-    "mv /usr/lib/virtualbox.hull /usr/lib/virtualbox || exit 1\n"
+    "mount --bind /usr/lib/virtualbox.hull /usr/lib/virtualbox || exit 1\n"
     "chown -R 0:0 /usr/lib/virtualbox\n"
     "chmod -R go-w /usr/lib/virtualbox\n"
     "for f in VBoxHeadless VBoxNetDHCP VBoxNetNAT VBoxNetAdpCtl; do\n"
@@ -419,8 +423,7 @@ static const char pc_script[] =
     "insmod /lib/modules/$release/misc/vboxdrv.ko || {\n"
     "	echo \"no vboxdrv.ko for $release: the host's VirtualBox builds it\"; exit 1; }\n"
     "cp -a /vbox/usr/lib/virtualbox /usr/lib/virtualbox.hull || exit 1\n"
-    "rm -rf /usr/lib/virtualbox\n"
-    "mv /usr/lib/virtualbox.hull /usr/lib/virtualbox || exit 1\n"
+    "mount --bind /usr/lib/virtualbox.hull /usr/lib/virtualbox || exit 1\n"
     "chown -R 0:0 /usr/lib/virtualbox\n"
     "chmod -R go-w /usr/lib/virtualbox\n"
     "for f in VBoxHeadless VirtualBoxVM VBoxNetDHCP VBoxNetNAT VBoxNetAdpCtl; do\n"

@@ -383,8 +383,7 @@ else
 release=$(uname -r)
 insmod /lib/modules/$release/misc/vboxdrv.ko || exit 1
 cp -a /vbox/usr/lib/virtualbox /usr/lib/virtualbox.hull || exit 1
-rm -rf /usr/lib/virtualbox
-mv /usr/lib/virtualbox.hull /usr/lib/virtualbox || exit 1
+mount --bind /usr/lib/virtualbox.hull /usr/lib/virtualbox || exit 1
 chown -R 0:0 /usr/lib/virtualbox
 chmod -R go-w /usr/lib/virtualbox
 for f in VBoxHeadless VBoxNetDHCP VBoxNetNAT VBoxNetAdpCtl; do chmod 4511 /usr/lib/virtualbox/$f; done
