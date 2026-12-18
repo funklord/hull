@@ -3699,6 +3699,11 @@ static pid_t spawn(hull_machine *m, const char *kernel, const char *modules_dir,
 		         m->flash_model[i].page, m->flash_model[i].block, m->flash_model[i].cut);
 	if (m->emmc_path != NULL)
 		snprintf(m->append + strlen(m->append), sizeof m->append - strlen(m->append), " hull.emmc=1");
+	/* hull's kernel powers off on its ACPI button (kernel/button-poweroff.patch),
+	 * and forces it 10 s after a press the orderly one has not finished:
+	 * what a stop presses where the agent does not answer it. */
+	if (m->kernel_hull)
+		snprintf(m->append + strlen(m->append), sizeof m->append - strlen(m->append), " button.poweroff_force=10");
 	argv[n++] = m->append;
 	argv[n++] = "-device";
 	argv[n++] = "virtio-serial-pci";
@@ -6104,7 +6109,7 @@ static int launch(hull_machine *m, const char *kernel, const char *mbuf, int sha
 	}
 	/* A sleeping or waking machine's monitor, for its wake
 	 * (hull_qemu_wake) and, off, its power (power_cycle). */
-	if (m->sleep || m->wake_lan || m->wake_rtc || m->audio_wanted) {
+	if (m->sleep || m->wake_lan || m->wake_rtc || m->audio_wanted || m->kernel_hull) {
 		int pair[2];
 
 		if (m->monitor >= 0)
@@ -6869,6 +6874,21 @@ static hull_status qemu_stop(hull_core *core, hull_machine *m, int timeout_ms, h
 	hull_msg_raw(&msg, "))");
 	send_msg(m, &msg);
 	if (!wait_done(m, timeout_ms + 5000)) {
+		/* The agent did not stop it: on hull's kernel the power button is
+		 * pressed, and the guest's kernel powers off orderly, or forced,
+		 * its filesystems written out and frozen, within 10 s -- where a
+		 * kill would be a power cut in whatever it was writing. */
+		char line[4096];
+
+		if (m->kernel_hull && m->monitor >= 0 &&
+		    monitor_say(m, "{\"execute\":\"system_powerdown\"}\n", line, sizeof line) == 1) {
+			host->log(core, 4, "a machine's agent did not stop it in time: its power button is pressed");
+			if (wait_done(m, 20000)) {
+				host->log(core, 6, "a machine powered off on its power button");
+				return HULL_OK;
+			}
+			host->log(core, 3, "a machine did not power off on its power button in 20 s: qemu is killed");
+		}
 		kill_qemu(m);
 		wait_done(m, 60000);
 	}

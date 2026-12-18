@@ -1,0 +1,999 @@
+button-poweroff: the ACPI power button powers off orderly with nothing
+listening, and forces it when a press comes before init or the orderly
+one stalls. From the upstream tree, linux/button/patch/linux-6.12.diff at
+3e8d39a, unchanged; its series goes to mainline from there.
+
+--- a/Documentation/ABI/testing/dev-acpi_power_claim
++++ b/Documentation/ABI/testing/dev-acpi_power_claim
+@@ -0,0 +1,35 @@
++What:		/dev/acpi_power_claim
++Date:		December 2026
++KernelVersion:	7.5
++Contact:	linux-acpi@vger.kernel.org
++Description:
++		A claim on the ACPI power button, for a program that handles
++		the button itself when the ACPI button driver's poweroff
++		parameter is set (button.poweroff=1, or a kernel built with
++		CONFIG_ACPI_BUTTON_POWEROFF). While any claim is held, a press
++		of the power button is reported as before and the kernel does
++		not power off; with none held, a press runs an orderly
++		power-off.
++
++		A claim is held by opening the device for writing, and ends
++		when the file is closed, which happens however its holder
++		exits. Opening it read-only fails with EINVAL.
++
++		A write renews the claim. Writing a decimal number of seconds,
++		0 to 86400, also sets the claim's heartbeat: when that long
++		passes with no write the claim lapses, so that a holder which
++		has hung no longer keeps the kernel from acting; a later write
++		renews it. 0, the state after open, asks for no heartbeat. A
++		write of only white space renews the claim and changes nothing
++		else; any other content fails with EINVAL. Time spent
++		suspended does not count against a heartbeat.
++
++		Writing "critical" makes the claim a different kind: it does
++		not take the button, but no power-off the button starts,
++		orderly or forced, begins while it is held. It is meant for a
++		program doing something a power cut would ruin, such as
++		writing a device's firmware. The press is remembered and acted
++		on when the last critical claim ends or lapses; a heartbeat
++		bounds how long a hung holder can delay it.
++
++		The device is mode 0600.
+--- a/Documentation/admin-guide/kernel-parameters.txt
++++ b/Documentation/admin-guide/kernel-parameters.txt
+@@ -568,6 +568,57 @@
+ 			firmware feature for flushing multiple hpte entries
+ 			at a time.
+ 
++	button.poweroff=	[ACPI]
++			{0 | 1}
++			When 1, a press of the ACPI power button runs an
++			orderly power-off (/sbin/poweroff, as
++			/proc/sys/kernel/poweroff_cmd names it), so that the
++			system shuts down cleanly with no user space daemon
++			listening for the button. The key event is reported
++			as before. Sleep buttons and lids are not affected.
++			The default is 0, or 1 in a kernel built with
++			CONFIG_ACPI_BUTTON_POWEROFF. Also writable at
++			/sys/module/button/parameters/poweroff.
++			A program that handles the power button itself
++			claims it through /dev/acpi_power_claim, and while
++			a claim is held a press is only reported; see
++			Documentation/ABI/testing/dev-acpi_power_claim.
++
++	button.poweroff_beep=	[ACPI]
++			{0 | 1}
++			When 1, a press of the power button that starts a
++			power-off is answered by a beep from every input
++			device that can sound one, such as the PC speaker:
++			one long beep for an orderly power-off, three short
++			ones for a forced one. Default 0.
++
++	button.poweroff_force=	[ACPI]
++			Seconds after a press that started a power-off to
++			force one if the system is still running (see
++			button.poweroff_second_press). 0, the default: never.
++
++	button.poweroff_second_press=	[ACPI]
++			{0 | 1}
++			When 1, the default, a second press of the power
++			button 3 to 60 s after the first forces the
++			power-off: every writable filesystem is written out
++			and frozen and the power is cut, without waiting
++			for user space. A press before init has started
++			forces one at once, and one while init is still
++			the initramfs's after 5 s. Forcing waits while a critical
++			claim is held on /dev/acpi_power_claim.
++
++	button.poweroff_stagger=	[ACPI]
++			Seconds a forced power-off waits on one filesystem
++			before starting on the next beside it; the next
++			starts at once when the one before it finishes.
++			Default 10.
++
++	button.poweroff_stall=	[ACPI]
++			Seconds without a write to its device before a
++			forced power-off gives up on a filesystem and cuts
++			the power with it unfinished. Default 120.
++
+ 	c101=		[NET] Moxa C101 synchronous serial card
+ 
+ 	cachesize=	[BUGS=X86-32] Override level 2 CPU cache size detection.
+--- a/drivers/acpi/Kconfig
++++ b/drivers/acpi/Kconfig
+@@ -186,6 +186,25 @@
+ 	  To compile this driver as a module, choose M here:
+ 	  the module will be called button.
+ 
++config ACPI_BUTTON_POWEROFF
++	bool "Power off when the power button is pressed"
++	depends on ACPI_BUTTON
++	help
++	  Say Y here to have a press of the ACPI power button run an
++	  orderly power-off (/sbin/poweroff, or whatever
++	  /proc/sys/kernel/poweroff_cmd names), so that the system shuts
++	  down cleanly with no user space daemon listening for the button.
++	  The key event is still reported to user space.
++
++	  This sets the default of the button.poweroff parameter, which
++	  can still be changed on the kernel command line (button.poweroff=0)
++	  or at run time in /sys/module/button/parameters/poweroff. A
++	  daemon or desktop that handles the button itself claims it by
++	  holding /dev/acpi_power_claim open; one that does not will find
++	  the kernel powering off under it.
++
++	  If unsure, say N.
++
+ config ACPI_TINY_POWER_BUTTON
+ 	tristate "Tiny Power Button Driver"
+ 	depends on !ACPI_BUTTON
+--- a/drivers/acpi/button.c
++++ b/drivers/acpi/button.c
+@@ -19,6 +19,26 @@
+ #include <linux/slab.h>
+ #include <linux/acpi.h>
+ #include <linux/dmi.h>
++#include <linux/reboot.h>
++#include <linux/miscdevice.h>
++#include <linux/fs.h>
++#include <linux/fs_struct.h>
++#include <linux/jiffies.h>
++#include <linux/kstrtox.h>
++#include <linux/list.h>
++#include <linux/path.h>
++#include <linux/pid_namespace.h>
++#include <linux/sched.h>
++#include <linux/sched/task.h>
++#include <linux/spinlock.h>
++#include <linux/string.h>
++#include <linux/uaccess.h>
++#include <linux/backing-dev.h>
++#include <linux/blkdev.h>
++#include <linux/delay.h>
++#include <linux/part_stat.h>
++#include <linux/vmstat.h>
++#include <linux/workqueue.h>
+ #include <acpi/button.h>
+ 
+ #define ACPI_BUTTON_CLASS		"button"
+@@ -208,6 +228,779 @@
+ module_param(lid_report_interval, ulong, 0644);
+ MODULE_PARM_DESC(lid_report_interval, "Interval (ms) between lid key events");
+ 
++static bool poweroff = IS_ENABLED(CONFIG_ACPI_BUTTON_POWEROFF);
++module_param(poweroff, bool, 0644);
++MODULE_PARM_DESC(poweroff, "Power off in an orderly way when the power button is pressed");
++
++static bool poweroff_second_press = true;
++module_param(poweroff_second_press, bool, 0644);
++MODULE_PARM_DESC(poweroff_second_press, "A second press 3 to 60 s after the first forces the power-off");
++
++static unsigned int poweroff_force;
++module_param(poweroff_force, uint, 0644);
++MODULE_PARM_DESC(poweroff_force, "Seconds after a press to force the power-off if still running (0: never)");
++
++static unsigned int poweroff_stagger = 10;
++module_param(poweroff_stagger, uint, 0644);
++MODULE_PARM_DESC(poweroff_stagger, "Seconds a forced power-off waits on one filesystem before starting the next");
++
++static unsigned int poweroff_stall = 120;
++module_param(poweroff_stall, uint, 0644);
++MODULE_PARM_DESC(poweroff_stall, "Seconds without a write before a forced power-off gives up on a filesystem");
++
++static bool poweroff_beep;
++module_param(poweroff_beep, bool, 0644);
++MODULE_PARM_DESC(poweroff_beep, "Beep when the power button starts a power-off: once for an orderly one, three times for a forced one");
++
++/*
++ * A program that handles the power button itself claims it by holding
++ * /dev/acpi_power_claim open for writing; while any claim is held, a press
++ * is only reported. The claim ends when the file is closed, which the kernel
++ * does for a program that dies however it dies. A claim may also ask for a
++ * heartbeat: writing a number of seconds makes the claim lapse when that
++ * long passes with no write, so a program that hangs loses it too. Every
++ * write renews the claim; a write of only white space renews it and nothing
++ * else, and a number of 0 asks for no heartbeat, the state after open.
++ *
++ * Writing "critical" makes the claim a different kind: it does not take the
++ * button, but no power-off the button starts, orderly or forced, begins while
++ * it is held -- for a program doing something a power cut would ruin, such as
++ * writing a device's firmware. The press is remembered and acted on when the
++ * last such claim ends or lapses.
++ */
++#define ACPI_BUTTON_CLAIM_MAX_LAPSE	86400	/* seconds */
++
++struct acpi_button_claim {
++	struct list_head node;
++	unsigned long beat;	/* jiffies at the last write, or the open */
++	unsigned long lapse;	/* jiffies without a write before it lapses; 0: never */
++	bool critical;		/* holds off power-off rather than taking the button */
++	pid_t pid;
++	char comm[TASK_COMM_LEN];
++};
++
++static LIST_HEAD(acpi_button_claims);
++static DEFINE_SPINLOCK(acpi_button_claims_lock);
++
++static int acpi_button_claim_open(struct inode *inode, struct file *file)
++{
++	struct acpi_button_claim *claim;
++
++	if (!(file->f_mode & FMODE_WRITE))
++		return -EINVAL;
++
++	claim = kzalloc_obj(*claim);
++	if (!claim)
++		return -ENOMEM;
++
++	claim->beat = jiffies;
++	claim->pid = task_tgid_vnr(current);
++	get_task_comm(claim->comm, current);
++
++	spin_lock(&acpi_button_claims_lock);
++	list_add_tail(&claim->node, &acpi_button_claims);
++	spin_unlock(&acpi_button_claims_lock);
++
++	file->private_data = claim;
++	return stream_open(inode, file);
++}
++
++static int acpi_button_claim_release(struct inode *inode, struct file *file)
++{
++	struct acpi_button_claim *claim = file->private_data;
++
++	spin_lock(&acpi_button_claims_lock);
++	list_del(&claim->node);
++	spin_unlock(&acpi_button_claims_lock);
++
++	kfree(claim);
++	return 0;
++}
++
++static ssize_t acpi_button_claim_write(struct file *file, const char __user *buf,
++				       size_t count, loff_t *ppos)
++{
++	struct acpi_button_claim *claim = file->private_data;
++	char text[16], *word;
++	unsigned int seconds;
++	bool set = false, critical = false;
++	int ret;
++
++	if (count >= sizeof(text))
++		return -EINVAL;
++	if (copy_from_user(text, buf, count))
++		return -EFAULT;
++	text[count] = '\0';
++
++	word = strim(text);
++	if (!strcmp(word, "critical")) {
++		critical = true;
++	} else if (*word) {
++		ret = kstrtouint(word, 10, &seconds);
++		if (ret)
++			return ret;
++		if (seconds > ACPI_BUTTON_CLAIM_MAX_LAPSE)
++			return -EINVAL;
++		set = true;
++	}
++
++	spin_lock(&acpi_button_claims_lock);
++	claim->beat = jiffies;
++	if (set)
++		claim->lapse = seconds * HZ;
++	if (critical)
++		claim->critical = true;
++	spin_unlock(&acpi_button_claims_lock);
++
++	if (critical)
++		pr_info("%s[%d] holds a critical claim: no power-off begins while it does\n",
++			claim->comm, claim->pid);
++
++	return count;
++}
++
++static const struct file_operations acpi_button_claim_fops = {
++	.owner		= THIS_MODULE,
++	.open		= acpi_button_claim_open,
++	.release	= acpi_button_claim_release,
++	.write		= acpi_button_claim_write,
++};
++
++static struct miscdevice acpi_button_claim_device = {
++	.minor	= MISC_DYNAMIC_MINOR,
++	.name	= "acpi_power_claim",
++	.fops	= &acpi_button_claim_fops,
++	.mode	= 0600,
++};
++
++/*
++ * Whether a claim of the kind asked for (critical or not) is held now. If
++ * none is but one has lapsed, its holder is copied into @comm and @pid, so
++ * that what follows can say whose.
++ */
++static bool acpi_button_claimed(bool critical, char *comm, pid_t *pid)
++{
++	struct acpi_button_claim *claim;
++	bool held = false;
++
++	*pid = 0;
++	spin_lock(&acpi_button_claims_lock);
++	list_for_each_entry(claim, &acpi_button_claims, node) {
++		if (claim->critical != critical)
++			continue;
++		strscpy(comm, claim->comm, TASK_COMM_LEN);
++		*pid = claim->pid;
++		if (claim->lapse && time_after(jiffies, claim->beat + claim->lapse))
++			continue;
++		held = true;
++		break;
++	}
++	spin_unlock(&acpi_button_claims_lock);
++
++	return held;
++}
++
++/* Waits, saying so every 10 s, until no critical claim is held. */
++static void acpi_button_wait_critical(const char *what)
++{
++	char comm[TASK_COMM_LEN];
++	unsigned int waited = 0;
++	pid_t pid;
++
++	while (acpi_button_claimed(true, comm, &pid)) {
++		if (waited % 10 == 0)
++			pr_warn("%s waits for %s[%d], which holds a critical claim (%u s so far)\n",
++				what, comm, pid, waited);
++		msleep(1000);
++		waited++;
++	}
++	if (waited)
++		pr_info("%s goes ahead: no critical claim held after %u s\n", what, waited);
++	else if (pid)
++		pr_info("%s goes ahead: the critical claim of %s[%d] has lapsed\n",
++			what, comm, pid);
++}
++
++/*
++ * The forced power-off. Every writable filesystem with a backing device is
++ * written out and then frozen -- for ext4, XFS and btrfs a freeze empties the
++ * journal, so the next mount finds it clean -- before the power is cut
++ * without waiting for user space.
++ *
++ * The filesystems are taken newest mount first, so that one in an image file
++ * is written into the filesystem holding the file before that one is. They
++ * are staggered, not run all at once: the next is started when the one
++ * before it finishes, or poweroff_stagger seconds after it started if it has
++ * not, so that healthy disks are worked one at a time, as by a plain sync,
++ * and only slow or stuck ones come to overlap. One is waited on for as long
++ * as its device keeps writing, and given up only when nothing has been
++ * written to it for poweroff_stall seconds; its work is left behind, the
++ * power cut with it unfinished, and its journal recovers it at the next
++ * mount. The writing is done twice before the freezing, as the kernel's own
++ * emergency sync does, so that what a later filesystem wrote into an earlier
++ * one is written out too.
++ */
++#define ACPI_BUTTON_MAX_SUPERS	256
++#define ACPI_BUTTON_MOUNTINFO_MAX	(256 * 1024)
++
++struct acpi_button_super {
++	dev_t dev;
++	char type[32];
++	struct super_block *sb;	/* an active reference, or NULL */
++	struct work_struct work;
++	int phase;		/* 0: write out, 1: freeze */
++	bool done;		/* set by the work when it returns */
++	bool given_up;
++	int result;
++	unsigned long started, progressed;
++	u64 counter;
++};
++
++/* A count summed over the device's root writeback and every cgroup's. */
++static u64 acpi_button_wb_sum(struct backing_dev_info *bdi, enum wb_stat_item item)
++{
++	struct bdi_writeback *wb;
++	u64 sum = 0;
++
++	rcu_read_lock();
++	list_for_each_entry_rcu(wb, &bdi->wb_list, bdi_node)
++		sum += max_t(s64, wb_stat(wb, item), 0);
++	rcu_read_unlock();
++	return sum;
++}
++
++static u64 acpi_button_super_written(struct super_block *sb)
++{
++	u64 written = acpi_button_wb_sum(sb->s_bdi, WB_WRITTEN);
++
++	if (sb->s_bdev)
++		written += part_stat_read(sb->s_bdev, sectors[STAT_WRITE]);
++	return written;
++}
++
++static u64 acpi_button_super_waiting(struct super_block *sb)	/* pages */
++{
++	return acpi_button_wb_sum(sb->s_bdi, WB_RECLAIMABLE) +
++	       acpi_button_wb_sum(sb->s_bdi, WB_WRITEBACK);
++}
++
++static bool acpi_button_super_done(struct acpi_button_super *one)
++{
++	/* done is read before the result: pairs with acpi_button_super_work() */
++	return smp_load_acquire(&one->done);
++}
++
++static void acpi_button_super_work(struct work_struct *work)
++{
++	struct acpi_button_super *one = container_of(work, struct acpi_button_super, work);
++	struct super_block *sb = one->sb;
++	int ret = 0;
++
++	if (one->phase == 0) {
++		down_read(&sb->s_umount);
++		if (!sb_rdonly(sb))
++			ret = sync_filesystem(sb);
++		up_read(&sb->s_umount);
++	} else {
++		ret = freeze_super(sb, FREEZE_HOLDER_KERNEL);
++	}
++	one->result = ret;
++	/* the result is written before done: pairs with acpi_button_super_done() */
++	smp_store_release(&one->done, true);
++}
++
++struct acpi_button_collect {
++	struct acpi_button_super *supers;
++	int count;
++};
++
++/* Called oldest superblock first, so the list is in mount order. */
++static void acpi_button_collect_one(struct super_block *sb, void *arg)
++{
++	struct acpi_button_collect *collect = arg;
++	struct acpi_button_super *one;
++
++	if (collect->count == ACPI_BUTTON_MAX_SUPERS || sb_rdonly(sb) ||
++	    sb->s_bdi == &noop_backing_dev_info)
++		return;
++	if (!atomic_inc_not_zero(&sb->s_active))
++		return;
++	one = &collect->supers[collect->count++];
++	one->sb = sb;
++	one->dev = sb->s_dev;
++	strscpy(one->type, sb->s_type->name, sizeof(one->type));
++}
++
++static void acpi_button_tick(struct acpi_button_super *supers, int count, int phase,
++			     unsigned int *seconds)
++{
++	unsigned long now = jiffies;
++	int i;
++
++	for (i = 0; i < count; i++) {
++		struct acpi_button_super *one = &supers[i];
++		u64 counter;
++
++		if (!one->sb || one->given_up || one->phase != phase || !one->started ||
++		    acpi_button_super_done(one))
++			continue;
++		counter = acpi_button_super_written(one->sb);
++		if (counter != one->counter) {
++			one->counter = counter;
++			one->progressed = now;
++		} else if (time_after(now, one->progressed + poweroff_stall * HZ)) {
++			one->given_up = true;
++			pr_warn("forced power-off gives up on %s (%s): nothing written to it for %u s, %llu KiB still waiting\n",
++				one->sb->s_id, one->type, poweroff_stall,
++				acpi_button_super_waiting(one->sb) << (PAGE_SHIFT - 10));
++			continue;
++		}
++		if (*seconds && *seconds % 10 == 0)
++			pr_info("forced power-off still %s %s (%s), %llu KiB waiting\n",
++				phase ? "freezing" : "writing out", one->sb->s_id, one->type,
++				acpi_button_super_waiting(one->sb) << (PAGE_SHIFT - 10));
++	}
++}
++
++static void acpi_button_run_phase(struct acpi_button_super *supers, int count, int phase)
++{
++	unsigned int seconds = 0, waited;
++	bool pending;
++	int i, j;
++
++	for (i = count - 1; i >= 0; i--) {	/* newest mount first */
++		struct acpi_button_super *one = &supers[i];
++
++		if (!one->sb || one->given_up || (phase && one->result))
++			continue;
++		one->phase = phase;
++		WRITE_ONCE(one->done, false);
++		one->started = jiffies;
++		one->progressed = one->started;
++		one->counter = acpi_button_super_written(one->sb);
++		INIT_WORK(&one->work, acpi_button_super_work);
++		queue_work(system_dfl_wq, &one->work);
++
++		for (waited = 0; waited < poweroff_stagger * 10 && !acpi_button_super_done(one) &&
++		     !one->given_up; waited++) {
++			msleep(100);
++			if (waited % 10 == 9) {
++				seconds++;
++				acpi_button_tick(supers, count, phase, &seconds);
++			}
++		}
++		if (!acpi_button_super_done(one) && !one->given_up)
++			pr_info("forced power-off: %s (%s) not done after %u s, starting the next beside it\n",
++				one->sb->s_id, one->type, poweroff_stagger);
++	}
++
++	do {
++		pending = false;
++		for (j = 0; j < count; j++)
++			if (supers[j].sb && supers[j].phase == phase && supers[j].started &&
++			    !supers[j].given_up && !acpi_button_super_done(&supers[j]))
++				pending = true;
++		if (pending) {
++			msleep(1000);
++			seconds++;
++			acpi_button_tick(supers, count, phase, &seconds);
++		}
++	} while (pending);
++}
++
++static void acpi_button_sync_one(struct super_block *sb, void *arg)
++{
++	if (!sb_rdonly(sb))
++		sync_filesystem(sb);
++}
++
++static void acpi_button_force_poweroff(void)
++{
++	struct acpi_button_collect collect = { NULL, 0 };
++	struct acpi_button_super *supers;
++	int count, i, frozen = 0, given_up = 0;
++
++	supers = kvcalloc(ACPI_BUTTON_MAX_SUPERS, sizeof(*supers), GFP_KERNEL);
++	if (!supers) {
++		/* no memory for the list: one filesystem after another, unfrozen */
++		pr_warn("forced power-off falls back to a serial sync\n");
++		iterate_supers(acpi_button_sync_one, NULL);
++		pr_emerg("forced power-off: powering off\n");
++		kernel_power_off();
++		return;
++	}
++	collect.supers = supers;
++	iterate_supers(acpi_button_collect_one, &collect);
++	count = collect.count;
++	for (i = 0; i < count; i++)
++		if (supers[i].sb)
++			pr_info("forced power-off will write out and freeze %s (%s)\n",
++				supers[i].sb->s_id, supers[i].type);
++
++	acpi_button_run_phase(supers, count, 0);
++	/* again, for what later filesystems wrote into earlier ones */
++	acpi_button_run_phase(supers, count, 0);
++	acpi_button_run_phase(supers, count, 1);
++
++	for (i = 0; i < count; i++) {
++		if (!supers[i].sb)
++			continue;
++		if (supers[i].given_up) {
++			given_up++;
++			pr_emerg("forced power-off: %s (%s) NOT written out, its journal must recover it\n",
++				 supers[i].sb->s_id, supers[i].type);
++		} else if (supers[i].result) {
++			pr_warn("forced power-off: %s (%s) written out, not frozen: error %d\n",
++				supers[i].sb->s_id, supers[i].type, supers[i].result);
++		} else {
++			frozen++;
++		}
++	}
++	pr_emerg("forced power-off: %d filesystem(s) written out and frozen, %d given up; user space did not finish its shutdown; powering off\n",
++		 frozen, given_up);
++	/* the given-up works still hold their superblocks: the power goes with them */
++	kernel_power_off();
++}
++
++/*
++ * What the power button has started. A first press runs the orderly
++ * power-off; a second, 3 to 60 s after it, or poweroff_force seconds after
++ * it, forces one; a press before init has started forces one at once, there
++ * being nothing yet to run /sbin/poweroff. While init is still the initramfs's,
++ * one press is enough too: /sbin/poweroff may be missing there, or signal an
++ * init that is a script and ignores it, so the orderly power-off is given 5 s
++ * and then forced. A press more than 60 s after the first counts as a first
++ * press again, so a power-off that failed to start can be asked for anew.
++ */
++enum acpi_button_shutdown { ACPI_BUTTON_IDLE, ACPI_BUTTON_ORDERLY, ACPI_BUTTON_FORCED };
++
++#define ACPI_BUTTON_SECOND_MIN	(3 * HZ)
++#define ACPI_BUTTON_SECOND_MAX	(60 * HZ)
++#define ACPI_BUTTON_INITRAMFS_FORCE	5	/* seconds */
++
++static enum acpi_button_shutdown acpi_button_shutdown;
++static unsigned long acpi_button_first_press;
++static unsigned int acpi_button_deadline;	/* seconds, of the last first press */
++static DEFINE_SPINLOCK(acpi_button_shutdown_lock);
++
++/*
++ * With poweroff_beep set, a press that starts a power-off is answered by a
++ * beep from every input device that can sound one (the PC speaker, a GPIO or
++ * PWM beeper): one long beep for an orderly power-off, three short ones for a
++ * forced one. It tells the person at the machine that the press was taken,
++ * where there may be no screen to say so. The beeper is driven as the
++ * console's bell is, through an input handler of our own that attaches to
++ * every device with EV_SND.
++ */
++#define ACPI_BUTTON_BEEP_HZ		880
++#define ACPI_BUTTON_BEEP_ORDERLY_MS	400
++#define ACPI_BUTTON_BEEP_FORCED_MS	120
++
++struct acpi_button_beep_state {
++	unsigned int hz;
++	bool probe;	/* count the devices, sound nothing */
++	int devices;
++};
++
++static unsigned int acpi_button_beep_steps;	/* tone on and off steps left */
++static unsigned int acpi_button_beep_ms;	/* length of each */
++static DEFINE_SPINLOCK(acpi_button_beep_lock);
++static bool acpi_button_beep_registered;
++
++static int acpi_button_beep_one(struct input_handle *handle, void *data)
++{
++	struct acpi_button_beep_state *state = data;
++	struct input_dev *dev = handle->dev;
++
++	if (state->probe) {
++		if (test_bit(SND_TONE, dev->sndbit) || test_bit(SND_BELL, dev->sndbit))
++			state->devices++;
++		return 0;
++	}
++	if (test_bit(SND_TONE, dev->sndbit))
++		input_inject_event(handle, EV_SND, SND_TONE, state->hz);
++	else if (test_bit(SND_BELL, dev->sndbit))
++		input_inject_event(handle, EV_SND, SND_BELL, state->hz ? 1 : 0);
++	else
++		return 0;
++	/* a report of its own, so that a reader of the device sees it */
++	input_inject_event(handle, EV_SYN, SYN_REPORT, 0);
++	state->devices++;
++	return 0;
++}
++
++static struct input_handler acpi_button_beep_handler;
++
++static int acpi_button_sound(unsigned int hz, bool probe)
++{
++	struct acpi_button_beep_state state = { .hz = hz, .probe = probe };
++
++	input_handler_for_each_handle(&acpi_button_beep_handler, &state,
++				      acpi_button_beep_one);
++	return state.devices;
++}
++
++static void acpi_button_beep_func(struct work_struct *work);
++static DECLARE_DELAYED_WORK(acpi_button_beep_work, acpi_button_beep_func);
++
++static void acpi_button_beep_func(struct work_struct *work)
++{
++	unsigned int step, ms;
++
++	spin_lock(&acpi_button_beep_lock);
++	step = acpi_button_beep_steps;
++	if (step)
++		acpi_button_beep_steps--;
++	ms = acpi_button_beep_ms;
++	spin_unlock(&acpi_button_beep_lock);
++
++	if (!step)
++		return;
++	/* even steps sound, odd ones are the silence after */
++	acpi_button_sound(step % 2 ? 0 : ACPI_BUTTON_BEEP_HZ, false);
++	if (step > 1)
++		queue_delayed_work(system_dfl_wq, &acpi_button_beep_work,
++				   msecs_to_jiffies(ms));
++}
++
++static void acpi_button_beep(unsigned int beeps, unsigned int ms)
++{
++	int devices;
++
++	if (!READ_ONCE(poweroff_beep))
++		return;
++	if (!acpi_button_beep_registered) {
++		pr_info("poweroff_beep is set, but the beeper handler did not register: no beep\n");
++		return;
++	}
++	devices = acpi_button_sound(0, true);
++	if (!devices) {
++		pr_info("poweroff_beep is set, but no input device can sound a tone or a bell\n");
++		return;
++	}
++	pr_info("beeping %u time(s) on %d device(s)\n", beeps, devices);
++
++	spin_lock(&acpi_button_beep_lock);
++	acpi_button_beep_steps = 2 * beeps;
++	acpi_button_beep_ms = ms;
++	spin_unlock(&acpi_button_beep_lock);
++	mod_delayed_work(system_dfl_wq, &acpi_button_beep_work, 0);
++}
++
++static int acpi_button_beep_connect(struct input_handler *handler, struct input_dev *dev,
++				    const struct input_device_id *id)
++{
++	struct input_handle *handle;
++	int error;
++
++	handle = kzalloc_obj(*handle);
++	if (!handle)
++		return -ENOMEM;
++	handle->dev = dev;
++	handle->handler = handler;
++	handle->name = "acpi_button_beep";
++	error = input_register_handle(handle);
++	if (error) {
++		kfree(handle);
++		return error;
++	}
++	return 0;
++}
++
++static void acpi_button_beep_disconnect(struct input_handle *handle)
++{
++	input_unregister_handle(handle);
++	kfree(handle);
++}
++
++static const struct input_device_id acpi_button_beep_ids[] = {
++	{
++		.flags = INPUT_DEVICE_ID_MATCH_EVBIT,
++		.evbit = { BIT_MASK(EV_SND) },
++	},
++	{ }
++};
++
++static struct input_handler acpi_button_beep_handler = {
++	.connect	= acpi_button_beep_connect,
++	.disconnect	= acpi_button_beep_disconnect,
++	.name		= "acpi_button_beep",
++	.id_table	= acpi_button_beep_ids,
++};
++
++static void acpi_button_beep_register(void)
++{
++	int ret = input_register_handler(&acpi_button_beep_handler);
++
++	if (ret)
++		pr_warn("cannot register the beeper handler, poweroff_beep will not sound: error %d\n",
++			ret);
++	else
++		acpi_button_beep_registered = true;
++}
++
++static void acpi_button_beep_unregister(void)
++{
++	if (!acpi_button_beep_registered)
++		return;
++	spin_lock(&acpi_button_beep_lock);
++	acpi_button_beep_steps = 0;
++	spin_unlock(&acpi_button_beep_lock);
++	cancel_delayed_work_sync(&acpi_button_beep_work);
++	acpi_button_sound(0, false);
++	input_unregister_handler(&acpi_button_beep_handler);
++	acpi_button_beep_registered = false;
++}
++
++static void acpi_button_orderly_func(struct work_struct *work)
++{
++	acpi_button_wait_critical("the power-off");
++	if (READ_ONCE(acpi_button_shutdown) == ACPI_BUTTON_ORDERLY)
++		orderly_poweroff(false);
++}
++
++static void acpi_button_force_func(struct work_struct *work)
++{
++	acpi_button_wait_critical("the forced power-off");
++	acpi_button_force_poweroff();
++}
++
++static DECLARE_WORK(acpi_button_orderly_work, acpi_button_orderly_func);
++static DECLARE_WORK(acpi_button_force_work, acpi_button_force_func);
++
++static void acpi_button_deadline_func(struct work_struct *work)
++{
++	bool force = false;
++
++	spin_lock(&acpi_button_shutdown_lock);
++	if (acpi_button_shutdown == ACPI_BUTTON_ORDERLY) {
++		acpi_button_shutdown = ACPI_BUTTON_FORCED;
++		force = true;
++	}
++	spin_unlock(&acpi_button_shutdown_lock);
++
++	if (force) {
++		pr_warn("still running %u s after the power button was pressed: forcing the power-off\n",
++			READ_ONCE(acpi_button_deadline));
++		acpi_button_beep(3, ACPI_BUTTON_BEEP_FORCED_MS);
++		queue_work(system_dfl_wq, &acpi_button_force_work);
++	}
++}
++
++static DECLARE_DELAYED_WORK(acpi_button_deadline_work, acpi_button_deadline_func);
++
++/* True until init has left the initramfs for the real root filesystem. */
++static bool acpi_button_in_initramfs(void)
++{
++	struct task_struct *init = init_pid_ns.child_reaper;
++	struct path root = {};
++	bool in_initramfs;
++
++	task_lock(init);
++	if (init->fs)
++		get_fs_root(init->fs, &root);
++	task_unlock(init);
++	if (!root.mnt)
++		return false;
++
++	in_initramfs = !strcmp(root.mnt->mnt_sb->s_type->name, "rootfs");
++	path_put(&root);
++	return in_initramfs;
++}
++
++static void acpi_button_power_pressed(struct acpi_device *device)
++{
++	enum { IGNORED, TOO_SOON, ALREADY, ORDERLY, SECOND, EARLY } what;
++	unsigned long now = jiffies, since = 0;
++	unsigned int force = poweroff_force;
++	bool in_initramfs;
++	char comm[TASK_COMM_LEN];
++	pid_t pid;
++
++	if (acpi_button_claimed(false, comm, &pid)) {
++		acpi_handle_info(device->handle,
++				 "power button pressed, left to %s[%d], which holds the claim\n",
++				 comm, pid);
++		return;
++	}
++	if (pid)
++		acpi_handle_info(device->handle, "the claim of %s[%d] has lapsed\n", comm, pid);
++
++	spin_lock(&acpi_button_shutdown_lock);
++	if (acpi_button_shutdown == ACPI_BUTTON_FORCED) {
++		what = ALREADY;
++	} else if (system_state < SYSTEM_RUNNING) {
++		acpi_button_shutdown = ACPI_BUTTON_FORCED;
++		what = EARLY;
++	} else if (acpi_button_shutdown == ACPI_BUTTON_IDLE ||
++		   time_after(now, acpi_button_first_press + ACPI_BUTTON_SECOND_MAX)) {
++		acpi_button_shutdown = ACPI_BUTTON_ORDERLY;
++		acpi_button_first_press = now;
++		what = ORDERLY;
++	} else {
++		since = now - acpi_button_first_press;
++		if (!poweroff_second_press) {
++			what = IGNORED;
++		} else if (since < ACPI_BUTTON_SECOND_MIN) {
++			what = TOO_SOON;
++		} else {
++			acpi_button_shutdown = ACPI_BUTTON_FORCED;
++			what = SECOND;
++		}
++	}
++	spin_unlock(&acpi_button_shutdown_lock);
++
++	switch (what) {
++	case ALREADY:
++		acpi_handle_info(device->handle, "power button pressed, the power-off is already being forced\n");
++		break;
++	case EARLY:
++		acpi_handle_info(device->handle,
++				 "power button pressed before init has started: forcing the power-off\n");
++		acpi_button_beep(3, ACPI_BUTTON_BEEP_FORCED_MS);
++		queue_work(system_dfl_wq, &acpi_button_force_work);
++		break;
++	case ORDERLY:
++		in_initramfs = acpi_button_in_initramfs();
++		if (in_initramfs && (!force || force > ACPI_BUTTON_INITRAMFS_FORCE))
++			force = ACPI_BUTTON_INITRAMFS_FORCE;
++		WRITE_ONCE(acpi_button_deadline, force);
++		if (force)
++			acpi_handle_info(device->handle,
++					 "power button pressed%s, powering off; forced in %u s if still running%s\n",
++					 in_initramfs ? " in the initramfs" : "",
++					 force, poweroff_second_press ?
++					 ", or by a second press 3 to 60 s from now" : "");
++		else if (poweroff_second_press)
++			acpi_handle_info(device->handle,
++					 "power button pressed, powering off; a second press 3 to 60 s from now forces it\n");
++		else
++			acpi_handle_info(device->handle, "power button pressed, powering off\n");
++		acpi_button_beep(1, ACPI_BUTTON_BEEP_ORDERLY_MS);
++		queue_work(system_dfl_wq, &acpi_button_orderly_work);
++		if (force)
++			mod_delayed_work(system_dfl_wq, &acpi_button_deadline_work,
++					 force * HZ);
++		break;
++	case SECOND:
++		acpi_handle_info(device->handle,
++				 "power button pressed again after %u s: forcing the power-off\n",
++				 jiffies_to_msecs(since) / 1000);
++		acpi_button_beep(3, ACPI_BUTTON_BEEP_FORCED_MS);
++		queue_work(system_dfl_wq, &acpi_button_force_work);
++		break;
++	case TOO_SOON:
++		acpi_handle_info(device->handle,
++				 "power button pressed again after %u ms, under 3 s: ignored\n",
++				 jiffies_to_msecs(since));
++		break;
++	case IGNORED:
++		acpi_handle_info(device->handle,
++				 "power button pressed again, ignored: poweroff_second_press is off\n");
++		break;
++	}
++}
++
+ /* FS Interface (/proc) */
+ static struct proc_dir_entry *acpi_button_dir;
+ static struct proc_dir_entry *acpi_lid_dir;
+@@ -489,6 +1282,9 @@
+ 	acpi_bus_generate_netlink_event(device->pnp.device_class,
+ 					dev_name(&device->dev),
+ 					event, ++button->pushed);
++
++	if (poweroff && button->type == ACPI_BUTTON_TYPE_POWER)
++		acpi_button_power_pressed(device);
+ }
+ 
+ static void acpi_button_notify_run(void *data)
+@@ -748,6 +1544,7 @@
+ static int acpi_button_register_driver(struct acpi_driver *driver)
+ {
+ 	const struct dmi_system_id *dmi_id;
++	int ret;
+ 
+ 	if (lid_init_state == -1) {
+ 		dmi_id = dmi_first_match(dmi_lid_quirks);
+@@ -767,13 +1564,28 @@
+ 	if (acpi_disabled)
+ 		return 0;
+ 
+-	return acpi_bus_register_driver(driver);
++	ret = misc_register(&acpi_button_claim_device);
++	if (ret)
++		return ret;
++	acpi_button_beep_register();
++
++	ret = acpi_bus_register_driver(driver);
++	if (ret) {
++		acpi_button_beep_unregister();
++		misc_deregister(&acpi_button_claim_device);
++	}
++	return ret;
+ }
+ 
+ static void acpi_button_unregister_driver(struct acpi_driver *driver)
+ {
+-	if (!acpi_disabled)
++	if (!acpi_disabled) {
+ 		acpi_bus_unregister_driver(driver);
++		misc_deregister(&acpi_button_claim_device);
++		cancel_delayed_work_sync(&acpi_button_deadline_work);
++		cancel_work_sync(&acpi_button_orderly_work);
++		acpi_button_beep_unregister();
++	}
+ }
+ 
+ module_driver(acpi_button_driver, acpi_button_register_driver,
+--- a/fs/super.c
++++ b/fs/super.c
+@@ -947,6 +947,7 @@
+ {
+ 	__iterate_supers(f, arg, 0);
+ }
++EXPORT_SYMBOL_GPL(iterate_supers);
+ 
+ /**
+  *	iterate_supers_type - call function for superblocks of given type
