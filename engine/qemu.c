@@ -80,6 +80,7 @@
 #include <linux/vm_sockets.h>
 
 #include "access.h"
+#include "audio_log.h"
 #include "hw.h"
 #include "hostnet.h"
 #include "rootmode.h"
@@ -261,6 +262,13 @@ struct hull_machine {
 	char            *xauthority;   /* and its authority, or NULL */
 	int              gpu;          /* (tuning (qemu (gpu ...))): 0 2d, 1 virgl, 2 venus */
 	int              sound;        /* (tuning (qemu (sound virtio))): a virtio sound card */
+	/* (audio (log PATH) (record DIR)): its virtio sound card's output
+	 * captured by qemu (wavcapture) and logged; the card given where the
+	 * machine has no screen, played to nothing. */
+	int              audio_wanted;
+	char            *audio_log;
+	char            *audio_record;
+	hull_audio_log  *audio;
 	int              local_display; /* qemu's D-Bus display too, by display.qmp */
 	char             display_link[4200]; /* hull/display/ADDRESS, linked to it, or "" */
 	int              bridge;       /* (network bridge): a tap on a host bridge, its core root */
@@ -387,6 +395,8 @@ static const hull_host_ops *host;
 static void *forward_ports(void *arg);
 static int handshake(hull_machine *m);
 static int monitor_say(hull_machine *m, const char *command, char *line, size_t cap);
+static void audio_begins(hull_machine *m);
+static void audio_ends(hull_machine *m);
 static void kill_qemu(hull_machine *m);
 static const char *start_redirects(hull_machine *m);
 static int has_vhost(const hull_machine *m);
@@ -532,6 +542,8 @@ static void end_redirects(hull_machine *m);
 
 static void release(hull_machine *m)
 {
+	free(m->audio_log);
+	free(m->audio_record);
 	end_redirects(m);
 	hull_root_ungrant(m->device, m->device_count, m->devices_dir);
 	hull_hostdev_unclaim(m);
@@ -1727,6 +1739,25 @@ static const char *read_plan(hull_machine *m, const hull_sexpr_doc *doc)
 			if (m->sound && !m->screen)
 				return "(sound virtio) is a screen's machine's, heard where it is shown: the "
 				       "machine needs (display ...)";
+		}
+	}
+	/* (audio (log PATH) (record DIR)), each against the spec's directory:
+	 * a virtio sound card, played to nothing where no screen shows it. */
+	{
+		hull_sexpr_form audio;
+
+		if (hull_access_find(doc, &machine, "audio", &audio)) {
+			char *log = hull_access_value(doc, &audio, "log");
+			char *record = hull_access_value(doc, &audio, "record");
+
+			m->audio_wanted = 1;
+			m->sound = 1;
+			m->audio_log = log != NULL ? hull_access_path(doc, log) : NULL;
+			m->audio_record = record != NULL ? hull_access_path(doc, record) : NULL;
+			free(log);
+			free(record);
+			if ((log != NULL && m->audio_log == NULL) || (record != NULL && m->audio_record == NULL))
+				return "the audio log's or recording's path cannot be read";
 		}
 	}
 	text = hull_access_value(doc, &machine, "network");
@@ -3515,6 +3546,15 @@ static pid_t spawn(hull_machine *m, const char *kernel, const char *modules_dir,
 	            m->s390x ? "s390-ccw-virtio" : m->ppc64le ? "pseries" :
 	            m->micro ? (m->wake_rtc ? MICROVM_RTC_OPTIONS : MICROVM_OPTIONS) :
 	            m->iommu && !m->emu ? "q35,kernel-irqchip=split" : "q35";
+	/* A microvm's virtio-mmio is legacy unless told, and virtio_snd binds
+	 * a virtio 1 device alone: "device does not comply with spec version
+	 * 1.x", no sound card in the guest (2026-12-18). Every mmio device
+	 * then modern, which hull's kernel drives as well; only where a sound
+	 * card asks it. */
+	if (m->micro && m->sound) {
+		argv[n++] = "-global";
+		argv[n++] = "virtio-mmio.force-legacy=false";
+	}
 	if (m->iommu) {
 		argv[n++] = "-device";
 		argv[n++] = "intel-iommu,intremap=on,caching-mode=on";
@@ -3670,6 +3710,10 @@ static pid_t spawn(hull_machine *m, const char *kernel, const char *modules_dir,
 	 * ended: off, until a wake resets it (power_cycle). */
 	if (m->wake_lan || m->wake_rtc)
 		argv[n++] = "-no-shutdown";
+	/* Held at its start until its sound is captured (audio_begins), so a
+	 * sound at boot is in the log. */
+	if (m->audio_wanted)
+		argv[n++] = "-S";
 	/* A sleeping machine's QMP, at the descriptor after the agent's. */
 	if (m->monitor_peer >= 0) {
 		snprintf(monitor_chardev, sizeof monitor_chardev, "socket,id=monitor,fd=%u",
@@ -3937,8 +3981,9 @@ static pid_t spawn(hull_machine *m, const char *kernel, const char *modules_dir,
 		argv[n++] = "virtio-tablet-pci";
 	}
 	if (m->sound) {
-		/* Heard where the screen is shown here; by VNC, played to nothing. */
-		const char *backend = m->vnc ? "none" : hull_audio_backend();
+		/* Heard where the screen is shown here; by VNC, or with no screen
+		 * at all, the audio log's alone, played to nothing. */
+		const char *backend = m->vnc || !m->screen ? "none" : hull_audio_backend();
 
 		/* Playback alone on ALSA, as a pc's: its default device with no
 		 * sound server is dmix, whose capture fails at every voice. */
@@ -4273,7 +4318,7 @@ static int micro_fits(const hull_machine *m, char *kernel, size_t cap)
 {
 	char        elf[4300];
 	char       *slash;
-	unsigned    transports = MICROVM_FIXED + m->volume_count + m->segment_count;
+	unsigned    transports = MICROVM_FIXED + m->volume_count + m->segment_count + (m->sound ? 1u : 0u);
 
 	if (m->profile_full || m->sleep || m->iommu || m->arm64 || m->riscv64 || m->s390x || m->arm ||
 	    m->emu || m->screen || m->flash_count != 0u || m->emmc_path != NULL ||
@@ -5244,6 +5289,7 @@ boot:
 		goto boot;
 	}
 	reap(m);
+	audio_ends(m);
 	if (m->writeback && m->exited) {
 		write_back(m);
 	} else if (m->writeback) {
@@ -5750,6 +5796,8 @@ static hull_status qemu_power_cut(hull_core *core, hull_machine *m, hull_error *
 static void kill_qemu(hull_machine *m)
 {
 	pthread_mutex_lock(&m->lock);
+	/* What qemu writes as it goes is no sound the guest made. */
+	hull_audio_log_hush(m->audio);
 	if (!m->done && m->adopted)
 		syscall(SYS_pidfd_send_signal, m->pidfd, SIGKILL, NULL, 0u);
 	else if (!m->done && m->qemu > 0)
@@ -5962,6 +6010,72 @@ static hull_status hosted_start(hull_core *core, hull_machine *m, hull_error *er
  * and the agent was not reached, for the start to try another context id;
  * -2 where qemu did not run, why in m->detail. The start calls it, and a
  * hibernated machine's reader again for its resume. */
+/* A line of the audio log, said in the machine's output as it comes. */
+static void audio_said(void *context, const char *line)
+{
+	hull_machine *m = context;
+	char          said[300];
+	int           n = snprintf(said, sizeof said, "hull: audio: %s\n", line);
+
+	if (n > 0)
+		host->on_data(m->core, NULL, 2, (const uint8_t *)said, (size_t)n >= sizeof said ? sizeof said - 1u : (size_t)n);
+}
+
+/* The last of the sound read and said, and its capture removed. */
+static void audio_ends(hull_machine *m)
+{
+	hull_audio_log *log;
+	char            wav[4200];
+
+	pthread_mutex_lock(&m->lock);
+	log = m->audio;
+	m->audio = NULL;
+	pthread_mutex_unlock(&m->lock);
+	/* A log that could not start leaves its capture all the same: the
+	 * machine's directory was left with it in, "left behind". */
+	if (log != NULL)
+		hull_audio_log_stop(log);
+	if (m->audio_wanted) {
+		snprintf(wav, sizeof wav, "%s/sound.wav", m->dir);
+		unlink(wav);
+	}
+}
+
+/* Its sound card's output captured into its directory, its log begun, and
+ * the machine, held at its start (-S) until then, let go: a sound at boot
+ * is in it. Whatever fails is said, and the machine runs on. A relaunch
+ * (a hibernated machine's) begins it again. */
+static void audio_begins(hull_machine *m)
+{
+	char            wav[4200];
+	char            command[4600];
+	char            line[4096];
+	char            why[300];
+	const char     *names[1] = { "card" };
+	const char     *paths[1] = { wav };
+	hull_audio_log *log;
+
+	audio_ends(m);
+	snprintf(wav, sizeof wav, "%s/sound.wav", m->dir);
+	unlink(wav);
+	/* HMP's answer is its refusal; a capture made prints nothing. */
+	snprintf(command, sizeof command, "{\"execute\":\"human-monitor-command\",\"arguments\":"
+	         "{\"command-line\":\"wavcapture %s sound\"}}\n", wav);
+	if (monitor_say(m, command, line, sizeof line) != 1)
+		audio_said(m, "a capture could not be asked for: qemu's monitor did not answer");
+	else if (strstr(line, "\"return\": \"\"") == NULL && strstr(line, "\"return\":\"\"") == NULL &&
+	         strstr(line, "\"return\": {}") == NULL)
+		audio_said(m, line);
+	if ((log = hull_audio_log_start(names, paths, 1u, m->audio_log, m->audio_record, audio_said, m, why,
+	                                sizeof why)) == NULL)
+		audio_said(m, why);
+	pthread_mutex_lock(&m->lock);
+	m->audio = log;
+	pthread_mutex_unlock(&m->lock);
+	if (monitor_say(m, "{\"execute\":\"cont\"}\n", line, sizeof line) != 1)
+		audio_said(m, "the machine could not be let go: qemu's monitor did not answer");
+}
+
 static int launch(hull_machine *m, const char *kernel, const char *mbuf, int share_modules,
                   uint32_t cid)
 {
@@ -5990,7 +6104,7 @@ static int launch(hull_machine *m, const char *kernel, const char *mbuf, int sha
 	}
 	/* A sleeping or waking machine's monitor, for its wake
 	 * (hull_qemu_wake) and, off, its power (power_cycle). */
-	if (m->sleep || m->wake_lan || m->wake_rtc) {
+	if (m->sleep || m->wake_lan || m->wake_rtc || m->audio_wanted) {
 		int pair[2];
 
 		if (m->monitor >= 0)
@@ -6024,6 +6138,8 @@ static int launch(hull_machine *m, const char *kernel, const char *mbuf, int sha
 	close_lines(m);
 	if (m->qemu < 0)
 		return -2;
+	if (m->audio_wanted)
+		audio_begins(m);
 	return dial(m, cid);
 }
 
@@ -6141,12 +6257,14 @@ static hull_status qemu_start(hull_core *core, hull_machine *m, hull_error *erro
 	 * the host's or the fetched one standing in where it did not. (profile
 	 * full) keeps the stand-in, Appendix F's escape hatch for a full
 	 * distribution's kernel: a workload wanting a module outside hull's
-	 * set is a full machine's. So is a screen's or a sound card's, as a
-	 * sleeping machine's is: hull's kernel has no DRM, virtio-input or
-	 * sound, and a vm with (display vnc) on it had no output of its own
-	 * (2026-11-20, the first check-qemu with the kernel built since). */
+	 * set is a full machine's. So is a screen's, as a sleeping machine's
+	 * is: hull's kernel has no DRM or virtio-input, and a vm with (display
+	 * vnc) on it had no output of its own (2026-11-20, the first
+	 * check-qemu with the kernel built since). Its sound, virtio_snd, it
+	 * has built in since 2026-12-18, for the audio log; a kernel built
+	 * before is silent. */
 	if (!m->kernel_hull && !m->kernel_fetched && m->kernel_path == NULL && !m->kernel_image &&
-	    !m->profile_full && !m->sleep && !m->screen && !m->sound && !has_pci(m) && !m->iommu && !m->riscv64 && !m->s390x &&
+	    !m->profile_full && !m->sleep && !m->screen && !has_pci(m) && !m->iommu && !m->riscv64 && !m->s390x &&
 	    !m->arm && !m->ppc64le &&
 	    agent_path(kbuf, sizeof kbuf, host_arch()) && strrchr(kbuf, '/') != NULL) {
 		snprintf(strrchr(kbuf, '/'), sizeof kbuf - (size_t)(strrchr(kbuf, '/') - kbuf),
@@ -7673,6 +7791,9 @@ static const hull_cap_entry entries[] = {
 	  "the host bridge (network bridge) joins, there already; the guest addresses itself",
 	  NULL },
 	{ "network.none",       HULL_SUP_NATIVE,   "no NIC: lo alone in the guest", NULL },
+	{ "audio.log",          HULL_SUP_NATIVE,
+	  "its virtio sound card's output logged as it plays, captured by qemu: tones, silence, levels", NULL },
+	{ "audio.record",       HULL_SUP_NATIVE,   "its sound kept as a WAV", NULL },
 	{ "ssh",                HULL_SUP_NATIVE,
 	  "the agent supervises the image's own sshd on the guest's port 22, or where it has "
 	  "none the dropbear `hull sshd fetch` keeps, with a host key and the user's "
@@ -8124,6 +8245,9 @@ static const hull_cap_entry vbox_entries[] = {
 	{ "network.nat",        HULL_SUP_NATIVE,
 	  "VirtualBox's NAT, out through the outer vm's passt", NULL },
 	{ "network.none",       HULL_SUP_NATIVE, "no NIC: lo alone in the guest", NULL },
+	{ "audio.log",          HULL_SUP_NATIVE,
+	  "its virtio sound card's output logged as it plays, captured by qemu: tones, silence, levels", NULL },
+	{ "audio.record",       HULL_SUP_NATIVE,   "its sound kept as a WAV", NULL },
 	{ "ssh",                HULL_SUP_NATIVE,
 	  "the agent supervises the image's own sshd on the guest's port 22, or the dropbear "
 	  "`hull sshd fetch` keeps, on a disk of its own, reached over the UART", NULL },

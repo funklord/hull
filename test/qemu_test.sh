@@ -4537,6 +4537,28 @@ printf '%s\n' "$out" | grep -q 'waiting for a slot of pool tb: 768M of its 1024M
 wait "$vbig" 2>/dev/null
 rm -f "$pools_dir/pools.conf"
 
+# Its sound logged, (audio (log ...) (record ...)): a virtio sound card
+# played to nothing, its output captured by qemu, the guest playing one
+# second of 440 Hz with sox and aplay, the host's, its root being the
+# guest's. On hull's kernel it is a microvm, whose virtio-mmio is then made
+# modern: virtio_snd binds a virtio 1 device alone.
+if command -v sox > /dev/null && command -v aplay > /dev/null; then
+	printf '(machine (source "dir:/") (backend vm) (mutable overlay) (network none) (memory "512M") (audio (log "tone.log") (record "sounds")) (command "/bin/sh" "-c" "sox -q -n -r 48000 -c 2 -b 16 -t wav - synth 1 sine 440 2> /dev/null | aplay -q -D plughw:0,0 -; echo played $?"))\n' \
+		> "$dir/tone.conf"
+	out=$(timeout 120 "$hull" run -f "$dir/tone.conf" 2>&1)
+	cases=$((cases + 1))
+	{ printf '%s\n' "$out" | grep -q '^played 0$' &&
+	  grep -Eq 'card: a tone of 4(3[5-9]|4[0-5]) Hz' "$dir/tone.log" &&
+	  grep -q 'card: silence$' "$dir/tone.log" &&
+	  printf '%s\n' "$out" | grep -Eq '^hull: audio: [0-9.]+ card: begins$' &&
+	  ls "$dir/sounds" | grep -q '^card-001-'; } ||
+		fail "a vm's sound, logged as a tone of about 440 Hz, said and kept" "$(cat "$dir/tone.log" 2>&1) $out"
+	rm -rf "${dir:?}/sounds"
+	rm -f "$dir/tone.conf" "$dir/tone.log"
+else
+	echo 'qemu: no sox or aplay here, a vm'"'"'s sound not tried'
+fi
+
 # Nothing left: no qemu of this suite's, no passt, no machine directory.
 cases=$((cases + 1))
 sleep 2

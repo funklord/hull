@@ -4172,9 +4172,10 @@ static void audio_ends(hull_machine *m)
 	log = m->audio;
 	m->audio = NULL;
 	pthread_mutex_unlock(&m->lock);
-	if (log == NULL)
-		return;
-	hull_audio_log_stop(log);
+	/* A log that could not start leaves its captures all the same, and
+	 * the run's directory is not left with them in it. */
+	if (log != NULL)
+		hull_audio_log_stop(log);
 	for (unsigned i = 0u; i < m->audio_count; i++) {
 		char path[4400];
 
