@@ -1793,6 +1793,25 @@ wait "$statsd"
 rm -f "$root/rootfs/written"
 expect 1 'the machine is not running' "$hull" stats statsd
 
+# A machine whose command runs as another user is counted as any is: its
+# processes' io file is that uid's alone to read, for which they were passed
+# over whole, and 300 MB held was 5. Where the user has no range of uids
+# there is no other to be.
+if grep -q "^$(id -un):" /etc/subuid 2> /dev/null; then
+	conf statsu '(command "/probe" "spin" "300" "hold" "64" "trap")' \
+		'(hostname "statsu") (mutable overlay) (user "1000")'
+	rm -f "$root/statsu.out"
+	(cd / && exec timeout -k 2 30 "$hull_abs" run -f "$root/statsu.conf" > "$root/statsu.out" 2>&1) &
+	statsu=$!
+	await_ready "$root/statsu.out"
+	cases=$((cases + 1))
+	first=$(timeout 10 "$hull" stats statsu 2>&1)
+	[ "$(figure memory "$first")" -ge 67108864 ] && [ "$(figure cpu "$first")" -ge 290000 ] ||
+		fail "stats: a machine run as a mapped user, wanted its 64 MiB and 0.3 s" "$first"
+	expect 0 '' "$hull" kill -s TERM statsu
+	wait "$statsu"
+fi
+
 # An overlay: the directory beneath, what the machine writes in a tmpfs
 # above, in the machine's own mount namespace. / keeps the directory's
 # mode, as in place; a write and a removal are the machine's, and the

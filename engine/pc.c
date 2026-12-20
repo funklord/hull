@@ -6109,7 +6109,7 @@ static hull_status pc_stats(hull_core *core, hull_machine *m, hull_buf *out, hul
 	(void)core;
 	memset(&usage, 0, sizeof usage);
 	pthread_mutex_lock(&m->lock);
-	ok = !m->done && m->pid > 0 && hull_usage_add(m->pid, &usage) == 0;
+	ok = !m->done && m->pid > 0 && hull_usage_add(m->pid, &usage) != 0;
 	pthread_mutex_unlock(&m->lock);
 	if (!ok)
 		return fail(error, HULL_ERR_GONE, "the machine is not running");

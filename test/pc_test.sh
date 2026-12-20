@@ -358,6 +358,12 @@ until timeout 10 "$hull" ps 2>/dev/null | grep -q 'pc-spin .*running' || [ "$tri
 	tries=$((tries + 1))
 	sleep 0.1
 done
+# And what the host spends on it, which every PC, DOS machine and console
+# was refused as "not running" while it ran.
+cases=$((cases + 1))
+out=$(timeout 10 "$hull" stats pc-spin 2>&1)
+printf '%s\n' "$out" | awk '$1 == "memory" && $2 > 4194304 { m = 1 } $1 == "cpu" && $2 > 0 { c = 1 } END { exit !(m && c) }' ||
+	fail "a running PC's CPU time and memory are not measured" "$out"
 began=$(date +%s)
 timeout 30 "$hull" stop pc-spin > /dev/null 2>&1 &
 stop_pid=$!

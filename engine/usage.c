@@ -58,24 +58,46 @@ static int cpu_of(pid_t pid, unsigned long long *out)
 	return 1;
 }
 
+/* What a process has resident less what it shares, in KiB, which any user
+ * may read; 0 where it has gone. */
+static unsigned long long unshared_of(pid_t pid)
+{
+	char               path[64];
+	unsigned long long resident = 0u;
+	unsigned long long shared = 0u;
+	FILE              *f;
+
+	snprintf(path, sizeof path, "/proc/%ld/statm", (long)pid);
+	if ((f = fopen(path, "re")) == NULL)
+		return 0u;
+	if (fscanf(f, "%*u %llu %llu", &resident, &shared) != 2 || shared > resident)
+		resident = shared = 0u;
+	fclose(f);
+	return (resident - shared) * (unsigned long long)sysconf(_SC_PAGESIZE) / 1024u;
+}
+
 int hull_usage_add(pid_t pid, hull_usage *usage)
 {
 	char               path[64];
 	unsigned long long cpu;
-	unsigned long long read_bytes;
-	unsigned long long write_bytes;
+	unsigned long long read_bytes = 0u;
+	unsigned long long write_bytes = 0u;
 	unsigned long long pss = 0u;
 
 	if (!cpu_of(pid, &cpu))
 		return 0;
+	/* Its io file is its own user's to open and nobody's else, and one of a
+	 * machine's that runs as a mapped uid is not this one: its storage io
+	 * is not known, and its CPU time and memory are. */
 	snprintf(path, sizeof path, "/proc/%ld/io", (long)pid);
 	if (field(path, "read_bytes:", &read_bytes) != 1 ||
 	    field(path, "write_bytes:", &write_bytes) != 1)
-		return 0;
-	/* A zombie's has no lines, and holds nothing. */
+		read_bytes = write_bytes = 0u;
+	/* A zombie's has no lines, and holds nothing. One that may not be read
+	 * is counted by what it has resident and shares with nobody. */
 	snprintf(path, sizeof path, "/proc/%ld/smaps_rollup", (long)pid);
 	if (field(path, "Pss:", &pss) < 0)
-		return 0;
+		pss = unshared_of(pid);
 	usage->cpu += cpu;
 	usage->io += read_bytes + write_bytes;
 	usage->memory += pss * 1024u;
