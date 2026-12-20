@@ -11828,6 +11828,31 @@ index f0f0d64..99fa127 100644
  static bool esp32_timg_wdt_protected(Esp32TimgWdtState *ws)
  {
      return ws->protect_reg != ESP32_TIMG_WDT_PROTECT_WORD;
+diff --git a/hw/timer/esp_systimer.c b/hw/timer/esp_systimer.c
+index 11b2db5..2ca2f0b 100644
+--- a/hw/timer/esp_systimer.c
++++ b/hw/timer/esp_systimer.c
+@@ -37,12 +37,18 @@
+ 
+ /**
+  * @brief Update the value of a counter according the QEMU virtual timer.
++ *
++ * What of a tick has passed is kept for the next: under -icount a tick is a
++ * few instructions, and a program that reads the counter in a loop read it
++ * oftener than that, so each read began again from nothing and the counter
++ * stood still for good (vscp, a C6 at shift=3 in hal9001's delay_us()).
+  */
+ static void esp_systimer_update_counter(ESPSysTimerCounter *counter) {
+     const int64_t now = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
+     const int64_t elapsed_ns = now - counter->base;
+-    const int64_t ticks = (elapsed_ns * (ESP_SYSTIMER_CNT_CLK / 1000000)) / 1000;
+-    counter->value = (counter->value + ticks) & ESP_SYSTIMER_52BIT_MASK;
++    const int64_t parts = elapsed_ns * (ESP_SYSTIMER_CNT_CLK / 1000000) + counter->part;
++    counter->value = (counter->value + parts / 1000) & ESP_SYSTIMER_52BIT_MASK;
++    counter->part = parts % 1000;
+     counter->base = now;
+ }
+ 
 diff --git a/hw/timer/esp_timg.c b/hw/timer/esp_timg.c
 index f36eaab..c8310a4 100644
 --- a/hw/timer/esp_timg.c
@@ -15426,6 +15451,19 @@ index dbf554a..fd0480f 100644
 +
  #define ESP32_TIMG_WDT_CPU_RESET_GPIO   "mwdt-cpu-reset"
  #define ESP32_TIMG_WDT_SYS_RESET_GPIO   "mwdt-sys-reset"
+ 
+diff --git a/include/hw/timer/esp_systimer.h b/include/hw/timer/esp_systimer.h
+index d8e2955..86d460a 100644
+--- a/include/hw/timer/esp_systimer.h
++++ b/include/hw/timer/esp_systimer.h
+@@ -76,6 +76,8 @@ typedef struct {
+     uint64_t flushed; // Mirror of the internal counter that can be seen by the guest program
+     /* Absolute time, in ns, when value was updated last */
+     int64_t base;
++    /* What of a tick had passed by then, in thousandths of a tick */
++    int64_t part;
+ } ESPSysTimerCounter;
+ 
  
 diff --git a/include/hw/timer/esp_timg.h b/include/hw/timer/esp_timg.h
 index 2e8de0b..8dcc3a0 100644
