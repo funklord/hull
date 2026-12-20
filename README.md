@@ -1119,8 +1119,8 @@ run`, with the package `hull-fuzznet` at both ends.
 | this host | `hull-fuzznet join CODE` |
 | `nas` | `hull-fuzznet permit HOST`: until then, nobody may use its hull |
 
-`hull-fuzznet hosts` lists who answers. What runs a command on the far host
--- `images`, `pull`, `build`, a source in its store -- still goes by ssh.
+`hull-fuzznet hosts` lists who answers. `images`, `pull` and `build` act on
+the far host's store, as over ssh.
 
 **Files of this side for a run there**, with nothing left on either disk:
 the machine waits for them on a pipe of its own, and they go in by `hull

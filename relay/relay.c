@@ -158,8 +158,8 @@ void hull_relay_end_write(hull_relay_end *end)
 		if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK))
 			return;
 		if (n <= 0) {
-			/* Nobody reads it any more: the read says the same. */
-			end->at_end = 1;
+			/* Nobody reads it any more, and what they said last may be
+			 * unread here still: it is for the read to say they went. */
 			n = (ssize_t)(end->writing_length - end->writing_at);
 		}
 		end->writing_at += (uint32_t)n;

@@ -39,6 +39,7 @@ typedef enum hull_relay_does {
 	HULL_RELAY_OPEN = 2,
 	HULL_RELAY_GO = 3,
 	HULL_RELAY_GONE = 4,
+	HULL_RELAY_STORE = 5,
 } hull_relay_does;
 
 typedef enum hull_relay_is {

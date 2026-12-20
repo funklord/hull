@@ -68,6 +68,7 @@
 #include "idmap.h"
 #include "kernel_fetch.h"
 #include "sshd_fetch.h"
+#include "store_dial.h"
 #include "media.h"
 #include "hw.h"
 #include "vagrant.h"
@@ -1485,6 +1486,8 @@ static void lone_arguments(uint8_t *data, size_t *length)
 /* With -H, the store is the far host's (section 4.10). */
 static hull_dial_target remote;
 static int              remote_given;
+/* exec_in() is of a command of the far host's store, over fuzznet. */
+static int              asking_store;
 
 /* A run of a pool of hosts (section 4.12): its place, a lease of this
  * user's core that ends when this connection does, however this process
@@ -1507,6 +1510,7 @@ static int scheme_is(const hull_sexpr_doc *doc, const hull_sexpr_form *form, con
 
 /* Whether a machine of the spec runs from the store: a source that is no
  * dir:, image: or media: -- a ref, or a tar: or pack: committed to it. */
+static int exec_in(const char *id, char **argv, int argc, int tty, unsigned port);
 static int names_store(const uint8_t *data, size_t length)
 {
 	hull_spec       spec;
@@ -1540,6 +1544,17 @@ static int names_store(const uint8_t *data, size_t length)
 			return 1;
 	}
 	return 0;
+}
+
+/* `hull ARGV...` run by the far host's hull against its store, this
+ * process's stdin, stdout and stderr its own: over ssh in this process's
+ * place, over fuzznet as `hull exec` runs a command. Its status. */
+static int far_command(int argc, char **argv)
+{
+	if (!remote.fuzznet)
+		return hull_dial_exec(&remote, argc, argv);
+	asking_store = 1;
+	return exec_in("", argv, argc, 0, 0u);
 }
 
 /* store_sources() done by the far host's hull against its store, with -H:
@@ -1582,7 +1597,9 @@ static int remote_sources(const char *file, uint8_t *data, size_t *length, int c
 	if (child == 0) {
 		dup2(in[0], 0);
 		dup2(out[1], 1);
-		_exit(hull_dial_exec(&remote, argc, argv));
+		close(in[1]);   /* or over fuzznet, with no exec, its own end is open */
+		close(out[0]);
+		_exit(far_command(argc, argv));
 	}
 	close(in[0]);
 	close(out[1]);
@@ -1627,8 +1644,7 @@ static int store_sources(const char *file, uint8_t *data, size_t *length, int cr
 
 	/* With -H, a machine of the store is the far store's. */
 	if (remote_given && names_store(data, *length))
-		return !hull_dial_by_ssh(&remote, "a machine whose source is the far store's") ? -1 :
-		       remote_sources(file, data, length, create, backends, backend_count);
+		return remote_sources(file, data, length, create, backends, backend_count);
 	/* A file that does not read is said by the caller, which reads it. */
 	if (hull_spec_open(&spec, data, *length, NULL) != HULL_SPEC_OK)
 		return 0;
@@ -2265,6 +2281,8 @@ static int no_core_status(void)
 /* The local core, or with -H the far one through ssh. */
 static int dial_core(void)
 {
+	if (asking_store)
+		return hull_dial_store(&remote);
 	return remote_given ? hull_dial_host(&remote) : dial_local();
 }
 
@@ -11965,6 +11983,11 @@ static int remote_build(int argc, char **argv)
 	dup2(pipe_fds[0], 0);
 	close(pipe_fds[0]);
 	close(pipe_fds[1]);
+	if (remote.fuzznet) {
+		char *words[6] = { "far-build", "-f", base, check ? "--check" : (char *)ref, (char *)ref, NULL };
+
+		return far_command(check ? 5 : 4, words);
+	}
 	return hull_dial_exec_command(&remote, command);
 }
 
@@ -12065,12 +12088,9 @@ int main(int argc, char **argv)
 			remote_given = 1;
 			setenv("HULL_HOST", url, 1);
 			/* The store's commands that name refs alone run where the
-			 * store is: on the far host, by ssh. */
-			if (argc >= 2 && (store_command(argv[1]) || strcmp(argv[1], "build") == 0) &&
-			    !hull_dial_by_ssh(&remote, argv[1]))
-				return 2;
+			 * store is: on the far host. */
 			if (argc >= 2 && store_command(argv[1]))
-				return hull_dial_exec(&remote, argc - 1, argv + 1);
+				return far_command(argc - 1, argv + 1);
 			if (argc >= 2 && strcmp(argv[1], "build") == 0)
 				return remote_build(argc, argv);
 			if (argc >= 2 && argv[1][0] != '-' && !remote_command(argv[1])) {
@@ -12099,6 +12119,10 @@ int main(int argc, char **argv)
 	hull_registry_init(&registry, host_arch());
 	if (strcmp(command, "dial") == 0 && argc == 2)
 		return dial();
+	if (strcmp(command, "store-dial") == 0 && argc == 2)
+		return hull_store_dial();
+	if (strcmp(command, "far-build") == 0)
+		return hull_far_build(argc - 2, argv + 2);
 	if (strcmp(command, "broker") == 0 && argc == 3 && argv[2][0] == '/')
 		return hull_broker_run(argv[2]);
 	if (strcmp(command, "broker-dial") == 0)

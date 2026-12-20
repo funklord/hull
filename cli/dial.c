@@ -12,9 +12,9 @@
  *
  * Or over fuzznet (#fuzznet-hosts): hull-fuzznet, beside this program, is
  * run in ssh's place and carries the same messages by calls between the two
- * hosts' nodes. Only a connection to a core goes that way. What hands a
- * command line to the far host's shell goes by ssh alone, as fuzznet gives
- * nobody a shell.
+ * hosts' nodes. A connection to a core goes that way, and one that answers
+ * the store's commands (store_dial.c). What hands a command line to the far
+ * host's shell goes by ssh alone, as fuzznet gives nobody a shell.
  */
 
 #define _GNU_SOURCE
@@ -169,7 +169,7 @@ static int dial_with(const hull_dial_target *remote, const char *command, int ba
 			char        room[4200];
 			const char *program = fuzznet_program(room, sizeof room);
 
-			execlp(program, "hull-fuzznet", "dial", remote->destination, (char *)NULL);
+			execlp(program, "hull-fuzznet", "dial", remote->destination, command, (char *)NULL);
 			fprintf(stderr, "hull: hull-fuzznet, which reaches fuzznet://%s: %s%s\n",
 			        remote->destination, strerror(errno),
 			        errno == ENOENT ? ": install it" : "");
@@ -289,6 +289,11 @@ int hull_dial_exec(const hull_dial_target *remote, int argc, char **argv)
 	return hull_dial_exec_command(remote, command);
 }
 
+int hull_dial_store(const hull_dial_target *remote)
+{
+	return dial_with(remote, "store", 0, NULL, NULL);
+}
+
 int hull_dial_host(const hull_dial_target *remote)
 {
 	return hull_dial_host_child(remote, NULL);
@@ -301,6 +306,8 @@ static int dial_core_of(const hull_dial_target *remote, int batch, pid_t *ssh_ch
 
 	if (far == NULL || far[0] == '\0')
 		far = "hull";
+	if (remote->fuzznet)
+		return dial_with(remote, "core", batch, ssh_child, said);
 	snprintf(command, sizeof command, "%s dial", far);
 	return dial_with(remote, command, batch, ssh_child, said);
 }

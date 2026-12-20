@@ -118,9 +118,9 @@ static void host_words(const uint8_t host[FZN_PUBKEY_LEN], char out[17])
 }
 
 /* This user's core on a socket: `hull dial`, which starts one where none
- * runs. Its parent ends at once, so that it is init's to reap and not
+ * runs; or a command of their store's, `hull store-dial`. Its parent ends at once, so that it is init's to reap and not
  * fuzznet's, whose process this is; it ends when the socket does. */
-static int core_socket(void)
+static int core_socket(const char *dial)
 {
 	char        room[PATH_MAX];
 	const char *program = hull_program(room, sizeof room);
@@ -146,7 +146,7 @@ static int core_socket(void)
 		 * to hold, which may outlive this process by days. */
 		close_range(3u, ~0u, 0);
 		setsid();
-		execlp(program, "hull", "dial", (char *)NULL);
+		execlp(program, "hull", dial, (char *)NULL);
 		_exit(127);
 	}
 	close(pair[1]);
@@ -182,7 +182,7 @@ static session *session_of(const uint8_t *host, const uint8_t *id)
 }
 
 /* A session begun, or the one an ask heard twice began; NULL with why. */
-static session *open_session(const uint8_t *host, const uint8_t *id, const char **why)
+static session *open_session(const uint8_t *host, const uint8_t *id, const char *dial, const char **why)
 {
 	session    *s = session_of(host, id);
 	const char *user = fzn_daemon_call_claimed_user();
@@ -201,7 +201,7 @@ static session *open_session(const uint8_t *host, const uint8_t *id, const char 
 		*why = "it holds as many connections as it may";
 		return NULL;
 	}
-	fd = core_socket();
+	fd = core_socket(dial);
 	if (fd < 0 || hull_relay_end_open(&s->end, fd) != 0) {
 		RELAY_LOG("session", FLOG_ERROR, "no connection to this user's core for host %s: %s", name,
 		          strerror(errno));
@@ -213,8 +213,8 @@ static session *open_session(const uint8_t *host, const uint8_t *id, const char 
 	s->used = 1;
 	memcpy(s->host, host, FZN_PUBKEY_LEN);
 	memcpy(s->id, id, HULL_RELAY_SESSION);
-	RELAY_LOG("session", FLOG_INFO, "host %s, for its user %s, is connected to this user's core", name,
-	          user != NULL ? user : "(not said)");
+	RELAY_LOG("session", FLOG_INFO, "host %s, for its user %s, is connected to this user's %s", name,
+	          user != NULL ? user : "(not said)", strcmp(dial, "dial") == 0 ? "core" : "store");
 	return s;
 }
 
@@ -236,8 +236,9 @@ static size_t answer_asked(const uint8_t *caller, const hull_relay_asked *asked,
 		return hull_relay_answer(NULL, HULL_RELAY_REFUSED,
 		                         "it lets no other host use its hull: there, `hull-fuzznet permit member`, "
 		                         "or `permit HOST` for one", out);
-	if (asked->does == HULL_RELAY_OPEN) {
-		s = open_session(caller, asked->session, &why);
+	if (asked->does == HULL_RELAY_OPEN || asked->does == HULL_RELAY_STORE) {
+		s = open_session(caller, asked->session, asked->does == HULL_RELAY_OPEN ? "dial" : "store-dial",
+		                 &why);
 		if (s == NULL)
 			return hull_relay_answer(NULL, HULL_RELAY_REFUSED, why, out);
 		s->heard = now_ms();
@@ -582,7 +583,7 @@ static int exchange(const char *name, const char *key, hull_relay_end *end, hull
 	}
 }
 
-static int dial(const char *name)
+static int dial(const char *name, hull_relay_does what)
 {
 	char           key[2u * FZN_PUBKEY_LEN + 1u];
 	char           words[256];
@@ -596,7 +597,7 @@ static int dial(const char *name)
 		return 1;
 	if (getrandom(id, sizeof id, 0) != (ssize_t)sizeof id)
 		return 1;
-	if (!exchange(name, key, NULL, HULL_RELAY_OPEN, id, OPENING_MS, &is, words, sizeof words))
+	if (!exchange(name, key, NULL, what, id, OPENING_MS, &is, words, sizeof words))
 		return 1;
 	if (is != HULL_RELAY_GOING) {
 		fprintf(stderr, "hull-fuzznet: %s: %s\n", name, words[0] != '\0' ? words : "it opened no connection");
@@ -742,7 +743,8 @@ static int usage(FILE *out)
 	      "  permit WHO           who may use this user's hull, as this user: member (every\n"
 	      "                       host of the estate), one HOST, or none, as it is at first\n"
 	      "  hosts                the estate's other hosts, and whether each lets hosts in\n"
-	      "  dial HOST            HOST's core on stdin and stdout; hull runs this itself\n"
+	      "  dial HOST [store]    HOST's core on stdin and stdout, or a command of its store's;\n"
+	      "                       hull runs this itself\n"
 	      "\n"
 	      "HOST is a machine's name, or 8 letters of its key or more.\n", out);
 	return out == stdout ? 0 : 2;
@@ -757,8 +759,10 @@ int main(int argc, char **argv)
 		fzn_daemon_refuse_huge_pages(argv);
 		return serve(argc, argv);
 	}
-	if (strcmp(command, "dial") == 0 && argc == 3)
-		return dial(argv[2]);
+	if (strcmp(command, "dial") == 0 && (argc == 3 || (argc == 4 && strcmp(argv[3], "core") == 0)))
+		return dial(argv[2], HULL_RELAY_OPEN);
+	if (strcmp(command, "dial") == 0 && argc == 4 && strcmp(argv[3], "store") == 0)
+		return dial(argv[2], HULL_RELAY_STORE);
 	if (strcmp(command, "hosts") == 0 && argc == 2)
 		return each_host(print_host, NULL) ? 0 : 1;
 	if (strcmp(command, "permit") == 0 && argc == 3)

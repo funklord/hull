@@ -18,6 +18,7 @@ enum op : u8 {
 	open  = 2,  // a connection to this user's core, under `session`
 	relay = 3,  // the next parts, each way
 	close = 4,  // the frontend has gone
+	store = 5,  // as open, to a command of this user's store
 }
 
 enum packing : u8 {

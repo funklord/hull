@@ -7,6 +7,7 @@
 #define _GNU_SOURCE
 
 #include <fcntl.h>
+#include <signal.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -208,6 +209,37 @@ static void test_last_words(void)
 	side_close(&far);
 }
 
+/* The core has said its last and closed whole, with a message on its way to
+ * it: what it said still arrives. */
+static void test_last_words_crossed(void)
+{
+	uint8_t       said[256], crossing[256], got[256];
+	size_t        length = message(said, 1u, 100u, 1), up = message(crossing, 2u, 50u, 1);
+	size_t        at = 0u, sent = 0u, heard = 0u;
+	char          letters[HULL_RELAY_ASK_LETTERS + 1u], answer[HULL_RELAY_ANSWER_LETTERS + 1u];
+	side          near, far;
+	hull_relay_is is = HULL_RELAY_GOING;
+	unsigned      calls = 0u;
+
+	side_open(&near);
+	side_open(&far);
+	feed(far.own, said, length, &at);
+	close(far.own);
+	feed(near.own, crossing, up, &sent);
+	hull_relay_end_read(&near.end);
+	while (is == HULL_RELAY_GOING && calls++ < 10u) {
+		hull_relay_ask(&near.end, HULL_RELAY_GO, id, letters);
+		far_answers(&far, letters, answer);
+		hull_relay_hear_answer(&near.end, answer, strlen(answer), &is, NULL, 0u);
+	}
+	drain(near.own, got, sizeof got, &heard);
+	CHECK(is == HULL_RELAY_ENDED && heard == length && memcmp(said, got, length) == 0,
+	      "the last words crossed by a message came as %zu bytes of %zu, state %d", heard, length, (int)is);
+	far.own = open("/dev/null", O_RDONLY);
+	side_close(&near);
+	side_close(&far);
+}
+
 /* A frontend that reads nothing holds its core back, one message here. */
 static void test_slow_reader(void)
 {
@@ -274,9 +306,11 @@ static void test_refused(void)
 
 int main(void)
 {
+	signal(SIGPIPE, SIG_IGN);
 	test_both_ways(0u, "every call heard");
 	test_both_ways(3u, "a third of the calls lost each way");
 	test_last_words();
+	test_last_words_crossed();
 	test_slow_reader();
 	test_refused();
 	printf("relay: %u cases, %u failed\n", cases, failures);

@@ -20,6 +20,7 @@ hull-fuzznet \- reach hull on a person's other hosts over fuzznet
 .br
 .B hull-fuzznet dial
 .I HOST
+.RB [ store ]
 .SH DESCRIPTION
 .B hull \-H fuzznet://HOST
 runs a command on another host's core as
@@ -32,9 +33,8 @@ is what
 .BR hull (1)
 runs for it, and what answers at the other host.
 .PP
-Only the core's messages go this way. The store's commands (images, pull,
-push, tag, diff, gc, build), a machine whose source is of the far store, and
-a broker need a command run on the far host, and go by ssh.
+The store's commands (images, pull, push, tag, diff, gc, build) act on the far
+host's store. A broker is reached by ssh alone.
 .SH COMMANDS
 .TP
 .BR serve " [\fIOPTION\fR...]"
@@ -64,10 +64,10 @@ host, every host of the estate, or nobody, as it is until this is said.
 list the estate's other hosts, a line each: the key, the name, and whether it
 lets hosts use its hull, or why it did not answer.
 .TP
-.BI dial " HOST"
-join standard input to
+.BR dial " \fIHOST\fR [" store ]
+join standard input, a socket, to
 .IR HOST 's
-core.
+core, or to a command of its store's.
 .B hull
 runs this itself.
 .PP

@@ -39,6 +39,10 @@ def check(what, words: str) -> bool:
 	return bool(what)
 
 
+def framed(*bodies: bytes) -> bytes:
+	return b"".join(len(b).to_bytes(4, "big") + b for b in bodies)
+
+
 def until(what, seconds: float):
 	end = time.monotonic() + seconds
 	while True:
@@ -52,13 +56,13 @@ class Host:
 	def __init__(self, top: Path, name: str):
 		self.name = name
 		self.top = top / name
-		for d in ("home", "run", "data", "state", "site/tree/proc", "site/tree/dev", "site/tree/sys"):
+		for d in ("home", "run", "data", "state", "tmp", "site/tree/proc", "site/tree/dev", "site/tree/sys"):
 			(self.top / d).mkdir(parents=True, mode=0o700)
 		self.env = {
 			"HOME": f"{self.top}/home", "USER": os.environ.get("USER", "user"), "PATH": os.environ["PATH"],
 			"XDG_RUNTIME_DIR": f"{self.top}/run", "XDG_DATA_HOME": f"{self.top}/data",
 			"XDG_STATE_HOME": f"{self.top}/state", "XDG_CACHE_HOME": f"{self.top}/cache",
-			"HULL_CORE_IDLE": "1", "HULL_REMOTE_HULL": HULL, "HULL_FUZZNET": RELAY,
+			"TMPDIR": f"{self.top}/tmp", "HULL_CORE_IDLE": "1", "HULL_REMOTE_HULL": HULL, "HULL_FUZZNET": RELAY,
 		}
 		shutil.copy(PROBE, self.top / "site/tree/probe")
 		self.node = None
@@ -246,13 +250,55 @@ def test(near: Host, far: Host):
 	p.wait(10)
 	check(until(lambda: running(False), 20), "a killed frontend left its far machine running")
 
-	# What hands the far host a command line is refused, and said why.
-	for words in (("images",), ("build", "x"), ("pull", "x")):
-		code, _, err = near.run(HULL, "-H", url, *words)
-		check(code == 2 and "goes by ssh" in err, f"{words}: {code} {err}")
-	(near.top / "site/ref.conf").write_text('(machine (source "some/ref") (command "/x"))\n')
-	code, _, err = near.run(HULL, "-H", url, "run", "-f", "ref.conf")
-	check(code != 0 and "goes by ssh" in err, f"a ref: {code} {err}")
+	settled = lambda: all(line.split()[-1:] == [b"exited"] for line in near.run(HULL, "-H", url, "ps")[1].splitlines()[1:])
+	check(until(settled, 20), "a machine is stopping still")
+
+	# The far host's store: a tree committed there listed, tagged and run
+	# from here, and a build whose base and files are near's alone.
+	store = lambda host: (host.top / "data/hull").exists()
+	code, out, err = far.run(HULL, "commit", "tree", "far/where")
+	check(code == 0, f"commit at far: {code} {out} {err}")
+	code, out, err = near.run(HULL, "-H", url, "images")
+	check(code == 0 and b"far/where" in out, f"images: {code} {out} {err}")
+	code, out, err = near.run(HULL, "-H", url, "tag", "far/where", "far/too")
+	check(code == 0 and b"far/too" in far.run(HULL, "images")[1], f"tag: {code} {out} {err}")
+	code, out, err = near.run(HULL, "-H", url, "diff", "far/where", "far/none")
+	check(code not in (0, 1) and err, f"diff of a ref that is not there: {code} {err}")
+	(near.top / "site/ref.conf").write_text(
+		'(machine (source "far/where") (mutable overlay) (command "/probe" "read" "/where"))\n')
+	code, out, err = near.run(HULL, "-H", url, "run", "-f", "ref.conf")
+	check(code == 0 and b"from the far side" in out, f"a ref: {code} {out} {err}")
+	(near.top / "site/base/sub").mkdir(parents=True)
+	shutil.copy(PROBE, near.top / "site/base/probe")
+	(near.top / "site/base/sub/noise").write_bytes(os.urandom(400000))
+	(near.top / "site/built.conf").write_text(
+		'(build (base "dir:./base") (steps (step (name "copy") (copy (path (from "./said") (to "/said"))))))\n')
+	(near.top / "site/said").write_text("built from near\n")
+	code, out, err = near.run(HULL, "-H", url, "build", "-f", "built.conf", "near/built", seconds=120)
+	check(code == 0 and b"near/built" in far.run(HULL, "images")[1], f"build: {code} {out} {err}")
+	check(not store(near), "the near host has a store")
+	check(not list(Path(far.env["TMPDIR"]).iterdir()), "a build left its files at far")
+	(near.top / "site/ran.conf").write_text(
+		'(machine (source "near/built") (mutable overlay) (command "/probe" "read" "/said"))\n')
+	code, out, err = near.run(HULL, "-H", url, "run", "-f", "ran.conf")
+	check(code == 0 and b"built from near" in out, f"what was built: {code} {out} {err}")
+	# And nothing else of hull's, nor a shell.
+	ours, theirs = socket.socketpair()
+	p = subprocess.Popen([RELAY, "dial", far_key, "store"], env=near.env, stdin=theirs, stdout=theirs,
+	                     stderr=subprocess.DEVNULL)
+	theirs.close()
+	ours.settimeout(20)
+	ours.sendall(framed(b"(5:hello(2:ch1:0)(5:proto1:1))",
+	                     b"(4:exec(4:argv6:doctor)(2:ch1:1)(7:machine0:)(3:tty5:false))"))
+	out = b""
+	try:
+		while got := ours.recv(4096):
+			out += got
+	except OSError as error:
+		out += str(error).encode()
+	ours.close()
+	p.wait(20)
+	check(b"no command of the store's" in out, f"a command of no store: {out}")
 	code, _, err = near.run(HULL, "-H", "fuzznet://me@host", "ps")
 	check(code == 2 and "no user or port" in err, f"a user: {code} {err}")
 	code, _, err = near.run(HULL, "-H", "fuzznet://nobody", "ps")

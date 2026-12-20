@@ -24,6 +24,10 @@ int hull_dial_parse(const char *url, hull_dial_target *out, char *why, size_t ca
  * `what` needs one, which is said where it cannot have it. */
 int hull_dial_by_ssh(const hull_dial_target *remote, const char *what);
 
+/* As hull_dial_host(), for a fuzznet host: a socket that answers one of its
+ * store's commands (store_dial.h). */
+int hull_dial_store(const hull_dial_target *remote);
+
 /* A socket that is the remote core's, by `ssh DESTINATION hull dial`:
  * a descriptor, or -1. ssh's own messages go to this stderr, and it ends
  * when the socket does, this process's end closing with it. */
