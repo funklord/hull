@@ -7090,10 +7090,10 @@ index 14c045c..c977305 100644
      qdev_init_gpio_in(DEVICE(s), esp32c3_reset_request, ESP32C3_COUNT_RESET);
 diff --git a/hw/misc/esp32c3_wifi.c b/hw/misc/esp32c3_wifi.c
 new file mode 100644
-index 0000000..dfc984d
+index 0000000..10308ef
 --- /dev/null
 +++ b/hw/misc/esp32c3_wifi.c
-@@ -0,0 +1,277 @@
+@@ -0,0 +1,286 @@
 +#include "qemu/osdep.h"
 +#include "qemu/log.h"
 +#include "qemu/error-report.h"
@@ -7365,9 +7365,18 @@ index 0000000..dfc984d
 +    .class_init    = esp32C3_wifi_class_init,
 +};
 +
++/* The C3's by its own name, as -global driver=esp32c3_wifi asks for it;
++ * esp32_wifi, its parent, the type the C6's and the ESP8266's build on. */
++static const TypeInfo esp32c3_wifi_named = {
++    .name = TYPE_ESP32C3_WIFI,
++    .parent = TYPE_ESP32_WIFI,
++    .instance_size = sizeof(Esp32WifiState),
++};
++
 +static void esp32C3_wifi_register_types(void)
 +{
 +    type_register_static(&esp32C3_wifi_info);
++    type_register_static(&esp32c3_wifi_named);
 +}
 +
 +type_init(esp32C3_wifi_register_types)
@@ -11462,7 +11471,7 @@ index f0ddccb..3741ab7 100644
      select UNIMP
  
 diff --git a/hw/riscv/esp32c3.c b/hw/riscv/esp32c3.c
-index f3a824c..593ff30 100644
+index f3a824c..68cc1ad 100644
 --- a/hw/riscv/esp32c3.c
 +++ b/hw/riscv/esp32c3.c
 @@ -8,6 +8,7 @@
@@ -11609,7 +11618,7 @@ index f3a824c..593ff30 100644
      object_initialize_child(OBJECT(machine), "twai", &ms->twai, TYPE_ESP32C3_TWAI);
 +    esp32c3_machine = ms;
 +    if (qemu_find_nic_info(TYPE_ESP32C3_WIFI, false, NULL) != NULL) {
-+        object_initialize_child(OBJECT(machine), "wifi", &ms->wifi, TYPE_ESP32_WIFI);
++        object_initialize_child(OBJECT(machine), "wifi", &ms->wifi, TYPE_ESP32C3_WIFI);
 +        object_initialize_child(OBJECT(machine), "ana", &ms->ana, TYPE_ESP32C3_ANA);
 +        object_initialize_child(OBJECT(machine), "phya", &ms->phya, TYPE_ESP32_PHYA);
 +        object_initialize_child(OBJECT(machine), "fe", &ms->fe, TYPE_ESP32_FE);
