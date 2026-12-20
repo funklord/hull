@@ -4097,7 +4097,11 @@ static void handle_input(client *c, uint32_t ch, const hull_sexpr_doc *body, int
 	size_t          n;
 
 	if (x == NULL) {
-		send_error(c, ch, "no command on that channel");
+		/* The end of an input crossing the command's own is no fault, and
+		 * an error said after `exited` was taken for the command's: a
+		 * ready command that had answered was said not to have run. */
+		if (!eof)
+			send_error(c, ch, "no command on that channel");
 		return;
 	}
 	if (!eof && !hull_msg_find(body, "buf", &buf))

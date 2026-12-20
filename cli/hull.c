@@ -4123,6 +4123,10 @@ static int run_all(options *o, const hull_registry *registry, hull_spec *spec, u
 				char      reason[200] = "an error";
 				size_t    n;
 
+				/* Said of one that has ended already, by a core from
+				 * before it let such an eof pass. */
+				if (hull_msg_is(&body, "error") && !m->probing)
+					continue;
 				m->probing = 0;
 				m->next_ms = monotonic_ms() + m->interval_ms;
 				/* A dial taken, now ended: up already. */
