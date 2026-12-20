@@ -21,7 +21,7 @@
 #include <unistd.h>
 
 #include <qtkit/qtkit_plain.h>
-#include <qtkit/theme.h>
+#include <qtkit/qtkit_theme.h>
 
 #include "askpass.h"
 #include "core_link.h"
