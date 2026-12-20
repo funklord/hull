@@ -854,6 +854,18 @@ static const key board_flash_keys[] = {
 };
 static const schema board_flash = TABLE(board_flash_keys);
 
+/* A W25N01GV SPI NAND on an ESP32's SPI2: what it holds at power-on, and
+ * what is wrong with it, in its 1024 blocks of 128K; `bad` the blocks its
+ * factory marked. */
+static const key board_nand_keys[] = {
+	{ .name = "image",   .type = STRING, .value = nonempty },
+	{ .name = "worn",    .type = SYMBOLS, .nonempty = 1, .value = block_number },
+	{ .name = "flips",   .type = SYMBOLS, .nonempty = 1, .value = flipped_block },
+	{ .name = "bad",     .type = SYMBOLS, .nonempty = 1, .value = block_number },
+	{ .name = "runaway", .type = RECORD, .record = &runaway },
+};
+static const schema board_nand = TABLE(board_nand_keys);
+
 static const key pc_keys[] = {
 	{ .name = "sound",    .type = CHOICE, .choices = pc_sound_values },
 	{ .name = "firmware", .type = CHOICE, .choices = pc_firmware_values },
@@ -883,6 +895,7 @@ static const key pc_keys[] = {
 	{ .name = "gpu",     .type = CHOICE, .choices = gpu_values },
 	{ .name = "pointer", .type = CHOICE, .choices = pc_pointer_values },
 	{ .name = "smc",     .type = STRING, .value = nonempty },
+	{ .name = "nand",    .type = RECORD, .record = &board_nand },
 };
 static const schema pc = TABLE(pc_keys);
 

@@ -2271,6 +2271,7 @@ esp-qemu-lora: $(ESP_QEMU_LORA)
 # The files engine/esp-lora.patch adds, reset and removed before it is
 # applied again: its radios, its S3 SPI2, and lcgamboa's WiFi.
 ESP_PATCH_NEW = hw/xtensa/esp8266.c \
+                hw/block/w25n.c \
                 hw/i2c/esp_parts.c \
                 hw/display/ssd1306.c \
                 hw/core/flash_cut.c \

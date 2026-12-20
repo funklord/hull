@@ -212,7 +212,9 @@ struct hull_machine {
 	i2c_part        i2c[I2C_MAX];   /* what a board has on its bus */
 	unsigned        i2c_count;
 	long            power_cut;      /* (power_cut N): the flash operation the power goes in, or 0 */
-	char            flash_faults[1100];  /* (flash ...), as the machine's flash-faults, or "" */
+	char            flash_faults[1100];  /* (flash ...) and (nand ...), as the machine's flash-faults, or "" */
+	int             nand;           /* (nand ...): a W25N01GV on an ESP32's SPI2 */
+	char           *nand_image;     /* its (image ...), or NULL for one erased */
 	char            supply[80];          /* (supply ...), as the machine's supply, or "" */
 	unsigned long   seed;                /* (seed N), or one drawn; what its chance runs from */
 	int             seeded;              /* a seed is passed */
@@ -513,6 +515,7 @@ static void release(hull_machine *m)
 	free(m->firmware);
 	free(m->nic);
 	free(m->lora);
+	free(m->nand_image);
 	free(m->wifi_ssid);
 	free(m->initrd);
 	free(m->append);
@@ -831,6 +834,63 @@ static int esp_flash(hull_machine *m, const board *b)
 	return 0;
 }
 
+/*
+ * A W25N01GV's cells for this run, (nand ...): its (image ...), copied and
+ * filled out with erased cells, 0xff, or all erased. 2112 bytes a page,
+ * the 2048 of its data and the 64 of its spare area, 65536 pages: as a
+ * dump of the chip is laid out, and as qemu's model reads it. 0, or -1
+ * with m->why.
+ */
+#define NAND_SIZE ((off_t)2112 * 64 * 1024)
+static int esp_nand(hull_machine *m)
+{
+	static __thread uint8_t buffer[65536];
+	int     in = -1;
+	int     out;
+	off_t   at = 0;
+	ssize_t got = 0;
+	int     good;
+
+	if (m->nand_image != NULL && (in = open(m->nand_image, O_RDONLY | O_CLOEXEC)) < 0) {
+		snprintf(m->why, sizeof m->why, "the NAND's image %s cannot be read: %s\n", m->nand_image,
+		         strerror(errno));
+		return -1;
+	}
+	if ((out = open(run_file(m, "nand.bin"), O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0600)) < 0) {
+		snprintf(m->why, sizeof m->why, "the board's NAND could not be made in the run directory: %s\n",
+		         strerror(errno));
+		if (in >= 0)
+			close(in);
+		return -1;
+	}
+	while (in >= 0 && (got = read(in, buffer, sizeof buffer)) > 0 && at + got <= NAND_SIZE &&
+	       write(out, buffer, (size_t)got) == got)
+		at += got;
+	if (in >= 0 && got != 0) {
+		snprintf(m->why, sizeof m->why, "the NAND's image %s is larger than the W25N01GV's %lld bytes, "
+		         "2112 a page, or cannot be copied\n", m->nand_image, (long long)NAND_SIZE);
+		close(in);
+		close(out);
+		return -1;
+	}
+	memset(buffer, 0xff, sizeof buffer);
+	while (at < NAND_SIZE) {
+		size_t n = NAND_SIZE - at < (off_t)sizeof buffer ? (size_t)(NAND_SIZE - at) : sizeof buffer;
+
+		if (write(out, buffer, n) != (ssize_t)n)
+			break;
+		at += (off_t)n;
+	}
+	good = at == NAND_SIZE;
+	if (in >= 0)
+		close(in);
+	if (close(out) != 0 || !good) {
+		snprintf(m->why, sizeof m->why, "the board's NAND could not be made in the run directory\n");
+		return -1;
+	}
+	return 0;
+}
+
 /* The ESP32 ROM's CRC-8 of a MAC, which ESP-IDF checks the efuse's
  * against: Dallas's, reflected, 0x8c. */
 static uint8_t esp_mac_crc(const uint8_t mac[6])
@@ -1005,7 +1065,7 @@ static int prepare_state(hull_machine *m)
 		return 0;
 	}
 	if (is_esp(b)) {
-		if (esp_flash(m, b) != 0)
+		if (esp_flash(m, b) != 0 || (m->nand && esp_nand(m) != 0))
 			return -1;
 		if (m->wifi_given && esp_wifi_file(m) != 0)
 			return -1;
@@ -1130,6 +1190,7 @@ static void release_state(hull_machine *m)
 	unlink(run_file(m, "OVMF_VARS.fd"));
 	unlink(run_file(m, "firmware.ihx"));
 	unlink(run_file(m, "flash.bin"));
+	unlink(run_file(m, "nand.bin"));
 	unlink(run_file(m, "efuse.bin"));
 	unlink(run_file(m, "wifi.txt"));
 	unlink(run_file(m, "display.qmp"));
@@ -1868,16 +1929,17 @@ static const char *read_door(hull_machine *m, const hull_sexpr_doc *doc)
 }
 
 /* (tuning (pc (flash (worn 3 5) (flips 600x4 601)))) as Espressif's qemu
- * built by hull takes it, the machine's flash-faults: worn:3/5;flips:600x4/601.
- * "" where there is none. 0 where it does not fit. */
-static int flash_faults_of(const hull_sexpr_doc *doc, const hull_sexpr_form *pc, char *out, size_t cap)
+ * built by hull takes it, the machine's flash-faults: worn:3/5;flips:600x4/601;
+ * and (nand (bad 3) ...) after it, its keys begun nand.: nand.bad:3. "" where
+ * there is none. 0 where it does not fit. */
+static int faults_of(const hull_sexpr_doc *doc, const hull_sexpr_form *pc, const char *which,
+                     const char *prefix, char *out, size_t cap)
 {
-	static const char *const keys[] = { "worn", "flips" };
+	static const char *const keys[] = { "worn", "flips", "bad" };
 	hull_sexpr_form          flash;
-	size_t                   at = 0u;
+	size_t                   at = strlen(out);
 
-	out[0] = '\0';
-	if (!hull_access_find(doc, pc, "flash", &flash))
+	if (!hull_access_find(doc, pc, which, &flash))
 		return 1;
 	for (size_t k = 0u; k < sizeof keys / sizeof keys[0]; k++) {
 		hull_sexpr_form entry;
@@ -1886,7 +1948,8 @@ static int flash_faults_of(const hull_sexpr_doc *doc, const hull_sexpr_form *pc,
 
 		if (!hull_access_find(doc, &flash, keys[k], &entry) || !hull_sexpr_child(doc, &entry, &item))
 			continue;
-		at += (size_t)snprintf(out + at, cap > at ? cap - at : 0u, "%s%s", at > 0u ? ";" : "", keys[k]);
+		at += (size_t)snprintf(out + at, cap > at ? cap - at : 0u, "%s%s%s", at > 0u ? ";" : "", prefix,
+		                       keys[k]);
 		while (hull_sexpr_next(doc, &item, &item)) {
 			char   value[24];
 			size_t n = 0u;
@@ -1908,8 +1971,8 @@ static int flash_faults_of(const hull_sexpr_doc *doc, const hull_sexpr_form *pc,
 			char *from = hull_access_value(doc, &runaway, "from");
 			char *writing = hull_access_value(doc, &runaway, "writing");
 
-			at += (size_t)snprintf(out + at, cap > at ? cap - at : 0u, "%srunaway:%s%s%s",
-			                       at > 0u ? ";" : "", pages != NULL ? pages : "1",
+			at += (size_t)snprintf(out + at, cap > at ? cap - at : 0u, "%s%srunaway:%s%s%s",
+			                       at > 0u ? ";" : "", prefix, pages != NULL ? pages : "1",
 			                       from != NULL && strcmp(from, "any") == 0 ? ":any" : "",
 			                       writing != NULL && strcmp(writing, "garbage") == 0 ? ":garbage" : "");
 			free(pages);
@@ -2205,8 +2268,25 @@ static const char *read_plan(hull_machine *m, const hull_sexpr_doc *doc,
 					m->power_cut = cut != NULL ? strtol(cut, NULL, 10) : 0;
 					free(cut);
 				}
-				if (!flash_faults_of(doc, &pc, m->flash_faults, sizeof m->flash_faults))
-					return "(flash ...) says more than a board's flash can be told";
+				m->flash_faults[0] = '\0';
+				if (!faults_of(doc, &pc, "flash", "", m->flash_faults, sizeof m->flash_faults) ||
+				    !faults_of(doc, &pc, "nand", "nand.", m->flash_faults, sizeof m->flash_faults))
+					return "(flash ...) and (nand ...) say more than a board's flash can be told";
+				{
+					hull_sexpr_form nand;
+
+					if (hull_access_find(doc, &pc, "nand", &nand)) {
+						char *image = hull_access_value(doc, &nand, "image");
+
+						m->nand = 1;
+						if (image != NULL) {
+							m->nand_image = hull_access_path(doc, image);
+							free(image);
+							if (m->nand_image == NULL)
+								return "the NAND's image's path cannot be read";
+						}
+					}
+				}
 				if (!supply_of(doc, &pc, m->supply, sizeof m->supply))
 					return "(supply ...)'s runaway_percent and ram_percent are 0 to 100";
 				{
@@ -2284,6 +2364,8 @@ static const char *read_plan(hull_machine *m, const hull_sexpr_doc *doc,
 			return "(initrd ...) and (append ...) are a Linux's on a malta, its kernel the image: source";
 		if (m->flash_faults[0] != '\0' && !flash_cuts(b))
 			return "(flash ...) is of an ESP32's, C3's, C6's, S3's or ESP8266's flash";
+		if (m->nand && (b == NULL || b->chip == NULL || strcmp(b->chip, "esp32") != 0))
+			return "(nand ...) is a W25N01GV on an ESP32's SPI2, and this board is no ESP32";
 		if (m->supply[0] != '\0' && !flash_cuts(b))
 			return "(supply ...) is of an ESP32, C3, C6, S3 or ESP8266 board";
 		if (m->power_cut > 0 && !flash_cuts(b))
@@ -2476,6 +2558,7 @@ static char *option(const char *prefix, const char *text)
 static void exec_board(const hull_machine *m, const board *b)
 {
 	char  drive[4500];
+	char  nand[4500];
 	char  efuse[4500];
 	char  wifi_file[4500];
 	char  icount[24];
@@ -2493,7 +2576,7 @@ static void exec_board(const hull_machine *m, const board *b)
 	char  serial2[48];
 	char  boot_rom[4400];
 	char  parts[40u + I2C_MAX * 64u];
-	char *argv[80];   /* more than every branch below can add together */
+	char *argv[96];   /* more than every branch below can add together */
 	int   n = 0;
 	int   monitor_fd;
 	int   wifi = m->nic != NULL && strcmp(m->nic, "wifi") == 0;
@@ -2683,6 +2766,11 @@ static void exec_board(const hull_machine *m, const board *b)
 		argv[n++] = "-drive";
 		snprintf(drive, sizeof drive, "file=%.4400s,if=mtd,format=raw", run_file(m, "flash.bin"));
 		argv[n++] = drive;
+		if (m->nand) {
+			snprintf(nand, sizeof nand, "file=%.4400s,if=mtd,index=1,format=raw", run_file(m, "nand.bin"));
+			argv[n++] = "-drive";
+			argv[n++] = nand;
+		}
 		if (esp_own_emulator(b, emulator, sizeof emulator) == 0) {
 			/* Built apart from the chips' ROMs, which are the release's. */
 			if (hull_esp_file("qemu/share/qemu", rom, sizeof rom) != 0)
@@ -6247,6 +6335,11 @@ static const hull_cap_entry entries[] = {
 	  "what is wrong with an ESP board's flash from power-on: (worn ...) sectors whose erase leaves bits clear "
 	  "and whose program leaves bits set, (flips ...) sectors with bits lost while it was off; as the chip "
 	  "would, whatever reads or writes it", NULL },
+	{ "pc.nand",        HULL_SUP_EMULATED,
+	  "a W25N01GV SPI NAND on an ESP32's SPI2, CS on GPIO 15, as ESP-IDF's spi_nand_flash drives it: its "
+	  "(image ...) or erased; its ECC correcting a bit in each 528 bytes and saying so; (bad ...) blocks its "
+	  "factory marked, (worn ...) blocks whose erase or program fails, (flips ...) blocks with bits lost "
+	  "while it was off", NULL },
 	{ "pc.power_cut",   HULL_SUP_EMULATED,
 	  "the power goes in the middle of that program or erase of the board's flash, each bit of it changed "
 	  "already or not, and comes back: the board starts again from its reset", NULL },

@@ -105,6 +105,526 @@ index 4f8ef70..09e7f86 100644
      qdev_init_gpio_in_named(DEVICE(s),
                              m25p80_write_protect_pin_irq_handler, "WP#", 1);
  }
+diff --git a/hw/block/meson.build b/hw/block/meson.build
+index 16a51bf..9cb25d5 100644
+--- a/hw/block/meson.build
++++ b/hw/block/meson.build
+@@ -10,6 +10,7 @@ system_ss.add(when: 'CONFIG_NAND', if_true: files('nand.c'))
+ system_ss.add(when: 'CONFIG_PFLASH_CFI01', if_true: files('pflash_cfi01.c'))
+ system_ss.add(when: 'CONFIG_PFLASH_CFI02', if_true: files('pflash_cfi02.c'))
+ system_ss.add(when: 'CONFIG_SSI_M25P80', if_true: files('m25p80.c'))
++system_ss.add(when: 'CONFIG_XTENSA_ESP32', if_true: files('w25n.c'))
+ system_ss.add(when: 'CONFIG_SSI_M25P80', if_true: files('m25p80_sfdp.c'))
+ system_ss.add(when: 'CONFIG_SWIM', if_true: files('swim.c'))
+ system_ss.add(when: 'CONFIG_XEN_BUS', if_true: files('xen-block.c'))
+diff --git a/hw/block/w25n.c b/hw/block/w25n.c
+new file mode 100644
+index 0000000..1cd6e08
+--- /dev/null
++++ b/hw/block/w25n.c
+@@ -0,0 +1,502 @@
++/*
++ * w25n.c -- a Winbond W25N01GV, a 1 Gbit SPI NAND, for hull: 1024 blocks
++ * of 64 pages, each page 2048 bytes and a spare area of 64, read through
++ * the chip's page buffer, as ESP-IDF's spi_nand_flash drives it.
++ *
++ * Its image is the cells, page after page, 2112 bytes each: 138412032
++ * bytes, erased to 0xff where it has no drive. What goes wrong with it is
++ * the machine's "flash-faults", its keys begun `nand.` (flash_fault.h):
++ *   nand.bad:12/400    blocks marked bad by the factory, the first two
++ *                      bytes of their first page's spare area 0, their
++ *                      erase and program failing
++ *   nand.worn:9        blocks whose erase or program the chip's verify
++ *                      finds failed, E-FAIL or P-FAIL in its status
++ *   nand.flips:7x4     bits lost in a block while the board was off
++ *   nand.runaway:16    pages the chip goes on programming as its supply
++ *                      sags
++ *
++ * Its ECC, on unless the firmware turns it off, corrects one bit in each
++ * 528 of a page, a sector's 512 and 12 of its spare bytes (4 to 15 of its
++ * 16), and says so in the status's ECC bits, 01; two bits or more it
++ * cannot, 10, and the page is read as the cells hold it. What the ECC
++ * knows of a page -- what was programmed there -- is the image: bits a
++ * fault took from the cells are taken in this run only, and come back
++ * with the next power-on as the faults say again.
++ *
++ * Not modelled: the OTP area, the status register's own protection
++ * (SRP0, SRP1, WP-E), the continuous read mode (BUF 0) beyond reading as
++ * the buffer mode does, and the time an operation takes: BUSY is never set.
++ *
++ * This code is licensed under the GPL version 2 or later, as QEMU's is.
++ */
++
++#include "qemu/osdep.h"
++#include "qemu/log.h"
++#include "qemu/error-report.h"
++#include "qemu/module.h"
++#include "qemu/host-utils.h"
++#include "qapi/error.h"
++#include "hw/qdev-properties.h"
++#include "hw/qdev-properties-system.h"
++#include "hw/ssi/ssi.h"
++#include "hw/block/flash_fault.h"
++#include "sysemu/block-backend.h"
++#include "hw/block/block.h"
++
++#define TYPE_W25N "w25n01gv"
++OBJECT_DECLARE_SIMPLE_TYPE(W25nState, W25N)
++
++#define W25N_MAIN       2048u
++#define W25N_SPARE      64u
++#define W25N_PAGE       (W25N_MAIN + W25N_SPARE)
++#define W25N_PAGES      64u
++#define W25N_BLOCKS     1024u
++#define W25N_BLOCK      (W25N_PAGE * W25N_PAGES)
++#define W25N_SIZE       ((uint64_t)W25N_BLOCK * W25N_BLOCKS)
++
++#define REG_PROTECT     0xa0
++#define REG_CONFIG      0xb0
++#define REG_STATUS      0xc0
++
++#define STATUS_WEL      0x02
++#define STATUS_EFAIL    0x04
++#define STATUS_PFAIL    0x08
++#define STATUS_ECC      0x30
++#define ECC_CORRECTED   0x10
++#define ECC_FAILED      0x20
++
++#define CONFIG_BUF      0x08
++#define CONFIG_ECC      0x10
++#define CONFIG_OTP_E    0x40
++
++struct W25nState {
++    SSIPeripheral parent_obj;
++    BlockBackend *blk;
++    uint8_t *cells;
++    GHashTable *known;      /* page -> its bytes as programmed, where the
++                             * cells hold other than that */
++    FlashFault *fault;
++    uint8_t *bad;           /* a byte a block, 1 where the factory marked it */
++    bool attaching;
++    uint8_t buffer[W25N_PAGE];
++    uint8_t protect, config, status;
++    /* The command under way: its byte, the bytes clocked since, its
++     * address, and where in the buffer its data is. */
++    uint8_t command;
++    uint32_t count;
++    uint32_t address;
++    uint32_t column;
++    bool selected;
++};
++
++/* --- what the ECC knows ---------------------------------------------------------- */
++
++static const uint8_t *w25n_known(W25nState *s, uint32_t page)
++{
++    const uint8_t *k = g_hash_table_lookup(s->known, GUINT_TO_POINTER(page));
++
++    return k ? k : s->cells + (uint64_t)page * W25N_PAGE;
++}
++
++/* `page` is to hold `meant`: known where its cells hold other. */
++static void w25n_meant(W25nState *s, uint32_t page, const uint8_t *meant)
++{
++    if (!memcmp(s->cells + (uint64_t)page * W25N_PAGE, meant, W25N_PAGE)) {
++        g_hash_table_remove(s->known, GUINT_TO_POINTER(page));
++    } else {
++        g_hash_table_replace(s->known, GUINT_TO_POINTER(page), g_memdup2(meant, W25N_PAGE));
++    }
++}
++
++/* What a page is meant to hold, into its image. */
++static void w25n_keep(W25nState *s, uint32_t page, const uint8_t *meant)
++{
++    if (s->blk && blk_pwrite(s->blk, (int64_t)page * W25N_PAGE, W25N_PAGE, meant, 0) < 0) {
++        error_report("w25n01gv: page %u could not be written to its image", page);
++    }
++}
++
++/* What the fault engine did to the cells. At power-on, bits lost while the
++ * board was off, which the ECC still knows as programmed: the image holds
++ * them. Later, a runaway, which programs: what the cells hold is what was
++ * programmed. */
++static void w25n_changed(void *opaque, uint64_t at, uint64_t length)
++{
++    W25nState *s = opaque;
++    g_autofree uint8_t *meant = g_malloc(W25N_PAGE);
++
++    for (uint32_t page = at / W25N_PAGE; (uint64_t)page * W25N_PAGE < at + length; page++) {
++        if (!s->attaching) {
++            g_hash_table_remove(s->known, GUINT_TO_POINTER(page));
++            w25n_keep(s, page, s->cells + (uint64_t)page * W25N_PAGE);
++        } else if (s->blk && blk_pread(s->blk, (int64_t)page * W25N_PAGE, W25N_PAGE, meant, 0) >= 0) {
++            w25n_meant(s, page, meant);
++        }
++    }
++}
++
++/* The page into the buffer, through the ECC where it is on: each of the
++ * four sectors corrected where one bit of it differs from what was
++ * programmed, left where more do; the status says the worst. */
++static void w25n_read_page(W25nState *s, uint32_t page)
++{
++    const uint8_t *cells = s->cells + (uint64_t)page * W25N_PAGE;
++    const uint8_t *meant = w25n_known(s, page);
++    uint8_t ecc = 0;
++
++    memcpy(s->buffer, cells, W25N_PAGE);
++    s->status &= ~STATUS_ECC;
++    if (!(s->config & CONFIG_ECC) || meant == cells) {
++        return;
++    }
++    for (unsigned sector = 0; sector < 4; sector++) {
++        unsigned flipped = 0;
++        uint32_t main = sector * 512, spare = W25N_MAIN + sector * 16 + 4;
++
++        for (uint32_t i = main; i < main + 512; i++) {
++            flipped += ctpop8(cells[i] ^ meant[i]);
++        }
++        for (uint32_t i = spare; i < spare + 12; i++) {
++            flipped += ctpop8(cells[i] ^ meant[i]);
++        }
++        if (flipped == 1) {
++            memcpy(s->buffer + main, meant + main, 512);
++            memcpy(s->buffer + spare, meant + spare, 12);
++            ecc = MAX(ecc, ECC_CORRECTED);
++        } else if (flipped > 1) {
++            ecc = ECC_FAILED;
++        }
++    }
++    if (ecc) {
++        qemu_log_mask(LOG_UNIMP, "w25n01gv: page %u read with its ECC %s\n", page,
++                      ecc == ECC_FAILED ? "unable to correct it" : "correcting a bit");
++    }
++    s->status |= ecc;
++}
++
++/* --- protection ------------------------------------------------------------------ */
++
++/* Whether the protection register's BP3-0 and TB cover `block`: from the
++ * top, or the bottom with TB, 2 blocks for BP 1 and twice as many for each
++ * step after, all from 10. */
++static bool w25n_protected(W25nState *s, uint32_t block)
++{
++    unsigned bp = (s->protect >> 3) & 0xf;
++    uint32_t count;
++
++    if (bp == 0) {
++        return false;
++    }
++    count = bp >= 10 ? W25N_BLOCKS : 2u << (bp - 1);
++    return (s->protect & 0x04) ? block < count : block >= W25N_BLOCKS - count;
++}
++
++/* --- erase and program ----------------------------------------------------------- */
++
++static void w25n_erase(W25nState *s, uint32_t page)
++{
++    uint32_t block = (page / W25N_PAGES) % W25N_BLOCKS;
++    uint64_t at = (uint64_t)block * W25N_BLOCK;
++    g_autofree uint8_t *erased = g_malloc(W25N_PAGE);
++
++    s->status &= ~STATUS_EFAIL;
++    if (!(s->status & STATUS_WEL)) {
++        qemu_log_mask(LOG_GUEST_ERROR, "w25n01gv: erase of block %u without write enable\n", block);
++        return;
++    }
++    s->status &= ~STATUS_WEL;
++    if (w25n_protected(s, block) || s->bad[block]) {
++        info_report("w25n01gv: erase of block %u refused: %s", block,
++                    s->bad[block] ? "a bad block" : "protected");
++        s->status |= STATUS_EFAIL;
++        return;
++    }
++    memset(s->cells + at, 0xff, W25N_BLOCK);
++    if (flash_fault_erased(s->fault, at, W25N_BLOCK)) {
++        s->status |= STATUS_EFAIL;
++    }
++    memset(erased, 0xff, W25N_PAGE);
++    for (uint32_t p = block * W25N_PAGES; p < (block + 1) * W25N_PAGES; p++) {
++        w25n_meant(s, p, erased);
++        w25n_keep(s, p, erased);
++    }
++}
++
++static void w25n_program(W25nState *s, uint32_t page)
++{
++    uint32_t block = (page / W25N_PAGES) % W25N_BLOCKS;
++    uint8_t *cells;
++    g_autofree uint8_t *before = g_malloc(W25N_PAGE);
++    g_autofree uint8_t *meant = g_malloc(W25N_PAGE);
++
++    page %= W25N_BLOCKS * W25N_PAGES;
++    cells = s->cells + (uint64_t)page * W25N_PAGE;
++    s->status &= ~STATUS_PFAIL;
++    if (!(s->status & STATUS_WEL)) {
++        qemu_log_mask(LOG_GUEST_ERROR, "w25n01gv: program of page %u without write enable\n", page);
++        return;
++    }
++    s->status &= ~STATUS_WEL;
++    if (w25n_protected(s, block) || s->bad[block]) {
++        info_report("w25n01gv: program of page %u refused: %s", page,
++                    s->bad[block] ? "a bad block" : "protected");
++        s->status |= STATUS_PFAIL;
++        return;
++    }
++    memcpy(before, cells, W25N_PAGE);
++    for (uint32_t i = 0; i < W25N_PAGE; i++) {
++        meant[i] = before[i] & s->buffer[i];
++        cells[i] = meant[i];
++        flash_fault_noted(s->fault, (uint64_t)page * W25N_PAGE + i, meant[i]);
++    }
++    if (flash_fault_programmed(s->fault, (uint64_t)page * W25N_PAGE, before, W25N_PAGE)) {
++        s->status |= STATUS_PFAIL;
++    }
++    w25n_meant(s, page, meant);
++    w25n_keep(s, page, meant);
++}
++
++/* --- the bus --------------------------------------------------------------------- */
++
++static uint8_t w25n_register(W25nState *s, uint8_t which)
++{
++    switch (which) {
++    case REG_PROTECT:
++        return s->protect;
++    case REG_CONFIG:
++        return s->config;
++    case REG_STATUS:
++        return s->status;
++    }
++    qemu_log_mask(LOG_GUEST_ERROR, "w25n01gv: no register 0x%02x\n", which);
++    return 0;
++}
++
++static void w25n_set_register(W25nState *s, uint8_t which, uint8_t value)
++{
++    switch (which) {
++    case REG_PROTECT:
++        s->protect = value & 0x7e;
++        break;
++    case REG_CONFIG:
++        s->config = (s->config & ~(CONFIG_BUF | CONFIG_ECC | CONFIG_OTP_E)) |
++                    (value & (CONFIG_BUF | CONFIG_ECC | CONFIG_OTP_E));
++        if (!(s->config & CONFIG_BUF) || (s->config & CONFIG_OTP_E)) {
++            qemu_log_mask(LOG_UNIMP, "w25n01gv: configuration 0x%02x: the continuous read mode and the "
++                          "OTP area are read as the buffer and the array\n", s->config);
++        }
++        break;
++    default:
++        qemu_log_mask(LOG_GUEST_ERROR, "w25n01gv: register 0x%02x cannot be written\n", which);
++    }
++}
++
++/* The bytes of a read: its column, then dummy bytes, then the buffer. */
++static unsigned w25n_read_dummies(uint8_t command)
++{
++    return command == 0xeb ? 2 : 1;
++}
++
++static uint32_t w25n_transfer(SSIPeripheral *ss, uint32_t tx)
++{
++    W25nState *s = W25N(ss);
++    uint32_t n = s->count++;
++    uint8_t byte = tx;
++
++    if (n == 0) {
++        s->command = byte;
++        s->address = 0;
++        switch (byte) {
++        case 0xff:
++            s->status &= ~(STATUS_WEL | STATUS_ECC | STATUS_EFAIL | STATUS_PFAIL);
++            break;
++        case 0x06:
++            s->status |= STATUS_WEL;
++            break;
++        case 0x04:
++            s->status &= ~STATUS_WEL;
++            break;
++        }
++        return 0xff;
++    }
++    switch (s->command) {
++    case 0x9f:              /* the id, after a dummy byte */
++        return n == 1 ? 0xff : n == 2 ? 0xef : n == 3 ? 0xaa : n == 4 ? 0x21 : 0x00;
++    case 0x0f:
++    case 0x05:
++        if (n == 1) {
++            s->address = byte;
++            return 0xff;
++        }
++        return w25n_register(s, s->address);
++    case 0x1f:
++    case 0x01:
++        if (n == 1) {
++            s->address = byte;
++        } else if (n == 2) {
++            w25n_set_register(s, s->address, byte);
++        }
++        return 0xff;
++    case 0x02:              /* a load, the buffer first erased */
++    case 0x32:
++    case 0x84:              /* a random load, the rest kept */
++    case 0x34:
++        if (n <= 2) {
++            s->column = (s->column << 8 | byte) & 0xffff;
++            if (n == 2) {
++                s->column &= 0xfff;
++                if (s->command == 0x02 || s->command == 0x32) {
++                    memset(s->buffer, 0xff, W25N_PAGE);
++                }
++            }
++        } else if (s->column < W25N_PAGE) {
++            s->buffer[s->column++] = byte;
++        }
++        return 0xff;
++    case 0x03:
++    case 0x0b:
++    case 0x3b:
++    case 0x6b:
++    case 0xbb:
++    case 0xeb:
++        if (n <= 2) {
++            s->column = (s->column << 8 | byte) & 0xffff;
++            if (n == 2) {
++                s->column &= 0xfff;
++            }
++            return 0xff;
++        }
++        if (n <= 2 + w25n_read_dummies(s->command)) {
++            return 0xff;
++        }
++        return s->column < W25N_PAGE ? s->buffer[s->column++] : 0xff;
++    case 0x13:              /* a dummy byte and the page, done as it is deselected */
++    case 0x10:
++    case 0xd8:
++        if (n <= 3) {
++            s->address = (s->address << 8 | byte) & 0xffff;
++        }
++        return 0xff;
++    }
++    if (n == 1) {
++        qemu_log_mask(LOG_UNIMP, "w25n01gv: command 0x%02x\n", s->command);
++    }
++    return 0xff;
++}
++
++static int w25n_cs(SSIPeripheral *ss, bool select)
++{
++    W25nState *s = W25N(ss);
++
++    /* `select` is the line's level, low for chosen. */
++    if (select) {
++        if (s->selected && s->count >= 4) {
++            switch (s->command) {
++            case 0x13:
++                w25n_read_page(s, s->address % (W25N_BLOCKS * W25N_PAGES));
++                break;
++            case 0x10:
++                w25n_program(s, s->address);
++                break;
++            case 0xd8:
++                w25n_erase(s, s->address);
++                break;
++            }
++        }
++        s->selected = false;
++    } else {
++        s->selected = true;
++        s->count = 0;
++        s->column = 0;
++    }
++    return 0;
++}
++
++/* --- the chip -------------------------------------------------------------------- */
++
++/* Power-on: every block protected, the buffer mode and the ECC on; the
++ * first page of each bad block read. */
++static void w25n_power_on(void *opaque)
++{
++    W25nState *s = opaque;
++
++    s->protect = 0x7c;
++    s->config = CONFIG_BUF | CONFIG_ECC;
++    s->status = 0;
++    s->count = 0;
++    s->selected = false;
++    w25n_read_page(s, 0);
++}
++
++static void w25n_realize(SSIPeripheral *ss, Error **errp)
++{
++    W25nState *s = W25N(ss);
++    unsigned bad = 0;
++
++    if (s->blk) {
++        uint64_t perm = BLK_PERM_CONSISTENT_READ | (blk_supports_write_perm(s->blk) ? BLK_PERM_WRITE : 0);
++
++        if (blk_set_perm(s->blk, perm, BLK_PERM_ALL, errp) < 0) {
++            return;
++        }
++        s->cells = blk_blockalign(s->blk, W25N_SIZE);
++        if (!blk_check_size_and_read_all(s->blk, DEVICE(s), s->cells, W25N_SIZE, errp)) {
++            return;
++        }
++    } else {
++        s->cells = blk_blockalign(NULL, W25N_SIZE);
++        memset(s->cells, 0xff, W25N_SIZE);
++    }
++    s->known = g_hash_table_new_full(NULL, NULL, NULL, g_free);
++    s->bad = g_malloc0(W25N_BLOCKS);
++    s->attaching = true;
++    s->fault = flash_fault_attach("nand", FLASH_NAND, s->cells, W25N_SIZE, W25N_BLOCK, W25N_PAGE,
++                                  w25n_changed, s);
++    s->attaching = false;
++    for (uint32_t block = 0; block < W25N_BLOCKS; block++) {
++        if (flash_fault_bad(s->fault, block)) {
++            uint8_t *spare = s->cells + (uint64_t)block * W25N_BLOCK + W25N_MAIN;
++
++            s->bad[block] = 1;
++            spare[0] = spare[1] = 0;
++            bad++;
++        }
++    }
++    if (bad) {
++        info_report("w25n01gv: %u blocks marked bad by the factory", bad);
++    }
++    flash_fault_power_on(w25n_power_on, s);
++    w25n_power_on(s);
++}
++
++static Property w25n_properties[] = {
++    DEFINE_PROP_DRIVE("drive", W25nState, blk),
++    DEFINE_PROP_END_OF_LIST(),
++};
++
++static void w25n_class_init(ObjectClass *klass, void *data)
++{
++    DeviceClass *dc = DEVICE_CLASS(klass);
++    SSIPeripheralClass *k = SSI_PERIPHERAL_CLASS(klass);
++
++    k->realize = w25n_realize;
++    k->transfer = w25n_transfer;
++    k->set_cs = w25n_cs;
++    k->cs_polarity = SSI_CS_LOW;
++    device_class_set_props(dc, w25n_properties);
++    dc->desc = "Winbond W25N01GV SPI NAND";
++}
++
++static const TypeInfo w25n_info = {
++    .name = TYPE_W25N,
++    .parent = TYPE_SSI_PERIPHERAL,
++    .instance_size = sizeof(W25nState),
++    .class_init = w25n_class_init,
++};
++
++static void w25n_register_types(void)
++{
++    type_register_static(&w25n_info);
++}
++
++type_init(w25n_register_types)
 diff --git a/hw/char/esp32c5_uart.c b/hw/char/esp32c5_uart.c
 index 07559c1..eb937d3 100644
 --- a/hw/char/esp32c5_uart.c
@@ -477,10 +997,10 @@ index 0000000..0cfa495
 +}
 diff --git a/hw/core/flash_fault.c b/hw/core/flash_fault.c
 new file mode 100644
-index 0000000..2910b8c
+index 0000000..f95b8ca
 --- /dev/null
 +++ b/hw/core/flash_fault.c
-@@ -0,0 +1,536 @@
+@@ -0,0 +1,562 @@
 +/*
 + * flash_fault.c -- what goes wrong with a board's non-volatile memory; see
 + * the header.
@@ -517,6 +1037,7 @@ index 0000000..2910b8c
 +    uint64_t blocks;
 +    uint8_t *worn;      /* a byte a block: 1 where it is worn out, 2 once a
 +                         * program there has been said this run */
++    uint8_t *bad;       /* a byte a block: 1 where a NAND's factory marked it */
 +    FlashChanged *changed;
 +    void *opaque;
 +    uint64_t last_at;   /* the page last programmed */
@@ -610,6 +1131,11 @@ index 0000000..2910b8c
 +    f->worn[block] = 1;
 +}
 +
++static void mark_bad(FlashFault *f, uint64_t block, uint64_t count)
++{
++    f->bad[block] = 1;
++}
++
 +/* `count` bits of `block` as charge lost while the board was off leaves
 + * them: a NOR's or a NAND's programmed cell reads erased again, a FRAM's
 + * or an MRAM's cell turns either way. */
@@ -679,6 +1205,7 @@ index 0000000..2910b8c
 +{
 +    g_auto(GStrv) items = NULL;
 +    FlashFault *f;
++    const char *key;
 +
 +    if (!block || !page || size % block || size % page) {
 +        return NULL;
@@ -692,6 +1219,7 @@ index 0000000..2910b8c
 +    f->page = page;
 +    f->blocks = size / block;
 +    f->worn = g_malloc0(f->blocks);
++    f->bad = g_malloc0(f->blocks);
 +    f->changed = changed;
 +    f->opaque = opaque;
 +    f->last = g_malloc(page);
@@ -711,11 +1239,24 @@ index 0000000..2910b8c
 +            continue;
 +        }
 +        *colon = '\0';
-+        if (!strcmp(*item, "worn")) {
++        /* A NAND's own faults begin `nand.`, its blocks counted in its
++         * own; the rest are the NOR's, a FRAM's or an MRAM's. */
++        key = *item;
++        if (g_str_has_prefix(key, "nand.")) {
++            if (kind != FLASH_NAND) {
++                continue;
++            }
++            key += 5;
++        } else if (kind == FLASH_NAND) {
++            continue;
++        }
++        if (!strcmp(key, "worn")) {
 +            each_block(f, "worn", colon + 1, wear);
-+        } else if (!strcmp(*item, "flips")) {
++        } else if (!strcmp(key, "bad") && kind == FLASH_NAND) {
++            each_block(f, "bad", colon + 1, mark_bad);
++        } else if (!strcmp(key, "flips")) {
 +            each_block(f, "flips", colon + 1, flip);
-+        } else if (!strcmp(*item, "runaway")) {
++        } else if (!strcmp(key, "runaway")) {
 +            runaway_of(colon + 1, &f->runaway);
 +        } else {
 +            error_report("flash-faults: no fault is called %s", *item);
@@ -896,6 +1437,11 @@ index 0000000..2910b8c
 +        }
 +    }
 +    return false;
++}
++
++bool flash_fault_bad(FlashFault *f, uint64_t block)
++{
++    return f && block < f->blocks && f->bad[block];
 +}
 +
 +bool flash_fault_erased(FlashFault *f, uint64_t at, uint64_t length)
@@ -11507,10 +12053,201 @@ index 7869ee5..0566fa3 100644
  
  static void esp32p4_machine_class_init(ObjectClass *oc, void *data)
 diff --git a/hw/ssi/esp32_spi.c b/hw/ssi/esp32_spi.c
-index 65ca666..5f24133 100644
+index 65ca666..4b639dc 100644
 --- a/hw/ssi/esp32_spi.c
 +++ b/hw/ssi/esp32_spi.c
-@@ -158,11 +158,11 @@ static void esp32_spi_txrx_buffer(Esp32SpiState *s, void *buf, int tx_bytes, int
+@@ -20,6 +20,8 @@
+ #include "hw/ssi/ssi.h"
+ #include "hw/ssi/esp32_spi.h"
+ #include "hw/misc/esp32_flash_enc.h"
++#include "sysemu/dma.h"
++#include "exec/address-spaces.h"
+ 
+ 
+ 
+@@ -43,6 +45,105 @@ enum {
+ 
+ static void esp32_spi_do_command(Esp32SpiState* state, uint32_t cmd_reg);
+ 
++/* The transaction's end, TRANS_DONE, interrupts where TRANS_INTEN asks. */
++static void esp32_spi_irq_update(Esp32SpiState *s)
++{
++    qemu_set_irq(s->irq, (s->slave_reg & R_SPI_SLAVE_TRANS_DONE_MASK) &&
++                         (s->slave_reg & R_SPI_SLAVE_TRANS_INTEN_MASK));
++}
++
++/* A descriptor of the ESP32's DMA, lldesc_t: its size, the length of what
++ * it holds, its end-of-frame and owner bits; its buffer; the next. Its
++ * address is the link register's 20 bits in the internal RAM's window. */
++#define ESP32_SPI_DESC_BASE 0x3ff00000u
++#define ESP32_SPI_DESC_MAX  4096
++
++static bool esp32_spi_desc_read(uint32_t at, uint32_t d[3])
++{
++    if (dma_memory_read(&address_space_memory, at, d, 12, MEMTXATTRS_UNSPECIFIED) != MEMTX_OK) {
++        qemu_log_mask(LOG_GUEST_ERROR, "esp32_spi: a DMA descriptor at 0x%08x cannot be read\n", at);
++        return false;
++    }
++    for (int i = 0; i < 3; i++) {
++        d[i] = le32_to_cpu(d[i]);
++    }
++    return true;
++}
++
++/* What the out link's descriptors hold, up to `len` bytes into `buf`: the
++ * bytes taken. */
++static int esp32_spi_dma_out(Esp32SpiState *s, uint8_t *buf, int len)
++{
++    uint32_t at = ESP32_SPI_DESC_BASE | FIELD_EX32(s->out_link_reg, SPI_DMA_OUT_LINK, ADDR);
++    int got = 0;
++
++    for (int n = 0; at != 0 && got < len && n < ESP32_SPI_DESC_MAX; n++) {
++        uint32_t d[3];
++        int length;
++
++        if (!esp32_spi_desc_read(at, d)) {
++            break;
++        }
++        length = MIN((int)((d[0] >> 12) & 0xfff), len - got);
++        if (length > 0 && dma_memory_read(&address_space_memory, d[1], buf + got, length,
++                                          MEMTXATTRS_UNSPECIFIED) != MEMTX_OK) {
++            qemu_log_mask(LOG_GUEST_ERROR, "esp32_spi: DMA out of 0x%08x, %d bytes, cannot be read\n",
++                          d[1], length);
++            break;
++        }
++        got += length;
++        s->out_eof_desc = at;
++        if (d[0] & BIT(30)) {
++            break;
++        }
++        at = d[2];
++    }
++    s->dma_int_raw |= BIT(8) | BIT(7);  /* OUT_EOF, OUT_DONE */
++    return got;
++}
++
++/* `len` bytes received, into the in link's descriptors: each filled to its
++ * size, given back to the CPU, the last marked as the frame's end. */
++static void esp32_spi_dma_in(Esp32SpiState *s, const uint8_t *buf, int len)
++{
++    uint32_t at = ESP32_SPI_DESC_BASE | FIELD_EX32(s->in_link_reg, SPI_DMA_IN_LINK, ADDR);
++    int put = 0;
++
++    for (int n = 0; at != 0 && n < ESP32_SPI_DESC_MAX; n++) {
++        uint32_t d[3];
++        int size, length;
++
++        if (!esp32_spi_desc_read(at, d)) {
++            break;
++        }
++        size = d[0] & 0xfff;
++        if (size == 0) {
++            size = 4096;
++        }
++        length = MIN(size, len - put);
++        if (length > 0 && dma_memory_write(&address_space_memory, d[1], buf + put, length,
++                                           MEMTXATTRS_UNSPECIFIED) != MEMTX_OK) {
++            qemu_log_mask(LOG_GUEST_ERROR, "esp32_spi: DMA in to 0x%08x, %d bytes, cannot be written\n",
++                          d[1], length);
++            break;
++        }
++        put += length;
++        d[0] = (d[0] & 0xfff) | ((uint32_t)length & 0xfff) << 12;
++        if (put >= len || d[2] == 0) {
++            d[0] |= BIT(30);
++        }
++        d[0] &= ~BIT(31);
++        d[0] = cpu_to_le32(d[0]);
++        dma_memory_write(&address_space_memory, at, d, 4, MEMTXATTRS_UNSPECIFIED);
++        s->in_eof_desc = at;
++        if (put >= len) {
++            break;
++        }
++        at = le32_to_cpu(d[2]);
++    }
++    s->dma_int_raw |= BIT(3) | BIT(4);  /* IN_DONE, IN_SUC_EOF */
++}
++
+ static uint64_t esp32_spi_read(void *opaque, hwaddr addr, unsigned int size)
+ {
+     Esp32SpiState *s = ESP32_SPI(opaque);
+@@ -88,7 +189,34 @@ static uint64_t esp32_spi_read(void *opaque, hwaddr addr, unsigned int size)
+         r = 0;
+         break;
+     case A_SPI_SLAVE:
+-        r = BIT(R_SPI_SLAVE_TRANS_DONE_SHIFT) | BIT(R_SPI_SLAVE_TRANS_INTEN_SHIFT);
++        r = s->slave_reg;
++        break;
++    case A_SPI_DMA_CONF:
++        r = s->dma_conf_reg;
++        break;
++    case A_SPI_DMA_OUT_LINK:
++        r = s->out_link_reg;
++        break;
++    case A_SPI_DMA_IN_LINK:
++        r = s->in_link_reg;
++        break;
++    case A_SPI_DMA_STATUS:
++        r = 0;
++        break;
++    case A_SPI_DMA_INT_ENA:
++        r = s->dma_int_ena;
++        break;
++    case A_SPI_DMA_INT_RAW:
++        r = s->dma_int_raw;
++        break;
++    case A_SPI_DMA_INT_ST:
++        r = s->dma_int_raw & s->dma_int_ena;
++        break;
++    case A_SPI_IN_SUC_EOF_DES_ADDR:
++        r = s->in_eof_desc;
++        break;
++    case A_SPI_OUT_EOF_DES_ADDR:
++        r = s->out_eof_desc;
+         break;
+     }
+     return r;
+@@ -135,6 +263,39 @@ static void esp32_spi_write(void *opaque, hwaddr addr,
+     case A_SPI_PIN:
+         s->pin_reg = value;
+         break;
++    case A_SPI_SLAVE:
++        s->slave_reg = value;
++        esp32_spi_irq_update(s);
++        break;
++    case A_SPI_DMA_CONF:
++        s->dma_conf_reg = value;
++        break;
++    case A_SPI_DMA_OUT_LINK:
++        s->out_link_reg = value & ~(R_SPI_DMA_OUT_LINK_START_MASK | R_SPI_DMA_OUT_LINK_RESTART_MASK |
++                                    R_SPI_DMA_OUT_LINK_STOP_MASK);
++        if (value & R_SPI_DMA_OUT_LINK_START_MASK) {
++            s->out_started = true;
++        }
++        if (value & R_SPI_DMA_OUT_LINK_STOP_MASK) {
++            s->out_started = false;
++        }
++        break;
++    case A_SPI_DMA_IN_LINK:
++        s->in_link_reg = value & ~(R_SPI_DMA_IN_LINK_START_MASK | R_SPI_DMA_IN_LINK_RESTART_MASK |
++                                   R_SPI_DMA_IN_LINK_STOP_MASK);
++        if (value & R_SPI_DMA_IN_LINK_START_MASK) {
++            s->in_started = true;
++        }
++        if (value & R_SPI_DMA_IN_LINK_STOP_MASK) {
++            s->in_started = false;
++        }
++        break;
++    case A_SPI_DMA_INT_ENA:
++        s->dma_int_ena = value;
++        break;
++    case A_SPI_DMA_INT_CLR:
++        s->dma_int_raw &= ~value;
++        break;
+     case A_SPI_CMD:
+         esp32_spi_do_command(s, value);
+         break;
+@@ -158,11 +319,11 @@ static void esp32_spi_txrx_buffer(Esp32SpiState *s, void *buf, int tx_bytes, int
      uint8_t *c_buf = (uint8_t*) buf;
      for (int i = 0; i < bytes; ++i) {
          uint8_t byte = 0;
@@ -11524,6 +12261,83 @@ index 65ca666..5f24133 100644
              memcpy(c_buf + i, &res, 1);
          }
      }
+@@ -177,14 +338,51 @@ static void esp32_spi_cs_set(Esp32SpiState *s, int value)
+ 
+ static void esp32_spi_transaction(Esp32SpiState *s, Esp32SpiTransaction *t)
+ {
++    /* The data phase by DMA where a link was started for it, as much as
++     * the lengths ask, past the 64 bytes of the W registers. */
++    bool dma_out = s->out_started && t->data_tx_bytes > 0;
++    bool dma_in = s->in_started && t->data_rx_bytes > 0;
++    int max_bytes = (int)sizeof(s->data_reg);
++    g_autofree uint8_t *bytes = NULL;
++
++    if (dma_out || dma_in) {
++        bytes = g_malloc0(MAX(t->data_tx_bytes, t->data_rx_bytes));
++        if (dma_out) {
++            esp32_spi_dma_out(s, bytes, t->data_tx_bytes);
++        } else if (t->data_tx_bytes > 0) {
++            memcpy(bytes, t->data, MIN(t->data_tx_bytes, max_bytes));
++        }
++    } else if (t->data_tx_bytes > max_bytes || t->data_rx_bytes > max_bytes) {
++        qemu_log_mask(LOG_GUEST_ERROR, "esp32_spi: %d bytes out and %d in without DMA, past the 64 its "
++                      "registers hold\n", t->data_tx_bytes, t->data_rx_bytes);
++        t->data_tx_bytes = MIN(t->data_tx_bytes, max_bytes);
++        t->data_rx_bytes = MIN(t->data_rx_bytes, max_bytes);
++    }
+     esp32_spi_cs_set(s, 0);
+     esp32_spi_txrx_buffer(s, &t->cmd, t->cmd_bytes, 0);
+     esp32_spi_txrx_buffer(s, &t->addr, t->addr_bytes, 0);
+     for (int i = 0; i < t->dummy_bytes; ++i) {
+         ssi_transfer(s->spi, 0);
+     }
+-    esp32_spi_txrx_buffer(s, t->data, t->data_tx_bytes, t->data_rx_bytes);
++    if (bytes) {
++        esp32_spi_txrx_buffer(s, bytes, t->data_tx_bytes, t->data_rx_bytes);
++    } else {
++        esp32_spi_txrx_buffer(s, t->data, t->data_tx_bytes, t->data_rx_bytes);
++    }
+     esp32_spi_cs_set(s, 1);
++    if (dma_in) {
++        esp32_spi_dma_in(s, bytes, t->data_rx_bytes);
++    } else if (bytes && t->data_rx_bytes > 0) {
++        memcpy(t->data, bytes, MIN(t->data_rx_bytes, max_bytes));
++    }
++    if (dma_out) {
++        s->out_started = false;
++    }
++    if (dma_in) {
++        s->in_started = false;
++    }
++    s->slave_reg |= R_SPI_SLAVE_TRANS_DONE_MASK;
++    esp32_spi_irq_update(s);
+ }
+ 
+ /* Convert one of the hardware "bitlen" registers to a byte count */
+@@ -298,7 +496,9 @@ static void esp32_spi_do_command(Esp32SpiState* s, uint32_t cmd_reg)
+ 
+     case R_SPI_CMD_USR_MASK:
+         maybe_encrypt_data(s);
+-        if (FIELD_EX32(s->user_reg, SPI_USER, COMMAND) || FIELD_EX32(s->user2_reg, SPI_USER2, COMMAND_BITLEN)) {
++        /* A command phase where USR_COMMAND asks for one: MicroPython's
++         * transfers have none, and the length left from before. */
++        if (FIELD_EX32(s->user_reg, SPI_USER, COMMAND)) {
+             t.cmd = FIELD_EX32(s->user2_reg, SPI_USER2, COMMAND_VALUE);
+             t.cmd_bytes = bitlen_to_bytes(FIELD_EX32(s->user2_reg, SPI_USER2, COMMAND_BITLEN));
+         } else {
+@@ -344,6 +544,12 @@ static void esp32_spi_reset_hold(Object *obj, ResetType type)
+     s->user2_reg = FIELD_DP32(0, SPI_USER2, COMMAND_BITLEN, 4);
+     s->user2_reg = FIELD_DP32(s->user2_reg, SPI_USER2, COMMAND_VALUE, 0);
+     s->status_reg = 0;
++    s->slave_reg = R_SPI_SLAVE_TRANS_DONE_MASK;
++    s->dma_conf_reg = 0;
++    s->out_link_reg = s->in_link_reg = 0;
++    s->dma_int_ena = s->dma_int_raw = 0;
++    s->out_started = s->in_started = false;
++    esp32_spi_irq_update(s);
+ }
+ 
+ static void esp32_spi_realize(DeviceState *dev, Error **errp)
 diff --git a/hw/ssi/esp32s3_gpspi.c b/hw/ssi/esp32s3_gpspi.c
 new file mode 100644
 index 0000000..9c94142
@@ -11903,7 +12717,7 @@ index 5866207..eef1567 100644
  config XTENSA_ESP32S3
      bool
 diff --git a/hw/xtensa/esp32.c b/hw/xtensa/esp32.c
-index c3cf32e..f4cd68c 100644
+index c3cf32e..ce0e193 100644
 --- a/hw/xtensa/esp32.c
 +++ b/hw/xtensa/esp32.c
 @@ -9,7 +9,10 @@
@@ -12210,7 +13024,7 @@ index c3cf32e..f4cd68c 100644
  static void esp32_machine_init_sd(Esp32SocState *ss)
  {
      DriveInfo *dinfo = drive_get(IF_SD, 0, 0);
-@@ -806,6 +986,65 @@ static void esp32_machine_init_sd(Esp32SocState *ss)
+@@ -806,6 +986,113 @@ static void esp32_machine_init_sd(Esp32SocState *ss)
      }
  }
  
@@ -12251,6 +13065,54 @@ index c3cf32e..f4cd68c 100644
 +    qemu_set_irq(qdev_get_gpio_in_named(radio, SSI_GPIO_CS, 0), 1);
 +}
 +
++/*
++ * A W25N01GV SPI NAND on SPI2, HSPI, where a second MTD drive is given,
++ * -drive if=mtd,index=1: what ESP-IDF's spi_nand_flash drives on
++ * SPI2_HOST. Its CS is HSPI's CS0, GPIO 15, low to select it: the
++ * controller's own, as ESP-IDF has it, or the pin worked by the firmware
++ * as a GPIO, as MicroPython does; either low selects the chip.
++ */
++typedef struct NandSelect {
++    qemu_irq chip;
++    bool controller, pin;
++} NandSelect;
++
++static void esp32_nand_select(void *opaque, int n, int level)
++{
++    NandSelect *s = opaque;
++
++    if (n == 0) {
++        s->controller = level;
++    } else {
++        s->pin = level;
++    }
++    qemu_set_irq(s->chip, s->controller && s->pin);
++}
++
++static void esp32_machine_init_nand(Esp32SocState *ss)
++{
++    DriveInfo *dinfo = drive_get(IF_MTD, 0, 1);
++    DeviceState *spi_master = DEVICE(&ss->spi[2]);
++    DeviceState *nand;
++    NandSelect *select;
++    qemu_irq *lines;
++
++    if (!dinfo) {
++        return;
++    }
++    nand = qdev_new("w25n01gv");
++    qdev_prop_set_drive(nand, "drive", blk_by_legacy_dinfo(dinfo));
++    qdev_realize_and_unref(nand, qdev_get_child_bus(spi_master, "spi"), &error_fatal);
++    select = g_new0(NandSelect, 1);
++    select->chip = qdev_get_gpio_in_named(nand, SSI_GPIO_CS, 0);
++    select->controller = select->pin = true;
++    lines = qemu_allocate_irqs(esp32_nand_select, select, 2);
++    qdev_connect_gpio_out_named(spi_master, SSI_GPIO_CS, 0, lines[0]);
++    qdev_connect_gpio_out_named(DEVICE(&ss->gpio), "out", 15, lines[1]);
++    /* Unselected until one of them selects it. */
++    qemu_set_irq(select->chip, 1);
++}
++
 +static char *esp32_get_lora(Object *obj, Error **errp)
 +{
 +    return g_strdup(ESP32_MACHINE(obj)->lora);
@@ -12276,7 +13138,7 @@ index c3cf32e..f4cd68c 100644
  static void esp32_machine_init(MachineState *machine)
  {
      BlockBackend* blk = NULL;
-@@ -844,6 +1083,11 @@ static void esp32_machine_init(MachineState *machine)
+@@ -844,6 +1131,12 @@ static void esp32_machine_init(MachineState *machine)
      esp32_machine_init_i2c(ss);
  
      esp32_machine_init_openeth(ss);
@@ -12285,10 +13147,11 @@ index c3cf32e..f4cd68c 100644
 +    if (ms->lora) {
 +        esp32_machine_init_lora(ms, ss);
 +    }
++    esp32_machine_init_nand(ss);
  
      esp32_machine_init_sd(ss);
  
-@@ -946,6 +1190,12 @@ static void esp32_machine_class_init(ObjectClass *oc, void *data)
+@@ -946,6 +1239,12 @@ static void esp32_machine_class_init(ObjectClass *oc, void *data)
      mc->default_cpus = 2;
      mc->default_ram_size = 0;
      mc->fixup_ram_size = esp32_fixup_ram_size;
@@ -14226,10 +15089,10 @@ index 0000000..3228f86
 +void flash_cut_property(ObjectClass *machine);
 diff --git a/include/hw/block/flash_fault.h b/include/hw/block/flash_fault.h
 new file mode 100644
-index 0000000..a7cd175
+index 0000000..4bda02b
 --- /dev/null
 +++ b/include/hw/block/flash_fault.h
-@@ -0,0 +1,111 @@
+@@ -0,0 +1,117 @@
 +/*
 + * flash_fault.h -- what goes wrong with a board's non-volatile memory, for
 + * hull: the faults a firmware or a bootloader meets from power-on, put into
@@ -14259,6 +15122,9 @@ index 0000000..a7cd175
 + *                  last programmed or from any, with the last page's data or
 + *                  with garbage, across blocks; when the power is cut
 + *                  (flash-cut), and at a dip of the supply nothing caught
++ * A NAND's are the same keys begun `nand.`, counted in its erase blocks,
++ * and one more of its own:
++ *   nand.bad:12/400  blocks its factory marked bad
 + * Which bits is by chance, the same for the same -seed.
 + *
 + * The machine's property "flash-runaway", set as it runs to the same
@@ -14339,6 +15205,9 @@ index 0000000..a7cd175
 +/* After a program of `length` bytes at `at`, `before` what was there: what
 + * a worn block leaves undone. True where any block of it is worn. */
 +bool flash_fault_programmed(FlashFault *f, uint64_t at, const uint8_t *before, uint64_t length);
++
++/* Whether the factory marked a NAND's `block` bad, by nand.bad:BLOCK/... */
++bool flash_fault_bad(FlashFault *f, uint64_t block);
 +
 +void flash_fault_property(ObjectClass *machine);
 diff --git a/include/hw/char/esp32c5_uart.h b/include/hw/char/esp32c5_uart.h
@@ -15399,6 +16268,56 @@ index d7e41fe..c94a9eb 100644
  
      /* IRQs for crosscore interrupts */
      qemu_irq irqs[ESP32C3_SYSTEM_CPU_INTR_COUNT];
+diff --git a/include/hw/ssi/esp32_spi.h b/include/hw/ssi/esp32_spi.h
+index ead97f8..611aaec 100644
+--- a/include/hw/ssi/esp32_spi.h
++++ b/include/hw/ssi/esp32_spi.h
+@@ -31,6 +31,20 @@ typedef struct Esp32SpiState {
+     uint32_t miso_dlen_reg;
+     uint32_t pin_reg;
+     uint32_t data_reg[ESP32_SPI_BUF_WORDS];
++    /* SPI2's and SPI3's own DMA, as ESP-IDF's spi_master drives it: the
++     * descriptors a link's START names are what the next transaction's data
++     * comes from or goes to; and the transaction's end, which interrupts
++     * where TRANS_INTEN is set. */
++    uint32_t slave_reg;
++    uint32_t dma_conf_reg;
++    uint32_t out_link_reg;
++    uint32_t in_link_reg;
++    uint32_t dma_int_ena;
++    uint32_t dma_int_raw;
++    uint32_t in_eof_desc;
++    uint32_t out_eof_desc;
++    bool out_started;
++    bool in_started;
+ } Esp32SpiState;
+ 
+ 
+@@ -88,6 +102,24 @@ REG32(SPI_SLAVE, 0x38)
+     FIELD(SPI_SLAVE, SLAVE_MODE, 30, 1)
+ 
+ REG32(SPI_W0, 0x80)
++REG32(SPI_DMA_CONF, 0x100)
++REG32(SPI_DMA_OUT_LINK, 0x104)
++    FIELD(SPI_DMA_OUT_LINK, ADDR, 0, 20)
++    FIELD(SPI_DMA_OUT_LINK, STOP, 28, 1)
++    FIELD(SPI_DMA_OUT_LINK, START, 29, 1)
++    FIELD(SPI_DMA_OUT_LINK, RESTART, 30, 1)
++REG32(SPI_DMA_IN_LINK, 0x108)
++    FIELD(SPI_DMA_IN_LINK, ADDR, 0, 20)
++    FIELD(SPI_DMA_IN_LINK, STOP, 28, 1)
++    FIELD(SPI_DMA_IN_LINK, START, 29, 1)
++    FIELD(SPI_DMA_IN_LINK, RESTART, 30, 1)
++REG32(SPI_DMA_STATUS, 0x10C)
++REG32(SPI_DMA_INT_ENA, 0x110)
++REG32(SPI_DMA_INT_RAW, 0x114)
++REG32(SPI_DMA_INT_ST, 0x118)
++REG32(SPI_DMA_INT_CLR, 0x11C)
++REG32(SPI_IN_SUC_EOF_DES_ADDR, 0x124)
++REG32(SPI_OUT_EOF_DES_ADDR, 0x134)
+ REG32(SPI_EXT0, 0xF0)
+ REG32(SPI_EXT1, 0xF4)
+ REG32(SPI_EXT2, 0xF8)
 diff --git a/include/hw/ssi/esp32s3_gpspi.h b/include/hw/ssi/esp32s3_gpspi.h
 new file mode 100644
 index 0000000..df5edee

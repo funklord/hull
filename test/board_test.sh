@@ -630,6 +630,47 @@ open(sys.argv[2], "wb").write(d)' "$root/mp.fw" "$root/mpf.fw"
 		  grep -aq 'ran away, 20 pages from' "$root/mpf.out" &&
 		  grep -aq 'block 600 came up with 4 of 4 bits flipped' "$root/mpf.out"; } ||
 			fail "an ESP32's flash with a worn sector and lost bits, as MicroPython reads it" "$said"
+		# A W25N01GV SPI NAND on its SPI2, (nand ...), as ESP-IDF's
+		# spi_nand_flash works it: block 3 marked bad by its factory, block 6's
+		# first page programmed and come up a bit short, which its ECC
+		# corrects, block 7 all programmed and 400 bits short, more than one
+		# in a sector of most pages, which it cannot.
+		python3 -I -c '
+import sys
+page = 2112; block = 64 * page
+d = bytearray(b"\xff" * (1024 * block))
+d[6 * block:6 * block + 2048] = bytes(2048)
+d[7 * block:8 * block] = bytes(block)
+open(sys.argv[1], "wb").write(d)' "$root/nand.img"
+		printf '(machine (backend pc) (hostname "mpn") (source "image:./mp.fw") (tuning (pc (machine esp32-devkitc) (icount 3) (seed 1) (nand (image "./nand.img") (bad 3) (flips 6x1 7x400)))))\n' \
+			> "$root/mpn.conf"
+		(cd "$root" && XDG_RUNTIME_DIR=$root/run-lora XDG_DATA_HOME=$root/data HULL_ESP_LORA_QEMU=$LORA_QEMU \
+			exec timeout -k 2 200 "$hull" run -f "$root/mpn.conf" > "$root/mpn.out" 2>&1) &
+		runner=$!
+		tries=0
+		until grep -aq 'MicroPython v' "$root/mpn.out" 2> /dev/null || [ "$tries" -ge 120 ]; do
+			tries=$((tries + 1))
+			sleep 0.5
+		done
+		sleep 2
+		said=$(XDG_RUNTIME_DIR=$root/run-lora timeout 150 python3 -I "$(cd "$(dirname "$0")" && pwd)/board/mp_nand.py" \
+			"$hull" mpn "$root/mpn.out" 3 6 7 2>&1)
+		XDG_RUNTIME_DIR=$root/run-lora timeout 30 "$hull" stop mpn > /dev/null 2>&1
+		wait "$runner"
+		rm -f "$root/nand.img"
+		cases=$((cases + 1))
+		failed=$(printf '%s\n' "$said" | sed -n 's/^failed \([0-9]*\) \([0-9]*\)$/\1 \2/p')
+		{ printf '%s\n' "$said" | grep -qx 'id efaa21 124 24' &&
+		  printf '%s\n' "$said" | grep -qx 'locked 4' &&
+		  printf '%s\n' "$said" | grep -qx 'bad 0000' &&
+		  printf '%s\n' "$said" | grep -qx 'written 0 0 0 True' &&
+		  printf '%s\n' "$said" | grep -qx 'corrected 16 True' &&
+		  [ "${failed%% *}" -ge 30 ] 2> /dev/null && [ "${failed#* }" -ge 1 ] &&
+		  [ $((${failed%% *} + ${failed#* })) -le 64 ] &&
+		  printf '%s\n' "$said" | grep -qx 'bad erase 4' &&
+		  printf '%s\n' "$said" | grep -qx 'unchecked 0 False' &&
+		  grep -aq 'w25n01gv: 1 blocks marked bad by the factory' "$root/mpn.out"; } ||
+			fail "an ESP32's W25N01GV NAND, its bad block, its ECC and its lost bits, as MicroPython reads them" "$said"
 		# A dip of its supply, `supply dip`: with ESP-IDF's brown-out
 		# detector on, as its bootloader sets it, the board resets and its
 		# ROM says why; with it off, as a battery unit has it, nothing catches
