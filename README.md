@@ -1141,6 +1141,10 @@ tar -cf - . | hull -H ssh://nas exec there -- sh -c 'tar -oxf - -C /home/src && 
 wait $!
 ```
 
+With `(stdin true)` in the machine the tree goes in by the run itself,
+`tar -cf - . | hull -H ssh://nas run -f run.conf`, its command `/bin/sh -c`
+`"tar -oxf - -C /home/src && cd /home/src && make check"`.
+
 The command's output, errors and status are `hull run`'s here, and where
 `hull run` is killed the machine there goes with it.
 

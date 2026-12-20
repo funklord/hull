@@ -83,6 +83,7 @@ struct hull_machine {
 	char             init[256];  /* (init PATH), or "" */
 	char             id[80];     /* the container, once created */
 	int              attach;     /* the attach stream, once started */
+	int           takes_input; /* (stdin true) */
 	pthread_t        reader;
 	int              started;
 	pthread_mutex_t  lock;
@@ -1429,6 +1430,12 @@ static const char *build(hull_machine *m, const hull_sexpr_doc *doc,
 		add_text(&body, ",\"WorkingDir\":");
 		add_json(&body, value);
 		free(value);
+	}
+	if ((m->takes_input = hull_access_true(doc, machine, "stdin")) != 0) {
+		if (m->init[0] != '\0')
+			return "(stdin true) and (init ...) do not go together on docker: a container's stdin "
+			       "is its PID 1's, the init";
+		add_text(&body, ",\"AttachStdin\":true,\"OpenStdin\":true,\"StdinOnce\":true");
 	}
 	if ((value = hull_access_value(doc, machine, "hostname")) != NULL) {
 		add_text(&body, ",\"Hostname\":");
@@ -3993,7 +4000,8 @@ static hull_status docker_start(hull_core *core, hull_machine *m, hull_error *er
 	if (m->started)
 		return fail(error, HULL_ERR_BUSY, "the machine has been started already");
 	m->attach = dial();
-	snprintf(path, sizeof path, "/containers/%s/attach?stream=1&stdout=1&stderr=1", m->id);
+	snprintf(path, sizeof path, "/containers/%s/attach?stream=1&stdout=1&stderr=1%s", m->id,
+	         m->takes_input ? "&stdin=1" : "");
 	if (m->attach < 0 ||
 	    send_request(m->attach, "POST", path, NULL,
 	                 "Connection: Upgrade\r\nUpgrade: tcp\r\n") != 0)
@@ -4199,6 +4207,7 @@ struct hull_stream {
 	pthread_mutex_t lock;
 	int           tty;     /* on a terminal: one raw stream, not frames */
 	int           dialed;  /* a connection to a port of the container's: raw */
+	int           workload; /* the container's own stdin, on the attach its output comes by */
 	/* (tree true): the container's export, filtered by `writer` into
 	 * `tree_to`, the other end of `socket`; its failure, said at the end. */
 	int           tree;
@@ -4633,9 +4642,35 @@ static hull_status docker_signal(hull_core *core, hull_machine *m, hull_stream *
 }
 
 /* End the command if it runs, then wait for its stream and free it. */
+static hull_status docker_workload_input(hull_core *core, hull_machine *m, hull_stream **out,
+                                         hull_error *error)
+{
+	hull_stream *st;
+
+	if (!m->takes_input || m->attach < 0)
+		return fail(error, HULL_ERR_UNSUPPORTED, "the machine has no (stdin true)");
+	if ((st = calloc(1u, sizeof *st)) == NULL ||
+	    (st->socket = fcntl(m->attach, F_DUPFD_CLOEXEC, 0)) < 0) {
+		free(st);
+		return fail(error, HULL_ERR_INTERNAL, "out of memory");
+	}
+	st->machine  = m;
+	st->core     = core;
+	st->workload = 1;
+	pthread_mutex_init(&st->lock, NULL);
+	*out = st;
+	return HULL_OK;
+}
+
 static hull_status docker_stream_close(hull_core *core, hull_stream *st, hull_error *error)
 {
 	docker_stream_eof(core, st, error);
+	if (st->workload) {
+		close(st->socket);
+		pthread_mutex_destroy(&st->lock);
+		free(st);
+		return HULL_OK;
+	}
 	if (!st->dialed && !st->tree)
 		signal_exec(st, SIGKILL);
 	shutdown(st->socket, SHUT_RDWR);
@@ -4665,6 +4700,7 @@ static const hull_cap_entry entries[] = {
 	{ "workdir",            HULL_SUP_NATIVE,   NULL, NULL },
 	{ "user",               HULL_SUP_NATIVE,   NULL, NULL },
 	{ "stop_signal",        HULL_SUP_NATIVE,   NULL, NULL },
+	{ "stdin",              HULL_SUP_NATIVE,   NULL, NULL },
 	{ "stop_grace",         HULL_SUP_NATIVE,   NULL, NULL },
 	{ "shm_size",           HULL_SUP_NATIVE,   NULL, NULL },
 	{ "hosts",              HULL_SUP_NATIVE,   NULL, NULL },
@@ -4977,6 +5013,7 @@ static const hull_engine_ops ops = {
 	.stats        = docker_stats,
 	.gc           = docker_gc,
 	.dial         = docker_dial,
+	.workload_input = docker_workload_input,
 	.pause        = docker_pause,
 };
 

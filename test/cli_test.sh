@@ -1812,6 +1812,41 @@ if grep -q "^$(id -un):" /etc/subuid 2> /dev/null; then
 	wait "$statsu"
 fi
 
+# (stdin true): the run's stdin is the command's, whole, its end with it;
+# held back while the command reads nothing; and a command that ends with
+# none of it read ends the run. Without the word it is empty, as ever.
+head -c 3000000 /dev/urandom > "$root/noise"
+whole=$(/bin/sh -c 'exec "$0" count < "$1"' "$root/rootfs/probe" "$root/noise")
+conf fed '(command "/probe" "count")' '(hostname "fed") (stdin true)'
+cases=$((cases + 1))
+out=$(cd / && timeout 60 "$hull_abs" run -f "$root/fed.conf" < "$root/noise" 2> /dev/null)
+[ -n "$whole" ] && [ "$out" = "$whole" ] || fail "3 MB of a run's stdin, wanted '$whole'" "$out"
+cases=$((cases + 1))
+out=$(cd / && timeout 60 "$hull_abs" run -f "$root/fed.conf" < /dev/null 2> /dev/null)
+case $out in
+'bytes=0 '*) ;;
+*) fail "a run's empty stdin" "$out" ;;
+esac
+conf unfed '(command "/probe" "count")' '(hostname "unfed")'
+cases=$((cases + 1))
+out=$(cd / && timeout 60 "$hull_abs" run -f "$root/unfed.conf" < "$root/noise" 2> /dev/null)
+case $out in
+'bytes=0 '*) ;;
+*) fail "a run with no (stdin true) was given its stdin" "$out" ;;
+esac
+conf deaf '(command "/probe" "say" "done" "exit" "6")' '(hostname "deaf") (stdin true)'
+cases=$((cases + 1))
+out=$(cd / && yes | (timeout 30 "$hull_abs" run -f "$root/deaf.conf" 2> /dev/null; echo "ended $?"))
+[ "$out" = 'done
+ended 6' ] || fail "a command that reads none of its stdin ends the run" "$out"
+# One stdin is not every machine's: in a file run whole each has none.
+printf '(machines (one (source "dir:./rootfs") (stdin true) (command "/probe" "count")) (two (source "dir:./rootfs") (stdin true) (command "/probe" "count")))\n' \
+	> "$root/feds.conf"
+cases=$((cases + 1))
+out=$(cd / && timeout 60 "$hull_abs" run -f "$root/feds.conf" < "$root/noise" 2> /dev/null | grep -c 'bytes=0 ')
+[ "$out" = 2 ] || fail "two machines that each want the one stdin, wanted two with none" "$out"
+rm -f "$root/noise"
+
 # An overlay: the directory beneath, what the machine writes in a tmpfs
 # above, in the machine's own mount namespace. / keeps the directory's
 # mode, as in place; a write and a removal are the machine's, and the

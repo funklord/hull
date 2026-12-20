@@ -238,6 +238,8 @@ struct slot {
  * pointer freed by stream_close() is never mistaken for a new one. */
 typedef struct exec_entry {
 	int          used;
+	int          workload; /* no command: the stdin of its machine's workload, on the run's
+	                          channel, whose output and end are the machine's to say */
 	int          closed;  /* stream_close() done; waiting for the exit */
 	int          tell;    /* closed by its machine's end: the exit is still the
 	                         frontend's to hear */
@@ -733,6 +735,12 @@ static void close_exec(exec_entry *x)
 	pthread_mutex_destroy(&x->lock);
 	free(x->input);
 	x->input = NULL;
+	/* No exit of its own is to come. */
+	if (x->workload) {
+		pthread_mutex_lock(&flow_lock);
+		x->used = 0;
+		pthread_mutex_unlock(&flow_lock);
+	}
 }
 
 /* The writer: the ring to the command, then its end. */
@@ -784,6 +792,68 @@ static void *write_input(void *arg)
 }
 
 /* --- machines ------------------------------------------------------------ */
+
+/* The thread that writes what comes for the entry's stream; 0, or -1 with
+ * the stream closed and the entry free. */
+static int begin_input(exec_entry *x)
+{
+	hull_error error = { .struct_size = sizeof error };
+
+	x->credit = INPUT_WINDOW;
+	x->input  = malloc(INPUT_WINDOW);
+	pthread_mutex_init(&x->lock, NULL);
+	pthread_cond_init(&x->more, NULL);
+	if (x->input != NULL && pthread_create(&x->writer, NULL, write_input, x) == 0)
+		return 0;
+	/* A reader waiting for credit is let go first, as close_exec()
+	 * lets it, since stream_close() waits for it. */
+	pthread_mutex_lock(&flow_lock);
+	x->output_open = 0;
+	pthread_cond_broadcast(&flow_room);
+	pthread_mutex_unlock(&flow_lock);
+	x->machine->engine->ops->stream_close(&x->machine->core, x->stream, &error);
+	pthread_cond_destroy(&x->more);
+	pthread_mutex_destroy(&x->lock);
+	free(x->input);
+	pthread_mutex_lock(&flow_lock);
+	*x = (exec_entry){ 0 };
+	pthread_mutex_unlock(&flow_lock);
+	return -1;
+}
+
+static int takes_input(const hull_engine_ops *ops)
+{
+	return ops->struct_size >= offsetof(hull_engine_ops, workload_input) + sizeof ops->workload_input &&
+	       ops->workload_input != NULL && ops->stream_write != NULL && ops->stream_eof != NULL &&
+	       ops->stream_close != NULL;
+}
+
+/* A run's own stdin for its machine, where its spec says (stdin true): an
+ * entry on the run's channel, which takes `data` and `eof` as an exec's
+ * does. NULL, or why not: the machine runs on, its input ended. */
+static const char *open_workload(client *c, uint32_t ch, slot *s)
+{
+	static char why[300];
+	hull_error  error = { .struct_size = sizeof error };
+	exec_entry *x = NULL;
+
+	for (unsigned i = 0u; i < MAX_EXECS && x == NULL; i++)
+		if (!execs[i].used)
+			x = &execs[i];
+	if (x == NULL)
+		return "the core runs as many commands as it can";
+	pthread_mutex_lock(&flow_lock);
+	*x = (exec_entry){ .used = 1, .workload = 1, .client = c, .ch = ch, .machine = s };
+	pthread_mutex_unlock(&flow_lock);
+	if (s->engine->ops->workload_input(&s->core, s->handle, &x->stream, &error) != HULL_OK) {
+		snprintf(why, sizeof why, "%s", error.detail != NULL ? error.detail : "it was refused");
+		pthread_mutex_lock(&flow_lock);
+		*x = (exec_entry){ 0 };
+		pthread_mutex_unlock(&flow_lock);
+		return why;
+	}
+	return begin_input(x) == 0 ? NULL : "the core cannot take it";
+}
 
 static slot *find_machine(const char *id)
 {
@@ -3369,6 +3439,7 @@ static void handle_run(client *c, uint32_t ch, const hull_sexpr_doc *body)
 	int                on_board;
 	unsigned           memory_mib = 0u;
 	unsigned           cpus = 0u;
+	int                wants_input;   /* (stdin true) */
 
 	if (!hull_msg_find(body, "machine", &value) || !hull_msg_string(body, &value, id, sizeof id) ||
 	    !is_label(id)) {
@@ -3396,6 +3467,7 @@ static void handle_run(client *c, uint32_t ch, const hull_sexpr_doc *body)
 		send_error(c, ch, "the plan is not a plan");
 		return;
 	}
+	wants_input = hull_access_true(&plan_doc, &machine, "stdin");
 	/* Its pool's slot, or its place in the pool's line (section 4.12):
 	 * before root mode is asked, so that a run that waits is granted and
 	 * recorded only once its turn comes. */
@@ -3870,6 +3942,14 @@ static void handle_run(client *c, uint32_t ch, const hull_sexpr_doc *body)
 	s->run = hull_runs_begin(s->id, engine->caps->engine_name, s->class_name, &plan_doc, &machine,
 	                         (long)c->pid);
 	send_started(c, ch, s);
+	if (wants_input && takes_input(engine->ops)) {
+		const char *why = open_workload(c, ch, s);
+
+		if (why == NULL)
+			send_credit(c, ch, INPUT_WINDOW);
+		else
+			on_log(NULL, 3, why);
+	}
 	if (moved_from[0] != '\0') {
 		char notice[200];
 		int  n = snprintf(notice, sizeof notice, "hull: %s's address is machine %s's, so it "
@@ -4061,24 +4141,7 @@ static void handle_exec(client *c, uint32_t ch, const hull_sexpr_doc *body, int 
 		send_error(c, ch, error.detail != NULL ? error.detail : "exec failed");
 		return;
 	}
-	x->credit = INPUT_WINDOW;
-	x->input  = malloc(INPUT_WINDOW);
-	pthread_mutex_init(&x->lock, NULL);
-	pthread_cond_init(&x->more, NULL);
-	if (x->input == NULL || pthread_create(&x->writer, NULL, write_input, x) != 0) {
-		/* A reader waiting for credit is let go first, as close_exec()
-		 * lets it, since stream_close() waits for it. */
-		pthread_mutex_lock(&flow_lock);
-		x->output_open = 0;
-		pthread_cond_broadcast(&flow_room);
-		pthread_mutex_unlock(&flow_lock);
-		s->engine->ops->stream_close(&s->core, stream, &error);
-		pthread_cond_destroy(&x->more);
-		pthread_mutex_destroy(&x->lock);
-		free(x->input);
-		pthread_mutex_lock(&flow_lock);
-		*x = (exec_entry){ 0 };
-		pthread_mutex_unlock(&flow_lock);
+	if (begin_input(x) != 0) {
 		send_error(c, ch, "the core cannot take the command's input");
 		return;
 	}
@@ -4175,7 +4238,9 @@ static void give_credit(void)
 		x->written = 0u;
 		input_closed = x->input_closed;
 		pthread_mutex_unlock(&x->lock);
-		if (input_closed && !x->told_closed) {
+		/* A workload's closed stdin is its own affair, as a pipe's: an error
+		 * on a run's channel is the run's end. */
+		if (input_closed && !x->told_closed && !x->workload) {
 			x->told_closed = 1;
 			send_error(x->client, x->ch, "the command's input has closed");
 		}
@@ -4218,7 +4283,7 @@ static void handle_control(client *c, uint32_t ch, const hull_sexpr_doc *body, i
 	const hull_engine_ops *ops;
 	hull_status     status;
 
-	if (x == NULL) {
+	if (x == NULL || x->workload) {
 		send_error(c, ch, "no command on that channel");
 		return;
 	}

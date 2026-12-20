@@ -167,6 +167,9 @@ struct hull_machine {
 	int              overlay;      /* (mutable overlay): the share is read-only */
 	int              block_root;   /* (projection block): the root a disk image of the tree */
 	int              writeback;    /* (writeback sync-on-stop): its tree the directory's again */
+	int              takes_input;  /* (stdin true) */
+	hull_stream     *input;        /* (stdin true): the workload's stdin, on channel 0; made
+	                                * before the workload is, whose credit for it comes at once */
 	int              sleep;        /* (sleep true): the guest may suspend, ACPI S3 and s2idle */
 	int              wake_lan;     /* (wake lan): once off, a magic packet powers it on */
 	int              wake_rtc;     /* (wake rtc): once off, its clock's alarm does */
@@ -398,6 +401,8 @@ static int monitor_say(hull_machine *m, const char *command, char *line, size_t 
 static void audio_begins(hull_machine *m);
 static void audio_ends(hull_machine *m);
 static void kill_qemu(hull_machine *m);
+static hull_stream *input_stream(hull_machine *m, hull_core *core);
+static hull_status qemu_stream_close(hull_core *core, hull_stream *st, hull_error *error);
 static const char *start_redirects(hull_machine *m);
 static int has_vhost(const hull_machine *m);
 static void start_forwarder(hull_machine *m);
@@ -1090,6 +1095,7 @@ static const char *read_wake(hull_machine *m, const hull_sexpr_doc *doc,
 static const char *read_sleep(hull_machine *m, const hull_sexpr_doc *doc,
                               const hull_sexpr_form *machine)
 {
+	m->takes_input = hull_access_true(doc, machine, "stdin");
 	m->sleep = hull_access_true(doc, machine, "sleep");
 	if (!m->sleep)
 		return NULL;
@@ -5217,6 +5223,9 @@ boot:
 			pthread_mutex_unlock(&m->lock);
 			if (!taken)
 				for_stream(m, &body, number);
+		} else if (m->input != NULL && (hull_msg_is(&body, "credit") || hull_msg_is(&body, "eof"))) {
+			/* The workload's stdin, on its own channel. */
+			for_stream(m, &body, 0);
 		} else if (hull_msg_is(&body, "data")) {
 			hull_sexpr_form buf;
 			hull_sexpr_form fd;
@@ -6205,6 +6214,8 @@ static hull_status qemu_start(hull_core *core, hull_machine *m, hull_error *erro
 	int            share_modules = 0; /* the guest is given them, in /lib/modules */
 	int            fd = -1;
 
+	if (m->takes_input && m->input == NULL && (m->input = input_stream(m, core)) == NULL)
+		return fail(error, HULL_ERR_INTERNAL, "out of memory");
 	if (m->started || m->qemu > 0)
 		return fail(error, HULL_ERR_BUSY, "the machine has been started already");
 	if (m->hosted)
@@ -6899,6 +6910,8 @@ static hull_status qemu_stop(hull_core *core, hull_machine *m, int timeout_ms, h
 
 static hull_status qemu_destroy(hull_core *core, hull_machine *m, hull_error *error)
 {
+	if (m->input != NULL)
+		qemu_stream_close(core, m->input, error);
 	if (m->started) {
 		qemu_stop(core, m, 0, error);
 		pthread_join(m->reader, NULL);
@@ -7117,6 +7130,22 @@ static hull_stream *new_stream(hull_machine *m, hull_core *core, hull_status *wh
 	return st;
 }
 
+/* The workload's stdin, on channel 0: there from before the agent is, as
+ * its first credit comes with the workload's start. */
+static hull_stream *input_stream(hull_machine *m, hull_core *core)
+{
+	hull_status  why;
+	hull_stream *st = new_stream(m, core, &why);
+
+	if (st != NULL) {
+		pthread_mutex_lock(&m->lock);
+		st->ch = 0u;
+		st->answered = 1;
+		pthread_mutex_unlock(&m->lock);
+	}
+	return st;
+}
+
 static void drop_stream(hull_machine *m, hull_stream *st)
 {
 	pthread_mutex_lock(&m->lock);
@@ -7302,6 +7331,16 @@ static hull_status qemu_stream_eof(hull_core *core, hull_stream *st, hull_error 
 	return HULL_OK;
 }
 
+static hull_status qemu_workload_input(hull_core *core, hull_machine *m, hull_stream **out,
+                                       hull_error *error)
+{
+	(void)core;
+	if (m->input == NULL)
+		return fail(error, HULL_ERR_UNSUPPORTED, "the machine has no (stdin true)");
+	*out = m->input;
+	return HULL_OK;
+}
+
 static hull_status qemu_resize(hull_core *core, hull_stream *st, int rows, int cols,
                                hull_error *error)
 {
@@ -7331,6 +7370,15 @@ static hull_status qemu_stream_close(hull_core *core, hull_stream *st, hull_erro
 	int           over;
 
 	qemu_stream_eof(core, st, error);
+	if (st->ch == 0u) {
+		/* The workload's stdin: ended, and the workload goes on. */
+		pthread_mutex_lock(&m->lock);
+		m->input = NULL;
+		pthread_mutex_unlock(&m->lock);
+		drop_stream(m, st);
+		free_stream(st);
+		return HULL_OK;
+	}
 	pthread_mutex_lock(&m->lock);
 	over = st->exited || st->lost;
 	pthread_mutex_unlock(&m->lock);
@@ -7743,6 +7791,7 @@ static const hull_cap_entry entries[] = {
 	{ "workdir",            HULL_SUP_NATIVE,   NULL, NULL },
 	{ "user",               HULL_SUP_NATIVE,   NULL, NULL },
 	{ "stop_signal",        HULL_SUP_NATIVE,   NULL, NULL },
+	{ "stdin",              HULL_SUP_NATIVE,   NULL, NULL },
 	{ "stop_grace",         HULL_SUP_NATIVE,   NULL, NULL },
 	{ "shm_size",           HULL_SUP_NATIVE,   NULL, NULL },
 	{ "hosts",              HULL_SUP_NATIVE,   NULL, NULL },
@@ -8150,6 +8199,7 @@ static const hull_engine_ops ops = {
 	.wake         = qemu_wake,
 	.magic        = qemu_magic,
 	.power_cut    = qemu_power_cut,
+	.workload_input = qemu_workload_input,
 };
 
 static const hull_engine engine = {
@@ -8236,6 +8286,7 @@ static const hull_cap_entry vbox_entries[] = {
 	{ "workdir",            HULL_SUP_NATIVE, NULL, NULL },
 	{ "user",               HULL_SUP_NATIVE, NULL, NULL },
 	{ "stop_signal",        HULL_SUP_NATIVE, NULL, NULL },
+	{ "stdin",              HULL_SUP_NATIVE, NULL, NULL },
 	{ "stop_grace",         HULL_SUP_NATIVE, NULL, NULL },
 	{ "shm_size",           HULL_SUP_NATIVE, NULL, NULL },
 	{ "hosts",              HULL_SUP_NATIVE, NULL, NULL },
@@ -8317,6 +8368,7 @@ static const hull_engine_ops vbox_ops = {
 	.stats        = qemu_stats,
 	.guest_stats  = qemu_guest_stats,
 	.dial         = qemu_dial,
+	.workload_input = qemu_workload_input,
 };
 
 static const hull_engine vbox_engine = {

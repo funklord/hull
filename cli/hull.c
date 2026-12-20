@@ -2565,9 +2565,44 @@ static void write_all(int fd, const uint8_t *data, size_t n)
  * turned into the status `run` exits with. `stop_id`, when set, is the
  * machine a SIGINT or SIGTERM stops. Returns the status, 0 for a plain
  * end, or 125 for an error, which is printed. */
+/* `hull run` of a machine whose spec says (stdin true): this process's
+ * stdin is the machine's command's. */
+static int run_gives_input;
+
+/* A read of stdin, `credit` bytes at most, sent on the run's channel, or
+ * its end; 0 where the core has gone. */
+static int give_input(int fd, uint32_t ch, size_t *credit, int *open)
+{
+	uint8_t  chunk[16384];
+	hull_msg m = { 0 };
+	int      sent;
+	ssize_t  n = read(0, chunk, *credit < sizeof chunk ? *credit : sizeof chunk);
+
+	if (n < 0 && (errno == EINTR || errno == EAGAIN))
+		return 1;
+	if (n > 0) {
+		*credit -= (size_t)n;
+		hull_msg_raw(&m, "(4:data(3:buf");
+		hull_msg_atom(&m, chunk, (size_t)n);
+		hull_msg_raw(&m, ")");
+		hull_msg_channel(&m, ch);
+		hull_msg_raw(&m, "(2:fd1:0))");
+	} else {
+		*open = 0;
+		hull_msg_raw(&m, "(3:eof");
+		hull_msg_channel(&m, ch);
+		hull_msg_raw(&m, ")");
+	}
+	sent = hull_wire_send(fd, &m) == 0;
+	hull_msg_free(&m);
+	return sent;
+}
+
 static int follow_held(hull_wire *wire, uint32_t ch, const char *stop_id, const sigset_t *waiting)
 {
-	int stopping = 0;
+	int    stopping = 0;
+	int    input_open = run_gives_input;
+	size_t credit = 0u;   /* stdin the core will take now */
 
 	for (;;) {
 		hull_sexpr_doc   body;
@@ -2581,9 +2616,16 @@ static int follow_held(hull_wire *wire, uint32_t ch, const char *stop_id, const 
 		}
 		status = hull_wire_next(wire, &body);
 		if (status == HULL_WIRE_WAIT) {
-			struct pollfd ready = { wire->fd, POLLIN, 0 };
+			struct pollfd ready[2] = { { wire->fd, POLLIN, 0 }, { 0, POLLIN, 0 } };
 
-			if (ppoll(&ready, 1u, NULL, waiting) < 0 && errno == EINTR)
+			/* Read only while the core will take it, so a command that does
+			 * not read holds whoever writes back, as a pipe would. */
+			if (ppoll(ready, input_open && credit > 0u ? 2u : 1u, NULL, waiting) < 0 &&
+			    errno == EINTR)
+				continue;
+			if (ready[1].revents != 0 && input_open)
+				give_input(wire->fd, ch, &credit, &input_open);
+			if (ready[0].revents == 0)
 				continue;
 			status = hull_wire_fill(wire);
 			if (status == HULL_WIRE_OK || status == HULL_WIRE_WAIT)
@@ -2610,6 +2652,12 @@ static int follow_held(hull_wire *wire, uint32_t ch, const char *stop_id, const 
 			if (hull_msg_find(&body, "buf", &buf) && hull_msg_find(&body, "fd", &fd))
 				write_all(hull_sexpr_is(&body, &fd, "2") ? 2 : 1, body.data + buf.content,
 				          buf.content_length);
+		} else if (hull_msg_is(&body, "credit")) {
+			long long bytes = 0;
+
+			if (hull_msg_find(&body, "bytes", &value) && hull_msg_long(&body, &value, &bytes) &&
+			    bytes > 0)
+				credit += (size_t)bytes;
 		} else if (hull_msg_is(&body, "lost")) {
 			long long bytes = 0;
 
@@ -4203,6 +4251,16 @@ static int run_all(options *o, const hull_registry *registry, hull_spec *spec, u
 			if (hull_msg_find(&body, "buf", &buf) && hull_msg_find(&body, "fd", &fd))
 				member_write(m, width, hull_sexpr_is(&body, &fd, "2") ? 2 : 1,
 				             body.data + buf.content, buf.content_length, 0);
+		} else if (hull_msg_is(&body, "credit")) {
+			hull_msg eof = { 0 };
+
+			/* (stdin true) of one among many, which one stdin cannot be
+			 * every machine's: ended at once, as with no such word. */
+			hull_msg_raw(&eof, "(3:eof");
+			hull_msg_channel(&eof, (uint32_t)channel);
+			hull_msg_raw(&eof, ")");
+			hull_wire_send(wire.fd, &eof);
+			hull_msg_free(&eof);
 		} else if (hull_msg_is(&body, "lost")) {
 			long long bytes = 0;
 
@@ -4410,6 +4468,15 @@ static int run(options *o, const hull_registry *registry, const char *name)
 		        "no such machine in (machines ...)" :
 		        name != NULL ? "a single machine takes no name" : "there is no machine to run");
 		return 125;
+	}
+	{
+		hull_sexpr_form entry;
+		hull_sexpr_form word;
+
+		run_gives_input = hull_spec_find(&spec, &machine, "stdin", &entry) &&
+		                  hull_sexpr_child(&spec.doc, &entry, &word) &&
+		                  hull_sexpr_next(&spec.doc, &word, &word) &&
+		                  hull_sexpr_is(&spec.doc, &word, "true");
 	}
 	status = draw_names(o, &spec, &names);
 	if (status == 0)

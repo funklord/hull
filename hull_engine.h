@@ -285,6 +285,14 @@ typedef struct hull_engine_ops {
 	 * that runs. NULL where an engine has no machine that powers off and
 	 * on. Appended (rule 4). */
 	void (*magic)(hull_core*, hull_machine*, const unsigned char mac[6]);
+
+	/* The workload's own stdin, of a machine whose spec says
+	 * `(stdin true)`, once start() has returned: a stream that takes
+	 * stream_write and stream_eof as an exec's does, says nothing on
+	 * host_ops, its end among that, and is freed by stream_close, which
+	 * ends the input and not the workload. Asked for once. NULL where an
+	 * engine's workload has none. Appended (rule 4). */
+	hull_status (*workload_input)(hull_core*, hull_machine*, hull_stream**, hull_error*);
 } hull_engine_ops;
 
 /* ---- Registration --------------------------------------------------------

@@ -754,6 +754,17 @@ cases=$((cases + 1))
 # CPU and 300 of a child it reaped, 32 MiB touched and 4 MiB written and
 # synced, then 400 ms and 4 MiB more in an exec, which containerd's shim
 # reaps and only docker's cgroup figures still count.
+# (stdin true): the run's stdin is the container's, whole and ended.
+head -c 3000000 /dev/urandom > "$root/noise"
+whole=$(/bin/sh -c 'exec "$0" count < "$1"' "$root/rootfs/probe" "$root/noise")
+printf '(machine (source "dir:./rootfs") (mutable overlay) (backend docker) (hostname "dfed") (stdin true) (command "/probe" "count"))\n' \
+	> "$root/fed.conf"
+cases=$((cases + 2))
+out=$(cd / && timeout 120 "$hull" run -f "$root/fed.conf" < "$root/noise" 2>&1)
+printf '%s\n' "$out" | grep -qxF -- "${whole:-nothing}" || fail "3 MB of a container's run's stdin, wanted '$whole'" "$out"
+out=$(cd / && timeout 120 "$hull" run -f "$root/fed.conf" < /dev/null 2>&1)
+printf '%s\n' "$out" | grep -q '^bytes=0 ' || fail "a container's run's empty stdin" "$out"
+rm -f "$root/noise"
 printf '(machine (source "dir:./rootfs") (mutable overlay) (backend docker) (hostname "dtest") %s)\n' \
 	'(command "/probe" "spin" "300" "reap" "300" "hold" "32" "fill" "/srv/filled" "4" "trap")' \
 	> "$root/statsd.conf"

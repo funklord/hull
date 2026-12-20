@@ -180,6 +180,7 @@ static int      keep_;
 static uint8_t  token_[TOKEN_MAX];
 static size_t   token_length;
 static int      believed = 1;    /* the host may do more than hello and resume */
+static int      takes_input;     /* (stdin true): channel 0 carries the workload's stdin too */
 static int      awaiting;        /* the workload ended with no host to tell */
 static uint8_t *held;            /* records: fd, a u32 length, the bytes */
 static size_t   held_length;
@@ -1738,6 +1739,7 @@ static const char *apply(const hull_sexpr_doc *doc, const hull_sexpr_form *machi
 		char *disconnect = hull_access_value(doc, machine, "on_disconnect");
 
 		keep_ = disconnect != NULL && strcmp(disconnect, "keep") == 0;
+		takes_input = hull_access_true(doc, machine, "stdin");
 		free(disconnect);
 	}
 	if (hull_access_find(doc, machine, "security", &security)) {
@@ -2491,7 +2493,7 @@ static const char *start(void)
 		return reason;
 	if (ssh_enabled)
 		start_sshd();
-	return spawn(0u, argv_, workdir, NULL, NULL, 0);
+	return spawn(0u, argv_, workdir, NULL, NULL, takes_input);
 }
 
 static const struct {
@@ -3000,7 +3002,7 @@ static void handle(const hull_sexpr_doc *body)
 		hull_sexpr_form buf;
 
 		hull_msg_find(body, "buf", &buf);
-		if (c == NULL || ch == 0) {
+		if (c == NULL || (ch == 0 && !takes_input)) {
 			send_error((uint32_t)ch, "no such channel");
 		} else if (c->datagram) {
 			/* Sent whole or dropped, as udp is. */
@@ -3020,7 +3022,7 @@ static void handle(const hull_sexpr_doc *body)
 	} else if (hull_msg_is(body, "eof")) {
 		channel *c = channel_of((uint32_t)ch);
 
-		if (c != NULL && ch != 0 && !c->datagram) {
+		if (c != NULL && (ch != 0 || takes_input) && !c->datagram) {
 			c->input_ended = 1;
 			feed(c);
 		}

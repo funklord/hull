@@ -177,6 +177,8 @@ struct hull_machine {
 	pid_t            pid;        /* the machine's init */
 	int              conn;       /* the init's frames, or -1 */
 	int              keep;       /* (on_disconnect keep) */
+	int              takes_input; /* (stdin true) */
+	int              input[2];   /* (stdin true): the workload's, read and write ends; -1 */
 	int              no_network; /* (network none): a namespace with only lo */
 	int              nat;        /* no (network ...): its own namespace, pasta's NAT out */
 	int              bridge;     /* (network bridge): a veth on a host bridge, its core root */
@@ -441,6 +443,8 @@ static void release(hull_machine *m)
 		close(m->pidfd);
 	if (m->conn >= 0)
 		close(m->conn);
+	if (m->input[1] >= 0)
+		close(m->input[1]);
 	for (unsigned i = 0u; m->argv[i] != NULL; i++)
 		free(m->argv[i]);
 	for (unsigned i = 0u; m->envp[i] != NULL; i++)
@@ -623,6 +627,7 @@ static const char *read_plan(hull_machine *m, const hull_sexpr_doc *doc)
 	}
 	m->workdir  = hull_access_value(doc, &machine, "workdir");
 	m->hostname = hull_access_value(doc, &machine, "hostname");
+	m->takes_input = hull_access_true(doc, &machine, "stdin");
 	m->init = hull_access_value(doc, &machine, "init");
 	m->user = hull_access_value(doc, &machine, "user");
 	{
@@ -2494,8 +2499,11 @@ static void run_init(const hull_machine *m, uid_t uid, gid_t gid, int conn, int 
 	if (null < 0 || dup2(null, 0) < 0 || dup2(null, 1) < 0 || dup2(null, 2) < 0)
 		child_fail(report, "stdio");
 	{
-		int      keep[4u + MAX_SEGMENTS] = { report, conn, mapped };
+		int      keep[5u + MAX_SEGMENTS] = { report, conn, mapped };
 		unsigned n = 3u;
+
+		if (m->input[0] >= 0)
+			keep[n++] = m->input[0];
 
 		if (dir_fd >= 0)
 			keep[n++] = dir_fd;
@@ -3056,11 +3064,14 @@ static void run_init(const hull_machine *m, uid_t uid, gid_t gid, int conn, int 
 			sigaction(forwarded[i], &action, NULL);
 		sigaction(SIGCHLD, &action, NULL);
 		sigaction(SIGPIPE, &action, NULL);
-		if (setsid() < 0 || dup2(out[1], 1) < 0 || dup2(err[1], 2) < 0)
+		if (setsid() < 0 || (m->input[0] >= 0 && dup2(m->input[0], 0) < 0) ||
+		    dup2(out[1], 1) < 0 || dup2(err[1], 2) < 0)
 			child_fail(report, "the workload's stdio");
 		hull_access_execute((char *const *)m->argv, as_user(m, report));
 		child_fail(report, m->argv[0]);
 	}
+	if (m->input[0] >= 0)
+		close(m->input[0]);
 	/* The engine reads `report` to its end: this copy, and the workload's
 	 * once it execs. */
 	close(report);
@@ -3837,6 +3848,7 @@ static hull_status chroot_create(hull_core *core, hull_buf plan, hull_machine **
 		return fail(error, HULL_ERR_INTERNAL, "out of memory");
 	m->core  = core;
 	m->conn  = -1;
+	m->input[0] = m->input[1] = -1;
 	m->usb_netlink = -1;
 	m->pidfd = -1;
 	for (unsigned i = 0u; i < MAX_SEGMENTS; i++)
@@ -3994,7 +4006,8 @@ static hull_status chroot_start(hull_core *core, hull_machine *m, hull_error *er
 		}
 	}
 	if (socketpair(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0, pair) != 0 ||
-	    pipe2(report, O_CLOEXEC) != 0 || pipe2(mapped, O_CLOEXEC) != 0) {
+	    pipe2(report, O_CLOEXEC) != 0 || pipe2(mapped, O_CLOEXEC) != 0 ||
+	    (m->takes_input && pipe2(m->input, O_CLOEXEC) != 0)) {
 		if (dir_fd >= 0)
 			close(dir_fd);
 		return fail(error, HULL_ERR_RUNTIME, "pipe");
@@ -4016,6 +4029,11 @@ static hull_status chroot_start(hull_core *core, hull_machine *m, hull_error *er
 	close(pair[1]);
 	close(report[1]);
 	close(mapped[0]);
+	if (m->input[0] >= 0) {
+		close(m->input[0]);
+		m->input[0] = -1;
+		fcntl(m->input[1], F_SETFL, O_NONBLOCK);
+	}
 	for (unsigned i = 0u; i < m->segment_count; i++) {
 		close(m->segment_fd[i]);
 		m->segment_fd[i] = -1;
@@ -4402,6 +4420,7 @@ static hull_status chroot_adopt(hull_core *core, hull_buf state, hull_machine **
 		return fail(error, HULL_ERR_INTERNAL, "out of memory");
 	m->core  = core;
 	m->conn  = -1;
+	m->input[0] = m->input[1] = -1;
 	m->usb_netlink = -1;
 	m->pid   = (pid_t)pid;
 	m->keep  = 1;
@@ -4499,6 +4518,7 @@ struct hull_stream {
 	int           writing; /* a stream_write() is using `in` */
 	int           ending;  /* stream_eof() has been called */
 	int           dialed;  /* a raw connection to the machine's sshd, no helper */
+	int           workload; /* the workload's stdin alone: no helper, no reader */
 };
 
 static void *read_exec(void *arg)
@@ -5125,6 +5145,26 @@ static hull_status chroot_stream_eof(hull_core *core, hull_stream *st, hull_erro
 	return HULL_OK;
 }
 
+static hull_status chroot_workload_input(hull_core *core, hull_machine *m, hull_stream **out,
+                                         hull_error *error)
+{
+	hull_stream *st;
+
+	if (m->input[1] < 0)
+		return fail(error, HULL_ERR_UNSUPPORTED, "the machine has no (stdin true)");
+	if ((st = calloc(1u, sizeof *st)) == NULL)
+		return fail(error, HULL_ERR_INTERNAL, "out of memory");
+	st->machine  = m;
+	st->core     = core;
+	st->in       = m->input[1];
+	st->out      = st->err = st->tty = st->status = -1;
+	st->workload = 1;
+	m->input[1]  = -1;
+	pthread_mutex_init(&st->lock, NULL);
+	*out = st;
+	return HULL_OK;
+}
+
 static hull_status chroot_resize(hull_core *core, hull_stream *st, int rows, int cols,
                                  hull_error *error)
 {
@@ -5290,6 +5330,11 @@ static hull_status chroot_stats(hull_core *core, hull_machine *m, hull_buf *out,
 static hull_status chroot_stream_close(hull_core *core, hull_stream *st, hull_error *error)
 {
 	chroot_stream_eof(core, st, error);
+	if (st->workload) {
+		pthread_mutex_destroy(&st->lock);
+		free(st);
+		return HULL_OK;
+	}
 	pthread_mutex_lock(&st->lock);
 	if (st->dialed) {
 		/* No helper to signal; wake read_dial, which is reading the socket,
@@ -5339,6 +5384,7 @@ static const hull_cap_entry entries[] = {
 	{ "workdir",                HULL_SUP_NATIVE,   NULL, NULL },
 	{ "user",                   HULL_SUP_NATIVE,   NULL, NULL },
 	{ "stop_signal",            HULL_SUP_NATIVE,   NULL, NULL },
+	{ "stdin",                  HULL_SUP_NATIVE,   NULL, NULL },
 	{ "stop_grace",             HULL_SUP_NATIVE,   NULL, NULL },
 	{ "shm_size",               HULL_SUP_NATIVE,   NULL, NULL },
 	{ "hosts",                  HULL_SUP_NATIVE,   NULL, NULL },
@@ -5476,6 +5522,7 @@ static const hull_engine_ops ops = {
 	.stats        = chroot_stats,
 	.pause        = chroot_pause,
 	.dial         = chroot_dial,
+	.workload_input = chroot_workload_input,
 };
 
 static const hull_engine engine = {

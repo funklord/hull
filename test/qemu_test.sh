@@ -2652,6 +2652,18 @@ took=$(($(date +%s) - started))
 # exec: commands in a running machine, each on a channel of the agent's.
 # The machine sleeps rather than waits, since these take longer than
 # wait's twenty seconds.
+# (stdin true): the run's stdin is the command's, through the agent, whole
+# and ended; more than any buffer between holds, so it goes on credit.
+head -c 3000000 /dev/urandom > "$root/noise"
+whole=$(/bin/sh -c 'exec "$0" count < "$1"' "$root/rootfs/probe" "$root/noise")
+conf fed '(backend vm) (hostname "fed") (stdin true) (command "/probe" "count")'
+cases=$((cases + 2))
+out=$(cd / && timeout 120 "$hull" run -f "$root/fed.conf" < "$root/noise" 2>&1)
+printf '%s\n' "$out" | tr -d '\r' | grep -qxF -- "${whole:-nothing}" || fail "3 MB of a vm's run's stdin, wanted '$whole'" "$out"
+out=$(cd / && timeout 120 "$hull" run -f "$root/fed.conf" < /dev/null 2>&1)
+printf '%s\n' "$out" | grep -q '^bytes=0 ' || fail "a vm's run's empty stdin" "$out"
+rm -f "$root/noise"
+
 conf execd '(backend vm) (hostname "qexec") (env (GREETING "hi")) (command "/probe" "sleep" "120")'
 (cd / && exec timeout -k 2 140 "$hull" run -f "$root/execd.conf" > /dev/null 2>&1) &
 execer=$!

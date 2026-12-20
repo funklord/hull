@@ -1216,6 +1216,8 @@ static const key machine_keys[] = {
 	/* What its sound sources play, logged (section 5.0): last, so that no
 	 * key before it moves. */
 	{ .name = "audio",         .type = RECORD, .record = &audio },
+	/* The run's stdin the command's (section 4.10), after audio. */
+	{ .name = "stdin",         .type = BOOLEAN },
 };
 static hull_spec_status machine_across(walk *w, const hull_sexpr_form *record,
                                        const hull_sexpr_form *found, uint64_t present);
