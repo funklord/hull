@@ -926,6 +926,7 @@ open(sys.argv[2], "wb").write(d + b"\xff" * (4 * 1024 * 1024 - len(d)))' "$c6" "
 		printf '%s\n' "$bus" | grep -q '^wifi is True \[\]' || fail "a C6's WiFi does not start and find nothing" "$bus"
 		printf '%s\n' "$bus" | grep -qx 'clock is 80000000 160000000' || fail "a C6's clock is not what it was set to" "$bus"
 		printf '%s\n' "$bus" | grep -qxF 'i2c found []' || fail "a C6's I2C controller does not scan an empty bus" "$bus"
+		steady=$(XDG_RUNTIME_DIR=$root/run-lora timeout 250 python3 -I "$(cd "$(dirname "$0")" && pwd)/board/mp_adc.py" "$hull" c6mp 2>&1)
 		# Asleep and woken, by the timer and by a pin's EXT1.
 		slept=$(XDG_RUNTIME_DIR=$root/run-lora timeout 200 python3 -I "$(cd "$(dirname "$0")" && pwd)/board/mp_sleep.py" "$hull" c6mp ext1 2>&1)
 		XDG_RUNTIME_DIR=$root/run-lora timeout 30 "$hull" stop c6mp > /dev/null 2>&1
@@ -944,6 +945,16 @@ open(sys.argv[2], "wb").write(d + b"\xff" * (4 * 1024 * 1024 - len(d)))' "$c6" "
 			fail "MicroPython's own image did not start on an ESP32-C6" "$(tail -5 "$root/c6mp.out")"
 		tr -d '\r' < "$root/c6mp.out" | grep -aqx 'read 32776 0' ||
 			fail "a C6's ADC did not read what hull drove its input with" "$pins $(tail -5 "$root/c6mp.out")"
+		# Its ADC sampling by its own timer and the DMA: a ring gone round, its
+		# rate, a sine, and a list that ends.
+		cases=$((cases + 4))
+		f=0x40100100
+		printf '%s\n' "$steady" | grep -qxF "ring is [True, True, True, True] True ['$f', '$f', '$f', '$f'] True" ||
+			fail "a C6's ADC does not fill a ring of blocks by DMA" "$steady"
+		printf '%s\n' "$steady" | grep -q '^rate is True True ' || fail "a C6's ADC does not sample at the rate it was set to" "$steady"
+		printf '%s\n' "$steady" | grep -Eqx 'sine is 100[0-9] (299[0-9]|3000) 5' || fail "a C6's ADC does not read a sine" "$steady"
+		printf '%s\n' "$steady" | grep -qxF "end is ['0x40080080', '0x40080080'] 0x12 True" ||
+			fail "a C6's DMA does not stop at its list's end and say so" "$steady"
 		# A guest's SoftAP reached from the host side, as hal9001 asked: qemu
 		# run bare, its WiFi NIC on a UDP netdev, and the model's host station
 		# (02:53:36:30:00:02) taking a lease from MicroPython's DHCP server on

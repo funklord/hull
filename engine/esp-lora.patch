@@ -1286,8 +1286,111 @@ index 0000000..812496c
 +}
 +
 +type_init(ssd1306_register_types)
+diff --git a/hw/dma/esp32c3_gdma.c b/hw/dma/esp32c3_gdma.c
+index 20bee36..5c8c448 100644
+--- a/hw/dma/esp32c3_gdma.c
++++ b/hw/dma/esp32c3_gdma.c
+@@ -145,8 +145,8 @@ static DmaRegister esp32c3_generic_reg(uint32_t reg)
+ static uint32_t esp32c3_read_int_register(ESP32C3GdmaState *s, hwaddr addr)
+ {
+     /* Check which channel and which direction is being written to */
+-    const uint32_t chan = addr / DMA_DIR_REGS_SIZE;
+-    const uint32_t reg  = addr % DMA_DIR_REGS_SIZE;
++    const uint32_t chan = addr / DMA_INT_CHAN_REGS_SIZE;
++    const uint32_t reg  = addr % DMA_INT_CHAN_REGS_SIZE;
+     const uint32_t generic_reg = esp32c3_generic_int_reg(reg);
+ 
+     uint32_t in_value  = esp_gdma_read_chan_register(&s->parent, ESP_GDMA_IN_IDX, chan, generic_reg);
+@@ -167,12 +167,33 @@ static uint32_t esp32c3_read_chan_register(ESP32C3GdmaState *s, hwaddr addr)
+ }
+ 
+ 
++/* The direction and channel of an interrupt register where they are by
++ * direction, in `dir` and `chan`. */
++static DmaRegister esp32c3_int_by_direction(hwaddr addr, uint32_t *dir, uint32_t *chan)
++{
++    const uint32_t index = addr / DMA_INT_CHAN_REGS_SIZE;
++
++    *dir = index < ESP32C3_GDMA_CHANNEL_COUNT ? ESP_GDMA_IN_IDX : ESP_GDMA_OUT_IDX;
++    *chan = index % ESP32C3_GDMA_CHANNEL_COUNT;
++    return esp32c3_generic_int_reg(addr % DMA_INT_CHAN_REGS_SIZE);
++}
++
++
+ static uint64_t esp32c3_gdma_read(void *opaque, hwaddr addr, unsigned int size)
+ {
+     ESP32C3GdmaState *s = ESP32C3_GDMA(opaque);
+     ESPGdmaState *parent = &s->parent;
+     uint64_t r = 0;
+ 
++    if (ESP32C3_GDMA_GET_CLASS(s)->int_by_direction && addr < DMA_CHAN_REGS_START) {
++        uint32_t dir, chan;
++
++        if (addr <= DMA_INT_BY_DIR_END) {
++            const DmaRegister reg = esp32c3_int_by_direction(addr, &dir, &chan);
++            return esp_gdma_read_chan_register(parent, dir, chan, reg);
++        }
++        return addr == A_DMA_BY_DIR_MISC_CONF ? esp_gdma_read_register(parent, GDMA_MISC_REG) : 0;
++    }
+ 
+     /* The registers on the ESP32-C3 start with the interrupt registers, then come the misc registers, and
+      * finally the channels configurtaion registers */
+@@ -205,8 +226,8 @@ static uint64_t esp32c3_gdma_read(void *opaque, hwaddr addr, unsigned int size)
+ static void esp32c3_write_int_register(ESP32C3GdmaState *s, hwaddr addr, uint32_t value)
+ {
+     /* Check which channel and which direction is being written to */
+-    const uint32_t chan = addr / DMA_DIR_REGS_SIZE;
+-    const uint32_t reg  = addr % DMA_DIR_REGS_SIZE;
++    const uint32_t chan = addr / DMA_INT_CHAN_REGS_SIZE;
++    const uint32_t reg  = addr % DMA_INT_CHAN_REGS_SIZE;
+     uint32_t in_value = 0;
+     uint32_t out_value = 0;
+ 
+@@ -235,6 +256,18 @@ static void esp32c3_gdma_write(void *opaque, hwaddr addr,
+     ESP32C3GdmaState *s = ESP32C3_GDMA(opaque);
+     ESPGdmaState *parent = &s->parent;
+ 
++    if (ESP32C3_GDMA_GET_CLASS(s)->int_by_direction && addr < DMA_CHAN_REGS_START) {
++        uint32_t dir, chan;
++
++        if (addr <= DMA_INT_BY_DIR_END) {
++            const DmaRegister reg = esp32c3_int_by_direction(addr, &dir, &chan);
++            esp_gdma_write_chan_register(parent, dir, chan, reg, value);
++        } else if (addr == A_DMA_BY_DIR_MISC_CONF) {
++            esp_gdma_write_register(parent, GDMA_MISC_REG, value);
++        }
++        return;
++    }
++
+ #if ESP32C3_GDMA_DEBUG
+     info_report("[C3][GDMA] Writing to %08lx (%08lx)", addr, value);
+ #endif
+diff --git a/hw/dma/esp32c6_gdma.c b/hw/dma/esp32c6_gdma.c
+index d9045d9..158469e 100644
+--- a/hw/dma/esp32c6_gdma.c
++++ b/hw/dma/esp32c6_gdma.c
+@@ -17,6 +17,7 @@ static void esp32c6_gdma_init(Object *obj)
+ static void esp32c6_gdma_class_init(ObjectClass *klass, void *data)
+ {
+     ESP_GDMA_CLASS(klass)->ram_addr = 0x40800000;
++    ESP32C3_GDMA_CLASS(klass)->int_by_direction = true;
+ }
+ 
+ static const TypeInfo esp32c6_gdma_info = {
+diff --git a/hw/dma/esp32h2_gdma.c b/hw/dma/esp32h2_gdma.c
+index fe5fc48..5028246 100644
+--- a/hw/dma/esp32h2_gdma.c
++++ b/hw/dma/esp32h2_gdma.c
+@@ -18,6 +18,7 @@ static void esp32h2_gdma_init(Object *obj)
+ static void esp32h2_gdma_class_init(ObjectClass *klass, void *data)
+ {
+     ESP_GDMA_CLASS(klass)->ram_addr = 0x40800000;
++    ESP32C3_GDMA_CLASS(klass)->int_by_direction = true;
+ }
+ 
+ static const TypeInfo esp32h2_gdma_info = {
 diff --git a/hw/dma/esp_gdma.c b/hw/dma/esp_gdma.c
-index 5b778dd..1143e5b 100644
+index 5b778dd..13da8af 100644
 --- a/hw/dma/esp_gdma.c
 +++ b/hw/dma/esp_gdma.c
 @@ -148,6 +148,9 @@ static void esp_gdma_reset_fifo(DmaConfigState* s)
@@ -1337,7 +1440,63 @@ index 5b778dd..1143e5b 100644
      /* Clear the (RE)START fields, i.e., only keep the link address */
      state->link &= R_GDMA_OUT_LINK_ADDR_MASK;
  
-@@ -552,6 +565,8 @@ static void esp_gdma_check_and_start_mem_transfer(ESPGdmaState *s, uint32_t chan
+@@ -542,6 +555,55 @@ bool esp_gdma_write_channel(ESPGdmaState *s, uint32_t chan, uint8_t* buffer, uin
+ }
+ 
+ 
++bool esp_gdma_stream_frame(ESPGdmaState *s, uint32_t chan, const uint8_t *buffer, uint32_t size)
++{
++    DmaConfigState *state = &s->ch_conf[ESP_GDMA_IN_IDX][chan];
++    const bool owner_check = FIELD_EX32(state->conf1, GDMA_IN_CONF1, CHECK_OWNER);
++    uint32_t done = 0;
++
++    if (!state->streaming) {
++        return false;
++    }
++    s->master = FIELD_EX32(state->peripheral, GDMA_PERI_SEL, PERI_SEL);
++    while (done < size) {
++        GdmaLinkedList node = { 0 };
++        const uint32_t at = state->stream_at;
++        uint32_t part;
++
++        if (at == 0) {
++            state->streaming = false;
++            esp_gdma_set_status(&state->int_state, R_GDMA_INTERRUPT_IN_DSCR_EMPTY_MASK);
++            return false;
++        }
++        if (!esp_gdma_read_descr(s, at, &node) || node.config.size == 0 ||
++            (owner_check && !node.config.owner) ||
++            !esp_gdma_write_guest(s, node.buf_addr, (uint8_t *)buffer + done,
++                                  part = MIN(node.config.size, size - done))) {
++            state->streaming = false;
++            esp_gdma_set_status(&state->int_state, R_GDMA_INTERRUPT_IN_DSCR_ERR_MASK);
++            return false;
++        }
++        done += part;
++        node.config.length = part;
++        node.config.owner = 0;
++        node.config.suc_eof = done == size;
++        if (!esp_gdma_write_descr(s, at, &node)) {
++            state->streaming = false;
++            esp_gdma_set_status(&state->int_state, R_GDMA_INTERRUPT_IN_DSCR_ERR_MASK);
++            return false;
++        }
++        esp_gdma_push_descriptor(s, chan, ESP_GDMA_IN_IDX, at);
++        state->stream_at = node.next_addr;
++        if (done == size) {
++            state->suc_eof_desc_addr = at;
++        }
++        esp_gdma_set_status(&state->int_state, R_GDMA_INTERRUPT_IN_DONE_MASK |
++                            (done == size ? R_GDMA_INTERRUPT_IN_SUC_EOF_MASK : 0));
++    }
++    return true;
++}
++
++
+ /**
+  * @brief Check if a memory-to-memory transfer can be started and start it if possible
+  *
+@@ -552,6 +614,8 @@ static void esp_gdma_check_and_start_mem_transfer(ESPGdmaState *s, uint32_t chan
  {
      DmaConfigState* state_in  = &s->ch_conf[ESP_GDMA_IN_IDX][chan];
      DmaConfigState* state_out = &s->ch_conf[ESP_GDMA_OUT_IDX][chan];
@@ -1346,6 +1505,58 @@ index 5b778dd..1143e5b 100644
      /* Keep the distinction between start and restart because it influences the first descriptor to process */
      const bool in_start    = FIELD_EX32(state_in->link,  GDMA_IN_LINK,  START)    ? true : false;
      const bool in_restart  = FIELD_EX32(state_in->link,  GDMA_IN_LINK,  RESTART)  ? true : false;
+@@ -812,6 +876,7 @@ static void esp_gdma_write_chan_conf(ESPGdmaState *state, uint32_t dir, uint32_t
+                 esp_gdma_reset_fifo(s);
+                 /* A start that no transfer consumed must not start the next memory-to-memory transfer */
+                 s->link &= R_GDMA_OUT_LINK_ADDR_MASK;
++                s->streaming = false;
+             }
+             /* Update the register before going further */
+             s->conf0 = value;
+@@ -829,6 +894,28 @@ static void esp_gdma_write_chan_conf(ESPGdmaState *state, uint32_t dir, uint32_t
+             start_mask   = (dir == ESP_GDMA_IN_IDX) ? R_GDMA_IN_LINK_START_MASK   : R_GDMA_OUT_LINK_START_MASK;
+             restart_mask = (dir == ESP_GDMA_IN_IDX) ? R_GDMA_IN_LINK_RESTART_MASK : R_GDMA_OUT_LINK_RESTART_MASK;
+ 
++            if (dir == ESP_GDMA_IN_IDX) {
++                if (value & R_GDMA_IN_LINK_STOP_MASK) {
++                    s->streaming = false;
++                    s->link = value & R_GDMA_IN_LINK_ADDR_MASK;
++                    break;
++                }
++                if (value & R_GDMA_IN_LINK_START_MASK) {
++                    s->streaming = true;
++                    s->stream_at = (ESP_GDMA_GET_CLASS(state)->ram_addr >> 20) << 20 |
++                                   FIELD_EX32(value, GDMA_IN_LINK, ADDR);
++                } else if (value & R_GDMA_IN_LINK_RESTART_MASK) {
++                    /* Descriptors were added to the list's end: its last
++                     * one now says which comes after it. */
++                    GdmaLinkedList last = { 0 };
++
++                    if (s->stream_at == 0 && esp_gdma_read_descr(state, s->desc_addr, &last)) {
++                        s->stream_at = last.next_addr;
++                    }
++                    s->streaming = true;
++                }
++            }
++
+             /* Check if any of the previous two bits has just been enabled */
+             if ((value & start_mask) || (value & restart_mask))
+             {
+@@ -918,7 +1005,13 @@ uint64_t esp_gdma_read_chan_register(ESPGdmaState* state, uint32_t dir, uint32_t
+         case GDMA_CONF1_REG:            return s->conf1;
+         case GDMA_FIFO_ST_REG:          return s->status;
+         case GDMA_POP_REG:              return s->push_pop;
+-        case GDMA_LINK_REG:             return s->link;
++        case GDMA_LINK_REG:
++            /* START, STOP and RESTART are gone once done, and are kept only
++             * for a transfer to look for: a program that sets one in what it
++             * reads must not say the others again. */
++            return s->link & ~(dir == ESP_GDMA_IN_IDX ?
++                   R_GDMA_IN_LINK_START_MASK | R_GDMA_IN_LINK_STOP_MASK | R_GDMA_IN_LINK_RESTART_MASK :
++                   R_GDMA_OUT_LINK_START_MASK | R_GDMA_OUT_LINK_STOP_MASK | R_GDMA_OUT_LINK_RESTART_MASK);
+         case GDMA_STATE_REG:            return s->state;
+         case GDMA_SUC_EOF_DESC_REG:     return s->suc_eof_desc_addr;
+         case GDMA_ERR_EOF_DESC_REG:     return s->err_eof_desc_addr;
 diff --git a/hw/gpio/esp32_gpio.c b/hw/gpio/esp32_gpio.c
 index 5e25782..7b7c67a 100644
 --- a/hw/gpio/esp32_gpio.c
@@ -7255,7 +7466,7 @@ index 60eac17..815dae0 100644
  
  static const TypeInfo esp32c6_modem_info = {
 diff --git a/hw/misc/esp32c6_pcr.c b/hw/misc/esp32c6_pcr.c
-index 68d452e..e3b7a5a 100644
+index 68d452e..d5eb631 100644
 --- a/hw/misc/esp32c6_pcr.c
 +++ b/hw/misc/esp32c6_pcr.c
 @@ -30,6 +30,7 @@ REG32(PCR_SYSCLK_CONF,   0x110)
@@ -7285,7 +7496,7 @@ index 68d452e..e3b7a5a 100644
      case A_SYSCON_RND_DATA: {
          static bool init;
          if (!init) {
-@@ -68,27 +62,43 @@ static uint64_t esp32c6_pcr_read(void *opaque, hwaddr addr, unsigned int size)
+@@ -68,27 +62,44 @@ static uint64_t esp32c6_pcr_read(void *opaque, hwaddr addr, unsigned int size)
          return rand();
      }
  
@@ -7321,6 +7532,7 @@ index 68d452e..e3b7a5a 100644
 +    r = FIELD_DP32(r, PCR_SYSCLK_CONF, SOC_CLK_SEL, PCR_SYSCLK_SEL_PLL);
 +    r = FIELD_DP32(r, PCR_SYSCLK_CONF, HS_DIV_NUM, PCR_SYSCLK_HS_DIV_DEFAULT);
 +    s->regs[A_PCR_SYSCLK_CONF / 4] = r;
++    s->regs[0x84 / 4] = 1 << 22 | 4 << 12;  /* SARADC_CLKM_CONF: the crystal over five */
 +    s->regs[A_PCR_SYSCLK_FREQ_QUERY_0 / 4] = 20 | 480 << 8;
 +}
 +
@@ -7340,7 +7552,7 @@ index 68d452e..e3b7a5a 100644
  }
  
  static const MemoryRegionOps esp32c6_pcr_ops = {
-@@ -110,6 +120,7 @@ static void esp32c6_pcr_init(Object *obj)
+@@ -110,6 +121,7 @@ static void esp32c6_pcr_init(Object *obj)
  
  static void esp32c6_pcr_class_init(ObjectClass *klass, void *data)
  {
@@ -8694,10 +8906,10 @@ index 0000000..0b4e95b
 +type_init(esp8266_wifi_register_types)
 diff --git a/hw/misc/esp_saradc.c b/hw/misc/esp_saradc.c
 new file mode 100644
-index 0000000..c30e56c
+index 0000000..0d7cf71
 --- /dev/null
 +++ b/hw/misc/esp_saradc.c
-@@ -0,0 +1,202 @@
+@@ -0,0 +1,399 @@
 +/*
 + * The SAR ADC of the ESP32-C3, C6 and S3, as its one-time conversions
 + * go: started, done at once, its value read. ESP-IDF calibrates it as an
@@ -8706,8 +8918,17 @@ index 0000000..c30e56c
 + *
 + * What a channel converts to is told by QOM, "drive" as "0=2048" for ADC1's
 + * channel 0 and "2.0=2048" for ADC2's; 0 until then, which is also what the
-+ * calibration's grounded input gives. Not modelled: the digital controller's
-+ * continuous conversions by DMA, the filters, and its interrupt.
++ * calibration's grounded input gives. Or what changes with time: "0=sine
++ * 440 1000 3000", so many times a second between two levels, and "0=count",
++ * one more at each conversion, by which a sample lost or given twice shows.
++ *
++ * And on a C6, the digital controller's continuous conversions: one each
++ * time its timer runs out, of the pattern's next channel, a word to the
++ * general DMA, which a frame of DMA_CONF's count ends. They are made when a
++ * frame is whole, or sooner where something is to change what they give, each
++ * at the time it falls at. Not modelled: the power the program turns on for
++ * it, a sample time too long for the rate, the filters, the thresholds and
++ * the interrupt.
 + *
 + * The S3 converts one at a time through its RTC controller instead, SENS, a
 + * region of its own here: a start bit and a channel as one bit of a mask in,
@@ -8720,7 +8941,19 @@ index 0000000..c30e56c
 +#include "qapi/error.h"
 +#include "qemu/module.h"
 +#include "hw/misc/esp_saradc.h"
++#include <math.h>
 +
++REG32(SARADC_CTRL, 0x00)
++    FIELD(SARADC_CTRL, PATTERN_LEN, 15, 3)
++    FIELD(SARADC_CTRL, PATTERN_CLEAR, 23, 1)
++REG32(SARADC_CTRL2, 0x04)
++    FIELD(SARADC_CTRL2, LIMITED, 0, 1)
++    FIELD(SARADC_CTRL2, LIMIT, 1, 8)
++    FIELD(SARADC_CTRL2, SAR1_INVERT, 9, 1)
++    FIELD(SARADC_CTRL2, TARGET, 12, 12)
++    FIELD(SARADC_CTRL2, TIMER_EN, 24, 1)
++REG32(SARADC_PATTERN1, 0x18)
++REG32(SARADC_PATTERN2, 0x1c)
 +REG32(SARADC_ONETIME_SAMPLE, 0x20)
 +    FIELD(SARADC_ONETIME_SAMPLE, CHANNEL, 25, 4)
 +    FIELD(SARADC_ONETIME_SAMPLE, START, 29, 1)
@@ -8734,11 +8967,158 @@ index 0000000..c30e56c
 +    FIELD(SARADC_INT_RAW, ADC1_DONE, 31, 1)
 +REG32(SARADC_INT_ST, 0x48)
 +REG32(SARADC_INT_CLR, 0x4c)
++REG32(SARADC_DMA_CONF, 0x50)
++    FIELD(SARADC_DMA_CONF, EOF_NUM, 0, 16)
++    FIELD(SARADC_DMA_CONF, RESET_FSM, 30, 1)
++    FIELD(SARADC_DMA_CONF, TO_DMA, 31, 1)
++
++/* The C6's PCR_SARADC_CLKM_CONF. */
++REG32(CLKM, 0)
++    FIELD(CLKM, DIV_A, 0, 6)
++    FIELD(CLKM, DIV_B, 6, 6)
++    FIELD(CLKM, DIV_NUM, 12, 8)
++    FIELD(CLKM, SEL, 20, 2)
++
++#define ESP_SARADC_FRAME_MAX 65536
++
++/* A conversion of `input`, at `ns` of virtual time. */
++static uint32_t esp_saradc_convert(EspSaradcInput *input, int64_t ns)
++{
++    uint32_t level = input->level;
++
++    if (input->wave == ESP_SARADC_SINE) {
++        const double turns = input->hz * (double)ns / 1e9;
++
++        level = lrint((input->high + input->level) / 2.0 +
++                      (input->high - input->level) / 2.0 * sin(2 * M_PI * (turns - floor(turns))));
++    } else if (input->wave == ESP_SARADC_COUNT) {
++        input->level = (input->level + 1) & 4095;
++    }
++    return level;
++}
++
++static bool esp_saradc_runs(EspSaradcState *s)
++{
++    return s->gdma != NULL && FIELD_EX32(s->regs[R_SARADC_CTRL2], SARADC_CTRL2, TIMER_EN) &&
++           FIELD_EX32(s->regs[R_SARADC_CTRL2], SARADC_CTRL2, TARGET) != 0;
++}
++
++/* When conversion `n` after the timer's start ends: the controller's clock
++ * is its source over DIV_NUM + 1 + B / A, and the timer counts half of it. */
++static int64_t esp_saradc_when(EspSaradcState *s, uint64_t n)
++{
++    static const uint32_t source[] = { 40000000, 80000000, 17500000, 40000000 };
++    const uint32_t clkm = *s->clkm;
++    const uint32_t a = MAX(FIELD_EX32(clkm, CLKM, DIV_A), 1);
++    const uint32_t b = FIELD_EX32(clkm, CLKM, DIV_A) ? FIELD_EX32(clkm, CLKM, DIV_B) : 0;
++    const unsigned __int128 ticks = (unsigned __int128)n * 2 *
++                                    FIELD_EX32(s->regs[R_SARADC_CTRL2], SARADC_CTRL2, TARGET) *
++                                    ((FIELD_EX32(clkm, CLKM, DIV_NUM) + 1) * a + b);
++
++    return s->started + (int64_t)(ticks * 1000000000 / ((uint64_t)source[FIELD_EX32(clkm, CLKM, SEL)] * a));
++}
++
++static uint32_t esp_saradc_frame_length(EspSaradcState *s)
++{
++    const uint32_t count = FIELD_EX32(s->regs[R_SARADC_DMA_CONF], SARADC_DMA_CONF, EOF_NUM);
++
++    return count ? count : ESP_SARADC_FRAME_MAX;
++}
++
++/* Every conversion due by now, and the timer set for the next frame's end. */
++static void esp_saradc_settle(EspSaradcState *s)
++{
++    const int64_t now = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
++    const bool to_dma = FIELD_EX32(s->regs[R_SARADC_DMA_CONF], SARADC_DMA_CONF, TO_DMA);
++    const uint32_t entries = FIELD_EX32(s->regs[R_SARADC_CTRL], SARADC_CTRL, PATTERN_LEN) + 1;
++    uint32_t chan;
++
++    if (!esp_saradc_runs(s)) {
++        timer_del(s->timer);
++        return;
++    }
++    while (esp_saradc_when(s, s->converted + 1) <= now) {
++        const int64_t at = esp_saradc_when(s, s->converted + 1);
++        const uint32_t entry = s->regs[s->pattern < 4 ? R_SARADC_PATTERN1 : R_SARADC_PATTERN2] >>
++                               (18 - 6 * (s->pattern % 4)) & 0x3f;
++        const uint32_t channel = entry >> 2;
++        uint32_t level;
++
++        if (s->limit && s->converted >= s->limit) {
++            break;
++        }
++        level = esp_saradc_convert(&s->input[0][channel], at);
++        if (FIELD_EX32(s->regs[R_SARADC_CTRL2], SARADC_CTRL2, SAR1_INVERT)) {
++            level = 4095 - level;
++        }
++        s->converted++;
++        s->pattern = (s->pattern + 1) % entries;
++        s->regs[R_SARADC_SAR1DATA] = channel << 13 | level;
++        s->regs[R_SARADC_INT_RAW] |= R_SARADC_INT_RAW_ADC1_DONE_MASK;
++        if (!to_dma) {
++            /* Nobody is given these: where a thousand and more are due, only
++             * the last are made, and a counter counts those alone. */
++            const int64_t step = esp_saradc_when(s, s->converted + 1) - at;
++
++            if (step > 0 && now - at > 1000 * step) {
++                s->converted += (now - at) / step - 2;
++            }
++            continue;
++        }
++        s->frame[s->framed++] = cpu_to_le32(channel << 13 | level);
++        if (s->framed >= esp_saradc_frame_length(s)) {
++            /* With no channel of the DMA's for it the frame is lost. */
++            if (esp_gdma_get_channel_periph(s->gdma, GDMA_ADC, ESP_GDMA_IN_IDX, &chan)) {
++                esp_gdma_stream_frame(s->gdma, chan, (const uint8_t *)s->frame, 4 * s->framed);
++            }
++            s->framed = 0;
++        }
++    }
++    if (to_dma && !(s->limit && s->converted >= s->limit)) {
++        timer_mod(s->timer, esp_saradc_when(s, s->converted + esp_saradc_frame_length(s) - s->framed));
++    } else {
++        timer_del(s->timer);
++    }
++}
++
++static void esp_saradc_due(void *opaque)
++{
++    esp_saradc_settle(opaque);
++}
++
++/* A register of the controller's written: what was due before it is as it
++ * was before, and a rate that changes counts from here. */
++static void esp_saradc_control(EspSaradcState *s, hwaddr addr, uint32_t value)
++{
++    const bool ran = esp_saradc_runs(s);
++    const uint32_t was = s->regs[addr / 4];
++
++    esp_saradc_settle(s);
++    s->regs[addr / 4] = value;
++    if (addr == A_SARADC_CTRL && FIELD_EX32(value, SARADC_CTRL, PATTERN_CLEAR)) {
++        s->pattern = 0;
++    }
++    if (addr == A_SARADC_DMA_CONF && FIELD_EX32(value, SARADC_DMA_CONF, RESET_FSM)) {
++        s->framed = 0;
++    }
++    if (addr == A_SARADC_DMA_CONF && s->framed >= esp_saradc_frame_length(s)) {
++        s->framed = 0;
++    }
++    if (addr == A_SARADC_CTRL2 && esp_saradc_runs(s) && (!ran || value != was)) {
++        s->started = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
++        s->converted = 0;
++        s->limit = FIELD_EX32(value, SARADC_CTRL2, LIMITED) ? FIELD_EX32(value, SARADC_CTRL2, LIMIT) : 0;
++    }
++    esp_saradc_settle(s);
++}
 +
 +static uint64_t esp_saradc_read(void *opaque, hwaddr addr, unsigned int size)
 +{
 +    EspSaradcState *s = ESP_SARADC(opaque);
 +
++    if (addr == A_SARADC_SAR1DATA || addr == A_SARADC_INT_RAW || addr == A_SARADC_INT_ST) {
++        esp_saradc_settle(s);
++    }
 +    if (addr == A_SARADC_INT_ST) {
 +        return s->regs[R_SARADC_INT_RAW] & s->regs[R_SARADC_INT_ENA];
 +    }
@@ -8757,7 +9137,15 @@ index 0000000..c30e56c
 +    case A_SARADC_INT_RAW:
 +    case A_SARADC_INT_ST:
 +        return;
++    case A_SARADC_CTRL:
++    case A_SARADC_CTRL2:
++    case A_SARADC_PATTERN1:
++    case A_SARADC_PATTERN2:
++    case A_SARADC_DMA_CONF:
++        esp_saradc_control(s, addr, value);
++        return;
 +    case A_SARADC_INT_CLR:
++        esp_saradc_settle(s);
 +        s->regs[R_SARADC_INT_RAW] &= ~value;
 +        return;
 +    case A_SARADC_ONETIME_SAMPLE:
@@ -8768,11 +9156,13 @@ index 0000000..c30e56c
 +        /* Twelve bits, and above them the channel they are of. */
 +        channel = FIELD_EX32(value, SARADC_ONETIME_SAMPLE, CHANNEL);
 +        if (FIELD_EX32(value, SARADC_ONETIME_SAMPLE, SAR1)) {
-+            s->regs[R_SARADC_SAR1DATA] = channel << 13 | s->level[0][channel];
++            s->regs[R_SARADC_SAR1DATA] = channel << 13 |
++                esp_saradc_convert(&s->input[0][channel], qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL));
 +            s->regs[R_SARADC_INT_RAW] |= R_SARADC_INT_RAW_ADC1_DONE_MASK;
 +        }
 +        if (FIELD_EX32(value, SARADC_ONETIME_SAMPLE, SAR2)) {
-+            s->regs[R_SARADC_SAR2DATA] = channel << 13 | s->level[1][channel];
++            s->regs[R_SARADC_SAR2DATA] = channel << 13 |
++                esp_saradc_convert(&s->input[1][channel], qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL));
 +            s->regs[R_SARADC_INT_RAW] |= R_SARADC_INT_RAW_ADC2_DONE_MASK;
 +        }
 +        return;
@@ -8825,7 +9215,8 @@ index 0000000..c30e56c
 +        if (FIELD_EX32(value, SENS_MEAS1_CTRL2, START) && !FIELD_EX32(was, SENS_MEAS1_CTRL2, START)) {
 +            value = FIELD_DP32(value, SENS_MEAS1_CTRL2, DONE, 1);
 +            value = FIELD_DP32(value, SENS_MEAS1_CTRL2, DATA,
-+                               pads ? s->level[addr == A_SENS_MEAS2_CTRL2][ctz32(pads)] : 0);
++                               pads ? esp_saradc_convert(&s->input[addr == A_SENS_MEAS2_CTRL2][ctz32(pads)],
++                                                         qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL)) : 0);
 +        }
 +    }
 +    s->sens_regs[addr / 4] = value;
@@ -8841,20 +9232,33 @@ index 0000000..c30e56c
 +static void esp_saradc_set_drive(Object *obj, const char *value, Error **errp)
 +{
 +    EspSaradcState *s = ESP_SARADC(obj);
-+    unsigned unit = 1, channel, level;
++    const char *what = strchr(value, '=');
++    EspSaradcInput input = { 0 };
++    unsigned unit = 1, channel, level = 0, high = 0;
 +    char end;
++    bool good;
 +
-+    if (sscanf(value, "%u.%u=%u%c", &unit, &channel, &level, &end) != 3) {
-+        unit = 1;
-+        if (sscanf(value, "%u=%u%c", &channel, &level, &end) != 2) {
-+            unit = 0;
-+        }
++    if (sscanf(value, "%u.%u%c", &unit, &channel, &end) != 3 || end != '=') {
++        unit = sscanf(value, "%u%c", &channel, &end) == 2 && end == '=' ? 1 : 0;
 +    }
-+    if (unit < 1 || unit > 2 || channel >= ESP_SARADC_CHANNELS || level > 4095) {
-+        error_setg(errp, "drive is CHANNEL=LEVEL or 2.CHANNEL=LEVEL, LEVEL 0 to 4095");
++    good = unit >= 1 && unit <= 2 && channel < ESP_SARADC_CHANNELS && what != NULL;
++    if (good && strcmp(what, "=count") == 0) {
++        input.wave = ESP_SARADC_COUNT;
++    } else if (good && sscanf(what, "=sine %lf %u %u%c", &input.hz, &level, &high, &end) == 3) {
++        input.wave = ESP_SARADC_SINE;
++        good = input.hz >= 0 && input.hz <= 1e6 && level <= high && high <= 4095;
++    } else {
++        good = good && sscanf(what, "=%u%c", &level, &end) == 1 && level <= 4095;
++    }
++    if (!good) {
++        error_setg(errp, "drive is CHANNEL=LEVEL, CHANNEL=sine HZ LOW HIGH or CHANNEL=count, CHANNEL as 2.N for "
++                   "ADC2's, a level 0 to 4095");
 +        return;
 +    }
-+    s->level[unit - 1][channel] = level;
++    input.level = level;
++    input.high = high;
++    esp_saradc_settle(s);
++    s->input[unit - 1][channel] = input;
 +}
 +
 +static char *esp_saradc_get_drive(Object *obj, Error **errp)
@@ -8868,6 +9272,9 @@ index 0000000..c30e56c
 +
 +    memset(s->regs, 0, sizeof(s->regs));
 +    memset(s->sens_regs, 0, sizeof(s->sens_regs));
++    timer_del(s->timer);
++    s->pattern = 0;
++    s->framed = 0;
 +}
 +
 +static void esp_saradc_init(Object *obj)
@@ -8878,6 +9285,8 @@ index 0000000..c30e56c
 +    sysbus_init_mmio(SYS_BUS_DEVICE(obj), &s->iomem);
 +    memory_region_init_io(&s->sens, obj, &esp_sens_ops, s, "esp.sens", sizeof(s->sens_regs));
 +    sysbus_init_mmio(SYS_BUS_DEVICE(obj), &s->sens);
++    s->timer = timer_new_ns(QEMU_CLOCK_VIRTUAL, esp_saradc_due, s);
++    s->frame = g_new0(uint32_t, ESP_SARADC_FRAME_MAX);
 +    object_property_add_str(obj, "drive", esp_saradc_get_drive, esp_saradc_set_drive);
 +}
 +
@@ -10821,7 +11230,7 @@ index a3346cf..1021e05 100644
              s->sys_ext_dev_enc_dec_ctrl = value;
              break;
 diff --git a/hw/riscv/esp32c6.c b/hw/riscv/esp32c6.c
-index d6b493b..b0b0164 100644
+index d6b493b..1913770 100644
 --- a/hw/riscv/esp32c6.c
 +++ b/hw/riscv/esp32c6.c
 @@ -8,6 +8,7 @@
@@ -10953,7 +11362,7 @@ index d6b493b..b0b0164 100644
      }
  
      /* SPI0 MEM controller (MMU, timing calibration) */
-@@ -432,6 +491,16 @@ static void esp32c6_machine_init(MachineState *machine)
+@@ -432,6 +491,18 @@ static void esp32c6_machine_init(MachineState *machine)
          memory_region_add_subregion_overlap(sys_mem, ESP32C6_SPI_MEM_BASE, mr, 0);
      }
  
@@ -10962,6 +11371,8 @@ index d6b493b..b0b0164 100644
 +        DeviceState *saradc = qdev_new(TYPE_ESP_SARADC);
 +
 +        object_property_add_child(OBJECT(machine), "saradc", OBJECT(saradc));
++        ESP_SARADC(saradc)->gdma = ESP_GDMA(&ms->gdma);
++        ESP_SARADC(saradc)->clkm = &ms->pcr.regs[0x84 / 4];
 +        sysbus_realize_and_unref(SYS_BUS_DEVICE(saradc), &error_fatal);
 +        memory_region_add_subregion_overlap(sys_mem, 0x6000e000,
 +                                            sysbus_mmio_get_region(SYS_BUS_DEVICE(saradc), 0), 0);
@@ -10970,7 +11381,7 @@ index d6b493b..b0b0164 100644
      /* I2C Analog Master */
      {
          sysbus_realize(SYS_BUS_DEVICE(&ms->i2c_ana_mst), &error_fatal);
-@@ -453,6 +522,63 @@ static void esp32c6_machine_init(MachineState *machine)
+@@ -453,6 +524,63 @@ static void esp32c6_machine_init(MachineState *machine)
          }
      }
  
@@ -11034,7 +11445,7 @@ index d6b493b..b0b0164 100644
      /* SHA */
      {
          ms->sha.parent.parent.gdma = ESP_GDMA(&ms->gdma);
-@@ -494,6 +620,8 @@ static void esp32c6_machine_init(MachineState *machine)
+@@ -494,6 +622,8 @@ static void esp32c6_machine_init(MachineState *machine)
      /* MODEM_LPCON (modem clock control) */
      {
          sysbus_realize(SYS_BUS_DEVICE(&ms->modem), &error_fatal);
@@ -11043,7 +11454,7 @@ index d6b493b..b0b0164 100644
          MemoryRegion *mr = sysbus_mmio_get_region(SYS_BUS_DEVICE(&ms->modem), 0);
          memory_region_add_subregion_overlap(sys_mem, ESP32C6_MODEM_BASE, mr, 0);
      }
-@@ -552,6 +680,9 @@ static void esp32c6_machine_init(MachineState *machine)
+@@ -552,6 +682,9 @@ static void esp32c6_machine_init(MachineState *machine)
      /* Catch-all for the entire peripheral address space (priority -1000).
       * Specific devices mapped above at priority 0 take precedence. */
      create_unimplemented_device("esp32c6.peripherals", ESP32C6_IO_START_ADDR, 0x100000);
@@ -13980,11 +14391,45 @@ index e49532e..adeec9b 100644
 +REG32(ESP32C6_UART_TOUT_CONF, 0x64)
 +    FIELD(ESP32C6_UART_TOUT_CONF, RX_TOUT_EN, 0, 1)
 +    FIELD(ESP32C6_UART_TOUT_CONF, RX_TOUT_THRHD, 2, 10)
+diff --git a/include/hw/dma/esp32c3_gdma.h b/include/hw/dma/esp32c3_gdma.h
+index 7960355..99c09d4 100644
+--- a/include/hw/dma/esp32c3_gdma.h
++++ b/include/hw/dma/esp32c3_gdma.h
+@@ -40,6 +40,10 @@ typedef struct ESP32C3GdmaState {
+ 
+ typedef struct ESP32C3GdmaClass {
+     ESPGdmaClass parent_class;
++    /* A register of its own for each direction's interrupts, at the generic
++     * bits: those of the receiving channels, then those of the sending ones,
++     * as the C6 and the H2 have them; and the misc register after them. */
++    bool int_by_direction;
+ } ESP32C3GdmaClass;
+ 
+ 
+@@ -92,3 +96,7 @@ REG32(DMA_INT_CLR, 0x00C)
+ REG32(DMA_OUT_PERI_SEL_CH2, 0x280)
+ 
+ REG32(DMA_MISC_CONF, 0x044)
++
++/* Where the interrupts are by direction. */
++#define DMA_INT_BY_DIR_END          (0x5c)
++REG32(DMA_BY_DIR_MISC_CONF, 0x064)
 diff --git a/include/hw/dma/esp_gdma.h b/include/hw/dma/esp_gdma.h
-index 406711d..bcf89d0 100644
+index 406711d..5421441 100644
 --- a/include/hw/dma/esp_gdma.h
 +++ b/include/hw/dma/esp_gdma.h
-@@ -121,6 +121,12 @@ typedef struct ESPGdmaState {
+@@ -107,6 +107,10 @@ typedef struct {
+     uint32_t bfr_bfr_desc_addr; // Address of the previous descriptor (n - 1)
+     uint32_t priority;
+     uint32_t peripheral;
++    /* A receiving channel that a peripheral streams into, started by its
++     * link register and going on from one descriptor to the next. */
++    bool streaming;
++    uint32_t stream_at;         // The descriptor the next frame begins in, 0 past the last
+     /* Interrupt related registers */
+     DmaIntState int_state;
+ } DmaConfigState;
+@@ -121,6 +125,12 @@ typedef struct ESPGdmaState {
      /* Keep a pointer to the SoC DRAM */
      MemoryRegion* soc_mr;
      AddressSpace dma_as;
@@ -13997,6 +14442,23 @@ index 406711d..bcf89d0 100644
  } ESPGdmaState;
  
  
+@@ -165,6 +175,16 @@ bool esp_gdma_get_channel_periph(ESPGdmaState *s, GdmaPeripheral periph, int dir
+ bool esp_gdma_read_channel(ESPGdmaState *s, uint32_t chan, uint8_t* buffer, uint32_t size);
+ bool esp_gdma_write_channel(ESPGdmaState *s, uint32_t chan, uint8_t* buffer, uint32_t size);
+ 
++/**
++ * @brief Give a receiving channel one frame of a peripheral's stream: into the descriptor after the last frame's
++ *        and as many after it as the frame needs, the last of them closed by the end of frame, whatever room it
++ *        has left. Nothing is written to a channel that was not started, was stopped, or has come to the end of
++ *        its list, which is told by IN_DSCR_EMPTY.
++ *
++ * @returns true if the frame was written
++ */
++bool esp_gdma_stream_frame(ESPGdmaState *s, uint32_t chan, const uint8_t *buffer, uint32_t size);
++
+ 
+ /**
+  * @brief Function only meant to be used by inherited classes
 diff --git a/include/hw/gpio/esp32_gpio.h b/include/hw/gpio/esp32_gpio.h
 index 39d8733..1b23c6f 100644
 --- a/include/hw/gpio/esp32_gpio.h
@@ -14810,20 +15272,36 @@ index 0000000..a972d7b
 +};
 diff --git a/include/hw/misc/esp_saradc.h b/include/hw/misc/esp_saradc.h
 new file mode 100644
-index 0000000..e266a33
+index 0000000..d01dae8
 --- /dev/null
 +++ b/include/hw/misc/esp_saradc.h
-@@ -0,0 +1,21 @@
+@@ -0,0 +1,50 @@
 +#pragma once
 +
 +#include "hw/sysbus.h"
 +#include "hw/registerfields.h"
++#include "hw/dma/esp_gdma.h"
++#include "qemu/timer.h"
 +
 +#define TYPE_ESP_SARADC "misc.esp.saradc"
 +OBJECT_DECLARE_SIMPLE_TYPE(EspSaradcState, ESP_SARADC)
 +
 +#define ESP_SARADC_IO_SIZE  0x400
 +#define ESP_SARADC_CHANNELS 16
++
++typedef enum EspSaradcWave {
++    ESP_SARADC_LEVEL,
++    ESP_SARADC_SINE,            /* between two levels, so many times a second */
++    ESP_SARADC_COUNT,           /* one more at each conversion, 0 after 4095 */
++} EspSaradcWave;
++
++/* What an input converts to. */
++typedef struct EspSaradcInput {
++    EspSaradcWave wave;
++    uint16_t level;             /* a sine's lowest, a counter's next */
++    uint16_t high;
++    double hz;
++} EspSaradcInput;
 +
 +/* The ESP32-C3's and the ESP32-C6's APB_SARADC, whose registers are alike. */
 +struct EspSaradcState {
@@ -14833,7 +15311,20 @@ index 0000000..e266a33
 +    MemoryRegion sens;          /* the S3's, which its firmware converts by */
 +    uint32_t sens_regs[0x200 / 4];
 +    uint32_t regs[ESP_SARADC_IO_SIZE / 4];
-+    uint16_t level[2][ESP_SARADC_CHANNELS]; /* what each channel converts to, 0 to 4095 */
++    EspSaradcInput input[2][ESP_SARADC_CHANNELS];
++
++    /* The digital controller's conversions by its timer, given to the DMA,
++     * where the machine says which, and the register of the clock the
++     * controller runs by (the C6's PCR_SARADC_CLKM_CONF). */
++    ESPGdmaState *gdma;
++    const uint32_t *clkm;
++    QEMUTimer *timer;
++    int64_t started;            /* when the timer was, ns of virtual time */
++    uint64_t converted;         /* conversions since then */
++    uint32_t limit;             /* the most it makes, 0 for no limit */
++    uint32_t pattern;           /* the pattern's entry next converted */
++    uint32_t *frame;            /* conversions not given to the DMA yet */
++    uint32_t framed;
 +};
 diff --git a/include/hw/net/esp32_emac.h b/include/hw/net/esp32_emac.h
 new file mode 100644

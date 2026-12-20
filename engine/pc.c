@@ -5546,13 +5546,45 @@ static hull_status live_snapshot(hull_machine *m, const char *verb, const char *
 	return HULL_OK;
 }
 
-static hull_status drive_adc(hull_machine *m, const char *input, const char *level, hull_error *error)
+/* What an ADC's input converts to, as the emulator's "drive" takes it, into
+ * `out`: `N LEVEL`, `N sine HZ LOW HIGH` or `N count`. 0 for none of them. */
+static int adc_drive(char *const *words, char *out, size_t cap)
 {
+	const char   *what = words[1];
+	char         *end[3] = { NULL, NULL, NULL };
+	unsigned long number = words[0] != NULL ? strtoul(words[0], &end[0], 10) : 99u;
+	double        hz;
+	unsigned long low, high;
+
+	if (what == NULL || end[0] == words[0] || *end[0] != '\0' || number > 15u)
+		return 0;
+	if (strcmp(what, "count") == 0)
+		return words[2] == NULL && snprintf(out, cap, "%lu=count", number) > 0;
+	if (strcmp(what, "sine") == 0) {
+		if (words[2] == NULL || words[3] == NULL || words[4] == NULL)
+			return 0;
+		hz = strtod(words[2], &end[0]);
+		low = strtoul(words[3], &end[1], 10);
+		high = strtoul(words[4], &end[2], 10);
+		if (end[0] == words[2] || *end[0] != '\0' || end[1] == words[3] || *end[1] != '\0' ||
+		    end[2] == words[4] || *end[2] != '\0' || !(hz >= 0.0 && hz <= 1e6) || low > high ||
+		    high > 4095u)
+			return 0;
+		return snprintf(out, cap, "%lu=sine %.6f %lu %lu", number, hz, low, high) > 0;
+	}
+	low = strtoul(what, &end[0], 10);
+	return end[0] != what && *end[0] == '\0' && low <= 4095u && words[2] == NULL &&
+	       snprintf(out, cap, "%lu=%lu", number, low) > 0;
+}
+
+static hull_status drive_adc(hull_machine *m, char *const *words, hull_error *error)
+{
+	const char   *input = words[0];
+	const char   *level = words[1];
 	const board  *b = board_named(m->machine_type);
 	char          command[200];
-	char         *end = NULL;
+	char          drive[100];
 	char         *stop = NULL;
-	unsigned long number = input != NULL ? strtoul(input, &end, 10) : 99u;
 	unsigned long value = level != NULL ? strtoul(level, &stop, 10) : 9999u;
 	const char   *wrong;
 
@@ -5569,14 +5601,14 @@ static hull_status drive_adc(hull_machine *m, const char *input, const char *lev
 	if (!is_esp(b) || (strcmp(b->chip, "esp32c3") != 0 && strcmp(b->chip, "esp32c6") != 0 &&
 	                   strcmp(b->chip, "esp32s3") != 0))
 		return fail(error, HULL_ERR_UNSUPPORTED, "`adc` is an ESP32-C3's, C6's or S3's, or an ESP8266's");
-	if (input == NULL || level == NULL || end == input || *end != '\0' || stop == level || *stop != '\0' ||
-	    number > 15u || value > 4095u)
-		return fail(error, HULL_ERR_RUNTIME, "`adc N LEVEL`: ADC1's input N, and what it converts to, 0 to 4095");
+	if (!adc_drive(words, drive, sizeof drive))
+		return fail(error, HULL_ERR_RUNTIME, "`adc N LEVEL`, ADC1's input N and what it converts to, 0 to 4095; "
+		            "`adc N sine HZ LOW HIGH`; or `adc N count`, one more at each conversion");
 	snprintf(command, sizeof command, "{\"execute\":\"qom-set\",\"arguments\":{\"path\":"
-	         "\"/machine/saradc\",\"property\":\"drive\",\"value\":\"%lu=%lu\"}}\n", number, value);
+	         "\"/machine/saradc\",\"property\":\"drive\",\"value\":\"%s\"}}\n", drive);
 	if ((wrong = qmp(m, command)) != NULL)
-		return fail(error, HULL_ERR_RUNTIME, strstr(wrong, "not found") != NULL ?
-		            "the ADC is in hull's own build of Espressif's qemu alone: "
+		return fail(error, HULL_ERR_RUNTIME, strstr(wrong, "not found") != NULL || strstr(wrong, "drive is") != NULL ?
+		            "this is in hull's own newer build of Espressif's qemu alone: "
 		            "`make esp-qemu-lora install-esp-qemu` in hull's source" : wrong);
 	return HULL_OK;
 }
@@ -5617,7 +5649,7 @@ static hull_status pc_exec(hull_core *core, hull_machine *m, hull_buf spec, hull
 	hull_sexpr_form argv;
 	hull_sexpr_form word;
 	hull_stream    *st;
-	char           *words[6] = { NULL, NULL, NULL, NULL, NULL, NULL };
+	char           *words[7] = { NULL, NULL, NULL, NULL, NULL, NULL, NULL };
 	unsigned        count = 0u;
 	int             ends[2];
 	int             asked;
@@ -5625,7 +5657,7 @@ static hull_status pc_exec(hull_core *core, hull_machine *m, hull_buf spec, hull
 	if (hull_sexpr_open(&doc, spec.data, spec.len, HULL_SEXPR_CANONICAL, NULL) == HULL_SEXPR_OK &&
 	    hull_sexpr_first(&doc, &message) && hull_access_find(&doc, &message, "argv", &argv)) {
 		hull_sexpr_child(&doc, &argv, &word);
-		while (count < 5u && hull_sexpr_next(&doc, &word, &word))
+		while (count < 6u && hull_sexpr_next(&doc, &word, &word))
 			words[count++] = hull_access_text(&doc, &word);
 	}
 	/* 86Box has no monitor of qemu's to ask; VirtualBox's media and
@@ -5775,9 +5807,10 @@ static hull_status pc_exec(hull_core *core, hull_machine *m, hull_buf spec, hull
 			free(words[i]);
 		return done == HULL_OK ? finished_stream(core, m, out, error) : done;
 	}
-	/* `adc N LEVEL`, 0 to 4095: what an input of the ADC converts to. */
+	/* `adc N LEVEL`, 0 to 4095, or a sine or a counter: what an input of the
+	 * ADC converts to. */
 	if (words[0] != NULL && strcmp(words[0], "adc") == 0) {
-		hull_status done = drive_adc(m, words[1], words[2], error);
+		hull_status done = drive_adc(m, words + 1, error);
 
 		for (unsigned i = 0u; i < count; i++)
 			free(words[i]);
