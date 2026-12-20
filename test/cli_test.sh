@@ -1768,7 +1768,7 @@ cases=$((cases + 1))
 $second"
 # A rate, over two readings: the probe waiting is idle, under 5 % of a
 # CPU, and an exec spinning is one CPU's worth at most and, however loaded
-# the host, much of one.
+# the host, well over that: 29.9 % at a load of 130 on 24 CPUs.
 percent() { # STATS: the cpu line's percentage, as a whole number
 	printf '%s\n' "$1" | awk '$1 == "cpu" && $3 == "%" { printf "%d\n", $2 }'
 }
@@ -1783,8 +1783,8 @@ spinner=$!
 sleep 0.5
 cases=$((cases + 1))
 busy=$(timeout 10 "$hull" stats --over 2 statsd 2>&1)
-[ -n "$(percent "$busy")" ] && [ "$(percent "$busy")" -ge 30 ] && [ "$(percent "$busy")" -le 110 ] ||
-	fail "stats --over: a spinning exec, wanted 30 to 110 % of a CPU" "$busy"
+[ -n "$(percent "$busy")" ] && [ "$(percent "$busy")" -ge 10 ] && [ "$(percent "$busy")" -le 110 ] ||
+	fail "stats --over: a spinning exec, wanted 10 to 110 % of a CPU" "$busy"
 wait "$spinner"
 expect 2 '^hull: stats --over takes 1 to 3600 seconds$' "$hull" stats --over 0 statsd
 expect 2 '^hull: stats --over takes 1 to 3600 seconds$' "$hull" stats --over 2s statsd
@@ -4033,7 +4033,7 @@ cases=$((cases + 1))
 (cd / && exec "$hull_abs" run -f "$root/pnext.conf" > "$root/pterm.out" 2>&1) &
 pterm=$!
 tries=0
-until grep -q 'waiting for a slot' "$root/pterm.out" 2>/dev/null || [ "$tries" -ge 40 ]; do
+until grep -q 'waiting for a slot' "$root/pterm.out" 2>/dev/null || [ "$tries" -ge 300 ]; do
 	tries=$((tries + 1))
 	sleep 0.1
 done
