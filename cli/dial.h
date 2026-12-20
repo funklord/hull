@@ -34,9 +34,11 @@ int hull_dial_store(const hull_dial_target *remote);
 int hull_dial_host(const hull_dial_target *remote);
 
 /* As hull_dial_host(), ssh's pid into `ssh_child` for a long-lived caller
- * to reap. Every dial of a host shares one connection, ssh's
- * ControlMaster, its socket in the runtime directory or where
- * HULL_SSH_CONTROL says (empty: none), kept 60 s past the last. */
+ * to reap. The dials of a host share connections, ssh's ControlMaster,
+ * eight to each, a socket and a file of seats in the runtime directory,
+ * kept 60 s past the last; or one where HULL_SSH_CONTROL says (empty:
+ * none). The pid is this program's, which holds the seat while ssh, its
+ * child, runs, and ends as it does. */
 int hull_dial_host_child(const hull_dial_target *remote, pid_t *ssh_child);
 
 /* As hull_dial_host_child(), for a host asked in the background: nothing

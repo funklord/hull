@@ -357,6 +357,37 @@ printf '(machine (source "far/tree") (mutable overlay) (command "/probe" "read" 
 	> "$root/here/image.conf"
 expect 0 'from the far side' "$hull" -H "$url" run -f "$root/here/image.conf"
 
+# Many at once: twenty-four runs, more than the ten sessions an sshd gives a
+# connection, and started together where no connection is made yet, which an
+# sshd answers by dropping logins past ten (MaxStartups). Each ends 0, with
+# nothing of ssh's on its stderr, over as few connections as hold them. This
+# runtime directory is too deep for ssh's sockets, so one named short.
+many=$(mktemp -d /tmp/hull-remote-many.XXXXXX)
+n=0
+while [ "$n" -lt 24 ]; do
+	printf '(machine (hostname "many%s") (source "dir:./tree") (mutable overlay) (command "/probe" "sleep" "3" "read" "/where"))\n' \
+		"$n" > "$root/here/many$n.conf"
+	(XDG_RUNTIME_DIR=$many timeout 100 "$hull" -H "$url$root/site" run -f "$root/here/many$n.conf" \
+		> "$many/out$n" 2> "$many/err$n"; echo "$?" > "$many/status$n") &
+	n=$((n + 1))
+done
+n=0
+while [ "$(cat "$many"/status* 2> /dev/null | wc -l)" -lt 24 ] && [ "$n" -lt 120 ]; do
+	sleep 1
+	n=$((n + 1))
+done
+cases=$((cases + 3))
+[ "$(cat "$many"/status* | sort | uniq -c | tr -s ' ')" = ' 24 0' ] ||
+	fail 'twenty-four runs at once do not all end 0' "$(cat "$many"/status* | sort | uniq -c; cat "$many"/err* | sort | uniq -c | sort -rn | head -5)"
+said=$(cat "$many"/err* | grep -i 'multiplex\|refused\|reset\|closed' | head -3)
+[ -z "$said" ] || fail "ssh's words are among twenty-four runs' own" "$said"
+made=$(find "$many" -type s | wc -l)
+{ [ "$made" -ge 1 ] && [ "$made" -le 4 ]; } || fail 'twenty-four runs take one to four connections' "$made: $(ls "$many")"
+for control in $(find "$many" -type s); do
+	"$real_ssh" -o ControlPath="$control" -O exit x > /dev/null 2>&1
+done
+rm -rf "$many"
+
 printf 'remote: %s cases, %s failed\n' "$cases" "$failures"
 stop_server
 trap - EXIT INT TERM

@@ -1103,9 +1103,9 @@ far end, whose core it starts. `/srv/app` is what the file's relative
 paths mean there, the directory you `rsync`ed. `HULL_HOST` says the same
 for a whole shell, and `ps`, `exec`, `logs` and `stop` go with it.
 
-Every command to a host shares one ssh connection, kept a minute past the
-last, so a script may ask as often as it likes; `HULL_SSH_CONTROL=` turns
-that off.
+Commands to a host share an ssh connection, kept a minute past the last, and
+take a second where eight are running, so a script may ask as often as it
+likes and start as many at once; `HULL_SSH_CONTROL=` turns that off.
 
 **Over [fuzznet](https://github.com/funklord/fuzznet)** where there is no
 ssh to the host, or no account to give out: `hull -H fuzznet://nas/srv/app

@@ -26,7 +26,11 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/prctl.h>
 #include <sys/socket.h>
+#include <sys/un.h>
+#include <sys/wait.h>
+#include <time.h>
 #include <unistd.h>
 
 #include "dial.h"
@@ -82,23 +86,182 @@ int hull_dial_parse(const char *url, hull_dial_target *out, char *why, size_t ca
 	return 0;
 }
 
-/* Where ssh keeps the connection every dial of a host shares, as its
- * option into `out`: HULL_SSH_CONTROL's, none where that is empty, and
- * where it is unset a socket in the user's runtime directory. A connection
- * a command is many for a script that loops or a window that polls, and
- * an sshd answers many by refusing the whole address, other programs' with
- * it (the NAS, 2026-12-17). ssh's %C is 40 characters and it adds 17 while
- * it makes the socket, of the 107 an address holds. */
-static int shared_path(char *out, size_t cap)
-{
-	static const char leaf[] = "/hull-ssh-%C";
-	const char       *control = getenv("HULL_SSH_CONTROL");
-	const char       *runtime = getenv("XDG_RUNTIME_DIR");
+/* --- the connections every dial of a host shares ------------------------- */
 
-	if (control != NULL)
-		return control[0] != '\0' && (size_t)snprintf(out, cap, "-oControlPath=%s", control) < cap;
-	return runtime != NULL && runtime[0] == '/' && strlen(runtime) + sizeof leaf - 3u + 40u + 17u <= 107u &&
-	       (size_t)snprintf(out, cap, "-oControlPath=%s%s", runtime, leaf) < cap;
+/* A connection a command is many for a script that loops or a window that
+ * polls, and an sshd answers many by refusing the whole address, other
+ * programs' with it (the NAS, 2026-12-17): so they share one, ssh's
+ * ControlMaster. An sshd gives one connection ten sessions, though
+ * (MaxSessions), and a long run holds one: from the eleventh on each was a
+ * login of its own again, and 3 of 24 runs started together were dropped
+ * before a word was said (claude-guidelines, 2026-12-20). So a dial takes a
+ * seat on a connection, SEATS to each, the first with one free, and those
+ * that come together to a connection not made yet wait for the one that
+ * makes it. A seat is a lock on a byte of a file beside the sockets, which
+ * ends with the process that holds it however that ends. */
+#define SEATS       8u
+#define CONNECTIONS 32u
+#define MAKING      1024   /* the byte that says a connection is being made, and those after */
+#define MAKING_MS   12000
+
+typedef struct connection {
+	char path[4200];    /* its socket, "" where a connection is not shared */
+	char option[4300];
+	int  known;         /* the path is the socket's own and no pattern of ssh's */
+	int  locks;         /* the file of the seats, or -1 */
+	int  number;
+} connection;
+
+static int lock_byte(int fd, off_t at, short type, int wait)
+{
+	struct flock lock = { .l_type = type, .l_whence = SEEK_SET, .l_start = at, .l_len = 1 };
+
+	return fcntl(fd, wait ? F_OFD_SETLKW : F_OFD_SETLK, &lock);
+}
+
+/* Connection `c->number` of the host's: HULL_SSH_CONTROL's, not shared
+ * where that is empty, and where it is unset a socket in the user's runtime
+ * directory, named after the host as it was given. ssh adds 17 characters
+ * while it makes one, of the 107 an address holds. */
+static void name_connection(connection *c, const hull_dial_target *remote)
+{
+	const char        *control = getenv("HULL_SSH_CONTROL");
+	const char        *runtime = getenv("XDG_RUNTIME_DIR");
+	char               which[16] = "";
+	unsigned long long hash = 14695981039346656037ull;   /* FNV-1a */
+
+	c->path[0] = '\0';
+	if (c->number > 0)
+		snprintf(which, sizeof which, ".%d", c->number);
+	c->known = control == NULL;
+	if (control != NULL) {
+		if (control[0] != '\0' && strlen(control) + 4u < sizeof c->path)
+			snprintf(c->path, sizeof c->path, "%s%s", control, which);
+	} else if (runtime != NULL && runtime[0] == '/') {
+		for (const char *at = remote->destination; *at != '\0'; at++)
+			hash = (hash ^ (unsigned char)*at) * 1099511628211ull;
+		hash = (hash ^ ':') * 1099511628211ull;
+		for (const char *at = remote->port; *at != '\0'; at++)
+			hash = (hash ^ (unsigned char)*at) * 1099511628211ull;
+		if (strlen(runtime) + sizeof "/hull-ssh-" + 16u + 3u + 17u <= 107u)
+			snprintf(c->path, sizeof c->path, "%s/hull-ssh-%016llx%s", runtime, hash, which);
+	}
+	snprintf(c->option, sizeof c->option, "-oControlPath=%s", c->path);
+}
+
+/* Whether a master answers on the connection's socket. */
+static int is_made(const connection *c)
+{
+	struct sockaddr_un address = { .sun_family = AF_UNIX };
+	int                fd;
+	int                made;
+
+	if (strlen(c->path) >= sizeof address.sun_path)
+		return 0;
+	strcpy(address.sun_path, c->path);
+	fd = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
+	made = fd >= 0 && connect(fd, (const struct sockaddr *)&address, sizeof address) == 0;
+	if (fd >= 0)
+		close(fd);
+	return made;
+}
+
+/* A seat on the first connection with one free, held by `c->locks`; with
+ * none to be had, or no file for them, the first connection and no seat. */
+static void take_seat(connection *c, const hull_dial_target *remote)
+{
+	char file[4300];
+
+	c->number = 0;
+	c->locks = -1;
+	name_connection(c, remote);
+	if (c->path[0] == '\0')
+		return;
+	/* A user's own pattern names the socket after the host by ssh's
+	 * letters, which are not known here, and a file by them would be one
+	 * for all hosts: seats are the runtime directory's alone. */
+	if (!c->known)
+		return;
+	snprintf(file, sizeof file, "%s.seats", c->path);
+	c->locks = open(file, O_RDWR | O_CREAT | O_CLOEXEC | O_NOFOLLOW, 0600);
+	if (c->locks < 0)
+		return;
+	for (unsigned n = 0u; n < CONNECTIONS; n++)
+		for (unsigned seat = 0u; seat < SEATS; seat++)
+			if (lock_byte(c->locks, (off_t)(n * SEATS + seat), F_WRLCK, 0) == 0) {
+				c->number = (int)n;
+				name_connection(c, remote);
+				return;
+			}
+}
+
+static void pause_ms(long ms)
+{
+	struct timespec t = { ms / 1000, ms % 1000 * 1000000L };
+
+	nanosleep(&t, NULL);
+}
+
+/* ssh with `argv` in this process's place, as far as anybody can tell: it
+ * is this one's child, while this one keeps the seat, and ends with it;
+ * this one's status is its. Returns only where ssh cannot be started. */
+static int run_ssh(connection *c, char **argv)
+{
+	const off_t making = MAKING + c->number;
+	int         is_making = 0;
+	int         status = 0;
+	pid_t       parent = getpid();
+	pid_t       child;
+
+	if (c->locks < 0) {
+		execvp("ssh", argv);
+		return -1;
+	}
+	if (!is_made(c)) {
+		/* One makes it, and the others wait until it has or cannot: where
+		 * it could not, they try at once and not in turn, each ten seconds
+		 * of a host that is off. */
+		is_making = lock_byte(c->locks, making, F_WRLCK, 0) == 0;
+		if (!is_making) {
+			lock_byte(c->locks, making, F_WRLCK, 1);
+			lock_byte(c->locks, making, F_UNLCK, 0);
+		}
+	}
+	child = fork();
+	if (child == 0) {
+		prctl(PR_SET_PDEATHSIG, SIGTERM);
+		if (getppid() != parent)
+			_exit(1);
+		execvp("ssh", argv);
+		fprintf(stderr, "hull: ssh: %s\n", strerror(errno));
+		_exit(127);
+	}
+	if (child < 0)
+		return -1;
+	/* The seat is all this process keeps, and its stderr: the connection's
+	 * ends are ssh's, and whatever else the program had open, its own end
+	 * of this very connection among it, went with the exec this stands in
+	 * for. Held here, ssh would never read that the program had gone. */
+	close(0);
+	close(1);
+	if (c->locks > 3)
+		close_range(3u, (unsigned)c->locks - 1u, 0);
+	close_range((unsigned)c->locks + 1u, ~0u, 0);
+	for (int waited = 0; is_making; waited += 25) {
+		pid_t ended = waitpid(child, &status, WNOHANG);
+
+		if (ended != 0 || waited >= MAKING_MS || is_made(c)) {
+			lock_byte(c->locks, making, F_UNLCK, 0);
+			is_making = 0;
+			if (ended == child)
+				_exit(WIFEXITED(status) ? WEXITSTATUS(status) : 128 + WTERMSIG(status));
+		} else {
+			pause_ms(25);
+		}
+	}
+	while (waitpid(child, &status, 0) < 0 && errno == EINTR)
+		;
+	_exit(WIFEXITED(status) ? WEXITSTATUS(status) : 128 + WTERMSIG(status));
 }
 
 int hull_dial_by_ssh(const hull_dial_target *remote, const char *what)
@@ -135,8 +298,6 @@ static const char *fuzznet_program(char *out, size_t cap)
 static int dial_with(const hull_dial_target *remote, const char *command, int batch,
                      pid_t *ssh_child, int *said)
 {
-	char        control_path[4200];
-	int         shared = shared_path(control_path, sizeof control_path);
 	int         pair[2];
 	int         words[2] = { -1, -1 };
 	pid_t       child;
@@ -159,8 +320,9 @@ static int dial_with(const hull_dial_target *remote, const char *command, int ba
 		return -1;
 	}
 	if (child == 0) {
-		char *argv[22];
-		int   n = 0;
+		char      *argv[22];
+		int        n = 0;
+		connection shared;
 
 		if (dup2(pair[1], 0) < 0 || dup2(pair[1], 1) < 0 ||
 		    (said != NULL && dup2(words[1], 2) < 0))
@@ -175,11 +337,12 @@ static int dial_with(const hull_dial_target *remote, const char *command, int ba
 			        errno == ENOENT ? ": install it" : "");
 			_exit(127);
 		}
+		take_seat(&shared, remote);
 		argv[n++] = "ssh";
 		argv[n++] = "-T";
-		if (shared) {
+		if (shared.path[0] != '\0') {
 			argv[n++] = "-oControlMaster=auto";
-			argv[n++] = control_path;
+			argv[n++] = shared.option;
 			argv[n++] = "-oControlPersist=60";
 		}
 		/* A host that is off says nothing, and TCP waits two minutes for
@@ -198,7 +361,7 @@ static int dial_with(const hull_dial_target *remote, const char *command, int ba
 		argv[n++] = (char *)remote->destination;
 		argv[n++] = (char *)command;
 		argv[n] = NULL;
-		execvp("ssh", argv);
+		run_ssh(&shared, argv);
 		fprintf(stderr, "hull: ssh: %s\n", strerror(errno));
 		_exit(127);
 	}
@@ -239,17 +402,18 @@ size_t hull_dial_quote(char *out, size_t cap, const char *word)
 
 int hull_dial_exec_command(const hull_dial_target *remote, const char *command)
 {
-	char        control_path[4200];
+	connection  shared;
 	char       *ssh[16];
 	int         n = 0;
 
 	if (!hull_dial_by_ssh(remote, "this"))
 		return 2;
+	take_seat(&shared, remote);
 	ssh[n++] = "ssh";
 	ssh[n++] = "-T";
-	if (shared_path(control_path, sizeof control_path)) {
+	if (shared.path[0] != '\0') {
 		ssh[n++] = "-oControlMaster=auto";
-		ssh[n++] = control_path;
+		ssh[n++] = shared.option;
 		ssh[n++] = "-oControlPersist=60";
 	}
 	ssh[n++] = "-oConnectTimeout=10";
@@ -261,7 +425,7 @@ int hull_dial_exec_command(const hull_dial_target *remote, const char *command)
 	ssh[n++] = (char *)remote->destination;
 	ssh[n++] = (char *)command;
 	ssh[n] = NULL;
-	execvp("ssh", ssh);
+	run_ssh(&shared, ssh);
 	fprintf(stderr, "hull: ssh: %s\n", strerror(errno));
 	return 127;
 }
