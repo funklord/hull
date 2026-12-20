@@ -988,18 +988,27 @@ $(KERNEL_TAR):
 	mv '$@.part' '$@'
 
 # hull's patches to the kernel, each applied once: a tree already carrying
-# one, as one extracted before is, is left as it is.
+# one, as one extracted before is, is left as it is. Which it carries is
+# written in it, and a tree that carries others, or says nothing, is
+# extracted again: a patch changed upstream half-applied over its older
+# self, and the build stopped on its rejects (upstream's cf92508, 2026-12-20).
 KERNEL_PATCHES = $(sort $(wildcard kernel/*.patch))
+define kernel_fresh
+@case '$(1)' in */kernel*/linux-[0-9]*) ;; *) echo "kernel: refusing to remove '$(1)'" >&2; exit 1 ;; esac; \
+if [ -d '$(1)' ] && ! sha256sum $(KERNEL_PATCHES) | cmp -s - '$(1)/.hull-patches'; then \
+	echo "kernel: $(1) carries other patches than kernel/'s: extracted again"; rm -rf '$(1)'; fi
+endef
 define kernel_patch
 @for patch in $(KERNEL_PATCHES); do \
 	patch -d '$(1)' -p1 -R -s -f --dry-run < "$$patch" > /dev/null 2>&1 || \
 		patch -d '$(1)' -p1 -s -f -N < "$$patch" || exit 1; \
-done
+done; sha256sum $(KERNEL_PATCHES) > '$(1)/.hull-patches'
 endef
 
 # The source extracted once; a fragment option that did not take, which
 # merge_config.sh only warns of, stops the build.
 $(KERNEL_BIN): $(KERNEL_TAR) kernel/common.config kernel/x86_64.config $(KERNEL_PATCHES)
+	$(call kernel_fresh,$(KERNEL_SRC))
 	test -d '$(KERNEL_SRC)' || tar -C '$(BUILD_DIR)/kernel' -xf '$(KERNEL_TAR)'
 	$(call kernel_patch,$(KERNEL_SRC))
 	$(MAKE) -C '$(KERNEL_SRC)' tinyconfig > /dev/null
@@ -1033,6 +1042,7 @@ $(KERNEL_MODULES)/modules.dep: $(KERNEL_BIN)
 # gzipped Image it unpacks itself.
 $(KERNEL_A64_BIN): $(KERNEL_TAR) kernel/common.config kernel/arm64.config $(KERNEL_PATCHES)
 	@mkdir -p '$(BUILD_DIR)/kernel-arm64'
+	$(call kernel_fresh,$(KERNEL_A64_SRC))
 	test -d '$(KERNEL_A64_SRC)' || tar -C '$(BUILD_DIR)/kernel-arm64' -xf '$(KERNEL_TAR)'
 	$(call kernel_patch,$(KERNEL_A64_SRC))
 	$(MAKE) -C '$(KERNEL_A64_SRC)' $(KERNEL_A64) tinyconfig > /dev/null

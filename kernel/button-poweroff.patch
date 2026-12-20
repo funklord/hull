@@ -1,8 +1,9 @@
 button-poweroff: the power button -- ACPI's, and a GPIO key mapped to
 KEY_POWER -- powers off orderly with nothing listening, and forces it when
-a press comes before init or the orderly one stalls. From the upstream
-tree, linux/button/patch/linux-6.12.diff at d022599, unchanged; its series
-goes to mainline from there.
+a press comes before init or the orderly one stalls; a key already down
+when the device opens or resumes is no press. From the upstream tree,
+linux/button/patch/linux-6.12.diff at cf92508, unchanged; its series goes
+to mainline from there.
 
 --- a/Documentation/ABI/testing/dev-acpi_power_claim
 +++ b/Documentation/ABI/testing/dev-acpi_power_claim
@@ -280,18 +281,21 @@ goes to mainline from there.
  struct gpio_keys_drvdata {
  	const struct gpio_keys_platform_data *pdata;
  	struct input_dev *input;
-@@ -357,6 +364,31 @@
+@@ -357,7 +364,37 @@
  };
  ATTRIBUTE_GROUPS(gpio_keys);
  
+-static void gpio_keys_gpio_report_event(struct gpio_button_data *bdata)
 +/*
 + * With poweroff set, a press of a button mapped to KEY_POWER is handed to
 + * the kernel's power-button handling, which powers the system off unless a
 + * program has claimed the button. A gpio-keys button is a board's own, so
 + * this cannot be set off by a keyboard or by uinput. The press that wakes
-+ * the system from suspend is not one.
++ * the system from suspend is not one, nor is a button @found down when the
++ * device is opened or resumed: it may still be held from turning the machine
++ * on.
 + */
-+static void gpio_keys_power_press(struct gpio_button_data *bdata, int state)
++static void gpio_keys_power_press(struct gpio_button_data *bdata, int state, bool found)
 +{
 +	const struct gpio_keys_button *button = bdata->button;
 +
@@ -301,6 +305,9 @@ goes to mainline from there.
 +		if (bdata->wake_press)
 +			dev_info(bdata->input->dev.parent,
 +				 "power button pressed to wake the system: not powering off\n");
++		else if (found)
++			dev_info(bdata->input->dev.parent,
++				 "power button already held down: not powering off\n");
 +		else if (READ_ONCE(poweroff))
 +			power_button_pressed();
 +	}
@@ -309,18 +316,26 @@ goes to mainline from there.
 +	bdata->power_down = state;
 +}
 +
- static void gpio_keys_gpio_report_event(struct gpio_button_data *bdata)
++static void gpio_keys_gpio_report_event(struct gpio_button_data *bdata, bool found)
  {
  	const struct gpio_keys_button *button = bdata->button;
-@@ -378,6 +410,7 @@
+ 	struct input_dev *input = bdata->input;
+@@ -378,12 +415,13 @@
  			input_event(input, type, button->code, button->value);
  	} else {
  		input_event(input, type, *bdata->code, state);
-+		gpio_keys_power_press(bdata, state);
++		gpio_keys_power_press(bdata, state, found);
  	}
  }
  
-@@ -426,6 +459,7 @@
+ static void gpio_keys_debounce_event(struct gpio_button_data *bdata)
+ {
+-	gpio_keys_gpio_report_event(bdata);
++	gpio_keys_gpio_report_event(bdata, false);
+ 	input_sync(bdata->input);
+ 
+ 	if (bdata->button->wakeup)
+@@ -426,6 +464,7 @@
  			 * handler to run.
  			 */
  			input_report_key(bdata->input, button->code, 1);
@@ -328,19 +343,28 @@ goes to mainline from there.
  		}
  	}
  
-@@ -475,6 +509,9 @@
+@@ -475,6 +514,9 @@
  
  		input_report_key(input, *bdata->code, 1);
  		input_sync(input);
 +		if (!bdata->suspended)
-+			gpio_keys_power_press(bdata, 1);
-+		gpio_keys_power_press(bdata, 0);
++			gpio_keys_power_press(bdata, 1, false);
++		gpio_keys_power_press(bdata, 0, false);
  
  		if (!bdata->release_delay) {
  			input_report_key(input, *bdata->code, 0);
+@@ -716,7 +758,7 @@
+ 	for (i = 0; i < ddata->pdata->nbuttons; i++) {
+ 		struct gpio_button_data *bdata = &ddata->data[i];
+ 		if (bdata->gpiod)
+-			gpio_keys_gpio_report_event(bdata);
++			gpio_keys_gpio_report_event(bdata, true);
+ 	}
+ 	input_sync(input);
+ }
 --- a/drivers/input/power-button.c
 +++ b/drivers/input/power-button.c
-@@ -0,0 +1,882 @@
+@@ -0,0 +1,897 @@
 +// SPDX-License-Identifier: GPL-2.0-or-later
 +/*
 + * What the kernel does on a press of a power button, for the drivers whose
@@ -761,6 +785,8 @@ goes to mainline from there.
 +		sync_filesystem(sb);
 +}
 +
++static void power_button_beep_wait(void);
++
 +static void power_button_force_poweroff(void)
 +{
 +	struct power_button_collect collect = { NULL, 0 };
@@ -773,6 +799,7 @@ goes to mainline from there.
 +		pr_warn("forced power-off falls back to a serial sync\n");
 +		iterate_supers(power_button_sync_one, NULL);
 +		pr_emerg("forced power-off: powering off\n");
++		power_button_beep_wait();
 +		kernel_power_off();
 +		return;
 +	}
@@ -806,6 +833,7 @@ goes to mainline from there.
 +	pr_emerg("forced power-off: %d filesystem(s) written out and frozen, %d given up; user space did not finish its shutdown; powering off\n",
 +		 frozen, given_up);
 +	/* the given-up works still hold their superblocks: the power goes with them */
++	power_button_beep_wait();
 +	kernel_power_off();
 +}
 +
@@ -932,6 +960,15 @@ goes to mainline from there.
 +	power_button_beep_ms = ms;
 +	spin_unlock(&power_button_beep_lock);
 +	mod_delayed_work(system_dfl_wq, &power_button_beep_work, 0);
++}
++
++/* The power is not cut in the middle of the beeps: waits for the last, 1 s at most. */
++static void power_button_beep_wait(void)
++{
++	unsigned int waited;
++
++	for (waited = 0; READ_ONCE(power_button_beep_steps) && waited < 50; waited++)
++		msleep(20);
 +}
 +
 +static int power_button_beep_connect(struct input_handler *handler, struct input_dev *dev,
@@ -1215,6 +1252,8 @@ goes to mainline from there.
 +	cancel_work_sync(&power_button_press_work);
 +	cancel_delayed_work_sync(&power_button_deadline_work);
 +	cancel_work_sync(&power_button_orderly_work);
++	/* a forced power-off under way ends with the power */
++	flush_work(&power_button_force_work);
 +	power_button_beep_unregister();
 +}
 +
