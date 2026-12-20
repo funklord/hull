@@ -9,6 +9,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <unistd.h>
+#include <sys/socket.h>
 #include <sys/stat.h>
 
 #include "frontend.h"
@@ -185,6 +186,7 @@ int hull_wire_send(int fd, const hull_msg *m)
 	uint8_t  *frame;
 	uint32_t  wrote = 0u;
 	uint32_t  at    = 0u;
+	int       plain = 0;   /* the guest agent's, which may be a serial port */
 
 	if (m->failed || m->data == NULL)
 		return -1;
@@ -197,10 +199,18 @@ int hull_wire_send(int fd, const hull_msg *m)
 		return -1;
 	}
 	while (at < wrote) {
-		ssize_t n = write(fd, frame + at, wrote - at);
+		/* To a socket whose other end has closed, a failure for the caller
+		 * to say and not the end of the process by a signal: what ssh or
+		 * hull-fuzznet ended over it has said why. */
+		ssize_t n = plain ? write(fd, frame + at, wrote - at) :
+		            send(fd, frame + at, wrote - at, MSG_NOSIGNAL);
 
 		if (n < 0 && errno == EINTR)
 			continue;
+		if (n < 0 && errno == ENOTSOCK && !plain) {
+			plain = 1;
+			continue;
+		}
 		if (n <= 0) {
 			free(frame);
 			return -1;
