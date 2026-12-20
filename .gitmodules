@@ -20,3 +20,12 @@
 	path = picodrive
 	url = https://github.com/notaz/picodrive
 	ignore = dirty
+[submodule "fuzznet"]
+	path = fuzznet
+	url = https://github.com/funklord/fuzznet.git
+[submodule "flog"]
+	path = flog
+	url = https://github.com/funklord/flog.git
+[submodule "monocypher"]
+	path = monocypher
+	url = https://github.com/LoupVaillant/Monocypher.git

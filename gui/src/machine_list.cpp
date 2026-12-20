@@ -66,7 +66,7 @@ QStringList other_hosts()
 	QStringList all;
 
 	for (QString host : settings().value(QStringLiteral("runs/hosts")).toString().split(QLatin1Char(' '), Qt::SkipEmptyParts)) {
-		if (!host.startsWith(QStringLiteral("ssh://")))
+		if (!host.contains(QStringLiteral("://")))
 			host.prepend(QStringLiteral("ssh://"));
 		if (!all.contains(host))
 			all << host;

@@ -1,6 +1,7 @@
 /*
  * dial.h -- a core on another host, reached over ssh (project.md
- * section 4.10): `hull -H ssh://[USER@]HOST[:PORT][/DIR] COMMAND`.
+ * section 4.10): `hull -H ssh://[USER@]HOST[:PORT][/DIR] COMMAND`; or over
+ * fuzznet, `-H fuzznet://HOST[/DIR]` (#fuzznet-hosts).
  */
 
 #ifndef HULL_DIAL_H
@@ -10,13 +11,18 @@
 #include <sys/types.h>
 
 typedef struct hull_dial_target {
-	char destination[320];   /* USER@HOST, as ssh takes it */
+	int  fuzznet;            /* a host of the user's fuzznet estate */
+	char destination[320];   /* USER@HOST, as ssh takes it, or that host */
 	char port[8];            /* or "" */
 	char dir[1024];          /* what relative paths in a plan mean there, or "" */
 } hull_dial_target;
 
 /* `url` read into `out`: 0, or -1 with why in `why`. */
 int hull_dial_parse(const char *url, hull_dial_target *out, char *why, size_t cap);
+
+/* Whether `remote` takes a command line, as ssh does and fuzznet does not:
+ * `what` needs one, which is said where it cannot have it. */
+int hull_dial_by_ssh(const hull_dial_target *remote, const char *what);
 
 /* A socket that is the remote core's, by `ssh DESTINATION hull dial`:
  * a descriptor, or -1. ssh's own messages go to this stderr, and it ends

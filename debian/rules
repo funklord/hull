@@ -36,7 +36,7 @@ HULL_KERNEL = $(if $(filter amd64,$(DEB_HOST_ARCH)),kernel esp-qemu-lora)
 HULL_ESP    = $(filter amd64,$(DEB_HOST_ARCH))
 
 override_dh_auto_build:
-	$(MAKE) all nss gui hull-nes hull-apple2 hull-genesis hull-32x $(HULL_KERNEL) HULL_NES_BUILD_RPATH= \
+	$(MAKE) all nss gui hull-nes hull-apple2 hull-genesis hull-32x hull-fuzznet $(HULL_KERNEL) HULL_NES_BUILD_RPATH= \
 	    HULL_APPLE2_BUILD_RPATH= $(HULL_TREE)
 
 override_dh_auto_install:
@@ -49,6 +49,7 @@ override_dh_auto_install:
 	$(MAKE) install-apple2 DESTDIR=$(CURDIR)/debian/tmp PREFIX=/usr HULL_APPLE2_BUILD_RPATH= \
 	    $(HULL_TREE)
 	$(MAKE) install-genesis DESTDIR=$(CURDIR)/debian/tmp PREFIX=/usr $(HULL_TREE)
+	$(MAKE) install-fuzznet DESTDIR=$(CURDIR)/debian/tmp PREFIX=/usr $(HULL_TREE)
 	$(if $(HULL_ESP),$(MAKE) install-esp DESTDIR=$(CURDIR)/debian/tmp PREFIX=/usr $(HULL_TREE))
 
 # dh_auto_clean would run the Makefile's clean, the plain build's objects

@@ -7,7 +7,8 @@ include-dirs = ["gen"]
 # version header qmake writes; fmake builds hull, its agent and the NSS
 # module, as the README says. The consoles' emulators, a program and a
 # package each, are the Makefile's too: three bring a zlib of their own.
-exclude = ["gui", "nes", "apple2", "genesis", "sega32x",
+exclude = ["relay", "fuzznet", "flog", "monocypher",
+           "test/fuzznet_face.c", "test/relay_test.c", "gui", "nes", "apple2", "genesis", "sega32x",
            "mesen2", "applewin", "genplus", "picodrive"]
 
 # The guest agent, named and linked as the Makefile does it: its own

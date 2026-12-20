@@ -268,7 +268,7 @@ void pools_dialog::add_host()
 	QDialogButtonBox *buttons = new QDialogButtonBox(QDialogButtonBox::Ok | QDialogButtonBox::Cancel);
 
 	ask.setWindowTitle(tr("Add Host"));
-	address->setPlaceholderText(tr("ssh://[user@]host, or local for this one"));
+	address->setPlaceholderText(tr("ssh://[user@]host, fuzznet://host, or local for this one"));
 	places->setRange(1, 64);
 	form->addRow(tr("&Pool:"), pool);
 	form->addRow(tr("&Name:"), name);

@@ -158,6 +158,19 @@ WIRE_OBJS    = $(BUILD_DIR)/core/wire.o $(GEN_DIR)/frontend.o $(GEN_DIR)/protoco
 CORE_OBJS    = $(BUILD_DIR)/core/core.o $(BUILD_DIR)/core/segment.o $(BUILD_DIR)/core/line.o $(BUILD_DIR)/core/runs.o $(BUILD_DIR)/core/groups.o \
                $(GEN_DIR)/frame.o \
                $(GEN_DIR)/frame_derived.o $(WIRE_OBJS)
+# hull-fuzznet, whose rules are under `hosts over fuzznet`.
+FUZZNET_BIN     = $(BUILD_DIR)/hull-fuzznet
+FUZZNET_LIB     = $(BUILD_DIR)/fuzznet/libfuzznetd.a
+RELAY_GEN       = $(GEN_DIR)/relay_call.c $(GEN_DIR)/relay_call.h
+RELAY_OBJS      = $(BUILD_DIR)/relay/relay.o $(GEN_DIR)/relay_call.o
+RELAY_MAIN      = $(BUILD_DIR)/relay/hull_fuzznet.o
+FLOG_OBJS       = $(BUILD_DIR)/flog/flog.o $(BUILD_DIR)/flog/flog_msg_id.o $(BUILD_DIR)/flog/flog_string.o \
+                  $(BUILD_DIR)/flog/flog_output_stdio.o
+FUZZNET_FLAGS   = $(filter-out -O%,$(CFLAGS)) -Os -ffunction-sections -fdata-sections
+FUZZNET_WITHOUT = FZN_LOG_PACK=0 FZN_STICKERS=0 FZN_CATALOG=0 FZN_NOTES=0 FZN_GROUPS=0 SANITIZE=
+FUZZNET_OVER    = MONOCYPHER_DIR=$(CURDIR)/monocypher FLOG_DIR=$(CURDIR)/flog QTTY_DIR=$(CURDIR)/no-qtty \
+                  QUIRC_DIR=$(CURDIR)/no-quirc THORVG_DIR=$(CURDIR)/no-thorvg
+
 HULL        = $(BUILD_DIR)/hull
 
 # The guest agent, PID 1 in a qemu machine: static, since the initramfs
@@ -443,11 +456,12 @@ TEST_ACCESS_OBJS  = $(BUILD_DIR)/test/access_test.o
 TEST_TAKE_OBJS    = $(BUILD_DIR)/test/take_test.o
 TEST_INES_OBJS    = $(BUILD_DIR)/test/nes_ines_test.o
 TEST_AUDIO_OBJS   = $(BUILD_DIR)/test/audio_log_test.o
+TEST_RELAY_OBJS   = $(BUILD_DIR)/test/relay_test.o
 TEST_OBJS = $(TEST_SEXPR_OBJS) $(TEST_FRAMING_OBJS) $(TEST_SPEC_OBJS) $(TEST_MATRIX_OBJS) \
             $(TEST_REGISTRY_OBJS) $(TEST_PLAN_OBJS) $(TEST_WIRE_OBJS) $(TEST_SHA256_OBJS) $(TEST_VERITY_OBJS) \
             $(TEST_TREE_OBJS) $(TEST_JSON_OBJS) $(TEST_RUNTIME_OBJS) $(TEST_SEGMENT_OBJS) \
             $(TEST_HOSTDEV_OBJS) $(TEST_ISO_OBJS) $(TEST_IDMAP_OBJS) $(TEST_TAKE_OBJS) \
-            $(TEST_ACCESS_OBJS) $(TEST_INES_OBJS) $(TEST_AUDIO_OBJS)
+            $(TEST_ACCESS_OBJS) $(TEST_INES_OBJS) $(TEST_AUDIO_OBJS) $(TEST_RELAY_OBJS)
 TEST_BINS = $(BUILD_DIR)/test/sexpr_test $(BUILD_DIR)/test/framing_test \
             $(BUILD_DIR)/test/spec_test $(BUILD_DIR)/test/matrix_test \
             $(BUILD_DIR)/test/registry_test $(BUILD_DIR)/test/plan_test \
@@ -456,12 +470,12 @@ TEST_BINS = $(BUILD_DIR)/test/sexpr_test $(BUILD_DIR)/test/framing_test \
             $(BUILD_DIR)/test/segment_test $(BUILD_DIR)/test/hostdev_test \
             $(BUILD_DIR)/test/iso_test $(BUILD_DIR)/test/idmap_test $(BUILD_DIR)/test/take_test \
             $(BUILD_DIR)/test/access_test $(BUILD_DIR)/test/nes_ines_test \
-            $(BUILD_DIR)/test/audio_log_test
+            $(BUILD_DIR)/test/audio_log_test $(BUILD_DIR)/test/relay_test
 
 CPPFLAGS += -I. -Isexpr -Iagent -Ispec -Iplan -Iengine -Istore -Ioci -Icli -Icore -I$(GEN_DIR) -I$(SITU_RUNTIME)
 
 .PHONY: esp-qemu-lora check-tsan qemu-emmc install-esp
-.PHONY: all install uninstall deb deb-clean screenshots gui check-gui kernel limine nss root install-root check check-docker check-pc check-android check-cuttlefish check-hw check-broker check-broker-wire check-virtiofs check-images check-legacy check-windows kernel-check kernel-cves check-remote check-keeper install-esp-qemu esp-patch check-qemu check-screen check-86box check-arm64-host check-riscv64-host check-s390x-host check-ppc64le-host check-root check-systemd check-vfio check-disk check-usb check-usbredir check-vhost vhost-device dosemu2 cross-ppc64le qemu-ppc qemu-mips check-board check-sanitize sanitize-run check-fuzz check-flip check-line check-nes hull-nes mesen-core apple2-core hull-apple2 check-apple2 install-apple2 hull-genesis genesis-core check-genesis install-genesis hull-32x picodrive-core test vectors style style-source style-tool style-docs contract hooks clean help install-nss install-nes install-apparmor FORCE
+.PHONY: all install uninstall deb deb-clean screenshots gui check-gui kernel limine nss root install-root check check-docker check-pc check-android check-cuttlefish check-hw check-broker check-broker-wire check-virtiofs check-images check-legacy check-windows kernel-check kernel-cves check-remote hull-fuzznet install-fuzznet check-fuzznet check-keeper install-esp-qemu esp-patch check-qemu check-screen check-86box check-arm64-host check-riscv64-host check-s390x-host check-ppc64le-host check-root check-systemd check-vfio check-disk check-usb check-usbredir check-vhost vhost-device dosemu2 cross-ppc64le qemu-ppc qemu-mips check-board check-sanitize sanitize-run check-fuzz check-flip check-line check-nes hull-nes mesen-core apple2-core hull-apple2 check-apple2 install-apple2 hull-genesis genesis-core check-genesis install-genesis hull-32x picodrive-core test vectors style style-source style-tool style-docs contract hooks clean help install-nss install-nes install-apparmor FORCE
 
 # The software: hull, and the agent its vm and emu engines boot. The NSS
 # module is a helper beside it, which nothing in hull needs to run and
@@ -697,12 +711,13 @@ help:
 	@echo '  hooks     install the commit-msg hook from tool/hooks/'
 	@echo '  install   hull, what it reads beside itself and hull-gui, under PREFIX'
 	@echo '  uninstall what install wrote, by name'
-	@echo '  deb       Debian packages of hull, hull-gui, hull-nes, hull-apple2 and hull-genesis, into DEB_DIR (build/deb)'
+	@echo '  deb       Debian packages of hull, hull-gui, hull-nes, hull-apple2, hull-genesis and hull-fuzznet, into DEB_DIR (build/deb)'
 	@echo '  screenshots  the README'"'"'s picture of hull-gui, from this build, into doc/screenshot'
 	@echo '  install-nes  hull-nes and the GPL-3 core it links, under PREFIX (not in install)'
 	@echo '  install-apple2  hull-apple2 and the GPL-2+ core it links, under PREFIX (no ROMs; not in install)'
 	@echo '  install-genesis hull-genesis and hull-32x, the cores linked in, under PREFIX (not in install)'
 	@echo '  hull-32x      the 32X as a program, by PicoDrive (picodrive, a submodule)'
+	@echo '  hull-fuzznet  hosts over fuzznet, for hull -H fuzznet://HOST; install-fuzznet installs it'
 	@echo '  install-nss  as root: libnss_hull.so.2 into NSS_LIBDIR, for *.hull names'
 	@echo '  install-apparmor  as root: a profile letting hull make user namespaces'
 	@echo '  install-root  as root: hull-root setuid into ROOT_HELPER, and its listing'"'"'s'
@@ -1137,6 +1152,12 @@ ifneq ($(INSTALL_GUI),)
 	fi
 endif
 
+install-fuzznet: hull-fuzznet
+	install -D -m 0755 '$(FUZZNET_BIN)' '$(DESTDIR)$(HULL_LIBEXEC)/hull-fuzznet'
+	install -d '$(DESTDIR)$(PREFIX)/bin'
+	ln -sf '$(HULL_LIBEXEC)/hull-fuzznet' '$(DESTDIR)$(PREFIX)/bin/hull-fuzznet'
+	install -D -m 0644 packaging/hull-fuzznet.1 '$(DESTDIR)$(PREFIX)/share/man/man1/hull-fuzznet.1'
+
 # What install wrote, by name. The three directories are the ones it
 # copied, each removed by its full name under a HULL_LIBEXEC checked
 # first to be absolute and to end in /hull.
@@ -1150,13 +1171,14 @@ uninstall:
 	    '$(DESTDIR)$(PREFIX)/bin/hull-32x' '$(DESTDIR)$(PREFIX)/share/man/man1/hull-32x.1' \
 	    '$(DESTDIR)$(PREFIX)/share/man/man1/hull.1' '$(DESTDIR)$(PREFIX)/share/man/man1/hull-gui.1' \
 	    '$(DESTDIR)$(PREFIX)/share/man/man1/hull-tui.1' '$(DESTDIR)$(PREFIX)/share/man/man1/hull-nes.1' \
+	    '$(DESTDIR)$(PREFIX)/bin/hull-fuzznet' '$(DESTDIR)$(PREFIX)/share/man/man1/hull-fuzznet.1' \
 	    '$(DESTDIR)$(PREFIX)/share/applications/$(GUI_ID).desktop' \
 	    '$(DESTDIR)$(PREFIX)/share/icons/hicolor/scalable/apps/$(GUI_ID).svg'
 	@for n in $(ICON_SIZES); do \
 		echo "rm -f $(DESTDIR)$(PREFIX)/share/icons/hicolor/$${n}x$${n}/apps/$(GUI_ID).png"; \
 		rm -f '$(DESTDIR)$(PREFIX)'/share/icons/hicolor/$${n}x$${n}/apps/$(GUI_ID).png; \
 	done
-	@for f in $(INSTALL_FILES) hull-gui hull-nes MesenCore.so hull-apple2 applewin_libretro.so hull-genesis hull-32x; do \
+	@for f in $(INSTALL_FILES) hull-gui hull-nes MesenCore.so hull-apple2 applewin_libretro.so hull-genesis hull-32x hull-fuzznet; do \
 		echo "rm -f $(DESTDIR)$(HULL_LIBEXEC)/$$f"; rm -f '$(DESTDIR)$(HULL_LIBEXEC)'/$$f; \
 	done
 	@for d in $(INSTALL_DIRS); do \
@@ -1175,7 +1197,7 @@ DEB_DIR       ?= $(BUILD_DIR)/deb
 DEB_BUILD_DIR ?= build-deb
 DEB_PACKAGES   = hull hull-dbgsym hull-gui hull-gui-dbgsym hull-nes hull-nes-dbgsym \
                  hull-apple2 hull-apple2-dbgsym hull-genesis hull-genesis-dbgsym hull-kernel \
-                 hull-esp-qemu hull-esp-qemu-dbgsym
+                 hull-esp-qemu hull-esp-qemu-dbgsym hull-fuzznet hull-fuzznet-dbgsym
 
 # debian/files, which dpkg-buildpackage appends to, would list every earlier
 # build's packages; DEB_DIR keeps this version's alone, an earlier one's
@@ -1204,7 +1226,7 @@ deb:
 	  { dpkg-deb -c '$(DEB_DIR)'/hull-kernel_$(VERSION)_*.deb | grep -q 'usr/libexec/hull/vmlinuz-hull$$' && \
 	    dpkg-deb -c '$(DEB_DIR)'/hull-kernel_$(VERSION)_*.deb | grep -q 'modules-hull/lib/modules/.*/modules.dep$$'; } || \
 	  { echo "deb: hull-kernel lacks vmlinuz-hull or its modules" >&2; exit 1; }; } && \
-	for p in hull hull-gui hull-nes hull-apple2 hull-genesis hull-32x; do \
+	for p in hull hull-gui hull-nes hull-apple2 hull-genesis hull-32x hull-fuzznet; do \
 		said=$$(QT_QPA_PLATFORM=offscreen timeout 20 "$$check/usr/libexec/hull/$$p" --version | head -n 1); \
 		case $$said in "$$p $(VERSION)"|"$$p $(VERSION) ("*) ;; *) false ;; esac || \
 			{ echo "deb: the packaged $$p says '$$said', VERSION $(VERSION)" >&2; exit 1; }; \
@@ -1295,6 +1317,10 @@ $(BUILD_DIR)/test/plan_test: $(TEST_PLAN_OBJS) $(PLAN_OBJS) $(SPEC_OBJS) $(SEXPR
 
 $(BUILD_DIR)/test/wire_test: $(TEST_WIRE_OBJS) $(WIRE_OBJS) $(SEXPR_OBJS)
 	$(CC) $(HOST_CFLAGS) -o $@ $^
+
+$(BUILD_DIR)/test/relay_test: $(TEST_RELAY_OBJS) $(RELAY_OBJS) $(BUILD_DIR)/agent/framing.o $(GEN_DIR)/message.o \
+                               $(SEXPR_OBJS)
+	$(CC) $(HOST_CFLAGS) -o $@ $^ -lz
 
 $(BUILD_DIR)/test/idmap_test: $(TEST_IDMAP_OBJS) $(BUILD_DIR)/engine/idmap.o
 	$(CC) $(HOST_CFLAGS) -o $@ $^
@@ -1465,14 +1491,85 @@ $(BUILD_DIR)/test/iso_test: $(TEST_ISO_OBJS) $(BUILD_DIR)/engine/iso.o $(GEN_DIR
          $(ENGINE_OBJS:.o=.d) $(STORE_OBJS:.o=.d) $(OCI_OBJS:.o=.d) $(CLI_OBJS:.o=.d) $(CORE_OBJS:.o=.d) \
          $(TEST_OBJS:.o=.d) $(BUILD_DIR)/nes/ines.d $(BUILD_DIR)/nes/nes.d $(BUILD_DIR)/nes/main.d $(BUILD_DIR)/play/serve.d $(BUILD_DIR)/apple2/main.d $(BUILD_DIR)/test/nes_conformance_test.d $(BUILD_DIR)/test/nes_test.d \
          $(BUILD_DIR)/agent/agent.d $(BUILD_DIR)/genesis/main.d $(GENPLUS_OBJS:.o=.d) \
-         $(BUILD_DIR)/sega32x/main.d $(PICO_OBJS:.o=.d)
+         $(BUILD_DIR)/sega32x/main.d $(PICO_OBJS:.o=.d) \
+         $(RELAY_OBJS:.o=.d) $(RELAY_MAIN:.o=.d) $(FLOG_OBJS:.o=.d)
+
+# --- hosts over fuzznet -------------------------------------------------------
+
+# hull-fuzznet (project.md section 4.10, #fuzznet-hosts): what `hull -H
+# fuzznet://HOST` runs, and what answers it at HOST. Its own target, not
+# all's, and the one program here that links fuzznet's node, which fuzznet's
+# own Makefile builds, `daemon-lib`, over this tree's one copy of each thing
+# it needs and with what hull has no use for left out.
+ifneq ($(filter hull-fuzznet install-fuzznet check-fuzznet,$(MAKECMDGOALS)),)
+ifeq ($(wildcard fuzznet/node/daemon.h),)
+FUZZNET_FETCH := $(shell $(call SUBMODULE_FETCH_SH,fuzznet,fuzznet))
+endif
+ifeq ($(wildcard flog/flog.h),)
+FLOG_FETCH := $(shell $(call SUBMODULE_FETCH_SH,flog,flog))
+endif
+ifeq ($(wildcard monocypher/src/monocypher.c),)
+MONOCYPHER_FETCH := $(shell $(call SUBMODULE_FETCH_SH,monocypher,monocypher))
+endif
+ifeq ($(and $(wildcard fuzznet/node/daemon.h),$(wildcard flog/flog.h),$(wildcard monocypher/src/monocypher.c)),)
+$(error fuzznet/, flog/ or monocypher/ is empty and could not be fetched: hull-fuzznet is built with them)
+endif
+endif
+
+hull-fuzznet: $(HULL) $(FUZZNET_BIN)
+
+$(RELAY_GEN) &: relay/relay_call.situ $(SITU_COMPILER)
+	@mkdir -p '$(GEN_DIR)'
+	$(SITUC) build --target c --prefix hull_call --out '$(GEN_DIR)' relay/relay_call.situ
+
+$(BUILD_DIR)/relay/%.o: relay/%.c VERSION | $(GEN_HEADERS) $(AGENT_GEN) $(RELAY_GEN)
+	@mkdir -p '$(@D)'
+	$(CC) $(CPPFLAGS) -Irelay -Ifuzznet -Iflog -DHULL_VERSION='"$(VERSION)"' $(HOST_CFLAGS) $(WARNINGS) \
+	      $(DEPFLAGS) -c -o $@ $<
+
+$(BUILD_DIR)/flog/%.o: flog/%.c
+	@mkdir -p '$(@D)'
+	$(CC) -Iflog $(HOST_CFLAGS) $(DEPFLAGS) -c -o $@ $<
+
+# A change of the flags or of a submodule's commit takes the old objects
+# with it: fuzznet's Makefile sees neither, and its clean takes no absolute
+# path. FORCE, since only the sub-make knows its own sources.
+$(FUZZNET_LIB): FORCE
+	@mkdir -p '$(@D)'
+	@{ printf '%s\n' '$(CC) $(FUZZNET_FLAGS) $(FUZZNET_WITHOUT)'; \
+	   for d in fuzznet monocypher flog; do git -C $$d rev-parse HEAD 2>/dev/null || true; done; } > '$(@D)/built-with.new'
+	@if cmp -s '$(@D)/built-with.new' '$(@D)/built-with'; then rm -f '$(@D)/built-with.new'; else \
+		if [ -f '$(@D)/built-with' ]; then \
+			$(MAKE) --no-print-directory -s -C fuzznet BUILD_DIR="$$(realpath --relative-to=fuzznet '$(@D)')" \
+			    $(FUZZNET_WITHOUT) $(FUZZNET_OVER) clean || exit 1; fi; \
+		mkdir -p '$(@D)'; \
+		{ printf '%s\n' '$(CC) $(FUZZNET_FLAGS) $(FUZZNET_WITHOUT)'; \
+		  for d in fuzznet monocypher flog; do git -C $$d rev-parse HEAD 2>/dev/null || true; done; } > '$(@D)/built-with'; \
+		rm -f '$(@D)/built-with.new'; fi
+	@CPPFLAGS= CFLAGS='$(FUZZNET_FLAGS)' $(MAKE) --no-print-directory -s -C fuzznet BUILD_DIR='$(abspath $(@D))' \
+		$(FUZZNET_WITHOUT) $(FUZZNET_OVER) daemon-lib
+
+# flog's objects are in fuzznet's archive too, the same commit's: these come
+# first, and a linker takes from an archive only what nothing defined.
+$(FUZZNET_BIN): $(RELAY_MAIN) $(RELAY_OBJS) $(BUILD_DIR)/agent/framing.o $(GEN_DIR)/message.o $(SEXPR_OBJS) \
+                $(FLOG_OBJS) $(FUZZNET_LIB)
+	$(CC) $(HOST_CFLAGS) -o $@ $(filter %.o,$^) $(filter %.a,$^) -lz -lm -pthread
+
+# Two nodes on this host, each with a store and a core of its own.
+check-fuzznet: $(FUZZNET_BIN) $(HULL) $(AGENT_BIN) $(PROBE) $(BUILD_DIR)/test/fuzznet_face
+	BUILD_DIR='$(BUILD_DIR)' $(PYTHON) test/fuzznet_test.py '$(HULL)' '$(FUZZNET_BIN)' '$(PROBE)' \
+		'$(BUILD_DIR)/test/fuzznet_face'
+
+$(BUILD_DIR)/test/fuzznet_face: test/fuzznet_face.c $(FUZZNET_LIB)
+	@mkdir -p '$(@D)'
+	$(CC) -Ifuzznet $(HOST_CFLAGS) -o $@ $(filter %.c,$^) $(filter %.a,$^) -lz -lm -pthread
 
 # --- checks -----------------------------------------------------------------
 
 # Appendices A and B and the core protocol (project.md section 4.10) as
 # situ describes them: schemas nothing is generated from yet, held to
 # their committed maps and to vectors of real bytes.
-DESCRIBED = manifest/manifest agent/protocol core/frontend engine/disc core/frame
+DESCRIBED = manifest/manifest agent/protocol core/frontend engine/disc core/frame relay/relay_call
 
 check: style contract test
 
@@ -1489,6 +1586,7 @@ test: $(TEST_BINS) $(HULL) $(AGENT_BIN) $(PROBE) $(ARM64_PROBE) $(NSS_LIB) $(ROO
 	$(BUILD_DIR)/test/registry_test
 	$(BUILD_DIR)/test/plan_test
 	$(BUILD_DIR)/test/wire_test
+	$(BUILD_DIR)/test/relay_test
 	$(BUILD_DIR)/test/sha256_test
 	$(BUILD_DIR)/test/verity_test
 	$(BUILD_DIR)/test/idmap_test
@@ -1853,6 +1951,7 @@ sanitize-run: $(filter-out $(BUILD_DIR)/test/tree_tar,$(TEST_BINS)) $(HULL)
 	ASAN_OPTIONS=detect_leaks=1 $(BUILD_DIR)/test/registry_test
 	ASAN_OPTIONS=detect_leaks=1 $(BUILD_DIR)/test/plan_test
 	ASAN_OPTIONS=detect_leaks=1 $(BUILD_DIR)/test/wire_test
+	ASAN_OPTIONS=detect_leaks=1 $(BUILD_DIR)/test/relay_test
 	ASAN_OPTIONS=detect_leaks=1 $(BUILD_DIR)/test/sha256_test
 	ASAN_OPTIONS=detect_leaks=1 $(BUILD_DIR)/test/verity_test
 	ASAN_OPTIONS=detect_leaks=1 $(BUILD_DIR)/test/idmap_test
@@ -2333,6 +2432,7 @@ contract:
 	$(SITUC) map --check core/frontend.situ
 	$(SITUC) map --check engine/disc.situ
 	$(SITUC) map --check core/frame.situ
+	$(SITUC) map --check relay/relay_call.situ
 
 hooks:
 	@if ! command -v git >/dev/null 2>&1; then \
@@ -2370,6 +2470,8 @@ clean: deb-clean
 	        $(GUI_TEST_FILES) \
 	        $(HULL_GENESIS) $(BUILD_DIR)/genesis/main.o $(BUILD_DIR)/genesis/main.d $(GENPLUS_OBJS) $(GENPLUS_OBJS:.o=.d) \
 	        $(HULL_32X) $(BUILD_DIR)/sega32x/main.o $(BUILD_DIR)/sega32x/main.d $(PICO_OBJS) $(PICO_OBJS:.o=.d) \
+	        $(FUZZNET_BIN) $(RELAY_MAIN) $(RELAY_MAIN:.o=.d) $(RELAY_OBJS) $(RELAY_OBJS:.o=.d) $(RELAY_GEN) \
+	        $(FLOG_OBJS) $(FLOG_OBJS:.o=.d) $(BUILD_DIR)/test/fuzznet_face \
 	        $(PICO_GEN)/m68kmake $(PICO_GEN)/m68kops.c $(PICO_GEN)/m68kops.h $(PICO_STAMP) $(GENPLUS_STAMP)
 	@# qmake's builds, each cleaned by its own Makefile, which names its files.
 	@# The guard shares the line: make runs a line holding $(MAKE) even under
@@ -2379,6 +2481,10 @@ clean: deb-clean
 	    if [ -f '$(BUILD_DIR)/'"$$sub"/Makefile ]; then \
 	        $(MAKE) -s -C '$(BUILD_DIR)/'"$$sub" distclean; fi; \
 	done
+	@case "$(firstword $(MAKEFLAGS))" in -*) ;; *[nt]*) exit 0 ;; esac; \
+	if [ -f '$(BUILD_DIR)/fuzznet/built-with' ]; then \
+	    $(MAKE) --no-print-directory -s -C fuzznet BUILD_DIR="$$(realpath --relative-to=fuzznet '$(BUILD_DIR)/fuzznet')" \
+	        $(FUZZNET_WITHOUT) $(FUZZNET_OVER) clean; rm -f '$(BUILD_DIR)/fuzznet/built-with'; fi
 	@# check-sanitize's own build, cleaned as this one is, by name; one level
 	@# down only, there being no sanitize/sanitize to go on to.
 	@if [ -d '$(BUILD_DIR)/sanitize' ]; then $(MAKE) -s BUILD_DIR='$(BUILD_DIR)/sanitize' clean; fi

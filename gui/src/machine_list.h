@@ -43,7 +43,8 @@ QStringList load_removed();
 void        save_removed(const QStringList &files);
 
 /* The other hosts whose machines and runs are shown beside this one's,
- * each ssh://[USER@]HOST[:PORT][/DIR]; given without ssh:// too. */
+ * each ssh://[USER@]HOST[:PORT][/DIR]; given without ssh:// too;
+ * or fuzznet://HOST. */
 QStringList other_hosts();
 void        save_other_hosts(const QString &typed);
 

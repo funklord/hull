@@ -234,7 +234,8 @@ static void add_member(hull_pool *pool, const hull_sexpr_doc *doc, const hull_se
 
 		field(doc, item, "address", m.address, sizeof m.address);
 		if (m.address[0] == '\0' ||
-		    (strcmp(m.address, "local") != 0 && strncmp(m.address, "ssh://", 6u) != 0) ||
+		    (strcmp(m.address, "local") != 0 && strncmp(m.address, "ssh://", 6u) != 0 &&
+		     strncmp(m.address, "fuzznet://", 10u) != 0) ||
 		    strpbrk(m.address, " \t\r\n") != NULL) {
 			snprintf(pool->wrong, sizeof pool->wrong, "host %s has no (address \"ssh://HOST\") "
 			         "or (address \"local\")", m.name);

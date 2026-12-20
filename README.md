@@ -1107,6 +1107,21 @@ Every command to a host shares one ssh connection, kept a minute past the
 last, so a script may ask as often as it likes; `HULL_SSH_CONTROL=` turns
 that off.
 
+**Over [fuzznet](https://github.com/funklord/fuzznet)** where there is no
+ssh to the host, or no account to give out: `hull -H fuzznet://nas/srv/app
+run`, with the package `hull-fuzznet` at both ends.
+
+| Once, at | |
+|---|---|
+| both | `hull-fuzznet serve`, left running, its UDP port (6280, unless that was taken) let in by the firewall |
+| both | `hull-fuzznet address ADDRESS PORT`, where the other finds it |
+| `nas` | `hull-fuzznet invite`, which prints a code |
+| this host | `hull-fuzznet join CODE` |
+| `nas` | `hull-fuzznet permit HOST`: until then, nobody may use its hull |
+
+`hull-fuzznet hosts` lists who answers. What runs a command on the far host
+-- `images`, `pull`, `build`, a source in its store -- still goes by ssh.
+
 **Files of this side for a run there**, with nothing left on either disk:
 the machine waits for them on a pipe of its own, and they go in by `hull
 exec`. With `run.conf`

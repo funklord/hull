@@ -1,0 +1,34 @@
+# What relay/relay_call.situ must accept, checked by `make test` with `situc verify`.
+
+# name: which machine is this
+ask name 01 01 00 01 02 03 04 05 06 07 08 09 0A 0B 0C 0D 0E 0F 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00
+
+# open: a connection asked for
+ask open 01 02 00 01 02 03 04 05 06 07 08 09 0A 0B 0C 0D 0E 0F 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00
+
+# first: the hello, whole in one part, nothing heard yet
+ask first 01 03 00 01 02 03 04 05 06 07 08 09 0A 0B 0C 0D 0E 0F 00 00 00 01 00 00 00 00 00 00 00 01 00 00 00 00 00 00 00 1E 00 00 00 1E 00 28 35 3A 68 65 6C 6C 6F 28 32 3A 63 68 31 3A 30 29 28 35 3A 70 72 6F 74 6F 31 3A 31 29 29
+
+# poll: nothing to say, the third message wanted from its 730th byte
+ask poll 01 03 00 01 02 03 04 05 06 07 08 09 0A 0B 0C 0D 0E 0F 00 00 00 03 00 00 02 DA 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00
+
+# gone: the frontend has gone
+ask gone 01 04 00 01 02 03 04 05 06 07 08 09 0A 0B 0C 0D 0E 0F 00 00 00 01 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00
+
+# zlib: the second part of a packed message
+ask zlib 01 03 00 01 02 03 04 05 06 07 08 09 0A 0B 0C 0D 0E 0F 00 00 00 02 00 00 00 00 00 00 00 04 00 00 00 FF 00 00 02 58 00 00 07 6C 01 01 02
+
+# going: nothing to say back
+answer going 01 00 00 00 00 02 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00
+
+# ended: the core has closed
+answer ended 01 01 00 00 00 05 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00
+
+# unknown: no such session
+answer unknown 01 02 00 00 00 01 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00
+
+# refused: why, in words
+answer refused 01 03 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 6E 6F 20 63 6F 72 65
+
+# named: the machine
+answer named 01 04 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 6E 61 73

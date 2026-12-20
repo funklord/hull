@@ -9,6 +9,12 @@
  * shape. It beats the `ssh -L` this entry first named: the far socket's
  * path, which rests on the far side's XDG_RUNTIME_DIR, need not be known
  * here, no socket file is left here, and a core is started there.
+ *
+ * Or over fuzznet (#fuzznet-hosts): hull-fuzznet, beside this program, is
+ * run in ssh's place and carries the same messages by calls between the two
+ * hosts' nodes. Only a connection to a core goes that way. What hands a
+ * command line to the far host's shell goes by ssh alone, as fuzznet gives
+ * nobody a shell.
  */
 
 #define _GNU_SOURCE
@@ -34,13 +40,18 @@ int hull_dial_parse(const char *url, hull_dial_target *out, char *why, size_t ca
 	size_t      length;
 
 	memset(out, 0, sizeof *out);
-	if (strncmp(at, "ssh://", 6u) != 0) {
-		snprintf(why, cap, "-H takes ssh://[USER@]HOST[:PORT][/DIR], not %s", url);
+	out->fuzznet = strncmp(at, "fuzznet://", 10u) == 0;
+	if (!out->fuzznet && strncmp(at, "ssh://", 6u) != 0) {
+		snprintf(why, cap, "-H takes ssh://[USER@]HOST[:PORT][/DIR] or fuzznet://HOST[/DIR], not %s", url);
 		return -1;
 	}
-	at += 6;
+	at += out->fuzznet ? 10 : 6;
 	slash = strchr(at, '/');
 	length = slash != NULL ? (size_t)(slash - at) : strlen(at);
+	if (out->fuzznet && strcspn(at, "@:") < length) {
+		snprintf(why, cap, "%s: a fuzznet host has no user or port: its name, or its key", url);
+		return -1;
+	}
 	host = memchr(at, '@', length);
 	host = host != NULL ? host + 1 : at;
 	colon = memchr(host, ':', length - (size_t)(host - at));
@@ -90,6 +101,37 @@ static int shared_path(char *out, size_t cap)
 	       (size_t)snprintf(out, cap, "-oControlPath=%s%s", runtime, leaf) < cap;
 }
 
+int hull_dial_by_ssh(const hull_dial_target *remote, const char *what)
+{
+	if (!remote->fuzznet)
+		return 1;
+	fprintf(stderr, "hull: %s needs a command run on the far host, which goes by ssh: "
+	        "-H fuzznet://%s carries the core's messages alone\n", what, remote->destination);
+	return 0;
+}
+
+/* hull-fuzznet beside this program, or on PATH; HULL_FUZZNET names another. */
+static const char *fuzznet_program(char *out, size_t cap)
+{
+	const char *given = getenv("HULL_FUZZNET");
+	ssize_t     n;
+	char       *slash;
+
+	if (given != NULL && given[0] != '\0')
+		return given;
+	n = readlink("/proc/self/exe", out, cap - 1u);
+	if (n > 0) {
+		out[n] = '\0';
+		slash = strrchr(out, '/');
+		if (slash != NULL && (size_t)(slash - out) + sizeof "/hull-fuzznet" <= cap) {
+			strcpy(slash, "/hull-fuzznet");
+			if (access(out, X_OK) == 0)
+				return out;
+		}
+	}
+	return "hull-fuzznet";
+}
+
 static int dial_with(const hull_dial_target *remote, const char *command, int batch,
                      pid_t *ssh_child, int *said)
 {
@@ -123,6 +165,16 @@ static int dial_with(const hull_dial_target *remote, const char *command, int ba
 		if (dup2(pair[1], 0) < 0 || dup2(pair[1], 1) < 0 ||
 		    (said != NULL && dup2(words[1], 2) < 0))
 			_exit(126);
+		if (remote->fuzznet) {
+			char        room[4200];
+			const char *program = fuzznet_program(room, sizeof room);
+
+			execlp(program, "hull-fuzznet", "dial", remote->destination, (char *)NULL);
+			fprintf(stderr, "hull: hull-fuzznet, which reaches fuzznet://%s: %s%s\n",
+			        remote->destination, strerror(errno),
+			        errno == ENOENT ? ": install it" : "");
+			_exit(127);
+		}
 		argv[n++] = "ssh";
 		argv[n++] = "-T";
 		if (shared) {
@@ -191,6 +243,8 @@ int hull_dial_exec_command(const hull_dial_target *remote, const char *command)
 	char       *ssh[16];
 	int         n = 0;
 
+	if (!hull_dial_by_ssh(remote, "this"))
+		return 2;
 	ssh[n++] = "ssh";
 	ssh[n++] = "-T";
 	if (shared_path(control_path, sizeof control_path)) {
@@ -267,6 +321,8 @@ int hull_dial_broker(const hull_dial_target *remote)
 	char        command[2400];
 	size_t      at;
 
+	if (!hull_dial_by_ssh(remote, "a broker"))
+		return -1;
 	if (far == NULL || far[0] == '\0')
 		far = "hull";
 	/* A shell reads this at the far end, so the directory is quoted; a

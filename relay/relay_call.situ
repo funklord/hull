@@ -1,0 +1,63 @@
+// What one call of the procedure `hull` carries between two hosts'
+// `hull-fuzznet` (project.md section 4.10, #fuzznet-hosts), inside the one
+// word of letters a fuzznet call takes each way: hull's own messages,
+// numbered from 1 in each direction, in as many parts as they need.
+//
+// The asker's host does all the asking. Every ask says what it has of the
+// messages coming down, and every answer what there is of those going up,
+// so an ask whose answer was lost is asked again and nothing is done twice.
+
+target buffer;
+endian big;
+
+// A message's body, agent/message.situ's bound.
+const MAX_BODY = 1048576;
+
+enum op : u8 {
+	name  = 1,  // which machine this is, and whether the asker may use it
+	open  = 2,  // a connection to this user's core, under `session`
+	relay = 3,  // the next parts, each way
+	close = 4,  // the frontend has gone
+}
+
+enum packing : u8 {
+	plain = 0,
+	zlib  = 1,
+}
+
+// A part of message `number`: `at` bytes into the `packed` bytes it takes,
+// the body being `size`. Number 0 with nothing after it is no part.
+struct part {
+	u32      number;
+	u32      at       [max = MAX_BODY];
+	u32      packed   [max = MAX_BODY];
+	u32      size     [max = MAX_BODY];
+	packing  how;
+	u8       bytes[remaining];
+}
+
+struct ask {
+	u8    version      [must_eq = 1];
+	op    op;
+	u8    session[16];
+	u32   want_number; // the message wanted next of those coming down
+	u32   want_at      [max = MAX_BODY];
+	part  up;
+}
+
+enum state : u8 {
+	going   = 0,
+	ended   = 1,  // the core closed, and every message of its has been sent
+	unknown = 2,  // no such session: it was never opened, or was given up
+	refused = 3,  // `down` has number 0 and the reason in words
+	named   = 4,  // `down` has number 0 and the machine's name
+	closed  = 5,  // named, and it lets no other host use its hull
+}
+
+struct answer {
+	u8     version     [must_eq = 1];
+	state  state;
+	u32    want_number; // the message wanted next of those going up
+	u32    want_at     [max = MAX_BODY];
+	part   down;
+}

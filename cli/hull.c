@@ -170,7 +170,7 @@ static void usage(FILE *out)
 	      "       hull reserve POOL [--count N] [--member NAME]... [--kind board|slot]\n"
 	      "                    [--arch A] [--for D] [--wait D|--no-wait] | hull release ID\n"
 	      "       hull pool ls [POOL] [--json] | hull lease ls [--json]\n"
-	      "       hull pool host POOL NAME ssh://HOST|local [--capacity N]\n"
+	      "       hull pool host POOL NAME ssh://HOST|fuzznet://HOST|local [--capacity N]\n"
 	      "       hull pool remove POOL [NAME]\n"
 	      "       hull runs [--json|--summary] [--all] [--label KEY=VALUE]...\n"
 	      "       hull broker DIR | hull broker-dial --dir DIR [--as NAME]\n"
@@ -231,6 +231,7 @@ static void usage(FILE *out)
 	      "       hull core\n"
 	      "       hull engines | hull doctor\n"
 	      "       hull -H ssh://[USER@]HOST[:PORT][/DIR] COMMAND ...\n"
+	      "       hull -H fuzznet://HOST[/DIR] COMMAND ...\n"
 	      "       hull --version\n", out);
 }
 
@@ -1626,7 +1627,8 @@ static int store_sources(const char *file, uint8_t *data, size_t *length, int cr
 
 	/* With -H, a machine of the store is the far store's. */
 	if (remote_given && names_store(data, *length))
-		return remote_sources(file, data, length, create, backends, backend_count);
+		return !hull_dial_by_ssh(&remote, "a machine whose source is the far store's") ? -1 :
+		       remote_sources(file, data, length, create, backends, backend_count);
 	/* A file that does not read is said by the caller, which reads it. */
 	if (hull_spec_open(&spec, data, *length, NULL) != HULL_SPEC_OK)
 		return 0;
@@ -12064,6 +12066,9 @@ int main(int argc, char **argv)
 			setenv("HULL_HOST", url, 1);
 			/* The store's commands that name refs alone run where the
 			 * store is: on the far host, by ssh. */
+			if (argc >= 2 && (store_command(argv[1]) || strcmp(argv[1], "build") == 0) &&
+			    !hull_dial_by_ssh(&remote, argv[1]))
+				return 2;
 			if (argc >= 2 && store_command(argv[1]))
 				return hull_dial_exec(&remote, argc - 1, argv + 1);
 			if (argc >= 2 && strcmp(argv[1], "build") == 0)

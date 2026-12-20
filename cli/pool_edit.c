@@ -247,9 +247,10 @@ int hull_pool_edit_host(const char *pool, const char *name, const char *address,
 		return -1;
 	}
 	if (!is_word(address, 128u) ||
-	    (strcmp(address, "local") != 0 && strncmp(address, "ssh://", 6u) != 0)) {
-		snprintf(why, cap, "a host's address is ssh://[USER@]HOST[:PORT][/DIR], or local for this "
-		         "host");
+	    (strcmp(address, "local") != 0 && strncmp(address, "ssh://", 6u) != 0 &&
+	     strncmp(address, "fuzznet://", 10u) != 0)) {
+		snprintf(why, cap, "a host's address is ssh://[USER@]HOST[:PORT][/DIR], "
+		         "fuzznet://HOST[/DIR], or local for this host");
 		return -1;
 	}
 	if (capacity < 1 || capacity > (long)HULL_POOL_MEMBERS) {

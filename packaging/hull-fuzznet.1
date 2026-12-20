@@ -1,0 +1,104 @@
+.TH HULL-FUZZNET 1 "2026-12-20" "hull" "User Commands"
+.SH NAME
+hull-fuzznet \- reach hull on a person's other hosts over fuzznet
+.SH SYNOPSIS
+.B hull-fuzznet serve
+.RI [ OPTION ...]
+.br
+.B hull-fuzznet address
+.I ADDRESS PORT
+.br
+.B hull-fuzznet invite
+.br
+.B hull-fuzznet join
+.I CODE
+.br
+.B hull-fuzznet permit
+.IR HOST | \fBmember\fR | \fBnone\fR
+.br
+.B hull-fuzznet hosts
+.br
+.B hull-fuzznet dial
+.I HOST
+.SH DESCRIPTION
+.B hull \-H fuzznet://HOST
+runs a command on another host's core as
+.B hull \-H ssh://HOST
+does, over fuzznet, which needs no account, key file or open ssh port
+there: the two hosts are of one person's estate, and find each other as its
+other programs do.
+.B hull-fuzznet
+is what
+.BR hull (1)
+runs for it, and what answers at the other host.
+.PP
+Only the core's messages go this way. The store's commands (images, pull,
+push, tag, diff, gc, build), a machine whose source is of the far store, and
+a broker need a command run on the far host, and go by ssh.
+.SH COMMANDS
+.TP
+.BR serve " [\fIOPTION\fR...]"
+this user's end: their fuzznet node, with hull's procedure in it. Where
+another program of theirs serves the node already, this one follows it and
+is asked through it. With options, they are
+.BR fuzznetd 's;
+without any, the node takes the first free UDP port of fuzznet's span. It
+logs to standard error, and runs until it is stopped.
+.TP
+.BI address " ADDRESS PORT"
+say where other hosts find this one: its own address, and its node's UDP
+port, which is 6280 unless another program had it, and which its firewall
+has to let in. Not needed where another program of the user's has said it.
+.TP
+.B invite
+print a code that lets one host into this user's estate, once.
+.TP
+.BI join " CODE"
+take this host into the estate the code is of.
+.TP
+.BR permit " \fIHOST\fR|" member | none
+who may use this user's hull, which is to run anything as this user: one
+host, every host of the estate, or nobody, as it is until this is said.
+.TP
+.B hosts
+list the estate's other hosts, a line each: the key, the name, and whether it
+lets hosts use its hull, or why it did not answer.
+.TP
+.BI dial " HOST"
+join standard input to
+.IR HOST 's
+core.
+.B hull
+runs this itself.
+.PP
+.I HOST
+is a machine's name, or the first 8 letters of its key or more. By its key is
+quicker, as a name is asked of every host.
+.SH ENVIRONMENT
+.TP
+.B HULL_FUZZNET
+the hull-fuzznet that hull runs, in place of the one beside it or on PATH.
+.TP
+.B HULL_REMOTE_HULL
+the hull that
+.B serve
+starts this user's core with, in place of the one beside it or on PATH.
+.TP
+.B HULL_FUZZNET_SOCKET
+the fuzznet node's socket, in place of fuzznet's default.
+.SH EXIT STATUS
+0 when done; 1 when a host or the node refused or did not answer; 2 for a
+usage error.
+.SH EXAMPLES
+.nf
+nas$ hull-fuzznet serve &
+nas$ hull-fuzznet address 10.0.0.11 6280
+nas$ hull-fuzznet invite
+FZI1:...
+desk$ hull-fuzznet serve &
+desk$ hull-fuzznet join FZI1:...
+nas$ hull-fuzznet permit desk
+desk$ hull \-H fuzznet://nas/srv/app run
+.fi
+.SH SEE ALSO
+.BR hull (1)

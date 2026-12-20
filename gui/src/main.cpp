@@ -168,7 +168,7 @@ int main(int argc, char **argv)
 	parser.addOption(select_option);
 	QCommandLineOption host_option(
 	    QStringList{ QStringLiteral("H"), QStringLiteral("host") },
-	    QStringLiteral("The core of another host, ssh://[USER@]HOST[:PORT][/DIR], reached over "
+	    QStringLiteral("The core of another host, ssh://[USER@]HOST[:PORT][/DIR] or fuzznet://HOST[/DIR], reached over "
 	                   "ssh as `hull -H` reaches it; HULL_HOST says the same."),
 	    QStringLiteral("url"));
 	parser.addOption(host_option);

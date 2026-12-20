@@ -20,3 +20,6 @@ build/
 /debian/hull-nes/
 /debian/hull-apple2/
 /debian/hull-genesis/
+/debian/hull-kernel/
+/debian/hull-esp-qemu/
+/debian/hull-fuzznet/
