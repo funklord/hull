@@ -218,8 +218,8 @@ static session *open_session(const uint8_t *host, const uint8_t *id, const char 
 	return s;
 }
 
-static size_t answer_asked(const uint8_t *caller, const hull_relay_asked *asked,
-                           char out[HULL_RELAY_ANSWER_LETTERS + 1u])
+static size_t answer_asked(const uint8_t *caller, const hull_relay_asked *asked, size_t letters,
+                           char out[HULL_RELAY_BINARY_LETTERS + 1u])
 {
 	const char *why = "";
 	session    *s;
@@ -227,7 +227,7 @@ static size_t answer_asked(const uint8_t *caller, const hull_relay_asked *asked,
 
 	if (asked->does == HULL_RELAY_NAME) {
 		gethostname(name, sizeof name - 1u);
-		return hull_relay_answer(NULL, permitted ? HULL_RELAY_NAMED : HULL_RELAY_CLOSED, name, out);
+		return hull_relay_answer(NULL, permitted ? HULL_RELAY_NAMED : HULL_RELAY_CLOSED, name, letters, out);
 	}
 	/* A follower's procedure is open to every host of the estate where no
 	 * rule is set, whatever it asks for itself (fuzznet's call_remote), so
@@ -235,22 +235,22 @@ static size_t answer_asked(const uint8_t *caller, const hull_relay_asked *asked,
 	if (!permitted)
 		return hull_relay_answer(NULL, HULL_RELAY_REFUSED,
 		                         "it lets no other host use its hull: there, `hull-fuzznet permit member`, "
-		                         "or `permit HOST` for one", out);
+		                         "or `permit HOST` for one", letters, out);
 	if (asked->does == HULL_RELAY_OPEN || asked->does == HULL_RELAY_STORE) {
 		s = open_session(caller, asked->session, asked->does == HULL_RELAY_OPEN ? "dial" : "store-dial",
 		                 &why);
 		if (s == NULL)
-			return hull_relay_answer(NULL, HULL_RELAY_REFUSED, why, out);
+			return hull_relay_answer(NULL, HULL_RELAY_REFUSED, why, letters, out);
 		s->heard = now_ms();
-		return hull_relay_answer(NULL, HULL_RELAY_GOING, NULL, out);
+		return hull_relay_answer(NULL, HULL_RELAY_GOING, NULL, letters, out);
 	}
 	s = session_of(caller, asked->session);
 	if (s == NULL)
-		return hull_relay_answer(NULL, HULL_RELAY_UNKNOWN, NULL, out);
+		return hull_relay_answer(NULL, HULL_RELAY_UNKNOWN, NULL, letters, out);
 	s->heard = now_ms();
 	if (asked->does == HULL_RELAY_GONE) {
 		end_session(s, "its frontend has ended");
-		return hull_relay_answer(NULL, HULL_RELAY_UNKNOWN, NULL, out);
+		return hull_relay_answer(NULL, HULL_RELAY_UNKNOWN, NULL, letters, out);
 	}
 	hull_relay_hear_ask(&s->end, asked);
 	/* As much as is there, a message's end being needed to send any. */
@@ -260,28 +260,30 @@ static size_t answer_asked(const uint8_t *caller, const hull_relay_asked *asked,
 	}
 	if (s->end.broken) {
 		end_session(s, "what was said on it was no message of hull's, or memory ran out");
-		return hull_relay_answer(NULL, HULL_RELAY_UNKNOWN, NULL, out);
+		return hull_relay_answer(NULL, HULL_RELAY_UNKNOWN, NULL, letters, out);
 	}
 	return hull_relay_answer(&s->end, hull_relay_end_done(&s->end) ? HULL_RELAY_ENDED : HULL_RELAY_GOING,
-	                         NULL, out);
+	                         NULL, letters, out);
 }
 
 static size_t called(void *ctx, const uint8_t *caller, const fzn_peer_t *peer, const uint8_t *args,
                      size_t length, uint8_t *answer, size_t cap)
 {
-	char             out[HULL_RELAY_ANSWER_LETTERS + 1u];
+	char             out[HULL_RELAY_BINARY_LETTERS + 1u];
 	hull_relay_asked asked;
 	size_t           n;
 
 	(void)ctx;
 	(void)peer;
+	size_t           letters = cap < HULL_RELAY_ANSWER_LETTERS ? cap : HULL_RELAY_ANSWER_LETTERS;
+
 	if (caller == NULL)
 		n = hull_relay_answer(NULL, HULL_RELAY_REFUSED,
-		                      "this host's own users have hull, and a visitor has none of its user's", out);
+		                      "this host's own users have hull, and a visitor has none of its user's", letters, out);
 	else if (!hull_relay_read_ask((const char *)args, length, &asked))
-		n = hull_relay_answer(NULL, HULL_RELAY_REFUSED, "that is no call this hull-fuzznet knows", out);
+		n = hull_relay_answer(NULL, HULL_RELAY_REFUSED, "that is no call this hull-fuzznet knows", letters, out);
 	else
-		n = answer_asked(caller, &asked, out);
+		n = answer_asked(caller, &asked, asked.room < cap ? asked.room : cap, out);
 	if (n > cap)
 		return 0u;
 	memcpy(answer, out, n);
@@ -422,10 +424,10 @@ typedef struct far_host {
 static void ask_name(far_host *host)
 {
 	static const uint8_t nobody[HULL_RELAY_SESSION];
-	char                 letters[HULL_RELAY_ASK_LETTERS + 1u];
+	char                 letters[HULL_RELAY_BINARY_LETTERS + 1u];
 	char                 said[FZN_REPLY_MAX + 1u];
 
-	hull_relay_ask(NULL, HULL_RELAY_NAME, nobody, letters);
+	hull_relay_ask(NULL, HULL_RELAY_NAME, nobody, HULL_RELAY_ASK_LETTERS, HULL_RELAY_ANSWER_LETTERS, letters);
 	host->answered = call(host->key, letters, said, sizeof said);
 	if (host->answered && !hull_relay_hear_answer(NULL, said, strlen(said), &host->is, host->name,
 	                                              sizeof host->name)) {
@@ -559,14 +561,115 @@ static void pause_ms(long ms)
 
 /* One exchange, asked again while it goes unanswered, `trying` ms at most:
  * 1 with what the far end says it is, or 0 having said why. */
+/* A node here or there that takes no binary call, one of fuzznet's from
+ * before its sec 1901: the text call from then on, of a part a tenth the size. */
+static int binary_lost;
+
+/* One call of `key`'s procedure in binary, 4096 bytes each way: 1 with the
+ * answer in `out`, ended, or 0. fuzznet's local binary call (its
+ * node/rrpc_local.situ), spoken here, as its typed client is not in the
+ * node's library: `call_at`, CMD 16 and op 130, the host and the name and
+ * the arguments, each message after two bytes of its length; answered by
+ * `part`s, op 129, and a STATUS, CMD 19, its code 0 for ok. Anything else is
+ * a node that takes no such call. */
+static int call_binary(const char *key, const char *letters, char *out, size_t cap)
+{
+	static uint8_t   buffer[2u * 8192u + 4u];
+	const char      *given = getenv("HULL_FUZZNET_SOCKET");
+	size_t           name = sizeof PROCEDURE - 1u;
+	size_t           length = strlen(letters);
+	size_t           have = 0u, got = 0u;
+	uint8_t         *message = buffer + 2;
+	int              fd = -1;
+	int              ok = 0;
+
+	if (length > HULL_RELAY_BINARY_LETTERS || cap == 0u)
+		return 0;
+	message[0] = 16u;
+	message[1] = 130u;
+	for (unsigned i = 0u; i < FZN_PUBKEY_LEN; i++) {
+		unsigned byte;
+
+		if (sscanf(key + 2u * i, "%2x", &byte) != 1)
+			return 0;
+		message[2u + i] = (uint8_t)byte;
+	}
+	message[2u + FZN_PUBKEY_LEN] = (uint8_t)name;
+	memcpy(message + 3u + FZN_PUBKEY_LEN, PROCEDURE, name);
+	memcpy(message + 3u + FZN_PUBKEY_LEN + name, letters, length);
+	length += 3u + FZN_PUBKEY_LEN + name;
+	buffer[0] = (uint8_t)(length >> 8);
+	buffer[1] = (uint8_t)length;
+	if ((given != NULL && given[0] != '\0' ? fzn_client_connect(given, &fd) : fzn_client_connect_default(&fd)) !=
+	    FZN_CLIENT_OK)
+		return 0;
+	if (send(fd, buffer, length + 2u, MSG_NOSIGNAL) != (ssize_t)(length + 2u)) {
+		fzn_client_close(fd);
+		return 0;
+	}
+	for (;;) {
+		struct pollfd ready = { fd, POLLIN, 0 };
+		ssize_t       n;
+		size_t        used = 0u;
+
+		if (poll(&ready, 1u, 15000) <= 0)
+			break;
+		n = recv(fd, buffer + have, sizeof buffer - have, 0);
+		if (n < 0 && errno == EINTR)
+			continue;
+		if (n <= 0)
+			break;
+		have += (size_t)n;
+		while (have - used >= 2u) {
+			size_t         one = (size_t)buffer[used] << 8 | buffer[used + 1u];
+			const uint8_t *m = buffer + used + 2u;
+
+			if (have - used - 2u < one)
+				break;
+			if (one >= 2u && m[0] == 16u && m[1] == 129u && one - 2u <= cap - 1u - got) {
+				memcpy(out + got, m + 2, one - 2u);
+				got += one - 2u;
+			} else if (one >= 2u && m[0] == 19u) {
+				ok = m[1] == 0u;
+				goto done;
+			} else {
+				goto done;
+			}
+			used += 2u + one;
+		}
+		memmove(buffer, buffer + used, have - used);
+		have -= used;
+	}
+done:
+	fzn_client_close(fd);
+	if (!ok)
+		return 0;
+	out[got] = '\0';
+	return 1;
+}
+
 static int exchange(const char *name, const char *key, hull_relay_end *end, hull_relay_does does,
                     const uint8_t *id, unsigned trying, hull_relay_is *is, char *words, size_t cap)
 {
-	uint64_t began = now_ms();
-	char     letters[HULL_RELAY_ASK_LETTERS + 1u];
-	char     said[FZN_REPLY_MAX + 1u];
+	uint64_t    began = now_ms();
+	static char letters[HULL_RELAY_BINARY_LETTERS + 1u];
+	static char said[HULL_RELAY_BINARY_LETTERS + 1u];
 
-	hull_relay_ask(end, does, id, letters);
+	/* The parts of a connection in binary, where both nodes take it; what
+	 * opens one, in text, whose refusals say what was refused. */
+	if (end != NULL && !binary_lost) {
+		hull_relay_ask(end, does, id, HULL_RELAY_BINARY_LETTERS, HULL_RELAY_BINARY_LETTERS, letters);
+		if (call_binary(key, letters, said, sizeof said)) {
+			if (hull_relay_hear_answer(end, said, strlen(said), is, words, cap))
+				return 1;
+			fprintf(stderr, "hull-fuzznet: %s: its hull-fuzznet speaks another version\n", name);
+			return 0;
+		}
+		binary_lost = 1;
+		fprintf(stderr, "hull-fuzznet: %s: a node here or there takes no binary call: parts a tenth the "
+		        "size from here on, in text\n", name);
+	}
+	hull_relay_ask(end, does, id, HULL_RELAY_ASK_LETTERS, HULL_RELAY_ANSWER_LETTERS, letters);
 	for (;;) {
 		if (call(key, letters, said, sizeof said)) {
 			if (hull_relay_hear_answer(end, said, strlen(said), is, words, cap))

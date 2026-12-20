@@ -27,12 +27,14 @@
 
 #define HULL_RELAY_SESSION 16u
 
-/* The letters an ask and an answer are at most, ended. fuzznet takes a line
- * of 512 bytes with the procedure's and the host's names in it, and the
- * name of who asked beside them, and brings back 1020 (FZN_REQUEST_MAX,
- * FZN_DAEMON_CALL_ESCAPED_MAX); none of these letters is escaped there. */
+/* The letters an ask and an answer are at most, ended. In text fuzznet
+ * takes a line of 512 bytes with the procedure's and the host's names in it,
+ * and the name of who asked beside them, and brings back 1020
+ * (FZN_REQUEST_MAX, FZN_DAEMON_CALL_ESCAPED_MAX); none of these letters is
+ * escaped there. Its binary call takes 4096 each way (its sec 1901). */
 #define HULL_RELAY_ASK_LETTERS    400u
 #define HULL_RELAY_ANSWER_LETTERS 1012u
+#define HULL_RELAY_BINARY_LETTERS 4096u
 
 typedef enum hull_relay_does {
 	HULL_RELAY_NAME = 1,
@@ -79,7 +81,8 @@ typedef struct hull_relay_end {
 typedef struct hull_relay_asked {
 	hull_relay_does does;
 	uint8_t         session[HULL_RELAY_SESSION];
-	uint8_t         packet[HULL_RELAY_ASK_LETTERS];
+	size_t          room;      /* the letters its answer may take */
+	uint8_t         packet[HULL_RELAY_BINARY_LETTERS];
 	uint32_t        length;
 } hull_relay_asked;
 
@@ -97,18 +100,20 @@ void hull_relay_end_write(hull_relay_end *end);
 /* Everything the descriptor said has reached the peer, and it has closed. */
 int  hull_relay_end_done(const hull_relay_end *end);
 
-/* The next ask, in letters, ended; `end` is NULL but to relay. */
+/* The next ask, in `letters` at most, ended, its answer to take `room`;
+ * `end` is NULL but to relay. */
 size_t hull_relay_ask(hull_relay_end *end, hull_relay_does does,
-                      const uint8_t session[HULL_RELAY_SESSION],
-                      char out[HULL_RELAY_ASK_LETTERS + 1u]);
+                      const uint8_t session[HULL_RELAY_SESSION], size_t letters, size_t room,
+                      char out[HULL_RELAY_BINARY_LETTERS + 1u]);
 /* An ask read: 1, or 0 for what is none. */
 int hull_relay_read_ask(const char *letters, size_t length, hull_relay_asked *out);
 /* Its parts taken by the session's end. */
 void hull_relay_hear_ask(hull_relay_end *end, const hull_relay_asked *asked);
 
-/* The answer, of `end`, or of words alone where that is NULL. */
-size_t hull_relay_answer(hull_relay_end *end, hull_relay_is is, const char *words,
-                         char out[HULL_RELAY_ANSWER_LETTERS + 1u]);
+/* The answer, of `end`, or of words alone where that is NULL, in `letters`
+ * at most. */
+size_t hull_relay_answer(hull_relay_end *end, hull_relay_is is, const char *words, size_t letters,
+                         char out[HULL_RELAY_BINARY_LETTERS + 1u]);
 /* An answer heard, its part taken by `end`, or its words written into
  * `words`: 1, or 0 for what is none. */
 int hull_relay_hear_answer(hull_relay_end *end, const char *letters, size_t length, hull_relay_is *is,

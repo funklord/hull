@@ -43,6 +43,7 @@ struct ask {
 	u8    session[16];
 	u32   want_number; // the message wanted next of those coming down
 	u32   want_at      [max = MAX_BODY];
+	u16   room         [min = 400]; // the letters the answer may take
 	part  up;
 }
 

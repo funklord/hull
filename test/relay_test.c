@@ -31,6 +31,11 @@ static unsigned failures;
 
 static const uint8_t id[HULL_RELAY_SESSION] = { 7 };
 
+/* The letters an ask may take, and its answer: a text call's, or a binary
+ * call's. */
+static size_t ask_letters = HULL_RELAY_ASK_LETTERS;
+static size_t answer_letters = HULL_RELAY_ANSWER_LETTERS;
+
 typedef struct side {
 	int            own;    /* the test's end of the descriptor */
 	hull_relay_end end;
@@ -111,7 +116,7 @@ static int far_answers(side *far, const char *letters, char *out)
 	hull_relay_hear_ask(&far->end, &asked);
 	hull_relay_end_read(&far->end);
 	hull_relay_answer(&far->end, hull_relay_end_done(&far->end) ? HULL_RELAY_ENDED : HULL_RELAY_GOING,
-	                  NULL, out);
+	                  NULL, asked.room, out);
 	return 1;
 }
 
@@ -124,8 +129,8 @@ static void test_both_ways(unsigned lose, const char *name)
 	size_t   cap = 4u << 20;
 	uint8_t *up = malloc(cap), *down = malloc(cap), *got_up = malloc(cap), *got_down = malloc(cap);
 	size_t   up_length = 0u, down_length = 0u, up_at = 0u, down_at = 0u, heard_up = 0u, heard_down = 0u;
-	char     letters[HULL_RELAY_ASK_LETTERS + 1u], old[HULL_RELAY_ASK_LETTERS + 1u] = "";
-	char     answer[HULL_RELAY_ANSWER_LETTERS + 1u];
+	char     letters[HULL_RELAY_BINARY_LETTERS + 1u], old[HULL_RELAY_BINARY_LETTERS + 1u] = "";
+	char     answer[HULL_RELAY_BINARY_LETTERS + 1u];
 	side     near, far;
 	unsigned calls = 0u;
 	unsigned dice = 12345u;
@@ -144,8 +149,8 @@ static void test_both_ways(unsigned lose, const char *name)
 		feed(far.own, down, down_length, &down_at);
 		hull_relay_end_read(&near.end);
 		hull_relay_end_write(&near.end);
-		n = hull_relay_ask(&near.end, HULL_RELAY_GO, id, letters);
-		if (n == 0u || n > HULL_RELAY_ASK_LETTERS) {
+		n = hull_relay_ask(&near.end, HULL_RELAY_GO, id, ask_letters, answer_letters, letters);
+		if (n == 0u || n > ask_letters) {
 			CHECK(0, "%s: an ask of %zu letters", name, n);
 			break;
 		}
@@ -187,7 +192,7 @@ static void test_last_words(void)
 {
 	uint8_t       said[256], got[256];
 	size_t        length = message(said, 1u, 100u, 1), at = 0u, heard = 0u;
-	char          letters[HULL_RELAY_ASK_LETTERS + 1u], answer[HULL_RELAY_ANSWER_LETTERS + 1u];
+	char          letters[HULL_RELAY_BINARY_LETTERS + 1u], answer[HULL_RELAY_BINARY_LETTERS + 1u];
 	side          near, far;
 	hull_relay_is is = HULL_RELAY_GOING;
 	unsigned      calls = 0u;
@@ -197,7 +202,7 @@ static void test_last_words(void)
 	feed(far.own, said, length, &at);
 	shutdown(far.own, SHUT_WR);
 	while (is == HULL_RELAY_GOING && calls++ < 10u) {
-		hull_relay_ask(&near.end, HULL_RELAY_GO, id, letters);
+		hull_relay_ask(&near.end, HULL_RELAY_GO, id, ask_letters, answer_letters, letters);
 		far_answers(&far, letters, answer);
 		hull_relay_hear_answer(&near.end, answer, strlen(answer), &is, NULL, 0u);
 	}
@@ -216,7 +221,7 @@ static void test_last_words_crossed(void)
 	uint8_t       said[256], crossing[256], got[256];
 	size_t        length = message(said, 1u, 100u, 1), up = message(crossing, 2u, 50u, 1);
 	size_t        at = 0u, sent = 0u, heard = 0u;
-	char          letters[HULL_RELAY_ASK_LETTERS + 1u], answer[HULL_RELAY_ANSWER_LETTERS + 1u];
+	char          letters[HULL_RELAY_BINARY_LETTERS + 1u], answer[HULL_RELAY_BINARY_LETTERS + 1u];
 	side          near, far;
 	hull_relay_is is = HULL_RELAY_GOING;
 	unsigned      calls = 0u;
@@ -228,7 +233,7 @@ static void test_last_words_crossed(void)
 	feed(near.own, crossing, up, &sent);
 	hull_relay_end_read(&near.end);
 	while (is == HULL_RELAY_GOING && calls++ < 10u) {
-		hull_relay_ask(&near.end, HULL_RELAY_GO, id, letters);
+		hull_relay_ask(&near.end, HULL_RELAY_GO, id, ask_letters, answer_letters, letters);
 		far_answers(&far, letters, answer);
 		hull_relay_hear_answer(&near.end, answer, strlen(answer), &is, NULL, 0u);
 	}
@@ -245,7 +250,7 @@ static void test_slow_reader(void)
 {
 	size_t        cap = 8u << 20, length = 0u, at = 0u;
 	uint8_t      *said = malloc(cap);
-	char          letters[HULL_RELAY_ASK_LETTERS + 1u], answer[HULL_RELAY_ANSWER_LETTERS + 1u];
+	char          letters[HULL_RELAY_BINARY_LETTERS + 1u], answer[HULL_RELAY_BINARY_LETTERS + 1u];
 	side          near, far;
 	hull_relay_is is;
 
@@ -255,7 +260,7 @@ static void test_slow_reader(void)
 		length += message(said + length, i, 1000000u, 0);
 	for (unsigned i = 0u; i < 3000u; i++) {
 		feed(far.own, said, length, &at);
-		hull_relay_ask(&near.end, HULL_RELAY_GO, id, letters);
+		hull_relay_ask(&near.end, HULL_RELAY_GO, id, ask_letters, answer_letters, letters);
 		far_answers(&far, letters, answer);
 		hull_relay_hear_answer(&near.end, answer, strlen(answer), &is, NULL, 0u);
 	}
@@ -269,8 +274,8 @@ static void test_slow_reader(void)
 static void test_refused(void)
 {
 	static const char *const none[] = { "", "A", "====", "AQ", "AgEAAQIDBAUGBwgJCgsMDQ4PAAAAAQ" };
-	char             answer[HULL_RELAY_ANSWER_LETTERS + 1u];
-	char             letters[HULL_RELAY_ASK_LETTERS + 1u];
+	char             answer[HULL_RELAY_BINARY_LETTERS + 1u];
+	char             letters[HULL_RELAY_BINARY_LETTERS + 1u];
 	char             words[64];
 	char             name[900];
 	hull_relay_asked asked;
@@ -283,13 +288,13 @@ static void test_refused(void)
 		CHECK(!hull_relay_hear_answer(NULL, none[i], strlen(none[i]), &is, NULL, 0u),
 		      "taken for an answer: %s", none[i]);
 	}
-	hull_relay_answer(NULL, HULL_RELAY_REFUSED, "no\033[2J core", answer);
+	hull_relay_answer(NULL, HULL_RELAY_REFUSED, "no\033[2J core", answer_letters, answer);
 	CHECK(hull_relay_hear_answer(NULL, answer, strlen(answer), &is, words, sizeof words) &&
 	      is == HULL_RELAY_REFUSED && strcmp(words, "no.[2J core") == 0,
 	      "refused in words came as %d, %s", (int)is, words);
 	memset(name, 'n', sizeof name - 1u);
 	name[sizeof name - 1u] = '\0';
-	CHECK(hull_relay_answer(NULL, HULL_RELAY_NAMED, name, answer) <= HULL_RELAY_ANSWER_LETTERS &&
+	CHECK(hull_relay_answer(NULL, HULL_RELAY_NAMED, name, answer_letters, answer) <= HULL_RELAY_ANSWER_LETTERS &&
 	      hull_relay_hear_answer(NULL, answer, strlen(answer), &is, words, sizeof words) &&
 	      strlen(words) == sizeof words - 1u, "a long name came as %zu letters", strlen(words));
 	/* What is no message of hull's goes no further. */
@@ -298,7 +303,7 @@ static void test_refused(void)
 		CHECK(0, "the socket took nothing");
 	hull_relay_end_read(&near.end);
 	CHECK(near.end.broken && near.end.going == NULL, "three letters went as a message");
-	hull_relay_ask(&near.end, HULL_RELAY_GO, id, letters);
+	hull_relay_ask(&near.end, HULL_RELAY_GO, id, ask_letters, answer_letters, letters);
 	CHECK(hull_relay_read_ask(letters, strlen(letters), &asked) && asked.does == HULL_RELAY_GO,
 	      "an ask with nothing in it is not read");
 	side_close(&near);
@@ -309,6 +314,11 @@ int main(void)
 	signal(SIGPIPE, SIG_IGN);
 	test_both_ways(0u, "every call heard");
 	test_both_ways(3u, "a third of the calls lost each way");
+	ask_letters = answer_letters = HULL_RELAY_BINARY_LETTERS;
+	test_both_ways(0u, "in binary calls");
+	test_both_ways(3u, "in binary calls, a third lost each way");
+	ask_letters = HULL_RELAY_ASK_LETTERS;
+	answer_letters = HULL_RELAY_ANSWER_LETTERS;
 	test_last_words();
 	test_last_words_crossed();
 	test_slow_reader();

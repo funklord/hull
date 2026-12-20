@@ -219,9 +219,12 @@ def test(near: Host, far: Host):
 	                     stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
 	machine = until(running, 20)
 	if check(machine, "the idle machine does not run"):
-		noise = os.urandom(300000)
+		noise = os.urandom(1000000)
+		began = time.monotonic()
 		code, out, err = near.run(HULL, "-H", url, "exec", machine, "--", "/probe", "count", given=noise, seconds=120)
-		check(code == 0 and b"300000" in out, f"exec, 300000 bytes in: {code} {out[:200]} {err}")
+		check(code == 0 and b"1000000" in out, f"exec, 1000000 bytes in: {code} {out[:200]} {err}")
+		check("no binary call" not in err, f"the calls fell back to text: {err}")
+		print(f"fuzznet: 1 MB of noise in in {time.monotonic() - began:.1f} s", flush=True)
 		began = time.monotonic()
 		for _ in range(5):
 			code, out, err = near.run(HULL, "-H", url, "exec", machine, "--", "/probe", "read", "/where")

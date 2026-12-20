@@ -14,9 +14,9 @@
 #include "relay.h"
 
 /* The packets' heads, and what is left of the letters for a part's bytes. */
-#define ASK_HEAD    43u
+#define ASK_HEAD    45u
 #define ANSWER_HEAD 27u
-#define PACKET(letters) ((letters) / 4u * 3u)
+#define PACKET(letters) ((uint32_t)((letters) / 4u * 3u))
 
 static const char letters64[] = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
 
@@ -280,25 +280,27 @@ static uint32_t put(hull_relay_end *end, situ_view_t part, uint8_t *bytes, uint3
 }
 
 size_t hull_relay_ask(hull_relay_end *end, hull_relay_does does,
-                      const uint8_t session[HULL_RELAY_SESSION],
-                      char out[HULL_RELAY_ASK_LETTERS + 1u])
+                      const uint8_t session[HULL_RELAY_SESSION], size_t letters, size_t room,
+                      char out[HULL_RELAY_BINARY_LETTERS + 1u])
 {
-	uint8_t     packet[PACKET(HULL_RELAY_ASK_LETTERS)] = { 0 };
+	uint8_t     packet[PACKET(HULL_RELAY_BINARY_LETTERS)] = { 0 };
+	uint32_t    length = PACKET(letters < HULL_RELAY_BINARY_LETTERS ? letters : HULL_RELAY_BINARY_LETTERS);
 	situ_msg_t  msg;
 	situ_view_t ask, up;
 	uint32_t    n = 0u;
 
-	situ_msg_init(&msg, packet, sizeof packet);
-	if (hull_call_ask_view(&msg, 0u, sizeof packet, &ask) != SITU_OK ||
+	situ_msg_init(&msg, packet, length);
+	if (hull_call_ask_view(&msg, 0u, length, &ask) != SITU_OK ||
 	    hull_call_ask_up_view(ask, &up) != SITU_OK)
 		return 0u;
 	hull_call_ask_version_set(ask, 1u);
 	hull_call_ask_op_set(ask, (hull_call_op_t)does);
 	memcpy(hull_call_ask_session_ptr(ask), session, HULL_RELAY_SESSION);
+	hull_call_ask_room_set(ask, (uint16_t)(room < HULL_RELAY_BINARY_LETTERS ? room : HULL_RELAY_BINARY_LETTERS));
 	if (end != NULL) {
 		hull_call_ask_want_number_set(ask, end->coming_number);
 		hull_call_ask_want_at_set(ask, end->coming_at);
-		n = put(end, up, packet + ASK_HEAD, sizeof packet - ASK_HEAD);
+		n = put(end, up, packet + ASK_HEAD, length - ASK_HEAD);
 	}
 	return to_letters(packet, ASK_HEAD + n, out);
 }
@@ -320,6 +322,7 @@ int hull_relay_read_ask(const char *letters, size_t length, hull_relay_asked *ou
 	if (!view_ask(out->packet, out->length, &msg, &ask, &up))
 		return 0;
 	out->does = (hull_relay_does)hull_call_ask_op_get(ask);
+	out->room = hull_call_ask_room_get(ask);
 	memcpy(out->session, hull_call_ask_session_ptr(ask), HULL_RELAY_SESSION);
 	return 1;
 }
@@ -338,16 +341,17 @@ void hull_relay_hear_ask(hull_relay_end *end, const hull_relay_asked *asked)
 	take(end, up);
 }
 
-size_t hull_relay_answer(hull_relay_end *end, hull_relay_is is, const char *words,
-                         char out[HULL_RELAY_ANSWER_LETTERS + 1u])
+size_t hull_relay_answer(hull_relay_end *end, hull_relay_is is, const char *words, size_t letters,
+                         char out[HULL_RELAY_BINARY_LETTERS + 1u])
 {
-	uint8_t     packet[PACKET(HULL_RELAY_ANSWER_LETTERS)] = { 0 };
+	uint8_t     packet[PACKET(HULL_RELAY_BINARY_LETTERS)] = { 0 };
+	uint32_t    length = PACKET(letters < HULL_RELAY_BINARY_LETTERS ? letters : HULL_RELAY_BINARY_LETTERS);
 	situ_msg_t  msg;
 	situ_view_t answer, down;
 	uint32_t    n = 0u;
 
-	situ_msg_init(&msg, packet, sizeof packet);
-	if (hull_call_answer_view(&msg, 0u, sizeof packet, &answer) != SITU_OK ||
+	situ_msg_init(&msg, packet, length);
+	if (hull_call_answer_view(&msg, 0u, length, &answer) != SITU_OK ||
 	    hull_call_answer_down_view(answer, &down) != SITU_OK)
 		return 0u;
 	hull_call_answer_version_set(answer, 1u);
@@ -355,12 +359,11 @@ size_t hull_relay_answer(hull_relay_end *end, hull_relay_is is, const char *word
 	if (end != NULL) {
 		hull_call_answer_want_number_set(answer, end->coming_number);
 		hull_call_answer_want_at_set(answer, end->coming_at);
-		n = put(end, down, packet + ANSWER_HEAD, sizeof packet - ANSWER_HEAD);
+		n = put(end, down, packet + ANSWER_HEAD, length - ANSWER_HEAD);
 	} else if (words != NULL) {
-		size_t length = strlen(words);
+		size_t said = strlen(words);
 
-		n = length < sizeof packet - ANSWER_HEAD ? (uint32_t)length :
-		    (uint32_t)(sizeof packet - ANSWER_HEAD);
+		n = said < length - ANSWER_HEAD ? (uint32_t)said : length - ANSWER_HEAD;
 		memcpy(packet + ANSWER_HEAD, words, n);
 	}
 	return to_letters(packet, ANSWER_HEAD + n, out);
@@ -369,7 +372,7 @@ size_t hull_relay_answer(hull_relay_end *end, hull_relay_is is, const char *word
 int hull_relay_hear_answer(hull_relay_end *end, const char *letters, size_t length, hull_relay_is *is,
                            char *words, size_t cap)
 {
-	uint8_t     packet[PACKET(HULL_RELAY_ANSWER_LETTERS)];
+	uint8_t     packet[PACKET(HULL_RELAY_BINARY_LETTERS)];
 	situ_msg_t  msg;
 	situ_view_t answer, down;
 	uint32_t    n = from_letters(letters, length, packet, sizeof packet);
