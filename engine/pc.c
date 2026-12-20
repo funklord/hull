@@ -3203,7 +3203,7 @@ static void exec_pc(const hull_machine *m)
 			argv[n++] = fm;
 			argv[n++] = "-device";
 			argv[n++] = "adlib,audiodev=fm";
-			}
+		}
 		if (has_card && strcmp(m->sound, "adlib") != 0) {
 			snprintf(card_dev, sizeof card_dev, "%s,id=card%s", backend, playback);
 			argv[n++] = "-audiodev";
@@ -3217,7 +3217,7 @@ static void exec_pc(const hull_machine *m)
 			}
 			argv[n++] = "-device";
 			argv[n++] = card;
-			}
+		}
 		/* Paused until each is captured, so a beep at power-on is in it. */
 		if (m->audio_wanted)
 			argv[n++] = "-S";
