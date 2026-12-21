@@ -1174,7 +1174,20 @@ The holder, 2026-12-18: hosts connect over fuzznet beside ssh, by messages and n
 - **The far store, since 2026-12-20**: `images`, `pull`, `push`, `tag`, `diff`, `gc`, `build` and a source of the far store go over ssh as a command line. Here they are the `exec` of a machine with no name, answered by `hull store-dial` (`cli/store_dial.c`) in the frontend protocol, so this side is `hull exec`'s own code and nothing new is on the wire. It runs those commands and no other: no shell. A build's directory goes as a tar on the command's stdin, into one `hull far-build` makes and removes. **A broker still goes by ssh alone.**
 - **The cost:** a call holds both nodes for its round trip, a few ms, and 3 s where the far host is gone, as any call of fuzznet's does.
 
-**Measured** by `make check-fuzznet` (56 cases, two nodes on one host, 2026-12-20): a command in 0.02 s, 0.06 s where hull-fuzznet follows another program's node; 3 MB of output, which packs well, in 2 to 5 s; 1 MB of noise in 1.4 s in binary calls and 7.7 s in text, at a load of 70; a node stopped for 6 s loses nothing; a killed frontend takes its machine with it. **Not measured:** two real hosts, and a long round trip, where a part a call is what bounds it. Tried between ml350g6-01 and dl180g6-01 the same day: each one's firewall drops the other's UDP, which is the holder's to open. The trial found what one host cannot: `invite` had asked for fuzznet's `add invite here`, a code good on that machine alone, and two nodes on one host joined by it. It asks for `add invite delegable` now, which wants the host's address said first (`hull-fuzznet address`).
+**Measured** by `make check-fuzznet` (56 cases, two nodes on one host, 2026-12-20): a command in 0.02 s, 0.06 s where hull-fuzznet follows another program's node; 3 MB of output, which packs well, in 2 to 5 s; 1 MB of noise in 1.4 s in binary calls and 7.7 s in text, at a load of 70; a node stopped for 6 s loses nothing; a killed frontend takes its machine with it.
+
+**Two hosts, a firewall each** (`test/fuzznet_wall_test.py`, in `make check-fuzznet`, since 2026-12-21): two chroot machines on a segment, each with its own node, core and nftables input chain of policy drop but for what is established, which is what ml350g6-01 and dl180g6-01 have. The first trial, between those two on 2026-12-20, ended at their firewalls and was left to the holder to open; the holder asked why a firewall should differ on hull, and it does not.
+
+| Firewall that lets the node's UDP port in | |
+|---|---|
+| the inviting host's, alone or with the other | joined, and either uses the other's hull within 3 s; still so after 150 s idle, past conntrack's 120, as fuzznet's rounds keep the flow |
+| the joining host's alone, or neither's | never: the join is asked again and again and dropped. `hull-fuzznet hosts` and `hull -H` say that it has had no answer and what to look at |
+
+So one firewall is opened, the inviting host's, and the other's never. What it found besides: `address` took a port the node does not serve on, silently, and a node run as root serves on 930 and not 6280, so the port is now the node's own where none is given and another is said to differ; and a host that missed one call was called nobody's name, as a name was asked for once, where it is now asked for again for 10 s while a host has not answered.
+
+**A long round trip is slow, a call carrying about 3000 bytes and one being out at a time**, in `hull segment`'s delay: a run takes 0.2 s at 2 ms, 0.5 s at 20 ms and 1.3 s at 100 ms; 1 MB of output 2, 9 and 45 s. More calls at once is fuzznet's to allow, as a call holds both nodes for its round trip; ssh is the way to a host far off.
+
+`invite` had asked for fuzznet's `add invite here`, a code good on that machine alone, found by the trial of 2026-12-20, as two nodes on one host joined by it. It asks for `add invite delegable`, which wants the host's address said first (`hull-fuzznet address`).
 
 **Open**
 

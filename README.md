@@ -1121,11 +1121,16 @@ run`, with the package `hull-fuzznet` at both ends.
 
 | Once, at | |
 |---|---|
-| both | `hull-fuzznet serve`, left running, its UDP port (6280, unless that was taken) let in by the firewall |
-| both | `hull-fuzznet address ADDRESS PORT`, where the other finds it |
+| both | `hull-fuzznet serve`, left running |
+| both | `hull-fuzznet address ADDRESS`, where the other finds it |
+| `nas` | its firewall lets its node's UDP port in: 6280, unless that was taken |
 | `nas` | `hull-fuzznet invite`, which prints a code |
 | this host | `hull-fuzznet join CODE` |
 | `nas` | `hull-fuzznet permit HOST`: until then, nobody may use its hull |
+
+**One firewall opened is enough**, that of the host that invites: a
+firewall lets in what answers its own host, and the one that joined asks
+first. Either may then use the other's hull, where it is permitted.
 
 `hull-fuzznet hosts` lists who answers. `images`, `pull` and `build` act on
 the far host's store, as over ssh.

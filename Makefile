@@ -1570,6 +1570,7 @@ $(FUZZNET_BIN): $(RELAY_MAIN) $(RELAY_OBJS) $(BUILD_DIR)/agent/framing.o $(GEN_D
 check-fuzznet: $(FUZZNET_BIN) $(HULL) $(AGENT_BIN) $(PROBE) $(BUILD_DIR)/test/fuzznet_face
 	BUILD_DIR='$(BUILD_DIR)' $(PYTHON) test/fuzznet_test.py '$(HULL)' '$(FUZZNET_BIN)' '$(PROBE)' \
 		'$(BUILD_DIR)/test/fuzznet_face'
+	$(PYTHON) test/fuzznet_wall_test.py '$(HULL)' '$(FUZZNET_BIN)' '$(PROBE)'
 
 $(BUILD_DIR)/test/fuzznet_face: test/fuzznet_face.c $(FUZZNET_LIB)
 	@mkdir -p '$(@D)'

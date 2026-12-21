@@ -477,7 +477,7 @@ static int each_host(int (*each)(void *ctx, far_host *host), void *ctx)
 
 static int print_host(void *ctx, far_host *host)
 {
-	(void)ctx;
+	*(unsigned *)ctx += 1u;
 	ask_name(host);
 	printf("%s\t%s\t%s\n", host->key, host->answered ? host->name : "-",
 	       !host->answered ? host->why : host->is == HULL_RELAY_NAMED ? "lets hosts use its hull" :
@@ -491,6 +491,8 @@ typedef struct sought {
 	int         by_key;
 	unsigned    found;
 	unsigned    looked;
+	unsigned    silent;   /* which did not answer, so may be it */
+	char        why[256]; /* the last of those's */
 	char        key[2u * FZN_PUBKEY_LEN + 1u];
 } sought;
 
@@ -506,7 +508,53 @@ static int seek(void *ctx, far_host *host)
 	     host->answered && strcasecmp(host->name, want->name) == 0;
 	if (is && want->found++ == 0u)
 		strcpy(want->key, host->key);
+	if (!want->by_key && !host->answered) {
+		want->silent++;
+		strcpy(want->why, host->why);
+	}
 	return 1;
+}
+
+static void pause_ms(long ms)
+{
+	struct timespec t = { ms / 1000, ms % 1000 * 1000000L };
+
+	nanosleep(&t, NULL);
+}
+
+/* Every host asked whether it is called that; and asked again for a while
+ * where none is and one did not answer. A node that missed one answer may
+ * refuse the next calls at once, and a name asked for once was then no
+ * host's, though the host was there. */
+static int seek_named(sought *want)
+{
+	const uint64_t began = now_ms();
+
+	for (;;) {
+		want->looked = want->silent = 0u;
+		if (!each_host(seek, want))
+			return 0;
+		if (want->found != 0u || want->silent == 0u || now_ms() - began > OPENING_MS)
+			return 1;
+		RELAY_LOG("name", FLOG_INFO, "no host that answers is called %s, and %u did not answer (%s): asked again",
+		          want->name, want->silent, want->why);
+		pause_ms(200);
+	}
+}
+
+/* Why the estate has no other host. A join is asked for again and again
+ * and says nothing by itself: where the other end's firewall drops it, that
+ * is all this end ever sees. */
+static void say_alone(void)
+{
+	char said[FZN_REPLY_MAX + 1u];
+
+	fputs(ask_node("get", "join", said, sizeof said) && strcmp(said, "asking") == 0 ?
+	      "this host's `join` has had no answer yet, and is asked again: the host that invited it has to run its "
+	      "node, be found at the address and port it gave `hull-fuzznet address`, and have a firewall that lets "
+	      "that UDP port in\n" :
+	      "this host's fuzznet estate has no other host: `hull-fuzznet invite` on one and `join` on the other "
+	      "make it\n", stderr);
 }
 
 /* The key of the host `name` means: its name, or 8 letters of its key or
@@ -518,20 +566,22 @@ static int find_host(const char *name, char key[2u * FZN_PUBKEY_LEN + 1u])
 
 	want.by_key = length >= 8u && length <= 2u * FZN_PUBKEY_LEN &&
 	              strspn(name, "0123456789abcdef") == length;
-	if (!each_host(seek, &want))
+	if (want.by_key ? !each_host(seek, &want) : !seek_named(&want))
 		return 0;
 	/* A machine may be called what a key could begin with. */
 	if (want.by_key && want.found == 0u && length < 64u) {
 		want.by_key = 0;
-		want.looked = 0u;
-		if (!each_host(seek, &want))
+		if (!seek_named(&want))
 			return 0;
 	}
-	if (want.found == 0u)
-		fprintf(stderr, want.looked == 0u ?
-		        "hull-fuzznet: %s: this host's fuzznet estate has no other host: `hull-fuzznet invite` on "
-		        "one and `join` on the other make it\n" :
-		        "hull-fuzznet: %s: no host of the estate that answers is called that: `hull-fuzznet "
+	if (want.found == 0u && want.looked == 0u) {
+		fprintf(stderr, "hull-fuzznet: %s: ", name);
+		say_alone();
+	} else if (want.found == 0u && want.silent != 0u)
+		fprintf(stderr, "hull-fuzznet: %s: no host of the estate that answers is called that, and %u did not "
+		        "answer: %s; `hull-fuzznet hosts` lists them\n", name, want.silent, want.why);
+	else if (want.found == 0u)
+		fprintf(stderr, "hull-fuzznet: %s: no host of the estate that answers is called that: `hull-fuzznet "
 		        "hosts` lists them\n", name);
 	else if (want.found > 1u)
 		fprintf(stderr, "hull-fuzznet: %s: %u hosts are that: give more of its key, which "
@@ -550,13 +600,6 @@ static int is_final(const char *why)
 	return strncmp(why, "denied", 6u) == 0 || strncmp(why, "malformed", 9u) == 0 ||
 	       strstr(why, "no procedure") != NULL || strstr(why, "not one this node reaches") != NULL ||
 	       strncmp(why, "no fuzznet node", 15u) == 0;
-}
-
-static void pause_ms(long ms)
-{
-	struct timespec t = { ms / 1000, ms % 1000 * 1000000L };
-
-	nanosleep(&t, NULL);
 }
 
 /* One exchange, asked again while it goes unanswered, `trying` ms at most:
@@ -773,26 +816,76 @@ static int say_or_fail(const char *verb, const char *words)
 	return 0;
 }
 
-/* `address ADDRESS PORT`: where other hosts find this one's node. fuzznet
+/* `hosts`: each of them, or why there is none. */
+static int hosts(void)
+{
+	unsigned count = 0u;
+
+	if (!each_host(print_host, &count))
+		return 1;
+	if (count == 0u) {
+		fputs("hull-fuzznet: ", stderr);
+		say_alone();
+	}
+	return 0;
+}
+
+/* The UDP port this user's node serves on, or 0: `get node` answers in
+ * pairs of words, `udp PORT` one of them. */
+static long node_port(void)
+{
+	char  said[FZN_REPLY_MAX + 1u];
+	char *rest = NULL;
+
+	if (!ask_node("get", "node", said, sizeof said))
+		return 0;
+	for (char *word = strtok_r(said, " ", &rest); word != NULL; word = strtok_r(NULL, " ", &rest)) {
+		const char *value = strtok_r(NULL, " ", &rest);
+
+		if (value != NULL && strcmp(word, "udp") == 0)
+			return strtol(value, NULL, 10);
+	}
+	return 0;
+}
+
+/* `address ADDRESS [PORT]`: where other hosts find this one's node. fuzznet
  * leaves saying it to a person or their program, and a host that has not
- * said it is found by nobody. */
+ * said it is found by nobody. The port is the node's own where none is
+ * given; another is taken, as a router may forward it, and said, as a wrong
+ * one shows only as a join nobody answers. */
 static int address(const char *where, const char *port)
 {
-	char words[256];
-	char said[FZN_REPLY_MAX + 1u];
-	long number = strtol(port, NULL, 10);
+	char       words[256];
+	char       said[FZN_REPLY_MAX + 1u];
+	char       own[24];
+	const long serves = node_port();
+	long       number;
 
+	if (port == NULL) {
+		if (serves == 0) {
+			fprintf(stderr, "hull-fuzznet: %s\n", ask_node("get", "node", said, sizeof said) ?
+			        "this user's node serves on no UDP port, so no other host can reach it" : said);
+			return 1;
+		}
+		snprintf(own, sizeof own, "%ld", serves);
+		port = own;
+	}
+	number = strtol(port, NULL, 10);
 	if (where[0] == '\0' || strspn(where, "0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ.:-") !=
 	    strlen(where) || strlen(where) > 128u || strspn(port, "0123456789") != strlen(port) || number < 1 ||
 	    number > 65535) {
-		fprintf(stderr, "hull-fuzznet: address ADDRESS PORT: this host's own, and its node's UDP port\n");
+		fprintf(stderr, "hull-fuzznet: address ADDRESS [PORT]: this host's own, and its node's UDP port\n");
 		return 2;
 	}
 	snprintf(words, sizeof words, "setting host net/address %s%%20%ld", where, number);
-	if (ask_node("set", words, said, sizeof said))
-		return 0;
-	fprintf(stderr, "hull-fuzznet: %s\n", said);
-	return 1;
+	if (!ask_node("set", words, said, sizeof said)) {
+		fprintf(stderr, "hull-fuzznet: %s\n", said);
+		return 1;
+	}
+	if (serves != 0 && number != serves)
+		fprintf(stderr, "hull-fuzznet: this user's node serves on UDP port %ld, not %ld: right only where a "
+		        "router passes the one on to the other\n", serves, number);
+	return 0;
 }
 
 /* `invite`: a code good for one host, on any machine; delegable, as a host
@@ -806,8 +899,8 @@ static int invite(void)
 		return 0;
 	}
 	fprintf(stderr, strstr(said, "no net/address") != NULL ?
-	        "hull-fuzznet: this host has not said where it is found: `hull-fuzznet address ADDRESS PORT`, its "
-	        "own address and its node's UDP port, 6280 unless that was taken, which its firewall has to let in\n" :
+	        "hull-fuzznet: this host has not said where it is found: `hull-fuzznet address ADDRESS`, its "
+	        "own; its firewall has to let its node's UDP port in, 6280 unless that was taken\n" :
 	        "hull-fuzznet: %s\n", said);
 	return 1;
 }
@@ -839,9 +932,11 @@ static int usage(FILE *out)
 	fputs("hull-fuzznet -- hull's hosts over fuzznet, for `hull -H fuzznet://HOST COMMAND`\n"
 	      "\n"
 	      "  serve [OPTION...]    run this user's end, with fuzznetd's options\n"
-	      "  address ADDRESS PORT where other hosts find this one: its own address and its\n"
-	      "                       node's UDP port, which its firewall has to let in\n"
-	      "  invite               a code that lets one host into this user's estate\n"
+	      "  address ADDRESS [PORT]\n"
+	      "                       where other hosts find this one: its own address, and its\n"
+	      "                       node's UDP port, where a router passes another on to it\n"
+	      "  invite               a code that lets one host into this user's estate; this\n"
+	      "                       host's firewall has to let its node's UDP port in\n"
 	      "  join CODE            this host into the estate the code is of\n"
 	      "  permit WHO           who may use this user's hull, as this user: member (every\n"
 	      "                       host of the estate), one HOST, or none, as it is at first\n"
@@ -867,13 +962,13 @@ int main(int argc, char **argv)
 	if (strcmp(command, "dial") == 0 && argc == 4 && strcmp(argv[3], "store") == 0)
 		return dial(argv[2], HULL_RELAY_STORE);
 	if (strcmp(command, "hosts") == 0 && argc == 2)
-		return each_host(print_host, NULL) ? 0 : 1;
+		return hosts();
 	if (strcmp(command, "permit") == 0 && argc == 3)
 		return permit(argv[2]);
 	if (strcmp(command, "invite") == 0 && argc == 2)
 		return invite();
-	if (strcmp(command, "address") == 0 && argc == 4)
-		return address(argv[2], argv[3]);
+	if (strcmp(command, "address") == 0 && (argc == 3 || argc == 4))
+		return address(argv[2], argc == 4 ? argv[3] : NULL);
 	if (strcmp(command, "join") == 0 && argc == 3) {
 		char words[FZN_REQUEST_MAX];
 
