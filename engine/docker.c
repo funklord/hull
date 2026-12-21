@@ -4587,7 +4587,7 @@ static long pid_inside(long pid, long *uid)
 	if ((status = fopen(path, "re")) == NULL)
 		return 0;
 	*uid = -1;
-	while (fgets(line, sizeof line, status) != NULL)
+	while (fgets(line, sizeof line, status) != NULL) {
 		if (strncmp(line, "Uid:", 4u) == 0) {
 			*uid = strtol(line + 4, NULL, 10);
 		} else if (strncmp(line, "NSpid:", 6u) == 0) {
@@ -4599,6 +4599,7 @@ static long pid_inside(long pid, long *uid)
 				at = end;
 			}
 		}
+	}
 	fclose(status);
 	return inner;
 }
