@@ -26,10 +26,16 @@ def say(text):
 	return start
 
 
+def whole(found, text):
+	"""`found`, but for a word at the very end of `text`, which may go on."""
+	return None if found and found.end() == len(text) and text[-1:].isalnum() else found
+
+
 def wait(mark, start, seconds):
 	end = time.monotonic() + seconds
 	while time.monotonic() < end:
-		found = re.search(mark, heard()[start:], re.M)
+		text = heard()[start:]
+		found = whole(re.search(mark, text, re.M), text)
 		if found:
 			return found.group(0).decode(errors="replace")
 		time.sleep(0.2)

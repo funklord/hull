@@ -17,6 +17,11 @@ def heard():
 	return open(output, "rb").read().replace(b"\r", b"")
 
 
+def whole(found, text):
+	"""`found`, but for a word at the very end of `text`, which may go on."""
+	return None if found and found.end() == len(text) and text[-1:].isalnum() else found
+
+
 console = subprocess.Popen([hull, "exec", machine, "--", "console"], stdin=subprocess.PIPE,
                            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
 time.sleep(1)
@@ -29,7 +34,8 @@ for line, pattern in zip(pairs[::2], pairs[1::2]):
 	found = None
 	while found is None and time.monotonic() < end:
 		time.sleep(0.3)
-		found = re.search(pattern.encode(), heard()[start:], re.M)
+		text = heard()[start:]
+		found = whole(re.search(pattern.encode(), text, re.M), text)
 	print(found.group(0).decode(errors="replace") if found else "nothing", flush=True)
 console.terminate()
 try:

@@ -31,6 +31,13 @@ os.close(secondary)
 said = b""
 
 
+def came(mark, start):
+	"""What `mark` matches of what came since `start`, but for a word at the
+	very end, which may not be all of it: 0x2 was 0x2414 half read."""
+	found = re.search(mark, said[start:])
+	return None if found and start + found.end() == len(said) and said[-1:].isalnum() else found
+
+
 def ask(text, mark=rb">>> ", seconds=20):
 	"""What came that `mark`, a pattern, matches, having typed `text`."""
 	global said
@@ -39,14 +46,14 @@ def ask(text, mark=rb">>> ", seconds=20):
 		os.write(primary, bytes([byte]))
 		time.sleep(0.005)
 	end = time.monotonic() + seconds
-	while time.monotonic() < end and not re.search(mark, said[start:]):
+	while time.monotonic() < end and not came(mark, start):
 		ready, _, _ = select.select([primary], [], [], 0.2)
 		if ready:
 			try:
 				said += os.read(primary, 4096)
 			except OSError:
 				break
-	found = re.search(mark, said[start:])
+	found = came(mark, start)
 	return found.group(0).decode(errors="replace") if found else "nothing"
 
 

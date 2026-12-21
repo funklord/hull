@@ -12,10 +12,16 @@ import time
 hull, machine, output, port, password = sys.argv[1:6]
 
 
+def whole(found, text):
+	"""`found`, but for a word at the very end of `text`, which may go on."""
+	return None if found and found.end() == len(text) and text[-1:].isalnum() else found
+
+
 def wait(mark, seconds):
 	end = time.monotonic() + seconds
 	while time.monotonic() < end:
-		found = re.search(mark, open(output, "rb").read().replace(b"\r", b""))
+		text = open(output, "rb").read().replace(b"\r", b"")
+		found = whole(re.search(mark, text), text)
 		if found:
 			return found
 		time.sleep(0.3)
