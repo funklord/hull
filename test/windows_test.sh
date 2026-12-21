@@ -9,7 +9,7 @@
 # disk while it runs and over an hour: `make check-windows` runs it. Its
 # argument is build/hull.
 #
-# The disc is fetched once into $BUILD_DIR/legacy-media and held to the
+# The disc is fetched once into hull's cache, ~/.cache/hull/legacy-media, and held to the
 # digest fmake measured, Microsoft publishing none for its evaluation
 # images; so is virtio-win 0.1.302, Fedora's build, whose digest is as
 # fetched on 2026-11-21, Fedora publishing md5s of its RPMs alone. Everything else is under $BUILD_DIR/test/windows, removed at the
@@ -36,9 +36,9 @@ if [ ! -f /usr/share/OVMF/OVMF_CODE_4M.secboot.fd ]; then
 	exit 0
 fi
 rm -rf "$dir"
-mkdir -p "$dir/cache" "$BUILD_DIR/legacy-media"
+mkdir -p "$dir/cache" "${XDG_CACHE_HOME:-$HOME/.cache}/hull/legacy-media"
 root=$(cd "$dir" && pwd)
-media=$(cd "$BUILD_DIR/legacy-media" && pwd)
+media=$(cd "${XDG_CACHE_HOME:-$HOME/.cache}/hull/legacy-media" && pwd)
 XDG_RUNTIME_DIR=$(mktemp -d /dev/shm/hull-windows.XXXXXX)
 trap 'rm -rf "$XDG_RUNTIME_DIR"' EXIT
 trap 'exit 1' INT TERM

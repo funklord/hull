@@ -3,9 +3,9 @@
 # 5.0), where pc_test.sh boots only what it wrote itself. Not part of `make
 # check`, needing the network once and qemu: `make check-legacy` runs it. Its
 # argument is build/hull. The systems are FreeDOS 1.4's boot floppy and
-# Debian 3.0's two, fetched once into $BUILD_DIR/legacy-media and held to their
+# Debian 3.0's two, fetched once into hull's cache, ~/.cache/hull/legacy-media, and held to their
 # publishers' sums, then run as the user with nothing of hull's in them. It writes only under
-# $BUILD_DIR, the test's own directory removed at its start and left on
+# $BUILD_DIR and that cache: the test's own directory removed at its start and left on
 # failure, a tmpfs directory of its own removed at its end. Everything it
 # starts is under `timeout`, and the core is the test's, whose idle clock is
 # two seconds.
@@ -30,9 +30,9 @@ if [ ! -x /usr/sbin/sshd ]; then
 	exit 0
 fi
 rm -rf "$dir"
-mkdir -p "$dir/cache" "$BUILD_DIR/legacy-media"
+mkdir -p "$dir/cache" "${XDG_CACHE_HOME:-$HOME/.cache}/hull/legacy-media"
 root=$(cd "$dir" && pwd)
-media=$(cd "$BUILD_DIR/legacy-media" && pwd)
+media=$(cd "${XDG_CACHE_HOME:-$HOME/.cache}/hull/legacy-media" && pwd)
 # The door's host key lives in memory only, so the runtime directory is a
 # tmpfs of the user's.
 XDG_RUNTIME_DIR=$(mktemp -d /dev/shm/hull-legacy.XXXXXX)
