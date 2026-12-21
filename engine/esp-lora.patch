@@ -12651,6 +12651,18 @@ index f0f0d64..99fa127 100644
  static bool esp32_timg_wdt_protected(Esp32TimgWdtState *ws)
  {
      return ws->protect_reg != ESP32_TIMG_WDT_PROTECT_WORD;
+diff --git a/hw/timer/esp32s3_timg.c b/hw/timer/esp32s3_timg.c
+index 3746093..62c59ad 100644
+--- a/hw/timer/esp32s3_timg.c
++++ b/hw/timer/esp32s3_timg.c
+@@ -14,6 +14,7 @@ static void esp32s3_timg_class_init(ObjectClass *klass, void *data)
+ {
+     ESPTimgClass* esp = ESP_TIMG_CLASS(klass);
+     esp->m_has_t1 = true;
++    esp->m_wdt_at_once = true;
+ }
+ 
+ static const TypeInfo esp32s3_timg_info = {
 diff --git a/hw/timer/esp_systimer.c b/hw/timer/esp_systimer.c
 index 11b2db5..2ca2f0b 100644
 --- a/hw/timer/esp_systimer.c
@@ -12677,7 +12689,7 @@ index 11b2db5..2ca2f0b 100644
  }
  
 diff --git a/hw/timer/esp_timg.c b/hw/timer/esp_timg.c
-index f36eaab..c8310a4 100644
+index f36eaab..4d39f45 100644
 --- a/hw/timer/esp_timg.c
 +++ b/hw/timer/esp_timg.c
 @@ -153,6 +153,30 @@ static void esp_timg_rtc_cali_check_timeout(ESPTimgState *s, uint32_t value)
@@ -12711,6 +12723,41 @@ index f36eaab..c8310a4 100644
  static inline uint64_t esp_wdt_ext_clk_frequency(ESPWdtState* wdt)
  {
      ESPTimgState *s = container_of(wdt, ESPTimgState, wdt);
+@@ -696,16 +720,25 @@ static void esp_timg_write(void *opaque, hwaddr addr,
+ 
+         /* Watchdog related registers */
+         case A_TIMG_WDTCONFIG0:
+-            esp_wdt_update_config(&s->wdt, value);
++            /* Bit 22 is reserved where the configuration takes effect as
++             * it is written: as though it were set. */
++            esp_wdt_update_config(&s->wdt, s->wdt.at_once ?
++                                  (value | R_TIMG_WDTCONFIG0_CONF_UPDATE_EN_MASK) : value);
+             break;
+         case A_TIMG_WDTCONFIG1:
+             s->wdt.prescaler_mirror = value;
++            if (s->wdt.at_once) {
++                esp_wdt_update_config(&s->wdt, s->wdt.config0 | R_TIMG_WDTCONFIG0_CONF_UPDATE_EN_MASK);
++            }
+             break;
+         case A_TIMG_WDTCONFIG2:
+         case A_TIMG_WDTCONFIG3:
+         case A_TIMG_WDTCONFIG4:
+         case A_TIMG_WDTCONFIG5:
+             s->wdt.stage_mirror[(addr - A_TIMG_WDTCONFIG2) / sizeof(uint32_t)] = value;
++            if (s->wdt.at_once) {
++                esp_wdt_update_config(&s->wdt, s->wdt.config0 | R_TIMG_WDTCONFIG0_CONF_UPDATE_EN_MASK);
++            }
+             break;
+         case A_TIMG_WDTFEED:
+             esp_wdt_feed(&s->wdt);
+@@ -835,6 +868,7 @@ static void esp_timg_init(Object *obj)
+ 
+     /* Watchdog initialization */
+     s->wdt.wkey = ESP_WDT_DEFAULT_WKEY;
++    s->wdt.at_once = klass->m_wdt_at_once;
+     qdev_init_gpio_out_named(DEVICE(sbd), &s->wdt.reset_irq, ESP_WDT_IRQ_RESET, 1);
+     qdev_init_gpio_out_named(DEVICE(sbd), &s->wdt.interrupt_irq, ESP_WDT_IRQ_INTERRUPT, 1);
+     timer_init_ns(esp_virtual_counter_get_timer(&s->wdt.counter), QEMU_CLOCK_VIRTUAL, esp_wdt_cb, &s->wdt);
 diff --git a/hw/xtensa/Kconfig b/hw/xtensa/Kconfig
 index 5866207..eef1567 100644
 --- a/hw/xtensa/Kconfig
@@ -16394,10 +16441,18 @@ index d8e2955..86d460a 100644
  
  
 diff --git a/include/hw/timer/esp_timg.h b/include/hw/timer/esp_timg.h
-index 2e8de0b..8dcc3a0 100644
+index 2e8de0b..6c04aac 100644
 --- a/include/hw/timer/esp_timg.h
 +++ b/include/hw/timer/esp_timg.h
-@@ -173,8 +173,17 @@ typedef struct ESPTimgState {
+@@ -116,6 +116,7 @@ typedef struct ESPWdtState {
+     ESPVirtualCounter counter;
+     qemu_irq reset_irq;
+     qemu_irq interrupt_irq;
++    bool at_once;       /* its class's m_wdt_at_once */
+ } ESPWdtState;
+ 
+ 
+@@ -173,13 +174,25 @@ typedef struct ESPTimgState {
       * Non-zero entries override the default (C3-compatible) mapping.
       */
      uint32_t cali_osc_freq[8];
@@ -16415,6 +16470,14 @@ index 2e8de0b..8dcc3a0 100644
  
  typedef struct ESPTimgClass {
      SysBusDeviceClass parent_class;
+     /* Virtual attribute */
+     size_t m_has_t1;
++    /* The watchdog's configuration taking effect as it is written, as the
++     * S3's does, which has no CONF_UPDATE_EN bit to wait for. */
++    bool m_wdt_at_once;
+ } ESPTimgClass;
+ 
+ 
 diff --git a/include/hw/xtensa/esp32.h b/include/hw/xtensa/esp32.h
 index 2493bd6..efba13d 100644
 --- a/include/hw/xtensa/esp32.h

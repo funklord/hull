@@ -62,8 +62,11 @@ if "radio" in sys.argv[3:]:
 	ask("n(0); s.write_readinto(bytes([0x1d, 7, 0x40, 0, 0, 0]), b); n(1)", rb">>> ", 10)
 	print("radio", ask("print('is', b[4:].hex())", rb"is [0-9a-f]{4}", 10))
 if "watchdog" in sys.argv[3:]:
-	ask("w = 0x6001f000; mem32[w + 0x64] = 0x50d83aa1; mem32[w + 0x4c] = 80000 << 16; mem32[w + 0x50] = 500", rb">>> ", 10)
-	print("watchdog", ask("mem32[w + 0x48] = 0x80000000 | 3 << 29 | 1 << 22", rb"rst:0x\w+ \(\w+\)", 20))
+	# As ESP-IDF and hal9001 set it: the S3 has no CONF_UPDATE_EN, bit 22,
+	# and a write takes effect as it is made.
+	ask("w = 0x6001f000; mem32[w + 0x64] = 0x50d83aa1; mem32[w + 0x48] = 0; mem32[w + 0x4c] = 80000 << 16; "
+	    "mem32[w + 0x50] = 500; mem32[w + 0x60] = 1", rb">>> ", 10)
+	print("watchdog", ask("mem32[w + 0x48] = 0x80000000 | 3 << 29 | 7 << 18 | 7 << 15", rb"rst:0x\w+ \(\w+\)", 20))
 child.terminate()
 try:
 	child.wait(5)
