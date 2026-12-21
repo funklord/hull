@@ -3747,11 +3747,11 @@ static int put_archive(hull_machine *m, const char *path, const text *tar)
 	return 0;
 }
 
-/* `argv` run in the container as its root, with dropbear's libraries on
- * the path, detached; with `wait`, until it ends, and its status. 0, or -1
+/* `argv` run in the container as `user`, with dropbear's libraries on the
+ * path, detached; with `wait`, until it ends, and its status. 0, or -1
  * with `detail`. */
-static int exec_root(hull_machine *m, const char *what, const char *const *argv, int wait,
-                     long *code)
+static int exec_as(hull_machine *m, const char *user, const char *what, const char *const *argv, int wait,
+                   long *code)
 {
 	text  body = { 0 };
 	char  path[200];
@@ -3759,8 +3759,9 @@ static int exec_root(hull_machine *m, const char *what, const char *const *argv,
 	char *answer = NULL;
 	int   status = 0;
 
-	add_text(&body, "{\"User\":\"0\",\"Env\":[\"LD_LIBRARY_PATH=" HULL_SSHD_GUEST "/"
-	         HULL_SSHD_LIBS "\"],\"Cmd\":[");
+	add_text(&body, "{\"User\":");
+	add_json(&body, user);
+	add_text(&body, ",\"Env\":[\"LD_LIBRARY_PATH=" HULL_SSHD_GUEST "/" HULL_SSHD_LIBS "\"],\"Cmd\":[");
 	for (unsigned i = 0u; argv[i] != NULL; i++) {
 		if (i > 0u)
 			add_text(&body, ",");
@@ -3805,6 +3806,12 @@ static int exec_root(hull_machine *m, const char *what, const char *const *argv,
 		return -1;
 	}
 	return 0;
+}
+
+/* The same as the container's root. */
+static int exec_root(hull_machine *m, const char *what, const char *const *argv, int wait, long *code)
+{
+	return exec_as(m, "0", what, argv, wait, code);
 }
 
 /*
@@ -4566,9 +4573,43 @@ static hull_status docker_stream_eof(hull_core *core, hull_stream *st, hull_erro
 	return HULL_OK;
 }
 
+/* A process's pid in the innermost pid namespace it is in, its container's:
+ * the last of /proc/PID/status's NSpid, and its uid there, Uid's first.
+ * 0 where it cannot be read. */
+static long pid_inside(long pid, long *uid)
+{
+	char  path[64];
+	char  line[256];
+	long  inner = 0;
+	FILE *status;
+
+	snprintf(path, sizeof path, "/proc/%ld/status", pid);
+	if ((status = fopen(path, "re")) == NULL)
+		return 0;
+	*uid = -1;
+	while (fgets(line, sizeof line, status) != NULL)
+		if (strncmp(line, "Uid:", 4u) == 0) {
+			*uid = strtol(line + 4, NULL, 10);
+		} else if (strncmp(line, "NSpid:", 6u) == 0) {
+			char *at = line + 6;
+			char *end;
+
+			for (long n = strtol(at, &end, 10); end != at; n = strtol(at, &end, 10)) {
+				inner = n;
+				at = end;
+			}
+		}
+	fclose(status);
+	return inner;
+}
+
 /* `signum` to an exec's command, while docker says it runs. Docker has no
  * call to signal an exec, and the command is the user's: its host pid,
- * read at the moment of signalling. */
+ * read at the moment of signalling. Where the host refuses -- docker's
+ * AppArmor profile takes no signal from outside the container, EACCES --
+ * the container's own kill sends it, as the command's own user, whom it
+ * may signal with no capability, to the command's pid there; an image
+ * with no kill leaves it unsent. */
 static int signal_exec(const hull_stream *st, int signum)
 {
 	char  path[160];
@@ -4580,8 +4621,24 @@ static int signal_exec(const hull_stream *st, int signum)
 	snprintf(path, sizeof path, "/exec/%s/json", st->id);
 	if (call("GET", path, NULL, &status, &answer) == 0 && status == 200 &&
 	    strstr(answer, "\"Running\":true") != NULL && json_number(answer, "Pid", &pid) &&
-	    pid > 1)
+	    pid > 1) {
 		sent = kill((pid_t)pid, signum) == 0;
+		if (!sent && (errno == EACCES || errno == EPERM)) {
+			char        number[24];
+			char        which[16];
+			char        user[24];
+			long        uid   = -1;
+			long        inner = pid_inside(pid, &uid);
+			long        code  = -1;
+			const char *argv[] = { "kill", which, number, NULL };
+
+			snprintf(number, sizeof number, "%ld", inner);
+			snprintf(which, sizeof which, "-%d", signum);
+			snprintf(user, sizeof user, "%ld", uid);
+			sent = inner > 1 && uid >= 0 &&
+			       exec_as(st->machine, user, "a signal to an exec", argv, 1, &code) == 0 && code == 0;
+		}
+	}
 	free(answer);
 	return sent;
 }
