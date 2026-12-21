@@ -319,10 +319,12 @@ typedef struct board {
 	{ name, "qemu-system-xtensa", ESP_LOAD, "esp8266", flash, 0u, "esp8266_wifi" }
 
 static const board boards[] = {
-	{ "arduino-uno",          "qemu-system-avr", "-bios", NULL, 0u, 0u, NULL },
-	{ "arduino-duemilanove",  "qemu-system-avr", "-bios", NULL, 0u, 0u, NULL },
-	{ "arduino-mega",         "qemu-system-avr", "-bios", NULL, 0u, 0u, NULL },
-	{ "arduino-mega-2560-v3", "qemu-system-avr", "-bios", NULL, 0u, 0u, NULL },
+	/* An Arduino's network is an Ethernet Shield 2's chip on its SPI, in
+	 * hull's own build. */
+	{ "arduino-uno",          "qemu-system-avr", "-bios", NULL, 0u, 0u, "w5500" },
+	{ "arduino-duemilanove",  "qemu-system-avr", "-bios", NULL, 0u, 0u, "w5500" },
+	{ "arduino-mega",         "qemu-system-avr", "-bios", NULL, 0u, 0u, "w5500" },
+	{ "arduino-mega-2560-v3", "qemu-system-avr", "-bios", NULL, 0u, 0u, "w5500" },
 	{ "stm32vldiscovery",     "qemu-system-arm", "-kernel", NULL, 0u, 0u, NULL },
 	{ "netduino2",            "qemu-system-arm", "-kernel", NULL, 0u, 0u, NULL },
 	{ "netduinoplus2",        "qemu-system-arm", "-kernel", NULL, 0u, 0u, NULL },
@@ -1161,6 +1163,11 @@ static int prepare_state(hull_machine *m)
 	if (arm_pflash_faults(m) && esp_lora_beside("qemu-system-aarch64", from, sizeof from) != 0) {
 		snprintf(m->why, sizeof m->why, "(power_cut N) and (flash ...) of an arm64 PC's variables need hull's own "
 		         "build of qemu: the hull-esp-qemu package, or `make esp-qemu-lora install-esp-qemu` in hull's source\n");
+		return -1;
+	}
+	if (is_arduino(b) && (m->network || m->segment_count > 0u) && esp_own_emulator(b, from, sizeof from) != 0) {
+		snprintf(m->why, sizeof m->why, "an Arduino's network, a W5500 on its SPI, needs hull's own build of qemu: "
+		         "the hull-esp-qemu package, or `make esp-qemu-lora install-esp-qemu` in hull's source\n");
 		return -1;
 	}
 	if (is_mt7628(b) && esp_own_emulator(b, from, sizeof from) != 0) {

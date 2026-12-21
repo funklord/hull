@@ -1835,6 +1835,19 @@ index cc41935..1820911 100644
      mc->valid_cpu_types = valid_cpu_types;
  }
  
+diff --git a/hw/avr/Kconfig b/hw/avr/Kconfig
+index b29937b..4977e8e 100644
+--- a/hw/avr/Kconfig
++++ b/hw/avr/Kconfig
+@@ -3,6 +3,8 @@ config AVR_ATMEGA_MCU
+     select AVR_TIMER16
+     select AVR_USART
+     select AVR_POWER
++    select SSI
++    select W5500
+ 
+ config ARDUINO
+     bool
 diff --git a/hw/avr/arduino.c b/hw/avr/arduino.c
 index 48ef478..5f4d1db 100644
 --- a/hw/avr/arduino.c
@@ -1856,7 +1869,7 @@ index 48ef478..5f4d1db 100644
      mc->min_cpus = mc->default_cpus;
      mc->max_cpus = mc->default_cpus;
 diff --git a/hw/avr/atmega.c b/hw/avr/atmega.c
-index 31c8992..b39f5e1 100644
+index 31c8992..f88a9ee 100644
 --- a/hw/avr/atmega.c
 +++ b/hw/avr/atmega.c
 @@ -20,6 +20,7 @@
@@ -1902,12 +1915,12 @@ index 31c8992..b39f5e1 100644
              continue;
          }
          devname = g_strdup_printf("timer%zu", i);
-@@ -350,9 +332,21 @@ static void atmega_realize(DeviceState *dev, Error **errp)
+@@ -350,9 +332,20 @@ static void atmega_realize(DeviceState *dev, Error **errp)
      create_unimplemented_device("avr-twi",          OFFSET_DATA + 0x0b8, 6);
      create_unimplemented_device("avr-adc",          OFFSET_DATA + 0x078, 8);
      create_unimplemented_device("avr-ext-mem-ctrl", OFFSET_DATA + 0x074, 2);
 -    create_unimplemented_device("avr-watchdog",     OFFSET_DATA + 0x060, 1);
-     create_unimplemented_device("avr-spi",          OFFSET_DATA + 0x04c, 3);
+-    create_unimplemented_device("avr-spi",          OFFSET_DATA + 0x04c, 3);
 -    create_unimplemented_device("avr-eeprom",       OFFSET_DATA + 0x03f, 3);
 +    {
 +        uint16_t ports[GPIO_MAX + 1] = { 0 };
@@ -1928,10 +1941,10 @@ index 31c8992..b39f5e1 100644
  static Property atmega_props[] = {
 diff --git a/hw/avr/atmega_parts.c b/hw/avr/atmega_parts.c
 new file mode 100644
-index 0000000..973032a
+index 0000000..f15bbb8
 --- /dev/null
 +++ b/hw/avr/atmega_parts.c
-@@ -0,0 +1,750 @@
+@@ -0,0 +1,875 @@
 +/*
 + * atmega_parts.c -- see hw/avr/atmega_parts.h; after Microchip's DS40002061B
 + * (ATmega328P) and DS40002211A (ATmega2560).
@@ -1952,6 +1965,9 @@ index 0000000..973032a
 +#include "qapi/visitor.h"
 +#include "atmega_parts.h"
 +#include "exec/address-spaces.h"
++#include "hw/ssi/ssi.h"
++#include "hw/qdev-properties.h"
++#include "net/net.h"
 +#include "hw/block/flash_cut.h"
 +#include "hw/block/flash_fault.h"
 +#include "hw/irq.h"
@@ -1973,6 +1989,7 @@ index 0000000..973032a
 +    AtmegaParts *parts;
 +    MemoryRegion mem;
 +    uint8_t ddr, port;
++    bool b;             /* port B, which has SPI's select on it */
 +} Port;
 +
 +typedef struct Timer8 {
@@ -2006,6 +2023,14 @@ index 0000000..973032a
 +    uint32_t page;
 +
 +    uint8_t watchdog, cause, next_cause;
++
++    MemoryRegion spi_mem;
++    SSIBus *spi;
++    qemu_irq select, spi_irq;
++    QEMUTimer *spi_timer;
++    int64_t spi_ready;      /* when the byte on its way is over */
++    uint8_t spcr, spsr, spi_in, spi_next;
++    bool spi_seen;          /* SPSR was read with SPIF in it, and SPDR clears it */
 +
 +    Timer8 timer[2];
 +    Port port[PORTS];
@@ -2485,6 +2510,17 @@ index 0000000..973032a
 +    return at == 1 ? p->ddr : p->port;
 +}
 +
++/* The Ethernet Shield 2's select, digital pin 10: PB2 on an Uno, PB4 on a
++ * Mega. Pulled up where it is no output. */
++static void spi_selected(AtmegaParts *s, const Port *p)
++{
++    const uint8_t pin = s->config.mega ? 1 << 4 : 1 << 2;
++
++    if (p->b && s->spi) {
++        qemu_set_irq(s->select, !(p->ddr & pin) || (p->port & pin));
++    }
++}
++
 +static void port_write(void *opaque, hwaddr at, uint64_t value, unsigned size)
 +{
 +    Port *p = opaque;
@@ -2496,6 +2532,83 @@ index 0000000..973032a
 +    } else {
 +        p->port ^= value;
 +    }
++    spi_selected(p->parts, p);
++}
++
++/* --- SPI, as the master ------------------------------------------------------------ */
++
++enum { SPIE = 0x80, SPE = 0x40, MSTR = 0x10, SPIF = 0x80, WCOL = 0x40, SPI2X = 0x01 };
++
++static void spi_look(AtmegaParts *s)
++{
++    if (s->spi_ready && qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) >= s->spi_ready) {
++        s->spi_ready = 0;
++        s->spsr |= SPIF;
++        s->spi_in = s->spi_next;
++    }
++    qemu_set_irq(s->spi_irq, (s->spsr & SPIF) && (s->spcr & SPIE));
++}
++
++static void spi_over(void *opaque)
++{
++    spi_look(opaque);
++}
++
++static uint64_t spi_read(void *opaque, hwaddr at, unsigned size)
++{
++    AtmegaParts *s = opaque;
++
++    spi_look(s);
++    switch (at) {
++    case 0:
++        return s->spcr;
++    case 1:
++        s->spi_seen = s->spsr & (SPIF | WCOL);
++        return s->spsr;
++    default:
++        if (s->spi_seen) {
++            s->spsr &= ~(SPIF | WCOL);
++            s->spi_seen = false;
++            spi_look(s);
++        }
++        return s->spi_in;
++    }
++}
++
++static void spi_write(void *opaque, hwaddr at, uint64_t value, unsigned size)
++{
++    static const uint8_t divide[4] = { 4, 16, 64, 128 };
++    AtmegaParts *s = opaque;
++
++    spi_look(s);
++    switch (at) {
++    case 0:
++        s->spcr = value;
++        break;
++    case 1:
++        s->spsr = (s->spsr & ~SPI2X) | (value & SPI2X);
++        break;
++    default:
++        if (s->spi_ready) {
++            s->spsr |= WCOL;
++            break;
++        }
++        if (s->spi_seen) {
++            s->spsr &= ~(SPIF | WCOL);
++            s->spi_seen = false;
++        }
++        if ((s->spcr & (SPE | MSTR)) == (SPE | MSTR)) {
++            s->spi_next = s->spi ? ssi_transfer(s->spi, value) : 0xff;
++            s->spi_ready = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) +
++                           muldiv64(8 * divide[s->spcr & 3] >> (s->spsr & SPI2X), NANOSECONDS_PER_SECOND, s->config.xtal_hz);
++            /* A program that waits asks; an interrupt has to come by itself. */
++            if (s->spcr & SPIE) {
++                timer_mod(s->spi_timer, s->spi_ready);
++            }
++        }
++        break;
++    }
++    spi_look(s);
 +}
 +
 +#define OPS(name) \
@@ -2512,6 +2625,7 @@ index 0000000..973032a
 +OPS(mask);
 +OPS(flags);
 +OPS(port);
++OPS(spi);
 +
 +/* --- the device ------------------------------------------------------------ */
 +
@@ -2530,6 +2644,10 @@ index 0000000..973032a
 +    s->eecr = s->eedr = s->spmcsr = 0;
 +    s->eear = 0;
 +    memset(s->general, 0, sizeof(s->general));
++    timer_del(s->spi_timer);
++    s->spcr = s->spsr = s->spi_in = 0;
++    s->spi_ready = 0;
++    s->spi_seen = false;
 +    memset(s->buffer, 0xff, s->page);
 +    if (!s->started) {
 +        s->cause = PORF;
@@ -2549,6 +2667,7 @@ index 0000000..973032a
 +    }
 +    for (unsigned i = 0; i < PORTS; i++) {
 +        s->port[i].ddr = s->port[i].port = 0;
++        spi_selected(s, &s->port[i]);
 +    }
 +}
 +
@@ -2650,7 +2769,26 @@ index 0000000..973032a
 +    }
 +    for (unsigned i = 0; i < PORTS && config->ports[i] != 0; i++) {
 +        s->port[i].parts = s;
++        s->port[i].b = config->ports[i] == 0x23;
 +        map(s, &s->port[i].mem, &port_ops, &s->port[i], "atmega.port", config->ports[i], 3);
++    }
++    /* SPI, and an Ethernet Shield 2 on it where a network of its chip's name
++     * is asked for: -nic user,model=w5500. */
++    s->spi_timer = timer_new_ns(QEMU_CLOCK_VIRTUAL, spi_over, s);
++    s->spi_irq = vector(s, config->mega ? 25 : 18);
++    map(s, &s->spi_mem, &spi_ops, s, "atmega.spi", 0x4c, 3);
++    {
++        NICInfo *net = qemu_find_nic_info("w5500", false, NULL);
++
++        if (net) {
++            DeviceState *chip = qdev_new("w5500");
++
++            s->spi = ssi_create_bus(dev, "spi");
++            qdev_set_nic_properties(chip, net);
++            ssi_realize_and_unref(chip, s->spi, &error_fatal);
++            s->select = qdev_get_gpio_in_named(chip, SSI_GPIO_CS, 0);
++            qemu_set_irq(s->select, 1);
++        }
 +    }
 +    flash_fault_power_on(parts_power_on, s);
 +    avr_parts.opaque = s;
@@ -15743,6 +15881,18 @@ index 0000000..6c31fb6
 +}
 +
 +type_init(sx127x_register_types)
+diff --git a/hw/net/Kconfig b/hw/net/Kconfig
+index 7fcc0d7..8c32424 100644
+--- a/hw/net/Kconfig
++++ b/hw/net/Kconfig
+@@ -158,3 +158,7 @@ config CAN_CTUCANFD_PCI
+     default y if PCI_DEVICES
+     depends on PCI && CAN_CTUCANFD
+     select CAN_BUS
++
++config W5500
++    bool
++    depends on SSI
 diff --git a/hw/net/esp32_emac.c b/hw/net/esp32_emac.c
 new file mode 100644
 index 0000000..7924fdb
@@ -16255,7 +16405,7 @@ index 0000000..7924fdb
 +
 +type_init(emac_register_types)
 diff --git a/hw/net/meson.build b/hw/net/meson.build
-index 00a9e9d..b2ce85f 100644
+index 00a9e9d..ae2ebf9 100644
 --- a/hw/net/meson.build
 +++ b/hw/net/meson.build
 @@ -21,6 +21,7 @@ system_ss.add(when: 'CONFIG_SMC91C111', if_true: files('smc91c111.c'))
@@ -16266,6 +16416,1054 @@ index 00a9e9d..b2ce85f 100644
  system_ss.add(when: 'CONFIG_XGMAC', if_true: files('xgmac.c'))
  system_ss.add(when: 'CONFIG_MIPSNET', if_true: files('mipsnet.c'))
  system_ss.add(when: 'CONFIG_XILINX_AXI', if_true: files('xilinx_axienet.c'))
+@@ -69,4 +70,6 @@ system_ss.add(when: 'CONFIG_ROCKER', if_true: files(
+ ), if_false: files('rocker/qmp-norocker.c'))
+ system_ss.add(files('rocker/rocker-hmp-cmds.c'))
+ 
++system_ss.add(when: 'CONFIG_W5500', if_true: files('w5500.c'))
++
+ subdir('can')
+diff --git a/hw/net/w5500.c b/hw/net/w5500.c
+new file mode 100644
+index 0000000..6aab51a
+--- /dev/null
++++ b/hw/net/w5500.c
+@@ -0,0 +1,1035 @@
++/*
++ * w5500.c -- WIZnet's W5500, an Ethernet chip on SPI that has TCP/IP inside,
++ * for hull. After its data sheet, version 1.1.0; the eight bytes before a
++ * datagram in a UDP socket's receive buffer, which that leaves out, after
++ * WIZnet's application note on UDP: the peer's address, its port, the length.
++ *
++ * There are: frames of variable and of fixed length; the common registers;
++ * eight sockets with buffers of 0 to 16 KB; ARP with RTR and RCR and its
++ * timeout, FARP, an address conflict; UDP, broadcast and multicast received;
++ * ping answered but for MR's PB; "port unreachable" told in UIPR and UPORTR;
++ * TCP as a server and as a client, with retransmission as the data sheet times
++ * it; MACRAW. There are not: PPPoE, wake on LAN, IGMP, keep-alive by itself
++ * (Sn_KPALVTR), the INTn pin -- its registers are -- and the delay of an ACK
++ * without ND. The checksums of what arrives are not looked at.
++ *
++ * This code is licensed under the GPL version 2 or later, as QEMU's is.
++ */
++#include "qemu/osdep.h"
++#include "qemu/bswap.h"
++#include "qemu/guest-random.h"
++#include "qemu/log.h"
++#include "qemu/module.h"
++#include "qemu/timer.h"
++#include "qemu/units.h"
++#include "hw/qdev-properties.h"
++#include "hw/ssi/ssi.h"
++#include "net/checksum.h"
++#include "net/net.h"
++#include "qom/object.h"
++
++#define TYPE_W5500 "w5500"
++OBJECT_DECLARE_SIMPLE_TYPE(W5500State, W5500)
++
++enum { MR = 0x00, GAR = 0x01, SUBR = 0x05, SHAR = 0x09, SIPR = 0x0f, IR = 0x15, SIR = 0x17, RTR = 0x19, RCR = 0x1b,
++       PTIMER = 0x1c, PMRU = 0x26, UIPR = 0x28, UPORTR = 0x2c, PHYCFGR = 0x2e, VERSIONR = 0x39, COMMON = 0x40 };
++enum { SN_MR = 0x00, SN_CR = 0x01, SN_IR = 0x02, SN_SR = 0x03, SN_PORT = 0x04, SN_DHAR = 0x06, SN_DIPR = 0x0c,
++       SN_DPORT = 0x10, SN_MSSR = 0x12, SN_TOS = 0x15, SN_TTL = 0x16, SN_RXBUF = 0x1e, SN_TXBUF = 0x1f, SN_TX_FSR = 0x20,
++       SN_TX_RD = 0x22, SN_TX_WR = 0x24, SN_RX_RSR = 0x26, SN_RX_RD = 0x28, SN_RX_WR = 0x2a, SN_IMR = 0x2c,
++       SN_FRAG = 0x2d, SOCKET = 0x30 };
++enum { IR_CONFLICT = 0x80, IR_UNREACH = 0x40 };
++enum { CON = 1, DISCON = 2, RECV = 4, TIMEOUT = 8, SENDOK = 16 };
++enum { CLOSED = 0x00, INIT = 0x13, LISTEN = 0x14, SYNSENT = 0x15, SYNRECV = 0x16, ESTABLISHED = 0x17, FIN_WAIT = 0x18,
++       CLOSING = 0x1a, CLOSE_WAIT = 0x1c, LAST_ACK = 0x1d, UDP = 0x22, MACRAW = 0x42 };
++enum { FIN = 1, SYN = 2, RST = 4, PSH = 8, ACK = 16 };
++
++#define SOCKETS 8
++#define FRAME_MAX 1514
++
++typedef struct Socket {
++    W5500State *chip;
++    unsigned number;
++    QEMUTimer *timer;
++    uint8_t regs[SOCKET];
++    uint8_t tx[16 * KiB], rx[16 * KiB];
++
++    uint16_t rx_read;       /* Sn_RX_RD as RECV last took it */
++    uint32_t known;         /* the address Sn_DHAR was found for, or 0 */
++    uint8_t asking;         /* the command that waits for ARP, or 0 */
++    unsigned tries;
++    uint32_t rto;           /* in 100 us */
++
++    uint16_t tx_acked;      /* TCP: what the peer has, Sn_TX_RD what was sent, */
++    uint16_t tx_end;        /* and as far as SEND said */
++    bool sending;           /* a SEND whose SENDOK is to come */
++    bool finish, finished;  /* a FIN to send, and sent */
++    uint32_t una, rcv;      /* the sequence number of tx_acked, and the next of the peer's */
++    uint32_t window;
++    uint16_t mss;
++} Socket;
++
++struct W5500State {
++    SSIPeripheral parent;
++    NICState *nic;
++    NICConf conf;
++
++    uint8_t common[COMMON];
++    Socket socket[SOCKETS];
++    uint16_t ident;
++
++    /* The frame on SPI. */
++    unsigned phase;
++    uint16_t offset;
++    uint8_t control;
++};
++
++static void tcp_output(Socket *s);
++
++static unsigned buffer(const Socket *s, unsigned reg)
++{
++    const unsigned size = s->regs[reg];
++
++    return size > 16 || (size & (size - 1)) ? 0 : size * KiB;
++}
++
++static uint16_t get(const Socket *s, unsigned reg)
++{
++    return lduw_be_p(s->regs + reg);
++}
++
++static void put(Socket *s, unsigned reg, uint16_t value)
++{
++    stw_be_p(s->regs + reg, value);
++}
++
++/* Room in the receive buffer, or what a send may write. */
++static unsigned rx_room(const Socket *s)
++{
++    return buffer(s, SN_RXBUF) - MIN(buffer(s, SN_RXBUF), (uint16_t) (get(s, SN_RX_WR) - s->rx_read));
++}
++
++static void interrupt(Socket *s, uint8_t which)
++{
++    s->regs[SN_IR] |= which & s->regs[SN_IMR];
++}
++
++static void status(Socket *s, uint8_t now)
++{
++    s->regs[SN_SR] = now;
++    if (now == CLOSED) {
++        timer_del(s->timer);
++        s->asking = 0;
++        s->finish = s->finished = s->sending = false;
++    }
++}
++
++static void again(Socket *s)
++{
++    timer_mod(s->timer, qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) + (int64_t) s->rto * 100 * SCALE_US);
++}
++
++/* --- frames out ---------------------------------------------------------------- */
++
++static void frame_out(W5500State *c, const uint8_t *frame, size_t length)
++{
++    uint8_t whole[60] = { 0 };
++
++    if (!(c->common[PHYCFGR] & 0x80)) {
++        return;
++    }
++    if (length < sizeof(whole)) {
++        memcpy(whole, frame, length);
++        frame = whole;
++        length = sizeof(whole);
++    }
++    qemu_send_packet(qemu_get_queue(c->nic), frame, length);
++}
++
++static void arp_out(W5500State *c, unsigned what, const uint8_t *mac, uint32_t ip)
++{
++    uint8_t frame[42];
++
++    memset(frame, 0xff, 6);
++    if (what == 2) {
++        memcpy(frame, mac, 6);
++    }
++    memcpy(frame + 6, c->common + SHAR, 6);
++    stw_be_p(frame + 12, 0x0806);
++    stw_be_p(frame + 14, 1);
++    stw_be_p(frame + 16, 0x0800);
++    frame[18] = 6;
++    frame[19] = 4;
++    stw_be_p(frame + 20, what);
++    memcpy(frame + 22, c->common + SHAR, 6);
++    memcpy(frame + 28, c->common + SIPR, 4);
++    memset(frame + 32, 0, 6);
++    if (what == 2) {
++        memcpy(frame + 32, mac, 6);
++    }
++    stl_be_p(frame + 38, ip);
++    frame_out(c, frame, sizeof(frame));
++}
++
++/* `length` bytes of protocol `protocol` are at frame + 34; the headers before. */
++static void ip_out(W5500State *c, uint8_t *frame, size_t length, uint8_t protocol, const uint8_t *mac, uint32_t to,
++                   const Socket *s)
++{
++    memcpy(frame, mac, 6);
++    memcpy(frame + 6, c->common + SHAR, 6);
++    stw_be_p(frame + 12, 0x0800);
++    frame[14] = 0x45;
++    frame[15] = s ? s->regs[SN_TOS] : 0;
++    stw_be_p(frame + 16, 20 + length);
++    stw_be_p(frame + 18, c->ident++);
++    stw_be_p(frame + 20, s ? get(s, SN_FRAG) : 0x4000);
++    frame[22] = s ? s->regs[SN_TTL] : 128;
++    frame[23] = protocol;
++    stw_be_p(frame + 24, 0);
++    memcpy(frame + 26, c->common + SIPR, 4);
++    stl_be_p(frame + 30, to);
++    net_checksum_calculate(frame, 34 + length, CSUM_IP | CSUM_TCP | CSUM_UDP);
++    frame_out(c, frame, 34 + length);
++}
++
++/* --- whom to ask, and what waits for the answer --------------------------------- */
++
++static uint32_t peer(const Socket *s)
++{
++    return ldl_be_p(s->regs + SN_DIPR);
++}
++
++/* The one whose hardware address a packet to `ip` wants; 0 where that is known
++ * without asking, and in `mac`. */
++static uint32_t next_hop(const W5500State *c, uint32_t ip, uint8_t *mac)
++{
++    const uint32_t mask = ldl_be_p(c->common + SUBR), own = ldl_be_p(c->common + SIPR);
++
++    if (ip == 0xffffffff || (mask != 0xffffffff && (ip & mask) == (own & mask) && !~(ip | mask))) {
++        memset(mac, 0xff, 6);
++        return 0;
++    }
++    if (ip >> 28 == 0xe) {
++        stl_be_p(mac + 2, ip & 0x7fffff);
++        mac[0] = 0x01;
++        mac[1] = 0x00;
++        mac[2] = 0x5e;
++        return 0;
++    }
++    return (ip & mask) == (own & mask) ? ip : ldl_be_p(c->common + GAR);
++}
++
++/* Whether Sn_DHAR is the peer's; else it is asked for, and `command` waits. */
++static bool found(Socket *s, uint8_t command)
++{
++    W5500State *c = s->chip;
++    const uint32_t hop = next_hop(c, peer(s), s->regs + SN_DHAR);
++
++    if (hop == 0 || (hop == s->known && !(c->common[MR] & 0x02))) {
++        return true;
++    }
++    s->known = 0;
++    s->asking = command;
++    s->tries = 0;
++    s->rto = MAX(lduw_be_p(c->common + RTR), 1);
++    arp_out(c, 1, NULL, hop);
++    again(s);
++    return false;
++}
++
++/* --- UDP and MACRAW -------------------------------------------------------------- */
++
++static void copy_out(const Socket *s, uint16_t from, uint8_t *to, size_t length)
++{
++    const unsigned size = buffer(s, SN_TXBUF);
++
++    for (size_t i = 0; i < length && size; i++) {
++        to[i] = s->tx[(uint16_t) (from + i) & (size - 1)];
++    }
++}
++
++static void copy_in(Socket *s, const uint8_t *from, size_t length)
++{
++    const unsigned size = buffer(s, SN_RXBUF);
++    const uint16_t at = get(s, SN_RX_WR);
++
++    for (size_t i = 0; i < length; i++) {
++        s->rx[(uint16_t) (at + i) & (size - 1)] = from[i];
++    }
++    put(s, SN_RX_WR, at + length);
++}
++
++static void udp_out(Socket *s)
++{
++    uint8_t frame[FRAME_MAX];
++    const uint16_t end = get(s, SN_TX_WR);
++    uint16_t at = get(s, SN_TX_RD);
++
++    do {
++        const uint16_t length = MIN((uint16_t) (end - at), 1472);
++
++        stw_be_p(frame + 34, get(s, SN_PORT));
++        stw_be_p(frame + 36, get(s, SN_DPORT));
++        stw_be_p(frame + 38, 8 + length);
++        stw_be_p(frame + 40, 0);
++        copy_out(s, at, frame + 42, length);
++        ip_out(s->chip, frame, 8 + length, 17, s->regs + SN_DHAR, peer(s), s);
++        at += length;
++    } while (at != end);
++    put(s, SN_TX_RD, end);
++    interrupt(s, SENDOK);
++}
++
++static void raw_out(Socket *s)
++{
++    uint8_t frame[FRAME_MAX];
++    const uint16_t end = get(s, SN_TX_WR), at = get(s, SN_TX_RD);
++
++    if ((uint16_t) (end - at) <= sizeof(frame)) {
++        copy_out(s, at, frame, (uint16_t) (end - at));
++        frame_out(s->chip, frame, (uint16_t) (end - at));
++    } else {
++        qemu_log_mask(LOG_GUEST_ERROR, "w5500: a frame of %u bytes\n", (uint16_t) (end - at));
++    }
++    put(s, SN_TX_RD, end);
++    interrupt(s, SENDOK);
++}
++
++/* --- TCP -------------------------------------------------------------------------- */
++
++static uint32_t tcp_next(const Socket *s)
++{
++    return s->una + (uint16_t) (get(s, SN_TX_RD) - s->tx_acked) + s->finished;
++}
++
++/* A segment: `length` bytes of the buffer from `from`, at sequence `at`. */
++static void tcp_out(Socket *s, uint8_t flags, uint32_t at, uint16_t from, uint16_t length)
++{
++    uint8_t frame[FRAME_MAX];
++    const unsigned options = flags & SYN ? 4 : 0;
++
++    stw_be_p(frame + 34, get(s, SN_PORT));
++    stw_be_p(frame + 36, get(s, SN_DPORT));
++    stl_be_p(frame + 38, at);
++    stl_be_p(frame + 42, flags & ACK ? s->rcv : 0);
++    frame[46] = (20 + options) / 4 << 4;
++    frame[47] = flags;
++    stw_be_p(frame + 48, MIN(rx_room(s), 0xffff));
++    stl_be_p(frame + 50, 0);
++    if (options) {
++        stl_be_p(frame + 54, 0x02040000 | 1460);
++    }
++    copy_out(s, from, frame + 54 + options, length);
++    ip_out(s->chip, frame, 20 + options + length, 6, s->regs + SN_DHAR, peer(s), s);
++}
++
++static void tcp_ack(Socket *s)
++{
++    tcp_out(s, ACK, tcp_next(s), 0, 0);
++}
++
++static void tcp_open(Socket *s, uint8_t now)
++{
++    uint32_t first;
++
++    qemu_guest_getrandom_nofail(&first, sizeof(first));
++    s->una = first;
++    s->tx_acked = s->tx_end = 0;
++    put(s, SN_TX_RD, 0);
++    put(s, SN_TX_WR, 0);
++    s->mss = get(s, SN_MSSR) == 0 || get(s, SN_MSSR) > 1460 ? 1460 : get(s, SN_MSSR);
++    s->tries = 0;
++    s->rto = MAX(lduw_be_p(s->chip->common + RTR), 1);
++    status(s, now);
++    tcp_out(s, now == SYNSENT ? SYN : SYN | ACK, s->una, 0, 0);
++    again(s);
++}
++
++/* What SEND and DISCON left to go, as the peer's window lets it. */
++static void tcp_output(Socket *s)
++{
++    uint16_t sent = get(s, SN_TX_RD);
++
++    while (sent != s->tx_end && !s->finished) {
++        const uint16_t flying = sent - s->tx_acked;
++        const unsigned room = s->window > flying ? s->window - flying : 0;
++        const uint16_t length = MIN(MIN((uint16_t) (s->tx_end - sent), s->mss), room);
++
++        if (length == 0) {
++            break;
++        }
++        tcp_out(s, PSH | ACK, s->una + flying, sent, length);
++        sent += length;
++        put(s, SN_TX_RD, sent);
++    }
++    if (s->finish && !s->finished && sent == s->tx_end) {
++        tcp_out(s, FIN | ACK, tcp_next(s), 0, 0);
++        s->finished = true;
++    }
++    if (s->tx_acked != s->tx_end || s->finished) {
++        if (!timer_pending(s->timer)) {
++            again(s);
++        }
++    } else {
++        timer_del(s->timer);
++    }
++}
++
++static void tcp_retry(Socket *s)
++{
++    if (s->tries++ >= s->chip->common[RCR]) {
++        interrupt(s, TIMEOUT);
++        status(s, CLOSED);
++        return;
++    }
++    s->rto = s->rto * 2 > 0xffff ? s->rto : s->rto * 2;
++    if (s->regs[SN_SR] == SYNSENT || s->regs[SN_SR] == SYNRECV) {
++        tcp_out(s, s->regs[SN_SR] == SYNSENT ? SYN : SYN | ACK, s->una, 0, 0);
++    } else if (s->tx_acked != s->tx_end) {
++        /* The first of what is not there yet, a byte where the window is shut. */
++        const uint16_t length = MIN(MIN((uint16_t) (s->tx_end - s->tx_acked), s->mss), MAX(s->window, 1));
++
++        tcp_out(s, PSH | ACK, s->una, s->tx_acked, length);
++        if ((uint16_t) (get(s, SN_TX_RD) - s->tx_acked) < length) {
++            put(s, SN_TX_RD, s->tx_acked + length);
++        }
++    } else if (s->finished && s->regs[SN_SR] != FIN_WAIT + 1) {
++        tcp_out(s, FIN | ACK, s->una, 0, 0);
++    }
++    again(s);
++}
++
++/* A segment for nobody, told so. */
++static void tcp_refuse(W5500State *c, const uint8_t *in, const uint8_t *segment, size_t length)
++{
++    uint8_t frame[54];
++    const uint8_t flags = segment[13];
++
++    if (flags & RST) {
++        return;
++    }
++    memcpy(frame + 34, segment + 2, 2);
++    memcpy(frame + 36, segment, 2);
++    stl_be_p(frame + 38, flags & ACK ? ldl_be_p(segment + 8) : 0);
++    stl_be_p(frame + 42, ldl_be_p(segment + 4) + length - (segment[12] >> 4) * 4 + !!(flags & SYN) + !!(flags & FIN));
++    frame[46] = 0x50;
++    frame[47] = flags & ACK ? RST : RST | ACK;
++    stw_be_p(frame + 48, 0);
++    stl_be_p(frame + 50, 0);
++    ip_out(c, frame, 20, 6, in + 6, ldl_be_p(in + 26), NULL);
++}
++
++static void tcp_in(Socket *s, const uint8_t *in, const uint8_t *segment, size_t length)
++{
++    const uint8_t flags = segment[13], *data = segment + (segment[12] >> 4) * 4;
++    uint32_t at = ldl_be_p(segment + 4);
++    const uint32_t ack = ldl_be_p(segment + 8);
++    size_t size = segment + length - data;
++    bool answer = size > 0 || (flags & FIN), fin = flags & FIN;
++
++    if (s->regs[SN_SR] == LISTEN) {
++        if (!(flags & SYN) || (flags & (ACK | RST))) {
++            tcp_refuse(s->chip, in, segment, length);
++            return;
++        }
++        memcpy(s->regs + SN_DHAR, in + 6, 6);
++        memcpy(s->regs + SN_DIPR, in + 26, 4);
++        memcpy(s->regs + SN_DPORT, segment, 2);
++        s->rcv = at + 1;
++        s->window = lduw_be_p(segment + 14);
++        tcp_open(s, SYNRECV);
++    }
++    if (flags & SYN) {
++        /* The peer's MSS, where it says one. */
++        for (const uint8_t *o = segment + 20; o + 1 < data && *o != 0; o += *o == 1 ? 1 : MAX(o[1], 2)) {
++            if (o[0] == 2 && o + 3 < data) {
++                s->mss = MIN(s->mss, MAX(lduw_be_p(o + 2), 1));
++                put(s, SN_MSSR, s->mss);
++            }
++        }
++        if (s->regs[SN_SR] == SYNRECV && !(flags & ACK)) {
++            return;
++        }
++    }
++    if (flags & RST) {
++        if (s->regs[SN_SR] == SYNSENT ? (flags & ACK) && ack == s->una + 1 : at == s->rcv) {
++            interrupt(s, s->regs[SN_SR] == SYNSENT ? TIMEOUT : DISCON);
++            status(s, CLOSED);
++        }
++        return;
++    }
++    if (!(flags & ACK)) {
++        return;
++    }
++    if (s->regs[SN_SR] == SYNSENT || s->regs[SN_SR] == SYNRECV) {
++        if (ack != s->una + 1 || (s->regs[SN_SR] == SYNSENT) != !!(flags & SYN)) {
++            tcp_refuse(s->chip, in, segment, length);
++            return;
++        }
++        if (flags & SYN) {
++            s->rcv = ++at;
++            answer = true;
++        }
++        s->una++;
++        s->tries = 0;
++        s->rto = MAX(lduw_be_p(s->chip->common + RTR), 1);
++        timer_del(s->timer);
++        status(s, ESTABLISHED);
++        interrupt(s, CON);
++    }
++    /* What it has of ours. */
++    if (ack - s->una <= tcp_next(s) - s->una) {
++        const uint32_t bytes = MIN(ack - s->una, (uint16_t) (get(s, SN_TX_RD) - s->tx_acked));
++        const bool ended = s->finished && ack == tcp_next(s);
++
++        if (ack != s->una) {
++            s->tries = 0;
++            s->rto = MAX(lduw_be_p(s->chip->common + RTR), 1);
++            timer_del(s->timer);
++        }
++        s->una += bytes;
++        s->tx_acked += bytes;
++        s->window = lduw_be_p(segment + 14);
++        if (s->sending && s->tx_acked == s->tx_end) {
++            s->sending = false;
++            interrupt(s, SENDOK);
++        }
++        if (ended && (s->regs[SN_SR] == LAST_ACK || s->regs[SN_SR] == CLOSING)) {
++            status(s, CLOSED);
++            return;
++        }
++        if (ended && s->regs[SN_SR] == FIN_WAIT) {
++            /* FIN_WAIT_2, which the chip's register does not tell apart but
++             * has a number of its own nowhere used. */
++            s->regs[SN_SR] = FIN_WAIT + 1;
++        }
++    }
++    /* What is new of its. */
++    if (at != s->rcv && s->rcv - at <= size + fin) {
++        const uint32_t old = MIN(s->rcv - at, size);
++
++        data += old;
++        size -= old;
++        at += old;
++    }
++    if (at == s->rcv) {
++        if (size > rx_room(s)) {
++            size = rx_room(s);
++            fin = false;
++        }
++        if (size && (s->regs[SN_SR] == ESTABLISHED || s->regs[SN_SR] == FIN_WAIT || s->regs[SN_SR] == FIN_WAIT + 1)) {
++            copy_in(s, data, size);
++            s->rcv += size;
++            interrupt(s, RECV);
++        }
++        if (fin) {
++            s->rcv++;
++            interrupt(s, DISCON);
++            if (s->regs[SN_SR] == ESTABLISHED) {
++                status(s, CLOSE_WAIT);
++            } else if (s->regs[SN_SR] == FIN_WAIT) {
++                status(s, CLOSING);
++            } else if (s->regs[SN_SR] == FIN_WAIT + 1) {
++                tcp_ack(s);
++                status(s, CLOSED);
++                return;
++            }
++        }
++    }
++    if (answer) {
++        tcp_ack(s);
++    }
++    tcp_output(s);
++}
++
++/* --- frames in ---------------------------------------------------------------------- */
++
++static void arp_in(W5500State *c, const uint8_t *in, size_t length)
++{
++    const uint32_t from = ldl_be_p(in + 28), own = ldl_be_p(c->common + SIPR);
++
++    if (length < 42 || own == 0) {
++        return;
++    }
++    if (from == own) {
++        c->common[IR] |= IR_CONFLICT;
++    } else if (lduw_be_p(in + 20) == 1 && ldl_be_p(in + 38) == own) {
++        arp_out(c, 2, in + 22, from);
++    } else if (lduw_be_p(in + 20) == 2) {
++        for (unsigned i = 0; i < SOCKETS; i++) {
++            Socket *s = &c->socket[i];
++            uint8_t mac[6];
++
++            if (s->asking && next_hop(c, peer(s), mac) == from) {
++                const uint8_t command = s->asking;
++
++                memcpy(s->regs + SN_DHAR, in + 22, 6);
++                s->known = from;
++                s->asking = 0;
++                timer_del(s->timer);
++                if (command == 0x04) {
++                    tcp_open(s, SYNSENT);
++                } else {
++                    udp_out(s);
++                }
++            }
++        }
++    }
++}
++
++static void icmp_in(W5500State *c, const uint8_t *in, const uint8_t *message, size_t length)
++{
++    if (length >= 8 && message[0] == 8 && !(c->common[MR] & 0x10) && length <= FRAME_MAX - 34) {
++        uint8_t frame[FRAME_MAX];
++
++        memcpy(frame + 34, message, length);
++        frame[34] = 0;
++        stw_be_p(frame + 36, 0);
++        stw_be_p(frame + 36, net_raw_checksum(frame + 34, length));
++        ip_out(c, frame, length, 1, in + 6, ldl_be_p(in + 26), NULL);
++    } else if (length >= 36 && message[0] == 3 && message[1] == 3) {
++        memcpy(c->common + UIPR, message + 8 + 16, 4);
++        memcpy(c->common + UPORTR, message + 8 + (message[8] & 15) * 4 + 2, 2);
++        c->common[IR] |= IR_UNREACH;
++    }
++}
++
++static void udp_in(W5500State *c, const uint8_t *in, const uint8_t *datagram, size_t length)
++{
++    const uint32_t to = ldl_be_p(in + 30);
++    const bool group = to >> 28 == 0xe, all = !group && (in[0] & 1);
++    uint8_t before[8];
++
++    if (length < 8 || lduw_be_p(datagram + 4) < 8 || lduw_be_p(datagram + 4) > length) {
++        return;
++    }
++    length = lduw_be_p(datagram + 4) - 8;
++    for (unsigned i = 0; i < SOCKETS; i++) {
++        Socket *s = &c->socket[i];
++        const bool joined = s->regs[SN_MR] & 0x80;
++
++        if (s->regs[SN_SR] != UDP || lduw_be_p(datagram + 2) != get(s, SN_PORT) ||
++            (group && (!joined || peer(s) != to)) || (all && (s->regs[SN_MR] & 0x40)) ||
++            (joined && !group && !all && (s->regs[SN_MR] & 0x10))) {
++            continue;
++        }
++        if (rx_room(s) < length + sizeof(before)) {
++            qemu_log_mask(LOG_GUEST_ERROR, "w5500: socket %u has no room for a datagram of %zu bytes\n", i, length);
++            return;
++        }
++        memcpy(before, in + 26, 4);
++        memcpy(before + 4, datagram, 2);
++        stw_be_p(before + 6, length);
++        copy_in(s, before, sizeof(before));
++        copy_in(s, datagram + 8, length);
++        interrupt(s, RECV);
++        return;
++    }
++}
++
++static ssize_t w5500_receive(NetClientState *nc, const uint8_t *in, size_t length)
++{
++    W5500State *c = qemu_get_nic_opaque(nc);
++    Socket *raw = &c->socket[0];
++    const bool own = length >= 14 && memcmp(in, c->common + SHAR, 6) == 0;
++    size_t header, whole;
++
++    if (length < 14 || !(c->common[PHYCFGR] & 0x80)) {
++        return length;
++    }
++    if (raw->regs[SN_SR] == MACRAW) {
++        const uint8_t mode = raw->regs[SN_MR];
++        const bool broadcast = memcmp(in, "\xff\xff\xff\xff\xff\xff", 6) == 0;
++
++        if (!((mode & 0x80) && !own && !broadcast) && !((mode & 0x40) && broadcast) &&
++            !((mode & 0x20) && (in[0] & 1) && !broadcast) && !((mode & 0x10) && lduw_be_p(in + 12) == 0x86dd) &&
++            rx_room(raw) >= length + 2) {
++            uint8_t before[2];
++
++            stw_be_p(before, length + 2);
++            copy_in(raw, before, 2);
++            copy_in(raw, in, length);
++            interrupt(raw, RECV);
++        }
++    }
++    if (!own && !(in[0] & 1)) {
++        return length;
++    }
++    if (lduw_be_p(in + 12) == 0x0806) {
++        arp_in(c, in, length);
++        return length;
++    }
++    if (lduw_be_p(in + 12) != 0x0800 || length < 34 || in[14] >> 4 != 4) {
++        return length;
++    }
++    header = (in[14] & 15) * 4;
++    whole = lduw_be_p(in + 16);
++    if (header < 20 || whole < header || 14 + whole > length || (lduw_be_p(in + 20) & 0x3fff)) {
++        return length; /* a fragment too, of which it puts none together */
++    }
++    if (own && ldl_be_p(in + 30) != ldl_be_p(c->common + SIPR)) {
++        return length;
++    }
++    if (in[23] == 1 && own) {
++        icmp_in(c, in, in + 14 + header, whole - header);
++    } else if (in[23] == 17) {
++        udp_in(c, in, in + 14 + header, whole - header);
++    } else if (in[23] == 6 && own && whole - header >= 20 && (in[14 + header + 12] >> 4) * 4 >= 20 &&
++               (in[14 + header + 12] >> 4) * 4 <= whole - header) {
++        const uint8_t *segment = in + 14 + header;
++        Socket *listener = NULL;
++
++        for (unsigned i = 0; i < SOCKETS; i++) {
++            Socket *s = &c->socket[i];
++
++            if (s->regs[SN_SR] < LISTEN || s->regs[SN_SR] > LAST_ACK || lduw_be_p(segment + 2) != get(s, SN_PORT)) {
++                continue;
++            }
++            if (s->regs[SN_SR] == LISTEN) {
++                listener = listener ? listener : s;
++            } else if (peer(s) == ldl_be_p(in + 26) && get(s, SN_DPORT) == lduw_be_p(segment)) {
++                tcp_in(s, in, segment, whole - header);
++                return length;
++            }
++        }
++        if (listener) {
++            tcp_in(listener, in, segment, whole - header);
++        } else {
++            tcp_refuse(c, in, segment, whole - header);
++        }
++    }
++    return length;
++}
++
++/* --- commands -------------------------------------------------------------------------- */
++
++static void socket_timer(void *opaque)
++{
++    Socket *s = opaque;
++    uint8_t mac[6];
++
++    if (!s->asking) {
++        tcp_retry(s);
++    } else if (s->tries++ >= s->chip->common[RCR]) {
++        const uint8_t command = s->asking;
++
++        s->asking = 0;
++        interrupt(s, TIMEOUT);
++        if (command == 0x04) {
++            status(s, CLOSED);
++        } else {
++            put(s, SN_TX_RD, get(s, SN_TX_WR)); /* gone, as if sent */
++        }
++    } else {
++        arp_out(s->chip, 1, NULL, next_hop(s->chip, peer(s), mac));
++        again(s);
++    }
++}
++
++static void command(Socket *s, uint8_t what)
++{
++    const uint8_t mode = s->regs[SN_MR] & 15, now = s->regs[SN_SR];
++
++    switch (what) {
++    case 0x01: /* OPEN */
++        status(s, CLOSED);
++        s->rx_read = s->tx_acked = s->tx_end = 0;
++        s->known = 0;
++        put(s, SN_RX_RD, 0);
++        put(s, SN_RX_WR, 0);
++        put(s, SN_TX_RD, 0);
++        put(s, SN_TX_WR, 0);
++        s->regs[SN_SR] = mode == 1 ? INIT : mode == 2 ? UDP : mode == 4 && s->number == 0 ? MACRAW : CLOSED;
++        return;
++    case 0x02: /* LISTEN */
++        if (now == INIT) {
++            status(s, LISTEN);
++            return;
++        }
++        break;
++    case 0x04: /* CONNECT */
++        if (now == INIT) {
++            if (found(s, what)) {
++                tcp_open(s, SYNSENT);
++            }
++            return;
++        }
++        break;
++    case 0x08: /* DISCON */
++        if (now == ESTABLISHED || now == CLOSE_WAIT) {
++            s->regs[SN_SR] = now == ESTABLISHED ? FIN_WAIT : LAST_ACK;
++            s->finish = true;
++            tcp_output(s);
++            return;
++        }
++        status(s, CLOSED);
++        return;
++    case 0x10: /* CLOSE */
++        status(s, CLOSED);
++        return;
++    case 0x20: /* SEND */
++    case 0x21: /* SEND_MAC */
++        if (now == UDP) {
++            if (what == 0x21 || found(s, what)) {
++                udp_out(s);
++            }
++            return;
++        }
++        if (now == MACRAW) {
++            raw_out(s);
++            return;
++        }
++        if ((now == ESTABLISHED || now == CLOSE_WAIT) && what == 0x20) {
++            s->tx_end = get(s, SN_TX_WR);
++            s->sending = true;
++            tcp_output(s);
++            return;
++        }
++        break;
++    case 0x22: /* SEND_KEEP */
++        if (now == ESTABLISHED) {
++            tcp_out(s, ACK, s->una - 1, s->tx_acked - 1, 1);
++            return;
++        }
++        break;
++    case 0x40: /* RECV */
++        {
++            const unsigned room = rx_room(s);
++
++            s->rx_read = get(s, SN_RX_RD);
++            /* The window, where it was too small for a segment and is not now. */
++            if (now == ESTABLISHED && room < s->mss && rx_room(s) > room) {
++                tcp_ack(s);
++            }
++            if (rx_room(s) < buffer(s, SN_RXBUF)) {
++                interrupt(s, RECV);
++            }
++        }
++        return;
++    }
++    qemu_log_mask(LOG_GUEST_ERROR, "w5500: socket %u: command 0x%02x in state 0x%02x: nothing done\n", s->number, what, now);
++}
++
++static void w5500_clear(W5500State *c)
++{
++    memset(c->common, 0, sizeof(c->common));
++    stw_be_p(c->common + RTR, 2000);
++    c->common[RCR] = 8;
++    c->common[PTIMER] = 0x28;
++    stw_be_p(c->common + PMRU, 0xffff);
++    c->common[PHYCFGR] = 0xb8;
++    c->common[VERSIONR] = 4;
++    for (unsigned i = 0; i < SOCKETS; i++) {
++        Socket *s = &c->socket[i];
++
++        memset(s->regs, 0, sizeof(s->regs));
++        memset(s->regs + SN_DHAR, 0xff, 6);
++        s->regs[SN_TTL] = 0x80;
++        s->regs[SN_RXBUF] = s->regs[SN_TXBUF] = 2;
++        s->regs[SN_IMR] = 0xff;
++        put(s, SN_FRAG, 0x4000);
++        s->rx_read = s->tx_acked = s->tx_end = 0;
++        s->known = 0;
++        status(s, CLOSED);
++    }
++}
++
++/* --- the registers over SPI --------------------------------------------------------------- */
++
++static uint8_t common_read(W5500State *c, uint16_t at)
++{
++    uint8_t value = 0;
++
++    if (at == SIR) {
++        for (unsigned i = 0; i < SOCKETS; i++) {
++            value |= c->socket[i].regs[SN_IR] ? 1 << i : 0;
++        }
++        return value;
++    }
++    if (at == PHYCFGR) {
++        const bool up = (c->common[at] & 0x80) && !qemu_get_queue(c->nic)->link_down;
++
++        return (c->common[at] & 0xf8) | (up ? 7 : 0);
++    }
++    return at < COMMON ? c->common[at] : 0;
++}
++
++static void common_write(W5500State *c, uint16_t at, uint8_t value)
++{
++    if (at == MR && (value & 0x80)) {
++        w5500_clear(c);
++    } else if (at == IR) {
++        c->common[IR] &= ~value;
++    } else if (at < COMMON && at != SIR && at != VERSIONR && !(at >= UIPR && at < PHYCFGR)) {
++        c->common[at] = value;
++    }
++}
++
++static uint8_t socket_read(Socket *s, uint16_t at)
++{
++    const uint16_t written = get(s, SN_TX_WR);
++    uint16_t size;
++
++    switch (at) {
++    case SN_SR:
++        return s->regs[at] == FIN_WAIT + 1 ? FIN_WAIT : s->regs[at];
++    case SN_TX_FSR:
++    case SN_TX_FSR + 1:
++        size = written - ((s->regs[SN_MR] & 15) == 1 ? s->tx_acked : get(s, SN_TX_RD));
++        size = buffer(s, SN_TXBUF) - MIN(size, buffer(s, SN_TXBUF));
++        return at == SN_TX_FSR ? size >> 8 : size;
++    case SN_RX_RSR:
++    case SN_RX_RSR + 1:
++        size = get(s, SN_RX_WR) - s->rx_read;
++        return at == SN_RX_RSR ? size >> 8 : size;
++    default:
++        return at < SOCKET ? s->regs[at] : 0;
++    }
++}
++
++static void socket_write(Socket *s, uint16_t at, uint8_t value)
++{
++    switch (at) {
++    case SN_CR: /* taken at once, and so read as 0 */
++        command(s, value);
++        break;
++    case SN_IR:
++        s->regs[at] &= ~value;
++        break;
++    case SN_SR:
++    case SN_TX_FSR ... SN_TX_RD + 1:
++    case SN_RX_RSR ... SN_RX_RSR + 1:
++    case SN_RX_WR ... SN_RX_WR + 1:
++        break;
++    default:
++        if (at < SOCKET) {
++            s->regs[at] = value;
++        }
++        /* An address found is of the peer that it was found for. */
++        if (at >= SN_DHAR && at < SN_DIPR) {
++            s->known = 0;
++        }
++        break;
++    }
++}
++
++static uint32_t w5500_transfer(SSIPeripheral *dev, uint32_t in)
++{
++    static const uint8_t fixed[4] = { 0, 1, 2, 4 };
++    W5500State *c = W5500(dev);
++    const uint8_t block = c->control >> 3;
++    Socket *s = &c->socket[block >> 2];
++    uint8_t out = 0;
++
++    switch (c->phase) {
++    case 0:
++        c->offset = in << 8;
++        break;
++    case 1:
++        c->offset |= in & 0xff;
++        break;
++    case 2:
++        c->control = in;
++        break;
++    default:
++        if (block == 0) {
++            if (c->control & 4) {
++                common_write(c, c->offset, in);
++            } else {
++                out = common_read(c, c->offset);
++            }
++        } else if ((block & 3) == 1) {
++            if (c->control & 4) {
++                socket_write(s, c->offset, in);
++            } else {
++                out = socket_read(s, c->offset);
++            }
++        } else if (block & 2) {
++            uint8_t *cells = block & 1 ? s->rx : s->tx;
++            const unsigned size = buffer(s, block & 1 ? SN_RXBUF : SN_TXBUF);
++
++            if (size && (c->control & 4)) {
++                cells[c->offset & (size - 1)] = in;
++            } else if (size) {
++                out = cells[c->offset & (size - 1)];
++            }
++        } else {
++            qemu_log_mask(LOG_GUEST_ERROR, "w5500: the reserved block 0x%02x\n", block);
++        }
++        c->offset++;
++        break;
++    }
++    c->phase++;
++    if (c->phase > 3 && (c->control & 3) && c->phase == 3 + fixed[c->control & 3]) {
++        c->phase = 0;
++    }
++    return out;
++}
++
++static int w5500_set_cs(SSIPeripheral *dev, bool off)
++{
++    W5500(dev)->phase = 0;
++    return 0;
++}
++
++/* --- the device ------------------------------------------------------------------------------ */
++
++static NetClientInfo w5500_net = {
++    .type = NET_CLIENT_DRIVER_NIC,
++    .size = sizeof(NICState),
++    .receive = w5500_receive,
++};
++
++static void w5500_realize(SSIPeripheral *dev, Error **errp)
++{
++    W5500State *c = W5500(dev);
++
++    for (unsigned i = 0; i < SOCKETS; i++) {
++        c->socket[i].chip = c;
++        c->socket[i].number = i;
++        c->socket[i].timer = timer_new_ns(QEMU_CLOCK_VIRTUAL, socket_timer, &c->socket[i]);
++    }
++    qemu_macaddr_default_if_unset(&c->conf.macaddr);
++    c->nic = qemu_new_nic(&w5500_net, &c->conf, TYPE_W5500, DEVICE(dev)->id, &DEVICE(dev)->mem_reentrancy_guard, c);
++    qemu_format_nic_info_str(qemu_get_queue(c->nic), c->conf.macaddr.a);
++    w5500_clear(c);
++}
++
++static void w5500_reset(DeviceState *dev)
++{
++    w5500_clear(W5500(dev));
++    W5500(dev)->phase = 0;
++}
++
++static Property w5500_properties[] = {
++    DEFINE_NIC_PROPERTIES(W5500State, conf),
++    DEFINE_PROP_END_OF_LIST(),
++};
++
++static void w5500_class_init(ObjectClass *klass, void *data)
++{
++    DeviceClass *dc = DEVICE_CLASS(klass);
++    SSIPeripheralClass *k = SSI_PERIPHERAL_CLASS(klass);
++
++    k->realize = w5500_realize;
++    k->transfer = w5500_transfer;
++    k->set_cs = w5500_set_cs;
++    k->cs_polarity = SSI_CS_LOW;
++    device_class_set_legacy_reset(dc, w5500_reset);
++    device_class_set_props(dc, w5500_properties);
++    set_bit(DEVICE_CATEGORY_NETWORK, dc->categories);
++    dc->desc = "WIZnet W5500";
++}
++
++static const TypeInfo w5500_info = {
++    .name = TYPE_W5500,
++    .parent = TYPE_SSI_PERIPHERAL,
++    .instance_size = sizeof(W5500State),
++    .class_init = w5500_class_init,
++};
++
++static void w5500_types(void)
++{
++    type_register_static(&w5500_info);
++}
++
++type_init(w5500_types)
 diff --git a/hw/nvram/esp_efuse.c b/hw/nvram/esp_efuse.c
 index 7ee3fd6..c7c52cb 100644
 --- a/hw/nvram/esp_efuse.c

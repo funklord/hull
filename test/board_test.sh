@@ -1688,7 +1688,7 @@ printf '%s\n' "$out" | grep -q 'a LoRa radio is on' ||
 	fail "a radio on a board without one was not refused" "$out"
 
 # What a board does not have, refused at its start: a network and drives.
-printf '(machine (source "image:none.fw") (backend pc) (network nat) (tuning (pc (machine arduino-uno))))\n' \
+printf '(machine (source "image:none.fw") (backend pc) (network nat) (tuning (pc (machine netduino2))))\n' \
 	> "$root/net.conf"
 : > "$root/none.fw"
 cases=$((cases + 1))
@@ -1763,6 +1763,33 @@ if [ -n "${PARTS_AVR:-}" ] && [ -x "$(dirname "${LORA_QEMU:-/none/none}")/qemu-s
 	cases=$((cases + 1))
 	[ "$(tr -d '\r' < "$root/blank.out" | grep -ax '0000\|805a' | tr '\n' ' ')" = '0000 805a 0000 805a ' ] ||
 		fail "an Arduino does not run through erased flash, or a reset leaves its interrupts on" "$(cat "$root/blank.out")"
+	# And its network, a W5500 on its SPI: UDP and TCP as a server, TCP as a
+	# client, an address nobody has asked for 1.8 s, a port nobody listens on.
+	cp "$W5500_AVR" "$root/w5500.fw"
+	printf '(machine (source "image:./w5500.fw") (backend pc) (network nat) (ports (port (host 8088) (guest 7)) (port (host 8089) (guest 7) (proto udp))) (hostname "w5500") (tuning (pc (machine arduino-uno))))\n' > "$root/w5500.conf"
+	(cd "$root" && XDG_RUNTIME_DIR=$root/run-lora HULL_ESP_LORA_QEMU=$LORA_QEMU \
+		exec timeout -k 2 120 "$hull" run -f "$root/w5500.conf" > "$root/w5500.out" 2>&1) &
+	runner=$!
+	tries=0
+	until grep -aq '^up' "$root/w5500.out" 2> /dev/null || [ "$tries" -ge 60 ]; do
+		tries=$((tries + 1))
+		sleep 0.5
+	done
+	address=$(XDG_RUNTIME_DIR=$root/run-lora timeout 10 "$hull" ps 2> /dev/null | awk '$1 == "w5500" { print $2 }')
+	said=$(timeout 80 python3 -I "$(cd "$(dirname "$0")" && pwd)/board/net_avr.py" "$address" 8089 8088 2>&1)
+	tries=0
+	until grep -aq '^refused' "$root/w5500.out" || [ "$tries" -ge 30 ]; do
+		tries=$((tries + 1))
+		sleep 0.5
+	done
+	XDG_RUNTIME_DIR=$root/run-lora timeout 30 "$hull" stop w5500 > /dev/null 2>&1
+	wait "$runner"
+	cases=$((cases + 1))
+	{ [ "$(printf '%s' "$said" | tr '\n' ' ')" = 'udp True tcp True client hello' ] &&
+	  tr -d '\r' < "$root/w5500.out" | grep -ax 'version 04\|up\|from the host\|closed\|timeout 1[89][0-9][0-9]\|refused' |
+	  tr '\n' ' ' | grep -q '^version 04 up from the host closed timeout 1... refused $'; } ||
+		fail "an Arduino's W5500" "$said
+$(cat "$root/w5500.out")"
 else
 	printf 'board: no Arduino parts tried: no avr-gcc, or no qemu-system-avr of make esp-qemu-lora\n'
 fi
