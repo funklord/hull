@@ -269,6 +269,11 @@ where nothing else is available, since it needs only user namespaces.
   package's boot service gives each user named in `/etc/hull/users`
   (one to a line, then `/etc/init.d/hull restart` as root). Where there
   is neither, such a machine is refused, and `hull doctor` names the fix.
+- A user's machines yielding to the rest of the host, by a number after
+  the name in `/etc/hull/users`: `ann 10` weighs all of hers together at
+  10 against a login session's 100 where the processors are contended,
+  and costs nothing where they are not. Root's to set. `(cpu_weight N)`
+  then shares that out among her machines.
 - Nested namespaces work inside it: `unshare -rn` and rootless tools run
   in a machine.
 - A foreign architecture's tree, `(arch arm64)` (or arm, riscv64,

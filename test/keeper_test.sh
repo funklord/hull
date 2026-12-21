@@ -18,12 +18,12 @@ if ! sudo -n true 2> /dev/null || [ ! -e /sys/fs/cgroup/cgroup.controllers ] || 
 fi
 id=$(id -u)
 name=hull-test-$$
-group=/sys/fs/cgroup/$name
+group=/sys/fs/cgroup/$name-$id
 dir=$(mktemp -d "${TMPDIR:-/tmp}/hull-keeper.XXXXXX") || exit 1
 export XDG_RUNTIME_DIR="$dir/run" HULL_CORE_IDLE=1 HULL_KEEPER="/run/$name/$id/keeper.sock"
 mkdir "$dir/run"
 id -un > "$dir/users"
-sed -e "s#^program=.*#program=$hull#; s#^users=.*#users=$dir/users#; s#^run=.*#run=/run/$name#; s#\$top/hull#\$top/$name#g" \
+sed -e "s#^program=.*#program=$hull#; s#^users=.*#users=$dir/users#; s#^run=.*#run=/run/$name#; s#^groups=.*#groups=\$top/$name#" \
 	"$root/debian/hull.init" > "$dir/init"
 
 clean() {
@@ -65,9 +65,9 @@ conf slow '(memory "64M")' 'sleep 4; echo went on'
 out=$(sudo -n sh "$dir/init" start 2>&1; echo "status $?"; sudo -n sh "$dir/init" start 2>&1; echo "again $?"; sh "$dir/init" status)
 check "the service starts" "$out" '^status 0$'
 check "and started again is as it was" "$out" '^again 0$'
-check "and says whose keeper runs" "$out" "^hull: $(id -un): keeper [0-9]+\$"
+check "and says whose keeper runs" "$out" "^hull: $(id -un): keeper [0-9]+, weight 100\$"
 check "doctor finds it" "$(timeout 30 "$hull" doctor 2> /dev/null)" "memory limits: cgroup v2, the core started in the user's own"
-check "a machine is below the user's cgroup" "$(run where)" "^0::/$name/$id/core-[0-9]+/hull-[0-9]+\$"
+check "a machine is below the user's cgroup" "$(run where)" "^0::/$name-$id/core-[0-9]+/hull-[0-9]+\$"
 check "its memory is held to" "$(run eats)" "killed at the machine's \\(memory"
 
 run slow > "$dir/slow.out" &
@@ -77,11 +77,32 @@ sudo -n sh "$dir/init" restart
 wait $slow
 check "a machine goes on under a keeper started anew" "$(cat "$dir/slow.out")" '^went on$'
 sleep 3
-check "whose cores get cgroups no other had" "$(run where)" "^0::/$name/$id/core-[2-9]/"
+check "whose cores get cgroups no other had" "$(run where)" "^0::/$name-$id/core-[2-9]/"
 sleep 3
-left=$(find "$group/$id" -mindepth 1 -type d)
-check "an ended core's cgroup goes, an earlier keeper's too" "$left" "^$group/$id/keeper\$"
+left=$(find "$group" -mindepth 1 -type d)
+check "an ended core's cgroup goes, an earlier keeper's too" "$left" "^$group/keeper\$"
 check "and nothing else is there" "$(printf '%s\n' "$left" | wc -l)" '^1$'
+
+# A weight against the host's sessions and services: root's file, taken up by a
+# start with the keeper left as it is, and by nobody else's hand.
+keeper=$(pgrep -o -u "$id" -xf "$hull keeper /run/$name/$id")
+weigh() { # LINE'S-REST: the users file so, and what the service makes of it
+	printf '%s %s\n' "$(id -un)" "$1" > "$dir/users"
+	sudo -n sh "$dir/init" start 2>&1
+	echo "status $? weight $(cat "$group/cpu.weight")"
+}
+check "a weight is taken up" "$(weigh 10)" '^status 0 weight 10$'
+check "under the keeper there was" "$(sh "$dir/init" status)" "keeper $keeper, weight 10\$"
+check "beside the sessions', not below a cgroup of hull's" "$(cat "/proc/$keeper/cgroup")" "^0::/$name-$id/keeper\$"
+check "and is not the user's to raise" "$( (echo 100 > "$group/cpu.weight") 2>&1; cat "$group/cpu.weight")" '^10$'
+check "a comment may follow it" "$(weigh '20 # yields')" '^status 0 weight 20$'
+for bad in 0 10001 ten -5 99999999999999999999; do
+	out=$(weigh "$bad")
+	check "$bad is no weight" "$out" "weight is from 1 to 10000, not $bad: 100 is used"
+	check "$bad fails the start, and weighs 100" "$out" '^status 1 weight 100$'
+done
+weigh 10 > /dev/null
+check "none is the host's 100 again" "$(weigh '')" '^status 0 weight 100$'
 
 # From inside a machine that sees the socket, the user's own uid: refused,
 # as that core would be outside the machine.
