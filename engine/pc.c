@@ -335,6 +335,8 @@ static const board boards[] = {
 	{ "malta",                "qemu-system-mips", "-kernel", "malta", 0u, 0u, "pcnet" },
 	{ "maltael",              "qemu-system-mipsel", "-kernel", "malta", 0u, 0u, "pcnet" },
 	{ "b-l475e-iot01a",       "qemu-system-arm", "-kernel", NULL, 0u, 0u, NULL },
+	/* A MediaTek MT7628's, a router's chip, in hull's own build alone. */
+	{ "linkit-smart-7688",    "qemu-system-mipsel", "-kernel", NULL, 0u, 0u, "mt7628" },
 	/* An 8051, by SDCC's simulator, s51: its 8052 core, which the AT89
 	 * parts share, at the 11.0592 MHz crystal a UART's rates divide. */
 	{ "at89c51ed2",           "ucsim_51",        "-g", NULL, 0u, 0u, NULL },
@@ -703,6 +705,12 @@ static int esp_chip_card(const hull_machine *m)
 	return m->nic != NULL && (strcmp(m->nic, "wifi") == 0 || strcmp(m->nic, "emac") == 0);
 }
 
+/* A board of the MT7628, which hull has in its own build of qemu. */
+static int is_mt7628(const board *b)
+{
+	return b != NULL && b->nic != NULL && strcmp(b->nic, "mt7628") == 0;
+}
+
 /* An Arduino, whose EEPROM, 8-bit timers, pins, watchdog and SPM are in
  * hull's build alone (hw/avr/atmega_parts.c), so that is taken where it is. */
 static int is_arduino(const board *b)
@@ -725,7 +733,8 @@ static int esp_own_emulator(const board *b, char *out, size_t cap)
 {
 	return strcmp(b->emulator, "qemu-system-riscv32") == 0 ? esp_lora_beside("qemu-system-riscv32", out, cap) :
 	       is_stm32_flash(b) ? esp_lora_beside("qemu-system-aarch64", out, cap) :
-	       is_arduino(b) ? esp_lora_beside("qemu-system-avr", out, cap) : esp_lora_emulator(out, cap);
+	       is_arduino(b) ? esp_lora_beside("qemu-system-avr", out, cap) :
+	       is_mt7628(b) ? esp_lora_beside("qemu-system-mipsel", out, cap) : esp_lora_emulator(out, cap);
 }
 
 /* The RISC-V chips with a WiFi here, whose efuses are laid out alike. */
@@ -1152,6 +1161,11 @@ static int prepare_state(hull_machine *m)
 	if (arm_pflash_faults(m) && esp_lora_beside("qemu-system-aarch64", from, sizeof from) != 0) {
 		snprintf(m->why, sizeof m->why, "(power_cut N) and (flash ...) of an arm64 PC's variables need hull's own "
 		         "build of qemu: the hull-esp-qemu package, or `make esp-qemu-lora install-esp-qemu` in hull's source\n");
+		return -1;
+	}
+	if (is_mt7628(b) && esp_own_emulator(b, from, sizeof from) != 0) {
+		snprintf(m->why, sizeof m->why, "a LinkIt Smart 7688 is in hull's own build of qemu alone: "
+		         "the hull-esp-qemu package, or `make esp-qemu-lora install-esp-qemu` in hull's source\n");
 		return -1;
 	}
 	if (is_esp8266(b) && esp_lora_emulator(from, sizeof from) != 0) {
@@ -2909,7 +2923,7 @@ static void exec_board(const hull_machine *m, const board *b)
 	}
 	/* Its flash written as well as read, and an Arduino's parts, where
 	 * hull's build is here. */
-	if ((is_stm32_flash(b) || is_arduino(b)) && esp_own_emulator(b, emulator, sizeof emulator) == 0)
+	if ((is_stm32_flash(b) || is_arduino(b) || is_mt7628(b)) && esp_own_emulator(b, emulator, sizeof emulator) == 0)
 		argv[0] = emulator;
 	argv[n++] = "-display";
 	argv[n++] = "none";
@@ -6800,6 +6814,7 @@ static const hull_cap_entry entries[] = {
 	{ "pc.machine.malta", HULL_SUP_NATIVE, MALTA_NOTE, NULL },
 	{ "pc.machine.maltael", HULL_SUP_NATIVE, MALTA_NOTE, NULL },
 	{ "pc.machine.b-l475e-iot01a", HULL_SUP_NATIVE, BOARD_NOTE, NULL },
+	{ "pc.machine.linkit-smart-7688", HULL_SUP_NATIVE, BOARD_NOTE, NULL },
 	{ "pc.machine.esp32", HULL_SUP_NATIVE, ESP_NOTE, NULL },
 	{ "pc.machine.esp32-devkitc", HULL_SUP_NATIVE, ESP_NOTE, NULL },
 	{ "pc.machine.esp32-cam", HULL_SUP_NATIVE, ESP_NOTE, NULL },

@@ -5769,6 +5769,782 @@ index e72dca0..67b08fe 100644
  i2c_ss.add(when: 'CONFIG_PCA954X', if_true: files('i2c_mux_pca954x.c'))
  i2c_ss.add(when: 'CONFIG_PMBUS', if_true: files('pmbus_device.c'))
  i2c_ss.add(when: 'CONFIG_BCM2835_I2C', if_true: files('bcm2835_i2c.c'))
+diff --git a/hw/mips/Kconfig b/hw/mips/Kconfig
+index b09c89a..9edb58e 100644
+--- a/hw/mips/Kconfig
++++ b/hw/mips/Kconfig
+@@ -20,6 +20,17 @@ config MIPSSIM
+     select SERIAL_MM
+     select MIPSNET
+ 
++config MT7628
++    bool
++    default y
++    depends on MIPS
++    select SERIAL_MM
++    select SSI
++    select SSI_M25P80
++    select UNIMP
++    select USB_EHCI_SYSBUS
++    select USB_OHCI_SYSBUS
++
+ config JAZZ
+     bool
+     default y
+diff --git a/hw/mips/meson.build b/hw/mips/meson.build
+index fcbee53..b328cf7 100644
+--- a/hw/mips/meson.build
++++ b/hw/mips/meson.build
+@@ -8,6 +8,7 @@ mips_ss.add(when: 'CONFIG_MIPS_CPS', if_true: files('cps.c'))
+ if 'CONFIG_TCG' in config_all_accel
+ mips_ss.add(when: 'CONFIG_JAZZ', if_true: files('jazz.c'))
+ mips_ss.add(when: 'CONFIG_MIPSSIM', if_true: files('mipssim.c'))
++mips_ss.add(when: 'CONFIG_MT7628', if_true: files('mt7628.c'))
+ mips_ss.add(when: 'CONFIG_FULOONG', if_true: files('fuloong2e.c'))
+ mips_ss.add(when: 'CONFIG_MIPS_BOSTON', if_true: files('boston.c'))
+ endif
+diff --git a/hw/mips/mt7628.c b/hw/mips/mt7628.c
+new file mode 100644
+index 0000000..71d68bf
+--- /dev/null
++++ b/hw/mips/mt7628.c
+@@ -0,0 +1,736 @@
++/*
++ * mt7628.c -- MediaTek's MT7628AN and MT7688AN, the router's SoC, as the
++ * LinkIt Smart 7688 has it, for hull: a 24KEc of 580 MHz, 128 MB, three UARTs,
++ * the interrupt controller, the watchdog, GPIO, the SPI flash and the frame
++ * engine with one port of its switch.
++ *
++ * After what drives it, there being no public account of the frame engine:
++ * OpenWrt 24.10.0's mt7628an.dtsi, mtk_eth_soc.c and esw_rt3050.c, Linux
++ * 6.6's arch/mips/ralink and spi-mt7621.c, and U-Boot's mt7628-eth.c. The WiFi,
++ * PCIe, USB, SD, PWM, I2C and I2S read 0 and do nothing. The switch passes
++ * frames between the CPU's port and port 0 as they are, but for the VLAN tag,
++ * which a port that is untagged takes off and puts on.
++ *
++ * This code is licensed under the GPL version 2 or later, as QEMU's is.
++ */
++#include "qemu/osdep.h"
++#include "qemu/bswap.h"
++#include "qemu/cutils.h"
++#include "qemu/datadir.h"
++#include "qemu/error-report.h"
++#include "qemu/log.h"
++#include "qemu/timer.h"
++#include "qemu/units.h"
++#include "qapi/error.h"
++#include "cpu.h"
++#include "elf.h"
++#include "exec/address-spaces.h"
++#include "hw/block/flash.h"
++#include "hw/boards.h"
++#include "hw/char/serial-mm.h"
++#include "hw/clock.h"
++#include "hw/irq.h"
++#include "hw/loader.h"
++#include "hw/mips/mips.h"
++#include "hw/misc/unimp.h"
++#include "hw/qdev-properties.h"
++#include "hw/ssi/ssi.h"
++#include "hw/sysbus.h"
++#include "net/net.h"
++#include "sysemu/block-backend.h"
++#include "sysemu/blockdev.h"
++#include "sysemu/dma.h"
++#include "sysemu/reset.h"
++#include "sysemu/runstate.h"
++#include "sysemu/sysemu.h"
++
++#define TYPE_MT7628 "mt7628"
++OBJECT_DECLARE_SIMPLE_TYPE(MT7628State, MT7628)
++
++#define PALMBUS     0x10000000
++#define FRAMES      0x10100000
++#define SWITCH      0x10110000
++#define RAM_WINDOW  (256 * MiB)
++#define WORDS       (0x100 / 4)
++
++/* The interrupt controller's, by its device tree's ralink,intc-registers. */
++enum { INTC_TYPE = 0x6c, INTC_DISABLE = 0x78, INTC_ENABLE = 0x80, INTC_STATUS0 = 0x9c, INTC_STATUS1 = 0xa0,
++       INTC_RAW = 0xa4 };
++/* The frame engine's. */
++enum { TX_BASE = 0x800, TX_MAX = 0x804, TX_CTX = 0x808, TX_DTX = 0x80c, RX_BASE = 0x900, RX_MAX = 0x904,
++       RX_CALC = 0x908, RX_DRX = 0x90c, GLO_CFG = 0xa04, RST_IDX = 0xa08, INT_STATUS = 0xa20, INT_ENABLE = 0xa28,
++       MAC_LOW = 0xc0c, MAC_HIGH = 0xc10 };
++#define TX_RINGS    4
++#define TX_ON       BIT(0)
++#define RX_ON       BIT(2)
++#define TX_INT      BIT(0)
++#define RX_INT      BIT(16)
++#define DONE        BIT(31)
++#define LAST0       BIT(30)
++#define LAST1       BIT(14)
++/* The switch's. */
++enum { ESW_ISR = 0x00, ESW_IMR = 0x04, ESW_PVIDC0 = 0x40, ESW_VLANI0 = 0x50, ESW_VMSC0 = 0x70, ESW_POA = 0x80,
++       ESW_POC2 = 0x98, ESW_PCR0 = 0xc0, ESW_PCR1 = 0xc4 };
++
++struct MT7628State {
++    SysBusDevice parent_obj;
++
++    MemoryRegion sysc_mem, watchdog_mem, intc_mem, memc_mem, gpio_mem, spi_mem, frames_mem, switch_mem;
++    qemu_irq intc_out, frames_irq;
++
++    uint32_t sysc[WORDS], watchdog[WORDS], memc[WORDS], gpio[WORDS];
++    uint32_t raw, enabled, type;
++    bool global;
++
++    QEMUTimer *watchdog_timer;
++    bool bitten;
++
++    uint32_t spi[WORDS];
++    SSIBus *bus;
++    qemu_irq select[2];
++
++    uint32_t frames[0x1000 / 4];
++    uint32_t esw[0x200 / 4];
++    uint16_t phy[32][32];
++    NICState *nic;
++    NICConf conf;
++};
++
++/* --- interrupts ------------------------------------------------------------ */
++
++static void intc_update(MT7628State *s)
++{
++    qemu_set_irq(s->intc_out, s->global && (s->raw & s->enabled) != 0);
++}
++
++static void intc_line(void *opaque, int line, int level)
++{
++    MT7628State *s = opaque;
++
++    s->raw = deposit32(s->raw, line, 1, level != 0);
++    intc_update(s);
++}
++
++static uint64_t intc_read(void *opaque, hwaddr at, unsigned size)
++{
++    MT7628State *s = opaque;
++
++    switch (at) {
++    case INTC_STATUS0: return s->raw & s->enabled & ~s->type;
++    case INTC_STATUS1: return s->raw & s->enabled & s->type;
++    case INTC_RAW:     return s->raw;
++    case INTC_TYPE:    return s->type;
++    case INTC_ENABLE:
++    case INTC_DISABLE: return s->enabled | (s->global ? BIT(31) : 0);
++    default:           return 0;
++    }
++}
++
++static void intc_write(void *opaque, hwaddr at, uint64_t value, unsigned size)
++{
++    MT7628State *s = opaque;
++
++    switch (at) {
++    case INTC_TYPE:
++        s->type = value;
++        break;
++    case INTC_ENABLE:
++        s->enabled |= value & ~BIT(31);
++        s->global |= (value & BIT(31)) != 0;
++        break;
++    case INTC_DISABLE:
++        s->enabled &= ~value;
++        s->global &= !(value & BIT(31));
++        break;
++    default:
++        qemu_log_mask(LOG_GUEST_ERROR, "mt7628: no interrupt register at 0x%" HWADDR_PRIx "\n", at);
++    }
++    intc_update(s);
++}
++
++/* --- the system's registers, the watchdog ---------------------------------- */
++
++static uint64_t sysc_read(void *opaque, hwaddr at, unsigned size)
++{
++    return ((MT7628State *) opaque)->sysc[at / 4];
++}
++
++static void sysc_write(void *opaque, hwaddr at, uint64_t value, unsigned size)
++{
++    MT7628State *s = opaque;
++
++    switch (at) {
++    case 0x00 ... 0x0c:
++        return;
++    case 0x34:
++        if (value & 1) {
++            qemu_system_reset_request(SHUTDOWN_CAUSE_GUEST_RESET);
++        }
++        break;
++    case 0x38: /* why it was reset, cleared by a 1 */
++        s->sysc[at / 4] &= ~value;
++        return;
++    }
++    s->sysc[at / 4] = value;
++}
++
++/* Timer 1, at 0x20, is the watchdog, and restarted by 0x00's bit 9; it counts
++ * its 1 MHz by the prescaler in its control's upper half. */
++static void watchdog_start(MT7628State *s)
++{
++    const uint32_t control = s->watchdog[0x20 / 4];
++    const uint32_t by = MAX(control >> 16, 1);
++
++    if (control & BIT(7)) {
++        timer_mod(s->watchdog_timer, qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) +
++                  muldiv64((uint64_t) s->watchdog[0x24 / 4] * by, NANOSECONDS_PER_SECOND, 1000000));
++    } else {
++        timer_del(s->watchdog_timer);
++    }
++}
++
++static void watchdog_over(void *opaque)
++{
++    MT7628State *s = opaque;
++
++    s->bitten = true;
++    qemu_system_reset_request(SHUTDOWN_CAUSE_GUEST_RESET);
++}
++
++static uint64_t watchdog_read(void *opaque, hwaddr at, unsigned size)
++{
++    return ((MT7628State *) opaque)->watchdog[at / 4];
++}
++
++static void watchdog_write(void *opaque, hwaddr at, uint64_t value, unsigned size)
++{
++    MT7628State *s = opaque;
++
++    if (at == 0) {
++        if (value & BIT(9)) {
++            watchdog_start(s);
++        }
++        return;
++    }
++    s->watchdog[at / 4] = value;
++    if (at == 0x20) {
++        watchdog_start(s);
++    }
++}
++
++static uint64_t memc_read(void *opaque, hwaddr at, unsigned size)
++{
++    return ((MT7628State *) opaque)->memc[at / 4];
++}
++
++static void memc_write(void *opaque, hwaddr at, uint64_t value, unsigned size)
++{
++    ((MT7628State *) opaque)->memc[at / 4] = value;
++}
++
++/* Three banks of 32: direction 0x00, polarity 0x10, data 0x20, set 0x30,
++ * clear 0x40. A pin that is an input reads 1, pulled up, no button pressed. */
++static uint64_t gpio_read(void *opaque, hwaddr at, unsigned size)
++{
++    MT7628State *s = opaque;
++    const unsigned bank = at / 4 % 4;
++
++    if (at >= 0x20 && at < 0x30) {
++        return s->gpio[0x20 / 4 + bank] | ~s->gpio[bank];
++    }
++    return s->gpio[at / 4];
++}
++
++static void gpio_write(void *opaque, hwaddr at, uint64_t value, unsigned size)
++{
++    MT7628State *s = opaque;
++    uint32_t *data = &s->gpio[0x20 / 4 + at / 4 % 4];
++
++    if (at >= 0x30 && at < 0x40) {
++        *data |= value;
++    } else if (at >= 0x40 && at < 0x50) {
++        *data &= ~value;
++    } else {
++        s->gpio[at / 4] = value;
++    }
++}
++
++/* --- the SPI master -------------------------------------------------------- */
++
++static uint64_t spi_read(void *opaque, hwaddr at, unsigned size)
++{
++    return ((MT7628State *) opaque)->spi[at / 4];
++}
++
++static void spi_transfer(MT7628State *s)
++{
++    const uint32_t counts = s->spi[0x2c / 4];
++    const unsigned command = extract32(counts, 24, 6) / 8, out = extract32(counts, 0, 9) / 8;
++    const unsigned in = extract32(counts, 12, 9) / 8;
++
++    /* The opcode's register its first byte highest, the data's lowest. */
++    for (unsigned i = 0; i < command; i++) {
++        ssi_transfer(s->bus, extract32(s->spi[0x04 / 4], 8 * (command - 1 - i), 8));
++    }
++    for (unsigned i = 0; i < MIN(out, 32); i++) {
++        ssi_transfer(s->bus, extract32(s->spi[0x08 / 4 + i / 4], 8 * (i % 4), 8));
++    }
++    for (unsigned i = 0; i < MIN(in, 32); i++) {
++        s->spi[0x08 / 4 + i / 4] = deposit32(s->spi[0x08 / 4 + i / 4], 8 * (i % 4), 8, ssi_transfer(s->bus, 0) & 0xff);
++    }
++}
++
++static void spi_write(void *opaque, hwaddr at, uint64_t value, unsigned size)
++{
++    MT7628State *s = opaque;
++
++    s->spi[at / 4] = value;
++    if (at == 0x38) {
++        for (unsigned i = 0; i < 2; i++) {
++            qemu_set_irq(s->select[i], !(value & BIT(i)));
++        }
++    } else if (at == 0 && value & BIT(8)) {
++        spi_transfer(s);
++        s->spi[0] &= ~BIT(8);
++    }
++}
++
++/* --- the frame engine ------------------------------------------------------ */
++
++static void frames_update(MT7628State *s)
++{
++    qemu_set_irq(s->frames_irq, (s->frames[INT_STATUS / 4] & s->frames[INT_ENABLE / 4]) != 0);
++}
++
++/* Port 0 of the switch: 0x8100 and its VLAN, for the CPU's port alone where
++ * the port is untagged, as POC2 says. */
++static bool port_untagged(const MT7628State *s)
++{
++    return s->esw[ESW_POC2 / 4] & BIT(0);
++}
++
++static void send_frame(MT7628State *s, uint8_t *frame, uint32_t length)
++{
++    if (length >= 18 && port_untagged(s) && lduw_be_p(frame + 12) == 0x8100) {
++        memmove(frame + 12, frame + 16, length - 16);
++        length -= 4;
++    }
++    qemu_send_packet(qemu_get_queue(s->nic), frame, length);
++}
++
++static void transmit(MT7628State *s, unsigned ring)
++{
++    uint32_t *r = &s->frames[TX_BASE / 4 + 4 * ring];
++    uint8_t frame[4096];
++    uint32_t length = 0;
++
++    if (!(s->frames[GLO_CFG / 4] & TX_ON) || r[1] == 0) {
++        return;
++    }
++    for (uint32_t count = 0; r[3] != r[2] && count < r[1]; count++) {
++        uint32_t d[4];
++        const dma_addr_t at = r[0] + 16 * r[3];
++
++        if (dma_memory_read(&address_space_memory, at, d, sizeof(d), MEMTXATTRS_UNSPECIFIED) != MEMTX_OK) {
++            return;
++        }
++        for (unsigned i = 0; i < 4; i++) {
++            d[i] = le32_to_cpu(d[i]);
++        }
++        for (unsigned part = 0; part < 2; part++) {
++            const uint32_t bytes = part == 0 ? extract32(d[1], 16, 14) : extract32(d[1], 0, 14);
++
++            if (length + bytes <= sizeof(frame)) {
++                dma_memory_read(&address_space_memory, part == 0 ? d[0] : d[2], frame + length, bytes,
++                                MEMTXATTRS_UNSPECIFIED);
++            }
++            length += bytes;
++            if (d[1] & (part == 0 ? LAST0 : LAST1)) {
++                /* A tag of its own making: INS_VLAN, bit 7 of the last word,
++                 * the VLAN by its number in the switch's table. */
++                if (length <= sizeof(frame) - 4 && d[3] & BIT(7) && length >= 12) {
++                    const unsigned index = d[3] & 0xf;
++
++                    memmove(frame + 16, frame + 12, length - 12);
++                    stw_be_p(frame + 12, 0x8100);
++                    stw_be_p(frame + 14, extract32(s->esw[ESW_VLANI0 / 4 + index / 2], index % 2 * 12, 12));
++                    length += 4;
++                }
++                if (length <= sizeof(frame)) {
++                    send_frame(s, frame, length);
++                }
++                length = 0;
++                break;
++            }
++        }
++        stl_le_phys(&address_space_memory, at + 4, d[1] | DONE);
++        r[3] = (r[3] + 1) % r[1];
++        s->frames[INT_STATUS / 4] |= TX_INT << ring;
++    }
++    frames_update(s);
++}
++
++static bool can_receive(NetClientState *nc)
++{
++    MT7628State *s = qemu_get_nic_opaque(nc);
++    const uint32_t *f = s->frames;
++
++    return f[GLO_CFG / 4] & RX_ON && f[RX_MAX / 4] != 0 && f[RX_DRX / 4] != f[RX_CALC / 4];
++}
++
++static ssize_t receive(NetClientState *nc, const uint8_t *buffer, size_t size)
++{
++    MT7628State *s = qemu_get_nic_opaque(nc);
++    uint32_t *f = s->frames;
++    uint8_t frame[2048] = { 0 };
++    uint32_t d[4], length = MAX(size, 60);
++    dma_addr_t at;
++
++    if (!can_receive(nc)) {
++        return 0;
++    }
++    if (size > sizeof(frame) - 4) {
++        return size;
++    }
++    memcpy(frame, buffer, size);
++    /* The CPU's port tagged, and the frame not: port 0's own VLAN. */
++    if (!(s->esw[ESW_POC2 / 4] & BIT(6)) && port_untagged(s) && lduw_be_p(frame + 12) != 0x8100) {
++        memmove(frame + 16, frame + 12, length - 12);
++        stw_be_p(frame + 12, 0x8100);
++        stw_be_p(frame + 14, s->esw[ESW_PVIDC0 / 4] & 0xfff);
++        length += 4;
++    }
++    at = f[RX_BASE / 4] + 16 * f[RX_DRX / 4];
++    dma_memory_read(&address_space_memory, at, d, sizeof(d), MEMTXATTRS_UNSPECIFIED);
++    dma_memory_write(&address_space_memory, le32_to_cpu(d[0]), frame, length, MEMTXATTRS_UNSPECIFIED);
++    d[1] = cpu_to_le32(DONE | LAST0 | length << 16);
++    d[2] = d[3] = 0;
++    dma_memory_write(&address_space_memory, at, d, sizeof(d), MEMTXATTRS_UNSPECIFIED);
++    f[RX_DRX / 4] = (f[RX_DRX / 4] + 1) % f[RX_MAX / 4];
++    f[INT_STATUS / 4] |= RX_INT;
++    frames_update(s);
++    return size;
++}
++
++static uint64_t frames_read(void *opaque, hwaddr at, unsigned size)
++{
++    return ((MT7628State *) opaque)->frames[at / 4];
++}
++
++static void frames_write(void *opaque, hwaddr at, uint64_t value, unsigned size)
++{
++    MT7628State *s = opaque;
++    uint32_t *f = s->frames;
++
++    switch (at) {
++    case INT_STATUS:
++        f[at / 4] &= ~value;
++        break;
++    case RST_IDX:
++        for (unsigned i = 0; i < TX_RINGS; i++) {
++            if (value & BIT(i)) {
++                f[TX_DTX / 4 + 4 * i] = 0;
++            }
++        }
++        if (value & BIT(16)) {
++            f[RX_DRX / 4] = 0;
++        }
++        break;
++    case RX_DRX:
++    case TX_DTX:
++        break; /* the engine's own */
++    default:
++        f[at / 4] = value;
++    }
++    frames_update(s);
++    if (at == GLO_CFG || (at >= TX_CTX && at < TX_BASE + 0x10 * TX_RINGS && at % 0x10 == TX_CTX % 0x10)) {
++        for (unsigned i = 0; i < TX_RINGS; i++) {
++            transmit(s, i);
++        }
++    }
++    if (at == GLO_CFG || at == RX_CALC) {
++        qemu_flush_queued_packets(qemu_get_queue(s->nic));
++    }
++}
++
++static uint64_t switch_read(void *opaque, hwaddr at, unsigned size)
++{
++    MT7628State *s = opaque;
++
++    if (at == ESW_POA) {
++        /* The CPU's port up always, port 0 as the net is: 100 Mbit, full. */
++        const bool up = !qemu_get_queue(s->nic)->link_down;
++
++        return BIT(31) | BIT(15) | BIT(6) | (up ? BIT(25) | BIT(9) | BIT(0) : 0);
++    }
++    return s->esw[at / 4];
++}
++
++static void switch_write(void *opaque, hwaddr at, uint64_t value, unsigned size)
++{
++    MT7628State *s = opaque;
++    const unsigned address = extract32(value, 0, 5), reg = extract32(value, 8, 5);
++
++    switch (at) {
++    case ESW_ISR:
++        s->esw[at / 4] &= ~value;
++        return;
++    case ESW_PCR0:
++        if (value & BIT(13)) {
++            s->phy[address][reg] = value >> 16;
++            s->esw[ESW_PCR1 / 4] |= BIT(0);
++        } else if (value & BIT(14)) {
++            uint16_t data = s->phy[address][reg];
++
++            if (reg == 1) { /* the link, of port 0's PHY */
++                data = address == 0 && !qemu_get_queue(s->nic)->link_down ? 0x796d : 0x7949;
++            }
++            s->esw[ESW_PCR1 / 4] = BIT(1) | data << 16;
++        }
++        break;
++    case ESW_PCR1:
++        s->esw[at / 4] &= ~(value & 3);
++        return;
++    }
++    s->esw[at / 4] = value;
++}
++
++/* PCR1's two bits are cleared as the answer is taken. */
++static uint64_t switch_take(void *opaque, hwaddr at, unsigned size)
++{
++    MT7628State *s = opaque;
++    const uint64_t value = switch_read(opaque, at, size);
++
++    if (at == ESW_PCR1) {
++        s->esw[at / 4] &= ~3u;
++    }
++    return value;
++}
++
++#define OPS(name, reads) \
++    static const MemoryRegionOps name##_ops = { \
++        .read = reads, .write = name##_write, .endianness = DEVICE_LITTLE_ENDIAN, \
++        .impl = { .min_access_size = 4, .max_access_size = 4 }, \
++    }
++OPS(intc, intc_read);
++OPS(sysc, sysc_read);
++OPS(watchdog, watchdog_read);
++OPS(memc, memc_read);
++OPS(gpio, gpio_read);
++OPS(spi, spi_read);
++OPS(frames, frames_read);
++OPS(switch, switch_take);
++
++/* --- the device ------------------------------------------------------------ */
++
++static NetClientInfo net_info = {
++    .type = NET_CLIENT_DRIVER_NIC,
++    .size = sizeof(NICState),
++    .can_receive = can_receive,
++    .receive = receive,
++};
++
++static void mt7628_reset_hold(Object *obj, ResetType type)
++{
++    MT7628State *s = MT7628(obj);
++    const uint32_t cause = s->bitten ? BIT(1) : 0; /* the watchdog's */
++
++    s->bitten = false;
++    memset(s->sysc, 0, sizeof(s->sysc));
++    memset(s->watchdog, 0, sizeof(s->watchdog));
++    memset(s->memc, 0, sizeof(s->memc));
++    memset(s->gpio, 0, sizeof(s->gpio));
++    memset(s->spi, 0, sizeof(s->spi));
++    memset(s->frames, 0, sizeof(s->frames));
++    memset(s->esw, 0, sizeof(s->esw));
++    memset(s->phy, 0, sizeof(s->phy));
++    timer_del(s->watchdog_timer);
++    s->sysc[0x00 / 4] = 0x3637544d; /* "MT76" */
++    s->sysc[0x04 / 4] = 0x20203832; /* "28  " */
++    s->sysc[0x0c / 4] = 0x00010102; /* the AN's package, version 1, ECO 2 */
++    s->sysc[0x10 / 4] = 0x00144144; /* a crystal of 40 MHz, DDR2, from the SPI flash */
++    s->sysc[0x38 / 4] = cause;
++    s->memc[0x0c / 4] = 0;
++    for (unsigned i = 0; i < 32; i++) {
++        s->phy[i][0] = 0x3100;
++        s->phy[i][2] = 0x03a2;
++        s->phy[i][3] = 0x9410;
++        s->phy[i][4] = 0x05e1;
++        s->phy[i][5] = 0x45e1;
++    }
++    s->raw = s->enabled = s->type = 0;
++    s->global = false;
++    intc_update(s);
++    frames_update(s);
++}
++
++static Property mt7628_properties[] = {
++    DEFINE_NIC_PROPERTIES(MT7628State, conf),
++    DEFINE_PROP_END_OF_LIST(),
++};
++
++static void mt7628_class_init(ObjectClass *klass, void *data)
++{
++    RESETTABLE_CLASS(klass)->phases.hold = mt7628_reset_hold;
++    device_class_set_props(DEVICE_CLASS(klass), mt7628_properties);
++    DEVICE_CLASS(klass)->user_creatable = false;
++}
++
++static const TypeInfo mt7628_info = {
++    .name = TYPE_MT7628,
++    .parent = TYPE_SYS_BUS_DEVICE,
++    .instance_size = sizeof(MT7628State),
++    .class_init = mt7628_class_init,
++};
++
++static void mt7628_types(void)
++{
++    type_register_static(&mt7628_info);
++}
++
++type_init(mt7628_types)
++
++/* --- the board ------------------------------------------------------------- */
++
++typedef struct Start {
++    MIPSCPU *cpu;
++    uint64_t at;
++} Start;
++
++static void start_reset(void *opaque)
++{
++    Start *start = opaque;
++
++    cpu_reset(CPU(start->cpu));
++    if (start->at != 0) {
++        start->cpu->env.CP0_Status &= ~(1 << CP0St_ERL);
++        start->cpu->env.active_tc.PC = start->at;
++    }
++}
++
++static void map(MT7628State *s, MemoryRegion *mr, const MemoryRegionOps *ops, const char *name, hwaddr at, uint64_t size)
++{
++    memory_region_init_io(mr, OBJECT(s), ops, s, name, size);
++    memory_region_add_subregion(get_system_memory(), at, mr);
++}
++
++static void linkit_init(MachineState *machine)
++{
++    MemoryRegion *system = get_system_memory();
++    DeviceState *dev = qdev_new(TYPE_MT7628);
++    MT7628State *s = MT7628(dev);
++    Clock *clock = clock_new(OBJECT(machine), "cpu-refclk");
++    Start *start = g_new0(Start, 1);
++    DriveInfo *drive = drive_get(IF_MTD, 0, 0);
++    DeviceState *flash;
++    MemoryRegion *boot = g_new(MemoryRegion, 1);
++    qemu_irq *lines;
++
++    clock_set_hz(clock, 580000000);
++    start->cpu = mips_cpu_create_with_clock(machine->cpu_type, clock, false);
++    cpu_mips_irq_init_cpu(start->cpu);
++    cpu_mips_clock_init(start->cpu);
++    qemu_register_reset(start_reset, start);
++
++    /* The RAM over and over in its 256 MB, by which a kernel learns its size. */
++    memory_region_add_subregion(system, 0, machine->ram);
++    for (uint64_t at = machine->ram_size; at < RAM_WINDOW; at += machine->ram_size) {
++        MemoryRegion *again = g_new(MemoryRegion, 1);
++
++        memory_region_init_alias(again, NULL, "mt7628.ram.again", machine->ram, 0, machine->ram_size);
++        memory_region_add_subregion(system, at, again);
++    }
++
++    object_property_add_child(OBJECT(machine), "soc", OBJECT(dev));
++    s->intc_out = start->cpu->env.irq[2];
++    s->frames_irq = start->cpu->env.irq[5];
++    s->watchdog_timer = timer_new_ns(QEMU_CLOCK_VIRTUAL, watchdog_over, s);
++    create_unimplemented_device("mt7628.palmbus", PALMBUS, 0x100000);
++    create_unimplemented_device("mt7628.peripherals", 0x10120000, 0x100000);
++    create_unimplemented_device("mt7628.wifi", 0x10300000, 0x100000);
++    map(s, &s->sysc_mem, &sysc_ops, "mt7628.sysc", PALMBUS, 0x100);
++    map(s, &s->watchdog_mem, &watchdog_ops, "mt7628.timers", PALMBUS + 0x100, 0x100);
++    map(s, &s->intc_mem, &intc_ops, "mt7628.intc", PALMBUS + 0x200, 0x100);
++    map(s, &s->memc_mem, &memc_ops, "mt7628.memc", PALMBUS + 0x300, 0x100);
++    map(s, &s->gpio_mem, &gpio_ops, "mt7628.gpio", PALMBUS + 0x600, 0x100);
++    map(s, &s->spi_mem, &spi_ops, "mt7628.spi", PALMBUS + 0xb00, 0x100);
++    map(s, &s->frames_mem, &frames_ops, "mt7628.frames", FRAMES, 0x1000);
++    map(s, &s->switch_mem, &switch_ops, "mt7628.switch", SWITCH, 0x200);
++    lines = qemu_allocate_irqs(intc_line, s, 32);
++    /* USB: an EHCI and an OHCI on one line, one port between them. */
++    sysbus_create_simple("platform-ehci-usb", 0x101c0000, lines[18]);
++    {
++        DeviceState *ohci = qdev_new("sysbus-ohci");
++
++        qdev_prop_set_uint32(ohci, "num-ports", 1);
++        sysbus_realize_and_unref(SYS_BUS_DEVICE(ohci), &error_fatal);
++        sysbus_mmio_map(SYS_BUS_DEVICE(ohci), 0, 0x101c1000);
++        sysbus_connect_irq(SYS_BUS_DEVICE(ohci), 0, lines[18]);
++    }
++    /* UART2 is the LinkIt's console, so the first of -serial's. */
++    for (unsigned i = 0; i < 3; i++) {
++        static const uint8_t which[3] = { 2, 0, 1 };
++
++        serial_mm_init(system, PALMBUS + 0xc00 + 0x100 * which[i], 2, lines[20 + which[i]], 40000000 / 16,
++                       serial_hd(i), DEVICE_LITTLE_ENDIAN);
++    }
++
++    s->bus = ssi_create_bus(dev, "spi");
++    flash = qdev_new("w25q256");
++    if (drive) {
++        qdev_prop_set_drive(flash, "drive", blk_by_legacy_dinfo(drive));
++    }
++    ssi_realize_and_unref(flash, s->bus, &error_fatal);
++    s->select[0] = qdev_get_gpio_in_named(flash, SSI_GPIO_CS, 0);
++    qemu_irq_raise(s->select[0]);
++
++    qemu_configure_nic_device(dev, true, "mt7628");
++    qemu_macaddr_default_if_unset(&s->conf.macaddr);
++    s->nic = qemu_new_nic(&net_info, &s->conf, "mt7628", "eth0", &dev->mem_reentrancy_guard, s);
++    qemu_format_nic_info_str(qemu_get_queue(s->nic), s->conf.macaddr.a);
++    sysbus_realize_and_unref(SYS_BUS_DEVICE(dev), &error_fatal);
++
++    /* What the CPU fetches at its reset: the flash's beginning, seen there by
++     * the chip's own boot, here copied once. */
++    memory_region_init_ram(boot, NULL, "mt7628.boot", 4 * MiB, &error_fatal);
++    memory_region_add_subregion(system, 0x1c000000, boot);
++    if (drive && !machine->kernel_filename) {
++        BlockBackend *blk = blk_by_legacy_dinfo(drive);
++
++        blk_pread(blk, 0, 4 * MiB, memory_region_get_ram_ptr(boot), 0);
++        start->at = (int32_t) 0xbc000000;
++    }
++    if (machine->kernel_filename) {
++        uint64_t entry, high;
++        ssize_t size = load_elf(machine->kernel_filename, NULL, cpu_mips_kseg0_to_phys, NULL, &entry, NULL, &high,
++                                NULL, 0, EM_MIPS, 1, 0);
++
++        if (size < 0) {
++            hwaddr load;
++
++            size = load_uimage_as(machine->kernel_filename, &load, NULL, NULL, cpu_mips_kseg0_to_phys, NULL, NULL);
++            entry = load;
++        }
++        if (size < 0) {
++            size = load_image_targphys(machine->kernel_filename, 0, machine->ram_size);
++            entry = (int32_t) 0x80000000;
++        }
++        if (size < 0) {
++            error_report("the kernel %s could not be loaded", machine->kernel_filename);
++            exit(1);
++        }
++        start->at = entry;
++    }
++}
++
++static void linkit_machine_init(MachineClass *mc)
++{
++    mc->desc = "MediaTek LinkIt Smart 7688 (MT7688AN, MIPS 24KEc)";
++    mc->init = linkit_init;
++    mc->default_cpu_type = MIPS_CPU_TYPE_NAME("24KEc");
++    mc->default_ram_size = 128 * MiB;
++    mc->default_ram_id = "mt7628.ram";
++    mc->max_cpus = 1;
++}
++
++DEFINE_MACHINE("linkit-smart-7688", linkit_machine_init)
 diff --git a/hw/misc/esp32_ana.c b/hw/misc/esp32_ana.c
 new file mode 100644
 index 0000000..37124ac

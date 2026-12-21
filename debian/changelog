@@ -17,6 +17,7 @@ hull (0.90-055) unstable; urgency=medium
     eFuses from a file, (efuse FILE).
   * An Arduino runs through erased flash as a part does, and is reset with
     interrupts off.
+  * A LinkIt Smart 7688, a router of MediaTek's MT7628, which boots OpenWrt.
   * An ESP board's flash keeps what is written to it under (mutable direct).
 
  -- Nabeel Sowan <nabeel@vibes.se>  Mon, 21 Dec 2026 17:35:14 +0100

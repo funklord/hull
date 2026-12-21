@@ -739,7 +739,7 @@ static const char *const pc_machine_values[] = {
 	"pc", "q35", "isapc", "mac99", "g3beige",
 	"arduino-uno", "arduino-duemilanove", "arduino-mega", "arduino-mega-2560-v3",
 	"stm32vldiscovery", "netduino2", "netduinoplus2", "olimex-stm32-h405", "lm3s6965evb",
-	"lm3s811evb", "microbit", "mps2-an385", "b-l475e-iot01a", "at89c51ed2",
+	"lm3s811evb", "microbit", "mps2-an385", "b-l475e-iot01a", "linkit-smart-7688", "at89c51ed2",
 	"malta", "maltael",
 	"esp32", "esp32-devkitc", "esp32-cam", "heltec-wifi-lora-32", "heltec-wifi-lora-32-v2",
 	"ttgo-lora32", "m5stack-core", "esp32s3", "esp32-s3-devkitc-1",

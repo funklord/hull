@@ -1744,6 +1744,43 @@ else
 	printf 'board: no Arduino parts tried: no avr-gcc, or no qemu-system-avr of make esp-qemu-lora\n'
 fi
 
+# A router, the LinkIt Smart 7688, on hull's build of qemu for MIPS: OpenWrt's
+# own image for it, its programs MIPS16, from its serial console to a ping
+# through its switch and the bridge it sets up itself.
+if [ -x "$(dirname "${LORA_QEMU:-/none/none}")/qemu-system-mipsel" ]; then
+	wrt=${BUILD_DIR:?}/test/board-data/openwrt-24.10.0-linkit-smart-7688-initramfs.bin
+	[ -f "$wrt" ] || { mkdir -p "$(dirname "$wrt")" && curl -fsS -m 200 -o "$wrt.part" \
+		https://downloads.openwrt.org/releases/24.10.0/targets/ramips/mt76x8/openwrt-24.10.0-ramips-mt76x8-mediatek_linkit-smart-7688-initramfs-kernel.bin &&
+		mv "$wrt.part" "$wrt"; } || rm -f "$wrt.part"
+	if [ -f "$wrt" ] && [ "$(sha256sum < "$wrt" | cut -d' ' -f1)" = c7a44e8268e4f7fe83d4ee8031a3954bb843e56ce18acf65894f14b7a16f2b25 ]; then
+		mkdir -p "$root/run-lora" && chmod 700 "$root/run-lora"
+		python3 -I "$(cd "$(dirname "$0")" && pwd)/board/uimage.py" "$wrt" "$root/wrt.fw"
+		printf '(machine (source "image:./wrt.fw") (backend pc) (network nat) (hostname "router") (tuning (pc (machine linkit-smart-7688))))\n' > "$root/router.conf"
+		(cd "$root" && XDG_RUNTIME_DIR=$root/run-lora HULL_ESP_LORA_QEMU=$LORA_QEMU \
+			exec timeout -k 2 600 "$hull" run -f "$root/router.conf" > "$root/router.out" 2>&1) &
+		runner=$!
+		tries=0
+		until grep -aq 'done loading kernel modules from /etc/modules.d' "$root/router.out" 2> /dev/null || [ "$tries" -ge 400 ]; do
+			tries=$((tries + 1))
+			sleep 0.5
+		done
+		said=$(XDG_RUNTIME_DIR=$root/run-lora timeout 380 python3 -I "$(cd "$(dirname "$0")" && pwd)/board/say.py" "$hull" router "$root/router.out" 200 \
+			' ' 'BusyBox v[0-9.]+' 'cat /tmp/sysinfo/model' '^MediaTek LinkIt Smart 7688$' \
+			'until ip a show br-lan 2>&1 | grep -q inet; do sleep 1; done; ip a add 10.0.2.15/24 dev br-lan; ping -c 3 10.0.2.2' '^3 packets transmitted.*' 2>&1)
+		XDG_RUNTIME_DIR=$root/run-lora timeout 30 "$hull" stop router > /dev/null 2>&1
+		wait "$runner"
+		cases=$((cases + 1))
+		{ printf '%s\n' "$said" | grep -qx 'MediaTek LinkIt Smart 7688' &&
+		  printf '%s\n' "$said" | grep -q '^3 packets transmitted, 3 packets received'; } ||
+			fail "OpenWrt on a LinkIt Smart 7688" "$said
+$(tail -20 "$root/router.out")"
+	else
+		printf "board: OpenWrt on a LinkIt Smart 7688 not tried: its image could not be fetched\n"
+	fi
+else
+	printf 'board: no LinkIt Smart 7688 tried: no qemu-system-mipsel of make esp-qemu-lora\n'
+fi
+
 # An STM32's own flash, by hull's build of qemu for Arm.
 if [ -n "${FLASH_FW:-}" ] && [ -x "$(dirname "${LORA_QEMU:-/none/none}")/qemu-system-aarch64" ]; then
 	mkdir -p "$root/run-lora" && chmod 700 "$root/run-lora"

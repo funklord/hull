@@ -2295,7 +2295,8 @@ $(BUILD_DIR)/test/board-fw/lora-%.flash: test/board/lora_esp32.c test/board/esp3
 # of any other target: it fetches the source, about 200 MB, and builds
 # for some minutes. And for Arm, the STM32s' own flash and an arm64 PC's
 # variable store cut and damaged, and for the AVR, the parts of an Arduino
-# qemu leaves out: of the same source, for its one engine of flash faults.
+# qemu leaves out: of the same source, for its one engine of flash faults. And
+# for little-endian MIPS, the MT7628 router chip, a machine of our own.
 esp-qemu-lora: $(ESP_QEMU_LORA)
 
 # The files engine/esp-lora.patch adds, reset and removed before it is
@@ -2306,6 +2307,7 @@ ESP_PATCH_NEW = hw/xtensa/esp8266.c \
                 hw/display/ssd1306.c \
                 hw/avr/atmega_parts.c \
                 hw/avr/atmega_parts.h \
+                hw/mips/mt7628.c \
                 hw/core/esp_slow_clock.c \
                 include/hw/core/esp_slow_clock.h \
                 hw/arm/stm32_flash.c \
@@ -2389,6 +2391,12 @@ $(ESP_QEMU_LORA): engine/esp-lora.patch
 		--enable-gcrypt --disable-werror --disable-docs > configure.log
 	ninja -C '$(BUILD_DIR)/esp-qemu-lora/build-avr' -j $(ESP_QEMU_JOBS) qemu-system-avr
 	ln -sfn ../build-avr/qemu-system-avr '$(BUILD_DIR)/esp-qemu-lora/build/qemu-system-avr'
+	mkdir -p '$(BUILD_DIR)/esp-qemu-lora/build-mips'
+	cd '$(BUILD_DIR)/esp-qemu-lora/build-mips' && test -f build.ninja || ../src/configure \
+		--target-list=mipsel-softmmu --without-default-features --enable-slirp \
+		--enable-gcrypt --disable-werror --disable-docs > configure.log
+	ninja -C '$(BUILD_DIR)/esp-qemu-lora/build-mips' -j $(ESP_QEMU_JOBS) qemu-system-mipsel
+	ln -sfn ../build-mips/qemu-system-mipsel '$(BUILD_DIR)/esp-qemu-lora/build/qemu-system-mipsel'
 
 # The patch made again from the checkout, after work in it: every file of
 # ESP_PATCH_NEW named to git first, as `esp-qemu-lora` forgets them, and any
@@ -2440,6 +2448,8 @@ install-esp: $(ESP_QEMU_LORA) $(ESP_RELEASE_DIR)/stamp
 	    '$(DESTDIR)$(HULL_LIBEXEC)/esp-qemu/hull/bin/qemu-system-aarch64'
 	install -D -m 0755 '$(BUILD_DIR)/esp-qemu-lora/build-avr/qemu-system-avr' \
 	    '$(DESTDIR)$(HULL_LIBEXEC)/esp-qemu/hull/bin/qemu-system-avr'
+	install -D -m 0755 '$(BUILD_DIR)/esp-qemu-lora/build-mips/qemu-system-mipsel' \
+	    '$(DESTDIR)$(HULL_LIBEXEC)/esp-qemu/hull/bin/qemu-system-mipsel'
 	mkdir -p '$(DESTDIR)$(HULL_LIBEXEC)/esp-qemu/qemu/share'
 	cp -R '$(ESP_RELEASE_DIR)/qemu/share/qemu' '$(DESTDIR)$(HULL_LIBEXEC)/esp-qemu/qemu/share/'
 	install -D -m 0644 '$(ESP_RELEASE_DIR)/esp8266-rom.bin' '$(DESTDIR)$(HULL_LIBEXEC)/esp-qemu/esp8266-rom.bin'
