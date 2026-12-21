@@ -1232,6 +1232,7 @@ deb:
 	dpkg-deb -x '$(DEB_DIR)'/hull-nes_$(VERSION)_*.deb "$$check" && \
 	dpkg-deb -x '$(DEB_DIR)'/hull-apple2_$(VERSION)_*.deb "$$check" && \
 	dpkg-deb -x '$(DEB_DIR)'/hull-genesis_$(VERSION)_*.deb "$$check" && \
+	dpkg-deb -x '$(DEB_DIR)'/hull-fuzznet_$(VERSION)_*.deb "$$check" && \
 	{ ! ls '$(DEB_DIR)'/hull-kernel_$(VERSION)_*.deb > /dev/null 2>&1 || \
 	  { dpkg-deb -c '$(DEB_DIR)'/hull-kernel_$(VERSION)_*.deb | grep -q 'usr/libexec/hull/vmlinuz-hull$$' && \
 	    dpkg-deb -c '$(DEB_DIR)'/hull-kernel_$(VERSION)_*.deb | grep -q 'modules-hull/lib/modules/.*/modules.dep$$'; } || \
