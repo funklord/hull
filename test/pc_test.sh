@@ -935,6 +935,30 @@ for card in sb16 adlib gus es1370 ac97 hda; do
 	status "with a sound card, $card" "$got" 0 "$out"
 done
 
+# --- a program and no disk ----------------------------------------------------
+
+# An image: that is an ELF is started by itself, by multiboot, with what
+# (append ...) says; one of another processor's is refused.
+if command -v ld > /dev/null && nasm -f elf32 -o "$root/bare.o" "$here/pc_bare.asm" &&
+   ld -m elf_i386 -Ttext=0x100000 -e start -o "$root/bare.elf" "$root/bare.o" 2> /dev/null; then
+	conf '(source "image:./bare.elf") (stop_grace "1s") (tuning (pc (append "one two")))'
+	timeout 60 "$hull" run -f "$root/hull.conf" > "$root/bare.out" 2>&1 &
+	pid=$!
+	tries=0
+	until grep -aq '^bare ' "$root/bare.out" || [ "$tries" -ge 60 ]; do
+		tries=$((tries + 1))
+		sleep 0.5
+	done
+	says 'an ELF is started on a bare PC' "$(tr -d '\r' < "$root/bare.out")" 'bare.elf one two'
+	timeout 30 "$hull" stop --timeout 1 "$("$hull" ps | awk '$5 == "running" { print $1 }')" > /dev/null 2>&1
+	wait "$pid"
+	conf '(arch arm64) (source "image:./bare.elf")'
+	run
+	says "an x86 program is no arm64 PC's" "$out" "another processor's"
+else
+	printf 'pc: no ld for i386: no program started on a bare PC\n'
+fi
+
 # --- an arm64 PC --------------------------------------------------------------
 
 # (arch arm64): qemu's virt machine under AAVMF (project.md section 5.0),
@@ -998,6 +1022,39 @@ else
 	timeout 60 "$hull" stop "$id" > /dev/null 2>&1
 	wait "$pid"
 	status 'an arm64 PC stops' "$?" 0 "$(tail -5 "$root/arm.out")"
+	# Its firmware's variables, a pflash, the power cut in one write of them
+	# and in another, both at once: it starts again, and EDK2 finds what it
+	# needs in a store torn there. Not Debian's qemu but hull's build.
+	if [ ! -x "$(dirname "${LORA_QEMU:-/none/none}")/qemu-system-aarch64" ]; then
+		printf 'pc: no qemu-system-aarch64 of hull'"'"'s build (make esp-qemu-lora install-esp-qemu): no variable store cut\n'
+	else
+		truncate -s 16M "$root/arm-none.img"
+		mkdir -p "$root/run-cut" && chmod 700 "$root/run-cut"
+		pids=
+		for cut in 9 40; do
+			mkdir -p "$root/vars$cut"
+			printf '(machine (backend pc) (arch arm64) (hostname "cut%s") (network none) (source "media:disk") (tuning (pc (state "./vars%s") (seed %s) (power_cut %s))) (media (medium (type disk) (source "image:./arm-none.img"))))\n' \
+				"$cut" "$cut" "$cut" "$cut" > "$root/cut$cut.conf"
+			XDG_RUNTIME_DIR=$root/run-cut HULL_ESP_LORA_QEMU=$LORA_QEMU \
+				timeout 150 "$hull" run -f "$root/cut$cut.conf" > "$root/cut$cut.out" 2>&1 &
+			pids="$pids $!"
+		done
+		for cut in 9 40; do
+			tries=0
+			until grep -aq 'UEFI Interactive Shell' "$root/cut$cut.out" || [ "$tries" -ge 120 ]; do
+				tries=$((tries + 1))
+				sleep 1
+			done
+			XDG_RUNTIME_DIR=$root/run-cut timeout 30 "$hull" stop "cut$cut" > /dev/null 2>&1
+			cases=$((cases + 1))
+			{ grep -aq 'the power goes in the middle' "$root/cut$cut.out" &&
+			  [ "$(grep -ac '^.*UEFI firmware (version' "$root/cut$cut.out")" -eq 2 ] &&
+			  grep -aq 'UEFI Interactive Shell' "$root/cut$cut.out"; } ||
+				fail "EDK2 did not start again after the power went in write $cut of its variables" \
+					"$(tr -d '\033\r' < "$root/cut$cut.out" | tail -5)"
+		done
+		wait $pids
+	fi
 	rm -f "$root/alpine.iso" "$root/arm-disk.img" "$root/arm.out" "$root/arm.conf"
 fi
 

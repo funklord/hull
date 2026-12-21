@@ -95,7 +95,7 @@ $(cat "$root/$name.out")"
 # cached NAME MACHINE FIRMWARE CHIP: MicroPython on a C3, C6 or S3, its flash
 # cache stale until its lines are invalidated, and shut while the flash is busy.
 cached() {
-	printf '(machine (backend pc) (hostname "%s") (source "image:./%s") (tuning (pc (machine %s))))\n' \
+	printf '(machine (backend pc) (hostname "%s") (source "image:./%s") (tuning (pc (machine %s) (slow_clock 80))))\n' \
 		"$1" "$3" "$2" > "$root/$1.conf"
 	(cd "$root" && XDG_RUNTIME_DIR=$root/run-lora HULL_ESP_LORA_QEMU=$LORA_QEMU \
 		exec timeout -k 2 150 "$hull" run -f "$root/$1.conf" > "$root/$1.out" 2>&1) &
@@ -109,11 +109,48 @@ cached() {
 	said=$(XDG_RUNTIME_DIR=$root/run-lora timeout 100 python3 -I "$(cd "$(dirname "$0")" && pwd)/board/mp_cache.py" "$hull" "$1" "$root/$1.out" "$4" 2>&1)
 	XDG_RUNTIME_DIR=$root/run-lora timeout 30 "$hull" stop "$1" > /dev/null 2>&1
 	wait "$runner"
-	cases=$((cases + 2))
+	cases=$((cases + 3))
+	[ "$4" = c6 ] || {
+		cases=$((cases + 1))
+		printf '%s\n' "$said" | grep -Eqx 'bus (1.0|0.99|1.01) (0.5|0.49|0.51) (0.25|0.24|0.26)' ||
+			fail "the $4's timers do not count by the bus clock its firmware set" "$said"
+	}
+	printf '%s\n' "$said" | grep -Eqx 'slow (1088|1089)00 108800' ||
+		fail "the $4's slow clock at 80 percent, and its calibration" "$said"
 	printf '%s\n' "$said" | grep -qx 'cache 0x11111111 0x11111111 0x22222222 0x33333333' ||
 		fail "the $4's cache does not show what was written once invalidated, and not before" "$said"
 	printf '%s\n' "$said" | grep -qx 'erase reset' ||
 		fail "the $4 ran on out of a flash that was erasing" "$said"
+}
+
+# renews NAME MACHINE FIRMWARE: MicroPython on a WPA2 network whose group's key
+# is another every 3 seconds, which its driver takes, twice, and is on still.
+renews() {
+	printf '(machine (backend pc) (hostname "%s") (network nat) (source "image:./%s") (tuning (pc (machine %s) (wifi (ssid "hullnet") (password "a password") (rekey 3)))))\n' \
+		"$1" "$3" "$2" > "$root/$1.conf"
+	(cd "$root" && XDG_RUNTIME_DIR=$root/run-lora HULL_ESP_LORA_QEMU=$LORA_QEMU \
+		exec timeout -k 2 150 "$hull" run -f "$root/$1.conf" > "$root/$1.out" 2>&1) &
+	runner=$!
+	tries=0
+	until grep -aq 'MicroPython v' "$root/$1.out" 2> /dev/null || [ "$tries" -ge 120 ]; do
+		tries=$((tries + 1))
+		sleep 0.5
+	done
+	sleep 1
+	said=$(XDG_RUNTIME_DIR=$root/run-lora timeout 60 python3 -I "$(cd "$(dirname "$0")" && pwd)/board/mp_wifi.py" "$hull" "$1" hullnet "a password" 2>&1)
+	tries=0
+	until [ "$(grep -ac "the group's key is renewed" "$root/$1.out")" -ge 2 ] || [ "$tries" -ge 60 ]; do
+		tries=$((tries + 1))
+		sleep 0.5
+	done
+	XDG_RUNTIME_DIR=$root/run-lora timeout 30 "$hull" stop "$1" > /dev/null 2>&1
+	wait "$runner"
+	cases=$((cases + 1))
+	{ printf '%s\n' "$said" | grep -q '^wifi True 10\.0\.2\.15' &&
+	  [ "$(grep -ac "the group's key is renewed" "$root/$1.out")" -ge 2 ] &&
+	  ! grep -aq 'is put off\|a broadcast is lost' "$root/$1.out"; } ||
+		fail "the $2 does not take the group's new key" "$said
+$(grep -a WPA2 "$root/$1.out")"
 }
 
 # stops NAME MACHINE FIRMWARE LINE: how long `hull stop` takes of a board told
@@ -133,6 +170,51 @@ stops() {
 	timeout 30 "$hull" stop --timeout 6 "$1" > /dev/null 2>&1
 	took=$((($(date +%s%N) - began) / 1000000))
 	wait "$runner"
+}
+
+# stm32 MACHINE CHIP: its own flash worked by test/board/flash_stm32.c for CHIP,
+# f1 or l4, which marks a page at each of three starts; the power cut in the
+# program of a mark; and the same firmware put there by its serial loader.
+stm32() {
+	fw=$FLASH_FW/flash_$2
+	cp "$fw.elf" "$root/$2.fw"
+	wrong=$([ "$2" = f1 ] && echo 00000004 || echo 00000008)
+	printf '(machine (source "image:%s.fw") (backend pc) (hostname "%s") (tuning (pc (machine %s))))\n' "$2" "$2" "$1" > "$root/$2.conf"
+	printf '(machine (source "image:%s.fw") (backend pc) (hostname "%scut") (tuning (pc (machine %s) (seed 3) (power_cut 6))))\n' "$2" "$2" "$1" > "$root/$2cut.conf"
+	printf '(machine (source "image:%s.fw") (backend pc) (hostname "%sld") (tuning (pc (machine %s) (boot0 true))))\n' "$2" "$2" "$1" > "$root/$2ld.conf"
+	runners=
+	for one in "$2" "$2cut" "$2ld"; do
+		(cd "$root" && XDG_RUNTIME_DIR=$root/run-lora HULL_ESP_LORA_QEMU=$LORA_QEMU \
+			exec timeout -k 2 60 "$hull" run -f "$root/$one.conf" > "$root/$one.out" 2>&1) &
+		runners="$runners $!"
+	done
+	tries=0
+	until { grep -aq '^done' "$root/$2.out" && grep -aq '^torn' "$root/$2cut.out" &&
+	        XDG_RUNTIME_DIR=$root/run-lora "$hull" ps | grep -q "^$2ld .*running"; } 2> /dev/null || [ "$tries" -ge 60 ]; do
+		tries=$((tries + 1))
+		sleep 0.5
+	done
+	loaded=$(XDG_RUNTIME_DIR=$root/run-lora timeout 60 python3 -I "$(cd "$(dirname "$0")" && pwd)/board/stm32_loader.py" \
+		"$hull" "$2ld" "$fw.bin" "$2" 2>&1)
+	for one in "$2" "$2cut" "$2ld"; do
+		XDG_RUNTIME_DIR=$root/run-lora timeout 30 "$hull" stop "$one" > /dev/null 2>&1
+	done
+	wait $runners
+	cases=$((cases + 3))
+	said=$(tr -d '\r' < "$root/$2.out")
+	{ printf '%s\n' "$said" | grep -qx 'locked 0000ffff' && printf '%s\n' "$said" | grep -qx 'erased 0000ffff' &&
+	  printf '%s\n' "$said" | grep -qx 'written 00005678' && printf '%s\n' "$said" | grep -qx "again 00005678 $wrong" &&
+	  printf '%s\n' "$said" | grep -qx 'zero 00000000' && [ "$(printf '%s\n' "$said" | grep -c '^boot ')" -eq 4 ] &&
+	  printf '%s\n' "$said" | grep -qx 'done'; } || fail "the $1's own flash is not erased, programmed and kept over resets" "$said"
+	{ grep -aq 'the power goes in the middle' "$root/$2cut.out" &&
+	  tr -d '\r' < "$root/$2cut.out" | grep -aEq '^torn 0000[0-9a-f]{4}$'; } ||
+		fail "the $1's flash is not torn by a power cut" "$(cat "$root/$2cut.out")"
+	id=$([ "$2" = f1 ] && echo 0420 || echo 0415)
+	{ printf '%s\n' "$loaded" | grep -q "^id $id" && printf '%s\n' "$loaded" | grep -qx 'erase ack' &&
+	  printf '%s\n' "$loaded" | grep -qx "write ('ack', 'ack', 'ack')" && printf '%s\n' "$loaded" | grep -qx 'read True' &&
+	  printf '%s\n' "$loaded" | grep -qx 'over ack ack nack' && printf '%s\n' "$loaded" | grep -qx 'spoilt ack ack nack' &&
+	  printf '%s\n' "$loaded" | grep -qx 'outside ack nack' && printf '%s\n' "$loaded" | grep -qx "again 00005678 $wrong"; } ||
+		fail "the $1's serial loader does not take a firmware and start it" "$loaded"
 }
 
 # on_nat NAME MACHINE FIRMWARE: a board with Ethernet on slirp's NAT,
@@ -1071,6 +1153,7 @@ open(sys.argv[2], "wb").write(d + b"\xff" * (4 * 1024 * 1024 - len(d)))' "$c6" "
 		# Its WiFi with a network there, on the access point the ESP32 and
 		# C3 have: WPA2, two of them on a segment, and it the access point.
 		cached c6c esp32c6 c6mp.fw c6
+		renews c6r esp32c6 c6mp.fw
 		joins_wpa c6w esp32-c6-devkitc-1 c6mp.fw
 		reads_i2c c6i esp32-c6-devkitc-1 c6mp.fw 6 7
 		reads_buses c6s esp32-c6-devkitc-1 c6mp.fw 2 3
@@ -1231,6 +1314,7 @@ open(sys.argv[2], "wb").write(d + b"\xff" * (4 * 1024 * 1024 - len(d)))' "$c6" "
 		# Its WiFi: WPA2, two on a segment, and itself the access point. The
 		# image wants PSRAM, which (memory) is.
 		cached s3c esp32-s3-devkitc-1 s3mp.fw s3
+		renews s3r esp32-s3-devkitc-1 s3mp.fw
 		joins_wpa s3w esp32-s3-devkitc-1 s3mp.fw run-lora 202 "" 8M
 		cp "$root/s3mp.fw" "$root/s3b.fw"
 		printf '(machines\n  (s3x (backend pc) (memory "8M") (source "image:./s3mp.fw") (segments "air3") (tuning (pc (machine esp32-s3-devkitc-1) (nic wifi) (icount 3))))\n  (s3y (backend pc) (memory "8M") (source "image:./s3b.fw") (segments "air3") (tuning (pc (machine xiao-esp32s3) (nic wifi) (icount 3)))))\n' \
@@ -1489,6 +1573,7 @@ open(sys.argv[2], "wb").write(d + b"\xff" * (4 * 1024 * 1024 - len(d)))' "$c3" "
 		printf '%s\n' "$said" | grep -q '^wifi True 10\.0\.2\.15' ||
 			fail "an ESP32-C3 running MicroPython did not join the WiFi and get an address" "$said"
 		cached c3c esp32c3 c3.fw c3
+		renews c3r esp32c3 c3.fw
 		joins_wpa c3w esp32-c3-devkitm-1 c3.fw
 		# Its sleep, light and deep, by the timer.
 		printf '(machine (backend pc) (hostname "c3s") (source "image:./c3.fw") (tuning (pc (machine esp32c3) (icount 3))))\n' \
@@ -1554,14 +1639,62 @@ for parts in 'arduino-uno) (i2c (device (type sht31))|is of a board with an ESP3
 	'esp32c6) (i2c (device (type sht31)) (device (type sht31) (address "0x45"))|two parts on the I2C bus have one name' \
 	'esp32c6) (i2c (device (type sht31) (bus "i2c1"))|a C3 or C6 has one I2C controller' \
 	'd1-mini) (i2c (device (type sht31) (bus "gpio12-14"))|an ESP8266.s bus is on its pins 4 and 5' \
+	'arduino-uno) (slow_clock 80|is of an ESP32.s, C3.s, C6.s or S3.s slow oscillator' \
+	'esp32c3) (slow_clock 20|50 to 200, a percentage' \
+	'esp32c3) (wifi (ssid "n") (rekey 5)|is how many seconds, a day.s at most' \
+	'arduino-uno) (boot0 true|is of an STM32VLDISCOVERY or B-L475E-IOT01A' \
 	'pc) (stop (byte 4) (says "x")|is a board.s; a PC.s stop presses its power button' \
 	'arduino-uno) (stop (byte 256) (says "x")|N 0 to 255' \
-	'arduino-uno) (power_cut 3|is of an ESP32'; do
+	'netduino2) (power_cut 3|is of an ESP32'; do
 	printf '(machine (source "image:none.fw") (backend pc) (tuning (pc (machine %s))))\n' "${parts%%|*}" > "$root/parts.conf"
 	cases=$((cases + 1))
 	out=$(cd "$root" && timeout 30 "$hull" run -f "$root/parts.conf" 2>&1)
 	printf '%s\n' "$out" | grep -q "${parts#*|}" || fail "refused: ${parts#*|}" "$out"
 done
+
+# An Arduino's EEPROM, timer 0, pins, SPM and watchdog, by hull's build of
+# qemu for the AVR, and the power cut in its second EEPROM write.
+if [ -n "${PARTS_AVR:-}" ] && [ -x "$(dirname "${LORA_QEMU:-/none/none}")/qemu-system-avr" ]; then
+	mkdir -p "$root/run-lora" && chmod 700 "$root/run-lora"
+	cp "$PARTS_AVR" "$root/parts.fw"
+	runners=
+	for cut in "" "(seed 2) (power_cut 2)"; do
+		name=parts${cut:+cut}
+		printf '(machine (source "image:parts.fw") (backend pc) (hostname "%s") (tuning (pc (machine arduino-uno) (icount 4) %s)))\n' "$name" "$cut" > "$root/$name.conf"
+		(cd "$root" && XDG_RUNTIME_DIR=$root/run-lora HULL_ESP_LORA_QEMU=$LORA_QEMU \
+			exec timeout -k 2 60 "$hull" run -f "$root/$name.conf" > "$root/$name.out" 2>&1) &
+		runners="$runners $!"
+	done
+	tries=0
+	until { grep -aq '^done' "$root/parts.out" && grep -aq '^done' "$root/partscut.out"; } 2> /dev/null || [ "$tries" -ge 80 ]; do
+		tries=$((tries + 1))
+		sleep 0.5
+	done
+	for name in parts partscut; do
+		XDG_RUNTIME_DIR=$root/run-lora timeout 30 "$hull" stop "$name" > /dev/null 2>&1
+	done
+	wait $runners
+	cases=$((cases + 2))
+	said=$(tr -d '\r' < "$root/parts.out")
+	for line in 'boot 0000 0001' 'eeprom 005a 005a 0050' 'timer 0064' 'pins 0020 0000' 'spm ffff beef beef' 'boot 0001 0008' \
+		'boot 0002 0008' done; do
+		printf '%s\n' "$said" | grep -qx "$line" || { fail "an Arduino's own parts: no \`$line'" "$said"; break; }
+	done
+	{ grep -aq 'the power goes in the middle' "$root/partscut.out" &&
+	  tr -d '\r' < "$root/partscut.out" | grep -aqx 'boot 0001 0001'; } ||
+		fail "an Arduino's EEPROM is not cut, or its reset is not the power's" "$(cat "$root/partscut.out")"
+else
+	printf 'board: no Arduino parts tried: no avr-gcc, or no qemu-system-avr of make esp-qemu-lora\n'
+fi
+
+# An STM32's own flash, by hull's build of qemu for Arm.
+if [ -n "${FLASH_FW:-}" ] && [ -x "$(dirname "${LORA_QEMU:-/none/none}")/qemu-system-aarch64" ]; then
+	mkdir -p "$root/run-lora" && chmod 700 "$root/run-lora"
+	stm32 stm32vldiscovery f1
+	stm32 b-l475e-iot01a l4
+else
+	printf 'board: no STM32 flash tried: no clang and lld, or no qemu-system-aarch64 of make esp-qemu-lora\n'
+fi
 
 printf 'board: %u cases, %u failed\n' "$cases" "$failures"
 [ "$failures" -eq 0 ]

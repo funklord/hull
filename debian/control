@@ -108,7 +108,9 @@ Architecture: amd64
 Depends: hull (= ${binary:Version}), ${shlibs:Depends}, ${misc:Depends}
 Description: emulator hull runs ESP32, ESP8266 and RISC-V ESP boards on
  hull-esp-qemu is Espressif's fork of qemu as hull builds it: the ESP32 and
- S3 in qemu-system-xtensa, the C3 and C6 in qemu-system-riscv32, with
+ S3 in qemu-system-xtensa, the C3 and C6 in qemu-system-riscv32; and of the
+ same source an STM32's own flash and an arm64 PC's variable store, to be
+ written, cut and damaged, and the parts of an Arduino qemu leaves out. With
  hull's additions -- the ESP8266, WiFi on an access point of the machine's
  naming, LoRa radios, I2C parts and displays, and a board's flash that
  wears, loses bits, runs away as its supply dips and is cut in the middle

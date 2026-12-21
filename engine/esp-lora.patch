@@ -1,3 +1,2093 @@
+diff --git a/hw/arm/b-l475e-iot01a.c b/hw/arm/b-l475e-iot01a.c
+index 5002a40..da57bcb 100644
+--- a/hw/arm/b-l475e-iot01a.c
++++ b/hw/arm/b-l475e-iot01a.c
+@@ -30,6 +30,7 @@
+ #include "hw/arm/boot.h"
+ #include "hw/core/split-irq.h"
+ #include "hw/arm/stm32l4x5_soc.h"
++#include "hw/arm/stm32_flash.h"
+ #include "hw/gpio/stm32l4x5_gpio.h"
+ #include "hw/display/dm163.h"
+ 
+@@ -119,6 +120,7 @@ static void bl475e_machine_init(ObjectClass *oc, void *data)
+     };
+     mc->desc = "B-L475E-IOT01A Discovery Kit (Cortex-M4)";
+     mc->init = bl475e_init;
++    stm32_boot0_property(oc);
+     mc->valid_cpu_types = machine_valid_cpu_types;
+ 
+     /* SRAM pre-allocated as part of the SoC instantiation */
+diff --git a/hw/arm/meson.build b/hw/arm/meson.build
+index 490234b..c3c2f89 100644
+--- a/hw/arm/meson.build
++++ b/hw/arm/meson.build
+@@ -28,11 +28,11 @@ arm_ss.add(when: 'CONFIG_ALLWINNER_H3', if_true: files('allwinner-h3.c', 'orange
+ arm_ss.add(when: 'CONFIG_ALLWINNER_R40', if_true: files('allwinner-r40.c', 'bananapi_m2u.c'))
+ arm_ss.add(when: 'CONFIG_RASPI', if_true: files('bcm2836.c', 'raspi.c'))
+ arm_ss.add(when: ['CONFIG_RASPI', 'TARGET_AARCH64'], if_true: files('bcm2838.c', 'raspi4b.c'))
+-arm_ss.add(when: 'CONFIG_STM32F100_SOC', if_true: files('stm32f100_soc.c'))
++arm_ss.add(when: 'CONFIG_STM32F100_SOC', if_true: files('stm32f100_soc.c', 'stm32_flash.c'))
+ arm_ss.add(when: 'CONFIG_STM32F205_SOC', if_true: files('stm32f205_soc.c'))
+ arm_ss.add(when: 'CONFIG_STM32F405_SOC', if_true: files('stm32f405_soc.c'))
+ arm_ss.add(when: 'CONFIG_B_L475E_IOT01A', if_true: files('b-l475e-iot01a.c'))
+-arm_ss.add(when: 'CONFIG_STM32L4X5_SOC', if_true: files('stm32l4x5_soc.c'))
++arm_ss.add(when: 'CONFIG_STM32L4X5_SOC', if_true: files('stm32l4x5_soc.c', 'stm32_flash.c'))
+ arm_ss.add(when: 'CONFIG_XLNX_ZYNQMP_ARM', if_true: files('xlnx-zynqmp.c', 'xlnx-zcu102.c'))
+ arm_ss.add(when: 'CONFIG_XLNX_VERSAL', if_true: files('xlnx-versal.c', 'xlnx-versal-virt.c'))
+ arm_ss.add(when: 'CONFIG_FSL_IMX25', if_true: files('fsl-imx25.c', 'imx25_pdk.c'))
+diff --git a/hw/arm/stm32_flash.c b/hw/arm/stm32_flash.c
+new file mode 100644
+index 0000000..9e8d3b8
+--- /dev/null
++++ b/hw/arm/stm32_flash.c
+@@ -0,0 +1,535 @@
++/*
++ * stm32_flash.c -- see hw/arm/stm32_flash.h. After ST's PM0063 (the F100's)
++ * and RM0351 (the L475's).
++ *
++ *   F1  a half word at a time, over 0xffff alone, or a 0 over anything;
++ *       erased by 1K pages, or all of it
++ *   L4  a double word at a time, by two words in order, erased or a 0 over
++ *       anything, as each has an ECC beside it; erased by 2K pages, a bank
++ *       or both
++ *
++ * A chip holds the bus for whoever reads or writes a bank that is busy, so
++ * that a firmware running from it stands still. Here it runs on, and BSY
++ * says as long as the data sheet's typical time that it is; an operation
++ * begun meanwhile waits for none of it.
++ *
++ * This code is licensed under the GPL version 2 or later, as QEMU's is.
++ */
++#include "qemu/osdep.h"
++#include "qemu/log.h"
++#include "qemu/timer.h"
++#include "qemu/units.h"
++#include "qapi/error.h"
++#include "qemu/error-report.h"
++#include "cpu.h"
++#include "hw/arm/stm32_flash.h"
++#include "hw/arm/stm32_loader.h"
++#include "hw/block/flash_cut.h"
++#include "hw/block/flash_fault.h"
++#include "hw/irq.h"
++#include "hw/sysbus.h"
++#include "sysemu/block-backend.h"
++#include "sysemu/blockdev.h"
++
++#define TYPE_STM32_FLASH "stm32-flash"
++OBJECT_DECLARE_SIMPLE_TYPE(Stm32Flash, STM32_FLASH)
++
++#define KEY1    0x45670123u
++#define KEY2    0xcdef89abu
++#define OPTKEY1 0x08192a3bu
++#define OPTKEY2 0x4c5d6e7fu
++
++enum { F1_ACR = 0x00, F1_KEYR = 0x04, F1_OPTKEYR = 0x08, F1_SR = 0x0c, F1_CR = 0x10, F1_AR = 0x14,
++       F1_OBR = 0x1c, F1_WRPR = 0x20 };
++enum { F1_SR_BSY = 1u << 0, F1_SR_PGERR = 1u << 2, F1_SR_WRPRTERR = 1u << 4, F1_SR_EOP = 1u << 5 };
++enum { F1_CR_PG = 1u << 0, F1_CR_PER = 1u << 1, F1_CR_MER = 1u << 2, F1_CR_STRT = 1u << 6, F1_CR_LOCK = 1u << 7,
++       F1_CR_OPTWRE = 1u << 9, F1_CR_ERRIE = 1u << 10, F1_CR_EOPIE = 1u << 12 };
++
++enum { L4_ACR = 0x00, L4_KEYR = 0x08, L4_OPTKEYR = 0x0c, L4_SR = 0x10, L4_CR = 0x14, L4_ECCR = 0x18,
++       L4_OPTR = 0x20 };
++#define L4_SR_EOP     (1u << 0)
++#define L4_SR_PROGERR (1u << 3)
++#define L4_SR_PGAERR  (1u << 5)
++#define L4_SR_SIZERR  (1u << 6)
++#define L4_SR_PGSERR  (1u << 7)
++#define L4_SR_ERRORS  0xc3fau
++#define L4_SR_BSY     (1u << 16)
++#define L4_CR_PG      (1u << 0)
++#define L4_CR_PER     (1u << 1)
++#define L4_CR_MER1    (1u << 2)
++#define L4_CR_MER2    (1u << 15)
++#define L4_CR_STRT    (1u << 16)
++#define L4_CR_EOPIE   (1u << 24)
++#define L4_CR_ERRIE   (1u << 25)
++#define L4_CR_OPTLOCK (1u << 30)
++#define L4_CR_LOCK    (1u << 31)
++
++struct Stm32Flash {
++    SysBusDevice parent_obj;
++
++    MemoryRegion mem, at_zero, iomem, loader, loader_at_zero;
++    qemu_irq irq;
++    QEMUTimer *done;
++    BlockBackend *blk;
++    FlashFault *fault;
++    uint32_t size, page;
++    bool l4;
++
++    bool loaded;        /* what -kernel put there is in, and is not put again */
++    uint8_t *kept;      /* the cells, which a reset leaves */
++
++    uint32_t acr, sr, cr, ar, optr;
++    unsigned keys, optkeys; /* how many of the two came */
++    bool refused;       /* a wrong key: locked until a reset */
++    bool ending;        /* an operation's BSY */
++    bool half;          /* an L4's first word of two */
++    uint32_t half_at, half_word;
++};
++
++static bool boot0;
++
++static uint8_t *cells(Stm32Flash *s)
++{
++    return memory_region_get_ram_ptr(&s->mem);
++}
++
++/* `length` bytes at `at` are other than they were. */
++static void changed(void *opaque, uint64_t at, uint64_t length)
++{
++    Stm32Flash *s = opaque;
++    uint64_t from = ROUND_DOWN(at, BDRV_SECTOR_SIZE);
++
++    memcpy(s->kept + at, cells(s) + at, length);
++    memory_region_flush_rom_device(&s->mem, at, length);
++    if (s->blk && blk_is_writable(s->blk) &&
++        blk_pwrite(s->blk, from, ROUND_UP(at + length, BDRV_SECTOR_SIZE) - from, cells(s) + from, 0) < 0) {
++        error_report("stm32-flash: its image could not be written");
++    }
++}
++
++static void interrupt(Stm32Flash *s)
++{
++    if (s->l4) {
++        qemu_set_irq(s->irq, (s->sr & L4_SR_EOP && s->cr & L4_CR_EOPIE) ||
++                             (s->sr & L4_SR_ERRORS && s->cr & L4_CR_ERRIE));
++    } else {
++        qemu_set_irq(s->irq, (s->sr & F1_SR_EOP && s->cr & F1_CR_EOPIE) ||
++                             (s->sr & (F1_SR_PGERR | F1_SR_WRPRTERR) && s->cr & F1_CR_ERRIE));
++    }
++}
++
++static void end(void *opaque)
++{
++    Stm32Flash *s = opaque;
++
++    if (!s->ending) {
++        return;
++    }
++    s->ending = false;
++    timer_del(s->done);
++    if (s->l4) {
++        s->cr &= ~L4_CR_STRT;
++        s->sr |= s->cr & L4_CR_EOPIE ? L4_SR_EOP : 0;
++    } else {
++        s->cr &= ~F1_CR_STRT;
++        s->sr |= F1_SR_EOP;
++    }
++    interrupt(s);
++}
++
++static void busy(Stm32Flash *s, int64_t ns)
++{
++    s->ending = true;
++    timer_mod(s->done, qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) + ns);
++}
++
++static void wrong(Stm32Flash *s, uint32_t flag, const char *why)
++{
++    qemu_log_mask(LOG_GUEST_ERROR, "stm32-flash: %s\n", why);
++    s->sr |= flag;
++    interrupt(s);
++}
++
++static void erase(Stm32Flash *s, uint32_t at, uint32_t length)
++{
++    end(s);
++    if (flash_is_cut()) {
++        return;
++    }
++    if (flash_cut_now()) {
++        flash_cut_erase(cells(s) + at, length);
++        changed(s, at, length);
++        flash_cut_power();
++        return;
++    }
++    memset(cells(s) + at, 0xff, length);
++    flash_fault_erased(s->fault, at, length);
++    changed(s, at, length);
++    busy(s, s->l4 ? 22 * SCALE_MS : 20 * SCALE_MS);
++}
++
++/* A half word of an F1's, a double word of an L4's. */
++static void program(Stm32Flash *s, uint32_t at, const uint8_t *data, uint32_t length)
++{
++    uint8_t before[8];
++    bool erased = true, zero = true;
++
++    end(s);
++    if (flash_is_cut()) {
++        return;
++    }
++    memcpy(before, cells(s) + at, length);
++    for (uint32_t i = 0; i < length; i++) {
++        erased &= before[i] == 0xff;
++        zero &= data[i] == 0;
++    }
++    if (!erased && !zero) {
++        wrong(s, s->l4 ? L4_SR_PROGERR : F1_SR_PGERR, "a program over what is not erased");
++        return;
++    }
++    for (uint32_t i = 0; i < length; i++) {
++        cells(s)[at + i] &= data[i];
++    }
++    if (flash_cut_now()) {
++        flash_cut_program(cells(s) + at, before, length);
++        changed(s, at, length);
++        flash_cut_power();
++        return;
++    }
++    flash_fault_programmed(s->fault, at, before, length);
++    for (uint32_t i = 0; i < length; i++) {
++        flash_fault_noted(s->fault, at + i, data[i]);
++    }
++    changed(s, at, length);
++    busy(s, s->l4 ? 82 * SCALE_US : 53 * SCALE_US);
++}
++
++static MemTxResult mem_write(void *opaque, hwaddr at, uint64_t value, unsigned size, MemTxAttrs attrs)
++{
++    Stm32Flash *s = opaque;
++    uint8_t data[8];
++
++    if (!s->l4) {
++        if (!(s->cr & F1_CR_PG)) {
++            qemu_log_mask(LOG_GUEST_ERROR, "stm32-flash: written at 0x%" HWADDR_PRIx " with PG clear\n", at);
++            return MEMTX_OK;
++        }
++        if (size != 2) {
++            return MEMTX_ERROR; /* a bus error, in ST's words */
++        }
++        stw_le_p(data, value);
++        program(s, at, data, 2);
++        return MEMTX_OK;
++    }
++    if (!(s->cr & L4_CR_PG) || s->sr & L4_SR_ERRORS) {
++        wrong(s, L4_SR_PGSERR, "written with PG clear or an earlier error not cleared");
++    } else if (size != 4) {
++        wrong(s, L4_SR_SIZERR, "written by other than words");
++    } else if (s->half ? at != s->half_at + 4 : at % 8 != 0) {
++        s->half = false;
++        wrong(s, L4_SR_PGAERR, "a double word not of two words in order");
++    } else if (!s->half) {
++        s->half = true;
++        s->half_at = at;
++        s->half_word = value;
++    } else {
++        s->half = false;
++        stl_le_p(data, s->half_word);
++        stl_le_p(data + 4, value);
++        program(s, s->half_at, data, 8);
++    }
++    return MEMTX_OK;
++}
++
++static bool mem_accepts(void *opaque, hwaddr at, unsigned size, bool is_write, MemTxAttrs attrs)
++{
++    return is_write;
++}
++
++static const MemoryRegionOps mem_ops = {
++    .write_with_attrs = mem_write,
++    .endianness = DEVICE_LITTLE_ENDIAN,
++    .valid = { .min_access_size = 1, .max_access_size = 4, .accepts = mem_accepts },
++    .impl = { .min_access_size = 1, .max_access_size = 4 },
++};
++
++/* One of a register's two keys: true once both came, in order. */
++static bool key(Stm32Flash *s, unsigned *came, uint32_t value, uint32_t first, uint32_t second)
++{
++    if (*came < 2 && value == (*came == 0 ? first : second)) {
++        return ++*came == 2;
++    }
++    qemu_log_mask(LOG_GUEST_ERROR, "stm32-flash: a wrong key: locked until a reset\n");
++    s->refused = true;
++    return false;
++}
++
++static uint64_t f1_read(void *opaque, hwaddr at, unsigned size)
++{
++    Stm32Flash *s = opaque;
++
++    switch (at) {
++    case F1_ACR:  return s->acr;
++    case F1_SR:   return s->sr | (s->ending ? F1_SR_BSY : 0);
++    case F1_CR:   return s->cr;
++    case F1_OBR:  return 0x03fffffc;
++    case F1_WRPR: return 0xffffffff;
++    default:      return 0;
++    }
++}
++
++static void f1_write(void *opaque, hwaddr at, uint64_t value, unsigned size)
++{
++    Stm32Flash *s = opaque;
++
++    switch (at) {
++    case F1_ACR:
++        s->acr = (s->acr & 0x20) | (value & 0x1f);
++        break;
++    case F1_KEYR:
++        if (!s->refused && s->cr & F1_CR_LOCK && key(s, &s->keys, value, KEY1, KEY2)) {
++            s->cr &= ~F1_CR_LOCK;
++        }
++        break;
++    case F1_OPTKEYR:
++        if (!s->refused && key(s, &s->optkeys, value, KEY1, KEY2)) {
++            s->cr |= F1_CR_OPTWRE;
++        }
++        break;
++    case F1_SR:
++        s->sr &= ~(value & (F1_SR_PGERR | F1_SR_WRPRTERR | F1_SR_EOP));
++        break;
++    case F1_AR:
++        s->ar = value;
++        break;
++    case F1_CR:
++        if (s->cr & F1_CR_LOCK) {
++            qemu_log_mask(LOG_GUEST_ERROR, "stm32-flash: CR written while locked\n");
++            break;
++        }
++        s->cr = (s->cr & (F1_CR_STRT | F1_CR_OPTWRE)) | (value & 0x14f7);
++        if (value & F1_CR_LOCK) {
++            s->keys = 0;
++            break;
++        }
++        if (value & F1_CR_STRT && value & F1_CR_MER) {
++            erase(s, 0, s->size);
++        } else if (value & F1_CR_STRT && value & F1_CR_PER) {
++            const uint32_t from = ROUND_DOWN(s->ar & 0x07ffffff, s->page);
++
++            if (from < s->size) {
++                erase(s, from, s->page);
++            }
++        }
++        break;
++    }
++    interrupt(s);
++}
++
++static uint64_t l4_read(void *opaque, hwaddr at, unsigned size)
++{
++    Stm32Flash *s = opaque;
++
++    switch (at) {
++    case L4_ACR:  return s->acr;
++    case L4_SR:   return s->sr | (s->ending ? L4_SR_BSY : 0);
++    case L4_CR:   return s->cr;
++    case L4_OPTR: return s->optr;
++    default:      return 0;
++    }
++}
++
++static void l4_write(void *opaque, hwaddr at, uint64_t value, unsigned size)
++{
++    Stm32Flash *s = opaque;
++    const uint32_t bank = s->size / 2;
++
++    switch (at) {
++    case L4_ACR:
++        s->acr = value & 0x7f07;
++        break;
++    case L4_KEYR:
++        if (!s->refused && s->cr & L4_CR_LOCK && key(s, &s->keys, value, KEY1, KEY2)) {
++            s->cr &= ~L4_CR_LOCK;
++        }
++        break;
++    case L4_OPTKEYR:
++        if (!s->refused && !(s->cr & L4_CR_LOCK) && key(s, &s->optkeys, value, OPTKEY1, OPTKEY2)) {
++            s->cr &= ~L4_CR_OPTLOCK;
++        }
++        break;
++    case L4_SR:
++        s->sr &= ~(value & (L4_SR_EOP | L4_SR_ERRORS));
++        break;
++    case L4_CR:
++        if (s->cr & L4_CR_LOCK) {
++            qemu_log_mask(LOG_GUEST_ERROR, "stm32-flash: CR written while locked\n");
++            break;
++        }
++        s->cr = (s->cr & (L4_CR_STRT | L4_CR_OPTLOCK)) | (value & 0xc7058fffu);
++        s->half &= !!(value & L4_CR_PG);
++        if (value & L4_CR_LOCK) {
++            s->keys = 0;
++            break;
++        }
++        if (!(value & L4_CR_STRT)) {
++            break;
++        }
++        if (s->sr & L4_SR_ERRORS) {
++            s->cr &= ~L4_CR_STRT;
++            wrong(s, L4_SR_PGSERR, "an erase with an earlier error not cleared");
++        } else if (value & (L4_CR_MER1 | L4_CR_MER2)) {
++            erase(s, value & L4_CR_MER1 ? 0 : bank,
++                  value & L4_CR_MER1 && value & L4_CR_MER2 ? s->size : bank);
++        } else if (value & L4_CR_PER) {
++            /* BKER, bit 11, is the page number's next. */
++            const uint32_t from = (value >> 3 & 0xff) * s->page + (value >> 11 & 1 ? bank : 0);
++
++            if (from < s->size) {
++                erase(s, from, s->page);
++            }
++        }
++        break;
++    }
++    interrupt(s);
++}
++
++static const MemoryRegionOps f1_ops = {
++    .read = f1_read,
++    .write = f1_write,
++    .endianness = DEVICE_LITTLE_ENDIAN,
++    .impl = { .min_access_size = 4, .max_access_size = 4 },
++};
++
++static const MemoryRegionOps l4_ops = {
++    .read = l4_read,
++    .write = l4_write,
++    .endianness = DEVICE_LITTLE_ENDIAN,
++    .impl = { .min_access_size = 4, .max_access_size = 4 },
++};
++
++static void stm32_flash_reset_hold(Object *obj, ResetType type)
++{
++    Stm32Flash *s = STM32_FLASH(obj);
++
++    timer_del(s->done);
++    s->ending = s->half = s->refused = false;
++    s->keys = s->optkeys = 0;
++    s->sr = s->ar = 0;
++    s->acr = s->l4 ? 0x600 : 0x30;
++    s->cr = s->l4 ? L4_CR_LOCK | L4_CR_OPTLOCK : F1_CR_LOCK;
++    s->optr = 0xffeff8aa;
++    memory_region_set_enabled(&s->loader_at_zero, boot0);
++}
++
++/* After every device's reset, -kernel's loading among them, which would put
++ * the firmware back over what it had made of itself. */
++static void stm32_flash_reset_exit(Object *obj, ResetType type)
++{
++    Stm32Flash *s = STM32_FLASH(obj);
++    const uint8_t *starts;
++
++    if (!s->loaded) {
++        s->loaded = true;
++        memcpy(s->kept, cells(s), s->size);
++        s->fault = flash_fault_attach("flash", FLASH_NOR, cells(s), s->size, s->page, s->l4 ? 256 : 128,
++                                      changed, s);
++    } else {
++        memcpy(cells(s), s->kept, s->size);
++        memory_region_flush_rom_device(&s->mem, 0, s->size);
++    }
++    /* The core has read its first two words before that. */
++    starts = boot0 ? memory_region_get_ram_ptr(&s->loader) : s->kept;
++    for (CPUState *cpu = first_cpu; cpu; cpu = CPU_NEXT(cpu)) {
++        CPUARMState *env = cpu_env(cpu);
++
++        env->regs[13] = ldl_le_p(starts) & ~3u;
++        env->regs[15] = ldl_le_p(starts + 4) & ~1u;
++        env->thumb = ldl_le_p(starts + 4) & 1;
++    }
++}
++
++static void stm32_flash_init(Object *obj)
++{
++    Stm32Flash *s = STM32_FLASH(obj);
++
++    s->done = timer_new_ns(QEMU_CLOCK_VIRTUAL, end, s);
++}
++
++static void stm32_flash_class_init(ObjectClass *klass, void *data)
++{
++    ResettableClass *rc = RESETTABLE_CLASS(klass);
++
++    rc->phases.hold = stm32_flash_reset_hold;
++    rc->phases.exit = stm32_flash_reset_exit;
++    DEVICE_CLASS(klass)->user_creatable = false;
++}
++
++static const TypeInfo stm32_flash_info = {
++    .name = TYPE_STM32_FLASH,
++    .parent = TYPE_SYS_BUS_DEVICE,
++    .instance_size = sizeof(Stm32Flash),
++    .instance_init = stm32_flash_init,
++    .class_init = stm32_flash_class_init,
++};
++
++static void stm32_flash_types(void)
++{
++    type_register_static(&stm32_flash_info);
++}
++
++type_init(stm32_flash_types)
++
++static bool boot0_get(Object *obj, Error **errp)
++{
++    return boot0;
++}
++
++static void boot0_set(Object *obj, bool value, Error **errp)
++{
++    boot0 = value;
++}
++
++void stm32_boot0_property(ObjectClass *machine)
++{
++    object_class_property_add_bool(machine, "boot0", boot0_get, boot0_set);
++    object_class_property_set_description(machine, "boot0",
++                                          "the BOOT0 pin at a reset: on, the chip's serial boot loader starts");
++}
++
++void stm32_flash_create(MemoryRegion *system, uint32_t size, bool l4, qemu_irq irq)
++{
++    DeviceState *dev = qdev_new(TYPE_STM32_FLASH);
++    Stm32Flash *s = STM32_FLASH(dev);
++    DriveInfo *drive = drive_get(IF_MTD, 0, 0);
++
++    s->size = size;
++    s->l4 = l4;
++    s->page = l4 ? 2 * KiB : 1 * KiB;
++    s->irq = irq;
++    s->kept = g_malloc(size);
++    memory_region_init_rom_device(&s->mem, OBJECT(s), &mem_ops, s, "stm32.flash", size, &error_fatal);
++    memset(cells(s), 0xff, size);
++    if (drive) {
++        s->blk = blk_by_legacy_dinfo(drive);
++        blk_attach_dev(s->blk, dev); /* or qemu ends, the drive being nobody's */
++        blk_set_perm(s->blk, BLK_PERM_CONSISTENT_READ | BLK_PERM_WRITE, BLK_PERM_ALL, &error_fatal);
++        if (blk_getlength(s->blk) != size || blk_pread(s->blk, 0, size, cells(s), 0) < 0) {
++            error_report("the flash's image is not of its %u bytes, or cannot be read", size);
++            exit(1);
++        }
++    }
++    memory_region_init_alias(&s->at_zero, OBJECT(s), "stm32.flash.boot", &s->mem, 0, size);
++    memory_region_init_io(&s->iomem, OBJECT(s), l4 ? &l4_ops : &f1_ops, s, "stm32.flash.controller", 0x400);
++    memory_region_add_subregion(system, 0x08000000, &s->mem);
++    memory_region_add_subregion(system, 0, &s->at_zero);
++    memory_region_add_subregion(system, 0x40022000, &s->iomem);
++    memory_region_init_rom(&s->loader, OBJECT(s), "stm32.loader", l4 ? 28 * KiB : 2 * KiB, &error_fatal);
++    memcpy(memory_region_get_ram_ptr(&s->loader), l4 ? stm32_loader_l4 : stm32_loader_f1,
++           l4 ? sizeof(stm32_loader_l4) : sizeof(stm32_loader_f1));
++    memory_region_add_subregion(system, l4 ? 0x1fff0000 : 0x1ffff000, &s->loader);
++    memory_region_init_alias(&s->loader_at_zero, OBJECT(s), "stm32.loader.boot", &s->loader, 0,
++                             memory_region_size(&s->loader));
++    memory_region_add_subregion_overlap(system, 0, &s->loader_at_zero, 1);
++    sysbus_realize_and_unref(SYS_BUS_DEVICE(dev), &error_fatal);
++}
+diff --git a/hw/arm/stm32_loader.h b/hw/arm/stm32_loader.h
+new file mode 100644
+index 0000000..a120a7f
+--- /dev/null
++++ b/hw/arm/stm32_loader.h
+@@ -0,0 +1,137 @@
++/* Made by hw/arm/stm32_loader_rom.sh of stm32_loader_rom.c, which says what it is. */
++static const uint8_t stm32_loader_f1[] = {
++    0x00, 0x02, 0x00, 0x20, 0x09, 0xf0, 0xff, 0x1f, 0x80, 0xb5, 0x6f, 0x46, 0xc2, 0xb0, 0xc1, 0x48,
++    0x44, 0xf2, 0x04, 0x02, 0x01, 0x68, 0x11, 0x43, 0x01, 0x60, 0xbf, 0x49, 0x42, 0xf2, 0x0c, 0x00,
++    0xc8, 0x60, 0x00, 0xf0, 0x87, 0xf9, 0x7f, 0x28, 0xfb, 0xd1, 0x00, 0xf0, 0xdd, 0xf9, 0xdf, 0xf8,
++    0xf4, 0xa2, 0xdf, 0xf8, 0xfc, 0x82, 0x0d, 0xf1, 0x04, 0x09, 0x0d, 0xf1, 0x08, 0x0b, 0x00, 0xf0,
++    0x79, 0xf9, 0x7f, 0x28, 0x00, 0xf0, 0xe6, 0x80, 0x06, 0x46, 0x00, 0xf0, 0x73, 0xf9, 0x70, 0x40,
++    0xff, 0x28, 0x40, 0xf0, 0xdf, 0x80, 0x00, 0x20, 0x09, 0x28, 0x06, 0xd0, 0x1a, 0xf8, 0x00, 0x10,
++    0x01, 0x30, 0x8e, 0x42, 0xf8, 0xd1, 0x79, 0x20, 0x00, 0xe0, 0x1f, 0x20, 0x00, 0xf0, 0x6c, 0xf9,
++    0xf0, 0xb2, 0x00, 0x28, 0x00, 0xf0, 0x8e, 0x80, 0x01, 0x28, 0x00, 0xf0, 0x83, 0x80, 0x02, 0x28,
++    0x7a, 0xd0, 0x11, 0x28, 0x0c, 0xd0, 0x21, 0x28, 0x0a, 0xd0, 0x31, 0x28, 0x08, 0xd0, 0x43, 0x28,
++    0x00, 0xf0, 0x8f, 0x80, 0x73, 0x28, 0x00, 0xf0, 0x35, 0x81, 0x92, 0x28, 0xcf, 0xd1, 0x2d, 0xe1,
++    0x48, 0x46, 0x04, 0x21, 0x00, 0x22, 0x00, 0xf0, 0x57, 0xf9, 0x00, 0x28, 0x00, 0xf0, 0xb2, 0x80,
++    0x9d, 0xf8, 0x04, 0x40, 0x08, 0x2c, 0xc0, 0xf0, 0xad, 0x80, 0x9d, 0xf8, 0x05, 0x00, 0x9d, 0xf8,
++    0x07, 0x50, 0x9d, 0xf8, 0x06, 0x80, 0x4f, 0xea, 0x00, 0x4b, 0x4b, 0xea, 0x04, 0x60, 0x28, 0x44,
++    0x40, 0xea, 0x08, 0x29, 0x94, 0x48, 0x48, 0x44, 0x10, 0xf1, 0x02, 0x1f, 0x02, 0xd9, 0x8f, 0x48,
++    0x48, 0x45, 0x0e, 0xd1, 0x20, 0x2c, 0xc0, 0xf0, 0xda, 0x80, 0x6f, 0xf0, 0x20, 0x20, 0x6f, 0xf4,
++    0x00, 0x51, 0x48, 0x44, 0x88, 0x42, 0xc0, 0xf0, 0xd2, 0x80, 0xb9, 0xf1, 0x20, 0x2f, 0x00, 0xf0,
++    0xce, 0x80, 0x00, 0xf0, 0x71, 0xf9, 0x21, 0x2e, 0x0f, 0xd1, 0xd9, 0xf8, 0x00, 0x00, 0xd9, 0xf8,
++    0x04, 0x10, 0x81, 0x4b, 0x1a, 0x68, 0x52, 0x06, 0xfc, 0xd5, 0x00, 0x22, 0xda, 0x60, 0x80, 0x4a,
++    0x80, 0x23, 0x13, 0x60, 0x80, 0xf3, 0x08, 0x88, 0x08, 0x47, 0x4f, 0xea, 0x08, 0x20, 0x4f, 0xea,
++    0x04, 0x68, 0x00, 0x90, 0x00, 0xf0, 0xfe, 0xf8, 0x04, 0x46, 0x11, 0x2e, 0x77, 0xd1, 0x00, 0xf0,
++    0xf9, 0xf8, 0x60, 0x40, 0xff, 0x28, 0x40, 0xf0, 0xaa, 0x80, 0x00, 0xf0, 0x4d, 0xf9, 0x00, 0x99,
++    0x08, 0xeb, 0x0b, 0x00, 0xdf, 0xf8, 0xd8, 0x81, 0x01, 0x34, 0x0d, 0xf1, 0x04, 0x09, 0x0d, 0xf1,
++    0x08, 0x0b, 0x08, 0x44, 0x05, 0x44, 0x00, 0x2c, 0x3f, 0xf4, 0x69, 0xaf, 0x15, 0xf8, 0x01, 0x0b,
++    0x00, 0xf0, 0xea, 0xf8, 0x01, 0x3c, 0xf6, 0xe7, 0x01, 0x20, 0xc0, 0x47, 0x04, 0x20, 0xc0, 0x47,
++    0x20, 0x20, 0x04, 0xe0, 0x22, 0x20, 0xc0, 0x47, 0x00, 0x20, 0xc0, 0x47, 0x00, 0x20, 0xc0, 0x47,
++    0x79, 0x20, 0x40, 0xe0, 0x09, 0x20, 0x00, 0xf0, 0xd7, 0xf8, 0x22, 0x20, 0x00, 0xf0, 0xd4, 0xf8,
++    0x00, 0x24, 0x09, 0x2c, 0xf4, 0xd0, 0x1a, 0xf8, 0x04, 0x00, 0x00, 0xf0, 0xcd, 0xf8, 0x01, 0x34,
++    0xf7, 0xe7, 0x00, 0xf0, 0xbf, 0xf8, 0xff, 0x28, 0x08, 0xd1, 0x00, 0xf0, 0xbb, 0xf8, 0x48, 0xbb,
++    0x00, 0xf0, 0xe0, 0xf8, 0x00, 0xf0, 0xf4, 0xf8, 0x06, 0x46, 0x2a, 0xe0, 0x44, 0x1c, 0x02, 0x46,
++    0x58, 0x46, 0x21, 0x46, 0x00, 0xf0, 0xc0, 0xf8, 0xe0, 0xb1, 0x00, 0xf0, 0xd3, 0xf8, 0x00, 0x26,
++    0x5d, 0x46, 0xdc, 0xb1, 0x95, 0xf9, 0x00, 0x00, 0x00, 0x28, 0x0e, 0xd4, 0x4c, 0x49, 0x02, 0x22,
++    0x0a, 0x60, 0x4f, 0xf0, 0x00, 0x62, 0x42, 0xea, 0x80, 0x20, 0x48, 0x60, 0x08, 0x68, 0x40, 0xf0,
++    0x40, 0x00, 0x08, 0x60, 0x00, 0xf0, 0xe6, 0xf8, 0x00, 0xe0, 0x01, 0x20, 0x06, 0x43, 0x01, 0x3c,
++    0x01, 0x35, 0xe6, 0xe7, 0x1f, 0x20, 0x00, 0xf0, 0x97, 0xf8, 0x10, 0xe7, 0x40, 0x48, 0x00, 0x21,
++    0x01, 0x60, 0x00, 0x2e, 0x4f, 0xf0, 0x1f, 0x00, 0x08, 0xbf, 0x79, 0x20, 0xf3, 0xe7, 0x66, 0x1c,
++    0x02, 0xa8, 0x22, 0x46, 0x31, 0x46, 0x00, 0xf0, 0x8f, 0xf8, 0x80, 0xb3, 0x09, 0xf1, 0x78, 0x40,
++    0xb0, 0xf5, 0x00, 0x3f, 0x28, 0xd8, 0x35, 0x48, 0xa0, 0xeb, 0x09, 0x00, 0xa0, 0x42, 0x23, 0xd9,
++    0x00, 0xf0, 0x98, 0xf8, 0x32, 0x48, 0x01, 0x21, 0x0d, 0xf1, 0x04, 0x09, 0x01, 0x60, 0x08, 0xeb,
++    0x0b, 0x00, 0xdf, 0xf8, 0xcc, 0x80, 0x0d, 0xf1, 0x08, 0x0b, 0x00, 0x99, 0x08, 0x44, 0x46, 0x19,
++    0x00, 0x20, 0x00, 0x25, 0xa5, 0x42, 0x1a, 0xd8, 0xc8, 0xb9, 0xa5, 0x42, 0x3a, 0xbf, 0x0b, 0xeb,
++    0x05, 0x00, 0x40, 0x78, 0xff, 0x20, 0x1b, 0xf8, 0x05, 0x10, 0x41, 0xea, 0x00, 0x20, 0x70, 0x53,
++    0x02, 0x35, 0x00, 0xf0, 0x9f, 0xf8, 0xed, 0xe7, 0x24, 0x48, 0x81, 0x45, 0x0c, 0xd2, 0xdf, 0xf8,
++    0x90, 0x80, 0x1f, 0x20, 0x0d, 0xf1, 0x04, 0x09, 0x0d, 0xf1, 0x08, 0x0b, 0xb3, 0xe7, 0x1c, 0x49,
++    0x00, 0x22, 0x0a, 0x60, 0x00, 0x28, 0xb5, 0xe7, 0x6f, 0xf0, 0x20, 0x20, 0x6f, 0xf4, 0xf0, 0x51,
++    0xdf, 0xf8, 0x6c, 0x80, 0x0d, 0xf1, 0x08, 0x0b, 0x48, 0x44, 0x88, 0x42, 0x0f, 0xd3, 0xc9, 0xf1,
++    0x20, 0x20, 0xa0, 0x42, 0x4f, 0xf0, 0x00, 0x00, 0x98, 0xbf, 0x01, 0x20, 0x07, 0xd9, 0x59, 0x46,
++    0x4e, 0xb1, 0x11, 0xf8, 0x01, 0x2b, 0x01, 0x3e, 0x09, 0xf8, 0x01, 0x2b, 0xf8, 0xe7, 0x1f, 0x20,
++    0x0d, 0xf1, 0x04, 0x09, 0x8f, 0xe7, 0x0d, 0xf1, 0x04, 0x09, 0xdb, 0xe7, 0x00, 0xf0, 0x42, 0xf8,
++    0x00, 0xf0, 0x56, 0xf8, 0x00, 0xf0, 0x70, 0xf8, 0x03, 0x49, 0x08, 0x68, 0x40, 0x06, 0xfc, 0xd5,
++    0x00, 0xf0, 0x58, 0xf8, 0x18, 0x10, 0x02, 0x40, 0x00, 0x38, 0x01, 0x40, 0x00, 0x00, 0x02, 0x08,
++    0x10, 0x20, 0x02, 0x40, 0xec, 0xf3, 0xff, 0x1f, 0xff, 0xff, 0xfd, 0xf7, 0x00, 0x02, 0x00, 0x20,
++    0x49, 0xf3, 0xff, 0x1f, 0x03, 0x48, 0x01, 0x68, 0x89, 0x06, 0xfc, 0xd5, 0x40, 0x68, 0xc0, 0xb2,
++    0x70, 0x47, 0x00, 0xbf, 0x00, 0x38, 0x01, 0x40, 0x02, 0x49, 0x0a, 0x68, 0x12, 0x06, 0xfc, 0xd5,
++    0x48, 0x60, 0x70, 0x47, 0x00, 0x38, 0x01, 0x40, 0xf0, 0xb5, 0x03, 0xaf, 0x4d, 0xf8, 0x04, 0xbd,
++    0x14, 0x46, 0x0d, 0x46, 0x06, 0x46, 0xff, 0xf7, 0xe5, 0xff, 0x25, 0xb1, 0x06, 0xf8, 0x01, 0x0b,
++    0x44, 0x40, 0x01, 0x3d, 0xf7, 0xe7, 0x20, 0x1a, 0xb0, 0xfa, 0x80, 0xf0, 0x40, 0x09, 0x5d, 0xf8,
++    0x04, 0xbb, 0xf0, 0xbd, 0xd0, 0xb5, 0x02, 0xaf, 0x06, 0x4c, 0xe0, 0x68, 0x00, 0x06, 0x03, 0xd5,
++    0x05, 0x48, 0x20, 0x60, 0x05, 0x48, 0x20, 0x60, 0x00, 0xf0, 0x1c, 0xf8, 0x14, 0x20, 0xa0, 0x60,
++    0xd0, 0xbd, 0x00, 0xbf, 0x04, 0x20, 0x02, 0x40, 0x23, 0x01, 0x67, 0x45, 0xab, 0x89, 0xef, 0xcd,
++    0x03, 0x48, 0x04, 0x21, 0x01, 0x60, 0x01, 0x68, 0x41, 0xf0, 0x40, 0x01, 0x01, 0x60, 0x09, 0xe0,
++    0x10, 0x20, 0x02, 0x40, 0x01, 0x48, 0x02, 0x49, 0x01, 0x60, 0xfe, 0xe7, 0x0c, 0xed, 0x00, 0xe0,
++    0x04, 0x00, 0xfa, 0x05, 0x03, 0x48, 0x01, 0x68, 0xc9, 0x07, 0xfc, 0xd1, 0x00, 0x68, 0x00, 0xf0,
++    0x14, 0x00, 0x70, 0x47, 0x0c, 0x20, 0x02, 0x40, 0x79, 0x20, 0xad, 0xe7, 0x00, 0x01, 0x02, 0x11,
++    0x21, 0x31, 0x43, 0x73, 0x92,
++};
++static const uint8_t stm32_loader_l4[] = {
++    0x00, 0x02, 0x00, 0x20, 0x09, 0x00, 0xff, 0x1f, 0x80, 0xb5, 0x6f, 0x46, 0xc6, 0xb0, 0xd0, 0x48,
++    0x01, 0x68, 0x41, 0xf4, 0x80, 0x41, 0x01, 0x60, 0xce, 0x49, 0x0d, 0x20, 0x08, 0x60, 0x00, 0xf0,
++    0xa5, 0xf9, 0x7f, 0x28, 0xfb, 0xd1, 0x79, 0x20, 0x00, 0xf0, 0xaa, 0xf9, 0x0d, 0xf1, 0x10, 0x08,
++    0xdf, 0xf8, 0x30, 0x93, 0x08, 0xf1, 0x01, 0x00, 0x01, 0x90, 0x00, 0xf0, 0x97, 0xf9, 0x7f, 0x28,
++    0x00, 0xf0, 0x6e, 0x81, 0x06, 0x46, 0x00, 0xf0, 0x91, 0xf9, 0x70, 0x40, 0xff, 0x28, 0x40, 0xf0,
++    0x67, 0x81, 0x00, 0x20, 0x09, 0x28, 0x06, 0xd0, 0x19, 0xf8, 0x00, 0x10, 0x01, 0x30, 0x8e, 0x42,
++    0xf8, 0xd1, 0x79, 0x20, 0x00, 0xe0, 0x1f, 0x20, 0x00, 0xf0, 0x8a, 0xf9, 0xf0, 0xb2, 0x00, 0x28,
++    0x00, 0xf0, 0x90, 0x80, 0x01, 0x28, 0x00, 0xf0, 0x84, 0x80, 0x02, 0x28, 0x7a, 0xd0, 0x11, 0x28,
++    0x0c, 0xd0, 0x21, 0x28, 0x0a, 0xd0, 0x31, 0x28, 0x08, 0xd0, 0x44, 0x28, 0x00, 0xf0, 0x91, 0x80,
++    0x73, 0x28, 0x00, 0xf0, 0x53, 0x81, 0x92, 0x28, 0xcf, 0xd1, 0x4a, 0xe1, 0x03, 0xa8, 0x04, 0x21,
++    0x00, 0x22, 0x00, 0xf0, 0x75, 0xf9, 0x00, 0x28, 0x00, 0xf0, 0x3a, 0x81, 0x9d, 0xf8, 0x0c, 0xa0,
++    0xba, 0xf1, 0x08, 0x0f, 0xc0, 0xf0, 0x34, 0x81, 0x9d, 0xf8, 0x0d, 0x00, 0x9d, 0xf8, 0x0f, 0x20,
++    0x9d, 0xf8, 0x0e, 0x80, 0x6f, 0xf4, 0x80, 0x11, 0x05, 0x04, 0x45, 0xea, 0x0a, 0x60, 0x10, 0x44,
++    0x40, 0xea, 0x08, 0x2b, 0x6f, 0xf0, 0x01, 0x60, 0x58, 0x44, 0x88, 0x42, 0x02, 0xd3, 0xbb, 0xf1,
++    0x01, 0x6f, 0x0e, 0xd1, 0xba, 0xf1, 0x20, 0x0f, 0xc0, 0xf0, 0x8d, 0x80, 0x9c, 0x48, 0x6f, 0xf4,
++    0xc0, 0x31, 0x58, 0x44, 0x88, 0x42, 0xc0, 0xf0, 0x86, 0x80, 0x97, 0x48, 0x58, 0x45, 0x00, 0xf0,
++    0x82, 0x80, 0x79, 0x20, 0x02, 0x92, 0x00, 0xf0, 0x3b, 0xf9, 0x21, 0x2e, 0x10, 0xd1, 0xdb, 0xf8,
++    0x00, 0x00, 0xdb, 0xf8, 0x04, 0x10, 0x8f, 0x4b, 0xda, 0x69, 0x52, 0x06, 0xfc, 0xd5, 0x00, 0x22,
++    0x1a, 0x60, 0x8e, 0x4a, 0x4f, 0xf0, 0x00, 0x43, 0x13, 0x60, 0x80, 0xf3, 0x08, 0x88, 0x08, 0x47,
++    0x00, 0xf0, 0x1c, 0xf9, 0x04, 0x46, 0x11, 0x2e, 0x40, 0xf0, 0x93, 0x80, 0x00, 0xf0, 0x16, 0xf9,
++    0x60, 0x40, 0xff, 0x28, 0x5f, 0xd1, 0x79, 0x20, 0x4f, 0xea, 0x08, 0x28, 0x4f, 0xea, 0x0a, 0x66,
++    0x00, 0xf0, 0x16, 0xf9, 0x70, 0x19, 0x02, 0x99, 0x01, 0x34, 0x40, 0x44, 0x0d, 0xf1, 0x10, 0x08,
++    0x45, 0x18, 0x00, 0x2c, 0x3f, 0xf4, 0x69, 0xaf, 0x15, 0xf8, 0x01, 0x0b, 0x00, 0xf0, 0x08, 0xf9,
++    0x01, 0x3c, 0xf6, 0xe7, 0x7c, 0x4c, 0x01, 0x20, 0xa0, 0x47, 0x04, 0x20, 0xa0, 0x47, 0x15, 0x20,
++    0x05, 0xe0, 0x79, 0x4c, 0x31, 0x20, 0xa0, 0x47, 0x00, 0x20, 0xa0, 0x47, 0x00, 0x20, 0xa0, 0x47,
++    0x79, 0x20, 0xc6, 0xe0, 0x09, 0x20, 0x00, 0xf0, 0xf3, 0xf8, 0x31, 0x20, 0x00, 0xf0, 0xf0, 0xf8,
++    0x00, 0x24, 0x09, 0x2c, 0xf4, 0xd0, 0x19, 0xf8, 0x04, 0x00, 0x00, 0xf0, 0xe9, 0xf8, 0x01, 0x34,
++    0xf7, 0xe7, 0x00, 0xf0, 0xdb, 0xf8, 0x06, 0x46, 0x00, 0xf0, 0xd8, 0xf8, 0x04, 0x46, 0x80, 0xea,
++    0x06, 0x0b, 0x40, 0xea, 0x06, 0x25, 0x4f, 0xf6, 0xf0, 0x70, 0x85, 0x42, 0x1f, 0xd3, 0x00, 0xf0,
++    0xcd, 0xf8, 0x58, 0x45, 0x40, 0xf0, 0xa4, 0x80, 0x4f, 0xf6, 0xfd, 0x70, 0x85, 0x42, 0xc0, 0xf0,
++    0x9f, 0x80, 0x4f, 0xf6, 0xfe, 0x70, 0x02, 0x24, 0x85, 0x42, 0x08, 0xbf, 0x01, 0x24, 0x4f, 0xf6,
++    0xff, 0x70, 0x85, 0x42, 0x08, 0xbf, 0x03, 0x24, 0x00, 0xf0, 0xe0, 0xf8, 0x20, 0x46, 0x00, 0xf0,
++    0xf5, 0xf8, 0x04, 0x46, 0x6a, 0xe0, 0x1f, 0x20, 0x0d, 0xf1, 0x10, 0x08, 0x89, 0xe0, 0x7f, 0x2d,
++    0x00, 0xf2, 0x86, 0x80, 0x02, 0x20, 0x5a, 0x46, 0x00, 0xeb, 0x44, 0x01, 0x40, 0x46, 0x00, 0xf0,
++    0xb7, 0xf8, 0x00, 0x28, 0x7c, 0xd0, 0x00, 0xf0, 0xc9, 0xf8, 0x01, 0x9d, 0x66, 0x1c, 0x00, 0x24,
++    0x00, 0x2e, 0x50, 0xd0, 0x15, 0xf8, 0x01, 0x0c, 0x01, 0x28, 0x0d, 0xd8, 0x29, 0x78, 0xc0, 0x02,
++    0x40, 0xea, 0xc1, 0x00, 0x45, 0x49, 0x02, 0x30, 0x08, 0x60, 0x08, 0x68, 0x40, 0xf4, 0x80, 0x30,
++    0x08, 0x60, 0x00, 0xf0, 0xe3, 0xf8, 0x00, 0xe0, 0x01, 0x20, 0x04, 0x43, 0x01, 0x3e, 0x02, 0x35,
++    0xe6, 0xe7, 0x66, 0x1c, 0x0d, 0xf1, 0x10, 0x08, 0x22, 0x46, 0x40, 0x46, 0x31, 0x46, 0x00, 0xf0,
++    0x8f, 0xf8, 0x00, 0x28, 0x54, 0xd0, 0x0b, 0xf1, 0x78, 0x40, 0xb0, 0xf5, 0x80, 0x1f, 0x33, 0xd8,
++    0xcb, 0xf1, 0x01, 0x60, 0xa0, 0x42, 0x2f, 0xd9, 0x00, 0xf0, 0x98, 0xf8, 0x33, 0x48, 0x01, 0x21,
++    0x00, 0x26, 0x01, 0x60, 0x00, 0x20, 0xa6, 0x42, 0x46, 0xd8, 0x00, 0x28, 0x44, 0xd1, 0x4f, 0xf0,
++    0xff, 0x30, 0x00, 0x21, 0xcd, 0xe9, 0x44, 0x00, 0x08, 0xeb, 0x06, 0x00, 0x44, 0xab, 0x08, 0x29,
++    0x06, 0xd0, 0x72, 0x18, 0xa2, 0x42, 0x03, 0xd8, 0x42, 0x5c, 0x5a, 0x54, 0x01, 0x31, 0xf6, 0xe7,
++    0x44, 0x98, 0x46, 0xf8, 0x0b, 0x00, 0x06, 0xeb, 0x0b, 0x00, 0x45, 0x99, 0x41, 0x60, 0x00, 0xf0,
++    0xa5, 0xf8, 0x08, 0x36, 0xdf, 0xe7, 0x21, 0x48, 0x00, 0x21, 0x01, 0x60, 0x00, 0x2c, 0x4f, 0xf0,
++    0x1f, 0x00, 0x08, 0xbf, 0x79, 0x20, 0x1c, 0xe0, 0x1b, 0x48, 0xa0, 0xf5, 0xbf, 0x30, 0x83, 0x45,
++    0x16, 0xd3, 0x1b, 0x48, 0x6f, 0xf4, 0xbf, 0x31, 0x58, 0x44, 0x88, 0x42, 0x10, 0xd3, 0x16, 0x48,
++    0xa0, 0xeb, 0x0b, 0x00, 0xa0, 0x42, 0x4f, 0xf0, 0x00, 0x00, 0x98, 0xbf, 0x01, 0x20, 0x07, 0xd9,
++    0x41, 0x46, 0x66, 0xb1, 0x11, 0xf8, 0x01, 0x2b, 0x01, 0x3e, 0x0b, 0xf8, 0x01, 0x2b, 0xf8, 0xe7,
++    0x1f, 0x20, 0x00, 0xf0, 0x2d, 0xf8, 0x88, 0xe6, 0x0c, 0x49, 0x00, 0x22, 0x0a, 0x60, 0x00, 0x28,
++    0xd5, 0xe7, 0x00, 0xf0, 0x43, 0xf8, 0x03, 0x20, 0x00, 0xf0, 0x58, 0xf8, 0x79, 0x20, 0x00, 0xf0,
++    0x1f, 0xf8, 0x04, 0x49, 0xc8, 0x69, 0x40, 0x06, 0xfc, 0xd5, 0x00, 0xf0, 0x5f, 0xf8, 0x00, 0xbf,
++    0x60, 0x10, 0x02, 0x40, 0x00, 0x38, 0x01, 0x40, 0x00, 0x80, 0x01, 0x20, 0x14, 0x20, 0x02, 0x40,
++    0xff, 0x7f, 0xfe, 0xdf, 0x34, 0x04, 0xff, 0x1f, 0x81, 0x03, 0xff, 0x1f, 0x03, 0x48, 0x01, 0x68,
++    0x89, 0x06, 0xfc, 0xd5, 0x80, 0x68, 0xc0, 0xb2, 0x70, 0x47, 0x00, 0xbf, 0x1c, 0x38, 0x01, 0x40,
++    0x02, 0x49, 0x0a, 0x68, 0x12, 0x06, 0xfc, 0xd5, 0xc8, 0x60, 0x70, 0x47, 0x1c, 0x38, 0x01, 0x40,
++    0xf0, 0xb5, 0x03, 0xaf, 0x4d, 0xf8, 0x04, 0xbd, 0x14, 0x46, 0x0d, 0x46, 0x06, 0x46, 0xff, 0xf7,
++    0xe5, 0xff, 0x25, 0xb1, 0x06, 0xf8, 0x01, 0x0b, 0x44, 0x40, 0x01, 0x3d, 0xf7, 0xe7, 0x20, 0x1a,
++    0xb0, 0xfa, 0x80, 0xf0, 0x40, 0x09, 0x5d, 0xf8, 0x04, 0xbb, 0xf0, 0xbd, 0xd0, 0xb5, 0x02, 0xaf,
++    0x07, 0x4c, 0xe0, 0x68, 0xb0, 0xf1, 0xff, 0x3f, 0x03, 0xdc, 0x06, 0x48, 0x20, 0x60, 0x06, 0x48,
++    0x20, 0x60, 0x00, 0xf0, 0x23, 0xf8, 0x4c, 0xf2, 0xfa, 0x30, 0xa0, 0x60, 0xd0, 0xbd, 0x00, 0xbf,
++    0x08, 0x20, 0x02, 0x40, 0x23, 0x01, 0x67, 0x45, 0xab, 0x89, 0xef, 0xcd, 0x05, 0x49, 0x01, 0xea,
++    0x80, 0x31, 0x60, 0xf3, 0x82, 0x01, 0x04, 0x48, 0x01, 0x60, 0x01, 0x68, 0x41, 0xf4, 0x80, 0x31,
++    0x01, 0x60, 0x0b, 0xe0, 0x00, 0x80, 0xff, 0x7f, 0x14, 0x20, 0x02, 0x40, 0x01, 0x48, 0x02, 0x49,
++    0x01, 0x60, 0xfe, 0xe7, 0x0c, 0xed, 0x00, 0xe0, 0x04, 0x00, 0xfa, 0x05, 0x04, 0x48, 0x01, 0x68,
++    0xc9, 0x03, 0xfc, 0xd4, 0x00, 0x68, 0x4c, 0xf2, 0xfa, 0x31, 0x08, 0x40, 0x70, 0x47, 0x00, 0xbf,
++    0x10, 0x20, 0x02, 0x40, 0x00, 0x01, 0x02, 0x11, 0x21, 0x31, 0x44, 0x73, 0x92,
++};
+diff --git a/hw/arm/stm32_loader_rom.c b/hw/arm/stm32_loader_rom.c
+new file mode 100644
+index 0000000..95f9b52
+--- /dev/null
++++ b/hw/arm/stm32_loader_rom.c
+@@ -0,0 +1,335 @@
++/*
++ * stm32_loader_rom.c -- a boot loader for the system memory of an STM32F1 or
++ * L4, for hull: ST's application note AN3155 spoken on USART1, written from
++ * that note, none of ST's code in it. Not built with qemu: its words are
++ * hw/arm/stm32_loader.h, by
++ *
++ *   sh hw/arm/stm32_loader_rom.sh
++ *
++ * It runs on the core and works the flash by its controller, so what a
++ * programming tool gets wrong goes wrong as on a board: a write over what is
++ * not erased is refused, a power cut leaves it half done. Done: Get, Get
++ * Version, Get ID, Read, Go, Write, Erase (F1) or Extended Erase (L4), Write
++ * Unprotect and Readout Unprotect; protecting is refused. The rate is not
++ * measured from the 0x7f, as qemu's USART has none.
++ *
++ * This code is licensed under the GPL version 2 or later, as QEMU's is.
++ */
++#include <stdint.h>
++
++#define REG(at) (*(volatile uint32_t *)(at))
++#define ACK  0x79u
++#define NACK 0x1fu
++#ifdef L4
++#define RCC_USART REG(0x40021060u) |= 1u << 14
++#define CR1  REG(0x40013800u)
++#define ON   (1u << 3 | 1u << 2 | 1u)
++#define ISR  REG(0x4001381cu)
++#define RDR  REG(0x40013824u)
++#define TDR  REG(0x40013828u)
++#define KEYR REG(0x40022008u)
++#define SR   REG(0x40022010u)
++#define CR   REG(0x40022014u)
++#define BSY  (1u << 16)
++#define ERRORS 0xc3fau
++#define LOCK (1u << 31)
++#define SIZE 0x100000u
++#define PAGE 2048u
++#define RAM  0x18000u
++#define ID   0x0415u
++#define VERSION 0x31u
++#define ERASE 0x44u
++#else
++#define RCC_USART REG(0x40021018u) |= 1u << 14 | 1u << 2
++#define CR1  REG(0x4001380cu)
++#define ON   (1u << 13 | 1u << 3 | 1u << 2)
++#define ISR  REG(0x40013800u)
++#define RDR  REG(0x40013804u)
++#define TDR  REG(0x40013804u)
++#define KEYR REG(0x40022004u)
++#define SR   REG(0x4002200cu)
++#define CR   REG(0x40022010u)
++#define AR   REG(0x40022014u)
++#define BSY  1u
++#define ERRORS 0x14u
++#define LOCK (1u << 7)
++#define SIZE 0x20000u
++#define PAGE 1024u
++#define RAM  0x2000u
++#define ID   0x0420u
++#define VERSION 0x22u
++#define ERASE 0x43u
++#endif
++#define FLASH 0x08000000u
++#define SRAM  0x20000000u
++
++static uint32_t get(void)
++{
++    while (!(ISR & 1u << 5)) {
++    }
++    return RDR & 0xffu;
++}
++
++static void put(uint32_t byte)
++{
++    while (!(ISR & 1u << 7)) {
++    }
++    TDR = byte;
++}
++
++/* `length` bytes and the exclusive or of them all, their checksum. */
++static int heard(uint8_t *into, uint32_t length, uint32_t sum)
++{
++    for (uint32_t i = 0; i < length; i++) {
++        sum ^= into[i] = get();
++    }
++    return sum == get();
++}
++
++static uint32_t word(const uint8_t *b)
++{
++    return (uint32_t)b[0] << 24 | (uint32_t)b[1] << 16 | (uint32_t)b[2] << 8 | b[3];
++}
++
++static int within(uint32_t at, uint32_t length, uint32_t base, uint32_t size)
++{
++    return at >= base && at - base <= size && length <= size - (at - base);
++}
++
++static uint32_t done(void)
++{
++    while (SR & BSY) {
++    }
++    return SR & ERRORS;
++}
++
++static void unlock(void)
++{
++    if (CR & LOCK) {
++        KEYR = 0x45670123u;
++        KEYR = 0xcdef89abu;
++    }
++    done();
++    SR = ERRORS;
++}
++
++static uint32_t erase_page(uint32_t page)
++{
++#ifdef L4
++    CR = 1u << 1 | page << 3;
++    CR |= 1u << 16;
++#else
++    CR = 1u << 1;
++    AR = FLASH + page * PAGE;
++    CR |= 1u << 6;
++#endif
++    return done();
++}
++
++/* Which banks: 1, 2 or both, 3; an F1 has one. */
++static uint32_t erase_all(uint32_t banks)
++{
++#ifdef L4
++    CR = (banks & 1u) << 2 | (banks >> 1) << 15;
++    CR |= 1u << 16;
++#else
++    (void)banks;
++    CR = 1u << 2;
++    CR |= 1u << 6;
++#endif
++    return done();
++}
++
++/* By the flash's own units, the last filled with 0xff. */
++static uint32_t program(uint32_t at, const uint8_t *data, uint32_t length)
++{
++    uint32_t wrong = 0;
++
++    CR = 1u;
++#ifdef L4
++    for (uint32_t i = 0; i < length && !wrong; i += 8) {
++        uint32_t two[2] = { ~0u, ~0u };
++
++        for (uint32_t k = 0; k < 8 && i + k < length; k++) {
++            ((volatile uint8_t *)two)[k] = data[i + k];
++        }
++        REG(at + i) = two[0];
++        REG(at + i + 4) = two[1];
++        wrong = done();
++    }
++#else
++    for (uint32_t i = 0; i < length && !wrong; i += 2) {
++        *(volatile uint16_t *)(at + i) = data[i] | (i + 1 < length ? data[i + 1] : 0xffu) << 8;
++        wrong = done();
++    }
++#endif
++    CR = 0;
++    return wrong;
++}
++
++static void __attribute__((noreturn)) reset(void)
++{
++    REG(0xe000ed0cu) = 0x05fa0004u;
++    for (;;) {
++    }
++}
++
++static uint32_t erase(uint8_t *data)
++{
++    uint32_t wrong = 0;
++#ifdef L4
++    uint32_t high = get(), count = high << 8 | get(), sum = high ^ (count & 0xffu);
++
++    if (count >= 0xfff0u) {
++        if (get() != sum || count < 0xfffdu) {
++            return 1;
++        }
++        unlock();
++        return erase_all(count == 0xffffu ? 3u : count == 0xfffeu ? 1u : 2u);
++    }
++    /* Page numbers of two bytes: 128 of them at once, which its RAM holds. */
++    if (count >= 128u || !heard(data, (count + 1u) * 2u, sum)) {
++        return 1;
++    }
++    unlock();
++    for (uint32_t i = 0; i <= count; i++) {
++        uint32_t page = (uint32_t)data[2 * i] << 8 | data[2 * i + 1];
++
++        wrong |= page < SIZE / PAGE ? erase_page(page) : 1u;
++    }
++#else
++    uint32_t count = get();
++
++    if (count == 0xffu) {
++        if (get() != 0u) {
++            return 1;
++        }
++        unlock();
++        return erase_all(1);
++    }
++    if (!heard(data, count + 1u, count)) {
++        return 1;
++    }
++    unlock();
++    for (uint32_t i = 0; i <= count; i++) {
++        wrong |= data[i] < SIZE / PAGE ? erase_page(data[i]) : 1u;
++    }
++#endif
++    CR = 0;
++    return wrong;
++}
++
++static const uint8_t commands[] = { 0x00, 0x01, 0x02, 0x11, 0x21, 0x31, ERASE, 0x73, 0x92 };
++
++void start(void);
++void start(void)
++{
++    uint8_t data[256];
++
++    RCC_USART;
++    CR1 = ON;
++    while (get() != 0x7fu) {
++    }
++    put(ACK);
++    for (;;) {
++        uint32_t command = get(), at, length, wrong;
++        uint8_t from[4];
++
++        if (command == 0x7fu) { /* asked again: it is here already */
++            put(NACK);
++            continue;
++        }
++        if (get() != (command ^ 0xffu)) {
++            put(NACK);
++            continue;
++        }
++        for (at = 0; at < sizeof commands && commands[at] != command; at++) {
++        }
++        put(at < sizeof commands ? ACK : NACK);
++        switch (command) {
++        case 0x00:
++            put(sizeof commands);
++            put(VERSION);
++            for (uint32_t i = 0; i < sizeof commands; i++) {
++                put(commands[i]);
++            }
++            put(ACK);
++            break;
++        case 0x01:
++            put(VERSION);
++            put(0);
++            put(0);
++            put(ACK);
++            break;
++        case 0x02:
++            put(1);
++            put(ID >> 8);
++            put(ID & 0xffu);
++            put(ACK);
++            break;
++        case 0x11:
++        case 0x21:
++        case 0x31:
++            if (!heard(from, 4, 0)) {
++                put(NACK);
++                break;
++            }
++            at = word(from);
++            if (!within(at, 1, FLASH, SIZE) && !within(at, 1, SRAM, RAM)) {
++                put(NACK);
++                break;
++            }
++            put(ACK);
++            if (command == 0x21u) {
++                uint32_t stack = REG(at), entry = REG(at + 4);
++
++                while (!(ISR & 1u << 6)) {
++                }
++                CR1 = 0;
++                CR = LOCK;
++                __asm__ volatile("msr msp, %0\n bx %1" : : "r"(stack), "r"(entry));
++            }
++            length = get();
++            if (command == 0x11u) {
++                if (get() != (length ^ 0xffu)) {
++                    put(NACK);
++                    break;
++                }
++                put(ACK);
++                for (uint32_t i = 0; i <= length; i++) {
++                    put(*(volatile uint8_t *)(at + i));
++                }
++                break;
++            }
++            if (!heard(data, length + 1u, length)) {
++                put(NACK);
++                break;
++            }
++            if (within(at, length + 1u, FLASH, SIZE)) {
++                unlock();
++                wrong = program(at, data, length + 1u);
++            } else {
++                wrong = !within(at, length + 1u, SRAM + 0x200u, RAM - 0x200u);
++                for (uint32_t i = 0; !wrong && i <= length; i++) {
++                    ((volatile uint8_t *)at)[i] = data[i];
++                }
++            }
++            put(wrong ? NACK : ACK);
++            break;
++        case ERASE:
++            put(erase(data) ? NACK : ACK);
++            break;
++        case 0x92: /* what was read-protected goes with the protection */
++            unlock();
++            erase_all(3);
++            /* fall through */
++        case 0x73:
++            put(ACK);
++            while (!(ISR & 1u << 6)) {
++            }
++            reset();
++        }
++    }
++}
++
++__attribute__((section(".vectors"), used)) void *const vectors[2] = { (void *)(SRAM + 0x200u), (void *)start };
+diff --git a/hw/arm/stm32_loader_rom.sh b/hw/arm/stm32_loader_rom.sh
+new file mode 100644
+index 0000000..2fd064a
+--- /dev/null
++++ b/hw/arm/stm32_loader_rom.sh
+@@ -0,0 +1,23 @@
++#!/bin/sh
++# The words of hw/arm/stm32_loader.h, of hw/arm/stm32_loader_rom.c, by clang
++# and lld; run at the top of the tree.
++set -eu
++dir=$(mktemp -d)
++trap 'rm -r "$dir"' EXIT
++lld=$(command -v ld.lld || command -v ld.lld-19)
++{
++	printf '/* Made by hw/arm/stm32_loader_rom.sh of stm32_loader_rom.c, which says what it is. */\n'
++	for chip in 'f1 cortex-m3 0x1ffff000 -DF1' 'l4 cortex-m4 0x1fff0000 -DL4'; do
++		set -- $chip
++		clang --target=thumbv7m-none-eabi -mcpu="$2" -mthumb -mfloat-abi=soft -ffreestanding -fno-jump-tables -nostdlib -Oz \
++			-Wall -Wextra "$4" -c -o "$dir/$1.o" hw/arm/stm32_loader_rom.c
++		printf 'SECTIONS { . = %s; .text : { KEEP(*(.vectors)) *(.text*) *(.rodata*) } /DISCARD/ : { *(.ARM.ex*) } }\n' "$3" > "$dir/ld"
++		"$lld" -T "$dir/ld" --entry=start -o "$dir/$1.elf" "$dir/$1.o"
++		llvm-objcopy -O binary "$dir/$1.elf" "$dir/$1.bin" 2> /dev/null ||
++			llvm-objcopy-19 -O binary "$dir/$1.elf" "$dir/$1.bin"
++		printf 'static const uint8_t stm32_loader_%s[] = {\n' "$1"
++		od -An -v -tx1 "$dir/$1.bin" | sed 's/ \([0-9a-f][0-9a-f]\)/ 0x\1,/g; s/^ /    /'
++		printf '};\n'
++	done
++} > "$dir/h"
++mv "$dir/h" hw/arm/stm32_loader.h
+diff --git a/hw/arm/stm32f100_soc.c b/hw/arm/stm32f100_soc.c
+index 808b783..e9fb96f 100644
+--- a/hw/arm/stm32f100_soc.c
++++ b/hw/arm/stm32f100_soc.c
+@@ -29,6 +29,7 @@
+ #include "hw/arm/boot.h"
+ #include "exec/address-spaces.h"
+ #include "hw/arm/stm32f100_soc.h"
++#include "hw/arm/stm32_flash.h"
+ #include "hw/qdev-properties.h"
+ #include "hw/qdev-clock.h"
+ #include "hw/misc/unimp.h"
+@@ -96,17 +97,6 @@ static void stm32f100_soc_realize(DeviceState *dev_soc, Error **errp)
+     clock_set_mul_div(s->refclk, 8, 1);
+     clock_set_source(s->refclk, s->sysclk);
+ 
+-    /*
+-     * Init flash region
+-     * Flash starts at 0x08000000 and then is aliased to boot memory at 0x0
+-     */
+-    memory_region_init_rom(&s->flash, OBJECT(dev_soc), "STM32F100.flash",
+-                           FLASH_SIZE, &error_fatal);
+-    memory_region_init_alias(&s->flash_alias, OBJECT(dev_soc),
+-                             "STM32F100.flash.alias", &s->flash, 0, FLASH_SIZE);
+-    memory_region_add_subregion(system_memory, FLASH_BASE_ADDRESS, &s->flash);
+-    memory_region_add_subregion(system_memory, 0, &s->flash_alias);
+-
+     /* Init SRAM region */
+     memory_region_init_ram(&s->sram, NULL, "STM32F100.sram", SRAM_SIZE,
+                            &error_fatal);
+@@ -126,6 +116,9 @@ static void stm32f100_soc_realize(DeviceState *dev_soc, Error **errp)
+         return;
+     }
+ 
++    /* The flash at 0x08000000, and at 0, which it boots from. */
++    stm32_flash_create(system_memory, FLASH_SIZE, false, qdev_get_gpio_in(armv7m, 4));
++
+     /* Attach UART (uses USART registers) and USART controllers */
+     for (i = 0; i < STM_NUM_USARTS; i++) {
+         dev = DEVICE(&(s->usart[i]));
+@@ -177,7 +170,6 @@ static void stm32f100_soc_realize(DeviceState *dev_soc, Error **errp)
+     create_unimplemented_device("timer[17]", 0x40014800, 0x400);
+     create_unimplemented_device("DMA",       0x40020000, 0x400);
+     create_unimplemented_device("RCC",       0x40021000, 0x400);
+-    create_unimplemented_device("Flash Int", 0x40022000, 0x400);
+     create_unimplemented_device("CRC",       0x40023000, 0x400);
+ }
+ 
+diff --git a/hw/arm/stm32l4x5_soc.c b/hw/arm/stm32l4x5_soc.c
+index 16e3505..fbcb98a 100644
+--- a/hw/arm/stm32l4x5_soc.c
++++ b/hw/arm/stm32l4x5_soc.c
+@@ -28,12 +28,12 @@
+ #include "sysemu/sysemu.h"
+ #include "hw/or-irq.h"
+ #include "hw/arm/stm32l4x5_soc.h"
++#include "hw/arm/stm32_flash.h"
+ #include "hw/char/stm32l4x5_usart.h"
+ #include "hw/gpio/stm32l4x5_gpio.h"
+ #include "hw/qdev-clock.h"
+ #include "hw/misc/unimp.h"
+ 
+-#define FLASH_BASE_ADDRESS 0x08000000
+ #define SRAM1_BASE_ADDRESS 0x20000000
+ #define SRAM1_SIZE (96 * KiB)
+ #define SRAM2_BASE_ADDRESS 0x10000000
+@@ -173,17 +173,6 @@ static void stm32l4x5_soc_realize(DeviceState *dev_soc, Error **errp)
+     SysBusDevice *busdev;
+     uint32_t pin_index;
+ 
+-    if (!memory_region_init_rom(&s->flash, OBJECT(dev_soc), "flash",
+-                                sc->flash_size, errp)) {
+-        return;
+-    }
+-    memory_region_init_alias(&s->flash_alias, OBJECT(dev_soc),
+-                             "flash_boot_alias", &s->flash, 0,
+-                             sc->flash_size);
+-
+-    memory_region_add_subregion(system_memory, FLASH_BASE_ADDRESS, &s->flash);
+-    memory_region_add_subregion(system_memory, 0, &s->flash_alias);
+-
+     if (!memory_region_init_ram(&s->sram1, OBJECT(dev_soc), "SRAM1", SRAM1_SIZE,
+                                 errp)) {
+         return;
+@@ -212,6 +201,9 @@ static void stm32l4x5_soc_realize(DeviceState *dev_soc, Error **errp)
+         return;
+     }
+ 
++    /* The flash at 0x08000000, and at 0, which it boots from. */
++    stm32_flash_create(system_memory, sc->flash_size, true, qdev_get_gpio_in(armv7m, 4));
++
+     /* GPIOs */
+     for (unsigned i = 0; i < NUM_GPIOS; i++) {
+         g_autofree char *name = g_strdup_printf("%c", 'A' + i);
+@@ -415,7 +407,6 @@ static void stm32l4x5_soc_realize(DeviceState *dev_soc, Error **errp)
+     create_unimplemented_device("DMA2",      0x40020400, 0x400);
+     /* RESERVED:    0x40020800, 0x800 */
+     /* RESERVED:    0x40021400, 0xC00 */
+-    create_unimplemented_device("FLASH",     0x40022000, 0x400);
+     /* RESERVED:    0x40022400, 0xC00 */
+     create_unimplemented_device("CRC",       0x40023000, 0x400);
+     /* RESERVED:    0x40023400, 0x400 */
+diff --git a/hw/arm/stm32vldiscovery.c b/hw/arm/stm32vldiscovery.c
+index cc41935..1820911 100644
+--- a/hw/arm/stm32vldiscovery.c
++++ b/hw/arm/stm32vldiscovery.c
+@@ -30,6 +30,7 @@
+ #include "hw/qdev-clock.h"
+ #include "qemu/error-report.h"
+ #include "hw/arm/stm32f100_soc.h"
++#include "hw/arm/stm32_flash.h"
+ #include "hw/arm/boot.h"
+ 
+ /* stm32vldiscovery implementation is derived from netduinoplus2 */
+@@ -65,6 +66,7 @@ static void stm32vldiscovery_machine_init(MachineClass *mc)
+ 
+     mc->desc = "ST STM32VLDISCOVERY (Cortex-M3)";
+     mc->init = stm32vldiscovery_init;
++    stm32_boot0_property(OBJECT_CLASS(mc));
+     mc->valid_cpu_types = valid_cpu_types;
+ }
+ 
+diff --git a/hw/avr/arduino.c b/hw/avr/arduino.c
+index 48ef478..5f4d1db 100644
+--- a/hw/avr/arduino.c
++++ b/hw/avr/arduino.c
+@@ -13,6 +13,7 @@
+ #include "qemu/osdep.h"
+ #include "qapi/error.h"
+ #include "atmega.h"
++#include "atmega_parts.h"
+ #include "boot.h"
+ #include "qom/object.h"
+ 
+@@ -61,6 +62,7 @@ static void arduino_machine_class_init(ObjectClass *oc, void *data)
+     MachineClass *mc = MACHINE_CLASS(oc);
+ 
+     mc->init = arduino_machine_init;
++    atmega_parts_property(oc);
+     mc->default_cpus = 1;
+     mc->min_cpus = mc->default_cpus;
+     mc->max_cpus = mc->default_cpus;
+diff --git a/hw/avr/atmega.c b/hw/avr/atmega.c
+index 31c8992..b39f5e1 100644
+--- a/hw/avr/atmega.c
++++ b/hw/avr/atmega.c
+@@ -20,6 +20,7 @@
+ #include "qom/object.h"
+ #include "hw/misc/unimp.h"
+ #include "atmega.h"
++#include "atmega_parts.h"
+ 
+ enum AtmegaPeripheral {
+     POWER0, POWER1,
+@@ -279,18 +280,6 @@ static void atmega_realize(DeviceState *dev, Error **errp)
+         g_free(devname);
+     }
+ 
+-    /* GPIO */
+-    for (i = 0; i < GPIO_MAX; i++) {
+-        int idx = GPIO(i);
+-        if (!mc->dev[idx].addr) {
+-            continue;
+-        }
+-        devname = g_strdup_printf("atmega-gpio-%c", 'a' + (char)i);
+-        create_unimplemented_device(devname,
+-                                    OFFSET_DATA + mc->dev[idx].addr, 3);
+-        g_free(devname);
+-    }
+-
+     /* USART */
+     for (i = 0; i < USART_MAX; i++) {
+         int idx = USART(i);
+@@ -318,14 +307,7 @@ static void atmega_realize(DeviceState *dev, Error **errp)
+             continue;
+         }
+         if (!mc->dev[idx].is_timer16) {
+-            create_unimplemented_device("avr-timer8",
+-                                        OFFSET_DATA + mc->dev[idx].addr, 5);
+-            create_unimplemented_device("avr-timer8-intmask",
+-                                        OFFSET_DATA
+-                                        + mc->dev[idx].intmask_addr, 1);
+-            create_unimplemented_device("avr-timer8-intflag",
+-                                        OFFSET_DATA
+-                                        + mc->dev[idx].intflag_addr, 1);
++            /* hw/avr/atmega_parts.c */
+             continue;
+         }
+         devname = g_strdup_printf("timer%zu", i);
+@@ -350,9 +332,21 @@ static void atmega_realize(DeviceState *dev, Error **errp)
+     create_unimplemented_device("avr-twi",          OFFSET_DATA + 0x0b8, 6);
+     create_unimplemented_device("avr-adc",          OFFSET_DATA + 0x078, 8);
+     create_unimplemented_device("avr-ext-mem-ctrl", OFFSET_DATA + 0x074, 2);
+-    create_unimplemented_device("avr-watchdog",     OFFSET_DATA + 0x060, 1);
+     create_unimplemented_device("avr-spi",          OFFSET_DATA + 0x04c, 3);
+-    create_unimplemented_device("avr-eeprom",       OFFSET_DATA + 0x03f, 3);
++    {
++        uint16_t ports[GPIO_MAX + 1] = { 0 };
++        size_t count = 0;
++
++        for (i = 0; i < GPIO_MAX; i++) {
++            if (mc->dev[GPIO(i)].addr) {
++                ports[count++] = mc->dev[GPIO(i)].addr;
++            }
++        }
++        atmega_parts_create(&(AtmegaPartsConfig) {
++            .cpu = &s->cpu, .flash = &s->flash, .xtal_hz = s->xtal_freq_hz, .eeprom_size = mc->eeprom_size,
++            .mega = mc->io_size > 256, .ports = ports,
++        });
++    }
+ }
+ 
+ static Property atmega_props[] = {
+diff --git a/hw/avr/atmega_parts.c b/hw/avr/atmega_parts.c
+new file mode 100644
+index 0000000..e7d62dc
+--- /dev/null
++++ b/hw/avr/atmega_parts.c
+@@ -0,0 +1,734 @@
++/*
++ * atmega_parts.c -- see hw/avr/atmega_parts.h; after Microchip's DS40002061B
++ * (ATmega328P) and DS40002211A (ATmega2560).
++ *
++ * Not told apart: the four clocks within which EEPE must follow EEMPE, WDE
++ * follow WDCE and SPM its SPMCSR, as this core does not count clocks, so that
++ * one written later passes here; what a pin's alternate function drives; and
++ * the junk a read of the flash gives before RWWSRE.
++ *
++ * This code is licensed under the GPL version 2 or later, as QEMU's is.
++ */
++#include "qemu/osdep.h"
++#include "qemu/error-report.h"
++#include "qemu/log.h"
++#include "qemu/timer.h"
++#include "qemu/units.h"
++#include "qapi/error.h"
++#include "qapi/visitor.h"
++#include "atmega_parts.h"
++#include "exec/address-spaces.h"
++#include "hw/block/flash_cut.h"
++#include "hw/block/flash_fault.h"
++#include "hw/irq.h"
++#include "hw/sysbus.h"
++#include "sysemu/block-backend.h"
++#include "sysemu/blockdev.h"
++#include "sysemu/runstate.h"
++
++#define TYPE_ATMEGA_PARTS "atmega-parts"
++OBJECT_DECLARE_SIMPLE_TYPE(AtmegaParts, ATMEGA_PARTS)
++
++enum { EERE = 1, EEPE = 2, EEMPE = 4, EERIE = 8 };
++enum { SPMEN = 1, PGERS = 2, PGWRT = 4, RWWSRE = 0x10, RWWSB = 0x40, SPMIE = 0x80 };
++enum { WDE = 8, WDCE = 0x10, WDIE = 0x40, WDIF = 0x80 };
++enum { PORF = 1, EXTRF = 2, WDRF = 8 };
++#define PORTS 12
++
++typedef struct Port {
++    AtmegaParts *parts;
++    MemoryRegion mem;
++    uint8_t ddr, port;
++} Port;
++
++typedef struct Timer8 {
++    AtmegaParts *parts;
++    MemoryRegion mem, mask_mem, flag_mem;
++    QEMUTimer *timer;
++    qemu_irq irq[3];    /* overflow, A, B: the bits of TIMSK and TIFR */
++    bool second;        /* timer 2, whose prescaler has two steps more */
++    uint8_t a, b, ocra, ocrb, mask, flags;
++    int64_t base;       /* when the counter was at `from` */
++    uint64_t from, seen; /* in its ticks; what was looked at last */
++} Timer8;
++
++struct AtmegaParts {
++    SysBusDevice parent_obj;
++
++    AtmegaPartsConfig config;
++    bool started;
++
++    MemoryRegion eeprom_mem, spm_mem, cause_mem, watchdog_mem;
++    BlockBackend *blk;
++    QEMUTimer *eeprom_timer, *spm_timer, *watchdog_timer;
++    qemu_irq eeprom_irq, spm_irq, watchdog_irq;
++    uint8_t *eeprom;
++    uint8_t eecr, eedr;
++    uint16_t eear;
++
++    uint8_t spmcsr;
++    uint8_t *buffer;    /* the page SPM writes next */
++    uint32_t page;
++
++    uint8_t watchdog, cause, next_cause;
++
++    Timer8 timer[2];
++    Port port[PORTS];
++};
++
++static bool bootrst;
++static uint32_t boot_section;
++
++/* --- the EEPROM ----------------------------------------------------------- */
++
++static void eeprom_interrupt(AtmegaParts *s)
++{
++    qemu_set_irq(s->eeprom_irq, 0);
++    qemu_set_irq(s->eeprom_irq, s->eecr & EERIE && !(s->eecr & EEPE));
++}
++
++static void eeprom_written(void *opaque)
++{
++    AtmegaParts *s = opaque;
++
++    s->eecr &= ~EEPE;
++    eeprom_interrupt(s);
++}
++
++static void eeprom_write_cell(AtmegaParts *s)
++{
++    const unsigned mode = s->eecr >> 4 & 3; /* erase and write, erase, write */
++    const uint32_t at = s->eear % s->config.eeprom_size;
++    uint8_t *cell = s->eeprom + at;
++    const uint8_t before = *cell;
++    bool cut;
++
++    if (flash_is_cut()) {
++        return;
++    }
++    if (mode != 2) {
++        *cell = 0xff;
++    }
++    if (mode != 1) {
++        *cell &= s->eedr;
++    }
++    cut = flash_cut_now();
++    if (cut) {
++        /* In the erase, or in the write after it: bits not yet there. */
++        uint8_t erased = before;
++
++        if (mode != 2) {
++            flash_cut_erase(&erased, 1);
++        }
++        if (mode != 1 && erased == 0xff) {
++            flash_cut_program(cell, &erased, 1);
++        } else {
++            *cell = erased;
++        }
++    }
++    if (s->blk && blk_is_writable(s->blk) && blk_pwrite(s->blk, ROUND_DOWN(at, BDRV_SECTOR_SIZE), BDRV_SECTOR_SIZE,
++                                                       s->eeprom + ROUND_DOWN(at, BDRV_SECTOR_SIZE), 0) < 0) {
++        error_report("the EEPROM's image could not be written");
++    }
++    if (cut) {
++        flash_cut_power();
++        return;
++    }
++    timer_mod(s->eeprom_timer, qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) + (mode == 0 ? 3400 : 1800) * SCALE_US);
++}
++
++static uint64_t eeprom_read(void *opaque, hwaddr at, unsigned size)
++{
++    AtmegaParts *s = opaque;
++
++    return at == 0 ? s->eecr : at == 1 ? s->eedr : at == 2 ? s->eear & 0xff : s->eear >> 8;
++}
++
++static void eeprom_write(void *opaque, hwaddr at, uint64_t value, unsigned size)
++{
++    AtmegaParts *s = opaque;
++
++    if (at == 1) {
++        s->eedr = value;
++        return;
++    }
++    if (at >= 2) {
++        /* Not to be changed under a write, which a chip would misplace. */
++        if (s->eecr & EEPE) {
++            qemu_log_mask(LOG_GUEST_ERROR, "atmega: EEAR written while the EEPROM writes\n");
++            return;
++        }
++        s->eear = at == 2 ? (s->eear & 0xff00) | value : (s->eear & 0xff) | value << 8;
++        return;
++    }
++    if (s->eecr & EEPE) {
++        s->eecr = (s->eecr & ~EERIE) | (value & EERIE);
++        eeprom_interrupt(s);
++        return;
++    }
++    if (value & EEPE && s->eecr & EEMPE) {
++        s->eecr = (value & (0x30 | EERIE)) | EEPE;
++        eeprom_write_cell(s);
++    } else {
++        if (value & EEPE) {
++            qemu_log_mask(LOG_GUEST_ERROR, "atmega: EEPE set with no EEMPE before it: nothing is written\n");
++        }
++        s->eecr = value & (0x30 | EERIE | EEMPE);
++        if (value & EERE) {
++            s->eedr = s->eeprom[s->eear % s->config.eeprom_size];
++        }
++    }
++    eeprom_interrupt(s);
++}
++
++/* --- SPM ------------------------------------------------------------------ */
++
++static void spm_done(void *opaque)
++{
++    AtmegaParts *s = opaque;
++
++    s->spmcsr &= ~(SPMEN | PGERS | PGWRT);
++    qemu_set_irq(s->spm_irq, 0);
++    qemu_set_irq(s->spm_irq, !!(s->spmcsr & SPMIE));
++}
++
++static uint32_t section(AtmegaParts *s)
++{
++    return boot_section ? boot_section : s->config.mega ? 8 * KiB : 512;
++}
++
++/* An SPM at `pc`, of `word` at `z`, both in bytes, as SPMCSR says. */
++static void spm(void *opaque, uint32_t pc, uint32_t z, uint16_t word)
++{
++    AtmegaParts *s = opaque;
++    const uint32_t size = memory_region_size(s->config.flash);
++    const uint32_t from = ROUND_DOWN(z % size, s->page);
++    const uint8_t what = s->spmcsr & 0x3f;
++    uint8_t *cells = memory_region_get_ram_ptr(s->config.flash);
++    g_autofree uint8_t *page = g_malloc(s->page);
++    g_autofree uint8_t *before = g_memdup2(cells + from, s->page);
++
++    if (!(what & SPMEN) || timer_pending(s->spm_timer)) {
++        return;
++    }
++    if (pc < size - section(s)) {
++        qemu_log_mask(LOG_GUEST_ERROR, "atmega: SPM at 0x%x, below the boot section: it does nothing\n", pc);
++        s->spmcsr &= ~0x3f;
++        return;
++    }
++    if (what == SPMEN) {
++        stw_le_p(s->buffer + (z & (s->page - 2)), word);
++        s->spmcsr &= ~0x3f;
++        return;
++    }
++    if (what == (SPMEN | RWWSRE)) {
++        memset(s->buffer, 0xff, s->page);
++        s->spmcsr &= ~(0x3f | RWWSB);
++        return;
++    }
++    if (what != (SPMEN | PGERS) && what != (SPMEN | PGWRT)) {
++        s->spmcsr &= ~0x3f; /* lock bits, which nothing here is locked by */
++        return;
++    }
++    if (flash_is_cut()) {
++        return;
++    }
++    for (uint32_t i = 0; i < s->page; i++) {
++        page[i] = what & PGERS ? 0xff : before[i] & s->buffer[i];
++    }
++    if (flash_cut_now()) {
++        if (what & PGERS) {
++            memcpy(page, before, s->page);
++            flash_cut_erase(page, s->page);
++        } else {
++            flash_cut_program(page, before, s->page);
++        }
++        address_space_write_rom(&address_space_memory, OFFSET_CODE + from, MEMTXATTRS_UNSPECIFIED, page, s->page);
++        flash_cut_power();
++        return;
++    }
++    address_space_write_rom(&address_space_memory, OFFSET_CODE + from, MEMTXATTRS_UNSPECIFIED, page, s->page);
++    if (what & PGWRT) {
++        memset(s->buffer, 0xff, s->page);
++    }
++    s->spmcsr |= RWWSB;
++    timer_mod(s->spm_timer, qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) + 4 * SCALE_MS);
++}
++
++static uint64_t spm_read(void *opaque, hwaddr at, unsigned size)
++{
++    return ATMEGA_PARTS(opaque)->spmcsr;
++}
++
++static void spm_write(void *opaque, hwaddr at, uint64_t value, unsigned size)
++{
++    AtmegaParts *s = opaque;
++
++    if (timer_pending(s->spm_timer)) {
++        return;
++    }
++    s->spmcsr = (s->spmcsr & RWWSB) | (value & (0x3f | SPMIE));
++    if (!(value & SPMEN)) {
++        s->spmcsr &= ~0x3f;
++    }
++}
++
++/* --- the watchdog, and why the chip was reset ------------------------------ */
++
++static void watchdog_kick(void *opaque)
++{
++    AtmegaParts *s = opaque;
++    const unsigned step = (s->watchdog & 7) | (s->watchdog >> 2 & 8);
++
++    if (s->watchdog & (WDE | WDIE) || s->cause & WDRF) {
++        timer_mod(s->watchdog_timer, qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) + ((int64_t) 16 * SCALE_MS << MIN(step, 9)));
++    } else {
++        timer_del(s->watchdog_timer);
++    }
++}
++
++static void watchdog_over(void *opaque)
++{
++    AtmegaParts *s = opaque;
++
++    if (s->watchdog & WDIE) {
++        s->watchdog |= WDIF;
++        if (s->watchdog & WDE) {
++            s->watchdog &= ~WDIE; /* the next is a reset */
++        }
++        qemu_set_irq(s->watchdog_irq, 1);
++        watchdog_kick(s);
++        return;
++    }
++    s->next_cause = WDRF;
++    qemu_system_reset_request(SHUTDOWN_CAUSE_GUEST_RESET);
++}
++
++static uint64_t watchdog_read(void *opaque, hwaddr at, unsigned size)
++{
++    AtmegaParts *s = opaque;
++
++    return s->watchdog | (s->cause & WDRF ? WDE : 0);
++}
++
++static void watchdog_write(void *opaque, hwaddr at, uint64_t value, unsigned size)
++{
++    AtmegaParts *s = opaque;
++
++    if (value & WDIF) {
++        s->watchdog &= ~WDIF;
++    }
++    if (value & WDCE && value & WDE) {
++        s->watchdog |= WDCE;
++        return;
++    }
++    if (s->watchdog & WDCE) {
++        s->watchdog = (s->watchdog & WDIF) | (value & 0x6f);
++    } else {
++        /* WDE is set by anyone, cleared and the time changed after WDCE. */
++        s->watchdog = (s->watchdog & ~WDIE) | (value & (WDIE | WDE));
++    }
++    watchdog_kick(s);
++}
++
++static uint64_t cause_read(void *opaque, hwaddr at, unsigned size)
++{
++    return ATMEGA_PARTS(opaque)->cause;
++}
++
++static void cause_write(void *opaque, hwaddr at, uint64_t value, unsigned size)
++{
++    ATMEGA_PARTS(opaque)->cause &= value;
++}
++
++/* --- timers 0 and 2 -------------------------------------------------------- */
++
++typedef struct Shape {
++    uint32_t top, period; /* in ticks */
++    bool down;            /* and down again */
++    int over;             /* the tick of the overflow, or -1 */
++} Shape;
++
++static uint32_t divisor(const Timer8 *t)
++{
++    static const uint16_t first[8] = { 0, 1, 8, 64, 256, 1024, 0, 0 }; /* 6 and 7 count a pin */
++    static const uint16_t second[8] = { 0, 1, 8, 32, 64, 128, 256, 1024 };
++
++    return (t->second ? second : first)[t->b & 7];
++}
++
++static Shape shape(const Timer8 *t)
++{
++    const unsigned mode = (t->a & 3) | (t->b >> 1 & 4);
++    Shape s = { .top = mode == 2 || mode == 5 || mode == 7 ? t->ocra : 0xff };
++
++    s.down = mode == 1 || mode == 5;
++    s.period = s.down ? MAX(2 * s.top, 1) : s.top + 1;
++    s.over = mode == 2 && s.top != 0xff ? -1 : 0;
++    return s;
++}
++
++static uint64_t ticks(const Timer8 *t)
++{
++    const uint32_t by = divisor(t);
++
++    return by == 0 ? t->from :
++           t->from + muldiv64(qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) - t->base, t->parts->config.xtal_hz / by,
++                              NANOSECONDS_PER_SECOND);
++}
++
++static uint8_t counted(const Timer8 *t, uint64_t tick)
++{
++    const Shape s = shape(t);
++    const uint32_t at = tick % s.period;
++
++    return s.down && at > s.top ? 2 * s.top - at : at;
++}
++
++static void flag(Timer8 *t, unsigned which)
++{
++    /* Taken, a flag is cleared by the interrupt's own start. */
++    if (t->mask & 1u << which) {
++        qemu_set_irq(t->irq[which], 1);
++    } else {
++        t->flags |= 1u << which;
++    }
++}
++
++/* How often a tick of the period was passed, from after `t->seen` to `now`. */
++static bool passed(const Timer8 *t, uint64_t now, uint32_t period, uint32_t at)
++{
++    return (now + period - at) / period != (t->seen + period - at) / period;
++}
++
++static void look(Timer8 *t)
++{
++    const Shape s = shape(t);
++    const uint64_t now = ticks(t);
++    uint64_t next = UINT64_MAX;
++    const uint8_t compares[2] = { t->ocra, t->ocrb };
++
++    if (now > t->seen) {
++        if (s.over >= 0 && passed(t, now, s.period, s.over)) {
++            flag(t, 0);
++        }
++        for (unsigned i = 0; i < 2; i++) {
++            if (compares[i] <= s.top && (passed(t, now, s.period, compares[i]) ||
++                (s.down && passed(t, now, s.period, (2 * s.top - compares[i]) % s.period)))) {
++                flag(t, 1 + i);
++            }
++        }
++        t->seen = now;
++    }
++    if (divisor(t) == 0 || t->mask == 0) {
++        timer_del(t->timer);
++        return;
++    }
++    for (unsigned i = 0; i < 4; i++) {
++        const bool compare = i > 0;
++        const uint8_t value = compare ? compares[(i - 1) & 1] : 0;
++        const uint32_t at = i == 0 ? 0 : i < 3 ? value : (2 * s.top - compares[0]) % s.period;
++
++        if ((i == 0 && (s.over < 0 || !(t->mask & 1))) || (compare && value > s.top) || (i == 3 && !s.down)) {
++            continue;
++        }
++        next = MIN(next, now + (at + s.period - now % s.period - 1) % s.period + 1);
++    }
++    if (next == UINT64_MAX) {
++        timer_del(t->timer);
++        return;
++    }
++    timer_mod(t->timer, t->base + muldiv64(next - t->from, NANOSECONDS_PER_SECOND,
++                                           t->parts->config.xtal_hz / divisor(t)) + 1);
++}
++
++static void timer_look(void *opaque)
++{
++    look(opaque);
++}
++
++/* The count kept over a change of what it is counted by. */
++static void restart(Timer8 *t, uint8_t count)
++{
++    t->from = t->seen = count;
++    t->base = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
++}
++
++static uint64_t timer8_read(void *opaque, hwaddr at, unsigned size)
++{
++    Timer8 *t = opaque;
++
++    switch (at) {
++    case 0: return t->a;
++    case 1: return t->b;
++    case 2: return counted(t, ticks(t));
++    case 3: return t->ocra;
++    default: return t->ocrb;
++    }
++}
++
++static void timer8_write(void *opaque, hwaddr at, uint64_t value, unsigned size)
++{
++    Timer8 *t = opaque;
++    uint8_t count;
++
++    look(t);
++    count = at == 2 ? value : counted(t, ticks(t));
++    switch (at) {
++    case 0:
++        t->a = value & 0xf3;
++        break;
++    case 1:
++        t->b = value & 0x0f;
++        break;
++    case 3:
++        t->ocra = value;
++        break;
++    case 4:
++        t->ocrb = value;
++        break;
++    }
++    restart(t, count);
++    look(t);
++}
++
++static uint64_t mask_read(void *opaque, hwaddr at, unsigned size)
++{
++    return ((Timer8 *) opaque)->mask;
++}
++
++static void mask_write(void *opaque, hwaddr at, uint64_t value, unsigned size)
++{
++    Timer8 *t = opaque;
++
++    look(t);
++    t->mask = value & 7;
++    for (unsigned i = 0; i < 3; i++) {
++        if (!(t->mask & 1u << i)) {
++            qemu_set_irq(t->irq[i], 0);
++        } else if (t->flags & 1u << i) {
++            t->flags &= ~(1u << i);
++            qemu_set_irq(t->irq[i], 1);
++        }
++    }
++    look(t);
++}
++
++static uint64_t flags_read(void *opaque, hwaddr at, unsigned size)
++{
++    Timer8 *t = opaque;
++
++    look(t);
++    return t->flags;
++}
++
++static void flags_write(void *opaque, hwaddr at, uint64_t value, unsigned size)
++{
++    Timer8 *t = opaque;
++
++    look(t);
++    t->flags &= ~value;
++}
++
++/* --- the pins -------------------------------------------------------------- */
++
++static uint64_t port_read(void *opaque, hwaddr at, unsigned size)
++{
++    Port *p = opaque;
++
++    /* A pin nothing drives reads its pull-up, or 0, which PORT says too. */
++    return at == 1 ? p->ddr : p->port;
++}
++
++static void port_write(void *opaque, hwaddr at, uint64_t value, unsigned size)
++{
++    Port *p = opaque;
++
++    if (at == 1) {
++        p->ddr = value;
++    } else if (at == 2) {
++        p->port = value;
++    } else {
++        p->port ^= value;
++    }
++}
++
++#define OPS(name) \
++    static const MemoryRegionOps name##_ops = { \
++        .read = name##_read, .write = name##_write, .endianness = DEVICE_LITTLE_ENDIAN, \
++        .impl = { .min_access_size = 1, .max_access_size = 1 }, \
++    }
++OPS(eeprom);
++OPS(spm);
++OPS(cause);
++OPS(watchdog);
++OPS(timer8);
++OPS(mask);
++OPS(flags);
++OPS(port);
++
++/* --- the device ------------------------------------------------------------ */
++
++/* The power gone and back, which its RAM and registers do not outlive. */
++static void parts_power_on(void *opaque)
++{
++    ATMEGA_PARTS(opaque)->started = false;
++}
++
++static void parts_reset_hold(Object *obj, ResetType type)
++{
++    AtmegaParts *s = ATMEGA_PARTS(obj);
++
++    timer_del(s->eeprom_timer);
++    timer_del(s->spm_timer);
++    s->eecr = s->eedr = s->spmcsr = 0;
++    s->eear = 0;
++    memset(s->buffer, 0xff, s->page);
++    if (!s->started) {
++        s->cause = PORF;
++    } else {
++        s->cause |= s->next_cause;
++    }
++    s->started = true;
++    s->next_cause = EXTRF;
++    s->watchdog = 0;
++    watchdog_kick(s);
++    for (unsigned i = 0; i < 2; i++) {
++        Timer8 *t = &s->timer[i];
++
++        timer_del(t->timer);
++        t->a = t->b = t->ocra = t->ocrb = t->mask = t->flags = 0;
++        restart(t, 0);
++    }
++    for (unsigned i = 0; i < PORTS; i++) {
++        s->port[i].ddr = s->port[i].port = 0;
++    }
++}
++
++static void parts_reset_exit(Object *obj, ResetType type)
++{
++    AtmegaParts *s = ATMEGA_PARTS(obj);
++
++    /* No reset reaches the core but by this. */
++    cpu_reset(CPU(s->config.cpu));
++    if (bootrst) {
++        s->config.cpu->env.pc_w = (memory_region_size(s->config.flash) - section(s)) / 2;
++    }
++}
++
++static void parts_class_init(ObjectClass *klass, void *data)
++{
++    ResettableClass *rc = RESETTABLE_CLASS(klass);
++
++    rc->phases.hold = parts_reset_hold;
++    rc->phases.exit = parts_reset_exit;
++    DEVICE_CLASS(klass)->user_creatable = false;
++}
++
++static const TypeInfo parts_info = {
++    .name = TYPE_ATMEGA_PARTS,
++    .parent = TYPE_SYS_BUS_DEVICE,
++    .instance_size = sizeof(AtmegaParts),
++    .class_init = parts_class_init,
++};
++
++static void parts_types(void)
++{
++    type_register_static(&parts_info);
++}
++
++type_init(parts_types)
++
++/* Interrupt `vector`, as the data sheets number them, from 1, the reset. */
++static qemu_irq vector(AtmegaParts *s, unsigned number)
++{
++    return qdev_get_gpio_in(DEVICE(s->config.cpu), number - 2);
++}
++
++static void map(AtmegaParts *s, MemoryRegion *mr, const MemoryRegionOps *ops, void *opaque, const char *name,
++                hwaddr at, uint64_t size)
++{
++    memory_region_init_io(mr, OBJECT(s), ops, opaque, name, size);
++    memory_region_add_subregion_overlap(get_system_memory(), OFFSET_DATA + at, mr, 1);
++}
++
++void atmega_parts_create(const AtmegaPartsConfig *config)
++{
++    DeviceState *dev = qdev_new(TYPE_ATMEGA_PARTS);
++    AtmegaParts *s = ATMEGA_PARTS(dev);
++    DriveInfo *drive = drive_get(IF_MTD, 0, 0);
++    /* Overflow, A and B of timers 0 and 2. */
++    static const uint8_t small[2][3] = { { 17, 15, 16 }, { 10, 8, 9 } };
++    static const uint8_t mega[2][3] = { { 24, 22, 23 }, { 16, 14, 15 } };
++
++    s->config = *config;
++    s->page = config->mega ? 256 : 128;
++    s->buffer = g_malloc(s->page);
++    s->eeprom = g_malloc(config->eeprom_size);
++    memset(s->eeprom, 0xff, config->eeprom_size);
++    if (drive) {
++        s->blk = blk_by_legacy_dinfo(drive);
++        blk_attach_dev(s->blk, dev); /* or qemu ends, the drive being nobody's */
++        blk_set_perm(s->blk, BLK_PERM_CONSISTENT_READ | BLK_PERM_WRITE, BLK_PERM_ALL, &error_fatal);
++        if (blk_getlength(s->blk) != config->eeprom_size ||
++            blk_pread(s->blk, 0, config->eeprom_size, s->eeprom, 0) < 0) {
++            error_report("the EEPROM's image is not of its %u bytes, or cannot be read", config->eeprom_size);
++            exit(1);
++        }
++    }
++    s->eeprom_timer = timer_new_ns(QEMU_CLOCK_VIRTUAL, eeprom_written, s);
++    s->spm_timer = timer_new_ns(QEMU_CLOCK_VIRTUAL, spm_done, s);
++    s->watchdog_timer = timer_new_ns(QEMU_CLOCK_VIRTUAL, watchdog_over, s);
++    s->eeprom_irq = vector(s, config->mega ? 31 : 23);
++    s->spm_irq = vector(s, config->mega ? 41 : 26);
++    s->watchdog_irq = vector(s, config->mega ? 13 : 7);
++    map(s, &s->eeprom_mem, &eeprom_ops, s, "atmega.eeprom", 0x3f, 4);
++    map(s, &s->cause_mem, &cause_ops, s, "atmega.mcusr", 0x54, 1);
++    map(s, &s->spm_mem, &spm_ops, s, "atmega.spmcsr", 0x57, 1);
++    map(s, &s->watchdog_mem, &watchdog_ops, s, "atmega.wdtcsr", 0x60, 1);
++    for (unsigned i = 0; i < 2; i++) {
++        Timer8 *t = &s->timer[i];
++
++        t->parts = s;
++        t->second = i == 1;
++        t->timer = timer_new_ns(QEMU_CLOCK_VIRTUAL, timer_look, t);
++        for (unsigned k = 0; k < 3; k++) {
++            t->irq[k] = vector(s, (config->mega ? mega : small)[i][k]);
++        }
++        map(s, &t->mem, &timer8_ops, t, "atmega.timer8", i == 0 ? 0x44 : 0xb0, 5);
++        map(s, &t->mask_mem, &mask_ops, t, "atmega.timsk", i == 0 ? 0x6e : 0x70, 1);
++        map(s, &t->flag_mem, &flags_ops, t, "atmega.tifr", i == 0 ? 0x35 : 0x37, 1);
++    }
++    for (unsigned i = 0; i < PORTS && config->ports[i] != 0; i++) {
++        s->port[i].parts = s;
++        map(s, &s->port[i].mem, &port_ops, &s->port[i], "atmega.port", config->ports[i], 3);
++    }
++    flash_fault_power_on(parts_power_on, s);
++    avr_parts.opaque = s;
++    avr_parts.spm = spm;
++    avr_parts.wdr = watchdog_kick;
++    sysbus_realize_and_unref(SYS_BUS_DEVICE(dev), &error_fatal);
++}
++
++static bool bootrst_get(Object *obj, Error **errp)
++{
++    return bootrst;
++}
++
++static void bootrst_set(Object *obj, bool value, Error **errp)
++{
++    bootrst = value;
++}
++
++static void section_visit(Object *obj, Visitor *v, const char *name, void *opaque, Error **errp)
++{
++    visit_type_uint32(v, name, &boot_section, errp);
++}
++
++void atmega_parts_property(ObjectClass *machine)
++{
++    object_class_property_add_bool(machine, "bootrst", bootrst_get, bootrst_set);
++    object_class_property_set_description(machine, "bootrst", "the BOOTRST fuse: a reset starts in the boot section");
++    object_class_property_add(machine, "boot-section", "uint32", section_visit, section_visit, NULL, NULL);
++    object_class_property_set_description(machine, "boot-section", "the boot section's bytes, by the BOOTSZ fuses");
++}
+diff --git a/hw/avr/atmega_parts.h b/hw/avr/atmega_parts.h
+new file mode 100644
+index 0000000..8fb0822
+--- /dev/null
++++ b/hw/avr/atmega_parts.h
+@@ -0,0 +1,27 @@
++/*
++ * atmega_parts.h -- what qemu's ATmega leaves out, for hull: its EEPROM, its
++ * 8-bit timers, its pins, its watchdog, why it was reset, and SPM, by which a
++ * boot loader writes the flash.
++ *
++ * This code is licensed under the GPL version 2 or later, as QEMU's is.
++ */
++#pragma once
++
++#include "exec/memory.h"
++#include "target/avr/cpu.h"
++
++typedef struct AtmegaPartsConfig {
++    AVRCPU *cpu;
++    MemoryRegion *flash;
++    uint64_t xtal_hz;
++    uint32_t eeprom_size;
++    bool mega;          /* a 1280 or 2560, and else a 168 or 328 */
++    const uint16_t *ports; /* where each port's three registers are, 0 at the end */
++} AtmegaPartsConfig;
++
++void atmega_parts_create(const AtmegaPartsConfig *config);
++
++/* The machine's "bootrst", the fuse of that name: a reset starts in the boot
++ * section, as every Arduino's does, and not at 0; and "boot-section", its
++ * size in bytes, an Uno's 512 or a Mega's 8192 unless said. */
++void atmega_parts_property(ObjectClass *machine);
+diff --git a/hw/avr/meson.build b/hw/avr/meson.build
+index 46d53fb..355ebd7 100644
+--- a/hw/avr/meson.build
++++ b/hw/avr/meson.build
+@@ -1,6 +1,6 @@
+ avr_ss = ss.source_set()
+ avr_ss.add(files('boot.c'))
+-avr_ss.add(when: 'CONFIG_AVR_ATMEGA_MCU', if_true: files('atmega.c'))
++avr_ss.add(when: 'CONFIG_AVR_ATMEGA_MCU', if_true: files('atmega.c', 'atmega_parts.c'))
+ avr_ss.add(when: 'CONFIG_ARDUINO', if_true: files('arduino.c'))
+ 
+ hw_arch += {'avr': avr_ss}
 diff --git a/hw/block/m25p80.c b/hw/block/m25p80.c
 index 4f8ef70..3e22aef 100644
 --- a/hw/block/m25p80.c
@@ -158,6 +2248,167 @@ index 16a51bf..9cb25d5 100644
  system_ss.add(when: 'CONFIG_SSI_M25P80', if_true: files('m25p80_sfdp.c'))
  system_ss.add(when: 'CONFIG_SWIM', if_true: files('swim.c'))
  system_ss.add(when: 'CONFIG_XEN_BUS', if_true: files('xen-block.c'))
+diff --git a/hw/block/pflash_cfi01.c b/hw/block/pflash_cfi01.c
+index 21a81b4..3e39a1c 100644
+--- a/hw/block/pflash_cfi01.c
++++ b/hw/block/pflash_cfi01.c
+@@ -39,6 +39,8 @@
+ #include "qemu/osdep.h"
+ #include "hw/block/block.h"
+ #include "hw/block/flash.h"
++#include "hw/block/flash_cut.h"
++#include "hw/block/flash_fault.h"
+ #include "hw/qdev-properties.h"
+ #include "hw/qdev-properties-system.h"
+ #include "sysemu/block-backend.h"
+@@ -80,6 +82,7 @@ struct PFlashCFI01 {
+     uint8_t cfi_table[0x52];
+     uint64_t counter;
+     uint32_t writeblock_size;
++    FlashFault *fault;
+     MemoryRegion mem;
+     char *name;
+     void *storage;
+@@ -402,6 +405,59 @@ static void pflash_update(PFlashCFI01 *pfl, int offset,
+     }
+ }
+ 
++static void pflash_fault_changed(void *opaque, uint64_t at, uint64_t length)
++{
++    pflash_update(opaque, at, length);
++}
++
++/* The cells programmed, `length` bytes at `at`: a bit goes from 1 to 0, and
++ * back by an erase alone. In the middle of it the power may go, and a worn
++ * block takes it badly. */
++static void pflash_program(PFlashCFI01 *pfl, hwaddr at, const uint8_t *data, uint32_t length)
++{
++    uint8_t *cells = pfl->storage + at;
++    g_autofree uint8_t *before = g_memdup2(cells, length);
++    bool raised = false;
++
++    if (flash_is_cut()) {
++        return;
++    }
++    for (uint32_t i = 0; i < length; i++) {
++        raised |= data[i] & ~cells[i];
++        cells[i] &= data[i];
++    }
++    if (raised) {
++        qemu_log_mask(LOG_GUEST_ERROR, "%s: programmed at 0x%" HWADDR_PRIx " over bits not erased\n", pfl->name, at);
++    }
++    if (flash_cut_now()) {
++        flash_cut_program(cells, before, length);
++        pflash_update(pfl, at, length);
++        flash_cut_power();
++        return;
++    }
++    flash_fault_programmed(pfl->fault, at, before, length);
++    for (uint32_t i = 0; pfl->fault && i < length; i++) {
++        flash_fault_noted(pfl->fault, at + i, data[i]);
++    }
++    pflash_update(pfl, at, length);
++}
++
++static void pflash_erase(PFlashCFI01 *pfl, hwaddr at)
++{
++    if (flash_is_cut()) {
++        return;
++    }
++    if (flash_cut_now()) {
++        flash_cut_erase(pfl->storage + at, pfl->sector_len);
++        pflash_update(pfl, at, pfl->sector_len);
++        flash_cut_power();
++        return;
++    }
++    memset(pfl->storage + at, 0xff, pfl->sector_len);
++    flash_fault_erased(pfl->fault, at, pfl->sector_len);
++    pflash_update(pfl, at, pfl->sector_len);
++}
++
+ /* copy current flash content to block update buffer */
+ static void pflash_blk_write_start(PFlashCFI01 *pfl, hwaddr offset)
+ {
+@@ -418,9 +474,7 @@ static void pflash_blk_write_flush(PFlashCFI01 *pfl)
+ {
+     g_assert(pfl->blk_offset != -1);
+     trace_pflash_write_block_flush(pfl->name);
+-    memcpy(pfl->storage + pfl->blk_offset, pfl->blk_bytes,
+-           pfl->writeblock_size);
+-    pflash_update(pfl, pfl->blk_offset, pfl->writeblock_size);
++    pflash_program(pfl, pfl->blk_offset, pfl->blk_bytes, pfl->writeblock_size);
+     pfl->blk_offset = -1;
+ }
+ 
+@@ -435,6 +489,7 @@ static inline void pflash_data_write(PFlashCFI01 *pfl, hwaddr offset,
+                                      uint32_t value, int width, int be)
+ {
+     uint8_t *p;
++    uint8_t word[8];
+ 
+     if (pfl->blk_offset != -1) {
+         /* block write: redirect writes to block update buffer */
+@@ -449,7 +504,7 @@ static inline void pflash_data_write(PFlashCFI01 *pfl, hwaddr offset,
+     } else {
+         /* write directly to storage */
+         trace_pflash_data_write(pfl->name, offset, width, value);
+-        p = pfl->storage + offset;
++        p = word;
+     }
+ 
+     if (be) {
+@@ -457,12 +512,14 @@ static inline void pflash_data_write(PFlashCFI01 *pfl, hwaddr offset,
+     } else {
+         stn_le_p(p, width, value);
+     }
++    if (p == word) {
++        pflash_program(pfl, offset, word, width);
++    }
+ }
+ 
+ static void pflash_write(PFlashCFI01 *pfl, hwaddr offset,
+                          uint32_t value, int width, int be)
+ {
+-    uint8_t *p;
+     uint8_t cmd;
+ 
+     cmd = value;
+@@ -484,14 +541,12 @@ static void pflash_write(PFlashCFI01 *pfl, hwaddr offset,
+             trace_pflash_write(pfl->name, "single byte program (0)");
+             break;
+         case 0x20: /* Block erase */
+-            p = pfl->storage;
+             offset &= ~(pfl->sector_len - 1);
+ 
+             trace_pflash_write_block_erase(pfl->name, offset, pfl->sector_len);
+ 
+             if (!pfl->ro) {
+-                memset(p + offset, 0xff, pfl->sector_len);
+-                pflash_update(pfl, offset, pfl->sector_len);
++                pflash_erase(pfl, offset);
+             } else {
+                 pfl->status |= 0x20; /* Block erase error */
+             }
+@@ -538,7 +593,6 @@ static void pflash_write(PFlashCFI01 *pfl, hwaddr offset,
+             trace_pflash_write(pfl->name, "single byte program (1)");
+             if (!pfl->ro) {
+                 pflash_data_write(pfl, offset, value, width, be);
+-                pflash_update(pfl, offset, width);
+             } else {
+                 pfl->status |= 0x10; /* Programming error */
+             }
+@@ -870,6 +924,11 @@ static void pflash_cfi01_realize(DeviceState *dev, Error **errp)
+     pfl->status = 0x80; /* WSM ready */
+     pflash_cfi01_fill_cfi_table(pfl);
+ 
++    if (pfl->blk && !pfl->ro) {
++        pfl->fault = flash_fault_attach(pfl->name, FLASH_NOR, pfl->storage, total_len, pfl->sector_len,
++                                        pfl->writeblock_size, pflash_fault_changed, pfl);
++    }
++
+     pfl->blk_bytes = g_malloc(pfl->writeblock_size);
+     pfl->blk_offset = -1;
+ }
 diff --git a/hw/block/w25n.c b/hw/block/w25n.c
 new file mode 100644
 index 0000000..1cd6e08
@@ -834,6 +3085,19 @@ index 5442747..95e3360 100644
  }
  
  static const TypeInfo esp32c6_uart_info = {
+diff --git a/hw/char/stm32l4x5_usart.c b/hw/char/stm32l4x5_usart.c
+index 3cf200c..fc76f54 100644
+--- a/hw/char/stm32l4x5_usart.c
++++ b/hw/char/stm32l4x5_usart.c
+@@ -444,6 +444,8 @@ static uint64_t stm32l4x5_usart_base_read(void *opaque, hwaddr addr,
+         /* Reset RXNE flag */
+         s->isr &= ~R_ISR_RXNE_MASK;
+         stm32l4x5_update_irq(s);
++        /* Room for the next, which the event loop else looks for when it wakes. */
++        qemu_chr_fe_accept_input(&s->chr);
+         break;
+     case A_TDR:
+         retvalue = FIELD_EX32(s->tdr, TDR, TDR);
 diff --git a/hw/core/esp_bod.c b/hw/core/esp_bod.c
 new file mode 100644
 index 0000000..09de4e2
@@ -944,6 +3208,80 @@ index 0000000..09de4e2
 +}
 +
 +type_init(esp_bod_register)
+diff --git a/hw/core/esp_slow_clock.c b/hw/core/esp_slow_clock.c
+new file mode 100644
+index 0000000..c1000ce
+--- /dev/null
++++ b/hw/core/esp_slow_clock.c
+@@ -0,0 +1,68 @@
++/*
++ * esp_slow_clock.c -- see hw/core/esp_slow_clock.h.
++ *
++ * This code is licensed under the GPL version 2 or later, as QEMU's is.
++ */
++#include "qemu/osdep.h"
++#include "qapi/error.h"
++#include "qapi/visitor.h"
++#include "hw/core/esp_slow_clock.h"
++
++static uint32_t percent = 100;
++
++uint32_t esp_slow_clock(uint32_t nominal)
++{
++    return (uint64_t) nominal * percent / 100;
++}
++
++static uint32_t apb = 80000000;
++static NotifierList watchers = NOTIFIER_LIST_INITIALIZER(watchers);
++
++uint32_t esp_apb_clock(void)
++{
++    return apb;
++}
++
++void esp_apb_clock_set(uint32_t hz)
++{
++    if (hz != apb) {
++        apb = hz;
++        notifier_list_notify(&watchers, NULL);
++    }
++}
++
++void esp_apb_clock_watch(Notifier *who)
++{
++    notifier_list_add(&watchers, who);
++}
++
++uint32_t esp_apb_clock_of(uint32_t select, uint32_t divider)
++{
++    return select == 1 ? 80000000 : (select == 2 ? 17500000 : 40000000) / (divider + 1);
++}
++
++static void slow_clock_get(Object *obj, Visitor *v, const char *name, void *opaque, Error **errp)
++{
++    visit_type_uint32(v, name, &percent, errp);
++}
++
++static void slow_clock_set(Object *obj, Visitor *v, const char *name, void *opaque, Error **errp)
++{
++    uint32_t value;
++
++    if (!visit_type_uint32(v, name, &value, errp)) {
++        return;
++    }
++    if (value < 50 || value > 200) {
++        error_setg(errp, "slow-clock is 50 to 200, a percentage of the oscillator's nominal rate");
++        return;
++    }
++    percent = value;
++}
++
++void esp_slow_clock_property(ObjectClass *machine)
++{
++    object_class_property_add(machine, "slow-clock", "uint32", slow_clock_get, slow_clock_set, NULL, NULL);
++    object_class_property_set_description(machine, "slow-clock",
++                                          "an Espressif chip's slow oscillator, as a percentage of its nominal rate");
++}
 diff --git a/hw/core/flash_busy.c b/hw/core/flash_busy.c
 new file mode 100644
 index 0000000..2740ea4
@@ -1661,35 +3999,38 @@ index 0000000..f95b8ca
 +                                          "set: every flash runs away now, PAGES[:any][:garbage]");
 +}
 diff --git a/hw/core/machine.c b/hw/core/machine.c
-index f29fe95..79f382e 100644
+index f29fe95..3677687 100644
 --- a/hw/core/machine.c
 +++ b/hw/core/machine.c
-@@ -14,6 +14,8 @@
+@@ -14,6 +14,9 @@
  #include "qemu/units.h"
  #include "qemu/accel.h"
  #include "sysemu/replay.h"
 +#include "hw/block/flash_cut.h"
++#include "hw/core/esp_slow_clock.h"
 +#include "hw/block/flash_fault.h"
  #include "hw/boards.h"
  #include "hw/loader.h"
  #include "qemu/error-report.h"
-@@ -1057,6 +1059,8 @@ static void machine_class_init(ObjectClass *oc, void *data)
+@@ -1057,6 +1060,9 @@ static void machine_class_init(ObjectClass *oc, void *data)
  {
      MachineClass *mc = MACHINE_CLASS(oc);
  
 +    flash_cut_property(oc);
++    esp_slow_clock_property(oc);
 +    flash_fault_property(oc);
      /* Default 128 MB as guest ram size */
      mc->default_ram_size = 128 * MiB;
      mc->rom_file_has_mr = true;
 diff --git a/hw/core/meson.build b/hw/core/meson.build
-index 9fd0b5a..e475dca 100644
+index 9fd0b5a..5219b1c 100644
 --- a/hw/core/meson.build
 +++ b/hw/core/meson.build
-@@ -35,6 +35,10 @@ system_ss.add(files(
+@@ -35,6 +35,11 @@ system_ss.add(files(
    'machine-hmp-cmds.c',
    'machine-qmp-cmds.c',
    'machine.c',
++  'esp_slow_clock.c',
 +  'flash_busy.c',
 +  'flash_cut.c',
 +  'flash_fault.c',
@@ -3536,10 +5877,10 @@ index 0000000..181e460
 +type_init(esp32_fe_register_types)
 diff --git a/hw/misc/esp32_phya.c b/hw/misc/esp32_phya.c
 new file mode 100644
-index 0000000..c14b281
+index 0000000..b03fbbd
 --- /dev/null
 +++ b/hw/misc/esp32_phya.c
-@@ -0,0 +1,71 @@
+@@ -0,0 +1,74 @@
 +#include "qemu/osdep.h"
 +#include "qemu/log.h"
 +#include "qemu/error-report.h"
@@ -3548,6 +5889,7 @@ index 0000000..c14b281
 +#include "hw/hw.h"
 +#include "hw/sysbus.h"
 +#include "hw/misc/esp32_phya.h"
++#include "esp32_wpa.h"
 +
 +#define DEBUG 0
 +
@@ -3595,6 +5937,8 @@ index 0000000..c14b281
 +    sysbus_init_mmio(sbd, &s->iomem);
 +    memset(s->mem,0,sizeof(s->mem));
 +    g_mem = s->mem;
++    /* The block after the MAC's, and its key table. */
++    esp32_wpa_key_table(s->mem, sizeof(s->mem));
 +}
 +
 +
@@ -3611,16 +5955,38 @@ index 0000000..c14b281
 +}
 +
 +type_init(esp32_phya_register_types)
+diff --git a/hw/misc/esp32_rng.c b/hw/misc/esp32_rng.c
+index 9df49de..c5f165e 100644
+--- a/hw/misc/esp32_rng.c
++++ b/hw/misc/esp32_rng.c
+@@ -25,8 +25,16 @@ static uint64_t esp32_rng_read(void *opaque, hwaddr addr, unsigned int size)
+     return r;
+ }
+ 
++/* The register is read-only. A firmware run wild writes anywhere, and with
++ * nothing here to take it the emulator ended by a call to nowhere. */
++static void esp32_rng_write(void *opaque, hwaddr addr, uint64_t value, unsigned int size)
++{
++    qemu_log_mask(LOG_GUEST_ERROR, "esp32: the random number register written\n");
++}
++
+ static const MemoryRegionOps esp32_rng_ops = {
+     .read =  esp32_rng_read,
++    .write = esp32_rng_write,
+     .endianness = DEVICE_LITTLE_ENDIAN,
+ };
+ 
 diff --git a/hw/misc/esp32_rtc_cntl.c b/hw/misc/esp32_rtc_cntl.c
-index 5e43732..e91a758 100644
+index 5e43732..f3e5f7c 100644
 --- a/hw/misc/esp32_rtc_cntl.c
 +++ b/hw/misc/esp32_rtc_cntl.c
-@@ -20,10 +20,168 @@
+@@ -20,10 +20,169 @@
  #include "hw/qdev-properties.h"
  #include "hw/misc/esp32_reg.h"
  #include "hw/misc/esp32_rtc_cntl.h"
 +#include "hw/block/flash_fault.h"
 +#include "exec/address-spaces.h"
++#include "hw/core/esp_slow_clock.h"
 +#include <zlib.h>
  
  static void esp32_rtc_update_cpu_stall(Esp32RtcCntlState* s);
@@ -3784,7 +6150,7 @@ index 5e43732..e91a758 100644
  static uint64_t esp32_rtc_cntl_read(void *opaque, hwaddr addr, unsigned int size)
  {
      Esp32RtcCntlState *s = ESP32_RTC_CNTL(opaque);
-@@ -42,6 +200,51 @@ static uint64_t esp32_rtc_cntl_read(void *opaque, hwaddr addr, unsigned int size
+@@ -42,6 +201,51 @@ static uint64_t esp32_rtc_cntl_read(void *opaque, hwaddr addr, unsigned int size
          r = s->time_reg >> 32;
          break;
  
@@ -3836,7 +6202,7 @@ index 5e43732..e91a758 100644
      case A_RTC_CNTL_RESET_STATE:
          r = FIELD_DP32(r, RTC_CNTL_RESET_STATE, RESET_CAUSE_PROCPU, s->reset_cause[0]);
          r = FIELD_DP32(r, RTC_CNTL_RESET_STATE, RESET_CAUSE_APPCPU, s->reset_cause[1]);
-@@ -104,9 +307,52 @@ static void esp32_rtc_cntl_write(void *opaque, hwaddr addr, uint64_t value,
+@@ -104,9 +308,52 @@ static void esp32_rtc_cntl_write(void *opaque, hwaddr addr, uint64_t value,
  
      case A_RTC_CNTL_TIME_UPDATE:
          if (value & R_RTC_CNTL_TIME_UPDATE_UPDATE_MASK) {
@@ -3892,7 +6258,7 @@ index 5e43732..e91a758 100644
          }
          break;
  
-@@ -155,8 +401,8 @@ static void esp32_rtc_update_cpu_stall(Esp32RtcCntlState* s)
+@@ -155,8 +402,8 @@ static void esp32_rtc_update_cpu_stall(Esp32RtcCntlState* s)
  
      const uint32_t stall_magic_val = 0x86;
  
@@ -3903,7 +6269,16 @@ index 5e43732..e91a758 100644
  
      qemu_set_irq(s->cpu_stall_req[0], s->cpu_stall_state[0]);
      qemu_set_irq(s->cpu_stall_req[1], s->cpu_stall_state[1]);
-@@ -182,10 +428,34 @@ static void esp32_rtc_cntl_reset_hold(Object *obj, ResetType type)
+@@ -164,7 +411,7 @@ static void esp32_rtc_update_cpu_stall(Esp32RtcCntlState* s)
+ 
+ static void esp32_rtc_update_clk(Esp32RtcCntlState* s)
+ {
+-    const uint32_t slowclk_freq[] = {150000, 32768, 8000000/256};
++    const uint32_t slowclk_freq[] = {esp_slow_clock(150000), 32768, 8000000/256};
+     const uint32_t fastclk_freq[] = {s->xtal_apb_freq / 4, 8000000};
+     s->rtc_slowclk_freq = slowclk_freq[s->rtc_slowclk];
+     s->rtc_fastclk_freq = fastclk_freq[s->rtc_fastclk];
+@@ -182,10 +429,34 @@ static void esp32_rtc_cntl_reset_hold(Object *obj, ResetType type)
      Esp32RtcCntlState *s = ESP32_RTC_CNTL(obj);
  
      s->time_base_ns = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
@@ -3938,7 +6313,7 @@ index 5e43732..e91a758 100644
  }
  
  static void esp32_rtc_cntl_init(Object *obj)
-@@ -196,6 +466,12 @@ static void esp32_rtc_cntl_init(Object *obj)
+@@ -196,6 +467,12 @@ static void esp32_rtc_cntl_init(Object *obj)
      memory_region_init_io(&s->iomem, obj, &esp32_rtc_cntl_ops, s,
                            TYPE_ESP32_RTC_CNTL, ESP32_RTC_CNTL_SIZE);
      sysbus_init_mmio(sbd, &s->iomem);
@@ -4420,10 +6795,10 @@ index 0000000..e5b370b
 +type_init(esp32_wifi_register_types)
 diff --git a/hw/misc/esp32_wifi_ap.c b/hw/misc/esp32_wifi_ap.c
 new file mode 100644
-index 0000000..71e8344
+index 0000000..7198a75
 --- /dev/null
 +++ b/hw/misc/esp32_wifi_ap.c
-@@ -0,0 +1,1224 @@
+@@ -0,0 +1,1248 @@
 +/**
 + * QEMU WLAN access point emulation
 + *
@@ -4460,6 +6835,7 @@ index 0000000..71e8344
 +#include "net/net.h"
 +#include "qemu/timer.h"
 +#include "qapi/error.h"
++#include "qapi/visitor.h"
 +
 +#include "hw/irq.h"
 +#include "hw/misc/esp32_wifi.h"
@@ -4588,8 +6964,19 @@ index 0000000..71e8344
 +    ESP32_WIFI(obj)->access_points_off = value;
 +}
 +
++static void esp32_wifi_get_rekey(Object *obj, Visitor *v, const char *name, void *opaque, Error **errp)
++{
++    visit_type_uint32(v, name, &ESP32_WIFI(obj)->wifi_rekey, errp);
++}
++
++static void esp32_wifi_set_rekey(Object *obj, Visitor *v, const char *name, void *opaque, Error **errp)
++{
++    visit_type_uint32(v, name, &ESP32_WIFI(obj)->wifi_rekey, errp);
++}
++
 +void Esp32_WLAN_class_init(ObjectClass *klass)
 +{
++    object_class_property_add(klass, "wifi-rekey", "uint32", esp32_wifi_get_rekey, esp32_wifi_set_rekey, NULL, NULL);
 +    object_class_property_add_bool(klass, "access-points-off",
 +                                   esp32_wifi_get_access_points_off,
 +                                   esp32_wifi_set_access_points_off);
@@ -4616,6 +7003,13 @@ index 0000000..71e8344
 +    memcpy(s->ap_macaddr, s->associated_ap_macaddr, 6);
 +    Esp32_WLAN_init_ap_frame(s, frame);
 +    Esp32_WLAN_insert_frame(s, frame);
++}
++
++/* The access point has done with the station, which may join it anew. */
++void Esp32_WLAN_put_off(Esp32WifiState *s)
++{
++    s->ap_state = Esp32_WLAN__STATE_NOT_AUTHENTICATED;
++    esp32_wifi_send_deauth(s);
 +}
 +
 +/* The host side of the network as a station of the guest's SoftAP,
@@ -5318,6 +7712,11 @@ index 0000000..71e8344
 +        if (s->mode == Esp32_Mode_Station && s->ap_state == Esp32_WLAN__STATE_ASSOCIATED) {
 +            /* From-DS: addr3 is the real sender, as on a bridged network. */
 +            memcpy(frame->bssid_address, &buf[6], 6);
++            /* A group's frame goes to the group, by the group's key, where
++             * that is renewed; and else to the station, as ever. */
++            if (s->wifi_rekey && buf[0] & 1) {
++                memcpy(frame->destination_address, buf, 6);
++            }
 +            if (!esp32_wpa_to_station(s, frame)) {
 +                free(frame);
 +                return size;
@@ -6317,10 +8716,10 @@ index 0000000..5c06b6d
 +#endif // esp32_wlan_packet_h
 diff --git a/hw/misc/esp32_wpa.c b/hw/misc/esp32_wpa.c
 new file mode 100644
-index 0000000..9df0658
+index 0000000..e346733
 --- /dev/null
 +++ b/hw/misc/esp32_wpa.c
-@@ -0,0 +1,451 @@
+@@ -0,0 +1,539 @@
 +/*
 + * WPA2-Personal as an access point does it: the RSN element, the four-way
 + * handshake (IEEE 802.11-2016, 12.7.6) with CCMP for both keys, and the packet
@@ -6381,6 +8780,13 @@ index 0000000..9df0658
 +    uint8_t pmk[32];
 +    uint8_t ptk[48];                /* KCK, KEK, TK */
 +    uint8_t gtk[16];
++    uint8_t next_gtk[16];           /* on its way, until the station has it */
++    int gtk_id;                     /* 1 and 2 by turns; 0 with no renewal, as ever */
++    uint64_t group_pn;
++    int64_t gtk_since;
++    bool renewing;
++    bool keys_seen;                 /* the MAC's registers held the group's key: so they are looked at */
++    bool deaf;                      /* and said once that they do not */
 +    uint8_t anonce[32];
 +    uint64_t replay;
 +    uint64_t sent_pn;
@@ -6441,7 +8847,7 @@ index 0000000..9df0658
 +/* The CCMP header before the data, its packet number's low two bytes first,
 + * and room for the MIC of eight after it, which who receives cuts off unread.
 + * False where the frame would not hold them. */
-+static bool protect(mac80211_frame *frame, uint64_t pn)
++static bool protect(mac80211_frame *frame, uint64_t pn, int id)
 +{
 +    int length = frame->frame_length - IEEE80211_HEADER_SIZE;
 +
@@ -6452,7 +8858,7 @@ index 0000000..9df0658
 +    frame->data_and_fcs[0] = pn;
 +    frame->data_and_fcs[1] = pn >> 8;
 +    frame->data_and_fcs[2] = 0;
-+    frame->data_and_fcs[3] = 0x20;                  /* an extended IV, key 0 */
++    frame->data_and_fcs[3] = 0x20 | id << 6;        /* an extended IV, and which key */
 +    stl_le_p(frame->data_and_fcs + 4, pn >> 16);
 +    memset(frame->data_and_fcs + 8 + length, 0, 8);
 +    frame->frame_length += 16;
@@ -6507,7 +8913,7 @@ index 0000000..9df0658
 +    stw_be_p(key + 2, EAPOL_FIXED - 4 + length);
 +    key[4] = 2;                                     /* RSN's descriptor */
 +    stw_be_p(key + AT_INFO, info);
-+    stw_be_p(key + AT_KEYLEN, 16);
++    stw_be_p(key + AT_KEYLEN, info & KEY_PAIRWISE ? 16 : 0);
 +    stq_be_p(key + AT_REPLAY, ++wpa.replay);
 +    memcpy(key + AT_NONCE, wpa.anonce, 32);
 +    stw_be_p(key + AT_DATALEN, length);
@@ -6524,7 +8930,37 @@ index 0000000..9df0658
 +    memcpy(frame->source_address, wpa.ap, 6);
 +    memcpy(frame->bssid_address, wpa.ap, 6);
 +    frame->signal_strength = -25;
++    /* The group's own handshake is within the pair's keys. */
++    if (!(info & KEY_PAIRWISE)) {
++        protect(frame, ++wpa.sent_pn, 0);
++    }
 +    Esp32_WLAN_insert_frame(s, frame);
++}
++
++/* The group's new key, under the other number, to a station that has its
++ * pair's (12.7.7). */
++static void send_group(Esp32WifiState *s)
++{
++    uint8_t plain[24] = { 0xdd, 22, 0x00, 0x0f, 0xac, 1, 3 - wpa.gtk_id, 0 };
++    uint8_t wrapped[32];
++
++    memcpy(plain + 8, wpa.next_gtk, 16);
++    wrap(plain, 3, wrapped);
++    send_key(s, KEY_VERSION_AES | KEY_ACK | KEY_MIC | KEY_SECURE | KEY_ENCRYPTED, wrapped, sizeof(wrapped));
++}
++
++static const void *key_table;
++static size_t key_table_size;
++
++void esp32_wpa_key_table(const void *registers, size_t size)
++{
++    key_table = registers;
++    key_table_size = size;
++}
++
++static bool key_held(const uint8_t *key)
++{
++    return key_table && memmem(key_table, key_table_size, key, 16) != NULL;
 +}
 +
 +static void send_1(Esp32WifiState *s)
@@ -6542,6 +8978,7 @@ index 0000000..9df0658
 +
 +    memcpy(plain, esp32_wpa_rsn, 22);
 +    memcpy(plain + 22, kde, 8);
++    plain[28] = wpa.gtk_id ? wpa.gtk_id : 1;
 +    memcpy(plain + 30, wpa.gtk, 16);
 +    plain[46] = 0xdd;
 +    wrap(plain, 6, wrapped);
@@ -6574,6 +9011,7 @@ index 0000000..9df0658
 +                   (const uint8_t *)ap->ssid, strlen(ap->ssid), 4096, wpa.pmk, 32, &error_abort);
 +    qemu_guest_getrandom_nofail(wpa.anonce, sizeof(wpa.anonce));
 +    qemu_guest_getrandom_nofail(wpa.gtk, sizeof(wpa.gtk));
++    wpa.gtk_id = s->wifi_rekey ? 1 : 0;
 +    send_1(s);
 +}
 +
@@ -6593,7 +9031,7 @@ index 0000000..9df0658
 +    }
 +    if (wpa.state == WPA_SENT_1) {
 +        make_ptk(wpa.pmk, wpa.ap, station, wpa.anonce, key + AT_NONCE, wpa.ptk);
-+    } else if (wpa.state != WPA_SENT_3) {
++    } else if (wpa.state != WPA_SENT_3 && !(wpa.renewing && !(info & KEY_PAIRWISE))) {
 +        return;
 +    }
 +    if (!mic_holds(wpa.ptk, key, length)) {
@@ -6603,8 +9041,16 @@ index 0000000..9df0658
 +    if (wpa.state == WPA_SENT_1) {
 +        wpa.resends = 0;
 +        send_3(s);
++    } else if (wpa.renewing) {
++        memcpy(wpa.gtk, wpa.next_gtk, sizeof(wpa.gtk));
++        wpa.gtk_id = 3 - wpa.gtk_id;
++        wpa.group_pn = 0;
++        wpa.renewing = wpa.deaf = false;
++        wpa.gtk_since = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
++        say("the group's key is renewed");
 +    } else if (info & KEY_SECURE) {
 +        wpa.state = WPA_OPEN;
++        wpa.gtk_since = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
 +        say("the station has its keys");
 +    }
 +}
@@ -6632,7 +9078,29 @@ index 0000000..9df0658
 +
 +bool esp32_wpa_to_station(Esp32WifiState *s, mac80211_frame *frame)
 +{
-+    return wpa.state == WPA_OFF || (wpa.state == WPA_OPEN && protect(frame, ++wpa.sent_pn));
++    if (wpa.state != WPA_OPEN) {
++        return wpa.state == WPA_OFF;
++    }
++    if (wpa.gtk_id == 0 || !(frame->destination_address[0] & 1)) {
++        return protect(frame, ++wpa.sent_pn, 0);
++    }
++    /* A MAC decrypts by what its driver gave it: a broadcast under a key that
++     * is not there is lost, as the driver that kept the old one finds. Where
++     * this never saw a key in the MAC's registers, it cannot say. */
++    if (key_held(wpa.gtk)) {
++        if (!wpa.keys_seen) {
++            say("the station's MAC holds the group's key");
++        }
++        wpa.keys_seen = true;
++        wpa.deaf = false;
++    } else if (wpa.keys_seen) {
++        if (!wpa.deaf) {
++            say("a broadcast is lost: the station's MAC does not hold the group's key");
++        }
++        wpa.deaf = true;
++        return false;
++    }
++    return protect(frame, ++wpa.group_pn, wpa.gtk_id);
 +}
 +
 +/* --- the host's side as a station of the guest's access point --------------- */
@@ -6750,11 +9218,30 @@ index 0000000..9df0658
 +
 +bool esp32_wpa_sta_to_ap(mac80211_frame *frame)
 +{
-+    return !sta.secure || (sta.open && protect(frame, ++sta.sent_pn));
++    return !sta.secure || (sta.open && protect(frame, ++sta.sent_pn, 0));
 +}
 +
 +void esp32_wpa_tick(Esp32WifiState *s)
 +{
++    const int64_t now = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
++
++    if (wpa.state == WPA_OPEN && s->wifi_rekey) {
++        if (!wpa.renewing && now - wpa.gtk_since >= s->wifi_rekey * NANOSECONDS_PER_SECOND) {
++            wpa.renewing = true;
++            wpa.resends = 0;
++            qemu_guest_getrandom_nofail(wpa.next_gtk, sizeof(wpa.next_gtk));
++            send_group(s);
++        } else if (wpa.renewing && now - wpa.last_sent >= RESEND_NS) {
++            if (++wpa.resends > RESENDS) {
++                say("the station does not take the group's new key, and is put off");
++                esp32_wpa_stop(s);
++                Esp32_WLAN_put_off(s);
++                return;
++            }
++            send_group(s);
++        }
++        return;
++    }
 +    if ((wpa.state != WPA_SENT_1 && wpa.state != WPA_SENT_3) ||
 +        qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) - wpa.last_sent < RESEND_NS) {
 +        return;
@@ -6774,10 +9261,10 @@ index 0000000..9df0658
 +}
 diff --git a/hw/misc/esp32_wpa.h b/hw/misc/esp32_wpa.h
 new file mode 100644
-index 0000000..7645df7
+index 0000000..8612c39
 --- /dev/null
 +++ b/hw/misc/esp32_wpa.h
-@@ -0,0 +1,54 @@
+@@ -0,0 +1,58 @@
 +/*
 + * The access point's side of WPA2-Personal, for the Wi-Fi the ESP32 models
 + * have (esp32_wpa.c).
@@ -6790,6 +9277,10 @@ index 0000000..7645df7
 +
 +/* The RSN element the access point announces, 22 bytes with its header. */
 +extern const uint8_t esp32_wpa_rsn[22];
++
++/* The registers a chip's MAC holds its keys in, whose driver puts them there:
++ * one a machine. */
++void esp32_wpa_key_table(const void *registers, size_t size);
 +
 +/* The password of `ap`, or NULL for an open one. */
 +const char *esp32_wpa_password(Esp32WifiState *s, const access_point_info *ap);
@@ -7131,18 +9622,19 @@ index 1879b5c..c02ce68 100644
      sysbus_init_mmio(sbd, &s->iomem);
  }
 diff --git a/hw/misc/esp32c3_rtc_cntl.c b/hw/misc/esp32c3_rtc_cntl.c
-index 14c045c..c977305 100644
+index 14c045c..09b1386 100644
 --- a/hw/misc/esp32c3_rtc_cntl.c
 +++ b/hw/misc/esp32c3_rtc_cntl.c
-@@ -17,6 +17,7 @@
+@@ -17,6 +17,8 @@
  #include "hw/irq.h"
  #include "hw/qdev-properties.h"
  #include "hw/misc/esp32c3_rtc_cntl.h"
 +#include "qemu/timer.h"
++#include "hw/core/esp_slow_clock.h"
  
  
  #define RTCCNTL_DEBUG     0
-@@ -36,11 +37,216 @@ static void esp32c3_reset_request(void *opaque, int n, int level)
+@@ -36,11 +38,216 @@ static void esp32c3_reset_request(void *opaque, int n, int level)
  }
  
  
@@ -7160,7 +9652,7 @@ index 14c045c..c977305 100644
 +
 +static uint64_t rtc_now(ESP32C3RtcCntlState *s)
 +{
-+    return muldiv64(qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) - s->time_base_ns, ESP_RC_SLOW_FREQ,
++    return muldiv64(qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) - s->time_base_ns, esp_slow_clock(ESP_RC_SLOW_FREQ),
 +                    NANOSECONDS_PER_SECOND);
 +}
 +
@@ -7221,7 +9713,7 @@ index 14c045c..c977305 100644
 +    if ((wakers = rtc_wakers(s)) == 0) {
 +        if ((s->wakeup_state >> 15) & WAKE_TIMER) {
 +            timer_mod(s->wake_timer, s->time_base_ns +
-+                      muldiv64(rtc_alarm(s) + 1, NANOSECONDS_PER_SECOND, ESP_RC_SLOW_FREQ));
++                      muldiv64(rtc_alarm(s) + 1, NANOSECONDS_PER_SECOND, esp_slow_clock(ESP_RC_SLOW_FREQ)));
 +        }
 +        return;
 +    }
@@ -7359,7 +9851,7 @@ index 14c045c..c977305 100644
      switch(addr) {
          case A_RTC_CNTL_RTC_OPTIONS0:
              r = s->options0;
-@@ -79,6 +285,9 @@ static void esp32c3_rtc_cntl_write(void* opaque, hwaddr addr, uint64_t value, un
+@@ -79,6 +286,9 @@ static void esp32c3_rtc_cntl_write(void* opaque, hwaddr addr, uint64_t value, un
      ESP32C3RtcCntlState *s = ESP32C3_RTC_CNTL(opaque);
      const uint32_t c_value = value;
  
@@ -7369,7 +9861,7 @@ index 14c045c..c977305 100644
      switch(addr) {
          case A_RTC_CNTL_RTC_OPTIONS0:
              CLEAR_BIT(value, R_RTC_CNTL_RTC_OPTIONS0_SW_SYS_RST_SHIFT);
-@@ -129,7 +338,11 @@ static void esp32c3_rtc_cntl_reset_hold(Object *obj, ResetType type)
+@@ -129,7 +339,11 @@ static void esp32c3_rtc_cntl_reset_hold(Object *obj, ResetType type)
      ESP32C3RtcCntlState *s = ESP32C3_RTC_CNTL(obj);
      s->options0 = 0;
  
@@ -7381,7 +9873,7 @@ index 14c045c..c977305 100644
          s->reason = ESP32C3_POWERON_RESET;
          first_boot = false;
      }
-@@ -154,6 +367,9 @@ static void esp32c3_rtc_cntl_init(Object *obj)
+@@ -154,6 +368,9 @@ static void esp32c3_rtc_cntl_init(Object *obj)
      memory_region_init_io(&s->iomem, obj, &esp_rtc_cntl_ops, s,
                            TYPE_ESP32C3_RTC_CNTL, ESP32C3_RTC_CNTL_IO_SIZE);
      sysbus_init_mmio(sbd, &s->iomem);
@@ -7989,10 +10481,18 @@ index c6bbc3d..a038c1c 100644
  
  static void i2c_ana_write_value(ESP32C6I2cAnaMstState *s, uint32_t ctrl)
 diff --git a/hw/misc/esp32c6_lp.c b/hw/misc/esp32c6_lp.c
-index 5e70bcb..adb1b12 100644
+index 5e70bcb..a1ab8f8 100644
 --- a/hw/misc/esp32c6_lp.c
 +++ b/hw/misc/esp32c6_lp.c
-@@ -33,6 +33,8 @@ REG32(LP_TIMER_COUNTER_HI, 0x0C18)
+@@ -15,6 +15,7 @@
+ #include "hw/registerfields.h"
+ #include "hw/irq.h"
+ #include "hw/misc/esp32c6_lp.h"
++#include "hw/core/esp_slow_clock.h"
+ 
+ /* ======================================================================
+  * ESP32-C6 LP register layout
+@@ -33,6 +34,8 @@ REG32(LP_TIMER_COUNTER_HI, 0x0C18)
  /* LP AON sub-block: 0x1000 - 0x10FF */
  REG32(LP_AON_STORE0,         0x1000)
  REG32(LP_AON_STORE4,         0x1010)
@@ -8001,7 +10501,7 @@ index 5e70bcb..adb1b12 100644
  REG32(LP_AON_CPUCORE0_CFG,   0x1038)
      FIELD(LP_AON_CPUCORE0_CFG, CPU_CORE0_SW_RESET, 28, 1)
  
-@@ -40,14 +42,6 @@ REG32(LP_AON_CPUCORE0_CFG,   0x1038)
+@@ -40,14 +43,6 @@ REG32(LP_AON_CPUCORE0_CFG,   0x1038)
  #define LP_RTC_I2C_BASE  0x1800
  #define LP_RTC_I2C_END   0x1900
  
@@ -8016,7 +10516,7 @@ index 5e70bcb..adb1b12 100644
  static void esp32c6_lp_reset_request(void *opaque, int n, int level)
  {
      ESP32C6LpState *s = ESP32C6_LP(opaque);
-@@ -58,10 +52,203 @@ static void esp32c6_lp_reset_request(void *opaque, int n, int level)
+@@ -58,10 +53,203 @@ static void esp32c6_lp_reset_request(void *opaque, int n, int level)
      }
  }
  
@@ -8038,7 +10538,7 @@ index 5e70bcb..adb1b12 100644
 +/* The slow clock, at the rate the timer group's calibration measures. */
 +static uint64_t lp_now(void)
 +{
-+    return muldiv64(qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL), ESP_RC_SLOW_FREQ, NANOSECONDS_PER_SECOND);
++    return muldiv64(qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL), esp_slow_clock(ESP_RC_SLOW_FREQ), NANOSECONDS_PER_SECOND);
 +}
 +
 +/* The first alarm: the CPU's; the second is the LP core's, which is not here. */
@@ -8095,7 +10595,7 @@ index 5e70bcb..adb1b12 100644
 +    }
 +    if ((wakers = lp_wakers(s)) == 0) {
 +        if ((s->wakeup_cntl[2] & WAKE_TIMER) && (s->alarm[1] & BIT(31))) {
-+            timer_mod(s->wake_timer, muldiv64(lp_alarm(s) + 1, NANOSECONDS_PER_SECOND, ESP_RC_SLOW_FREQ));
++            timer_mod(s->wake_timer, muldiv64(lp_alarm(s) + 1, NANOSECONDS_PER_SECOND, esp_slow_clock(ESP_RC_SLOW_FREQ)));
 +        }
 +        return;
 +    }
@@ -8220,7 +10720,7 @@ index 5e70bcb..adb1b12 100644
      switch (addr) {
      case A_LP_CLKRST_RESET_CAUSE:
          return s->reset_reason;
-@@ -90,11 +277,20 @@ static void esp32c6_lp_write(void *opaque, hwaddr addr, uint64_t value,
+@@ -90,11 +278,20 @@ static void esp32c6_lp_write(void *opaque, hwaddr addr, uint64_t value,
  {
      ESP32C6LpState *s = ESP32C6_LP(opaque);
  
@@ -8243,7 +10743,7 @@ index 5e70bcb..adb1b12 100644
          }
          break;
  
-@@ -123,6 +319,9 @@ static void esp32c6_lp_reset_hold(Object *obj, ResetType type)
+@@ -123,6 +320,9 @@ static void esp32c6_lp_reset_hold(Object *obj, ResetType type)
      static bool first_boot = true;
      ESP32C6LpState *s = ESP32C6_LP(obj);
  
@@ -8253,7 +10753,7 @@ index 5e70bcb..adb1b12 100644
      if (first_boot) {
          s->reset_reason = ESP32C6_CHIP_POWER_ON;
          /* Value expected by IDF early-boot code */
-@@ -144,6 +343,9 @@ static void esp32c6_lp_init(Object *obj)
+@@ -144,6 +344,9 @@ static void esp32c6_lp_init(Object *obj)
      sysbus_init_mmio(sbd, &s->iomem);
      qdev_init_gpio_in(DEVICE(s), esp32c6_lp_reset_request, ESP32C6_RESET_REASON_MAX);
      qdev_init_gpio_out_named(DEVICE(s), &s->cpu_reset, ESP32C6_LP_RESET_GPIO, 1);
@@ -8522,10 +11022,10 @@ index 3501197..8a9b37a 100644
  static uint64_t esp32c6_spi_mem_read(void *opaque, hwaddr addr, unsigned int size)
 diff --git a/hw/misc/esp32c6_wifi.c b/hw/misc/esp32c6_wifi.c
 new file mode 100644
-index 0000000..44a0738
+index 0000000..ad0faab
 --- /dev/null
 +++ b/hw/misc/esp32c6_wifi.c
-@@ -0,0 +1,300 @@
+@@ -0,0 +1,302 @@
 +/*
 + * esp32c6_wifi.c -- the ESP32-C6's WiFi MAC, at 0x600a4000: its interrupts,
 + * its ring of receive descriptors and its send queues, joined to the access
@@ -8549,6 +11049,7 @@ index 0000000..44a0738
 +#include "hw/irq.h"
 +#include "hw/misc/esp32c6_wifi.h"
 +#include "esp32_wlan_packet.h"
++#include "esp32_wpa.h"
 +
 +enum {
 +    ADDRESS0 = 0x05c,           /* interface i's own, 8 bytes apart; bit 16 of the second word: valid */
@@ -8801,6 +11302,7 @@ index 0000000..44a0738
 +    memory_region_init_io(&s->iomem, OBJECT(dev), &esp32c6_wifi_ops, dev, TYPE_ESP32C6_WIFI, ESP32C6_WIFI_SIZE);
 +    sysbus_init_mmio(SYS_BUS_DEVICE(dev), &s->iomem);
 +    sysbus_init_irq(SYS_BUS_DEVICE(dev), &s->irq);
++    esp32_wpa_key_table(ESP32C6_WIFI(dev)->regs, sizeof(ESP32C6_WIFI(dev)->regs));
 +    Esp32_WLAN_setup_ap(dev, s);
 +}
 +
@@ -8989,11 +11491,37 @@ index ef75966..e58887e 100644
  
      sysbus_init_mmio(sbd, &s->iomem);
  }
+diff --git a/hw/misc/esp32s3_rng.c b/hw/misc/esp32s3_rng.c
+index c4fed3d..cffeedd 100644
+--- a/hw/misc/esp32s3_rng.c
++++ b/hw/misc/esp32s3_rng.c
+@@ -25,8 +25,16 @@ static uint64_t esp32s3_rng_read(void *opaque, hwaddr addr, unsigned int size)
+     return r;
+ }
+ 
++/* The register is read-only. A firmware run wild writes anywhere, and with
++ * nothing here to take it the emulator ended by a call to nowhere. */
++static void esp32s3_rng_write(void *opaque, hwaddr addr, uint64_t value, unsigned int size)
++{
++    qemu_log_mask(LOG_GUEST_ERROR, "esp32s3: the random number register written\n");
++}
++
+ static const MemoryRegionOps esp32s3_rng_ops = {
+     .read =  esp32s3_rng_read,
++    .write = esp32s3_rng_write,
+     .endianness = DEVICE_LITTLE_ENDIAN,
+ };
+ 
 diff --git a/hw/misc/esp32s3_rtc_cntl.c b/hw/misc/esp32s3_rtc_cntl.c
-index 76076c7..b076c01 100644
+index 76076c7..8c701cb 100644
 --- a/hw/misc/esp32s3_rtc_cntl.c
 +++ b/hw/misc/esp32s3_rtc_cntl.c
-@@ -24,10 +24,251 @@
+@@ -20,14 +20,256 @@
+ #include "hw/qdev-properties.h"
+ #include "hw/misc/esp32s3_reg.h"
+ #include "hw/misc/esp32s3_rtc_cntl.h"
++#include "hw/core/esp_slow_clock.h"
+ 
  static void esp32s3_rtc_update_cpu_stall(Esp32s3RtcCntlState* s);
  static void esp32s3_rtc_update_clk(Esp32s3RtcCntlState* s);
  
@@ -9245,7 +11773,7 @@ index 76076c7..b076c01 100644
      switch (addr) {
      case A_RTC_CNTL_OPTIONS0:
          r = s->options0_reg;
-@@ -80,6 +321,10 @@ static void esp32s3_rtc_cntl_write(void *opaque, hwaddr addr, uint64_t value,
+@@ -80,6 +322,10 @@ static void esp32s3_rtc_cntl_write(void *opaque, hwaddr addr, uint64_t value,
                                   unsigned int size)
  {
      Esp32s3RtcCntlState *s = ESP32S3_RTC_CNTL(opaque);
@@ -9256,7 +11784,7 @@ index 76076c7..b076c01 100644
      switch (addr) {
      case A_RTC_CNTL_OPTIONS0:
          if (value & R_RTC_CNTL_OPTIONS0_SW_SYS_RESET_MASK) {
-@@ -104,9 +349,8 @@ static void esp32s3_rtc_cntl_write(void *opaque, hwaddr addr, uint64_t value,
+@@ -104,9 +350,8 @@ static void esp32s3_rtc_cntl_write(void *opaque, hwaddr addr, uint64_t value,
  
      case A_RTC_CNTL_TIME_UPDATE:
          if (value & R_RTC_CNTL_TIME_UPDATE_UPDATE_MASK) {
@@ -9268,7 +11796,7 @@ index 76076c7..b076c01 100644
          }
          break;
  
-@@ -155,8 +399,8 @@ static void esp32s3_rtc_update_cpu_stall(Esp32s3RtcCntlState* s)
+@@ -155,8 +400,8 @@ static void esp32s3_rtc_update_cpu_stall(Esp32s3RtcCntlState* s)
  
      const uint32_t stall_magic_val = 0x86;
  
@@ -9279,18 +11807,18 @@ index 76076c7..b076c01 100644
  
      qemu_set_irq(s->cpu_stall_req[0], s->cpu_stall_state[0]);
      qemu_set_irq(s->cpu_stall_req[1], s->cpu_stall_state[1]);
-@@ -164,7 +408,9 @@ static void esp32s3_rtc_update_cpu_stall(Esp32s3RtcCntlState* s)
+@@ -164,7 +409,9 @@ static void esp32s3_rtc_update_cpu_stall(Esp32s3RtcCntlState* s)
  
  static void esp32s3_rtc_update_clk(Esp32s3RtcCntlState* s)
  {
 -    const uint32_t slowclk_freq[] = {150000, 32768, 8000000/256};
 +    /* The first at what the timer group's calibration measures, so that a
 +     * sleep is as long as was asked. */
-+    const uint32_t slowclk_freq[] = {ESP_RC_SLOW_FREQ, 32768, 8000000/256};
++    const uint32_t slowclk_freq[] = {esp_slow_clock(ESP_RC_SLOW_FREQ), 32768, 8000000/256};
      const uint32_t fastclk_freq[] = {s->xtal_apb_freq / 4, 8000000};
      s->rtc_slowclk_freq = slowclk_freq[s->rtc_slowclk];
      s->rtc_fastclk_freq = fastclk_freq[s->rtc_fastclk];
-@@ -181,7 +427,12 @@ static void esp32s3_rtc_cntl_reset_hold(Object *obj, ResetType type)
+@@ -181,7 +428,12 @@ static void esp32s3_rtc_cntl_reset_hold(Object *obj, ResetType type)
  {
      Esp32s3RtcCntlState *s = ESP32S3_RTC_CNTL(obj);
  
@@ -9304,7 +11832,7 @@ index 76076c7..b076c01 100644
  }
  
  static void esp32s3_rtc_cntl_realize(DeviceState *dev, Error **errp)
-@@ -196,7 +447,11 @@ static void esp32s3_rtc_cntl_init(Object *obj)
+@@ -196,7 +448,11 @@ static void esp32s3_rtc_cntl_init(Object *obj)
      memory_region_init_io(&s->iomem, obj, &esp32s3_rtc_cntl_ops, s,
                            TYPE_ESP32S3_RTC_CNTL, ESP32S3_RTC_CNTL_SIZE);
      sysbus_init_mmio(sbd, &s->iomem);
@@ -9318,10 +11846,10 @@ index 76076c7..b076c01 100644
      qdev_init_gpio_out_named(DEVICE(sbd), &s->cpu_stall_req[0], ESP32S3_RTC_CPU_STALL_GPIO, ESP32S3_CPU_COUNT);
 diff --git a/hw/misc/esp32s3_wifi.c b/hw/misc/esp32s3_wifi.c
 new file mode 100644
-index 0000000..a93aaf1
+index 0000000..444726d
 --- /dev/null
 +++ b/hw/misc/esp32s3_wifi.c
-@@ -0,0 +1,349 @@
+@@ -0,0 +1,351 @@
 +/*
 + * esp32s3_wifi.c -- the ESP32-S3's WiFi: its MAC at 0x60033000, joined to the
 + * access point of esp32_wifi_ap.c as the ESP32's, C3's, C6's and ESP8266's are,
@@ -9344,6 +11872,7 @@ index 0000000..a93aaf1
 +#include "hw/irq.h"
 +#include "hw/misc/esp32s3_wifi.h"
 +#include "esp32_wlan_packet.h"
++#include "esp32_wpa.h"
 +
 +/* --- the MAC -------------------------------------------------------------------------- */
 +
@@ -9551,6 +12080,7 @@ index 0000000..a93aaf1
 +    memory_region_init_io(&s->iomem, OBJECT(dev), &mac_ops, dev, TYPE_ESP32S3_WIFI, ESP32S3_MAC_SIZE);
 +    sysbus_init_mmio(SYS_BUS_DEVICE(dev), &s->iomem);
 +    sysbus_init_irq(SYS_BUS_DEVICE(dev), &s->irq);
++    esp32_wpa_key_table(ESP32S3_WIFI(dev)->regs, sizeof(ESP32S3_WIFI(dev)->regs));
 +    Esp32_WLAN_setup_ap(dev, s);
 +}
 +
@@ -9673,10 +12203,10 @@ index 0000000..a93aaf1
 +DEFINE_TYPES(esp32s3_wifi_types)
 diff --git a/hw/misc/esp8266_wifi.c b/hw/misc/esp8266_wifi.c
 new file mode 100644
-index 0000000..0b4e95b
+index 0000000..5322b34
 --- /dev/null
 +++ b/hw/misc/esp8266_wifi.c
-@@ -0,0 +1,335 @@
+@@ -0,0 +1,337 @@
 +/*
 + * esp8266_wifi.c -- the ESP8266's WiFi MAC, at 0x3ff20000: its interrupts, its
 + * ring of receive descriptors and its send queues, joined to the access point
@@ -9701,6 +12231,7 @@ index 0000000..0b4e95b
 +#include "hw/irq.h"
 +#include "hw/misc/esp8266_wifi.h"
 +#include "esp32_wlan_packet.h"
++#include "esp32_wpa.h"
 +
 +enum {
 +    RX_CONTROL = 0x0004,        /* bit 31: receiving */
@@ -9987,6 +12518,7 @@ index 0000000..0b4e95b
 +    memory_region_init_io(&s->iomem, OBJECT(dev), &esp8266_wifi_ops, dev, TYPE_ESP8266_WIFI, ESP8266_WIFI_SIZE);
 +    sysbus_init_mmio(SYS_BUS_DEVICE(dev), &s->iomem);
 +    sysbus_init_irq(SYS_BUS_DEVICE(dev), &s->irq);
++    esp32_wpa_key_table(ESP8266_WIFI(dev)->regs, sizeof(ESP8266_WIFI(dev)->regs));
 +    Esp32_WLAN_setup_ap(dev, s);
 +}
 +
@@ -12283,10 +14815,10 @@ index f3a824c..68cc1ad 100644
  
  
 diff --git a/hw/riscv/esp32c3_clk.c b/hw/riscv/esp32c3_clk.c
-index a3346cf..1021e05 100644
+index a3346cf..aa88839 100644
 --- a/hw/riscv/esp32c3_clk.c
 +++ b/hw/riscv/esp32c3_clk.c
-@@ -13,6 +13,8 @@
+@@ -13,12 +13,15 @@
  #include "qemu/timer.h"
  #include "qapi/error.h"
  #include "qemu/error-report.h"
@@ -12295,7 +14827,28 @@ index a3346cf..1021e05 100644
  #include "hw/hw.h"
  #include "hw/sysbus.h"
  #include "hw/irq.h"
-@@ -59,6 +61,12 @@ static uint64_t esp32c3_clock_read(void *opaque, hwaddr addr, unsigned int size)
+ #include "hw/qdev-properties.h"
+ #include "hw/riscv/esp32c3_clk.h"
+ #include "hw/riscv/esp32c3_clk_defs.h"
++#include "hw/core/esp_slow_clock.h"
+ 
+ 
+ #define CLOCK_DEBUG      0
+@@ -47,6 +50,13 @@ static uint32_t esp32c3_clock_get_ext_dev_enc_dec_ctrl(ESP32C3ClockState *s)
+     return s->sys_ext_dev_enc_dec_ctrl;
+ }
+ 
++/* The bus clock its timers count by, as the register has it. */
++static void esp32c3_clock_apb(ESP32C3ClockState *s)
++{
++    esp_apb_clock_set(esp_apb_clock_of(FIELD_EX32(s->sysclk, SYSTEM_SYSCLK_CONF, SOC_CLK_SEL),
++                                       FIELD_EX32(s->sysclk, SYSTEM_SYSCLK_CONF, PRE_DIV_CNT)));
++}
++
+ static uint64_t esp32c3_clock_read(void *opaque, hwaddr addr, unsigned int size)
+ {
+     ESP32C3ClockState *s = ESP32C3_CLOCK(opaque);
+@@ -59,6 +69,12 @@ static uint64_t esp32c3_clock_read(void *opaque, hwaddr addr, unsigned int size)
          case A_SYSTEM_SYSCLK_CONF:
              r = s->sysclk;
              break;
@@ -12308,7 +14861,7 @@ index a3346cf..1021e05 100644
          case A_SYSTEM_BT_LPCK_DIV_INT:
              r = s->bt_lpck_div_int;
              break;
-@@ -95,6 +103,28 @@ static void esp32c3_clock_write(void *opaque, hwaddr addr, uint64_t value,
+@@ -95,6 +111,29 @@ static void esp32c3_clock_write(void *opaque, hwaddr addr, uint64_t value,
          case A_SYSTEM_CPU_INTR_FROM_CPU_3:
              esp32c3_write_cpu_intr(s, (addr - A_SYSTEM_CPU_INTR_FROM_CPU_0) / sizeof(uint32_t), value);
              break;
@@ -12319,6 +14872,7 @@ index a3346cf..1021e05 100644
 +            break;
 +        case A_SYSTEM_SYSCLK_CONF:
 +            s->sysclk = (s->sysclk & ~0xfffu) | (value & 0xfff);
++            esp32c3_clock_apb(s);
 +            break;
 +        case A_SYSTEM_RTC_FASTMEM_CONFIG:
 +            s->rtc_mem_conf = value & ~BIT(31);
@@ -12337,6 +14891,18 @@ index a3346cf..1021e05 100644
          case A_SYSTEM_EXTERNAL_DEVICE_ENCRYPT_DECRYPT_CONTROL:
              s->sys_ext_dev_enc_dec_ctrl = value;
              break;
+@@ -123,9 +162,10 @@ static void esp32c3_clock_reset_hold(Object *obj, ResetType type)
+     ESP32C3ClockState *s = ESP32C3_CLOCK(obj);
+     /* On board reset, set the proper clocks and dividers */
+     s->sysclk = ( 1 << R_SYSTEM_SYSCLK_CONF_PRE_DIV_CNT_SHIFT) |
+-                (ESP32C3_CLK_SEL_PLL << R_SYSTEM_SYSCLK_CONF_SOC_CLK_SEL_SHIFT) |
++                (ESP32C3_CLK_SEL_XTAL << R_SYSTEM_SYSCLK_CONF_SOC_CLK_SEL_SHIFT) |
+                 (40 << R_SYSTEM_SYSCLK_CONF_CLK_XTAL_FREQ_SHIFT) |
+                 ( 1 << R_SYSTEM_SYSCLK_CONF_CLK_DIV_EN_SHIFT);
++    esp32c3_clock_apb(s);
+ 
+     /* Divider for PLL clock and APB  frequency */
+     s->cpuperconf = (ESP32C3_PERIOD_SEL_80 << R_SYSTEM_CPU_PER_CONF_CPUPERIOD_SEL_SHIFT) |
 diff --git a/hw/riscv/esp32c6.c b/hw/riscv/esp32c6.c
 index d6b493b..f429d01 100644
 --- a/hw/riscv/esp32c6.c
@@ -13194,10 +15760,27 @@ index 4c12114..7c40ec1 100644
  system_ss.add(when: 'CONFIG_BCM2835_SPI', if_true: files('bcm2835_spi.c'))
  system_ss.add(when: 'CONFIG_PNV_SPI', if_true: files('pnv_spi.c'))
 diff --git a/hw/timer/esp32_timg.c b/hw/timer/esp32_timg.c
-index f0f0d64..99fa127 100644
+index f0f0d64..69d1aba 100644
 --- a/hw/timer/esp32_timg.c
 +++ b/hw/timer/esp32_timg.c
-@@ -486,6 +486,30 @@ static void esp32_timg_timer_update_alarm(Esp32TimgTimerState *ts, uint64_t ns_n
+@@ -20,6 +20,7 @@
+ #include "hw/registerfields.h"
+ #include "hw/boards.h"
+ #include "hw/timer/esp32_timg.h"
++#include "hw/core/esp_slow_clock.h"
+ 
+ 
+ #define TIMG_REGFILE_SIZE 0x100
+@@ -329,7 +330,7 @@ static void esp32_timg_do_calibration(Esp32TimgState* s)
+ {
+     uint32_t cal_clk_freq;
+     if (s->rtc_cal_clk_sel == ESP32_TIMG_CAL_RTC_MUX) {
+-        cal_clk_freq = s->rtc_slow_freq_hz;
++        cal_clk_freq = esp_slow_clock(s->rtc_slow_freq_hz);
+     } else if (s->rtc_cal_clk_sel == ESP32_TIMG_CAL_32K_XTAL) {
+         cal_clk_freq = 32768;
+     } else {
+@@ -486,6 +487,30 @@ static void esp32_timg_timer_update_alarm(Esp32TimgTimerState *ts, uint64_t ns_n
      timer_mod_anticipate_ns(&ts->alarm_timer, ns_now + ns_to_alarm);
  }
  
@@ -13266,10 +15849,38 @@ index 11b2db5..2ca2f0b 100644
  }
  
 diff --git a/hw/timer/esp_timg.c b/hw/timer/esp_timg.c
-index f36eaab..4d39f45 100644
+index f36eaab..277833b 100644
 --- a/hw/timer/esp_timg.c
 +++ b/hw/timer/esp_timg.c
-@@ -153,6 +153,30 @@ static void esp_timg_rtc_cali_check_timeout(ESPTimgState *s, uint32_t value)
+@@ -19,6 +19,7 @@
+ #include "hw/registerfields.h"
+ #include "hw/boards.h"
+ #include "hw/timer/esp_timg.h"
++#include "hw/core/esp_slow_clock.h"
+ 
+ #define TIMG_DEBUG      0
+ #define TIMG_WARNING    0
+@@ -85,7 +86,7 @@ static void esp_virtual_counter_reset(ESPVirtualCounter* counter)
+     timer_del(&counter->timer);
+     counter->base = 0;
+     counter->value = 0;
+-    counter->frequency = ESP_APB_CLK; // Hz
++    counter->frequency = esp_apb_clock(); // Hz
+ }
+ 
+ 
+@@ -112,6 +113,10 @@ static void esp_timg_rtc_cali_update(ESPTimgState *s, uint32_t value)
+                         ? s->cali_osc_freq[clk]
+                         : (clk < ARRAY_SIZE(default_osc_freq) ? default_osc_freq[clk] : 0);
+ 
++        if (clk == ESP_TIMG_CALI_RC_SLOW_CLK) {
++            freq = esp_slow_clock(freq);
++        }
++
+         /* And the counter that should be reached by this clock */
+         const uint32_t max_count = FIELD_EX32(value, TIMG_RTCCALICFG, MAX);
+ 
+@@ -153,13 +158,37 @@ static void esp_timg_rtc_cali_check_timeout(ESPTimgState *s, uint32_t value)
   * Functions related to Watchdog
   */
  
@@ -13300,7 +15911,24 @@ index f36eaab..4d39f45 100644
  static inline uint64_t esp_wdt_ext_clk_frequency(ESPWdtState* wdt)
  {
      ESPTimgState *s = container_of(wdt, ESPTimgState, wdt);
-@@ -696,16 +720,25 @@ static void esp_timg_write(void *opaque, hwaddr addr,
+     uint32_t xtal = s->xtal_freq ? s->xtal_freq : ESP_XTAL_CLK;
+     const bool use_xtal = s->wdt_clk_is_xtal ||
+         FIELD_EX32(wdt->config0, TIMG_WDTCONFIG0, USE_XTAL);
+-    return use_xtal ? xtal : ESP_APB_CLK;
++    return use_xtal ? xtal : esp_apb_clock();
+ }
+ 
+ static inline bool esp_wdt_is_writable(ESPWdtState* wdt)
+@@ -439,7 +468,7 @@ static uint64_t esp_t0_frequency(ESPTimgState* s, uint32_t config)
+         divider = 2;
+     }
+     const uint32_t xtal = s->xtal_freq ? s->xtal_freq : ESP_XTAL_CLK;
+-    const uint64_t clk = FIELD_EX32(config, TIMG_T0CONFIG, USE_XTAL) ? xtal : ESP_APB_CLK;
++    const uint64_t clk = FIELD_EX32(config, TIMG_T0CONFIG, USE_XTAL) ? xtal : esp_apb_clock();
+     return clk / divider;
+ }
+ 
+@@ -696,16 +725,25 @@ static void esp_timg_write(void *opaque, hwaddr addr,
  
          /* Watchdog related registers */
          case A_TIMG_WDTCONFIG0:
@@ -13327,7 +15955,53 @@ index f36eaab..4d39f45 100644
              break;
          case A_TIMG_WDTFEED:
              esp_wdt_feed(&s->wdt);
-@@ -835,6 +868,7 @@ static void esp_timg_init(Object *obj)
+@@ -774,6 +812,45 @@ static const MemoryRegionOps esp_timg_ops = {
+ };
+ 
+ 
++/* A counter at another rate from now, what it counted and its alarm kept: as
++ * many ticks away as they were. */
++static void esp_virtual_counter_rate(ESPVirtualCounter *counter, uint32_t frequency)
++{
++    const uint32_t former = counter->frequency;
++
++    if (frequency == former || frequency == 0) {
++        return;
++    }
++    if (former != 0 && timer_pending(&counter->timer)) {
++        const int64_t now = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
++        const int64_t left = MAX(timer_expire_time_ns(&counter->timer) - now, 0);
++
++        timer_mod_ns(&counter->timer, now + muldiv64(left, former, frequency));
++    }
++    counter->frequency = frequency;
++}
++
++static void esp_timg_apb_changed(Notifier *who, void *data)
++{
++    ESPTimgState *s = container_of(who, ESPTimgState, apb);
++    ESPT0State *timers[2] = { &s->t0, &s->t1 };
++
++    if (s->asleep_ns != 0) {
++        return;
++    }
++    if (s->wdt.counter.frequency != 0) {
++        esp_virtual_counter_update(&s->wdt.counter);
++    }
++    esp_virtual_counter_rate(&s->wdt.counter, esp_wdt_ext_clk_frequency(&s->wdt) / s->wdt.prescaler);
++    /* A C3 has no second. */
++    for (int i = 0; i < (ESP_TIMG_GET_CLASS(s)->m_has_t1 ? 2 : 1); i++) {
++        if (timers[i]->config & R_TIMG_T0CONFIG_EN_MASK) {
++            esp_t0_update_counter(timers[i]);
++        }
++        esp_virtual_counter_rate(&timers[i]->counter, esp_t0_frequency(s, timers[i]->config));
++    }
++}
++
+ static void esp_timg_reset_hold(Object *obj, ResetType type)
+ {
+     ESPTimgState *s = ESP_TIMG(obj);
+@@ -835,6 +912,7 @@ static void esp_timg_init(Object *obj)
  
      /* Watchdog initialization */
      s->wdt.wkey = ESP_WDT_DEFAULT_WKEY;
@@ -13335,6 +16009,15 @@ index f36eaab..4d39f45 100644
      qdev_init_gpio_out_named(DEVICE(sbd), &s->wdt.reset_irq, ESP_WDT_IRQ_RESET, 1);
      qdev_init_gpio_out_named(DEVICE(sbd), &s->wdt.interrupt_irq, ESP_WDT_IRQ_INTERRUPT, 1);
      timer_init_ns(esp_virtual_counter_get_timer(&s->wdt.counter), QEMU_CLOCK_VIRTUAL, esp_wdt_cb, &s->wdt);
+@@ -851,6 +929,8 @@ static void esp_timg_init(Object *obj)
+ 
+     /* Set the initial values for the internal fields */
+     esp_timg_reset_hold(obj, RESET_TYPE_COLD);
++    s->apb.notify = esp_timg_apb_changed;
++    esp_apb_clock_watch(&s->apb);
+ }
+ 
+ static Property esp_timg_properties[] = {
 diff --git a/hw/xtensa/Kconfig b/hw/xtensa/Kconfig
 index 5866207..eef1567 100644
 --- a/hw/xtensa/Kconfig
@@ -14186,10 +16869,32 @@ index 5a60acf..8afb9ee 100644
  
  static const TypeInfo esp32s3_info = {
 diff --git a/hw/xtensa/esp32s3_clk.c b/hw/xtensa/esp32s3_clk.c
-index 97ddd1e..3314152 100644
+index 97ddd1e..e2f026b 100644
 --- a/hw/xtensa/esp32s3_clk.c
 +++ b/hw/xtensa/esp32s3_clk.c
-@@ -103,6 +103,16 @@ static void esp32s3_clock_write(void *opaque, hwaddr addr, uint64_t value,
+@@ -19,6 +19,7 @@
+ #include "hw/qdev-properties.h"
+ #include "hw/xtensa/esp32s3_clk.h"
+ #include "hw/xtensa/esp32s3_clk_defs.h"
++#include "hw/core/esp_slow_clock.h"
+ 
+ #define CLOCK_DEBUG      0
+ #define CLOCK_WARNING    0
+@@ -46,6 +47,13 @@ static uint32_t esp32s3_clock_get_ext_dev_enc_dec_ctrl(ESP32S3ClockState *s)
+     return s->sys_ext_dev_enc_dec_ctrl;
+ }
+ 
++/* The bus clock its timers count by, as the register has it. */
++static void esp32s3_clock_apb(ESP32S3ClockState *s)
++{
++    esp_apb_clock_set(esp_apb_clock_of(FIELD_EX32(s->sysclk, SYSTEM_SYSCLK_CONF, SOC_CLK_SEL),
++                                       FIELD_EX32(s->sysclk, SYSTEM_SYSCLK_CONF, PRE_DIV_CNT)));
++}
++
+ static uint64_t esp32s3_clock_read(void *opaque, hwaddr addr, unsigned int size)
+ {
+     ESP32S3ClockState *s = ESP32S3_CLOCK(opaque);
+@@ -103,6 +111,17 @@ static void esp32s3_clock_write(void *opaque, hwaddr addr, uint64_t value,
          case A_SYSTEM_EXTERNAL_DEVICE_ENCRYPT_DECRYPT_CONTROL:
              s->sys_ext_dev_enc_dec_ctrl = value;
              break;
@@ -14202,10 +16907,23 @@ index 97ddd1e..3314152 100644
 +        case A_SYSTEM_SYSCLK_CONF:
 +            s->sysclk = (value & ~R_SYSTEM_SYSCLK_CONF_CLK_XTAL_FREQ_MASK) |
 +                        (s->sysclk & R_SYSTEM_SYSCLK_CONF_CLK_XTAL_FREQ_MASK);
++            esp32s3_clock_apb(s);
 +            break;
          case A_SYSTEM_BT_LPCK_DIV_INT:
              s->bt_lpck_div_int = value & 0xFFF;   /* 12-bit divider */
              break;
+@@ -128,9 +147,10 @@ static void esp32s3_clock_reset_hold(Object *obj, ResetType type)
+     ESP32S3ClockState *s = ESP32S3_CLOCK(obj);
+     /* On board reset, set the proper clocks and dividers */
+     s->sysclk = ( 1 << R_SYSTEM_SYSCLK_CONF_PRE_DIV_CNT_SHIFT) |
+-                (ESP32S3_CLK_SEL_PLL << R_SYSTEM_SYSCLK_CONF_SOC_CLK_SEL_SHIFT) |
++                (ESP32S3_CLK_SEL_XTAL << R_SYSTEM_SYSCLK_CONF_SOC_CLK_SEL_SHIFT) |
+                 (40 << R_SYSTEM_SYSCLK_CONF_CLK_XTAL_FREQ_SHIFT) |
+                 ( 1 << R_SYSTEM_SYSCLK_CONF_CLK_DIV_EN_SHIFT);
++    esp32s3_clock_apb(s);
+ 
+     /* Divider for PLL clock and APB  frequency */
+     s->cpuperconf = (ESP32S3_PERIOD_SEL_80 << R_SYSTEM_CPU_PER_CONF_CPUPERIOD_SEL_SHIFT) |
 diff --git a/hw/xtensa/esp8266.c b/hw/xtensa/esp8266.c
 new file mode 100644
 index 0000000..d335612
@@ -15684,6 +18402,32 @@ index c1deccb..366252b 100644
  xtensa_ss.add(when: 'CONFIG_XTENSA_ESP32S3', if_true: files(
    'esp32s3_clk.c',
    'esp32s3_intc.c',
+diff --git a/include/hw/arm/stm32_flash.h b/include/hw/arm/stm32_flash.h
+new file mode 100644
+index 0000000..2f9a36d
+--- /dev/null
++++ b/include/hw/arm/stm32_flash.h
+@@ -0,0 +1,20 @@
++/*
++ * stm32_flash.h -- the internal flash of an STM32F1 or L4 and the controller
++ * that programs and erases it, for hull.
++ *
++ * This code is licensed under the GPL version 2 or later, as QEMU's is.
++ */
++#pragma once
++
++#include "exec/memory.h"
++
++/* The machine's property "boot0", the pin of that name as each reset finds it:
++ * on, the chip starts in its system memory, whose boot loader takes a program
++ * over USART1 (stm32_loader_rom.c), and else in its flash. */
++void stm32_boot0_property(ObjectClass *machine);
++
++/* `size` bytes at 0x08000000 and at 0, their controller at 0x40022000, its
++ * interrupt `irq`; an L4's where `l4`, else an F1's of 1K pages. Its bytes are
++ * the image's of `-drive if=mtd` where there is one, and else what -kernel
++ * loads, once: a reset leaves what the firmware wrote. */
++void stm32_flash_create(MemoryRegion *system, uint32_t size, bool l4, qemu_irq irq);
 diff --git a/include/hw/block/flash_busy.h b/include/hw/block/flash_busy.h
 new file mode 100644
 index 0000000..4f85ebc
@@ -15947,6 +18691,39 @@ index e49532e..adeec9b 100644
 +REG32(ESP32C6_UART_TOUT_CONF, 0x64)
 +    FIELD(ESP32C6_UART_TOUT_CONF, RX_TOUT_EN, 0, 1)
 +    FIELD(ESP32C6_UART_TOUT_CONF, RX_TOUT_THRHD, 2, 10)
+diff --git a/include/hw/core/esp_slow_clock.h b/include/hw/core/esp_slow_clock.h
+new file mode 100644
+index 0000000..339b625
+--- /dev/null
++++ b/include/hw/core/esp_slow_clock.h
+@@ -0,0 +1,27 @@
++/*
++ * esp_slow_clock.h -- an Espressif chip's slow RC oscillator at other than
++ * its nominal rate, for hull. The machine's property "slow-clock" is what
++ * percentage of it: each chip's differs, and with its temperature, so a
++ * firmware measures it by the timer group's calibration or keeps wrong time.
++ * And the APB clock, which a C3's or S3's firmware moves with its CPU's.
++ *
++ * This code is licensed under the GPL version 2 or later, as QEMU's is.
++ */
++#pragma once
++
++#include "qemu/notify.h"
++#include "qom/object.h"
++
++/* What an oscillator of `nominal` Hz runs at. */
++uint32_t esp_slow_clock(uint32_t nominal);
++
++void esp_slow_clock_property(ObjectClass *machine);
++
++/* The APB clock in Hz, 80 MHz until a chip's clock tree says other, and who is
++ * told when it has. */
++uint32_t esp_apb_clock(void);
++void esp_apb_clock_set(uint32_t hz);
++void esp_apb_clock_watch(Notifier *who);
++
++/* What SYSCLK_CONF's SOC_CLK_SEL and PRE_DIV_CNT make of it on a C3 or S3. */
++uint32_t esp_apb_clock_of(uint32_t select, uint32_t divider);
 diff --git a/include/hw/dma/esp32c3_gdma.h b/include/hw/dma/esp32c3_gdma.h
 index 7960355..99c09d4 100644
 --- a/include/hw/dma/esp32c3_gdma.h
@@ -16296,10 +19073,10 @@ index 32c240e..34693fb 100644
  REG32(RTC_CNTL_STORE7, 0xbc)
 diff --git a/include/hw/misc/esp32_wifi.h b/include/hw/misc/esp32_wifi.h
 new file mode 100644
-index 0000000..89344dc
+index 0000000..d71f785
 --- /dev/null
 +++ b/include/hw/misc/esp32_wifi.h
-@@ -0,0 +1,167 @@
+@@ -0,0 +1,171 @@
 +#pragma once
 +
 +#include "hw/hw.h"
@@ -16365,6 +19142,9 @@ index 0000000..89344dc
 +    char *wifi_password;
 +    /* What the host's side joins the guest's own access point by. */
 +    char *station_password;
++    /* The access point renews its group's key each so many seconds, 0 for
++     * never. */
++    uint32_t wifi_rekey;
 +
 +} Esp32WifiState;
 +
@@ -16378,6 +19158,7 @@ index 0000000..89344dc
 +void Esp32_WLAN_class_init(ObjectClass *klass);
 +void Esp32_sendFrame(Esp32WifiState *s, struct mac80211_frame *frame,int length, int signal_strength);
 +void Esp32_WLAN_frame_delivered(Esp32WifiState *s);
++void Esp32_WLAN_put_off(Esp32WifiState *s);
 +
 +REG32(WIFI_BSSID_ADDR_FST_0, 0x000);
 +REG32(WIFI_BSSID_ADDR_SND_0, 0x004);
@@ -17124,10 +19905,18 @@ index d8e2955..86d460a 100644
  
  
 diff --git a/include/hw/timer/esp_timg.h b/include/hw/timer/esp_timg.h
-index 2e8de0b..6c04aac 100644
+index 2e8de0b..d6fc5ba 100644
 --- a/include/hw/timer/esp_timg.h
 +++ b/include/hw/timer/esp_timg.h
-@@ -116,6 +116,7 @@ typedef struct ESPWdtState {
+@@ -9,6 +9,7 @@
+  */
+ #pragma once
+ 
++#include "qemu/notify.h"
+ #include "hw/hw.h"
+ #include "hw/registerfields.h"
+ #include "hw/sysbus.h"
+@@ -116,6 +117,7 @@ typedef struct ESPWdtState {
      ESPVirtualCounter counter;
      qemu_irq reset_irq;
      qemu_irq interrupt_irq;
@@ -17135,7 +19924,7 @@ index 2e8de0b..6c04aac 100644
  } ESPWdtState;
  
  
-@@ -173,13 +174,25 @@ typedef struct ESPTimgState {
+@@ -173,13 +175,26 @@ typedef struct ESPTimgState {
       * Non-zero entries override the default (C3-compatible) mapping.
       */
      uint32_t cali_osc_freq[8];
@@ -17144,6 +19933,7 @@ index 2e8de0b..6c04aac 100644
 +     * go, -1 for one not running. */
 +    int64_t asleep_ns;
 +    int64_t left_ns[2];
++    Notifier apb;       /* the APB clock runs at another rate */
  } ESPTimgState;
  
 +/* The chip goes to sleep, or is awake again: the group's clock is stopped
@@ -17191,6 +19981,200 @@ index 2493bd6..efba13d 100644
  
      DWCSDMMCState sdmmc;
      DeviceState *eth;
+diff --git a/target/avr/cpu.c b/target/avr/cpu.c
+index 3132842..daba4c2 100644
+--- a/target/avr/cpu.c
++++ b/target/avr/cpu.c
+@@ -285,6 +285,7 @@ static void avr_avr5_initfn(Object *obj)
+     set_avr_feature(env, AVR_FEATURE_JMP_CALL);
+     set_avr_feature(env, AVR_FEATURE_LPMX);
+     set_avr_feature(env, AVR_FEATURE_MOVW);
++    set_avr_feature(env, AVR_FEATURE_SPM);
+     set_avr_feature(env, AVR_FEATURE_MUL);
+ }
+ 
+@@ -316,6 +317,7 @@ static void avr_avr51_initfn(Object *obj)
+     set_avr_feature(env, AVR_FEATURE_JMP_CALL);
+     set_avr_feature(env, AVR_FEATURE_LPMX);
+     set_avr_feature(env, AVR_FEATURE_MOVW);
++    set_avr_feature(env, AVR_FEATURE_SPM);
+     set_avr_feature(env, AVR_FEATURE_MUL);
+ }
+ 
+@@ -346,6 +348,7 @@ static void avr_avr6_initfn(Object *obj)
+     set_avr_feature(env, AVR_FEATURE_JMP_CALL);
+     set_avr_feature(env, AVR_FEATURE_LPMX);
+     set_avr_feature(env, AVR_FEATURE_MOVW);
++    set_avr_feature(env, AVR_FEATURE_SPM);
+     set_avr_feature(env, AVR_FEATURE_MUL);
+ }
+ 
+diff --git a/target/avr/cpu.h b/target/avr/cpu.h
+index 4725535..d4d4031 100644
+--- a/target/avr/cpu.h
++++ b/target/avr/cpu.h
+@@ -244,4 +244,13 @@ bool avr_cpu_tlb_fill(CPUState *cs, vaddr address, int size,
+ 
+ #include "exec/cpu-all.h"
+ 
++/* What a board's own parts do of an instruction. */
++typedef struct AVRParts {
++    void *opaque;
++    void (*spm)(void *opaque, uint32_t pc, uint32_t z, uint16_t word);
++    void (*wdr)(void *opaque);
++} AVRParts;
++
++extern AVRParts avr_parts;
++
+ #endif /* QEMU_AVR_CPU_H */
+diff --git a/target/avr/helper.c b/target/avr/helper.c
+index 345708a..a73ec07 100644
+--- a/target/avr/helper.c
++++ b/target/avr/helper.c
+@@ -19,6 +19,7 @@
+  */
+ 
+ #include "qemu/osdep.h"
++#include "qemu/main-loop.h"
+ #include "qemu/log.h"
+ #include "qemu/error-report.h"
+ #include "cpu.h"
+@@ -199,7 +200,24 @@ void helper_break(CPUAVRState *env)
+ 
+ void helper_wdr(CPUAVRState *env)
+ {
+-    qemu_log_mask(LOG_UNIMP, "WDG reset (not implemented)\n");
++    if (avr_parts.wdr) {
++        avr_parts.wdr(avr_parts.opaque);
++    } else {
++        qemu_log_mask(LOG_UNIMP, "WDG reset (not implemented)\n");
++    }
++}
++
++AVRParts avr_parts;
++
++/* SPM, at byte address `pc`: R1:R0 to the page RAMPZ:Z names, as the board's
++ * flash controller does it (hw/avr/atmega_parts.c). */
++void helper_spm(CPUAVRState *env, uint32_t pc)
++{
++    if (avr_parts.spm) {
++        bql_lock();
++        avr_parts.spm(avr_parts.opaque, pc, env->rampZ | env->r[31] << 8 | env->r[30], env->r[1] << 8 | env->r[0]);
++        bql_unlock();
++    }
+ }
+ 
+ /*
+diff --git a/target/avr/helper.h b/target/avr/helper.h
+index 4d02e64..c701d05 100644
+--- a/target/avr/helper.h
++++ b/target/avr/helper.h
+@@ -19,6 +19,7 @@
+  */
+ 
+ DEF_HELPER_1(wdr, void, env)
++DEF_HELPER_2(spm, void, env, i32)
+ DEF_HELPER_1(debug, noreturn, env)
+ DEF_HELPER_1(break, noreturn, env)
+ DEF_HELPER_1(sleep, noreturn, env)
+diff --git a/target/avr/translate.c b/target/avr/translate.c
+index 2d51892..d577491 100644
+--- a/target/avr/translate.c
++++ b/target/avr/translate.c
+@@ -1294,6 +1294,7 @@ static bool trans_SBIC(DisasContext *ctx, arg_SBIC *a)
+     TCGv data = tcg_temp_new_i32();
+     TCGv port = tcg_constant_i32(a->reg);
+ 
++    translator_io_start(&ctx->base);
+     gen_helper_inb(data, tcg_env, port);
+     tcg_gen_andi_tl(data, data, 1 << a->bit);
+     ctx->skip_cond = TCG_COND_EQ;
+@@ -1312,6 +1313,7 @@ static bool trans_SBIS(DisasContext *ctx, arg_SBIS *a)
+     TCGv data = tcg_temp_new_i32();
+     TCGv port = tcg_constant_i32(a->reg);
+ 
++    translator_io_start(&ctx->base);
+     gen_helper_inb(data, tcg_env, port);
+     tcg_gen_andi_tl(data, data, 1 << a->bit);
+     ctx->skip_cond = TCG_COND_NE;
+@@ -1493,6 +1495,7 @@ static TCGv gen_get_zaddr(void)
+ static void gen_data_store(DisasContext *ctx, TCGv data, TCGv addr)
+ {
+     if (ctx->base.tb->flags & TB_FLAGS_FULL_ACCESS) {
++        translator_io_start(&ctx->base);
+         gen_helper_fullwr(tcg_env, data, addr);
+     } else {
+         tcg_gen_qemu_st_tl(data, addr, MMU_DATA_IDX, MO_UB);
+@@ -1502,6 +1505,7 @@ static void gen_data_store(DisasContext *ctx, TCGv data, TCGv addr)
+ static void gen_data_load(DisasContext *ctx, TCGv data, TCGv addr)
+ {
+     if (ctx->base.tb->flags & TB_FLAGS_FULL_ACCESS) {
++        translator_io_start(&ctx->base);
+         gen_helper_fullrd(data, tcg_env, addr);
+     } else {
+         tcg_gen_qemu_ld_tl(data, addr, MMU_DATA_IDX, MO_UB);
+@@ -2102,11 +2106,13 @@ static bool trans_ELPMX(DisasContext *ctx, arg_ELPMX *a)
+  */
+ static bool trans_SPM(DisasContext *ctx, arg_SPM *a)
+ {
+-    /* TODO */
+     if (!avr_have_feature(ctx, AVR_FEATURE_SPM)) {
+         return true;
+     }
+-
++    translator_io_start(&ctx->base);
++    gen_helper_spm(tcg_env, tcg_constant_i32((ctx->npc - 1) * 2));
++    /* The code after it may be what it wrote. */
++    ctx->base.is_jmp = DISAS_TOO_MANY;
+     return true;
+ }
+ 
+@@ -2129,6 +2135,7 @@ static bool trans_IN(DisasContext *ctx, arg_IN *a)
+     TCGv Rd = cpu_r[a->rd];
+     TCGv port = tcg_constant_i32(a->imm);
+ 
++    translator_io_start(&ctx->base);
+     gen_helper_inb(Rd, tcg_env, port);
+     return true;
+ }
+@@ -2142,6 +2149,7 @@ static bool trans_OUT(DisasContext *ctx, arg_OUT *a)
+     TCGv Rd = cpu_r[a->rd];
+     TCGv port = tcg_constant_i32(a->imm);
+ 
++    translator_io_start(&ctx->base);
+     gen_helper_outb(tcg_env, port, Rd);
+     return true;
+ }
+@@ -2410,8 +2418,10 @@ static bool trans_SBI(DisasContext *ctx, arg_SBI *a)
+     TCGv data = tcg_temp_new_i32();
+     TCGv port = tcg_constant_i32(a->reg);
+ 
++    translator_io_start(&ctx->base);
+     gen_helper_inb(data, tcg_env, port);
+     tcg_gen_ori_tl(data, data, 1 << a->bit);
++    translator_io_start(&ctx->base);
+     gen_helper_outb(tcg_env, port, data);
+     return true;
+ }
+@@ -2425,8 +2435,10 @@ static bool trans_CBI(DisasContext *ctx, arg_CBI *a)
+     TCGv data = tcg_temp_new_i32();
+     TCGv port = tcg_constant_i32(a->reg);
+ 
++    translator_io_start(&ctx->base);
+     gen_helper_inb(data, tcg_env, port);
+     tcg_gen_andi_tl(data, data, ~(1 << a->bit));
++    translator_io_start(&ctx->base);
+     gen_helper_outb(tcg_env, port, data);
+     return true;
+ }
+@@ -2588,6 +2600,7 @@ static bool trans_SLEEP(DisasContext *ctx, arg_SLEEP *a)
+  */
+ static bool trans_WDR(DisasContext *ctx, arg_WDR *a)
+ {
++    translator_io_start(&ctx->base);
+     gen_helper_wdr(tcg_env);
+ 
+     return true;
 diff --git a/target/xtensa/translate.c b/target/xtensa/translate.c
 index b511e86..ecb29c6 100644
 --- a/target/xtensa/translate.c

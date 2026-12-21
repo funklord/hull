@@ -1,3 +1,21 @@
+hull (0.90-055) unstable; urgency=medium
+
+  * STM32VLDISCOVERY and B-L475E-IOT01A: their own flash programmed, erased
+    and cut as ST's controller does it, and a serial loader by AN3155,
+    (boot0 true), `hull exec ID -- boot0 off`.
+  * Arduinos: the EEPROM, timers 0 and 2, the ports, the watchdog, SPM and why
+    the chip was reset; a reset restarts the program.
+  * An arm64 PC's UEFI variables cut at a write, (power_cut N), or damaged.
+  * An image: that is an ELF is started on a bare PC, by multiboot or PVH, or
+    on a bare arm64 one; (append ...) with it.
+  * ESP boards: (slow_clock PERCENT); a WPA2 access point that renews its
+    group's key, (wifi (rekey SECONDS)); the C3 and S3 start on their crystal;
+    a write to the random number register no longer ends the emulator.
+  * `hull stop` of a board sends its (stop (byte N)) until it is answered.
+  * Two Android emulators started at once no longer share a console port.
+
+ -- Nabeel Sowan <nabeel@vibes.se>  Mon, 21 Dec 2026 17:35:14 +0100
+
 hull (0.90-054) unstable; urgency=medium
 
   * A number after a name in /etc/hull/users is what all that user's

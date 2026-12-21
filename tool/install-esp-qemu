@@ -12,7 +12,8 @@ if [ -z "$release" ] || [ ! -d "$release/qemu" ]; then
 	exit 1
 fi
 mkdir -p "$release/hull/bin"
-for file in build/qemu-system-xtensa build-riscv/qemu-system-riscv32; do
+for file in build/qemu-system-xtensa build-riscv/qemu-system-riscv32 build-arm/qemu-system-aarch64 \
+	build-avr/qemu-system-avr; do
 	name=$(basename "$file")
 	# Beside and renamed: a machine may be running the one there.
 	install -s -m 0755 "$from/$file" "$release/hull/bin/$name.new"

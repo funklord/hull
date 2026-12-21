@@ -288,6 +288,8 @@ BOARD_ARM_LD ?= $(firstword $(foreach l,ld.lld ld.lld-19,$(shell command -v $(l)
 SDCC         ?= sdcc
 BOARD_AVR  := $(if $(shell command -v $(BOARD_AVR_CC) 2>/dev/null),$(BUILD_DIR)/test/board-fw/echo_avr.elf)
 BOARD_ARM  := $(if $(and $(shell command -v $(BOARD_ARM_CC) 2>/dev/null),$(BOARD_ARM_LD)),$(BUILD_DIR)/test/board-fw/echo_stm32.elf)
+BOARD_PARTS := $(if $(BOARD_AVR),$(BUILD_DIR)/test/board-fw/parts_avr.elf)
+BOARD_FLASH := $(if $(BOARD_ARM),$(BUILD_DIR)/test/board-fw/flash_f1.elf $(BUILD_DIR)/test/board-fw/flash_l4.elf)
 BOARD_8051 := $(if $(shell command -v $(SDCC) 2>/dev/null),$(BUILD_DIR)/test/board-fw/echo_8051.ihx)
 LM3S_NETS   = nat wire-a wire-b
 BOARD_LM3S := $(if $(BOARD_ARM),$(foreach b,lm3s mps2,$(foreach w,$(LM3S_NETS),$(BUILD_DIR)/test/board-fw/$(b)-net-$(w).elf)) \
@@ -330,7 +332,8 @@ ESP_NET_wire-b = -DIP=0x0a4d0002u -DPEER=0x0a4d0001u -DMAC=0x02u
 BOARD_ESP  += $(if $(ESP_RV_OK),$(foreach w,$(ESP_NETS),$(BUILD_DIR)/test/board-fw/esp32c3-net-$(w).flash))
 ESP_ALL     = $(foreach c,$(ESP_RV_CHIPS) $(ESP_XT_CHIPS),$(call esp_name,$(c))) \
               $(foreach w,$(ESP_NETS),esp32c3-net-$(w))
-BOARD_TEST_FILES = $(addprefix $(BUILD_DIR)/test/board-fw/, echo_avr.elf echo_malta.o echo_malta.elf echo_maltael.o echo_maltael.elf echo_stm32.o echo_stm32.elf \
+BOARD_TEST_FILES = $(addprefix $(BUILD_DIR)/test/board-fw/, echo_avr.elf parts_avr.elf echo_malta.o echo_malta.elf echo_maltael.o echo_maltael.elf echo_stm32.o echo_stm32.elf \
+                   flash_f1.o flash_f1.elf flash_f1.bin flash_l4.o flash_l4.elf flash_l4.bin \
                    echo_8051.ihx echo_8051.rel echo_8051.lk echo_8051.map echo_8051.mem \
                    echo_8051.lst echo_8051.rst echo_8051.sym echo_8051.asm \
                    $(foreach n,$(ESP_ALL),$(n).flash $(n).o $(n).elf $(n).bin $(n).s) \
@@ -1821,7 +1824,8 @@ check-line: $(HULL) $(AGENT_BIN) $(PROBE)
 	BUILD_DIR='$(BUILD_DIR)' sh test/line_test.sh '$(HULL)' '$(PROBE)'
 
 check-pc: $(HULL) $(AGENT_BIN) $(PROBE)
-	BUILD_DIR='$(BUILD_DIR)' sh test/pc_test.sh '$(HULL)' '$(PROBE)'
+	BUILD_DIR='$(BUILD_DIR)' LORA_QEMU='$(if $(wildcard $(ESP_QEMU_LORA)),$(abspath $(ESP_QEMU_LORA)))' \
+		sh test/pc_test.sh '$(HULL)' '$(PROBE)'
 
 # An Android phone (project.md section 5.4), by the emulator of the user's
 # own SDK; says so and passes where there is none.
@@ -2162,14 +2166,20 @@ check-usb: $(HULL) $(AGENT_BIN) $(PROBE)
 # Microcontroller boards as pc machines: firmware of test/board's, run on
 # qemu's Uno and STM32VLDISCOVERY, SDCC's s51 and Espressif's qemu's
 # ESP32s, no KVM.
-check-board: $(HULL) $(BOARD_AVR) $(BOARD_ARM) $(BOARD_8051) $(BOARD_ESP) $(BOARD_LM3S) $(BOARD_LORA) $(BOARD_MALTA)
+check-board: $(HULL) $(BOARD_AVR) $(BOARD_ARM) $(BOARD_FLASH) $(BOARD_PARTS) $(BOARD_8051) $(BOARD_ESP) $(BOARD_LM3S) $(BOARD_LORA) $(BOARD_MALTA)
 	BUILD_DIR='$(BUILD_DIR)' LM3S_NET='$(if $(BOARD_LM3S),$(BUILD_DIR)/test/board-fw)' \
+		PARTS_AVR='$(BOARD_PARTS)' \
+		FLASH_FW='$(if $(BOARD_FLASH),$(BUILD_DIR)/test/board-fw)' \
 		LORA_FW='$(if $(BOARD_LORA),$(BUILD_DIR)/test/board-fw)' \
 		LORA_QEMU='$(if $(wildcard $(ESP_QEMU_LORA)),$(abspath $(ESP_QEMU_LORA)))' \
 		MALTA_FW='$(if $(BOARD_MALTA),$(BUILD_DIR)/test/board-fw)' \
 		MALTA_LINUX='$(MALTA_LINUX)' ESP8266_ROM='$(ESP8266_ROM)' \
 		sh test/board_test.sh '$(HULL)' '$(BOARD_AVR)' '$(BOARD_ARM)' \
 		'$(BOARD_8051)' $(strip $(BOARD_ESP))
+
+$(BUILD_DIR)/test/board-fw/parts_avr.elf: test/board/parts_avr.c
+	@mkdir -p '$(@D)'
+	$(BOARD_AVR_CC) -mmcu=atmega328p -Os -Wall -Wextra -Wl,--section-start=.bootloader=0x7e00 -o $@ $<
 
 $(BUILD_DIR)/test/board-fw/echo_avr.elf: test/board/echo_avr.c
 	@mkdir -p '$(@D)'
@@ -2188,6 +2198,17 @@ $(BUILD_DIR)/test/board-fw/echo_stm32.elf: test/board/echo_stm32.c test/board/st
 	$(BOARD_ARM_CC) --target=thumbv7m-none-eabi -mcpu=cortex-m3 -mthumb -ffreestanding -nostdlib \
 		-Os -Wall -Wextra -c -o $(@D)/echo_stm32.o $<
 	$(BOARD_ARM_LD) -T test/board/stm32f100.ld --entry=reset -o $@ $(@D)/echo_stm32.o
+
+# And one that works its flash, for the F100 and the L475, whose flash begins
+# where the F100's does.
+$(BUILD_DIR)/test/board-fw/flash_f1.elf: BOARD_STM32 = -mcpu=cortex-m3
+$(BUILD_DIR)/test/board-fw/flash_l4.elf: BOARD_STM32 = -mcpu=cortex-m4 -mfloat-abi=soft -DL4
+$(BUILD_DIR)/test/board-fw/flash_f1.elf $(BUILD_DIR)/test/board-fw/flash_l4.elf: test/board/flash_stm32.c test/board/stm32f100.ld
+	@mkdir -p '$(@D)'
+	$(BOARD_ARM_CC) --target=thumbv7m-none-eabi $(BOARD_STM32) -mthumb -ffreestanding -nostdlib \
+		-Os -Wall -Wextra -c -o $(@:.elf=.o) $<
+	$(BOARD_ARM_LD) -T test/board/stm32f100.ld --entry=reset -o $@ $(@:.elf=.o)
+	$(BOARD_OBJCOPY) -O binary $@ $(@:.elf=.bin)
 
 # An MPS2 AN385 echoing every byte on both its UARTs, for the console
 # held 8-bit clean and the second UART, `console 2`.
@@ -2267,7 +2288,9 @@ $(BUILD_DIR)/test/board-fw/lora-%.flash: test/board/lora_esp32.c test/board/esp3
 # build's common library would hold both of -- linked beside the Xtensa
 # qemu, where the engine looks for it. Not part
 # of any other target: it fetches the source, about 200 MB, and builds
-# for some minutes.
+# for some minutes. And for Arm, the STM32s' own flash and an arm64 PC's
+# variable store cut and damaged, and for the AVR, the parts of an Arduino
+# qemu leaves out: of the same source, for its one engine of flash faults.
 esp-qemu-lora: $(ESP_QEMU_LORA)
 
 # The files engine/esp-lora.patch adds, reset and removed before it is
@@ -2276,6 +2299,15 @@ ESP_PATCH_NEW = hw/xtensa/esp8266.c \
                 hw/block/w25n.c \
                 hw/i2c/esp_parts.c \
                 hw/display/ssd1306.c \
+                hw/avr/atmega_parts.c \
+                hw/avr/atmega_parts.h \
+                hw/core/esp_slow_clock.c \
+                include/hw/core/esp_slow_clock.h \
+                hw/arm/stm32_flash.c \
+                include/hw/arm/stm32_flash.h \
+                hw/arm/stm32_loader_rom.c \
+                hw/arm/stm32_loader_rom.sh \
+                hw/arm/stm32_loader.h \
                 hw/core/flash_busy.c \
                 hw/core/flash_cut.c \
                 hw/core/flash_fault.c \
@@ -2340,6 +2372,18 @@ $(ESP_QEMU_LORA): engine/esp-lora.patch
 		--enable-gcrypt --disable-werror --disable-docs > configure.log
 	ninja -C '$(BUILD_DIR)/esp-qemu-lora/build-riscv' -j $(ESP_QEMU_JOBS) qemu-system-riscv32
 	ln -sfn ../build-riscv/qemu-system-riscv32 '$(BUILD_DIR)/esp-qemu-lora/build/qemu-system-riscv32'
+	mkdir -p '$(BUILD_DIR)/esp-qemu-lora/build-arm'
+	cd '$(BUILD_DIR)/esp-qemu-lora/build-arm' && test -f build.ninja || ../src/configure \
+		--target-list=aarch64-softmmu --without-default-features --enable-slirp \
+		--enable-gcrypt --disable-werror --disable-docs > configure.log
+	ninja -C '$(BUILD_DIR)/esp-qemu-lora/build-arm' -j $(ESP_QEMU_JOBS) qemu-system-aarch64
+	ln -sfn ../build-arm/qemu-system-aarch64 '$(BUILD_DIR)/esp-qemu-lora/build/qemu-system-aarch64'
+	mkdir -p '$(BUILD_DIR)/esp-qemu-lora/build-avr'
+	cd '$(BUILD_DIR)/esp-qemu-lora/build-avr' && test -f build.ninja || ../src/configure \
+		--target-list=avr-softmmu --without-default-features --enable-slirp \
+		--enable-gcrypt --disable-werror --disable-docs > configure.log
+	ninja -C '$(BUILD_DIR)/esp-qemu-lora/build-avr' -j $(ESP_QEMU_JOBS) qemu-system-avr
+	ln -sfn ../build-avr/qemu-system-avr '$(BUILD_DIR)/esp-qemu-lora/build/qemu-system-avr'
 
 # The patch made again from the checkout, after work in it: every file of
 # ESP_PATCH_NEW named to git first, as `esp-qemu-lora` forgets them, and any
@@ -2387,6 +2431,10 @@ install-esp: $(ESP_QEMU_LORA) $(ESP_RELEASE_DIR)/stamp
 	    '$(DESTDIR)$(HULL_LIBEXEC)/esp-qemu/hull/bin/qemu-system-xtensa'
 	install -D -m 0755 '$(BUILD_DIR)/esp-qemu-lora/build-riscv/qemu-system-riscv32' \
 	    '$(DESTDIR)$(HULL_LIBEXEC)/esp-qemu/hull/bin/qemu-system-riscv32'
+	install -D -m 0755 '$(BUILD_DIR)/esp-qemu-lora/build-arm/qemu-system-aarch64' \
+	    '$(DESTDIR)$(HULL_LIBEXEC)/esp-qemu/hull/bin/qemu-system-aarch64'
+	install -D -m 0755 '$(BUILD_DIR)/esp-qemu-lora/build-avr/qemu-system-avr' \
+	    '$(DESTDIR)$(HULL_LIBEXEC)/esp-qemu/hull/bin/qemu-system-avr'
 	mkdir -p '$(DESTDIR)$(HULL_LIBEXEC)/esp-qemu/qemu/share'
 	cp -R '$(ESP_RELEASE_DIR)/qemu/share/qemu' '$(DESTDIR)$(HULL_LIBEXEC)/esp-qemu/qemu/share/'
 	install -D -m 0644 '$(ESP_RELEASE_DIR)/esp8266-rom.bin' '$(DESTDIR)$(HULL_LIBEXEC)/esp-qemu/esp8266-rom.bin'

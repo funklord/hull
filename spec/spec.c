@@ -782,6 +782,7 @@ static const key wifi_keys[] = {
 	{ .name = "password", .type = STRING, .value = wifi_password },
 	/* What hull's side joins the board's own access point by. */
 	{ .name = "station_password", .type = STRING, .value = wifi_password },
+	{ .name = "rekey", .type = COUNT },
 };
 static const schema wifi = TABLE(wifi_keys);
 
@@ -912,6 +913,8 @@ static const key pc_keys[] = {
 	{ .name = "smc",     .type = STRING, .value = nonempty },
 	{ .name = "nand",    .type = RECORD, .record = &board_nand },
 	{ .name = "stop",    .type = RECORD, .record = &board_stop },
+	{ .name = "boot0",   .type = BOOLEAN },
+	{ .name = "slow_clock", .type = COUNT },
 };
 static const schema pc = TABLE(pc_keys);
 

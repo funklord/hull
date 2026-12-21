@@ -94,6 +94,7 @@
 #define ARM_VARS     "/usr/share/AAVMF/AAVMF_VARS.fd"
 #define SECURE_VARS  "/usr/share/OVMF/OVMF_VARS_4M.ms.fd"
 #define PC_MAX_SEGMENTS 4u
+#define ARM_FLASH    (64L << 20) /* each of the two flash chips of qemu's virt */
 #define PC_MAX_PORTS 32u
 #define LINE_KEPT    256u  /* of the line a board is in the middle of */
 
@@ -208,6 +209,7 @@ struct hull_machine {
 	int             icount;         /* (tuning (pc (icount N))): an instruction is 2^N ns; -1 wall time */
 	char           *wifi_ssid;      /* (tuning (pc (wifi (ssid S) (password P)))): the access */
 	char           *wifi_password;  /* point beside an ESP32, open without a password */
+	long            wifi_rekey;     /* the access point renews its group's key each so many seconds, or 0 */
 	char           *station_password;  /* and what the board's own access point is joined by */
 	int             wifi_given;
 	i2c_part        i2c[I2C_MAX];   /* what a board has on its bus */
@@ -270,6 +272,9 @@ struct hull_machine {
 	pthread_cond_t  power_changed;
 	/* (stop (byte N) (says LINE)): how a board's firmware is stopped, and
 	 * the line its first UART is in the middle of, too long at LINE_KEPT. */
+	char           *kernel;         /* an image: that is a program and no disk, or NULL */
+	long            slow_clock;     /* a chip's slow oscillator, percent of its nominal rate, or 0 */
+	int             boot0;          /* (boot0 true): an STM32 starts in its serial loader */
 	int             stop_byte;      /* or -1 */
 	char           *stop_says;
 	char            said_line[LINE_KEPT];
@@ -525,6 +530,7 @@ static void release(hull_machine *m)
 	free(m->lora);
 	free(m->nand_image);
 	free(m->stop_says);
+	free(m->kernel);
 	free(m->wifi_ssid);
 	free(m->initrd);
 	free(m->append);
@@ -652,19 +658,26 @@ static int esp_lora_emulator(char *out, size_t cap)
 	return access(out, X_OK);
 }
 
-/* The same build's RISC-V qemu, for a C3's or C6's WiFi: beside the
- * Xtensa one HULL_ESP_LORA_QEMU names, as make esp-qemu-lora puts it. */
-static int esp_lora_riscv(char *out, size_t cap)
+/* The same build's qemu for another processor, `name`: beside the Xtensa
+ * one HULL_ESP_LORA_QEMU names, as make esp-qemu-lora puts it. */
+static int esp_lora_beside(const char *name, char *out, size_t cap)
 {
 	char *slash;
 
 	if (esp_lora_emulator(out, cap) != 0)
 		return -1;
 	if ((slash = strrchr(out, '/')) == NULL ||
-	    (size_t)(slash - out) + sizeof "/qemu-system-riscv32" > cap)
+	    (size_t)(slash - out) + 1u + strlen(name) + 1u > cap)
 		return -1;
-	strcpy(slash, "/qemu-system-riscv32");
+	strcpy(slash + 1, name);
 	return access(out, X_OK);
+}
+
+/* An STM32 whose own flash hull's build programs and erases, as ST's
+ * controller does (hw/arm/stm32_flash.c); any other qemu's is read-only. */
+static int is_stm32_flash(const board *b)
+{
+	return b != NULL && (strcmp(b->name, "stm32vldiscovery") == 0 || strcmp(b->name, "b-l475e-iot01a") == 0);
 }
 
 /* Whether (memory ...) says something of a board: a Malta's RAM, or the
@@ -688,13 +701,29 @@ static int esp_chip_card(const hull_machine *m)
 	return m->nic != NULL && (strcmp(m->nic, "wifi") == 0 || strcmp(m->nic, "emac") == 0);
 }
 
+/* An Arduino, whose EEPROM, 8-bit timers, pins, watchdog and SPM are in
+ * hull's build alone (hw/avr/atmega_parts.c), so that is taken where it is. */
+static int is_arduino(const board *b)
+{
+	return b != NULL && strcmp(b->emulator, "qemu-system-avr") == 0;
+}
+
+/* Whether an arm64 PC's variable store, a pflash, is to be cut or damaged,
+ * now or, with a (seed N) alone, by `power_cut N` as it runs: hull's build of
+ * qemu does it and the host's does not. */
+static int arm_pflash_faults(const hull_machine *m)
+{
+	return m->arm64 && (m->power_cut > 0 || m->flash_faults[0] != '\0' || m->seeded);
+}
+
 /* hull's build for any of these boards, where it is there: of the release's
  * own source and more of the chips in it, sleep among it, so it is taken
  * before the release's. */
 static int esp_own_emulator(const board *b, char *out, size_t cap)
 {
-	return strcmp(b->emulator, "qemu-system-riscv32") == 0 ? esp_lora_riscv(out, cap) :
-	       esp_lora_emulator(out, cap);
+	return strcmp(b->emulator, "qemu-system-riscv32") == 0 ? esp_lora_beside("qemu-system-riscv32", out, cap) :
+	       is_stm32_flash(b) ? esp_lora_beside("qemu-system-aarch64", out, cap) :
+	       is_arduino(b) ? esp_lora_beside("qemu-system-avr", out, cap) : esp_lora_emulator(out, cap);
 }
 
 /* The RISC-V chips with a WiFi here, whose efuses are laid out alike. */
@@ -715,7 +744,7 @@ static int esp_wifi_chip(const board *b)
 /* qemu for a board with WiFi: the RISC-V build or the ESP32's. */
 static int esp_wifi_emulator(const board *b, char *out, size_t cap)
 {
-	return esp_riscv_wifi(b) ? esp_lora_riscv(out, cap) : esp_lora_emulator(out, cap);
+	return esp_riscv_wifi(b) ? esp_lora_beside("qemu-system-riscv32", out, cap) : esp_lora_emulator(out, cap);
 }
 
 /*
@@ -991,6 +1020,27 @@ static int esp_wifi_file(hull_machine *m)
  * removing them. */
 static const char *const tpm_files[] = { "tpm2-00.permall", ".lock" };
 
+/* A flash of `size` bytes, erased. */
+static int erased_file(const char *path, long size)
+{
+	char  part[4600];
+	char  ones[65536];
+	FILE *out;
+	int   wrong = 0;
+
+	snprintf(part, sizeof part, "%s.part", path);
+	if ((out = fopen(part, "wbe")) == NULL)
+		return -1;
+	memset(ones, 0xff, sizeof ones);
+	for (long at = 0; at < size && !wrong; at += (long)sizeof ones)
+		wrong = fwrite(ones, 1u, sizeof ones, out) != sizeof ones;
+	if (fclose(out) != 0 || wrong || rename(part, path) != 0) {
+		unlink(part);
+		return -1;
+	}
+	return 0;
+}
+
 /*
  * The firmware's variables and the TPM's state for this run, the machine's
  * identity as its disk is, (state DIR) holding them across runs: a run
@@ -1024,10 +1074,15 @@ static int prepare_state(hull_machine *m)
 		         "SX1276: the hull-esp-qemu package, or `make esp-qemu-lora install-esp-qemu` in hull's source\n");
 		return -1;
 	}
-	if ((m->i2c_count > 0u || m->power_cut > 0 || m->flash_faults[0] != '\0' || m->supply[0] != '\0') && b != NULL &&
+	if ((m->i2c_count > 0u || m->boot0 || m->slow_clock != 0 || m->power_cut > 0 || m->flash_faults[0] != '\0' || m->supply[0] != '\0') && b != NULL &&
 	    esp_own_emulator(b, from, sizeof from) != 0) {
-		snprintf(m->why, sizeof m->why, "(i2c ...) and (power_cut N) need hull's own build of Espressif's qemu: "
+		snprintf(m->why, sizeof m->why, "(i2c ...), (boot0 true), (slow_clock N) and (power_cut N) need hull's own build of Espressif's qemu: "
 		         "the hull-esp-qemu package, or `make esp-qemu-lora install-esp-qemu` in hull's source\n");
+		return -1;
+	}
+	if (arm_pflash_faults(m) && esp_lora_beside("qemu-system-aarch64", from, sizeof from) != 0) {
+		snprintf(m->why, sizeof m->why, "(power_cut N) and (flash ...) of an arm64 PC's variables need hull's own "
+		         "build of qemu: the hull-esp-qemu package, or `make esp-qemu-lora install-esp-qemu` in hull's source\n");
 		return -1;
 	}
 	if (is_esp8266(b) && esp_lora_emulator(from, sizeof from) != 0) {
@@ -1107,7 +1162,14 @@ static int prepare_state(hull_machine *m)
 	}
 	/* The firmware's variables, OVMF_VARS.fd whatever the arch: an arm64
 	 * PC's are AAVMF's, from its empty store where the state holds none. */
-	if (m->secure || m->arm64) {
+	if (m->arm64 && m->kernel != NULL) {
+		snprintf(to, sizeof to, "%s", state_file(m, "pflash1.img"));
+		if (access(to, F_OK) != 0 && erased_file(to, ARM_FLASH) != 0) {
+			snprintf(m->why, sizeof m->why, "the program's flash, pflash1.img, could not be made: %s\n",
+			         strerror(errno));
+			return -1;
+		}
+	} else if (m->secure || m->arm64) {
 		const char *vars = m->arm64 ? ARM_VARS : SECURE_VARS;
 
 		snprintf(to, sizeof to, "%s", state_file(m, "OVMF_VARS.fd"));
@@ -1597,6 +1659,34 @@ static const char *add_image(hull_machine *m, int type, const char *path)
 	return NULL;
 }
 
+/* An image: that is an ELF is a program for the bare machine and no disk,
+ * which begins with no such letters: qemu loads it, by multiboot or PVH on an
+ * x86, and gives it the machine with no firmware's boot before it. */
+static const char *read_kernel(hull_machine *m)
+{
+	uint8_t head[20] = { 0 };
+	FILE   *in;
+	int     machine;
+
+	if (m->media_count != 1u || m->box || is_mac(m->machine_type) || board_named(m->machine_type) != NULL ||
+	    (in = fopen(m->media[0].path, "rbe")) == NULL)
+		return NULL;
+	if (fread(head, 1u, sizeof head, in) != sizeof head || memcmp(head, "\177ELF", 4u) != 0) {
+		fclose(in);
+		return NULL;
+	}
+	fclose(in);
+	machine = head[18] | head[19] << 8;
+	if (m->arm64 ? machine != 183 : machine != 3 && machine != 62)
+		return "the image: is a program of another processor's: an x86's for a PC, or (arch arm64) and an arm64's";
+	m->kernel = strdup(m->media[0].path);
+	free(m->media[0].path);
+	memset(&m->media[0], 0, sizeof m->media[0]);
+	m->media[0].fd = -1;
+	m->media_count = 0u;
+	return m->kernel != NULL ? NULL : "out of memory";
+}
+
 /* `(media (medium (type cdrom) (source ...)))`: NULL, or why it cannot be
  * had. */
 /* (wake lan rtc): what powers the machine on again once its guest has
@@ -2036,7 +2126,7 @@ static int supply_of(const hull_sexpr_doc *doc, const hull_sexpr_form *pc, char 
 /* Whether a power cut within a flash operation can be had of the board. */
 static int flash_cuts(const board *b)
 {
-	return esp_wifi_chip(b);
+	return esp_wifi_chip(b) || is_stm32_flash(b) || is_arduino(b);
 }
 
 /* (tuning (pc (i2c (device ...)))): a board's parts, each at its kind's usual
@@ -2049,7 +2139,7 @@ static const char *read_i2c(hull_machine *m, const hull_sexpr_doc *doc, const hu
 
 	if (!hull_access_find(doc, pc, "i2c", &entry))
 		return NULL;
-	if (!flash_cuts(b))
+	if (!esp_wifi_chip(b))
 		return "(i2c ...) is of a board with an ESP32, C3, C6, S3 or ESP8266";
 	hull_sexpr_child(doc, &entry, &item);
 	while (hull_sexpr_next(doc, &item, &item)) {
@@ -2296,6 +2386,15 @@ static const char *read_plan(hull_machine *m, const hull_sexpr_doc *doc,
 						}
 					}
 				}
+				m->boot0 = hull_access_true(doc, &pc, "boot0");
+				{
+					char *slow = hull_access_value(doc, &pc, "slow_clock");
+
+					m->slow_clock = slow != NULL ? strtol(slow, NULL, 10) : 0;
+					free(slow);
+					if (slow != NULL && (m->slow_clock < 50 || m->slow_clock > 200))
+						return "(slow_clock N) is 50 to 200, a percentage of the oscillator's nominal rate";
+				}
 				{
 					hull_sexpr_form stop;
 
@@ -2358,6 +2457,16 @@ static const char *read_plan(hull_machine *m, const hull_sexpr_doc *doc,
 					m->wifi_password = hull_access_value(doc, &wifi, "password");
 					m->station_password = hull_access_value(doc, &wifi, "station_password");
 					m->wifi_given    = 1;
+					{
+						char *rekey = hull_access_value(doc, &wifi, "rekey");
+
+						m->wifi_rekey = rekey != NULL ? strtol(rekey, NULL, 10) : 0;
+						free(rekey);
+						if (rekey != NULL && (m->wifi_password == NULL || m->wifi_rekey < 1 ||
+						                      m->wifi_rekey > 86400))
+							return "(wifi (rekey N)) is how many seconds, a day's at most, the access point of "
+							       "(password ...) keeps its group's key";
+					}
 					if (m->wifi_password != NULL && m->wifi_ssid == NULL)
 						return "(wifi (password ...)) is of the network (ssid ...) names";
 					/* It is of the WiFi, which it is enough to say once. */
@@ -2381,22 +2490,31 @@ static const char *read_plan(hull_machine *m, const hull_sexpr_doc *doc,
 	}
 	if (m->wifi_given && !esp_wifi_chip(board_named(m->machine_type)))
 		return "(wifi ...) is the access point beside the WiFi of an ESP32, C3, C6, S3 or ESP8266, and this has none";
+	if ((wrong = read_kernel(m)) != NULL)
+		return wrong;
 	{
 		const board *b = board_named(m->machine_type);
 		int          malta = b != NULL && b->chip != NULL && strcmp(b->chip, "malta") == 0;
 
-		if ((m->initrd != NULL || m->append != NULL) && !malta)
-			return "(initrd ...) and (append ...) are a Linux's on a malta, its kernel the image: source";
-		if (m->flash_faults[0] != '\0' && !flash_cuts(b))
-			return "(flash ...) is of an ESP32's, C3's, C6's, S3's or ESP8266's flash";
+		if ((m->initrd != NULL || m->append != NULL) && !malta && m->kernel == NULL)
+			return "(initrd ...) and (append ...) are a Linux's on a malta, its kernel the image: source, or "
+			       "an ELF's on a PC";
+		if (m->flash_faults[0] != '\0' && (!flash_cuts(b) || is_arduino(b)) && !m->arm64)
+			return "(flash ...) is of an ESP32's, C3's, C6's, S3's or ESP8266's flash, an STM32VLDISCOVERY's or "
+			       "B-L475E-IOT01A's own, or an arm64 PC's variables'";
 		if (m->nand && (b == NULL || b->chip == NULL || strcmp(b->chip, "esp32") != 0))
 			return "(nand ...) is a W25N01GV on an ESP32's SPI2, and this board is no ESP32";
-		if (m->supply[0] != '\0' && !flash_cuts(b))
+		if (m->supply[0] != '\0' && !esp_wifi_chip(b))
 			return "(supply ...) is of an ESP32, C3, C6, S3 or ESP8266 board";
+		if (m->slow_clock != 0 && (!esp_wifi_chip(b) || strcmp(b->chip, "esp8266") == 0))
+			return "(slow_clock N) is of an ESP32's, C3's, C6's or S3's slow oscillator";
+		if (m->boot0 && !is_stm32_flash(b))
+			return "(boot0 true) is of an STM32VLDISCOVERY or B-L475E-IOT01A, whose serial loader hull has";
 		if (m->stop_byte >= 0 && b == NULL)
 			return "(stop ...) is a board's; a PC's stop presses its power button";
-		if (m->power_cut > 0 && !flash_cuts(b))
-			return "(power_cut N) is of an ESP32's, C3's, C6's, S3's or ESP8266's flash, and a NAND's in (media ...)";
+		if (m->power_cut > 0 && !flash_cuts(b) && !m->arm64)
+			return "(power_cut N) is of an ESP32's, C3's, C6's, S3's or ESP8266's flash, an STM32VLDISCOVERY's, "
+			       "B-L475E-IOT01A's or Arduino's own, an arm64 PC's variables', and a NAND's in (media ...)";
 		if (m->icount >= 0 && (b == NULL || strcmp(b->emulator, "ucsim_51") == 0))
 			return "(icount N) is the clock of a board on qemu";
 	}
@@ -2553,6 +2671,8 @@ static const char *read_plan(hull_machine *m, const hull_sexpr_doc *doc,
 	for (unsigned i = 0u; m->arm64 && i < m->media_count; i++)
 		if (m->media[i].type == 'f')
 			return "an arm64 PC has no floppy drive: its media are NVMe disks, USB CDs and sticks";
+	if (m->kernel != NULL)
+		return NULL;
 	for (unsigned i = 0u; i < m->media_count; i++)
 		if (m->media[i].type == wanted)
 			return NULL;
@@ -2590,6 +2710,8 @@ static void exec_board(const hull_machine *m, const board *b)
 	char  wifi_file[4500];
 	char  icount[24];
 	char  cut[40];
+	char  slow[40];
+	char  rekey[80];
 	char  faults[1200];
 	char  supply[100];
 	char  seed[24];
@@ -2704,8 +2826,21 @@ static void exec_board(const hull_machine *m, const board *b)
 		argv[n++] = "-chardev";
 		argv[n++] = air;
 	}
+	/* Its flash written as well as read, and an Arduino's parts, where
+	 * hull's build is here. */
+	if ((is_stm32_flash(b) || is_arduino(b)) && esp_own_emulator(b, emulator, sizeof emulator) == 0)
+		argv[0] = emulator;
 	argv[n++] = "-display";
 	argv[n++] = "none";
+	if (m->slow_clock != 0) {
+		snprintf(slow, sizeof slow, "slow-clock=%ld", m->slow_clock);
+		argv[n++] = "-machine";
+		argv[n++] = slow;
+	}
+	if (m->boot0) {
+		argv[n++] = "-machine";
+		argv[n++] = "boot0=on";
+	}
 	if (m->power_cut > 0) {
 		snprintf(cut, sizeof cut, "flash-cut=%ld", m->power_cut);
 		argv[n++] = "-machine";
@@ -2841,6 +2976,12 @@ static void exec_board(const hull_machine *m, const board *b)
 			         run_file(m, "wifi.txt"));
 			argv[n++] = "-global";
 			argv[n++] = wifi_file;
+			if (m->wifi_rekey != 0) {
+				snprintf(rekey, sizeof rekey, "driver=esp32_wifi,property=wifi-rekey,value=%ld",
+				         m->wifi_rekey);
+				argv[n++] = "-global";
+				argv[n++] = rekey;
+			}
 		}
 	} else {
 		argv[n++] = (char *)b->load;
@@ -2927,6 +3068,24 @@ static char *drive_of(const char *head, const medium *d)
 	return option(head, path);
 }
 
+/* The program an image: was, and what it is told and given. */
+static unsigned give_kernel(const hull_machine *m, char **argv, unsigned n)
+{
+	if (m->kernel == NULL)
+		return n;
+	argv[n++] = "-kernel";
+	argv[n++] = m->kernel;
+	if (m->append != NULL) {
+		argv[n++] = "-append";
+		argv[n++] = m->append;
+	}
+	if (m->initrd != NULL) {
+		argv[n++] = "-initrd";
+		argv[n++] = m->initrd;
+	}
+	return n;
+}
+
 /* An arm64 PC: qemu's virt machine, its UEFI AAVMF's in two flash chips,
  * the code read-only and the variables the run's; a virtio GPU where it
  * has a screen, a USB keyboard and tablet on an xHCI that carries its CDs
@@ -2965,6 +3124,24 @@ static void exec_arm_pc(const hull_machine *m)
 	argv[n++] = "-no-user-config";
 	argv[n++] = "-machine";
 	argv[n++] = machine;
+	if (arm_pflash_faults(m)) {
+		static char own[4400];
+		static char faults[64 + sizeof m->flash_faults];
+		static char seed[24];
+
+		if (esp_lora_beside("qemu-system-aarch64", own, sizeof own) != 0)
+			return;
+		argv[0] = own;
+		snprintf(faults, sizeof faults, "flash-cut=%ld%s%s", m->power_cut,
+		         m->flash_faults[0] != '\0' ? ",flash-faults=" : "", m->flash_faults);
+		argv[n++] = "-machine";
+		argv[n++] = faults;
+		if (m->seeded) {
+			snprintf(seed, sizeof seed, "%lu", m->seed);
+			argv[n++] = "-seed";
+			argv[n++] = seed;
+		}
+	}
 	argv[n++] = "-cpu";
 	argv[n++] = strcmp(accel, "kvm") == 0 ? "host" : "max";
 	argv[n++] = "-serial";
@@ -2978,11 +3155,16 @@ static void exec_arm_pc(const hull_machine *m)
 	argv[n++] = "chardev=monitor,mode=control";
 	snprintf(code, sizeof code, "if=pflash,format=raw,unit=0,readonly=on,file=%s", ARM_CODE);
 	snprintf(vars, sizeof vars, "if=pflash,format=raw,unit=1,file=%s",
-	         option("", state_file(m, "OVMF_VARS.fd")));
-	argv[n++] = "-drive";
-	argv[n++] = code;
+	         option("", state_file(m, m->kernel != NULL ? "pflash1.img" : "OVMF_VARS.fd")));
+	/* A program has the machine bare: no firmware, and the second flash
+	 * its own, erased at first. */
+	if (m->kernel == NULL) {
+		argv[n++] = "-drive";
+		argv[n++] = code;
+	}
 	argv[n++] = "-drive";
 	argv[n++] = vars;
+	n = give_kernel(m, argv, n);
 	argv[n++] = "-m";
 	argv[n++] = m->memory != NULL ? m->memory : "1G";
 	if (m->cpus != NULL) {
@@ -3275,6 +3457,7 @@ static void exec_pc(const hull_machine *m)
 		argv[n++] = "-device";
 		argv[n++] = "usb-tablet,bus=pointer.0";
 	}
+	n = give_kernel(m, argv, n);
 	argv[n++] = "-boot";
 	argv[n++] = boot;
 	/* Its saved state, `hull stop --save`'s: the machine carries on from
@@ -4556,39 +4739,49 @@ static void wake_board(hull_machine *m);
 
 /* A board's firmware told to stop, by the byte its spec names, and waited
  * for until it says it has: qemu's end is the power's, and in the middle of
- * a write to its flash it tears it. As pressed_power() returns, but the
- * emulator, which goes on, is the caller's to end where it said so too. */
+ * a write to its flash it tears it. The byte is sent again every ASK_MS, as
+ * a chip loses what comes before its firmware opens the port, a boot's first
+ * half second. As pressed_power() returns, but the emulator, which goes on,
+ * is the caller's to end where it said so too. */
+#define ASK_MS 250
 static int asked_board(hull_machine *m, int timeout_ms)
 {
-	struct timespec end;
-	const uint8_t   byte = (uint8_t)m->stop_byte;
-	char            said[400];
-	int             asked, stopped;
+	const uint8_t byte = (uint8_t)m->stop_byte;
+	char          said[400];
+	int           asked = 0, stopped = 0;
 
 	if (timeout_ms <= 0 || m->stop_byte < 0)
 		return 0;
-	clock_gettime(CLOCK_REALTIME, &end);
-	end.tv_sec += timeout_ms / 1000;
-	end.tv_nsec += timeout_ms % 1000 * 1000000L;
-	if (end.tv_nsec >= 1000000000L) {
-		end.tv_sec++;
-		end.tv_nsec -= 1000000000L;
-	}
-	pthread_mutex_lock(&m->lock);
 	/* What it said of an earlier stop, by hand, is not of this one. */
-	m->said_stopped = 0;
-	asked = !m->done && !m->paused && m->input >= 0 &&
-	        send(m->input, &byte, 1u, MSG_DONTWAIT | MSG_NOSIGNAL) == 1;
-	pthread_mutex_unlock(&m->lock);
-	if (asked)
-		wake_board(m);
 	pthread_mutex_lock(&m->lock);
-	while (asked && !m->done && !m->said_stopped &&
-	       pthread_cond_timedwait(&m->done_cond, &m->lock, &end) != ETIMEDOUT)
-		;
-	stopped = m->said_stopped || m->done;
+	m->said_stopped = 0;
 	pthread_mutex_unlock(&m->lock);
-	if (asked && stopped)
+	for (int left = timeout_ms; left > 0 && !stopped; left -= ASK_MS) {
+		struct timespec until;
+		int             sent;
+
+		clock_gettime(CLOCK_REALTIME, &until);
+		until.tv_nsec += (left < ASK_MS ? left : ASK_MS) * 1000000L;
+		if (until.tv_nsec >= 1000000000L) {
+			until.tv_sec++;
+			until.tv_nsec -= 1000000000L;
+		}
+		pthread_mutex_lock(&m->lock);
+		sent = !m->done && !m->paused && m->input >= 0 &&
+		       send(m->input, &byte, 1u, MSG_DONTWAIT | MSG_NOSIGNAL) == 1;
+		pthread_mutex_unlock(&m->lock);
+		if (!sent && !asked)
+			break;
+		asked = 1;
+		wake_board(m);
+		pthread_mutex_lock(&m->lock);
+		while (!m->done && !m->said_stopped &&
+		       pthread_cond_timedwait(&m->done_cond, &m->lock, &until) != ETIMEDOUT)
+			;
+		stopped = m->said_stopped || m->done;
+		pthread_mutex_unlock(&m->lock);
+	}
+	if (stopped)
 		return 1;
 	snprintf(said, sizeof said, asked ? "a board sent byte %d to stop did not say \"%.200s\" in %d ms; its "
 	         "emulator is ended as it is" : "a board could not be sent byte %d to stop, so \"%.200s\" was not "
@@ -5900,6 +6093,27 @@ static hull_status pc_exec(hull_core *core, hull_machine *m, hull_buf spec, hull
 			free(words[i]);
 		return done == HULL_OK ? said_stream(core, m, said, out, error) : done;
 	}
+	/* `boot0 on|off`: an STM32's pin put so and the chip reset, which looks
+	 * at it then: the serial loader, or what it wrote. */
+	if (words[0] != NULL && strcmp(words[0], "boot0") == 0) {
+		const int    on = words[1] != NULL && strcmp(words[1], "on") == 0;
+		const char  *wrong;
+		hull_status  done = HULL_OK;
+
+		if (!is_stm32_flash(board_named(m->machine_type)))
+			done = fail(error, HULL_ERR_UNSUPPORTED, "`boot0` is of an STM32VLDISCOVERY or B-L475E-IOT01A");
+		else if ((!on && (words[1] == NULL || strcmp(words[1], "off") != 0)) || words[2] != NULL)
+			done = fail(error, HULL_ERR_RUNTIME, "`boot0 on` or `boot0 off`: where the chip starts, reset now");
+		else if ((wrong = qmp(m, on ? "{\"execute\":\"qom-set\",\"arguments\":{\"path\":\"/machine\","
+		                              "\"property\":\"boot0\",\"value\":true}}\n" :
+		                              "{\"execute\":\"qom-set\",\"arguments\":{\"path\":\"/machine\","
+		                              "\"property\":\"boot0\",\"value\":false}}\n")) != NULL ||
+		         (wrong = qmp(m, "{\"execute\":\"system_reset\"}\n")) != NULL)
+			done = fail(error, HULL_ERR_RUNTIME, wrong);
+		for (unsigned i = 0u; i < count; i++)
+			free(words[i]);
+		return done == HULL_OK ? finished_stream(core, m, out, error) : done;
+	}
 	/* `power_cut N`: the power goes in the Nth program or erase of the
 	 * board's flash from now, and comes back. */
 	if (words[0] != NULL && strcmp(words[0], "power_cut") == 0) {
@@ -5911,9 +6125,9 @@ static hull_status pc_exec(hull_core *core, hull_machine *m, hull_buf spec, hull
 
 		snprintf(command, sizeof command, "{\"execute\":\"qom-set\",\"arguments\":{\"path\":"
 		         "\"/machine\",\"property\":\"flash-cut\",\"value\":%ld}}\n", number);
-		if (!flash_cuts(board_named(m->machine_type)))
+		if (!flash_cuts(board_named(m->machine_type)) && !arm_pflash_faults(m))
 			done = fail(error, HULL_ERR_UNSUPPORTED, "`power_cut N` is of the flash of an ESP32, C3, C6, S3 or "
-			            "ESP8266");
+			            "ESP8266, an STM32VLDISCOVERY, B-L475E-IOT01A or Arduino, or an arm64 PC given (tuning (pc (seed N)))");
 		else if (words[1] == NULL || end == words[1] || *end != '\0' || number < 1 || number > 1000000000L ||
 		         words[2] != NULL)
 			done = fail(error, HULL_ERR_RUNTIME, "`power_cut N`: the power goes in the Nth program or erase of "
@@ -6439,6 +6653,12 @@ static const hull_cap_entry entries[] = {
 	  "(image ...) or erased; its ECC correcting a bit in each 528 bytes and saying so; (bad ...) blocks its "
 	  "factory marked, (worn ...) blocks whose erase or program fails, (flips ...) blocks with bits lost "
 	  "while it was off", NULL },
+	{ "pc.slow_clock",  HULL_SUP_EMULATED,
+	  "an Espressif chip's slow oscillator at that percentage of its nominal rate, and the timer group's calibration "
+	  "saying so: a firmware that does not measure it keeps wrong time, as on most chips", NULL },
+	{ "pc.boot0",       HULL_SUP_EMULATED,
+	  "an STM32's BOOT0 pin on: it starts in a serial loader that speaks ST's AN3155 on its USART1 and works its "
+	  "flash by its controller; written from that note, not ST's own", NULL },
 	{ "pc.stop",        HULL_SUP_NATIVE,
 	  "a board's stop sends that byte to its first UART and waits, for the grace, until it says that line; "
 	  "then its emulator is ended", NULL },
