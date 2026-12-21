@@ -95,6 +95,7 @@
 #define SECURE_VARS  "/usr/share/OVMF/OVMF_VARS_4M.ms.fd"
 #define PC_MAX_SEGMENTS 4u
 #define PC_MAX_PORTS 32u
+#define LINE_KEPT    256u  /* of the line a board is in the middle of */
 
 typedef struct medium {
 	int   type;          /* 'c' cdrom, 'd' disk, 'f' floppy */
@@ -267,6 +268,13 @@ struct hull_machine {
 	time_t          alarm;          /* (wake rtc): when, host time; 0 none */
 	time_t          looked;         /* when the reader last asked qemu whether it is off */
 	pthread_cond_t  power_changed;
+	/* (stop (byte N) (says LINE)): how a board's firmware is stopped, and
+	 * the line its first UART is in the middle of, too long at LINE_KEPT. */
+	int             stop_byte;      /* or -1 */
+	char           *stop_says;
+	char            said_line[LINE_KEPT];
+	size_t          said_length;
+	int             said_stopped;   /* under `lock` */
 	pthread_mutex_t lock;
 	pthread_cond_t  done_cond;
 	int             done;
@@ -516,6 +524,7 @@ static void release(hull_machine *m)
 	free(m->nic);
 	free(m->lora);
 	free(m->nand_image);
+	free(m->stop_says);
 	free(m->wifi_ssid);
 	free(m->initrd);
 	free(m->append);
@@ -2287,6 +2296,22 @@ static const char *read_plan(hull_machine *m, const hull_sexpr_doc *doc,
 						}
 					}
 				}
+				{
+					hull_sexpr_form stop;
+
+					if (hull_access_find(doc, &pc, "stop", &stop)) {
+						char *byte = hull_access_value(doc, &stop, "byte");
+						long  value = byte != NULL ? strtol(byte, NULL, 10) : -1;
+
+						free(byte);
+						m->stop_says = hull_access_value(doc, &stop, "says");
+						if (value < 0 || value > 255 || m->stop_says == NULL ||
+						    strlen(m->stop_says) >= LINE_KEPT)
+							return "(stop (byte N) (says LINE)) wants both, N 0 to 255 and "
+							       "LINE under 256 bytes";
+						m->stop_byte = (int)value;
+					}
+				}
 				if (!supply_of(doc, &pc, m->supply, sizeof m->supply))
 					return "(supply ...)'s runaway_percent and ram_percent are 0 to 100";
 				{
@@ -2368,6 +2393,8 @@ static const char *read_plan(hull_machine *m, const hull_sexpr_doc *doc,
 			return "(nand ...) is a W25N01GV on an ESP32's SPI2, and this board is no ESP32";
 		if (m->supply[0] != '\0' && !flash_cuts(b))
 			return "(supply ...) is of an ESP32, C3, C6, S3 or ESP8266 board";
+		if (m->stop_byte >= 0 && b == NULL)
+			return "(stop ...) is a board's; a PC's stop presses its power button";
 		if (m->power_cut > 0 && !flash_cuts(b))
 			return "(power_cut N) is of an ESP32's, C3's, C6's, S3's or ESP8266's flash, and a NAND's in (media ...)";
 		if (m->icount >= 0 && (b == NULL || strcmp(b->emulator, "ucsim_51") == 0))
@@ -3779,6 +3806,28 @@ static void to_console(hull_machine *m, const uint8_t *data, size_t n)
 	pthread_mutex_unlock(&m->lock);
 }
 
+/* Whether a board said the line it says once stopped, whole and alone. */
+static void hear_stopped(hull_machine *m, const uint8_t *data, size_t n)
+{
+	size_t wanted = m->stop_says != NULL ? strlen(m->stop_says) : 0u;
+
+	for (size_t i = 0u; wanted > 0u && i < n; i++) {
+		if (data[i] == '\n') {
+			while (m->said_length > 0u && m->said_line[m->said_length - 1u] == '\r')
+				m->said_length--;
+			if (m->said_length == wanted && memcmp(m->said_line, m->stop_says, wanted) == 0) {
+				pthread_mutex_lock(&m->lock);
+				m->said_stopped = 1;
+				pthread_cond_broadcast(&m->done_cond);
+				pthread_mutex_unlock(&m->lock);
+			}
+			m->said_length = 0u;
+		} else if (m->said_length < sizeof m->said_line) {
+			m->said_line[m->said_length++] = (char)data[i];
+		}
+	}
+}
+
 /* The console ended, its thread reading to the pipe's end. */
 static void end_console(hull_machine *m)
 {
@@ -3878,8 +3927,10 @@ static void read_machine(hull_machine *m)
 			n = read(fds[i].fd, buffer, sizeof buffer);
 			if (n > 0) {
 				host->on_data(m->core, NULL, (int)i + 1, buffer, (size_t)n);
-				if (i == 0u)
+				if (i == 0u) {
 					to_console(m, buffer, (size_t)n);
+					hear_stopped(m, buffer, (size_t)n);
+				}
 			} else if (n == 0 || errno != EINTR) {
 				fds[i].fd = -1;
 				open_fds--;
@@ -4385,6 +4436,7 @@ static hull_status create(hull_core *core, hull_buf plan, int box, hull_machine 
 	m->monitor = -1;
 	m->lora_fd = -1;
 	m->icount = -1;
+	m->stop_byte = -1;
 	m->serial2 = -1;
 	m->serial2_peer = -1;
 	pthread_mutex_init(&m->lock, NULL);
@@ -4500,6 +4552,51 @@ static int pressed_power(hull_machine *m, int timeout_ms)
 	return wait_done(m, timeout_ms) ? 1 : -1;
 }
 
+static void wake_board(hull_machine *m);
+
+/* A board's firmware told to stop, by the byte its spec names, and waited
+ * for until it says it has: qemu's end is the power's, and in the middle of
+ * a write to its flash it tears it. As pressed_power() returns, but the
+ * emulator, which goes on, is the caller's to end where it said so too. */
+static int asked_board(hull_machine *m, int timeout_ms)
+{
+	struct timespec end;
+	const uint8_t   byte = (uint8_t)m->stop_byte;
+	char            said[400];
+	int             asked, stopped;
+
+	if (timeout_ms <= 0 || m->stop_byte < 0)
+		return 0;
+	clock_gettime(CLOCK_REALTIME, &end);
+	end.tv_sec += timeout_ms / 1000;
+	end.tv_nsec += timeout_ms % 1000 * 1000000L;
+	if (end.tv_nsec >= 1000000000L) {
+		end.tv_sec++;
+		end.tv_nsec -= 1000000000L;
+	}
+	pthread_mutex_lock(&m->lock);
+	/* What it said of an earlier stop, by hand, is not of this one. */
+	m->said_stopped = 0;
+	asked = !m->done && !m->paused && m->input >= 0 &&
+	        send(m->input, &byte, 1u, MSG_DONTWAIT | MSG_NOSIGNAL) == 1;
+	pthread_mutex_unlock(&m->lock);
+	if (asked)
+		wake_board(m);
+	pthread_mutex_lock(&m->lock);
+	while (asked && !m->done && !m->said_stopped &&
+	       pthread_cond_timedwait(&m->done_cond, &m->lock, &end) != ETIMEDOUT)
+		;
+	stopped = m->said_stopped || m->done;
+	pthread_mutex_unlock(&m->lock);
+	if (asked && stopped)
+		return 1;
+	snprintf(said, sizeof said, asked ? "a board sent byte %d to stop did not say \"%.200s\" in %d ms; its "
+	         "emulator is ended as it is" : "a board could not be sent byte %d to stop, so \"%.200s\" was not "
+	         "waited for, of %d ms; its emulator is ended as it is", m->stop_byte, m->stop_says, timeout_ms);
+	host->log(m->core, 4, said);
+	return asked ? -1 : 0;
+}
+
 /* TERM, then KILL after `timeout_ms`, a PC's power button pressed first.
  * The reader reaps it, so the pid is signalled only while it is not done,
  * under the lock. */
@@ -4522,6 +4619,8 @@ static hull_status pc_stop(hull_core *core, hull_machine *m, int timeout_ms, hul
 	}
 	if ((pressed = pressed_power(m, timeout_ms)) == 1)
 		return HULL_OK;
+	if (pressed == 0)
+		pressed = asked_board(m, timeout_ms);
 	pthread_mutex_lock(&m->lock);
 	if (!m->done && m->pid > 0) {
 		/* What qemu writes as it is killed is its own flush. */
@@ -6340,6 +6439,9 @@ static const hull_cap_entry entries[] = {
 	  "(image ...) or erased; its ECC correcting a bit in each 528 bytes and saying so; (bad ...) blocks its "
 	  "factory marked, (worn ...) blocks whose erase or program fails, (flips ...) blocks with bits lost "
 	  "while it was off", NULL },
+	{ "pc.stop",        HULL_SUP_NATIVE,
+	  "a board's stop sends that byte to its first UART and waits, for the grace, until it says that line; "
+	  "then its emulator is ended", NULL },
 	{ "pc.power_cut",   HULL_SUP_EMULATED,
 	  "the power goes in the middle of that program or erase of the board's flash, each bit of it changed "
 	  "already or not, and comes back: the board starts again from its reset", NULL },

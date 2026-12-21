@@ -92,6 +92,25 @@ PY
 $(cat "$root/$name.out")"
 }
 
+# stops NAME MACHINE FIRMWARE LINE: how long `hull stop` takes of a board told
+# to stop by byte 4 and waited 6 s for to say LINE, in ms.
+stops() {
+	cp "$3" "$root/$1.fw"
+	printf '(machine (source "image:%s.fw") (backend pc) (hostname "%s") (tuning (pc (machine %s) (stop (byte 4) (says "%s")))))\n' \
+		"$1" "$1" "$2" "$4" > "$root/$1.conf"
+	(cd "$root" && exec timeout -k 2 60 "$hull" run -f "$root/$1.conf" > "$root/$1.out" 2>&1) &
+	runner=$!
+	tries=0
+	until grep -q '^ready' "$root/$1.out" 2> /dev/null || [ "$tries" -ge 60 ]; do
+		tries=$((tries + 1))
+		sleep 0.5
+	done
+	began=$(date +%s%N)
+	timeout 30 "$hull" stop --timeout 6 "$1" > /dev/null 2>&1
+	took=$((($(date +%s%N) - began) / 1000000))
+	wait "$runner"
+}
+
 # on_nat NAME MACHINE FIRMWARE: a board with Ethernet on slirp's NAT,
 # the gateway answering the ARP its firmware asks.
 on_nat() {
@@ -126,6 +145,15 @@ on_wire() {
 
 if [ -n "${2:-}" ] && command -v qemu-system-avr > /dev/null; then
 	board uno arduino-uno "$2"
+	# Stopped by its firmware's own leave, and one that says another word
+	# waited for no longer than the stop's time.
+	stops unostop arduino-uno "$2" "echo: stopped"
+	cases=$((cases + 2))
+	{ [ "$took" -lt 5000 ] && tr -d '\r' < "$root/unostop.out" | grep -qx 'echo: stopped'; } ||
+		fail "a board told to stop was not ended as it said so, but after $took ms" "$(cat "$root/unostop.out")"
+	stops unodeaf arduino-uno "$2" "echo: stoppe"
+	{ [ "$took" -ge 6000 ] && [ "$took" -lt 20000 ]; } ||
+		fail "a board that does not say it stopped was ended after $took ms, not 6000" "$(cat "$root/unodeaf.out")"
 else
 	printf 'board: the Arduino Uno not tried: no avr-gcc or qemu-system-avr\n'
 fi
@@ -1499,6 +1527,8 @@ for parts in 'arduino-uno) (i2c (device (type sht31))|is of a board with an ESP3
 	'esp32c6) (i2c (device (type sht31)) (device (type sht31) (address "0x45"))|two parts on the I2C bus have one name' \
 	'esp32c6) (i2c (device (type sht31) (bus "i2c1"))|a C3 or C6 has one I2C controller' \
 	'd1-mini) (i2c (device (type sht31) (bus "gpio12-14"))|an ESP8266.s bus is on its pins 4 and 5' \
+	'pc) (stop (byte 4) (says "x")|is a board.s; a PC.s stop presses its power button' \
+	'arduino-uno) (stop (byte 256) (says "x")|N 0 to 255' \
 	'arduino-uno) (power_cut 3|is of an ESP32'; do
 	printf '(machine (source "image:none.fw") (backend pc) (tuning (pc (machine %s))))\n' "${parts%%|*}" > "$root/parts.conf"
 	cases=$((cases + 1))

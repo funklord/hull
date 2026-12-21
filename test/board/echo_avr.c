@@ -1,7 +1,8 @@
 /*
  * echo_avr.c -- firmware for an Arduino Uno (ATmega328P) under a pc
  * machine of hull's (test/board_test.sh): "ready" on USART0, then each
- * line typed, ended by a carriage return, said back as "said LINE".
+ * line typed, ended by a carriage return, said back as "said LINE"; and
+ * byte 4 stops it, "echo: stopped" its last word.
  */
 #include <avr/io.h>
 
@@ -32,6 +33,11 @@ int main(void)
 		while (!(UCSR0A & (1 << RXC0)))
 			;
 		c = (char)UDR0;
+		if (c == 4) {
+			say("echo: stopped\r\n");
+			for (;;)
+				;
+		}
 		if (c == '\r') {
 			line[n] = '\0';
 			say("said ");

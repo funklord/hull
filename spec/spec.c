@@ -873,6 +873,14 @@ static const key board_nand_keys[] = {
 };
 static const schema board_nand = TABLE(board_nand_keys);
 
+/* How a board's firmware is stopped: the byte its UART is sent, and the line
+ * it answers once its flash is left alone. */
+static const key board_stop_keys[] = {
+	{ .name = "byte", .type = COUNT, .required = 1 },
+	{ .name = "says", .type = STRING, .required = 1, .value = nonempty },
+};
+static const schema board_stop = TABLE(board_stop_keys);
+
 static const key pc_keys[] = {
 	{ .name = "sound",    .type = CHOICE, .choices = pc_sound_values },
 	{ .name = "firmware", .type = CHOICE, .choices = pc_firmware_values },
@@ -903,6 +911,7 @@ static const key pc_keys[] = {
 	{ .name = "pointer", .type = CHOICE, .choices = pc_pointer_values },
 	{ .name = "smc",     .type = STRING, .value = nonempty },
 	{ .name = "nand",    .type = RECORD, .record = &board_nand },
+	{ .name = "stop",    .type = RECORD, .record = &board_stop },
 };
 static const schema pc = TABLE(pc_keys);
 
