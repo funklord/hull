@@ -1,3 +1,13 @@
+hull (0.90-056) unstable; urgency=medium
+
+  * An Arduino's network: WIZnet's W5500 on its SPI, as on the Ethernet
+    Shield 2, (network nat) and (ports ...).
+  * A LinkIt Smart 7688's switch with its five ports, a network on each, and
+    its VLANs.
+  * An STM32L475's ECC error, an NMI, where a cut tore a double word.
+
+ -- Nabeel Sowan <nabeel@vibes.se>  Mon, 21 Dec 2026 23:23:49 +0100
+
 hull (0.90-055) unstable; urgency=medium
 
   * STM32VLDISCOVERY and B-L475E-IOT01A: their own flash programmed, erased
