@@ -915,6 +915,7 @@ static const key pc_keys[] = {
 	{ .name = "stop",    .type = RECORD, .record = &board_stop },
 	{ .name = "boot0",   .type = BOOLEAN },
 	{ .name = "slow_clock", .type = COUNT },
+	{ .name = "efuse",   .type = STRING, .value = nonempty },
 };
 static const schema pc = TABLE(pc_keys);
 

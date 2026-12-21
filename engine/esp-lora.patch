@@ -1305,10 +1305,10 @@ index 31c8992..b39f5e1 100644
  static Property atmega_props[] = {
 diff --git a/hw/avr/atmega_parts.c b/hw/avr/atmega_parts.c
 new file mode 100644
-index 0000000..e7d62dc
+index 0000000..973032a
 --- /dev/null
 +++ b/hw/avr/atmega_parts.c
-@@ -0,0 +1,734 @@
+@@ -0,0 +1,750 @@
 +/*
 + * atmega_parts.c -- see hw/avr/atmega_parts.h; after Microchip's DS40002061B
 + * (ATmega328P) and DS40002211A (ATmega2560).
@@ -1369,7 +1369,7 @@ index 0000000..e7d62dc
 +    AtmegaPartsConfig config;
 +    bool started;
 +
-+    MemoryRegion eeprom_mem, spm_mem, cause_mem, watchdog_mem;
++    MemoryRegion eeprom_mem, spm_mem, cause_mem, watchdog_mem, general_mem[2];
 +    BlockBackend *blk;
 +    QEMUTimer *eeprom_timer, *spm_timer, *watchdog_timer;
 +    qemu_irq eeprom_irq, spm_irq, watchdog_irq;
@@ -1378,6 +1378,7 @@ index 0000000..e7d62dc
 +    uint16_t eear;
 +
 +    uint8_t spmcsr;
++    uint8_t general[3];     /* GPIOR0 to 2, which are the program's own */
 +    uint8_t *buffer;    /* the page SPM writes next */
 +    uint32_t page;
 +
@@ -1508,6 +1509,16 @@ index 0000000..e7d62dc
 +    return boot_section ? boot_section : s->config.mega ? 8 * KiB : 512;
 +}
 +
++static uint64_t general_read(void *opaque, hwaddr at, unsigned size)
++{
++    return ((uint8_t *)opaque)[at];
++}
++
++static void general_write(void *opaque, hwaddr at, uint64_t value, unsigned size)
++{
++    ((uint8_t *)opaque)[at] = value;
++}
++
 +/* An SPM at `pc`, of `word` at `z`, both in bytes, as SPMCSR says. */
 +static void spm(void *opaque, uint32_t pc, uint32_t z, uint16_t word)
 +{
@@ -1522,7 +1533,7 @@ index 0000000..e7d62dc
 +    if (!(what & SPMEN) || timer_pending(s->spm_timer)) {
 +        return;
 +    }
-+    if (pc < size - section(s)) {
++    if (pc % size < size - section(s)) {
 +        qemu_log_mask(LOG_GUEST_ERROR, "atmega: SPM at 0x%x, below the boot section: it does nothing\n", pc);
 +        s->spmcsr &= ~0x3f;
 +        return;
@@ -1871,6 +1882,7 @@ index 0000000..e7d62dc
 +    }
 +OPS(eeprom);
 +OPS(spm);
++OPS(general);
 +OPS(cause);
 +OPS(watchdog);
 +OPS(timer8);
@@ -1894,6 +1906,7 @@ index 0000000..e7d62dc
 +    timer_del(s->spm_timer);
 +    s->eecr = s->eedr = s->spmcsr = 0;
 +    s->eear = 0;
++    memset(s->general, 0, sizeof(s->general));
 +    memset(s->buffer, 0xff, s->page);
 +    if (!s->started) {
 +        s->cause = PORF;
@@ -1994,6 +2007,8 @@ index 0000000..e7d62dc
 +    s->spm_irq = vector(s, config->mega ? 41 : 26);
 +    s->watchdog_irq = vector(s, config->mega ? 13 : 7);
 +    map(s, &s->eeprom_mem, &eeprom_ops, s, "atmega.eeprom", 0x3f, 4);
++    map(s, &s->general_mem[0], &general_ops, s->general, "atmega.gpior0", 0x3e, 1);
++    map(s, &s->general_mem[1], &general_ops, s->general + 1, "atmega.gpior", 0x4a, 2);
 +    map(s, &s->cause_mem, &cause_ops, s, "atmega.mcusr", 0x54, 1);
 +    map(s, &s->spm_mem, &spm_ops, s, "atmega.spmcsr", 0x57, 1);
 +    map(s, &s->watchdog_mem, &watchdog_ops, s, "atmega.wdtcsr", 0x60, 1);
@@ -2018,6 +2033,7 @@ index 0000000..e7d62dc
 +    avr_parts.opaque = s;
 +    avr_parts.spm = spm;
 +    avr_parts.wdr = watchdog_kick;
++    avr_parts.flash_size = memory_region_size(config->flash);
 +    sysbus_realize_and_unref(SYS_BUS_DEVICE(dev), &error_fatal);
 +}
 +
@@ -2089,7 +2105,7 @@ index 46d53fb..355ebd7 100644
  
  hw_arch += {'avr': avr_ss}
 diff --git a/hw/block/m25p80.c b/hw/block/m25p80.c
-index 4f8ef70..3e22aef 100644
+index 4f8ef70..65979c5 100644
 --- a/hw/block/m25p80.c
 +++ b/hw/block/m25p80.c
 @@ -25,6 +25,9 @@
@@ -2114,7 +2130,23 @@ index 4f8ef70..3e22aef 100644
      uint8_t needed_bytes;
      uint8_t cmd_in_progress;
      uint32_t cur_addr;
-@@ -650,8 +658,31 @@ static void flash_erase(Flash *s, int offset, FlashCMD cmd)
+@@ -575,6 +583,7 @@ static void flash_sync_page(Flash *s, int page)
+ {
+     QEMUIOVector *iov;
+ 
++    flash_changed((uint64_t) page * s->pi->page_size, s->pi->page_size);
+     if (!s->blk || !blk_is_writable(s->blk)) {
+         return;
+     }
+@@ -591,6 +600,7 @@ static inline void flash_sync_area(Flash *s, int64_t off, int64_t len)
+ {
+     QEMUIOVector *iov;
+ 
++    flash_changed(off, len);
+     if (!s->blk || !blk_is_writable(s->blk)) {
+         return;
+     }
+@@ -650,8 +660,31 @@ static void flash_erase(Flash *s, int offset, FlashCMD cmd)
          qemu_log_mask(LOG_GUEST_ERROR, "M25P80: erase with write protect!\n");
          return;
      }
@@ -2146,7 +2178,7 @@ index 4f8ef70..3e22aef 100644
  }
  
  static inline void flash_sync_dirty(Flash *s, int64_t newpage)
-@@ -676,6 +707,16 @@ void flash_write8(Flash *s, uint32_t addr, uint8_t data)
+@@ -676,6 +709,16 @@ void flash_write8(Flash *s, uint32_t addr, uint8_t data)
          qemu_log_mask(LOG_GUEST_ERROR, "M25P80: write with write protect!\n");
          return;
      }
@@ -2163,7 +2195,7 @@ index 4f8ef70..3e22aef 100644
  
      if (block_protect_value > 0) {
          uint32_t num_protected_sectors = 1 << (block_protect_value - 1);
-@@ -706,6 +747,8 @@ void flash_write8(Flash *s, uint32_t addr, uint8_t data)
+@@ -706,6 +749,8 @@ void flash_write8(Flash *s, uint32_t addr, uint8_t data)
      } else {
          s->storage[s->cur_addr] &= data;
      }
@@ -2172,7 +2204,7 @@ index 4f8ef70..3e22aef 100644
  
      flash_sync_dirty(s, page);
      s->dirty_page = page;
-@@ -893,6 +936,7 @@ static void complete_collecting_data(Flash *s)
+@@ -893,6 +938,7 @@ static void complete_collecting_data(Flash *s)
  
  static void reset_memory(Flash *s)
  {
@@ -2180,7 +2212,7 @@ index 4f8ef70..3e22aef 100644
      s->cmd_in_progress = NOP;
      s->cur_addr = 0;
      s->ear = 0;
-@@ -1179,6 +1223,18 @@ static void decode_new_cmd(Flash *s, uint32_t value)
+@@ -1179,6 +1225,18 @@ static void decode_new_cmd(Flash *s, uint32_t value)
                        "M25P80: Invalid cmd within AAI programming sequence");
      }
  
@@ -2199,7 +2231,7 @@ index 4f8ef70..3e22aef 100644
      switch (value) {
  
      case ERASE_4K:
-@@ -1350,6 +1406,7 @@ static void decode_new_cmd(Flash *s, uint32_t value)
+@@ -1350,6 +1408,7 @@ static void decode_new_cmd(Flash *s, uint32_t value)
  
      case RDSR:
          s->data[0] = (!!s->write_enable) << 1;
@@ -2207,7 +2239,7 @@ index 4f8ef70..3e22aef 100644
          s->data[0] |= (!!s->status_register_write_disabled) << 7;
          s->data[0] |= (!!s->block_protect0) << 2;
          s->data[0] |= (!!s->block_protect1) << 3;
-@@ -1572,6 +1629,16 @@ static int m25p80_cs(SSIPeripheral *ss, bool select)
+@@ -1572,6 +1631,16 @@ static int m25p80_cs(SSIPeripheral *ss, bool select)
          s->len = 0;
          s->pos = 0;
          s->state = STATE_IDLE;
@@ -2224,7 +2256,7 @@ index 4f8ef70..3e22aef 100644
          flash_sync_dirty(s, -1);
          s->data_read_loop = false;
      }
-@@ -1713,6 +1780,11 @@ static void m25p80_realize(SSIPeripheral *ss, Error **errp)
+@@ -1713,6 +1782,11 @@ static void m25p80_realize(SSIPeripheral *ss, Error **errp)
          memset(s->storage, 0xFF, s->size);
      }
  
@@ -3284,10 +3316,10 @@ index 0000000..c1000ce
 +}
 diff --git a/hw/core/flash_busy.c b/hw/core/flash_busy.c
 new file mode 100644
-index 0000000..2740ea4
+index 0000000..cc3624d
 --- /dev/null
 +++ b/hw/core/flash_busy.c
-@@ -0,0 +1,50 @@
+@@ -0,0 +1,72 @@
 +/*
 + * flash_busy.c -- see hw/block/flash_busy.h.
 + *
@@ -3332,6 +3364,28 @@ index 0000000..2740ea4
 +    until = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) + ns;
 +    timer_mod(timer, until);
 +    notifier_list_notify(&watchers, NULL);
++}
++
++static uint32_t *versions;
++static uint64_t sectors;
++
++void flash_changed(uint64_t at, uint64_t length)
++{
++    const uint64_t end = DIV_ROUND_UP(at + length, 4096);
++
++    if (end > sectors) {
++        versions = g_renew(uint32_t, versions, end);
++        memset(versions + sectors, 0, (end - sectors) * sizeof(versions[0]));
++        sectors = end;
++    }
++    for (uint64_t i = at / 4096; i < end; i++) {
++        versions[i]++;
++    }
++}
++
++uint32_t flash_version(uint32_t sector)
++{
++    return sector < sectors ? versions[sector] : 0;
 +}
 +
 +void flash_busy_watch(Notifier *who)
@@ -9417,7 +9471,7 @@ index 0000000..4857ce4
 +
 +type_init(esp32c3_ana_register_types)
 diff --git a/hw/misc/esp32c3_cache.c b/hw/misc/esp32c3_cache.c
-index 1879b5c..c02ce68 100644
+index 1879b5c..e6a9d27 100644
 --- a/hw/misc/esp32c3_cache.c
 +++ b/hw/misc/esp32c3_cache.c
 @@ -22,6 +22,7 @@
@@ -9428,7 +9482,7 @@ index 1879b5c..c02ce68 100644
  #include "hw/misc/esp32c3_reg.h"
  
  
-@@ -48,6 +49,79 @@ static inline uint32_t check_and_reset_ena(uint32_t* hwreg, uint32_t ena_mask, u
+@@ -48,6 +49,85 @@ static inline uint32_t check_and_reset_ena(uint32_t* hwreg, uint32_t ena_mask, u
  }
  
  
@@ -9447,11 +9501,17 @@ index 1879b5c..c02ce68 100644
 +            memcpy(cache_data + i, &invalid_value, sizeof(invalid_value));
 +        }
 +    } else {
-+        if (s->flash_blk != NULL) {
++        if (s->flash_blk != NULL && xts_aes_class->is_flash_enc_enabled(s->xts_aes)) {
++            /* Decrypted in units of 128 bytes, of which a line is a part. */
++            const uint32_t from = ROUND_DOWN(physical_address, ESP32C3_XTS_AES_DATA_UNIT_SIZE);
++            const uint32_t whole = ROUND_UP(physical_address + length, ESP32C3_XTS_AES_DATA_UNIT_SIZE) - from;
++            g_autofree uint8_t *data = g_malloc(whole);
++
++            blk_pread(s->flash_blk, from, whole, data, 0);
++            xts_aes_class->decrypt(s->xts_aes, from, data, whole);
++            memcpy(cache_data, data + (physical_address - from), length);
++        } else if (s->flash_blk != NULL) {
 +            blk_pread(s->flash_blk, physical_address, length, cache_data, 0);
-+        }
-+        if (xts_aes_class->is_flash_enc_enabled(s->xts_aes)) {
-+            xts_aes_class->decrypt(s->xts_aes, physical_address, cache_data, length);
 +        }
 +    }
 +    /* What was translated from there is not what is there. */
@@ -9465,7 +9525,7 @@ index 1879b5c..c02ce68 100644
 + * Cache_Invalidate_ICache_All asks. */
 +static void esp32c3_cache_invalidate(ESP32C3CacheState *s, uint32_t at, uint32_t size)
 +{
-+    /* Lines are 32 bytes; a decryption is of 32 at a time too. */
++    /* Lines are 32 bytes. */
 +    uint32_t from = (at % ESP32C3_EXTMEM_REGION_SIZE) & ~(ESP32C3_CACHE_BLOCK_SIZE - 1u);
 +    uint64_t end = ROUND_UP((uint64_t) (at % ESP32C3_EXTMEM_REGION_SIZE) + size, ESP32C3_CACHE_BLOCK_SIZE);
 +
@@ -9508,7 +9568,7 @@ index 1879b5c..c02ce68 100644
  static inline uint32_t esp32c3_read_mmu_value(ESP32C3CacheState *s, hwaddr reg_addr)
  {
      /* Make the assumption that the address is aligned on sizeof(uint32_t) */
-@@ -58,7 +132,6 @@ static inline uint32_t esp32c3_read_mmu_value(ESP32C3CacheState *s, hwaddr reg_a
+@@ -58,7 +138,6 @@ static inline uint32_t esp32c3_read_mmu_value(ESP32C3CacheState *s, hwaddr reg_a
  
  static inline void esp32c3_write_mmu_value(ESP32C3CacheState *s, hwaddr reg_addr, uint32_t value)
  {
@@ -9516,7 +9576,7 @@ index 1879b5c..c02ce68 100644
      /* Make the assumption that the address is aligned on sizeof(uint32_t) */
      const uint32_t index = reg_addr / sizeof(uint32_t);
      /* Reserved bits shall always be 0 */
-@@ -66,27 +139,8 @@ static inline void esp32c3_write_mmu_value(ESP32C3CacheState *s, hwaddr reg_addr
+@@ -66,27 +145,8 @@ static inline void esp32c3_write_mmu_value(ESP32C3CacheState *s, hwaddr reg_addr
      /* Always keep reserved as 0 */
      e.reserved = 0;
      if (s->mmu[index].val != e.val) {
@@ -9545,7 +9605,7 @@ index 1879b5c..c02ce68 100644
      }
  }
  
-@@ -123,6 +177,7 @@ static uint64_t esp32c3_cache_read(void *opaque, hwaddr addr, unsigned int size)
+@@ -123,6 +183,7 @@ static uint64_t esp32c3_cache_read(void *opaque, hwaddr addr, unsigned int size)
                                      R_EXTMEM_ICACHE_PRELOAD_CTRL_PRELOAD_DONE_MASK);
              break;
          case A_EXTMEM_ICACHE_FREEZE:
@@ -9553,7 +9613,7 @@ index 1879b5c..c02ce68 100644
              r = s->regs[index];
              break;
          case A_EXTMEM_CACHE_STATE:
-@@ -159,6 +214,18 @@ static void esp32c3_cache_write(void *opaque, hwaddr addr, uint64_t value,
+@@ -159,6 +220,18 @@ static void esp32c3_cache_write(void *opaque, hwaddr addr, uint64_t value,
          switch (addr) {
              case A_EXTMEM_ICACHE_CTRL:
                  s->icache_enable = value & 1;
@@ -9572,7 +9632,7 @@ index 1879b5c..c02ce68 100644
                  break;
              case A_EXTMEM_ICACHE_FREEZE:
                  if (value & R_EXTMEM_ICACHE_FREEZE_ICACHE_FREEZE_ENA_MASK) {
-@@ -178,7 +245,7 @@ static void esp32c3_cache_write(void *opaque, hwaddr addr, uint64_t value,
+@@ -178,7 +251,7 @@ static void esp32c3_cache_write(void *opaque, hwaddr addr, uint64_t value,
      }
  
  #if CACHE_DEBUG
@@ -9581,7 +9641,7 @@ index 1879b5c..c02ce68 100644
  #endif
  
  }
-@@ -218,6 +285,11 @@ static void esp32c3_cache_reset_hold(Object *obj, ResetType type)
+@@ -218,6 +291,11 @@ static void esp32c3_cache_reset_hold(Object *obj, ResetType type)
      s->regs[ESP32C3_CACHE_REG_IDX(A_EXTMEM_ICACHE_AUTOLOAD_CTRL)] = R_EXTMEM_ICACHE_AUTOLOAD_CTRL_AUTOLOAD_DONE_MASK;
      /* Same goes for the manual preload */
      s->regs[ESP32C3_CACHE_REG_IDX(A_EXTMEM_ICACHE_PRELOAD_CTRL)] = R_EXTMEM_ICACHE_PRELOAD_CTRL_PRELOAD_DONE_MASK;
@@ -9593,7 +9653,7 @@ index 1879b5c..c02ce68 100644
  }
  
  static void esp32c3_cache_realize(DeviceState *dev, Error **errp)
-@@ -227,6 +299,9 @@ static void esp32c3_cache_realize(DeviceState *dev, Error **errp)
+@@ -227,6 +305,9 @@ static void esp32c3_cache_realize(DeviceState *dev, Error **errp)
  
      ESP32C3CacheState *s = ESP32C3_CACHE(dev);
  
@@ -9603,7 +9663,7 @@ index 1879b5c..c02ce68 100644
      /* Make sure XTS_AES was set or issue an error */
      if (s->xts_aes == NULL) {
          error_report("[CACHE] XTS_AES controller must be set!");
-@@ -245,13 +320,14 @@ static void esp32c3_cache_init(Object *obj)
+@@ -245,13 +326,14 @@ static void esp32c3_cache_init(Object *obj)
  
      /* Initialize the data cache area first */
      s->dcache_base = ESP32C3_DCACHE_BASE;
@@ -10175,6 +10235,129 @@ index 0000000..10308ef
 +}
 +
 +type_init(esp32C3_wifi_register_types)
+diff --git a/hw/misc/esp32c3_xts_aes.c b/hw/misc/esp32c3_xts_aes.c
+index 41c4467..fb9beb0 100644
+--- a/hw/misc/esp32c3_xts_aes.c
++++ b/hw/misc/esp32c3_xts_aes.c
+@@ -24,7 +24,6 @@
+ 
+ #define EFUSE_KEY_PURPOSE_XTS_AES_128_KEY 4
+ #define XTS_AES_KEY_SIZE 32
+-#define ESP32C3_XTS_AES_DATA_UNIT_SIZE 128
+ #define ESP32S3_XTS_AES_TWEAK_VALUE 0xFFFF80
+ 
+ struct xts_aes_keys_ctx {
+@@ -52,6 +51,12 @@ static void xts_aes_decrypt(const void *ctx,
+     AES_decrypt(src, dst, &aesctx->dec);
+ }
+ 
++/* 16, 32 or, on the C6, 64 bytes at a time. */
++static uint32_t esp32c3_xts_aes_line(ESP32C3XtsAesState *s)
++{
++    return MIN(16u << s->linesize, s->line_max);
++}
++
+ static bool esp32c3_xts_aes_is_ciphertext_spi_visible(ESP32C3XtsAesState *s)
+ {
+     return (s->state == XTS_AES_RELEASE);
+@@ -94,7 +99,7 @@ static void esp32c3_xts_aes_get_key(ESP32C3XtsAesState *s, uint8_t *key)
+ 
+ static void esp32c3_xts_aes_read_ciphertext(ESP32C3XtsAesState *s, uint32_t* spi_data_regs, uint32_t* spi_data_size, uint32_t* spi_addr, uint32_t* spi_addr_size)
+ {
+-    *spi_data_size = s->linesize == 0 ? 16 : 32;
++    *spi_data_size = esp32c3_xts_aes_line(s);
+     memcpy(spi_data_regs, s->ciphertext, *spi_data_size);
+     /* Right shift address by 8 as the target memory space is a 24-bit address */
+     *spi_addr = (cpu_to_be32(s->physical_addr)) >> 8;
+@@ -105,7 +110,7 @@ static void esp32c3_xts_aes_encrypt(ESP32C3XtsAesState *s)
+ {
+     uint8_t efuse_key[XTS_AES_KEY_SIZE];
+     uint8_t tweak[16];
+-    uint32_t linesize = s->linesize == 0 ? 16 : 32;
++    uint32_t linesize = esp32c3_xts_aes_line(s);
+ 
+     uint8_t input_plaintext[ESP32C3_XTS_AES_DATA_UNIT_SIZE];
+     uint8_t input_plaintext_reversed[ESP32C3_XTS_AES_DATA_UNIT_SIZE];
+@@ -127,8 +132,8 @@ static void esp32c3_xts_aes_encrypt(ESP32C3XtsAesState *s)
+ 
+     memset(input_plaintext, 0, ESP32C3_XTS_AES_DATA_UNIT_SIZE);
+ 
+-    uint32_t plaintext_offs = (s->physical_addr % (ESP32C3_XTS_AES_PLAIN_REG_CNT * 4));
+-    uint32_t pad_left = s->physical_addr % ESP32C3_XTS_AES_DATA_UNIT_SIZE;
++    uint32_t plaintext_offs = (s->physical_addr % s->line_max) & ~(linesize - 1);
++    uint32_t pad_left = (s->physical_addr % ESP32C3_XTS_AES_DATA_UNIT_SIZE) & ~(linesize - 1);
+     memcpy(input_plaintext + pad_left, ((uint8_t*)s->plaintext) + plaintext_offs, linesize);
+ 
+     for (int i = 0; i < ESP32C3_XTS_AES_DATA_UNIT_SIZE; i++) {
+@@ -200,8 +205,8 @@ static uint64_t esp32c3_xts_aes_read(void *opaque, hwaddr addr, unsigned int siz
+             r = 0x20200111;
+             break;
+ 
+-        case A_XTS_AES_PLAIN_0_REG ... A_XTS_AES_PLAIN_7_REG:
+-            r = s->plaintext[(addr - A_XTS_AES_PLAIN_0_REG) / sizeof(uint32_t)];
++        case A_XTS_AES_PLAIN_0_REG ... A_XTS_AES_PLAIN_15_REG:
++            r = s->plaintext[addr % s->line_max / 4];
+             break;
+ 
+         case A_XTS_AES_LINESIZE_REG:
+@@ -243,7 +248,7 @@ static void esp32c3_xts_aes_write(void *opaque, hwaddr addr,
+ 
+     switch (addr) {
+         case A_XTS_AES_LINESIZE_REG:
+-            s->linesize = FIELD_EX32(value, XTS_AES_LINESIZE_REG, XTS_AES_LINESIZE);
++            s->linesize = FIELD_EX32(value, XTS_AES_LINESIZE_REG, XTS_AES_LINESIZE) & (s->line_max / 16 - 1);
+             break;
+ 
+         case A_XTS_AES_DESTINATION_REG:
+@@ -257,8 +262,10 @@ static void esp32c3_xts_aes_write(void *opaque, hwaddr addr,
+             }
+             break;
+ 
+-        case A_XTS_AES_PLAIN_0_REG ... A_XTS_AES_PLAIN_7_REG:
+-            s->plaintext[(addr - A_XTS_AES_PLAIN_0_REG) / sizeof(uint32_t)] = value;
++        case A_XTS_AES_PLAIN_0_REG ... A_XTS_AES_PLAIN_15_REG:
++            /* The C3's eight words are seen twice: its ROM puts a line at its
++             * address % 32, and ESP-IDF 5.2's driver at % 64. */
++            s->plaintext[addr % s->line_max / 4] = value;
+             break;
+ 
+         case A_XTS_AES_TRIGGER_REG:
+@@ -333,6 +340,7 @@ static void esp32c3_xts_aes_init(Object *obj)
+     ESP32C3XtsAesState *s = ESP32C3_XTS_AES(obj);
+     SysBusDevice *sbd = SYS_BUS_DEVICE(obj);
+ 
++    s->line_max = 32;
+     memory_region_init_io(&s->iomem, obj, &esp32c3_xts_aes_ops, s,
+                           TYPE_ESP32C3_XTS_AES, ESP32C3_XTS_AES_REGS_SIZE);
+     sysbus_init_mmio(sbd, &s->iomem);
+@@ -354,6 +362,19 @@ static void esp32c3_xts_aes_class_init(ObjectClass *klass, void *data)
+     esp32c3_xts_aes->read_ciphertext = esp32c3_xts_aes_read_ciphertext;
+ }
+ 
++static void esp32c6_xts_aes_init(Object *obj)
++{
++    ESP32C3_XTS_AES(obj)->line_max = 64;
++}
++
++static const TypeInfo esp32c6_xts_aes_info = {
++    .name = TYPE_ESP32C6_XTS_AES,
++    .parent = TYPE_ESP32C3_XTS_AES,
++    .instance_size = sizeof(ESP32C3XtsAesState),
++    .instance_init = esp32c6_xts_aes_init,
++    .class_size = sizeof(ESP32C3XtsAesClass)
++};
++
+ static const TypeInfo esp32c3_xts_aes_info = {
+     .name = TYPE_ESP32C3_XTS_AES,
+     .parent = TYPE_SYS_BUS_DEVICE,
+@@ -366,6 +387,7 @@ static const TypeInfo esp32c3_xts_aes_info = {
+ static void esp32c3_xts_aes_register_types(void)
+ {
+     type_register_static(&esp32c3_xts_aes_info);
++    type_register_static(&esp32c6_xts_aes_info);
+ }
+ 
+ type_init(esp32c3_xts_aes_register_types)
 diff --git a/hw/misc/esp32c6_apm.c b/hw/misc/esp32c6_apm.c
 new file mode 100644
 index 0000000..e177a8c
@@ -10964,10 +11147,40 @@ index 68d452e..d5eb631 100644
  
  static const TypeInfo esp32c6_pcr_info = {
 diff --git a/hw/misc/esp32c6_spi_mem.c b/hw/misc/esp32c6_spi_mem.c
-index 3501197..8a9b37a 100644
+index 3501197..aaf3d2f 100644
 --- a/hw/misc/esp32c6_spi_mem.c
 +++ b/hw/misc/esp32c6_spi_mem.c
-@@ -56,7 +56,9 @@ static void esp32c6_spi_mem_load_page(ESP32C6SpiMemState *s, uint32_t entry_inde
+@@ -43,6 +43,29 @@ static uint32_t esp32c6_spi_mem_page_size(ESP32C6SpiMemState *s)
+     }
+ }
+ 
++/* `length` bytes of the flash at `at`, as the cache has them of a page of
++ * MMU entry `entry`. Decrypted where encryption is on and the entry says
++ * the page is encrypted: one set without its sensitive bit shows what the
++ * flash holds, as on the chip. */
++static void esp32c6_spi_mem_fetch(ESP32C6SpiMemState *s, uint32_t entry, uint64_t at, uint32_t length, uint8_t *to)
++{
++    /* An ESP32-H2 has this controller too, and no such block here. */
++    ESP32C3XtsAesClass *xts = s->xts_aes != NULL ? ESP32C3_XTS_AES_GET_CLASS(s->xts_aes) : NULL;
++
++    if (xts != NULL && (entry & C6_MMU_SENSITIVE_BIT) && xts->is_flash_enc_enabled(s->xts_aes)) {
++        /* Decrypted in units of 128 bytes, of which a line is a part. */
++        const uint64_t from = ROUND_DOWN(at, ESP32C3_XTS_AES_DATA_UNIT_SIZE);
++        const uint32_t whole = ROUND_UP(at + length, ESP32C3_XTS_AES_DATA_UNIT_SIZE) - from;
++        g_autofree uint8_t *data = g_malloc(whole);
++
++        blk_pread(s->flash_blk, from, whole, data, 0);
++        xts->decrypt(s->xts_aes, from, data, whole);
++        memcpy(to, data + (at - from), length);
++    } else {
++        blk_pread(s->flash_blk, at, length, to, 0);
++    }
++}
++
+ static void esp32c6_spi_mem_load_page(ESP32C6SpiMemState *s, uint32_t entry_index,
+                                       uint32_t mmu_val)
+ {
+@@ -56,21 +79,56 @@ static void esp32c6_spi_mem_load_page(ESP32C6SpiMemState *s, uint32_t entry_inde
      if (virtual_offset + page_size > memory_region_size(s->dcache_mr)) {
          return;
      }
@@ -10978,7 +11191,14 @@ index 3501197..8a9b37a 100644
          uint32_t page_number = mmu_val & C6_MMU_PAGE_NUM_MASK;
          uint32_t physical_offset = page_number * page_size;
  #if SPI_MEM_DEBUG
-@@ -70,7 +72,40 @@ static void esp32c6_spi_mem_load_page(ESP32C6SpiMemState *s, uint32_t entry_inde
+         qemu_log("SPI_MEM: load page entry=%u page=%u flash_off=0x%x virt_off=0x%x page_sz=%u\n",
+                  entry_index, page_number, physical_offset, virtual_offset, page_size);
+ #endif
+-        blk_pread(s->flash_blk, physical_offset, page_size, cache_data, 0);
++        esp32c6_spi_mem_fetch(s, mmu_val, physical_offset, page_size, cache_data);
+     } else {
+         uint32_t *word_data = (uint32_t *)cache_data;
+         for (uint32_t i = 0; i < page_size / sizeof(uint32_t); i++) {
              word_data[i] = 0xDEADBEEF;
          }
      }
@@ -11011,8 +11231,8 @@ index 3501197..8a9b37a 100644
 +        const uint32_t length = MIN(end - from, page_size - offset);
 +
 +        if (entry & C6_MMU_VALID_BIT) {
-+            blk_pread(s->flash_blk, (uint64_t) (entry & C6_MMU_PAGE_NUM_MASK) * page_size + offset, length,
-+                      (uint8_t *) memory_region_get_ram_ptr(s->dcache_mr) + from, 0);
++            esp32c6_spi_mem_fetch(s, entry, (uint64_t) (entry & C6_MMU_PAGE_NUM_MASK) * page_size + offset, length,
++                                  (uint8_t *) memory_region_get_ram_ptr(s->dcache_mr) + from);
 +            memory_region_flush_rom_device(s->dcache_mr, from, length);
 +        }
 +        from += length;
@@ -11329,7 +11549,7 @@ index 0000000..ad0faab
 +
 +type_init(esp32c6_wifi_register_types)
 diff --git a/hw/misc/esp32s3_cache.c b/hw/misc/esp32s3_cache.c
-index ef75966..e58887e 100644
+index ef75966..600497e 100644
 --- a/hw/misc/esp32s3_cache.c
 +++ b/hw/misc/esp32s3_cache.c
 @@ -23,6 +23,7 @@
@@ -11340,7 +11560,24 @@ index ef75966..e58887e 100644
  #include "hw/misc/esp32s3_reg.h"
  
  
-@@ -82,6 +83,68 @@ static void esp32s3_mmu_invalidate_page(ESP32S3CacheState *s, hwaddr virt_addr,
+@@ -69,11 +70,16 @@ static void esp32s3_mmu_invalidate_page(ESP32S3CacheState *s, hwaddr virt_addr,
+         }
+     };
+     memory_region_notify_iommu(&s->iommu, 0, event);
++    memory_region_notify_iommu(&s->iommu_code, 0, event);
+ 
+     /* If the page was mapped to flash, clear the content */
+     if (!is_psram && clear_mr) {
+         const uint32_t invalid_value = 0xdeadbeef;
+         uint32_t* cache_word_data = (void*) ((uintptr_t) memory_region_get_ram_ptr(&s->flash_mr) + phys_addr);
++        /* Not what the flash holds, so nothing that was fetched. */
++        for (uint32_t i = phys_addr / 4096; i < (phys_addr + ESP32S3_PAGE_SIZE) / 4096 && i < ARRAY_SIZE(s->fetched); i++) {
++            s->fetched[i] = flash_version(i) - 1;
++        }
+ 
+         for (int i = 0; i < ESP32S3_PAGE_SIZE / sizeof(invalid_value); i++) {
+             cache_word_data[i] = invalid_value;
+@@ -82,6 +88,96 @@ static void esp32s3_mmu_invalidate_page(ESP32S3CacheState *s, hwaddr virt_addr,
  }
  
  
@@ -11350,12 +11587,25 @@ index ef75966..e58887e 100644
 + * there, where a chip raises its cache error or fetches nonsense. */
 +static void esp32s3_cache_windows(ESP32S3CacheState *s)
 +{
-+    memory_region_transaction_begin();
-+    memory_region_set_enabled(&s->dcache, s->dcache_enable && !flash_busy() &&
-+                              !(s->regs[ESP32S3_CACHE_REG_IDX(A_EXTMEM_DCACHE_CTRL1)] & 1));
-+    memory_region_set_enabled(&s->icache, s->icache_enable && !flash_busy() &&
-+                              !(s->regs[ESP32S3_CACHE_REG_IDX(A_EXTMEM_ICACHE_CTRL1)] & 1));
-+    memory_region_transaction_commit();
++    const bool open[2] = {
++        s->dcache_enable && !flash_busy() && !(s->regs[ESP32S3_CACHE_REG_IDX(A_EXTMEM_DCACHE_CTRL1)] & 1),
++        s->icache_enable && !flash_busy() && !(s->regs[ESP32S3_CACHE_REG_IDX(A_EXTMEM_ICACHE_CTRL1)] & 1),
++    };
++
++    /* By the translation and not by taking the region out of the memory map,
++     * which is then made anew: firmware shuts both around every few bytes it
++     * writes to its flash, and an update of 200 KB took minutes. */
++    for (unsigned i = 0; i < 2; i++) {
++        if (s->open[i] != open[i]) {
++            IOMMUTLBEvent event = {
++                .type = IOMMU_NOTIFIER_UNMAP,
++                .entry = { .target_as = &s->flash_as, .addr_mask = ESP32S3_EXTMEM_REGION_SIZE - 1 },
++            };
++
++            s->open[i] = open[i];
++            memory_region_notify_iommu(i == 0 ? &s->iommu : &s->iommu_code, 0, event);
++        }
++    }
 +}
 +
 +
@@ -11379,19 +11629,34 @@ index ef75966..e58887e 100644
 +    while (from < end) {
 +        const ESP32S3MMUEntry entry = s->mmu[from / ESP32S3_PAGE_SIZE];
 +        const uint32_t offset = from % ESP32S3_PAGE_SIZE;
-+        const uint32_t length = MIN(end - from, ESP32S3_PAGE_SIZE - offset);
++        const uint32_t length = MIN(end - from, 4096 - offset % 4096);
 +        const uint64_t physical = (uint64_t) entry.page_number * ESP32S3_PAGE_SIZE + offset;
++        const uint32_t sector = physical / 4096;
 +
-+        if (!entry.invalid && entry.type == ESP32S3_MMU_TYPE_FLASH &&
++        /* A page not mapped to the flash is passed over whole. */
++        if (entry.invalid || entry.type != ESP32S3_MMU_TYPE_FLASH) {
++            from += ESP32S3_PAGE_SIZE - offset;
++            continue;
++        }
++        /* What was not written since it was fetched is as it was, and firmware
++         * that empties its caches at each few bytes it writes is common. */
++        if (sector < ARRAY_SIZE(s->fetched) && s->fetched[sector] != flash_version(sector) &&
 +            physical + length <= memory_region_size(&s->flash_mr)) {
-+            g_autofree uint8_t *data = g_malloc(length);
++            /* Decrypted in units of 128 bytes, of which a line is a part. */
++            const uint64_t unit = ROUND_DOWN(physical, ESP32S3_XTS_AES_DATA_UNIT_SIZE);
++            const uint32_t whole = ROUND_UP(physical + length, ESP32S3_XTS_AES_DATA_UNIT_SIZE) - unit;
++            g_autofree uint8_t *data = g_malloc(whole);
 +
-+            blk_pread(s->flash_blk, physical, length, data, 0);
++            blk_pread(s->flash_blk, unit, whole, data, 0);
 +            if (xts_aes_class->is_flash_enc_enabled(s->xts_aes)) {
-+                xts_aes_class->decrypt(s->xts_aes, physical, data, length);
++                xts_aes_class->decrypt(s->xts_aes, unit, data, whole);
 +            }
 +            /* Which drops what was translated from there too. */
-+            address_space_write_rom(&s->flash_as, physical, MEMTXATTRS_UNSPECIFIED, data, length);
++            address_space_write_rom(&s->flash_as, physical, MEMTXATTRS_UNSPECIFIED,
++                                    data + (physical - unit), length);
++            if (length == 4096) {
++                s->fetched[sector] = flash_version(sector);
++            }
 +        }
 +        from += length;
 +    }
@@ -11409,7 +11674,18 @@ index ef75966..e58887e 100644
  static inline void esp32s3_write_mmu_value(ESP32S3CacheState *s, hwaddr reg_addr, uint32_t value)
  {
      ESP32S3XtsAesClass *xts_aes_class = ESP32S3_XTS_AES_GET_CLASS(s->xts_aes);
-@@ -134,13 +197,13 @@ static uint64_t esp32s3_cache_read(void *opaque, hwaddr addr, unsigned int size)
+@@ -107,6 +203,10 @@ static inline void esp32s3_write_mmu_value(ESP32S3CacheState *s, hwaddr reg_addr
+             if (e.type == ESP32S3_MMU_TYPE_FLASH && s->flash_blk != NULL) {
+                 uint8_t* cache_data = ((uint8_t*) memory_region_get_ram_ptr(&s->flash_mr)) + physical_address;
+                 blk_pread(s->flash_blk, physical_address, ESP32S3_PAGE_SIZE, cache_data, 0);
++                for (uint32_t i = physical_address / 4096; i < (physical_address + ESP32S3_PAGE_SIZE) / 4096 &&
++                     i < ARRAY_SIZE(s->fetched); i++) {
++                    s->fetched[i] = flash_version(i);
++                }
+ 
+                 if (xts_aes_class->is_flash_enc_enabled(s->xts_aes)) {
+                     xts_aes_class->decrypt(s->xts_aes, physical_address, cache_data, ESP32S3_PAGE_SIZE);
+@@ -134,13 +234,13 @@ static uint64_t esp32s3_cache_read(void *opaque, hwaddr addr, unsigned int size)
              r = s->dcache_enable;
              break;
          case A_EXTMEM_DCACHE_CTRL1:
@@ -11425,7 +11701,7 @@ index ef75966..e58887e 100644
              break;
          /* For the following registers, mark the bit as done only if the feature was enabled */
          case A_EXTMEM_DCACHE_SYNC_CTRL:
-@@ -221,15 +284,30 @@ static void esp32s3_cache_write(void *opaque, hwaddr addr, uint64_t value,
+@@ -221,15 +321,30 @@ static void esp32s3_cache_write(void *opaque, hwaddr addr, uint64_t value,
          switch (addr) {
              case A_EXTMEM_DCACHE_CTRL:
                  s->dcache_enable = value & 1;
@@ -11460,7 +11736,7 @@ index ef75966..e58887e 100644
                  break;
              case A_EXTMEM_ICACHE_FREEZE:
                  if (value & R_EXTMEM_ICACHE_FREEZE_ICACHE_FREEZE_ENA_MASK) {
-@@ -288,6 +366,11 @@ static void esp32s3_cache_reset_hold(Object *obj, ResetType type)
+@@ -288,6 +403,11 @@ static void esp32s3_cache_reset_hold(Object *obj, ResetType type)
      s->regs[ESP32S3_CACHE_REG_IDX(A_EXTMEM_DCACHE_AUTOLOAD_CTRL)] = R_EXTMEM_DCACHE_AUTOLOAD_CTRL_AUTOLOAD_DONE_MASK;
      /* Same goes for the manual preload */
      s->regs[ESP32S3_CACHE_REG_IDX(A_EXTMEM_DCACHE_PRELOAD_CTRL)] = R_EXTMEM_DCACHE_PRELOAD_CTRL_PRELOAD_DONE_MASK;
@@ -11472,7 +11748,7 @@ index ef75966..e58887e 100644
  }
  
  static void esp32s3_cache_realize(DeviceState *dev, Error **errp)
-@@ -296,6 +379,9 @@ static void esp32s3_cache_realize(DeviceState *dev, Error **errp)
+@@ -296,6 +416,9 @@ static void esp32s3_cache_realize(DeviceState *dev, Error **errp)
      esp32s3_cache_reset_hold(OBJECT(dev), RESET_TYPE_COLD);
      ESP32S3CacheState *s = ESP32S3_CACHE(dev);
  
@@ -11482,15 +11758,45 @@ index ef75966..e58887e 100644
      /* Make sure XTS_AES was set or issue an error */
      if (s->xts_aes == NULL) {
          error_report("[CACHE] XTS_AES controller must be set!");
-@@ -340,7 +426,7 @@ static void esp32s3_cache_init(Object *obj)
+@@ -334,13 +457,18 @@ static void esp32s3_cache_init(Object *obj)
+                             TYPE_ESP32S3_MMU_REGION,
+                             OBJECT(s),
+                             "esp32s3_iommu", ESP32S3_EXTMEM_REGION_SIZE);
++    memory_region_init_iommu(&s->iommu_code,
++                            sizeof(s->iommu_code),
++                            TYPE_ESP32S3_MMU_REGION,
++                            OBJECT(s),
++                            "esp32s3_iommu.code", ESP32S3_EXTMEM_REGION_SIZE);
+ 
+     /* The Dcache and the Icache are just aliases to the iommu memory region since all the accesses will require
+      * to go through a translation. */
      memory_region_init_alias(&s->dcache, OBJECT(s), "esp32s3.dcache",
                             MEMORY_REGION(&s->iommu), 0, ESP32S3_EXTMEM_REGION_SIZE);
      memory_region_init_alias(&s->icache, OBJECT(s), "esp32s3.icache",
 -                           &s->dcache, 0, ESP32S3_EXTMEM_REGION_SIZE);
-+                           MEMORY_REGION(&s->iommu), 0, ESP32S3_EXTMEM_REGION_SIZE);
++                           MEMORY_REGION(&s->iommu_code), 0, ESP32S3_EXTMEM_REGION_SIZE);
  
      sysbus_init_mmio(sbd, &s->iomem);
  }
+@@ -382,7 +510,7 @@ static uint64_t esp32s3_mmu_region_page_size(IOMMUMemoryRegion *iommu)
+ static IOMMUTLBEntry esp32s3_mmu_region_translate(IOMMUMemoryRegion *iommu, hwaddr addr,
+                                                   IOMMUAccessFlags flag, int iommu_idx)
+ {
+-    ESP32S3CacheState *s = container_of(iommu, ESP32S3CacheState, iommu);
++    ESP32S3CacheState *s = ESP32S3_CACHE(memory_region_owner(MEMORY_REGION(iommu)));
+ 
+     IOMMUTLBEntry ret = {
+         /* Flash address space by default (most likely) */
+@@ -406,6 +534,9 @@ static IOMMUTLBEntry esp32s3_mmu_region_translate(IOMMUMemoryRegion *iommu, hwad
+     } else {
+         ret.perm = (s->flash_blk == NULL) ? IOMMU_NONE : IOMMU_RO;
+     }
++    if (!s->open[iommu == &s->iommu_code]) {
++        ret.perm = IOMMU_NONE;
++    }
+ 
+ #if CACHE_DEBUG
+     info_report("[Cache] Translate virtual address %08lx to %08lx (idx: %d, val: %x, offset: %08x)\x1b[0m\n", ret.iova, ret.translated_addr, index, entry.val, offset);
 diff --git a/hw/misc/esp32s3_rng.c b/hw/misc/esp32s3_rng.c
 index c4fed3d..cffeedd 100644
 --- a/hw/misc/esp32s3_rng.c
@@ -12201,6 +12507,18 @@ index 0000000..444726d
 +};
 +
 +DEFINE_TYPES(esp32s3_wifi_types)
+diff --git a/hw/misc/esp32s3_xts_aes.c b/hw/misc/esp32s3_xts_aes.c
+index 9812ccd..b9f0110 100644
+--- a/hw/misc/esp32s3_xts_aes.c
++++ b/hw/misc/esp32s3_xts_aes.c
+@@ -24,7 +24,6 @@
+ 
+ #define XTS_AES_KEY_SIZE_128                    32
+ #define XTS_AES_KEY_SIZE_256                    64
+-#define ESP32S3_XTS_AES_DATA_UNIT_SIZE          128
+ #define ESP32S3_XTS_AES_TWEAK_VALUE             0x3FFFFF80
+ 
+ struct xts_aes_keys_ctx {
 diff --git a/hw/misc/esp8266_wifi.c b/hw/misc/esp8266_wifi.c
 new file mode 100644
 index 0000000..5322b34
@@ -12950,7 +13268,7 @@ index 0000000..0d7cf71
 +
 +type_init(esp_saradc_register_types)
 diff --git a/hw/misc/meson.build b/hw/misc/meson.build
-index dc9ff35..5d13276 100644
+index dc9ff35..0023a2f 100644
 --- a/hw/misc/meson.build
 +++ b/hw/misc/meson.build
 @@ -145,7 +145,17 @@ system_ss.add(when: 'CONFIG_XTENSA_ESP32', if_true: files(
@@ -13020,6 +13338,14 @@ index dc9ff35..5d13276 100644
    'esp32s3_pms.c',
    'esp_hmac.c',
    'esp32s3_hmac.c'
+@@ -295,6 +319,7 @@ if gcrypt.found()
+     'esp32c6_aes.c',
+     'esp_rsa.c',
+     'esp32c6_rsa.c',
++    'esp32c3_xts_aes.c',
+     'esp_ecc.c',
+   ))
+   system_ss.add(when: [gcrypt, 'CONFIG_RISCV_ESP32H2'], if_true: files(
 diff --git a/hw/misc/sx126x.c b/hw/misc/sx126x.c
 new file mode 100644
 index 0000000..d417881
@@ -14527,6 +14853,19 @@ index 00a9e9d..b2ce85f 100644
  system_ss.add(when: 'CONFIG_XGMAC', if_true: files('xgmac.c'))
  system_ss.add(when: 'CONFIG_MIPSNET', if_true: files('mipsnet.c'))
  system_ss.add(when: 'CONFIG_XILINX_AXI', if_true: files('xilinx_axienet.c'))
+diff --git a/hw/nvram/esp_efuse.c b/hw/nvram/esp_efuse.c
+index 7ee3fd6..c7c52cb 100644
+--- a/hw/nvram/esp_efuse.c
++++ b/hw/nvram/esp_efuse.c
+@@ -511,7 +511,7 @@ static uint32_t virt_efuse_dis_download_manual_encrypt(ESPEfuseState *s)
+ 
+ static uint32_t virt_efuse_get_spi_boot_crypt_cnt(ESPEfuseState *s)
+ {
+-    return FIELD_EX32(s->efuses.blocks.rd_repeat_data1, EFUSE_RD_REPEAT_DATA1, SPI_BOOT_CRYPT_CNT) != 0;
++    return FIELD_EX32(s->efuses.blocks.rd_repeat_data1, EFUSE_RD_REPEAT_DATA1, SPI_BOOT_CRYPT_CNT);
+ }
+ 
+ /**
 diff --git a/hw/riscv/Kconfig b/hw/riscv/Kconfig
 index f0ddccb..3741ab7 100644
 --- a/hw/riscv/Kconfig
@@ -14815,7 +15154,7 @@ index f3a824c..68cc1ad 100644
  
  
 diff --git a/hw/riscv/esp32c3_clk.c b/hw/riscv/esp32c3_clk.c
-index a3346cf..aa88839 100644
+index a3346cf..6e5f4d3 100644
 --- a/hw/riscv/esp32c3_clk.c
 +++ b/hw/riscv/esp32c3_clk.c
 @@ -13,12 +13,15 @@
@@ -14903,8 +15242,17 @@ index a3346cf..aa88839 100644
  
      /* Divider for PLL clock and APB  frequency */
      s->cpuperconf = (ESP32C3_PERIOD_SEL_80 << R_SYSTEM_CPU_PER_CONF_CPUPERIOD_SEL_SHIFT) |
+@@ -136,6 +176,8 @@ static void esp32c3_clock_reset_hold(Object *obj, ResetType type)
+     s->bt_lpck_div_int = 0xFF;
+     s->bt_lpck_div_frac = 0x02001001;
+ 
++    s->sys_ext_dev_enc_dec_ctrl = 0;
++
+     /* Initialize the IRQs */
+     s->levels = 0;
+     for (int i = 0 ; i < ESP32C3_SYSTEM_CPU_INTR_COUNT; i++) {
 diff --git a/hw/riscv/esp32c6.c b/hw/riscv/esp32c6.c
-index d6b493b..f429d01 100644
+index d6b493b..0071c51 100644
 --- a/hw/riscv/esp32c6.c
 +++ b/hw/riscv/esp32c6.c
 @@ -8,6 +8,7 @@
@@ -14940,7 +15288,15 @@ index d6b493b..f429d01 100644
  #define ESP32C6_RESET_ADDRESS       0x40000000
  #define ESP32C6_RESET_GPIO_NAME     "esp32c6.machine.reset_gpio"
  #define MB (1024*1024)
-@@ -120,6 +128,21 @@ static void esp32c6_reset_request(void *opaque, int n, int level)
+@@ -89,6 +97,7 @@ struct Esp32C6MachineState {
+     ESP32C6PcrState pcr;
+     ESP32C6LpState lp;
+     ESP32C6SpiMemState spi_mem;
++    ESP32C3XtsAesState xts_aes;
+     ESP32C6I2cAnaMstState i2c_ana_mst;
+     ESP32C6ModemState modem;
+ };
+@@ -120,6 +129,21 @@ static void esp32c6_reset_request(void *opaque, int n, int level)
      }
  }
  
@@ -14962,7 +15318,7 @@ index d6b493b..f429d01 100644
  static void esp32c6_init_spi_flash(Esp32C6MachineState *ms, BlockBackend *blk)
  {
      DeviceState *spi_master = DEVICE(&ms->spi1);
-@@ -236,6 +259,28 @@ static void esp32c6_load_firmware(MachineState *machine)
+@@ -236,6 +260,28 @@ static void esp32c6_load_firmware(MachineState *machine)
      }
  }
  
@@ -14991,7 +15347,7 @@ index d6b493b..f429d01 100644
  static void esp32c6_machine_init(MachineState *machine)
  {
      BlockBackend *blk = NULL;
-@@ -285,6 +330,8 @@ static void esp32c6_machine_init(MachineState *machine)
+@@ -285,6 +331,8 @@ static void esp32c6_machine_init(MachineState *machine)
      memory_region_init_ram(rtcram, NULL, "esp32c6.rtcram",
                            memmap[ESP32C6_MEMREGION_RTCFAST].size, &error_fatal);
      memory_region_add_subregion(sys_mem, memmap[ESP32C6_MEMREGION_RTCFAST].base, rtcram);
@@ -15000,7 +15356,7 @@ index d6b493b..f429d01 100644
  
      esp32c6_load_firmware(machine);
  
-@@ -295,6 +342,7 @@ static void esp32c6_machine_init(MachineState *machine)
+@@ -295,6 +343,7 @@ static void esp32c6_machine_init(MachineState *machine)
  
      qdev_init_gpio_in_named(DEVICE(&ms->soc), esp32c6_reset_request,
                             ESP32C6_RESET_GPIO_NAME, 1);
@@ -15008,7 +15364,24 @@ index d6b493b..f429d01 100644
  
      /* Initialize child objects */
      for (int i = 0; i < ESP32C6_UART_COUNT; ++i) {
-@@ -379,9 +427,13 @@ static void esp32c6_machine_init(MachineState *machine)
+@@ -325,6 +374,7 @@ static void esp32c6_machine_init(MachineState *machine)
+     object_initialize_child(OBJECT(machine), "pcr", &ms->pcr, TYPE_ESP32C6_PCR);
+     object_initialize_child(OBJECT(machine), "lp", &ms->lp, TYPE_ESP32C6_LP);
+     object_initialize_child(OBJECT(machine), "spi_mem", &ms->spi_mem, TYPE_ESP32C6_SPI_MEM);
++    object_initialize_child(OBJECT(machine), "xts_aes", &ms->xts_aes, TYPE_ESP32C6_XTS_AES);
+     object_initialize_child(OBJECT(machine), "i2c_ana_mst", &ms->i2c_ana_mst, TYPE_ESP32C6_I2C_ANA_MST);
+     object_initialize_child(OBJECT(machine), "modem_lpcon", &ms->modem, TYPE_ESP32C6_MODEM);
+ 
+@@ -358,7 +408,7 @@ static void esp32c6_machine_init(MachineState *machine)
+ 
+     /* SPI1 (Flash) */
+     {
+-        ms->spi1.parent.xts_aes = NULL;
++        ms->spi1.parent.xts_aes = &ms->xts_aes;
+         sysbus_realize(SYS_BUS_DEVICE(&ms->spi1), &error_fatal);
+         MemoryRegion *mr = sysbus_mmio_get_region(SYS_BUS_DEVICE(&ms->spi1), 0);
+         memory_region_add_subregion_overlap(sys_mem, DR_REG_SPI1_BASE, mr, 0);
+@@ -379,9 +429,13 @@ static void esp32c6_machine_init(MachineState *machine)
  
      /* GPIO */
      {
@@ -15022,7 +15395,7 @@ index d6b493b..f429d01 100644
      }
  
      /* Cache (EXTMEM) */
-@@ -419,6 +471,13 @@ static void esp32c6_machine_init(MachineState *machine)
+@@ -419,6 +473,13 @@ static void esp32c6_machine_init(MachineState *machine)
          qdev_connect_gpio_out_named(DEVICE(&ms->lp), ESP32C6_LP_RESET_GPIO, 0,
                                      qdev_get_gpio_in_named(DEVICE(&ms->soc),
                                          ESP32C6_RESET_GPIO_NAME, 0));
@@ -15036,17 +15409,25 @@ index d6b493b..f429d01 100644
      }
  
      /* SPI0 MEM controller (MMU, timing calibration) */
-@@ -427,11 +486,25 @@ static void esp32c6_machine_init(MachineState *machine)
+@@ -427,9 +488,31 @@ static void esp32c6_machine_init(MachineState *machine)
              ms->spi_mem.flash_blk = blk;
          }
          ms->spi_mem.dcache_mr = &ms->cache.cache;
++        ms->spi_mem.xts_aes = &ms->xts_aes;
 +        ms->cache.invalidate = esp32c6_spi_mem_invalidate;
 +        ms->cache.mmu = &ms->spi_mem;
          sysbus_realize(SYS_BUS_DEVICE(&ms->spi_mem), &error_fatal);
          MemoryRegion *mr = sysbus_mmio_get_region(SYS_BUS_DEVICE(&ms->spi_mem), 0);
          memory_region_add_subregion_overlap(sys_mem, ESP32C6_SPI_MEM_BASE, mr, 0);
-     }
- 
++
++        /* What encrypts and decrypts the flash, among SPI0's registers. */
++        ms->xts_aes.efuse = ESP_EFUSE(&ms->efuse);
++        ms->xts_aes.clock = &ms->clock.parent;
++        sysbus_realize(SYS_BUS_DEVICE(&ms->xts_aes), &error_fatal);
++        memory_region_add_subregion_overlap(sys_mem, ESP32C6_SPI_MEM_BASE + 0x300,
++                                            sysbus_mmio_get_region(SYS_BUS_DEVICE(&ms->xts_aes), 0), 1);
++    }
++
 +    /* The ADC, which ESP-IDF calibrates as an application starts. */
 +    {
 +        DeviceState *saradc = qdev_new(TYPE_ESP_SARADC);
@@ -15057,12 +15438,10 @@ index d6b493b..f429d01 100644
 +        sysbus_realize_and_unref(SYS_BUS_DEVICE(saradc), &error_fatal);
 +        memory_region_add_subregion_overlap(sys_mem, 0x6000e000,
 +                                            sysbus_mmio_get_region(SYS_BUS_DEVICE(saradc), 0), 0);
-+    }
-+
+     }
+ 
      /* I2C Analog Master */
-     {
-         sysbus_realize(SYS_BUS_DEVICE(&ms->i2c_ana_mst), &error_fatal);
-@@ -453,6 +526,63 @@ static void esp32c6_machine_init(MachineState *machine)
+@@ -453,6 +536,63 @@ static void esp32c6_machine_init(MachineState *machine)
          }
      }
  
@@ -15126,7 +15505,7 @@ index d6b493b..f429d01 100644
      /* SHA */
      {
          ms->sha.parent.parent.gdma = ESP_GDMA(&ms->gdma);
-@@ -494,6 +624,8 @@ static void esp32c6_machine_init(MachineState *machine)
+@@ -494,6 +634,8 @@ static void esp32c6_machine_init(MachineState *machine)
      /* MODEM_LPCON (modem clock control) */
      {
          sysbus_realize(SYS_BUS_DEVICE(&ms->modem), &error_fatal);
@@ -15135,7 +15514,7 @@ index d6b493b..f429d01 100644
          MemoryRegion *mr = sysbus_mmio_get_region(SYS_BUS_DEVICE(&ms->modem), 0);
          memory_region_add_subregion_overlap(sys_mem, ESP32C6_MODEM_BASE, mr, 0);
      }
-@@ -552,6 +684,9 @@ static void esp32c6_machine_init(MachineState *machine)
+@@ -552,6 +694,9 @@ static void esp32c6_machine_init(MachineState *machine)
      /* Catch-all for the entire peripheral address space (priority -1000).
       * Specific devices mapped above at priority 0 take precedence. */
      create_unimplemented_device("esp32c6.peripherals", ESP32C6_IO_START_ADDR, 0x100000);
@@ -15145,6 +15524,41 @@ index d6b493b..f429d01 100644
      create_unimplemented_device("esp32c6.hp_peri", 0x20000000, 0x100000);
  }
  
+diff --git a/hw/riscv/esp32c6_clk.c b/hw/riscv/esp32c6_clk.c
+index 47136fb..f20fcb0 100644
+--- a/hw/riscv/esp32c6_clk.c
++++ b/hw/riscv/esp32c6_clk.c
+@@ -11,8 +11,30 @@
+ #include "qemu/module.h"
+ #include "hw/riscv/esp32c6_clk.h"
+ 
++/* HP_SYSTEM_EXTERNAL_DEVICE_ENCRYPT_DECRYPT_CONTROL, which lets SPI1 write
++ * what the encrypting block made: the first register here, not at the C3's. */
++static uint64_t esp32c6_encrypt_read(void *opaque, hwaddr addr, unsigned int size)
++{
++    return ESP32C3_CLOCK(opaque)->sys_ext_dev_enc_dec_ctrl;
++}
++
++static void esp32c6_encrypt_write(void *opaque, hwaddr addr, uint64_t value, unsigned int size)
++{
++    ESP32C3_CLOCK(opaque)->sys_ext_dev_enc_dec_ctrl = value & 0xf;
++}
++
++static const MemoryRegionOps esp32c6_encrypt_ops = {
++    .read =  esp32c6_encrypt_read,
++    .write = esp32c6_encrypt_write,
++    .endianness = DEVICE_LITTLE_ENDIAN,
++};
++
+ static void esp32c6_clock_init(Object *obj)
+ {
++    ESP32C6ClockState *s = ESP32C6_CLOCK(obj);
++
++    memory_region_init_io(&s->encrypt, obj, &esp32c6_encrypt_ops, s, "esp32c6.encrypt-control", 4);
++    memory_region_add_subregion_overlap(&s->parent.iomem, 0, &s->encrypt, 1);
+ }
+ 
+ static void esp32c6_clock_class_init(ObjectClass *klass, void *data)
 diff --git a/hw/riscv/esp32h2.c b/hw/riscv/esp32h2.c
 index 071d63c..5349b0d 100644
 --- a/hw/riscv/esp32h2.c
@@ -18430,10 +18844,10 @@ index 0000000..2f9a36d
 +void stm32_flash_create(MemoryRegion *system, uint32_t size, bool l4, qemu_irq irq);
 diff --git a/include/hw/block/flash_busy.h b/include/hw/block/flash_busy.h
 new file mode 100644
-index 0000000..4f85ebc
+index 0000000..86c9d4c
 --- /dev/null
 +++ b/include/hw/block/flash_busy.h
-@@ -0,0 +1,23 @@
+@@ -0,0 +1,29 @@
 +/*
 + * flash_busy.h -- a board's NOR flash busy for as long as a program or an
 + * erase takes one, for hull: its status register says so, it takes no other
@@ -18454,6 +18868,12 @@ index 0000000..4f85ebc
 +
 +/* It is off: nothing goes on. */
 +void flash_busy_end(void);
++
++/* Which of its sectors of 4 KiB have changed: `length` bytes at `at` are written
++ * or erased, and how many times a sector was. A cache told to drop everything
++ * asks, and fetches again only what is not as it was. */
++void flash_changed(uint64_t at, uint64_t length);
++uint32_t flash_version(uint32_t sector);
 +
 +/* Told each time it becomes busy and is no more. */
 +void flash_busy_watch(Notifier *who);
@@ -19373,6 +19793,43 @@ index 0000000..256caee
 +REG32(C3_WIFI_TX_DURATION, 0x318);
 +REG32(C3_WIFI_OFFSET_REG, 0xc64);
 +
+diff --git a/include/hw/misc/esp32c3_xts_aes.h b/include/hw/misc/esp32c3_xts_aes.h
+index 95775b8..da9232d 100644
+--- a/include/hw/misc/esp32c3_xts_aes.h
++++ b/include/hw/misc/esp32c3_xts_aes.h
+@@ -22,7 +22,11 @@
+ #define ESP32C3_XTS_AES_GET_CLASS(obj) OBJECT_GET_CLASS(ESP32C3XtsAesClass, obj, TYPE_ESP32C3_XTS_AES)
+ #define ESP32C3_XTS_AES_CLASS(klass) OBJECT_CLASS_CHECK(ESP32C3XtsAesClass, klass, TYPE_ESP32C3_XTS_AES)
+ 
+-#define ESP32C3_XTS_AES_PLAIN_REG_CNT 8
++/* The C6's, in its SPI0, which encrypts lines of 64 bytes too. */
++#define TYPE_ESP32C6_XTS_AES "misc.esp32c6.xts_aes"
++
++#define ESP32C3_XTS_AES_PLAIN_REG_CNT 16
++#define ESP32C3_XTS_AES_DATA_UNIT_SIZE 128
+ #define ESP32C3_XTS_AES_REGS_SIZE (0x60)
+ 
+ /**
+@@ -41,6 +45,7 @@ typedef struct ESP32C3XtsAesState {
+ 
+     uint32_t plaintext[ESP32C3_XTS_AES_PLAIN_REG_CNT];
+     uint32_t ciphertext[ESP32C3_XTS_AES_PLAIN_REG_CNT];
++    uint32_t line_max;      /* 32 bytes, or the C6's 64 */
+     uint32_t linesize;
+     uint32_t destination;
+     uint64_t physical_addr;
+@@ -69,8 +74,10 @@ REG32(XTS_AES_PLAIN_5_REG, 0x0014)
+ REG32(XTS_AES_PLAIN_6_REG, 0x0018)
+ REG32(XTS_AES_PLAIN_7_REG, 0x001C)
+ 
++REG32(XTS_AES_PLAIN_15_REG, 0x003C)
++
+ REG32(XTS_AES_LINESIZE_REG, 0x0040)
+-    FIELD(XTS_AES_LINESIZE_REG, XTS_AES_LINESIZE, 0, 1)
++    FIELD(XTS_AES_LINESIZE_REG, XTS_AES_LINESIZE, 0, 2)
+ 
+ REG32(XTS_AES_DESTINATION_REG, 0x0044)
+     FIELD(XTS_AES_DESTINATION_REG, XTS_AES_DESTINATION, 0, 1)
 diff --git a/include/hw/misc/esp32c6_apm.h b/include/hw/misc/esp32c6_apm.h
 new file mode 100644
 index 0000000..0b62211
@@ -19510,12 +19967,30 @@ index 702453c..ce66e31 100644
  #define C6_ETS_TG0_WDT_LEVEL_INTR_SOURCE        53
  #define C6_ETS_TG1_T0_LEVEL_INTR_SOURCE         54
 diff --git a/include/hw/misc/esp32c6_spi_mem.h b/include/hw/misc/esp32c6_spi_mem.h
-index 522ca92..47ea0a2 100644
+index 522ca92..49d1d40 100644
 --- a/include/hw/misc/esp32c6_spi_mem.h
 +++ b/include/hw/misc/esp32c6_spi_mem.h
-@@ -36,3 +36,5 @@ typedef struct {
+@@ -12,6 +12,7 @@
+ #include "hw/sysbus.h"
+ #include "exec/memory.h"
+ #include "sysemu/block-backend.h"
++#include "hw/misc/esp32c3_xts_aes.h"
+ 
+ #define TYPE_ESP32C6_SPI_MEM "esp32c6.spi_mem"
+ #define ESP32C6_SPI_MEM(obj) OBJECT_CHECK(ESP32C6SpiMemState, (obj), TYPE_ESP32C6_SPI_MEM)
+@@ -20,6 +21,7 @@
+ #define ESP32C6_SPI_MEM_BASE    0x60002000
+ 
+ #define C6_MMU_VALID_BIT       (1 << 9)
++#define C6_MMU_SENSITIVE_BIT   (1 << 10)  /* encrypted in the flash */
+ #define C6_MMU_PAGE_NUM_MASK   0x1FF
+ #define C6_MMU_ENTRY_COUNT     256
+ #define C6_MMU_PAGE_SIZE       (64 * 1024)
+@@ -35,4 +37,7 @@ typedef struct {
+ 
      BlockBackend *flash_blk;
      MemoryRegion *dcache_mr;
++    ESP32C3XtsAesState *xts_aes;
  } ESP32C6SpiMemState;
 +
 +void esp32c6_spi_mem_invalidate(void *opaque, uint32_t at, uint32_t size);
@@ -19545,10 +20020,18 @@ index 0000000..ecf778e
 +    uint32_t last;      /* and the one the last went to */
 +};
 diff --git a/include/hw/misc/esp32s3_cache.h b/include/hw/misc/esp32s3_cache.h
-index c0a4159..f9cbeb4 100644
+index c0a4159..ba30455 100644
 --- a/include/hw/misc/esp32s3_cache.h
 +++ b/include/hw/misc/esp32s3_cache.h
-@@ -94,6 +94,7 @@ _Static_assert(sizeof(ESP32S3MMUEntry) == sizeof(uint32_t), "MMU Entry size must
+@@ -10,6 +10,7 @@
+ 
+ #pragma once
+ 
++#include "qemu/units.h"
+ #include "hw/sysbus.h"
+ #include "hw/hw.h"
+ #include "hw/registerfields.h"
+@@ -94,6 +95,7 @@ _Static_assert(sizeof(ESP32S3MMUEntry) == sizeof(uint32_t), "MMU Entry size must
  typedef struct {
      SysBusDevice parent;
      BlockBackend *flash_blk;
@@ -19556,7 +20039,26 @@ index c0a4159..f9cbeb4 100644
      SsiPsramState *psram;
      MemoryRegion iomem;
  
-@@ -231,7 +232,7 @@ REG32(EXTMEM_ICACHE_SYNC_CTRL, 0x88)
+@@ -102,12 +104,17 @@ typedef struct {
+     MemoryRegion dcache;
+     MemoryRegion icache;
+ 
+-    IOMMUMemoryRegion iommu; // Translation region that will be part of the system address space
++    /* Translation regions that will be part of the system address space: the
++     * data window's and the code window's, of one map, each open or shut. */
++    IOMMUMemoryRegion iommu;
++    IOMMUMemoryRegion iommu_code;
++    bool open[2];
+ 
+     /* Define an address space for the SPI flash */
+     AddressSpace flash_as;
+     /* Since there is no way to get a MemoryRegion out of a block device, use this memory region as a RO mirror */
+     MemoryRegion flash_mr;
++    uint32_t fetched[32 * MiB / 4096]; /* the version of each sector there, by flash_version() */
+     /* Define an address space for the PSRAM, if not NULL */
+     AddressSpace psram_as;
+ 
+@@ -231,7 +238,7 @@ REG32(EXTMEM_ICACHE_SYNC_CTRL, 0x88)
      FIELD(EXTMEM_ICACHE_SYNC_CTRL, SYNC_DONE, 1, 1)
      FIELD(EXTMEM_ICACHE_SYNC_CTRL, INVALIDATE_ENA, 0, 1)
  
@@ -19654,6 +20156,18 @@ index 0000000..c40137e
 +};
 +
 +hwaddr esp32s3_radio_base(int block);
+diff --git a/include/hw/misc/esp32s3_xts_aes.h b/include/hw/misc/esp32s3_xts_aes.h
+index 7790d49..6c671df 100644
+--- a/include/hw/misc/esp32s3_xts_aes.h
++++ b/include/hw/misc/esp32s3_xts_aes.h
+@@ -23,6 +23,7 @@
+ #define ESP32S3_XTS_AES_CLASS(klass) OBJECT_CLASS_CHECK(ESP32S3XtsAesClass, klass, TYPE_ESP32S3_XTS_AES)
+ 
+ #define ESP32S3_XTS_AES_PLAIN_REG_CNT 16
++#define ESP32S3_XTS_AES_DATA_UNIT_SIZE 128
+ #define ESP32S3_XTS_AES_REGS_SIZE (0x60)
+ 
+ /**
 diff --git a/include/hw/misc/esp8266_wifi.h b/include/hw/misc/esp8266_wifi.h
 new file mode 100644
 index 0000000..a972d7b
@@ -19788,6 +20302,18 @@ index d7e41fe..c94a9eb 100644
  
      /* IRQs for crosscore interrupts */
      qemu_irq irqs[ESP32C3_SYSTEM_CPU_INTR_COUNT];
+diff --git a/include/hw/riscv/esp32c6_clk.h b/include/hw/riscv/esp32c6_clk.h
+index f5b94b4..379e09f 100644
+--- a/include/hw/riscv/esp32c6_clk.h
++++ b/include/hw/riscv/esp32c6_clk.h
+@@ -18,6 +18,7 @@
+ 
+ typedef struct ESP32C6ClockState {
+     ESP32C3ClockState parent;
++    MemoryRegion encrypt;
+ } ESP32C6ClockState;
+ 
+ typedef struct ESP32C6ClockClass {
 diff --git a/include/hw/ssi/esp32_spi.h b/include/hw/ssi/esp32_spi.h
 index ead97f8..611aaec 100644
 --- a/include/hw/ssi/esp32_spi.h
@@ -19982,9 +20508,18 @@ index 2493bd6..efba13d 100644
      DWCSDMMCState sdmmc;
      DeviceState *eth;
 diff --git a/target/avr/cpu.c b/target/avr/cpu.c
-index 3132842..daba4c2 100644
+index 3132842..23e21bd 100644
 --- a/target/avr/cpu.c
 +++ b/target/avr/cpu.c
+@@ -78,7 +78,7 @@ static void avr_cpu_reset_hold(Object *obj, ResetType type)
+     }
+ 
+     env->pc_w = 0;
+-    env->sregI = 1;
++    env->sregI = 0;
+     env->sregC = 0;
+     env->sregZ = 0;
+     env->sregN = 0;
 @@ -285,6 +285,7 @@ static void avr_avr5_initfn(Object *obj)
      set_avr_feature(env, AVR_FEATURE_JMP_CALL);
      set_avr_feature(env, AVR_FEATURE_LPMX);
@@ -20010,10 +20545,10 @@ index 3132842..daba4c2 100644
  }
  
 diff --git a/target/avr/cpu.h b/target/avr/cpu.h
-index 4725535..d4d4031 100644
+index 4725535..87b9510 100644
 --- a/target/avr/cpu.h
 +++ b/target/avr/cpu.h
-@@ -244,4 +244,13 @@ bool avr_cpu_tlb_fill(CPUState *cs, vaddr address, int size,
+@@ -244,4 +244,14 @@ bool avr_cpu_tlb_fill(CPUState *cs, vaddr address, int size,
  
  #include "exec/cpu-all.h"
  
@@ -20022,13 +20557,14 @@ index 4725535..d4d4031 100644
 +    void *opaque;
 +    void (*spm)(void *opaque, uint32_t pc, uint32_t z, uint16_t word);
 +    void (*wdr)(void *opaque);
++    uint32_t flash_size;    /* a power of two, which the program counter wraps at; or 0 */
 +} AVRParts;
 +
 +extern AVRParts avr_parts;
 +
  #endif /* QEMU_AVR_CPU_H */
 diff --git a/target/avr/helper.c b/target/avr/helper.c
-index 345708a..a73ec07 100644
+index 345708a..2167e38 100644
 --- a/target/avr/helper.c
 +++ b/target/avr/helper.c
 @@ -19,6 +19,7 @@
@@ -20039,7 +20575,28 @@ index 345708a..a73ec07 100644
  #include "qemu/log.h"
  #include "qemu/error-report.h"
  #include "cpu.h"
-@@ -199,7 +200,24 @@ void helper_break(CPUAVRState *env)
+@@ -29,6 +30,8 @@
+ #include "exec/address-spaces.h"
+ #include "exec/helper-proto.h"
+ 
++AVRParts avr_parts;
++
+ bool avr_cpu_exec_interrupt(CPUState *cs, int interrupt_request)
+ {
+     CPUAVRState *env = cpu_env(cs);
+@@ -116,6 +119,11 @@ bool avr_cpu_tlb_fill(CPUState *cs, vaddr address, int size,
+     if (mmu_idx == MMU_CODE_IDX) {
+         /* Access to code in flash. */
+         paddr = OFFSET_CODE + address;
++        /* A part's program counter has the bits of its flash and no more:
++         * what runs past its end, as through erased pages, begins again. */
++        if (avr_parts.flash_size) {
++            paddr = OFFSET_CODE + (address & (avr_parts.flash_size - 1));
++        }
+         prot = PAGE_READ | PAGE_EXEC;
+         if (paddr >= OFFSET_DATA) {
+             /*
+@@ -199,7 +207,22 @@ void helper_break(CPUAVRState *env)
  
  void helper_wdr(CPUAVRState *env)
  {
@@ -20050,8 +20607,6 @@ index 345708a..a73ec07 100644
 +        qemu_log_mask(LOG_UNIMP, "WDG reset (not implemented)\n");
 +    }
 +}
-+
-+AVRParts avr_parts;
 +
 +/* SPM, at byte address `pc`: R1:R0 to the page RAMPZ:Z names, as the board's
 + * flash controller does it (hw/avr/atmega_parts.c). */
@@ -20078,7 +20633,7 @@ index 4d02e64..c701d05 100644
  DEF_HELPER_1(break, noreturn, env)
  DEF_HELPER_1(sleep, noreturn, env)
 diff --git a/target/avr/translate.c b/target/avr/translate.c
-index 2d51892..d577491 100644
+index 2d51892..075c166 100644
 --- a/target/avr/translate.c
 +++ b/target/avr/translate.c
 @@ -1294,6 +1294,7 @@ static bool trans_SBIC(DisasContext *ctx, arg_SBIC *a)
@@ -20175,6 +20730,46 @@ index 2d51892..d577491 100644
      gen_helper_wdr(tcg_env);
  
      return true;
+@@ -2607,6 +2620,17 @@ static void translate(DisasContext *ctx)
+     uint32_t opcode = next_word(ctx);
+ 
+     if (!decode_insn(ctx, opcode)) {
++        /* On a board there is nobody to stop for. A part ignores bit 3 of
++         * SBRS, SBRC, BST and BLD, so erased flash, 0xffff, is SBRS r31,7 and
++         * is run through; what it does of the other words that are no
++         * instruction is not said anywhere, and here it is nothing. */
++        if (avr_parts.flash_size) {
++            qemu_log_mask(LOG_GUEST_ERROR, "avr: 0x%04x at 0x%x is no instruction\n", opcode, (ctx->npc - 1) * 2);
++            if (opcode >= 0xf800 && (opcode & 8)) {
++                decode_insn(ctx, opcode & ~8);
++            }
++            return;
++        }
+         gen_helper_unsupported(tcg_env);
+         ctx->base.is_jmp = DISAS_NORETURN;
+     }
+diff --git a/target/mips/tcg/mips16e_translate.c.inc b/target/mips/tcg/mips16e_translate.c.inc
+index a9af8f1..97da345 100644
+--- a/target/mips/tcg/mips16e_translate.c.inc
++++ b/target/mips/tcg/mips16e_translate.c.inc
+@@ -306,7 +306,7 @@ static void gen_mips16_restore(DisasContext *ctx,
+     int astatic;
+     TCGv t0 = tcg_temp_new();
+ 
+-    gen_op_addr_addi(ctx, t0, cpu_gpr[29], -framesize);
++    gen_op_addr_addi(ctx, t0, cpu_gpr[29], framesize);
+ 
+     if (do_ra) {
+         decr_and_load(ctx, 31, t0);
+@@ -386,7 +386,7 @@ static void gen_mips16_restore(DisasContext *ctx,
+         }
+     }
+ 
+-    gen_op_addr_addi(ctx, cpu_gpr[29], cpu_gpr[29], -framesize);
++    gen_op_addr_addi(ctx, cpu_gpr[29], cpu_gpr[29], framesize);
+ }
+ 
+ #if defined(TARGET_MIPS64)
 diff --git a/target/xtensa/translate.c b/target/xtensa/translate.c
 index b511e86..ecb29c6 100644
 --- a/target/xtensa/translate.c

@@ -13,6 +13,11 @@ hull (0.90-055) unstable; urgency=medium
     a write to the random number register no longer ends the emulator.
   * `hull stop` of a board sends its (stop (byte N)) until it is answered.
   * Two Android emulators started at once no longer share a console port.
+  * Flash encryption on the ESP32-C6, and mended on the C3 and S3; a chip's
+    eFuses from a file, (efuse FILE).
+  * An Arduino runs through erased flash as a part does, and is reset with
+    interrupts off.
+  * An ESP board's flash keeps what is written to it under (mutable direct).
 
  -- Nabeel Sowan <nabeel@vibes.se>  Mon, 21 Dec 2026 17:35:14 +0100
 

@@ -274,6 +274,7 @@ struct hull_machine {
 	 * the line its first UART is in the middle of, too long at LINE_KEPT. */
 	char           *kernel;         /* an image: that is a program and no disk, or NULL */
 	long            slow_clock;     /* a chip's slow oscillator, percent of its nominal rate, or 0 */
+	char           *efuse;          /* (efuse FILE): what an Espressif chip has burned, or NULL */
 	int             boot0;          /* (boot0 true): an STM32 starts in its serial loader */
 	int             stop_byte;      /* or -1 */
 	char           *stop_says;
@@ -521,6 +522,7 @@ static void release(hull_machine *m)
 	free(m->vga);
 	free(m->cpu);
 	free(m->state);
+	free(m->efuse);
 	free(m->accel);
 	free(m->sound);
 	free(m->audio_log);
@@ -797,12 +799,36 @@ static int esp8266_flash(const char *path)
 	return good < 0 ? -1 : 0;
 }
 
+/* Whether (efuse FILE) says that the flash is encrypted: an odd number of the
+ * bits that count it, an ESP32's FLASH_CRYPT_CNT or the others' SPI_BOOT_CRYPT_CNT. */
+static int esp_encrypted(const hull_machine *m, const board *b)
+{
+	uint8_t  word[4];
+	int      esp32 = strcmp(b->chip, "esp32") == 0;
+	int      in = m->efuse != NULL ? open(m->efuse, O_RDONLY | O_CLOEXEC) : -1;
+	unsigned count = 0u;
+
+	if (in < 0)
+		return 0;
+	if (pread(in, word, sizeof word, esp32 ? 0 : 8) == (ssize_t)sizeof word)
+		count = esp32 ? (unsigned)(word[2] >> 4 | (word[3] & 7u) << 4) : (unsigned)(word[2] >> 2 & 7u);
+	close(in);
+	return __builtin_popcount(count) % 2;
+}
+
+/* The board's flash: the user's image itself under (mutable direct). */
+static const char *esp_flash_file(const hull_machine *m)
+{
+	return m->direct ? m->media[0].path : run_file(m, "flash.bin");
+}
+
 /*
  * An ESP32's flash for this run: the firmware, a whole flash image, copied
  * into the run directory and filled out with erased flash, 0xff, to the
  * board's size, or for a bare chip to the smallest of 4, 8 and 16 MB that
  * holds it -- qemu takes those sizes alone, and the firmware writes to its
- * flash, which must not be the user's file. Refused where the image is no
+ * flash, which must not be the user's file but under (mutable direct),
+ * where it is that and keeps what was written. Refused where the image is no
  * whole flash, its bootloader's 0xe9 not where the chip's ROM reads it: an
  * application's .bin alone, the commonest mistake. 0, or -1 with m->why.
  */
@@ -826,7 +852,7 @@ static int esp_flash(hull_machine *m, const board *b)
 			close(in);
 		return -1;
 	}
-	if (pread(in, &magic, 1u, (off_t)b->boot) != 1 || magic != 0xe9u) {
+	if (pread(in, &magic, 1u, (off_t)b->boot) != 1 || (magic != 0xe9u && !esp_encrypted(m, b))) {
 		close(in);
 		snprintf(m->why, sizeof m->why, "the firmware is not a whole flash image for %s: its "
 		         "bootloader is read at 0x%x, which holds no image; esptool.py merge_bin makes "
@@ -843,11 +869,21 @@ static int esp_flash(hull_machine *m, const board *b)
 		         mb, b->name);
 		return -1;
 	}
-	if ((out = open(run_file(m, "flash.bin"), O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0600)) >= 0) {
-		ssize_t got;
-		off_t   at = 0;
+	/* Under (mutable direct) nothing is copied, and the image grows to the
+	 * flash's size, erased, once. */
+	out = m->direct ? open(esp_flash_file(m), O_WRONLY | O_APPEND | O_CLOEXEC)
+	                : open(esp_flash_file(m), O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0600);
+	if (out < 0 && m->direct) {
+		snprintf(m->why, sizeof m->why, "the firmware under (mutable direct) is the board's flash, and cannot be "
+		         "written: %s\n", strerror(errno));
+		close(in);
+		return -1;
+	}
+	if (out >= 0) {
+		ssize_t got = 0;
+		off_t   at = m->direct ? is.st_size : 0;
 
-		while ((got = read(in, buffer, sizeof buffer)) > 0 && write(out, buffer, (size_t)got) == got)
+		while (!m->direct && (got = read(in, buffer, sizeof buffer)) > 0 && write(out, buffer, (size_t)got) == got)
 			at += got;
 		memset(buffer, 0xff, sizeof buffer);
 		while (got == 0 && at < size) {
@@ -862,11 +898,11 @@ static int esp_flash(hull_machine *m, const board *b)
 			good = 0;
 	}
 	close(in);
-	if (good && is_esp8266(b) && esp8266_flash(run_file(m, "flash.bin")) != 0)
+	if (good && is_esp8266(b) && esp8266_flash(esp_flash_file(m)) != 0)
 		good = 0;
 	if (!good) {
-		snprintf(m->why, sizeof m->why, "the board's flash could not be made in the run "
-		         "directory\n");
+		snprintf(m->why, sizeof m->why, "the board's flash could not be made%s\n",
+		         m->direct ? "" : " in the run directory");
 		return -1;
 	}
 	return 0;
@@ -955,34 +991,66 @@ static uint8_t esp_mac_crc(const uint8_t mac[6])
  * ESPEfuseBlocks, 336 bytes: BLK0's six words, then BLK1, whose first 48
  * bits are the MAC the same way round, no CRC; and the chip revision v0.3
  * and efuse block version 1.3 qemu sets where it is given no file, which
- * ESP-IDF 5 requires of a C3. A C6's and an S3's are the same with neither. 0, or -1 with m->why.
+ * ESP-IDF 5 requires of a C3. A C6's and an S3's are the same with neither.
+ * Given (efuse FILE) they are the file's, with only what a chip leaves its
+ * factory with put in where the file has zeros. Under (mutable direct) the
+ * file is used itself, so what the firmware burns stays burned; else a copy
+ * of it. 0, or -1 with m->why.
  */
 static int esp_efuse(hull_machine *m, const board *b)
 {
 	uint8_t efuse[336] = { 0 };
 	size_t  size = 124u;
 	uint8_t mac[6];
+	size_t  mac_at = 4u;
 	int     out;
 	int     good;
 
+	if (esp_riscv_wifi(b) || strcmp(b->chip, "esp32s3") == 0) {
+		size = sizeof efuse;
+		mac_at = 24u;
+	}
+	if (m->efuse != NULL) {
+		uint8_t past;
+		int     in = open(m->efuse, O_RDONLY | O_CLOEXEC);
+		int     whole = in >= 0 && read(in, efuse, size) == (ssize_t)size && read(in, &past, 1u) == 0;
+
+		if (in < 0)
+			snprintf(m->why, sizeof m->why, "(efuse %.600s): %s\n", m->efuse, strerror(errno));
+		else if (!whole)
+			snprintf(m->why, sizeof m->why, "(efuse %.600s): a chip's eFuses here are a file of %zu bytes, its read "
+			         "registers in order from BLOCK0's write-disable bits\n", m->efuse, size);
+		if (in >= 0)
+			close(in);
+		if (!whole)
+			return -1;
+	}
 	hull_access_segment_mac(m->address, m->segment_count > 0u ? m->segment[0] : "wifi", 0u, mac);
+	for (unsigned i = 0u; i < 6u; i++)
+		if (efuse[mac_at + i] != 0u)
+			memset(mac, 0, sizeof mac);          /* the file has one: it stays */
 	if (esp_riscv_wifi(b) || strcmp(b->chip, "esp32s3") == 0) {
 		uint32_t revision = 3u << 24 | 3u << 18;   /* BLK_VERSION_MINOR, WAFER_VER_MINOR_LO */
 
-		size = sizeof efuse;
 		for (unsigned i = 0u; i < 6u; i++)
-			efuse[24u + i] = mac[5u - i];
-		if (strcmp(b->chip, "esp32c3") == 0) {
+			efuse[24u + i] |= mac[5u - i];
+		if (strcmp(b->chip, "esp32c3") == 0 && efuse[64] == 0u && memcmp(efuse + 36u, "\0\0\0", 4u) == 0) {
 			for (unsigned i = 0u; i < 4u; i++)
 				efuse[36u + i] = (uint8_t)(revision >> (8u * i));
 			efuse[64] = 1u;                      /* BLK_VERSION_MAJOR */
 		}
-	} else {
+	} else if ((mac[0] | mac[1] | mac[2] | mac[3] | mac[4] | mac[5]) != 0u) {
 		for (unsigned i = 0u; i < 6u; i++)
 			efuse[4u + i] = mac[5u - i];
 		efuse[10] = esp_mac_crc(mac);
 	}
-	if ((out = open(run_file(m, "efuse.bin"), O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0600)) < 0) {
+	out = m->efuse != NULL && m->direct ? open(m->efuse, O_WRONLY | O_CLOEXEC)
+	                                    : open(run_file(m, "efuse.bin"), O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0600);
+	if (out < 0 && m->efuse != NULL && m->direct) {
+		snprintf(m->why, sizeof m->why, "(efuse %.600s) under (mutable direct): %s\n", m->efuse, strerror(errno));
+		return -1;
+	}
+	if (out < 0) {
 		snprintf(m->why, sizeof m->why, "the board's efuse could not be made in the run directory\n");
 		return -1;
 	}
@@ -1074,9 +1142,10 @@ static int prepare_state(hull_machine *m)
 		         "SX1276: the hull-esp-qemu package, or `make esp-qemu-lora install-esp-qemu` in hull's source\n");
 		return -1;
 	}
-	if ((m->i2c_count > 0u || m->boot0 || m->slow_clock != 0 || m->power_cut > 0 || m->flash_faults[0] != '\0' || m->supply[0] != '\0') && b != NULL &&
+	if ((m->i2c_count > 0u || m->boot0 || m->slow_clock != 0 || m->efuse != NULL || m->power_cut > 0 || m->flash_faults[0] != '\0' || m->supply[0] != '\0') && b != NULL &&
 	    esp_own_emulator(b, from, sizeof from) != 0) {
-		snprintf(m->why, sizeof m->why, "(i2c ...), (boot0 true), (slow_clock N) and (power_cut N) need hull's own build of Espressif's qemu: "
+		snprintf(m->why, sizeof m->why, "(i2c ...), (boot0 true), (slow_clock N), (efuse FILE) and (power_cut N) need hull's own build of Espressif's "
+		         "qemu: "
 		         "the hull-esp-qemu package, or `make esp-qemu-lora install-esp-qemu` in hull's source\n");
 		return -1;
 	}
@@ -1133,7 +1202,7 @@ static int prepare_state(hull_machine *m)
 			return -1;
 		if (m->wifi_given && esp_wifi_file(m) != 0)
 			return -1;
-		return esp_chip_card(m) && !is_esp8266(b) ? esp_efuse(m, b) : 0;
+		return (esp_chip_card(m) || m->efuse != NULL) && !is_esp8266(b) ? esp_efuse(m, b) : 0;
 	}
 	if (m->state != NULL && m->direct && mkdir(m->state, 0700) != 0 && errno != EEXIST) {
 		snprintf(m->why, sizeof m->why, "%s: %s\n", m->state, strerror(errno));
@@ -2388,6 +2457,16 @@ static const char *read_plan(hull_machine *m, const hull_sexpr_doc *doc,
 				}
 				m->boot0 = hull_access_true(doc, &pc, "boot0");
 				{
+					char *burned = hull_access_value(doc, &pc, "efuse");
+
+					m->efuse = burned != NULL ? hull_access_path(doc, burned) : NULL;
+					if (burned != NULL && m->efuse == NULL) {
+						free(burned);
+						return "the efuse file's path cannot be read";
+					}
+					free(burned);
+				}
+				{
 					char *slow = hull_access_value(doc, &pc, "slow_clock");
 
 					m->slow_clock = slow != NULL ? strtol(slow, NULL, 10) : 0;
@@ -2508,6 +2587,8 @@ static const char *read_plan(hull_machine *m, const hull_sexpr_doc *doc,
 			return "(supply ...) is of an ESP32, C3, C6, S3 or ESP8266 board";
 		if (m->slow_clock != 0 && (!esp_wifi_chip(b) || strcmp(b->chip, "esp8266") == 0))
 			return "(slow_clock N) is of an ESP32's, C3's, C6's or S3's slow oscillator";
+		if (m->efuse != NULL && (!esp_wifi_chip(b) || is_esp8266(b)))
+			return "(efuse FILE) is what an ESP32, C3, C6 or S3 has burned";
 		if (m->boot0 && !is_stm32_flash(b))
 			return "(boot0 true) is of an STM32VLDISCOVERY or B-L475E-IOT01A, whose serial loader hull has";
 		if (m->stop_byte >= 0 && b == NULL)
@@ -2926,7 +3007,7 @@ static void exec_board(const hull_machine *m, const board *b)
 			argv[n++] = memory;
 		}
 		argv[n++] = "-drive";
-		snprintf(drive, sizeof drive, "file=%.4400s,if=mtd,format=raw", run_file(m, "flash.bin"));
+		snprintf(drive, sizeof drive, "file=%.4400s,if=mtd,format=raw", esp_flash_file(m));
 		argv[n++] = drive;
 		if (m->nand) {
 			snprintf(nand, sizeof nand, "file=%.4400s,if=mtd,index=1,format=raw", run_file(m, "nand.bin"));
@@ -2959,9 +3040,9 @@ static void exec_board(const hull_machine *m, const board *b)
 		}
 		/* Its WiFi's MAC, from the efuse esp_efuse made; an ESP8266's is the
 		 * card's, below. */
-		if ((wifi || emac) && !is_esp8266(b)) {
+		if ((wifi || emac || m->efuse != NULL) && !is_esp8266(b)) {
 			snprintf(efuse, sizeof efuse, "file=%.4400s,if=none,format=raw,id=efuse",
-			         run_file(m, "efuse.bin"));
+			         m->efuse != NULL && m->direct ? m->efuse : run_file(m, "efuse.bin"));
 			argv[n++] = "-drive";
 			argv[n++] = efuse;
 			argv[n++] = "-global";
@@ -6656,6 +6737,10 @@ static const hull_cap_entry entries[] = {
 	{ "pc.slow_clock",  HULL_SUP_EMULATED,
 	  "an Espressif chip's slow oscillator at that percentage of its nominal rate, and the timer group's calibration "
 	  "saying so: a firmware that does not measure it keeps wrong time, as on most chips", NULL },
+	{ "pc.efuse.path",  HULL_SUP_EMULATED,
+	  "what an Espressif chip has burned, from a file of its read registers: keys, their purposes, secure boot and "
+	  "flash encryption as its ROM and its cache go by them; the file itself burned under (mutable direct), else a "
+	  "copy; a MAC of zeros is given the machine's", NULL },
 	{ "pc.boot0",       HULL_SUP_EMULATED,
 	  "an STM32's BOOT0 pin on: it starts in a serial loader that speaks ST's AN3155 on its USART1 and works its "
 	  "flash by its controller; written from that note, not ST's own", NULL },

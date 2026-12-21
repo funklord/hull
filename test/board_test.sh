@@ -123,6 +123,41 @@ cached() {
 		fail "the $4 ran on out of a flash that was erasing" "$said"
 }
 
+# encrypted NAME MACHINE FIRMWARE CHIP: MicroPython on a C3, C6 or S3 of an
+# encrypted flash and the key in its eFuses, by Espressif's scheme worked in
+# Python: it starts, reads what it writes, and the flash holds that encrypted.
+# Then with two bits of SPI_BOOT_CRYPT_CNT set, which is off, a flash as it is.
+encrypted() {
+	tool=$(cd "$(dirname "$0")" && pwd)/board/mp_encrypted.py
+	for bits in 1 2; do
+		if ! python3 -I "$tool" make "$4" "$root/$3" "$root/$1.flash" "$root/$1.efuse" "$bits"; then
+			printf 'board: no cryptography module for python3: an encrypted flash not tried\n'
+			return
+		fi
+		printf '(machine (backend pc) (hostname "%s") (mutable direct) (source "image:./%s.flash") (tuning (pc (machine %s) (efuse "%s.efuse"))))\n' \
+			"$1" "$1" "$2" "$1" > "$root/$1.conf"
+		(cd "$root" && XDG_RUNTIME_DIR=$root/run-lora HULL_ESP_LORA_QEMU=$LORA_QEMU \
+			exec timeout -k 2 200 "$hull" run -f "$root/$1.conf" > "$root/$1.out" 2>&1) &
+		runner=$!
+		tries=0
+		until grep -aq 'MicroPython v' "$root/$1.out" 2> /dev/null || [ "$tries" -ge 120 ]; do
+			tries=$((tries + 1))
+			sleep 0.5
+		done
+		sleep 1
+		said=$(XDG_RUNTIME_DIR=$root/run-lora timeout 130 python3 -I "$tool" run "$hull" "$1" "$root/$1.out" "$4" "$root/$3" 2>&1)
+		XDG_RUNTIME_DIR=$root/run-lora timeout 30 "$hull" stop "$1" > /dev/null 2>&1
+		wait "$runner"
+		said="$said $(python3 -I "$tool" look "$root/$1.flash" 2>&1)"
+		cases=$((cases + 1))
+		want='encrypted True reads True True True holds encrypted'
+		[ "$bits" = 1 ] || want='encrypted False reads True True True holds plain'
+		[ "$(printf '%s' "$said" | tr '\n' ' ')" = "$want" ] ||
+			fail "the $4 with $bits of its flash encryption's bits set" "$said
+$(tail -5 "$root/$1.out")"
+	done
+}
+
 # renews NAME MACHINE FIRMWARE: MicroPython on a WPA2 network whose group's key
 # is another every 3 seconds, which its driver takes, twice, and is on still.
 renews() {
@@ -1154,6 +1189,7 @@ open(sys.argv[2], "wb").write(d + b"\xff" * (4 * 1024 * 1024 - len(d)))' "$c6" "
 		# C3 have: WPA2, two of them on a segment, and it the access point.
 		cached c6c esp32c6 c6mp.fw c6
 		renews c6r esp32c6 c6mp.fw
+		encrypted c6x esp32c6 c6mp.fw c6
 		joins_wpa c6w esp32-c6-devkitc-1 c6mp.fw
 		reads_i2c c6i esp32-c6-devkitc-1 c6mp.fw 6 7
 		reads_buses c6s esp32-c6-devkitc-1 c6mp.fw 2 3
@@ -1315,6 +1351,7 @@ open(sys.argv[2], "wb").write(d + b"\xff" * (4 * 1024 * 1024 - len(d)))' "$c6" "
 		# image wants PSRAM, which (memory) is.
 		cached s3c esp32-s3-devkitc-1 s3mp.fw s3
 		renews s3r esp32-s3-devkitc-1 s3mp.fw
+		encrypted s3x esp32-s3-devkitc-1 s3mp.fw s3
 		joins_wpa s3w esp32-s3-devkitc-1 s3mp.fw run-lora 202 "" 8M
 		cp "$root/s3mp.fw" "$root/s3b.fw"
 		printf '(machines\n  (s3x (backend pc) (memory "8M") (source "image:./s3mp.fw") (segments "air3") (tuning (pc (machine esp32-s3-devkitc-1) (nic wifi) (icount 3))))\n  (s3y (backend pc) (memory "8M") (source "image:./s3b.fw") (segments "air3") (tuning (pc (machine xiao-esp32s3) (nic wifi) (icount 3)))))\n' \
@@ -1574,6 +1611,7 @@ open(sys.argv[2], "wb").write(d + b"\xff" * (4 * 1024 * 1024 - len(d)))' "$c3" "
 			fail "an ESP32-C3 running MicroPython did not join the WiFi and get an address" "$said"
 		cached c3c esp32c3 c3.fw c3
 		renews c3r esp32c3 c3.fw
+		encrypted c3x esp32c3 c3.fw c3
 		joins_wpa c3w esp32-c3-devkitm-1 c3.fw
 		# Its sleep, light and deep, by the timer.
 		printf '(machine (backend pc) (hostname "c3s") (source "image:./c3.fw") (tuning (pc (machine esp32c3) (icount 3))))\n' \
@@ -1683,6 +1721,25 @@ if [ -n "${PARTS_AVR:-}" ] && [ -x "$(dirname "${LORA_QEMU:-/none/none}")/qemu-s
 	{ grep -aq 'the power goes in the middle' "$root/partscut.out" &&
 	  tr -d '\r' < "$root/partscut.out" | grep -aqx 'boot 0001 0001'; } ||
 		fail "an Arduino's EEPROM is not cut, or its reset is not the power's" "$(cat "$root/partscut.out")"
+	# And one that runs off into erased flash, at power-on and after a reset.
+	cp "$BLANK_AVR" "$root/blank.fw"
+	printf '(machine (source "image:blank.fw") (backend pc) (hostname "blank") (tuning (pc (machine arduino-uno))))\n' > "$root/blank.conf"
+	(cd "$root" && XDG_RUNTIME_DIR=$root/run-lora HULL_ESP_LORA_QEMU=$LORA_QEMU \
+		exec timeout -k 2 60 "$hull" run -f "$root/blank.conf" > "$root/blank.out" 2>&1) &
+	runner=$!
+	for lines in 1 2; do
+		tries=0
+		until [ "$(grep -ac '^805a' "$root/blank.out" 2> /dev/null)" = "$lines" ] || [ "$tries" -ge 40 ]; do
+			tries=$((tries + 1))
+			sleep 0.5
+		done
+		[ "$lines" = 2 ] || XDG_RUNTIME_DIR=$root/run-lora timeout 30 "$hull" exec blank -- supply cycle > /dev/null 2>&1
+	done
+	XDG_RUNTIME_DIR=$root/run-lora timeout 30 "$hull" stop blank > /dev/null 2>&1
+	wait "$runner"
+	cases=$((cases + 1))
+	[ "$(tr -d '\r' < "$root/blank.out" | grep -ax '0000\|805a' | tr '\n' ' ')" = '0000 805a 0000 805a ' ] ||
+		fail "an Arduino does not run through erased flash, or a reset leaves its interrupts on" "$(cat "$root/blank.out")"
 else
 	printf 'board: no Arduino parts tried: no avr-gcc, or no qemu-system-avr of make esp-qemu-lora\n'
 fi
