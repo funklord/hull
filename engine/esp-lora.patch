@@ -12349,10 +12349,10 @@ index 65ca666..4b639dc 100644
  static void esp32_spi_realize(DeviceState *dev, Error **errp)
 diff --git a/hw/ssi/esp32s3_gpspi.c b/hw/ssi/esp32s3_gpspi.c
 new file mode 100644
-index 0000000..9c94142
+index 0000000..fd43bca
 --- /dev/null
 +++ b/hw/ssi/esp32s3_gpspi.c
-@@ -0,0 +1,241 @@
+@@ -0,0 +1,258 @@
 +/*
 + * esp32s3_gpspi.c -- the ESP32-S3's GPSPI2 as a master: a user command
 + * (SPI_CMD's USR) runs its phases in order, each a byte at a time on the
@@ -12394,6 +12394,7 @@ index 0000000..9c94142
 +#define CMD_UPDATE       (1u << 23)
 +#define USER_COMMAND     (1u << 31)
 +#define USER_ADDR        (1u << 30)
++#define USER_DUMMY       (1u << 29)
 +#define USER_MISO        (1u << 28)
 +#define USER_MOSI        (1u << 27)
 +#define USER_MOSI_HIGH   (1u << 25)
@@ -12452,13 +12453,29 @@ index 0000000..9c94142
 +            ssi_transfer(s->spi, (value >> (8 * i)) & 0xff);
 +        }
 +    }
++    /* The address from the register's top bit down, as the hardware sends
++     * it: ESP-IDF puts a shorter one there, addr << (32 - bits). */
 +    if (user & USER_ADDR) {
 +        unsigned bits = ((s->regs[USER1] >> 27) & 0x1f) + 1;
 +        unsigned bytes = (bits + 7) / 8;
 +        uint32_t value = s->regs[ADDR];
 +
 +        for (unsigned i = 0; i < bytes; i++) {
-+            ssi_transfer(s->spi, (value >> (8 * (bytes - 1 - i))) & 0xff);
++            ssi_transfer(s->spi, (value >> (24 - 8 * i)) & 0xff);
++        }
++    }
++    /* The dummy cycles, USER1's low byte and one, clocked out as whole
++     * bytes on one line, as a part reads them: a fast read's eight are a
++     * byte the part ignores. */
++    if (user & USER_DUMMY) {
++        unsigned cycles = (s->regs[USER1] & 0xff) + 1;
++
++        for (unsigned i = 0; i < cycles / 8; i++) {
++            ssi_transfer(s->spi, 0xff);
++        }
++        if (cycles % 8) {
++            qemu_log_mask(LOG_UNIMP, "gpspi: %u dummy cycles, not whole bytes: %u sent\n", cycles,
++                          cycles / 8);
 +        }
 +    }
 +    if (user & (USER_MOSI | USER_MISO)) {

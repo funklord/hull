@@ -1170,6 +1170,10 @@ open(sys.argv[2], "wb").write(d + b"\xff" * (4 * 1024 * 1024 - len(d)))' "$c6" "
 		printf '%s\n' "$said" | grep -qx 'pin 1 0 1, interrupts 2' || fail "an S3's pin is pressed, read and interrupts" "$said"
 		printf '%s\n' "$bus" | grep -qxF 'i2c found []' || fail "an S3's I2C controller does not scan an empty bus" "$bus"
 		printf '%s\n' "$bus" | grep -qx 'radio is 1424' || fail "an S3 does not read its SX1262 by DMA" "$bus"
+		printf '%s\n' "$bus" | grep -qx 'address is 0x2414' ||
+			fail "an S3's SPI2 sends a 16-bit address from SPI_ADDR's low bits, not its top" "$bus"
+		printf '%s\n' "$bus" | grep -qx 'dummy is 0x2414' ||
+			fail "an S3's SPI2 does not clock its dummy cycles" "$bus"
 		printf '%s\n' "$bus" | grep -qx 'watchdog rst:0x7 (TG0WDT_SYS_RST)' || fail "an S3's watchdog does not reset it" "$bus"
 		# Its WiFi: WPA2, two on a segment, and itself the access point. The
 		# image wants PSRAM, which (memory) is.

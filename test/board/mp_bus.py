@@ -61,6 +61,20 @@ if "radio" in sys.argv[3:]:
 	    rb">>> ", 10)
 	ask("n(0); s.write_readinto(bytes([0x1d, 7, 0x40, 0, 0, 0]), b); n(1)", rb">>> ", 10)
 	print("radio", ask("print('is', b[4:].hex())", rb"is [0-9a-f]{4}", 10))
+	# The same register by the controller's own phases, as ESP-IDF's
+	# drivers use them: the command, then a 16-bit address, which it keeps
+	# at the top of SPI_ADDR, addr << 16; then the status and two bytes.
+	# MicroPython's DMA off, so that they land in W0.
+	ask("w = 0x60024000; mem32[w + 0x18] = 7 << 28 | 0x1d; mem32[w + 0x14] = 15 << 27; "
+	    "mem32[w + 0x04] = 0x0740 << 16; mem32[w + 0x1c] = 23; mem32[w + 0x10] = 1 << 31 | 1 << 30 | 1 << 28; "
+	    "mem32[w + 0x30] = mem32[w + 0x30] & ~(3 << 27)", rb">>> ", 10)
+	print("address", ask("import time; n(0); mem32[w] = 1 << 24; time.sleep_ms(5); n(1); print('is', hex(mem32[w + 0x98] >> 8))",
+	                     rb"is 0x[0-9a-f]+", 10))
+	# And its status byte as eight dummy cycles, which a part ignores, as
+	# a fast read's are: the two bytes alone.
+	print("dummy", ask("mem32[w + 0x14] = 15 << 27 | 7; mem32[w + 0x1c] = 15; mem32[w + 0x10] = 1 << 31 | 1 << 30 | 1 << 29 | 1 << 28; "
+	                   "n(0); mem32[w] = 1 << 24; time.sleep_ms(5); n(1); print('is', hex(mem32[w + 0x98] & 0xffff))",
+	                   rb"is 0x[0-9a-f]+", 10))
 if "watchdog" in sys.argv[3:]:
 	# As ESP-IDF and hal9001 set it: the S3 has no CONF_UPDATE_EN, bit 22,
 	# and a write takes effect as it is made.
