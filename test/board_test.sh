@@ -207,6 +207,29 @@ stops() {
 	wait "$runner"
 }
 
+# timers MACHINE CHIP CLOCK: an STM32's timers, its clocks, CLOCK what the core
+# runs from, and its watchdog, which starts it again and says so.
+timers() {
+	cp "${FLASH_FW:?}/timer_$2.elf" "$root/timer-$2.fw"
+	printf '(machine (source "image:./timer-%s.fw") (backend pc) (hostname "timer%s") (tuning (pc (machine %s))))\n' "$2" "$2" "$1" > "$root/timer-$2.conf"
+	(cd "$root" && XDG_RUNTIME_DIR=$root/run-lora HULL_ESP_LORA_QEMU=$LORA_QEMU \
+		exec timeout -k 2 90 "$hull" run -f "$root/timer-$2.conf" > "$root/timer-$2.out" 2>&1) &
+	runner=$!
+	tries=0
+	until grep -aq 'cause 00000010' "$root/timer-$2.out" 2> /dev/null || [ "$tries" -ge 100 ]; do
+		tries=$((tries + 1))
+		sleep 0.5
+	done
+	XDG_RUNTIME_DIR=$root/run-lora timeout 30 "$hull" stop "timer$2" > /dev/null 2>&1
+	wait "$runner"
+	cases=$((cases + 1))
+	said=$(tr -d '\r' < "$root/timer-$2.out")
+	for line in 'cause 00000000' "clock 0000000$3" 'still 00000000' 'ratio 000000c8' 'updates 00000064' 'compare 00000001' \
+		'single 00000010' 'bite 0000012c' 'cause 00000010'; do
+		printf '%s\n' "$said" | grep -qx "$line" || { fail "the $1's timers and watchdog: no \`$line'" "$said"; break; }
+	done
+}
+
 # stm32 MACHINE CHIP: its own flash worked by test/board/flash_stm32.c for CHIP,
 # f1 or l4, which marks a page at each of three starts; the power cut in the
 # program of a mark; and the same firmware put there by its serial loader.
@@ -1786,6 +1809,8 @@ if [ -n "${FLASH_FW:-}" ] && [ -x "$(dirname "${LORA_QEMU:-/none/none}")/qemu-sy
 	mkdir -p "$root/run-lora" && chmod 700 "$root/run-lora"
 	stm32 stm32vldiscovery f1
 	stm32 b-l475e-iot01a l4
+	timers stm32vldiscovery f1 2
+	timers b-l475e-iot01a l4 0
 else
 	printf 'board: no STM32 flash tried: no clang and lld, or no qemu-system-aarch64 of make esp-qemu-lora\n'
 fi

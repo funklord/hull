@@ -290,7 +290,7 @@ BOARD_AVR  := $(if $(shell command -v $(BOARD_AVR_CC) 2>/dev/null),$(BUILD_DIR)/
 BOARD_ARM  := $(if $(and $(shell command -v $(BOARD_ARM_CC) 2>/dev/null),$(BOARD_ARM_LD)),$(BUILD_DIR)/test/board-fw/echo_stm32.elf)
 BOARD_PARTS := $(if $(BOARD_AVR),$(BUILD_DIR)/test/board-fw/parts_avr.elf)
 BOARD_BLANK := $(if $(BOARD_AVR),$(BUILD_DIR)/test/board-fw/blank_avr.elf)
-BOARD_FLASH := $(if $(BOARD_ARM),$(BUILD_DIR)/test/board-fw/flash_f1.elf $(BUILD_DIR)/test/board-fw/flash_l4.elf)
+BOARD_FLASH := $(if $(BOARD_ARM),$(addprefix $(BUILD_DIR)/test/board-fw/, flash_f1.elf flash_l4.elf timer_f1.elf timer_l4.elf))
 BOARD_8051 := $(if $(shell command -v $(SDCC) 2>/dev/null),$(BUILD_DIR)/test/board-fw/echo_8051.ihx)
 LM3S_NETS   = nat wire-a wire-b
 BOARD_LM3S := $(if $(BOARD_ARM),$(foreach b,lm3s mps2,$(foreach w,$(LM3S_NETS),$(BUILD_DIR)/test/board-fw/$(b)-net-$(w).elf)) \
@@ -335,6 +335,7 @@ ESP_ALL     = $(foreach c,$(ESP_RV_CHIPS) $(ESP_XT_CHIPS),$(call esp_name,$(c)))
               $(foreach w,$(ESP_NETS),esp32c3-net-$(w))
 BOARD_TEST_FILES = $(addprefix $(BUILD_DIR)/test/board-fw/, echo_avr.elf parts_avr.elf blank_avr.elf echo_malta.o echo_malta.elf echo_maltael.o echo_maltael.elf echo_stm32.o echo_stm32.elf \
                    flash_f1.o flash_f1.elf flash_f1.bin flash_l4.o flash_l4.elf flash_l4.bin \
+                   timer_f1.o timer_f1.elf timer_f1.bin timer_l4.o timer_l4.elf timer_l4.bin \
                    echo_8051.ihx echo_8051.rel echo_8051.lk echo_8051.map echo_8051.mem \
                    echo_8051.lst echo_8051.rst echo_8051.sym echo_8051.asm \
                    $(foreach n,$(ESP_ALL),$(n).flash $(n).o $(n).elf $(n).bin $(n).s) \
@@ -2206,12 +2207,14 @@ $(BUILD_DIR)/test/board-fw/echo_stm32.elf: test/board/echo_stm32.c test/board/st
 
 # And one that works its flash, for the F100 and the L475, whose flash begins
 # where the F100's does.
-$(BUILD_DIR)/test/board-fw/flash_f1.elf: BOARD_STM32 = -mcpu=cortex-m3
-$(BUILD_DIR)/test/board-fw/flash_l4.elf: BOARD_STM32 = -mcpu=cortex-m4 -mfloat-abi=soft -DL4
-$(BUILD_DIR)/test/board-fw/flash_f1.elf $(BUILD_DIR)/test/board-fw/flash_l4.elf: test/board/flash_stm32.c test/board/stm32f100.ld
+$(BUILD_DIR)/test/board-fw/timer_f1.elf $(BUILD_DIR)/test/board-fw/flash_f1.elf: BOARD_STM32 = -mcpu=cortex-m3
+$(BUILD_DIR)/test/board-fw/timer_l4.elf $(BUILD_DIR)/test/board-fw/flash_l4.elf: BOARD_STM32 = -mcpu=cortex-m4 -mfloat-abi=soft -DL4
+$(BUILD_DIR)/test/board-fw/timer_f1.elf $(BUILD_DIR)/test/board-fw/timer_l4.elf: test/board/timer_stm32.c
+$(BUILD_DIR)/test/board-fw/flash_f1.elf $(BUILD_DIR)/test/board-fw/flash_l4.elf: test/board/flash_stm32.c
+$(addprefix $(BUILD_DIR)/test/board-fw/, flash_f1.elf flash_l4.elf timer_f1.elf timer_l4.elf): test/board/stm32f100.ld
 	@mkdir -p '$(@D)'
 	$(BOARD_ARM_CC) --target=thumbv7m-none-eabi $(BOARD_STM32) -mthumb -ffreestanding -nostdlib \
-		-Os -Wall -Wextra -c -o $(@:.elf=.o) $<
+		-Os -Wall -Wextra -c -o $(@:.elf=.o) $(filter %.c,$^)
 	$(BOARD_ARM_LD) -T test/board/stm32f100.ld --entry=reset -o $@ $(@:.elf=.o)
 	$(BOARD_OBJCOPY) -O binary $@ $(@:.elf=.bin)
 
@@ -2308,6 +2311,8 @@ ESP_PATCH_NEW = hw/xtensa/esp8266.c \
                 hw/avr/atmega_parts.c \
                 hw/avr/atmega_parts.h \
                 hw/mips/mt7628.c \
+                hw/arm/stm32_parts.c \
+                include/hw/arm/stm32_parts.h \
                 hw/core/esp_slow_clock.c \
                 include/hw/core/esp_slow_clock.h \
                 hw/arm/stm32_flash.c \

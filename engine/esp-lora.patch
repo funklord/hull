@@ -19,7 +19,7 @@ index 5002a40..da57bcb 100644
  
      /* SRAM pre-allocated as part of the SoC instantiation */
 diff --git a/hw/arm/meson.build b/hw/arm/meson.build
-index 490234b..c3c2f89 100644
+index 490234b..db65f32 100644
 --- a/hw/arm/meson.build
 +++ b/hw/arm/meson.build
 @@ -28,11 +28,11 @@ arm_ss.add(when: 'CONFIG_ALLWINNER_H3', if_true: files('allwinner-h3.c', 'orange
@@ -27,12 +27,12 @@ index 490234b..c3c2f89 100644
  arm_ss.add(when: 'CONFIG_RASPI', if_true: files('bcm2836.c', 'raspi.c'))
  arm_ss.add(when: ['CONFIG_RASPI', 'TARGET_AARCH64'], if_true: files('bcm2838.c', 'raspi4b.c'))
 -arm_ss.add(when: 'CONFIG_STM32F100_SOC', if_true: files('stm32f100_soc.c'))
-+arm_ss.add(when: 'CONFIG_STM32F100_SOC', if_true: files('stm32f100_soc.c', 'stm32_flash.c'))
++arm_ss.add(when: 'CONFIG_STM32F100_SOC', if_true: files('stm32f100_soc.c', 'stm32_flash.c', 'stm32_parts.c'))
  arm_ss.add(when: 'CONFIG_STM32F205_SOC', if_true: files('stm32f205_soc.c'))
  arm_ss.add(when: 'CONFIG_STM32F405_SOC', if_true: files('stm32f405_soc.c'))
  arm_ss.add(when: 'CONFIG_B_L475E_IOT01A', if_true: files('b-l475e-iot01a.c'))
 -arm_ss.add(when: 'CONFIG_STM32L4X5_SOC', if_true: files('stm32l4x5_soc.c'))
-+arm_ss.add(when: 'CONFIG_STM32L4X5_SOC', if_true: files('stm32l4x5_soc.c', 'stm32_flash.c'))
++arm_ss.add(when: 'CONFIG_STM32L4X5_SOC', if_true: files('stm32l4x5_soc.c', 'stm32_flash.c', 'stm32_parts.c'))
  arm_ss.add(when: 'CONFIG_XLNX_ZYNQMP_ARM', if_true: files('xlnx-zynqmp.c', 'xlnx-zcu102.c'))
  arm_ss.add(when: 'CONFIG_XLNX_VERSAL', if_true: files('xlnx-versal.c', 'xlnx-versal-virt.c'))
  arm_ss.add(when: 'CONFIG_FSL_IMX25', if_true: files('fsl-imx25.c', 'imx25_pdk.c'))
@@ -1090,19 +1090,578 @@ index 0000000..2fd064a
 +	done
 +} > "$dir/h"
 +mv "$dir/h" hw/arm/stm32_loader.h
+diff --git a/hw/arm/stm32_parts.c b/hw/arm/stm32_parts.c
+new file mode 100644
+index 0000000..afce1ba
+--- /dev/null
++++ b/hw/arm/stm32_parts.c
+@@ -0,0 +1,552 @@
++/*
++ * stm32_parts.c -- see hw/arm/stm32_parts.h. From ST's RM0041 (STM32F100),
++ * RM0351 (STM32L4x5) and AN2604's figures for the watchdog.
++ *
++ * Of the timers: counting up, the prescaler taken at an update, ARR, the
++ * update and the four compares as flags and interrupts, one-pulse mode. Not
++ * counting down, capture, the outputs on pins, DMA, or a timer that drives
++ * another; each is logged as unimplemented where it is asked for.
++ *
++ * This code is licensed under the GPL version 2 or later, as QEMU's is.
++ */
++#include "qemu/osdep.h"
++#include "qemu/bitops.h"
++#include "qemu/log.h"
++#include "qemu/module.h"
++#include "qemu/timer.h"
++#include "qapi/error.h"
++#include "hw/arm/stm32_parts.h"
++#include "hw/qdev-clock.h"
++#include "hw/sysbus.h"
++#include "sysemu/runstate.h"
++
++/* --- a timer ----------------------------------------------------------------- */
++
++#define TYPE_STM32_TIM "stm32-parts-timer"
++OBJECT_DECLARE_SIMPLE_TYPE(Stm32Tim, STM32_TIM)
++
++enum { CR1 = 0x00, CR2 = 0x04, SMCR = 0x08, DIER = 0x0c, SR = 0x10, EGR = 0x14, CCMR1 = 0x18, CCMR2 = 0x1c, CCER = 0x20,
++       CNT = 0x24, PSC = 0x28, ARR = 0x2c, CCR1 = 0x34, CCR4 = 0x40 };
++enum { CEN = BIT(0), UDIS = BIT(1), URS = BIT(2), OPM = BIT(3), DOWN = BIT(4), UIF = BIT(0) };
++
++struct Stm32Tim {
++    SysBusDevice parent;
++    MemoryRegion mem;
++    QEMUTimer *timer;
++    qemu_irq irq;
++    Clock *clock;
++    uint64_t mask;          /* of the counter's bits */
++
++    uint32_t regs[0x50 / 4];
++    uint32_t prescaler;     /* the one at work, which PSC is at the next update */
++    uint32_t base;          /* the count at `since` */
++    int64_t since;
++    uint64_t seen;          /* how far, in counts from 0 before `base`, the flags are set */
++    uint32_t hz;
++};
++
++static bool tim_runs(const Stm32Tim *s)
++{
++    return (s->regs[CR1 / 4] & CEN) && s->hz && s->regs[ARR / 4];
++}
++
++/* Counts since `base` was one, `base` with them, over any number of wraps. */
++static uint64_t tim_total(const Stm32Tim *s, int64_t now)
++{
++    if (!tim_runs(s)) {
++        return s->base;
++    }
++    return s->base + (uint64_t) ((unsigned __int128) (now - s->since) * s->hz /
++                                 ((uint64_t) NANOSECONDS_PER_SECOND * (s->prescaler + 1)));
++}
++
++static uint64_t tim_period(const Stm32Tim *s)
++{
++    return (uint64_t) s->regs[ARR / 4] + 1;
++}
++
++/* The first count after `from` that is `value` in some period. */
++static uint64_t tim_next(uint64_t from, uint64_t period, uint64_t value)
++{
++    const uint64_t at = from / period * period + value;
++
++    return at > from ? at : at + period;
++}
++
++static void tim_level(Stm32Tim *s)
++{
++    qemu_set_irq(s->irq, !!(s->regs[SR / 4] & s->regs[DIER / 4] & 0x5f));
++}
++
++/* Up to now: the flags of what the counter passed, and when to look again. */
++static void tim_look(Stm32Tim *s)
++{
++    const int64_t now = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
++    const uint64_t total = tim_total(s, now), period = tim_period(s);
++    const uint32_t hz = clock_get_hz(s->clock);
++    uint64_t next = UINT64_MAX;
++    bool over = false;
++
++    if (tim_runs(s)) {
++        over = tim_next(s->seen, period, 0) <= total;
++        for (unsigned i = 0; i < 4; i++) {
++            const uint32_t at = s->regs[CCR1 / 4 + i];
++
++            /* An input's CCxS says capture, of which there is none here. */
++            if (at <= s->regs[ARR / 4] && !(s->regs[CCMR1 / 4 + i / 2] >> (i % 2 * 8) & 3) &&
++                tim_next(s->seen, period, at) <= total) {
++                s->regs[SR / 4] |= BIT(i + 1);
++            }
++        }
++        s->seen = total;
++        if (over && !(s->regs[CR1 / 4] & UDIS)) {
++            s->regs[SR / 4] |= UIF;
++        }
++    }
++    /* What an update loads, and a clock that is another now, from here on. */
++    if ((over && !(s->regs[CR1 / 4] & UDIS) && s->prescaler != s->regs[PSC / 4]) || hz != s->hz ||
++        (over && (s->regs[CR1 / 4] & OPM))) {
++        s->base = s->seen = total % period;
++        s->since = now;
++        s->hz = hz;
++        if (over) {
++            s->prescaler = s->regs[PSC / 4];
++            if (s->regs[CR1 / 4] & OPM) {
++                s->regs[CR1 / 4] &= ~CEN;
++                s->base = s->seen = 0;
++            }
++        }
++    }
++    tim_level(s);
++    if (tim_runs(s)) {
++        const uint32_t wanted = s->regs[DIER / 4] & ~s->regs[SR / 4];
++
++        if ((wanted & UIF) || s->prescaler != s->regs[PSC / 4] || (s->regs[CR1 / 4] & OPM)) {
++            next = tim_next(s->seen, period, 0);
++        }
++        for (unsigned i = 0; i < 4; i++) {
++            if ((wanted & BIT(i + 1)) && s->regs[CCR1 / 4 + i] <= s->regs[ARR / 4]) {
++                next = MIN(next, tim_next(s->seen, period, s->regs[CCR1 / 4 + i]));
++            }
++        }
++    }
++    if (next != UINT64_MAX) {
++        const unsigned __int128 ns = (unsigned __int128) (next - s->base) * NANOSECONDS_PER_SECOND * (s->prescaler + 1);
++
++        timer_mod(s->timer, s->since + (int64_t) MIN(ns / s->hz + 1, (unsigned __int128) INT64_MAX / 4));
++    } else {
++        timer_del(s->timer);
++    }
++}
++
++static void tim_over(void *opaque)
++{
++    tim_look(opaque);
++}
++
++/* A clock that stops, starts or changes: what was counted, by the old. */
++static void tim_clock(void *opaque, ClockEvent event)
++{
++    tim_look(opaque);
++}
++
++/* Counting goes on from `count`, now. */
++static void tim_from(Stm32Tim *s, uint32_t count)
++{
++    s->base = s->seen = count;
++    s->since = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
++    s->hz = clock_get_hz(s->clock);
++}
++
++/* The count as tim_look() just found it. Not of a clock read again: a wrap in
++ * between would show a count that is over with no flag to say so, and a program
++ * that joins the two finds its time gone back. */
++static uint32_t tim_count(const Stm32Tim *s)
++{
++    return (tim_runs(s) ? s->seen : s->base) % tim_period(s);
++}
++
++static uint64_t tim_read(void *opaque, hwaddr at, unsigned size)
++{
++    Stm32Tim *s = opaque;
++
++    tim_look(s);
++    if (at == CNT) {
++        return tim_count(s);
++    }
++    return at == EGR || at >= sizeof(s->regs) ? 0 : s->regs[at / 4];
++}
++
++static void tim_write(void *opaque, hwaddr at, uint64_t value, unsigned size)
++{
++    Stm32Tim *s = opaque;
++    uint32_t count;
++
++    if (at >= sizeof(s->regs)) {
++        return;
++    }
++    tim_look(s);
++    count = tim_count(s);
++    switch (at) {
++    case CR1:
++        if (value & (DOWN | 0x60)) {
++            qemu_log_mask(LOG_UNIMP, "stm32 timer: counting down or both ways\n");
++        }
++        s->regs[CR1 / 4] = value;
++        tim_from(s, count);
++        break;
++    case SR:
++        s->regs[SR / 4] &= value;
++        break;
++    case EGR:
++        s->regs[SR / 4] |= value & 0x5e;
++        if (value & 1) {
++            if (!(s->regs[CR1 / 4] & (URS | UDIS))) {
++                s->regs[SR / 4] |= UIF;
++            }
++            s->prescaler = s->regs[PSC / 4];
++            tim_from(s, 0);
++        }
++        break;
++    case CNT:
++        tim_from(s, value & s->mask);
++        break;
++    case PSC:
++        s->regs[PSC / 4] = value & 0xffff;
++        break;
++    case ARR:
++        /* At once, as with ARPE clear; with it, at the update, which is not
++         * told apart. A count already past it goes on from 0, not round. */
++        s->regs[ARR / 4] = value & s->mask;
++        tim_from(s, count > s->regs[ARR / 4] ? 0 : count);
++        break;
++    case CCR1 ... CCR4:
++        s->regs[at / 4] = value & s->mask;
++        break;
++    case SMCR:
++        if (value & 7) {
++            qemu_log_mask(LOG_UNIMP, "stm32 timer: a slave of another\n");
++        }
++        s->regs[at / 4] = value;
++        break;
++    default:
++        s->regs[at / 4] = value;
++        break;
++    }
++    tim_look(s);
++}
++
++static const MemoryRegionOps tim_ops = {
++    .read = tim_read, .write = tim_write, .endianness = DEVICE_LITTLE_ENDIAN,
++    .impl = { .min_access_size = 4, .max_access_size = 4 },
++    .valid = { .min_access_size = 2, .max_access_size = 4 },
++};
++
++static void tim_reset_hold(Object *obj, ResetType type)
++{
++    Stm32Tim *s = STM32_TIM(obj);
++
++    memset(s->regs, 0, sizeof(s->regs));
++    s->regs[ARR / 4] = s->mask;
++    s->prescaler = 0;
++    tim_from(s, 0);
++    timer_del(s->timer);
++    qemu_set_irq(s->irq, 0);
++}
++
++static void tim_class_init(ObjectClass *klass, void *data)
++{
++    RESETTABLE_CLASS(klass)->phases.hold = tim_reset_hold;
++    DEVICE_CLASS(klass)->user_creatable = false;
++}
++
++void stm32_timer_create(MemoryRegion *system, hwaddr base, unsigned bits, Clock *clock, qemu_irq irq)
++{
++    DeviceState *dev = qdev_new(TYPE_STM32_TIM);
++    Stm32Tim *s = STM32_TIM(dev);
++
++    s->mask = MAKE_64BIT_MASK(0, bits);
++    s->irq = irq;
++    s->timer = timer_new_ns(QEMU_CLOCK_VIRTUAL, tim_over, s);
++    s->clock = qdev_init_clock_in(dev, "clock", tim_clock, s, ClockUpdate);
++    clock_set_source(s->clock, clock);
++    memory_region_init_io(&s->mem, OBJECT(s), &tim_ops, s, "stm32.timer", 0x400);
++    memory_region_add_subregion(system, base, &s->mem);
++    sysbus_realize_and_unref(SYS_BUS_DEVICE(dev), &error_fatal);
++}
++
++/* --- the independent watchdog ------------------------------------------------- */
++
++#define TYPE_STM32_IWDG "stm32-parts-iwdg"
++OBJECT_DECLARE_SIMPLE_TYPE(Stm32Iwdg, STM32_IWDG)
++
++struct Stm32Iwdg {
++    SysBusDevice parent;
++    MemoryRegion mem;
++    QEMUTimer *timer;
++    unsigned hz;
++    uint32_t *csr;
++    uint32_t flag;
++
++    uint32_t pr, rlr, window;
++    bool open, started, bitten;
++};
++
++static void iwdg_reload(Stm32Iwdg *s)
++{
++    if (s->started) {
++        timer_mod(s->timer, qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) +
++                  muldiv64((uint64_t) (s->rlr + 1) * (4u << MIN(s->pr, 6u)), NANOSECONDS_PER_SECOND, s->hz));
++    }
++}
++
++static void iwdg_over(void *opaque)
++{
++    Stm32Iwdg *s = opaque;
++
++    s->bitten = true;
++    qemu_system_reset_request(SHUTDOWN_CAUSE_GUEST_RESET);
++}
++
++static uint64_t iwdg_read(void *opaque, hwaddr at, unsigned size)
++{
++    Stm32Iwdg *s = opaque;
++
++    /* SR, at 0x0c, is of values on their way into the other clock: none. */
++    return at == 0x04 ? s->pr : at == 0x08 ? s->rlr : at == 0x10 ? s->window : 0;
++}
++
++static void iwdg_write(void *opaque, hwaddr at, uint64_t value, unsigned size)
++{
++    Stm32Iwdg *s = opaque;
++
++    switch (at) {
++    case 0x00:
++        s->open = (value & 0xffff) == 0x5555;
++        if ((value & 0xffff) == 0xcccc) {
++            s->started = true;
++        }
++        if ((value & 0xffff) == 0xcccc || (value & 0xffff) == 0xaaaa) {
++            iwdg_reload(s);
++        }
++        break;
++    case 0x04:
++        if (s->open) {
++            s->pr = value & 7;
++        }
++        break;
++    case 0x08:
++        if (s->open) {
++            s->rlr = value & 0xfff;
++        }
++        break;
++    case 0x10:
++        if (s->open) {
++            s->window = value & 0xfff; /* kept: feeding too early is not told */
++            iwdg_reload(s);
++        }
++        break;
++    }
++}
++
++static const MemoryRegionOps iwdg_ops = {
++    .read = iwdg_read, .write = iwdg_write, .endianness = DEVICE_LITTLE_ENDIAN,
++    .impl = { .min_access_size = 4, .max_access_size = 4 },
++    .valid = { .min_access_size = 2, .max_access_size = 4 },
++};
++
++static void iwdg_reset_hold(Object *obj, ResetType type)
++{
++    Stm32Iwdg *s = STM32_IWDG(obj);
++
++    timer_del(s->timer);
++    s->open = s->started = false;
++    s->pr = 0;
++    s->rlr = s->window = 0xfff;
++}
++
++static void iwdg_reset_exit(Object *obj, ResetType type)
++{
++    Stm32Iwdg *s = STM32_IWDG(obj);
++
++    if (s->bitten) {
++        *s->csr |= s->flag;
++    }
++    s->bitten = false;
++}
++
++static void iwdg_class_init(ObjectClass *klass, void *data)
++{
++    RESETTABLE_CLASS(klass)->phases.hold = iwdg_reset_hold;
++    RESETTABLE_CLASS(klass)->phases.exit = iwdg_reset_exit;
++    DEVICE_CLASS(klass)->user_creatable = false;
++}
++
++void stm32_iwdg_create(MemoryRegion *system, unsigned hz, uint32_t *csr, uint32_t flag)
++{
++    DeviceState *dev = qdev_new(TYPE_STM32_IWDG);
++    Stm32Iwdg *s = STM32_IWDG(dev);
++
++    s->hz = hz;
++    s->csr = csr;
++    s->flag = flag;
++    s->timer = timer_new_ns(QEMU_CLOCK_VIRTUAL, iwdg_over, s);
++    memory_region_init_io(&s->mem, OBJECT(s), &iwdg_ops, s, "stm32.iwdg", 0x400);
++    memory_region_add_subregion(system, 0x40003000, &s->mem);
++    sysbus_realize_and_unref(SYS_BUS_DEVICE(dev), &error_fatal);
++}
++
++/* --- the F100's RCC ------------------------------------------------------------ */
++
++#define TYPE_STM32F1_RCC "stm32-parts-f1-rcc"
++OBJECT_DECLARE_SIMPLE_TYPE(Stm32F1Rcc, STM32F1_RCC)
++
++enum { RCC_CR = 0x00, RCC_CFGR = 0x04, RCC_CIR = 0x08, RCC_AHBENR = 0x14, RCC_APB1ENR = 0x1c, RCC_BDCR = 0x20,
++       RCC_CSR = 0x24, RCC_CFGR2 = 0x2c };
++
++struct Stm32F1Rcc {
++    SysBusDevice parent;
++    MemoryRegion mem;
++    Clock *core;
++    Clock *timer[32];
++    unsigned hse;
++    uint32_t regs[0x30 / 4];
++};
++
++static unsigned rcc_divided(unsigned hz, unsigned code, unsigned first, const uint16_t *by)
++{
++    return code < first ? hz : hz / by[code - first];
++}
++
++/* The rates that the registers say now, to the core and the timers. */
++static void rcc_rates(Stm32F1Rcc *s, bool tell)
++{
++    static const uint16_t ahb[8] = { 2, 4, 8, 16, 64, 128, 256, 512 }, apb[4] = { 2, 4, 8, 16 };
++    const uint32_t cfgr = s->regs[RCC_CFGR / 4];
++    unsigned hz = 8000000, bus;
++
++    if ((cfgr & 3) == 1) {
++        hz = s->hse;
++    } else if ((cfgr & 3) == 2) {
++        const unsigned from = cfgr & BIT(16) ? s->hse / ((s->regs[RCC_CFGR2 / 4] & 0xf) + 1) : 4000000;
++
++        hz = from * MIN(extract32(cfgr, 18, 4) + 2, 16u);
++    }
++    hz = rcc_divided(hz, extract32(cfgr, 4, 4), 8, ahb);
++    bus = rcc_divided(hz, extract32(cfgr, 8, 3), 4, apb);
++    clock_set_hz(s->core, hz);
++    if (tell) {
++        clock_propagate(s->core);
++    }
++    for (unsigned i = 0; i < 32; i++) {
++        if (s->timer[i]) {
++            clock_set_hz(s->timer[i], s->regs[RCC_APB1ENR / 4] & BIT(i) ? bus == hz ? bus : bus * 2 : 0);
++            if (tell) {
++                clock_propagate(s->timer[i]);
++            }
++        }
++    }
++}
++
++static uint64_t rcc_read(void *opaque, hwaddr at, unsigned size)
++{
++    Stm32F1Rcc *s = opaque;
++
++    return at < sizeof(s->regs) ? s->regs[at / 4] : 0;
++}
++
++static void rcc_write(void *opaque, hwaddr at, uint64_t value, unsigned size)
++{
++    Stm32F1Rcc *s = opaque;
++
++    if (at >= sizeof(s->regs)) {
++        return;
++    }
++    switch (at) {
++    case RCC_CR:
++        /* Each oscillator ready as soon as it is on, the one in use kept on. */
++        value &= ~(uint32_t) (BIT(1) | BIT(17) | BIT(25));
++        value |= extract32(s->regs[RCC_CFGR / 4], 0, 2) == 0 ? BIT(0) : 0;
++        value |= (value & BIT(0) ? BIT(1) : 0) | (value & BIT(16) ? BIT(17) : 0) | (value & BIT(24) ? BIT(25) : 0);
++        s->regs[at / 4] = value;
++        break;
++    case RCC_CFGR:
++        /* SWS follows SW once that oscillator is ready, and not before. */
++        {
++            static const uint32_t ready[4] = { BIT(1), BIT(17), BIT(25), 0 };
++            const unsigned was = extract32(s->regs[at / 4], 2, 2);
++            const unsigned now = s->regs[RCC_CR / 4] & ready[value & 3] ? value & 3 : was;
++
++            s->regs[at / 4] = (value & ~0xfu) | now << 2 | now;
++        }
++        break;
++    case RCC_BDCR:
++        s->regs[at / 4] = (value & ~2u) | (value & 1 ? 2 : 0);
++        break;
++    case RCC_CSR:
++        /* The causes of the last reset, until bit 24 is written. */
++        s->regs[at / 4] = (value & BIT(24) ? 0 : s->regs[at / 4] & 0xfc000000) | (value & 1 ? 3 : 0);
++        break;
++    default:
++        s->regs[at / 4] = value;
++        break;
++    }
++    rcc_rates(s, true);
++}
++
++static const MemoryRegionOps rcc_ops = {
++    .read = rcc_read, .write = rcc_write, .endianness = DEVICE_LITTLE_ENDIAN,
++    .impl = { .min_access_size = 4, .max_access_size = 4 },
++};
++
++static void rcc_reset_hold(Object *obj, ResetType type)
++{
++    Stm32F1Rcc *s = STM32F1_RCC(obj);
++
++    memset(s->regs, 0, sizeof(s->regs));
++    s->regs[RCC_CR / 4] = 0x83;
++    s->regs[RCC_AHBENR / 4] = 0x14;
++    s->regs[RCC_CSR / 4] = 0x0c000000;
++    rcc_rates(s, false);
++}
++
++static void rcc_reset_exit(Object *obj, ResetType type)
++{
++    rcc_rates(STM32F1_RCC(obj), true);
++}
++
++static void rcc_class_init(ObjectClass *klass, void *data)
++{
++    RESETTABLE_CLASS(klass)->phases.hold = rcc_reset_hold;
++    RESETTABLE_CLASS(klass)->phases.exit = rcc_reset_exit;
++    DEVICE_CLASS(klass)->user_creatable = false;
++}
++
++void stm32f1_rcc_create(MemoryRegion *system, Clock *core, unsigned hse, uint32_t timers, STM32F1Clocks *out)
++{
++    DeviceState *dev = qdev_new(TYPE_STM32F1_RCC);
++    Stm32F1Rcc *s = STM32F1_RCC(dev);
++
++    s->core = core;
++    s->hse = hse;
++    for (unsigned i = 0; i < 32; i++) {
++        if (timers & BIT(i)) {
++            g_autofree char *name = g_strdup_printf("timer%u", i);
++
++            s->timer[i] = qdev_init_clock_out(dev, name);
++        }
++        out->timer[i] = s->timer[i];
++    }
++    out->csr = &s->regs[RCC_CSR / 4];
++    memory_region_init_io(&s->mem, OBJECT(s), &rcc_ops, s, "stm32f1.rcc", 0x400);
++    memory_region_add_subregion(system, 0x40021000, &s->mem);
++    sysbus_realize_and_unref(SYS_BUS_DEVICE(dev), &error_fatal);
++}
++
++static const TypeInfo parts_info[] = {
++    { .name = TYPE_STM32_TIM, .parent = TYPE_SYS_BUS_DEVICE, .instance_size = sizeof(Stm32Tim), .class_init = tim_class_init },
++    { .name = TYPE_STM32_IWDG, .parent = TYPE_SYS_BUS_DEVICE, .instance_size = sizeof(Stm32Iwdg), .class_init = iwdg_class_init },
++    { .name = TYPE_STM32F1_RCC, .parent = TYPE_SYS_BUS_DEVICE, .instance_size = sizeof(Stm32F1Rcc), .class_init = rcc_class_init },
++};
++
++DEFINE_TYPES(parts_info)
 diff --git a/hw/arm/stm32f100_soc.c b/hw/arm/stm32f100_soc.c
-index 808b783..e9fb96f 100644
+index 808b783..49ba183 100644
 --- a/hw/arm/stm32f100_soc.c
 +++ b/hw/arm/stm32f100_soc.c
-@@ -29,6 +29,7 @@
+@@ -29,6 +29,8 @@
  #include "hw/arm/boot.h"
  #include "exec/address-spaces.h"
  #include "hw/arm/stm32f100_soc.h"
 +#include "hw/arm/stm32_flash.h"
++#include "hw/arm/stm32_parts.h"
  #include "hw/qdev-properties.h"
  #include "hw/qdev-clock.h"
  #include "hw/misc/unimp.h"
-@@ -96,17 +97,6 @@ static void stm32f100_soc_realize(DeviceState *dev_soc, Error **errp)
+@@ -96,17 +98,6 @@ static void stm32f100_soc_realize(DeviceState *dev_soc, Error **errp)
      clock_set_mul_div(s->refclk, 8, 1);
      clock_set_source(s->refclk, s->sysclk);
  
@@ -1120,7 +1679,7 @@ index 808b783..e9fb96f 100644
      /* Init SRAM region */
      memory_region_init_ram(&s->sram, NULL, "STM32F100.sram", SRAM_SIZE,
                             &error_fatal);
-@@ -126,6 +116,9 @@ static void stm32f100_soc_realize(DeviceState *dev_soc, Error **errp)
+@@ -126,6 +117,9 @@ static void stm32f100_soc_realize(DeviceState *dev_soc, Error **errp)
          return;
      }
  
@@ -1130,23 +1689,57 @@ index 808b783..e9fb96f 100644
      /* Attach UART (uses USART registers) and USART controllers */
      for (i = 0; i < STM_NUM_USARTS; i++) {
          dev = DEVICE(&(s->usart[i]));
-@@ -177,7 +170,6 @@ static void stm32f100_soc_realize(DeviceState *dev_soc, Error **errp)
+@@ -149,14 +143,25 @@ static void stm32f100_soc_realize(DeviceState *dev_soc, Error **errp)
+         sysbus_connect_irq(busdev, 0, qdev_get_gpio_in(armv7m, spi_irq[i]));
+     }
+ 
+-    create_unimplemented_device("timer[2]",  0x40000000, 0x400);
+-    create_unimplemented_device("timer[3]",  0x40000400, 0x400);
+-    create_unimplemented_device("timer[4]",  0x40000800, 0x400);
+-    create_unimplemented_device("timer[6]",  0x40001000, 0x400);
+-    create_unimplemented_device("timer[7]",  0x40001400, 0x400);
++    /* Its clocks, the timers on APB1 by the bits that enable them, the
++     * watchdog; a crystal of 8 MHz, as the Discovery has. */
++    {
++        static const struct { uint32_t base; unsigned bit, irq; } timers[] = {
++            { 0x40000000, 0, 28 }, { 0x40000400, 1, 29 }, { 0x40000800, 2, 30 },
++            { 0x40001000, 4, 54 }, { 0x40001400, 5, 55 },
++        };
++        STM32F1Clocks clocks;
++
++        stm32f1_rcc_create(system_memory, s->sysclk->source, 8000000, 0x37, &clocks);
++        for (i = 0; i < ARRAY_SIZE(timers); i++) {
++            stm32_timer_create(system_memory, timers[i].base, 16, clocks.timer[timers[i].bit],
++                               qdev_get_gpio_in(armv7m, timers[i].irq));
++        }
++        stm32_iwdg_create(system_memory, 40000, clocks.csr, BIT(29));
++    }
++
+     create_unimplemented_device("RTC",       0x40002800, 0x400);
+     create_unimplemented_device("WWDG",      0x40002C00, 0x400);
+-    create_unimplemented_device("IWDG",      0x40003000, 0x400);
+     create_unimplemented_device("I2C1",      0x40005400, 0x400);
+     create_unimplemented_device("I2C2",      0x40005800, 0x400);
+     create_unimplemented_device("BKP",       0x40006C00, 0x400);
+@@ -176,8 +181,6 @@ static void stm32f100_soc_realize(DeviceState *dev_soc, Error **errp)
+     create_unimplemented_device("timer[16]", 0x40014400, 0x400);
      create_unimplemented_device("timer[17]", 0x40014800, 0x400);
      create_unimplemented_device("DMA",       0x40020000, 0x400);
-     create_unimplemented_device("RCC",       0x40021000, 0x400);
+-    create_unimplemented_device("RCC",       0x40021000, 0x400);
 -    create_unimplemented_device("Flash Int", 0x40022000, 0x400);
      create_unimplemented_device("CRC",       0x40023000, 0x400);
  }
  
 diff --git a/hw/arm/stm32l4x5_soc.c b/hw/arm/stm32l4x5_soc.c
-index 16e3505..fbcb98a 100644
+index 16e3505..afe8770 100644
 --- a/hw/arm/stm32l4x5_soc.c
 +++ b/hw/arm/stm32l4x5_soc.c
-@@ -28,12 +28,12 @@
+@@ -28,12 +28,13 @@
  #include "sysemu/sysemu.h"
  #include "hw/or-irq.h"
  #include "hw/arm/stm32l4x5_soc.h"
 +#include "hw/arm/stm32_flash.h"
++#include "hw/arm/stm32_parts.h"
  #include "hw/char/stm32l4x5_usart.h"
  #include "hw/gpio/stm32l4x5_gpio.h"
  #include "hw/qdev-clock.h"
@@ -1156,7 +1749,7 @@ index 16e3505..fbcb98a 100644
  #define SRAM1_BASE_ADDRESS 0x20000000
  #define SRAM1_SIZE (96 * KiB)
  #define SRAM2_BASE_ADDRESS 0x10000000
-@@ -173,17 +173,6 @@ static void stm32l4x5_soc_realize(DeviceState *dev_soc, Error **errp)
+@@ -173,17 +174,6 @@ static void stm32l4x5_soc_realize(DeviceState *dev_soc, Error **errp)
      SysBusDevice *busdev;
      uint32_t pin_index;
  
@@ -1174,7 +1767,7 @@ index 16e3505..fbcb98a 100644
      if (!memory_region_init_ram(&s->sram1, OBJECT(dev_soc), "SRAM1", SRAM1_SIZE,
                                  errp)) {
          return;
-@@ -212,6 +201,9 @@ static void stm32l4x5_soc_realize(DeviceState *dev_soc, Error **errp)
+@@ -212,6 +202,9 @@ static void stm32l4x5_soc_realize(DeviceState *dev_soc, Error **errp)
          return;
      }
  
@@ -1184,7 +1777,37 @@ index 16e3505..fbcb98a 100644
      /* GPIOs */
      for (unsigned i = 0; i < NUM_GPIOS; i++) {
          g_autofree char *name = g_strdup_printf("%c", 'A' + i);
-@@ -415,7 +407,6 @@ static void stm32l4x5_soc_realize(DeviceState *dev_soc, Error **errp)
+@@ -359,16 +352,22 @@ static void stm32l4x5_soc_realize(DeviceState *dev_soc, Error **errp)
+                                                    EXTI_LPUART1_IRQ));
+ 
+     /* APB1 BUS */
+-    create_unimplemented_device("TIM2",      0x40000000, 0x400);
+-    create_unimplemented_device("TIM3",      0x40000400, 0x400);
+-    create_unimplemented_device("TIM4",      0x40000800, 0x400);
+-    create_unimplemented_device("TIM5",      0x40000C00, 0x400);
+-    create_unimplemented_device("TIM6",      0x40001000, 0x400);
+-    create_unimplemented_device("TIM7",      0x40001400, 0x400);
++    {
++        static const struct { const char *clock; uint32_t base; unsigned bits, irq; } timers[] = {
++            { "tim2-out", 0x40000000, 32, 28 }, { "tim3-out", 0x40000400, 16, 29 }, { "tim4-out", 0x40000800, 16, 30 },
++            { "tim5-out", 0x40000c00, 32, 50 }, { "tim6-out", 0x40001000, 16, 54 }, { "tim7-out", 0x40001400, 16, 55 },
++        };
++
++        for (unsigned k = 0; k < ARRAY_SIZE(timers); k++) {
++            stm32_timer_create(system_memory, timers[k].base, timers[k].bits,
++                               qdev_get_clock_out(DEVICE(&s->rcc), timers[k].clock),
++                               qdev_get_gpio_in(armv7m, timers[k].irq));
++        }
++        stm32_iwdg_create(system_memory, 32000, &s->rcc.csr, BIT(29));
++    }
+     /* RESERVED:    0x40001800, 0x1000 */
+     create_unimplemented_device("RTC",       0x40002800, 0x400);
+     create_unimplemented_device("WWDG",      0x40002C00, 0x400);
+-    create_unimplemented_device("IWDG",      0x40003000, 0x400);
+     /* RESERVED:    0x40001800, 0x400 */
+     create_unimplemented_device("SPI2",      0x40003800, 0x400);
+     create_unimplemented_device("SPI3",      0x40003C00, 0x400);
+@@ -415,7 +414,6 @@ static void stm32l4x5_soc_realize(DeviceState *dev_soc, Error **errp)
      create_unimplemented_device("DMA2",      0x40020400, 0x400);
      /* RESERVED:    0x40020800, 0x800 */
      /* RESERVED:    0x40021400, 0xC00 */
@@ -14122,6 +14745,20 @@ index dc9ff35..0023a2f 100644
      'esp_ecc.c',
    ))
    system_ss.add(when: [gcrypt, 'CONFIG_RISCV_ESP32H2'], if_true: files(
+diff --git a/hw/misc/stm32l4x5_rcc.c b/hw/misc/stm32l4x5_rcc.c
+index 59d428f..96bb08c 100644
+--- a/hw/misc/stm32l4x5_rcc.c
++++ b/hw/misc/stm32l4x5_rcc.c
+@@ -1213,7 +1213,8 @@ static void stm32l4x5_rcc_write(void *opaque, hwaddr addr,
+         rcc_update_bdcr(s);
+         break;
+     case A_CSR:
+-        s->csr = value & ~CSR_READ_ONLY_MASK;
++        /* The causes of the last reset stay until RMVF, bit 23, is written. */
++        s->csr = (value & ~(CSR_READ_ONLY_MASK | BIT(23))) | (value & BIT(23) ? 0 : s->csr & 0xff000000);
+         rcc_update_csr(s);
+         break;
+     default:
 diff --git a/hw/misc/sx126x.c b/hw/misc/sx126x.c
 new file mode 100644
 index 0000000..d417881
@@ -19618,6 +20255,40 @@ index 0000000..2f9a36d
 + * the image's of `-drive if=mtd` where there is one, and else what -kernel
 + * loads, once: a reset leaves what the firmware wrote. */
 +void stm32_flash_create(MemoryRegion *system, uint32_t size, bool l4, qemu_irq irq);
+diff --git a/include/hw/arm/stm32_parts.h b/include/hw/arm/stm32_parts.h
+new file mode 100644
+index 0000000..a96861d
+--- /dev/null
++++ b/include/hw/arm/stm32_parts.h
+@@ -0,0 +1,28 @@
++/*
++ * stm32_parts.h -- what qemu's STM32F100 and STM32L4x5 leave out and a
++ * firmware waits for, for hull: the general and basic timers, the independent
++ * watchdog, and the F100's clocks (hw/arm/stm32_parts.c).
++ *
++ * This code is licensed under the GPL version 2 or later, as QEMU's is.
++ */
++#pragma once
++
++#include "exec/memory.h"
++#include "hw/clock.h"
++#include "hw/irq.h"
++
++/* A timer of `bits` at `base`, counting `clock`, 0 Hz of which stands still. */
++void stm32_timer_create(MemoryRegion *system, hwaddr base, unsigned bits, Clock *clock, qemu_irq irq);
++
++/* The watchdog at 0x40003000, on an oscillator of `hz`; a reset by it sets
++ * `flag` in the register `csr`, once whatever else is reset. */
++void stm32_iwdg_create(MemoryRegion *system, unsigned hz, uint32_t *csr, uint32_t flag);
++
++/* The F100's RCC at 0x40021000: `core` takes the rate the firmware sets, from
++ * an oscillator of `hse`, and the timers' clocks are made, on APB1ENR's bits. */
++typedef struct STM32F1Clocks {
++    Clock *timer[32];       /* by the bit of APB1ENR that is its enable, or NULL */
++    uint32_t *csr;
++} STM32F1Clocks;
++
++void stm32f1_rcc_create(MemoryRegion *system, Clock *core, unsigned hse, uint32_t timers, STM32F1Clocks *out);
 diff --git a/include/hw/block/flash_busy.h b/include/hw/block/flash_busy.h
 new file mode 100644
 index 0000000..86c9d4c
