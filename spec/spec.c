@@ -600,6 +600,13 @@ static const key i2c_bus_keys[] = {
 };
 static const schema i2c_bus = TABLE(i2c_bus_keys);
 
+/* (graphics_card (memory "4G")): the card's memory a machine asks of
+ * whoever shares the card out, dirigent, before its command starts. */
+static const key graphics_card_keys[] = {
+	{ .name = "memory", .type = STRING, .required = 1, .value = size },
+};
+static const schema graphics_card = TABLE(graphics_card_keys);
+
 static const key device_keys[] = {
 	{ .name = "usb",      .type = ENTRIES, .nonempty = 1, .record = &usb_device, .entry = "device" },
 	{ .name = "serial",   .type = STRINGS, .nonempty = 1, .value = absolute },
@@ -1231,6 +1238,9 @@ static const key machine_keys[] = {
 	{ .name = "audio",         .type = RECORD, .record = &audio },
 	/* The run's stdin the command's (section 4.10), after audio. */
 	{ .name = "stdin",         .type = BOOLEAN },
+	/* The graphics card, its nodes and as much of its memory as dirigent
+	 * leases it, after stdin. */
+	{ .name = "graphics_card", .type = RECORD, .record = &graphics_card },
 };
 static hull_spec_status machine_across(walk *w, const hull_sexpr_form *record,
                                        const hull_sexpr_form *found, uint64_t present);

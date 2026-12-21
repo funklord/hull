@@ -261,6 +261,9 @@ where nothing else is available, since it needs only user namespaces.
   as its child.
 - Host devices with `(devices …)`, bound in by their nodes, at the host's
   own timing.
+- The graphics card with `(graphics_card (memory "4G"))`: its nodes, and
+  that much of its memory leased of dirigent before the command starts,
+  which waits its turn where others have the card.
 - `cpus` and `memory` as ceilings, by a systemd scope from the user's
   manager, or with no systemd in a cgroup of the user's own, which the
   package's boot service gives each user named in `/etc/hull/users`

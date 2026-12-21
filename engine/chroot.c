@@ -37,6 +37,7 @@
 #include <ctype.h>
 #include <dirent.h>
 #include <errno.h>
+#include <glob.h>
 #include <pwd.h>
 #include <fcntl.h>
 #include <arpa/inet.h>
@@ -192,6 +193,8 @@ struct hull_machine {
 	char             cgroup[4200];     /* the image's init's own cgroup, made below the core's, or "" */
 	unsigned         cpus;       /* (cpus N): N CPUs' time a second, by its scope, or 0 */
 	unsigned long long memory;   /* (memory SIZE): its scope's ceiling in bytes, or 0 */
+	unsigned long long card_mib; /* (graphics_card (memory SIZE)): its lease's, in MiB, or 0 */
+	int              card;       /* the init's connection to dirigent, which leases the card, or -1 */
 	hull_device      device[HULL_MAX_DEVICES];  /* (devices ...), found on the host at start */
 	unsigned         device_count;
 	unsigned         port_count; /* (ports ...), forwarded by pasta on the address */
@@ -584,6 +587,8 @@ static const char *read_names(hull_machine *m, const hull_sexpr_doc *doc,
 }
 
 /* The plan's machine, read into `m`. Returns a reason, or NULL. */
+static const char *read_card(hull_machine *m, const hull_sexpr_doc *doc, const hull_sexpr_form *card);
+
 static const char *read_plan(hull_machine *m, const hull_sexpr_doc *doc)
 {
 	hull_sexpr_form machine;
@@ -883,6 +888,14 @@ static const char *read_plan(hull_machine *m, const hull_sexpr_doc *doc)
 	if ((source = hull_access_value(doc, &machine, "processes")) != NULL) {
 		m->processes = strtoull(source, NULL, 10);
 		free(source);
+	}
+	{
+		hull_sexpr_form card;
+		const char     *why;
+
+		if (hull_access_find(doc, &machine, "graphics_card", &card) &&
+		    (why = read_card(m, doc, &card)) != NULL)
+			return why;
 	}
 	if ((source = hull_access_value(doc, &machine, "cpu_weight")) != NULL) {
 		unsigned long long weight = strtoull(source, NULL, 10);
@@ -1304,6 +1317,54 @@ static char *const *as_user(const hull_machine *m, int report)
 	}
 	envp[n] = NULL;
 	return envp;
+}
+
+/*
+ * (graphics_card (memory "4G")): the card's nodes given to the machine as
+ * (devices (node ...)) gives one, each that is there -- NVIDIA's, and the
+ * DRM's card and render nodes -- and the memory its command will lease.
+ * NULL, or why not.
+ */
+static const char *read_card(hull_machine *m, const hull_sexpr_doc *doc, const hull_sexpr_form *card)
+{
+	static const char *const patterns[] = { "/dev/nvidia[0-9]*", "/dev/nvidiactl", "/dev/nvidia-uvm",
+	                                        "/dev/nvidia-uvm-tools", "/dev/nvidia-modeset",
+	                                        "/dev/dri/card[0-9]*", "/dev/dri/renderD[0-9]*" };
+	char    *size = hull_access_value(doc, card, "memory");
+	unsigned found = 0u;
+
+	m->card_mib = size != NULL ? (bytes_of(size) + (1ull << 20) - 1u) >> 20 : 0u;
+	free(size);
+	if (m->card_mib == 0u)
+		return "(graphics_card (memory SIZE)) asks for some of its memory: 1M at least";
+	for (size_t p = 0u; p < sizeof patterns / sizeof patterns[0]; p++) {
+		glob_t nodes;
+
+		if (glob(patterns[p], 0, NULL, &nodes) != 0)
+			continue;
+		for (size_t i = 0u; i < nodes.gl_pathc; i++) {
+			hull_device *d = &m->device[m->device_count];
+			int          named = 0;
+
+			for (unsigned k = 0u; k < m->device_count; k++)
+				named = named || strcmp(m->device[k].path, nodes.gl_pathv[i]) == 0;
+			if (named)
+				continue;
+			if (m->device_count == HULL_MAX_DEVICES) {
+				globfree(&nodes);
+				return "(graphics_card ...) and (devices ...) together name more devices than a machine takes";
+			}
+			memset(d, 0, sizeof *d);
+			d->kind = HULL_DEVICE_NODE;
+			snprintf(d->path, sizeof d->path, "%s", nodes.gl_pathv[i]);
+			m->device_count++;
+			found++;
+		}
+		globfree(&nodes);
+	}
+	if (found == 0u)
+		return "(graphics_card ...): this host has no graphics card's nodes, /dev/nvidia* or /dev/dri/*";
+	return NULL;
 }
 
 /* fork() for the machine's init, which is a raw clone of the core and so
@@ -2471,6 +2532,85 @@ static void join_segments(const hull_machine *m, int report)
 	}
 }
 
+/* Words to the workload's stderr, which the frontend shows. */
+static void say_stderr(const char *text)
+{
+	if (write(2, text, strlen(text)) < 0) {
+		/* its stderr is gone; nothing to tell */
+	}
+}
+
+/*
+ * (graphics_card (memory SIZE)): its memory asked of dirigent on `card`,
+ * the init's connection, and again every five seconds while others have
+ * it, as dirigent forgets one that stops asking; then the command runs.
+ * The lease is the init's, the machine's whole life, and ends with it.
+ * Refused for good -- more than the card has -- the machine ends, 125;
+ * dirigent gone, the command runs without one. In the workload's child,
+ * a raw clone of the core: nothing here takes a lock or allocates.
+ */
+static void lease_card(const hull_machine *m, int card)
+{
+	char ask[256];
+	char said[1024];
+	char line[1200];
+	int  told = 0;
+	int  n = snprintf(ask, sizeof ask, "(lease (mib %llu) (what \"hull %s\"))\n", m->card_mib,
+	                  m->hostname != NULL ? m->hostname : "machine");
+
+	for (;;) {
+		size_t          have = 0u;
+		char           *end = NULL;
+		struct pollfd   wait = { .fd = card, .events = POLLIN };
+		struct timespec pause = { 5, 0 };
+
+		if (n <= 0 || send(card, ask, (size_t)n, MSG_NOSIGNAL) != n)
+			break;
+		while (end == NULL && have < sizeof said - 1u && poll(&wait, 1u, 15000) > 0) {
+			ssize_t got = read(card, said + have, sizeof said - 1u - have);
+
+			if (got <= 0)
+				break;
+			have += (size_t)got;
+			said[have] = '\0';
+			end = strchr(said, '\n');
+		}
+		if (end == NULL)
+			break;
+		*end = '\0';
+		if (strncmp(said, "(error", 6u) == 0) {
+			const char *why = strchr(said, '"');
+			char       *close = why != NULL ? strrchr(why + 1, '"') : NULL;
+
+			if (close != NULL)
+				*close = '\0';
+			snprintf(line, sizeof line, "hull: dirigent will not lease %llu MiB of the graphics card: %s\n",
+			         m->card_mib, why != NULL ? why + 1 : said);
+			say_stderr(line);
+			_exit(125);
+		}
+		if (strstr(said, "(granted T)") != NULL) {
+			if (told)
+				say_stderr("hull: the graphics card's memory is leased; the command starts\n");
+			return;
+		}
+		if (!told) {
+			const char *before = strstr(said, "(before ");
+			const char *free_mib = strstr(said, "(free ");
+
+			snprintf(line, sizeof line, "hull: waiting for %llu MiB of the graphics card, as dirigent "
+			         "leases it: %ld before it, %ld MiB free\n", m->card_mib,
+			         before != NULL ? strtol(before + 8, NULL, 10) : 0L,
+			         free_mib != NULL ? strtol(free_mib + 6, NULL, 10) : 0L);
+			say_stderr(line);
+			told = 1;
+		}
+		while (nanosleep(&pause, &pause) != 0 && errno == EINTR)
+			;
+	}
+	say_stderr("hull: dirigent stopped answering: the command runs without a lease of the graphics card\n");
+}
+
 static void run_init(const hull_machine *m, uid_t uid, gid_t gid, int conn, int dir_fd,
                      int report, int mapped)
 {
@@ -2494,6 +2634,7 @@ static void run_init(const hull_machine *m, uid_t uid, gid_t gid, int conn, int 
 	pid_t            workload;
 	int              host_root;       /* the host's own /, pivoted to by a copy */
 	int              host_tree = -1;  /* that copy, attached just before the pivot */
+	int              card = -1;       /* to dirigent, for (graphics_card ...)'s lease */
 
 	/* The init's own stdio is nothing; the workload's are pipes of its. */
 	if (null < 0 || dup2(null, 0) < 0 || dup2(null, 1) < 0 || dup2(null, 2) < 0)
@@ -2597,6 +2738,35 @@ static void run_init(const hull_machine *m, uid_t uid, gid_t gid, int conn, int 
 			snprintf(map, sizeof map, "%u %u 1", (unsigned)inner.gid, (unsigned)gid);
 			if (write_file("/proc/self/gid_map", map) != 0)
 				child_fail(report, "gid_map");
+		}
+	}
+	/* The graphics card is leased by dirigent, to the process that asks
+	 * and what it starts: this init, whose connection the workload asks on
+	 * before its exec. Made here, on the host's paths, its uid mapped; no
+	 * dirigent, and the machine goes on without a lease, as with no
+	 * dirigent anything does. */
+	if (m->card_mib != 0u) {
+		const char        *given = getenv("DIRIGENT_SOCKET");
+		const char        *runtime = getenv("XDG_RUNTIME_DIR");
+		struct sockaddr_un at = { .sun_family = AF_UNIX };
+		int                fd = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
+
+		if (given != NULL && given[0] != '\0')
+			snprintf(at.sun_path, sizeof at.sun_path, "%s", given);
+		else if (runtime != NULL && runtime[0] != '\0')
+			snprintf(at.sun_path, sizeof at.sun_path, "%s/dirigent/core", runtime);
+		if (fd >= 0 && at.sun_path[0] != '\0' && connect(fd, (struct sockaddr *)&at, sizeof at) == 0) {
+			card = fd;
+		} else {
+			static const char none[] =
+			    "hull: no dirigent answers to lease the graphics card from: the machine has the card "
+			    "without a lease\n";
+
+			if (fd >= 0)
+				close(fd);
+			if (write(err[1], none, sizeof none - 1u) < 0) {
+				/* the workload's stderr is gone; nothing to tell */
+			}
 		}
 	}
 	/* An image's init, its cgroup moved into by now (start_cgroup), has a
@@ -3067,6 +3237,24 @@ static void run_init(const hull_machine *m, uid_t uid, gid_t gid, int conn, int 
 		if (setsid() < 0 || (m->input[0] >= 0 && dup2(m->input[0], 0) < 0) ||
 		    dup2(out[1], 1) < 0 || dup2(err[1], 2) < 0)
 			child_fail(report, "the workload's stdio");
+		if (card >= 0) {
+			/* The machine runs while its command waits for the card:
+			 * the engine hears it started, and the command's own failure
+			 * to start is said on its stderr. */
+			char *const *envp = as_user(m, report);
+
+			close(report);
+			lease_card(m, card);
+			hull_access_execute((char *const *)m->argv, envp);
+			{
+				static const char cannot[] = "hull: the command cannot be run\n";
+
+				if (write(2, cannot, sizeof cannot - 1u) < 0) {
+					/* its stderr is gone */
+				}
+				_exit(127);
+			}
+		}
 		hull_access_execute((char *const *)m->argv, as_user(m, report));
 		child_fail(report, m->argv[0]);
 	}
@@ -3849,6 +4037,7 @@ static hull_status chroot_create(hull_core *core, hull_buf plan, hull_machine **
 	m->core  = core;
 	m->conn  = -1;
 	m->input[0] = m->input[1] = -1;
+	m->card = -1;
 	m->usb_netlink = -1;
 	m->pidfd = -1;
 	for (unsigned i = 0u; i < MAX_SEGMENTS; i++)
@@ -4421,6 +4610,7 @@ static hull_status chroot_adopt(hull_core *core, hull_buf state, hull_machine **
 	m->core  = core;
 	m->conn  = -1;
 	m->input[0] = m->input[1] = -1;
+	m->card = -1;
 	m->usb_netlink = -1;
 	m->pid   = (pid_t)pid;
 	m->keep  = 1;
@@ -5450,6 +5640,9 @@ static const hull_cap_entry entries[] = {
 	  "a ceiling, a systemd scope's MemoryMax, or a delegated cgroup's memory.max", NULL },
 	{ "processes",              HULL_SUP_NATIVE,
 	  "a systemd scope's TasksMax, or a delegated cgroup's pids.max", NULL },
+	{ "graphics_card",          HULL_SUP_NATIVE,
+	  "the card's nodes, NVIDIA's and the DRM's, in the machine's /dev; its memory leased by dirigent "
+	  "to the machine's init before the command starts, the command waiting its turn", NULL },
 	{ "cpu_weight",             HULL_SUP_NATIVE,
 	  "a systemd scope's CPUWeight, or a delegated cgroup's cpu.weight", NULL },
 	{ "needs",                  HULL_SUP_NATIVE,

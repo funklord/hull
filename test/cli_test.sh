@@ -5977,6 +5977,57 @@ else
 	printf 'cli: hull setup windows not tried: no mtools or qemu-img\n'
 fi
 
+# (graphics_card ...): the card's nodes in the machine, and its memory
+# leased of dirigent before the command starts -- a dirigent of the test's,
+# which has the first ask wait, one before it, and grants the next. A core
+# of its own, as the init finds dirigent by the core's environment.
+if ls /dev/nvidiactl /dev/dri/card* > /dev/null 2>&1; then
+	mkdir -p "$root/card/run"
+	chmod 700 "$root/card/run"
+	printf '(machine (source "dir:/") (hostname "card") (graphics_card (memory "64M")) (command "sh" "-c" "ls -d /dev/nvidiactl /dev/dri 2> /dev/null | head -1; echo ran"))\n' \
+		> "$root/card/card.conf"
+	timeout 40 python3 -I -c '
+import socket, sys
+s = socket.socket(socket.AF_UNIX)
+s.bind(sys.argv[1])
+s.listen(1)
+s.settimeout(30)
+c, _ = s.accept()
+c.settimeout(30)
+f = c.makefile("rb")
+try:
+	for n in range(2):
+		line = f.readline()
+		if not line:
+			break
+		sys.stdout.write(line.decode())
+		sys.stdout.flush()
+		c.sendall(b"(ok (lease 1) (granted NIL) (before 1) (free 100))\n" if n == 0 else b"(ok (lease 1) (granted T))\n")
+	f.readline()
+except OSError:
+	pass' "$root/card/dirigent" > "$root/card/asked" 2>&1 &
+	faker=$!
+	tries=0
+	until [ -S "$root/card/dirigent" ] || [ "$tries" -ge 40 ]; do
+		tries=$((tries + 1))
+		sleep 0.25
+	done
+	out=$(XDG_RUNTIME_DIR="$root/card/run" DIRIGENT_SOCKET="$root/card/dirigent" \
+		timeout 60 "$hull" run -f "$root/card/card.conf" 2>&1)
+	wait "$faker"
+	cases=$((cases + 1))
+	{ printf '%s\n' "$out" | grep -q '^hull: waiting for 64 MiB of the graphics card, as dirigent leases it: 1 before it, 100 MiB free$' &&
+	  printf '%s\n' "$out" | grep -q "^hull: the graphics card's memory is leased; the command starts$" &&
+	  printf '%s\n' "$out" | grep -q '^/dev/' && printf '%s\n' "$out" | grep -q '^ran$' &&
+	  [ "$(grep -c '^(lease (mib 64) (what "hull card"))$' "$root/card/asked")" = 2 ]; } ||
+		fail "a machine with the graphics card did not wait for dirigent's lease and then run" \
+		     "$out
+$(cat "$root/card/asked")"
+	rm -rf "${root:?}/card"
+else
+	printf 'cli: (graphics_card ...) not tried: this host has no card nodes\n'
+fi
+
 # An appliance is a package handed on, so its images are its own files: an
 # href out of it, up through "..", is refused, and so is an .ova holding a
 # symbolic link, which would give the guest a file of the user's as a drive
