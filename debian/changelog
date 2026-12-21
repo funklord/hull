@@ -1,3 +1,25 @@
+hull (0.90-054) unstable; urgency=medium
+
+  * A number after a name in /etc/hull/users is what all that user's
+    machines weigh for a busy processor against a login session's 100, so
+    `ann 10` makes hers yield to the host's other work. Each user's cgroup
+    is /sys/fs/cgroup/hull-UID now.
+  * chroot: (graphics_card (memory "4G")), the card's nodes in the machine
+    and that much of its memory leased of dirigent first.
+  * hull-fuzznet: only the inviting host's firewall has to let the node in;
+    a join nobody answers is said to be so; `address` takes the node's own
+    port where none is given; a host that misses one call is asked again.
+  * ESP boards: the SPI2 of the C3, C6, S3 and H2 sends its address from the
+    register's top and its dummy cycles, as the chips do.
+  * ESP boards: a C3's, C6's and S3's flash window shows what was written
+    once its cache is invalidated -- it never did -- and not before; it is
+    shut while the cache is off or the flash is writing, which takes a
+    flash's time now.
+  * (tuning (pc (stop (byte 4) (says "...")))): `hull stop` asks a board's
+    firmware to stop, and waits until it says it has.
+
+ -- Nabeel Sowan <nabeel@vibes.se>  Mon, 21 Dec 2026 14:43:30 +0100
+
 hull (0.90-053) unstable; urgency=medium
 
   * hull-fuzznet: a core on another host over fuzznet, `hull -H
