@@ -92,6 +92,7 @@ struct hull_machine {
 	char           *gl_display;      /* otherwise the run's X display, for the host GPU alone */
 	int             console_port;    /* the emulator's console; its adb is the next */
 	int             server_port;     /* the adb server of this machine's own */
+	int             port_claims[2];  /* that they are this machine's, while it is there; or -1 */
 	pid_t           pid;             /* the emulator */
 	int             reaped;          /* and it has been waited for */
 	pid_t           shell;           /* `adb shell`, while the command runs */
@@ -174,6 +175,9 @@ static hull_status fail(hull_error *error, hull_status code, const char *detail)
 
 static void release(hull_machine *m)
 {
+	for (unsigned i = 0u; i < 2u; i++)
+		if (m->port_claims[i] >= 0)
+			close(m->port_claims[i]);
 	for (unsigned i = 0u; i < MAX_ARGS && m->argv[i] != NULL; i++)
 		free(m->argv[i]);
 	for (unsigned i = 0u; i < MAX_ENV && m->envp[i] != NULL; i++)
@@ -1185,11 +1189,22 @@ static void remove_dir(hull_machine *m)
 	m->dir[0] = '\0';
 }
 
-/* A local TCP port nobody holds now, from `from` up, stepping `step`. */
-static int free_port(int from, int to, int step, int pair)
+/* A port nobody listens on, or a pair, claimed for as long as `*claim` is
+ * open: -1 where there is none. An emulator or an adb server binds its own
+ * seconds after it is told which, and another phone's start looks meanwhile:
+ * two begun together were given one console, and both addresses reached the one
+ * phone that got it. The claim is a socket of an abstract name, so of every
+ * user's hull on the host, and gone with who holds it. */
+static int free_port(int from, int to, int step, int pair, int *claim)
 {
+	*claim = -1;
 	for (int port = from; port <= to; port += step) {
-		int ok = 1;
+		struct sockaddr_un name = { .sun_family = AF_UNIX };
+		int                length = snprintf(name.sun_path + 1, sizeof name.sun_path - 1u, "hull-port-%d", port);
+		int                held = socket(AF_UNIX, SOCK_DGRAM | SOCK_CLOEXEC, 0);
+		int                ok = held >= 0 &&
+		                        bind(held, (struct sockaddr *)&name, (socklen_t)(offsetof(struct sockaddr_un, sun_path) +
+		                                                                         1u + (size_t)length)) == 0;
 
 		for (int k = 0; k <= pair && ok; k++) {
 			int                fd = socket(AF_INET, SOCK_STREAM | SOCK_CLOEXEC, 0);
@@ -1201,8 +1216,12 @@ static int free_port(int from, int to, int step, int pair)
 			if (fd >= 0)
 				close(fd);
 		}
-		if (ok)
+		if (ok) {
+			*claim = held;
 			return port;
+		}
+		if (held >= 0)
+			close(held);
 	}
 	return -1;
 }
@@ -2183,6 +2202,7 @@ static hull_status create_machine(hull_core *core, hull_buf plan, hull_machine *
 	m->door = -1;
 	m->relay_listener = -1;
 	m->vnc_listener = -1;
+	m->port_claims[0] = m->port_claims[1] = -1;
 	for (unsigned i = 0u; i < MAX_PORTS; i++)
 		m->listener[i] = -1;
 	pthread_mutex_init(&m->lock, NULL);
@@ -2783,7 +2803,7 @@ static hull_status cuttlefish_start(hull_core *core, hull_machine *m, hull_error
 	socklen_t          length = sizeof at;
 
 	(void)core;
-	m->server_port = free_port(15037, 15999, 1, 0);
+	m->server_port = free_port(15037, 15999, 1, 0, &m->port_claims[1]);
 	if (m->server_port < 0)
 		return fail(error, HULL_ERR_RUNTIME, "no free port for the phone's adb");
 	if (take_instance(m) != 0)
@@ -2971,8 +2991,8 @@ static hull_status android_start(hull_core *core, hull_machine *m, hull_error *e
 	if (m->device)
 		return device_start(core, m, error);
 	/* The console port even, its adb the next, in the emulator's range. */
-	m->console_port = free_port(5554, 5682, 2, 1);
-	m->server_port  = free_port(15037, 15999, 1, 0);
+	m->console_port = free_port(5554, 5682, 2, 1, &m->port_claims[0]);
+	m->server_port  = free_port(15037, 15999, 1, 0, &m->port_claims[1]);
 	if (m->console_port < 0 || m->server_port < 0)
 		return fail(error, HULL_ERR_RUNTIME, "no free port for the emulator or its adb");
 	snprintf(m->serial, sizeof m->serial, "emulator-%d", m->console_port);
