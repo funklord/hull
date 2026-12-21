@@ -92,6 +92,30 @@ PY
 $(cat "$root/$name.out")"
 }
 
+# cached NAME MACHINE FIRMWARE CHIP: MicroPython on a C3, C6 or S3, its flash
+# cache stale until its lines are invalidated, and shut while the flash is busy.
+cached() {
+	printf '(machine (backend pc) (hostname "%s") (source "image:./%s") (tuning (pc (machine %s))))\n' \
+		"$1" "$3" "$2" > "$root/$1.conf"
+	(cd "$root" && XDG_RUNTIME_DIR=$root/run-lora HULL_ESP_LORA_QEMU=$LORA_QEMU \
+		exec timeout -k 2 150 "$hull" run -f "$root/$1.conf" > "$root/$1.out" 2>&1) &
+	runner=$!
+	tries=0
+	until grep -aq 'MicroPython v' "$root/$1.out" 2> /dev/null || [ "$tries" -ge 120 ]; do
+		tries=$((tries + 1))
+		sleep 0.5
+	done
+	sleep 1
+	said=$(XDG_RUNTIME_DIR=$root/run-lora timeout 100 python3 -I "$(cd "$(dirname "$0")" && pwd)/board/mp_cache.py" "$hull" "$1" "$root/$1.out" "$4" 2>&1)
+	XDG_RUNTIME_DIR=$root/run-lora timeout 30 "$hull" stop "$1" > /dev/null 2>&1
+	wait "$runner"
+	cases=$((cases + 2))
+	printf '%s\n' "$said" | grep -qx 'cache 0x11111111 0x11111111 0x22222222 0x33333333' ||
+		fail "the $4's cache does not show what was written once invalidated, and not before" "$said"
+	printf '%s\n' "$said" | grep -qx 'erase reset' ||
+		fail "the $4 ran on out of a flash that was erasing" "$said"
+}
+
 # stops NAME MACHINE FIRMWARE LINE: how long `hull stop` takes of a board told
 # to stop by byte 4 and waited 6 s for to say LINE, in ms.
 stops() {
@@ -1046,6 +1070,7 @@ open(sys.argv[2], "wb").write(d + b"\xff" * (4 * 1024 * 1024 - len(d)))' "$c6" "
 		fi
 		# Its WiFi with a network there, on the access point the ESP32 and
 		# C3 have: WPA2, two of them on a segment, and it the access point.
+		cached c6c esp32c6 c6mp.fw c6
 		joins_wpa c6w esp32-c6-devkitc-1 c6mp.fw
 		reads_i2c c6i esp32-c6-devkitc-1 c6mp.fw 6 7
 		reads_buses c6s esp32-c6-devkitc-1 c6mp.fw 2 3
@@ -1205,6 +1230,7 @@ open(sys.argv[2], "wb").write(d + b"\xff" * (4 * 1024 * 1024 - len(d)))' "$c6" "
 		printf '%s\n' "$bus" | grep -qx 'watchdog rst:0x7 (TG0WDT_SYS_RST)' || fail "an S3's watchdog does not reset it" "$bus"
 		# Its WiFi: WPA2, two on a segment, and itself the access point. The
 		# image wants PSRAM, which (memory) is.
+		cached s3c esp32-s3-devkitc-1 s3mp.fw s3
 		joins_wpa s3w esp32-s3-devkitc-1 s3mp.fw run-lora 202 "" 8M
 		cp "$root/s3mp.fw" "$root/s3b.fw"
 		printf '(machines\n  (s3x (backend pc) (memory "8M") (source "image:./s3mp.fw") (segments "air3") (tuning (pc (machine esp32-s3-devkitc-1) (nic wifi) (icount 3))))\n  (s3y (backend pc) (memory "8M") (source "image:./s3b.fw") (segments "air3") (tuning (pc (machine xiao-esp32s3) (nic wifi) (icount 3)))))\n' \
@@ -1462,6 +1488,7 @@ open(sys.argv[2], "wb").write(d + b"\xff" * (4 * 1024 * 1024 - len(d)))' "$c3" "
 		cases=$((cases + 1))
 		printf '%s\n' "$said" | grep -q '^wifi True 10\.0\.2\.15' ||
 			fail "an ESP32-C3 running MicroPython did not join the WiFi and get an address" "$said"
+		cached c3c esp32c3 c3.fw c3
 		joins_wpa c3w esp32-c3-devkitm-1 c3.fw
 		# Its sleep, light and deep, by the timer.
 		printf '(machine (backend pc) (hostname "c3s") (source "image:./c3.fw") (tuning (pc (machine esp32c3) (icount 3))))\n' \

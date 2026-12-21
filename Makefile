@@ -2276,12 +2276,14 @@ ESP_PATCH_NEW = hw/xtensa/esp8266.c \
                 hw/block/w25n.c \
                 hw/i2c/esp_parts.c \
                 hw/display/ssd1306.c \
+                hw/core/flash_busy.c \
                 hw/core/flash_cut.c \
                 hw/core/flash_fault.c \
                 hw/core/esp_bod.c \
                 include/hw/block/flash_fault.h \
                 hw/misc/esp32s3_wifi.c \
                 include/hw/misc/esp32s3_wifi.h \
+                include/hw/block/flash_busy.h \
                 include/hw/block/flash_cut.h \
                 hw/misc/esp8266_wifi.c \
                 include/hw/misc/esp8266_wifi.h \
