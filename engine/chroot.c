@@ -195,6 +195,7 @@ struct hull_machine {
 	unsigned long long memory;   /* (memory SIZE): its scope's ceiling in bytes, or 0 */
 	unsigned long long card_mib; /* (graphics_card (memory SIZE)): its lease's, in MiB, or 0 */
 	int              card;       /* the init's connection to dirigent, which leases the card, or -1 */
+	char             card_directory[1024]; /* the machine file's, by which dirigent knows the project, or "" */
 	hull_device      device[HULL_MAX_DEVICES];  /* (devices ...), found on the host at start */
 	unsigned         device_count;
 	unsigned         port_count; /* (ports ...), forwarded by pasta on the address */
@@ -1335,6 +1336,17 @@ static const char *read_card(hull_machine *m, const hull_sexpr_doc *doc, const h
 
 	m->card_mib = size != NULL ? (bytes_of(size) + (1ull << 20) - 1u) >> 20 : 0u;
 	free(size);
+	/* The machine file's directory, whose project's priority dirigent
+	 * gives the lease; left out where it would need quoting. */
+	{
+		hull_sexpr_form top;
+		char           *base = hull_sexpr_first(doc, &top) ? hull_access_value(doc, &top, "base") : NULL;
+
+		if (base != NULL && base[0] == '/' && strlen(base) < sizeof m->card_directory &&
+		    strpbrk(base, "\"\\\n\r") == NULL)
+			snprintf(m->card_directory, sizeof m->card_directory, "%s", base);
+		free(base);
+	}
 	if (m->card_mib == 0u)
 		return "(graphics_card (memory SIZE)) asks for some of its memory: 1M at least";
 	for (size_t p = 0u; p < sizeof patterns / sizeof patterns[0]; p++) {
@@ -2551,12 +2563,14 @@ static void say_stderr(const char *text)
  */
 static void lease_card(const hull_machine *m, int card)
 {
-	char ask[256];
+	char ask[1400];
 	char said[1024];
 	char line[1200];
 	int  told = 0;
-	int  n = snprintf(ask, sizeof ask, "(lease (mib %llu) (what \"hull %s\"))\n", m->card_mib,
-	                  m->hostname != NULL ? m->hostname : "machine");
+	int  n = snprintf(ask, sizeof ask, "(lease (mib %llu) (what \"hull %s\")%s%s%s)\n", m->card_mib,
+	                  m->hostname != NULL ? m->hostname : "machine",
+	                  m->card_directory[0] != '\0' ? " (directory \"" : "", m->card_directory,
+	                  m->card_directory[0] != '\0' ? "\")" : "");
 
 	for (;;) {
 		size_t          have = 0u;

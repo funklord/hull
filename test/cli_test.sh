@@ -6019,7 +6019,8 @@ except OSError:
 	{ printf '%s\n' "$out" | grep -q '^hull: waiting for 64 MiB of the graphics card, as dirigent leases it: 1 before it, 100 MiB free$' &&
 	  printf '%s\n' "$out" | grep -q "^hull: the graphics card's memory is leased; the command starts$" &&
 	  printf '%s\n' "$out" | grep -q '^/dev/' && printf '%s\n' "$out" | grep -q '^ran$' &&
-	  [ "$(grep -c '^(lease (mib 64) (what "hull card"))$' "$root/card/asked")" = 2 ]; } ||
+	  [ "$(grep -cF "(lease (mib 64) (what \"hull card\") (directory \"$(cd "$root/card" && pwd -P)\"))" \
+	       "$root/card/asked")" = 2 ]; } ||
 		fail "a machine with the graphics card did not wait for dirigent's lease and then run" \
 		     "$out
 $(cat "$root/card/asked")"
