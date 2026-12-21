@@ -9,7 +9,8 @@
  *   again WORD ERR  another over it, 0x1234, and the status it gave
  *   zero WORD       a 0 over it, which either chip takes
  * and then a mark is programmed in the last page and the core reset, until
- * there are three: `done`. A mark half programmed, by a power cut, is `torn`.
+ * there are three: `done`. A mark half programmed, by a power cut, is `torn`;
+ * on the L4 its read is an ECC error first, `ecc ECCR` from the NMI.
  */
 #include <stdint.h>
 
@@ -111,6 +112,18 @@ static void erase(uint32_t at)
 #define HALF(address) (*(volatile uint16_t *)(address))
 
 void reset(void);
+void nmi(void);
+
+#ifdef L4
+/* An ECC error that cannot be put right: said, and cleared by a one. */
+void nmi(void)
+{
+	say("ecc");
+	number(REG(FPEC + 0x18u));
+	say("\r\n");
+	REG(FPEC + 0x18u) = 1u << 31;
+}
+#endif
 
 void reset(void)
 {
@@ -130,8 +143,10 @@ void reset(void)
 	number(marks);
 	say("\r\n");
 	if (HALF(MARKS + marks * UNIT) != 0xffffu) {
+		const uint16_t half = HALF(MARKS + marks * UNIT);
+
 		say("torn");
-		number(HALF(MARKS + marks * UNIT));
+		number(half);
 		say("\r\n");
 		for (;;)
 			;
@@ -175,6 +190,12 @@ void reset(void)
 		;
 }
 
+#ifdef L4
+__attribute__((section(".vectors"), used)) void *const vectors[3] = {
+	(void *)0x20002000u, (void *)reset, (void *)nmi,
+};
+#else
 __attribute__((section(".vectors"), used)) void *const vectors[2] = {
 	(void *)0x20002000u, (void *)reset,
 };
+#endif

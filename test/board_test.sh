@@ -226,7 +226,8 @@ timers() {
 	said=$(tr -d '\r' < "$root/timer-$2.out")
 	for line in 'cause 00000000' "clock 0000000$3" 'still 00000000' 'ratio 000000c8' 'updates 00000064' 'compare 00000001' \
 		'single 00000010' 'bite 0000012c' 'cause 00000010'; do
-		printf '%s\n' "$said" | grep -qx "$line" || { fail "the $1's timers and watchdog: no \`$line'" "$said"; break; }
+		# At the end of a line: the watchdog's reset may cut the one before.
+		printf '%s\n' "$said" | grep -q "$line\$" || { fail "the $1's timers and watchdog: no \`$line'" "$said"; break; }
 	done
 }
 
@@ -267,6 +268,12 @@ stm32() {
 	{ grep -aq 'the power goes in the middle' "$root/$2cut.out" &&
 	  tr -d '\r' < "$root/$2cut.out" | grep -aEq '^torn 0000[0-9a-f]{4}$'; } ||
 		fail "the $1's flash is not torn by a power cut" "$(cat "$root/$2cut.out")"
+	# The L4's ECC: the torn double word's read is an NMI, which says where.
+	if [ "$2" = l4 ]; then
+		cases=$((cases + 1))
+		tr -d '\r' < "$root/$2cut.out" | grep -aEq '^ecc 800[0-9a-f]{5}$' ||
+			fail "the $1's torn double word was read with no ECC error" "$(cat "$root/$2cut.out")"
+	fi
 	id=$([ "$2" = f1 ] && echo 0420 || echo 0415)
 	{ printf '%s\n' "$loaded" | grep -q "^id $id" && printf '%s\n' "$loaded" | grep -qx 'erase ack' &&
 	  printf '%s\n' "$loaded" | grep -qx "write ('ack', 'ack', 'ack')" && printf '%s\n' "$loaded" | grep -qx 'read True' &&
@@ -1824,6 +1831,33 @@ if [ -x "$(dirname "${LORA_QEMU:-/none/none}")/qemu-system-mipsel" ]; then
 		  printf '%s\n' "$said" | grep -q '^3 packets transmitted, 3 packets received'; } ||
 			fail "OpenWrt on a LinkIt Smart 7688" "$said
 $(tail -20 "$root/router.out")"
+		# Its switch's port 1 on a segment, an Arduino's W5500 there at
+		# 10.0.2.15, and the router's VLANs as a WAN and a LAN: the Arduino
+		# is answered on VLAN 2, port 1's, and not on VLAN 1, port 0's.
+		if [ -n "${W5500_AVR:-}" ]; then
+			cp "$W5500_AVR" "$root/w5500.fw"
+			printf '(machines\n  (routed (backend pc) (source "image:./wrt.fw") (network nat) (segments "lan7688") (tuning (pc (machine linkit-smart-7688))))\n  (unoed (backend pc) (source "image:./w5500.fw") (segments "lan7688") (tuning (pc (machine arduino-uno)))))\n' > "$root/routed.conf"
+			(cd "$root" && XDG_RUNTIME_DIR=$root/run-lora HULL_ESP_LORA_QEMU=$LORA_QEMU \
+				exec timeout -k 2 600 "$hull" run -f "$root/routed.conf" > "$root/routed.out" 2>&1) &
+			runner=$!
+			tries=0
+			until grep -aq 'done loading kernel modules from /etc/modules.d' "$root/routed.out" 2> /dev/null || [ "$tries" -ge 400 ]; do
+				tries=$((tries + 1))
+				sleep 0.5
+			done
+			said=$(XDG_RUNTIME_DIR=$root/run-lora timeout 380 python3 -I "$(cd "$(dirname "$0")" && pwd)/board/say.py" "$hull" routed "$root/routed.out" 200 \
+				' ' 'BusyBox v[0-9.]+' \
+				'until ip a show br-lan 2>&1 | grep -q UP; do sleep 1; done; /etc/init.d/network stop; echo stopped' '[|] stopped$' \
+				'swconfig dev switch0 set enable_vlan 1; swconfig dev switch0 vlan 1 set ports "0 6t"; swconfig dev switch0 vlan 2 set ports "1 6t"; swconfig dev switch0 set apply; ip link set eth0 up; ip link add link eth0 name eth0.1 type vlan id 1; ip link add link eth0 name eth0.2 type vlan id 2; ip link set eth0.1 up; ip a add 10.0.2.2/24 dev eth0.1; ping -c 2 -W 2 10.0.2.15 | grep -o "[0-9]* packets received"' '[|] [0-9]+ packets received$' \
+				'ip a flush dev eth0.1; ip link set eth0.2 up; ip a add 10.0.2.2/24 dev eth0.2; ping -c 3 -W 2 10.0.2.15 | grep -o "[0-9]* packets received"' '[|] [0-9]+ packets received$' 2>&1)
+			XDG_RUNTIME_DIR=$root/run-lora timeout 30 "$hull" stop routed > /dev/null 2>&1
+			XDG_RUNTIME_DIR=$root/run-lora timeout 30 "$hull" stop unoed > /dev/null 2>&1
+			wait "$runner"
+			cases=$((cases + 1))
+			[ "$(printf '%s' "$said" | sed 's/^| //' | tr '\n' ' ')" = 'BusyBox v1.36.1 stopped 0 packets received 3 packets received' ] ||
+				fail "a LinkIt Smart 7688's switch, an Arduino on its port 1" "$said
+$(tail -20 "$root/routed.out")"
+		fi
 	else
 		printf "board: OpenWrt on a LinkIt Smart 7688 not tried: its image could not be fetched\n"
 	fi

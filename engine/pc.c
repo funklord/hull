@@ -2692,7 +2692,11 @@ static const char *read_plan(hull_machine *m, const hull_sexpr_doc *doc,
 			if (m->nic == NULL && is_esp8266(board_named(m->machine_type)) &&
 			    (m->network || m->segment_count != 0u) && (m->nic = strdup("wifi")) == NULL)
 				return "out of memory";
-			if ((m->network ? 1u : 0u) + m->segment_count > 1u)
+			/* A router's switch has five ports: the NAT the first, if
+			 * there is one, and then the segments in their order. */
+			if (is_mt7628(board_named(m->machine_type)) && (m->network ? 1u : 0u) + m->segment_count > 5u)
+				return "a LinkIt Smart 7688's switch has five ports: (network nat) and segments, five at most";
+			if (!is_mt7628(board_named(m->machine_type)) && (m->network ? 1u : 0u) + m->segment_count > 1u)
 				return "a board has one Ethernet: (network nat) or one segment, not both";
 			/* An ESP32's WiFi, its own MAC to an access point in qemu,
 			 * in place of its Ethernet, on the same network. */
@@ -2822,7 +2826,8 @@ static void exec_board(const hull_machine *m, const board *b)
 	char  rom[4200];
 	char  air[64];
 	char  nic[96u + PC_MAX_PORTS * 64u];
-	char  netdev[64];
+	char  netdevs[5][64];
+	char  nics[5][160];
 	char  monitor[48];
 	char  serial2[48];
 	char  boot_rom[4400];
@@ -3112,21 +3117,24 @@ static void exec_board(const hull_machine *m, const board *b)
 			return;
 		argv[n++] = "-nic";
 		argv[n++] = nic;
-	} else if (b->nic != NULL && m->segment_count == 1u) {
+	}
+	/* A segment each, after the NAT: a router's switch takes several. */
+	for (unsigned k = 0u; b->nic != NULL && k < m->segment_count && k < (m->network ? 4u : 5u) &&
+	                      (k == 0u || is_mt7628(b)); k++) {
 		unsigned char mac[6];
-		int           fd = fcntl(m->segment_fd[0], F_DUPFD, 3);
+		int           fd = fcntl(m->segment_fd[k], F_DUPFD, 3);
 
 		if (fd < 0)
 			return;
-		hull_access_segment_mac(m->address, m->segment[0], 0u, mac);
-		snprintf(netdev, sizeof netdev, "stream,id=s0,addr.type=fd,addr.str=%d", fd);
-		snprintf(nic, sizeof nic, "nic,model=%s,netdev=s0,"
-		         "macaddr=%02x:%02x:%02x:%02x:%02x:%02x", wifi || emac ? wifi_model : b->nic,
+		hull_access_segment_mac(m->address, m->segment[k], 0u, mac);
+		snprintf(netdevs[k], sizeof netdevs[k], "stream,id=s%u,addr.type=fd,addr.str=%d", k, fd);
+		snprintf(nics[k], sizeof nics[k], "nic,model=%s,netdev=s%u,"
+		         "macaddr=%02x:%02x:%02x:%02x:%02x:%02x", wifi || emac ? wifi_model : b->nic, k,
 		         mac[0], mac[1], mac[2], mac[3], mac[4], mac[5]);
 		argv[n++] = "-netdev";
-		argv[n++] = netdev;
+		argv[n++] = netdevs[k];
 		argv[n++] = "-net";
-		argv[n++] = nic;
+		argv[n++] = nics[k];
 	}
 	argv[n] = NULL;
 	setenv("HOME", "/nonexistent", 1);

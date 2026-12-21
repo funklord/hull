@@ -38,10 +38,10 @@ index 490234b..db65f32 100644
  arm_ss.add(when: 'CONFIG_FSL_IMX25', if_true: files('fsl-imx25.c', 'imx25_pdk.c'))
 diff --git a/hw/arm/stm32_flash.c b/hw/arm/stm32_flash.c
 new file mode 100644
-index 0000000..9e8d3b8
+index 0000000..1d16538
 --- /dev/null
 +++ b/hw/arm/stm32_flash.c
-@@ -0,0 +1,535 @@
+@@ -0,0 +1,704 @@
 +/*
 + * stm32_flash.c -- see hw/arm/stm32_flash.h. After ST's PM0063 (the F100's)
 + * and RM0351 (the L475's).
@@ -51,6 +51,12 @@ index 0000000..9e8d3b8
 + *   L4  a double word at a time, by two words in order, erased or a 0 over
 + *       anything, as each has an ECC beside it; erased by 2K pages, a bank
 + *       or both
++ *
++ * An L4's double word torn by a power cut has data its ECC does not match:
++ * read, it raises the NMI with ECCD and its address in FLASH_ECCR, as RM0351's
++ * 3.3.8 has it. A cut ends the emulator, so which words are torn is kept beside
++ * the flash's image, in IMAGE.torn, a line each, the offset in hex, as the chip
++ * keeps an ECC beside each word; an erase or a 0 over it puts it right.
 + *
 + * A chip holds the bus for whoever reads or writes a bank that is busy, so
 + * that a firmware running from it stands still. Here it runs on, and BSY
@@ -63,6 +69,7 @@ index 0000000..9e8d3b8
 +#include "qemu/log.h"
 +#include "qemu/timer.h"
 +#include "qemu/units.h"
++#include "qemu/option.h"
 +#include "qapi/error.h"
 +#include "qemu/error-report.h"
 +#include "cpu.h"
@@ -70,10 +77,12 @@ index 0000000..9e8d3b8
 +#include "hw/arm/stm32_loader.h"
 +#include "hw/block/flash_cut.h"
 +#include "hw/block/flash_fault.h"
++#include "exec/address-spaces.h"
 +#include "hw/irq.h"
 +#include "hw/sysbus.h"
 +#include "sysemu/block-backend.h"
 +#include "sysemu/blockdev.h"
++#include "block/block_int.h"
 +
 +#define TYPE_STM32_FLASH "stm32-flash"
 +OBJECT_DECLARE_SIMPLE_TYPE(Stm32Flash, STM32_FLASH)
@@ -128,7 +137,18 @@ index 0000000..9e8d3b8
 +    bool ending;        /* an operation's BSY */
 +    bool half;          /* an L4's first word of two */
 +    uint32_t half_at, half_word;
++
++    qemu_irq nmi;
++    uint32_t eccr;
++    GArray *torn;           /* of uint32_t: the double words torn */
++    char *torn_file;        /* where they are kept, or NULL */
++    MemoryRegion watch[2][16]; /* over the pages that hold one, at 0x08000000 and at 0 */
++    uint32_t watched[16];   /* those pages, or UINT32_MAX */
++    struct Stm32FlashPage { Stm32Flash *flash; unsigned index; } page_of[16];
 +};
++
++#define ECCD (1u << 31)
++#define ECCC (1u << 30)
 +
 +static bool boot0;
 +
@@ -149,6 +169,110 @@ index 0000000..9e8d3b8
 +        blk_pwrite(s->blk, from, ROUND_UP(at + length, BDRV_SECTOR_SIZE) - from, cells(s) + from, 0) < 0) {
 +        error_report("stm32-flash: its image could not be written");
 +    }
++}
++
++static bool torn(const Stm32Flash *s, uint32_t at)
++{
++    for (guint i = 0; i < s->torn->len; i++) {
++        if (g_array_index(s->torn, uint32_t, i) == (at & ~7u)) {
++            return true;
++        }
++    }
++    return false;
++}
++
++static uint64_t watch_read(void *opaque, hwaddr at, unsigned size);
++static void watch_write(void *opaque, hwaddr at, uint64_t value, unsigned size);
++
++static const MemoryRegionOps watch_ops = {
++    .read = watch_read,
++    .write = watch_write,
++    .endianness = DEVICE_LITTLE_ENDIAN,
++    .valid = { .min_access_size = 1, .max_access_size = 4 },
++    .impl = { .min_access_size = 1, .max_access_size = 4 },
++};
++
++/* The list kept, and a page that holds a torn word read through watch_read(),
++ * the others as the ROM they are. */
++static void torn_changed(Stm32Flash *s)
++{
++    g_autoptr(GString) text = g_string_new(NULL);
++    uint32_t pages[16];
++    unsigned count = 0;
++
++    for (guint i = 0; i < s->torn->len; i++) {
++        const uint32_t page = ROUND_DOWN(g_array_index(s->torn, uint32_t, i), s->page);
++        unsigned k = 0;
++
++        g_string_append_printf(text, "%x\n", g_array_index(s->torn, uint32_t, i));
++        while (k < count && pages[k] != page) {
++            k++;
++        }
++        if (k == count && count < ARRAY_SIZE(pages)) {
++            pages[count++] = page;
++        }
++    }
++    if (s->torn_file && !g_file_set_contents(s->torn_file, text->str, text->len, NULL)) {
++        error_report("stm32-flash: %s could not be written", s->torn_file);
++    }
++    for (unsigned k = 0; k < ARRAY_SIZE(s->watched); k++) {
++        const uint32_t want = k < count ? pages[k] : UINT32_MAX;
++
++        if (s->watched[k] == want) {
++            continue;
++        }
++        for (unsigned where = 0; where < 2; where++) {
++            if (s->watched[k] != UINT32_MAX) {
++                memory_region_del_subregion(get_system_memory(), &s->watch[where][k]);
++            }
++            if (want != UINT32_MAX) {
++                /* At 0 under what BOOT0 puts there, and over the flash's alias. */
++                memory_region_add_subregion_overlap(get_system_memory(), (where ? 0 : 0x08000000) + want,
++                                                    &s->watch[where][k], where ? 0 : 2);
++            }
++        }
++        s->watched[k] = want;
++    }
++}
++
++static void torn_forget(Stm32Flash *s, uint32_t from, uint32_t length)
++{
++    const guint was = s->torn->len;
++
++    for (guint i = s->torn->len; i-- > 0;) {
++        if (g_array_index(s->torn, uint32_t, i) - from < length) {
++            g_array_remove_index(s->torn, i);
++        }
++    }
++    if (s->torn->len != was) {
++        torn_changed(s);
++    }
++}
++
++static uint64_t watch_read(void *opaque, hwaddr at, unsigned size)
++{
++    const struct Stm32FlashPage *p = opaque;
++    Stm32Flash *s = p->flash;
++    const uint32_t offset = s->watched[p->index] + at;
++    if (torn(s, offset)) {
++        const uint32_t bank = s->size / 2;
++
++        /* ADDR_ECC the byte in its bank, BK_ECC which bank. */
++        s->eccr = (s->eccr & (1u << 24)) | ECCD | (offset >= bank ? 1u << 19 : 0) | (offset % bank & 0x7ffff);
++        qemu_log_mask(LOG_GUEST_ERROR, "stm32-flash: a torn double word read at 0x%x: the NMI\n", offset);
++        qemu_irq_pulse(s->nmi);
++    }
++    return ldn_le_p(cells(s) + offset, size);
++}
++
++static MemTxResult mem_write(void *opaque, hwaddr at, uint64_t value, unsigned size, MemTxAttrs attrs);
++
++/* What is programmed there, as to the flash itself. */
++static void watch_write(void *opaque, hwaddr at, uint64_t value, unsigned size)
++{
++    const struct Stm32FlashPage *p = opaque;
++
++    mem_write(p->flash, p->flash->watched[p->index] + at, value, size, MEMTXATTRS_UNSPECIFIED);
 +}
 +
 +static void interrupt(Stm32Flash *s)
@@ -208,6 +332,7 @@ index 0000000..9e8d3b8
 +    }
 +    memset(cells(s) + at, 0xff, length);
 +    flash_fault_erased(s->fault, at, length);
++    torn_forget(s, at, length);
 +    changed(s, at, length);
 +    busy(s, s->l4 ? 22 * SCALE_MS : 20 * SCALE_MS);
 +}
@@ -235,10 +360,21 @@ index 0000000..9e8d3b8
 +        cells(s)[at + i] &= data[i];
 +    }
 +    if (flash_cut_now()) {
++        uint8_t whole[8];
++
++        memcpy(whole, cells(s) + at, length);
 +        flash_cut_program(cells(s) + at, before, length);
 +        changed(s, at, length);
++        /* Neither what was nor what was to be: its ECC is of neither. */
++        if (s->l4 && memcmp(cells(s) + at, before, length) != 0 && memcmp(cells(s) + at, whole, length) != 0) {
++            g_array_append_val(s->torn, at);
++            torn_changed(s);
++        }
 +        flash_cut_power();
 +        return;
++    }
++    if (s->l4 && zero) {
++        torn_forget(s, at, length);
 +    }
 +    flash_fault_programmed(s->fault, at, before, length);
 +    for (uint32_t i = 0; i < length; i++) {
@@ -379,6 +515,7 @@ index 0000000..9e8d3b8
 +    case L4_SR:   return s->sr | (s->ending ? L4_SR_BSY : 0);
 +    case L4_CR:   return s->cr;
 +    case L4_OPTR: return s->optr;
++    case L4_ECCR: return s->eccr;
 +    default:      return 0;
 +    }
 +}
@@ -404,6 +541,9 @@ index 0000000..9e8d3b8
 +        break;
 +    case L4_SR:
 +        s->sr &= ~(value & (L4_SR_EOP | L4_SR_ERRORS));
++        break;
++    case L4_ECCR:
++        s->eccr = (s->eccr & ~(value & (ECCD | ECCC)) & ~(1u << 24)) | (value & (1u << 24));
 +        break;
 +    case L4_CR:
 +        if (s->cr & L4_CR_LOCK) {
@@ -541,7 +681,7 @@ index 0000000..9e8d3b8
 +                                          "the BOOT0 pin at a reset: on, the chip's serial boot loader starts");
 +}
 +
-+void stm32_flash_create(MemoryRegion *system, uint32_t size, bool l4, qemu_irq irq)
++void stm32_flash_create(MemoryRegion *system, uint32_t size, bool l4, qemu_irq irq, qemu_irq nmi)
 +{
 +    DeviceState *dev = qdev_new(TYPE_STM32_FLASH);
 +    Stm32Flash *s = STM32_FLASH(dev);
@@ -551,7 +691,16 @@ index 0000000..9e8d3b8
 +    s->l4 = l4;
 +    s->page = l4 ? 2 * KiB : 1 * KiB;
 +    s->irq = irq;
++    s->nmi = nmi;
 +    s->kept = g_malloc(size);
++    s->torn = g_array_new(false, false, sizeof(uint32_t));
++    for (unsigned k = 0; k < ARRAY_SIZE(s->page_of); k++) {
++        s->page_of[k].flash = s;
++        s->page_of[k].index = k;
++    }
++    for (unsigned k = 0; k < ARRAY_SIZE(s->watched); k++) {
++        s->watched[k] = UINT32_MAX;
++    }
 +    memory_region_init_rom_device(&s->mem, OBJECT(s), &mem_ops, s, "stm32.flash", size, &error_fatal);
 +    memset(cells(s), 0xff, size);
 +    if (drive) {
@@ -562,11 +711,25 @@ index 0000000..9e8d3b8
 +            error_report("the flash's image is not of its %u bytes, or cannot be read", size);
 +            exit(1);
 +        }
++        if (l4 && blk_bs(s->blk) && blk_bs(s->blk)->filename[0] == '/') {
++            g_autofree char *text = NULL;
++
++            s->torn_file = g_strdup_printf("%s.torn", blk_bs(s->blk)->filename);
++            if (g_file_get_contents(s->torn_file, &text, NULL, NULL)) {
++                for (char *line = text; *line; line = strchr(line, '\n') ? strchr(line, '\n') + 1 : line + strlen(line)) {
++                    const uint32_t at = strtoul(line, NULL, 16) & ~7u;
++
++                    if (at < size) {
++                        g_array_append_val(s->torn, at);
++                    }
++                }
++            }
++        }
 +    }
 +    memory_region_init_alias(&s->at_zero, OBJECT(s), "stm32.flash.boot", &s->mem, 0, size);
 +    memory_region_init_io(&s->iomem, OBJECT(s), l4 ? &l4_ops : &f1_ops, s, "stm32.flash.controller", 0x400);
 +    memory_region_add_subregion(system, 0x08000000, &s->mem);
-+    memory_region_add_subregion(system, 0, &s->at_zero);
++    memory_region_add_subregion_overlap(system, 0, &s->at_zero, -1);
 +    memory_region_add_subregion(system, 0x40022000, &s->iomem);
 +    memory_region_init_rom(&s->loader, OBJECT(s), "stm32.loader", l4 ? 28 * KiB : 2 * KiB, &error_fatal);
 +    memcpy(memory_region_get_ram_ptr(&s->loader), l4 ? stm32_loader_l4 : stm32_loader_f1,
@@ -575,7 +738,13 @@ index 0000000..9e8d3b8
 +    memory_region_init_alias(&s->loader_at_zero, OBJECT(s), "stm32.loader.boot", &s->loader, 0,
 +                             memory_region_size(&s->loader));
 +    memory_region_add_subregion_overlap(system, 0, &s->loader_at_zero, 1);
++    for (unsigned k = 0; k < ARRAY_SIZE(s->watched); k++) {
++        for (unsigned where = 0; where < 2; where++) {
++            memory_region_init_io(&s->watch[where][k], OBJECT(s), &watch_ops, &s->page_of[k], "stm32.flash.torn", s->page);
++        }
++    }
 +    sysbus_realize_and_unref(SYS_BUS_DEVICE(dev), &error_fatal);
++    torn_changed(s);
 +}
 diff --git a/hw/arm/stm32_loader.h b/hw/arm/stm32_loader.h
 new file mode 100644
@@ -1649,7 +1818,7 @@ index 0000000..afce1ba
 +
 +DEFINE_TYPES(parts_info)
 diff --git a/hw/arm/stm32f100_soc.c b/hw/arm/stm32f100_soc.c
-index 808b783..49ba183 100644
+index 808b783..fab8c7a 100644
 --- a/hw/arm/stm32f100_soc.c
 +++ b/hw/arm/stm32f100_soc.c
 @@ -29,6 +29,8 @@
@@ -1684,7 +1853,7 @@ index 808b783..49ba183 100644
      }
  
 +    /* The flash at 0x08000000, and at 0, which it boots from. */
-+    stm32_flash_create(system_memory, FLASH_SIZE, false, qdev_get_gpio_in(armv7m, 4));
++    stm32_flash_create(system_memory, FLASH_SIZE, false, qdev_get_gpio_in(armv7m, 4), NULL);
 +
      /* Attach UART (uses USART registers) and USART controllers */
      for (i = 0; i < STM_NUM_USARTS; i++) {
@@ -1731,7 +1900,7 @@ index 808b783..49ba183 100644
  }
  
 diff --git a/hw/arm/stm32l4x5_soc.c b/hw/arm/stm32l4x5_soc.c
-index 16e3505..afe8770 100644
+index 16e3505..e45ac68 100644
 --- a/hw/arm/stm32l4x5_soc.c
 +++ b/hw/arm/stm32l4x5_soc.c
 @@ -28,12 +28,13 @@
@@ -1767,17 +1936,18 @@ index 16e3505..afe8770 100644
      if (!memory_region_init_ram(&s->sram1, OBJECT(dev_soc), "SRAM1", SRAM1_SIZE,
                                  errp)) {
          return;
-@@ -212,6 +202,9 @@ static void stm32l4x5_soc_realize(DeviceState *dev_soc, Error **errp)
+@@ -212,6 +202,10 @@ static void stm32l4x5_soc_realize(DeviceState *dev_soc, Error **errp)
          return;
      }
  
 +    /* The flash at 0x08000000, and at 0, which it boots from. */
-+    stm32_flash_create(system_memory, sc->flash_size, true, qdev_get_gpio_in(armv7m, 4));
++    stm32_flash_create(system_memory, sc->flash_size, true, qdev_get_gpio_in(armv7m, 4),
++                       qdev_get_gpio_in_named(armv7m, "NMI", 0));
 +
      /* GPIOs */
      for (unsigned i = 0; i < NUM_GPIOS; i++) {
          g_autofree char *name = g_strdup_printf("%c", 'A' + i);
-@@ -359,16 +352,22 @@ static void stm32l4x5_soc_realize(DeviceState *dev_soc, Error **errp)
+@@ -359,16 +353,22 @@ static void stm32l4x5_soc_realize(DeviceState *dev_soc, Error **errp)
                                                     EXTI_LPUART1_IRQ));
  
      /* APB1 BUS */
@@ -1807,7 +1977,7 @@ index 16e3505..afe8770 100644
      /* RESERVED:    0x40001800, 0x400 */
      create_unimplemented_device("SPI2",      0x40003800, 0x400);
      create_unimplemented_device("SPI3",      0x40003C00, 0x400);
-@@ -415,7 +414,6 @@ static void stm32l4x5_soc_realize(DeviceState *dev_soc, Error **errp)
+@@ -415,7 +415,6 @@ static void stm32l4x5_soc_realize(DeviceState *dev_soc, Error **errp)
      create_unimplemented_device("DMA2",      0x40020400, 0x400);
      /* RESERVED:    0x40020800, 0x800 */
      /* RESERVED:    0x40021400, 0xC00 */
@@ -6566,22 +6736,26 @@ index fcbee53..b328cf7 100644
  endif
 diff --git a/hw/mips/mt7628.c b/hw/mips/mt7628.c
 new file mode 100644
-index 0000000..71d68bf
+index 0000000..6030328
 --- /dev/null
 +++ b/hw/mips/mt7628.c
-@@ -0,0 +1,736 @@
+@@ -0,0 +1,835 @@
 +/*
 + * mt7628.c -- MediaTek's MT7628AN and MT7688AN, the router's SoC, as the
 + * LinkIt Smart 7688 has it, for hull: a 24KEc of 580 MHz, 128 MB, three UARTs,
 + * the interrupt controller, the watchdog, GPIO, the SPI flash and the frame
-+ * engine with one port of its switch.
++ * engine with the five ports of its switch.
 + *
 + * After what drives it, there being no public account of the frame engine:
 + * OpenWrt 24.10.0's mt7628an.dtsi, mtk_eth_soc.c and esw_rt3050.c, Linux
 + * 6.6's arch/mips/ralink and spi-mt7621.c, and U-Boot's mt7628-eth.c. The WiFi,
-+ * PCIe, USB, SD, PWM, I2C and I2S read 0 and do nothing. The switch passes
-+ * frames between the CPU's port and port 0 as they are, but for the VLAN tag,
-+ * which a port that is untagged takes off and puts on.
++ * PCIe, SD, PWM, I2C and I2S read 0 and do nothing. The switch has a network
++ * at each of its ports 0 to 4 that is given one (-nic ...,model=mt7628, port 0
++ * first), and passes a frame by its VLAN, as the registers esw_rt3050.c sets
++ * say: to the members of the VLAN of its tag or of its port's PVID, tagged or
++ * bare as POC2 has each, and everywhere unchanged from a port whose VLANs are
++ * off, as U-Boot leaves all but the CPU's. It learns no addresses: within a
++ * VLAN it floods, which looks the same from outside.
 + *
 + * This code is licensed under the GPL version 2 or later, as QEMU's is.
 + */
@@ -6664,8 +6838,12 @@ index 0000000..71d68bf
 +    uint32_t frames[0x1000 / 4];
 +    uint32_t esw[0x200 / 4];
 +    uint16_t phy[32][32];
-+    NICState *nic;
-+    NICConf conf;
++    struct Mt7628Port {
++        MT7628State *chip;
++        unsigned number;
++        NICState *nic;          /* or NULL, where no network is there */
++        NICConf conf;
++    } port[5];
 +};
 +
 +/* --- interrupts ------------------------------------------------------------ */
@@ -6874,20 +7052,81 @@ index 0000000..71d68bf
 +    qemu_set_irq(s->frames_irq, (s->frames[INT_STATUS / 4] & s->frames[INT_ENABLE / 4]) != 0);
 +}
 +
-+/* Port 0 of the switch: 0x8100 and its VLAN, for the CPU's port alone where
-+ * the port is untagged, as POC2 says. */
-+static bool port_untagged(const MT7628State *s)
++/* --- the switch ------------------------------------------------------------- */
++
++#define CPU_PORT 6
++
++static void cpu_receive(MT7628State *s, const uint8_t *frame, size_t length);
++
++static unsigned port_pvid(const MT7628State *s, unsigned port)
 +{
-+    return s->esw[ESW_POC2 / 4] & BIT(0);
++    return extract32(s->esw[ESW_PVIDC0 / 4 + port / 2], port % 2 * 12, 12);
++}
++
++/* Which ports are of VLAN `vid`: those of the first entry that is it. */
++static unsigned vlan_members(const MT7628State *s, unsigned vid)
++{
++    for (unsigned i = 0; i < 16; i++) {
++        if (extract32(s->esw[ESW_VLANI0 / 4 + i / 2], i % 2 * 12, 12) == vid) {
++            return extract32(s->esw[ESW_VMSC0 / 4 + i / 4], i % 4 * 8, 8);
++        }
++    }
++    return 0;
++}
++
++static void port_out(MT7628State *s, unsigned port, const uint8_t *frame, size_t length)
++{
++    if (port == CPU_PORT) {
++        cpu_receive(s, frame, length);
++    } else if (port < ARRAY_SIZE(s->port) && s->port[port].nic) {
++        qemu_send_packet(qemu_get_queue(s->port[port].nic), frame, length);
++    }
++}
++
++/* A frame come in at `from`, to the ports it goes to. */
++static void forward(MT7628State *s, unsigned from, const uint8_t *frame, size_t length)
++{
++    const bool tagged = length >= 18 && lduw_be_p(frame + 12) == 0x8100;
++    const unsigned vid = tagged ? lduw_be_p(frame + 14) & 0xfff : port_pvid(s, from);
++    const bool vlans = s->esw[0x14 / 4] & BIT(16 + from);
++    const unsigned off = extract32(s->esw[0x90 / 4], 23, 7);
++    unsigned to = (vlans ? vlan_members(s, vid) : 0x7f) & ~BIT(from) & ~off;
++    uint8_t bare[2048], with[2048];
++    size_t bare_length, with_length;
++
++    if (length < 14 || length > sizeof(bare) - 4) {
++        return;
++    }
++    if (tagged) {
++        memcpy(bare, frame, 12);
++        memcpy(bare + 12, frame + 16, length - 16);
++        bare_length = length - 4;
++    } else {
++        memcpy(bare, frame, length);
++        bare_length = length;
++    }
++    memcpy(with, bare, 12);
++    stw_be_p(with + 12, 0x8100);
++    stw_be_p(with + 14, vid);
++    memcpy(with + 16, bare + 12, bare_length - 12);
++    with_length = bare_length + 4;
++    for (unsigned port = 0; to != 0; port++, to >>= 1) {
++        if (!(to & 1)) {
++            continue;
++        }
++        if (!vlans) {
++            port_out(s, port, frame, length);
++        } else if (s->esw[ESW_POC2 / 4] & BIT(port)) {
++            port_out(s, port, bare, bare_length);
++        } else {
++            port_out(s, port, with, with_length);
++        }
++    }
 +}
 +
 +static void send_frame(MT7628State *s, uint8_t *frame, uint32_t length)
 +{
-+    if (length >= 18 && port_untagged(s) && lduw_be_p(frame + 12) == 0x8100) {
-+        memmove(frame + 12, frame + 16, length - 16);
-+        length -= 4;
-+    }
-+    qemu_send_packet(qemu_get_queue(s->nic), frame, length);
++    forward(s, CPU_PORT, frame, length);
 +}
 +
 +static void transmit(MT7628State *s, unsigned ring)
@@ -6942,36 +7181,47 @@ index 0000000..71d68bf
 +    frames_update(s);
 +}
 +
-+static bool can_receive(NetClientState *nc)
++static bool cpu_ready(const MT7628State *s)
 +{
-+    MT7628State *s = qemu_get_nic_opaque(nc);
 +    const uint32_t *f = s->frames;
 +
 +    return f[GLO_CFG / 4] & RX_ON && f[RX_MAX / 4] != 0 && f[RX_DRX / 4] != f[RX_CALC / 4];
 +}
 +
++/* A port's frames wait while the CPU's ring is full, whether or not they are
++ * for the CPU: there is one queue here. */
++static bool can_receive(NetClientState *nc)
++{
++    return cpu_ready(((struct Mt7628Port *) qemu_get_nic_opaque(nc))->chip);
++}
++
 +static ssize_t receive(NetClientState *nc, const uint8_t *buffer, size_t size)
 +{
-+    MT7628State *s = qemu_get_nic_opaque(nc);
++    struct Mt7628Port *p = qemu_get_nic_opaque(nc);
++
++    if (!cpu_ready(p->chip)) {
++        return 0;
++    }
++    forward(p->chip, p->number, buffer, size);
++    return size;
++}
++
++/* Into the CPU's receive ring, which is ready. */
++static void cpu_receive(MT7628State *s, const uint8_t *buffer, size_t size)
++{
 +    uint32_t *f = s->frames;
 +    uint8_t frame[2048] = { 0 };
 +    uint32_t d[4], length = MAX(size, 60);
 +    dma_addr_t at;
 +
-+    if (!can_receive(nc)) {
-+        return 0;
++    if (!cpu_ready(s)) {
++        qemu_log_mask(LOG_GUEST_ERROR, "mt7628: a frame to the CPU's port lost, its ring full\n");
++        return;
 +    }
-+    if (size > sizeof(frame) - 4) {
-+        return size;
++    if (size > sizeof(frame)) {
++        return;
 +    }
 +    memcpy(frame, buffer, size);
-+    /* The CPU's port tagged, and the frame not: port 0's own VLAN. */
-+    if (!(s->esw[ESW_POC2 / 4] & BIT(6)) && port_untagged(s) && lduw_be_p(frame + 12) != 0x8100) {
-+        memmove(frame + 16, frame + 12, length - 12);
-+        stw_be_p(frame + 12, 0x8100);
-+        stw_be_p(frame + 14, s->esw[ESW_PVIDC0 / 4] & 0xfff);
-+        length += 4;
-+    }
 +    at = f[RX_BASE / 4] + 16 * f[RX_DRX / 4];
 +    dma_memory_read(&address_space_memory, at, d, sizeof(d), MEMTXATTRS_UNSPECIFIED);
 +    dma_memory_write(&address_space_memory, le32_to_cpu(d[0]), frame, length, MEMTXATTRS_UNSPECIFIED);
@@ -6981,7 +7231,6 @@ index 0000000..71d68bf
 +    f[RX_DRX / 4] = (f[RX_DRX / 4] + 1) % f[RX_MAX / 4];
 +    f[INT_STATUS / 4] |= RX_INT;
 +    frames_update(s);
-+    return size;
 +}
 +
 +static uint64_t frames_read(void *opaque, hwaddr at, unsigned size)
@@ -7021,7 +7270,11 @@ index 0000000..71d68bf
 +        }
 +    }
 +    if (at == GLO_CFG || at == RX_CALC) {
-+        qemu_flush_queued_packets(qemu_get_queue(s->nic));
++        for (unsigned i = 0; i < ARRAY_SIZE(s->port); i++) {
++            if (s->port[i].nic) {
++                qemu_flush_queued_packets(qemu_get_queue(s->port[i].nic));
++            }
++        }
 +    }
 +}
 +
@@ -7030,10 +7283,15 @@ index 0000000..71d68bf
 +    MT7628State *s = opaque;
 +
 +    if (at == ESW_POA) {
-+        /* The CPU's port up always, port 0 as the net is: 100 Mbit, full. */
-+        const bool up = !qemu_get_queue(s->nic)->link_down;
++        /* The CPU's port up always, a port as its network is: 100 Mbit, full. */
++        uint32_t value = BIT(31) | BIT(15) | BIT(6);
 +
-+        return BIT(31) | BIT(15) | BIT(6) | (up ? BIT(25) | BIT(9) | BIT(0) : 0);
++        for (unsigned i = 0; i < ARRAY_SIZE(s->port); i++) {
++            if (s->port[i].nic && !qemu_get_queue(s->port[i].nic)->link_down) {
++                value |= BIT(25 + i) | BIT(9 + i) | BIT(i);
++            }
++        }
++        return value;
 +    }
 +    return s->esw[at / 4];
 +}
@@ -7054,8 +7312,9 @@ index 0000000..71d68bf
 +        } else if (value & BIT(14)) {
 +            uint16_t data = s->phy[address][reg];
 +
-+            if (reg == 1) { /* the link, of port 0's PHY */
-+                data = address == 0 && !qemu_get_queue(s->nic)->link_down ? 0x796d : 0x7949;
++            if (reg == 1) { /* the link, of a port's PHY */
++                data = address < ARRAY_SIZE(s->port) && s->port[address].nic &&
++                       !qemu_get_queue(s->port[address].nic)->link_down ? 0x796d : 0x7949;
 +            }
 +            s->esw[ESW_PCR1 / 4] = BIT(1) | data << 16;
 +        }
@@ -7136,15 +7395,10 @@ index 0000000..71d68bf
 +    frames_update(s);
 +}
 +
-+static Property mt7628_properties[] = {
-+    DEFINE_NIC_PROPERTIES(MT7628State, conf),
-+    DEFINE_PROP_END_OF_LIST(),
-+};
 +
 +static void mt7628_class_init(ObjectClass *klass, void *data)
 +{
 +    RESETTABLE_CLASS(klass)->phases.hold = mt7628_reset_hold;
-+    device_class_set_props(DEVICE_CLASS(klass), mt7628_properties);
 +    DEVICE_CLASS(klass)->user_creatable = false;
 +}
 +
@@ -7256,10 +7510,25 @@ index 0000000..71d68bf
 +    s->select[0] = qdev_get_gpio_in_named(flash, SSI_GPIO_CS, 0);
 +    qemu_irq_raise(s->select[0]);
 +
-+    qemu_configure_nic_device(dev, true, "mt7628");
-+    qemu_macaddr_default_if_unset(&s->conf.macaddr);
-+    s->nic = qemu_new_nic(&net_info, &s->conf, "mt7628", "eth0", &dev->mem_reentrancy_guard, s);
-+    qemu_format_nic_info_str(qemu_get_queue(s->nic), s->conf.macaddr.a);
++    /* The switch's ports, a network each, in the order they are given. */
++    for (unsigned i = 0; i < ARRAY_SIZE(s->port); i++) {
++        struct Mt7628Port *p = &s->port[i];
++        NICInfo *net = qemu_find_nic_info("mt7628", i == 0, NULL);
++        g_autofree char *name = g_strdup_printf("port%u", i);
++
++        p->chip = s;
++        p->number = i;
++        if (net == NULL) {
++            continue;
++        }
++        p->conf.macaddr = net->macaddr;
++        p->conf.peers.ncs[0] = net->netdev;
++        p->conf.peers.queues = 1;
++        net->instantiated = 1;
++        qemu_macaddr_default_if_unset(&p->conf.macaddr);
++        p->nic = qemu_new_nic(&net_info, &p->conf, "mt7628", name, &dev->mem_reentrancy_guard, p);
++        qemu_format_nic_info_str(qemu_get_queue(p->nic), p->conf.macaddr.a);
++    }
 +    sysbus_realize_and_unref(SYS_BUS_DEVICE(dev), &error_fatal);
 +
 +    /* What the CPU fetches at its reset: the flash's beginning, seen there by
@@ -21429,7 +21698,7 @@ index c1deccb..366252b 100644
    'esp32s3_intc.c',
 diff --git a/include/hw/arm/stm32_flash.h b/include/hw/arm/stm32_flash.h
 new file mode 100644
-index 0000000..2f9a36d
+index 0000000..12b01ea
 --- /dev/null
 +++ b/include/hw/arm/stm32_flash.h
 @@ -0,0 +1,20 @@
@@ -21452,7 +21721,7 @@ index 0000000..2f9a36d
 + * interrupt `irq`; an L4's where `l4`, else an F1's of 1K pages. Its bytes are
 + * the image's of `-drive if=mtd` where there is one, and else what -kernel
 + * loads, once: a reset leaves what the firmware wrote. */
-+void stm32_flash_create(MemoryRegion *system, uint32_t size, bool l4, qemu_irq irq);
++void stm32_flash_create(MemoryRegion *system, uint32_t size, bool l4, qemu_irq irq, qemu_irq nmi);
 diff --git a/include/hw/arm/stm32_parts.h b/include/hw/arm/stm32_parts.h
 new file mode 100644
 index 0000000..a96861d
