@@ -10,6 +10,8 @@
 # IPv4 configuration, wwan0 given it and a DNS question answered over the
 # bearer, and one on "refused" turned down by cause 33; and the attach and
 # the activation told unasked by INDICATE_STATUS, as a module tells them.
+# Then, where the host has mbimcli, libmbim's own client by mbim-proxy:
+# caps, attach, connect, IP configuration, and the refused APN.
 #
 # Not in `make check`, which needs no KVM: `make check-modem` runs it. Its
 # machine is under `timeout` and its script ends by itself; its core is its
@@ -71,6 +73,26 @@ printf '%s\n' "$out" | grep -q '^refused=2 [0-9]* cause 33$' ||
 cases=$((cases + 1))
 printf '%s\n' "$out" | grep -qx 'indications=10,12' ||
 	fail "the attach and the bearer's activation were not indicated, unasked, as a module does" "$out"
+# The independent client, where the host has it: mbimcli by mbim-proxy,
+# as a modem helper drives one, the device kept open between commands.
+if command -v mbimcli > /dev/null 2>&1; then
+	printf 'sleep 4\nfor q in --query-device-caps --attach-packet-service --connect=access-string=internet --query-ip-configuration=0 --connect=access-string=refused; do echo "== $q"; timeout 15 mbimcli -p -d /dev/cdc-wdm0 $q 2>&1; done\n' \
+		> "$dir/mbimcli.sh"
+	printf '(machine (source "dir:/") (backend vm) (mutable overlay) (network none) (modem mbim) (command "/bin/sh" "%s/mbimcli.sh"))\n' \
+		"$dir" > "$dir/mbimcli.conf"
+	said=$(cd / && timeout -k 3 150 "$hull" run -f "$dir/mbimcli.conf" 2>&1)
+	cases=$((cases + 1))
+	for line in "Ctrl caps: 'none'" "Device ID: '359999000000001'" 'Successfully attached to packet service' \
+		'Successfully connected' "Activation state: 'activated'" "IP \\[0\\]: '10.64.64.2/24'" "Gateway: '10.64.64.1'" \
+		"MTU: '1500'"; do
+		printf '%s\n' "$said" | grep -q "$line" || { fail "mbimcli did not find \`$line'" "$said"; break; }
+	done
+	cases=$((cases + 1))
+	printf '%s\n' "$said" | sed -n '/^== --connect=access-string=refused/,$p' | grep -q 'operation failed: Failure' ||
+		fail "mbimcli's bearer on APN refused was not refused" "$said"
+else
+	printf 'modem: mbimcli not on this host: the independent client skipped (libmbim-utils)\n'
+fi
 cases=$((cases + 1))
 left=$(ls "$dir/run/hull" 2> /dev/null | grep '^qemu-')
 [ -z "$left" ] || fail "the machine's directory was left behind" "$left"

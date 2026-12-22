@@ -401,7 +401,7 @@ static void basic(session *l, uint32_t transaction, uint32_t cid, int set, const
 		put32(b.bytes + 12, 2u);        /* a removable SIM */
 		put32(b.bytes + 16, 0x3fu);     /* GPRS to LTE */
 		put32(b.bytes + 20, 0u);        /* no SMS */
-		put32(b.bytes + 24, 1u);        /* registers by itself */
+		put32(b.bytes + 24, 0u);        /* registers by itself: not REG_MANUAL (1) */
 		put32(b.bytes + 28, 1u);        /* one session */
 		info_string(&b, 40u, IMEI);
 		info_string(&b, 48u, "hull " OPERATOR " modem 1");
@@ -575,7 +575,9 @@ static void mbim_command(session *l, const unsigned char *message, size_t length
 		short_message(l, MBIM_OPEN_DONE, transaction, MBIM_STATUS_SUCCESS);
 		return;
 	case MBIM_CLOSE:
-		l->opened = l->attached = l->active = 0;
+		/* The host's control channel closed: its bearer goes, and the
+		 * module stays registered and attached, as one does. */
+		l->opened = l->active = 0;
 		short_message(l, MBIM_CLOSE_DONE, transaction, MBIM_STATUS_SUCCESS);
 		return;
 	case MBIM_COMMAND:
