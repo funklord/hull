@@ -616,6 +616,14 @@ static const key guaranteed_keys[] = {
 };
 static const schema guaranteed = TABLE(guaranteed_keys);
 
+/* (wifi (air "house") (radios 2)): a vm's WiFi radios, hwsim's, on an air
+ * of the core's that every machine naming it shares (section 8, Airs). */
+static const key machine_wifi_keys[] = {
+	{ .name = "air",    .type = STRING, .required = 1, .value = label },
+	{ .name = "radios", .type = COUNT },
+};
+static const schema machine_wifi = TABLE(machine_wifi_keys);
+
 static const key device_keys[] = {
 	{ .name = "usb",      .type = ENTRIES, .nonempty = 1, .record = &usb_device, .entry = "device" },
 	{ .name = "serial",   .type = STRINGS, .nonempty = 1, .value = absolute },
@@ -1265,6 +1273,8 @@ static const key machine_keys[] = {
 	{ .name = "graphics_card", .type = RECORD, .record = &graphics_card },
 	/* Cores and memory the host's load cannot take, after graphics_card. */
 	{ .name = "guaranteed",    .type = RECORD, .record = &guaranteed },
+	/* Radios on an air of the core's, after guaranteed. */
+	{ .name = "wifi",          .type = RECORD, .record = &machine_wifi },
 };
 static hull_spec_status machine_across(walk *w, const hull_sexpr_form *record,
                                        const hull_sexpr_form *found, uint64_t present);

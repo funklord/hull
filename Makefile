@@ -176,7 +176,7 @@ HULL        = $(BUILD_DIR)/hull
 # The guest agent, PID 1 in a qemu machine: static, since the initramfs
 # the engine writes holds nothing else, and beside hull, where the engine
 # looks for it.
-AGENT_BIN_OBJS = $(BUILD_DIR)/agent/agent.o $(WIRE_OBJS) $(BUILD_DIR)/engine/access.o \
+AGENT_BIN_OBJS = $(BUILD_DIR)/agent/agent.o $(BUILD_DIR)/agent/air.o $(WIRE_OBJS) $(BUILD_DIR)/engine/access.o \
                  $(BUILD_DIR)/engine/stack.o $(BUILD_DIR)/engine/ip6.o $(BUILD_DIR)/engine/nic.o \
                  $(BUILD_DIR)/engine/tree.o $(BUILD_DIR)/engine/user.o
 AGENT_BIN      = $(BUILD_DIR)/hull-agent
@@ -483,7 +483,7 @@ TEST_BINS = $(BUILD_DIR)/test/sexpr_test $(BUILD_DIR)/test/framing_test \
 CPPFLAGS += -I. -Isexpr -Iagent -Ispec -Iplan -Iengine -Istore -Ioci -Icli -Icore -I$(GEN_DIR) -I$(SITU_RUNTIME)
 
 .PHONY: esp-qemu-lora check-tsan qemu-emmc install-esp
-.PHONY: all install uninstall deb deb-clean screenshots gui check-gui kernel limine nss root install-root check check-docker check-pc check-android check-cuttlefish check-hw check-broker check-broker-wire check-virtiofs check-images check-legacy check-windows kernel-check kernel-cves check-remote hull-fuzznet install-fuzznet check-fuzznet check-keeper install-esp-qemu esp-patch check-qemu check-screen check-86box check-arm64-host check-riscv64-host check-s390x-host check-ppc64le-host check-root check-systemd check-vfio check-disk check-usb check-usbredir check-vhost vhost-device dosemu2 cross-ppc64le qemu-ppc qemu-mips check-board check-sanitize sanitize-run check-fuzz check-flip check-line check-nes hull-nes mesen-core apple2-core hull-apple2 check-apple2 install-apple2 hull-genesis genesis-core check-genesis install-genesis hull-32x picodrive-core test vectors style style-source style-tool style-docs contract hooks clean help install-nss install-nes install-apparmor FORCE
+.PHONY: all install uninstall deb deb-clean screenshots gui check-gui kernel limine nss root install-root check check-docker check-pc check-android check-cuttlefish check-hw check-broker check-broker-wire check-virtiofs check-images check-legacy check-windows kernel-check kernel-cves check-remote hull-fuzznet install-fuzznet check-fuzznet check-keeper install-esp-qemu esp-patch check-qemu check-screen check-86box check-arm64-host check-riscv64-host check-s390x-host check-ppc64le-host check-root check-air check-systemd check-vfio check-disk check-usb check-usbredir check-vhost vhost-device dosemu2 cross-ppc64le qemu-ppc qemu-mips check-board check-sanitize sanitize-run check-fuzz check-flip check-line check-nes hull-nes mesen-core apple2-core hull-apple2 check-apple2 install-apple2 hull-genesis genesis-core check-genesis install-genesis hull-32x picodrive-core test vectors style style-source style-tool style-docs contract hooks clean help install-nss install-nes install-apparmor FORCE
 
 # The software: hull, and the agent its vm and emu engines boot. The NSS
 # module is a helper beside it, which nothing in hull needs to run and
@@ -691,6 +691,7 @@ help:
 	@echo '  check-broker  a pool between two users, over a real sshd'
 	@echo '  check-virtualbox  hull run on VirtualBox, inside a vm, as the user'
 	@echo '  check-root    root mode'"'"'s native grants, hull-root setuid, inside a vm'
+	@echo '  check-air     a roam between access points on an air, three vms'
 	@echo '  check-systemd systemd as a chroot machine'"'"'s init in a delegated cgroup, inside a vm'
 	@echo '  check-vfio    a PCI device by VFIO, to chroot and a nested vm, inside a vm with an IOMMU'
 	@echo '  check-disk    hull disk write to a drive: a loop device a vm'"'"'s root makes'
@@ -2062,6 +2063,11 @@ check-fuzz: $(FUZZ_DIR)/json_fuzz $(FUZZ_DIR)/unpack_fuzz $(FUZZ_DIR)/media_fuzz
 check-root: $(HULL) $(AGENT_BIN) $(PROBE) $(ROOT_BIN)
 	BUILD_DIR='$(BUILD_DIR)' sh test/rootvm_test.sh '$(HULL)' '$(ROOT_BIN)' '$(PROBE)'
 
+# A roam between access points on an air of the core's: three vms, two
+# hostapd and a wpa_supplicant, their signals moved (project.md section 8).
+check-air: $(HULL) $(AGENT_BIN)
+	BUILD_DIR='$(BUILD_DIR)' sh test/air_test.sh '$(HULL)'
+
 check-systemd: $(HULL) $(AGENT_BIN)
 	BUILD_DIR='$(BUILD_DIR)' sh test/systemd_test.sh '$(HULL)'
 
@@ -2560,7 +2566,7 @@ clean: deb-clean
 	        $(AGENT_BIN) $(BUILD_DIR)/hull-agent-arm64 $(BUILD_DIR)/hull-agent-amd64 \
 	        $(BUILD_DIR)/hull-agent-riscv64 $(BUILD_DIR)/hull-agent-s390x $(BUILD_DIR)/hull-agent-arm $(BUILD_DIR)/hull-agent-ppc64le $(KERNEL_BIN) \
 	        $(LIMINE_FILES) \
-	        $(BUILD_DIR)/agent/agent.o $(BUILD_DIR)/agent/agent.d $(GEN_DIR)/commit.h \
+	        $(BUILD_DIR)/agent/agent.o $(BUILD_DIR)/agent/agent.d $(BUILD_DIR)/agent/air.o $(BUILD_DIR)/agent/air.d $(GEN_DIR)/commit.h \
 	        $(CLI_TEST_FILES) $(PROBE) $(BUILD_DIR)/test/arm64/rootfs/probe \
 	        $(BUILD_DIR)/test/riscv64/rootfs/probe $(BUILD_DIR)/test/s390x/rootfs/probe \
 	        $(BUILD_DIR)/test/ppc64le/rootfs/probe \

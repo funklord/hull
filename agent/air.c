@@ -1,0 +1,550 @@
+/*
+ * air.c -- a vm's WiFi radios on an air of the core's; see air.h.
+ *
+ * mac80211_hwsim, once something registers as its medium (HWSIM_CMD_REGISTER
+ * over generic netlink), hands every frame its radios send to it rather
+ * than to its other radios, and takes back what each radio is to hear,
+ * with the signal it hears it at (HWSIM_CMD_FRAME). wmediumd is such a
+ * medium within one kernel; this one spans machines: a frame goes to this
+ * machine's other radios and onto the air NIC, a broadcast on the core's
+ * segment air-NAME, and every agent there gives it to its own radios. What
+ * a radio hears from another is the core's table, sent to each machine as
+ * an air frame of its own and kept until the next; below HULL_AIR_FLOOR it
+ * hears nothing, as out of range.
+ *
+ * A frame sent is told back to hwsim as acknowledged where something on
+ * the air could hear it: a broadcast always, a frame to one address where
+ * that address is a radio this agent has heard of, here or from the air,
+ * at a signal above the floor. A station whose access point has gone out
+ * of range so sees its frames go unanswered, as on a real link.
+ */
+
+#define _GNU_SOURCE
+
+#include "air.h"
+
+#include <dirent.h>
+#include <errno.h>
+#include <fcntl.h>
+#include <net/if.h>
+#include <netinet/in.h>
+#include <linux/genetlink.h>
+#include <linux/if_ether.h>
+#include <linux/if_packet.h>
+#include <linux/netlink.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/ioctl.h>
+#include <sys/socket.h>
+#include <unistd.h>
+
+/* mac80211_hwsim.h's numbers, which no header of the kernel's exports. */
+enum {
+	HWSIM_CMD_REGISTER = 1,
+	HWSIM_CMD_FRAME = 2,
+	HWSIM_CMD_TX_INFO_FRAME = 3,
+	HWSIM_CMD_NEW_RADIO = 4,
+};
+enum {
+	HWSIM_ATTR_ADDR_RECEIVER = 1,
+	HWSIM_ATTR_ADDR_TRANSMITTER = 2,
+	HWSIM_ATTR_FRAME = 3,
+	HWSIM_ATTR_FLAGS = 4,
+	HWSIM_ATTR_RX_RATE = 5,
+	HWSIM_ATTR_SIGNAL = 6,
+	HWSIM_ATTR_TX_INFO = 7,
+	HWSIM_ATTR_COOKIE = 8,
+	HWSIM_ATTR_FREQ = 19,
+	HWSIM_ATTR_PERM_ADDR = 22,
+};
+#define HWSIM_TX_CTL_NO_ACK 2u
+#define HWSIM_TX_STAT_ACK   4u
+
+/* netlink's alignment, written unsigned: its own macros mix in an int. */
+#define ALIGN4(n) (((size_t)(n) + 3u) & ~(size_t)3u)
+#define NL_HEAD   ALIGN4(sizeof(struct nlmsghdr))
+#define GENL_HEAD ALIGN4(sizeof(struct genlmsghdr))
+#define ATTR_HEAD ALIGN4(sizeof(struct nlattr))
+
+#define MAX_RADIOS 8u
+#define MAX_HEARD  64u       /* radios of other machines heard of */
+#define MAX_TABLE  64u       /* what the core's table names */
+#define MAX_80211  2400u     /* hwsim's IEEE80211_MAX_DATA_LEN and headers */
+
+typedef struct {
+	unsigned char address[6];   /* its own, which hwsim names it by given one */
+} radio;
+
+/* An entry of the core's table: what this machine's radios hear from a
+ * radio of the machine whose air NIC is `nic`, `index` 255 for all. */
+typedef struct {
+	unsigned char nic[6];
+	unsigned      index;
+	int           signal;
+} heard_at;
+
+static int           radio_fd = -1;  /* generic netlink, hwsim's family */
+static int           nic_fd = -1;    /* a packet socket on the air NIC */
+static int           family;
+static int           nic_index;
+static unsigned char nic_address[6];
+static radio         radios[MAX_RADIOS];
+static unsigned      radio_count;
+/* A radio of another machine's, by the address its frames say, and where
+ * on the air it is. */
+static struct {
+	unsigned char address[6];
+	unsigned char nic[6];
+	unsigned      index;
+} heard[MAX_HEARD];
+static unsigned      heard_count;
+static heard_at      table[MAX_TABLE];
+static unsigned      table_count;
+static uint32_t      sequence = 1u;
+
+static void say(const char *what, const char *detail)
+{
+	fprintf(stderr, "hull-agent: air: %s: %s\n", what, detail);
+}
+
+/* --- generic netlink ---------------------------------------------------- */
+
+typedef struct {
+	unsigned char bytes[4096];
+	size_t        length;
+} message;
+
+static void begin(message *m, uint16_t type, uint8_t command, uint16_t flags)
+{
+	struct nlmsghdr   *h = (struct nlmsghdr *)m->bytes;
+	struct genlmsghdr *g = (struct genlmsghdr *)(m->bytes + NL_HEAD);
+
+	memset(m->bytes, 0, NL_HEAD + GENL_HEAD);
+	h->nlmsg_type  = type;
+	h->nlmsg_flags = (uint16_t)(NLM_F_REQUEST | flags);
+	h->nlmsg_seq   = sequence++;
+	g->cmd         = command;
+	g->version     = 1;
+	m->length      = NL_HEAD + GENL_HEAD;
+}
+
+/* An attribute, 0 where it fits, -1 where it does not. */
+static int put(message *m, uint16_t type, const void *value, size_t n)
+{
+	struct nlattr *a = (struct nlattr *)(m->bytes + m->length);
+	size_t         whole = ALIGN4(ATTR_HEAD + n);
+
+	if (m->length + whole > sizeof m->bytes)
+		return -1;
+	memset(a, 0, whole);
+	a->nla_type = type;
+	a->nla_len  = (uint16_t)(ATTR_HEAD + n);
+	if (n != 0u)
+		memcpy((unsigned char *)a + ATTR_HEAD, value, n);
+	m->length += whole;
+	return 0;
+}
+
+static int put_u32(message *m, uint16_t type, uint32_t value)
+{
+	return put(m, type, &value, sizeof value);
+}
+
+static int send_message(message *m)
+{
+	struct sockaddr_nl kernel = { .nl_family = AF_NETLINK };
+
+	((struct nlmsghdr *)m->bytes)->nlmsg_len = (uint32_t)m->length;
+	return sendto(radio_fd, m->bytes, m->length, 0, (struct sockaddr *)&kernel, sizeof kernel) ==
+	       (ssize_t)m->length ? 0 : -1;
+}
+
+/* The kernel's answer to what was asked with NLM_F_ACK: 0, or -errno. A
+ * reply that is not the ack, the family's id among them, goes to `reply`. */
+static int answer(message *reply)
+{
+	for (int tries = 0; tries < 8; tries++) {
+		unsigned char bytes[8192];
+		ssize_t       got = recv(radio_fd, bytes, sizeof bytes, 0);
+
+		if (got < (ssize_t)NL_HEAD)
+			return got < 0 ? -errno : -EPROTO;
+		for (size_t at = 0u; at + NL_HEAD <= (size_t)got;) {
+			const struct nlmsghdr *h = (const struct nlmsghdr *)(bytes + at);
+
+			if (h->nlmsg_len < NL_HEAD || at + h->nlmsg_len > (size_t)got)
+				break;
+			at += ALIGN4(h->nlmsg_len);
+			if (h->nlmsg_type == NLMSG_ERROR) {
+				const struct nlmsgerr *e = (const struct nlmsgerr *)((const unsigned char *)h + NL_HEAD);
+
+				return e->error;
+			}
+			if (reply != NULL && h->nlmsg_len <= sizeof reply->bytes) {
+				memcpy(reply->bytes, h, h->nlmsg_len);
+				reply->length = h->nlmsg_len;
+			}
+		}
+	}
+	return -EPROTO;
+}
+
+/* Attribute `type` of a message's generic body, its value and length. */
+static const unsigned char *attribute(const unsigned char *bytes, size_t length, uint16_t type,
+                                      size_t *n)
+{
+	size_t at = NL_HEAD + GENL_HEAD;
+
+	while (at + ATTR_HEAD <= length) {
+		const struct nlattr *a = (const struct nlattr *)(bytes + at);
+
+		if (a->nla_len < ATTR_HEAD || at + a->nla_len > length)
+			return NULL;
+		if ((a->nla_type & NLA_TYPE_MASK) == type) {
+			*n = a->nla_len - ATTR_HEAD;
+			return bytes + at + ATTR_HEAD;
+		}
+		at += ALIGN4(a->nla_len);
+	}
+	return NULL;
+}
+
+static int family_of(const char *name)
+{
+	message m;
+	message reply = { .length = 0u };
+	size_t  n;
+	const unsigned char *id;
+
+	begin(&m, GENL_ID_CTRL, CTRL_CMD_GETFAMILY, NLM_F_ACK);
+	if (put(&m, CTRL_ATTR_FAMILY_NAME, name, strlen(name) + 1u) != 0 || send_message(&m) != 0 ||
+	    answer(&reply) != 0 || reply.length == 0u ||
+	    (id = attribute(reply.bytes, reply.length, CTRL_ATTR_FAMILY_ID, &n)) == NULL || n < 2u)
+		return -1;
+	return *(const uint16_t *)id;
+}
+
+/* --- the radios ---------------------------------------------------------- */
+
+void hull_air_radio_address(const unsigned char nic[6], unsigned index, unsigned char out[6])
+{
+	out[0] = 0x02;
+	out[1] = nic[3];
+	out[2] = nic[4];
+	out[3] = nic[5];
+	out[4] = (unsigned char)index;
+	out[5] = 0x00;
+}
+
+/* The radio of this machine's with hwsim's `address`, or NULL. */
+static const radio *ours(const unsigned char address[6])
+{
+	for (unsigned i = 0u; i < radio_count; i++)
+		if (memcmp(radios[i].address, address, 6u) == 0)
+			return &radios[i];
+	return NULL;
+}
+
+/* What this machine's radios hear from radio `index` of the machine whose
+ * NIC is `nic`, by the core's table, HULL_AIR_NEAR where it names none. */
+static int signal_from(const unsigned char nic[6], unsigned index)
+{
+	int found = HULL_AIR_NEAR;
+
+	for (unsigned i = 0u; i < table_count; i++)
+		if (memcmp(table[i].nic, nic, 6u) == 0) {
+			if (table[i].index == index)
+				return table[i].signal;
+			if (table[i].index == 255u)
+				found = table[i].signal;
+		}
+	return found;
+}
+
+/* A frame to one radio of this machine's, heard at `signal`. */
+static void deliver(const radio *to, const unsigned char *frame, size_t n, int signal, uint32_t freq)
+{
+	message m;
+
+	if (signal < HULL_AIR_FLOOR)
+		return;
+	begin(&m, (uint16_t)family, HWSIM_CMD_FRAME, 0u);
+	if (put(&m, HWSIM_ATTR_ADDR_RECEIVER, to->address, 6u) != 0 ||
+	    put(&m, HWSIM_ATTR_FRAME, frame, n) != 0 || put_u32(&m, HWSIM_ATTR_RX_RATE, 0u) != 0 ||
+	    put_u32(&m, HWSIM_ATTR_SIGNAL, (uint32_t)signal) != 0 ||
+	    (freq != 0u && put_u32(&m, HWSIM_ATTR_FREQ, freq) != 0) || send_message(&m) != 0)
+		say("a frame could not be given to a radio", strerror(errno));
+}
+
+/* Whether a frame to `to` (its 802.11 first address) is heard by anybody:
+ * a group address always, else a radio here, or one heard of on the air
+ * that this machine hears above the floor, the link taken as the same
+ * both ways. */
+static int heard_by_one(const unsigned char to[6])
+{
+	if (to[0] & 0x01u)
+		return 1;
+	if (ours(to) != NULL)
+		return 1;
+	for (unsigned i = 0u; i < heard_count; i++)
+		if (memcmp(heard[i].address, to, 6u) == 0)
+			return signal_from(heard[i].nic, heard[i].index) >= HULL_AIR_FLOOR;
+	return 0;
+}
+
+/* An air that could not be opened is none: nothing of it polled. */
+static int shut(void)
+{
+	if (radio_fd >= 0)
+		close(radio_fd);
+	if (nic_fd >= 0)
+		close(nic_fd);
+	radio_fd = nic_fd = -1;
+	radio_count = 0u;
+	return -1;
+}
+
+int hull_air_open(const char *nic, unsigned count, char *why, size_t cap)
+{
+	struct sockaddr_nl  local = { .nl_family = AF_NETLINK };
+	struct sockaddr_ll  link = { .sll_family = AF_PACKET };
+	struct ifreq        request;
+	DIR                *list;
+	struct dirent      *entry;
+	unsigned            bytes[6];
+	char                name[IF_NAMESIZE] = "";
+	message             m;
+	int                 control;
+	int                 got = 0;
+
+	if (count == 0u || count > MAX_RADIOS) {
+		snprintf(why, cap, "a machine has 1 to %u radios", MAX_RADIOS);
+		return -1;
+	}
+	if (sscanf(nic, "%2x:%2x:%2x:%2x:%2x:%2x", &bytes[0], &bytes[1], &bytes[2], &bytes[3], &bytes[4],
+	           &bytes[5]) != 6) {
+		snprintf(why, cap, "%s is not a NIC's address", nic);
+		return -1;
+	}
+	for (int i = 0; i < 6; i++)
+		nic_address[i] = (unsigned char)bytes[i];
+	/* The NIC the engine put on the air, by its address. */
+	if ((list = opendir("/sys/class/net")) != NULL) {
+		while (name[0] == '\0' && (entry = readdir(list)) != NULL) {
+			char  path[300];
+			char  text[32] = "";
+			FILE *file;
+
+			snprintf(path, sizeof path, "/sys/class/net/%s/address", entry->d_name);
+			if ((file = fopen(path, "re")) != NULL) {
+				if (fgets(text, sizeof text, file) != NULL && strncasecmp(text, nic, 17u) == 0)
+					snprintf(name, sizeof name, "%.15s", entry->d_name);
+				fclose(file);
+			}
+		}
+		closedir(list);
+	}
+	if (name[0] == '\0' || (nic_index = (int)if_nametoindex(name)) == 0) {
+		snprintf(why, cap, "no NIC has the air's address %s", nic);
+		return -1;
+	}
+	control = socket(AF_INET, SOCK_DGRAM | SOCK_CLOEXEC, 0);
+	memset(&request, 0, sizeof request);
+	snprintf(request.ifr_name, sizeof request.ifr_name, "%s", name);
+	/* A whole 802.11 frame and the air's 26 bytes before it, which
+	 * Ethernet's 1500 would not carry: data frames of 1500 lost. */
+	request.ifr_mtu = 26 + (int)MAX_80211;
+	if (control >= 0 && ioctl(control, SIOCSIFMTU, &request) != 0)
+		say("the air's NIC keeps its MTU, so frames past 1474 bytes are lost", strerror(errno));
+	if (control < 0 || ioctl(control, SIOCGIFFLAGS, &request) != 0 ||
+	    (request.ifr_flags |= IFF_UP, ioctl(control, SIOCSIFFLAGS, &request)) != 0) {
+		snprintf(why, cap, "the air's NIC %s cannot be brought up: %s", name, strerror(errno));
+		if (control >= 0)
+			close(control);
+		return -1;
+	}
+	close(control);
+	nic_fd = socket(AF_PACKET, SOCK_RAW | SOCK_CLOEXEC | SOCK_NONBLOCK, htons(HULL_AIR_ETHERTYPE));
+	link.sll_protocol = htons(HULL_AIR_ETHERTYPE);
+	link.sll_ifindex  = nic_index;
+	if (nic_fd < 0 || bind(nic_fd, (struct sockaddr *)&link, sizeof link) != 0) {
+		snprintf(why, cap, "a packet socket on %s: %s", name, strerror(errno));
+		return shut();
+	}
+	radio_fd = socket(AF_NETLINK, SOCK_RAW | SOCK_CLOEXEC, NETLINK_GENERIC);
+	if (radio_fd < 0 || bind(radio_fd, (struct sockaddr *)&local, sizeof local) != 0 ||
+	    (family = family_of("MAC80211_HWSIM")) < 0) {
+		snprintf(why, cap, "mac80211_hwsim answers no generic netlink: is it loaded?");
+		return shut();
+	}
+	for (unsigned i = 0u; i < count; i++) {
+		unsigned char address[6];
+
+		hull_air_radio_address(nic_address, i, address);
+		begin(&m, (uint16_t)family, HWSIM_CMD_NEW_RADIO, NLM_F_ACK);
+		if (put(&m, HWSIM_ATTR_PERM_ADDR, address, 6u) != 0 || send_message(&m) != 0)
+			got = -errno;
+		else
+			got = answer(NULL);
+		if (got < 0) {
+			snprintf(why, cap, "hwsim made no radio %u: %s", i, strerror(-got));
+			return shut();
+		}
+		/* hwsim names a radio given an address by that address, to its
+		 * medium too; only one it made up has the 0x40 bit added. */
+		memcpy(radios[radio_count++].address, address, 6u);
+	}
+	begin(&m, (uint16_t)family, HWSIM_CMD_REGISTER, NLM_F_ACK);
+	got = send_message(&m) != 0 ? -errno : answer(NULL);
+	if (got != 0) {
+		snprintf(why, cap, "hwsim took no medium: %s", strerror(-got));
+		return shut();
+	}
+	(void)fcntl(radio_fd, F_SETFL, fcntl(radio_fd, F_GETFL) | O_NONBLOCK);
+	return 0;
+}
+
+int hull_air_radio_fd(void)
+{
+	return radio_fd;
+}
+
+int hull_air_nic_fd(void)
+{
+	return nic_fd;
+}
+
+/* One frame a radio of this machine's sent: its status back to hwsim,
+ * then to the others here and onto the air. */
+static void sent(const unsigned char *bytes, size_t length)
+{
+	const unsigned char *from;
+	const unsigned char *frame;
+	const unsigned char *flags_at;
+	const unsigned char *info;
+	const unsigned char *cookie;
+	const unsigned char *freq_at;
+	size_t               n_from, n_frame, n_flags, n_info, n_cookie, n_freq;
+	uint32_t             flags;
+	uint32_t             freq = 0u;
+	unsigned             index;
+	message              m;
+	unsigned char        out[14 + 1 + 1 + 6 + 4 + MAX_80211];
+	const radio         *sender;
+
+	if ((from = attribute(bytes, length, HWSIM_ATTR_ADDR_TRANSMITTER, &n_from)) == NULL || n_from != 6u ||
+	    (frame = attribute(bytes, length, HWSIM_ATTR_FRAME, &n_frame)) == NULL || n_frame < 10u ||
+	    n_frame > MAX_80211 ||
+	    (flags_at = attribute(bytes, length, HWSIM_ATTR_FLAGS, &n_flags)) == NULL || n_flags != 4u ||
+	    (info = attribute(bytes, length, HWSIM_ATTR_TX_INFO, &n_info)) == NULL ||
+	    (cookie = attribute(bytes, length, HWSIM_ATTR_COOKIE, &n_cookie)) == NULL || n_cookie != 8u ||
+	    (sender = ours(from)) == NULL)
+		return;
+	memcpy(&flags, flags_at, 4u);
+	if ((freq_at = attribute(bytes, length, HWSIM_ATTR_FREQ, &n_freq)) != NULL && n_freq == 4u)
+		memcpy(&freq, freq_at, 4u);
+	index = (unsigned)(sender - radios);
+	if (!(flags & HWSIM_TX_CTL_NO_ACK) && heard_by_one(frame + 4))
+		flags |= HWSIM_TX_STAT_ACK;
+	begin(&m, (uint16_t)family, HWSIM_CMD_TX_INFO_FRAME, 0u);
+	if (put(&m, HWSIM_ATTR_ADDR_TRANSMITTER, from, 6u) != 0 || put_u32(&m, HWSIM_ATTR_FLAGS, flags) != 0 ||
+	    put_u32(&m, HWSIM_ATTR_SIGNAL, (uint32_t)HULL_AIR_NEAR) != 0 ||
+	    put(&m, HWSIM_ATTR_TX_INFO, info, n_info) != 0 || put(&m, HWSIM_ATTR_COOKIE, cookie, 8u) != 0 ||
+	    send_message(&m) != 0)
+		say("a frame's status could not be told", strerror(errno));
+	/* The machine's own radios hear one another a room apart. */
+	for (unsigned i = 0u; i < radio_count; i++)
+		if (&radios[i] != sender)
+			deliver(&radios[i], frame, n_frame, HULL_AIR_NEAR, freq);
+	memset(out, 0xff, 6u);
+	memcpy(out + 6, nic_address, 6u);
+	out[12] = (unsigned char)(HULL_AIR_ETHERTYPE >> 8);
+	out[13] = (unsigned char)(HULL_AIR_ETHERTYPE & 0xffu);
+	out[14] = HULL_AIR_FRAME;
+	out[15] = (unsigned char)index;
+	memcpy(out + 16, from, 6u);
+	out[22] = (unsigned char)(freq >> 24);
+	out[23] = (unsigned char)(freq >> 16);
+	out[24] = (unsigned char)(freq >> 8);
+	out[25] = (unsigned char)freq;
+	memcpy(out + 26, frame, n_frame);
+	if (send(nic_fd, out, 26u + n_frame, MSG_DONTWAIT) < 0 && errno != EAGAIN && errno != ENOBUFS)
+		say("a frame could not go on the air", strerror(errno));
+}
+
+void hull_air_from_radios(void)
+{
+	unsigned char bytes[8192];
+	ssize_t       got;
+
+	while ((got = recv(radio_fd, bytes, sizeof bytes, MSG_DONTWAIT)) > 0) {
+		for (size_t at = 0u; at + NL_HEAD <= (size_t)got;) {
+			const struct nlmsghdr   *h = (const struct nlmsghdr *)(bytes + at);
+			const struct genlmsghdr *g = (const struct genlmsghdr *)((const unsigned char *)h + NL_HEAD);
+
+			if (h->nlmsg_len < NL_HEAD || at + h->nlmsg_len > (size_t)got)
+				break;
+			at += ALIGN4(h->nlmsg_len);
+			if (h->nlmsg_type == NLMSG_ERROR && h->nlmsg_len >= NL_HEAD + sizeof(struct nlmsgerr)) {
+				const struct nlmsgerr *e = (const struct nlmsgerr *)((const unsigned char *)h + NL_HEAD);
+
+				if (e->error != 0)
+					say("hwsim refused what it was given", strerror(-e->error));
+			} else if (h->nlmsg_type == (uint16_t)family && h->nlmsg_len >= NL_HEAD + GENL_HEAD &&
+			           g->cmd == HWSIM_CMD_FRAME) {
+				sent((const unsigned char *)h, h->nlmsg_len);
+			}
+		}
+	}
+}
+
+/* The core's table for this machine: entries of nic (6), index (1),
+ * signal (1, two's complement), all of them at once. */
+static void table_given(const unsigned char *p, size_t n)
+{
+	table_count = 0u;
+	for (size_t at = 0u; at + 8u <= n && table_count < MAX_TABLE; at += 8u) {
+		memcpy(table[table_count].nic, p + at, 6u);
+		table[table_count].index  = p[at + 6];
+		table[table_count].signal = (int)(signed char)p[at + 7];
+		table_count++;
+	}
+}
+
+void hull_air_from_nic(void)
+{
+	unsigned char      bytes[14 + 1 + 1 + 6 + 4 + MAX_80211 + 64];
+	struct sockaddr_ll from;
+	socklen_t          size = sizeof from;
+	ssize_t            got;
+
+	while ((got = recvfrom(nic_fd, bytes, sizeof bytes, MSG_DONTWAIT, (struct sockaddr *)&from, &size)) > 0) {
+		size = sizeof from;
+		if (from.sll_pkttype == PACKET_OUTGOING || got < 15)
+			continue;
+		if (bytes[14] == HULL_AIR_SIGNAL) {
+			table_given(bytes + 15, (size_t)got - 15u);
+		} else if (bytes[14] == HULL_AIR_FRAME && got > 26 && memcmp(bytes + 6, nic_address, 6u) != 0) {
+			unsigned char address[6];
+			uint32_t      freq = (uint32_t)bytes[22] << 24 | (uint32_t)bytes[23] << 16 |
+			                     (uint32_t)bytes[24] << 8 | bytes[25];
+			int           signal = signal_from(bytes + 6, bytes[15]);
+			unsigned      k;
+
+			/* Who is out there, by the address its frames say. */
+			memcpy(address, bytes + 16, 6u);
+			for (k = 0u; k < heard_count && memcmp(heard[k].address, address, 6u) != 0; k++)
+				;
+			if (k == heard_count && heard_count < MAX_HEARD) {
+				memcpy(heard[k].address, address, 6u);
+				memcpy(heard[k].nic, bytes + 6, 6u);
+				heard[k].index = bytes[15];
+				heard_count++;
+			}
+			for (unsigned i = 0u; i < radio_count; i++)
+				deliver(&radios[i], bytes + 26, (size_t)got - 26u, signal, freq);
+		}
+	}
+}

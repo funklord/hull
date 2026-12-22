@@ -115,6 +115,11 @@ them has:
   dropped, rewritten or replayed by pattern, or injected; and any link
   can be captured to a pcap file, with counts of what happened to every
   frame -- in the spec, or at runtime by `hull segment NAME`.
+- **WiFi between machines.** `(wifi (air "house") (radios 2))` gives a vm
+  radios that hear every other machine on that air, so an access point
+  on one and a station on another join as they would in a room; `hull
+  air house signal sta ap1=-40 ap2=-75` sets what each hears, so a test
+  can make a station roam, or walk it out of range.
 - **DOS on the network.** A DOS machine on a segment speaks IPX on it,
   as Ethernet frames a DOS PC with Novell's drivers would send.
 - **Serial lines, as segments are for Ethernet.** `(lines "modem")`

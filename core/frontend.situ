@@ -37,6 +37,7 @@ const WAKE     = ('4' << 24) | (':' << 16) | ('w' << 8) | 'a';
 const IMPAIR   = ('6' << 24) | (':' << 16) | ('i' << 8) | 'm';
 const TAMPER   = ('6' << 24) | (':' << 16) | ('t' << 8) | 'a';
 const INJECT   = ('6' << 24) | (':' << 16) | ('i' << 8) | 'n';
+const AIR      = ('3' << 24) | (':' << 16) | ('a' << 8) | 'i';
 const CAPTURE  = ('7' << 24) | (':' << 16) | ('c' << 8) | 'a';
 const LEASE    = ('5' << 24) | (':' << 16) | ('l' << 8) | 'e';
 const FREE     = ('4' << 24) | (':' << 16) | ('f' << 8) | 'r';
@@ -87,6 +88,7 @@ struct client_message {
 		case IMPAIR:  impair        impair;
 		case TAMPER:  tamper        tamper;
 		case INJECT:  inject        inject;
+		case AIR:     air           air;
 		case CAPTURE: capture       capture;
 		case LEASE:   lease_ask     lease;
 		case FREE:    free_lease    free;
@@ -537,6 +539,15 @@ struct tamper {
 // The core reads the entries by key; answered `done`.
 struct inject {
 	preamble u8[8] = "6:inject";
+	channel  ch;
+	form  entries[]  until ")";
+}
+
+// What the radios of `machine` hear on air `name` (section 8, Airs):
+// `signals`, `TX[/N]=DBM ...`, replacing what it was told before. The
+// core reads the entries by key; answered `done`.
+struct air {
+	preamble u8[5] = "3:air";
 	channel  ch;
 	form  entries[]  until ")";
 }

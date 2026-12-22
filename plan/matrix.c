@@ -550,6 +550,9 @@ hull_matrix_status hull_matrix_resolve(const hull_spec *spec, const hull_sexpr_f
 		/* guaranteed.cpus, root's to give, and guaranteed.memory, not. */
 		else if (hull_sexpr_is(&spec->doc, &key, "guaranteed"))
 			resolve_record(&r, "guaranteed", &entry);
+		/* wifi.air and wifi.radios, a vm's radios on an air. */
+		else if (hull_sexpr_is(&spec->doc, &key, "wifi"))
+			resolve_record(&r, "wifi", &entry);
 		else if (hull_sexpr_is(&spec->doc, &key, "backend") ||
 		         hull_sexpr_is(&spec->doc, &key, "restart") ||
 		         hull_sexpr_is(&spec->doc, &key, "env_file") ||

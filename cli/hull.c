@@ -195,6 +195,7 @@ static void usage(FILE *out)
 	      "       hull segment NAME tamper MACHINE|all in|out|both [KEY=VALUE]...\n"
 	      "       hull segment NAME inject MACHINE|all frame=HEX|size=N [count=N] [every=MS]\n"
 	      "       hull segment NAME capture MACHINE|all in|out FILE [frames=N] | capture stop\n"
+	      "       hull air NAME signal MACHINE [TX[/N]=DBM]...\n"
 	      "       hull ssh ID | hull proxy-ssh HOST\n"
 	      "       hull ssh-config [--remove] | hull gc\n"
 	      "       hull systemd [-f FILE] [NAME]\n"
@@ -11586,6 +11587,46 @@ static void print_way(const hull_sexpr_doc *body, const hull_sexpr_form *way, co
 	printf("\n");
 }
 
+/* `hull air NAME signal RX [TX[/N]=DBM]...`: what machine RX's radios hear
+ * on air NAME from each machine TX, or its radio N, replacing what it heard
+ * before; one nobody names a room away, -50 dBm; below -90, nothing. */
+static int air_command(int argc, char **argv)
+{
+	hull_wire wire;
+	hull_msg  m = { 0 };
+	char      signals[4096] = "";
+	size_t    at = 0u;
+	int       status;
+
+	if (argc < 5 || strcmp(argv[3], "signal") != 0) {
+		usage(stderr);
+		return 2;
+	}
+	for (int i = 5; i < argc; i++) {
+		if (strchr(argv[i], '=') == NULL || strchr(argv[i], ' ') != NULL ||
+		    at + strlen(argv[i]) + 2u > sizeof signals) {
+			fprintf(stderr, "hull: air: %s is TX[/N]=DBM\n", argv[i]);
+			return 2;
+		}
+		at += (size_t)snprintf(signals + at, sizeof signals - at, "%s%s", at != 0u ? " " : "", argv[i]);
+	}
+	if ((status = connect_core(&wire, 0)) != 0) {
+		if (status == 1)
+			fprintf(stderr, "hull: no core is running, so no machine is on an air\n");
+		return status == 1 ? 1 : 2;
+	}
+	hull_msg_raw(&m, "(3:air");
+	hull_msg_channel(&m, 1u);
+	msg_entry(&m, "machine", argv[4]);
+	msg_entry(&m, "name", argv[2]);
+	msg_entry(&m, "signals", signals);
+	hull_msg_raw(&m, ")");
+	status = m.failed || hull_wire_send(wire.fd, &m) != 0 ? 1 : answered(&wire);
+	hull_msg_free(&m);
+	hull_wire_close(&wire);
+	return status;
+}
+
 /* `hull segment NAME`: each port's counts, a line each way. `hull segment
  * NAME impair MACHINE|all in|out|both [KEY=VALUE|down]...`: that impairment,
  * in netem's terms, for those ports' directions, replacing theirs; with no
@@ -12810,6 +12851,8 @@ int main(int argc, char **argv)
 
 	if (strcmp(command, "segment") == 0)
 		return segment_command(argc, argv);
+	if (strcmp(command, "air") == 0)
+		return air_command(argc, argv);
 	if ((strcmp(command, "pause") == 0 || strcmp(command, "unpause") == 0) && argc == 3 &&
 	    argv[2][0] != '-')
 		return pause_of(argv[2], command[0] == 'p');

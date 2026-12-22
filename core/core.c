@@ -156,6 +156,7 @@ struct slot {
 	unsigned           generation;  /* counts the machines this slot has held */
 	char               id[64];
 	char               address[16]; /* section 8.1's, from the id */
+	unsigned           plan_segments; /* the plan's (segments ...): an air's NIC is the next */
 	const hull_engine *engine;
 	char               class_name[8];
 	char               arch[16];       /* the plan's (arch ...), or "" for the host's */
@@ -2391,6 +2392,12 @@ static const char *named_of(slot *s, const hull_sexpr_doc *doc, const hull_sexpr
 
 	s->forwards = network == NULL || strcmp(network, "none") != 0;
 	free(network);
+	s->plan_segments = 0u;
+	if (hull_access_find(doc, machine, "segments", &segments)) {
+		hull_sexpr_child(doc, &segments, &item);
+		while (hull_sexpr_next(doc, &item, &item))
+			s->plan_segments++;
+	}
 	hull_sexpr_first(doc, &top);
 	if (!hull_access_find(doc, &top, "names", &names) ||
 	    !hull_access_find(doc, machine, "segments", &segments))
@@ -4879,6 +4886,99 @@ static void handle_inject(client *c, uint32_t ch, const hull_sexpr_doc *body)
 	send_simple(c, "(4:done", ch);
 }
 
+/*
+ * What the radios of machine RX hear on air NAME (section 8, Airs): `signals`
+ * is `TX[/N]=DBM ...`, each a machine on the air, or its radio N, at DBM, -127
+ * to 0. Sent as one air frame toward RX's port, again each second for an
+ * agent that missed it, replacing what RX was told before. The transmitter's
+ * NIC is named by the address the engine gave it, drawn from its plan as
+ * the engine draws it: its address, air-NAME, and its place after the plan's
+ * segments.
+ */
+static void handle_air(client *c, uint32_t ch, const hull_sexpr_doc *body)
+{
+	hull_sexpr_form value;
+	char            name[80];
+	char            segment[90];
+	char            machine[64];
+	char            signals[4096] = "";
+	unsigned char   frame[15 + 8u * 64u];
+	size_t          length = 15u;
+	char           *save = NULL;
+	char            why[256];
+
+	if (!hull_msg_find(body, "name", &value) || !hull_msg_string(body, &value, name, sizeof name) ||
+	    !is_label(name)) {
+		send_error(c, ch, "air names an air");
+		return;
+	}
+	if (!hull_msg_find(body, "machine", &value) || !hull_msg_string(body, &value, machine, sizeof machine) ||
+	    !is_label(machine)) {
+		send_error(c, ch, "air names the machine whose radios hear");
+		return;
+	}
+	if (hull_msg_find(body, "signals", &value) && !hull_msg_string(body, &value, signals, sizeof signals)) {
+		send_error(c, ch, "air's signals are TX[/N]=DBM, a space between");
+		return;
+	}
+	snprintf(segment, sizeof segment, "air-%s", name);
+	memset(frame, 0xff, 6u);
+	memset(frame + 6, 0, 6u);
+	frame[12] = 0x88u;  /* HULL_AIR_ETHERTYPE, agent/air.h */
+	frame[13] = 0xb5u;
+	frame[14] = 2u;     /* HULL_AIR_SIGNAL */
+	for (char *word = strtok_r(signals, " ", &save); word != NULL; word = strtok_r(NULL, " ", &save)) {
+		char       *equals = strchr(word, '=');
+		char       *slash;
+		char       *end;
+		long        dbm;
+		unsigned    index = 255u;
+		slot       *tx;
+
+		if (equals == NULL || length + 8u > sizeof frame) {
+			send_error(c, ch, equals == NULL ? "air's signals are TX[/N]=DBM" : "air names 64 radios at most");
+			return;
+		}
+		*equals = '\0';
+		dbm = strtol(equals + 1, &end, 10);
+		if (*end != '\0' || dbm < -127 || dbm > 0) {
+			send_error(c, ch, "a signal is -127 to 0 dBm");
+			return;
+		}
+		if ((slash = strchr(word, '/')) != NULL) {
+			*slash = '\0';
+			index = (unsigned)strtoul(slash + 1, &end, 10);
+			if (*end != '\0' || index > 7u) {
+				send_error(c, ch, "a machine's radio is 0 to 7");
+				return;
+			}
+		}
+		if ((tx = find_machine(word)) != NULL)
+			hull_access_segment_mac(tx->address, segment, tx->plan_segments, frame + length);
+		else {
+			snprintf(why, sizeof why, "no machine %.64s is running", word);
+			send_error(c, ch, why);
+			return;
+		}
+		frame[length + 6u] = (unsigned char)index;
+		frame[length + 7u] = (unsigned char)(signed char)dbm;
+		length += 8u;
+	}
+	/* Ethernet's shortest, an entry's worth of zeros being no radio. */
+	if (length < 60u) {
+		memset(frame + length, 0, 60u - length);
+		length = 60u;
+	}
+	/* What it was told before goes, then this, now and each second. */
+	if (hull_segment_inject(segment, machine, NULL, 0u, 0, 0u, 0u, 0u, 0u, why, sizeof why) != 0 ||
+	    hull_segment_inject(segment, machine, frame, length, 0, 0u, 1000000000u, 1000u, 0u, why,
+	                        sizeof why) != 0) {
+		send_error(c, ch, why);
+		return;
+	}
+	send_simple(c, "(4:done", ch);
+}
+
 /* A capture of a segment's frames into a pcap file the core writes, as
  * the user, by its whole path (Appendix D): `frames` of them, at most a
  * million, ten thousand where none is given, and 0 to end one. */
@@ -5963,6 +6063,8 @@ static void handle(client *c, const hull_sexpr_doc *body)
 		handle_tamper(c, (uint32_t)ch, body);
 	} else if (hull_msg_is(body, "inject")) {
 		handle_inject(c, (uint32_t)ch, body);
+	} else if (hull_msg_is(body, "air")) {
+		handle_air(c, (uint32_t)ch, body);
 	} else if (hull_msg_is(body, "capture")) {
 		handle_capture(c, (uint32_t)ch, body);
 	} else if (hull_msg_is(body, "impair")) {

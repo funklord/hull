@@ -291,6 +291,8 @@ struct hull_machine {
 	char            *segment[MAX_SEGMENTS];     /* Appendix D's, by name */
 	int              segment_fd[MAX_SEGMENTS];  /* their ports, until qemu has them */
 	unsigned         segment_count;
+	char            *air;          /* (wifi (air NAME)): its segment, air-NAME, the last of them, or NULL */
+	unsigned         air_radios;   /* (wifi (radios N)), 1 without */
 	char            *line[MAX_LINES];           /* serial lines (section 8, Lines), by name */
 	unsigned         line_index[MAX_LINES];     /* the ISA port each is, ttyS0 being 0 */
 	int              line_fd[MAX_LINES];        /* their ports, until qemu has them */
@@ -579,6 +581,7 @@ static void release(hull_machine *m)
 		hull_stack_release(&m->volume_stack[i]);
 	for (unsigned i = 0u; i < m->segment_count; i++)
 		free(m->segment[i]);
+	free(m->air);
 	for (unsigned i = 0u; i < m->layer_count; i++)
 		free(m->layer_path[i]);
 	free(m->upper);
@@ -1804,6 +1807,32 @@ static const char *read_plan(hull_machine *m, const hull_sexpr_doc *doc)
 		}
 	}
 
+	/* (wifi (air NAME) (radios N)): hwsim's radios on an air of the core's,
+	 * a segment air-NAME after the plan's (section 8, Airs), which the
+	 * agent is the medium of. */
+	if (hull_access_find(doc, &machine, "wifi", &entry) &&
+	    (text = hull_access_value(doc, &entry, "air")) != NULL) {
+		char name[80];
+
+		if (m->segment_count == MAX_SEGMENTS) {
+			free(text);
+			return "there are too many segments for an air too";
+		}
+		snprintf(name, sizeof name, "air-%.60s", text);
+		free(text);
+		m->air = strdup(name);
+		m->segment[m->segment_count++] = strdup(name);
+		if (m->air == NULL || m->segment[m->segment_count - 1u] == NULL)
+			return "out of memory";
+		m->air_radios = 1u;
+		if ((text = hull_access_value(doc, &entry, "radios")) != NULL) {
+			m->air_radios = (unsigned)strtoul(text, NULL, 10);
+			free(text);
+			if (m->air_radios < 1u || m->air_radios > 8u)
+				return "(wifi (radios N)) is 1 to 8";
+		}
+	}
+
 	/* The machine's address, which the core gives every plan: its ports
 	 * are on it, and its segment NICs' MACs are drawn from it. */
 	text = hull_access_value(doc, &top, "address");
@@ -2518,6 +2547,10 @@ static const char *write_initramfs(const hull_machine *m, const char *modules, i
 	}
 	if (m->sound && load_modules && extra_count + 1u <= MAX_MODULES)
 		extra[extra_count++] = "?virtio_snd";
+	/* An air's radios, from the host's own modules where it is the host's
+	 * kernel (hull's is the branch below). */
+	if (m->air != NULL && load_modules && extra_count + 1u <= MAX_MODULES)
+		extra[extra_count++] = "mac80211_hwsim";
 	/* A GPIO chip's or an I2C bus's virtio driver, where it is given one. */
 	for (unsigned i = 0u; i < m->device_count && load_modules && extra_count + 1u <= MAX_MODULES; i++) {
 		if (m->device[i].kind == HULL_DEVICE_GPIO)
@@ -2591,8 +2624,8 @@ static const char *write_initramfs(const hull_machine *m, const char *modules, i
 	}
 	/* hull's own kernel has the agent's drivers built in and a NOR
 	 * flash's as modules of its own: those alone, from its set. */
-	if (!load_modules && (m->flash_count != 0u || m->emmc_path != NULL)) {
-		const char *media[4];
+	if (!load_modules && (m->flash_count != 0u || m->emmc_path != NULL || m->air != NULL)) {
+		const char *media[5];
 		unsigned    count = 0u;
 
 		if (m->flash_count != 0u) {
@@ -2603,10 +2636,12 @@ static const char *write_initramfs(const hull_machine *m, const char *modules, i
 			media[count++] = "sdhci_pci";
 			media[count++] = "mmc_block";
 		}
+		if (m->air != NULL)
+			media[count++] = "mac80211_hwsim";
 		if (modules == NULL || modules[0] == '\0' ||
 		    (reason = find_modules(modules, media, count, 0, &list)) != NULL) {
 			free(data);
-			return "a flash or an eMMC on hull's own kernel wants its modules: `make kernel` "
+			return "a flash, an eMMC or an air on hull's own kernel wants its modules: `make kernel` "
 			       "installs them beside it";
 		}
 	}
@@ -3705,6 +3740,14 @@ static pid_t spawn(hull_machine *m, const char *kernel, const char *modules_dir,
 		         m->flash_model[i].page, m->flash_model[i].block, m->flash_model[i].cut);
 	if (m->emmc_path != NULL)
 		snprintf(m->append + strlen(m->append), sizeof m->append - strlen(m->append), " hull.emmc=1");
+	/* The air's NIC, the last segment's, by its MAC, and how many radios. */
+	if (m->air != NULL) {
+		char mac[24];
+
+		segment_mac(m, m->segment_count - 1u, mac, sizeof mac);
+		snprintf(m->append + strlen(m->append), sizeof m->append - strlen(m->append), " hull.air=%s,%u",
+		         mac, m->air_radios);
+	}
 	/* hull's kernel powers off on its power button -- x86's ACPI one,
 	 * arm64 virt's GPIO key (kernel/button-poweroff.patch) -- and forces
 	 * it 10 s after a press the orderly one has not finished: what a stop
@@ -7814,6 +7857,10 @@ static const hull_cap_entry entries[] = {
 	  "placed by the agent on a tmpfs under one at the machine's /run, which it must "
 	  "have", NULL },
 	{ "cpus",               HULL_SUP_NATIVE,   NULL, NULL },
+	{ "wifi.air",           HULL_SUP_NATIVE,
+	  "mac80211_hwsim's radios in the guest, the agent their medium, on a NIC of their own on "
+	  "the core's segment air-NAME, with every machine naming the air", NULL },
+	{ "wifi.radios",        HULL_SUP_NATIVE,   "that many radios, 1 to 8, wlan0 on", NULL },
 	{ "memory",             HULL_SUP_NATIVE,   "a hard allocation", NULL },
 	{ "display.window",     HULL_SUP_NATIVE,
 	  "a virtio GPU, keyboard and tablet, the guest's own drivers, shown by qemu's SDL window "

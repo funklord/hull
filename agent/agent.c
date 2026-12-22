@@ -89,6 +89,7 @@
 #include <linux/fsverity.h>
 #include <linux/vm_sockets.h>
 
+#include "air.h"
 #include "ip6.h"
 #include "nic.h"
 #include "sshd.h"
@@ -548,6 +549,17 @@ static void emmc_ready(void)
 	say("emmc", "no mmcblk0 within ten seconds");
 }
 
+static int cmdline_value(const char *key, char *out, size_t cap);
+
+/* Whether the engine put the machine on an air, whose radios the agent
+ * makes itself (air.c): hwsim then loads with none of its own. */
+static int air_wanted(void)
+{
+	char air[64];
+
+	return cmdline_value("hull.air", air, sizeof air);
+}
+
 static void load_modules(void)
 {
 	FILE *list = fopen("/hull/modules", "r");
@@ -568,7 +580,8 @@ static void load_modules(void)
 		/* phram given the flashes it maps, its one module with values. A
 		 * host's modules are compressed, hull's own kernel's are not and
 		 * it has no decompressor: a refused flag is tried without. */
-		const char *values = strncmp(name, "phram.", 6u) == 0 ? flash : "";
+		const char *values = strncmp(name, "phram.", 6u) == 0 ? flash :
+		                     strncmp(name, "mac80211_hwsim.", 15u) == 0 && air_wanted() ? "radios=0" : "";
 		int         loaded = fd >= 0 &&
 		                     syscall(SYS_finit_module, fd, values, MODULE_INIT_COMPRESSED_FILE) == 0;
 
@@ -4025,6 +4038,19 @@ int main(int argc, char **argv)
 	link_devices();
 	read_notices();
 	network();
+	/* (wifi (air NAME) (radios N)): hwsim's radios, the agent their medium
+	 * on the NIC the engine names, hull.air=MAC,N (section 8, Airs). */
+	{
+		char  air[64];
+		char  why[200];
+		char *comma;
+
+		if (cmdline_value("hull.air", air, sizeof air) && (comma = strchr(air, ',')) != NULL) {
+			*comma = '\0';
+			if (hull_air_open(air, (unsigned)strtoul(comma + 1, NULL, 10), why, sizeof why) != 0)
+				say("air", why);
+		}
+	}
 
 	sigemptyset(&mask);
 	sigaddset(&mask, SIGCHLD);
@@ -4061,9 +4087,9 @@ int main(int argc, char **argv)
 	}
 
 	for (;;) {
-		struct pollfd fds[2u + 3u * MAX_CHANNELS];
-		channel      *owner[2u + 3u * MAX_CHANNELS];
-		int           role[2u + 3u * MAX_CHANNELS];  /* 1, 2: output; 0: input */
+		struct pollfd fds[4u + 3u * MAX_CHANNELS];
+		channel      *owner[4u + 3u * MAX_CHANNELS];
+		int           role[4u + 3u * MAX_CHANNELS];  /* 1, 2: output; 0: input; 3, 4: the air */
 		nfds_t        n = 0u;
 		int           timeout;
 
@@ -4108,13 +4134,26 @@ int main(int argc, char **argv)
 				fds[n++] = (struct pollfd){ c->in, POLLOUT, 0 };
 			}
 		}
+		/* The air's two, last, which no channel owns. */
+		if (hull_air_radio_fd() >= 0) {
+			owner[n] = NULL;
+			role[n]  = 3;
+			fds[n++] = (struct pollfd){ hull_air_radio_fd(), POLLIN, 0 };
+			owner[n] = NULL;
+			role[n]  = 4;
+			fds[n++] = (struct pollfd){ hull_air_nic_fd(), POLLIN, 0 };
+		}
 		timeout = until_kill();
 		if (poll(fds, n, timeout) < 0 && errno != EINTR)
 			power_off();
 		for (nfds_t i = 2u; i < n; i++) {
 			channel *c = owner[i];
 
-			if (fds[i].revents == 0 || !c->used)
+			if (fds[i].revents != 0 && role[i] == 3)
+				hull_air_from_radios();
+			else if (fds[i].revents != 0 && role[i] == 4)
+				hull_air_from_nic();
+			if (c == NULL || fds[i].revents == 0 || !c->used)
 				continue;
 			if (role[i] == 0)
 				feed(c);
