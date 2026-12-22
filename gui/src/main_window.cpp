@@ -355,8 +355,9 @@ void main_window::build_actions()
 	terminal_action = new QAction(QStringLiteral("Terminal"), this);
 	terminal_action->setIcon(themed_icon(QStringLiteral("utilities-terminal"), QStringLiteral("terminal")));
 	terminal_action->setShortcut(QKeySequence(QStringLiteral("F7")));
-	terminal_action->setToolTip(tr("A shell in the machine, hull exec -t ID /bin/sh; a console's game, "
-	                               "played on a terminal"));
+	terminal_action->setToolTip(tr("A shell in the machine, hull exec -t ID /bin/sh; a PC's or a board's "
+	                               "serial console, Ctrl-] leaving it; a console's game, played on a "
+	                               "terminal"));
 	connect(terminal_action, &QAction::triggered, this, &main_window::open_terminal);
 	screen_action = new QAction(QStringLiteral("Screen"), this);
 	screen_action->setIcon(themed_icon(QStringLiteral("video-display"), QStringLiteral("screen")));
@@ -2812,9 +2813,13 @@ void main_window::open_terminal()
 		open_screen();
 		return;
 	}
+	/* A PC or a board on qemu runs nothing of hull's: its serial port
+	 * is the one way in, its console, which Ctrl-] leaves. */
+	const bool    serial = engine == QStringLiteral("qemu-pc");
 	const QString script =
-	    (played ? QStringLiteral("\"$2\" --hull \"$0\" --tui --play \"$1\"")
-	            : QStringLiteral("\"$0\" ${3:+-H \"$3\"} exec -t \"$1\" /bin/sh")) +
+	    (played   ? QStringLiteral("\"$2\" --hull \"$0\" --tui --play \"$1\"")
+	     : serial ? QStringLiteral("\"$0\" ${3:+-H \"$3\"} exec -t \"$1\" -- console")
+	              : QStringLiteral("\"$0\" ${3:+-H \"$3\"} exec -t \"$1\" /bin/sh")) +
 	    QStringLiteral(" || { echo; echo 'press Enter to close'; read x; }");
 	const QStringList shell = { QStringLiteral("/bin/sh"), QStringLiteral("-c"), script, hull, id,
 		                    QCoreApplication::applicationFilePath(), rows[i].host };
@@ -2838,7 +2843,8 @@ void main_window::open_terminal()
 		const QString found = QStandardPaths::findExecutable(candidate);
 
 		if (!found.isEmpty() && QProcess::startDetached(found, QStringList{ QStringLiteral("-e") } + shell)) {
-			say(QStringLiteral("a terminal on %1").arg(machine_word(id, rows[i].host)));
+			say(serial ? tr("%1's console on a terminal; Ctrl-] leaves it").arg(machine_word(id, rows[i].host))
+			           : QStringLiteral("a terminal on %1").arg(machine_word(id, rows[i].host)));
 			return;
 		}
 	}

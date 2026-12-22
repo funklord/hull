@@ -10748,6 +10748,11 @@ static int exec_in(const char *id, char **argv, int argc, int tty, unsigned port
 	int              started = 0;
 	int              result = 125;
 	int              status;
+	/* A console on a terminal has no end of its own -- its machine's
+	 * serial port runs as long as the machine -- and every key goes to it,
+	 * Ctrl-C included: Ctrl-] leaves it, as telnet's escape and `hull
+	 * line`'s do. */
+	const int        leaves = tty && argv != NULL && argc >= 1 && strcmp(argv[0], "console") == 0;
 
 	if (tty && !isatty(0)) {
 		fprintf(stderr, "hull: -t needs a terminal on stdin\n");
@@ -10809,6 +10814,8 @@ static int exec_in(const char *id, char **argv, int argc, int tty, unsigned port
 		return 125;
 	}
 	hull_msg_free(&request);
+	if (leaves)
+		fprintf(stderr, "hull: %s's console; Ctrl-] leaves it\n", id);
 	if (tty) {
 		struct termios raw;
 
@@ -10856,6 +10863,11 @@ static int exec_in(const char *id, char **argv, int argc, int tty, unsigned port
 
 			if (n < 0 && errno == EINTR)
 				continue;
+			/* Left, its machine running on: nothing of the escape sent. */
+			if (leaves && n > 0 && memchr(chunk, 0x1d, (size_t)n) != NULL) {
+				result = 0;
+				break;
+			}
 			if (n > 0) {
 				credit -= (size_t)n;
 				hull_msg_raw(&m, "(4:data(3:buf");
