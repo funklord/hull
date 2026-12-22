@@ -36,6 +36,10 @@ public:
 	explicit main_window(const QString &hull_program, QWidget *parent = nullptr);
 	~main_window() override;
 
+	/* The names `file`'s rows take: { "" } for a file of one machine, else
+	 * each of a (machines ...) file's. */
+	QStringList machine_names(const QString &file) const;
+
 	/* Add `file` (and `name` of its machines) to the list, saved. */
 	void add_machine(const QString &file, const QString &name);
 

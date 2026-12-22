@@ -207,10 +207,12 @@ main_window::main_window(const QString &hull_program, QWidget *parent)
 		QList<added_machine>       added = load_added();
 		const QList<added_machine> found = found_in(machines_home(), added, load_removed());
 
-		if (!found.isEmpty()) {
-			added.append(found);
+		/* A (machines ...) file's machines a row each, as Add lists them. */
+		for (const added_machine &file : found)
+			for (const QString &name : machine_names(file.file))
+				added.append(added_machine{ file.file, name });
+		if (!found.isEmpty())
 			save_added(added);
-		}
 	}
 	for (const added_machine &machine : load_added()) {
 		row r;
@@ -1615,6 +1617,34 @@ void main_window::ask_stats()
 	        });
 }
 
+/* A file's machines, as rows name them: { "" } for a file of one, else
+ * each of a (machines ...) file's, as `hull plan` names them: "FILE: NAME
+ * on ENGINE (CLASS): ok". */
+QStringList main_window::machine_names(const QString &file) const
+{
+	QProcess                        plan;
+	QStringList                     names;
+	static const QRegularExpression line(QStringLiteral("^[^\\n]*: (\\S+) on \\S+ \\(\\S+\\)"),
+	                                     QRegularExpression::MultilineOption);
+
+	plan.setStandardInputFile(QProcess::nullDevice());
+	plan.setWorkingDirectory(QFileInfo(file).absolutePath());
+	plan.start(hull, { QStringLiteral("plan"), QStringLiteral("-f"), file });
+	if (plan.waitForFinished(10000)) {
+		QRegularExpressionMatchIterator it = line.globalMatch(QString::fromUtf8(plan.readAllStandardOutput()));
+
+		/* Each machine once: a refused one is named again on the line of
+		 * each field refused. */
+		while (it.hasNext()) {
+			const QString found = it.next().captured(1);
+
+			if (!names.contains(found))
+				names << found;
+		}
+	}
+	return names.size() < 2 ? QStringList{ QString() } : names;
+}
+
 void main_window::add_machine(const QString &given, const QString &name)
 {
 	const QString file = QFileInfo(given).absoluteFilePath();
@@ -1628,34 +1658,7 @@ void main_window::add_machine(const QString &given, const QString &name)
 		if (removed.removeAll(file) > 0)
 			save_removed(removed);
 	}
-	if (name.isEmpty()) {
-		/* A file of (machines ...) is one row each, as `hull plan` names
-		 * them: "FILE: NAME on ENGINE (CLASS): ok". */
-		QProcess plan;
-		static const QRegularExpression line(QStringLiteral("^[^\\n]*: (\\S+) on \\S+ \\(\\S+\\)"),
-		                                     QRegularExpression::MultilineOption);
-
-		plan.setStandardInputFile(QProcess::nullDevice());
-		plan.setWorkingDirectory(QFileInfo(file).absolutePath());
-		plan.start(hull, { QStringLiteral("plan"), QStringLiteral("-f"), file });
-		if (plan.waitForFinished(10000)) {
-			QRegularExpressionMatchIterator it =
-			    line.globalMatch(QString::fromUtf8(plan.readAllStandardOutput()));
-
-			/* Each machine once: a refused one is named again on the
-			 * line of each field refused. */
-			while (it.hasNext()) {
-				const QString found = it.next().captured(1);
-
-				if (!names.contains(found))
-					names << found;
-			}
-		}
-		if (names.size() < 2)
-			names = { QString() };
-	} else {
-		names = { name };
-	}
+	names = name.isEmpty() ? machine_names(file) : QStringList{ name };
 	for (const QString &n : names) {
 		added_machine machine{ file, n };
 		row           r;
