@@ -1261,10 +1261,10 @@ index 0000000..2fd064a
 +mv "$dir/h" hw/arm/stm32_loader.h
 diff --git a/hw/arm/stm32_parts.c b/hw/arm/stm32_parts.c
 new file mode 100644
-index 0000000..afce1ba
+index 0000000..162d5f9
 --- /dev/null
 +++ b/hw/arm/stm32_parts.c
-@@ -0,0 +1,552 @@
+@@ -0,0 +1,988 @@
 +/*
 + * stm32_parts.c -- see hw/arm/stm32_parts.h. From ST's RM0041 (STM32F100),
 + * RM0351 (STM32L4x5) and AN2604's figures for the watchdog.
@@ -1286,6 +1286,8 @@ index 0000000..afce1ba
 +#include "hw/qdev-clock.h"
 +#include "hw/sysbus.h"
 +#include "sysemu/runstate.h"
++#include "exec/cpu-common.h"
++#include "target/arm/cpu.h"
 +
 +/* --- a timer ----------------------------------------------------------------- */
 +
@@ -1810,10 +1812,444 @@ index 0000000..afce1ba
 +    sysbus_realize_and_unref(SYS_BUS_DEVICE(dev), &error_fatal);
 +}
 +
++
++/* --- the L4's RTC and PWR -------------------------------------------------------- */
++
++#define TYPE_STM32L4_RTC_PWR "stm32-parts-l4-rtc-pwr"
++OBJECT_DECLARE_SIMPLE_TYPE(Stm32L4RtcPwr, STM32L4_RTC_PWR)
++
++enum { RTC_TR = 0x00, RTC_DR = 0x04, RTC_CR = 0x08, RTC_ISR = 0x0c, RTC_PRER = 0x10, RTC_WUTR = 0x14,
++       RTC_ALRMAR = 0x1c, RTC_WPR = 0x24, RTC_SSR = 0x28, RTC_BKP0R = 0x50 };
++enum { ISR_ALRAWF = BIT(0), ISR_WUTWF = BIT(2), ISR_INITS = BIT(4), ISR_RSF = BIT(5), ISR_INITF = BIT(6),
++       ISR_INIT = BIT(7), ISR_ALRAF = BIT(8), ISR_WUTF = BIT(10) };
++enum { CR_FMT = BIT(6), CR_ALRAE = BIT(8), CR_WUTE = BIT(10), CR_ALRAIE = BIT(12), CR_WUTIE = BIT(14) };
++enum { PWR_CR1 = 0x00, PWR_CR3 = 0x08, PWR_SR1 = 0x10, PWR_SCR = 0x18 };
++enum { SR1_SBF = BIT(8), SR1_WUFI = BIT(15), CR3_RRS = BIT(8) };
++enum { LPMS_STANDBY = 3 };
++#define LSE_HZ 32768u
++
++struct Stm32L4RtcPwr {
++    SysBusDevice parent;
++    MemoryRegion rtc_mem, pwr_mem;
++    QEMUTimer *second, *wakeup;
++    qemu_irq alarm_irq, wakeup_irq;
++    MemoryRegion *sram1, *sram2;
++    uint32_t *csr;
++
++    /* The backup domain's, kept over a system reset: the calendar as the
++     * seconds since 2000-01-01 at a virtual time, its prescalers, the
++     * alarm, the wake-up timer and the backup registers. */
++    int64_t base_ns;
++    uint64_t base_seconds;
++    uint32_t tr, dr;            /* as written in init mode */
++    uint32_t cr, isr, prer, wutr, alrmar, bkp[32];
++    unsigned wpr_step;          /* 0xca then 0x53 opens the protected registers */
++    uint64_t last_second;       /* the calendar's second last looked at for the alarm */
++
++    /* The core domain's PWR, and whether the chip sleeps in Standby or
++     * Shutdown, the core off. */
++    uint32_t pwr[0x100 / 4];
++    int asleep;                 /* 0 awake, else the LPMS it sleeps in */
++    bool woken_from_standby, woken_from_shutdown;
++};
++
++static Stm32L4RtcPwr *l4_rtc_pwr;  /* the one the CPU's deep sleep reaches */
++
++static unsigned bcd(unsigned v)
++{
++    return (v >> 4) * 10 + (v & 15);
++}
++
++static unsigned to_bcd(unsigned v)
++{
++    return ((v / 10) << 4) | (v % 10);
++}
++
++/* Days from 2000-01-01 to y-m-d, y from 2000 to 2099. */
++static uint64_t days_of(unsigned y, unsigned m, unsigned d)
++{
++    static const unsigned before[] = { 0, 31, 59, 90, 120, 151, 181, 212, 243, 273, 304, 334 };
++    uint64_t days = (uint64_t)(y - 2000) * 365 + (y - 2000 + 3) / 4;
++
++    m = MAX(1u, MIN(m, 12u));
++    days += before[m - 1] + d - 1;
++    if (m > 2 && y % 4 == 0) {
++        days++;
++    }
++    return days;
++}
++
++static uint64_t rtc_ns_per_second(const Stm32L4RtcPwr *s)
++{
++    uint64_t a = ((s->prer >> 16) & 0x7f) + 1, sync = (s->prer & 0x7fff) + 1;
++
++    return muldiv64(a * sync, NANOSECONDS_PER_SECOND, LSE_HZ);
++}
++
++static uint64_t rtc_seconds(const Stm32L4RtcPwr *s, int64_t now)
++{
++    return s->base_seconds + (uint64_t)(now - s->base_ns) / rtc_ns_per_second(s);
++}
++
++/* The calendar's TR and DR for `seconds`. */
++static void rtc_split(uint64_t seconds, uint32_t *tr, uint32_t *dr)
++{
++    uint64_t days = seconds / 86400;
++    unsigned in_day = seconds % 86400, y = 2000, m = 1;
++    unsigned weekday = (unsigned)((days + 5) % 7) + 1; /* 2000-01-01 a Saturday, Monday 1 */
++
++    while (days >= days_of(y + 1, 1, 1) - days_of(y, 1, 1)) {
++        days -= days_of(y + 1, 1, 1) - days_of(y, 1, 1);
++        y++;
++    }
++    while (m < 12 && days >= days_of(y, m + 1, 1) - days_of(y, 1, 1)) {
++        m++;
++    }
++    days -= days_of(y, m, 1) - days_of(y, 1, 1);
++    *tr = to_bcd(in_day / 3600) << 16 | to_bcd(in_day / 60 % 60) << 8 | to_bcd(in_day % 60);
++    *dr = to_bcd(y - 2000) << 16 | weekday << 13 | to_bcd(m) << 8 | to_bcd((unsigned)days + 1);
++}
++
++static uint64_t rtc_join(uint32_t tr, uint32_t dr)
++{
++    unsigned hours = bcd((tr >> 16) & 0x3f), minutes = bcd((tr >> 8) & 0x7f), seconds = bcd(tr & 0x7f);
++    unsigned y = 2000 + bcd((dr >> 16) & 0xff), m = bcd((dr >> 8) & 0x1f), d = bcd(dr & 0x3f);
++
++    if (tr & BIT(22)) {
++        hours = hours % 12 + 12; /* PM, where the 12-hour format was written */
++    }
++    return days_of(y, m, MAX(d, 1u)) * 86400 + hours * 3600 + minutes * 60 + seconds;
++}
++
++/* Whether alarm A matches `seconds`, its fields masked by MSK1 to MSK4. */
++static bool rtc_alarm_matches(const Stm32L4RtcPwr *s, uint64_t seconds)
++{
++    uint32_t tr, dr, a = s->alrmar;
++
++    rtc_split(seconds, &tr, &dr);
++    if (!(a & BIT(7)) && (a & 0x7f) != (tr & 0x7f)) {
++        return false;
++    }
++    if (!(a & BIT(15)) && ((a >> 8) & 0x7f) != ((tr >> 8) & 0x7f)) {
++        return false;
++    }
++    if (!(a & BIT(23)) && ((a >> 16) & 0x3f) != ((tr >> 16) & 0x3f)) {
++        return false;
++    }
++    if (!(a & BIT(31))) {
++        if (a & BIT(30)) {
++            return ((a >> 24) & 0xf) == ((dr >> 13) & 7);
++        }
++        return ((a >> 24) & 0x3f) == (dr & 0x3f);
++    }
++    return true;
++}
++
++/* An event of the RTC's, its flag set: its interrupt by EXTI where enabled,
++ * and the chip woken where it sleeps in Standby or Shutdown -- a reset, the
++ * core domain's state gone and SRAM lost, SRAM2 unless CR3's RRS kept it. */
++static void rtc_event(Stm32L4RtcPwr *s, uint32_t flag, uint32_t enable, qemu_irq irq)
++{
++    s->isr |= flag;
++    if (!(s->cr & enable)) {
++        return;
++    }
++    qemu_irq_pulse(irq);
++    if (s->asleep) {
++        bool standby = s->asleep == LPMS_STANDBY;
++
++        qemu_log_mask(LOG_UNIMP, "stm32l4: woken from %s by the RTC\n", standby ? "Standby" : "Shutdown");
++        memset(memory_region_get_ram_ptr(s->sram1), 0, memory_region_size(s->sram1));
++        if (!standby || !(s->pwr[PWR_CR3 / 4] & CR3_RRS)) {
++            memset(memory_region_get_ram_ptr(s->sram2), 0, memory_region_size(s->sram2));
++        }
++        s->woken_from_standby = standby;
++        s->woken_from_shutdown = !standby;
++        s->asleep = 0;
++        qemu_system_reset_request(SHUTDOWN_CAUSE_GUEST_RESET);
++    }
++}
++
++static void rtc_look(Stm32L4RtcPwr *s)
++{
++    int64_t now = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
++    uint64_t per = rtc_ns_per_second(s);
++
++    if (!(s->cr & CR_ALRAE) || (s->isr & ISR_INIT)) {
++        timer_del(s->second);
++        return;
++    }
++    timer_mod(s->second, s->base_ns + (int64_t)(((uint64_t)(now - s->base_ns) / per + 1) * per));
++}
++
++static void rtc_second(void *opaque)
++{
++    Stm32L4RtcPwr *s = opaque;
++    uint64_t now = rtc_seconds(s, qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL));
++
++    if (now != s->last_second && rtc_alarm_matches(s, now)) {
++        s->last_second = now;
++        rtc_event(s, ISR_ALRAF, CR_ALRAIE, s->alarm_irq);
++    }
++    rtc_look(s);
++}
++
++/* The wake-up timer: WUTR + 1 ticks of RTCCLK / 16 to / 2, or of ck_spre,
++ * the calendar's second, with 2^16 more where WUCKSEL says. */
++static void rtc_wakeup_arm(Stm32L4RtcPwr *s)
++{
++    unsigned sel = s->cr & 7;
++    uint64_t ticks = (uint64_t)s->wutr + 1 + (sel >= 6 ? 0x10000 : 0);
++    uint64_t tick_ns = sel < 4 ? muldiv64(16u >> sel, NANOSECONDS_PER_SECOND, LSE_HZ) : rtc_ns_per_second(s);
++
++    if (s->cr & CR_WUTE) {
++        timer_mod(s->wakeup, qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) + (int64_t)(ticks * tick_ns));
++    } else {
++        timer_del(s->wakeup);
++    }
++}
++
++static void rtc_wakeup(void *opaque)
++{
++    Stm32L4RtcPwr *s = opaque;
++
++    rtc_event(s, ISR_WUTF, CR_WUTIE, s->wakeup_irq);
++    rtc_wakeup_arm(s);
++}
++
++static uint64_t rtc_read(void *opaque, hwaddr at, unsigned size)
++{
++    Stm32L4RtcPwr *s = opaque;
++    int64_t now = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
++    uint32_t tr, dr;
++
++    if (at >= RTC_BKP0R && at < RTC_BKP0R + 32 * 4) {
++        return s->bkp[(at - RTC_BKP0R) / 4];
++    }
++    switch (at) {
++    case RTC_TR:
++    case RTC_DR:
++        if (s->isr & ISR_INIT) {
++            return at == RTC_TR ? s->tr : s->dr;
++        }
++        rtc_split(rtc_seconds(s, now), &tr, &dr);
++        return at == RTC_TR ? tr : dr;
++    case RTC_CR:
++        return s->cr;
++    case RTC_ISR:
++        /* The write flags say the timers may be written, while disabled. */
++        return s->isr | ((s->cr & CR_WUTE) ? 0 : ISR_WUTWF) | ((s->cr & CR_ALRAE) ? 0 : ISR_ALRAWF);
++    case RTC_PRER:
++        return s->prer;
++    case RTC_WUTR:
++        return s->wutr;
++    case RTC_ALRMAR:
++        return s->alrmar;
++    case RTC_SSR: {
++        uint64_t per = rtc_ns_per_second(s), sync = s->prer & 0x7fff;
++
++        return sync - muldiv64((uint64_t)(now - s->base_ns) % per, sync + 1, per);
++    }
++    }
++    return 0;
++}
++
++static void rtc_write(void *opaque, hwaddr at, uint64_t value, unsigned size)
++{
++    Stm32L4RtcPwr *s = opaque;
++    bool open = s->wpr_step == 2;
++
++    if (at >= RTC_BKP0R && at < RTC_BKP0R + 32 * 4) {
++        s->bkp[(at - RTC_BKP0R) / 4] = value;
++        return;
++    }
++    switch (at) {
++    case RTC_WPR:
++        s->wpr_step = (value & 0xff) == 0xca ? 1 : (value & 0xff) == 0x53 && s->wpr_step == 1 ? 2 : 0;
++        return;
++    case RTC_ISR:
++        /* The flags cleared by a 0, as the chip has them. */
++        s->isr &= ~(ISR_ALRAF | ISR_WUTF) | (value & (ISR_ALRAF | ISR_WUTF));
++        if (!open) {
++            break;
++        }
++        if ((value & ISR_INIT) && !(s->isr & ISR_INIT)) {
++            uint32_t tr, dr;
++
++            rtc_split(rtc_seconds(s, qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL)), &tr, &dr);
++            s->tr = tr;
++            s->dr = dr;
++            s->isr |= ISR_INIT | ISR_INITF;
++            s->isr &= ~ISR_RSF;
++        } else if (!(value & ISR_INIT) && (s->isr & ISR_INIT)) {
++            /* Out of init mode: the calendar counts from what was written. */
++            s->base_seconds = rtc_join(s->tr, s->dr);
++            s->base_ns = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
++            s->last_second = UINT64_MAX;
++            s->isr &= ~(ISR_INIT | ISR_INITF);
++            s->isr |= ISR_RSF | (s->dr & 0xff0000 ? ISR_INITS : 0);
++            rtc_look(s);
++        }
++        if (!(value & ISR_RSF)) {
++            s->isr |= ISR_RSF; /* shadow registers are always in step here */
++        }
++        break;
++    case RTC_TR:
++        if (open && (s->isr & ISR_INIT)) {
++            s->tr = value & 0x7f7f7f;
++        }
++        break;
++    case RTC_DR:
++        if (open && (s->isr & ISR_INIT)) {
++            s->dr = value & 0xffff3f;
++        }
++        break;
++    case RTC_PRER:
++        if (open && (s->isr & ISR_INIT)) {
++            s->prer = value & 0x7f7fff;
++        }
++        break;
++    case RTC_CR:
++        if (open) {
++            s->cr = value & 0xffffff;
++            rtc_look(s);
++            rtc_wakeup_arm(s);
++        }
++        break;
++    case RTC_WUTR:
++        if (open && !(s->cr & CR_WUTE)) {
++            s->wutr = value & 0xffff;
++        }
++        break;
++    case RTC_ALRMAR:
++        if (open && !(s->cr & CR_ALRAE)) {
++            s->alrmar = value;
++        }
++        break;
++    default:
++        qemu_log_mask(LOG_UNIMP, "stm32l4 rtc: register 0x%" HWADDR_PRIx " not modelled\n", at);
++    }
++}
++
++static const MemoryRegionOps rtc_ops = {
++    .read = rtc_read, .write = rtc_write, .endianness = DEVICE_LITTLE_ENDIAN,
++    .impl = { .min_access_size = 4, .max_access_size = 4 },
++    .valid = { .min_access_size = 1, .max_access_size = 4 },
++};
++
++static uint64_t pwr_read(void *opaque, hwaddr at, unsigned size)
++{
++    Stm32L4RtcPwr *s = opaque;
++
++    return at < sizeof s->pwr ? s->pwr[at / 4] : 0;
++}
++
++static void pwr_write(void *opaque, hwaddr at, uint64_t value, unsigned size)
++{
++    Stm32L4RtcPwr *s = opaque;
++
++    if (at == PWR_SCR) {
++        s->pwr[PWR_SR1 / 4] &= ~(value & 0x1f) & ~((value & SR1_SBF) ? SR1_SBF : 0);
++        return;
++    }
++    if (at == PWR_SR1 || at == 0x14 || at >= sizeof s->pwr) {
++        return; /* read only */
++    }
++    s->pwr[at / 4] = value;
++}
++
++static const MemoryRegionOps pwr_ops = {
++    .read = pwr_read, .write = pwr_write, .endianness = DEVICE_LITTLE_ENDIAN,
++    .impl = { .min_access_size = 4, .max_access_size = 4 },
++    .valid = { .min_access_size = 1, .max_access_size = 4 },
++};
++
++/* WFI under SCR's SLEEPDEEP: Stop 0, 1 and 2 are a WFI that an interrupt
++ * ends, the RTC's included; Standby and Shutdown power the core off, until
++ * the RTC wakes the chip by a reset. */
++static bool l4_deep_sleep(CPUState *cs)
++{
++    Stm32L4RtcPwr *s = l4_rtc_pwr;
++    unsigned lpms = s != NULL ? s->pwr[PWR_CR1 / 4] & 7 : 0;
++
++    if (lpms < LPMS_STANDBY) {
++        return false;
++    }
++    s->asleep = MIN(lpms, 4u);
++    qemu_log_mask(LOG_UNIMP, "stm32l4: into %s\n", s->asleep == LPMS_STANDBY ? "Standby" : "Shutdown");
++    return true;
++}
++
++static void rtc_pwr_reset_hold(Object *obj, ResetType type)
++{
++    Stm32L4RtcPwr *s = STM32L4_RTC_PWR(obj);
++
++    /* The core domain's alone: the RTC and its registers are the backup
++     * domain's, which a reset keeps. */
++    memset(s->pwr, 0, sizeof s->pwr);
++    s->pwr[PWR_CR1 / 4] = 0x200;        /* VOS range 1 */
++    s->pwr[PWR_CR3 / 4] = BIT(15);      /* EIWUL: the internal wake-up line on */
++    s->asleep = 0;
++    s->wpr_step = 0;
++}
++
++static void rtc_pwr_reset_exit(Object *obj, ResetType type)
++{
++    Stm32L4RtcPwr *s = STM32L4_RTC_PWR(obj);
++
++    if (s->woken_from_standby) {
++        s->pwr[PWR_SR1 / 4] |= SR1_SBF | SR1_WUFI;
++    }
++    if (s->woken_from_shutdown && s->csr != NULL) {
++        *s->csr |= BIT(27);             /* BORRSTF: a shutdown's end is a brown-out reset's */
++    }
++    s->woken_from_standby = s->woken_from_shutdown = false;
++}
++
++static void rtc_pwr_class_init(ObjectClass *klass, void *data)
++{
++    RESETTABLE_CLASS(klass)->phases.hold = rtc_pwr_reset_hold;
++    RESETTABLE_CLASS(klass)->phases.exit = rtc_pwr_reset_exit;
++    DEVICE_CLASS(klass)->user_creatable = false;
++}
++
++void stm32l4_rtc_pwr_create(MemoryRegion *system, qemu_irq alarm, qemu_irq wakeup, MemoryRegion *sram1,
++                            MemoryRegion *sram2, uint32_t *csr)
++{
++    DeviceState *dev = qdev_new(TYPE_STM32L4_RTC_PWR);
++    Stm32L4RtcPwr *s = STM32L4_RTC_PWR(dev);
++
++    s->alarm_irq = alarm;
++    s->wakeup_irq = wakeup;
++    s->sram1 = sram1;
++    s->sram2 = sram2;
++    s->csr = csr;
++    /* At power-on: 2000-01-01 00:00:00, the prescalers' 127 and 255 a second
++     * of the LSE's 32768 Hz. */
++    s->prer = 0x007f00ff;
++    s->dr = 0x2101;
++    s->wutr = 0xffff;
++    s->base_seconds = 0;
++    s->base_ns = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
++    s->last_second = UINT64_MAX;
++    s->isr = ISR_RSF;
++    s->second = timer_new_ns(QEMU_CLOCK_VIRTUAL, rtc_second, s);
++    s->wakeup = timer_new_ns(QEMU_CLOCK_VIRTUAL, rtc_wakeup, s);
++    memory_region_init_io(&s->rtc_mem, OBJECT(s), &rtc_ops, s, "stm32l4.rtc", 0x400);
++    memory_region_add_subregion(system, 0x40002800, &s->rtc_mem);
++    memory_region_init_io(&s->pwr_mem, OBJECT(s), &pwr_ops, s, "stm32l4.pwr", 0x400);
++    memory_region_add_subregion(system, 0x40007000, &s->pwr_mem);
++    l4_rtc_pwr = s;
++    arm_m_deep_sleep = l4_deep_sleep;
++    sysbus_realize_and_unref(SYS_BUS_DEVICE(dev), &error_fatal);
++}
++
 +static const TypeInfo parts_info[] = {
 +    { .name = TYPE_STM32_TIM, .parent = TYPE_SYS_BUS_DEVICE, .instance_size = sizeof(Stm32Tim), .class_init = tim_class_init },
 +    { .name = TYPE_STM32_IWDG, .parent = TYPE_SYS_BUS_DEVICE, .instance_size = sizeof(Stm32Iwdg), .class_init = iwdg_class_init },
 +    { .name = TYPE_STM32F1_RCC, .parent = TYPE_SYS_BUS_DEVICE, .instance_size = sizeof(Stm32F1Rcc), .class_init = rcc_class_init },
++    { .name = TYPE_STM32L4_RTC_PWR, .parent = TYPE_SYS_BUS_DEVICE, .instance_size = sizeof(Stm32L4RtcPwr),
++      .class_init = rtc_pwr_class_init },
 +};
 +
 +DEFINE_TYPES(parts_info)
@@ -1900,7 +2336,7 @@ index 808b783..fab8c7a 100644
  }
  
 diff --git a/hw/arm/stm32l4x5_soc.c b/hw/arm/stm32l4x5_soc.c
-index 16e3505..e45ac68 100644
+index 16e3505..1599cbb 100644
 --- a/hw/arm/stm32l4x5_soc.c
 +++ b/hw/arm/stm32l4x5_soc.c
 @@ -28,12 +28,13 @@
@@ -1947,7 +2383,7 @@ index 16e3505..e45ac68 100644
      /* GPIOs */
      for (unsigned i = 0; i < NUM_GPIOS; i++) {
          g_autofree char *name = g_strdup_printf("%c", 'A' + i);
-@@ -359,16 +353,22 @@ static void stm32l4x5_soc_realize(DeviceState *dev_soc, Error **errp)
+@@ -359,16 +353,24 @@ static void stm32l4x5_soc_realize(DeviceState *dev_soc, Error **errp)
                                                     EXTI_LPUART1_IRQ));
  
      /* APB1 BUS */
@@ -1971,13 +2407,24 @@ index 16e3505..e45ac68 100644
 +        stm32_iwdg_create(system_memory, 32000, &s->rcc.csr, BIT(29));
 +    }
      /* RESERVED:    0x40001800, 0x1000 */
-     create_unimplemented_device("RTC",       0x40002800, 0x400);
+-    create_unimplemented_device("RTC",       0x40002800, 0x400);
++    /* The RTC's alarm and wake-up on EXTI lines 18 and 20, PWR beside it. */
++    stm32l4_rtc_pwr_create(system_memory, qdev_get_gpio_in(DEVICE(&s->exti), 18),
++                           qdev_get_gpio_in(DEVICE(&s->exti), 20), &s->sram1, &s->sram2, &s->rcc.csr);
      create_unimplemented_device("WWDG",      0x40002C00, 0x400);
 -    create_unimplemented_device("IWDG",      0x40003000, 0x400);
      /* RESERVED:    0x40001800, 0x400 */
      create_unimplemented_device("SPI2",      0x40003800, 0x400);
      create_unimplemented_device("SPI3",      0x40003C00, 0x400);
-@@ -415,7 +415,6 @@ static void stm32l4x5_soc_realize(DeviceState *dev_soc, Error **errp)
+@@ -379,7 +381,6 @@ static void stm32l4x5_soc_realize(DeviceState *dev_soc, Error **errp)
+     /* RESERVED:    0x40006000, 0x400 */
+     create_unimplemented_device("CAN1",      0x40006400, 0x400);
+     /* RESERVED:    0x40006800, 0x400 */
+-    create_unimplemented_device("PWR",       0x40007000, 0x400);
+     create_unimplemented_device("DAC1",      0x40007400, 0x400);
+     create_unimplemented_device("OPAMP",     0x40007800, 0x400);
+     create_unimplemented_device("LPTIM1",    0x40007C00, 0x400);
+@@ -415,7 +416,6 @@ static void stm32l4x5_soc_realize(DeviceState *dev_soc, Error **errp)
      create_unimplemented_device("DMA2",      0x40020400, 0x400);
      /* RESERVED:    0x40020800, 0x800 */
      /* RESERVED:    0x40021400, 0xC00 */
@@ -6700,6 +7147,26 @@ index e72dca0..67b08fe 100644
  i2c_ss.add(when: 'CONFIG_PCA954X', if_true: files('i2c_mux_pca954x.c'))
  i2c_ss.add(when: 'CONFIG_PMBUS', if_true: files('pmbus_device.c'))
  i2c_ss.add(when: 'CONFIG_BCM2835_I2C', if_true: files('bcm2835_i2c.c'))
+diff --git a/hw/intc/armv7m_nvic.c b/hw/intc/armv7m_nvic.c
+index 98f3cf5..7d55161 100644
+--- a/hw/intc/armv7m_nvic.c
++++ b/hw/intc/armv7m_nvic.c
+@@ -1654,12 +1654,13 @@ static void nvic_writel(NVICState *s, uint32_t offset, uint32_t value,
+         if (!arm_feature(&cpu->env, ARM_FEATURE_V7)) {
+             goto bad_offset;
+         }
+-        /* We don't implement deep-sleep so these bits are RAZ/WI.
++        /* SLEEPDEEP is kept, for a board whose deep sleep is modelled
++         * (hull, arm_m_deep_sleep); SLEEPDEEPS stays RAZ/WI.
+          * The other bits in the register are banked.
+          * QEMU's implementation ignores SEVONPEND and SLEEPONEXIT, which
+          * is architecturally permitted.
+          */
+-        value &= ~(R_V7M_SCR_SLEEPDEEP_MASK | R_V7M_SCR_SLEEPDEEPS_MASK);
++        value &= ~R_V7M_SCR_SLEEPDEEPS_MASK;
+         cpu->env.v7m.scr[attrs.secure] = value;
+         break;
+     case 0xd14: /* Configuration Control.  */
 diff --git a/hw/mips/Kconfig b/hw/mips/Kconfig
 index b09c89a..9edb58e 100644
 --- a/hw/mips/Kconfig
@@ -21724,10 +22191,10 @@ index 0000000..12b01ea
 +void stm32_flash_create(MemoryRegion *system, uint32_t size, bool l4, qemu_irq irq, qemu_irq nmi);
 diff --git a/include/hw/arm/stm32_parts.h b/include/hw/arm/stm32_parts.h
 new file mode 100644
-index 0000000..a96861d
+index 0000000..fee874a
 --- /dev/null
 +++ b/include/hw/arm/stm32_parts.h
-@@ -0,0 +1,28 @@
+@@ -0,0 +1,38 @@
 +/*
 + * stm32_parts.h -- what qemu's STM32F100 and STM32L4x5 leave out and a
 + * firmware waits for, for hull: the general and basic timers, the independent
@@ -21756,6 +22223,16 @@ index 0000000..a96861d
 +} STM32F1Clocks;
 +
 +void stm32f1_rcc_create(MemoryRegion *system, Clock *core, unsigned hse, uint32_t timers, STM32F1Clocks *out);
++
++/* The L4's RTC at 0x40002800 and PWR at 0x40007000 (RM0351 sections 38 and
++ * 5): the calendar on the LSE, alarm A and the wake-up timer, `alarm` and
++ * `wakeup` their EXTI lines, and the 32 backup registers, all kept over a
++ * system reset as the backup domain keeps them; and the low-power modes,
++ * Stop 0 to 2 a WFI that an interrupt ends, Standby and Shutdown the core
++ * off until the RTC wakes it by a reset, `sram1` lost and `sram2` unless
++ * kept, a shutdown's end a brown-out reset's in the RCC's `csr`. */
++void stm32l4_rtc_pwr_create(MemoryRegion *system, qemu_irq alarm, qemu_irq wakeup, MemoryRegion *sram1,
++                            MemoryRegion *sram2, uint32_t *csr);
 diff --git a/include/hw/block/flash_busy.h b/include/hw/block/flash_busy.h
 new file mode 100644
 index 0000000..86c9d4c
@@ -23421,6 +23898,50 @@ index 2493bd6..efba13d 100644
  
      DWCSDMMCState sdmmc;
      DeviceState *eth;
+diff --git a/target/arm/cpu.h b/target/arm/cpu.h
+index d86e641..fd99c74 100644
+--- a/target/arm/cpu.h
++++ b/target/arm/cpu.h
+@@ -1844,6 +1844,11 @@ FIELD(V7M_CCR, TRD, 20, 1)
+ FIELD(V7M_SCR, SLEEPONEXIT, 1, 1)
+ FIELD(V7M_SCR, SLEEPDEEP, 2, 1)
+ FIELD(V7M_SCR, SLEEPDEEPS, 3, 1)
++
++/* hull: a board's deep sleep, a WFI under SCR's SLEEPDEEP: true where the
++ * chip powers its core off, which then wakes only by a reset. NULL where the
++ * board has none, the WFI a WFI. */
++extern bool (*arm_m_deep_sleep)(CPUState *cs);
+ FIELD(V7M_SCR, SEVONPEND, 4, 1)
+ 
+ /* V7M AIRCR bits */
+diff --git a/target/arm/tcg/op_helper.c b/target/arm/tcg/op_helper.c
+index 1ecb465..c1bba59 100644
+--- a/target/arm/tcg/op_helper.c
++++ b/target/arm/tcg/op_helper.c
+@@ -369,6 +369,10 @@ static inline int check_wfx_trap(CPUARMState *env, bool is_wfe)
+ }
+ #endif
+ 
++#ifndef CONFIG_USER_ONLY
++bool (*arm_m_deep_sleep)(CPUState *cs);
++#endif
++
+ void HELPER(wfi)(CPUARMState *env, uint32_t insn_len)
+ {
+ #ifdef CONFIG_USER_ONLY
+@@ -403,6 +407,12 @@ void HELPER(wfi)(CPUARMState *env, uint32_t insn_len)
+                         target_el);
+     }
+ 
++    /* A board's deep sleep that powers the core off: no interrupt ends it. */
++    if (arm_feature(env, ARM_FEATURE_M) && arm_m_deep_sleep != NULL &&
++        (env->v7m.scr[env->v7m.secure] & R_V7M_SCR_SLEEPDEEP_MASK) &&
++        arm_m_deep_sleep(cs)) {
++        env_archcpu(env)->power_state = PSCI_OFF;
++    }
+     cs->exception_index = EXCP_HLT;
+     cs->halted = 1;
+     cpu_loop_exit(cs);
 diff --git a/target/avr/cpu.c b/target/avr/cpu.c
 index 3132842..23e21bd 100644
 --- a/target/avr/cpu.c

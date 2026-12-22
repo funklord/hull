@@ -233,6 +233,38 @@ timers() {
 	done
 }
 
+# lowpower MODE: an STM32L475's RTC and low-power modes (test/board/rtc_l4.c),
+# MODE standby or shutdown: the calendar set, alarm A ending a Stop 2, then
+# the wake-up timer ending MODE by a reset, the backup register and the time
+# kept over it, and nothing run past the WFI that began it.
+lowpower() {
+	cp "${FLASH_FW:?}/rtc_$1.elf" "$root/rtc-$1.fw"
+	printf '(machine (source "image:./rtc-%s.fw") (backend pc) (hostname "rtc%s") (tuning (pc (machine b-l475e-iot01a) (icount 3))))\n' "$1" "$1" > "$root/rtc-$1.conf"
+	(cd "$root" && XDG_RUNTIME_DIR=$root/run-lora HULL_ESP_LORA_QEMU=$LORA_QEMU \
+		exec timeout -k 2 90 "$hull" run -f "$root/rtc-$1.conf" > "$root/rtc-$1.out" 2>&1) &
+	runner=$!
+	tries=0
+	until grep -aq '^after ' "$root/rtc-$1.out" 2> /dev/null || [ "$tries" -ge 100 ]; do
+		tries=$((tries + 1))
+		sleep 0.5
+	done
+	XDG_RUNTIME_DIR=$root/run-lora timeout 30 "$hull" stop "rtc$1" > /dev/null 2>&1
+	wait "$runner"
+	cases=$((cases + 1))
+	said=$(tr -d '\r' < "$root/rtc-$1.out")
+	case $1 in
+	standby)  sbf=00000001 ;;
+	shutdown) sbf=00000000 ;;
+	esac
+	for line in 'boot 00000000' 'time 00123456' 'stop 00123458' 'alarm 00000001' "boot $sbf" "$1 00001234" \
+		'after 00123501'; do
+		printf '%s\n' "$said" | grep -q "^$line\$" || { fail "an L475's $1: no \`$line'" "$said"; break; }
+	done
+	if printf '%s\n' "$said" | grep -q '^woke past'; then
+		fail "an L475 ran on past the WFI that began its $1" "$said"
+	fi
+}
+
 # stm32 MACHINE CHIP: its own flash worked by test/board/flash_stm32.c for CHIP,
 # f1 or l4, which marks a page at each of three starts; the power cut in the
 # program of a mark; and the same firmware put there by its serial loader.
@@ -1875,6 +1907,8 @@ if [ -n "${FLASH_FW:-}" ] && [ -x "$(dirname "${LORA_QEMU:-/none/none}")/qemu-sy
 	stm32 b-l475e-iot01a l4
 	timers stm32vldiscovery f1 2
 	timers b-l475e-iot01a l4 0
+	lowpower standby
+	lowpower shutdown
 else
 	printf 'board: no STM32 flash tried: no clang and lld, or no qemu-system-aarch64 of make esp-qemu-lora\n'
 fi
