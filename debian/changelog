@@ -1,3 +1,17 @@
+hull (0.90-059) unstable; urgency=medium
+
+  * A quiet pool, (pools (quiet (guaranteed true))): its runs ask
+    (guaranteed (cpus N)) and wait for the user's reserved CPUs; make
+    check-quiet measures a guaranteed machine's work and wakes under load.
+  * (guaranteed ...) on vm and emu too, qemu and passt in the partition,
+    and a chroot machine's pasta with it.
+  * Guaranteed cores ask no --accept: hull-root grants them by one line,
+    USER * guaranteed.cpus, in /etc/hull/root.conf.
+  * The core no longer spins on a run its pool let in and put back.
+  * An STM32L475's timers and SysTick stand still through Stop 0 to 2.
+
+ -- Nabeel Sowan <nabeel@vibes.se>  Tue, 22 Dec 2026 16:53:50 +0100
+
 hull (0.90-058) unstable; urgency=medium
 
   * WiFi between vms: (wifi (air NAME) (radios N)) puts mac80211_hwsim radios
