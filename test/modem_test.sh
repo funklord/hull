@@ -7,7 +7,8 @@
 # link; then MBIM 1.0 spoken on that node by test/modem_mbim.py, with no
 # mbimcli on the host: opened, the SIM ready with its IMSI, the radio on,
 # registered at home on 001-01, attached, a bearer on "internet" and its
-# IPv4 configuration, and one on "refused" turned down by cause 33.
+# IPv4 configuration, wwan0 given it and a DNS question answered over the
+# bearer, and one on "refused" turned down by cause 33.
 #
 # Not in `make check`, which needs no KVM: `make check-modem` runs it. Its
 # machine is under `timeout` and its script ends by itself; its core is its
@@ -60,6 +61,9 @@ for line in 'open=80000001 0' 'caps=0 359999000000001' 'sim=0 1 001010123456789'
 	'register=0 3 00101 hull' 'attach=0 2' 'connect=0 1' 'ip=0 f 10.64.64.2/24 via 10.64.64.1 mtu 1500'; do
 	printf '%s\n' "$out" | grep -qx "$line" || { fail "MBIM did not answer \`$line'" "$out"; break; }
 done
+cases=$((cases + 1))
+printf '%s\n' "$out" | grep -q '^dns=answered rcode [0-9]*$' ||
+	fail "a DNS question over the bearer was not answered: no data both ways" "$out"
 cases=$((cases + 1))
 printf '%s\n' "$out" | grep -q '^refused=2 [0-9]* cause 33$' ||
 	fail "a bearer on APN refused was not turned down by cause 33" "$out"

@@ -79,5 +79,27 @@ gateway_at, = struct.unpack_from("<I", ip, 28)
 gateway = ".".join(str(b) for b in ip[gateway_at:gateway_at + 4])
 mtu, = struct.unpack_from("<I", ip, 52)
 print("ip=%d %x %s/%d via %s mtu %d" % (status, available, address, prefix, gateway, mtu))
+# The bearer's data: wwan0 given the address MBIM handed out, then a DNS
+# question to the gateway, which the modem's network forwards to the host's
+# resolver. Any answer is a datagram there and one back.
+import socket
+import subprocess
+subprocess.run(["ip", "addr", "add", "%s/%d" % (address, prefix), "dev", "wwan0"], check=False)
+subprocess.run(["ip", "link", "set", "wwan0", "up"], check=False)
+question = struct.pack(">HHHHHH", 0x4242, 0x0100, 1, 0, 0, 0) + b"\x09localhost\x00" + struct.pack(">HH", 1, 1)
+asker = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+asker.settimeout(2.0)
+answer = None
+for attempt in range(5):
+	try:
+		asker.sendto(question, (gateway, 53))
+		answer, _ = asker.recvfrom(512)
+		break
+	except socket.timeout:
+		continue
+if answer is not None and answer[:2] == b"\x42\x42":
+	print("dns=answered rcode %d" % (answer[3] & 15))
+else:
+	print("dns=none")
 status, state = connect("refused")
 print("refused=%d %d cause %d" % (status, struct.unpack_from("<I", state, 4)[0], struct.unpack_from("<I", state, 32)[0]))

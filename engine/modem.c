@@ -19,6 +19,7 @@
 #include "modem.h"
 
 #include <errno.h>
+#include <fcntl.h>
 #include <poll.h>
 #include <signal.h>
 #include <stdint.h>
@@ -28,6 +29,7 @@
 #include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/un.h>
+#include <sys/wait.h>
 #include <unistd.h>
 
 /* --- usbredir's numbers --------------------------------------------------- */
@@ -87,7 +89,27 @@ typedef struct {
 	int           radio_on;
 	int           attached;
 	int           active;             /* the one session's context activated */
+	/* The data: the guest's bulk-in transfers waiting for a datagram,
+	 * and datagrams from the network waiting for a transfer. */
+	uint64_t      in_ids[32];
+	uint32_t      in_wanted[32];
+	unsigned      in_count;
+	unsigned char held[16][1600];
+	size_t        held_length[16];
+	unsigned      held_count;
+	uint16_t      ntb_sequence;
 } session;
+
+/* The bearer's network: a passt of the modem's, given the bearer's
+ * addresses, speaking qemu's stream (a 4-byte length, big-endian, and an
+ * Ethernet frame). The bearer's datagrams are IP alone, so the modem is
+ * the Ethernet end: its own MAC, and ARP answered for the guest. */
+static int           passt_fd = -1;
+static pid_t         passt_pid;
+static unsigned char passt_in[70000];
+static size_t        passt_have;
+static unsigned char gateway_mac[6] = { 0xff, 0xff, 0xff, 0xff, 0xff, 0xff };
+static const unsigned char bearer_mac[6] = { 0x02, 0x00, 0x00, 0x00, 0x40, 0x02 };
 
 static void put16(unsigned char *at, unsigned value)
 {
@@ -703,6 +725,9 @@ static int connect_device(session *l)
 	                   l->caps & 1u << CAP_CONNECT_DEVICE_VERSION ? 10u : 8u, NULL, 0u) != 0 ? -1 : 0;
 }
 
+static void ntb_out(const session *l, const unsigned char *ntb, size_t length);
+static void flush_in(session *l);
+
 /* One packet the guest sent, whole: `type`, `id`, and its body. */
 static void packet(session *l, uint32_t type, uint64_t id, const unsigned char *body, size_t length)
 {
@@ -760,23 +785,222 @@ static void packet(session *l, uint32_t type, uint64_t id, const unsigned char *
 			control(l, id, body, body + 10, length - 10u);
 		break;
 	case REDIR_BULK_PACKET: {
-		/* Step 3's: an out NTB taken, an in one not answered until
-		 * there is a datagram to give, which there is not yet. */
+		/* Out: an NTB, taken and its datagrams sent; in: a transfer
+		 * that waits for the next datagram. */
 		unsigned char head[10];
 		size_t        size = l->caps & 1u << CAP_32BITS_BULK_LENGTH ? 10u : 8u;
+		uint32_t      n;
 
-		if (length < size || (body[0] & 0x80u))
+		if (length < size)
 			break;
+		n = get16(body + 2) | (size == 10u ? (uint32_t)get16(body + 8) << 16 : 0u);
+		if (body[0] == EP_DATA_IN) {
+			if (l->in_count < sizeof l->in_ids / sizeof l->in_ids[0]) {
+				l->in_ids[l->in_count] = id;
+				l->in_wanted[l->in_count++] = n;
+			}
+			flush_in(l);
+			break;
+		}
+		ntb_out(l, body + size, length - size < n ? length - size : n);
 		memcpy(head, body, size);
 		head[1] = STATUS_SUCCESS;
 		(void)send_packet(l, REDIR_BULK_PACKET, id, head, size, NULL, 0u);
 		break;
 	}
 	case REDIR_CANCEL_DATA_PACKET:
+		/* A waiting in transfer the guest no longer wants: answered so. */
+		for (unsigned k = 0u; k < l->in_count; k++)
+			if (l->in_ids[k] == id) {
+				unsigned char head[10] = { EP_DATA_IN, STATUS_CANCELLED };
+
+				(void)send_packet(l, REDIR_BULK_PACKET, id, head,
+				                  l->caps & 1u << CAP_32BITS_BULK_LENGTH ? 10u : 8u, NULL, 0u);
+				memmove(l->in_ids + k, l->in_ids + k + 1, (l->in_count - k - 1u) * sizeof l->in_ids[0]);
+				memmove(l->in_wanted + k, l->in_wanted + k + 1,
+				        (l->in_count - k - 1u) * sizeof l->in_wanted[0]);
+				l->in_count--;
+				break;
+			}
 		break;
 	default:
 		break;
 	}
+}
+
+/* --- the bearer's data ---------------------------------------------------------- */
+
+static int start_passt(void)
+{
+	int pair[2];
+
+	if (socketpair(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0, pair) != 0)
+		return -1;
+	if ((passt_pid = fork()) == 0) {
+		int null = open("/dev/null", O_RDWR);
+
+		if (null < 0 || dup2(null, 0) < 0 || dup2(pair[1], 3) < 0)
+			_exit(126);
+		for (int fd = 4; fd < 1024; fd++)
+			close(fd);
+		/* As a machine's own network: no way to the host's loopback,
+		 * DNS at the gateway forwarded to the host's resolvers. */
+		execlp("passt", "passt", "--quiet", "--fd", "3", "--ipv4-only", "--address", "10.64.64.2",
+		       "--netmask", "24", "--gateway", "10.64.64.1", "--no-map-gw", "--dns-forward", "10.64.64.1",
+		       "--tcp-ports", "none", "--udp-ports", "none", (char *)NULL);
+		_exit(127);
+	}
+	close(pair[1]);
+	if (passt_pid < 0) {
+		close(pair[0]);
+		return -1;
+	}
+	passt_fd = pair[0];
+	return 0;
+}
+
+static void to_passt(const unsigned char *frame, size_t length)
+{
+	unsigned char size[4] = { (unsigned char)(length >> 24), (unsigned char)(length >> 16),
+	                          (unsigned char)(length >> 8), (unsigned char)length };
+
+	if (passt_fd < 0 || write_all(passt_fd, size, 4u) != 0 || write_all(passt_fd, frame, length) != 0)
+		say("a datagram could not go to the network", strerror(errno));
+}
+
+/* The guest's NTB16 (NCM 1.0, 3.2): its header, then each NDP16 of
+ * session 0's IP datagrams ("IPS" and 0), each datagram to the network. */
+static void ntb_out(const session *l, const unsigned char *ntb, size_t length)
+{
+	size_t ndp;
+	int    hops = 0;
+
+	if (!l->active || length < 12u || get32(ntb) != 0x484d434eu)   /* "NCMH" */
+		return;
+	ndp = get16(ntb + 10);
+	while (ndp != 0u && ndp + 16u <= length && hops++ < 8) {
+		size_t entries = (get16(ntb + ndp + 4) - 8u) / 4u;
+
+		if (get32(ntb + ndp) == 0x00535049u)                   /* "IPS", session 0 */
+			for (size_t k = 0u; k < entries && ndp + 8u + 4u * k + 4u <= length; k++) {
+				size_t        at = get16(ntb + ndp + 8 + 4 * k);
+				size_t        n = get16(ntb + ndp + 10 + 4 * k);
+				unsigned char frame[1600];
+
+				if (at == 0u || n == 0u)
+					break;
+				if (at + n > length || n > sizeof frame - 14u || (ntb[at] >> 4) != 4u)
+					continue;
+				memcpy(frame, gateway_mac, 6u);
+				memcpy(frame + 6, bearer_mac, 6u);
+				frame[12] = 0x08;
+				frame[13] = 0x00;
+				memcpy(frame + 14, ntb + at, n);
+				to_passt(frame, 14u + n);
+			}
+		ndp = get16(ntb + ndp + 6);
+	}
+}
+
+/* Datagrams waiting and the guest's transfers waiting, matched: one
+ * datagram an NTB, to the oldest transfer. */
+static void flush_in(session *l)
+{
+	while (l->in_count != 0u && l->held_count != 0u) {
+		unsigned char ntb[1700];
+		unsigned char head[10];
+		size_t        n = l->held_length[0];
+		size_t        block = 28u + n;
+		size_t        size = l->caps & 1u << CAP_32BITS_BULK_LENGTH ? 10u : 8u;
+
+		memset(ntb, 0, 28u);
+		put32(ntb, 0x484d434eu);
+		put16(ntb + 4, 12u);
+		put16(ntb + 6, l->ntb_sequence++);
+		put16(ntb + 8, (unsigned)block);
+		put16(ntb + 10, 12u);
+		put32(ntb + 12, 0x00535049u);
+		put16(ntb + 16, 16u);            /* one datagram and the terminator */
+		put16(ntb + 18, 0u);
+		put16(ntb + 20, 28u);
+		put16(ntb + 22, (unsigned)n);
+		memcpy(ntb + 28, l->held[0], n);
+		if (block > l->in_wanted[0])
+			block = l->in_wanted[0];   /* a transfer too small takes what fits */
+		head[0] = EP_DATA_IN;
+		head[1] = STATUS_SUCCESS;
+		put16(head + 2, (unsigned)(block & 0xffffu));
+		put32(head + 4, 0u);
+		put16(head + 8, (unsigned)(block >> 16));
+		(void)send_packet(l, REDIR_BULK_PACKET, l->in_ids[0], head, size, ntb, block);
+		memmove(l->in_ids, l->in_ids + 1, --l->in_count * sizeof l->in_ids[0]);
+		memmove(l->in_wanted, l->in_wanted + 1, l->in_count * sizeof l->in_wanted[0]);
+		memmove(l->held, l->held + 1, --l->held_count * sizeof l->held[0]);
+		memmove(l->held_length, l->held_length + 1, l->held_count * sizeof l->held_length[0]);
+	}
+}
+
+/* One frame from the network: ARP for the guest answered, its IPv4 held
+ * for the guest while the bearer is up. */
+static void from_passt(session *l, const unsigned char *frame, size_t length)
+{
+	static const unsigned char guest[4] = { 10, 64, 64, 2 };
+
+	if (length < 14u)
+		return;
+	if (frame[12] == 0x08 && frame[13] == 0x06 && length >= 42u && get16(frame + 20) == 0x0100u &&
+	    memcmp(frame + 38, guest, 4u) == 0) {
+		unsigned char reply[42];
+
+		memcpy(gateway_mac, frame + 6, 6u);
+		memcpy(reply, frame + 6, 6u);
+		memcpy(reply + 6, bearer_mac, 6u);
+		memcpy(reply + 12, frame + 12, 8u);
+		reply[20] = 0x00;
+		reply[21] = 0x02;                /* a reply */
+		memcpy(reply + 22, bearer_mac, 6u);
+		memcpy(reply + 28, guest, 4u);
+		memcpy(reply + 32, frame + 22, 10u);
+		to_passt(reply, sizeof reply);
+		return;
+	}
+	if (frame[12] != 0x08 || frame[13] != 0x00 || !l->active)
+		return;
+	memcpy(gateway_mac, frame + 6, 6u);
+	if (l->held_count == 16u || length - 14u > sizeof l->held[0])
+		return;                          /* dropped, as a full queue drops */
+	memcpy(l->held[l->held_count], frame + 14, length - 14u);
+	l->held_length[l->held_count++] = length - 14u;
+	flush_in(l);
+}
+
+static void read_passt(session *l)
+{
+	ssize_t got = read(passt_fd, passt_in + passt_have, sizeof passt_in - passt_have);
+	size_t  at = 0u;
+
+	if (got <= 0) {
+		say("the bearer's network ended", got < 0 ? strerror(errno) : NULL);
+		close(passt_fd);
+		passt_fd = -1;
+		return;
+	}
+	passt_have += (size_t)got;
+	while (passt_have - at >= 4u) {
+		size_t n = (size_t)passt_in[at] << 24 | (size_t)passt_in[at + 1] << 16 |
+		           (size_t)passt_in[at + 2] << 8 | passt_in[at + 3];
+
+		if (n > 65536u) {
+			passt_have = at = 0u;
+			break;
+		}
+		if (passt_have - at < 4u + n)
+			break;
+		from_passt(l, passt_in + at + 4, n);
+		at += 4u + n;
+	}
+	memmove(passt_in, passt_in + at, passt_have - at);
+	passt_have -= at;
 }
 
 /* A session with qemu, to its end. */
@@ -791,9 +1015,20 @@ static void serve(int fd)
 		return;
 	}
 	for (;;) {
-		ssize_t got = read(fd, l.in + l.have, sizeof l.in - l.have);
-		size_t  at = 0u;
+		struct pollfd ready[2] = { { fd, POLLIN, 0 }, { passt_fd, POLLIN, 0 } };
+		ssize_t       got;
+		size_t        at = 0u;
 
+		if (poll(ready, passt_fd >= 0 ? 2u : 1u, -1) < 0) {
+			if (errno == EINTR)
+				continue;
+			return;
+		}
+		if (passt_fd >= 0 && ready[1].revents != 0)
+			read_passt(&l);
+		if (ready[0].revents == 0)
+			continue;
+		got = read(fd, l.in + l.have, sizeof l.in - l.have);
 		if (got < 0 && errno == EINTR)
 			continue;
 		if (got <= 0)
@@ -848,6 +1083,8 @@ int hull_modem_device(const char *path)
 		say(path, strerror(errno));
 		return 1;
 	}
+	if (start_passt() != 0)
+		say("the bearer has no network: passt could not be started", strerror(errno));
 	for (;;) {
 		struct pollfd ready = { listener, POLLIN, 0 };
 		struct stat   there;
@@ -866,5 +1103,9 @@ int hull_modem_device(const char *path)
 		close(fd);
 	}
 	close(listener);
+	if (passt_pid > 0) {
+		kill(passt_pid, SIGTERM);
+		waitpid(passt_pid, NULL, 0);
+	}
 	return 0;
 }
