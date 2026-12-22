@@ -243,6 +243,18 @@ main_window::~main_window()
 			r.run->kill();
 			r.run->waitForFinished(2000);
 		}
+	/* Every other process of the window's -- a plan, a segment's counters
+	 * read -- told nothing more before it goes: a QProcess killed in its
+	 * destructor still says it finished, and its handler would reach
+	 * widgets already gone, which quitting while the Network tab read a
+	 * segment did. */
+	for (QProcess *process : findChildren<QProcess *>(Qt::FindDirectChildrenOnly)) {
+		process->disconnect(this);
+		if (process->state() != QProcess::NotRunning) {
+			process->kill();
+			process->waitForFinished(2000);
+		}
+	}
 }
 
 /*
