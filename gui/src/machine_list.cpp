@@ -547,6 +547,11 @@ QString spec_text(const new_machine &machine, QString *why)
 		*why = QStringLiteral("a machine needs a source");
 		return QString();
 	}
+	if (!machine.board.isEmpty() &&
+	    (machine.backend != QStringLiteral("pc") || !word.match(machine.board).hasMatch())) {
+		*why = QStringLiteral("a board is a word, on the pc backend");
+		return QString();
+	}
 	if (!machine.backend.isEmpty() && !word.match(machine.backend).hasMatch()) {
 		*why = QStringLiteral("a backend is a word: ns, vm, emu, pc, dos, or an engine's name");
 		return QString();
@@ -631,6 +636,10 @@ QString spec_text(const new_machine &machine, QString *why)
 		text += QStringLiteral("  (tuning (apple2 (state \"./\")))\n");
 	} else if (is_pc_backend(machine.backend)) {
 		QString pc;
+
+		/* A board is its machine type, booted from its firmware. */
+		if (!machine.board.isEmpty())
+			pc += QStringLiteral(" (machine %1)").arg(machine.board);
 
 		/* What Windows 11 needs (section 5.0), the CPU's own and the
 		 * state where qemu runs it; VirtualBox's PC keeps its own. */

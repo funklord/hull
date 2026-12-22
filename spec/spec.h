@@ -79,6 +79,12 @@ int hull_spec_find(const hull_spec *spec, const hull_sexpr_form *record,
  * so that a test can hold Appendix J to the schema; NULL past the last. */
 const char *hull_spec_machine_key(unsigned index);
 
+/* The `index`th value a machine's key of choices takes, the key named by
+ * its path from the machine's top, "tuning.pc.machine"; NULL past the
+ * last, or where the path names no such key. So a frontend offers what
+ * the spec holds to, read one way. */
+const char *hull_spec_choice(const char *path, unsigned index);
+
 #ifdef __cplusplus
 }
 #endif

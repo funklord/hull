@@ -13,6 +13,7 @@
 
 #include "main_window.h"
 #include "askpass.h"
+#include "boards.h"
 #include "images_dialog.h"
 #include "pools_dialog.h"
 #include "parts_dialog.h"
@@ -658,8 +659,11 @@ void main_window::rebuild()
 		 * marks each machine running, paused or off. On a desktop: a
 		 * terminal's cell is worth more than a picture. */
 		if (!qApp->property("hull_tui").toBool()) {
+			/* An emulated board is the pc class's, known by its machine. */
+			const bool    emulated_board = is_board(spec_value(r.resolved, { QStringLiteral("tuning"), QStringLiteral("pc"),
+			                                                                QStringLiteral("machine") }));
 			const QString kind = backend.endsWith(QStringLiteral("(ns)"))     ? QStringLiteral("container") :
-			                     backend.endsWith(QStringLiteral("(hw)"))     ? QStringLiteral("board") :
+			                     backend.endsWith(QStringLiteral("(hw)")) || emulated_board ? QStringLiteral("board") :
 			                     backend.endsWith(QStringLiteral("(mobile)")) ? QStringLiteral("phone") :
 			                                                                    QStringLiteral("computer");
 
@@ -1393,7 +1397,17 @@ void main_window::show_details()
 	section("System");
 	line("Memory", value({ QStringLiteral("memory") }));
 	line("Processors", value({ QStringLiteral("cpus") }));
-	line("Chipset", value({ QStringLiteral("tuning"), QStringLiteral("pc"), QStringLiteral("machine") }));
+	/* A board's machine type is the board, with its chip; a PC's its
+	 * chipset. */
+	{
+		const QString machine = value({ QStringLiteral("tuning"), QStringLiteral("pc"), QStringLiteral("machine") });
+		const QString family = board_family(machine);
+
+		if (is_board(machine))
+			line("Board", family.isEmpty() ? machine : QStringLiteral("%1 (%2)").arg(machine, family));
+		else
+			line("Chipset", machine);
+	}
 	line("Firmware", value({ QStringLiteral("tuning"), QStringLiteral("pc"), QStringLiteral("firmware") }));
 	line("TPM", value({ QStringLiteral("tuning"), QStringLiteral("pc"), QStringLiteral("tpm") }));
 	/* An Apple II's model and cards, and the folders it reads its ROMs
@@ -1467,6 +1481,15 @@ void main_window::show_details()
 		const QStringList ports = spec_forms(spec, { QStringLiteral("ports") });
 		const QStringList segments = segments_in(spec);
 		const QStringList lines = names_in(spec, QStringLiteral("lines"));
+		/* A board's: the network its firmware joins, and the air its
+		 * radio is on. */
+		const QStringList wifi = { QStringLiteral("tuning"), QStringLiteral("pc"), QStringLiteral("wifi") };
+		const QString     ssid = value(wifi + QStringList{ QStringLiteral("ssid") });
+		const QString     wifi_shown = ssid.isEmpty() ? QString()
+		                               : value(wifi + QStringList{ QStringLiteral("password") }).isEmpty()
+		                                   ? tr("%1, open").arg(ssid)
+		                                   : tr("%1, WPA2").arg(ssid);
+		const QString     lora = value({ QStringLiteral("tuning"), QStringLiteral("pc"), QStringLiteral("lora") });
 		QStringList       shown;
 
 		for (const QString &p : ports) {
@@ -1478,13 +1501,29 @@ void main_window::show_details()
 			                                                          : QLatin1Char('/') + proto);
 		}
 		if (!network.isEmpty() || !nic.isEmpty() || !shown.isEmpty() || !segments.isEmpty() ||
-		    !lines.isEmpty()) {
+		    !lines.isEmpty() || !wifi_shown.isEmpty() || !lora.isEmpty()) {
 			section("Network");
 			line("Network", network);
 			line("Card", nic);
+			line("WiFi", wifi_shown);
+			line("LoRa air", lora);
 			line("Ports", shown.join(QStringLiteral(", ")));
 			line("Segments", segments.join(QStringLiteral(", ")));
 			line("Serial lines", lines.join(QStringLiteral(", ")));
+		}
+	}
+	/* A board's parts on its I2C bus, as Settings lists them. */
+	{
+		QStringList parts;
+
+		for (const QString &record :
+		     spec_forms(spec, { QStringLiteral("tuning"), QStringLiteral("pc"), QStringLiteral("i2c") }))
+			if (!board_part_line(record).isEmpty())
+				parts << board_part_line(record);
+		if (!parts.isEmpty()) {
+			section("Parts");
+			for (const QString &part : parts)
+				text += QStringLiteral("  %1\n").arg(part);
 		}
 	}
 	if (!r.accepted.isEmpty()) {

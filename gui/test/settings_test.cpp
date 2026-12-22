@@ -4,6 +4,7 @@
  * scratch directory the test writes its machines in. Run offscreen by
  * `make check-gui`. */
 
+#include "boards.h"
 #include "parts_dialog.h"
 #include "runs_dialog.h"
 #include "settings_dialog.h"
@@ -17,8 +18,11 @@
 #include <QFile>
 #include <QInputDialog>
 #include <QLabel>
+#include <QLineEdit>
 #include <QListWidget>
 #include <QPushButton>
+#include <QRegularExpression>
+#include <QProcess>
 #include <QSet>
 #include <QSettings>
 #include <QTimer>
@@ -148,6 +152,185 @@ int main(int argc, char **argv)
 		          written.contains(QStringLiteral("(slot4 mouse)")) &&
 		          written.contains(QStringLiteral("(tuning (apple2")),
 		      "a model and a card are written as (tuning (apple2 ...))", written);
+	}
+
+	/* The boards, the spec's: every one placed in a family, none a PC. */
+	{
+		const QStringList boards = board_names();
+		QStringList       unplaced;
+
+		check(boards.contains(QStringLiteral("arduino-uno")) && boards.contains(QStringLiteral("esp32-devkitc")) &&
+		          !boards.contains(QStringLiteral("pc")) && !boards.contains(QStringLiteral("q35")),
+		      "the boards are the spec's, a PC's chipsets not among them", boards.join(QLatin1Char(' ')));
+		for (const QString &b : boards)
+			if (board_family(b).isEmpty())
+				unplaced << b;
+		check(unplaced.isEmpty(), "every board has a family", unplaced.join(QLatin1Char(' ')));
+		check(is_board(QStringLiteral("linkit-smart-7688")) && !is_board(QStringLiteral("isapc")) &&
+		          !is_board(QString()),
+		      "is_board knows a board from a chipset");
+	}
+
+	/* A board: its board, firmware and network, none of what its engine
+	 * refuses -- memory, processors, a screen, disks, folders. */
+	{
+		write(dir, QStringLiteral("fw"), QStringLiteral("x"));
+		const QString text = QStringLiteral("(machine (backend pc) (source \"image:./fw.conf\") "
+		                                    "(tuning (pc (machine esp32-devkitc))))\n");
+		const QString path = write(dir, QStringLiteral("esp"), text);
+		settings_dialog     dialog(path, true, hull);
+		const QSet<QString> labels = offered(dialog);
+
+		check(dialog.usable(), "a board's file opens");
+		for (const char *want : { "Board", "Firmware", "Network card", "Network", "On disconnect", "WiFi network",
+		                          "WiFi password", "LoRa air", "On its I2C bus" })
+			check(labels.contains(QString::fromLatin1(want)), want, list(labels));
+		for (const char *refused : { "Memory", "Processors", "Command", "Screen", "3D", "Sound", "Chipset",
+		                             "Pointer", "Disks and discs", "Shared folders", "Serial lines", "SSH" })
+			check(!labels.contains(QString::fromLatin1(refused)), refused, list(labels));
+		QComboBox *board = field(dialog, QStringLiteral("Board"));
+		QComboBox *firmware = field(dialog, QStringLiteral("Firmware"));
+		check(board != nullptr && board->currentText() == QStringLiteral("esp32-devkitc") &&
+		          board->findText(QStringLiteral("Default")) < 0,
+		      "the board shown, with no Default to fall back on");
+		check(firmware != nullptr && firmware->currentText() == QStringLiteral("image:./fw.conf"),
+		      "the firmware shown as its source", firmware ? firmware->currentText() : QString());
+		dialog.accept();
+		check(read(path) == text, "an untouched OK writes nothing", read(path));
+	}
+	{
+		const QString path = write(dir, QStringLiteral("esp2"),
+		                           QStringLiteral("(machine (backend pc) (source \"image:./fw.conf\") "
+		                                          "(tuning (pc (machine esp32-devkitc))))\n"));
+		settings_dialog dialog(path, true, hull);
+		QComboBox      *board = field(dialog, QStringLiteral("Board"));
+
+		check(board != nullptr, "the board is a field");
+		if (board != nullptr) {
+			board->setCurrentIndex(board->findText(QStringLiteral("arduino-uno")));
+			dialog.accept();
+		}
+		check(read(path).contains(QStringLiteral("(machine arduino-uno)")) &&
+		          !read(path).contains(QStringLiteral("esp32-devkitc")),
+		      "another board written in its place", read(path));
+		settings_dialog again(path, true, hull);
+		check(!offered(again).contains(QStringLiteral("Network card")) &&
+		          !offered(again).contains(QStringLiteral("WiFi network")),
+		      "an Arduino is offered no ESP's network card or WiFi", list(offered(again)));
+	}
+
+	/* What a chip takes: an H2 no WiFi, parts or card; a C3 its radio
+	 * for a card, no Ethernet MAC and no LoRa. */
+	{
+		const QString h2 = write(dir, QStringLiteral("h2"),
+		                         QStringLiteral("(machine (backend pc) (source \"image:./fw.conf\") "
+		                                        "(tuning (pc (machine esp32-h2-devkitm-1))))\n"));
+		settings_dialog     on_h2(h2, true, hull);
+		const QSet<QString> h2_labels = offered(on_h2);
+
+		check(!h2_labels.contains(QStringLiteral("WiFi network")) && !h2_labels.contains(QStringLiteral("On its I2C bus")) &&
+		          !h2_labels.contains(QStringLiteral("Network card")) && !h2_labels.contains(QStringLiteral("LoRa air")) &&
+		          h2_labels.contains(QStringLiteral("Board")),
+		      "an H2 offered no WiFi, parts, card or LoRa", list(h2_labels));
+		const QString c3 = write(dir, QStringLiteral("c3"),
+		                         QStringLiteral("(machine (backend pc) (source \"image:./fw.conf\") "
+		                                        "(tuning (pc (machine xiao-esp32c3))))\n"));
+		settings_dialog on_c3(c3, true, hull);
+		QComboBox      *card = field(on_c3, QStringLiteral("Network card"));
+
+		check(card != nullptr && card->findText(QStringLiteral("wifi")) > 0 && card->findText(QStringLiteral("emac")) < 0 &&
+		          !offered(on_c3).contains(QStringLiteral("LoRa air")) && offered(on_c3).contains(QStringLiteral("On its I2C bus")),
+		      "a C3's card its radio alone, its parts offered, no LoRa", list(offered(on_c3)));
+	}
+
+	/* A board's WiFi, the network its firmware was written for. */
+	{
+		const QString path = write(dir, QStringLiteral("esp4"),
+		                           QStringLiteral("(machine (backend pc) (source \"image:./fw.conf\") "
+		                                          "(tuning (pc (machine esp32-c3-devkitm-1))))\n"));
+		settings_dialog dialog(path, true, hull);
+		QComboBox      *ssid = field(dialog, QStringLiteral("WiFi network"));
+		QComboBox      *password = field(dialog, QStringLiteral("WiFi password"));
+
+		check(ssid != nullptr && password != nullptr, "a C3 has WiFi's two fields");
+		if (ssid != nullptr && password != nullptr) {
+			ssid->setEditText(QStringLiteral("lab"));
+			password->setEditText(QStringLiteral("secret12"));
+			dialog.accept();
+		}
+		check(read(path).contains(QStringLiteral("(wifi (ssid \"lab\") (password \"secret12\"))")) &&
+		          dialog.result() == QDialog::Accepted,
+		      "its network and password written as (wifi ...), the planner taking them", read(path));
+	}
+
+	/* A board's parts: listed from the file, one added by Add Part, one
+	 * removed, the rest of (tuning (pc ...)) kept. */
+	{
+		const QString path = write(dir, QStringLiteral("esp3"),
+		                           QStringLiteral("(machine (backend pc) (source \"image:./fw.conf\")\n"
+		                                          "  (tuning (pc (machine esp32-devkitc)\n"
+		                                          "    (i2c (device (type sht31) (address \"0x45\") (name outdoor))\n"
+		                                          "      (device (type ssd1306))))))\n"));
+		settings_dialog dialog(path, true, hull);
+		QListWidget    *parts = nullptr;
+
+		for (QListWidget *l : dialog.findChildren<QListWidget *>())
+			if (l->accessibleName() == QStringLiteral("On its I2C bus"))
+				parts = l;
+		check(parts != nullptr && parts->count() == 2 &&
+		          parts->item(0)->text() == QStringLiteral("outdoor: sht31 at 0x45") &&
+		          parts->item(1)->text() == QStringLiteral("ssd1306"),
+		      "a board's parts listed, by name, kind and address",
+		      parts == nullptr ? QString() : QString::number(parts->count()));
+		if (parts != nullptr && parts->count() == 2) {
+			QTimer::singleShot(100, &dialog, [] {
+				for (QWidget *w : QApplication::topLevelWidgets()) {
+					auto *asked = qobject_cast<QDialog *>(w);
+
+					if (asked == nullptr || !asked->isVisible() || asked->windowTitle() != QStringLiteral("Add Part"))
+						continue;
+					auto *kind = asked->findChild<QComboBox *>();
+					const QList<QLineEdit *> edits = asked->findChildren<QLineEdit *>();
+
+					if (kind != nullptr && edits.size() == 3) {
+						kind->setCurrentIndex(kind->findText(QStringLiteral("bme280")));
+						edits[0]->setText(QStringLiteral("0x76"));
+						edits[1]->setText(QStringLiteral("indoor"));
+						edits[2]->setText(QStringLiteral("gpio21-22"));
+					}
+					asked->accept();
+				}
+			});
+			for (QPushButton *b : dialog.findChildren<QPushButton *>())
+				if (b->text() == QStringLiteral("Add &Part..."))
+					b->click();
+			check(parts->count() == 3 &&
+			          parts->item(2)->text() == QStringLiteral("indoor: bme280 at 0x76 on gpio21-22"),
+			      "a part added through its dialog", parts->count() == 3 ? parts->item(2)->text() : QString());
+			delete parts->item(1);
+			dialog.accept();
+		}
+		const QString written = read(path);
+
+		check(written.contains(QStringLiteral("(device (type sht31) (address \"0x45\") (name outdoor))")) &&
+		          written.contains(QStringLiteral("(device (type bme280) (address \"0x76\") (name indoor) (bus \"gpio21-22\"))")) &&
+		          !written.contains(QStringLiteral("ssd1306")) && written.contains(QStringLiteral("(machine esp32-devkitc)")),
+		      "one part removed, one added, the board kept", written);
+		/* The list a record a line, as written: the planner's resolved
+		 * machine is still one line, its parts in it, as the window
+		 * reads it. */
+		QProcess plan;
+
+		plan.setWorkingDirectory(dir);
+		plan.start(hull, { QStringLiteral("plan"), QStringLiteral("--resolved"), QStringLiteral("-f"), path });
+		plan.waitForFinished(30000);
+		const QStringList resolved = QString::fromUtf8(plan.readAllStandardOutput())
+		                                 .split(QLatin1Char('\n'))
+		                                 .filter(QRegularExpression(QStringLiteral("^\\(machine ")));
+
+		check(resolved.size() == 1 && resolved.first().contains(QStringLiteral("(name indoor) (bus \"gpio21-22\"))")) &&
+		          resolved.first().endsWith(QLatin1Char(')')),
+		      "the resolved machine one line, its parts in it", resolved.join(QStringLiteral(" || ")));
 	}
 
 	/* A NES: its command, the ROM and hull-nes's flags, and its window. */

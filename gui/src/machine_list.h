@@ -132,6 +132,9 @@ struct new_machine {
 	 * Windows 8 to 11 -- q35, UEFI with Secure Boot and a TPM, its state
 	 * kept, as hull setup windows writes it -- or "" for the plain PC. */
 	QString     guest;
+	/* A microcontroller board's name, (tuning (pc (machine BOARD))), on
+	 * the pc backend, `source` its firmware's image: (boards.h). */
+	QString     board;
 };
 
 /* Whether the disc image at `path` is a Windows installer of 8 or later,

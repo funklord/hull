@@ -42,7 +42,7 @@ PKGCONFIG += alsa
 QT += openglwidgets
 
 ROOT = $$PWD/..
-INCLUDEPATH += $$ROOT/core $$ROOT/agent $$ROOT/sexpr $$ROOT/cli $$HULL_BUILD/gen $$SITU_RUNTIME
+INCLUDEPATH += $$ROOT/core $$ROOT/agent $$ROOT/sexpr $$ROOT/spec $$ROOT/cli $$HULL_BUILD/gen $$SITU_RUNTIME
 LIBS += $$HULL_BUILD/libhull_client.a
 # zlib: a zipped game read and unzipped (src/game_info.cpp).
 LIBS += -lz
@@ -95,6 +95,7 @@ SOURCES += \
 	src/screen_window.cpp \
 	src/dmabuf_view.cpp \
 	src/icons.cpp \
+	src/boards.cpp \
 	src/phone_view.cpp \
 	src/play_view.cpp \
 	src/vnc_view.cpp
@@ -116,6 +117,7 @@ HEADERS += \
 	src/screen_window.h \
 	src/dmabuf_view.h \
 	src/icons.h \
+	src/boards.h \
 	src/phone_view.h \
 	src/play_view.h \
 	src/raster_base.h \

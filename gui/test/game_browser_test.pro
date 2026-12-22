@@ -16,13 +16,14 @@ QMAKE_CXXFLAGS_RELEASE -= -O2
 QMAKE_CXXFLAGS_RELEASE += -Os
 QMAKE_CXXFLAGS += -ffunction-sections -fdata-sections -Wall -Wextra
 QMAKE_LFLAGS += -Wl,--gc-sections
-INCLUDEPATH += $$PWD/../src
+INCLUDEPATH += $$PWD/../src $$PWD/../../spec $$PWD/../../sexpr
 
 SOURCES += game_browser_test.cpp ../src/game_browser.cpp ../src/game_info.cpp ../src/icons.cpp \
-           ../src/new_machine_dialog.cpp ../src/machine_list.cpp
+           ../src/new_machine_dialog.cpp ../src/machine_list.cpp ../src/boards.cpp
 HEADERS += ../src/game_browser.h ../src/game_info.h ../src/icons.h ../src/new_machine_dialog.h \
-           ../src/machine_list.h
-LIBS += -lz
+           ../src/machine_list.h ../src/boards.h
+# The boards are the spec's (boards.h), read from hull's own library.
+LIBS += $$HULL_BUILD/libhull_client.a -lz
 
 # The headers the compiler reads are the ones an object depends on: qmake's
 # own scan looks one directory too high first, and took a sibling checkout's

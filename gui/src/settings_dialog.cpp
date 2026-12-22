@@ -25,6 +25,8 @@
 #include <QTabWidget>
 #include <QVBoxLayout>
 
+#include "boards.h"
+#include "spec.h"
 #include "game_browser.h"
 #include "game_info.h"
 #include "icons.h"
@@ -68,7 +70,7 @@ settings_dialog::settings_dialog(const QString &file_path, bool pc, const QStrin
 	setLayout(layout);
 	/* VirtualBox's pages, in its order; those a machine has nothing on
 	 * are taken out once filled. */
-	for (const char *title : { "System", "Display", "Storage", "Audio", "Network", "Serial Ports",
+	for (const char *title : { "System", "Display", "Storage", "Audio", "Network", "Parts", "Serial Ports",
 	                           "Shared Folders" })
 		page(QString::fromLatin1(title));
 	/* What the machine is decides what it takes, as the engines declare:
@@ -84,9 +86,79 @@ settings_dialog::settings_dialog(const QString &file_path, bool pc, const QStrin
 	const bool    played = apple2 || nes;
 	const bool    vm = backend == QStringLiteral("vm") || backend == QStringLiteral("emu") ||
 	                   backend == QStringLiteral("qemu");
+	/* A microcontroller board, on the pc backend: it boots its firmware
+	 * and takes no memory, processors, screen, sound, disks or folders,
+	 * which its engine refuses (project.md, Microcontroller boards). */
+	const QString board_name = spec_value(text, { QStringLiteral("tuning"), QStringLiteral("pc"),
+	                                              QStringLiteral("machine") });
+	const bool    board = pc && is_board(board_name);
 
 	page(QStringLiteral("System"));
-	if (!played) {
+	if (board) {
+		/* Its board, another of the spec's; its firmware, the image it
+		 * boots, which a source must be. */
+		add(tr("Boa&rd:"), { QStringLiteral("tuning"), QStringLiteral("pc"), QStringLiteral("machine") },
+		    board_names(), false, false);
+		fields.last().box->removeItem(0);
+		for (int i = 0; i < fields.last().box->count(); i++) {
+			const QString family = board_family(fields.last().box->itemText(i));
+
+			if (!family.isEmpty())
+				fields.last().box->setItemData(i, family, Qt::ToolTipRole);
+		}
+		add(tr("Firmwar&e:"), { QStringLiteral("source") }, {}, true, true);
+		fields.last().box->removeItem(0);
+		fields.last().box->setToolTip(tr("image:FILE, the firmware it boots: an ELF, a hex file, or "
+		                                 "an ESP32's whole flash image"));
+		/* An ESP's other ways to a network beside open_eth, the
+		 * emulator's own: its radio, and an ESP32's Synopsys MAC. */
+		if (!board_cards(board_name).isEmpty()) {
+			page(QStringLiteral("Network"));
+			add(tr("Network &card:"), { QStringLiteral("tuning"), QStringLiteral("pc"), QStringLiteral("nic") },
+			    board_cards(board_name), false, false);
+			fields.last().box->setToolTip(tr("Default: open_eth, the emulator's own; wifi: an access "
+			                                 "point beside the chip; emac: its own Ethernet MAC"));
+			page(QStringLiteral("System"));
+		}
+		if (board_family(board_name) == QStringLiteral("ESP32") || board_family(board_name) == QStringLiteral("ESP32-S3")) {
+			page(QStringLiteral("Network"));
+			/* The air a LoRa radio's frames go on, the ESP32 and S3
+			 * boards with one; the planner refuses it on the others. */
+			add(tr("&LoRa air:"), { QStringLiteral("tuning"), QStringLiteral("pc"), QStringLiteral("lora") }, {},
+			    true, true);
+			fields.last().box->setToolTip(tr("The name of the air its radio is on: every board on the same "
+			                                 "air hears it, as on one frequency"));
+			page(QStringLiteral("System"));
+		}
+		/* The network firmware has written into it, an access point of
+		 * that name beside the chip, WPA2's where it has a password. */
+		if (board_has_wifi(board_name)) {
+			const QStringList wifi = { QStringLiteral("tuning"), QStringLiteral("pc"), QStringLiteral("wifi") };
+
+			page(QStringLiteral("Network"));
+			add(tr("Wi&Fi network:"), wifi + QStringList{ QStringLiteral("ssid") }, {}, true, true);
+			fields.last().box->setToolTip(tr("The network the firmware joins, as written into it: an "
+			                                 "access point of that name is put beside the chip"));
+			add(tr("WiFi &password:"), wifi + QStringList{ QStringLiteral("password") }, {}, true, true);
+			fields.last().box->setToolTip(tr("WPA2-Personal's, where the network has one; Default, an "
+			                                 "open network"));
+			page(QStringLiteral("System"));
+		}
+		/* What is on its I2C bus -- a sensor, a clock, an EEPROM, the
+		 * OLED -- which Board Parts shows and sets while it runs; on the
+		 * chips whose bus hull models. */
+		if (board_has_wifi(board_name)) {
+			auto *add_part_button = new QPushButton(tr("Add &Part..."));
+
+			page(QStringLiteral("Parts"));
+			parts = record_list(tr("On its I2C bus:"),
+			                    { QStringLiteral("tuning"), QStringLiteral("pc"), QStringLiteral("i2c") },
+			                    board_part_line, { add_part_button });
+			connect(add_part_button, &QPushButton::clicked, this, &settings_dialog::add_part);
+			page(QStringLiteral("System"));
+		}
+	}
+	if (!played && !board) {
 		add(QStringLiteral("&Memory:"), { QStringLiteral("memory") },
 		    { QStringLiteral("256M"), QStringLiteral("512M"), QStringLiteral("1G"), QStringLiteral("2G"),
 		      QStringLiteral("4G"), QStringLiteral("8G"), QStringLiteral("16G") },
@@ -171,11 +243,12 @@ settings_dialog::settings_dialog(const QString &file_path, bool pc, const QStrin
 	}
 	page(QStringLiteral("Display"));
 	/* A NES's and an Apple II's screen is their program's window, the
-	 * view hull-gui shows being the same program's. */
-	add(QStringLiteral("&Screen:"), { QStringLiteral("display") },
-	    played ? QStringList{ QStringLiteral("window") }
-	           : QStringList{ QStringLiteral("window"), QStringLiteral("vnc"), QStringLiteral("local") },
-	    false, false);
+	 * view hull-gui shows being the same program's. A board has none. */
+	if (!board)
+		add(QStringLiteral("&Screen:"), { QStringLiteral("display") },
+		    played ? QStringList{ QStringLiteral("window") }
+		           : QStringList{ QStringLiteral("window"), QStringLiteral("vnc"), QStringLiteral("local") },
+		    false, false);
 	/* 3D, as New offers it: a vm's or emu's by qemu's own tuning, a
 	 * PC's by its own; a vm's sound, a PC's card being below. */
 	if (vm) {
@@ -279,7 +352,7 @@ settings_dialog::settings_dialog(const QString &file_path, bool pc, const QStrin
 		add(QStringLiteral("&Acceleration:"), mobile + QStringList{ QStringLiteral("accel") },
 		    { QStringLiteral("auto"), QStringLiteral("kvm"), QStringLiteral("tcg") }, false, false);
 	}
-	if (pc) {
+	if (pc && !board) {
 		page(QStringLiteral("Network"));
 		add(QStringLiteral("Network &card:"),
 		    { QStringLiteral("tuning"), QStringLiteral("pc"), QStringLiteral("nic") },
@@ -304,11 +377,8 @@ settings_dialog::settings_dialog(const QString &file_path, bool pc, const QStrin
 		/* A PC's System and Display pages, as VirtualBox's: its chipset,
 		 * firmware, TPM and graphics. A board's or a Mac's machine is its
 		 * own word, which a chipset list would only offer to replace. */
-		const QString board = spec_value(text, { QStringLiteral("tuning"), QStringLiteral("pc"),
-		                                         QStringLiteral("machine") });
-
-		if (board.isEmpty() || board == QStringLiteral("pc") || board == QStringLiteral("q35") ||
-		    board == QStringLiteral("isapc")) {
+		if (board_name.isEmpty() || board_name == QStringLiteral("pc") ||
+		    board_name == QStringLiteral("q35") || board_name == QStringLiteral("isapc")) {
 			add(QStringLiteral("C&hipset:"),
 			    { QStringLiteral("tuning"), QStringLiteral("pc"), QStringLiteral("machine") },
 			    { QStringLiteral("pc"), QStringLiteral("q35"), QStringLiteral("isapc") }, false,
@@ -442,7 +512,7 @@ settings_dialog::settings_dialog(const QString &file_path, bool pc, const QStrin
 	/* VirtualBox's Serial Ports: each a line of hull's, by its name, at
 	 * the port given or the lowest free -- a vm's, a PC's and a DOS
 	 * PC's, the machines whose engines put a UART on one. */
-	if (vm || pc || dos) {
+	if (vm || (pc && !board) || dos) {
 		auto *add_line_button = new QPushButton(QStringLiteral("Add &Line..."));
 
 		page(QStringLiteral("Serial Ports"));
@@ -461,7 +531,7 @@ settings_dialog::settings_dialog(const QString &file_path, bool pc, const QStrin
 		                    { add_line_button }, true);
 		connect(add_line_button, &QPushButton::clicked, this, &settings_dialog::add_line);
 	}
-	if (!played) {
+	if (!played && !board) {
 		auto *add_folder_button = new QPushButton(QStringLiteral("Add &Folder..."));
 
 		page(QStringLiteral("Shared Folders"));
@@ -486,7 +556,7 @@ settings_dialog::settings_dialog(const QString &file_path, bool pc, const QStrin
 	}
 	/* SSH last on System, after a PC's own fields, whose order is
 	 * VirtualBox's. */
-	if (!dos && !phone) {
+	if (!dos && !phone && !board) {
 		page(QStringLiteral("System"));
 		add(QStringLiteral("&SSH:"), { QStringLiteral("ssh") },
 		    linux_machine ? QStringList{ QStringLiteral("true"), QStringLiteral("false"), QStringLiteral("dropbear") }
@@ -572,14 +642,14 @@ void settings_dialog::add(const QString &label, const QStringList &path, const Q
 	fields.append(f);
 }
 
-QListWidget *settings_dialog::record_list(const QString &label, const QString &key,
+QListWidget *settings_dialog::record_list(const QString &label, const QStringList &path,
                                           const std::function<QString(const QString &)> &describe,
                                           const QList<QPushButton *> &adds, bool atoms)
 {
 	auto *list = new QListWidget;
 	auto *row = new QHBoxLayout;
 	auto *remove = new QPushButton(QStringLiteral("&Remove"));
-	const QStringList was = spec_forms(text, { key }, atoms);
+	const QStringList was = spec_forms(text, path, atoms);
 
 	for (const QString &record : was) {
 		const QString shown = describe(record);
@@ -595,7 +665,7 @@ QListWidget *settings_dialog::record_list(const QString &label, const QString &k
 	connect(remove, &QPushButton::clicked, this, [list]() { delete list->currentItem(); });
 	form->addRow(label, list);
 	form->addRow(QString(), row);
-	lists.append({ key, list, was });
+	lists.append({ path, list, was });
 	return list;
 }
 
@@ -754,6 +824,65 @@ void settings_dialog::add_port()
 		return;
 	add_record(ports, QStringLiteral("(port (host %1) (guest %2))").arg(host_port).arg(guest_port),
 	           QStringLiteral("%1 on the machine's address to %2 in it").arg(host_port).arg(guest_port));
+}
+
+/* A part on a board's bus: its kind, the spec's; and where wanted its
+ * address, a name to set it by, and the bus, the first controller's by
+ * default. What the board takes is the planner's to say, on OK. */
+void settings_dialog::add_part()
+{
+	static const QRegularExpression address_form(QStringLiteral("^0x[0-7][0-9a-fA-F]$"));
+	static const QRegularExpression name_form(QStringLiteral("^[a-z][a-z0-9_-]*$"));
+	static const QRegularExpression bus_form(QStringLiteral("^(i2c[01]|gpio[0-9]{1,2}-[0-9]{1,2})$"));
+	QDialog                         ask(this);
+	auto                           *rows = new QFormLayout;
+	auto                           *kind = new QComboBox;
+	auto                           *address = new QLineEdit;
+	auto                           *name = new QLineEdit;
+	auto                           *bus = new QLineEdit;
+	auto *buttons = new QDialogButtonBox(QDialogButtonBox::Ok | QDialogButtonBox::Cancel);
+
+	ask.setWindowTitle(tr("Add Part"));
+	for (unsigned i = 0u; hull_spec_choice("tuning.pc.i2c.type", i) != nullptr; i++)
+		kind->addItem(QString::fromLatin1(hull_spec_choice("tuning.pc.i2c.type", i)));
+	address->setPlaceholderText(tr("the part's own, or 0x45"));
+	name->setPlaceholderText(tr("to set it by, as outdoor"));
+	bus->setPlaceholderText(tr("i2c0, i2c1, or gpio21-22: data, then clock"));
+	rows->addRow(tr("&Kind:"), kind);
+	rows->addRow(tr("&Address:"), address);
+	rows->addRow(tr("&Name:"), name);
+	rows->addRow(tr("&Bus:"), bus);
+	rows->addRow(buttons);
+	ask.setLayout(rows);
+	connect(buttons, &QDialogButtonBox::accepted, &ask, &QDialog::accept);
+	connect(buttons, &QDialogButtonBox::rejected, &ask, &QDialog::reject);
+	if (ask.exec() != QDialog::Accepted)
+		return;
+	const QString at = address->text().trimmed();
+	const QString called = name->text().trimmed();
+	const QString on = bus->text().trimmed();
+
+	if ((!at.isEmpty() && !address_form.match(at).hasMatch()) ||
+	    (!called.isEmpty() && !name_form.match(called).hasMatch()) ||
+	    (!on.isEmpty() && !bus_form.match(on).hasMatch())) {
+		error->setText(tr("A part's address is 0x08 to 0x77, its name a word, its bus i2c0, i2c1 or "
+		                  "gpioSDA-SCL"));
+		return;
+	}
+	QString record = QStringLiteral("(device (type %1)").arg(kind->currentText());
+	QString shown = called.isEmpty() ? kind->currentText() : QStringLiteral("%1: %2").arg(called, kind->currentText());
+
+	if (!at.isEmpty()) {
+		record += QStringLiteral(" (address \"%1\")").arg(at);
+		shown += tr(" at %1").arg(at);
+	}
+	if (!called.isEmpty())
+		record += QStringLiteral(" (name %1)").arg(called);
+	if (!on.isEmpty()) {
+		record += QStringLiteral(" (bus \"%1\")").arg(on);
+		shown += tr(" on %1").arg(on);
+	}
+	add_record(parts, record + QLatin1Char(')'), shown);
 }
 
 /* A folder of the host's at a path in the machine, as VirtualBox's Shared
@@ -960,7 +1089,7 @@ void settings_dialog::accept()
 		for (int i = 0; i < r.list->count(); i++)
 			now << r.list->item(i)->data(Qt::UserRole).toString();
 		if (now != r.was)
-			changed = spec_with(changed, { r.key }, now.join(QStringLiteral("\n    ")), &problem);
+			changed = spec_with(changed, r.path, now.join(QStringLiteral("\n    ")), &problem);
 	}
 	/* A game changed: in the machine's own ./game where it keeps its game
 	 * there (New's way) or the game is zipped, which hull's programs do

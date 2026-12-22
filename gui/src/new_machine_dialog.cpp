@@ -28,6 +28,7 @@
 
 #include <memory>
 
+#include "boards.h"
 #include "game_browser.h"
 #include "game_info.h"
 #include "icons.h"
@@ -157,6 +158,9 @@ new_machine_dialog::new_machine_dialog(const QString &hull_path, const QStringLi
 		{ "nes", "a NES game, chosen below" },
 		{ "genesis", "a Mega Drive, 32X or Mega CD game, chosen below" },
 		{ "apple2", "an Apple II, from its disk image, with your own ROM dumps" },
+		/* Not a word of the file's: a board is the pc backend booted
+		 * from its firmware, (tuning (pc (machine BOARD))). */
+		{ "board", "a microcontroller board, from its firmware: an ESP32, an Arduino, an STM32..." },
 	};
 	for (const auto &pair : backends)
 		backend->addItem(QStringLiteral("%1: %2").arg(QString::fromLatin1(pair[0]), QString::fromLatin1(pair[1])),
@@ -265,6 +269,49 @@ new_machine_dialog::new_machine_dialog(const QString &hull_path, const QStringLi
 				folder->setText(machines_home() + QLatin1Char('/') + name->text());
 		}
 	});
+	/* A board, each with its chip, and the firmware it boots: an ELF, a
+	 * hex file or an ESP32's whole flash image, as the board takes. */
+	board = new QComboBox;
+	for (const QString &each : board_names()) {
+		const QString family = board_family(each);
+
+		board->addItem(family.isEmpty() ? each : QStringLiteral("%1 (%2)").arg(each, family), each);
+	}
+	board->setToolTip(tr("The board emulated: its chip, its flash and the parts hull models of it"));
+	firmware = new QLineEdit;
+	firmware->setPlaceholderText(tr("its firmware: an ELF, a hex file, or an ESP32's whole flash image"));
+	firmware_row = new QWidget;
+	{
+		auto *row = new QHBoxLayout(firmware_row);
+
+		row->setContentsMargins(0, 0, 0, 0);
+		row->addWidget(firmware, 1);
+		/* None of one's own: MicroPython's, which hull fetches for the
+		 * ESP32, S3, C3 and C6, to make a board with at once. */
+		micropython = new QPushButton(tr("Micro&Python"));
+		micropython->setToolTip(tr("Fetch MicroPython for this board's chip and boot it: "
+		                           "hull esp fetch micropython CHIP"));
+		connect(micropython, &QPushButton::clicked, this, &new_machine_dialog::fetch_micropython);
+		row->addWidget(micropython);
+		auto offer = [this]() {
+			micropython->setVisible(!board_micropython_chip(board->currentData().toString()).isEmpty());
+		};
+		connect(board, &QComboBox::currentIndexChanged, this, offer);
+		offer();
+		if (QGuiApplication::platformName() != QStringLiteral("offscreen")) {
+			auto *browse = new QPushButton(QStringLiteral("Bro&wse..."));
+
+			connect(browse, &QPushButton::clicked, this, [this]() {
+				const QString chosen = QFileDialog::getOpenFileName(
+				    this, tr("Firmware"), QDir::homePath(),
+				    tr("Firmware (*.elf *.hex *.ihx *.bin *.fw);;All files (*)"));
+
+				if (!chosen.isEmpty())
+					firmware->setText(chosen);
+			});
+			row->addWidget(browse);
+		}
+	}
 	/* An Apple II's floppy, chosen as the installer is. */
 	floppy = new QLineEdit;
 	floppy->setPlaceholderText(QStringLiteral("a disk image, .dsk .do .po .nib .woz, for drive 1"));
@@ -367,6 +414,9 @@ new_machine_dialog::new_machine_dialog(const QString &hull_path, const QStringLi
 	qobject_cast<QLabel *>(form->labelForField(game_row))->setBuddy(game);
 	form->addRow(QString(), game_about);
 	form->addRow(QString(), copy_game);
+	form->addRow(tr("Boa&rd:"), board);
+	form->addRow(tr("Firmwar&e:"), firmware_row);
+	qobject_cast<QLabel *>(form->labelForField(firmware_row))->setBuddy(firmware);
 	form->addRow(QStringLiteral("Flopp&y:"), floppy_row);
 	qobject_cast<QLabel *>(form->labelForField(floppy_row))->setBuddy(floppy);
 	form->addRow(QStringLiteral("&Guest:"), guest);
@@ -394,6 +444,14 @@ new_machine_dialog::new_machine_dialog(const QString &hull_path, const QStringLi
 		const bool apple = backend->currentData().toString() == QStringLiteral("apple2");
 
 		form->setRowVisible(floppy_row, apple);
+		/* A board boots its firmware, and has no command, memory,
+		 * processors, screen, sound, overlay or agent of the file's. */
+		const bool is_board_chosen = backend->currentData().toString() == QStringLiteral("board");
+
+		form->setRowVisible(board, is_board_chosen);
+		form->setRowVisible(firmware_row, is_board_chosen);
+		if (is_board_chosen)
+			form->setRowVisible(source, false);
 		/* A console's game its own row, its folder and file name made
 		 * from it: no source or command to type. */
 		form->setRowVisible(game_row, nes);
@@ -401,7 +459,7 @@ new_machine_dialog::new_machine_dialog(const QString &hull_path, const QStringLi
 		form->setRowVisible(copy_game, nes);
 		if (nes)
 			form->setRowVisible(source, false);
-		form->setRowVisible(command, !pc && !apple && !nes);
+		form->setRowVisible(command, !pc && !apple && !nes && !is_board_chosen);
 		form->setRowVisible(overlay, !pc && !nes && !apple &&
 		                             backend->currentData().toString() != QStringLiteral("mobile"));
 		form->setRowVisible(ssh, !pc && backend->currentData().toString() != QStringLiteral("mobile"));
@@ -427,8 +485,15 @@ new_machine_dialog::new_machine_dialog(const QString &hull_path, const QStringLi
 		form->setRowVisible(account, taken && windows);
 		form->setRowVisible(drivers, taken && windows);
 		form->setRowVisible(disk, pc && !taken);
-		form->setRowVisible(memory, !taken && !nes && !apple);
-		form->setRowVisible(cpus, !taken && !nes && !apple);
+		form->setRowVisible(memory, !taken && !nes && !apple && !is_board_chosen);
+		form->setRowVisible(cpus, !taken && !nes && !apple && !is_board_chosen);
+		form->setRowVisible(screen, !is_board_chosen);
+		if (is_board_chosen) {
+			form->setRowVisible(gpu, false);
+			form->setRowVisible(sound, false);
+			form->setRowVisible(overlay, false);
+			form->setRowVisible(ssh, false);
+		}
 		/* An installer is watched: a PC is shown, here, unless told. */
 		if (pc && screen->currentData().toString().isEmpty())
 			screen->setCurrentIndex(screen->findData(QStringLiteral("local")));
@@ -514,12 +579,15 @@ new_machine_dialog::new_machine_dialog(const QString &hull_path, const QStringLi
 		                    backend->currentData().toString() == QStringLiteral("genesis") ||
 		                    backend->currentData().toString() == QStringLiteral("apple2");
 
-		form->setRowVisible(gpu, !phone && !played);
-		form->setRowVisible(sound, !phone && !played);
+		/* Nor a board, which boots its firmware alone. */
+		const bool board_chosen = backend->currentData().toString() == QStringLiteral("board");
+
+		form->setRowVisible(gpu, !phone && !played && !board_chosen);
+		form->setRowVisible(sound, !phone && !played && !board_chosen);
 		const bool pc = is_pc_backend(backend->currentData().toString());
 
-		form->setRowVisible(overlay, !phone && !pc && !played);
-		form->setRowVisible(ssh, !phone && !pc);
+		form->setRowVisible(overlay, !phone && !pc && !played && !board_chosen);
+		form->setRowVisible(ssh, !phone && !pc && !board_chosen);
 		ssh->setText(played ? tr("&SSH into it: `ssh NAME.hull` plays it on a terminal")
 		                    : QStringLiteral("&SSH into it (hull ssh)"));
 		if (phone) {
@@ -543,6 +611,44 @@ new_machine_dialog::new_machine_dialog(const QString &hull_path, const QStringLi
 	layout->addLayout(form);
 	layout->addWidget(problem);
 	layout->addWidget(buttons);
+}
+
+void new_machine_dialog::fetch_micropython()
+{
+	const QString   chip = board_micropython_chip(board->currentData().toString());
+	QProcess        fetch;
+	QProgressDialog progress(tr("Fetching MicroPython for the %1...").arg(chip), tr("Cancel"), 0, 0, this);
+	QEventLoop      wait;
+
+	if (chip.isEmpty())
+		return;
+	problem->clear();
+	progress.setWindowTitle(tr("MicroPython"));
+	progress.setWindowModality(Qt::WindowModal);
+	progress.setMinimumDuration(0);
+	fetch.setStandardInputFile(QProcess::nullDevice());
+	connect(&fetch, &QProcess::finished, &wait, &QEventLoop::quit);
+	connect(&fetch, &QProcess::errorOccurred, &wait, &QEventLoop::quit);
+	connect(&progress, &QProgressDialog::canceled, &fetch, &QProcess::kill);
+	fetch.start(hull, { QStringLiteral("esp"), QStringLiteral("fetch"), QStringLiteral("micropython"), chip });
+	if (fetch.state() != QProcess::NotRunning)
+		wait.exec();
+	progress.reset();
+	/* Its image's path the last line of its output; why it failed its
+	 * errors' last. */
+	const QString said = QString::fromUtf8(fetch.readAllStandardOutput()).trimmed().section(QLatin1Char('\n'), -1);
+
+	if (fetch.exitStatus() != QProcess::NormalExit || fetch.exitCode() != 0 || !QFileInfo(said).isFile()) {
+		problem->setText(tr("hull esp fetch micropython %1 failed: %2")
+		                     .arg(chip, QString::fromUtf8(fetch.readAllStandardError()).trimmed().section(QLatin1Char('\n'), -1)));
+		return;
+	}
+	firmware->setText(said);
+	if (!name->isModified() && name->text().trimmed().isEmpty()) {
+		name->setText(QStringLiteral("micropython"));
+		if (!folder->isModified())
+			folder->setText(machines_home() + QStringLiteral("/micropython"));
+	}
 }
 
 bool new_machine_dialog::pull(const QString &image)
@@ -670,6 +776,60 @@ void new_machine_dialog::accept()
 	}
 	machine.source = source->currentText().trimmed();
 	machine.backend = backend->currentData().toString();
+	if (machine.backend == QStringLiteral("board")) {
+		/* Its hidden rows, whatever was in them before a board was
+		 * chosen: it boots its firmware and nothing else of the file's. */
+		const QString chosen = firmware->text().trimmed();
+
+		if (chosen.isEmpty()) {
+			problem->setText(tr("Choose the firmware it boots"));
+			firmware->setFocus();
+			return;
+		}
+		if (!QFileInfo(chosen).isFile()) {
+			problem->setText(QStringLiteral("%1: no such file").arg(chosen));
+			return;
+		}
+		machine.backend = QStringLiteral("pc");
+		machine.board = board->currentData().toString();
+		machine.source = QStringLiteral("image:") + QFileInfo(chosen).absoluteFilePath();
+		machine.hostname = name->text().trimmed();
+		QString text = spec_text(machine, &why);
+
+		if (text.isEmpty()) {
+			problem->setText(why);
+			return;
+		}
+		if (QFileInfo::exists(path)) {
+			problem->setText(QStringLiteral("%1 is there already").arg(path));
+			return;
+		}
+		if (!QDir().mkpath(dir)) {
+			problem->setText(QStringLiteral("%1 could not be made").arg(dir));
+			return;
+		}
+		bool              asked = false;
+		const QStringList refused = planner_refusals(hull, text, dir, &asked);
+
+		if (asked && !refused.isEmpty()) {
+			problem->setText(QStringLiteral("Its engine does not take this: %1")
+			                     .arg(refused.join(QStringLiteral("; "))));
+			QDir().rmdir(dir);
+			return;
+		}
+		QFile out(path);
+
+		if (!out.open(QIODevice::WriteOnly | QIODevice::NewOnly) ||
+		    out.write(text.toUtf8()) != text.toUtf8().size() || !out.flush()) {
+			problem->setText(QStringLiteral("%1: %2").arg(path, out.errorString()));
+			out.remove();
+			return;
+		}
+		out.close();
+		file = path;
+		QDialog::accept();
+		return;
+	}
 	machine.command = QProcess::splitCommand(command->text());
 	machine.memory = memory->text().trimmed();
 	machine.cpus = cpus->value();

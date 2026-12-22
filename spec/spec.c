@@ -1264,6 +1264,33 @@ const char *hull_spec_machine_key(unsigned index)
 	return index < machine.count ? machine.keys[index].name : NULL;
 }
 
+const char *hull_spec_choice(const char *path, unsigned index)
+{
+	const schema *in = &machine;
+	const key    *found = NULL;
+
+	while (path != NULL && *path != '\0') {
+		const size_t n = strcspn(path, ".");
+
+		if (in == NULL)
+			return NULL;
+		found = NULL;
+		for (unsigned i = 0u; i < in->count && found == NULL; i++)
+			if (strlen(in->keys[i].name) == n && memcmp(in->keys[i].name, path, n) == 0)
+				found = &in->keys[i];
+		if (found == NULL)
+			return NULL;
+		in = found->record;
+		path += n + (path[n] == '.');
+	}
+	if (found == NULL || found->type != CHOICE)
+		return NULL;
+	for (unsigned i = 0u; found->choices[i] != NULL; i++)
+		if (i == index)
+			return found->choices[i];
+	return NULL;
+}
+
 /* Where these sit in machine_keys, for machine_across; spec_test holds
  * both, a key moved making (network bridge) (bridge NAME) refused. */
 #define MACHINE_NETWORK 18u

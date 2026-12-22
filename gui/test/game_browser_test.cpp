@@ -12,11 +12,14 @@
 #include "new_machine_dialog.h"
 
 #include <QApplication>
+#include <QCheckBox>
 #include <QComboBox>
 #include <QDir>
 #include <QElapsedTimer>
 #include <QFile>
+#include <QLabel>
 #include <QLineEdit>
+#include <QPushButton>
 #include <QThread>
 
 #include <cstdio>
@@ -325,6 +328,102 @@ int main(int argc, char **argv)
 		dialog.accept();
 		check(read(home + QStringLiteral("/hull/hull-speedster/hull.conf")).contains(QStringLiteral("(backend genesis)")),
 		      "a Mega Drive game's machine is genesis's", dialog.written());
+	}
+
+	/* --- New for a board ---------------------------------------------------- */
+	{
+		/* A row by its label, as the form pairs them. */
+		auto row = [](const QDialog &dialog, const QString &label) -> QWidget * {
+			for (const QLabel *l : dialog.findChildren<QLabel *>())
+				if (QString(l->text()).remove(QLatin1Char('&')) == label + QLatin1Char(':'))
+					return l->buddy();
+			return nullptr;
+		};
+		new_machine_dialog dialog(hull, {});
+		auto              *backend = qobject_cast<QComboBox *>(row(dialog, QStringLiteral("Backend")));
+		auto              *board = qobject_cast<QComboBox *>(row(dialog, QStringLiteral("Board")));
+		auto              *firmware = qobject_cast<QLineEdit *>(row(dialog, QStringLiteral("Firmware")));
+		auto              *name = qobject_cast<QLineEdit *>(row(dialog, QStringLiteral("Name")));
+		const QString      image = home + QStringLiteral("/blink.elf");
+
+		put(image, QByteArray("\x7f" "ELF", 4));
+		check(backend != nullptr && board != nullptr && firmware != nullptr && name != nullptr,
+		      "New has Backend, Board, Firmware and Name rows");
+		if (backend != nullptr && board != nullptr && firmware != nullptr && name != nullptr) {
+			backend->setCurrentIndex(backend->findData(QStringLiteral("board")));
+			check(board->isVisibleTo(&dialog) && firmware->isVisibleTo(&dialog),
+			      "a board's rows shown");
+			/* Nothing its engine refuses, whichever handler ran last. */
+			QStringList shown;
+
+			for (QWidget *w : dialog.findChildren<QWidget *>())
+				if (w->isVisibleTo(&dialog))
+					if (auto *box = qobject_cast<QCheckBox *>(w))
+						shown << box->text();
+			for (const char *label : { "Source", "Memory", "CPUs", "Command", "Screen", "3D" })
+				if (row(dialog, QString::fromLatin1(label)) != nullptr &&
+				    row(dialog, QString::fromLatin1(label))->isVisibleTo(&dialog))
+					shown << QString::fromLatin1(label);
+			check(shown.isEmpty(), "a board offered nothing its engine refuses", shown.join(QStringLiteral(", ")));
+			check(board->findData(QStringLiteral("arduino-uno")) >= 0 &&
+			          board->itemText(board->findData(QStringLiteral("arduino-uno"))).contains(QStringLiteral("AVR")),
+			      "a board offered with its chip");
+			board->setCurrentIndex(board->findData(QStringLiteral("arduino-uno")));
+			name->setText(QStringLiteral("uno"));
+			emit name->textEdited(name->text());
+			dialog.accept();
+			check(dialog.result() != QDialog::Accepted, "no firmware, no machine");
+			firmware->setText(image);
+			dialog.accept();
+		}
+		const QString text = read(home + QStringLiteral("/hull/uno/hull.conf"));
+
+		check(dialog.result() == QDialog::Accepted && text.contains(QStringLiteral("(backend pc)")) &&
+		          text.contains(QStringLiteral("(source \"image:") + image + QLatin1Char('"')) &&
+		          text.contains(QStringLiteral("(tuning (pc (machine arduino-uno)))")) &&
+		          !text.contains(QStringLiteral("(memory")) && !text.contains(QStringLiteral("(display")),
+		      "New writes a board booted from its firmware, nothing it refuses", text + dialog.written());
+	}
+
+	/* MicroPython for a board, over a stand-in hull: offered for an
+	 * ESP32, its image the firmware; not for an Arduino. */
+	{
+		auto row = [](const QDialog &dialog, const QString &label) -> QWidget * {
+			for (const QLabel *l : dialog.findChildren<QLabel *>())
+				if (QString(l->text()).remove(QLatin1Char('&')) == label + QLatin1Char(':'))
+					return l->buddy();
+			return nullptr;
+		};
+		const QString fake = home + QStringLiteral("/fake-mp");
+		const QString image = home + QStringLiteral("/esp32.bin");
+
+		put(image, QByteArray(4, '\xff'));
+		put(fake, QStringLiteral("#!/bin/sh\n[ \"$*\" = 'esp fetch micropython esp32' ] || exit 2\necho '%1'\n")
+		              .arg(image)
+		              .toUtf8());
+		QFile::setPermissions(fake, QFile::ReadOwner | QFile::WriteOwner | QFile::ExeOwner);
+		new_machine_dialog dialog(fake, {});
+		auto              *backend = qobject_cast<QComboBox *>(row(dialog, QStringLiteral("Backend")));
+		auto              *board = qobject_cast<QComboBox *>(row(dialog, QStringLiteral("Board")));
+		auto              *firmware = qobject_cast<QLineEdit *>(row(dialog, QStringLiteral("Firmware")));
+		QPushButton       *micropython = nullptr;
+
+		for (QPushButton *b : dialog.findChildren<QPushButton *>())
+			if (b->text() == QStringLiteral("Micro&Python"))
+				micropython = b;
+		check(backend != nullptr && board != nullptr && firmware != nullptr && micropython != nullptr,
+		      "New has a MicroPython button by the firmware");
+		if (backend != nullptr && board != nullptr && firmware != nullptr && micropython != nullptr) {
+			backend->setCurrentIndex(backend->findData(QStringLiteral("board")));
+			board->setCurrentIndex(board->findData(QStringLiteral("arduino-uno")));
+			check(!micropython->isVisibleTo(&dialog), "no MicroPython offered for an Arduino");
+			board->setCurrentIndex(board->findData(QStringLiteral("esp32-devkitc")));
+			check(micropython->isVisibleTo(&dialog), "MicroPython offered for an ESP32");
+			micropython->click();
+			check(firmware->text() == image && qobject_cast<QLineEdit *>(row(dialog, QStringLiteral("Name")))->text() ==
+			                                       QStringLiteral("micropython"),
+			      "the fetched image its firmware, and a name", firmware->text());
+		}
 	}
 
 	std::printf("game_browser_test: %d cases, %d failed\n", cases, failures);

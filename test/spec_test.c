@@ -557,6 +557,26 @@ static void test_inventory(const char *path)
 	/* 34 when this was written: fewer means the schema was not read. */
 	if (keys < 34u)
 		FAIL("the schema gave %u machine keys, and there are at least 34", keys);
+	/* A key's choices by its path, as hull-gui offers boards: the first,
+	 * one further in, and none for a key that is not one of choices. */
+	cases++;
+	if (hull_spec_choice("tuning.pc.machine", 0u) == NULL ||
+	    strcmp(hull_spec_choice("tuning.pc.machine", 0u), "pc") != 0)
+		FAIL("tuning.pc.machine's first choice is not pc");
+	cases++;
+	{
+		unsigned n = 0u;
+		int      uno = 0;
+
+		for (const char *v; (v = hull_spec_choice("tuning.pc.machine", n)) != NULL; n++)
+			uno |= strcmp(v, "arduino-uno") == 0;
+		if (!uno || n < 40u)
+			FAIL("tuning.pc.machine gave %u choices, arduino-uno %s", n, uno ? "among them" : "not");
+	}
+	cases++;
+	if (hull_spec_choice("hostname", 0u) != NULL || hull_spec_choice("tuning.pc.nope", 0u) != NULL ||
+	    hull_spec_choice("", 0u) != NULL)
+		FAIL("a path naming no key of choices gave one");
 }
 
 int main(int argc, char **argv)

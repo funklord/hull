@@ -84,8 +84,19 @@ static QIcon painted(const QString &kind)
 		p.setBrush(QColor(0x8a, 0x5a, 0x22));
 		p.drawRect(QRectF(5, 9, 22, 4));
 		p.drawRect(QRectF(14, 13, 4, 13));
+	} else if (kind == QStringLiteral("board")) {
+		/* A board: green, a chip on it, its pins along two sides. */
+		p.setBrush(QColor(0x2e, 0x8b, 0x57));
+		p.drawRoundedRect(QRectF(3, 6, 26, 20), 2, 2);
+		p.setBrush(QColor(0x20, 0x20, 0x20));
+		p.drawRect(QRectF(11, 11, 10, 10));
+		p.setBrush(QColor(0xd8, 0xb0, 0x40));
+		for (int x = 6; x <= 24; x += 4) {
+			p.drawRect(QRectF(x, 7, 2, 2));
+			p.drawRect(QRectF(x, 23, 2, 2));
+		}
 	} else {
-		/* A screen: a machine, a terminal, a board. */
+		/* A screen: a machine, a terminal. */
 		p.setBrush(QColor(0x80, 0x80, 0x80));
 		p.drawRoundedRect(QRectF(4, 6, 24, 16), 2, 2);
 		p.setBrush(kind == QStringLiteral("terminal") ? QColor(0x20, 0x20, 0x20)

@@ -1,0 +1,135 @@
+/*
+ * boards.cpp -- the boards, from the spec (spec/spec.c's choices for
+ * tuning.pc.machine), so a board added to hull is offered here without a
+ * word changed in the window.
+ */
+
+#include "boards.h"
+
+#include <QObject>
+
+#include "machine_list.h"
+#include "spec.h"
+
+/* A PC's machine types and a Mac's, which are not boards: Settings offers
+ * the first as a Chipset. */
+static bool is_computer(const QString &machine)
+{
+	return machine == QStringLiteral("pc") || machine == QStringLiteral("q35") ||
+	       machine == QStringLiteral("isapc") || machine == QStringLiteral("mac99") ||
+	       machine == QStringLiteral("g3beige");
+}
+
+QStringList board_names()
+{
+	/* Read once: the spec's list is the program's, and a row's icon asks
+	 * at every refresh. */
+	static const QStringList names = []() {
+		QStringList read;
+
+		for (unsigned i = 0u;; i++) {
+			const char *value = hull_spec_choice("tuning.pc.machine", i);
+
+			if (value == nullptr)
+				break;
+			if (!is_computer(QString::fromLatin1(value)))
+				read << QString::fromLatin1(value);
+		}
+		return read;
+	}();
+
+	return names;
+}
+
+bool is_board(const QString &machine)
+{
+	return !machine.isEmpty() && !is_computer(machine) && board_names().contains(machine);
+}
+
+QString board_family(const QString &machine)
+{
+	/* By the name's own words, as the boards are named for their chips;
+	 * the order matters where one name holds another's. */
+	static const struct {
+		const char *word;
+		const char *family;
+	} families[] = {
+		{ "esp8266", "ESP8266" },         { "esp-01", "ESP8266" },
+		{ "nodemcu", "ESP8266" },         { "d1-mini", "ESP8266" },
+		{ "esp32s3", "ESP32-S3" },        { "esp32-s3", "ESP32-S3" },
+		{ "lora-32-v3", "ESP32-S3" },     { "xiao-esp32s3", "ESP32-S3" },
+		{ "t-display-s3", "ESP32-S3" },   { "t3-s3", "ESP32-S3" },
+		{ "esp32c3", "ESP32-C3" },        { "esp32-c3", "ESP32-C3" },
+		{ "esp32c5", "ESP32-C5" },        { "esp32c61", "ESP32-C61" },
+		{ "esp32c6", "ESP32-C6" },        { "esp32-c6", "ESP32-C6" },
+		{ "esp32h2", "ESP32-H2" },        { "esp32-h2", "ESP32-H2" },
+		{ "esp32p4", "ESP32-P4" },        { "esp32-p4", "ESP32-P4" },
+		{ "esp32", "ESP32" },             { "heltec", "ESP32" },
+		{ "ttgo", "ESP32" },              { "m5stack", "ESP32" },
+		{ "arduino", "AVR, an Arduino" }, { "stm32", "STM32, Cortex-M" },
+		{ "netduino", "STM32, Cortex-M" }, { "olimex-stm32", "STM32, Cortex-M" },
+		{ "b-l475", "STM32L4, Cortex-M4" }, { "lm3s", "Stellaris, Cortex-M3" },
+		{ "microbit", "nRF51, Cortex-M0" }, { "mps2", "Arm's MPS2, Cortex-M3" },
+		{ "linkit", "MT7628, a router's MIPS" }, { "malta", "MIPS Malta" },
+		{ "at89", "8051" },
+	};
+
+	for (const auto &f : families)
+		if (machine.contains(QLatin1String(f.word)))
+			return QString::fromLatin1(f.family);
+	return QString();
+}
+
+/* A (device ...) record, a part on a board's bus, as a line of its list:
+ * its name and kind, its address and bus where the file gives them. */
+bool board_has_wifi(const QString &machine)
+{
+	static const QStringList chips = { QStringLiteral("ESP32"), QStringLiteral("ESP32-C3"), QStringLiteral("ESP32-C6"),
+		                           QStringLiteral("ESP32-S3"), QStringLiteral("ESP8266") };
+
+	return chips.contains(board_family(machine));
+}
+
+QStringList board_cards(const QString &machine)
+{
+	const QString family = board_family(machine);
+
+	if (family == QStringLiteral("ESP32"))
+		return { QStringLiteral("wifi"), QStringLiteral("emac") };
+	if (family == QStringLiteral("ESP32-C3"))
+		return { QStringLiteral("wifi") };
+	return {};
+}
+
+QString board_micropython_chip(const QString &machine)
+{
+	const QString family = board_family(machine);
+
+	return family == QStringLiteral("ESP32")      ? QStringLiteral("esp32") :
+	       family == QStringLiteral("ESP32-S3") ? QStringLiteral("esp32s3") :
+	       family == QStringLiteral("ESP32-C3") ? QStringLiteral("esp32c3") :
+	       family == QStringLiteral("ESP32-C6") ? QStringLiteral("esp32c6") : QString();
+}
+
+QString board_part_line(const QString &record)
+{
+	const QString w = QStringLiteral("(machine ") + record + QLatin1Char(')');
+	auto          v = [&w](const char *key) {
+		QString value = spec_value(w, { QStringLiteral("device"), QString::fromLatin1(key) });
+
+		if (value.size() >= 2 && value.startsWith(QLatin1Char('"')) && value.endsWith(QLatin1Char('"')))
+			value = value.mid(1, value.size() - 2);
+		return value;
+	};
+	const QString type = v("type");
+	QString       line;
+
+	if (type.isEmpty())
+		return QString();
+	line = v("name").isEmpty() ? type : QStringLiteral("%1: %2").arg(v("name"), type);
+	if (!v("address").isEmpty())
+		line += QObject::tr(" at %1").arg(v("address"));
+	if (!v("bus").isEmpty())
+		line += QObject::tr(" on %1").arg(v("bus"));
+	return line;
+}

@@ -14,6 +14,7 @@ class QCheckBox;
 class QComboBox;
 class QLabel;
 class QLineEdit;
+class QPushButton;
 class QSpinBox;
 
 class new_machine_dialog : public QDialog {
@@ -46,6 +47,9 @@ private:
 	/* `image` fetched into the store, once the user agrees, its progress
 	 * shown; whether the store has it now. */
 	bool pull(const QString &image);
+	/* MicroPython for the board chosen, fetched by `hull esp fetch
+	 * micropython CHIP` under a progress dialog, its image the firmware. */
+	void fetch_micropython();
 
 	/* What `hull setup` installs from the rows as they stand: "windows"
 	 * or "reactos", or empty where it offers nothing. */
@@ -70,6 +74,10 @@ private:
 	QWidget   *game_row;
 	QCheckBox *copy_game;     /* kept in the machine's folder, its saves beside it */
 	QLabel    *game_about;    /* the game's title and console, read from it */
+	QComboBox *board;         /* a microcontroller board's name (boards.h) */
+	QLineEdit *firmware;      /* its firmware, the image it boots */
+	QWidget   *firmware_row;
+	QPushButton *micropython;  /* offered for the chips MicroPython is fetched for */
 	QLineEdit *floppy;        /* an Apple II's disk image */
 	QWidget   *floppy_row;
 	QComboBox *guest;

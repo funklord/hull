@@ -534,7 +534,7 @@ GUI_QTTY = $(if $(wildcard $(QTTY_DIR)/qtty.pri),$(QTTY_LIB))
 
 gui: $(HULL) $(GUI_BIN)
 
-$(CLIENT_LIB): $(WIRE_OBJS) $(SEXPR_OBJS) $(BUILD_DIR)/cli/dial.o
+$(CLIENT_LIB): $(WIRE_OBJS) $(SEXPR_OBJS) $(SPEC_OBJS) $(BUILD_DIR)/cli/dial.o
 	@rm -f '$@'
 	$(AR) rcs '$@' $^
 
@@ -605,7 +605,7 @@ $(SETTINGS_TEST): $(BUILD_DIR)/test/gui-settings/Makefile gui/test/settings_test
                   gui/src/parts_dialog.cpp gui/src/parts_dialog.h \
                   gui/src/machine_list.cpp gui/src/machine_list.h \
                   gui/src/game_browser.cpp gui/src/game_browser.h gui/src/game_info.cpp gui/src/game_info.h \
-                  gui/src/icons.cpp gui/src/icons.h
+                  gui/src/icons.cpp gui/src/icons.h gui/src/boards.cpp gui/src/boards.h $(CLIENT_LIB)
 	$(MAKE) -C '$(BUILD_DIR)/test/gui-settings'
 
 # The game library (gui/test/game_browser_test.cpp): games' headers, zips,
@@ -621,7 +621,8 @@ $(BUILD_DIR)/test/gui-games/Makefile: gui/test/game_browser_test.pro $(QMAKE_PAT
 $(GAMES_TEST): $(BUILD_DIR)/test/gui-games/Makefile gui/test/game_browser_test.cpp \
                gui/src/game_browser.cpp gui/src/game_browser.h gui/src/game_info.cpp gui/src/game_info.h \
                gui/src/new_machine_dialog.cpp gui/src/new_machine_dialog.h gui/src/icons.cpp gui/src/icons.h \
-               gui/src/machine_list.cpp gui/src/machine_list.h
+               gui/src/machine_list.cpp gui/src/machine_list.h gui/src/boards.cpp gui/src/boards.h \
+               $(CLIENT_LIB)
 	$(MAKE) -C '$(BUILD_DIR)/test/gui-games'
 
 $(BUILD_DIR)/test/gui-build/Makefile: gui/test/core_link_test.pro $(QMAKE_PATHS)
