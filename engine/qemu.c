@@ -297,6 +297,8 @@ struct hull_machine {
 	int              segment_fd[MAX_SEGMENTS];  /* their ports, until qemu has them */
 	unsigned         segment_count;
 	char            *air;          /* (wifi (air NAME)): its segment, air-NAME, the last of them, or NULL */
+	int              modem;        /* (modem mbim): hull modem-device beside qemu, on its usb-redir */
+	pid_t            modem_pid;    /* that program, or 0 */
 	unsigned         air_radios;   /* (wifi (radios N)), 1 without */
 	char            *line[MAX_LINES];           /* serial lines (section 8, Lines), by name */
 	unsigned         line_index[MAX_LINES];     /* the ISA port each is, ttyS0 being 0 */
@@ -552,6 +554,61 @@ static const char *read_secrets(hull_machine *m, const hull_sexpr_doc *doc,
 
 static void end_redirects(hull_machine *m);
 
+/* hull modem-device for (modem mbim), listening at modem.sock in the
+ * machine's directory before qemu connects to it, its words in modem.log.
+ * It is this program, the core's own, so the same build. 0, or -1. */
+static int start_modem(hull_machine *m)
+{
+	char sock[4300];
+	char log[4300];
+	char self[4096];
+	ssize_t n;
+
+	if (m->modem_pid > 0)
+		return 0;
+	snprintf(sock, sizeof sock, "%s/modem.sock", m->dir);
+	snprintf(log, sizeof log, "%s/modem.log", m->dir);
+	if ((n = readlink("/proc/self/exe", self, sizeof self - 1u)) <= 0)
+		return -1;
+	self[n] = '\0';
+	if ((m->modem_pid = fork()) == 0) {
+		int fd = open(log, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0600);
+
+		if (fd >= 0) {
+			dup2(fd, 2);
+			dup2(fd, 1);
+		}
+		execl(self, "hull", "modem-device", sock, (char *)NULL);
+		_exit(127);
+	}
+	if (m->modem_pid < 0) {
+		m->modem_pid = 0;
+		return -1;
+	}
+	/* Listening before qemu looks, a little after its start. */
+	for (int tries = 0; tries < 100 && access(sock, F_OK) != 0; tries++) {
+		struct timespec step = { 0, 10000000L };
+
+		nanosleep(&step, NULL);
+	}
+	return 0;
+}
+
+static void stop_modem(hull_machine *m)
+{
+	char path[4300];
+
+	if (m->modem_pid > 0) {
+		kill(m->modem_pid, SIGTERM);
+		waitpid(m->modem_pid, NULL, 0);
+		snprintf(path, sizeof path, "%s/modem.sock", m->dir);
+		unlink(path);
+		snprintf(path, sizeof path, "%s/modem.log", m->dir);
+		unlink(path);
+	}
+	m->modem_pid = 0;
+}
+
 /* qemu's cgroup gone, and what it was guaranteed the host's again. */
 static void unguarantee(hull_machine *m)
 {
@@ -617,6 +674,7 @@ static const char *guarantee(hull_machine *m)
 static void release(hull_machine *m)
 {
 	unguarantee(m);
+	stop_modem(m);
 	free(m->audio_log);
 	free(m->audio_record);
 	end_redirects(m);
@@ -1894,6 +1952,13 @@ static const char *read_plan(hull_machine *m, const hull_sexpr_doc *doc)
 		}
 	}
 
+	/* (modem mbim): a USB MBIM modem, hull's own, on the guest's xHCI. */
+	if ((text = hull_access_value(doc, &machine, "modem")) != NULL) {
+		m->modem = strcmp(text, "mbim") == 0;
+		free(text);
+		if (m->arm64 || m->riscv64 || m->s390x || m->arm || m->ppc64le)
+			return "a modem is an x86 machine's USB device yet";
+	}
 	/* (wifi (air NAME) (radios N)): hwsim's radios on an air of the core's,
 	 * a segment air-NAME after the plan's (section 8, Airs), which the
 	 * agent is the medium of. */
@@ -2636,6 +2701,11 @@ static const char *write_initramfs(const hull_machine *m, const char *modules, i
 		extra[extra_count++] = "?virtio_snd";
 	/* An air's radios, from the host's own modules where it is the host's
 	 * kernel (hull's is the branch below). */
+	/* The modem's: xHCI and cdc_mbim, which pulls cdc_ncm, cdc_wdm and usbnet. */
+	if (m->modem && load_modules && extra_count + 2u <= MAX_MODULES) {
+		extra[extra_count++] = "xhci_pci";
+		extra[extra_count++] = "cdc_mbim";
+	}
 	if (m->air != NULL && load_modules && extra_count + 1u <= MAX_MODULES)
 		extra[extra_count++] = "mac80211_hwsim";
 	/* A GPIO chip's or an I2C bus's virtio driver, where it is given one. */
@@ -4165,6 +4235,23 @@ static pid_t spawn(hull_machine *m, const char *kernel, const char *modules_dir,
 		argv[n++] = "-device";
 		argv[n++] = segment_device[i];
 	}
+	/* The modem, by usbredir from hull modem-device, which listens there;
+	 * connected again where qemu starts first. */
+	if (m->modem) {
+		static char modem_chardev[4400];
+
+		if (!usb) {
+			argv[n++] = "-device";
+			argv[n++] = "qemu-xhci,id=usb";
+			usb = 1;
+		}
+		snprintf(modem_chardev, sizeof modem_chardev,
+		         "socket,id=modem,path=%s/modem.sock,reconnect-ms=250", m->dir);
+		argv[n++] = "-chardev";
+		argv[n++] = modem_chardev;
+		argv[n++] = "-device";
+		argv[n++] = "usb-redir,chardev=modem,bus=usb.0";
+	}
 	/* A microvm has no PCI bus: each virtio device is the same device on
 	 * virtio-mmio, by its other name, done here so that none is left out.
 	 * s390-ccw-virtio takes the -pci ones on its zPCI bus, as they are. */
@@ -4465,7 +4552,7 @@ static int micro_fits(const hull_machine *m, char *kernel, size_t cap)
 
 	if (m->profile_full || m->sleep || m->iommu || m->arm64 || m->riscv64 || m->s390x || m->arm ||
 	    m->emu || m->screen || m->flash_count != 0u || m->emmc_path != NULL ||
-	    m->device_count != 0u || m->line_count != 0u ||
+	    m->device_count != 0u || m->line_count != 0u || m->modem ||
 	    m->transport == 3 ||
 	    transports > MICROVM_TRANSPORTS || !qemu_has_microvm())
 		return 0;
@@ -5698,6 +5785,7 @@ static const char *display_monitor(const hull_machine *m)
 
 static void remove_dir(hull_machine *m)
 {
+	stop_modem(m);  /* its socket and log in the directory */
 	close_listeners(m);
 	hull_display_unlink(m->display_link, display_monitor(m));
 	if (m->dir[0] != '\0') {
@@ -6266,6 +6354,10 @@ static int launch(hull_machine *m, const char *kernel, const char *mbuf, int sha
 	 * path fits a socket's. */
 	m->local_display = ((m->vnc && m->gpu == 0) || m->local) &&
 	                   hull_display_fits(display_monitor(m));
+	if (m->modem && start_modem(m) != 0) {
+		snprintf(m->detail, sizeof m->detail, "hull modem-device could not be started");
+		return -2;
+	}
 	m->qemu = spawn(m, kernel, mbuf, share_modules, cid);
 	if (m->qemu > 0 && (m->guaranteed_cpus != 0u || m->guaranteed_memory != 0u)) {
 		const char *why = guarantee(m);
@@ -6423,7 +6515,8 @@ static hull_status qemu_start(hull_core *core, hull_machine *m, hull_error *erro
 	 * has built in since 2026-12-18, for the audio log; a kernel built
 	 * before is silent. */
 	if (!m->kernel_hull && !m->kernel_fetched && m->kernel_path == NULL && !m->kernel_image &&
-	    !m->profile_full && !m->sleep && !m->screen && !has_pci(m) && !m->iommu && !m->riscv64 && !m->s390x &&
+	    !m->profile_full && !m->sleep && !m->screen && !has_pci(m) && !m->modem && !m->iommu && !m->riscv64 &&
+	    !m->s390x &&
 	    !m->arm && !m->ppc64le &&
 	    agent_path(kbuf, sizeof kbuf, host_arch()) && strrchr(kbuf, '/') != NULL) {
 		snprintf(strrchr(kbuf, '/'), sizeof kbuf - (size_t)(strrchr(kbuf, '/') - kbuf),
@@ -7959,6 +8052,9 @@ static const hull_cap_entry entries[] = {
 	  "mac80211_hwsim's radios in the guest, the agent their medium, on a NIC of their own on "
 	  "the core's segment air-NAME, with every machine naming the air", NULL },
 	{ "wifi.radios",        HULL_SUP_NATIVE,   "that many radios, 1 to 8, wlan0 on", NULL },
+	{ "modem.mbim",         HULL_SUP_NATIVE,
+	  "a USB MBIM modem of hull's own (hull modem-device) by usbredir on the guest's xHCI; the "
+	  "host's kernel, for cdc_mbim", NULL },
 	{ "guaranteed.memory",  HULL_SUP_NATIVE,
 	  "memory.min of qemu's own cgroup, the guest's memory being qemu's, within the memory=SIZE "
 	  "/etc/hull/users gives the user", NULL },

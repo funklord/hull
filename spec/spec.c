@@ -507,6 +507,7 @@ static const char *const disconnect_values[] = { "stop", "keep", NULL };
 /* (ssh dropbear): hull's fetched dropbear, chosen over the image's own. */
 static const char *const ssh_values[] = { "true", "false", "dropbear", NULL };
 static const char *const network_values[]    = { "bridge", "host", "nat", "none", NULL };
+static const char *const modem_values[]      = { "mbim", NULL };
 static const char *const display_values[]    = { "window", "vnc", "local", NULL };
 static const char *const distribution_values[] = { "uniform", "normal", "pareto", NULL };
 static const char *const proto_values[]      = { "tcp", "udp", NULL };
@@ -1275,6 +1276,8 @@ static const key machine_keys[] = {
 	{ .name = "guaranteed",    .type = RECORD, .record = &guaranteed },
 	/* Radios on an air of the core's, after guaranteed. */
 	{ .name = "wifi",          .type = RECORD, .record = &machine_wifi },
+	/* A cellular modem the guest sees, MBIM on USB, after wifi. */
+	{ .name = "modem",         .type = CHOICE, .choices = modem_values },
 };
 static hull_spec_status machine_across(walk *w, const hull_sexpr_form *record,
                                        const hull_sexpr_form *found, uint64_t present);
