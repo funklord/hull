@@ -483,7 +483,7 @@ TEST_BINS = $(BUILD_DIR)/test/sexpr_test $(BUILD_DIR)/test/framing_test \
 CPPFLAGS += -I. -Isexpr -Iagent -Ispec -Iplan -Iengine -Istore -Ioci -Icli -Icore -I$(GEN_DIR) -I$(SITU_RUNTIME)
 
 .PHONY: esp-qemu-lora check-tsan qemu-emmc install-esp
-.PHONY: all install uninstall deb deb-clean screenshots gui check-gui kernel limine nss root install-root check check-docker check-pc check-android check-cuttlefish check-hw check-broker check-broker-wire check-virtiofs check-images check-legacy check-windows kernel-check kernel-cves check-remote hull-fuzznet install-fuzznet check-fuzznet check-keeper install-esp-qemu esp-patch check-qemu check-screen check-86box check-arm64-host check-riscv64-host check-s390x-host check-ppc64le-host check-root check-air check-systemd check-vfio check-disk check-usb check-usbredir check-vhost vhost-device dosemu2 cross-ppc64le qemu-ppc qemu-mips check-board check-sanitize sanitize-run check-fuzz check-flip check-line check-nes hull-nes mesen-core apple2-core hull-apple2 check-apple2 install-apple2 hull-genesis genesis-core check-genesis install-genesis hull-32x picodrive-core test vectors style style-source style-tool style-docs contract hooks clean help install-nss install-nes install-apparmor FORCE
+.PHONY: all install uninstall deb deb-clean screenshots gui check-gui kernel limine nss root install-root check check-docker check-pc check-android check-cuttlefish check-hw check-broker check-broker-wire check-virtiofs check-images check-legacy check-windows kernel-check kernel-cves check-remote hull-fuzznet install-fuzznet check-fuzznet check-keeper install-esp-qemu esp-patch check-qemu check-screen check-86box check-arm64-host check-riscv64-host check-s390x-host check-ppc64le-host check-root check-air check-quiet check-systemd check-vfio check-disk check-usb check-usbredir check-vhost vhost-device dosemu2 cross-ppc64le qemu-ppc qemu-mips check-board check-sanitize sanitize-run check-fuzz check-flip check-line check-nes hull-nes mesen-core apple2-core hull-apple2 check-apple2 install-apple2 hull-genesis genesis-core check-genesis install-genesis hull-32x picodrive-core test vectors style style-source style-tool style-docs contract hooks clean help install-nss install-nes install-apparmor FORCE
 
 # The software: hull, and the agent its vm and emu engines boot. The NSS
 # module is a helper beside it, which nothing in hull needs to run and
@@ -692,6 +692,7 @@ help:
 	@echo '  check-virtualbox  hull run on VirtualBox, inside a vm, as the user'
 	@echo '  check-root    root mode'"'"'s native grants, hull-root setuid, inside a vm'
 	@echo '  check-air     a roam between access points on an air, three vms'
+	@echo '  check-quiet   a guaranteed machine'"'"'s work with the host loaded, measured'
 	@echo '  check-systemd systemd as a chroot machine'"'"'s init in a delegated cgroup, inside a vm'
 	@echo '  check-vfio    a PCI device by VFIO, to chroot and a nested vm, inside a vm with an IOMMU'
 	@echo '  check-disk    hull disk write to a drive: a loop device a vm'"'"'s root makes'
@@ -2067,6 +2068,12 @@ check-root: $(HULL) $(AGENT_BIN) $(PROBE) $(ROOT_BIN)
 # hostapd and a wpa_supplicant, their signals moved (project.md section 8).
 check-air: $(HULL) $(AGENT_BIN)
 	BUILD_DIR='$(BUILD_DIR)' sh test/air_test.sh '$(HULL)'
+
+# What (guaranteed ...) is for, measured: a machine's work and wakes on a
+# quiet host and with every CPU loaded, guaranteed and not (project.md
+# section 4.10). Loads the whole host about 90 s; skipped without a ceiling.
+check-quiet: $(HULL) $(PROBE)
+	BUILD_DIR='$(BUILD_DIR)' sh test/quiet_test.sh '$(HULL)' '$(PROBE)'
 
 check-systemd: $(HULL) $(AGENT_BIN)
 	BUILD_DIR='$(BUILD_DIR)' sh test/systemd_test.sh '$(HULL)'

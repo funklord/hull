@@ -63,6 +63,7 @@
 #include "registry.h"
 #include "rootmode.h"
 #include "segment.h"
+#include "cgroup.h"
 #include "line.h"
 #include "runs.h"
 #include "groups.h"
@@ -2750,6 +2751,22 @@ static unsigned unnamed_held(const char *pool)
 }
 
 /* What the machines of `pool` declare, running now. */
+/* A pool as pools.conf says, and what a guaranteed one is without saying:
+ * slots for as many machines as run here, and the CPUs the user may be
+ * guaranteed, /etc/init.d/hull's ceiling, as its budget. */
+static int pool_read(const char *name, hull_pool *p)
+{
+	char base[4200];
+
+	if (hull_pool_read(name, p) != 0)
+		return -1;
+	if (p->guaranteed && p->capacity == 0 && p->count == 0u)
+		p->capacity = MAX_MACHINES;
+	if (p->guaranteed && p->cpus == 0u && hull_cgroup_own(base, sizeof base) == 0)
+		p->cpus = hull_cgroup_ceiling(base);
+	return 0;
+}
+
 static void declared_in(const char *pool, unsigned *memory_mib, unsigned *cpus)
 {
 	*memory_mib = *cpus = 0u;
@@ -3308,7 +3325,7 @@ static void say_waiting(waiting *w)
 	char             line[300];
 	int              n;
 
-	if (hull_pool_read(w->pool, &p) == 0)
+	if (pool_read(w->pool, &p) == 0)
 		in_use(w->pool, &p, &w->asked, busy, sizeof busy);
 	n = snprintf(line, sizeof line, "hull: waiting for a slot of pool %s: %s, place %u in line, "
 	             "waited %llds\n", w->pool, busy, place_of(w),
@@ -3390,7 +3407,7 @@ static void admit_waiting(void)
 
 			if (!w->used || place_of(w) != 1u)
 				continue;
-			if (hull_pool_read(w->pool, &p) != 0 ||
+			if (pool_read(w->pool, &p) != 0 ||
 			    refused(w->pool, &p, &w->asked, NULL, why, sizeof why) ||
 			    pick(w->pool, &p, &w->asked, w->since, picked, &count)) {
 				waiting        taken = *w;
@@ -3408,6 +3425,16 @@ static void admit_waiting(void)
 				}
 				free(taken.body);
 				moved = 1;
+				/* Put back in its line by what it was handed to, the two
+				 * judging its pool apart: looked at again next turn, not
+				 * at once, or the core would spin on it for ever. */
+				for (unsigned k = 0u; k < MAX_WAITING && moved; k++)
+					if (waiters[k].used && waiters[k].client == taken.client &&
+					    waiters[k].ch == taken.ch && waiters[k].since == taken.since) {
+						fprintf(stderr, "hull core: a run of pool %s was let in and waits again; "
+						        "looked at again later\n", taken.pool);
+						moved = 0;
+					}
 			}
 		}
 	}
@@ -3446,6 +3473,7 @@ static void handle_run(client *c, uint32_t ch, const hull_sexpr_doc *body)
 	int                on_board;
 	unsigned           memory_mib = 0u;
 	unsigned           cpus = 0u;
+	unsigned           guaranteed_cpus = 0u;  /* (guaranteed (cpus N)), or 0 */
 	int                wants_input;   /* (stdin true) */
 
 	if (!hull_msg_find(body, "machine", &value) || !hull_msg_string(body, &value, id, sizeof id) ||
@@ -3494,6 +3522,23 @@ static void handle_run(client *c, uint32_t ch, const hull_sexpr_doc *body)
 		if ((name = hull_access_value(&plan_doc, &machine, "cpus")) != NULL)
 			cpus = (unsigned)strtoul(name, NULL, 10);
 		free(name);
+		/* What it is guaranteed counts against a pool as what it declares:
+		 * the CPUs are its alone while it runs. */
+		{
+			hull_sexpr_form given;
+
+			if (hull_access_find(&plan_doc, &machine, "guaranteed", &given)) {
+				if ((name = hull_access_value(&plan_doc, &given, "cpus")) != NULL)
+					guaranteed_cpus = (unsigned)strtoul(name, NULL, 10);
+				free(name);
+				if ((name = hull_access_value(&plan_doc, &given, "memory")) != NULL &&
+				    hull_size_mib(name) > memory_mib)
+					memory_mib = hull_size_mib(name);
+				free(name);
+				if (guaranteed_cpus > cpus)
+					cpus = guaranteed_cpus;
+			}
+		}
 	}
 	/* What the host lacks no wait brings: said before a pool is asked. */
 	{
@@ -3574,7 +3619,7 @@ static void handle_run(client *c, uint32_t ch, const hull_sexpr_doc *body)
 				char               arch[72];
 
 				machine_arch(&plan_doc, &machine, arch, sizeof arch);
-				if (hull_pool_read(l->pool, &p) == 0 &&
+				if (pool_read(l->pool, &p) == 0 &&
 				    (board = member_of(&p, member)) != NULL &&
 				    !member_fits(board, WANT_BOARD, arch))
 					snprintf(why, sizeof why, "board %s of lease %s is %s, and the machine %s",
@@ -3588,7 +3633,7 @@ static void handle_run(client *c, uint32_t ch, const hull_sexpr_doc *body)
 				/* It has its place and neither waits nor takes another, so
 				 * a budget spent stops it here: a run past it would spend
 				 * what the host does not have. */
-				if (hull_pool_read(l->pool, &p) == 0 &&
+				if (pool_read(l->pool, &p) == 0 &&
 				    !over_budget(l->pool, &p, &asked, why, sizeof why) &&
 				    !within_budget(l->pool, &p, &asked, busy, sizeof busy))
 					snprintf(why, sizeof why, "no slot of pool %s: %s", l->pool, busy);
@@ -3612,7 +3657,7 @@ static void handle_run(client *c, uint32_t ch, const hull_sexpr_doc *body)
 		if (pool == NULL && !on_board) {
 			static hull_pool p;
 
-			if (hull_pool_read("default", &p) == 0)
+			if (pool_read("default", &p) == 0)
 				pool = strdup("default");
 		}
 		if (pool != NULL) {
@@ -3630,7 +3675,7 @@ static void handle_run(client *c, uint32_t ch, const hull_sexpr_doc *body)
 			asked.cpus       = cpus;
 			if (on_board)
 				machine_arch(&plan_doc, &machine, asked.arch, sizeof asked.arch);
-			if (hull_pool_read(pool_name, &p) != 0) {
+			if (pool_read(pool_name, &p) != 0) {
 				snprintf(why, sizeof why, "pool %s is not one the user's pools.conf names: "
 				         "(pools (%s (capacity N))) in ~/.config/hull/pools.conf",
 				         pool_name, pool_name);
@@ -3642,6 +3687,24 @@ static void handle_run(client *c, uint32_t ch, const hull_sexpr_doc *body)
 				         "of it: `hull run` asks it from where pools.conf says so", pool_name);
 				send_error(c, ch, why);
 				return;
+			}
+			/* A guaranteed pool: its runs are, and wait for the user's
+			 * CPUs to guarantee, the ceiling /etc/init.d/hull gave them,
+			 * where the pool names no (cpus N) of its own. */
+			if (p.guaranteed && guaranteed_cpus == 0u && !on_board) {
+				snprintf(why, sizeof why, "pool %s is guaranteed: a run in it asks (guaranteed "
+				         "(cpus N)), CPUs its own while it runs", pool_name);
+				send_error(c, ch, why);
+				return;
+			}
+			if (p.guaranteed && p.cpus == 0u) {
+				{
+					snprintf(why, sizeof why, "pool %s is guaranteed, and this host gives the user "
+					         "no CPUs to guarantee: cpus=N after their name in /etc/hull/users",
+					         pool_name);
+					send_error(c, ch, why);
+					return;
+				}
 			}
 			{
 				hull_sexpr_form top;
@@ -5251,7 +5314,7 @@ static void handle_lease_ask(client *c, uint32_t ch, const hull_sexpr_doc *body)
 		send_error(c, ch, "a lease is of a pool, by its name, and of 1 slot or more");
 		return;
 	}
-	if (hull_pool_read(pool, &p) == 0 && p.broker[0] != '\0') {
+	if (pool_read(pool, &p) == 0 && p.broker[0] != '\0') {
 		snprintf(why, sizeof why, "pool %s is a broker's: `hull reserve` asks it from here", pool);
 		send_error(c, ch, why);
 		return;
@@ -5290,7 +5353,7 @@ static void handle_lease_ask(client *c, uint32_t ch, const hull_sexpr_doc *body)
 	}
 	if (hull_msg_find(body, "wait", &value))
 		hull_msg_long(body, &value, &wait);
-	if (hull_pool_read(pool, &p) != 0) {
+	if (pool_read(pool, &p) != 0) {
 		snprintf(why, sizeof why, "pool %s is not one the user's pools.conf names: "
 		         "(pools (%s (capacity N))) in ~/.config/hull/pools.conf", pool, pool);
 		send_error(c, ch, why);
@@ -5491,7 +5554,7 @@ static void handle_claim(client *c, uint32_t ch, const hull_sexpr_doc *body)
 		send_error(c, ch, "a claim's arch is one word");
 		return;
 	}
-	if (board && arch[0] != '\0' && hull_pool_read(l->pool, &p) == 0)
+	if (board && arch[0] != '\0' && pool_read(l->pool, &p) == 0)
 		pool = &p;
 	for (unsigned i = 0u; i < l->held_count && member == NULL; i++) {
 		const hull_member *held = pool != NULL ? member_of(pool, l->held[i].name) : NULL;
@@ -5775,7 +5838,7 @@ static void handle_pools(client *c, uint32_t ch)
 			unsigned         used = 0u;
 			unsigned         total = 0u;
 
-			if (hull_pool_read((const char *)pool, &p) == 0 && p.broker[0] != '\0')
+			if (pool_read((const char *)pool, &p) == 0 && p.broker[0] != '\0')
 				continue;  /* the frontend asks it */
 			if (p.wrong[0] == '\0' || !broker_mode)
 				tally((const char *)pool, &p, WANT_ANY, NULL, 0, &used, &total);
@@ -5808,7 +5871,7 @@ static void handle_members(client *c, uint32_t ch, const hull_sexpr_doc *body)
 	hull_msg         m = { 0 };
 
 	if (!hull_msg_find(body, "pool", &value) || !hull_msg_string(body, &value, pool, sizeof pool) ||
-	    hull_pool_read(pool, &p) != 0) {
+	    pool_read(pool, &p) != 0) {
 		snprintf(why, sizeof why, "no pool of that name in the user's pools.conf");
 		send_error(c, ch, why);
 		return;

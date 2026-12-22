@@ -64,4 +64,8 @@ const char *hull_cgroup_guarantee(const char *cgroup, const char *base, unsigned
                                   unsigned long long memory, const char *root_hash,
                                   const uint8_t *plan, size_t plan_length);
 
+/* How many CPUs the user's cgroup above `base` keeps for their machines'
+ * guarantees, its cpuset.cpus.exclusive, or 0. */
+unsigned hull_cgroup_ceiling(const char *base);
+
 #endif

@@ -745,6 +745,15 @@ static void ask_dns(const char *step, const char *shown, const char *name, unsig
 }
 
 /* Until this process has used `ms` of CPU time. */
+/* For qsort: two longs, smaller first. */
+static int by_value(const void *a, const void *b)
+{
+	long x = *(const long *)a;
+	long y = *(const long *)b;
+
+	return (x > y) - (x < y);
+}
+
 static void spin(long ms)
 {
 	struct timespec now;
@@ -1419,9 +1428,9 @@ int main(int argc, char **argv)
 				printf("affinity=%s\n", strerror(errno));
 			} else {
 				printf("affinity=");
-				for (int c = 0; c < CPU_SETSIZE; c++)
+				for (size_t c = 0u; c < CPU_SETSIZE; c++)
 					if (CPU_ISSET(c, &set)) {
-						printf("%s%d", first ? "" : ",", c);
+						printf("%s%zu", first ? "" : ",", c);
 						first = 0;
 					}
 				printf("\n");
@@ -1630,6 +1639,93 @@ int main(int argc, char **argv)
 			}
 			if (child > 0)
 				waitpid(child, NULL, 0);
+			i++;
+		} else if (strcmp(step, "bench") == 0 && i + 2 < argc) {
+			/* bench SECONDS WORKERS: what a machine gets of its CPUs.
+			 * WORKERS processes each count units of fixed work for that
+			 * long of wall time; meanwhile this one sleeps 1 ms at a
+			 * time and records how late each wake is. Prints the units a
+			 * second, all workers together, and the wakes' 99th
+			 * percentile and worst in microseconds. Bounded by
+			 * SECONDS, at most 60, and WORKERS, at most 16. */
+			long            seconds = atol(arg);
+			long            workers = atol(argv[i + 2]);
+			int             pipe_fd[2];
+			static long     late[60000];
+			long            samples = 0;
+			unsigned long long units = 0ull;
+			struct timespec start;
+			struct timespec now;
+
+			if (seconds < 1 || seconds > 60 || workers < 1 || workers > 16 || pipe(pipe_fd) != 0) {
+				printf("bench=refused\n");
+				i += 2;
+				continue;
+			}
+			fflush(stdout);
+			clock_gettime(CLOCK_MONOTONIC, &start);
+			for (long w = 0; w < workers; w++)
+				if (fork() == 0) {
+					unsigned long long done = 0ull;
+					volatile unsigned  x = 1u;
+
+					close(pipe_fd[0]);
+					do {
+						for (unsigned k = 0u; k < 100000u; k++)
+							x = x * 1103515245u + 12345u;
+						done++;
+						clock_gettime(CLOCK_MONOTONIC, &now);
+					} while (now.tv_sec - start.tv_sec < seconds);
+					(void)!write(pipe_fd[1], &done, sizeof done);
+					_exit(0);
+				}
+			close(pipe_fd[1]);
+			do {
+				struct timespec ms = { 0, 1000000L };
+				struct timespec before;
+
+				clock_gettime(CLOCK_MONOTONIC, &before);
+				nanosleep(&ms, NULL);
+				clock_gettime(CLOCK_MONOTONIC, &now);
+				if (samples < (long)(sizeof late / sizeof late[0]))
+					late[samples++] = ((now.tv_sec - before.tv_sec) * 1000000000L +
+					                   (now.tv_nsec - before.tv_nsec) - 1000000L) / 1000L;
+			} while (now.tv_sec - start.tv_sec < seconds);
+			for (long w = 0; w < workers; w++) {
+				unsigned long long one = 0ull;
+
+				if (read(pipe_fd[0], &one, sizeof one) == (ssize_t)sizeof one)
+					units += one;
+				wait(NULL);
+			}
+			close(pipe_fd[0]);
+			qsort(late, (size_t)samples, sizeof late[0], by_value);
+			printf("bench=work %llu/s wake p99 %ld us max %ld us\n", units / (unsigned long long)seconds,
+			       samples > 0 ? late[samples * 99 / 100] : -1L, samples > 0 ? late[samples - 1] : -1L);
+			i += 2;
+		} else if (strcmp(step, "stream") == 0) {
+			/* stream MS: copy 64 MiB back and forth for MS of CPU time,
+			 * a load on the memory bus that no share of CPU time keeps
+			 * from a neighbour. */
+			size_t          size = 64u << 20;
+			char           *from = malloc(size);
+			char           *to = malloc(size);
+			struct timespec now;
+			long long       until;
+
+			if (from != NULL && to != NULL) {
+				memset(from, 1, size);
+				clock_gettime(CLOCK_PROCESS_CPUTIME_ID, &now);
+				until = (long long)now.tv_sec * 1000 + now.tv_nsec / 1000000 + atol(arg);
+				do {
+					memcpy(to, from, size);
+					memcpy(from, to, size);
+					clock_gettime(CLOCK_PROCESS_CPUTIME_ID, &now);
+				} while ((long long)now.tv_sec * 1000 + now.tv_nsec / 1000000 < until);
+			}
+			free(from);
+			free(to);
+			printf("streamed=%s\n", arg);
 			i++;
 		} else if (strcmp(step, "spin") == 0) {
 			spin(atol(arg));

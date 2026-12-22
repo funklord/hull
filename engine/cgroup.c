@@ -476,3 +476,20 @@ const char *hull_cgroup_prepare(const char *base, const char *const *wanted, uns
 		return "the processes in this core's cgroup could not be moved aside for a limit below it";
 	return NULL;
 }
+
+unsigned hull_cgroup_ceiling(const char *base)
+{
+	char         parent[4200];
+	char         text[8192];
+	char        *slash;
+	cpu_set_bits set;
+	int          count;
+
+	snprintf(parent, sizeof parent, "%s", base);
+	if ((slash = strrchr(parent, '/')) != NULL)
+		*slash = '\0';
+	memset(&set, 0, sizeof set);
+	hull_cgroup_read(parent, "cpuset.cpus.exclusive", text, sizeof text);
+	count = cpu_parse(text, &set);
+	return count > 0 ? (unsigned)count : 0u;
+}
