@@ -274,6 +274,12 @@ where nothing else is available, since it needs only user namespaces.
   10 against a login session's 100 where the processors are contended,
   and costs nothing where they are not. Root's to set. `(cpu_weight N)`
   then shares that out among her machines.
+- Cores and memory the host's load cannot take, `(guaranteed (cpus 4)
+  (memory "2G"))`, for a test that times itself: CPUs no other process
+  runs on while the machine does, and memory never reclaimed from it,
+  within what `/etc/hull/users` gives the user (`ann cpus=4
+  memory=8G`, at most 8 CPUs). The cores are root's to give, by root
+  mode; the memory is not.
 - Nested namespaces work inside it: `unshare -rn` and rootless tools run
   in a machine.
 - A foreign architecture's tree, `(arch arm64)` (or arm, riscv64,

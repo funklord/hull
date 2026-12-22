@@ -70,7 +70,7 @@ place() { # FROM TO: a binary, and every library it links
 }
 missing=""
 for tool in sh cp chown chmod mkdir mknod cat sed mount setpriv ip env unshare sleep tr head grep \
-	qemu-system-x86_64; do
+	qemu-system-x86_64 id pgrep setsid tail find rmdir seq sort paste awk wc ls basename; do
 	at=$(command -v "$tool" 2> /dev/null || ls /usr/sbin/$tool /sbin/$tool 2> /dev/null | head -1)
 	case $at in
 	/*) place "$at" "/bin/$tool" ;;
@@ -90,6 +90,21 @@ cp "$rootfs/usr/sbin/modprobe" "$rootfs/sbin/modprobe"
 place "$hull" /bin/hull
 place "$helper" /bin/hull-root
 place "$(dirname "$hull")/hull-agent" /bin/hull-agent
+# hull's own kernel and modules beside it, for the vm nested in it: the
+# guest's kernel is hull's, whose release no /boot of the host's names.
+if [ -r "$(dirname "$hull")/vmlinuz-hull" ]; then
+	cp "$(dirname "$hull")/vmlinuz-hull" "$rootfs/bin/vmlinuz-hull"
+	cp -r "$(dirname "$hull")/modules-hull" "$rootfs/bin/modules-hull"
+fi
+# The boot script as the package installs it, its hull where it looks.
+mkdir -p "$rootfs/usr/libexec/hull" "$rootfs/etc/init.d"
+place "$hull" /usr/libexec/hull/hull
+cp debian/hull.init "$rootfs/etc/init.d/hull"
+# runuser, which wants PAM's configuration, as setpriv: the user's ids
+# and groups, which is what the script asks of it.
+printf '#!/bin/sh\n[ "$1" = -u ] || exit 2\nwho=$2\nshift 3\nexec setpriv --reuid "$who" --regid "$who" --init-groups "$@"\n' \
+	> "$rootfs/bin/runuser"
+chmod 755 "$rootfs/bin/runuser"
 cp "$probe" "$rootfs/srv/mroot/probe"
 printf 'root:x:0:0::/root:/bin/sh\ntester:x:1000:1000::/tmp:/bin/sh\n' > "$rootfs/etc/passwd"
 printf 'root:x:0:\ntester:x:1000:\n' > "$rootfs/etc/group"
@@ -101,6 +116,10 @@ handmade='(4:plan(5:class2:ns)(6:engine6:chroot)(7:machine(6:bridge6:nosuch)(7:n
 handmade_hash=sha256:$(printf 'hull root 1\nchroot\000ns\000(7:machine(6:bridge6:nosuch)(7:network6:bridge))' |
 	sha256sum | cut -c1-64)
 printf '%s' "$handmade" > "$rootfs/srv/handmade.plan"
+cores='(4:plan(5:class2:ns)(6:engine6:chroot)(7:machine(10:guaranteed(4:cpus1:2))))'
+cores_hash=sha256:$(printf 'hull root 1\nchroot\000ns\000(7:machine(10:guaranteed(4:cpus1:2)))' |
+	sha256sum | cut -c1-64)
+printf '%s' "$cores" > "$rootfs/srv/cores.plan"
 
 cat > "$rootfs/srv/run.sh" <<EOF
 modprobe -a bridge veth nf_tables nft_chain_nat nft_masq && echo modules=ok
@@ -221,12 +240,64 @@ echo "== serial listed"
 as /bin/hull run --accept "\$stoken" -f /tmp/s.conf 2>&1
 echo "status=\$?"
 echo "== snodes=\$(cd /run/hull-root/1000 2> /dev/null && echo *)"
+# Cores and memory guaranteed (guaranteed ...): the boot script gives
+# tester a ceiling of two CPUs and 64M, which takes nothing from anyone;
+# a machine asking for them unlisted is refused, listed runs on its two
+# alone while every other process has the rest, and they are the host's
+# again when it has gone. More than the ceiling is refused, and hull-root
+# asked directly does nothing to another's cgroup.
+mount | grep -q ' /sys/fs/cgroup ' || mount -t cgroup2 none /sys/fs/cgroup
+# The cores before it gone, idle a second, so that the next is the keeper's.
+sleep 2
+printf 'tester 100 cpus=2 memory=64M\n' > /etc/hull/users
+sh /etc/init.d/hull start; echo "init=\$?"
+echo "ceiling=\$(cat /sys/fs/cgroup/hull-1000/cpuset.cpus.exclusive) \$(cat /sys/fs/cgroup/hull-1000/memory.min)"
+echo "host=\$(cat /sys/fs/cgroup/cpuset.cpus.effective)"
+printf '(machine (source "dir:/tmp/mroot") (backend chroot) (mutable overlay) (network none) (guaranteed (cpus 2) (memory "32M")) (command "/probe" "affinity" "sleep" "3" "affinity"))\n' > /tmp/g.conf
+printf '(machine (source "dir:/tmp/mroot") (backend chroot) (mutable overlay) (network none) (guaranteed (cpus 3)) (command "/probe" "affinity"))\n' > /tmp/g3.conf
+printf '(machine (source "dir:/tmp/mroot") (backend chroot) (mutable overlay) (network none) (guaranteed (memory "128M")) (command "/probe" "affinity"))\n' > /tmp/gm.conf
+chown 1000:1000 /tmp/g.conf /tmp/g3.conf /tmp/gm.conf
+gtoken=\$(as /bin/hull plan --root-hash -f /tmp/g.conf 2> /dev/null | sed -n 's/.*: --accept //p')
+g3token=\$(as /bin/hull plan --root-hash -f /tmp/g3.conf 2> /dev/null | sed -n 's/.*: --accept //p')
+echo "gtoken=\$gtoken"
+echo "== cores unlisted"
+as /bin/hull run --accept "\$gtoken" -f /tmp/g.conf 2>&1
+echo "status=\$?"
+printf 'tester %s guaranteed.cpus\ntester %s guaranteed.cpus\n' "\${gtoken#root:}" "\${g3token#root:}" >> /etc/hull/root.conf
+echo "== cores listed"
+as /bin/hull run --accept "\$gtoken" -f /tmp/g.conf > /tmp/g.out 2>&1 &
+sleep 2
+echo "during=\$(cat /sys/fs/cgroup/cpuset.cpus.effective) \$(cat /sys/fs/cgroup/hull-1000/core-*/hull-*/memory.min 2> /dev/null)"
+wait \$!
+echo "status=\$?"
+cat /tmp/g.out
+sleep 1
+echo "after=\$(cat /sys/fs/cgroup/cpuset.cpus.effective) [\$(cat /sys/fs/cgroup/hull-1000/core-*/cpuset.cpus.exclusive 2> /dev/null | tr -d '\n')]"
+echo "== cores too many"
+as /bin/hull run --accept "\$g3token" -f /tmp/g3.conf 2>&1
+echo "status=\$?"
+echo "== memory too much"
+as /bin/hull run -f /tmp/gm.conf 2>&1
+echo "status=\$?"
+printf 'tester %s guaranteed.cpus\n' "$cores_hash" >> /etc/hull/root.conf
+mkdir /sys/fs/cgroup/other
+echo "== cores of another's"
+as /opt/hull-root cpus "$cores_hash" /sys/fs/cgroup/other < /srv/cores.plan 2>&1
+echo "status=\$?"
+echo "== cores climbing"
+as /opt/hull-root cpus "$cores_hash" /sys/fs/cgroup/hull-1000/../other < /srv/cores.plan 2>&1
+echo "status=\$?"
+mkdir /sys/fs/cgroup/hull-1000/rootmade && echo 2 > /sys/fs/cgroup/hull-1000/rootmade/cpuset.cpus.exclusive
+echo "== cores root's own"
+as /opt/hull-root cpus "$cores_hash" /sys/fs/cgroup/hull-1000/rootmade < /srv/cores.plan 2>&1
+echo "status=\$?"
+rmdir /sys/fs/cgroup/other /sys/fs/cgroup/hull-1000/rootmade
 echo "== log"
 cat /var/log/hull/root.log
 EOF
 
 # The host's qemu firmware and kernel, read-only, for the vm nested in it.
-printf '(machine (source "dir:./rootfs") (backend vm) (mutable overlay) (memory "2G") (cpus 2) (security (no_new_privs false)) (volumes (volume (host "/usr/share/qemu") (guest "/usr/share/qemu") (mode ro)) (volume (host "/usr/share/seabios") (guest "/usr/share/seabios") (mode ro)) (volume (host "/boot") (guest "/boot") (mode ro))) (command "/bin/sh" "/srv/run.sh"))\n' \
+printf '(machine (source "dir:./rootfs") (backend vm) (mutable overlay) (memory "2G") (cpus 4) (security (no_new_privs false)) (volumes (volume (host "/usr/share/qemu") (guest "/usr/share/qemu") (mode ro)) (volume (host "/usr/share/seabios") (guest "/usr/share/seabios") (mode ro)) (volume (host "/boot") (guest "/boot") (mode ro))) (command "/bin/sh" "/srv/run.sh"))\n' \
 	> "$root/vm.conf"
 out=$(cd / && timeout -k 2 400 "$hull" run -f "$root/vm.conf" 2>&1)
 got=$?
@@ -309,6 +380,34 @@ printf '%s\n' "$sunlisted" | grep -qx "tester $stoken devices.root" &&
 	printf '%s\n' "$slisted" | grep -qx 'status=0' &&
 	printf '%s\n' "$out" | grep -qx '== snodes=\*' ||
 	fail "a serial port the user may not open was not given to a vm by root mode alone" "$out"
+# Cores guaranteed: the ceiling CPUs 2 and 3 of the vm's four, CPU 0's
+# core and every other user's being left; refused unlisted; listed, the
+# machine on them alone and the host on the rest while it ran, and every
+# CPU the host's again after; three refused, the ceiling being two; 128M
+# kept refused, it being 64M; and hull-root refusing a cgroup that is not
+# the user's own, or a path climbing out of it, or one the user did not make.
+cases=$((cases + 1))
+gtoken=$(printf '%s\n' "$out" | sed -n 's/^gtoken=root://p')
+gunlisted=$(printf '%s\n' "$out" | sed -n '/^== cores unlisted/,/^status=/p')
+glisted=$(printf '%s\n' "$out" | sed -n '/^== cores listed/,/^after=/p')
+printf '%s\n' "$out" | grep -qx 'init=0' &&
+	printf '%s\n' "$out" | grep -qx 'ceiling=2-3 67108864' &&
+	printf '%s\n' "$out" | grep -qx 'host=0-3' &&
+	printf '%s\n' "$gunlisted" | grep -qx "tester $gtoken guaranteed.cpus" &&
+	printf '%s\n' "$gunlisted" | grep -qx 'status=125' &&
+	printf '%s\n' "$glisted" | grep -qx 'during=0-1 33554432' &&
+	printf '%s\n' "$glisted" | grep -qx 'status=0' &&
+	[ "$(printf '%s\n' "$glisted" | grep -cx 'affinity=2,3')" = 2 ] &&
+	printf '%s\n' "$glisted" | grep -qx 'after=0-3 \[\]' ||
+	fail "a machine was not given its guaranteed CPUs alone, or they were not given back" "$out"
+cases=$((cases + 1))
+printf '%s\n' "$out" | sed -n '/^== cores too many/,/^status=/p' | grep -q 'more than the 2 CPUs' &&
+	printf '%s\n' "$out" | sed -n '/^== cores too many/,/^status=/p' | grep -qx 'status=125' &&
+	printf '%s\n' "$out" | sed -n '/^== memory too much/,/^status=/p' | grep -q 'would keep 128 MiB together.*64 MiB' &&
+	printf '%s\n' "$out" | sed -n '/^== cores of another/,/^status=/p' | grep -q 'not a cgroup below this user' &&
+	printf '%s\n' "$out" | sed -n '/^== cores climbing/,/^status=/p' | grep -q 'not a cgroup.s path' &&
+	printf '%s\n' "$out" | sed -n '/^== cores root.s own/,/^status=/p' | grep -q 'not a cgroup this user made' ||
+	fail "more than the ceiling was given, or hull-root did what it must refuse" "$out"
 # The log: every grant and refusal it acted on, the bridge with its
 # machine; a refusal for another plan's bytes or another's process comes
 # before the listing is read, and is not a line.
@@ -319,7 +418,8 @@ printf '%s\n' "$log" | grep -q " start $token refused network.bridge\$" &&
 	printf '%s\n' "$log" | grep -Eq " bridge $token granted network.bridge machine=[0-9]+\$" &&
 	printf '%s\n' "$log" | grep -Eq " bridge $handmade_hash granted network.bridge machine=[0-9]+\$" &&
 	printf '%s\n' "$log" | grep -q " tap $vtoken granted network.bridge\$" &&
-	printf '%s\n' "$log" | grep -Eq " device $dtoken granted devices.root name=[0-9]+-[0-9]+\$" ||
+	printf '%s\n' "$log" | grep -Eq " device $dtoken granted devices.root name=[0-9]+-[0-9]+\$" &&
+	printf '%s\n' "$log" | grep -Eq " cpus $gtoken granted guaranteed.cpus cgroup=/sys/fs/cgroup/hull-1000/core-[0-9]+/hull-[0-9]+\$" ||
 	fail "the audit log is not what was granted and refused" "$log"
 
 case $rootfs in

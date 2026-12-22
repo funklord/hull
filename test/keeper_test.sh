@@ -65,7 +65,7 @@ conf slow '(memory "64M")' 'sleep 4; echo went on'
 out=$(sudo -n sh "$dir/init" start 2>&1; echo "status $?"; sudo -n sh "$dir/init" start 2>&1; echo "again $?"; sh "$dir/init" status)
 check "the service starts" "$out" '^status 0$'
 check "and started again is as it was" "$out" '^again 0$'
-check "and says whose keeper runs" "$out" "^hull: $(id -un): keeper [0-9]+, weight 100\$"
+check "and says whose keeper runs" "$out" "^hull: $(id -un): keeper [0-9]+, weight 100, cpus none guaranteed at most, memory 0\$"
 check "doctor finds it" "$(timeout 30 "$hull" doctor 2> /dev/null)" "memory limits: cgroup v2, the core started in the user's own"
 check "a machine is below the user's cgroup" "$(run where)" "^0::/$name-$id/core-[0-9]+/hull-[0-9]+\$"
 check "its memory is held to" "$(run eats)" "killed at the machine's \\(memory"
@@ -92,7 +92,7 @@ weigh() { # LINE'S-REST: the users file so, and what the service makes of it
 	echo "status $? weight $(cat "$group/cpu.weight")"
 }
 check "a weight is taken up" "$(weigh 10)" '^status 0 weight 10$'
-check "under the keeper there was" "$(sh "$dir/init" status)" "keeper $keeper, weight 10\$"
+check "under the keeper there was" "$(sh "$dir/init" status)" "keeper $keeper, weight 10,"
 check "beside the sessions', not below a cgroup of hull's" "$(cat "/proc/$keeper/cgroup")" "^0::/$name-$id/keeper\$"
 check "and is not the user's to raise" "$( (echo 100 > "$group/cpu.weight") 2>&1; cat "$group/cpu.weight")" '^10$'
 check "a comment may follow it" "$(weigh '20 # yields')" '^status 0 weight 20$'
@@ -103,6 +103,35 @@ for bad in 0 10001 ten -5 99999999999999999999; do
 done
 weigh 10 > /dev/null
 check "none is the host's 100 again" "$(weigh '')" '^status 0 weight 100$'
+
+# What the user's machines may be guaranteed: a ceiling of root's, two
+# CPUs of one core or two, and 64M, which takes nothing from anybody; a
+# machine keeping 32M of it while it runs, the core's the sum, and nothing
+# after; more than the ceiling refused, and more than 8 CPUs.
+conf kept '(guaranteed (memory "32M"))' 'sleep 3; echo kept'
+conf greedy '(guaranteed (memory "128M"))' 'echo kept'
+check "a ceiling is taken up" "$(weigh 'cpus=2 memory=64M'; cat "$group/cpuset.cpus.exclusive" "$group/memory.min")" \
+	'^status 0 weight 100
+[0-9]+[,-][0-9]+
+67108864$'
+check "and said" "$(sh "$dir/init" status)" "keeper $keeper, weight 100, cpus [0-9]+[,-][0-9]+ guaranteed at most, memory 67108864\$"
+check "taking no CPU from anybody" "$(cat /sys/fs/cgroup/cpuset.cpus.effective)" "^0-$(($(nproc --all) - 1))\$"
+check "and is not the user's to raise" "$( (echo 1G > "$group/memory.min") 2>&1; cat "$group/memory.min")" '^67108864$'
+run kept > "$dir/kept.out" &
+kept=$!
+sleep 1.5
+check "a machine keeps its memory" "$(for at in "$group"/core-*/hull-*; do cat "$at/memory.min" "${at%/*}/memory.min"; done 2> /dev/null)" '^33554432
+33554432$'
+wait $kept
+check "and runs" "$(cat "$dir/kept.out")" '^kept$'
+check "and gives it back" "$( (echo 0; cat "$group"/core-*/memory.min) 2> /dev/null | sort -u)" '^0$'
+check "more than the ceiling is refused" "$(run greedy)" 'would keep 128 MiB together, and /etc/hull/users gives them 64 MiB'
+check "and more than 8 CPUs" "$(weigh 'cpus=10')" 'cpus=10 is more than the 8 a user may be guaranteed'
+check "or none of whole cores" "$(weigh '10 cpus=3 memory=1x')" 'memory=1x is not a size'
+check "with a weight before it" "$(cat "$group/cpu.weight")" '^10$'
+check "none is no ceiling again" "$(weigh ''; cat "$group/cpuset.cpus.exclusive" "$group/memory.min")" '^status 0 weight 100
+
+0$'
 
 # From inside a machine that sees the socket, the user's own uid: refused,
 # as that core would be outside the machine.

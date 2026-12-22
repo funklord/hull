@@ -547,6 +547,9 @@ hull_matrix_status hull_matrix_resolve(const hull_spec *spec, const hull_sexpr_f
 		 * may pass or not, whatever the devices it names. */
 		else if (hull_sexpr_is(&spec->doc, &key, "devices"))
 			resolve_record(&r, "devices", &entry);
+		/* guaranteed.cpus, root's to give, and guaranteed.memory, not. */
+		else if (hull_sexpr_is(&spec->doc, &key, "guaranteed"))
+			resolve_record(&r, "guaranteed", &entry);
 		else if (hull_sexpr_is(&spec->doc, &key, "backend") ||
 		         hull_sexpr_is(&spec->doc, &key, "restart") ||
 		         hull_sexpr_is(&spec->doc, &key, "env_file") ||

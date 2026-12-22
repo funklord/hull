@@ -1407,6 +1407,25 @@ int main(int argc, char **argv)
 #else
 			printf("cpu=not x86_64\n");
 #endif
+		} else if (strcmp(step, "affinity") == 0) {
+			/* The CPUs it may run on, as a cpuset list names them
+			 * one by one: a (guaranteed (cpus N)) machine's are its
+			 * partition's. */
+			cpu_set_t set;
+			int       first = 1;
+
+			CPU_ZERO(&set);
+			if (sched_getaffinity(0, sizeof set, &set) != 0) {
+				printf("affinity=%s\n", strerror(errno));
+			} else {
+				printf("affinity=");
+				for (int c = 0; c < CPU_SETSIZE; c++)
+					if (CPU_ISSET(c, &set)) {
+						printf("%s%d", first ? "" : ",", c);
+						first = 0;
+					}
+				printf("\n");
+			}
 		} else if (strcmp(step, "sendline") == 0 || strcmp(step, "getline") == 0) {
 			/* A serial port, raw: no echo, no line discipline, the
 			 * bytes as they come (section 8, Lines). */

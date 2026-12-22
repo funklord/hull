@@ -148,6 +148,9 @@ struct hull_machine {
 	char             scratch_size[24];
 	unsigned long long processes;  /* (processes N), or 0 */
 	unsigned         cpu_weight;   /* (cpu_weight N), or 0 */
+	unsigned         guaranteed_cpus;   /* (guaranteed (cpus N)), or 0 */
+	unsigned long long guaranteed_memory; /* (guaranteed (memory SIZE)), or 0 */
+	char             guaranteed_root[72]; /* root mode's hash, hull-root making the partition */
 	char            *hostname;   /* or NULL */
 	char            *init;       /* (init PATH): the image's init, PID 1 once handed to */
 	char             binfmt[400]; /* a foreign arch's binfmt_misc registration, or "" */
@@ -369,6 +372,8 @@ static void cgroup_settle(const char *base)
 		cgroup_write(base, "cgroup.subtree_control", "-memory");
 	if (cgroup_has(base, "cgroup.subtree_control", "pids"))
 		cgroup_write(base, "cgroup.subtree_control", "-pids");
+	if (cgroup_has(base, "cgroup.subtree_control", "cpuset"))
+		cgroup_write(base, "cgroup.subtree_control", "-cpuset");
 	if (cgroup_move(rest, base) == 0)
 		rmdir(rest);
 }
@@ -403,6 +408,9 @@ static int own_cgroup(char *base, size_t cap)
 	return 0;
 }
 
+typedef struct cpu_set_bits cpu_set_bits;
+static void cgroup_gather(const char *base, const cpu_set_bits *adding);
+
 static void release(hull_machine *m)
 {
 	if (m->cgroup[0] != '\0') {
@@ -411,6 +419,9 @@ static void release(hull_machine *m)
 		pthread_mutex_lock(&cgroup_lock);
 		remove_cgroup_tree(m->cgroup, 0u);
 		*leaf = '\0';
+		/* What it was guaranteed back to the host, the rest kept. */
+		if (m->guaranteed_cpus != 0u || m->guaranteed_memory != 0u)
+			cgroup_gather(m->cgroup, NULL);
 		cgroup_settle(m->cgroup);
 		pthread_mutex_unlock(&cgroup_lock);
 	}
@@ -905,6 +916,27 @@ static const char *read_plan(hull_machine *m, const hull_sexpr_doc *doc)
 		if (weight > 10000ull)
 			return "(cpu_weight N) is from 1 to 10000, the host's own work being 100";
 		m->cpu_weight = (unsigned)weight;
+	}
+	{
+		hull_sexpr_form given;
+
+		if (hull_access_find(doc, &machine, "guaranteed", &given)) {
+			if ((source = hull_access_value(doc, &given, "cpus")) != NULL) {
+				m->guaranteed_cpus = (unsigned)strtoul(source, NULL, 10);
+				free(source);
+			}
+			if ((source = hull_access_value(doc, &given, "memory")) != NULL) {
+				m->guaranteed_memory = bytes_of(source);
+				free(source);
+			}
+		}
+		/* A partition takes its CPUs from every other process on the host,
+		 * which the kernel lets root alone do (section 7). */
+		if (m->guaranteed_cpus != 0u && getuid() != 0 &&
+		    !hull_access_root(doc, "guaranteed.cpus", m->guaranteed_root, sizeof m->guaranteed_root))
+			return "(guaranteed (cpus N)) takes cores from every other process on the host, which only "
+			       "root may: hull's core run as root, or root mode (--accept root:HASH, hull plan "
+			       "--root-hash), within the cpus=N /etc/hull/users gives the user";
 	}
 	m->scratch_count = hull_access_scratch(doc, &machine, m->scratch, m->scratch_size,
 	                                       sizeof m->scratch_size);
@@ -3526,6 +3558,250 @@ static int make_cgroup(hull_machine *m, const char *base)
 	return -1;
 }
 
+/* --- guaranteed: CPUs of a machine's alone, memory kept -------------- */
+
+#define MAX_CPUS 4096
+
+struct cpu_set_bits {
+	unsigned char bit[MAX_CPUS / 8];
+};
+
+static int cpu_has(const cpu_set_bits *set, unsigned cpu)
+{
+	return cpu < MAX_CPUS && (set->bit[cpu / 8u] & (1u << (cpu % 8u))) != 0;
+}
+
+static void cpu_add(cpu_set_bits *set, unsigned cpu)
+{
+	if (cpu < MAX_CPUS)
+		set->bit[cpu / 8u] |= (unsigned char)(1u << (cpu % 8u));
+}
+
+/* A cpuset list, 0-3,8, added to `set`: how many it names, or -1. */
+static int cpu_parse(const char *text, cpu_set_bits *set)
+{
+	int count = 0;
+
+	while (*text != '\0' && *text != '\n') {
+		char         *end;
+		unsigned long from = strtoul(text, &end, 10);
+		unsigned long to = from;
+
+		if (end == text || from >= MAX_CPUS)
+			return -1;
+		if (*end == '-') {
+			text = end + 1;
+			to = strtoul(text, &end, 10);
+			if (end == text || to < from || to >= MAX_CPUS)
+				return -1;
+		}
+		for (unsigned long c = from; c <= to; c++, count++)
+			cpu_add(set, (unsigned)c);
+		text = end;
+		if (*text == ',')
+			text++;
+		else if (*text != '\0' && *text != '\n')
+			return -1;
+	}
+	return count;
+}
+
+/* `set` as a cpuset list, every CPU named, into `out`. */
+static void cpu_format(const cpu_set_bits *set, char *out, size_t cap)
+{
+	size_t at = 0u;
+
+	out[0] = '\0';
+	for (unsigned c = 0u; c < MAX_CPUS && at + 8u < cap; c++)
+		if (cpu_has(set, c))
+			at += (size_t)snprintf(out + at, cap - at, "%s%u", at != 0u ? "," : "", c);
+}
+
+/* The first line of a cgroup's `file`, or "" where there is none. */
+static void cgroup_read(const char *dir, const char *file, char *out, size_t cap)
+{
+	char  path[4400];
+	FILE *in;
+
+	out[0] = '\0';
+	snprintf(path, sizeof path, "%s/%s", dir, file);
+	if ((in = fopen(path, "re")) == NULL)
+		return;
+	if (fgets(out, (int)cap, in) == NULL)
+		out[0] = '\0';
+	fclose(in);
+	out[strcspn(out, "\n")] = '\0';
+}
+
+/* What the machines below `base` are guaranteed together, given to it:
+ * its cpuset.cpus.exclusive their CPUs, `adding` too, and its memory.min
+ * their memory, as a cgroup's are within its parent's alone. Where one
+ * has gone, what it had goes back to the host. */
+static void cgroup_gather(const char *base, const cpu_set_bits *adding)
+{
+	DIR               *list = opendir(base);
+	struct dirent     *entry;
+	cpu_set_bits       cpus;
+	unsigned long long memory = 0ull;
+	char               text[8192];
+
+	if (adding != NULL)
+		cpus = *adding;
+	else
+		memset(&cpus, 0, sizeof cpus);
+	while (list != NULL && (entry = readdir(list)) != NULL) {
+		char below[4300];
+
+		if (strncmp(entry->d_name, "hull-", 5u) != 0 || !isdigit((unsigned char)entry->d_name[5]) ||
+		    (size_t)snprintf(below, sizeof below, "%s/%s", base, entry->d_name) >= sizeof below)
+			continue;
+		cgroup_read(below, "cpuset.cpus.exclusive", text, sizeof text);
+		(void)cpu_parse(text, &cpus);
+		cgroup_read(below, "memory.min", text, sizeof text);
+		memory += strtoull(text, NULL, 10);
+	}
+	if (list != NULL)
+		closedir(list);
+	cpu_format(&cpus, text, sizeof text);
+	snprintf(text + strlen(text), sizeof text - strlen(text), "%s", text[0] == '\0' ? "\n" : "");
+	(void)cgroup_write(base, "cpuset.cpus.exclusive", text);
+	snprintf(text, sizeof text, "%llu", memory);
+	(void)cgroup_write(base, "memory.min", text);
+}
+
+/*
+ * (guaranteed (cpus N) (memory SIZE)), given to m->cgroup below `base`:
+ * memory.min, kept from reclaim within what base's parent, the user's own
+ * cgroup, is kept as /etc/init.d/hull wrote it; and N of the CPUs it wrote
+ * there as the user's ceiling, whole cores first, those no other machine
+ * of the core's has, made a cpuset partition -- by the kernel's rule
+ * root's to make, so hull-root's in root mode. NULL, or why.
+ */
+static const char *guarantee(hull_machine *m, const char *base)
+{
+	static char  why[600];
+	char         parent[4200];
+	char         text[8192];
+	cpu_set_bits ceiling;
+	cpu_set_bits taken;
+	cpu_set_bits chosen;
+	unsigned     count = 0u;
+	int          most;
+	char        *slash;
+
+	snprintf(parent, sizeof parent, "%s", base);
+	if ((slash = strrchr(parent, '/')) != NULL)
+		*slash = '\0';
+	if (m->guaranteed_memory != 0u) {
+		unsigned long long kept;
+		unsigned long long asked = 0ull;
+
+		cgroup_read(parent, "memory.min", text, sizeof text);
+		kept = strtoull(text, NULL, 10);
+		snprintf(text, sizeof text, "%llu", m->guaranteed_memory);
+		if (cgroup_write(m->cgroup, "memory.min", text) != 0)
+			return "memory.min could not be written";
+		cgroup_gather(base, NULL);
+		cgroup_read(base, "memory.min", text, sizeof text);
+		asked = strtoull(text, NULL, 10);
+		if (kept == 0ull)
+			return "(guaranteed (memory SIZE)) wants memory=SIZE after the user's name in "
+			       "/etc/hull/users, which /etc/init.d/hull gives as the most their machines keep";
+		if (asked > kept) {
+			snprintf(why, sizeof why, "(guaranteed (memory SIZE)): the user's machines would keep "
+			         "%llu MiB together, and /etc/hull/users gives them %llu MiB", asked >> 20, kept >> 20);
+			return why;
+		}
+	}
+	if (m->guaranteed_cpus == 0u)
+		return NULL;
+	memset(&ceiling, 0, sizeof ceiling);
+	memset(&taken, 0, sizeof taken);
+	memset(&chosen, 0, sizeof chosen);
+	cgroup_read(parent, "cpuset.cpus.exclusive", text, sizeof text);
+	if ((most = cpu_parse(text, &ceiling)) <= 0)
+		return "(guaranteed (cpus N)) wants cpus=N after the user's name in /etc/hull/users, "
+		       "which /etc/init.d/hull gives as the CPUs their machines may have alone";
+	{
+		DIR           *list = opendir(base);
+		struct dirent *entry;
+		const char    *own = strrchr(m->cgroup, '/') + 1;
+
+		while (list != NULL && (entry = readdir(list)) != NULL) {
+			char below[4300];
+
+			if (strncmp(entry->d_name, "hull-", 5u) != 0 || strcmp(entry->d_name, own) == 0 ||
+			    (size_t)snprintf(below, sizeof below, "%s/%s", base, entry->d_name) >= sizeof below)
+				continue;
+			cgroup_read(below, "cpuset.cpus.exclusive", text, sizeof text);
+			(void)cpu_parse(text, &taken);
+		}
+		if (list != NULL)
+			closedir(list);
+	}
+	/* Whole cores first, both of a core's threads, then what is left. */
+	for (int pass = 0; pass < 2 && count < m->guaranteed_cpus; pass++)
+		for (unsigned c = 0u; c < MAX_CPUS && count < m->guaranteed_cpus; c++) {
+			cpu_set_bits core;
+			char         path[96];
+			FILE        *in;
+			int          n = 1;
+			int          free_all = 1;
+
+			if (!cpu_has(&ceiling, c) || cpu_has(&taken, c) || cpu_has(&chosen, c))
+				continue;
+			memset(&core, 0, sizeof core);
+			cpu_add(&core, c);
+			snprintf(path, sizeof path, "/sys/devices/system/cpu/cpu%u/topology/thread_siblings_list", c);
+			if (pass == 0 && (in = fopen(path, "re")) != NULL) {
+				if (fgets(text, sizeof text, in) != NULL) {
+					memset(&core, 0, sizeof core);
+					n = cpu_parse(text, &core);
+				}
+				fclose(in);
+			}
+			for (unsigned k = 0u; k < MAX_CPUS && n > 0; k++)
+				if (cpu_has(&core, k) && (!cpu_has(&ceiling, k) || cpu_has(&taken, k) || cpu_has(&chosen, k)))
+					free_all = 0;
+			if (n <= 0 || !free_all || count + (unsigned)n > m->guaranteed_cpus)
+				continue;
+			for (unsigned k = 0u; k < MAX_CPUS; k++)
+				if (cpu_has(&core, k))
+					cpu_add(&chosen, k);
+			count += (unsigned)n;
+		}
+	if (m->guaranteed_cpus > (unsigned)most) {
+		snprintf(why, sizeof why, "(guaranteed (cpus %u)) is more than the %d CPUs /etc/hull/users "
+		         "gives the user", m->guaranteed_cpus, most);
+		return why;
+	}
+	if (count < m->guaranteed_cpus) {
+		snprintf(why, sizeof why, "(guaranteed (cpus %u)): %u of the %d CPUs /etc/hull/users gives the "
+		         "user are free, the others their other machines'", m->guaranteed_cpus, count, most);
+		return why;
+	}
+	cgroup_gather(base, &chosen);
+	cpu_format(&chosen, text, sizeof text);
+	if (cgroup_write(m->cgroup, "cpuset.cpus.exclusive", text) != 0)
+		return "the machine's cpuset.cpus.exclusive could not be written";
+	if (getuid() == 0) {
+		if (cgroup_write(m->cgroup, "cpuset.cpus.partition", "root") != 0)
+			return "the machine's cgroup could not be made a cpuset partition";
+	} else {
+		const char *args[] = { "cpus", m->guaranteed_root, m->cgroup, NULL };
+
+		if (hull_root_call(args, (const uint8_t *)m->plan, m->plan_length, NULL, 0u, why,
+		                   sizeof why) != 0)
+			return why;
+	}
+	cgroup_read(m->cgroup, "cpuset.cpus.partition", text, sizeof text);
+	if (strcmp(text, "root") != 0) {
+		snprintf(why, sizeof why, "the kernel made the machine's cgroup no cpuset partition: %.200s", text);
+		return why;
+	}
+	return NULL;
+}
+
 /*
  * cpus and memory where no systemd manager is there to ask and the core's
  * own cgroup is the user's: cpu.max and memory.max of a cgroup of the
@@ -3543,6 +3819,8 @@ static const char *own_limits(hull_machine *m)
 		{ "cpu",    m->cpus != 0u || m->cpu_weight != 0u },
 		{ "memory", m->memory != 0u },
 		{ "pids",   m->processes != 0u },
+		{ "cpuset", m->guaranteed_cpus != 0u },
+		{ "memory", m->guaranteed_memory != 0u },
 	};
 	const char *why = NULL;
 	char        base[4200];
@@ -3558,9 +3836,13 @@ static const char *own_limits(hull_machine *m)
 		if (!controllers[i].wanted)
 			continue;
 		if (!cgroup_has(base, "cgroup.controllers", controllers[i].name))
-			why = "this core's cgroup is the user's and was not given the cpu, memory and pids "
+			why = m->guaranteed_cpus != 0u && strcmp(controllers[i].name, "cpuset") == 0 ?
+			      "this core's cgroup has no cpuset controller, which /etc/init.d/hull gives a user "
+			      "with cpus=N after their name in /etc/hull/users" :
+			      "this core's cgroup is the user's and was not given the cpu, memory and pids "
 			      "controllers the limits want";
-		else if (!cgroup_has(base, "cgroup.subtree_control", controllers[i].name))
+		else if (!cgroup_has(base, "cgroup.subtree_control", controllers[i].name) &&
+		         strstr(text, controllers[i].name) == NULL)
 			at += (size_t)snprintf(text + at, sizeof text - at, "%s+%s", at != 0u ? " " : "",
 			                       controllers[i].name);
 	}
@@ -3602,6 +3884,8 @@ static const char *own_limits(hull_machine *m)
 		if (cgroup_write(m->cgroup, "pids.max", text) != 0)
 			why = "pids.max could not be written";
 	}
+	if (why == NULL && (m->guaranteed_cpus != 0u || m->guaranteed_memory != 0u))
+		why = guarantee(m, base);
 	if (why != NULL && m->cgroup[0] == '\0')
 		cgroup_settle(base);
 	pthread_mutex_unlock(&cgroup_lock);
@@ -3610,7 +3894,8 @@ static const char *own_limits(hull_machine *m)
 
 static int limited(const hull_machine *m)
 {
-	return m->cpus != 0u || m->memory != 0u || m->processes != 0u || m->cpu_weight != 0u;
+	return m->cpus != 0u || m->memory != 0u || m->processes != 0u || m->cpu_weight != 0u ||
+	       m->guaranteed_cpus != 0u || m->guaranteed_memory != 0u;
 }
 
 /* The machine's own cgroup's count of `event` in `file`, 0 where there is
@@ -3681,6 +3966,17 @@ static const char *start_limits(hull_machine *m, char *why, size_t cap)
 	unsigned    n = 0u;
 	unsigned    properties = 1u;
 
+	/* A partition and memory.min are no scope's to give: hull's own
+	 * cgroup's, or nothing. */
+	if (m->guaranteed_cpus != 0u || m->guaranteed_memory != 0u) {
+		const char *own = own_limits(m);
+
+		if (own == NULL)
+			return NULL;
+		snprintf(why, cap, "(guaranteed ...) is given in a cgroup of hull's own, below the user's that "
+		         "/etc/init.d/hull makes: %s", own);
+		return why;
+	}
 	snprintf(unit, sizeof unit, "hull-%ld.scope", (long)m->pid);
 	snprintf(pid_text, sizeof pid_text, "%ld", (long)m->pid);
 	argv[n++] = "busctl";
@@ -4061,7 +4357,8 @@ static hull_status chroot_create(hull_core *core, hull_buf plan, hull_machine **
 	reason = read_plan(m, &doc);
 	/* Kept for a machine kept, which persists it, and for one hull-root
 	 * puts on a bridge, which checks it (section 7). */
-	if (reason == NULL && (m->keep || m->bridge_root[0] != '\0' || m->devices_root[0] != '\0')) {
+	if (reason == NULL && (m->keep || m->bridge_root[0] != '\0' || m->devices_root[0] != '\0' ||
+	                       m->guaranteed_root[0] != '\0')) {
 		m->plan_length = plan.len;
 		if ((m->plan = malloc(plan.len)) == NULL)
 			reason = "out of memory";
@@ -5659,6 +5956,12 @@ static const hull_cap_entry entries[] = {
 	  "to the machine's init before the command starts, the command waiting its turn", NULL },
 	{ "cpu_weight",             HULL_SUP_NATIVE,
 	  "a systemd scope's CPUWeight, or a delegated cgroup's cpu.weight", NULL },
+	{ "guaranteed.memory",      HULL_SUP_NATIVE,
+	  "memory.min of a cgroup of hull's own, within the memory=SIZE /etc/hull/users gives the user",
+	  NULL },
+	{ "guaranteed.cpus",        HULL_SUP_REJECTED,
+	  "a cpuset partition, CPUs no other process has, within the cpus=N /etc/hull/users gives the "
+	  "user: root's to make, hull run as root, or root mode's hull-root", "root" },
 	{ "needs",                  HULL_SUP_NATIVE,
 	  "looked for on the host before the run takes its place in a pool", NULL },
 	{ "scratch",                HULL_SUP_NATIVE,

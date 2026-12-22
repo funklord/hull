@@ -607,6 +607,15 @@ static const key graphics_card_keys[] = {
 };
 static const schema graphics_card = TABLE(graphics_card_keys);
 
+/* (guaranteed (cpus 4) (memory "2G")): cores of the machine's alone, a
+ * cpuset partition, and memory kept from reclaim, memory.min, within the
+ * ceiling the host's /etc/hull/users gives its user. */
+static const key guaranteed_keys[] = {
+	{ .name = "cpus",   .type = COUNT },
+	{ .name = "memory", .type = STRING, .value = size },
+};
+static const schema guaranteed = TABLE(guaranteed_keys);
+
 static const key device_keys[] = {
 	{ .name = "usb",      .type = ENTRIES, .nonempty = 1, .record = &usb_device, .entry = "device" },
 	{ .name = "serial",   .type = STRINGS, .nonempty = 1, .value = absolute },
@@ -1254,6 +1263,8 @@ static const key machine_keys[] = {
 	/* The graphics card, its nodes and as much of its memory as dirigent
 	 * leases it, after stdin. */
 	{ .name = "graphics_card", .type = RECORD, .record = &graphics_card },
+	/* Cores and memory the host's load cannot take, after graphics_card. */
+	{ .name = "guaranteed",    .type = RECORD, .record = &guaranteed },
 };
 static hull_spec_status machine_across(walk *w, const hull_sexpr_form *record,
                                        const hull_sexpr_form *found, uint64_t present);

@@ -14,6 +14,11 @@
 #                    after the name, 1 to 10000, is what all their machines
 #                    weigh together for a busy processor against a login
 #                    session's or a service's 100, which it is without one.
+#                    cpus=N and memory=SIZE after it are what the user's
+#                    machines may be guaranteed (guaranteed ...): N CPUs,
+#                    whole cores of one node, at most 8, and SIZE kept from
+#                    reclaim, at most half the host's; nothing is taken from
+#                    anyone until such a machine runs.
 ### END INIT INFO
 
 # Does nothing without /etc/hull/users, and nothing under systemd, whose
@@ -48,7 +53,114 @@ weigh() { # NAME CGROUP WEIGHT: root's to set, so a user cannot raise their own
 	echo "$3" > "$2/cpu.weight"
 }
 
-start_user() { # NAME WEIGHT
+expand() { # CPULIST: one CPU a line, from 0-3,8 and the like
+	echo "$1" | tr ',' '\n' | while IFS=- read -r from to; do
+		[ -n "$from" ] || continue
+		seq "$from" "${to:-$from}"
+	done
+}
+
+# The most CPUs a user's machines may be guaranteed (holder, 2026-12-22).
+most_cpus=8
+
+pick_cpus() { # COUNT OWN: COUNT CPUs as a list, whole cores of one node,
+	# the highest first, none of CPU 0's core nor another user's ceiling
+	taken=$(for other in "$groups"-*; do
+		[ "$other" = "$2" ] || [ ! -r "$other/cpuset.cpus.exclusive" ] ||
+			expand "$(cat "$other/cpuset.cpus.exclusive")"
+	done; expand "$(cat /sys/devices/system/cpu/cpu0/topology/thread_siblings_list)")
+	# A kernel without NUMA has no nodes: its CPUs are one.
+	nodes=$(ls -d /sys/devices/system/node/node[0-9]*/cpulist 2> /dev/null | sort -V -r)
+	for node in ${nodes:-/sys/devices/system/cpu/online}; do
+		chosen=
+		count=0
+		for cpu in $(expand "$(cat "$node")" | sort -n -r); do
+			[ "$count" -lt "$1" ] || break
+			siblings=$(expand "$(cat /sys/devices/system/cpu/cpu"$cpu"/topology/thread_siblings_list)")
+			case " $chosen " in *" $cpu "*) continue ;; esac
+			free=1
+			for s in $siblings; do
+				echo "$taken" | grep -qx "$s" && free=0
+			done
+			[ "$free" = 1 ] || continue
+			n=$(echo "$siblings" | wc -l)
+			[ $((count + n)) -le "$1" ] || continue
+			chosen="$chosen $siblings"
+			count=$((count + n))
+		done
+		if [ "$count" = "$1" ]; then
+			echo $chosen | tr ' ' '\n' | sort -n | paste -s -d , -
+			return 0
+		fi
+	done
+	return 1
+}
+
+bytes() { # SIZE: 512M, 8G and the like, in bytes, or nothing
+	case $1 in
+	*[!0-9KMGkmg]* | '' | [!0-9]*) ;;
+	*[Kk]) echo $(( ${1%?} * 1024 )) ;;
+	*[Mm]) echo $(( ${1%?} * 1048576 )) ;;
+	*[Gg]) echo $(( ${1%?} * 1073741824 )) ;;
+	*[0-9]) echo "$1" ;;
+	esac
+}
+
+guarantee() { # NAME CGROUP WORDS...: cpus=N and memory=SIZE, root's to set
+	name=$1
+	at=$2
+	shift 2
+	cpus=
+	memory=0
+	bad=0
+	for word in "$@"; do
+		case $word in
+		cpus=*) cpus=${word#cpus=} ;;
+		memory=*) memory=${word#memory=} ;;
+		*) echo "hull: $users: $name: $word is neither cpus=N nor memory=SIZE" >&2; bad=1 ;;
+		esac
+	done
+	list=
+	case $cpus in
+	'') ;;
+	*[!0-9]*) echo "hull: $users: $name: cpus=$cpus is not a count" >&2; bad=1 ;;
+	*)
+		if [ "$cpus" -gt "$most_cpus" ]; then
+			echo "hull: $users: $name: cpus=$cpus is more than the $most_cpus a user may be guaranteed" >&2
+			bad=1
+		elif [ "$cpus" -gt 0 ] && ! list=$(pick_cpus "$cpus" "$at"); then
+			echo "hull: $users: $name: no $cpus CPUs of whole cores on one node are free" >&2
+			list=
+			bad=1
+		fi
+		;;
+	esac
+	if [ -n "$list" ]; then
+		grep -qw cpuset "$top/cgroup.subtree_control" || echo +cpuset > "$top/cgroup.subtree_control"
+	fi
+	if [ -e "$at/cpuset.cpus.exclusive" ]; then
+		echo "$list" > "$at/cpuset.cpus.exclusive" || bad=1
+		[ -z "$list" ] || echo +cpuset > "$at/cgroup.subtree_control" || bad=1
+	elif [ -n "$list" ]; then
+		echo "hull: $name: no cpuset controller here, so no CPUs are guaranteed" >&2
+		bad=1
+	fi
+	kept=$(bytes "$memory")
+	total=$(( $(awk '/^MemTotal:/ { print $2 }' /proc/meminfo) * 1024 ))
+	if [ -z "$kept" ]; then
+		echo "hull: $users: $name: memory=$memory is not a size" >&2
+		kept=0
+		bad=1
+	elif [ "$kept" -gt $((total / 2)) ]; then
+		echo "hull: $users: $name: memory=$memory is more than half the host's" >&2
+		kept=0
+		bad=1
+	fi
+	echo "$kept" > "$at/memory.min" || bad=1
+	return $bad
+}
+
+start_user() { # NAME WEIGHT WORDS...
 	if ! id=$(id -u "$1" 2> /dev/null); then
 		echo "hull: $users: no user $1" >&2
 		return 1
@@ -58,6 +170,10 @@ start_user() { # NAME WEIGHT
 	mkdir -p "$run/$id" "$own/keeper" || return 1
 	weighed=0
 	weigh "$1" "$own" "$2" || weighed=1
+	name=$1
+	shift 2
+	guarantee "$name" "$own" "$@" || weighed=1
+	set -- "$name"
 	[ -z "$(pid_of "$id")" ] || return $weighed
 	group=$(id -g "$1")
 	chown "$id:$group" "$run/$id" && chmod 0700 "$run/$id" || return 1
@@ -99,9 +215,14 @@ start() {
 	fi
 	failed=0
 	while read -r name weight rest; do
+		rest=${rest%%#*}
+		case $weight in
+		*=*) rest="$weight $rest"; weight= ;;
+		esac
 		case $name in
 		'' | '#'*) ;;
-		*) start_user "$name" "${weight%%#*}" < /dev/null || failed=1 ;;
+		# shellcheck disable=SC2086 # the words after the weight, one by one
+		*) start_user "$name" "${weight%%#*}" $rest < /dev/null || failed=1 ;;
 		esac
 	done < "$users"
 	return $failed
@@ -132,8 +253,10 @@ status() {
 		esac
 		any=0
 		id=$(id -u "$name" 2> /dev/null)
+		guaranteed=$(cat "$groups-$id/cpuset.cpus.exclusive" 2> /dev/null)
 		if pid=$(pid_of "$id") && [ -n "$pid" ]; then
-			echo "hull: $name: keeper $pid, weight $(cat "$groups-$id/cpu.weight")"
+			echo "hull: $name: keeper $pid, weight $(cat "$groups-$id/cpu.weight")," \
+				"cpus ${guaranteed:-none} guaranteed at most, memory $(cat "$groups-$id/memory.min")"
 		else
 			echo "hull: $name: no keeper"
 			all=3

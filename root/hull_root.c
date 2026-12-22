@@ -26,6 +26,16 @@
  *                                   /run/hull-root/UID/NAME, on a tmpfs of
  *                                   root mode's own that is not nodev, for
  *                                   the engine to bind in its place
+ *   hull-root cpus HASH CGROUP      the plan on stdin: CGROUP, the user's
+ *                                   own below /sys/fs/cgroup/hull-UID,
+ *                                   its cpuset.cpus.exclusive within the
+ *                                   ceiling /etc/init.d/hull wrote there
+ *                                   and no more CPUs than the plan's
+ *                                   (guaranteed (cpus N)), made a cpuset
+ *                                   partition, those CPUs then its alone
+ *                                   until it goes; the kernel lets only
+ *                                   root make one below a cgroup that is
+ *                                   not one already
  *
  * Installed setuid root by `make install-root` and by nothing else; a host
  * without it has no root mode. It does the least root has to: it reads the
@@ -652,6 +662,152 @@ static int devices(const uint8_t *plan, size_t length, size_t machine, const cha
 	return 0;
 }
 
+/* --- a cpuset partition ---------------------------------------------- */
+
+#define MAX_CPUS 4096
+
+/* A cpuset list, 0-3,8, into `bits`: how many CPUs, or -1 where it is
+ * none. An empty one is 0. */
+static int cpu_list(const char *text, unsigned char *bits)
+{
+	int count = 0;
+
+	memset(bits, 0, MAX_CPUS / 8);
+	while (*text != '\0' && *text != '\n') {
+		char *end;
+		long  from = strtol(text, &end, 10);
+		long  to = from;
+
+		if (end == text || from < 0 || from >= MAX_CPUS)
+			return -1;
+		if (*end == '-') {
+			text = end + 1;
+			to = strtol(text, &end, 10);
+			if (end == text || to < from || to >= MAX_CPUS)
+				return -1;
+		}
+		for (long c = from; c <= to; c++)
+			if (!(bits[c / 8] & (1u << (c % 8)))) {
+				bits[c / 8] |= (unsigned char)(1u << (c % 8));
+				count++;
+			}
+		text = end;
+		if (*text == ',')
+			text++;
+		else if (*text != '\0' && *text != '\n')
+			return -1;
+	}
+	return count;
+}
+
+/* The first line of `name` in the directory `dir` into `out`. 0, or -1. */
+static int read_at(int dir, const char *name, char *out, size_t cap)
+{
+	int     fd = openat(dir, name, O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
+	ssize_t got;
+
+	if (fd < 0)
+		return -1;
+	got = read(fd, out, cap - 1u);
+	close(fd);
+	if (got < 0)
+		return -1;
+	out[got] = '\0';
+	out[strcspn(out, "\n")] = '\0';
+	return 0;
+}
+
+static int cpus(const uint8_t *plan, size_t length, size_t machine, const char *path, uid_t uid)
+{
+	unsigned char ceiling[MAX_CPUS / 8];
+	unsigned char asked[MAX_CPUS / 8];
+	char          top[64];
+	char          text[8192];
+	char          wanted[32];
+	size_t        start;
+	size_t        end;
+	size_t        value;
+	const char   *at;
+	struct stat   st;
+	long          most;
+	int           count;
+	int           dir;
+	int           fd;
+	int           depth = 0;
+
+	if (!entry_of(plan, length, machine, "guaranteed", &start, &end, &value) ||
+	    !value_of(plan, length, start, "cpus", wanted, sizeof wanted) ||
+	    (most = strtol(wanted, NULL, 10)) <= 0)
+		return fail("the plan's machine asks no (guaranteed (cpus N))", NULL);
+	snprintf(top, sizeof top, "/sys/fs/cgroup/hull-%u/", (unsigned)uid);
+	if (strncmp(path, top, strlen(top)) != 0)
+		return fail("not a cgroup below this user's own", path);
+	if ((dir = open(top, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)) < 0)
+		return fail(top, strerror(errno));
+	if (read_at(dir, "cpuset.cpus.exclusive", text, sizeof text) != 0 ||
+	    cpu_list(text, ceiling) <= 0) {
+		close(dir);
+		return fail("this user is guaranteed no CPUs: a cpus=N after their name in "
+		            "/etc/hull/users, and /etc/init.d/hull restarted, gives them", NULL);
+	}
+	/* Down to it a name at a time, each a directory and no link, so that
+	 * nothing renamed meanwhile leads elsewhere. */
+	for (at = path + strlen(top); *at != '\0';) {
+		size_t n = strcspn(at, "/");
+		char   name[256];
+		int    next;
+
+		if (n != 0u && n < sizeof name)
+			snprintf(name, sizeof name, "%.*s", (int)n, at);
+		if (n == 0u || n >= sizeof name || ++depth > 16 ||
+		    !made_of(name, "abcdefghijklmnopqrstuvwxyz0123456789-_", 255u)) {
+			close(dir);
+			return fail("not a cgroup's path", path);
+		}
+		next = openat(dir, name, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+		close(dir);
+		if ((dir = next) < 0)
+			return fail(path, strerror(errno));
+		at += n;
+		if (*at == '/')
+			at++;
+	}
+	if (depth == 0 || fstat(dir, &st) != 0 || st.st_uid != uid) {
+		close(dir);
+		return fail("not a cgroup this user made", path);
+	}
+	if (read_at(dir, "cpuset.cpus.exclusive", text, sizeof text) != 0 ||
+	    (count = cpu_list(text, asked)) <= 0) {
+		close(dir);
+		return fail("the cgroup names no CPUs of its own in its cpuset.cpus.exclusive", path);
+	}
+	if (count > most) {
+		close(dir);
+		return fail("the cgroup names more CPUs than the plan's (guaranteed (cpus N))", text);
+	}
+	for (int i = 0; i < MAX_CPUS / 8; i++)
+		if (asked[i] & ~ceiling[i]) {
+			close(dir);
+			return fail("the cgroup names CPUs outside this user's ceiling", text);
+		}
+	if ((fd = openat(dir, "cpuset.cpus.partition", O_WRONLY | O_NOFOLLOW | O_CLOEXEC)) < 0 ||
+	    write(fd, "root", 4u) != 4) {
+		int saved = errno;
+
+		if (fd >= 0)
+			close(fd);
+		close(dir);
+		return fail("the cgroup could not be made a partition", strerror(saved));
+	}
+	close(fd);
+	if (read_at(dir, "cpuset.cpus.partition", text, sizeof text) != 0 || strcmp(text, "root") != 0) {
+		close(dir);
+		return fail("the kernel took no partition", text);
+	}
+	close(dir);
+	return 0;
+}
+
 int main(int argc, char **argv)
 {
 	int             setuid_run = getuid() != geteuid() || getgid() != getegid();
@@ -665,9 +821,11 @@ int main(int argc, char **argv)
 	int             bridging = strcmp(op, "bridge") == 0;
 	int             tapping = strcmp(op, "tap") == 0;
 	int             deviced = strcmp(op, "device") == 0;
-	int             planned = bridging || tapping || deviced;  /* an op that acts, on its plan */
+	int             partitioned = strcmp(op, "cpus") == 0;
+	int             planned = bridging || tapping || deviced || partitioned;  /* an op that acts, on its plan */
 	char           *bridge_field[] = { (char *)"network.bridge" };
 	char           *device_field[] = { (char *)"devices.root" };
+	char           *cpus_field[] = { (char *)"guaranteed.cpus" };
 	char *const    *fields = argv + 3;
 	int             field_count = argc - 3;
 	static uint8_t  plan[MAX_PLAN + 1];
@@ -687,9 +845,10 @@ int main(int argc, char **argv)
 	if (argc < 3 || (strcmp(op, "start") != 0 && strcmp(op, "exec") != 0 &&
 	                 strcmp(op, "stop") != 0 && !planned) ||
 	    ((strcmp(op, "exec") == 0 || strcmp(op, "stop") == 0 || tapping) && argc != 3) ||
-	    ((bridging || deviced) && argc != 4) || argc > 3 + MAX_FIELDS)
+	    ((bridging || deviced || partitioned) && argc != 4) || argc > 3 + MAX_FIELDS)
 		return fail("usage", "hull-root start HASH FIELD... | exec HASH | stop HASH | "
-		            "bridge HASH PID < PLAN | tap HASH < PLAN | device HASH NAME < PLAN");
+		            "bridge HASH PID < PLAN | tap HASH < PLAN | device HASH NAME < PLAN | "
+		            "cpus HASH CGROUP < PLAN");
 	if (!is_hash(argv[2]))
 		return fail("not a plan's hash", argv[2]);
 	if (bridging) {
@@ -708,6 +867,11 @@ int main(int argc, char **argv)
 		    argv[3][0] == '-')
 			return fail("not a name for a machine's devices", argv[3]);
 		fields      = device_field;
+		field_count = 1;
+	} else if (partitioned) {
+		if (strlen(argv[3]) >= 4096u || strstr(argv[3], "/.") != NULL)
+			return fail("not a cgroup's path", argv[3]);
+		fields      = cpus_field;
 		field_count = 1;
 	} else {
 		for (int i = 3; i < argc; i++)
@@ -765,6 +929,8 @@ int main(int argc, char **argv)
 		at += snprintf(line + at, sizeof line - (size_t)at, " machine=%ld", pid);
 	if (deviced && at > 0 && (size_t)at < sizeof line)
 		at += snprintf(line + at, sizeof line - (size_t)at, " name=%s", argv[3]);
+	if (partitioned && at > 0 && (size_t)at < sizeof line)
+		at += snprintf(line + at, sizeof line - (size_t)at, " cgroup=%s", argv[3]);
 	if (at <= 0 || (size_t)at >= sizeof line - 1u)
 		return fail("the audit line is too long", NULL);
 	line[at++] = '\n';
@@ -798,5 +964,7 @@ int main(int argc, char **argv)
 		return fail("root's own ids and environment cannot be had", strerror(errno));
 	if (deviced)
 		return devices(plan, plan_length, machine, argv[3], uid, gid);
+	if (partitioned)
+		return cpus(plan, plan_length, machine, argv[3], uid);
 	return bridging ? bridge(plan, plan_length, machine, pid) : tap(plan, plan_length, machine);
 }
