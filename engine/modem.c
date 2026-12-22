@@ -79,8 +79,14 @@ typedef struct {
 	uint8_t       data_alt;     /* the data interface's alt setting */
 	int           notifying;    /* interrupt receiving started on EP_NOTIFY */
 	uint64_t      notify_id;
-	unsigned char response[4096];  /* MBIM's next answer, for GET_ENCAPSULATED_RESPONSE */
-	size_t        response_length;
+	unsigned char responses[8][4096];  /* MBIM's answers waiting for GET_ENCAPSULATED_RESPONSE */
+	size_t        response_length[8];
+	unsigned      first;              /* the oldest of them */
+	unsigned      waiting;            /* how many */
+	int           opened;             /* MBIM's OPEN taken */
+	int           radio_on;
+	int           attached;
+	int           active;             /* the one session's context activated */
 } session;
 
 static void put16(unsigned char *at, unsigned value)
@@ -215,19 +221,346 @@ static size_t ntb_parameters(unsigned char *out)
 
 /* --- the device's side of a session ------------------------------------------ */
 
-/* What MBIM answers, step 2's; until then every command a function error,
- * so a guest's driver binds and its tools are told. */
+/* --- MBIM 1.0's control ------------------------------------------------------ */
+
+enum {
+	MBIM_OPEN = 1, MBIM_CLOSE = 2, MBIM_COMMAND = 3,
+	MBIM_OPEN_DONE = 0x80000001u, MBIM_CLOSE_DONE = 0x80000002u, MBIM_COMMAND_DONE = 0x80000003u,
+	MBIM_FUNCTION_ERROR = 0x80000004u,
+};
+enum {
+	CID_DEVICE_CAPS = 1, CID_SUBSCRIBER_READY_STATUS = 2, CID_RADIO_STATE = 3, CID_PIN = 4,
+	CID_HOME_PROVIDER = 6, CID_REGISTER_STATE = 9, CID_PACKET_SERVICE = 10, CID_SIGNAL_STATE = 11,
+	CID_CONNECT = 12, CID_IP_CONFIGURATION = 15, CID_DEVICE_SERVICES = 16,
+	CID_DEVICE_SERVICE_SUBSCRIBE_LIST = 19,
+};
+enum { MBIM_STATUS_SUCCESS = 0, MBIM_STATUS_FAILURE = 2, MBIM_STATUS_NOT_OPENED = 5,
+       MBIM_STATUS_NO_DEVICE_SUPPORT = 9 };
+
+/* MBIM_UUID_BASIC_CONNECT, a289cc33-bcbb-8b4f-b6b0-133ec2aae6df, as sent. */
+static const unsigned char basic_connect[16] = { 0xa2, 0x89, 0xcc, 0x33, 0xbc, 0xbb, 0x8b, 0x4f,
+                                                 0xb6, 0xb0, 0x13, 0x3e, 0xc2, 0xaa, 0xe6, 0xdf };
+/* MBIM_CONTEXT_TYPE_INTERNET, 7e5e2a7e-4e6f-7272-736b-656e7e5e2a7e. */
+static const unsigned char context_internet[16] = { 0x7e, 0x5e, 0x2a, 0x7e, 0x4e, 0x6f, 0x72, 0x72,
+                                                    0x73, 0x6b, 0x65, 0x6e, 0x7e, 0x5e, 0x2a, 0x7e };
+
+/* The SIM and network the modem has: a test PLMN's, 001-01. */
+#define IMSI      "001010123456789"
+#define ICCID     "89010100000000000001"
+#define IMEI      "359999000000001"
+#define PROVIDER  "00101"
+#define OPERATOR  "hull"
+/* The bearer's addresses, as an operator's would be handed out. */
+static const unsigned char bearer_address[4] = { 10, 64, 64, 2 };
+static const unsigned char bearer_gateway[4] = { 10, 64, 64, 1 };
+static const unsigned char bearer_dns[4]     = { 10, 64, 64, 1 };
+
+/* An information buffer being written: fixed fields, then the data its
+ * offset-length pairs point at, each padded to 4. */
+typedef struct {
+	unsigned char bytes[2048];
+	size_t        fixed;    /* the fixed part's length, data after it */
+	size_t        length;
+} info;
+
+static void info_begin(info *b, size_t fixed)
+{
+	memset(b->bytes, 0, sizeof b->bytes);
+	b->fixed = b->length = fixed;
+}
+
+/* `text` as UTF-16LE in the data part, its offset and length at `pair`. */
+static void info_string(info *b, size_t pair, const char *text)
+{
+	size_t n = strlen(text) * 2u;
+
+	if (n == 0u || b->length + n + 3u > sizeof b->bytes)
+		return;
+	put32(b->bytes + pair, (uint32_t)b->length);
+	put32(b->bytes + pair + 4, (uint32_t)n);
+	for (size_t i = 0u; text[i] != '\0'; i++)
+		put16(b->bytes + b->length + 2u * i, (unsigned char)text[i]);
+	b->length += (n + 3u) & ~(size_t)3u;
+}
+
+/* Raw bytes in the data part, their offset at `at`. */
+static void info_bytes(info *b, size_t at, const unsigned char *bytes, size_t n)
+{
+	if (b->length + n + 3u > sizeof b->bytes)
+		return;
+	put32(b->bytes + at, (uint32_t)b->length);
+	memcpy(b->bytes + b->length, bytes, n);
+	b->length += (n + 3u) & ~(size_t)3u;
+}
+
+/* A string an offset-length pair names in a command's buffer, as ASCII. */
+static void info_text(const unsigned char *buffer, size_t length, size_t pair, char *out, size_t cap)
+{
+	uint32_t at = pair + 8u <= length ? get32(buffer + pair) : 0u;
+	uint32_t n = pair + 8u <= length ? get32(buffer + pair + 4) : 0u;
+	size_t   k = 0u;
+
+	if (at > length || n > length - at)
+		n = 0u;
+	for (uint32_t i = 0u; i + 1u < n && k + 1u < cap; i += 2u)
+		out[k++] = (char)buffer[at + i];
+	out[k] = '\0';
+}
+
+/* An answer queued for GET_ENCAPSULATED_RESPONSE, told of by the interrupt. */
+static void respond(session *l, const unsigned char *message, size_t length)
+{
+	unsigned slot;
+
+	if (l->waiting == 8u || length > sizeof l->responses[0]) {
+		say("an answer dropped", l->waiting == 8u ? "eight wait already" : "too long");
+		return;
+	}
+	slot = (l->first + l->waiting) % 8u;
+	memcpy(l->responses[slot], message, length);
+	l->response_length[slot] = length;
+	l->waiting++;
+}
+
+static void done(session *l, uint32_t transaction, uint32_t cid, uint32_t status, const info *b)
+{
+	unsigned char m[4096];
+	size_t        body = b != NULL ? b->length : 0u;
+
+	put32(m, MBIM_COMMAND_DONE);
+	put32(m + 4, (uint32_t)(48u + body));
+	put32(m + 8, transaction);
+	put32(m + 12, 1u);                  /* one fragment */
+	put32(m + 16, 0u);
+	memcpy(m + 20, basic_connect, 16u);
+	put32(m + 36, cid);
+	put32(m + 40, status);
+	put32(m + 44, (uint32_t)body);
+	if (body != 0u)
+		memcpy(m + 48, b->bytes, body);
+	respond(l, m, 48u + body);
+}
+
+static void short_message(session *l, uint32_t type, uint32_t transaction, uint32_t status)
+{
+	unsigned char m[16];
+
+	put32(m, type);
+	put32(m + 4, 16u);
+	put32(m + 8, transaction);
+	put32(m + 12, status);
+	respond(l, m, 16u);
+}
+
+/* One of BASIC_CONNECT's, `set` or a query, its buffer `in`. */
+static void basic(session *l, uint32_t transaction, uint32_t cid, int set, const unsigned char *in, size_t in_length)
+{
+	info b;
+
+	switch (cid) {
+	case CID_DEVICE_CAPS:
+		info_begin(&b, 64u);
+		put32(b.bytes, 1u);             /* embedded */
+		put32(b.bytes + 4, 1u);         /* GSM's family */
+		put32(b.bytes + 8, 1u);         /* no voice */
+		put32(b.bytes + 12, 2u);        /* a removable SIM */
+		put32(b.bytes + 16, 0x3fu);     /* GPRS to LTE */
+		put32(b.bytes + 20, 0u);        /* no SMS */
+		put32(b.bytes + 24, 1u);        /* registers by itself */
+		put32(b.bytes + 28, 1u);        /* one session */
+		info_string(&b, 40u, IMEI);
+		info_string(&b, 48u, "hull " OPERATOR " modem 1");
+		info_string(&b, 56u, "hull");
+		done(l, transaction, cid, MBIM_STATUS_SUCCESS, &b);
+		return;
+	case CID_SUBSCRIBER_READY_STATUS:
+		info_begin(&b, 28u);
+		put32(b.bytes, 1u);             /* initialized */
+		info_string(&b, 4u, IMSI);
+		info_string(&b, 12u, ICCID);
+		done(l, transaction, cid, MBIM_STATUS_SUCCESS, &b);
+		return;
+	case CID_RADIO_STATE:
+		if (set && in_length >= 4u)
+			l->radio_on = get32(in) == 1u;
+		info_begin(&b, 8u);
+		put32(b.bytes, 1u);             /* the hardware switch on */
+		put32(b.bytes + 4, l->radio_on ? 1u : 0u);
+		done(l, transaction, cid, MBIM_STATUS_SUCCESS, &b);
+		return;
+	case CID_PIN:
+		info_begin(&b, 12u);
+		put32(b.bytes, 0u);             /* no PIN asked */
+		put32(b.bytes + 4, 0u);         /* unlocked */
+		put32(b.bytes + 8, 0xffffffffu);
+		done(l, transaction, cid, MBIM_STATUS_SUCCESS, &b);
+		return;
+	case CID_HOME_PROVIDER:
+		info_begin(&b, 32u);
+		info_string(&b, 0u, PROVIDER);
+		put32(b.bytes + 8, 1u);         /* home */
+		info_string(&b, 12u, OPERATOR);
+		put32(b.bytes + 20, 1u);
+		put32(b.bytes + 24, 20u);       /* RSSI, of 31 */
+		put32(b.bytes + 28, 0u);
+		done(l, transaction, cid, MBIM_STATUS_SUCCESS, &b);
+		return;
+	case CID_REGISTER_STATE:
+		info_begin(&b, 48u);
+		put32(b.bytes + 4, l->radio_on ? 3u : 0u);  /* home, or deregistered */
+		put32(b.bytes + 8, 1u);                     /* automatic */
+		put32(b.bytes + 12, l->radio_on ? 0x20u : 0u);  /* LTE */
+		put32(b.bytes + 16, 1u);
+		if (l->radio_on) {
+			info_string(&b, 20u, PROVIDER);
+			info_string(&b, 28u, OPERATOR);
+		}
+		done(l, transaction, cid, MBIM_STATUS_SUCCESS, &b);
+		return;
+	case CID_PACKET_SERVICE:
+		if (set && in_length >= 4u)
+			l->attached = get32(in) == 0u && l->radio_on;  /* 0: attach */
+		info_begin(&b, 28u);
+		put32(b.bytes + 4, l->attached ? 2u : 4u);  /* attached, or detached */
+		put32(b.bytes + 8, l->attached ? 0x20u : 0u);
+		put32(b.bytes + 12, 50000000u);             /* 50 Mbit/s up */
+		put32(b.bytes + 20, 150000000u);            /* 150 down */
+		done(l, transaction, cid, set && !l->attached && in_length >= 4u && get32(in) == 0u ?
+		     MBIM_STATUS_FAILURE : MBIM_STATUS_SUCCESS, &b);
+		return;
+	case CID_SIGNAL_STATE:
+		info_begin(&b, 20u);
+		put32(b.bytes, l->radio_on ? 20u : 99u);
+		put32(b.bytes + 4, 99u);
+		done(l, transaction, cid, MBIM_STATUS_SUCCESS, &b);
+		return;
+	case CID_CONNECT: {
+		char     apn[100] = "";
+		uint32_t status = MBIM_STATUS_SUCCESS;
+		uint32_t cause = 0u;
+
+		if (set && in_length >= 60u) {
+			info_text(in, in_length, 8u, apn, sizeof apn);
+			if (get32(in + 4) == 1u) {      /* activate */
+				/* An APN the network refuses, by 3GPP's cause 33:
+				 * the service option is not subscribed. */
+				if (!l->attached) {
+					status = MBIM_STATUS_FAILURE;
+					cause = 30u;         /* not attached: request rejected */
+				} else if (strcmp(apn, "refused") == 0) {
+					status = MBIM_STATUS_FAILURE;
+					cause = 33u;
+				} else {
+					l->active = 1;
+				}
+			} else {
+				l->active = 0;
+			}
+			if (status != MBIM_STATUS_SUCCESS)
+				fprintf(stderr, "hull modem: a bearer on APN \"%s\" refused, cause %u\n", apn,
+				        (unsigned)cause);
+		}
+		info_begin(&b, 36u);
+		put32(b.bytes, in_length >= 4u ? get32(in) : 0u);
+		put32(b.bytes + 4, l->active ? 1u : 3u);  /* activated, or deactivated */
+		put32(b.bytes + 12, 1u);                     /* IPv4 */
+		memcpy(b.bytes + 16, context_internet, 16u);
+		put32(b.bytes + 32, cause);
+		done(l, transaction, cid, status, &b);
+		return;
+	}
+	case CID_IP_CONFIGURATION:
+		info_begin(&b, 60u);
+		put32(b.bytes, in_length >= 4u ? get32(in) : 0u);
+		if (l->active) {
+			unsigned char element[8];
+
+			put32(b.bytes + 4, 0xfu);           /* address, gateway, DNS, MTU */
+			put32(b.bytes + 12, 1u);
+			put32(element, 24u);
+			memcpy(element + 4, bearer_address, 4u);
+			info_bytes(&b, 16u, element, 8u);
+			info_bytes(&b, 28u, bearer_gateway, 4u);
+			put32(b.bytes + 36, 1u);
+			info_bytes(&b, 40u, bearer_dns, 4u);
+			put32(b.bytes + 52, 1500u);
+		}
+		done(l, transaction, cid, MBIM_STATUS_SUCCESS, &b);
+		return;
+	case CID_DEVICE_SERVICES: {
+		static const uint32_t cids[] = { 1, 2, 3, 4, 6, 9, 10, 11, 12, 15, 16, 19 };
+		unsigned char         element[16 + 12 + sizeof cids];
+
+		info_begin(&b, 16u);
+		put32(b.bytes, 1u);                 /* one service */
+		put32(b.bytes + 4, 0u);
+		memcpy(element, basic_connect, 16u);
+		put32(element + 16, 0u);
+		put32(element + 20, 0u);
+		put32(element + 24, (uint32_t)(sizeof cids / sizeof cids[0]));
+		for (size_t k = 0u; k < sizeof cids / sizeof cids[0]; k++)
+			put32(element + 28 + 4 * k, cids[k]);
+		info_bytes(&b, 8u, element, sizeof element);
+		put32(b.bytes + 12, (uint32_t)sizeof element);
+		done(l, transaction, cid, MBIM_STATUS_SUCCESS, &b);
+		return;
+	}
+	case CID_DEVICE_SERVICE_SUBSCRIBE_LIST:
+		info_begin(&b, 4u);
+		done(l, transaction, cid, MBIM_STATUS_SUCCESS, &b);
+		return;
+	default:
+		done(l, transaction, cid, MBIM_STATUS_NO_DEVICE_SUPPORT, NULL);
+		return;
+	}
+}
+
+/* An MBIM message the guest sent, by SEND_ENCAPSULATED_COMMAND. */
 static void mbim_command(session *l, const unsigned char *message, size_t length)
 {
+	uint32_t type;
+	uint32_t transaction;
+
 	if (length < 12u)
 		return;
-	/* MBIM_FUNCTION_ERROR_MSG: type 0x80000004, length 16, the command's
-	 * transaction id, error MBIM_ERROR_NOT_OPENED (5). */
-	put32(l->response, 0x80000004u);
-	put32(l->response + 4, 16u);
-	put32(l->response + 8, get32(message + 8));
-	put32(l->response + 12, 5u);
-	l->response_length = 16u;
+	type = get32(message);
+	transaction = get32(message + 8);
+	switch (type) {
+	case MBIM_OPEN:
+		l->opened = 1;
+		l->radio_on = 1;
+		short_message(l, MBIM_OPEN_DONE, transaction, MBIM_STATUS_SUCCESS);
+		return;
+	case MBIM_CLOSE:
+		l->opened = l->attached = l->active = 0;
+		short_message(l, MBIM_CLOSE_DONE, transaction, MBIM_STATUS_SUCCESS);
+		return;
+	case MBIM_COMMAND:
+		if (!l->opened) {
+			short_message(l, MBIM_FUNCTION_ERROR, transaction, MBIM_STATUS_NOT_OPENED);
+			return;
+		}
+		/* One fragment, as everything here fits one. */
+		if (length < 48u)
+			return;
+		if (memcmp(message + 20, basic_connect, 16u) != 0) {
+			unsigned char m[48];
+
+			memcpy(m, message, 40u);
+			put32(m, MBIM_COMMAND_DONE);
+			put32(m + 4, 48u);
+			put32(m + 40, MBIM_STATUS_NO_DEVICE_SUPPORT);
+			put32(m + 44, 0u);
+			respond(l, m, 48u);
+			return;
+		}
+		basic(l, transaction, get32(message + 36), get32(message + 40) == 1u, message + 48,
+		      length - 48u < get32(message + 44) ? length - 48u : get32(message + 44));
+		return;
+	default:
+		short_message(l, MBIM_FUNCTION_ERROR, transaction, 4u);  /* unknown message */
+		return;
+	}
 }
 
 /* MBIM's notification that an answer waits: CDC's RESPONSE_AVAILABLE. */
@@ -277,9 +610,12 @@ static void control(session *l, uint64_t id, const unsigned char *head, const un
 	} else if (type == 0x21u && request == 0x00u) { /* SEND_ENCAPSULATED_COMMAND */
 		mbim_command(l, data, data_length);
 	} else if (type == 0xa1u && request == 0x01u) { /* GET_ENCAPSULATED_RESPONSE */
-		out_length = l->response_length;
-		memcpy(out, l->response, out_length);
-		l->response_length = 0u;
+		if (l->waiting != 0u) {
+			out_length = l->response_length[l->first];
+			memcpy(out, l->responses[l->first], out_length);
+			l->first = (l->first + 1u) % 8u;
+			l->waiting--;
+		}
 	} else if (type == 0xa1u && request == 0x80u) { /* GET_NTB_PARAMETERS */
 		out_length = ntb_parameters(out);
 	} else if (type == 0xa1u && request == 0x85u) { /* GET_NTB_INPUT_SIZE */
@@ -300,7 +636,8 @@ static void control(session *l, uint64_t id, const unsigned char *head, const un
 	(void)send_packet(l, REDIR_CONTROL_PACKET, id, reply_head, 10u,
 	                  status == STATUS_SUCCESS && (type & 0x80u) ? out : NULL,
 	                  status == STATUS_SUCCESS && (type & 0x80u) ? out_length : 0u);
-	if (type == 0x21u && request == 0x00u && l->response_length != 0u)
+	/* Another for each answer waiting, the last taken or a new one. */
+	if (((type == 0x21u && request == 0x00u) || (type == 0xa1u && request == 0x01u)) && l->waiting != 0u)
 		notify(l);
 }
 
@@ -415,7 +752,7 @@ static void packet(session *l, uint32_t type, uint64_t id, const unsigned char *
 		reply[0] = length >= 1u && body[0] == EP_NOTIFY ? STATUS_SUCCESS : STATUS_INVAL;
 		reply[1] = length >= 1u ? body[0] : 0;
 		(void)send_packet(l, REDIR_INTERRUPT_RECEIVING_STATUS, id, reply, 2u, NULL, 0u);
-		if (l->notifying && l->response_length != 0u)
+		if (l->notifying && l->waiting != 0u)
 			notify(l);
 		break;
 	case REDIR_CONTROL_PACKET:

@@ -121,8 +121,9 @@ them has:
   air house signal sta ap1=-40 ap2=-75` sets what each hears, so a test
   can make a station roam, or walk it out of range.
 - **A modem.** `(modem mbim)` gives a vm a USB MBIM modem of hull's
-  own, which Linux's cdc_mbim binds; its MBIM messages and data are
-  being built.
+  own, which Linux's cdc_mbim binds: a test SIM, registration at home,
+  a bearer and its addresses by MBIM, one APN refused by its cause for
+  the failure case; data on the bearer is being built.
 - **DOS on the network.** A DOS machine on a segment speaks IPX on it,
   as Ethernet frames a DOS PC with Novell's drivers would send.
 - **Serial lines, as segments are for Ethernet.** `(lines "modem")`
