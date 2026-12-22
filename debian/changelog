@@ -1,3 +1,12 @@
+hull (0.90-060) unstable; urgency=medium
+
+  * A cellular modem for a vm, (modem mbim): a USB MBIM device of hull's own
+    by usbredir, a test SIM registered at home, a bearer and its addresses,
+    its data out through the NAT, state changes indicated, and one APN
+    refused by cause 33; make check-modem.
+
+ -- Nabeel Sowan <nabeel@vibes.se>  Tue, 22 Dec 2026 17:26:58 +0100
+
 hull (0.90-059) unstable; urgency=medium
 
   * A quiet pool, (pools (quiet (guaranteed true))): its runs ask
