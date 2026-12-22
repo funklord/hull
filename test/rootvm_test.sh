@@ -241,7 +241,7 @@ as /bin/hull run --accept "\$stoken" -f /tmp/s.conf 2>&1
 echo "status=\$?"
 echo "== snodes=\$(cd /run/hull-root/1000 2> /dev/null && echo *)"
 # Cores and memory guaranteed (guaranteed ...): the boot script gives
-# tester a ceiling of two CPUs and 64M, which takes nothing from anyone;
+# tester a ceiling of two CPUs and 512M, which takes nothing from anyone;
 # a machine asking for them unlisted is refused, listed runs on its two
 # alone while every other process has the rest, and they are the host's
 # again when it has gone. More than the ceiling is refused, and hull-root
@@ -250,13 +250,13 @@ mount | grep -q ' /sys/fs/cgroup ' || mount -t cgroup2 none /sys/fs/cgroup
 # The cores before it gone, idle a second, so that the next is the keeper's.
 sleep 2
 modprobe tun && chmod 666 /dev/net/tun
-printf 'tester 100 cpus=2 memory=64M\n' > /etc/hull/users
+printf 'tester 100 cpus=2 memory=512M\n' > /etc/hull/users
 sh /etc/init.d/hull start; echo "init=\$?"
 echo "ceiling=\$(cat /sys/fs/cgroup/hull-1000/cpuset.cpus.exclusive) \$(cat /sys/fs/cgroup/hull-1000/memory.min)"
 echo "host=\$(cat /sys/fs/cgroup/cpuset.cpus.effective)"
 printf '(machine (source "dir:/tmp/mroot") (backend chroot) (mutable overlay) (network nat) (guaranteed (cpus 2) (memory "32M")) (command "/probe" "affinity" "sleep" "3" "affinity"))\n' > /tmp/g.conf
 printf '(machine (source "dir:/tmp/mroot") (backend chroot) (mutable overlay) (network none) (guaranteed (cpus 3)) (command "/probe" "affinity"))\n' > /tmp/g3.conf
-printf '(machine (source "dir:/tmp/mroot") (backend chroot) (mutable overlay) (network none) (guaranteed (memory "128M")) (command "/probe" "affinity"))\n' > /tmp/gm.conf
+printf '(machine (source "dir:/tmp/mroot") (backend chroot) (mutable overlay) (network none) (guaranteed (memory "1G")) (command "/probe" "affinity"))\n' > /tmp/gm.conf
 chown 1000:1000 /tmp/g.conf /tmp/g3.conf /tmp/gm.conf
 gtoken=\$(as /bin/hull plan --root-hash -f /tmp/g.conf 2> /dev/null | sed -n 's/.*: --accept //p')
 g3token=\$(as /bin/hull plan --root-hash -f /tmp/g3.conf 2> /dev/null | sed -n 's/.*: --accept //p')
@@ -298,6 +298,26 @@ echo "== cores root's own"
 as /opt/hull-root cpus "$cores_hash" /sys/fs/cgroup/hull-1000/rootmade < /srv/cores.plan 2>&1
 echo "status=\$?"
 rmdir /sys/fs/cgroup/other /sys/fs/cgroup/hull-1000/rootmade
+# The same for a vm nested here: qemu, the guest's CPUs and memory, in a
+# partition of its own.
+printf '(machine (source "dir:/tmp/mroot") (backend vm) (mutable overlay) (network none) (memory "256M") (guaranteed (cpus 2) (memory "256M")) (command "/probe" "sleep" "6" "say" "slept"))\n' > /tmp/gv.conf
+chown 1000:1000 /tmp/gv.conf
+gvtoken=\$(as /bin/hull plan --root-hash -f /tmp/gv.conf 2> /dev/null | sed -n 's/.*: --accept //p')
+printf 'tester %s guaranteed.cpus\n' "\${gvtoken#root:}" >> /etc/hull/root.conf
+echo "== vm cores"
+as /bin/hull run --accept "\$gvtoken" -f /tmp/gv.conf > /tmp/gv.out 2>&1 &
+sleep 4
+echo "vmduring=\$(cat /sys/fs/cgroup/cpuset.cpus.effective) \$(cat /sys/fs/cgroup/hull-1000/core-*/hull-*/memory.min 2> /dev/null)"
+for p in /proc/[0-9]*; do
+	case \$(cat \$p/comm 2> /dev/null) in
+	qemu-system*) echo "qemu=\$(sed -n 's/^Cpus_allowed_list:[[:space:]]*//p' \$p/status)" ;;
+	esac
+done
+wait \$!
+echo "status=\$?"
+cat /tmp/gv.out
+sleep 1
+echo "vmafter=\$(cat /sys/fs/cgroup/cpuset.cpus.effective)"
 echo "== log"
 cat /var/log/hull/root.log
 EOF
@@ -390,15 +410,15 @@ printf '%s\n' "$sunlisted" | grep -qx "tester $stoken devices.root" &&
 # core and every other user's being left; refused unlisted; listed, the
 # machine on them alone, its pasta too, and the host on the rest while it
 # ran, and every
-# CPU the host's again after; three refused, the ceiling being two; 128M
-# kept refused, it being 64M; and hull-root refusing a cgroup that is not
+# CPU the host's again after; three refused, the ceiling being two; 1G
+# kept refused, it being 512M; and hull-root refusing a cgroup that is not
 # the user's own, or a path climbing out of it, or one the user did not make.
 cases=$((cases + 1))
 gtoken=$(printf '%s\n' "$out" | sed -n 's/^gtoken=root://p')
 gunlisted=$(printf '%s\n' "$out" | sed -n '/^== cores unlisted/,/^status=/p')
 glisted=$(printf '%s\n' "$out" | sed -n '/^== cores listed/,/^after=/p')
 printf '%s\n' "$out" | grep -qx 'init=0' &&
-	printf '%s\n' "$out" | grep -qx 'ceiling=2-3 67108864' &&
+	printf '%s\n' "$out" | grep -qx 'ceiling=2-3 536870912' &&
 	printf '%s\n' "$out" | grep -qx 'host=0-3' &&
 	printf '%s\n' "$gunlisted" | grep -qx "tester $gtoken guaranteed.cpus" &&
 	printf '%s\n' "$gunlisted" | grep -qx 'status=125' &&
@@ -411,11 +431,21 @@ printf '%s\n' "$out" | grep -qx 'init=0' &&
 cases=$((cases + 1))
 printf '%s\n' "$out" | sed -n '/^== cores too many/,/^status=/p' | grep -q 'more than the 2 CPUs' &&
 	printf '%s\n' "$out" | sed -n '/^== cores too many/,/^status=/p' | grep -qx 'status=125' &&
-	printf '%s\n' "$out" | sed -n '/^== memory too much/,/^status=/p' | grep -q 'would keep 128 MiB together.*64 MiB' &&
+	printf '%s\n' "$out" | sed -n '/^== memory too much/,/^status=/p' | grep -q 'would keep 1024 MiB together.*512 MiB' &&
 	printf '%s\n' "$out" | sed -n '/^== cores of another/,/^status=/p' | grep -q 'not a cgroup below this user' &&
 	printf '%s\n' "$out" | sed -n '/^== cores climbing/,/^status=/p' | grep -q 'not a cgroup.s path' &&
 	printf '%s\n' "$out" | sed -n '/^== cores root.s own/,/^status=/p' | grep -q 'not a cgroup this user made' ||
 	fail "more than the ceiling was given, or hull-root did what it must refuse" "$out"
+# A vm guaranteed the same: qemu on CPUs 2-3 alone while it ran, its
+# cgroup keeping the guest's 256M, the host's CPUs all four again after.
+cases=$((cases + 1))
+vmcores=$(printf '%s\n' "$out" | sed -n '/^== vm cores/,/^vmafter=/p')
+printf '%s\n' "$vmcores" | grep -qx 'vmduring=0-1 268435456' &&
+	printf '%s\n' "$vmcores" | grep -qx 'qemu=2-3' &&
+	printf '%s\n' "$vmcores" | grep -qx 'slept' &&
+	printf '%s\n' "$vmcores" | grep -qx 'status=0' &&
+	printf '%s\n' "$vmcores" | grep -qx 'vmafter=0-3' ||
+	fail "a vm was not given its guaranteed CPUs and memory, or they were not given back" "$vmcores"
 # The log: every grant and refusal it acted on, the bridge with its
 # machine; a refusal for another plan's bytes or another's process comes
 # before the listing is read, and is not a line.

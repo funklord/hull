@@ -77,6 +77,7 @@
 #include "user.h"
 #include "hostnet.h"
 #include "nic.h"
+#include "cgroup.h"
 #include "rootmode.h"
 #include "tree.h"
 #include "storefs.h"
@@ -243,187 +244,20 @@ static const hull_host_ops *host;
 
 /* --- reading the plan ---------------------------------------------------- */
 
-/* The cgroup start_cgroup() made, and every one below it its init made,
- * deepest first; a cgroup goes by rmdir once nothing is in it, its
- * processes' going a moment behind their reaping, so each is tried a few
- * times. */
-static void remove_cgroup_tree(const char *path, unsigned depth)
-{
-	DIR           *list = depth < 16u ? opendir(path) : NULL;
-	struct dirent *entry;
-
-	while (list != NULL && (entry = readdir(list)) != NULL) {
-		char below[4300];
-
-		if (entry->d_type != DT_DIR || entry->d_name[0] == '.')
-			continue;
-		if ((size_t)snprintf(below, sizeof below, "%s/%s", path, entry->d_name) < sizeof below)
-			remove_cgroup_tree(below, depth + 1u);
-	}
-	if (list != NULL)
-		closedir(list);
-	for (int tries = 0; tries < 50 && rmdir(path) != 0 && errno == EBUSY; tries++) {
-		struct timespec step = { 0, 20000000L };
-
-		nanosleep(&step, NULL);
-	}
-}
-
-/* `text` written to a cgroup's file in one write, as it takes them. */
-static int cgroup_write(const char *dir, const char *file, const char *text)
-{
-	char path[4400];
-	int  fd;
-	int  saved;
-	int  ok;
-
-	if ((size_t)snprintf(path, sizeof path, "%s/%s", dir, file) >= sizeof path ||
-	    (fd = open(path, O_WRONLY | O_CLOEXEC)) < 0)
-		return -1;
-	ok = write(fd, text, strlen(text)) == (ssize_t)strlen(text);
-	saved = errno;
-	close(fd);
-	errno = saved;
-	return ok ? 0 : -1;
-}
-
-/* Whether a cgroup's file of words, cgroup.controllers or its
- * cgroup.subtree_control, has `word`. */
-static int cgroup_has(const char *dir, const char *file, const char *word)
-{
-	char   path[4400];
-	char   text[512] = "";
-	char  *rest = text;
-	char  *at;
-	FILE  *in;
-
-	if ((size_t)snprintf(path, sizeof path, "%s/%s", dir, file) >= sizeof path ||
-	    (in = fopen(path, "re")) == NULL)
-		return 0;
-	(void)!fgets(text, sizeof text, in);
-	fclose(in);
-	while ((at = strsep(&rest, " \n")) != NULL)
-		if (strcmp(at, word) == 0)
-			return 1;
-	return 0;
-}
-
-/* Every process of cgroup `from` into `to`, again while more are forked
- * there: 0 once it holds none. */
-static int cgroup_move(const char *from, const char *to)
-{
-	char path[4400];
-
-	if ((size_t)snprintf(path, sizeof path, "%s/cgroup.procs", from) >= sizeof path)
-		return -1;
-	for (int pass = 0; pass < 50; pass++) {
-		char  line[32];
-		int   any = 0;
-		FILE *in = fopen(path, "re");
-
-		if (in == NULL)
-			return -1;
-		while (fgets(line, sizeof line, in) != NULL) {
-			any = 1;
-			line[strcspn(line, "\n")] = '\0';
-			/* One that has ended since is no failure: it is gone from
-			 * the next reading. */
-			if (cgroup_write(to, "cgroup.procs", line) != 0 && errno != ESRCH) {
-				fclose(in);
-				return -1;
-			}
-		}
-		fclose(in);
-		if (!any)
-			return 0;
-	}
-	return -1;
-}
-
-/* Where the processes of a cgroup go while the machines below it have
- * limits: cgroup v2 gives its children controllers only while it holds no
- * process itself. */
-#define CGROUP_REST "hull-rest"
-
-static pthread_mutex_t cgroup_lock = PTHREAD_MUTEX_INITIALIZER;
-
-/* A cgroup whose last machine has gone put back as it was found: its
- * children's controllers off, its processes in it again. Nothing where no
- * limits had moved them. */
-static void cgroup_settle(const char *base)
-{
-	char           rest[4300];
-	DIR           *list;
-	struct dirent *entry;
-	int            machines = 0;
-	struct stat    st;
-
-	if ((size_t)snprintf(rest, sizeof rest, "%s/" CGROUP_REST, base) >= sizeof rest ||
-	    stat(rest, &st) != 0 || (list = opendir(base)) == NULL)
-		return;
-	while ((entry = readdir(list)) != NULL)
-		machines |= strncmp(entry->d_name, "hull-", 5u) == 0 && isdigit((unsigned char)entry->d_name[5]);
-	closedir(list);
-	if (machines)
-		return;
-	if (cgroup_has(base, "cgroup.subtree_control", "cpu"))
-		cgroup_write(base, "cgroup.subtree_control", "-cpu");
-	if (cgroup_has(base, "cgroup.subtree_control", "memory"))
-		cgroup_write(base, "cgroup.subtree_control", "-memory");
-	if (cgroup_has(base, "cgroup.subtree_control", "pids"))
-		cgroup_write(base, "cgroup.subtree_control", "-pids");
-	if (cgroup_has(base, "cgroup.subtree_control", "cpuset"))
-		cgroup_write(base, "cgroup.subtree_control", "-cpuset");
-	if (cgroup_move(rest, base) == 0)
-		rmdir(rest);
-}
-
-/* The core's own cgroup where it is the user's to write -- delegated, as
- * systemd's Delegate= gives user@.service, pam_cgfs a login and a CI
- * runner may its jobs: 0 with its path in `base`, or -1. */
-static int own_cgroup(char *base, size_t cap)
-{
-	char  line[4096];
-	char  path[4400];
-	char *leaf;
-	FILE *file = fopen("/proc/self/cgroup", "re");
-	int   found = 0;
-
-	while (file != NULL && !found && fgets(line, sizeof line, file) != NULL)
-		found = strncmp(line, "0::/", 4u) == 0;
-	if (file != NULL)
-		fclose(file);
-	if (!found)
-		return -1;
-	line[strcspn(line, "\n")] = '\0';
-	/* Moved aside by a machine's limits, this core or the shell it came
-	 * from: the cgroup is the one above. */
-	if ((leaf = strrchr(line, '/')) != NULL && strcmp(leaf, "/" CGROUP_REST) == 0)
-		*leaf = '\0';
-	if ((size_t)snprintf(base, cap, "/sys/fs/cgroup%s", strcmp(line + 3, "/") == 0 ? "" : line + 3) >= cap ||
-	    access(base, W_OK) != 0 ||
-	    (size_t)snprintf(path, sizeof path, "%s/cgroup.procs", base) >= sizeof path ||
-	    access(path, W_OK) != 0)
-		return -1;
-	return 0;
-}
-
-typedef struct cpu_set_bits cpu_set_bits;
-static void cgroup_gather(const char *base, const cpu_set_bits *adding);
 
 static void release(hull_machine *m)
 {
 	if (m->cgroup[0] != '\0') {
 		char *leaf = strrchr(m->cgroup, '/');
 
-		pthread_mutex_lock(&cgroup_lock);
-		remove_cgroup_tree(m->cgroup, 0u);
+		pthread_mutex_lock(&hull_cgroup_lock);
+		hull_cgroup_remove_tree(m->cgroup);
 		*leaf = '\0';
 		/* What it was guaranteed back to the host, the rest kept. */
 		if (m->guaranteed_cpus != 0u || m->guaranteed_memory != 0u)
-			cgroup_gather(m->cgroup, NULL);
-		cgroup_settle(m->cgroup);
-		pthread_mutex_unlock(&cgroup_lock);
+			hull_cgroup_gather(m->cgroup);
+		hull_cgroup_settle(m->cgroup);
+		pthread_mutex_unlock(&hull_cgroup_lock);
 	}
 	m->cgroup[0] = '\0';
 	hull_root_ungrant(m->device, m->device_count, m->devices_dir);
@@ -3550,256 +3384,12 @@ static int make_cgroup(hull_machine *m, const char *base)
 	if ((size_t)snprintf(m->cgroup, sizeof m->cgroup, "%s/hull-%ld", base, (long)m->pid) <
 	    sizeof m->cgroup && mkdir(m->cgroup, 0755) == 0) {
 		snprintf(pid_text, sizeof pid_text, "%ld", (long)m->pid);
-		if (cgroup_write(m->cgroup, "cgroup.procs", pid_text) == 0)
+		if (hull_cgroup_write(m->cgroup, "cgroup.procs", pid_text) == 0)
 			return 0;
 		rmdir(m->cgroup);
 	}
 	m->cgroup[0] = '\0';
 	return -1;
-}
-
-/* --- guaranteed: CPUs of a machine's alone, memory kept -------------- */
-
-#define MAX_CPUS 4096
-
-struct cpu_set_bits {
-	unsigned char bit[MAX_CPUS / 8];
-};
-
-static int cpu_has(const cpu_set_bits *set, unsigned cpu)
-{
-	return cpu < MAX_CPUS && (set->bit[cpu / 8u] & (1u << (cpu % 8u))) != 0;
-}
-
-static void cpu_add(cpu_set_bits *set, unsigned cpu)
-{
-	if (cpu < MAX_CPUS)
-		set->bit[cpu / 8u] |= (unsigned char)(1u << (cpu % 8u));
-}
-
-/* A cpuset list, 0-3,8, added to `set`: how many it names, or -1. */
-static int cpu_parse(const char *text, cpu_set_bits *set)
-{
-	int count = 0;
-
-	while (*text != '\0' && *text != '\n') {
-		char         *end;
-		unsigned long from = strtoul(text, &end, 10);
-		unsigned long to = from;
-
-		if (end == text || from >= MAX_CPUS)
-			return -1;
-		if (*end == '-') {
-			text = end + 1;
-			to = strtoul(text, &end, 10);
-			if (end == text || to < from || to >= MAX_CPUS)
-				return -1;
-		}
-		for (unsigned long c = from; c <= to; c++, count++)
-			cpu_add(set, (unsigned)c);
-		text = end;
-		if (*text == ',')
-			text++;
-		else if (*text != '\0' && *text != '\n')
-			return -1;
-	}
-	return count;
-}
-
-/* `set` as a cpuset list, every CPU named, into `out`. */
-static void cpu_format(const cpu_set_bits *set, char *out, size_t cap)
-{
-	size_t at = 0u;
-
-	out[0] = '\0';
-	for (unsigned c = 0u; c < MAX_CPUS && at + 8u < cap; c++)
-		if (cpu_has(set, c))
-			at += (size_t)snprintf(out + at, cap - at, "%s%u", at != 0u ? "," : "", c);
-}
-
-/* The first line of a cgroup's `file`, or "" where there is none. */
-static void cgroup_read(const char *dir, const char *file, char *out, size_t cap)
-{
-	char  path[4400];
-	FILE *in;
-
-	out[0] = '\0';
-	snprintf(path, sizeof path, "%s/%s", dir, file);
-	if ((in = fopen(path, "re")) == NULL)
-		return;
-	if (fgets(out, (int)cap, in) == NULL)
-		out[0] = '\0';
-	fclose(in);
-	out[strcspn(out, "\n")] = '\0';
-}
-
-/* What the machines below `base` are guaranteed together, given to it:
- * its cpuset.cpus.exclusive their CPUs, `adding` too, and its memory.min
- * their memory, as a cgroup's are within its parent's alone. Where one
- * has gone, what it had goes back to the host. */
-static void cgroup_gather(const char *base, const cpu_set_bits *adding)
-{
-	DIR               *list = opendir(base);
-	struct dirent     *entry;
-	cpu_set_bits       cpus;
-	unsigned long long memory = 0ull;
-	char               text[8192];
-
-	if (adding != NULL)
-		cpus = *adding;
-	else
-		memset(&cpus, 0, sizeof cpus);
-	while (list != NULL && (entry = readdir(list)) != NULL) {
-		char below[4300];
-
-		if (strncmp(entry->d_name, "hull-", 5u) != 0 || !isdigit((unsigned char)entry->d_name[5]) ||
-		    (size_t)snprintf(below, sizeof below, "%s/%s", base, entry->d_name) >= sizeof below)
-			continue;
-		cgroup_read(below, "cpuset.cpus.exclusive", text, sizeof text);
-		(void)cpu_parse(text, &cpus);
-		cgroup_read(below, "memory.min", text, sizeof text);
-		memory += strtoull(text, NULL, 10);
-	}
-	if (list != NULL)
-		closedir(list);
-	cpu_format(&cpus, text, sizeof text);
-	snprintf(text + strlen(text), sizeof text - strlen(text), "%s", text[0] == '\0' ? "\n" : "");
-	(void)cgroup_write(base, "cpuset.cpus.exclusive", text);
-	snprintf(text, sizeof text, "%llu", memory);
-	(void)cgroup_write(base, "memory.min", text);
-}
-
-/*
- * (guaranteed (cpus N) (memory SIZE)), given to m->cgroup below `base`:
- * memory.min, kept from reclaim within what base's parent, the user's own
- * cgroup, is kept as /etc/init.d/hull wrote it; and N of the CPUs it wrote
- * there as the user's ceiling, whole cores first, those no other machine
- * of the core's has, made a cpuset partition -- by the kernel's rule
- * root's to make, so hull-root's in root mode. NULL, or why.
- */
-static const char *guarantee(hull_machine *m, const char *base)
-{
-	static char  why[600];
-	char         parent[4200];
-	char         text[8192];
-	cpu_set_bits ceiling;
-	cpu_set_bits taken;
-	cpu_set_bits chosen;
-	unsigned     count = 0u;
-	int          most;
-	char        *slash;
-
-	snprintf(parent, sizeof parent, "%s", base);
-	if ((slash = strrchr(parent, '/')) != NULL)
-		*slash = '\0';
-	if (m->guaranteed_memory != 0u) {
-		unsigned long long kept;
-		unsigned long long asked = 0ull;
-
-		cgroup_read(parent, "memory.min", text, sizeof text);
-		kept = strtoull(text, NULL, 10);
-		snprintf(text, sizeof text, "%llu", m->guaranteed_memory);
-		if (cgroup_write(m->cgroup, "memory.min", text) != 0)
-			return "memory.min could not be written";
-		cgroup_gather(base, NULL);
-		cgroup_read(base, "memory.min", text, sizeof text);
-		asked = strtoull(text, NULL, 10);
-		if (kept == 0ull)
-			return "(guaranteed (memory SIZE)) wants memory=SIZE after the user's name in "
-			       "/etc/hull/users, which /etc/init.d/hull gives as the most their machines keep";
-		if (asked > kept) {
-			snprintf(why, sizeof why, "(guaranteed (memory SIZE)): the user's machines would keep "
-			         "%llu MiB together, and /etc/hull/users gives them %llu MiB", asked >> 20, kept >> 20);
-			return why;
-		}
-	}
-	if (m->guaranteed_cpus == 0u)
-		return NULL;
-	memset(&ceiling, 0, sizeof ceiling);
-	memset(&taken, 0, sizeof taken);
-	memset(&chosen, 0, sizeof chosen);
-	cgroup_read(parent, "cpuset.cpus.exclusive", text, sizeof text);
-	if ((most = cpu_parse(text, &ceiling)) <= 0)
-		return "(guaranteed (cpus N)) wants cpus=N after the user's name in /etc/hull/users, "
-		       "which /etc/init.d/hull gives as the CPUs their machines may have alone";
-	{
-		DIR           *list = opendir(base);
-		struct dirent *entry;
-		const char    *own = strrchr(m->cgroup, '/') + 1;
-
-		while (list != NULL && (entry = readdir(list)) != NULL) {
-			char below[4300];
-
-			if (strncmp(entry->d_name, "hull-", 5u) != 0 || strcmp(entry->d_name, own) == 0 ||
-			    (size_t)snprintf(below, sizeof below, "%s/%s", base, entry->d_name) >= sizeof below)
-				continue;
-			cgroup_read(below, "cpuset.cpus.exclusive", text, sizeof text);
-			(void)cpu_parse(text, &taken);
-		}
-		if (list != NULL)
-			closedir(list);
-	}
-	/* Whole cores first, both of a core's threads, then what is left. */
-	for (int pass = 0; pass < 2 && count < m->guaranteed_cpus; pass++)
-		for (unsigned c = 0u; c < MAX_CPUS && count < m->guaranteed_cpus; c++) {
-			cpu_set_bits core;
-			char         path[96];
-			FILE        *in;
-			int          n = 1;
-			int          free_all = 1;
-
-			if (!cpu_has(&ceiling, c) || cpu_has(&taken, c) || cpu_has(&chosen, c))
-				continue;
-			memset(&core, 0, sizeof core);
-			cpu_add(&core, c);
-			snprintf(path, sizeof path, "/sys/devices/system/cpu/cpu%u/topology/thread_siblings_list", c);
-			if (pass == 0 && (in = fopen(path, "re")) != NULL) {
-				if (fgets(text, sizeof text, in) != NULL) {
-					memset(&core, 0, sizeof core);
-					n = cpu_parse(text, &core);
-				}
-				fclose(in);
-			}
-			for (unsigned k = 0u; k < MAX_CPUS && n > 0; k++)
-				if (cpu_has(&core, k) && (!cpu_has(&ceiling, k) || cpu_has(&taken, k) || cpu_has(&chosen, k)))
-					free_all = 0;
-			if (n <= 0 || !free_all || count + (unsigned)n > m->guaranteed_cpus)
-				continue;
-			for (unsigned k = 0u; k < MAX_CPUS; k++)
-				if (cpu_has(&core, k))
-					cpu_add(&chosen, k);
-			count += (unsigned)n;
-		}
-	if (m->guaranteed_cpus > (unsigned)most) {
-		snprintf(why, sizeof why, "(guaranteed (cpus %u)) is more than the %d CPUs /etc/hull/users "
-		         "gives the user", m->guaranteed_cpus, most);
-		return why;
-	}
-	if (count < m->guaranteed_cpus) {
-		snprintf(why, sizeof why, "(guaranteed (cpus %u)): %u of the %d CPUs /etc/hull/users gives the "
-		         "user are free, the others their other machines'", m->guaranteed_cpus, count, most);
-		return why;
-	}
-	cgroup_gather(base, &chosen);
-	cpu_format(&chosen, text, sizeof text);
-	if (cgroup_write(m->cgroup, "cpuset.cpus.exclusive", text) != 0)
-		return "the machine's cpuset.cpus.exclusive could not be written";
-	if (getuid() == 0) {
-		if (cgroup_write(m->cgroup, "cpuset.cpus.partition", "root") != 0)
-			return "the machine's cgroup could not be made a cpuset partition";
-	} else {
-		const char *args[] = { "cpus", m->guaranteed_root, m->cgroup, NULL };
-
-		if (hull_root_call(args, (const uint8_t *)m->plan, m->plan_length, NULL, 0u, why,
-		                   sizeof why) != 0)
-			return why;
-	}
-	cgroup_read(m->cgroup, "cpuset.cpus.partition", text, sizeof text);
-	if (strcmp(text, "root") != 0) {
-		snprintf(why, sizeof why, "the kernel made the machine's cgroup no cpuset partition: %.200s", text);
-		return why;
-	}
-	return NULL;
 }
 
 /*
@@ -3808,94 +3398,70 @@ static const char *guarantee(hull_machine *m, const char *base)
  * machine's below it. The kernel gives children controllers only of a
  * cgroup holding no process, so those in it, the core and the shell it
  * came from, wait in a child beside the machines until the last with
- * limits has gone (cgroup_settle). NULL, or why not.
+ * limits has gone (hull_cgroup_settle). NULL, or why not.
  */
 static const char *own_limits(hull_machine *m)
 {
-	const struct {
-		const char *name;
-		int         wanted;
-	} controllers[] = {
-		{ "cpu",    m->cpus != 0u || m->cpu_weight != 0u },
-		{ "memory", m->memory != 0u },
-		{ "pids",   m->processes != 0u },
-		{ "cpuset", m->guaranteed_cpus != 0u },
-		{ "memory", m->guaranteed_memory != 0u },
-	};
+	const char *wanted[5];
+	unsigned    count = 0u;
 	const char *why = NULL;
 	char        base[4200];
-	char        rest[4300];
 	char        text[48];
-	size_t      at = 0u;
 
-	if (own_cgroup(base, sizeof base) != 0)
+	if (m->cpus != 0u || m->cpu_weight != 0u)
+		wanted[count++] = "cpu";
+	if (m->memory != 0u || m->guaranteed_memory != 0u)
+		wanted[count++] = "memory";
+	if (m->processes != 0u)
+		wanted[count++] = "pids";
+	if (m->guaranteed_cpus != 0u)
+		wanted[count++] = "cpuset";
+	if (hull_cgroup_own(base, sizeof base) != 0)
 		return "this core's cgroup is not the user's to write";
-	text[0] = '\0';
-	pthread_mutex_lock(&cgroup_lock);
-	for (size_t i = 0u; i < sizeof controllers / sizeof controllers[0] && why == NULL; i++) {
-		if (!controllers[i].wanted)
-			continue;
-		if (!cgroup_has(base, "cgroup.controllers", controllers[i].name))
-			why = m->guaranteed_cpus != 0u && strcmp(controllers[i].name, "cpuset") == 0 ?
-			      "this core's cgroup has no cpuset controller, which /etc/init.d/hull gives a user "
-			      "with cpus=N after their name in /etc/hull/users" :
-			      "this core's cgroup is the user's and was not given the cpu, memory and pids "
-			      "controllers the limits want";
-		else if (!cgroup_has(base, "cgroup.subtree_control", controllers[i].name) &&
-		         strstr(text, controllers[i].name) == NULL)
-			at += (size_t)snprintf(text + at, sizeof text - at, "%s+%s", at != 0u ? " " : "",
-			                       controllers[i].name);
-	}
-	if (why == NULL && at != 0u) {
-		snprintf(rest, sizeof rest, "%s/" CGROUP_REST, base);
-		/* Emptied first, not where the kernel asks for it alone: cpu, a
-		 * threaded controller, it gives with processes there, and then
-		 * lets none into a child. */
-		if ((mkdir(rest, 0755) != 0 && errno != EEXIST) || cgroup_move(base, rest) != 0 ||
-		    cgroup_write(base, "cgroup.subtree_control", text) != 0)
-			why = "the processes in this core's cgroup could not be moved aside for a limit below it";
-	}
+	pthread_mutex_lock(&hull_cgroup_lock);
+	why = hull_cgroup_prepare(base, wanted, count);
 	if (why == NULL && make_cgroup(m, base) != 0)
 		why = "a cgroup could not be made below this core's";
 	if (why == NULL && m->cpus != 0u) {
 		snprintf(text, sizeof text, "%llu 100000", (unsigned long long)m->cpus * 100000ull);
-		if (cgroup_write(m->cgroup, "cpu.max", text) != 0)
+		if (hull_cgroup_write(m->cgroup, "cpu.max", text) != 0)
 			why = "cpu.max could not be written";
 	}
 	if (why == NULL && m->cpu_weight != 0u) {
 		snprintf(text, sizeof text, "%u", m->cpu_weight);
-		if (cgroup_write(m->cgroup, "cpu.weight", text) != 0)
+		if (hull_cgroup_write(m->cgroup, "cpu.weight", text) != 0)
 			why = "cpu.weight could not be written";
 	}
 	if (why == NULL && m->memory != 0u) {
 		char swap[4400];
 
 		snprintf(text, sizeof text, "%llu", (unsigned long long)m->memory);
-		if (cgroup_write(m->cgroup, "memory.max", text) != 0)
+		if (hull_cgroup_write(m->cgroup, "memory.max", text) != 0)
 			why = "memory.max could not be written";
 		/* A ceiling, not one with the host's swap above it. A kernel
 		 * with no swap accounting has no such file. */
 		snprintf(swap, sizeof swap, "%s/memory.swap.max", m->cgroup);
-		if (why == NULL && access(swap, F_OK) == 0 && cgroup_write(m->cgroup, "memory.swap.max", "0") != 0)
+		if (why == NULL && access(swap, F_OK) == 0 && hull_cgroup_write(m->cgroup, "memory.swap.max", "0") != 0)
 			why = "memory.swap.max could not be written";
 	}
 	if (why == NULL && m->processes != 0u) {
 		snprintf(text, sizeof text, "%llu", m->processes);
-		if (cgroup_write(m->cgroup, "pids.max", text) != 0)
+		if (hull_cgroup_write(m->cgroup, "pids.max", text) != 0)
 			why = "pids.max could not be written";
 	}
 	if (why == NULL && (m->guaranteed_cpus != 0u || m->guaranteed_memory != 0u))
-		why = guarantee(m, base);
+		why = hull_cgroup_guarantee(m->cgroup, base, m->guaranteed_cpus, m->guaranteed_memory,
+		                            m->guaranteed_root, (const uint8_t *)m->plan, m->plan_length);
 	/* Its network is its pasta's, which the host's load would otherwise
 	 * reach: on its CPUs too, and its memory counted with the machine's. */
 	if (why == NULL && m->guaranteed_cpus != 0u && m->pasta > 0) {
 		snprintf(text, sizeof text, "%ld", (long)m->pasta);
-		if (cgroup_write(m->cgroup, "cgroup.procs", text) != 0 && errno != ESRCH)
+		if (hull_cgroup_write(m->cgroup, "cgroup.procs", text) != 0 && errno != ESRCH)
 			why = "the machine's pasta could not join its cgroup";
 	}
 	if (why != NULL && m->cgroup[0] == '\0')
-		cgroup_settle(base);
-	pthread_mutex_unlock(&cgroup_lock);
+		hull_cgroup_settle(base);
+	pthread_mutex_unlock(&hull_cgroup_lock);
 	return why;
 }
 
@@ -4082,7 +3648,7 @@ static const char *start_limits(hull_machine *m, char *why, size_t cap)
  * A cgroup of the machine's own for an image's init, (init PATH): systemd
  * as PID 1 makes its own cgroups below its cgroup namespace's root, and
  * stops where it may not. Where the core's own cgroup is the user's to
- * write (own_cgroup) the machine gets hull-PID below it, which
+ * write (hull_cgroup_own) the machine gets hull-PID below it, which
  * the user makes; else the user's manager is asked for a delegated scope,
  * as for limits; and where neither is had, the machine goes on without,
  * as an init that needs no cgroup of its own does. The init makes a cgroup
@@ -4093,7 +3659,7 @@ static void start_cgroup(hull_machine *m)
 	char base[4200];
 	char ignored[512];
 
-	if (own_cgroup(base, sizeof base) == 0 && make_cgroup(m, base) == 0)
+	if (hull_cgroup_own(base, sizeof base) == 0 && make_cgroup(m, base) == 0)
 		return;
 	(void)start_limits(m, ignored, sizeof ignored);
 }

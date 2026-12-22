@@ -83,6 +83,7 @@
 #include "audio_log.h"
 #include "hw.h"
 #include "hostnet.h"
+#include "cgroup.h"
 #include "rootmode.h"
 #include "usage.h"
 #include "stack.h"
@@ -281,6 +282,10 @@ struct hull_machine {
 	char             tap[16];      /* the tap's name on the bridge, once made, or "" */
 	char             bridge_root[72];  /* root mode's hash, hull-root handing the tap over */
 	char             devices_root[72]; /* root mode's hash, hull-root giving (devices (root ...)) */
+	unsigned         guaranteed_cpus;    /* (guaranteed (cpus N)), or 0 */
+	unsigned long long guaranteed_memory; /* (guaranteed (memory SIZE)), in bytes, or 0 */
+	char             guaranteed_root[72]; /* root mode's hash, hull-root making the partition */
+	char             cgroup[4300];       /* qemu's own, below the core's, where it is guaranteed, or "" */
 	char             devices_dir[128]; /* where hull-root made their nodes, or "" */
 	uint8_t         *plan;         /* the plan, whole, for hull-root to check, in root mode */
 	size_t           plan_length;
@@ -547,8 +552,71 @@ static const char *read_secrets(hull_machine *m, const hull_sexpr_doc *doc,
 
 static void end_redirects(hull_machine *m);
 
+/* qemu's cgroup gone, and what it was guaranteed the host's again. */
+static void unguarantee(hull_machine *m)
+{
+	char *leaf;
+
+	if (m->cgroup[0] == '\0')
+		return;
+	pthread_mutex_lock(&hull_cgroup_lock);
+	hull_cgroup_remove_tree(m->cgroup);
+	if ((leaf = strrchr(m->cgroup, '/')) != NULL) {
+		*leaf = '\0';
+		hull_cgroup_gather(m->cgroup);
+		hull_cgroup_settle(m->cgroup);
+	}
+	pthread_mutex_unlock(&hull_cgroup_lock);
+	m->cgroup[0] = '\0';
+}
+
+/* qemu, and its passt, the machine's network, moved into a cgroup of its
+ * own below the core's, then given what (guaranteed ...) asks. NULL, or
+ * why. */
+static const char *guarantee(hull_machine *m)
+{
+	const char *wanted[2];
+	unsigned    count = 0u;
+	const char *why;
+	char        base[4200];
+	char        text[24];
+
+	unguarantee(m);  /* a retry's qemu is another process */
+	if (m->guaranteed_memory != 0u)
+		wanted[count++] = "memory";
+	if (m->guaranteed_cpus != 0u)
+		wanted[count++] = "cpuset";
+	if (hull_cgroup_own(base, sizeof base) != 0)
+		return "(guaranteed ...) wants a cgroup of hull's own, below the user's that /etc/init.d/hull "
+		       "makes, and this core's is not the user's to write";
+	pthread_mutex_lock(&hull_cgroup_lock);
+	why = hull_cgroup_prepare(base, wanted, count);
+	if (why == NULL &&
+	    ((size_t)snprintf(m->cgroup, sizeof m->cgroup, "%s/hull-%ld", base, (long)m->qemu) >= sizeof m->cgroup ||
+	     mkdir(m->cgroup, 0755) != 0)) {
+		m->cgroup[0] = '\0';
+		why = "a cgroup could not be made below this core's";
+	}
+	if (why == NULL) {
+		snprintf(text, sizeof text, "%ld", (long)m->qemu);
+		if (hull_cgroup_write(m->cgroup, "cgroup.procs", text) != 0)
+			why = "qemu could not be moved into its cgroup";
+	}
+	if (why == NULL && m->passt > 0) {
+		snprintf(text, sizeof text, "%ld", (long)m->passt);
+		if (hull_cgroup_write(m->cgroup, "cgroup.procs", text) != 0 && errno != ESRCH)
+			why = "passt could not join qemu's cgroup";
+	}
+	if (why == NULL)
+		why = hull_cgroup_guarantee(m->cgroup, base, m->guaranteed_cpus, m->guaranteed_memory,
+		                            m->guaranteed_root, m->plan, m->plan_length);
+	pthread_mutex_unlock(&hull_cgroup_lock);
+	return why;
+}
+
 static void release(hull_machine *m)
 {
+	unguarantee(m);
 	free(m->audio_log);
 	free(m->audio_record);
 	end_redirects(m);
@@ -1602,6 +1670,24 @@ static const char *read_plan(hull_machine *m, const hull_sexpr_doc *doc)
 		free(text);
 		if (m->memory_mib < 64u)
 			return "memory is not a size of 64M or more";
+	}
+	/* (guaranteed (cpus N) (memory SIZE)): qemu and passt in a cgroup of
+	 * the machine's, its CPUs a partition of its own, its memory kept
+	 * (engine/cgroup.c, as chroot's). The guest's memory is qemu's. */
+	if (hull_access_find(doc, &machine, "guaranteed", &entry)) {
+		if ((text = hull_access_value(doc, &entry, "cpus")) != NULL) {
+			m->guaranteed_cpus = (unsigned)strtoul(text, NULL, 10);
+			free(text);
+		}
+		if ((text = hull_access_value(doc, &entry, "memory")) != NULL) {
+			m->guaranteed_memory = (unsigned long long)hull_size_mib(text) << 20;
+			free(text);
+		}
+		if (m->guaranteed_cpus != 0u && getuid() != 0 &&
+		    !hull_access_root(doc, "guaranteed.cpus", m->guaranteed_root, sizeof m->guaranteed_root))
+			return "(guaranteed (cpus N)) takes cores from every other process on the host, which only "
+			       "root may: hull's core run as root, or root mode (--accept root:HASH, hull plan "
+			       "--root-hash), within the cpus=N /etc/hull/users gives the user";
 	}
 	m->cpus = 1u;
 	if ((text = hull_access_value(doc, &machine, "cpus")) != NULL) {
@@ -5422,7 +5508,7 @@ static hull_status qemu_create(hull_core *core, hull_buf plan, hull_machine **ou
 	}
 	/* Root mode's tap and devices are hull-root's, which checks the plan
 	 * it is given against the hash it was granted for. */
-	if (m->bridge_root[0] != '\0' || m->devices_root[0] != '\0') {
+	if (m->bridge_root[0] != '\0' || m->devices_root[0] != '\0' || m->guaranteed_root[0] != '\0') {
 		if ((m->plan = malloc(plan.len)) == NULL) {
 			release(m);
 			return fail(error, HULL_ERR_INTERNAL, "out of memory");
@@ -6180,6 +6266,17 @@ static int launch(hull_machine *m, const char *kernel, const char *mbuf, int sha
 	m->local_display = ((m->vnc && m->gpu == 0) || m->local) &&
 	                   hull_display_fits(display_monitor(m));
 	m->qemu = spawn(m, kernel, mbuf, share_modules, cid);
+	if (m->qemu > 0 && (m->guaranteed_cpus != 0u || m->guaranteed_memory != 0u)) {
+		const char *why = guarantee(m);
+
+		if (why != NULL) {
+			snprintf(m->detail, sizeof m->detail, "%s", why);
+			kill_qemu(m);
+			waitpid(m->qemu, NULL, 0);
+			m->done = 1;
+			m->qemu = -1;
+		}
+	}
 	if (m->qemu > 0 && m->local_display)
 		hull_display_link(display_monitor(m), m->address_text, m->display_link,
 		                  sizeof m->display_link);
@@ -7861,6 +7958,13 @@ static const hull_cap_entry entries[] = {
 	  "mac80211_hwsim's radios in the guest, the agent their medium, on a NIC of their own on "
 	  "the core's segment air-NAME, with every machine naming the air", NULL },
 	{ "wifi.radios",        HULL_SUP_NATIVE,   "that many radios, 1 to 8, wlan0 on", NULL },
+	{ "guaranteed.memory",  HULL_SUP_NATIVE,
+	  "memory.min of qemu's own cgroup, the guest's memory being qemu's, within the memory=SIZE "
+	  "/etc/hull/users gives the user", NULL },
+	{ "guaranteed.cpus",    HULL_SUP_REJECTED,
+	  "qemu and its passt in a cpuset partition, CPUs no other process has, within the cpus=N "
+	  "/etc/hull/users gives the user: root's to make, hull run as root, or root mode's hull-root",
+	  "root" },
 	{ "memory",             HULL_SUP_NATIVE,   "a hard allocation", NULL },
 	{ "display.window",     HULL_SUP_NATIVE,
 	  "a virtio GPU, keyboard and tablet, the guest's own drivers, shown by qemu's SDL window "
