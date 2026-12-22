@@ -92,6 +92,8 @@ private:
 	void show_details();
 	void show_output();
 	void plan_of(int index);
+	/* `file`'s one unnamed row made a row for each of `names`, saved. */
+	void split_rows(const QString &file, const QStringList &names);
 	void saved_of(const QString &file);
 	static bool is_pc(const row &r);
 	static bool is_played(const row &r);

@@ -209,12 +209,12 @@ main_window::main_window(const QString &hull_program, QWidget *parent)
 		QList<added_machine>       added = load_added();
 		const QList<added_machine> found = found_in(machines_home(), added, load_removed());
 
-		/* A (machines ...) file's machines a row each, as Add lists them. */
-		for (const added_machine &file : found)
-			for (const QString &name : machine_names(file.file))
-				added.append(added_machine{ file.file, name });
-		if (!found.isEmpty())
+		/* A (machines ...) file's machines become a row each when its
+		 * plan comes (split_rows), not before the window is up. */
+		if (!found.isEmpty()) {
+			added.append(found);
 			save_added(added);
+		}
 	}
 	for (const added_machine &machine : load_added()) {
 		row r;
@@ -991,6 +991,8 @@ static QStringList accept_arguments(const QStringList &accepted)
  * and a named row keeps its own lines: "...: NAME on ..." of the explain,
  * and the resolved form whose hostname is the name, which the plan writes
  * in for each machine of such a file. */
+static QStringList planned_names(const QString &said);
+
 void main_window::plan_of(int index)
 {
 	QProcess     *plan = new QProcess(this);
@@ -1040,6 +1042,9 @@ void main_window::plan_of(int index)
 				if (name.isEmpty() && (is_pc(r) || is_played(r)))
 					saved_of(file);
 			}
+		/* A file of several machines on one row: a row each, now. */
+		if (name.isEmpty() && planned_names(said).size() >= 2)
+			split_rows(file, planned_names(said));
 		rebuild();
 	});
 	connect(plan, &QProcess::errorOccurred, this, [this, plan, file](QProcess::ProcessError) {
@@ -1697,29 +1702,62 @@ void main_window::ask_stats()
 /* A file's machines, as rows name them: { "" } for a file of one, else
  * each of a (machines ...) file's, as `hull plan` names them: "FILE: NAME
  * on ENGINE (CLASS): ok". */
+/* The machines `hull plan` names in what it said, each once: a refused
+ * one is named again on the line of each field refused. */
+static QStringList planned_names(const QString &said)
+{
+	static const QRegularExpression line(QStringLiteral("^[^(\\n][^\\n]*: (\\S+) on \\S+ \\(\\S+\\)"),
+	                                     QRegularExpression::MultilineOption);
+	QRegularExpressionMatchIterator it = line.globalMatch(said);
+	QStringList                     names;
+
+	while (it.hasNext()) {
+		const QString found = it.next().captured(1);
+
+		if (!names.contains(found))
+			names << found;
+	}
+	return names;
+}
+
 QStringList main_window::machine_names(const QString &file) const
 {
-	QProcess                        plan;
-	QStringList                     names;
-	static const QRegularExpression line(QStringLiteral("^[^\\n]*: (\\S+) on \\S+ \\(\\S+\\)"),
-	                                     QRegularExpression::MultilineOption);
+	QProcess    plan;
+	QStringList names;
 
 	plan.setStandardInputFile(QProcess::nullDevice());
 	plan.setWorkingDirectory(QFileInfo(file).absolutePath());
 	plan.start(hull, { QStringLiteral("plan"), QStringLiteral("-f"), file });
-	if (plan.waitForFinished(10000)) {
-		QRegularExpressionMatchIterator it = line.globalMatch(QString::fromUtf8(plan.readAllStandardOutput()));
-
-		/* Each machine once: a refused one is named again on the line of
-		 * each field refused. */
-		while (it.hasNext()) {
-			const QString found = it.next().captured(1);
-
-			if (!names.contains(found))
-				names << found;
-		}
-	}
+	if (plan.waitForFinished(10000))
+		names = planned_names(QString::fromUtf8(plan.readAllStandardOutput()));
 	return names.size() < 2 ? QStringList{ QString() } : names;
+}
+
+/* A file's one row, its machines unnamed, made a row for each of them once
+ * its plan has named two or more: a (machines ...) file found in the
+ * machines' home, or saved so before rows were split. Saved so too. */
+void main_window::split_rows(const QString &file, const QStringList &names)
+{
+	QList<added_machine> added = load_added();
+	const added_machine  whole{ file, QString() };
+
+	added.removeAll(whole);
+	for (int i = (int)rows.size() - 1; i >= 0; i--)
+		if (rows[i].added == whole && !rows[i].is_held && rows[i].run == nullptr)
+			rows.removeAt(i);
+	for (const QString &n : names) {
+		const added_machine machine{ file, n };
+		row                 r;
+
+		if (added.contains(machine))
+			continue;
+		added.append(machine);
+		r.added = machine;
+		r.id = machine_id_of(machine, QString());
+		rows.append(r);
+		plan_of((int)rows.size() - 1);
+	}
+	save_added(added);
 }
 
 void main_window::add_machine(const QString &given, const QString &name)
