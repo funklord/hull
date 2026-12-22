@@ -1,3 +1,20 @@
+hull (0.90-057) unstable; urgency=medium
+
+  * hull-gui makes a microcontroller board: New's Backend "board", from its
+    firmware or MicroPython fetched for an ESP32, S3, C3 or C6; Settings sets
+    what its chip takes, its WiFi, LoRa air, network card and I2C parts.
+  * hull-gui's Network tab shows a board's LoRa air; Power Cuts and Fleet
+    windows run hull cuts and hull fleet, a run a row.
+  * hull esp fetch micropython CHIP.
+  * Ctrl-] leaves hull exec -t ID -- console; Terminal (F7) opens a PC's or
+    a board's console.
+  * hull cuts and hull fleet stop cleanly on a signal, their run's machine
+    and spec with them; hull plan --resolved is one line a machine.
+  * hull-gui lists each machine of a (machines ...) file in ~/hull, and no
+    longer crashes quitting while it reads a segment.
+
+ -- Nabeel Sowan <nabeel@vibes.se>  Tue, 22 Dec 2026 04:27:15 +0100
+
 hull (0.90-056) unstable; urgency=medium
 
   * An Arduino's network: WIZnet's W5500 on its SPI, as on the Ethernet
