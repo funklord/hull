@@ -1,3 +1,13 @@
+hull (0.90-062) unstable; urgency=medium
+
+  * A guaranteed machine's I/O: while one runs, io.cost is on for the host's
+    disks with its cgroups weighted above the rest and reads' latency its
+    target, and off again, as it was, after the last; hull-root does it,
+    and `hull-root io off` puts it back. hull's kernel has io.cost.
+  * make check-quiet measures the disk beside the CPUs.
+
+ -- Nabeel Sowan <nabeel@vibes.se>  Tue, 22 Dec 2026 21:04:40 +0100
+
 hull (0.90-061) unstable; urgency=medium
 
   * The modem registers by itself, not manually, and stays attached when its
