@@ -773,7 +773,7 @@ Open, each for the planner's next step:
 
 **`build/hull` is the first binary**, and it reaches as far as planning: §10's `plan` and `check`, and `engines`.
 
-- **`hull plan`** resolves each machine in a file for the backend the machine names, or for one given with `--backend`. It prints what was rejected, emulated, accepted or ignored, and with `--explain` every field. `--resolved` prints the machine as §4.7's plan wrote it, every default in.
+- **`hull plan`** resolves each machine in a file for the backend the machine names, or for one given with `--backend`. It prints what was rejected, emulated, accepted or ignored, and with `--explain` every field. `--resolved` prints the machine as §4.7's plan wrote it, every default in. **One line a machine, since 2026-12-22**: a form the file spread over lines kept its newlines and indent in the plan's text, so a `(tuning ...)` over two lines -- as Settings writes a list, a record a line -- gave hull-gui half a machine, its board, network and parts missing from Details and the rest of the form printed under Plan; now each run of whitespace inside a machine's form is one space, strings as written.
 - **`hull check --backend ns,vm,emu`** does the same for every backend listed. It is J.8's CI gate: it exits 1 if any machine is rejected on any of them.
 - **Every message names the file, line and column** of the entry that asked, as a compiler's would. A rejection that a token can lift says which token.
 - **Exit status:** 0 when nothing is rejected, 1 when something is, 2 when the file cannot be read or checked, or the command is wrong.

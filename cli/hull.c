@@ -1955,8 +1955,39 @@ static int resolve_one(const options *o, const hull_registry *registry, const hu
 		        planned == HULL_PLAN_ERR_INTERNAL && plan.reason != NULL ? plan.reason : "");
 		return 2;
 	}
-	if (o->resolved)
-		printf("%.*s", (int)plan.length, plan.text);
+	/* One line a machine, as its readers take it (hull-gui among them):
+	 * a form the file spread over lines -- a tuning, a list Settings
+	 * wrote a record a line -- carries the file's newlines and indent in
+	 * the plan's text, each run of them a space here, inside a machine's
+	 * form and outside strings. */
+	if (o->resolved) {
+		int in_string = 0;
+		int depth = 0;
+		int spaced = 0;
+
+		for (size_t i = 0u; i < plan.length; i++) {
+			const char c = plan.text[i];
+
+			if (in_string) {
+				putchar(c);
+				if (c == '\\' && i + 1u < plan.length)
+					putchar(plan.text[++i]);
+				else if (c == '"')
+					in_string = 0;
+				continue;
+			}
+			if (depth > 0 && (c == '\n' || c == '\r' || c == '\t' || c == ' ')) {
+				if (!spaced)
+					putchar(' ');
+				spaced = 1;
+				continue;
+			}
+			spaced = 0;
+			in_string = c == '"';
+			depth += c == '(' ? 1 : c == ')' ? -1 : 0;
+			putchar(c);
+		}
+	}
 	/* The hash a pipeline accepts, printed as the token it passes. */
 	if (o->root_hash) {
 		char hex[72];
