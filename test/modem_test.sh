@@ -8,7 +8,8 @@
 # mbimcli on the host: opened, the SIM ready with its IMSI, the radio on,
 # registered at home on 001-01, attached, a bearer on "internet" and its
 # IPv4 configuration, wwan0 given it and a DNS question answered over the
-# bearer, and one on "refused" turned down by cause 33.
+# bearer, and one on "refused" turned down by cause 33; and the attach and
+# the activation told unasked by INDICATE_STATUS, as a module tells them.
 #
 # Not in `make check`, which needs no KVM: `make check-modem` runs it. Its
 # machine is under `timeout` and its script ends by itself; its core is its
@@ -67,6 +68,9 @@ printf '%s\n' "$out" | grep -q '^dns=answered rcode [0-9]*$' ||
 cases=$((cases + 1))
 printf '%s\n' "$out" | grep -q '^refused=2 [0-9]* cause 33$' ||
 	fail "a bearer on APN refused was not turned down by cause 33" "$out"
+cases=$((cases + 1))
+printf '%s\n' "$out" | grep -qx 'indications=10,12' ||
+	fail "the attach and the bearer's activation were not indicated, unasked, as a module does" "$out"
 cases=$((cases + 1))
 left=$(ls "$dir/run/hull" 2> /dev/null | grep '^qemu-')
 [ -z "$left" ] || fail "the machine's directory was left behind" "$left"

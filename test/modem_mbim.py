@@ -17,6 +17,7 @@ INTERNET = bytes([0x7e, 0x5e, 0x2a, 0x7e, 0x4e, 0x6f, 0x72, 0x72,
 
 fd = os.open(sys.argv[1] if len(sys.argv) > 1 else "/dev/cdc-wdm0", os.O_RDWR)
 transaction = 0
+indicated = []   # the CIDs of the modem's unasked INDICATE_STATUS messages
 
 
 def exchange(message_type, body):
@@ -30,6 +31,8 @@ def exchange(message_type, body):
 			sys.exit(1)
 		answer = os.read(fd, 4096)
 		kind, length, tid = struct.unpack_from("<III", answer)
+		if kind == 0x80000007 and tid == 0:
+			indicated.append(struct.unpack_from("<I", answer, 36)[0])
 		if tid == transaction:
 			return kind, answer
 
@@ -103,3 +106,7 @@ else:
 	print("dns=none")
 status, state = connect("refused")
 print("refused=%d %d cause %d" % (status, struct.unpack_from("<I", state, 4)[0], struct.unpack_from("<I", state, 32)[0]))
+# Each read above also takes the indications that arrive meanwhile; one more
+# command, for any still waiting.
+command(9, False)
+print("indications=%s" % ",".join(str(cid) for cid in indicated))

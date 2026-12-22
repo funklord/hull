@@ -89,6 +89,7 @@ typedef struct {
 	int           radio_on;
 	int           attached;
 	int           active;             /* the one session's context activated */
+	int           changed;            /* a set changed the state its CID reports: indicated */
 	/* The data: the guest's bulk-in transfers waiting for a datagram,
 	 * and datagrams from the network waiting for a transfer. */
 	uint64_t      in_ids[32];
@@ -361,6 +362,18 @@ static void done(session *l, uint32_t transaction, uint32_t cid, uint32_t status
 	if (body != 0u)
 		memcpy(m + 48, b->bytes, body);
 	respond(l, m, 48u + body);
+	/* A state a set changed is told as a module tells it, unasked too:
+	 * MBIM_INDICATE_STATUS_MSG, transaction 0, the same CID and buffer. */
+	if (l->changed && status == MBIM_STATUS_SUCCESS) {
+		put32(m, 0x80000007u);
+		put32(m + 4, (uint32_t)(44u + body));
+		put32(m + 8, 0u);
+		put32(m + 40, (uint32_t)body);
+		if (body != 0u)
+			memmove(m + 44, m + 48, body);
+		respond(l, m, 44u + body);
+	}
+	l->changed = 0;
 }
 
 static void short_message(session *l, uint32_t type, uint32_t transaction, uint32_t status)
@@ -403,8 +416,10 @@ static void basic(session *l, uint32_t transaction, uint32_t cid, int set, const
 		done(l, transaction, cid, MBIM_STATUS_SUCCESS, &b);
 		return;
 	case CID_RADIO_STATE:
-		if (set && in_length >= 4u)
+		if (set && in_length >= 4u) {
+			l->changed = l->radio_on != (get32(in) == 1u);
 			l->radio_on = get32(in) == 1u;
+		}
 		info_begin(&b, 8u);
 		put32(b.bytes, 1u);             /* the hardware switch on */
 		put32(b.bytes + 4, l->radio_on ? 1u : 0u);
@@ -440,8 +455,12 @@ static void basic(session *l, uint32_t transaction, uint32_t cid, int set, const
 		done(l, transaction, cid, MBIM_STATUS_SUCCESS, &b);
 		return;
 	case CID_PACKET_SERVICE:
-		if (set && in_length >= 4u)
-			l->attached = get32(in) == 0u && l->radio_on;  /* 0: attach */
+		if (set && in_length >= 4u) {
+			int attached = get32(in) == 0u && l->radio_on;  /* 0: attach */
+
+			l->changed = attached != l->attached;
+			l->attached = attached;
+		}
 		info_begin(&b, 28u);
 		put32(b.bytes + 4, l->attached ? 2u : 4u);  /* attached, or detached */
 		put32(b.bytes + 8, l->attached ? 0x20u : 0u);
@@ -473,9 +492,11 @@ static void basic(session *l, uint32_t transaction, uint32_t cid, int set, const
 					status = MBIM_STATUS_FAILURE;
 					cause = 33u;
 				} else {
+					l->changed = !l->active;
 					l->active = 1;
 				}
 			} else {
+				l->changed = l->active;
 				l->active = 0;
 			}
 			if (status != MBIM_STATUS_SUCCESS)
