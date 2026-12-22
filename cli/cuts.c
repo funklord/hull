@@ -153,10 +153,20 @@ char *hull_cuts_spec_with(const uint8_t *data, size_t length, const char *key_na
 	return out;
 }
 
+/* A signal to stop, SIGTERM, SIGINT or SIGHUP, its number: the run under
+ * way is stopped as any other, by SIGTERM, so its machine stops, and its
+ * spec is removed, rather than both left behind (hull-gui's Stop). */
+static volatile sig_atomic_t stop_signal;
+
+static void note_stop(int sig)
+{
+	stop_signal = sig;
+}
+
 /* One run, the power cut in its Nth operation: 1 with what it booted
  * named in `booted` (or "nothing"), 0 where it had no Nth operation by
  * --before, -1 where it could not be run, -2 where it ended by itself
- * before any cut, its status in `booted`. Its output goes to `log` where
+ * before any cut, its status in `booted`, -3 where a signal stopped it. Its output goes to `log` where
  * one is open. */
 static int one_run(const char *self, const char *conf, const boot *boots, unsigned boot_count,
                    long before_s, long after_s, FILE *log, char *booted, size_t cap)
@@ -193,6 +203,10 @@ static int one_run(const char *self, const char *conf, const boot *boots, unsign
 		struct pollfd p = { pipe_fds[0], POLLIN, 0 };
 		ssize_t       got;
 
+		if (stop_signal != 0) {
+			result = -3;
+			break;
+		}
 		if (at >= deadline) {
 			result = cut ? 1 : 0;
 			break;
@@ -422,6 +436,16 @@ int hull_cuts(int argc, char **argv)
 		snprintf(conf, sizeof conf, "%.*s.%s.cut-%ld.conf", slash != NULL ? (int)(slash - file + 1) : 0, file,
 		         slash != NULL ? slash + 1 : file, (long)getpid());
 	}
+	{
+		struct sigaction stop;
+
+		/* Not restarted: a wait in poll() ends, and the run is stopped. */
+		memset(&stop, 0, sizeof stop);
+		stop.sa_handler = note_stop;
+		sigaction(SIGTERM, &stop, NULL);
+		sigaction(SIGINT, &stop, NULL);
+		sigaction(SIGHUP, &stop, NULL);
+	}
 	for (long cut_at = from; cut_at <= to; cut_at += every) {
 		char *text = hull_cuts_spec_with(data, length, "power_cut", cut_at, why, sizeof why);
 		char  booted[200];
@@ -451,6 +475,12 @@ int hull_cuts(int argc, char **argv)
 		if (log != NULL)
 			fclose(log);
 		unlink(conf);
+		if (got == -3 || stop_signal != 0) {
+			fprintf(stderr, "hull cuts: stopped by signal %d at cut %ld, its run stopped\n", (int)stop_signal,
+			        cut_at);
+			status = 128 + (int)stop_signal;
+			break;
+		}
 		if (got == -2) {
 			fprintf(stderr, "hull cuts: cut %ld: the run ended by itself, %s, before its power was cut: %s\n",
 			        cut_at, booted, logs != NULL ? "its output is in --logs" : "--logs keeps its output");

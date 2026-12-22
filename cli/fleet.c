@@ -87,6 +87,16 @@ static void read_line(unit *u, const char *line, const regex_t *reset, const reg
 
 /* A unit's output read until `until_ms`, or until it is up again once
  * cycled: 1, or 0 where the run ended by itself. */
+/* A signal to stop, SIGTERM, SIGINT or SIGHUP, its number: the unit under
+ * way is stopped as any other, by SIGTERM, so its machine stops, and its
+ * spec is removed, rather than both left behind (hull-gui's Stop). */
+static volatile sig_atomic_t stop_signal;
+
+static void note_stop(int sig)
+{
+	stop_signal = sig;
+}
+
 static int read_until(int fd, long long until_ms, char *line, size_t cap, size_t *used, FILE *log, unit *u,
                       const regex_t *reset, const regex_t *alive)
 {
@@ -95,6 +105,8 @@ static int read_until(int fd, long long until_ms, char *line, size_t cap, size_t
 		struct pollfd p = { fd, POLLIN, 0 };
 		ssize_t       got;
 
+		if (stop_signal != 0)
+			return 2;
 		if (left <= 0 || (u->cycled && u->answered))
 			return 1;
 		if (poll(&p, 1, (int)left) <= 0)
@@ -157,7 +169,7 @@ static int cycle(const char *self, const char *name)
 /* One unit, CONF, named NAME: its life of `for_s` seconds, then its supply
  * cycled and `after_s` for it to be up again. 0 with `u` filled, -1 where
  * it could not be run, -2 where it ended by itself, -3 where it could not
- * be cycled; what happened in `why`. */
+ * be cycled, -4 where a signal stopped it; what happened in `why`. */
 static int one_unit(const char *self, const char *conf, const char *name, const regex_t *reset,
                     const regex_t *alive, long for_s, long after_s, FILE *log, unit *u, char *why, size_t cap)
 {
@@ -184,18 +196,33 @@ static int one_unit(const char *self, const char *conf, const char *name, const 
 		_exit(127);
 	}
 	close(pipe_fds[1]);
-	if (!read_until(pipe_fds[0], now_ms() + for_s * 1000, line, sizeof line, &used, log, u, reset, alive)) {
+	switch (read_until(pipe_fds[0], now_ms() + for_s * 1000, line, sizeof line, &used, log, u, reset, alive)) {
+	case 0:
 		result = -2;
-	} else if (!cycle(self, name)) {
+		break;
+	case 2:
+		result = -4;
+		break;
+	default:
+		result = 1;
+		break;
+	}
+	/* Ended, or stopped: nothing to cycle. */
+	if (result == 1 && !cycle(self, name)) {
 		snprintf(why, cap, "`hull exec %s -- supply cycle` failed", name);
 		result = -3;
-	} else {
+	} else if (result == 1) {
+		int after;
+
 		u->cycled = 1;
 		u->answered = 0;
 		cycled_at = now_ms();
-		if (!read_until(pipe_fds[0], cycled_at + after_s * 1000, line, sizeof line, &used, log, u, reset,
-		                alive))
+		result = 0;
+		after = read_until(pipe_fds[0], cycled_at + after_s * 1000, line, sizeof line, &used, log, u, reset, alive);
+		if (after == 0)
 			result = -2;
+		else if (after == 2)
+			result = -4;
 		u->up_ms = now_ms() - cycled_at;
 		u->end = u->answered ? UNIT_ALIVE : UNIT_DEAD;
 	}
@@ -312,6 +339,16 @@ int hull_fleet(int argc, char **argv)
 		snprintf(conf, sizeof conf, "%.*s.%s.unit-%ld.conf", slash != NULL ? (int)(slash - file + 1) : 0, file,
 		         slash != NULL ? slash + 1 : file, (long)getpid());
 	}
+	{
+		struct sigaction stop;
+
+		/* Not restarted: a wait in poll() ends, and the unit is stopped. */
+		memset(&stop, 0, sizeof stop);
+		stop.sa_handler = note_stop;
+		sigaction(SIGTERM, &stop, NULL);
+		sigaction(SIGINT, &stop, NULL);
+		sigaction(SIGHUP, &stop, NULL);
+	}
 	for (long seed = first; seed < first + units; seed++) {
 		char *seeded = hull_cuts_spec_with(data, length, "seed", seed, why, sizeof why);
 		char *text = NULL;
@@ -348,6 +385,12 @@ int hull_fleet(int argc, char **argv)
 		if (log != NULL)
 			fclose(log);
 		unlink(conf);
+		if (got == -4 || stop_signal != 0) {
+			fprintf(stderr, "hull fleet: stopped by signal %d at unit %ld, its run stopped\n", (int)stop_signal,
+			        seed);
+			status = 128 + (int)stop_signal;
+			break;
+		}
 		if (got == -2) {
 			fprintf(stderr, "hull fleet: unit %ld: the run ended by itself, %s, before its %ld s: %s\n", seed,
 			        why, for_s, logs != NULL ? "its output is in --logs" : "--logs keeps its output");

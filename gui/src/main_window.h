@@ -191,6 +191,8 @@ private:
 	QAction        *screenshot_action;
 	QAction        *install_action;
 	QAction        *parts_action;
+	QAction        *cuts_action;   /* Power Cuts: hull cuts on a board's file */
+	QAction        *fleet_action;  /* Fleet: hull fleet on a board's file */
 	QAction        *screen_action;
 	QAction        *edit_action;
 	QAction        *settings_action;

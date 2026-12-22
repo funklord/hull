@@ -5,6 +5,7 @@
  * `make check-gui`. */
 
 #include "boards.h"
+#include "power_dialog.h"
 #include "parts_dialog.h"
 #include "runs_dialog.h"
 #include "settings_dialog.h"
@@ -25,6 +26,8 @@
 #include <QProcess>
 #include <QSet>
 #include <QSettings>
+#include <QSpinBox>
+#include <QTableWidget>
 #include <QTimer>
 #include <QTreeWidget>
 
@@ -693,6 +696,151 @@ int main(int argc, char **argv)
 		check(tree->topLevelItemCount() == 2 && tree->topLevelItem(0)->text(0) == QStringLiteral("ann") &&
 		          tree->topLevelItem(0)->childCount() == 2 && tree->topLevelItem(1)->childCount() == 3,
 		      "by session, each session's together", QString::number(tree->topLevelItemCount()));
+	}
+
+	/* Power Cuts over a stand-in hull: the arguments its rows make, each
+	 * run's line a row, the counts under them; and Stop, which signals
+	 * hull cuts and waits for it. */
+	{
+		const QString fake = dir + QStringLiteral("/fake-cuts");
+		const QString asked = dir + QStringLiteral("/cuts-asked");
+		QFile         script(fake);
+
+		script.open(QIODevice::WriteOnly);
+		script.write(QStringLiteral(
+		                 "#!/bin/sh\n"
+		                 "echo \"$*\" >> '%1'\n"
+		                 "case \"$*\" in\n"
+		                 "*slow*) trap 'echo \"hull cuts: stopped by signal 15 at cut 1, its run stopped\" >&2; exit 143' TERM\n"
+		                 "  while :; do sleep 0.1; done ;;\n"
+		                 "esac\n"
+		                 "printf 'cut 1: old\\ncut 2: nothing within 60 s\\ncut 3: new\\n'\n"
+		                 "echo 'hull cuts: 1 to 3: old 1, new 1, nothing 1'\n"
+		                 "exit 1\n")
+		                 .arg(asked)
+		                 .toUtf8());
+		script.close();
+		script.setPermissions(QFile::ReadOwner | QFile::WriteOwner | QFile::ExeOwner);
+		const QString board = write(dir, QStringLiteral("cutboard"),
+		                            QStringLiteral("(machine (backend pc) (source \"image:./fw.conf\") "
+		                                           "(tuning (pc (machine esp32-devkitc))))\n"));
+		power_dialog dialog(power_dialog::cuts, fake, board);
+		auto       *boots = dialog.findChild<QTableWidget *>();
+		QString     why;
+
+		check(dialog.arguments(&why).isEmpty() && !why.isEmpty(), "no boots, no run", why);
+		boots->setItem(0, 0, new QTableWidgetItem(QStringLiteral("old")));
+		boots->setItem(0, 1, new QTableWidgetItem(QStringLiteral("booted old")));
+		boots->setItem(1, 0, new QTableWidgetItem(QStringLiteral("new")));
+		check(dialog.arguments(&why).isEmpty(), "a name with no pattern refused", why);
+		boots->setItem(1, 1, new QTableWidgetItem(QStringLiteral("booted new")));
+		for (QSpinBox *box : dialog.findChildren<QSpinBox *>())
+			if (box->specialValueText() == QStringLiteral("the last operation"))
+				box->setValue(3);
+		const QStringList words = dialog.arguments(&why);
+
+		check(words == QStringList{ QStringLiteral("cuts"), QStringLiteral("-f"), board, QStringLiteral("--boots"),
+		                            QStringLiteral("old"), QStringLiteral("booted old"), QStringLiteral("--boots"),
+		                            QStringLiteral("new"), QStringLiteral("booted new"), QStringLiteral("--to"),
+		                            QStringLiteral("3") },
+		      "the rows' arguments, in order, the defaults left out", words.join(QLatin1Char('|')));
+		QPushButton *start = nullptr;
+		QPushButton *stop = nullptr;
+
+		for (QPushButton *b : dialog.findChildren<QPushButton *>()) {
+			if (b->text() == QStringLiteral("&Start"))
+				start = b;
+			if (b->text() == QStringLiteral("St&op"))
+				stop = b;
+		}
+		auto *runs = dialog.findChild<QTreeWidget *>();
+		QElapsedTimer waited;
+
+		start->click();
+		waited.start();
+		while (!start->isEnabled() && waited.elapsed() < 10000)
+			QApplication::processEvents(QEventLoop::AllEvents, 50);
+		QString summary;
+
+		for (QLabel *l : dialog.findChildren<QLabel *>())
+			if (l->text().contains(QStringLiteral("nothing 1")))
+				summary = l->text();
+		check(runs->topLevelItemCount() == 3 && runs->topLevelItem(1)->text(0) == QStringLiteral("2") &&
+		          runs->topLevelItem(1)->text(1) == QStringLiteral("nothing within 60 s"),
+		      "each cut a row, as it came", QString::number(runs->topLevelItemCount()));
+		check(summary == QStringLiteral("1 to 3: old 1, new 1, nothing 1"), "the counts under them", summary);
+		boots->setItem(2, 0, new QTableWidgetItem(QStringLiteral("slow")));
+		boots->setItem(2, 1, new QTableWidgetItem(QStringLiteral("slow")));
+		start->click();
+		waited.restart();
+		while (waited.elapsed() < 500)
+			QApplication::processEvents(QEventLoop::AllEvents, 50);
+		check(stop->isEnabled(), "Stop offered while it runs");
+		stop->click();
+		waited.restart();
+		while (!start->isEnabled() && waited.elapsed() < 10000)
+			QApplication::processEvents(QEventLoop::AllEvents, 50);
+		summary.clear();
+		for (QLabel *l : dialog.findChildren<QLabel *>())
+			if (l->text().startsWith(QStringLiteral("stopped by signal")))
+				summary = l->text();
+		check(start->isEnabled() && !summary.isEmpty(), "Stop ended it, in its own words", summary);
+
+		power_dialog none(power_dialog::cuts, dir + QStringLiteral("/no-such-hull"), board);
+		auto        *table = none.findChild<QTableWidget *>();
+
+		table->setItem(0, 0, new QTableWidgetItem(QStringLiteral("old")));
+		table->setItem(0, 1, new QTableWidgetItem(QStringLiteral("old")));
+		for (QPushButton *b : none.findChildren<QPushButton *>())
+			if (b->text() == QStringLiteral("&Start"))
+				start = b;
+		start->click();
+		waited.restart();
+		while (!start->isEnabled() && waited.elapsed() < 5000)
+			QApplication::processEvents(QEventLoop::AllEvents, 50);
+		check(start->isEnabled(), "a hull that cannot start leaves Start offered again");
+	}
+
+	/* Fleet over the same stand-in: its arguments, a unit a row. */
+	{
+		const QString fake = dir + QStringLiteral("/fake-fleet");
+		QFile         script(fake);
+
+		script.open(QIODevice::WriteOnly);
+		script.write("#!/bin/sh\n"
+		             "printf 'unit 1: alive, up 1.5 s after its supply cycled; 3 resets, its flash run away 0 times\\n'\n"
+		             "printf 'unit 2: dead, not up 60 s after its supply cycled; 4 resets, its flash run away 2 times: (seed 2) makes it again\\n'\n"
+		             "echo 'hull fleet: 1 of 2 units dead after 600 s each and a power cycle; 7 resets, 2 runaways in all'\n"
+		             "exit 1\n");
+		script.close();
+		script.setPermissions(QFile::ReadOwner | QFile::WriteOwner | QFile::ExeOwner);
+		const QString board = dir + QStringLiteral("/cutboard.conf");
+		power_dialog  dialog(power_dialog::fleet, fake, board);
+		QString       why;
+
+		check(dialog.arguments(&why).isEmpty() && !why.isEmpty(), "no line of a unit that is up, no fleet", why);
+		dialog.findChild<QLineEdit *>()->setText(QStringLiteral("^up"));
+		const QStringList words = dialog.arguments(&why);
+
+		check(words == QStringList{ QStringLiteral("fleet"), QStringLiteral("-f"), board, QStringLiteral("--units"),
+		                            QStringLiteral("100"), QStringLiteral("--for"), QStringLiteral("600"),
+		                            QStringLiteral("--alive"), QStringLiteral("^up") },
+		      "a fleet's arguments, the defaults left out", words.join(QLatin1Char('|')));
+		QPushButton *start = nullptr;
+
+		for (QPushButton *b : dialog.findChildren<QPushButton *>())
+			if (b->text() == QStringLiteral("&Start"))
+				start = b;
+		auto         *runs = dialog.findChild<QTreeWidget *>();
+		QElapsedTimer waited;
+
+		start->click();
+		waited.start();
+		while (!start->isEnabled() && waited.elapsed() < 10000)
+			QApplication::processEvents(QEventLoop::AllEvents, 50);
+		check(runs->topLevelItemCount() == 2 && runs->topLevelItem(1)->text(1) == QStringLiteral("dead") &&
+		          runs->topLevelItem(1)->text(2).endsWith(QStringLiteral("(seed 2) makes it again")),
+		      "a unit a row, its end and how", QString::number(runs->topLevelItemCount()));
 	}
 
 	/* Board Parts over a stand-in hull: a sensor's measures shown and one

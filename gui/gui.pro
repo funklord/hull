@@ -96,6 +96,7 @@ SOURCES += \
 	src/dmabuf_view.cpp \
 	src/icons.cpp \
 	src/boards.cpp \
+	src/power_dialog.cpp \
 	src/phone_view.cpp \
 	src/play_view.cpp \
 	src/vnc_view.cpp
@@ -118,6 +119,7 @@ HEADERS += \
 	src/dmabuf_view.h \
 	src/icons.h \
 	src/boards.h \
+	src/power_dialog.h \
 	src/phone_view.h \
 	src/play_view.h \
 	src/raster_base.h \

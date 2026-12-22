@@ -14,6 +14,7 @@
 #include "main_window.h"
 #include "askpass.h"
 #include "boards.h"
+#include "power_dialog.h"
 #include "images_dialog.h"
 #include "pools_dialog.h"
 #include "parts_dialog.h"
@@ -397,6 +398,32 @@ void main_window::build_actions()
 	parts_action->setToolTip(tr("The parts on a running board's I2C bus: a display as it shows, a "
 	                            "sensor's measures set to the world it should see, as hull exec ID "
 	                            "-- i2c does"));
+	cuts_action = new QAction(tr("Power C&uts..."), this);
+	cuts_action->setToolTip(tr("A board's file run once for each operation on its flash, the power cut in "
+	                           "it, and what each run booted: hull cuts -f FILE --boots NAME PATTERN"));
+	connect(cuts_action, &QAction::triggered, this, [this]() {
+		const int i = current();
+
+		if (i < 0 || i >= rows.size() || rows[i].added.file.isEmpty())
+			return;
+		auto *dialog = new power_dialog(power_dialog::cuts, hull, rows[i].added.file, this);
+
+		dialog->setAttribute(Qt::WA_DeleteOnClose);
+		dialog->show();
+	});
+	fleet_action = new QAction(tr("F&leet..."), this);
+	fleet_action->setToolTip(tr("A board's file run once for each unit of a fleet, each its own seed: a "
+	                            "life, its supply cycled, and whether it came up: hull fleet -f FILE"));
+	connect(fleet_action, &QAction::triggered, this, [this]() {
+		const int i = current();
+
+		if (i < 0 || i >= rows.size() || rows[i].added.file.isEmpty())
+			return;
+		auto *dialog = new power_dialog(power_dialog::fleet, hull, rows[i].added.file, this);
+
+		dialog->setAttribute(Qt::WA_DeleteOnClose);
+		dialog->show();
+	});
 	connect(parts_action, &QAction::triggered, this, [this]() {
 		const int i = current();
 
@@ -454,6 +481,8 @@ void main_window::build_actions()
 	machine->addAction(screenshot_action);
 	machine->addAction(install_action);
 	machine->addAction(parts_action);
+	machine->addAction(cuts_action);
+	machine->addAction(fleet_action);
 	machine->addSeparator();
 	machine->addAction(hosts_action);
 	machine->addAction(host_action);
@@ -1291,6 +1320,14 @@ void main_window::update_actions()
 	                         rows[i].held.engine == QStringLiteral("qemu-pc"));
 	install_action->setEnabled(state == QStringLiteral("running") && !far &&
 	                           rows[i].held.machine_class == QStringLiteral("mobile"));
+	/* Its runs are its own, each under the file's name: a board of this
+	 * host's file, not running already. */
+	fleet_action->setEnabled(any && !held && rows[i].host.isEmpty() && !rows[i].added.file.isEmpty() &&
+	                         is_board(spec_value(rows[i].resolved, { QStringLiteral("tuning"), QStringLiteral("pc"),
+	                                                                  QStringLiteral("machine") })));
+	cuts_action->setEnabled(any && !held && rows[i].host.isEmpty() && !rows[i].added.file.isEmpty() &&
+	                        is_board(spec_value(rows[i].resolved, { QStringLiteral("tuning"), QStringLiteral("pc"),
+	                                                                 QStringLiteral("machine") })));
 }
 
 void main_window::show_details()
