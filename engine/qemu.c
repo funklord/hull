@@ -1683,11 +1683,12 @@ static const char *read_plan(hull_machine *m, const hull_sexpr_doc *doc)
 			m->guaranteed_memory = (unsigned long long)hull_size_mib(text) << 20;
 			free(text);
 		}
-		if (m->guaranteed_cpus != 0u && getuid() != 0 &&
-		    !hull_access_root(doc, "guaranteed.cpus", m->guaranteed_root, sizeof m->guaranteed_root))
-			return "(guaranteed (cpus N)) takes cores from every other process on the host, which only "
-			       "root may: hull's core run as root, or root mode (--accept root:HASH, hull plan "
-			       "--root-hash), within the cpus=N /etc/hull/users gives the user";
+		/* A partition takes its CPUs from every other process on the host,
+		 * which the kernel lets root alone do: hull-root, where its listing
+		 * names the user for it (section 7), the plan's hash given where
+		 * one was accepted. */
+		if (m->guaranteed_cpus != 0u)
+			(void)hull_access_root(doc, "guaranteed.cpus", m->guaranteed_root, sizeof m->guaranteed_root);
 	}
 	m->cpus = 1u;
 	if ((text = hull_access_value(doc, &machine, "cpus")) != NULL) {
@@ -5508,7 +5509,7 @@ static hull_status qemu_create(hull_core *core, hull_buf plan, hull_machine **ou
 	}
 	/* Root mode's tap and devices are hull-root's, which checks the plan
 	 * it is given against the hash it was granted for. */
-	if (m->bridge_root[0] != '\0' || m->devices_root[0] != '\0' || m->guaranteed_root[0] != '\0') {
+	if (m->bridge_root[0] != '\0' || m->devices_root[0] != '\0' || m->guaranteed_cpus != 0u) {
 		if ((m->plan = malloc(plan.len)) == NULL) {
 			release(m);
 			return fail(error, HULL_ERR_INTERNAL, "out of memory");
@@ -7961,10 +7962,10 @@ static const hull_cap_entry entries[] = {
 	{ "guaranteed.memory",  HULL_SUP_NATIVE,
 	  "memory.min of qemu's own cgroup, the guest's memory being qemu's, within the memory=SIZE "
 	  "/etc/hull/users gives the user", NULL },
-	{ "guaranteed.cpus",    HULL_SUP_REJECTED,
+	{ "guaranteed.cpus",    HULL_SUP_NATIVE,
 	  "qemu and its passt in a cpuset partition, CPUs no other process has, within the cpus=N "
-	  "/etc/hull/users gives the user: root's to make, hull run as root, or root mode's hull-root",
-	  "root" },
+	  "/etc/hull/users gives the user, made by hull-root where /etc/hull/root.conf lists the user "
+	  "for it (USER * guaranteed.cpus, or the plan's hash), or by a core run as root", NULL },
 	{ "memory",             HULL_SUP_NATIVE,   "a hard allocation", NULL },
 	{ "display.window",     HULL_SUP_NATIVE,
 	  "a virtio GPU, keyboard and tablet, the guest's own drivers, shown by qemu's SDL window "

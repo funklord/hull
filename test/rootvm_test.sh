@@ -120,6 +120,10 @@ cores='(4:plan(5:class2:ns)(6:engine6:chroot)(7:machine(10:guaranteed(4:cpus1:2)
 cores_hash=sha256:$(printf 'hull root 1\nchroot\000ns\000(7:machine(10:guaranteed(4:cpus1:2)))' |
 	sha256sum | cut -c1-64)
 printf '%s' "$cores" > "$rootfs/srv/cores.plan"
+star='(4:plan(5:class2:ns)(6:engine6:chroot)(7:machine(6:bridge7:starred)(7:network6:bridge)))'
+star_hash=sha256:$(printf 'hull root 1\nchroot\000ns\000(7:machine(6:bridge7:starred)(7:network6:bridge))' |
+	sha256sum | cut -c1-64)
+printf '%s' "$star" > "$rootfs/srv/star.plan"
 
 cat > "$rootfs/srv/run.sh" <<EOF
 modprobe -a bridge veth nf_tables nft_chain_nat nft_masq && echo modules=ok
@@ -258,15 +262,14 @@ printf '(machine (source "dir:/tmp/mroot") (backend chroot) (mutable overlay) (n
 printf '(machine (source "dir:/tmp/mroot") (backend chroot) (mutable overlay) (network none) (guaranteed (cpus 3)) (command "/probe" "affinity"))\n' > /tmp/g3.conf
 printf '(machine (source "dir:/tmp/mroot") (backend chroot) (mutable overlay) (network none) (guaranteed (memory "1G")) (command "/probe" "affinity"))\n' > /tmp/gm.conf
 chown 1000:1000 /tmp/g.conf /tmp/g3.conf /tmp/gm.conf
-gtoken=\$(as /bin/hull plan --root-hash -f /tmp/g.conf 2> /dev/null | sed -n 's/.*: --accept //p')
-g3token=\$(as /bin/hull plan --root-hash -f /tmp/g3.conf 2> /dev/null | sed -n 's/.*: --accept //p')
-echo "gtoken=\$gtoken"
+# No --accept: the field asks none of the user, only hull-root's listing,
+# which grants it for any plan of tester's by `*`, a field root bounds.
 echo "== cores unlisted"
-as /bin/hull run --accept "\$gtoken" -f /tmp/g.conf 2>&1
+as /bin/hull run -f /tmp/g.conf 2>&1
 echo "status=\$?"
-printf 'tester %s guaranteed.cpus\ntester %s guaranteed.cpus\n' "\${gtoken#root:}" "\${g3token#root:}" >> /etc/hull/root.conf
+printf 'tester * guaranteed.cpus\n' >> /etc/hull/root.conf
 echo "== cores listed"
-as /bin/hull run --accept "\$gtoken" -f /tmp/g.conf > /tmp/g.out 2>&1 &
+as /bin/hull run -f /tmp/g.conf > /tmp/g.out 2>&1 &
 sleep 2
 echo "during=\$(cat /sys/fs/cgroup/cpuset.cpus.effective) \$(cat /sys/fs/cgroup/hull-1000/core-*/hull-*/memory.min 2> /dev/null)"
 for p in /proc/[0-9]*; do
@@ -280,7 +283,7 @@ cat /tmp/g.out
 sleep 1
 echo "after=\$(cat /sys/fs/cgroup/cpuset.cpus.effective) [\$(cat /sys/fs/cgroup/hull-1000/core-*/cpuset.cpus.exclusive 2> /dev/null | tr -d '\n')]"
 echo "== cores too many"
-as /bin/hull run --accept "\$g3token" -f /tmp/g3.conf 2>&1
+as /bin/hull run -f /tmp/g3.conf 2>&1
 echo "status=\$?"
 echo "== memory too much"
 as /bin/hull run -f /tmp/gm.conf 2>&1
@@ -298,14 +301,17 @@ echo "== cores root's own"
 as /opt/hull-root cpus "$cores_hash" /sys/fs/cgroup/hull-1000/rootmade < /srv/cores.plan 2>&1
 echo "status=\$?"
 rmdir /sys/fs/cgroup/other /sys/fs/cgroup/hull-1000/rootmade
+# `*` grants no field root does not bound: a bridge's tap, a device.
+printf 'tester * network.bridge devices.root\n' >> /etc/hull/root.conf
+echo "== star for a bridge"
+as /opt/hull-root tap "$star_hash" < /srv/star.plan 2>&1
+echo "status=\$?"
 # The same for a vm nested here: qemu, the guest's CPUs and memory, in a
 # partition of its own.
 printf '(machine (source "dir:/tmp/mroot") (backend vm) (mutable overlay) (network none) (memory "256M") (guaranteed (cpus 2) (memory "256M")) (command "/probe" "sleep" "6" "say" "slept"))\n' > /tmp/gv.conf
 chown 1000:1000 /tmp/gv.conf
-gvtoken=\$(as /bin/hull plan --root-hash -f /tmp/gv.conf 2> /dev/null | sed -n 's/.*: --accept //p')
-printf 'tester %s guaranteed.cpus\n' "\${gvtoken#root:}" >> /etc/hull/root.conf
 echo "== vm cores"
-as /bin/hull run --accept "\$gvtoken" -f /tmp/gv.conf > /tmp/gv.out 2>&1 &
+as /bin/hull run -f /tmp/gv.conf > /tmp/gv.out 2>&1 &
 sleep 4
 echo "vmduring=\$(cat /sys/fs/cgroup/cpuset.cpus.effective) \$(cat /sys/fs/cgroup/hull-1000/core-*/hull-*/memory.min 2> /dev/null)"
 for p in /proc/[0-9]*; do
@@ -414,13 +420,13 @@ printf '%s\n' "$sunlisted" | grep -qx "tester $stoken devices.root" &&
 # kept refused, it being 512M; and hull-root refusing a cgroup that is not
 # the user's own, or a path climbing out of it, or one the user did not make.
 cases=$((cases + 1))
-gtoken=$(printf '%s\n' "$out" | sed -n 's/^gtoken=root://p')
 gunlisted=$(printf '%s\n' "$out" | sed -n '/^== cores unlisted/,/^status=/p')
 glisted=$(printf '%s\n' "$out" | sed -n '/^== cores listed/,/^after=/p')
 printf '%s\n' "$out" | grep -qx 'init=0' &&
 	printf '%s\n' "$out" | grep -qx 'ceiling=2-3 536870912' &&
 	printf '%s\n' "$out" | grep -qx 'host=0-3' &&
-	printf '%s\n' "$gunlisted" | grep -qx "tester $gtoken guaranteed.cpus" &&
+	printf '%s\n' "$gunlisted" | grep -q 'tester may not cpus sha256:[0-9a-f]* in root mode' &&
+	printf '%s\n' "$gunlisted" | grep -Eqx 'tester sha256:[0-9a-f]{64} guaranteed.cpus' &&
 	printf '%s\n' "$gunlisted" | grep -qx 'status=125' &&
 	printf '%s\n' "$glisted" | grep -qx 'during=0-1 33554432' &&
 	printf '%s\n' "$glisted" | grep -qx 'pasta=2-3' &&
@@ -434,7 +440,8 @@ printf '%s\n' "$out" | sed -n '/^== cores too many/,/^status=/p' | grep -q 'more
 	printf '%s\n' "$out" | sed -n '/^== memory too much/,/^status=/p' | grep -q 'would keep 1024 MiB together.*512 MiB' &&
 	printf '%s\n' "$out" | sed -n '/^== cores of another/,/^status=/p' | grep -q 'not a cgroup below this user' &&
 	printf '%s\n' "$out" | sed -n '/^== cores climbing/,/^status=/p' | grep -q 'not a cgroup.s path' &&
-	printf '%s\n' "$out" | sed -n '/^== cores root.s own/,/^status=/p' | grep -q 'not a cgroup this user made' ||
+	printf '%s\n' "$out" | sed -n '/^== cores root.s own/,/^status=/p' | grep -q 'not a cgroup this user made' &&
+	printf '%s\n' "$out" | sed -n '/^== star for a bridge/,/^status=/p' | grep -qx 'status=77' ||
 	fail "more than the ceiling was given, or hull-root did what it must refuse" "$out"
 # A vm guaranteed the same: qemu on CPUs 2-3 alone while it ran, its
 # cgroup keeping the guest's 256M, the host's CPUs all four again after.
@@ -457,7 +464,8 @@ printf '%s\n' "$log" | grep -q " start $token refused network.bridge\$" &&
 	printf '%s\n' "$log" | grep -Eq " bridge $handmade_hash granted network.bridge machine=[0-9]+\$" &&
 	printf '%s\n' "$log" | grep -q " tap $vtoken granted network.bridge\$" &&
 	printf '%s\n' "$log" | grep -Eq " device $dtoken granted devices.root name=[0-9]+-[0-9]+\$" &&
-	printf '%s\n' "$log" | grep -Eq " cpus $gtoken granted guaranteed.cpus cgroup=/sys/fs/cgroup/hull-1000/core-[0-9]+/hull-[0-9]+\$" ||
+	printf '%s\n' "$log" | grep -Eq " cpus sha256:[0-9a-f]{64} refused guaranteed.cpus cgroup=" &&
+	printf '%s\n' "$log" | grep -Eq " cpus sha256:[0-9a-f]{64} granted guaranteed.cpus cgroup=/sys/fs/cgroup/hull-1000/core-[0-9]+/hull-[0-9]+\$" ||
 	fail "the audit log is not what was granted and refused" "$log"
 
 case $rootfs in

@@ -421,7 +421,10 @@ const char *hull_cgroup_guarantee(const char *cgroup, const char *base, unsigned
 		if (hull_cgroup_write(cgroup, "cpuset.cpus.partition", "root") != 0)
 			return "the machine's cgroup could not be made a cpuset partition";
 	} else {
-		const char *args[] = { "cpus", root_hash, cgroup, NULL };
+		/* `-` where no hash was accepted: hull-root works it out from the
+		 * plan, and its listing decides, `USER * guaranteed.cpus` among it. */
+		const char *args[] = { "cpus", root_hash != NULL && root_hash[0] != '\0' ? root_hash : "-",
+		                       cgroup, NULL };
 
 		if (hull_root_call(args, plan, plan_length, NULL, 0u, why,
 		                   sizeof why) != 0)

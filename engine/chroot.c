@@ -765,12 +765,11 @@ static const char *read_plan(hull_machine *m, const hull_sexpr_doc *doc)
 			}
 		}
 		/* A partition takes its CPUs from every other process on the host,
-		 * which the kernel lets root alone do (section 7). */
-		if (m->guaranteed_cpus != 0u && getuid() != 0 &&
-		    !hull_access_root(doc, "guaranteed.cpus", m->guaranteed_root, sizeof m->guaranteed_root))
-			return "(guaranteed (cpus N)) takes cores from every other process on the host, which only "
-			       "root may: hull's core run as root, or root mode (--accept root:HASH, hull plan "
-			       "--root-hash), within the cpus=N /etc/hull/users gives the user";
+		 * which the kernel lets root alone do: hull-root, where its listing
+		 * names the user for it (section 7), the plan's hash given where
+		 * one was accepted. */
+		if (m->guaranteed_cpus != 0u)
+			(void)hull_access_root(doc, "guaranteed.cpus", m->guaranteed_root, sizeof m->guaranteed_root);
 	}
 	m->scratch_count = hull_access_scratch(doc, &machine, m->scratch, m->scratch_size,
 	                                       sizeof m->scratch_size);
@@ -3931,7 +3930,7 @@ static hull_status chroot_create(hull_core *core, hull_buf plan, hull_machine **
 	/* Kept for a machine kept, which persists it, and for one hull-root
 	 * puts on a bridge, which checks it (section 7). */
 	if (reason == NULL && (m->keep || m->bridge_root[0] != '\0' || m->devices_root[0] != '\0' ||
-	                       m->guaranteed_root[0] != '\0')) {
+	                       m->guaranteed_cpus != 0u)) {
 		m->plan_length = plan.len;
 		if ((m->plan = malloc(plan.len)) == NULL)
 			reason = "out of memory";
@@ -5532,9 +5531,10 @@ static const hull_cap_entry entries[] = {
 	{ "guaranteed.memory",      HULL_SUP_NATIVE,
 	  "memory.min of a cgroup of hull's own, within the memory=SIZE /etc/hull/users gives the user",
 	  NULL },
-	{ "guaranteed.cpus",        HULL_SUP_REJECTED,
+	{ "guaranteed.cpus",        HULL_SUP_NATIVE,
 	  "a cpuset partition, CPUs no other process has, within the cpus=N /etc/hull/users gives the "
-	  "user: root's to make, hull run as root, or root mode's hull-root", "root" },
+	  "user, made by hull-root where /etc/hull/root.conf lists the user for it (USER * "
+	  "guaranteed.cpus, or the plan's hash), or by a core run as root", NULL },
 	{ "needs",                  HULL_SUP_NATIVE,
 	  "looked for on the host before the run takes its place in a pool", NULL },
 	{ "scratch",                HULL_SUP_NATIVE,

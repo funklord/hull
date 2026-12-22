@@ -35,7 +35,8 @@
  *                                   partition, those CPUs then its alone
  *                                   until it goes; the kernel lets only
  *                                   root make one below a cgroup that is
- *                                   not one already
+ *                                   not one already; HASH may be `-`,
+ *                                   the plan's own, worked out here
  *
  * Installed setuid root by `make install-root` and by nothing else; a host
  * without it has no root mode. It does the least root has to: it reads the
@@ -44,7 +45,11 @@
  * listing is `USER sha256:HEX FIELD...`: that user may run that plan with
  * those fields, `#` a comment. A start is granted only where a line names
  * the calling user, by its real uid, the plan, and every field asked; an
- * exec or a stop only where a line names the user and the plan. Every
+ * exec or a stop only where a line names the user and the plan. A line
+ * may name `*` for the plan where every field it lists is one whose reach
+ * root bounds elsewhere -- guaranteed.cpus, held to the CPUs
+ * /etc/init.d/hull gave the user -- so the host's owner grants it once
+ * rather than plan by plan; `*` grants no other field. Every
  * call is logged, a refusal too, and one whose line cannot be written is
  * refused: root is never used unrecorded.
  *
@@ -313,8 +318,17 @@ static int listed(int fd, const char *user, const char *hash, char *const *field
 		for (char *word = strtok_r(line, " \t", &save); word != NULL && count < 2 + MAX_FIELDS;
 		     word = strtok_r(NULL, " \t", &save))
 			words[count++] = word;
-		if (count < 2 || strcmp(words[0], user) != 0 || strcmp(words[1], hash) != 0)
+		if (count < 2 || strcmp(words[0], user) != 0)
 			continue;
+		if (strcmp(words[1], hash) != 0) {
+			int bounded = strcmp(words[1], "*") == 0;
+
+			/* Any plan, for fields root bounds elsewhere alone. */
+			for (int i = 0; i < field_count && bounded; i++)
+				bounded = strcmp(fields[i], "guaranteed.cpus") == 0;
+			if (!bounded)
+				continue;
+		}
 		for (int i = 0; i < field_count && all; i++) {
 			int found = 0;
 
@@ -849,7 +863,7 @@ int main(int argc, char **argv)
 		return fail("usage", "hull-root start HASH FIELD... | exec HASH | stop HASH | "
 		            "bridge HASH PID < PLAN | tap HASH < PLAN | device HASH NAME < PLAN | "
 		            "cpus HASH CGROUP < PLAN");
-	if (!is_hash(argv[2]))
+	if (!is_hash(argv[2]) && !(partitioned && strcmp(argv[2], "-") == 0))
 		return fail("not a plan's hash", argv[2]);
 	if (bridging) {
 		char *end;
@@ -891,8 +905,8 @@ int main(int argc, char **argv)
 	/* An op that acts takes its plan whole, and acts only where the plan's
 	 * own hash is the one asked for, worked out here from its bytes. */
 	if (planned) {
-		char    hex[72];
-		ssize_t got = 0;
+		static char hex[72];
+		ssize_t     got = 0;
 
 		while (plan_length < MAX_PLAN &&
 		       (got = read(0, plan + plan_length, MAX_PLAN - plan_length)) > 0)
@@ -901,6 +915,9 @@ int main(int argc, char **argv)
 			return fail("the plan on stdin cannot be read whole", NULL);
 		if (plan_hash(plan, plan_length, hex, &machine) != 0)
 			return fail("the plan on stdin is not a plan", NULL);
+		/* `-`: the plan's own, as the cpus op allows. */
+		if (strcmp(argv[2], "-") == 0)
+			argv[2] = hex;
 		if (strcmp(hex, argv[2]) != 0)
 			return fail("the plan on stdin is not the plan asked for", hex);
 		if (bridging && !machine_process(pid, uid))

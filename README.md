@@ -283,8 +283,10 @@ where nothing else is available, since it needs only user namespaces.
   (memory "2G"))`, for a test that times itself: CPUs no other process
   runs on while the machine does, and memory never reclaimed from it,
   within what `/etc/hull/users` gives the user (`ann cpus=4
-  memory=8G`, at most 8 CPUs). The cores are root's to give, by root
-  mode; the memory is not. On chroot, and on a vm, where qemu and its
+  memory=8G`, at most 8 CPUs). The cores are root's to give: hull-root,
+  installed setuid by `make install-root`, gives them where
+  `/etc/hull/root.conf` says `ann * guaranteed.cpus`; the memory needs
+  no root. On chroot, and on a vm, where qemu and its
   network are what is given them.
 - Nested namespaces work inside it: `unshare -rn` and rootless tools run
   in a machine.
