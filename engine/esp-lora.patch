@@ -1261,10 +1261,10 @@ index 0000000..2fd064a
 +mv "$dir/h" hw/arm/stm32_loader.h
 diff --git a/hw/arm/stm32_parts.c b/hw/arm/stm32_parts.c
 new file mode 100644
-index 0000000..162d5f9
+index 0000000..ce76d49
 --- /dev/null
 +++ b/hw/arm/stm32_parts.c
-@@ -0,0 +1,988 @@
+@@ -0,0 +1,1068 @@
 +/*
 + * stm32_parts.c -- see hw/arm/stm32_parts.h. From ST's RM0041 (STM32F100),
 + * RM0351 (STM32L4x5) and AN2604's figures for the watchdog.
@@ -1314,9 +1314,13 @@ index 0000000..162d5f9
 +    uint32_t hz;
 +};
 +
++/* Stop 0, 1 and 2 (RM0351 5.3.6): every clock but the LSE's and the LSI's
++ * stands still, so the timers' counts and SysTick's do, until the wake. */
++static bool stopped;
++
 +static bool tim_runs(const Stm32Tim *s)
 +{
-+    return (s->regs[CR1 / 4] & CEN) && s->hz && s->regs[ARR / 4];
++    return (s->regs[CR1 / 4] & CEN) && s->hz && s->regs[ARR / 4] && !stopped;
 +}
 +
 +/* Counts since `base` was one, `base` with them, over any number of wraps. */
@@ -1529,10 +1533,18 @@ index 0000000..162d5f9
 +    DEVICE_CLASS(klass)->user_creatable = false;
 +}
 +
++/* Every timer, for a Stop to hold. */
++static Stm32Tim *timers[16];
++static unsigned timer_count;
++
 +void stm32_timer_create(MemoryRegion *system, hwaddr base, unsigned bits, Clock *clock, qemu_irq irq)
 +{
 +    DeviceState *dev = qdev_new(TYPE_STM32_TIM);
 +    Stm32Tim *s = STM32_TIM(dev);
++
++    if (timer_count < ARRAY_SIZE(timers)) {
++        timers[timer_count++] = s;
++    }
 +
 +    s->mask = MAKE_64BIT_MASK(0, bits);
 +    s->irq = irq;
@@ -1948,12 +1960,74 @@ index 0000000..162d5f9
 +/* An event of the RTC's, its flag set: its interrupt by EXTI where enabled,
 + * and the chip woken where it sleeps in Standby or Shutdown -- a reset, the
 + * core domain's state gone and SRAM lost, SRAM2 unless CR3's RRS kept it. */
++static SysTickState *stop_systick;
++static bool systick_held;
++static QEMUTimer *stop_poll;
++
++/* Into a Stop: each timer's count as it is now, held; SysTick's too. */
++static void stop_begin(void)
++{
++    uint32_t counts[ARRAY_SIZE(timers)];
++
++    if (stopped) {
++        return;
++    }
++    for (unsigned i = 0; i < timer_count; i++) {
++        tim_look(timers[i]);
++        counts[i] = tim_count(timers[i]);
++    }
++    stopped = true;
++    for (unsigned i = 0; i < timer_count; i++) {
++        tim_from(timers[i], counts[i]);
++        tim_look(timers[i]);
++    }
++    systick_held = stop_systick != NULL && (stop_systick->control & 1);
++    if (systick_held) {
++        ptimer_transaction_begin(stop_systick->ptimer);
++        ptimer_stop(stop_systick->ptimer);
++        ptimer_transaction_commit(stop_systick->ptimer);
++    }
++    timer_mod(stop_poll, qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) + 50000);
++}
++
++/* Woken: the clocks run again, from the counts they stood at. */
++static void stop_end(void)
++{
++    if (!stopped) {
++        return;
++    }
++    stopped = false;
++    for (unsigned i = 0; i < timer_count; i++) {
++        tim_from(timers[i], tim_count(timers[i]));
++        tim_look(timers[i]);
++    }
++    if (systick_held) {
++        ptimer_transaction_begin(stop_systick->ptimer);
++        ptimer_run(stop_systick->ptimer, 0);
++        ptimer_transaction_commit(stop_systick->ptimer);
++        systick_held = false;
++    }
++    timer_del(stop_poll);
++}
++
++/* A wake by anything but the RTC, which ends the Stop itself: seen as the
++ * core leaving its WFI, within 50 us. */
++static void stop_look(void *opaque)
++{
++    if (first_cpu != NULL && !first_cpu->halted) {
++        stop_end();
++    } else {
++        timer_mod(stop_poll, qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) + 50000);
++    }
++}
++
 +static void rtc_event(Stm32L4RtcPwr *s, uint32_t flag, uint32_t enable, qemu_irq irq)
 +{
 +    s->isr |= flag;
 +    if (!(s->cr & enable)) {
 +        return;
 +    }
++    stop_end();
 +    qemu_irq_pulse(irq);
 +    if (s->asleep) {
 +        bool standby = s->asleep == LPMS_STANDBY;
@@ -2173,6 +2247,7 @@ index 0000000..162d5f9
 +    unsigned lpms = s != NULL ? s->pwr[PWR_CR1 / 4] & 7 : 0;
 +
 +    if (lpms < LPMS_STANDBY) {
++        stop_begin();
 +        return false;
 +    }
 +    s->asleep = MIN(lpms, 4u);
@@ -2191,6 +2266,8 @@ index 0000000..162d5f9
 +    s->pwr[PWR_CR3 / 4] = BIT(15);      /* EIWUL: the internal wake-up line on */
 +    s->asleep = 0;
 +    s->wpr_step = 0;
++    stopped = systick_held = false;
++    timer_del(stop_poll);
 +}
 +
 +static void rtc_pwr_reset_exit(Object *obj, ResetType type)
@@ -2214,10 +2291,13 @@ index 0000000..162d5f9
 +}
 +
 +void stm32l4_rtc_pwr_create(MemoryRegion *system, qemu_irq alarm, qemu_irq wakeup, MemoryRegion *sram1,
-+                            MemoryRegion *sram2, uint32_t *csr)
++                            MemoryRegion *sram2, uint32_t *csr, SysTickState *systick)
 +{
 +    DeviceState *dev = qdev_new(TYPE_STM32L4_RTC_PWR);
 +    Stm32L4RtcPwr *s = STM32L4_RTC_PWR(dev);
++
++    stop_systick = systick;
++    stop_poll = timer_new_ns(QEMU_CLOCK_VIRTUAL, stop_look, NULL);
 +
 +    s->alarm_irq = alarm;
 +    s->wakeup_irq = wakeup;
@@ -2336,7 +2416,7 @@ index 808b783..fab8c7a 100644
  }
  
 diff --git a/hw/arm/stm32l4x5_soc.c b/hw/arm/stm32l4x5_soc.c
-index 16e3505..1599cbb 100644
+index 16e3505..2d5dc8d 100644
 --- a/hw/arm/stm32l4x5_soc.c
 +++ b/hw/arm/stm32l4x5_soc.c
 @@ -28,12 +28,13 @@
@@ -2383,7 +2463,7 @@ index 16e3505..1599cbb 100644
      /* GPIOs */
      for (unsigned i = 0; i < NUM_GPIOS; i++) {
          g_autofree char *name = g_strdup_printf("%c", 'A' + i);
-@@ -359,16 +353,24 @@ static void stm32l4x5_soc_realize(DeviceState *dev_soc, Error **errp)
+@@ -359,16 +353,25 @@ static void stm32l4x5_soc_realize(DeviceState *dev_soc, Error **errp)
                                                     EXTI_LPUART1_IRQ));
  
      /* APB1 BUS */
@@ -2410,13 +2490,14 @@ index 16e3505..1599cbb 100644
 -    create_unimplemented_device("RTC",       0x40002800, 0x400);
 +    /* The RTC's alarm and wake-up on EXTI lines 18 and 20, PWR beside it. */
 +    stm32l4_rtc_pwr_create(system_memory, qdev_get_gpio_in(DEVICE(&s->exti), 18),
-+                           qdev_get_gpio_in(DEVICE(&s->exti), 20), &s->sram1, &s->sram2, &s->rcc.csr);
++                           qdev_get_gpio_in(DEVICE(&s->exti), 20), &s->sram1, &s->sram2, &s->rcc.csr,
++                           &s->armv7m.systick[M_REG_NS]);
      create_unimplemented_device("WWDG",      0x40002C00, 0x400);
 -    create_unimplemented_device("IWDG",      0x40003000, 0x400);
      /* RESERVED:    0x40001800, 0x400 */
      create_unimplemented_device("SPI2",      0x40003800, 0x400);
      create_unimplemented_device("SPI3",      0x40003C00, 0x400);
-@@ -379,7 +381,6 @@ static void stm32l4x5_soc_realize(DeviceState *dev_soc, Error **errp)
+@@ -379,7 +382,6 @@ static void stm32l4x5_soc_realize(DeviceState *dev_soc, Error **errp)
      /* RESERVED:    0x40006000, 0x400 */
      create_unimplemented_device("CAN1",      0x40006400, 0x400);
      /* RESERVED:    0x40006800, 0x400 */
@@ -2424,7 +2505,7 @@ index 16e3505..1599cbb 100644
      create_unimplemented_device("DAC1",      0x40007400, 0x400);
      create_unimplemented_device("OPAMP",     0x40007800, 0x400);
      create_unimplemented_device("LPTIM1",    0x40007C00, 0x400);
-@@ -415,7 +416,6 @@ static void stm32l4x5_soc_realize(DeviceState *dev_soc, Error **errp)
+@@ -415,7 +417,6 @@ static void stm32l4x5_soc_realize(DeviceState *dev_soc, Error **errp)
      create_unimplemented_device("DMA2",      0x40020400, 0x400);
      /* RESERVED:    0x40020800, 0x800 */
      /* RESERVED:    0x40021400, 0xC00 */
@@ -22191,10 +22272,10 @@ index 0000000..12b01ea
 +void stm32_flash_create(MemoryRegion *system, uint32_t size, bool l4, qemu_irq irq, qemu_irq nmi);
 diff --git a/include/hw/arm/stm32_parts.h b/include/hw/arm/stm32_parts.h
 new file mode 100644
-index 0000000..fee874a
+index 0000000..042967c
 --- /dev/null
 +++ b/include/hw/arm/stm32_parts.h
-@@ -0,0 +1,38 @@
+@@ -0,0 +1,40 @@
 +/*
 + * stm32_parts.h -- what qemu's STM32F100 and STM32L4x5 leave out and a
 + * firmware waits for, for hull: the general and basic timers, the independent
@@ -22207,6 +22288,7 @@ index 0000000..fee874a
 +#include "exec/memory.h"
 +#include "hw/clock.h"
 +#include "hw/irq.h"
++#include "hw/timer/armv7m_systick.h"
 +
 +/* A timer of `bits` at `base`, counting `clock`, 0 Hz of which stands still. */
 +void stm32_timer_create(MemoryRegion *system, hwaddr base, unsigned bits, Clock *clock, qemu_irq irq);
@@ -22228,11 +22310,12 @@ index 0000000..fee874a
 + * 5): the calendar on the LSE, alarm A and the wake-up timer, `alarm` and
 + * `wakeup` their EXTI lines, and the 32 backup registers, all kept over a
 + * system reset as the backup domain keeps them; and the low-power modes,
-+ * Stop 0 to 2 a WFI that an interrupt ends, Standby and Shutdown the core
++ * Stop 0 to 2 a WFI that an interrupt ends, the timers and `systick` standing
++ * still meanwhile as their clocks do, Standby and Shutdown the core
 + * off until the RTC wakes it by a reset, `sram1` lost and `sram2` unless
 + * kept, a shutdown's end a brown-out reset's in the RCC's `csr`. */
 +void stm32l4_rtc_pwr_create(MemoryRegion *system, qemu_irq alarm, qemu_irq wakeup, MemoryRegion *sram1,
-+                            MemoryRegion *sram2, uint32_t *csr);
++                            MemoryRegion *sram2, uint32_t *csr, SysTickState *systick);
 diff --git a/include/hw/block/flash_busy.h b/include/hw/block/flash_busy.h
 new file mode 100644
 index 0000000..86c9d4c

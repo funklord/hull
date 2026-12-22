@@ -6,6 +6,10 @@
  *   time N     the calendar just set, 12:34:56 (00123456)
  *   stop N     the time when alarm A, at second 58, ended a Stop 2: 00123458
  *   alarm N    its flag, ALRAF: 1
+ *   tim2 N     1 where TIM2, counting at 1 kHz, stood still through the
+ *              Stop, as every clock but the LSE and LSI does: under 50
+ *              counts of its 2 s
+ *   systick N  1 where SysTick stood still through it likewise
  * then the wake-up timer, 3 s of ck_spre, for a Standby, which ends in a reset:
  *   standby N  the backup register 0 written before it, 1234, a reset later
  *   after N    the time then, 00123501
@@ -41,6 +45,15 @@
 #define NVIC_ISER0 REG(0xe000e100u)
 #define NVIC_ISER1 REG(0xe000e104u)
 #define SCB_SCR    REG(0xe000ed10u)
+#define TIM2       0x40000000u
+#define TIM2_CR1   REG(TIM2 + 0x00u)
+#define TIM2_EGR   REG(TIM2 + 0x14u)
+#define TIM2_CNT   REG(TIM2 + 0x24u)
+#define TIM2_PSC   REG(TIM2 + 0x28u)
+#define TIM2_ARR   REG(TIM2 + 0x2cu)
+#define SYST_CSR   REG(0xe000e010u)
+#define SYST_RVR   REG(0xe000e014u)
+#define SYST_CVR   REG(0xe000e018u)
 
 static void put(char c)
 {
@@ -125,9 +138,31 @@ int main(void)
 	EXTI_RTSR1 |= 1u << 18 | 1u << 20;
 	NVIC_ISER1 = 1u << (41 - 32);
 	NVIC_ISER0 = 1u << 3;
-	sleep_in(2u);                                    /* Stop 2 */
-	say("stop", RTC_TR);
-	say("alarm", RTC_ISR >> 8 & 1u);
+	/* TIM2 at 1 kHz of the 4 MHz the MSI gives at reset, and SysTick
+	 * on the core's clock, down from 2^24, wrapping each 4 s. */
+	APB1ENR1 |= 1u;
+	TIM2_PSC = 3999u;
+	TIM2_ARR = 0xffffffffu;
+	TIM2_EGR = 1u;
+	TIM2_CR1 = 1u;
+	SYST_RVR = 0xffffffu;
+	SYST_CVR = 0;
+	SYST_CSR = 1u << 2 | 1u;
+	{
+		uint32_t tim_before = TIM2_CNT;
+		uint32_t tick_before = SYST_CVR;
+		uint32_t tim_after;
+		uint32_t tick_after;
+
+		sleep_in(2u);                            /* Stop 2 */
+		tim_after = TIM2_CNT;
+		tick_after = SYST_CVR;
+		say("stop", RTC_TR);
+		say("alarm", RTC_ISR >> 8 & 1u);
+		say("tim2", tim_after - tim_before < 50u);
+		/* Down, and round 2^24: what it took, past a wrap or not. */
+		say("systick", ((tick_before - tick_after) & 0xffffffu) < 400000u);
+	}
 	RTC_ISR = ~(1u << 8 | 1u << 7);                  /* ALRAF cleared, INIT left alone */
 	RTC_BKP0R = 0x1234u;
 	/* The wake-up timer, 3 s of ck_spre, for a Standby. */

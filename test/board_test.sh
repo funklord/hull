@@ -256,7 +256,7 @@ lowpower() {
 	standby)  sbf=00000001 ;;
 	shutdown) sbf=00000000 ;;
 	esac
-	for line in 'boot 00000000' 'time 00123456' 'stop 00123458' 'alarm 00000001' "boot $sbf" "$1 00001234" \
+	for line in 'boot 00000000' 'time 00123456' 'stop 00123458' 'alarm 00000001' 'tim2 00000001' 'systick 00000001' "boot $sbf" "$1 00001234" \
 		'after 00123501'; do
 		printf '%s\n' "$said" | grep -q "^$line\$" || { fail "an L475's $1: no \`$line'" "$said"; break; }
 	done
