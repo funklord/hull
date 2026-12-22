@@ -70,7 +70,7 @@ place() { # FROM TO: a binary, and every library it links
 }
 missing=""
 for tool in sh cp chown chmod mkdir mknod cat sed mount setpriv ip env unshare sleep tr head grep \
-	qemu-system-x86_64 id pgrep setsid tail find rmdir seq sort paste awk wc ls basename; do
+	qemu-system-x86_64 id pgrep setsid tail find rmdir seq sort paste awk wc ls basename pasta; do
 	at=$(command -v "$tool" 2> /dev/null || ls /usr/sbin/$tool /sbin/$tool 2> /dev/null | head -1)
 	case $at in
 	/*) place "$at" "/bin/$tool" ;;
@@ -249,11 +249,12 @@ echo "== snodes=\$(cd /run/hull-root/1000 2> /dev/null && echo *)"
 mount | grep -q ' /sys/fs/cgroup ' || mount -t cgroup2 none /sys/fs/cgroup
 # The cores before it gone, idle a second, so that the next is the keeper's.
 sleep 2
+modprobe tun && chmod 666 /dev/net/tun
 printf 'tester 100 cpus=2 memory=64M\n' > /etc/hull/users
 sh /etc/init.d/hull start; echo "init=\$?"
 echo "ceiling=\$(cat /sys/fs/cgroup/hull-1000/cpuset.cpus.exclusive) \$(cat /sys/fs/cgroup/hull-1000/memory.min)"
 echo "host=\$(cat /sys/fs/cgroup/cpuset.cpus.effective)"
-printf '(machine (source "dir:/tmp/mroot") (backend chroot) (mutable overlay) (network none) (guaranteed (cpus 2) (memory "32M")) (command "/probe" "affinity" "sleep" "3" "affinity"))\n' > /tmp/g.conf
+printf '(machine (source "dir:/tmp/mroot") (backend chroot) (mutable overlay) (network nat) (guaranteed (cpus 2) (memory "32M")) (command "/probe" "affinity" "sleep" "3" "affinity"))\n' > /tmp/g.conf
 printf '(machine (source "dir:/tmp/mroot") (backend chroot) (mutable overlay) (network none) (guaranteed (cpus 3)) (command "/probe" "affinity"))\n' > /tmp/g3.conf
 printf '(machine (source "dir:/tmp/mroot") (backend chroot) (mutable overlay) (network none) (guaranteed (memory "128M")) (command "/probe" "affinity"))\n' > /tmp/gm.conf
 chown 1000:1000 /tmp/g.conf /tmp/g3.conf /tmp/gm.conf
@@ -268,6 +269,11 @@ echo "== cores listed"
 as /bin/hull run --accept "\$gtoken" -f /tmp/g.conf > /tmp/g.out 2>&1 &
 sleep 2
 echo "during=\$(cat /sys/fs/cgroup/cpuset.cpus.effective) \$(cat /sys/fs/cgroup/hull-1000/core-*/hull-*/memory.min 2> /dev/null)"
+for p in /proc/[0-9]*; do
+	case \$(cat \$p/comm 2> /dev/null) in
+	pasta*) echo "pasta=\$(sed -n 's/^Cpus_allowed_list:[[:space:]]*//p' \$p/status)" ;;
+	esac
+done
 wait \$!
 echo "status=\$?"
 cat /tmp/g.out
@@ -382,7 +388,8 @@ printf '%s\n' "$sunlisted" | grep -qx "tester $stoken devices.root" &&
 	fail "a serial port the user may not open was not given to a vm by root mode alone" "$out"
 # Cores guaranteed: the ceiling CPUs 2 and 3 of the vm's four, CPU 0's
 # core and every other user's being left; refused unlisted; listed, the
-# machine on them alone and the host on the rest while it ran, and every
+# machine on them alone, its pasta too, and the host on the rest while it
+# ran, and every
 # CPU the host's again after; three refused, the ceiling being two; 128M
 # kept refused, it being 64M; and hull-root refusing a cgroup that is not
 # the user's own, or a path climbing out of it, or one the user did not make.
@@ -396,6 +403,7 @@ printf '%s\n' "$out" | grep -qx 'init=0' &&
 	printf '%s\n' "$gunlisted" | grep -qx "tester $gtoken guaranteed.cpus" &&
 	printf '%s\n' "$gunlisted" | grep -qx 'status=125' &&
 	printf '%s\n' "$glisted" | grep -qx 'during=0-1 33554432' &&
+	printf '%s\n' "$glisted" | grep -qx 'pasta=2-3' &&
 	printf '%s\n' "$glisted" | grep -qx 'status=0' &&
 	[ "$(printf '%s\n' "$glisted" | grep -cx 'affinity=2,3')" = 2 ] &&
 	printf '%s\n' "$glisted" | grep -qx 'after=0-3 \[\]' ||

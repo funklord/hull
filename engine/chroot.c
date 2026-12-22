@@ -3886,6 +3886,13 @@ static const char *own_limits(hull_machine *m)
 	}
 	if (why == NULL && (m->guaranteed_cpus != 0u || m->guaranteed_memory != 0u))
 		why = guarantee(m, base);
+	/* Its network is its pasta's, which the host's load would otherwise
+	 * reach: on its CPUs too, and its memory counted with the machine's. */
+	if (why == NULL && m->guaranteed_cpus != 0u && m->pasta > 0) {
+		snprintf(text, sizeof text, "%ld", (long)m->pasta);
+		if (cgroup_write(m->cgroup, "cgroup.procs", text) != 0 && errno != ESRCH)
+			why = "the machine's pasta could not join its cgroup";
+	}
 	if (why != NULL && m->cgroup[0] == '\0')
 		cgroup_settle(base);
 	pthread_mutex_unlock(&cgroup_lock);
