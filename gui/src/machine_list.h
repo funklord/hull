@@ -103,6 +103,11 @@ QString hostname_in(const QString &resolved);
 QStringList names_in(const QString &resolved, const QString &key);
 QStringList segments_in(const QString &resolved);
 
+/* The core's segments a machine is on: its (segments ...), then a board's
+ * LoRa air, the core's segment lora-NAME, whose counters and impairments
+ * `hull segment` reads and sets as any other's. */
+QStringList network_segments(const QString &resolved);
+
 /* A machine as New writes it: each field left empty, 0 or false is left
  * out of the file, so the spec's default holds and says so in the plan. */
 struct new_machine {

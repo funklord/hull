@@ -3118,7 +3118,7 @@ void main_window::ask_ports()
 		network_note->setText(QString());
 		return;
 	}
-	const QStringList segments = segments_in(rows[i].resolved);
+	const QStringList segments = network_segments(rows[i].resolved);
 
 	if (segments.isEmpty()) {
 		ports->clear();
@@ -3187,7 +3187,7 @@ void main_window::segment_act(const QString &verb, const QStringList &words)
 
 	if (i < 0 || i >= rows.size() || !rows[i].is_held)
 		return;
-	const QStringList segments = segments_in(rows[i].resolved);
+	const QStringList segments = network_segments(rows[i].resolved);
 	QString           segment = segments.value(0);
 
 	if (ports->currentItem() != nullptr)

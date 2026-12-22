@@ -676,6 +676,18 @@ QStringList segments_in(const QString &resolved)
 	return names_in(resolved, QStringLiteral("segments"));
 }
 
+QStringList network_segments(const QString &resolved)
+{
+	QStringList segments = segments_in(resolved);
+	QString     air = spec_value(resolved, { QStringLiteral("tuning"), QStringLiteral("pc"), QStringLiteral("lora") });
+
+	if (air.size() >= 2 && air.startsWith(QLatin1Char('"')) && air.endsWith(QLatin1Char('"')))
+		air = air.mid(1, air.size() - 2);
+	if (!air.isEmpty() && !segments.contains(QStringLiteral("lora-") + air))
+		segments << QStringLiteral("lora-") + air;
+	return segments;
+}
+
 QStringList names_in(const QString &resolved, const QString &key)
 {
 	const int   start = resolved.indexOf(QLatin1Char('(') + key + QLatin1Char(' '));

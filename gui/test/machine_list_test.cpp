@@ -93,6 +93,12 @@ int main(int argc, char **argv)
 	check(segments_in(QStringLiteral("(machine (lines \"modem\") (segments \"lan\" (wan (subnet \"x\"))))")) ==
 	          QStringList({ QStringLiteral("lan"), QStringLiteral("wan") }),
 	      "segments read beside lines, not taking theirs");
+	check(network_segments(QStringLiteral("(machine (segments \"lan\") (tuning (pc (machine heltec-wifi-lora-32) "
+	                                      "(lora \"field\"))))")) ==
+	          QStringList({ QStringLiteral("lan"), QStringLiteral("lora-field") }),
+	      "a board's LoRa air is a segment of the core's, after its own");
+	check(network_segments(QStringLiteral("(machine (segments \"lan\"))")) == QStringList({ QStringLiteral("lan") }),
+	      "no air, no lora- segment");
 
 	/* Written, then read back by the real planner. */
 	QDir().mkpath(scratch + QStringLiteral("/plain/rootfs"));
