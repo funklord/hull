@@ -1,3 +1,18 @@
+hull (0.90-058) unstable; urgency=medium
+
+  * WiFi between vms: (wifi (air NAME) (radios N)) puts mac80211_hwsim radios
+    on an air every machine naming it shares, and hull air NAME signal RX
+    TX=DBM sets what each hears, so a station can roam between access points
+    or be walked out of range; make check-air.
+  * (guaranteed (cpus N) (memory SIZE)) on chroot: CPUs of the machine's
+    alone, a cpuset partition by root mode's hull-root, and memory kept from
+    reclaim, within cpus= and memory= after the user in /etc/hull/users.
+  * hull's kernel takes 64 CPUs, where it took 2 whatever (cpus N) said, and
+    has the cpuset and io cgroup controllers.
+  * An STM32L475's RTC, Stop 2, Standby and Shutdown in hull-esp-qemu.
+
+ -- Nabeel Sowan <nabeel@vibes.se>  Tue, 22 Dec 2026 14:16:37 +0100
+
 hull (0.90-057) unstable; urgency=medium
 
   * hull-gui makes a microcontroller board: New's Backend "board", from its
