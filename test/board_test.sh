@@ -123,7 +123,7 @@ cached() {
 		fail "the $4 ran on out of a flash that was erasing" "$said"
 }
 
-# encrypted NAME MACHINE FIRMWARE CHIP: MicroPython on a C3, C6 or S3 of an
+# encrypted NAME MACHINE FIRMWARE CHIP: MicroPython on an ESP32, C3, C6 or S3 of an
 # encrypted flash and the key in its eFuses, by Espressif's scheme worked in
 # Python: it starts, reads what it writes, and the flash holds that encrypted.
 # Then with two bits of SPI_BOOT_CRYPT_CNT set, which is off, a flash as it is.
@@ -148,10 +148,12 @@ encrypted() {
 		said=$(XDG_RUNTIME_DIR=$root/run-lora timeout 130 python3 -I "$tool" run "$hull" "$1" "$root/$1.out" "$4" "$root/$3" 2>&1)
 		XDG_RUNTIME_DIR=$root/run-lora timeout 30 "$hull" stop "$1" > /dev/null 2>&1
 		wait "$runner"
-		said="$said $(python3 -I "$tool" look "$root/$1.flash" 2>&1)"
+		said="$said $(python3 -I "$tool" look "$root/$1.flash" "$4" 2>&1)"
 		cases=$((cases + 1))
-		want='encrypted True reads True True True holds encrypted'
-		[ "$bits" = 1 ] || want='encrypted False reads True True True holds plain'
+		drop=True
+		[ "$4" != esp32 ] || drop=-
+		want="encrypted True reads True True $drop holds encrypted"
+		[ "$bits" = 1 ] || want="encrypted False reads True True $drop holds plain"
 		[ "$(printf '%s' "$said" | tr '\n' ' ')" = "$want" ] ||
 			fail "the $4 with $bits of its flash encryption's bits set" "$said
 $(tail -5 "$root/$1.out")"
@@ -794,6 +796,7 @@ open(sys.argv[2], "wb").write(img + b"\xff" * (4 * 1024 * 1024 - len(img)))' "$m
 		printf '%s\n' "$said" | grep -q '^wifi True 10\.0\.2\.15' ||
 			fail "an ESP32 running MicroPython did not join the WiFi and get an address" "$said"
 		joins_wpa mpw heltec-wifi-lora-32 mp.fw
+		encrypted mpx esp32-devkitc mp.fw esp32
 		reads_buses mpb2 esp32-devkitc mp.fw 21 22 25,26
 		# Its flash damaged from power-on, (flash (worn 610) (flips 600x4)):
 		# the zeroed sector 600 comes up with four bits set, the worn 610's
