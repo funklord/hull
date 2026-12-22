@@ -77,6 +77,109 @@ static int fetch_esp8266_rom(char *why, size_t cap)
 	return 0;
 }
 
+int hull_esp_fetch_micropython(const char *chip, char *why, size_t cap)
+{
+	const struct hull_micropython_image *image = NULL;
+	const char                          *cache = getenv("XDG_CACHE_HOME");
+	const char                          *home = getenv("HOME");
+	char                                 dir[4096];
+	char                                 out[4200];
+	char                                 part[4300];
+	char                                 url[1024];
+	struct stat                          is;
+	FILE                                *from = NULL;
+	FILE                                *to = NULL;
+	int                                  n;
+	int                                  status = -1;
+
+	for (size_t i = 0u; i < sizeof hull_micropython_images / sizeof hull_micropython_images[0]; i++)
+		if (strcmp(hull_micropython_images[i].chip, chip) == 0)
+			image = &hull_micropython_images[i];
+	if (image == NULL) {
+		snprintf(why, cap, "MicroPython is fetched for esp32, esp32s3, esp32c3 and esp32c6, not %s", chip);
+		return -1;
+	}
+	if (cache != NULL && cache[0] == '/')
+		n = snprintf(dir, sizeof dir, "%s/hull/micropython-%s", cache, HULL_MICROPYTHON_VERSION);
+	else if (home != NULL && home[0] == '/')
+		n = snprintf(dir, sizeof dir, "%s/.cache/hull/micropython-%s", home, HULL_MICROPYTHON_VERSION);
+	else {
+		snprintf(why, cap, "neither XDG_CACHE_HOME nor HOME names a place for MicroPython");
+		return -1;
+	}
+	if (n < 0 || (size_t)n >= sizeof dir) {
+		snprintf(why, cap, "the place for MicroPython is too long a path");
+		return -1;
+	}
+	snprintf(out, sizeof out, "%s/%s.bin", dir, chip);
+	if (stat(out, &is) == 0 && S_ISREG(is.st_mode)) {
+		printf("%s\n", out);
+		return 0;
+	}
+	for (char *slash = strchr(dir + 1, '/'); ; slash = strchr(slash + 1, '/')) {
+		if (slash != NULL)
+			*slash = '\0';
+		if (mkdir(dir, 0755) != 0 && errno != EEXIST) {
+			snprintf(why, cap, "%s: %s", dir, strerror(errno));
+			return -1;
+		}
+		if (slash == NULL)
+			break;
+		*slash = '/';
+	}
+	/* Fetched as published, checked, then written at its offset in flash
+	 * -- erased flash, 0xff, before it -- and renamed in. */
+	snprintf(part, sizeof part, "%s.part-%ld", out, (long)getpid());
+	snprintf(url, sizeof url, "%s%s", HULL_MICROPYTHON_URL, image->file);
+	fprintf(stderr, "hull: fetching MicroPython %s for the %s: %s\n", HULL_MICROPYTHON_VERSION, chip, url);
+	if (hull_fetch_file(url, image->sha256, part, why, cap) != 0)
+		return -1;
+	{
+		char made[4400];
+
+		snprintf(made, sizeof made, "%s.made", part);
+		if ((from = fopen(part, "rbe")) == NULL || (to = fopen(made, "wbe")) == NULL) {
+			snprintf(why, cap, "%s: %s", from == NULL ? part : made, strerror(errno));
+			goto done;
+		}
+		for (unsigned i = 0u; i < image->offset; i++)
+			if (fputc(0xff, to) == EOF) {
+				snprintf(why, cap, "%s: %s", made, strerror(errno));
+				goto done;
+			}
+		for (int c; (c = fgetc(from)) != EOF;)
+			if (fputc(c, to) == EOF) {
+				snprintf(why, cap, "%s: %s", made, strerror(errno));
+				goto done;
+			}
+		if (fclose(to) != 0) {
+			to = NULL;
+			snprintf(why, cap, "%s: %s", made, strerror(errno));
+			goto done;
+		}
+		to = NULL;
+		if (chmod(made, 0644) != 0 || rename(made, out) != 0) {
+			snprintf(why, cap, "%s: %s", out, strerror(errno));
+			unlink(made);
+			goto done;
+		}
+		status = 0;
+	done:
+		if (to != NULL) {
+			fclose(to);
+			unlink(made);
+		}
+		if (from != NULL)
+			fclose(from);
+		unlink(part);
+	}
+	if (status == 0) {
+		fprintf(stderr, "hull: MicroPython for the %s is %s\n", chip, out);
+		printf("%s\n", out);
+	}
+	return status;
+}
+
 int hull_esp_fetch(char *why, size_t cap)
 {
 	static const char *const made_by[] = { "qemu/bin/qemu-system-xtensa",

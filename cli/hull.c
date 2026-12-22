@@ -182,6 +182,7 @@ static void usage(FILE *out)
 	      "       hull sshd fetch [--arch ARCH]\n"
 	      "       hull virtualbox fetch\n"
 	      "       hull esp fetch\n"
+	      "       hull esp fetch micropython esp32|esp32s3|esp32c3|esp32c6\n"
 	      "       hull 86box fetch\n"
 	      "       hull android fetch [35|29|playstore] | hull cuttlefish fetch [arm64]\n"
 	      "       hull export --bootable -f FILE [NAME] IMAGE|X.ova\n"
@@ -12481,6 +12482,17 @@ int main(int argc, char **argv)
 
 		if (hull_86box_fetch(why, sizeof why) != 0) {
 			fprintf(stderr, "hull: 86box fetch: %s\n", why);
+			return 1;
+		}
+		return 0;
+	}
+	/* `hull esp fetch micropython CHIP`: a firmware to make a board with. */
+	if (strcmp(command, "esp") == 0 && argc == 5 && strcmp(argv[2], "fetch") == 0 &&
+	    strcmp(argv[3], "micropython") == 0) {
+		char why[4400] = "";
+
+		if (hull_esp_fetch_micropython(argv[4], why, sizeof why) != 0) {
+			fprintf(stderr, "hull: esp fetch micropython: %s\n", why);
 			return 1;
 		}
 		return 0;

@@ -25,6 +25,27 @@
 #define HULL_ESP8266_ROM_URL    "https://raw.githubusercontent.com/jcmvbkbc/esp-elf-rom/master/bootrom.bin"
 #define HULL_ESP8266_ROM_SHA256 "32f199bf10da9a08c6c4e1b556b29c7606656b8a6d04e4f17d5afa74e5d98c68"
 #define HULL_ESP_URL     "https://github.com/espressif/qemu/releases/download/esp-develop-9.2.2-20261109/"
+/* MicroPython's published images for the chips hull runs it on, a firmware
+ * a board can be made with by somebody who has none of their own, as hull
+ * fetches the rest a user needs; their sha256 those test/board_test.sh has
+ * checked since 2026-12-17, the ESP32's since 2026-11-14. */
+#define HULL_MICROPYTHON_VERSION "1.25.0"
+#define HULL_MICROPYTHON_URL     "https://micropython.org/resources/firmware/"
+static const struct hull_micropython_image {
+	const char *chip;     /* the board's chip, as `hull esp fetch micropython` takes it */
+	const char *file;     /* MicroPython's name for it */
+	const char *sha256;
+	unsigned    offset;   /* where in flash it goes: the ESP32's bootloader is at 0x1000 */
+} hull_micropython_images[] = {
+	{ "esp32", "ESP32_GENERIC-20250415-v1.25.0.bin",
+	  "1eb1a88473e32aa6a4d45dc1b5b6ad40bc1f06128e7aa8548e438cfa4633da1b", 0x1000u },
+	{ "esp32s3", "ESP32_GENERIC_S3-20250415-v1.25.0.bin",
+	  "3f25a6c4f6fa6d68c8959152c9fa0962c90ef2dab5cccc984e42b5bc5c63fea3", 0u },
+	{ "esp32c3", "ESP32_GENERIC_C3-20250415-v1.25.0.bin",
+	  "4dd82c4bc8b90d4a8f303eedc1bf2b87ace1827daad3a855c6ce3209482f46f3", 0u },
+	{ "esp32c6", "ESP32_GENERIC_C6-20250415-v1.25.0.bin",
+	  "6b5c2898dd07f7a6a7372715808613f5b3244a2e871ece37ed9b5a9ed3ae4878", 0u },
+};
 
 /* A release tarball for one host and one emulator, its sha256 the one
  * GitHub's release lists for it, checked 2026-11-13. */
