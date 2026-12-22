@@ -1,3 +1,10 @@
+hull (0.90-061) unstable; urgency=medium
+
+  * The modem registers by itself, not manually, and stays attached when its
+    host closes MBIM's channel; checked by mbimcli in make check-modem.
+
+ -- Nabeel Sowan <nabeel@vibes.se>  Tue, 22 Dec 2026 18:33:22 +0100
+
 hull (0.90-060) unstable; urgency=medium
 
   * A cellular modem for a vm, (modem mbim): a USB MBIM device of hull's own
