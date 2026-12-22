@@ -22,6 +22,7 @@
 #include <time.h>
 #include <unistd.h>
 
+#include "iocost.h"
 #include "rootmode.h"
 
 /* The cgroup start_cgroup() made, and every one below it its init made,
@@ -154,6 +155,8 @@ void hull_cgroup_settle(const char *base)
 		hull_cgroup_write(base, "cgroup.subtree_control", "-pids");
 	if (hull_cgroup_has(base, "cgroup.subtree_control", "cpuset"))
 		hull_cgroup_write(base, "cgroup.subtree_control", "-cpuset");
+	if (hull_cgroup_has(base, "cgroup.subtree_control", "io"))
+		hull_cgroup_write(base, "cgroup.subtree_control", "-io");
 	if (hull_cgroup_move(rest, base) == 0)
 		rmdir(rest);
 }
@@ -294,10 +297,40 @@ static void gather(const char *base, const cpu_set_bits *adding)
 	if (list != NULL)
 		closedir(list);
 	cpu_format(&cpus, text, sizeof text);
+	/* No machine guaranteed CPUs, so none weighted above the rest. */
+	if (text[0] == '\0') {
+		char weight[8192];
+		char ours[32];
+
+		hull_cgroup_read(base, "io.weight", weight, sizeof weight);
+		snprintf(ours, sizeof ours, "default %d", HULL_IOCOST_WEIGHT);
+		if (strcmp(weight, ours) == 0)
+			(void)hull_cgroup_write(base, "io.weight", "default 100");
+	}
 	snprintf(text + strlen(text), sizeof text - strlen(text), "%s", text[0] == '\0' ? "\n" : "");
 	(void)hull_cgroup_write(base, "cpuset.cpus.exclusive", text);
 	snprintf(text, sizeof text, "%llu", memory);
 	(void)hull_cgroup_write(base, "memory.min", text);
+}
+
+/* The I/O half's levels that are the user's: the io controller given
+ * below the user's cgroup and the core's, and the core's and the
+ * machine's weighted HULL_IOCOST_WEIGHT among their siblings, so that of
+ * what the user's cgroup gets the machine gets nearly all while it asks.
+ * Where the host gave no io controller, a note; the CPUs stand. */
+static void weigh(const char *cgroup, const char *base, const char *parent)
+{
+	char text[32];
+
+	snprintf(text, sizeof text, "default %d", HULL_IOCOST_WEIGHT);
+	if (!hull_cgroup_has(parent, "cgroup.controllers", "io"))
+		return;
+	if ((!hull_cgroup_has(parent, "cgroup.subtree_control", "io") &&
+	     hull_cgroup_write(parent, "cgroup.subtree_control", "+io") != 0) ||
+	    (!hull_cgroup_has(base, "cgroup.subtree_control", "io") &&
+	     hull_cgroup_write(base, "cgroup.subtree_control", "+io") != 0) ||
+	    hull_cgroup_write(base, "io.weight", text) != 0 || hull_cgroup_write(cgroup, "io.weight", text) != 0)
+		fprintf(stderr, "hull: (guaranteed (cpus N)): no I/O weight for %s: %s\n", cgroup, strerror(errno));
 }
 
 /*
@@ -435,9 +468,30 @@ const char *hull_cgroup_guarantee(const char *cgroup, const char *base, unsigned
 		snprintf(why, sizeof why, "the kernel made the machine's cgroup no cpuset partition: %.200s", text);
 		return why;
 	}
+	/* The I/O half, root's part: io.cost on, the user's cgroup weighted
+	 * among the host's. What hull-root said, it said of that. */
+	if (getuid() == 0) {
+		const char *note = hull_iocost_on(strcmp(parent, "/sys/fs/cgroup") == 0 ? NULL : parent);
+
+		if (note != NULL)
+			fprintf(stderr, "hull: (guaranteed (cpus %u)): %s\n", cpus, note);
+	} else if (why[0] != '\0')
+		fprintf(stderr, "hull: (guaranteed (cpus %u)): %s\n", cpus, why);
+	weigh(cgroup, base, parent);
 	return NULL;
 }
 
+
+void hull_cgroup_io_off(void)
+{
+	char        why[600];
+	const char *args[] = { "io", "off", NULL };
+
+	if (getuid() == 0)
+		hull_iocost_off();
+	else
+		(void)hull_root_call(args, NULL, 0u, NULL, 0u, why, sizeof why);
+}
 
 void hull_cgroup_remove_tree(const char *path)
 {

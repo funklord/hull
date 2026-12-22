@@ -64,6 +64,12 @@ const char *hull_cgroup_guarantee(const char *cgroup, const char *base, unsigned
                                   unsigned long long memory, const char *root_hash,
                                   const uint8_t *plan, size_t plan_length);
 
+/* The I/O half of a guarantee back as it was found once a machine
+ * guaranteed CPUs has gone, where no other is left (iocost.h): by the core
+ * where it runs as root, else by hull-root, whose absence leaves nothing
+ * to undo. */
+void hull_cgroup_io_off(void);
+
 /* How many CPUs the user's cgroup above `base` keeps for their machines'
  * guarantees, its cpuset.cpus.exclusive, or 0. */
 unsigned hull_cgroup_ceiling(const char *base);

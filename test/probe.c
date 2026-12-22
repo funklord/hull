@@ -131,6 +131,14 @@
  *   reap MS     spin MS in a child, and reap it
  *   hold N      take N MiB and touch every page, held until it exits
  *   fill PATH N write N MiB to PATH, and sync it
+ *   disk PATH S what a machine gets of its disk: 4 KiB reads past the
+ *               page cache at random places in PATH, 256 MiB written
+ *               first where it is shorter, all of it where it is longer, one at a time for S seconds,
+ *               at most 60; the reads a second, and their latency's 99th
+ *               percentile and worst in microseconds
+ *   flood PATH MS  write 1 MiB at a time past the page cache, through
+ *               the first 512 MiB of PATH and round again, for MS of
+ *               wall time: a neighbour's load on the disk
  */
 
 #define _GNU_SOURCE
@@ -1702,6 +1710,88 @@ int main(int argc, char **argv)
 			qsort(late, (size_t)samples, sizeof late[0], by_value);
 			printf("bench=work %llu/s wake p99 %ld us max %ld us\n", units / (unsigned long long)seconds,
 			       samples > 0 ? late[samples * 99 / 100] : -1L, samples > 0 ? late[samples - 1] : -1L);
+			i += 2;
+		} else if (strcmp(step, "disk") == 0 && i + 2 < argc) {
+			long            seconds = atol(argv[i + 2]);
+			static long     took[200000];
+			long            samples = 0;
+			size_t          size = 256u << 20;
+			void           *block = NULL;
+			unsigned        seed = (unsigned)getpid();
+			struct stat     st;
+			struct timespec start;
+			struct timespec before;
+			struct timespec now;
+			int             fd = -1;
+
+			if (seconds >= 1 && seconds <= 60 && posix_memalign(&block, 1u << 20, 1u << 20) == 0 &&
+			    (stat(arg, &st) != 0 || (size_t)st.st_size < size) &&
+			    (fd = open(arg, O_RDWR | O_CREAT | O_CLOEXEC, 0644)) >= 0) {
+				/* Written, not allocated: a hole or an unwritten extent
+				 * reads as zeros without the disk. */
+				memset(block, 0x5a, 1u << 20);
+				for (size_t at = 0u; at < size; at += 1u << 20)
+					if (pwrite(fd, block, 1u << 20, (off_t)at) != 1 << 20)
+						break;
+				fsync(fd);
+			}
+			/* A longer one read all through: one a disk's cache
+			 * cannot hold makes the reads the disk's own. */
+			if (fd >= 0)
+				close(fd);
+			if (stat(arg, &st) == 0 && (size_t)st.st_size > size)
+				size = (size_t)st.st_size & ~(size_t)4095u;
+			fd = block == NULL ? -1 : open(arg, O_RDONLY | O_DIRECT | O_CLOEXEC);
+			if (fd < 0 || seconds < 1 || seconds > 60) {
+				printf("disk=refused %s\n", fd < 0 ? strerror(errno) : "");
+				if (fd >= 0)
+					close(fd);
+				free(block);
+				i += 2;
+				continue;
+			}
+			clock_gettime(CLOCK_MONOTONIC, &start);
+			do {
+				off_t at;
+
+				seed = seed * 1103515245u + 12345u;
+				at = (off_t)((seed >> 4) % (unsigned)(size >> 12)) << 12;
+				clock_gettime(CLOCK_MONOTONIC, &before);
+				if (pread(fd, block, 4096u, at) != 4096)
+					break;
+				clock_gettime(CLOCK_MONOTONIC, &now);
+				took[samples++] = ((now.tv_sec - before.tv_sec) * 1000000000L +
+				                   (now.tv_nsec - before.tv_nsec)) / 1000L;
+			} while (now.tv_sec - start.tv_sec < seconds && samples < (long)(sizeof took / sizeof took[0]));
+			close(fd);
+			free(block);
+			qsort(took, (size_t)samples, sizeof took[0], by_value);
+			printf("disk=reads %ld/s p99 %ld us max %ld us\n", samples / seconds,
+			       samples > 0 ? took[samples * 99 / 100] : -1L, samples > 0 ? took[samples - 1] : -1L);
+			i += 2;
+		} else if (strcmp(step, "flood") == 0 && i + 2 < argc) {
+			long            ms = atol(argv[i + 2]);
+			void           *block = NULL;
+			long long       written = 0;
+			struct timespec start;
+			struct timespec now;
+			int             fd = posix_memalign(&block, 1u << 20, 1u << 20) == 0 ?
+			                     open(arg, O_WRONLY | O_CREAT | O_DIRECT | O_CLOEXEC, 0644) : -1;
+
+			if (fd >= 0 && ms > 0 && ms <= 60000) {
+				memset(block, 0xa5, 1u << 20);
+				clock_gettime(CLOCK_MONOTONIC, &start);
+				do {
+					if (pwrite(fd, block, 1u << 20, (off_t)(written % 512) << 20) != 1 << 20)
+						break;
+					written++;
+					clock_gettime(CLOCK_MONOTONIC, &now);
+				} while ((now.tv_sec - start.tv_sec) * 1000L + (now.tv_nsec - start.tv_nsec) / 1000000L < ms);
+			}
+			if (fd >= 0)
+				close(fd);
+			free(block);
+			printf("flooded=%lld MiB\n", written);
 			i += 2;
 		} else if (strcmp(step, "stream") == 0) {
 			/* stream MS: copy 64 MiB back and forth for MS of CPU time,

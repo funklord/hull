@@ -623,6 +623,8 @@ static void unguarantee(hull_machine *m)
 		hull_cgroup_gather(m->cgroup);
 		hull_cgroup_settle(m->cgroup);
 	}
+	if (m->guaranteed_cpus != 0u)
+		hull_cgroup_io_off();
 	pthread_mutex_unlock(&hull_cgroup_lock);
 	m->cgroup[0] = '\0';
 }

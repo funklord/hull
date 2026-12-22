@@ -58,7 +58,7 @@ case $rootfs in
 */test/rootvm/rootfs) rm -rf -- "$rootfs" ;;
 *) printf 'rootvm: %s is not this suite'"'"'s rootfs\n' "$rootfs"; exit 1 ;;
 esac
-mkdir -p "$rootfs/bin" "$rootfs/sbin" "$rootfs/usr/sbin" "$rootfs/etc" "$rootfs/tmp" \
+mkdir -p "$rootfs/bin" "$rootfs/sbin" "$rootfs/usr/sbin" "$rootfs/etc" "$rootfs/tmp" "$rootfs/run" "$rootfs/srv/disk" \
 	"$rootfs/proc" "$rootfs/sys" "$rootfs/dev" "$rootfs/srv/mroot/proc" "$rootfs/srv/mroot/dev" \
 	"$rootfs/srv/mroot/sys" "$rootfs/srv/mroot/etc"
 place() { # FROM TO: a binary, and every library it links
@@ -263,7 +263,7 @@ printf '(machine (source "dir:/tmp/mroot") (backend chroot) (mutable overlay) (n
 printf '(machine (source "dir:/tmp/mroot") (backend chroot) (mutable overlay) (network none) (guaranteed (memory "1G")) (command "/probe" "affinity"))\n' > /tmp/gm.conf
 chown 1000:1000 /tmp/g.conf /tmp/g3.conf /tmp/gm.conf
 # No --accept: the field asks none of the user, only hull-root's listing,
-# which grants it for any plan of tester's by `*`, a field root bounds.
+# which grants it for any plan of tester's by a star, a field root bounds.
 echo "== cores unlisted"
 as /bin/hull run -f /tmp/g.conf 2>&1
 echo "status=\$?"
@@ -272,6 +272,7 @@ echo "== cores listed"
 as /bin/hull run -f /tmp/g.conf > /tmp/g.out 2>&1 &
 sleep 2
 echo "during=\$(cat /sys/fs/cgroup/cpuset.cpus.effective) \$(cat /sys/fs/cgroup/hull-1000/core-*/hull-*/memory.min 2> /dev/null)"
+echo "io=\$(grep -c ' enable=1 ' /sys/fs/cgroup/io.cost.qos) \$(head -n 1 /sys/fs/cgroup/hull-1000/io.weight) \$(head -q -n 1 /sys/fs/cgroup/hull-1000/core-*/io.weight /sys/fs/cgroup/hull-1000/core-*/hull-[0-9]*/io.weight 2> /dev/null | tr '\n' ' ')"
 for p in /proc/[0-9]*; do
 	case \$(cat \$p/comm 2> /dev/null) in
 	pasta*) echo "pasta=\$(sed -n 's/^Cpus_allowed_list:[[:space:]]*//p' \$p/status)" ;;
@@ -282,6 +283,7 @@ echo "status=\$?"
 cat /tmp/g.out
 sleep 1
 echo "after=\$(cat /sys/fs/cgroup/cpuset.cpus.effective) [\$(cat /sys/fs/cgroup/hull-1000/core-*/cpuset.cpus.exclusive 2> /dev/null | tr -d '\n')]"
+echo "ioafter=\$(grep -c ' enable=1 ' /sys/fs/cgroup/io.cost.qos) \$(head -n 1 /sys/fs/cgroup/hull-1000/io.weight) [\$(cat /run/hull-io 2> /dev/null)] \$(grep -o 'enable=[01] ctrl=[a-z]*' /sys/fs/cgroup/io.cost.qos)"
 echo "== cores too many"
 as /bin/hull run -f /tmp/g3.conf 2>&1
 echo "status=\$?"
@@ -301,7 +303,7 @@ echo "== cores root's own"
 as /opt/hull-root cpus "$cores_hash" /sys/fs/cgroup/hull-1000/rootmade < /srv/cores.plan 2>&1
 echo "status=\$?"
 rmdir /sys/fs/cgroup/other /sys/fs/cgroup/hull-1000/rootmade
-# `*` grants no field root does not bound: a bridge's tap, a device.
+# A star grants no field root does not bound: a bridge's tap, a device.
 printf 'tester * network.bridge devices.root\n' >> /etc/hull/root.conf
 echo "== star for a bridge"
 as /opt/hull-root tap "$star_hash" < /srv/star.plan 2>&1
@@ -310,6 +312,8 @@ echo "status=\$?"
 # partition of its own.
 printf '(machine (source "dir:/tmp/mroot") (backend vm) (mutable overlay) (network none) (memory "256M") (guaranteed (cpus 2) (memory "256M")) (command "/probe" "sleep" "6" "say" "slept"))\n' > /tmp/gv.conf
 chown 1000:1000 /tmp/gv.conf
+# The host's owner's own io.cost, on before: left on after.
+echo "\$(cat /sys/block/vd*/dev | head -n 1) enable=1" > /sys/fs/cgroup/io.cost.qos
 echo "== vm cores"
 as /bin/hull run -f /tmp/gv.conf > /tmp/gv.out 2>&1 &
 sleep 4
@@ -324,12 +328,18 @@ echo "status=\$?"
 cat /tmp/gv.out
 sleep 1
 echo "vmafter=\$(cat /sys/fs/cgroup/cpuset.cpus.effective)"
+echo "vmio=\$(grep -c ' enable=1 ' /sys/fs/cgroup/io.cost.qos) [\$(cat /run/hull-io 2> /dev/null)]"
 echo "== log"
 cat /var/log/hull/root.log
 EOF
 
 # The host's qemu firmware and kernel, read-only, for the vm nested in it.
-printf '(machine (source "dir:./rootfs") (backend vm) (mutable overlay) (memory "2G") (cpus 4) (security (no_new_privs false)) (volumes (volume (host "/usr/share/qemu") (guest "/usr/share/qemu") (mode ro)) (volume (host "/usr/share/seabios") (guest "/usr/share/seabios") (mode ro)) (volume (host "/boot") (guest "/boot") (mode ro))) (command "/bin/sh" "/srv/run.sh"))\n' \
+# A disk of its own, for io.cost to price: the vm's root is shared, not
+# a block device.
+rm -f -- "$root/io.img"
+truncate -s 32M "$root/io.img" && /sbin/mkfs.ext4 -q -F "$root/io.img" ||
+	{ printf 'rootvm: no ext4 image could be made for the I/O case\n'; exit 1; }
+printf '(machine (source "dir:./rootfs") (backend vm) (mutable overlay) (memory "2G") (cpus 4) (security (no_new_privs false)) (volumes (volume (block "./io.img") (guest "/srv/disk") (mode rw)) (volume (host "/usr/share/qemu") (guest "/usr/share/qemu") (mode ro)) (volume (host "/usr/share/seabios") (guest "/usr/share/seabios") (mode ro)) (volume (host "/boot") (guest "/boot") (mode ro))) (command "/bin/sh" "/srv/run.sh"))\n' \
 	> "$root/vm.conf"
 out=$(cd / && timeout -k 2 400 "$hull" run -f "$root/vm.conf" 2>&1)
 got=$?
@@ -434,6 +444,14 @@ printf '%s\n' "$out" | grep -qx 'init=0' &&
 	[ "$(printf '%s\n' "$glisted" | grep -cx 'affinity=2,3')" = 2 ] &&
 	printf '%s\n' "$glisted" | grep -qx 'after=0-3 \[\]' ||
 	fail "a machine was not given its guaranteed CPUs alone, or they were not given back" "$out"
+# Its I/O while it ran: io.cost on the vm's one disk, the user's cgroup,
+# the core's and the machine's weighted 10000; and after, io.cost off, the
+# user's weight 100 again, the disk's QoS the kernel's again, and nothing
+# left in hull's record.
+cases=$((cases + 1))
+printf '%s\n' "$glisted" | grep -qx 'io=1 default 10000 default 10000 default 10000 ' &&
+	printf '%s\n' "$out" | grep -qx 'ioafter=0 default 100 \[\] enable=0 ctrl=auto' ||
+	fail "a guaranteed machine's I/O was not weighted with io.cost on, or it was not put back" "$(printf '%s\n' "$out" | grep '^io')"
 cases=$((cases + 1))
 printf '%s\n' "$out" | sed -n '/^== cores too many/,/^status=/p' | grep -q 'more than the 2 CPUs' &&
 	printf '%s\n' "$out" | sed -n '/^== cores too many/,/^status=/p' | grep -qx 'status=125' &&
@@ -451,8 +469,9 @@ printf '%s\n' "$vmcores" | grep -qx 'vmduring=0-1 268435456' &&
 	printf '%s\n' "$vmcores" | grep -qx 'qemu=2-3' &&
 	printf '%s\n' "$vmcores" | grep -qx 'slept' &&
 	printf '%s\n' "$vmcores" | grep -qx 'status=0' &&
-	printf '%s\n' "$vmcores" | grep -qx 'vmafter=0-3' ||
-	fail "a vm was not given its guaranteed CPUs and memory, or they were not given back" "$vmcores"
+	printf '%s\n' "$vmcores" | grep -qx 'vmafter=0-3' &&
+	printf '%s\n' "$out" | grep -qx 'vmio=1 \[\]' ||
+	fail "a vm was not given its guaranteed CPUs and memory, or they were not given back, or the owner's io.cost was taken" "$vmcores"
 # The log: every grant and refusal it acted on, the bridge with its
 # machine; a refusal for another plan's bytes or another's process comes
 # before the listing is read, and is not a line.
@@ -465,12 +484,14 @@ printf '%s\n' "$log" | grep -q " start $token refused network.bridge\$" &&
 	printf '%s\n' "$log" | grep -q " tap $vtoken granted network.bridge\$" &&
 	printf '%s\n' "$log" | grep -Eq " device $dtoken granted devices.root name=[0-9]+-[0-9]+\$" &&
 	printf '%s\n' "$log" | grep -Eq " cpus sha256:[0-9a-f]{64} refused guaranteed.cpus cgroup=" &&
-	printf '%s\n' "$log" | grep -Eq " cpus sha256:[0-9a-f]{64} granted guaranteed.cpus cgroup=/sys/fs/cgroup/hull-1000/core-[0-9]+/hull-[0-9]+\$" ||
+	printf '%s\n' "$log" | grep -Eq " cpus sha256:[0-9a-f]{64} granted guaranteed.cpus cgroup=/sys/fs/cgroup/hull-1000/core-[0-9]+/hull-[0-9]+\$" &&
+	printf '%s\n' "$log" | grep -q " io off granted\$" ||
 	fail "the audit log is not what was granted and refused" "$log"
 
 case $rootfs in
 */test/rootvm/rootfs) rm -rf -- "$rootfs" ;;
 esac
+rm -f -- "$root/io.img"
 
 printf 'rootvm: %u cases, %u failed\n' "$cases" "$failures"
 [ "$failures" -eq 0 ]

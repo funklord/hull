@@ -36,7 +36,15 @@
  *                                   until it goes; the kernel lets only
  *                                   root make one below a cgroup that is
  *                                   not one already; HASH may be `-`,
- *                                   the plan's own, worked out here
+ *                                   the plan's own, worked out here;
+ *                                   and the I/O half, io.cost on the
+ *                                   host's disks and the user's cgroup
+ *                                   weighted above the rest, while
+ *                                   any machine of theirs is guaranteed
+ *   hull-root io off                that I/O half back as it was found
+ *                                   where no guaranteed machine is left:
+ *                                   anybody may ask, since it only ever
+ *                                   comes to what the cgroups say
  *
  * Installed setuid root by `make install-root` and by nothing else; a host
  * without it has no root mode. It does the least root has to: it reads the
@@ -69,6 +77,8 @@
  */
 
 #define _GNU_SOURCE
+
+#include "iocost.h"
 
 #include <errno.h>
 #include <fcntl.h>
@@ -819,6 +829,11 @@ static int cpus(const uint8_t *plan, size_t length, size_t machine, const char *
 		return fail("the kernel took no partition", text);
 	}
 	close(dir);
+	/* The I/O half: a note where it cannot be had, the CPUs and memory
+	 * standing without it. */
+	snprintf(top, sizeof top, "/sys/fs/cgroup/hull-%u", (unsigned)uid);
+	if ((at = hull_iocost_on(top)) != NULL)
+		fprintf(stderr, "hull-root: %s\n", at);
 	return 0;
 }
 
@@ -836,6 +851,7 @@ int main(int argc, char **argv)
 	int             tapping = strcmp(op, "tap") == 0;
 	int             deviced = strcmp(op, "device") == 0;
 	int             partitioned = strcmp(op, "cpus") == 0;
+	int             io_off = strcmp(op, "io") == 0 && argc == 3 && strcmp(argv[2], "off") == 0;
 	int             planned = bridging || tapping || deviced || partitioned;  /* an op that acts, on its plan */
 	char           *bridge_field[] = { (char *)"network.bridge" };
 	char           *device_field[] = { (char *)"devices.root" };
@@ -857,13 +873,13 @@ int main(int argc, char **argv)
 	int             at;
 
 	if (argc < 3 || (strcmp(op, "start") != 0 && strcmp(op, "exec") != 0 &&
-	                 strcmp(op, "stop") != 0 && !planned) ||
+	                 strcmp(op, "stop") != 0 && !planned && !io_off) ||
 	    ((strcmp(op, "exec") == 0 || strcmp(op, "stop") == 0 || tapping) && argc != 3) ||
 	    ((bridging || deviced || partitioned) && argc != 4) || argc > 3 + MAX_FIELDS)
 		return fail("usage", "hull-root start HASH FIELD... | exec HASH | stop HASH | "
 		            "bridge HASH PID < PLAN | tap HASH < PLAN | device HASH NAME < PLAN | "
-		            "cpus HASH CGROUP < PLAN");
-	if (!is_hash(argv[2]) && !(partitioned && strcmp(argv[2], "-") == 0))
+		            "cpus HASH CGROUP < PLAN | io off");
+	if (!io_off && !is_hash(argv[2]) && !(partitioned && strcmp(argv[2], "-") == 0))
 		return fail("not a plan's hash", argv[2]);
 	if (bridging) {
 		char *end;
@@ -887,6 +903,9 @@ int main(int argc, char **argv)
 			return fail("not a cgroup's path", argv[3]);
 		fields      = cpus_field;
 		field_count = 1;
+	} else if (io_off) {
+		fields      = NULL;
+		field_count = 0;
 	} else {
 		for (int i = 3; i < argc; i++)
 			if (!is_field(argv[i]))
@@ -929,7 +948,8 @@ int main(int argc, char **argv)
 		return fail(conf_path, strerror(errno));
 	if (setuid_run && (why = roots_alone(conf, conf_path)) != NULL)
 		return fail(conf_path, why);
-	verdict = listed(conf, user, argv[2], fields, field_count);
+	/* Off is anybody's to ask: it comes only to what the cgroups say. */
+	verdict = io_off ? 0 : listed(conf, user, argv[2], fields, field_count);
 	close(conf);
 	if (verdict == 1)
 		return fail(conf_path, "it cannot be read whole");
@@ -972,13 +992,17 @@ int main(int argc, char **argv)
 		fputc('\n', stderr);
 		return 77;
 	}
-	if (!planned)
+	if (!planned && !io_off)
 		return 0;
 	/* Root's part, wholly root's: its own ids and no environment of the
 	 * caller's for the tools it runs. */
 	if (setuid_run && (setresgid(0, 0, 0) != 0 || setresuid(0, 0, 0) != 0 || clearenv() != 0 ||
 	                   setenv("PATH", "/usr/sbin:/usr/bin:/sbin:/bin", 1) != 0))
 		return fail("root's own ids and environment cannot be had", strerror(errno));
+	if (io_off) {
+		hull_iocost_off();
+		return 0;
+	}
 	if (deviced)
 		return devices(plan, plan_length, machine, argv[3], uid, gid);
 	if (partitioned)

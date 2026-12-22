@@ -291,10 +291,14 @@ where nothing else is available, since it needs only user namespaces.
   installed setuid by `make install-root`, gives them where
   `/etc/hull/root.conf` says `ann * guaranteed.cpus`; the memory needs
   no root. A pool of them, `(pools (quiet (guaranteed true)))`, queues
-  runs for the reserved cores. Measured on a loaded host: a guaranteed
+  runs for the reserved cores. While one runs, the kernel's `io.cost`
+  is on for the host's disks with the machine weighted above the rest,
+  and off again after it. Measured on a loaded host: a guaranteed
   machine's 1 ms wakes stayed under 100 us late at the 99th percentile
-  where an ordinary one's went to 4 ms. On chroot, and on a vm, where qemu and its
-  network are what is given them.
+  where an ordinary one's went to 4 ms, and beside a neighbour flooding
+  the disk it kept 100 of its 390 reads a second where an ordinary one
+  kept 7 to 14 of as many. On chroot, and on a vm, where qemu and its network are what is
+  given them.
 - Nested namespaces work inside it: `unshare -rn` and rootless tools run
   in a machine.
 - A foreign architecture's tree, `(arch arm64)` (or arm, riscv64,

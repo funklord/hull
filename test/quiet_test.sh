@@ -130,6 +130,85 @@ $profile: A $al, B $bl"
 	[ -n "$p_al" ] && [ "$p_al" -lt 1000 ] ||
 		fail "under $profile the guaranteed machine's wakes were a millisecond late or more" "$said"
 done
+# The disk: the same two machines' 4 KiB reads past the page cache at
+# random places in one 2 GiB file, more than a disk controller's cache
+# holds, so that the reads are the disk's own; one at a time for 10 s,
+# quiet and while four writers outside hull, in the test's own cgroup,
+# write 1 MiB at a time past the page cache to the same disk. Each
+# measurement waits 30 s first for what a controller took into its cache
+# to reach the disks. A guaranteed machine has io.cost on the host's disks
+# while it runs, its cgroups weighted above the rest and reads' latency
+# its target: under the flood it must keep twice the share of its quiet
+# reads B keeps of its; and io.cost is as it was before once it has gone.
+# The control: the flood must cost B four fifths of its reads, or it was
+# no load on this disk. Not unaffected: on dl180g6-01, 2026-12-22, A kept
+# 37 to 108 of 360 to 480 reads a second, B 7 to 15 of 160 to 2700, the
+# controller's cache and a NAS's own service in the root cgroup being out
+# of io.cost's reach (project.md section 4.10). Quiet, A's reads are not
+# held to B's: a read the controller's cache answers, io.cost prices as
+# one from the disks. Where the host's cgroups have no io.cost, said and
+# skipped. The writers are bounded by `timeout`, 512 MiB each, round again.
+mkdir -p "$dir/io"
+dconf() { # NAME LIMITS
+	printf '(machine (source "dir:/") (backend chroot) (hostname "%s") (network none) (security (readonly_root true)) (volumes (volume (host "%s") (guest "%s") (mode ro))) %s (command "%s" "disk" "%s/read.dat" "10"))\n' \
+		"$1" "$dir/io" "$dir/io" "$2" "$probe" "$dir/io" > "$dir/$1.conf"
+}
+dconf da '(pool "quiet") (guaranteed (cpus 2) (memory "256M"))'
+dconf db '(cpus 2)'
+disk() { # NAME [flood]: its disk line, or the run's whole output, and cost=
+	sleep 30
+	pids=""
+	if [ "${2:-}" = flood ]; then
+		for i in 1 2 3 4; do
+			timeout -k 1 14 "$probe" flood "$dir/io/f$i.dat" 13000 > /dev/null 2>&1 &
+			pids="$pids $!"
+		done
+		sleep 2
+	fi
+	(sleep 4; { grep -c ' enable=1 ' /sys/fs/cgroup/io.cost.qos; grep -o ' cost.vrate=[0-9.]*' /sys/fs/cgroup/io.stat; } 2> /dev/null | tr -d '\n' > "$dir/io/during") &
+	looked=$!
+	out=$(cd / && timeout -k 2 60 "$hull" run -f "$dir/$1.conf" 2>&1)
+	wait $looked
+	# shellcheck disable=SC2086 # the writers, each its own word
+	[ -z "$pids" ] || { kill $pids 2> /dev/null; wait $pids 2> /dev/null; }
+	printf '%s\n' "$out" | grep '^disk=' || printf '%s\n' "$out"
+	printf 'cost=%s\n' "$(cat "$dir/io/during")"
+}
+reads() { sed -n 's/^disk=reads \([0-9]*\)\/s.*/\1/p'; }
+if [ ! -e /sys/fs/cgroup/io.cost.qos ]; then
+	printf 'quiet: disk skipped: this kernel has no io.cost\n'
+else
+	before=$(grep -c ' enable=1 ' /sys/fs/cgroup/io.cost.qos)
+	timeout 120 dd if=/dev/zero of="$dir/io/read.dat" bs=1M count=2048 oflag=direct status=none
+	dq_a=$(disk da)
+	dq_b=$(disk db)
+	df_a=$(disk da flood)
+	df_b=$(disk db flood)
+	after=$(grep -c ' enable=1 ' /sys/fs/cgroup/io.cost.qos)
+	for line in "quiet   A $dq_a" "quiet   B $dq_b" "flood   A $df_a" "flood   B $df_b"; do
+		printf 'quiet: disk %s\n' "$(printf '%s' "$line" | tr '\n' ' ')"
+	done
+	printf 'quiet: disk io.cost on %s disks before, %s after\n' "$before" "$after"
+	said="quiet: A $dq_a, B $dq_b
+flood: A $df_a, B $df_b
+io.cost on $before disks before, $after after"
+	r_aq=$(printf '%s\n' "$dq_a" | reads)
+	r_bq=$(printf '%s\n' "$dq_b" | reads)
+	r_af=$(printf '%s\n' "$df_a" | reads)
+	r_bf=$(printf '%s\n' "$df_b" | reads)
+	cases=$((cases + 1))
+	printf '%s\n' "$dq_a" | grep -q '^cost=[1-9]' && printf '%s\n' "$df_a" | grep -q '^cost=[1-9]' &&
+		printf '%s\n' "$dq_b" | grep -qx "cost=$before" && [ "$after" = "$before" ] ||
+		fail "io.cost was not on while the guaranteed machine ran, or not as before after it" "$said"
+	cases=$((cases + 1))
+	[ -n "$r_aq" ] && [ -n "$r_af" ] && [ -n "$r_bq" ] && [ -n "$r_bf" ] &&
+		[ $((r_af * r_bq)) -ge $((2 * r_bf * r_aq)) ] ||
+		fail "under the flood the guaranteed machine kept less than twice the share of its reads the other kept" "$said"
+	cases=$((cases + 1))
+	[ -n "$r_bq" ] && [ -n "$r_bf" ] && [ $((r_bf * 5)) -lt "$r_bq" ] ||
+		fail "the flood did not cost the unguaranteed machine four fifths of its reads, so it measured nothing" "$said"
+	rm -f -- "$dir/io/read.dat" "$dir/io/f1.dat" "$dir/io/f2.dat" "$dir/io/f3.dat" "$dir/io/f4.dat" "$dir/io/during"
+fi
 # The pool: a run asking no guaranteed CPUs refused there; two asking
 # the whole ceiling each, started together, one after the other, the
 # second waiting for the first's CPUs and given the same.
