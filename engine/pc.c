@@ -6801,9 +6801,11 @@ static const hull_cap_entry entries[] = {
 	  "machine's network, and an ESP32's or C3's WPA3 by SAE (security wpa3 or transition); nothing is sent by "
 	  "radio, and frames are not encrypted", NULL },
 	{ "pc.lora.path", HULL_SUP_EMULATED,
-	  "an SX1276 LoRa radio on a Heltec WiFi LoRa 32 or a TTGO LoRa32, on the named air with "
-	  "every other radio on it: no range, loss or collisions, its time on air kept, DIO0 read or "
-	  "interrupting; on Espressif's qemu built with hull's patch (make esp-qemu-lora)", NULL },
+	  "an SX1276 LoRa radio on a Heltec WiFi LoRa 32, a TTGO LoRa32 or a LilyGO T3-S3, or an SX1262 "
+	  "on a Heltec V3, on the named air with every other radio on it: heard by the distance where "
+	  "hull air NAME place puts the boards, lost below the receiver's sensitivity, its RSSI and SNR "
+	  "as heard; no collisions; its time on air kept, DIO0 read or interrupting; on Espressif's qemu "
+	  "built with hull's patch (make esp-qemu-lora)", NULL },
 	{ "pc.boot_key", HULL_SUP_NATIVE,
 	  "Enter pressed by qemu's monitor once a second for the seconds given, from the start", NULL },
 	{ "pc.state.path", HULL_SUP_NATIVE,
