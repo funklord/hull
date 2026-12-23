@@ -12641,7 +12641,7 @@ index 1879b5c..e6a9d27 100644
      sysbus_init_mmio(sbd, &s->iomem);
  }
 diff --git a/hw/misc/esp32c3_rtc_cntl.c b/hw/misc/esp32c3_rtc_cntl.c
-index 14c045c..09b1386 100644
+index 14c045c..3039172 100644
 --- a/hw/misc/esp32c3_rtc_cntl.c
 +++ b/hw/misc/esp32c3_rtc_cntl.c
 @@ -17,6 +17,8 @@
@@ -12653,7 +12653,7 @@ index 14c045c..09b1386 100644
  
  
  #define RTCCNTL_DEBUG     0
-@@ -36,11 +38,216 @@ static void esp32c3_reset_request(void *opaque, int n, int level)
+@@ -36,11 +38,223 @@ static void esp32c3_reset_request(void *opaque, int n, int level)
  }
  
  
@@ -12718,6 +12718,7 @@ index 14c045c..09b1386 100644
 +            esp_timg_set_asleep(s->timg[i], asleep);
 +        }
 +    }
++    esp_systimer_set_asleep(s->systimer, asleep);
 +}
 +
 +/* Asleep: woken by what asks for it, or a look again when the alarm is due. */
@@ -12773,6 +12774,12 @@ index 14c045c..09b1386 100644
 +static bool rtc_read(ESP32C3RtcCntlState *s, hwaddr addr, uint64_t *value)
 +{
 +    switch (addr) {
++    case RTC_TIME_UPDATE:
++        /* TIME_VALID, bit 30: the count is latched as the update is
++         * written, so valid at once; ESP-IDF waits for it, rtc_time_get,
++         * and hal9001 a million reads, seconds of them under TCG. */
++        *value = BIT(30);
++        return true;
 +    case RTC_SLP_TIMER0:
 +    case RTC_SLP_TIMER1:
 +        *value = s->slp_timer[(addr - RTC_SLP_TIMER0) / 4];
@@ -12870,7 +12877,7 @@ index 14c045c..09b1386 100644
      switch(addr) {
          case A_RTC_CNTL_RTC_OPTIONS0:
              r = s->options0;
-@@ -79,6 +286,9 @@ static void esp32c3_rtc_cntl_write(void* opaque, hwaddr addr, uint64_t value, un
+@@ -79,6 +293,9 @@ static void esp32c3_rtc_cntl_write(void* opaque, hwaddr addr, uint64_t value, un
      ESP32C3RtcCntlState *s = ESP32C3_RTC_CNTL(opaque);
      const uint32_t c_value = value;
  
@@ -12880,7 +12887,7 @@ index 14c045c..09b1386 100644
      switch(addr) {
          case A_RTC_CNTL_RTC_OPTIONS0:
              CLEAR_BIT(value, R_RTC_CNTL_RTC_OPTIONS0_SW_SYS_RST_SHIFT);
-@@ -129,7 +339,11 @@ static void esp32c3_rtc_cntl_reset_hold(Object *obj, ResetType type)
+@@ -129,7 +346,11 @@ static void esp32c3_rtc_cntl_reset_hold(Object *obj, ResetType type)
      ESP32C3RtcCntlState *s = ESP32C3_RTC_CNTL(obj);
      s->options0 = 0;
  
@@ -12892,7 +12899,7 @@ index 14c045c..09b1386 100644
          s->reason = ESP32C3_POWERON_RESET;
          first_boot = false;
      }
-@@ -154,6 +368,9 @@ static void esp32c3_rtc_cntl_init(Object *obj)
+@@ -154,6 +375,9 @@ static void esp32c3_rtc_cntl_init(Object *obj)
      memory_region_init_io(&s->iomem, obj, &esp_rtc_cntl_ops, s,
                            TYPE_ESP32C3_RTC_CNTL, ESP32C3_RTC_CNTL_IO_SIZE);
      sysbus_init_mmio(sbd, &s->iomem);
@@ -13623,7 +13630,7 @@ index c6bbc3d..a038c1c 100644
  
  static void i2c_ana_write_value(ESP32C6I2cAnaMstState *s, uint32_t ctrl)
 diff --git a/hw/misc/esp32c6_lp.c b/hw/misc/esp32c6_lp.c
-index 5e70bcb..a1ab8f8 100644
+index 5e70bcb..9958a65 100644
 --- a/hw/misc/esp32c6_lp.c
 +++ b/hw/misc/esp32c6_lp.c
 @@ -15,6 +15,7 @@
@@ -13658,7 +13665,7 @@ index 5e70bcb..a1ab8f8 100644
  static void esp32c6_lp_reset_request(void *opaque, int n, int level)
  {
      ESP32C6LpState *s = ESP32C6_LP(opaque);
-@@ -58,10 +53,203 @@ static void esp32c6_lp_reset_request(void *opaque, int n, int level)
+@@ -58,10 +53,204 @@ static void esp32c6_lp_reset_request(void *opaque, int n, int level)
      }
  }
  
@@ -13724,6 +13731,7 @@ index 5e70bcb..a1ab8f8 100644
 +            esp_timg_set_asleep(s->timg[i], asleep);
 +        }
 +    }
++    esp_systimer_set_asleep(s->systimer, asleep);
 +}
 +
 +/* Asleep: woken by what asks for it, or a look again when the alarm is due. */
@@ -13862,7 +13870,7 @@ index 5e70bcb..a1ab8f8 100644
      switch (addr) {
      case A_LP_CLKRST_RESET_CAUSE:
          return s->reset_reason;
-@@ -90,11 +278,20 @@ static void esp32c6_lp_write(void *opaque, hwaddr addr, uint64_t value,
+@@ -90,11 +279,20 @@ static void esp32c6_lp_write(void *opaque, hwaddr addr, uint64_t value,
  {
      ESP32C6LpState *s = ESP32C6_LP(opaque);
  
@@ -13885,7 +13893,7 @@ index 5e70bcb..a1ab8f8 100644
          }
          break;
  
-@@ -123,6 +320,9 @@ static void esp32c6_lp_reset_hold(Object *obj, ResetType type)
+@@ -123,6 +321,9 @@ static void esp32c6_lp_reset_hold(Object *obj, ResetType type)
      static bool first_boot = true;
      ESP32C6LpState *s = ESP32C6_LP(obj);
  
@@ -13895,7 +13903,7 @@ index 5e70bcb..a1ab8f8 100644
      if (first_boot) {
          s->reset_reason = ESP32C6_CHIP_POWER_ON;
          /* Value expected by IDF early-boot code */
-@@ -144,6 +344,9 @@ static void esp32c6_lp_init(Object *obj)
+@@ -144,6 +345,9 @@ static void esp32c6_lp_init(Object *obj)
      sysbus_init_mmio(sbd, &s->iomem);
      qdev_init_gpio_in(DEVICE(s), esp32c6_lp_reset_request, ESP32C6_RESET_REASON_MAX);
      qdev_init_gpio_out_named(DEVICE(s), &s->cpu_reset, ESP32C6_LP_RESET_GPIO, 1);
@@ -14778,10 +14786,10 @@ index c4fed3d..cffeedd 100644
  };
  
 diff --git a/hw/misc/esp32s3_rtc_cntl.c b/hw/misc/esp32s3_rtc_cntl.c
-index 76076c7..8c701cb 100644
+index 76076c7..0910d92 100644
 --- a/hw/misc/esp32s3_rtc_cntl.c
 +++ b/hw/misc/esp32s3_rtc_cntl.c
-@@ -20,14 +20,256 @@
+@@ -20,14 +20,257 @@
  #include "hw/qdev-properties.h"
  #include "hw/misc/esp32s3_reg.h"
  #include "hw/misc/esp32s3_rtc_cntl.h"
@@ -14856,6 +14864,7 @@ index 76076c7..8c701cb 100644
 +            esp_timg_set_asleep(s->timg[i], asleep);
 +        }
 +    }
++    esp_systimer_set_asleep(s->systimer, asleep);
 +    esp32s3_rtc_update_cpu_stall(s);
 +}
 +
@@ -15038,7 +15047,7 @@ index 76076c7..8c701cb 100644
      switch (addr) {
      case A_RTC_CNTL_OPTIONS0:
          r = s->options0_reg;
-@@ -80,6 +322,10 @@ static void esp32s3_rtc_cntl_write(void *opaque, hwaddr addr, uint64_t value,
+@@ -80,6 +323,10 @@ static void esp32s3_rtc_cntl_write(void *opaque, hwaddr addr, uint64_t value,
                                   unsigned int size)
  {
      Esp32s3RtcCntlState *s = ESP32S3_RTC_CNTL(opaque);
@@ -15049,7 +15058,7 @@ index 76076c7..8c701cb 100644
      switch (addr) {
      case A_RTC_CNTL_OPTIONS0:
          if (value & R_RTC_CNTL_OPTIONS0_SW_SYS_RESET_MASK) {
-@@ -104,9 +350,8 @@ static void esp32s3_rtc_cntl_write(void *opaque, hwaddr addr, uint64_t value,
+@@ -104,9 +351,8 @@ static void esp32s3_rtc_cntl_write(void *opaque, hwaddr addr, uint64_t value,
  
      case A_RTC_CNTL_TIME_UPDATE:
          if (value & R_RTC_CNTL_TIME_UPDATE_UPDATE_MASK) {
@@ -15061,7 +15070,7 @@ index 76076c7..8c701cb 100644
          }
          break;
  
-@@ -155,8 +400,8 @@ static void esp32s3_rtc_update_cpu_stall(Esp32s3RtcCntlState* s)
+@@ -155,8 +401,8 @@ static void esp32s3_rtc_update_cpu_stall(Esp32s3RtcCntlState* s)
  
      const uint32_t stall_magic_val = 0x86;
  
@@ -15072,7 +15081,7 @@ index 76076c7..8c701cb 100644
  
      qemu_set_irq(s->cpu_stall_req[0], s->cpu_stall_state[0]);
      qemu_set_irq(s->cpu_stall_req[1], s->cpu_stall_state[1]);
-@@ -164,7 +409,9 @@ static void esp32s3_rtc_update_cpu_stall(Esp32s3RtcCntlState* s)
+@@ -164,7 +410,9 @@ static void esp32s3_rtc_update_cpu_stall(Esp32s3RtcCntlState* s)
  
  static void esp32s3_rtc_update_clk(Esp32s3RtcCntlState* s)
  {
@@ -15083,7 +15092,7 @@ index 76076c7..8c701cb 100644
      const uint32_t fastclk_freq[] = {s->xtal_apb_freq / 4, 8000000};
      s->rtc_slowclk_freq = slowclk_freq[s->rtc_slowclk];
      s->rtc_fastclk_freq = fastclk_freq[s->rtc_fastclk];
-@@ -181,7 +428,12 @@ static void esp32s3_rtc_cntl_reset_hold(Object *obj, ResetType type)
+@@ -181,7 +429,12 @@ static void esp32s3_rtc_cntl_reset_hold(Object *obj, ResetType type)
  {
      Esp32s3RtcCntlState *s = ESP32S3_RTC_CNTL(obj);
  
@@ -15097,7 +15106,7 @@ index 76076c7..8c701cb 100644
  }
  
  static void esp32s3_rtc_cntl_realize(DeviceState *dev, Error **errp)
-@@ -196,7 +448,11 @@ static void esp32s3_rtc_cntl_init(Object *obj)
+@@ -196,7 +449,11 @@ static void esp32s3_rtc_cntl_init(Object *obj)
      memory_region_init_io(&s->iomem, obj, &esp32s3_rtc_cntl_ops, s,
                            TYPE_ESP32S3_RTC_CNTL, ESP32S3_RTC_CNTL_SIZE);
      sysbus_init_mmio(sbd, &s->iomem);
@@ -18930,7 +18939,7 @@ index f0ddccb..3741ab7 100644
      select UNIMP
  
 diff --git a/hw/riscv/esp32c3.c b/hw/riscv/esp32c3.c
-index f3a824c..68cc1ad 100644
+index f3a824c..e3e3ed7 100644
 --- a/hw/riscv/esp32c3.c
 +++ b/hw/riscv/esp32c3.c
 @@ -8,6 +8,7 @@
@@ -19002,7 +19011,7 @@ index f3a824c..68cc1ad 100644
  #if ESP32C3_IO_WARNING
          warn_report("[ESP32-C3] Unsupported write $%08lx = %08lx\n", ESP32C3_IO_START_ADDR + addr, value);
  #endif
-@@ -184,6 +209,21 @@ static const MemoryRegionOps esp32c3_io_ops = {
+@@ -184,6 +209,24 @@ static const MemoryRegionOps esp32c3_io_ops = {
  };
  
  
@@ -19016,15 +19025,18 @@ index f3a824c..68cc1ad 100644
 +
 +static void esp32c3_asleep(void *opaque, int n, int level)
 +{
-+    if (ESP_CPU(opaque)->stalled != (level != 0)) {
-+        async_run_on_cpu(CPU(opaque), esp32c3_asleep_apply, RUN_ON_CPU_HOST_INT(level != 0));
-+    }
++    /* Every change, in its order, not only one that differs from what the
++     * CPU has applied: a wake already due as the sleep is asked for drops
++     * asleep within the same write that raised it, before the CPU took the
++     * first, and comparing with `stalled` lost the release -- the CPU
++     * stopped for good (hal9001, light sleep with its pin already high). */
++    async_run_on_cpu(CPU(opaque), esp32c3_asleep_apply, RUN_ON_CPU_HOST_INT(level != 0));
 +}
 +
  /**
   * @brief Callback invoked when SoC's ESP32C3_RESET_GPIO_NAME pin is toggled
   */
-@@ -323,6 +363,29 @@ static void esp32c3_load_firmware(MachineState *machine)
+@@ -323,6 +366,29 @@ static void esp32c3_load_firmware(MachineState *machine)
  }
  
  
@@ -19054,7 +19066,7 @@ index f3a824c..68cc1ad 100644
  static void esp32c3_machine_init(MachineState *machine)
  {
      /* First thing to do is to check if a drive format and a file ahve been passed through the command line.
-@@ -379,6 +442,8 @@ static void esp32c3_machine_init(MachineState *machine)
+@@ -379,6 +445,8 @@ static void esp32c3_machine_init(MachineState *machine)
      MemoryRegion *rtcram = g_new(MemoryRegion, 1);
      memory_region_init_ram(rtcram, NULL, "esp32c3.rtcram", memmap[ESP32C3_MEMREGION_RTCFAST].size, &error_fatal);
      memory_region_add_subregion(sys_mem, memmap[ESP32C3_MEMREGION_RTCFAST].base, rtcram);
@@ -19063,7 +19075,7 @@ index f3a824c..68cc1ad 100644
  
      esp32c3_load_firmware(machine);
  
-@@ -395,6 +460,7 @@ static void esp32c3_machine_init(MachineState *machine)
+@@ -395,6 +463,7 @@ static void esp32c3_machine_init(MachineState *machine)
  
      /* Initialize the main I/O of the CPU that waits for "reset" requests */
      qdev_init_gpio_in_named(DEVICE(&ms->soc), esp32c3_reset_request, ESP32C3_RESET_GPIO_NAME, 1);
@@ -19071,7 +19083,7 @@ index f3a824c..68cc1ad 100644
  
      /* Initialize the I/O peripherals */
      for (int i = 0; i < ESP32C3_UART_COUNT; ++i) {
-@@ -427,6 +493,13 @@ static void esp32c3_machine_init(MachineState *machine)
+@@ -427,6 +496,13 @@ static void esp32c3_machine_init(MachineState *machine)
      object_initialize_child(OBJECT(machine), "jtag", &ms->jtag, TYPE_ESP32C3_JTAG);
      object_initialize_child(OBJECT(machine), "rgb", &ms->rgb, TYPE_ESP_RGB);
      object_initialize_child(OBJECT(machine), "twai", &ms->twai, TYPE_ESP32C3_TWAI);
@@ -19085,7 +19097,7 @@ index f3a824c..68cc1ad 100644
  
      /* Realize all the I/O peripherals we depend on */
  
-@@ -463,6 +536,7 @@ static void esp32c3_machine_init(MachineState *machine)
+@@ -463,6 +539,7 @@ static void esp32c3_machine_init(MachineState *machine)
          sysbus_realize(SYS_BUS_DEVICE(&ms->rtccntl), &error_fatal);
          MemoryRegion *mr = sysbus_mmio_get_region(SYS_BUS_DEVICE(&ms->rtccntl), 0);
          memory_region_add_subregion_overlap(sys_mem, DR_REG_RTCCNTL_BASE, mr, 0);
@@ -19093,7 +19105,7 @@ index f3a824c..68cc1ad 100644
          /* Connect CNTL's reset-request GPIO to the SoC's reset GPIO */
          qdev_connect_gpio_out_named(DEVICE(&ms->rtccntl), ESP32C3_RTC_CPU_RESET_GPIO, 0,
                                      qdev_get_gpio_in_named(DEVICE(&ms->soc), ESP32C3_RESET_GPIO_NAME, 0));
-@@ -490,9 +564,20 @@ static void esp32c3_machine_init(MachineState *machine)
+@@ -490,9 +567,21 @@ static void esp32c3_machine_init(MachineState *machine)
  
      /* GPIO realization */
      {
@@ -19103,6 +19115,7 @@ index f3a824c..68cc1ad 100644
 +                                    qdev_get_gpio_in_named(DEVICE(&ms->soc), "asleep", 0));
 +        ms->rtccntl.timg[0] = ESP_TIMG(&ms->timg[0]);
 +        ms->rtccntl.timg[1] = ESP_TIMG(&ms->timg[1]);
++        ms->rtccntl.systimer = ESP_SYSTIMER(&ms->systimer);
 +        qdev_connect_gpio_out_named(DEVICE(&ms->gpio), "in-changed", 0,
 +                                    qdev_get_gpio_in_named(DEVICE(&ms->rtccntl), "pins-changed", 0));
          sysbus_realize(SYS_BUS_DEVICE(&ms->gpio), &error_fatal);
@@ -19114,7 +19127,7 @@ index f3a824c..68cc1ad 100644
      }
  
      /* (Extmem) Cache realization */
-@@ -586,6 +671,25 @@ static void esp32c3_machine_init(MachineState *machine)
+@@ -586,6 +675,25 @@ static void esp32c3_machine_init(MachineState *machine)
  
      }
  
@@ -19140,7 +19153,7 @@ index f3a824c..68cc1ad 100644
      /* SHA realization */
      {
          ms->sha.parent.gdma = ESP_GDMA(&ms->gdma);
-@@ -659,6 +763,47 @@ static void esp32c3_machine_init(MachineState *machine)
+@@ -659,6 +767,47 @@ static void esp32c3_machine_init(MachineState *machine)
      memory_region_add_subregion_overlap(sys_mem, DR_REG_TWAI_BASE, twai_mr, 0);
      sysbus_connect_irq(SYS_BUS_DEVICE(&ms->twai), 0,
                         qdev_get_gpio_in(DEVICE(&ms->intmatrix), ETS_TWAI_INTR_SOURCE));
@@ -19287,7 +19300,7 @@ index a3346cf..6e5f4d3 100644
      s->levels = 0;
      for (int i = 0 ; i < ESP32C3_SYSTEM_CPU_INTR_COUNT; i++) {
 diff --git a/hw/riscv/esp32c6.c b/hw/riscv/esp32c6.c
-index d6b493b..0071c51 100644
+index d6b493b..debed32 100644
 --- a/hw/riscv/esp32c6.c
 +++ b/hw/riscv/esp32c6.c
 @@ -8,6 +8,7 @@
@@ -19331,7 +19344,7 @@ index d6b493b..0071c51 100644
      ESP32C6I2cAnaMstState i2c_ana_mst;
      ESP32C6ModemState modem;
  };
-@@ -120,6 +129,21 @@ static void esp32c6_reset_request(void *opaque, int n, int level)
+@@ -120,6 +129,24 @@ static void esp32c6_reset_request(void *opaque, int n, int level)
      }
  }
  
@@ -19345,15 +19358,18 @@ index d6b493b..0071c51 100644
 +
 +static void esp32c6_asleep(void *opaque, int n, int level)
 +{
-+    if (ESP_CPU(opaque)->stalled != (level != 0)) {
-+        async_run_on_cpu(CPU(opaque), esp32c6_asleep_apply, RUN_ON_CPU_HOST_INT(level != 0));
-+    }
++    /* Every change, in its order, not only one that differs from what the
++     * CPU has applied: a wake already due as the sleep is asked for drops
++     * asleep within the same write that raised it, before the CPU took the
++     * first, and comparing with `stalled` lost the release -- the CPU
++     * stopped for good (hal9001, light sleep with its pin already high). */
++    async_run_on_cpu(CPU(opaque), esp32c6_asleep_apply, RUN_ON_CPU_HOST_INT(level != 0));
 +}
 +
  static void esp32c6_init_spi_flash(Esp32C6MachineState *ms, BlockBackend *blk)
  {
      DeviceState *spi_master = DEVICE(&ms->spi1);
-@@ -236,6 +260,28 @@ static void esp32c6_load_firmware(MachineState *machine)
+@@ -236,6 +263,28 @@ static void esp32c6_load_firmware(MachineState *machine)
      }
  }
  
@@ -19382,7 +19398,7 @@ index d6b493b..0071c51 100644
  static void esp32c6_machine_init(MachineState *machine)
  {
      BlockBackend *blk = NULL;
-@@ -285,6 +331,8 @@ static void esp32c6_machine_init(MachineState *machine)
+@@ -285,6 +334,8 @@ static void esp32c6_machine_init(MachineState *machine)
      memory_region_init_ram(rtcram, NULL, "esp32c6.rtcram",
                            memmap[ESP32C6_MEMREGION_RTCFAST].size, &error_fatal);
      memory_region_add_subregion(sys_mem, memmap[ESP32C6_MEMREGION_RTCFAST].base, rtcram);
@@ -19391,7 +19407,7 @@ index d6b493b..0071c51 100644
  
      esp32c6_load_firmware(machine);
  
-@@ -295,6 +343,7 @@ static void esp32c6_machine_init(MachineState *machine)
+@@ -295,6 +346,7 @@ static void esp32c6_machine_init(MachineState *machine)
  
      qdev_init_gpio_in_named(DEVICE(&ms->soc), esp32c6_reset_request,
                             ESP32C6_RESET_GPIO_NAME, 1);
@@ -19399,7 +19415,7 @@ index d6b493b..0071c51 100644
  
      /* Initialize child objects */
      for (int i = 0; i < ESP32C6_UART_COUNT; ++i) {
-@@ -325,6 +374,7 @@ static void esp32c6_machine_init(MachineState *machine)
+@@ -325,6 +377,7 @@ static void esp32c6_machine_init(MachineState *machine)
      object_initialize_child(OBJECT(machine), "pcr", &ms->pcr, TYPE_ESP32C6_PCR);
      object_initialize_child(OBJECT(machine), "lp", &ms->lp, TYPE_ESP32C6_LP);
      object_initialize_child(OBJECT(machine), "spi_mem", &ms->spi_mem, TYPE_ESP32C6_SPI_MEM);
@@ -19407,7 +19423,7 @@ index d6b493b..0071c51 100644
      object_initialize_child(OBJECT(machine), "i2c_ana_mst", &ms->i2c_ana_mst, TYPE_ESP32C6_I2C_ANA_MST);
      object_initialize_child(OBJECT(machine), "modem_lpcon", &ms->modem, TYPE_ESP32C6_MODEM);
  
-@@ -358,7 +408,7 @@ static void esp32c6_machine_init(MachineState *machine)
+@@ -358,7 +411,7 @@ static void esp32c6_machine_init(MachineState *machine)
  
      /* SPI1 (Flash) */
      {
@@ -19416,7 +19432,7 @@ index d6b493b..0071c51 100644
          sysbus_realize(SYS_BUS_DEVICE(&ms->spi1), &error_fatal);
          MemoryRegion *mr = sysbus_mmio_get_region(SYS_BUS_DEVICE(&ms->spi1), 0);
          memory_region_add_subregion_overlap(sys_mem, DR_REG_SPI1_BASE, mr, 0);
-@@ -379,9 +429,13 @@ static void esp32c6_machine_init(MachineState *machine)
+@@ -379,9 +432,13 @@ static void esp32c6_machine_init(MachineState *machine)
  
      /* GPIO */
      {
@@ -19430,13 +19446,14 @@ index d6b493b..0071c51 100644
      }
  
      /* Cache (EXTMEM) */
-@@ -419,6 +473,13 @@ static void esp32c6_machine_init(MachineState *machine)
+@@ -419,6 +476,14 @@ static void esp32c6_machine_init(MachineState *machine)
          qdev_connect_gpio_out_named(DEVICE(&ms->lp), ESP32C6_LP_RESET_GPIO, 0,
                                      qdev_get_gpio_in_named(DEVICE(&ms->soc),
                                          ESP32C6_RESET_GPIO_NAME, 0));
 +        ms->lp.gpio = ESP32_GPIO(&ms->gpio);
 +        ms->lp.timg[0] = ESP_TIMG(&ms->timg[0]);
 +        ms->lp.timg[1] = ESP_TIMG(&ms->timg[1]);
++        ms->lp.systimer = ESP_SYSTIMER(&ms->systimer);
 +        qdev_connect_gpio_out_named(DEVICE(&ms->lp), "asleep", 0,
 +                                    qdev_get_gpio_in_named(DEVICE(&ms->soc), "asleep", 0));
 +        qdev_connect_gpio_out_named(DEVICE(&ms->gpio), "in-changed", 0,
@@ -19444,7 +19461,7 @@ index d6b493b..0071c51 100644
      }
  
      /* SPI0 MEM controller (MMU, timing calibration) */
-@@ -427,9 +488,31 @@ static void esp32c6_machine_init(MachineState *machine)
+@@ -427,9 +492,31 @@ static void esp32c6_machine_init(MachineState *machine)
              ms->spi_mem.flash_blk = blk;
          }
          ms->spi_mem.dcache_mr = &ms->cache.cache;
@@ -19476,7 +19493,7 @@ index d6b493b..0071c51 100644
      }
  
      /* I2C Analog Master */
-@@ -453,6 +536,63 @@ static void esp32c6_machine_init(MachineState *machine)
+@@ -453,6 +540,63 @@ static void esp32c6_machine_init(MachineState *machine)
          }
      }
  
@@ -19540,7 +19557,7 @@ index d6b493b..0071c51 100644
      /* SHA */
      {
          ms->sha.parent.parent.gdma = ESP_GDMA(&ms->gdma);
-@@ -494,6 +634,8 @@ static void esp32c6_machine_init(MachineState *machine)
+@@ -494,6 +638,8 @@ static void esp32c6_machine_init(MachineState *machine)
      /* MODEM_LPCON (modem clock control) */
      {
          sysbus_realize(SYS_BUS_DEVICE(&ms->modem), &error_fatal);
@@ -19549,7 +19566,7 @@ index d6b493b..0071c51 100644
          MemoryRegion *mr = sysbus_mmio_get_region(SYS_BUS_DEVICE(&ms->modem), 0);
          memory_region_add_subregion_overlap(sys_mem, ESP32C6_MODEM_BASE, mr, 0);
      }
-@@ -552,6 +694,9 @@ static void esp32c6_machine_init(MachineState *machine)
+@@ -552,6 +698,9 @@ static void esp32c6_machine_init(MachineState *machine)
      /* Catch-all for the entire peripheral address space (priority -1000).
       * Specific devices mapped above at priority 0 take precedence. */
      create_unimplemented_device("esp32c6.peripherals", ESP32C6_IO_START_ADDR, 0x100000);
@@ -20273,7 +20290,7 @@ index 3746093..62c59ad 100644
  
  static const TypeInfo esp32s3_timg_info = {
 diff --git a/hw/timer/esp_systimer.c b/hw/timer/esp_systimer.c
-index 11b2db5..2ca2f0b 100644
+index 11b2db5..8301295 100644
 --- a/hw/timer/esp_systimer.c
 +++ b/hw/timer/esp_systimer.c
 @@ -37,12 +37,18 @@
@@ -20297,6 +20314,47 @@ index 11b2db5..2ca2f0b 100644
      counter->base = now;
  }
  
+@@ -581,6 +587,40 @@ static void esp_systimer_write(void *opaque, hwaddr addr,
+ }
+ 
+ 
++void esp_systimer_set_asleep(ESPSysTimerState *s, bool asleep)
++{
++    if (s == NULL || s->asleep == asleep) {
++        return;
++    }
++    s->asleep = asleep;
++    for (int i = 0; i < ESP_SYSTIMER_COUNTER_COUNT; i++) {
++        ESPSysTimerCounter *counter = &s->counter[i];
++
++        if (asleep) {
++            /* Brought up to now, and stopped there. */
++            counter->slept = counter->enabled;
++            if (counter->enabled) {
++                esp_systimer_update_counter(counter);
++                counter->enabled = 0;
++            }
++        } else if (counter->slept) {
++            counter->base = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
++            counter->enabled = 1;
++            counter->slept = false;
++        }
++    }
++    for (int i = 0; i < ESP_SYSTIMER_COMP_COUNT; i++) {
++        if (!s->comparators[i].enabled) {
++            continue;
++        }
++        if (asleep) {
++            timer_del(&s->comparators[i].qtimer);
++        } else {
++            esp_systimer_comparator_reprogram(&s->comparators[i]);
++        }
++    }
++}
++
+ static void esp_systimer_cb(void* opaque)
+ {
+     ESPSysTimerComp* comparator = (ESPSysTimerComp*) opaque;
 diff --git a/hw/timer/esp_timg.c b/hw/timer/esp_timg.c
 index f36eaab..277833b 100644
 --- a/hw/timer/esp_timg.c
@@ -20930,7 +20988,7 @@ index c3cf32e..ce0e193 100644
  
  static const TypeInfo esp32_info = {
 diff --git a/hw/xtensa/esp32s3.c b/hw/xtensa/esp32s3.c
-index 5a60acf..8afb9ee 100644
+index 5a60acf..06b1315 100644
 --- a/hw/xtensa/esp32s3.c
 +++ b/hw/xtensa/esp32s3.c
 @@ -9,6 +9,7 @@
@@ -21179,7 +21237,7 @@ index 5a60acf..8afb9ee 100644
      }
  
      /* System timer */
-@@ -884,16 +1025,108 @@ static void esp32s3_machine_init(MachineState *machine)
+@@ -884,16 +1025,109 @@ static void esp32s3_machine_init(MachineState *machine)
      }
  
  
@@ -21214,6 +21272,7 @@ index 5a60acf..8afb9ee 100644
 +        ss->rtc_cntl.gpio = ESP32_GPIO(&ss->gpio);
 +        ss->rtc_cntl.timg[0] = ESP_TIMG(&ss->timg[0]);
 +        ss->rtc_cntl.timg[1] = ESP_TIMG(&ss->timg[1]);
++        ss->rtc_cntl.systimer = ESP_SYSTIMER(&ss->systimer);
 +        qdev_connect_gpio_out_named(DEVICE(&ss->gpio), "in-changed", 0,
 +                                    qdev_get_gpio_in_named(DEVICE(&ss->rtc_cntl), "pins-changed", 0));
 +        memory_region_add_subregion_overlap(sys_mem, DR_REG_RTCIO_BASE + 0xdc,
@@ -21290,7 +21349,7 @@ index 5a60acf..8afb9ee 100644
  
      }
  
-@@ -1003,6 +1236,10 @@ static void esp32s3_machine_init(MachineState *machine)
+@@ -1003,6 +1237,10 @@ static void esp32s3_machine_init(MachineState *machine)
      esp32s3_soc_add_unimp_device(sys_mem, "esp32s3.iomux", DR_REG_IO_MUX_BASE, 0x2000);
  
      
@@ -21301,7 +21360,7 @@ index 5a60acf..8afb9ee 100644
      esp32s3_machine_init_sd(ss);
  
      /* Need MMU initialized prior to ELF loading,
-@@ -1114,6 +1351,15 @@ static void esp32s3_machine_class_init(ObjectClass *oc, void *data)
+@@ -1114,6 +1352,15 @@ static void esp32s3_machine_class_init(ObjectClass *oc, void *data)
      mc->default_cpus = 2;
      mc->default_ram_size = 0;
      mc->fixup_ram_size = esp32s3_fixup_ram_size;
@@ -23803,10 +23862,14 @@ index 9029327..92ebc66 100644
  #define DR_REG_FE_BASE                          0x60006000
  #define DR_REG_RTCCNTL_BASE                     0x60008000
 diff --git a/include/hw/misc/esp32c3_rtc_cntl.h b/include/hw/misc/esp32c3_rtc_cntl.h
-index d355202..3166d20 100644
+index d355202..6260e15 100644
 --- a/include/hw/misc/esp32c3_rtc_cntl.h
 +++ b/include/hw/misc/esp32c3_rtc_cntl.h
-@@ -3,6 +3,8 @@
+@@ -1,8 +1,12 @@
+ #pragma once
+ 
++#include "hw/timer/esp_systimer.h"
++
  #include "hw/hw.h"
  #include "hw/sysbus.h"
  #include "hw/registerfields.h"
@@ -23815,7 +23878,7 @@ index d355202..3166d20 100644
  
  #define TYPE_ESP32C3_RTC_CNTL "misc.esp32c3.rtc_cntl"
  #define ESP32C3_RTC_CNTL(obj) OBJECT_CHECK(ESP32C3RtcCntlState, (obj), TYPE_ESP32C3_RTC_CNTL)
-@@ -55,6 +57,25 @@ typedef struct ESP32C3RtcCntlState {
+@@ -55,6 +59,26 @@ typedef struct ESP32C3RtcCntlState {
      /* IRQ used to notify the machine that we need a reset */
      qemu_irq cpu_reset;
  
@@ -23823,6 +23886,7 @@ index d355202..3166d20 100644
 +     * it. The machine gives it the pins and the timer groups. */
 +    Esp32GpioState *gpio;
 +    ESPTimgState *timg[2];
++    ESPSysTimerState *systimer;     /* stood still in light sleep, as the timer groups */
 +    QEMUTimer *wake_timer;
 +    qemu_irq asleep_out;
 +    int64_t time_base_ns;
@@ -23974,19 +24038,22 @@ index d145e73..cad7c3c 100644
      FIELD(EXTMEM_C6_L1_CACHE_PRELOAD_CTRL, ENA,  0, 1)
      FIELD(EXTMEM_C6_L1_CACHE_PRELOAD_CTRL, DONE, 1, 1)
 diff --git a/include/hw/misc/esp32c6_lp.h b/include/hw/misc/esp32c6_lp.h
-index 4c005ca..ec4bea5 100644
+index 4c005ca..60aff73 100644
 --- a/include/hw/misc/esp32c6_lp.h
 +++ b/include/hw/misc/esp32c6_lp.h
-@@ -10,6 +10,8 @@
+@@ -9,7 +9,11 @@
+  */
  #pragma once
  
++#include "hw/timer/esp_systimer.h"
++
  #include "hw/sysbus.h"
 +#include "hw/gpio/esp32_gpio.h"
 +#include "hw/timer/esp_timg.h"
  
  #define TYPE_ESP32C6_LP "esp32c6.lp"
  #define ESP32C6_LP(obj) OBJECT_CHECK(ESP32C6LpState, (obj), TYPE_ESP32C6_LP)
-@@ -47,4 +49,21 @@ typedef struct {
+@@ -47,4 +51,22 @@ typedef struct {
      uint32_t aon_store[10];
      ESP32C6ResetReason reset_reason;
      qemu_irq cpu_reset;
@@ -24007,6 +24074,7 @@ index 4c005ca..ec4bea5 100644
 +    qemu_irq asleep_out;
 +    Esp32GpioState *gpio;       /* set by the machine */
 +    ESPTimgState *timg[2];
++    ESPSysTimerState *systimer;     /* stood still in light sleep, as the timer groups */
  } ESP32C6LpState;
 diff --git a/include/hw/misc/esp32c6_modem.h b/include/hw/misc/esp32c6_modem.h
 index 2a2c73a..d2b5179 100644
@@ -24149,11 +24217,15 @@ index c0a4159..ba30455 100644
  
  REG32(EXTMEM_ICACHE_SYNC_SIZE, 0x090)
 diff --git a/include/hw/misc/esp32s3_rtc_cntl.h b/include/hw/misc/esp32s3_rtc_cntl.h
-index 45bd7e2..9f60e36 100644
+index 45bd7e2..3b5e1f7 100644
 --- a/include/hw/misc/esp32s3_rtc_cntl.h
 +++ b/include/hw/misc/esp32s3_rtc_cntl.h
-@@ -12,6 +12,8 @@
+@@ -10,8 +10,12 @@
  
+ #pragma once
+ 
++#include "hw/timer/esp_systimer.h"
++
  #include "hw/hw.h"
  #include "hw/sysbus.h"
 +#include "hw/gpio/esp32_gpio.h"
@@ -24161,7 +24233,7 @@ index 45bd7e2..9f60e36 100644
  #include "hw/registerfields.h"
  #include "hw/misc/esp32s3_reg.h"
  
-@@ -84,6 +86,28 @@ typedef struct Esp32s3RtcCntlState {
+@@ -84,6 +88,29 @@ typedef struct Esp32s3RtcCntlState {
      uint32_t scratch_reg[ESP32S3_RTC_CNTL_SCRATCH_REG_COUNT];
      Esp32s3ResetCause reset_cause[ESP32S3_CPU_COUNT];
      bool stat_vector_sel[ESP32S3_CPU_COUNT];
@@ -24187,6 +24259,7 @@ index 45bd7e2..9f60e36 100644
 +    QEMUTimer *wake_timer;
 +    Esp32GpioState *gpio;       /* set by the machine */
 +    ESPTimgState *timg[2];
++    ESPSysTimerState *systimer;     /* stood still in light sleep, as the timer groups */
  } Esp32s3RtcCntlState;
  
  REG32(RTC_CNTL_OPTIONS0, 0x00)
@@ -24499,18 +24572,42 @@ index dbf554a..fd0480f 100644
  #define ESP32_TIMG_WDT_SYS_RESET_GPIO   "mwdt-sys-reset"
  
 diff --git a/include/hw/timer/esp_systimer.h b/include/hw/timer/esp_systimer.h
-index d8e2955..86d460a 100644
+index d8e2955..6a6ff56 100644
 --- a/include/hw/timer/esp_systimer.h
 +++ b/include/hw/timer/esp_systimer.h
-@@ -76,6 +76,8 @@ typedef struct {
+@@ -10,6 +10,7 @@
+ #pragma once
+ 
+ #include "hw/hw.h"
++#include "qemu/timer.h"
+ #include "hw/registerfields.h"
+ 
+ 
+@@ -76,6 +77,10 @@ typedef struct {
      uint64_t flushed; // Mirror of the internal counter that can be seen by the guest program
      /* Absolute time, in ns, when value was updated last */
      int64_t base;
 +    /* What of a tick had passed by then, in thousandths of a tick */
 +    int64_t part;
++    /* Running as light sleep began, so started again as it ends. */
++    bool slept;
  } ESPSysTimerCounter;
  
  
+@@ -113,8 +118,13 @@ struct ESPSysTimerState {
+     uint32_t conf;
+     ESPSysTimerCounter counter[ESP_SYSTIMER_COUNTER_COUNT];
+     ESPSysTimerComp comparators[ESP_SYSTIMER_COMP_COUNT];
++    bool asleep;
+ };
+ 
++/* Light sleep: its counters stand still, as their clock, the crystal, is
++ * powered down, and go on from where they stood as it ends. */
++void esp_systimer_set_asleep(ESPSysTimerState *s, bool asleep);
++
+ 
+ typedef struct ESPSysTimerClass {
+     SysBusDeviceClass parent_class;
 diff --git a/include/hw/timer/esp_timg.h b/include/hw/timer/esp_timg.h
 index 2e8de0b..d6fc5ba 100644
 --- a/include/hw/timer/esp_timg.h
