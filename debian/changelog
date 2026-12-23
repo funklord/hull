@@ -1,3 +1,13 @@
+hull (0.90-065) unstable; urgency=medium
+
+  * The modem's APN drop: a bearer the network takes down 3 s after it
+    comes up, told unasked on MBIM and by +CGEV and the carrier on AT.
+  * A benchmark is counted on a host with cgroup v1's perf_event beside
+    v2, through a perf_event cgroup of its own there.
+  * make check-air holds WPA3-Personal (SAE) on an air.
+
+ -- Nabeel Sowan <nabeel@vibes.se>  Wed, 23 Dec 2026 13:48:35 +0100
+
 hull (0.90-064) unstable; urgency=medium
 
   * (modem at): a USB modem with AT commands on a CDC ACM tty beside a
