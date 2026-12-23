@@ -1,3 +1,14 @@
+hull (0.90-064) unstable; urgency=medium
+
+  * (modem at): a USB modem with AT commands on a CDC ACM tty beside a
+    CDC ECM link, its carrier following the context and its address by
+    DHCP, as netcfgd-modem-at drives one.
+  * The modem device keeps every transfer the guest leaves waiting: past
+    eight on its tty qemu aborted the machine.
+  * A (benchmark ...) vm has as many vCPUs as the CPUs it holds.
+
+ -- Nabeel Sowan <nabeel@vibes.se>  Wed, 23 Dec 2026 12:33:42 +0100
+
 hull (0.90-063) unstable; urgency=medium
 
   * (benchmark (cpus N) (memory SIZE)): a machine to measure a program in,
