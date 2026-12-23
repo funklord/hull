@@ -1,3 +1,14 @@
+hull (0.90-066) unstable; urgency=medium
+
+  * Airs: machines at places, walking, what each hears by the distance
+    (hull air NAME place/move/model), with shadowing and fading.
+  * (modem at)'s DHCP lease names the module's resolvers, not the host's.
+  * Boards: WPA3-Personal on an ESP32's and a C3's access point,
+    (wifi (security wpa3|transition)); ESP light sleep as hal9001 meets it
+    (a due wake, TIME_VALID, the system timer standing still).
+
+ -- Nabeel Sowan <nabeel@vibes.se>  Wed, 23 Dec 2026 18:11:01 +0100
+
 hull (0.90-065) unstable; urgency=medium
 
   * The modem's APN drop: a bearer the network takes down 3 s after it
