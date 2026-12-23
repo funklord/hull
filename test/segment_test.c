@@ -2186,6 +2186,20 @@ int main(void)
 		n = next_raw(loose, got, sizeof got, 2000);
 		if (n != sizeof radio || got[22] != 0u)
 			fail("a radio not placed", "did not hear the ping as it was sent");
+		/* An FSK packet, kind 2, at 9.6 kbit/s (32 MHz / 0x0d05): heard
+		 * 100 m off at -80, above -113; lost 20 km off. */
+		radio[14] = 2u;
+		radio[18] = 0x0du;
+		radio[19] = 0x05u;
+		send_raw(tx, radio, sizeof radio);
+		cases++;
+		n = next_raw(near, got, sizeof got, 2000);
+		if (n != sizeof radio || got[14] != 2u || got[22] != 1u || (int8_t)got[23] != -80)
+			fail("an FSK radio 100 m off", "did not hear the packet at -80 dBm, marked");
+		cases++;
+		if (next_raw(far, got, sizeof got, 300) != 0u || counted("lora-yard", "far", HULL_SEGMENT_IN).lost != 2u)
+			fail("an FSK radio 20 km off", "heard a packet below -113 dBm, or its loss was not counted");
+		(void)next_raw(loose, got, sizeof got, 2000);
 		hull_places_forget("tx");
 		hull_places_forget("near");
 		hull_places_forget("far");

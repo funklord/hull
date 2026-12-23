@@ -9,6 +9,9 @@
  * built with IRQ, a packet waited for by DIO0's interrupt, GPIO 26 rising
  * routed by the ROM's own calls to CPU interrupt 13, as an Arduino
  * sketch's attachInterrupt() would; "heard by interrupt" the first time.
+ * Built with FSK, the same in the chip's FSK packet mode: 9.6 kbit/s, a
+ * deviation of 9.6 kHz, a sync word of four bytes, a length byte and a
+ * CRC, PayloadReady and PacketSent on DIO0, polled.
  */
 #include <stdint.h>
 
@@ -140,6 +143,25 @@ static void radio_write(uint8_t address, uint8_t value)
 	GPIO_W1TS = 1u << PIN_NSS;
 }
 
+#ifdef FSK
+static void send(const char *payload)
+{
+	unsigned n = 0u;
+
+	while (payload[n] != '\0')
+		n++;
+	radio_write(0x01, 0x01);                   /* standby, FSK */
+	radio_write(0x00, (uint8_t)n);             /* the length byte first */
+	for (unsigned i = 0u; i < n; i++)
+		radio_write(0x00, (uint8_t)payload[i]);
+	radio_write(0x40, 0x00);                   /* DIO0 on PacketSent */
+	radio_write(0x01, 0x03);                   /* transmit */
+	while (!(GPIO_IN & (1u << PIN_DIO0)))
+		;
+	radio_write(0x01, 0x01);
+	radio_write(0x01, 0x05);                   /* receive; DIO0 on PayloadReady */
+}
+#else
 static void send(const char *payload)
 {
 	unsigned n = 0u;
@@ -157,6 +179,7 @@ static void send(const char *payload)
 	radio_write(0x40, 0x00);                   /* DIO0 on RxDone */
 	radio_write(0x01, 0x85);                   /* receive, continuously */
 }
+#endif
 
 void start(void);
 
@@ -183,6 +206,26 @@ void start(void)
 	say("radio ");
 	hex(radio_read(0x42));
 	say("\r\n");
+#ifdef FSK
+	radio_write(0x01, 0x00);                   /* sleep, FSK */
+	radio_write(0x06, 0xd9);                   /* 868 MHz */
+	radio_write(0x07, 0x00);
+	radio_write(0x08, 0x00);
+	radio_write(0x02, 0x0d);                   /* 32 MHz / 0x0d05, 9.6 kbit/s */
+	radio_write(0x03, 0x05);
+	radio_write(0x04, 0x00);                   /* 0x9d * 61 Hz, 9.6 kHz */
+	radio_write(0x05, 0x9d);
+	radio_write(0x27, 0x93);                   /* sync on, four bytes */
+	radio_write(0x28, 0x2d);
+	radio_write(0x29, 0xd4);
+	radio_write(0x2a, 0x12);
+	radio_write(0x2b, 0x34);
+	radio_write(0x30, 0x90);                   /* variable length, CRC */
+	radio_write(0x32, 0x40);
+	radio_write(0x40, 0x00);
+	radio_write(0x01, 0x01);
+	radio_write(0x01, 0x05);
+#else
 	radio_write(0x01, 0x80);                   /* sleep, LoRa */
 	radio_write(0x06, 0xd9);                   /* 868 MHz */
 	radio_write(0x07, 0x00);
@@ -193,6 +236,7 @@ void start(void)
 	radio_write(0x1e, 0x74);                   /* SF7, CRC */
 	radio_write(0x40, 0x00);
 	radio_write(0x01, 0x85);
+#endif
 #ifdef IRQ
 	GPIO_PIN26 = (1u << 7) | (4u << 13);   /* rising, for the PRO CPU */
 	ets_isr_attach((int)CPU_INTERRUPT, dio0_rose, 0);
@@ -218,6 +262,21 @@ void start(void)
 		if (!(GPIO_IN & (1u << PIN_DIO0)))
 			continue;
 #endif
+#ifdef FSK
+		length = radio_read(0x00);              /* the length byte */
+		for (unsigned i = 0u; i < length; i++) {
+			uint8_t byte = radio_read(0x00);
+
+			if (i < 32u)
+				got[4u + i] = (char)byte;
+		}
+		got[4u + (length < 32u ? length : 32u)] = '\0';
+		say(got);
+		say("\r\n");
+		say("rssi ");                       /* RegRssiValue, -it/2 dBm */
+		hex(radio_read(0x11));
+		say("\r\n");
+#else
 		length = radio_read(0x13);
 		radio_write(0x0d, radio_read(0x10));
 		for (unsigned i = 0u; i < length && i < 32u; i++)
@@ -231,7 +290,11 @@ void start(void)
 		say(" snr ");
 		hex(radio_read(0x19));
 		say("\r\n");
+#endif
 #ifndef FIRST
+#ifdef FSK
+		pause(200000u);   /* the sender back in receive: a pong is 12 ms on air */
+#endif
 		send("pong");
 #endif
 	}

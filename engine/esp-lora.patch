@@ -16856,10 +16856,10 @@ index 0000000..e6e0d33
 +type_init(sx126x_register_types)
 diff --git a/hw/misc/sx127x.c b/hw/misc/sx127x.c
 new file mode 100644
-index 0000000..77482f9
+index 0000000..3fc2b14
 --- /dev/null
 +++ b/hw/misc/sx127x.c
-@@ -0,0 +1,488 @@
+@@ -0,0 +1,739 @@
 +/*
 + * Semtech SX1276/77/78/79 LoRa transceiver, as hull's ESP32 boards carry
 + * it (a Heltec WiFi LoRa 32, a TTGO LoRa32): its SPI register file and
@@ -16878,7 +16878,14 @@ index 0000000..77482f9
 + * sender's TxDone comes when the packet would have ended, and the packet
 + * is sent then.
 + *
-+ * FSK/OOK mode is not modelled; its registers read back what was written.
++ * FSK packet mode too, its own page of registers at 0x0d to 0x3f and a
++ * FIFO of 64 bytes: a packet of a length byte or a fixed length, its
++ * preamble, sync word and CRC counted in its time on air by the bitrate,
++ * PacketSent and PayloadReady on DIO0. Its frame on the air is of kind 2,
++ * heard by a radio in FSK receive on the same frequency, bitrate,
++ * deviation, sync word and CRC setting, its payload the sync word's size
++ * and bytes, then the packet's. Not modelled: OOK, continuous mode, a
++ * packet longer than the FIFO, address filtering, whitening.
 + */
 +
 +#include "qemu/osdep.h"
@@ -16962,7 +16969,30 @@ index 0000000..77482f9
 +    uint32_t in_length;
 +    uint8_t out[AIR_MAX]; /* the packet being sent, until its airtime ends */
 +    uint32_t out_length;
++    /* FSK: the registers 0x0d to 0x3f of its page, its FIFO, and what it
++     * has told: a packet sent, one ready in the FIFO, a FIFO overrun. */
++    uint8_t fsk[0x40];
++    uint8_t fsk_fifo[64];
++    unsigned fsk_head, fsk_count;
++    bool fsk_sent, fsk_ready, fsk_overrun;
 +};
++
++#define FSK_RSSI_VALUE   0x11
++#define FSK_PREAMBLE_MSB 0x25
++#define FSK_PREAMBLE_LSB 0x26
++#define FSK_SYNC_CONFIG  0x27
++#define FSK_SYNC_VALUE   0x28
++#define FSK_PACKET1      0x30
++#define FSK_PAYLOAD      0x32
++#define FSK_FIFO_THRESH  0x35
++#define FSK_IRQ1         0x3e
++#define FSK_IRQ2         0x3f
++#define FSK_KIND         2       /* an FSK packet's frame on the air */
++
++static bool sx127x_lora(Sx127xState *s)
++{
++    return s->reg[REG_OP_MODE] & MODE_LORA;
++}
 +
 +static const uint32_t bandwidth_hz[] = {
 +    7800, 10400, 15600, 20800, 31250, 41700, 62500, 125000, 250000, 500000,
@@ -16992,6 +17022,20 @@ index 0000000..77482f9
 +    s->reg[REG_SYNC_WORD] = 0x12;
 +    s->reg[REG_VERSION] = 0x12;
 +    s->reg[0x4d] = 0x84;
++    s->reg[0x02] = 0x1a;                        /* 4.8 kbit/s */
++    s->reg[0x03] = 0x0b;
++    s->reg[0x05] = 0x52;                        /* 5 kHz */
++    memset(s->fsk, 0, sizeof(s->fsk));
++    s->fsk[FSK_RSSI_VALUE] = 0xff;
++    s->fsk[FSK_PREAMBLE_LSB] = 0x03;
++    s->fsk[FSK_SYNC_CONFIG] = 0x93;
++    memset(s->fsk + FSK_SYNC_VALUE, 0x01, 8);
++    s->fsk[FSK_PACKET1] = 0x90;
++    s->fsk[0x31] = 0x40;
++    s->fsk[FSK_PAYLOAD] = 0x40;
++    s->fsk[FSK_FIFO_THRESH] = 0x0f;
++    s->fsk_head = s->fsk_count = 0;
++    s->fsk_sent = s->fsk_ready = s->fsk_overrun = false;
 +    s->address = 0xff;
 +    s->out_length = 0;
 +    timer_del(s->timer);
@@ -17002,12 +17046,26 @@ index 0000000..77482f9
 +    return s->reg[REG_OP_MODE] & MODE_MASK;
 +}
 +
-+/* DIO0 by RegDioMapping1's top two bits: RxDone, TxDone or CadDone. */
++/* DIO0 by RegDioMapping1's top two bits: RxDone, TxDone or CadDone; in
++ * FSK packet mode PayloadReady or CrcOk receiving, PacketSent sending. */
 +static void sx127x_update_dio0(Sx127xState *s)
 +{
 +    static const uint8_t by_mapping[4] = { IRQ_RX_DONE, IRQ_TX_DONE, IRQ_CAD_DONE, 0 };
 +    uint8_t flag = by_mapping[s->reg[REG_DIO_MAPPING1] >> 6];
 +
++    if (!sx127x_lora(s)) {
++        unsigned mapping = s->reg[REG_DIO_MAPPING1] >> 6;
++        unsigned mode = s->reg[REG_OP_MODE] & MODE_MASK;
++        bool level = false;
++
++        if (mode == MODE_TX) {
++            level = mapping == 0 && s->fsk_sent;
++        } else if (mode == MODE_RX_CONT) {
++            level = (mapping == 0 || mapping == 1) && s->fsk_ready;
++        }
++        qemu_set_irq(s->dio0, level);
++        return;
++    }
 +    qemu_set_irq(s->dio0, (s->reg[REG_IRQ_FLAGS] & flag & ~s->reg[REG_IRQ_FLAGS_MASK]) != 0);
 +}
 +
@@ -17080,6 +17138,60 @@ index 0000000..77482f9
 +    s->out_length = 4 + frame;
 +}
 +
++/* The FIFO's FSK packet as a frame on the air, into s->out, and its time
++ * on air in ns: preamble, sync word, length byte, payload and CRC at the
++ * bitrate, 32 MHz over RegBitrate. */
++static int64_t sx127x_fsk_frame(Sx127xState *s)
++{
++    uint8_t *f = s->out + 4;
++    bool variable = s->fsk[FSK_PACKET1] & 0x80;
++    bool crc = s->fsk[FSK_PACKET1] & 0x10;
++    unsigned sync = s->fsk[FSK_SYNC_CONFIG] & 0x10 ? (s->fsk[FSK_SYNC_CONFIG] & 7) + 1 : 0;
++    unsigned preamble = (s->fsk[FSK_PREAMBLE_MSB] << 8) | s->fsk[FSK_PREAMBLE_LSB];
++    unsigned divider = (s->reg[0x02] << 8) | s->reg[0x03];
++    unsigned length, at = 0;
++    uint8_t data[64];
++    unsigned n = 0;
++
++    while (s->fsk_count > 0) {
++        data[n++] = s->fsk_fifo[s->fsk_head];
++        s->fsk_head = (s->fsk_head + 1) % sizeof(s->fsk_fifo);
++        s->fsk_count--;
++    }
++    if (variable) {
++        length = n > 0 ? MIN(data[0], n - 1) : 0;
++        at = 1;
++    } else {
++        length = MIN(s->fsk[FSK_PAYLOAD], n);
++    }
++    stl_be_p(s->out, AIR_HEAD + 1 + sync + length);
++    memset(f, 0xff, 6);
++    f[6] = 0x02;
++    f[7] = 0x00;
++    f[8] = 'L';
++    f[9] = 'R';
++    stw_be_p(f + 10, s->id);
++    stw_be_p(f + 12, AIR_TYPE);
++    f[14] = FSK_KIND;
++    f[15] = s->reg[REG_FRF_MSB];
++    f[16] = s->reg[REG_FRF_MID];
++    f[17] = s->reg[REG_FRF_LSB];
++    f[18] = s->reg[0x02];                       /* bitrate */
++    f[19] = s->reg[0x03];
++    f[20] = s->reg[0x04];                       /* deviation */
++    f[21] = s->reg[0x05];
++    f[22] = 0;
++    f[23] = 0;
++    f[24] = (crc ? 1 : 0) | (variable ? 2 : 0);
++    f[25] = 1 + sync + length;
++    f[AIR_HEAD] = sync;
++    memcpy(f + AIR_HEAD + 1, s->fsk + FSK_SYNC_VALUE, sync);
++    memcpy(f + AIR_HEAD + 1 + sync, data + at, length);
++    s->out_length = 4 + AIR_HEAD + 1 + sync + length;
++    return (int64_t)((preamble + sync + (variable ? 1 : 0) + length + (crc ? 2 : 0)) * 8.0 *
++                     (divider ? divider : 1) / 32e6 * 1e9);
++}
++
 +/* The airtime over: the packet on the air, TxDone, and standby. */
 +static void sx127x_timer(void *opaque)
 +{
@@ -17091,6 +17203,12 @@ index 0000000..77482f9
 +            qemu_chr_fe_write_all(&s->air, s->out, s->out_length);
 +        }
 +        s->out_length = 0;
++        if (!sx127x_lora(s)) {
++            /* FSK: PacketSent, in transmit until told otherwise. */
++            s->fsk_sent = true;
++            sx127x_update_dio0(s);
++            return;
++        }
 +        s->reg[REG_OP_MODE] = (s->reg[REG_OP_MODE] & ~MODE_MASK) | MODE_STDBY;
 +        sx127x_raise(s, IRQ_TX_DONE);
 +    } else if (mode == MODE_CAD) {
@@ -17104,7 +17222,30 @@ index 0000000..77482f9
 +    unsigned before = sx127x_mode(s);
 +
 +    s->reg[REG_OP_MODE] = value;
-+    if (!(value & MODE_LORA) || (value & MODE_MASK) == before) {
++    if (!(value & MODE_LORA)) {
++        unsigned mode = value & MODE_MASK;
++
++        if (mode == before) {
++            return;
++        }
++        if (before == MODE_TX) {
++            s->fsk_sent = false;
++            timer_del(s->timer);
++            s->out_length = 0;
++        }
++        if (before == MODE_RX_CONT) {
++            s->fsk_ready = false;
++        }
++        if (mode == MODE_SLEEP) {
++            s->fsk_head = s->fsk_count = 0;
++        }
++        if (mode == MODE_TX) {
++            timer_mod(s->timer, qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) + sx127x_fsk_frame(s));
++        }
++        sx127x_update_dio0(s);
++        return;
++    }
++    if ((value & MODE_MASK) == before) {
 +        return;
 +    }
 +    switch (value & MODE_MASK) {
@@ -17123,8 +17264,72 @@ index 0000000..77482f9
 +    }
 +}
 +
++/* FSK's IrqFlags1 and 2, as they stand. */
++static uint8_t sx127x_fsk_irq(Sx127xState *s, uint8_t address)
++{
++    unsigned mode = sx127x_mode(s);
++
++    if (address == FSK_IRQ1) {
++        return 0x80 | (mode == MODE_RX_CONT ? 0x40 : 0) | (mode == MODE_TX ? 0x20 : 0) |
++               (mode == MODE_RX_CONT || mode == MODE_TX ? 0x10 : 0) | (s->fsk_ready ? 0x01 : 0);
++    }
++    return (s->fsk_count == sizeof(s->fsk_fifo) ? 0x80 : 0) | (s->fsk_count == 0 ? 0x40 : 0) |
++           (s->fsk_count > (s->fsk[FSK_FIFO_THRESH] & 0x3f) ? 0x20 : 0) | (s->fsk_overrun ? 0x10 : 0) |
++           (s->fsk_sent ? 0x08 : 0) | (s->fsk_ready ? 0x06 : 0);
++}
++
++static uint8_t sx127x_fsk_read(Sx127xState *s, uint8_t address)
++{
++    uint8_t byte;
++
++    if (address == REG_FIFO) {
++        if (s->fsk_count == 0) {
++            return 0;
++        }
++        byte = s->fsk_fifo[s->fsk_head];
++        s->fsk_head = (s->fsk_head + 1) % sizeof(s->fsk_fifo);
++        if (--s->fsk_count == 0) {
++            s->fsk_ready = false;              /* the packet read out */
++            sx127x_update_dio0(s);
++        }
++        return byte;
++    }
++    if (address == FSK_IRQ1 || address == FSK_IRQ2) {
++        return sx127x_fsk_irq(s, address);
++    }
++    return s->fsk[address];
++}
++
++static void sx127x_fsk_write(Sx127xState *s, uint8_t address, uint8_t value)
++{
++    if (address == REG_FIFO) {
++        if (s->fsk_count == sizeof(s->fsk_fifo)) {
++            s->fsk_overrun = true;
++            return;
++        }
++        s->fsk_fifo[(s->fsk_head + s->fsk_count++) % sizeof(s->fsk_fifo)] = value;
++    } else if (address == FSK_IRQ2) {
++        if (value & 0x10) {                     /* FifoOverrun: the FIFO cleared */
++            s->fsk_overrun = false;
++            s->fsk_head = s->fsk_count = 0;
++            s->fsk_ready = false;
++            sx127x_update_dio0(s);
++        }
++    } else if (address != FSK_IRQ1 && address != FSK_RSSI_VALUE) {
++        s->fsk[address] = value;
++    }
++}
++
++static bool sx127x_fsk_page(Sx127xState *s, uint8_t address)
++{
++    return !sx127x_lora(s) && (address == REG_FIFO || (address >= 0x0d && address < 0x40));
++}
++
 +static uint8_t sx127x_read(Sx127xState *s, uint8_t address)
 +{
++    if (sx127x_fsk_page(s, address)) {
++        return sx127x_fsk_read(s, address);
++    }
 +    switch (address) {
 +    case REG_FIFO:
 +        return s->fifo[s->reg[REG_FIFO_ADDR_PTR]++];
@@ -17139,6 +17344,10 @@ index 0000000..77482f9
 +
 +static void sx127x_write(Sx127xState *s, uint8_t address, uint8_t value)
 +{
++    if (sx127x_fsk_page(s, address)) {
++        sx127x_fsk_write(s, address, value);
++        return;
++    }
 +    switch (address) {
 +    case REG_FIFO:
 +        s->fifo[s->reg[REG_FIFO_ADDR_PTR]++] = value;
@@ -17217,6 +17426,43 @@ index 0000000..77482f9
 +    }
 +}
 +
++/* An FSK packet heard: kept where this radio listens in FSK alike -- the
++ * frequency, bitrate, deviation, sync word and CRC -- its length byte
++ * first where its packets have one, or of its fixed length. */
++static void sx127x_fsk_hear(Sx127xState *s, const uint8_t *f, unsigned frame)
++{
++    bool variable = s->fsk[FSK_PACKET1] & 0x80;
++    bool crc = s->fsk[FSK_PACKET1] & 0x10;
++    unsigned sync = s->fsk[FSK_SYNC_CONFIG] & 0x10 ? (s->fsk[FSK_SYNC_CONFIG] & 7) + 1 : 0;
++    unsigned total = f[25], length;
++    const uint8_t *data;
++
++    if (frame < AIR_HEAD + 1 || frame < AIR_HEAD + total || total < 1 || sx127x_lora(s) ||
++        sx127x_mode(s) != MODE_RX_CONT || s->fsk_ready ||
++        f[15] != s->reg[REG_FRF_MSB] || f[16] != s->reg[REG_FRF_MID] || f[17] != s->reg[REG_FRF_LSB] ||
++        f[18] != s->reg[0x02] || f[19] != s->reg[0x03] || f[20] != s->reg[0x04] || f[21] != s->reg[0x05] ||
++        (f[24] & 1) != (crc ? 1 : 0) || f[AIR_HEAD] != sync || total < 1 + sync ||
++        memcmp(f + AIR_HEAD + 1, s->fsk + FSK_SYNC_VALUE, sync) != 0) {
++        return;
++    }
++    length = total - 1 - sync;
++    data = f + AIR_HEAD + 1 + sync;
++    if ((variable && length + 1 > sizeof(s->fsk_fifo)) || (!variable && length != s->fsk[FSK_PAYLOAD])) {
++        return;
++    }
++    s->fsk_head = s->fsk_count = 0;
++    if (variable) {
++        s->fsk_fifo[s->fsk_count++] = length;
++    }
++    memcpy(s->fsk_fifo + s->fsk_count, data, length);
++    s->fsk_count += length;
++    /* RegRssiValue, -it/2 dBm: what is heard where hull's core placed the
++     * radios (byte 22 set, 23 the dBm), else -60. */
++    s->fsk[FSK_RSSI_VALUE] = f[22] == 1 ? (uint8_t)MIN(-2 * (int)(int8_t)f[23], 255) : 120;
++    s->fsk_ready = s->fsk_count > 0;
++    sx127x_update_dio0(s);
++}
++
 +/* A packet heard: kept where this radio listens for it alike. */
 +static void sx127x_hear(Sx127xState *s, const uint8_t *f, unsigned frame)
 +{
@@ -17224,6 +17470,11 @@ index 0000000..77482f9
 +    unsigned length;
 +    uint8_t base;
 +
++    if (frame >= AIR_HEAD && lduw_be_p(f + 12) == AIR_TYPE && f[14] == FSK_KIND &&
++        lduw_be_p(f + 10) != s->id) {
++        sx127x_fsk_hear(s, f, frame);
++        return;
++    }
 +    if (frame < AIR_HEAD || lduw_be_p(f + 12) != AIR_TYPE || f[14] != 1 ||
 +        lduw_be_p(f + 10) == s->id) {
 +        return;

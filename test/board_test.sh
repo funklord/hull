@@ -755,6 +755,49 @@ if [ -n "${LORA_FW:-}" ] && [ -n "${LORA_QEMU:-}" ] && [ -n "${esp:-}" ] && [ -L
 		grep -Eq '^ld +in .* lost=[1-9]' "$root/range.counts" ||
 		fail "20 km apart, the ping was heard, or not counted lost" \
 			"placed: $placed_early $(cat "$root/place.out" "$root/range.out" "$root/range.counts")"
+	# And the SX1276 in FSK packet mode, the same firmware built with FSK:
+	# 9.6 kbit/s, a four-byte sync word, a length byte and a CRC. 300 m
+	# apart, -94 dBm both ways (RegRssiValue 0xbc, -it/2); 3 km apart,
+	# -124 against the -113 an FSK receiver hears at that bitrate, lost.
+	fsk_pair() { # DISTANCE WAITS
+		cp "$LORA_FW/fsk-first.flash" "$root/fa.fw"
+		cp "$LORA_FW/fsk-second.flash" "$root/fb.fw"
+		printf '(machines\n  (fa (backend pc) (source "image:./fa.fw") (tuning (pc (machine heltec-wifi-lora-32) (lora "fsk"))))\n  (fb (backend pc) (source "image:./fb.fw") (tuning (pc (machine ttgo-lora32) (lora "fsk")))))\n' \
+			> "$root/fsk.conf"
+		(cd "$root" && XDG_RUNTIME_DIR=$root/run-lora HULL_ESP_LORA_QEMU=$LORA_QEMU \
+			exec timeout -k 2 60 "$hull" run -f "$root/fsk.conf" > "$root/fsk.out" 2>&1) &
+		runner=$!
+		tries=0
+		until { XDG_RUNTIME_DIR=$root/run-lora "$hull" air fsk place fa 0 0 &&
+		        XDG_RUNTIME_DIR=$root/run-lora "$hull" air fsk place fb "$1" 0; } > "$root/place.out" 2>&1 ||
+		      [ "$tries" -ge 150 ]; do
+			tries=$((tries + 1))
+			sleep 0.1
+		done
+		placed_early=no
+		grep -q 'fb | got ping' "$root/fsk.out" && placed_early=late
+		tries=0
+		until grep -q 'fa | got pong' "$root/fsk.out" 2> /dev/null || [ "$tries" -ge "$2" ]; do
+			tries=$((tries + 1))
+			sleep 0.5
+		done
+		XDG_RUNTIME_DIR=$root/run-lora timeout 10 "$hull" segment lora-fsk > "$root/fsk.counts" 2>&1
+		XDG_RUNTIME_DIR=$root/run-lora timeout 30 "$hull" stop fa > /dev/null 2>&1
+		XDG_RUNTIME_DIR=$root/run-lora timeout 30 "$hull" stop fb > /dev/null 2>&1
+		wait "$runner"
+	}
+	fsk_pair 300 60
+	cases=$((cases + 1))
+	[ "$placed_early" = no ] && grep -q 'fb | rssi bc' "$root/fsk.out" && grep -q 'fa | got pong' "$root/fsk.out" &&
+		grep -q 'fa | rssi bc' "$root/fsk.out" ||
+		fail "300 m apart, two SX1276s in FSK did not hear each other at -94 dBm" \
+			"placed: $placed_early $(cat "$root/place.out" "$root/fsk.out")"
+	fsk_pair 3000 16
+	cases=$((cases + 1))
+	[ "$placed_early" = no ] && grep -q 'fa | listening' "$root/fsk.out" && ! grep -q 'fb | got ping' "$root/fsk.out" &&
+		grep -Eq '^fb +in .* lost=[1-9]' "$root/fsk.counts" ||
+		fail "3 km apart, an FSK ping at 9.6 kbit/s was heard, or not counted lost" \
+			"placed: $placed_early $(cat "$root/place.out" "$root/fsk.out" "$root/fsk.counts")"
 	printf '(machine (backend pc) (source "image:./la.fw") (tuning (pc (machine heltec-wifi-lora-32) (lora "field"))))\n' \
 		> "$root/noqemu.conf"
 	cases=$((cases + 1))

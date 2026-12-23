@@ -2620,6 +2620,14 @@ static double lora_sensitivity(const uint8_t *f)
 	unsigned sf = f[19] >> 4;
 	unsigned bw = f[18] >> 4;    /* 7 125 kHz, 8 250, 9 500; below, narrower */
 
+	/* An FSK packet (kind 2): -122 dBm at 1.2 kbit/s, the SX1276's, 10 dB
+	 * less for each tenfold of the bitrate, 32 MHz over bytes 18 and 19. */
+	if (f[14] == 2u) {
+		unsigned divider = (unsigned)f[18] << 8 | f[19];
+		double   bitrate = 32e6 / (divider != 0u ? divider : 1u);
+
+		return -122.0 + 10.0 * log10(bitrate / 1200.0);
+	}
 	if (sf < 6u || sf > 12u)
 		sf = 7u;
 	return at_125k[sf] + 3.0 * ((double)bw - 7.0);
@@ -2627,7 +2635,8 @@ static double lora_sensitivity(const uint8_t *f)
 
 /*
  * A frame from port `from` to port `to`, on a LoRa air whose machines are
- * placed (core/places.c): heard at what the distance between them leaves
+ * placed (core/places.c), a LoRa packet's (kind 1) or an FSK one's (kind
+ * 2): heard at what the distance between them leaves
  * of it, the signal marked in the header -- byte 22 set, byte 23 the dBm,
  * which the radio reports as the packet's RSSI -- and lost, as counted,
  * below the receiver's sensitivity. Anything else crosses as it is.
@@ -2638,7 +2647,7 @@ static void cross_air(segment *s, unsigned from, unsigned to, const uint8_t *fra
 	double  dbm;
 
 	if (strncmp(s->key, "lora-", 5u) != 0 || length < 4u + 26u || length > sizeof work ||
-	    framed[4 + 12] != 0x88u || framed[4 + 13] != 0xb5u || framed[4 + 14] != 1u ||
+	    framed[4 + 12] != 0x88u || framed[4 + 13] != 0xb5u || (framed[4 + 14] != 1u && framed[4 + 14] != 2u) ||
 	    s->ports[from]->machine[0] == '\0' || s->ports[to]->machine[0] == '\0' ||
 	    hull_places_signal(s->key + 5, s->ports[from]->machine, s->ports[to]->machine,
 	                       (long long)(now_ns() / 1000000u), &dbm) != 0) {

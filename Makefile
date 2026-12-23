@@ -305,7 +305,7 @@ BOARD_MALTA := $(if $(BOARD_ARM),$(BUILD_DIR)/test/board-fw/echo_malta.elf $(BUI
 # `make esp-qemu-lora`, which fetches its source at the release hull pins.
 BOARD_XTENSA_CC  ?= xtensa-esp32-elf-gcc
 BOARD_XTENSA_BIN  = $(patsubst %-gcc,%,$(BOARD_XTENSA_CC))
-BOARD_LORA := $(if $(shell command -v $(BOARD_XTENSA_CC) 2>/dev/null),$(foreach r,first second s3 v3,$(BUILD_DIR)/test/board-fw/lora-$(r).flash))
+BOARD_LORA := $(if $(shell command -v $(BOARD_XTENSA_CC) 2>/dev/null),$(foreach r,first second s3 v3,$(BUILD_DIR)/test/board-fw/lora-$(r).flash) $(foreach r,first second,$(BUILD_DIR)/test/board-fw/fsk-$(r).flash))
 BOARD_XTENSA_S3_CC = $(subst esp32-elf,esp32s3-elf,$(BOARD_XTENSA_CC))
 BOARD_XTENSA_S3    = $(subst -gcc,,$(BOARD_XTENSA_S3_CC))
 ESP_QEMU_TAG    = esp-develop-9.2.2-20261109
@@ -2327,6 +2327,18 @@ $(BUILD_DIR)/test/board-fw/lora-%.flash: test/board/lora_esp32.c test/board/esp3
 	$(PYTHON) test/board/esp_image.py $(@D)/lora-$*.text 0x40080400 0 0x1000 $@ \
 		0x$$($(BOARD_XTENSA_BIN)-nm $(@D)/lora-$*.elf | awk '$$3 == "start" { print $$1 }') \
 		$(@D)/lora-$*.data 0x3ffb0000
+
+# The same in the SX1276's FSK packet mode, DIO0 polled.
+$(BUILD_DIR)/test/board-fw/fsk-first.flash $(BUILD_DIR)/test/board-fw/fsk-second.flash: \
+$(BUILD_DIR)/test/board-fw/fsk-%.flash: test/board/lora_esp32.c test/board/esp32_ram.ld test/board/esp_image.py
+	@mkdir -p '$(@D)'
+	$(BOARD_XTENSA_CC) -Os -Wall -Wextra -ffreestanding -nostdlib -nostartfiles -fno-builtin \
+		-DFSK $(if $(filter first,$*),-DFIRST) -T test/board/esp32_ram.ld -o $(@D)/fsk-$*.elf $<
+	$(BOARD_XTENSA_BIN)-objcopy -O binary -j .text $(@D)/fsk-$*.elf $(@D)/fsk-$*.text
+	$(BOARD_XTENSA_BIN)-objcopy -O binary -j .data $(@D)/fsk-$*.elf $(@D)/fsk-$*.data
+	$(PYTHON) test/board/esp_image.py $(@D)/fsk-$*.text 0x40080400 0 0x1000 $@ \
+		0x$$($(BOARD_XTENSA_BIN)-nm $(@D)/fsk-$*.elf | awk '$$3 == "start" { print $$1 }') \
+		$(@D)/fsk-$*.data 0x3ffb0000
 
 # Espressif's qemu with hull's SX1276 (engine/esp-lora.patch), for a
 # board's (tuning (pc (lora NAME))): its source at the tag hull's fetch
