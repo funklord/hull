@@ -314,6 +314,7 @@ struct hull_machine {
 	unsigned         line_index[MAX_LINES];     /* the ISA port each is, ttyS0 being 0 */
 	int              line_fd[MAX_LINES];        /* their ports, until qemu has them */
 	unsigned         line_count;
+	unsigned         line_gnss;    /* the lines that are a GNSS receiver's, a bit each: line[] its air */
 	pid_t            passt;        /* passt's daemon, by the socket it holds, or 0 */
 	pid_t            redir[HULL_MAX_DEVICES]; /* a remote USB device's ssh, or 0 */
 	pid_t            vhost[HULL_MAX_DEVICES]; /* a GPIO or I2C device's vhost-device daemon, or 0 */
@@ -3208,7 +3209,11 @@ static const char *read_lines(hull_machine *m, const hull_sexpr_doc *doc,
 	unsigned        asked[MAX_LINES];
 	int             more;
 
-	if (!hull_access_find(doc, machine, "lines", &entry))
+	int             lines = hull_access_find(doc, machine, "lines", &entry);
+	hull_sexpr_form gnss;
+	int             has_gnss = hull_access_find(doc, machine, "gnss", &gnss);
+
+	if (!lines && !has_gnss)
 		return NULL;
 	if (m->arm64 || m->riscv64 || m->s390x || m->arm || m->ppc64le)
 		return "serial lines are an x86 machine's ISA ports, which this arch has not";
@@ -3219,8 +3224,9 @@ static const char *read_lines(hull_machine *m, const hull_sexpr_doc *doc,
 	for (unsigned i = 0u; i < m->device_count; i++)
 		if (m->device[i].kind == HULL_DEVICE_SERIAL)
 			taken = (taken << 1) | 1u;
-	hull_sexpr_child(doc, &entry, &item);
-	for (more = hull_sexpr_next(doc, &item, &item); more; more = hull_sexpr_next(doc, &item, &item)) {
+	if (lines)
+		hull_sexpr_child(doc, &entry, &item);
+	for (more = lines && hull_sexpr_next(doc, &item, &item); more; more = hull_sexpr_next(doc, &item, &item)) {
 		hull_sexpr_form port;
 		char           *text;
 
@@ -3239,6 +3245,28 @@ static const char *read_lines(hull_machine *m, const hull_sexpr_doc *doc,
 				return "two serial ports of the machine are given one port";
 			taken |= 1u << (asked[m->line_count] - 1u);
 		}
+		m->line_count++;
+	}
+	/* (gnss (air NAME) (port N)): one more port, on which the core says
+	 * NMEA from the machine's place on the air (section 8.2). */
+	if (has_gnss) {
+		char *text;
+
+		if (m->line_count == MAX_LINES)
+			return "a vm has four serial ports: (lines ...) and (gnss ...) want more";
+		if ((m->line[m->line_count] = hull_access_value(doc, &gnss, "air")) == NULL)
+			return "(gnss (air NAME)) names its air";
+		asked[m->line_count] = 0u;
+		if ((text = hull_access_value(doc, &gnss, "port")) != NULL) {
+			asked[m->line_count] = (unsigned)strtoul(text, NULL, 10);
+			free(text);
+			if (asked[m->line_count] < 1u || asked[m->line_count] > 4u)
+				return "a GNSS receiver's port is 1 to 4, COM1 to COM4, ttyS0 to ttyS3";
+			if (taken & (1u << (asked[m->line_count] - 1u)))
+				return "two serial ports of the machine are given one port";
+			taken |= 1u << (asked[m->line_count] - 1u);
+		}
+		m->line_gnss |= 1u << m->line_count;
 		m->line_count++;
 	}
 	for (unsigned i = 0u; i < m->line_count; i++) {
@@ -3263,6 +3291,14 @@ static const char *read_lines(hull_machine *m, const hull_sexpr_doc *doc,
 static const char *open_lines(hull_machine *m)
 {
 	for (unsigned i = 0u; i < m->line_count; i++) {
+		if (m->line_gnss & (1u << i)) {
+			if (host->struct_size < offsetof(hull_host_ops, gnss) + sizeof host->gnss || host->gnss == NULL)
+				return "the core has no GNSS receivers";
+			m->line_fd[i] = host->gnss(m->core, m->line[i], m->detail, sizeof m->detail);
+			if (m->line_fd[i] < 0)
+				return m->detail;
+			continue;
+		}
 		if (host->struct_size < offsetof(hull_host_ops, line) + sizeof host->line || host->line == NULL)
 			return "the core has no serial lines";
 		m->line_fd[i] = host->line(m->core, m->line[i], m->detail, sizeof m->detail);
@@ -8165,6 +8201,10 @@ static const hull_cap_entry entries[] = {
 	  "a Bluetooth LE controller of the agent's behind /dev/vhci, hci0, on a NIC of its own on the "
 	  "core's segment air-NAME (the wifi's where they name one air): advertising, scanning and "
 	  "connections, heard by the air's table", NULL },
+	{ "gnss.air",           HULL_SUP_NATIVE,
+	  "a 16550 in the guest on which the core says NMEA 0183 once a second, RMC, GGA, GSA and "
+	  "GSV, from the machine's place on the air; the core's serial line gnss-ID", NULL },
+	{ "gnss.port",          HULL_SUP_NATIVE,   "COM1 to COM4, ttyS0 to ttyS3; the lowest free without", NULL },
 	{ "modem.mbim",         HULL_SUP_NATIVE,
 	  "a USB MBIM modem of hull's own (hull modem-device) by usbredir on the guest's xHCI; the "
 	  "host's kernel, for cdc_mbim", NULL },

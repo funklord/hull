@@ -199,7 +199,7 @@ static void usage(FILE *out)
 	      "       hull air NAME signal MACHINE [TX[/N]=DBM]...\n"
 	      "       hull air NAME place MACHINE X Y [tx=DBM] | move MACHINE X Y SECONDS [X Y SECONDS]... |\n"
 	      "                     model [exponent=N] [loss=DB] [shadow=DB] [fading=DB] [seed=N] |\n"
-	      "                     record FILE [lines=N] | record stop | channels\n"
+	      "                     record FILE [lines=N] | record stop | channels | origin LAT LON [ALT]\n"
 	      "       hull ssh ID | hull proxy-ssh HOST\n"
 	      "       hull ssh-config [--remove] | hull gc\n"
 	      "       hull systemd [-f FILE] [NAME]\n"
@@ -11606,14 +11606,27 @@ static int air_command(int argc, char **argv)
 	int       status;
 
 	if (argc >= 4 && (strcmp(argv[3], "place") == 0 || strcmp(argv[3], "move") == 0 ||
-	                  strcmp(argv[3], "model") == 0)) {
+	                  strcmp(argv[3], "model") == 0 || strcmp(argv[3], "origin") == 0)) {
 		char        numbers[256];
 		const char *how = argv[3];
-		int         model = strcmp(how, "model") == 0;
+		int         model = strcmp(how, "model") == 0 || strcmp(how, "origin") == 0;
 		double      exponent = 3.0, loss = 40.0, tx = 20.0, shadow = 0.0, fading = 0.0;
 		unsigned long long seed = 1ull;
 
-		if (model) {
+		if (strcmp(how, "origin") == 0) {
+			double lat, lon, alt = 0.0;
+			char  *end;
+
+			/* LAT LON [ALT], degrees north and east and metres: where the
+			 * air's (0, 0) is, for its GNSS receivers. */
+			if (argc < 6 || argc > 7 || (lat = strtod(argv[4], &end), *end != '\0') ||
+			    (lon = strtod(argv[5], &end), *end != '\0') ||
+			    (argc == 7 && (alt = strtod(argv[6], &end), *end != '\0'))) {
+				fprintf(stderr, "hull: air: origin is LAT LON [ALT], degrees north and east, metres\n");
+				return 2;
+			}
+			snprintf(numbers, sizeof numbers, "%.9f %.9f %.3f", lat, lon, alt);
+		} else if (model) {
 			for (int i = 4; i < argc; i++)
 				if (sscanf(argv[i], "exponent=%lf", &exponent) != 1 && sscanf(argv[i], "loss=%lf", &loss) != 1 &&
 				    sscanf(argv[i], "shadow=%lf", &shadow) != 1 && sscanf(argv[i], "fading=%lf", &fading) != 1 &&

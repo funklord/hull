@@ -7,6 +7,8 @@
 #ifndef HULL_CORE_PLACES_H
 #define HULL_CORE_PLACES_H
 
+#include "gnss.h"
+
 /* `machine` on air `air` at (x, y) metres, sending at `tx_dbm`, where it
  * stays. 0, or -1 with why. */
 int hull_places_set(const char *air, const char *machine, double x, double y, double tx_dbm, char *why,
@@ -32,6 +34,16 @@ int hull_places_signal(const char *air, const char *tx, const char *rx, long lon
 /* Where `machine` stands on air `air` at `now_ms`, into `x` and `y`: 0, or
  * -1 where it is not placed there. */
 int hull_places_where(const char *air, const char *machine, long long now_ms, double *x, double *y);
+
+/* Where on the Earth air `air`'s (0, 0) is, for its GNSS receivers:
+ * `lat` and `lon` in degrees, `alt` metres above the sea; x is east and y
+ * north of it. 0 0 0 until set. 0, or -1 with why. */
+int hull_places_origin(const char *air, double lat, double lon, double alt, char *why, unsigned cap);
+
+/* What a GNSS receiver of `machine` on air `air` says at `now_ms`, into
+ * `fix` (gnss.h), all but its time: where it is and, on a leg, the leg's
+ * speed and course. 0, or -1 and no fix where it is not placed there. */
+int hull_places_gnss(const char *air, const char *machine, long long now_ms, hull_gnss_fix *fix);
 
 /* Every placed machine's table on air `air` told again at the next step,
  * changed or not, as a record of the air begins. */

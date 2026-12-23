@@ -144,6 +144,14 @@ them has:
   NAME X Y tx=0` -- 5 m apart a scan reports -61 dBm, past about 46 m
   nothing -- and a link drops by its supervision timeout when one walks
   out of range.
+- **GPS that follows the walk.** `(gnss (air "house"))` gives a vm a
+  serial port, ttyS0 unless `(port N)` says otherwise, on which a GNSS
+  receiver says NMEA once a second -- `$GPRMC`, `$GPGGA`, `$GPGSA`,
+  `$GPGSV` -- for gpsd or a plain `cat`: where the machine is placed on
+  the air as latitude and longitude, from `hull air house origin
+  59.3293 18.0686`, its speed and course while it walks, the host's UTC,
+  and no fix until it is placed. `hull line gnss-ID` shows the same on
+  the host. `make check-gnss` tests it.
 - **A modem.** `(modem mbim)` gives a vm a USB MBIM modem of hull's
   own, which Linux's cdc_mbim binds: a test SIM, registration at home,
   a bearer and its addresses by MBIM, its data out through the NAT,

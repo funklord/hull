@@ -550,6 +550,73 @@ static int on_line(hull_core *core, const char *name, char *why, size_t cap)
 	return hull_line_port(name, why, cap);
 }
 
+/*
+ * GNSS receivers (section 8.2): each machine's that asked for one, on the
+ * serial line gnss-ID, which its engine joins as a port; the core says
+ * NMEA into it once a second from where the machine stands on its air.
+ * Registered from an engine's thread, said from the loop's.
+ */
+#define MAX_GNSS 64
+
+static struct {
+	char id[64];
+	char air[80];
+	char line[48];
+}                      gnss[MAX_GNSS];
+static unsigned        gnss_count;
+static pthread_mutex_t gnss_lock = PTHREAD_MUTEX_INITIALIZER;
+
+static int on_gnss(hull_core *core, const char *air, char *why, size_t cap)
+{
+	const slot *s = core->slot;
+	char        name[48];
+	unsigned    i;
+	int         fd;
+
+	if (strlen(s->id) > 35u) {
+		snprintf(why, cap, "a machine with a GNSS receiver is named in 35 characters at most, its line being "
+		         "gnss-NAME");
+		return -1;
+	}
+	if (strlen(air) >= sizeof gnss[0].air) {
+		snprintf(why, cap, "a GNSS receiver's air is named in %zu characters at most", sizeof gnss[0].air - 1u);
+		return -1;
+	}
+	snprintf(name, sizeof name, "gnss-%.35s", s->id);
+	hull_line_logger(on_line_log);
+	if ((fd = hull_line_port(name, why, cap)) < 0)
+		return -1;
+	pthread_mutex_lock(&gnss_lock);
+	for (i = 0u; i < gnss_count && strcmp(gnss[i].id, s->id) != 0; i++)
+		;
+	if (i == MAX_GNSS) {
+		pthread_mutex_unlock(&gnss_lock);
+		close(fd);
+		snprintf(why, cap, "the core has %d GNSS receivers already, the most", MAX_GNSS);
+		return -1;
+	}
+	if (i == gnss_count)
+		gnss_count++;
+	snprintf(gnss[i].id, sizeof gnss[i].id, "%s", s->id);
+	snprintf(gnss[i].air, sizeof gnss[i].air, "%s", air);
+	snprintf(gnss[i].line, sizeof gnss[i].line, "%s", name);
+	pthread_mutex_unlock(&gnss_lock);
+	fprintf(stderr, "hull core: %s: a GNSS receiver on air %s, its NMEA on serial line %s\n", s->id, air, name);
+	return fd;
+}
+
+/* The machine's receiver gone, as it has ended. */
+static void gnss_forget(const char *id)
+{
+	pthread_mutex_lock(&gnss_lock);
+	for (unsigned i = 0u; i < gnss_count; i++)
+		if (strcmp(gnss[i].id, id) == 0) {
+			gnss[i] = gnss[--gnss_count];
+			break;
+		}
+	pthread_mutex_unlock(&gnss_lock);
+}
+
 static const hull_host_ops host_ops = {
 	.struct_size = sizeof (hull_host_ops),
 	.on_data     = on_data,
@@ -559,6 +626,7 @@ static const hull_host_ops host_ops = {
 	.log         = on_log,
 	.segment     = on_segment,
 	.line        = on_line,
+	.gnss        = on_gnss,
 };
 
 /* --- answering ----------------------------------------------------------- */
@@ -2134,6 +2202,8 @@ static int place_from_plan(const slot *s, const hull_sexpr_doc *doc, const hull_
 	free(airs[2]);
 	return failed;
 }
+/* When the GNSS receivers speak again: -1 for none. */
+static long long gnss_due = -1;
 
 static void forget_machine(slot *s)
 {
@@ -2141,6 +2211,7 @@ static void forget_machine(slot *s)
 
 	/* Gone from its air's places, the others' tables again without it. */
 	hull_places_forget(s->id);
+	gnss_forget(s->id);
 	places_due = 0;
 	if (s->kept && kept_path(s->id, path, sizeof path, ""))
 		unlink(path);
@@ -5247,6 +5318,39 @@ static void tell_places(const char *name, const char *machine, const char *signa
 }
 
 /*
+ * Each GNSS receiver's second (section 8.2): its NMEA said into its line,
+ * a fix where its machine is placed on its air and status V where it is
+ * not, the time the host's UTC. When it should be called again: at the
+ * next whole second of the host's clock, or -1 where there are none.
+ */
+static long long gnss_step(void)
+{
+	struct timespec now;
+	long long       utc_ms, wait;
+
+	clock_gettime(CLOCK_REALTIME, &now);
+	utc_ms = (long long)now.tv_sec * 1000ll + now.tv_nsec / 1000000;
+	pthread_mutex_lock(&gnss_lock);
+	for (unsigned i = 0u; i < gnss_count; i++) {
+		hull_gnss_fix fix;
+		char          text[1024];
+		size_t        n;
+
+		/* Where it was at the second the fix is stamped with, though the
+		 * loop came to it late. */
+		(void)hull_places_gnss(gnss[i].air, gnss[i].id, monotonic_ms() - utc_ms % 1000ll, &fix);
+		fix.utc_ms = utc_ms / 1000ll * 1000ll;
+		if ((n = hull_gnss_sentences(&fix, text, sizeof text)) != 0u &&
+		    hull_line_say(gnss[i].line, text, n) != 0)
+			fprintf(stderr, "hull core: %s: its GNSS receiver's line %s is gone; its NMEA is not said\n",
+			        gnss[i].id, gnss[i].line);
+	}
+	wait = gnss_count == 0u ? -1 : 1000ll - utc_ms % 1000ll;
+	pthread_mutex_unlock(&gnss_lock);
+	return wait < 0 ? -1 : monotonic_ms() + wait;
+}
+
+/*
  * `hull air NAME signal RX ...`, `place MACHINE X Y [tx=DBM]`, `move
  * MACHINE X Y SECONDS` and `model [exponent=N] [loss=DB]` (section 8.2):
  * by hand, or by where the machines are.
@@ -5305,7 +5409,7 @@ static void handle_air(client *c, uint32_t ch, const hull_sexpr_doc *body)
 		return;
 	}
 	if (hull_msg_find(body, "how", &value) && !hull_msg_string(body, &value, how, sizeof how)) {
-		send_error(c, ch, "air's how is signal, place, move, model, record or channels");
+		send_error(c, ch, "air's how is signal, place, move, model, record, channels or origin");
 		return;
 	}
 	if (hull_msg_find(body, "numbers", &value) && !hull_msg_string(body, &value, numbers, sizeof numbers)) {
@@ -5316,7 +5420,7 @@ static void handle_air(client *c, uint32_t ch, const hull_sexpr_doc *body)
 		air_channels(c, ch, name);
 		return;
 	}
-	if (strcmp(how, "model") != 0 && strcmp(how, "record") != 0 &&
+	if (strcmp(how, "model") != 0 && strcmp(how, "record") != 0 && strcmp(how, "origin") != 0 &&
 	    (!hull_msg_find(body, "machine", &value) || !hull_msg_string(body, &value, machine, sizeof machine) ||
 	     !is_label(machine))) {
 		send_error(c, ch, "air names the machine");
@@ -5336,6 +5440,21 @@ static void handle_air(client *c, uint32_t ch, const hull_sexpr_doc *body)
 			return;
 		}
 		places_due = 0;           /* every table at once, into the record */
+		send_simple(c, "(4:done", ch);
+		return;
+	}
+	if (strcmp(how, "origin") == 0) {
+		double lat = 0.0, lon = 0.0, alt = 0.0;
+
+		if (sscanf(numbers, "%lf %lf %lf", &lat, &lon, &alt) < 2) {
+			send_error(c, ch, "origin is LAT LON [ALT]");
+			return;
+		}
+		if (hull_places_origin(name, lat, lon, alt, why, sizeof why) != 0) {
+			send_error(c, ch, why);
+			return;
+		}
+		fprintf(stderr, "hull core: air %s: its origin at %.7f %.7f, %.1f m\n", name, lat, lon, alt);
 		send_simple(c, "(4:done", ch);
 		return;
 	}
@@ -7000,6 +7119,11 @@ static int core_loop(const char *host_arch, const char *broker_dir)
 
 			places_due = next < 0 ? -1 : monotonic_ms() + next;
 		}
+		/* GNSS receivers: their NMEA at each second of the host's clock. */
+		if (gnss_due < 0 && gnss_count != 0u)
+			gnss_due = 0;
+		if (gnss_due >= 0 && monotonic_ms() >= gnss_due)
+			gnss_due = gnss_step();
 		sample_usage(SAMPLE_MS);
 		admit_waiting();
 		if (!broker_mode)
@@ -7023,6 +7147,12 @@ static int core_loop(const char *host_arch, const char *broker_dir)
 			timeout = (int)PLACE_CHECK_MS;
 		if (places_due >= 0) {
 			long long wait = places_due - monotonic_ms();
+
+			if (wait < (long long)timeout)
+				timeout = wait < 0 ? 0 : (int)wait;
+		}
+		if (gnss_due >= 0) {
+			long long wait = gnss_due - monotonic_ms();
 
 			if (wait < (long long)timeout)
 				timeout = wait < 0 ? 0 : (int)wait;

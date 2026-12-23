@@ -19,6 +19,7 @@
  * STEP_MS while one moves or the air fades, and sent where they changed.
  */
 #include "places.h"
+#include "gnss.h"
 
 #include <math.h>
 #include <stdio.h>
@@ -48,6 +49,7 @@ typedef struct {
 	double fading_db;         /* each step's, likewise */
 	unsigned long long seed;
 	unsigned long long state; /* the fading's draws */
+	double origin_lat, origin_lon, origin_alt; /* where (0, 0) is on the Earth, for a GNSS */
 	placed at[MAX_PLACED];
 	unsigned count;
 } air;
@@ -343,4 +345,52 @@ void hull_places_retell(const char *name)
 
 	for (unsigned i = 0u; a != NULL && i < a->count; i++)
 		a->at[i].told[0] = '\0';
+}
+
+int hull_places_origin(const char *name, double lat, double lon, double alt, char *why, unsigned cap)
+{
+	air *a = find_air(name, 1);
+
+	if (a == NULL || !(lat >= -89.0 && lat <= 89.0) || !(lon >= -180.0 && lon <= 180.0) ||
+	    !(alt >= -1000.0 && alt <= 100000.0)) {
+		snprintf(why, cap, a == NULL ? "places on 16 airs at most"
+		                             : "an origin's latitude is -89 to 89, its longitude -180 to 180, its "
+		                               "altitude -1000 to 100000 metres");
+		return -1;
+	}
+	a->origin_lat = lat;
+	a->origin_lon = lon;
+	a->origin_alt = alt;
+	return 0;
+}
+
+int hull_places_gnss(const char *name, const char *machine, long long now_ms, hull_gnss_fix *fix)
+{
+	air    *a = find_air(name, 0);
+	placed *p = find_placed(a, machine);
+	double  x, y, vx = 0.0, vy = 0.0;
+
+	fix->fixed = 0;
+	fix->speed = fix->course = 0.0;
+	if (p == NULL)
+		return -1;
+	next_leg(p, now_ms);
+	where(p, now_ms, &x, &y);
+	/* On a leg, its steady speed; arrived, or still, none. */
+	if (p->to_ms > p->from_ms && now_ms >= p->from_ms && now_ms < p->to_ms) {
+		double seconds = (double)(p->to_ms - p->from_ms) / 1000.0;
+
+		vx = (p->to_x - p->x) / seconds;
+		vy = (p->to_y - p->y) / seconds;
+	}
+	hull_gnss_to_degrees(a->origin_lat, a->origin_lon, x, y, &fix->latitude, &fix->longitude);
+	fix->altitude = a->origin_alt;
+	fix->speed = hypot(vx, vy);
+	if (fix->speed > 0.0) {
+		fix->course = atan2(vx, vy) * 180.0 / 3.14159265358979323846;
+		if (fix->course < 0.0)
+			fix->course += 360.0;
+	}
+	fix->fixed = 1;
+	return 0;
 }

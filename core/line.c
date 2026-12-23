@@ -349,3 +349,24 @@ int hull_line_port(const char *name, char *why, size_t cap)
 	}
 	return pair[1];
 }
+
+int hull_line_say(const char *name, const void *bytes, size_t n)
+{
+	line *l = NULL;
+
+	pthread_mutex_lock(&lock);
+	for (unsigned k = 0u; k < MAX_LINES && l == NULL; k++)
+		if (lines[k] != NULL && strcmp(lines[k]->name, name) == 0)
+			l = lines[k];
+	if (l == NULL) {
+		pthread_mutex_unlock(&lock);
+		return -1;
+	}
+	/* From no port of its own, so to every one. */
+	spread(l, MAX_LINE_PORTS, bytes, n);
+	pthread_mutex_unlock(&lock);
+	if (write(wake[1], "", 1) < 0 && errno != EAGAIN) {
+		/* the relay sends it at its next round anyway */
+	}
+	return 0;
+}

@@ -1,10 +1,14 @@
 /*
  * places_test.c -- core/places.c's tables: what a placed machine hears by
  * the distance and the path loss, a walk's legs, shadowing the same both
- * ways and made again by its seed, fading that varies, and a machine gone.
+ * ways and made again by its seed, fading that varies, and a machine gone;
+ * and a GNSS receiver's NMEA from its place: checksums, degrees at a known
+ * origin and offset, speed in knots and course from the leg, and no fix
+ * where it is not placed.
  */
 #include "places.h"
 
+#include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -41,6 +45,146 @@ static void step(long long now)
 {
 	told = 0u;
 	(void)hull_places_step(now, tell);
+}
+
+/* Each sentence of `text` checked against its checksum: how many, or -1
+ * where one is wrong or ill-formed. */
+static int sentences_valid(const char *text)
+{
+	int count = 0;
+
+	while (*text != '\0') {
+		const char *star = strchr(text, '*');
+		unsigned    sum = 0u, said;
+
+		if (*text != '$' || star == NULL || sscanf(star + 1, "%2X", &said) != 1 || strncmp(star + 3, "\r\n", 2u) != 0)
+			return -1;
+		for (const char *c = text + 1; c < star; c++)
+			sum ^= (unsigned char)*c;
+		if (sum != said)
+			return -1;
+		count++;
+		text = star + 5;
+	}
+	return count;
+}
+
+/* The sentence of `text` beginning `$NAME,`, its fields into `out`, the
+ * checksum cut: out, or NULL where there is none. */
+static char *sentence_of(const char *text, const char *name, char *out, size_t cap)
+{
+	const char *at = strstr(text, name);
+	const char *star = at != NULL ? strchr(at, '*') : NULL;
+
+	if (star == NULL || (size_t)(star - at) >= cap)
+		return NULL;
+	memcpy(out, at, (size_t)(star - at));
+	out[star - at] = '\0';
+	return out;
+}
+
+static void gnss_cases(void)
+{
+	char          text[1024];
+	char          rmc[200], gga[200];
+	char          why[200];
+	double        lat, lon;
+	hull_gnss_fix fix;
+
+	/* The well-known GGA of NMEA's descriptions, *47. */
+	cases++;
+	hull_gnss_sentence("GPGGA,123519,4807.038,N,01131.000,E,1,08,0.9,545.4,M,46.9,M,,", text, sizeof text);
+	if (strcmp(text, "$GPGGA,123519,4807.038,N,01131.000,E,1,08,0.9,545.4,M,46.9,M,,*47\r\n") != 0)
+		FAIL("a GGA's checksum: %s", text);
+	/* WGS 84 at the equator: a degree of latitude 110574.3 m, of longitude
+	 * 111319.5 m; at 60 degrees north a km east is 0.0179211 degrees, about
+	 * cos(60) of the equator's, the ellipsoid's 0.25% more. */
+	hull_gnss_to_degrees(0.0, 0.0, 0.0, 1000.0, &lat, &lon);
+	cases++;
+	if (fabs(lat - 0.00904369) > 1e-8 || fabs(lon) > 1e-12)
+		FAIL("a km north of 0 0 is %.9f %.9f, not 0.009043695 0", lat, lon);
+	hull_gnss_to_degrees(0.0, 0.0, 111319.49, 0.0, &lat, &lon);
+	cases++;
+	if (fabs(lat) > 1e-12 || fabs(lon - 1.0) > 1e-7)
+		FAIL("111319.49 m east of 0 0 is %.9f %.9f, not 0 1", lat, lon);
+	hull_gnss_to_degrees(60.0, 10.0, 1000.0, 0.0, &lat, &lon);
+	cases++;
+	if (fabs(lat - 60.0) > 1e-12 || fabs(lon - 10.0179211) > 1e-7)
+		FAIL("a km east of 60 10 is %.9f %.9f, not 60 10.0179211", lat, lon);
+
+	/* Placed 100 m east and 200 m north of Stockholm's 59.3293 18.0686,
+	 * 59.3310953 18.0703567: 5919.86572 N 01804.22140 E. */
+	hull_places_origin("g", 59.3293, 18.0686, 28.0, why, sizeof why);
+	hull_places_set("g", "rx", 100.0, 200.0, 20.0, why, sizeof why);
+	cases++;
+	if (hull_places_gnss("g", "rx", 1000, &fix) != 0 || !fix.fixed || fix.speed != 0.0)
+		FAIL("a placed, still receiver had no fix, or a speed of %g", fix.speed);
+	fix.utc_ms = 1766491205000ll;     /* 2025-12-23 12:00:05 */
+	cases++;
+	if (hull_gnss_sentences(&fix, text, sizeof text) == 0u || sentences_valid(text) != 5)
+		FAIL("RMC, GGA, GSA and two GSV were not said, each with its checksum: %s", text);
+	cases++;
+	if (sentence_of(text, "$GPRMC,", rmc, sizeof rmc) == NULL ||
+	    strcmp(rmc, "$GPRMC,120005.00,A,5919.86572,N,01804.22140,E,0.00,,231225,,,A") != 0)
+		FAIL("the still receiver's RMC: %s", rmc);
+	cases++;
+	if (sentence_of(text, "$GPGGA,", gga, sizeof gga) == NULL ||
+	    strcmp(gga, "$GPGGA,120005.00,5919.86572,N,01804.22140,E,1,08,0.9,28.0,M,0.0,M,,") != 0)
+		FAIL("the still receiver's GGA: %s", gga);
+
+	/* Walking north 60 m in 10 s, 6 m/s, 11.66 knots, course 0; then east,
+	 * then south-west at 45 degrees. */
+	{
+		const double legs[] = { 100.0, 260.0, 10.0, 160.0, 260.0, 20.0, 120.0, 220.0, 10.0 };
+
+		hull_places_move("g", "rx", legs, 3u, 1000, why, sizeof why);
+	}
+	hull_places_gnss("g", "rx", 6000, &fix);
+	fix.utc_ms = 1766491205000ll;
+	hull_gnss_sentences(&fix, text, sizeof text);
+	cases++;
+	if (sentence_of(text, "$GPRMC,", rmc, sizeof rmc) == NULL || strstr(rmc, ",11.66,0.0,231225,") == NULL)
+		FAIL("walking north at 6 m/s, the RMC: %s", rmc);
+	hull_gnss_to_degrees(59.3293, 18.0686, 100.0, 230.0, &lat, &lon);
+	cases++;
+	if (fabs(fix.latitude - lat) > 1e-9 || fabs(fix.longitude - lon) > 1e-9)
+		FAIL("halfway north the fix is %.7f %.7f, not %.7f %.7f", fix.latitude, fix.longitude, lat, lon);
+	hull_places_gnss("g", "rx", 16000, &fix);
+	cases++;
+	if (fabs(fix.speed - 3.0) > 1e-9 || fabs(fix.course - 90.0) > 1e-9)
+		FAIL("walking east 60 m in 20 s: %g m/s, course %g", fix.speed, fix.course);
+	hull_places_gnss("g", "rx", 36000, &fix);
+	cases++;
+	if (fabs(fix.speed - sqrt(3200.0) / 10.0) > 1e-9 || fabs(fix.course - 225.0) > 1e-9)
+		FAIL("walking south-west: %g m/s, course %g", fix.speed, fix.course);
+	hull_places_gnss("g", "rx", 60000, &fix);
+	cases++;
+	if (!fix.fixed || fix.speed != 0.0)
+		FAIL("arrived, the receiver moves at %g m/s", fix.speed);
+
+	/* Not placed: status V, no position, quality 0. */
+	cases++;
+	if (hull_places_gnss("g", "nobody", 1000, &fix) == 0 || fix.fixed)
+		FAIL("an unplaced receiver had a fix");
+	fix.utc_ms = 1766491205000ll;
+	hull_gnss_sentences(&fix, text, sizeof text);
+	cases++;
+	if (sentences_valid(text) != 4 || sentence_of(text, "$GPRMC,", rmc, sizeof rmc) == NULL ||
+	    strcmp(rmc, "$GPRMC,120005.00,V,,,,,,,231225,,,N") != 0 ||
+	    sentence_of(text, "$GPGGA,", gga, sizeof gga) == NULL || strncmp(gga, "$GPGGA,120005.00,,,,,0,", 23u) != 0)
+		FAIL("an unplaced receiver said: %s", text);
+	/* South and west: hemispheres, and minutes rounding to 60 carried. */
+	fix.fixed = 1;
+	fix.latitude = -33.8688;
+	fix.longitude = -70.9999999999;
+	fix.speed = 0.0;
+	hull_gnss_sentences(&fix, text, sizeof text);
+	cases++;
+	if (sentence_of(text, "$GPRMC,", rmc, sizeof rmc) == NULL || strstr(rmc, ",A,3352.12800,S,07100.00000,W,") == NULL)
+		FAIL("south and west: %s", rmc);
+	cases++;
+	if (hull_places_origin("g", 95.0, 0.0, 0.0, why, sizeof why) == 0)
+		FAIL("an origin at 95 degrees north was taken");
 }
 
 int main(void)
@@ -178,6 +322,7 @@ int main(void)
 		    hull_places_model("a", 0.5, 40.0, 0.0, 0.0, 1ull, why, sizeof why) == 0)
 			FAIL("a move of an unplaced machine, a leg of negative time, or an exponent of 0.5 was taken");
 	}
+	gnss_cases();
 	printf("places: %u cases, %u failed\n", cases, failures);
 	return failures == 0u ? 0 : 1;
 }

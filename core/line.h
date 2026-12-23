@@ -24,6 +24,11 @@ extern "C" {
  * fd, or -1 with the reason in `why`. */
 int hull_line_port(const char *name, char *why, size_t cap);
 
+/* `n` bytes given to every port of the line `name`, as from one more port
+ * that hears nothing: how the core's GNSS receivers speak (section 8.2).
+ * 0, or -1 where there is no such line yet. */
+int hull_line_say(const char *name, const void *bytes, size_t n);
+
 /* Where the lines log: `log(level, text)`, level 0 debug to 3 error, as
  * hull_host_ops' log. Unset, they say nothing. */
 void hull_line_logger(void (*log)(int level, const char *text));

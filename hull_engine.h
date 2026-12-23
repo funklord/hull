@@ -164,6 +164,14 @@ typedef struct hull_host_ops {
 	 * line's bytes unframed, which the engine closes when the machine is
 	 * done. The fd, or -1 with the reason in `why`. */
 	int  (*line)     (hull_core*, const char *name, char *why, size_t cap);
+
+	/* Appended (rule 4): read it only where struct_size reaches it.
+	 * A GNSS receiver's port for the machine, following its place on the
+	 * air `air` (project.md section 8.2): the machine's end of a stream
+	 * socket on which the core sends NMEA 0183 once a second, a serial
+	 * port's bytes as a line's are, which the engine closes when the
+	 * machine is done. The fd, or -1 with the reason in `why`. */
+	int  (*gnss)     (hull_core*, const char *air, char *why, size_t cap);
 } hull_host_ops;
 
 /* ---- Engine operations ---------------------------------------------------

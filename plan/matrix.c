@@ -593,6 +593,9 @@ hull_matrix_status hull_matrix_resolve(const hull_spec *spec, const hull_sexpr_f
 		/* bluetooth.air, a vm's Bluetooth LE controller on an air. */
 		else if (hull_sexpr_is(&spec->doc, &key, "bluetooth"))
 			resolve_record(&r, "bluetooth", &entry);
+		/* gnss.air and gnss.port, a receiver on an air's places. */
+		else if (hull_sexpr_is(&spec->doc, &key, "gnss"))
+			resolve_record(&r, "gnss", &entry);
 		else if (hull_sexpr_is(&spec->doc, &key, "backend") ||
 		         hull_sexpr_is(&spec->doc, &key, "restart") ||
 		         hull_sexpr_is(&spec->doc, &key, "env_file") ||

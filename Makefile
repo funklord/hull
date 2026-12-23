@@ -155,7 +155,7 @@ FRAME_GEN    = $(GEN_DIR)/frame.c $(GEN_DIR)/frame.h $(GEN_DIR)/frame_edit.h $(G
 DISC_GEN     = $(GEN_DIR)/disc.c $(GEN_DIR)/disc.h $(GEN_DIR)/disc_edit.h $(GEN_DIR)/disc_build.h
 WIRE_OBJS    = $(BUILD_DIR)/core/wire.o $(GEN_DIR)/frontend.o $(GEN_DIR)/protocol.o \
                $(BUILD_DIR)/agent/framing.o $(GEN_DIR)/message.o
-CORE_OBJS    = $(BUILD_DIR)/core/core.o $(BUILD_DIR)/core/places.o $(BUILD_DIR)/core/segment.o $(BUILD_DIR)/core/line.o $(BUILD_DIR)/core/runs.o $(BUILD_DIR)/core/groups.o \
+CORE_OBJS    = $(BUILD_DIR)/core/core.o $(BUILD_DIR)/core/places.o $(BUILD_DIR)/core/gnss.o $(BUILD_DIR)/core/segment.o $(BUILD_DIR)/core/line.o $(BUILD_DIR)/core/runs.o $(BUILD_DIR)/core/groups.o \
                $(GEN_DIR)/frame.o \
                $(GEN_DIR)/frame_derived.o $(WIRE_OBJS)
 # hull-fuzznet, whose rules are under `hosts over fuzznet`.
@@ -484,7 +484,7 @@ TEST_BINS = $(BUILD_DIR)/test/sexpr_test $(BUILD_DIR)/test/framing_test \
 CPPFLAGS += -I. -Isexpr -Iagent -Ispec -Iplan -Iengine -Istore -Ioci -Icli -Icore -I$(GEN_DIR) -I$(SITU_RUNTIME)
 
 .PHONY: esp-qemu-lora check-tsan qemu-emmc install-esp
-.PHONY: all install uninstall deb deb-clean screenshots gui check-gui kernel limine nss root install-root check check-docker check-pc check-android check-cuttlefish check-hw check-broker check-broker-wire check-virtiofs check-images check-legacy check-windows kernel-check kernel-cves check-remote hull-fuzznet install-fuzznet check-fuzznet check-keeper install-esp-qemu esp-patch check-qemu check-screen check-86box check-arm64-host check-riscv64-host check-s390x-host check-ppc64le-host check-root check-air check-ble check-quiet check-modem check-systemd check-vfio check-disk check-usb check-usbredir check-vhost vhost-device dosemu2 cross-ppc64le qemu-ppc qemu-mips check-board check-sanitize sanitize-run check-fuzz check-flip check-line check-nes hull-nes mesen-core apple2-core hull-apple2 check-apple2 install-apple2 hull-genesis genesis-core check-genesis install-genesis hull-32x picodrive-core test vectors style style-source style-tool style-docs contract hooks clean help install-nss install-nes install-apparmor FORCE
+.PHONY: all install uninstall deb deb-clean screenshots gui check-gui kernel limine nss root install-root check check-docker check-pc check-android check-cuttlefish check-hw check-broker check-broker-wire check-virtiofs check-images check-legacy check-windows kernel-check kernel-cves check-remote hull-fuzznet install-fuzznet check-fuzznet check-keeper install-esp-qemu esp-patch check-qemu check-screen check-86box check-arm64-host check-riscv64-host check-s390x-host check-ppc64le-host check-root check-air check-ble check-quiet check-modem check-systemd check-vfio check-disk check-usb check-usbredir check-vhost vhost-device dosemu2 cross-ppc64le qemu-ppc qemu-mips check-board check-sanitize sanitize-run check-fuzz check-flip check-line check-nes hull-nes mesen-core apple2-core hull-apple2 check-apple2 install-apple2 hull-genesis genesis-core check-genesis install-genesis hull-32x picodrive-core test vectors style style-source style-tool style-docs contract hooks clean help install-nss install-nes install-apparmor FORCE check-gnss
 
 # The software: hull, and the agent its vm and emu engines boot. The NSS
 # module is a helper beside it, which nothing in hull needs to run and
@@ -694,6 +694,7 @@ help:
 	@echo '  check-root    root mode'"'"'s native grants, hull-root setuid, inside a vm'
 	@echo '  check-air     a roam between access points on an air, three vms, and an ESP32 joining them'
 	@echo '  check-ble     Bluetooth LE on an air: a scan by distance, a link walked out of range'
+	@echo '  check-gnss    a vm'"'"'s GNSS receiver following its walk on an air, one vm'
 	@echo '  check-quiet   a guaranteed machine'"'"'s work with the host loaded, measured'
 	@echo '  check-modem   a USB MBIM modem of hull'"'"'s own in a vm'
 	@echo '  check-systemd systemd as a chroot machine'"'"'s init in a delegated cgroup, inside a vm'
@@ -1370,10 +1371,10 @@ $(BUILD_DIR)/test/json_test: $(TEST_JSON_OBJS) $(BUILD_DIR)/oci/json.o
 $(BUILD_DIR)/test/runtime_test: $(TEST_RUNTIME_OBJS) $(BUILD_DIR)/cli/runtime.o
 	$(CC) $(HOST_CFLAGS) -o $@ $^
 
-$(BUILD_DIR)/test/places_test: $(TEST_PLACES_OBJS) $(BUILD_DIR)/core/places.o
+$(BUILD_DIR)/test/places_test: $(TEST_PLACES_OBJS) $(BUILD_DIR)/core/places.o $(BUILD_DIR)/core/gnss.o
 	$(CC) $(HOST_CFLAGS) -o $@ $^ -lm
 
-$(BUILD_DIR)/test/segment_test: $(TEST_SEGMENT_OBJS) $(BUILD_DIR)/core/segment.o $(BUILD_DIR)/core/places.o \
+$(BUILD_DIR)/test/segment_test: $(TEST_SEGMENT_OBJS) $(BUILD_DIR)/core/segment.o $(BUILD_DIR)/core/places.o $(BUILD_DIR)/core/gnss.o \
                                 $(GEN_DIR)/frame.o $(GEN_DIR)/frame_derived.o \
                                 $(BUILD_DIR)/situ/situ.o
 	$(CC) $(HOST_CFLAGS) -o $@ $^ -pthread -lm
@@ -2082,6 +2083,11 @@ check-air: $(HULL) $(AGENT_BIN)
 	BUILD_DIR='$(BUILD_DIR)' sh test/air_test.sh '$(HULL)'; first=$$?; \
 		HULL_ESP_LORA_QEMU='$(or $(HULL_ESP_LORA_QEMU),$(if $(wildcard $(ESP_QEMU_LORA)),$(abspath $(ESP_QEMU_LORA))))' \
 		BUILD_DIR='$(BUILD_DIR)' sh test/air_board_test.sh '$(HULL)' && [ $$first -eq 0 ]
+
+# A vm's GNSS receiver, NMEA on a serial port from its place on an air
+# (project.md section 8.2).
+check-gnss: $(HULL) $(AGENT_BIN)
+	BUILD_DIR='$(BUILD_DIR)' sh test/gnss_test.sh '$(HULL)'
 
 # A cellular modem a vm sees, hull modem-device's MBIM device on its xHCI
 # (project.md section 4.13).
