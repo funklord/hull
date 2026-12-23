@@ -754,6 +754,14 @@ static void ask_dns(const char *step, const char *shown, const char *name, unsig
 
 /* Until this process has used `ms` of CPU time. */
 /* For qsort: two longs, smaller first. */
+/* From `from` to `to`, in nanoseconds: a run timed by whole seconds of
+ * tv_sec would last anything from SECONDS - 1 to SECONDS, by where in a
+ * second it began, and its rate be off by as much. */
+static long long elapsed_ns(const struct timespec *from, const struct timespec *to)
+{
+	return (long long)(to->tv_sec - from->tv_sec) * 1000000000LL + (to->tv_nsec - from->tv_nsec);
+}
+
 static int by_value(const void *a, const void *b)
 {
 	long x = *(const long *)a;
@@ -1683,7 +1691,7 @@ int main(int argc, char **argv)
 							x = x * 1103515245u + 12345u;
 						done++;
 						clock_gettime(CLOCK_MONOTONIC, &now);
-					} while (now.tv_sec - start.tv_sec < seconds);
+					} while (elapsed_ns(&start, &now) < seconds * 1000000000LL);
 					(void)!write(pipe_fd[1], &done, sizeof done);
 					_exit(0);
 				}
@@ -1698,7 +1706,7 @@ int main(int argc, char **argv)
 				if (samples < (long)(sizeof late / sizeof late[0]))
 					late[samples++] = ((now.tv_sec - before.tv_sec) * 1000000000L +
 					                   (now.tv_nsec - before.tv_nsec) - 1000000L) / 1000L;
-			} while (now.tv_sec - start.tv_sec < seconds);
+			} while (elapsed_ns(&start, &now) < seconds * 1000000000LL);
 			for (long w = 0; w < workers; w++) {
 				unsigned long long one = 0ull;
 
@@ -1762,11 +1770,14 @@ int main(int argc, char **argv)
 				clock_gettime(CLOCK_MONOTONIC, &now);
 				took[samples++] = ((now.tv_sec - before.tv_sec) * 1000000000L +
 				                   (now.tv_nsec - before.tv_nsec)) / 1000L;
-			} while (now.tv_sec - start.tv_sec < seconds && samples < (long)(sizeof took / sizeof took[0]));
+			} while (elapsed_ns(&start, &now) < seconds * 1000000000LL &&
+			         samples < (long)(sizeof took / sizeof took[0]));
 			close(fd);
 			free(block);
 			qsort(took, (size_t)samples, sizeof took[0], by_value);
-			printf("disk=reads %ld/s p99 %ld us max %ld us\n", samples / seconds,
+			/* By the time it read for, which a full array of samples ends early. */
+			printf("disk=reads %lld/s p99 %ld us max %ld us\n",
+			       elapsed_ns(&start, &now) > 0 ? samples * 1000000000LL / elapsed_ns(&start, &now) : 0LL,
 			       samples > 0 ? took[samples * 99 / 100] : -1L, samples > 0 ? took[samples - 1] : -1L);
 			i += 2;
 		} else if (strcmp(step, "flood") == 0 && i + 2 < argc) {
