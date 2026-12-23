@@ -60,8 +60,14 @@ subprocess.run(["ip", "link", "set", "usb0", "up"], check=False)
 time.sleep(1)
 carrier = open("/sys/class/net/usb0/carrier").read().strip() if os.path.exists("/sys/class/net/usb0") else "none"
 print("carrier=%s" % carrier)
-lease = subprocess.run(["busybox", "udhcpc", "-i", "usb0", "-n", "-q", "-t", "5", "-T", "1", "-s", "/bin/true"],
+# The lease's resolvers and search domain, by udhcpc's script: the module's,
+# never the host's.
+with open("/tmp/lease.sh", "w") as script:
+	script.write('#!/bin/sh\n[ "$1" = bound ] && echo "lease_dns=$dns domain=$domain"\nexit 0\n')
+os.chmod("/tmp/lease.sh", 0o755)
+lease = subprocess.run(["busybox", "udhcpc", "-i", "usb0", "-n", "-q", "-t", "5", "-T", "1", "-s", "/tmp/lease.sh"],
                        capture_output=True, text=True, timeout=20)
+print(([x for x in lease.stdout.split("\n") if x.startswith("lease_dns=")] or ["lease_dns=none"])[0])
 offered = [x for x in (lease.stdout + lease.stderr).split("\n") if "obtained" in x]
 print("dhcp=%s" % (offered[0].split("lease of ")[1].split()[0] if offered and "lease of " in offered[0] else "none"))
 subprocess.run(["ip", "addr", "add", "10.64.64.2/24", "dev", "usb0"], check=False)

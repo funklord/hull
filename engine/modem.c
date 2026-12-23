@@ -1507,9 +1507,35 @@ static void packet(session *l, uint32_t type, uint64_t id, const unsigned char *
 
 /* --- the bearer's data ---------------------------------------------------------- */
 
+/* The host's first IPv4 nameserver, from /etc/resolv.conf, into `out`:
+ * what passt forwards the bearer's DNS to, which its -D would otherwise
+ * replace. "" where there is none. */
+static void host_resolver(char *out, size_t cap)
+{
+	char  line[256];
+	FILE *in = fopen("/etc/resolv.conf", "re");
+
+	out[0] = '\0';
+	while (in != NULL && fgets(line, sizeof line, in) != NULL) {
+		char address[64];
+
+		if (sscanf(line, " nameserver %63s", address) == 1 && strchr(address, ':') == NULL) {
+			snprintf(out, cap, "%s", address);
+			break;
+		}
+	}
+	if (in != NULL)
+		fclose(in);
+}
+
 static int start_passt(void)
 {
-	int pair[2];
+	int  pair[2];
+	char resolver[64];
+
+	host_resolver(resolver, sizeof resolver);
+	if (resolver[0] == '\0')
+		say("the host names no IPv4 nameserver: the bearer's DNS answers nothing", NULL);
 
 	if (socketpair(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0, pair) != 0)
 		return -1;
@@ -1521,10 +1547,17 @@ static int start_passt(void)
 		for (int fd = 4; fd < 1024; fd++)
 			close(fd);
 		/* As a machine's own network: no way to the host's loopback,
-		 * DNS at the gateway forwarded to the host's resolvers. */
+		 * DNS at the gateway forwarded to the host's resolvers. What its
+		 * DHCP names is the module's, never the host's resolv.conf (its
+		 * resolvers and search domain reached the guest, netcfgd found):
+		 * for MBIM the gateway; for an AT module, as the EG916Q-GL's
+		 * class does, resolvers that answer nothing -- TEST-NET-1's,
+		 * routed nowhere -- the working one coming only by +CGCONTRDP. */
 		execlp("passt", "passt", "--quiet", "--fd", "3", "--ipv4-only", "--address", "10.64.64.2",
 		       "--netmask", "24", "--gateway", "10.64.64.1", "--no-map-gw", "--dns-forward", "10.64.64.1",
-		       "--tcp-ports", "none", "--udp-ports", "none", (char *)NULL);
+		       "--dns-host", resolver[0] != '\0' ? resolver : "127.0.0.1",
+		       "-D", at_kind ? "192.0.2.3" : "10.64.64.1", "-D", at_kind ? "192.0.2.4" : "10.64.64.1",
+		       "--no-dhcp-search", "--tcp-ports", "none", "--udp-ports", "none", (char *)NULL);
 		_exit(127);
 	}
 	close(pair[1]);

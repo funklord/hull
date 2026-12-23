@@ -126,6 +126,11 @@ cases=$((cases + 1))
 printf '%s\n' "$said" | grep -qx 'carrier=1' && printf '%s\n' "$said" | grep -qx 'dhcp=10.64.64.2' &&
 	printf '%s\n' "$said" | grep -q '^dns=answered rcode [0-9]*$' && printf '%s\n' "$said" | grep -qx 'carrier_after=0' ||
 	fail "usb0 was not up with the context, its lease and data both ways, and down after" "$said"
+# The lease names the module's resolvers, as an EG916Q-GL's does ones that
+# answer nothing, and no search domain: never the host's resolv.conf.
+cases=$((cases + 1))
+printf '%s\n' "$said" | grep -qx 'lease_dns=192.0.2.3 192.0.2.4 domain=' ||
+	fail "usb0's DHCP lease named other resolvers than the module's, or a search domain" "$said"
 cases=$((cases + 1))
 printf '%s\n' "$said" | grep -qxF 'refuse=+CME ERROR: requested service option not subscribed' &&
 	printf '%s\n' "$said" | grep -qxF 'ceer=+CEER: Requested service option not subscribed|OK' ||
