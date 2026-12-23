@@ -37,6 +37,7 @@
 #include <sys/stat.h>
 #include <sys/un.h>
 #include <sys/wait.h>
+#include <time.h>
 #include <unistd.h>
 
 /* --- usbredir's numbers --------------------------------------------------- */
@@ -134,7 +135,20 @@ typedef struct {
 	int           defined;            /* context 1 defined */
 	char          cause[80];          /* AT+CEER's: the last failure's */
 	int           link_told;          /* the ECM link last notified: -1 never */
+	int           cgerep;             /* AT+CGEREP=1: +CGEV reported */
+	/* A bearer on APN "drop": the network takes it down 3 s after it came
+	 * up, CLOCK_MONOTONIC seconds, 0 for none (network_drop). */
+	double        drop_at;
 } session;
+
+/* CLOCK_MONOTONIC, in seconds. */
+static double now_seconds(void)
+{
+	struct timespec t;
+
+	clock_gettime(CLOCK_MONOTONIC, &t);
+	return (double)t.tv_sec + (double)t.tv_nsec / 1e9;
+}
 
 /* The bearer's network: a passt of the modem's, given the bearer's
  * addresses, speaking qemu's stream (a 4-byte length, big-endian, and an
@@ -566,10 +580,13 @@ static void basic(session *l, uint32_t transaction, uint32_t cid, int set, const
 				} else {
 					l->changed = !l->active;
 					l->active = 1;
+					/* APN "drop": up, and taken down by the network soon. */
+					l->drop_at = strcmp(apn, "drop") == 0 ? now_seconds() + 3.0 : 0.0;
 				}
 			} else {
 				l->changed = l->active;
 				l->active = 0;
+				l->drop_at = 0.0;
 			}
 			if (status != MBIM_STATUS_SUCCESS)
 				fprintf(stderr, "hull modem: a bearer on APN \"%s\" refused, cause %u\n", apn,
@@ -976,6 +993,7 @@ static int at_command(session *l, char *command)
 		    (rest[2] == '\0' || strcmp(rest + 2, ",1") == 0)) {
 			if (rest[1] == '0') {
 				l->active = 0;
+				l->drop_at = 0.0;
 				tell_link(l);
 				return 0;
 			}
@@ -998,7 +1016,21 @@ static int at_command(session *l, char *command)
 				return 1;
 			}
 			l->active = 1;
+			l->drop_at = strcmp(l->apn, "drop") == 0 ? now_seconds() + 3.0 : 0.0;
 			tell_link(l);
+			return 0;
+		}
+		cme(l, 50u, "incorrect parameters");
+		return 1;
+	}
+	if (strcmp(name, "+CGEREP") == 0) {
+		if (strcmp(rest, "?") == 0) {
+			snprintf(text, sizeof text, "+CGEREP: %d,0", l->cgerep);
+			tty_line(l, text);
+			return 0;
+		}
+		if (rest[0] == '=' && (rest[1] == '0' || rest[1] == '1' || rest[1] == '2')) {
+			l->cgerep = rest[1] != '0';
 			return 0;
 		}
 		cme(l, 50u, "incorrect parameters");
@@ -1090,6 +1122,48 @@ static void at_bytes(session *l, const unsigned char *bytes, size_t length)
 			l->line[l->line_length++] = c;
 	}
 	flush_tty(l);
+}
+
+/* The network takes the bearer down, as a cell does on its own (APN
+ * "drop", 3 s after it came up): MBIM's CONNECT indicated unasked,
+ * deactivated by 3GPP's cause 36, regular deactivation, and told by
+ * RESPONSE_AVAILABLE; or AT's link down by ECM's notice, +CGEV where
+ * AT+CGEREP asked for it, and AT+CEER's cause. */
+static void network_drop(session *l)
+{
+	l->drop_at = 0.0;
+	if (!l->active)
+		return;
+	l->active = 0;
+	say("the network took the bearer on APN \"drop\" down", "cause 36, regular deactivation");
+	if (at_kind) {
+		snprintf(l->cause, sizeof l->cause, "Regular deactivation");
+		tell_link(l);
+		if (l->cgerep) {
+			tty_line(l, "+CGEV: NW PDN DEACT 1");
+			flush_tty(l);
+		}
+		return;
+	}
+	{
+		unsigned char m[4096];
+
+		put32(m, 0x80000007u);              /* MBIM_INDICATE_STATUS_MSG */
+		put32(m + 4, 44u + 36u);
+		put32(m + 8, 0u);
+		put32(m + 12, 1u);
+		put32(m + 16, 0u);
+		memcpy(m + 20, basic_connect, 16u);
+		put32(m + 36, CID_CONNECT);
+		put32(m + 40, 36u);
+		memset(m + 44, 0, 36u);
+		put32(m + 44 + 4, 3u);              /* deactivated */
+		put32(m + 44 + 12, 1u);             /* IPv4 */
+		memcpy(m + 44 + 16, context_internet, 16u);
+		put32(m + 44 + 32, 36u);
+		respond(l, m, 44u + 36u);
+		notify(l);
+	}
 }
 
 static void control(session *l, uint64_t id, const unsigned char *head, const unsigned char *data, size_t data_length)
@@ -1653,11 +1727,20 @@ static void serve(int fd)
 		ssize_t       got;
 		size_t        at = 0u;
 
-		if (poll(ready, passt_fd >= 0 ? 2u : 1u, -1) < 0) {
+		int timeout = -1;
+
+		if (l.drop_at != 0.0) {
+			double wait = l.drop_at - now_seconds();
+
+			timeout = wait <= 0.0 ? 0 : (int)(wait * 1000.0) + 1;
+		}
+		if (poll(ready, passt_fd >= 0 ? 2u : 1u, timeout) < 0) {
 			if (errno == EINTR)
 				continue;
 			return;
 		}
+		if (l.drop_at != 0.0 && now_seconds() >= l.drop_at)
+			network_drop(&l);
 		if (passt_fd >= 0 && ready[1].revents != 0)
 			read_passt(&l);
 		if (ready[0].revents == 0)

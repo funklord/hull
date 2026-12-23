@@ -83,3 +83,17 @@ time.sleep(1)
 print("carrier_after=%s" % open("/sys/class/net/usb0/carrier").read().strip())
 print("refuse=%s" % at("AT+CGDCONT=1,\"IP\",\"refused\";+CGACT=1,1"))
 print("ceer=%s" % at("AT+CEER"))
+# A bearer the network takes down: on APN "drop", 3 s after it came up,
+# +CGEV told (AT+CGEREP=1), usb0's carrier gone, AT+CEER's cause.
+print("cgerep=%s" % at("AT+CGEREP=1"))
+print("drop_up=%s" % at("AT+CGDCONT=1,\"IP\",\"drop\";+CGACT=1,1"))
+heard = b""
+deadline = time.monotonic() + 8.0
+while b"+CGEV" not in heard and time.monotonic() < deadline:
+	ready, _, _ = select.select([fd], [], [], 0.5)
+	if ready:
+		heard += os.read(fd, 4096)
+print("cgev=%s" % ([x for x in heard.decode(errors="replace").replace("\r", "\n").split("\n") if x.startswith("+CGEV")] or ["none"])[0])
+time.sleep(1)
+print("carrier_dropped=%s" % open("/sys/class/net/usb0/carrier").read().strip())
+print("ceer_dropped=%s" % at("AT+CEER"))

@@ -9,6 +9,7 @@ import os
 import select
 import struct
 import sys
+import time
 
 BASIC = bytes([0xa2, 0x89, 0xcc, 0x33, 0xbc, 0xbb, 0x8b, 0x4f,
                0xb6, 0xb0, 0x13, 0x3e, 0xc2, 0xaa, 0xe6, 0xdf])
@@ -110,3 +111,19 @@ print("refused=%d %d cause %d" % (status, struct.unpack_from("<I", state, 4)[0],
 # command, for any still waiting.
 command(9, False)
 print("indications=%s" % ",".join(str(cid) for cid in indicated))
+# A bearer the network takes down: on APN "drop", 3 s after it came up,
+# told unasked by INDICATE_STATUS for CONNECT, deactivated, cause 36.
+status, state = connect("drop")
+print("drop_connect=%d %d" % (status, struct.unpack_from("<I", state, 4)[0]))
+dropped = "none"
+
+deadline = time.monotonic() + 8.0
+while dropped == "none" and time.monotonic() < deadline:
+	ready, _, _ = select.select([fd], [], [], 1.0)
+	if not ready:
+		continue
+	answer = os.read(fd, 4096)
+	kind, = struct.unpack_from("<I", answer, 0)
+	if kind == 0x80000007 and struct.unpack_from("<I", answer, 36)[0] == 12:
+		dropped = "%d cause %d" % (struct.unpack_from("<I", answer, 44 + 4)[0], struct.unpack_from("<I", answer, 44 + 32)[0])
+print("dropped=%s" % dropped)

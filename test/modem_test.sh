@@ -44,7 +44,7 @@ if [ ! -r /dev/kvm ] || [ ! -w /dev/kvm ]; then
 	exit 1
 fi
 
-printf '(machine (source "dir:/") (backend vm) (mutable overlay) (network none) (modem mbim) (command "/bin/sh" "-c" "sleep 4; dmesg | grep -E %s; ls /dev/cdc-wdm*; ip -br link | grep -o %s; timeout 30 python3 %s"))\n' \
+printf '(machine (source "dir:/") (backend vm) (mutable overlay) (network none) (modem mbim) (command "/bin/sh" "-c" "sleep 4; dmesg | grep -E %s; ls /dev/cdc-wdm*; ip -br link | grep -o %s; timeout 45 python3 %s"))\n' \
 	"'idVendor=1209, idProduct=0001|Product: hull MBIM modem|cdc_mbim.*cdc-wdm0'" "'^wwan[0-9]*'" \
 	"$(cd "$(dirname "$0")" && pwd)/modem_mbim.py" > "$dir/m.conf"
 out=$(cd / && timeout -k 3 120 "$hull" run -f "$dir/m.conf" 2>&1)
@@ -73,6 +73,11 @@ printf '%s\n' "$out" | grep -q '^refused=2 [0-9]* cause 33$' ||
 cases=$((cases + 1))
 printf '%s\n' "$out" | grep -qx 'indications=10,12' ||
 	fail "the attach and the bearer's activation were not indicated, unasked, as a module does" "$out"
+# A bearer the network takes down (APN "drop", 3 s after it came up), told
+# unasked: CONNECT indicated deactivated, by 3GPP's cause 36.
+cases=$((cases + 1))
+printf '%s\n' "$out" | grep -qx 'drop_connect=0 1' && printf '%s\n' "$out" | grep -qx 'dropped=3 cause 36' ||
+	fail "a bearer the network took down was not indicated deactivated, cause 36" "$out"
 # The independent client, where the host has it: mbimcli by mbim-proxy,
 # as a modem helper drives one, the device kept open between commands.
 if command -v mbimcli > /dev/null 2>&1; then
@@ -125,6 +130,12 @@ cases=$((cases + 1))
 printf '%s\n' "$said" | grep -qxF 'refuse=+CME ERROR: requested service option not subscribed' &&
 	printf '%s\n' "$said" | grep -qxF 'ceer=+CEER: Requested service option not subscribed|OK' ||
 	fail "a context on APN refused was not turned down with its cause" "$said"
+# And one the network takes down: +CGEV reported, usb0's carrier gone, the cause.
+cases=$((cases + 1))
+printf '%s\n' "$said" | grep -qx 'drop_up=OK' && printf '%s\n' "$said" | grep -qxF 'cgev=+CGEV: NW PDN DEACT 1' &&
+	printf '%s\n' "$said" | grep -qx 'carrier_dropped=0' &&
+	printf '%s\n' "$said" | grep -qxF 'ceer_dropped=+CEER: Regular deactivation|OK' ||
+	fail "a context the network took down was not reported, its carrier dropped and its cause said" "$said"
 cases=$((cases + 1))
 left=$(ls "$dir/run/hull" 2> /dev/null | grep '^qemu-')
 [ -z "$left" ] || fail "the machine's directory was left behind" "$left"
