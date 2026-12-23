@@ -6808,6 +6808,9 @@ static const hull_cap_entry entries[] = {
 	  "as heard; the SX1276 in LoRa or FSK packet mode; no collisions; its time on air kept, DIO0 read or "
 	  "interrupting; on Espressif's qemu "
 	  "built with hull's patch (make esp-qemu-lora)", NULL },
+	{ "place", HULL_SUP_EMULATED,
+	  "where the core puts the board on its LoRa air before it runs, each frame weighed by the "
+	  "distance to every other placed radio; hull air NAME place later moves it", NULL },
 	{ "pc.boot_key", HULL_SUP_NATIVE,
 	  "Enter pressed by qemu's monitor once a second for the seconds given, from the start", NULL },
 	{ "pc.state.path", HULL_SUP_NATIVE,

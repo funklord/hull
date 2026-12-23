@@ -791,6 +791,14 @@ expect 0 'segments: native: a tap in the container on the core.s switch, made by
 	"$hull" plan --explain -f "$dir/segmented.conf" --backend docker
 expect 0 'machine on qemu \(vm\): ok|segments: native' \
 	"$hull" plan --explain -f "$dir/segmented.conf" --backend vm
+# A place is where the core puts a machine on its air before it runs: a
+# vm's on its WiFi air, said so, and refused where the machine is on none.
+printf '%s\n' '(machine (source "dir:./rootfs") (wifi (air "house")) (place (x 5) (y -2.5) (tx 14)))' > "$dir/placed.conf"
+expect 0 'place: native: where the core puts the machine on its air before it runs' \
+	"$hull" plan --explain -f "$dir/placed.conf" --backend vm
+printf '%s\n' '(machine (source "dir:./rootfs") (place (x 5) (y 0)))' > "$dir/unplaced.conf"
+expect 1 'place: rejected: a place is on an air, and the machine is on none' \
+	"$hull" plan -f "$dir/unplaced.conf" --backend chroot
 # Handing PID 1 to the image's init is chroot's and qemu's, and docker's
 # in a user namespace of the agent's; an image file as a volume is not
 # docker's.

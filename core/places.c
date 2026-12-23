@@ -322,6 +322,21 @@ int hull_places_where(const char *name, const char *machine, long long now_ms, d
 	return 0;
 }
 
+int hull_places_retell_machine(const char *machine)
+{
+	int any = 0;
+
+	for (unsigned i = 0u; i < air_count; i++) {
+		placed *p = find_placed(&airs[i], machine);
+
+		if (p != NULL) {
+			p->told[0] = '\0';
+			any = 1;
+		}
+	}
+	return any;
+}
+
 void hull_places_retell(const char *name)
 {
 	air *a = find_air(name, 0);

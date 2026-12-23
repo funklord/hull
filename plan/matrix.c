@@ -566,7 +566,27 @@ hull_matrix_status hull_matrix_resolve(const hull_spec *spec, const hull_sexpr_f
 		/* wifi.air and wifi.radios, a vm's radios on an air. */
 		else if (hull_sexpr_is(&spec->doc, &key, "wifi"))
 			resolve_record(&r, "wifi", &entry);
-		else if (hull_sexpr_is(&spec->doc, &key, "backend") ||
+		/* (place ...) is where the core puts the machine on its airs, so
+		 * it means something only on one: refused, not ignored, where the
+		 * machine is on none, and else the engine's to say. */
+		else if (hull_sexpr_is(&spec->doc, &key, "place")) {
+			hull_sexpr_form wifi;
+			hull_sexpr_form tuning;
+			hull_sexpr_form pc;
+			hull_sexpr_form lora;
+			int             on_air;
+
+			on_air = (hull_spec_find(spec, machine, "wifi", &wifi) &&
+			          hull_spec_find(spec, &wifi, "air", &lora)) ||
+			         (hull_spec_find(spec, machine, "tuning", &tuning) &&
+			          hull_spec_find(spec, &tuning, "pc", &pc) && hull_spec_find(spec, &pc, "lora", &lora));
+			if (on_air)
+				resolve(&r, "place", entry.offset);
+			else
+				emit(&r, "place", HULL_OUTCOME_REJECTED,
+				     "a place is on an air, and the machine is on none: (wifi (air NAME)) or a board's "
+				     "(tuning (pc (lora NAME)))", NULL, entry.offset);
+		} else if (hull_sexpr_is(&spec->doc, &key, "backend") ||
 		         hull_sexpr_is(&spec->doc, &key, "restart") ||
 		         hull_sexpr_is(&spec->doc, &key, "env_file") ||
 		         hull_sexpr_is(&spec->doc, &key, "time_limit") ||

@@ -32,6 +32,7 @@ typedef enum value_type {
 	COUNT,     /* a whole number, from 1 */
 	PORT,      /* a whole number, from 1 to 65535 */
 	NUMBER,    /* a positive decimal: 2, 1.5 */
+	SIGNED,    /* a decimal of either sign, or zero: 0, -5, 12.5 */
 	KERNEL,    /* bundled, fetched, image, or "path:<file>" */
 	RECORD,    /* (key (entry ...) ...), held to `record` */
 	ENTRIES,   /* a plural key holding (singular ...) records */
@@ -639,6 +640,16 @@ static const key machine_wifi_keys[] = {
 	{ .name = "radios", .type = COUNT },
 };
 static const schema machine_wifi = TABLE(machine_wifi_keys);
+
+/* (place (x 5) (y 0) (tx 20)): where the machine stands on every air it
+ * is on, in metres, and what it sends at, in dBm, set by the core before
+ * it runs (section 8.2, Airs). */
+static const key place_keys[] = {
+	{ .name = "x",  .type = SIGNED, .required = 1 },
+	{ .name = "y",  .type = SIGNED, .required = 1 },
+	{ .name = "tx", .type = SIGNED },
+};
+static const schema place = TABLE(place_keys);
 
 static const key device_keys[] = {
 	{ .name = "usb",      .type = ENTRIES, .nonempty = 1, .record = &usb_device, .entry = "device" },
@@ -1299,6 +1310,8 @@ static const key machine_keys[] = {
 	/* A machine to measure in, after modem: its (guaranteed ...) and more,
 	 * the 65th key, which the walk tracks beyond present's 64 bits. */
 	{ .name = "benchmark",     .type = RECORD, .record = &benchmark },
+	/* Where it stands on its airs, after benchmark. */
+	{ .name = "place",         .type = RECORD, .record = &place },
 };
 static hull_spec_status machine_across(walk *w, const hull_sexpr_form *record,
                                        const hull_sexpr_form *found, uint64_t present);
@@ -1582,6 +1595,32 @@ static int decimal(const hull_sexpr_doc *doc, const hull_sexpr_form *form)
 	return i == length && !zero;
 }
 
+/* An optional minus, at most seven digits, without leading zeros, then
+ * optionally a point and more digits: zero is one. */
+static int signed_decimal(const hull_sexpr_doc *doc, const hull_sexpr_form *form)
+{
+	const uint8_t *text   = doc->data + form->content;
+	uint32_t       length = form->content_length;
+	uint32_t       i      = length != 0u && text[0] == '-' ? 1u : 0u;
+	uint32_t       start  = i;
+
+	while (i < length && is_digit(text[i]))
+		i++;
+	if (i == start || i - start > 7u || (i - start > 1u && text[start] == '0'))
+		return 0;
+	if (i < length) {
+		uint32_t point = i++;
+
+		if (text[point] != '.')
+			return 0;
+		while (i < length && is_digit(text[i]))
+			i++;
+		if (i == point + 1u)
+			return 0;
+	}
+	return i == length;
+}
+
 static hull_spec_status apply(walk *w, rule r, const hull_sexpr_form *form)
 {
 	const char *reason;
@@ -1798,6 +1837,15 @@ static hull_spec_status check_value(walk *w, const hull_sexpr_form *entry,
 		if (status == HULL_SPEC_OK && !decimal(w->doc, &value))
 			return fail(w, HULL_SPEC_ERR_VALUE, value.offset,
 			            "must be a number above zero: 2, 1.5");
+		return status;
+	case SIGNED:
+		if (hull_sexpr_next(w->doc, head, &value) && value.kind == HULL_SEXPR_STRING)
+			return fail(w, HULL_SPEC_ERR_SHAPE, value.offset,
+			            "takes a number written bare, -5 and not \"-5\"");
+		status = one_value(w, entry, head, HULL_SEXPR_SYMBOL, &value, "takes one number");
+		if (status == HULL_SPEC_OK && !signed_decimal(w->doc, &value))
+			return fail(w, HULL_SPEC_ERR_VALUE, value.offset,
+			            "must be a number of at most seven digits before any point: 0, -5, 12.5");
 		return status;
 	case KERNEL:
 		if (hull_sexpr_next(w->doc, head, &value) && value.kind == HULL_SEXPR_STRING)

@@ -858,6 +858,9 @@ static const char *open_workload(client *c, uint32_t ch, slot *s)
 	return begin_input(x) == 0 ? NULL : "the core cannot take it";
 }
 
+/* When places.c wants to be stepped again: -1 for never. */
+static long long places_due = -1;
+
 static slot *find_machine(const char *id)
 {
 	for (unsigned i = 0u; i < MAX_MACHINES; i++)
@@ -1332,6 +1335,10 @@ static void drain_list(event *e)
 			if (!s->exited && !(stopping && strcmp(e->state, "stopping") != 0 &&
 			                    strcmp(e->state, "stopped") != 0))
 				snprintf(s->state, sizeof s->state, "%s", e->state);
+			/* Its radios on the air now, a placed machine's own table
+			 * again: told as it was made, it found no port to go to. */
+			if (strcmp(e->state, "running") == 0 && hull_places_retell_machine(s->id))
+				places_due = 0;
 			break;
 		}
 		case EVENT_GC:
@@ -2055,8 +2062,69 @@ static void keep_machine(slot *s)
 	hull_msg_free(&m);
 }
 
-/* When places.c wants to be stepped again: -1 for never. */
-static long long places_due = -1;
+/*
+ * The plan's (place (x X) (y Y) [(tx DBM)]) (section 8.2): `s` put there on
+ * every air it is on -- its (wifi (air NAME)), and a board's (tuning (pc
+ * (lora NAME))) -- as it is made, before it runs, so that nothing it sends
+ * first is heard unplaced. `hull air NAME place` later moves it as it would
+ * any. 0, or -1 with why; nothing placed where it fails.
+ */
+static int place_from_plan(const slot *s, const hull_sexpr_doc *doc, const hull_sexpr_form *machine,
+                           char *why, size_t cap)
+{
+	hull_sexpr_form place;
+	hull_sexpr_form entry;
+	hull_sexpr_form pc;
+	char           *airs[2] = { NULL, NULL };
+	char           *x_text;
+	char           *y_text;
+	char           *tx_text;
+	double          x, y, tx = 20.0;
+	int             failed = 0;
+
+	if (!hull_access_find(doc, machine, "place", &place))
+		return 0;
+	x_text  = hull_access_value(doc, &place, "x");
+	y_text  = hull_access_value(doc, &place, "y");
+	tx_text = hull_access_value(doc, &place, "tx");
+	if (x_text == NULL || y_text == NULL) {
+		snprintf(why, cap, "a place is (x X) (y Y), in metres");
+		failed = -1;
+	} else {
+		/* The spec has held each to a decimal of either sign. */
+		x = strtod(x_text, NULL);
+		y = strtod(y_text, NULL);
+		if (tx_text != NULL)
+			tx = strtod(tx_text, NULL);
+		if (hull_access_find(doc, machine, "wifi", &entry))
+			airs[0] = hull_access_value(doc, &entry, "air");
+		if (hull_access_find(doc, machine, "tuning", &entry) && hull_access_find(doc, &entry, "pc", &pc))
+			airs[1] = hull_access_value(doc, &pc, "lora");
+		if (airs[0] == NULL && airs[1] == NULL) {
+			/* The planner refuses it; a plan written by hand may not. */
+			fprintf(stderr, "hull core: %s: its place is on no air, (wifi (air NAME)) nor (lora NAME): "
+			        "nothing placed\n", s->id);
+		}
+		for (unsigned i = 0u; i < 2u && failed == 0; i++) {
+			if (airs[i] == NULL || (i == 1u && airs[0] != NULL && strcmp(airs[0], airs[1]) == 0))
+				continue;
+			if (hull_places_set(airs[i], s->id, x, y, tx, why, (unsigned)cap) != 0) {
+				failed = -1;
+				break;
+			}
+			fprintf(stderr, "hull core: air %s: %s placed at %.1f %.1f, sending at %.0f dBm, by its plan\n",
+			        airs[i], s->id, x, y, tx);
+		}
+		if (failed != 0)
+			hull_places_forget(s->id);
+	}
+	free(x_text);
+	free(y_text);
+	free(tx_text);
+	free(airs[0]);
+	free(airs[1]);
+	return failed;
+}
 
 static void forget_machine(slot *s)
 {
@@ -3993,6 +4061,20 @@ static void handle_run(client *c, uint32_t ch, const hull_sexpr_doc *body)
 		s->used = 0;
 		return;
 	}
+	{
+		char why[256];
+
+		if (place_from_plan(s, &plan_doc, &machine, why, sizeof why) != 0) {
+			send_error(c, ch, why);
+			engine->ops->destroy(&s->core, s->handle, &error);
+			forget_secrets(s);
+			forget_ssh(s);
+			s->handle = NULL;
+			s->used   = 0;
+			return;
+		}
+		places_due = 0;           /* the others' tables with it, at once */
+	}
 	add_follower(s, c, ch, 0u, FOLLOW_ON);
 	if (s->follower_count != 0u && s->followers[s->follower_count - 1u].client == c) {
 		s->followers[s->follower_count - 1u].holds = 1;
@@ -4005,6 +4087,8 @@ static void handle_run(client *c, uint32_t ch, const hull_sexpr_doc *body)
 	if (engine->ops->start(&s->core, s->handle, &error) != HULL_OK) {
 		send_error(c, ch, error.detail != NULL ? error.detail : "start failed");
 		engine->ops->destroy(&s->core, s->handle, &error);
+		hull_places_forget(s->id);
+		places_due = 0;
 		forget_secrets(s);
 		forget_ssh(s);
 		s->handle         = NULL;

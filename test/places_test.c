@@ -157,6 +157,16 @@ int main(void)
 		cases++;
 		if (strstr(table_of("sta"), "ap1=") == NULL || strstr(table_of("ap1"), "sta=") == NULL)
 			FAIL("told again, the station heard \"%s\" and ap1 \"%s\"", table_of("sta"), table_of("ap1"));
+		/* A machine placed as it was made, then running: its own table
+		 * told again, and nobody else's; an unplaced one says so. */
+		hull_places_retell_machine("sta");
+		step(40600);
+		cases++;
+		if (told != 1u || strcmp(hearer[0], "sta") != 0)
+			FAIL("as the station ran, %u tables were told, the first %s's", told, told != 0u ? hearer[0] : "nobody");
+		cases++;
+		if (hull_places_retell_machine("nobody") != 0 || hull_places_retell_machine("ap1") != 1)
+			FAIL("retelling said a machine unplaced was placed, or one placed was not");
 	}
 	/* What is refused. */
 	{

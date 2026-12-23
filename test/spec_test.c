@@ -284,6 +284,16 @@ static void test_records(void)
 	NO(M("(benchmark (memory \"1G\"))"), MISSING, "(benchmark", "machine.benchmark.cpus");
 	NO(M("(benchmark (cpus 2)) (benchmark (cpus 3))"), DUPLICATE, "(benchmark (cpus 3))",
 	   "machine.benchmark");
+	/* (place ...), the 66th: metres of either sign, a dBm beside them. */
+	OK(M("(place (x 5) (y 0))"));
+	OK(M("(place (x -12.5) (y 1000000) (tx -3))"));
+	NO(M("(place (x 5))"), MISSING, "(place", "machine.place.y");
+	NO(M("(place (x \"5\") (y 0))"), SHAPE, "\"5\"", "machine.place.x");
+	NO(M("(place (x 05) (y 0))"), VALUE, "05", "machine.place.x");
+	NO(M("(place (x 5.) (y 0))"), VALUE, "5.", "machine.place.x");
+	NO(M("(place (x -) (y 0))"), VALUE, "-)", "machine.place.x");
+	NO(M("(place (x 5) (y 12345678))"), VALUE, "12345678", "machine.place.y");
+	NO(M("(place (x 5) (y 0)) (place (x 6) (y 0))"), DUPLICATE, "(place (x 6)", "machine.place");
 	NO(M("(ports (volume (host \"a\") (guest \"/b\")))"), UNKNOWN, "volume",
 	   "machine.ports.volume");
 	NO(M("(ports 80)"), SHAPE, "80", "machine.ports");

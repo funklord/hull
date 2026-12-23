@@ -37,6 +37,11 @@ int hull_places_where(const char *air, const char *machine, long long now_ms, do
  * changed or not, as a record of the air begins. */
 void hull_places_retell(const char *air);
 
+/* `machine`'s own table told again at the next step, on every air it is
+ * placed on, as it starts running and its radios can first hear one: 1
+ * where it is placed on any, else 0. */
+int hull_places_retell_machine(const char *machine);
+
 /* `machine` gone from every air, as it has ended. */
 void hull_places_forget(const char *machine);
 

@@ -8120,6 +8120,9 @@ static const hull_cap_entry entries[] = {
 	  "mac80211_hwsim's radios in the guest, the agent their medium, on a NIC of their own on "
 	  "the core's segment air-NAME, with every machine naming the air", NULL },
 	{ "wifi.radios",        HULL_SUP_NATIVE,   "that many radios, 1 to 8, wlan0 on", NULL },
+	{ "place",              HULL_SUP_NATIVE,
+	  "where the core puts the machine on its air before it runs, what its radios hear of every "
+	  "other placed one by the distance; hull air NAME place later moves it", NULL },
 	{ "modem.mbim",         HULL_SUP_NATIVE,
 	  "a USB MBIM modem of hull's own (hull modem-device) by usbredir on the guest's xHCI; the "
 	  "host's kernel, for cdc_mbim", NULL },

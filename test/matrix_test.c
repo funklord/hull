@@ -48,6 +48,8 @@ static const hull_cap_entry qemu_entries[] = {
 	{ "vm.kernel.image",        HULL_SUP_NATIVE,   NULL, NULL },
 	{ "qemu.accel.tcg",         HULL_SUP_NATIVE,   NULL, NULL },
 	{ "emu.cores_scale",        HULL_SUP_NATIVE,   NULL, NULL },
+	{ "wifi.air",               HULL_SUP_NATIVE,   NULL, NULL },
+	{ "place",                  HULL_SUP_NATIVE,   NULL, NULL },
 	{ NULL,                     HULL_SUP_NATIVE,   NULL, NULL },
 };
 
@@ -192,6 +194,15 @@ static void test_ids(void)
 	/* Hull's own keys are reported, and never asked of the engine. */
 	OK("(machine (source \"dir:.\") (backend qemu) (restart always) (env_file \".env\"))",
 	   &qemu, "vm", "source.dir.direct:n backend:n restart:n env_file:n");
+
+	/* A place is the engine's where the machine is on an air, and refused
+	 * where it is on none, or the engine declares none. */
+	OK("(machine (source \"dir:.\") (wifi (air \"house\")) (place (x 5) (y -2.5)))", &qemu, "vm",
+	   "source.dir.direct:n wifi.air:n place:n");
+	NO("(machine (source \"dir:.\") (place (x 5) (y 0)))", &qemu, "vm",
+	   "source.dir.direct:n place:r");
+	NO("(machine (source \"dir:.\") (mutable overlay) (wifi (air \"house\")) (place (x 5) (y 0)))",
+	   &docker, "ns", "source.dir.overlay:e wifi.air:r place:r");
 
 	/* Each fidelity need is its own field. */
 	NO("(machine (source \"dir:.\") (fidelity inotify flock))", &qemu, "vm",
