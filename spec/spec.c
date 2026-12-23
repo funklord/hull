@@ -510,6 +510,7 @@ static const char *const ssh_values[] = { "true", "false", "dropbear", NULL };
 static const char *const network_values[]    = { "bridge", "host", "nat", "none", NULL };
 static const char *const modem_values[]      = { "mbim", "at", NULL };
 static const char *const clock_values[]      = { "real", "instructions", NULL };
+static const char *const wifi_security_values[] = { "wpa2", "wpa3", "transition", NULL };
 static const char *const display_values[]    = { "window", "vnc", "local", NULL };
 static const char *const distribution_values[] = { "uniform", "normal", "pareto", NULL };
 static const char *const proto_values[]      = { "tcp", "udp", NULL };
@@ -815,6 +816,9 @@ static const key wifi_keys[] = {
 	/* What hull's side joins the board's own access point by. */
 	{ .name = "station_password", .type = STRING, .value = wifi_password },
 	{ .name = "rekey", .type = COUNT },
+	/* wpa2, the default; wpa3, SAE and protected management frames;
+	 * transition, either, as a network moving to WPA3 offers. */
+	{ .name = "security", .type = CHOICE, .choices = wifi_security_values },
 };
 static const schema wifi = TABLE(wifi_keys);
 

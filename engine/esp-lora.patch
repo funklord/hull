@@ -8734,6 +8734,401 @@ index 5e43732..f3e5f7c 100644
      sysbus_init_irq(sbd, &s->irq);
      qdev_init_gpio_out_named(DEVICE(sbd), &s->dig_reset_req, ESP32_RTC_DIG_RESET_GPIO, 1);
      qdev_init_gpio_out_named(DEVICE(sbd), &s->cpu_reset_req[0], ESP32_RTC_CPU_RESET_GPIO, ESP32_CPU_COUNT);
+diff --git a/hw/misc/esp32_sae.c b/hw/misc/esp32_sae.c
+new file mode 100644
+index 0000000..0354dc7
+--- /dev/null
++++ b/hw/misc/esp32_sae.c
+@@ -0,0 +1,356 @@
++/*
++ * WPA3-Personal's authentication as an access point does it: SAE, IEEE
++ * 802.11-2020 12.4, on the NIST P-256 group (19), the password element found
++ * by hunting and pecking (12.4.4.2.2), the commit and the confirm in
++ * Authentication frames of algorithm 3, and the PMK it gives for the four-way
++ * handshake after (esp32_wpa.c). hostapd's order: the station commits, the
++ * access point answers with its commit, the station confirms, and the access
++ * point, its confirm verified, confirms. A wrong password fails there: the
++ * station's confirm does not verify, and nothing is answered.
++ *
++ * Its arithmetic is libgcrypt's, which this QEMU's crypto is built on.
++ *
++ * This code is licensed under the GPL version 2 or later, as QEMU's is.
++ */
++
++#include "qemu/osdep.h"
++#include "qapi/error.h"
++#include "qemu/guest-random.h"
++#include "crypto/hmac.h"
++#include "qemu/bswap.h"
++#include "esp32_sae.h"
++#include <gcrypt.h>
++
++#define GROUP 19
++
++static struct {
++    int state;                      /* 0 none, 1 committed, 2 accepted */
++    uint8_t peer[6];
++    uint8_t own_scalar[32], own_element[64];
++    uint8_t peer_scalar[32], peer_element[64];
++    uint8_t kck[32], pmk[32];
++} sae;
++
++static void say(const char *text)
++{
++    printf("esp32_wifi: WPA3: %s\n", text);
++    fflush(stdout);
++}
++
++static void hmac_sha256(const uint8_t *key, size_t nkey, const uint8_t *data, size_t length, uint8_t out[32])
++{
++    g_autoptr(QCryptoHmac) hmac = qcrypto_hmac_new(QCRYPTO_HASH_ALGO_SHA256, key, nkey, &error_abort);
++    size_t size = 32;
++
++    qcrypto_hmac_bytes(hmac, (const char *)data, length, &out, &size, &error_abort);
++}
++
++void esp32_kdf_sha256(const uint8_t *key, size_t nkey, const char *label, const uint8_t *context,
++                      size_t ncontext, uint8_t *out, size_t bits)
++{
++    size_t nlabel = strlen(label), done = 0, want = bits / 8;
++    g_autofree uint8_t *data = g_malloc(2 + nlabel + ncontext + 2);
++
++    memcpy(data + 2, label, nlabel);
++    memcpy(data + 2 + nlabel, context, ncontext);
++    stw_le_p(data + 2 + nlabel + ncontext, bits);
++    for (int i = 1; done < want; i++) {
++        uint8_t block[32];
++
++        stw_le_p(data, i);
++        hmac_sha256(key, nkey, data, 2 + nlabel + ncontext + 2, block);
++        memcpy(out + done, block, MIN(32, want - done));
++        done += MIN(32, want - done);
++    }
++}
++
++/* An MPI as 32 bytes, big-endian, padded from the left. */
++static void to_bytes(gcry_mpi_t m, uint8_t out[32])
++{
++    uint8_t buffer[64];
++    size_t n = 0;
++
++    gcry_mpi_print(GCRYMPI_FMT_USG, buffer, sizeof(buffer), &n, m);
++    memset(out, 0, 32);
++    if (n <= 32) {
++        memcpy(out + 32 - n, buffer, n);
++    }
++}
++
++static gcry_mpi_t from_bytes(const uint8_t *in, size_t n)
++{
++    gcry_mpi_t m = NULL;
++
++    gcry_mpi_scan(&m, GCRYMPI_FMT_USG, in, n, NULL);
++    return m;
++}
++
++static void point_bytes(gcry_mpi_point_t p, gcry_ctx_t ctx, uint8_t out[64])
++{
++    gcry_mpi_t x = gcry_mpi_new(0), y = gcry_mpi_new(0);
++
++    gcry_mpi_ec_get_affine(x, y, p, ctx);
++    to_bytes(x, out);
++    to_bytes(y, out + 32);
++    gcry_mpi_release(x);
++    gcry_mpi_release(y);
++}
++
++static gcry_mpi_point_t bytes_point(const uint8_t in[64])
++{
++    gcry_mpi_t x = from_bytes(in, 32), y = from_bytes(in + 32, 32), z = gcry_mpi_set_ui(NULL, 1);
++    gcry_mpi_point_t p = gcry_mpi_point_new(0);
++
++    gcry_mpi_point_snatch_set(p, x, y, z);
++    return p;
++}
++
++/* 12.4.4.2.2, hunting and pecking: the password element of `password`
++ * between the two addresses, into `pwe`. */
++static void find_pwe(gcry_ctx_t ctx, const char *password, const uint8_t *a, const uint8_t *b,
++                     gcry_mpi_point_t pwe)
++{
++    gcry_mpi_t p = gcry_mpi_ec_get_mpi("p", ctx, 1), ca = gcry_mpi_ec_get_mpi("a", ctx, 1);
++    gcry_mpi_t cb = gcry_mpi_ec_get_mpi("b", ctx, 1);
++    gcry_mpi_t exponent = gcry_mpi_new(0), t = gcry_mpi_new(0), x = NULL, y2 = gcry_mpi_new(0);
++    uint8_t addrs[12], prime[32], seed_lsb = 0;
++    size_t npass = strlen(password);
++    g_autofree uint8_t *base = g_malloc(npass + 1);
++    bool found = false;
++
++    memcpy(addrs, memcmp(a, b, 6) > 0 ? a : b, 6);
++    memcpy(addrs + 6, memcmp(a, b, 6) > 0 ? b : a, 6);
++    memcpy(base, password, npass);
++    to_bytes(p, prime);
++    /* (p - 1) / 2, for Euler's criterion. */
++    gcry_mpi_sub_ui(exponent, p, 1);
++    gcry_mpi_rshift(exponent, exponent, 1);
++    for (int counter = 1; counter <= 40 || !found; counter++) {
++        uint8_t seed[32], value[32];
++        gcry_mpi_t candidate, rhs = gcry_mpi_new(0);
++
++        if (counter > 200) {
++            break;
++        }
++        base[npass] = counter;
++        hmac_sha256(addrs, sizeof(addrs), base, npass + 1, seed);
++        esp32_kdf_sha256(seed, 32, "SAE Hunting and Pecking", prime, 32, value, 256);
++        candidate = from_bytes(value, 32);
++        if (gcry_mpi_cmp(candidate, p) < 0) {
++            /* x^3 + a x + b, a square where its (p-1)/2 power is 1. */
++            gcry_mpi_mulm(rhs, candidate, candidate, p);
++            gcry_mpi_mulm(rhs, rhs, candidate, p);
++            gcry_mpi_mulm(t, ca, candidate, p);
++            gcry_mpi_addm(rhs, rhs, t, p);
++            gcry_mpi_addm(rhs, rhs, cb, p);
++            gcry_mpi_powm(t, rhs, exponent, p);
++            if (!found && gcry_mpi_cmp_ui(t, 1) == 0) {
++                found = true;
++                x = gcry_mpi_copy(candidate);
++                gcry_mpi_set(y2, rhs);
++                seed_lsb = seed[31] & 1;
++            }
++        }
++        gcry_mpi_release(candidate);
++        gcry_mpi_release(rhs);
++    }
++    /* y = y2^((p+1)/4), P-256's p being 3 mod 4; its parity the seed's. */
++    {
++        gcry_mpi_t y = gcry_mpi_new(0), e = gcry_mpi_new(0);
++        uint8_t ybytes[32];
++
++        gcry_mpi_add_ui(e, p, 1);
++        gcry_mpi_rshift(e, e, 2);
++        gcry_mpi_powm(y, y2, e, p);
++        to_bytes(y, ybytes);
++        if ((ybytes[31] & 1) != seed_lsb) {
++            gcry_mpi_sub(y, p, y);
++        }
++        if (found) {
++            gcry_mpi_point_snatch_set(pwe, x, y, gcry_mpi_set_ui(NULL, 1));
++        } else {
++            say("no password element in 200 tries: none is made");
++            gcry_mpi_release(y);
++        }
++        gcry_mpi_release(e);
++    }
++    gcry_mpi_release(p);
++    gcry_mpi_release(ca);
++    gcry_mpi_release(cb);
++    gcry_mpi_release(exponent);
++    gcry_mpi_release(t);
++    gcry_mpi_release(y2);
++}
++
++/* A random number from 2 to r - 1. */
++static gcry_mpi_t random_below(gcry_mpi_t r)
++{
++    uint8_t bytes[32];
++    gcry_mpi_t m;
++
++    do {
++        qemu_guest_getrandom_nofail(bytes, sizeof(bytes));
++        m = from_bytes(bytes, 32);
++        if (gcry_mpi_cmp(m, r) < 0 && gcry_mpi_cmp_ui(m, 1) > 0) {
++            return m;
++        }
++        gcry_mpi_release(m);
++    } while (true);
++}
++
++void esp32_sae_stop(void)
++{
++    memset(&sae, 0, sizeof(sae));
++}
++
++const uint8_t *esp32_sae_pmk(const uint8_t *station)
++{
++    return sae.state == 2 && !memcmp(sae.peer, station, 6) ? sae.pmk : NULL;
++}
++
++/* The station's commit: the access point's own into `answer`, the keys
++ * worked out. False where it is not one to answer. */
++static bool take_commit(const char *password, const uint8_t *ap, const uint8_t *station, const uint8_t *body,
++                        size_t length, uint8_t *answer, size_t *answer_length)
++{
++    gcry_ctx_t ctx;
++    gcry_mpi_point_t pwe = gcry_mpi_point_new(0), element, peer_element, k = gcry_mpi_point_new(0);
++    gcry_mpi_point_t sum = gcry_mpi_point_new(0);
++    gcry_mpi_t r, rand, mask, scalar = gcry_mpi_new(0), peer_scalar, total = gcry_mpi_new(0);
++    gcry_mpi_t kx = gcry_mpi_new(0), ky = gcry_mpi_new(0);
++    uint8_t kbytes[32], zeros[32] = { 0 }, keyseed[32], total_bytes[32], keys[64];
++
++    /* group, scalar 32, element 64, after the six bytes of algorithm,
++     * sequence and status. */
++    if (length < 6 + 2 + 96 || lduw_le_p(body + 6) != GROUP) {
++        say("a commit of another group than 19, P-256, is not answered");
++        return false;
++    }
++    if (gcry_mpi_ec_new(&ctx, NULL, "NIST P-256")) {
++        return false;
++    }
++    r = gcry_mpi_ec_get_mpi("n", ctx, 1);
++    memcpy(sae.peer_scalar, body + 8, 32);
++    memcpy(sae.peer_element, body + 40, 64);
++    peer_scalar = from_bytes(sae.peer_scalar, 32);
++    peer_element = bytes_point(sae.peer_element);
++    if (gcry_mpi_cmp_ui(peer_scalar, 1) <= 0 || gcry_mpi_cmp(peer_scalar, r) >= 0 ||
++        !gcry_mpi_ec_curve_point(peer_element, ctx)) {
++        say("the station's commit is not one of the group's");
++        gcry_ctx_release(ctx);
++        return false;
++    }
++    find_pwe(ctx, password, ap, station, pwe);
++    /* Our commit: scalar (rand + mask) mod r, element the inverse of
++     * mask * PWE. */
++    rand = random_below(r);
++    mask = random_below(r);
++    gcry_mpi_addm(scalar, rand, mask, r);
++    element = gcry_mpi_point_new(0);
++    {
++        gcry_mpi_t minus = gcry_mpi_new(0);
++
++        gcry_mpi_sub(minus, r, mask);
++        gcry_mpi_ec_mul(element, minus, pwe, ctx);
++        gcry_mpi_release(minus);
++    }
++    to_bytes(scalar, sae.own_scalar);
++    point_bytes(element, ctx, sae.own_element);
++    if (!gcry_mpi_ec_curve_point(pwe, ctx) || !gcry_mpi_ec_curve_point(element, ctx)) {
++        say(!gcry_mpi_ec_curve_point(pwe, ctx) ? "the password element is off the curve"
++                                               : "our element is off the curve");
++    }
++    /* K = rand * (peer scalar * PWE + peer element), its x. */
++    gcry_mpi_ec_mul(sum, peer_scalar, pwe, ctx);
++    gcry_mpi_ec_add(sum, sum, peer_element, ctx);
++    gcry_mpi_ec_mul(k, rand, sum, ctx);
++    gcry_mpi_ec_get_affine(kx, ky, k, ctx);
++    to_bytes(kx, kbytes);
++    hmac_sha256(zeros, sizeof(zeros), kbytes, 32, keyseed);
++    gcry_mpi_addm(total, scalar, peer_scalar, r);
++    to_bytes(total, total_bytes);
++    esp32_kdf_sha256(keyseed, 32, "SAE KCK and PMK", total_bytes, 32, keys, 512);
++    memcpy(sae.kck, keys, 32);
++    memcpy(sae.pmk, keys + 32, 32);
++    memcpy(sae.peer, station, 6);
++    sae.state = 1;
++    /* The answer: algorithm 3, sequence 1, status 0, group, scalar, element. */
++    stw_le_p(answer, 3);
++    stw_le_p(answer + 2, 1);
++    stw_le_p(answer + 4, 0);
++    stw_le_p(answer + 6, GROUP);
++    memcpy(answer + 8, sae.own_scalar, 32);
++    memcpy(answer + 40, sae.own_element, 64);
++    *answer_length = 104;
++    gcry_mpi_release(r);
++    gcry_mpi_release(rand);
++    gcry_mpi_release(mask);
++    gcry_mpi_release(scalar);
++    gcry_mpi_release(peer_scalar);
++    gcry_mpi_release(total);
++    gcry_mpi_release(kx);
++    gcry_mpi_release(ky);
++    gcry_mpi_point_release(pwe);
++    gcry_mpi_point_release(element);
++    gcry_mpi_point_release(peer_element);
++    gcry_mpi_point_release(k);
++    gcry_mpi_point_release(sum);
++    gcry_ctx_release(ctx);
++    return true;
++}
++
++/* HMAC-SHA256(KCK, send-confirm || scalar || element || peer's scalar ||
++ * peer's element), the first two ours where `ours`. */
++static void confirm_of(uint16_t send_confirm, bool ours, uint8_t out[32])
++{
++    uint8_t data[2 + 96 + 96];
++
++    stw_le_p(data, send_confirm);
++    memcpy(data + 2, ours ? sae.own_scalar : sae.peer_scalar, 32);
++    memcpy(data + 34, ours ? sae.own_element : sae.peer_element, 64);
++    memcpy(data + 98, ours ? sae.peer_scalar : sae.own_scalar, 32);
++    memcpy(data + 130, ours ? sae.peer_element : sae.own_element, 64);
++    hmac_sha256(sae.kck, 32, data, sizeof(data), out);
++}
++
++bool esp32_sae_auth(const char *password, const uint8_t *ap, const uint8_t *station, const uint8_t *body,
++                    size_t length, uint8_t *answer, size_t *answer_length)
++{
++    uint16_t sequence;
++
++    if (length < 6 || lduw_le_p(body) != 3 || !password) {
++        return false;
++    }
++    sequence = lduw_le_p(body + 2);
++    if (sequence == 1) {
++        if (lduw_le_p(body + 4) != 0) {
++            say("a commit asking hash-to-element, or of another status, is not answered");
++            return false;
++        }
++        if (!take_commit(password, ap, station, body, length, answer, answer_length)) {
++            return false;
++        }
++        say("the station's commit taken, ours sent");
++        return true;
++    }
++    if (sequence == 2 && sae.state >= 1 && !memcmp(sae.peer, station, 6) && length >= 6 + 2 + 32) {
++        uint8_t expected[32];
++
++        confirm_of(lduw_le_p(body + 6), false, expected);
++        if (memcmp(expected, body + 8, 32) != 0) {
++            say("the station's confirm does not verify: its password is not this network's");
++            sae.state = 0;
++            return false;
++        }
++        stw_le_p(answer, 3);
++        stw_le_p(answer + 2, 2);
++        stw_le_p(answer + 4, 0);
++        stw_le_p(answer + 6, 1);
++        confirm_of(1, true, answer + 8);
++        *answer_length = 40;
++        sae.state = 2;
++        say("SAE done, the PMK agreed");
++        return true;
++    }
++    return false;
++}
+diff --git a/hw/misc/esp32_sae.h b/hw/misc/esp32_sae.h
+new file mode 100644
+index 0000000..3db0f03
+--- /dev/null
++++ b/hw/misc/esp32_sae.h
+@@ -0,0 +1,27 @@
++/*
++ * WPA3-Personal's SAE, as an access point does it (esp32_sae.c).
++ *
++ * This code is licensed under the GPL version 2 or later, as QEMU's is.
++ */
++#ifndef ESP32_SAE_H
++#define ESP32_SAE_H
++
++#include <stdbool.h>
++#include <stddef.h>
++#include <stdint.h>
++
++/* An SAE Authentication frame's body from `station`: true with the access
++ * point's answer, its body, in `answer` (room for 104 bytes). */
++bool esp32_sae_auth(const char *password, const uint8_t *ap, const uint8_t *station, const uint8_t *body,
++                    size_t length, uint8_t *answer, size_t *answer_length);
++
++/* The PMK SAE agreed with `station`, or NULL. */
++const uint8_t *esp32_sae_pmk(const uint8_t *station);
++
++void esp32_sae_stop(void);
++
++/* 12.7.1.6.2's KDF with SHA-256: `bits` of `label` and `context` by `key`. */
++void esp32_kdf_sha256(const uint8_t *key, size_t nkey, const char *label, const uint8_t *context,
++                      size_t ncontext, uint8_t *out, size_t bits);
++
++#endif
 diff --git a/hw/misc/esp32_wifi.c b/hw/misc/esp32_wifi.c
 new file mode 100644
 index 0000000..e5b370b
@@ -9203,10 +9598,10 @@ index 0000000..e5b370b
 +type_init(esp32_wifi_register_types)
 diff --git a/hw/misc/esp32_wifi_ap.c b/hw/misc/esp32_wifi_ap.c
 new file mode 100644
-index 0000000..7198a75
+index 0000000..05b72dd
 --- /dev/null
 +++ b/hw/misc/esp32_wifi_ap.c
-@@ -0,0 +1,1248 @@
+@@ -0,0 +1,1287 @@
 +/**
 + * QEMU WLAN access point emulation
 + *
@@ -9249,6 +9644,7 @@ index 0000000..7198a75
 +#include "hw/misc/esp32_wifi.h"
 +#include "hw/misc/esp32_phya.h"
 +#include "esp32_wlan.h"
++#include "esp32_sae.h"
 +#include "esp32_wlan_packet.h"
 +#include "esp32_wpa.h"
 +
@@ -9345,7 +9741,7 @@ index 0000000..7198a75
 +        error_setg(errp, "wifi-file: %s cannot be read", value);
 +        return;
 +    }
-+    lines = g_strsplit(text, "\n", 4);
++    lines = g_strsplit(text, "\n", 5);
 +    if (lines[0] && lines[0][0]) {
 +        esp32_wifi_set_ssid(obj, lines[0], errp);
 +    }
@@ -9354,6 +9750,18 @@ index 0000000..7198a75
 +    }
 +    if (!*errp && lines[0] && lines[1] && lines[2] && lines[2][0]) {
 +        esp32_wifi_set_station_password(obj, lines[2], errp);
++    }
++    /* Its fourth, the network's security: wpa2, wpa3 or transition. */
++    if (!*errp && lines[0] && lines[1] && lines[2] && lines[3] && lines[3][0]) {
++        if (!strcmp(lines[3], "wpa3")) {
++            esp32_wpa_set_security(1);
++        } else if (!strcmp(lines[3], "transition")) {
++            esp32_wpa_set_security(2);
++        } else if (!strcmp(lines[3], "wpa2")) {
++            esp32_wpa_set_security(0);
++        } else {
++            error_setg(errp, "wifi-file: security is wpa2, wpa3 or transition, not %s", lines[3]);
++        }
 +    }
 +}
 +
@@ -10331,7 +10739,11 @@ index 0000000..7198a75
 +                break;
 +            case IEEE80211_TYPE_MGT_SUBTYPE_AUTHENTICATION:
 +                DEBUG_PRINT_AP(("Received authentication!\n"));
-+                if(frame->data_and_fcs[2]==2) { // response
++                /* Open System's answer to the model's own station: SAE's
++                 * confirm is sequence 2 too, and a station's, not this,
++                 * and taking it here built an association request from
++                 * dummy_ap, whose name is unset -- qemu died of it. */
++                if (lduw_le_p(frame->data_and_fcs) == 0 && frame->data_and_fcs[2] == 2) { // response
 +                    send_single_frame(s,frame,Esp32_WLAN_create_association_request(&dummy_ap));
 +                }
 +                break;
@@ -10345,7 +10757,27 @@ index 0000000..7198a75
 +                    break;
 +                case IEEE80211_TYPE_MGT_SUBTYPE_AUTHENTICATION:
 +                    DEBUG_PRINT_AP(("Received authentication req!\n"));
-+                    if(frame->data_and_fcs[2]==1) { // request
++                    /* SAE, algorithm 3, where the network is WPA3's: its
++                     * commit answered, its confirm verified; authenticated
++                     * after the confirm alone. */
++                    if (lduw_le_p(frame->data_and_fcs) == 3) {
++                        uint8_t body[128];
++                        size_t n = 0;
++
++                        printf("esp32_wifi: WPA3: an SAE frame, sequence %u status %u, %d bytes\n",
++                               lduw_le_p(frame->data_and_fcs + 2), lduw_le_p(frame->data_and_fcs + 4),
++                               (int)(frame->frame_length - IEEE80211_HEADER_SIZE));
++
++                        if (esp32_wpa_security() != 0 &&
++                            esp32_sae_auth(esp32_wpa_password(s, ap_info), ap_info->mac_address,
++                                           frame->source_address, frame->data_and_fcs,
++                                           frame->frame_length - IEEE80211_HEADER_SIZE, body, &n)) {
++                            reply = Esp32_WLAN_create_authentication_sae(ap_info, body, n);
++                            if (lduw_le_p(body + 2) == 2 && s->ap_state == Esp32_WLAN__STATE_NOT_AUTHENTICATED) {
++                                s->ap_state = Esp32_WLAN__STATE_AUTHENTICATED;
++                            }
++                        }
++                    } else if(frame->data_and_fcs[2]==1) { // request
 +                        reply = Esp32_WLAN_create_authentication_response(ap_info);
 +                        if (s->ap_state == Esp32_WLAN__STATE_NOT_AUTHENTICATED) {
 +                            s->ap_state = Esp32_WLAN__STATE_AUTHENTICATED;
@@ -10355,6 +10787,8 @@ index 0000000..7198a75
 +                case IEEE80211_TYPE_MGT_SUBTYPE_ASSOCIATION_REQ:
 +                    DEBUG_PRINT_AP(("Received association request!\n"));
 +                    reply = Esp32_WLAN_create_association_response(ap_info);
++                    esp32_wpa_assoc(frame->source_address, frame->data_and_fcs,
++                                    frame->frame_length - IEEE80211_HEADER_SIZE);
 +                    if (s->ap_state == Esp32_WLAN__STATE_AUTHENTICATED) {
 +                        s->ap_state = Esp32_WLAN__STATE_ASSOCIATED;
 +                        memcpy(s->associated_ap_macaddr,s->ap_macaddr,6);
@@ -10743,10 +11177,10 @@ index 0000000..474c92d
 +#endif // esp32_wlan_h
 diff --git a/hw/misc/esp32_wlan_packet.c b/hw/misc/esp32_wlan_packet.c
 new file mode 100644
-index 0000000..4f7fbaa
+index 0000000..8297191
 --- /dev/null
 +++ b/hw/misc/esp32_wlan_packet.c
-@@ -0,0 +1,313 @@
+@@ -0,0 +1,326 @@
 +/**
 + * QEMU WLAN access point emulation
 + *
@@ -10863,7 +11297,10 @@ index 0000000..4f7fbaa
 +    add_tag(frame,IEEE80211_BEACON_PARAM_CHANNEL,1,(uint8_t[]){ap->channel});
 +    add_tag(frame,IEEE80211_BEACON_PARAM_TIM,4,(uint8_t[]){4,1,3,0,0});
 +    if (wpa) {
-+        add_data(frame, sizeof(esp32_wpa_rsn), (uint8_t *)esp32_wpa_rsn);
++        size_t n;
++        const uint8_t *rsn = esp32_wpa_ap_rsn(&n);
++
++        add_data(frame, n, (uint8_t *)rsn);
 +    }
 +    return frame;
 +}
@@ -10959,7 +11396,10 @@ index 0000000..4f7fbaa
 +    add_rates(frame);
 +    add_tag(frame,IEEE80211_BEACON_PARAM_CHANNEL,1,(uint8_t[]){ap->channel});
 +    if (wpa) {
-+        add_data(frame, sizeof(esp32_wpa_rsn), (uint8_t *)esp32_wpa_rsn);
++        size_t n;
++        const uint8_t *rsn = esp32_wpa_ap_rsn(&n);
++
++        add_data(frame, n, (uint8_t *)rsn);
 +    }
 +    return frame;
 +}
@@ -10986,6 +11426,13 @@ index 0000000..4f7fbaa
 +     */
 +    add_data(frame,6,(uint8_t []){0,0,2,0,0,0});
 +    add_ssid(frame,ap->ssid);
++    return frame;
++}
++
++/* SAE's commit or confirm, its body as esp32_sae_auth made it. */
++mac80211_frame *Esp32_WLAN_create_authentication_sae(access_point_info *ap, const uint8_t *body, size_t length) {
++    mac80211_frame *frame=new_frame(IEEE80211_TYPE_MGT,IEEE80211_TYPE_MGT_SUBTYPE_AUTHENTICATION);
++    add_data(frame, length, (uint8_t *)body);
 +    return frame;
 +}
 +
@@ -11062,10 +11509,10 @@ index 0000000..4f7fbaa
 +}
 diff --git a/hw/misc/esp32_wlan_packet.h b/hw/misc/esp32_wlan_packet.h
 new file mode 100644
-index 0000000..5c06b6d
+index 0000000..61895f2
 --- /dev/null
 +++ b/hw/misc/esp32_wlan_packet.h
-@@ -0,0 +1,56 @@
+@@ -0,0 +1,57 @@
 +/**
 + * QEMU WLAN access point emulation
 + *
@@ -11110,6 +11557,7 @@ index 0000000..5c06b6d
 +struct mac80211_frame *Esp32_WLAN_create_probe_request(access_point_info *ap);
 +struct mac80211_frame *Esp32_WLAN_create_authentication_request(void);
 +struct mac80211_frame *Esp32_WLAN_create_authentication_response(access_point_info *ap);
++struct mac80211_frame *Esp32_WLAN_create_authentication_sae(access_point_info *ap, const uint8_t *body, size_t length);
 +struct mac80211_frame *Esp32_WLAN_create_deauthentication(void);
 +struct mac80211_frame *Esp32_WLAN_create_association_request(access_point_info *ap);
 +struct mac80211_frame *Esp32_WLAN_create_association_response(access_point_info *ap);
@@ -11124,10 +11572,10 @@ index 0000000..5c06b6d
 +#endif // esp32_wlan_packet_h
 diff --git a/hw/misc/esp32_wpa.c b/hw/misc/esp32_wpa.c
 new file mode 100644
-index 0000000..e346733
+index 0000000..d0bb176
 --- /dev/null
 +++ b/hw/misc/esp32_wpa.c
-@@ -0,0 +1,539 @@
+@@ -0,0 +1,688 @@
 +/*
 + * WPA2-Personal as an access point does it: the RSN element, the four-way
 + * handshake (IEEE 802.11-2016, 12.7.6) with CCMP for both keys, and the packet
@@ -11139,6 +11587,12 @@ index 0000000..e346733
 + * the guest's software does is done in full - the PMK from the password, the
 + * PTK, the MICs and the wrapped group key - so a wrong password fails as it
 + * does at a real access point: the station's second message does not verify.
++ *
++ * And WPA3-Personal (esp32_set_security): SAE's PMK (esp32_sae.c), the AKM 8
++ * handshake of 12.7.1.7.2 -- its PTK by the SHA-256 KDF, its MICs AES-CMAC,
++ * descriptor version 0 -- and management frames protected, the IGTK given
++ * in the third message beside the GTK; or both in transition mode, the
++ * station's RSN element in its association request choosing.
 + *
 + * This code is licensed under the GPL version 2 or later, as QEMU's is.
 + */
@@ -11152,6 +11606,8 @@ index 0000000..e346733
 +#include "crypto/pbkdf.h"
 +#include "esp32_wpa.h"
 +#include "esp32_wlan_packet.h"
++#include "esp32_sae.h"
++#include <gcrypt.h>
 +
 +#define KEY_VERSION_AES 0x0002      /* HMAC-SHA1-128 and AES key wrap */
 +#define KEY_PAIRWISE    0x0008
@@ -11173,6 +11629,45 @@ index 0000000..e346733
 +#define RESENDS     4
 +
 +enum { WPA_OFF, WPA_SENT_1, WPA_SENT_3, WPA_OPEN };
++
++/* WPA3's: SAE alone, management frames protected and required, the group's
++ * by BIP-CMAC-128; and transition's: a password or SAE, protection offered. */
++static const uint8_t rsn_wpa3[28] = {
++    0x30, 26, 1, 0,
++    0x00, 0x0f, 0xac, 4,
++    1, 0, 0x00, 0x0f, 0xac, 4,
++    1, 0, 0x00, 0x0f, 0xac, 8,      /* SAE */
++    0xc0, 0x00,                     /* MFPR and MFPC */
++    0, 0,                           /* no PMKIDs */
++    0x00, 0x0f, 0xac, 6             /* BIP-CMAC-128 */
++};
++static const uint8_t rsn_transition[32] = {
++    0x30, 30, 1, 0,
++    0x00, 0x0f, 0xac, 4,
++    1, 0, 0x00, 0x0f, 0xac, 4,
++    2, 0, 0x00, 0x0f, 0xac, 2, 0x00, 0x0f, 0xac, 8,
++    0x80, 0x00,                     /* MFPC */
++    0, 0,
++    0x00, 0x0f, 0xac, 6
++};
++
++static int security;                /* 0 WPA2, 1 WPA3, 2 transition */
++
++void esp32_wpa_set_security(int which)
++{
++    security = which;
++}
++
++int esp32_wpa_security(void)
++{
++    return security;
++}
++
++const uint8_t *esp32_wpa_ap_rsn(size_t *length)
++{
++    *length = security == 1 ? sizeof(rsn_wpa3) : security == 2 ? sizeof(rsn_transition) : 22;
++    return security == 1 ? rsn_wpa3 : security == 2 ? rsn_transition : esp32_wpa_rsn;
++}
 +
 +const uint8_t esp32_wpa_rsn[22] = {
 +    0x30, 20, 1, 0,
@@ -11196,6 +11691,10 @@ index 0000000..e346733
 +    bool keys_seen;                 /* the MAC's registers held the group's key: so they are looked at */
 +    bool deaf;                      /* and said once that they do not */
 +    uint8_t anonce[32];
++    uint8_t station[6];
++    int akm;                        /* the station's: 2 a password, 8 SAE */
++    bool pmf;                       /* management frames protected */
++    uint8_t igtk[16];
 +    uint64_t replay;
 +    uint64_t sent_pn;
 +    int resends;
@@ -11204,7 +11703,7 @@ index 0000000..e346733
 +
 +static void say(const char *text)
 +{
-+    printf("esp32_wifi: WPA2: %s\n", text);
++    printf("esp32_wifi: %s: %s\n", wpa.akm == 8 ? "WPA3" : "WPA2", text);
 +    fflush(stdout);
 +}
 +
@@ -11234,6 +11733,11 @@ index 0000000..e346733
 +    low = memcmp(anonce, snonce, 32) < 0;
 +    memcpy(at + 12, low ? anonce : snonce, 32);
 +    memcpy(at + 44, low ? snonce : anonce, 32);
++    if (wpa.akm == 8) {
++        /* 12.7.1.7.2: AKM 8's PTK by the SHA-256 KDF, 384 bits. */
++        esp32_kdf_sha256(pmk, 32, label, at, 76, ptk, 384);
++        return;
++    }
 +    for (int i = 0; i < 3; i++) {
 +        at[76] = i;
 +        hmac_sha1(pmk, 32, data, sizeof(data), block);
@@ -11241,14 +11745,72 @@ index 0000000..e346733
 +    }
 +}
 +
++/* An EAPOL-Key frame's MIC by the KCK: AES-128-CMAC for AKM 8, else
++ * HMAC-SHA1's first 16 bytes. */
++static void key_mic(const uint8_t *kck, const uint8_t *key, int length, uint8_t mic[16])
++{
++    if (wpa.akm == 8) {
++        gcry_mac_hd_t h;
++        size_t n = 16;
++
++        gcry_mac_open(&h, GCRY_MAC_CMAC_AES, 0, NULL);
++        gcry_mac_setkey(h, kck, 16);
++        gcry_mac_write(h, key, length);
++        gcry_mac_read(h, mic, &n);
++        gcry_mac_close(h);
++        return;
++    }
++    {
++        uint8_t full[20];
++
++        hmac_sha1(kck, 16, key, length, full);
++        memcpy(mic, full, 16);
++    }
++}
++
++/* The key descriptor version of the frames: 0, AKM-defined, for AKM 8. */
++static int key_version(void)
++{
++    return wpa.akm == 8 ? 0 : KEY_VERSION_AES;
++}
++
++void esp32_wpa_assoc(const uint8_t *station, const uint8_t *body, size_t length)
++{
++    memcpy(wpa.station, station, 6);
++    wpa.akm = security == 1 ? 8 : 2;
++    wpa.pmf = security == 1;
++    /* Capability and listen interval, then the elements: the RSN's AKM and
++     * capabilities, the station's choice. */
++    for (size_t at = 4; at + 2 <= length && at + 2 + body[at + 1] <= length; at += 2 + body[at + 1]) {
++        const uint8_t *e = body + at + 2;
++        size_t n = body[at + 1], pairwise, akms;
++
++        if (body[at] != 0x30 || n < 8) {
++            continue;
++        }
++        pairwise = lduw_le_p(e + 6);
++        if (8 + 4 * pairwise + 2 > n) {
++            break;
++        }
++        akms = lduw_le_p(e + 8 + 4 * pairwise);
++        if (akms >= 1 && 10 + 4 * pairwise + 4 * akms <= n) {
++            wpa.akm = e[10 + 4 * pairwise + 3];
++            if (10 + 4 * pairwise + 4 * akms + 2 <= n) {
++                wpa.pmf = security != 0 && (e[10 + 4 * pairwise + 4 * akms] & 0x80);
++            }
++        }
++        break;
++    }
++}
++
 +/* Whether a frame's MIC is the one the KCK gives; the frame's is left 0. */
 +static bool mic_holds(const uint8_t *kck, uint8_t *key, int length)
 +{
-+    uint8_t theirs[16], mic[20];
++    uint8_t theirs[16], mic[16];
 +
 +    memcpy(theirs, key + AT_MIC, 16);
 +    memset(key + AT_MIC, 0, 16);
-+    hmac_sha1(kck, 16, key, length, mic);
++    key_mic(kck, key, length, mic);
 +    return memcmp(theirs, mic, 16) == 0;
 +}
 +
@@ -11327,10 +11889,7 @@ index 0000000..e346733
 +    stw_be_p(key + AT_DATALEN, length);
 +    memcpy(key + EAPOL_FIXED, data, length);
 +    if (info & KEY_MIC) {
-+        uint8_t mic[20];
-+
-+        hmac_sha1(wpa.ptk, 16, key, EAPOL_FIXED + length, mic);
-+        memcpy(key + AT_MIC, mic, 16);
++        key_mic(wpa.ptk, key, EAPOL_FIXED + length, key + AT_MIC);
 +    }
 +    wpa.last_sent = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
 +    frame = Esp32_WLAN_create_data_packet(s, packet, 14 + EAPOL_FIXED + length);
@@ -11354,7 +11913,7 @@ index 0000000..e346733
 +
 +    memcpy(plain + 8, wpa.next_gtk, 16);
 +    wrap(plain, 3, wrapped);
-+    send_key(s, KEY_VERSION_AES | KEY_ACK | KEY_MIC | KEY_SECURE | KEY_ENCRYPTED, wrapped, sizeof(wrapped));
++    send_key(s, key_version() | KEY_ACK | KEY_MIC | KEY_SECURE | KEY_ENCRYPTED, wrapped, sizeof(wrapped));
 +}
 +
 +static const void *key_table;
@@ -11373,25 +11932,40 @@ index 0000000..e346733
 +
 +static void send_1(Esp32WifiState *s)
 +{
-+    send_key(s, KEY_VERSION_AES | KEY_PAIRWISE | KEY_ACK, NULL, 0);
++    send_key(s, key_version() | KEY_PAIRWISE | KEY_ACK, NULL, 0);
 +    wpa.state = WPA_SENT_1;
 +}
 +
-+/* The RSN element again, and the group's key, padded and wrapped. */
++/* The RSN element again, the group's key, and with management frames
++ * protected the IGTK (key 4, its packet number 0), padded and wrapped. */
 +static void send_3(Esp32WifiState *s)
 +{
-+    uint8_t plain[48] = { 0 };
-+    uint8_t wrapped[56];
++    uint8_t plain[120] = { 0 };
++    uint8_t wrapped[128];
 +    static const uint8_t kde[8] = { 0xdd, 22, 0x00, 0x0f, 0xac, 1, 1, 0 };
++    static const uint8_t igtk_kde[14] = { 0xdd, 28, 0x00, 0x0f, 0xac, 9, 4, 0, 0, 0, 0, 0, 0, 0 };
++    size_t n, rsn_length;
++    const uint8_t *rsn = esp32_wpa_ap_rsn(&rsn_length);
 +
-+    memcpy(plain, esp32_wpa_rsn, 22);
-+    memcpy(plain + 22, kde, 8);
-+    plain[28] = wpa.gtk_id ? wpa.gtk_id : 1;
-+    memcpy(plain + 30, wpa.gtk, 16);
-+    plain[46] = 0xdd;
-+    wrap(plain, 6, wrapped);
-+    send_key(s, KEY_VERSION_AES | KEY_PAIRWISE | KEY_INSTALL | KEY_ACK | KEY_MIC | KEY_SECURE | KEY_ENCRYPTED,
-+             wrapped, sizeof(wrapped));
++    memcpy(plain, rsn, rsn_length);
++    n = rsn_length;
++    memcpy(plain + n, kde, 8);
++    plain[n + 6] = wpa.gtk_id ? wpa.gtk_id : 1;
++    memcpy(plain + n + 8, wpa.gtk, 16);
++    n += 24;
++    if (wpa.pmf) {
++        memcpy(plain + n, igtk_kde, sizeof(igtk_kde));
++        memcpy(plain + n + 14, wpa.igtk, 16);
++        n += 30;
++    }
++    /* Padded to 8, at least 16: 0xdd and zeros. */
++    if (n % 8 || n < 16) {
++        plain[n] = 0xdd;
++        n = MAX(16, (n + 8) & ~(size_t)7);
++    }
++    wrap(plain, n / 8, wrapped);
++    send_key(s, key_version() | KEY_PAIRWISE | KEY_INSTALL | KEY_ACK | KEY_MIC | KEY_SECURE | KEY_ENCRYPTED,
++             wrapped, n + 8);
 +    wpa.state = WPA_SENT_3;
 +}
 +
@@ -11403,7 +11977,16 @@ index 0000000..e346733
 +
 +void esp32_wpa_stop(Esp32WifiState *s)
 +{
++    uint8_t station[6];
++    int akm = wpa.akm;
++    bool pmf = wpa.pmf;
++
++    /* What the association said outlives a restart of the handshake. */
++    memcpy(station, wpa.station, 6);
 +    memset(&wpa, 0, sizeof(wpa));
++    memcpy(wpa.station, station, 6);
++    wpa.akm = akm;
++    wpa.pmf = pmf;
 +}
 +
 +void esp32_wpa_start(Esp32WifiState *s, const access_point_info *ap)
@@ -11415,8 +11998,22 @@ index 0000000..e346733
 +        return;
 +    }
 +    memcpy(wpa.ap, ap->mac_address, 6);
-+    qcrypto_pbkdf2(QCRYPTO_HASH_ALGO_SHA1, (const uint8_t *)password, strlen(password),
-+                   (const uint8_t *)ap->ssid, strlen(ap->ssid), 4096, wpa.pmk, 32, &error_abort);
++    if (wpa.akm == 8) {
++        const uint8_t *pmk = esp32_sae_pmk(wpa.station);
++
++        if (!pmk) {
++            say("WPA3: the station associated without SAE: no handshake");
++            return;
++        }
++        memcpy(wpa.pmk, pmk, 32);
++    } else if (security == 1) {
++        say("WPA3: the station asked a password's handshake of an SAE network: none");
++        return;
++    } else {
++        qcrypto_pbkdf2(QCRYPTO_HASH_ALGO_SHA1, (const uint8_t *)password, strlen(password),
++                       (const uint8_t *)ap->ssid, strlen(ap->ssid), 4096, wpa.pmk, 32, &error_abort);
++    }
++    qemu_guest_getrandom_nofail(wpa.igtk, sizeof(wpa.igtk));
 +    qemu_guest_getrandom_nofail(wpa.anonce, sizeof(wpa.anonce));
 +    qemu_guest_getrandom_nofail(wpa.gtk, sizeof(wpa.gtk));
 +    wpa.gtk_id = s->wifi_rekey ? 1 : 0;
@@ -11669,10 +12266,10 @@ index 0000000..e346733
 +}
 diff --git a/hw/misc/esp32_wpa.h b/hw/misc/esp32_wpa.h
 new file mode 100644
-index 0000000..8612c39
+index 0000000..7c220b2
 --- /dev/null
 +++ b/hw/misc/esp32_wpa.h
-@@ -0,0 +1,58 @@
+@@ -0,0 +1,66 @@
 +/*
 + * The access point's side of WPA2-Personal, for the Wi-Fi the ESP32 models
 + * have (esp32_wpa.c).
@@ -11685,6 +12282,14 @@ index 0000000..8612c39
 +
 +/* The RSN element the access point announces, 22 bytes with its header. */
 +extern const uint8_t esp32_wpa_rsn[22];
++
++/* WPA2 0, WPA3 1, or transition 2: the access point's RSN element by it. */
++void esp32_wpa_set_security(int which);
++int esp32_wpa_security(void);
++const uint8_t *esp32_wpa_ap_rsn(size_t *length);
++
++/* The station's association request's body: its AKM and its protection. */
++void esp32_wpa_assoc(const uint8_t *station, const uint8_t *body, size_t length);
 +
 +/* The registers a chip's MAC holds its keys in, whose driver puts them there:
 + * one a machine. */
@@ -15622,10 +16227,10 @@ index 0000000..0d7cf71
 +
 +type_init(esp_saradc_register_types)
 diff --git a/hw/misc/meson.build b/hw/misc/meson.build
-index dc9ff35..0023a2f 100644
+index dc9ff35..0e0e8e2 100644
 --- a/hw/misc/meson.build
 +++ b/hw/misc/meson.build
-@@ -145,7 +145,17 @@ system_ss.add(when: 'CONFIG_XTENSA_ESP32', if_true: files(
+@@ -145,7 +145,18 @@ system_ss.add(when: 'CONFIG_XTENSA_ESP32', if_true: files(
    'esp32_aes.c',
    'esp32_ledc.c',
    'esp32_flash_enc.c',
@@ -15640,11 +16245,12 @@ index dc9ff35..0023a2f 100644
 +  'esp8266_wifi.c',
 +  'esp32_wifi_ap.c',
 +  'esp32_wpa.c',
++  'esp32_sae.c',
 +  'esp32_wlan_packet.c'
  ))
  
  system_ss.add(when: 'CONFIG_RISCV_ESP32C3', if_true: files(
-@@ -155,7 +165,15 @@ system_ss.add(when: 'CONFIG_RISCV_ESP32C3', if_true: files(
+@@ -155,7 +166,16 @@ system_ss.add(when: 'CONFIG_RISCV_ESP32C3', if_true: files(
    'esp32c3_jtag.c',
    'esp32c3_rtc_cntl.c',
    'esp_hmac.c',
@@ -15654,6 +16260,7 @@ index dc9ff35..0023a2f 100644
 +  'esp_saradc.c',
 +  'esp32_wifi_ap.c',
 +  'esp32_wpa.c',
++  'esp32_sae.c',
 +  'esp32_wlan_packet.c',
 +  'esp32c3_ana.c',
 +  'esp32_phya.c',
@@ -15661,7 +16268,7 @@ index dc9ff35..0023a2f 100644
  ))
  
  system_ss.add(when: 'CONFIG_RISCV_ESP32C5', if_true: files(
-@@ -227,11 +245,15 @@ system_ss.add(when: 'CONFIG_RISCV_ESP32P4', if_true: files(
+@@ -227,11 +247,15 @@ system_ss.add(when: 'CONFIG_RISCV_ESP32P4', if_true: files(
  system_ss.add(when: 'CONFIG_RISCV_ESP32C6', if_true: files(
    'esp32c6_cache.c',
    'esp32c6_i2c_ana_mst.c',
@@ -15677,7 +16284,7 @@ index dc9ff35..0023a2f 100644
    'esp32c6_spi_mem.c',
    'esp_sha.c',
    'esp32c3_sha.c',
-@@ -258,12 +280,14 @@ system_ss.add(when: 'CONFIG_RISCV_ESP32H2', if_true: files(
+@@ -258,12 +282,14 @@ system_ss.add(when: 'CONFIG_RISCV_ESP32H2', if_true: files(
  
  system_ss.add(when: 'CONFIG_XTENSA_ESP32S3', if_true: files(
    'esp32s3_cache.c',
@@ -15692,7 +16299,7 @@ index dc9ff35..0023a2f 100644
    'esp32s3_pms.c',
    'esp_hmac.c',
    'esp32s3_hmac.c'
-@@ -295,6 +319,7 @@ if gcrypt.found()
+@@ -295,6 +321,7 @@ if gcrypt.found()
      'esp32c6_aes.c',
      'esp_rsa.c',
      'esp32c6_rsa.c',

@@ -211,6 +211,7 @@ struct hull_machine {
 	char           *wifi_password;  /* point beside an ESP32, open without a password */
 	long            wifi_rekey;     /* the access point renews its group's key each so many seconds, or 0 */
 	char           *station_password;  /* and what the board's own access point is joined by */
+	char           *wifi_security;  /* (wifi (security wpa2|wpa3|transition)), or NULL for wpa2 */
 	int             wifi_given;
 	i2c_part        i2c[I2C_MAX];   /* what a board has on its bus */
 	unsigned        i2c_count;
@@ -542,6 +543,7 @@ static void release(hull_machine *m)
 	free(m->append);
 	free(m->wifi_password);
 	free(m->station_password);
+	free(m->wifi_security);
 	free(m->smc);
 	if (m->lora_fd >= 0)
 		close(m->lora_fd);
@@ -1085,9 +1087,10 @@ static int esp_wifi_file(hull_machine *m)
 		snprintf(m->why, sizeof m->why, "the access point's file could not be made in the run directory\n");
 		return -1;
 	}
-	good = dprintf(out, "%s\n%s\n%s\n", m->wifi_ssid != NULL ? m->wifi_ssid : "",
+	good = dprintf(out, "%s\n%s\n%s\n%s\n", m->wifi_ssid != NULL ? m->wifi_ssid : "",
 	               m->wifi_password != NULL ? m->wifi_password : "",
-	               m->station_password != NULL ? m->station_password : "") > 0;
+	               m->station_password != NULL ? m->station_password : "",
+	               m->wifi_security != NULL ? m->wifi_security : "wpa2") > 0;
 	if (close(out) != 0 || !good) {
 		snprintf(m->why, sizeof m->why, "the access point's file could not be made in the run directory\n");
 		return -1;
@@ -2556,6 +2559,10 @@ static const char *read_plan(hull_machine *m, const hull_sexpr_doc *doc,
 					m->wifi_ssid     = hull_access_value(doc, &wifi, "ssid");
 					m->wifi_password = hull_access_value(doc, &wifi, "password");
 					m->station_password = hull_access_value(doc, &wifi, "station_password");
+					m->wifi_security = hull_access_value(doc, &wifi, "security");
+					if (m->wifi_security != NULL && strcmp(m->wifi_security, "wpa2") != 0 &&
+					    m->wifi_password == NULL)
+						return "(wifi (security wpa3|transition)) is of a network with a (password ...)";
 					m->wifi_given    = 1;
 					{
 						char *rekey = hull_access_value(doc, &wifi, "rekey");
@@ -6791,7 +6798,8 @@ static const hull_cap_entry entries[] = {
 	  "and the EEPROM begins erased each run", NULL },
 	{ "pc.wifi",        HULL_SUP_EMULATED,
 	  "an access point inside the emulator beside the WiFi of an ESP32, C3, C6, S3 or ESP8266, open or WPA2, on the "
-	  "machine's network; nothing is sent by radio, and frames are not encrypted", NULL },
+	  "machine's network, and an ESP32's or C3's WPA3 by SAE (security wpa3 or transition); nothing is sent by "
+	  "radio, and frames are not encrypted", NULL },
 	{ "pc.lora.path", HULL_SUP_EMULATED,
 	  "an SX1276 LoRa radio on a Heltec WiFi LoRa 32 or a TTGO LoRa32, on the named air with "
 	  "every other radio on it: no range, loss or collisions, its time on air kept, DIO0 read or "

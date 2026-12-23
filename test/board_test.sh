@@ -750,6 +750,39 @@ if [ -n "${LORA_QEMU:-}" ] && [ -n "${esp:-}" ] && [ -L "$root/cache/hull/${esp#
 		printf '%s\n' "$said" | grep -q '^wifi True 10\.0\.2\.15' || fail "WPA2 is joined by its password, on $2" "$said"
 		[ "$seen" -ge 1 ] && [ "$lines" = 0 ] || fail "the WPA2 password is in a file, on no command line" "$seen emulators, $lines lines with it"
 	}
+	# WPA3, (wifi (ssid S) (password P) (security wpa3|transition)): NAME
+	# BOARD FIRMWARE SECURITY, the access point's SAE on P-256 and its AKM 8
+	# handshake with protected management frames: the firmware's own
+	# supplicant joins by the password, and is told WRONG_PASSWORD by
+	# another, SAE's confirm not verifying.
+	joins_sae() {
+		printf '(machine (backend pc) (hostname "%s") (source "image:./%s") (network nat) (tuning (pc (machine %s) (wifi (ssid "home net") (password "correct horse") (security %s)) (icount 3))))\n' \
+			"$1" "$3" "$2" "$4" > "$root/$1.conf"
+		(cd "$root" && XDG_RUNTIME_DIR=$root/run-lora XDG_DATA_HOME=$root/data HULL_ESP_LORA_QEMU=$LORA_QEMU \
+			exec timeout -k 2 240 "$hull" run -f "$root/$1.conf" > "$root/$1.out" 2>&1) &
+		runner=$!
+		tries=0
+		until grep -aq 'MicroPython v' "$root/$1.out" 2> /dev/null || [ "$tries" -ge 120 ]; do
+			tries=$((tries + 1))
+			sleep 0.5
+		done
+		sleep 2
+		# The right one first: after a failed SAE, ESP-IDF keeps off the
+		# access point for a while, as WPA2 has it do of nothing.
+		said=$(XDG_RUNTIME_DIR=$root/run-lora timeout 100 python3 -I "$(cd "$(dirname "$0")" && pwd)/board/mp_wifi.py" "$hull" "$1" 'home net' 'correct horse' 2>&1)
+		wrong=$(XDG_RUNTIME_DIR=$root/run-lora timeout 100 python3 -I "$(cd "$(dirname "$0")" && pwd)/board/mp_wifi.py" "$hull" "$1" 'home net' 'battery staple' 2>&1)
+		XDG_RUNTIME_DIR=$root/run-lora timeout 30 "$hull" stop "$1" > /dev/null 2>&1
+		wait "$runner"
+		cases=$((cases + 2))
+		printf '%s\n' "$wrong" | grep -q '^wifi False 0\.0\.0\.0 202' &&
+			grep -aq 'WPA3: the station.s confirm does not verify' "$root/$1.out" ||
+			fail "a wrong password is refused by SAE, $4, on $2" "$wrong
+$(grep -a 'esp32_wifi' "$root/$1.out" | tail -5)"
+		printf '%s\n' "$said" | grep -q '^wifi True 10\.0\.2\.15' && grep -aq 'WPA3: SAE done' "$root/$1.out" &&
+			grep -aq 'WPA3: the station has its keys' "$root/$1.out" ||
+			fail "$4 is joined by SAE and its password, on $2" "$said
+$(grep -a 'esp32_wifi' "$root/$1.out" | tail -5)"
+	}
 	# reads_i2c NAME MACHINE IMAGE SCL SDA [RUN [DATA]]: the parts on its bus,
 	# set from here and read by MicroPython, and what it draws read back.
 	reads_i2c() {
@@ -867,6 +900,8 @@ open(sys.argv[2], "wb").write(img + b"\xff" * (4 * 1024 * 1024 - len(img)))' "$m
 		printf '%s\n' "$said" | grep -q '^wifi True 10\.0\.2\.15' ||
 			fail "an ESP32 running MicroPython did not join the WiFi and get an address" "$said"
 		joins_wpa mpw heltec-wifi-lora-32 mp.fw
+		joins_sae mp3 esp32-devkitc mp.fw wpa3
+		joins_sae mpt esp32-devkitc mp.fw transition
 		encrypted mpx esp32-devkitc mp.fw esp32
 		signed "$mp"
 		reads_buses mpb2 esp32-devkitc mp.fw 21 22 25,26
@@ -1718,6 +1753,7 @@ open(sys.argv[2], "wb").write(d + b"\xff" * (4 * 1024 * 1024 - len(d)))' "$c3" "
 		renews c3r esp32c3 c3.fw
 		encrypted c3x esp32c3 c3.fw c3
 		joins_wpa c3w esp32-c3-devkitm-1 c3.fw
+		joins_sae c33 esp32-c3-devkitm-1 c3.fw wpa3
 		# Its sleep, light and deep, by the timer.
 		printf '(machine (backend pc) (hostname "c3s") (source "image:./c3.fw") (tuning (pc (machine esp32c3) (icount 3))))\n' \
 			> "$root/c3s.conf"
