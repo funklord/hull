@@ -1797,13 +1797,18 @@ static const char *read_plan(hull_machine *m, const hull_sexpr_doc *doc)
 		if (m->guaranteed_cpus != 0u)
 			(void)hull_access_root(doc, "guaranteed.cpus", m->guaranteed_root, sizeof m->guaranteed_root);
 	}
-	m->cpus = 1u;
+	/* One vCPU, or a benchmark's as many as the CPUs it holds, where the
+	 * machine says no number of its own: a measurement on one of two
+	 * CPUs held measures half of what was asked. */
+	m->cpus = m->benchmark && m->guaranteed_cpus != 0u ? m->guaranteed_cpus : 1u;
 	if ((text = hull_access_value(doc, &machine, "cpus")) != NULL) {
 		m->cpus = (unsigned)strtoul(text, NULL, 10);
 		free(text);
 		if (m->cpus < 1u || m->cpus > 64u)
 			return "cpus is not 1 to 64";
 	}
+	if (m->cpus > 64u)
+		return "(benchmark (cpus N)) on a vm or emu is 1 to 64 CPUs, one vCPU each";
 	/* emu.boot_limit: the seconds a guest under TCG may take to boot,
 	 * five minutes where the plan says nothing, a slower host saying more. */
 	m->boot_limit = m->emu ? EMU_BOOT_LIMIT : BOOT_LIMIT;

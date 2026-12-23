@@ -1124,6 +1124,7 @@ That machine gets, while it runs:
 
 - **2 CPUs of its own.** No other process on the host is scheduled on
   them (a cpuset partition). Whole cores first, both on one NUMA node.
+  A vm or emu machine gets as many vCPUs, unless it says `(cpus N)`.
 - **Its memory from that node, kept and never swapped**: `memory.min` of
   1G, `memory.swap.max` 0.
 - **Its disk ahead of the rest**: the kernel's `io.cost` on, the machine
