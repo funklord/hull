@@ -1,0 +1,35 @@
+/*
+ * places.h -- machines at places on an air, and what each hears from the
+ * others by the distance between them (project.md section 8.2, Airs: places
+ * and movement). The core keeps them; what they give is the same signal
+ * tables `hull air NAME signal` sets by hand.
+ */
+#ifndef HULL_CORE_PLACES_H
+#define HULL_CORE_PLACES_H
+
+/* `machine` on air `air` at (x, y) metres, sending at `tx_dbm`, where it
+ * stays. 0, or -1 with why. */
+int hull_places_set(const char *air, const char *machine, double x, double y, double tx_dbm, char *why,
+                    unsigned cap);
+
+/* `machine`, placed already, moving in a line to (x, y) over `seconds`
+ * from now, at `now_ms`. 0, or -1 with why. */
+int hull_places_move(const char *air, const char *machine, double x, double y, double seconds, long long now_ms,
+                     char *why, unsigned cap);
+
+/* The air's path loss: `loss_db` at a metre, and 10 * `exponent` dB more for
+ * each tenfold of the distance. 0, or -1 with why. */
+int hull_places_model(const char *air, double exponent, double loss_db, char *why, unsigned cap);
+
+/* `machine` gone from every air, as it has ended. */
+void hull_places_forget(const char *machine);
+
+/*
+ * Each placed machine's table where its signals changed, at `now_ms`: `tell`
+ * with the air, the machine that hears, and `TX=DBM ...` for every other
+ * machine placed there. How many milliseconds until it should be called
+ * again, or -1 where nothing moves.
+ */
+long hull_places_step(long long now_ms, void (*tell)(const char *air, const char *rx, const char *signals));
+
+#endif

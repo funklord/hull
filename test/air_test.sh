@@ -122,6 +122,51 @@ cases=$((cases + 1))
 printf '%s\n' "$gone" | grep -q "bssid=$bssid2" && ! printf '%s\n' "$gone" | grep -q "bssid=$bssid1" ||
 	fail "with the first out of range the station was on it, or on neither" "$out"
 
+# Walked between them (section 8.2, places): no table set by hand, only
+# places -- the access points 60 m apart, the station 5 m from the first --
+# and then the station walking to 5 m from the second over 15 s. By the
+# path loss, 40 dB at a metre and an exponent of 3, it hears the near one
+# at -41 and the far one at -72, so it joins the first and roams to the
+# second as it walks, as a person carrying it would see.
+air=walk-$$
+ap ap4 1 192.168.77.1
+ap ap5 6 192.168.77.3
+sed 's/(hostname "sta")/(hostname "sta2")/; s/(air "[^"]*")/(air "'"$air"'")/' "$dir/sta.conf" > "$dir/sta2.conf"
+place() { # MACHINE X Y
+	tries=0
+	until "$hull" air "$air" place "$@" > "$dir/place.out" 2>&1; do
+		tries=$((tries + 1))
+		[ "$tries" -lt 20 ] || { cat "$dir/place.out"; return 1; }
+		sleep 0.5
+	done
+}
+(cd / && timeout -k 2 110 "$hull" run -f "$dir/ap4.conf" > "$dir/ap4.out" 2>&1) &
+ap4=$!
+(cd / && timeout -k 2 110 "$hull" run -f "$dir/ap5.conf" > "$dir/ap5.out" 2>&1) &
+ap5=$!
+sleep 3
+(cd / && timeout -k 2 110 "$hull" run -f "$dir/sta2.conf" > "$dir/sta2.out" 2>&1) &
+sta2=$!
+placed=""
+place ap4 0 0 && place ap5 60 0 && place sta2 5 0 && placed=yes
+sleep 25
+"$hull" air "$air" move sta2 55 0 15 > "$dir/move.out" 2>&1 && placed="$placed moved"
+wait $sta2
+wait $ap4
+wait $ap5
+walk=$(cat "$dir/sta2.out")
+bssid4=$(sed -n 's/^bssid=//p' "$dir/ap4.out" | head -1)
+bssid5=$(sed -n 's/^bssid=//p' "$dir/ap5.out" | head -1)
+cases=$((cases + 1))
+[ "$placed" = "yes moved" ] && [ -n "$bssid4" ] && [ -n "$bssid5" ] &&
+	printf '%s\n' "$walk" | grep -E '^t=(1[0-9]|2[0-4]) ' | grep -q "bssid=$bssid4 signal=-41\$" ||
+	fail "placed 5 m from the first access point, the station did not join it at -41" "placed: $placed $(cat "$dir/move.out")
+$walk"
+cases=$((cases + 1))
+printf '%s\n' "$walk" | grep -E '^t=(5[5-9]|6[0-9]|7[0-5]) ' | grep -q "bssid=$bssid5" &&
+	! printf '%s\n' "$walk" | grep -E '^t=(6[5-9]|7[0-5]) ' | grep -q "bssid=$bssid4" ||
+	fail "walked to 5 m from the second access point, the station did not roam to it" "$walk"
+
 # WPA3-Personal on an air: an access point of SAE alone, management frames
 # protected (ieee80211w=2), and two stations at the air's default signal,
 # one with its password, which completes SAE and pings across, and one

@@ -1,0 +1,197 @@
+/*
+ * places.c -- machines at places on an air (places.h).
+ *
+ * What a radio hears from another is the other's power less the path loss
+ * between them, log-distance: `loss` dB at a metre, 40 for 2.4 GHz in free
+ * space, then 10 * `exponent` dB for each tenfold of the distance, 3 by
+ * default, as indoors with walls; below a metre, a metre's. Rounded to
+ * whole dBm, -127 to 0, as `hull air NAME signal` takes them. Walls,
+ * shadowing and fading are not modelled yet.
+ *
+ * A machine moving goes in a line, at a steady speed, and the tables of
+ * everything placed on its air are worked out again every STEP_MS while it
+ * does, and sent where they changed.
+ */
+#include "places.h"
+
+#include <math.h>
+#include <stdio.h>
+#include <string.h>
+
+#define MAX_AIRS    16
+#define MAX_PLACED  64
+#define STEP_MS     200
+
+typedef struct {
+	char      machine[64];
+	double    x, y;           /* where it is, or was when it set off */
+	double    to_x, to_y;     /* where it goes */
+	long long from_ms, to_ms; /* when it set off and arrives; equal when still */
+	double    tx_dbm;
+	char      told[2048];     /* the table it was last sent */
+} placed;
+
+typedef struct {
+	char   name[80];
+	double exponent;
+	double loss_db;
+	placed at[MAX_PLACED];
+	unsigned count;
+} air;
+
+static air airs[MAX_AIRS];
+static unsigned air_count;
+
+static air *find_air(const char *name, int make)
+{
+	for (unsigned i = 0u; i < air_count; i++)
+		if (strcmp(airs[i].name, name) == 0)
+			return &airs[i];
+	if (!make || air_count == MAX_AIRS || strlen(name) >= sizeof airs[0].name)
+		return NULL;
+	memset(&airs[air_count], 0, sizeof airs[air_count]);
+	snprintf(airs[air_count].name, sizeof airs[air_count].name, "%s", name);
+	airs[air_count].exponent = 3.0;
+	airs[air_count].loss_db = 40.0;
+	return &airs[air_count++];
+}
+
+static placed *find_placed(air *a, const char *machine)
+{
+	for (unsigned i = 0u; a != NULL && i < a->count; i++)
+		if (strcmp(a->at[i].machine, machine) == 0)
+			return &a->at[i];
+	return NULL;
+}
+
+int hull_places_set(const char *name, const char *machine, double x, double y, double tx_dbm, char *why,
+                    unsigned cap)
+{
+	air    *a = find_air(name, 1);
+	placed *p;
+
+	if (a == NULL) {
+		snprintf(why, cap, "places on %u airs at most", MAX_AIRS);
+		return -1;
+	}
+	if ((p = find_placed(a, machine)) == NULL) {
+		if (a->count == MAX_PLACED || strlen(machine) >= sizeof p->machine) {
+			snprintf(why, cap, "%u machines placed on an air at most", MAX_PLACED);
+			return -1;
+		}
+		p = &a->at[a->count++];
+		memset(p, 0, sizeof *p);
+		snprintf(p->machine, sizeof p->machine, "%s", machine);
+	}
+	p->x = p->to_x = x;
+	p->y = p->to_y = y;
+	p->from_ms = p->to_ms = 0;
+	p->tx_dbm = tx_dbm;
+	return 0;
+}
+
+/* Where `p` is at `now`. */
+static void where(const placed *p, long long now, double *x, double *y)
+{
+	double part;
+
+	if (p->to_ms <= p->from_ms || now >= p->to_ms) {
+		*x = p->to_x;
+		*y = p->to_y;
+		return;
+	}
+	part = now <= p->from_ms ? 0.0 : (double)(now - p->from_ms) / (double)(p->to_ms - p->from_ms);
+	*x = p->x + (p->to_x - p->x) * part;
+	*y = p->y + (p->to_y - p->y) * part;
+}
+
+int hull_places_move(const char *name, const char *machine, double x, double y, double seconds, long long now_ms,
+                     char *why, unsigned cap)
+{
+	placed *p = find_placed(find_air(name, 0), machine);
+	double  here_x, here_y;
+
+	if (p == NULL) {
+		snprintf(why, cap, "%.64s is not placed on air %.80s: `hull air %.80s place` it first", machine, name, name);
+		return -1;
+	}
+	if (seconds < 0.0 || seconds > 86400.0) {
+		snprintf(why, cap, "a move takes 0 to 86400 seconds");
+		return -1;
+	}
+	where(p, now_ms, &here_x, &here_y);
+	p->x = here_x;
+	p->y = here_y;
+	p->to_x = x;
+	p->to_y = y;
+	p->from_ms = now_ms;
+	p->to_ms = now_ms + (long long)(seconds * 1000.0);
+	return 0;
+}
+
+int hull_places_model(const char *name, double exponent, double loss_db, char *why, unsigned cap)
+{
+	air *a = find_air(name, 1);
+
+	if (a == NULL || exponent < 1.0 || exponent > 8.0 || loss_db < 0.0 || loss_db > 120.0) {
+		snprintf(why, cap, a == NULL ? "places on 16 airs at most"
+		                             : "a path loss's exponent is 1 to 8, and its loss at a metre 0 to 120 dB");
+		return -1;
+	}
+	a->exponent = exponent;
+	a->loss_db = loss_db;
+	for (unsigned i = 0u; i < a->count; i++)
+		a->at[i].told[0] = '\0';   /* each told again */
+	return 0;
+}
+
+void hull_places_forget(const char *machine)
+{
+	for (unsigned i = 0u; i < air_count; i++)
+		for (unsigned k = 0u; k < airs[i].count; k++)
+			if (strcmp(airs[i].at[k].machine, machine) == 0) {
+				memmove(&airs[i].at[k], &airs[i].at[k + 1], (airs[i].count - k - 1u) * sizeof airs[i].at[0]);
+				airs[i].count--;
+				for (unsigned j = 0u; j < airs[i].count; j++)
+					airs[i].at[j].told[0] = '\0';
+				break;
+			}
+}
+
+long hull_places_step(long long now_ms, void (*tell)(const char *air, const char *rx, const char *signals))
+{
+	int moving = 0;
+
+	for (unsigned i = 0u; i < air_count; i++) {
+		air *a = &airs[i];
+
+		for (unsigned r = 0u; r < a->count; r++) {
+			char   table[sizeof a->at[0].told];
+			size_t at = 0u;
+			double rx, ry;
+
+			where(&a->at[r], now_ms, &rx, &ry);
+			if (a->at[r].to_ms > now_ms)
+				moving = 1;
+			table[0] = '\0';
+			for (unsigned t = 0u; t < a->count; t++) {
+				double tx, ty, d, dbm;
+
+				if (t == r)
+					continue;
+				where(&a->at[t], now_ms, &tx, &ty);
+				d = hypot(tx - rx, ty - ry);
+				dbm = a->at[t].tx_dbm - (a->loss_db + 10.0 * a->exponent * log10(d < 1.0 ? 1.0 : d));
+				dbm = dbm < -127.0 ? -127.0 : dbm > 0.0 ? 0.0 : dbm;
+				if (at + 80u < sizeof table)
+					at += (size_t)snprintf(table + at, sizeof table - at, "%s%s=%d", at != 0u ? " " : "",
+					                       a->at[t].machine, (int)lround(dbm));
+			}
+			if (strcmp(table, a->at[r].told) != 0) {
+				snprintf(a->at[r].told, sizeof a->at[r].told, "%s", table);
+				tell(a->name, a->at[r].machine, table);
+			}
+		}
+	}
+	return moving ? STEP_MS : -1;
+}

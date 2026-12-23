@@ -119,7 +119,11 @@ them has:
   radios that hear every other machine on that air, so an access point
   on one and a station on another join as they would in a room; `hull
   air house signal sta ap1=-40 ap2=-75` sets what each hears, so a test
-  can make a station roam, or walk it out of range.
+  can make a station roam, or walk it out of range. Or give places and
+  walk it: `hull air house place ap1 0 0`, `place ap2 60 0`, `place sta 5
+  0`, then `hull air house move sta 55 0 15` walks the station to the
+  second access point in 15 seconds, what each hears worked out from the
+  distance as it goes -- for tuning a handover against a real walk.
 - **A modem.** `(modem mbim)` gives a vm a USB MBIM modem of hull's
   own, which Linux's cdc_mbim binds: a test SIM, registration at home,
   a bearer and its addresses by MBIM, its data out through the NAT,

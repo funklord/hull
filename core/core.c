@@ -62,6 +62,7 @@
 #include "core.h"
 #include "registry.h"
 #include "rootmode.h"
+#include "places.h"
 #include "segment.h"
 #include "cgroup.h"
 #include "line.h"
@@ -2054,10 +2055,16 @@ static void keep_machine(slot *s)
 	hull_msg_free(&m);
 }
 
+/* When places.c wants to be stepped again: -1 for never. */
+static long long places_due = -1;
+
 static void forget_machine(slot *s)
 {
 	char path[4300];
 
+	/* Gone from its air's places, the others' tables again without it. */
+	hull_places_forget(s->id);
+	places_due = 0;
 	if (s->kept && kept_path(s->id, path, sizeof path, ""))
 		unlink(path);
 	s->kept = 0;
@@ -4958,32 +4965,13 @@ static void handle_inject(client *c, uint32_t ch, const hull_sexpr_doc *body)
  * the engine draws it: its address, air-NAME, and its place after the plan's
  * segments.
  */
-static void handle_air(client *c, uint32_t ch, const hull_sexpr_doc *body)
+static int send_signals(const char *name, const char *machine, char *signals, char *why, size_t cap)
 {
-	hull_sexpr_form value;
-	char            name[80];
 	char            segment[90];
-	char            machine[64];
-	char            signals[4096] = "";
 	unsigned char   frame[15 + 8u * 64u];
 	size_t          length = 15u;
 	char           *save = NULL;
-	char            why[256];
 
-	if (!hull_msg_find(body, "name", &value) || !hull_msg_string(body, &value, name, sizeof name) ||
-	    !is_label(name)) {
-		send_error(c, ch, "air names an air");
-		return;
-	}
-	if (!hull_msg_find(body, "machine", &value) || !hull_msg_string(body, &value, machine, sizeof machine) ||
-	    !is_label(machine)) {
-		send_error(c, ch, "air names the machine whose radios hear");
-		return;
-	}
-	if (hull_msg_find(body, "signals", &value) && !hull_msg_string(body, &value, signals, sizeof signals)) {
-		send_error(c, ch, "air's signals are TX[/N]=DBM, a space between");
-		return;
-	}
 	snprintf(segment, sizeof segment, "air-%s", name);
 	memset(frame, 0xff, 6u);
 	memset(frame + 6, 0, 6u);
@@ -4999,29 +4987,28 @@ static void handle_air(client *c, uint32_t ch, const hull_sexpr_doc *body)
 		slot       *tx;
 
 		if (equals == NULL || length + 8u > sizeof frame) {
-			send_error(c, ch, equals == NULL ? "air's signals are TX[/N]=DBM" : "air names 64 radios at most");
-			return;
+			snprintf(why, cap, equals == NULL ? "air's signals are TX[/N]=DBM" : "air names 64 radios at most");
+			return -1;
 		}
 		*equals = '\0';
 		dbm = strtol(equals + 1, &end, 10);
 		if (*end != '\0' || dbm < -127 || dbm > 0) {
-			send_error(c, ch, "a signal is -127 to 0 dBm");
-			return;
+			snprintf(why, cap, "a signal is -127 to 0 dBm");
+			return -1;
 		}
 		if ((slash = strchr(word, '/')) != NULL) {
 			*slash = '\0';
 			index = (unsigned)strtoul(slash + 1, &end, 10);
 			if (*end != '\0' || index > 7u) {
-				send_error(c, ch, "a machine's radio is 0 to 7");
-				return;
+				snprintf(why, cap, "a machine's radio is 0 to 7");
+				return -1;
 			}
 		}
 		if ((tx = find_machine(word)) != NULL)
 			hull_access_segment_mac(tx->address, segment, tx->plan_segments, frame + length);
 		else {
-			snprintf(why, sizeof why, "no machine %.64s is running", word);
-			send_error(c, ch, why);
-			return;
+			snprintf(why, cap, "no machine %.64s is running", word);
+			return -1;
 		}
 		frame[length + 6u] = (unsigned char)index;
 		frame[length + 7u] = (unsigned char)(signed char)dbm;
@@ -5033,9 +5020,92 @@ static void handle_air(client *c, uint32_t ch, const hull_sexpr_doc *body)
 		length = 60u;
 	}
 	/* What it was told before goes, then this, now and each second. */
-	if (hull_segment_inject(segment, machine, NULL, 0u, 0, 0u, 0u, 0u, 0u, why, sizeof why) != 0 ||
-	    hull_segment_inject(segment, machine, frame, length, 0, 0u, 1000000000u, 1000u, 0u, why,
-	                        sizeof why) != 0) {
+	if (hull_segment_inject(segment, machine, NULL, 0u, 0, 0u, 0u, 0u, 0u, why, cap) != 0 ||
+	    hull_segment_inject(segment, machine, frame, length, 0, 0u, 1000000000u, 1000u, 0u, why, cap) != 0)
+		return -1;
+	return 0;
+}
+
+/* A placed machine's table, worked out by places.c: sent as `signal` is,
+ * and said in the core's log where it cannot be, a machine of the air
+ * having ended. */
+static void tell_places(const char *name, const char *machine, const char *signals)
+{
+	char table[4096];
+	char why[256];
+
+	snprintf(table, sizeof table, "%s", signals);
+	if (send_signals(name, machine, table, why, sizeof why) != 0)
+		fprintf(stderr, "hull core: air %s: %s's table from places not sent: %s\n", name, machine, why);
+}
+
+/*
+ * `hull air NAME signal RX ...`, `place MACHINE X Y [tx=DBM]`, `move
+ * MACHINE X Y SECONDS` and `model [exponent=N] [loss=DB]` (section 8.2):
+ * by hand, or by where the machines are.
+ */
+static void handle_air(client *c, uint32_t ch, const hull_sexpr_doc *body)
+{
+	hull_sexpr_form value;
+	char            name[80];
+	char            machine[64] = "";
+	char            signals[4096] = "";
+	char            how[16] = "signal";
+	char            numbers[256] = "";
+	char            why[256];
+	double          a = 0.0, b = 0.0, d = 0.0;
+	int             n;
+
+	if (!hull_msg_find(body, "name", &value) || !hull_msg_string(body, &value, name, sizeof name) ||
+	    !is_label(name)) {
+		send_error(c, ch, "air names an air");
+		return;
+	}
+	if (hull_msg_find(body, "how", &value) && !hull_msg_string(body, &value, how, sizeof how)) {
+		send_error(c, ch, "air's how is signal, place, move or model");
+		return;
+	}
+	if (hull_msg_find(body, "numbers", &value) && !hull_msg_string(body, &value, numbers, sizeof numbers)) {
+		send_error(c, ch, "air's numbers are text");
+		return;
+	}
+	if (strcmp(how, "model") != 0 &&
+	    (!hull_msg_find(body, "machine", &value) || !hull_msg_string(body, &value, machine, sizeof machine) ||
+	     !is_label(machine))) {
+		send_error(c, ch, "air names the machine");
+		return;
+	}
+	if (strcmp(how, "place") == 0 || strcmp(how, "move") == 0 || strcmp(how, "model") == 0) {
+		int failed;
+
+		n = sscanf(numbers, "%lf %lf %lf", &a, &b, &d);
+		if (strcmp(how, "place") == 0) {
+			if (find_machine(machine) == NULL) {
+				snprintf(why, sizeof why, "no machine %.64s is running", machine);
+				send_error(c, ch, why);
+				return;
+			}
+			failed = n < 2 ? (snprintf(why, sizeof why, "place is X Y [TX_DBM]"), -1)
+			               : hull_places_set(name, machine, a, b, n == 3 ? d : 20.0, why, sizeof why);
+		} else if (strcmp(how, "move") == 0)
+			failed = n < 3 ? (snprintf(why, sizeof why, "move is X Y SECONDS"), -1)
+			               : hull_places_move(name, machine, a, b, d, monotonic_ms(), why, sizeof why);
+		else
+			failed = n < 2 ? (snprintf(why, sizeof why, "model is EXPONENT LOSS_DB"), -1)
+			               : hull_places_model(name, a, b, why, sizeof why);
+		if (failed != 0) {
+			send_error(c, ch, why);
+			return;
+		}
+		places_due = 0;           /* stepped at once */
+		send_simple(c, "(4:done", ch);
+		return;
+	}
+	if (hull_msg_find(body, "signals", &value) && !hull_msg_string(body, &value, signals, sizeof signals)) {
+		send_error(c, ch, "air's signals are TX[/N]=DBM, a space between");
+		return;
+	}
+	if (send_signals(name, machine, signals, why, sizeof why) != 0) {
 		send_error(c, ch, why);
 		return;
 	}
@@ -6640,6 +6710,12 @@ static int core_loop(const char *host_arch, const char *broker_dir)
 			}
 		}
 		end_leases_due();
+		/* Machines placed on airs: their tables again while one moves. */
+		if (places_due >= 0 && monotonic_ms() >= places_due) {
+			long next = hull_places_step(monotonic_ms(), tell_places);
+
+			places_due = next < 0 ? -1 : monotonic_ms() + next;
+		}
 		sample_usage(SAMPLE_MS);
 		admit_waiting();
 		if (!broker_mode)
@@ -6661,6 +6737,12 @@ static int core_loop(const char *host_arch, const char *broker_dir)
 		}
 		if (timeout < 0 || timeout > (int)PLACE_CHECK_MS)
 			timeout = (int)PLACE_CHECK_MS;
+		if (places_due >= 0) {
+			long long wait = places_due - monotonic_ms();
+
+			if (wait < (long long)timeout)
+				timeout = wait < 0 ? 0 : (int)wait;
+		}
 		fds[0].events = POLLIN;
 		if (monotonic_ms() < accept_after) {
 			fds[0].events = 0;

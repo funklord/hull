@@ -155,7 +155,7 @@ FRAME_GEN    = $(GEN_DIR)/frame.c $(GEN_DIR)/frame.h $(GEN_DIR)/frame_edit.h $(G
 DISC_GEN     = $(GEN_DIR)/disc.c $(GEN_DIR)/disc.h $(GEN_DIR)/disc_edit.h $(GEN_DIR)/disc_build.h
 WIRE_OBJS    = $(BUILD_DIR)/core/wire.o $(GEN_DIR)/frontend.o $(GEN_DIR)/protocol.o \
                $(BUILD_DIR)/agent/framing.o $(GEN_DIR)/message.o
-CORE_OBJS    = $(BUILD_DIR)/core/core.o $(BUILD_DIR)/core/segment.o $(BUILD_DIR)/core/line.o $(BUILD_DIR)/core/runs.o $(BUILD_DIR)/core/groups.o \
+CORE_OBJS    = $(BUILD_DIR)/core/core.o $(BUILD_DIR)/core/places.o $(BUILD_DIR)/core/segment.o $(BUILD_DIR)/core/line.o $(BUILD_DIR)/core/runs.o $(BUILD_DIR)/core/groups.o \
                $(GEN_DIR)/frame.o \
                $(GEN_DIR)/frame_derived.o $(WIRE_OBJS)
 # hull-fuzznet, whose rules are under `hosts over fuzznet`.

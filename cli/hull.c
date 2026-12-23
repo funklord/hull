@@ -197,6 +197,8 @@ static void usage(FILE *out)
 	      "       hull segment NAME inject MACHINE|all frame=HEX|size=N [count=N] [every=MS]\n"
 	      "       hull segment NAME capture MACHINE|all in|out FILE [frames=N] | capture stop\n"
 	      "       hull air NAME signal MACHINE [TX[/N]=DBM]...\n"
+	      "       hull air NAME place MACHINE X Y [tx=DBM] | move MACHINE X Y SECONDS |\n"
+	      "                     model [exponent=N] [loss=DB]\n"
 	      "       hull ssh ID | hull proxy-ssh HOST\n"
 	      "       hull ssh-config [--remove] | hull gc\n"
 	      "       hull systemd [-f FILE] [NAME]\n"
@@ -11590,7 +11592,10 @@ static void print_way(const hull_sexpr_doc *body, const hull_sexpr_form *way, co
 
 /* `hull air NAME signal RX [TX[/N]=DBM]...`: what machine RX's radios hear
  * on air NAME from each machine TX, or its radio N, replacing what it heard
- * before; one nobody names a room away, -50 dBm; below -90, nothing. */
+ * before; one nobody names a room away, -50 dBm; below -90, nothing. Or by
+ * places (section 8.2): `place MACHINE X Y [tx=DBM]`, in metres, sending at
+ * 20 dBm unless told; `move MACHINE X Y SECONDS`, in a line; `model
+ * [exponent=N] [loss=DB]`, the path loss, 3 and 40 dB at a metre. */
 static int air_command(int argc, char **argv)
 {
 	hull_wire wire;
@@ -11599,6 +11604,50 @@ static int air_command(int argc, char **argv)
 	size_t    at = 0u;
 	int       status;
 
+	if (argc >= 4 && (strcmp(argv[3], "place") == 0 || strcmp(argv[3], "move") == 0 ||
+	                  strcmp(argv[3], "model") == 0)) {
+		char        numbers[256];
+		const char *how = argv[3];
+		int         model = strcmp(how, "model") == 0;
+		double      exponent = 3.0, loss = 40.0, tx = 20.0;
+
+		if (model) {
+			for (int i = 4; i < argc; i++)
+				if (sscanf(argv[i], "exponent=%lf", &exponent) != 1 && sscanf(argv[i], "loss=%lf", &loss) != 1) {
+					fprintf(stderr, "hull: air: model takes exponent=N and loss=DB, not %s\n", argv[i]);
+					return 2;
+				}
+			snprintf(numbers, sizeof numbers, "%g %g", exponent, loss);
+		} else if (strcmp(how, "place") == 0 && (argc == 7 || argc == 8)) {
+			if (argc == 8 && sscanf(argv[7], "tx=%lf", &tx) != 1) {
+				fprintf(stderr, "hull: air: place's last word is tx=DBM, not %s\n", argv[7]);
+				return 2;
+			}
+			snprintf(numbers, sizeof numbers, "%s %s %g", argv[5], argv[6], tx);
+		} else if (strcmp(how, "move") == 0 && argc == 8) {
+			snprintf(numbers, sizeof numbers, "%s %s %s", argv[5], argv[6], argv[7]);
+		} else {
+			usage(stderr);
+			return 2;
+		}
+		if ((status = connect_core(&wire, 0)) != 0) {
+			if (status == 1)
+				fprintf(stderr, "hull: no core is running, so no machine is on an air\n");
+			return status == 1 ? 1 : 2;
+		}
+		hull_msg_raw(&m, "(3:air");
+		hull_msg_channel(&m, 1u);
+		msg_entry(&m, "name", argv[2]);
+		msg_entry(&m, "how", how);
+		if (!model)
+			msg_entry(&m, "machine", argv[4]);
+		msg_entry(&m, "numbers", numbers);
+		hull_msg_raw(&m, ")");
+		status = m.failed || hull_wire_send(wire.fd, &m) != 0 ? 1 : answered(&wire);
+		hull_msg_free(&m);
+		hull_wire_close(&wire);
+		return status;
+	}
 	if (argc < 5 || strcmp(argv[3], "signal") != 0) {
 		usage(stderr);
 		return 2;
