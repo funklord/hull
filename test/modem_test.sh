@@ -93,6 +93,38 @@ if command -v mbimcli > /dev/null 2>&1; then
 else
 	printf 'modem: mbimcli not on this host: the independent client skipped (libmbim-utils)\n'
 fi
+# (modem at): an AT tty beside ECM, as netcfgd-modem-at drives a module of
+# the Quectel EG916Q-GL's class. The guest binds cdc_acm and cdc_ether to
+# it; on /dev/ttyACM0, by test/modem_at.py, what that helper sends is
+# answered; a context activated brings usb0's carrier up, its address comes
+# by DHCP from the module, a DNS question is answered over it, and the
+# carrier drops with the context; one on "refused" is turned down by its
+# cause, which AT+CEER says. More than eight exchanges: cdc_acm keeps 16
+# reads waiting, which the device must keep and answer in order.
+printf '(machine (source "dir:/") (backend vm) (mutable overlay) (network none) (modem at) (command "/bin/sh" "-c" "sleep 4; dmesg | grep -E %s; ls /dev/ttyACM*; timeout 100 python3 -u %s"))\n' \
+	"'Product: hull AT modem|cdc_acm.*ttyACM0: USB ACM device|cdc_ether.*usb0: register'" \
+	"$(cd "$(dirname "$0")" && pwd)/modem_at.py" > "$dir/at.conf"
+said=$(cd / && timeout -k 3 160 "$hull" run -f "$dir/at.conf" 2>&1)
+cases=$((cases + 1))
+printf '%s\n' "$said" | grep -q 'Product: hull AT modem' &&
+	printf '%s\n' "$said" | grep -q 'cdc_acm.*ttyACM0: USB ACM device' &&
+	printf '%s\n' "$said" | grep -q 'cdc_ether.*usb0: register' &&
+	printf '%s\n' "$said" | grep -qx '/dev/ttyACM0' ||
+	fail "the guest did not bind cdc_acm and cdc_ether to hull's AT modem" "$said"
+cases=$((cases + 1))
+for line in 'pin=+CPIN: READY|OK' 'iccid=+QCCID: 89010100000000000001|OK' 'cgreg=+CGREG: 0,1|OK' 'cgatt=+CGATT: 1|OK' \
+	'defined=+CGDCONT: 1,"IP","internet","0.0.0.0",0,0|OK' 'activate=OK' \
+	'params=+CGCONTRDP: 1,5,"internet","10.64.64.2.255.255.255.0","10.64.64.1","10.64.64.1","0.0.0.0"|OK'; do
+	printf '%s\n' "$said" | grep -qxF "$line" || { fail "AT did not answer \`$line'" "$said"; break; }
+done
+cases=$((cases + 1))
+printf '%s\n' "$said" | grep -qx 'carrier=1' && printf '%s\n' "$said" | grep -qx 'dhcp=10.64.64.2' &&
+	printf '%s\n' "$said" | grep -q '^dns=answered rcode [0-9]*$' && printf '%s\n' "$said" | grep -qx 'carrier_after=0' ||
+	fail "usb0 was not up with the context, its lease and data both ways, and down after" "$said"
+cases=$((cases + 1))
+printf '%s\n' "$said" | grep -qxF 'refuse=+CME ERROR: requested service option not subscribed' &&
+	printf '%s\n' "$said" | grep -qxF 'ceer=+CEER: Requested service option not subscribed|OK' ||
+	fail "a context on APN refused was not turned down with its cause" "$said"
 cases=$((cases + 1))
 left=$(ls "$dir/run/hull" 2> /dev/null | grep '^qemu-')
 [ -z "$left" ] || fail "the machine's directory was left behind" "$left"

@@ -508,7 +508,7 @@ static const char *const disconnect_values[] = { "stop", "keep", NULL };
 /* (ssh dropbear): hull's fetched dropbear, chosen over the image's own. */
 static const char *const ssh_values[] = { "true", "false", "dropbear", NULL };
 static const char *const network_values[]    = { "bridge", "host", "nat", "none", NULL };
-static const char *const modem_values[]      = { "mbim", NULL };
+static const char *const modem_values[]      = { "mbim", "at", NULL };
 static const char *const clock_values[]      = { "real", "instructions", NULL };
 static const char *const display_values[]    = { "window", "vnc", "local", NULL };
 static const char *const distribution_values[] = { "uniform", "normal", "pareto", NULL };

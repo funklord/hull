@@ -9,6 +9,13 @@
  * response, and a data interface whose bulk endpoints carry NCM transfer
  * blocks. Linux's cdc_mbim binds to it, giving /dev/cdc-wdmN and wwanN.
  *
+ * Or, `hull modem-device SOCKET at`, (modem at), as a module of the
+ * Quectel EG916Q-GL's class is: CDC ACM, a tty Linux's cdc_acm gives as
+ * /dev/ttyACMN, on which AT commands are answered as 3GPP TS 27.007 has
+ * them, beside CDC ECM, whose bulk endpoints carry Ethernet frames and
+ * which cdc_ether gives as usbN, the bearer's data on it once a context is
+ * activated, its address by DHCP from the module, which is passt's here.
+ *
  * One connection, qemu's, which connects again after a drop: the program
  * listens, takes one, serves it to its end, and takes the next. It ends
  * on SIGTERM, or when the socket's directory goes.
@@ -64,6 +71,15 @@ enum { EP_CONTROL = 0, EP_BULK = 2, EP_INTERRUPT = 3, EP_INVALID = 255 };
 #define EP_DATA_IN  0x82u   /* bulk in: NTBs to the guest */
 #define EP_DATA_OUT 0x02u   /* bulk out: NTBs from it */
 
+/* (modem at)'s: the ECM's notifications and data on the MBIM's numbers,
+ * the tty's beside them. */
+#define EP_TTY_NOTIFY 0x83u   /* interrupt in: ACM's serial state, never sent */
+#define EP_TTY_IN     0x84u   /* bulk in: what the modem says on the tty */
+#define EP_TTY_OUT    0x04u   /* bulk out: what the guest types */
+
+/* Which modem: MBIM, or AT with ECM. */
+static int at_kind;
+
 /* pid.codes' vendor, and its product for testing (pid.codes/1209/0001). */
 #define VENDOR  0x1209u
 #define PRODUCT 0x0001u
@@ -91,14 +107,33 @@ typedef struct {
 	int           active;             /* the one session's context activated */
 	int           changed;            /* a set changed the state its CID reports: indicated */
 	/* The data: the guest's bulk-in transfers waiting for a datagram,
-	 * and datagrams from the network waiting for a transfer. */
-	uint64_t      in_ids[32];
-	uint32_t      in_wanted[32];
+	 * and datagrams from the network waiting for a transfer. Every one
+	 * kept: qemu completes an endpoint's packets in the order they came
+	 * and aborts on another, so one dropped here stops the guest's
+	 * endpoint for good -- and usbnet keeps some 60 waiting, cdc_acm 16. */
+	uint64_t      in_ids[128];
+	uint32_t      in_wanted[128];
 	unsigned      in_count;
 	unsigned char held[16][1600];
 	size_t        held_length[16];
 	unsigned      held_count;
 	uint16_t      ntb_sequence;
+	/* (modem at): the tty's in transfers waiting for what the modem says,
+	 * and that; the line being typed; what the AT commands have set. */
+	uint64_t      tty_ids[128];
+	uint32_t      tty_wanted[128];
+	unsigned      tty_count;
+	unsigned char tty_out[8192];
+	size_t        tty_have;
+	char          line[512];
+	size_t        line_length;
+	int           echo;               /* ATE1, the default */
+	int           cmee;               /* AT+CMEE: 0 ERROR, 1 numbers, 2 words */
+	int           creg_n;             /* AT+CGREG=n, AT+CEREG=n, AT+CREG=n */
+	char          apn[100];           /* AT+CGDCONT=1,"IP",APN */
+	int           defined;            /* context 1 defined */
+	char          cause[80];          /* AT+CEER's: the last failure's */
+	int           link_told;          /* the ECM link last notified: -1 never */
 } session;
 
 /* The bearer's network: a passt of the modem's, given the bearer's
@@ -201,10 +236,47 @@ static const unsigned char configuration_descriptor[] = {
 	7, 5, EP_DATA_OUT, 0x02, 0x00, 0x02, 0,
 };
 
+/* (modem at)'s: ACM's two interfaces, then ECM's two, by their unions;
+ * no association descriptors, Linux binding each communications
+ * interface and the data interface its union names. */
+static const unsigned char at_configuration[] = {
+	9, 2, 138, 0, 4, 1, 0, 0x80, 250,
+	/* ACM's communications interface, AT commands (protocol 1) */
+	9, 4, 0, 0, 1, 0x02, 0x02, 0x01, 0,
+	5, 0x24, 0x00, 0x10, 0x01,          /* CDC header, 1.10 */
+	5, 0x24, 0x01, 0x00, 1,             /* call management: on interface 1 */
+	4, 0x24, 0x02, 0x02,                /* ACM: line coding and serial state */
+	5, 0x24, 0x06, 0, 1,                /* union: 0 controls 1 */
+	7, 5, EP_TTY_NOTIFY, 0x03, 16, 0, 9,
+	/* ACM's data interface */
+	9, 4, 1, 0, 2, 0x0a, 0x00, 0x00, 0,
+	7, 5, EP_TTY_IN, 0x02, 0x00, 0x02, 0,
+	7, 5, EP_TTY_OUT, 0x02, 0x00, 0x02, 0,
+	/* ECM's communications interface (subclass 6) */
+	9, 4, 2, 0, 1, 0x02, 0x06, 0x00, 0,
+	5, 0x24, 0x00, 0x10, 0x01,
+	5, 0x24, 0x06, 2, 3,                /* union: 2 controls 3 */
+	13, 0x24, 0x0f, 4,                  /* Ethernet: the MAC string 4 */
+	0, 0, 0, 0,                         /* no statistics */
+	0xea, 0x05,                         /* wMaxSegmentSize 1514 */
+	0, 0, 0,                            /* no multicast or power filters */
+	7, 5, EP_NOTIFY, 0x03, 16, 0, 9,
+	/* ECM's data interface: alt 0 no endpoints, alt 1 the two */
+	9, 4, 3, 0, 0, 0x0a, 0x00, 0x00, 0,
+	9, 4, 3, 1, 2, 0x0a, 0x00, 0x00, 0,
+	7, 5, EP_DATA_IN, 0x02, 0x00, 0x02, 0,
+	7, 5, EP_DATA_OUT, 0x02, 0x00, 0x02, 0,
+};
+
+_Static_assert(sizeof at_configuration == 138u, "wTotalLength is the configuration's length");
+_Static_assert(sizeof configuration_descriptor == 79u, "wTotalLength is the configuration's length");
+
 /* A string descriptor of `text` into `out`: its length. */
 static size_t string_descriptor(unsigned index, unsigned char *out, size_t cap)
 {
-	static const char *const strings[] = { NULL, "hull", "hull MBIM modem", "000000000001" };
+	/* The fourth, ECM's, the guest's usb0's own address, locally
+	 * administered: 02:00:00:00:40:01. */
+	static const char *const strings[] = { NULL, "hull", "hull MBIM modem", "000000000001", "020000004001" };
 	const char             *text;
 	size_t                  n;
 
@@ -216,7 +288,7 @@ static size_t string_descriptor(unsigned index, unsigned char *out, size_t cap)
 	}
 	if (index >= sizeof strings / sizeof strings[0])
 		return 0u;
-	text = strings[index];
+	text = at_kind && index == 2u ? "hull AT modem" : strings[index];
 	n = strlen(text);
 	if (2u + 2u * n > cap || 2u + 2u * n > 255u)
 		return 0u;
@@ -622,6 +694,404 @@ static void notify(session *l)
 	(void)send_packet(l, REDIR_INTERRUPT_PACKET, l->notify_id++, head, 4u, available, sizeof available);
 }
 
+/* --- AT commands, (modem at) --------------------------------------------------- */
+
+static void to_passt(const unsigned char *frame, size_t length);
+static void flush_in(session *l);
+
+/* What the modem has said, to the guest's tty transfers waiting. */
+static void flush_tty(session *l)
+{
+	size_t size = l->caps & 1u << CAP_32BITS_BULK_LENGTH ? 10u : 8u;
+
+	while (l->tty_count != 0u && l->tty_have != 0u) {
+		unsigned char head[10];
+		size_t        n = l->tty_have < l->tty_wanted[0] ? l->tty_have : l->tty_wanted[0];
+
+		head[0] = EP_TTY_IN;
+		head[1] = STATUS_SUCCESS;
+		put16(head + 2, (unsigned)(n & 0xffffu));
+		put32(head + 4, 0u);
+		put16(head + 8, (unsigned)(n >> 16));
+		(void)send_packet(l, REDIR_BULK_PACKET, l->tty_ids[0], head, size, l->tty_out, n);
+		memmove(l->tty_out, l->tty_out + n, l->tty_have - n);
+		l->tty_have -= n;
+		memmove(l->tty_ids, l->tty_ids + 1, --l->tty_count * sizeof l->tty_ids[0]);
+		memmove(l->tty_wanted, l->tty_wanted + 1, l->tty_count * sizeof l->tty_wanted[0]);
+	}
+}
+
+/* `text` said on the tty, as it is. */
+static void tty_say(session *l, const char *text)
+{
+	size_t n = strlen(text);
+
+	if (n > sizeof l->tty_out - l->tty_have) {
+		say("the tty's output is full: dropped", text);
+		return;
+	}
+	memcpy(l->tty_out + l->tty_have, text, n);
+	l->tty_have += n;
+}
+
+/* A line of an answer, as V.250's verbose form frames it. */
+static void tty_line(session *l, const char *text)
+{
+	tty_say(l, "\r\n");
+	tty_say(l, text);
+	tty_say(l, "\r\n");
+}
+
+/* ECM's NETWORK_CONNECTION, where the link's state is not the one last
+ * told: cdc_ether's carrier follows it, so usb0 is up while a context
+ * is active, as a module's is. */
+static void tell_link(session *l)
+{
+	unsigned char head[4];
+	unsigned char note[8] = { 0xa1, 0x00, 0, 0, 2, 0, 0, 0 };
+
+	if (!at_kind || !l->notifying || l->link_told == l->active)
+		return;
+	note[2] = (unsigned char)(l->active != 0);
+	head[0] = EP_NOTIFY;
+	head[1] = STATUS_SUCCESS;
+	put16(head + 2, sizeof note);
+	if (send_packet(l, REDIR_INTERRUPT_PACKET, l->notify_id++, head, 4u, note, sizeof note) == 0)
+		l->link_told = l->active;
+}
+
+/* An error, as AT+CMEE says: ERROR, +CME ERROR: N, or its words. */
+static void cme(session *l, unsigned code, const char *words)
+{
+	char text[120];
+
+	if (l->cmee == 0)
+		tty_line(l, "ERROR");
+	else {
+		if (l->cmee == 1)
+			snprintf(text, sizeof text, "+CME ERROR: %u", code);
+		else
+			snprintf(text, sizeof text, "+CME ERROR: %s", words);
+		tty_line(l, text);
+	}
+}
+
+/* AT+CGREG?'s and its kin's answer: n, and registered at home. */
+static void registration(session *l, const char *name)
+{
+	char text[60];
+
+	snprintf(text, sizeof text, "+%s: %d,%d", name, l->creg_n, l->radio_on ? 1 : 0);
+	tty_line(l, text);
+}
+
+/* One command of a line, after AT and before any `;`: 0 done, or 1 with
+ * its error said. Its name upper-cased, its arguments as typed. */
+static int at_command(session *l, char *command)
+{
+	char  name[32];
+	char *rest;
+	char  text[300];
+	size_t n = strcspn(command, "=?");
+
+	if (n >= sizeof name)
+		n = sizeof name - 1u;
+	for (size_t i = 0u; i < n; i++)
+		name[i] = (char)(command[i] >= 'a' && command[i] <= 'z' ? command[i] - 32 : command[i]);
+	name[n] = '\0';
+	rest = command + n;
+	if (name[0] == '\0' || strcmp(name, "Z") == 0 || strcmp(name, "&F") == 0 || strcmp(name, "V1") == 0)
+		return 0;
+	if (strcmp(name, "E0") == 0 || strcmp(name, "E1") == 0) {
+		l->echo = name[1] == '1';
+		return 0;
+	}
+	if (strcmp(name, "I") == 0 || strcmp(name, "+CGMI") == 0 || strcmp(name, "+GMI") == 0) {
+		tty_line(l, strcmp(name, "I") == 0 ? "hull\r\nhull AT modem\r\nRevision: 1.00" : "hull");
+		return 0;
+	}
+	if (strcmp(name, "+CGMM") == 0 || strcmp(name, "+GMM") == 0) {
+		tty_line(l, "hull AT modem");
+		return 0;
+	}
+	if (strcmp(name, "+CGMR") == 0 || strcmp(name, "+GMR") == 0) {
+		tty_line(l, "1.00");
+		return 0;
+	}
+	if (strcmp(name, "+CGSN") == 0 || strcmp(name, "+GSN") == 0) {
+		tty_line(l, IMEI);
+		return 0;
+	}
+	if (strcmp(name, "+CIMI") == 0) {
+		tty_line(l, IMSI);
+		return 0;
+	}
+	if (strcmp(name, "+CMEE") == 0) {
+		if (strcmp(rest, "?") == 0) {
+			snprintf(text, sizeof text, "+CMEE: %d", l->cmee);
+			tty_line(l, text);
+			return 0;
+		}
+		if (rest[0] == '=' && rest[1] >= '0' && rest[1] <= '2' && rest[2] == '\0') {
+			l->cmee = rest[1] - '0';
+			return 0;
+		}
+		cme(l, 50u, "incorrect parameters");
+		return 1;
+	}
+	if (strcmp(name, "+CPIN") == 0) {
+		if (strcmp(rest, "?") == 0) {
+			tty_line(l, "+CPIN: READY");
+			return 0;
+		}
+		/* The SIM asks no PIN: one given is not wanted. */
+		cme(l, 3u, "operation not allowed");
+		return 1;
+	}
+	if (strcmp(name, "+CPINR") == 0) {
+		tty_line(l, "+CPINR: SIM PIN,3,3");
+		if (strstr(rest, "PIN") == NULL || strstr(rest, "PUK") != NULL || rest[0] == '\0')
+			tty_line(l, "+CPINR: SIM PUK,10,10");
+		return 0;
+	}
+	if (strcmp(name, "+CCID") == 0 || strcmp(name, "+QCCID") == 0 || strcmp(name, "+ICCID") == 0) {
+		snprintf(text, sizeof text, "%s: %s", name, ICCID);
+		tty_line(l, text);
+		return 0;
+	}
+	if (strcmp(name, "+CFUN") == 0) {
+		if (strcmp(rest, "?") == 0) {
+			snprintf(text, sizeof text, "+CFUN: %d", l->radio_on ? 1 : 0);
+			tty_line(l, text);
+			return 0;
+		}
+		if (rest[0] == '=' && (rest[1] == '0' || rest[1] == '1' || rest[1] == '4')) {
+			l->radio_on = rest[1] == '1';
+			if (!l->radio_on) {
+				l->attached = l->active = 0;
+				tell_link(l);
+			}
+			return 0;
+		}
+		cme(l, 50u, "incorrect parameters");
+		return 1;
+	}
+	if (strcmp(name, "+CGREG") == 0 || strcmp(name, "+CEREG") == 0 || strcmp(name, "+CREG") == 0) {
+		if (strcmp(rest, "?") == 0) {
+			registration(l, name + 1);
+			return 0;
+		}
+		if (rest[0] == '=' && rest[1] >= '0' && rest[1] <= '2') {
+			l->creg_n = rest[1] - '0';
+			return 0;
+		}
+		if (strcmp(rest, "=?") == 0) {
+			snprintf(text, sizeof text, "%s: (0-2)", name);
+			tty_line(l, text);
+			return 0;
+		}
+		cme(l, 50u, "incorrect parameters");
+		return 1;
+	}
+	if (strcmp(name, "+COPS") == 0) {
+		if (strcmp(rest, "?") == 0) {
+			tty_line(l, l->radio_on ? "+COPS: 0,0,\"" OPERATOR "\",7" : "+COPS: 0");
+			return 0;
+		}
+		return 0;                        /* automatic, already */
+	}
+	if (strcmp(name, "+CSQ") == 0) {
+		tty_line(l, "+CSQ: 20,99");
+		return 0;
+	}
+	if (strcmp(name, "+CGATT") == 0) {
+		if (strcmp(rest, "?") == 0) {
+			snprintf(text, sizeof text, "+CGATT: %d", l->attached);
+			tty_line(l, text);
+			return 0;
+		}
+		if (rest[0] == '=' && (rest[1] == '0' || rest[1] == '1') && rest[2] == '\0') {
+			if (rest[1] == '1' && !l->radio_on) {
+				cme(l, 30u, "no network service");
+				return 1;
+			}
+			l->attached = rest[1] == '1';
+			if (!l->attached && l->active) {
+				l->active = 0;
+				tell_link(l);
+			}
+			return 0;
+		}
+		cme(l, 50u, "incorrect parameters");
+		return 1;
+	}
+	if (strcmp(name, "+CGDCONT") == 0) {
+		if (strcmp(rest, "?") == 0) {
+			if (l->defined) {
+				snprintf(text, sizeof text, "+CGDCONT: 1,\"IP\",\"%s\",\"0.0.0.0\",0,0", l->apn);
+				tty_line(l, text);
+			}
+			return 0;
+		}
+		if (strcmp(rest, "=?") == 0) {
+			tty_line(l, "+CGDCONT: (1),\"IP\",,,(0),(0)");
+			return 0;
+		}
+		/* =1,"IP","APN" -- context 1 alone, IPv4 alone; =1 undefines it. */
+		if (strncmp(rest, "=1", 2u) == 0 && (rest[2] == '\0' || rest[2] == ',')) {
+			char *quote;
+			char *end;
+
+			if (rest[2] == '\0') {
+				l->defined = 0;
+				return 0;
+			}
+			if (strncmp(rest + 2, ",\"IP\"", 5u) != 0 && strncmp(rest + 2, ",\"ip\"", 5u) != 0) {
+				cme(l, 50u, "incorrect parameters");
+				return 1;
+			}
+			l->apn[0] = '\0';
+			if ((quote = strchr(rest + 7, '"')) != NULL && (end = strchr(quote + 1, '"')) != NULL &&
+			    (size_t)(end - quote - 1) < sizeof l->apn)
+				snprintf(l->apn, sizeof l->apn, "%.*s", (int)(end - quote - 1), quote + 1);
+			l->defined = 1;
+			return 0;
+		}
+		cme(l, 50u, "incorrect parameters");
+		return 1;
+	}
+	if (strcmp(name, "+CGACT") == 0) {
+		if (strcmp(rest, "?") == 0) {
+			if (l->defined) {
+				snprintf(text, sizeof text, "+CGACT: 1,%d", l->active);
+				tty_line(l, text);
+			}
+			return 0;
+		}
+		if (strcmp(rest, "=?") == 0) {
+			tty_line(l, "+CGACT: (0,1)");
+			return 0;
+		}
+		if (rest[0] == '=' && (rest[1] == '0' || rest[1] == '1') &&
+		    (rest[2] == '\0' || strcmp(rest + 2, ",1") == 0)) {
+			if (rest[1] == '0') {
+				l->active = 0;
+				tell_link(l);
+				return 0;
+			}
+			if (!l->defined) {
+				cme(l, 50u, "incorrect parameters");
+				return 1;
+			}
+			if (!l->radio_on) {
+				snprintf(l->cause, sizeof l->cause, "No network service");
+				cme(l, 30u, "no network service");
+				return 1;
+			}
+			/* 27.007: a context activated where the MT is not
+			 * attached attaches it first. The APN `refused` is turned
+			 * down, as a network that does not serve it does. */
+			l->attached = 1;
+			if (strcmp(l->apn, "refused") == 0) {
+				snprintf(l->cause, sizeof l->cause, "Requested service option not subscribed");
+				cme(l, 133u, "requested service option not subscribed");
+				return 1;
+			}
+			l->active = 1;
+			tell_link(l);
+			return 0;
+		}
+		cme(l, 50u, "incorrect parameters");
+		return 1;
+	}
+	if (strcmp(name, "+CGCONTRDP") == 0) {
+		if (l->active) {
+			snprintf(text, sizeof text, "+CGCONTRDP: 1,5,\"%s\",\"10.64.64.2.255.255.255.0\",\"10.64.64.1\","
+			         "\"10.64.64.1\",\"0.0.0.0\"", l->apn);
+			tty_line(l, text);
+		}
+		return 0;
+	}
+	if (strcmp(name, "+CGPADDR") == 0) {
+		if (l->defined)
+			tty_line(l, l->active ? "+CGPADDR: 1,\"10.64.64.2\"" : "+CGPADDR: 1,\"0.0.0.0\"");
+		return 0;
+	}
+	if (strcmp(name, "+CEER") == 0) {
+		snprintf(text, sizeof text, "+CEER: %s", l->cause[0] != '\0' ? l->cause : "No cause information available");
+		tty_line(l, text);
+		return 0;
+	}
+	if (strcmp(name, "+QCFG") == 0)
+		return 0;                        /* a Quectel's settings: taken, none of them changing this */
+	cme(l, 4u, "operation not supported");
+	return 1;
+}
+
+/* A line the guest typed: AT, then commands split at `;` outside quotes,
+ * each answered, and OK after the last, or the first's error alone. */
+static void at_line(session *l, char *line)
+{
+	char *at = line;
+	int   failed = 0;
+
+	while (*at == ' ')
+		at++;
+	if (!((at[0] == 'A' || at[0] == 'a') && (at[1] == 'T' || at[1] == 't'))) {
+		if (*at != '\0')
+			cme(l, 4u, "operation not supported");
+		flush_tty(l);
+		return;
+	}
+	at += 2;
+	while (!failed) {
+		char *end = at;
+		int   quoted = 0;
+
+		while (*end != '\0' && (quoted || *end != ';')) {
+			if (*end == '"')
+				quoted = !quoted;
+			end++;
+		}
+		if (*end == ';')
+			*end++ = '\0';
+		else
+			end = NULL;
+		/* Basic commands (E0, I) may come without a `+` after a
+		 * command; each extended one opens with `+`. */
+		failed = at_command(l, at);
+		if (end == NULL)
+			break;
+		at = end;
+	}
+	if (!failed)
+		tty_line(l, "OK");
+	flush_tty(l);
+}
+
+/* Bytes the guest typed on the tty: echoed where ATE1, a line at each CR. */
+static void at_bytes(session *l, const unsigned char *bytes, size_t length)
+{
+	for (size_t i = 0u; i < length; i++) {
+		char c = (char)bytes[i];
+
+		if (l->echo)
+			l->tty_out[l->tty_have < sizeof l->tty_out ? l->tty_have++ : l->tty_have - 1u] = bytes[i];
+		if (c == '\r') {
+			l->line[l->line_length] = '\0';
+			at_line(l, l->line);
+			l->line_length = 0u;
+		} else if (c == '\n') {
+			continue;
+		} else if (c == 8 || c == 127) {
+			if (l->line_length != 0u)
+				l->line_length--;
+		} else if (l->line_length + 1u < sizeof l->line)
+			l->line[l->line_length++] = c;
+	}
+	flush_tty(l);
+}
+
 static void control(session *l, uint64_t id, const unsigned char *head, const unsigned char *data, size_t data_length)
 {
 	unsigned char reply_head[10];
@@ -639,7 +1109,10 @@ static void control(session *l, uint64_t id, const unsigned char *head, const un
 			memcpy(out, device_descriptor, out_length = sizeof device_descriptor);
 			break;
 		case 2:
-			memcpy(out, configuration_descriptor, out_length = sizeof configuration_descriptor);
+			if (at_kind)
+				memcpy(out, at_configuration, out_length = sizeof at_configuration);
+			else
+				memcpy(out, configuration_descriptor, out_length = sizeof configuration_descriptor);
 			break;
 		case 3:
 			if ((out_length = string_descriptor(value & 0xffu, out, sizeof out)) == 0u)
@@ -652,7 +1125,15 @@ static void control(session *l, uint64_t id, const unsigned char *head, const un
 	} else if (type == 0x80u && request == 0u) {   /* GET_STATUS */
 		out[0] = out[1] = 0;
 		out_length = 2u;
-	} else if (type == 0x21u && request == 0x00u) { /* SEND_ENCAPSULATED_COMMAND */
+	} else if (at_kind && type == 0xa1u && request == 0x21u) { /* ACM's GET_LINE_CODING */
+		const unsigned char coding[7] = { 0x00, 0xc2, 0x01, 0x00, 0, 0, 8 };   /* 115200 8N1 */
+
+		memcpy(out, coding, out_length = sizeof coding);
+	} else if (at_kind && type == 0x21u && (request == 0x20u || request == 0x22u || request == 0x43u)) {
+		/* ACM's SET_LINE_CODING and SET_CONTROL_LINE_STATE, ECM's
+		 * SET_ETHERNET_PACKET_FILTER: taken, a USB line having no rate
+		 * and every frame being the guest's. */
+	} else if (!at_kind && type == 0x21u && request == 0x00u) { /* SEND_ENCAPSULATED_COMMAND */
 		mbim_command(l, data, data_length);
 	} else if (type == 0xa1u && request == 0x01u) { /* GET_ENCAPSULATED_RESPONSE */
 		if (l->waiting != 0u) {
@@ -700,6 +1181,59 @@ static int greet(session *l)
 	return send_packet(l, REDIR_HELLO, 0u, hello, sizeof hello, NULL, 0u);
 }
 
+/* (modem at)'s, as connect_device's: ACM's two interfaces and ECM's two,
+ * and their endpoints. */
+static int connect_at(session *l)
+{
+	static const unsigned char classes[4][3] = { { 0x02, 0x02, 0x01 }, { 0x0a, 0, 0 }, { 0x02, 0x06, 0 },
+	                                            { 0x0a, 0, 0 } };
+	unsigned char interfaces[4 + 4 * 32];
+	unsigned char endpoints[32 * 3 + 32 * 2];
+	unsigned char device[10];
+
+	memset(interfaces, 0, sizeof interfaces);
+	put32(interfaces, 4u);
+	for (unsigned i = 0u; i < 4u; i++) {
+		interfaces[4 + i] = (unsigned char)i;
+		interfaces[4 + 32 + i] = classes[i][0];
+		interfaces[4 + 64 + i] = classes[i][1];
+		interfaces[4 + 96 + i] = classes[i][2];
+	}
+	/* By index: an endpoint's number, 16 more for an in one. */
+	memset(endpoints, 0, sizeof endpoints);
+	memset(endpoints, EP_INVALID, 32u);
+	endpoints[0] = endpoints[16] = EP_CONTROL;
+	endpoints[16 + 1] = EP_INTERRUPT;    /* 0x81, ECM's notifications */
+	endpoints[16 + 2] = EP_BULK;         /* 0x82 */
+	endpoints[2] = EP_BULK;              /* 0x02 */
+	endpoints[16 + 3] = EP_INTERRUPT;    /* 0x83, ACM's */
+	endpoints[16 + 4] = EP_BULK;         /* 0x84 */
+	endpoints[4] = EP_BULK;              /* 0x04 */
+	endpoints[32 + 16 + 1] = endpoints[32 + 16 + 3] = 9;
+	endpoints[64 + 16 + 1] = 2;          /* their interfaces */
+	endpoints[64 + 16 + 2] = endpoints[64 + 2] = 3;
+	endpoints[64 + 16 + 3] = 0;
+	endpoints[64 + 16 + 4] = endpoints[64 + 4] = 1;
+	put16(endpoints + 96 + 2 * 0, 64u);
+	put16(endpoints + 96 + 2 * 16, 64u);
+	put16(endpoints + 96 + 2 * 17, 16u);
+	put16(endpoints + 96 + 2 * 19, 16u);
+	put16(endpoints + 96 + 2 * 18, 512u);
+	put16(endpoints + 96 + 2 * 2, 512u);
+	put16(endpoints + 96 + 2 * 20, 512u);
+	put16(endpoints + 96 + 2 * 4, 512u);
+	device[0] = 2;                       /* high speed */
+	device[1] = device[2] = device[3] = 0;
+	put16(device + 4, VENDOR);
+	put16(device + 6, PRODUCT);
+	put16(device + 8, 0x0100u);
+	return send_packet(l, REDIR_INTERFACE_INFO, 0u, interfaces, sizeof interfaces, NULL, 0u) != 0 ||
+	       send_packet(l, REDIR_EP_INFO, 0u, endpoints,
+	                   l->caps & 1u << CAP_EP_INFO_MAX_PACKET_SIZE ? sizeof endpoints : 96u, NULL, 0u) != 0 ||
+	       send_packet(l, REDIR_DEVICE_CONNECT, 0u, device,
+	                   l->caps & 1u << CAP_CONNECT_DEVICE_VERSION ? 10u : 8u, NULL, 0u) != 0 ? -1 : 0;
+}
+
 /* After the guest's hello, as both sides' caps make them: the interfaces,
  * the endpoints, and the device connected. */
 static int connect_device(session *l)
@@ -709,6 +1243,8 @@ static int connect_device(session *l)
 	unsigned char device[10];
 
 	memset(interfaces, 0, sizeof interfaces);
+	if (at_kind)
+		return connect_at(l);
 	put32(interfaces, 2u);
 	interfaces[4 + 0] = 0;
 	interfaces[4 + 1] = 1;
@@ -781,9 +1317,10 @@ static void packet(session *l, uint32_t type, uint64_t id, const unsigned char *
 		(void)send_packet(l, REDIR_CONFIGURATION_STATUS, id, reply, 2u, NULL, 0u);
 		break;
 	case REDIR_SET_ALT_SETTING:
-		if (length >= 2u && body[0] == 1u)
+		/* The data interface with alternates: MBIM's 1, ECM's 3. */
+		if (length >= 2u && body[0] == (at_kind ? 3u : 1u))
 			l->data_alt = body[1];
-		reply[0] = length >= 2u && body[0] <= 1u ? STATUS_SUCCESS : STATUS_INVAL;
+		reply[0] = length >= 2u && body[0] <= (at_kind ? 3u : 1u) ? STATUS_SUCCESS : STATUS_INVAL;
 		reply[1] = length >= 1u ? body[0] : 0;
 		reply[2] = length >= 2u ? body[1] : 0;
 		(void)send_packet(l, REDIR_ALT_SETTING_STATUS, id, reply, 3u, NULL, 0u);
@@ -791,17 +1328,25 @@ static void packet(session *l, uint32_t type, uint64_t id, const unsigned char *
 	case REDIR_GET_ALT_SETTING:
 		reply[0] = STATUS_SUCCESS;
 		reply[1] = length >= 1u ? body[0] : 0;
-		reply[2] = length >= 1u && body[0] == 1u ? l->data_alt : 0;
+		reply[2] = length >= 1u && body[0] == (at_kind ? 3u : 1u) ? l->data_alt : 0;
 		(void)send_packet(l, REDIR_ALT_SETTING_STATUS, id, reply, 3u, NULL, 0u);
 		break;
 	case REDIR_START_INTERRUPT_RECEIVING:
 	case REDIR_STOP_INTERRUPT_RECEIVING:
-		l->notifying = type == REDIR_START_INTERRUPT_RECEIVING && length >= 1u && body[0] == EP_NOTIFY;
-		reply[0] = length >= 1u && body[0] == EP_NOTIFY ? STATUS_SUCCESS : STATUS_INVAL;
+		/* ACM's notifications are taken and none sent: the line has
+		 * no carrier or ring to tell of. */
+		if (length >= 1u && body[0] == EP_NOTIFY) {
+			l->notifying = type == REDIR_START_INTERRUPT_RECEIVING;
+			if (l->notifying)
+				l->link_told = -1;   /* told again to a new listener */
+		}
+		reply[0] = length >= 1u && (body[0] == EP_NOTIFY || (at_kind && body[0] == EP_TTY_NOTIFY))
+		           ? STATUS_SUCCESS : STATUS_INVAL;
 		reply[1] = length >= 1u ? body[0] : 0;
 		(void)send_packet(l, REDIR_INTERRUPT_RECEIVING_STATUS, id, reply, 2u, NULL, 0u);
 		if (l->notifying && l->waiting != 0u)
 			notify(l);
+		tell_link(l);
 		break;
 	case REDIR_CONTROL_PACKET:
 		if (length >= 10u)
@@ -817,21 +1362,56 @@ static void packet(session *l, uint32_t type, uint64_t id, const unsigned char *
 		if (length < size)
 			break;
 		n = get16(body + 2) | (size == 10u ? (uint32_t)get16(body + 8) << 16 : 0u);
+		if (at_kind && body[0] == EP_TTY_IN) {
+			if (l->tty_count < sizeof l->tty_ids / sizeof l->tty_ids[0]) {
+				l->tty_ids[l->tty_count] = id;
+				l->tty_wanted[l->tty_count++] = n;
+			} else
+				say("more of the tty's in transfers waiting than are kept: the endpoint stops", NULL);
+			flush_tty(l);
+			break;
+		}
+		if (at_kind && body[0] == EP_TTY_OUT) {
+			at_bytes(l, body + size, length - size < n ? length - size : n);
+			memcpy(head, body, size);
+			head[1] = STATUS_SUCCESS;
+			(void)send_packet(l, REDIR_BULK_PACKET, id, head, size, NULL, 0u);
+			break;
+		}
 		if (body[0] == EP_DATA_IN) {
 			if (l->in_count < sizeof l->in_ids / sizeof l->in_ids[0]) {
 				l->in_ids[l->in_count] = id;
 				l->in_wanted[l->in_count++] = n;
-			}
+			} else
+				say("more of the data's in transfers waiting than are kept: the endpoint stops", NULL);
 			flush_in(l);
 			break;
 		}
-		ntb_out(l, body + size, length - size < n ? length - size : n);
+		/* ECM's: a frame, the guest's own, to the network while a
+		 * context is active; MBIM's an NTB. */
+		if (at_kind) {
+			if (l->active && length - size >= 14u)
+				to_passt(body + size, length - size < n ? length - size : n);
+		} else
+			ntb_out(l, body + size, length - size < n ? length - size : n);
 		memcpy(head, body, size);
 		head[1] = STATUS_SUCCESS;
 		(void)send_packet(l, REDIR_BULK_PACKET, id, head, size, NULL, 0u);
 		break;
 	}
 	case REDIR_CANCEL_DATA_PACKET:
+		for (unsigned k = 0u; k < l->tty_count; k++)
+			if (l->tty_ids[k] == id) {
+				unsigned char head[10] = { EP_TTY_IN, STATUS_CANCELLED };
+
+				(void)send_packet(l, REDIR_BULK_PACKET, id, head,
+				                  l->caps & 1u << CAP_32BITS_BULK_LENGTH ? 10u : 8u, NULL, 0u);
+				memmove(l->tty_ids + k, l->tty_ids + k + 1, (l->tty_count - k - 1u) * sizeof l->tty_ids[0]);
+				memmove(l->tty_wanted + k, l->tty_wanted + k + 1,
+				        (l->tty_count - k - 1u) * sizeof l->tty_wanted[0]);
+				l->tty_count--;
+				break;
+			}
 		/* A waiting in transfer the guest no longer wants: answered so. */
 		for (unsigned k = 0u; k < l->in_count; k++)
 			if (l->in_ids[k] == id) {
@@ -929,7 +1509,25 @@ static void ntb_out(const session *l, const unsigned char *ntb, size_t length)
  * datagram an NTB, to the oldest transfer. */
 static void flush_in(session *l)
 {
-	while (l->in_count != 0u && l->held_count != 0u) {
+	while (at_kind && l->in_count != 0u && l->held_count != 0u) {
+		unsigned char head[10];
+		size_t        n = l->held_length[0];
+		size_t        size = l->caps & 1u << CAP_32BITS_BULK_LENGTH ? 10u : 8u;
+
+		if (n > l->in_wanted[0])
+			n = l->in_wanted[0];
+		head[0] = EP_DATA_IN;
+		head[1] = STATUS_SUCCESS;
+		put16(head + 2, (unsigned)(n & 0xffffu));
+		put32(head + 4, 0u);
+		put16(head + 8, (unsigned)(n >> 16));
+		(void)send_packet(l, REDIR_BULK_PACKET, l->in_ids[0], head, size, l->held[0], n);
+		memmove(l->in_ids, l->in_ids + 1, --l->in_count * sizeof l->in_ids[0]);
+		memmove(l->in_wanted, l->in_wanted + 1, l->in_count * sizeof l->in_wanted[0]);
+		memmove(l->held, l->held + 1, --l->held_count * sizeof l->held[0]);
+		memmove(l->held_length, l->held_length + 1, l->held_count * sizeof l->held_length[0]);
+	}
+	while (!at_kind && l->in_count != 0u && l->held_count != 0u) {
 		unsigned char ntb[1700];
 		unsigned char head[10];
 		size_t        n = l->held_length[0];
@@ -971,6 +1569,15 @@ static void from_passt(session *l, const unsigned char *frame, size_t length)
 
 	if (length < 14u)
 		return;
+	/* ECM carries Ethernet: every frame the guest's, while active. */
+	if (at_kind) {
+		if (!l->active || l->held_count == 16u || length > sizeof l->held[0])
+			return;
+		memcpy(l->held[l->held_count], frame, length);
+		l->held_length[l->held_count++] = length;
+		flush_in(l);
+		return;
+	}
 	if (frame[12] == 0x08 && frame[13] == 0x06 && length >= 42u && get16(frame + 20) == 0x0100u &&
 	    memcmp(frame + 38, guest, 4u) == 0) {
 		unsigned char reply[42];
@@ -1033,6 +1640,10 @@ static void serve(int fd)
 
 	memset(&l, 0, sizeof l);
 	l.fd = fd;
+	l.echo = 1;
+	l.link_told = -1;
+	l.radio_on = at_kind;               /* an AT module comes up registered, */
+	l.attached = at_kind;               /* and on LTE attached by registering */
 	if (greet(&l) != 0) {
 		say("qemu went before it was greeted", strerror(errno));
 		return;
@@ -1089,8 +1700,9 @@ static void serve(int fd)
 	}
 }
 
-int hull_modem_device(const char *path)
+int hull_modem_device(const char *path, const char *kind)
 {
+	at_kind = kind != NULL && strcmp(kind, "at") == 0;
 	struct sockaddr_un address = { .sun_family = AF_UNIX };
 	int                listener;
 

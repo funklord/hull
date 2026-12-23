@@ -304,7 +304,7 @@ struct hull_machine {
 	int              segment_fd[MAX_SEGMENTS];  /* their ports, until qemu has them */
 	unsigned         segment_count;
 	char            *air;          /* (wifi (air NAME)): its segment, air-NAME, the last of them, or NULL */
-	int              modem;        /* (modem mbim): hull modem-device beside qemu, on its usb-redir */
+	int              modem;        /* (modem mbim) 1, (modem at) 2: hull modem-device beside qemu, on its usb-redir */
 	pid_t            modem_pid;    /* that program, or 0 */
 	unsigned         air_radios;   /* (wifi (radios N)), 1 without */
 	char            *line[MAX_LINES];           /* serial lines (section 8, Lines), by name */
@@ -585,7 +585,7 @@ static int start_modem(hull_machine *m)
 			dup2(fd, 2);
 			dup2(fd, 1);
 		}
-		execl(self, "hull", "modem-device", sock, (char *)NULL);
+		execl(self, "hull", "modem-device", sock, m->modem == 2 ? "at" : "mbim", (char *)NULL);
 		_exit(127);
 	}
 	if (m->modem_pid < 0) {
@@ -2001,9 +2001,10 @@ static const char *read_plan(hull_machine *m, const hull_sexpr_doc *doc)
 		}
 	}
 
-	/* (modem mbim): a USB MBIM modem, hull's own, on the guest's xHCI. */
+	/* (modem mbim): a USB MBIM modem, hull's own, on the guest's xHCI;
+	 * (modem at), an AT tty and ECM there. */
 	if ((text = hull_access_value(doc, &machine, "modem")) != NULL) {
-		m->modem = strcmp(text, "mbim") == 0;
+		m->modem = strcmp(text, "mbim") == 0 ? 1 : strcmp(text, "at") == 0 ? 2 : 0;
 		free(text);
 		if (m->arm64 || m->riscv64 || m->s390x || m->arm || m->ppc64le)
 			return "a modem is an x86 machine's USB device yet";
@@ -2750,10 +2751,16 @@ static const char *write_initramfs(const hull_machine *m, const char *modules, i
 		extra[extra_count++] = "?virtio_snd";
 	/* An air's radios, from the host's own modules where it is the host's
 	 * kernel (hull's is the branch below). */
-	/* The modem's: xHCI and cdc_mbim, which pulls cdc_ncm, cdc_wdm and usbnet. */
-	if (m->modem && load_modules && extra_count + 2u <= MAX_MODULES) {
+	/* The modem's: xHCI and cdc_mbim, which pulls cdc_ncm, cdc_wdm and
+	 * usbnet; or cdc_acm and cdc_ether, (modem at)'s. */
+	if (m->modem == 1 && load_modules && extra_count + 2u <= MAX_MODULES) {
 		extra[extra_count++] = "xhci_pci";
 		extra[extra_count++] = "cdc_mbim";
+	}
+	if (m->modem == 2 && load_modules && extra_count + 3u <= MAX_MODULES) {
+		extra[extra_count++] = "xhci_pci";
+		extra[extra_count++] = "cdc_acm";
+		extra[extra_count++] = "cdc_ether";
 	}
 	if (m->air != NULL && load_modules && extra_count + 1u <= MAX_MODULES)
 		extra[extra_count++] = "mac80211_hwsim";
@@ -8111,6 +8118,10 @@ static const hull_cap_entry entries[] = {
 	{ "modem.mbim",         HULL_SUP_NATIVE,
 	  "a USB MBIM modem of hull's own (hull modem-device) by usbredir on the guest's xHCI; the "
 	  "host's kernel, for cdc_mbim", NULL },
+	{ "modem.at",           HULL_SUP_NATIVE,
+	  "a USB modem of hull's own (hull modem-device at), AT commands on a CDC ACM tty beside a "
+	  "CDC ECM link, by usbredir on the guest's xHCI; the host's kernel, for cdc_acm and "
+	  "cdc_ether", NULL },
 	{ "guaranteed.memory",  HULL_SUP_NATIVE,
 	  "memory.min of qemu's own cgroup, the guest's memory being qemu's, within the memory=SIZE "
 	  "/etc/hull/users gives the user", NULL },

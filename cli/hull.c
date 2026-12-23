@@ -12282,8 +12282,8 @@ int main(int argc, char **argv)
 		return broker_dial(argc, argv);
 	if (strcmp(command, "broker-settle") == 0 && argc == 3)
 		return broker_settle(argv[2]);
-	if (strcmp(command, "modem-device") == 0 && argc == 3)
-		return hull_modem_device(argv[2]);
+	if (strcmp(command, "modem-device") == 0 && (argc == 3 || argc == 4))
+		return hull_modem_device(argv[2], argc == 4 ? argv[3] : NULL);
 	if (strcmp(command, "keeper") == 0 && argc == 3)
 		return hull_keeper_run(argv[2]);
 	if (strcmp(command, "core") == 0 && argc == 2)
