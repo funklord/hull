@@ -126,7 +126,9 @@ them has:
   and one APN refused by its cause for the failure case. `(modem at)`
   is the other kind of module: AT commands on `/dev/ttyACM0` and an
   Ethernet link, `usb0`, whose carrier follows the context and whose
-  address comes by DHCP.
+  address comes by DHCP. On either, the APN `drop` is a bearer the
+  network takes down three seconds after it comes up, told as a module
+  tells it, for testing what notices a lost connection.
 - **DOS on the network.** A DOS machine on a segment speaks IPX on it,
   as Ethernet frames a DOS PC with Novell's drivers would send.
 - **Serial lines, as segments are for Ethernet.** `(lines "modem")`
