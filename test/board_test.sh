@@ -730,7 +730,7 @@ if [ -n "${LORA_FW:-}" ] && [ -n "${LORA_QEMU:-}" ] && [ -n "${esp:-}" ] && [ -L
 		placed_early=no
 		grep -q 'l[de] | got ping' "$root/range.out" && placed_early=late
 		tries=0
-		until [ "$(grep -c 'lc | got pong' "$root/range.out" 2> /dev/null)" -ge 2 ] || [ "$tries" -ge "$3" ]; do
+		until pongs=$(grep -c 'lc | got pong' "$root/range.out" 2> /dev/null); [ "${pongs:-0}" -ge 2 ] || [ "$tries" -ge "$3" ]; do
 			tries=$((tries + 1))
 			sleep 0.5
 		done
@@ -1909,7 +1909,7 @@ for parts in 'arduino-uno) (i2c (device (type sht31))|is of a board with an ESP3
 	'esp32c6) (i2c (device (type sht31)) (device (type sht31) (address "0x45"))|two parts on the I2C bus have one name' \
 	'esp32c6) (i2c (device (type sht31) (bus "i2c1"))|a C3 or C6 has one I2C controller' \
 	'd1-mini) (i2c (device (type sht31) (bus "gpio12-14"))|an ESP8266.s bus is on its pins 4 and 5' \
-	'arduino-uno) (slow_clock 80|is of an ESP32.s, C3.s, C6.s or S3.s slow oscillator' \
+	'arduino-uno) (slow_clock 80|is of an ESP32.s, C3.s, C6.s, S3.s or ESP8266.s slow oscillator' \
 	'esp32c3) (slow_clock 20|50 to 200, a percentage' \
 	'esp32c3) (wifi (ssid "n") (rekey 5)|is how many seconds, a day.s at most' \
 	'arduino-uno) (boot0 true|is of an STM32VLDISCOVERY or B-L475E-IOT01A' \
