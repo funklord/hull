@@ -26,6 +26,15 @@
  * was changed for:
  *   idle CGROUP CPU STATE    cpuN/cpuidle/stateK/disable set, it was 0
  *   irq CGROUP N LIST        /proc/irq/N/smp_affinity_list, LIST before
+ *   perf CGROUP DIR          DIR made in cgroup v1's perf_event hierarchy
+ *                            for CGROUP's processes, as below
+ *
+ * Counting a cgroup needs its perf_event controller, which a host that
+ * keeps the v1 hierarchies beside v2 -- elogind's, the ml350's -- binds
+ * to v1 alone, so a v2 cgroup cannot be counted there (ENOENT). There the
+ * machine's processes are moved into a cgroup of their own in v1's
+ * perf_event hierarchy, the children they fork after following them, and
+ * that is counted; it goes once the machine's v2 cgroup has.
  */
 
 #define _GNU_SOURCE
@@ -225,8 +234,50 @@ const char *hull_hold_on(const char *cgroup)
 	return note[0] != '\0' ? note : NULL;
 }
 
+#define PERF_V1 "/sys/fs/cgroup/perf_event"
+
+/* `cgroup`'s processes moved into a perf_event cgroup of their own in
+ * v1's hierarchy, recorded in the state file: that cgroup's path into
+ * `out`, 0; or -1 where there is no such hierarchy or it cannot be made. */
+static int perf_v1(const char *cgroup, char *out, size_t cap)
+{
+	char        path[8800];
+	char        pid[32];
+	const char *leaf = strrchr(cgroup, '/');
+	FILE       *procs;
+	FILE       *state;
+	int         fd;
+	int         moved = 0;
+
+	snprintf(path, sizeof path, "%s/cgroup.procs", PERF_V1);
+	if (leaf == NULL || access(path, F_OK) != 0)
+		return -1;
+	snprintf(out, cap, "%s/%s", PERF_V1, leaf + 1);
+	if (mkdir(out, 0755) != 0 && errno != EEXIST)
+		return -1;
+	if ((fd = open_state()) >= 0 && (state = fdopen(fd, "a")) != NULL) {
+		fprintf(state, "perf %s %s\n", cgroup, out);
+		fclose(state);
+	} else if (fd >= 0)
+		close(fd);
+	snprintf(path, sizeof path, "%s/cgroup.procs", cgroup);
+	if ((procs = fopen(path, "re")) == NULL)
+		return -1;
+	snprintf(path, sizeof path, "%s/cgroup.procs", out);
+	while (fgets(pid, sizeof pid, procs) != NULL) {
+		pid[strcspn(pid, "\n")] = '\0';
+		if (pid[0] != '\0' && write_file(path, pid) == 0)
+			moved++;
+	}
+	fclose(procs);
+	return moved > 0 ? 0 : -1;
+}
+
 unsigned hull_hold_count(const char *cgroup, int *fds, unsigned cap)
 {
+	char     counted[4400];
+	int      tried_v1 = 0;
+
 	static unsigned char mine[MAX_CPUS];
 	char                 path[4400];
 	char                 text[8192];
@@ -236,7 +287,9 @@ unsigned hull_hold_count(const char *cgroup, int *fds, unsigned cap)
 	memset(mine, 0, sizeof mine);
 	snprintf(path, sizeof path, "%s/cpuset.cpus.exclusive", cgroup);
 	read_line(path, text, sizeof text);
-	if (cpu_list(text, mine) <= 0 || (group = open(cgroup, O_RDONLY | O_DIRECTORY | O_CLOEXEC)) < 0)
+	snprintf(counted, sizeof counted, "%s", cgroup);
+again:
+	if (cpu_list(text, mine) <= 0 || (group = open(counted, O_RDONLY | O_DIRECTORY | O_CLOEXEC)) < 0)
 		return 0u;
 	for (unsigned c = 0u; c < MAX_CPUS && n + 2u <= cap; c++) {
 		static const unsigned long long kinds[2] = { PERF_COUNT_HW_INSTRUCTIONS, PERF_COUNT_HW_CPU_CYCLES };
@@ -255,13 +308,22 @@ unsigned hull_hold_count(const char *cgroup, int *fds, unsigned cap)
 			                       PERF_FLAG_PID_CGROUP | PERF_FLAG_FD_CLOEXEC);
 		}
 		if (pair[0] < 0 || pair[1] < 0) {
-			/* No PMU here, a vm's under TCG: nothing counted rather than half. */
+			int why = errno;
+
+			/* No PMU here, a vm's under TCG: nothing counted rather than
+			 * half. No perf_event controller on v2: v1's, once. */
 			for (unsigned k = 0u; k < 2u; k++)
 				if (pair[k] >= 0)
 					close(pair[k]);
 			for (unsigned i = 0u; i < n; i++)
 				close(fds[i]);
 			close(group);
+			n = 0u;
+			if (why == ENOENT && !tried_v1) {
+				tried_v1 = 1;
+				if (perf_v1(cgroup, counted, sizeof counted) == 0)
+					goto again;
+			}
 			return 0u;
 		}
 		fds[n++] = pair[0];
@@ -316,6 +378,10 @@ void hull_hold_off(void)
 		if (sscanf(line, "idle %4199s %u %u", cgroup, &a, &b) == 3 && !standing(cgroup)) {
 			snprintf(path, sizeof path, "/sys/devices/system/cpu/cpu%u/cpuidle/state%u/disable", a, b);
 			(void)write_file(path, "0");
+		} else if (sscanf(line, "perf %4199s %8191s", cgroup, list) == 2 && !standing(cgroup)) {
+			/* Its processes gone with the machine's v2 cgroup: empty. */
+			if (strncmp(list, PERF_V1 "/", strlen(PERF_V1) + 1u) == 0 && strstr(list, "/..") == NULL)
+				(void)rmdir(list);
 		} else if (!any && sscanf(line, "irq %4199s %u %8191s", cgroup, &a, list) == 3) {
 			snprintf(path, sizeof path, "/proc/irq/%u/smp_affinity_list", a);
 			(void)write_file(path, list);
