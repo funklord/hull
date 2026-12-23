@@ -149,8 +149,12 @@ sleep 3
 sta2=$!
 placed=""
 place ap4 0 0 && place ap5 60 0 && place sta2 5 0 && placed=yes
+"$hull" air "$air" record "$dir/walk.rec" > "$dir/record.out" 2>&1 && placed="$placed recorded"
 sleep 25
 "$hull" air "$air" move sta2 55 0 15 > "$dir/move.out" 2>&1 && placed="$placed moved"
+sleep 17
+"$hull" air "$air" record stop >> "$dir/record.out" 2>&1 && placed="$placed stopped"
+"$hull" air "$air" record stop > "$dir/stop2.out" 2>&1 || placed="$placed once"
 wait $sta2
 wait $ap4
 wait $ap5
@@ -158,7 +162,7 @@ walk=$(cat "$dir/sta2.out")
 bssid4=$(sed -n 's/^bssid=//p' "$dir/ap4.out" | head -1)
 bssid5=$(sed -n 's/^bssid=//p' "$dir/ap5.out" | head -1)
 cases=$((cases + 1))
-[ "$placed" = "yes moved" ] && [ -n "$bssid4" ] && [ -n "$bssid5" ] &&
+[ "$placed" = "yes recorded moved stopped once" ] && [ -n "$bssid4" ] && [ -n "$bssid5" ] &&
 	printf '%s\n' "$walk" | grep -E '^t=(1[0-9]|2[0-4]) ' | grep -q "bssid=$bssid4 signal=-41\$" ||
 	fail "placed 5 m from the first access point, the station did not join it at -41" "placed: $placed $(cat "$dir/move.out")
 $walk"
@@ -166,6 +170,21 @@ cases=$((cases + 1))
 printf '%s\n' "$walk" | grep -E '^t=(5[5-9]|6[0-9]|7[0-5]) ' | grep -q "bssid=$bssid5" &&
 	! printf '%s\n' "$walk" | grep -E '^t=(6[5-9]|7[0-5]) ' | grep -q "bssid=$bssid4" ||
 	fail "walked to 5 m from the second access point, the station did not roam to it" "$walk"
+# And the record of it (hull air NAME record FILE): each table as the
+# station heard it, where it stood, with its time -- 5 m from the first at
+# -41 and -72, then steps between, then 5 m from the second at -72 and -41,
+# the times rising -- so a test can say where a roam happened.
+cases=$((cases + 1))
+rec=$(cat "$dir/walk.rec" 2> /dev/null)
+between=$(printf '%s\n' "$rec" | awk '$2 == "sta2" && $3 > 6 && $3 < 54' | wc -l)
+printf '%s\n' "$rec" | head -1 | grep -q '^# hull air .*: MS RX X Y TX=DBM' &&
+	printf '%s\n' "$rec" | grep -Eq '^[0-9]+ sta2 5\.0 0\.0 (ap4=-41 ap5=-72|ap5=-72 ap4=-41)$' &&
+	printf '%s\n' "$rec" | grep -Eq '^[0-9]+ sta2 55\.0 0\.0 (ap4=-72 ap5=-41|ap5=-41 ap4=-72)$' &&
+	[ "$between" -ge 20 ] &&
+	printf '%s\n' "$rec" | awk 'NR > 1 && $1 < last { bad = 1 } NR > 1 { last = $1 } END { exit bad }' ||
+	fail "the air's record did not show the walk, each step with its time and place" \
+		"$between steps between; $(cat "$dir/record.out" "$dir/stop2.out")
+$rec"
 
 # WPA3-Personal on an air: an access point of SAE alone, management frames
 # protected (ieee80211w=2), and two stations at the air's default signal,

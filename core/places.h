@@ -29,6 +29,14 @@ int hull_places_model(const char *air, double exponent, double loss_db, double s
  * weighed by it as they go (core/segment.c). */
 int hull_places_signal(const char *air, const char *tx, const char *rx, long long now_ms, double *dbm);
 
+/* Where `machine` stands on air `air` at `now_ms`, into `x` and `y`: 0, or
+ * -1 where it is not placed there. */
+int hull_places_where(const char *air, const char *machine, long long now_ms, double *x, double *y);
+
+/* Every placed machine's table on air `air` told again at the next step,
+ * changed or not, as a record of the air begins. */
+void hull_places_retell(const char *air);
+
 /* `machine` gone from every air, as it has ended. */
 void hull_places_forget(const char *machine);
 

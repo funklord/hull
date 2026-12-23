@@ -127,7 +127,10 @@ them has:
   `hull air house model shadow=6 fading=3 seed=1` adds what walls and a
   moving room do to it, a fixed loss on each link and a flicker each
   fifth of a second, the same again for the same seed; `move` takes
-  several legs, `X Y SECONDS` each.
+  several legs, `X Y SECONDS` each. `hull air house record walk.rec`
+  writes each station's signal from each access point as it changes,
+  with the time and where the station stood, so a test can say where it
+  roamed. LoRa boards on an air are placed the same way.
 - **A modem.** `(modem mbim)` gives a vm a USB MBIM modem of hull's
   own, which Linux's cdc_mbim binds: a test SIM, registration at home,
   a bearer and its addresses by MBIM, its data out through the NAT,

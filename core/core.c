@@ -5029,11 +5029,122 @@ static int send_signals(const char *name, const char *machine, char *signals, ch
 /* A placed machine's table, worked out by places.c: sent as `signal` is,
  * and said in the core's log where it cannot be, a machine of the air
  * having ended. */
+/*
+ * A record of an air (`hull air NAME record FILE [lines=N]`, section 8.2):
+ * each table the places send, a line each, `MS RX X Y TX=DBM...` -- the
+ * milliseconds since the record began, the receiver, where it stood, what
+ * it heard -- so that a test reads after a run where a station roamed, not
+ * only that it did. The core writes the file, as the user, by its whole
+ * path; `lines` of it, a hundred thousand where none is given.
+ */
+#define MAX_RECORDS      8
+#define RECORD_LINES     100000ull
+#define RECORD_LINES_MAX 10000000ull
+
+typedef struct {
+	char               air[80];
+	char               path[4096];
+	FILE              *file;
+	long long          began_ms;
+	unsigned long long left;
+} air_record;
+
+static air_record records[MAX_RECORDS];
+
+static air_record *record_of(const char *air)
+{
+	for (unsigned i = 0u; i < MAX_RECORDS; i++)
+		if (records[i].file != NULL && strcmp(records[i].air, air) == 0)
+			return &records[i];
+	return NULL;
+}
+
+static void end_record(air_record *r, const char *why)
+{
+	if (fclose(r->file) != 0)
+		fprintf(stderr, "hull core: air %s: its record %s did not close: %s\n", r->air, r->path, strerror(errno));
+	else if (why != NULL)
+		fprintf(stderr, "hull core: air %s: its record %s ended: %s\n", r->air, r->path, why);
+	r->file = NULL;
+}
+
+static void record_line(const char *name, const char *machine, const char *signals)
+{
+	air_record *r = record_of(name);
+	double      x = 0.0, y = 0.0;
+	long long   now = monotonic_ms();
+
+	if (r == NULL)
+		return;
+	if (hull_places_where(name, machine, now, &x, &y) != 0)
+		return;
+	if (fprintf(r->file, "%lld %s %.1f %.1f %s\n", now - r->began_ms, machine, x, y, signals) < 0 ||
+	    fflush(r->file) != 0) {
+		end_record(r, strerror(errno));
+		return;
+	}
+	if (--r->left == 0u)
+		end_record(r, "its lines were written");
+}
+
+/* `record PATH LINES` begins one, an empty path ends it. */
+static int air_record_command(const char *name, const char *path, const char *lines, char *why, size_t cap)
+{
+	air_record        *r = record_of(name);
+	unsigned long long n = RECORD_LINES;
+	char              *end;
+	int                fd;
+
+	if (path[0] == '\0') {
+		if (r == NULL) {
+			snprintf(why, cap, "air %.64s has no record", name);
+			return -1;
+		}
+		end_record(r, NULL);
+		return 0;
+	}
+	if (path[0] != '/') {
+		snprintf(why, cap, "a record is named by its whole path");
+		return -1;
+	}
+	if (lines[0] != '\0' && ((n = strtoull(lines, &end, 10)) == 0u || *end != '\0' || n > RECORD_LINES_MAX)) {
+		snprintf(why, cap, "a record's lines are 1 to %llu", RECORD_LINES_MAX);
+		return -1;
+	}
+	if (r != NULL) {
+		snprintf(why, cap, "air %.64s is recorded already, into %.120s", name, r->path);
+		return -1;
+	}
+	for (unsigned i = 0u; i < MAX_RECORDS && r == NULL; i++)
+		if (records[i].file == NULL)
+			r = &records[i];
+	if (r == NULL) {
+		snprintf(why, cap, "%d airs are recorded already, the most at once", MAX_RECORDS);
+		return -1;
+	}
+	fd = open(path, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC | O_NOFOLLOW, 0644);
+	if (fd < 0 || (r->file = fdopen(fd, "w")) == NULL) {
+		snprintf(why, cap, "%.200s: %s", path, strerror(errno));
+		if (fd >= 0)
+			close(fd);
+		return -1;
+	}
+	snprintf(r->air, sizeof r->air, "%s", name);
+	snprintf(r->path, sizeof r->path, "%s", path);
+	r->began_ms = monotonic_ms();
+	r->left = n;
+	fprintf(r->file, "# hull air %s: MS RX X Y TX=DBM...\n", name);
+	fprintf(stderr, "hull core: air %s: recorded into %s, %llu lines at most\n", name, path, n);
+	hull_places_retell(name);
+	return 0;
+}
+
 static void tell_places(const char *name, const char *machine, const char *signals)
 {
 	char table[4096];
 	char why[256];
 
+	record_line(name, machine, signals);
 	snprintf(table, sizeof table, "%s", signals);
 	/* An air of LoRa radios alone has no WiFi segment to send a table on:
 	 * its frames are weighed as they cross lora-NAME (core/segment.c). */
@@ -5065,17 +5176,34 @@ static void handle_air(client *c, uint32_t ch, const hull_sexpr_doc *body)
 		return;
 	}
 	if (hull_msg_find(body, "how", &value) && !hull_msg_string(body, &value, how, sizeof how)) {
-		send_error(c, ch, "air's how is signal, place, move or model");
+		send_error(c, ch, "air's how is signal, place, move, model or record");
 		return;
 	}
 	if (hull_msg_find(body, "numbers", &value) && !hull_msg_string(body, &value, numbers, sizeof numbers)) {
 		send_error(c, ch, "air's numbers are text");
 		return;
 	}
-	if (strcmp(how, "model") != 0 &&
+	if (strcmp(how, "model") != 0 && strcmp(how, "record") != 0 &&
 	    (!hull_msg_find(body, "machine", &value) || !hull_msg_string(body, &value, machine, sizeof machine) ||
 	     !is_label(machine))) {
 		send_error(c, ch, "air names the machine");
+		return;
+	}
+	if (strcmp(how, "record") == 0) {
+		char path[4096] = "";
+		char lines[32] = "";
+
+		if ((hull_msg_find(body, "path", &value) && !hull_msg_string(body, &value, path, sizeof path)) ||
+		    (hull_msg_find(body, "lines", &value) && !hull_msg_string(body, &value, lines, sizeof lines))) {
+			send_error(c, ch, "air's record is a path and a count of lines");
+			return;
+		}
+		if (air_record_command(name, path, lines, why, sizeof why) != 0) {
+			send_error(c, ch, why);
+			return;
+		}
+		places_due = 0;           /* every table at once, into the record */
+		send_simple(c, "(4:done", ch);
 		return;
 	}
 	if (strcmp(how, "place") == 0 || strcmp(how, "move") == 0 || strcmp(how, "model") == 0) {

@@ -198,7 +198,8 @@ static void usage(FILE *out)
 	      "       hull segment NAME capture MACHINE|all in|out FILE [frames=N] | capture stop\n"
 	      "       hull air NAME signal MACHINE [TX[/N]=DBM]...\n"
 	      "       hull air NAME place MACHINE X Y [tx=DBM] | move MACHINE X Y SECONDS [X Y SECONDS]... |\n"
-	      "                     model [exponent=N] [loss=DB] [shadow=DB] [fading=DB] [seed=N]\n"
+	      "                     model [exponent=N] [loss=DB] [shadow=DB] [fading=DB] [seed=N] |\n"
+	      "                     record FILE [lines=N] | record stop\n"
 	      "       hull ssh ID | hull proxy-ssh HOST\n"
 	      "       hull ssh-config [--remove] | hull gc\n"
 	      "       hull systemd [-f FILE] [NAME]\n"
@@ -11650,6 +11651,42 @@ static int air_command(int argc, char **argv)
 		if (!model)
 			msg_entry(&m, "machine", argv[4]);
 		msg_entry(&m, "numbers", numbers);
+		hull_msg_raw(&m, ")");
+		status = m.failed || hull_wire_send(wire.fd, &m) != 0 ? 1 : answered(&wire);
+		hull_msg_free(&m);
+		hull_wire_close(&wire);
+		return status;
+	}
+	/* record FILE [lines=N], or record stop: the core writes the file, so
+	 * it is named to it whole. */
+	if (argc >= 5 && strcmp(argv[3], "record") == 0) {
+		char whole[4096] = "";
+		char here[4096];
+		int  stop = argc == 5 && strcmp(argv[4], "stop") == 0;
+
+		if (!stop && (argc > 6 || (argc == 6 && strncmp(argv[5], "lines=", 6u) != 0))) {
+			usage(stderr);
+			return 2;
+		}
+		if (!stop && argv[4][0] == '/')
+			snprintf(whole, sizeof whole, "%s", argv[4]);
+		else if (!stop && (getcwd(here, sizeof here) == NULL ||
+		                   snprintf(whole, sizeof whole, "%s/%s", here, argv[4]) >= (int)sizeof whole)) {
+			fprintf(stderr, "hull: air: %s cannot be named whole\n", argv[4]);
+			return 2;
+		}
+		if ((status = connect_core(&wire, 0)) != 0) {
+			if (status == 1)
+				fprintf(stderr, "hull: no core is running, so no machine is on an air\n");
+			return status == 1 ? 1 : 2;
+		}
+		hull_msg_raw(&m, "(3:air");
+		hull_msg_channel(&m, 1u);
+		msg_entry(&m, "how", "record");
+		if (argc == 6)
+			msg_entry(&m, "lines", argv[5] + 6);
+		msg_entry(&m, "name", argv[2]);
+		msg_entry(&m, "path", whole);
 		hull_msg_raw(&m, ")");
 		status = m.failed || hull_wire_send(wire.fd, &m) != 0 ? 1 : answered(&wire);
 		hull_msg_free(&m);

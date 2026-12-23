@@ -310,3 +310,22 @@ int hull_places_signal(const char *name, const char *tx, const char *rx, long lo
 	*dbm = heard(a, r, t, now_ms);
 	return 0;
 }
+
+int hull_places_where(const char *name, const char *machine, long long now_ms, double *x, double *y)
+{
+	placed *p = find_placed(find_air(name, 0), machine);
+
+	if (p == NULL)
+		return -1;
+	next_leg(p, now_ms);
+	where(p, now_ms, x, y);
+	return 0;
+}
+
+void hull_places_retell(const char *name)
+{
+	air *a = find_air(name, 0);
+
+	for (unsigned i = 0u; a != NULL && i < a->count; i++)
+		a->at[i].told[0] = '\0';
+}

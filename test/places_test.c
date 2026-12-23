@@ -139,6 +139,25 @@ int main(void)
 	cases++;
 	if (strstr(table_of("sta"), "ap2") != NULL || strstr(table_of("sta"), "ap1=") == NULL)
 		FAIL("with ap2 gone the station heard \"%s\"", table_of("sta"));
+	/* Where a machine stands, for a record; and a record's beginning tells
+	 * every table again though none changed. */
+	{
+		double x = -1.0, y = -1.0;
+
+		cases++;
+		if (hull_places_where("a", "sta", 40000, &x, &y) != 0 || hull_places_where("a", "ap2", 40000, &x, &y) == 0 ||
+		    hull_places_where("nowhere", "sta", 40000, &x, &y) == 0)
+			FAIL("where answered wrongly: a placed machine, one gone, an air there is not");
+		step(40200);
+		cases++;
+		if (told != 0u)
+			FAIL("with nothing changed, %u tables were told", told);
+		hull_places_retell("a");
+		step(40400);
+		cases++;
+		if (strstr(table_of("sta"), "ap1=") == NULL || strstr(table_of("ap1"), "sta=") == NULL)
+			FAIL("told again, the station heard \"%s\" and ap1 \"%s\"", table_of("sta"), table_of("ap1"));
+	}
 	/* What is refused. */
 	{
 		const double bad[] = { 1.0, 2.0, -3.0 };
