@@ -457,6 +457,7 @@ TEST_TREE_OBJS    = $(BUILD_DIR)/test/tree_tar.o
 TEST_JSON_OBJS    = $(BUILD_DIR)/test/json_test.o
 TEST_RUNTIME_OBJS = $(BUILD_DIR)/test/runtime_test.o
 TEST_SEGMENT_OBJS = $(BUILD_DIR)/test/segment_test.o
+TEST_PLACES_OBJS  = $(BUILD_DIR)/test/places_test.o
 TEST_HOSTDEV_OBJS = $(BUILD_DIR)/test/hostdev_test.o
 TEST_ISO_OBJS     = $(BUILD_DIR)/test/iso_test.o
 TEST_IDMAP_OBJS   = $(BUILD_DIR)/test/idmap_test.o
@@ -467,7 +468,7 @@ TEST_AUDIO_OBJS   = $(BUILD_DIR)/test/audio_log_test.o
 TEST_RELAY_OBJS   = $(BUILD_DIR)/test/relay_test.o
 TEST_OBJS = $(TEST_SEXPR_OBJS) $(TEST_FRAMING_OBJS) $(TEST_SPEC_OBJS) $(TEST_MATRIX_OBJS) \
             $(TEST_REGISTRY_OBJS) $(TEST_PLAN_OBJS) $(TEST_WIRE_OBJS) $(TEST_SHA256_OBJS) $(TEST_VERITY_OBJS) \
-            $(TEST_TREE_OBJS) $(TEST_JSON_OBJS) $(TEST_RUNTIME_OBJS) $(TEST_SEGMENT_OBJS) \
+            $(TEST_TREE_OBJS) $(TEST_JSON_OBJS) $(TEST_RUNTIME_OBJS) $(TEST_SEGMENT_OBJS) $(TEST_PLACES_OBJS) \
             $(TEST_HOSTDEV_OBJS) $(TEST_ISO_OBJS) $(TEST_IDMAP_OBJS) $(TEST_TAKE_OBJS) \
             $(TEST_ACCESS_OBJS) $(TEST_INES_OBJS) $(TEST_AUDIO_OBJS) $(TEST_RELAY_OBJS)
 TEST_BINS = $(BUILD_DIR)/test/sexpr_test $(BUILD_DIR)/test/framing_test \
@@ -475,7 +476,7 @@ TEST_BINS = $(BUILD_DIR)/test/sexpr_test $(BUILD_DIR)/test/framing_test \
             $(BUILD_DIR)/test/registry_test $(BUILD_DIR)/test/plan_test \
             $(BUILD_DIR)/test/wire_test $(BUILD_DIR)/test/sha256_test $(BUILD_DIR)/test/verity_test \
             $(BUILD_DIR)/test/tree_tar $(BUILD_DIR)/test/json_test $(BUILD_DIR)/test/runtime_test \
-            $(BUILD_DIR)/test/segment_test $(BUILD_DIR)/test/hostdev_test \
+            $(BUILD_DIR)/test/segment_test $(BUILD_DIR)/test/places_test $(BUILD_DIR)/test/hostdev_test \
             $(BUILD_DIR)/test/iso_test $(BUILD_DIR)/test/idmap_test $(BUILD_DIR)/test/take_test \
             $(BUILD_DIR)/test/access_test $(BUILD_DIR)/test/nes_ines_test \
             $(BUILD_DIR)/test/audio_log_test $(BUILD_DIR)/test/relay_test
@@ -1368,6 +1369,9 @@ $(BUILD_DIR)/test/json_test: $(TEST_JSON_OBJS) $(BUILD_DIR)/oci/json.o
 $(BUILD_DIR)/test/runtime_test: $(TEST_RUNTIME_OBJS) $(BUILD_DIR)/cli/runtime.o
 	$(CC) $(HOST_CFLAGS) -o $@ $^
 
+$(BUILD_DIR)/test/places_test: $(TEST_PLACES_OBJS) $(BUILD_DIR)/core/places.o
+	$(CC) $(HOST_CFLAGS) -o $@ $^ -lm
+
 $(BUILD_DIR)/test/segment_test: $(TEST_SEGMENT_OBJS) $(BUILD_DIR)/core/segment.o \
                                 $(GEN_DIR)/frame.o $(GEN_DIR)/frame_derived.o \
                                 $(BUILD_DIR)/situ/situ.o
@@ -1620,6 +1624,7 @@ test: $(TEST_BINS) $(HULL) $(AGENT_BIN) $(PROBE) $(ARM64_PROBE) $(NSS_LIB) $(ROO
 	$(BUILD_DIR)/test/json_test
 	BUILD_DIR='$(BUILD_DIR)' $(BUILD_DIR)/test/runtime_test
 	$(BUILD_DIR)/test/segment_test
+	$(BUILD_DIR)/test/places_test
 	BUILD_DIR='$(BUILD_DIR)' $(BUILD_DIR)/test/hostdev_test
 	BUILD_DIR='$(BUILD_DIR)' $(BUILD_DIR)/test/iso_test
 	BUILD_DIR='$(BUILD_DIR)' sh test/tree_test.sh '$(BUILD_DIR)/test/tree_tar'

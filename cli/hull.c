@@ -197,8 +197,8 @@ static void usage(FILE *out)
 	      "       hull segment NAME inject MACHINE|all frame=HEX|size=N [count=N] [every=MS]\n"
 	      "       hull segment NAME capture MACHINE|all in|out FILE [frames=N] | capture stop\n"
 	      "       hull air NAME signal MACHINE [TX[/N]=DBM]...\n"
-	      "       hull air NAME place MACHINE X Y [tx=DBM] | move MACHINE X Y SECONDS |\n"
-	      "                     model [exponent=N] [loss=DB]\n"
+	      "       hull air NAME place MACHINE X Y [tx=DBM] | move MACHINE X Y SECONDS [X Y SECONDS]... |\n"
+	      "                     model [exponent=N] [loss=DB] [shadow=DB] [fading=DB] [seed=N]\n"
 	      "       hull ssh ID | hull proxy-ssh HOST\n"
 	      "       hull ssh-config [--remove] | hull gc\n"
 	      "       hull systemd [-f FILE] [NAME]\n"
@@ -11609,23 +11609,31 @@ static int air_command(int argc, char **argv)
 		char        numbers[256];
 		const char *how = argv[3];
 		int         model = strcmp(how, "model") == 0;
-		double      exponent = 3.0, loss = 40.0, tx = 20.0;
+		double      exponent = 3.0, loss = 40.0, tx = 20.0, shadow = 0.0, fading = 0.0;
+		unsigned long long seed = 1ull;
 
 		if (model) {
 			for (int i = 4; i < argc; i++)
-				if (sscanf(argv[i], "exponent=%lf", &exponent) != 1 && sscanf(argv[i], "loss=%lf", &loss) != 1) {
-					fprintf(stderr, "hull: air: model takes exponent=N and loss=DB, not %s\n", argv[i]);
+				if (sscanf(argv[i], "exponent=%lf", &exponent) != 1 && sscanf(argv[i], "loss=%lf", &loss) != 1 &&
+				    sscanf(argv[i], "shadow=%lf", &shadow) != 1 && sscanf(argv[i], "fading=%lf", &fading) != 1 &&
+				    sscanf(argv[i], "seed=%llu", &seed) != 1) {
+					fprintf(stderr, "hull: air: model takes exponent=N loss=DB shadow=DB fading=DB seed=N, "
+					        "not %s\n", argv[i]);
 					return 2;
 				}
-			snprintf(numbers, sizeof numbers, "%g %g", exponent, loss);
+			snprintf(numbers, sizeof numbers, "%g %g %g %g %llu", exponent, loss, shadow, fading, seed);
 		} else if (strcmp(how, "place") == 0 && (argc == 7 || argc == 8)) {
 			if (argc == 8 && sscanf(argv[7], "tx=%lf", &tx) != 1) {
 				fprintf(stderr, "hull: air: place's last word is tx=DBM, not %s\n", argv[7]);
 				return 2;
 			}
 			snprintf(numbers, sizeof numbers, "%s %s %g", argv[5], argv[6], tx);
-		} else if (strcmp(how, "move") == 0 && argc == 8) {
-			snprintf(numbers, sizeof numbers, "%s %s %s", argv[5], argv[6], argv[7]);
+		} else if (strcmp(how, "move") == 0 && argc >= 8 && (argc - 5) % 3 == 0) {
+			size_t at = 0u;
+
+			/* Legs, X Y SECONDS each. */
+			for (int i = 5; i < argc && at + strlen(argv[i]) + 2u < sizeof numbers; i++)
+				at += (size_t)snprintf(numbers + at, sizeof numbers - at, "%s%s", at != 0u ? " " : "", argv[i]);
 		} else {
 			usage(stderr);
 			return 2;

@@ -12,14 +12,17 @@
 int hull_places_set(const char *air, const char *machine, double x, double y, double tx_dbm, char *why,
                     unsigned cap);
 
-/* `machine`, placed already, moving in a line to (x, y) over `seconds`
- * from now, at `now_ms`. 0, or -1 with why. */
-int hull_places_move(const char *air, const char *machine, double x, double y, double seconds, long long now_ms,
+/* `machine`, placed already, walking `count` legs from now, at `now_ms`:
+ * `legs` X, Y, SECONDS each, in a line one after another. 0, or -1 with why. */
+int hull_places_move(const char *air, const char *machine, const double *legs, unsigned count, long long now_ms,
                      char *why, unsigned cap);
 
 /* The air's path loss: `loss_db` at a metre, and 10 * `exponent` dB more for
- * each tenfold of the distance. 0, or -1 with why. */
-int hull_places_model(const char *air, double exponent, double loss_db, char *why, unsigned cap);
+ * each tenfold of the distance; each link `shadow_db` off it by a draw made
+ * once, and each step `fading_db` by a fresh one, both of `seed`'s. 0, or -1
+ * with why. */
+int hull_places_model(const char *air, double exponent, double loss_db, double shadow_db, double fading_db,
+                      unsigned long long seed, char *why, unsigned cap);
 
 /* `machine` gone from every air, as it has ended. */
 void hull_places_forget(const char *machine);

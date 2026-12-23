@@ -5,12 +5,18 @@
  * between them, log-distance: `loss` dB at a metre, 40 for 2.4 GHz in free
  * space, then 10 * `exponent` dB for each tenfold of the distance, 3 by
  * default, as indoors with walls; below a metre, a metre's. Rounded to
- * whole dBm, -127 to 0, as `hull air NAME signal` takes them. Walls,
- * shadowing and fading are not modelled yet.
+ * whole dBm, -127 to 0, as `hull air NAME signal` takes them.
  *
- * A machine moving goes in a line, at a steady speed, and the tables of
- * everything placed on its air are worked out again every STEP_MS while it
- * does, and sent where they changed.
+ * Shadowing: each link, the pair of machines whichever way, `shadow` dB
+ * off the model by a normal draw made once, as a wall or a cabinet between
+ * them would. Fading: each STEP_MS, `fading` dB off again by a fresh draw,
+ * so a signal near a station's threshold flickers across it as a real one
+ * does. Both from the air's `seed`, so a run's chance can be had again.
+ * Walls themselves are not modelled.
+ *
+ * A machine moving goes along its legs, each a line at a steady speed, and
+ * the tables of everything placed on its air are worked out again every
+ * STEP_MS while one moves or the air fades, and sent where they changed.
  */
 #include "places.h"
 
@@ -21,12 +27,15 @@
 #define MAX_AIRS    16
 #define MAX_PLACED  64
 #define STEP_MS     200
+#define MAX_LEGS    16
 
 typedef struct {
 	char      machine[64];
 	double    x, y;           /* where it is, or was when it set off */
 	double    to_x, to_y;     /* where it goes */
 	long long from_ms, to_ms; /* when it set off and arrives; equal when still */
+	double    legs[MAX_LEGS][3]; /* the legs after this one: x, y, seconds */
+	unsigned  leg_count;
 	double    tx_dbm;
 	char      told[2048];     /* the table it was last sent */
 } placed;
@@ -35,6 +44,10 @@ typedef struct {
 	char   name[80];
 	double exponent;
 	double loss_db;
+	double shadow_db;         /* a link's fixed deviation, its standard deviation */
+	double fading_db;         /* each step's, likewise */
+	unsigned long long seed;
+	unsigned long long state; /* the fading's draws */
 	placed at[MAX_PLACED];
 	unsigned count;
 } air;
@@ -90,7 +103,51 @@ int hull_places_set(const char *name, const char *machine, double x, double y, d
 	return 0;
 }
 
-/* Where `p` is at `now`. */
+/* A 64-bit mix (splitmix64's), for draws that a seed makes again. */
+static unsigned long long mix(unsigned long long z)
+{
+	z += 0x9e3779b97f4a7c15ull;
+	z = (z ^ (z >> 30)) * 0xbf58476d1ce4e5b9ull;
+	z = (z ^ (z >> 27)) * 0x94d049bb133111ebull;
+	return z ^ (z >> 31);
+}
+
+/* A standard normal draw from two of the mix's, Box and Muller's. */
+static double normal(unsigned long long a, unsigned long long b)
+{
+	double u = ((double)(mix(a) >> 11) + 1.0) / 9007199254740993.0;
+	double v = (double)(mix(b) >> 11) / 9007199254740992.0;
+
+	return sqrt(-2.0 * log(u)) * cos(6.283185307179586 * v);
+}
+
+/* A name's hash, for the link's draw. */
+static unsigned long long hash_name(const char *name)
+{
+	unsigned long long h = 1469598103934665603ull;
+
+	for (; *name != '\0'; name++)
+		h = (h ^ (unsigned char)*name) * 1099511628211ull;
+	return h;
+}
+
+/* Where `p` is at `now`, going on to its next leg where one is done. */
+static void next_leg(placed *p, long long now)
+{
+	while (p->leg_count != 0u && now >= p->to_ms) {
+		long long arrived = p->to_ms;
+
+		p->x = p->to_x;
+		p->y = p->to_y;
+		p->to_x = p->legs[0][0];
+		p->to_y = p->legs[0][1];
+		p->from_ms = arrived;
+		p->to_ms = arrived + (long long)(p->legs[0][2] * 1000.0);
+		memmove(p->legs, p->legs + 1, (p->leg_count - 1u) * sizeof p->legs[0]);
+		p->leg_count--;
+	}
+}
+
 static void where(const placed *p, long long now, double *x, double *y)
 {
 	double part;
@@ -105,12 +162,24 @@ static void where(const placed *p, long long now, double *x, double *y)
 	*y = p->y + (p->to_y - p->y) * part;
 }
 
-int hull_places_move(const char *name, const char *machine, double x, double y, double seconds, long long now_ms,
+int hull_places_move(const char *name, const char *machine, const double *legs, unsigned count, long long now_ms,
                      char *why, unsigned cap)
 {
 	placed *p = find_placed(find_air(name, 0), machine);
-	double  here_x, here_y;
+	double  here_x, here_y, x, y, seconds;
 
+	if (count == 0u || count > MAX_LEGS + 1u) {
+		snprintf(why, cap, "a move is 1 to %u legs, each X Y SECONDS", MAX_LEGS + 1u);
+		return -1;
+	}
+	for (unsigned i = 0u; i < count; i++)
+		if (legs[3 * i + 2] < 0.0 || legs[3 * i + 2] > 86400.0) {
+			snprintf(why, cap, "a leg takes 0 to 86400 seconds");
+			return -1;
+		}
+	x = legs[0];
+	y = legs[1];
+	seconds = legs[2];
 	if (p == NULL) {
 		snprintf(why, cap, "%.64s is not placed on air %.80s: `hull air %.80s place` it first", machine, name, name);
 		return -1;
@@ -119,6 +188,7 @@ int hull_places_move(const char *name, const char *machine, double x, double y, 
 		snprintf(why, cap, "a move takes 0 to 86400 seconds");
 		return -1;
 	}
+	next_leg(p, now_ms);
 	where(p, now_ms, &here_x, &here_y);
 	p->x = here_x;
 	p->y = here_y;
@@ -126,20 +196,29 @@ int hull_places_move(const char *name, const char *machine, double x, double y, 
 	p->to_y = y;
 	p->from_ms = now_ms;
 	p->to_ms = now_ms + (long long)(seconds * 1000.0);
+	p->leg_count = count - 1u;
+	memcpy(p->legs, legs + 3, (count - 1u) * sizeof p->legs[0]);
 	return 0;
 }
 
-int hull_places_model(const char *name, double exponent, double loss_db, char *why, unsigned cap)
+int hull_places_model(const char *name, double exponent, double loss_db, double shadow_db, double fading_db,
+                      unsigned long long seed, char *why, unsigned cap)
 {
 	air *a = find_air(name, 1);
 
-	if (a == NULL || exponent < 1.0 || exponent > 8.0 || loss_db < 0.0 || loss_db > 120.0) {
+	if (a == NULL || exponent < 1.0 || exponent > 8.0 || loss_db < 0.0 || loss_db > 120.0 ||
+	    shadow_db < 0.0 || shadow_db > 30.0 || fading_db < 0.0 || fading_db > 30.0) {
 		snprintf(why, cap, a == NULL ? "places on 16 airs at most"
-		                             : "a path loss's exponent is 1 to 8, and its loss at a metre 0 to 120 dB");
+		                             : "a path loss's exponent is 1 to 8, its loss at a metre 0 to 120 dB, its "
+		                               "shadowing and fading 0 to 30 dB");
 		return -1;
 	}
 	a->exponent = exponent;
 	a->loss_db = loss_db;
+	a->shadow_db = shadow_db;
+	a->fading_db = fading_db;
+	a->seed = seed;
+	a->state = mix(seed);
 	for (unsigned i = 0u; i < a->count; i++)
 		a->at[i].told[0] = '\0';   /* each told again */
 	return 0;
@@ -170,8 +249,9 @@ long hull_places_step(long long now_ms, void (*tell)(const char *air, const char
 			size_t at = 0u;
 			double rx, ry;
 
+			next_leg(&a->at[r], now_ms);
 			where(&a->at[r], now_ms, &rx, &ry);
-			if (a->at[r].to_ms > now_ms)
+			if (a->at[r].to_ms > now_ms || a->at[r].leg_count != 0u || a->fading_db > 0.0)
 				moving = 1;
 			table[0] = '\0';
 			for (unsigned t = 0u; t < a->count; t++) {
@@ -179,9 +259,20 @@ long hull_places_step(long long now_ms, void (*tell)(const char *air, const char
 
 				if (t == r)
 					continue;
+				next_leg(&a->at[t], now_ms);
 				where(&a->at[t], now_ms, &tx, &ty);
 				d = hypot(tx - rx, ty - ry);
 				dbm = a->at[t].tx_dbm - (a->loss_db + 10.0 * a->exponent * log10(d < 1.0 ? 1.0 : d));
+				/* The link's own, the same whichever way, and this step's. */
+				if (a->shadow_db > 0.0) {
+					unsigned long long link = hash_name(a->at[r].machine) ^ hash_name(a->at[t].machine);
+
+					dbm += a->shadow_db * normal(a->seed ^ link, a->seed ^ link ^ 0x5bd1e995ull);
+				}
+				if (a->fading_db > 0.0) {
+					a->state = mix(a->state);
+					dbm += a->fading_db * normal(a->state, a->state ^ 0x2545f4914f6cdd1dull);
+				}
 				dbm = dbm < -127.0 ? -127.0 : dbm > 0.0 ? 0.0 : dbm;
 				if (at + 80u < sizeof table)
 					at += (size_t)snprintf(table + at, sizeof table - at, "%s%s=%d", at != 0u ? " " : "",

@@ -5087,12 +5087,32 @@ static void handle_air(client *c, uint32_t ch, const hull_sexpr_doc *body)
 			}
 			failed = n < 2 ? (snprintf(why, sizeof why, "place is X Y [TX_DBM]"), -1)
 			               : hull_places_set(name, machine, a, b, n == 3 ? d : 20.0, why, sizeof why);
-		} else if (strcmp(how, "move") == 0)
-			failed = n < 3 ? (snprintf(why, sizeof why, "move is X Y SECONDS"), -1)
-			               : hull_places_move(name, machine, a, b, d, monotonic_ms(), why, sizeof why);
-		else
-			failed = n < 2 ? (snprintf(why, sizeof why, "model is EXPONENT LOSS_DB"), -1)
-			               : hull_places_model(name, a, b, why, sizeof why);
+		} else if (strcmp(how, "move") == 0) {
+			/* Legs, X Y SECONDS each, one after another. */
+			double   legs[3 * 17];
+			unsigned count = 0u;
+			char    *at = numbers;
+			char    *end;
+
+			while (count < 3u * 17u) {
+				double v = strtod(at, &end);
+
+				if (end == at)
+					break;
+				legs[count++] = v;
+				at = end;
+			}
+			failed = count == 0u || count % 3u != 0u
+			         ? (snprintf(why, sizeof why, "move is X Y SECONDS, a leg each, 17 at most"), -1)
+			         : hull_places_move(name, machine, legs, count / 3u, monotonic_ms(), why, sizeof why);
+		} else {
+			double             shadow = 0.0, fading = 0.0;
+			unsigned long long seed = 1ull;
+
+			n = sscanf(numbers, "%lf %lf %lf %lf %llu", &a, &b, &shadow, &fading, &seed);
+			failed = n < 2 ? (snprintf(why, sizeof why, "model is EXPONENT LOSS_DB [SHADOW FADING SEED]"), -1)
+			               : hull_places_model(name, a, b, shadow, fading, seed, why, sizeof why);
+		}
 		if (failed != 0) {
 			send_error(c, ch, why);
 			return;

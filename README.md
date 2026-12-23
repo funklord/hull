@@ -124,6 +124,10 @@ them has:
   0`, then `hull air house move sta 55 0 15` walks the station to the
   second access point in 15 seconds, what each hears worked out from the
   distance as it goes -- for tuning a handover against a real walk.
+  `hull air house model shadow=6 fading=3 seed=1` adds what walls and a
+  moving room do to it, a fixed loss on each link and a flicker each
+  fifth of a second, the same again for the same seed; `move` takes
+  several legs, `X Y SECONDS` each.
 - **A modem.** `(modem mbim)` gives a vm a USB MBIM modem of hull's
   own, which Linux's cdc_mbim binds: a test SIM, registration at home,
   a bearer and its addresses by MBIM, its data out through the NAT,
