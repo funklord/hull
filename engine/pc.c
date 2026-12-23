@@ -6877,7 +6877,8 @@ static const hull_cap_entry entries[] = {
 	  "an SX1276 LoRa radio on a Heltec WiFi LoRa 32, a TTGO LoRa32 or a LilyGO T3-S3, or an SX1262 "
 	  "on a Heltec V3, on the named air with every other radio on it: heard by the distance where "
 	  "hull air NAME place puts the boards, lost below the receiver's sensitivity, its RSSI and SNR "
-	  "as heard; the SX1276 in LoRa or FSK packet mode; no collisions; its time on air kept, DIO0 read or "
+	  "as heard; packets overlapping at a receiver on one channel lost there unless one is 6 dB the stronger; "
+	  "the SX1276 in LoRa or FSK packet mode; its time on air kept, DIO0 read or "
 	  "interrupting; on Espressif's qemu "
 	  "built with hull's patch (make esp-qemu-lora)", NULL },
 	{ "place", HULL_SUP_EMULATED,

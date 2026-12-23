@@ -16622,10 +16622,10 @@ index 59d428f..96bb08c 100644
      default:
 diff --git a/hw/misc/sx126x.c b/hw/misc/sx126x.c
 new file mode 100644
-index 0000000..e6e0d33
+index 0000000..eb39d88
 --- /dev/null
 +++ b/hw/misc/sx126x.c
-@@ -0,0 +1,518 @@
+@@ -0,0 +1,532 @@
 +/*
 + * Semtech SX1261/SX1262 LoRa transceiver, as hull's Heltec WiFi LoRa 32
 + * V3 carries one: its SPI command set in LoRa mode, its data buffer and
@@ -16640,7 +16640,8 @@ index 0000000..e6e0d33
 + * each LoRa packet an Ethernet frame of type 0x88b5 carrying the sender's
 + * frequency, bandwidth, spreading factor, coding rate, sync word and IQ
 + * polarity in the SX1276's own register encodings, so that the two chips
-+ * hear each other as the real ones do. Its time on air is kept as there.
++ * hear each other as the real ones do. Its time on air is kept as there,
++ * and its start marked on the air as there, for the core's collisions.
 + *
 + * GFSK is not modelled; its commands are taken and do nothing.
 + */
@@ -16804,6 +16805,19 @@ index 0000000..e6e0d33
 +    }
 +    s->out_length = 4 + AIR_HEAD + length;
 +    s->mode = MODE_TX;
++    /* Its start marker, kind 3, as the SX1276 model's (sx127x.c): the
++     * header, byte 24 the kind begun, the airtime as an 8-byte payload. */
++    if (qemu_chr_fe_backend_connected(&s->air)) {
++        uint8_t marker[4 + AIR_HEAD + 8];
++
++        stl_be_p(marker, AIR_HEAD + 8);
++        memcpy(marker + 4, f, AIR_HEAD);
++        marker[4 + 24] = 1;
++        marker[4 + 14] = 3;
++        marker[4 + 25] = 8;
++        stq_be_p(marker + 4 + AIR_HEAD, (uint64_t)airtime_ns(s, length));
++        qemu_chr_fe_write_all(&s->air, marker, sizeof(marker));
++    }
 +    timer_mod(s->timer, qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) + airtime_ns(s, length));
 +}
 +
@@ -17146,10 +17160,10 @@ index 0000000..e6e0d33
 +type_init(sx126x_register_types)
 diff --git a/hw/misc/sx127x.c b/hw/misc/sx127x.c
 new file mode 100644
-index 0000000..3fc2b14
+index 0000000..2c394ce
 --- /dev/null
 +++ b/hw/misc/sx127x.c
-@@ -0,0 +1,739 @@
+@@ -0,0 +1,769 @@
 +/*
 + * Semtech SX1276/77/78/79 LoRa transceiver, as hull's ESP32 boards carry
 + * it (a Heltec WiFi LoRa 32, a TTGO LoRa32): its SPI register file and
@@ -17160,13 +17174,14 @@ index 0000000..3fc2b14
 + * broadcast address of type 0x88b5, so that a switch that carries a
 + * stream netdev's frames carries radios too. A packet is heard by every
 + * other radio on that air in a receive mode on the same frequency,
-+ * spreading factor, bandwidth, sync word and IQ polarity -- no collisions,
-+ * and range where hull's core places the radios' machines: it drops a
++ * spreading factor, bandwidth, sync word and IQ polarity, and range where
++ * hull's core places the radios' machines: it drops a
 + * packet below the receiver's sensitivity and marks the rest with what is
 + * heard (header byte 22 set, 23 the dBm), which is the packet's RSSI, its
 + * SNR against the band's noise; unmarked, -60 dBm and 10 dB. Its time on air is kept: the
 + * sender's TxDone comes when the packet would have ended, and the packet
-+ * is sent then.
++ * is sent then, a start marker (kind 3) having been sent as it began, so
++ * that the core can lose packets that overlap at a receiver (collisions).
 + *
 + * FSK packet mode too, its own page of registers at 0x0d to 0x3f and a
 + * FIFO of 64 bytes: a packet of a length byte or a fixed length, its
@@ -17278,6 +17293,7 @@ index 0000000..3fc2b14
 +#define FSK_IRQ1         0x3e
 +#define FSK_IRQ2         0x3f
 +#define FSK_KIND         2       /* an FSK packet's frame on the air */
++#define MARKER_KIND      3       /* a packet's start, for the core's collisions */
 +
 +static bool sx127x_lora(Sx127xState *s)
 +{
@@ -17482,6 +17498,28 @@ index 0000000..3fc2b14
 +                     (divider ? divider : 1) / 32e6 * 1e9);
 +}
 +
++/* The packet in s->out beginning, `airtime` ns long: its start marker on
++ * the air, kind 3 -- its header, byte 24 the kind it begins, and the
++ * airtime as an 8-byte payload -- so that hull's core knows it is on the
++ * air from now, and judges packets that overlap it (collisions). No radio
++ * hears a marker. */
++static void sx127x_marker(Sx127xState *s, int64_t airtime)
++{
++    uint8_t marker[4 + AIR_HEAD + 8];
++    uint8_t *f = marker + 4;
++
++    if (!qemu_chr_fe_backend_connected(&s->air)) {
++        return;
++    }
++    stl_be_p(marker, AIR_HEAD + 8);
++    memcpy(f, s->out + 4, AIR_HEAD);
++    f[24] = f[14];
++    f[14] = MARKER_KIND;
++    f[25] = 8;
++    stq_be_p(f + AIR_HEAD, (uint64_t)airtime);
++    qemu_chr_fe_write_all(&s->air, marker, sizeof(marker));
++}
++
 +/* The airtime over: the packet on the air, TxDone, and standby. */
 +static void sx127x_timer(void *opaque)
 +{
@@ -17530,7 +17568,10 @@ index 0000000..3fc2b14
 +            s->fsk_head = s->fsk_count = 0;
 +        }
 +        if (mode == MODE_TX) {
-+            timer_mod(s->timer, qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) + sx127x_fsk_frame(s));
++            int64_t airtime = sx127x_fsk_frame(s);
++
++            sx127x_marker(s, airtime);
++            timer_mod(s->timer, qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) + airtime);
 +        }
 +        sx127x_update_dio0(s);
 +        return;
@@ -17539,11 +17580,14 @@ index 0000000..3fc2b14
 +        return;
 +    }
 +    switch (value & MODE_MASK) {
-+    case MODE_TX:
++    case MODE_TX: {
++        int64_t airtime = sx127x_airtime(s, s->reg[REG_PAYLOAD_LENGTH]);
++
 +        sx127x_frame(s);
-+        timer_mod(s->timer, qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) +
-+                  sx127x_airtime(s, s->reg[REG_PAYLOAD_LENGTH]));
++        sx127x_marker(s, airtime);
++        timer_mod(s->timer, qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) + airtime);
 +        break;
++    }
 +    case MODE_CAD:
 +        timer_mod(s->timer, qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) + 1000000);
 +        break;

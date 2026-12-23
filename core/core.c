@@ -5562,7 +5562,7 @@ static void handle_capture(client *c, uint32_t ch, const hull_sexpr_doc *body)
 
 static void handle_segment(client *c, uint32_t ch, const hull_sexpr_doc *body)
 {
-	static const char *const names[] = { "bytes", "corrupted", "duplicated", "frames", "full",
+	static const char *const names[] = { "bytes", "collided", "corrupted", "duplicated", "frames", "full",
 	                                     "injected", "lost", "matched", "overflow", "passed",
 	                                     "passed_bytes", "replayed", "tampered", "too_big" };
 	static hull_segment_counts counts[512];
@@ -5588,7 +5588,7 @@ static void handle_segment(client *c, uint32_t ch, const hull_sexpr_doc *body)
 		 * counts by name. */
 		for (int part = 0; part < 3; part++) {
 			const hull_segment_count *w;
-			uint64_t                  of[14];
+			uint64_t                  of[15];
 
 			if (part == 0) {
 				hull_msg_raw(&m, "(4:port");
@@ -5603,21 +5603,22 @@ static void handle_segment(client *c, uint32_t ch, const hull_sexpr_doc *body)
 			}
 			w = &counts[i].way[part == 0 ? HULL_SEGMENT_IN : HULL_SEGMENT_OUT];
 			of[0] = w->bytes;
-			of[1] = w->corrupted;
-			of[2] = w->duplicated;
-			of[3] = w->frames;
-			of[4] = w->full;
-			of[5] = w->injected;
-			of[6] = w->lost;
-			of[7] = w->matched;
-			of[8] = w->overflow;
-			of[9] = w->passed;
-			of[10] = w->passed_bytes;
-			of[11] = w->replayed;
-			of[12] = w->tampered;
-			of[13] = w->too_big;
+			of[1] = w->collided;
+			of[2] = w->corrupted;
+			of[3] = w->duplicated;
+			of[4] = w->frames;
+			of[5] = w->full;
+			of[6] = w->injected;
+			of[7] = w->lost;
+			of[8] = w->matched;
+			of[9] = w->overflow;
+			of[10] = w->passed;
+			of[11] = w->passed_bytes;
+			of[12] = w->replayed;
+			of[13] = w->tampered;
+			of[14] = w->too_big;
 			hull_msg_raw(&m, part == 0 ? "(2:in" : "(3:out");
-			for (unsigned k = 0u; k < 14u; k++) {
+			for (unsigned k = 0u; k < 15u; k++) {
 				hull_msg_raw(&m, "(");
 				hull_msg_text(&m, names[k]);
 				hull_msg_number(&m, (long long)of[k]);

@@ -106,6 +106,7 @@ typedef struct hull_segment_count {
 	uint64_t passed;
 	uint64_t passed_bytes;
 	uint64_t lost;
+	uint64_t collided;     /* radio packets lost to another overlapping them (section 8.2) */
 	uint64_t too_big;
 	uint64_t overflow;
 	uint64_t full;

@@ -227,6 +227,59 @@ static size_t next_raw(int fd, uint8_t *out, size_t cap, int ms)
 	return length;
 }
 
+/* A radio's frame on a LoRa air, into `out`: a packet of `kind`, 1 LoRa
+ * or 2 FSK, at spreading factor `sf` where LoRa, its payload `tag`; or,
+ * `marker` set, the start marker of one, kind 3, its airtime 50 ms. */
+static size_t radio_frame(uint8_t *out, unsigned kind, unsigned sf, int marker, char tag)
+{
+	memset(out, 0, 26u + 8u);
+	memset(out, 0xff, 6u);
+	out[6] = 0x02;
+	out[11] = (uint8_t)tag;
+	out[12] = 0x88u;
+	out[13] = 0xb5u;
+	out[14] = marker ? 3u : (uint8_t)kind;
+	out[15] = 0xe4u;
+	out[16] = 0xc0u;
+	out[18] = kind == 1u ? 0x72u : 0x0du;
+	out[19] = kind == 1u ? (uint8_t)(sf << 4 | 4u) : 0x05u;
+	out[20] = 0x12u;
+	if (marker) {
+		out[24] = (uint8_t)kind;
+		out[25] = 8u;
+		out[26 + 4] = 0x02u;   /* 50,000,000 ns, big-endian */
+		out[26 + 5] = 0xfau;
+		out[26 + 6] = 0xf0u;
+		out[26 + 7] = 0x80u;
+		return 26u + 8u;
+	}
+	out[25] = 4u;
+	out[26] = (uint8_t)tag;
+	memcpy(out + 27, "pkt", 3u);
+	return 26u + 4u;
+}
+
+/* `fd`'s frames until none comes within 100 ms: how many. */
+static unsigned drain(int fd)
+{
+	uint8_t  got[128];
+	unsigned n = 0u;
+
+	while (next_raw(fd, got, sizeof got, 100) != 0u)
+		n++;
+	return n;
+}
+
+/* `fd` sends a packet's marker, or its end, and the switch is given time
+ * to see it before the next. */
+static void on_air_send(int fd, unsigned kind, unsigned sf, int marker, char tag)
+{
+	uint8_t radio[26u + 8u];
+
+	send_raw(fd, radio, radio_frame(radio, kind, sf, marker, tag));
+	usleep(30000);
+}
+
 /* An ARP request from MAC ...:`me`, address 10.55.0.`me`, for 10.55.0.`whom`. */
 static void send_arp(int fd, uint8_t me, uint8_t whom)
 {
@@ -2329,6 +2382,100 @@ int main(void)
 		close(a);
 		close(b);
 		close(c);
+	/* Collisions on a LoRa air (section 8.2): a and b, 100 m either side
+	 * of r, each heard there at -80 dBm. Two packets overlapping in time
+	 * on one channel are both lost at r, counted `collided` -- a ending
+	 * while b is still on the air, b ending after a -- unless one is 6 dB
+	 * stronger there, which is heard; apart in time, or at different
+	 * spreading factors, both are heard. Unplaced radios that overlap
+	 * lose both. */
+	{
+		int     a = port_of("lora-field", "a");
+		int     b = port_of("lora-field", "b");
+		int     r = port_of("lora-field", "r");
+		uint8_t got[128];
+		size_t  n;
+		char    why[256] = "";
+
+		if (hull_places_set("field", "a", 0.0, 0.0, 20.0, why, sizeof why) != 0 ||
+		    hull_places_set("field", "b", 200.0, 0.0, 20.0, why, sizeof why) != 0 ||
+		    hull_places_set("field", "r", 100.0, 0.0, 20.0, why, sizeof why) != 0)
+			fail("placing the radios", why);
+		on_air_send(a, 1u, 7u, 1, 'a');
+		on_air_send(b, 1u, 7u, 1, 'b');
+		on_air_send(a, 1u, 7u, 0, 'a');
+		on_air_send(b, 1u, 7u, 0, 'b');
+		check("two overlapping packets of equal strength: neither heard", next_raw(r, got, sizeof got, 300) == 0u);
+		check("two overlapping packets: both counted collided",
+		      counted("lora-field", "r", HULL_SEGMENT_IN).collided == 2u);
+		check("a sender hears the other, its own not counted against it", drain(a) == 1u && drain(b) == 1u);
+		/* b 400 m from r: -98 dBm there, 18 dB below a. */
+		if (hull_places_set("field", "b", 500.0, 0.0, 20.0, why, sizeof why) != 0)
+			fail("moving b", why);
+		on_air_send(a, 1u, 7u, 1, 'a');
+		on_air_send(b, 1u, 7u, 1, 'b');
+		on_air_send(a, 1u, 7u, 0, 'a');
+		on_air_send(b, 1u, 7u, 0, 'b');
+		n = next_raw(r, got, sizeof got, 300);
+		check("the stronger of two by 18 dB captures r: a's heard at -80",
+		      n == 30u && got[11] == 'a' && got[22] == 1u && (int8_t)got[23] == -80);
+		check("and the weaker lost, counted", next_raw(r, got, sizeof got, 300) == 0u &&
+		      counted("lora-field", "r", HULL_SEGMENT_IN).collided == 3u);
+		(void)drain(a);
+		(void)drain(b);
+		if (hull_places_set("field", "b", 200.0, 0.0, 20.0, why, sizeof why) != 0)
+			fail("moving b back", why);
+		on_air_send(a, 1u, 7u, 1, 'a');
+		on_air_send(a, 1u, 7u, 0, 'a');
+		on_air_send(b, 1u, 7u, 1, 'b');
+		on_air_send(b, 1u, 7u, 0, 'b');
+		check("packets apart in time: both heard", drain(r) == 2u &&
+		      counted("lora-field", "r", HULL_SEGMENT_IN).collided == 3u);
+		(void)drain(a);
+		(void)drain(b);
+		on_air_send(a, 1u, 7u, 1, 'a');
+		on_air_send(b, 1u, 9u, 1, 'b');
+		on_air_send(a, 1u, 7u, 0, 'a');
+		on_air_send(b, 1u, 9u, 0, 'b');
+		check("overlapping at SF7 and SF9: both heard", drain(r) == 2u &&
+		      counted("lora-field", "r", HULL_SEGMENT_IN).collided == 3u);
+		(void)drain(a);
+		(void)drain(b);
+		/* An FSK packet overlapping another on the frequency, FSK's own
+		 * marker and end: lost too; a LoRa one beside it is not. */
+		on_air_send(a, 2u, 0u, 1, 'a');
+		on_air_send(b, 2u, 0u, 1, 'b');
+		on_air_send(a, 2u, 0u, 0, 'a');
+		on_air_send(b, 2u, 0u, 0, 'b');
+		check("two overlapping FSK packets: neither heard", drain(r) == 0u &&
+		      counted("lora-field", "r", HULL_SEGMENT_IN).collided == 5u);
+		(void)drain(a);
+		(void)drain(b);
+		check("markers neither counted nor passed",
+		      counted("lora-field", "a", HULL_SEGMENT_OUT).frames == 5u);
+		hull_places_forget("a");
+		hull_places_forget("b");
+		hull_places_forget("r");
+		close(a);
+		close(b);
+		close(r);
+	}
+	{
+		int     a = port_of("lora-loose", "a");
+		int     b = port_of("lora-loose", "b");
+		int     r = port_of("lora-loose", "r");
+
+		on_air_send(a, 1u, 7u, 1, 'a');
+		on_air_send(b, 1u, 7u, 1, 'b');
+		on_air_send(b, 1u, 7u, 0, 'b');
+		on_air_send(a, 1u, 7u, 0, 'a');
+		check("unplaced radios overlapping: neither heard", drain(r) == 0u &&
+		      counted("lora-loose", "r", HULL_SEGMENT_IN).collided == 2u);
+		on_air_send(a, 1u, 7u, 0, 'a');
+		check("unplaced, an end with no marker: heard as it was sent", drain(r) == 1u);
+		close(a);
+		close(b);
+		close(r);
 	}
 	printf("segment: %u cases, %u failed\n", cases, failures);
 	return failures != 0;

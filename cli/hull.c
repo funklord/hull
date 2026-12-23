@@ -11568,7 +11568,8 @@ static void print_way(const hull_sexpr_doc *body, const hull_sexpr_form *way, co
 {
 	static const char *const counts[] = { "frames", "bytes", "passed", "passed_bytes", "lost",
 	                                      "too_big", "overflow", "full", "duplicated",
-	                                      "corrupted", "matched", "tampered", "replayed", "injected" };
+	                                      "corrupted", "matched", "tampered", "replayed", "injected",
+	                                      "collided" };
 	hull_sexpr_form item;
 	int             more;
 

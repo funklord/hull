@@ -168,8 +168,27 @@ typedef struct capture {
 	uint64_t left;
 } capture;
 
+/* A radio's packet on a LoRa air (section 8.2), from its start marker
+ * (kind 3) until no packet still on the air overlaps it: who sent it, when
+ * it began and ended, its channel, and what each receiver hears of it,
+ * decided once, so that both ends of an overlap are judged by the same
+ * numbers however the air fades. */
+#define MAX_ON_AIR 64u
+
+typedef struct on_air {
+	int         used;
+	const void *sender;           /* its port */
+	uint64_t    start, end;       /* ns; end 0 while on the air */
+	uint64_t    airtime;          /* the marker's, ns; 0 where none came */
+	uint8_t     channel[5];       /* kind, frequency, and LoRa's bandwidth and SF */
+	const void *heard_by[MAX_PORTS];
+	double      dbm[MAX_PORTS];   /* NAN where either is not placed */
+	unsigned    heard_count;
+} on_air;
+
 typedef struct segment {
 	char     key[512];
+	on_air  *on_air;   /* MAX_ON_AIR of them, made on a LoRa air's first packet */
 	port    *ports[MAX_PORTS];
 	unsigned port_count;
 	learned  table[MAX_LEARNED];
@@ -691,6 +710,179 @@ static int tamper(way *w, uint64_t now, const uint8_t **frame, uint8_t *work, si
 
 /* A frame through `w`, which is port `at` of `s`'s, direction
  * `direction`: dropped, held, or handed on now. */
+/*
+ * Collisions on a LoRa air (section 8.2). A radio sends a start marker,
+ * kind 3, as its packet begins -- the packet's header with byte 24 the
+ * kind it begins and the airtime in ns as its payload -- and the packet
+ * itself, kind 1 or 2, as it ends. The segment keeps each packet from its
+ * marker, and judges it at each receiver as it ends against every other
+ * on the same channel that overlapped it in time: the same frequency, and
+ * for LoRa the same bandwidth and spreading factor (other spreading
+ * factors are taken as orthogonal, as are LoRa and FSK). It is heard only
+ * where it is at least 6 dB stronger than each of them there, the capture
+ * effect; else it is lost and counted `collided`. Where a radio is not
+ * placed its strength is not known, and an overlap loses both.
+ */
+#define CAPTURE_DB 6.0
+
+/* A radio's frame on a LoRa air: 1 LoRa, 2 FSK, 3 a start marker; or 0. */
+static unsigned air_kind(const segment *s, const uint8_t *framed, size_t length)
+{
+	if (strncmp(s->key, "lora-", 5u) != 0 || length < 4u + 26u || framed[4 + 12] != 0x88u ||
+	    framed[4 + 13] != 0xb5u || framed[4 + 14] < 1u || framed[4 + 14] > 3u)
+		return 0u;
+	return framed[4 + 14];
+}
+
+/* The channel a frame's packet is on, kind first: a marker's is the
+ * packet's it begins. */
+static void air_channel(const uint8_t *f, uint8_t channel[5])
+{
+	channel[0] = f[14] == 3u ? f[24] : f[14];
+	memcpy(channel + 1, f + 15, 3u);
+	channel[4] = channel[0] == 1u ? (uint8_t)((f[18] & 0xf0u) | (f[19] >> 4)) : 0u;
+}
+
+/* What `to` hears of `t`, dBm, decided at the first asking and kept. */
+static double air_signal(segment *s, on_air *t, const port *to)
+{
+	const port *from = NULL;
+	double      dbm = NAN;
+
+	for (unsigned k = 0u; k < t->heard_count; k++)
+		if (t->heard_by[k] == to)
+			return t->dbm[k];
+	for (unsigned i = 0u; i < s->port_count; i++)
+		if (s->ports[i] == t->sender)
+			from = s->ports[i];
+	if (from == NULL || from->machine[0] == '\0' || to->machine[0] == '\0' ||
+	    hull_places_signal(s->key + 5, from->machine, to->machine, (long long)(now_ns() / 1000000u), &dbm) != 0)
+		dbm = NAN;
+	if (t->heard_count < MAX_PORTS) {
+		t->heard_by[t->heard_count] = to;
+		t->dbm[t->heard_count++] = dbm;
+	}
+	return dbm;
+}
+
+/* Packets no longer needed: one ended with nothing still on the air that
+ * began before its end, and one whose end never came -- a transmission
+ * cut short -- a second past its airtime, or five minutes where its
+ * airtime is not known. */
+static void air_prune(segment *s, uint64_t now)
+{
+	for (unsigned k = 0u; k < MAX_ON_AIR; k++) {
+		on_air *r = &s->on_air[k];
+		int     needed = 0;
+
+		if (!r->used)
+			continue;
+		if (r->end == 0u) {
+			uint64_t gone = r->airtime != 0u ? r->airtime + 1000000000u : 300000000000u;
+
+			if (now - r->start > gone)
+				r->used = 0;
+			continue;
+		}
+		for (unsigned q = 0u; q < MAX_ON_AIR && !needed; q++)
+			needed = s->on_air[q].used && s->on_air[q].end == 0u && s->on_air[q].start < r->end;
+		if (!needed)
+			r->used = 0;
+	}
+}
+
+/* A free place for a packet, the one begun longest ago where none is. */
+static on_air *air_slot(segment *s, uint64_t now)
+{
+	on_air *oldest = NULL;
+
+	if (s->on_air == NULL && (s->on_air = calloc(MAX_ON_AIR, sizeof *s->on_air)) == NULL)
+		return NULL;
+	air_prune(s, now);
+	for (unsigned k = 0u; k < MAX_ON_AIR; k++) {
+		if (!s->on_air[k].used)
+			return &s->on_air[k];
+		if (oldest == NULL || s->on_air[k].start < oldest->start)
+			oldest = &s->on_air[k];
+	}
+	return oldest;
+}
+
+/* The packet `from` has on the air on `channel`, or NULL. */
+static on_air *air_sending(segment *s, const port *from, const uint8_t channel[5])
+{
+	for (unsigned k = 0u; s->on_air != NULL && k < MAX_ON_AIR; k++)
+		if (s->on_air[k].used && s->on_air[k].end == 0u && s->on_air[k].sender == from &&
+		    (channel == NULL || memcmp(s->on_air[k].channel, channel, 5u) == 0))
+			return &s->on_air[k];
+	return NULL;
+}
+
+/* A start marker from `from`: its packet on the air from now. One it had
+ * on the air already was cut short, and ends now. */
+static void air_began(segment *s, const port *from, const uint8_t *framed, size_t length)
+{
+	uint64_t now = now_ns();
+	on_air  *before = air_sending(s, from, NULL);
+	on_air  *t;
+
+	if (before != NULL)
+		before->end = now;
+	if ((t = air_slot(s, now)) == NULL)
+		return;
+	memset(t, 0, sizeof *t);
+	t->used = 1;
+	t->sender = from;
+	t->start = now;
+	air_channel(framed + 4, t->channel);
+	if (length >= 4u + 26u + 8u && framed[4 + 25] >= 8u)
+		for (unsigned b = 0u; b < 8u; b++)
+			t->airtime = t->airtime << 8 | framed[4 + 26 + b];
+}
+
+/* A packet's end from `from`: its marker's record ended now, or, where no
+ * marker came (a radio older than markers, or one lost), one that began
+ * and ended now, judged only against what was on the air then. */
+static on_air *air_ended(segment *s, const port *from, const uint8_t *framed)
+{
+	uint64_t now = now_ns();
+	uint8_t  channel[5];
+	on_air  *t;
+
+	air_channel(framed + 4, channel);
+	t = air_sending(s, from, channel);
+	if (t == NULL) {
+		if ((t = air_slot(s, now)) == NULL)
+			return NULL;
+		memset(t, 0, sizeof *t);
+		t->used = 1;
+		t->sender = from;
+		t->start = now;
+		memcpy(t->channel, channel, 5u);
+	}
+	t->end = now;
+	return t;
+}
+
+/* Whether `t`, heard at `dbm` by `to`, is lost there to another packet on
+ * its channel that overlapped it: one `to` itself did not send, which `t`
+ * is not CAPTURE_DB stronger than. */
+static int air_collided(segment *s, on_air *t, const port *to, double dbm)
+{
+	for (unsigned k = 0u; k < MAX_ON_AIR; k++) {
+		on_air *o = &s->on_air[k];
+		double  other;
+
+		if (!o->used || o == t || o->sender == to || memcmp(o->channel, t->channel, 5u) != 0 ||
+		    !(o->start < t->end && t->start < (o->end != 0u ? o->end : UINT64_MAX)))
+			continue;
+		other = air_signal(s, o, to);
+		if (isnan(dbm) || isnan(other) || dbm < other + CAPTURE_DB)
+			return 1;
+	}
+	return 0;
+}
+
 static void cross(segment *s, unsigned at, int direction, const uint8_t *framed, size_t length)
 {
 	port                  *p = s->ports[at];
@@ -700,6 +892,15 @@ static void cross(segment *s, unsigned at, int direction, const uint8_t *framed,
 	uint64_t               now = now_ns();
 	uint8_t                work[4u + MAX_FRAME];
 
+	/* A radio's start marker is the air's to keep, not a frame: nothing
+	 * counts it and no radio is given it, though a capture of what the
+	 * machine sent shows it. A link that is down sends none. */
+	if (direction == HULL_SEGMENT_OUT && air_kind(s, framed, length) == 3u) {
+		capture_frame(s, p, direction, framed, length);
+		if (!(w->impaired && m->down))
+			air_began(s, p, framed, length);
+		return;
+	}
 	w->count.frames++;
 	w->count.bytes += length - 4u;
 	/* What a machine sent, before its link does anything to it. */
@@ -2651,29 +2852,39 @@ static double lora_sensitivity(const uint8_t *f)
 }
 
 /*
- * A frame from port `from` to port `to`, on a LoRa air whose machines are
- * placed (core/places.c), a LoRa packet's (kind 1) or an FSK one's (kind
- * 2): heard at what the distance between them leaves
- * of it, the signal marked in the header -- byte 22 set, byte 23 the dBm,
- * which the radio reports as the packet's RSSI -- and lost, as counted,
- * below the receiver's sensitivity. Anything else crosses as it is.
+ * A frame to port `to` on a LoRa air, a LoRa packet's
+ * (kind 1) or an FSK one's (kind 2), `t` its packet's time on the air.
+ * Where the machines are placed (core/places.c) it is heard at what the
+ * distance between them leaves of it, the signal marked in the header --
+ * byte 22 set, byte 23 the dBm, which the radio reports as the packet's
+ * RSSI -- and lost, as counted, below the receiver's sensitivity; and lost
+ * to a collision, counted so, where another packet overlapped it there
+ * that it is not 6 dB stronger than. Unplaced, it crosses as it is unless
+ * it collided. Anything else crosses as it is.
  */
-static void cross_air(segment *s, unsigned from, unsigned to, const uint8_t *framed, size_t length)
+static void cross_air(segment *s, unsigned to, const uint8_t *framed, size_t length, on_air *t)
 {
 	uint8_t work[4u + MAX_FRAME];
-	double  dbm;
+	way    *in = &s->ports[to]->way[HULL_SEGMENT_IN];
+	double  dbm = NAN;
 
-	if (strncmp(s->key, "lora-", 5u) != 0 || length < 4u + 26u || length > sizeof work ||
-	    framed[4 + 12] != 0x88u || framed[4 + 13] != 0xb5u || (framed[4 + 14] != 1u && framed[4 + 14] != 2u) ||
-	    s->ports[from]->machine[0] == '\0' || s->ports[to]->machine[0] == '\0' ||
-	    hull_places_signal(s->key + 5, s->ports[from]->machine, s->ports[to]->machine,
-	                       (long long)(now_ns() / 1000000u), &dbm) != 0) {
+	if (t == NULL || length > sizeof work) {
 		cross(s, to, HULL_SEGMENT_IN, framed, length);
 		return;
 	}
-	if (dbm < lora_sensitivity(framed + 4)) {
-		s->ports[to]->way[HULL_SEGMENT_IN].count.frames++;
-		s->ports[to]->way[HULL_SEGMENT_IN].count.lost++;
+	dbm = air_signal(s, t, s->ports[to]);
+	if (!isnan(dbm) && dbm < lora_sensitivity(framed + 4)) {
+		in->count.frames++;
+		in->count.lost++;
+		return;
+	}
+	if (air_collided(s, t, s->ports[to], dbm)) {
+		in->count.frames++;
+		in->count.collided++;
+		return;
+	}
+	if (isnan(dbm)) {
+		cross(s, to, HULL_SEGMENT_IN, framed, length);
 		return;
 	}
 	memcpy(work, framed, length);
@@ -2826,9 +3037,16 @@ static void forward_on(segment *s, unsigned from, const uint8_t *framed, size_t 
 		cross(s, (unsigned)to, HULL_SEGMENT_IN, framed, length);
 		return;
 	}
-	for (unsigned i = 0u; i < s->port_count; i++)
-		if (i != from)
-			cross_air(s, from, i, framed, length);
+	{
+		unsigned kind = air_kind(s, framed, length);
+		on_air  *t = kind == 1u || kind == 2u ? air_ended(s, s->ports[from], framed) : NULL;
+
+		for (unsigned i = 0u; i < s->port_count; i++)
+			if (i != from)
+				cross_air(s, i, framed, length, t);
+		if (t != NULL)
+			air_prune(s, now_ns());
+	}
 }
 
 /* The frames `s`'s port `i` holds that are due by `now`, handed on; the
@@ -2889,6 +3107,7 @@ static void add_count(hull_segment_count *to, const hull_segment_count *from)
 	to->passed += from->passed;
 	to->passed_bytes += from->passed_bytes;
 	to->lost += from->lost;
+	to->collided += from->collided;
 	to->duplicated += from->duplicated;
 	to->corrupted += from->corrupted;
 	to->too_big += from->too_big;
@@ -2918,6 +3137,20 @@ static void remove_port(segment *s, unsigned i)
 	if (g < s->gone_count) {
 		add_count(&s->gone[g].way[HULL_SEGMENT_OUT], &s->ports[i]->way[HULL_SEGMENT_OUT].count);
 		add_count(&s->gone[g].way[HULL_SEGMENT_IN], &s->ports[i]->way[HULL_SEGMENT_IN].count);
+	}
+	/* Its packets gone from the air, and what it heard of the others,
+	 * its port's address being free to be another's. */
+	for (unsigned k = 0u; s->on_air != NULL && k < MAX_ON_AIR; k++) {
+		on_air *r = &s->on_air[k];
+
+		if (r->sender == s->ports[i])
+			r->used = 0;
+		for (unsigned h = 0u; h < r->heard_count; h++)
+			if (r->heard_by[h] == s->ports[i]) {
+				r->heard_by[h] = r->heard_by[--r->heard_count];
+				r->dbm[h] = r->dbm[r->heard_count];
+				h--;
+			}
 	}
 	free_port(s->ports[i]);
 	s->ports[i] = s->ports[last];
@@ -3081,6 +3314,7 @@ static void *serve(void *arg)
 			for (unsigned k = 0u; k < MAX_SEGMENTS; k++) {
 				if (segments[k] != NULL && segments[k]->port_count == 0u) {
 					end_capture(segments[k]);
+					free(segments[k]->on_air);
 					free(segments[k]);
 					segments[k] = NULL;
 				}
