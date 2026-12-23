@@ -220,6 +220,16 @@ void start(void)
 		got[4u + length] = '\0';
 		say(got);
 		say("\r\n");
+		out[0] = 0x14;                         /* GetPacketStatus: -RssiPkt/2 dBm */
+		out[1] = out[2] = out[3] = out[4] = 0x00;
+		command(out, in, 5u);
+		say("rssi ");
+		put("0123456789abcdef"[in[2] >> 4]);
+		put("0123456789abcdef"[in[2] & 15u]);
+		say(" snr ");
+		put("0123456789abcdef"[in[3] >> 4]);
+		put("0123456789abcdef"[in[3] & 15u]);
+		say("\r\n");
 		send("pong");
 	}
 }

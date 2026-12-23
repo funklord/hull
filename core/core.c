@@ -5035,7 +5035,10 @@ static void tell_places(const char *name, const char *machine, const char *signa
 	char why[256];
 
 	snprintf(table, sizeof table, "%s", signals);
-	if (send_signals(name, machine, table, why, sizeof why) != 0)
+	/* An air of LoRa radios alone has no WiFi segment to send a table on:
+	 * its frames are weighed as they cross lora-NAME (core/segment.c). */
+	if (send_signals(name, machine, table, why, sizeof why) != 0 &&
+	    strcmp(why, "no machine is on that segment") != 0)
 		fprintf(stderr, "hull core: air %s: %s's table from places not sent: %s\n", name, machine, why);
 }
 

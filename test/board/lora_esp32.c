@@ -226,6 +226,11 @@ void start(void)
 		radio_write(0x12, 0xff);
 		say(got);
 		say("\r\n");
+		say("rssi ");                       /* PacketRssi, -157 + it dBm, and SNR */
+		hex(radio_read(0x1a));
+		say(" snr ");
+		hex(radio_read(0x19));
+		say("\r\n");
 #ifndef FIRST
 		send("pong");
 #endif

@@ -237,6 +237,30 @@ void hull_places_forget(const char *machine)
 			}
 }
 
+/* What `r` hears from `t` on `a` at `now`: the path loss, the link's
+ * shadowing and, where the air fades, a fresh draw. */
+static double heard(air *a, placed *r, placed *t, long long now)
+{
+	double rx, ry, tx, ty, d, dbm;
+
+	next_leg(r, now);
+	next_leg(t, now);
+	where(r, now, &rx, &ry);
+	where(t, now, &tx, &ty);
+	d = hypot(tx - rx, ty - ry);
+	dbm = t->tx_dbm - (a->loss_db + 10.0 * a->exponent * log10(d < 1.0 ? 1.0 : d));
+	if (a->shadow_db > 0.0) {
+		unsigned long long link = hash_name(r->machine) ^ hash_name(t->machine);
+
+		dbm += a->shadow_db * normal(a->seed ^ link, a->seed ^ link ^ 0x5bd1e995ull);
+	}
+	if (a->fading_db > 0.0) {
+		a->state = mix(a->state);
+		dbm += a->fading_db * normal(a->state, a->state ^ 0x2545f4914f6cdd1dull);
+	}
+	return dbm;
+}
+
 long hull_places_step(long long now_ms, void (*tell)(const char *air, const char *rx, const char *signals))
 {
 	int moving = 0;
@@ -255,24 +279,12 @@ long hull_places_step(long long now_ms, void (*tell)(const char *air, const char
 				moving = 1;
 			table[0] = '\0';
 			for (unsigned t = 0u; t < a->count; t++) {
-				double tx, ty, d, dbm;
+				double dbm;
 
 				if (t == r)
 					continue;
-				next_leg(&a->at[t], now_ms);
-				where(&a->at[t], now_ms, &tx, &ty);
-				d = hypot(tx - rx, ty - ry);
-				dbm = a->at[t].tx_dbm - (a->loss_db + 10.0 * a->exponent * log10(d < 1.0 ? 1.0 : d));
 				/* The link's own, the same whichever way, and this step's. */
-				if (a->shadow_db > 0.0) {
-					unsigned long long link = hash_name(a->at[r].machine) ^ hash_name(a->at[t].machine);
-
-					dbm += a->shadow_db * normal(a->seed ^ link, a->seed ^ link ^ 0x5bd1e995ull);
-				}
-				if (a->fading_db > 0.0) {
-					a->state = mix(a->state);
-					dbm += a->fading_db * normal(a->state, a->state ^ 0x2545f4914f6cdd1dull);
-				}
+				dbm = heard(a, &a->at[r], &a->at[t], now_ms);
 				dbm = dbm < -127.0 ? -127.0 : dbm > 0.0 ? 0.0 : dbm;
 				if (at + 80u < sizeof table)
 					at += (size_t)snprintf(table + at, sizeof table - at, "%s%s=%d", at != 0u ? " " : "",
@@ -285,4 +297,16 @@ long hull_places_step(long long now_ms, void (*tell)(const char *air, const char
 		}
 	}
 	return moving ? STEP_MS : -1;
+}
+
+int hull_places_signal(const char *name, const char *tx, const char *rx, long long now_ms, double *dbm)
+{
+	air    *a = find_air(name, 0);
+	placed *t = find_placed(a, tx);
+	placed *r = find_placed(a, rx);
+
+	if (t == NULL || r == NULL)
+		return -1;
+	*dbm = heard(a, r, t, now_ms);
+	return 0;
 }

@@ -16332,10 +16332,10 @@ index 59d428f..96bb08c 100644
      default:
 diff --git a/hw/misc/sx126x.c b/hw/misc/sx126x.c
 new file mode 100644
-index 0000000..d417881
+index 0000000..e6e0d33
 --- /dev/null
 +++ b/hw/misc/sx126x.c
-@@ -0,0 +1,499 @@
+@@ -0,0 +1,518 @@
 +/*
 + * Semtech SX1261/SX1262 LoRa transceiver, as hull's Heltec WiFi LoRa 32
 + * V3 carries one: its SPI command set in LoRa mode, its data buffer and
@@ -16401,6 +16401,9 @@ index 0000000..d417881
 +    uint8_t tx_base, rx_base;
 +    uint16_t irq, irq_mask, dio1_mask;
 +    uint8_t rx_length, rx_start;
++    /* The last packet's GetPacketStatus: -RSSI*2, and its SNR in quarter dB. */
++    uint8_t pkt_rssi;
++    int8_t pkt_snr;
 +    uint8_t buffer[256];
 +    uint8_t reg[0x1000];
 +    bool single_rx;               /* SetRx with a timeout: one packet, then standby */
@@ -16549,6 +16552,20 @@ index 0000000..d417881
 +    }
 +    s->rx_start = s->rx_base;
 +    s->rx_length = length;
++    /* Placed by hull's core: what is heard, header byte 22 set and 23 the
++     * dBm; the SNR against the band's noise (sx127x.c). Else -60 dBm, 10 dB. */
++    s->pkt_rssi = 120;
++    s->pkt_snr = 40;
++    if (f[22] == 1) {
++        static const double band_khz[10] = { 7.8, 10.4, 15.6, 20.8, 31.25, 41.7, 62.5, 125, 250, 500 };
++        int dbm = (int8_t)f[23];
++        unsigned bw = (f[18] >> 4) < 10 ? (f[18] >> 4) : 7;
++        double snr = dbm - (-174.0 + 10.0 * log10(band_khz[bw] * 1000.0) + 6.0);
++
++        snr = snr > 10.0 ? 10.0 : snr < -32.0 ? -32.0 : snr;
++        s->pkt_rssi = (uint8_t)(-dbm * 2 > 255 ? 255 : -dbm * 2);
++        s->pkt_snr = (int8_t)lround(snr * 4.0);
++    }
 +    if (s->single_rx) {
 +        s->mode = MODE_STBY_RC;
 +    }
@@ -16698,8 +16715,8 @@ index 0000000..d417881
 +        return n == 1 ? status_byte(s) : n == 2 ? s->irq >> 8 : s->irq & 0xff;
 +    case 0x13:   /* GetRxBufferStatus */
 +        return n == 1 ? status_byte(s) : n == 2 ? s->rx_length : s->rx_start;
-+    case 0x14:   /* GetPacketStatus: RSSI -60 dBm, SNR 10 dB */
-+        return n == 1 ? status_byte(s) : n == 3 ? 40 : 120;
++    case 0x14:   /* GetPacketStatus: RssiPkt, SnrPkt, SignalRssiPkt */
++        return n == 1 ? status_byte(s) : n == 3 ? (uint8_t)s->pkt_snr : s->pkt_rssi;
 +    case 0x15:   /* GetRssiInst */
 +        return n == 1 ? status_byte(s) : 200;
 +    case 0x11:   /* GetPacketType */
@@ -16754,6 +16771,8 @@ index 0000000..d417881
 +    s->packet_type = 0;
 +    s->rf = 0;
 +    s->sf = 7;
++    s->pkt_rssi = 120;          /* -60 dBm and 10 dB until a packet says */
++    s->pkt_snr = 40;
 +    s->bw = 0x04;
 +    s->cr = 1;
 +    s->ldro = 0;
@@ -16837,10 +16856,10 @@ index 0000000..d417881
 +type_init(sx126x_register_types)
 diff --git a/hw/misc/sx127x.c b/hw/misc/sx127x.c
 new file mode 100644
-index 0000000..6c31fb6
+index 0000000..77482f9
 --- /dev/null
 +++ b/hw/misc/sx127x.c
-@@ -0,0 +1,473 @@
+@@ -0,0 +1,488 @@
 +/*
 + * Semtech SX1276/77/78/79 LoRa transceiver, as hull's ESP32 boards carry
 + * it (a Heltec WiFi LoRa 32, a TTGO LoRa32): its SPI register file and
@@ -16851,8 +16870,11 @@ index 0000000..6c31fb6
 + * broadcast address of type 0x88b5, so that a switch that carries a
 + * stream netdev's frames carries radios too. A packet is heard by every
 + * other radio on that air in a receive mode on the same frequency,
-+ * spreading factor, bandwidth, sync word and IQ polarity -- no range, no
-+ * collisions, no loss, a fixed RSSI and SNR. Its time on air is kept: the
++ * spreading factor, bandwidth, sync word and IQ polarity -- no collisions,
++ * and range where hull's core places the radios' machines: it drops a
++ * packet below the receiver's sensitivity and marks the rest with what is
++ * heard (header byte 22 set, 23 the dBm), which is the packet's RSSI, its
++ * SNR against the band's noise; unmarked, -60 dBm and 10 dB. Its time on air is kept: the
 + * sender's TxDone comes when the packet would have ended, and the packet
 + * is sent then.
 + *
@@ -17225,6 +17247,18 @@ index 0000000..6c31fb6
 +    s->reg[REG_RX_NB_BYTES] = length;
 +    s->reg[REG_PKT_SNR] = 40;                   /* 10 dB, in quarters */
 +    s->reg[REG_PKT_RSSI] = 97;                  /* -60 dBm on the HF port */
++    if (f[22] == 1) {
++        /* Placed: what is heard, -157 + PktRssi on the HF port; the SNR
++         * against -174 dBm/Hz over the band, with a 6 dB noise figure. */
++        int dbm = (int8_t)f[23];
++        static const double band_khz[10] = { 7.8, 10.4, 15.6, 20.8, 31.25, 41.7, 62.5, 125, 250, 500 };
++        unsigned bw = (f[18] >> 4) < 10 ? (f[18] >> 4) : 7;
++        double snr = dbm - (-174.0 + 10.0 * log10(band_khz[bw] * 1000.0) + 6.0);
++
++        snr = snr > 10.0 ? 10.0 : snr < -32.0 ? -32.0 : snr;
++        s->reg[REG_PKT_RSSI] = (uint8_t)(dbm + 157 < 0 ? 0 : dbm + 157);
++        s->reg[REG_PKT_SNR] = (uint8_t)(int8_t)lround(snr * 4.0);
++    }
 +    if (mode == MODE_RX_SINGLE) {
 +        s->reg[REG_OP_MODE] = (s->reg[REG_OP_MODE] & ~MODE_MASK) | MODE_STDBY;
 +    }

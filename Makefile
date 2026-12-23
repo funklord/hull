@@ -1372,10 +1372,10 @@ $(BUILD_DIR)/test/runtime_test: $(TEST_RUNTIME_OBJS) $(BUILD_DIR)/cli/runtime.o
 $(BUILD_DIR)/test/places_test: $(TEST_PLACES_OBJS) $(BUILD_DIR)/core/places.o
 	$(CC) $(HOST_CFLAGS) -o $@ $^ -lm
 
-$(BUILD_DIR)/test/segment_test: $(TEST_SEGMENT_OBJS) $(BUILD_DIR)/core/segment.o \
+$(BUILD_DIR)/test/segment_test: $(TEST_SEGMENT_OBJS) $(BUILD_DIR)/core/segment.o $(BUILD_DIR)/core/places.o \
                                 $(GEN_DIR)/frame.o $(GEN_DIR)/frame_derived.o \
                                 $(BUILD_DIR)/situ/situ.o
-	$(CC) $(HOST_CFLAGS) -o $@ $^ -pthread
+	$(CC) $(HOST_CFLAGS) -o $@ $^ -pthread -lm
 
 $(BUILD_DIR)/test/audio_log_test: $(TEST_AUDIO_OBJS) $(BUILD_DIR)/engine/audio_log.o
 	$(CC) $(HOST_CFLAGS) -o $@ $^ -pthread -lm

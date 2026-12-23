@@ -23,6 +23,7 @@
 #include <time.h>
 #include <unistd.h>
 
+#include "places.h"
 #include "segment.h"
 
 static unsigned cases;
@@ -2138,6 +2139,60 @@ int main(void)
 		cases++;
 		if (hull_segment_inject("void", NULL, NULL, 0u, 1, 20u, 1u, 0u, 0u, why, sizeof why) == 0)
 			fail("an inject with no machine", "was taken");
+	}
+	/* A LoRa air whose machines are placed (core/places.c): a radio's
+	 * frame, type 0x88b5, SF7 at 125 kHz, heard 100 m off at 20 dBm less
+	 * 40 dB and 30 dB a decade, -80, marked in bytes 22 and 23; 20 km off
+	 * below the SF7 receiver's -123, lost and counted so. Unplaced, and on
+	 * any other segment, a frame crosses as it is. */
+	{
+		int     tx = port_of("lora-yard", "tx");
+		int     near = port_of("lora-yard", "near");
+		int     far = port_of("lora-yard", "far");
+		int     loose = port_of("lora-yard", "loose");
+		uint8_t radio[26 + 4];
+		uint8_t got[64];
+		size_t  n;
+		char    why[256] = "";
+
+		memset(radio, 0, sizeof radio);
+		memset(radio, 0xff, 6u);
+		radio[6] = 0x02;
+		radio[11] = 1u;
+		radio[12] = 0x88u;
+		radio[13] = 0xb5u;
+		radio[14] = 1u;
+		radio[18] = 0x72u;          /* 125 kHz, 4/5 */
+		radio[19] = 0x74u;          /* SF7 */
+		radio[20] = 0x12u;
+		radio[25] = 4u;
+		memcpy(radio + 26, "ping", 4u);
+		if (hull_places_set("yard", "tx", 0.0, 0.0, 20.0, why, sizeof why) != 0 ||
+		    hull_places_set("yard", "near", 100.0, 0.0, 20.0, why, sizeof why) != 0 ||
+		    hull_places_set("yard", "far", 20000.0, 0.0, 20.0, why, sizeof why) != 0)
+			fail("placing the radios", why);
+		send_raw(tx, radio, sizeof radio);
+		cases++;
+		n = next_raw(near, got, sizeof got, 2000);
+		if (n != sizeof radio || got[22] != 1u || (int8_t)got[23] != -80 || memcmp(got + 26, "ping", 4u) != 0)
+			fail("a radio 100 m off", "did not hear the ping at -80 dBm, marked");
+		cases++;
+		if (next_raw(far, got, sizeof got, 300) != 0u)
+			fail("a radio 20 km off", "heard an SF7 ping below -123 dBm");
+		cases++;
+		if (counted("lora-yard", "far", HULL_SEGMENT_IN).lost != 1u)
+			fail("a radio 20 km off", "its lost ping was not counted");
+		cases++;
+		n = next_raw(loose, got, sizeof got, 2000);
+		if (n != sizeof radio || got[22] != 0u)
+			fail("a radio not placed", "did not hear the ping as it was sent");
+		hull_places_forget("tx");
+		hull_places_forget("near");
+		hull_places_forget("far");
+		close(tx);
+		close(near);
+		close(far);
+		close(loose);
 	}
 	printf("segment: %u cases, %u failed\n", cases, failures);
 	return failures != 0;

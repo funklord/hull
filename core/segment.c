@@ -31,6 +31,7 @@
 #include <fcntl.h>
 #include <poll.h>
 #include <pthread.h>
+#include <math.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -47,6 +48,7 @@
 #include <unistd.h>
 
 #include "frame_build.h"
+#include "places.h"
 #include "segment.h"
 
 #define MAX_SEGMENTS 64u
@@ -2609,6 +2611,55 @@ void hull_segment_on_magic(void (*hook)(const unsigned char mac[6]))
 	magic_hook = hook;
 }
 
+/* A LoRa radio's sensitivity, dBm, by its spreading factor and bandwidth
+ * as the frame carries them (sx127x.c's ModemConfig nibbles): Semtech's
+ * SX1276 table at 125 kHz, 3 dB less for each doubling of the band. */
+static double lora_sensitivity(const uint8_t *f)
+{
+	static const double at_125k[13] = { 0, 0, 0, 0, 0, 0, -118, -123, -126, -129, -132, -134.5, -137 };
+	unsigned sf = f[19] >> 4;
+	unsigned bw = f[18] >> 4;    /* 7 125 kHz, 8 250, 9 500; below, narrower */
+
+	if (sf < 6u || sf > 12u)
+		sf = 7u;
+	return at_125k[sf] + 3.0 * ((double)bw - 7.0);
+}
+
+/*
+ * A frame from port `from` to port `to`, on a LoRa air whose machines are
+ * placed (core/places.c): heard at what the distance between them leaves
+ * of it, the signal marked in the header -- byte 22 set, byte 23 the dBm,
+ * which the radio reports as the packet's RSSI -- and lost, as counted,
+ * below the receiver's sensitivity. Anything else crosses as it is.
+ */
+static void cross_air(segment *s, unsigned from, unsigned to, const uint8_t *framed, size_t length)
+{
+	uint8_t work[4u + MAX_FRAME];
+	double  dbm;
+
+	if (strncmp(s->key, "lora-", 5u) != 0 || length < 4u + 26u || length > sizeof work ||
+	    framed[4 + 12] != 0x88u || framed[4 + 13] != 0xb5u || framed[4 + 14] != 1u ||
+	    s->ports[from]->machine[0] == '\0' || s->ports[to]->machine[0] == '\0' ||
+	    hull_places_signal(s->key + 5, s->ports[from]->machine, s->ports[to]->machine,
+	                       (long long)(now_ns() / 1000000u), &dbm) != 0) {
+		cross(s, to, HULL_SEGMENT_IN, framed, length);
+		return;
+	}
+	if (dbm < lora_sensitivity(framed + 4)) {
+		s->ports[to]->way[HULL_SEGMENT_IN].count.frames++;
+		s->ports[to]->way[HULL_SEGMENT_IN].count.lost++;
+		return;
+	}
+	memcpy(work, framed, length);
+	work[4 + 22] = 1u;
+	{
+		long rounded = lround(dbm);
+
+		work[4 + 23] = (uint8_t)(int8_t)(rounded > 0 ? 0 : rounded < -128 ? -128 : rounded);
+	}
+	cross(s, to, HULL_SEGMENT_IN, work, length);
+}
+
 static void forward(segment *s, unsigned from, const uint8_t *framed, size_t length)
 {
 	int to;
@@ -2642,7 +2693,7 @@ static void forward(segment *s, unsigned from, const uint8_t *framed, size_t len
 	}
 	for (unsigned i = 0u; i < s->port_count; i++)
 		if (i != from)
-			cross(s, i, HULL_SEGMENT_IN, framed, length);
+			cross_air(s, from, i, framed, length);
 }
 
 /* The frames `s`'s port `i` holds that are due by `now`, handed on; the

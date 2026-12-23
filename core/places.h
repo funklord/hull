@@ -24,6 +24,11 @@ int hull_places_move(const char *air, const char *machine, const double *legs, u
 int hull_places_model(const char *air, double exponent, double loss_db, double shadow_db, double fading_db,
                       unsigned long long seed, char *why, unsigned cap);
 
+/* What `rx` hears from `tx` on air `air` at `now_ms`, both placed there,
+ * into `dbm`: 0, or -1 where either is not placed. A LoRa air's frames are
+ * weighed by it as they go (core/segment.c). */
+int hull_places_signal(const char *air, const char *tx, const char *rx, long long now_ms, double *dbm);
+
 /* `machine` gone from every air, as it has ended. */
 void hull_places_forget(const char *machine);
 

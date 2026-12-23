@@ -707,6 +707,54 @@ if [ -n "${LORA_FW:-}" ] && [ -n "${LORA_QEMU:-}" ] && [ -n "${esp:-}" ] && [ -L
 	cases=$((cases + 1))
 	grep -q 'lv | radio SX1261' "$root/lora.out" && grep -q 'lv | got ping' "$root/lora.out" ||
 		fail "a Heltec V3 did not read its SX1262 and hear the SX1276's ping" "$(cat "$root/lora.out")"
+	# Placed on their air (hull air NAME place, section 8.2), the radios
+	# hear by distance: 100 m apart at 20 dBm, -80 dBm (PacketRssi 0x4d) by
+	# log-distance loss, the SNR held at 10 dB (0x28); a Heltec V3's SX1262
+	# 1 km off, -110 (RssiPkt 0xdc), 7 dB over the band's noise (0x1c); 20 km
+	# apart, below an SF7 receiver's -123, the ping lost, as the air counts
+	# it. Placed as soon as all run, before the first's ping three seconds on.
+	ranged() { # DISTANCE V3_DISTANCE WAITS
+		printf '(machines\n  (lc (backend pc) (source "image:./la.fw") (tuning (pc (machine heltec-wifi-lora-32) (lora "range"))))\n  (ld (backend pc) (source "image:./lb.fw") (tuning (pc (machine ttgo-lora32) (lora "range"))))\n  (le (backend pc) (source "image:./lv.fw") (tuning (pc (machine heltec-wifi-lora-32-v3) (lora "range")))))\n' \
+			> "$root/range.conf"
+		(cd "$root" && XDG_RUNTIME_DIR=$root/run-lora HULL_ESP_LORA_QEMU=$LORA_QEMU \
+			exec timeout -k 2 60 "$hull" run -f "$root/range.conf" > "$root/range.out" 2>&1) &
+		runner=$!
+		tries=0
+		until { XDG_RUNTIME_DIR=$root/run-lora "$hull" air range place lc 0 0 &&
+		        XDG_RUNTIME_DIR=$root/run-lora "$hull" air range place ld "$1" 0 &&
+		        XDG_RUNTIME_DIR=$root/run-lora "$hull" air range place le 0 "$2"; } > "$root/place.out" 2>&1 ||
+		      [ "$tries" -ge 150 ]; do
+			tries=$((tries + 1))
+			sleep 0.1
+		done
+		placed_early=no
+		grep -q 'l[de] | got ping' "$root/range.out" && placed_early=late
+		tries=0
+		until [ "$(grep -c 'lc | got pong' "$root/range.out" 2> /dev/null)" -ge 2 ] || [ "$tries" -ge "$3" ]; do
+			tries=$((tries + 1))
+			sleep 0.5
+		done
+		XDG_RUNTIME_DIR=$root/run-lora timeout 10 "$hull" segment lora-range > "$root/range.counts" 2>&1
+		XDG_RUNTIME_DIR=$root/run-lora timeout 30 "$hull" stop lc > /dev/null 2>&1
+		XDG_RUNTIME_DIR=$root/run-lora timeout 30 "$hull" stop ld > /dev/null 2>&1
+		XDG_RUNTIME_DIR=$root/run-lora timeout 30 "$hull" stop le > /dev/null 2>&1
+		wait "$runner"
+	}
+	ranged 100 1000 60
+	cases=$((cases + 1))
+	[ "$placed_early" = no ] && grep -q 'ld | rssi 4d snr 28' "$root/range.out" && grep -q 'lc | rssi 4d snr 28' "$root/range.out" ||
+		fail "100 m apart, the radios did not hear each other at -80 dBm and 10 dB" \
+			"placed: $placed_early $(cat "$root/place.out" "$root/range.out")"
+	cases=$((cases + 1))
+	grep -q 'le | rssi dc snr 1c' "$root/range.out" ||
+		fail "1 km off, a Heltec V3's SX1262 did not hear the ping at -110 dBm and 7 dB" \
+			"placed: $placed_early $(cat "$root/place.out" "$root/range.out")"
+	ranged 20000 20000 20
+	cases=$((cases + 1))
+	[ "$placed_early" = no ] && grep -q 'lc | listening' "$root/range.out" && ! grep -q 'l[de] | got ping' "$root/range.out" &&
+		grep -Eq '^ld +in .* lost=[1-9]' "$root/range.counts" ||
+		fail "20 km apart, the ping was heard, or not counted lost" \
+			"placed: $placed_early $(cat "$root/place.out" "$root/range.out" "$root/range.counts")"
 	printf '(machine (backend pc) (source "image:./la.fw") (tuning (pc (machine heltec-wifi-lora-32) (lora "field"))))\n' \
 		> "$root/noqemu.conf"
 	cases=$((cases + 1))
