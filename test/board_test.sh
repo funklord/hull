@@ -160,6 +160,45 @@ $(tail -5 "$root/$1.out")"
 	done
 }
 
+# signed IMAGE: an ESP32's secure boot v2, its ROM's own: MicroPython's
+# IMAGE, from the bootloader's place, its bootloader signed by the key
+# whose digest BLOCK2 holds, starts; signed by another, or not at all, the
+# ROM refuses it; with ABS_DONE_1 not burned, the other's starts too.
+signed() {
+	mkdir -p "$root/sb"
+	if ! timeout 300 python3 -I "$(cd "$(dirname "$0")" && pwd)/board/mp_signed.py" make "$1" "$root/sb"; then
+		printf 'board: no espsecure: secure boot v2 not tried\n'
+		return
+	fi
+	said=""
+	for board in good wrong plain off; do
+		printf '(machine (backend pc) (hostname "sb%s") (mutable direct) (source "image:./%s.flash") (tuning (pc (machine esp32-devkitc) (efuse "%s.efuse"))))\n' \
+			"$board" "$board" "$board" > "$root/sb/$board.conf"
+		(cd "$root/sb" && XDG_RUNTIME_DIR=$root/run-lora HULL_ESP_LORA_QEMU=$LORA_QEMU \
+			exec timeout -k 2 90 "$hull" run -f "$root/sb/$board.conf" > "$root/sb/$board.out" 2>&1) &
+		runner=$!
+		tries=0
+		until grep -aq 'MicroPython v\|verification failed' "$root/sb/$board.out" 2> /dev/null || [ "$tries" -ge 120 ]; do
+			tries=$((tries + 1))
+			sleep 0.5
+		done
+		XDG_RUNTIME_DIR=$root/run-lora timeout 30 "$hull" stop "sb$board" > /dev/null 2>&1
+		wait "$runner"
+		if grep -aq 'MicroPython v' "$root/sb/$board.out"; then
+			said="$said $board started"
+		elif grep -aq 'verification failed' "$root/sb/$board.out"; then
+			said="$said $board refused"
+		else
+			said="$said $board neither"
+		fi
+	done
+	cases=$((cases + 1))
+	[ "$said" = " good started wrong refused plain refused off started" ] ||
+		fail "an ESP32's secure boot v2: a bootloader signed by its key alone starts" "$said
+$(tail -5 "$root/sb/wrong.out")"
+	rm -rf -- "${root:?}/sb"
+}
+
 # renews NAME MACHINE FIRMWARE: MicroPython on a WPA2 network whose group's key
 # is another every 3 seconds, which its driver takes, twice, and is on still.
 renews() {
@@ -829,6 +868,7 @@ open(sys.argv[2], "wb").write(img + b"\xff" * (4 * 1024 * 1024 - len(img)))' "$m
 			fail "an ESP32 running MicroPython did not join the WiFi and get an address" "$said"
 		joins_wpa mpw heltec-wifi-lora-32 mp.fw
 		encrypted mpx esp32-devkitc mp.fw esp32
+		signed "$mp"
 		reads_buses mpb2 esp32-devkitc mp.fw 21 22 25,26
 		# Its flash damaged from power-on, (flash (worn 610) (flips 600x4)):
 		# the zeroed sector 600 comes up with four bits set, the worn 610's
