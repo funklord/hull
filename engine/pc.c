@@ -226,6 +226,8 @@ struct hull_machine {
 	char           *smc;            /* (tuning (pc (smc PATH))): the file holding Apple's SMC key */
 	char            osk[65];        /* and the key, read from it as the machine starts */
 	int             lora_fd;        /* the air's port on the core's switch */
+	char           *wifi_air;       /* (tuning (pc (wifi (air NAME)))): the WiFi's air, or NULL */
+	int             wifi_air_fd;    /* its port on the core's switch, segment air-NAME */
 	unsigned        segment_count;
 	char           *display;        /* the run's X display, or NULL */
 	char           *xauthority;
@@ -535,6 +537,7 @@ static void release(hull_machine *m)
 	free(m->firmware);
 	free(m->nic);
 	free(m->lora);
+	free(m->wifi_air);
 	free(m->nand_image);
 	free(m->stop_says);
 	free(m->kernel);
@@ -547,6 +550,8 @@ static void release(hull_machine *m)
 	free(m->smc);
 	if (m->lora_fd >= 0)
 		close(m->lora_fd);
+	if (m->wifi_air_fd >= 0)
+		close(m->wifi_air_fd);
 	hull_hostdev_unclaim(m);
 	free(m->box_machine);
 	free(m->box_cpu);
@@ -2560,10 +2565,17 @@ static const char *read_plan(hull_machine *m, const hull_sexpr_doc *doc,
 					m->wifi_password = hull_access_value(doc, &wifi, "password");
 					m->station_password = hull_access_value(doc, &wifi, "station_password");
 					m->wifi_security = hull_access_value(doc, &wifi, "security");
+					m->wifi_air      = hull_access_value(doc, &wifi, "air");
+					/* On an air the access points are the air's: none of
+					 * qemu's own to name or key. */
+					if (m->wifi_air != NULL && (m->wifi_ssid != NULL || m->wifi_password != NULL ||
+					                            m->station_password != NULL || m->wifi_security != NULL))
+						return "(wifi (air NAME)) joins the access points on the air: no (ssid ...), (password ...) "
+						       "or (security ...) of an access point in qemu beside it";
 					if (m->wifi_security != NULL && strcmp(m->wifi_security, "wpa2") != 0 &&
 					    m->wifi_password == NULL)
 						return "(wifi (security wpa3|transition)) is of a network with a (password ...)";
-					m->wifi_given    = 1;
+					m->wifi_given    = m->wifi_air == NULL;
 					{
 						char *rekey = hull_access_value(doc, &wifi, "rekey");
 
@@ -2594,6 +2606,18 @@ static const char *read_plan(hull_machine *m, const hull_sexpr_doc *doc,
 			if ((wrong = read_firmware(m, doc, &pc)) != NULL || (wrong = read_i2c(m, doc, &pc)) != NULL)
 				return wrong;
 		}
+	}
+	/* The WiFi on an air: lcgamboa's MAC of an ESP32 or a C3, hull's air
+	 * its one network. */
+	if (m->wifi_air != NULL) {
+		const board *b = board_named(m->machine_type);
+
+		if (b == NULL || b->chip == NULL || (strcmp(b->chip, "esp32") != 0 && strcmp(b->chip, "esp32c3") != 0))
+			return "(wifi (air NAME)) is the WiFi of an ESP32 or an ESP32-C3 on an air";
+		if (strlen(m->wifi_air) > 60u || strchr(m->wifi_air, '/') != NULL)
+			return "a WiFi air's name is at most 60 characters and has no /";
+		if (m->network || m->segment_count != 0u || m->port_count != 0u)
+			return "(wifi (air NAME)) is the board's network: no (network nat), segments or ports beside it";
 	}
 	if (m->wifi_given && !esp_wifi_chip(board_named(m->machine_type)))
 		return "(wifi ...) is the access point beside the WiFi of an ESP32, C3, C6, S3 or ESP8266, and this has none";
@@ -2939,6 +2963,37 @@ static void exec_board(const hull_machine *m, const board *b)
 		}
 		argv[n++] = "-chardev";
 		argv[n++] = air;
+	}
+	/* The WiFi on an air (section 8.2): its MAC's frames on the core's
+	 * segment air-NAME, by a chardev, as the agent's radios' go, under the
+	 * address the core's tables name it by -- its plan's address, the
+	 * segment, and its place after the plan's segments, as a vm's air NIC
+	 * is drawn. Its NIC is on a hub of its own, for the MAC to be made:
+	 * no access point in qemu, and no NAT. */
+	if (m->wifi_air != NULL) {
+		static __thread char air_dev[48];
+		static __thread char air_nic[96];
+		static __thread char air_mac[96];
+		char                 segment[80];
+		unsigned char        mac[6];
+		int                  fd = fcntl(m->wifi_air_fd, F_DUPFD, 3);
+
+		if (fd < 0)
+			return;
+		snprintf(segment, sizeof segment, "air-%s", m->wifi_air);
+		hull_access_segment_mac(m->address, segment, m->segment_count, mac);
+		snprintf(air_dev, sizeof air_dev, "socket,id=wifiair,fd=%d", fd);
+		snprintf(air_mac, sizeof air_mac, "driver=esp32_wifi,property=air-nic,"
+		         "value=%02x:%02x:%02x:%02x:%02x:%02x", mac[0], mac[1], mac[2], mac[3], mac[4], mac[5]);
+		snprintf(air_nic, sizeof air_nic, "hubport,id=wifi,hubid=0,model=%s", wifi_model);
+		argv[n++] = "-chardev";
+		argv[n++] = air_dev;
+		argv[n++] = "-global";
+		argv[n++] = "driver=esp32_wifi,property=air,value=wifiair";
+		argv[n++] = "-global";
+		argv[n++] = air_mac;
+		argv[n++] = "-nic";
+		argv[n++] = air_nic;
 	}
 	/* Its flash written as well as read, and an Arduino's parts, where
 	 * hull's build is here. */
@@ -4427,6 +4482,10 @@ static int launch(hull_machine *m)
 		close(m->lora_fd);
 		m->lora_fd = -1;
 	}
+	if (m->wifi_air_fd >= 0) {
+		close(m->wifi_air_fd);
+		m->wifi_air_fd = -1;
+	}
 	if (m->local_display)
 		hull_display_link(run_file(m, "display.qmp"), m->address, m->display_link,
 		                  sizeof m->display_link);
@@ -4735,6 +4794,7 @@ static hull_status create(hull_core *core, hull_buf plan, int box, hull_machine 
 	m->input = -1;
 	m->monitor = -1;
 	m->lora_fd = -1;
+	m->wifi_air_fd = -1;
 	m->icount = -1;
 	m->stop_byte = -1;
 	m->serial2 = -1;
@@ -4790,6 +4850,17 @@ static hull_status pc_start(hull_core *core, hull_machine *m, hull_error *error)
 			return fail(error, HULL_ERR_RUNTIME, "the core has no switch for a LoRa air");
 		snprintf(key, sizeof key, "lora-%s", m->lora);
 		if ((m->lora_fd = host->segment(m->core, key, detail, sizeof detail)) < 0)
+			return fail(error, HULL_ERR_RUNTIME, detail);
+	}
+	if (m->wifi_air != NULL) {
+		static char detail[256];
+		char        key[80];
+
+		if (host->struct_size < offsetof(hull_host_ops, segment) + sizeof host->segment ||
+		    host->segment == NULL)
+			return fail(error, HULL_ERR_RUNTIME, "the core has no switch for a WiFi air");
+		snprintf(key, sizeof key, "air-%s", m->wifi_air);
+		if ((m->wifi_air_fd = host->segment(m->core, key, detail, sizeof detail)) < 0)
 			return fail(error, HULL_ERR_RUNTIME, detail);
 	}
 	if (pthread_create(&m->reader, NULL, run_machine, m) != 0)
@@ -6799,8 +6870,9 @@ static const hull_cap_entry entries[] = {
 	  "and the EEPROM begins erased each run", NULL },
 	{ "pc.wifi",        HULL_SUP_EMULATED,
 	  "an access point inside the emulator beside the WiFi of an ESP32, C3, C6, S3 or ESP8266, open or WPA2, on the "
-	  "machine's network, and an ESP32's or C3's WPA3 by SAE (security wpa3 or transition); nothing is sent by "
-	  "radio, and frames are not encrypted", NULL },
+	  "machine's network, and an ESP32's or C3's WPA3 by SAE (security wpa3 or transition), frames not "
+	  "encrypted; or (air NAME), an ESP32's or C3's station on a hull air with the vms' radios, joining their "
+	  "open access points by its frames, CCMP not yet", NULL },
 	{ "pc.lora.path", HULL_SUP_EMULATED,
 	  "an SX1276 LoRa radio on a Heltec WiFi LoRa 32, a TTGO LoRa32 or a LilyGO T3-S3, or an SX1262 "
 	  "on a Heltec V3, on the named air with every other radio on it: heard by the distance where "

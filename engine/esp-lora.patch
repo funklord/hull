@@ -9131,10 +9131,10 @@ index 0000000..3db0f03
 +#endif
 diff --git a/hw/misc/esp32_wifi.c b/hw/misc/esp32_wifi.c
 new file mode 100644
-index 0000000..e5b370b
+index 0000000..1002cfd
 --- /dev/null
 +++ b/hw/misc/esp32_wifi.c
-@@ -0,0 +1,461 @@
+@@ -0,0 +1,467 @@
 +#include "qemu/osdep.h"
 +#include "qemu/log.h"
 +#include "qemu/error-report.h"
@@ -9446,7 +9446,11 @@ index 0000000..e5b370b
 +                frame.frame_length=item.length;
 +                frame.next_frame=0;
 +                Esp32_WLAN_handle_frame(s, &frame);
-+                set_interrupt(s,0x80);
++                /* On an air the frame is done when its ACK has come or
++                 * would have: Esp32_WLAN_frame_delivered() says so. */
++                if (!Esp32_WLAN_on_air(s)) {
++                    set_interrupt(s,0x80);
++                }
 +            }
 +    }
 +    s->mem[addr/4]=value;
@@ -9476,7 +9480,7 @@ index 0000000..e5b370b
 +    memset(header,0,sizeof(wifi_pkt_rx_ctrl_t)+length);
 +    wifi_pkt_rx_ctrl_t *pkt=(wifi_pkt_rx_ctrl_t *)header;
 +    *pkt=(wifi_pkt_rx_ctrl_t){
-+        .rssi=(signal_strength+(rand()%10)+96),
++        .rssi=(signal_strength+(Esp32_WLAN_on_air(s) ? 0 : rand()%10)+96),
 +        .rate=11,
 +        .sig_len=length,
 +        .sig_len_copy=length,
@@ -9559,6 +9563,8 @@ index 0000000..e5b370b
 +}
 +static Property esp32_wifi_properties[] = {
 +    DEFINE_NIC_PROPERTIES(Esp32WifiState, conf),
++    DEFINE_PROP_CHR("air", Esp32WifiState, air),
++    DEFINE_PROP_STRING("air-nic", Esp32WifiState, air_nic),
 +    DEFINE_PROP_END_OF_LIST(),
 +};
 +
@@ -9598,10 +9604,10 @@ index 0000000..e5b370b
 +type_init(esp32_wifi_register_types)
 diff --git a/hw/misc/esp32_wifi_ap.c b/hw/misc/esp32_wifi_ap.c
 new file mode 100644
-index 0000000..05b72dd
+index 0000000..6db0f6f
 --- /dev/null
 +++ b/hw/misc/esp32_wifi_ap.c
-@@ -0,0 +1,1287 @@
+@@ -0,0 +1,1565 @@
 +/**
 + * QEMU WLAN access point emulation
 + *
@@ -9639,6 +9645,9 @@ index 0000000..05b72dd
 +#include "qemu/timer.h"
 +#include "qapi/error.h"
 +#include "qapi/visitor.h"
++#include "chardev/char-fe.h"
++#include "qemu/bswap.h"
++#include "qemu/error-report.h"
 +
 +#include "hw/irq.h"
 +#include "hw/misc/esp32_wifi.h"
@@ -10068,10 +10077,280 @@ index 0000000..05b72dd
 +    return true;
 +}
 +
++
++/*
++ * hull's air (project.md section 8.2, Airs): the station's radio among the
++ * mac80211_hwsim radios of hull's vms, an access point that hostapd runs
++ * among them, in place of the access points modelled above. The air
++ * chardev speaks the length-prefixed frames of qemu's stream netdev, each
++ * an Ethernet frame of type 0x88b5 as hull's agent sends (agent/air.h):
++ *
++ *   kind 1, a radio's: [1][radio index][radio address 6][MHz 4, BE][802.11]
++ *   kind 2, hull's table toward this machine: entries of NIC 6, radio
++ *           index 1 (255 for all), signal 1 (dBm, two's complement)
++ *
++ * Every frame the guest sends goes onto the air, its radio address the
++ * frame's transmitter. One heard is given to the guest where it is on the
++ * channel the guest's radio is tuned to, for this station or a group, at
++ * the signal the latest table gives its sender (-50 where none names it),
++ * and lost below -90. The guest is told a frame to one address was
++ * acknowledged as the agent tells hwsim: where that address is a radio
++ * heard on the air above -90. WPA2's keys stay the guest's own: a
++ * protected frame goes and comes as it is.
++ */
++#define AIR_TYPE        0x88b5
++#define AIR_FRAME       1
++#define AIR_SIGNAL      2
++#define AIR_FLOOR       (-90)
++#define AIR_NEAR        (-50)
++#define AIR_HEAD        26          /* Ethernet's 14, kind, index, address, MHz */
++#define AIR_MAX_80211   2400        /* the agent's, hwsim's longest */
++#define AIR_TABLE       64
++#define AIR_HEARD       64
++#define AIR_QUEUE       64          /* frames waiting for the guest, at most */
++#define AIR_TX_TRIM     4           /* the DMA length counts the FCS, garbage: measured */
++
++static struct {
++    uint8_t nic[6];                 /* this radio's address on the air */
++    uint8_t in[4 + 14 + 12 + AIR_MAX_80211 + 64];
++    uint32_t in_length;
++    struct {
++        uint8_t nic[6];
++        unsigned index;
++        int signal;
++    } table[AIR_TABLE];
++    unsigned table_count;
++    struct {
++        uint8_t address[6];
++        uint8_t nic[6];
++        unsigned index;
++    } heard[AIR_HEARD];
++    unsigned heard_count;
++    unsigned dropped;               /* frames the guest had no room for */
++    uint8_t own[4][6];              /* addresses the guest has sent from */
++    unsigned own_count;
++} air;
++
++bool Esp32_WLAN_on_air(Esp32WifiState *s)
++{
++    return qemu_chr_fe_backend_connected(&s->air);
++}
++
++static uint32_t air_mhz(void)
++{
++    return esp32_wifi_channel == 14 ? 2484 : 2407 + 5 * esp32_wifi_channel;
++}
++
++/* What this radio hears from radio `index` of the machine whose air NIC
++ * is `nic`, by the latest table. */
++static int air_signal_from(const uint8_t *nic, unsigned index)
++{
++    int found = AIR_NEAR;
++
++    for (unsigned i = 0; i < air.table_count; i++) {
++        if (!memcmp(air.table[i].nic, nic, 6)) {
++            if (air.table[i].index == index) {
++                return air.table[i].signal;
++            }
++            if (air.table[i].index == 255) {
++                found = air.table[i].signal;
++            }
++        }
++    }
++    return found;
++}
++
++/* Whether a frame to `to` is heard: a group always, else a radio heard
++ * on the air above the floor, the link the same both ways. */
++static bool air_acknowledged(const uint8_t *to)
++{
++    if (to[0] & 1) {
++        return true;
++    }
++    for (unsigned i = 0; i < air.heard_count; i++) {
++        if (!memcmp(air.heard[i].address, to, 6)) {
++            return air_signal_from(air.heard[i].nic, air.heard[i].index) >= AIR_FLOOR;
++        }
++    }
++    return false;
++}
++
++/* A frame the guest sent, `n` bytes of it the 802.11 frame, onto the air;
++ * its status as acknowledged or not, and the guest told it went. */
++static void air_send(Esp32WifiState *s, struct mac80211_frame *frame, unsigned n)
++{
++    uint8_t out[4 + AIR_HEAD + AIR_MAX_80211];
++    const uint8_t *bytes = (const uint8_t *)frame;
++    bool ack;
++
++    if (n < 10 || n > AIR_MAX_80211) {
++        printf("esp32_wifi: air: a frame of %u bytes is no 802.11 frame, not sent\n", n);
++        fflush(stdout);
++        Esp32_WLAN_Set_Packet_Status(ESP32_PHYA_NACK);
++        Esp32_WLAN_frame_delivered(s);
++        return;
++    }
++    stl_be_p(out, AIR_HEAD + n);
++    memset(out + 4, 0xff, 6);
++    memcpy(out + 10, air.nic, 6);
++    stw_be_p(out + 16, AIR_TYPE);
++    out[18] = AIR_FRAME;
++    out[19] = 0;
++    /* Its transmitter: addr2, which an ACK or a CTS has not. */
++    memcpy(out + 20, n >= 16 ? bytes + 10 : s->macaddr, 6);
++    if (n >= 16 && !(bytes[10] & 1)) {
++        unsigned k;
++
++        for (k = 0; k < air.own_count && memcmp(air.own[k], bytes + 10, 6); k++) {
++        }
++        if (k == air.own_count) {
++            memcpy(air.own[k % 4], bytes + 10, 6);
++            air.own_count = MIN(air.own_count + 1, 4);
++        }
++    }
++    stl_be_p(out + 26, air_mhz());
++    memcpy(out + 4 + AIR_HEAD, bytes, n);
++    qemu_chr_fe_write_all(&s->air, out, 4 + AIR_HEAD + n);
++    ack = air_acknowledged(bytes + 4);
++    if (ack) {
++        Esp32_WLAN_Set_Packet_Status(ESP32_PHYA_ACK);
++        Esp32_WLAN_frame_delivered(s);
++        return;
++    }
++    /* Unanswered, it is done when the ACK would have come and did not, as
++     * the action frames above wait: told at once, the guest's driver sent
++     * it again at once, a station whose access point had gone sending
++     * 300,000 null frames in a minute and starving its own clock. */
++    Esp32_WLAN_Set_Packet_Status(ESP32_PHYA_NACK);
++    timer_mod(s->wait_ack_timer, qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) + WAIT_ACK_TIMEOUT);
++}
++
++/* An air frame of `n` bytes, from its Ethernet header on. */
++static void air_hear(Esp32WifiState *s, const uint8_t *f, uint32_t n)
++{
++    const uint8_t *frame = f + AIR_HEAD;
++    uint32_t length = n - AIR_HEAD;
++    struct mac80211_frame *in;
++    uint32_t mhz;
++    unsigned k;
++    int signal;
++
++    if (n < 15 || lduw_be_p(f + 12) != AIR_TYPE) {
++        return;
++    }
++    if (f[14] == AIR_SIGNAL) {
++        air.table_count = 0;
++        for (uint32_t at = 15; at + 8 <= n && air.table_count < AIR_TABLE; at += 8) {
++            memcpy(air.table[air.table_count].nic, f + at, 6);
++            air.table[air.table_count].index = f[at + 6];
++            air.table[air.table_count].signal = (int8_t)f[at + 7];
++            air.table_count++;
++        }
++        return;
++    }
++    if (f[14] != AIR_FRAME || n < AIR_HEAD + 10 || length > AIR_MAX_80211 || !memcmp(f + 6, air.nic, 6)) {
++        return;
++    }
++    /* Who is out there, by the address its frames say. */
++    for (k = 0; k < air.heard_count && memcmp(air.heard[k].address, f + 16, 6); k++) {
++    }
++    if (k == air.heard_count && k < AIR_HEARD) {
++        memcpy(air.heard[k].address, f + 16, 6);
++        memcpy(air.heard[k].nic, f + 6, 6);
++        air.heard[k].index = f[15];
++        air.heard_count++;
++    }
++    mhz = ldl_be_p(f + 22);
++    signal = air_signal_from(f + 6, f[15]);
++    if ((mhz != 0 && mhz != air_mhz()) || signal < AIR_FLOOR) {
++        return;
++    }
++    /* For this station, its SoftAP, or a group, as the MAC's own filter
++     * passes them: an address of the guest's is one it has sent from. */
++    if (!(frame[4] & 1) && memcmp(frame + 4, s->macaddr, 6)) {
++        for (k = 0; k < air.own_count && memcmp(air.own[k], frame + 4, 6); k++) {
++        }
++        if (k == air.own_count) {
++            return;
++        }
++    }
++    if (s->inject_queue_size >= AIR_QUEUE) {
++        if (air.dropped++ % 100 == 0) {
++            printf("esp32_wifi: air: the guest takes no more frames yet, %u lost\n", air.dropped);
++            fflush(stdout);
++        }
++        return;
++    }
++    in = calloc(1, sizeof(*in));
++    if (in == NULL) {
++        return;
++    }
++    memcpy(in, frame, length);
++    in->frame_length = length;
++    in->signal_strength = signal;
++    in->next_frame = NULL;
++    Esp32_WLAN_insert_frame(s, in);
++}
++
++static int air_can_receive(void *opaque)
++{
++    return sizeof(air.in) - air.in_length;
++}
++
++static void air_receive(void *opaque, const uint8_t *buf, int size)
++{
++    Esp32WifiState *s = opaque;
++
++    memcpy(air.in + air.in_length, buf, size);
++    air.in_length += size;
++    while (air.in_length >= 4) {
++        uint32_t frame = ldl_be_p(air.in);
++
++        if (frame > sizeof(air.in) - 4) {
++            /* No frame of a radio's: the air's framing is lost, start over. */
++            printf("esp32_wifi: air: a frame of %u bytes, past any radio's: the air's framing is lost\n",
++                   frame);
++            fflush(stdout);
++            air.in_length = 0;
++            return;
++        }
++        if (air.in_length < 4 + frame) {
++            return;
++        }
++        air_hear(s, air.in + 4, frame);
++        memmove(air.in, air.in + 4 + frame, air.in_length - 4 - frame);
++        air.in_length -= 4 + frame;
++    }
++}
++
++/* The air, where one is given: its NIC's address, and what comes from it. */
++static void air_open(Esp32WifiState *s)
++{
++    unsigned b[6];
++
++    if (!Esp32_WLAN_on_air(s)) {
++        return;
++    }
++    if (s->air_nic == NULL || sscanf(s->air_nic, "%2x:%2x:%2x:%2x:%2x:%2x", &b[0], &b[1], &b[2], &b[3],
++                                     &b[4], &b[5]) != 6) {
++        error_report("esp32_wifi: air-nic is the radio's address on the air, aa:bb:cc:dd:ee:ff");
++        exit(1);
++    }
++    for (int i = 0; i < 6; i++) {
++        air.nic[i] = b[i];
++    }
++    qemu_chr_fe_set_handlers(&s->air, air_can_receive, air_receive, NULL, NULL, s, NULL, true);
++    printf("esp32_wifi: air: the radio is on hull's air as %s, no access point of its own\n", s->air_nic);
++    fflush(stdout);
++}
++
 +static void Esp32_WLAN_beacon_timer(void *opaque)
 +{ 
 +    struct mac80211_frame *frame;
 +    Esp32WifiState *s = (Esp32WifiState *)opaque;
++    if (Esp32_WLAN_on_air(s)) {
++        return;             /* the air's access points beacon themselves */
++    }
 +    esp32_softap_tick(s);
 +    esp32_wpa_tick(s);
 +    static int deauths_left;
@@ -10583,6 +10862,7 @@ index 0000000..05b72dd
 +
 +    s->nic = qemu_new_nic(&net_info, &s->conf, object_get_typename(OBJECT(s)), dev->id, &dev->mem_reentrancy_guard, s);
 +    qemu_format_nic_info_str(qemu_get_queue(s->nic), s->macaddr);
++    air_open(s);
 +}
 +
 +static void send_single_frame(Esp32WifiState *s, struct mac80211_frame *frame, struct mac80211_frame *reply) {
@@ -10622,6 +10902,10 @@ index 0000000..05b72dd
 +    }
 +    if((ENABLE_BEACON)||!((frame->frame_control.type == IEEE80211_TYPE_MGT)&&(frame->frame_control.sub_type == IEEE80211_TYPE_MGT_SUBTYPE_BEACON))){
 +        infoprint(frame);
++    }
++    if (Esp32_WLAN_on_air(s)) {
++        air_send(s, frame, frame->frame_length - AIR_TX_TRIM);
++        return;
 +    }
 +    access_point_info *ap_info=0;
 +
@@ -12911,10 +13195,10 @@ index 14c045c..3039172 100644
      qdev_init_gpio_in(DEVICE(s), esp32c3_reset_request, ESP32C3_COUNT_RESET);
 diff --git a/hw/misc/esp32c3_wifi.c b/hw/misc/esp32c3_wifi.c
 new file mode 100644
-index 0000000..10308ef
+index 0000000..e1de6cc
 --- /dev/null
 +++ b/hw/misc/esp32c3_wifi.c
-@@ -0,0 +1,286 @@
+@@ -0,0 +1,292 @@
 +#include "qemu/osdep.h"
 +#include "qemu/log.h"
 +#include "qemu/error-report.h"
@@ -13055,7 +13339,11 @@ index 0000000..10308ef
 +                frame.frame_length=item.length;
 +                frame.next_frame=0;
 +                Esp32_WLAN_handle_frame(s, &frame);
-+                set_interrupt(s,0x80);
++                /* On an air the frame is done when its ACK has come or
++                 * would have: Esp32_WLAN_frame_delivered() says so. */
++                if (!Esp32_WLAN_on_air(s)) {
++                    set_interrupt(s,0x80);
++                }
 +            }
 +    }
 +    s->mem[addr/4]=value;
@@ -13077,7 +13365,7 @@ index 0000000..10308ef
 +    memset(header,0,sizeof(wifi_pkt_rx_ctrl_c3_t)+length);
 +    wifi_pkt_rx_ctrl_c3_t *pkt=(wifi_pkt_rx_ctrl_c3_t *)header;
 +    *pkt=(wifi_pkt_rx_ctrl_c3_t){
-+        .rssi=(signal_strength+(rand()%10)),
++        .rssi=(signal_strength+(Esp32_WLAN_on_air(s) ? 0 : rand()%10)),
 +        .rate=11,
 +        .sig_len=length,
 +        .sig_len_copy=length,
@@ -13161,6 +13449,8 @@ index 0000000..10308ef
 +}
 +static Property esp32C3_wifi_properties[] = {
 +    DEFINE_NIC_PROPERTIES(Esp32WifiState, conf),
++    DEFINE_PROP_CHR("air", Esp32WifiState, air),
++    DEFINE_PROP_STRING("air-nic", Esp32WifiState, air_nic),
 +    DEFINE_PROP_END_OF_LIST(),
 +};
 +
@@ -23981,10 +24271,10 @@ index 32c240e..34693fb 100644
  REG32(RTC_CNTL_STORE7, 0xbc)
 diff --git a/include/hw/misc/esp32_wifi.h b/include/hw/misc/esp32_wifi.h
 new file mode 100644
-index 0000000..d71f785
+index 0000000..ae95963
 --- /dev/null
 +++ b/include/hw/misc/esp32_wifi.h
-@@ -0,0 +1,171 @@
+@@ -0,0 +1,181 @@
 +#pragma once
 +
 +#include "hw/hw.h"
@@ -23993,6 +24283,7 @@ index 0000000..d71f785
 +//#include "hw/misc/esp32_reg.h"
 +#include "sysemu/sysemu.h"
 +#include "net/net.h"
++#include "chardev/char-fe.h"
 +
 +#define TYPE_ESP32_WIFI "esp32_wifi"
 +#define ESP32_WIFI(obj) OBJECT_CHECK(Esp32WifiState, (obj), TYPE_ESP32_WIFI)
@@ -24053,6 +24344,14 @@ index 0000000..d71f785
 +    /* The access point renews its group's key each so many seconds, 0 for
 +     * never. */
 +    uint32_t wifi_rekey;
++    /* An air of hull's (project.md section 8.2), where the property air
++     * names a chardev: every frame the guest sends goes onto it and what
++     * the air's other radios send comes from it, at the signal hull's
++     * table gives, in place of the access points modelled here. air-nic
++     * is the address this radio's frames go by on the air, the one hull's
++     * tables name it by. */
++    CharBackend air;
++    char *air_nic;
 +
 +} Esp32WifiState;
 +
@@ -24067,6 +24366,7 @@ index 0000000..d71f785
 +void Esp32_sendFrame(Esp32WifiState *s, struct mac80211_frame *frame,int length, int signal_strength);
 +void Esp32_WLAN_frame_delivered(Esp32WifiState *s);
 +void Esp32_WLAN_put_off(Esp32WifiState *s);
++bool Esp32_WLAN_on_air(Esp32WifiState *s);
 +
 +REG32(WIFI_BSSID_ADDR_FST_0, 0x000);
 +REG32(WIFI_BSSID_ADDR_SND_0, 0x004);

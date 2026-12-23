@@ -692,7 +692,7 @@ help:
 	@echo '  check-broker  a pool between two users, over a real sshd'
 	@echo '  check-virtualbox  hull run on VirtualBox, inside a vm, as the user'
 	@echo '  check-root    root mode'"'"'s native grants, hull-root setuid, inside a vm'
-	@echo '  check-air     a roam between access points on an air, three vms'
+	@echo '  check-air     a roam between access points on an air, three vms, and an ESP32 joining them'
 	@echo '  check-quiet   a guaranteed machine'"'"'s work with the host loaded, measured'
 	@echo '  check-modem   a USB MBIM modem of hull'"'"'s own in a vm'
 	@echo '  check-systemd systemd as a chroot machine'"'"'s init in a delegated cgroup, inside a vm'
@@ -2073,8 +2073,14 @@ check-root: $(HULL) $(AGENT_BIN) $(PROBE) $(ROOT_BIN)
 
 # A roam between access points on an air of the core's: three vms, two
 # hostapd and a wpa_supplicant, their signals moved (project.md section 8).
+# Then an ESP32 board's WiFi on an air, where make esp-qemu-lora has built
+# its qemu (HULL_ESP_LORA_QEMU names another): joining a vm's access point
+# and walked to a second. Both run whatever the first's result, and either
+# failing fails the target.
 check-air: $(HULL) $(AGENT_BIN)
-	BUILD_DIR='$(BUILD_DIR)' sh test/air_test.sh '$(HULL)'
+	BUILD_DIR='$(BUILD_DIR)' sh test/air_test.sh '$(HULL)'; first=$$?; \
+		HULL_ESP_LORA_QEMU='$(or $(HULL_ESP_LORA_QEMU),$(if $(wildcard $(ESP_QEMU_LORA)),$(abspath $(ESP_QEMU_LORA))))' \
+		BUILD_DIR='$(BUILD_DIR)' sh test/air_board_test.sh '$(HULL)' && [ $$first -eq 0 ]
 
 # A cellular modem a vm sees, hull modem-device's MBIM device on its xHCI
 # (project.md section 4.13).

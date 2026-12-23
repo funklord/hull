@@ -830,6 +830,9 @@ static const key wifi_keys[] = {
 	/* wpa2, the default; wpa3, SAE and protected management frames;
 	 * transition, either, as a network moving to WPA3 offers. */
 	{ .name = "security", .type = CHOICE, .choices = wifi_security_values },
+	/* An air of the core's instead (section 8.2): the board's WiFi among
+	 * the vms' radios there, joining their access points, none in qemu. */
+	{ .name = "air", .type = STRING, .value = label },
 };
 static const schema wifi = TABLE(wifi_keys);
 
