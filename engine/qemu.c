@@ -307,6 +307,9 @@ struct hull_machine {
 	int              modem;        /* (modem mbim) 1, (modem at) 2: hull modem-device beside qemu, on its usb-redir */
 	pid_t            modem_pid;    /* that program, or 0 */
 	unsigned         air_radios;   /* (wifi (radios N)), 1 without */
+	unsigned         air_at;       /* the air's segment, by index */
+	char            *ble;          /* (bluetooth (air NAME)): its segment, air-NAME, or NULL */
+	unsigned         ble_at;       /* that segment, by index, the wifi's where they name one air */
 	char            *line[MAX_LINES];           /* serial lines (section 8, Lines), by name */
 	unsigned         line_index[MAX_LINES];     /* the ISA port each is, ttyS0 being 0 */
 	int              line_fd[MAX_LINES];        /* their ports, until qemu has them */
@@ -741,6 +744,7 @@ static void release(hull_machine *m)
 	for (unsigned i = 0u; i < m->segment_count; i++)
 		free(m->segment[i]);
 	free(m->air);
+	free(m->ble);
 	for (unsigned i = 0u; i < m->layer_count; i++)
 		free(m->layer_path[i]);
 	free(m->upper);
@@ -2028,6 +2032,7 @@ static const char *read_plan(hull_machine *m, const hull_sexpr_doc *doc)
 		snprintf(name, sizeof name, "air-%.60s", text);
 		free(text);
 		m->air = strdup(name);
+		m->air_at = m->segment_count;
 		m->segment[m->segment_count++] = strdup(name);
 		if (m->air == NULL || m->segment[m->segment_count - 1u] == NULL)
 			return "out of memory";
@@ -2037,6 +2042,27 @@ static const char *read_plan(hull_machine *m, const hull_sexpr_doc *doc)
 			free(text);
 			if (m->air_radios < 1u || m->air_radios > 8u)
 				return "(wifi (radios N)) is 1 to 8";
+		}
+	}
+	/* (bluetooth (air NAME)): a Bluetooth LE controller of the agent's on
+	 * an air, the wifi's segment where they name the same one, so that a
+	 * machine is on an air once (section 8.3, Bluetooth). */
+	if (hull_access_find(doc, &machine, "bluetooth", &entry) &&
+	    (text = hull_access_value(doc, &entry, "air")) != NULL) {
+		char name[80];
+
+		snprintf(name, sizeof name, "air-%.60s", text);
+		free(text);
+		if ((m->ble = strdup(name)) == NULL)
+			return "out of memory";
+		if (m->air != NULL && strcmp(m->air, name) == 0) {
+			m->ble_at = m->air_at;
+		} else {
+			if (m->segment_count == MAX_SEGMENTS)
+				return "there are too many segments for an air too";
+			m->ble_at = m->segment_count;
+			if ((m->segment[m->segment_count++] = strdup(name)) == NULL)
+				return "out of memory";
 		}
 	}
 
@@ -2769,6 +2795,9 @@ static const char *write_initramfs(const hull_machine *m, const char *modules, i
 	}
 	if (m->air != NULL && load_modules && extra_count + 1u <= MAX_MODULES)
 		extra[extra_count++] = "mac80211_hwsim";
+	/* A Bluetooth controller's: vhci, which pulls bluetooth. */
+	if (m->ble != NULL && load_modules && extra_count + 1u <= MAX_MODULES)
+		extra[extra_count++] = "hci_vhci";
 	/* A GPIO chip's or an I2C bus's virtio driver, where it is given one. */
 	for (unsigned i = 0u; i < m->device_count && load_modules && extra_count + 1u <= MAX_MODULES; i++) {
 		if (m->device[i].kind == HULL_DEVICE_GPIO)
@@ -2842,8 +2871,8 @@ static const char *write_initramfs(const hull_machine *m, const char *modules, i
 	}
 	/* hull's own kernel has the agent's drivers built in and a NOR
 	 * flash's as modules of its own: those alone, from its set. */
-	if (!load_modules && (m->flash_count != 0u || m->emmc_path != NULL || m->air != NULL)) {
-		const char *media[5];
+	if (!load_modules && (m->flash_count != 0u || m->emmc_path != NULL || m->air != NULL || m->ble != NULL)) {
+		const char *media[6];
 		unsigned    count = 0u;
 
 		if (m->flash_count != 0u) {
@@ -2856,6 +2885,8 @@ static const char *write_initramfs(const hull_machine *m, const char *modules, i
 		}
 		if (m->air != NULL)
 			media[count++] = "mac80211_hwsim";
+		if (m->ble != NULL)
+			media[count++] = "hci_vhci";
 		if (modules == NULL || modules[0] == '\0' ||
 		    (reason = find_modules(modules, media, count, 0, &list)) != NULL) {
 			free(data);
@@ -3969,9 +4000,16 @@ static pid_t spawn(hull_machine *m, const char *kernel, const char *modules_dir,
 	if (m->air != NULL) {
 		char mac[24];
 
-		segment_mac(m, m->segment_count - 1u, mac, sizeof mac);
+		segment_mac(m, m->air_at, mac, sizeof mac);
 		snprintf(m->append + strlen(m->append), sizeof m->append - strlen(m->append), " hull.air=%s,%u",
 		         mac, m->air_radios);
+	}
+	/* The Bluetooth controller's NIC, by its MAC. */
+	if (m->ble != NULL) {
+		char mac[24];
+
+		segment_mac(m, m->ble_at, mac, sizeof mac);
+		snprintf(m->append + strlen(m->append), sizeof m->append - strlen(m->append), " hull.ble=%s", mac);
 	}
 	/* hull's kernel powers off on its power button -- x86's ACPI one,
 	 * arm64 virt's GPIO key (kernel/button-poweroff.patch) -- and forces
@@ -8123,6 +8161,10 @@ static const hull_cap_entry entries[] = {
 	{ "place",              HULL_SUP_NATIVE,
 	  "where the core puts the machine on its air before it runs, what its radios hear of every "
 	  "other placed one by the distance; hull air NAME place later moves it", NULL },
+	{ "bluetooth.air",      HULL_SUP_NATIVE,
+	  "a Bluetooth LE controller of the agent's behind /dev/vhci, hci0, on a NIC of its own on the "
+	  "core's segment air-NAME (the wifi's where they name one air): advertising, scanning and "
+	  "connections, heard by the air's table", NULL },
 	{ "modem.mbim",         HULL_SUP_NATIVE,
 	  "a USB MBIM modem of hull's own (hull modem-device) by usbredir on the guest's xHCI; the "
 	  "host's kernel, for cdc_mbim", NULL },

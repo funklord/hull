@@ -90,6 +90,7 @@
 #include <linux/vm_sockets.h>
 
 #include "air.h"
+#include "ble.h"
 #include "ip6.h"
 #include "nic.h"
 #include "sshd.h"
@@ -4050,6 +4051,10 @@ int main(int argc, char **argv)
 			if (hull_air_open(air, (unsigned)strtoul(comma + 1, NULL, 10), why, sizeof why) != 0)
 				say("air", why);
 		}
+		/* (bluetooth (air NAME)): the agent the controller behind
+		 * /dev/vhci, on the NIC hull.ble=MAC names (section 8.3). */
+		if (cmdline_value("hull.ble", air, sizeof air) && hull_ble_open(air, why, sizeof why) != 0)
+			say("bluetooth", why);
 	}
 
 	sigemptyset(&mask);
@@ -4087,9 +4092,9 @@ int main(int argc, char **argv)
 	}
 
 	for (;;) {
-		struct pollfd fds[4u + 3u * MAX_CHANNELS];
-		channel      *owner[4u + 3u * MAX_CHANNELS];
-		int           role[4u + 3u * MAX_CHANNELS];  /* 1, 2: output; 0: input; 3, 4: the air */
+		struct pollfd fds[6u + 3u * MAX_CHANNELS];
+		channel      *owner[6u + 3u * MAX_CHANNELS];
+		int           role[6u + 3u * MAX_CHANNELS];  /* 1, 2: output; 0: input; 3, 4: the air; 5, 6: bluetooth */
 		nfds_t        n = 0u;
 		int           timeout;
 
@@ -4143,7 +4148,23 @@ int main(int argc, char **argv)
 			role[n]  = 4;
 			fds[n++] = (struct pollfd){ hull_air_nic_fd(), POLLIN, 0 };
 		}
-		timeout = until_kill();
+		/* The Bluetooth controller's two, and its timers. */
+		if (hull_ble_host_fd() >= 0) {
+			int due;
+
+			owner[n] = NULL;
+			role[n]  = 5;
+			fds[n++] = (struct pollfd){ hull_ble_host_fd(), POLLIN, 0 };
+			owner[n] = NULL;
+			role[n]  = 6;
+			fds[n++] = (struct pollfd){ hull_ble_nic_fd(), POLLIN, 0 };
+			timeout = until_kill();
+			due = hull_ble_tick();
+			if (due >= 0 && (timeout < 0 || due < timeout))
+				timeout = due;
+		} else {
+			timeout = until_kill();
+		}
 		if (poll(fds, n, timeout) < 0 && errno != EINTR)
 			power_off();
 		for (nfds_t i = 2u; i < n; i++) {
@@ -4153,6 +4174,10 @@ int main(int argc, char **argv)
 				hull_air_from_radios();
 			else if (fds[i].revents != 0 && role[i] == 4)
 				hull_air_from_nic();
+			else if (fds[i].revents != 0 && role[i] == 5)
+				hull_ble_from_host();
+			else if (fds[i].revents != 0 && role[i] == 6)
+				hull_ble_from_nic();
 			if (c == NULL || fds[i].revents == 0 || !c->used)
 				continue;
 			if (role[i] == 0)

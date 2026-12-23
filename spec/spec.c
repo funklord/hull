@@ -651,6 +651,13 @@ static const key place_keys[] = {
 };
 static const schema place = TABLE(place_keys);
 
+/* (bluetooth (air "house")): a vm's Bluetooth LE controller, the agent's
+ * behind /dev/vhci, on an air of the core's (section 8.3, Bluetooth). */
+static const key machine_bluetooth_keys[] = {
+	{ .name = "air", .type = STRING, .required = 1, .value = label },
+};
+static const schema machine_bluetooth = TABLE(machine_bluetooth_keys);
+
 static const key device_keys[] = {
 	{ .name = "usb",      .type = ENTRIES, .nonempty = 1, .record = &usb_device, .entry = "device" },
 	{ .name = "serial",   .type = STRINGS, .nonempty = 1, .value = absolute },
@@ -1315,6 +1322,9 @@ static const key machine_keys[] = {
 	{ .name = "benchmark",     .type = RECORD, .record = &benchmark },
 	/* Where it stands on its airs, after benchmark. */
 	{ .name = "place",         .type = RECORD, .record = &place },
+
+	/* A Bluetooth LE controller on an air of the core's, after benchmark. */
+	{ .name = "bluetooth",     .type = RECORD, .record = &machine_bluetooth },
 };
 static hull_spec_status machine_across(walk *w, const hull_sexpr_form *record,
                                        const hull_sexpr_form *found, uint64_t present);

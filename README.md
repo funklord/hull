@@ -137,6 +137,13 @@ them has:
   channel carries one at a time, so the stations of one access point
   share what it carries and one on another channel does not; `hull air
   house channels` shows how busy each channel was.
+- **Bluetooth LE between machines.** `(bluetooth (air "house"))` gives a
+  vm an LE controller, `hci0`, on that air: BlueZ's own tools in the
+  guest advertise (`btmgmt add-adv`), scan (`btmgmt find`) and connect
+  (`l2test`, GATT), each hearing the others by `hull air house place
+  NAME X Y tx=0` -- 5 m apart a scan reports -61 dBm, past about 46 m
+  nothing -- and a link drops by its supervision timeout when one walks
+  out of range.
 - **A modem.** `(modem mbim)` gives a vm a USB MBIM modem of hull's
   own, which Linux's cdc_mbim binds: a test SIM, registration at home,
   a bearer and its addresses by MBIM, its data out through the NAT,

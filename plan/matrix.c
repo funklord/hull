@@ -574,19 +574,26 @@ hull_matrix_status hull_matrix_resolve(const hull_spec *spec, const hull_sexpr_f
 			hull_sexpr_form tuning;
 			hull_sexpr_form pc;
 			hull_sexpr_form lora;
+			hull_sexpr_form bluetooth;
 			int             on_air;
 
 			on_air = (hull_spec_find(spec, machine, "wifi", &wifi) &&
 			          hull_spec_find(spec, &wifi, "air", &lora)) ||
+			         (hull_spec_find(spec, machine, "bluetooth", &bluetooth) &&
+			          hull_spec_find(spec, &bluetooth, "air", &lora)) ||
 			         (hull_spec_find(spec, machine, "tuning", &tuning) &&
 			          hull_spec_find(spec, &tuning, "pc", &pc) && hull_spec_find(spec, &pc, "lora", &lora));
 			if (on_air)
 				resolve(&r, "place", entry.offset);
 			else
 				emit(&r, "place", HULL_OUTCOME_REJECTED,
-				     "a place is on an air, and the machine is on none: (wifi (air NAME)) or a board's "
-				     "(tuning (pc (lora NAME)))", NULL, entry.offset);
-		} else if (hull_sexpr_is(&spec->doc, &key, "backend") ||
+				     "a place is on an air, and the machine is on none: (wifi (air NAME)), (bluetooth (air "
+				     "NAME)) or a board's (tuning (pc (lora NAME)))", NULL, entry.offset);
+		}
+		/* bluetooth.air, a vm's Bluetooth LE controller on an air. */
+		else if (hull_sexpr_is(&spec->doc, &key, "bluetooth"))
+			resolve_record(&r, "bluetooth", &entry);
+		else if (hull_sexpr_is(&spec->doc, &key, "backend") ||
 		         hull_sexpr_is(&spec->doc, &key, "restart") ||
 		         hull_sexpr_is(&spec->doc, &key, "env_file") ||
 		         hull_sexpr_is(&spec->doc, &key, "time_limit") ||
