@@ -284,6 +284,26 @@ cat /tmp/g.out
 sleep 1
 echo "after=\$(cat /sys/fs/cgroup/cpuset.cpus.effective) [\$(cat /sys/fs/cgroup/hull-1000/core-*/cpuset.cpus.exclusive 2> /dev/null | tr -d '\n')]"
 echo "ioafter=\$(grep -c ' enable=1 ' /sys/fs/cgroup/io.cost.qos) \$(head -n 1 /sys/fs/cgroup/hull-1000/io.weight) [\$(cat /run/hull-io 2> /dev/null)] \$(grep -o 'enable=[01] ctrl=[a-z]*' /sys/fs/cgroup/io.cost.qos)"
+# A benchmark, listed for benchmark.cpus too: its CPUs held quiet while it
+# runs -- their idle states with a latency off, the interrupts that may
+# move routed off them -- and as they were after.
+printf 'tester * benchmark.cpus\n' >> /etc/hull/root.conf
+printf '(machine (source "dir:/tmp/mroot") (backend chroot) (mutable overlay) (network none) (benchmark (cpus 2)) (command "/probe" "sleep" "3"))\n' > /tmp/gb.conf
+chown 1000:1000 /tmp/gb.conf
+held() { cat /sys/devices/system/cpu/cpu*/cpuidle/state*/disable /proc/irq/*/smp_affinity_list 2> /dev/null | tr '\n' ' '; }
+before=\$(held)
+echo "== benchmark"
+as /bin/hull run -f /tmp/gb.conf > /tmp/gb.out 2>&1 &
+sleep 2
+echo "holding=\$(grep -c '^irq ' /run/hull-hold 2> /dev/null)"
+wait \$!
+echo "status=\$?"
+grep '^hull: benchmark' /tmp/gb.out
+grep -c ' benchmark.cpus granted' /var/log/hull/root.log | sed 's/^/granted=/'
+sleep 1
+[ "\$(held)" = "\$before" ] && echo "held=back" || echo "held=not back"
+echo "holdafter=[\$(cat /run/hull-hold 2> /dev/null)]"
+echo "pmu=\$(ls /sys/bus/event_source/devices/ 2> /dev/null | grep -cx cpu)"
 echo "== cores too many"
 as /bin/hull run -f /tmp/g3.conf 2>&1
 echo "status=\$?"
@@ -452,6 +472,26 @@ cases=$((cases + 1))
 printf '%s\n' "$glisted" | grep -qx 'io=1 default 10000 default 10000 default 10000 ' &&
 	printf '%s\n' "$out" | grep -qx 'ioafter=0 default 100 \[\] enable=0 ctrl=auto' ||
 	fail "a guaranteed machine's I/O was not weighted with io.cost on, or it was not put back" "$(printf '%s\n' "$out" | grep '^io')"
+# A benchmark listed for benchmark.cpus: its CPUs 2-3 held while it ran,
+# counted where there is a PMU (above),
+# interrupts routed off them (managed ones the kernel will not move stay),
+# and every idle state and interrupt as it was after, hull's record gone.
+cases=$((cases + 1))
+bench=$(printf '%s\n' "$out" | sed -n '/^== benchmark/,/^pmu=/p')
+# Its instructions and cycles counted where the vm has a PMU to count by.
+counted='; not counted'
+printf '%s\n' "$bench" | grep -qx 'pmu=1' && counted='; counted [1-9][0-9]* instructions in [1-9][0-9]* cycles'
+cases=$((cases + 1))
+printf '%s\n' "$bench" | grep -q "^hull: benchmark: over .*$counted; host load" ||
+	fail "a benchmark's instructions were not counted where the vm has a PMU, or were said counted where not" "$bench"
+printf '%s\n' "$bench" | grep -Eq '^holding=[1-9]' &&
+	printf '%s\n' "$bench" | grep -qx 'status=0' &&
+	printf '%s\n' "$bench" | grep -q '^hull: benchmark: CPUs 2-3 alone, memory from node [0-9a-z]*, kept and not swapped; deep idle held off, [0-9]* interrupts may land on them' &&
+	printf '%s\n' "$bench" | grep -q '^hull: benchmark: over [0-9.]* s its CPUs took' &&
+	printf '%s\n' "$bench" | grep -qx 'granted=1' &&
+	printf '%s\n' "$bench" | grep -qx 'held=back' &&
+	printf '%s\n' "$bench" | grep -qx 'holdafter=\[\]' ||
+	fail "a benchmark's CPUs were not held quiet while it ran, or not put back after" "$bench"
 cases=$((cases + 1))
 printf '%s\n' "$out" | sed -n '/^== cores too many/,/^status=/p' | grep -q 'more than the 2 CPUs' &&
 	printf '%s\n' "$out" | sed -n '/^== cores too many/,/^status=/p' | grep -qx 'status=125' &&

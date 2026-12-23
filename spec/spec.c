@@ -19,7 +19,8 @@
 #include "spec.h"
 
 /* The most keys one record has, which bounds the walk's bookkeeping. */
-#define MAX_KEYS 64u  /* a schema's keys, each a bit of a uint64_t present */
+#define MAX_KEYS 128u  /* a schema's keys: the first 64 a bit each of a uint64_t present,
+                        * which the rules across keys read, the rest tracked by the walk alone */
 
 typedef enum value_type {
 	STRING,    /* one string */
@@ -508,6 +509,7 @@ static const char *const disconnect_values[] = { "stop", "keep", NULL };
 static const char *const ssh_values[] = { "true", "false", "dropbear", NULL };
 static const char *const network_values[]    = { "bridge", "host", "nat", "none", NULL };
 static const char *const modem_values[]      = { "mbim", NULL };
+static const char *const clock_values[]      = { "real", "instructions", NULL };
 static const char *const display_values[]    = { "window", "vnc", "local", NULL };
 static const char *const distribution_values[] = { "uniform", "normal", "pareto", NULL };
 static const char *const proto_values[]      = { "tcp", "udp", NULL };
@@ -616,6 +618,18 @@ static const key guaranteed_keys[] = {
 	{ .name = "memory", .type = STRING, .value = size },
 };
 static const schema guaranteed = TABLE(guaranteed_keys);
+
+/* (benchmark (cpus 2) (memory "1G")): a machine to measure a program in,
+ * whose results the host's load and I/O do not move: what (guaranteed ...)
+ * gives, its CPUs on one NUMA node with its memory, none of it swapped,
+ * and what it ran under said as it starts and ends (section 4.10). */
+static const key benchmark_keys[] = {
+	{ .name = "cpus",   .type = COUNT, .required = 1 },
+	{ .name = "memory", .type = STRING, .value = size },
+	/* real, the host's; instructions, an emu machine's clock its count. */
+	{ .name = "clock",  .type = CHOICE, .choices = clock_values },
+};
+static const schema benchmark = TABLE(benchmark_keys);
 
 /* (wifi (air "house") (radios 2)): a vm's WiFi radios, hwsim's, on an air
  * of the core's that every machine naming it shares (section 8, Airs). */
@@ -1278,6 +1292,9 @@ static const key machine_keys[] = {
 	{ .name = "wifi",          .type = RECORD, .record = &machine_wifi },
 	/* A cellular modem the guest sees, MBIM on USB, after wifi. */
 	{ .name = "modem",         .type = CHOICE, .choices = modem_values },
+	/* A machine to measure in, after modem: its (guaranteed ...) and more,
+	 * the 65th key, which the walk tracks beyond present's 64 bits. */
+	{ .name = "benchmark",     .type = RECORD, .record = &benchmark },
 };
 static hull_spec_status machine_across(walk *w, const hull_sexpr_form *record,
                                        const hull_sexpr_form *found, uint64_t present);
@@ -1830,6 +1847,7 @@ static hull_spec_status check_entries(walk *w, const hull_sexpr_form *first, int
 	hull_sexpr_form  head;
 	hull_spec_status status;
 	int              more  = has_first;
+	uint64_t         beyond = 0u;  /* keys 64 on, which no rule across keys reads */
 
 	*present = 0u;
 	for (; more; more = hull_sexpr_next(w->doc, &entry, &entry)) {
@@ -1846,9 +1864,12 @@ static hull_spec_status check_entries(walk *w, const hull_sexpr_form *first, int
 				break;
 		if (i == s->count)
 			return fail(w, HULL_SPEC_ERR_UNKNOWN, head.offset, "is not a key here");
-		if (*present & ((uint64_t)1 << i))
+		if (i < 64u ? (*present & ((uint64_t)1 << i)) != 0u : (beyond & ((uint64_t)1 << (i - 64u))) != 0u)
 			return fail(w, HULL_SPEC_ERR_DUPLICATE, entry.offset, "is given twice");
-		*present |= (uint64_t)1 << i;
+		if (i < 64u)
+			*present |= (uint64_t)1 << i;
+		else
+			beyond |= (uint64_t)1 << (i - 64u);
 		found[i] = entry;
 		status = check_value(w, &entry, &head, &s->keys[i]);
 		if (status != HULL_SPEC_OK)
@@ -1856,7 +1877,10 @@ static hull_spec_status check_entries(walk *w, const hull_sexpr_form *first, int
 		pop(w, saved);
 	}
 	for (unsigned i = 0u; i < s->count; i++) {
-		if (s->keys[i].required && !(*present & ((uint64_t)1 << i))) {
+		int given = i < 64u ? (*present & ((uint64_t)1 << i)) != 0u
+		                    : (beyond & ((uint64_t)1 << (i - 64u))) != 0u;
+
+		if (s->keys[i].required && !given) {
 			size_t saved = push_text(w, s->keys[i].name);
 
 			status = fail(w, HULL_SPEC_ERR_MISSING, missing_at, "is required");

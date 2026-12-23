@@ -83,6 +83,8 @@
 #include "audio_log.h"
 #include "hw.h"
 #include "hostnet.h"
+#include "bench.h"
+#include "hold.h"
 #include "cgroup.h"
 #include "rootmode.h"
 #include "usage.h"
@@ -284,6 +286,11 @@ struct hull_machine {
 	char             devices_root[72]; /* root mode's hash, hull-root giving (devices (root ...)) */
 	unsigned         guaranteed_cpus;    /* (guaranteed (cpus N)), or 0 */
 	unsigned long long guaranteed_memory; /* (guaranteed (memory SIZE)), in bytes, or 0 */
+	int              benchmark;          /* (benchmark ...): guaranteed, and the rest of bench.h */
+	int              counted_clock;      /* (benchmark (clock instructions)): -icount */
+	hull_bench_look  bench_before;       /* its conditions as it started */
+	int              counters[HULL_HOLD_COUNTERS]; /* its instructions and cycles, root's */
+	unsigned         counted;            /* how many of counters */
 	char             guaranteed_root[72]; /* root mode's hash, hull-root making the partition */
 	char             cgroup[4300];       /* qemu's own, below the core's, where it is guaranteed, or "" */
 	char             devices_dir[128]; /* where hull-root made their nodes, or "" */
@@ -616,6 +623,20 @@ static void unguarantee(hull_machine *m)
 
 	if (m->cgroup[0] == '\0')
 		return;
+	/* What a benchmark ended under, beside what it started under. */
+	if (m->benchmark && m->bench_before.when != 0.0) {
+		hull_bench_look now;
+		char            line[600];
+		size_t          n;
+
+		hull_bench_seen(m->cgroup, &now);
+		hull_bench_count(&now, m->counters, m->counted);
+		n = hull_bench_said(&m->bench_before, &now, line, sizeof line);
+		host->on_data(m->core, NULL, 2, (const uint8_t *)line, n);
+	}
+	for (unsigned i = 0u; i < m->counted; i++)
+		close(m->counters[i]);
+	m->counted = 0u;
 	pthread_mutex_lock(&hull_cgroup_lock);
 	hull_cgroup_remove_tree(m->cgroup);
 	if ((leaf = strrchr(m->cgroup, '/')) != NULL) {
@@ -667,9 +688,19 @@ static const char *guarantee(hull_machine *m)
 			why = "passt could not join qemu's cgroup";
 	}
 	if (why == NULL)
-		why = hull_cgroup_guarantee(m->cgroup, base, m->guaranteed_cpus, m->guaranteed_memory,
-		                            m->guaranteed_root, m->plan, m->plan_length);
+		why = hull_cgroup_guarantee(m->cgroup, base, m->guaranteed_cpus, m->guaranteed_memory, m->benchmark,
+		                            m->guaranteed_root, m->plan, m->plan_length, m->counters, &m->counted);
 	pthread_mutex_unlock(&hull_cgroup_lock);
+	/* What a benchmark starts under, on its stderr. */
+	if (why == NULL && m->benchmark) {
+		char   said[600];
+		size_t n;
+
+		hull_bench_seen(m->cgroup, &m->bench_before);
+		hull_bench_count(&m->bench_before, m->counters, m->counted);
+		n = hull_bench_said(&m->bench_before, NULL, said, sizeof said);
+		host->on_data(m->core, NULL, 2, (const uint8_t *)said, n);
+	}
 	return why;
 }
 
@@ -1734,7 +1765,23 @@ static const char *read_plan(hull_machine *m, const hull_sexpr_doc *doc)
 	/* (guaranteed (cpus N) (memory SIZE)): qemu and passt in a cgroup of
 	 * the machine's, its CPUs a partition of its own, its memory kept
 	 * (engine/cgroup.c, as chroot's). The guest's memory is qemu's. */
-	if (hull_access_find(doc, &machine, "guaranteed", &entry)) {
+	/* (benchmark ...) is (guaranteed ...) and the rest a measurement wants
+	 * (bench.h), so one of them; read as the other is. */
+	if (hull_access_find(doc, &machine, "benchmark", &entry)) {
+		hull_sexpr_form other;
+
+		if (hull_access_find(doc, &machine, "guaranteed", &other))
+			return "(benchmark ...) is (guaranteed ...) and more: give one of them";
+		m->benchmark = 1;
+		if ((text = hull_access_value(doc, &entry, "clock")) != NULL) {
+			m->counted_clock = strcmp(text, "instructions") == 0;
+			free(text);
+		}
+		if (m->counted_clock && !m->emu)
+			return "(benchmark (clock instructions)) is an emulated machine's, (backend emu): a vm's CPU "
+			       "is the host's, and runs on the host's clock";
+	}
+	if (m->benchmark || hull_access_find(doc, &machine, "guaranteed", &entry)) {
 		if ((text = hull_access_value(doc, &entry, "cpus")) != NULL) {
 			m->guaranteed_cpus = (unsigned)strtoul(text, NULL, 10);
 			free(text);
@@ -3811,6 +3858,13 @@ static pid_t spawn(hull_machine *m, const char *kernel, const char *modules_dir,
 	}
 	argv[n++] = "-accel";
 	argv[n++] = m->emu ? "tcg" : "kvm";
+	/* A clock that is the count of instructions run, a nanosecond each,
+	 * which never runs ahead while the guest waits: the guest's own time
+	 * then the same whatever the host's load. */
+	if (m->counted_clock) {
+		argv[n++] = "-icount";
+		argv[n++] = "shift=0,sleep=off,align=off";
+	}
 	argv[n++] = "-cpu";
 	argv[n++] = m->emu ? (m->x86_cpu != NULL ? m->x86_cpu : "max") : "host";
 	argv[n++] = "-m";
@@ -8060,6 +8114,11 @@ static const hull_cap_entry entries[] = {
 	{ "guaranteed.memory",  HULL_SUP_NATIVE,
 	  "memory.min of qemu's own cgroup, the guest's memory being qemu's, within the memory=SIZE "
 	  "/etc/hull/users gives the user", NULL },
+	{ "benchmark.clock.real", HULL_SUP_NATIVE,  "the host's clock, as the guest's own reads it", NULL },
+	{ "benchmark.clock.instructions", HULL_SUP_NATIVE,
+	  "an emu machine's: qemu's -icount shift=0,sleep=off, its virtual clock a nanosecond an "
+	  "instruction, so the guest's own time is its count and the host's load moves it not at all; "
+	  "refused on vm, whose CPU is the host's", NULL },
 	{ "guaranteed.cpus",    HULL_SUP_NATIVE,
 	  "qemu and its passt in a cpuset partition, CPUs no other process has, within the cpus=N "
 	  "/etc/hull/users gives the user, made by hull-root where /etc/hull/root.conf lists the user "

@@ -77,6 +77,8 @@
 #include "user.h"
 #include "hostnet.h"
 #include "nic.h"
+#include "bench.h"
+#include "hold.h"
 #include "cgroup.h"
 #include "rootmode.h"
 #include "tree.h"
@@ -151,6 +153,10 @@ struct hull_machine {
 	unsigned         cpu_weight;   /* (cpu_weight N), or 0 */
 	unsigned         guaranteed_cpus;   /* (guaranteed (cpus N)), or 0 */
 	unsigned long long guaranteed_memory; /* (guaranteed (memory SIZE)), or 0 */
+	int              benchmark;         /* (benchmark ...): guaranteed, and the rest of bench.h */
+	hull_bench_look  bench_before;      /* its conditions as it started */
+	int              counters[HULL_HOLD_COUNTERS]; /* its instructions and cycles, root's */
+	unsigned         counted;           /* how many of counters */
 	char             guaranteed_root[72]; /* root mode's hash, hull-root making the partition */
 	char            *hostname;   /* or NULL */
 	char            *init;       /* (init PATH): the image's init, PID 1 once handed to */
@@ -247,6 +253,9 @@ static const hull_host_ops *host;
 
 static void release(hull_machine *m)
 {
+	for (unsigned i = 0u; i < m->counted; i++)
+		close(m->counters[i]);
+	m->counted = 0u;
 	if (m->cgroup[0] != '\0') {
 		char *leaf = strrchr(m->cgroup, '/');
 
@@ -755,8 +764,17 @@ static const char *read_plan(hull_machine *m, const hull_sexpr_doc *doc)
 	}
 	{
 		hull_sexpr_form given;
+		int             guaranteed = hull_access_find(doc, &machine, "guaranteed", &given);
 
-		if (hull_access_find(doc, &machine, "guaranteed", &given)) {
+		/* (benchmark ...) is (guaranteed ...) and the rest a measurement
+		 * wants, so one of them; read as the other is. */
+		if (hull_access_find(doc, &machine, "benchmark", &given)) {
+			if (guaranteed)
+				return "(benchmark ...) is (guaranteed ...) and more: give one of them";
+			guaranteed = 1;
+			m->benchmark = 1;
+		}
+		if (guaranteed) {
 			if ((source = hull_access_value(doc, &given, "cpus")) != NULL) {
 				m->guaranteed_cpus = (unsigned)strtoul(source, NULL, 10);
 				free(source);
@@ -3451,8 +3469,9 @@ static const char *own_limits(hull_machine *m)
 			why = "pids.max could not be written";
 	}
 	if (why == NULL && (m->guaranteed_cpus != 0u || m->guaranteed_memory != 0u))
-		why = hull_cgroup_guarantee(m->cgroup, base, m->guaranteed_cpus, m->guaranteed_memory,
-		                            m->guaranteed_root, (const uint8_t *)m->plan, m->plan_length);
+		why = hull_cgroup_guarantee(m->cgroup, base, m->guaranteed_cpus, m->guaranteed_memory, m->benchmark,
+		                            m->guaranteed_root, (const uint8_t *)m->plan, m->plan_length,
+		                            m->counters, &m->counted);
 	/* Its network is its pasta's, which the host's load would otherwise
 	 * reach: on its CPUs too, and its memory counted with the machine's. */
 	if (why == NULL && m->guaranteed_cpus != 0u && m->pasta > 0) {
@@ -3463,6 +3482,16 @@ static const char *own_limits(hull_machine *m)
 	if (why != NULL && m->cgroup[0] == '\0')
 		hull_cgroup_settle(base);
 	pthread_mutex_unlock(&hull_cgroup_lock);
+	/* What a benchmark starts under, on its stderr. */
+	if (why == NULL && m->benchmark) {
+		char   said[600];
+		size_t n;
+
+		hull_bench_seen(m->cgroup, &m->bench_before);
+		hull_bench_count(&m->bench_before, m->counters, m->counted);
+		n = hull_bench_said(&m->bench_before, NULL, said, sizeof said);
+		host->on_data(m->core, NULL, 2, (const uint8_t *)said, n);
+	}
 	return why;
 }
 
@@ -3513,6 +3542,20 @@ static void say_limits(hull_machine *m)
 
 		host->on_data(m->core, NULL, 2, (const uint8_t *)said, (size_t)n);
 	}
+	/* What it ended under, beside what it started under. */
+	if (m->benchmark && m->cgroup[0] != '\0') {
+		hull_bench_look now;
+		char            line[600];
+		size_t          n;
+
+		hull_bench_seen(m->cgroup, &now);
+		hull_bench_count(&now, m->counters, m->counted);
+		n = hull_bench_said(&m->bench_before, &now, line, sizeof line);
+		host->on_data(m->core, NULL, 2, (const uint8_t *)line, n);
+	}
+	for (unsigned i = 0u; i < m->counted; i++)
+		close(m->counters[i]);
+	m->counted = 0u;
 }
 
 /*
@@ -5533,6 +5576,10 @@ static const hull_cap_entry entries[] = {
 	{ "guaranteed.memory",      HULL_SUP_NATIVE,
 	  "memory.min of a cgroup of hull's own, within the memory=SIZE /etc/hull/users gives the user",
 	  NULL },
+	{ "benchmark.clock.real",   HULL_SUP_NATIVE,   "the host's clock, as every machine of this engine's", NULL },
+	{ "benchmark.clock.instructions", HULL_SUP_REJECTED,
+	  "a chroot's programs run on the host's CPUs and clock: a clock that is the instructions' count "
+	  "is an emulated machine's, (backend emu)", NULL },
 	{ "guaranteed.cpus",        HULL_SUP_NATIVE,
 	  "a cpuset partition, CPUs no other process has, within the cpus=N /etc/hull/users gives the "
 	  "user, made by hull-root where /etc/hull/root.conf lists the user for it (USER * "

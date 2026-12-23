@@ -22,6 +22,7 @@
 #include <time.h>
 #include <unistd.h>
 
+#include "hold.h"
 #include "iocost.h"
 #include "rootmode.h"
 
@@ -251,6 +252,82 @@ static void cpu_format(const cpu_set_bits *set, char *out, size_t cap)
 			at += (size_t)snprintf(out + at, cap - at, "%s%u", at != 0u ? "," : "", c);
 }
 
+/* `cpus` CPUs of `ceiling` not `taken` added to `chosen`, whole cores
+ * first, both of a core's threads, then what is left: how many. */
+static unsigned choose(const cpu_set_bits *ceiling, const cpu_set_bits *taken, unsigned cpus,
+                       cpu_set_bits *chosen)
+{
+	char     text[8192];
+	unsigned count = 0u;
+
+	for (int pass = 0; pass < 2 && count < cpus; pass++)
+		for (unsigned c = 0u; c < MAX_CPUS && count < cpus; c++) {
+			cpu_set_bits core;
+			char         path[96];
+			FILE        *in;
+			int          n = 1;
+			int          free_all = 1;
+
+			if (!cpu_has(ceiling, c) || cpu_has(taken, c) || cpu_has(chosen, c))
+				continue;
+			memset(&core, 0, sizeof core);
+			cpu_add(&core, c);
+			snprintf(path, sizeof path, "/sys/devices/system/cpu/cpu%u/topology/thread_siblings_list", c);
+			if (pass == 0 && (in = fopen(path, "re")) != NULL) {
+				if (fgets(text, sizeof text, in) != NULL) {
+					memset(&core, 0, sizeof core);
+					n = cpu_parse(text, &core);
+				}
+				fclose(in);
+			}
+			for (unsigned k = 0u; k < MAX_CPUS && n > 0; k++)
+				if (cpu_has(&core, k) && (!cpu_has(ceiling, k) || cpu_has(taken, k) || cpu_has(chosen, k)))
+					free_all = 0;
+			if (n <= 0 || !free_all || count + (unsigned)n > cpus)
+				continue;
+			for (unsigned k = 0u; k < MAX_CPUS; k++)
+				if (cpu_has(&core, k))
+					cpu_add(chosen, k);
+			count += (unsigned)n;
+		}
+	return count;
+}
+
+/* The NUMA node whose CPUs `cpus` of `ceiling` not `taken` can be,
+ * chosen into `chosen`: its number, -1 where the host names no node, or
+ * -2 where no node has that many free. */
+static int choose_node(const cpu_set_bits *ceiling, const cpu_set_bits *taken, unsigned cpus,
+                       cpu_set_bits *chosen)
+{
+	int found = 0;
+
+	for (unsigned node = 0u; node < 1024u; node++) {
+		cpu_set_bits own;
+		cpu_set_bits local;
+		char         path[96];
+		char         text[8192];
+		FILE        *in;
+
+		snprintf(path, sizeof path, "/sys/devices/system/node/node%u/cpulist", node);
+		if ((in = fopen(path, "re")) == NULL)
+			continue;
+		found = 1;
+		memset(&own, 0, sizeof own);
+		if (fgets(text, sizeof text, in) == NULL || cpu_parse(text, &own) <= 0) {
+			fclose(in);
+			continue;
+		}
+		fclose(in);
+		for (size_t i = 0u; i < sizeof local.bit; i++)
+			local.bit[i] = (unsigned char)(ceiling->bit[i] & own.bit[i]);
+		memset(chosen, 0, sizeof *chosen);
+		if (choose(&local, taken, cpus, chosen) == cpus)
+			return (int)node;
+	}
+	memset(chosen, 0, sizeof *chosen);
+	return found ? -2 : -1;
+}
+
 /* The first line of a cgroup's `file`, or "" where there is none. */
 void hull_cgroup_read(const char *dir, const char *file, char *out, size_t cap)
 {
@@ -342,10 +419,14 @@ static void weigh(const char *cgroup, const char *base, const char *parent)
  * root's to make, so hull-root's in root mode. NULL, or why.
  */
 const char *hull_cgroup_guarantee(const char *cgroup, const char *base, unsigned cpus,
-                                  unsigned long long memory, const char *root_hash,
-                                  const uint8_t *plan, size_t plan_length)
+                                  unsigned long long memory, int benchmark, const char *root_hash,
+                                  const uint8_t *plan, size_t plan_length, int *counters,
+                                  unsigned *counted)
 {
 	static char  why[600];
+	const char  *word = benchmark ? "benchmark" : "guaranteed";
+	int          node = -1;
+	int          handed[HULL_HOLD_COUNTERS];
 	char         parent[4200];
 	char         text[8192];
 	cpu_set_bits ceiling;
@@ -355,6 +436,7 @@ const char *hull_cgroup_guarantee(const char *cgroup, const char *base, unsigned
 	int          most;
 	char        *slash;
 
+	*counted = 0u;
 	snprintf(parent, sizeof parent, "%s", base);
 	if ((slash = strrchr(parent, '/')) != NULL)
 		*slash = '\0';
@@ -370,12 +452,14 @@ const char *hull_cgroup_guarantee(const char *cgroup, const char *base, unsigned
 		gather(base, NULL);
 		hull_cgroup_read(base, "memory.min", text, sizeof text);
 		asked = strtoull(text, NULL, 10);
-		if (kept == 0ull)
-			return "(guaranteed (memory SIZE)) wants memory=SIZE after the user's name in "
-			       "/etc/hull/users, which /etc/init.d/hull gives as the most their machines keep";
+		if (kept == 0ull) {
+			snprintf(why, sizeof why, "(%s (memory SIZE)) wants memory=SIZE after the user's name in "
+			         "/etc/hull/users, which /etc/init.d/hull gives as the most their machines keep", word);
+			return why;
+		}
 		if (asked > kept) {
-			snprintf(why, sizeof why, "(guaranteed (memory SIZE)): the user's machines would keep "
-			         "%llu MiB together, and /etc/hull/users gives them %llu MiB", asked >> 20, kept >> 20);
+			snprintf(why, sizeof why, "(%s (memory SIZE)): the user's machines would keep "
+			         "%llu MiB together, and /etc/hull/users gives them %llu MiB", word, asked >> 20, kept >> 20);
 			return why;
 		}
 	}
@@ -385,9 +469,11 @@ const char *hull_cgroup_guarantee(const char *cgroup, const char *base, unsigned
 	memset(&taken, 0, sizeof taken);
 	memset(&chosen, 0, sizeof chosen);
 	hull_cgroup_read(parent, "cpuset.cpus.exclusive", text, sizeof text);
-	if ((most = cpu_parse(text, &ceiling)) <= 0)
-		return "(guaranteed (cpus N)) wants cpus=N after the user's name in /etc/hull/users, "
-		       "which /etc/init.d/hull gives as the CPUs their machines may have alone";
+	if ((most = cpu_parse(text, &ceiling)) <= 0) {
+		snprintf(why, sizeof why, "(%s (cpus N)) wants cpus=N after the user's name in /etc/hull/users, "
+		         "which /etc/init.d/hull gives as the CPUs their machines may have alone", word);
+		return why;
+	}
 	{
 		DIR           *list = opendir(base);
 		struct dirent *entry;
@@ -405,45 +491,44 @@ const char *hull_cgroup_guarantee(const char *cgroup, const char *base, unsigned
 		if (list != NULL)
 			closedir(list);
 	}
-	/* Whole cores first, both of a core's threads, then what is left. */
-	for (int pass = 0; pass < 2 && count < cpus; pass++)
-		for (unsigned c = 0u; c < MAX_CPUS && count < cpus; c++) {
-			cpu_set_bits core;
-			char         path[96];
-			FILE        *in;
-			int          n = 1;
-			int          free_all = 1;
+	/* And every other core's of the user's: a core of another runtime
+	 * directory -- test-run's, a suite's -- may hold CPUs of the same
+	 * ceiling, which the kernel then refuses a second partition. */
+	{
+		DIR           *list = opendir(parent);
+		struct dirent *entry;
+		const char    *own = strrchr(base, '/') != NULL ? strrchr(base, '/') + 1 : base;
 
-			if (!cpu_has(&ceiling, c) || cpu_has(&taken, c) || cpu_has(&chosen, c))
+		while (list != NULL && (entry = readdir(list)) != NULL) {
+			char other[4300];
+
+			if (strncmp(entry->d_name, "core-", 5u) != 0 || strcmp(entry->d_name, own) == 0 ||
+			    (size_t)snprintf(other, sizeof other, "%s/%s", parent, entry->d_name) >= sizeof other)
 				continue;
-			memset(&core, 0, sizeof core);
-			cpu_add(&core, c);
-			snprintf(path, sizeof path, "/sys/devices/system/cpu/cpu%u/topology/thread_siblings_list", c);
-			if (pass == 0 && (in = fopen(path, "re")) != NULL) {
-				if (fgets(text, sizeof text, in) != NULL) {
-					memset(&core, 0, sizeof core);
-					n = cpu_parse(text, &core);
-				}
-				fclose(in);
-			}
-			for (unsigned k = 0u; k < MAX_CPUS && n > 0; k++)
-				if (cpu_has(&core, k) && (!cpu_has(&ceiling, k) || cpu_has(&taken, k) || cpu_has(&chosen, k)))
-					free_all = 0;
-			if (n <= 0 || !free_all || count + (unsigned)n > cpus)
-				continue;
-			for (unsigned k = 0u; k < MAX_CPUS; k++)
-				if (cpu_has(&core, k))
-					cpu_add(&chosen, k);
-			count += (unsigned)n;
+			hull_cgroup_read(other, "cpuset.cpus.exclusive", text, sizeof text);
+			(void)cpu_parse(text, &taken);
 		}
+		if (list != NULL)
+			closedir(list);
+	}
+	/* A benchmark's CPUs on one NUMA node, its memory there too, so that
+	 * no run's reads cross to the other node's memory and another's not. */
+	if (benchmark && (node = choose_node(&ceiling, &taken, cpus, &chosen)) >= 0)
+		count = cpus;
+	else if (node == -2 && cpus <= (unsigned)most) {
+		snprintf(why, sizeof why, "(benchmark (cpus %u)): no NUMA node has %u of the CPUs /etc/hull/users "
+		         "gives the user free, which a benchmark's must share, its memory beside them", cpus, cpus);
+		return why;
+	} else
+		count = choose(&ceiling, &taken, cpus, &chosen);
 	if (cpus > (unsigned)most) {
-		snprintf(why, sizeof why, "(guaranteed (cpus %u)) is more than the %d CPUs /etc/hull/users "
-		         "gives the user", cpus, most);
+		snprintf(why, sizeof why, "(%s (cpus %u)) is more than the %d CPUs /etc/hull/users "
+		         "gives the user", word, cpus, most);
 		return why;
 	}
 	if (count < cpus) {
-		snprintf(why, sizeof why, "(guaranteed (cpus %u)): %u of the %d CPUs /etc/hull/users gives the "
-		         "user are free, the others their other machines'", cpus, count, most);
+		snprintf(why, sizeof why, "(%s (cpus %u)): %u of the %d CPUs /etc/hull/users gives the "
+		         "user are free, the others their other machines'", word, cpus, count, most);
 		return why;
 	}
 	gather(base, &chosen);
@@ -459,14 +544,37 @@ const char *hull_cgroup_guarantee(const char *cgroup, const char *base, unsigned
 		const char *args[] = { "cpus", root_hash != NULL && root_hash[0] != '\0' ? root_hash : "-",
 		                       cgroup, NULL };
 
-		if (hull_root_call(args, plan, plan_length, NULL, 0u, why,
-		                   sizeof why) != 0)
+		/* A benchmark's counters come back, where hull-root opens them. */
+		for (unsigned i = 0u; i < HULL_HOLD_COUNTERS; i++)
+			handed[i] = -1;
+		if (hull_root_call(args, plan, plan_length, benchmark ? handed : NULL,
+		                   benchmark ? HULL_HOLD_COUNTERS : 0u, why, sizeof why) != 0)
 			return why;
+		for (unsigned i = 0u; benchmark && i < HULL_HOLD_COUNTERS; i++)
+			if (handed[i] >= 0)
+				counters[(*counted)++] = handed[i];
 	}
 	hull_cgroup_read(cgroup, "cpuset.cpus.partition", text, sizeof text);
 	if (strcmp(text, "root") != 0) {
 		snprintf(why, sizeof why, "the kernel made the machine's cgroup no cpuset partition: %.200s", text);
 		return why;
+	}
+	/* A benchmark's memory from its CPUs' node alone, and none of it
+	 * swapped: a page read back from swap is a disk's time in the run. */
+	if (benchmark && node >= 0) {
+		snprintf(text, sizeof text, "%d", node);
+		if (hull_cgroup_write(cgroup, "cpuset.mems", text) != 0) {
+			snprintf(why, sizeof why, "(benchmark ...): the machine's memory could not be kept to NUMA "
+			         "node %d, its CPUs': %s", node, strerror(errno));
+			return why;
+		}
+	}
+	if (benchmark) {
+		char swap[4400];
+
+		snprintf(swap, sizeof swap, "%s/memory.swap.max", cgroup);
+		if (access(swap, F_OK) == 0 && hull_cgroup_write(cgroup, "memory.swap.max", "0") != 0)
+			return "(benchmark ...): the machine's memory.swap.max could not be written";
 	}
 	/* The I/O half, root's part: io.cost on, the user's cgroup weighted
 	 * among the host's. What hull-root said, it said of that. */
@@ -474,9 +582,14 @@ const char *hull_cgroup_guarantee(const char *cgroup, const char *base, unsigned
 		const char *note = hull_iocost_on(strcmp(parent, "/sys/fs/cgroup") == 0 ? NULL : parent);
 
 		if (note != NULL)
-			fprintf(stderr, "hull: (guaranteed (cpus %u)): %s\n", cpus, note);
+			fprintf(stderr, "hull: (%s (cpus %u)): %s\n", word, cpus, note);
+		/* A benchmark's CPUs held quiet: root's own, as hull-root does. */
+		if (benchmark && (note = hull_hold_on(cgroup)) != NULL)
+			fprintf(stderr, "hull: (benchmark (cpus %u)): %s\n", cpus, note);
+		if (benchmark)
+			*counted = hull_hold_count(cgroup, counters, HULL_HOLD_COUNTERS);
 	} else if (why[0] != '\0')
-		fprintf(stderr, "hull: (guaranteed (cpus %u)): %s\n", cpus, why);
+		fprintf(stderr, "hull: (%s (cpus %u)): %s\n", word, cpus, why);
 	weigh(cgroup, base, parent);
 	return NULL;
 }
@@ -487,9 +600,10 @@ void hull_cgroup_io_off(void)
 	char        why[600];
 	const char *args[] = { "io", "off", NULL };
 
-	if (getuid() == 0)
+	if (getuid() == 0) {
 		hull_iocost_off();
-	else
+		hull_hold_off();
+	} else
 		(void)hull_root_call(args, NULL, 0u, NULL, 0u, why, sizeof why);
 }
 

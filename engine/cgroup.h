@@ -58,11 +58,16 @@ void hull_cgroup_gather(const char *base);
  * N CPUs of its cpuset.cpus.exclusive no other machine there has, whole
  * cores first, made a cpuset partition -- by the core itself where it runs
  * as root, else by hull-root on `plan`, whose root hash is `root_hash`.
- * NULL, or why.
+ * `benchmark`, (benchmark ...): the CPUs on one NUMA node, the memory
+ * from it, none of it swapped, and where root's listing grants it the CPUs
+ * held quiet (hold.h) and what runs on them counted: its counters into
+ * `counters`, HULL_HOLD_COUNTERS at most, how many into `counted`. NULL,
+ * or why.
  */
 const char *hull_cgroup_guarantee(const char *cgroup, const char *base, unsigned cpus,
-                                  unsigned long long memory, const char *root_hash,
-                                  const uint8_t *plan, size_t plan_length);
+                                  unsigned long long memory, int benchmark, const char *root_hash,
+                                  const uint8_t *plan, size_t plan_length, int *counters,
+                                  unsigned *counted);
 
 /* The I/O half of a guarantee back as it was found once a machine
  * guaranteed CPUs has gone, where no other is left (iocost.h): by the core

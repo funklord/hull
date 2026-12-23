@@ -58,6 +58,44 @@ conf() { # NAME LIMITS: each its own name, as a file's machine is its directory'
 }
 conf a '(pool "quiet") (guaranteed (cpus 2) (memory "256M"))'
 conf b '(cpus 2)'
+# The benchmarks: C in real time, E emulated with a clock that is its
+# count of instructions (backend emu), so 1 s of its own time, some 7 of
+# the host's, inside a load's 14.
+conf c '(benchmark (cpus 2) (memory "256M"))'
+printf '(machine (source "dir:/") (backend emu) (hostname "e") (network none) (memory "512M") (benchmark (cpus 2) (clock instructions)) (command "%s" "bench" "1" "1"))\n' \
+	"$probe" > "$dir/e.conf"
+
+# A benchmark, (benchmark (cpus 2) (memory "256M")): its CPUs one NUMA
+# node's, its memory from that node, and what it ran under said as it
+# starts and as it ends.
+printf '(machine (source "dir:/") (backend chroot) (hostname "m") (network none) (security (readonly_root true)) (benchmark (cpus 2) (memory "256M")) (command "/bin/sh" "-c" "grep -E %s /proc/self/status"))\n' \
+	"'^(Cpus|Mems)_allowed_list'" > "$dir/m.conf"
+said=$(cd / && timeout -k 2 60 "$hull" run -f "$dir/m.conf" 2>&1 | grep -v ': emulated: ')
+cpus=$(printf '%s\n' "$said" | sed -n 's/^Cpus_allowed_list:[[:space:]]*//p')
+mems=$(printf '%s\n' "$said" | sed -n 's/^Mems_allowed_list:[[:space:]]*//p')
+on_node=no
+if [ -n "$cpus" ] && [ -r "/sys/devices/system/node/node$mems/cpulist" ]; then
+	on_node=yes
+	# Every CPU of the machine's among its node's, both as lists.
+	for c in $(printf '%s\n' "$cpus" | tr ',' ' '); do
+		python3 -I -c '
+import sys
+def cpus(t):
+	s = set()
+	for part in t.strip().split(","):
+		a, _, b = part.partition("-")
+		s.update(range(int(a), int(b or a) + 1))
+	return s
+sys.exit(0 if cpus(sys.argv[1]) <= cpus(open(sys.argv[2]).read()) else 1)' "$c" "/sys/devices/system/node/node$mems/cpulist" || on_node=no
+	done
+elif [ -n "$cpus" ] && [ ! -d /sys/devices/system/node/node0 ]; then
+	on_node=yes  # a host with no NUMA nodes named
+fi
+cases=$((cases + 1))
+[ "$on_node" = yes ] &&
+	printf '%s\n' "$said" | grep -q "^hull: benchmark: CPUs $cpus alone, memory from node $mems, kept and not swapped" &&
+	printf '%s\n' "$said" | grep -q '^hull: benchmark: over [0-9.]* s its CPUs took [0-9]* interrupts' ||
+	fail "a benchmark's CPUs and memory were not one node's, or it did not say what it ran under" "$said"
 
 bench() { # NAME: its bench line, or the run's whole output
 	out=$(cd / && timeout -k 2 60 "$hull" run -f "$dir/$1.conf" 2>&1)
@@ -104,6 +142,14 @@ p99() { sed -n 's/.* p99 \([0-9]*\) us.*/\1/p'; }
 
 aq=$(bench a)
 bq=$(bench b)
+cq=$(bench c)
+eq=$(bench e)
+printf 'quiet: quiet   C %s\nquiet: quiet   E %s\n' "$cq" "$eq"
+w_cq=$(printf '%s\n' "$cq" | work)
+w_eq=$(printf '%s\n' "$eq" | work)
+cases=$((cases + 1))
+[ -n "$w_cq" ] && [ -n "$w_eq" ] || fail "a benchmark did not run its bench on a quiet host" "C: $cq
+E: $eq"
 w_aq=$(printf '%s\n' "$aq" | work)
 w_bq=$(printf '%s\n' "$bq" | work)
 printf 'quiet: quiet   A %s\nquiet: quiet   B %s\n' "$aq" "$bq"
@@ -114,7 +160,10 @@ hurt=0
 for profile in spin crowd memory; do
 	al=$(load $profile a)
 	bl=$(load $profile b)
+	cl=$(load $profile c)
+	el=$(load $profile e)
 	printf 'quiet: %-7s A %s\nquiet: %-7s B %s\n' "$profile" "$al" "$profile" "$bl"
+	printf 'quiet: %-7s C %s\nquiet: %-7s E %s\n' "$profile" "$cl" "$profile" "$el"
 	said="quiet: A $aq, B $bq
 $profile: A $al, B $bl"
 	w_al=$(printf '%s\n' "$al" | work)
@@ -123,6 +172,19 @@ $profile: A $al, B $bl"
 	p_bl=$(printf '%s\n' "$bl" | p99)
 	{ [ -n "$w_bl" ] && [ -n "$w_bq" ] && [ $((w_bl * 100)) -lt $((w_bq * 85)) ]; } ||
 		{ [ -n "$p_bl" ] && [ "$p_bl" -ge 500 ]; } && hurt=$((hurt + 1))
+	# A benchmark's result, whatever the load: in real time within 3% of
+	# its quiet run's (1.4% the most seen, the memory bus's, on dl180g6-01
+	# at load 50, 2026-12-23), and by its instructions within 1% (0.4%).
+	w_cl=$(printf '%s\n' "$cl" | work)
+	w_el=$(printf '%s\n' "$el" | work)
+	cases=$((cases + 1))
+	[ -n "$w_cq" ] && [ -n "$w_cl" ] && [ $((w_cl * 100)) -ge $((w_cq * 97)) ] && [ $((w_cl * 100)) -le $((w_cq * 103)) ] ||
+		fail "under $profile the real-time benchmark's result moved more than 3%" "quiet: C $cq
+$profile: C $cl"
+	cases=$((cases + 1))
+	[ -n "$w_eq" ] && [ -n "$w_el" ] && [ $((w_el * 100)) -ge $((w_eq * 99)) ] && [ $((w_el * 100)) -le $((w_eq * 101)) ] ||
+		fail "under $profile the benchmark by instructions moved more than 1%" "quiet: E $eq
+$profile: E $el"
 	cases=$((cases + 1))
 	[ -n "$w_aq" ] && [ -n "$w_al" ] && [ $((w_al * 100)) -ge $((w_aq * 85)) ] ||
 		fail "under $profile the guaranteed machine lost more than 15% of its work" "$said"
@@ -175,8 +237,14 @@ disk() { # NAME [flood]: its disk line, or the run's whole output, and cost=
 	printf 'cost=%s\n' "$(cat "$dir/io/during")"
 }
 reads() { sed -n 's/^disk=reads \([0-9]*\)\/s.*/\1/p'; }
+# Another core of the user's holding CPUs -- test-run's, a suite's of
+# another runtime directory -- has io.cost on and some of the ceiling: the
+# disk's comparison and the pool's whole ceiling cannot be had meanwhile.
+elsewhere() { cat "$own"/core-*/cpuset.cpus.exclusive 2> /dev/null | tr -d '\n '; }
 if [ ! -e /sys/fs/cgroup/io.cost.qos ]; then
 	printf 'quiet: disk skipped: this kernel has no io.cost\n'
+elif [ -n "$(elsewhere)" ]; then
+	printf 'quiet: disk skipped: another core of the user'"'"'s holds CPUs %s, its io.cost on\n' "$(elsewhere)"
 else
 	before=$(grep -c ' enable=1 ' /sys/fs/cgroup/io.cost.qos)
 	timeout 120 dd if=/dev/zero of="$dir/io/read.dat" bs=1M count=2048 oflag=direct status=none
@@ -213,32 +281,36 @@ fi
 # the whole ceiling each, started together, one after the other, the
 # second waiting for the first's CPUs and given the same.
 whole=$(printf '%s\n' "$ceiling" | tr ',' '\n' | awk -F- '{ n += ($2 == "" ? 1 : $2 - $1 + 1) } END { print n }')
-printf '(machine (source "dir:/") (backend chroot) (hostname "plain") (network none) (pool "quiet") (command "/bin/true"))\n' > "$dir/plain.conf"
-for n in 1 2; do
-	printf '(machine (source "dir:/") (backend chroot) (hostname "w%s") (network none) (security (readonly_root true)) (pool "quiet") (guaranteed (cpus %s)) (command "/bin/sh" "-c" "date +start=%%s; grep Cpus_allowed_list /proc/self/status; sleep 3; date +end=%%s"))\n' \
-		"$n" "$whole" > "$dir/w$n.conf"
-done
-plain=$(cd / && timeout -k 2 30 "$hull" run -f "$dir/plain.conf" 2>&1; echo "status=$?")
-(cd / && timeout -k 2 40 "$hull" run --wait 30s -f "$dir/w1.conf" > "$dir/w1.out" 2>&1) &
-first=$!
-sleep 0.5
-(cd / && timeout -k 2 40 "$hull" run --wait 30s -f "$dir/w2.conf" > "$dir/w2.out" 2>&1) &
-second=$!
-wait $first $second
-w1=$(grep -v 'machine on' "$dir/w1.out")
-w2=$(grep -v 'machine on' "$dir/w2.out")
-printf 'quiet: pool, %s CPUs each: w1 %s / w2 %s\n' "$whole" "$(printf '%s' "$w1" | tr '\n' ' ')" "$(printf '%s' "$w2" | tr '\n' ' ')"
-cases=$((cases + 1))
-printf '%s\n' "$plain" | grep -q 'pool quiet is guaranteed' && printf '%s\n' "$plain" | grep -qx 'status=125' ||
-	fail "a run asking no guaranteed CPUs was let into the quiet pool" "$plain"
-cases=$((cases + 1))
-end1=$(printf '%s\n' "$w1" | sed -n 's/^end=//p')
-start2=$(printf '%s\n' "$w2" | sed -n 's/^start=//p')
-[ -n "$end1" ] && [ -n "$start2" ] && [ "$start2" -ge "$end1" ] &&
-	printf '%s\n' "$w2" | grep -q 'waiting for a slot of pool quiet' &&
-	[ "$(printf '%s\n' "$w1" | grep Cpus_allowed)" = "$(printf '%s\n' "$w2" | grep Cpus_allowed)" ] ||
-	fail "two runs asking the whole ceiling did not run one after the other on its CPUs" "w1: $w1
-w2: $w2"
+if [ -n "$(elsewhere)" ]; then
+	printf 'quiet: pool skipped: another core of the user'"'"'s holds CPUs %s of the ceiling\n' "$(elsewhere)"
+else
+	printf '(machine (source "dir:/") (backend chroot) (hostname "plain") (network none) (pool "quiet") (command "/bin/true"))\n' > "$dir/plain.conf"
+	for n in 1 2; do
+		printf '(machine (source "dir:/") (backend chroot) (hostname "w%s") (network none) (security (readonly_root true)) (pool "quiet") (guaranteed (cpus %s)) (command "/bin/sh" "-c" "date +start=%%s; grep Cpus_allowed_list /proc/self/status; sleep 3; date +end=%%s"))\n' \
+			"$n" "$whole" > "$dir/w$n.conf"
+	done
+	plain=$(cd / && timeout -k 2 30 "$hull" run -f "$dir/plain.conf" 2>&1; echo "status=$?")
+	(cd / && timeout -k 2 40 "$hull" run --wait 30s -f "$dir/w1.conf" > "$dir/w1.out" 2>&1) &
+	first=$!
+	sleep 0.5
+	(cd / && timeout -k 2 40 "$hull" run --wait 30s -f "$dir/w2.conf" > "$dir/w2.out" 2>&1) &
+	second=$!
+	wait $first $second
+	w1=$(grep -v 'machine on' "$dir/w1.out")
+	w2=$(grep -v 'machine on' "$dir/w2.out")
+	printf 'quiet: pool, %s CPUs each: w1 %s / w2 %s\n' "$whole" "$(printf '%s' "$w1" | tr '\n' ' ')" "$(printf '%s' "$w2" | tr '\n' ' ')"
+	cases=$((cases + 1))
+	printf '%s\n' "$plain" | grep -q 'pool quiet is guaranteed' && printf '%s\n' "$plain" | grep -qx 'status=125' ||
+		fail "a run asking no guaranteed CPUs was let into the quiet pool" "$plain"
+	cases=$((cases + 1))
+	end1=$(printf '%s\n' "$w1" | sed -n 's/^end=//p')
+	start2=$(printf '%s\n' "$w2" | sed -n 's/^start=//p')
+	[ -n "$end1" ] && [ -n "$start2" ] && [ "$start2" -ge "$end1" ] &&
+		printf '%s\n' "$w2" | grep -q 'waiting for a slot of pool quiet' &&
+		[ "$(printf '%s\n' "$w1" | grep Cpus_allowed)" = "$(printf '%s\n' "$w2" | grep Cpus_allowed)" ] ||
+		fail "two runs asking the whole ceiling did not run one after the other on its CPUs" "w1: $w1
+	w2: $w2"
+fi
 # The control: a load that costs the unguaranteed machine nothing showed
 # nothing of the guarantee. The kernel's share between cgroups keeps most
 # of B's work under these loads; what they take is its wakes' lateness.

@@ -40,11 +40,19 @@
  *                                   and the I/O half, io.cost on the
  *                                   host's disks and the user's cgroup
  *                                   weighted above the rest, while
- *                                   any machine of theirs is guaranteed
+ *                                   any machine of theirs is guaranteed;
+ *                                   and where the plan's machine is a
+ *                                   (benchmark ...) and the listing
+ *                                   names the user for benchmark.cpus
+ *                                   too, its CPUs held quiet (hold.h):
+ *                                   no idle state with a wake's latency
+ *                                   on them, interrupts routed off them
  *   hull-root io off                that I/O half back as it was found
- *                                   where no guaranteed machine is left:
- *                                   anybody may ask, since it only ever
- *                                   comes to what the cgroups say
+ *                                   where no guaranteed machine is left,
+ *                                   and what was held for a benchmark
+ *                                   whose cgroup has gone: anybody may
+ *                                   ask, since it only ever comes to
+ *                                   what the cgroups say
  *
  * Installed setuid root by `make install-root` and by nothing else; a host
  * without it has no root mode. It does the least root has to: it reads the
@@ -56,7 +64,8 @@
  * exec or a stop only where a line names the user and the plan. A line
  * may name `*` for the plan where every field it lists is one whose reach
  * root bounds elsewhere -- guaranteed.cpus, held to the CPUs
- * /etc/init.d/hull gave the user -- so the host's owner grants it once
+ * /etc/init.d/hull gave the user, and benchmark.cpus, which holds those
+ * same CPUs quiet and gives them back -- so the host's owner grants it once
  * rather than plan by plan; `*` grants no other field. Every
  * call is logged, a refusal too, and one whose line cannot be written is
  * refused: root is never used unrecorded.
@@ -78,6 +87,7 @@
 
 #define _GNU_SOURCE
 
+#include "hold.h"
 #include "iocost.h"
 
 #include <errno.h>
@@ -335,7 +345,8 @@ static int listed(int fd, const char *user, const char *hash, char *const *field
 
 			/* Any plan, for fields root bounds elsewhere alone. */
 			for (int i = 0; i < field_count && bounded; i++)
-				bounded = strcmp(fields[i], "guaranteed.cpus") == 0;
+				bounded = strcmp(fields[i], "guaranteed.cpus") == 0 ||
+				          strcmp(fields[i], "benchmark.cpus") == 0;
 			if (!bounded)
 				continue;
 		}
@@ -392,11 +403,13 @@ static int hand_back(const int *fds, unsigned count, const char *what)
 {
 	char            byte = 0;
 	struct iovec    v = { &byte, 1u };
-	char            control[CMSG_SPACE(3u * sizeof(int))];
+	char            control[CMSG_SPACE(HULL_HOLD_COUNTERS * sizeof(int))];
 	struct msghdr   message = { .msg_iov = &v, .msg_iovlen = 1u, .msg_control = control,
 	                            .msg_controllen = CMSG_SPACE(count * sizeof(int)) };
 	struct cmsghdr *c;
 
+	if (count == 0u || count > HULL_HOLD_COUNTERS)
+		return fail(what, "nothing, or too much, to hand back");
 	memset(control, 0, sizeof control);
 	c = CMSG_FIRSTHDR(&message);
 	c->cmsg_level = SOL_SOCKET;
@@ -741,7 +754,10 @@ static int read_at(int dir, const char *name, char *out, size_t cap)
 	return 0;
 }
 
-static int cpus(const uint8_t *plan, size_t length, size_t machine, const char *path, uid_t uid)
+/* `hold`: 0 where the machine is a benchmark the listing grants
+ * benchmark.cpus, 77 where it is one it does not, -1 where it is none. */
+static int cpus(const uint8_t *plan, size_t length, size_t machine, const char *path, uid_t uid,
+                int hold)
 {
 	unsigned char ceiling[MAX_CPUS / 8];
 	unsigned char asked[MAX_CPUS / 8];
@@ -759,10 +775,13 @@ static int cpus(const uint8_t *plan, size_t length, size_t machine, const char *
 	int           fd;
 	int           depth = 0;
 
-	if (!entry_of(plan, length, machine, "guaranteed", &start, &end, &value) ||
+	/* (benchmark (cpus N)) asks the same CPUs, the planner resolving it
+	 * as guaranteed.cpus. */
+	if ((!entry_of(plan, length, machine, "guaranteed", &start, &end, &value) &&
+	     !entry_of(plan, length, machine, "benchmark", &start, &end, &value)) ||
 	    !value_of(plan, length, start, "cpus", wanted, sizeof wanted) ||
 	    (most = strtol(wanted, NULL, 10)) <= 0)
-		return fail("the plan's machine asks no (guaranteed (cpus N))", NULL);
+		return fail("the plan's machine asks no (guaranteed (cpus N)) or (benchmark (cpus N))", NULL);
 	snprintf(top, sizeof top, "/sys/fs/cgroup/hull-%u/", (unsigned)uid);
 	if (strncmp(path, top, strlen(top)) != 0)
 		return fail("not a cgroup below this user's own", path);
@@ -834,6 +853,26 @@ static int cpus(const uint8_t *plan, size_t length, size_t machine, const char *
 	snprintf(top, sizeof top, "/sys/fs/cgroup/hull-%u", (unsigned)uid);
 	if ((at = hull_iocost_on(top)) != NULL)
 		fprintf(stderr, "hull-root: %s\n", at);
+	/* A benchmark's CPUs held quiet, where the listing grants it; the
+	 * partition standing either way. */
+	if (hold == 0 && (at = hull_hold_on(path)) != NULL)
+		fprintf(stderr, "hull-root: %s\n", at);
+	/* And counted, the counters handed to the caller where it gave a
+	 * socket for them: what only root may open where the kernel's
+	 * perf_event_paranoid is above 2, as Debian's is. */
+	if (hold == 0 && fstat(3, &st) == 0 && S_ISSOCK(st.st_mode)) {
+		int      counters[HULL_HOLD_COUNTERS];
+		unsigned n = hull_hold_count(path, counters, HULL_HOLD_COUNTERS);
+
+		if (n == 0u)
+			fprintf(stderr, "hull-root: the benchmark's instructions are not counted: no counter "
+			        "the kernel would open on its CPUs\n");
+		else if (hand_back(counters, n, "the benchmark's counters") != 0)
+			return 1;
+	}
+	if (hold == 77)
+		fprintf(stderr, "hull-root: the benchmark's CPUs are not held quiet (idle states, interrupts): "
+		        "/etc/hull/root.conf lists no `USER * benchmark.cpus` for this user\n");
 	return 0;
 }
 
@@ -856,6 +895,8 @@ int main(int argc, char **argv)
 	char           *bridge_field[] = { (char *)"network.bridge" };
 	char           *device_field[] = { (char *)"devices.root" };
 	char           *cpus_field[] = { (char *)"guaranteed.cpus" };
+	char           *hold_field[] = { (char *)"benchmark.cpus" };
+	int             hold = -1;    /* a benchmark's CPUs held: cpus()'s `hold` */
 	char *const    *fields = argv + 3;
 	int             field_count = argc - 3;
 	static uint8_t  plan[MAX_PLAN + 1];
@@ -950,6 +991,17 @@ int main(int argc, char **argv)
 		return fail(conf_path, why);
 	/* Off is anybody's to ask: it comes only to what the cgroups say. */
 	verdict = io_off ? 0 : listed(conf, user, argv[2], fields, field_count);
+	/* A benchmark's CPUs held quiet is benchmark.cpus's, listed apart. */
+	if (partitioned && verdict == 0) {
+		size_t start;
+		size_t end;
+		size_t value;
+
+		if (entry_of(plan, plan_length, machine, "benchmark", &start, &end, &value)) {
+			(void)lseek(conf, 0, SEEK_SET);
+			hold = listed(conf, user, argv[2], hold_field, 1) == 0 ? 0 : 77;
+		}
+	}
 	close(conf);
 	if (verdict == 1)
 		return fail(conf_path, "it cannot be read whole");
@@ -968,6 +1020,9 @@ int main(int argc, char **argv)
 		at += snprintf(line + at, sizeof line - (size_t)at, " name=%s", argv[3]);
 	if (partitioned && at > 0 && (size_t)at < sizeof line)
 		at += snprintf(line + at, sizeof line - (size_t)at, " cgroup=%s", argv[3]);
+	if (hold >= 0 && at > 0 && (size_t)at < sizeof line)
+		at += snprintf(line + at, sizeof line - (size_t)at, " benchmark.cpus %s",
+		               hold == 0 ? "granted" : "refused");
 	if (at <= 0 || (size_t)at >= sizeof line - 1u)
 		return fail("the audit line is too long", NULL);
 	line[at++] = '\n';
@@ -1001,11 +1056,12 @@ int main(int argc, char **argv)
 		return fail("root's own ids and environment cannot be had", strerror(errno));
 	if (io_off) {
 		hull_iocost_off();
+		hull_hold_off();
 		return 0;
 	}
 	if (deviced)
 		return devices(plan, plan_length, machine, argv[3], uid, gid);
 	if (partitioned)
-		return cpus(plan, plan_length, machine, argv[3], uid);
+		return cpus(plan, plan_length, machine, argv[3], uid, hold);
 	return bridging ? bridge(plan, plan_length, machine, pid) : tap(plan, plan_length, machine);
 }

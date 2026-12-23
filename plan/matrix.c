@@ -550,6 +550,19 @@ hull_matrix_status hull_matrix_resolve(const hull_spec *spec, const hull_sexpr_f
 		/* guaranteed.cpus, root's to give, and guaranteed.memory, not. */
 		else if (hull_sexpr_is(&spec->doc, &key, "guaranteed"))
 			resolve_record(&r, "guaranteed", &entry);
+		/* (benchmark ...) is (guaranteed ...) and the rest a measurement
+		 * wants, which the engines that give the first give: resolved as
+		 * it, so root mode and hull-root's listing grant both alike. */
+		else if (hull_sexpr_is(&spec->doc, &key, "benchmark")) {
+			hull_sexpr_form item;
+			hull_sexpr_form head;
+
+			hull_sexpr_child(&spec->doc, &entry, &item);
+			while (hull_sexpr_next(&spec->doc, &item, &item))
+				resolve_entry(&r, hull_sexpr_child(&spec->doc, &item, &head) &&
+				                  hull_sexpr_is(&spec->doc, &head, "clock") ? "benchmark" : "guaranteed",
+				              &item);
+		}
 		/* wifi.air and wifi.radios, a vm's radios on an air. */
 		else if (hull_sexpr_is(&spec->doc, &key, "wifi"))
 			resolve_record(&r, "wifi", &entry);

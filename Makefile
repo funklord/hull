@@ -113,7 +113,7 @@ PLAN_OBJS = $(BUILD_DIR)/plan/matrix.o $(BUILD_DIR)/plan/registry.o \
 # command line that plans with them. VERSION is the one place the number
 # lives; `hull --version` prints it.
 ENGINE_OBJS = $(BUILD_DIR)/engine/docker.o $(BUILD_DIR)/engine/qemu.o \
-              $(BUILD_DIR)/engine/chroot.o $(BUILD_DIR)/engine/cgroup.o $(BUILD_DIR)/engine/iocost.o $(BUILD_DIR)/engine/modem.o $(BUILD_DIR)/engine/dos.o \
+              $(BUILD_DIR)/engine/chroot.o $(BUILD_DIR)/engine/cgroup.o $(BUILD_DIR)/engine/bench.o $(BUILD_DIR)/engine/hold.o $(BUILD_DIR)/engine/iocost.o $(BUILD_DIR)/engine/modem.o $(BUILD_DIR)/engine/dos.o \
               $(BUILD_DIR)/engine/dosbox.o $(BUILD_DIR)/engine/console.o $(BUILD_DIR)/engine/apple2.o $(BUILD_DIR)/engine/dosemu.o $(BUILD_DIR)/engine/android.o $(BUILD_DIR)/engine/pc.o $(BUILD_DIR)/engine/nbd.o \
               $(BUILD_DIR)/engine/hw.o \
               $(BUILD_DIR)/engine/iso.o \
@@ -1272,8 +1272,8 @@ install-nss: $(NSS_LIB)
 # Its own file, with only hull's sha256, to work out a plan's hash itself,
 # and hostnet.c, the root core's own way onto a host bridge: the less a
 # setuid program holds, the less there is to trust.
-$(ROOT_BIN): root/hull_root.c engine/sha256.c engine/hostnet.c engine/iocost.c engine/sha256.h \
-            engine/hostnet.h engine/iocost.h
+$(ROOT_BIN): root/hull_root.c engine/sha256.c engine/hostnet.c engine/iocost.c engine/hold.c engine/sha256.h \
+            engine/hostnet.h engine/iocost.h engine/hold.h
 	@mkdir -p '$(@D)'
 	$(CC) -Iengine $(HOST_CFLAGS) $(WARNINGS) -pthread -o $@ $(filter %.c,$^)
 

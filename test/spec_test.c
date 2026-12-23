@@ -278,6 +278,12 @@ static void test_records(void)
 	/* A plural key holds its singular entries. */
 	OK(M("(ports (port (host 8080) (guest 80)) (port (host 53) (guest 53) (proto udp)))"));
 	OK(M("(ports)"));
+	/* (benchmark ...), the machine's 65th key, which the walk tracks past
+	 * present's 64 bits: its cpus required, given once. */
+	OK(M("(benchmark (cpus 2) (memory \"1G\"))"));
+	NO(M("(benchmark (memory \"1G\"))"), MISSING, "(benchmark", "machine.benchmark.cpus");
+	NO(M("(benchmark (cpus 2)) (benchmark (cpus 3))"), DUPLICATE, "(benchmark (cpus 3))",
+	   "machine.benchmark");
 	NO(M("(ports (volume (host \"a\") (guest \"/b\")))"), UNKNOWN, "volume",
 	   "machine.ports.volume");
 	NO(M("(ports 80)"), SHAPE, "80", "machine.ports");

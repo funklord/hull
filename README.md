@@ -284,7 +284,8 @@ where nothing else is available, since it needs only user namespaces.
   and costs nothing where they are not. Root's to set. `(cpu_weight N)`
   then shares that out among her machines.
 - Cores and memory the host's load cannot take, `(guaranteed (cpus 4)
-  (memory "2G"))`, for a test that times itself: CPUs no other process
+  (memory "2G"))`, for a test that must not be starved -- and for
+  measuring, `(benchmark ...)`, below, *Benchmarking*: CPUs no other process
   runs on while the machine does, and memory never reclaimed from it,
   within what `/etc/hull/users` gives the user (`ann cpus=4
   memory=8G`, at most 8 CPUs). The cores are root's to give: hull-root,
@@ -1100,6 +1101,117 @@ job can run it first.
   same commands on every backend.
 - **A service.** `hull systemd` writes a user unit that runs a machine
   under the user's own systemd.
+
+## Benchmarking — a result the host's load does not move
+
+A benchmark of *your program* is only worth something if running it again
+gives the same number. On a shared host it does not: other people's
+builds, a test suite on the next core, a disk being flooded, the CPU
+dropping out of turbo because its neighbours are busy. Hull gives a
+machine whose result stays put, so a change in the number is a change in
+your program.
+
+```
+(machine (source "dir:./tree") (backend chroot)
+         (benchmark (cpus 2) (memory "1G"))
+         (command "./my-benchmark"))
+```
+
+That machine gets, while it runs:
+
+- **2 CPUs of its own.** No other process on the host is scheduled on
+  them (a cpuset partition). Whole cores first, both on one NUMA node.
+- **Its memory from that node, kept and never swapped**: `memory.min` of
+  1G, `memory.swap.max` 0.
+- **Its disk ahead of the rest**: the kernel's `io.cost` on, the machine
+  weighted above everything else, off again when it ends.
+- **Its CPUs held quiet**, where the host's owner has allowed it (below):
+  no deep idle states on them, so no wake-up latency, and every
+  interrupt that can move routed elsewhere.
+- **Its instructions and cycles counted** by the hardware's counters,
+  under the same permission.
+- **A record of what it ran under**, on stderr as it starts and as it
+  ends:
+
+```
+hull: benchmark: CPUs 9,21 alone, memory from node 1, kept and not swapped; deep idle not held off, 71 interrupts may land on them; 3327-3331 MHz now, at most 3066, governor userspace; host load 14.47
+hull: benchmark: over 10.0 s its CPUs took 14603 interrupts (1454 a second), were throttled 0 times, ran at 3332-3332 MHz at the end; not counted; host load 15.09
+```
+
+Those two are from the ml350, whose owner has not yet allowed the hold:
+its CPUs were not held quiet, took 1454 interrupts a second, and nothing
+was counted. Allowed, the first line says `deep idle held off` and how
+few interrupts can still reach the CPUs, and the second `counted N
+instructions in M cycles`.
+
+If the hardware throttled its cores for heat during the run, the end line
+says `THROTTLED, the result is not comparable`.
+
+### Two tiers: real time, or counted instructions
+
+| | `(benchmark (cpus 2))` | `(benchmark (cpus 2) (clock instructions))` |
+|---|---|---|
+| Runs on | chroot, vm or emu | emu only (`(backend emu)`, the host's own arch too) |
+| Speed | native | emulated, some 7 times slower here |
+| Real networks, real devices | yes | no: the machine's time is virtual |
+| What moves its result | the memory bus, turbo (which the platform's firmware may own) | almost nothing: its clock is its count of instructions |
+| The same number on another host | no, a time is the host's; its counted instructions are, for the same binary | yes |
+
+The second runs the machine under qemu with `-icount`: the guest's clock
+advances one nanosecond per instruction executed and never runs ahead
+while it waits, so a program that times itself reads the same time
+however loaded the host is, and on any host. Keep its files in its
+memory (a `(scratch ...)` tmpfs, or what it reads once and keeps): a disk
+read finishes at whatever virtual time the host took to answer it.
+
+**Measured** on dl180g6-01 at a load average of about 50 (other people's
+compiles), 2026-12-23, with `make check-quiet`: a fixed piece of work,
+units a second, quiet and while the host's other CPUs spin, while 16 of
+your own machines spin beside it, and while every CPU streams memory:
+
+| Machine | Quiet | Spin | Crowd | Memory | Worst change |
+|---|---|---|---|---|---|
+| `(benchmark (cpus 2) (clock instructions))`, emu | 1655 | 1650 | 1652 | 1649 | 0.4% |
+| `(benchmark (cpus 2))` | 5163 | 5188 | 5178 | 5090 | 1.4% |
+| `(cpus 2)`, an ordinary machine | 5843 | 5665 | 5793 | 5659 | 3.1%, its 1 ms sleeps 6 ms late |
+
+On the ml350, a different host at a load of 50, the emulated benchmark
+read 1649 to 1655.
+
+### What the host's owner sets up, once
+
+The partition and the hold are root's to give; hull asks `hull-root`,
+installed setuid by `make install-root`, which does them only for users
+the owner lists:
+
+```
+# /etc/hull/users -- the CPUs and memory a user's machines may hold
+ann cpus=4 memory=8G
+# /etc/hull/root.conf -- what hull-root may do for them
+ann * guaranteed.cpus
+ann * benchmark.cpus
+```
+
+`guaranteed.cpus` gives the CPUs, memory and disk. `benchmark.cpus` adds
+the hold and the counters; without it a benchmark still runs, and its
+start line says `deep idle not held off` and how many interrupts may land
+on it, and its end line `not counted`. Everything is put back when the
+machine ends.
+
+### Not yet
+
+- The frequency: on servers whose firmware controls the clock (HP's
+  pcc-cpufreq here), turbo still moves a real-time result with how busy
+  the other cores of its socket are. The counted cycles and instructions
+  do not move.
+- The memory bus and shared caches are the host's: a neighbour streaming
+  memory costs a real-time benchmark a little (1.4% above).
+- A benchmark's time across different hosts: only the emulated tier
+  gives one number everywhere.
+
+`(guaranteed (cpus N) (memory SIZE))` remains for a test that needs the
+resources but is not measuring: an audio test's deadlines, a timeout
+that must not fire because the host is busy.
 
 ## What ran, and how it ended
 
