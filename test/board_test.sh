@@ -1931,6 +1931,10 @@ if [ -n "${PARTS_AVR:-}" ] && [ -x "$(dirname "${LORA_QEMU:-/none/none}")/qemu-s
 		fail "an Arduino does not run through erased flash, or a reset leaves its interrupts on" "$(cat "$root/blank.out")"
 	# And its network, a W5500 on its SPI: UDP and TCP as a server, TCP as a
 	# client, an address nobody has asked for 1.8 s, a port nobody listens on.
+	# The firmware counts milliseconds by polling timer 0's compare flag, so
+	# a tick passing twice between two polls -- qemu off the CPU on a loaded
+	# host -- is counted once: its 1.8 s may read a little less, never more
+	# (1799 measured 2026-12-23).
 	cp "$W5500_AVR" "$root/w5500.fw"
 	printf '(machine (source "image:./w5500.fw") (backend pc) (network nat) (ports (port (host 8088) (guest 7)) (port (host 8089) (guest 7) (proto udp))) (hostname "w5500") (tuning (pc (machine arduino-uno))))\n' > "$root/w5500.conf"
 	(cd "$root" && XDG_RUNTIME_DIR=$root/run-lora HULL_ESP_LORA_QEMU=$LORA_QEMU \
@@ -1952,7 +1956,7 @@ if [ -n "${PARTS_AVR:-}" ] && [ -x "$(dirname "${LORA_QEMU:-/none/none}")/qemu-s
 	wait "$runner"
 	cases=$((cases + 1))
 	{ [ "$(printf '%s' "$said" | tr '\n' ' ')" = 'udp True tcp True client hello' ] &&
-	  tr -d '\r' < "$root/w5500.out" | grep -ax 'version 04\|up\|from the host\|closed\|timeout 1[89][0-9][0-9]\|refused' |
+	  tr -d '\r' < "$root/w5500.out" | grep -ax 'version 04\|up\|from the host\|closed\|timeout 1[789][0-9][0-9]\|refused' |
 	  tr '\n' ' ' | grep -q '^version 04 up from the host closed timeout 1... refused $'; } ||
 		fail "an Arduino's W5500" "$said
 $(cat "$root/w5500.out")"
