@@ -1,3 +1,11 @@
+hull (0.90-067) unstable; urgency=medium
+
+  * Airs: LoRa radios on placed boards hear by the distance between them,
+    lost below the receiver's sensitivity, RSSI and SNR as heard.
+  * hull air NAME record FILE: what each machine hears, where, and when.
+
+ -- Nabeel Sowan <nabeel@vibes.se>  Wed, 23 Dec 2026 20:11:08 +0100
+
 hull (0.90-066) unstable; urgency=medium
 
   * Airs: machines at places, walking, what each hears by the distance
