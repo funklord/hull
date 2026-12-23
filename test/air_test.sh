@@ -122,6 +122,42 @@ cases=$((cases + 1))
 printf '%s\n' "$gone" | grep -q "bssid=$bssid2" && ! printf '%s\n' "$gone" | grep -q "bssid=$bssid1" ||
 	fail "with the first out of range the station was on it, or on neither" "$out"
 
+# WPA3-Personal on an air: an access point of SAE alone, management frames
+# protected (ieee80211w=2), and two stations at the air's default signal,
+# one with its password, which completes SAE and pings across, and one
+# with another, which never gets on.
+air3=sae-$$
+printf '(machine (source "dir:/") (backend vm) (mutable overlay) (network none) (hostname "ap3") (wifi (air "%s") (radios 1)) (command "/bin/sh" "-c" "printf %s > /tmp/h.conf; ip addr add 192.168.78.1/24 dev wlan0; timeout 50 hostapd /tmp/h.conf > /dev/null"))\n' \
+	"$air3" "'interface=wlan0\\\\ndriver=nl80211\\\\nssid=house3\\\\nhw_mode=g\\\\nchannel=1\\\\nwpa=2\\\\nwpa_key_mgmt=SAE\\\\nsae_password=password123\\\\nrsn_pairwise=CCMP\\\\nieee80211w=2\\\\n'" \
+	> "$dir/ap3.conf"
+sta3() { # NAME PASSWORD ADDRESS
+	printf '(machine (source "dir:/") (backend vm) (mutable overlay) (network none) (hostname "%s") (wifi (air "%s") (radios 1)) (command "/bin/sh" "-c" "printf %s > /tmp/w.conf; wpa_supplicant -B -i wlan0 -c /tmp/w.conf > /dev/null; ip addr add %s/24 dev wlan0; sleep 14; wpa_cli -i wlan0 status | grep -E %s; ping -c 3 -W 2 192.168.78.1 > /dev/null 2>&1 && echo pinged"))\n' \
+		"$1" "$air3" "'ctrl_interface=/run/wpa_supplicant\\\\nnetwork={\\\\n ssid=\\\"house3\\\"\\\\n key_mgmt=SAE\\\\n sae_password=\\\"$2\\\"\\\\n ieee80211w=2\\\\n}\\\\n'" \
+		"$3" "'^(wpa_state|key_mgmt|pmf)='" > "$dir/$1.conf"
+}
+sta3 good3 password123 192.168.78.2
+sta3 bad3 password456 192.168.78.3
+(cd / && timeout -k 2 70 "$hull" run -f "$dir/ap3.conf" > "$dir/ap3.out" 2>&1) &
+ap3=$!
+sleep 4
+(cd / && timeout -k 2 60 "$hull" run -f "$dir/good3.conf" > "$dir/good3.out" 2>&1) &
+good3=$!
+(cd / && timeout -k 2 60 "$hull" run -f "$dir/bad3.conf" > "$dir/bad3.out" 2>&1) &
+bad3=$!
+wait $good3
+wait $bad3
+wait $ap3
+good=$(grep -v ': emulated: ' "$dir/good3.out")
+bad=$(grep -v ': emulated: ' "$dir/bad3.out")
+cases=$((cases + 1))
+printf '%s\n' "$good" | grep -qx 'wpa_state=COMPLETED' && printf '%s\n' "$good" | grep -qx 'key_mgmt=SAE' &&
+	printf '%s\n' "$good" | grep -qx 'pmf=2' && printf '%s\n' "$good" | grep -qx 'pinged' ||
+	fail "a station with the password did not join WPA3-SAE, frames protected, and ping across" "$good"
+cases=$((cases + 1))
+! printf '%s\n' "$bad" | grep -qx 'wpa_state=COMPLETED' && ! printf '%s\n' "$bad" | grep -qx 'pinged' &&
+	printf '%s\n' "$bad" | grep -q '^wpa_state=' ||
+	fail "a station with another password got onto the WPA3 network, or said nothing" "$bad"
+
 case $dir in
 */test/air) rm -rf -- "$dir" ;;
 esac
