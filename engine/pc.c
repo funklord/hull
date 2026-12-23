@@ -2613,8 +2613,8 @@ static const char *read_plan(hull_machine *m, const hull_sexpr_doc *doc,
 			return "(nand ...) is a W25N01GV on an ESP32's SPI2, and this board is no ESP32";
 		if (m->supply[0] != '\0' && !esp_wifi_chip(b))
 			return "(supply ...) is of an ESP32, C3, C6, S3 or ESP8266 board";
-		if (m->slow_clock != 0 && (!esp_wifi_chip(b) || strcmp(b->chip, "esp8266") == 0))
-			return "(slow_clock N) is of an ESP32's, C3's, C6's or S3's slow oscillator";
+		if (m->slow_clock != 0 && !esp_wifi_chip(b))
+			return "(slow_clock N) is of an ESP32's, C3's, C6's, S3's or ESP8266's slow oscillator";
 		if (m->efuse != NULL && (!esp_wifi_chip(b) || is_esp8266(b)))
 			return "(efuse FILE) is what an ESP32, C3, C6 or S3 has burned";
 		if (m->boot0 && !is_stm32_flash(b))
@@ -6772,7 +6772,8 @@ static const hull_cap_entry entries[] = {
 	  "while it was off", NULL },
 	{ "pc.slow_clock",  HULL_SUP_EMULATED,
 	  "an Espressif chip's slow oscillator at that percentage of its nominal rate, and the timer group's calibration "
-	  "saying so: a firmware that does not measure it keeps wrong time, as on most chips", NULL },
+	  "(an ESP8266's RTC clock calibration) saying so: a firmware that does not measure it keeps wrong time, as on "
+	  "most chips", NULL },
 	{ "pc.efuse.path",  HULL_SUP_EMULATED,
 	  "what an Espressif chip has burned, from a file of its read registers: keys, their purposes, secure boot and "
 	  "flash encryption as its ROM and its cache go by them; the file itself burned under (mutable direct), else a "

@@ -21719,10 +21719,10 @@ index 97ddd1e..e2f026b 100644
      s->cpuperconf = (ESP32S3_PERIOD_SEL_80 << R_SYSTEM_CPU_PER_CONF_CPUPERIOD_SEL_SHIFT) |
 diff --git a/hw/xtensa/esp8266.c b/hw/xtensa/esp8266.c
 new file mode 100644
-index 0000000..d335612
+index 0000000..71958ac
 --- /dev/null
 +++ b/hw/xtensa/esp8266.c
-@@ -0,0 +1,1459 @@
+@@ -0,0 +1,1522 @@
 +/*
 + * esp8266.c -- the ESP8266: one lx106 CPU, 96 kB of data RAM, 64 kB for code,
 + * its SPI flash seen a megabyte at a time through the cache, two UARTs, the
@@ -21746,6 +21746,7 @@ index 0000000..d335612
 + */
 +
 +#include "qemu/osdep.h"
++#include "hw/core/esp_slow_clock.h"
 +#include "qapi/error.h"
 +#include "qemu/error-report.h"
 +#include "qemu/guest-random.h"
@@ -21850,6 +21851,8 @@ index 0000000..d335612
 +    uint32_t wdt[6];
 +    bool wdt_second;
 +    bool deep, woken;
++    bool light;             /* in a light sleep, which a pin may end */
++    int64_t cali_ns;        /* when the RTC clock's calibration began, or -1 */
 +    QEMUTimer *wdt_timer;
 +    QEMUTimer *wake_timer;
 +    uint32_t cause, next_cause;
@@ -21892,9 +21895,15 @@ index 0000000..d335612
 +    }
 +}
 +
++/* The RTC's slow clock: 150 kHz, or what (slow_clock N) makes of it. */
++static uint32_t rtc_hz(void)
++{
++    return esp_slow_clock(RTC_HZ);
++}
++
 +static uint32_t rtc_count(void)
 +{
-+    return muldiv64(now_ns(), RTC_HZ, NANOSECONDS_PER_SECOND);
++    return muldiv64(now_ns(), rtc_hz(), NANOSECONDS_PER_SECOND);
 +}
 +
 +static void restart(Esp8266Soc *s, uint32_t cause)
@@ -22409,10 +22418,37 @@ index 0000000..d335612
 +    return is & 0xffff;
 +}
 +
++static void rtc_awake(void *opaque);
++
++/* A pin armed to wake (GPIO_PINn bit 10, WAKEUP_ENABLE, its INT_TYPE 4 low
++ * or 5 high, as the ESP32's), where the RTC's +0x18 bit 2 lets a pin end a
++ * light sleep: at its level now. */
++static bool pin_wakes(Esp8266Soc *s)
++{
++    uint32_t is = pins_read(s);
++
++    if (!(s->io_regs[0x718 / 4] & BIT(2))) {
++        return false;
++    }
++    for (int i = 0; i < 16; i++) {
++        unsigned type = (s->pins[i] >> 7) & 7;
++        bool high = (is >> i) & 1;
++
++        if ((s->pins[i] & BIT(10)) && ((type == 4 && !high) || (type == 5 && high))) {
++            return true;
++        }
++    }
++    return false;
++}
++
 +static void pins_changed(Esp8266Soc *s, uint32_t was)
 +{
 +    uint32_t is = pins_read(s);
 +
++    if (s->light && pin_wakes(s)) {
++        timer_del(s->wake_timer);
++        rtc_awake(s);
++    }
 +    for (int i = 0; i < 16; i++) {
 +        unsigned type = (s->pins[i] >> 7) & 7;
 +        bool high = (is >> i) & 1, changed = ((is ^ was) >> i) & 1;
@@ -22459,6 +22495,14 @@ index 0000000..d335612
 +    case 0x20: s->status |= value; break;
 +    case 0x24: s->status &= ~value; break;
 +    case 0x28 ... 0x64: s->pins[(addr - 0x28) / 4] = value; break;
++    case 0x6c:
++        if ((value & BIT(31)) && !(s->io_regs[0x36c / 4] & BIT(31))) {
++            s->cali_ns = now_ns();
++        } else if (!(value & BIT(31))) {
++            s->cali_ns = -1;
++        }
++        s->io_regs[0x36c / 4] = value;
++        return;
 +    default: s->io_regs[(0x300 + addr) / 4] = value; return;
 +    }
 +    wire_changed(s);
@@ -22473,8 +22517,16 @@ index 0000000..d335612
 +    case 0x18: return pins_read(s) | s->strap << 16;
 +    case 0x1c: return s->status;
 +    case 0x28 ... 0x64: return s->pins[(addr - 0x28) / 4];
-+    /* The RTC's clock measured against the crystal's: done, and the count. */
-+    case 0x70: return BIT(31) | (s->io_regs[0x36c / 4] & 0x3ff) * (s->apb_hz / RTC_HZ);
++    /* The RTC's clock measured against the crystal's, as libphy's
++     * pm_rtc_clock_cali reads it (hal9001's reading): begun by +0x6c's bit
++     * 31, done 256 of the RTC's cycles later, bit 31, with bits 27:0 the
++     * 26 MHz crystal's cycles in them -- so a firmware finds the slow clock
++     * (slow_clock N) gives it. */
++    case 0x70:
++        if (s->cali_ns < 0 || now_ns() < s->cali_ns + (int64_t)muldiv64(256, NANOSECONDS_PER_SECOND, rtc_hz())) {
++            return 0;
++        }
++        return BIT(31) | ((uint32_t)muldiv64(256, 26000000, rtc_hz()) & 0x0fffffff);
 +    default: return s->io_regs[(0x300 + addr) / 4];
 +    }
 +}
@@ -22564,6 +22616,7 @@ index 0000000..d335612
 +        return;
 +    }
 +    s->woken = true;
++    s->light = false;
 +    for (int i = 0; i < 2; i++) {
 +        s->frc[i].base_ns = now_ns();
 +        frc_arm(&s->frc[i]);
@@ -22616,14 +22669,22 @@ index 0000000..d335612
 +            s->woken = false;
 +            /* As the SDK puts it to deep sleep, the digital part off. */
 +            s->deep = s->io_regs[0x744 / 4] & BIT(5);
-+            /* Everything but the RTC loses its power. 0 is until a reset. */
-+            if (s->io_regs[0x704 / 4] != 0) {
-+                timer_mod(s->wake_timer, now_ns() + muldiv64(ticks, NANOSECONDS_PER_SECOND, RTC_HZ));
++            /* Everything but the RTC loses its power. 0 is until a reset.
++             * A light sleep wakes by the alarm where +0x18's bit 3 lets it,
++             * by a pin where its bit 2 does; a deep one by the alarm. */
++            if (s->io_regs[0x704 / 4] != 0 && (s->deep || (s->io_regs[0x718 / 4] & BIT(3)))) {
++                timer_mod(s->wake_timer, now_ns() + muldiv64(ticks, NANOSECONDS_PER_SECOND, rtc_hz()));
 +            }
 +            timer_del(s->wdt_timer);
 +            timer_del(s->frc[0].timer);
 +            timer_del(s->frc[1].timer);
 +            xtensa_runstall(&s->cpu->env, true);
++            s->light = !s->deep;
++            if (s->light && pin_wakes(s)) {
++                /* Its pin at the level already: back at once. */
++                timer_del(s->wake_timer);
++                rtc_awake(s);
++            }
 +        }
 +        break;
 +    case 0x68:
@@ -22957,6 +23018,8 @@ index 0000000..d335612
 +    memset(s->wdt, 0, sizeof(s->wdt));
 +    timer_del(s->wdt_timer);
 +    timer_del(s->wake_timer);
++    s->cali_ns = -1;
++    s->light = false;
 +    for (int i = 0; i < 2; i++) {
 +        Uart *u = &s->uart[i];
 +        Frc *t = &s->frc[i];
