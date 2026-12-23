@@ -9,6 +9,8 @@
  * built with IRQ, a packet waited for by DIO0's interrupt, GPIO 26 rising
  * routed by the ROM's own calls to CPU interrupt 13, as an Arduino
  * sketch's attachInterrupt() would; "heard by interrupt" the first time.
+ * Built with ONCE, the other answers only the first packet it hears, at
+ * length: a pong of 32 bytes, 72 ms on the air.
  * Built with FSK, the same in the chip's FSK packet mode: 9.6 kbit/s, a
  * deviation of 9.6 kHz, a sync word of four bytes, a length byte and a
  * CRC, PayloadReady and PacketSent on DIO0, polled.
@@ -190,6 +192,9 @@ void start(void)
 #ifdef IRQ
 	int      by_interrupt = 0;
 #endif
+#ifdef ONCE
+	int      answered = 0;
+#endif
 
 	/* By hand: an initialiser would call memset, and there is no libc. */
 	got[0] = 'g';
@@ -292,6 +297,13 @@ void start(void)
 		say("\r\n");
 #endif
 #ifndef FIRST
+#ifdef ONCE
+		if (answered)
+			continue;
+		answered = 1;
+		send("pong, from one that answers once");   /* 32 bytes, 72 ms on air */
+		continue;
+#endif
 #ifdef FSK
 		pause(200000u);   /* the sender back in receive: a pong is 12 ms on air */
 #endif

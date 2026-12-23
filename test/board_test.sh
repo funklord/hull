@@ -798,6 +798,55 @@ if [ -n "${LORA_FW:-}" ] && [ -n "${LORA_QEMU:-}" ] && [ -n "${esp:-}" ] && [ -L
 		grep -Eq '^fb +in .* lost=[1-9]' "$root/fsk.counts" ||
 		fail "3 km apart, an FSK ping at 9.6 kbit/s was heard, or not counted lost" \
 			"placed: $placed_early $(cat "$root/place.out" "$root/fsk.out" "$root/fsk.counts")"
+	# Collisions (section 8.2): two boards that answer one ping at once,
+	# each only the first packet it hears, a 32-byte pong 72 ms on the air,
+	# both 100 m from the pinger, -80 dBm each there: the pongs overlap,
+	# neither is heard, and the pinger's way in counts both collided. With
+	# one 1 km off, -110, the nearer's is 30 dB stronger and captures the
+	# pinger, heard at -80 (PacketRssi 0x4d), the other counted collided.
+	chorus() { # FAR_DISTANCE WAITS
+		cp "$LORA_FW/lora-once.flash" "$root/lo.fw"
+		printf '(machines\n  (ca (backend pc) (source "image:./la.fw") (tuning (pc (machine heltec-wifi-lora-32) (lora "chorus"))))\n  (cb (backend pc) (source "image:./lo.fw") (tuning (pc (machine heltec-wifi-lora-32) (lora "chorus"))))\n  (cc (backend pc) (source "image:./lo.fw") (tuning (pc (machine ttgo-lora32) (lora "chorus")))))\n' \
+			> "$root/chorus.conf"
+		(cd "$root" && XDG_RUNTIME_DIR=$root/run-lora HULL_ESP_LORA_QEMU=$LORA_QEMU \
+			exec timeout -k 2 60 "$hull" run -f "$root/chorus.conf" > "$root/chorus.out" 2>&1) &
+		runner=$!
+		tries=0
+		until { XDG_RUNTIME_DIR=$root/run-lora "$hull" air chorus place ca 0 0 &&
+		        XDG_RUNTIME_DIR=$root/run-lora "$hull" air chorus place cb 100 0 &&
+		        XDG_RUNTIME_DIR=$root/run-lora "$hull" air chorus place cc 0 "$1"; } > "$root/place.out" 2>&1 ||
+		      [ "$tries" -ge 150 ]; do
+			tries=$((tries + 1))
+			sleep 0.1
+		done
+		placed_early=no
+		grep -q 'c[bc] | got ping' "$root/chorus.out" && placed_early=late
+		tries=0
+		until { grep -q 'cb | got ping' "$root/chorus.out" && grep -q 'cc | got ping' "$root/chorus.out"; } 2> /dev/null ||
+		      [ "$tries" -ge "$2" ]; do
+			tries=$((tries + 1))
+			sleep 0.5
+		done
+		sleep 2
+		XDG_RUNTIME_DIR=$root/run-lora timeout 10 "$hull" segment lora-chorus > "$root/chorus.counts" 2>&1
+		XDG_RUNTIME_DIR=$root/run-lora timeout 30 "$hull" stop ca > /dev/null 2>&1
+		XDG_RUNTIME_DIR=$root/run-lora timeout 30 "$hull" stop cb > /dev/null 2>&1
+		XDG_RUNTIME_DIR=$root/run-lora timeout 30 "$hull" stop cc > /dev/null 2>&1
+		wait "$runner"
+	}
+	chorus 100 60
+	cases=$((cases + 1))
+	[ "$placed_early" = no ] && grep -q 'cb | got ping' "$root/chorus.out" && grep -q 'cc | got ping' "$root/chorus.out" &&
+		! grep -q 'ca | got pong' "$root/chorus.out" && grep -Eq '^ca +in .* collided=2' "$root/chorus.counts" ||
+		fail "two pongs at once and of equal strength were heard, or not counted collided" \
+			"placed: $placed_early $(cat "$root/place.out" "$root/chorus.out" "$root/chorus.counts")"
+	chorus 1000 60
+	cases=$((cases + 1))
+	[ "$placed_early" = no ] && grep -q 'ca | got pong, from one' "$root/chorus.out" &&
+		grep -q 'ca | rssi 4d' "$root/chorus.out" && [ "$(grep -c 'ca | got pong' "$root/chorus.out")" -eq 1 ] &&
+		grep -Eq '^ca +in .* collided=1' "$root/chorus.counts" ||
+		fail "of two pongs at once 30 dB apart, the stronger did not capture the pinger" \
+			"placed: $placed_early $(cat "$root/place.out" "$root/chorus.out" "$root/chorus.counts")"
 	printf '(machine (backend pc) (source "image:./la.fw") (tuning (pc (machine heltec-wifi-lora-32) (lora "field"))))\n' \
 		> "$root/noqemu.conf"
 	cases=$((cases + 1))

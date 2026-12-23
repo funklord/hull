@@ -305,7 +305,7 @@ BOARD_MALTA := $(if $(BOARD_ARM),$(BUILD_DIR)/test/board-fw/echo_malta.elf $(BUI
 # `make esp-qemu-lora`, which fetches its source at the release hull pins.
 BOARD_XTENSA_CC  ?= xtensa-esp32-elf-gcc
 BOARD_XTENSA_BIN  = $(patsubst %-gcc,%,$(BOARD_XTENSA_CC))
-BOARD_LORA := $(if $(shell command -v $(BOARD_XTENSA_CC) 2>/dev/null),$(foreach r,first second s3 v3,$(BUILD_DIR)/test/board-fw/lora-$(r).flash) $(foreach r,first second,$(BUILD_DIR)/test/board-fw/fsk-$(r).flash))
+BOARD_LORA := $(if $(shell command -v $(BOARD_XTENSA_CC) 2>/dev/null),$(foreach r,first second once s3 v3,$(BUILD_DIR)/test/board-fw/lora-$(r).flash) $(foreach r,first second,$(BUILD_DIR)/test/board-fw/fsk-$(r).flash))
 BOARD_XTENSA_S3_CC = $(subst esp32-elf,esp32s3-elf,$(BOARD_XTENSA_CC))
 BOARD_XTENSA_S3    = $(subst -gcc,,$(BOARD_XTENSA_S3_CC))
 ESP_QEMU_TAG    = esp-develop-9.2.2-20261109
@@ -2335,11 +2335,16 @@ $(BUILD_DIR)/test/board-fw/lora-v3.flash: test/board/lora_sx1262.c test/board/es
 		0x$$($(BOARD_XTENSA_S3)-nm $(@D)/lora-v3.elf | awk '$$3 == "start" { print $$1 }') \
 		$(@D)/lora-v3.data 0x3fcb0000
 
-$(BUILD_DIR)/test/board-fw/lora-first.flash $(BUILD_DIR)/test/board-fw/lora-second.flash: \
+# Built once, the other answers only the first packet it hears, so that two
+# answering one ping at once collide (section 8.2) and do not answer each
+# other.
+$(BUILD_DIR)/test/board-fw/lora-first.flash $(BUILD_DIR)/test/board-fw/lora-second.flash \
+$(BUILD_DIR)/test/board-fw/lora-once.flash: \
 $(BUILD_DIR)/test/board-fw/lora-%.flash: test/board/lora_esp32.c test/board/esp32_ram.ld test/board/esp_image.py
 	@mkdir -p '$(@D)'
 	$(BOARD_XTENSA_CC) -Os -Wall -Wextra -ffreestanding -nostdlib -nostartfiles -fno-builtin \
-		$(if $(filter first,$*),-DFIRST,-DIRQ) -T test/board/esp32_ram.ld -o $(@D)/lora-$*.elf $<
+		$(if $(filter first,$*),-DFIRST,-DIRQ) $(if $(filter once,$*),-DONCE) -T test/board/esp32_ram.ld \
+		-o $(@D)/lora-$*.elf $<
 	$(BOARD_XTENSA_BIN)-objcopy -O binary -j .text $(@D)/lora-$*.elf $(@D)/lora-$*.text
 	$(BOARD_XTENSA_BIN)-objcopy -O binary -j .data $(@D)/lora-$*.elf $(@D)/lora-$*.data
 	$(PYTHON) test/board/esp_image.py $(@D)/lora-$*.text 0x40080400 0 0x1000 $@ \
