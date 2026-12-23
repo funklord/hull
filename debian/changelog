@@ -1,3 +1,18 @@
+hull (0.90-063) unstable; urgency=medium
+
+  * (benchmark (cpus N) (memory SIZE)): a machine to measure a program in,
+    whose result the host's load and I/O do not move -- the guaranteed
+    machine's CPUs, memory and disk, on one NUMA node, unswapped, with
+    what it ran under said as it starts and ends; with USER *
+    benchmark.cpus listed, its CPUs held quiet and its instructions and
+    cycles counted by hull-root. (clock instructions) on emu: the guest's
+    clock its instruction count, the same on any host.
+  * A core counts other cores' guaranteed CPUs as taken.
+  * An ESP32's secure boot v2 checked, its ROM's own.
+  * The probe's bench and disk timed to the nanosecond.
+
+ -- Nabeel Sowan <nabeel@vibes.se>  Wed, 23 Dec 2026 11:26:49 +0100
+
 hull (0.90-062) unstable; urgency=medium
 
   * A guaranteed machine's I/O: while one runs, io.cost is on for the host's
