@@ -7284,10 +7284,10 @@ index fcbee53..b328cf7 100644
  endif
 diff --git a/hw/mips/mt7628.c b/hw/mips/mt7628.c
 new file mode 100644
-index 0000000..6030328
+index 0000000..b11f841
 --- /dev/null
 +++ b/hw/mips/mt7628.c
-@@ -0,0 +1,835 @@
+@@ -0,0 +1,881 @@
 +/*
 + * mt7628.c -- MediaTek's MT7628AN and MT7688AN, the router's SoC, as the
 + * LinkIt Smart 7688 has it, for hull: a 24KEc of 580 MHz, 128 MB, three UARTs,
@@ -7303,7 +7303,10 @@ index 0000000..6030328
 + * say: to the members of the VLAN of its tag or of its port's PVID, tagged or
 + * bare as POC2 has each, and everywhere unchanged from a port whose VLANs are
 + * off, as U-Boot leaves all but the CPU's. It learns no addresses: within a
-+ * VLAN it floods, which looks the same from outside.
++ * VLAN it floods, which looks the same from outside. The switch's registers
++ * start as MediaTek's MT7628DAN data sheet (2014-2017, its ESW chapter) has
++ * them at reset, and again while RSTCTRL holds the switch in reset: every
++ * port's PVID 1, the 16 VLANs ids 1 to 16, every port a member of each.
 + *
 + * This code is licensed under the GPL version 2 or later, as QEMU's is.
 + */
@@ -7453,6 +7456,10 @@ index 0000000..6030328
 +    return ((MT7628State *) opaque)->sysc[at / 4];
 +}
 +
++static void switch_reset(MT7628State *s);
++
++#define RESET_SWITCH BIT(23)
++
 +static void sysc_write(void *opaque, hwaddr at, uint64_t value, unsigned size)
 +{
 +    MT7628State *s = opaque;
@@ -7463,6 +7470,9 @@ index 0000000..6030328
 +    case 0x34:
 +        if (value & 1) {
 +            qemu_system_reset_request(SHUTDOWN_CAUSE_GUEST_RESET);
++        }
++        if (value & RESET_SWITCH) {
++            switch_reset(s); /* and held there while the bit is */
 +        }
 +        break;
 +    case 0x38: /* why it was reset, cleared by a 1 */
@@ -7603,6 +7613,36 @@ index 0000000..6030328
 +/* --- the switch ------------------------------------------------------------- */
 +
 +#define CPU_PORT 6
++
++/* The switch's registers at reset, MediaTek's MT7628DAN data sheet's (its
++ * ESW chapter, 0x10110000): PFC1 every port's VLANs off, PVIDC0 to 3 every
++ * port's PVID 1, VLANI0 to 7 the 16 VLANs' ids 1 to 16, VMSC0 to 3 every port
++ * a member of each, POC0 every port disabled, POC2 no port untagging. A boot
++ * loader writes what it wants over them, U-Boot's mt7628-eth.c PFC1, POC0 and
++ * POC2 and not the tables. */
++static const struct {
++    uint16_t at;
++    uint32_t value;
++} switch_resets[] = {
++    { 0x10, 0x0f000000 }, { 0x14, 0x00001555 }, { 0x18, 0x03030303 }, { 0x1c, 0xfa41016e },
++    { 0x24, 0x00000004 }, { 0x34, 0x00080000 },
++    { 0x40, 0x00001001 }, { 0x44, 0x00001001 }, { 0x48, 0x00001001 }, { 0x4c, 0x75020001 },
++    { 0x50, 0x00002001 }, { 0x54, 0x00004003 }, { 0x58, 0x00006005 }, { 0x5c, 0x00008007 },
++    { 0x60, 0x0000a009 }, { 0x64, 0x0000c00b }, { 0x68, 0x0000e00d }, { 0x6c, 0x0001000f },
++    { 0x70, 0xffffffff }, { 0x74, 0xffffffff }, { 0x78, 0xffffffff }, { 0x7c, 0xffffffff },
++    { 0x8c, 0x027f7f7f }, { 0x90, 0x3f807f7f }, { 0x98, 0x00007f00 }, { 0x9c, 0x6008a041 },
++    { 0xa4, 0x00000005 }, { 0xa8, 0x00000005 }, { 0xac, 0x00000005 }, { 0xb0, 0x00000005 },
++    { 0xb4, 0x00000005 }, { 0xb8, 0x0000001e }, { 0xc8, 0x05500328 }, { 0xcc, 0x0000a30c },
++    { 0xd8, 0x40400100 }, { 0xdc, 0x0000006a }, { 0x110, 0x7c000000 },
++};
++
++static void switch_reset(MT7628State *s)
++{
++    memset(s->esw, 0, sizeof(s->esw));
++    for (unsigned i = 0; i < ARRAY_SIZE(switch_resets); i++) {
++        s->esw[switch_resets[i].at / 4] = switch_resets[i].value;
++    }
++}
 +
 +static void cpu_receive(MT7628State *s, const uint8_t *frame, size_t length);
 +
@@ -7849,6 +7889,12 @@ index 0000000..6030328
 +    MT7628State *s = opaque;
 +    const unsigned address = extract32(value, 0, 5), reg = extract32(value, 8, 5);
 +
++    if (s->sysc[0x34 / 4] & RESET_SWITCH) {
++        qemu_log_mask(LOG_GUEST_ERROR, "mt7628: a write to the switch at 0x%" HWADDR_PRIx " while RSTCTRL holds "
++                      "it in reset, lost\n", at);
++        return;
++    }
++
 +    switch (at) {
 +    case ESW_ISR:
 +        s->esw[at / 4] &= ~value;
@@ -7921,7 +7967,7 @@ index 0000000..6030328
 +    memset(s->gpio, 0, sizeof(s->gpio));
 +    memset(s->spi, 0, sizeof(s->spi));
 +    memset(s->frames, 0, sizeof(s->frames));
-+    memset(s->esw, 0, sizeof(s->esw));
++    switch_reset(s);
 +    memset(s->phy, 0, sizeof(s->phy));
 +    timer_del(s->watchdog_timer);
 +    s->sysc[0x00 / 4] = 0x3637544d; /* "MT76" */
