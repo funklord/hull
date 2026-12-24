@@ -14183,10 +14183,10 @@ index a15e32d..16d4892 100644
       * region on ESP32-C6) */
      if (s->cache_base == 0) {
 diff --git a/hw/misc/esp32c6_i2c_ana_mst.c b/hw/misc/esp32c6_i2c_ana_mst.c
-index c6bbc3d..a038c1c 100644
+index c6bbc3d..8cbd14d 100644
 --- a/hw/misc/esp32c6_i2c_ana_mst.c
 +++ b/hw/misc/esp32c6_i2c_ana_mst.c
-@@ -46,8 +46,16 @@ static uint32_t i2c_ana_read_value(ESP32C6I2cAnaMstState *s, uint32_t ctrl)
+@@ -46,8 +46,18 @@ static uint32_t i2c_ana_read_value(ESP32C6I2cAnaMstState *s, uint32_t ctrl)
  {
      const uint8_t block    = FIELD_EX32(ctrl, I2C0_CTRL, BLOCK);
      const uint8_t reg_addr = FIELD_EX32(ctrl, I2C0_CTRL, REG_ADDR);
@@ -14196,7 +14196,9 @@ index c6bbc3d..a038c1c 100644
 +
 +    /* What the PHY library waits for: the radio's PLL calibrated, and its
 +     * sigma-delta modulator answering. */
-+    if (block == 0x62 && reg_addr == 0x0e) {
++    if (s->not_c6) {
++        /* The C3's and S3's blocks keep what is written, no more. */
++    } else if (block == 0x62 && reg_addr == 0x0e) {
 +        value |= 0x80;
 +    } else if (block == 0x63 && reg_addr == 0) {
 +        value = 0x5b;
@@ -14205,6 +14207,51 @@ index c6bbc3d..a038c1c 100644
  }
  
  static void i2c_ana_write_value(ESP32C6I2cAnaMstState *s, uint32_t ctrl)
+@@ -76,10 +86,19 @@ static uint64_t esp32c6_i2c_ana_mst_read(void *opaque, hwaddr addr,
+     case A_ANA_CONF0:
+         /* IDF/ROM polls this bit to confirm BBPLL calibration is finished;
+          * we don't model the calibration delay so report it as done. */
+-        return R_ANA_CONF0_BBPLL_CAL_DONE_MASK;
++        if (!s->not_c6) {
++            return R_ANA_CONF0_BBPLL_CAL_DONE_MASK;
++        }
++        return s->conf[addr / 4];
++
++    case 0x40:
++        if (s->not_c6) {
++            return s->conf[addr / 4] | R_ANA_CONF0_BBPLL_CAL_DONE_MASK;
++        }
++        return 0;
+ 
+     default:
+-        return 0;
++        return s->not_c6 && addr < sizeof(s->conf) ? s->conf[addr / 4] : 0;
+     }
+ }
+ 
+@@ -101,6 +120,9 @@ static void esp32c6_i2c_ana_mst_write(void *opaque, hwaddr addr,
+         break;
+ 
+     default:
++        if (s->not_c6 && addr < sizeof(s->conf)) {
++            s->conf[addr / 4] = val32;
++        }
+         break;
+     }
+ }
+@@ -126,8 +148,10 @@ static void esp32c6_i2c_ana_mst_realize(DeviceState *dev, Error **errp)
+ {
+     ESP32C6I2cAnaMstState *s = ESP32C6_I2C_ANA_MST(dev);
+ 
+-    s->regs[0x61][3] = 0x09;
+-    s->regs[0x66][8] = 0xC0;
++    if (!s->not_c6) {
++        s->regs[0x61][3] = 0x09;
++        s->regs[0x66][8] = 0xC0;
++    }
+ }
+ 
+ static void esp32c6_i2c_ana_mst_class_init(ObjectClass *klass, void *data)
 diff --git a/hw/misc/esp32c6_lp.c b/hw/misc/esp32c6_lp.c
 index 5e70bcb..6dc6ea7 100644
 --- a/hw/misc/esp32c6_lp.c
@@ -16426,10 +16473,10 @@ index 0000000..5322b34
 +type_init(esp8266_wifi_register_types)
 diff --git a/hw/misc/esp_saradc.c b/hw/misc/esp_saradc.c
 new file mode 100644
-index 0000000..f26a5ba
+index 0000000..49d5276
 --- /dev/null
 +++ b/hw/misc/esp_saradc.c
-@@ -0,0 +1,552 @@
+@@ -0,0 +1,588 @@
 +/*
 + * The SAR ADC of the ESP32-C3, C6 and S3, as its one-time conversions
 + * go: started, done at once, its value read. ESP-IDF calibrates it as an
@@ -16464,7 +16511,9 @@ index 0000000..f26a5ba
 + * set: the ESP32's TSENS_OUT its Fahrenheit, as Arduino's core takes
 + * (reading - 32) / 1.8 back, given on DUMP_OUT while POWER_UP and its force
 + * are on; the S3's as ESP-IDF's temperature_sensor turns it back in its
-+ * default range, (reading * 0.4386 - 20.52), 104 at 25 degrees; a C6's, in
++ * range, (reading * 0.4386 - 27.88 offset - 20.52), 104 at 25 degrees in the
++ * default range, on DUMP_OUT's rising edge and kept after it, while powered
++ * and clocked; a C6's, in
 + * APB_SARADC's TSENS_CTRL (7:0) while its PU and PCR's TSENS_CLK_EN are on,
 + * the same, its range's offset from the analog block 69h's register 6, as
 + * ESP-IDF's temperature_sensor sets it.
@@ -16733,7 +16782,13 @@ index 0000000..f26a5ba
 +REG32(SENS_TSENS_CTRL, 0x50)
 +    FIELD(SENS_TSENS_CTRL, OUT, 0, 8)
 +    FIELD(SENS_TSENS_CTRL, READY, 8, 1)
++    FIELD(SENS_TSENS_CTRL, POWER_UP, 22, 1)
++    FIELD(SENS_TSENS_CTRL, POWER_UP_FORCE, 23, 1)
 +    FIELD(SENS_TSENS_CTRL, DUMP_OUT, 24, 1)
++REG32(SENS_TSENS_CTRL2, 0x54)
++    FIELD(SENS_TSENS_CTRL2, XPD_FORCE, 12, 2)
++REG32(SENS_PERI_CLK_GATE_CONF, 0x104)
++    FIELD(SENS_PERI_CLK_GATE_CONF, TSENS_CLK_EN, 29, 1)
 +
 +/* The ESP32's SENS (soc/esp32 sens_reg.h). */
 +REG32(E32_READ_CTRL, 0x00)
@@ -16757,9 +16812,21 @@ index 0000000..f26a5ba
 +    FIELD(E32_MEAS_START1, EN_PAD, 19, 12)
 +
 +/* The thermometer's reading of `s->temperature`, in each chip's units. */
++/* The offset of the S3's and C6's range, by the code ESP-IDF's
++ * temperature_sensor writes to the analog block 69h's register 6 (its
++ * temperature_sensor_attributes), 0 for a code it never writes or where the
++ * machine has no such block. */
++static int esp_tsens_offset(EspSaradcState *s)
++{
++    static const int8_t offset_of[16] = { [5] = -2, [7] = -1, [15] = 0, [11] = 1, [10] = 2 };
++
++    return s->tsens_range ? offset_of[*s->tsens_range & 15] : 0;
++}
++
 +static uint32_t esp_sens_tsens(EspSaradcState *s)
 +{
-+    const double out = s->esp32 ? s->temperature * 1.8 + 32 : (s->temperature + 20.52) / 0.4386;
++    const double out = s->esp32 ? s->temperature * 1.8 + 32
++                                : (s->temperature + 20.52 + 27.88 * esp_tsens_offset(s)) / 0.4386;
 +
 +    return MIN(MAX(lrint(out), 0), 255);
 +}
@@ -16769,8 +16836,7 @@ index 0000000..f26a5ba
 + * temperature_sensor_attributes), 0 for a code it never writes. */
 +static uint32_t esp_c6_tsens(EspSaradcState *s)
 +{
-+    static const int8_t offset_of[16] = { [5] = -2, [7] = -1, [15] = 0, [11] = 1, [10] = 2 };
-+    const int offset = offset_of[*s->tsens_range & 15];
++    const int offset = esp_tsens_offset(s);
 +
 +    if (!FIELD_EX32(s->regs[R_SARADC_TSENS_CTRL], SARADC_TSENS_CTRL, PU) || !(*s->tsens_clk & BIT(22)) ||
 +        (*s->tsens_clk & BIT(23))) {
@@ -16851,10 +16917,27 @@ index 0000000..f26a5ba
 +        return;
 +    }
 +    if (addr == A_SENS_TSENS_CTRL) {
-+        bool asked = FIELD_EX32(value, SENS_TSENS_CTRL, DUMP_OUT);
++        /* A reading on DUMP_OUT's rising edge, kept, with READY, after it
++         * falls, as ESP-IDF reads it then; only with the sensor powered
++         * (POWER_UP and its force, CTRL2's XPD_FORCE 1) and clocked. */
++        const bool on = FIELD_EX32(value, SENS_TSENS_CTRL, POWER_UP) &&
++                        FIELD_EX32(value, SENS_TSENS_CTRL, POWER_UP_FORCE) &&
++                        FIELD_EX32(s->sens_regs[R_SENS_TSENS_CTRL2], SENS_TSENS_CTRL2, XPD_FORCE) == 1 &&
++                        FIELD_EX32(s->sens_regs[R_SENS_PERI_CLK_GATE_CONF], SENS_PERI_CLK_GATE_CONF, TSENS_CLK_EN);
++        const uint32_t result = R_SENS_TSENS_CTRL_OUT_MASK | R_SENS_TSENS_CTRL_READY_MASK;
 +
-+        value = FIELD_DP32(value, SENS_TSENS_CTRL, READY, asked);
-+        value = FIELD_DP32(value, SENS_TSENS_CTRL, OUT, asked ? esp_sens_tsens(s) : 0);
++        value = (value & ~result) | (was & result);
++        if (FIELD_EX32(value, SENS_TSENS_CTRL, DUMP_OUT) && !FIELD_EX32(was, SENS_TSENS_CTRL, DUMP_OUT)) {
++            if (on) {
++                value = FIELD_DP32(value, SENS_TSENS_CTRL, OUT, esp_sens_tsens(s));
++                value = FIELD_DP32(value, SENS_TSENS_CTRL, READY, 1);
++            } else {
++                qemu_log_mask(LOG_GUEST_ERROR, "esp sens: a temperature asked for with the sensor off or "
++                              "unclocked (TSENS_CTRL 0x%08x, CTRL2 0x%08x, CLK_GATE 0x%08x), none given\n",
++                              (uint32_t)value, s->sens_regs[R_SENS_TSENS_CTRL2],
++                              s->sens_regs[R_SENS_PERI_CLK_GATE_CONF]);
++            }
++        }
 +    }
 +    if (addr == A_SENS_MEAS1_CTRL2 || addr == A_SENS_MEAS2_CTRL2) {
 +        const uint32_t result = R_SENS_MEAS1_CTRL2_DATA_MASK | R_SENS_MEAS1_CTRL2_DONE_MASK;
@@ -16983,7 +17066,7 @@ index 0000000..f26a5ba
 +
 +type_init(esp_saradc_register_types)
 diff --git a/hw/misc/meson.build b/hw/misc/meson.build
-index dc9ff35..37d92fc 100644
+index dc9ff35..a5eb9f5 100644
 --- a/hw/misc/meson.build
 +++ b/hw/misc/meson.build
 @@ -138,6 +138,7 @@ system_ss.add(when: 'CONFIG_MSF2', if_true: files('msf2-sysreg.c'))
@@ -16994,7 +17077,7 @@ index dc9ff35..37d92fc 100644
    'esp32_dport.c',
    'esp32_rng.c',
    'esp32_rtc_cntl.c',
-@@ -145,7 +146,18 @@ system_ss.add(when: 'CONFIG_XTENSA_ESP32', if_true: files(
+@@ -145,17 +146,38 @@ system_ss.add(when: 'CONFIG_XTENSA_ESP32', if_true: files(
    'esp32_aes.c',
    'esp32_ledc.c',
    'esp32_flash_enc.c',
@@ -17014,7 +17097,10 @@ index dc9ff35..37d92fc 100644
  ))
  
  system_ss.add(when: 'CONFIG_RISCV_ESP32C3', if_true: files(
-@@ -155,7 +167,16 @@ system_ss.add(when: 'CONFIG_RISCV_ESP32C3', if_true: files(
++  'esp32c6_i2c_ana_mst.c',
+   'esp32c3_cache.c',
+   'esp_sha.c',
+   'esp32c3_sha.c',
    'esp32c3_jtag.c',
    'esp32c3_rtc_cntl.c',
    'esp_hmac.c',
@@ -17032,7 +17118,7 @@ index dc9ff35..37d92fc 100644
  ))
  
  system_ss.add(when: 'CONFIG_RISCV_ESP32C5', if_true: files(
-@@ -227,11 +248,15 @@ system_ss.add(when: 'CONFIG_RISCV_ESP32P4', if_true: files(
+@@ -227,11 +249,15 @@ system_ss.add(when: 'CONFIG_RISCV_ESP32P4', if_true: files(
  system_ss.add(when: 'CONFIG_RISCV_ESP32C6', if_true: files(
    'esp32c6_cache.c',
    'esp32c6_i2c_ana_mst.c',
@@ -17048,9 +17134,11 @@ index dc9ff35..37d92fc 100644
    'esp32c6_spi_mem.c',
    'esp_sha.c',
    'esp32c3_sha.c',
-@@ -258,12 +283,14 @@ system_ss.add(when: 'CONFIG_RISCV_ESP32H2', if_true: files(
+@@ -257,13 +283,16 @@ system_ss.add(when: 'CONFIG_RISCV_ESP32H2', if_true: files(
+ ))
  
  system_ss.add(when: 'CONFIG_XTENSA_ESP32S3', if_true: files(
++  'esp32c6_i2c_ana_mst.c',
    'esp32s3_cache.c',
 +  'esp_saradc.c',
    'ssi_psram.c',
@@ -17063,7 +17151,7 @@ index dc9ff35..37d92fc 100644
    'esp32s3_pms.c',
    'esp_hmac.c',
    'esp32s3_hmac.c'
-@@ -295,6 +322,7 @@ if gcrypt.found()
+@@ -295,6 +324,7 @@ if gcrypt.found()
      'esp32c6_aes.c',
      'esp_rsa.c',
      'esp32c6_rsa.c',
@@ -19981,67 +20069,44 @@ index 0000000..6aab51a
 +}
 +
 +type_init(w5500_types)
-diff --git a/hw/nvram/esp32c6_efuse.c b/hw/nvram/esp32c6_efuse.c
-index 7941508..15990ac 100644
---- a/hw/nvram/esp32c6_efuse.c
-+++ b/hw/nvram/esp32c6_efuse.c
-@@ -9,6 +9,7 @@
-  */
- #include "qemu/osdep.h"
- #include "qemu/module.h"
-+#include "qapi/error.h"
- #include "hw/nvram/esp32c6_efuse.h"
+diff --git a/hw/nvram/esp32c3_efuse.c b/hw/nvram/esp32c3_efuse.c
+index 0febd0a..472cbca 100644
+--- a/hw/nvram/esp32c3_efuse.c
++++ b/hw/nvram/esp32c3_efuse.c
+@@ -34,6 +34,7 @@ static void esp32c3_efuse_realize(DeviceState *dev, Error **errp)
+                                                        EFUSE_RD_MAC_SPI_SYS_3, BLK_VERSION_MINOR, 3);
  
- static void esp32c6_efuse_realize(DeviceState *dev, Error **errp)
-@@ -25,12 +26,46 @@ static void esp32c6_efuse_realize(DeviceState *dev, Error **errp)
-         s->efuses.blocks.rd_mac_spi_sys_3 = 0;
-         s->efuses.blocks.rd_sys_part1_data4 = 0;
- 
-+        if (ESP32C6_EFUSE(dev)->blk2_word4_set) {
-+            s->efuses.blocks.rd_sys_part1_data4 = ESP32C6_EFUSE(dev)->blk2_word4;
-+        }
          memcpy(s->mirror, &s->efuses.blocks, sizeof(ESPEfuseBlocks));
++        esp_efuse_apply_blk2(s);
      }
  }
  
-+/* BLK2's word 4 as the chip has it burned, kept over resets in the mirror
-+ * the blocks are reloaded from; an eFuse file says it itself. */
-+static void esp32c6_efuse_set_blk2_word4(Object *obj, const char *value, Error **errp)
-+{
-+    ESP32C6EfuseState *c6 = ESP32C6_EFUSE(obj);
-+    ESPEfuseState *s = ESP_EFUSE(obj);
-+    char *end = NULL;
-+    const unsigned long long word = strtoull(value, &end, 0);
-+
-+    if (end == value || *end != '\0' || word > UINT32_MAX) {
-+        error_setg(errp, "blk2-word4 is BLK2's bits 159 to 128 (0x600B086C), a 32-bit number");
-+        return;
-+    }
-+    if (s->blk != NULL) {
-+        error_setg(errp, "blk2-word4 is for a chip without an eFuse file; the file says it");
-+        return;
-+    }
-+    c6->blk2_word4 = word;
-+    c6->blk2_word4_set = true;
-+    if (s->mirror != NULL) {
-+        s->efuses.blocks.rd_sys_part1_data4 = word;
-+        ((ESPEfuseBlocks *)s->mirror)->rd_sys_part1_data4 = word;
-+    }
-+}
-+
-+static char *esp32c6_efuse_get_blk2_word4(Object *obj, Error **errp)
-+{
-+    return g_strdup_printf("0x%08x", ESP32C6_EFUSE(obj)->blk2_word4);
-+}
-+
- static void esp32c6_efuse_init(Object *obj)
- {
-+    object_property_add_str(obj, "blk2-word4", esp32c6_efuse_get_blk2_word4, esp32c6_efuse_set_blk2_word4);
+diff --git a/hw/nvram/esp32c6_efuse.c b/hw/nvram/esp32c6_efuse.c
+index 7941508..bd701c8 100644
+--- a/hw/nvram/esp32c6_efuse.c
++++ b/hw/nvram/esp32c6_efuse.c
+@@ -26,6 +26,7 @@ static void esp32c6_efuse_realize(DeviceState *dev, Error **errp)
+         s->efuses.blocks.rd_sys_part1_data4 = 0;
+ 
+         memcpy(s->mirror, &s->efuses.blocks, sizeof(ESPEfuseBlocks));
++        esp_efuse_apply_blk2(s);
+     }
  }
  
- static void esp32c6_efuse_class_init(ObjectClass *klass, void *data)
+diff --git a/hw/nvram/esp32s3_efuse.c b/hw/nvram/esp32s3_efuse.c
+index df6c0c8..2b2b55a 100644
+--- a/hw/nvram/esp32s3_efuse.c
++++ b/hw/nvram/esp32s3_efuse.c
+@@ -17,6 +17,7 @@ static void esp32s3_efuse_realize(DeviceState *dev, Error **errp)
+     ESP32S3EfuseClass* esp32s3_class = ESP32S3_EFUSE_GET_CLASS(dev);
+ 
+     esp32s3_class->parent_realize(dev, errp);
++    esp_efuse_apply_blk2(ESP_EFUSE(dev));
+ }
+ 
+ 
 diff --git a/hw/nvram/esp_efuse.c b/hw/nvram/esp_efuse.c
-index 7ee3fd6..c7c52cb 100644
+index 7ee3fd6..e5ca41b 100644
 --- a/hw/nvram/esp_efuse.c
 +++ b/hw/nvram/esp_efuse.c
 @@ -511,7 +511,7 @@ static uint32_t virt_efuse_dis_download_manual_encrypt(ESPEfuseState *s)
@@ -20053,6 +20118,81 @@ index 7ee3fd6..c7c52cb 100644
  }
  
  /**
+@@ -617,11 +617,74 @@ error:
+     error_setg(errp, "%s: %s", __func__, error_msg);
+ }
+ 
++void esp_efuse_apply_blk2(ESPEfuseState *s)
++{
++    uint32_t *words = &s->efuses.blocks.rd_sys_part1_data0;
++    uint32_t *inner = &s->efuses_internal.blocks.rd_sys_part1_data0;
++
++    if (s->blk != NULL || s->mirror == NULL) {
++        return;
++    }
++    for (int i = 0; i < 8; i++) {
++        if (s->blk2_set & BIT(i)) {
++            words[i] = inner[i] = s->blk2[i];
++        }
++    }
++    memcpy(s->mirror, &s->efuses.blocks, sizeof(ESPEfuseBlocks));
++}
++
++/* "blk2-wordN": BLK2's word N (0x...5C + 4N, bits 32N + 31 to 32N), as the
++ * chip has it burned; for a chip without an eFuse file, whose file says it. */
++static void esp_efuse_set_blk2_word(ESPEfuseState *s, int n, const char *value, Error **errp)
++{
++    char *end = NULL;
++    const unsigned long long word = strtoull(value, &end, 0);
++
++    if (end == value || *end != '\0' || word > UINT32_MAX) {
++        error_setg(errp, "blk2-word%d is BLK2's word %d, a 32-bit number", n, n);
++        return;
++    }
++    if (s->blk != NULL) {
++        error_setg(errp, "blk2-word%d is for a chip without an eFuse file; the file says it", n);
++        return;
++    }
++    s->blk2[n] = word;
++    s->blk2_set |= BIT(n);
++    esp_efuse_apply_blk2(s);
++}
++
++#define ESP_EFUSE_BLK2_WORD(n) \
++    static void esp_efuse_set_blk2_word##n(Object *obj, const char *value, Error **errp) \
++    { \
++        esp_efuse_set_blk2_word(ESP_EFUSE(obj), n, value, errp); \
++    } \
++    static char *esp_efuse_get_blk2_word##n(Object *obj, Error **errp) \
++    { \
++        return g_strdup_printf("0x%08x", ESP_EFUSE(obj)->blk2[n]); \
++    }
++ESP_EFUSE_BLK2_WORD(0)
++ESP_EFUSE_BLK2_WORD(1)
++ESP_EFUSE_BLK2_WORD(2)
++ESP_EFUSE_BLK2_WORD(3)
++ESP_EFUSE_BLK2_WORD(4)
++ESP_EFUSE_BLK2_WORD(5)
++ESP_EFUSE_BLK2_WORD(6)
++ESP_EFUSE_BLK2_WORD(7)
++
+ static void esp_efuse_init(Object *obj)
+ {
+     ESPEfuseState *s = ESP_EFUSE(obj);
+     SysBusDevice *sbd = SYS_BUS_DEVICE(obj);
+ 
++    object_property_add_str(obj, "blk2-word0", esp_efuse_get_blk2_word0, esp_efuse_set_blk2_word0);
++    object_property_add_str(obj, "blk2-word1", esp_efuse_get_blk2_word1, esp_efuse_set_blk2_word1);
++    object_property_add_str(obj, "blk2-word2", esp_efuse_get_blk2_word2, esp_efuse_set_blk2_word2);
++    object_property_add_str(obj, "blk2-word3", esp_efuse_get_blk2_word3, esp_efuse_set_blk2_word3);
++    object_property_add_str(obj, "blk2-word4", esp_efuse_get_blk2_word4, esp_efuse_set_blk2_word4);
++    object_property_add_str(obj, "blk2-word5", esp_efuse_get_blk2_word5, esp_efuse_set_blk2_word5);
++    object_property_add_str(obj, "blk2-word6", esp_efuse_get_blk2_word6, esp_efuse_set_blk2_word6);
++    object_property_add_str(obj, "blk2-word7", esp_efuse_get_blk2_word7, esp_efuse_set_blk2_word7);
++
+     memory_region_init_io(&s->iomem, obj, &esp_efuse_ops, s,
+                           TYPE_ESP_EFUSE, ESP_EFUSE_IO_RANGE_SIZE);
+     sysbus_init_mmio(sbd, &s->iomem);
 diff --git a/hw/riscv/Kconfig b/hw/riscv/Kconfig
 index f0ddccb..3741ab7 100644
 --- a/hw/riscv/Kconfig
@@ -20082,7 +20222,7 @@ index f0ddccb..3741ab7 100644
      select UNIMP
  
 diff --git a/hw/riscv/esp32c3.c b/hw/riscv/esp32c3.c
-index f3a824c..e3e3ed7 100644
+index f3a824c..116e2df 100644
 --- a/hw/riscv/esp32c3.c
 +++ b/hw/riscv/esp32c3.c
 @@ -8,6 +8,7 @@
@@ -20093,7 +20233,7 @@ index f3a824c..e3e3ed7 100644
  #include "qemu/log.h"
  #include "qemu/error-report.h"
  #include "hw/qdev-properties.h"
-@@ -47,9 +48,17 @@
+@@ -47,9 +48,18 @@
  #include "hw/misc/esp32c3_ds.h"
  #include "hw/misc/esp32c3_xts_aes.h"
  #include "hw/misc/esp32c3_jtag.h"
@@ -20104,6 +20244,7 @@ index f3a824c..e3e3ed7 100644
  #include "hw/net/can/esp32c3_twai.h"
 +#include "hw/misc/esp32c3_wifi.h"
 +#include "hw/misc/esp32c3_ana.h"
++#include "hw/misc/esp32c6_i2c_ana_mst.h"
 +#include "hw/misc/esp_saradc.h"
 +#include "hw/misc/esp32_phya.h"
 +#include "hw/misc/esp32_fe.h"
@@ -20111,7 +20252,7 @@ index f3a824c..e3e3ed7 100644
  
  #define ESP32C3_IO_WARNING          0
  
-@@ -90,12 +99,23 @@ struct Esp32C3MachineState {
+@@ -90,12 +100,23 @@ struct Esp32C3MachineState {
      ESP32C3UsbJtagState jtag;
      ESPRgbState rgb;
      Esp32C3TWAIState twai;
@@ -20135,7 +20276,7 @@ index f3a824c..e3e3ed7 100644
  
  /* Temporary macro to mark the CPU as in non-debugging mode */
  #define A_ASSIST_DEBUG_CORE_0_DEBUG_MODE_REG    0x098
-@@ -150,6 +170,8 @@ static uint64_t esp32c3_io_read(void *opaque, hwaddr addr, unsigned int size)
+@@ -150,6 +171,8 @@ static uint64_t esp32c3_io_read(void *opaque, hwaddr addr, unsigned int size)
      } else if (addr + ESP32C3_IO_START_ADDR == DR_REG_SYSCON_BASE + A_SYSCON_ORIGIN_REG) {
          /* Return "QEMU" as a 32-bit value */
          return 0x51454d55;
@@ -20144,7 +20285,7 @@ index f3a824c..e3e3ed7 100644
      } else if (addr + ESP32C3_IO_START_ADDR == DR_REG_SYSCON_BASE + A_SYSCON_RND_DATA_REG) {
          /* Return a random 32-bit value */
          static bool init = false;
-@@ -170,6 +192,9 @@ static uint64_t esp32c3_io_read(void *opaque, hwaddr addr, unsigned int size)
+@@ -170,6 +193,9 @@ static uint64_t esp32c3_io_read(void *opaque, hwaddr addr, unsigned int size)
  
  static void esp32c3_io_write(void *opaque, hwaddr addr, uint64_t value, unsigned int size)
  {
@@ -20154,7 +20295,7 @@ index f3a824c..e3e3ed7 100644
  #if ESP32C3_IO_WARNING
          warn_report("[ESP32-C3] Unsupported write $%08lx = %08lx\n", ESP32C3_IO_START_ADDR + addr, value);
  #endif
-@@ -184,6 +209,24 @@ static const MemoryRegionOps esp32c3_io_ops = {
+@@ -184,6 +210,24 @@ static const MemoryRegionOps esp32c3_io_ops = {
  };
  
  
@@ -20179,7 +20320,7 @@ index f3a824c..e3e3ed7 100644
  /**
   * @brief Callback invoked when SoC's ESP32C3_RESET_GPIO_NAME pin is toggled
   */
-@@ -323,6 +366,29 @@ static void esp32c3_load_firmware(MachineState *machine)
+@@ -323,6 +367,29 @@ static void esp32c3_load_firmware(MachineState *machine)
  }
  
  
@@ -20209,7 +20350,7 @@ index f3a824c..e3e3ed7 100644
  static void esp32c3_machine_init(MachineState *machine)
  {
      /* First thing to do is to check if a drive format and a file ahve been passed through the command line.
-@@ -379,6 +445,8 @@ static void esp32c3_machine_init(MachineState *machine)
+@@ -379,6 +446,8 @@ static void esp32c3_machine_init(MachineState *machine)
      MemoryRegion *rtcram = g_new(MemoryRegion, 1);
      memory_region_init_ram(rtcram, NULL, "esp32c3.rtcram", memmap[ESP32C3_MEMREGION_RTCFAST].size, &error_fatal);
      memory_region_add_subregion(sys_mem, memmap[ESP32C3_MEMREGION_RTCFAST].base, rtcram);
@@ -20218,7 +20359,7 @@ index f3a824c..e3e3ed7 100644
  
      esp32c3_load_firmware(machine);
  
-@@ -395,6 +463,7 @@ static void esp32c3_machine_init(MachineState *machine)
+@@ -395,6 +464,7 @@ static void esp32c3_machine_init(MachineState *machine)
  
      /* Initialize the main I/O of the CPU that waits for "reset" requests */
      qdev_init_gpio_in_named(DEVICE(&ms->soc), esp32c3_reset_request, ESP32C3_RESET_GPIO_NAME, 1);
@@ -20226,7 +20367,7 @@ index f3a824c..e3e3ed7 100644
  
      /* Initialize the I/O peripherals */
      for (int i = 0; i < ESP32C3_UART_COUNT; ++i) {
-@@ -427,6 +496,13 @@ static void esp32c3_machine_init(MachineState *machine)
+@@ -427,6 +497,13 @@ static void esp32c3_machine_init(MachineState *machine)
      object_initialize_child(OBJECT(machine), "jtag", &ms->jtag, TYPE_ESP32C3_JTAG);
      object_initialize_child(OBJECT(machine), "rgb", &ms->rgb, TYPE_ESP_RGB);
      object_initialize_child(OBJECT(machine), "twai", &ms->twai, TYPE_ESP32C3_TWAI);
@@ -20240,7 +20381,7 @@ index f3a824c..e3e3ed7 100644
  
      /* Realize all the I/O peripherals we depend on */
  
-@@ -463,6 +539,7 @@ static void esp32c3_machine_init(MachineState *machine)
+@@ -463,6 +540,7 @@ static void esp32c3_machine_init(MachineState *machine)
          sysbus_realize(SYS_BUS_DEVICE(&ms->rtccntl), &error_fatal);
          MemoryRegion *mr = sysbus_mmio_get_region(SYS_BUS_DEVICE(&ms->rtccntl), 0);
          memory_region_add_subregion_overlap(sys_mem, DR_REG_RTCCNTL_BASE, mr, 0);
@@ -20248,7 +20389,7 @@ index f3a824c..e3e3ed7 100644
          /* Connect CNTL's reset-request GPIO to the SoC's reset GPIO */
          qdev_connect_gpio_out_named(DEVICE(&ms->rtccntl), ESP32C3_RTC_CPU_RESET_GPIO, 0,
                                      qdev_get_gpio_in_named(DEVICE(&ms->soc), ESP32C3_RESET_GPIO_NAME, 0));
-@@ -490,9 +567,21 @@ static void esp32c3_machine_init(MachineState *machine)
+@@ -490,9 +568,21 @@ static void esp32c3_machine_init(MachineState *machine)
  
      /* GPIO realization */
      {
@@ -20270,7 +20411,7 @@ index f3a824c..e3e3ed7 100644
      }
  
      /* (Extmem) Cache realization */
-@@ -586,6 +675,25 @@ static void esp32c3_machine_init(MachineState *machine)
+@@ -586,6 +676,25 @@ static void esp32c3_machine_init(MachineState *machine)
  
      }
  
@@ -20296,7 +20437,7 @@ index f3a824c..e3e3ed7 100644
      /* SHA realization */
      {
          ms->sha.parent.gdma = ESP_GDMA(&ms->gdma);
-@@ -659,6 +767,47 @@ static void esp32c3_machine_init(MachineState *machine)
+@@ -659,6 +768,54 @@ static void esp32c3_machine_init(MachineState *machine)
      memory_region_add_subregion_overlap(sys_mem, DR_REG_TWAI_BASE, twai_mr, 0);
      sysbus_connect_irq(SYS_BUS_DEVICE(&ms->twai), 0,
                         qdev_get_gpio_in(DEVICE(&ms->intmatrix), ETS_TWAI_INTR_SOURCE));
@@ -20306,9 +20447,16 @@ index f3a824c..e3e3ed7 100644
 +     * and front-end blocks its driver calibrates against; FE2, which no
 +     * model has, reads as zero. */
 +    NICInfo *nd = qemu_find_nic_info(TYPE_ESP32C3_WIFI, false, NULL);
-+    /* The ADC. */
++    /* The ADC, and the analog parts' bus, master 0 at 0x6000E000, under
++     * lcgamboa's analog block where the WiFi is. */
 +    {
 +        DeviceState *saradc = qdev_new(TYPE_ESP_SARADC);
++        DeviceState *ana = qdev_new(TYPE_ESP32C6_I2C_ANA_MST);
++
++        ESP32C6_I2C_ANA_MST(ana)->not_c6 = true;
++        object_property_add_child(OBJECT(machine), "i2c_ana_mst", OBJECT(ana));
++        sysbus_realize_and_unref(SYS_BUS_DEVICE(ana), &error_fatal);
++        memory_region_add_subregion_overlap(sys_mem, 0x6000e000, sysbus_mmio_get_region(SYS_BUS_DEVICE(ana), 0), 0);
 +
 +        object_property_add_child(OBJECT(machine), "saradc", OBJECT(saradc));
 +        sysbus_realize_and_unref(SYS_BUS_DEVICE(saradc), &error_fatal);
@@ -22184,7 +22332,7 @@ index c3cf32e..cdbd67e 100644
  
  static const TypeInfo esp32_info = {
 diff --git a/hw/xtensa/esp32s3.c b/hw/xtensa/esp32s3.c
-index 5a60acf..06b1315 100644
+index 5a60acf..379ebac 100644
 --- a/hw/xtensa/esp32s3.c
 +++ b/hw/xtensa/esp32s3.c
 @@ -9,6 +9,7 @@
@@ -22195,16 +22343,17 @@ index 5a60acf..06b1315 100644
  #include "qemu/log.h"
  #include "qemu/error-report.h"
  #include "qemu/units.h"
-@@ -22,6 +23,8 @@
+@@ -22,6 +23,9 @@
  #include "hw/misc/unimp.h"
  #include "hw/irq.h"
  #include "hw/i2c/i2c.h"
 +#include "hw/i2c/esp_i2c_v2.h"
 +#include "hw/misc/esp_saradc.h"
++#include "hw/misc/esp32c6_i2c_ana_mst.h"
  #include "hw/qdev-properties.h"
  
  #include "qemu/osdep.h"
-@@ -49,6 +52,7 @@
+@@ -49,6 +53,7 @@
  #include "hw/misc/esp32s3_cache.h"
  #include "hw/char/esp32s3_uart.h"
  #include "hw/misc/esp32s3_rng.h"
@@ -22212,7 +22361,7 @@ index 5a60acf..06b1315 100644
  
  #include "hw/nvram/esp32s3_efuse.h"
  #include "hw/xtensa/esp32s3_clk.h"
-@@ -61,6 +65,9 @@
+@@ -61,6 +66,9 @@
  #include "hw/timer/esp32s3_timg.h"
  #include "hw/timer/esp32s3_systimer.h"
  #include "hw/gpio/esp32s3_gpio.h"
@@ -22222,7 +22371,7 @@ index 5a60acf..06b1315 100644
  #include "hw/misc/esp32s3_xts_aes.h"
  #include "hw/misc/esp32s3_pms.h"
  #include "hw/net/can/esp32s3_twai.h"
-@@ -123,6 +130,7 @@ typedef struct Esp32s3SocState {
+@@ -123,6 +131,7 @@ typedef struct Esp32s3SocState {
      Esp32s3IntMatrixState intmatrix;
      ESP32S3UARTState uart[ESP32S3_UART_COUNT];
      ESP32S3GPIOState gpio;
@@ -22230,7 +22379,7 @@ index 5a60acf..06b1315 100644
      Esp32s3RngState rng;
      Esp32S3TWAIState twai;
  
-@@ -194,6 +202,19 @@ static void esp32s3_dig_reset(void *opaque, int n, int level)
+@@ -194,6 +203,19 @@ static void esp32s3_dig_reset(void *opaque, int n, int level)
      }
  }
  
@@ -22250,7 +22399,7 @@ index 5a60acf..06b1315 100644
  /*
   * Hold a core while RTC_CNTL stalls it, or while it waits out a reset by the
   * other core (below). The stall is RTC state: resetting the core does not
-@@ -422,6 +443,9 @@ struct Esp32s3MachineState {
+@@ -422,6 +444,9 @@ struct Esp32s3MachineState {
  
      Esp32s3SocState esp32s3;
      DeviceState *flash_dev;
@@ -22260,7 +22409,7 @@ index 5a60acf..06b1315 100644
  };
  #define TYPE_ESP32S3_MACHINE MACHINE_TYPE_NAME("esp32s3")
  
-@@ -453,6 +477,24 @@ static void esp32s3_init_openeth(Esp32s3SocState *ms)
+@@ -453,6 +478,24 @@ static void esp32s3_init_openeth(Esp32s3SocState *ms)
  }
  
  
@@ -22285,7 +22434,7 @@ index 5a60acf..06b1315 100644
  static void esp32s3_soc_realize(DeviceState *dev, Error **errp)
  {
      Esp32s3SocState *s = ESP32S3_SOC(dev);
-@@ -493,6 +535,9 @@ static void esp32s3_soc_realize(DeviceState *dev, Error **errp)
+@@ -493,6 +536,9 @@ static void esp32s3_soc_realize(DeviceState *dev, Error **errp)
      memory_region_init_ram(rtcfast, NULL, "esp32s3.rtcfast",
                             memmap[ESP32S3_MEMREGION_RTCFAST].size, &error_fatal);
      memory_region_add_subregion(sys_mem, memmap[ESP32S3_MEMREGION_RTCFAST].base, rtcfast);
@@ -22295,7 +22444,7 @@ index 5a60acf..06b1315 100644
  
      for (int i = 0; i < ms->smp.cpus; ++i) {
          qdev_realize(DEVICE(&s->cpu[i]), NULL, &error_fatal);
-@@ -509,6 +554,7 @@ static void esp32s3_soc_realize(DeviceState *dev, Error **errp)
+@@ -509,6 +555,7 @@ static void esp32s3_soc_realize(DeviceState *dev, Error **errp)
  
      qdev_realize(DEVICE(&s->rtc_cntl), &s->rtc_bus, &error_fatal);
      esp32s3_soc_add_periph_device(sys_mem, &s->rtc_cntl, DR_REG_RTCCNTL_BASE);
@@ -22303,7 +22452,7 @@ index 5a60acf..06b1315 100644
  
      qdev_connect_gpio_out_named(DEVICE(&s->rtc_cntl), ESP32S3_RTC_DIG_RESET_GPIO, 0,
                                  qdev_get_gpio_in_named(dev, ESP32S3_RTC_DIG_RESET_GPIO, 0));
-@@ -661,6 +707,7 @@ static void esp32s3_soc_init(Object *obj)
+@@ -661,6 +708,7 @@ static void esp32s3_soc_init(Object *obj)
  
      qdev_init_gpio_in_named(DEVICE(s), esp32s3_dig_reset,  ESP32S3_RTC_DIG_RESET_GPIO, 1);
      qdev_init_gpio_in_named(DEVICE(s), esp32s3_cpu_reset,  ESP32S3_RTC_CPU_RESET_GPIO, ESP32S3_CPU_COUNT);
@@ -22311,7 +22460,7 @@ index 5a60acf..06b1315 100644
      qdev_init_gpio_in_named(DEVICE(s), esp32s3_cpu_stall,  ESP32S3_RTC_CPU_STALL_GPIO, ESP32S3_CPU_COUNT);
      qdev_init_gpio_in_named(DEVICE(s), esp32s3_clk_update, ESP32S3_RTC_CLK_UPDATE_GPIO, 1);
  
-@@ -716,6 +763,95 @@ static void esp32s3_soc_add_unimp_device(MemoryRegion *dest, const char* name, h
+@@ -716,6 +764,95 @@ static void esp32s3_soc_add_unimp_device(MemoryRegion *dest, const char* name, h
      g_free(name_apb);
  }
  
@@ -22407,7 +22556,7 @@ index 5a60acf..06b1315 100644
  static void esp32s3_machine_init(MachineState *machine)
  {
      DriveInfo *dinfo = drive_get(IF_MTD, 0, 0);
-@@ -756,6 +892,7 @@ static void esp32s3_machine_init(MachineState *machine)
+@@ -756,6 +893,7 @@ static void esp32s3_machine_init(MachineState *machine)
      object_initialize_child(OBJECT(ss), "efuse", &ss->efuse, TYPE_ESP32S3_EFUSE);
      object_initialize_child(OBJECT(ss), "jtag", &ss->jtag, TYPE_ESP32C3_JTAG);
      object_initialize_child(OBJECT(ss), "gpio", &ss->gpio, TYPE_ESP32S3_GPIO);
@@ -22415,7 +22564,7 @@ index 5a60acf..06b1315 100644
      object_initialize_child(OBJECT(ss), "rng", &ss->rng, TYPE_ESP32S3_RNG);
  
      object_initialize_child(OBJECT(ss), "clock", &ss->clock, TYPE_ESP32S3_CLOCK);
-@@ -856,6 +993,8 @@ static void esp32s3_machine_init(MachineState *machine)
+@@ -856,6 +994,8 @@ static void esp32s3_machine_init(MachineState *machine)
          /* Connect the Watchdog interrupt line to the interrupt matrix */
          qdev_connect_gpio_out_named(DEVICE(&ss->timg[0]), ESP32S3_WDT_IRQ_INTERRUPT, 0,
                                      qdev_get_gpio_in(intmatrix_dev, ETS_TG0_WDT_LEVEL_INTR_SOURCE));
@@ -22424,7 +22573,7 @@ index 5a60acf..06b1315 100644
      }
      {
          sysbus_realize(SYS_BUS_DEVICE(&ss->timg[1]), &error_fatal);
-@@ -870,6 +1009,8 @@ static void esp32s3_machine_init(MachineState *machine)
+@@ -870,6 +1010,8 @@ static void esp32s3_machine_init(MachineState *machine)
          /* Connect the Watchdog interrupt line to the interrupt matrix */
          qdev_connect_gpio_out_named(DEVICE(&ss->timg[1]), ESP32S3_WDT_IRQ_INTERRUPT, 0,
                                      qdev_get_gpio_in(intmatrix_dev, ETS_TG1_WDT_LEVEL_INTR_SOURCE));
@@ -22433,7 +22582,7 @@ index 5a60acf..06b1315 100644
      }
  
      /* System timer */
-@@ -884,16 +1025,109 @@ static void esp32s3_machine_init(MachineState *machine)
+@@ -884,16 +1026,117 @@ static void esp32s3_machine_init(MachineState *machine)
      }
  
  
@@ -22504,10 +22653,18 @@ index 5a60acf..06b1315 100644
 +            sysbus_connect_irq(SYS_BUS_DEVICE(wifi), 0, qdev_get_gpio_in(intmatrix_dev, ETS_WIFI_MAC_INTR_SOURCE));
 +        }
 +    }
-+    /* The ADC, which ESP-IDF calibrates as an application starts. */
++    /* The ADC, which ESP-IDF calibrates as an application starts, and the
++     * analog parts' bus, master 0 at 0x6000E000, whose block 69h's register
++     * 6 is the thermometer's range. */
 +    {
 +        DeviceState *saradc = qdev_new(TYPE_ESP_SARADC);
++        DeviceState *ana = qdev_new(TYPE_ESP32C6_I2C_ANA_MST);
 +
++        ESP32C6_I2C_ANA_MST(ana)->not_c6 = true;
++        object_property_add_child(OBJECT(ms), "i2c_ana_mst", OBJECT(ana));
++        sysbus_realize_and_unref(SYS_BUS_DEVICE(ana), &error_fatal);
++        memory_region_add_subregion_overlap(sys_mem, 0x6000e000, sysbus_mmio_get_region(SYS_BUS_DEVICE(ana), 0), 1);
++        ESP_SARADC(saradc)->tsens_range = &ESP32C6_I2C_ANA_MST(ana)->regs[0x69][6];
 +        object_property_add_child(OBJECT(ms), "saradc", OBJECT(saradc));
 +        sysbus_realize_and_unref(SYS_BUS_DEVICE(saradc), &error_fatal);
 +        memory_region_add_subregion_overlap(sys_mem, 0x60040000,
@@ -22545,7 +22702,7 @@ index 5a60acf..06b1315 100644
  
      }
  
-@@ -1003,6 +1237,10 @@ static void esp32s3_machine_init(MachineState *machine)
+@@ -1003,6 +1246,10 @@ static void esp32s3_machine_init(MachineState *machine)
      esp32s3_soc_add_unimp_device(sys_mem, "esp32s3.iomux", DR_REG_IO_MUX_BASE, 0x2000);
  
      
@@ -22556,7 +22713,7 @@ index 5a60acf..06b1315 100644
      esp32s3_machine_init_sd(ss);
  
      /* Need MMU initialized prior to ELF loading,
-@@ -1114,6 +1352,15 @@ static void esp32s3_machine_class_init(ObjectClass *oc, void *data)
+@@ -1114,6 +1361,15 @@ static void esp32s3_machine_class_init(ObjectClass *oc, void *data)
      mc->default_cpus = 2;
      mc->default_ram_size = 0;
      mc->fixup_ram_size = esp32s3_fixup_ram_size;
@@ -22630,10 +22787,10 @@ index 97ddd1e..e2f026b 100644
      s->cpuperconf = (ESP32S3_PERIOD_SEL_80 << R_SYSTEM_CPU_PER_CONF_CPUPERIOD_SEL_SHIFT) |
 diff --git a/hw/xtensa/esp8266.c b/hw/xtensa/esp8266.c
 new file mode 100644
-index 0000000..b5acf8e
+index 0000000..8d37dbb
 --- /dev/null
 +++ b/hw/xtensa/esp8266.c
-@@ -0,0 +1,1629 @@
+@@ -0,0 +1,1640 @@
 +/*
 + * esp8266.c -- the ESP8266: one lx106 CPU, 96 kB of data RAM, 64 kB for code,
 + * its SPI flash seen a megabyte at a time through the cache, two UARTs, the
@@ -23558,6 +23715,16 @@ index 0000000..b5acf8e
 +    ESP8266_SOC(obj)->vdd_mv = mv;
 +}
 +
++/* "pins": the levels of pins 0 to 16 as the chip sees them, outputs
++ * included, a bit each, 16 the RTC's. */
++static char *soc_get_pins(Object *obj, Error **errp)
++{
++    Esp8266Soc *s = ESP8266_SOC(obj);
++    const uint32_t rtc = s->rtc_enable & 1 ? s->rtc_out & 1 : (s->driven & s->level) >> 16 & 1;
++
++    return g_strdup_printf("0x%05x", pins_read(s) | rtc << 16);
++}
++
 +static char *soc_get_nothing(Object *obj, Error **errp)
 +{
 +    return g_strdup("");
@@ -24176,6 +24343,7 @@ index 0000000..b5acf8e
 +    object_property_add_str(obj, "drive", soc_get_nothing, soc_set_drive);
 +    object_property_add_str(obj, "adc", soc_get_nothing, soc_set_adc);
 +    object_property_add_str(obj, "vdd", soc_get_nothing, soc_set_vdd);
++    object_property_add_str(obj, "pins", soc_get_pins, NULL);
 +}
 +
 +static Property soc_properties[] = {
@@ -25413,6 +25581,20 @@ index d145e73..cad7c3c 100644
  REG32(EXTMEM_C6_L1_CACHE_PRELOAD_CTRL,  0x0D8)
      FIELD(EXTMEM_C6_L1_CACHE_PRELOAD_CTRL, ENA,  0, 1)
      FIELD(EXTMEM_C6_L1_CACHE_PRELOAD_CTRL, DONE, 1, 1)
+diff --git a/include/hw/misc/esp32c6_i2c_ana_mst.h b/include/hw/misc/esp32c6_i2c_ana_mst.h
+index 9ad1f71..695a807 100644
+--- a/include/hw/misc/esp32c6_i2c_ana_mst.h
++++ b/include/hw/misc/esp32c6_i2c_ana_mst.h
+@@ -23,4 +23,9 @@ typedef struct {
+     uint32_t i2c0_ctrl;
+     uint32_t i2c1_ctrl;
+     uint8_t regs[256][16];
++    /* hull's: the C3's and S3's master 0 too (0x6000E000), set by their
++     * machines before it is realized: no C6 answers, ANA_CONF0 at 0x40
++     * where the C6's is at 0x18, and its other registers kept. */
++    bool not_c6;
++    uint32_t conf[ESP32C6_I2C_ANA_MST_IO_SIZE / 4];
+ } ESP32C6I2cAnaMstState;
 diff --git a/include/hw/misc/esp32c6_lp.h b/include/hw/misc/esp32c6_lp.h
 index 4c005ca..60aff73 100644
 --- a/include/hw/misc/esp32c6_lp.h
@@ -25823,21 +26005,29 @@ index 0000000..30c3f9a
 +    uint32_t tx_length;
 +    bool tx_broken;             /* a frame with more in it than one may have */
 +};
-diff --git a/include/hw/nvram/esp32c6_efuse.h b/include/hw/nvram/esp32c6_efuse.h
-index f981cf1..967c47d 100644
---- a/include/hw/nvram/esp32c6_efuse.h
-+++ b/include/hw/nvram/esp32c6_efuse.h
-@@ -18,6 +18,10 @@
+diff --git a/include/hw/nvram/esp_efuse.h b/include/hw/nvram/esp_efuse.h
+index 6ed0157..d9b837f 100644
+--- a/include/hw/nvram/esp_efuse.h
++++ b/include/hw/nvram/esp_efuse.h
+@@ -213,8 +213,18 @@ typedef struct ESPEfuseState {
+     /* Same efuses as the ones above, but protected blocks are not cleared.
+      * This will be used by C3 emulated encryption modules */
+     ESPEfuseRegs efuses_internal;
++
++    /* hull's: BLK2's eight words (rd_sys_part1_data0 to 7) as burned, where
++     * "blk2-wordN" sets them and no eFuse file is given; bit N of the mask
++     * says which were set. */
++    uint32_t blk2[8];
++    uint8_t blk2_set;
+ } ESPEfuseState;
  
- typedef struct ESP32C6EfuseState {
-     ESP32C3EfuseState parent;
-+    /* hull's: BLK2's word 4 (0x600B086C, bits 159 to 128, where TEMP_CALIB
-+     * is), where "blk2-word4" sets it and no eFuse file is given. */
-+    uint32_t blk2_word4;
-+    bool blk2_word4_set;
- } ESP32C6EfuseState;
- 
- typedef struct ESP32C6EfuseClass {
++/* What "blk2-wordN" set, over a chip's defaults and into its mirror: called
++ * by a chip's realize after it has written its own. */
++void esp_efuse_apply_blk2(ESPEfuseState *s);
++
+ typedef struct ESPEfuseClass {
+     SysBusDeviceClass parent_class;
+     /* Virtual methods */
 diff --git a/include/hw/riscv/esp32c3_clk.h b/include/hw/riscv/esp32c3_clk.h
 index d7e41fe..c94a9eb 100644
 --- a/include/hw/riscv/esp32c3_clk.h
