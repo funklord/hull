@@ -213,7 +213,7 @@ renews() {
 		sleep 0.5
 	done
 	sleep 1
-	said=$(XDG_RUNTIME_DIR=$root/run-lora timeout 60 python3 -I "$(cd "$(dirname "$0")" && pwd)/board/mp_wifi.py" "$hull" "$1" hullnet "a password" 2>&1)
+	said=$(XDG_RUNTIME_DIR=$root/run-lora timeout 400 python3 -I "$(cd "$(dirname "$0")" && pwd)/board/mp_wifi.py" "$hull" "$1" hullnet "a password" 2>&1)
 	tries=0
 	until [ "$(grep -ac "the group's key is renewed" "$root/$1.out")" -ge 2 ] || [ "$tries" -ge 60 ]; do
 		tries=$((tries + 1))
@@ -1026,8 +1026,8 @@ if [ -n "${LORA_QEMU:-}" ] && [ -n "${esp:-}" ] && [ -L "$root/cache/hull/${esp#
 		sleep 2
 		# The emulator is there to be seen, and what it was told is not.
 		seen=$(ps -eo args= | grep -c 'wifi-file,value=[^ ]*[w]ifi.txt') lines=$(ps -eo args= | grep -c '[c]orrect, "horse')
-		wrong=$(XDG_RUNTIME_DIR=$run timeout 90 python3 -I "$(cd "$(dirname "$0")" && pwd)/board/mp_wifi.py" "$hull" "$1" 'home net' 'battery staple' 2>&1)
-		said=$(XDG_RUNTIME_DIR=$run timeout 90 python3 -I "$(cd "$(dirname "$0")" && pwd)/board/mp_wifi.py" "$hull" "$1" 'home net' 'correct, "horse' 2>&1)
+		wrong=$(XDG_RUNTIME_DIR=$run timeout 400 python3 -I "$(cd "$(dirname "$0")" && pwd)/board/mp_wifi.py" "$hull" "$1" 'home net' 'battery staple' 2>&1)
+		said=$(XDG_RUNTIME_DIR=$run timeout 400 python3 -I "$(cd "$(dirname "$0")" && pwd)/board/mp_wifi.py" "$hull" "$1" 'home net' 'correct, "horse' 2>&1)
 		XDG_RUNTIME_DIR=$run timeout 30 "$hull" stop "$1" > /dev/null 2>&1
 		wait "$runner"
 		cases=$((cases + 3))
@@ -1054,8 +1054,8 @@ if [ -n "${LORA_QEMU:-}" ] && [ -n "${esp:-}" ] && [ -L "$root/cache/hull/${esp#
 		sleep 2
 		# The right one first: after a failed SAE, ESP-IDF keeps off the
 		# access point for a while, as WPA2 has it do of nothing.
-		said=$(XDG_RUNTIME_DIR=$root/run-lora timeout 100 python3 -I "$(cd "$(dirname "$0")" && pwd)/board/mp_wifi.py" "$hull" "$1" 'home net' 'correct horse' 2>&1)
-		wrong=$(XDG_RUNTIME_DIR=$root/run-lora timeout 100 python3 -I "$(cd "$(dirname "$0")" && pwd)/board/mp_wifi.py" "$hull" "$1" 'home net' 'battery staple' 2>&1)
+		said=$(XDG_RUNTIME_DIR=$root/run-lora timeout 400 python3 -I "$(cd "$(dirname "$0")" && pwd)/board/mp_wifi.py" "$hull" "$1" 'home net' 'correct horse' 2>&1)
+		wrong=$(XDG_RUNTIME_DIR=$root/run-lora timeout 400 python3 -I "$(cd "$(dirname "$0")" && pwd)/board/mp_wifi.py" "$hull" "$1" 'home net' 'battery staple' 2>&1)
 		XDG_RUNTIME_DIR=$root/run-lora timeout 30 "$hull" stop "$1" > /dev/null 2>&1
 		wait "$runner"
 		cases=$((cases + 2))
@@ -1178,7 +1178,7 @@ open(sys.argv[2], "wb").write(img + b"\xff" * (4 * 1024 * 1024 - len(img)))' "$m
 			sleep 0.5
 		done
 		sleep 2
-		said=$(XDG_RUNTIME_DIR=$root/run-lora timeout 90 python3 -I "$(cd "$(dirname "$0")" && pwd)/board/mp_wifi.py" "$hull" mp 2>&1)
+		said=$(XDG_RUNTIME_DIR=$root/run-lora timeout 400 python3 -I "$(cd "$(dirname "$0")" && pwd)/board/mp_wifi.py" "$hull" mp 2>&1)
 		# ADC1 through SENS, GPIO36 driven and GPIO39 not, and the die's
 		# thermometer, raw: 25 degrees C as its Fahrenheit.
 		pins=$(XDG_RUNTIME_DIR=$root/run-lora timeout 20 "$hull" exec mp -- adc 0 2048 2>&1)
@@ -2033,7 +2033,7 @@ open(sys.argv[2], "wb").write(d + b"\xff" * (4 * 1024 * 1024 - len(d)))' "$c3" "
 			sleep 0.5
 		done
 		sleep 2
-		said=$(XDG_RUNTIME_DIR=$root/run-lora timeout 90 python3 -I "$(cd "$(dirname "$0")" && pwd)/board/mp_wifi.py" "$hull" c3 2>&1)
+		said=$(XDG_RUNTIME_DIR=$root/run-lora timeout 400 python3 -I "$(cd "$(dirname "$0")" && pwd)/board/mp_wifi.py" "$hull" c3 2>&1)
 		pins=$(XDG_RUNTIME_DIR=$root/run-lora timeout 100 python3 -I "$(cd "$(dirname "$0")" && pwd)/board/mp_pin.py" "$hull" c3 "$root/c3.out" 2>&1)
 		cases=$((cases + 1))
 		printf '%s\n' "$pins" | grep -qx 'pin 1 0 1, interrupts 2' || fail "a C3's pin is pressed, read and interrupts" "$pins"

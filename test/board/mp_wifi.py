@@ -34,21 +34,29 @@ def read(seconds):
 
 
 def type_line(text, seconds):
+	"""The line typed, then what comes until the REPL prompts again -- the
+	line done -- or `seconds` pass: a loaded host slows the board in
+	-icount's time, w.active(True) on an S3 taking a minute at load 150."""
+	prompts = said.count(b">>> ")
 	for byte in (text + "\r").encode():
 		os.write(primary, bytes([byte]))
 		time.sleep(0.005)
-	read(seconds)
+	end = time.monotonic() + seconds
+	while time.monotonic() < end and said.count(b">>> ") <= prompts:
+		read(0.2)
 
 
 read(1)
-type_line("", 1)
-type_line("import network", 1)
-type_line("w = network.WLAN(network.STA_IF); w.active(True)", 6)
+type_line("", 10)
+type_line("import network", 30)
+type_line("w = network.WLAN(network.STA_IF); w.active(True)", 120)
 # One trying yet, with a password refused before, takes no other.
-type_line("w.disconnect()", 2)
-type_line("w.connect(%r, %r)" % (name, password), 1)
-for _ in range(30):
-	type_line("print('wifi', w.isconnected(), w.ifconfig()[0], w.status())", 1)
+type_line("w.disconnect()", 30)
+type_line("w.connect(%r, %r)" % (name, password), 30)
+asked = time.monotonic() + 120
+while time.monotonic() < asked:
+	type_line("print('wifi', w.isconnected(), w.ifconfig()[0], w.status())", 30)
+	read(1)
 	# 202 is its WRONG_PASSWORD, for which it goes on trying.
 	if b"wifi True" in said or b"0.0.0.0 202" in said:
 		break
