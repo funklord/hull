@@ -1160,7 +1160,7 @@ open(sys.argv[1], "wb").write(d)' "$root/nand.img"
 		# cut in operations 99, 101 and 103, and what each booted. The rename
 		# is the update's 100th operation: a cut in it or before boots the
 		# old, one after it the new, and there is no 105th.
-		if timeout -k 5 300 python3 -I "$(cd "$(dirname "$0")" && pwd)/board/mp_update.py" "$LORA_QEMU" \
+		if timeout -k 5 600 python3 -I "$(cd "$(dirname "$0")" && pwd)/board/mp_update.py" "$LORA_QEMU" \
 			"$root/mp.fw" "$root/upd.fw" > "$root/upd.made" 2>&1; then
 			printf '(machine (backend pc) (source "image:./upd.fw") (tuning (pc (machine esp32-devkitc) (icount 3) (seed 1))))\n' \
 				> "$root/upd.conf"
@@ -1185,7 +1185,7 @@ open(sys.argv[1], "wb").write(d)' "$root/nand.img"
 		# live one. Each
 		# verdict holds whatever the host's load, which sets how many dips a
 		# life has and not whether one comes.
-		if timeout -k 5 300 python3 -I "$(cd "$(dirname "$0")" && pwd)/board/mp_update.py" "$LORA_QEMU" \
+		if timeout -k 5 600 python3 -I "$(cd "$(dirname "$0")" && pwd)/board/mp_update.py" "$LORA_QEMU" \
 			"$root/mp.fw" "$root/unit.fw" fleet > "$root/unit.made" 2>&1; then
 			for verdict in dead alive; do
 				case $verdict in

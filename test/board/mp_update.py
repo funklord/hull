@@ -65,7 +65,9 @@ try:
 				pass
 		return token in said
 
-	if not wait(b">>> ", 60):
+	# MicroPython boots under -icount in virtual time: at host load 150 its
+	# prompt took 78 s, and 195 on hull-esp-qemu 0.90-067 (2026-12-24).
+	if not wait(b">>> ", 300):
 		sys.exit("mp_update: no prompt")
 	# Each file closed: littlefs keeps what a file held at its close.
 	for typed in (b"f = open('version', 'w'); f.write('old' + 'o' * 6000); f.close()",
