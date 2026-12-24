@@ -6166,9 +6166,13 @@ static hull_status drive_adc(hull_machine *m, char *const *words, hull_error *er
 		         "\"/machine/soc\",\"property\":\"adc\",\"value\":\"%lu\"}}\n", value);
 		return (wrong = qmp(m, command)) == NULL ? HULL_OK : fail(error, HULL_ERR_RUNTIME, wrong);
 	}
-	if (!is_esp(b) || (strcmp(b->chip, "esp32c3") != 0 && strcmp(b->chip, "esp32c6") != 0 &&
-	                   strcmp(b->chip, "esp32s3") != 0))
-		return fail(error, HULL_ERR_UNSUPPORTED, "`adc` is an ESP32-C3's, C6's or S3's, or an ESP8266's");
+	if (!is_esp(b) || (strcmp(b->chip, "esp32") != 0 && strcmp(b->chip, "esp32c3") != 0 &&
+	                   strcmp(b->chip, "esp32c6") != 0 && strcmp(b->chip, "esp32s3") != 0))
+		return fail(error, HULL_ERR_UNSUPPORTED, "`adc` is an ESP32's, C3's, C6's or S3's, or an ESP8266's");
+	/* An ESP32's ADC1 has eight inputs, GPIO36 to 39 and 32 to 35. */
+	if (strcmp(b->chip, "esp32") == 0 && (input == NULL || strtoul(input, NULL, 10) > 7u))
+		return fail(error, HULL_ERR_RUNTIME, "`adc N ...`: an ESP32's ADC1 input N, 0 to 7 (GPIO36 to 39, "
+		            "32 to 35)");
 	if (!adc_drive(words, drive, sizeof drive))
 		return fail(error, HULL_ERR_RUNTIME, "`adc N LEVEL`, ADC1's input N and what it converts to, 0 to 4095; "
 		            "`adc N sine HZ LOW HIGH`; or `adc N count`, one more at each conversion");

@@ -1034,11 +1034,19 @@ open(sys.argv[2], "wb").write(img + b"\xff" * (4 * 1024 * 1024 - len(img)))' "$m
 		done
 		sleep 2
 		said=$(XDG_RUNTIME_DIR=$root/run-lora timeout 90 python3 -I "$(cd "$(dirname "$0")" && pwd)/board/mp_wifi.py" "$hull" mp 2>&1)
+		# ADC1 through SENS, GPIO36 driven and GPIO39 not, and the die's
+		# thermometer, raw: 25 degrees C as its Fahrenheit.
+		pins=$(XDG_RUNTIME_DIR=$root/run-lora timeout 20 "$hull" exec mp -- adc 0 2048 2>&1)
+		adc=$(XDG_RUNTIME_DIR=$root/run-lora timeout 60 python3 -I "$(cd "$(dirname "$0")" && pwd)/board/say.py" "$hull" mp "$root/mp.out" 20 \
+			"import esp32; from machine import ADC, Pin; print('read', ADC(Pin(36)).read(), ADC(Pin(39)).read(), esp32.raw_temperature())" \
+			'^read [0-9]+ [0-9]+ [0-9]+$' 2>&1)
 		XDG_RUNTIME_DIR=$root/run-lora timeout 30 "$hull" stop mp > /dev/null 2>&1
 		wait "$runner"
-		cases=$((cases + 1))
+		cases=$((cases + 2))
 		printf '%s\n' "$said" | grep -q '^wifi True 10\.0\.2\.15' ||
 			fail "an ESP32 running MicroPython did not join the WiFi and get an address" "$said"
+		printf '%s\n' "$adc" | grep -qx 'read 2048 0 77' ||
+			fail "an ESP32's ADC1 and thermometer read what hull drives them with" "$pins $adc"
 		joins_wpa mpw heltec-wifi-lora-32 mp.fw
 		joins_sae mp3 esp32-devkitc mp.fw wpa3
 		joins_sae mpt esp32-devkitc mp.fw transition
