@@ -740,7 +740,11 @@ if [ -n "${LORA_FW:-}" ] && [ -n "${LORA_QEMU:-}" ] && [ -n "${esp:-}" ] && [ -L
 	cp "$LORA_FW/lora-second.flash" "$root/lb.fw"
 	cp "$LORA_FW/lora-s3.flash" "$root/ls.fw"
 	cp "$LORA_FW/lora-v3.flash" "$root/lv.fw"
-	printf '(machines\n  (la (backend pc) (source "image:./la.fw") (tuning (pc (machine heltec-wifi-lora-32) (lora "field"))))\n  (lb (backend pc) (source "image:./lb.fw") (tuning (pc (machine ttgo-lora32) (lora "field"))))\n  (ls (backend pc) (source "image:./ls.fw") (tuning (pc (machine lilygo-t3-s3) (lora "field"))))\n  (lv (backend pc) (source "image:./lv.fw") (tuning (pc (machine heltec-wifi-lora-32-v3) (lora "field")))))\n' \
+	# Placed, since three answer the ping at once and the air collides
+	# packets that overlap (section 8.2): the TTGO 10 m off, -50 dBm at the
+	# Heltec, the T3-S3 and the V3 300 m off, -94, so the TTGO's pong is the
+	# 6 dB stronger and captured, and every board still hears the ping.
+	printf '(machines\n  (la (backend pc) (source "image:./la.fw") (place (x 0) (y 0)) (tuning (pc (machine heltec-wifi-lora-32) (lora "field"))))\n  (lb (backend pc) (source "image:./lb.fw") (place (x 10) (y 0)) (tuning (pc (machine ttgo-lora32) (lora "field"))))\n  (ls (backend pc) (source "image:./ls.fw") (place (x 0) (y 300)) (tuning (pc (machine lilygo-t3-s3) (lora "field"))))\n  (lv (backend pc) (source "image:./lv.fw") (place (x 300) (y 0)) (tuning (pc (machine heltec-wifi-lora-32-v3) (lora "field")))))\n' \
 		> "$root/lora.conf"
 	# A core of its own: the machines are the core's, and it keeps the
 	# environment it was started with, which names the qemu.
