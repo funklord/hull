@@ -9604,10 +9604,10 @@ index 0000000..1002cfd
 +type_init(esp32_wifi_register_types)
 diff --git a/hw/misc/esp32_wifi_ap.c b/hw/misc/esp32_wifi_ap.c
 new file mode 100644
-index 0000000..6db0f6f
+index 0000000..147e755
 --- /dev/null
 +++ b/hw/misc/esp32_wifi_ap.c
-@@ -0,0 +1,1565 @@
+@@ -0,0 +1,1586 @@
 +/**
 + * QEMU WLAN access point emulation
 + *
@@ -10103,7 +10103,7 @@ index 0000000..6db0f6f
 +#define AIR_SIGNAL      2
 +#define AIR_FLOOR       (-90)
 +#define AIR_NEAR        (-50)
-+#define AIR_HEAD        26          /* Ethernet's 14, kind, index, address, MHz */
++#define AIR_HEAD        34          /* Ethernet's 14, kind, index, address, MHz, air time us, ticket */
 +#define AIR_MAX_80211   2400        /* the agent's, hwsim's longest */
 +#define AIR_TABLE       64
 +#define AIR_HEARD       64
@@ -10112,7 +10112,7 @@ index 0000000..6db0f6f
 +
 +static struct {
 +    uint8_t nic[6];                 /* this radio's address on the air */
-+    uint8_t in[4 + 14 + 12 + AIR_MAX_80211 + 64];
++    uint8_t in[4 + AIR_HEAD + AIR_MAX_80211 + 64];
 +    uint32_t in_length;
 +    struct {
 +        uint8_t nic[6];
@@ -10175,6 +10175,25 @@ index 0000000..6db0f6f
 +    return false;
 +}
 +
++/* What a frame of `n` bytes holds its channel for, in us, as hull's agent
++ * works it out for a vm's radio (agent/air.c): DIFS and half the least
++ * contention window, the frame and its FCS, then SIFS and an ACK where it
++ * is to one address. The guest's rate is the blob's and not seen here, so
++ * management frames are taken at 6 Mbit/s and the rest at 54, OFDM's
++ * 20 us preamble and 4 us symbols. */
++static uint32_t air_time_us(const uint8_t *bytes, unsigned n)
++{
++    unsigned rate = (bytes[0] & 0x0c) == 0 ? 6 : 54;
++    unsigned bits_per_symbol = rate * 4;
++    unsigned symbols = (16 + 8 * (n + 4) + 6 + bits_per_symbol - 1) / bits_per_symbol;
++    uint32_t us = 34 + 15 * 9 / 2 + 20 + 4 * symbols;
++
++    if (!(bytes[4] & 1)) {
++        us += 16 + 44;                          /* SIFS, an ACK at 6 Mbit/s */
++    }
++    return us;
++}
++
 +/* A frame the guest sent, `n` bytes of it the 802.11 frame, onto the air;
 + * its status as acknowledged or not, and the guest told it went. */
 +static void air_send(Esp32WifiState *s, struct mac80211_frame *frame, unsigned n)
@@ -10209,6 +10228,8 @@ index 0000000..6db0f6f
 +        }
 +    }
 +    stl_be_p(out + 26, air_mhz());
++    stl_be_p(out + 30, air_time_us(bytes, n));  /* the core's medium holds the channel for it */
++    stl_be_p(out + 34, 0);                      /* no ticket: the guest is told at once */
 +    memcpy(out + 4 + AIR_HEAD, bytes, n);
 +    qemu_chr_fe_write_all(&s->air, out, 4 + AIR_HEAD + n);
 +    ack = air_acknowledged(bytes + 4);
