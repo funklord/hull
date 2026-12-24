@@ -305,7 +305,7 @@ BOARD_MALTA := $(if $(BOARD_ARM),$(BUILD_DIR)/test/board-fw/echo_malta.elf $(BUI
 # `make esp-qemu-lora`, which fetches its source at the release hull pins.
 BOARD_XTENSA_CC  ?= xtensa-esp32-elf-gcc
 BOARD_XTENSA_BIN  = $(patsubst %-gcc,%,$(BOARD_XTENSA_CC))
-BOARD_LORA := $(if $(shell command -v $(BOARD_XTENSA_CC) 2>/dev/null),$(foreach r,first second once s3 v3,$(BUILD_DIR)/test/board-fw/lora-$(r).flash) $(foreach r,first second once v3-right v3-wrong,$(BUILD_DIR)/test/board-fw/fsk-$(r).flash) $(foreach r,first second,$(BUILD_DIR)/test/board-fw/ook-$(r).flash))
+BOARD_LORA := $(if $(shell command -v $(BOARD_XTENSA_CC) 2>/dev/null),$(foreach r,first second once s3 v3,$(BUILD_DIR)/test/board-fw/lora-$(r).flash) $(foreach r,first second once v3-right v3-wrong,$(BUILD_DIR)/test/board-fw/fsk-$(r).flash) $(foreach r,first second,$(BUILD_DIR)/test/board-fw/ook-$(r).flash) $(BUILD_DIR)/test/board-fw/usb-s3.flash)
 BOARD_XTENSA_S3_CC = $(subst esp32-elf,esp32s3-elf,$(BOARD_XTENSA_CC))
 BOARD_XTENSA_S3    = $(subst -gcc,,$(BOARD_XTENSA_S3_CC))
 ESP_QEMU_TAG    = esp-develop-9.2.2-20261109
@@ -345,7 +345,8 @@ BOARD_TEST_FILES = $(addprefix $(BUILD_DIR)/test/board-fw/, echo_avr.elf parts_a
                    $(foreach n,$(ESP_ALL),$(n).flash $(n).o $(n).elf $(n).bin $(n).s) \
                    $(foreach b,lm3s mps2,$(foreach w,$(LM3S_NETS),$(b)-net-$(w).elf $(b)-net-$(w).o)) \
                    raw_mps2.elf raw_mps2.o \
-                   $(foreach r,first second,lora-$(r).flash lora-$(r).elf lora-$(r).text lora-$(r).data))
+                   $(foreach r,first second,lora-$(r).flash lora-$(r).elf lora-$(r).text lora-$(r).data) \
+                   usb-s3.flash usb-s3.elf usb-s3.text usb-s3.data)
 # What check-fuzz writes, but for what it finds, in $(FUZZ_DIR)/found,
 # which is kept: a crash's input is what reproduces it.
 FUZZ_FILES = $(addprefix $(BUILD_DIR)/fuzz/, json_fuzz unpack_fuzz pack_fuzz corpus/json/manifest \
@@ -2318,8 +2319,8 @@ $(BUILD_DIR)/test/board-fw/rtc_standby.elf $(BUILD_DIR)/test/board-fw/rtc_shutdo
 	$(BOARD_ARM_LD) -T test/board/stm32f100.ld --entry=reset -o $@ $(@:.elf=.o)
 
 # An L475's USB device on its OTG_FS, enumerated by the scripted host of
-# (usb host).
-$(BUILD_DIR)/test/board-fw/usb_l4.elf: test/board/usb_l4.c test/board/stm32f100.ld
+# (usb host); and below, the same on an ESP32-S3's USB OTG.
+$(BUILD_DIR)/test/board-fw/usb_l4.elf: test/board/usb_dwc2.c test/board/stm32f100.ld
 	@mkdir -p '$(@D)'
 	$(BOARD_ARM_CC) --target=thumbv7m-none-eabi -mcpu=cortex-m4 -mfloat-abi=soft -mthumb \
 		-ffreestanding -nostdlib -Os -Wall -Wextra -c -o $(@:.elf=.o) $(filter %.c,$^)
@@ -2370,6 +2371,17 @@ $(BUILD_DIR)/test/board-fw/lora-s3.flash: test/board/lora_esp32.c test/board/esp
 	$(PYTHON) test/board/esp_image.py $(@D)/lora-s3.text 0x40380000 9 0x0 $@ \
 		0x$$($(BOARD_XTENSA_S3)-nm $(@D)/lora-s3.elf | awk '$$3 == "start" { print $$1 }') \
 		$(@D)/lora-s3.data 0x3fcb0000
+
+# An ESP32-S3's USB device on its USB OTG, by Espressif's GCC as lora-s3's.
+$(BUILD_DIR)/test/board-fw/usb-s3.flash: test/board/usb_dwc2.c test/board/esp32s3_ram.ld test/board/esp_image.py
+	@mkdir -p '$(@D)'
+	$(BOARD_XTENSA_S3_CC) -Os -Wall -Wextra -ffreestanding -nostdlib -nostartfiles -fno-builtin \
+		-DS3 -T test/board/esp32s3_ram.ld -o $(@D)/usb-s3.elf $<
+	$(BOARD_XTENSA_S3)-objcopy -O binary -j .text $(@D)/usb-s3.elf $(@D)/usb-s3.text
+	$(BOARD_XTENSA_S3)-objcopy -O binary -j .data $(@D)/usb-s3.elf $(@D)/usb-s3.data
+	$(PYTHON) test/board/esp_image.py $(@D)/usb-s3.text 0x40380000 9 0x0 $@ \
+		0x$$($(BOARD_XTENSA_S3)-nm $(@D)/usb-s3.elf | awk '$$3 == "start" { print $$1 }') \
+		$(@D)/usb-s3.data 0x3fcb0000
 
 # A Heltec WiFi LoRa 32 V3's, an S3 with an SX1262 on SPI2, answering what
 # it hears, by the SX1262's commands.
@@ -2465,8 +2477,9 @@ ESP_PATCH_NEW = hw/xtensa/esp8266.c \
                 hw/mips/mt7628.c \
                 hw/net/w5500.c \
                 hw/arm/stm32_parts.c \
-                hw/arm/stm32_otg.c \
-                hw/arm/stm32f1_i2c.c \
+                 hw/arm/stm32f1_i2c.c \
+                hw/misc/dwc2_otg.c \
+                include/hw/misc/dwc2_otg.h \
                 include/hw/arm/stm32_parts.h \
                 hw/core/esp_slow_clock.c \
                 include/hw/core/esp_slow_clock.h \

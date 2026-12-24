@@ -281,7 +281,7 @@ struct hull_machine {
 	long            slow_clock;     /* a chip's slow oscillator, percent of its nominal rate, or 0 */
 	char           *efuse;          /* (efuse FILE): what an Espressif chip has burned, or NULL */
 	int             boot0;          /* (boot0 true): an STM32 starts in its serial loader */
-	int             usb_host;       /* (usb host): a scripted host on a B-L475E-IOT01A's OTG_FS */
+	int             usb_host;       /* (usb host): a scripted host on a board's DWC2 USB OTG */
 	int             usb_fd;         /* its line's end here, `hull exec ID -- usb`'s, or -1 */
 	int             usb_peer;       /* and qemu's end, or -1 */
 	pthread_mutex_t usb_lock;       /* one line and its answer at a time */
@@ -2700,8 +2700,10 @@ static const char *read_plan(hull_machine *m, const hull_sexpr_doc *doc,
 			return "(efuse FILE) is what an ESP32, C3, C6 or S3 has burned";
 		if (m->boot0 && !is_stm32_flash(b))
 			return "(boot0 true) is of an STM32VLDISCOVERY or B-L475E-IOT01A, whose serial loader hull has";
-		if (m->usb_host && (b == NULL || strcmp(b->name, "b-l475e-iot01a") != 0))
-			return "(usb host) is a host on a B-L475E-IOT01A's USB OTG_FS, the one board whose USB hull has";
+		if (m->usb_host && (b == NULL || (strcmp(b->name, "b-l475e-iot01a") != 0 &&
+		                                  (b->chip == NULL || strcmp(b->chip, "esp32s3") != 0))))
+			return "(usb host) is a host on the USB OTG of a B-L475E-IOT01A or an ESP32-S3 board, the DWC2 "
+			       "cores whose USB hull has";
 		if (m->stop_byte >= 0 && b == NULL)
 			return "(stop ...) is a board's; a PC's stop presses its power button";
 		if (m->power_cut > 0 && !flash_cuts(b) && !m->arm64)
@@ -3091,7 +3093,7 @@ static void exec_board(const hull_machine *m, const board *b)
 		argv[n++] = "boot0=on";
 	}
 	/* The scripted USB host: lines on a socket qemu inherits, read by the
-	 * OTG_FS of hull's build (hw/arm/stm32_otg.c in engine/esp-lora.patch). */
+	 * DWC2 core of hull's build (hw/misc/dwc2_otg.c in engine/esp-lora.patch). */
 	if (m->usb_host) {
 		static __thread char usb_dev[48];
 		int                  fd = fcntl(m->usb_peer, F_DUPFD, 3);
@@ -6307,8 +6309,9 @@ static hull_status drive_adc(hull_machine *m, char *const *words, hull_error *er
 	return HULL_OK;
 }
 
-/* `usb LINE`: a line to the scripted host on a B-L475E-IOT01A's USB
- * (hw/arm/stm32_otg.c in engine/esp-lora.patch), and its one line back:
+/* `usb LINE`: a line to the scripted host on a B-L475E-IOT01A's or an
+ * ESP32-S3's USB OTG (hw/misc/dwc2_otg.c in engine/esp-lora.patch), and its
+ * one line back:
  * what the device did -- ack, nak, stall, timeout, data0 HEX, data1 HEX,
  * absent WHY -- into `said`. */
 static hull_status usb_command(hull_machine *m, char *const *words, char *said, size_t cap, hull_error *error)
@@ -6324,7 +6327,7 @@ static hull_status usb_command(hull_machine *m, char *const *words, char *said, 
 
 	if (!m->usb_host)
 		return fail(error, HULL_ERR_UNSUPPORTED, "this machine has no USB host: (tuning (pc (usb host))) "
-		            "puts one on a B-L475E-IOT01A's USB OTG_FS");
+		            "puts one on a B-L475E-IOT01A's or an ESP32-S3's USB OTG");
 	if (words[0] == NULL)
 		return fail(error, HULL_ERR_RUNTIME, "`usb reset`, `usb setup HEX`, `usb in EP [MAX]`, `usb out EP [HEX] "
 		            "[data0|data1]`, `usb vbus 0|1`, `usb suspend`, `usb resume`, `usb address N`, `usb wait MS` "
@@ -7115,7 +7118,8 @@ static hull_cap_entry entries[] = {
 	  "flash encryption as its ROM and its cache go by them; the file itself burned under (mutable direct), else a "
 	  "copy; a MAC of zeros is given the machine's", NULL },
 	{ "pc.usb.host",    HULL_SUP_EMULATED,
-	  "a B-L475E-IOT01A's USB OTG_FS in device mode, after RM0351 47 and hal9001's model of it, with a host "
+	  "the USB OTG of a B-L475E-IOT01A or an ESP32-S3, a DWC2 core in device mode, after RM0351 47 and hal9001's "
+	  "model of it, the S3's PHY, wrap and matrix as ESP-IDF works them, with a host "
 	  "on its bus driven a line at a time by `hull exec ID -- usb`: reset, SETUP, IN and OUT tokens, VBUS, "
 	  "suspend and resume, each answered with what the device did; SOFs each 1 ms; not a host's own USB "
 	  "stack", NULL },

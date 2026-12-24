@@ -15,7 +15,7 @@ index 1b25e73..c57052a 100644
  config STM32F205_SOC
      bool
 diff --git a/hw/arm/b-l475e-iot01a.c b/hw/arm/b-l475e-iot01a.c
-index 5002a40..12dbb5c 100644
+index 5002a40..7436865 100644
 --- a/hw/arm/b-l475e-iot01a.c
 +++ b/hw/arm/b-l475e-iot01a.c
 @@ -30,6 +30,8 @@
@@ -23,7 +23,7 @@ index 5002a40..12dbb5c 100644
  #include "hw/core/split-irq.h"
  #include "hw/arm/stm32l4x5_soc.h"
 +#include "hw/arm/stm32_flash.h"
-+#include "hw/arm/stm32_parts.h"
++#include "hw/misc/dwc2_otg.h"
  #include "hw/gpio/stm32l4x5_gpio.h"
  #include "hw/display/dm163.h"
  
@@ -32,12 +32,12 @@ index 5002a40..12dbb5c 100644
      mc->desc = "B-L475E-IOT01A Discovery Kit (Cortex-M4)";
      mc->init = bl475e_init;
 +    stm32_boot0_property(oc);
-+    stm32_otg_property(oc);
++    dwc2_otg_property(oc);
      mc->valid_cpu_types = machine_valid_cpu_types;
  
      /* SRAM pre-allocated as part of the SoC instantiation */
 diff --git a/hw/arm/meson.build b/hw/arm/meson.build
-index 490234b..b73607c 100644
+index 490234b..ee2e196 100644
 --- a/hw/arm/meson.build
 +++ b/hw/arm/meson.build
 @@ -28,11 +28,11 @@ arm_ss.add(when: 'CONFIG_ALLWINNER_H3', if_true: files('allwinner-h3.c', 'orange
@@ -50,7 +50,7 @@ index 490234b..b73607c 100644
  arm_ss.add(when: 'CONFIG_STM32F405_SOC', if_true: files('stm32f405_soc.c'))
  arm_ss.add(when: 'CONFIG_B_L475E_IOT01A', if_true: files('b-l475e-iot01a.c'))
 -arm_ss.add(when: 'CONFIG_STM32L4X5_SOC', if_true: files('stm32l4x5_soc.c'))
-+arm_ss.add(when: 'CONFIG_STM32L4X5_SOC', if_true: files('stm32l4x5_soc.c', 'stm32_flash.c', 'stm32_parts.c', 'stm32_otg.c'))
++arm_ss.add(when: 'CONFIG_STM32L4X5_SOC', if_true: files('stm32l4x5_soc.c', 'stm32_flash.c', 'stm32_parts.c', '../misc/dwc2_otg.c'))
  arm_ss.add(when: 'CONFIG_XLNX_ZYNQMP_ARM', if_true: files('xlnx-zynqmp.c', 'xlnx-zcu102.c'))
  arm_ss.add(when: 'CONFIG_XLNX_VERSAL', if_true: files('xlnx-versal.c', 'xlnx-versal-virt.c'))
  arm_ss.add(when: 'CONFIG_FSL_IMX25', if_true: files('fsl-imx25.c', 'imx25_pdk.c'))
@@ -1277,1303 +1277,6 @@ index 0000000..2fd064a
 +	done
 +} > "$dir/h"
 +mv "$dir/h" hw/arm/stm32_loader.h
-diff --git a/hw/arm/stm32_otg.c b/hw/arm/stm32_otg.c
-new file mode 100644
-index 0000000..c51f94e
---- /dev/null
-+++ b/hw/arm/stm32_otg.c
-@@ -0,0 +1,1291 @@
-+/*
-+ * stm32_otg.c -- the STM32L4's USB OTG_FS in device mode, without DMA, for
-+ * hull (RM0351 chapter 47), and a host on its bus driven by a script on a
-+ * chardev. The behaviour is hal9001's model of the core
-+ * (test/host/sim_otg_fs.h there), which its driver was written against:
-+ *
-+ * - GRSTCTL: AHBIDL set; CSRST resets every CSR but GCCFG, DCTL.SDIS,
-+ *   DCFG.DSPD and PCGCCTL's gating bits, and reads set for two more reads.
-+ * - the bus is alive with the transceiver powered (GCCFG.PWRDWN), a valid B
-+ *   session -- VBUS sensed (VBDEN) and present, or GOTGCTL.BVALOEN and
-+ *   BVALOVAL -- device mode forced (GUSBCFG.FDMOD), the PHY clock running
-+ *   and the pull-up on (DCTL.SDIS clear), and the core clocked
-+ *   (RCC_AHB2ENR.OTGFSEN): unclocked, every read is 0 and writes are lost.
-+ * - the receive FIFO: entries of a status word and their data, popped from
-+ *   GRXSTSP, in GRXFSIZ words less 13 kept for SETUPs. Popping a SETUP done
-+ *   entry raises DOEPINT0.STUP and disables OUT endpoint 0; an OUT transfer
-+ *   done entry raises XFRC on its endpoint and disables it.
-+ * - a SETUP is always taken and counts STUPCNT down; it clears endpoint 0's
-+ *   STALL and NAKs both its ways.
-+ * - an IN endpoint answers with a packet when it is active, enabled, not
-+ *   NAKing and the packet is whole in its FIFO; each packet counts PKTCNT and
-+ *   XFRSIZ down, and at PKTCNT 0 the endpoint is disabled and XFRC raised.
-+ * - an OUT endpoint takes a packet when enabled, not NAKing and the FIFO has
-+ *   room; at PKTCNT 0 or a short packet it NAKs again.
-+ * - bulk data toggles alternate, SD0PID puts one at DATA0, and an OUT packet
-+ *   with the wrong toggle is acknowledged and dropped, as a repeat.
-+ * - the address takes effect after the status stage, the next zero-length
-+ *   IN on endpoint 0, and is 0 again at a bus reset.
-+ * - an SOF each 1 ms of the machine's time while the host has the bus
-+ *   enabled; suspend 3 ms after the host stops sending them.
-+ * - the interrupt, NVIC 67, from GINTSTS under GINTMSK and GAHBCFG.GINTMSK.
-+ *
-+ * What the firmware does that the model calls a fault is logged as a guest
-+ * error (-d guest_errors), the first of each kind.
-+ *
-+ * The host is a line of text for each thing it does, and a line back for
-+ * what the device did:
-+ *
-+ *   reset                  the bus reset, 10 ms: ok, or absent WHY
-+ *   setup HEX              8 bytes to endpoint 0: ack, timeout, absent WHY
-+ *   in EP [MAX]            data0 HEX, data1 HEX (HEX empty for none), stall,
-+ *                          nak, timeout, babble HEX
-+ *   out EP [HEX] [data0|data1]  ack, nak, stall, timeout
-+ *   vbus 0|1, suspend, resume, address N, wait MS: ok
-+ *   status                 attached A enabled E address N vbus V
-+ *                          suspended S frame F
-+ *
-+ * A NAK is tried again each 125 us of the machine's time for 100 ms, as a
-+ * host does, before it is said. The host keeps its own address and data
-+ * toggles, as a host does: the address of a SET_ADDRESS from its status
-+ * stage on, the toggles at DATA0 again after a SET_CONFIGURATION,
-+ * SET_INTERFACE or CLEAR_FEATURE(ENDPOINT_HALT).
-+ *
-+ * This code is licensed under the GPL version 2 or later, as QEMU's is.
-+ */
-+#include "qemu/osdep.h"
-+#include "qemu/bitops.h"
-+#include "qemu/log.h"
-+#include "qemu/error-report.h"
-+#include "qemu/timer.h"
-+#include "qapi/error.h"
-+#include "chardev/char-fe.h"
-+#include "hw/arm/stm32_parts.h"
-+#include "hw/irq.h"
-+#include "hw/sysbus.h"
-+
-+#define TYPE_STM32_OTG "stm32-otg-fs"
-+OBJECT_DECLARE_SIMPLE_TYPE(Stm32Otg, STM32_OTG)
-+
-+#define EPS 6u
-+#define RAM_WORDS 320u
-+#define RX_SETUP_WORDS 13u
-+#define RX_ENTRIES 24u
-+#define HOST_LINE 1024u
-+
-+#define G_RXFLVL  BIT(4)
-+#define G_SOF     BIT(3)
-+#define G_OTGINT  BIT(2)
-+#define G_ESUSP   BIT(10)
-+#define G_USBSUSP BIT(11)
-+#define G_USBRST  BIT(12)
-+#define G_ENUMDNE BIT(13)
-+#define G_IEPINT  BIT(18)
-+#define G_OEPINT  BIT(19)
-+#define G_SRQINT  BIT(30)
-+#define G_WKUPINT BIT(31)
-+#define G_LATCHED (G_SOF | G_ESUSP | G_USBSUSP | G_USBRST | G_ENUMDNE | G_SRQINT | G_WKUPINT)
-+#define G_HOSTS   (BIT(5) | BIT(26))   /* NPTXFE and PTXFE, a host's, set */
-+#define EPENA     BIT(31)
-+#define EPDIS     BIT(30)
-+#define SD0PID    BIT(28)
-+#define SNAK      BIT(27)
-+#define CNAK      BIT(26)
-+#define STALL     BIT(21)
-+#define NAKSTS    BIT(17)
-+#define DPID      BIT(16)
-+#define USBAEP    BIT(15)
-+#define XFRC      BIT(0)
-+#define EPDISD    BIT(1)
-+#define STUP      BIT(3)
-+#define TXFE      BIT(7)
-+
-+enum { NAK = -1, STALLED = -2, TIMEOUT = -3, ABSENT = -4 };
-+
-+typedef struct RxEntry {
-+    uint32_t status;
-+    uint32_t data[17];
-+    unsigned words;
-+} RxEntry;
-+
-+struct Stm32Otg {
-+    SysBusDevice parent;
-+    MemoryRegion mem;
-+    CharBackend host;
-+    qemu_irq irq, wakeup;
-+    uint32_t *ahb2enr;
-+    QEMUTimer *sof, *op;
-+
-+    uint32_t gotgctl, gotgint, gahbcfg, gusbcfg, grstctl, gintsts, gintmsk, grxfsiz, dieptxf[EPS], gccfg, hptxfsiz;
-+    uint32_t dcfg, dctl, dsts, diepmsk, doepmsk, daintmsk, diepempmsk, dvbusdis, dvbuspulse, pcgcctl;
-+    struct {
-+        uint32_t ctl, intr, tsiz;
-+        bool nak, pid1;
-+        uint32_t fifo[RAM_WORDS];
-+        unsigned words, written;
-+    } in[EPS];
-+    struct {
-+        uint32_t ctl, intr, tsiz;
-+        bool nak, pid1;
-+    } out[EPS];
-+    RxEntry rx[RX_ENTRIES];
-+    unsigned rx_n;
-+    uint32_t cur[17];
-+    unsigned cur_left, cur_at;
-+    unsigned csrst_reads;
-+    int64_t fdmod_at;
-+    uint8_t addr, addr_pending;
-+    bool addr_waits;
-+    bool vbus, enabled, suspended, gated_said;
-+    uint16_t frame;
-+    int64_t sof_at;
-+    uint64_t faults_said;
-+
-+    /* the host */
-+    char line[HOST_LINE];
-+    unsigned line_len;
-+    bool busy;
-+    struct {
-+        char kind;              /* r reset, i in, o out, s suspend, w wait */
-+        uint8_t ep;
-+        unsigned max;
-+        uint8_t data[64];
-+        unsigned len;
-+        int pid;
-+        int64_t deadline;
-+    } now;
-+    uint8_t host_addr;
-+    bool toggle_in[16], toggle_out[16];
-+    uint8_t setup[8];
-+    bool setup_seen;
-+};
-+
-+static bool with_host;
-+static char *host_name;
-+
-+/* The first of each kind of fault the firmware makes, logged. */
-+static void fault(Stm32Otg *s, unsigned kind, const char *what, unsigned a)
-+{
-+    if (!(s->faults_said & BIT_ULL(kind))) {
-+        s->faults_said |= BIT_ULL(kind);
-+        qemu_log_mask(LOG_GUEST_ERROR, "stm32-otg-fs: %s (%u)\n", what, a);
-+    }
-+}
-+
-+static bool clocked(Stm32Otg *s)
-+{
-+    return !s->ahb2enr || (*s->ahb2enr & BIT(12));
-+}
-+
-+static bool session(Stm32Otg *s)
-+{
-+    if (s->gccfg & BIT(21)) {
-+        return s->vbus;
-+    }
-+    return (s->gotgctl & BIT(6)) && (s->gotgctl & BIT(7));
-+}
-+
-+/* Why the host does not see the device on the bus, or NULL where it does. */
-+static const char *absent(Stm32Otg *s)
-+{
-+    return !clocked(s) ? "its clock is off (RCC_AHB2ENR.OTGFSEN)" :
-+           !(s->gccfg & BIT(16)) ? "its transceiver is off (GCCFG.PWRDWN)" :
-+           !session(s) ? (s->gccfg & BIT(21) ? "no VBUS (vbus 0)" : "no B session (VBDEN, or BVALOEN and BVALOVAL)") :
-+           !(s->gusbcfg & BIT(30)) ? "not in device mode (GUSBCFG.FDMOD)" :
-+           (s->pcgcctl & 1u) ? "its PHY clock is stopped (PCGCCTL.STPPCLK)" :
-+           (s->dctl & 2u) ? "its pull-up is off (DCTL.SDIS)" : NULL;
-+}
-+
-+static bool alive(Stm32Otg *s)
-+{
-+    return absent(s) == NULL;
-+}
-+
-+static unsigned tx_depth(Stm32Otg *s, unsigned n)
-+{
-+    return MIN(s->dieptxf[n] >> 16, RAM_WORDS);
-+}
-+
-+static unsigned rx_used(Stm32Otg *s)
-+{
-+    unsigned used = 0;
-+
-+    for (unsigned i = 0; i < s->rx_n; i++) {
-+        used += 1u + s->rx[i].words;
-+    }
-+    return used;
-+}
-+
-+static void rx_push(Stm32Otg *s, uint32_t status, const uint8_t *data, unsigned len)
-+{
-+    RxEntry *e;
-+
-+    if (s->rx_n >= RX_ENTRIES) {
-+        fault(s, 0, "the receive FIFO's entries overflowed the model's queue", s->rx_n);
-+        return;
-+    }
-+    e = &s->rx[s->rx_n++];
-+    e->status = status;
-+    e->words = (len + 3u) / 4u;
-+    memset(e->data, 0, sizeof(e->data));
-+    if (len) {
-+        memcpy(e->data, data, MIN(len, sizeof(e->data)));
-+    }
-+}
-+
-+static uint32_t daint(Stm32Otg *s)
-+{
-+    uint32_t d = 0;
-+
-+    for (unsigned n = 0; n < EPS; n++) {
-+        uint32_t intr = s->in[n].intr & s->diepmsk;
-+
-+        /* TXFE, under DIEPEMPMSK rather than DIEPMSK, while enabled and empty */
-+        if ((s->in[n].ctl & EPENA) && !s->in[n].words && (s->diepempmsk & BIT(n))) {
-+            intr |= TXFE;
-+        }
-+        if (intr) {
-+            d |= BIT(n);
-+        }
-+        if (s->out[n].intr & s->doepmsk) {
-+            d |= BIT(16 + n);
-+        }
-+    }
-+    return d;
-+}
-+
-+static uint32_t gintsts(Stm32Otg *s)
-+{
-+    uint32_t g = s->gintsts | G_HOSTS, d = daint(s) & s->daintmsk;
-+
-+    if (s->rx_n) {
-+        g |= G_RXFLVL;
-+    }
-+    if (d & 0xffffu) {
-+        g |= G_IEPINT;
-+    }
-+    if (d >> 16) {
-+        g |= G_OEPINT;
-+    }
-+    if (s->gotgint) {
-+        g |= G_OTGINT;
-+    }
-+    return g;
-+}
-+
-+static void update(Stm32Otg *s)
-+{
-+    qemu_set_irq(s->irq, clocked(s) && (s->gahbcfg & 1u) && (gintsts(s) & s->gintmsk & ~G_HOSTS));
-+}
-+
-+static void sof_start(Stm32Otg *s)
-+{
-+    if (s->enabled && !s->suspended && alive(s)) {
-+        if (!timer_pending(s->sof)) {
-+            s->sof_at = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) + SCALE_MS;
-+            timer_mod(s->sof, s->sof_at);
-+        }
-+    } else {
-+        timer_del(s->sof);
-+    }
-+}
-+
-+/* Every CSR at its reset value, but what CSRST keeps where it is kept. */
-+static void core_reset(Stm32Otg *s, bool power_on)
-+{
-+    uint32_t gccfg = s->gccfg, sdis = s->dctl & 2u, dspd = s->dcfg & 3u, gating = s->pcgcctl & 3u;
-+
-+    s->gotgctl = 0x00010000u;   /* CIDSTS: a B device */
-+    s->gotgint = 0;
-+    s->gahbcfg = 0;
-+    s->gusbcfg = 0x00001440u;
-+    s->grstctl = 0x80000000u;
-+    s->gintsts = 0;
-+    s->gintmsk = 0;
-+    s->grxfsiz = 0x200;
-+    for (unsigned n = 0; n < EPS; n++) {
-+        s->dieptxf[n] = 0x02000200u;
-+    }
-+    s->hptxfsiz = 0x02000600u;
-+    s->dcfg = 0x02200000u;
-+    s->dctl = 2u;
-+    s->dsts = 0x10u;
-+    s->diepmsk = s->doepmsk = s->daintmsk = s->diepempmsk = 0;
-+    s->dvbusdis = 0x17d7u;
-+    s->dvbuspulse = 0x5b8u;
-+    s->pcgcctl = 0;
-+    memset(s->in, 0, sizeof(s->in));
-+    memset(s->out, 0, sizeof(s->out));
-+    s->in[0].ctl = s->out[0].ctl = USBAEP;     /* endpoint 0 is always active */
-+    s->out[0].intr = 0x80u;
-+    s->rx_n = 0;
-+    s->cur_left = 0;
-+    s->enabled = false;
-+    s->suspended = false;
-+    s->addr = 0;
-+    s->addr_waits = false;
-+    if (power_on) {
-+        s->gccfg = 0;
-+    } else {
-+        s->gccfg = gccfg;
-+        s->dctl = (s->dctl & ~2u) | sdis;
-+        s->dcfg = (s->dcfg & ~3u) | dspd;
-+        s->pcgcctl = gating;
-+    }
-+    timer_del(s->sof);
-+}
-+
-+static uint32_t ep_ctl_read(Stm32Otg *s, bool in, unsigned n)
-+{
-+    uint32_t ctl = in ? s->in[n].ctl : s->out[n].ctl;
-+    bool nak = in ? s->in[n].nak : s->out[n].nak, pid1 = in ? s->in[n].pid1 : s->out[n].pid1;
-+
-+    return ctl | (nak ? NAKSTS : 0) | (n && pid1 ? DPID : 0);
-+}
-+
-+/* DIEPCTL or DOEPCTL written: the action bits acted on, the rest kept. */
-+static void ep_ctl_write(Stm32Otg *s, unsigned n, bool in, uint32_t v)
-+{
-+    uint32_t *ctl = in ? &s->in[n].ctl : &s->out[n].ctl, *intr = in ? &s->in[n].intr : &s->out[n].intr;
-+    bool *nak = in ? &s->in[n].nak : &s->out[n].nak, *pid1 = in ? &s->in[n].pid1 : &s->out[n].pid1;
-+    uint32_t was = *ctl, keep = 0x7ffu | USBAEP | (3u << 18) | (in ? 0xfu << 22 : 0);
-+
-+    *ctl = (v & keep) | (was & EPENA) | (v & EPENA);
-+    if (v & STALL) {
-+        *ctl |= STALL;
-+    } else if (!n) {
-+        *ctl |= was & STALL;    /* endpoint 0's STALL is the core's to clear */
-+    }
-+    if (!n) {
-+        *ctl = (*ctl & ~(3u << 18)) | USBAEP;
-+    }
-+    if (v & SNAK) {
-+        *nak = true;
-+    }
-+    if (v & CNAK) {
-+        *nak = false;
-+    }
-+    if (n && (v & SD0PID)) {
-+        *pid1 = false;
-+    }
-+    if ((v & EPDIS) && (was & EPENA)) {
-+        *ctl &= ~EPENA;
-+        *intr |= EPDISD;
-+        if (in) {
-+            s->in[n].written = 0;
-+        }
-+    }
-+    if (in && (v & EPENA) && !(was & EPENA)) {
-+        s->in[n].written = 0;
-+    }
-+}
-+
-+static unsigned ep0_size(uint32_t ctl)
-+{
-+    static const unsigned size[4] = { 64, 32, 16, 8 };
-+
-+    return size[ctl & 3u];
-+}
-+
-+static uint64_t otg_read(void *opaque, hwaddr off, unsigned size)
-+{
-+    Stm32Otg *s = opaque;
-+    unsigned n;
-+
-+    if (!clocked(s)) {
-+        if (!s->gated_said) {
-+            s->gated_said = true;
-+            qemu_log_mask(LOG_GUEST_ERROR, "stm32-otg-fs: read at 0x%" HWADDR_PRIx " with its clock off "
-+                          "(RCC_AHB2ENR.OTGFSEN): 0\n", off);
-+        }
-+        return 0;
-+    }
-+    if (off >= 0x1000 && off < 0x2000) {     /* the receive FIFO's pop */
-+        uint32_t w;
-+
-+        if (!s->cur_left) {
-+            fault(s, 1, "a receive FIFO word read past its packet", off);
-+            return 0;
-+        }
-+        w = s->cur[s->cur_at++];
-+        s->cur_left--;
-+        return w;
-+    }
-+    if (off >= 0x2000 && off < 0x1000 * (1 + EPS)) {
-+        fault(s, 2, "a read of a transmit FIFO", off);
-+        return 0;
-+    }
-+    if (off >= 0x900 && off < 0x900 + 0x20 * EPS) {
-+        n = (off - 0x900) / 0x20;
-+        switch (off & 0x1f) {
-+        case 0x00: return ep_ctl_read(s, true, n);
-+        case 0x08: return s->in[n].intr | (s->in[n].words ? 0 : TXFE);
-+        case 0x10: return s->in[n].tsiz;
-+        case 0x18: return tx_depth(s, n) - MIN(s->in[n].words, tx_depth(s, n));
-+        default: return 0;
-+        }
-+    }
-+    if (off >= 0xb00 && off < 0xb00 + 0x20 * EPS) {
-+        n = (off - 0xb00) / 0x20;
-+        switch (off & 0x1f) {
-+        case 0x00: return ep_ctl_read(s, false, n);
-+        case 0x08: return s->out[n].intr;
-+        case 0x10: return s->out[n].tsiz;
-+        default: return 0;
-+        }
-+    }
-+    if (off >= 0x104 && off < 0x104 + 4 * (EPS - 1)) {
-+        return s->dieptxf[1 + (off - 0x104) / 4];
-+    }
-+    switch (off) {
-+    case 0x000: return s->gotgctl | (session(s) ? BIT(19) : 0);
-+    case 0x004: return s->gotgint;
-+    case 0x008: return s->gahbcfg;
-+    case 0x00c: return s->gusbcfg;
-+    case 0x010:
-+        if (s->csrst_reads && !--s->csrst_reads) {
-+            s->grstctl &= ~1u;
-+        }
-+        return s->grstctl;
-+    case 0x014: return gintsts(s);
-+    case 0x018: return s->gintmsk;
-+    case 0x01c: return s->rx_n ? s->rx[0].status : 0;
-+    case 0x020: {                           /* GRXSTSP: the next entry's status, popped */
-+        RxEntry e;
-+        uint64_t status;
-+
-+        if (s->cur_left) {
-+            fault(s, 3, "GRXSTSP popped with words of the last packet unread", s->cur_left);
-+        }
-+        if (!s->rx_n) {
-+            fault(s, 4, "GRXSTSP popped with the receive FIFO empty", 0);
-+            return 0;
-+        }
-+        e = s->rx[0];
-+        memmove(s->rx, s->rx + 1, (s->rx_n - 1) * sizeof(s->rx[0]));
-+        s->rx_n--;
-+        memcpy(s->cur, e.data, sizeof(s->cur));
-+        s->cur_left = e.words;
-+        s->cur_at = 0;
-+        n = e.status & 0xfu;
-+        switch ((e.status >> 17) & 0xfu) {
-+        case 4:                             /* SETUP done: STUP, endpoint 0's OUT disabled */
-+            s->out[0].intr |= STUP;
-+            s->out[0].ctl &= ~EPENA;
-+            break;
-+        case 3:                             /* OUT transfer done */
-+            s->out[n].intr |= XFRC;
-+            s->out[n].ctl &= ~EPENA;
-+            break;
-+        default:
-+            break;
-+        }
-+        status = e.status;
-+        update(s);
-+        return status;
-+    }
-+    case 0x024: return s->grxfsiz;
-+    case 0x028: return s->dieptxf[0];
-+    case 0x038: return s->gccfg;
-+    case 0x03c: return 0x00002000u;          /* CID */
-+    case 0x100: return s->hptxfsiz;
-+    case 0x800: return s->dcfg;
-+    case 0x804: return s->dctl;
-+    case 0x808: return s->dsts | ((uint32_t)(s->frame & 0x3fffu) << 8);
-+    case 0x810: return s->diepmsk;
-+    case 0x814: return s->doepmsk;
-+    case 0x818: return daint(s);
-+    case 0x81c: return s->daintmsk;
-+    case 0x828: return s->dvbusdis;
-+    case 0x82c: return s->dvbuspulse;
-+    case 0x834: return s->diepempmsk;
-+    case 0xe00: return s->pcgcctl;
-+    default: return 0;
-+    }
-+}
-+
-+/* The pull-up just went on: what the driver should have done by then, as
-+ * RM0351 47.16.3 asks, logged where it has not. */
-+static void connected(Stm32Otg *s)
-+{
-+    uint32_t want = G_USBRST | G_ENUMDNE | G_RXFLVL | G_IEPINT | G_OEPINT | G_USBSUSP;
-+    int64_t since = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) - s->fdmod_at;
-+
-+    if (!(s->gccfg & BIT(16))) {
-+        fault(s, 10, "the pull-up on with the transceiver off (GCCFG.PWRDWN)", 0);
-+    }
-+    if (!session(s)) {
-+        fault(s, 11, "the pull-up on with no B session", 0);
-+    }
-+    if (!(s->gusbcfg & BIT(30))) {
-+        fault(s, 12, "the pull-up on not in device mode (GUSBCFG.FDMOD)", 0);
-+    } else if (since < 25 * SCALE_MS) {
-+        fault(s, 13, "the pull-up on under 25 ms after FDMOD, in us", (unsigned)(since / SCALE_US));
-+    }
-+    if ((s->dcfg & 3u) != 3u) {
-+        fault(s, 14, "the pull-up on with DCFG.DSPD not full speed", s->dcfg & 3u);
-+    }
-+    if (!(s->gahbcfg & 1u) || (s->gintmsk & want) != want) {
-+        fault(s, 15, "the pull-up on with the device's interrupts not unmasked", s->gintmsk);
-+    }
-+}
-+
-+static void otg_write(void *opaque, hwaddr off, uint64_t value, unsigned size)
-+{
-+    Stm32Otg *s = opaque;
-+    uint32_t v = value;
-+    unsigned n;
-+
-+    if (!clocked(s)) {
-+        if (!s->gated_said) {
-+            s->gated_said = true;
-+            qemu_log_mask(LOG_GUEST_ERROR, "stm32-otg-fs: write at 0x%" HWADDR_PRIx " with its clock off "
-+                          "(RCC_AHB2ENR.OTGFSEN): lost\n", off);
-+        }
-+        return;
-+    }
-+    if (off >= 0x1000 && off < 0x1000 * (1 + EPS)) {   /* a transmit FIFO's push */
-+        uint32_t tsiz, xfr;
-+
-+        n = off / 0x1000 - 1;
-+        tsiz = s->in[n].tsiz;
-+        xfr = n ? tsiz & 0x7ffffu : tsiz & 0x7fu;
-+        if (!(s->in[n].ctl & EPENA)) {
-+            fault(s, 20, "a transmit FIFO written with its endpoint not enabled", n);
-+        } else if (s->in[n].written >= (xfr + 3) / 4) {
-+            fault(s, 21, "a transmit FIFO written past its transfer", n);
-+        } else if (s->in[n].words >= tx_depth(s, n)) {
-+            fault(s, 22, "a transmit FIFO written past its depth", n);
-+        } else {
-+            s->in[n].fifo[s->in[n].words++] = v;
-+            s->in[n].written++;
-+        }
-+        update(s);
-+        return;
-+    }
-+    if (off >= 0x900 && off < 0x900 + 0x20 * EPS) {
-+        n = (off - 0x900) / 0x20;
-+        switch (off & 0x1f) {
-+        case 0x00: ep_ctl_write(s, n, true, v); break;
-+        case 0x08: s->in[n].intr &= ~(v & ~TXFE); break;
-+        case 0x10: s->in[n].tsiz = v; break;
-+        default: break;
-+        }
-+        update(s);
-+        return;
-+    }
-+    if (off >= 0xb00 && off < 0xb00 + 0x20 * EPS) {
-+        n = (off - 0xb00) / 0x20;
-+        switch (off & 0x1f) {
-+        case 0x00: ep_ctl_write(s, n, false, v); break;
-+        case 0x08: s->out[n].intr &= ~v; break;
-+        case 0x10: s->out[n].tsiz = v; break;
-+        default: break;
-+        }
-+        update(s);
-+        return;
-+    }
-+    if (off >= 0x104 && off < 0x104 + 4 * (EPS - 1)) {
-+        s->dieptxf[1 + (off - 0x104) / 4] = v;
-+        return;
-+    }
-+    switch (off) {
-+    case 0x000: s->gotgctl = (s->gotgctl & 0xffff0000u) | (v & 0xffffu); break;
-+    case 0x004: s->gotgint &= ~v; break;
-+    case 0x008: s->gahbcfg = v; break;
-+    case 0x00c:
-+        if ((v & BIT(30)) && !(s->gusbcfg & BIT(30))) {
-+            s->fdmod_at = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
-+        }
-+        s->gusbcfg = v | BIT(6);            /* PHYSEL reads 1 always */
-+        break;
-+    case 0x010:
-+        if (v & 1u) {
-+            if (!(s->grstctl & BIT(31))) {
-+                fault(s, 30, "CSRST with the AHB master busy", 0);
-+            }
-+            core_reset(s, false);
-+            s->grstctl |= 1u;
-+            s->csrst_reads = 2;
-+            break;
-+        }
-+        if (v & BIT(5)) {                   /* TXFFLSH, TXFNUM bits 10:6 */
-+            unsigned num = (v >> 6) & 0x1fu;
-+
-+            for (n = 0; n < EPS; n++) {
-+                if (num == 0x10u || num == n) {
-+                    s->in[n].words = 0;
-+                }
-+            }
-+        }
-+        if (v & BIT(4)) {                   /* RXFFLSH */
-+            s->rx_n = 0;
-+            s->cur_left = 0;
-+        }
-+        break;
-+    case 0x014: s->gintsts &= ~(v & G_LATCHED); break;
-+    case 0x018: s->gintmsk = v; break;
-+    case 0x024: s->grxfsiz = v; break;
-+    case 0x028: s->dieptxf[0] = v; break;
-+    case 0x038: s->gccfg = v; sof_start(s); break;
-+    case 0x100: s->hptxfsiz = v; break;
-+    case 0x800:
-+        if (((v >> 4) & 0x7fu) != ((s->dcfg >> 4) & 0x7fu)) {
-+            s->addr_pending = (v >> 4) & 0x7fu;
-+            s->addr_waits = true;
-+        }
-+        s->dcfg = v;
-+        break;
-+    case 0x804:
-+        if ((s->dctl & 2u) && !(v & 2u)) {
-+            connected(s);
-+        }
-+        if (!(s->dctl & 2u) && (v & 2u)) {
-+            s->enabled = false;             /* off the bus: the host forgets it */
-+        }
-+        s->dctl = v & ~(0xfu << 7);         /* SGINAK, CGINAK, SGONAK, CGONAK are actions */
-+        sof_start(s);
-+        break;
-+    case 0x810: s->diepmsk = v; break;
-+    case 0x814: s->doepmsk = v; break;
-+    case 0x81c: s->daintmsk = v; break;
-+    case 0x828: s->dvbusdis = v & 0xffffu; break;
-+    case 0x82c: s->dvbuspulse = v & 0xfffu; break;
-+    case 0x834: s->diepempmsk = v & 0xffffu; break;
-+    case 0xe00: s->pcgcctl = v; sof_start(s); break;
-+    default: break;
-+    }
-+    update(s);
-+}
-+
-+static const MemoryRegionOps otg_ops = {
-+    .read = otg_read,
-+    .write = otg_write,
-+    .endianness = DEVICE_LITTLE_ENDIAN,
-+    .valid.min_access_size = 4,
-+    .valid.max_access_size = 4,
-+};
-+
-+/* --- the bus ------------------------------------------------------------------ */
-+
-+static void sof_tick(void *opaque)
-+{
-+    Stm32Otg *s = opaque;
-+
-+    if (!s->enabled || s->suspended || !alive(s)) {
-+        return;
-+    }
-+    s->frame = (s->frame + 1) & 0x3fffu;
-+    s->gintsts |= G_SOF;
-+    update(s);
-+    /* From when this one was due, so that the frames keep 1 ms apart. */
-+    s->sof_at += SCALE_MS;
-+    timer_mod(s->sof, MAX(s->sof_at, qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL)));
-+}
-+
-+static int dev_setup(Stm32Otg *s, const uint8_t *p)
-+{
-+    uint32_t stupcnt = (s->out[0].tsiz >> 29) & 3u;
-+
-+    if (!alive(s)) {
-+        return ABSENT;
-+    }
-+    if (s->host_addr != s->addr) {
-+        return TIMEOUT;
-+    }
-+    if (!stupcnt) {
-+        fault(s, 40, "a SETUP with STUPCNT 0", 0);
-+    } else {
-+        s->out[0].tsiz = (s->out[0].tsiz & ~(3u << 29)) | ((stupcnt - 1) << 29);
-+    }
-+    rx_push(s, (6u << 17) | (8u << 4), p, 8);   /* SETUP data, endpoint 0, 8 bytes, DATA0 */
-+    rx_push(s, 4u << 17, NULL, 0);              /* SETUP done */
-+    s->in[0].ctl &= ~STALL;
-+    s->out[0].ctl &= ~STALL;
-+    s->in[0].nak = s->out[0].nak = true;
-+    s->in[0].pid1 = s->out[0].pid1 = true;  /* a data and a status stage begin at DATA1 */
-+    update(s);
-+    return 8;
-+}
-+
-+/* An IN token: the packet's length, or NAK, STALLED, TIMEOUT, ABSENT. */
-+static int dev_in(Stm32Otg *s, unsigned n, uint8_t *buf, int *pid)
-+{
-+    uint32_t tsiz, pkt, xfr, mps, len, words;
-+
-+    if (!alive(s)) {
-+        return ABSENT;
-+    }
-+    if (s->host_addr != s->addr || n >= EPS || (n && !(s->in[n].ctl & USBAEP))) {
-+        return TIMEOUT;
-+    }
-+    if (s->in[n].ctl & STALL) {
-+        return STALLED;
-+    }
-+    if (!(s->in[n].ctl & EPENA) || s->in[n].nak) {
-+        return NAK;
-+    }
-+    tsiz = s->in[n].tsiz;
-+    pkt = n ? (tsiz >> 19) & 0x3ffu : (tsiz >> 19) & 3u;
-+    xfr = n ? tsiz & 0x7ffffu : tsiz & 0x7fu;
-+    mps = n ? s->in[n].ctl & 0x7ffu : ep0_size(s->in[n].ctl);
-+    if (!pkt) {
-+        return NAK;
-+    }
-+    len = MIN(MIN(xfr, mps), 64u);
-+    words = (len + 3) / 4;
-+    if (s->in[n].words < words) {
-+        return NAK;                         /* not whole in the FIFO yet */
-+    }
-+    for (unsigned i = 0; i < len; i++) {
-+        buf[i] = s->in[n].fifo[i / 4] >> (8 * (i % 4));
-+    }
-+    memmove(s->in[n].fifo, s->in[n].fifo + words, (s->in[n].words - words) * sizeof(uint32_t));
-+    s->in[n].words -= words;
-+    *pid = s->in[n].pid1;
-+    s->in[n].pid1 = !s->in[n].pid1;
-+    pkt--;
-+    xfr -= len;
-+    s->in[n].tsiz = n ? (tsiz & ~((0x3ffu << 19) | 0x7ffffu)) | (pkt << 19) | xfr
-+                      : (tsiz & ~((3u << 19) | 0x7fu)) | (pkt << 19) | xfr;
-+    if (!pkt) {
-+        s->in[n].ctl &= ~EPENA;
-+        s->in[n].intr |= XFRC;
-+    }
-+    if (!n && !len && s->addr_waits) {      /* the status stage done: the new address */
-+        s->addr = s->addr_pending;
-+        s->addr_waits = false;
-+    }
-+    update(s);
-+    return len;
-+}
-+
-+/* An OUT token and its data: the bytes taken, or NAK, STALLED, TIMEOUT, ABSENT. */
-+static int dev_out(Stm32Otg *s, unsigned n, const uint8_t *data, unsigned len, int pid)
-+{
-+    uint32_t tsiz, pkt, xfr, mps, need;
-+
-+    if (!alive(s)) {
-+        return ABSENT;
-+    }
-+    if (s->host_addr != s->addr || n >= EPS || (n && !(s->out[n].ctl & USBAEP))) {
-+        return TIMEOUT;
-+    }
-+    if (s->out[n].ctl & STALL) {
-+        return STALLED;
-+    }
-+    if (!(s->out[n].ctl & EPENA) || s->out[n].nak) {
-+        return NAK;
-+    }
-+    tsiz = s->out[n].tsiz;
-+    pkt = n ? (tsiz >> 19) & 0x3ffu : (tsiz >> 19) & 1u;
-+    xfr = n ? tsiz & 0x7ffffu : tsiz & 0x7fu;
-+    mps = n ? s->out[n].ctl & 0x7ffu : ep0_size(s->in[0].ctl);
-+    need = 1 + (len + 3) / 4 + 1;
-+    if (!pkt || len > mps || len > xfr) {
-+        return NAK;
-+    }
-+    if (rx_used(s) + need + RX_SETUP_WORDS > (s->grxfsiz & 0xffffu)) {
-+        return NAK;
-+    }
-+    if (n && pid != (int)s->out[n].pid1) {  /* a repeat, to the device: acknowledged, dropped */
-+        return len;
-+    }
-+    if (n) {
-+        s->out[n].pid1 = !s->out[n].pid1;
-+    }
-+    rx_push(s, (2u << 17) | ((uint32_t)pid << 15) | (len << 4) | n, data, len);
-+    pkt--;
-+    xfr -= len;
-+    s->out[n].tsiz = (tsiz & ~((n ? 0x3ffu : 1u) << 19) & ~(n ? 0x7ffffu : 0x7fu)) | (pkt << 19) | xfr;
-+    if (!pkt || len < mps) {
-+        rx_push(s, (3u << 17) | n, NULL, 0);
-+        s->out[n].nak = true;
-+    }
-+    update(s);
-+    return len;
-+}
-+
-+/* --- the host ----------------------------------------------------------------- */
-+
-+static void say(Stm32Otg *s, const char *fmt, ...) G_GNUC_PRINTF(2, 3);
-+static void say(Stm32Otg *s, const char *fmt, ...)
-+{
-+    char text[300];
-+    va_list ap;
-+    int n;
-+
-+    va_start(ap, fmt);
-+    n = vsnprintf(text, sizeof(text) - 1, fmt, ap);
-+    va_end(ap);
-+    n = MIN(n, (int)sizeof(text) - 2);
-+    text[n++] = '\n';
-+    qemu_chr_fe_write_all(&s->host, (const uint8_t *)text, n);
-+}
-+
-+static void hex(char *out, const uint8_t *data, unsigned len)
-+{
-+    for (unsigned i = 0; i < len; i++) {
-+        sprintf(out + 2 * i, "%02x", data[i]);
-+    }
-+    out[2 * len] = '\0';
-+}
-+
-+static void say_failure(Stm32Otg *s, int got)
-+{
-+    const char *why = absent(s);
-+
-+    switch (got) {
-+    case NAK: say(s, "nak"); break;
-+    case STALLED: say(s, "stall"); break;
-+    case TIMEOUT: say(s, "timeout"); break;
-+    default: say(s, "absent %s", why ? why : "-"); break;
-+    }
-+}
-+
-+/* The status stage of a control transfer done: what the host keeps of it. */
-+static void status_stage(Stm32Otg *s)
-+{
-+    const uint8_t *p = s->setup;
-+    unsigned value = p[2] | p[3] << 8, index = p[4] | p[5] << 8;
-+
-+    if (!s->setup_seen) {
-+        return;
-+    }
-+    s->setup_seen = false;
-+    if (p[0] == 0x00 && p[1] == 5) {                        /* SET_ADDRESS */
-+        s->host_addr = value & 0x7fu;
-+    } else if ((p[0] == 0x00 && p[1] == 9) || (p[0] == 0x01 && p[1] == 11)) {
-+        memset(s->toggle_in, 0, sizeof(s->toggle_in));      /* SET_CONFIGURATION, SET_INTERFACE */
-+        memset(s->toggle_out, 0, sizeof(s->toggle_out));
-+    } else if (p[0] == 0x02 && p[1] == 1 && value == 0) {   /* CLEAR_FEATURE(ENDPOINT_HALT) */
-+        if (index & 0x80u) {
-+            s->toggle_in[index & 0xfu] = false;
-+        } else {
-+            s->toggle_out[index & 0xfu] = false;
-+        }
-+    }
-+}
-+
-+static void host_next(Stm32Otg *s);
-+
-+static void done(Stm32Otg *s)
-+{
-+    s->busy = false;
-+    timer_del(s->op);
-+    host_next(s);
-+    qemu_chr_fe_accept_input(&s->host);
-+}
-+
-+/* The operation under way tried, or ended: true where it has ended. */
-+static bool attempt(Stm32Otg *s)
-+{
-+    int64_t now = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
-+    uint8_t buf[64];
-+    char text[140];
-+    int pid = 0, got;
-+
-+    switch (s->now.kind) {
-+    case 'r':                               /* the reset's end: enumerated at full speed */
-+        if (!alive(s)) {
-+            say_failure(s, ABSENT);
-+            return true;
-+        }
-+        s->dsts = (s->dsts & ~6u) | (3u << 1);
-+        s->gintsts |= G_ENUMDNE;
-+        s->enabled = true;
-+        sof_start(s);
-+        update(s);
-+        say(s, "ok");
-+        return true;
-+    case 's':                               /* 3 ms of no SOF: the device suspends */
-+        s->dsts |= 1u;
-+        s->gintsts |= G_ESUSP | G_USBSUSP;
-+        update(s);
-+        say(s, "ok");
-+        return true;
-+    case 'w':
-+        say(s, "ok");
-+        return true;
-+    case 'i':
-+        got = dev_in(s, s->now.ep, buf, &pid);
-+        if (got == NAK && now < s->now.deadline) {
-+            return false;
-+        }
-+        if (got < 0) {
-+            say_failure(s, got);
-+            return true;
-+        }
-+        hex(text, buf, got);
-+        if ((unsigned)got > s->now.max) {
-+            say(s, "babble %s", text);
-+            return true;
-+        }
-+        if (s->now.ep == 0 && got == 0) {
-+            status_stage(s);
-+        }
-+        if (pid == s->toggle_in[s->now.ep]) {
-+            s->toggle_in[s->now.ep] = !pid;
-+        }
-+        say(s, "data%d %s", pid, text);
-+        return true;
-+    case 'o':
-+        got = dev_out(s, s->now.ep, s->now.data, s->now.len, s->now.pid);
-+        if (got == NAK && now < s->now.deadline) {
-+            return false;
-+        }
-+        if (got < 0) {
-+            say_failure(s, got);
-+            return true;
-+        }
-+        s->toggle_out[s->now.ep] = !s->now.pid;
-+        if (s->now.ep == 0 && s->now.len == 0) {
-+            status_stage(s);
-+        }
-+        say(s, "ack");
-+        return true;
-+    default:
-+        return true;
-+    }
-+}
-+
-+static void op_tick(void *opaque)
-+{
-+    Stm32Otg *s = opaque;
-+
-+    if (attempt(s)) {
-+        done(s);
-+    } else {
-+        timer_mod(s->op, qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) + 125 * SCALE_US);
-+    }
-+}
-+
-+static void later(Stm32Otg *s, int64_t ns)
-+{
-+    s->busy = true;
-+    timer_mod(s->op, qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) + ns);
-+}
-+
-+static bool unhex(const char *text, uint8_t *out, unsigned cap, unsigned *len)
-+{
-+    unsigned n = strlen(text);
-+
-+    if (n % 2 || n / 2 > cap) {
-+        return false;
-+    }
-+    for (unsigned i = 0; i < n / 2; i++) {
-+        if (!g_ascii_isxdigit(text[2 * i]) || !g_ascii_isxdigit(text[2 * i + 1])) {
-+            return false;
-+        }
-+        out[i] = g_ascii_xdigit_value(text[2 * i]) << 4 | g_ascii_xdigit_value(text[2 * i + 1]);
-+    }
-+    *len = n / 2;
-+    return true;
-+}
-+
-+static bool number(const char *text, unsigned most, unsigned *out)
-+{
-+    char *end = NULL;
-+    unsigned long v;
-+
-+    if (!text || !*text) {
-+        return false;
-+    }
-+    v = strtoul(text, &end, 10);
-+    if (*end || v > most) {
-+        return false;
-+    }
-+    *out = v;
-+    return true;
-+}
-+
-+/* One line of the host's. */
-+static void command(Stm32Otg *s, char *line)
-+{
-+    char *word[6] = { NULL };
-+    unsigned count = 0, v;
-+    char *save = NULL;
-+
-+    for (char *w = strtok_r(line, " \t\r", &save); w && count < 6; w = strtok_r(NULL, " \t\r", &save)) {
-+        word[count++] = w;
-+    }
-+    if (!count) {
-+        return;
-+    }
-+    if (!strcmp(word[0], "reset") && count == 1) {
-+        if (!alive(s)) {
-+            say_failure(s, ABSENT);
-+            return;
-+        }
-+        /* The reset begins: USBRST; it ends 10 ms on, as a host drives it. */
-+        s->addr = 0;
-+        s->addr_waits = false;
-+        s->host_addr = 0;
-+        s->setup_seen = false;
-+        memset(s->toggle_in, 0, sizeof(s->toggle_in));
-+        memset(s->toggle_out, 0, sizeof(s->toggle_out));
-+        s->suspended = false;
-+        s->enabled = false;
-+        s->dsts &= ~1u;
-+        s->gintsts |= G_USBRST;
-+        timer_del(s->sof);
-+        update(s);
-+        s->now.kind = 'r';
-+        later(s, 10 * SCALE_MS);
-+        return;
-+    }
-+    if (!strcmp(word[0], "setup") && count == 2) {
-+        uint8_t p[8];
-+        int got;
-+
-+        if (!unhex(word[1], p, 8, &v) || v != 8) {
-+            say(s, "error setup takes 8 bytes in hex, 16 digits");
-+            return;
-+        }
-+        got = dev_setup(s, p);
-+        if (got < 0) {
-+            say_failure(s, got);
-+            return;
-+        }
-+        memcpy(s->setup, p, 8);
-+        s->setup_seen = true;
-+        s->toggle_in[0] = s->toggle_out[0] = true;  /* the data and status stages begin at DATA1 */
-+        say(s, "ack");
-+        return;
-+    }
-+    if (!strcmp(word[0], "in") && (count == 2 || count == 3)) {
-+        if (!number(word[1], 15, &v) || (count == 3 && !number(word[2], 1023, &s->now.max))) {
-+            say(s, "error in EP [MAX]: an endpoint 0 to 15, and at most MAX bytes, 1023 at most");
-+            return;
-+        }
-+        if (count == 2) {
-+            s->now.max = 64;
-+        }
-+        s->now.kind = 'i';
-+        s->now.ep = v;
-+        s->now.deadline = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) + 100 * SCALE_MS;
-+        if (attempt(s)) {
-+            return;
-+        }
-+        later(s, 125 * SCALE_US);
-+        return;
-+    }
-+    if (!strcmp(word[0], "out") && count >= 2 && count <= 4) {
-+        const char *data = "", *pid = NULL;
-+
-+        if (!number(word[1], 15, &v)) {
-+            say(s, "error out EP [HEX] [data0|data1]");
-+            return;
-+        }
-+        for (unsigned i = 2; i < count; i++) {
-+            if (!strcmp(word[i], "data0") || !strcmp(word[i], "data1")) {
-+                pid = word[i];
-+            } else {
-+                data = word[i];
-+            }
-+        }
-+        if (!unhex(data, s->now.data, sizeof(s->now.data), &s->now.len)) {
-+            say(s, "error out EP [HEX] [data0|data1]: at most 64 bytes, in hex");
-+            return;
-+        }
-+        s->now.kind = 'o';
-+        s->now.ep = v;
-+        s->now.pid = pid ? pid[4] == '1' : s->toggle_out[v];
-+        s->now.deadline = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) + 100 * SCALE_MS;
-+        if (attempt(s)) {
-+            return;
-+        }
-+        later(s, 125 * SCALE_US);
-+        return;
-+    }
-+    if (!strcmp(word[0], "vbus") && count == 2 && (!strcmp(word[1], "0") || !strcmp(word[1], "1"))) {
-+        bool on = word[1][0] == '1';
-+
-+        if (on && !s->vbus) {
-+            s->vbus = true;
-+            if (s->gccfg & BIT(21)) {
-+                s->gintsts |= G_SRQINT;     /* a session detected */
-+            }
-+        } else if (!on && s->vbus) {
-+            s->vbus = false;
-+            s->enabled = false;
-+            if (s->gccfg & BIT(21)) {
-+                s->gotgint |= BIT(2);       /* SEDET: the session ended */
-+            }
-+        }
-+        sof_start(s);
-+        update(s);
-+        say(s, "ok");
-+        return;
-+    }
-+    if (!strcmp(word[0], "suspend") && count == 1) {
-+        if (!alive(s)) {
-+            say_failure(s, ABSENT);
-+            return;
-+        }
-+        s->suspended = true;
-+        timer_del(s->sof);
-+        s->now.kind = 's';
-+        later(s, 3 * SCALE_MS);
-+        return;
-+    }
-+    if (!strcmp(word[0], "resume") && count == 1) {
-+        if (!alive(s)) {
-+            say_failure(s, ABSENT);
-+            return;
-+        }
-+        if (s->suspended) {
-+            s->suspended = false;
-+            s->dsts &= ~1u;
-+            s->gintsts |= G_WKUPINT;
-+            qemu_irq_pulse(s->wakeup);
-+            sof_start(s);
-+            update(s);
-+        }
-+        say(s, "ok");
-+        return;
-+    }
-+    if (!strcmp(word[0], "address") && count == 2 && number(word[1], 127, &v)) {
-+        s->host_addr = v;
-+        say(s, "ok");
-+        return;
-+    }
-+    if (!strcmp(word[0], "wait") && count == 2 && number(word[1], 10000, &v)) {
-+        s->now.kind = 'w';
-+        later(s, (int64_t)v * SCALE_MS);
-+        return;
-+    }
-+    if (!strcmp(word[0], "status") && count == 1) {
-+        say(s, "attached %d enabled %d address %u vbus %d suspended %d frame %u", alive(s), s->enabled,
-+            s->host_addr, s->vbus, s->suspended, s->frame);
-+        return;
-+    }
-+    say(s, "error reset, setup HEX, in EP [MAX], out EP [HEX] [data0|data1], vbus 0|1, suspend, resume, "
-+        "address N, wait MS, status");
-+}
-+
-+/* The lines the host has sent, one at a time, each waiting for the last. */
-+static void host_next(Stm32Otg *s)
-+{
-+    char line[HOST_LINE];
-+    char *end;
-+
-+    while (!s->busy && (end = memchr(s->line, '\n', s->line_len))) {
-+        unsigned n = end - s->line;
-+
-+        memcpy(line, s->line, n);
-+        line[n] = '\0';
-+        memmove(s->line, end + 1, s->line_len - n - 1);
-+        s->line_len -= n + 1;
-+        command(s, line);
-+    }
-+    if (!s->busy && s->line_len == sizeof(s->line)) {
-+        s->line_len = 0;
-+        say(s, "error a line longer than %u", HOST_LINE);
-+    }
-+}
-+
-+static int host_can_receive(void *opaque)
-+{
-+    Stm32Otg *s = opaque;
-+
-+    return s->busy ? 0 : sizeof(s->line) - s->line_len;
-+}
-+
-+static void host_receive(void *opaque, const uint8_t *buf, int size)
-+{
-+    Stm32Otg *s = opaque;
-+
-+    size = MIN(size, (int)(sizeof(s->line) - s->line_len));
-+    memcpy(s->line + s->line_len, buf, size);
-+    s->line_len += size;
-+    host_next(s);
-+}
-+
-+/* --- the device --------------------------------------------------------------- */
-+
-+static void otg_reset_hold(Object *obj, ResetType type)
-+{
-+    Stm32Otg *s = STM32_OTG(obj);
-+
-+    core_reset(s, true);
-+    s->csrst_reads = 0;
-+    s->frame = 0;
-+    s->faults_said = 0;
-+    s->gated_said = false;
-+    s->fdmod_at = 0;
-+    if (s->busy) {
-+        timer_del(s->op);
-+        s->busy = false;
-+        say(s, "absent the chip was reset");
-+    }
-+    s->host_addr = 0;
-+    s->setup_seen = false;
-+    update(s);
-+}
-+
-+static void otg_class_init(ObjectClass *klass, void *data)
-+{
-+    RESETTABLE_CLASS(klass)->phases.hold = otg_reset_hold;
-+}
-+
-+static const TypeInfo otg_info = {
-+    .name = TYPE_STM32_OTG,
-+    .parent = TYPE_SYS_BUS_DEVICE,
-+    .instance_size = sizeof(Stm32Otg),
-+    .class_init = otg_class_init,
-+};
-+
-+static void otg_register(void)
-+{
-+    type_register_static(&otg_info);
-+}
-+
-+type_init(otg_register)
-+
-+void stm32l4_otg_fs_create(MemoryRegion *system, qemu_irq irq, qemu_irq wakeup, uint32_t *ahb2enr)
-+{
-+    DeviceState *dev = qdev_new(TYPE_STM32_OTG);
-+    Stm32Otg *s = STM32_OTG(dev);
-+
-+    s->irq = irq;
-+    s->wakeup = wakeup;
-+    s->ahb2enr = ahb2enr;
-+    s->sof = timer_new_ns(QEMU_CLOCK_VIRTUAL, sof_tick, s);
-+    s->op = timer_new_ns(QEMU_CLOCK_VIRTUAL, op_tick, s);
-+    memory_region_init_io(&s->mem, OBJECT(s), &otg_ops, s, "stm32.otg_fs", 0x40000);
-+    memory_region_add_subregion(system, 0x50000000, &s->mem);
-+    if (host_name) {
-+        Chardev *chr = qemu_chr_find(host_name);
-+
-+        if (!chr) {
-+            error_report("usb-host: no chardev %s", host_name);
-+            exit(1);
-+        }
-+        qemu_chr_fe_init(&s->host, chr, &error_fatal);
-+        qemu_chr_fe_set_handlers(&s->host, host_can_receive, host_receive, NULL, NULL, s, NULL, true);
-+        with_host = true;
-+    }
-+    sysbus_realize_and_unref(SYS_BUS_DEVICE(dev), &error_fatal);
-+    /* A cable from a host carries VBUS; with none, nothing does. */
-+    s->vbus = with_host;
-+}
-+
-+static char *host_get(Object *obj, Error **errp)
-+{
-+    return g_strdup(host_name ? host_name : "");
-+}
-+
-+static void host_set(Object *obj, const char *value, Error **errp)
-+{
-+    g_free(host_name);
-+    host_name = *value ? g_strdup(value) : NULL;
-+}
-+
-+void stm32_otg_property(ObjectClass *machine)
-+{
-+    object_class_property_add_str(machine, "usb-host", host_get, host_set);
-+    object_class_property_set_description(machine, "usb-host",
-+                                          "the chardev a scripted USB host on the OTG_FS's bus reads its "
-+                                          "lines from and answers on");
-+}
 diff --git a/hw/arm/stm32_parts.c b/hw/arm/stm32_parts.c
 new file mode 100644
 index 0000000..ce76d49
@@ -4398,15 +3101,16 @@ index 0000000..bdf9157
 +    }
 +}
 diff --git a/hw/arm/stm32l4x5_soc.c b/hw/arm/stm32l4x5_soc.c
-index 16e3505..47d5feb 100644
+index 16e3505..4a43425 100644
 --- a/hw/arm/stm32l4x5_soc.c
 +++ b/hw/arm/stm32l4x5_soc.c
-@@ -28,12 +28,13 @@
+@@ -28,12 +28,14 @@
  #include "sysemu/sysemu.h"
  #include "hw/or-irq.h"
  #include "hw/arm/stm32l4x5_soc.h"
 +#include "hw/arm/stm32_flash.h"
 +#include "hw/arm/stm32_parts.h"
++#include "hw/misc/dwc2_otg.h"
  #include "hw/char/stm32l4x5_usart.h"
  #include "hw/gpio/stm32l4x5_gpio.h"
  #include "hw/qdev-clock.h"
@@ -4416,7 +3120,7 @@ index 16e3505..47d5feb 100644
  #define SRAM1_BASE_ADDRESS 0x20000000
  #define SRAM1_SIZE (96 * KiB)
  #define SRAM2_BASE_ADDRESS 0x10000000
-@@ -173,17 +174,6 @@ static void stm32l4x5_soc_realize(DeviceState *dev_soc, Error **errp)
+@@ -173,17 +175,6 @@ static void stm32l4x5_soc_realize(DeviceState *dev_soc, Error **errp)
      SysBusDevice *busdev;
      uint32_t pin_index;
  
@@ -4434,7 +3138,7 @@ index 16e3505..47d5feb 100644
      if (!memory_region_init_ram(&s->sram1, OBJECT(dev_soc), "SRAM1", SRAM1_SIZE,
                                  errp)) {
          return;
-@@ -212,6 +202,10 @@ static void stm32l4x5_soc_realize(DeviceState *dev_soc, Error **errp)
+@@ -212,6 +203,10 @@ static void stm32l4x5_soc_realize(DeviceState *dev_soc, Error **errp)
          return;
      }
  
@@ -4445,7 +3149,7 @@ index 16e3505..47d5feb 100644
      /* GPIOs */
      for (unsigned i = 0; i < NUM_GPIOS; i++) {
          g_autofree char *name = g_strdup_printf("%c", 'A' + i);
-@@ -293,7 +287,9 @@ static void stm32l4x5_soc_realize(DeviceState *dev_soc, Error **errp)
+@@ -293,7 +288,9 @@ static void stm32l4x5_soc_realize(DeviceState *dev_soc, Error **errp)
  
      /* IRQs that don't require fan-in */
      for (unsigned i = 0; i < NUM_EXTI_IRQ; i++) {
@@ -4456,7 +3160,7 @@ index 16e3505..47d5feb 100644
              sysbus_connect_irq(busdev, i,
                                 qdev_get_gpio_in(armv7m, exti_irq[i]));
          }
-@@ -359,16 +355,25 @@ static void stm32l4x5_soc_realize(DeviceState *dev_soc, Error **errp)
+@@ -359,16 +356,25 @@ static void stm32l4x5_soc_realize(DeviceState *dev_soc, Error **errp)
                                                     EXTI_LPUART1_IRQ));
  
      /* APB1 BUS */
@@ -4490,7 +3194,7 @@ index 16e3505..47d5feb 100644
      /* RESERVED:    0x40001800, 0x400 */
      create_unimplemented_device("SPI2",      0x40003800, 0x400);
      create_unimplemented_device("SPI3",      0x40003C00, 0x400);
-@@ -379,7 +384,6 @@ static void stm32l4x5_soc_realize(DeviceState *dev_soc, Error **errp)
+@@ -379,7 +385,6 @@ static void stm32l4x5_soc_realize(DeviceState *dev_soc, Error **errp)
      /* RESERVED:    0x40006000, 0x400 */
      create_unimplemented_device("CAN1",      0x40006400, 0x400);
      /* RESERVED:    0x40006800, 0x400 */
@@ -4498,7 +3202,7 @@ index 16e3505..47d5feb 100644
      create_unimplemented_device("DAC1",      0x40007400, 0x400);
      create_unimplemented_device("OPAMP",     0x40007800, 0x400);
      create_unimplemented_device("LPTIM1",    0x40007C00, 0x400);
-@@ -415,7 +419,6 @@ static void stm32l4x5_soc_realize(DeviceState *dev_soc, Error **errp)
+@@ -415,7 +420,6 @@ static void stm32l4x5_soc_realize(DeviceState *dev_soc, Error **errp)
      create_unimplemented_device("DMA2",      0x40020400, 0x400);
      /* RESERVED:    0x40020800, 0x800 */
      /* RESERVED:    0x40021400, 0xC00 */
@@ -4506,11 +3210,28 @@ index 16e3505..47d5feb 100644
      /* RESERVED:    0x40022400, 0xC00 */
      create_unimplemented_device("CRC",       0x40023000, 0x400);
      /* RESERVED:    0x40023400, 0x400 */
-@@ -425,7 +428,17 @@ static void stm32l4x5_soc_realize(DeviceState *dev_soc, Error **errp)
+@@ -425,7 +429,34 @@ static void stm32l4x5_soc_realize(DeviceState *dev_soc, Error **errp)
  
      /* AHB2 BUS */
      /* RESERVED:    0x48002000, 0x7FDBC00 */
 -    create_unimplemented_device("OTG_FS",    0x50000000, 0x40000);
++    /* The unique device ID, 96 bits at 0x1FFF7590, and the flash size in
++     * KB at 0x1FFF75E0 (RM0351 sections 49.1 and 49.2), read-only beside
++     * the package register at 0x1FFF7500: fixed, as one chip's are, for
++     * firmware that makes a USB serial number of them. */
++    {
++        static const uint8_t uid[12] = { 0x1f, 0x00, 0x35, 0x00, 0x11, 0x51, 0x38, 0x30, 0x37, 0x35, 0x34, 0x31 };
++        MemoryRegion *ids = g_new(MemoryRegion, 1);
++        uint8_t *bytes;
++
++        memory_region_init_rom(ids, OBJECT(dev_soc), "stm32l4.uid", 0x100, &error_fatal);
++        bytes = memory_region_get_ram_ptr(ids);
++        memset(bytes, 0, 0x100);
++        memcpy(bytes + 0x90, uid, sizeof(uid));
++        bytes[0xe0] = (sc->flash_size / KiB) & 0xff;
++        bytes[0xe1] = (sc->flash_size / KiB) >> 8;
++        memory_region_add_subregion(system_memory, 0x1fff7500, ids);
++    }
 +    /* The OTG_FS in device mode, IRQ 67 with EXTI line 17 by an OR gate. */
 +    {
 +        DeviceState *gate = qdev_new(TYPE_OR_IRQ);
@@ -10423,6 +9144,1485 @@ index 0000000..920ee20
 +}
 +
 +DEFINE_MACHINE("linkit-smart-7688", linkit_machine_init)
+diff --git a/hw/misc/dwc2_otg.c b/hw/misc/dwc2_otg.c
+new file mode 100644
+index 0000000..4b8b7b7
+--- /dev/null
++++ b/hw/misc/dwc2_otg.c
+@@ -0,0 +1,1473 @@
++/*
++ * dwc2_otg.c -- a Synopsys DWC2 USB OTG core in device mode, without DMA,
++ * for hull: the STM32L4's OTG_FS (RM0351 chapter 47) and the ESP32-S3's
++ * USB OTG, and a host on its bus driven by a script on a chardev. The
++ * behaviour is hal9001's model of the core
++ * (test/host/sim_otg_fs.h there), which its driver was written against:
++ *
++ * - GRSTCTL: AHBIDL set; CSRST resets every CSR but GCCFG, DCTL.SDIS,
++ *   DCFG.DSPD and PCGCCTL's gating bits, and reads set for two more reads.
++ * - the bus is alive with the transceiver powered (GCCFG.PWRDWN), a valid B
++ *   session -- VBUS sensed (VBDEN) and present, or GOTGCTL.BVALOEN and
++ *   BVALOVAL -- device mode forced (GUSBCFG.FDMOD) and the pull-up on
++ *   (DCTL.SDIS clear); with the PHY clock stopped (PCGCCTL.STPPCLK) it stays
++ *   on the bus, a reset and resume reach it, and tokens wait until it runs, and the core clocked
++ *   (RCC_AHB2ENR.OTGFSEN): unclocked, every read is 0 and writes are lost.
++ * - on an ESP32-S3 (hal9001's words, after ESP-IDF's usb_phy.c and
++ *   usb_wrap_ll.h): 256 words of FIFO RAM, endpoints 0-6, five transmit
++ *   FIFOs, no GCCFG; the PHY the core's with RTC_CNTL_USB_CONF bits 19 and
++ *   20 set and USB_WRAP_OTG_CONF's PHY_SEL clear and USB_PAD_ENABLE set;
++ *   the B session BVALID's input of the GPIO matrix (constant 1, 0, or a
++ *   pin, taken as wired to VBUS); D+'s pull-up the wrap's DP_PULLUP under
++ *   PAD_PULL_OVERRIDE, else DCTL.SDIS; clocked by SYSTEM_PERIP_CLK_EN0 bit
++ *   23 and held reset by PERIP_RST_EN0 bit 23; interrupt source 38. The
++ *   registers of those that qemu's S3 does not keep are kept here.
++ * - the receive FIFO: entries of a status word and their data, popped from
++ *   GRXSTSP, in GRXFSIZ words less 13 kept for SETUPs. Popping a SETUP done
++ *   entry raises DOEPINT0.STUP and disables OUT endpoint 0; an OUT transfer
++ *   done entry raises XFRC on its endpoint and disables it.
++ * - a SETUP is always taken and counts STUPCNT down; it clears endpoint 0's
++ *   STALL and NAKs both its ways.
++ * - an IN endpoint answers with a packet when it is active, enabled, not
++ *   NAKing and the packet is whole in its FIFO; each packet counts PKTCNT and
++ *   XFRSIZ down, and at PKTCNT 0 the endpoint is disabled and XFRC raised.
++ * - an OUT endpoint takes a packet when enabled, not NAKing and the FIFO has
++ *   room; at PKTCNT 0 or a short packet it NAKs again.
++ * - bulk data toggles alternate, SD0PID puts one at DATA0, and an OUT packet
++ *   with the wrong toggle is acknowledged and dropped, as a repeat.
++ * - the address takes effect after the status stage, the next zero-length
++ *   IN on endpoint 0, and is 0 again at a bus reset.
++ * - an SOF each 1 ms of the machine's time while the host has the bus
++ *   enabled; suspend 3 ms after the host stops sending them.
++ * - the interrupt, NVIC 67, from GINTSTS under GINTMSK and GAHBCFG.GINTMSK.
++ *
++ * What the firmware does that the model calls a fault is logged as a guest
++ * error (-d guest_errors), the first of each kind.
++ *
++ * The host is a line of text for each thing it does, and a line back for
++ * what the device did:
++ *
++ *   reset                  the bus reset, 10 ms: ok, or absent WHY
++ *   setup HEX              8 bytes to endpoint 0: ack, timeout, absent WHY
++ *   in EP [MAX]            data0 HEX, data1 HEX (HEX empty for none), stall,
++ *                          nak, timeout, babble HEX
++ *   out EP [HEX] [data0|data1]  ack, nak, stall, timeout
++ *   vbus 0|1, suspend, resume, address N, wait MS: ok
++ *   status                 attached A enabled E address N vbus V
++ *                          suspended S frame F
++ *
++ * A NAK is tried again each 125 us of the machine's time for 100 ms, as a
++ * host does, before it is said. The host keeps its own address and data
++ * toggles, as a host does: the address of a SET_ADDRESS from its status
++ * stage on, the toggles at DATA0 again after a SET_CONFIGURATION,
++ * SET_INTERFACE or CLEAR_FEATURE(ENDPOINT_HALT).
++ *
++ * This code is licensed under the GPL version 2 or later, as QEMU's is.
++ */
++#include "qemu/osdep.h"
++#include "qemu/bitops.h"
++#include "qemu/log.h"
++#include "qemu/error-report.h"
++#include "qemu/timer.h"
++#include "qapi/error.h"
++#include "chardev/char-fe.h"
++#include "hw/misc/dwc2_otg.h"
++#include "exec/address-spaces.h"
++#include "hw/irq.h"
++#include "hw/sysbus.h"
++
++#define TYPE_STM32_OTG "dwc2-otg-device"
++OBJECT_DECLARE_SIMPLE_TYPE(Stm32Otg, STM32_OTG)
++
++#define EPS_MOST 7u
++#define RAM_MOST 320u
++#define EPS (s->eps)
++#define RAM_WORDS (s->ram_words)
++#define RX_SETUP_WORDS 13u
++#define RX_ENTRIES 24u
++#define HOST_LINE 1024u
++
++#define G_RXFLVL  BIT(4)
++#define G_SOF     BIT(3)
++#define G_OTGINT  BIT(2)
++#define G_ESUSP   BIT(10)
++#define G_USBSUSP BIT(11)
++#define G_USBRST  BIT(12)
++#define G_ENUMDNE BIT(13)
++#define G_IEPINT  BIT(18)
++#define G_OEPINT  BIT(19)
++#define G_SRQINT  BIT(30)
++#define G_WKUPINT BIT(31)
++#define G_LATCHED (G_SOF | G_ESUSP | G_USBSUSP | G_USBRST | G_ENUMDNE | G_SRQINT | G_WKUPINT)
++#define G_HOSTS   (BIT(5) | BIT(26))   /* NPTXFE and PTXFE, a host's, set */
++#define EPENA     BIT(31)
++#define EPDIS     BIT(30)
++#define SD0PID    BIT(28)
++#define SNAK      BIT(27)
++#define CNAK      BIT(26)
++#define STALL     BIT(21)
++#define NAKSTS    BIT(17)
++#define DPID      BIT(16)
++#define USBAEP    BIT(15)
++#define XFRC      BIT(0)
++#define EPDISD    BIT(1)
++#define STUP      BIT(3)
++#define TXFE      BIT(7)
++
++enum { NAK = -1, STALLED = -2, TIMEOUT = -3, ABSENT = -4 };
++
++typedef struct RxEntry {
++    uint32_t status;
++    uint32_t data[17];
++    unsigned words;
++} RxEntry;
++
++struct Stm32Otg {
++    SysBusDevice parent;
++    MemoryRegion mem;
++    CharBackend host;
++    qemu_irq irq, wakeup;
++    uint32_t *ahb2enr;
++    unsigned eps, ram_words, tx_fifos;
++    bool s3;
++    /* an S3's: what of its PHY's, clock's and GPIO matrix's qemu does not keep */
++    MemoryRegion s3_wrap, s3_rtc, s3_clk, s3_rst, s3_sel;
++    uint32_t wrap, rtc_usb_conf, clk_en0, rst_en0, in_sel[4];
++    QEMUTimer *sof, *op;
++
++    uint32_t gotgctl, gotgint, gahbcfg, gusbcfg, grstctl, gintsts, gintmsk, grxfsiz, dieptxf[EPS_MOST], gccfg, hptxfsiz;
++    uint32_t dcfg, dctl, dsts, diepmsk, doepmsk, daintmsk, diepempmsk, dvbusdis, dvbuspulse, pcgcctl;
++    struct {
++        uint32_t ctl, intr, tsiz;
++        bool nak, pid1;
++        uint32_t fifo[RAM_MOST];
++        unsigned words, written;
++    } in[EPS_MOST];
++    struct {
++        uint32_t ctl, intr, tsiz;
++        bool nak, pid1;
++    } out[EPS_MOST];
++    RxEntry rx[RX_ENTRIES];
++    unsigned rx_n;
++    uint32_t cur[17];
++    unsigned cur_left, cur_at;
++    unsigned csrst_reads;
++    int64_t fdmod_at;
++    uint8_t addr, addr_pending;
++    bool addr_waits;
++    bool vbus, enabled, suspended, gated_said;
++    uint16_t frame;
++    int64_t sof_at;
++    uint64_t faults_said;
++
++    /* the host */
++    char line[HOST_LINE];
++    unsigned line_len;
++    bool busy;
++    struct {
++        char kind;              /* r reset, i in, o out, s suspend, w wait */
++        uint8_t ep;
++        unsigned max;
++        uint8_t data[64];
++        unsigned len;
++        int pid;
++        int64_t deadline;
++    } now;
++    uint8_t host_addr;
++    bool toggle_in[16], toggle_out[16];
++    uint8_t setup[8];
++    bool setup_seen;
++};
++
++static bool with_host;
++static char *host_name;
++
++/* The first of each kind of fault the firmware makes, logged. */
++static void fault(Stm32Otg *s, unsigned kind, const char *what, unsigned a)
++{
++    if (!(s->faults_said & BIT_ULL(kind))) {
++        s->faults_said |= BIT_ULL(kind);
++        qemu_log_mask(LOG_GUEST_ERROR, "stm32-otg-fs: %s (%u)\n", what, a);
++    }
++}
++
++#define S3_CLK_USB BIT(23)
++#define S3_PHY_SEL BIT(2)
++#define S3_PULL_OVERRIDE BIT(12)
++#define S3_DP_PULLUP BIT(13)
++#define S3_PAD_ENABLE BIT(18)
++
++static bool clocked(Stm32Otg *s)
++{
++    if (s->s3) {
++        return (s->clk_en0 & S3_CLK_USB) && !(s->rst_en0 & S3_CLK_USB);
++    }
++    return !s->ahb2enr || (*s->ahb2enr & BIT(12));
++}
++
++/* An S3's session input of the matrix: constant 1, 0, or a pin on VBUS. */
++static bool s3_signal(Stm32Otg *s, unsigned which)
++{
++    uint32_t sel = s->in_sel[which] & 0x3fu;
++
++    return sel == 0x38u ? true : sel == 0x3cu ? false : s->vbus;
++}
++
++/* Whether the session follows VBUS, rather than being forced. */
++static bool vbus_sensed(Stm32Otg *s)
++{
++    if (s->s3) {
++        uint32_t sel = s->in_sel[2] & 0x3fu;
++
++        return sel != 0x38u && sel != 0x3cu;
++    }
++    return s->gccfg & BIT(21);
++}
++
++static bool session(Stm32Otg *s)
++{
++    if (s->s3) {
++        return s3_signal(s, 2);     /* BVALID, signal 60 */
++    }
++    if (s->gccfg & BIT(21)) {
++        return s->vbus;
++    }
++    return (s->gotgctl & BIT(6)) && (s->gotgctl & BIT(7));
++}
++
++/* Why the host does not see the device on the bus, or NULL where it does. */
++static bool pulled_up(Stm32Otg *s)
++{
++    if (s->s3 && (s->wrap & S3_PULL_OVERRIDE)) {
++        return s->wrap & S3_DP_PULLUP;
++    }
++    return !(s->dctl & 2u);
++}
++
++static const char *absent(Stm32Otg *s)
++{
++    if (s->s3) {
++        return !clocked(s) ? "its clock is off or held reset (SYSTEM_PERIP_CLK_EN0, PERIP_RST_EN0 bit 23)" :
++               (s->rtc_usb_conf & (BIT(19) | BIT(20))) != (BIT(19) | BIT(20)) ?
++               "the PHY is the USB Serial/JTAG's (RTC_CNTL_USB_CONF bits 19, 20)" :
++               (s->wrap & S3_PHY_SEL) ? "an external PHY is chosen (USB_WRAP_OTG_CONF.PHY_SEL)" :
++               !(s->wrap & S3_PAD_ENABLE) ? "its pads are off (USB_WRAP_OTG_CONF.USB_PAD_ENABLE)" :
++               !session(s) ? "no B session (BVALID, GPIO matrix input 60, or vbus 0)" :
++               !(s->gusbcfg & BIT(30)) ? "not in device mode (GUSBCFG.FDMOD)" :
++               !pulled_up(s) ? "D+'s pull-up is off (USB_WRAP_OTG_CONF.DP_PULLUP, or DCTL.SDIS)" : NULL;
++    }
++    return !clocked(s) ? "its clock is off (RCC_AHB2ENR.OTGFSEN)" :
++           !(s->gccfg & BIT(16)) ? "its transceiver is off (GCCFG.PWRDWN)" :
++           !session(s) ? (s->gccfg & BIT(21) ? "no VBUS (vbus 0)" : "no B session (VBDEN, or BVALOEN and BVALOVAL)") :
++           !(s->gusbcfg & BIT(30)) ? "not in device mode (GUSBCFG.FDMOD)" :
++           (s->dctl & 2u) ? "its pull-up is off (DCTL.SDIS)" : NULL;
++}
++
++static bool alive(Stm32Otg *s)
++{
++    return absent(s) == NULL;
++}
++
++/* The transmit FIFO an IN endpoint's TXFNUM names, of the core's. */
++static unsigned tx_fifo(Stm32Otg *s, unsigned n)
++{
++    unsigned f = n ? (s->in[n].ctl >> 22) & 0xfu : 0;
++
++    if (n && (f == 0 || f >= s->tx_fifos)) {
++        f = MIN(n, s->tx_fifos - 1);
++    }
++    return f;
++}
++
++static unsigned tx_depth(Stm32Otg *s, unsigned n)
++{
++    return MIN(s->dieptxf[tx_fifo(s, n)] >> 16, RAM_WORDS);
++}
++
++static unsigned rx_used(Stm32Otg *s)
++{
++    unsigned used = 0;
++
++    for (unsigned i = 0; i < s->rx_n; i++) {
++        used += 1u + s->rx[i].words;
++    }
++    return used;
++}
++
++static void rx_push(Stm32Otg *s, uint32_t status, const uint8_t *data, unsigned len)
++{
++    RxEntry *e;
++
++    if (s->rx_n >= RX_ENTRIES) {
++        fault(s, 0, "the receive FIFO's entries overflowed the model's queue", s->rx_n);
++        return;
++    }
++    e = &s->rx[s->rx_n++];
++    e->status = status;
++    e->words = (len + 3u) / 4u;
++    memset(e->data, 0, sizeof(e->data));
++    if (len) {
++        memcpy(e->data, data, MIN(len, sizeof(e->data)));
++    }
++}
++
++static uint32_t daint(Stm32Otg *s)
++{
++    uint32_t d = 0;
++
++    for (unsigned n = 0; n < EPS; n++) {
++        uint32_t intr = s->in[n].intr & s->diepmsk;
++
++        /* TXFE, under DIEPEMPMSK rather than DIEPMSK, while enabled and empty */
++        if ((s->in[n].ctl & EPENA) && !s->in[n].words && (s->diepempmsk & BIT(n))) {
++            intr |= TXFE;
++        }
++        if (intr) {
++            d |= BIT(n);
++        }
++        if (s->out[n].intr & s->doepmsk) {
++            d |= BIT(16 + n);
++        }
++    }
++    return d;
++}
++
++static uint32_t gintsts(Stm32Otg *s)
++{
++    uint32_t g = s->gintsts | G_HOSTS, d = daint(s) & s->daintmsk;
++
++    if (s->rx_n) {
++        g |= G_RXFLVL;
++    }
++    if (d & 0xffffu) {
++        g |= G_IEPINT;
++    }
++    if (d >> 16) {
++        g |= G_OEPINT;
++    }
++    if (s->gotgint) {
++        g |= G_OTGINT;
++    }
++    return g;
++}
++
++static void update(Stm32Otg *s)
++{
++    qemu_set_irq(s->irq, clocked(s) && (s->gahbcfg & 1u) && (gintsts(s) & s->gintmsk & ~G_HOSTS));
++}
++
++static void sof_start(Stm32Otg *s)
++{
++    if (s->enabled && !s->suspended && alive(s)) {
++        if (!timer_pending(s->sof)) {
++            s->sof_at = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) + SCALE_MS;
++            timer_mod(s->sof, s->sof_at);
++        }
++    } else {
++        timer_del(s->sof);
++    }
++}
++
++/* Every CSR at its reset value, but what CSRST keeps where it is kept. */
++static void core_reset(Stm32Otg *s, bool power_on)
++{
++    uint32_t gccfg = s->gccfg, sdis = s->dctl & 2u, dspd = s->dcfg & 3u, gating = s->pcgcctl & 3u;
++
++    s->gotgctl = 0x00010000u;   /* CIDSTS: a B device */
++    s->gotgint = 0;
++    s->gahbcfg = 0;
++    s->gusbcfg = 0x00001440u;
++    s->grstctl = 0x80000000u;
++    s->gintsts = 0;
++    s->gintmsk = 0;
++    s->grxfsiz = 0x200;
++    for (unsigned n = 0; n < EPS_MOST; n++) {
++        s->dieptxf[n] = 0x02000200u;
++    }
++    s->hptxfsiz = 0x02000600u;
++    s->dcfg = 0x02200000u;
++    s->dctl = 2u;
++    s->dsts = 0x10u;
++    s->diepmsk = s->doepmsk = s->daintmsk = s->diepempmsk = 0;
++    s->dvbusdis = 0x17d7u;
++    s->dvbuspulse = 0x5b8u;
++    s->pcgcctl = 0;
++    memset(s->in, 0, sizeof(s->in));
++    memset(s->out, 0, sizeof(s->out));
++    s->in[0].ctl = s->out[0].ctl = USBAEP;     /* endpoint 0 is always active */
++    s->out[0].intr = 0x80u;
++    s->rx_n = 0;
++    s->cur_left = 0;
++    s->enabled = false;
++    s->suspended = false;
++    s->addr = 0;
++    s->addr_waits = false;
++    if (power_on) {
++        s->gccfg = 0;
++    } else {
++        s->gccfg = gccfg;
++        s->dctl = (s->dctl & ~2u) | sdis;
++        s->dcfg = (s->dcfg & ~3u) | dspd;
++        s->pcgcctl = gating;
++    }
++    timer_del(s->sof);
++}
++
++static uint32_t ep_ctl_read(Stm32Otg *s, bool in, unsigned n)
++{
++    uint32_t ctl = in ? s->in[n].ctl : s->out[n].ctl;
++    bool nak = in ? s->in[n].nak : s->out[n].nak, pid1 = in ? s->in[n].pid1 : s->out[n].pid1;
++
++    return ctl | (nak ? NAKSTS : 0) | (n && pid1 ? DPID : 0);
++}
++
++/* DIEPCTL or DOEPCTL written: the action bits acted on, the rest kept. */
++static void ep_ctl_write(Stm32Otg *s, unsigned n, bool in, uint32_t v)
++{
++    uint32_t *ctl = in ? &s->in[n].ctl : &s->out[n].ctl, *intr = in ? &s->in[n].intr : &s->out[n].intr;
++    bool *nak = in ? &s->in[n].nak : &s->out[n].nak, *pid1 = in ? &s->in[n].pid1 : &s->out[n].pid1;
++    uint32_t was = *ctl, keep = 0x7ffu | USBAEP | (3u << 18) | (in ? 0xfu << 22 : 0);
++
++    *ctl = (v & keep) | (was & EPENA) | (v & EPENA);
++    if (v & STALL) {
++        *ctl |= STALL;
++    } else if (!n) {
++        *ctl |= was & STALL;    /* endpoint 0's STALL is the core's to clear */
++    }
++    if (!n) {
++        *ctl = (*ctl & ~(3u << 18)) | USBAEP;
++    }
++    if (v & SNAK) {
++        *nak = true;
++    }
++    if (v & CNAK) {
++        *nak = false;
++    }
++    if (n && (v & SD0PID)) {
++        *pid1 = false;
++    }
++    if ((v & EPDIS) && (was & EPENA)) {
++        *ctl &= ~EPENA;
++        *intr |= EPDISD;
++        if (in) {
++            s->in[n].written = 0;
++        }
++    }
++    if (in && (v & EPENA) && !(was & EPENA)) {
++        s->in[n].written = 0;
++    }
++}
++
++static unsigned ep0_size(uint32_t ctl)
++{
++    static const unsigned size[4] = { 64, 32, 16, 8 };
++
++    return size[ctl & 3u];
++}
++
++static uint64_t otg_read(void *opaque, hwaddr off, unsigned size)
++{
++    Stm32Otg *s = opaque;
++    unsigned n;
++
++    if (!clocked(s)) {
++        if (!s->gated_said) {
++            s->gated_said = true;
++            qemu_log_mask(LOG_GUEST_ERROR, "stm32-otg-fs: read at 0x%" HWADDR_PRIx " with its clock off "
++                          "(RCC_AHB2ENR.OTGFSEN): 0\n", off);
++        }
++        return 0;
++    }
++    if (off >= 0x1000 && off < 0x2000) {     /* the receive FIFO's pop */
++        uint32_t w;
++
++        if (!s->cur_left) {
++            fault(s, 1, "a receive FIFO word read past its packet", off);
++            return 0;
++        }
++        w = s->cur[s->cur_at++];
++        s->cur_left--;
++        return w;
++    }
++    if (off >= 0x2000 && off < 0x1000 * (1 + EPS)) {
++        fault(s, 2, "a read of a transmit FIFO", off);
++        return 0;
++    }
++    if (off >= 0x900 && off < 0x900 + 0x20 * EPS) {
++        n = (off - 0x900) / 0x20;
++        switch (off & 0x1f) {
++        case 0x00: return ep_ctl_read(s, true, n);
++        case 0x08: return s->in[n].intr | (s->in[n].words ? 0 : TXFE);
++        case 0x10: return s->in[n].tsiz;
++        case 0x18: return tx_depth(s, n) - MIN(s->in[n].words, tx_depth(s, n));
++        default: return 0;
++        }
++    }
++    if (off >= 0xb00 && off < 0xb00 + 0x20 * EPS) {
++        n = (off - 0xb00) / 0x20;
++        switch (off & 0x1f) {
++        case 0x00: return ep_ctl_read(s, false, n);
++        case 0x08: return s->out[n].intr;
++        case 0x10: return s->out[n].tsiz;
++        default: return 0;
++        }
++    }
++    if (off >= 0x104 && off < 0x104 + 4 * (s->tx_fifos - 1)) {
++        return s->dieptxf[1 + (off - 0x104) / 4];
++    }
++    switch (off) {
++    case 0x000: return s->gotgctl | (session(s) ? BIT(19) : 0);
++    case 0x004: return s->gotgint;
++    case 0x008: return s->gahbcfg;
++    case 0x00c: return s->gusbcfg;
++    case 0x010:
++        if (s->csrst_reads && !--s->csrst_reads) {
++            s->grstctl &= ~1u;
++        }
++        return s->grstctl;
++    case 0x014: return gintsts(s);
++    case 0x018: return s->gintmsk;
++    case 0x01c: return s->rx_n ? s->rx[0].status : 0;
++    case 0x020: {                           /* GRXSTSP: the next entry's status, popped */
++        RxEntry e;
++        uint64_t status;
++
++        if (s->cur_left) {
++            fault(s, 3, "GRXSTSP popped with words of the last packet unread", s->cur_left);
++        }
++        if (!s->rx_n) {
++            fault(s, 4, "GRXSTSP popped with the receive FIFO empty", 0);
++            return 0;
++        }
++        e = s->rx[0];
++        memmove(s->rx, s->rx + 1, (s->rx_n - 1) * sizeof(s->rx[0]));
++        s->rx_n--;
++        memcpy(s->cur, e.data, sizeof(s->cur));
++        s->cur_left = e.words;
++        s->cur_at = 0;
++        n = e.status & 0xfu;
++        switch ((e.status >> 17) & 0xfu) {
++        case 4:                             /* SETUP done: STUP, endpoint 0's OUT disabled */
++            s->out[0].intr |= STUP;
++            s->out[0].ctl &= ~EPENA;
++            break;
++        case 3:                             /* OUT transfer done */
++            s->out[n].intr |= XFRC;
++            s->out[n].ctl &= ~EPENA;
++            break;
++        default:
++            break;
++        }
++        status = e.status;
++        update(s);
++        return status;
++    }
++    case 0x024: return s->grxfsiz;
++    case 0x028: return s->dieptxf[0];
++    case 0x038: return s->s3 ? 0 : s->gccfg;   /* reserved on an S3 */
++    case 0x03c: return 0x00002000u;          /* CID */
++    case 0x100: return s->hptxfsiz;
++    case 0x800: return s->dcfg;
++    case 0x804: return s->dctl;
++    case 0x808: return s->dsts | ((uint32_t)(s->frame & 0x3fffu) << 8);
++    case 0x810: return s->diepmsk;
++    case 0x814: return s->doepmsk;
++    case 0x818: return daint(s);
++    case 0x81c: return s->daintmsk;
++    case 0x828: return s->dvbusdis;
++    case 0x82c: return s->dvbuspulse;
++    case 0x834: return s->diepempmsk;
++    case 0xe00: return s->pcgcctl;
++    default: return 0;
++    }
++}
++
++/* The pull-up just went on: what the driver should have done by then, as
++ * RM0351 47.16.3 asks, logged where it has not. */
++static void connected(Stm32Otg *s)
++{
++    uint32_t want = G_USBRST | G_ENUMDNE | G_RXFLVL | G_IEPINT | G_OEPINT | G_USBSUSP;
++    int64_t since = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) - s->fdmod_at;
++
++    if (!s->s3 && !(s->gccfg & BIT(16))) {
++        fault(s, 10, "the pull-up on with the transceiver off (GCCFG.PWRDWN)", 0);
++    }
++    if (!session(s)) {
++        fault(s, 11, "the pull-up on with no B session", 0);
++    }
++    if (!(s->gusbcfg & BIT(30))) {
++        fault(s, 12, "the pull-up on not in device mode (GUSBCFG.FDMOD)", 0);
++    } else if (since < 25 * SCALE_MS) {
++        fault(s, 13, "the pull-up on under 25 ms after FDMOD, in us", (unsigned)(since / SCALE_US));
++    }
++    if ((s->dcfg & 3u) != 3u) {
++        fault(s, 14, "the pull-up on with DCFG.DSPD not full speed", s->dcfg & 3u);
++    }
++    if (!(s->gahbcfg & 1u) || (s->gintmsk & want) != want) {
++        fault(s, 15, "the pull-up on with the device's interrupts not unmasked", s->gintmsk);
++    }
++}
++
++static void otg_write(void *opaque, hwaddr off, uint64_t value, unsigned size)
++{
++    Stm32Otg *s = opaque;
++    uint32_t v = value;
++    unsigned n;
++
++    if (!clocked(s)) {
++        if (!s->gated_said) {
++            s->gated_said = true;
++            qemu_log_mask(LOG_GUEST_ERROR, "stm32-otg-fs: write at 0x%" HWADDR_PRIx " with its clock off "
++                          "(RCC_AHB2ENR.OTGFSEN): lost\n", off);
++        }
++        return;
++    }
++    if (off >= 0x1000 && off < 0x1000 * (1 + EPS)) {   /* a transmit FIFO's push */
++        uint32_t tsiz, xfr;
++
++        n = off / 0x1000 - 1;
++        tsiz = s->in[n].tsiz;
++        xfr = n ? tsiz & 0x7ffffu : tsiz & 0x7fu;
++        if (!(s->in[n].ctl & EPENA)) {
++            fault(s, 20, "a transmit FIFO written with its endpoint not enabled", n);
++        } else if (s->in[n].written >= (xfr + 3) / 4) {
++            fault(s, 21, "a transmit FIFO written past its transfer", n);
++        } else if (s->in[n].words >= tx_depth(s, n)) {
++            fault(s, 22, "a transmit FIFO written past its depth", n);
++        } else {
++            s->in[n].fifo[s->in[n].words++] = v;
++            s->in[n].written++;
++        }
++        update(s);
++        return;
++    }
++    if (off >= 0x900 && off < 0x900 + 0x20 * EPS) {
++        n = (off - 0x900) / 0x20;
++        switch (off & 0x1f) {
++        case 0x00: ep_ctl_write(s, n, true, v); break;
++        case 0x08: s->in[n].intr &= ~(v & ~TXFE); break;
++        case 0x10: s->in[n].tsiz = v; break;
++        default: break;
++        }
++        update(s);
++        return;
++    }
++    if (off >= 0xb00 && off < 0xb00 + 0x20 * EPS) {
++        n = (off - 0xb00) / 0x20;
++        switch (off & 0x1f) {
++        case 0x00: ep_ctl_write(s, n, false, v); break;
++        case 0x08: s->out[n].intr &= ~v; break;
++        case 0x10: s->out[n].tsiz = v; break;
++        default: break;
++        }
++        update(s);
++        return;
++    }
++    if (off >= 0x104 && off < 0x104 + 4 * (s->tx_fifos - 1)) {
++        s->dieptxf[1 + (off - 0x104) / 4] = v;
++        return;
++    }
++    switch (off) {
++    case 0x000: s->gotgctl = (s->gotgctl & 0xffff0000u) | (v & 0xffffu); break;
++    case 0x004: s->gotgint &= ~v; break;
++    case 0x008: s->gahbcfg = v; break;
++    case 0x00c:
++        if ((v & BIT(30)) && !(s->gusbcfg & BIT(30))) {
++            s->fdmod_at = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
++        }
++        s->gusbcfg = v | BIT(6);            /* PHYSEL reads 1 always */
++        break;
++    case 0x010:
++        if (v & 1u) {
++            if (!(s->grstctl & BIT(31))) {
++                fault(s, 30, "CSRST with the AHB master busy", 0);
++            }
++            core_reset(s, false);
++            s->grstctl |= 1u;
++            s->csrst_reads = 2;
++            break;
++        }
++        if (v & BIT(5)) {                   /* TXFFLSH, TXFNUM bits 10:6 */
++            unsigned num = (v >> 6) & 0x1fu;
++
++            for (n = 0; n < EPS; n++) {
++                if (num == 0x10u || num == n) {
++                    s->in[n].words = 0;
++                }
++            }
++        }
++        if (v & BIT(4)) {                   /* RXFFLSH */
++            s->rx_n = 0;
++            s->cur_left = 0;
++        }
++        break;
++    case 0x014: s->gintsts &= ~(v & G_LATCHED); break;
++    case 0x018: s->gintmsk = v; break;
++    case 0x024: s->grxfsiz = v; break;
++    case 0x028: s->dieptxf[0] = v; break;
++    case 0x038:
++        if (!s->s3) {
++            s->gccfg = v;
++            sof_start(s);
++        }
++        break;
++    case 0x100: s->hptxfsiz = v; break;
++    case 0x800:
++        if (((v >> 4) & 0x7fu) != ((s->dcfg >> 4) & 0x7fu)) {
++            s->addr_pending = (v >> 4) & 0x7fu;
++            s->addr_waits = true;
++        }
++        s->dcfg = v;
++        break;
++    case 0x804:
++        if ((s->dctl & 2u) && !(v & 2u)) {
++            connected(s);
++        }
++        if (!(s->dctl & 2u) && (v & 2u)) {
++            s->enabled = false;             /* off the bus: the host forgets it */
++        }
++        s->dctl = v & ~(0xfu << 7);         /* SGINAK, CGINAK, SGONAK, CGONAK are actions */
++        sof_start(s);
++        break;
++    case 0x810: s->diepmsk = v; break;
++    case 0x814: s->doepmsk = v; break;
++    case 0x81c: s->daintmsk = v; break;
++    case 0x828: s->dvbusdis = v & 0xffffu; break;
++    case 0x82c: s->dvbuspulse = v & 0xfffu; break;
++    case 0x834: s->diepempmsk = v & 0xffffu; break;
++    case 0xe00: s->pcgcctl = v; sof_start(s); break;
++    default: break;
++    }
++    update(s);
++}
++
++static const MemoryRegionOps otg_ops = {
++    .read = otg_read,
++    .write = otg_write,
++    .endianness = DEVICE_LITTLE_ENDIAN,
++    .valid.min_access_size = 4,
++    .valid.max_access_size = 4,
++};
++
++/* --- the bus ------------------------------------------------------------------ */
++
++static void sof_tick(void *opaque)
++{
++    Stm32Otg *s = opaque;
++
++    if (!s->enabled || s->suspended || !alive(s)) {
++        return;
++    }
++    s->frame = (s->frame + 1) & 0x3fffu;
++    s->gintsts |= G_SOF;
++    update(s);
++    /* From when this one was due, so that the frames keep 1 ms apart. */
++    s->sof_at += SCALE_MS;
++    timer_mod(s->sof, MAX(s->sof_at, qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL)));
++}
++
++static int dev_setup(Stm32Otg *s, const uint8_t *p)
++{
++    uint32_t stupcnt = (s->out[0].tsiz >> 29) & 3u;
++
++    if (!alive(s)) {
++        return ABSENT;
++    }
++    if (s->host_addr != s->addr) {
++        return TIMEOUT;
++    }
++    if (s->pcgcctl & 1u) {
++        return NAK;                         /* the PHY clock stopped: nothing heard until it runs */
++    }
++    if (!stupcnt) {
++        fault(s, 40, "a SETUP with STUPCNT 0", 0);
++    } else {
++        s->out[0].tsiz = (s->out[0].tsiz & ~(3u << 29)) | ((stupcnt - 1) << 29);
++    }
++    rx_push(s, (6u << 17) | (8u << 4), p, 8);   /* SETUP data, endpoint 0, 8 bytes, DATA0 */
++    rx_push(s, 4u << 17, NULL, 0);              /* SETUP done */
++    s->in[0].ctl &= ~STALL;
++    s->out[0].ctl &= ~STALL;
++    s->in[0].nak = s->out[0].nak = true;
++    s->in[0].pid1 = s->out[0].pid1 = true;  /* a data and a status stage begin at DATA1 */
++    update(s);
++    return 8;
++}
++
++/* An IN token: the packet's length, or NAK, STALLED, TIMEOUT, ABSENT. */
++static int dev_in(Stm32Otg *s, unsigned n, uint8_t *buf, int *pid)
++{
++    uint32_t tsiz, pkt, xfr, mps, len, words;
++
++    if (!alive(s)) {
++        return ABSENT;
++    }
++    if (s->host_addr != s->addr || n >= EPS || (n && !(s->in[n].ctl & USBAEP))) {
++        return TIMEOUT;
++    }
++    if (s->pcgcctl & 1u) {
++        return NAK;                         /* the PHY clock stopped: tried again until it runs */
++    }
++    if (s->in[n].ctl & STALL) {
++        return STALLED;
++    }
++    if (!(s->in[n].ctl & EPENA) || s->in[n].nak) {
++        return NAK;
++    }
++    tsiz = s->in[n].tsiz;
++    pkt = n ? (tsiz >> 19) & 0x3ffu : (tsiz >> 19) & 3u;
++    xfr = n ? tsiz & 0x7ffffu : tsiz & 0x7fu;
++    mps = n ? s->in[n].ctl & 0x7ffu : ep0_size(s->in[n].ctl);
++    if (!pkt) {
++        return NAK;
++    }
++    len = MIN(MIN(xfr, mps), 64u);
++    words = (len + 3) / 4;
++    if (s->in[n].words < words) {
++        return NAK;                         /* not whole in the FIFO yet */
++    }
++    for (unsigned i = 0; i < len; i++) {
++        buf[i] = s->in[n].fifo[i / 4] >> (8 * (i % 4));
++    }
++    memmove(s->in[n].fifo, s->in[n].fifo + words, (s->in[n].words - words) * sizeof(uint32_t));
++    s->in[n].words -= words;
++    *pid = s->in[n].pid1;
++    s->in[n].pid1 = !s->in[n].pid1;
++    pkt--;
++    xfr -= len;
++    s->in[n].tsiz = n ? (tsiz & ~((0x3ffu << 19) | 0x7ffffu)) | (pkt << 19) | xfr
++                      : (tsiz & ~((3u << 19) | 0x7fu)) | (pkt << 19) | xfr;
++    if (!pkt) {
++        s->in[n].ctl &= ~EPENA;
++        s->in[n].intr |= XFRC;
++    }
++    if (!n && !len && s->addr_waits) {      /* the status stage done: the new address */
++        s->addr = s->addr_pending;
++        s->addr_waits = false;
++    }
++    update(s);
++    return len;
++}
++
++/* An OUT token and its data: the bytes taken, or NAK, STALLED, TIMEOUT, ABSENT. */
++static int dev_out(Stm32Otg *s, unsigned n, const uint8_t *data, unsigned len, int pid)
++{
++    uint32_t tsiz, pkt, xfr, mps, need;
++
++    if (!alive(s)) {
++        return ABSENT;
++    }
++    if (s->host_addr != s->addr || n >= EPS || (n && !(s->out[n].ctl & USBAEP))) {
++        return TIMEOUT;
++    }
++    if (s->pcgcctl & 1u) {
++        return NAK;                         /* the PHY clock stopped: tried again until it runs */
++    }
++    if (s->out[n].ctl & STALL) {
++        return STALLED;
++    }
++    if (!(s->out[n].ctl & EPENA) || s->out[n].nak) {
++        return NAK;
++    }
++    tsiz = s->out[n].tsiz;
++    pkt = n ? (tsiz >> 19) & 0x3ffu : (tsiz >> 19) & 1u;
++    xfr = n ? tsiz & 0x7ffffu : tsiz & 0x7fu;
++    mps = n ? s->out[n].ctl & 0x7ffu : ep0_size(s->in[0].ctl);
++    need = 1 + (len + 3) / 4 + 1;
++    if (!pkt || len > mps || len > xfr) {
++        return NAK;
++    }
++    if (rx_used(s) + need + RX_SETUP_WORDS > (s->grxfsiz & 0xffffu)) {
++        return NAK;
++    }
++    if (n && pid != (int)s->out[n].pid1) {  /* a repeat, to the device: acknowledged, dropped */
++        return len;
++    }
++    if (n) {
++        s->out[n].pid1 = !s->out[n].pid1;
++    }
++    rx_push(s, (2u << 17) | ((uint32_t)pid << 15) | (len << 4) | n, data, len);
++    pkt--;
++    xfr -= len;
++    s->out[n].tsiz = (tsiz & ~((n ? 0x3ffu : 1u) << 19) & ~(n ? 0x7ffffu : 0x7fu)) | (pkt << 19) | xfr;
++    if (!pkt || len < mps) {
++        rx_push(s, (3u << 17) | n, NULL, 0);
++        s->out[n].nak = true;
++    }
++    update(s);
++    return len;
++}
++
++/* --- the host ----------------------------------------------------------------- */
++
++static void say(Stm32Otg *s, const char *fmt, ...) G_GNUC_PRINTF(2, 3);
++static void say(Stm32Otg *s, const char *fmt, ...)
++{
++    char text[300];
++    va_list ap;
++    int n;
++
++    va_start(ap, fmt);
++    n = vsnprintf(text, sizeof(text) - 1, fmt, ap);
++    va_end(ap);
++    n = MIN(n, (int)sizeof(text) - 2);
++    text[n++] = '\n';
++    qemu_chr_fe_write_all(&s->host, (const uint8_t *)text, n);
++}
++
++static void hex(char *out, const uint8_t *data, unsigned len)
++{
++    for (unsigned i = 0; i < len; i++) {
++        sprintf(out + 2 * i, "%02x", data[i]);
++    }
++    out[2 * len] = '\0';
++}
++
++static void say_failure(Stm32Otg *s, int got)
++{
++    const char *why = absent(s);
++
++    switch (got) {
++    case NAK: say(s, "nak"); break;
++    case STALLED: say(s, "stall"); break;
++    case TIMEOUT: say(s, "timeout"); break;
++    default: say(s, "absent %s", why ? why : "-"); break;
++    }
++}
++
++/* The status stage of a control transfer done: what the host keeps of it. */
++static void status_stage(Stm32Otg *s)
++{
++    const uint8_t *p = s->setup;
++    unsigned value = p[2] | p[3] << 8, index = p[4] | p[5] << 8;
++
++    if (!s->setup_seen) {
++        return;
++    }
++    s->setup_seen = false;
++    if (p[0] == 0x00 && p[1] == 5) {                        /* SET_ADDRESS */
++        s->host_addr = value & 0x7fu;
++    } else if ((p[0] == 0x00 && p[1] == 9) || (p[0] == 0x01 && p[1] == 11)) {
++        memset(s->toggle_in, 0, sizeof(s->toggle_in));      /* SET_CONFIGURATION, SET_INTERFACE */
++        memset(s->toggle_out, 0, sizeof(s->toggle_out));
++    } else if (p[0] == 0x02 && p[1] == 1 && value == 0) {   /* CLEAR_FEATURE(ENDPOINT_HALT) */
++        if (index & 0x80u) {
++            s->toggle_in[index & 0xfu] = false;
++        } else {
++            s->toggle_out[index & 0xfu] = false;
++        }
++    }
++}
++
++static void host_next(Stm32Otg *s);
++
++static void done(Stm32Otg *s)
++{
++    s->busy = false;
++    timer_del(s->op);
++    host_next(s);
++    qemu_chr_fe_accept_input(&s->host);
++}
++
++/* The operation under way tried, or ended: true where it has ended. */
++static bool attempt(Stm32Otg *s)
++{
++    int64_t now = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
++    uint8_t buf[64];
++    char text[140];
++    int pid = 0, got;
++
++    switch (s->now.kind) {
++    case 'r':                               /* the reset's end: enumerated at full speed */
++        if (!alive(s)) {
++            say_failure(s, ABSENT);
++            return true;
++        }
++        s->dsts = (s->dsts & ~6u) | (3u << 1);
++        s->gintsts |= G_ENUMDNE;
++        s->enabled = true;
++        sof_start(s);
++        update(s);
++        say(s, "ok");
++        return true;
++    case 's':                               /* 3 ms of no SOF: the device suspends */
++        s->dsts |= 1u;
++        s->gintsts |= G_ESUSP | G_USBSUSP;
++        update(s);
++        say(s, "ok");
++        return true;
++    case 'w':
++        say(s, "ok");
++        return true;
++    case 'S':                               /* a SETUP, waiting only for a stopped PHY clock */
++        got = dev_setup(s, s->now.data);
++        if (got == NAK && now < s->now.deadline) {
++            return false;
++        }
++        if (got < 0) {
++            say_failure(s, got == NAK ? TIMEOUT : got);
++            return true;
++        }
++        memcpy(s->setup, s->now.data, 8);
++        s->setup_seen = true;
++        s->toggle_in[0] = s->toggle_out[0] = true;  /* the data and status stages begin at DATA1 */
++        say(s, "ack");
++        return true;
++    case 'i':
++        got = dev_in(s, s->now.ep, buf, &pid);
++        if (got == NAK && now < s->now.deadline) {
++            return false;
++        }
++        if (got < 0) {
++            say_failure(s, got);
++            return true;
++        }
++        hex(text, buf, got);
++        if ((unsigned)got > s->now.max) {
++            say(s, "babble %s", text);
++            return true;
++        }
++        if (s->now.ep == 0 && got == 0) {
++            status_stage(s);
++        }
++        if (pid == s->toggle_in[s->now.ep]) {
++            s->toggle_in[s->now.ep] = !pid;
++        }
++        say(s, "data%d %s", pid, text);
++        return true;
++    case 'o':
++        got = dev_out(s, s->now.ep, s->now.data, s->now.len, s->now.pid);
++        if (got == NAK && now < s->now.deadline) {
++            return false;
++        }
++        if (got < 0) {
++            say_failure(s, got);
++            return true;
++        }
++        s->toggle_out[s->now.ep] = !s->now.pid;
++        if (s->now.ep == 0 && s->now.len == 0) {
++            status_stage(s);
++        }
++        say(s, "ack");
++        return true;
++    default:
++        return true;
++    }
++}
++
++static void op_tick(void *opaque)
++{
++    Stm32Otg *s = opaque;
++
++    if (attempt(s)) {
++        done(s);
++    } else {
++        timer_mod(s->op, qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) + 125 * SCALE_US);
++    }
++}
++
++static void later(Stm32Otg *s, int64_t ns)
++{
++    s->busy = true;
++    timer_mod(s->op, qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) + ns);
++}
++
++static bool unhex(const char *text, uint8_t *out, unsigned cap, unsigned *len)
++{
++    unsigned n = strlen(text);
++
++    if (n % 2 || n / 2 > cap) {
++        return false;
++    }
++    for (unsigned i = 0; i < n / 2; i++) {
++        if (!g_ascii_isxdigit(text[2 * i]) || !g_ascii_isxdigit(text[2 * i + 1])) {
++            return false;
++        }
++        out[i] = g_ascii_xdigit_value(text[2 * i]) << 4 | g_ascii_xdigit_value(text[2 * i + 1]);
++    }
++    *len = n / 2;
++    return true;
++}
++
++static bool number(const char *text, unsigned most, unsigned *out)
++{
++    char *end = NULL;
++    unsigned long v;
++
++    if (!text || !*text) {
++        return false;
++    }
++    v = strtoul(text, &end, 10);
++    if (*end || v > most) {
++        return false;
++    }
++    *out = v;
++    return true;
++}
++
++/* One line of the host's. */
++static void command(Stm32Otg *s, char *line)
++{
++    char *word[6] = { NULL };
++    unsigned count = 0, v;
++    char *save = NULL;
++
++    for (char *w = strtok_r(line, " \t\r", &save); w && count < 6; w = strtok_r(NULL, " \t\r", &save)) {
++        word[count++] = w;
++    }
++    if (!count) {
++        return;
++    }
++    if (!strcmp(word[0], "reset") && count == 1) {
++        if (!alive(s)) {
++            say_failure(s, ABSENT);
++            return;
++        }
++        /* The reset begins: USBRST; it ends 10 ms on, as a host drives it. */
++        s->addr = 0;
++        s->addr_waits = false;
++        s->host_addr = 0;
++        s->setup_seen = false;
++        memset(s->toggle_in, 0, sizeof(s->toggle_in));
++        memset(s->toggle_out, 0, sizeof(s->toggle_out));
++        s->suspended = false;
++        s->enabled = false;
++        s->dsts &= ~1u;
++        s->gintsts |= G_USBRST;
++        timer_del(s->sof);
++        update(s);
++        s->now.kind = 'r';
++        later(s, 10 * SCALE_MS);
++        return;
++    }
++    if (!strcmp(word[0], "setup") && count == 2) {
++        uint8_t p[8];
++
++        if (!unhex(word[1], p, 8, &v) || v != 8) {
++            say(s, "error setup takes 8 bytes in hex, 16 digits");
++            return;
++        }
++        memcpy(s->now.data, p, 8);
++        s->now.kind = 'S';
++        s->now.deadline = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) + 100 * SCALE_MS;
++        if (attempt(s)) {
++            return;
++        }
++        later(s, 125 * SCALE_US);
++        return;
++    }
++    if (!strcmp(word[0], "in") && (count == 2 || count == 3)) {
++        if (!number(word[1], 15, &v) || (count == 3 && !number(word[2], 1023, &s->now.max))) {
++            say(s, "error in EP [MAX]: an endpoint 0 to 15, and at most MAX bytes, 1023 at most");
++            return;
++        }
++        if (count == 2) {
++            s->now.max = 64;
++        }
++        s->now.kind = 'i';
++        s->now.ep = v;
++        s->now.deadline = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) + 100 * SCALE_MS;
++        if (attempt(s)) {
++            return;
++        }
++        later(s, 125 * SCALE_US);
++        return;
++    }
++    if (!strcmp(word[0], "out") && count >= 2 && count <= 4) {
++        const char *data = "", *pid = NULL;
++
++        if (!number(word[1], 15, &v)) {
++            say(s, "error out EP [HEX] [data0|data1]");
++            return;
++        }
++        for (unsigned i = 2; i < count; i++) {
++            if (!strcmp(word[i], "data0") || !strcmp(word[i], "data1")) {
++                pid = word[i];
++            } else {
++                data = word[i];
++            }
++        }
++        if (!unhex(data, s->now.data, sizeof(s->now.data), &s->now.len)) {
++            say(s, "error out EP [HEX] [data0|data1]: at most 64 bytes, in hex");
++            return;
++        }
++        s->now.kind = 'o';
++        s->now.ep = v;
++        s->now.pid = pid ? pid[4] == '1' : s->toggle_out[v];
++        s->now.deadline = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) + 100 * SCALE_MS;
++        if (attempt(s)) {
++            return;
++        }
++        later(s, 125 * SCALE_US);
++        return;
++    }
++    if (!strcmp(word[0], "vbus") && count == 2 && (!strcmp(word[1], "0") || !strcmp(word[1], "1"))) {
++        bool on = word[1][0] == '1';
++
++        if (on && !s->vbus) {
++            s->vbus = true;
++            if (vbus_sensed(s)) {
++                s->gintsts |= G_SRQINT;     /* a session detected */
++            }
++        } else if (!on && s->vbus) {
++            s->vbus = false;
++            s->enabled = false;
++            if (vbus_sensed(s)) {
++                s->gotgint |= BIT(2);       /* SEDET: the session ended */
++            }
++        }
++        sof_start(s);
++        update(s);
++        say(s, "ok");
++        return;
++    }
++    if (!strcmp(word[0], "suspend") && count == 1) {
++        if (!alive(s)) {
++            say_failure(s, ABSENT);
++            return;
++        }
++        s->suspended = true;
++        timer_del(s->sof);
++        s->now.kind = 's';
++        later(s, 3 * SCALE_MS);
++        return;
++    }
++    if (!strcmp(word[0], "resume") && count == 1) {
++        if (!alive(s)) {
++            say_failure(s, ABSENT);
++            return;
++        }
++        if (s->suspended) {
++            s->suspended = false;
++            s->dsts &= ~1u;
++            s->gintsts |= G_WKUPINT;
++            qemu_irq_pulse(s->wakeup);
++            sof_start(s);
++            update(s);
++        }
++        say(s, "ok");
++        return;
++    }
++    if (!strcmp(word[0], "address") && count == 2 && number(word[1], 127, &v)) {
++        s->host_addr = v;
++        say(s, "ok");
++        return;
++    }
++    if (!strcmp(word[0], "wait") && count == 2 && number(word[1], 10000, &v)) {
++        s->now.kind = 'w';
++        later(s, (int64_t)v * SCALE_MS);
++        return;
++    }
++    if (!strcmp(word[0], "status") && count == 1) {
++        say(s, "attached %d enabled %d address %u vbus %d suspended %d frame %u", alive(s), s->enabled,
++            s->host_addr, s->vbus, s->suspended, s->frame);
++        return;
++    }
++    say(s, "error reset, setup HEX, in EP [MAX], out EP [HEX] [data0|data1], vbus 0|1, suspend, resume, "
++        "address N, wait MS, status");
++}
++
++/* The lines the host has sent, one at a time, each waiting for the last. */
++static void host_next(Stm32Otg *s)
++{
++    char line[HOST_LINE];
++    char *end;
++
++    while (!s->busy && (end = memchr(s->line, '\n', s->line_len))) {
++        unsigned n = end - s->line;
++
++        memcpy(line, s->line, n);
++        line[n] = '\0';
++        memmove(s->line, end + 1, s->line_len - n - 1);
++        s->line_len -= n + 1;
++        command(s, line);
++    }
++    if (!s->busy && s->line_len == sizeof(s->line)) {
++        s->line_len = 0;
++        say(s, "error a line longer than %u", HOST_LINE);
++    }
++}
++
++static int host_can_receive(void *opaque)
++{
++    Stm32Otg *s = opaque;
++
++    return s->busy ? 0 : sizeof(s->line) - s->line_len;
++}
++
++static void host_receive(void *opaque, const uint8_t *buf, int size)
++{
++    Stm32Otg *s = opaque;
++
++    size = MIN(size, (int)(sizeof(s->line) - s->line_len));
++    memcpy(s->line + s->line_len, buf, size);
++    s->line_len += size;
++    host_next(s);
++}
++
++/* --- the device --------------------------------------------------------------- */
++
++static void otg_reset_hold(Object *obj, ResetType type)
++{
++    Stm32Otg *s = STM32_OTG(obj);
++
++    core_reset(s, true);
++    if (s->s3) {
++        s->wrap = 0x001c0000u;
++        s->rtc_usb_conf = 0;
++        s->clk_en0 = 0xf9c1e06fu;   /* SYSTEM_PERIP_CLK_EN0's reset */
++        s->rst_en0 = 0;
++        memset(s->in_sel, 0, sizeof(s->in_sel));
++    }
++    s->csrst_reads = 0;
++    s->frame = 0;
++    s->faults_said = 0;
++    s->gated_said = false;
++    s->fdmod_at = 0;
++    if (s->busy) {
++        timer_del(s->op);
++        s->busy = false;
++        say(s, "absent the chip was reset");
++    }
++    s->host_addr = 0;
++    s->setup_seen = false;
++    update(s);
++}
++
++static void otg_class_init(ObjectClass *klass, void *data)
++{
++    RESETTABLE_CLASS(klass)->phases.hold = otg_reset_hold;
++}
++
++static const TypeInfo otg_info = {
++    .name = TYPE_STM32_OTG,
++    .parent = TYPE_SYS_BUS_DEVICE,
++    .instance_size = sizeof(Stm32Otg),
++    .class_init = otg_class_init,
++};
++
++static void otg_register(void)
++{
++    type_register_static(&otg_info);
++}
++
++type_init(otg_register)
++
++static Stm32Otg *otg_create(MemoryRegion *system, hwaddr base, qemu_irq irq, unsigned eps, unsigned ram_words,
++                            unsigned tx_fifos, bool s3)
++{
++    DeviceState *dev = qdev_new(TYPE_STM32_OTG);
++    Stm32Otg *s = STM32_OTG(dev);
++
++    s->irq = irq;
++    s->eps = eps;
++    s->ram_words = ram_words;
++    s->tx_fifos = tx_fifos;
++    s->s3 = s3;
++    s->sof = timer_new_ns(QEMU_CLOCK_VIRTUAL, sof_tick, s);
++    s->op = timer_new_ns(QEMU_CLOCK_VIRTUAL, op_tick, s);
++    memory_region_init_io(&s->mem, OBJECT(s), &otg_ops, s, "dwc2.otg", 0x40000);
++    memory_region_add_subregion_overlap(system, base, &s->mem, 1);
++    if (host_name) {
++        Chardev *chr = qemu_chr_find(host_name);
++
++        if (!chr) {
++            error_report("usb-host: no chardev %s", host_name);
++            exit(1);
++        }
++        qemu_chr_fe_init(&s->host, chr, &error_fatal);
++        qemu_chr_fe_set_handlers(&s->host, host_can_receive, host_receive, NULL, NULL, s, NULL, true);
++        with_host = true;
++    }
++    sysbus_realize_and_unref(SYS_BUS_DEVICE(dev), &error_fatal);
++    /* A cable from a host carries VBUS; with none, nothing does. */
++    s->vbus = with_host;
++    return s;
++}
++
++void stm32l4_otg_fs_create(MemoryRegion *system, qemu_irq irq, qemu_irq wakeup, uint32_t *ahb2enr)
++{
++    Stm32Otg *s = otg_create(system, 0x50000000, irq, 6, 320, 6, false);
++
++    s->wakeup = wakeup;
++    s->ahb2enr = ahb2enr;
++}
++
++/* --- an S3's registers around the core ------------------------------------ */
++
++static uint64_t s3_reg_read(void *opaque, hwaddr off, unsigned size)
++{
++    uint32_t *reg = opaque;
++
++    return reg[off / 4];
++}
++
++static Stm32Otg *s3_otg;
++
++static void s3_reg_write(void *opaque, hwaddr off, uint64_t value, unsigned size)
++{
++    Stm32Otg *s = s3_otg;
++    uint32_t *reg = opaque, was = reg[off / 4];
++
++    reg[off / 4] = value;
++    if (reg == &s->rst_en0 && (value & S3_CLK_USB) && !(was & S3_CLK_USB)) {
++        core_reset(s, true);            /* PERIP_RST_EN0's USB: the core and the wrap */
++        s->wrap = 0x001c0000u;
++    }
++    if (reg == &s->wrap && (s->wrap & S3_PULL_OVERRIDE)) {
++        if ((s->wrap & S3_DP_PULLUP) && !(was & S3_DP_PULLUP)) {
++            connected(s);
++        } else if (!(s->wrap & S3_DP_PULLUP) && (was & S3_DP_PULLUP)) {
++            s->enabled = false;
++        }
++    }
++    sof_start(s);
++    update(s);
++}
++
++static const MemoryRegionOps s3_reg_ops = {
++    .read = s3_reg_read,
++    .write = s3_reg_write,
++    .endianness = DEVICE_LITTLE_ENDIAN,
++    .valid.min_access_size = 4,
++    .valid.max_access_size = 4,
++};
++
++static void s3_reg(Stm32Otg *s, MemoryRegion *system, MemoryRegion *mr, const char *name, hwaddr at, uint32_t *reg,
++                   unsigned count)
++{
++    memory_region_init_io(mr, OBJECT(s), &s3_reg_ops, reg, name, 4 * count);
++    memory_region_add_subregion_overlap(system, at, mr, 2);
++}
++
++void esp32s3_otg_create(MemoryRegion *system, qemu_irq irq)
++{
++    Stm32Otg *s = otg_create(system, 0x60080000, irq, 7, 256, 5, true);
++
++    s3_otg = s;
++    s->wrap = 0x001c0000u;
++    s3_reg(s, system, &s->s3_wrap, "esp32s3.usb_wrap", 0x60039000, &s->wrap, 1);
++    s3_reg(s, system, &s->s3_rtc, "esp32s3.rtc_usb_conf", 0x60008120, &s->rtc_usb_conf, 1);
++    s3_reg(s, system, &s->s3_clk, "esp32s3.perip_clk_en0", 0x600c0018, &s->clk_en0, 1);
++    s3_reg(s, system, &s->s3_rst, "esp32s3.perip_rst_en0", 0x600c0020, &s->rst_en0, 1);
++    s3_reg(s, system, &s->s3_sel, "esp32s3.usb_in_sel", 0x60004154 + 4 * 58, s->in_sel, 4);
++}
++
++static char *host_get(Object *obj, Error **errp)
++{
++    return g_strdup(host_name ? host_name : "");
++}
++
++static void host_set(Object *obj, const char *value, Error **errp)
++{
++    g_free(host_name);
++    host_name = *value ? g_strdup(value) : NULL;
++}
++
++void dwc2_otg_property(ObjectClass *machine)
++{
++    object_class_property_add_str(machine, "usb-host", host_get, host_set);
++    object_class_property_set_description(machine, "usb-host",
++                                          "the chardev a scripted USB host on the OTG_FS's bus reads its "
++                                          "lines from and answers on");
++}
 diff --git a/hw/misc/esp32_ana.c b/hw/misc/esp32_ana.c
 new file mode 100644
 index 0000000..37124ac
@@ -24791,18 +24991,19 @@ index c3cf32e..cdbd67e 100644
  
  static const TypeInfo esp32_info = {
 diff --git a/hw/xtensa/esp32s3.c b/hw/xtensa/esp32s3.c
-index 5a60acf..5258b1c 100644
+index 5a60acf..4d722fb 100644
 --- a/hw/xtensa/esp32s3.c
 +++ b/hw/xtensa/esp32s3.c
-@@ -9,6 +9,7 @@
+@@ -9,6 +9,8 @@
   */
  
  #include "qemu/osdep.h"
++#include "hw/misc/dwc2_otg.h"
 +#include "hw/block/flash_fault.h"
  #include "qemu/log.h"
  #include "qemu/error-report.h"
  #include "qemu/units.h"
-@@ -22,6 +23,9 @@
+@@ -22,6 +24,9 @@
  #include "hw/misc/unimp.h"
  #include "hw/irq.h"
  #include "hw/i2c/i2c.h"
@@ -24812,7 +25013,7 @@ index 5a60acf..5258b1c 100644
  #include "hw/qdev-properties.h"
  
  #include "qemu/osdep.h"
-@@ -49,6 +53,7 @@
+@@ -49,6 +54,7 @@
  #include "hw/misc/esp32s3_cache.h"
  #include "hw/char/esp32s3_uart.h"
  #include "hw/misc/esp32s3_rng.h"
@@ -24820,7 +25021,7 @@ index 5a60acf..5258b1c 100644
  
  #include "hw/nvram/esp32s3_efuse.h"
  #include "hw/xtensa/esp32s3_clk.h"
-@@ -61,6 +66,9 @@
+@@ -61,6 +67,9 @@
  #include "hw/timer/esp32s3_timg.h"
  #include "hw/timer/esp32s3_systimer.h"
  #include "hw/gpio/esp32s3_gpio.h"
@@ -24830,7 +25031,7 @@ index 5a60acf..5258b1c 100644
  #include "hw/misc/esp32s3_xts_aes.h"
  #include "hw/misc/esp32s3_pms.h"
  #include "hw/net/can/esp32s3_twai.h"
-@@ -123,6 +131,7 @@ typedef struct Esp32s3SocState {
+@@ -123,6 +132,7 @@ typedef struct Esp32s3SocState {
      Esp32s3IntMatrixState intmatrix;
      ESP32S3UARTState uart[ESP32S3_UART_COUNT];
      ESP32S3GPIOState gpio;
@@ -24838,7 +25039,7 @@ index 5a60acf..5258b1c 100644
      Esp32s3RngState rng;
      Esp32S3TWAIState twai;
  
-@@ -194,6 +203,19 @@ static void esp32s3_dig_reset(void *opaque, int n, int level)
+@@ -194,6 +204,19 @@ static void esp32s3_dig_reset(void *opaque, int n, int level)
      }
  }
  
@@ -24858,7 +25059,7 @@ index 5a60acf..5258b1c 100644
  /*
   * Hold a core while RTC_CNTL stalls it, or while it waits out a reset by the
   * other core (below). The stall is RTC state: resetting the core does not
-@@ -422,6 +444,9 @@ struct Esp32s3MachineState {
+@@ -422,6 +445,9 @@ struct Esp32s3MachineState {
  
      Esp32s3SocState esp32s3;
      DeviceState *flash_dev;
@@ -24868,7 +25069,7 @@ index 5a60acf..5258b1c 100644
  };
  #define TYPE_ESP32S3_MACHINE MACHINE_TYPE_NAME("esp32s3")
  
-@@ -453,6 +478,24 @@ static void esp32s3_init_openeth(Esp32s3SocState *ms)
+@@ -453,6 +479,24 @@ static void esp32s3_init_openeth(Esp32s3SocState *ms)
  }
  
  
@@ -24893,7 +25094,7 @@ index 5a60acf..5258b1c 100644
  static void esp32s3_soc_realize(DeviceState *dev, Error **errp)
  {
      Esp32s3SocState *s = ESP32S3_SOC(dev);
-@@ -493,6 +536,9 @@ static void esp32s3_soc_realize(DeviceState *dev, Error **errp)
+@@ -493,6 +537,9 @@ static void esp32s3_soc_realize(DeviceState *dev, Error **errp)
      memory_region_init_ram(rtcfast, NULL, "esp32s3.rtcfast",
                             memmap[ESP32S3_MEMREGION_RTCFAST].size, &error_fatal);
      memory_region_add_subregion(sys_mem, memmap[ESP32S3_MEMREGION_RTCFAST].base, rtcfast);
@@ -24903,7 +25104,7 @@ index 5a60acf..5258b1c 100644
  
      for (int i = 0; i < ms->smp.cpus; ++i) {
          qdev_realize(DEVICE(&s->cpu[i]), NULL, &error_fatal);
-@@ -509,6 +555,7 @@ static void esp32s3_soc_realize(DeviceState *dev, Error **errp)
+@@ -509,6 +556,7 @@ static void esp32s3_soc_realize(DeviceState *dev, Error **errp)
  
      qdev_realize(DEVICE(&s->rtc_cntl), &s->rtc_bus, &error_fatal);
      esp32s3_soc_add_periph_device(sys_mem, &s->rtc_cntl, DR_REG_RTCCNTL_BASE);
@@ -24911,7 +25112,7 @@ index 5a60acf..5258b1c 100644
  
      qdev_connect_gpio_out_named(DEVICE(&s->rtc_cntl), ESP32S3_RTC_DIG_RESET_GPIO, 0,
                                  qdev_get_gpio_in_named(dev, ESP32S3_RTC_DIG_RESET_GPIO, 0));
-@@ -661,6 +708,7 @@ static void esp32s3_soc_init(Object *obj)
+@@ -661,6 +709,7 @@ static void esp32s3_soc_init(Object *obj)
  
      qdev_init_gpio_in_named(DEVICE(s), esp32s3_dig_reset,  ESP32S3_RTC_DIG_RESET_GPIO, 1);
      qdev_init_gpio_in_named(DEVICE(s), esp32s3_cpu_reset,  ESP32S3_RTC_CPU_RESET_GPIO, ESP32S3_CPU_COUNT);
@@ -24919,7 +25120,7 @@ index 5a60acf..5258b1c 100644
      qdev_init_gpio_in_named(DEVICE(s), esp32s3_cpu_stall,  ESP32S3_RTC_CPU_STALL_GPIO, ESP32S3_CPU_COUNT);
      qdev_init_gpio_in_named(DEVICE(s), esp32s3_clk_update, ESP32S3_RTC_CLK_UPDATE_GPIO, 1);
  
-@@ -716,6 +764,95 @@ static void esp32s3_soc_add_unimp_device(MemoryRegion *dest, const char* name, h
+@@ -716,6 +765,95 @@ static void esp32s3_soc_add_unimp_device(MemoryRegion *dest, const char* name, h
      g_free(name_apb);
  }
  
@@ -25015,7 +25216,7 @@ index 5a60acf..5258b1c 100644
  static void esp32s3_machine_init(MachineState *machine)
  {
      DriveInfo *dinfo = drive_get(IF_MTD, 0, 0);
-@@ -756,6 +893,7 @@ static void esp32s3_machine_init(MachineState *machine)
+@@ -756,6 +894,7 @@ static void esp32s3_machine_init(MachineState *machine)
      object_initialize_child(OBJECT(ss), "efuse", &ss->efuse, TYPE_ESP32S3_EFUSE);
      object_initialize_child(OBJECT(ss), "jtag", &ss->jtag, TYPE_ESP32C3_JTAG);
      object_initialize_child(OBJECT(ss), "gpio", &ss->gpio, TYPE_ESP32S3_GPIO);
@@ -25023,7 +25224,7 @@ index 5a60acf..5258b1c 100644
      object_initialize_child(OBJECT(ss), "rng", &ss->rng, TYPE_ESP32S3_RNG);
  
      object_initialize_child(OBJECT(ss), "clock", &ss->clock, TYPE_ESP32S3_CLOCK);
-@@ -856,6 +994,8 @@ static void esp32s3_machine_init(MachineState *machine)
+@@ -856,6 +995,8 @@ static void esp32s3_machine_init(MachineState *machine)
          /* Connect the Watchdog interrupt line to the interrupt matrix */
          qdev_connect_gpio_out_named(DEVICE(&ss->timg[0]), ESP32S3_WDT_IRQ_INTERRUPT, 0,
                                      qdev_get_gpio_in(intmatrix_dev, ETS_TG0_WDT_LEVEL_INTR_SOURCE));
@@ -25032,7 +25233,7 @@ index 5a60acf..5258b1c 100644
      }
      {
          sysbus_realize(SYS_BUS_DEVICE(&ss->timg[1]), &error_fatal);
-@@ -870,6 +1010,8 @@ static void esp32s3_machine_init(MachineState *machine)
+@@ -870,6 +1011,8 @@ static void esp32s3_machine_init(MachineState *machine)
          /* Connect the Watchdog interrupt line to the interrupt matrix */
          qdev_connect_gpio_out_named(DEVICE(&ss->timg[1]), ESP32S3_WDT_IRQ_INTERRUPT, 0,
                                      qdev_get_gpio_in(intmatrix_dev, ETS_TG1_WDT_LEVEL_INTR_SOURCE));
@@ -25041,7 +25242,7 @@ index 5a60acf..5258b1c 100644
      }
  
      /* System timer */
-@@ -884,16 +1026,121 @@ static void esp32s3_machine_init(MachineState *machine)
+@@ -884,16 +1027,121 @@ static void esp32s3_machine_init(MachineState *machine)
      }
  
  
@@ -25165,7 +25366,7 @@ index 5a60acf..5258b1c 100644
  
      }
  
-@@ -1003,6 +1250,10 @@ static void esp32s3_machine_init(MachineState *machine)
+@@ -1003,6 +1251,14 @@ static void esp32s3_machine_init(MachineState *machine)
      esp32s3_soc_add_unimp_device(sys_mem, "esp32s3.iomux", DR_REG_IO_MUX_BASE, 0x2000);
  
      
@@ -25173,13 +25374,18 @@ index 5a60acf..5258b1c 100644
 +        esp32s3_machine_init_lora(ms, ss);
 +    }
 +
++    /* The USB OTG, a DWC2 core in device mode (hw/misc/dwc2_otg.c), and its
++     * scripted host where usb-host names a chardev. */
++    esp32s3_otg_create(sys_mem, qdev_get_gpio_in(DEVICE(&ss->intmatrix), ETS_USB_INTR_SOURCE));
++
      esp32s3_machine_init_sd(ss);
  
      /* Need MMU initialized prior to ELF loading,
-@@ -1114,6 +1365,15 @@ static void esp32s3_machine_class_init(ObjectClass *oc, void *data)
+@@ -1114,6 +1370,16 @@ static void esp32s3_machine_class_init(ObjectClass *oc, void *data)
      mc->default_cpus = 2;
      mc->default_ram_size = 0;
      mc->fixup_ram_size = esp32s3_fixup_ram_size;
++    dwc2_otg_property(oc);
 +    object_class_property_add_str(oc, "lora", esp32s3_get_lora, esp32s3_set_lora);
 +    object_class_property_set_description(oc, "lora",
 +        "a chardev for a LoRa radio on SPI2, its air");
@@ -26895,10 +27101,10 @@ index 0000000..8d37dbb
 +
 +DEFINE_MACHINE("esp8266", esp8266_machine_init)
 diff --git a/hw/xtensa/meson.build b/hw/xtensa/meson.build
-index c1deccb..366252b 100644
+index c1deccb..61e4d66 100644
 --- a/hw/xtensa/meson.build
 +++ b/hw/xtensa/meson.build
-@@ -7,7 +7,7 @@ xtensa_ss.add(files(
+@@ -7,11 +7,12 @@ xtensa_ss.add(files(
  xtensa_ss.add(when: 'CONFIG_XTENSA_SIM', if_true: files('sim.c'))
  xtensa_ss.add(when: 'CONFIG_XTENSA_VIRT', if_true: files('virt.c'))
  xtensa_ss.add(when: 'CONFIG_XTENSA_XTFPGA', if_true: files('xtfpga.c'))
@@ -26907,6 +27113,11 @@ index c1deccb..366252b 100644
  xtensa_ss.add(when: 'CONFIG_XTENSA_ESP32S3', if_true: files(
    'esp32s3_clk.c',
    'esp32s3_intc.c',
+   'esp32s3.c',
++  '../misc/dwc2_otg.c',
+ ))
+ 
+ hw_arch += {'xtensa': xtensa_ss}
 diff --git a/include/hw/arm/stm32_flash.h b/include/hw/arm/stm32_flash.h
 new file mode 100644
 index 0000000..12b01ea
@@ -26935,10 +27146,10 @@ index 0000000..12b01ea
 +void stm32_flash_create(MemoryRegion *system, uint32_t size, bool l4, qemu_irq irq, qemu_irq nmi);
 diff --git a/include/hw/arm/stm32_parts.h b/include/hw/arm/stm32_parts.h
 new file mode 100644
-index 0000000..f82d4ed
+index 0000000..f4ea77a
 --- /dev/null
 +++ b/include/hw/arm/stm32_parts.h
-@@ -0,0 +1,55 @@
+@@ -0,0 +1,46 @@
 +/*
 + * stm32_parts.h -- what qemu's STM32F100 and STM32L4x5 leave out and a
 + * firmware waits for, for hull: the general and basic timers, the independent
@@ -26985,15 +27196,6 @@ index 0000000..f82d4ed
 + * kept, a shutdown's end a brown-out reset's in the RCC's `csr`. */
 +void stm32l4_rtc_pwr_create(MemoryRegion *system, qemu_irq alarm, qemu_irq wakeup, MemoryRegion *sram1,
 +                            MemoryRegion *sram2, uint32_t *csr, SysTickState *systick);
-+
-+/* The L4's USB OTG_FS at 0x50000000 in device mode (RM0351 section 47,
-+ * hw/arm/stm32_otg.c): `irq` its interrupt, `wakeup` EXTI line 17, clocked by
-+ * bit 12 of `ahb2enr`; its host, where the machine's usb-host names a chardev,
-+ * a script of lines on it. */
-+void stm32l4_otg_fs_create(MemoryRegion *system, qemu_irq irq, qemu_irq wakeup, uint32_t *ahb2enr);
-+
-+/* The machine's property "usb-host": that chardev's name. */
-+void stm32_otg_property(ObjectClass *machine);
 diff --git a/include/hw/block/flash_busy.h b/include/hw/block/flash_busy.h
 new file mode 100644
 index 0000000..86c9d4c
@@ -27443,6 +27645,35 @@ index 0000000..a708f0d
 +    bool addressed;     /* a device has answered and the bus is held */
 +    uint32_t regs[ESP_I2C_V2_REGS];
 +};
+diff --git a/include/hw/misc/dwc2_otg.h b/include/hw/misc/dwc2_otg.h
+new file mode 100644
+index 0000000..92058a7
+--- /dev/null
++++ b/include/hw/misc/dwc2_otg.h
+@@ -0,0 +1,23 @@
++/*
++ * dwc2_otg.h -- a Synopsys DWC2 USB OTG core in device mode, for hull
++ * (hw/misc/dwc2_otg.c): the STM32L4's OTG_FS and the ESP32-S3's USB OTG,
++ * each with a scripted host where the machine's usb-host names a chardev.
++ *
++ * This code is licensed under the GPL version 2 or later, as QEMU's is.
++ */
++#pragma once
++
++#include "exec/memory.h"
++#include "hw/irq.h"
++
++/* The L4's OTG_FS at 0x50000000 (RM0351 section 47): `irq` its interrupt,
++ * `wakeup` EXTI line 17, clocked by bit 12 of `ahb2enr`. */
++void stm32l4_otg_fs_create(MemoryRegion *system, qemu_irq irq, qemu_irq wakeup, uint32_t *ahb2enr);
++
++/* The S3's USB OTG at 0x60080000, `irq` its interrupt source 38, with the
++ * registers of its PHY, clock and session around it that qemu's S3 lacks. */
++void esp32s3_otg_create(MemoryRegion *system, qemu_irq irq);
++
++/* The machine's property "usb-host": the chardev a scripted host on the
++ * core's bus reads its lines from and answers on. */
++void dwc2_otg_property(ObjectClass *machine);
 diff --git a/include/hw/misc/esp32_ana.h b/include/hw/misc/esp32_ana.h
 new file mode 100644
 index 0000000..47d4a6a

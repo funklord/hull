@@ -335,19 +335,23 @@ lowpower() {
 	fi
 }
 
-# usb_device: an STM32L475's USB OTG_FS (test/board/usb_l4.c) enumerated by
+# usb_device MACHINE FIRMWARE NAME [LINE]: a DWC2 USB device, an STM32L475's
+# OTG_FS or an ESP32-S3's USB OTG (test/board/usb_dwc2.c), enumerated by
 # the scripted host of (usb host), a line each by `hull exec ID -- usb`:
 # its device descriptor, SET_ADDRESS from the status stage on, the
 # configuration, a bulk packet said back in capitals with its data toggles,
-# a STALL, a wrong address unanswered, VBUS lost and found, and suspend.
+# a STALL, a wrong address unanswered, VBUS lost and found, a reset, suspend
+# with the PHY clock stopped by the firmware, resume and a request after it;
+# and LINE, one more its firmware must say.
 usb_device() {
-	cp "${FLASH_FW:?}/usb_l4.elf" "$root/usb.fw"
-	printf '(machine (source "image:./usb.fw") (backend pc) (hostname "usbl4") (tuning (pc (machine b-l475e-iot01a) (icount 3) (usb host))))\n' > "$root/usb.conf"
+	cp "$2" "$root/$3.fw"
+	printf '(machine (source "image:./%s.fw") (backend pc) (hostname "%s") (tuning (pc (machine %s) (icount 3) (usb host))))\n' \
+		"$3" "$3" "$1" > "$root/$3.conf"
 	(cd "$root" && XDG_RUNTIME_DIR=$root/run-lora HULL_ESP_LORA_QEMU=$LORA_QEMU \
-		exec timeout -k 2 120 "$hull" run -f "$root/usb.conf" > "$root/usb.out" 2>&1) &
+		exec timeout -k 2 120 "$hull" run -f "$root/$3.conf" > "$root/$3.out" 2>&1) &
 	runner=$!
 	tries=0
-	until grep -aq '^ready' "$root/usb.out" 2> /dev/null || [ "$tries" -ge 60 ]; do
+	until grep -aq '^ready' "$root/$3.out" 2> /dev/null || [ "$tries" -ge 60 ]; do
 		tries=$((tries + 1))
 		sleep 0.5
 	done
@@ -356,7 +360,7 @@ usb_device() {
 	while IFS='|' read -r line want; do
 		[ -n "$line" ] || continue
 		# shellcheck disable=SC2086 # the line's words are the command's
-		got=$(XDG_RUNTIME_DIR=$root/run-lora timeout 30 "$hull" exec usbl4 -- usb $line < /dev/null 2>&1)
+		got=$(XDG_RUNTIME_DIR=$root/run-lora timeout 30 "$hull" exec "$3" -- usb $line < /dev/null 2>&1)
 		said="$said
 usb $line -> $got"
 		printf '%s\n' "$got" | grep -Eqx "$want" || { said="$said   (wanted $want)"; break; }
@@ -390,21 +394,29 @@ address 9|ok
 setup 8008000000000100|timeout
 address 5|ok
 vbus 0|ok
-setup 8008000000000100|absent no VBUS [(]vbus 0[)]
+setup 8008000000000100|absent no .*vbus 0[)]
 vbus 1|ok
+reset|ok
+setup 0005050000000000|ack
+in 0|data1 ?
 suspend|ok
+status|attached 1 enabled 1 address 5 vbus 1 suspended 1 frame [0-9]+
+resume|ok
+setup 8008000000000100|ack
+in 0|data1 00
+out 0|ack
 LINES
 	sleep 1
-	XDG_RUNTIME_DIR=$root/run-lora timeout 30 "$hull" stop usbl4 > /dev/null 2>&1
+	XDG_RUNTIME_DIR=$root/run-lora timeout 30 "$hull" stop "$3" > /dev/null 2>&1
 	wait "$runner"
 	cases=$((cases + 1))
-	out=$(tr -d '\r' < "$root/usb.out")
-	printf '%s\n' "$said" | grep -q 'usb suspend -> ok$' ||
-		fail "an L475's USB device was not enumerated by its scripted host" "$said
+	out=$(tr -d '\r' < "$root/$3.out")
+	printf '%s\n' "$said" | grep -q 'usb out 0 -> ack$' ||
+		fail "the $1's USB device was not enumerated by its scripted host" "$said
 $out"
 	cases=$((cases + 1))
-	for line in ready reset 'address 05' 'configured 01' 'echo 05' 'session 00' 'session 01' suspend; do
-		printf '%s\n' "$out" | grep -q "^$line\$" || { fail "an L475's USB device: no \`$line' from its firmware" "$out"; break; }
+	for line in ready reset 'address 05' 'configured 01' 'echo 05' 'session 00' 'session 01' suspend resume ${4:+"$4"}; do
+		printf '%s\n' "$out" | grep -q "^$line\$" || { fail "the $1's USB device: no \`$line' from its firmware" "$out"; break; }
 	done
 }
 
@@ -1029,6 +1041,8 @@ if [ -n "${LORA_FW:-}" ] && [ -n "${LORA_QEMU:-}" ] && [ -n "${esp:-}" ] && [ -L
 	out=$(cd "$root" && timeout 30 "$hull" run -f "$root/noqemu.conf" 2>&1)
 	printf '%s\n' "$out" | grep -q 'make esp-qemu-lora' ||
 		fail "a radio with no qemu built for it was not refused naming the build" "$out"
+	# An S3's USB OTG, the same DWC2 core, by its PHY, matrix and wrap.
+	usb_device esp32-s3-devkitc-1 "$LORA_FW/usb-s3.flash" usbs3 'irq 01'
 else
 	printf 'board: no LoRa tried: no xtensa-esp32-elf-gcc, no make esp-qemu-lora, or no ESP32 fetched\n'
 fi
@@ -2340,7 +2354,7 @@ if [ -n "${FLASH_FW:-}" ] && [ -x "$(dirname "${LORA_QEMU:-/none/none}")/qemu-sy
 	f1_i2c
 	lowpower standby
 	lowpower shutdown
-	usb_device
+	usb_device b-l475e-iot01a "$FLASH_FW/usb_l4.elf" usbl4 'uid 1f'
 else
 	printf 'board: no STM32 flash tried: no clang and lld, or no qemu-system-aarch64 of make esp-qemu-lora\n'
 fi

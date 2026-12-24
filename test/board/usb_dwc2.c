@@ -1,20 +1,40 @@
 /*
- * usb_l4.c -- a USB device on an STM32L475's OTG_FS (B-L475E-IOT01A), under a
- * pc machine of hull's with (usb host) (test/board_test.sh): the core set up
- * as RM0351 47.16 has it, VBUS sensed, then a device of one configuration
- * whose bulk endpoint 1 says back each packet it is sent in capitals, all on
- * the OTG_FS's interrupt, IRQ 67. On USART1, a line each:
+ * usb_dwc2.c -- a USB device on a DWC2 core, under a pc machine of hull's with
+ * (usb host) (test/board_test.sh): an STM32L475's OTG_FS (B-L475E-IOT01A),
+ * or built with S3 an ESP32-S3's USB OTG. The core set up as RM0351 47.16
+ * has it, VBUS sensed, then a device of one configuration whose bulk
+ * endpoint 1 says back each packet it is sent in capitals. On the L4 all on
+ * the OTG_FS's interrupt, IRQ 67; on the S3 polled, its PHY taken from the
+ * USB Serial/JTAG as ESP-IDF's usb_phy.c does, BVALID from GPIO 4 as a
+ * board's VBUS divider would give it, and interrupt source 38 mapped to CPU
+ * interrupt 13, which is looked at, not taken: "irq 01" once it is pending
+ * with the core's. On USART1 (UART0 on the S3), a line each:
  *   ready            the pull-up on
  *   reset            a bus reset
  *   address N        SET_ADDRESS taken, in hex
  *   configured N     SET_CONFIGURATION taken
  *   echo N           bytes of a packet said back
- *   suspend          the bus idle 3 ms
+ *   suspend          the bus idle 3 ms, the PHY clock stopped (STPPCLK)
+ *   resume           resumed, the PHY clock running again
+ *   uid N            on the L4, the first byte of its unique ID
  *   session N        VBUS lost (0) or found (1)
  */
 #include <stdint.h>
 
 #define REG(address) (*(volatile uint32_t *)(address))
+#ifdef S3
+#define UART_FIFO    REG(0x60000000u)
+#define UART_STATUS  REG(0x6000001cu)
+#define CLK_EN0      REG(0x600c0018u)
+#define RST_EN0      REG(0x600c0020u)
+#define RTC_USB_CONF REG(0x60008120u)
+#define WRAP         REG(0x60039000u)
+#define IN_SEL(n)    REG(0x60004154u + 4u * (n))
+#define INT_MAP_USB  REG(0x600c2098u)
+#define OTG          0x60080000u
+#else
+#define OTG       0x50000000u
+#endif
 #define USART_CR1 REG(0x40013800u)
 #define USART_ISR REG(0x4001381cu)
 #define USART_TDR REG(0x40013828u)
@@ -24,7 +44,6 @@
 #define SYST_RVR  REG(0xe000e014u)
 #define SYST_CVR  REG(0xe000e018u)
 
-#define OTG       0x50000000u
 #define GOTGINT   REG(OTG + 0x004u)
 #define GAHBCFG   REG(OTG + 0x008u)
 #define GUSBCFG   REG(OTG + 0x00cu)
@@ -38,6 +57,7 @@
 #define DIEPTXF1  REG(OTG + 0x104u)
 #define DCFG      REG(OTG + 0x800u)
 #define DCTL      REG(OTG + 0x804u)
+#define PCGCCTL   REG(OTG + 0xe00u)
 #define DIEPMSK   REG(OTG + 0x810u)
 #define DOEPMSK   REG(OTG + 0x814u)
 #define DAINT     REG(OTG + 0x818u)
@@ -75,9 +95,15 @@ static uint32_t configured;
 
 static void put(char c)
 {
+#ifdef S3
+	while (((UART_STATUS >> 16) & 0xffu) >= 100u)
+		;
+	UART_FIFO = (uint8_t)c;
+#else
 	while (!(USART_ISR & (1u << 7)))
 		;
 	USART_TDR = (uint8_t)c;
+#endif
 }
 
 static void say(const char *text, int value, uint32_t number)
@@ -187,6 +213,7 @@ void otg_fs(void)
 
 	if (pending & (1u << 12)) {                     /* USBRST */
 		GINTSTS = 1u << 12;
+		PCGCCTL &= ~1u;
 		DCFG &= ~(0x7fu << 4);
 		configured = 0;
 		DOEPMSK = 1u << 0 | 1u << 3;            /* XFRC, STUP */
@@ -203,9 +230,15 @@ void otg_fs(void)
 		GINTSTS = 1u << 13;
 		DIEPCTL(0) = 0;
 	}
-	if (pending & (1u << 11)) {                     /* USBSUSP */
+	if (pending & (1u << 11)) {                     /* USBSUSP: the PHY clock stopped */
 		GINTSTS = 1u << 11 | 1u << 10;
+		PCGCCTL |= 1u;
 		say("suspend", 0, 0);
+	}
+	if (pending & (1u << 31)) {                     /* WKUPINT: running again */
+		GINTSTS = 1u << 31;
+		PCGCCTL &= ~1u;
+		say("resume", 0, 0);
 	}
 	if (pending & (1u << 30)) {                     /* SRQINT: a session */
 		GINTSTS = 1u << 30;
@@ -254,17 +287,58 @@ void otg_fs(void)
 	}
 }
 
+#ifdef S3
+static uint32_t cycles(void)
+{
+	uint32_t count;
+
+	__asm__ volatile("rsr %0, ccount" : "=r"(count));
+	return count;
+}
+
+static uint32_t pending_interrupts(void)
+{
+	uint32_t pending;
+
+	__asm__ volatile("rsr %0, interrupt" : "=r"(pending));
+	return pending;
+}
+#endif
+
 int main(void)
 {
 	configured = 0;
 	data_length = 0;
+#ifdef S3
+	CLK_EN0 |= 1u << 23;                             /* the core's clock, then its reset */
+	RST_EN0 |= 1u << 23;
+	RST_EN0 &= ~(1u << 23);
+	WRAP = (WRAP & ~(1u << 2 | 0xfu << 13)) | 1u << 12; /* the internal PHY, every pull held off */
+	RTC_USB_CONF |= 1u << 19 | 1u << 20;             /* the PHY from the USB Serial/JTAG */
+	WRAP |= 1u << 18;                                /* its pads */
+	IN_SEL(58) = 0x38u | 1u << 7;                    /* IDDIG 1, AVALID 0, BVALID and VBUSVALID GPIO 4 */
+	IN_SEL(59) = 0x3cu | 1u << 7;
+	IN_SEL(60) = 4u | 1u << 7;
+	IN_SEL(61) = 4u | 1u << 7;
+	INT_MAP_USB = 13u;
+#else
 	USART_CR1 = 1u << 3 | 1u;
 	AHB2ENR |= 1u << 12;                             /* OTGFSEN */
+#endif
 	while (!(GRSTCTL & (1u << 31)))                  /* AHBIDL, then the core reset */
 		;
 	GRSTCTL = 1u;
 	while (GRSTCTL & 1u)
 		;
+#ifdef S3
+	GUSBCFG = 1u << 30 | 6u << 10 | 1u << 6;         /* FDMOD, TRDT, PHYSEL */
+	{
+		const uint32_t start = cycles();             /* 25 ms at 80 MHz */
+
+		while (cycles() - start < 2000000u)
+			;
+	}
+#else
 	GCCFG = 1u << 16 | 1u << 21;                     /* PWRDWN off: the transceiver; VBDEN */
 	GUSBCFG = 1u << 30 | 6u << 10 | 1u << 6;         /* FDMOD, TRDT, PHYSEL */
 	SYST_RVR = 0xffffffu;                            /* 25 ms of the 4 MHz MSI, by SysTick */
@@ -276,16 +350,44 @@ int main(void)
 		while (((start - SYST_CVR) & 0xffffffu) < 100000u)
 			;
 	}
+#endif
 	DCFG = (DCFG & ~3u) | 3u;                        /* full speed */
-	GINTMSK = 1u << 2 | 1u << 4 | 1u << 11 | 1u << 12 | 1u << 13 | 1u << 18 | 1u << 19 | 1u << 30;
+	GINTMSK = 1u << 2 | 1u << 4 | 1u << 11 | 1u << 12 | 1u << 13 | 1u << 18 | 1u << 19 | 1u << 30 | 1u << 31;
 	GAHBCFG = 1u;
+#ifdef S3
+	DCTL &= ~2u;
+	WRAP |= 1u << 13;                                /* D+'s pull-up on */
+	say("ready", 0, 0);
+	{
+		int said_irq = 0;
+
+		for (;;) {
+			if (!said_irq && (GINTSTS & GINTMSK) && (pending_interrupts() & 1u << 13)) {
+				say("irq", 1, 1);
+				said_irq = 1;
+			}
+			if (GINTSTS & GINTMSK)
+				otg_fs();
+		}
+	}
+#else
+	say("uid", 1, REG(0x1fff7590u) & 0xffu);
 	NVIC_ISER2 = 1u << (67 - 64);
 	DCTL &= ~2u;                                     /* the pull-up on */
 	say("ready", 0, 0);
 	for (;;)
 		;
+#endif
 }
 
+#ifdef S3
+void start(void);
+
+void start(void)
+{
+	(void)main();
+}
+#else
 void reset(void)
 {
 	(void)main();
@@ -294,3 +396,4 @@ void reset(void)
 __attribute__((section(".vectors"), used)) static void (*const vectors[16 + 68])(void) = {
 	[0] = (void (*)(void))0x20001000u, [1] = reset, [16 + 67] = otg_fs,
 };
+#endif
