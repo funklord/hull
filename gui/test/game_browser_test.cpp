@@ -17,10 +17,12 @@
 #include <QDir>
 #include <QElapsedTimer>
 #include <QFile>
+#include <QKeyEvent>
 #include <QLabel>
 #include <QLineEdit>
 #include <QPushButton>
 #include <QThread>
+#include <QTreeView>
 
 #include <cstdio>
 
@@ -262,6 +264,20 @@ int main(int argc, char **argv)
 
 		search->setText(QStringLiteral("hero"));
 		check(library.shown() == 2, "a search by title", QString::number(library.shown()));
+		/* Down in the search goes into the list, to a row it found,
+		 * where no row was current: by Qt it did nothing in a field. */
+		library.show();
+		auto *rows = library.findChild<QTreeView *>();
+		QKeyEvent down(QEvent::KeyPress, Qt::Key_Down, Qt::NoModifier);
+
+		if (rows != nullptr)
+			rows->setCurrentIndex(QModelIndex());
+		QApplication::sendEvent(search, &down);
+		check(rows != nullptr && rows->currentIndex().isValid() &&
+		          rows->currentIndex().data().toString().contains(QStringLiteral("Hero")),
+		      "Down in the search goes to a row found",
+		      rows != nullptr ? rows->currentIndex().data().toString() : QString());
+		library.hide();
 		search->clear();
 		auto *consoles = library.findChild<QComboBox *>(QStringLiteral("console"));
 
@@ -287,6 +303,24 @@ int main(int argc, char **argv)
 		      "Choose takes the game selected", library.chosen());
 		check(game_browser::recent_folders().value(0) == games + QStringLiteral("/more"),
 		      "its folder kept, first of the recent ones", game_browser::recent_folders().join(QLatin1Char(' ')));
+	}
+
+	{
+		/* Return in the search chooses what it found, by the search
+		 * rather than the default button it had reached. */
+		game_browser library(games);
+
+		wait_for([&library]() { return library.loaded(); }, 5000);
+		library.show();
+		auto *search = library.findChild<QLineEdit *>(QStringLiteral("search"));
+
+		search->setText(QStringLiteral("zipped"));
+		QKeyEvent enter(QEvent::KeyPress, Qt::Key_Return, Qt::NoModifier);
+
+		QApplication::sendEvent(search, &enter);
+		check(library.result() == QDialog::Accepted &&
+		          library.chosen() == games + QStringLiteral("/zipped.zip"),
+		      "Return in the search chooses the game found", library.chosen());
 	}
 
 	/* --- New for a game ----------------------------------------------------- */

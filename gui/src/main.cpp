@@ -20,7 +20,7 @@
 #include <string.h>
 #include <unistd.h>
 
-#include <qtkit/qtkit_plain.h>
+#include <qtkit/qtkit_start.h>
 #include <qtkit/qtkit_theme.h>
 
 #include "askpass.h"
@@ -124,10 +124,13 @@ int main(int argc, char **argv)
 	/* Whether qtty draws the window: offscreen alone does not say, as
 	 * --picture draws on it too. Read by what a cell cannot show. */
 	application.setProperty("hull_tui", tui);
-	/* A machine, file or host called "<b>..." is shown as named, not as
-	 * markup: labels plain unless they say otherwise, which the game
-	 * browser's details do, and tooltips as written. */
-	qtkit_show_words_as_written(application);
+	/* Every mend qtkit has for a whole program, and those it gains with
+	 * an update: among them a machine, file or host called "<b>..."
+	 * shown as named, not as markup -- labels plain unless they say
+	 * otherwise, which the game browser's details do, and tooltips as
+	 * written. hull-gui does none of them its own way: no list has a
+	 * scroller of its own. */
+	qtkit_start(application);
 
 	QCommandLineParser parser;
 	parser.setApplicationDescription(

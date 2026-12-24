@@ -28,6 +28,8 @@
 #include <QTreeView>
 #include <QVBoxLayout>
 
+#include <qtkit/qtkit_list.h>
+
 #include "icons.h"
 
 namespace {
@@ -320,11 +322,11 @@ game_browser::game_browser(const QString &folder_given, game_info::kind_t only, 
 		say_count();
 		selected();
 	});
-	/* Enter in the search: the list, its first row chosen. */
-	connect(search, &QLineEdit::returnPressed, this, [this]() {
-		list->setFocus();
-		if (!current_row().isValid() && filter->rowCount() > 0)
-			list->setCurrentIndex(filter->index(0, 0));
+	/* Down in the search goes into the list, to the row chosen or the
+	 * first found; Return chooses that row, a game or a folder. */
+	qtkit_find_by_keys(search, list, [this](const QModelIndex &row) {
+		list->setCurrentIndex(row);
+		accept();
 	});
 	connect(console, &QComboBox::currentIndexChanged, this, [this]() {
 		filter->set(search->text(), console->currentData().toInt());

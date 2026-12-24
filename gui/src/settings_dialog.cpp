@@ -25,6 +25,8 @@
 #include <QTabWidget>
 #include <QVBoxLayout>
 
+#include <qtkit/qtkit_fit.h>
+
 #include "boards.h"
 #include "spec.h"
 #include "game_browser.h"
@@ -65,7 +67,9 @@ settings_dialog::settings_dialog(const QString &file_path, bool pc, const QStrin
 
 	auto *layout = new QVBoxLayout(this);
 
-	pages = new QTabWidget;
+	/* Asks the page in front alone for its height at a width, where
+	 * QTabWidget asked every page, hidden ones too, at each switch. */
+	pages = new qtkit_tabs;
 	layout->addWidget(pages);
 	setLayout(layout);
 	/* VirtualBox's pages, in its order; those a machine has nothing on

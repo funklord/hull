@@ -22,6 +22,8 @@ SOURCES += game_browser_test.cpp ../src/game_browser.cpp ../src/game_info.cpp ..
            ../src/new_machine_dialog.cpp ../src/machine_list.cpp ../src/boards.cpp
 HEADERS += ../src/game_browser.h ../src/game_info.h ../src/icons.h ../src/new_machine_dialog.h \
            ../src/machine_list.h ../src/boards.h
+# qtkit, as gui.pro has it: the search keys, the tabs and the icons.
+include($$PWD/../../qtkit/qtkit.pri)
 # The boards are the spec's (boards.h), read from hull's own library.
 LIBS += $$HULL_BUILD/libhull_client.a -lz
 
