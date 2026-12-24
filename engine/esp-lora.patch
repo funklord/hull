@@ -8613,10 +8613,10 @@ index fcbee53..b328cf7 100644
  endif
 diff --git a/hw/mips/mt7628.c b/hw/mips/mt7628.c
 new file mode 100644
-index 0000000..92c8ee5
+index 0000000..920ee20
 --- /dev/null
 +++ b/hw/mips/mt7628.c
-@@ -0,0 +1,1100 @@
+@@ -0,0 +1,1105 @@
 +/*
 + * mt7628.c -- MediaTek's MT7628AN and MT7688AN, the router's SoC, as the
 + * LinkIt Smart 7688 has it, for hull: a 24KEc of 580 MHz, 128 MB, three UARTs,
@@ -9503,6 +9503,11 @@ index 0000000..92c8ee5
 +    s->sysc[0x00 / 4] = 0x3637544d; /* "MT76" */
 +    s->sysc[0x04 / 4] = 0x20203832; /* "28  " */
 +    s->sysc[0x0c / 4] = 0x00010102; /* the AN's package, version 1, ECO 2 */
++    /* The pin groups as the chip starts, by MT7628DAN's data sheet --
++     * not what a boot loader leaves -- so a program leaning on U-Boot's
++     * muxing is caught (hal9001, 2026-12-24). */
++    s->sysc[0x60 / 4] = 0x54050404;
++    s->sysc[0x64 / 4] = 0x05550555;
 +    s->sysc[0x10 / 4] = 0x00144144; /* a crystal of 40 MHz, DDR2, from the SPI flash */
 +    s->sysc[0x38 / 4] = cause;
 +    s->memc[0x0c / 4] = 0;
