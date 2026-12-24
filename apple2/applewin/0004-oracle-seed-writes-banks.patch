@@ -1,8 +1,8 @@
 diff --git a/source/CPU.cpp b/source/CPU.cpp
-index 587c6497..846632a9 100644
+index 587c6497..1fe95a99 100644
 --- a/source/CPU.cpp
 +++ b/source/CPU.cpp
-@@ -213,6 +213,26 @@ void SetIrqOnLastOpcodeCycle()
+@@ -213,6 +213,84 @@ void SetIrqOnLastOpcodeCycle()
  
  //
  
@@ -24,11 +24,87 @@ index 587c6497..846632a9 100644
 +// inside the call and go on later; nothing here changes for that.
 +__attribute__((visibility("default")))
 +void (*hull_apple2_step_hook)(unsigned short pc, unsigned long long cycle) = nullptr;
++// hull: the marks (apple2/applewin/0004), while hull-apple2 asks: a word
++// for each of the 6502's 64K addresses, kept by hull-apple2 -- its top bit
++// set once an instruction's bytes were taken from there, the next once it
++// was read, with the reading instruction's PC in the low 16. No marks, no
++// cost but the test.
++__attribute__((visibility("default"))) unsigned int *hull_apple2_marks = nullptr;
++}
++// The bytes of the instruction under way, from hull_apple2_opcode_pc: its
++// own, which it reads as operands rather than as data.
++unsigned short hull_apple2_opcode_span = 1;
++
++// The bytes of each instruction by its opcode, as AppleWin's 6502 and
++// 65C02 take them -- their switches' addressing modes, BRK's signature
++// byte counted.
++static const unsigned char hull_length_6502[256] = {
++	2, 2, 1, 2, 2, 2, 2, 2, 1, 2, 1, 2, 3, 3, 3, 3,
++	2, 2, 1, 2, 2, 2, 2, 2, 1, 3, 1, 3, 3, 3, 3, 3,
++	3, 2, 1, 2, 2, 2, 2, 2, 1, 2, 1, 2, 3, 3, 3, 3,
++	2, 2, 1, 2, 2, 2, 2, 2, 1, 3, 1, 3, 3, 3, 3, 3,
++	1, 2, 1, 2, 2, 2, 2, 2, 1, 2, 1, 2, 3, 3, 3, 3,
++	2, 2, 1, 2, 2, 2, 2, 2, 1, 3, 1, 3, 3, 3, 3, 3,
++	1, 2, 1, 2, 2, 2, 2, 2, 1, 2, 1, 2, 3, 3, 3, 3,
++	2, 2, 1, 2, 2, 2, 2, 2, 1, 3, 1, 3, 3, 3, 3, 3,
++	2, 2, 2, 2, 2, 2, 2, 2, 1, 2, 1, 2, 3, 3, 3, 3,
++	2, 2, 1, 2, 2, 2, 2, 2, 1, 3, 1, 3, 3, 3, 3, 3,
++	2, 2, 2, 2, 2, 2, 2, 2, 1, 2, 1, 2, 3, 3, 3, 3,
++	2, 2, 1, 2, 2, 2, 2, 2, 1, 3, 1, 3, 3, 3, 3, 3,
++	2, 2, 2, 2, 2, 2, 2, 2, 1, 2, 1, 2, 3, 3, 3, 3,
++	2, 2, 1, 2, 2, 2, 2, 2, 1, 3, 1, 3, 3, 3, 3, 3,
++	2, 2, 2, 2, 2, 2, 2, 2, 1, 2, 1, 2, 3, 3, 3, 3,
++	2, 2, 1, 2, 2, 2, 2, 2, 1, 3, 1, 3, 3, 3, 3, 3,
++};
++static const unsigned char hull_length_65c02[256] = {
++	2, 2, 2, 1, 2, 2, 2, 1, 1, 2, 1, 1, 3, 3, 3, 1,
++	2, 2, 2, 1, 2, 2, 2, 1, 1, 3, 1, 1, 3, 3, 3, 1,
++	3, 2, 2, 1, 2, 2, 2, 1, 1, 2, 1, 1, 3, 3, 3, 1,
++	2, 2, 2, 1, 2, 2, 2, 1, 1, 3, 1, 1, 3, 3, 3, 1,
++	1, 2, 2, 1, 2, 2, 2, 1, 1, 2, 1, 1, 3, 3, 3, 1,
++	2, 2, 2, 1, 2, 2, 2, 1, 1, 3, 1, 1, 3, 3, 3, 1,
++	1, 2, 2, 1, 2, 2, 2, 1, 1, 2, 1, 1, 3, 3, 3, 1,
++	2, 2, 2, 1, 2, 2, 2, 1, 1, 3, 1, 1, 3, 3, 3, 1,
++	2, 2, 2, 1, 2, 2, 2, 1, 1, 2, 1, 1, 3, 3, 3, 1,
++	2, 2, 2, 1, 2, 2, 2, 1, 1, 3, 1, 1, 3, 3, 3, 1,
++	2, 2, 2, 1, 2, 2, 2, 1, 1, 2, 1, 1, 3, 3, 3, 1,
++	2, 2, 2, 1, 2, 2, 2, 1, 1, 3, 1, 1, 3, 3, 3, 1,
++	2, 2, 2, 1, 2, 2, 2, 1, 1, 2, 1, 1, 3, 3, 3, 1,
++	2, 2, 2, 1, 2, 2, 2, 1, 1, 3, 1, 1, 3, 3, 3, 1,
++	2, 2, 2, 1, 2, 2, 2, 1, 1, 2, 1, 1, 3, 3, 3, 1,
++	2, 2, 2, 1, 2, 2, 2, 1, 1, 3, 1, 1, 3, 3, 3, 1,
++};
++
++static void hull_apple2_mark_code(unsigned short pc, unsigned char opcode)
++{
++	const unsigned char n = (GetMainCpu() == CPU_65C02 ? hull_length_65c02 : hull_length_6502)[opcode];
++
++	hull_apple2_opcode_span = n;
++	for (unsigned char i = 0; i < n; i++)
++		hull_apple2_marks[(unsigned short)(pc + i)] |= 0x80000000u;
 +}
 +
  #include "CPU/cpu_general.inl"
  #include "CPU/cpu_instructions.inl"
  
+@@ -370,6 +448,8 @@ static __forceinline void Fetch(BYTE& iOpcode, ULONG uExecutedCycles)
+ 	iOpcode = ((PC & 0xF000) == 0xC000)
+ 	    ? IORead[(PC>>4) & 0xFF](PC,PC,0,0,uExecutedCycles)	// Fetch opcode from I/O memory, but params are still from mem[]
+ 		: *(mem+PC);
++	if (hull_apple2_marks)
++		hull_apple2_mark_code(PC, iOpcode);
+ 
+ #ifdef USE_SPEECH_API
+ 	if ((PC == COUT1 || PC == BASICOUT) && g_Speech.IsEnabled() && !g_bFullSpeed)
+@@ -388,6 +468,8 @@ static __forceinline void Fetch_alt(BYTE& iOpcode, ULONG uExecutedCycles)
+ #endif
+ 
+ 	iOpcode = _READ_ALT(regs.pc);
++	if (hull_apple2_marks)
++		hull_apple2_mark_code(PC, iOpcode);
+ 
+ #ifdef USE_SPEECH_API
+ 	if ((PC == COUT1 || PC == BASICOUT) && g_Speech.IsEnabled() && !g_bFullSpeed)
 diff --git a/source/CPU/cpu6502.h b/source/CPU/cpu6502.h
 index d6e38945..6a64a760 100644
 --- a/source/CPU/cpu6502.h
@@ -58,11 +134,32 @@ index 5b52670d..35a0cb0c 100644
  			// Allow AppleWin debugger's single-stepping to just step the pending IRQ
  		}
 diff --git a/source/CPU/cpu_general.inl b/source/CPU/cpu_general.inl
-index b7ddd49b..b6f0a363 100644
+index b7ddd49b..56f95906 100644
 --- a/source/CPU/cpu_general.inl
 +++ b/source/CPU/cpu_general.inl
-@@ -54,10 +54,39 @@ Foundation, Inc., 59 Temple Place, Suite 330, Boston, MA  02111-1307  USA
- 			*(memshadow[_6502_STACK_PAGE]-_6502_STACK_BEGIN+((regs.sp >= _6502_STACK_END) ? (regs.sp = _6502_STACK_BEGIN) : ++regs.sp)) \
+@@ -49,15 +49,58 @@ Foundation, Inc., 59 Temple Place, Suite 330, Boston, MA  02111-1307  USA
+ // CYC(a): This can be optimised, as only certain opcodes will affect uExtraCycles
+ #define CYC(a)	 uExecutedCycles += (a)+uExtraCycles;
+ 
+-#define _POP (*(mem+((regs.sp >= _6502_STACK_END) ? (regs.sp = _6502_STACK_BEGIN) : ++regs.sp)))
++// hull: the marks' reads (apple2/applewin/0004): a byte the 6502 reads as
++// data -- not one of the instruction under way's own bytes -- marked read
++// by that instruction. Returns the address, for the stack's macros.
++extern unsigned short hull_apple2_opcode_pc;
++extern unsigned short hull_apple2_opcode_span;
++extern "C" unsigned int *hull_apple2_marks;
++static inline WORD hull_mark_read(WORD addr_)
++{
++	if (hull_apple2_marks && (WORD)(addr_ - hull_apple2_opcode_pc) >= hull_apple2_opcode_span)
++		hull_apple2_marks[addr_] = (hull_apple2_marks[addr_] & 0x80000000u) | 0x40000000u | hull_apple2_opcode_pc;
++	return addr_;
++}
++#define HULL_READ(addr_) ((void)hull_mark_read((WORD)(addr_)))
++
++#define _POP (*(mem+hull_mark_read((regs.sp >= _6502_STACK_END) ? (regs.sp = _6502_STACK_BEGIN) : ++regs.sp)))
+ #define _POP_ALT ( /*TODO: Support reads from IO & Floating bus*/\
+-			*(memshadow[_6502_STACK_PAGE]-_6502_STACK_BEGIN+((regs.sp >= _6502_STACK_END) ? (regs.sp = _6502_STACK_BEGIN) : ++regs.sp)) \
++			*(memshadow[_6502_STACK_PAGE]-_6502_STACK_BEGIN+hull_mark_read((regs.sp >= _6502_STACK_END) ? (regs.sp = _6502_STACK_BEGIN) : ++regs.sp)) \
  		)
  
 -#define _PUSH(a) *(mem+regs.sp--) = (a);									    \
@@ -102,7 +199,29 @@ index b7ddd49b..b6f0a363 100644
  			LPBYTE page = memwrite[_6502_STACK_PAGE];							\
  			if (page) {															\
  				*(page+(regs.sp & 0xFF)) = (BYTE)(a);							\
-@@ -95,6 +124,7 @@ Foundation, Inc., 59 Temple Place, Suite 330, Boston, MA  02111-1307  USA
+@@ -68,11 +111,13 @@ Foundation, Inc., 59 Temple Place, Suite 330, Boston, MA  02111-1307  USA
+ 		}
+ 
+ #define _READ(addr)	(															\
++			HULL_READ(addr),														\
+ 			((addr & 0xF000) == APPLE_IO_BEGIN)									\
+ 				? IORead[(addr>>4) & 0xFF](regs.pc,addr,0,0,uExecutedCycles)	\
+ 				: *(mem+addr)													\
+ 		)
+ #define _READ_ALT(addr) (														\
++			HULL_READ(addr),														\
+ 			(memreadPageType[addr >> 8] == MEM_Normal)							\
+ 				? *(memshadow[addr >> 8]+(addr&0xff))							\
+ 				: (memreadPageType[addr >> 8] == MEM_IORead)					\
+@@ -80,6 +125,7 @@ Foundation, Inc., 59 Temple Place, Suite 330, Boston, MA  02111-1307  USA
+ 					: MemReadFloatingBus(uExecutedCycles)						\
+ 		)
+ #define _READ_WITH_IO_F8xx(addr) (									/* GH#827 */\
++			HULL_READ(addr),														\
+ 			((addr & 0xF000) == APPLE_IO_BEGIN)									\
+ 				? IORead[(addr>>4) & 0xFF](regs.pc,addr,0,0,uExecutedCycles)	\
+ 				: (addr >= 0xF800)												\
+@@ -95,6 +141,7 @@ Foundation, Inc., 59 Temple Place, Suite 330, Boston, MA  02111-1307  USA
  
  #define _WRITE(a) {																		\
  			{																			\
@@ -110,7 +229,7 @@ index b7ddd49b..b6f0a363 100644
  				memdirty[addr >> 8] = 0xFF;												\
  				LPBYTE page = memwrite[addr >> 8];										\
  				if (page)																\
-@@ -105,6 +135,7 @@ Foundation, Inc., 59 Temple Place, Suite 330, Boston, MA  02111-1307  USA
+@@ -105,6 +152,7 @@ Foundation, Inc., 59 Temple Place, Suite 330, Boston, MA  02111-1307  USA
  		}
  #define _WRITE_ALT(a) {																	\
  			{																			\
@@ -118,7 +237,7 @@ index b7ddd49b..b6f0a363 100644
  				memdirty[addr >> 8] = 0xFF;												\
  				LPBYTE page = memwrite[addr >> 8];										\
  				if (page) {																\
-@@ -117,6 +148,7 @@ Foundation, Inc., 59 Temple Place, Suite 330, Boston, MA  02111-1307  USA
+@@ -117,6 +165,7 @@ Foundation, Inc., 59 Temple Place, Suite 330, Boston, MA  02111-1307  USA
  			}																			\
  		}
  #define _WRITE_WITH_IO_F8xx(a) {											/* GH#827 */\
@@ -126,6 +245,58 @@ index b7ddd49b..b6f0a363 100644
  			if (addr >= 0xF800)															\
  				IO_F8xx(regs.pc,addr,1,(BYTE)(a),uExecutedCycles);						\
  			else {																		\
+@@ -168,7 +217,8 @@ Foundation, Inc., 59 Temple Place, Suite 330, Boston, MA  02111-1307  USA
+ 		addr = READ_WORD_ALT(regs.pc);							\
+ 		regs.pc += 2;
+ 
+-#define _IABSX	addr = *(LPWORD)(mem+(*(LPWORD)(mem+regs.pc))+(WORD)regs.x); regs.pc += 2;
++#define _IABSX	HULL_READ(*(LPWORD)(mem+regs.pc)+(WORD)regs.x); HULL_READ(*(LPWORD)(mem+regs.pc)+(WORD)regs.x+1);	\
++		addr = *(LPWORD)(mem+(*(LPWORD)(mem+regs.pc))+(WORD)regs.x); regs.pc += 2;
+ #define _IABSX_ALT												\
+ 		base = READ_WORD_ALT(regs.pc) + (WORD)regs.x;			\
+ 		addr = READ_WORD_ALT(base);								\
+@@ -198,6 +248,7 @@ Foundation, Inc., 59 Temple Place, Suite 330, Boston, MA  02111-1307  USA
+ 
+ // TODO Optimization Note (just for IABSCMOS): uExtraCycles = ((base & 0xFF) + 1) >> 8;
+ #define _IABS_CMOS	base = *(LPWORD)(mem+regs.pc);				\
++		 HULL_READ(base); HULL_READ(base+1);					\
+ 		 addr = *(LPWORD)(mem+base);							\
+ 		 if ((base & 0xFF) == 0xFF) uExtraCycles=1;				\
+ 		 regs.pc += 2;
+@@ -208,6 +259,7 @@ Foundation, Inc., 59 Temple Place, Suite 330, Boston, MA  02111-1307  USA
+ 		regs.pc += 2;
+ 
+ #define _IABS_NMOS	base = *(LPWORD)(mem+regs.pc);				\
++		 HULL_READ(base); HULL_READ((base & 0xFF) == 0xFF ? (base & 0xFF00) : base+1);	\
+ 		 if ((base & 0xFF) == 0xFF)								\
+ 		       addr = *(mem+base)+((WORD)*(mem+(base&0xFF00))<<8);	\
+ 		 else                                                   \
+@@ -224,6 +276,7 @@ Foundation, Inc., 59 Temple Place, Suite 330, Boston, MA  02111-1307  USA
+ #define IMM	 addr = regs.pc++;
+ 
+ #define _INDX	base = ((*(mem+regs.pc++))+regs.x) & 0xFF;		\
++		 HULL_READ(base); HULL_READ((base+1) & 0xFF);			\
+ 		 if (base == 0xFF)										\
+ 		     addr = *(mem+0xFF)+(((WORD)*mem)<<8);				\
+ 		 else													\
+@@ -236,7 +289,8 @@ Foundation, Inc., 59 Temple Place, Suite 330, Boston, MA  02111-1307  USA
+ 			addr = READ_WORD_ALT(base);
+ 
+ // Not optimised for page-cross
+-#define _INDY_CONST	if (*(mem+regs.pc) == 0xFF)             /*no extra cycle for page-crossing*/ \
++#define _INDY_CONST	HULL_READ(*(mem+regs.pc)); HULL_READ((*(mem+regs.pc)+1) & 0xFF);	\
++		 if (*(mem+regs.pc) == 0xFF)             /*no extra cycle for page-crossing*/ \
+ 		     base = *(mem+0xFF)+(((WORD)*mem)<<8);				\
+ 		 else													\
+ 		     base = *(LPWORD)(mem+*(mem+regs.pc));				\
+@@ -256,6 +310,7 @@ Foundation, Inc., 59 Temple Place, Suite 330, Boston, MA  02111-1307  USA
+ #define _INDY_OPT_ALT _INDY_CONST_ALT; CHECK_PAGE_CHANGE;
+ 
+ #define _IZPG	base = *(mem+regs.pc++);						\
++		 HULL_READ(base); HULL_READ((base+1) & 0xFF);			\
+ 		 if (base == 0xFF)										\
+ 		     addr = *(mem+0xFF)+(((WORD)*mem)<<8);				\
+ 		 else													\
 diff --git a/source/Memory.cpp b/source/Memory.cpp
 index 43e12154..8517ec6d 100644
 --- a/source/Memory.cpp

@@ -81,6 +81,18 @@
  *                            lands at
  *   (log on regs)            and the 68000's registers as each instruction
  *                            began
+ *   (marks on) (marks off)   keep, afresh, or stop keeping a mark for each
+ *                            byte of the cartridge's ROM: whether the
+ *                            68000 has taken it as part of an instruction,
+ *                            and the PC of the instruction that last read
+ *                            it -- the 68000's reads, PC-relative ones
+ *                            included, and the VDP's DMA from the ROM, filed
+ *                            under the instruction that started it
+ *   (marks)                  (marks (size N) (executed (START LEN) ...)
+ *                            (read (START LEN PC) ...) (dma (START LEN PC)
+ *                            ...)): runs of the ROM's bytes alike, by
+ *                            their offsets in it; a byte is in read or dma
+ *                            as its last read was the 68000's or a DMA's
  *   (drain)                  (writes (dropped N) ENTRY ...), oldest first,
  *                            the log emptied; an ENTRY is (w PC ADDR VALUE
  *                            SIZE CYCLE) for the 68000's, SIZE in bytes, or
@@ -260,16 +272,138 @@ static void record(char kind, int width, unsigned address, unsigned value)
 		memcpy(e->regs, at_regs, sizeof e->regs);
 }
 
+/* --- the marks ----------------------------------------------------------- */
+
+/* (marks on): a word for each byte of the cartridge's ROM, by its offset
+ * in the ROM -- MARK_EXECUTED once the 68000 has taken it as part of an
+ * instruction, MARK_READ or MARK_DMA as the last read of it was the
+ * 68000's own or the VDP's DMA, and the PC of the instruction that made
+ * that read (the one that started the DMA) beside them. The PC-relative
+ * reads come from the core's m68kcpu.h copy (the Makefile's GENPLUS_GEN),
+ * the other reads and the instructions from the hook. */
+#define MARK_EXECUTED 0x80000000u
+#define MARK_READ     0x40000000u
+#define MARK_DMA      0x20000000u
+#define MARK_PC       0x00FFFFFFu
+
+unsigned char   hull_genesis_marking;   /* read by the core's copy, before each call */
+static uint32_t *marks;
+static uint32_t  marks_size;
+static int       dma_watched;           /* a write to the VDP's ports: was it a DMA's start? */
+static uint32_t  dma_watch_end;
+static uint32_t  dma_watch_pc;
+static uint8_t   dma_watch_reg[5];      /* reg[19] to reg[23], its length and source */
+static int       code_open;             /* an instruction begun, its words not yet marked */
+static uint32_t  code_from;             /* its PC */
+static int       code_cycles;           /* the 68000's clock as it began */
+
+/* The ROM's offset where ADDRESS reads the cartridge's ROM, as the
+ * 68000's map has it now (a mapper's banks included); 0 where it does
+ * not. A read through a handler reads no ROM by the map's base. */
+static int rom_offset(unsigned address, int handled, uint32_t *offset)
+{
+	const cpu_memory_map *map = &m68k.memory_map[(address >> 16) & 0xFFu];
+
+	if (handled || map->base < cart.rom || map->base >= cart.rom + marks_size)
+		return 0;
+	*offset = (uint32_t)(map->base - cart.rom) + (address & 0xFFFFu);
+	return *offset < marks_size;
+}
+
+/* An instruction's words are those it took from its PC on, so they end
+ * where Musashi's prefetch stands once it has run -- after a jump too,
+ * which moves the PC and not the prefetch. Ten bytes at most; anything
+ * else (a state loaded between) is not an instruction's. */
+static void code_close(void)
+{
+	uint32_t to = m68k.pref_addr & 0xFFFFFFu, offset;
+
+	code_open = 0;
+	if (to <= code_from || to - code_from > 10)
+		return;
+	for (uint32_t a = code_from; a < to; a++)
+		if (rom_offset(a, 0, &offset))
+			marks[offset] |= MARK_EXECUTED;
+}
+
+/* At each instruction's start: the one before it marked, this one held
+ * open. Before the stop's swap, so one stopped at is left open. */
+static void code_begin(unsigned address)
+{
+	if (code_open)
+		code_close();
+	code_open   = 1;
+	code_from   = address & 0xFFFFFFu;
+	code_cycles = (int)m68k.cycles;
+}
+
+/* For (marks) and (marks off): the instruction held open has run once
+ * the clock has moved -- not where a stop holds it unrun. */
+static void code_settle(void)
+{
+	if (code_open && (int)m68k.cycles != code_cycles)
+		code_close();
+}
+
+static void mark_read_as(unsigned address, int width, int handled, uint32_t kind, uint32_t pc)
+{
+	uint32_t offset;
+
+	for (int i = 0; i < width; i++)
+		if (rom_offset(address + (unsigned)i, handled, &offset))
+			marks[offset] = (marks[offset] & MARK_EXECUTED) | kind | (pc & MARK_PC);
+}
+
+void hull_genesis_mark_read(unsigned int address, int width)
+{
+	mark_read_as(address, width, 0, MARK_READ, at_pc);
+}
+
+/* After a write to the VDP's ports: a DMA from the 68000's bus started by
+ * it has moved the core's DMA end and left a DMA of that kind. Its source
+ * and length are the registers as they stood before the write, the
+ * source counting up within its 128K. */
+static void dma_check(void)
+{
+	uint32_t length, source;
+
+	dma_watched = 0;
+	if (dma_endCycles == dma_watch_end || dma_type >= 2)
+		return;
+	length = ((uint32_t)dma_watch_reg[1] << 8) | dma_watch_reg[0];
+	if (length == 0)
+		length = 0x10000u;
+	source = ((uint32_t)(dma_watch_reg[4] & 0x7Fu) << 17) | ((uint32_t)dma_watch_reg[3] << 9) |
+	         ((uint32_t)dma_watch_reg[2] << 1);
+	for (uint32_t i = 0; i < length; i++)
+		mark_read_as((source & 0xFE0000u) | ((source + 2u * i) & 0x1FFFFu), 2,
+		             m68k.memory_map[(source >> 16) & 0xFFu].read16 != NULL, MARK_DMA, dma_watch_pc);
+}
+
+static void dma_watch(unsigned address)
+{
+	if ((address & 0xE00000u) != 0xC00000u)
+		return;
+	dma_watched   = 1;
+	dma_watch_end = dma_endCycles;
+	dma_watch_pc  = at_pc;
+	memcpy(dma_watch_reg, &reg[19], sizeof dma_watch_reg);
+}
+
 static void stop_here(unsigned address);
 
 static void hook(hook_type_t type, int width, unsigned int address, unsigned int value)
 {
+	if (dma_watched)
+		dma_check();
 	switch (type) {
 	case HOOK_M68K_E:
+		if (hull_genesis_marking)
+			code_begin(address);
 		stop_here(address);
+		at_pc = address;
 		if (!logging)
 			break;
-		at_pc    = address;
 		at_cycle = master_now();
 		if (log_regs) {
 			for (int i = 0; i < 16; i++)
@@ -277,7 +411,17 @@ static void hook(hook_type_t type, int width, unsigned int address, unsigned int
 			at_regs[16] = m68k_get_reg(M68K_REG_SR);
 		}
 		break;
+	case HOOK_M68K_R:
+		if (hull_genesis_marking) {
+			const cpu_memory_map *map = &m68k.memory_map[(address >> 16) & 0xFFu];
+
+			mark_read_as(address & 0xFFFFFFu, width, (width == 1 ? map->read8 != NULL : map->read16 != NULL),
+			             MARK_READ, at_pc);
+		}
+		break;
 	case HOOK_M68K_W:
+		if (hull_genesis_marking)
+			dma_watch(address & 0xFFFFFFu);
 		record('w', width, address & 0xFFFFFFu, value);
 		break;
 	case HOOK_VRAM_W:
@@ -506,7 +650,7 @@ static unsigned   reached;
 /* The hook is set while something needs it: the log, or a stop. */
 static void hook_needed(void)
 {
-	set_cpu_hook(logging || stop_at != 0 || until.count > 0 ? hook : NULL);
+	set_cpu_hook(logging || hull_genesis_marking || stop_at != 0 || until.count > 0 ? hook : NULL);
 }
 
 static void stop_here(unsigned address)
@@ -791,6 +935,53 @@ static void drain(void)
 	log_dropped = 0;
 }
 
+/* (marks): (marks (size N) (executed (START LEN) ...) (read (START LEN PC)
+ * ...) (dma (START LEN PC) ...)), each a run of the ROM's bytes alike, by
+ * their offsets -- taken as instructions; or last read by the 68000, and
+ * by which instruction; or last read by a DMA, and which instruction
+ * started it. A byte never read is in neither of the last two. */
+static void put_reads(uint32_t kind)
+{
+	for (uint32_t i = 0; i < marks_size;) {
+		uint32_t j = i + 1, pc = marks[i] & MARK_PC;
+
+		if ((marks[i] & (MARK_READ | MARK_DMA)) != kind) {
+			i++;
+			continue;
+		}
+		while (j < marks_size && (marks[j] & (MARK_READ | MARK_DMA)) == kind && (marks[j] & MARK_PC) == pc)
+			j++;
+		printf(" (%u %u %u)", i, j - i, pc);
+		i = j;
+	}
+}
+
+static void put_marks(void)
+{
+	if (dma_watched)
+		dma_check();
+	if (hull_genesis_marking)
+		code_settle();
+	printf("(marks (size %u) (executed", marks_size);
+	for (uint32_t i = 0; i < marks_size;) {
+		uint32_t j = i + 1;
+
+		if (!(marks[i] & MARK_EXECUTED)) {
+			i++;
+			continue;
+		}
+		while (j < marks_size && (marks[j] & MARK_EXECUTED))
+			j++;
+		printf(" (%u %u)", i, j - i);
+		i = j;
+	}
+	printf(") (read");
+	put_reads(MARK_READ);
+	printf(") (dma");
+	put_reads(MARK_DMA);
+	printf("))\n");
+}
+
 static void power_on_ram(unsigned long long seed)
 {
 	uint64_t x = seed;
@@ -1012,6 +1203,41 @@ static int answer(request *r)
 			hook_needed();
 		} else {
 			reply_error("(log on), (log on regs) or (log off)");
+			return 0;
+		}
+		printf("(ok)\n");
+	} else if (strcmp(word, "marks") == 0) {
+		if (n == 1 && strcmp(arg[0], "on") == 0) {
+			if (system_hw == SYSTEM_MCD) {
+				reply_error("marks are kept for a cartridge's ROM, and a disc has none");
+				return 0;
+			}
+			hull_genesis_marking = 0;
+			free(marks);
+			marks_size = cart.romsize;
+			if ((marks = calloc(marks_size, sizeof *marks)) == NULL) {
+				reply_error("out of memory for the marks");
+				marks_size = 0;
+				return 0;
+			}
+			dma_watched          = 0;
+			code_open            = 0;
+			hull_genesis_marking = 1;
+			hook_needed();
+			SAY("info", "marking the ROM's %u bytes: executed, and the last read's PC", marks_size);
+		} else if (n == 1 && strcmp(arg[0], "off") == 0) {
+			if (dma_watched)
+				dma_check();
+			if (hull_genesis_marking)
+				code_settle();
+			code_open            = 0;
+			hull_genesis_marking = 0;
+			hook_needed();
+		} else if (n == 0 && marks != NULL) {
+			put_marks();
+			return 0;
+		} else {
+			reply_error(n == 0 ? "no marks: (marks on) first" : "(marks on), (marks off) or (marks)");
 			return 0;
 		}
 		printf("(ok)\n");

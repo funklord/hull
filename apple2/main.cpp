@@ -55,6 +55,15 @@
  *                             or cpu, what the 6502 reads now
  *   (log on) (log off)        record every write the 6502 makes
  *   (log on regs)             and the registers as its instruction began
+ *   (marks on) (marks off)    keep, afresh, or stop keeping a mark for each
+ *                             of the 6502's 64K addresses: whether an
+ *                             instruction's bytes were taken from it, and
+ *                             the PC of the instruction that last read it
+ *                             as data (stack and pointer reads included)
+ *   (marks)                   (marks (size 65536) (executed (START LEN) ...)
+ *                             (read (START LEN PC) ...)): runs of addresses
+ *                             alike, as the 6502 addresses them -- main RAM,
+ *                             or whatever the soft switches map there
  *   (drain)                   (writes (dropped N) (PC ADDR VALUE CYCLE) ...),
  *                             oldest first, the log emptied; PC the
  *                             instruction's, CYCLE counted from power-on;
@@ -127,9 +136,42 @@ extern void (*hull_apple2_write_hook)(unsigned short pc, unsigned short addr, un
 extern int hull_apple2_regs_wanted;
 extern unsigned char hull_apple2_opcode_regs[5];
 extern void (*hull_apple2_step_hook)(unsigned short pc, unsigned long long cycle);   /* 0005 */
+extern unsigned int *hull_apple2_marks;
 }
 
 namespace {
+
+/* --- the marks ------------------------------------------------------------ */
+
+/* A word for each of the 6502's addresses while (marks on) asks: the top
+ * bit once an instruction's bytes were taken from there, the next once it
+ * was read as data, the reading instruction's PC in the low 16. */
+const uint32_t MARK_EXECUTED = 0x80000000u, MARK_READ = 0x40000000u, MARK_PC = 0xFFFFu;
+std::vector<uint32_t> marks;
+
+/* (marks (size 65536) (executed (START LEN) ...) (read (START LEN PC) ...)):
+ * runs of addresses alike -- taken as instructions; or read, last by the
+ * instruction at PC. */
+std::string put_marks()
+{
+	std::string out = "(marks (size " + std::to_string(marks.size()) + ") (executed";
+	for (size_t i = 0, j; i < marks.size(); i = j) {
+		for (j = i + 1; j < marks.size() && ((marks[j] ^ marks[i]) & MARK_EXECUTED) == 0; j++)
+			;
+		if (marks[i] & MARK_EXECUTED)
+			out += " (" + std::to_string(i) + " " + std::to_string(j - i) + ")";
+	}
+	out += ") (read";
+	for (size_t i = 0, j; i < marks.size(); i = j) {
+		const uint32_t read = marks[i] & (MARK_READ | MARK_PC);
+		for (j = i + 1; j < marks.size() && (marks[j] & (MARK_READ | MARK_PC)) == read; j++)
+			;
+		if (read & MARK_READ)
+			out += " (" + std::to_string(i) + " " + std::to_string(j - i) + " " +
+			       std::to_string(read & MARK_PC) + ")";
+	}
+	return out + "))";
+}
 
 /* --- the machine asked for ---------------------------------------------- */
 
@@ -755,6 +797,26 @@ std::string answer(const request &r, bool &quit)
 		hull_apple2_regs_wanted = a.size() == 2;
 		hull_apple2_write_hook = a[0] == "on" ? log_write : nullptr;
 		return "(ok)";
+	}
+	if (r.word == "marks") {
+		/* (marks on) keeps, afresh, a mark for each of the 6502's 64K
+		 * addresses, which the core sets (apple2/applewin/0004); (marks
+		 * off) stops setting them and keeps what was set. */
+		if (a.size() == 1 && a[0] == "on") {
+			marks.assign(0x10000, 0);
+			hull_apple2_marks = marks.data();
+			fprintf(stderr, "hull-apple2: marking the 6502's 64K: executed, and the last read's PC\n");
+			return "(ok)";
+		}
+		if (a.size() == 1 && a[0] == "off") {
+			hull_apple2_marks = nullptr;
+			return "(ok)";
+		}
+		if (!a.empty())
+			return "(error \"(marks on), (marks off) or (marks)\")";
+		if (marks.empty())
+			return "(error \"no marks: (marks on) first\")";
+		return put_marks();
 	}
 	if (r.word == "drain") {
 		std::string out = "(writes (dropped " + std::to_string(write_log_dropped) + ")";

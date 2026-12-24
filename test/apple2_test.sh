@@ -96,6 +96,38 @@ check "(until) at 302 addresses, in any order" "$out2" '^\(reached 2067 [0-9]+\)
 check "an address past 64K is refused" "$(sline 12)" "6502's addresses"
 check "and a step of none" "$(sline 13)" 'N from 1'
 
+# The marks (respec's ask, hull/105), from power-on through the boot and
+# a key: the sector's instructions, $0801 to $081E (2049, 30 bytes), taken
+# and run, and $081F not; its message, $0820 to $0829, read by the LDA at
+# $0803 (2051); the keyboard at $C000 by the LDA at $0810 (2064). The boot
+# ROM in slot 6 read the sector as it decoded it, at $C6DC (50908), and
+# its count at $0800 -- the code's bytes keep that read, the LDA's own
+# operand at $0811 is not read by the LDA. (marks off) keeps them;
+# (marks) before (marks on) is refused.
+out=$(printf '%s\n' '(marks)' '(marks on)' '(frames 120)' '(key 65)' '(frames 5)' '(marks off)' '(frames 5)' \
+	'(marks)' '(marks up)' |
+	run --disk1 "$abs_disk" | tail -n +2)
+mline() { printf '%s\n' "$out" | sed -n "$1p"; }
+check "(marks) before (marks on) is refused" "$(mline 1)" 'no marks: \(marks on\) first'
+check "(marks) answers runs" "$(mline 8)" '^\(marks \(size 65536\) \(executed \(.*\)\) \(read \(.*\)\)\)$'
+# byte: each of these addresses as the marks have it, x executed, r PC read.
+bytes=$(mline 8 | timeout 10 python3 -I -c '
+import re, sys
+line = sys.stdin.read()
+executed, read = line.split("(read")
+mark = {}
+for start, length in re.findall(r"\((\d+) (\d+)\)", executed.split("(executed", 1)[1]):
+	for a in range(int(start), int(start) + int(length)):
+		mark[a] = "x"
+for start, length, pc in re.findall(r"\((\d+) (\d+) (\d+)\)", read):
+	for a in range(int(start), int(start) + int(length)):
+		mark[a] = mark.get(a, "") + "r" + pc
+print(" ".join("%d:%s" % (a, mark.get(a, "-")) for a in (2048, 2049, 2064, 2065, 2078, 2079, 2080, 2089, 2090, 49152)))
+')
+check "the sector run, its message and the keyboard read by their PCs" "$bytes" \
+	'^2048:r50[0-9]{3} 2049:xr50908 2064:xr50908 2065:xr50908 2078:xr50908 2079:r50908 2080:r2051 2089:r2051 2090:r50908 49152:r2064$'
+check "a word marks does not take" "$(mline 9)" '\(marks on\), \(marks off\) or \(marks\)'
+
 out=$(printf '(frames 120)\n(type "hello\\nWORLD")\n(frames 30)\n(text)\n(key 33)\n(frame)\n(text)\n' | run --disk1 "$abs_disk")
 check "typed text reaches the program a key at a time, Return included" "$out" \
 	'^\(text "HULL BOOT[^"]*" "helloMWORLD +" '

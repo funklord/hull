@@ -1476,6 +1476,31 @@ $(GENPLUS_STAMP): $(if $(subst x$(GENPLUS_FLAGS_NOW)x,,x$(strip $(file <$(GENPLU
 $(BUILD_DIR)/genplus/%.o: genplus/%.c genesis/osd.h genesis/main.h $(GENPLUS_STAMP) | genesis-core
 	@mkdir -p '$(@D)'
 	$(CC) $(filter-out -I%,$(CPPFLAGS)) $(GENPLUS_CFLAGS) -w $(DEPFLAGS) -c -o $@ $<
+# The marks (#genesis, (marks)): the 68000's PC-relative reads, which
+# reach no hook of the core's, told to hull-genesis. Its m68kcpu.h copied
+# with a call beside each, and m68kcpu.c copied beside it as it is, so its
+# "m68kcpu.h" is the copy; the other includes are the core's own. The
+# submodule is not touched. The sed is checked -- the declarations, three
+# reads -- or the build stops saying so, and made again when this recipe
+# changes, the Makefile a prerequisite. CR LF dropped. Not the
+# instruction words: a test per word fetched cost 7% of a frame with the
+# marks off (measured), and the hook's (marks) has them another way.
+GENPLUS_GEN       = $(BUILD_DIR)/genplus/gen
+$(GENPLUS_GEN)/m68kcpu.h: genplus/core/m68k/m68kcpu.h Makefile | genesis-core
+	@mkdir -p '$(@D)'
+	sed -e 's/\r$$//' \
+	    -e 's/^#define M68KCPU__HEADER$$/&\nextern unsigned char hull_genesis_marking;\nvoid hull_genesis_mark_read(unsigned int address, int width);\n#define HULL_GENESIS_READ(a, w) (__builtin_expect(hull_genesis_marking, 0) ? hull_genesis_mark_read((a), (w)) : (void)0)/' \
+	    -e 's/^#define m68ki_read_pcrel_\([0-9]*\)(A) m68k_read_pcrelative_\1(A)$$/#define m68ki_read_pcrel_\1(A) (HULL_GENESIS_READ((A), \1 \/ 8), m68k_read_pcrelative_\1(A))/' \
+	    '$<' > '$@.new'
+	@test "$$(grep -c '^extern unsigned char hull_genesis_marking;$$' '$@.new') $$(grep -c '^#define m68ki_read_pcrel_[0-9]*(A) (HULL_GENESIS_READ' '$@.new')" = '1 3' || \
+		{ echo "$@: Genesis Plus GX's m68kcpu.h no longer has the lines hull-genesis marks by" >&2; rm -f '$@.new'; exit 1; }
+	mv '$@.new' '$@'
+$(GENPLUS_GEN)/m68kcpu.c: genplus/core/m68k/m68kcpu.c | genesis-core
+	@mkdir -p '$(@D)'
+	cp '$<' '$@'
+$(BUILD_DIR)/genplus/core/m68k/m68kcpu.o: $(GENPLUS_GEN)/m68kcpu.c $(GENPLUS_GEN)/m68kcpu.h genesis/osd.h genesis/main.h $(GENPLUS_STAMP) | genesis-core
+	@mkdir -p '$(@D)'
+	$(CC) $(filter-out -I%,$(CPPFLAGS)) $(GENPLUS_CFLAGS) -w $(DEPFLAGS) -c -o $@ $<
 # libchdr's own files, with what its copy here assumes (genesis/chd_shim.h).
 $(BUILD_DIR)/genplus/core/cd_hw/libchdr/%.o: GENPLUS_CFLAGS += -include genesis/chd_shim.h
 $(BUILD_DIR)/genplus/core/cd_hw/libchdr/%.o: genesis/chd_shim.h
@@ -2634,7 +2659,8 @@ clean: deb-clean
 	        $(HULL_32X) $(BUILD_DIR)/sega32x/main.o $(BUILD_DIR)/sega32x/main.d $(PICO_OBJS) $(PICO_OBJS:.o=.d) \
 	        $(FUZZNET_BIN) $(RELAY_MAIN) $(RELAY_MAIN:.o=.d) $(RELAY_OBJS) $(RELAY_OBJS:.o=.d) $(RELAY_GEN) \
 	        $(FLOG_OBJS) $(FLOG_OBJS:.o=.d) $(BUILD_DIR)/test/fuzznet_face \
-	        $(PICO_GEN)/m68kmake $(PICO_GEN)/m68kops.c $(PICO_GEN)/m68kops.h $(PICO_STAMP) $(GENPLUS_STAMP)
+	        $(PICO_GEN)/m68kmake $(PICO_GEN)/m68kops.c $(PICO_GEN)/m68kops.h $(PICO_STAMP) $(GENPLUS_STAMP) \
+	        $(GENPLUS_GEN)/m68kcpu.h $(GENPLUS_GEN)/m68kcpu.c
 	@# qmake's builds, each cleaned by its own Makefile, which names its files.
 	@# The guard shares the line: make runs a line holding $(MAKE) even under
 	@# -n or -t, and a dry run would otherwise clean.

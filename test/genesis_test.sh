@@ -469,6 +469,54 @@ else
 	echo "genesis_test: no hull-32x given: the 32X not tried"
 fi
 
+# The marks (respec's ask, hull/105): a cartridge of their own, at $200:
+#   $200 move.w #$8114,$C00004       mode 5, DMA allowed, display off
+#   $208 move.w #$8F02,$C00004       auto-increment 2
+#   $210 move.w $1000.l,d1           ROM $1000 read by $210
+#   $216 move.w $1010(pc),d2         ROM $1010 read PC-relative by $216
+#   $21A move.w #$9304,$C00004       a DMA of 4 words ...
+#   $222 move.w #$9400,$C00004
+#   $22A move.w #$9500,$C00004       ... from $2000 ...
+#   $232 move.w #$9610,$C00004
+#   $23A move.w #$9700,$C00004       ... on the 68000's bus
+#   $242 move.l #$40000080,$C00004   to VRAM 0: started by $242
+#   $24C addq.w #1,$FF0002           a counter, for ever
+#   $252 bra.s $24C
+# So the instructions are bytes $200 to $253, one run; $1000 read by
+# 528, $1010 by 534, $2000 to $2007 by the DMA 578 started; no other byte
+# is touched. (marks) before (marks on) is refused; (marks off) keeps
+# what was marked and marks no more.
+timeout 30 python3 -I - "$dir/marks.md" "$dir/test.md" <<'PY'
+import sys
+rom = bytearray(open(sys.argv[2], "rb").read())
+rom[0x200:0x300] = bytes(0x100)
+code = bytes.fromhex(
+	"33FC811400C00004" "33FC8F0200C00004" "323900001000" "343A0DF8"
+	"33FC930400C00004" "33FC940000C00004" "33FC950000C00004" "33FC961000C00004"
+	"33FC970000C00004" "23FC4000008000C00004" "527900FF0002" "60F8")
+assert len(code) == 0x54
+rom[0x200:0x200 + len(code)] = code
+rom[0x1000:0x1002] = bytes.fromhex("1234")
+rom[0x1010:0x1012] = bytes.fromhex("5678")
+rom[0x2000:0x2008] = bytes.fromhex("0102030405060708")
+open(sys.argv[1], "wb").write(rom)
+PY
+out=$(printf '%s\n' '(marks)' '(marks on)' '(frames 2)' '(marks)' '(marks off)' '(frames 2)' '(marks)' \
+	'(memory vram 0 8)' '(marks sideways)' | timeout 30 "$genesis" "$dir/marks.md" 2>/dev/null)
+line() { printf '%s\n' "$out" | sed -n "$1p"; }
+marked='(marks (size 32768) (executed (512 84)) (read (4096 2 528) (4112 2 534)) (dma (8192 8 578)))'
+cases=$((cases + 1))
+line 2 | grep -q 'no marks: (marks on) first' || fail "(marks) before (marks on) is refused" "$out"
+cases=$((cases + 1))
+[ "$(line 5)" = "$marked" ] ||
+	fail "the instructions, a read, a PC-relative read and a DMA, each by its PC" "$(line 5)"
+cases=$((cases + 1))
+[ "$(line 8)" = "$marked" ] || fail "(marks off) keeps what was marked and adds nothing" "$(line 8)"
+cases=$((cases + 1))
+[ "$(line 9)" = '(memory "0102030405060708")' ] || fail "the DMA the marks saw did land in VRAM" "$(line 9)"
+cases=$((cases + 1))
+line 10 | grep -q '(marks on), (marks off) or (marks)' || fail "a word marks does not take" "$out"
+
 # --sound SOCKET without --window: a stepped machine's sound, a block a
 # frame, numbered from 1 whether (frames) or (until) ran it, a frame a
 # stop fell inside once, as it ends. 44,100 a second over 59.92 frames is
