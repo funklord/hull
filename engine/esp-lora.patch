@@ -14545,7 +14545,7 @@ index 1879b5c..e6a9d27 100644
      sysbus_init_mmio(sbd, &s->iomem);
  }
 diff --git a/hw/misc/esp32c3_rtc_cntl.c b/hw/misc/esp32c3_rtc_cntl.c
-index 14c045c..3039172 100644
+index 14c045c..298b12e 100644
 --- a/hw/misc/esp32c3_rtc_cntl.c
 +++ b/hw/misc/esp32c3_rtc_cntl.c
 @@ -17,6 +17,8 @@
@@ -14781,7 +14781,17 @@ index 14c045c..3039172 100644
      switch(addr) {
          case A_RTC_CNTL_RTC_OPTIONS0:
              r = s->options0;
-@@ -79,6 +293,9 @@ static void esp32c3_rtc_cntl_write(void* opaque, hwaddr addr, uint64_t value, un
+@@ -62,6 +276,9 @@ static uint64_t esp32c3_rtc_cntl_read(void* opaque, hwaddr addr, unsigned int si
+         case A_RTC_CNTL_RTC_STORE7:
+             r = s->scratch_reg[(addr - A_RTC_CNTL_RTC_STORE4) / 4 + 4];
+             break;
++        case 0x11c:     /* RTC_CNTL_SENSOR_CTRL: SAR2_PWDET_CCT and the rest, as written */
++            r = s->sensor_ctrl;
++            break;
+         default:
+ #if RTCCNTL_WARNING
+             /* Other registers are not supported yet */
+@@ -79,6 +296,9 @@ static void esp32c3_rtc_cntl_write(void* opaque, hwaddr addr, uint64_t value, un
      ESP32C3RtcCntlState *s = ESP32C3_RTC_CNTL(opaque);
      const uint32_t c_value = value;
  
@@ -14791,7 +14801,18 @@ index 14c045c..3039172 100644
      switch(addr) {
          case A_RTC_CNTL_RTC_OPTIONS0:
              CLEAR_BIT(value, R_RTC_CNTL_RTC_OPTIONS0_SW_SYS_RST_SHIFT);
-@@ -129,7 +346,11 @@ static void esp32c3_rtc_cntl_reset_hold(Object *obj, ResetType type)
+@@ -106,6 +326,10 @@ static void esp32c3_rtc_cntl_write(void* opaque, hwaddr addr, uint64_t value, un
+             s->scratch_reg[(addr - A_RTC_CNTL_RTC_STORE4) / 4 + 4] = value;
+             break;
+ 
++        case 0x11c:
++            s->sensor_ctrl = value;
++            break;
++
+         default:
+ #if RTCCNTL_WARNING
+             /* Other registers are not supported yet */
+@@ -129,7 +353,11 @@ static void esp32c3_rtc_cntl_reset_hold(Object *obj, ResetType type)
      ESP32C3RtcCntlState *s = ESP32C3_RTC_CNTL(obj);
      s->options0 = 0;
  
@@ -14803,7 +14824,7 @@ index 14c045c..3039172 100644
          s->reason = ESP32C3_POWERON_RESET;
          first_boot = false;
      }
-@@ -154,6 +375,9 @@ static void esp32c3_rtc_cntl_init(Object *obj)
+@@ -154,6 +382,9 @@ static void esp32c3_rtc_cntl_init(Object *obj)
      memory_region_init_io(&s->iomem, obj, &esp_rtc_cntl_ops, s,
                            TYPE_ESP32C3_RTC_CNTL, ESP32C3_RTC_CNTL_IO_SIZE);
      sysbus_init_mmio(sbd, &s->iomem);
@@ -17095,10 +17116,10 @@ index 76076c7..0910d92 100644
      qdev_init_gpio_out_named(DEVICE(sbd), &s->cpu_stall_req[0], ESP32S3_RTC_CPU_STALL_GPIO, ESP32S3_CPU_COUNT);
 diff --git a/hw/misc/esp32s3_wifi.c b/hw/misc/esp32s3_wifi.c
 new file mode 100644
-index 0000000..444726d
+index 0000000..22ffc93
 --- /dev/null
 +++ b/hw/misc/esp32s3_wifi.c
-@@ -0,0 +1,351 @@
+@@ -0,0 +1,359 @@
 +/*
 + * esp32s3_wifi.c -- the ESP32-S3's WiFi: its MAC at 0x60033000, joined to the
 + * access point of esp32_wifi_ap.c as the ESP32's, C3's, C6's and ESP8266's are,
@@ -17392,6 +17413,11 @@ index 0000000..444726d
 +    if (b->n == ANALOGUE && addr == ANALOGUE_PLL) {
 +        return 1u << 24;
 +    }
++    /* Block 69h's registers as written; every other block's read as all
++     * ones, which the PHY library's waits are content with. */
++    if (b->n == ANALOGUE && addr <= 0x04 && b->ana && (value & 0xff) == 0x69) {
++        return (value & ~(0xffu << 16 | BIT(24) | BIT(25))) | (uint32_t)b->ana[0x69][(value >> 8) & 15] << 16;
++    }
 +    for (int i = 0; i < ARRAY_SIZE(waits); i++) {
 +        if (waits[i].block == b->n && waits[i].at == addr) {
 +            value |= waits[i].set;
@@ -17405,6 +17431,9 @@ index 0000000..444726d
 +    Esp32s3RadioBlock *b = opaque;
 +
 +    b->regs[addr / 4] = value;
++    if (b->n == ANALOGUE && addr <= 0x04 && b->ana && (value & BIT(24))) {
++        b->ana[value & 0xff][(value >> 8) & 15] = value >> 16;
++    }
 +    if (b->n == ANALOGUE && addr == ANALOGUE_TUNE) {
 +        int above = (value >> 20) & 0xff;
 +
@@ -17807,10 +17836,10 @@ index 0000000..5322b34
 +type_init(esp8266_wifi_register_types)
 diff --git a/hw/misc/esp_saradc.c b/hw/misc/esp_saradc.c
 new file mode 100644
-index 0000000..49d5276
+index 0000000..94e1b9d
 --- /dev/null
 +++ b/hw/misc/esp_saradc.c
-@@ -0,0 +1,588 @@
+@@ -0,0 +1,658 @@
 +/*
 + * The SAR ADC of the ESP32-C3, C6 and S3, as its one-time conversions
 + * go: started, done at once, its value read. ESP-IDF calibrates it as an
@@ -17917,6 +17946,37 @@ index 0000000..49d5276
 +        input->level = (input->level + 1) & 4095;
 +    }
 +    return level;
++}
++
++/* A one-time conversion by SAR `unit` (0 for ADC1) of `channel`, -1 for no
++ * pad. Where the SAR's offset or noise is set: its input, or its own ground
++ * where block 69h's register 7 ties it there (bit 5, ADC1's ENCAL_GND; bit
++ * 7, ADC2's), and nothing connected floats at mid-scale; the reading that
++ * plus the offset and noise, less the initial code (ADC1's in register 1's
++ * bits 3:0 and register 0, ADC2's in 4 and 3), as ESP-IDF's
++ * adc_hal_self_calibration searches for. Else the drive, as before. */
++static uint32_t esp_saradc_sample(EspSaradcState *s, unsigned unit, int channel, int64_t ns)
++{
++    const uint8_t *ana = s->ana_sar;
++    int32_t input, code;
++
++    if (s->sar_offset[unit] == 0 && s->sar_noise[unit] == 0) {
++        return channel < 0 ? 0 : esp_saradc_convert(&s->input[unit][channel], ns);
++    }
++    if (ana && (ana[7] & (unit ? BIT(7) : BIT(5)))) {
++        input = 0;
++    } else if (channel < 0) {
++        qemu_log_mask(LOG_GUEST_ERROR, "esp saradc: SAR%u converted with no pad and its ground open, "
++                      "a floating input read at mid-scale\n", unit + 1);
++        input = 2048;
++    } else {
++        input = esp_saradc_convert(&s->input[unit][channel], ns);
++    }
++    code = ana ? (ana[unit ? 4 : 1] & 15) << 8 | ana[unit ? 3 : 0] : 0;
++    if (s->sar_noise[unit]) {
++        input += g_random_int_range(-(int32_t)s->sar_noise[unit], (int32_t)s->sar_noise[unit] + 1);
++    }
++    return MIN(MAX(input + s->sar_offset[unit] - code, 0), 4095);
 +}
 +
 +static bool esp_saradc_runs(EspSaradcState *s)
@@ -18085,12 +18145,12 @@ index 0000000..49d5276
 +        channel = FIELD_EX32(value, SARADC_ONETIME_SAMPLE, CHANNEL);
 +        if (FIELD_EX32(value, SARADC_ONETIME_SAMPLE, SAR1)) {
 +            s->regs[R_SARADC_SAR1DATA] = channel << 13 |
-+                esp_saradc_convert(&s->input[0][channel], qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL));
++                esp_saradc_sample(s, 0, channel == 15 ? -1 : channel, qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL));
 +            s->regs[R_SARADC_INT_RAW] |= R_SARADC_INT_RAW_ADC1_DONE_MASK;
 +        }
 +        if (FIELD_EX32(value, SARADC_ONETIME_SAMPLE, SAR2)) {
 +            s->regs[R_SARADC_SAR2DATA] = channel << 13 |
-+                esp_saradc_convert(&s->input[1][channel], qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL));
++                esp_saradc_sample(s, 1, channel == 15 ? -1 : channel, qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL));
 +            s->regs[R_SARADC_INT_RAW] |= R_SARADC_INT_RAW_ADC2_DONE_MASK;
 +        }
 +        return;
@@ -18281,8 +18341,8 @@ index 0000000..49d5276
 +        if (FIELD_EX32(value, SENS_MEAS1_CTRL2, START) && !FIELD_EX32(was, SENS_MEAS1_CTRL2, START)) {
 +            value = FIELD_DP32(value, SENS_MEAS1_CTRL2, DONE, 1);
 +            value = FIELD_DP32(value, SENS_MEAS1_CTRL2, DATA,
-+                               pads ? esp_saradc_convert(&s->input[addr == A_SENS_MEAS2_CTRL2][ctz32(pads)],
-+                                                         qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL)) : 0);
++                               esp_saradc_sample(s, addr == A_SENS_MEAS2_CTRL2, pads ? ctz32(pads) : -1,
++                                                 qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL)));
 +        }
 +    }
 +    s->sens_regs[addr / 4] = value;
@@ -18349,6 +18409,41 @@ index 0000000..49d5276
 +    return g_strdup_printf("%g", ESP_SARADC(obj)->temperature);
 +}
 +
++/* "sar1-offset", "sar2-offset": steps, -4095 to 4095; "sar1-noise",
++ * "sar2-noise": a reading's spread either way, 0 to 4095. */
++static void esp_saradc_set_sar(Object *obj, const char *value, unsigned unit, bool noise, Error **errp)
++{
++    EspSaradcState *s = ESP_SARADC(obj);
++    char *end = NULL;
++    const long steps = strtol(value, &end, 0);
++
++    if (end == value || *end != '\0' || steps > 4095 || steps < (noise ? 0 : -4095)) {
++        error_setg(errp, "sar%u-%s is in steps, %s to 4095", unit + 1, noise ? "noise" : "offset",
++                   noise ? "0" : "-4095");
++        return;
++    }
++    if (noise) {
++        s->sar_noise[unit] = steps;
++    } else {
++        s->sar_offset[unit] = steps;
++    }
++}
++
++#define ESP_SARADC_SAR_PROPERTY(name, unit, noise) \
++    static void esp_saradc_set_##name(Object *obj, const char *value, Error **errp) \
++    { \
++        esp_saradc_set_sar(obj, value, unit, noise, errp); \
++    } \
++    static char *esp_saradc_get_##name(Object *obj, Error **errp) \
++    { \
++        EspSaradcState *s = ESP_SARADC(obj); \
++        return g_strdup_printf("%ld", noise ? (long)s->sar_noise[unit] : (long)s->sar_offset[unit]); \
++    }
++ESP_SARADC_SAR_PROPERTY(sar1_offset, 0, false)
++ESP_SARADC_SAR_PROPERTY(sar2_offset, 1, false)
++ESP_SARADC_SAR_PROPERTY(sar1_noise, 0, true)
++ESP_SARADC_SAR_PROPERTY(sar2_noise, 1, true)
++
 +static void esp_saradc_reset_hold(Object *obj, ResetType type)
 +{
 +    EspSaradcState *s = ESP_SARADC(obj);
@@ -18378,6 +18473,10 @@ index 0000000..49d5276
 +    object_property_add_str(obj, "drive", esp_saradc_get_drive, esp_saradc_set_drive);
 +    s->temperature = 25;
 +    object_property_add_str(obj, "temperature", esp_saradc_get_temperature, esp_saradc_set_temperature);
++    object_property_add_str(obj, "sar1-offset", esp_saradc_get_sar1_offset, esp_saradc_set_sar1_offset);
++    object_property_add_str(obj, "sar2-offset", esp_saradc_get_sar2_offset, esp_saradc_set_sar2_offset);
++    object_property_add_str(obj, "sar1-noise", esp_saradc_get_sar1_noise, esp_saradc_set_sar1_noise);
++    object_property_add_str(obj, "sar2-noise", esp_saradc_get_sar2_noise, esp_saradc_set_sar2_noise);
 +}
 +
 +static void esp_saradc_class_init(ObjectClass *klass, void *data)
@@ -21718,11 +21817,20 @@ index 0000000..6aab51a
 +
 +type_init(w5500_types)
 diff --git a/hw/nvram/esp32c3_efuse.c b/hw/nvram/esp32c3_efuse.c
-index 0febd0a..472cbca 100644
+index 0febd0a..1d503e1 100644
 --- a/hw/nvram/esp32c3_efuse.c
 +++ b/hw/nvram/esp32c3_efuse.c
-@@ -34,6 +34,7 @@ static void esp32c3_efuse_realize(DeviceState *dev, Error **errp)
-                                                        EFUSE_RD_MAC_SPI_SYS_3, BLK_VERSION_MINOR, 3);
+@@ -28,12 +28,12 @@ static void esp32c3_efuse_realize(DeviceState *dev, Error **errp)
+         /* Set the chip revision to v0.3 and write it to the file */
+         s->efuses.blocks.rd_mac_spi_sys_3 = FIELD_DP32(0, EFUSE_RD_MAC_SPI_SYS_3, WAFER_VER_MINOR_LO, 3);
+ 
+-        /* Set the chip eFuse block revision 1.3 */
+-        s->efuses.blocks.rd_sys_part1_data4 = FIELD_DP32(0, EFUSE_RD_SYS_PART1_DATA4, BLK_VERSION_MAJOR, 1);
+-        s->efuses.blocks.rd_mac_spi_sys_3 = FIELD_DP32(s->efuses.blocks.rd_mac_spi_sys_3,
+-                                                       EFUSE_RD_MAC_SPI_SYS_3, BLK_VERSION_MINOR, 3);
++        /* The eFuse block revision 0.0, BLK2 blank, as the C6's and S3's
++         * are (hull's): Espressif's 1.3 made ESP-IDF take a calibration of
++         * zeros where a blank chip has none. "blk2-wordN" burns it. */
  
          memcpy(s->mirror, &s->efuses.blocks, sizeof(ESPEfuseBlocks));
 +        esp_efuse_apply_blk2(s);
@@ -21870,7 +21978,7 @@ index f0ddccb..3741ab7 100644
      select UNIMP
  
 diff --git a/hw/riscv/esp32c3.c b/hw/riscv/esp32c3.c
-index f3a824c..116e2df 100644
+index f3a824c..76b09d3 100644
 --- a/hw/riscv/esp32c3.c
 +++ b/hw/riscv/esp32c3.c
 @@ -8,6 +8,7 @@
@@ -22085,7 +22193,7 @@ index f3a824c..116e2df 100644
      /* SHA realization */
      {
          ms->sha.parent.gdma = ESP_GDMA(&ms->gdma);
-@@ -659,6 +768,54 @@ static void esp32c3_machine_init(MachineState *machine)
+@@ -659,6 +768,55 @@ static void esp32c3_machine_init(MachineState *machine)
      memory_region_add_subregion_overlap(sys_mem, DR_REG_TWAI_BASE, twai_mr, 0);
      sysbus_connect_irq(SYS_BUS_DEVICE(&ms->twai), 0,
                         qdev_get_gpio_in(DEVICE(&ms->intmatrix), ETS_TWAI_INTR_SOURCE));
@@ -22105,6 +22213,7 @@ index f3a824c..116e2df 100644
 +        object_property_add_child(OBJECT(machine), "i2c_ana_mst", OBJECT(ana));
 +        sysbus_realize_and_unref(SYS_BUS_DEVICE(ana), &error_fatal);
 +        memory_region_add_subregion_overlap(sys_mem, 0x6000e000, sysbus_mmio_get_region(SYS_BUS_DEVICE(ana), 0), 0);
++        ESP_SARADC(saradc)->ana_sar = ESP32C6_I2C_ANA_MST(ana)->regs[0x69];
 +
 +        object_property_add_child(OBJECT(machine), "saradc", OBJECT(saradc));
 +        sysbus_realize_and_unref(SYS_BUS_DEVICE(saradc), &error_fatal);
@@ -22239,7 +22348,7 @@ index a3346cf..6e5f4d3 100644
      s->levels = 0;
      for (int i = 0 ; i < ESP32C3_SYSTEM_CPU_INTR_COUNT; i++) {
 diff --git a/hw/riscv/esp32c6.c b/hw/riscv/esp32c6.c
-index d6b493b..fbf7c22 100644
+index d6b493b..27dcd0c 100644
 --- a/hw/riscv/esp32c6.c
 +++ b/hw/riscv/esp32c6.c
 @@ -8,6 +8,7 @@
@@ -22400,7 +22509,7 @@ index d6b493b..fbf7c22 100644
      }
  
      /* SPI0 MEM controller (MMU, timing calibration) */
-@@ -427,9 +492,33 @@ static void esp32c6_machine_init(MachineState *machine)
+@@ -427,9 +492,34 @@ static void esp32c6_machine_init(MachineState *machine)
              ms->spi_mem.flash_blk = blk;
          }
          ms->spi_mem.dcache_mr = &ms->cache.cache;
@@ -22428,13 +22537,14 @@ index d6b493b..fbf7c22 100644
 +        ESP_SARADC(saradc)->clkm = &ms->pcr.regs[0x84 / 4];
 +        ESP_SARADC(saradc)->tsens_clk = &ms->pcr.regs[0x88 / 4];
 +        ESP_SARADC(saradc)->tsens_range = &ms->i2c_ana_mst.regs[0x69][6];
++        ESP_SARADC(saradc)->ana_sar = ms->i2c_ana_mst.regs[0x69];
 +        sysbus_realize_and_unref(SYS_BUS_DEVICE(saradc), &error_fatal);
 +        memory_region_add_subregion_overlap(sys_mem, 0x6000e000,
 +                                            sysbus_mmio_get_region(SYS_BUS_DEVICE(saradc), 0), 0);
      }
  
      /* I2C Analog Master */
-@@ -453,6 +542,63 @@ static void esp32c6_machine_init(MachineState *machine)
+@@ -453,6 +543,63 @@ static void esp32c6_machine_init(MachineState *machine)
          }
      }
  
@@ -22498,7 +22608,7 @@ index d6b493b..fbf7c22 100644
      /* SHA */
      {
          ms->sha.parent.parent.gdma = ESP_GDMA(&ms->gdma);
-@@ -494,6 +640,8 @@ static void esp32c6_machine_init(MachineState *machine)
+@@ -494,6 +641,8 @@ static void esp32c6_machine_init(MachineState *machine)
      /* MODEM_LPCON (modem clock control) */
      {
          sysbus_realize(SYS_BUS_DEVICE(&ms->modem), &error_fatal);
@@ -22507,7 +22617,7 @@ index d6b493b..fbf7c22 100644
          MemoryRegion *mr = sysbus_mmio_get_region(SYS_BUS_DEVICE(&ms->modem), 0);
          memory_region_add_subregion_overlap(sys_mem, ESP32C6_MODEM_BASE, mr, 0);
      }
-@@ -552,6 +700,9 @@ static void esp32c6_machine_init(MachineState *machine)
+@@ -552,6 +701,9 @@ static void esp32c6_machine_init(MachineState *machine)
      /* Catch-all for the entire peripheral address space (priority -1000).
       * Specific devices mapped above at priority 0 take precedence. */
      create_unimplemented_device("esp32c6.peripherals", ESP32C6_IO_START_ADDR, 0x100000);
@@ -23980,7 +24090,7 @@ index c3cf32e..cdbd67e 100644
  
  static const TypeInfo esp32_info = {
 diff --git a/hw/xtensa/esp32s3.c b/hw/xtensa/esp32s3.c
-index 5a60acf..379ebac 100644
+index 5a60acf..5258b1c 100644
 --- a/hw/xtensa/esp32s3.c
 +++ b/hw/xtensa/esp32s3.c
 @@ -9,6 +9,7 @@
@@ -24230,7 +24340,7 @@ index 5a60acf..379ebac 100644
      }
  
      /* System timer */
-@@ -884,16 +1026,117 @@ static void esp32s3_machine_init(MachineState *machine)
+@@ -884,16 +1026,121 @@ static void esp32s3_machine_init(MachineState *machine)
      }
  
  
@@ -24302,8 +24412,8 @@ index 5a60acf..379ebac 100644
 +        }
 +    }
 +    /* The ADC, which ESP-IDF calibrates as an application starts, and the
-+     * analog parts' bus, master 0 at 0x6000E000, whose block 69h's register
-+     * 6 is the thermometer's range. */
++     * analog parts' blocks, whose 69h's register 6 is the thermometer's
++     * range. */
 +    {
 +        DeviceState *saradc = qdev_new(TYPE_ESP_SARADC);
 +        DeviceState *ana = qdev_new(TYPE_ESP32C6_I2C_ANA_MST);
@@ -24311,8 +24421,12 @@ index 5a60acf..379ebac 100644
 +        ESP32C6_I2C_ANA_MST(ana)->not_c6 = true;
 +        object_property_add_child(OBJECT(ms), "i2c_ana_mst", OBJECT(ana));
 +        sysbus_realize_and_unref(SYS_BUS_DEVICE(ana), &error_fatal);
-+        memory_region_add_subregion_overlap(sys_mem, 0x6000e000, sysbus_mmio_get_region(SYS_BUS_DEVICE(ana), 0), 1);
++        /* The radio's analogue block answers at 0x6000E000, for the PHY
++         * library's waits, and keeps the blocks here. */
++        ESP32S3_RADIO(object_resolve_path_component(OBJECT(ms), "radio"))->block[1].ana =
++            ESP32C6_I2C_ANA_MST(ana)->regs;
 +        ESP_SARADC(saradc)->tsens_range = &ESP32C6_I2C_ANA_MST(ana)->regs[0x69][6];
++        ESP_SARADC(saradc)->ana_sar = ESP32C6_I2C_ANA_MST(ana)->regs[0x69];
 +        object_property_add_child(OBJECT(ms), "saradc", OBJECT(saradc));
 +        sysbus_realize_and_unref(SYS_BUS_DEVICE(saradc), &error_fatal);
 +        memory_region_add_subregion_overlap(sys_mem, 0x60040000,
@@ -24350,7 +24464,7 @@ index 5a60acf..379ebac 100644
  
      }
  
-@@ -1003,6 +1246,10 @@ static void esp32s3_machine_init(MachineState *machine)
+@@ -1003,6 +1250,10 @@ static void esp32s3_machine_init(MachineState *machine)
      esp32s3_soc_add_unimp_device(sys_mem, "esp32s3.iomux", DR_REG_IO_MUX_BASE, 0x2000);
  
      
@@ -24361,7 +24475,7 @@ index 5a60acf..379ebac 100644
      esp32s3_machine_init_sd(ss);
  
      /* Need MMU initialized prior to ELF loading,
-@@ -1114,6 +1361,15 @@ static void esp32s3_machine_class_init(ObjectClass *oc, void *data)
+@@ -1114,6 +1365,15 @@ static void esp32s3_machine_class_init(ObjectClass *oc, void *data)
      mc->default_cpus = 2;
      mc->default_ram_size = 0;
      mc->fixup_ram_size = esp32s3_fixup_ram_size;
@@ -27063,7 +27177,7 @@ index 9029327..92ebc66 100644
  #define DR_REG_FE_BASE                          0x60006000
  #define DR_REG_RTCCNTL_BASE                     0x60008000
 diff --git a/include/hw/misc/esp32c3_rtc_cntl.h b/include/hw/misc/esp32c3_rtc_cntl.h
-index d355202..6260e15 100644
+index d355202..e02c830 100644
 --- a/include/hw/misc/esp32c3_rtc_cntl.h
 +++ b/include/hw/misc/esp32c3_rtc_cntl.h
 @@ -1,8 +1,12 @@
@@ -27079,7 +27193,13 @@ index d355202..6260e15 100644
  
  #define TYPE_ESP32C3_RTC_CNTL "misc.esp32c3.rtc_cntl"
  #define ESP32C3_RTC_CNTL(obj) OBJECT_CHECK(ESP32C3RtcCntlState, (obj), TYPE_ESP32C3_RTC_CNTL)
-@@ -55,6 +59,26 @@ typedef struct ESP32C3RtcCntlState {
+@@ -50,11 +54,32 @@ typedef struct ESP32C3RtcCntlState {
+ 
+     uint32_t options0;
+     uint32_t scratch_reg[ESP32C3_RTC_CNTL_SCRATCH_REG_COUNT];
++    uint32_t sensor_ctrl;   /* hull's: RTC_CNTL_SENSOR_CTRL, kept as written */
+ 
+     ESP32C3ResetReason reason;
      /* IRQ used to notify the machine that we need a reset */
      qemu_irq cpu_reset;
  
@@ -27480,10 +27600,10 @@ index 45bd7e2..3b5e1f7 100644
  REG32(RTC_CNTL_OPTIONS0, 0x00)
 diff --git a/include/hw/misc/esp32s3_wifi.h b/include/hw/misc/esp32s3_wifi.h
 new file mode 100644
-index 0000000..c40137e
+index 0000000..3d9a408
 --- /dev/null
 +++ b/include/hw/misc/esp32s3_wifi.h
-@@ -0,0 +1,41 @@
+@@ -0,0 +1,45 @@
 +/*
 + * esp32s3_wifi.h -- the ESP32-S3's WiFi: its MAC, on the access point lcgamboa's
 + * model of the ESP32 and C3 has, and its radio's registers, with none behind.
@@ -27517,6 +27637,10 @@ index 0000000..c40137e
 +    MemoryRegion mem;
 +    uint32_t regs[ESP32S3_MAC_SIZE / 4];
 +    int n;
++    /* hull's, the analogue block's: the analog bus's blocks, 256 of 16
++     * registers, where the machine keeps them; its masters write into
++     * them and read block 69h's (the SARs' and the thermometer's) back. */
++    uint8_t (*ana)[16];
 +} Esp32s3RadioBlock;
 +
 +struct Esp32s3RadioState {
@@ -27569,10 +27693,10 @@ index 0000000..a972d7b
 +};
 diff --git a/include/hw/misc/esp_saradc.h b/include/hw/misc/esp_saradc.h
 new file mode 100644
-index 0000000..f195da8
+index 0000000..07397fe
 --- /dev/null
 +++ b/include/hw/misc/esp_saradc.h
-@@ -0,0 +1,56 @@
+@@ -0,0 +1,63 @@
 +#pragma once
 +
 +#include "hw/sysbus.h"
@@ -27613,6 +27737,13 @@ index 0000000..f195da8
 +     * TSENS_CLK_CONF) and the analog block 69h's register 6, its range. */
 +    const uint32_t *tsens_clk;
 +    const uint8_t *tsens_range;
++    /* The analog block 69h's sixteen registers, the SARs' initial codes
++     * and their inputs' ground, where the machine has the analog bus; and
++     * each SAR's offset and noise in steps, 0 and 0 for none: a reading is
++     * the drive then, whatever the code. */
++    const uint8_t *ana_sar;
++    int32_t sar_offset[2];
++    uint32_t sar_noise[2];
 +    uint32_t regs[ESP_SARADC_IO_SIZE / 4];
 +    EspSaradcInput input[2][ESP_SARADC_CHANNELS];
 +
