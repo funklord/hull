@@ -45,6 +45,67 @@ int hull_places_origin(const char *air, double lat, double lon, double alt, char
  * speed and course. 0, or -1 and no fix where it is not placed there. */
 int hull_places_gnss(const char *air, const char *machine, long long now_ms, hull_gnss_fix *fix);
 
+/* Where `machine` stands on air `air` at `now_ms`, and the leg it is on. */
+typedef struct {
+	double   x, y;            /* where it is now */
+	double   tx_dbm;
+	double   to_x, to_y;      /* where this leg ends; x and y where it stands still */
+	double   left_s;          /* seconds until it does, 0 where it stands still */
+	unsigned legs_after;      /* legs after this one */
+	unsigned walk_waiting;    /* legs of a walk from its plan, started as it runs */
+} hull_places_spot;
+
+/* Into `spot`: 0, or -1 where it is not placed there. */
+int hull_places_spot_of(const char *air, const char *machine, long long now_ms, hull_places_spot *spot);
+
+/* What a receiver heard from one transmitter at the last step that weighed
+ * the link, and of what: the path loss, the link's shadowing, the walls its
+ * straight path crosses and that step's fading, so that
+ * dbm = tx_dbm - loss_db + shadow_db - walls_db + fading_db, before it is
+ * rounded and held to -127 to 0 for the table. */
+typedef struct {
+	const char *tx;           /* the transmitter, while nothing on the air changes */
+	double      distance_m;
+	double      tx_dbm;
+	double      loss_db;
+	double      shadow_db;
+	double      walls_db;
+	double      fading_db;
+	double      dbm;
+} hull_places_link;
+
+/* `rx`'s links on air `air`, up to `cap` into `links`: how many, or -1
+ * where it is not placed there. A link no step has weighed yet is left
+ * out. */
+int hull_places_links(const char *air, const char *rx, hull_places_link *links, unsigned cap);
+
+/* A wall on air `air`, from (x1, y1) to (x2, y2) in metres, taking `db`
+ * off every link whose straight path crosses it. 0, or -1 with why. */
+int hull_places_wall(const char *air, double x1, double y1, double x2, double y2, double db, char *why,
+                     unsigned cap);
+
+/* Every wall on air `air` taken away. */
+void hull_places_walls_clear(const char *air);
+
+/* Air `air`'s walls, up to `cap` of them into `walls`, each X1 Y1 X2 Y2
+ * DB: how many there are. */
+unsigned hull_places_walls(const char *air, double (*walls)[5], unsigned cap);
+
+/* What the walls of air `air` take off a straight path from (ax, ay) to
+ * (bx, by), in dB: each wall the path crosses strictly between its two
+ * ends, a wall's own ends included; one along the path, parallel, none. */
+double hull_places_walls_between(const char *air, double ax, double ay, double bx, double by);
+
+/* `machine`, placed already, to walk `count` legs (as hull_places_move
+ * takes them) once it runs, which hull_places_begin starts. 0, or -1 with
+ * why. */
+int hull_places_walk_later(const char *air, const char *machine, const double *legs, unsigned count, char *why,
+                           unsigned cap);
+
+/* The walks waiting for `machine`, on every air it is placed on, begun at
+ * `now_ms`: how many were. */
+int hull_places_begin(const char *machine, long long now_ms);
+
 /* Every placed machine's table on air `air` told again at the next step,
  * changed or not, as a record of the air begins. */
 void hull_places_retell(const char *air);

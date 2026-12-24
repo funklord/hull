@@ -323,6 +323,145 @@ int main(void)
 			FAIL("a move of an unplaced machine, a leg of negative time, or an exponent of 0.5 was taken");
 	}
 	gnss_cases();
+	/* Walls: a 10 m link, -50 dBm in the open (20 - 40 - 30), less each
+	 * wall its straight path crosses. */
+	{
+		hull_places_link links[4];
+		int              n;
+
+		hull_places_set("w", "wap", 0.0, 0.0, 20.0, why, sizeof why);
+		hull_places_set("w", "wsta", 10.0, 0.0, 20.0, why, sizeof why);
+		step(50000);
+		cases++;
+		if (strcmp(table_of("wsta"), "wap=-50") != 0)
+			FAIL("10 m in the open the station heard \"%s\"", table_of("wsta"));
+		/* One wall across the path, 10 dB: -60, both ways. */
+		cases++;
+		if (hull_places_wall("w", 5.0, -5.0, 5.0, 5.0, 10.0, why, sizeof why) != 0)
+			FAIL("a wall was refused: %s", why);
+		step(50200);
+		cases++;
+		if (strcmp(table_of("wsta"), "wap=-60") != 0 || strcmp(table_of("wap"), "wsta=-60") != 0)
+			FAIL("across a 10 dB wall the station heard \"%s\" and the AP \"%s\"", table_of("wsta"),
+			     table_of("wap"));
+		/* Its parts: the loss, the wall, no shadow or fading. */
+		n = hull_places_links("w", "wsta", links, 4u);
+		cases++;
+		if (n != 1 || strcmp(links[0].tx, "wap") != 0 || links[0].distance_m != 10.0 ||
+		    links[0].loss_db != 70.0 || links[0].walls_db != 10.0 || links[0].shadow_db != 0.0 ||
+		    links[0].fading_db != 0.0 || links[0].dbm != -60.0 || links[0].tx_dbm != 20.0)
+			FAIL("the link's parts were %d: %s d=%g loss=%g walls=%g shadow=%g fading=%g dbm=%g", n,
+			     n > 0 ? links[0].tx : "", n > 0 ? links[0].distance_m : 0.0, n > 0 ? links[0].loss_db : 0.0,
+			     n > 0 ? links[0].walls_db : 0.0, n > 0 ? links[0].shadow_db : 0.0,
+			     n > 0 ? links[0].fading_db : 0.0, n > 0 ? links[0].dbm : 0.0);
+		/* A second, 6 dB: -66. */
+		hull_places_wall("w", 7.0, -1.0, 7.0, 1.0, 6.0, why, sizeof why);
+		step(50400);
+		cases++;
+		if (strcmp(table_of("wsta"), "wap=-66") != 0)
+			FAIL("across two walls, 10 and 6 dB, the station heard \"%s\"", table_of("wsta"));
+		cases++;
+		if (hull_places_walls("w", NULL, 0u) != 2u)
+			FAIL("the air said it had %u walls, not 2", hull_places_walls("w", NULL, 0u));
+		/* Parallel, beside the path or along it: not crossed. */
+		hull_places_walls_clear("w");
+		hull_places_wall("w", 0.0, 1.0, 10.0, 1.0, 10.0, why, sizeof why);
+		hull_places_wall("w", 2.0, 0.0, 8.0, 0.0, 10.0, why, sizeof why);
+		step(50600);
+		cases++;
+		if (strcmp(table_of("wsta"), "wap=-50") != 0)
+			FAIL("with walls beside and along the path the station heard \"%s\"", table_of("wsta"));
+		/* The ends: a wall ending on the path is crossed; one ending short
+		 * of it is not; a machine standing on a wall's line is on its near
+		 * side; a wall beyond the station is not between them. */
+		hull_places_walls_clear("w");
+		hull_places_wall("w", 0.0, 9.0, 1.0, 9.0, 1.0, why, sizeof why);  /* somewhere else */
+		cases++;
+		if (hull_places_walls_between("w", 0.0, 0.0, 10.0, 0.0) != 0.0)
+			FAIL("a wall far off took %g dB", hull_places_walls_between("w", 0.0, 0.0, 10.0, 0.0));
+		hull_places_walls_clear("w");
+		hull_places_wall("w", 5.0, 0.0, 5.0, 5.0, 10.0, why, sizeof why);
+		cases++;
+		if (hull_places_walls_between("w", 0.0, 0.0, 10.0, 0.0) != 10.0 ||
+		    hull_places_walls_between("w", 10.0, 0.0, 0.0, 0.0) != 10.0)
+			FAIL("a wall ending on the path was not crossed both ways");
+		hull_places_walls_clear("w");
+		hull_places_wall("w", 5.0, 0.1, 5.0, 5.0, 10.0, why, sizeof why);
+		cases++;
+		if (hull_places_walls_between("w", 0.0, 0.0, 10.0, 0.0) != 0.0)
+			FAIL("a wall ending short of the path was crossed");
+		hull_places_walls_clear("w");
+		hull_places_wall("w", 5.0, -5.0, 5.0, 5.0, 10.0, why, sizeof why);
+		cases++;
+		if (hull_places_walls_between("w", 0.0, 0.0, 5.0, 0.0) != 0.0 ||
+		    hull_places_walls_between("w", 5.0, 0.0, 0.0, 0.0) != 0.0 ||
+		    hull_places_walls_between("w", 6.0, 0.0, 9.0, 0.0) != 0.0)
+			FAIL("a machine on the wall's line, or both beyond it, were behind it");
+		/* A station walking past the end of a wall: behind it, then not. */
+		hull_places_walls_clear("w");
+		hull_places_wall("w", 5.0, -5.0, 5.0, 5.0, 10.0, why, sizeof why);
+		{
+			const double legs[] = { 10.0, 20.0, 20.0 };
+
+			hull_places_move("w", "wsta", legs, 1u, 51000, why, sizeof why);
+		}
+		step(51000);
+		cases++;
+		if (strcmp(table_of("wsta"), "wap=-60") != 0)
+			FAIL("setting off behind the wall the station heard \"%s\"", table_of("wsta"));
+		/* At (10, 5) at 56 s, the path to (0, 0) meets x = 5 at y 2.5,
+		 * behind the wall still; at (10, 11) at 62 s at y 5.5, past its
+		 * end: 14.9 m in the open, -55. */
+		step(56000);
+		cases++;
+		if (strcmp(table_of("wsta"), "wap=-61") != 0)
+			FAIL("at (10, 5), behind the wall, the station heard \"%s\"", table_of("wsta"));
+		step(62000);
+		cases++;
+		if (strcmp(table_of("wsta"), "wap=-55") != 0)
+			FAIL("past the wall's end at (10, 11) the station heard \"%s\"", table_of("wsta"));
+		/* What is refused. */
+		cases++;
+		if (hull_places_wall("w", 0.0, 0.0, 0.0, 0.0, 10.0, why, sizeof why) == 0 ||
+		    hull_places_wall("w", 0.0, 0.0, 1.0, 0.0, 101.0, why, sizeof why) == 0 ||
+		    hull_places_wall("w", 0.0, 0.0, 1.0, 0.0, -1.0, why, sizeof why) == 0)
+			FAIL("a wall of no length, or of 101 or -1 dB, was taken");
+		cases++;
+		if (hull_places_links("w", "nobody", links, 4u) != -1)
+			FAIL("an unplaced machine had links");
+	}
+	/* A walk from the plan: waiting until the machine runs, then begun. */
+	{
+		const double     legs[] = { 20.0, 0.0, 10.0, 20.0, 10.0, 5.0 };
+		hull_places_spot spot;
+
+		hull_places_set("v", "vsta", 0.0, 0.0, 20.0, why, sizeof why);
+		cases++;
+		if (hull_places_walk_later("v", "vsta", legs, 2u, why, sizeof why) != 0 ||
+		    hull_places_spot_of("v", "vsta", 60000, &spot) != 0 || spot.walk_waiting != 2u ||
+		    spot.left_s != 0.0 || spot.x != 0.0)
+			FAIL("a walk waiting was refused or already under way: %s", why);
+		cases++;
+		if (hull_places_begin("vsta", 60000) != 1 || hull_places_begin("vsta", 60000) != 0)
+			FAIL("the walk did not begin once as the machine ran");
+		cases++;
+		if (hull_places_spot_of("v", "vsta", 65000, &spot) != 0 || spot.x != 10.0 || spot.to_x != 20.0 ||
+		    spot.left_s != 5.0 || spot.legs_after != 1u || spot.walk_waiting != 0u)
+			FAIL("halfway along its first leg it was at %g, to %g in %g s, %u legs after", spot.x, spot.to_x,
+			     spot.left_s, spot.legs_after);
+		cases++;
+		if (hull_places_spot_of("v", "vsta", 80000, &spot) != 0 || spot.x != 20.0 || spot.y != 10.0 ||
+		    spot.left_s != 0.0)
+			FAIL("at its walk's end it was at %g %g", spot.x, spot.y);
+		{
+			double many[3 * 18] = { 0.0 };
+
+			cases++;
+			if (hull_places_walk_later("v", "vsta", many, 18u, why, sizeof why) == 0 ||
+			    hull_places_walk_later("v", "nobody", legs, 1u, why, sizeof why) == 0)
+				FAIL("a walk of 18 legs, or of a machine unplaced, was taken");
+		}
+	}
 	printf("places: %u cases, %u failed\n", cases, failures);
 	return failures == 0u ? 0 : 1;
 }

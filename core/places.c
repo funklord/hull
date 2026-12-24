@@ -12,7 +12,16 @@
  * them would. Fading: each STEP_MS, `fading` dB off again by a fresh draw,
  * so a signal near a station's threshold flickers across it as a real one
  * does. Both from the air's `seed`, so a run's chance can be had again.
- * Walls themselves are not modelled.
+ *
+ * Walls: segments placed on the air, each taking its dB off every link
+ * whose straight path crosses it, so a station walking behind one loses
+ * the signal there and has it back as it comes out. A path crosses a wall
+ * where the two segments meet strictly between the path's ends -- a
+ * machine standing on the wall's line is on its near side -- with the
+ * wall's own ends counted as the wall; a wall along the path, parallel to
+ * it, is not crossed. Each link's parts, the last step's, are kept for
+ * hull_places_links, which the air's record and `hull air NAME where`
+ * read.
  *
  * A machine moving goes along its legs, each a line at a steady speed, and
  * the tables of everything placed on its air are worked out again every
@@ -29,6 +38,13 @@
 #define MAX_PLACED  64
 #define STEP_MS     200
 #define MAX_LEGS    16
+#define MAX_WALLS   64
+#define NEAR        1e-9      /* metres, and their products, taken as none */
+
+typedef struct {
+	double distance, loss, shadow, walls, fading, dbm;
+	int    weighed;           /* by a step since the air last changed */
+} weighing;
 
 typedef struct {
 	char      machine[64];
@@ -39,6 +55,9 @@ typedef struct {
 	unsigned  leg_count;
 	double    tx_dbm;
 	char      told[2048];     /* the table it was last sent */
+	double    walk[MAX_LEGS + 1][3]; /* a walk from its plan, begun as it runs */
+	unsigned  walk_count;
+	weighing  heard[MAX_PLACED]; /* from each other placed here, by its index */
 } placed;
 
 typedef struct {
@@ -52,6 +71,8 @@ typedef struct {
 	double origin_lat, origin_lon, origin_alt; /* where (0, 0) is on the Earth, for a GNSS */
 	placed at[MAX_PLACED];
 	unsigned count;
+	double walls[MAX_WALLS][5];   /* x1, y1, x2, y2, dB */
+	unsigned wall_count;
 } air;
 
 static air airs[MAX_AIRS];
@@ -233,33 +254,69 @@ void hull_places_forget(const char *machine)
 			if (strcmp(airs[i].at[k].machine, machine) == 0) {
 				memmove(&airs[i].at[k], &airs[i].at[k + 1], (airs[i].count - k - 1u) * sizeof airs[i].at[0]);
 				airs[i].count--;
-				for (unsigned j = 0u; j < airs[i].count; j++)
+				for (unsigned j = 0u; j < airs[i].count; j++) {
 					airs[i].at[j].told[0] = '\0';
+					/* The indices moved: weighed again at the next step. */
+					for (unsigned l = 0u; l < MAX_PLACED; l++)
+						airs[i].at[j].heard[l].weighed = 0;
+				}
 				break;
 			}
 }
 
+/* Whether the path from a to b crosses the wall from c to d: they meet
+ * strictly between a and b, anywhere from c to d inclusive; parallel, no. */
+static int crosses(double ax, double ay, double bx, double by, const double *wall)
+{
+	double px = bx - ax, py = by - ay;
+	double qx = wall[2] - wall[0], qy = wall[3] - wall[1];
+	double denominator = px * qy - py * qx;
+	double length = hypot(px, py) * hypot(qx, qy);
+	double t, u;
+
+	if (length < NEAR || fabs(denominator) <= 1e-12 * length)
+		return 0;
+	t = ((wall[0] - ax) * qy - (wall[1] - ay) * qx) / denominator;
+	u = ((wall[0] - ax) * py - (wall[1] - ay) * px) / denominator;
+	return t > 1e-9 && t < 1.0 - 1e-9 && u >= -1e-9 && u <= 1.0 + 1e-9;
+}
+
+static double walls_between(const air *a, double ax, double ay, double bx, double by)
+{
+	double db = 0.0;
+
+	for (unsigned i = 0u; a != NULL && i < a->wall_count; i++)
+		if (crosses(ax, ay, bx, by, a->walls[i]))
+			db += a->walls[i][4];
+	return db;
+}
+
 /* What `r` hears from `t` on `a` at `now`: the path loss, the link's
- * shadowing and, where the air fades, a fresh draw. */
+ * shadowing, the walls between them and, where the air fades, a fresh
+ * draw; each part kept as `r`'s link from `t`. */
 static double heard(air *a, placed *r, placed *t, long long now)
 {
-	double rx, ry, tx, ty, d, dbm;
+	double rx, ry, tx, ty, d, loss, shadow = 0.0, walls, fading = 0.0, dbm;
+	weighing *l = &r->heard[t - a->at];
 
 	next_leg(r, now);
 	next_leg(t, now);
 	where(r, now, &rx, &ry);
 	where(t, now, &tx, &ty);
 	d = hypot(tx - rx, ty - ry);
-	dbm = t->tx_dbm - (a->loss_db + 10.0 * a->exponent * log10(d < 1.0 ? 1.0 : d));
+	loss = a->loss_db + 10.0 * a->exponent * log10(d < 1.0 ? 1.0 : d);
 	if (a->shadow_db > 0.0) {
-		unsigned long long link = hash_name(r->machine) ^ hash_name(t->machine);
+		unsigned long long pair = hash_name(r->machine) ^ hash_name(t->machine);
 
-		dbm += a->shadow_db * normal(a->seed ^ link, a->seed ^ link ^ 0x5bd1e995ull);
+		shadow = a->shadow_db * normal(a->seed ^ pair, a->seed ^ pair ^ 0x5bd1e995ull);
 	}
+	walls = walls_between(a, tx, ty, rx, ry);
 	if (a->fading_db > 0.0) {
 		a->state = mix(a->state);
-		dbm += a->fading_db * normal(a->state, a->state ^ 0x2545f4914f6cdd1dull);
+		fading = a->fading_db * normal(a->state, a->state ^ 0x2545f4914f6cdd1dull);
 	}
+	dbm = t->tx_dbm - loss + shadow - walls + fading;
+	*l = (weighing){ d, loss, shadow, walls, fading, dbm, 1 };
 	return dbm;
 }
 
@@ -393,4 +450,136 @@ int hull_places_gnss(const char *name, const char *machine, long long now_ms, hu
 	}
 	fix->fixed = 1;
 	return 0;
+}
+
+int hull_places_spot_of(const char *name, const char *machine, long long now_ms, hull_places_spot *spot)
+{
+	placed *p = find_placed(find_air(name, 0), machine);
+
+	if (p == NULL)
+		return -1;
+	next_leg(p, now_ms);
+	where(p, now_ms, &spot->x, &spot->y);
+	spot->tx_dbm = p->tx_dbm;
+	spot->to_x = p->to_x;
+	spot->to_y = p->to_y;
+	spot->left_s = p->to_ms > now_ms ? (double)(p->to_ms - now_ms) / 1000.0 : 0.0;
+	spot->legs_after = p->leg_count;
+	spot->walk_waiting = p->walk_count;
+	return 0;
+}
+
+int hull_places_links(const char *name, const char *rx, hull_places_link *links, unsigned cap)
+{
+	air    *a = find_air(name, 0);
+	placed *r = find_placed(a, rx);
+	int     n = 0;
+
+	if (r == NULL)
+		return -1;
+	for (unsigned t = 0u; t < a->count && (unsigned)n < cap; t++) {
+		const weighing *l = &r->heard[t];
+
+		if (&a->at[t] == r || !l->weighed)
+			continue;
+		links[n++] = (hull_places_link){ a->at[t].machine, l->distance, a->at[t].tx_dbm, l->loss, l->shadow,
+		                                 l->walls, l->fading, l->dbm };
+	}
+	return n;
+}
+
+int hull_places_wall(const char *name, double x1, double y1, double x2, double y2, double db, char *why,
+                     unsigned cap)
+{
+	air *a = find_air(name, 1);
+
+	if (a == NULL) {
+		snprintf(why, cap, "places on %u airs at most", MAX_AIRS);
+		return -1;
+	}
+	if (a->wall_count == MAX_WALLS) {
+		snprintf(why, cap, "%u walls on an air at most", MAX_WALLS);
+		return -1;
+	}
+	if (!(db >= 0.0 && db <= 100.0) || !isfinite(x1) || !isfinite(y1) || !isfinite(x2) || !isfinite(y2) ||
+	    hypot(x2 - x1, y2 - y1) < 0.01) {
+		snprintf(why, cap, "a wall is X1 Y1 X2 Y2 in metres, a centimetre long at least, and 0 to 100 dB");
+		return -1;
+	}
+	a->walls[a->wall_count][0] = x1;
+	a->walls[a->wall_count][1] = y1;
+	a->walls[a->wall_count][2] = x2;
+	a->walls[a->wall_count][3] = y2;
+	a->walls[a->wall_count][4] = db;
+	a->wall_count++;
+	for (unsigned i = 0u; i < a->count; i++)
+		a->at[i].told[0] = '\0';   /* each told again */
+	return 0;
+}
+
+void hull_places_walls_clear(const char *name)
+{
+	air *a = find_air(name, 0);
+
+	if (a == NULL)
+		return;
+	a->wall_count = 0u;
+	for (unsigned i = 0u; i < a->count; i++)
+		a->at[i].told[0] = '\0';
+}
+
+unsigned hull_places_walls(const char *name, double (*walls)[5], unsigned cap)
+{
+	air *a = find_air(name, 0);
+
+	if (a == NULL)
+		return 0u;
+	for (unsigned i = 0u; i < a->wall_count && i < cap; i++)
+		memcpy(walls[i], a->walls[i], sizeof walls[i]);
+	return a->wall_count;
+}
+
+double hull_places_walls_between(const char *name, double ax, double ay, double bx, double by)
+{
+	return walls_between(find_air(name, 0), ax, ay, bx, by);
+}
+
+int hull_places_walk_later(const char *name, const char *machine, const double *legs, unsigned count, char *why,
+                           unsigned cap)
+{
+	placed *p = find_placed(find_air(name, 0), machine);
+
+	if (p == NULL) {
+		snprintf(why, cap, "%.64s is not placed on air %.80s", machine, name);
+		return -1;
+	}
+	if (count == 0u || count > MAX_LEGS + 1u) {
+		snprintf(why, cap, "a walk is 1 to %u legs", MAX_LEGS + 1u);
+		return -1;
+	}
+	for (unsigned i = 0u; i < count; i++)
+		if (!(legs[3 * i + 2] >= 0.0 && legs[3 * i + 2] <= 86400.0)) {
+			snprintf(why, cap, "a leg takes 0 to 86400 seconds");
+			return -1;
+		}
+	memcpy(p->walk, legs, count * sizeof p->walk[0]);
+	p->walk_count = count;
+	return 0;
+}
+
+int hull_places_begin(const char *machine, long long now_ms)
+{
+	int  begun = 0;
+	char why[160];
+
+	for (unsigned i = 0u; i < air_count; i++) {
+		placed *p = find_placed(&airs[i], machine);
+
+		if (p == NULL || p->walk_count == 0u)
+			continue;
+		if (hull_places_move(airs[i].name, machine, &p->walk[0][0], p->walk_count, now_ms, why, sizeof why) == 0)
+			begun++;
+		p->walk_count = 0u;
+	}
+	return begun;
 }
