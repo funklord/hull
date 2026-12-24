@@ -199,7 +199,8 @@ static void usage(FILE *out)
 	      "       hull air NAME signal MACHINE [TX[/N]=DBM]...\n"
 	      "       hull air NAME place MACHINE X Y [tx=DBM] | move MACHINE X Y SECONDS [X Y SECONDS]... |\n"
 	      "                     model [exponent=N] [loss=DB] [shadow=DB] [fading=DB] [seed=N] |\n"
-	      "                     record FILE [lines=N] | record stop | channels | origin LAT LON [ALT]\n"
+	      "                     record FILE [lines=N] | record stop | channels | origin LAT LON [ALT] |\n"
+	      "                     mark TEXT... | where MACHINE | wall X1 Y1 X2 Y2 DB | walls FILE|none\n"
 	      "       hull ssh ID | hull proxy-ssh HOST\n"
 	      "       hull ssh-config [--remove] | hull gc\n"
 	      "       hull systemd [-f FILE] [NAME]\n"
@@ -11597,7 +11598,9 @@ static void print_way(const hull_sexpr_doc *body, const hull_sexpr_form *way, co
  * before; one nobody names a room away, -50 dBm; below -90, nothing. Or by
  * places (section 8.2): `place MACHINE X Y [tx=DBM]`, in metres, sending at
  * 20 dBm unless told; `move MACHINE X Y SECONDS`, in a line; `model
- * [exponent=N] [loss=DB]`, the path loss, 3 and 40 dB at a metre. */
+ * [exponent=N] [loss=DB]`, the path loss, 3 and 40 dB at a metre; `wall X1
+ * Y1 X2 Y2 DB` and `walls FILE|none`; `mark TEXT...` into its record;
+ * `where MACHINE`, printed as the core answers it. */
 static int air_command(int argc, char **argv)
 {
 	hull_wire wire;
@@ -11733,6 +11736,142 @@ static int air_command(int argc, char **argv)
 		}
 		hull_wire_close(&wire);
 		return 0;
+	}
+	if (argc == 5 && strcmp(argv[3], "where") == 0) {
+		hull_sexpr_doc  body;
+		hull_sexpr_form value;
+		static char     text[16384];
+
+		if ((status = connect_core(&wire, 0)) != 0) {
+			if (status == 1)
+				fprintf(stderr, "hull: no core is running, so no machine is on an air\n");
+			return status == 1 ? 1 : 2;
+		}
+		hull_msg_raw(&m, "(3:air");
+		hull_msg_channel(&m, 1u);
+		msg_entry(&m, "how", "where");
+		msg_entry(&m, "machine", argv[4]);
+		msg_entry(&m, "name", argv[2]);
+		hull_msg_raw(&m, ")");
+		status = m.failed || hull_wire_send(wire.fd, &m) != 0 ? 1 : 0;
+		hull_msg_free(&m);
+		if (status == 0 && hull_wire_read(&wire, &body) != HULL_WIRE_OK) {
+			fprintf(stderr, "hull: the core went away\n");
+			status = 1;
+		} else if (status == 0 && hull_msg_is(&body, "air") && hull_msg_find(&body, "text", &value) &&
+		           hull_msg_string(&body, &value, text, sizeof text)) {
+			fputs(text, stdout);
+		} else if (status == 0) {
+			char reason[512] = "an answer of another kind";
+
+			if (hull_msg_find(&body, "reason", &value))
+				hull_msg_string(&body, &value, reason, sizeof reason);
+			fprintf(stderr, "hull: %s\n", reason);
+			status = 1;
+		}
+		hull_wire_close(&wire);
+		return status;
+	}
+	/* mark TEXT...: a line of the test's own into the air's record. */
+	if (argc >= 5 && strcmp(argv[3], "mark") == 0) {
+		char   text[1024];
+		size_t at = 0u;
+
+		for (int i = 4; i < argc; i++) {
+			if (at + strlen(argv[i]) + 2u > sizeof text) {
+				fprintf(stderr, "hull: air: a mark is 1000 bytes at most\n");
+				return 2;
+			}
+			at += (size_t)snprintf(text + at, sizeof text - at, "%s%s", at != 0u ? " " : "", argv[i]);
+		}
+		if ((status = connect_core(&wire, 0)) != 0) {
+			if (status == 1)
+				fprintf(stderr, "hull: no core is running, so no air is recorded\n");
+			return status == 1 ? 1 : 2;
+		}
+		hull_msg_raw(&m, "(3:air");
+		hull_msg_channel(&m, 1u);
+		msg_entry(&m, "how", "mark");
+		msg_entry(&m, "name", argv[2]);
+		msg_entry(&m, "text", text);
+		hull_msg_raw(&m, ")");
+		status = m.failed || hull_wire_send(wire.fd, &m) != 0 ? 1 : answered(&wire);
+		hull_msg_free(&m);
+		hull_wire_close(&wire);
+		return status;
+	}
+	/* wall X1 Y1 X2 Y2 DB adds one; walls FILE replaces them all with the
+	 * file's, a wall a line, `#` beginning a comment; walls none takes them
+	 * away. */
+	if ((argc == 9 && strcmp(argv[3], "wall") == 0) || (argc == 5 && strcmp(argv[3], "walls") == 0)) {
+		char   walls[64][160];
+		size_t count = 0u;
+
+		if (strcmp(argv[3], "wall") == 0) {
+			char *end;
+
+			for (int i = 4; i < 9; i++) {
+				(void)strtod(argv[i], &end);
+				if (end == argv[i] || *end != '\0') {
+					fprintf(stderr, "hull: air: a wall is X1 Y1 X2 Y2 DB, numbers, not %s\n", argv[i]);
+					return 2;
+				}
+			}
+			snprintf(walls[count++], sizeof walls[0], "%s %s %s %s %s", argv[4], argv[5], argv[6], argv[7],
+			         argv[8]);
+		} else if (strcmp(argv[4], "none") != 0) {
+			FILE    *file = fopen(argv[4], "r");
+			char     line[512];
+			unsigned number = 0u;
+
+			if (file == NULL) {
+				fprintf(stderr, "hull: air: %s: %s\n", argv[4], strerror(errno));
+				return 2;
+			}
+			while (fgets(line, sizeof line, file) != NULL) {
+				double w[5];
+				char  *hash = strchr(line, '#');
+				char   rest;
+
+				number++;
+				if (hash != NULL)
+					*hash = '\0';
+				if (strspn(line, " \t\r\n") == strlen(line))
+					continue;
+				if (sscanf(line, "%lf %lf %lf %lf %lf %c", &w[0], &w[1], &w[2], &w[3], &w[4], &rest) != 5 ||
+				    count == 64u) {
+					fprintf(stderr, "hull: air: %s:%u: %s\n", argv[4], number,
+					        count == 64u ? "64 walls at most" : "a wall is X1 Y1 X2 Y2 DB");
+					fclose(file);
+					return 2;
+				}
+				snprintf(walls[count++], sizeof walls[0], "%.17g %.17g %.17g %.17g %.17g", w[0], w[1], w[2],
+				         w[3], w[4]);
+			}
+			fclose(file);
+		}
+		if ((status = connect_core(&wire, 0)) != 0) {
+			if (status == 1)
+				fprintf(stderr, "hull: no core is running, so no machine is on an air\n");
+			return status == 1 ? 1 : 2;
+		}
+		/* walls: none first, then each, answered in turn. */
+		for (size_t i = 0u; status == 0 && i <= count; i++) {
+			if (i == 0u && strcmp(argv[3], "wall") == 0)
+				continue;
+			memset(&m, 0, sizeof m);
+			hull_msg_raw(&m, "(3:air");
+			hull_msg_channel(&m, 1u);
+			msg_entry(&m, "how", i == 0u ? "walls" : "wall");
+			msg_entry(&m, "name", argv[2]);
+			if (i != 0u)
+				msg_entry(&m, "numbers", walls[i - 1u]);
+			hull_msg_raw(&m, ")");
+			status = m.failed || hull_wire_send(wire.fd, &m) != 0 ? 1 : answered(&wire);
+			hull_msg_free(&m);
+		}
+		hull_wire_close(&wire);
+		return status;
 	}
 	/* record FILE [lines=N], or record stop: the core writes the file, so
 	 * it is named to it whole. */

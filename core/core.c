@@ -5198,8 +5198,14 @@ static int send_signals(const char *name, const char *machine, char *signals, ch
  * each table the places send, a line each, `MS RX X Y TX=DBM...` -- the
  * milliseconds since the record began, the receiver, where it stood, what
  * it heard -- so that a test reads after a run where a station roamed, not
- * only that it did. The core writes the file, as the user, by its whole
- * path; `lines` of it, a hundred thousand where none is given.
+ * only that it did. Lines of other kinds begin with their kind's word, so
+ * that a reader of the tables alone, which takes lines beginning with a
+ * digit, reads them as before: `step MS UTC [late=MS]` before each step's
+ * lines, its wall-clock time and how late it ran; `link MS RX TX ...`
+ * after each table, each link's parts; `mark MS UTC TEXT`, a test's own;
+ * `wall MS X1 Y1 X2 Y2 DB` and `walls MS none`. The core writes the file,
+ * as the user, by its whole path; `lines` of it, a hundred thousand where
+ * none is given.
  */
 #define MAX_RECORDS      8
 #define RECORD_LINES     100000ull
@@ -5211,6 +5217,7 @@ typedef struct {
 	FILE              *file;
 	long long          began_ms;
 	unsigned long long left;
+	int                stepped;   /* this step's `step` line written */
 } air_record;
 
 static air_record records[MAX_RECORDS];
@@ -5232,23 +5239,130 @@ static void end_record(air_record *r, const char *why)
 	r->file = NULL;
 }
 
-static void record_line(const char *name, const char *machine, const char *signals)
+/* The wall clock, UTC to the millisecond: 2026-12-24T01:02:03.456Z. */
+static void utc_now(char *text, size_t cap)
 {
-	air_record *r = record_of(name);
-	double      x = 0.0, y = 0.0;
-	long long   now = monotonic_ms();
+	struct timespec now;
+	struct tm       parts;
 
-	if (r == NULL)
-		return;
-	if (hull_places_where(name, machine, now, &x, &y) != 0)
-		return;
-	if (fprintf(r->file, "%lld %s %.1f %.1f %s\n", now - r->began_ms, machine, x, y, signals) < 0 ||
-	    fflush(r->file) != 0) {
+	size_t          at;
+
+	clock_gettime(CLOCK_REALTIME, &now);
+	gmtime_r(&now.tv_sec, &parts);
+	at = strftime(text, cap, "%Y-%m-%dT%H:%M:%S", &parts);
+	snprintf(text + at, cap - at, ".%03dZ", (int)(now.tv_nsec / 1000000L));
+}
+
+/* One line into `r`, as the count of its lines allows. */
+static void record_write(air_record *r, const char *line)
+{
+	if (fputs(line, r->file) < 0 || fflush(r->file) != 0) {
 		end_record(r, strerror(errno));
 		return;
 	}
 	if (--r->left == 0u)
 		end_record(r, "its lines were written");
+}
+
+/* How late the step being taken ran, past when it was due. */
+static long long step_late_ms;
+
+/* `step MS UTC [late=MS]`, once in a step, before its first line. */
+static void record_step(air_record *r, long long now)
+{
+	char line[128];
+	char utc[40];
+	int  at;
+
+	if (r->stepped)
+		return;
+	r->stepped = 1;
+	utc_now(utc, sizeof utc);
+	at = snprintf(line, sizeof line, "step %lld %s", now - r->began_ms, utc);
+	if (step_late_ms > 100)
+		snprintf(line + at, sizeof line - (size_t)at, " late=%lld", step_late_ms);
+	strcat(line, "\n");
+	record_write(r, line);
+}
+
+static void record_line(const char *name, const char *machine, const char *signals)
+{
+	air_record      *r = record_of(name);
+	hull_places_link links[64];
+	double           x = 0.0, y = 0.0;
+	long long        now = monotonic_ms();
+	char             line[4300];
+	int              n;
+
+	if (r == NULL)
+		return;
+	if (hull_places_where(name, machine, now, &x, &y) != 0)
+		return;
+	record_step(r, now);
+	if ((r = record_of(name)) == NULL)
+		return;
+	snprintf(line, sizeof line, "%lld %s %.1f %.1f %s\n", now - r->began_ms, machine, x, y, signals);
+	record_write(r, line);
+	/* Each link's parts, as the step just weighed them, unrounded. */
+	n = hull_places_links(name, machine, links, 64u);
+	for (int i = 0; i < n && (r = record_of(name)) != NULL; i++) {
+		snprintf(line, sizeof line, "link %lld %s %s d=%.1f tx=%.0f loss=%.1f shadow=%+.1f walls=%.1f "
+		         "fading=%+.1f dbm=%.1f\n", now - r->began_ms, machine, links[i].tx, links[i].distance_m,
+		         links[i].tx_dbm, links[i].loss_db, links[i].shadow_db, links[i].walls_db, links[i].fading_db,
+		         links[i].dbm);
+		record_write(r, line);
+	}
+}
+
+/* A step that ran late, said on the core's log at most every ten seconds
+ * with how many were since: at a load of 150 it may be every step. */
+static void places_late(long long now)
+{
+	static long long said_ms = -10000;
+	static unsigned  since;
+
+	since++;
+	if (now - said_ms < 10000)
+		return;
+	fprintf(stderr, "hull core: the places' step ran %lld ms past due, %u late since this was last said\n",
+	        step_late_ms, since);
+	said_ms = now;
+	since = 0u;
+}
+
+/* A step of the places beginning: no record's `step` line written yet. */
+static void places_stepping(long long now)
+{
+	(void)now;
+	for (unsigned i = 0u; i < MAX_RECORDS; i++)
+		records[i].stepped = 0;
+}
+
+/* And ended: a step that ran late says so in every record, though it
+ * changed no table. */
+static void places_stepped(long long now)
+{
+	if (step_late_ms <= 100)
+		return;
+	for (unsigned i = 0u; i < MAX_RECORDS; i++)
+		if (records[i].file != NULL)
+			record_step(&records[i], now);
+}
+
+/* `wall MS X1 Y1 X2 Y2 DB`, or `walls MS none` where `wall` is NULL. */
+static void record_wall(const char *name, const double *wall)
+{
+	air_record *r = record_of(name);
+	char        line[256];
+
+	if (r == NULL)
+		return;
+	if (wall == NULL)
+		snprintf(line, sizeof line, "walls %lld none\n", monotonic_ms() - r->began_ms);
+	else
+		snprintf(line, sizeof line, "wall %lld %.2f %.2f %.2f %.2f %.1f\n", monotonic_ms() - r->began_ms,
+		         wall[0], wall[1], wall[2], wall[3], wall[4]);
+	record_write(r, line);
 }
 
 /* `record PATH LINES` begins one, an empty path ends it. */
@@ -5297,9 +5411,100 @@ static int air_record_command(const char *name, const char *path, const char *li
 	snprintf(r->path, sizeof r->path, "%s", path);
 	r->began_ms = monotonic_ms();
 	r->left = n;
-	fprintf(r->file, "# hull air %s: MS RX X Y TX=DBM...\n", name);
+	r->stepped = 0;
+	{
+		double   walls[64][5];
+		unsigned count = hull_places_walls(name, walls, 64u);
+		char     utc[40];
+
+		utc_now(utc, sizeof utc);
+		fprintf(r->file, "# hull air %s: MS RX X Y TX=DBM...\n"
+		        "# began %s; MS counts from then, on the core's monotonic clock\n"
+		        "# step MS UTC [late=MS]: a step of the places, its wall-clock time, and late= where it ran\n"
+		        "#   more than 100 ms past due; the tables and links after it are that step's\n"
+		        "# link MS RX TX d=M tx=DBM loss=DB shadow=DB walls=DB fading=DB dbm=DBM: after RX's table,\n"
+		        "#   each link's parts, dbm = tx - loss + shadow - walls + fading, before rounding\n"
+		        "# mark MS UTC TEXT: hull air %s mark TEXT\n"
+		        "# wall MS X1 Y1 X2 Y2 DB: a wall placed; walls MS none: all taken away\n", name, utc, name);
+		for (unsigned i = 0u; i < count && i < 64u; i++)
+			record_wall(name, walls[i]);
+	}
 	fprintf(stderr, "hull core: air %s: recorded into %s, %llu lines at most\n", name, path, n);
 	hull_places_retell(name);
+	return 0;
+}
+
+/* `mark MS UTC TEXT` into air `name`'s record. 0, or -1 with why. */
+static int air_mark(const char *name, const char *text, char *why, size_t cap)
+{
+	air_record *r = record_of(name);
+	char        line[1200];
+	char        utc[40];
+
+	if (r == NULL) {
+		snprintf(why, cap, "air %.64s has no record to mark", name);
+		return -1;
+	}
+	for (const char *at = text; *at != '\0'; at++)
+		if ((unsigned char)*at < ' ' || *at == 0x7f) {
+			snprintf(why, cap, "a mark is one line of text");
+			return -1;
+		}
+	utc_now(utc, sizeof utc);
+	snprintf(line, sizeof line, "mark %lld %s %s\n", monotonic_ms() - r->began_ms, utc, text);
+	record_write(r, line);
+	return 0;
+}
+
+/*
+ * `hull air NAME where MACHINE`: where it stands now and the leg it is on,
+ * then each link it is in, either way, as the last step weighed it -- the
+ * record's `link` lines without their time -- into `text`.
+ */
+static int air_where(const char *name, const char *machine, char *text, size_t cap, char *why, size_t why_cap)
+{
+	hull_places_spot spot;
+	hull_places_link links[64];
+	size_t           at;
+	int              n;
+
+	if (hull_places_spot_of(name, machine, monotonic_ms(), &spot) != 0) {
+		snprintf(why, why_cap, "%.64s is not placed on air %.64s", machine, name);
+		return -1;
+	}
+	at = (size_t)snprintf(text, cap, "place %s %.1f %.1f tx=%.0f", machine, spot.x, spot.y, spot.tx_dbm);
+	if (spot.left_s > 0.0)
+		at += (size_t)snprintf(text + at, cap - at, " to %.1f %.1f in=%.1f legs=%u", spot.to_x, spot.to_y,
+		                       spot.left_s, spot.legs_after);
+	else if (spot.walk_waiting != 0u)
+		at += (size_t)snprintf(text + at, cap - at, " walk=%u", spot.walk_waiting);
+	at += (size_t)snprintf(text + at, cap - at, "\n");
+	/* What it hears, then what each other hears of it. */
+	n = hull_places_links(name, machine, links, 64u);
+	for (int i = 0; i < n && at + 200u < cap; i++)
+		at += (size_t)snprintf(text + at, cap - at, "link %s %s d=%.1f tx=%.0f loss=%.1f shadow=%+.1f "
+		                       "walls=%.1f fading=%+.1f dbm=%.1f\n", machine, links[i].tx, links[i].distance_m,
+		                       links[i].tx_dbm, links[i].loss_db, links[i].shadow_db, links[i].walls_db,
+		                       links[i].fading_db, links[i].dbm);
+	{
+		const char *others[64];
+		unsigned    count = 0u;
+
+		for (int i = 0; i < n && count < 64u; i++)
+			others[count++] = links[i].tx;
+		for (unsigned k = 0u; k < count; k++) {
+			hull_places_link back[64];
+			int              m = hull_places_links(name, others[k], back, 64u);
+
+			for (int i = 0; i < m && at + 200u < cap; i++)
+				if (strcmp(back[i].tx, machine) == 0)
+					at += (size_t)snprintf(text + at, cap - at, "link %s %s d=%.1f tx=%.0f loss=%.1f "
+					                       "shadow=%+.1f walls=%.1f fading=%+.1f dbm=%.1f\n", others[k],
+					                       machine, back[i].distance_m, back[i].tx_dbm, back[i].loss_db,
+					                       back[i].shadow_db, back[i].walls_db, back[i].fading_db,
+					                       back[i].dbm);
+		}
+	}
 	return 0;
 }
 
@@ -5353,7 +5558,9 @@ static long long gnss_step(void)
 /*
  * `hull air NAME signal RX ...`, `place MACHINE X Y [tx=DBM]`, `move
  * MACHINE X Y SECONDS` and `model [exponent=N] [loss=DB]` (section 8.2):
- * by hand, or by where the machines are.
+ * by hand, or by where the machines are; `wall X1 Y1 X2 Y2 DB` and `walls`
+ * (none) between them; `record`, `mark TEXT` into it, and `where MACHINE`,
+ * answered `air` with the text.
  */
 /* `hull air NAME channels` (section 8.2, air time): each channel the air's
  * radios have sent on, by frequency, with the frames it carried, the air
@@ -5409,7 +5616,7 @@ static void handle_air(client *c, uint32_t ch, const hull_sexpr_doc *body)
 		return;
 	}
 	if (hull_msg_find(body, "how", &value) && !hull_msg_string(body, &value, how, sizeof how)) {
-		send_error(c, ch, "air's how is signal, place, move, model, record, channels or origin");
+		send_error(c, ch, "air's how is signal, place, move, model, record, channels, origin, where, mark, wall or walls");
 		return;
 	}
 	if (hull_msg_find(body, "numbers", &value) && !hull_msg_string(body, &value, numbers, sizeof numbers)) {
@@ -5421,9 +5628,62 @@ static void handle_air(client *c, uint32_t ch, const hull_sexpr_doc *body)
 		return;
 	}
 	if (strcmp(how, "model") != 0 && strcmp(how, "record") != 0 && strcmp(how, "origin") != 0 &&
+	    strcmp(how, "mark") != 0 && strcmp(how, "wall") != 0 && strcmp(how, "walls") != 0 &&
 	    (!hull_msg_find(body, "machine", &value) || !hull_msg_string(body, &value, machine, sizeof machine) ||
 	     !is_label(machine))) {
 		send_error(c, ch, "air names the machine");
+		return;
+	}
+	if (strcmp(how, "where") == 0) {
+		static char text[16384];
+		hull_msg    m = { 0 };
+
+		if (air_where(name, machine, text, sizeof text, why, sizeof why) != 0) {
+			send_error(c, ch, why);
+			return;
+		}
+		hull_msg_raw(&m, "(3:air");
+		hull_msg_channel(&m, ch);
+		hull_msg_raw(&m, "(4:text");
+		hull_msg_text(&m, text);
+		hull_msg_raw(&m, "))");
+		send_to(c, &m);
+		return;
+	}
+	if (strcmp(how, "mark") == 0) {
+		char text[1024] = "";
+
+		if (!hull_msg_find(body, "text", &value) || !hull_msg_string(body, &value, text, sizeof text)) {
+			send_error(c, ch, "air's mark is a line of text, 1000 bytes at most");
+			return;
+		}
+		if (air_mark(name, text, why, sizeof why) != 0) {
+			send_error(c, ch, why);
+			return;
+		}
+		send_simple(c, "(4:done", ch);
+		return;
+	}
+	if (strcmp(how, "wall") == 0 || strcmp(how, "walls") == 0) {
+		double wall[5];
+
+		if (strcmp(how, "walls") == 0) {
+			hull_places_walls_clear(name);
+			record_wall(name, NULL);
+			fprintf(stderr, "hull core: air %s: its walls taken away\n", name);
+		} else if (sscanf(numbers, "%lf %lf %lf %lf %lf", &wall[0], &wall[1], &wall[2], &wall[3], &wall[4]) != 5) {
+			send_error(c, ch, "wall is X1 Y1 X2 Y2 DB");
+			return;
+		} else if (hull_places_wall(name, wall[0], wall[1], wall[2], wall[3], wall[4], why, sizeof why) != 0) {
+			send_error(c, ch, why);
+			return;
+		} else {
+			record_wall(name, wall);
+			fprintf(stderr, "hull core: air %s: a wall from %.2f %.2f to %.2f %.2f, %.1f dB\n", name, wall[0],
+			        wall[1], wall[2], wall[3], wall[4]);
+		}
+		places_due = 0;           /* every link weighed again, at once */
+		send_simple(c, "(4:done", ch);
 		return;
 	}
 	if (strcmp(how, "record") == 0) {
@@ -7116,8 +7376,17 @@ static int core_loop(const char *host_arch, const char *broker_dir)
 		end_leases_due();
 		/* Machines placed on airs: their tables again while one moves. */
 		if (places_due >= 0 && monotonic_ms() >= places_due) {
-			long next = hull_places_step(monotonic_ms(), tell_places);
+			long long now = monotonic_ms();
+			long      next;
 
+			/* A step asked for at once (0) is never late; one due by
+			 * the clock is, by however far past it the loop came. */
+			step_late_ms = places_due > 0 ? now - places_due : 0;
+			if (step_late_ms > 100)
+				places_late(now);
+			places_stepping(now);
+			next = hull_places_step(now, tell_places);
+			places_stepped(now);
 			places_due = next < 0 ? -1 : monotonic_ms() + next;
 		}
 		/* GNSS receivers: their NMEA at each second of the host's clock. */

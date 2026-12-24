@@ -544,8 +544,10 @@ struct inject {
 }
 
 // What the radios of `machine` hear on air `name` (section 8, Airs):
-// `signals`, `TX[/N]=DBM ...`, replacing what it was told before. The
-// core reads the entries by key; answered `done`.
+// `signals`, `TX[/N]=DBM ...`, replacing what it was told before; or, by
+// `how`, a place, a move, the model, a wall or none, a record, a mark's
+// `text` into it, or `where` the machine is. The core reads the entries by
+// key; answered `done`, or `where` by `air` (air_answer).
 struct air {
 	preamble u8[5] = "3:air";
 	channel  ch;
@@ -609,6 +611,7 @@ struct core_message {
 		case SLOTS:     slots       slots;
 		case MEMBERS:   members     members;
 		case CLAIM:     claimed     claim;
+		case AIR:       air_answer  air;
 		case ERROR:     failure     error;
 		default:        unknown     unknown;
 	}
@@ -824,6 +827,16 @@ struct runs {
 	preamble u8[6] = "4:runs";
 	channel  ch;
 	form     items[]  until ")";
+}
+
+// `air`'s answer to `where`: where the machine stands and each link it is
+// in, lines of text as `hull air NAME where` prints them (section 8.2).
+struct air_answer {
+	preamble u8[5] = "3:air";
+	channel  ch;
+	preamble u8[7] = "(4:text";
+	atom  text;
+	preamble u8[2] = "))";
 }
 
 // `pools`' answer: each pool, its capacity and its slots, framed.
