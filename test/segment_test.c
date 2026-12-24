@@ -2382,6 +2382,7 @@ int main(void)
 		close(a);
 		close(b);
 		close(c);
+	}
 	/* Collisions on a LoRa air (section 8.2): a and b, 100 m either side
 	 * of r, each heard there at -80 dBm. Two packets overlapping in time
 	 * on one channel are both lost at r, counted `collided` -- a ending
