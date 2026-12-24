@@ -528,6 +528,7 @@ static const char *const microphone_values[] = { "silence", "tone", NULL };
 static const char *const phone_gpu_values[]  = { "auto", "host", "software", NULL };
 static const char *const transport_values[]  = { "auto", "vsock", "serial", "uart", NULL };
 static const char *const gpu_values[]        = { "2d", "virgl", "venus", NULL };
+static const char *const usb_values[]        = { "host", NULL };
 static const char *const sound_values[]      = { "none", "virtio", NULL };
 static const char *const share_values[]      = { "auto", "9p", "virtiofs", NULL };
 static const char *const fill_values[]       = { "image", NULL };
@@ -1002,6 +1003,8 @@ static const key pc_keys[] = {
 	{ .name = "nand",    .type = RECORD, .record = &board_nand },
 	{ .name = "stop",    .type = RECORD, .record = &board_stop },
 	{ .name = "boot0",   .type = BOOLEAN },
+	/* (usb host): a scripted host on a board's USB, `hull exec ID -- usb`. */
+	{ .name = "usb",     .type = CHOICE, .choices = usb_values },
 	{ .name = "slow_clock", .type = COUNT },
 	{ .name = "efuse",   .type = STRING, .value = nonempty },
 };

@@ -292,7 +292,7 @@ BOARD_PARTS := $(if $(BOARD_AVR),$(BUILD_DIR)/test/board-fw/parts_avr.elf)
 BOARD_BLANK := $(if $(BOARD_AVR),$(BUILD_DIR)/test/board-fw/blank_avr.elf)
 BOARD_W5500 := $(if $(BOARD_AVR),$(BUILD_DIR)/test/board-fw/net_avr.elf)
 BOARD_FLASH := $(if $(BOARD_ARM),$(addprefix $(BUILD_DIR)/test/board-fw/, flash_f1.elf flash_l4.elf timer_f1.elf timer_l4.elf \
-                                    rtc_standby.elf rtc_shutdown.elf))
+                                    rtc_standby.elf rtc_shutdown.elf usb_l4.elf))
 BOARD_8051 := $(if $(shell command -v $(SDCC) 2>/dev/null),$(BUILD_DIR)/test/board-fw/echo_8051.ihx)
 LM3S_NETS   = nat wire-a wire-b
 BOARD_LM3S := $(if $(BOARD_ARM),$(foreach b,lm3s mps2,$(foreach w,$(LM3S_NETS),$(BUILD_DIR)/test/board-fw/$(b)-net-$(w).elf)) \
@@ -338,7 +338,7 @@ ESP_ALL     = $(foreach c,$(ESP_RV_CHIPS) $(ESP_XT_CHIPS),$(call esp_name,$(c)))
 BOARD_TEST_FILES = $(addprefix $(BUILD_DIR)/test/board-fw/, echo_avr.elf parts_avr.elf blank_avr.elf net_avr.elf echo_malta.o echo_malta.elf echo_maltael.o echo_maltael.elf echo_stm32.o echo_stm32.elf \
                    flash_f1.o flash_f1.elf flash_f1.bin flash_l4.o flash_l4.elf flash_l4.bin \
                    timer_f1.o timer_f1.elf timer_f1.bin timer_l4.o timer_l4.elf timer_l4.bin \
-                   rtc_standby.o rtc_standby.elf rtc_shutdown.o rtc_shutdown.elf \
+                   rtc_standby.o rtc_standby.elf rtc_shutdown.o rtc_shutdown.elf usb_l4.o usb_l4.elf \
                    echo_8051.ihx echo_8051.rel echo_8051.lk echo_8051.map echo_8051.mem \
                    echo_8051.lst echo_8051.rst echo_8051.sym echo_8051.asm \
                    $(foreach n,$(ESP_ALL),$(n).flash $(n).o $(n).elf $(n).bin $(n).s) \
@@ -2309,6 +2309,14 @@ $(BUILD_DIR)/test/board-fw/rtc_standby.elf $(BUILD_DIR)/test/board-fw/rtc_shutdo
 		-ffreestanding -nostdlib -Os -Wall -Wextra -c -o $(@:.elf=.o) $(filter %.c,$^)
 	$(BOARD_ARM_LD) -T test/board/stm32f100.ld --entry=reset -o $@ $(@:.elf=.o)
 
+# An L475's USB device on its OTG_FS, enumerated by the scripted host of
+# (usb host).
+$(BUILD_DIR)/test/board-fw/usb_l4.elf: test/board/usb_l4.c test/board/stm32f100.ld
+	@mkdir -p '$(@D)'
+	$(BOARD_ARM_CC) --target=thumbv7m-none-eabi -mcpu=cortex-m4 -mfloat-abi=soft -mthumb \
+		-ffreestanding -nostdlib -Os -Wall -Wextra -c -o $(@:.elf=.o) $(filter %.c,$^)
+	$(BOARD_ARM_LD) -T test/board/stm32f100.ld --entry=reset -o $@ $(@:.elf=.o)
+
 # An MPS2 AN385 echoing every byte on both its UARTs, for the console
 # held 8-bit clean and the second UART, `console 2`.
 $(BUILD_DIR)/test/board-fw/raw_mps2.elf: test/board/raw_mps2.c test/board/lm3s6965.ld
@@ -2449,6 +2457,7 @@ ESP_PATCH_NEW = hw/xtensa/esp8266.c \
                 hw/mips/mt7628.c \
                 hw/net/w5500.c \
                 hw/arm/stm32_parts.c \
+                hw/arm/stm32_otg.c \
                 include/hw/arm/stm32_parts.h \
                 hw/core/esp_slow_clock.c \
                 include/hw/core/esp_slow_clock.h \

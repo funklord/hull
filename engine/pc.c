@@ -281,6 +281,10 @@ struct hull_machine {
 	long            slow_clock;     /* a chip's slow oscillator, percent of its nominal rate, or 0 */
 	char           *efuse;          /* (efuse FILE): what an Espressif chip has burned, or NULL */
 	int             boot0;          /* (boot0 true): an STM32 starts in its serial loader */
+	int             usb_host;       /* (usb host): a scripted host on a B-L475E-IOT01A's OTG_FS */
+	int             usb_fd;         /* its line's end here, `hull exec ID -- usb`'s, or -1 */
+	int             usb_peer;       /* and qemu's end, or -1 */
+	pthread_mutex_t usb_lock;       /* one line and its answer at a time */
 	int             stop_byte;      /* or -1 */
 	char           *stop_says;
 	char            said_line[LINE_KEPT];
@@ -552,6 +556,10 @@ static void release(hull_machine *m)
 	free(m->smc);
 	if (m->lora_fd >= 0)
 		close(m->lora_fd);
+	if (m->usb_fd >= 0)
+		close(m->usb_fd);
+	if (m->usb_peer >= 0)
+		close(m->usb_peer);
 	if (m->wifi_air_fd >= 0)
 		close(m->wifi_air_fd);
 	hull_hostdev_unclaim(m);
@@ -576,6 +584,7 @@ static void release(hull_machine *m)
 	if (m->serial2_peer >= 0)
 		close(m->serial2_peer);
 	pthread_mutex_destroy(&m->monitor_lock);
+	pthread_mutex_destroy(&m->usb_lock);
 	pthread_mutex_destroy(&m->lock);
 	pthread_cond_destroy(&m->done_cond);
 	pthread_cond_destroy(&m->power_changed);
@@ -1163,9 +1172,9 @@ static int prepare_state(hull_machine *m)
 		         "SX1276: the hull-esp-qemu package, or `make esp-qemu-lora install-esp-qemu` in hull's source\n");
 		return -1;
 	}
-	if ((m->i2c_count > 0u || m->boot0 || m->slow_clock != 0 || m->efuse != NULL || m->power_cut > 0 || m->flash_faults[0] != '\0' || m->supply[0] != '\0') && b != NULL &&
+	if ((m->i2c_count > 0u || m->boot0 || m->usb_host || m->slow_clock != 0 || m->efuse != NULL || m->power_cut > 0 || m->flash_faults[0] != '\0' || m->supply[0] != '\0') && b != NULL &&
 	    esp_own_emulator(b, from, sizeof from) != 0) {
-		snprintf(m->why, sizeof m->why, "(i2c ...), (boot0 true), (slow_clock N), (efuse FILE) and (power_cut N) need hull's own build of Espressif's "
+		snprintf(m->why, sizeof m->why, "(i2c ...), (boot0 true), (usb host), (slow_clock N), (efuse FILE) and (power_cut N) need hull's own build of Espressif's "
 		         "qemu: "
 		         "the hull-esp-qemu package, or `make esp-qemu-lora install-esp-qemu` in hull's source\n");
 		return -1;
@@ -2504,6 +2513,12 @@ static const char *read_plan(hull_machine *m, const hull_sexpr_doc *doc,
 				}
 				m->boot0 = hull_access_true(doc, &pc, "boot0");
 				{
+					char *usb = hull_access_value(doc, &pc, "usb");
+
+					m->usb_host = usb != NULL && strcmp(usb, "host") == 0;
+					free(usb);
+				}
+				{
 					char *burned = hull_access_value(doc, &pc, "efuse");
 
 					m->efuse = burned != NULL ? hull_access_path(doc, burned) : NULL;
@@ -2661,6 +2676,8 @@ static const char *read_plan(hull_machine *m, const hull_sexpr_doc *doc,
 			return "(efuse FILE) is what an ESP32, C3, C6 or S3 has burned";
 		if (m->boot0 && !is_stm32_flash(b))
 			return "(boot0 true) is of an STM32VLDISCOVERY or B-L475E-IOT01A, whose serial loader hull has";
+		if (m->usb_host && (b == NULL || strcmp(b->name, "b-l475e-iot01a") != 0))
+			return "(usb host) is a host on a B-L475E-IOT01A's USB OTG_FS, the one board whose USB hull has";
 		if (m->stop_byte >= 0 && b == NULL)
 			return "(stop ...) is a board's; a PC's stop presses its power button";
 		if (m->power_cut > 0 && !flash_cuts(b) && !m->arm64)
@@ -3042,6 +3059,20 @@ static void exec_board(const hull_machine *m, const board *b)
 	if (m->boot0) {
 		argv[n++] = "-machine";
 		argv[n++] = "boot0=on";
+	}
+	/* The scripted USB host: lines on a socket qemu inherits, read by the
+	 * OTG_FS of hull's build (hw/arm/stm32_otg.c in engine/esp-lora.patch). */
+	if (m->usb_host) {
+		static __thread char usb_dev[48];
+		int                  fd = fcntl(m->usb_peer, F_DUPFD, 3);
+
+		if (fd < 0)
+			return;
+		snprintf(usb_dev, sizeof usb_dev, "socket,id=usbhost,fd=%d", fd);
+		argv[n++] = "-chardev";
+		argv[n++] = usb_dev;
+		argv[n++] = "-machine";
+		argv[n++] = "usb-host=usbhost";
 	}
 	if (m->power_cut > 0) {
 		snprintf(cut, sizeof cut, "flash-cut=%ld", m->power_cut);
@@ -4520,6 +4551,11 @@ static int launch(hull_machine *m)
 		close(m->lora_fd);
 		m->lora_fd = -1;
 	}
+	/* qemu has the USB host's end now; this one, `usb`'s, is kept. */
+	if (m->usb_peer >= 0) {
+		close(m->usb_peer);
+		m->usb_peer = -1;
+	}
 	if (m->wifi_air_fd >= 0) {
 		close(m->wifi_air_fd);
 		m->wifi_air_fd = -1;
@@ -4832,6 +4868,8 @@ static hull_status create(hull_core *core, hull_buf plan, int box, hull_machine 
 	m->input = -1;
 	m->monitor = -1;
 	m->lora_fd = -1;
+	m->usb_fd = -1;
+	m->usb_peer = -1;
 	m->wifi_air_fd = -1;
 	m->icount = -1;
 	m->stop_byte = -1;
@@ -4839,6 +4877,7 @@ static hull_status create(hull_core *core, hull_buf plan, int box, hull_machine 
 	m->serial2_peer = -1;
 	pthread_mutex_init(&m->lock, NULL);
 	pthread_mutex_init(&m->monitor_lock, NULL);
+	pthread_mutex_init(&m->usb_lock, NULL);
 	pthread_cond_init(&m->done_cond, NULL);
 	pthread_cond_init(&m->power_changed, NULL);
 	if ((reason = read_plan(m, &doc, &machine)) == NULL && m->cache[0] == '\0' && !m->direct)
@@ -4889,6 +4928,22 @@ static hull_status pc_start(hull_core *core, hull_machine *m, hull_error *error)
 		snprintf(key, sizeof key, "lora-%s", m->lora);
 		if ((m->lora_fd = host->segment(m->core, key, detail, sizeof detail)) < 0)
 			return fail(error, HULL_ERR_RUNTIME, detail);
+	}
+	/* The scripted USB host's line: a socket pair, qemu's end given it as
+	 * each run starts, this one `hull exec ID -- usb`'s. */
+	if (m->usb_host) {
+		int pair[2];
+
+		if (socketpair(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0, pair) != 0)
+			return fail(error, HULL_ERR_RUNTIME, "a socket for the USB host could not be made");
+		pthread_mutex_lock(&m->usb_lock);
+		if (m->usb_fd >= 0)
+			close(m->usb_fd);
+		if (m->usb_peer >= 0)
+			close(m->usb_peer);
+		m->usb_fd   = pair[0];
+		m->usb_peer = pair[1];
+		pthread_mutex_unlock(&m->usb_lock);
 	}
 	if (m->wifi_air != NULL) {
 		static char detail[256];
@@ -6223,6 +6278,85 @@ static hull_status drive_adc(hull_machine *m, char *const *words, hull_error *er
 	return HULL_OK;
 }
 
+/* `usb LINE`: a line to the scripted host on a B-L475E-IOT01A's USB
+ * (hw/arm/stm32_otg.c in engine/esp-lora.patch), and its one line back:
+ * what the device did -- ack, nak, stall, timeout, data0 HEX, data1 HEX,
+ * absent WHY -- into `said`. */
+static hull_status usb_command(hull_machine *m, char *const *words, char *said, size_t cap, hull_error *error)
+{
+	char            line[512];
+	char            answer[512];
+	char            logged[1100];
+	size_t          at = 0u;
+	size_t          got = 0u;
+	struct timespec start;
+	int             answered = 0;
+	int             gone = 0;
+
+	if (!m->usb_host)
+		return fail(error, HULL_ERR_UNSUPPORTED, "this machine has no USB host: (tuning (pc (usb host))) "
+		            "puts one on a B-L475E-IOT01A's USB OTG_FS");
+	if (words[0] == NULL)
+		return fail(error, HULL_ERR_RUNTIME, "`usb reset`, `usb setup HEX`, `usb in EP [MAX]`, `usb out EP [HEX] "
+		            "[data0|data1]`, `usb vbus 0|1`, `usb suspend`, `usb resume`, `usb address N`, `usb wait MS` "
+		            "or `usb status`");
+	for (unsigned i = 0u; words[i] != NULL && at + strlen(words[i]) + 2u < sizeof line; i++)
+		at += (size_t)snprintf(line + at, sizeof line - at, "%s%s", i ? " " : "", words[i]);
+	line[at++] = '\n';
+	clock_gettime(CLOCK_MONOTONIC, &start);
+	pthread_mutex_lock(&m->usb_lock);
+	if (m->usb_fd < 0) {
+		gone = 1;
+	} else {
+		char    stale[256];
+		ssize_t n;
+
+		/* An answer to a line given up on, late: not this line's. */
+		while ((n = recv(m->usb_fd, stale, sizeof stale, MSG_DONTWAIT)) > 0)
+			host->log(m->core, 1, "a late answer of the board's USB host, to a line given up on, dropped");
+		if (send(m->usb_fd, line, at, MSG_NOSIGNAL) != (ssize_t)at) {
+			gone = 1;
+		} else {
+			/* Its answer: the machine's time runs it, NAKs tried for 100 ms
+			 * of it; 10 s of the host's is a board that does not run. */
+			while (!answered && got + 1u < sizeof answer) {
+				struct pollfd   wait = { .fd = m->usb_fd, .events = POLLIN };
+				struct timespec now;
+				long            left;
+
+				clock_gettime(CLOCK_MONOTONIC, &now);
+				left = 10000L - (now.tv_sec - start.tv_sec) * 1000L - (now.tv_nsec - start.tv_nsec) / 1000000L;
+				if (left <= 0 || poll(&wait, 1, (int)left) <= 0)
+					break;
+				n = recv(m->usb_fd, answer + got, 1u, 0);
+				if (n <= 0) {
+					gone = 1;
+					break;
+				}
+				answered = answer[got] == '\n';
+				got += answered ? 0u : 1u;
+			}
+		}
+	}
+	pthread_mutex_unlock(&m->usb_lock);
+	answer[got] = '\0';
+	line[at - 1u] = '\0';
+	if (gone)
+		return fail(error, HULL_ERR_GONE, "the board's USB host is not there: the machine is not running");
+	if (!answered) {
+		snprintf(logged, sizeof logged, "the board's USB host did not answer `%s` in 10 s", line);
+		host->log(m->core, 2, logged);
+		return fail(error, HULL_ERR_RUNTIME, "the board's USB did not answer in 10 s: is the machine paused, "
+		            "or its emulator not hull's own build?");
+	}
+	snprintf(logged, sizeof logged, "the board's USB host: `%s`, the device: `%s`", line, answer);
+	host->log(m->core, 0, logged);
+	if (strncmp(answer, "error ", 6u) == 0)
+		return fail(error, HULL_ERR_RUNTIME, answer + 6);
+	snprintf(said, cap, "%s\n", answer);
+	return HULL_OK;
+}
+
 /* `pin N LEVEL`; and an MT7628's `pin N`, what it is at, into `told`. */
 static hull_status drive_pin(hull_machine *m, const char *pin, const char *level, char *told, size_t cap,
                              hull_error *error)
@@ -6487,6 +6621,16 @@ static hull_status pc_exec(hull_core *core, hull_machine *m, hull_buf spec, hull
 		for (unsigned i = 0u; i < count; i++)
 			free(words[i]);
 		return done == HULL_OK ? finished_stream(core, m, out, error) : done;
+	}
+	/* `usb LINE`: what the scripted host on a board's USB does next, and
+	 * what the device did, a line. */
+	if (words[0] != NULL && strcmp(words[0], "usb") == 0) {
+		char        said[600] = "";
+		hull_status done = usb_command(m, words + 1, said, sizeof said, error);
+
+		for (unsigned i = 0u; i < count; i++)
+			free(words[i]);
+		return done == HULL_OK ? said_stream(core, m, said, out, error) : done;
 	}
 	/* `pin N 0`, `1` or `off`: an ESP32's pin as a button or a sensor on the
 	 * board would drive it, which is also what wakes it from sleep. */
@@ -6941,6 +7085,11 @@ static hull_cap_entry entries[] = {
 	  "what an Espressif chip has burned, from a file of its read registers: keys, their purposes, secure boot and "
 	  "flash encryption as its ROM and its cache go by them; the file itself burned under (mutable direct), else a "
 	  "copy; a MAC of zeros is given the machine's", NULL },
+	{ "pc.usb.host",    HULL_SUP_EMULATED,
+	  "a B-L475E-IOT01A's USB OTG_FS in device mode, after RM0351 47 and hal9001's model of it, with a host "
+	  "on its bus driven a line at a time by `hull exec ID -- usb`: reset, SETUP, IN and OUT tokens, VBUS, "
+	  "suspend and resume, each answered with what the device did; SOFs each 1 ms; not a host's own USB "
+	  "stack", NULL },
 	{ "pc.boot0",       HULL_SUP_EMULATED,
 	  "an STM32's BOOT0 pin on: it starts in a serial loader that speaks ST's AN3155 on its USART1 and works its "
 	  "flash by its controller; written from that note, not ST's own", NULL },
