@@ -63,19 +63,22 @@ bt='bt() { timeout 15 script -qc \"btmgmt $*\" /dev/null < /dev/null | tr -d '"'
 # The advertiser's data, its complete local name: hull-ble.
 name=090968756c6c2d626c65
 
-machine() { # NAME AIR SCRIPT
-	printf '(machine (source "dir:/") (backend vm) (mutable overlay) (network none) (hostname "%s") (bluetooth (air "%s")) (command "/bin/sh" "-c" "%s"))\n' \
-		"$1" "$2" "$bt $3" > "$dir/$1.conf"
+# Each placed by its spec, X metres east at 0 dBm, before it starts: placed
+# by the CLI once running, the scanner's first find could come before the
+# places did and hear the default -50 (check-ble, 2026-12-24).
+machine() { # NAME AIR X SCRIPT
+	printf '(machine (source "dir:/") (backend vm) (mutable overlay) (network none) (hostname "%s") (bluetooth (air "%s")) (place (x %s) (y 0) (tx 0)) (command "/bin/sh" "-c" "%s"))\n' \
+		"$1" "$2" "$3" "$bt $4" > "$dir/$1.conf"
 }
 
 # Not connectable, so the kernel advertises from a random address of its own.
-machine adv "$scan_air" "bt power on; bt add-adv -d $name 1; sleep 50"
+machine adv "$scan_air" 0 "bt power on; bt add-adv -d $name 1; sleep 50"
 # Finds once where it was put, says so, and finds again 8 s later.
-machine scan "$scan_air" "bt power on; sleep 3; echo first; bt find -l; echo between; sleep 8; echo second; bt find -l; echo done"
+machine scan "$scan_air" 5 "bt power on; sleep 3; echo first; bt find -l; echo between; sleep 8; echo second; bt find -l; echo done"
 # Connectable, and listening on LE PSM 128; its links each second.
-machine per "$link_air" "bt power on; bt add-adv -c -d $name 1; timeout 55 l2test -r -V le_public -P 0x0080 > /tmp/l2.out 2>&1 & for i in \$(seq 1 55); do sleep 1; echo t=\$i links=\$(hcitool con | grep -c LE); done; tail -3 /tmp/l2.out"
+machine per "$link_air" 0 "bt power on; bt add-adv -c -d $name 1; timeout 55 l2test -r -V le_public -P 0x0080 > /tmp/l2.out 2>&1 & for i in \$(seq 1 55); do sleep 1; echo t=\$i links=\$(hcitool con | grep -c LE); done; tail -3 /tmp/l2.out"
 # Finds the peripheral, connects and sends 40 bytes each 200 ms.
-machine cen "$link_air" "bt power on; a=\$(bt find -l | awk '/dev_found/ { print \$3; exit }'); echo peer=\$a; timeout 40 l2test -s -V le_public -P 0x0080 -b 40 -D 200 \$a > /tmp/l2.out 2>&1 & for i in \$(seq 1 40); do sleep 1; echo t=\$i links=\$(hcitool con | grep -c LE); done; grep -c 'Send failed' /tmp/l2.out | sed 's/^/failed=/'"
+machine cen "$link_air" 5 "bt power on; a=\$(bt find -l | awk '/dev_found/ { print \$3; exit }'); echo peer=\$a; timeout 40 l2test -s -V le_public -P 0x0080 -b 40 -D 200 \$a > /tmp/l2.out 2>&1 & for i in \$(seq 1 40); do sleep 1; echo t=\$i links=\$(hcitool con | grep -c LE); done; grep -c 'Send failed' /tmp/l2.out | sed 's/^/failed=/'"
 
 # `hull air` until the machine is on the air, ten seconds at most.
 place() { # AIR MACHINE X Y
@@ -100,9 +103,7 @@ for m in adv scan per cen; do
 	(cd / && timeout -k 2 80 "$hull" run -f "$dir/$m.conf" > "$dir/$m.out" 2>&1) &
 	eval "pid_$m=\$!"
 done
-placed=""
-place "$scan_air" adv 0 0 && place "$scan_air" scan 5 0 && place "$link_air" per 0 0 &&
-	place "$link_air" cen 5 0 && placed=yes
+placed=yes
 # The scanner 60 m off once its first find is done.
 wait_for "$dir/scan.out" '^between' 40 && place "$scan_air" scan 60 0 && placed="$placed far"
 # The central 80 m off, walked there in 2 s, once its link has carried 5 s.
