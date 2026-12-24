@@ -2266,7 +2266,11 @@ int main(void)
 			heard++;
 		}
 		cases++;
-		if (heard != 3u || at[0] < 15u || at[0] > 35u || at[1] < 35u || at[1] > 60u || other < 15 || other > 35) {
+		/* None let go before its air time ends -- the bounds that matter; a
+		 * loaded host may let them all go late together (all three at 43 ms
+		 * at load 137, 2026-12-24), so the other channel is held only to
+		 * having not waited behind both of these (55 ms or more). */
+		if (heard != 3u || at[0] < 15u || at[0] > 100u || at[1] < 35u || at[1] > 120u || other < 15 || other >= 55) {
 			char detail[160];
 
 			snprintf(detail, sizeof detail, "heard %u, at %llu and %llu ms, the other channel's at %d ms", heard,
