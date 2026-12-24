@@ -6223,7 +6223,9 @@ static hull_status drive_adc(hull_machine *m, char *const *words, hull_error *er
 	return HULL_OK;
 }
 
-static hull_status drive_pin(hull_machine *m, const char *pin, const char *level, hull_error *error)
+/* `pin N LEVEL`; and an MT7628's `pin N`, what it is at, into `told`. */
+static hull_status drive_pin(hull_machine *m, const char *pin, const char *level, char *told, size_t cap,
+                             hull_error *error)
 {
 	const board  *b = board_named(m->machine_type);
 	char          command[200];
@@ -6231,10 +6233,49 @@ static hull_status drive_pin(hull_machine *m, const char *pin, const char *level
 	unsigned long number = pin != NULL ? strtoul(pin, &end, 10) : 99u;
 	const char   *wrong;
 
+	/* An MT7628's pads, GPIO0 to GPIO46, the SoC's own; `pin N` alone
+	 * says what one is at, the chip's output where it drives it. */
+	if (is_mt7628(b)) {
+		char said[64];
+		int  good;
+
+		if (pin == NULL || end == pin || *end != '\0' || number > 46u ||
+		    (level != NULL && strcmp(level, "0") != 0 && strcmp(level, "1") != 0 && strcmp(level, "off") != 0))
+			return fail(error, HULL_ERR_RUNTIME, "`pin N 0`, `pin N 1`, or `pin N off` for nothing "
+			            "driving it, and `pin N` for what it is at; N from 0 to 46");
+		if (level != NULL) {
+			snprintf(command, sizeof command, "{\"execute\":\"qom-set\",\"arguments\":{\"path\":"
+			         "\"/machine/soc\",\"property\":\"drive\",\"value\":\"%lu=%s\"}}\n", number,
+			         strcmp(level, "off") == 0 ? "" : level);
+			if ((wrong = qmp(m, command)) != NULL)
+				return fail(error, HULL_ERR_RUNTIME, strstr(wrong, "drive") != NULL ?
+				            "an MT7628's pins are driven on hull's newer build of qemu alone: "
+				            "`make esp-qemu-lora install-esp-qemu` in hull's source" : wrong);
+			snprintf(said, sizeof said, "an MT7628's pad %lu %s by `pin`", number,
+			         strcmp(level, "off") == 0 ? "let go" : strcmp(level, "1") == 0 ? "driven high" : "driven low");
+			host->log(m->core, 6, said);
+			return HULL_OK;
+		}
+		snprintf(command, sizeof command, "{\"execute\":\"qom-get\",\"arguments\":{\"path\":"
+		         "\"/machine/soc\",\"property\":\"pins\"}}\n");
+		pthread_mutex_lock(&m->monitor_lock);
+		good = monitor_say(m, "{\"execute\":\"query-status\"}\n", m->monitor_why,
+		                   sizeof m->monitor_why) == NULL &&
+		       send(m->monitor, command, strlen(command), MSG_NOSIGNAL) == (ssize_t)strlen(command) &&
+		       monitor_answer_for(m, m->monitor_why, sizeof m->monitor_why, 5000L, said, sizeof said) == 1;
+		pthread_mutex_unlock(&m->monitor_lock);
+		if (!good || said[0] == '\0')
+			return fail(error, HULL_ERR_RUNTIME, "an MT7628's pins are read on hull's newer build of qemu "
+			            "alone: `make esp-qemu-lora install-esp-qemu` in hull's source");
+		snprintf(told, cap, "%lu=%u\n", number,
+		         (unsigned)(strtoull(said, NULL, 10) >> number & 1u));
+		return HULL_OK;
+	}
 	if (!is_esp(b) || (strcmp(b->chip, "esp32") != 0 && strcmp(b->chip, "esp32c3") != 0 &&
 	                   strcmp(b->chip, "esp32c6") != 0 && strcmp(b->chip, "esp32s3") != 0 &&
 	                   strcmp(b->chip, "esp8266") != 0))
-		return fail(error, HULL_ERR_UNSUPPORTED, "`pin` is an ESP32's, C3's, C6's or S3's, or an ESP8266's");
+		return fail(error, HULL_ERR_UNSUPPORTED, "`pin` is an ESP32's, C3's, C6's or S3's, an ESP8266's, "
+		            "or an MT7628's");
 	if (pin == NULL || level == NULL || end == pin || *end != '\0' || number > 39u ||
 	    (strcmp(level, "0") != 0 && strcmp(level, "1") != 0 && strcmp(level, "off") != 0))
 		return fail(error, HULL_ERR_RUNTIME, "`pin N 0`, `pin N 1`, or `pin N off` for nothing "
@@ -6450,11 +6491,12 @@ static hull_status pc_exec(hull_core *core, hull_machine *m, hull_buf spec, hull
 	/* `pin N 0`, `1` or `off`: an ESP32's pin as a button or a sensor on the
 	 * board would drive it, which is also what wakes it from sleep. */
 	if (words[0] != NULL && strcmp(words[0], "pin") == 0) {
-		hull_status done = drive_pin(m, words[1], words[2], error);
+		char        told[32] = "";
+		hull_status done = drive_pin(m, words[1], words[2], told, sizeof told, error);
 
 		for (unsigned i = 0u; i < count; i++)
 			free(words[i]);
-		return done == HULL_OK ? finished_stream(core, m, out, error) : done;
+		return done == HULL_OK ? said_stream(core, m, told, out, error) : done;
 	}
 	asked = words[0] != NULL && strcmp(words[0], "console") == 0;
 	/* `console 2` is the second serial port, `console 1` the first's

@@ -7284,10 +7284,10 @@ index fcbee53..b328cf7 100644
  endif
 diff --git a/hw/mips/mt7628.c b/hw/mips/mt7628.c
 new file mode 100644
-index 0000000..b11f841
+index 0000000..92c8ee5
 --- /dev/null
 +++ b/hw/mips/mt7628.c
-@@ -0,0 +1,881 @@
+@@ -0,0 +1,1100 @@
 +/*
 + * mt7628.c -- MediaTek's MT7628AN and MT7688AN, the router's SoC, as the
 + * LinkIt Smart 7688 has it, for hull: a 24KEc of 580 MHz, 128 MB, three UARTs,
@@ -7308,6 +7308,14 @@ index 0000000..b11f841
 + * them at reset, and again while RSTCTRL holds the switch in reset: every
 + * port's PVID 1, the 16 VLANs ids 1 to 16, every port a member of each.
 + *
++ * The GPIO block's 47 pins are its pads where GPIO1_MODE and GPIO2_MODE give
++ * their groups to it, as the data sheet and Linux's pinctrl-mt76x8.c and
++ * gpio-mt7621.c have it: a pad's level comes from outside (the "drive"
++ * property, or the "pad" GPIO input lines), pulled up where nothing drives
++ * it; an output reaches its pad, read back as "driven" and "pins" and on the
++ * "pad-out" GPIO output lines; an enabled edge or level sets STAT, and the
++ * interrupt controller's line 6 asks while any does.
++ *
 + * This code is licensed under the GPL version 2 or later, as QEMU's is.
 + */
 +#include "qemu/osdep.h"
@@ -7319,6 +7327,7 @@ index 0000000..b11f841
 +#include "qemu/timer.h"
 +#include "qemu/units.h"
 +#include "qapi/error.h"
++#include "qapi/visitor.h"
 +#include "cpu.h"
 +#include "elf.h"
 +#include "exec/address-spaces.h"
@@ -7373,11 +7382,16 @@ index 0000000..b11f841
 +    SysBusDevice parent_obj;
 +
 +    MemoryRegion sysc_mem, watchdog_mem, intc_mem, memc_mem, gpio_mem, spi_mem, frames_mem, switch_mem;
-+    qemu_irq intc_out, frames_irq;
++    qemu_irq intc_out, frames_irq, gpio_line;
++    qemu_irq pad_out[47];
 +
 +    uint32_t sysc[WORDS], watchdog[WORDS], memc[WORDS], gpio[WORDS];
 +    uint32_t raw, enabled, type;
 +    bool global;
++
++    /* The pads, from outside: which are driven and to what; and the levels
++     * the block saw last and put out last. */
++    uint64_t pad_driven, pad_level, seen, put;
 +
 +    QEMUTimer *watchdog_timer;
 +    bool bitten;
@@ -7456,6 +7470,7 @@ index 0000000..b11f841
 +    return ((MT7628State *) opaque)->sysc[at / 4];
 +}
 +
++static void gpio_update(MT7628State *s);
 +static void switch_reset(MT7628State *s);
 +
 +#define RESET_SWITCH BIT(23)
@@ -7465,6 +7480,11 @@ index 0000000..b11f841
 +    MT7628State *s = opaque;
 +
 +    switch (at) {
++    case 0x60: /* GPIO1_MODE and GPIO2_MODE: whose each pin is */
++    case 0x64:
++        s->sysc[at / 4] = value;
++        gpio_update(s);
++        return;
 +    case 0x00 ... 0x0c:
 +        return;
 +    case 0x34:
@@ -7536,31 +7556,212 @@ index 0000000..b11f841
 +    ((MT7628State *) opaque)->memc[at / 4] = value;
 +}
 +
-+/* Three banks of 32: direction 0x00, polarity 0x10, data 0x20, set 0x30,
-+ * clear 0x40. A pin that is an input reads 1, pulled up, no button pressed. */
++/* --- GPIO ------------------------------------------------------------------ */
++
++/* Three banks of 32, 4 bytes apart: direction 0x00 (1 drives), polarity 0x10,
++ * data 0x20, set 0x30 and clear 0x40 of it, the rising and falling edges and
++ * the high and low levels that interrupt 0x50 to 0x80, what was seen 0x90
++ * and its edge 0xa0, both cleared by a 1. 47 pins, GPIO0 to GPIO46. */
++enum { GPIO_CTRL = 0x00, GPIO_POL = 0x10, GPIO_DATA = 0x20, GPIO_DSET = 0x30, GPIO_DCLR = 0x40,
++       GPIO_REDGE = 0x50, GPIO_FEDGE = 0x60, GPIO_HLVL = 0x70, GPIO_LLVL = 0x80, GPIO_STAT = 0x90,
++       GPIO_EDGE = 0xa0 };
++#define PINS     47
++#define ALL_PINS MAKE_64BIT_MASK(0, PINS)
++#define GPIO_IRQ 6
++
++/* Each group's field, GPIO1_MODE's (0) or GPIO2_MODE's (1), its lowest bit
++ * and width, and its pins; a field of 1 gives them to the block. */
++static const struct {
++    uint8_t reg, shift, bits, first, count;
++} groups[] = {
++    { 0, 0, 2, 11, 1 },  /* gpio */      { 0, 2, 2, 14, 4 },  /* spis */     { 0, 4, 2, 6, 1 },   /* spi_cs1 */
++    { 0, 6, 2, 0, 4 },   /* i2s */       { 0, 8, 2, 12, 2 },  /* uart0 */    { 0, 10, 2, 22, 8 }, /* sdmode */
++    { 0, 12, 1, 7, 4 },  /* spi */       { 0, 14, 1, 38, 1 }, /* wdt */      { 0, 16, 1, 36, 1 }, /* perst */
++    { 0, 18, 1, 37, 1 }, /* refclk */    { 0, 20, 2, 4, 2 },  /* i2c */      { 0, 24, 2, 45, 2 }, /* uart1 */
++    { 0, 26, 2, 20, 2 }, /* uart2 */     { 0, 28, 2, 18, 1 }, /* pwm0 */     { 0, 30, 2, 19, 1 }, /* pwm1 */
++    { 1, 0, 2, 44, 1 },  /* wled_an */   { 1, 2, 2, 43, 1 },  /* p0led_an */ { 1, 4, 2, 42, 1 },  /* p1led_an */
++    { 1, 6, 2, 41, 1 },  /* p2led_an */  { 1, 8, 2, 40, 1 },  /* p3led_an */ { 1, 10, 2, 39, 1 }, /* p4led_an */
++    { 1, 16, 2, 35, 1 }, /* wled_kn */   { 1, 18, 2, 34, 1 }, /* p0led_kn */ { 1, 20, 2, 33, 1 }, /* p1led_kn */
++    { 1, 22, 2, 32, 1 }, /* p2led_kn */  { 1, 24, 2, 31, 1 }, /* p3led_kn */ { 1, 26, 2, 30, 1 }, /* p4led_kn */
++};
++
++static uint64_t gpio_bits(const MT7628State *s, unsigned reg)
++{
++    return (uint64_t) s->gpio[reg / 4 + 1] << 32 | s->gpio[reg / 4]; /* bank 2 has no pin */
++}
++
++/* The pins whose groups are the block's now. */
++static uint64_t gpio_pins(const MT7628State *s)
++{
++    uint64_t pins = 0;
++
++    for (unsigned i = 0; i < ARRAY_SIZE(groups); i++) {
++        if (extract32(s->sysc[0x60 / 4 + groups[i].reg], groups[i].shift, groups[i].bits) == 1) {
++            pins |= MAKE_64BIT_MASK(groups[i].first, groups[i].count);
++        }
++    }
++    return pins;
++}
++
++/* What each pad is at: the block's output where it drives it, else what
++ * drives it from outside, else its pull-up's 1. */
++static uint64_t gpio_pads(const MT7628State *s)
++{
++    const uint64_t out = gpio_pins(s) & gpio_bits(s, GPIO_CTRL);
++    const uint64_t driven = (gpio_bits(s, GPIO_DATA) ^ gpio_bits(s, GPIO_POL)) & out;
++    const uint64_t outside = (s->pad_level | ~s->pad_driven) & ~out;
++
++    return (driven | outside) & ALL_PINS;
++}
++
++/* What the block reads of each pin: its own data where it drives, the pad's
++ * level through the polarity where not, and 0 where the pin is not its. */
++static uint64_t gpio_levels(const MT7628State *s)
++{
++    const uint64_t ctrl = gpio_bits(s, GPIO_CTRL);
++    const uint64_t in = (gpio_pads(s) ^ gpio_bits(s, GPIO_POL)) & ~ctrl;
++
++    return ((gpio_bits(s, GPIO_DATA) & ctrl) | in) & gpio_pins(s);
++}
++
++/* After anything that may move a level: the edges an input made, the levels
++ * that hold, the pads put out, and the controller's line 6. */
++static void gpio_update(MT7628State *s)
++{
++    const uint64_t now = gpio_levels(s), pads = gpio_pads(s);
++    const uint64_t inputs = gpio_pins(s) & ~gpio_bits(s, GPIO_CTRL);
++    const uint64_t rose = now & ~s->seen & inputs, fell = ~now & s->seen & inputs & ALL_PINS;
++    const uint64_t armed = gpio_bits(s, GPIO_REDGE) | gpio_bits(s, GPIO_FEDGE) | gpio_bits(s, GPIO_HLVL) |
++                           gpio_bits(s, GPIO_LLVL);
++    uint64_t stat = gpio_bits(s, GPIO_STAT), edge = gpio_bits(s, GPIO_EDGE);
++    const uint64_t up = rose & gpio_bits(s, GPIO_REDGE), down = fell & gpio_bits(s, GPIO_FEDGE);
++
++    stat |= up | down;
++    edge = (edge | up) & ~down;
++    stat |= inputs & ((now & gpio_bits(s, GPIO_HLVL)) | (~now & gpio_bits(s, GPIO_LLVL)));
++    s->seen = now;
++    for (unsigned bank = 0; bank < 2; bank++) {
++        s->gpio[GPIO_STAT / 4 + bank] = stat >> 32 * bank;
++        s->gpio[GPIO_EDGE / 4 + bank] = edge >> 32 * bank;
++    }
++    for (unsigned pin = 0; pin < PINS; pin++) {
++        if ((pads ^ s->put) & BIT_ULL(pin)) {
++            qemu_set_irq(s->pad_out[pin], (pads >> pin) & 1);
++        }
++    }
++    s->put = pads;
++    qemu_set_irq(s->gpio_line, (stat & armed & ALL_PINS) != 0);
++}
++
 +static uint64_t gpio_read(void *opaque, hwaddr at, unsigned size)
 +{
 +    MT7628State *s = opaque;
 +    const unsigned bank = at / 4 % 4;
 +
-+    if (at >= 0x20 && at < 0x30) {
-+        return s->gpio[0x20 / 4 + bank] | ~s->gpio[bank];
++    if (bank > 2) {
++        return 0;
 +    }
-+    return s->gpio[at / 4];
++    switch (at & ~0xf) {
++    case GPIO_DATA:
++        return gpio_levels(s) >> 32 * bank;
++    case GPIO_DSET:
++    case GPIO_DCLR:
++        return 0; /* write-only */
++    default:
++        return s->gpio[at / 4];
++    }
 +}
 +
 +static void gpio_write(void *opaque, hwaddr at, uint64_t value, unsigned size)
 +{
 +    MT7628State *s = opaque;
-+    uint32_t *data = &s->gpio[0x20 / 4 + at / 4 % 4];
++    const unsigned bank = at / 4 % 4;
++    uint32_t *data = &s->gpio[GPIO_DATA / 4 + bank];
 +
-+    if (at >= 0x30 && at < 0x40) {
++    if (bank > 2 || at > GPIO_EDGE + 0xc) {
++        qemu_log_mask(LOG_GUEST_ERROR, "mt7628: no GPIO register at 0x%" HWADDR_PRIx "\n", at);
++        return;
++    }
++    switch (at & ~0xf) {
++    case GPIO_DSET:
 +        *data |= value;
-+    } else if (at >= 0x40 && at < 0x50) {
++        break;
++    case GPIO_DCLR:
 +        *data &= ~value;
-+    } else {
++        break;
++    case GPIO_STAT:
++    case GPIO_EDGE:
++        s->gpio[at / 4] &= ~value;
++        break;
++    default:
 +        s->gpio[at / 4] = value;
 +    }
++    gpio_update(s);
++}
++
++/* A pad driven from outside, by its qemu GPIO line, as a button would: on
++ * the board's, there is nothing to let it go again. */
++static void gpio_pad_in(void *opaque, int pin, int level)
++{
++    MT7628State *s = opaque;
++
++    s->pad_driven |= BIT_ULL(pin);
++    s->pad_level = deposit64(s->pad_level, pin, 1, level != 0);
++    gpio_update(s);
++}
++
++/* "43=0", "43=1" or "43=": something on the board drives a pad, or lets it
++ * go to its pull-up. */
++static void gpio_set_drive(Object *obj, const char *value, Error **errp)
++{
++    MT7628State *s = MT7628(obj);
++    char *end;
++    unsigned long pin = strtoul(value, &end, 10);
++
++    if (end == value || *end != '=' || pin >= PINS || (end[1] && ((end[1] != '0' && end[1] != '1') || end[2]))) {
++        error_setg(errp, "drive is PIN=0, PIN=1 or PIN=, a pin 0 to %u", PINS - 1);
++        return;
++    }
++    s->pad_driven = deposit64(s->pad_driven, pin, 1, end[1] != 0);
++    s->pad_level = deposit64(s->pad_level, pin, 1, end[1] == '1');
++    gpio_update(s);
++}
++
++/* The pads driven from outside, as "43=0". */
++static char *gpio_get_drive(Object *obj, Error **errp)
++{
++    MT7628State *s = MT7628(obj);
++    GString *text = g_string_new(NULL);
++
++    for (unsigned pin = 0; pin < PINS; pin++) {
++        if ((s->pad_driven >> pin) & 1) {
++            g_string_append_printf(text, "%s%u=%u", text->len ? " " : "", pin, (unsigned) (s->pad_level >> pin) & 1);
++        }
++    }
++    return g_string_free(text, false);
++}
++
++/* The pads the block drives, as "44=1 11=0". */
++static char *gpio_get_driven(Object *obj, Error **errp)
++{
++    MT7628State *s = MT7628(obj);
++    const uint64_t out = gpio_pins(s) & gpio_bits(s, GPIO_CTRL), pads = gpio_pads(s);
++    GString *text = g_string_new(NULL);
++
++    for (unsigned pin = 0; pin < PINS; pin++) {
++        if ((out >> pin) & 1) {
++            g_string_append_printf(text, "%s%u=%u", text->len ? " " : "", pin, (unsigned) (pads >> pin) & 1);
++        }
++    }
++    return g_string_free(text, false);
++}
++
++/* Every pad's level, GPIO0 the lowest bit. */
++static void gpio_get_pins(Object *obj, Visitor *v, const char *name, void *opaque, Error **errp)
++{
++    uint64_t pads = gpio_pads(MT7628(obj));
++
++    visit_type_uint64(v, name, &pads, errp);
 +}
 +
 +/* --- the SPI master -------------------------------------------------------- */
@@ -7985,8 +8186,24 @@ index 0000000..b11f841
 +    }
 +    s->raw = s->enabled = s->type = 0;
 +    s->global = false;
++    /* What is on the pads from outside stays, and the block starts again
++     * from what it reads of them now, no edge made. */
++    s->seen = gpio_levels(s);
++    gpio_update(s);
 +    intc_update(s);
 +    frames_update(s);
++}
++
++static void mt7628_init(Object *obj)
++{
++    MT7628State *s = MT7628(obj);
++
++    s->put = ALL_PINS; /* every pad pulled up before anything drives it */
++    qdev_init_gpio_in_named(DEVICE(obj), gpio_pad_in, "pad", PINS);
++    qdev_init_gpio_out_named(DEVICE(obj), s->pad_out, "pad-out", PINS);
++    object_property_add_str(obj, "drive", gpio_get_drive, gpio_set_drive);
++    object_property_add_str(obj, "driven", gpio_get_driven, NULL);
++    object_property_add(obj, "pins", "uint64", gpio_get_pins, NULL, NULL, NULL);
 +}
 +
 +
@@ -8000,6 +8217,7 @@ index 0000000..b11f841
 +    .name = TYPE_MT7628,
 +    .parent = TYPE_SYS_BUS_DEVICE,
 +    .instance_size = sizeof(MT7628State),
++    .instance_init = mt7628_init,
 +    .class_init = mt7628_class_init,
 +};
 +
@@ -8077,6 +8295,7 @@ index 0000000..b11f841
 +    map(s, &s->frames_mem, &frames_ops, "mt7628.frames", FRAMES, 0x1000);
 +    map(s, &s->switch_mem, &switch_ops, "mt7628.switch", SWITCH, 0x200);
 +    lines = qemu_allocate_irqs(intc_line, s, 32);
++    s->gpio_line = lines[GPIO_IRQ];
 +    /* USB: an EHCI and an OHCI on one line, one port between them. */
 +    sysbus_create_simple("platform-ehci-usb", 0x101c0000, lines[18]);
 +    {

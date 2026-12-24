@@ -2087,12 +2087,36 @@ if [ -x "$(dirname "${LORA_QEMU:-/none/none}")/qemu-system-mipsel" ]; then
 		said=$(XDG_RUNTIME_DIR=$root/run-lora timeout 380 python3 -I "$(cd "$(dirname "$0")" && pwd)/board/say.py" "$hull" router "$root/router.out" 200 \
 			' ' 'BusyBox v[0-9.]+' 'cat /tmp/sysinfo/model' '^MediaTek LinkIt Smart 7688$' \
 			'until ip a show br-lan 2>&1 | grep -q inet; do sleep 1; done; ip a add 10.0.2.15/24 dev br-lan; ping -c 3 10.0.2.2' '^3 packets transmitted.*' 2>&1)
+		# Its pads: the LED on GPIO44, lit by driving it low (its device
+		# tree's GPIO_ACTIVE_LOW), put out as Linux sets it and read by `pin
+		# 44`; the reset button on GPIO38 pressed by `pin 38 0` and let go,
+		# which Linux's gpio-keys sees by the GPIO block's edges, once each.
+		# The button's reboot is taken away first.
+		say() {
+			XDG_RUNTIME_DIR=$root/run-lora timeout 120 python3 -I "$(cd "$(dirname "$0")" && pwd)/board/say.py" "$hull" router "$root/router.out" 30 "$@" 2>&1
+		}
+		pin() {
+			XDG_RUNTIME_DIR=$root/run-lora timeout 20 "$hull" exec router -- pin "$@" 2>&1
+		}
+		led=/sys/class/leds/orange:wifi
+		state='echo reset $(grep reset /sys/kernel/debug/gpio | grep -o " in  *[a-z]*") keys $(grep keys /proc/interrupts | tr -s " " | cut -d" " -f3)'
+		pads="$(say "rm -f /etc/rc.button/reset; echo none > $led/trigger; echo 0 > $led/brightness; echo o\"\"ff" '^off$')"
+		pads="$pads $(pin 44)"
+		pads="$pads $(say "echo 1 > $led/brightness; echo o\"\"n" '^on$')"
+		pads="$pads $(pin 44)"
+		pads="$pads $(say "$state" '^reset in [a-z]+ keys [0-9]+$')"
+		pads="$pads $(pin 38 0) $(say "$state" '^reset in [a-z]+ keys [0-9]+$')"
+		pads="$pads $(pin 38 off) $(say "$state" '^reset in [a-z]+ keys [0-9]+$')"
 		XDG_RUNTIME_DIR=$root/run-lora timeout 30 "$hull" stop router > /dev/null 2>&1
 		wait "$runner"
 		cases=$((cases + 1))
 		{ printf '%s\n' "$said" | grep -qx 'MediaTek LinkIt Smart 7688' &&
 		  printf '%s\n' "$said" | grep -q '^3 packets transmitted, 3 packets received'; } ||
 			fail "OpenWrt on a LinkIt Smart 7688" "$said
+$(tail -20 "$root/router.out")"
+		cases=$((cases + 1))
+		[ "$(printf '%s' "$pads" | tr -s ' \n' '  ')" = 'off 44=1 on 44=0 reset in hi keys 0 reset in lo keys 1 reset in hi keys 2' ] ||
+			fail "a LinkIt Smart 7688's pads: its LED read, its button pressed" "$pads
 $(tail -20 "$root/router.out")"
 		# Its switch's port 1 on a segment, an Arduino's W5500 there at
 		# 10.0.2.15, and the router's VLANs as a WAN and a LAN: the Arduino
