@@ -199,7 +199,7 @@ static void usage(FILE *out)
 	      "       hull air NAME signal MACHINE [TX[/N]=DBM]...\n"
 	      "       hull air NAME place MACHINE X Y [tx=DBM] | move MACHINE X Y SECONDS [X Y SECONDS]... |\n"
 	      "                     model [exponent=N] [loss=DB] [shadow=DB] [fading=DB] [seed=N] |\n"
-	      "                     record FILE [lines=N] | record stop\n"
+	      "                     record FILE [lines=N] | record stop | channels\n"
 	      "       hull ssh ID | hull proxy-ssh HOST\n"
 	      "       hull ssh-config [--remove] | hull gc\n"
 	      "       hull systemd [-f FILE] [NAME]\n"
@@ -11656,6 +11656,69 @@ static int air_command(int argc, char **argv)
 		hull_msg_free(&m);
 		hull_wire_close(&wire);
 		return status;
+	}
+	/* channels: what each frequency of the air has carried, a line each:
+	 * MHz, frames, the air time they took and waited for it in us, and
+	 * those dropped for a channel too full to take them. */
+	if (argc == 4 && strcmp(argv[3], "channels") == 0) {
+		hull_sexpr_doc  body;
+		hull_sexpr_form message;
+		hull_sexpr_form item;
+
+		if ((status = connect_core(&wire, 0)) != 0) {
+			if (status == 1)
+				fprintf(stderr, "hull: no core is running, so no machine is on an air\n");
+			return status == 1 ? 1 : 2;
+		}
+		hull_msg_raw(&m, "(3:air");
+		hull_msg_channel(&m, 1u);
+		msg_entry(&m, "how", "channels");
+		msg_entry(&m, "name", argv[2]);
+		hull_msg_raw(&m, ")");
+		status = m.failed || hull_wire_send(wire.fd, &m) != 0;
+		hull_msg_free(&m);
+		if (status != 0 || hull_wire_read(&wire, &body) != HULL_WIRE_OK) {
+			hull_wire_close(&wire);
+			fprintf(stderr, "hull: the core went away\n");
+			return 1;
+		}
+		if (!hull_msg_is(&body, "channels")) {
+			hull_sexpr_form value;
+			char            reason[512] = "an error";
+
+			if (hull_msg_find(&body, "reason", &value))
+				hull_msg_string(&body, &value, reason, sizeof reason);
+			fprintf(stderr, "hull: %s\n", reason);
+			hull_wire_close(&wire);
+			return 1;
+		}
+		hull_sexpr_first(&body, &message);
+		hull_sexpr_child(&body, &message, &item);
+		for (int more = hull_sexpr_next(&body, &item, &item); more; more = hull_sexpr_next(&body, &item, &item)) {
+			static const char *const names[] = { "freq", "frames", "busy_us", "waited_us", "dropped" };
+			long long                of[5] = { 0, 0, 0, 0, 0 };
+			hull_sexpr_form          name;
+			hull_sexpr_form          field;
+
+			if (item.kind != HULL_SEXPR_LIST || !hull_sexpr_child(&body, &item, &name) ||
+			    !hull_sexpr_is(&body, &name, "channel"))
+				continue;
+			for (int go = hull_sexpr_next(&body, &name, &field); go; go = hull_sexpr_next(&body, &field, &field)) {
+				hull_sexpr_form key;
+				hull_sexpr_form value;
+
+				if (field.kind != HULL_SEXPR_LIST || !hull_sexpr_child(&body, &field, &key) ||
+				    !hull_sexpr_next(&body, &key, &value))
+					continue;
+				for (unsigned k = 0u; k < 5u; k++)
+					if (hull_sexpr_is(&body, &key, names[k]))
+						hull_msg_long(&body, &value, &of[k]);
+			}
+			printf("%lld frames=%lld busy_us=%lld waited_us=%lld dropped=%lld\n", of[0], of[1], of[2], of[3],
+			       of[4]);
+		}
+		hull_wire_close(&wire);
+		return 0;
 	}
 	/* record FILE [lines=N], or record stop: the core writes the file, so
 	 * it is named to it whole. */

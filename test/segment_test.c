@@ -2208,6 +2208,124 @@ int main(void)
 		close(far);
 		close(loose);
 	}
+	/* A WiFi air's medium (section 8.2, air time): a radio's frame on
+	 * air-NAME holds its channel for the air time its header says, after
+	 * what the channel carries already, so two frames of 20 ms on 2412
+	 * MHz arrive 20 and 40 ms on; one on 2437 at the same moment is
+	 * another channel and arrives at 20. Each sender is told by its
+	 * ticket when its frame aired. A channel with past 100 ms waiting
+	 * drops the next, counted, and tells its sender so. */
+	{
+		int      a = port_of("air-room", "a");
+		int      b = port_of("air-room", "b");
+		int      c = port_of("air-room", "c");
+		uint8_t  radio[34 + 4];
+		uint8_t  got[128];
+		uint64_t began;
+		uint64_t at[2] = { 0u, 0u };
+		unsigned heard = 0u;
+		unsigned ones = 0u;
+		unsigned aired = 0u;
+		unsigned dropped = 0u;
+		int      other = 0;
+		hull_air_channel channels[4];
+		int      n;
+		size_t   length;
+		const hull_air_channel *one = NULL, *two = NULL, *three = NULL;
+
+		memset(radio, 0, sizeof radio);
+		memset(radio, 0xff, 6u);
+		radio[6] = 0x02;
+		radio[11] = 0x0a;
+		radio[12] = 0x88u;
+		radio[13] = 0xb5u;
+		radio[14] = 1u;
+		radio[22] = 0x00;           /* 2412 MHz */
+		radio[23] = 0x00;
+		radio[24] = 0x09;
+		radio[25] = 0x6c;
+		radio[27] = 0x00;           /* 20000 us */
+		radio[28] = 0x4e;
+		radio[29] = 0x20;
+		memcpy(radio + 34, "ping", 4u);
+		began = ms_now();
+		radio[33] = 1u;
+		send_raw(a, radio, sizeof radio);
+		radio[33] = 2u;
+		send_raw(a, radio, sizeof radio);
+		radio[11] = 0x0c;
+		radio[24] = 0x09;           /* 2437 MHz */
+		radio[25] = 0x85;
+		radio[33] = 3u;
+		send_raw(c, radio, sizeof radio);
+		while (heard < 3u && next_raw(b, got, sizeof got, 500) == sizeof radio) {
+			if (got[25] == 0x85)
+				other = (int)(ms_now() - began);
+			else if (ones < 2u)
+				at[ones++] = ms_now() - began;
+			heard++;
+		}
+		cases++;
+		if (heard != 3u || at[0] < 15u || at[0] > 35u || at[1] < 35u || at[1] > 60u || other < 15 || other > 35) {
+			char detail[160];
+
+			snprintf(detail, sizeof detail, "heard %u, at %llu and %llu ms, the other channel's at %d ms", heard,
+			         (unsigned long long)at[0], (unsigned long long)at[1], other);
+			fail("two frames of 20 ms on one channel", detail);
+		}
+		while ((length = next_raw(a, got, sizeof got, 300)) != 0u)
+			if (length == 60u && got[14] == 3u && got[18] >= 1u && got[18] <= 2u && got[19] == 1u)
+				aired++;
+		cases++;
+		if (aired != 2u)
+			fail("a WiFi frame's sender", "was not told both its frames aired");
+		/* Seven at once on 2462: the sixth starts 100 ms on, the seventh
+		 * would wait 120 and is dropped. */
+		(void)next_raw(c, got, sizeof got, 50);
+		(void)next_raw(c, got, sizeof got, 50);
+		radio[24] = 0x09;
+		radio[25] = 0x9e;
+		for (unsigned k = 0u; k < 7u; k++) {
+			radio[33] = (uint8_t)(10u + k);
+			send_raw(a, radio, sizeof radio);
+		}
+		while ((length = next_raw(a, got, sizeof got, 400)) != 0u)
+			if (length == 60u && got[14] == 3u && got[18] == 16u && got[19] == 0u)
+				dropped++;
+		cases++;
+		if (dropped != 1u)
+			fail("a channel past 100 ms waiting", "did not drop the next and tell its sender");
+		n = hull_segment_air_channels("air-room", channels, 4u);
+		cases++;
+		/* In the order the switch first met them, which its poll decides. */
+		for (int k = 0; k < n && k < 4; k++) {
+			if (channels[k].freq == 2412u)
+				one = &channels[k];
+			else if (channels[k].freq == 2437u)
+				two = &channels[k];
+			else if (channels[k].freq == 2462u)
+				three = &channels[k];
+		}
+		if (n != 3 || one == NULL || two == NULL || three == NULL || one->frames != 2u || one->busy_us != 40000u ||
+		    one->waited_us < 15000u || two->frames != 1u || two->waited_us > 5000u || three->frames != 6u ||
+		    three->dropped != 1u) {
+			char   detail[400] = "";
+			size_t at = 0u;
+
+			for (int k = 0; k < n && k < 4; k++)
+				at += (size_t)snprintf(detail + at, sizeof detail - at, "%u: %llu frames %llu us %llu waited %llu dropped; ",
+				                       channels[k].freq, (unsigned long long)channels[k].frames,
+				                       (unsigned long long)channels[k].busy_us, (unsigned long long)channels[k].waited_us,
+				                       (unsigned long long)channels[k].dropped);
+			fail("an air's channels", detail);
+		}
+		cases++;
+		if (hull_segment_air_channels("air-none", channels, 4u) != -1)
+			fail("an air nobody is on", "had channels");
+		close(a);
+		close(b);
+		close(c);
+	}
 	printf("segment: %u cases, %u failed\n", cases, failures);
 	return failures != 0;
 }

@@ -10,6 +10,7 @@
 #define HULL_AGENT_AIR_H
 
 #include <stddef.h>
+#include <stdint.h>
 
 /* The ethertype an air's frames go by, IEEE's first local experimental. */
 #define HULL_AIR_ETHERTYPE 0x88b5
@@ -17,6 +18,12 @@
 /* The kinds of an air frame, its first byte after the Ethernet header. */
 #define HULL_AIR_FRAME  1u  /* a radio's: index, its address, frequency, the 802.11 frame */
 #define HULL_AIR_SIGNAL 2u  /* the core's, toward one machine: what each radio there hears */
+#define HULL_AIR_AIRED  3u  /* the core's, toward a frame's sender: its ticket, and 1 aired or 0 dropped */
+
+/* A radio's frame after the Ethernet header: kind, the radio's index, its
+ * address, the frequency in MHz, its air time in us and the sender's
+ * ticket, 32 bits each in network order, then the 802.11 frame. */
+#define HULL_AIR_HEAD 34u
 
 /* A signal no radio hears: frames weaker than this are lost. */
 #define HULL_AIR_FLOOR (-90)
@@ -42,5 +49,10 @@ void hull_air_from_nic(void);
 /* A radio's address, as hwsim makes it from the NIC's: 02, the NIC's last
  * three bytes, the radio's index, 00. */
 void hull_air_radio_address(const unsigned char nic[6], unsigned index, unsigned char out[6]);
+
+/* The air time of an 802.11 frame of `bytes` at frequency `freq`, sent at
+ * hwsim's rate index `idx` with its rate flags, acknowledged or not, in
+ * microseconds: the wait for the channel, the frame, and its ACK. */
+unsigned hull_air_time_us(size_t bytes, uint32_t freq, int idx, unsigned rate_flags, int unicast);
 
 #endif

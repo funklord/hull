@@ -17,6 +17,12 @@
  * that address is a radio this agent has heard of, here or from the air,
  * at a signal above the floor. A station whose access point has gone out
  * of range so sees its frames go unanswered, as on a real link.
+ *
+ * Each frame takes air time, worked out here from its length and the rate
+ * hwsim sent it at, and the core's segment holds it for that time after
+ * what its channel already carries (core/segment.c, air_medium): its status
+ * is told hwsim only when the core says it has gone, so a radio sends no
+ * faster than its channel carries, shared with every radio on it.
  */
 
 #define _GNU_SOURCE
@@ -38,6 +44,7 @@
 #include <string.h>
 #include <sys/ioctl.h>
 #include <sys/socket.h>
+#include <time.h>
 #include <unistd.h>
 
 /* mac80211_hwsim.h's numbers, which no header of the kernel's exports. */
@@ -57,8 +64,16 @@ enum {
 	HWSIM_ATTR_TX_INFO = 7,
 	HWSIM_ATTR_COOKIE = 8,
 	HWSIM_ATTR_FREQ = 19,
+	HWSIM_ATTR_TX_INFO_FLAGS = 21,
 	HWSIM_ATTR_PERM_ADDR = 22,
 };
+/* enum hwsim_tx_rate_flags, mac80211's rate control flags. */
+#define HWSIM_TX_RC_MCS       (1u << 3)
+#define HWSIM_TX_RC_40_MHZ    (1u << 5)
+#define HWSIM_TX_RC_SHORT_GI  (1u << 7)
+#define HWSIM_TX_RC_VHT_MCS   (1u << 8)
+#define HWSIM_TX_RC_80_MHZ    (1u << 9)
+#define HWSIM_TX_RC_160_MHZ   (1u << 10)
 #define HWSIM_TX_CTL_NO_ACK 2u
 #define HWSIM_TX_STAT_ACK   4u
 
@@ -72,6 +87,9 @@ enum {
 #define MAX_HEARD  64u       /* radios of other machines heard of */
 #define MAX_TABLE  64u       /* what the core's table names */
 #define MAX_80211  2400u     /* hwsim's IEEE80211_MAX_DATA_LEN and headers */
+#define MAX_PENDING 256u     /* frames whose status waits on their air time */
+#define MAX_INFO    32u      /* hwsim's tx info: four rates of two bytes */
+#define PENDING_NS  150000000ull   /* a frame the core never told of, then told as aired */
 
 typedef struct {
 	unsigned char address[6];   /* its own, which hwsim names it by given one */
@@ -103,6 +121,19 @@ static unsigned      heard_count;
 static heard_at      table[MAX_TABLE];
 static unsigned      table_count;
 static uint32_t      sequence = 1u;
+/* A frame sent, its status kept for hwsim until the core says it aired. */
+static struct {
+	int           used;
+	uint32_t      ticket;
+	uint64_t      at;          /* when it was sent, ns */
+	unsigned char from[6];
+	unsigned char cookie[8];
+	uint32_t      flags;       /* the status, acknowledged or not, if it airs */
+	unsigned char info[MAX_INFO];
+	size_t        info_length;
+} pending[MAX_PENDING];
+static uint32_t      next_ticket = 1u;
+static int           pending_full_said;
 
 static void say(const char *what, const char *detail)
 {
@@ -353,11 +384,11 @@ int hull_air_open(const char *nic, unsigned count, char *why, size_t cap)
 	control = socket(AF_INET, SOCK_DGRAM | SOCK_CLOEXEC, 0);
 	memset(&request, 0, sizeof request);
 	snprintf(request.ifr_name, sizeof request.ifr_name, "%s", name);
-	/* A whole 802.11 frame and the air's 26 bytes before it, which
+	/* A whole 802.11 frame and the air's 34 bytes before it, which
 	 * Ethernet's 1500 would not carry: data frames of 1500 lost. */
-	request.ifr_mtu = 26 + (int)MAX_80211;
+	request.ifr_mtu = (int)HULL_AIR_HEAD + (int)MAX_80211;
 	if (control >= 0 && ioctl(control, SIOCSIFMTU, &request) != 0)
-		say("the air's NIC keeps its MTU, so frames past 1474 bytes are lost", strerror(errno));
+		say("the air's NIC keeps its MTU, so frames past 1480 bytes are lost", strerror(errno));
 	if (control < 0 || ioctl(control, SIOCGIFFLAGS, &request) != 0 ||
 	    (request.ifr_flags |= IFF_UP, ioctl(control, SIOCSIFFLAGS, &request)) != 0) {
 		snprintf(why, cap, "the air's NIC %s cannot be brought up: %s", name, strerror(errno));
@@ -416,44 +447,201 @@ int hull_air_nic_fd(void)
 	return nic_fd;
 }
 
-/* One frame a radio of this machine's sent: its status back to hwsim,
- * then to the others here and onto the air. */
+static uint64_t now_ns(void)
+{
+	struct timespec t;
+
+	clock_gettime(CLOCK_MONOTONIC, &t);
+	return (uint64_t)t.tv_sec * 1000000000ull + (uint64_t)t.tv_nsec;
+}
+
+/* OFDM's time for `bytes` at `kbps`: its preamble, then 4 us symbols of
+ * the service field, the bytes and the tail. */
+static unsigned ofdm_us(size_t bytes, unsigned kbps, unsigned preamble)
+{
+	uint64_t bits = 16u + 8u * (uint64_t)bytes + 6u;
+	uint64_t per  = (uint64_t)kbps * 4u;    /* bits a symbol, times 1000 */
+
+	return preamble + 4u * (unsigned)((bits * 1000u + per - 1u) / per);
+}
+
+/*
+ * The air time a frame of `bytes` takes, in us, by the first rate hwsim
+ * would send it at (its tx info, `idx` and the rate's flags): the wait
+ * for the channel first, DIFS and half the least contention window, then
+ * the frame and its FCS, then, where it is to one radio, SIFS and the
+ * acknowledgement. HT's and VHT's rates for one stream at 20 MHz, scaled
+ * by the streams, the width and a short guard; a legacy rate from hwsim's
+ * table, whose 5 GHz band starts at 6 Mbit/s. As wmediumd works it out,
+ * without retries, which the medium does not make.
+ */
+unsigned hull_air_time_us(size_t bytes, uint32_t freq, int idx, unsigned rate_flags, int unicast)
+{
+	static const unsigned legacy[12] = { 1000, 2000, 5500, 11000, 6000, 9000,
+	                                     12000, 18000, 24000, 36000, 48000, 54000 };
+	static const unsigned mcs[10] = { 6500, 13000, 19500, 26000, 39000, 52000, 58500, 65000, 78000, 86700 };
+	unsigned kbps;
+	unsigned us;
+	unsigned ack_kbps;
+
+	bytes += 4u;
+	if (rate_flags & (HWSIM_TX_RC_MCS | HWSIM_TX_RC_VHT_MCS)) {
+		unsigned index   = idx < 0 ? 0u : (unsigned)idx;
+		unsigned streams = rate_flags & HWSIM_TX_RC_VHT_MCS ? (index >> 4) + 1u : index / 8u + 1u;
+		unsigned m       = rate_flags & HWSIM_TX_RC_VHT_MCS ? index & 15u : index % 8u;
+
+		kbps = mcs[m < 10u ? m : 9u] * (streams > 4u ? 4u : streams);
+		if (rate_flags & HWSIM_TX_RC_160_MHZ)
+			kbps = kbps * 9u;
+		else if (rate_flags & HWSIM_TX_RC_80_MHZ)
+			kbps = kbps * 9u / 2u;
+		else if (rate_flags & HWSIM_TX_RC_40_MHZ)
+			kbps = kbps * 27u / 13u;
+		if (rate_flags & HWSIM_TX_RC_SHORT_GI)
+			kbps = kbps * 10u / 9u;
+		us = 34u + 67u + ofdm_us(bytes, kbps, 32u + 4u * streams);
+		ack_kbps = 24000u;
+	} else {
+		unsigned index = idx < 0 ? 0u : (unsigned)idx;
+
+		if (freq >= 3000u)
+			index += 4u;
+		kbps = legacy[index < 12u ? index : 11u];
+		if (index < 4u) {
+			/* DSSS: a long preamble and a slot of 20 us. */
+			us = 50u + 310u + 192u + (unsigned)(((uint64_t)bytes * 8000u + kbps - 1u) / kbps);
+			return unicast ? us + 10u + 192u + 112u : us;
+		}
+		us = 34u + 67u + ofdm_us(bytes, kbps, 20u);
+		ack_kbps = kbps < 24000u ? (kbps >= 12000u ? 12000u : 6000u) : 24000u;
+	}
+	return unicast ? us + 16u + ofdm_us(14u, ack_kbps, 20u) : us;
+}
+
+/* A frame's status told hwsim: acknowledged where it aired and would be. */
+static void tell_status(unsigned k, int aired)
+{
+	message  m;
+	uint32_t flags = pending[k].flags;
+
+	if (!aired)
+		flags &= ~HWSIM_TX_STAT_ACK;
+	pending[k].used = 0;
+	begin(&m, (uint16_t)family, HWSIM_CMD_TX_INFO_FRAME, 0u);
+	if (put(&m, HWSIM_ATTR_ADDR_TRANSMITTER, pending[k].from, 6u) != 0 || put_u32(&m, HWSIM_ATTR_FLAGS, flags) != 0 ||
+	    put_u32(&m, HWSIM_ATTR_SIGNAL, (uint32_t)HULL_AIR_NEAR) != 0 ||
+	    put(&m, HWSIM_ATTR_TX_INFO, pending[k].info, pending[k].info_length) != 0 ||
+	    put(&m, HWSIM_ATTR_COOKIE, pending[k].cookie, 8u) != 0 || send_message(&m) != 0)
+		say("a frame's status could not be told", strerror(errno));
+}
+
+/* Frames the core has not told of in PENDING_NS, told as if they had
+ * aired: the core's notice lost where the sender's port was too full to
+ * take it, the frame itself most likely gone. Long past the most a
+ * channel holds (100 ms), and short enough that a station's TCP is not
+ * held up for long by a lost notice. */
+static void pending_expire(uint64_t now)
+{
+	static unsigned long long late_total;
+	unsigned                  late = 0u;
+
+	for (unsigned k = 0u; k < MAX_PENDING; k++)
+		if (pending[k].used && now - pending[k].at > PENDING_NS) {
+			tell_status(k, 1);
+			late++;
+		}
+	if (late != 0u && (late_total == 0u || (late_total + late) / 1000u != late_total / 1000u)) {
+		char detail[96];
+
+		snprintf(detail, sizeof detail, "%llu so far, told hwsim as if they had aired",
+		         late_total + late);
+		say("frames the core never said had aired", detail);
+	}
+	late_total += late;
+}
+
+/* A slot for a frame whose status waits: a free one, or the oldest's,
+ * whose status is told at once as if it had aired. */
+static unsigned pending_slot(void)
+{
+	unsigned oldest = 0u;
+
+	for (unsigned k = 0u; k < MAX_PENDING; k++) {
+		if (!pending[k].used)
+			return k;
+		if (pending[k].at < pending[oldest].at)
+			oldest = k;
+	}
+	if (!pending_full_said) {
+		say("frames waiting on their air time", "past 256, the oldest's status told at once; said once");
+		pending_full_said = 1;
+	}
+	tell_status(oldest, 1);
+	return oldest;
+}
+
+/* One frame a radio of this machine's sent: given to the others here,
+ * and onto the air with its air time, its status kept until the core
+ * says it has aired. */
 static void sent(const unsigned char *bytes, size_t length)
 {
 	const unsigned char *from;
 	const unsigned char *frame;
 	const unsigned char *flags_at;
 	const unsigned char *info;
+	const unsigned char *info_flags;
 	const unsigned char *cookie;
 	const unsigned char *freq_at;
-	size_t               n_from, n_frame, n_flags, n_info, n_cookie, n_freq;
+	size_t               n_from, n_frame, n_flags, n_info, n_cookie, n_freq, n_info_flags = 0u;
 	uint32_t             flags;
 	uint32_t             freq = 0u;
+	uint32_t             us;
 	unsigned             index;
-	message              m;
-	unsigned char        out[14 + 1 + 1 + 6 + 4 + MAX_80211];
+	unsigned             k;
+	unsigned             rate_flags = 0u;
+	int                  idx = -1;
+	unsigned char        out[HULL_AIR_HEAD + MAX_80211];
 	const radio         *sender;
+	uint64_t             now = now_ns();
 
 	if ((from = attribute(bytes, length, HWSIM_ATTR_ADDR_TRANSMITTER, &n_from)) == NULL || n_from != 6u ||
 	    (frame = attribute(bytes, length, HWSIM_ATTR_FRAME, &n_frame)) == NULL || n_frame < 10u ||
 	    n_frame > MAX_80211 ||
 	    (flags_at = attribute(bytes, length, HWSIM_ATTR_FLAGS, &n_flags)) == NULL || n_flags != 4u ||
-	    (info = attribute(bytes, length, HWSIM_ATTR_TX_INFO, &n_info)) == NULL ||
+	    (info = attribute(bytes, length, HWSIM_ATTR_TX_INFO, &n_info)) == NULL || n_info > MAX_INFO ||
 	    (cookie = attribute(bytes, length, HWSIM_ATTR_COOKIE, &n_cookie)) == NULL || n_cookie != 8u ||
 	    (sender = ours(from)) == NULL)
 		return;
 	memcpy(&flags, flags_at, 4u);
 	if ((freq_at = attribute(bytes, length, HWSIM_ATTR_FREQ, &n_freq)) != NULL && n_freq == 4u)
 		memcpy(&freq, freq_at, 4u);
+	/* The first rate tried: struct hwsim_tx_rate { s8 idx; u8 count; },
+	 * and its flags, struct hwsim_tx_rate_flag { s8 idx; u16 flags; }. */
+	for (size_t r = 0u; r + 2u <= n_info && idx < 0; r += 2u)
+		if ((signed char)info[r] >= 0 && info[r + 1] != 0u) {
+			idx = (signed char)info[r];
+			info_flags = attribute(bytes, length, HWSIM_ATTR_TX_INFO_FLAGS, &n_info_flags);
+			if (info_flags != NULL && n_info_flags >= r / 2u * 3u + 3u) {
+				uint16_t f16;
+
+				memcpy(&f16, info_flags + r / 2u * 3u + 1u, 2u);
+				rate_flags = f16;
+			}
+		}
 	index = (unsigned)(sender - radios);
 	if (!(flags & HWSIM_TX_CTL_NO_ACK) && heard_by_one(frame + 4))
 		flags |= HWSIM_TX_STAT_ACK;
-	begin(&m, (uint16_t)family, HWSIM_CMD_TX_INFO_FRAME, 0u);
-	if (put(&m, HWSIM_ATTR_ADDR_TRANSMITTER, from, 6u) != 0 || put_u32(&m, HWSIM_ATTR_FLAGS, flags) != 0 ||
-	    put_u32(&m, HWSIM_ATTR_SIGNAL, (uint32_t)HULL_AIR_NEAR) != 0 ||
-	    put(&m, HWSIM_ATTR_TX_INFO, info, n_info) != 0 || put(&m, HWSIM_ATTR_COOKIE, cookie, 8u) != 0 ||
-	    send_message(&m) != 0)
-		say("a frame's status could not be told", strerror(errno));
+	pending_expire(now);
+	k = pending_slot();
+	pending[k].used   = 1;
+	pending[k].ticket = next_ticket++;
+	pending[k].at     = now;
+	pending[k].flags  = flags;
+	memcpy(pending[k].from, from, 6u);
+	memcpy(pending[k].cookie, cookie, 8u);
+	memcpy(pending[k].info, info, n_info);
+	pending[k].info_length = n_info;
+	us = hull_air_time_us(n_frame, freq, idx, rate_flags, !(frame[4] & 0x01u) && !(flags & HWSIM_TX_CTL_NO_ACK));
 	/* The machine's own radios hear one another a room apart. */
 	for (unsigned i = 0u; i < radio_count; i++)
 		if (&radios[i] != sender)
@@ -465,13 +653,17 @@ static void sent(const unsigned char *bytes, size_t length)
 	out[14] = HULL_AIR_FRAME;
 	out[15] = (unsigned char)index;
 	memcpy(out + 16, from, 6u);
-	out[22] = (unsigned char)(freq >> 24);
-	out[23] = (unsigned char)(freq >> 16);
-	out[24] = (unsigned char)(freq >> 8);
-	out[25] = (unsigned char)freq;
-	memcpy(out + 26, frame, n_frame);
-	if (send(nic_fd, out, 26u + n_frame, MSG_DONTWAIT) < 0 && errno != EAGAIN && errno != ENOBUFS)
-		say("a frame could not go on the air", strerror(errno));
+	for (int b = 0; b < 4; b++) {
+		out[22 + b] = (unsigned char)(freq >> (24 - 8 * b));
+		out[26 + b] = (unsigned char)(us >> (24 - 8 * b));
+		out[30 + b] = (unsigned char)(pending[k].ticket >> (24 - 8 * b));
+	}
+	memcpy(out + HULL_AIR_HEAD, frame, n_frame);
+	if (send(nic_fd, out, HULL_AIR_HEAD + n_frame, MSG_DONTWAIT) < 0) {
+		if (errno != EAGAIN && errno != ENOBUFS)
+			say("a frame could not go on the air", strerror(errno));
+		tell_status(k, 0);
+	}
 }
 
 void hull_air_from_radios(void)
@@ -515,7 +707,7 @@ static void table_given(const unsigned char *p, size_t n)
 
 void hull_air_from_nic(void)
 {
-	unsigned char      bytes[14 + 1 + 1 + 6 + 4 + MAX_80211 + 64];
+	unsigned char      bytes[HULL_AIR_HEAD + MAX_80211 + 64];
 	struct sockaddr_ll from;
 	socklen_t          size = sizeof from;
 	ssize_t            got;
@@ -526,7 +718,17 @@ void hull_air_from_nic(void)
 			continue;
 		if (bytes[14] == HULL_AIR_SIGNAL) {
 			table_given(bytes + 15, (size_t)got - 15u);
-		} else if (bytes[14] == HULL_AIR_FRAME && got > 26 && memcmp(bytes + 6, nic_address, 6u) != 0) {
+		} else if (bytes[14] == HULL_AIR_AIRED && got >= 20 && memcmp(bytes, nic_address, 6u) == 0) {
+			uint32_t ticket = (uint32_t)bytes[15] << 24 | (uint32_t)bytes[16] << 16 |
+			                  (uint32_t)bytes[17] << 8 | bytes[18];
+
+			for (unsigned k = 0u; k < MAX_PENDING; k++)
+				if (pending[k].used && pending[k].ticket == ticket) {
+					tell_status(k, bytes[19] != 0u);
+					break;
+				}
+		} else if (bytes[14] == HULL_AIR_FRAME && got > (ssize_t)HULL_AIR_HEAD &&
+		           memcmp(bytes + 6, nic_address, 6u) != 0) {
 			unsigned char address[6];
 			uint32_t      freq = (uint32_t)bytes[22] << 24 | (uint32_t)bytes[23] << 16 |
 			                     (uint32_t)bytes[24] << 8 | bytes[25];
@@ -544,7 +746,8 @@ void hull_air_from_nic(void)
 				heard_count++;
 			}
 			for (unsigned i = 0u; i < radio_count; i++)
-				deliver(&radios[i], bytes + 26, (size_t)got - 26u, signal, freq);
+				deliver(&radios[i], bytes + HULL_AIR_HEAD, (size_t)got - HULL_AIR_HEAD, signal, freq);
 		}
 	}
+	pending_expire(now_ns());
 }

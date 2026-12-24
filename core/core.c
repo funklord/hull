@@ -5242,6 +5242,42 @@ static void tell_places(const char *name, const char *machine, const char *signa
  * MACHINE X Y SECONDS` and `model [exponent=N] [loss=DB]` (section 8.2):
  * by hand, or by where the machines are.
  */
+/* `hull air NAME channels` (section 8.2, air time): each channel the air's
+ * radios have sent on, by frequency, with the frames it carried, the air
+ * time they took and waited for it, and those it dropped, full. */
+static void air_channels(client *c, uint32_t ch, const char *name)
+{
+	static const char *const names[] = { "busy_us", "dropped", "frames", "freq", "waited_us" };
+	hull_air_channel channels[16];
+	hull_msg         m = { 0 };
+	char             segment[90];
+	int              n;
+
+	snprintf(segment, sizeof segment, "air-%s", name);
+	n = hull_segment_air_channels(segment, channels, sizeof channels / sizeof channels[0]);
+	if (n < 0) {
+		send_error(c, ch, "no machine is on that air");
+		return;
+	}
+	hull_msg_raw(&m, "(8:channels");
+	hull_msg_channel(&m, ch);
+	for (int i = 0; i < n; i++) {
+		uint64_t of[5] = { channels[i].busy_us, channels[i].dropped, channels[i].frames,
+		                   channels[i].freq, channels[i].waited_us };
+
+		hull_msg_raw(&m, "(7:channel");
+		for (unsigned k = 0u; k < 5u; k++) {
+			hull_msg_raw(&m, "(");
+			hull_msg_text(&m, names[k]);
+			hull_msg_number(&m, (long long)of[k]);
+			hull_msg_raw(&m, ")");
+		}
+		hull_msg_raw(&m, ")");
+	}
+	hull_msg_raw(&m, ")");
+	send_to(c, &m);
+}
+
 static void handle_air(client *c, uint32_t ch, const hull_sexpr_doc *body)
 {
 	hull_sexpr_form value;
@@ -5260,11 +5296,15 @@ static void handle_air(client *c, uint32_t ch, const hull_sexpr_doc *body)
 		return;
 	}
 	if (hull_msg_find(body, "how", &value) && !hull_msg_string(body, &value, how, sizeof how)) {
-		send_error(c, ch, "air's how is signal, place, move, model or record");
+		send_error(c, ch, "air's how is signal, place, move, model, record or channels");
 		return;
 	}
 	if (hull_msg_find(body, "numbers", &value) && !hull_msg_string(body, &value, numbers, sizeof numbers)) {
 		send_error(c, ch, "air's numbers are text");
+		return;
+	}
+	if (strcmp(how, "channels") == 0) {
+		air_channels(c, ch, name);
 		return;
 	}
 	if (strcmp(how, "model") != 0 && strcmp(how, "record") != 0 &&

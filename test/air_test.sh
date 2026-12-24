@@ -7,6 +7,8 @@
 # the access point it hears at -40 over the one at -75; swapped, it roams to
 # the other; the first gone out of range, below -90, it never comes back.
 # What the station reports, a line a second, is checked here.
+# Then air time: three stations of one access point sharing its channel,
+# and a fourth on another channel that does not (`hull air NAME channels`).
 #
 # Not part of `make check`, which needs no KVM: `make check-air` runs it.
 # It needs hostapd, wpa_supplicant and iw on the host, whose / the machines
@@ -221,6 +223,126 @@ cases=$((cases + 1))
 ! printf '%s\n' "$bad" | grep -qx 'wpa_state=COMPLETED' && ! printf '%s\n' "$bad" | grep -qx 'pinged' &&
 	printf '%s\n' "$bad" | grep -q '^wpa_state=' ||
 	fail "a station with another password got onto the WPA3 network, or said nothing" "$bad"
+
+# Air time (section 8.2): each frame holds its channel for its air time,
+# by the rate it went at, after what the channel carries already, so the
+# stations of one access point share what it carries. Rates held to 6
+# Mbit/s by the access points' rate sets, so the air and not the machines
+# is what limits: one station's TCP alone, then two and three at once,
+# each getting about a half and a third; and an access point on another
+# channel, whose station sends beside the first at its whole rate. What
+# each channel carried is `hull air NAME channels`.
+air=share-$$
+ap_share() { # NAME CHANNEL ADDRESS SSID
+	printf '(machine (source "dir:/") (backend vm) (mutable overlay) (network none) (hostname "%s") (wifi (air "%s") (radios 1)) (command "/bin/sh" "-c" "printf %s > /tmp/h.conf; ip addr add %s/24 dev wlan0; timeout 150 hostapd -B /tmp/h.conf > /dev/null; for p in 5201 5202 5203; do iperf3 -s -D -p $p; done; sleep 150"))\n' \
+		"$1" "$air" "'interface=wlan0\\\\ndriver=nl80211\\\\nssid=$4\\\\nhw_mode=g\\\\nchannel=$2\\\\nsupported_rates=60\\\\nbasic_rates=60\\\\nwpa=2\\\\nwpa_passphrase=password123\\\\nwpa_key_mgmt=WPA-PSK\\\\nrsn_pairwise=CCMP\\\\n'" \
+		"$3" > "$dir/$1.conf"
+}
+sta_share() { # NAME ADDRESS SSID
+	printf '(machine (source "dir:/") (backend vm) (mutable overlay) (network none) (hostname "%s") (wifi (air "%s") (radios 1)) (command "/bin/sh" "-c" "printf %s > /tmp/w.conf; wpa_supplicant -B -i wlan0 -c /tmp/w.conf > /dev/null; ip addr add %s/24 dev wlan0; sleep 150"))\n' \
+		"$1" "$air" "'network={\\\\n ssid=\\\"$3\\\"\\\\n psk=\\\"password123\\\"\\\\n}\\\\n'" "$2" > "$dir/$1.conf"
+}
+ap_share ap6 1 192.168.79.1 share1
+ap_share ap7 11 192.168.80.1 share2
+sta_share s1 192.168.79.2 share1
+sta_share s2 192.168.79.3 share1
+sta_share s3 192.168.79.4 share1
+sta_share s4 192.168.80.2 share2
+pids=""
+for m in ap6 ap7; do
+	(cd / && timeout -k 2 170 "$hull" run -f "$dir/$m.conf" > "$dir/$m.out" 2>&1) &
+	pids="$pids $!"
+done
+sleep 3
+for m in s1 s2 s3 s4; do
+	(cd / && timeout -k 2 170 "$hull" run -f "$dir/$m.conf" > "$dir/$m.out" 2>&1) &
+	pids="$pids $!"
+done
+# Each station on its access point, 60 s at most.
+joined=""
+for m in s1 s2 s3 s4; do
+	tries=0
+	until timeout 10 "$hull" exec "$m" -- iw dev wlan0 link 2> /dev/null | grep -q '^Connected'; do
+		tries=$((tries + 1))
+		[ "$tries" -lt 60 ] || break
+		sleep 1
+	done
+	[ "$tries" -lt 60 ] && joined="$joined $m"
+done
+# TCP from a station to its access point for 6 s: what the receiver had,
+# in kbit/s, into the file named.
+send() { # STATION ADDRESS PORT FILE
+	timeout 30 "$hull" exec "$1" -- iperf3 -c "$2" -p "$3" -t 6 -f k > "$4.raw" 2>&1
+	awk '/receiver/ { print int($(NF - 2)) }' "$4.raw" > "$4"
+}
+kbit() { v=$(cat "$dir/$1" 2> /dev/null); printf '%s\n' "${v:-0}"; }
+busy() { # the busy_us of 2412 MHz
+	timeout 10 "$hull" air "$air" channels 2> /dev/null | awk '$1 == 2412 { sub(/busy_us=/, "", $3); print $3 }'
+}
+sleep 2
+send s1 192.168.79.1 5201 "$dir/alone"
+send s4 192.168.80.1 5201 "$dir/alone4"
+send s1 192.168.79.1 5201 "$dir/two1" & p1=$!
+send s2 192.168.79.1 5202 "$dir/two2" & p2=$!
+wait $p1 $p2
+before=$(busy)
+began=$(date +%s%N)
+send s1 192.168.79.1 5201 "$dir/three1" & p1=$!
+send s2 192.168.79.1 5202 "$dir/three2" & p2=$!
+send s3 192.168.79.1 5203 "$dir/three3" & p3=$!
+wait $p1 $p2 $p3
+after=$(busy)
+ended=$(date +%s%N)
+send s1 192.168.79.1 5201 "$dir/apart1" & p1=$!
+send s4 192.168.80.1 5201 "$dir/apart4" & p4=$!
+wait $p1 $p4
+channels=$(timeout 10 "$hull" air "$air" channels 2>&1)
+# What the switch dropped, a socket full or a channel too full, by port.
+ports=$(timeout 10 "$hull" segment "air-$air" 2>&1 | awk '{ printf "%s %s", $1, $2; for (i = 3; i <= NF; i++) if ($i ~ /^(frames|full|overflow)=/) printf " %s", $i; print "" }')
+for m in s1 s2 s3 s4 ap6 ap7; do
+	timeout 20 "$hull" stop "$m" > /dev/null 2>&1
+done
+for p in $pids; do
+	wait "$p"
+done
+alone=$(kbit alone)
+alone4=$(kbit alone4)
+two1=$(kbit two1)
+two2=$(kbit two2)
+three1=$(kbit three1)
+three2=$(kbit three2)
+three3=$(kbit three3)
+apart1=$(kbit apart1)
+apart4=$(kbit apart4)
+# The channel's busy share while three sent, per cent of the wall clock.
+share=$(( (${after:-0} - ${before:-0}) * 100 / ((ended - began) / 1000 + 1) ))
+measured="joined:$joined; kbit/s: alone $alone $alone4; two $two1 $two2; three $three1 $three2 $three3; apart $apart1 $apart4; 2412 MHz busy $share% while three sent
+$channels
+$ports
+$(grep -h 'air: ' "$dir"/ap6.out "$dir"/ap7.out "$dir"/s[1-4].out 2> /dev/null)"
+printf 'air: time: %s\n' "$measured" | head -1
+cases=$((cases + 1))
+[ "$joined" = " s1 s2 s3 s4" ] && [ "$alone" -gt 1500 ] && [ "$alone" -lt 6000 ] ||
+	fail "a station alone at 6 Mbit/s did not send between 1.5 and 6 Mbit/s" "$measured
+$(cat "$dir/alone.raw" 2> /dev/null)"
+cases=$((cases + 1))
+for v in $two1 $two2; do
+	[ $((v * 10)) -ge $((alone * 3)) ] && [ $((v * 10)) -le $((alone * 7)) ] || v=bad
+	[ "$v" != bad ] || break
+done
+[ "$v" != bad ] || fail "two stations at once did not get about a half each" "$measured"
+cases=$((cases + 1))
+sum=$((three1 + three2 + three3))
+[ $((sum * 10)) -ge $((alone * 6)) ] && [ $((sum * 10)) -le $((alone * 13)) ] &&
+	[ $((three1 * 2)) -lt "$alone" ] && [ $((three2 * 2)) -lt "$alone" ] && [ $((three3 * 2)) -lt "$alone" ] ||
+	fail "three stations at once did not share what one gets alone" "$measured"
+cases=$((cases + 1))
+[ $((apart1 * 10)) -ge $((alone * 7)) ] && [ $((apart4 * 10)) -ge $((alone4 * 7)) ] ||
+	fail "stations of access points on channels 1 and 11 shared air time" "$measured"
+cases=$((cases + 1))
+[ "$share" -ge 70 ] && printf '%s\n' "$channels" | grep -q '^2412 frames=' &&
+	printf '%s\n' "$channels" | grep -q '^2462 frames=' ||
+	fail "the air's channels did not show 2412 MHz busy while three sent, and 2462 MHz" "$measured"
 
 case $dir in
 */test/air) rm -rf -- "$dir" ;;

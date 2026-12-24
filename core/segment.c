@@ -58,12 +58,21 @@
 #define MAX_SOURCES  16u
 #define MAX_FRAME    (65536u + 64u)
 #define QUEUE_FRAMES 1000u   /* netem's limit, where none is given */
+#define MAX_CHANNELS 16u     /* a WiFi air's frequencies */
+/* A WiFi air's frame (agent/air.h): Ethernet's 14, then kind, radio,
+ * its address, frequency, air time in us and the sender's ticket. */
+#define AIR_HEAD        34u
+#define AIR_KIND_FRAME  1u
+#define AIR_KIND_AIRED  3u
+#define AIR_BACKLOG_NS  100000000u   /* a channel's frames waiting, at most */
+#define AIR_LONGEST_US  20000u       /* one frame's air time, at most */
 
 /* A frame held back, its length before it, due at `due` ns. */
 typedef struct held {
 	struct held *next;
 	uint64_t     due;
 	size_t       length;
+	int          aired;    /* held for a WiFi air's channel, not an impairment */
 	uint8_t      framed[];
 } held;
 
@@ -176,6 +185,12 @@ typedef struct segment {
 	 * is, so a test reads a machine's counts after it ended. */
 	hull_segment_counts gone[MAX_PORTS];
 	unsigned            gone_count;
+	/* A WiFi air's channels, by frequency: when each is next free, ns,
+	 * and what it has carried (section 8.2, air time). */
+	hull_air_channel    channels[MAX_CHANNELS];
+	uint64_t            channel_free[MAX_CHANNELS];
+	unsigned            channel_count;
+	int                 channels_full_said;
 } segment;
 
 /* A question .1 asked on for a machine, until its answer or MAX_ASKED_NS:
@@ -611,23 +626,25 @@ static uint64_t fire_sources(segment *s, uint64_t now)
 static void forward(segment *s, unsigned from, const uint8_t *framed, size_t length);
 
 /* A frame onto `w`'s queue, in due order, unless it holds `limit` already
- * (netem's 1000 where 0): 1, or 0 where it is full or out of memory. */
-static int schedule(way *w, const uint8_t *framed, size_t length, uint64_t due, unsigned limit)
+ * (netem's 1000 where 0): the frame held, or NULL where it is full or out
+ * of memory. */
+static held *schedule(way *w, const uint8_t *framed, size_t length, uint64_t due, unsigned limit)
 {
 	held  *h;
 	held **into = &w->queue;
 
 	if (w->queued >= (limit != 0u ? limit : QUEUE_FRAMES) || (h = malloc(sizeof *h + length)) == NULL)
-		return 0;
+		return NULL;
 	h->due    = due;
 	h->length = length;
+	h->aired  = 0;
 	memcpy(h->framed, framed, length);
 	while (*into != NULL && (*into)->due <= due)
 		into = &(*into)->next;
 	h->next = *into;
 	*into   = h;
 	w->queued++;
-	return 1;
+	return h;
 }
 
 /* A matched frame tampered: its copies re-sent later (replay), then the
@@ -2669,7 +2686,116 @@ static void cross_air(segment *s, unsigned from, unsigned to, const uint8_t *fra
 	cross(s, to, HULL_SEGMENT_IN, work, length);
 }
 
+/* Bytes 4 at `at`, network order. */
+static uint32_t get32(const uint8_t *at)
+{
+	return (uint32_t)at[0] << 24 | (uint32_t)at[1] << 16 | (uint32_t)at[2] << 8 | at[3];
+}
+
+/* What became of a WiFi frame, told the port that sent it at `due`: its
+ * ticket, and 1 where it went on the air, 0 where the channel had no
+ * room for it. The agent tells hwsim the frame's status only then, so a
+ * radio's sending is held to what its channel carries. */
+static void air_told(segment *s, unsigned at, const uint8_t *f, int aired, uint64_t due, uint64_t now)
+{
+	port   *p = s->ports[at];
+	uint8_t notice[4u + 60u];
+
+	memset(notice, 0, sizeof notice);
+	notice[3] = 60u;
+	memcpy(notice + 4, f + 6, 6u);
+	memcpy(notice + 4 + 6, hull_mac, 6u);
+	notice[4 + 12] = 0x88u;
+	notice[4 + 13] = 0xb5u;
+	notice[4 + 14] = AIR_KIND_AIRED;
+	memcpy(notice + 4 + 15, f + 30, 4u);
+	notice[4 + 19] = (uint8_t)aired;
+	if (due <= now || !schedule(&p->way[HULL_SEGMENT_IN], notice, sizeof notice, due, 0u))
+		write_port(s, p, notice, sizeof notice);
+}
+
+/*
+ * A WiFi air's medium (section 8.2, air time), as wmediumd's within one
+ * kernel: a radio's frame on `air-NAME` (kind 1) takes its channel, by
+ * frequency, for the air time its sender worked out from the rate hwsim
+ * sent it at, and after whatever the channel already carries, so the
+ * frames of every machine on one channel go one after another and a
+ * channel's stations share what it carries; another frequency is another
+ * channel. The frame is held until its air time ends, then crosses, and
+ * its sender is told. A channel with more than AIR_BACKLOG_NS waiting
+ * takes no more: the frame is dropped, counted, and its sender told so.
+ * 1 where the frame was taken here, 0 for any other, which crosses as
+ * it is.
+ */
+static int air_medium(segment *s, unsigned from, const uint8_t *framed, size_t length)
+{
+	const uint8_t *f = framed + 4;
+	uint64_t       now;
+	uint64_t       start;
+	uint64_t       takes;
+	uint32_t       freq;
+	uint32_t       us;
+	unsigned       c;
+	way           *w;
+	held          *h;
+
+	if (strncmp(s->key, "air-", 4u) != 0 || length < 4u + AIR_HEAD || f[12] != 0x88u || f[13] != 0xb5u ||
+	    f[14] != AIR_KIND_FRAME)
+		return 0;
+	freq = get32(f + 22);
+	us   = get32(f + 26);
+	us   = us == 0u ? 1u : us > AIR_LONGEST_US ? AIR_LONGEST_US : us;
+	for (c = 0u; c < s->channel_count && s->channels[c].freq != freq; c++)
+		;
+	if (c == s->channel_count) {
+		if (c == MAX_CHANNELS) {
+			if (!s->channels_full_said)
+				fprintf(stderr, "hull core: segment %s: more than %u channels, so frames on %u MHz "
+				        "take no air time\n", s->key, MAX_CHANNELS, freq);
+			s->channels_full_said = 1;
+			return 0;
+		}
+		memset(&s->channels[c], 0, sizeof s->channels[c]);
+		s->channels[c].freq = freq;
+		s->channel_free[c]  = 0u;
+		s->channel_count++;
+	}
+	now   = now_ns();
+	start = s->channel_free[c] > now ? s->channel_free[c] : now;
+	takes = (uint64_t)us * 1000u;
+	w     = &s->ports[from]->way[HULL_SEGMENT_OUT];
+	if (start - now > AIR_BACKLOG_NS) {
+		s->channels[c].dropped++;
+		w->count.overflow++;
+		air_told(s, from, f, 0, now, now);
+		return 1;
+	}
+	if ((h = schedule(w, framed, length, start + takes, w->impairment.limit)) == NULL) {
+		s->channels[c].dropped++;
+		w->count.overflow++;
+		air_told(s, from, f, 0, now, now);
+		return 1;
+	}
+	h->aired = 1;
+	s->channel_free[c] = start + takes;
+	s->channels[c].frames++;
+	s->channels[c].busy_us += us;
+	s->channels[c].waited_us += (start - now) / 1000u;
+	air_told(s, from, f, 1, start + takes, now);
+	return 1;
+}
+
+static void forward_on(segment *s, unsigned from, const uint8_t *framed, size_t length);
+
 static void forward(segment *s, unsigned from, const uint8_t *framed, size_t length)
+{
+	if (length >= 4u + 14u && air_medium(s, from, framed, length))
+		return;
+	forward_on(s, from, framed, length);
+}
+
+/* A frame on into the switch, past any air's medium. */
+static void forward_on(segment *s, unsigned from, const uint8_t *framed, size_t length)
 {
 	int to;
 
@@ -2722,7 +2848,10 @@ static uint64_t release(segment *s, unsigned i, uint64_t now)
 			if (direction == HULL_SEGMENT_OUT) {
 				w->count.passed++;
 				w->count.passed_bytes += h->length - 4u;
-				forward(s, i, h->framed, h->length);
+				if (h->aired)
+					forward_on(s, i, h->framed, h->length);
+				else
+					forward(s, i, h->framed, h->length);
 			} else {
 				write_port(s, s->ports[i], h->framed, h->length);
 			}
@@ -3397,6 +3526,23 @@ int hull_segment_counts_of(const char *key, hull_segment_counts *out, unsigned c
 	/* Then the ports that have gone, each as its machine left it. */
 	for (unsigned g = 0u; g < s->gone_count && n < cap; g++, n++)
 		out[n] = s->gone[g];
+	pthread_mutex_unlock(&lock);
+	return (int)n;
+}
+
+int hull_segment_air_channels(const char *key, hull_air_channel *out, unsigned cap)
+{
+	segment *s;
+	unsigned n;
+
+	pthread_mutex_lock(&lock);
+	s = find(key);
+	if (s == NULL) {
+		pthread_mutex_unlock(&lock);
+		return -1;
+	}
+	for (n = 0u; n < s->channel_count && n < cap; n++)
+		out[n] = s->channels[n];
 	pthread_mutex_unlock(&lock);
 	return (int)n;
 }

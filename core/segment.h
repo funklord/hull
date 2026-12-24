@@ -123,6 +123,22 @@ typedef struct hull_segment_counts {
 	int                gone;     /* its port has gone: what it counted, kept */
 } hull_segment_counts;
 
+/* A WiFi air's channel (section 8.2, air time), by its frequency in MHz:
+ * the frames it carried, the air time they took and they waited for it,
+ * in microseconds, and those dropped for a channel too full to take
+ * them. */
+typedef struct hull_air_channel {
+	uint32_t freq;
+	uint64_t frames;
+	uint64_t busy_us;
+	uint64_t waited_us;
+	uint64_t dropped;
+} hull_air_channel;
+
+/* The channels of the WiFi air on segment `key` (air-NAME), into `out`:
+ * how many, or -1 where there is no such segment. */
+int hull_segment_air_channels(const char *key, hull_air_channel *out, unsigned cap);
+
 /*
  * A new port on the segment `key`, made if there is none, for `machine`'s
  * NIC: the machine's end of a stream socket, framed as qemu's

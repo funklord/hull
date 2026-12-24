@@ -130,7 +130,11 @@ them has:
   several legs, `X Y SECONDS` each. `hull air house record walk.rec`
   writes each station's signal from each access point as it changes,
   with the time and where the station stood, so a test can say where it
-  roamed. LoRa boards on an air are placed the same way.
+  roamed. LoRa boards on an air are placed the same way. Each frame
+  takes air time by its rate, and a channel carries one at a time, so
+  the stations of one access point share what it carries and one on
+  another channel does not; `hull air house channels` shows how busy
+  each channel was.
 - **A modem.** `(modem mbim)` gives a vm a USB MBIM modem of hull's
   own, which Linux's cdc_mbim binds: a test SIM, registration at home,
   a bearer and its addresses by MBIM, its data out through the NAT,
