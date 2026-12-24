@@ -6970,7 +6970,8 @@ static hull_cap_entry entries[] = {
 	  "on a Heltec V3, on the named air with every other radio on it: heard by the distance where "
 	  "hull air NAME place puts the boards, lost below the receiver's sensitivity, its RSSI and SNR "
 	  "as heard; packets overlapping at a receiver on one channel lost there unless one is 6 dB the stronger; "
-	  "the SX1276 in LoRa or FSK packet mode; its time on air kept, DIO0 read or "
+	  "the SX1276 in LoRa, FSK or OOK packet mode, the SX1262 in LoRa or GFSK, the two chips hearing each "
+	  "other in either; its time on air kept, DIO0 read or "
 	  "interrupting; on Espressif's qemu "
 	  "built with hull's patch (make esp-qemu-lora)", NULL },
 	{ "place", HULL_SUP_EMULATED,

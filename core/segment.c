@@ -180,7 +180,7 @@ typedef struct on_air {
 	const void *sender;           /* its port */
 	uint64_t    start, end;       /* ns; end 0 while on the air */
 	uint64_t    airtime;          /* the marker's, ns; 0 where none came */
-	uint8_t     channel[5];       /* kind, frequency, and LoRa's bandwidth and SF */
+	uint8_t     channel[7];       /* kind, frequency, LoRa's bandwidth and SF or FSK's OOK and bitrate */
 	const void *heard_by[MAX_PORTS];
 	double      dbm[MAX_PORTS];   /* NAN where either is not placed */
 	unsigned    heard_count;
@@ -718,7 +718,14 @@ static int tamper(way *w, uint64_t now, const uint8_t **frame, uint8_t *work, si
  * marker, and judges it at each receiver as it ends against every other
  * on the same channel that overlapped it in time: the same frequency, and
  * for LoRa the same bandwidth and spreading factor (other spreading
- * factors are taken as orthogonal, as are LoRa and FSK). It is heard only
+ * factors are taken as orthogonal, as are LoRa and FSK), for FSK the same
+ * modulation, FSK or OOK, and bitrate -- what a receiver demodulates,
+ * as for LoRa; a packet of another bitrate or of OOK on the frequency is
+ * not counted against it, though a real one would be some interference.
+ * A marker of the first form, its payload the airtime alone, said the
+ * kind it begins in byte 24; one now carries the packet's byte 24 as it
+ * is -- an FSK packet's shape, OOK among it -- and the kind in a ninth
+ * byte of its payload. It is heard only
  * where it is at least 6 dB stronger than each of them there, the capture
  * effect; else it is lost and counted `collided`. Where a radio is not
  * placed its strength is not known, and an overlap loses both.
@@ -734,13 +741,28 @@ static unsigned air_kind(const segment *s, const uint8_t *framed, size_t length)
 	return framed[4 + 14];
 }
 
-/* The channel a frame's packet is on, kind first: a marker's is the
- * packet's it begins. */
-static void air_channel(const uint8_t *f, uint8_t channel[5])
+/* The kind a marker `f`, `frame` bytes, begins: its payload's ninth byte,
+ * or byte 24 in a marker of the first form, its payload the airtime alone. */
+static uint8_t marker_kind(const uint8_t *f, size_t frame)
 {
-	channel[0] = f[14] == 3u ? f[24] : f[14];
+	return f[25] >= 9u && frame >= 26u + 9u ? f[26 + 8] : f[24];
+}
+
+/* The channel a frame's packet is on, kind first: a marker's is the
+ * packet's it begins. LoRa's adds its bandwidth and spreading factor,
+ * FSK's whether it is OOK (byte 24's bit 2) and its bitrate (18 and 19). */
+static void air_channel(const uint8_t *f, size_t frame, uint8_t channel[7])
+{
+	memset(channel, 0, 7u);
+	channel[0] = f[14] == 3u ? marker_kind(f, frame) : f[14];
 	memcpy(channel + 1, f + 15, 3u);
-	channel[4] = channel[0] == 1u ? (uint8_t)((f[18] & 0xf0u) | (f[19] >> 4)) : 0u;
+	if (channel[0] == 1u) {
+		channel[4] = (uint8_t)((f[18] & 0xf0u) | (f[19] >> 4));
+	} else if (channel[0] == 2u) {
+		channel[4] = f[24] & 0x04u;
+		channel[5] = f[18];
+		channel[6] = f[19];
+	}
 }
 
 /* What `to` hears of `t`, dBm, decided at the first asking and kept. */
@@ -809,11 +831,11 @@ static on_air *air_slot(segment *s, uint64_t now)
 }
 
 /* The packet `from` has on the air on `channel`, or NULL. */
-static on_air *air_sending(segment *s, const port *from, const uint8_t channel[5])
+static on_air *air_sending(segment *s, const port *from, const uint8_t channel[7])
 {
 	for (unsigned k = 0u; s->on_air != NULL && k < MAX_ON_AIR; k++)
 		if (s->on_air[k].used && s->on_air[k].end == 0u && s->on_air[k].sender == from &&
-		    (channel == NULL || memcmp(s->on_air[k].channel, channel, 5u) == 0))
+		    (channel == NULL || memcmp(s->on_air[k].channel, channel, 7u) == 0))
 			return &s->on_air[k];
 	return NULL;
 }
@@ -834,7 +856,7 @@ static void air_began(segment *s, const port *from, const uint8_t *framed, size_
 	t->used = 1;
 	t->sender = from;
 	t->start = now;
-	air_channel(framed + 4, t->channel);
+	air_channel(framed + 4, length - 4u, t->channel);
 	if (length >= 4u + 26u + 8u && framed[4 + 25] >= 8u)
 		for (unsigned b = 0u; b < 8u; b++)
 			t->airtime = t->airtime << 8 | framed[4 + 26 + b];
@@ -846,10 +868,10 @@ static void air_began(segment *s, const port *from, const uint8_t *framed, size_
 static on_air *air_ended(segment *s, const port *from, const uint8_t *framed)
 {
 	uint64_t now = now_ns();
-	uint8_t  channel[5];
+	uint8_t  channel[7];
 	on_air  *t;
 
-	air_channel(framed + 4, channel);
+	air_channel(framed + 4, 26u, channel);
 	t = air_sending(s, from, channel);
 	if (t == NULL) {
 		if ((t = air_slot(s, now)) == NULL)
@@ -858,7 +880,7 @@ static on_air *air_ended(segment *s, const port *from, const uint8_t *framed)
 		t->used = 1;
 		t->sender = from;
 		t->start = now;
-		memcpy(t->channel, channel, 5u);
+		memcpy(t->channel, channel, 7u);
 	}
 	t->end = now;
 	return t;
@@ -873,7 +895,7 @@ static int air_collided(segment *s, on_air *t, const port *to, double dbm)
 		on_air *o = &s->on_air[k];
 		double  other;
 
-		if (!o->used || o == t || o->sender == to || memcmp(o->channel, t->channel, 5u) != 0 ||
+		if (!o->used || o == t || o->sender == to || memcmp(o->channel, t->channel, 7u) != 0 ||
 		    !(o->start < t->end && t->start < (o->end != 0u ? o->end : UINT64_MAX)))
 			continue;
 		other = air_signal(s, o, to);
@@ -2839,11 +2861,16 @@ static double lora_sensitivity(const uint8_t *f)
 	unsigned bw = f[18] >> 4;    /* 7 125 kHz, 8 250, 9 500; below, narrower */
 
 	/* An FSK packet (kind 2): -122 dBm at 1.2 kbit/s, the SX1276's, 10 dB
-	 * less for each tenfold of the bitrate, 32 MHz over bytes 18 and 19. */
+	 * less for each tenfold of the bitrate, 32 MHz over bytes 18 and 19 --
+	 * an SX1262's in GFSK too, which sends its bitrate in those units. OOK
+	 * (byte 24's bit 2): the SX1276's -117 dBm at 4.8 kbit/s and -108 at
+	 * 32, on the line through the two. */
 	if (f[14] == 2u) {
 		unsigned divider = (unsigned)f[18] << 8 | f[19];
 		double   bitrate = 32e6 / (divider != 0u ? divider : 1u);
 
+		if (f[24] & 0x04u)
+			return -117.0 + 9.0 * log10(bitrate / 4800.0) / log10(32000.0 / 4800.0);
 		return -122.0 + 10.0 * log10(bitrate / 1200.0);
 	}
 	if (sf < 6u || sf > 12u)
@@ -2853,7 +2880,7 @@ static double lora_sensitivity(const uint8_t *f)
 
 /*
  * A frame to port `to` on a LoRa air, a LoRa packet's
- * (kind 1) or an FSK one's (kind 2), `t` its packet's time on the air.
+ * (kind 1) or an FSK or OOK one's (kind 2), `t` its packet's time on the air.
  * Where the machines are placed (core/places.c) it is heard at what the
  * distance between them leaves of it, the signal marked in the header --
  * byte 22 set, byte 23 the dBm, which the radio reports as the packet's

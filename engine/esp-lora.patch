@@ -17175,10 +17175,10 @@ index 59d428f..96bb08c 100644
      default:
 diff --git a/hw/misc/sx126x.c b/hw/misc/sx126x.c
 new file mode 100644
-index 0000000..eb39d88
+index 0000000..e55895f
 --- /dev/null
 +++ b/hw/misc/sx126x.c
-@@ -0,0 +1,532 @@
+@@ -0,0 +1,811 @@
 +/*
 + * Semtech SX1261/SX1262 LoRa transceiver, as hull's Heltec WiFi LoRa 32
 + * V3 carries one: its SPI command set in LoRa mode, its data buffer and
@@ -17196,7 +17196,26 @@ index 0000000..eb39d88
 + * hear each other as the real ones do. Its time on air is kept as there,
 + * and its start marked on the air as there, for the core's collisions.
 + *
-+ * GFSK is not modelled; its commands are taken and do nothing.
++ * GFSK packet mode too, by the SX1261/2 datasheet: SetPacketType 0,
++ * SetModulationParams' bitrate (32 Fxtal over its 24 bits), pulse shape,
++ * bandwidth and deviation (Fxtal / 2^25 a step), SetPacketParams'
++ * preamble and its detector, sync word length in bits, address
++ * comparison, fixed or variable length, payload length, CRC type and
++ * whitening, the sync word at registers 0x06C0 to 0x06C7, the CRC's seed
++ * and polynomial at 0x06BC to 0x06BF, the node and broadcast addresses at
++ * 0x06CD and 0x06CE; TxDone, PreambleDetected, SyncWordValid, RxDone and
++ * CrcErr; GetPacketStatus's RxStatus, RssiSync and RssiAvg. Its frames are
++ * the SX1276's FSK ones (sx127x.c, kind 2), its bitrate and deviation put
++ * in that chip's units -- 32 MHz over the bitrate, 61 Hz steps -- as the
++ * frequency is, so that the two chips hear each other in FSK as they do in
++ * LoRa: a frame is heard where frequency, bitrate, deviation, sync word,
++ * CRC and whitening agree, and where the CRC on, but of another kind or
++ * absent, with CrcErr. A CRC is CCITT's where it is the SX1276's -- two
++ * bytes inverted, seed 0x1D0F, polynomial 0x1021 -- IBM's where two bytes
++ * not inverted, 0xFFFF and 0x8005, and of neither else. A sync word not of
++ * whole bytes goes on the air in whole ones, its last byte's unused bits
++ * clear. Not modelled: OOK (the SX1262 has none to receive), the pulse
++ * shape and receiver bandwidth beyond being kept, the whitening itself.
 + */
 +
 +#include "qemu/osdep.h"
@@ -17222,9 +17241,35 @@ index 0000000..eb39d88
 +enum { MODE_STBY_RC = 2, MODE_STBY_XOSC = 3, MODE_FS = 4, MODE_RX = 5, MODE_TX = 6 };
 +
 +enum {
-+    IRQ_TX_DONE = 1 << 0, IRQ_RX_DONE = 1 << 1, IRQ_HEADER_VALID = 1 << 4,
++    IRQ_TX_DONE = 1 << 0, IRQ_RX_DONE = 1 << 1, IRQ_PREAMBLE_DETECTED = 1 << 2,
++    IRQ_SYNC_WORD_VALID = 1 << 3, IRQ_HEADER_VALID = 1 << 4, IRQ_CRC_ERR = 1 << 6,
 +    IRQ_TIMEOUT = 1 << 9,
 +};
++
++#define FSK_KIND 2                /* an FSK packet's frame, sx127x.c's */
++
++/* Byte 24 of a kind-2 frame, as sx127x.c writes it. */
++#define FSK_FLAG_CRC       0x01
++#define FSK_FLAG_VARIABLE  0x02
++#define FSK_FLAG_OOK       0x04
++#define FSK_FLAG_CRC_IBM   0x08
++#define FSK_FLAG_CRC_OTHER 0x10
++#define FSK_FLAG_WHITENED  0x20
++#define FSK_FLAG_CRC_KIND  (FSK_FLAG_CRC | FSK_FLAG_CRC_IBM | FSK_FLAG_CRC_OTHER)
++
++/* SetPacketParams' GFSK CRC types. */
++#define CRC_OFF        0x01
++#define CRC_1_BYTE     0x00
++#define CRC_2_BYTE     0x02
++#define CRC_1_BYTE_INV 0x04
++#define CRC_2_BYTE_INV 0x06
++
++#define REG_WHITENING  0x06b8
++#define REG_CRC_SEED   0x06bc
++#define REG_CRC_POLY   0x06be
++#define REG_SYNC_WORD  0x06c0
++#define REG_NODE       0x06cd
++#define REG_BROADCAST  0x06ce
 +
 +struct Sx126xState {
 +    SSIPeripheral parent_obj;
@@ -17245,6 +17290,15 @@ index 0000000..eb39d88
 +    uint8_t tx_base, rx_base;
 +    uint16_t irq, irq_mask, dio1_mask;
 +    uint8_t rx_length, rx_start;
++    /* GFSK: SetModulationParams' and SetPacketParams', and the last
++     * packet's GetPacketStatus. */
++    uint32_t gfsk_bitrate;        /* 32 Fxtal / bit/s */
++    uint8_t gfsk_shape, gfsk_bandwidth;
++    uint32_t gfsk_deviation;      /* Fxtal / 2^25 a step */
++    uint16_t gfsk_preamble;       /* bits */
++    uint8_t gfsk_detector, gfsk_sync_bits, gfsk_address, gfsk_variable;
++    uint8_t gfsk_payload_length, gfsk_crc, gfsk_whitening;
++    uint8_t rx_status, rssi_sync, rssi_avg;
 +    /* The last packet's GetPacketStatus: -RSSI*2, and its SNR in quarter dB. */
 +    uint8_t pkt_rssi;
 +    int8_t pkt_snr;
@@ -17329,6 +17383,26 @@ index 0000000..eb39d88
 +    return (int64_t)(((s->preamble ? s->preamble : 8) + 4.25 + payload) * symbol * 1e9);
 +}
 +
++/* The packet in s->out beginning, `airtime` ns long: its start marker,
++ * kind 3, as the SX1276 model's (sx127x.c) -- the packet's header as it
++ * is, byte 24 its own (an FSK packet's shape), and as its payload the
++ * airtime in 8 bytes and the kind begun in a ninth. */
++static void sx126x_marker(Sx126xState *s, int64_t airtime)
++{
++    uint8_t marker[4 + AIR_HEAD + 9];
++
++    if (!qemu_chr_fe_backend_connected(&s->air)) {
++        return;
++    }
++    stl_be_p(marker, AIR_HEAD + 9);
++    memcpy(marker + 4, s->out + 4, AIR_HEAD);
++    marker[4 + 14] = 3;
++    marker[4 + 25] = 9;
++    stq_be_p(marker + 4 + AIR_HEAD, (uint64_t)airtime);
++    marker[4 + AIR_HEAD + 8] = s->out[4 + 14];
++    qemu_chr_fe_write_all(&s->air, marker, sizeof(marker));
++}
++
 +static void sx126x_transmit(Sx126xState *s)
 +{
 +    unsigned length = s->payload_length;
@@ -17358,20 +17432,180 @@ index 0000000..eb39d88
 +    }
 +    s->out_length = 4 + AIR_HEAD + length;
 +    s->mode = MODE_TX;
-+    /* Its start marker, kind 3, as the SX1276 model's (sx127x.c): the
-+     * header, byte 24 the kind begun, the airtime as an 8-byte payload. */
-+    if (qemu_chr_fe_backend_connected(&s->air)) {
-+        uint8_t marker[4 + AIR_HEAD + 8];
-+
-+        stl_be_p(marker, AIR_HEAD + 8);
-+        memcpy(marker + 4, f, AIR_HEAD);
-+        marker[4 + 24] = 1;
-+        marker[4 + 14] = 3;
-+        marker[4 + 25] = 8;
-+        stq_be_p(marker + 4 + AIR_HEAD, (uint64_t)airtime_ns(s, length));
-+        qemu_chr_fe_write_all(&s->air, marker, sizeof(marker));
-+    }
++    sx126x_marker(s, airtime_ns(s, length));
 +    timer_mod(s->timer, qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) + airtime_ns(s, length));
++}
++
++/* GFSK's bitrate and deviation in the SX1276's units, which the air
++ * carries: 32 MHz over the bitrate, and 61 Hz (32 MHz / 2^19) steps. */
++static uint16_t bitrate_1276(Sx126xState *s)
++{
++    uint32_t divider = (s->gfsk_bitrate + 16) / 32;
++
++    return divider > 0xffff ? 0xffff : divider;
++}
++
++static uint16_t deviation_1276(Sx126xState *s)
++{
++    uint32_t steps = (s->gfsk_deviation + 32) / 64;
++
++    return steps > 0x3fff ? 0x3fff : steps;
++}
++
++/* The sync word as the air carries it: whole bytes, at most eight, the
++ * last's unused bits clear. */
++static unsigned gfsk_sync(Sx126xState *s, uint8_t *sync)
++{
++    unsigned bits = s->gfsk_sync_bits > 64 ? 64 : s->gfsk_sync_bits;
++    unsigned bytes = (bits + 7) / 8;
++
++    memcpy(sync, s->reg + REG_SYNC_WORD, bytes);
++    if (bits % 8 != 0) {
++        sync[bytes - 1] &= (uint8_t)(0xff << (8 - bits % 8));
++    }
++    return bytes;
++}
++
++/* This radio's GFSK packet shape, byte 24's bits: its CRC CCITT's where it
++ * is the SX1276's, IBM's where that, else of neither. */
++static uint8_t gfsk_flags(Sx126xState *s)
++{
++    uint16_t seed = lduw_be_p(s->reg + REG_CRC_SEED);
++    uint16_t poly = lduw_be_p(s->reg + REG_CRC_POLY);
++    uint8_t flags = (s->gfsk_variable ? FSK_FLAG_VARIABLE : 0) | (s->gfsk_whitening ? FSK_FLAG_WHITENED : 0);
++
++    if (s->gfsk_crc == CRC_OFF) {
++        return flags;
++    }
++    flags |= FSK_FLAG_CRC;
++    if (s->gfsk_crc == CRC_2_BYTE_INV && seed == 0x1d0f && poly == 0x1021) {
++        return flags;
++    }
++    if (s->gfsk_crc == CRC_2_BYTE && seed == 0xffff && poly == 0x8005) {
++        return flags | FSK_FLAG_CRC_IBM;
++    }
++    return flags | FSK_FLAG_CRC_OTHER;
++}
++
++static unsigned gfsk_crc_bytes(Sx126xState *s)
++{
++    return s->gfsk_crc == CRC_OFF ? 0 : s->gfsk_crc == CRC_2_BYTE || s->gfsk_crc == CRC_2_BYTE_INV ? 2 : 1;
++}
++
++/* A GFSK packet sent: the buffer's payload as a kind-2 frame, timed at the
++ * bitrate -- preamble, sync word, length byte, payload and CRC. */
++static void sx126x_transmit_gfsk(Sx126xState *s)
++{
++    unsigned length = s->gfsk_payload_length;
++    uint8_t *f = s->out + 4;
++    uint32_t frf = frf_1276(s);
++    uint16_t divider = bitrate_1276(s);
++    uint16_t deviation = deviation_1276(s);
++    uint8_t sync[8];
++    unsigned sync_bytes = gfsk_sync(s, sync);
++    double bits, bitrate;
++
++    if (1 + sync_bytes + length > 255) {
++        length = 255 - 1 - sync_bytes;
++        qemu_log_mask(LOG_UNIMP, "sx126x: a GFSK packet of %u bytes cut to %u, the air's most\n",
++                      s->gfsk_payload_length, length);
++    }
++    if (s->gfsk_sync_bits % 8 != 0) {
++        qemu_log_mask(LOG_UNIMP, "sx126x: a sync word of %u bits sent as %u whole bytes\n",
++                      s->gfsk_sync_bits, sync_bytes);
++    }
++    stl_be_p(s->out, AIR_HEAD + 1 + sync_bytes + length);
++    memset(f, 0xff, 6);
++    f[6] = 0x02;
++    f[7] = 'h';
++    f[8] = 'u';
++    f[9] = 'R';
++    stw_be_p(f + 10, s->id);
++    stw_be_p(f + 12, AIR_TYPE);
++    f[14] = FSK_KIND;
++    f[15] = frf >> 16;
++    f[16] = frf >> 8;
++    f[17] = frf;
++    stw_be_p(f + 18, divider);
++    stw_be_p(f + 20, deviation);
++    f[22] = f[23] = 0;
++    f[24] = gfsk_flags(s);
++    f[25] = 1 + sync_bytes + length;
++    f[AIR_HEAD] = sync_bytes;
++    memcpy(f + AIR_HEAD + 1, sync, sync_bytes);
++    for (unsigned i = 0; i < length; i++) {
++        f[AIR_HEAD + 1 + sync_bytes + i] = s->buffer[(uint8_t)(s->tx_base + i)];
++    }
++    s->out_length = 4 + AIR_HEAD + 1 + sync_bytes + length;
++    s->mode = MODE_TX;
++    bitrate = s->gfsk_bitrate ? 1024e6 / s->gfsk_bitrate : 4800.0;
++    bits = s->gfsk_preamble + s->gfsk_sync_bits + (s->gfsk_variable ? 8 : 0) + 8.0 * length +
++           8.0 * gfsk_crc_bytes(s);
++    sx126x_marker(s, (int64_t)(bits / bitrate * 1e9));
++    timer_mod(s->timer, qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) + (int64_t)(bits / bitrate * 1e9));
++}
++
++/* A kind-2 frame heard in GFSK receive: kept where the frequency, bitrate,
++ * deviation, sync word and whitening agree and it is not OOK; with CrcErr
++ * where this radio checks a CRC the packet has not, or not of its kind;
++ * its first byte the node's (or broadcast) address where it compares. */
++static void sx126x_hear_gfsk(Sx126xState *s, const uint8_t *f, unsigned frame)
++{
++    uint32_t frf = frf_1276(s);
++    uint8_t sync[8];
++    unsigned sync_bytes = gfsk_sync(s, sync);
++    unsigned total = f[25], length;
++    uint8_t mine = gfsk_flags(s);
++    const uint8_t *data;
++    bool crc_err;
++
++    if (frame < AIR_HEAD + 1 || frame < AIR_HEAD + total || total < 1 || s->packet_type != 0 ||
++        s->mode != MODE_RX ||
++        f[15] != (uint8_t)(frf >> 16) || f[16] != (uint8_t)(frf >> 8) || f[17] != (uint8_t)frf ||
++        lduw_be_p(f + 18) != bitrate_1276(s) || lduw_be_p(f + 20) != deviation_1276(s) ||
++        (f[24] & FSK_FLAG_OOK) || (f[24] & FSK_FLAG_WHITENED) != (mine & FSK_FLAG_WHITENED) ||
++        f[AIR_HEAD] != sync_bytes || total < 1 + sync_bytes ||
++        memcmp(f + AIR_HEAD + 1, sync, sync_bytes) != 0) {
++        return;
++    }
++    length = total - 1 - sync_bytes;
++    data = f + AIR_HEAD + 1 + sync_bytes;
++    if (s->gfsk_variable ? length > s->gfsk_payload_length : length != s->gfsk_payload_length) {
++        qemu_log_mask(LOG_GUEST_ERROR, "sx126x: a GFSK packet of %u bytes not taken, %s %u\n",
++                      length, s->gfsk_variable ? "longer than the most," : "the length set is",
++                      s->gfsk_payload_length);
++        return;
++    }
++    if (s->gfsk_address != 0 &&
++        (length == 0 || (data[0] != s->reg[REG_NODE] &&
++                         (s->gfsk_address != 2 || data[0] != s->reg[REG_BROADCAST])))) {
++        return;
++    }
++    crc_err = (mine & FSK_FLAG_CRC) &&
++              ((f[24] & FSK_FLAG_CRC_KIND) != (mine & FSK_FLAG_CRC_KIND) || (mine & FSK_FLAG_CRC_OTHER));
++    for (unsigned i = 0; i < length; i++) {
++        s->buffer[(uint8_t)(s->rx_base + i)] = data[i];
++    }
++    s->rx_start = s->rx_base;
++    s->rx_length = length;
++    /* RssiSync and RssiAvg, -it/2 dBm: what hull's core marked heard, byte
++     * 22 set and 23 the dBm, else -60. */
++    s->rssi_sync = 120;
++    if (f[22] == 1) {
++        int dbm = (int8_t)f[23];
++
++        s->rssi_sync = (uint8_t)(-dbm * 2 > 255 ? 255 : -dbm * 2);
++    }
++    s->rssi_avg = s->rssi_sync;
++    s->rx_status = 0x02 | (crc_err ? 0x10 : 0);   /* packet received, CRC error */
++    if (crc_err) {
++        qemu_log_mask(LOG_GUEST_ERROR, "sx126x: a GFSK packet of %u bytes heard with CrcErr, its CRC %02x here %02x\n",
++                      length, f[24] & FSK_FLAG_CRC_KIND, mine & FSK_FLAG_CRC_KIND);
++    }
++    if (s->single_rx) {
++        s->mode = MODE_STBY_RC;
++    }
++    sx126x_raise(s, IRQ_PREAMBLE_DETECTED | IRQ_SYNC_WORD_VALID | IRQ_RX_DONE | (crc_err ? IRQ_CRC_ERR : 0));
 +}
 +
 +static void sx126x_timer(void *opaque)
@@ -17393,6 +17627,11 @@ index 0000000..eb39d88
 +    uint32_t frf = frf_1276(s);
 +    unsigned length;
 +
++    if (frame >= AIR_HEAD && lduw_be_p(f + 12) == AIR_TYPE && f[14] == FSK_KIND &&
++        lduw_be_p(f + 10) != s->id) {
++        sx126x_hear_gfsk(s, f, frame);
++        return;
++    }
 +    if (frame < AIR_HEAD || lduw_be_p(f + 12) != AIR_TYPE || f[14] != 1 ||
 +        lduw_be_p(f + 10) == s->id) {
 +        return;
@@ -17491,16 +17730,30 @@ index 0000000..eb39d88
 +            s->rf = ldl_be_p(c + 1);
 +        }
 +        break;
-+    case 0x8b:   /* SetModulationParams, LoRa's */
-+        if (n > 4) {
++    case 0x8b:   /* SetModulationParams, GFSK's or LoRa's */
++        if (s->packet_type == 0 && n > 8) {
++            s->gfsk_bitrate = (uint32_t)c[1] << 16 | c[2] << 8 | c[3];
++            s->gfsk_shape = c[4];
++            s->gfsk_bandwidth = c[5];
++            s->gfsk_deviation = (uint32_t)c[6] << 16 | c[7] << 8 | c[8];
++        } else if (s->packet_type == 1 && n > 4) {
 +            s->sf = c[1];
 +            s->bw = c[2];
 +            s->cr = c[3];
 +            s->ldro = c[4];
 +        }
 +        break;
-+    case 0x8c:   /* SetPacketParams, LoRa's */
-+        if (n > 6) {
++    case 0x8c:   /* SetPacketParams, GFSK's or LoRa's */
++        if (s->packet_type == 0 && n > 9) {
++            s->gfsk_preamble = lduw_be_p(c + 1);
++            s->gfsk_detector = c[3];
++            s->gfsk_sync_bits = c[4];
++            s->gfsk_address = c[5];
++            s->gfsk_variable = c[6];
++            s->gfsk_payload_length = c[7];
++            s->gfsk_crc = c[8];
++            s->gfsk_whitening = c[9];
++        } else if (s->packet_type == 1 && n > 6) {
 +            s->preamble = lduw_be_p(c + 1);
 +            s->implicit = c[3];
 +            s->payload_length = c[4];
@@ -17540,6 +17793,10 @@ index 0000000..eb39d88
 +    case 0x83:   /* SetTx */
 +        if (s->packet_type == 1) {
 +            sx126x_transmit(s);
++        } else if (s->packet_type == 0) {
++            sx126x_transmit_gfsk(s);
++        } else {
++            qemu_log_mask(LOG_UNIMP, "sx126x: SetTx in packet type %u, not sent\n", s->packet_type);
 +        }
 +        break;
 +    case 0x82:   /* SetRx: 0 or 0xffffff continuous, else one packet */
@@ -17572,7 +17829,11 @@ index 0000000..eb39d88
 +        return n == 1 ? status_byte(s) : n == 2 ? s->irq >> 8 : s->irq & 0xff;
 +    case 0x13:   /* GetRxBufferStatus */
 +        return n == 1 ? status_byte(s) : n == 2 ? s->rx_length : s->rx_start;
-+    case 0x14:   /* GetPacketStatus: RssiPkt, SnrPkt, SignalRssiPkt */
++    case 0x14:   /* GetPacketStatus: GFSK's RxStatus, RssiSync, RssiAvg;
++                  * LoRa's RssiPkt, SnrPkt, SignalRssiPkt */
++        if (s->packet_type == 0) {
++            return n == 1 ? status_byte(s) : n == 2 ? s->rx_status : n == 3 ? s->rssi_sync : s->rssi_avg;
++        }
 +        return n == 1 ? status_byte(s) : n == 3 ? (uint8_t)s->pkt_snr : s->pkt_rssi;
 +    case 0x15:   /* GetRssiInst */
 +        return n == 1 ? status_byte(s) : 200;
@@ -17639,6 +17900,20 @@ index 0000000..eb39d88
 +    s->tx_base = s->rx_base = 0;
 +    s->irq = s->irq_mask = s->dio1_mask = 0;
 +    s->rx_length = s->rx_start = 0;
++    s->gfsk_bitrate = 0x034155;      /* 4.8 kbit/s and 5 kHz until told */
++    s->gfsk_shape = 0;
++    s->gfsk_bandwidth = 0x1f;
++    s->gfsk_deviation = 0x00147b;
++    s->gfsk_preamble = 16;
++    s->gfsk_detector = 0;
++    s->gfsk_sync_bits = 0;
++    s->gfsk_address = 0;
++    s->gfsk_variable = 0;
++    s->gfsk_payload_length = 0;
++    s->gfsk_crc = CRC_OFF;
++    s->gfsk_whitening = 0;
++    s->rx_status = 0;
++    s->rssi_sync = s->rssi_avg = 120;
 +    s->out_length = 0;
 +    s->single_rx = false;
 +    memset(s->reg, 0, sizeof(s->reg));
@@ -17647,6 +17922,10 @@ index 0000000..eb39d88
 +    memcpy(s->reg + 0x320, "SX1261 V2D 2D02", 16);
 +    s->reg[0x740] = 0x14;
 +    s->reg[0x741] = 0x24;
++    /* GFSK's CRC seed and polynomial and whitening seed, as at reset. */
++    stw_be_p(s->reg + REG_CRC_SEED, 0x1d0f);
++    stw_be_p(s->reg + REG_CRC_POLY, 0x1021);
++    stw_be_p(s->reg + REG_WHITENING, 0x0100);
 +    sx126x_update(s);
 +    qemu_set_irq(s->busy, 0);
 +}
@@ -17695,7 +17974,7 @@ index 0000000..eb39d88
 +    k->cs_polarity = SSI_CS_LOW;
 +    device_class_set_legacy_reset(dc, sx126x_reset);
 +    device_class_set_props(dc, sx126x_properties);
-+    dc->desc = "Semtech SX1262 LoRa transceiver";
++    dc->desc = "Semtech SX1262 LoRa and GFSK transceiver";
 +}
 +
 +static const TypeInfo sx126x_info = {
@@ -17713,10 +17992,10 @@ index 0000000..eb39d88
 +type_init(sx126x_register_types)
 diff --git a/hw/misc/sx127x.c b/hw/misc/sx127x.c
 new file mode 100644
-index 0000000..2c394ce
+index 0000000..3cf8128
 --- /dev/null
 +++ b/hw/misc/sx127x.c
-@@ -0,0 +1,769 @@
+@@ -0,0 +1,804 @@
 +/*
 + * Semtech SX1276/77/78/79 LoRa transceiver, as hull's ESP32 boards carry
 + * it (a Heltec WiFi LoRa 32, a TTGO LoRa32): its SPI register file and
@@ -17742,8 +18021,15 @@ index 0000000..2c394ce
 + * PacketSent and PayloadReady on DIO0. Its frame on the air is of kind 2,
 + * heard by a radio in FSK receive on the same frequency, bitrate,
 + * deviation, sync word and CRC setting, its payload the sync word's size
-+ * and bytes, then the packet's. Not modelled: OOK, continuous mode, a
-+ * packet longer than the FIFO, address filtering, whitening.
++ * and bytes, then the packet's. OOK too (RegOpMode's ModulationType 01):
++ * the same packet engine, its frame marked so (byte 24, bit 2), heard only
++ * by a radio in OOK, the deviation not compared. Byte 24 says the packet's
++ * shape: bit 0 a CRC, 1 a length byte, 2 OOK, 3 the CRC IBM's rather than
++ * CCITT's, 4 a CRC of neither (an SX1262's own), 5 whitened; a receiver
++ * keeps a packet only where its own say the same. The SX1262 (sx126x.c)
++ * sends and hears these frames in GFSK, its settings in this chip's
++ * register units. Not modelled: continuous mode, a packet longer than the
++ * FIFO, address filtering, Manchester coding, the whitening itself.
 + */
 +
 +#include "qemu/osdep.h"
@@ -17847,6 +18133,31 @@ index 0000000..2c394ce
 +#define FSK_IRQ2         0x3f
 +#define FSK_KIND         2       /* an FSK packet's frame on the air */
 +#define MARKER_KIND      3       /* a packet's start, for the core's collisions */
++
++/* Byte 24 of a kind-2 frame: the packet's shape, as sx126x.c reads it. */
++#define FSK_FLAG_CRC       0x01
++#define FSK_FLAG_VARIABLE  0x02
++#define FSK_FLAG_OOK       0x04
++#define FSK_FLAG_CRC_IBM   0x08
++#define FSK_FLAG_CRC_OTHER 0x10
++#define FSK_FLAG_WHITENED  0x20
++
++/* OOK: RegOpMode's ModulationType, bits 6:5, 01. */
++static bool sx127x_ook(Sx127xState *s)
++{
++    return ((s->reg[REG_OP_MODE] >> 5) & 3) == 1;
++}
++
++/* This radio's packet shape as byte 24 says it. */
++static uint8_t sx127x_fsk_flags(Sx127xState *s)
++{
++    uint8_t config = s->fsk[FSK_PACKET1];
++    bool crc = config & 0x10;
++
++    return (crc ? FSK_FLAG_CRC : 0) | (config & 0x80 ? FSK_FLAG_VARIABLE : 0) |
++           (sx127x_ook(s) ? FSK_FLAG_OOK : 0) | (crc && (config & 1) ? FSK_FLAG_CRC_IBM : 0) |
++           (((config >> 5) & 3) == 2 ? FSK_FLAG_WHITENED : 0);
++}
 +
 +static bool sx127x_lora(Sx127xState *s)
 +{
@@ -18041,7 +18352,7 @@ index 0000000..2c394ce
 +    f[21] = s->reg[0x05];
 +    f[22] = 0;
 +    f[23] = 0;
-+    f[24] = (crc ? 1 : 0) | (variable ? 2 : 0);
++    f[24] = sx127x_fsk_flags(s);
 +    f[25] = 1 + sync + length;
 +    f[AIR_HEAD] = sync;
 +    memcpy(f + AIR_HEAD + 1, s->fsk + FSK_SYNC_VALUE, sync);
@@ -18052,24 +18363,25 @@ index 0000000..2c394ce
 +}
 +
 +/* The packet in s->out beginning, `airtime` ns long: its start marker on
-+ * the air, kind 3 -- its header, byte 24 the kind it begins, and the
-+ * airtime as an 8-byte payload -- so that hull's core knows it is on the
-+ * air from now, and judges packets that overlap it (collisions). No radio
-+ * hears a marker. */
++ * the air, kind 3 -- its header as it is, byte 24 its own (an FSK
++ * packet's shape), and as its payload the airtime in 8 bytes and the kind
++ * it begins in a ninth -- so that hull's core knows it is on the air from
++ * now, and judges packets that overlap it (collisions). No radio hears a
++ * marker. */
 +static void sx127x_marker(Sx127xState *s, int64_t airtime)
 +{
-+    uint8_t marker[4 + AIR_HEAD + 8];
++    uint8_t marker[4 + AIR_HEAD + 9];
 +    uint8_t *f = marker + 4;
 +
 +    if (!qemu_chr_fe_backend_connected(&s->air)) {
 +        return;
 +    }
-+    stl_be_p(marker, AIR_HEAD + 8);
++    stl_be_p(marker, AIR_HEAD + 9);
 +    memcpy(f, s->out + 4, AIR_HEAD);
-+    f[24] = f[14];
 +    f[14] = MARKER_KIND;
-+    f[25] = 8;
++    f[25] = 9;
 +    stq_be_p(f + AIR_HEAD, (uint64_t)airtime);
++    f[AIR_HEAD + 8] = s->out[4 + 14];
 +    qemu_chr_fe_write_all(&s->air, marker, sizeof(marker));
 +}
 +
@@ -18313,13 +18625,13 @@ index 0000000..2c394ce
 +    }
 +}
 +
-+/* An FSK packet heard: kept where this radio listens in FSK alike -- the
-+ * frequency, bitrate, deviation, sync word and CRC -- its length byte
++/* An FSK or OOK packet heard: kept where this radio listens alike -- the
++ * modulation, frequency, bitrate, deviation (FSK's), sync word, CRC and
++ * whitening -- its length byte
 + * first where its packets have one, or of its fixed length. */
 +static void sx127x_fsk_hear(Sx127xState *s, const uint8_t *f, unsigned frame)
 +{
 +    bool variable = s->fsk[FSK_PACKET1] & 0x80;
-+    bool crc = s->fsk[FSK_PACKET1] & 0x10;
 +    unsigned sync = s->fsk[FSK_SYNC_CONFIG] & 0x10 ? (s->fsk[FSK_SYNC_CONFIG] & 7) + 1 : 0;
 +    unsigned total = f[25], length;
 +    const uint8_t *data;
@@ -18327,8 +18639,10 @@ index 0000000..2c394ce
 +    if (frame < AIR_HEAD + 1 || frame < AIR_HEAD + total || total < 1 || sx127x_lora(s) ||
 +        sx127x_mode(s) != MODE_RX_CONT || s->fsk_ready ||
 +        f[15] != s->reg[REG_FRF_MSB] || f[16] != s->reg[REG_FRF_MID] || f[17] != s->reg[REG_FRF_LSB] ||
-+        f[18] != s->reg[0x02] || f[19] != s->reg[0x03] || f[20] != s->reg[0x04] || f[21] != s->reg[0x05] ||
-+        (f[24] & 1) != (crc ? 1 : 0) || f[AIR_HEAD] != sync || total < 1 + sync ||
++        f[18] != s->reg[0x02] || f[19] != s->reg[0x03] ||
++        (!sx127x_ook(s) && (f[20] != s->reg[0x04] || f[21] != s->reg[0x05])) ||
++        (f[24] & ~FSK_FLAG_VARIABLE) != (sx127x_fsk_flags(s) & ~FSK_FLAG_VARIABLE) ||
++        f[AIR_HEAD] != sync || total < 1 + sync ||
 +        memcmp(f + AIR_HEAD + 1, s->fsk + FSK_SYNC_VALUE, sync) != 0) {
 +        return;
 +    }

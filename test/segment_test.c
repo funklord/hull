@@ -259,6 +259,40 @@ static size_t radio_frame(uint8_t *out, unsigned kind, unsigned sf, int marker, 
 	return 26u + 4u;
 }
 
+/* An FSK packet on a LoRa air, kind 2, into `out`: byte 24 `shape`
+ * (0x04 OOK), the bitrate's divider `divider` (32 MHz over it), its
+ * payload `tag`; or, `marker` set, its start marker as the radios send
+ * one now -- the header as it is, byte 24 the packet's own, the airtime
+ * 50 ms and the kind begun in a ninth payload byte. */
+static size_t fsk_frame(uint8_t *out, uint8_t shape, unsigned divider, int marker, char tag)
+{
+	size_t n = radio_frame(out, 2u, 0u, 0, tag);
+
+	out[18] = (uint8_t)(divider >> 8);
+	out[19] = (uint8_t)divider;
+	out[24] = shape;
+	if (marker) {
+		out[14] = 3u;
+		out[25] = 9u;
+		memset(out + 26, 0, 9u);
+		out[26 + 4] = 0x02u;   /* 50,000,000 ns, big-endian */
+		out[26 + 5] = 0xfau;
+		out[26 + 6] = 0xf0u;
+		out[26 + 7] = 0x80u;
+		out[26 + 8] = 2u;
+		return 26u + 9u;
+	}
+	return n;
+}
+
+static void fsk_send(int fd, uint8_t shape, unsigned divider, int marker, char tag)
+{
+	uint8_t radio[26u + 9u];
+
+	send_raw(fd, radio, fsk_frame(radio, shape, divider, marker, tag));
+	usleep(30000);
+}
+
 /* `fd`'s frames until none comes within 100 ms: how many. */
 static unsigned drain(int fd)
 {
@@ -2253,6 +2287,40 @@ int main(void)
 		if (next_raw(far, got, sizeof got, 300) != 0u || counted("lora-yard", "far", HULL_SEGMENT_IN).lost != 2u)
 			fail("an FSK radio 20 km off", "heard a packet below -113 dBm, or its loss was not counted");
 		(void)next_raw(loose, got, sizeof got, 2000);
+		/* OOK (byte 24's bit 2) by the SX1276's own figures, -117 dBm at
+		 * 4.8 kbit/s and -108 at 32: 1650 m off, -116.5, an OOK packet at
+		 * 4.8 kbit/s (32 MHz / 0x1a0b) heard where an FSK one, against
+		 * -116, is lost; 1000 m off, -110, OOK at 32 kbit/s lost. */
+		if (hull_places_set("yard", "far", 1650.0, 0.0, 20.0, why, sizeof why) != 0)
+			fail("placing the radio 1650 m off", why);
+		radio[18] = 0x1au;
+		radio[19] = 0x0bu;
+		radio[24] = 0x04u;
+		send_raw(tx, radio, sizeof radio);
+		cases++;
+		n = next_raw(far, got, sizeof got, 2000);
+		if (n != sizeof radio || got[24] != 0x04u || got[22] != 1u || (int8_t)got[23] != -117)
+			fail("an OOK radio 1650 m off", "did not hear a 4.8 kbit/s packet at -117 dBm, above OOK's -117");
+		(void)next_raw(near, got, sizeof got, 2000);
+		(void)next_raw(loose, got, sizeof got, 2000);
+		radio[24] = 0u;
+		send_raw(tx, radio, sizeof radio);
+		cases++;
+		if (next_raw(far, got, sizeof got, 300) != 0u || counted("lora-yard", "far", HULL_SEGMENT_IN).lost != 3u)
+			fail("an FSK radio 1650 m off", "heard a 4.8 kbit/s packet below FSK's -116 dBm, or its loss was not counted");
+		(void)next_raw(near, got, sizeof got, 2000);
+		(void)next_raw(loose, got, sizeof got, 2000);
+		if (hull_places_set("yard", "far", 1000.0, 0.0, 20.0, why, sizeof why) != 0)
+			fail("placing the radio 1000 m off", why);
+		radio[18] = 0x03u;          /* 32 MHz / 0x03e8, 32 kbit/s */
+		radio[19] = 0xe8u;
+		radio[24] = 0x04u;
+		send_raw(tx, radio, sizeof radio);
+		cases++;
+		if (next_raw(far, got, sizeof got, 300) != 0u || counted("lora-yard", "far", HULL_SEGMENT_IN).lost != 4u)
+			fail("an OOK radio 1000 m off", "heard a 32 kbit/s packet at -110 dBm, below OOK's -108, or its loss was not counted");
+		(void)next_raw(near, got, sizeof got, 2000);
+		(void)next_raw(loose, got, sizeof got, 2000);
 		hull_places_forget("tx");
 		hull_places_forget("near");
 		hull_places_forget("far");
@@ -2454,6 +2522,35 @@ int main(void)
 		(void)drain(b);
 		check("markers neither counted nor passed",
 		      counted("lora-field", "a", HULL_SEGMENT_OUT).frames == 5u);
+		/* An FSK channel is its frequency, modulation and bitrate, the
+		 * markers in the form that keeps byte 24 the packet's own: two OOK
+		 * packets at 9.6 kbit/s overlapping are both lost, each end found
+		 * its marker; OOK beside FSK, and FSK at 9.6 beside 4.8 kbit/s
+		 * (0x1a0b), are both heard. */
+		fsk_send(a, 0x04u, 0x0d05u, 1, 'a');
+		fsk_send(b, 0x04u, 0x0d05u, 1, 'b');
+		fsk_send(a, 0x04u, 0x0d05u, 0, 'a');
+		fsk_send(b, 0x04u, 0x0d05u, 0, 'b');
+		check("two overlapping OOK packets, markers of the new form: neither heard", drain(r) == 0u &&
+		      counted("lora-field", "r", HULL_SEGMENT_IN).collided == 7u);
+		(void)drain(a);
+		(void)drain(b);
+		fsk_send(a, 0x04u, 0x0d05u, 1, 'a');
+		fsk_send(b, 0x00u, 0x0d05u, 1, 'b');
+		fsk_send(a, 0x04u, 0x0d05u, 0, 'a');
+		fsk_send(b, 0x00u, 0x0d05u, 0, 'b');
+		check("OOK overlapping FSK at one bitrate: both heard", drain(r) == 2u &&
+		      counted("lora-field", "r", HULL_SEGMENT_IN).collided == 7u);
+		(void)drain(a);
+		(void)drain(b);
+		fsk_send(a, 0x00u, 0x0d05u, 1, 'a');
+		fsk_send(b, 0x00u, 0x1a0bu, 1, 'b');
+		fsk_send(a, 0x00u, 0x0d05u, 0, 'a');
+		fsk_send(b, 0x00u, 0x1a0bu, 0, 'b');
+		check("FSK at 9.6 and 4.8 kbit/s overlapping: both heard", drain(r) == 2u &&
+		      counted("lora-field", "r", HULL_SEGMENT_IN).collided == 7u);
+		(void)drain(a);
+		(void)drain(b);
 		hull_places_forget("a");
 		hull_places_forget("b");
 		hull_places_forget("r");

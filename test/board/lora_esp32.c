@@ -13,7 +13,8 @@
  * length: a pong of 32 bytes, 72 ms on the air.
  * Built with FSK, the same in the chip's FSK packet mode: 9.6 kbit/s, a
  * deviation of 9.6 kHz, a sync word of four bytes, a length byte and a
- * CRC, PayloadReady and PacketSent on DIO0, polled.
+ * CRC, PayloadReady and PacketSent on DIO0, polled. Built with OOK too,
+ * the same keyed on and off (RegOpMode's ModulationType 01).
  */
 #include <stdint.h>
 
@@ -145,6 +146,12 @@ static void radio_write(uint8_t address, uint8_t value)
 	GPIO_W1TS = 1u << PIN_NSS;
 }
 
+#ifdef OOK
+#define MODULATION 0x20u   /* RegOpMode's ModulationType: OOK */
+#else
+#define MODULATION 0x00u   /* FSK */
+#endif
+
 #ifdef FSK
 static void send(const char *payload)
 {
@@ -152,16 +159,16 @@ static void send(const char *payload)
 
 	while (payload[n] != '\0')
 		n++;
-	radio_write(0x01, 0x01);                   /* standby, FSK */
+	radio_write(0x01, MODULATION | 0x01u);     /* standby, FSK or OOK */
 	radio_write(0x00, (uint8_t)n);             /* the length byte first */
 	for (unsigned i = 0u; i < n; i++)
 		radio_write(0x00, (uint8_t)payload[i]);
 	radio_write(0x40, 0x00);                   /* DIO0 on PacketSent */
-	radio_write(0x01, 0x03);                   /* transmit */
+	radio_write(0x01, MODULATION | 0x03u);     /* transmit */
 	while (!(GPIO_IN & (1u << PIN_DIO0)))
 		;
-	radio_write(0x01, 0x01);
-	radio_write(0x01, 0x05);                   /* receive; DIO0 on PayloadReady */
+	radio_write(0x01, MODULATION | 0x01u);
+	radio_write(0x01, MODULATION | 0x05u);     /* receive; DIO0 on PayloadReady */
 }
 #else
 static void send(const char *payload)
@@ -212,7 +219,7 @@ void start(void)
 	hex(radio_read(0x42));
 	say("\r\n");
 #ifdef FSK
-	radio_write(0x01, 0x00);                   /* sleep, FSK */
+	radio_write(0x01, MODULATION);             /* sleep, FSK or OOK */
 	radio_write(0x06, 0xd9);                   /* 868 MHz */
 	radio_write(0x07, 0x00);
 	radio_write(0x08, 0x00);
@@ -228,8 +235,8 @@ void start(void)
 	radio_write(0x30, 0x90);                   /* variable length, CRC */
 	radio_write(0x32, 0x40);
 	radio_write(0x40, 0x00);
-	radio_write(0x01, 0x01);
-	radio_write(0x01, 0x05);
+	radio_write(0x01, MODULATION | 0x01u);
+	radio_write(0x01, MODULATION | 0x05u);
 #else
 	radio_write(0x01, 0x80);                   /* sleep, LoRa */
 	radio_write(0x06, 0xd9);                   /* 868 MHz */

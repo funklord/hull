@@ -847,6 +847,74 @@ if [ -n "${LORA_FW:-}" ] && [ -n "${LORA_QEMU:-}" ] && [ -n "${esp:-}" ] && [ -L
 		grep -Eq '^ca +in .* collided=1' "$root/chorus.counts" ||
 		fail "of two pongs at once 30 dB apart, the stronger did not capture the pinger" \
 			"placed: $placed_early $(cat "$root/place.out" "$root/chorus.out" "$root/chorus.counts")"
+	# Three boards on an air: AIR, then NAME FIRMWARE BOARD three times, the
+	# first at 0 0, the second 300 m east, the third 300 m north; until the
+	# first says "got pong", or WAITS half seconds.
+	air_trio() { # AIR N1 FW1 B1 N2 FW2 B2 N3 FW3 B3 WAITS
+		cp "$LORA_FW/$3.flash" "$root/$2.fw"
+		cp "$LORA_FW/$6.flash" "$root/$5.fw"
+		cp "$LORA_FW/$9.flash" "$root/${8}.fw"
+		printf '(machines\n  (%s (backend pc) (source "image:./%s.fw") (tuning (pc (machine %s) (lora "%s"))))\n  (%s (backend pc) (source "image:./%s.fw") (tuning (pc (machine %s) (lora "%s"))))\n  (%s (backend pc) (source "image:./%s.fw") (tuning (pc (machine %s) (lora "%s")))))\n' \
+			"$2" "$2" "$4" "$1" "$5" "$5" "$7" "$1" "$8" "$8" "${10}" "$1" > "$root/$1.conf"
+		(cd "$root" && XDG_RUNTIME_DIR=$root/run-lora HULL_ESP_LORA_QEMU=$LORA_QEMU \
+			exec timeout -k 2 60 "$hull" run -f "$root/$1.conf" > "$root/$1.out" 2>&1) &
+		runner=$!
+		tries=0
+		until { XDG_RUNTIME_DIR=$root/run-lora "$hull" air "$1" place "$2" 0 0 &&
+		        XDG_RUNTIME_DIR=$root/run-lora "$hull" air "$1" place "$5" 300 0 &&
+		        XDG_RUNTIME_DIR=$root/run-lora "$hull" air "$1" place "$8" 0 300; } > "$root/place.out" 2>&1 ||
+		      [ "$tries" -ge 150 ]; do
+			tries=$((tries + 1))
+			sleep 0.1
+		done
+		placed_early=no
+		grep -q "| got ping" "$root/$1.out" && placed_early=late
+		tries=0
+		until grep -q "$2 | got pong" "$root/$1.out" 2> /dev/null || [ "$tries" -ge "${11}" ]; do
+			tries=$((tries + 1))
+			sleep 0.5
+		done
+		sleep 2   # the third's chance to hear what it should not
+		XDG_RUNTIME_DIR=$root/run-lora timeout 10 "$hull" segment "lora-$1" > "$root/$1.counts" 2>&1
+		XDG_RUNTIME_DIR=$root/run-lora timeout 30 "$hull" stop "$2" > /dev/null 2>&1
+		XDG_RUNTIME_DIR=$root/run-lora timeout 30 "$hull" stop "$5" > /dev/null 2>&1
+		XDG_RUNTIME_DIR=$root/run-lora timeout 30 "$hull" stop "$8" > /dev/null 2>&1
+		wait "$runner"
+	}
+	# A Heltec V3's SX1262 in GFSK at the SX1276's FSK settings -- 9.6
+	# kbit/s, 9.6 kHz, sync word 2d d4 12 34, a length byte, CCITT's CRC --
+	# hears an SX1276's ping 300 m off at -94 dBm (RssiSync 0xbc) and its
+	# pong is heard alike; a V3 with a sync word one bit off hears neither.
+	air_trio gfsk ga fsk-first heltec-wifi-lora-32 gv fsk-v3-right heltec-wifi-lora-32-v3 \
+		gw fsk-v3-wrong heltec-wifi-lora-32-v3 60
+	cases=$((cases + 1))
+	[ "$placed_early" = no ] && grep -q 'gv | got ping' "$root/gfsk.out" && grep -q 'gv | rssi bc' "$root/gfsk.out" &&
+		grep -q 'ga | got pong' "$root/gfsk.out" && grep -q 'ga | rssi bc' "$root/gfsk.out" ||
+		fail "an SX1262 in GFSK and an SX1276 in FSK did not hear each other at -94 dBm" \
+			"placed: $placed_early $(cat "$root/place.out" "$root/gfsk.out")"
+	cases=$((cases + 1))
+	grep -q 'gw | listening' "$root/gfsk.out" && ! grep -q 'gw | got\|gw | crc' "$root/gfsk.out" ||
+		fail "an SX1262 with another sync word heard the FSK packets" "$(cat "$root/gfsk.out")"
+	# Two SX1276s in OOK at the same settings hear each other at -94; a
+	# third in FSK, all else alike, hears neither.
+	air_trio ook oa ook-first heltec-wifi-lora-32 ob ook-second ttgo-lora32 of fsk-second ttgo-lora32 60
+	cases=$((cases + 1))
+	[ "$placed_early" = no ] && grep -q 'ob | got ping' "$root/ook.out" && grep -q 'ob | rssi bc' "$root/ook.out" &&
+		grep -q 'oa | got pong' "$root/ook.out" && grep -q 'oa | rssi bc' "$root/ook.out" ||
+		fail "two SX1276s in OOK did not hear each other at -94 dBm" \
+			"placed: $placed_early $(cat "$root/place.out" "$root/ook.out")"
+	cases=$((cases + 1))
+	grep -q 'of | listening' "$root/ook.out" && ! grep -q 'of | got' "$root/ook.out" ||
+		fail "an SX1276 in FSK heard an OOK packet" "$(cat "$root/ook.out")"
+	# Collisions in FSK: two boards 300 m off answering one ping at once,
+	# each pong 35 ms at 9.6 kbit/s and -94 dBm at the pinger, collide
+	# there -- neither heard, both counted -- as LoRa's do.
+	air_trio fchorus pa fsk-first heltec-wifi-lora-32 pb fsk-once ttgo-lora32 pc fsk-once ttgo-lora32 30
+	cases=$((cases + 1))
+	[ "$placed_early" = no ] && grep -q 'pb | got ping' "$root/fchorus.out" && grep -q 'pc | got ping' "$root/fchorus.out" &&
+		! grep -q 'pa | got pong' "$root/fchorus.out" && grep -Eq '^pa +in .* collided=2' "$root/fchorus.counts" ||
+		fail "two FSK pongs at once and of equal strength were heard, or not counted collided" \
+			"placed: $placed_early $(cat "$root/place.out" "$root/fchorus.out" "$root/fchorus.counts")"
 	printf '(machine (backend pc) (source "image:./la.fw") (tuning (pc (machine heltec-wifi-lora-32) (lora "field"))))\n' \
 		> "$root/noqemu.conf"
 	cases=$((cases + 1))

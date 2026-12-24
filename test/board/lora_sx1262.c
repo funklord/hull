@@ -7,6 +7,11 @@
  * firmware (lora_esp32.c) uses -- and listens; each packet heard it says
  * "got PAYLOAD" and answers "pong". Bare: SPI by GPSPI2's user command a
  * byte at a time, NSS by GPIO, DIO1 polled.
+ * Built with FSK, the same in the chip's GFSK packet mode, at what the
+ * SX1276 boards' FSK firmware uses: 9.6 kbit/s, a deviation of 9.6 kHz,
+ * the sync word 2d d4 12 34 (WRONG_SYNC: 2d d4 12 35), a length byte and
+ * the CCITT CRC; "rssi" is then RssiSync, -it/2 dBm, and a packet with
+ * CrcErr says "crc error" and is not answered.
  */
 #include <stdint.h>
 
@@ -94,12 +99,25 @@ static void clear_irq(void)
 	command(out, 0, 3u);
 }
 
+#ifdef FSK
+/* GFSK: a 24-bit preamble, its detector of 8 bits, a 32-bit sync word, no
+ * address, a length byte, the payload's length (the most heard), CRC two
+ * bytes inverted (CCITT's with the reset seed and polynomial), no
+ * whitening. */
+static void packet_params(uint8_t length)
+{
+	uint8_t out[10] = { 0x8c, 0x00, 0x18, 0x04, 0x20, 0x00, 0x01, length, 0x06, 0x00 };
+
+	command(out, 0, 10u);
+}
+#else
 static void packet_params(uint8_t length)
 {
 	uint8_t out[7] = { 0x8c, 0x00, 0x08, 0x00, length, 0x01, 0x00 };
 
 	command(out, 0, 7u);
 }
+#endif
 
 static void receive(void)
 {
@@ -167,8 +185,12 @@ void start(void)
 	out[0] = 0x80;                             /* SetStandby, RC */
 	out[1] = 0x00;
 	command(out, 0, 2u);
-	out[0] = 0x8a;                             /* SetPacketType: LoRa */
+	out[0] = 0x8a;                             /* SetPacketType: LoRa, or GFSK */
+#ifdef FSK
+	out[1] = 0x00;
+#else
 	out[1] = 0x01;
+#endif
 	command(out, 0, 2u);
 	out[0] = 0x86;                             /* SetRfFrequency: 868 MHz */
 	out[1] = 0x36;
@@ -176,21 +198,46 @@ void start(void)
 	out[3] = 0x00;
 	out[4] = 0x00;
 	command(out, 0, 5u);
+#ifdef FSK
+	out[0] = 0x8b;                             /* 9.6 kbit/s, BT 0.5, 29.3 kHz, 9.6 kHz */
+	out[1] = 0x01;                             /* 32 * 32 MHz / 9600 */
+	out[2] = 0xa0;
+	out[3] = 0xab;
+	out[4] = 0x09;
+	out[5] = 0x0d;
+	out[6] = 0x00;                             /* 9600 * 2^25 / 32 MHz */
+	out[7] = 0x27;
+	out[8] = 0x52;
+	command(out, 0, 9u);
+	out[0] = 0x0d;                             /* WriteRegister 0x06c0: the sync word */
+	out[1] = 0x06;
+	out[2] = 0xc0;
+	out[3] = 0x2d;
+	out[4] = 0xd4;
+	out[5] = 0x12;
+#ifdef WRONG_SYNC
+	out[6] = 0x35;
+#else
+	out[6] = 0x34;
+#endif
+	command(out, 0, 7u);
+#else
 	out[0] = 0x8b;                             /* SF7, 125 kHz, 4/5, no LDRO */
 	out[1] = 0x07;
 	out[2] = 0x04;
 	out[3] = 0x01;
 	out[4] = 0x00;
 	command(out, 0, 5u);
+#endif
 	out[0] = 0x8f;                             /* buffers at 0 */
 	out[1] = 0x00;
 	out[2] = 0x00;
 	command(out, 0, 3u);
-	out[0] = 0x08;                             /* TxDone, RxDone on DIO1 */
+	out[0] = 0x08;                             /* TxDone, RxDone, CrcErr on DIO1 */
 	out[1] = 0x00;
-	out[2] = 0x03;
+	out[2] = 0x43;
 	out[3] = 0x00;
-	out[4] = 0x03;
+	out[4] = 0x43;
 	out[5] = out[6] = out[7] = out[8] = 0x00;
 	command(out, 0, 9u);
 	receive();
@@ -205,6 +252,10 @@ void start(void)
 		clear_irq();
 		if (!(irq & 0x0002u))                  /* not RxDone */
 			continue;
+		if (irq & 0x0040u) {                   /* CrcErr */
+			say("crc error\r\n");
+			continue;
+		}
 		out[0] = 0x13;                         /* GetRxBufferStatus */
 		out[1] = out[2] = out[3] = 0x00;
 		command(out, in, 4u);
@@ -223,6 +274,15 @@ void start(void)
 		out[0] = 0x14;                         /* GetPacketStatus: -RssiPkt/2 dBm */
 		out[1] = out[2] = out[3] = out[4] = 0x00;
 		command(out, in, 5u);
+#ifdef FSK
+		say("rssi ");                          /* GFSK's RssiSync, -it/2 dBm */
+		put("0123456789abcdef"[in[3] >> 4]);
+		put("0123456789abcdef"[in[3] & 15u]);
+		say("\r\n");
+		pause(200000u);   /* the sender back in receive, as lora_esp32.c's */
+		send("pong");
+		continue;
+#endif
 		say("rssi ");
 		put("0123456789abcdef"[in[2] >> 4]);
 		put("0123456789abcdef"[in[2] & 15u]);
