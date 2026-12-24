@@ -272,6 +272,37 @@ timers() {
 	done
 }
 
+# f1_i2c: an STM32F100's I2C1 and I2C2 as masters, its GPIO and AFIO
+# (test/board/i2c_f1.c): an AT24C256 and a DS1338 on I2C1 written and read,
+# with each of a read's endings, nobody at 0x23, the interrupts' pending bits,
+# SWRST, the lines read as GPIO, I2C1 remapped, and a TMP105 on I2C2.
+f1_i2c() {
+	cp "${FLASH_FW:?}/i2c_f1.elf" "$root/i2c-f1.fw"
+	printf '(machine (source "image:./i2c-f1.fw") (backend pc) (hostname "i2cf1") (tuning (pc (machine stm32vldiscovery) (i2c (device (type at24c256)) (device (type ds1338)) (device (type tmp105) (bus "i2c2"))))))\n' > "$root/i2c-f1.conf"
+	(cd "$root" && XDG_RUNTIME_DIR=$root/run-lora HULL_ESP_LORA_QEMU=$LORA_QEMU \
+		exec timeout -k 2 90 "$hull" run -f "$root/i2c-f1.conf" > "$root/i2c-f1.out" 2>&1) &
+	runner=$!
+	tries=0
+	until grep -aq '^done ' "$root/i2c-f1.out" 2> /dev/null || [ "$tries" -ge 100 ]; do
+		tries=$((tries + 1))
+		sleep 0.5
+	done
+	# The TMP105 at the room's 21 degrees, read as the first thing asked of
+	# the monitor, which once went unnegotiated and read nothing.
+	cases=$((cases + 1))
+	read=$(XDG_RUNTIME_DIR=$root/run-lora timeout 30 "$hull" exec i2cf1 -- i2c tmp105 2>&1)
+	[ "$read" = 'temperature 21.00 C' ] || fail "the F100's TMP105 read by \`i2c tmp105'" "$read"
+	XDG_RUNTIME_DIR=$root/run-lora timeout 30 "$hull" stop i2cf1 > /dev/null 2>&1
+	wait "$runner"
+	cases=$((cases + 1))
+	said=$(tr -d '\r' < "$root/i2c-f1.out")
+	for line in 'idle 00000000' 'lines 0000c080' 'remap 00000002' 'moved 00000300' 'eeprom deadbeef' 'one 000000ad' \
+		'two 0000adbe' 'clock 00004512' 'ram 00005aa5' 'nack 00000400' 'after 00000000' 'event 00000011' \
+		'reset 00000000' 'i2c2 00001500' 'done 00000000'; do
+		printf '%s\n' "$said" | grep -q "$line\$" || { fail "the F100's I2C: no \`$line'" "$said"; break; }
+	done
+}
+
 # lowpower MODE: an STM32L475's RTC and low-power modes (test/board/rtc_l4.c),
 # MODE standby or shutdown: the calendar set, alarm A ending a Stop 2, then
 # the wake-up timer ending MODE by a reset, the backup register and the time
@@ -2111,6 +2142,8 @@ for parts in 'arduino-uno) (i2c (device (type sht31))|is of a board with an ESP3
 	'esp32c6) (i2c (device (type sht31)) (device (type sht31) (address "0x45"))|two parts on the I2C bus have one name' \
 	'esp32c6) (i2c (device (type sht31) (bus "i2c1"))|a C3 or C6 has one I2C controller' \
 	'd1-mini) (i2c (device (type sht31) (bus "gpio12-14"))|an ESP8266.s bus is on its pins 4 and 5' \
+	'stm32vldiscovery) (i2c (device (type sht31) (bus "i2c0"))|an STM32F100.s buses are' \
+	'esp32) (i2c (device (type sht31) (bus "i2c2"))|an ESP.s buses are' \
 	'arduino-uno) (slow_clock 80|is of an ESP32.s, C3.s, C6.s, S3.s or ESP8266.s slow oscillator' \
 	'esp32c3) (slow_clock 20|50 to 200, a percentage' \
 	'esp32c3) (wifi (ssid "n") (rekey 5)|is how many seconds, a day.s at most' \
@@ -2304,6 +2337,7 @@ if [ -n "${FLASH_FW:-}" ] && [ -x "$(dirname "${LORA_QEMU:-/none/none}")/qemu-sy
 	stm32 b-l475e-iot01a l4
 	timers stm32vldiscovery f1 2
 	timers b-l475e-iot01a l4 0
+	f1_i2c
 	lowpower standby
 	lowpower shutdown
 	usb_device

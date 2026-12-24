@@ -704,6 +704,13 @@ static int is_stm32_flash(const board *b)
 	return b != NULL && (strcmp(b->name, "stm32vldiscovery") == 0 || strcmp(b->name, "b-l475e-iot01a") == 0);
 }
 
+/* The STM32F100's board, whose I2C1, I2C2, GPIO and AFIO hull's build has
+ * (hw/arm/stm32f1_i2c.c), and so its (i2c ...). */
+static int is_stm32f1(const board *b)
+{
+	return b != NULL && strcmp(b->name, "stm32vldiscovery") == 0;
+}
+
 /* Whether (memory ...) says something of a board: a Malta's RAM, or the
  * PSRAM beside an ESP32 or ESP32-S3, which qemu gives none unasked. */
 static int takes_memory(const board *b)
@@ -2254,6 +2261,16 @@ static int flash_cuts(const board *b)
 	return esp_wifi_chip(b) || is_stm32_flash(b) || is_arduino(b);
 }
 
+/* The parts as esp-parts takes them (hw/i2c/esp_parts.c), into `parts`. */
+static void i2c_device(const hull_machine *m, char *parts, size_t cap)
+{
+	size_t at = (size_t)snprintf(parts, cap, "esp-parts,id=parts,parts=");
+
+	for (unsigned i = 0u; i < m->i2c_count && at < cap; i++)
+		at += (size_t)snprintf(parts + at, cap - at, "%s%s=%s:%s:%s", i > 0u ? ",," : "", m->i2c[i].name,
+		                       m->i2c[i].kind->device, m->i2c[i].address, m->i2c[i].bus);
+}
+
 /* (tuning (pc (i2c (device ...)))): a board's parts, each at its kind's usual
  * address and by its kind's name where the file says no other. */
 static const char *read_i2c(hull_machine *m, const hull_sexpr_doc *doc, const hull_sexpr_form *pc)
@@ -2264,8 +2281,8 @@ static const char *read_i2c(hull_machine *m, const hull_sexpr_doc *doc, const hu
 
 	if (!hull_access_find(doc, pc, "i2c", &entry))
 		return NULL;
-	if (!esp_wifi_chip(b))
-		return "(i2c ...) is of a board with an ESP32, C3, C6, S3 or ESP8266";
+	if (!esp_wifi_chip(b) && !is_stm32f1(b))
+		return "(i2c ...) is of a board with an ESP32, C3, C6, S3, ESP8266 or STM32F100 (stm32vldiscovery)";
 	hull_sexpr_child(doc, &entry, &item);
 	while (hull_sexpr_next(doc, &item, &item)) {
 		char       *type = hull_access_value(doc, &item, "type");
@@ -2289,11 +2306,18 @@ static const char *read_i2c(hull_machine *m, const hull_sexpr_doc *doc, const hu
 				wrong = "a part's name is 31 letters at most";
 			snprintf(part->name, sizeof part->name, "%s", called);
 			snprintf(part->address, sizeof part->address, "%s", address != NULL ? address : part->kind->address);
-			snprintf(part->bus, sizeof part->bus, "%s", bus != NULL ? bus : "i2c0");
-			/* What the chip has: an ESP8266 a bus on its pins 4 and 5
-			 * alone, a C3 or C6 one controller, and any of the rest two
-			 * buses on pins besides. */
-			if (strcmp(b->chip, "esp8266") == 0 && strcmp(part->bus, "i2c0") != 0)
+			snprintf(part->bus, sizeof part->bus, "%s", bus != NULL ? bus : is_stm32f1(b) ? "i2c1" : "i2c0");
+			/* What the chip has: an STM32F100 I2C1 and I2C2, named as ST
+			 * numbers them, an ESP8266 a bus on its pins 4 and 5 alone, a
+			 * C3 or C6 one controller, and any of the rest two buses on
+			 * pins besides. */
+			if (is_stm32f1(b)) {
+				if (strcmp(part->bus, "i2c1") != 0 && strcmp(part->bus, "i2c2") != 0)
+					wrong = "an STM32F100's buses are (bus \"i2c1\"), on PB6/PB7 or PB8/PB9 remapped, "
+					        "and (bus \"i2c2\"), on PB10/PB11";
+			} else if (strcmp(part->bus, "i2c2") == 0)
+				wrong = "an ESP's buses are (bus \"i2c0\") and (bus \"i2c1\"), or two pins, (bus \"gpioSDA-SCL\")";
+			else if (strcmp(b->chip, "esp8266") == 0 && strcmp(part->bus, "i2c0") != 0)
 				wrong = "an ESP8266's bus is on its pins 4 and 5, and it has no other: (bus ...) is of the "
 				        "ESP32s";
 			else if (strcmp(part->bus, "i2c1") == 0 &&
@@ -3049,6 +3073,12 @@ static void exec_board(const hull_machine *m, const board *b)
 	 * hull's build is here. */
 	if ((is_stm32_flash(b) || is_arduino(b) || is_mt7628(b)) && esp_own_emulator(b, emulator, sizeof emulator) == 0)
 		argv[0] = emulator;
+	/* An STM32F100's parts on its I2C1 and I2C2. */
+	if (is_stm32f1(b) && m->i2c_count > 0u) {
+		i2c_device(m, parts, sizeof parts);
+		argv[n++] = "-device";
+		argv[n++] = parts;
+	}
 	argv[n++] = "-display";
 	argv[n++] = "none";
 	if (m->slow_clock != 0) {
@@ -3177,12 +3207,7 @@ static void exec_board(const hull_machine *m, const board *b)
 		}
 		argv[0] = emulator;
 		if (m->i2c_count > 0u) {
-			size_t at = (size_t)snprintf(parts, sizeof parts, "esp-parts,id=parts,parts=");
-
-			for (unsigned i = 0u; i < m->i2c_count && at < sizeof parts; i++)
-				at += (size_t)snprintf(parts + at, sizeof parts - at, "%s%s=%s:%s:%s", i > 0u ? ",," : "",
-				                       m->i2c[i].name, m->i2c[i].kind->device, m->i2c[i].address,
-				                       m->i2c[i].bus);
+			i2c_device(m, parts, sizeof parts);
 			argv[n++] = "-device";
 			argv[n++] = parts;
 		}
@@ -6017,8 +6042,12 @@ static int i2c_read(hull_machine *m, const i2c_part *part, const char *property,
 	                     "\"/machine/peripheral/parts/%s\",\"property\":\"%s\"}}\n", part->name, property);
 	int  good;
 
+	/* The monitor's capabilities negotiated first, where nothing has yet:
+	 * a read before any other command was refused, and read as nothing. */
 	pthread_mutex_lock(&m->monitor_lock);
-	good = send(m->monitor, command, (size_t)size, MSG_NOSIGNAL) == size &&
+	good = (m->monitor_ready ||
+	        monitor_say(m, "{\"execute\":\"query-status\"}\n", m->monitor_why, sizeof m->monitor_why) == NULL) &&
+	       send(m->monitor, command, (size_t)size, MSG_NOSIGNAL) == size &&
 	       monitor_answer_for(m, m->monitor_why, sizeof m->monitor_why, 5000L, said, cap) == 1;
 	pthread_mutex_unlock(&m->monitor_lock);
 	return good;
@@ -7107,7 +7136,7 @@ static hull_cap_entry entries[] = {
 	  "its delays and watchdogs hold on a loaded host", NULL },
 	{ "pc.i2c",         HULL_SUP_EMULATED,
 	  "sensors, a clock, an EEPROM and a display on the board's first I2C controller, or an ESP8266's pins 4 "
-	  "(data) and 5 (clock), by their datasheets' registers; their readings are set by `hull exec ID -- i2c`, "
+	  "(data) and 5 (clock), or an STM32F100's I2C1 and I2C2, by their datasheets' registers; their readings are set by `hull exec ID -- i2c`, "
 	  "and the EEPROM begins erased each run", NULL },
 	{ "pc.wifi",        HULL_SUP_EMULATED,
 	  "an access point inside the emulator beside the WiFi of an ESP32, C3, C6, S3 or ESP8266, open or WPA2, on the "

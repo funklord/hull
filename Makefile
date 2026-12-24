@@ -292,7 +292,7 @@ BOARD_PARTS := $(if $(BOARD_AVR),$(BUILD_DIR)/test/board-fw/parts_avr.elf)
 BOARD_BLANK := $(if $(BOARD_AVR),$(BUILD_DIR)/test/board-fw/blank_avr.elf)
 BOARD_W5500 := $(if $(BOARD_AVR),$(BUILD_DIR)/test/board-fw/net_avr.elf)
 BOARD_FLASH := $(if $(BOARD_ARM),$(addprefix $(BUILD_DIR)/test/board-fw/, flash_f1.elf flash_l4.elf timer_f1.elf timer_l4.elf \
-                                    rtc_standby.elf rtc_shutdown.elf usb_l4.elf))
+                                    rtc_standby.elf rtc_shutdown.elf usb_l4.elf i2c_f1.elf))
 BOARD_8051 := $(if $(shell command -v $(SDCC) 2>/dev/null),$(BUILD_DIR)/test/board-fw/echo_8051.ihx)
 LM3S_NETS   = nat wire-a wire-b
 BOARD_LM3S := $(if $(BOARD_ARM),$(foreach b,lm3s mps2,$(foreach w,$(LM3S_NETS),$(BUILD_DIR)/test/board-fw/$(b)-net-$(w).elf)) \
@@ -339,6 +339,7 @@ BOARD_TEST_FILES = $(addprefix $(BUILD_DIR)/test/board-fw/, echo_avr.elf parts_a
                    flash_f1.o flash_f1.elf flash_f1.bin flash_l4.o flash_l4.elf flash_l4.bin \
                    timer_f1.o timer_f1.elf timer_f1.bin timer_l4.o timer_l4.elf timer_l4.bin \
                    rtc_standby.o rtc_standby.elf rtc_shutdown.o rtc_shutdown.elf usb_l4.o usb_l4.elf \
+                   i2c_f1.o i2c_f1.elf \
                    echo_8051.ihx echo_8051.rel echo_8051.lk echo_8051.map echo_8051.mem \
                    echo_8051.lst echo_8051.rst echo_8051.sym echo_8051.asm \
                    $(foreach n,$(ESP_ALL),$(n).flash $(n).o $(n).elf $(n).bin $(n).s) \
@@ -2300,6 +2301,13 @@ $(addprefix $(BUILD_DIR)/test/board-fw/, flash_f1.elf flash_l4.elf timer_f1.elf 
 	$(BOARD_ARM_LD) -T test/board/stm32f100.ld --entry=reset -o $@ $(@:.elf=.o)
 	$(BOARD_OBJCOPY) -O binary $@ $(@:.elf=.bin)
 
+# An F100's I2C1 and I2C2 as masters, its GPIO and AFIO, against qemu's parts.
+$(BUILD_DIR)/test/board-fw/i2c_f1.elf: test/board/i2c_f1.c test/board/stm32f100.ld
+	@mkdir -p '$(@D)'
+	$(BOARD_ARM_CC) --target=thumbv7m-none-eabi -mcpu=cortex-m3 -mthumb -ffreestanding -nostdlib \
+		-Os -Wall -Wextra -c -o $(@:.elf=.o) $<
+	$(BOARD_ARM_LD) -T test/board/stm32f100.ld --entry=reset -o $@ $(@:.elf=.o)
+
 # An L475's RTC and low-power modes, ended by Standby or by Shutdown.
 $(BUILD_DIR)/test/board-fw/rtc_shutdown.elf: BOARD_RTC = -DSHUTDOWN
 $(BUILD_DIR)/test/board-fw/rtc_standby.elf $(BUILD_DIR)/test/board-fw/rtc_shutdown.elf: test/board/rtc_l4.c \
@@ -2458,6 +2466,7 @@ ESP_PATCH_NEW = hw/xtensa/esp8266.c \
                 hw/net/w5500.c \
                 hw/arm/stm32_parts.c \
                 hw/arm/stm32_otg.c \
+                hw/arm/stm32f1_i2c.c \
                 include/hw/arm/stm32_parts.h \
                 hw/core/esp_slow_clock.c \
                 include/hw/core/esp_slow_clock.h \

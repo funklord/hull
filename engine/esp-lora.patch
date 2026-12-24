@@ -1,3 +1,19 @@
+diff --git a/hw/arm/Kconfig b/hw/arm/Kconfig
+index 1b25e73..c57052a 100644
+--- a/hw/arm/Kconfig
++++ b/hw/arm/Kconfig
+@@ -382,6 +382,11 @@ config STM32F100_SOC
+     select ARM_V7M
+     select STM32F2XX_USART
+     select STM32F2XX_SPI
++    select I2C
++    select BITBANG_I2C
++    select AT24C
++    select TMP105
++    select DS1338
+ 
+ config STM32F205_SOC
+     bool
 diff --git a/hw/arm/b-l475e-iot01a.c b/hw/arm/b-l475e-iot01a.c
 index 5002a40..12dbb5c 100644
 --- a/hw/arm/b-l475e-iot01a.c
@@ -21,7 +37,7 @@ index 5002a40..12dbb5c 100644
  
      /* SRAM pre-allocated as part of the SoC instantiation */
 diff --git a/hw/arm/meson.build b/hw/arm/meson.build
-index 490234b..8379ac3 100644
+index 490234b..b73607c 100644
 --- a/hw/arm/meson.build
 +++ b/hw/arm/meson.build
 @@ -28,11 +28,11 @@ arm_ss.add(when: 'CONFIG_ALLWINNER_H3', if_true: files('allwinner-h3.c', 'orange
@@ -29,7 +45,7 @@ index 490234b..8379ac3 100644
  arm_ss.add(when: 'CONFIG_RASPI', if_true: files('bcm2836.c', 'raspi.c'))
  arm_ss.add(when: ['CONFIG_RASPI', 'TARGET_AARCH64'], if_true: files('bcm2838.c', 'raspi4b.c'))
 -arm_ss.add(when: 'CONFIG_STM32F100_SOC', if_true: files('stm32f100_soc.c'))
-+arm_ss.add(when: 'CONFIG_STM32F100_SOC', if_true: files('stm32f100_soc.c', 'stm32_flash.c', 'stm32_parts.c'))
++arm_ss.add(when: 'CONFIG_STM32F100_SOC', if_true: files('stm32f100_soc.c', 'stm32_flash.c', 'stm32_parts.c', 'stm32f1_i2c.c'))
  arm_ss.add(when: 'CONFIG_STM32F205_SOC', if_true: files('stm32f205_soc.c'))
  arm_ss.add(when: 'CONFIG_STM32F405_SOC', if_true: files('stm32f405_soc.c'))
  arm_ss.add(when: 'CONFIG_B_L475E_IOT01A', if_true: files('b-l475e-iot01a.c'))
@@ -3633,7 +3649,7 @@ index 0000000..ce76d49
 +
 +DEFINE_TYPES(parts_info)
 diff --git a/hw/arm/stm32f100_soc.c b/hw/arm/stm32f100_soc.c
-index 808b783..fab8c7a 100644
+index 808b783..8b16eb8 100644
 --- a/hw/arm/stm32f100_soc.c
 +++ b/hw/arm/stm32f100_soc.c
 @@ -29,6 +29,8 @@
@@ -3673,7 +3689,7 @@ index 808b783..fab8c7a 100644
      /* Attach UART (uses USART registers) and USART controllers */
      for (i = 0; i < STM_NUM_USARTS; i++) {
          dev = DEVICE(&(s->usart[i]));
-@@ -149,14 +143,25 @@ static void stm32f100_soc_realize(DeviceState *dev_soc, Error **errp)
+@@ -149,35 +143,39 @@ static void stm32f100_soc_realize(DeviceState *dev_soc, Error **errp)
          sysbus_connect_irq(busdev, 0, qdev_get_gpio_in(armv7m, spi_irq[i]));
      }
  
@@ -3699,13 +3715,28 @@ index 808b783..fab8c7a 100644
 +        stm32_iwdg_create(system_memory, 40000, clocks.csr, BIT(29));
 +    }
 +
++    /* I2C1 and I2C2 as masters, the GPIO's ports and the AFIO. */
++    stm32f1_io_create(OBJECT(dev_soc), system_memory, armv7m);
++
      create_unimplemented_device("RTC",       0x40002800, 0x400);
      create_unimplemented_device("WWDG",      0x40002C00, 0x400);
 -    create_unimplemented_device("IWDG",      0x40003000, 0x400);
-     create_unimplemented_device("I2C1",      0x40005400, 0x400);
-     create_unimplemented_device("I2C2",      0x40005800, 0x400);
+-    create_unimplemented_device("I2C1",      0x40005400, 0x400);
+-    create_unimplemented_device("I2C2",      0x40005800, 0x400);
      create_unimplemented_device("BKP",       0x40006C00, 0x400);
-@@ -176,8 +181,6 @@ static void stm32f100_soc_realize(DeviceState *dev_soc, Error **errp)
+     create_unimplemented_device("PWR",       0x40007000, 0x400);
+     create_unimplemented_device("DAC",       0x40007400, 0x400);
+     create_unimplemented_device("CEC",       0x40007800, 0x400);
+-    create_unimplemented_device("AFIO",      0x40010000, 0x400);
+     create_unimplemented_device("EXTI",      0x40010400, 0x400);
+-    create_unimplemented_device("GPIOA",     0x40010800, 0x400);
+-    create_unimplemented_device("GPIOB",     0x40010C00, 0x400);
+-    create_unimplemented_device("GPIOC",     0x40011000, 0x400);
+-    create_unimplemented_device("GPIOD",     0x40011400, 0x400);
+-    create_unimplemented_device("GPIOE",     0x40011800, 0x400);
+     create_unimplemented_device("ADC1",      0x40012400, 0x400);
+     create_unimplemented_device("timer[1]",  0x40012C00, 0x400);
+     create_unimplemented_device("timer[15]", 0x40014000, 0x400);
      create_unimplemented_device("timer[16]", 0x40014400, 0x400);
      create_unimplemented_device("timer[17]", 0x40014800, 0x400);
      create_unimplemented_device("DMA",       0x40020000, 0x400);
@@ -3714,6 +3745,658 @@ index 808b783..fab8c7a 100644
      create_unimplemented_device("CRC",       0x40023000, 0x400);
  }
  
+diff --git a/hw/arm/stm32f1_i2c.c b/hw/arm/stm32f1_i2c.c
+new file mode 100644
+index 0000000..bdf9157
+--- /dev/null
++++ b/hw/arm/stm32f1_i2c.c
+@@ -0,0 +1,646 @@
++/*
++ * stm32f1_i2c.c -- the STM32F1's I2C1 and I2C2 as masters, its GPIO ports A
++ * to E and its AFIO, for hull (see hw/arm/stm32_parts.h). From RM0008 rev 21
++ * section 26 (RM0041's block is the same) and sections 9.2 and 9.4.
++ *
++ * Of the I2C: master mode as 26.3.3 has it (figures 273 to 277). START, with
++ * PE set and the bus free, gives SB, MSL and BUSY; in master mode it is a
++ * repeated START after the current byte. SB is cleared by a read of SR1 and
++ * then a write of DR, the address; ADDR, set when that is acknowledged, by a
++ * read of SR1 and then of SR2; SCL is held, and nothing moves, while either
++ * stands. A refused address or byte sets AF and holds the bus. Sending: a
++ * byte written while the shift register is free goes straight out, TxE
++ * staying 1; one written while a byte goes out waits in DR; a byte
++ * acknowledged with DR empty sets BTF and holds the bus until DR is written.
++ * Receiving: a byte goes to DR (RxNE) where DR is empty, else stays in the
++ * shift register (BTF), the bus held, until DR is read; the receiver clocks
++ * the next byte in by itself until a STOP or START; a byte's (N)ACK is ACK at
++ * its ACK pulse, or with POS, as POS stood when the byte began, ACK as it
++ * stood then (26.6.1: POS makes ACK the next byte's); after a NACK the slave
++ * has stopped sending and what is clocked in reads 0xFF. STOP goes out after
++ * the current byte, or at once where the bus is held. A byte takes nine
++ * clocks of the rate CR2's FREQ, CCR's F/S and DUTY and CCR say; a START or
++ * STOP one. Not slave mode, SMBus, PEC, DMA, 10-bit addresses, arbitration
++ * or bus errors (one master, the lines never misplaced), nor ES096's errata.
++ * The parts on the buses are esp-parts' (hw/i2c/esp_parts.c), the buses
++ * found by their paths, /machine/soc/i2c1 and i2c2.
++ *
++ * Of the GPIO: CRL, CRH, IDR, ODR, BSRR, BRR and LCKR's lock. A pin reads
++ * the level an output drives, or an input's pull; the bus's lines, PB6 and
++ * PB7 (PB8 and PB9 where AFIO_MAPR's I2C1_REMAP moves I2C1) and PB10 and
++ * PB11, read high unless driven low, as the bus's pull-ups leave them --
++ * which is what a driver freeing a stuck bus by hand reads back. What the
++ * controller does on those lines is not seen on them. Of the AFIO: EVCR,
++ * MAPR, EXTICR1 to 4 and MAPR2 kept, MAPR's SWJ_CFG written and read as 0.
++ *
++ * This code is licensed under the GPL version 2 or later, as QEMU's is.
++ */
++#include "qemu/osdep.h"
++#include "qemu/bitops.h"
++#include "qemu/log.h"
++#include "qemu/timer.h"
++#include "qapi/error.h"
++#include "hw/arm/stm32_parts.h"
++#include "hw/i2c/i2c.h"
++#include "hw/irq.h"
++#include "hw/qdev-core.h"
++#include "hw/sysbus.h"
++
++/* --- the I2C -------------------------------------------------------------------- */
++
++#define TYPE_STM32F1_I2C "stm32f1-i2c"
++OBJECT_DECLARE_SIMPLE_TYPE(Stm32F1I2c, STM32F1_I2C)
++
++enum { CR1 = 0x00, CR2 = 0x04, OAR1 = 0x08, OAR2 = 0x0c, DR = 0x10, SR1 = 0x14, SR2 = 0x18, CCR = 0x1c,
++       TRISE = 0x20 };
++enum { PE = BIT(0), START = BIT(8), STOP = BIT(9), ACK = BIT(10), POS = BIT(11), SWRST = BIT(15) };
++enum { ITERREN = BIT(8), ITEVTEN = BIT(9), ITBUFEN = BIT(10) };
++enum { SB = BIT(0), ADDR = BIT(1), BTF = BIT(2), ADD10 = BIT(3), STOPF = BIT(4), RXNE = BIT(6), TXE = BIT(7),
++       BERR = BIT(8), ARLO = BIT(9), AF = BIT(10), OVR = BIT(11), PECERR = BIT(12), TIMEOUT = BIT(14),
++       SMBALERT = BIT(15) };
++enum { MSL = BIT(0), BUSY = BIT(1), TRA = BIT(2) };
++#define SR1_RC_W0 (BERR | ARLO | AF | OVR | PECERR | TIMEOUT | SMBALERT)
++
++/* What the shift register is doing; and where the master's transfer is. */
++typedef enum { OP_NONE, OP_START, OP_ADDRESS, OP_SEND, OP_RECEIVE, OP_STOP } I2cOp;
++typedef enum { PH_IDLE, PH_SB, PH_ADDR, PH_DATA, PH_REFUSED } I2cPhase;
++
++struct Stm32F1I2c {
++    SysBusDevice parent;
++    MemoryRegion mem;
++    I2CBus *bus;
++    qemu_irq event, error;
++    QEMUTimer *timer;
++    const char *name;
++
++    uint32_t cr1, cr2, oar1, oar2, ccr, trise, sr1, sr2;
++    uint32_t seen;          /* SR1 as last read: the first half of a clearing */
++    uint8_t dr, shift;
++    bool shift_full;        /* receiving: a byte waiting behind a full DR */
++    I2cOp op;
++    uint8_t op_byte;
++    I2cPhase phase;
++    bool in_transfer;       /* a slave addressed on the bus */
++    uint8_t address;        /* its 7-bit address */
++    bool byte_pos, byte_ack;  /* POS as the byte began, and ACK then */
++    bool slave_done;        /* a byte NACKed: the slave sends no more */
++};
++
++/* One clock of SCL, in ns, as CR2's FREQ and CCR say (RM0008 26.6.8): 100 kHz
++ * where they say nothing usable. */
++static int64_t i2c_clock_ns(const Stm32F1I2c *s)
++{
++    const unsigned mhz = s->cr2 & 0x3f, ccr = s->ccr & 0xfff;
++    unsigned clocks;
++
++    if (mhz < 2 || ccr == 0) {
++        return 10000;
++    }
++    clocks = !(s->ccr & BIT(15)) ? 2 * ccr : s->ccr & BIT(14) ? 25 * ccr : 3 * ccr;
++    return MAX((int64_t)clocks * 1000 / mhz, 100);
++}
++
++static void i2c_irqs(Stm32F1I2c *s)
++{
++    const bool buffer = s->cr2 & ITBUFEN && s->sr1 & (TXE | RXNE);
++
++    qemu_set_irq(s->event, s->cr2 & ITEVTEN && (s->sr1 & (SB | ADDR | ADD10 | STOPF | BTF) || buffer));
++    qemu_set_irq(s->error, s->cr2 & ITERREN && s->sr1 & SR1_RC_W0);
++}
++
++static void i2c_begin(Stm32F1I2c *s, I2cOp op, uint8_t byte, unsigned clocks)
++{
++    s->op = op;
++    s->op_byte = byte;
++    timer_mod(s->timer, qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) + clocks * i2c_clock_ns(s));
++}
++
++static void i2c_end(Stm32F1I2c *s)
++{
++    if (s->in_transfer) {
++        i2c_end_transfer(s->bus);
++        s->in_transfer = false;
++    }
++}
++
++/* Every register as a reset leaves it, and the bus let go. */
++static void i2c_clear(Stm32F1I2c *s)
++{
++    timer_del(s->timer);
++    i2c_end(s);
++    s->cr1 = s->cr2 = s->oar1 = s->oar2 = s->ccr = s->sr1 = s->sr2 = s->seen = 0;
++    s->trise = 2;
++    s->dr = s->shift = 0;
++    s->shift_full = s->slave_done = false;
++    s->op = OP_NONE;
++    s->phase = PH_IDLE;
++}
++
++/* With nothing on the wire: the next thing the bus does, if any. */
++static void i2c_kick(Stm32F1I2c *s)
++{
++    if (s->op != OP_NONE || !(s->cr1 & PE) || s->phase == PH_ADDR) {
++        return;
++    }
++    if (s->phase == PH_IDLE) {
++        if (s->cr1 & START) {
++            i2c_begin(s, OP_START, 0, 1);
++        }
++        return;
++    }
++    if (s->cr1 & STOP) {
++        i2c_begin(s, OP_STOP, 0, 1);
++        return;
++    }
++    if (s->phase == PH_SB) {
++        return;
++    }
++    if (s->cr1 & START) {
++        i2c_begin(s, OP_START, 0, 1);
++        return;
++    }
++    if (s->phase != PH_DATA) {
++        return;
++    }
++    if (s->sr2 & TRA) {
++        if (!(s->sr1 & TXE)) {
++            /* A byte waited in DR behind the one that went. */
++            s->sr1 |= TXE;
++            i2c_begin(s, OP_SEND, s->dr, 9);
++        }
++    } else if (!s->shift_full) {
++        s->byte_pos = s->cr1 & POS;
++        s->byte_ack = s->cr1 & ACK;
++        i2c_begin(s, OP_RECEIVE, 0, 9);
++    }
++}
++
++/* What the shift register was doing is done. */
++static void i2c_done(void *opaque)
++{
++    Stm32F1I2c *s = opaque;
++    const I2cOp op = s->op;
++    uint8_t byte;
++    bool ack;
++
++    s->op = OP_NONE;
++    switch (op) {
++    case OP_NONE:
++        break;
++    case OP_START:
++        s->cr1 &= ~START;
++        s->sr1 = (s->sr1 & ~(BTF | TXE | ADDR)) | SB;
++        s->sr2 = (s->sr2 & ~TRA) | MSL | BUSY;
++        s->shift_full = false;
++        s->phase = PH_SB;
++        break;
++    case OP_ADDRESS:
++        /* A repeated START to another slave is a new transfer to qemu's bus. */
++        if (s->in_transfer && s->address != s->op_byte >> 1) {
++            i2c_end(s);
++        }
++        s->address = s->op_byte >> 1;
++        if (i2c_start_transfer(s->bus, s->address, s->op_byte & 1)) {
++            qemu_log_mask(LOG_UNIMP, "%s: nobody acknowledged the address 0x%02x (%s): AF\n", s->name,
++                          s->address, s->op_byte & 1 ? "read" : "write");
++            i2c_end_transfer(s->bus);
++            s->in_transfer = false;
++            s->sr1 |= AF;
++            s->phase = PH_REFUSED;
++            break;
++        }
++        s->in_transfer = true;
++        s->slave_done = false;
++        s->sr1 |= ADDR;
++        s->sr2 = s->op_byte & 1 ? s->sr2 & ~TRA : s->sr2 | TRA;
++        s->phase = PH_ADDR;
++        break;
++    case OP_SEND:
++        if (i2c_send(s->bus, s->op_byte)) {
++            qemu_log_mask(LOG_UNIMP, "%s: 0x%02x refused the byte 0x%02x: AF\n", s->name, s->address, s->op_byte);
++            s->sr1 |= AF;
++            s->phase = PH_REFUSED;
++        } else if (s->sr1 & TXE) {
++            s->sr1 |= BTF;
++        }
++        break;
++    case OP_RECEIVE:
++        byte = s->slave_done ? 0xff : i2c_recv(s->bus);
++        ack = s->byte_pos ? s->byte_ack : s->cr1 & ACK;
++        if (!ack && !s->slave_done) {
++            i2c_nack(s->bus);
++            s->slave_done = true;
++        }
++        if (!(s->sr1 & RXNE)) {
++            s->dr = byte;
++            s->sr1 |= RXNE;
++        } else {
++            s->shift = byte;
++            s->shift_full = true;
++            s->sr1 |= BTF;
++        }
++        break;
++    case OP_STOP:
++        i2c_end(s);
++        s->cr1 &= ~STOP;
++        s->sr1 &= ~(SB | ADDR | TXE | (s->shift_full ? 0 : BTF));
++        s->sr2 &= ~(MSL | BUSY | TRA);
++        s->phase = PH_IDLE;
++        break;
++    }
++    i2c_kick(s);
++    i2c_irqs(s);
++}
++
++static uint64_t i2c_read(void *opaque, hwaddr at, unsigned size)
++{
++    Stm32F1I2c *s = opaque;
++    uint64_t value = 0;
++
++    switch (at) {
++    case CR1:
++        value = s->cr1;
++        break;
++    case CR2:
++        value = s->cr2;
++        break;
++    case OAR1:
++        value = s->oar1;
++        break;
++    case OAR2:
++        value = s->oar2;
++        break;
++    case CCR:
++        value = s->ccr;
++        break;
++    case TRISE:
++        value = s->trise;
++        break;
++    case SR1:
++        value = s->seen = s->sr1;
++        break;
++    case SR2:
++        value = s->sr2;
++        if (s->sr1 & ADDR && s->seen & ADDR) {
++            s->sr1 &= ~ADDR;
++            s->phase = PH_DATA;
++            if (s->sr2 & TRA) {
++                s->sr1 |= TXE;
++            }
++            i2c_kick(s);
++        }
++        s->seen = 0;
++        break;
++    case DR:
++        value = s->dr;
++        if (s->sr1 & RXNE) {
++            if (s->shift_full) {
++                /* BTF cleared whether or not SR1 was read since it was set:
++                 * a read of DR at RxNE races the next byte's end, which a
++                 * driver reading at RxNE cannot help. */
++                s->dr = s->shift;
++                s->shift_full = false;
++                s->sr1 &= ~BTF;
++            } else {
++                s->sr1 &= ~RXNE;
++            }
++            s->seen = 0;
++            i2c_kick(s);
++        }
++        break;
++    default:
++        qemu_log_mask(LOG_GUEST_ERROR, "%s: no register at 0x%" HWADDR_PRIx "\n", s->name, at);
++        break;
++    }
++    i2c_irqs(s);
++    return value;
++}
++
++static void i2c_write(void *opaque, hwaddr at, uint64_t value, unsigned size)
++{
++    Stm32F1I2c *s = opaque;
++
++    switch (at) {
++    case CR1:
++        if (value & SWRST) {
++            i2c_clear(s);
++            s->cr1 = SWRST;
++            break;
++        }
++        if (s->cr1 & (START | STOP) && (value & (START | STOP)) != (s->cr1 & (START | STOP))) {
++            qemu_log_mask(LOG_GUEST_ERROR, "%s: CR1 written 0x%04x while START or STOP stood (0x%04x)\n",
++                          s->name, (unsigned)value, s->cr1);
++        }
++        s->cr1 = value & 0xbffb;
++        if (!(s->cr1 & PE)) {
++            /* Off: what it was doing is ended. */
++            timer_del(s->timer);
++            i2c_end(s);
++            s->op = OP_NONE;
++            s->phase = PH_IDLE;
++            s->sr1 = s->sr2 = s->seen = 0;
++            s->shift_full = false;
++        }
++        i2c_kick(s);
++        break;
++    case CR2:
++        s->cr2 = value & 0x1f3f;
++        break;
++    case OAR1:
++        s->oar1 = value & 0x83ff;
++        break;
++    case OAR2:
++        s->oar2 = value & 0xff;
++        break;
++    case CCR:
++    case TRISE:
++        if (s->cr1 & PE) {
++            qemu_log_mask(LOG_GUEST_ERROR, "%s: %s written with PE set\n", s->name, at == CCR ? "CCR" : "TRISE");
++        }
++        if (at == CCR) {
++            s->ccr = value & 0xcfff;
++        } else {
++            s->trise = value & 0x3f;
++        }
++        break;
++    case SR1:
++        s->sr1 &= value | ~SR1_RC_W0;
++        break;
++    case SR2:
++        break;
++    case DR:
++        s->dr = value;
++        if (s->phase == PH_SB && s->op == OP_NONE) {
++            if (!(s->seen & SB)) {
++                qemu_log_mask(LOG_GUEST_ERROR, "%s: the address written without SR1 read at SB: SB stays\n",
++                              s->name);
++                break;
++            }
++            s->sr1 &= ~SB;
++            s->seen = 0;
++            i2c_begin(s, OP_ADDRESS, value, 9);
++        } else if (s->phase == PH_DATA && s->sr2 & TRA) {
++            s->sr1 &= ~BTF;
++            s->seen = 0;
++            if (s->op == OP_NONE) {
++                i2c_begin(s, OP_SEND, value, 9);    /* straight out: TxE stays */
++            } else {
++                s->sr1 &= ~TXE;
++            }
++        }
++        break;
++    default:
++        qemu_log_mask(LOG_GUEST_ERROR, "%s: no register at 0x%" HWADDR_PRIx "\n", s->name, at);
++        break;
++    }
++    i2c_irqs(s);
++}
++
++static const MemoryRegionOps i2c_ops = {
++    .read = i2c_read, .write = i2c_write, .endianness = DEVICE_LITTLE_ENDIAN,
++    .valid = { .min_access_size = 2, .max_access_size = 4 },
++    .impl = { .min_access_size = 4, .max_access_size = 4 },
++};
++
++static void i2c_reset_hold(Object *obj, ResetType type)
++{
++    i2c_clear(STM32F1_I2C(obj));
++    i2c_irqs(STM32F1_I2C(obj));
++}
++
++static void i2c_class_init(ObjectClass *klass, void *data)
++{
++    RESETTABLE_CLASS(klass)->phases.hold = i2c_reset_hold;
++    DEVICE_CLASS(klass)->user_creatable = false;
++}
++
++/* --- the GPIO and the AFIO ----------------------------------------------------- */
++
++#define TYPE_STM32F1_GPIO "stm32f1-gpio"
++OBJECT_DECLARE_SIMPLE_TYPE(Stm32F1Gpio, STM32F1_GPIO)
++
++#define GPIO_PORTS 5
++enum { CRL = 0x00, CRH = 0x04, IDR = 0x08, ODR = 0x0c, BSRR = 0x10, BRR = 0x14, LCKR = 0x18 };
++enum { MAPR_I2C1_REMAP = BIT(1), MAPR_SWJ_CFG = 7u << 24 };
++
++typedef struct Stm32F1Port {
++    struct Stm32F1Gpio *gpio;
++    MemoryRegion mem;
++    unsigned index;
++    uint32_t cr[2], odr, lckr;
++    unsigned lock_step;     /* how far the LCKR key sequence has come */
++    bool locked;
++    unsigned lock_reads;    /* reads of LCKR since it locked */
++} Stm32F1Port;
++
++struct Stm32F1Gpio {
++    SysBusDevice parent;
++    MemoryRegion afio_mem;
++    uint32_t afio[8];
++    Stm32F1Port port[GPIO_PORTS];
++};
++
++/* Whether a pin is one of a bus's lines, pulled up on the board. */
++static bool bus_line(const Stm32F1Port *p, unsigned pin)
++{
++    const bool remap = p->gpio->afio[1] & MAPR_I2C1_REMAP;
++
++    return p->index == 1 && ((pin >= 10 && pin <= 11) || (!remap && pin >= 6 && pin <= 7) ||
++                             (remap && pin >= 8 && pin <= 9));
++}
++
++static uint32_t port_idr(const Stm32F1Port *p)
++{
++    uint32_t idr = 0;
++
++    for (unsigned pin = 0; pin < 16; pin++) {
++        const unsigned config = extract32(p->cr[pin / 8], (pin % 8) * 4, 4), mode = config & 3, cnf = config >> 2;
++        const bool odr = p->odr & BIT(pin), line = bus_line(p, pin);
++        bool level;
++
++        if (mode == 0) {
++            /* An input: analog reads 0, floating its line's pull-up, a pull ODR's. */
++            level = cnf == 0 ? false : line ? true : cnf == 2 && odr;
++        } else if (cnf < 2) {
++            level = odr;    /* general purpose, push-pull or open drain */
++        } else {
++            level = line;   /* the alternate function's: a bus line idle */
++        }
++        idr |= level ? BIT(pin) : 0;
++    }
++    return idr;
++}
++
++static uint64_t port_read(void *opaque, hwaddr at, unsigned size)
++{
++    Stm32F1Port *p = opaque;
++
++    switch (at) {
++    case CRL:
++    case CRH:
++        return p->cr[at / 4];
++    case IDR:
++        return port_idr(p);
++    case ODR:
++        return p->odr;
++    case LCKR:
++        /* RM0008 9.2.7: read 0, then 1, once the key is written. */
++        if (p->locked && p->lock_reads++ == 0) {
++            return p->lckr & 0xffff;
++        }
++        return p->lckr | (p->locked ? BIT(16) : 0);
++    default:
++        return 0;
++    }
++}
++
++static void port_write(void *opaque, hwaddr at, uint64_t value, unsigned size)
++{
++    Stm32F1Port *p = opaque;
++
++    switch (at) {
++    case CRL:
++    case CRH:
++        /* A locked pin's four bits stay as they are. */
++        for (unsigned pin = 0; pin < 8; pin++) {
++            if (!(p->locked && p->lckr & BIT(pin + 8 * (at / 4)))) {
++                p->cr[at / 4] = deposit32(p->cr[at / 4], pin * 4, 4, extract32(value, pin * 4, 4));
++            }
++        }
++        break;
++    case ODR:
++        p->odr = value & 0xffff;
++        break;
++    case BSRR:
++        p->odr = (p->odr & ~(value >> 16)) | (value & 0xffff);
++        break;
++    case BRR:
++        p->odr &= ~(value & 0xffff);
++        break;
++    case LCKR:
++        /* The key: LCKK 1, 0, 1, the same pins each time. */
++        if (p->locked) {
++            break;
++        }
++        if ((value & BIT(16)) == (p->lock_step == 1 ? 0 : BIT(16)) &&
++            (p->lock_step == 0 || (value & 0xffff) == p->lckr)) {
++            p->lckr = value & 0xffff;
++            if (++p->lock_step == 3) {
++                p->locked = true;
++                p->lock_reads = 0;
++                qemu_log_mask(LOG_UNIMP, "stm32f1 gpio%c: pins 0x%04x locked\n", 'a' + p->index, p->lckr);
++            }
++        } else {
++            p->lock_step = 0;
++            p->lckr = value & 0xffff;
++        }
++        break;
++    default:
++        break;
++    }
++}
++
++static const MemoryRegionOps port_ops = {
++    .read = port_read, .write = port_write, .endianness = DEVICE_LITTLE_ENDIAN,
++    .impl = { .min_access_size = 4, .max_access_size = 4 },
++};
++
++static uint64_t afio_read(void *opaque, hwaddr at, unsigned size)
++{
++    Stm32F1Gpio *s = opaque;
++
++    if (at >= sizeof(s->afio)) {
++        return 0;
++    }
++    return at == 4 ? s->afio[1] & ~MAPR_SWJ_CFG : s->afio[at / 4];
++}
++
++static void afio_write(void *opaque, hwaddr at, uint64_t value, unsigned size)
++{
++    Stm32F1Gpio *s = opaque;
++
++    if (at >= sizeof(s->afio)) {
++        return;
++    }
++    if (at == 4 && (value ^ s->afio[1]) & MAPR_I2C1_REMAP) {
++        qemu_log_mask(LOG_UNIMP, "stm32f1 afio: I2C1 on %s\n", value & MAPR_I2C1_REMAP ? "PB8/PB9" : "PB6/PB7");
++    }
++    s->afio[at / 4] = at == 4 ? value & ~MAPR_SWJ_CFG : value;
++}
++
++static const MemoryRegionOps afio_ops = {
++    .read = afio_read, .write = afio_write, .endianness = DEVICE_LITTLE_ENDIAN,
++    .impl = { .min_access_size = 4, .max_access_size = 4 },
++};
++
++static void gpio_reset_hold(Object *obj, ResetType type)
++{
++    Stm32F1Gpio *s = STM32F1_GPIO(obj);
++
++    memset(s->afio, 0, sizeof(s->afio));
++    for (unsigned i = 0; i < GPIO_PORTS; i++) {
++        Stm32F1Port *p = &s->port[i];
++
++        p->cr[0] = p->cr[1] = 0x44444444;
++        p->odr = p->lckr = 0;
++        p->lock_step = p->lock_reads = 0;
++        p->locked = false;
++    }
++}
++
++static void gpio_class_init(ObjectClass *klass, void *data)
++{
++    RESETTABLE_CLASS(klass)->phases.hold = gpio_reset_hold;
++    DEVICE_CLASS(klass)->user_creatable = false;
++}
++
++static const TypeInfo stm32f1_io_types[] = {
++    { .name = TYPE_STM32F1_I2C, .parent = TYPE_SYS_BUS_DEVICE, .instance_size = sizeof(Stm32F1I2c),
++      .class_init = i2c_class_init },
++    { .name = TYPE_STM32F1_GPIO, .parent = TYPE_SYS_BUS_DEVICE, .instance_size = sizeof(Stm32F1Gpio),
++      .class_init = gpio_class_init },
++};
++
++DEFINE_TYPES(stm32f1_io_types)
++
++void stm32f1_io_create(Object *parent, MemoryRegion *system, DeviceState *nvic)
++{
++    static const struct { const char *name; hwaddr base; int event; } buses[] = {
++        { "i2c1", 0x40005400, 31 }, { "i2c2", 0x40005800, 33 },
++    };
++    DeviceState *dev;
++
++    for (unsigned i = 0; i < ARRAY_SIZE(buses); i++) {
++        Stm32F1I2c *s;
++
++        dev = qdev_new(TYPE_STM32F1_I2C);
++        s = STM32F1_I2C(dev);
++        object_property_add_child(parent, buses[i].name, OBJECT(dev));
++        s->name = buses[i].name;
++        s->bus = i2c_init_bus(dev, "i2c");
++        s->event = qdev_get_gpio_in(nvic, buses[i].event);
++        s->error = qdev_get_gpio_in(nvic, buses[i].event + 1);
++        s->timer = timer_new_ns(QEMU_CLOCK_VIRTUAL, i2c_done, s);
++        memory_region_init_io(&s->mem, OBJECT(s), &i2c_ops, s, buses[i].name, 0x400);
++        memory_region_add_subregion(system, buses[i].base, &s->mem);
++        sysbus_realize_and_unref(SYS_BUS_DEVICE(dev), &error_fatal);
++    }
++
++    dev = qdev_new(TYPE_STM32F1_GPIO);
++    {
++        Stm32F1Gpio *s = STM32F1_GPIO(dev);
++
++        object_property_add_child(parent, "gpio", OBJECT(dev));
++        memory_region_init_io(&s->afio_mem, OBJECT(s), &afio_ops, s, "afio", 0x400);
++        memory_region_add_subregion(system, 0x40010000, &s->afio_mem);
++        for (unsigned i = 0; i < GPIO_PORTS; i++) {
++            g_autofree char *name = g_strdup_printf("gpio%c", 'a' + i);
++
++            s->port[i].gpio = s;
++            s->port[i].index = i;
++            memory_region_init_io(&s->port[i].mem, OBJECT(s), &port_ops, &s->port[i], name, 0x400);
++            memory_region_add_subregion(system, 0x40010800 + 0x400 * i, &s->port[i].mem);
++        }
++        sysbus_realize_and_unref(SYS_BUS_DEVICE(dev), &error_fatal);
++    }
++}
 diff --git a/hw/arm/stm32l4x5_soc.c b/hw/arm/stm32l4x5_soc.c
 index 16e3505..47d5feb 100644
 --- a/hw/arm/stm32l4x5_soc.c
@@ -6881,15 +7564,16 @@ index 9fd0b5a..5219b1c 100644
    'null-machine.c',
    'numa.c',
 diff --git a/hw/display/meson.build b/hw/display/meson.build
-index 36a9ace..8315e7c 100644
+index 36a9ace..23fae23 100644
 --- a/hw/display/meson.build
 +++ b/hw/display/meson.build
-@@ -13,6 +13,8 @@ system_ss.add(when: 'CONFIG_JAZZ_LED', if_true: files('jazz_led.c'))
+@@ -13,6 +13,9 @@ system_ss.add(when: 'CONFIG_JAZZ_LED', if_true: files('jazz_led.c'))
  system_ss.add(when: 'CONFIG_PL110', if_true: files('pl110.c'))
  system_ss.add(when: 'CONFIG_SII9022', if_true: files('sii9022.c'))
  system_ss.add(when: 'CONFIG_SSD0303', if_true: files('ssd0303.c'))
 +system_ss.add(when: 'CONFIG_XTENSA_ESP32', if_true: files('ssd1306.c'))
 +system_ss.add(when: 'CONFIG_RISCV_ESP32C3', if_true: files('ssd1306.c'))
++system_ss.add(when: 'CONFIG_STM32F100_SOC', if_true: files('ssd1306.c'))
  system_ss.add(when: 'CONFIG_SSD0323', if_true: files('ssd0323.c'))
  system_ss.add(when: 'CONFIG_XEN_BUS', if_true: files('xenfb.c'))
  
@@ -7931,10 +8615,10 @@ index 0000000..e76982a
 +type_init(esp_i2c_v2_register_types)
 diff --git a/hw/i2c/esp_parts.c b/hw/i2c/esp_parts.c
 new file mode 100644
-index 0000000..2f1c9e7
+index 0000000..f748f38
 --- /dev/null
 +++ b/hw/i2c/esp_parts.c
-@@ -0,0 +1,605 @@
+@@ -0,0 +1,621 @@
 +/*
 + * esp_parts.c -- what a board has on its I2C bus, for hull: two sensors, an
 + * SHT31 and a BME280, as their datasheets have them, and esp-parts, a device
@@ -7944,7 +8628,8 @@ index 0000000..2f1c9e7
 + *
 + *     -device esp-parts,id=parts,parts=NAME=TYPE:ADDRESS[:BUS][,,NAME=...]
 + *
-+ * BUS i2c0, the first controller's, where none is said; i2c1, the second's;
++ * BUS i2c0, the first controller's, where none is said; i2c1, the second's
++ * (an STM32F1's I2C1 and I2C2 are i2c1 and i2c2, as ST numbers them);
 + * or gpioSDA-SCL, a bus on two of the chip's pins that the firmware works
 + * itself, as MicroPython's SoftI2C and Arduino's on any pins do: the pins'
 + * levels from its GPIO, as open drains leave them, and the data line held
@@ -7968,6 +8653,7 @@ index 0000000..2f1c9e7
 +#include "hw/i2c/bitbang_i2c.h"
 +#include "hw/irq.h"
 +#include "hw/qdev-properties.h"
++#include "sysemu/reset.h"
 +
 +/* --- the world a sensor is in ------------------------------------------------------- */
 +
@@ -8449,8 +9135,8 @@ index 0000000..2f1c9e7
 +    if (strncmp(name, "gpio", 4) == 0) {
 +        return pin_bus(s, name, errp);
 +    }
-+    if (strcmp(name, "i2c0") != 0 && strcmp(name, "i2c1") != 0) {
-+        error_setg(errp, "a part's bus is i2c0, i2c1 or gpioSDA-SCL, and this is %s", name);
++    if (strcmp(name, "i2c0") != 0 && strcmp(name, "i2c1") != 0 && strcmp(name, "i2c2") != 0) {
++        error_setg(errp, "a part's bus is i2c0, i2c1, i2c2 or gpioSDA-SCL, and this is %s", name);
 +        return NULL;
 +    }
 +    object_child_foreach_recursive(object_get_root(), find_bus, &search);
@@ -8461,6 +9147,21 @@ index 0000000..2f1c9e7
 +        error_setg(errp, "this machine has no I2C bus %s to put parts on", name);
 +    }
 +    return search.found;
++}
++
++/* A TMP105 at the room's 21 degrees after each reset, which qemu's puts at 0,
++ * a register's reset value, where a part reads the air. */
++static int room_temperature(Object *child, void *opaque)
++{
++    if (object_dynamic_cast(child, "tmp105")) {
++        object_property_set_int(child, "temperature", 21000, &error_abort);
++    }
++    return 0;
++}
++
++static void parts_reset(void *opaque)
++{
++    object_child_foreach(OBJECT(opaque), room_temperature, NULL);
 +}
 +
 +static void parts_realize(DeviceState *dev, Error **errp)
@@ -8505,14 +9206,13 @@ index 0000000..2f1c9e7
 +        if (strcmp(words[1], "at24c-eeprom") == 0) {
 +            qdev_prop_set_uint32(made, "rom-size", 32768);      /* a 24C256 */
 +        }
-+        if (strcmp(words[1], "tmp105") == 0) {
-+            object_property_set_int(OBJECT(made), "temperature", 21000, &error_abort);
-+        }
 +        object_property_add_child(OBJECT(dev), words[0], OBJECT(made));
 +        if (!i2c_slave_realize_and_unref(I2C_SLAVE(made), bus, errp)) {
 +            return;
 +        }
 +    }
++    parts_reset(dev);
++    qemu_register_reset(parts_reset, dev);
 +}
 +
 +static const Property parts_properties[] = {
@@ -8541,10 +9241,10 @@ index 0000000..2f1c9e7
 +
 +DEFINE_TYPES(esp_parts_types)
 diff --git a/hw/i2c/meson.build b/hw/i2c/meson.build
-index e72dca0..67b08fe 100644
+index e72dca0..3d8a597 100644
 --- a/hw/i2c/meson.build
 +++ b/hw/i2c/meson.build
-@@ -15,8 +15,10 @@ i2c_ss.add(when: 'CONFIG_SMBUS_EEPROM', if_true: files('smbus_eeprom.c'))
+@@ -15,8 +15,11 @@ i2c_ss.add(when: 'CONFIG_SMBUS_EEPROM', if_true: files('smbus_eeprom.c'))
  i2c_ss.add(when: 'CONFIG_ARM_SBCON_I2C', if_true: files('arm_sbcon_i2c.c'))
  i2c_ss.add(when: 'CONFIG_OMAP', if_true: files('omap_i2c.c'))
  i2c_ss.add(when: 'CONFIG_PPC4XX', if_true: files('ppc4xx_i2c.c'))
@@ -8553,6 +9253,7 @@ index e72dca0..67b08fe 100644
 +i2c_ss.add(when: 'CONFIG_XTENSA_ESP32', if_true: files('esp32_i2c.c', 'esp_parts.c'))
 +i2c_ss.add(when: 'CONFIG_XTENSA_ESP32S3', if_true: files('esp32_i2c.c', 'esp_i2c_v2.c'))
 +i2c_ss.add(when: 'CONFIG_RISCV_ESP32C3', if_true: files('esp_i2c_v2.c', 'esp_parts.c'))
++i2c_ss.add(when: 'CONFIG_STM32F100_SOC', if_true: files('esp_parts.c'))
 +i2c_ss.add(when: 'CONFIG_RISCV_ESP32C6', if_true: files('esp_i2c_v2.c'))
  i2c_ss.add(when: 'CONFIG_PCA954X', if_true: files('i2c_mux_pca954x.c'))
  i2c_ss.add(when: 'CONFIG_PMBUS', if_true: files('pmbus_device.c'))
@@ -26234,14 +26935,15 @@ index 0000000..12b01ea
 +void stm32_flash_create(MemoryRegion *system, uint32_t size, bool l4, qemu_irq irq, qemu_irq nmi);
 diff --git a/include/hw/arm/stm32_parts.h b/include/hw/arm/stm32_parts.h
 new file mode 100644
-index 0000000..f26632d
+index 0000000..f82d4ed
 --- /dev/null
 +++ b/include/hw/arm/stm32_parts.h
-@@ -0,0 +1,49 @@
+@@ -0,0 +1,55 @@
 +/*
 + * stm32_parts.h -- what qemu's STM32F100 and STM32L4x5 leave out and a
 + * firmware waits for, for hull: the general and basic timers, the independent
-+ * watchdog, and the F100's clocks (hw/arm/stm32_parts.c).
++ * watchdog, and the F100's clocks (hw/arm/stm32_parts.c); and the F100's I2C,
++ * GPIO and AFIO (hw/arm/stm32f1_i2c.c).
 + *
 + * This code is licensed under the GPL version 2 or later, as QEMU's is.
 + */
@@ -26267,6 +26969,11 @@ index 0000000..f26632d
 +} STM32F1Clocks;
 +
 +void stm32f1_rcc_create(MemoryRegion *system, Clock *core, unsigned hse, uint32_t timers, STM32F1Clocks *out);
++
++/* The F100's I2C1 and I2C2, children of `parent` named so, whose buses
++ * esp-parts finds by those names, their interrupts 31 to 34 of `nvic`; the
++ * GPIO's ports A to E and the AFIO. */
++void stm32f1_io_create(Object *parent, MemoryRegion *system, DeviceState *nvic);
 +
 +/* The L4's RTC at 0x40002800 and PWR at 0x40007000 (RM0351 sections 38 and
 + * 5): the calendar on the LSE, alarm A and the wake-up timer, `alarm` and
