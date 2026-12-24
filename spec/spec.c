@@ -519,6 +519,9 @@ static const char *const mode_values[]       = { "rw", "ro", NULL };
 static const char *const expose_values[]     = { "env", NULL };
 static const char *const profile_values[]    = { "micro", "full", NULL };
 static const char *const cpu_values[]        = { "host", "migratable", NULL };
+/* What a vm of x86 starts in: qemu's SeaBIOS, or hal9001's PC firmware
+ * (engine/firmware.h), which enters hull's kernel by PVH. */
+static const char *const vm_firmware_values[] = { "bios", "hal9001", NULL };
 static const char *const accel_values[]      = { "auto", "kvm", "tcg", NULL };
 /* A phone's GPU (section 5.4): the host's where there is one, or software. */
 static const char *const microphone_values[] = { "silence", "tone", NULL };
@@ -768,6 +771,7 @@ static const key vm_keys[] = {
 	{ .name = "profile",     .type = CHOICE, .choices = profile_values },
 	{ .name = "kernel",      .type = KERNEL },
 	{ .name = "cpu_profile", .type = CHOICE, .choices = cpu_values },
+	{ .name = "firmware",    .type = CHOICE, .choices = vm_firmware_values },
 };
 static const schema vm = TABLE(vm_keys);
 
@@ -816,7 +820,7 @@ static const char *const pc_nic_values[]     = { "ne2k_pci", "ne2k_isa", "pcnet"
 static const char *const pc_cpu_values[]     = { "host", "max", "qemu64", "486", "pentium",
                                                  "pentium3", "core2duo", "skylake", "penryn", NULL };
 
-static const char *const pc_firmware_values[] = { "bios", "uefi", "uefi-secure", NULL };
+static const char *const pc_firmware_values[] = { "bios", "uefi", "uefi-secure", "hal9001", NULL };
 
 static const char *const pc_pointer_values[] = { "ps2", "tablet", NULL };
 static const char *const pc_sound_values[] = { "none", "sb16", "adlib", "gus", "es1370", "ac97",

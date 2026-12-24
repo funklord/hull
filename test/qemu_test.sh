@@ -3508,6 +3508,73 @@ $out"
 	else
 		printf 'qemu: a microvm not tried: `make kernel` has not built vmlinux-hull\n'
 	fi
+	# hal9001's PC firmware in SeaBIOS's place (section 5.2): a q35
+	# machine on hull's kernel, entered by PVH where vmlinux-hull is,
+	# under TCG and KVM, a command run on it, the core saying it
+	# entered by PVH. Each boot's time, the run's whole, beside the
+	# default's -- SeaBIOS's q35 under TCG, a microvm under KVM -- three
+	# each; and a stop at once after the start.
+	hrom=${HAL9001_ROM:-/usr/share/hal9001/hal9001-pc.rom}
+	if [ -r "$hrom" ]; then
+		hrun=$(mktemp -d "$root/run-hal.XXXXXX")
+		runs="$runs $hrun"
+		for backend in emu vm; do
+			for firmware in bios hal9001; do
+				printf '(machine (source "dir:./rootfs") (backend %s) (mutable overlay) %s %s)\n' "$backend" \
+					"(tuning (vm (kernel hull) (firmware $firmware)))" \
+					'(command "/probe" "say" "on its firmware" "exit" "5")' \
+					> "$root/hal-$backend-$firmware.conf"
+				times=
+				for i in 1 2 3; do
+					name="a $backend on $firmware, run $i"
+					began=$(date +%s%N)
+					out=$(cd / && HULL_HAL9001_ROM_PATH=$hrom XDG_RUNTIME_DIR=$hrun timeout 120 \
+						"$hull" run -f "$root/hal-$backend-$firmware.conf" 2>&1)
+					got=$?
+					times="$times $(( ($(date +%s%N) - began) / 1000000 ))"
+					has 5 '^on its firmware$'
+				done
+				printf 'qemu: a %s on %s ran in%s ms\n' "$backend" "$firmware" "$times"
+			done
+		done
+		cases=$((cases + 1))
+		grep -q 'a vm on hal9001.s firmware boots hull.s kernel unpacked, by PVH' "$hrun/hull/core.log" ||
+			fail 'a vm on hal9001'"'"'s firmware not entered by PVH' "$(tail -5 "$hrun/hull/core.log")"
+		# A stop as it starts: it does not reach the engine until the
+		# start is done (section 5.2's power button), so it ends with the
+		# boot, the firmware's share of which is too short to press a
+		# button in -- measured here, and the run ending by it.
+		for firmware in bios hal9001; do
+			printf '(machine (source "dir:./rootfs") (backend emu) (mutable overlay) (hostname "stop%s") %s %s)\n' \
+				"$firmware" "(tuning (vm (kernel hull) (firmware $firmware)))" '(command "/probe" "say" "up" "trap")' \
+				> "$root/halstop.conf"
+			began=$(date +%s%N)
+			(cd / && HULL_HAL9001_ROM_PATH=$hrom XDG_RUNTIME_DIR=$hrun timeout 120 \
+				"$hull" run -f "$root/halstop.conf" > "$root/halstop.out" 2>&1) &
+			pid=$!
+			tries=0
+			until XDG_RUNTIME_DIR=$hrun "$hull" ps 2>/dev/null | grep -q "^stop$firmware " || [ "$tries" -ge 200 ]; do
+				tries=$((tries + 1))
+				sleep 0.05
+			done
+			asked=$(( ($(date +%s%N) - began) / 1000000 ))
+			XDG_RUNTIME_DIR=$hrun timeout 60 "$hull" stop "stop$firmware" > /dev/null 2>&1
+			stopped=$(( ($(date +%s%N) - began) / 1000000 ))
+			wait "$pid"
+			got=$?
+			cases=$((cases + 1))
+			[ "$got" != 124 ] || fail "a stop as an emu on $firmware starts did not end it" "$(tail -3 "$root/halstop.out")"
+			printf 'qemu: a stop %s ms into an emu'"'"'s start on %s returned at %s ms\n' "$asked" "$firmware" "$stopped"
+		done
+		# Refused at plan where the ROM is not, the run then 125.
+		name='(firmware hal9001) with no ROM'
+		out=$(cd / && HULL_HAL9001_ROM_PATH=$root/no-hal9001.rom XDG_RUNTIME_DIR=$hrun timeout 30 \
+			"$hull" run -f "$root/hal-vm-hal9001.conf" 2>&1)
+		got=$?
+		has 125 'vm\.firmware\.hal9001: rejected: .*emerge -n hal9001-pc-rom'
+	else
+		printf 'qemu: hal9001'"'"'s firmware not tried: no %s\n' "$hrom"
+	fi
 else
 	printf 'qemu: hull'"'"'s own kernel not tried: `make kernel` has not built vmlinuz-hull\n'
 	runs=$khnone

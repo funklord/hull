@@ -799,6 +799,25 @@ expect 0 'place: native: where the core puts the machine on its air before it ru
 printf '%s\n' '(machine (source "dir:./rootfs") (place (x 5) (y 0)))' > "$dir/unplaced.conf"
 expect 1 'place: rejected: a place is on an air, and the machine is on none' \
 	"$hull" plan -f "$dir/unplaced.conf" --backend chroot
+# hal9001's PC firmware: planned where its ROM is, refused naming its
+# package where it is not -- the same spec, the vm's and the pc's key.
+printf '%s\n' '(machine (source "dir:./rootfs") (tuning (vm (firmware hal9001))))' > "$dir/hal9001.conf"
+printf '%s\n' '(machine (backend pc) (source "image:./disk.img") (tuning (pc (machine q35) (firmware hal9001))))' \
+	> "$dir/hal9001-pc.conf"
+: > "$dir/hal9001.rom"
+# The variable takes an absolute path alone, as the core's may differ.
+rom_at=$(cd "$dir" && pwd)
+expect 0 'vm\.firmware\.hal9001: native: hal9001.s PC firmware' \
+	env HULL_HAL9001_ROM_PATH="$rom_at/hal9001.rom" "$hull" plan --explain -f "$dir/hal9001.conf" --backend emu
+expect 1 'vm\.firmware\.hal9001: rejected: .*hal9001-pc-rom, .emerge -n hal9001-pc-rom.' \
+	env HULL_HAL9001_ROM_PATH="$rom_at/no-hal9001.rom" "$hull" plan -f "$dir/hal9001.conf" --backend vm
+expect 0 'pc\.firmware\.hal9001: native' \
+	env HULL_HAL9001_ROM_PATH="$rom_at/hal9001.rom" "$hull" plan --explain -f "$dir/hal9001-pc.conf"
+expect 1 'pc\.firmware\.hal9001: rejected: .*emerge -n hal9001-pc-rom' \
+	env HULL_HAL9001_ROM_PATH="$rom_at/no-hal9001.rom" "$hull" plan -f "$dir/hal9001-pc.conf"
+# VirtualBox has no such firmware, whatever the host has.
+expect 1 'vm\.firmware\.hal9001: rejected: the engine does not declare this field' \
+	env HULL_HAL9001_ROM_PATH="$rom_at/hal9001.rom" "$hull" plan -f "$dir/hal9001.conf" --backend virtualbox
 # Handing PID 1 to the image's init is chroot's and qemu's, and docker's
 # in a user namespace of the agent's; an image file as a volume is not
 # docker's.

@@ -98,6 +98,7 @@
 #include "vbox.h"
 #include "writeback.h"
 #include "display.h"
+#include "firmware.h"
 #include "store.h"
 #include "tcg.h"
 
@@ -234,6 +235,7 @@ struct hull_machine {
 	int              kernel_hull;  /* (kernel hull): vmlinuz-hull beside hull, `make kernel`'s */
 	int              profile_full; /* (profile full): a q35 machine whatever the kernel */
 	int              micro;        /* this start is a microvm: virtio-mmio, no PCI */
+	int              hal9001;      /* (tuning (vm (firmware hal9001))): hal9001's ROM, not SeaBIOS */
 	char            *volume_host[MAX_VOLUMES];
 	char            *volume_guest[MAX_VOLUMES];  /* where the guest mounts it */
 	int              volume_readonly[MAX_VOLUMES];
@@ -1662,6 +1664,20 @@ static const char *read_plan(hull_machine *m, const hull_sexpr_doc *doc)
 	    (text = hull_access_value(doc, &item, "profile")) != NULL) {
 		m->profile_full = strcmp(text, "full") == 0;
 		free(text);
+	}
+	/* (tuning (vm (firmware hal9001))): hal9001's PC firmware in
+	 * SeaBIOS's place, a q35 machine's -bios; bios, the key's default, is
+	 * qemu's own. */
+	if (hull_access_find(doc, &machine, "tuning", &entry) &&
+	    hull_access_find(doc, &entry, "vm", &item) &&
+	    (text = hull_access_value(doc, &item, "firmware")) != NULL) {
+		m->hal9001 = strcmp(text, "hal9001") == 0;
+		free(text);
+		if (m->hal9001 && (m->arm64 || m->riscv64 || m->s390x || m->arm || m->ppc64le))
+			return "(firmware hal9001) is an x86 PC's ROM: an arm64, riscv64, s390x, arm or ppc64le "
+			       "machine boots by its own";
+		if (m->hal9001 && m->hosted)
+			return "(firmware hal9001) is qemu's: a virtualbox machine boots by VirtualBox's EFI";
 	}
 
 
@@ -3872,6 +3888,23 @@ static pid_t spawn(hull_machine *m, const char *kernel, const char *modules_dir,
 	            m->s390x ? "s390-ccw-virtio" : m->ppc64le ? "pseries" :
 	            m->micro ? (m->wake_rtc ? MICROVM_RTC_OPTIONS : MICROVM_OPTIONS) :
 	            m->iommu && !m->emu ? "q35,kernel-irqchip=split" : "q35";
+	if (m->hal9001) {
+		unsigned uarts = m->line_count + (m->transport == 3 ? 1u : 0u);
+
+		for (unsigned i = 0u; i < m->device_count; i++)
+			uarts += m->device[i].kind == HULL_DEVICE_SERIAL;
+		argv[n++] = "-bios";
+		argv[n++] = hull_hal9001_rom();
+		/* The firmware writes its lines to COM1 and, with no UART there,
+		 * the guest never came to its console (hal9001's ROM of
+		 * 2026-12-23, measured: hvc0 silent and no power-off with
+		 * -nodefaults alone, both with a 16550 on null). Its lines are
+		 * not kept; a UART the machine has already does as well. */
+		if (uarts == 0u) {
+			argv[n++] = "-serial";
+			argv[n++] = "null";
+		}
+	}
 	/* A microvm's virtio-mmio is legacy unless told, and virtio_snd binds
 	 * a virtio 1 device alone: "device does not comply with spec version
 	 * 1.x", no sound card in the guest (2026-12-18). Every mmio device
@@ -4692,7 +4725,7 @@ static int micro_fits(const hull_machine *m, char *kernel, size_t cap)
 	char       *slash;
 	unsigned    transports = MICROVM_FIXED + m->volume_count + m->segment_count + (m->sound ? 1u : 0u);
 
-	if (m->profile_full || m->sleep || m->iommu || m->arm64 || m->riscv64 || m->s390x || m->arm ||
+	if (m->profile_full || m->hal9001 || m->sleep || m->iommu || m->arm64 || m->riscv64 || m->s390x || m->arm ||
 	    m->emu || m->screen || m->flash_count != 0u || m->emmc_path != NULL ||
 	    m->device_count != 0u || m->line_count != 0u || m->modem ||
 	    m->transport == 3 ||
@@ -6635,6 +6668,8 @@ static hull_status qemu_start(hull_core *core, hull_machine *m, hull_error *erro
 	if (m->transport == 1 && access("/dev/vhost-vsock", R_OK | W_OK) != 0)
 		return fail(error, HULL_ERR_RUNTIME, "(transport vsock), and /dev/vhost-vsock is not "
 		            "open to this user: (transport auto) takes a serial port instead");
+	if (m->hal9001 && !hull_hal9001_present())
+		return fail(error, HULL_ERR_RUNTIME, "(firmware hal9001): " HULL_HAL9001_MISSING);
 
 	/* The kernel, and the release whose modules it wants. bundled is the
 	 * host's own, always modular here. A path kernel is the user's on disk,
@@ -6713,6 +6748,25 @@ static hull_status qemu_start(hull_core *core, hull_machine *m, hull_error *erro
 			share_modules = 0;
 		}
 		m->micro = micro_fits(m, kbuf, sizeof kbuf);
+		/* hal9001's firmware enters an unpacked kernel by PVH, which
+		 * spares the bzImage's own unpacking: 2 s of a start under TCG
+		 * (hal9001's measure). vmlinux-hull is `make kernel`'s beside
+		 * vmlinuz-hull, the same build. */
+		if (m->hal9001) {
+			char   elf[sizeof kbuf];
+			size_t dir = (size_t)(strrchr(kbuf, '/') - kbuf);
+
+			if (dir + sizeof "/vmlinux-hull" > sizeof elf)
+				dir = 0u;
+			snprintf(elf, sizeof elf, "%.*s/vmlinux-hull", (int)dir, kbuf);
+			if (access(elf, R_OK) == 0) {
+				snprintf(kbuf, sizeof kbuf, "%s", elf);
+				host->log(core, 6, "a vm on hal9001's firmware boots hull's kernel unpacked, by PVH");
+			} else {
+				host->log(core, 5, "a vm on hal9001's firmware boots vmlinuz-hull: there is no "
+				          "vmlinux-hull beside it to enter by PVH");
+			}
+		}
 	} else if (strcmp(guest_arch(m), host_arch()) != 0 && m->kernel_path == NULL && !m->kernel_image) {
 		/* A guest of another arch than the host's boots that arch's
 		 * fetched kernel, the host's being of no use to it: arm64's on
@@ -8147,7 +8201,12 @@ static hull_status qemu_pause(hull_core *core, hull_machine *m, int paused, hull
 
 /* --- the declaration ----------------------------------------------------- */
 
-static const hull_cap_entry entries[] = {
+/* Not const: (firmware hal9001) is refused where its ROM is not
+ * installed, which hull_engine_qemu() looks at (hull_hal9001_entry()). */
+#define HAL9001_NOTE \
+	"hal9001's PC firmware in SeaBIOS's place, a q35 machine's -bios, entering hull's kernel " \
+	"unpacked by PVH where vmlinux-hull is beside it; never a microvm"
+static hull_cap_entry entries[] = {
 	/* The dir over 9p, written in place; or read-only beneath an
 	 * overlayfs in the guest, whose upper layer is a tmpfs there rather
 	 * than section 3.7's upper/ on the host. */
@@ -8393,6 +8452,9 @@ static const hull_cap_entry entries[] = {
 	  "the image's own /hull/kernel, booted as given; a different kernel version per machine, "
 	  "its modules the host's for its release where it has them, else built in", NULL },
 	{ "vm.cpu_profile.host", HULL_SUP_NATIVE,  NULL, NULL },
+	{ "vm.firmware.bios",    HULL_SUP_NATIVE,  "qemu's SeaBIOS", NULL },
+	/* hull_engine_qemu() makes it REJECTED where the ROM is missing. */
+	{ "vm.firmware.hal9001", HULL_SUP_NATIVE, HAL9001_NOTE, NULL },
 	{ "qemu.accel.auto",     HULL_SUP_NATIVE,  NULL, NULL },
 	/* The class decides the accelerator, so these name the line that does
 	 * (project.md section 4.5): the matrix judges a class, and TCG is the
@@ -8676,6 +8738,7 @@ const char *hull_qemu_boot_files(const char *dir, const char *boot, char *kernel
 const hull_engine *hull_engine_qemu(const hull_host_ops *host_ops)
 {
 	host = host_ops;
+	hull_hal9001_entry(entries, "vm.firmware.hal9001", HAL9001_NOTE);
 	return &engine;
 }
 

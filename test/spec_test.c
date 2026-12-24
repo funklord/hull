@@ -428,6 +428,10 @@ static void test_records(void)
 	/* Tuning: classes, engines, and the reserved names. */
 	OK(M("(tuning (vm (profile micro) (cpu_profile migratable)) (qemu (accel tcg))"
 	     " (virtualbox (gui false)) (ns (binfmt true)))"));
+	/* A vm's firmware, SeaBIOS or hal9001's; a pc's has OVMF's too. */
+	OK(M("(tuning (vm (firmware hal9001)) (pc (firmware hal9001)))"));
+	OK(M("(tuning (vm (firmware bios)))"));
+	NO(M("(tuning (vm (firmware uefi)))"), VALUE, "uefi", "machine.tuning.vm.firmware");
 	NO(M("(tuning (docker))"), UNKNOWN, "docker", "machine.tuning.docker");
 	NO(M("(tuning (lxc))"), UNKNOWN, "lxc", "machine.tuning.lxc");
 	NO(M("(tuning (qemu (gui true)))"), UNKNOWN, "gui", "machine.tuning.qemu.gui");

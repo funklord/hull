@@ -72,6 +72,7 @@
 #include "audio_log.h"
 #include "builtin.h"
 #include "esp.h"
+#include "firmware.h"
 #include "iso.h"
 #include "media.h"
 #include "nbd.h"
@@ -182,6 +183,7 @@ struct hull_machine {
 	int             tablet;         /* (tuning (pc (pointer tablet))): a USB tablet */
 	char           *firmware;       /* OVMF's path, for (firmware uefi), or NULL for SeaBIOS */
 	int             secure;         /* (firmware uefi-secure): OVMF's secure boot, Microsoft's keys */
+	int             hal9001;        /* (firmware hal9001): hal9001's ROM, its disks virtio */
 	int             arm64;          /* (arch arm64): qemu's virt machine under AAVMF */
 	int             tpm;            /* (tpm true): a TPM 2.0 of swtpm's */
 	char           *state;          /* (state DIR): its firmware variables and TPM, or NULL */
@@ -1931,8 +1933,24 @@ static const char *read_firmware(hull_machine *m, const hull_sexpr_doc *doc,
 	char *firmware = hull_access_value(doc, pc, "firmware");
 	int   uefi = firmware != NULL && strcmp(firmware, "uefi") == 0;
 	int   secure = firmware != NULL && strcmp(firmware, "uefi-secure") == 0;
+	int   hal9001 = firmware != NULL && strcmp(firmware, "hal9001") == 0;
 
 	free(firmware);
+	/* hal9001's ROM, an x86 PC's on qemu's i440FX or Q35: it boots an
+	 * image: kernel by -kernel, or the first disk's EFI system partition
+	 * by its limine.conf, as a bootable export writes it, and nothing
+	 * else (read_media's caller holds the media to that). */
+	if (hal9001) {
+		if (m->box != 0)
+			return "(firmware hal9001) is qemu's: 86Box and VirtualBox boot by their own";
+		if (m->arm64 || (m->machine_type != NULL && strcmp(m->machine_type, "pc") != 0 &&
+		                 strcmp(m->machine_type, "q35") != 0))
+			return "(firmware hal9001) boots qemu's x86 PCs alone: (machine pc) or (machine q35)";
+		if (!hull_hal9001_present())
+			return "(firmware hal9001): " HULL_HAL9001_MISSING;
+		m->hal9001 = 1;
+		return NULL;
+	}
 	/* VirtualBox's own EFI, nothing of the host's. */
 	if (m->box == 2) {
 		m->vbox_efi = secure ? 2 : uefi;
@@ -2808,6 +2826,21 @@ static const char *read_plan(hull_machine *m, const hull_sexpr_doc *doc,
 	for (unsigned i = 0u; m->arm64 && i < m->media_count; i++)
 		if (m->media[i].type == 'f')
 			return "an arm64 PC has no floppy drive: its media are NVMe disks, USB CDs and sticks";
+	/* hal9001's firmware has no BIOS services, no option ROMs and no
+	 * AHCI: what it boots is a virtio disk's ESP or a kernel, so discs,
+	 * floppies and sticks, a disk that must answer as ATA does, and a
+	 * key pressed at a boot menu are a machine it cannot boot. */
+	if (m->hal9001) {
+		if (m->boot_key != 0)
+			return "(firmware hal9001) has no boot menu to press a key at: no (boot_key ...)";
+		for (unsigned i = 0u; i < m->media_count; i++) {
+			if (m->media[i].type != 'd')
+				return "(firmware hal9001) boots a disk's EFI system partition or a kernel: its media "
+				       "are disks, given to the guest as virtio, no CD, floppy or USB stick";
+			if (m->media[i].model[0] != '\0' || m->media[i].serial[0] != '\0')
+				return "(firmware hal9001) gives disks as virtio, which has no ATA model or serial";
+		}
+	}
 	if (m->kernel != NULL)
 		return NULL;
 	for (unsigned i = 0u; i < m->media_count; i++)
@@ -3696,6 +3729,10 @@ static void exec_pc(const hull_machine *m)
 		argv[n++] = "-bios";
 		argv[n++] = m->firmware;
 	}
+	if (m->hal9001) {
+		argv[n++] = "-bios";
+		argv[n++] = (char *)hull_hal9001_rom();
+	}
 	if (m->secure) {
 		static char code[64 + sizeof SECURE_CODE];
 		static char vars[4400];
@@ -3811,7 +3848,8 @@ static void exec_pc(const hull_machine *m)
 
 		snprintf(head, sizeof head, "%s,format=%s%s%s,file=",
 		         d->type == 'f' ? "if=floppy" : d->type == 'c' ? "if=ide,media=cdrom" :
-		         d->type == 'u' || named ? "if=none" : "if=ide,media=disk", d->path == NULL ? "raw" : d->format,
+		         d->type == 'u' || named ? "if=none" : m->hal9001 ? "if=virtio" : "if=ide,media=disk",
+		         d->path == NULL ? "raw" : d->format,
 		         d->type == 'c' ? ",readonly=on" :
 		         d->type != 'f' ? ",discard=unmap,detect-zeroes=unmap" : "",
 		         d->type != 'c' && (d->path != NULL || d->nbd > 0) && !m->direct ? ",snapshot=on" :
@@ -6724,7 +6762,14 @@ static hull_status pc_stats(hull_core *core, hull_machine *m, hull_buf *out, hul
                  "firmware, the image: source, a whole flash image; its UART0 the machine's " \
                  "serial port, its console; no radio"
 
-static const hull_cap_entry entries[] = {
+/* Not const: (firmware hal9001) is refused at plan where its ROM is not
+ * installed (hull_engine_qemu_pc()). */
+#define HAL9001_NOTE \
+	"hal9001's PC firmware in SeaBIOS's place, on pc or q35: an image: kernel by -kernel, or the " \
+	"first disk's EFI system partition by its limine.conf, as a bootable export writes it, its " \
+	"disks virtio; no CDs, floppies, sticks, BIOS services or option ROMs, so no screen until " \
+	"the guest's own driver"
+static hull_cap_entry entries[] = {
 	{ "source.media.overlay", HULL_SUP_NATIVE,
 	  "the firmware boots the drive named; a disk's or floppy's writes are a snapshot thrown "
 	  "away with the machine", NULL },
@@ -6823,6 +6868,7 @@ static const hull_cap_entry entries[] = {
 	{ "pc.firmware.uefi-secure", HULL_SUP_NATIVE,
 	  "OVMF's secure-boot build under SMM, its variables enrolled with Microsoft's keys, the "
 	  "machine's own copy", NULL },
+	{ "pc.firmware.hal9001", HULL_SUP_NATIVE, HAL9001_NOTE, NULL },
 	{ "pc.tpm", HULL_SUP_EMULATED,
 	  "a TPM 2.0 in software, swtpm's, CRB on q35 and TIS on pc", NULL },
 	{ "pc.initrd.path", HULL_SUP_NATIVE, "a malta's, with a Linux kernel its image: source", NULL },
@@ -7285,5 +7331,6 @@ const hull_engine *hull_engine_qemu_pc(const hull_host_ops *host_ops)
 {
 	if (host_ops != NULL)
 		host = host_ops;
+	hull_hal9001_entry(entries, "pc.firmware.hal9001", HAL9001_NOTE);
 	return &engine;
 }
