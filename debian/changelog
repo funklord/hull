@@ -1,3 +1,28 @@
+hull (0.90-068) unstable; urgency=medium
+
+  * Spec: (place (x X) (y Y) [(tx DBM)] [(walk ...)]) puts a machine on its
+    airs, and walks it, before and as it runs.
+  * Airs: air time and contention per channel (hull air NAME channels);
+    walls (hull air NAME wall/walls), each link's parts (hull air NAME
+    where), wall-clock steps and marks in the record; an ESP32's or C3's
+    WiFi station on an air, joining vms' hostapd and roaming; LoRa and FSK
+    packets that overlap at a receiver collide, the 6 dB stronger kept.
+  * Bluetooth LE, (bluetooth (air NAME)), and IEEE 802.15.4 with 6LoWPAN,
+    (wpan (air NAME)), between vms by distance; a GNSS receiver following
+    a machine's walk, (gnss (air NAME)).
+  * Firmware: hal9001's PC ROM, (firmware hal9001), for vm, emu and pc.
+  * Boards: the SX1276's FSK and OOK, the SX1262's GFSK; an ESP8266's RTC
+    calibration, slow clock, pin wake, supply and UART baud; ESP32
+    thermometer and ADC1, S3 and C6 thermometers, the C3/S3 analog bus;
+    an L475's USB OTG_FS by a scripted host (hull exec ID -- usb ...); an
+    MT7628's switch reset and GPIO pads (pin N); a C6's timer cleared by a
+    reset.
+  * Genesis and Apple II: (marks) of each byte run or read.
+  * Tests: MicroPython and hull-gui's key-driven cases wait for what they
+    read, not a fixed time, for a loaded host.
+
+ -- Nabeel Sowan <nabeel@vibes.se>  Fri, 25 Dec 2026 00:25:36 +0100
+
 hull (0.90-067) unstable; urgency=medium
 
   * Airs: LoRa radios on placed boards hear by the distance between them,
