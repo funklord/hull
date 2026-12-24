@@ -672,6 +672,14 @@ static const key machine_bluetooth_keys[] = {
 };
 static const schema machine_bluetooth = TABLE(machine_bluetooth_keys);
 
+/* (wpan (air "house") (channel 15)): a vm's IEEE 802.15.4 radio,
+ * mac802154_hwsim's wpan0, on an air of the core's (section 8.4). */
+static const key machine_wpan_keys[] = {
+	{ .name = "air",     .type = STRING, .required = 1, .value = label },
+	{ .name = "channel", .type = COUNT },
+};
+static const schema machine_wpan = TABLE(machine_wpan_keys);
+
 /* (gnss (air "field") (port 2)): a GNSS receiver following the machine's
  * place on an air of the core's, NMEA on a serial port (section 8.2). */
 static const key machine_gnss_keys[] = {
@@ -1351,6 +1359,9 @@ static const key machine_keys[] = {
 
 	/* A GNSS receiver on an air's places, after benchmark. */
 	{ .name = "gnss",          .type = RECORD, .record = &machine_gnss },
+
+	/* An IEEE 802.15.4 radio on an air of the core's, after gnss. */
+	{ .name = "wpan",          .type = RECORD, .record = &machine_wpan },
 };
 static hull_spec_status machine_across(walk *w, const hull_sexpr_form *record,
                                        const hull_sexpr_form *found, uint64_t present);

@@ -153,6 +153,12 @@ them has:
   NAME X Y tx=0` -- 5 m apart a scan reports -61 dBm, past about 46 m
   nothing -- and a link drops by its supervision timeout when one walks
   out of range.
+- **802.15.4 and 6LoWPAN between machines.** `(wpan (air "house")
+  (channel 15))` gives a vm `wpan0`, the radio under Thread and Zigbee,
+  on that air: `ip link add link wpan0 name lowpan0 type lowpan` in the
+  guest and IPv6 crosses to the others on its channel, heard by where
+  they are placed -- 10 m apart at `tx=0` pings answer, past about
+  100 m nothing. `make check-wpan` tests it.
 - **GPS that follows the walk.** `(gnss (air "house"))` gives a vm a
   serial port, ttyS0 unless `(port N)` says otherwise, on which a GNSS
   receiver says NMEA once a second -- `$GPRMC`, `$GPGGA`, `$GPGSA`,

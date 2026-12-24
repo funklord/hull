@@ -91,6 +91,7 @@
 
 #include "air.h"
 #include "ble.h"
+#include "wpan.h"
 #include "ip6.h"
 #include "nic.h"
 #include "sshd.h"
@@ -4055,6 +4056,13 @@ int main(int argc, char **argv)
 		 * /dev/vhci, on the NIC hull.ble=MAC names (section 8.3). */
 		if (cmdline_value("hull.ble", air, sizeof air) && hull_ble_open(air, why, sizeof why) != 0)
 			say("bluetooth", why);
+		/* (wpan (air NAME) (channel N)): wpan0, mac802154_hwsim's, on the
+		 * NIC hull.wpan=MAC,CHANNEL names (section 8.4). */
+		if (cmdline_value("hull.wpan", air, sizeof air) && (comma = strchr(air, ',')) != NULL) {
+			*comma = '\0';
+			if (hull_wpan_open(air, (unsigned)strtoul(comma + 1, NULL, 10), why, sizeof why) != 0)
+				say("wpan", why);
+		}
 	}
 
 	sigemptyset(&mask);
@@ -4092,9 +4100,9 @@ int main(int argc, char **argv)
 	}
 
 	for (;;) {
-		struct pollfd fds[6u + 3u * MAX_CHANNELS];
-		channel      *owner[6u + 3u * MAX_CHANNELS];
-		int           role[6u + 3u * MAX_CHANNELS];  /* 1, 2: output; 0: input; 3, 4: the air; 5, 6: bluetooth */
+		struct pollfd fds[8u + 3u * MAX_CHANNELS];
+		channel      *owner[8u + 3u * MAX_CHANNELS];
+		int           role[8u + 3u * MAX_CHANNELS];  /* 1, 2: output; 0: input; 3, 4: the air; 5, 6: bluetooth; 7, 8: 802.15.4 */
 		nfds_t        n = 0u;
 		int           timeout;
 
@@ -4165,6 +4173,15 @@ int main(int argc, char **argv)
 		} else {
 			timeout = until_kill();
 		}
+		/* The 802.15.4 radio's two: wpan0's frames, and the air's. */
+		if (hull_wpan_monitor_fd() >= 0) {
+			owner[n] = NULL;
+			role[n]  = 7;
+			fds[n++] = (struct pollfd){ hull_wpan_monitor_fd(), POLLIN, 0 };
+			owner[n] = NULL;
+			role[n]  = 8;
+			fds[n++] = (struct pollfd){ hull_wpan_nic_fd(), POLLIN, 0 };
+		}
 		if (poll(fds, n, timeout) < 0 && errno != EINTR)
 			power_off();
 		for (nfds_t i = 2u; i < n; i++) {
@@ -4178,6 +4195,10 @@ int main(int argc, char **argv)
 				hull_ble_from_host();
 			else if (fds[i].revents != 0 && role[i] == 6)
 				hull_ble_from_nic();
+			else if (fds[i].revents != 0 && role[i] == 7)
+				hull_wpan_from_monitor();
+			else if (fds[i].revents != 0 && role[i] == 8)
+				hull_wpan_from_nic();
 			if (c == NULL || fds[i].revents == 0 || !c->used)
 				continue;
 			if (role[i] == 0)

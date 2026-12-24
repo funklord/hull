@@ -2188,7 +2188,7 @@ static int place_from_plan(const slot *s, const hull_sexpr_doc *doc, const hull_
 	hull_sexpr_form place;
 	hull_sexpr_form entry;
 	hull_sexpr_form pc;
-	char           *airs[3] = { NULL, NULL, NULL };
+	char           *airs[4] = { NULL, NULL, NULL, NULL };
 	char           *x_text;
 	char           *y_text;
 	char           *tx_text;
@@ -2219,15 +2219,17 @@ static int place_from_plan(const slot *s, const hull_sexpr_doc *doc, const hull_
 			airs[1] = hull_access_value(doc, &pc, "lora");
 		if (hull_access_find(doc, machine, "bluetooth", &entry))
 			airs[2] = hull_access_value(doc, &entry, "air");
-		if (airs[0] == NULL && airs[1] == NULL && airs[2] == NULL) {
+		if (hull_access_find(doc, machine, "wpan", &entry))
+			airs[3] = hull_access_value(doc, &entry, "air");
+		if (airs[0] == NULL && airs[1] == NULL && airs[2] == NULL && airs[3] == NULL) {
 			/* The planner refuses it; a plan written by hand may not. */
-			fprintf(stderr, "hull core: %s: its place is on no air, (wifi (air NAME)), (bluetooth (air NAME)) nor (lora NAME): "
+			fprintf(stderr, "hull core: %s: its place is on no air, (wifi (air NAME)), (bluetooth (air NAME)), (wpan (air NAME)) nor (lora NAME): "
 			        "nothing placed\n", s->id);
 		}
-		for (unsigned i = 0u; i < 3u && failed == 0; i++) {
+		for (unsigned i = 0u; i < 4u && failed == 0; i++) {
 			int again = 0;
 
-			/* An air named twice -- wifi and bluetooth on one -- is placed once. */
+			/* An air named twice -- wifi, bluetooth and wpan on one -- is placed once. */
 			for (unsigned j = 0u; j < i; j++)
 				if (airs[i] != NULL && airs[j] != NULL && strcmp(airs[i], airs[j]) == 0)
 					again = 1;
@@ -2257,6 +2259,7 @@ static int place_from_plan(const slot *s, const hull_sexpr_doc *doc, const hull_
 	free(airs[0]);
 	free(airs[1]);
 	free(airs[2]);
+	free(airs[3]);
 	return failed;
 }
 /* When the GNSS receivers speak again: -1 for none. */

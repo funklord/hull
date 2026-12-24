@@ -312,6 +312,9 @@ struct hull_machine {
 	unsigned         air_at;       /* the air's segment, by index */
 	char            *ble;          /* (bluetooth (air NAME)): its segment, air-NAME, or NULL */
 	unsigned         ble_at;       /* that segment, by index, the wifi's where they name one air */
+	char            *wpan;         /* (wpan (air NAME)): its segment, air-NAME, or NULL */
+	unsigned         wpan_at;      /* that segment, by index, shared as ble_at is */
+	unsigned         wpan_channel; /* (wpan (channel N)), 11 to 26; 11 without */
 	char            *line[MAX_LINES];           /* serial lines (section 8, Lines), by name */
 	unsigned         line_index[MAX_LINES];     /* the ISA port each is, ttyS0 being 0 */
 	int              line_fd[MAX_LINES];        /* their ports, until qemu has them */
@@ -748,6 +751,7 @@ static void release(hull_machine *m)
 		free(m->segment[i]);
 	free(m->air);
 	free(m->ble);
+	free(m->wpan);
 	for (unsigned i = 0u; i < m->layer_count; i++)
 		free(m->layer_path[i]);
 	free(m->upper);
@@ -2082,6 +2086,36 @@ static const char *read_plan(hull_machine *m, const hull_sexpr_doc *doc)
 				return "out of memory";
 		}
 	}
+	/* (wpan (air NAME) (channel N)): an IEEE 802.15.4 radio, hwsim's
+	 * wpan0, the agent its air; on the wifi's or Bluetooth's NIC where
+	 * they name the same air (section 8.4, 802.15.4). */
+	if (hull_access_find(doc, &machine, "wpan", &entry) &&
+	    (text = hull_access_value(doc, &entry, "air")) != NULL) {
+		char name[80];
+
+		snprintf(name, sizeof name, "air-%.60s", text);
+		free(text);
+		if ((m->wpan = strdup(name)) == NULL)
+			return "out of memory";
+		m->wpan_channel = 11u;
+		if ((text = hull_access_value(doc, &entry, "channel")) != NULL) {
+			m->wpan_channel = (unsigned)strtoul(text, NULL, 10);
+			free(text);
+			if (m->wpan_channel < 11u || m->wpan_channel > 26u)
+				return "(wpan (channel N)) is one of 2.4 GHz's, 11 to 26";
+		}
+		if (m->air != NULL && strcmp(m->air, name) == 0) {
+			m->wpan_at = m->air_at;
+		} else if (m->ble != NULL && strcmp(m->ble, name) == 0) {
+			m->wpan_at = m->ble_at;
+		} else {
+			if (m->segment_count == MAX_SEGMENTS)
+				return "there are too many segments for an air too";
+			m->wpan_at = m->segment_count;
+			if ((m->segment[m->segment_count++] = strdup(name)) == NULL)
+				return "out of memory";
+		}
+	}
 
 	/* The machine's address, which the core gives every plan: its ports
 	 * are on it, and its segment NICs' MACs are drawn from it. */
@@ -2815,6 +2849,12 @@ static const char *write_initramfs(const hull_machine *m, const char *modules, i
 	/* A Bluetooth controller's: vhci, which pulls bluetooth. */
 	if (m->ble != NULL && load_modules && extra_count + 1u <= MAX_MODULES)
 		extra[extra_count++] = "hci_vhci";
+	/* An 802.15.4 radio's: hwsim's two radios, which pull mac802154 and
+	 * ieee802154, and 6LoWPAN's, for the guest's `type lowpan`. */
+	if (m->wpan != NULL && load_modules && extra_count + 2u <= MAX_MODULES) {
+		extra[extra_count++] = "mac802154_hwsim";
+		extra[extra_count++] = "ieee802154_6lowpan";
+	}
 	/* A GPIO chip's or an I2C bus's virtio driver, where it is given one. */
 	for (unsigned i = 0u; i < m->device_count && load_modules && extra_count + 1u <= MAX_MODULES; i++) {
 		if (m->device[i].kind == HULL_DEVICE_GPIO)
@@ -2888,8 +2928,9 @@ static const char *write_initramfs(const hull_machine *m, const char *modules, i
 	}
 	/* hull's own kernel has the agent's drivers built in and a NOR
 	 * flash's as modules of its own: those alone, from its set. */
-	if (!load_modules && (m->flash_count != 0u || m->emmc_path != NULL || m->air != NULL || m->ble != NULL)) {
-		const char *media[6];
+	if (!load_modules && (m->flash_count != 0u || m->emmc_path != NULL || m->air != NULL || m->ble != NULL ||
+	                      m->wpan != NULL)) {
+		const char *media[8];
 		unsigned    count = 0u;
 
 		if (m->flash_count != 0u) {
@@ -2904,6 +2945,10 @@ static const char *write_initramfs(const hull_machine *m, const char *modules, i
 			media[count++] = "mac80211_hwsim";
 		if (m->ble != NULL)
 			media[count++] = "hci_vhci";
+		if (m->wpan != NULL) {
+			media[count++] = "mac802154_hwsim";
+			media[count++] = "ieee802154_6lowpan";
+		}
 		if (modules == NULL || modules[0] == '\0' ||
 		    (reason = find_modules(modules, media, count, 0, &list)) != NULL) {
 			free(data);
@@ -4079,6 +4124,14 @@ static pid_t spawn(hull_machine *m, const char *kernel, const char *modules_dir,
 
 		segment_mac(m, m->ble_at, mac, sizeof mac);
 		snprintf(m->append + strlen(m->append), sizeof m->append - strlen(m->append), " hull.ble=%s", mac);
+	}
+	/* The 802.15.4 radio's NIC, by its MAC, and its channel. */
+	if (m->wpan != NULL) {
+		char mac[24];
+
+		segment_mac(m, m->wpan_at, mac, sizeof mac);
+		snprintf(m->append + strlen(m->append), sizeof m->append - strlen(m->append), " hull.wpan=%s,%u", mac,
+		         m->wpan_channel);
 	}
 	/* hull's kernel powers off on its power button -- x86's ACPI one,
 	 * arm64 virt's GPIO key (kernel/button-poweroff.patch) -- and forces
@@ -8260,6 +8313,11 @@ static hull_cap_entry entries[] = {
 	  "a Bluetooth LE controller of the agent's behind /dev/vhci, hci0, on a NIC of its own on the "
 	  "core's segment air-NAME (the wifi's where they name one air): advertising, scanning and "
 	  "connections, heard by the air's table", NULL },
+	{ "wpan.air",           HULL_SUP_NATIVE,
+	  "an IEEE 802.15.4 radio, mac802154_hwsim's wpan0, on a NIC of its own on the core's segment "
+	  "air-NAME (the wifi's or Bluetooth's where they name one air), its other radio the agent's "
+	  "monitor: 6LoWPAN and anything else above it, heard by the air's table to -100 dBm", NULL },
+	{ "wpan.channel",       HULL_SUP_NATIVE,   "page 0's 2.4 GHz O-QPSK channel, 11 to 26; 11 without", NULL },
 	{ "gnss.air",           HULL_SUP_NATIVE,
 	  "a 16550 in the guest on which the core says NMEA 0183 once a second, RMC, GGA, GSA and "
 	  "GSV, from the machine's place on the air; the core's serial line gnss-ID", NULL },

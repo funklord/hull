@@ -176,7 +176,7 @@ HULL        = $(BUILD_DIR)/hull
 # The guest agent, PID 1 in a qemu machine: static, since the initramfs
 # the engine writes holds nothing else, and beside hull, where the engine
 # looks for it.
-AGENT_BIN_OBJS = $(BUILD_DIR)/agent/agent.o $(BUILD_DIR)/agent/air.o $(BUILD_DIR)/agent/ble.o $(WIRE_OBJS) $(BUILD_DIR)/engine/access.o \
+AGENT_BIN_OBJS = $(BUILD_DIR)/agent/agent.o $(BUILD_DIR)/agent/air.o $(BUILD_DIR)/agent/ble.o $(BUILD_DIR)/agent/wpan.o $(WIRE_OBJS) $(BUILD_DIR)/engine/access.o \
                  $(BUILD_DIR)/engine/stack.o $(BUILD_DIR)/engine/ip6.o $(BUILD_DIR)/engine/nic.o \
                  $(BUILD_DIR)/engine/tree.o $(BUILD_DIR)/engine/user.o
 AGENT_BIN      = $(BUILD_DIR)/hull-agent
@@ -484,7 +484,7 @@ TEST_BINS = $(BUILD_DIR)/test/sexpr_test $(BUILD_DIR)/test/framing_test \
 CPPFLAGS += -I. -Isexpr -Iagent -Ispec -Iplan -Iengine -Istore -Ioci -Icli -Icore -I$(GEN_DIR) -I$(SITU_RUNTIME)
 
 .PHONY: esp-qemu-lora check-tsan qemu-emmc install-esp
-.PHONY: all install uninstall deb deb-clean screenshots gui check-gui kernel limine nss root install-root check check-docker check-pc check-android check-cuttlefish check-hw check-broker check-broker-wire check-virtiofs check-images check-legacy check-windows kernel-check kernel-cves check-remote hull-fuzznet install-fuzznet check-fuzznet check-keeper install-esp-qemu esp-patch check-qemu check-screen check-86box check-arm64-host check-riscv64-host check-s390x-host check-ppc64le-host check-root check-air check-ble check-quiet check-modem check-systemd check-vfio check-disk check-usb check-usbredir check-vhost vhost-device dosemu2 cross-ppc64le qemu-ppc qemu-mips check-board check-sanitize sanitize-run check-fuzz check-flip check-line check-nes hull-nes mesen-core apple2-core hull-apple2 check-apple2 install-apple2 hull-genesis genesis-core check-genesis install-genesis hull-32x picodrive-core test vectors style style-source style-tool style-docs contract hooks clean help install-nss install-nes install-apparmor FORCE check-gnss
+.PHONY: all install uninstall deb deb-clean screenshots gui check-gui kernel limine nss root install-root check check-docker check-pc check-android check-cuttlefish check-hw check-broker check-broker-wire check-virtiofs check-images check-legacy check-windows kernel-check kernel-cves check-remote hull-fuzznet install-fuzznet check-fuzznet check-keeper install-esp-qemu esp-patch check-qemu check-screen check-86box check-arm64-host check-riscv64-host check-s390x-host check-ppc64le-host check-root check-air check-ble check-wpan check-quiet check-modem check-systemd check-vfio check-disk check-usb check-usbredir check-vhost vhost-device dosemu2 cross-ppc64le qemu-ppc qemu-mips check-board check-sanitize sanitize-run check-fuzz check-flip check-line check-nes hull-nes mesen-core apple2-core hull-apple2 check-apple2 install-apple2 hull-genesis genesis-core check-genesis install-genesis hull-32x picodrive-core test vectors style style-source style-tool style-docs contract hooks clean help install-nss install-nes install-apparmor FORCE check-gnss
 
 # The software: hull, and the agent its vm and emu engines boot. The NSS
 # module is a helper beside it, which nothing in hull needs to run and
@@ -694,6 +694,7 @@ help:
 	@echo '  check-root    root mode'"'"'s native grants, hull-root setuid, inside a vm'
 	@echo '  check-air     a roam between access points on an air, three vms, and an ESP32 joining them'
 	@echo '  check-ble     Bluetooth LE on an air: a scan by distance, a link walked out of range'
+	@echo '  check-wpan    802.15.4 on an air: 6LoWPAN pings by distance and channel'
 	@echo '  check-gnss    a vm'"'"'s GNSS receiver following its walk on an air, one vm'
 	@echo '  check-quiet   a guaranteed machine'"'"'s work with the host loaded, measured'
 	@echo '  check-modem   a USB MBIM modem of hull'"'"'s own in a vm'
@@ -2124,6 +2125,12 @@ check-modem: $(HULL) $(AGENT_BIN)
 check-ble: $(HULL) $(AGENT_BIN)
 	BUILD_DIR='$(BUILD_DIR)' sh test/ble_test.sh '$(HULL)'
 
+# IEEE 802.15.4 between vms on an air, hwsim's wpan0 and the agent its air:
+# 6LoWPAN pings at 10 and 60 m, none at 300 m or on another channel
+# (project.md section 8.4).
+check-wpan: $(HULL) $(AGENT_BIN)
+	BUILD_DIR='$(BUILD_DIR)' sh test/wpan_test.sh '$(HULL)'
+
 # What (guaranteed ...) is for, measured: a machine's work and wakes on a
 # quiet host and with every CPU loaded, guaranteed and not (project.md
 # section 4.10). Loads the whole host about 90 s; skipped without a ceiling.
@@ -2647,7 +2654,7 @@ clean: deb-clean
 	        $(AGENT_BIN) $(BUILD_DIR)/hull-agent-arm64 $(BUILD_DIR)/hull-agent-amd64 \
 	        $(BUILD_DIR)/hull-agent-riscv64 $(BUILD_DIR)/hull-agent-s390x $(BUILD_DIR)/hull-agent-arm $(BUILD_DIR)/hull-agent-ppc64le $(KERNEL_BIN) \
 	        $(LIMINE_FILES) \
-	        $(BUILD_DIR)/agent/agent.o $(BUILD_DIR)/agent/agent.d $(BUILD_DIR)/agent/air.o $(BUILD_DIR)/agent/air.d $(BUILD_DIR)/agent/ble.o $(BUILD_DIR)/agent/ble.d $(GEN_DIR)/commit.h \
+	        $(BUILD_DIR)/agent/agent.o $(BUILD_DIR)/agent/agent.d $(BUILD_DIR)/agent/air.o $(BUILD_DIR)/agent/air.d $(BUILD_DIR)/agent/ble.o $(BUILD_DIR)/agent/ble.d $(BUILD_DIR)/agent/wpan.o $(BUILD_DIR)/agent/wpan.d $(GEN_DIR)/commit.h \
 	        $(CLI_TEST_FILES) $(PROBE) $(BUILD_DIR)/test/arm64/rootfs/probe \
 	        $(BUILD_DIR)/test/riscv64/rootfs/probe $(BUILD_DIR)/test/s390x/rootfs/probe \
 	        $(BUILD_DIR)/test/ppc64le/rootfs/probe \
