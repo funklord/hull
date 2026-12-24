@@ -652,12 +652,46 @@ static void link_heard(const unsigned char *from, const unsigned char *f, size_t
 
 static void table_given(const unsigned char *p, size_t n)
 {
+	char          text[160];
+	unsigned      was = table_count;
+	heard_at      old[MAX_TABLE];
+	size_t        used = 0u;
+	int           named = 0;   /* a machine the table before did not name */
+	static const unsigned char none[6];
+
+	memcpy(old, table, sizeof old);
 	table_count = 0u;
 	for (size_t at = 0u; at + 8u <= n && table_count < MAX_TABLE; at += 8u) {
+		/* Zeros pad a short table to Ethernet's shortest: no radio. */
+		if (memcmp(p + at, none, 6u) == 0)
+			continue;
 		memcpy(table[table_count].nic, p + at, 6u);
 		table[table_count].index  = p[at + 6];
 		table[table_count].signal = (int)(signed char)p[at + 7];
 		table_count++;
+	}
+	/* Said where it changed: what the scans and links here will hear. */
+	if (was == table_count && memcmp(old, table, table_count * sizeof table[0]) == 0)
+		return;
+	for (unsigned i = 0u; i < table_count && !named; i++) {
+		unsigned k;
+
+		for (k = 0u; k < was && memcmp(old[k].nic, table[i].nic, 6u) != 0; k++)
+			;
+		named = k == was;
+	}
+	for (unsigned i = 0u; i < table_count && used + 30u < sizeof text; i++)
+		used += (size_t)snprintf(text + used, sizeof text - used, "%s%02x:%02x:%02x=%d", i != 0u ? " " : "",
+		                       table[i].nic[3], table[i].nic[4], table[i].nic[5], table[i].signal);
+	say("the air's table", table_count == 0u ? "empty" : text);
+	/* A scan filtering duplicates reports each advertiser once, at what
+	 * it was first heard at: one heard before the table named its machine
+	 * -- places told after the scan began -- stayed at the default -50.
+	 * Each is reported again where the table names a machine anew; not
+	 * for a signal changing, which fading does every step. */
+	if (named && scan.enabled && scan.no_duplicates && scan.seen_count != 0u) {
+		scan.seen_count = 0u;
+		say("scanning", "the table names a machine anew: each advertiser reported again");
 	}
 }
 
