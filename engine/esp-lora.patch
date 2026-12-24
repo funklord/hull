@@ -15,10 +15,17 @@ index 1b25e73..c57052a 100644
  config STM32F205_SOC
      bool
 diff --git a/hw/arm/b-l475e-iot01a.c b/hw/arm/b-l475e-iot01a.c
-index 5002a40..7436865 100644
+index 5002a40..b7b6873 100644
 --- a/hw/arm/b-l475e-iot01a.c
 +++ b/hw/arm/b-l475e-iot01a.c
-@@ -30,6 +30,8 @@
+@@ -24,12 +24,15 @@
+ 
+ #include "qemu/osdep.h"
+ #include "qapi/error.h"
++#include "qapi/visitor.h"
+ #include "hw/boards.h"
+ #include "hw/qdev-properties.h"
+ #include "qemu/error-report.h"
  #include "hw/arm/boot.h"
  #include "hw/core/split-irq.h"
  #include "hw/arm/stm32l4x5_soc.h"
@@ -27,17 +34,57 @@ index 5002a40..7436865 100644
  #include "hw/gpio/stm32l4x5_gpio.h"
  #include "hw/display/dm163.h"
  
-@@ -119,6 +121,8 @@ static void bl475e_machine_init(ObjectClass *oc, void *data)
+@@ -68,8 +71,28 @@ typedef struct Bl475eMachineState {
+     Stm32l4x5SocState soc;
+     SplitIRQ gpio_splitters[NUM_DM163_INPUTS];
+     DM163State dm163;
++    uint32_t hse;       /* hull: the crystal on PH0 and PH1, in Hz; 0, as the board comes, for none */
+ } Bl475eMachineState;
+ 
++static void bl475e_get_hse(Object *obj, Visitor *v, const char *name, void *opaque, Error **errp)
++{
++    visit_type_uint32(v, name, &B_L475E_IOT01A(obj)->hse, errp);
++}
++
++static void bl475e_set_hse(Object *obj, Visitor *v, const char *name, void *opaque, Error **errp)
++{
++    uint32_t hz;
++
++    if (!visit_type_uint32(v, name, &hz, errp)) {
++        return;
++    }
++    if (hz && (hz < 4000000 || hz > 48000000)) {
++        error_setg(errp, "hse is a crystal of 4 to 48 MHz, or 0 for none");
++        return;
++    }
++    B_L475E_IOT01A(obj)->hse = hz;
++}
++
+ static void bl475e_init(MachineState *machine)
+ {
+     Bl475eMachineState *s = B_L475E_IOT01A(machine);
+@@ -79,6 +102,7 @@ static void bl475e_init(MachineState *machine)
+ 
+     object_initialize_child(OBJECT(machine), "soc", &s->soc,
+                             TYPE_STM32L4X5XG_SOC);
++    object_property_set_uint(OBJECT(&s->soc.rcc), "hse_frequency", s->hse, &error_fatal);
+     sysbus_realize(SYS_BUS_DEVICE(&s->soc), &error_fatal);
+ 
+     sc = STM32L4X5_SOC_GET_CLASS(&s->soc);
+@@ -119,6 +143,11 @@ static void bl475e_machine_init(ObjectClass *oc, void *data)
      };
      mc->desc = "B-L475E-IOT01A Discovery Kit (Cortex-M4)";
      mc->init = bl475e_init;
 +    stm32_boot0_property(oc);
 +    dwc2_otg_property(oc);
++    object_class_property_add(oc, "hse", "uint32", bl475e_get_hse, bl475e_set_hse, NULL, NULL);
++    object_class_property_set_description(oc, "hse", "the HSE crystal in Hz, 4 to 48 MHz; 0 for none fitted, "
++                                          "as the board comes");
      mc->valid_cpu_types = machine_valid_cpu_types;
  
      /* SRAM pre-allocated as part of the SoC instantiation */
 diff --git a/hw/arm/meson.build b/hw/arm/meson.build
-index 490234b..ee2e196 100644
+index 490234b..7ec058e 100644
 --- a/hw/arm/meson.build
 +++ b/hw/arm/meson.build
 @@ -28,11 +28,11 @@ arm_ss.add(when: 'CONFIG_ALLWINNER_H3', if_true: files('allwinner-h3.c', 'orange
@@ -50,7 +97,7 @@ index 490234b..ee2e196 100644
  arm_ss.add(when: 'CONFIG_STM32F405_SOC', if_true: files('stm32f405_soc.c'))
  arm_ss.add(when: 'CONFIG_B_L475E_IOT01A', if_true: files('b-l475e-iot01a.c'))
 -arm_ss.add(when: 'CONFIG_STM32L4X5_SOC', if_true: files('stm32l4x5_soc.c'))
-+arm_ss.add(when: 'CONFIG_STM32L4X5_SOC', if_true: files('stm32l4x5_soc.c', 'stm32_flash.c', 'stm32_parts.c', '../misc/dwc2_otg.c'))
++arm_ss.add(when: 'CONFIG_STM32L4X5_SOC', if_true: files('stm32l4x5_soc.c', 'stm32_flash.c', 'stm32_parts.c', '../misc/dwc2_otg.c', 'stm32l4_io.c'))
  arm_ss.add(when: 'CONFIG_XLNX_ZYNQMP_ARM', if_true: files('xlnx-zynqmp.c', 'xlnx-zcu102.c'))
  arm_ss.add(when: 'CONFIG_XLNX_VERSAL', if_true: files('xlnx-versal.c', 'xlnx-versal-virt.c'))
  arm_ss.add(when: 'CONFIG_FSL_IMX25', if_true: files('fsl-imx25.c', 'imx25_pdk.c'))
@@ -1279,18 +1326,20 @@ index 0000000..2fd064a
 +mv "$dir/h" hw/arm/stm32_loader.h
 diff --git a/hw/arm/stm32_parts.c b/hw/arm/stm32_parts.c
 new file mode 100644
-index 0000000..ce76d49
+index 0000000..1c683dc
 --- /dev/null
 +++ b/hw/arm/stm32_parts.c
-@@ -0,0 +1,1068 @@
+@@ -0,0 +1,1146 @@
 +/*
 + * stm32_parts.c -- see hw/arm/stm32_parts.h. From ST's RM0041 (STM32F100),
 + * RM0351 (STM32L4x5) and AN2604's figures for the watchdog.
 + *
 + * Of the timers: counting up, the prescaler taken at an update, ARR, the
-+ * update and the four compares as flags and interrupts, one-pulse mode. Not
-+ * counting down, capture, the outputs on pins, DMA, or a timer that drives
-+ * another; each is logged as unimplemented where it is asked for.
++ * update and the four compares as flags and interrupts, one-pulse mode, and
++ * the encoder modes (SMCR SMS 1 to 3, RM0351 31.3.17), counted by the edges
++ * of TI1FP1 and TI2FP2 that hw/arm/stm32l4_io.c hands in from the pins. Not
++ * counting down by the clock, capture, the outputs on pins, DMA, or a timer
++ * that drives another; each is logged as unimplemented where it is asked for.
 + *
 + * This code is licensed under the GPL version 2 or later, as QEMU's is.
 + */
@@ -1315,12 +1364,14 @@ index 0000000..ce76d49
 +enum { CR1 = 0x00, CR2 = 0x04, SMCR = 0x08, DIER = 0x0c, SR = 0x10, EGR = 0x14, CCMR1 = 0x18, CCMR2 = 0x1c, CCER = 0x20,
 +       CNT = 0x24, PSC = 0x28, ARR = 0x2c, CCR1 = 0x34, CCR4 = 0x40 };
 +enum { CEN = BIT(0), UDIS = BIT(1), URS = BIT(2), OPM = BIT(3), DOWN = BIT(4), UIF = BIT(0) };
++enum { CC1P = BIT(1), CC2P = BIT(5) };
 +
 +struct Stm32Tim {
 +    SysBusDevice parent;
 +    MemoryRegion mem;
 +    QEMUTimer *timer;
 +    qemu_irq irq;
++    qemu_irq irq_cc;        /* the compares' own, where it has one (TIM1's), or NULL */
 +    Clock *clock;
 +    uint64_t mask;          /* of the counter's bits */
 +
@@ -1336,9 +1387,17 @@ index 0000000..ce76d49
 + * stands still, so the timers' counts and SysTick's do, until the wake. */
 +static bool stopped;
 +
++/* SMCR's SMS 1, 2 or 3: counted by the inputs' edges, not the clock. */
++static bool tim_encoder(const Stm32Tim *s)
++{
++    const uint32_t sms = s->regs[SMCR / 4] & 7;
++
++    return sms >= 1 && sms <= 3;
++}
++
 +static bool tim_runs(const Stm32Tim *s)
 +{
-+    return (s->regs[CR1 / 4] & CEN) && s->hz && s->regs[ARR / 4] && !stopped;
++    return (s->regs[CR1 / 4] & CEN) && s->hz && s->regs[ARR / 4] && !stopped && !tim_encoder(s);
 +}
 +
 +/* Counts since `base` was one, `base` with them, over any number of wraps. */
@@ -1366,7 +1425,14 @@ index 0000000..ce76d49
 +
 +static void tim_level(Stm32Tim *s)
 +{
-+    qemu_set_irq(s->irq, !!(s->regs[SR / 4] & s->regs[DIER / 4] & 0x5f));
++    const uint32_t on = s->regs[SR / 4] & s->regs[DIER / 4];
++
++    if (s->irq_cc) {
++        qemu_set_irq(s->irq, !!(on & UIF));
++        qemu_set_irq(s->irq_cc, !!(on & 0x1e));
++    } else {
++        qemu_set_irq(s->irq, !!(on & 0x5f));
++    }
 +}
 +
 +/* Up to now: the flags of what the counter passed, and when to look again. */
@@ -1423,8 +1489,14 @@ index 0000000..ce76d49
 +    }
 +    if (next != UINT64_MAX) {
 +        const unsigned __int128 ns = (unsigned __int128) (next - s->base) * NANOSECONDS_PER_SECOND * (s->prescaler + 1);
++        const int64_t when = s->since + (int64_t) MIN(ns / s->hz + 1, (unsigned __int128) INT64_MAX / 4);
 +
-+        timer_mod(s->timer, s->since + (int64_t) MIN(ns / s->hz + 1, (unsigned __int128) INT64_MAX / 4));
++        /* Not armed again for the same moment: every read of CNT comes here,
++         * and a timer moved to the head of the list wakes the main loop,
++         * which takes the lock the CPU's next read waits for. */
++        if (!timer_pending(s->timer) || timer_expire_time_ns(s->timer) != when) {
++            timer_mod(s->timer, when);
++        }
 +    } else {
 +        timer_del(s->timer);
 +    }
@@ -1480,7 +1552,10 @@ index 0000000..ce76d49
 +    count = tim_count(s);
 +    switch (at) {
 +    case CR1:
-+        if (value & (DOWN | 0x60)) {
++        /* In an encoder mode DIR is the counter's, read only. */
++        if (tim_encoder(s)) {
++            value = (value & ~DOWN) | (s->regs[CR1 / 4] & DOWN);
++        } else if (value & (DOWN | 0x60)) {
 +            qemu_log_mask(LOG_UNIMP, "stm32 timer: counting down or both ways\n");
 +        }
 +        s->regs[CR1 / 4] = value;
@@ -1515,10 +1590,12 @@ index 0000000..ce76d49
 +        s->regs[at / 4] = value & s->mask;
 +        break;
 +    case SMCR:
-+        if (value & 7) {
-+            qemu_log_mask(LOG_UNIMP, "stm32 timer: a slave of another\n");
++        if ((value & 7) > 3 || (value & BIT(16))) {
++            qemu_log_mask(LOG_UNIMP, "stm32 timer: slave mode %u, a slave of another\n",
++                          (unsigned) ((value & 7) | (value >> 13 & 8)));
 +        }
 +        s->regs[at / 4] = value;
++        tim_from(s, count);
 +        break;
 +    default:
 +        s->regs[at / 4] = value;
@@ -1551,11 +1628,58 @@ index 0000000..ce76d49
 +    DEVICE_CLASS(klass)->user_creatable = false;
 +}
 +
++/* An edge of channel 1's pin (`channel` 0) or channel 2's (1), now at
++ * `level`, the other pin at `other`: TI1FP1 and TI2FP2 are the two after
++ * CC1P and CC2P. One count up or down in an encoder mode that counts that
++ * input, by RM0351's table "Counting direction versus encoder signals", ARR
++ * to 0 and 0 to ARR each an update. Both CC1S and CC2S must be 01. */
++void stm32_timer_input(DeviceState *dev, unsigned channel, bool level, bool other)
++{
++    Stm32Tim *s = STM32_TIM(dev);
++    const uint32_t sms = s->regs[SMCR / 4] & 7;
++    const uint32_t ccmr = s->regs[CCMR1 / 4];
++    const uint32_t ccer = s->regs[CCER / 4];
++    const bool rising = level != !!(ccer & (channel ? CC2P : CC1P));
++    uint32_t count;
++    bool up;
++
++    other = other != !!(ccer & (channel ? CC1P : CC2P));
++
++    if (!(s->regs[CR1 / 4] & CEN) || !tim_encoder(s) || !(sms & (channel ? 2 : 1))) {
++        return;
++    }
++    if ((ccmr & 3) != 1 || (ccmr >> 8 & 3) != 1) {
++        qemu_log_mask(LOG_GUEST_ERROR, "stm32 timer: an encoder mode with CC1S %u and CC2S %u, "
++                      "not 01 each: the edge is not counted\n", ccmr & 3, ccmr >> 8 & 3);
++        return;
++    }
++    /* TI1 counts up rising with TI2 low or falling with it high; TI2 up
++     * rising with TI1 high or falling with it low. */
++    up = channel == 0 ? rising != other : rising == other;
++    count = s->base % tim_period(s);
++    if (up) {
++        count = count >= s->regs[ARR / 4] ? 0 : count + 1;
++    } else {
++        count = count == 0 ? s->regs[ARR / 4] : count - 1;
++    }
++    if ((up ? count == 0 : count == s->regs[ARR / 4]) && !(s->regs[CR1 / 4] & UDIS)) {
++        s->regs[SR / 4] |= UIF;
++    }
++    s->regs[CR1 / 4] = (s->regs[CR1 / 4] & ~DOWN) | (up ? 0 : DOWN);
++    s->base = s->seen = count;
++    tim_level(s);
++}
++
++void stm32_timer_cc_irq(DeviceState *dev, qemu_irq cc)
++{
++    STM32_TIM(dev)->irq_cc = cc;
++}
++
 +/* Every timer, for a Stop to hold. */
 +static Stm32Tim *timers[16];
 +static unsigned timer_count;
 +
-+void stm32_timer_create(MemoryRegion *system, hwaddr base, unsigned bits, Clock *clock, qemu_irq irq)
++DeviceState *stm32_timer_create(MemoryRegion *system, hwaddr base, unsigned bits, Clock *clock, qemu_irq irq)
 +{
 +    DeviceState *dev = qdev_new(TYPE_STM32_TIM);
 +    Stm32Tim *s = STM32_TIM(dev);
@@ -1572,6 +1696,7 @@ index 0000000..ce76d49
 +    memory_region_init_io(&s->mem, OBJECT(s), &tim_ops, s, "stm32.timer", 0x400);
 +    memory_region_add_subregion(system, base, &s->mem);
 +    sysbus_realize_and_unref(SYS_BUS_DEVICE(dev), &error_fatal);
++    return dev;
 +}
 +
 +/* --- the independent watchdog ------------------------------------------------- */
@@ -3100,8 +3225,488 @@ index 0000000..bdf9157
 +        sysbus_realize_and_unref(SYS_BUS_DEVICE(dev), &error_fatal);
 +    }
 +}
+diff --git a/hw/arm/stm32l4_io.c b/hw/arm/stm32l4_io.c
+new file mode 100644
+index 0000000..3250bc9
+--- /dev/null
++++ b/hw/arm/stm32l4_io.c
+@@ -0,0 +1,474 @@
++/*
++ * stm32l4_io.c -- see hw/arm/stm32_parts.h. The STM32L4x5's pins as the
++ * timers' encoder inputs (RM0351 31.3.17, 30.3.22 for TIM1), the pins driven
++ * and read from outside, the clock output on PA8 (RM0351 6.2.15) and ADC1
++ * (RM0351 18): its regulator, calibration, enable and single conversions of
++ * a sequence after each input's sample time.
++ *
++ * Of the ADC, not: injected conversions, the watchdogs, oversampling, DMA,
++ * differential inputs, ADC2 and ADC3; each is logged as unimplemented where it
++ * is asked for.
++ *
++ * This code is licensed under the GPL version 2 or later, as QEMU's is.
++ */
++#include "qemu/osdep.h"
++#include <ctype.h>
++#include "qemu/bitops.h"
++#include "qemu/log.h"
++#include "qemu/module.h"
++#include "qemu/timer.h"
++#include "qapi/error.h"
++#include "hw/arm/stm32_parts.h"
++#include "hw/gpio/stm32l4x5_gpio.h"
++#include "hw/misc/stm32l4x5_rcc.h"
++#include "hw/qdev-clock.h"
++#include "hw/sysbus.h"
++
++#define TYPE_STM32L4_IO "stm32l4-io"
++OBJECT_DECLARE_SIMPLE_TYPE(Stm32l4Io, STM32L4_IO)
++
++#define ADC_INPUTS 19
++
++enum { ADC_ISR = 0x00, ADC_IER = 0x04, ADC_CR = 0x08, ADC_CFGR = 0x0c, ADC_CFGR2 = 0x10, ADC_SMPR1 = 0x14,
++       ADC_SMPR2 = 0x18, ADC_SQR1 = 0x30, ADC_SQR4 = 0x3c, ADC_DR = 0x40, ADC_CALFACT = 0xb4, ADC_CSR = 0x300,
++       ADC_CCR = 0x308, ADC_CDR = 0x30c };
++enum { ADEN = BIT(0), ADDIS = BIT(1), ADSTART = BIT(2), JADSTART = BIT(3), ADSTP = BIT(4), JADSTP = BIT(5),
++       ADVREGEN = BIT(28), DEEPPWD = BIT(29), ADCALDIF = BIT(30), ADCAL = BIT(31) };
++enum { ADRDY = BIT(0), EOSMP = BIT(1), EOC = BIT(2), EOS = BIT(3), OVR = BIT(4) };
++enum { CFGR_ALIGN = BIT(5), CFGR_CONT = BIT(13) };
++
++struct Stm32l4Io {
++    SysBusDevice parent;
++    MemoryRegion adc_mem;
++    Stm32l4x5GpioState *gpio;   /* ports A to H */
++    DeviceState *timer[5];      /* TIM1 to TIM5 */
++    Stm32l4x5RccState *rcc;
++    Clock *adc_clock, *hclk;
++    qemu_irq irq;
++    QEMUTimer *conversion;
++
++    /* ADC1 */
++    uint32_t isr, ier, cr, cfgr, cfgr2, smpr[2], sqr[4], dr, calfact, ccr;
++    unsigned next;              /* the place in the sequence converting now */
++    uint16_t level[ADC_INPUTS]; /* what each input converts to at 12 bits, set from outside */
++};
++
++static Stm32l4Io *l4_io;        /* the one the SoC's properties reach */
++
++/* --- the pins as the timers' inputs ------------------------------------------- */
++
++/* Each pin that is a timer's channel 1 or 2 on an alternate function. */
++static const struct { uint8_t port, pin, af, timer, channel; } timer_pins[] = {
++    { 0, 8, 1, 0, 0 }, { 4, 9, 1, 0, 0 }, { 0, 9, 1, 0, 1 }, { 4, 11, 1, 0, 1 },
++    { 0, 0, 1, 1, 0 }, { 0, 5, 1, 1, 0 }, { 0, 15, 1, 1, 0 }, { 0, 1, 1, 1, 1 }, { 1, 3, 1, 1, 1 },
++    { 0, 6, 2, 2, 0 }, { 1, 4, 2, 2, 0 }, { 2, 6, 2, 2, 0 }, { 4, 3, 2, 2, 0 },
++    { 0, 7, 2, 2, 1 }, { 1, 5, 2, 2, 1 }, { 2, 7, 2, 2, 1 }, { 4, 4, 2, 2, 1 },
++    { 1, 6, 2, 3, 0 }, { 3, 12, 2, 3, 0 }, { 1, 7, 2, 3, 1 }, { 3, 13, 2, 3, 1 },
++    { 0, 0, 2, 4, 0 }, { 0, 1, 2, 4, 1 },
++};
++
++/* The alternate function a pin is on, or -1 where its MODER is not 10. */
++static int pin_af(const Stm32l4x5GpioState *g, unsigned pin)
++{
++    if (extract32(g->moder, 2 * pin, 2) != 2) {
++        return -1;
++    }
++    return pin < 8 ? extract32(g->afrl, 4 * pin, 4) : extract32(g->afrh, 4 * (pin - 8), 4);
++}
++
++static bool pin_on(const Stm32l4Io *s, unsigned k)
++{
++    return pin_af(&s->gpio[timer_pins[k].port], timer_pins[k].pin) == timer_pins[k].af;
++}
++
++/* The level of the timer's other channel: its first pin on the timer's
++ * function, or 0 where none is. */
++static bool other_level(const Stm32l4Io *s, unsigned timer, unsigned channel)
++{
++    for (unsigned k = 0; k < ARRAY_SIZE(timer_pins); k++) {
++        if (timer_pins[k].timer == timer && timer_pins[k].channel != channel && pin_on(s, k)) {
++            return extract32(s->gpio[timer_pins[k].port].idr, timer_pins[k].pin, 1);
++        }
++    }
++    return false;
++}
++
++static void pin_changed(void *opaque, Stm32l4x5GpioState *g, unsigned pin, bool level)
++{
++    Stm32l4Io *s = opaque;
++    const unsigned port = g - s->gpio;
++
++    for (unsigned k = 0; k < ARRAY_SIZE(timer_pins); k++) {
++        if (timer_pins[k].port == port && timer_pins[k].pin == pin && pin_on(s, k)) {
++            stm32_timer_input(s->timer[timer_pins[k].timer], timer_pins[k].channel, level,
++                              other_level(s, timer_pins[k].timer, timer_pins[k].channel));
++        }
++    }
++}
++
++/* --- the pins from outside ------------------------------------------------------ */
++
++/* "PC13" into port 2 and pin 13; false for no pin. */
++static bool pin_named(const char *name, size_t n, unsigned *port, unsigned *pin)
++{
++    char *end;
++    unsigned long number;
++
++    if (n < 3 || (name[0] != 'P' && name[0] != 'p') || toupper((unsigned char) name[1]) < 'A' ||
++        toupper((unsigned char) name[1]) >= 'A' + NUM_GPIOS) {
++        return false;
++    }
++    number = strtoul(name + 2, &end, 10);
++    if (end != name + n || number >= GPIO_NUM_PINS) {
++        return false;
++    }
++    *port = toupper((unsigned char) name[1]) - 'A';
++    *pin = number;
++    return true;
++}
++
++/* "PC13=1", "=0", or "=" for nothing driving it, as a button or another
++ * chip would; refused for a pin the chip drives push-pull. */
++static void drive_set(Object *obj, const char *value, Error **errp)
++{
++    Stm32l4Io *s = l4_io;
++    const char *equals = strchr(value, '=');
++    unsigned port, pin;
++    Stm32l4x5GpioState *g;
++
++    if (equals == NULL || !pin_named(value, equals - value, &port, &pin) ||
++        (strcmp(equals + 1, "0") != 0 && strcmp(equals + 1, "1") != 0 && equals[1] != '\0')) {
++        error_setg(errp, "drive is PXN=0, PXN=1 or PXN= for nothing driving it, X a port A to H, N 0 to 15");
++        return;
++    }
++    g = &s->gpio[port];
++    if (equals[1] == '\0') {
++        object_property_set_uint(OBJECT(g), "disconnected-pins", BIT(pin), errp);
++        return;
++    }
++    if (extract32(g->moder, 2 * pin, 2) == 1 && !extract32(g->otyper, pin, 1)) {
++        error_setg(errp, "P%c%u is an output the chip drives push-pull", 'A' + port, pin);
++        return;
++    }
++    qemu_set_irq(qdev_get_gpio_in(DEVICE(g), pin), equals[1] == '1');
++}
++
++/* Each port's IDR: "A=2000 B=0000 ...". */
++static char *pins_get(Object *obj, Error **errp)
++{
++    GString *out = g_string_new("");
++
++    for (unsigned i = 0; i < NUM_GPIOS; i++) {
++        g_string_append_printf(out, "%s%c=%04x", i ? " " : "", 'A' + i, l4_io->gpio[i].idr & 0xffff);
++    }
++    return g_string_free(out, false);
++}
++
++/* The clock output: "HZ SOURCE PA8", HZ 0 where PA8 is not on AF0 or MCOSEL
++ * picks nothing, SOURCE what MCOSEL picks, PA8 af0 or not-af0. */
++static char *mco_get(Object *obj, Error **errp)
++{
++    static const char *const source[8] = { "none", "sysclk", "msi", "hsi16", "hse", "pll", "lsi", "lse" };
++    const Stm32l4Io *s = l4_io;
++    const unsigned sel = extract32(s->rcc->cfgr, 24, 3);
++    const bool af0 = pin_af(&s->gpio[0], 8) == 0;
++    const uint64_t hz = af0 && sel ? clock_get_hz(s->rcc->clock_muxes[RCC_CLOCK_MUX_MCO].out) : 0;
++
++    return g_strdup_printf("%" PRIu64 " %s %s", hz, source[sel], af0 ? "af0" : "not-af0");
++}
++
++/* "N=LEVEL": what ADC1's input N, 0 to 18, converts to at 12 bits. */
++static void adc_set(Object *obj, const char *value, Error **errp)
++{
++    unsigned long input, level;
++    char *end;
++
++    input = strtoul(value, &end, 10);
++    if (end == value || *end != '=' || input >= ADC_INPUTS) {
++        error_setg(errp, "adc is N=LEVEL, N an input 0 to 18, LEVEL 0 to 4095");
++        return;
++    }
++    level = strtoul(end + 1, &end, 10);
++    if (*end != '\0' || level > 4095) {
++        error_setg(errp, "adc is N=LEVEL, N an input 0 to 18, LEVEL 0 to 4095");
++        return;
++    }
++    l4_io->level[input] = level;
++}
++
++/* --- ADC1 ------------------------------------------------------------------------ */
++
++static void adc_level(Stm32l4Io *s)
++{
++    qemu_set_irq(s->irq, !!(s->isr & s->ier & 0x7ff));
++}
++
++/* The input at place `n` of the sequence (SQR1 to SQR4). */
++static unsigned adc_channel(const Stm32l4Io *s, unsigned n)
++{
++    const unsigned at = n + 1;  /* SQ1 is SQR1's second field, after L */
++
++    return extract32(s->sqr[at / 5], 6 * (at % 5), 5);
++}
++
++/* The ADC's clock (CCR's CKMODE, PRESC): the RCC's ADC clock over the
++ * prescaler, or the bus's over 1, 2 or 4. */
++static uint64_t adc_hz(const Stm32l4Io *s)
++{
++    static const uint16_t by[16] = { 1, 2, 4, 6, 8, 10, 12, 16, 32, 64, 128, 256, 256, 256, 256, 256 };
++    const unsigned mode = extract32(s->ccr, 16, 2);
++
++    if (mode == 0) {
++        return clock_get_hz(s->adc_clock) / by[extract32(s->ccr, 18, 4)];
++    }
++    return clock_get_hz(s->hclk) >> (mode - 1);
++}
++
++/* The next conversion's end, after its input's sample time and 12.5 clocks. */
++static void adc_begin(Stm32l4Io *s)
++{
++    static const uint16_t halves[8] = { 5, 13, 25, 49, 95, 185, 495, 1281 };   /* 2.5 to 640.5 clocks */
++    const unsigned channel = adc_channel(s, s->next);
++    const uint64_t hz = adc_hz(s);
++    unsigned smp;
++
++    if (channel >= ADC_INPUTS) {
++        qemu_log_mask(LOG_GUEST_ERROR, "stm32l4 adc: input %u in the sequence, of 0 to 18: not converted\n",
++                      channel);
++        s->cr &= ~ADSTART;
++        return;
++    }
++    if (hz == 0) {
++        qemu_log_mask(LOG_GUEST_ERROR, "stm32l4 adc: a conversion with no ADC clock (CCIPR ADCSEL, CCR "
++                      "CKMODE): it does not end\n");
++        return;
++    }
++    smp = extract32(s->smpr[channel / 10], 3 * (channel % 10), 3);
++    timer_mod(s->conversion, qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) +
++              (int64_t) muldiv64(halves[smp] + 25, NANOSECONDS_PER_SECOND, 2 * hz));
++}
++
++static void adc_converted(void *opaque)
++{
++    Stm32l4Io *s = opaque;
++    const unsigned channel = adc_channel(s, s->next);
++    const unsigned resolution = extract32(s->cfgr, 3, 2);   /* 12, 10, 8 or 6 bits */
++
++    if (!(s->cr & ADSTART)) {
++        return;
++    }
++    if (s->isr & EOC) {
++        s->isr |= OVR;
++    }
++    s->dr = s->level[channel] >> (2 * resolution);
++    s->isr |= EOC | EOSMP;
++    if (s->next < extract32(s->sqr[0], 0, 4)) {
++        s->next++;
++        adc_begin(s);
++    } else {
++        s->isr |= EOS;
++        s->next = 0;
++        if (s->cfgr & CFGR_CONT) {
++            adc_begin(s);
++        } else {
++            s->cr &= ~ADSTART;
++        }
++    }
++    adc_level(s);
++}
++
++static void adc_cr(Stm32l4Io *s, uint32_t value)
++{
++    /* ADVREGEN, DEEPPWD and ADCALDIF are written; the rest set, and cleared
++     * by the ADC. */
++    if (!(s->cr & ADEN)) {
++        s->cr = (s->cr & ~(ADVREGEN | DEEPPWD | ADCALDIF)) | (value & (ADVREGEN | DEEPPWD | ADCALDIF));
++    }
++    if ((value & (JADSTART | JADSTP))) {
++        qemu_log_mask(LOG_UNIMP, "stm32l4 adc: injected conversions\n");
++    }
++    if (value & ADCAL) {
++        /* Done at once: the factor is what it was. */
++        if ((s->cr & (ADEN | DEEPPWD)) || !(s->cr & ADVREGEN)) {
++            qemu_log_mask(LOG_GUEST_ERROR, "stm32l4 adc: ADCAL with ADEN set, in deep power-down or "
++                          "with no regulator: no calibration\n");
++        }
++    }
++    if (value & ADEN) {
++        if ((s->cr & DEEPPWD) || !(s->cr & ADVREGEN)) {
++            qemu_log_mask(LOG_GUEST_ERROR, "stm32l4 adc: ADEN in deep power-down or with no regulator "
++                          "(ADVREGEN): ADRDY stays 0\n");
++        } else if (!(s->cr & ADEN)) {
++            s->cr |= ADEN;
++            s->isr |= ADRDY;
++        }
++    }
++    if ((value & ADSTP) && (s->cr & ADSTART)) {
++        timer_del(s->conversion);
++        s->cr &= ~ADSTART;
++    }
++    if (value & ADDIS) {
++        timer_del(s->conversion);
++        s->cr &= ~(ADEN | ADSTART);
++    }
++    if ((value & ADSTART) && !(s->cr & ADSTART)) {
++        if (!(s->cr & ADEN)) {
++            qemu_log_mask(LOG_GUEST_ERROR, "stm32l4 adc: ADSTART with ADEN clear: nothing converted\n");
++        } else {
++            if (s->cfgr & CFGR_ALIGN) {
++                qemu_log_mask(LOG_UNIMP, "stm32l4 adc: left alignment (ALIGN): right aligned\n");
++            }
++            s->cr |= ADSTART;
++            s->next = 0;
++            adc_begin(s);
++        }
++    }
++    adc_level(s);
++}
++
++static uint64_t adc_read(void *opaque, hwaddr at, unsigned size)
++{
++    Stm32l4Io *s = opaque;
++
++    switch (at) {
++    case ADC_ISR:
++        return s->isr;
++    case ADC_IER:
++        return s->ier;
++    case ADC_CR:
++        return s->cr;
++    case ADC_CFGR:
++        return s->cfgr;
++    case ADC_CFGR2:
++        return s->cfgr2;
++    case ADC_SMPR1:
++    case ADC_SMPR2:
++        return s->smpr[(at - ADC_SMPR1) / 4];
++    case ADC_SQR1 ... ADC_SQR4:
++        return s->sqr[(at - ADC_SQR1) / 4];
++    case ADC_DR:
++        s->isr &= ~EOC;
++        adc_level(s);
++        return s->dr;
++    case ADC_CALFACT:
++        return s->calfact;
++    case ADC_CSR:
++        return s->isr & 0x7ff;
++    case ADC_CCR:
++        return s->ccr;
++    default:
++        return 0;
++    }
++}
++
++static void adc_write(void *opaque, hwaddr at, uint64_t value, unsigned size)
++{
++    Stm32l4Io *s = opaque;
++
++    switch (at) {
++    case ADC_ISR:
++        s->isr &= ~value;
++        adc_level(s);
++        break;
++    case ADC_IER:
++        s->ier = value & 0x7ff;
++        adc_level(s);
++        break;
++    case ADC_CR:
++        adc_cr(s, value);
++        break;
++    case ADC_CFGR:
++        s->cfgr = value;
++        break;
++    case ADC_CFGR2:
++        if (value & 1) {
++            qemu_log_mask(LOG_UNIMP, "stm32l4 adc: oversampling\n");
++        }
++        s->cfgr2 = value;
++        break;
++    case ADC_SMPR1:
++    case ADC_SMPR2:
++        s->smpr[(at - ADC_SMPR1) / 4] = value & 0x3fffffff;
++        break;
++    case ADC_SQR1 ... ADC_SQR4:
++        s->sqr[(at - ADC_SQR1) / 4] = value;
++        break;
++    case ADC_CALFACT:
++        s->calfact = value & 0x007f007f;
++        break;
++    case ADC_CCR:
++        s->ccr = value;
++        break;
++    default:
++        qemu_log_mask(LOG_UNIMP, "stm32l4 adc: a write at 0x%03x, of ADC2, ADC3 or what is not modelled\n",
++                      (unsigned) at);
++        break;
++    }
++}
++
++static const MemoryRegionOps adc_ops = {
++    .read = adc_read, .write = adc_write, .endianness = DEVICE_LITTLE_ENDIAN,
++    .impl = { .min_access_size = 4, .max_access_size = 4 },
++    .valid = { .min_access_size = 4, .max_access_size = 4 },
++};
++
++static void io_reset_hold(Object *obj, ResetType type)
++{
++    Stm32l4Io *s = STM32L4_IO(obj);
++
++    timer_del(s->conversion);
++    s->isr = s->ier = s->cfgr2 = s->dr = s->calfact = s->ccr = 0;
++    s->smpr[0] = s->smpr[1] = 0;
++    memset(s->sqr, 0, sizeof(s->sqr));
++    s->cfgr = 0x80000000;       /* JQDIS */
++    s->cr = DEEPPWD;
++    s->next = 0;
++    qemu_set_irq(s->irq, 0);
++}
++
++static void io_class_init(ObjectClass *klass, void *data)
++{
++    RESETTABLE_CLASS(klass)->phases.hold = io_reset_hold;
++    DEVICE_CLASS(klass)->user_creatable = false;
++}
++
++void stm32l4_io_create(Object *soc, MemoryRegion *system, Stm32l4x5GpioState *gpio, DeviceState *const *timer,
++                       Stm32l4x5RccState *rcc, Clock *adc_clock, Clock *hclk, qemu_irq irq)
++{
++    DeviceState *dev = qdev_new(TYPE_STM32L4_IO);
++    Stm32l4Io *s = STM32L4_IO(dev);
++
++    s->gpio = gpio;
++    memcpy(s->timer, timer, sizeof(s->timer));
++    s->rcc = rcc;
++    s->irq = irq;
++    s->adc_clock = qdev_init_clock_in(dev, "adc", NULL, NULL, 0);
++    clock_set_source(s->adc_clock, adc_clock);
++    s->hclk = qdev_init_clock_in(dev, "hclk", NULL, NULL, 0);
++    clock_set_source(s->hclk, hclk);
++    s->conversion = timer_new_ns(QEMU_CLOCK_VIRTUAL, adc_converted, s);
++    for (unsigned i = 0; i < NUM_GPIOS; i++) {
++        gpio[i].watch = pin_changed;
++        gpio[i].watch_opaque = s;
++    }
++    memory_region_init_io(&s->adc_mem, OBJECT(s), &adc_ops, s, "stm32l4.adc", 0x400);
++    memory_region_add_subregion(system, 0x50040000, &s->adc_mem);
++    l4_io = s;
++    object_property_add_str(soc, "drive", NULL, drive_set);
++    object_property_set_description(soc, "drive", "PXN=0, =1 or = for nothing driving it: a pin as "
++                                    "something outside the chip drives it");
++    object_property_add_str(soc, "pins", pins_get, NULL);
++    object_property_set_description(soc, "pins", "each port's IDR, A=hex to H=hex");
++    object_property_add_str(soc, "mco", mco_get, NULL);
++    object_property_set_description(soc, "mco", "the clock output: Hz, MCOSEL's source, PA8 af0 or not-af0");
++    object_property_add_str(soc, "adc", NULL, adc_set);
++    object_property_set_description(soc, "adc", "N=LEVEL: what ADC1's input N converts to, 0 to 4095");
++    sysbus_realize_and_unref(SYS_BUS_DEVICE(dev), &error_fatal);
++}
++
++static const TypeInfo io_info[] = {
++    { .name = TYPE_STM32L4_IO, .parent = TYPE_SYS_BUS_DEVICE, .instance_size = sizeof(Stm32l4Io),
++      .class_init = io_class_init },
++};
++
++DEFINE_TYPES(io_info)
 diff --git a/hw/arm/stm32l4x5_soc.c b/hw/arm/stm32l4x5_soc.c
-index 16e3505..4a43425 100644
+index 16e3505..862d665 100644
 --- a/hw/arm/stm32l4x5_soc.c
 +++ b/hw/arm/stm32l4x5_soc.c
 @@ -28,12 +28,14 @@
@@ -3160,7 +3765,7 @@ index 16e3505..4a43425 100644
              sysbus_connect_irq(busdev, i,
                                 qdev_get_gpio_in(armv7m, exti_irq[i]));
          }
-@@ -359,16 +356,25 @@ static void stm32l4x5_soc_realize(DeviceState *dev_soc, Error **errp)
+@@ -359,16 +356,35 @@ static void stm32l4x5_soc_realize(DeviceState *dev_soc, Error **errp)
                                                     EXTI_LPUART1_IRQ));
  
      /* APB1 BUS */
@@ -3171,17 +3776,27 @@ index 16e3505..4a43425 100644
 -    create_unimplemented_device("TIM6",      0x40001000, 0x400);
 -    create_unimplemented_device("TIM7",      0x40001400, 0x400);
 +    {
++        /* TIM1 on APB2 (RM0351 30), its update on IRQ 25 and its compares
++         * on 27; the rest on APB1. */
 +        static const struct { const char *clock; uint32_t base; unsigned bits, irq; } timers[] = {
++            { "tim1-out", 0x40012c00, 16, 25 },
 +            { "tim2-out", 0x40000000, 32, 28 }, { "tim3-out", 0x40000400, 16, 29 }, { "tim4-out", 0x40000800, 16, 30 },
 +            { "tim5-out", 0x40000c00, 32, 50 }, { "tim6-out", 0x40001000, 16, 54 }, { "tim7-out", 0x40001400, 16, 55 },
 +        };
++        DeviceState *made[ARRAY_SIZE(timers)];
 +
 +        for (unsigned k = 0; k < ARRAY_SIZE(timers); k++) {
-+            stm32_timer_create(system_memory, timers[k].base, timers[k].bits,
-+                               qdev_get_clock_out(DEVICE(&s->rcc), timers[k].clock),
-+                               qdev_get_gpio_in(armv7m, timers[k].irq));
++            made[k] = stm32_timer_create(system_memory, timers[k].base, timers[k].bits,
++                                         qdev_get_clock_out(DEVICE(&s->rcc), timers[k].clock),
++                                         qdev_get_gpio_in(armv7m, timers[k].irq));
 +        }
++        stm32_timer_cc_irq(made[0], qdev_get_gpio_in(armv7m, 27));
 +        stm32_iwdg_create(system_memory, 32000, &s->rcc.csr, BIT(29));
++        /* TIM1 to TIM5's inputs on the pins, the pins from outside, the
++         * clock output and ADC1 (on IRQ 18, ADC1_2's). */
++        stm32l4_io_create(OBJECT(dev_soc), system_memory, s->gpio, made, &s->rcc,
++                          qdev_get_clock_out(DEVICE(&s->rcc), "adc-out"),
++                          s->rcc.clock_muxes[RCC_CLOCK_MUX_HCLK].out, qdev_get_gpio_in(armv7m, 18));
 +    }
      /* RESERVED:    0x40001800, 0x1000 */
 -    create_unimplemented_device("RTC",       0x40002800, 0x400);
@@ -3194,7 +3809,7 @@ index 16e3505..4a43425 100644
      /* RESERVED:    0x40001800, 0x400 */
      create_unimplemented_device("SPI2",      0x40003800, 0x400);
      create_unimplemented_device("SPI3",      0x40003C00, 0x400);
-@@ -379,7 +385,6 @@ static void stm32l4x5_soc_realize(DeviceState *dev_soc, Error **errp)
+@@ -379,7 +395,6 @@ static void stm32l4x5_soc_realize(DeviceState *dev_soc, Error **errp)
      /* RESERVED:    0x40006000, 0x400 */
      create_unimplemented_device("CAN1",      0x40006400, 0x400);
      /* RESERVED:    0x40006800, 0x400 */
@@ -3202,7 +3817,15 @@ index 16e3505..4a43425 100644
      create_unimplemented_device("DAC1",      0x40007400, 0x400);
      create_unimplemented_device("OPAMP",     0x40007800, 0x400);
      create_unimplemented_device("LPTIM1",    0x40007C00, 0x400);
-@@ -415,7 +420,6 @@ static void stm32l4x5_soc_realize(DeviceState *dev_soc, Error **errp)
+@@ -396,7 +411,6 @@ static void stm32l4x5_soc_realize(DeviceState *dev_soc, Error **errp)
+     create_unimplemented_device("FIREWALL",  0x40011C00, 0x400);
+     /* RESERVED:    0x40012000, 0x800 */
+     create_unimplemented_device("SDMMC1",    0x40012800, 0x400);
+-    create_unimplemented_device("TIM1",      0x40012C00, 0x400);
+     create_unimplemented_device("SPI1",      0x40013000, 0x400);
+     create_unimplemented_device("TIM8",      0x40013400, 0x400);
+     /* RESERVED:    0x40013C00, 0x400 */
+@@ -415,7 +429,6 @@ static void stm32l4x5_soc_realize(DeviceState *dev_soc, Error **errp)
      create_unimplemented_device("DMA2",      0x40020400, 0x400);
      /* RESERVED:    0x40020800, 0x800 */
      /* RESERVED:    0x40021400, 0xC00 */
@@ -3210,11 +3833,12 @@ index 16e3505..4a43425 100644
      /* RESERVED:    0x40022400, 0xC00 */
      create_unimplemented_device("CRC",       0x40023000, 0x400);
      /* RESERVED:    0x40023400, 0x400 */
-@@ -425,7 +429,34 @@ static void stm32l4x5_soc_realize(DeviceState *dev_soc, Error **errp)
+@@ -425,8 +438,34 @@ static void stm32l4x5_soc_realize(DeviceState *dev_soc, Error **errp)
  
      /* AHB2 BUS */
      /* RESERVED:    0x48002000, 0x7FDBC00 */
 -    create_unimplemented_device("OTG_FS",    0x50000000, 0x40000);
+-    create_unimplemented_device("ADC",       0x50040000, 0x400);
 +    /* The unique device ID, 96 bits at 0x1FFF7590, and the flash size in
 +     * KB at 0x1FFF75E0 (RM0351 sections 49.1 and 49.2), read-only beside
 +     * the package register at 0x1FFF7500: fixed, as one chip's are, for
@@ -3243,9 +3867,9 @@ index 16e3505..4a43425 100644
 +        stm32l4_otg_fs_create(system_memory, qdev_get_gpio_in(gate, 1),
 +                              qdev_get_gpio_in(DEVICE(&s->exti), 17), &s->rcc.ahb2enr);
 +    }
-     create_unimplemented_device("ADC",       0x50040000, 0x400);
      /* RESERVED:    0x50040400, 0x20400 */
      create_unimplemented_device("RNG",       0x50060800, 0x400);
+ 
 diff --git a/hw/arm/stm32vldiscovery.c b/hw/arm/stm32vldiscovery.c
 index cc41935..1820911 100644
 --- a/hw/arm/stm32vldiscovery.c
@@ -7047,6 +7671,20 @@ index 5e25782..7b7c67a 100644
  }
  
  static Property esp32_gpio_properties[] = {
+diff --git a/hw/gpio/stm32l4x5_gpio.c b/hw/gpio/stm32l4x5_gpio.c
+index 30d8d6c..f7d7bb1 100644
+--- a/hw/gpio/stm32l4x5_gpio.c
++++ b/hw/gpio/stm32l4x5_gpio.c
+@@ -191,6 +191,9 @@ static void update_gpio_idr(Stm32l4x5GpioState *s)
+             } else if (new_pin_state < old_pin_state) {
+                 qemu_irq_lower(s->pin[i]);
+             }
++            if (new_pin_state != old_pin_state && s->watch) {
++                s->watch(s->watch_opaque, s, i, new_pin_state);
++            }
+         }
+     }
+ }
 diff --git a/hw/i2c/esp_i2c_v2.c b/hw/i2c/esp_i2c_v2.c
 new file mode 100644
 index 0000000..e76982a
@@ -19494,10 +20132,53 @@ index dc9ff35..a5eb9f5 100644
    ))
    system_ss.add(when: [gcrypt, 'CONFIG_RISCV_ESP32H2'], if_true: files(
 diff --git a/hw/misc/stm32l4x5_rcc.c b/hw/misc/stm32l4x5_rcc.c
-index 59d428f..96bb08c 100644
+index 59d428f..0e32a80 100644
 --- a/hw/misc/stm32l4x5_rcc.c
 +++ b/hw/misc/stm32l4x5_rcc.c
-@@ -1213,7 +1213,8 @@ static void stm32l4x5_rcc_write(void *opaque, hwaddr addr,
+@@ -466,6 +466,15 @@ static void rcc_update_cr_register(Stm32l4x5RccState *s, uint32_t previous_value
+     val = FIELD_EX32(s->cr, CR, HSEON);
+     if (FIELD_EX32(s->cfgr, CFGR, SWS) != 0b10 &&
+         current_pll_src != RCC_CLOCK_MUX_SRC_HSE) {
++        /* hull: a board with no crystal fitted (hse_frequency 0) never
++         * has its HSE ready. */
++        if (val && !s->hse_frequency) {
++            if (!(previous_value & R_CR_HSEON_MASK)) {
++                qemu_log_mask(LOG_GUEST_ERROR, "%s: HSEON with no crystal on the board: HSERDY stays 0\n",
++                              __func__);
++            }
++            val = 0;
++        }
+         s->cr = (s->cr & ~R_CR_HSERDY_MASK) |
+                 (val << R_CR_HSERDY_SHIFT);
+         if (val) {
+@@ -535,6 +544,26 @@ static void rcc_update_cr_register(Stm32l4x5RccState *s, uint32_t previous_value
+             clock_update(s->msi_rc, 0);
+         }
+     }
++
++    /*
++     * hull: the main PLL locks only where its input over M is 4 to 16 MHz
++     * and its VCO 64 to 344 MHz (RM0351 6.2.5, the data sheet's PLL
++     * characteristics); out of them PLLRDY stays 0 and its outputs are off.
++     * Judged here, after the oscillators, as one turned on in the same write
++     * feeds it.
++     */
++    if (FIELD_EX32(s->cr, CR, PLLON) && FIELD_EX32(s->cfgr, CFGR, SWS) != 0b11) {
++        const uint64_t in = clock_get_hz(s->clock_muxes[RCC_CLOCK_MUX_PLL_INPUT].out);
++        const uint64_t vco = in * FIELD_EX32(s->pllcfgr, PLLCFGR, PLLN);
++        const bool locks = in >= 4000000 && in <= 16000000 && vco >= 64000000 && vco <= 344000000;
++
++        if (!locks && !(previous_value & R_CR_PLLON_MASK)) {
++            qemu_log_mask(LOG_GUEST_ERROR, "%s: the PLL's input %" PRIu64 " Hz over M and VCO %" PRIu64
++                          " Hz are not 4-16 MHz and 64-344 MHz: PLLRDY stays 0\n", __func__, in, vco);
++        }
++        pll_set_enable(&s->plls[RCC_PLL_PLL], locks);
++        s->cr = (s->cr & ~R_CR_PLLRDY_MASK) | ((uint32_t) locks << R_CR_PLLRDY_SHIFT);
++    }
+     rcc_update_irq(s);
+ }
+ 
+@@ -1213,7 +1242,8 @@ static void stm32l4x5_rcc_write(void *opaque, hwaddr addr,
          rcc_update_bdcr(s);
          break;
      case A_CSR:
@@ -19507,6 +20188,18 @@ index 59d428f..96bb08c 100644
          rcc_update_csr(s);
          break;
      default:
+@@ -1388,8 +1418,9 @@ static void stm32l4x5_rcc_realize(DeviceState *dev, Error **errp)
+     Stm32l4x5RccState *s = STM32L4X5_RCC(dev);
+     size_t i;
+ 
+-    if (s->hse_frequency <  4000000ULL ||
+-        s->hse_frequency > 48000000ULL) {
++    /* hull: 0 for no crystal fitted, which B-L475E-IOT01A has none of. */
++    if (s->hse_frequency && (s->hse_frequency <  4000000ULL ||
++        s->hse_frequency > 48000000ULL)) {
+             error_setg(errp,
+                 "HSE frequency is outside of the allowed [4-48]Mhz range: %" PRIx64 "",
+                 s->hse_frequency);
 diff --git a/hw/misc/sx126x.c b/hw/misc/sx126x.c
 new file mode 100644
 index 0000000..e55895f
@@ -27146,15 +27839,17 @@ index 0000000..12b01ea
 +void stm32_flash_create(MemoryRegion *system, uint32_t size, bool l4, qemu_irq irq, qemu_irq nmi);
 diff --git a/include/hw/arm/stm32_parts.h b/include/hw/arm/stm32_parts.h
 new file mode 100644
-index 0000000..f4ea77a
+index 0000000..fc7df32
 --- /dev/null
 +++ b/include/hw/arm/stm32_parts.h
-@@ -0,0 +1,46 @@
+@@ -0,0 +1,69 @@
 +/*
 + * stm32_parts.h -- what qemu's STM32F100 and STM32L4x5 leave out and a
 + * firmware waits for, for hull: the general and basic timers, the independent
-+ * watchdog, and the F100's clocks (hw/arm/stm32_parts.c); and the F100's I2C,
-+ * GPIO and AFIO (hw/arm/stm32f1_i2c.c).
++ * watchdog, and the F100's clocks (hw/arm/stm32_parts.c); the F100's I2C,
++ * GPIO and AFIO (hw/arm/stm32f1_i2c.c); and the L4's pins as the timers'
++ * inputs, driven and read from outside, its clock output and its ADC1
++ * (hw/arm/stm32l4_io.c).
 + *
 + * This code is licensed under the GPL version 2 or later, as QEMU's is.
 + */
@@ -27166,7 +27861,15 @@ index 0000000..f4ea77a
 +#include "hw/timer/armv7m_systick.h"
 +
 +/* A timer of `bits` at `base`, counting `clock`, 0 Hz of which stands still. */
-+void stm32_timer_create(MemoryRegion *system, hwaddr base, unsigned bits, Clock *clock, qemu_irq irq);
++DeviceState *stm32_timer_create(MemoryRegion *system, hwaddr base, unsigned bits, Clock *clock, qemu_irq irq);
++
++/* The compares' flags on an interrupt of their own, `irq` then the update's
++ * alone: an advanced timer's (TIM1's CC and UP). */
++void stm32_timer_cc_irq(DeviceState *timer, qemu_irq cc);
++
++/* An edge on the pin of channel 1 (`channel` 0) or 2 (1), now at `level`,
++ * the other channel's pin at `other`: counted in an encoder mode. */
++void stm32_timer_input(DeviceState *timer, unsigned channel, bool level, bool other);
 +
 +/* The watchdog at 0x40003000, on an oscillator of `hz`; a reset by it sets
 + * `flag` in the register `csr`, once whatever else is reset. */
@@ -27196,6 +27899,19 @@ index 0000000..f4ea77a
 + * kept, a shutdown's end a brown-out reset's in the RCC's `csr`. */
 +void stm32l4_rtc_pwr_create(MemoryRegion *system, qemu_irq alarm, qemu_irq wakeup, MemoryRegion *sram1,
 +                            MemoryRegion *sram2, uint32_t *csr, SysTickState *systick);
++
++/* The L4's (hw/arm/stm32l4_io.c): the pins of `gpio`, ports A to H, as the
++ * inputs of `timer`, TIM1 to TIM5 at 0 to 4, in an encoder mode; on `soc`
++ * the properties "drive" (PC13=0, =1, or = for nothing driving it), "pins"
++ * (each port's IDR), "mco" (the clock output on PA8, Hz and source, by
++ * `rcc`) and "adc" (N=LEVEL, ADC1's input N); and ADC1 at 0x50040000, its
++ * common registers at 0x50040300, `adc_clock` the RCC's ADC clock, `hclk`
++ * the bus's, `irq` its interrupt. */
++struct Stm32l4x5GpioState;
++struct Stm32l4x5RccState;
++void stm32l4_io_create(Object *soc, MemoryRegion *system, struct Stm32l4x5GpioState *gpio,
++                       DeviceState *const *timer, struct Stm32l4x5RccState *rcc, Clock *adc_clock,
++                       Clock *hclk, qemu_irq irq);
 diff --git a/include/hw/block/flash_busy.h b/include/hw/block/flash_busy.h
 new file mode 100644
 index 0000000..86c9d4c
@@ -27614,6 +28330,22 @@ index 39d8733..1b23c6f 100644
  typedef struct Esp32GpioClass {
      SysBusDeviceClass parent_class;
  } Esp32GpioClass;
+diff --git a/include/hw/gpio/stm32l4x5_gpio.h b/include/hw/gpio/stm32l4x5_gpio.h
+index 878bd19..eddfeab 100644
+--- a/include/hw/gpio/stm32l4x5_gpio.h
++++ b/include/hw/gpio/stm32l4x5_gpio.h
+@@ -66,6 +66,11 @@ struct Stm32l4x5GpioState {
+     char *name;
+     Clock *clk;
+     qemu_irq pin[GPIO_NUM_PINS];
++
++    /* Told of each pin whose IDR changed, after the change (hull's: the
++     * timers' inputs, hw/arm/stm32l4_io.c); NULL for nothing. */
++    void (*watch)(void *opaque, Stm32l4x5GpioState *s, unsigned pin, bool level);
++    void *watch_opaque;
+ };
+ 
+ #endif
 diff --git a/include/hw/i2c/esp_i2c_v2.h b/include/hw/i2c/esp_i2c_v2.h
 new file mode 100644
 index 0000000..a708f0d

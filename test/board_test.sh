@@ -420,6 +420,102 @@ $out"
 	done
 }
 
+# encoders: an STM32L475's TIM1 and TIM3 as quadrature encoders
+# (test/board/encoder_l4.c), turned by `hull exec ID -- pin`, both ways past
+# their wraps; its button PC13 pressed and read; ADC1's IN1 set by `adc`;
+# and the 40 MHz its PLL puts out on PA8, read by `mco`, from HSI16 and,
+# under (hse 8000000), from the crystal, a VCO out of range refused.
+encoders() {
+	cp "${FLASH_FW:?}/encoder_l4.elf" "$root/encoder.fw"
+	printf '(machine (source "image:./encoder.fw") (backend pc) (hostname "enc") (tuning (pc (machine b-l475e-iot01a))))\n' > "$root/enc.conf"
+	printf '(machine (source "image:./encoder.fw") (backend pc) (hostname "ench") (tuning (pc (machine b-l475e-iot01a) (hse 8000000))))\n' > "$root/ench.conf"
+	runners=
+	for one in enc ench; do
+		(cd "$root" && XDG_RUNTIME_DIR=$root/run-lora HULL_ESP_LORA_QEMU=$LORA_QEMU \
+			exec timeout -k 2 120 "$hull" run -f "$root/$one.conf" > "$root/$one.out" 2>&1) &
+		runners="$runners $!"
+	done
+	tries=0
+	until { grep -aq '^adc ' "$root/enc.out" && grep -aq '^adc ' "$root/ench.out"; } 2> /dev/null || [ "$tries" -ge 80 ]; do
+		tries=$((tries + 1))
+		sleep 0.5
+	done
+	said=
+	# Each line a command and, after the bar, the line the firmware must
+	# then say, or the answer the command must have where it starts with
+	# "= ".
+	while IFS='|' read -r line want; do
+		[ -n "$line" ] || continue
+		# shellcheck disable=SC2086 # the line's words are the command's
+		got=$(XDG_RUNTIME_DIR=$root/run-lora timeout 30 "$hull" exec enc -- $line < /dev/null 2>&1)
+		said="$said
+$line -> $got"
+		case $want in
+		'') continue ;;
+		'= '*)
+			[ "$got" = "${want#= }" ] || { said="$said   (wanted ${want#= })"; break; } ;;
+		*)
+			tries=0
+			until tr -d '\r' < "$root/enc.out" | grep -aqx "$want" || [ "$tries" -ge 40 ]; do
+				tries=$((tries + 1))
+				sleep 0.25
+			done
+			tr -d '\r' < "$root/enc.out" | grep -aqx "$want" || { said="$said   (no \`$want' from the firmware)"; break; } ;;
+		esac
+	done <<'LINES'
+mco|= mco 40000000 Hz pll
+pin PE9 1|
+pin PE11 1|
+pin PE9 0|
+pin PE11 0|tim1 00000004
+pin PE11 1|
+pin PE9 1|
+pin PE11 0|
+pin PE9 0|
+pin PE11 1|
+pin PE9 1|
+pin PE11 0|
+pin PE9 0|tim1 0011fffc
+pin PC6 1|
+pin PC7 1|
+pin PC6 0|
+pin PC7 0|tim3 00110062
+pin PC7 1|
+pin PC6 1|
+pin PC7 0|
+pin PC6 0|
+pin PC7 1|
+pin PC6 1|
+pin PC7 0|
+pin PC6 0|tim3 00100002
+pin PC13 0|button 00000000
+pin PC13|= PC13=0
+pin PC13 off|button 00000001
+pin PC13|= PC13=1
+adc 1 1234|adc 000004d2
+LINES
+	mco=$(XDG_RUNTIME_DIR=$root/run-lora timeout 30 "$hull" exec ench -- mco < /dev/null 2>&1)
+	for one in enc ench; do
+		XDG_RUNTIME_DIR=$root/run-lora timeout 30 "$hull" stop "$one" > /dev/null 2>&1
+	done
+	wait $runners
+	out=$(tr -d '\r' < "$root/enc.out")
+	cases=$((cases + 1))
+	for line in 'hse 00000000' 'badpll 00000000' 'pll 00000001'; do
+		printf '%s\n' "$out" | grep -qx "$line" || { fail "an L475 with no HSE: no \`$line'" "$out"; break; }
+	done
+	cases=$((cases + 1))
+	printf '%s\n' "$said" | grep -q '^adc 1 1234 -> $' && ! printf '%s\n' "$said" | grep -q '(wanted\|(no `' ||
+		fail "an L475's encoders, button and ADC by \`pin' and \`adc'" "$said
+$out"
+	cases=$((cases + 1))
+	out=$(tr -d '\r' < "$root/ench.out")
+	{ printf '%s\n' "$out" | grep -qx 'hse 00000001' && printf '%s\n' "$out" | grep -qx 'pll 00000001' &&
+	  [ "$mco" = 'mco 40000000 Hz pll' ]; } ||
+		fail "an L475's PLL on its 8 MHz HSE at 40 MHz on PA8" "mco -> $mco
+$out"
+}
+
 # stm32 MACHINE CHIP: its own flash worked by test/board/flash_stm32.c for CHIP,
 # f1 or l4, which marks a page at each of three starts; the power cut in the
 # program of a mark; and the same firmware put there by its serial loader.
@@ -2162,6 +2258,8 @@ for parts in 'arduino-uno) (i2c (device (type sht31))|is of a board with an ESP3
 	'esp32c3) (slow_clock 20|50 to 200, a percentage' \
 	'esp32c3) (wifi (ssid "n") (rekey 5)|is how many seconds, a day.s at most' \
 	'arduino-uno) (boot0 true|is of an STM32VLDISCOVERY or B-L475E-IOT01A' \
+	'stm32vldiscovery) (hse 8000000|is a crystal on a B-L475E-IOT01A.s HSE' \
+	'b-l475e-iot01a) (hse 1000000|4000000 to 48000000 Hz' \
 	'pc) (stop (byte 4) (says "x")|is a board.s; a PC.s stop presses its power button' \
 	'arduino-uno) (stop (byte 256) (says "x")|N 0 to 255' \
 	'netduino2) (power_cut 3|is of an ESP32'; do
@@ -2355,6 +2453,7 @@ if [ -n "${FLASH_FW:-}" ] && [ -x "$(dirname "${LORA_QEMU:-/none/none}")/qemu-sy
 	lowpower standby
 	lowpower shutdown
 	usb_device b-l475e-iot01a "$FLASH_FW/usb_l4.elf" usbl4 'uid 1f'
+	encoders
 else
 	printf 'board: no STM32 flash tried: no clang and lld, or no qemu-system-aarch64 of make esp-qemu-lora\n'
 fi

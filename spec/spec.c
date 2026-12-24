@@ -1007,6 +1007,8 @@ static const key pc_keys[] = {
 	/* (usb host): a scripted host on a board's USB, `hull exec ID -- usb`. */
 	{ .name = "usb",     .type = CHOICE, .choices = usb_values },
 	{ .name = "slow_clock", .type = COUNT },
+	/* (hse N): a B-L475E-IOT01A's HSE crystal, in Hz. */
+	{ .name = "hse",     .type = COUNT },
 	{ .name = "efuse",   .type = STRING, .value = nonempty },
 };
 static const schema pc = TABLE(pc_keys);

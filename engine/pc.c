@@ -279,6 +279,7 @@ struct hull_machine {
 	 * the line its first UART is in the middle of, too long at LINE_KEPT. */
 	char           *kernel;         /* an image: that is a program and no disk, or NULL */
 	long            slow_clock;     /* a chip's slow oscillator, percent of its nominal rate, or 0 */
+	long            hse;            /* (hse N): a B-L475E-IOT01A's HSE crystal in Hz, or 0 for none */
 	char           *efuse;          /* (efuse FILE): what an Espressif chip has burned, or NULL */
 	int             boot0;          /* (boot0 true): an STM32 starts in its serial loader */
 	int             usb_host;       /* (usb host): a scripted host on a board's DWC2 USB OTG */
@@ -1179,9 +1180,9 @@ static int prepare_state(hull_machine *m)
 		         "SX1276: the hull-esp-qemu package, or `make esp-qemu-lora install-esp-qemu` in hull's source\n");
 		return -1;
 	}
-	if ((m->i2c_count > 0u || m->boot0 || m->usb_host || m->slow_clock != 0 || m->efuse != NULL || m->power_cut > 0 || m->flash_faults[0] != '\0' || m->supply[0] != '\0') && b != NULL &&
+	if ((m->i2c_count > 0u || m->boot0 || m->hse != 0 || m->usb_host || m->slow_clock != 0 || m->efuse != NULL || m->power_cut > 0 || m->flash_faults[0] != '\0' || m->supply[0] != '\0') && b != NULL &&
 	    esp_own_emulator(b, from, sizeof from) != 0) {
-		snprintf(m->why, sizeof m->why, "(i2c ...), (boot0 true), (usb host), (slow_clock N), (efuse FILE) and (power_cut N) need hull's own build of Espressif's "
+		snprintf(m->why, sizeof m->why, "(i2c ...), (boot0 true), (hse N), (usb host), (slow_clock N), (efuse FILE) and (power_cut N) need hull's own build of Espressif's "
 		         "qemu: "
 		         "the hull-esp-qemu package, or `make esp-qemu-lora install-esp-qemu` in hull's source\n");
 		return -1;
@@ -2561,6 +2562,14 @@ static const char *read_plan(hull_machine *m, const hull_sexpr_doc *doc,
 						return "(slow_clock N) is 50 to 200, a percentage of the oscillator's nominal rate";
 				}
 				{
+					char *crystal = hull_access_value(doc, &pc, "hse");
+
+					m->hse = crystal != NULL ? strtol(crystal, NULL, 10) : 0;
+					free(crystal);
+					if (crystal != NULL && (m->hse < 4000000L || m->hse > 48000000L))
+						return "(hse N) is the crystal on the board's HSE, 4000000 to 48000000 Hz";
+				}
+				{
 					hull_sexpr_form stop;
 
 					if (hull_access_find(doc, &pc, "stop", &stop)) {
@@ -2700,6 +2709,8 @@ static const char *read_plan(hull_machine *m, const hull_sexpr_doc *doc,
 			return "(efuse FILE) is what an ESP32, C3, C6 or S3 has burned";
 		if (m->boot0 && !is_stm32_flash(b))
 			return "(boot0 true) is of an STM32VLDISCOVERY or B-L475E-IOT01A, whose serial loader hull has";
+		if (m->hse != 0 && (b == NULL || strcmp(b->name, "b-l475e-iot01a") != 0))
+			return "(hse N) is a crystal on a B-L475E-IOT01A's HSE, which comes with none";
 		if (m->usb_host && (b == NULL || (strcmp(b->name, "b-l475e-iot01a") != 0 &&
 		                                  (b->chip == NULL || strcmp(b->chip, "esp32s3") != 0))))
 			return "(usb host) is a host on the USB OTG of a B-L475E-IOT01A or an ESP32-S3 board, the DWC2 "
@@ -2924,6 +2935,7 @@ static void exec_board(const hull_machine *m, const board *b)
 	char  icount[24];
 	char  cut[40];
 	char  slow[40];
+	char  crystal[40];
 	char  rekey[80];
 	char  faults[1200];
 	char  supply[100];
@@ -3091,6 +3103,11 @@ static void exec_board(const hull_machine *m, const board *b)
 	if (m->boot0) {
 		argv[n++] = "-machine";
 		argv[n++] = "boot0=on";
+	}
+	if (m->hse != 0) {
+		snprintf(crystal, sizeof crystal, "hse=%ld", m->hse);
+		argv[n++] = "-machine";
+		argv[n++] = crystal;
 	}
 	/* The scripted USB host: lines on a socket qemu inherits, read by the
 	 * DWC2 core of hull's build (hw/misc/dwc2_otg.c in engine/esp-lora.patch). */
@@ -6290,9 +6307,26 @@ static hull_status drive_adc(hull_machine *m, char *const *words, hull_error *er
 		         "\"/machine/soc\",\"property\":\"adc\",\"value\":\"%lu\"}}\n", value);
 		return (wrong = qmp(m, command)) == NULL ? HULL_OK : fail(error, HULL_ERR_RUNTIME, wrong);
 	}
+	/* A B-L475E-IOT01A's ADC1, inputs 0 to 18 (hw/arm/stm32l4_io.c). */
+	if (b != NULL && strcmp(b->name, "b-l475e-iot01a") == 0) {
+		unsigned long channel = input != NULL ? strtoul(input, &stop, 10) : 99u;
+
+		if (input == NULL || stop == input || *stop != '\0' || channel > 18u || level == NULL ||
+		    (value = strtoul(level, &stop, 10)) > 4095u || stop == level || *stop != '\0' || words[2] != NULL)
+			return fail(error, HULL_ERR_RUNTIME, "`adc N LEVEL`: an STM32L4's ADC1 input N, 0 to 18 (IN1 "
+			            "is PC0), and what it converts to at 12 bits, 0 to 4095");
+		snprintf(command, sizeof command, "{\"execute\":\"qom-set\",\"arguments\":{\"path\":"
+		         "\"/machine/soc\",\"property\":\"adc\",\"value\":\"%lu=%lu\"}}\n", channel, value);
+		if ((wrong = qmp(m, command)) != NULL)
+			return fail(error, HULL_ERR_RUNTIME, strstr(wrong, "adc") != NULL && strstr(wrong, "N=LEVEL") == NULL ?
+			            "an STM32L4's ADC is in hull's newer build of qemu alone: "
+			            "`make esp-qemu-lora install-esp-qemu` in hull's source" : wrong);
+		return HULL_OK;
+	}
 	if (!is_esp(b) || (strcmp(b->chip, "esp32") != 0 && strcmp(b->chip, "esp32c3") != 0 &&
 	                   strcmp(b->chip, "esp32c6") != 0 && strcmp(b->chip, "esp32s3") != 0))
-		return fail(error, HULL_ERR_UNSUPPORTED, "`adc` is an ESP32's, C3's, C6's or S3's, or an ESP8266's");
+		return fail(error, HULL_ERR_UNSUPPORTED, "`adc` is an ESP32's, C3's, C6's or S3's, an ESP8266's, or a "
+		            "B-L475E-IOT01A's");
 	/* An ESP32's ADC1 has eight inputs, GPIO36 to 39 and 32 to 35. */
 	if (strcmp(b->chip, "esp32") == 0 && (input == NULL || strtoul(input, NULL, 10) > 7u))
 		return fail(error, HULL_ERR_RUNTIME, "`adc N ...`: an ESP32's ADC1 input N, 0 to 7 (GPIO36 to 39, "
@@ -6437,11 +6471,57 @@ static hull_status drive_pin(hull_machine *m, const char *pin, const char *level
 		         (unsigned)(strtoull(said, NULL, 10) >> number & 1u));
 		return HULL_OK;
 	}
+	/* A B-L475E-IOT01A's pins by port and number, PA0 to PH15, through
+	 * hull's build (hw/arm/stm32l4_io.c); `pin PXN` alone says what its
+	 * IDR reads. */
+	if (b != NULL && strcmp(b->name, "b-l475e-iot01a") == 0) {
+		char         said[160];
+		unsigned     port = pin != NULL && strlen(pin) >= 3u ? (unsigned)(toupper((unsigned char)pin[1]) - 'A') : 99u;
+		unsigned long bit = pin != NULL && strlen(pin) >= 3u ? strtoul(pin + 2, &end, 10) : 99u;
+		const char  *at;
+		int          good;
+
+		if (pin == NULL || (pin[0] != 'P' && pin[0] != 'p') || port > 7u || end == pin + 2 || *end != '\0' ||
+		    bit > 15u ||
+		    (level != NULL && strcmp(level, "0") != 0 && strcmp(level, "1") != 0 && strcmp(level, "off") != 0))
+			return fail(error, HULL_ERR_RUNTIME, "`pin PXN 0`, `pin PXN 1`, or `pin PXN off` for nothing "
+			            "driving it, and `pin PXN` for what it reads; X a port A to H, N 0 to 15: PC13 "
+			            "is the blue button");
+		if (level != NULL) {
+			snprintf(command, sizeof command, "{\"execute\":\"qom-set\",\"arguments\":{\"path\":"
+			         "\"/machine/soc\",\"property\":\"drive\",\"value\":\"P%c%lu=%s\"}}\n", 'A' + port,
+			         bit, strcmp(level, "off") == 0 ? "" : level);
+			if ((wrong = qmp(m, command)) != NULL)
+				return fail(error, HULL_ERR_RUNTIME, strstr(wrong, "drive") != NULL &&
+				            strstr(wrong, "PXN") == NULL && strstr(wrong, "push-pull") == NULL ?
+				            "an STM32L4's pins are driven on hull's newer build of qemu alone: "
+				            "`make esp-qemu-lora install-esp-qemu` in hull's source" : wrong);
+			snprintf(said, sizeof said, "a B-L475E-IOT01A's P%c%lu %s by `pin`", 'A' + port, bit,
+			         strcmp(level, "off") == 0 ? "let go" : strcmp(level, "1") == 0 ? "driven high" : "driven low");
+			host->log(m->core, 6, said);
+			return HULL_OK;
+		}
+		snprintf(command, sizeof command, "{\"execute\":\"qom-get\",\"arguments\":{\"path\":"
+		         "\"/machine/soc\",\"property\":\"pins\"}}\n");
+		pthread_mutex_lock(&m->monitor_lock);
+		good = monitor_say(m, "{\"execute\":\"query-status\"}\n", m->monitor_why,
+		                   sizeof m->monitor_why) == NULL &&
+		       send(m->monitor, command, strlen(command), MSG_NOSIGNAL) == (ssize_t)strlen(command) &&
+		       monitor_answer_for(m, m->monitor_why, sizeof m->monitor_why, 5000L, said, sizeof said) == 1;
+		pthread_mutex_unlock(&m->monitor_lock);
+		snprintf(command, sizeof command, "%c=", 'A' + port);
+		if (!good || (at = strstr(said, command)) == NULL)
+			return fail(error, HULL_ERR_RUNTIME, "an STM32L4's pins are read on hull's newer build of qemu "
+			            "alone: `make esp-qemu-lora install-esp-qemu` in hull's source");
+		snprintf(told, cap, "P%c%lu=%u\n", 'A' + port, bit,
+		         (unsigned)(strtoul(at + 2, NULL, 16) >> bit & 1u));
+		return HULL_OK;
+	}
 	if (!is_esp(b) || (strcmp(b->chip, "esp32") != 0 && strcmp(b->chip, "esp32c3") != 0 &&
 	                   strcmp(b->chip, "esp32c6") != 0 && strcmp(b->chip, "esp32s3") != 0 &&
 	                   strcmp(b->chip, "esp8266") != 0))
 		return fail(error, HULL_ERR_UNSUPPORTED, "`pin` is an ESP32's, C3's, C6's or S3's, an ESP8266's, "
-		            "or an MT7628's");
+		            "a B-L475E-IOT01A's or an MT7628's");
 	if (pin == NULL || level == NULL || end == pin || *end != '\0' || number > 39u ||
 	    (strcmp(level, "0") != 0 && strcmp(level, "1") != 0 && strcmp(level, "off") != 0))
 		return fail(error, HULL_ERR_RUNTIME, "`pin N 0`, `pin N 1`, or `pin N off` for nothing "
@@ -6455,6 +6535,36 @@ static hull_status drive_pin(hull_machine *m, const char *pin, const char *level
 		return fail(error, HULL_ERR_RUNTIME, strstr(wrong, "drive") != NULL ?
 		            "pins are driven on hull's own build of Espressif's qemu alone: "
 		            "`make esp-qemu-lora install-esp-qemu` in hull's source" : wrong);
+	return HULL_OK;
+}
+
+/* `mco`: what a B-L475E-IOT01A puts out on PA8 (RCC_CFGR's MCOSEL over
+ * MCOPRE, hw/arm/stm32l4_io.c): "mco HZ SOURCE", HZ 0 where PA8 is not on
+ * AF0 or the source is off, and "(PA8 not on AF0)" where it is not. */
+static hull_status read_mco(hull_machine *m, const char *extra, char *told, size_t cap, hull_error *error)
+{
+	const board  *b = board_named(m->machine_type);
+	const char   *command = "{\"execute\":\"qom-get\",\"arguments\":{\"path\":\"/machine/soc\","
+	                        "\"property\":\"mco\"}}\n";
+	char          said[96] = "";
+	char          source[16] = "";
+	char          pin[16] = "";
+	unsigned long hz = 0u;
+	int           good;
+
+	if (b == NULL || strcmp(b->name, "b-l475e-iot01a") != 0)
+		return fail(error, HULL_ERR_UNSUPPORTED, "`mco` is a B-L475E-IOT01A's clock output on PA8");
+	if (extra != NULL)
+		return fail(error, HULL_ERR_RUNTIME, "`mco` takes nothing: it says the rate on PA8 and its source");
+	pthread_mutex_lock(&m->monitor_lock);
+	good = monitor_say(m, "{\"execute\":\"query-status\"}\n", m->monitor_why, sizeof m->monitor_why) == NULL &&
+	       send(m->monitor, command, strlen(command), MSG_NOSIGNAL) == (ssize_t)strlen(command) &&
+	       monitor_answer_for(m, m->monitor_why, sizeof m->monitor_why, 5000L, said, sizeof said) == 1;
+	pthread_mutex_unlock(&m->monitor_lock);
+	if (!good || sscanf(said, "%lu %15s %15s", &hz, source, pin) != 3)
+		return fail(error, HULL_ERR_RUNTIME, "an STM32L4's clock output is read on hull's newer build of qemu "
+		            "alone: `make esp-qemu-lora install-esp-qemu` in hull's source");
+	snprintf(told, cap, "mco %lu Hz %s%s\n", hz, source, strcmp(pin, "af0") == 0 ? "" : " (PA8 not on AF0)");
 	return HULL_OK;
 }
 
@@ -6663,6 +6773,15 @@ static hull_status pc_exec(hull_core *core, hull_machine *m, hull_buf spec, hull
 		for (unsigned i = 0u; i < count; i++)
 			free(words[i]);
 		return done == HULL_OK ? said_stream(core, m, said, out, error) : done;
+	}
+	/* `mco`: a B-L475E-IOT01A's clock output on PA8, its rate and source. */
+	if (words[0] != NULL && strcmp(words[0], "mco") == 0) {
+		char        told[160] = "";
+		hull_status done = read_mco(m, words[1], told, sizeof told, error);
+
+		for (unsigned i = 0u; i < count; i++)
+			free(words[i]);
+		return done == HULL_OK ? said_stream(core, m, told, out, error) : done;
 	}
 	/* `pin N 0`, `1` or `off`: an ESP32's pin as a button or a sensor on the
 	 * board would drive it, which is also what wakes it from sleep. */
@@ -7123,6 +7242,9 @@ static hull_cap_entry entries[] = {
 	  "on its bus driven a line at a time by `hull exec ID -- usb`: reset, SETUP, IN and OUT tokens, VBUS, "
 	  "suspend and resume, each answered with what the device did; SOFs each 1 ms; not a host's own USB "
 	  "stack", NULL },
+	{ "pc.hse",         HULL_SUP_EMULATED,
+	  "a crystal of that many Hz on a B-L475E-IOT01A's HSE, which comes with none: HSEON makes HSERDY and the "
+	  "clock, from which the main PLL can lock; without it HSERDY stays 0", NULL },
 	{ "pc.boot0",       HULL_SUP_EMULATED,
 	  "an STM32's BOOT0 pin on: it starts in a serial loader that speaks ST's AN3155 on its USART1 and works its "
 	  "flash by its controller; written from that note, not ST's own", NULL },
