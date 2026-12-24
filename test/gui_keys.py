@@ -4,7 +4,7 @@
 #   python3 -I gui_keys.py GUI HULL WORKDIR OUT KEY... [-- FILE...]
 #
 # Each KEY is a Python bytes literal, sent three seconds after the last
-# (four after the start), and the screen's text with its escapes taken out
+# (the first once the window has drawn and settled), and the screen's text with its escapes taken out
 # is written to OUT at the end. That text is the stream the window wrote,
 # not the screen: a cell the terminal already shows is not written again,
 # so a word can come out with letters missing. The run ends with Ctrl+L,
@@ -58,7 +58,22 @@ def pump(seconds):
 		screen += data
 
 
-pump(4)
+def drawn():
+	return b'Machine' in re.sub(rb'\x1b\[[0-9;?]*[ -/]*[@-~]', b'', screen)
+
+
+# The window up before the first key: its menu bar drawn, then a second
+# with nothing new -- its machine list read from the core -- or 30 s.
+# A fixed four seconds lost the first keys on a host at load 100, where
+# the window was not yet reading them (check-gui, 2026-12-24).
+start = time.time()
+while time.time() - start < 30 and not drawn():
+	pump(0.2)
+while time.time() - start < 30:
+	before = len(screen)
+	pump(1)
+	if len(screen) == before:
+		break
 for key in keys:
 	os.write(fd, key)
 	pump(3)
