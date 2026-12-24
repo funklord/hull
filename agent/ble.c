@@ -10,11 +10,11 @@
  * makes as it brings hci0 up, then advertising, scanning and connections.
  *
  * On the air, an advertiser sends its advert each interval as a frame of
- * kind 3, its data and scan response together; a scanner hears it at the
+ * kind 5, its data and scan response together; a scanner hears it at the
  * signal the core's table gives for the advertiser's machine and reports
  * it, with its scan response where the scan is active, unless that is below
  * HULL_AIR_FLOOR. A connection is the central's CONNECT to an advertiser it
- * hears, answered by the advertiser's ACCEPT (kind 4 frames), then each
+ * hears, answered by the advertiser's ACCEPT (kind 6 frames), then each
  * side's data and a keep-alive every KEEPALIVE_MS; a side that hears
  * nothing of the other above the floor for the supervision timeout drops
  * the link with Connection Timeout (0x08), so a machine walked out of range
@@ -65,7 +65,7 @@
 #define LE_MTU         251u
 #define LE_PACKETS     8u
 
-/* Link operations, a kind 4 frame's byte after its kind. */
+/* Link operations, a kind 6 frame's byte after its kind. */
 enum {
 	LINK_CONNECT = 1,
 	LINK_ACCEPT = 2,

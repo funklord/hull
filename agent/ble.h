@@ -12,8 +12,8 @@
 #include <stddef.h>
 
 /* The kinds of an air frame (air.h has 1 and 2) that Bluetooth adds. */
-#define HULL_AIR_ADVERT 3u  /* an advertiser's: its PDU type, address, data and scan response */
-#define HULL_AIR_LINK   4u  /* a connection's: an operation, the NIC it is to, what it carries */
+#define HULL_AIR_ADVERT 5u  /* an advertiser's: its PDU type, address, data and scan response */
+#define HULL_AIR_LINK   6u  /* a connection's: an operation, the NIC it is to, what it carries */
 
 /*
  * A controller behind /dev/vhci, its public address from `nic`'s, the NIC
