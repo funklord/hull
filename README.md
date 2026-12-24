@@ -130,7 +130,16 @@ them has:
   several legs, `X Y SECONDS` each. `hull air house record walk.rec`
   writes each station's signal from each access point as it changes,
   with the time and where the station stood, so a test can say where it
-  roamed. LoRa boards on an air are placed the same way, and an ESP32's
+  roamed -- and each step's UTC time, each link's path loss, shadow,
+  walls and fading, and the test's own `hull air house mark TEXT`, to
+  line up with a guest's log. `hull air house wall 57.5 1 57.5 10 20`
+  puts a 20 dB wall there, lost by every link whose path crosses it, so
+  a station walking behind it hears less there; `hull air house where
+  sta` says where it stands and what each link is made of now. Places
+  and walks go in the spec too, `(place (x 5) (y 0) (walk (to (x 55) (y
+  0) (seconds 15))))`, the walk beginning as the machine runs, so a test
+  times nothing by hand.
+  LoRa boards on an air are placed the same way, and an ESP32's
   or a C3's WiFi joins one, `(tuning (pc (wifi (air "house"))))`: its
   firmware's station among the vms' radios, joining the access points
   they run, open ones yet. Each frame takes air time by its rate, and a

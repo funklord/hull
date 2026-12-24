@@ -575,6 +575,9 @@ hull_matrix_status hull_matrix_resolve(const hull_spec *spec, const hull_sexpr_f
 			hull_sexpr_form pc;
 			hull_sexpr_form lora;
 			hull_sexpr_form bluetooth;
+			hull_sexpr_form walk;
+			hull_sexpr_form leg;
+			unsigned        legs = 0u;
 			int             on_air;
 
 			on_air = (hull_spec_find(spec, machine, "wifi", &wifi) &&
@@ -583,7 +586,13 @@ hull_matrix_status hull_matrix_resolve(const hull_spec *spec, const hull_sexpr_f
 			          hull_spec_find(spec, &bluetooth, "air", &lora)) ||
 			         (hull_spec_find(spec, machine, "tuning", &tuning) &&
 			          hull_spec_find(spec, &tuning, "pc", &pc) && hull_spec_find(spec, &pc, "lora", &lora));
-			if (on_air)
+			/* A walk is the core's legs, 17 at most (core/places.c). */
+			if (hull_spec_find(spec, &entry, "walk", &walk) && hull_sexpr_child(&spec->doc, &walk, &leg))
+				while (hull_sexpr_next(&spec->doc, &leg, &leg))
+					legs++;
+			if (on_air && legs > 17u)
+				emit(&r, "place", HULL_OUTCOME_REJECTED, "a walk is 17 legs at most", NULL, walk.offset);
+			else if (on_air)
 				resolve(&r, "place", entry.offset);
 			else
 				emit(&r, "place", HULL_OUTCOME_REJECTED,

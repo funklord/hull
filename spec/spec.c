@@ -644,13 +644,24 @@ static const key machine_wifi_keys[] = {
 };
 static const schema machine_wifi = TABLE(machine_wifi_keys);
 
-/* (place (x 5) (y 0) (tx 20)): where the machine stands on every air it
- * is on, in metres, and what it sends at, in dBm, set by the core before
- * it runs (section 8.2, Airs). */
+/* (to (x 55) (y 0) (seconds 15)): a leg of a walk, to there in a line,
+ * taking that long. */
+static const key leg_keys[] = {
+	{ .name = "x",       .type = SIGNED, .required = 1 },
+	{ .name = "y",       .type = SIGNED, .required = 1 },
+	{ .name = "seconds", .type = NUMBER, .required = 1 },
+};
+static const schema leg = TABLE(leg_keys);
+
+/* (place (x 5) (y 0) (tx 20) (walk (to ...) ...)): where the machine
+ * stands on every air it is on, in metres, and what it sends at, in dBm,
+ * set by the core before it runs; and the legs it walks, one after another,
+ * from when it runs (section 8.2, Airs), 17 at most, as the core takes. */
 static const key place_keys[] = {
-	{ .name = "x",  .type = SIGNED, .required = 1 },
-	{ .name = "y",  .type = SIGNED, .required = 1 },
-	{ .name = "tx", .type = SIGNED },
+	{ .name = "x",    .type = SIGNED, .required = 1 },
+	{ .name = "y",    .type = SIGNED, .required = 1 },
+	{ .name = "tx",   .type = SIGNED },
+	{ .name = "walk", .type = ENTRIES, .nonempty = 1, .record = &leg, .entry = "to" },
 };
 static const schema place = TABLE(place_keys);
 

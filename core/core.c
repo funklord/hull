@@ -1324,6 +1324,8 @@ static void exec_event(const event *e)
 	}
 }
 
+static long long monotonic_ms(void);
+
 /* Everything queued, to the end, including what handling it queues. */
 static void drain_events(void)
 {
@@ -1407,6 +1409,11 @@ static void drain_list(event *e)
 			 * again: told as it was made, it found no port to go to. */
 			if (strcmp(e->state, "running") == 0 && hull_places_retell_machine(s->id))
 				places_due = 0;
+			/* And its plan's walk begins: the legs count from now. */
+			if (strcmp(e->state, "running") == 0 && hull_places_begin(s->id, monotonic_ms()) != 0) {
+				fprintf(stderr, "hull core: %s: its walk on its airs begun as it runs\n", s->id);
+				places_due = 0;
+			}
 			break;
 		}
 		case EVENT_GC:
@@ -2131,12 +2138,50 @@ static void keep_machine(slot *s)
 }
 
 /*
- * The plan's (place (x X) (y Y) [(tx DBM)]) (section 8.2): `s` put there on
- * every air it is on -- its (wifi (air NAME)), and a board's (tuning (pc
- * (lora NAME))) -- as it is made, before it runs, so that nothing it sends
- * first is heard unplaced. `hull air NAME place` later moves it as it would
- * any. 0, or -1 with why; nothing placed where it fails.
+ * The plan's (place (x X) (y Y) [(tx DBM)] [(walk (to (x X) (y Y) (seconds
+ * S))...)]) (section 8.2): `s` put there on every air it is on -- its (wifi
+ * (air NAME)), and a board's (tuning (pc (lora NAME))) -- as it is made,
+ * before it runs, so that nothing it sends first is heard unplaced; its
+ * walk, the legs in order, waits until it runs (hull_places_begin). `hull
+ * air NAME place` later moves it as it would any. 0, or -1 with why;
+ * nothing placed where it fails.
  */
+static int walk_from_plan(const hull_sexpr_doc *doc, const hull_sexpr_form *place, double *legs,
+                          unsigned *count, char *why, size_t cap)
+{
+	hull_sexpr_form walk;
+	hull_sexpr_form leg;
+
+	*count = 0u;
+	if (!hull_access_find(doc, place, "walk", &walk))
+		return 0;
+	hull_sexpr_child(doc, &walk, &leg);
+	while (hull_sexpr_next(doc, &leg, &leg)) {
+		char *x = hull_access_value(doc, &leg, "x");
+		char *y = hull_access_value(doc, &leg, "y");
+		char *seconds = hull_access_value(doc, &leg, "seconds");
+		int   whole = x != NULL && y != NULL && seconds != NULL;
+
+		if (whole && *count < 17u) {
+			legs[3u * *count] = strtod(x, NULL);
+			legs[3u * *count + 1u] = strtod(y, NULL);
+			legs[3u * *count + 2u] = strtod(seconds, NULL);
+		}
+		free(x);
+		free(y);
+		free(seconds);
+		if (!whole) {
+			snprintf(why, cap, "a walk's leg is (to (x X) (y Y) (seconds S))");
+			return -1;
+		}
+		if (++*count > 17u) {
+			snprintf(why, cap, "a walk is 17 legs at most");
+			return -1;
+		}
+	}
+	return 0;
+}
+
 static int place_from_plan(const slot *s, const hull_sexpr_doc *doc, const hull_sexpr_form *machine,
                            char *why, size_t cap)
 {
@@ -2148,10 +2193,14 @@ static int place_from_plan(const slot *s, const hull_sexpr_doc *doc, const hull_
 	char           *y_text;
 	char           *tx_text;
 	double          x, y, tx = 20.0;
+	double          legs[3 * 17];
+	unsigned        leg_count = 0u;
 	int             failed = 0;
 
 	if (!hull_access_find(doc, machine, "place", &place))
 		return 0;
+	if (walk_from_plan(doc, &place, legs, &leg_count, why, cap) != 0)
+		return -1;
 	x_text  = hull_access_value(doc, &place, "x");
 	y_text  = hull_access_value(doc, &place, "y");
 	tx_text = hull_access_value(doc, &place, "tx");
@@ -2190,6 +2239,14 @@ static int place_from_plan(const slot *s, const hull_sexpr_doc *doc, const hull_
 			}
 			fprintf(stderr, "hull core: air %s: %s placed at %.1f %.1f, sending at %.0f dBm, by its plan\n",
 			        airs[i], s->id, x, y, tx);
+			if (leg_count != 0u) {
+				if (hull_places_walk_later(airs[i], s->id, legs, leg_count, why, (unsigned)cap) != 0) {
+					failed = -1;
+					break;
+				}
+				fprintf(stderr, "hull core: air %s: %s walks %u legs as it runs, by its plan\n", airs[i], s->id,
+				        leg_count);
+			}
 		}
 		if (failed != 0)
 			hull_places_forget(s->id);

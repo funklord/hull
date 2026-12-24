@@ -294,6 +294,16 @@ static void test_records(void)
 	NO(M("(place (x -) (y 0))"), VALUE, "-)", "machine.place.x");
 	NO(M("(place (x 5) (y 12345678))"), VALUE, "12345678", "machine.place.y");
 	NO(M("(place (x 5) (y 0)) (place (x 6) (y 0))"), DUPLICATE, "(place (x 6)", "machine.place");
+	/* Its walk: legs in order, each to a place and how long it takes. */
+	OK(M("(place (x 5) (y 0) (walk (to (x 55) (y 0) (seconds 15))))"));
+	OK(M("(place (x 5) (y 0) (walk (to (x 55) (y 0) (seconds 15)) (to (x 55) (y -30) (seconds 0.5))))"));
+	NO(M("(place (x 5) (y 0) (walk (to (x 55) (y 0))))"), MISSING, "(to ", "machine.place.walk.to.seconds");
+	NO(M("(place (x 5) (y 0) (walk (to (x 55) (y 0) (seconds 0))))"), VALUE, "0))))",
+	   "machine.place.walk.to.seconds");
+	NO(M("(place (x 5) (y 0) (walk (to (x 55) (y 0) (seconds -1))))"), VALUE, "-1",
+	   "machine.place.walk.to.seconds");
+	NO(M("(place (x 5) (y 0) (walk (leg (x 55) (y 0) (seconds 1))))"), UNKNOWN, "leg",
+	   "machine.place.walk.leg");
 	NO(M("(ports (volume (host \"a\") (guest \"/b\")))"), UNKNOWN, "volume",
 	   "machine.ports.volume");
 	NO(M("(ports 80)"), SHAPE, "80", "machine.ports");

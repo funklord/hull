@@ -203,6 +203,11 @@ static void test_ids(void)
 	   "source.dir.direct:n place:r");
 	NO("(machine (source \"dir:.\") (mutable overlay) (wifi (air \"house\")) (place (x 5) (y 0)))",
 	   &docker, "ns", "source.dir.overlay:e wifi.air:r place:r");
+	/* A walk of two legs, and one of 18, past the core's 17. */
+	OK("(machine (source \"dir:.\") (wifi (air \"house\")) (place (x 5) (y 0) (walk (to (x 55) (y 0) "
+	   "(seconds 15)) (to (x 55) (y 30) (seconds 10)))))", &qemu, "vm", "source.dir.direct:n wifi.air:n place:n");
+	NO("(machine (source \"dir:.\") (wifi (air \"house\")) (place (x 5) (y 0) (walk (to (x 0) (y 0) (seconds 1))(to (x 1) (y 0) (seconds 1))(to (x 2) (y 0) (seconds 1))(to (x 3) (y 0) (seconds 1))(to (x 4) (y 0) (seconds 1))(to (x 5) (y 0) (seconds 1))(to (x 6) (y 0) (seconds 1))(to (x 7) (y 0) (seconds 1))(to (x 8) (y 0) (seconds 1))(to (x 9) (y 0) (seconds 1))(to (x 10) (y 0) (seconds 1))(to (x 11) (y 0) (seconds 1))(to (x 12) (y 0) (seconds 1))(to (x 13) (y 0) (seconds 1))(to (x 14) (y 0) (seconds 1))(to (x 15) (y 0) (seconds 1))(to (x 16) (y 0) (seconds 1))(to (x 17) (y 0) (seconds 1)))))",
+	   &qemu, "vm", "source.dir.direct:n wifi.air:n place:r");
 
 	/* Each fidelity need is its own field. */
 	NO("(machine (source \"dir:.\") (fidelity inotify flock))", &qemu, "vm",

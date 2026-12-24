@@ -51,9 +51,9 @@ for tool in /usr/sbin/hostapd /usr/sbin/wpa_supplicant /usr/sbin/iw; do
 	fi
 done
 
-ap() { # NAME CHANNEL ADDRESS
-	printf '(machine (source "dir:/") (backend vm) (mutable overlay) (network none) (hostname "%s") (wifi (air "%s") (radios 1)) (command "/bin/sh" "-c" "printf %s > /tmp/h.conf; echo bssid=$(cat /sys/class/net/wlan0/address); ip addr add %s/24 dev wlan0; timeout 95 hostapd /tmp/h.conf > /dev/null"))\n' \
-		"$1" "$air" "'interface=wlan0\\\\ndriver=nl80211\\\\nssid=house\\\\nhw_mode=g\\\\nchannel=$2\\\\nwpa=2\\\\nwpa_passphrase=password123\\\\nwpa_key_mgmt=WPA-PSK\\\\nrsn_pairwise=CCMP\\\\n'" \
+ap() { # NAME CHANNEL ADDRESS [FORMS]
+	printf '(machine (source "dir:/") (backend vm) (mutable overlay) (network none) (hostname "%s") (wifi (air "%s") (radios 1))%s (command "/bin/sh" "-c" "printf %s > /tmp/h.conf; echo bssid=$(cat /sys/class/net/wlan0/address); ip addr add %s/24 dev wlan0; timeout 95 hostapd /tmp/h.conf > /dev/null"))\n' \
+		"$1" "$air" "${4:-}" "'interface=wlan0\\\\ndriver=nl80211\\\\nssid=house\\\\nhw_mode=g\\\\nchannel=$2\\\\nwpa=2\\\\nwpa_passphrase=password123\\\\nwpa_key_mgmt=WPA-PSK\\\\nrsn_pairwise=CCMP\\\\n'" \
 		"$3" > "$dir/$1.conf"
 }
 ap ap1 1 192.168.77.1
@@ -125,57 +125,78 @@ printf '%s\n' "$gone" | grep -q "bssid=$bssid2" && ! printf '%s\n' "$gone" | gre
 	fail "with the first out of range the station was on it, or on neither" "$out"
 
 # Walked between them (section 8.2, places): no table set by hand, only
-# places -- the access points 60 m apart, the station 5 m from the first --
-# and then the station walking to 5 m from the second over 15 s. By the
-# path loss, 40 dB at a metre and an exponent of 3, it hears the near one
-# at -41 and the far one at -72, so it joins the first and roams to the
-# second as it walks, as a person carrying it would see.
+# places, and all of them in the spec -- the access points 60 m apart, the
+# station 5 m from the first, its walk from when it runs: 25 s still, then
+# to 5 m from the second over 15 s. By the path loss, 40 dB at a metre and
+# an exponent of 3, it hears the near one at -41 and the far one at -72,
+# so it joins the first and roams to the second as it walks, as a person
+# carrying it would see. Then a wall of 20 dB, placed by `hull air NAME
+# wall` before the station ran, x = 57.5 from y = 1 to 10, beside the
+# second: the station steps 4 m north, behind it (the path to the second
+# crosses x = 57.5 at y = 2), hears it at -64 for 10 s, and steps back out
+# to -41.
 air=walk-$$
-ap ap4 1 192.168.77.1
-ap ap5 6 192.168.77.3
-sed 's/(hostname "sta")/(hostname "sta2")/; s/(air "[^"]*")/(air "'"$air"'")/' "$dir/sta.conf" > "$dir/sta2.conf"
-place() { # MACHINE X Y
-	tries=0
-	until "$hull" air "$air" place "$@" > "$dir/place.out" 2>&1; do
-		tries=$((tries + 1))
-		[ "$tries" -lt 20 ] || { cat "$dir/place.out"; return 1; }
-		sleep 0.5
-	done
-}
+ap ap4 1 192.168.77.1 ' (place (x 0) (y 0))'
+ap ap5 6 192.168.77.3 ' (place (x 60) (y 0))'
+sed 's/(hostname "sta")/(hostname "sta2")/; s/(air "[^"]*")/(air "'"$air"'")/; s/(radios 1))/(radios 1)) (place (x 5) (y 0) (walk (to (x 5) (y 0) (seconds 25)) (to (x 55) (y 0) (seconds 15)) (to (x 55) (y 0) (seconds 8)) (to (x 55) (y 4) (seconds 2)) (to (x 55) (y 4) (seconds 10)) (to (x 55) (y 0) (seconds 2))))/' \
+	"$dir/sta.conf" > "$dir/sta2.conf"
 (cd / && timeout -k 2 110 "$hull" run -f "$dir/ap4.conf" > "$dir/ap4.out" 2>&1) &
 ap4=$!
 (cd / && timeout -k 2 110 "$hull" run -f "$dir/ap5.conf" > "$dir/ap5.out" 2>&1) &
 ap5=$!
 sleep 3
-(cd / && timeout -k 2 110 "$hull" run -f "$dir/sta2.conf" > "$dir/sta2.out" 2>&1) &
-sta2=$!
 placed=""
-place ap4 0 0 && place ap5 60 0 && place sta2 5 0 && placed=yes
-"$hull" air "$air" record "$dir/walk.rec" > "$dir/record.out" 2>&1 && placed="$placed recorded"
-sleep 25
-"$hull" air "$air" move sta2 55 0 15 > "$dir/move.out" 2>&1 && placed="$placed moved"
-sleep 17
+# The record and the wall before the station is made, so that both see it
+# from its start; ten seconds for the core to be up.
+tries=0
+until "$hull" air "$air" record "$dir/walk.rec" > "$dir/record.out" 2>&1; do
+	tries=$((tries + 1))
+	[ "$tries" -lt 20 ] || break
+	sleep 0.5
+done
+[ "$tries" -lt 20 ] && placed="recorded"
+"$hull" air "$air" wall 57.5 1 57.5 10 20 > "$dir/wall.out" 2>&1 && placed="$placed walled"
+(cd / && timeout -k 2 130 "$hull" run -f "$dir/sta2.conf" > "$dir/sta2.out" 2>&1) &
+sta2=$!
+# Behind the wall, asked where it is and marked in the record: 120 s for
+# it to boot and walk there.
+tries=0
+while [ "$tries" -lt 240 ]; do
+	"$hull" air "$air" where sta2 > "$dir/where.out" 2>&1
+	grep -q '^place sta2 55\.0 4\.0 ' "$dir/where.out" && break
+	tries=$((tries + 1))
+	sleep 0.5
+done
+[ "$tries" -lt 240 ] && "$hull" air "$air" mark sta2 behind the wall > "$dir/mark.out" 2>&1 && placed="$placed behind"
+wait $sta2
 "$hull" air "$air" record stop >> "$dir/record.out" 2>&1 && placed="$placed stopped"
 "$hull" air "$air" record stop > "$dir/stop2.out" 2>&1 || placed="$placed once"
-wait $sta2
 wait $ap4
 wait $ap5
 walk=$(cat "$dir/sta2.out")
 bssid4=$(sed -n 's/^bssid=//p' "$dir/ap4.out" | head -1)
 bssid5=$(sed -n 's/^bssid=//p' "$dir/ap5.out" | head -1)
 cases=$((cases + 1))
-[ "$placed" = "yes recorded moved stopped once" ] && [ -n "$bssid4" ] && [ -n "$bssid5" ] &&
+[ "$placed" = "recorded walled behind stopped once" ] && [ -n "$bssid4" ] && [ -n "$bssid5" ] &&
 	printf '%s\n' "$walk" | grep -E '^t=(1[0-9]|2[0-4]) ' | grep -q "bssid=$bssid4 signal=-41\$" ||
-	fail "placed 5 m from the first access point, the station did not join it at -41" "placed: $placed $(cat "$dir/move.out")
+	fail "placed 5 m from the first access point, the station did not join it at -41" "placed: $placed
+$(cat "$dir/record.out" "$dir/wall.out" "$dir/where.out" "$dir/mark.out" 2> /dev/null)
 $walk"
 cases=$((cases + 1))
 printf '%s\n' "$walk" | grep -E '^t=(5[5-9]|6[0-9]|7[0-5]) ' | grep -q "bssid=$bssid5" &&
 	! printf '%s\n' "$walk" | grep -E '^t=(6[5-9]|7[0-5]) ' | grep -q "bssid=$bssid4" ||
 	fail "walked to 5 m from the second access point, the station did not roam to it" "$walk"
+# Behind the wall it heard the second at -64, and stepping out at -41 again.
+cases=$((cases + 1))
+printf '%s\n' "$walk" | grep -E '^t=(49|5[0-9]|6[0-2]) ' | grep -q "bssid=$bssid5 signal=-64\$" &&
+	printf '%s\n' "$walk" | grep -E '^t=(6[4-9]|7[0-5]) ' | grep -q "bssid=$bssid5 signal=-41\$" ||
+	fail "behind a 20 dB wall the station did not hear the access point at -64, then -41 out of it" "$walk"
 # And the record of it (hull air NAME record FILE): each table as the
 # station heard it, where it stood, with its time -- 5 m from the first at
 # -41 and -72, then steps between, then 5 m from the second at -72 and -41,
-# the times rising -- so a test can say where a roam happened.
+# the times rising -- so a test can say where a roam happened. Lines of
+# other kinds begin with a word, so the tables are the lines beginning
+# with a digit, as before.
 cases=$((cases + 1))
 rec=$(cat "$dir/walk.rec" 2> /dev/null)
 between=$(printf '%s\n' "$rec" | awk '$2 == "sta2" && $3 > 6 && $3 < 54' | wc -l)
@@ -183,10 +204,34 @@ printf '%s\n' "$rec" | head -1 | grep -q '^# hull air .*: MS RX X Y TX=DBM' &&
 	printf '%s\n' "$rec" | grep -Eq '^[0-9]+ sta2 5\.0 0\.0 (ap4=-41 ap5=-72|ap5=-72 ap4=-41)$' &&
 	printf '%s\n' "$rec" | grep -Eq '^[0-9]+ sta2 55\.0 0\.0 (ap4=-72 ap5=-41|ap5=-41 ap4=-72)$' &&
 	[ "$between" -ge 20 ] &&
-	printf '%s\n' "$rec" | awk 'NR > 1 && $1 < last { bad = 1 } NR > 1 { last = $1 } END { exit bad }' ||
+	printf '%s\n' "$rec" | awk '/^[0-9]/ { if ($1 < last) bad = 1; last = $1 } END { exit bad }' ||
 	fail "the air's record did not show the walk, each step with its time and place" \
 		"$between steps between; $(cat "$dir/record.out" "$dir/stop2.out")
 $rec"
+# Its new kinds: each step's wall-clock time, the wall, the station's table
+# and link once behind it -- 2 m north and more, 5.5 to 6.4 m off, 62 to 64
+# dB of path loss and 20 of wall -- and out of it, the test's mark; every
+# link's parts adding up to its dBm; and every line either a comment, a
+# table or one of them. A table is written as it changes, so the station's
+# last steps north may not be: at 3.8 m it hears what it hears at 4.
+cases=$((cases + 1))
+utc='[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}\.[0-9]{3}Z'
+printf '%s\n' "$rec" | grep -Eq "^step [0-9]+ $utc( late=[0-9]+)?\$" &&
+	printf '%s\n' "$rec" | grep -Eq '^wall [0-9]+ 57\.50 1\.00 57\.50 10\.00 20\.0$' &&
+	printf '%s\n' "$rec" | grep -Eq '^[0-9]+ sta2 55\.0 [2-4]\.[0-9] (ap4=-72 ap5=-6[2-4]|ap5=-6[2-4] ap4=-72)$' &&
+	printf '%s\n' "$rec" | grep -Eq '^link [0-9]+ sta2 ap5 d=(5\.[5-9]|6\.[0-4]) tx=20 loss=6[2-4]\.[0-9] shadow=\+0\.0 walls=20\.0 fading=\+0\.0 dbm=-6[2-4]\.[0-9]$' &&
+	printf '%s\n' "$rec" | grep -Eq '^link [0-9]+ sta2 ap5 d=5\.[0-9] tx=20 loss=6[01]\.[0-9] shadow=\+0\.0 walls=0\.0 fading=\+0\.0 dbm=-4[01]\.[0-9]$' &&
+	printf '%s\n' "$rec" | grep -Eq "^mark [0-9]+ $utc sta2 behind the wall\$" &&
+	printf '%s\n' "$rec" | awk '$1 == "link" { n++; for (i = 5; i <= 11; i++) { split($i, kv, "="); v[kv[1]] = kv[2] }
+		d = v["tx"] - v["loss"] + v["shadow"] - v["walls"] + v["fading"] - v["dbm"]; if (d > 0.2 || d < -0.2) bad = 1 }
+		END { exit bad || n == 0 }' &&
+	! printf '%s\n' "$rec" | grep -Ev '^(# |[0-9]+ |step |link |wall |walls |mark )' | grep -q . ||
+	fail "the air's record had no step times, wall, link behind it or mark, or a line of no kind" "$rec"
+cases=$((cases + 1))
+grep -Eq '^place sta2 55\.0 4\.0 tx=20( |$)' "$dir/where.out" &&
+	grep -Eq '^link sta2 ap5 d=6\.4 tx=20 loss=64\.2 shadow=\+0\.0 walls=20\.0 fading=\+0\.0 dbm=-64\.2$' "$dir/where.out" &&
+	grep -Eq '^link ap5 sta2 d=6\.4 tx=20 loss=64\.2 shadow=\+0\.0 walls=20\.0 fading=\+0\.0 dbm=-64\.2$' "$dir/where.out" ||
+	fail "hull air NAME where did not say the station stood behind the wall, both ways" "$(cat "$dir/where.out")"
 
 # WPA3-Personal on an air: an access point of SAE alone, management frames
 # protected (ieee80211w=2), and two stations at the air's default signal,
