@@ -217,7 +217,8 @@ $(tail -5 "$root/sb/wrong.out")"
 }
 
 # renews NAME MACHINE FIRMWARE: MicroPython on a WPA2 network whose group's key
-# is another every 3 seconds, which its driver takes, twice, and is on still.
+# is another every 3 seconds, which its driver takes, twice, and is on still:
+# no broadcast lost, which on a C3 is its MAC's CCMP finding no key for it.
 renews() {
 	printf '(machine (backend pc) (hostname "%s") (network nat) (source "image:./%s") (tuning (pc (machine %s) (wifi (ssid "hullnet") (password "a password") (rekey 3)))))\n' \
 		"$1" "$3" "$2" > "$root/$1.conf"
@@ -241,7 +242,7 @@ renews() {
 	cases=$((cases + 1))
 	{ printf '%s\n' "$said" | grep -q '^wifi True 10\.0\.2\.15' &&
 	  [ "$(grep -ac "the group's key is renewed" "$root/$1.out")" -ge 2 ] &&
-	  ! grep -aq 'is put off\|a broadcast is lost' "$root/$1.out"; } ||
+	  ! grep -aq 'is put off\|a broadcast is lost\|CCMP: .* dropped' "$root/$1.out"; } ||
 		fail "the $2 does not take the group's new key" "$said
 $(grep -a WPA2 "$root/$1.out")"
 }
