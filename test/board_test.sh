@@ -535,6 +535,58 @@ $out"
 $out"
 }
 
+# voltage: an STM32L475's core voltage range and DWT cycle counter
+# (test/board/pwr_l4.c) under (icount 3): VOSF read set right after each
+# change of VOS and clear once waited for; range 2's limits broken one at a
+# time -- wait states, SYSCLK, the PLL's VCO, low-power run, and SYSCLK
+# raised while the regulator still settled -- each a breach `pwr` counts;
+# CYCCNT still without TRCENA; and CYCCNT against SysTick, both on the
+# processor's clock, within 1% over 1000000 of SysTick's counts at 4 and
+# at 80 MHz.
+voltage() {
+	cp "${FLASH_FW:?}/pwr_l4.elf" "$root/pwr.fw"
+	printf '(machine (source "image:./pwr.fw") (backend pc) (hostname "pwr") (tuning (pc (machine b-l475e-iot01a) (icount 3))))\n' > "$root/pwr.conf"
+	(cd "$root" && XDG_RUNTIME_DIR=$root/run-lora HULL_ESP_LORA_QEMU=$LORA_QEMU \
+		exec timeout -k 2 120 "$hull" run -f "$root/pwr.conf" > "$root/pwr.out" 2>&1) &
+	runner=$!
+	tries=0
+	until grep -aq '^done' "$root/pwr.out" 2> /dev/null || [ "$tries" -ge 160 ]; do
+		tries=$((tries + 1))
+		sleep 0.5
+	done
+	pwr=$(XDG_RUNTIME_DIR=$root/run-lora timeout 30 "$hull" exec pwr -- pwr < /dev/null 2>&1)
+	XDG_RUNTIME_DIR=$root/run-lora timeout 30 "$hull" stop pwr > /dev/null 2>&1
+	wait "$runner"
+	out=$(tr -d '\r' < "$root/pwr.out")
+	cases=$((cases + 1))
+	bad=
+	for line in 'still 00000000' 'lsr 00000000' 'down 00000001' 'settled 00000000' 'msi16' 'msi48' 'pll160' \
+	            'reglpf 00000001' 'up 00000001' 'pll80 00000003' 'done'; do
+		printf '%s\n' "$out" | grep -qx "$line" || { bad="no \`$line'"; break; }
+	done
+	for clock in dwt4 dwt80; do
+		# shellcheck disable=SC2046 # the line's two counts
+		set -- $(printf '%s\n' "$out" | sed -n "s/^$clock //p")
+		if [ $# -ne 2 ]; then
+			bad="${bad:-no \`$clock' line}"
+			continue
+		fi
+		cycles=$((0x$1))
+		ticks=$((0x$2))
+		[ "$ticks" -gt 0 ] && [ $((cycles * 1000 / ticks)) -ge 990 ] && [ $((cycles * 1000 / ticks)) -le 1010 ] ||
+			bad="${bad:-$clock: CYCCNT $cycles over SysTick's $ticks, not within 1%}"
+	done
+	[ -z "$bad" ] || fail "an L475's voltage range and DWT: $bad" "$out"
+	cases=$((cases + 1))
+	printf '%s\n' "$pwr" | grep -qx 'pwr range 1 vosf 0 lpr 0 sysclk 80000000 hclk 80000000 latency 4' &&
+	printf '%s\n' "$pwr" | grep -q "^breach latency 1 FLASH_ACR LATENCY 0 below the 2 wait states HCLK 16000000 Hz needs in range 2\$" &&
+	printf '%s\n' "$pwr" | grep -q "^breach sysclk 2 SYSCLK 48000000 Hz above range 2's 26000000 Hz (VOS 1, VOSF: the regulator still settling)\$" &&
+	printf '%s\n' "$pwr" | grep -q "^breach pll 1 PLL's VCO 160000000 Hz above range 2's 128000000 Hz (VOS 2)\$" &&
+	printf '%s\n' "$pwr" | grep -q "^breach lprun 1 SYSCLK 4000000 Hz above low-power run's 2000000 Hz" &&
+	! printf '%s\n' "$pwr" | grep -q '^breach vos' ||
+		fail "an L475's range 2 breaches, counted by \`pwr'" "$pwr"
+}
+
 # stm32 MACHINE CHIP: its own flash worked by test/board/flash_stm32.c for CHIP,
 # f1 or l4, which marks a page at each of three starts; the power cut in the
 # program of a mark; and the same firmware put there by its serial loader.
@@ -2648,6 +2700,7 @@ if [ -n "${FLASH_FW:-}" ] && [ -x "$(dirname "${LORA_QEMU:-/none/none}")/qemu-sy
 	lowpower shutdown
 	usb_device b-l475e-iot01a "$FLASH_FW/usb_l4.elf" usbl4 'uid 1f'
 	encoders
+	voltage
 else
 	printf 'board: no STM32 flash tried: no clang and lld, or no qemu-system-aarch64 of make esp-qemu-lora\n'
 fi

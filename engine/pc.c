@@ -6726,6 +6726,49 @@ static hull_status read_mco(hull_machine *m, const char *extra, char *told, size
 	return HULL_OK;
 }
 
+/* `pwr`: a B-L475E-IOT01A's core voltage range (hw/arm/stm32_parts.c):
+ * "pwr range R vosf V lpr L sysclk HZ hclk HZ latency N", then a line
+ * "breach KIND COUNT TEXT" for each kind of breach of its limits seen since
+ * the emulator started -- SYSCLK, a PLL, FLASH_ACR's wait states or
+ * low-power run past what the range allows, or VOS written 0 or 3 --
+ * COUNT how often it began and TEXT the last one's values. */
+static hull_status read_pwr(hull_machine *m, const char *extra, char *told, size_t cap, hull_error *error)
+{
+	const board  *b = board_named(m->machine_type);
+	const char   *command = "{\"execute\":\"qom-get\",\"arguments\":{\"path\":\"/machine/soc\","
+	                        "\"property\":\"pwr\"}}\n";
+	char          said[1200] = "";
+	unsigned      range = 0u, vosf = 0u, lpr = 0u, latency = 0u;
+	unsigned long sysclk = 0u, hclk = 0u;
+	size_t        at;
+	const char   *next;
+	int           good;
+
+	if (b == NULL || strcmp(b->name, "b-l475e-iot01a") != 0)
+		return fail(error, HULL_ERR_UNSUPPORTED, "`pwr` is a B-L475E-IOT01A's core voltage range");
+	if (extra != NULL)
+		return fail(error, HULL_ERR_RUNTIME, "`pwr` takes nothing: it says the core's voltage range "
+		            "and what broke its limits");
+	pthread_mutex_lock(&m->monitor_lock);
+	good = monitor_say(m, "{\"execute\":\"query-status\"}\n", m->monitor_why, sizeof m->monitor_why) == NULL &&
+	       send(m->monitor, command, strlen(command), MSG_NOSIGNAL) == (ssize_t)strlen(command) &&
+	       monitor_answer_for(m, m->monitor_why, sizeof m->monitor_why, 5000L, said, sizeof said) == 1;
+	pthread_mutex_unlock(&m->monitor_lock);
+	if (!good || sscanf(said, "%u %u %u %lu %lu %u", &range, &vosf, &lpr, &sysclk, &hclk, &latency) != 6)
+		return fail(error, HULL_ERR_RUNTIME, "an STM32L4's voltage range is read on hull's newer build of "
+		            "qemu alone: `make esp-qemu-lora install-esp-qemu` in hull's source");
+	snprintf(told, cap, "pwr range %u vosf %u lpr %u sysclk %lu hclk %lu latency %u\n", range, vosf, lpr,
+	         sysclk, hclk, latency);
+	at = strlen(told);
+	for (const char *bar = strchr(said, '|'); bar != NULL && at < cap; bar = next) {
+		next = strchr(bar + 1, '|');
+		snprintf(told + at, cap - at, "breach %.*s\n",
+		         (int)(next != NULL ? (size_t)(next - bar - 1) : strlen(bar + 1)), bar + 1);
+		at += strlen(told + at);
+	}
+	return HULL_OK;
+}
+
 static hull_status pc_exec(hull_core *core, hull_machine *m, hull_buf spec, hull_stream **out,
                            hull_error *error)
 {
@@ -6936,6 +6979,15 @@ static hull_status pc_exec(hull_core *core, hull_machine *m, hull_buf spec, hull
 	if (words[0] != NULL && strcmp(words[0], "mco") == 0) {
 		char        told[160] = "";
 		hull_status done = read_mco(m, words[1], told, sizeof told, error);
+
+		for (unsigned i = 0u; i < count; i++)
+			free(words[i]);
+		return done == HULL_OK ? said_stream(core, m, told, out, error) : done;
+	}
+	/* `pwr`: a B-L475E-IOT01A's core voltage range and its breaches. */
+	if (words[0] != NULL && strcmp(words[0], "pwr") == 0) {
+		char        told[1400] = "";
+		hull_status done = read_pwr(m, words[1], told, sizeof told, error);
 
 		for (unsigned i = 0u; i < count; i++)
 			free(words[i]);

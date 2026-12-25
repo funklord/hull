@@ -292,7 +292,8 @@ BOARD_PARTS := $(if $(BOARD_AVR),$(BUILD_DIR)/test/board-fw/parts_avr.elf)
 BOARD_BLANK := $(if $(BOARD_AVR),$(BUILD_DIR)/test/board-fw/blank_avr.elf)
 BOARD_W5500 := $(if $(BOARD_AVR),$(BUILD_DIR)/test/board-fw/net_avr.elf)
 BOARD_FLASH := $(if $(BOARD_ARM),$(addprefix $(BUILD_DIR)/test/board-fw/, flash_f1.elf flash_l4.elf timer_f1.elf timer_l4.elf \
-                                    rtc_standby.elf rtc_shutdown.elf usb_l4.elf i2c_f1.elf encoder_l4.elf))
+                                    rtc_standby.elf rtc_shutdown.elf usb_l4.elf i2c_f1.elf encoder_l4.elf \
+                                    pwr_l4.elf))
 BOARD_8051 := $(if $(shell command -v $(SDCC) 2>/dev/null),$(BUILD_DIR)/test/board-fw/echo_8051.ihx)
 LM3S_NETS   = nat wire-a wire-b
 BOARD_LM3S := $(if $(BOARD_ARM),$(foreach b,lm3s mps2,$(foreach w,$(LM3S_NETS),$(BUILD_DIR)/test/board-fw/$(b)-net-$(w).elf)) \
@@ -340,7 +341,7 @@ BOARD_TEST_FILES = $(addprefix $(BUILD_DIR)/test/board-fw/, echo_avr.elf parts_a
                    timer_f1.o timer_f1.elf timer_f1.bin timer_l4.o timer_l4.elf timer_l4.bin \
                    rtc_standby.o rtc_standby.elf rtc_shutdown.o rtc_shutdown.elf usb_l4.o usb_l4.elf \
                    i2c_f1.o i2c_f1.elf \
-                   encoder_l4.o encoder_l4.elf \
+                   encoder_l4.o encoder_l4.elf pwr_l4.o pwr_l4.elf \
                    echo_8051.ihx echo_8051.rel echo_8051.lk echo_8051.map echo_8051.mem \
                    echo_8051.lst echo_8051.rst echo_8051.sym echo_8051.asm \
                    $(foreach n,$(ESP_ALL),$(n).flash $(n).o $(n).elf $(n).bin $(n).s) \
@@ -2330,6 +2331,14 @@ $(BUILD_DIR)/test/board-fw/usb_l4.elf: test/board/usb_dwc2.c test/board/stm32f10
 # An L475's timers as encoders turned by `pin`, its clock output on PA8, its
 # button and its ADC1.
 $(BUILD_DIR)/test/board-fw/encoder_l4.elf: test/board/encoder_l4.c test/board/stm32f100.ld
+	@mkdir -p '$(@D)'
+	$(BOARD_ARM_CC) --target=thumbv7m-none-eabi -mcpu=cortex-m4 -mfloat-abi=soft -mthumb \
+		-ffreestanding -nostdlib -Os -Wall -Wextra -c -o $(@:.elf=.o) $(filter %.c,$^)
+	$(BOARD_ARM_LD) -T test/board/stm32f100.ld --entry=reset -o $@ $(@:.elf=.o)
+
+# An L475's core voltage range, its limits broken one at a time, and its DWT
+# cycle counter against SysTick at two clocks.
+$(BUILD_DIR)/test/board-fw/pwr_l4.elf: test/board/pwr_l4.c test/board/stm32f100.ld
 	@mkdir -p '$(@D)'
 	$(BOARD_ARM_CC) --target=thumbv7m-none-eabi -mcpu=cortex-m4 -mfloat-abi=soft -mthumb \
 		-ffreestanding -nostdlib -Os -Wall -Wextra -c -o $(@:.elf=.o) $(filter %.c,$^)

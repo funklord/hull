@@ -14,6 +14,261 @@ index 1b25e73..c57052a 100644
  
  config STM32F205_SOC
      bool
+diff --git a/hw/arm/armv7m.c b/hw/arm/armv7m.c
+index 7c68525..3c9d2a4 100644
+--- a/hw/arm/armv7m.c
++++ b/hw/arm/armv7m.c
+@@ -20,6 +20,8 @@
+ #include "qemu/error-report.h"
+ #include "qemu/module.h"
+ #include "qemu/log.h"
++#include "qemu/timer.h"
++#include "qemu/host-utils.h"
+ #include "target/arm/idau.h"
+ #include "target/arm/cpu.h"
+ #include "target/arm/cpu-features.h"
+@@ -246,6 +248,214 @@ static const MemoryRegionOps ppb_default_ops = {
+     .valid.max_access_size = 8,
+ };
+ 
++/*
++ * hull: DEMCR and the DWT's cycle counter, after the ARMv7-M ARM (C1.6.5,
++ * C1.8) and the Cortex-M4 TRM (8.3): CYCCNT counts the processor clock's
++ * cycles while DEMCR.TRCENA and DWT_CTRL.CYCCNTENA are both set, here the
++ * cpuclk's rate times the virtual clock's time (instructions under icount,
++ * the host's time without), so that a delay timed on it and one timed on
++ * SysTick, which counts the same clock, agree. qemu had the DWT as RAZ/WI.
++ * Not modelled: CPICNT, EXCCNT, SLEEPCNT, LSUCNT and FOLDCNT (read 0), the
++ * comparators' matches (kept, never firing), PCSR, the trace packets, and
++ * CYCCNT standing still while the core sleeps, as a chip's does unless its
++ * debug block keeps the clock on.
++ */
++#define DEMCR_TRCENA (1u << 24)
++#define DWT_CYCCNTENA (1u << 0)
++
++static bool dwt_counting(ARMv7MState *s)
++{
++    return (s->demcr & DEMCR_TRCENA) && (s->dwt_ctrl & DWT_CYCCNTENA);
++}
++
++static uint32_t dwt_cyccnt(ARMv7MState *s)
++{
++    if (!dwt_counting(s)) {
++        return s->cyccnt_base;
++    }
++    return s->cyccnt_base +
++           (uint32_t)muldiv64(qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) - s->cyccnt_ns,
++                              s->cyccnt_hz, NANOSECONDS_PER_SECOND);
++}
++
++/* CYCCNT taken as it stands, before its rate or its enables change. */
++static void dwt_fold(ARMv7MState *s)
++{
++    s->cyccnt_base = dwt_cyccnt(s);
++    s->cyccnt_ns = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
++    s->cyccnt_hz = clock_get_hz(s->cpuclk);
++}
++
++static void armv7m_cpuclk_update(void *opaque, ClockEvent event)
++{
++    ARMv7MState *s = opaque;
++    uint64_t was = s->cyccnt_hz;
++
++    dwt_fold(s);
++    if (dwt_counting(s) && was != s->cyccnt_hz) {
++        qemu_log_mask(LOG_UNIMP, "armv7m: CYCCNT at %" PRIu32 " goes on at %" PRIu64
++                      " Hz, was %" PRIu64 " Hz\n", s->cyccnt_base, s->cyccnt_hz, was);
++    }
++}
++
++static MemTxResult demcr_read(void *opaque, hwaddr addr, uint64_t *data,
++                              unsigned size, MemTxAttrs attrs)
++{
++    ARMv7MState *s = opaque;
++
++    if (attrs.user) {
++        return MEMTX_ERROR;
++    }
++    *data = extract64(s->demcr, addr * 8, size * 8);
++    return MEMTX_OK;
++}
++
++static MemTxResult demcr_write(void *opaque, hwaddr addr, uint64_t value,
++                               unsigned size, MemTxAttrs attrs)
++{
++    ARMv7MState *s = opaque;
++    /* VC_* 0, 4-10, MON_EN 16, MON_PEND 17, MON_STEP 18, MON_REQ 19 and
++     * TRCENA 24; the monitor's bits are kept and do nothing (qemu has no
++     * DebugMonitor exception). */
++    const uint32_t writable = 0x010f07f1;
++
++    if (attrs.user) {
++        return MEMTX_ERROR;
++    }
++    dwt_fold(s);
++    s->demcr = deposit32(s->demcr, addr * 8, size * 8, value) & writable;
++    return MEMTX_OK;
++}
++
++static const MemoryRegionOps demcr_ops = {
++    .read_with_attrs = demcr_read,
++    .write_with_attrs = demcr_write,
++    .endianness = DEVICE_NATIVE_ENDIAN,
++    .valid.min_access_size = 1,
++    .valid.max_access_size = 4,
++};
++
++/* The Cortex-M4's DWT identification: PID4, PID0-3, CID0-3 at 0xfd0-0xffc. */
++static const uint8_t dwt_ids[12] = {
++    0x04, 0x00, 0x00, 0x00, 0x02, 0xb0, 0x3b, 0x00, 0x0d, 0xe0, 0x05, 0xb1,
++};
++
++/* Whether the core has the CoreSight software lock on its DWT: the M7 has,
++ * so CYCCNT stays as it is until 0xC5ACCE55 goes to DWT_LAR; the M3 and M4
++ * have not, their DWT_LSR reading 0 and DWT_LAR ignored. */
++static bool dwt_has_lock(ARMv7MState *s)
++{
++    return ((s->cpu->midr >> 4) & 0xfff) == 0xc27;
++}
++
++static MemTxResult dwt_read(void *opaque, hwaddr addr, uint64_t *data,
++                            unsigned size, MemTxAttrs attrs)
++{
++    ARMv7MState *s = opaque;
++
++    if (attrs.user) {
++        return MEMTX_ERROR;
++    }
++    if (size != 4 || (addr & 3)) {
++        qemu_log_mask(LOG_GUEST_ERROR, "armv7m: DWT read of %u bytes at 0x%x: words only\n",
++                      size, (unsigned)addr);
++        *data = 0;
++        return MEMTX_OK;
++    }
++    switch (addr) {
++    case 0x000:     /* DWT_CTRL: NUMCOMP 4, the trace and the counters there */
++        *data = 0x40000000u | (s->dwt_ctrl & 0x01ffffffu);
++        break;
++    case 0x004:     /* DWT_CYCCNT */
++        *data = dwt_cyccnt(s);
++        break;
++    case 0x020 ... 0x05c:   /* COMPn, MASKn, FUNCTIONn, a reserved word */
++        *data = (addr & 0xc) == 0xc ? 0 : s->dwt_comp[(addr - 0x20) >> 4][(addr & 0xc) >> 2];
++        break;
++    case 0xfb4:     /* DWT_LSR: SLI, the lock there, and SLK, locked */
++        *data = dwt_has_lock(s) ? 1u | (s->dwt_locked ? 2u : 0u) : 0u;
++        break;
++    case 0xfd0 ... 0xffc:
++        *data = dwt_ids[(addr - 0xfd0) >> 2];
++        break;
++    default:        /* CPICNT to FOLDCNT, PCSR and the reserved words */
++        *data = 0;
++        break;
++    }
++    return MEMTX_OK;
++}
++
++static MemTxResult dwt_write(void *opaque, hwaddr addr, uint64_t value,
++                             unsigned size, MemTxAttrs attrs)
++{
++    ARMv7MState *s = opaque;
++
++    if (attrs.user) {
++        return MEMTX_ERROR;
++    }
++    if (size != 4 || (addr & 3)) {
++        qemu_log_mask(LOG_GUEST_ERROR, "armv7m: DWT write of %u bytes at 0x%x: words only\n",
++                      size, (unsigned)addr);
++        return MEMTX_OK;
++    }
++    if (addr == 0xfb0) {    /* DWT_LAR */
++        if (dwt_has_lock(s)) {
++            s->dwt_locked = value != 0xc5acce55u;
++        }
++        return MEMTX_OK;
++    }
++    if (dwt_has_lock(s) && s->dwt_locked) {
++        qemu_log_mask(LOG_GUEST_ERROR, "armv7m: DWT write of 0x%" PRIx64 " at 0x%x ignored: "
++                      "locked until 0xC5ACCE55 is written to DWT_LAR\n", value, (unsigned)addr);
++        return MEMTX_OK;
++    }
++    switch (addr) {
++    case 0x000:
++        dwt_fold(s);
++        s->dwt_ctrl = value & 0x017f1fffu;
++        if ((value & DWT_CYCCNTENA) && !(s->demcr & DEMCR_TRCENA)) {
++            qemu_log_mask(LOG_GUEST_ERROR, "armv7m: DWT_CTRL.CYCCNTENA set with DEMCR.TRCENA "
++                          "clear: CYCCNT stands still until TRCENA\n");
++        }
++        break;
++    case 0x004:
++        dwt_fold(s);
++        s->cyccnt_base = value;
++        break;
++    case 0x020 ... 0x05c:
++        if ((addr & 0xc) != 0xc) {
++            s->dwt_comp[(addr - 0x20) >> 4][(addr & 0xc) >> 2] = value;
++        }
++        break;
++    default:
++        qemu_log_mask(LOG_UNIMP, "armv7m: DWT write of 0x%" PRIx64 " at 0x%x not modelled\n",
++                      value, (unsigned)addr);
++        break;
++    }
++    return MEMTX_OK;
++}
++
++static const MemoryRegionOps dwt_ops = {
++    .read_with_attrs = dwt_read,
++    .write_with_attrs = dwt_write,
++    .endianness = DEVICE_NATIVE_ENDIAN,
++    .valid.min_access_size = 1,
++    .valid.max_access_size = 4,
++};
++
++static void dwt_reset(void *opaque)
++{
++    ARMv7MState *s = opaque;
++
++    s->demcr = 0;
++    s->dwt_ctrl = 0;
++    memset(s->dwt_comp, 0, sizeof s->dwt_comp);
++    s->dwt_locked = dwt_has_lock(s);
++    s->cyccnt_base = 0;
++    s->cyccnt_ns = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
++    s->cyccnt_hz = clock_get_hz(s->cpuclk);
++}
++
+ static void armv7m_instance_init(Object *obj)
+ {
+     ARMv7MState *s = ARMV7M(obj);
+@@ -274,7 +484,8 @@ static void armv7m_instance_init(Object *obj)
+     }
+ 
+     s->refclk = qdev_init_clock_in(DEVICE(obj), "refclk", NULL, NULL, 0);
+-    s->cpuclk = qdev_init_clock_in(DEVICE(obj), "cpuclk", NULL, NULL, 0);
++    s->cpuclk = qdev_init_clock_in(DEVICE(obj), "cpuclk", armv7m_cpuclk_update, s,
++                                   ClockUpdate);
+ }
+ 
+ static void armv7m_realize(DeviceState *dev, Error **errp)
+@@ -503,6 +714,16 @@ static void armv7m_realize(DeviceState *dev, Error **errp)
+                                             &s->systick_ns_mem, 1);
+     }
+ 
++    /* hull: DEMCR over the NVIC's word, and the DWT, on a mainline core. */
++    if (arm_feature(&s->cpu->env, ARM_FEATURE_M_MAIN)) {
++        memory_region_init_io(&s->demcrmem, OBJECT(s), &demcr_ops, s, "v7m_demcr", 4);
++        memory_region_add_subregion_overlap(&s->container, 0xe000edfc, &s->demcrmem, 1);
++        memory_region_init_io(&s->dwtmem, OBJECT(s), &dwt_ops, s, "v7m_dwt", 0x1000);
++        memory_region_add_subregion_overlap(&s->container, 0xe0001000, &s->dwtmem, 1);
++        dwt_reset(s);
++        qemu_register_reset(dwt_reset, s);
++    }
++
+     /* If the CPU has RAS support, create the RAS register block */
+     if (cpu_isar_feature(aa32_ras, s->cpu)) {
+         object_initialize_child(OBJECT(dev), "armv7m-ras",
 diff --git a/hw/arm/b-l475e-iot01a.c b/hw/arm/b-l475e-iot01a.c
 index 5002a40..1d13a7a 100644
 --- a/hw/arm/b-l475e-iot01a.c
@@ -103,10 +358,10 @@ index 490234b..7ec058e 100644
  arm_ss.add(when: 'CONFIG_FSL_IMX25', if_true: files('fsl-imx25.c', 'imx25_pdk.c'))
 diff --git a/hw/arm/stm32_flash.c b/hw/arm/stm32_flash.c
 new file mode 100644
-index 0000000..1d16538
+index 0000000..353d6fe
 --- /dev/null
 +++ b/hw/arm/stm32_flash.c
-@@ -0,0 +1,704 @@
+@@ -0,0 +1,709 @@
 +/*
 + * stm32_flash.c -- see hw/arm/stm32_flash.h. After ST's PM0063 (the F100's)
 + * and RM0351 (the L475's).
@@ -585,6 +840,8 @@ index 0000000..1d16538
 +    }
 +}
 +
++void (*stm32_flash_l4_acr_written)(uint32_t acr);
++
 +static void l4_write(void *opaque, hwaddr at, uint64_t value, unsigned size)
 +{
 +    Stm32Flash *s = opaque;
@@ -593,6 +850,9 @@ index 0000000..1d16538
 +    switch (at) {
 +    case L4_ACR:
 +        s->acr = value & 0x7f07;
++        if (stm32_flash_l4_acr_written != NULL) {
++            stm32_flash_l4_acr_written(s->acr);
++        }
 +        break;
 +    case L4_KEYR:
 +        if (!s->refused && s->cr & L4_CR_LOCK && key(s, &s->keys, value, KEY1, KEY2)) {
@@ -1326,10 +1586,10 @@ index 0000000..2fd064a
 +mv "$dir/h" hw/arm/stm32_loader.h
 diff --git a/hw/arm/stm32_parts.c b/hw/arm/stm32_parts.c
 new file mode 100644
-index 0000000..1c683dc
+index 0000000..a9dfebc
 --- /dev/null
 +++ b/hw/arm/stm32_parts.c
-@@ -0,0 +1,1146 @@
+@@ -0,0 +1,1353 @@
 +/*
 + * stm32_parts.c -- see hw/arm/stm32_parts.h. From ST's RM0041 (STM32F100),
 + * RM0351 (STM32L4x5) and AN2604's figures for the watchdog.
@@ -1350,6 +1610,8 @@ index 0000000..1c683dc
 +#include "qemu/timer.h"
 +#include "qapi/error.h"
 +#include "hw/arm/stm32_parts.h"
++#include "hw/arm/stm32_flash.h"
++#include "hw/misc/stm32l4x5_rcc.h"
 +#include "hw/qdev-clock.h"
 +#include "hw/sysbus.h"
 +#include "sysemu/runstate.h"
@@ -1978,8 +2240,29 @@ index 0000000..1c683dc
 +enum { ISR_ALRAWF = BIT(0), ISR_WUTWF = BIT(2), ISR_INITS = BIT(4), ISR_RSF = BIT(5), ISR_INITF = BIT(6),
 +       ISR_INIT = BIT(7), ISR_ALRAF = BIT(8), ISR_WUTF = BIT(10) };
 +enum { CR_FMT = BIT(6), CR_ALRAE = BIT(8), CR_WUTE = BIT(10), CR_ALRAIE = BIT(12), CR_WUTIE = BIT(14) };
-+enum { PWR_CR1 = 0x00, PWR_CR3 = 0x08, PWR_SR1 = 0x10, PWR_SCR = 0x18 };
++enum { PWR_CR1 = 0x00, PWR_CR3 = 0x08, PWR_SR1 = 0x10, PWR_SR2 = 0x14, PWR_SCR = 0x18 };
 +enum { SR1_SBF = BIT(8), SR1_WUFI = BIT(15), CR3_RRS = BIT(8) };
++enum { CR1_LPR = BIT(14), SR2_REGLPS = BIT(8), SR2_REGLPF = BIT(9), SR2_VOSF = BIT(10) };
++#define CR1_VOS(cr1) extract32((cr1), 9, 2)
++
++/* How long VOSF stays set after VOS changes, the regulator settling: RM0351
++ * 5.1.8 gives no figure; ST's HAL waits for it at most 50 us
++ * (PWR_FLAG_SETTING_DELAY_US). 20 us, so a firmware that does not wait is
++ * still settling when it raises its clock, and one that waits is not held
++ * past the HAL's bound. */
++#define VOS_SETTLE_NS 20000
++
++/* What the core's voltage range forbids (RM0351 5.1.8, 6.2.5, 3.3.3 table
++ * 11; the L475's data sheet, 6.3.1 and 6.3.10): */
++enum vcore_breach {
++    BREACH_SYSCLK,      /* SYSCLK above 26 MHz in range 2, or still settling */
++    BREACH_PLL,         /* a PLL's VCO above 128 MHz or an output above 26 MHz there */
++    BREACH_LATENCY,     /* FLASH_ACR's LATENCY below table 11's for HCLK in the range */
++    BREACH_LPRUN,       /* SYSCLK above 2 MHz in low-power run */
++    BREACH_VOS,         /* VOS written 00 or 11, which it cannot be */
++    BREACH_COUNT
++};
++static const char *const breach_name[BREACH_COUNT] = { "sysclk", "pll", "latency", "lprun", "vos" };
 +enum { LPMS_STANDBY = 3 };
 +#define LSE_HZ 32768u
 +
@@ -2006,6 +2289,17 @@ index 0000000..1c683dc
 +    uint32_t pwr[0x100 / 4];
 +    int asleep;                 /* 0 awake, else the LPMS it sleeps in */
 +    bool woken_from_standby, woken_from_shutdown;
++
++    /* The core's voltage range against the clocks: the RCC's and the
++     * flash's FLASH_ACR as last written, VOSF until when, and each kind of
++     * breach -- whether it stands, how often it began, the last's values.
++     * The counts and values are kept over a reset, for `hull exec -- pwr`. */
++    Stm32l4x5RccState *rcc;
++    uint32_t flash_acr;
++    int64_t vos_settled_ns;
++    bool breach_now[BREACH_COUNT];
++    unsigned breach_count[BREACH_COUNT];
++    char breach_text[BREACH_COUNT][160];
 +};
 +
 +static Stm32L4RtcPwr *l4_rtc_pwr;  /* the one the CPU's deep sleep reaches */
@@ -2354,10 +2648,151 @@ index 0000000..1c683dc
 +    .valid = { .min_access_size = 1, .max_access_size = 4 },
 +};
 +
++static bool vos_settling(Stm32L4RtcPwr *s)
++{
++    return qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) < s->vos_settled_ns;
++}
++
++/* A breach of kind `kind` stands or not: its beginning counted, its values
++ * kept, and logged the first time each kind begins. */
++static void breach(Stm32L4RtcPwr *s, enum vcore_breach kind, bool stands, const char *fmt, ...)
++    G_GNUC_PRINTF(4, 5);
++
++static void breach(Stm32L4RtcPwr *s, enum vcore_breach kind, bool stands, const char *fmt, ...)
++{
++    va_list args;
++
++    if (!stands || s->breach_now[kind]) {
++        s->breach_now[kind] = stands;
++        return;
++    }
++    s->breach_now[kind] = true;
++    s->breach_count[kind]++;
++    va_start(args, fmt);
++    vsnprintf(s->breach_text[kind], sizeof s->breach_text[kind], fmt, args);
++    va_end(args);
++    if (s->breach_count[kind] == 1) {
++        qemu_log_mask(LOG_GUEST_ERROR, "stm32l4: %s (logged once; `pwr` counts each)\n", s->breach_text[kind]);
++    }
++}
++
++/* Wait states table 11 of RM0351 asks of HCLK in range 1 and in range 2. */
++static unsigned latency_needed(uint64_t hclk, unsigned range)
++{
++    static const uint32_t range1_mhz[] = { 16, 32, 48, 64, 80 };
++    static const uint32_t range2_mhz[] = { 6, 12, 18, 26 };
++    const uint32_t *top = range == 2 ? range2_mhz : range1_mhz;
++    const unsigned n = range == 2 ? ARRAY_SIZE(range2_mhz) : ARRAY_SIZE(range1_mhz);
++    unsigned ws = 0;
++
++    while (ws < n && hclk > top[ws] * 1000000ull) {
++        ws++;
++    }
++    return ws;
++}
++
++/* The clocks judged against the range the regulator gives: range 2's
++ * limits where VOS is 2 or the regulator is still settling from a change. */
++static void vcore_check(Stm32L4RtcPwr *s)
++{
++    const uint32_t cr1 = s->pwr[PWR_CR1 / 4];
++    const bool settling = vos_settling(s);
++    const unsigned range = CR1_VOS(cr1) == 2 || settling ? 2 : 1;
++    const char *why = settling ? ", VOSF: the regulator still settling" : "";
++    uint64_t sysclk, hclk;
++    unsigned latency, needed;
++    bool pll_over = false;
++    char pll_text[96] = "";
++
++    if (s->rcc == NULL) {
++        return;
++    }
++    sysclk = clock_get_hz(s->rcc->clock_muxes[RCC_CLOCK_MUX_SYSCLK].out);
++    hclk = clock_get_hz(s->rcc->clock_muxes[RCC_CLOCK_MUX_HCLK].out);
++    breach(s, BREACH_SYSCLK, range == 2 && sysclk > 26000000,
++           "SYSCLK %" PRIu64 " Hz above range 2's 26000000 Hz (VOS %u%s)", sysclk, CR1_VOS(cr1), why);
++    for (unsigned i = 0; i < RCC_NUM_PLL && range == 2 && !pll_over; i++) {
++        static const char *const pll_name[RCC_NUM_PLL] = { "PLL", "PLLSAI1", "PLLSAI2" };
++        static const char channel_name[RCC_NUM_CHANNEL_PLL_OUT] = { 'P', 'Q', 'R' };
++        const RccPllState *pll = &s->rcc->plls[i];
++        const uint64_t vco = (uint64_t)clock_get_hz(pll->in) * pll->vco_multiplier;
++
++        if (!pll->enabled) {
++            continue;
++        }
++        if (vco > 128000000) {
++            pll_over = true;
++            snprintf(pll_text, sizeof pll_text, "%s's VCO %" PRIu64 " Hz above range 2's 128000000 Hz",
++                     pll_name[i], vco);
++        }
++        for (unsigned c = 0; c < RCC_NUM_CHANNEL_PLL_OUT && !pll_over; c++) {
++            const uint64_t hz = pll->channel_exists[c] && pll->channel_enabled[c] ?
++                                clock_get_hz(pll->channels[c]) : 0;
++
++            if (hz > 26000000) {
++                pll_over = true;
++                snprintf(pll_text, sizeof pll_text, "%s's %c output %" PRIu64 " Hz above range 2's 26000000 Hz",
++                         pll_name[i], channel_name[c], hz);
++            }
++        }
++    }
++    breach(s, BREACH_PLL, pll_over, "%s (VOS %u%s)", pll_text, CR1_VOS(cr1), why);
++    latency = s->flash_acr & 7;
++    needed = latency_needed(hclk, range);
++    breach(s, BREACH_LATENCY, latency < needed,
++           "FLASH_ACR LATENCY %u below the %u wait states HCLK %" PRIu64 " Hz needs in range %u%s",
++           latency, needed, hclk, range, why);
++    breach(s, BREACH_LPRUN, (cr1 & CR1_LPR) && sysclk > 2000000,
++           "SYSCLK %" PRIu64 " Hz above low-power run's 2000000 Hz (PWR_CR1 LPR)", sysclk);
++}
++
++static void vcore_rcc_written(Stm32l4x5RccState *rcc)
++{
++    if (l4_rtc_pwr != NULL) {
++        vcore_check(l4_rtc_pwr);
++    }
++}
++
++static void vcore_acr_written(uint32_t acr)
++{
++    if (l4_rtc_pwr != NULL) {
++        l4_rtc_pwr->flash_acr = acr;
++        vcore_check(l4_rtc_pwr);
++    }
++}
++
++/* "RANGE VOSF LPR SYSCLK HCLK LATENCY", then "|KIND COUNT TEXT" for each
++ * kind of breach seen since the emulator started, the last one's values. */
++static char *pwr_get(Object *obj, Error **errp)
++{
++    Stm32L4RtcPwr *s = l4_rtc_pwr;
++    GString *out = g_string_new(NULL);
++
++    if (s == NULL || s->rcc == NULL) {
++        error_setg(errp, "no L4 PWR on this machine");
++        return g_string_free(out, true);
++    }
++    g_string_append_printf(out, "%u %u %u %" PRIu64 " %" PRIu64 " %u", CR1_VOS(s->pwr[PWR_CR1 / 4]),
++                           vos_settling(s), !!(s->pwr[PWR_CR1 / 4] & CR1_LPR),
++                           (uint64_t)clock_get_hz(s->rcc->clock_muxes[RCC_CLOCK_MUX_SYSCLK].out),
++                           (uint64_t)clock_get_hz(s->rcc->clock_muxes[RCC_CLOCK_MUX_HCLK].out), s->flash_acr & 7);
++    for (unsigned k = 0; k < BREACH_COUNT; k++) {
++        if (s->breach_count[k]) {
++            g_string_append_printf(out, "|%s %u %s", breach_name[k], s->breach_count[k], s->breach_text[k]);
++        }
++    }
++    return g_string_free(out, false);
++}
++
 +static uint64_t pwr_read(void *opaque, hwaddr at, unsigned size)
 +{
 +    Stm32L4RtcPwr *s = opaque;
 +
++    if (at == PWR_SR2) {
++        /* The low-power regulator always ready; REGLPF as LPR asks it. */
++        return SR2_REGLPS | (s->pwr[PWR_CR1 / 4] & CR1_LPR ? SR2_REGLPF : 0) |
++               (vos_settling(s) ? SR2_VOSF : 0);
++    }
 +    return at < sizeof s->pwr ? s->pwr[at / 4] : 0;
 +}
 +
@@ -2369,8 +2804,28 @@ index 0000000..1c683dc
 +        s->pwr[PWR_SR1 / 4] &= ~(value & 0x1f) & ~((value & SR1_SBF) ? SR1_SBF : 0);
 +        return;
 +    }
-+    if (at == PWR_SR1 || at == 0x14 || at >= sizeof s->pwr) {
++    if (at == PWR_SR1 || at == PWR_SR2 || at >= sizeof s->pwr) {
 +        return; /* read only */
++    }
++    if (at == PWR_CR1) {
++        const unsigned was = CR1_VOS(s->pwr[PWR_CR1 / 4]);
++        unsigned vos = CR1_VOS(value);
++
++        if (vos != 1 && vos != 2) {
++            breach(s, BREACH_VOS, true, "PWR_CR1 VOS written %u, which only 1 and 2 may be: kept at %u",
++                   vos, was);
++            breach(s, BREACH_VOS, false, "%s", "");
++            value = deposit32(value, 9, 2, was);
++            vos = was;
++        }
++        if (vos != was) {
++            s->vos_settled_ns = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) + VOS_SETTLE_NS;
++            qemu_log_mask(LOG_UNIMP, "stm32l4: VOS from range %u to %u, VOSF for %d ns\n",
++                          was, vos, VOS_SETTLE_NS);
++        }
++        s->pwr[PWR_CR1 / 4] = value;
++        vcore_check(s);
++        return;
 +    }
 +    s->pwr[at / 4] = value;
 +}
@@ -2406,6 +2861,9 @@ index 0000000..1c683dc
 +     * domain's, which a reset keeps. */
 +    memset(s->pwr, 0, sizeof s->pwr);
 +    s->pwr[PWR_CR1 / 4] = 0x200;        /* VOS range 1 */
++    s->vos_settled_ns = 0;
++    s->flash_acr = 0x600;               /* the flash's own reset value */
++    memset(s->breach_now, 0, sizeof s->breach_now);
 +    s->pwr[PWR_CR3 / 4] = BIT(15);      /* EIWUL: the internal wake-up line on */
 +    s->asleep = 0;
 +    s->wpr_step = 0;
@@ -2433,11 +2891,13 @@ index 0000000..1c683dc
 +    DEVICE_CLASS(klass)->user_creatable = false;
 +}
 +
-+void stm32l4_rtc_pwr_create(MemoryRegion *system, qemu_irq alarm, qemu_irq wakeup, MemoryRegion *sram1,
-+                            MemoryRegion *sram2, uint32_t *csr, SysTickState *systick)
++void stm32l4_rtc_pwr_create(Object *soc, MemoryRegion *system, qemu_irq alarm, qemu_irq wakeup,
++                            MemoryRegion *sram1, MemoryRegion *sram2, Stm32l4x5RccState *rcc,
++                            SysTickState *systick)
 +{
 +    DeviceState *dev = qdev_new(TYPE_STM32L4_RTC_PWR);
 +    Stm32L4RtcPwr *s = STM32L4_RTC_PWR(dev);
++    uint32_t *csr = &rcc->csr;
 +
 +    stop_systick = systick;
 +    stop_poll = timer_new_ns(QEMU_CLOCK_VIRTUAL, stop_look, NULL);
@@ -2464,6 +2924,13 @@ index 0000000..1c683dc
 +    memory_region_add_subregion(system, 0x40007000, &s->pwr_mem);
 +    l4_rtc_pwr = s;
 +    arm_m_deep_sleep = l4_deep_sleep;
++    s->rcc = rcc;
++    s->flash_acr = 0x600;
++    stm32l4x5_rcc_written = vcore_rcc_written;
++    stm32_flash_l4_acr_written = vcore_acr_written;
++    object_property_add_str(soc, "pwr", pwr_get, NULL);
++    object_property_set_description(soc, "pwr", "the core's voltage range: RANGE VOSF LPR SYSCLK HCLK "
++                                    "LATENCY, then |KIND COUNT TEXT for each breach of its limits seen");
 +    sysbus_realize_and_unref(SYS_BUS_DEVICE(dev), &error_fatal);
 +}
 +
@@ -3711,7 +4178,7 @@ index 0000000..9ab2de6
 +
 +DEFINE_TYPES(io_info)
 diff --git a/hw/arm/stm32l4x5_soc.c b/hw/arm/stm32l4x5_soc.c
-index 16e3505..862d665 100644
+index 16e3505..9b49820 100644
 --- a/hw/arm/stm32l4x5_soc.c
 +++ b/hw/arm/stm32l4x5_soc.c
 @@ -28,12 +28,14 @@
@@ -3806,8 +4273,8 @@ index 16e3505..862d665 100644
      /* RESERVED:    0x40001800, 0x1000 */
 -    create_unimplemented_device("RTC",       0x40002800, 0x400);
 +    /* The RTC's alarm and wake-up on EXTI lines 18 and 20, PWR beside it. */
-+    stm32l4_rtc_pwr_create(system_memory, qdev_get_gpio_in(DEVICE(&s->exti), 18),
-+                           qdev_get_gpio_in(DEVICE(&s->exti), 20), &s->sram1, &s->sram2, &s->rcc.csr,
++    stm32l4_rtc_pwr_create(OBJECT(dev_soc), system_memory, qdev_get_gpio_in(DEVICE(&s->exti), 18),
++                           qdev_get_gpio_in(DEVICE(&s->exti), 20), &s->sram1, &s->sram2, &s->rcc,
 +                           &s->armv7m.systick[M_REG_NS]);
      create_unimplemented_device("WWDG",      0x40002C00, 0x400);
 -    create_unimplemented_device("IWDG",      0x40003000, 0x400);
@@ -22760,7 +23227,7 @@ index 0000000..f484570
 +
 +type_init(nrf24_register_types)
 diff --git a/hw/misc/stm32l4x5_rcc.c b/hw/misc/stm32l4x5_rcc.c
-index 59d428f..0e32a80 100644
+index 59d428f..7d775a0 100644
 --- a/hw/misc/stm32l4x5_rcc.c
 +++ b/hw/misc/stm32l4x5_rcc.c
 @@ -466,6 +466,15 @@ static void rcc_update_cr_register(Stm32l4x5RccState *s, uint32_t previous_value
@@ -22806,7 +23273,18 @@ index 59d428f..0e32a80 100644
      rcc_update_irq(s);
  }
  
-@@ -1213,7 +1242,8 @@ static void stm32l4x5_rcc_write(void *opaque, hwaddr addr,
+@@ -1066,6 +1095,10 @@ static uint64_t stm32l4x5_rcc_read(void *opaque, hwaddr addr,
+     return retvalue;
+ }
+ 
++/* hull: told after each write, for the core's voltage range to be judged
++ * against the clocks (hw/arm/stm32_parts.c). */
++void (*stm32l4x5_rcc_written)(Stm32l4x5RccState *s);
++
+ static void stm32l4x5_rcc_write(void *opaque, hwaddr addr,
+                                   uint64_t val64, unsigned int size)
+ {
+@@ -1213,13 +1246,17 @@ static void stm32l4x5_rcc_write(void *opaque, hwaddr addr,
          rcc_update_bdcr(s);
          break;
      case A_CSR:
@@ -22816,7 +23294,16 @@ index 59d428f..0e32a80 100644
          rcc_update_csr(s);
          break;
      default:
-@@ -1388,8 +1418,9 @@ static void stm32l4x5_rcc_realize(DeviceState *dev, Error **errp)
+         qemu_log_mask(LOG_GUEST_ERROR,
+                       "%s: Bad offset 0x%"HWADDR_PRIx"\n", __func__, addr);
+     }
++    if (stm32l4x5_rcc_written != NULL) {
++        stm32l4x5_rcc_written(s);
++    }
+ }
+ 
+ static const MemoryRegionOps stm32l4x5_rcc_ops = {
+@@ -1388,8 +1425,9 @@ static void stm32l4x5_rcc_realize(DeviceState *dev, Error **errp)
      Stm32l4x5RccState *s = STM32L4X5_RCC(dev);
      size_t i;
  
@@ -30611,12 +31098,39 @@ index c1deccb..61e4d66 100644
  ))
  
  hw_arch += {'xtensa': xtensa_ss}
+diff --git a/include/hw/arm/armv7m.h b/include/hw/arm/armv7m.h
+index 5c057ab..af71447 100644
+--- a/include/hw/arm/armv7m.h
++++ b/include/hw/arm/armv7m.h
+@@ -95,6 +95,22 @@ struct ARMv7MState {
+     Clock *refclk;
+     Clock *cpuclk;
+ 
++    /*
++     * hull: the debug block's DEMCR (0xe000edfc) and the DWT (0xe0001000)
++     * of a mainline core: its cycle counter counts the cpuclk's cycles in
++     * the virtual clock's time, CYCCNT folded into cyccnt_base wherever its
++     * rate or its enables change; the comparators are kept and do nothing.
++     */
++    MemoryRegion demcrmem;
++    MemoryRegion dwtmem;
++    uint32_t demcr;
++    uint32_t dwt_ctrl;
++    uint32_t dwt_comp[4][3];
++    bool dwt_locked;
++    uint32_t cyccnt_base;
++    int64_t cyccnt_ns;
++    uint64_t cyccnt_hz;
++
+     /* Properties */
+     char *cpu_type;
+     /* MemoryRegion the board provides to us (with its devices, RAM, etc) */
 diff --git a/include/hw/arm/stm32_flash.h b/include/hw/arm/stm32_flash.h
 new file mode 100644
-index 0000000..12b01ea
+index 0000000..4a26eb3
 --- /dev/null
 +++ b/include/hw/arm/stm32_flash.h
-@@ -0,0 +1,20 @@
+@@ -0,0 +1,24 @@
 +/*
 + * stm32_flash.h -- the internal flash of an STM32F1 or L4 and the controller
 + * that programs and erases it, for hull.
@@ -30632,6 +31146,10 @@ index 0000000..12b01ea
 + * over USART1 (stm32_loader_rom.c), and else in its flash. */
 +void stm32_boot0_property(ObjectClass *machine);
 +
++/* Told the L4's FLASH_ACR after each write to it, where set: its LATENCY is
++ * judged against HCLK and the core's voltage range (hw/arm/stm32_parts.c). */
++extern void (*stm32_flash_l4_acr_written)(uint32_t acr);
++
 +/* `size` bytes at 0x08000000 and at 0, their controller at 0x40022000, its
 + * interrupt `irq`; an L4's where `l4`, else an F1's of 1K pages. Its bytes are
 + * the image's of `-drive if=mtd` where there is one, and else what -kernel
@@ -30639,10 +31157,10 @@ index 0000000..12b01ea
 +void stm32_flash_create(MemoryRegion *system, uint32_t size, bool l4, qemu_irq irq, qemu_irq nmi);
 diff --git a/include/hw/arm/stm32_parts.h b/include/hw/arm/stm32_parts.h
 new file mode 100644
-index 0000000..fc7df32
+index 0000000..355cf46
 --- /dev/null
 +++ b/include/hw/arm/stm32_parts.h
-@@ -0,0 +1,69 @@
+@@ -0,0 +1,75 @@
 +/*
 + * stm32_parts.h -- what qemu's STM32F100 and STM32L4x5 leave out and a
 + * firmware waits for, for hull: the general and basic timers, the independent
@@ -30696,9 +31214,16 @@ index 0000000..fc7df32
 + * Stop 0 to 2 a WFI that an interrupt ends, the timers and `systick` standing
 + * still meanwhile as their clocks do, Standby and Shutdown the core
 + * off until the RTC wakes it by a reset, `sram1` lost and `sram2` unless
-+ * kept, a shutdown's end a brown-out reset's in the RCC's `csr`. */
-+void stm32l4_rtc_pwr_create(MemoryRegion *system, qemu_irq alarm, qemu_irq wakeup, MemoryRegion *sram1,
-+                            MemoryRegion *sram2, uint32_t *csr, SysTickState *systick);
++ * kept, a shutdown's end a brown-out reset's in `rcc`'s CSR. And the core's
++ * voltage range, PWR_CR1's VOS with SR2's VOSF while the regulator settles,
++ * judged against `rcc`'s clocks and FLASH_ACR's wait states at each write to
++ * any of them: a breach of range 2's limits, or of low-power run's, is a
++ * guest error, logged once a kind, and on `soc` the property "pwr" says the
++ * range and every breach seen. */
++struct Stm32l4x5RccState;
++void stm32l4_rtc_pwr_create(Object *soc, MemoryRegion *system, qemu_irq alarm, qemu_irq wakeup,
++                            MemoryRegion *sram1, MemoryRegion *sram2, struct Stm32l4x5RccState *rcc,
++                            SysTickState *systick);
 +
 +/* The L4's (hw/arm/stm32l4_io.c): the pins of `gpio`, ports A to H, as the
 + * inputs of `timer`, TIM1 to TIM5 at 0 to 4, in an encoder mode; on `soc`
@@ -30708,7 +31233,6 @@ index 0000000..fc7df32
 + * common registers at 0x50040300, `adc_clock` the RCC's ADC clock, `hclk`
 + * the bus's, `irq` its interrupt. */
 +struct Stm32l4x5GpioState;
-+struct Stm32l4x5RccState;
 +void stm32l4_io_create(Object *soc, MemoryRegion *system, struct Stm32l4x5GpioState *gpio,
 +                       DeviceState *const *timer, struct Stm32l4x5RccState *rcc, Clock *adc_clock,
 +                       Clock *hclk, qemu_irq irq);
@@ -32302,6 +32826,18 @@ index 0000000..8cca23b
 +}
 +
 +#endif
+diff --git a/include/hw/misc/stm32l4x5_rcc.h b/include/hw/misc/stm32l4x5_rcc.h
+index 0fbfba5..7da4353 100644
+--- a/include/hw/misc/stm32l4x5_rcc.h
++++ b/include/hw/misc/stm32l4x5_rcc.h
+@@ -236,4 +236,7 @@ struct Stm32l4x5RccState {
+     uint64_t sai2_extclk_frequency;
+ };
+ 
++/* hull: called after each write to the RCC's registers, where set. */
++extern void (*stm32l4x5_rcc_written)(Stm32l4x5RccState *s);
++
+ #endif /* HW_STM32L4X5_RCC_H */
 diff --git a/include/hw/net/esp32_emac.h b/include/hw/net/esp32_emac.h
 new file mode 100644
 index 0000000..30c3f9a
