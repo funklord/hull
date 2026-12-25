@@ -996,6 +996,8 @@ static const key pc_keys[] = {
 	{ .name = "flash",   .type = RECORD, .record = &board_flash },
 	{ .name = "supply",  .type = RECORD, .record = &board_supply },
 	{ .name = "lora",    .type = STRING, .value = nonempty },
+	/* (nrf24 NAME): an nRF24L01+ on an ESP32's VSPI, on the air NAME. */
+	{ .name = "nrf24",   .type = STRING, .value = nonempty },
 	{ .name = "wifi",    .type = RECORD, .record = &wifi },
 	{ .name = "i2c",     .type = ENTRIES, .record = &i2c, .entry = "device" },
 	{ .name = "gpu",     .type = CHOICE, .choices = gpu_values },

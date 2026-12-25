@@ -1142,6 +1142,68 @@ if [ -n "${LORA_FW:-}" ] && [ -n "${LORA_QEMU:-}" ] && [ -n "${esp:-}" ] && [ -L
 else
 	printf 'board: no LoRa tried: no xtensa-esp32-elf-gcc, no make esp-qemu-lora, or no ESP32 fetched\n'
 fi
+# nRF24L01+s on ESP32s' VSPI (CSN 5, CE 4, IRQ 16), on one air by their
+# places (section 8.2): a sender 5 m from a listener, -61 dBm at 0 dBm
+# and 1 Mbit/s, its five packets of growing length (dynamic payloads)
+# acknowledged -- TX_DS, each ACK with the listener's ack payload -- and
+# RPD set above -64; a second sender 300 m off, -114 against the -85 a
+# receiver hears at 1 Mbit/s, retransmitting 15 times and saying MAX_RT,
+# its packets counted lost at the listener. Each sends one packet by
+# W_TX_PAYLOAD_NOACK last, TX_DS with no ACK; the near one's heard.
+if [ -n "${LORA_FW:-}" ] && [ -n "${LORA_QEMU:-}" ] && [ -n "${esp:-}" ] && [ -L "$root/cache/hull/${esp##*/}" ] &&
+   [ -f "$LORA_FW/nrf24-sender.flash" ]; then
+	cp "$LORA_FW/nrf24-sender.flash" "$root/ns.fw"
+	cp "$LORA_FW/nrf24-listener.flash" "$root/nl.fw"
+	printf '(machines\n  (na (backend pc) (source "image:./ns.fw") (place (x 0) (y 0)) (tuning (pc (machine esp32-devkitc) (nrf24 "shed"))))\n  (nb (backend pc) (source "image:./nl.fw") (place (x 5) (y 0)) (tuning (pc (machine esp32) (nrf24 "shed"))))\n  (nc (backend pc) (source "image:./ns.fw") (place (x 300) (y 0)) (tuning (pc (machine esp32-devkitc) (nrf24 "shed")))))\n' \
+		> "$root/nrf24.conf"
+	mkdir -p "$root/run-lora"
+	chmod 700 "$root/run-lora"
+	(cd "$root" && XDG_RUNTIME_DIR=$root/run-lora HULL_ESP_LORA_QEMU=$LORA_QEMU \
+		exec timeout -k 2 90 "$hull" run -f "$root/nrf24.conf" > "$root/nrf24.out" 2>&1) &
+	runner=$!
+	tries=0
+	until { grep -q 'na | done' "$root/nrf24.out" && grep -q 'nc | done' "$root/nrf24.out"; } 2> /dev/null ||
+	      [ "$tries" -ge 150 ]; do
+		tries=$((tries + 1))
+		sleep 0.5
+	done
+	sleep 1
+	XDG_RUNTIME_DIR=$root/run-lora timeout 10 "$hull" segment lora-shed > "$root/nrf24.counts" 2>&1
+	XDG_RUNTIME_DIR=$root/run-lora timeout 30 "$hull" stop na > /dev/null 2>&1
+	XDG_RUNTIME_DIR=$root/run-lora timeout 30 "$hull" stop nb > /dev/null 2>&1
+	XDG_RUNTIME_DIR=$root/run-lora timeout 30 "$hull" stop nc > /dev/null 2>&1
+	wait "$runner"
+	cases=$((cases + 1))
+	grep -q 'na | radio 0c 03' "$root/nrf24.out" && grep -q 'nb | radio 0c 03' "$root/nrf24.out" ||
+		fail "an ESP32's firmware did not write and read its nRF24L01+" "$(cat "$root/nrf24.out")"
+	cases=$((cases + 1))
+	[ "$(grep -c 'na | sent [1-5] arc' "$root/nrf24.out")" -eq 5 ] && grep -q 'na | ack ack0' "$root/nrf24.out" &&
+		grep -q 'na | ack ack4' "$root/nrf24.out" ||
+		fail "5 m off, the sender's packets were not all acknowledged with ack payloads" "$(cat "$root/nrf24.out")"
+	cases=$((cases + 1))
+	grep -q 'nb | got ping 1 pipe 1 width 6 rpd 1' "$root/nrf24.out" &&
+		grep -q 'nb | got ping 12345 pipe 1 width 10 rpd 1' "$root/nrf24.out" &&
+		[ "$(grep -c 'nb | got ping' "$root/nrf24.out")" -eq 5 ] ||
+		fail "the listener did not keep each packet once at its dynamic width, RPD set" "$(cat "$root/nrf24.out")"
+	cases=$((cases + 1))
+	[ "$(grep -c 'nc | max_rt [1-5] plos' "$root/nrf24.out")" -eq 5 ] && grep -q 'nc | max_rt 5 plos 5' "$root/nrf24.out" &&
+		! grep -q 'nc | sent' "$root/nrf24.out" && grep -Eq '^nb +in .* lost=[1-9]' "$root/nrf24.counts" ||
+		fail "300 m off, a sender did not say MAX_RT for each packet, or its packets were not counted lost" \
+			"$(cat "$root/nrf24.out" "$root/nrf24.counts")"
+	cases=$((cases + 1))
+	grep -q 'na | noack sent' "$root/nrf24.out" && grep -q 'nc | noack sent' "$root/nrf24.out" &&
+		[ "$(grep -c 'nb | got unanswered' "$root/nrf24.out")" -eq 1 ] ||
+		fail "a no-ack packet was not sent without an ACK, or not heard once 5 m off" "$(cat "$root/nrf24.out")"
+	# And on a board not wired for one, refused naming those that are.
+	printf '(machine (backend pc) (source "image:./ns.fw") (tuning (pc (machine heltec-wifi-lora-32) (nrf24 "shed"))))\n' \
+		> "$root/nrfheltec.conf"
+	cases=$((cases + 1))
+	out=$(cd "$root" && timeout 30 "$hull" run -f "$root/nrfheltec.conf" 2>&1)
+	printf '%s\n' "$out" | grep -q 'nRF24L01+ is on esp32 and esp32-devkitc alone' ||
+		fail "an nRF24L01+ on a Heltec was not refused" "$out"
+else
+	printf 'board: no nRF24L01+ tried: no xtensa-esp32-elf-gcc, no make esp-qemu-lora, or no ESP32 fetched\n'
+fi
 # The WiFi needs no firmware built here, so not Espressif's GCC: the qemu
 # make esp-qemu-lora builds, which carries lcgamboa's WiFi, and the
 # published MicroPython image.

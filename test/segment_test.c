@@ -2321,6 +2321,42 @@ int main(void)
 			fail("an OOK radio 1000 m off", "heard a 32 kbit/s packet at -110 dBm, below OOK's -108, or its loss was not counted");
 		(void)next_raw(near, got, sizeof got, 2000);
 		(void)next_raw(loose, got, sizeof got, 2000);
+		/* An nRF24L01+'s packet, kind 4, at the power its PA sends at
+		 * (byte 24), not the place's 20 dBm: at 0 dBm and 1 Mbit/s, 10 m
+		 * off, -70, above -85; 1000 m off, -130, lost. At -18 dBm, -88
+		 * 10 m off: lost at 1 Mbit/s, heard at 250 kbit/s, above -94. */
+		if (hull_places_set("yard", "near", 10.0, 0.0, 20.0, why, sizeof why) != 0)
+			fail("placing the radio 10 m off", why);
+		radio[14] = 4u;
+		radio[15] = 0x09u;          /* 2476 MHz, RF_CH 76 */
+		radio[16] = 0xacu;
+		radio[18] = 0u;             /* 1 Mbit/s */
+		radio[24] = 0u;             /* 0 dBm */
+		send_raw(tx, radio, sizeof radio);
+		cases++;
+		n = next_raw(near, got, sizeof got, 2000);
+		if (n != sizeof radio || got[14] != 4u || got[22] != 1u || (int8_t)got[23] != -70)
+			fail("an nRF24 10 m off", "did not hear a 0 dBm packet at -70 dBm, marked");
+		cases++;
+		if (next_raw(far, got, sizeof got, 300) != 0u || counted("lora-yard", "far", HULL_SEGMENT_IN).lost != 5u)
+			fail("an nRF24 1000 m off", "heard a packet at -130 dBm, or its loss was not counted");
+		(void)next_raw(loose, got, sizeof got, 2000);
+		radio[24] = (uint8_t)-18;
+		send_raw(tx, radio, sizeof radio);
+		cases++;
+		if (next_raw(near, got, sizeof got, 300) != 0u || counted("lora-yard", "near", HULL_SEGMENT_IN).lost != 1u)
+			fail("an nRF24 10 m off", "heard a -18 dBm packet at -88 dBm at 1 Mbit/s, below -85");
+		(void)next_raw(loose, got, sizeof got, 2000);
+		(void)next_raw(far, got, sizeof got, 300);
+		radio[18] = 2u;             /* 250 kbit/s */
+		send_raw(tx, radio, sizeof radio);
+		cases++;
+		n = next_raw(near, got, sizeof got, 2000);
+		if (n != sizeof radio || got[22] != 1u || (int8_t)got[23] != -88)
+			fail("an nRF24 10 m off", "did not hear a -18 dBm packet at 250 kbit/s at -88 dBm, above -94");
+		(void)next_raw(loose, got, sizeof got, 2000);
+		(void)next_raw(far, got, sizeof got, 300);
+		radio[24] = 0u;
 		hull_places_forget("tx");
 		hull_places_forget("near");
 		hull_places_forget("far");

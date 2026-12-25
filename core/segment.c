@@ -180,7 +180,8 @@ typedef struct on_air {
 	const void *sender;           /* its port */
 	uint64_t    start, end;       /* ns; end 0 while on the air */
 	uint64_t    airtime;          /* the marker's, ns; 0 where none came */
-	uint8_t     channel[7];       /* kind, frequency, LoRa's bandwidth and SF or FSK's OOK and bitrate */
+	uint8_t     channel[7];       /* kind, frequency, LoRa's bandwidth and SF, FSK's OOK and bitrate, or an nRF24's rate */
+	int8_t      power;            /* an nRF24's packet: the dBm its PA sent it at */
 	const void *heard_by[MAX_PORTS];
 	double      dbm[MAX_PORTS];   /* NAN where either is not placed */
 	unsigned    heard_count;
@@ -714,15 +715,17 @@ static int tamper(way *w, uint64_t now, const uint8_t **frame, uint8_t *work, si
  * Collisions on a LoRa air (section 8.2). A radio sends a start marker,
  * kind 3, as its packet begins -- the packet's header with byte 24 the
  * kind it begins and the airtime in ns as its payload -- and the packet
- * itself, kind 1 or 2, as it ends. The segment keeps each packet from its
+ * itself, kind 1, 2 or 4, as it ends. The segment keeps each packet from its
  * marker, and judges it at each receiver as it ends against every other
  * on the same channel that overlapped it in time: the same frequency, and
  * for LoRa the same bandwidth and spreading factor (other spreading
  * factors are taken as orthogonal, as are LoRa and FSK), for FSK the same
  * modulation, FSK or OOK, and bitrate -- what a receiver demodulates,
  * as for LoRa; a packet of another bitrate or of OOK on the frequency is
- * not counted against it, though a real one would be some interference.
- * A marker of the first form, its payload the airtime alone, said the
+ * not counted against it, though a real one would be some interference;
+ * for an nRF24L01+'s (kind 4) the same RF_CH and rate, a neighbouring
+ * channel's 2 Mbit/s packet not counted against it, though it spreads
+ * into it. A marker of the first form, its payload the airtime alone, said the
  * kind it begins in byte 24; one now carries the packet's byte 24 as it
  * is -- an FSK packet's shape, OOK among it -- and the kind in a ninth
  * byte of its payload. It is heard only
@@ -732,11 +735,13 @@ static int tamper(way *w, uint64_t now, const uint8_t **frame, uint8_t *work, si
  */
 #define CAPTURE_DB 6.0
 
-/* A radio's frame on a LoRa air: 1 LoRa, 2 FSK, 3 a start marker; or 0. */
+/* A radio's frame on a LoRa air: 1 LoRa, 2 FSK, 3 a start marker, 4 an
+ * nRF24L01+'s packet or ACK (2.4 GHz, on the same air for its places:
+ * the kinds never hear each other); or 0. */
 static unsigned air_kind(const segment *s, const uint8_t *framed, size_t length)
 {
 	if (strncmp(s->key, "lora-", 5u) != 0 || length < 4u + 26u || framed[4 + 12] != 0x88u ||
-	    framed[4 + 13] != 0xb5u || framed[4 + 14] < 1u || framed[4 + 14] > 3u)
+	    framed[4 + 13] != 0xb5u || framed[4 + 14] < 1u || framed[4 + 14] > 4u)
 		return 0u;
 	return framed[4 + 14];
 }
@@ -750,7 +755,8 @@ static uint8_t marker_kind(const uint8_t *f, size_t frame)
 
 /* The channel a frame's packet is on, kind first: a marker's is the
  * packet's it begins. LoRa's adds its bandwidth and spreading factor,
- * FSK's whether it is OOK (byte 24's bit 2) and its bitrate (18 and 19). */
+ * FSK's whether it is OOK (byte 24's bit 2) and its bitrate (18 and 19),
+ * an nRF24's its rate (18), its frequency in MHz being 15 and 16. */
 static void air_channel(const uint8_t *f, size_t frame, uint8_t channel[7])
 {
 	memset(channel, 0, 7u);
@@ -762,7 +768,22 @@ static void air_channel(const uint8_t *f, size_t frame, uint8_t channel[7])
 		channel[4] = f[24] & 0x04u;
 		channel[5] = f[18];
 		channel[6] = f[19];
+	} else if (channel[0] == 4u) {
+		channel[4] = f[18];
 	}
+}
+
+/* What a placed radio hears from `t`, `dbm` by its place's power: an
+ * nRF24's at the power its PA sent at, byte 24, which its RF_SETUP sets,
+ * rather than the place's (tx N), which is a LoRa or WiFi radio's. */
+static double air_power(const segment *s, const on_air *t, const port *from, double dbm)
+{
+	hull_places_spot spot;
+
+	if (isnan(dbm) || t->channel[0] != 4u ||
+	    hull_places_spot_of(s->key + 5, from->machine, (long long)(now_ns() / 1000000u), &spot) != 0)
+		return dbm;
+	return dbm - spot.tx_dbm + t->power;
 }
 
 /* What `to` hears of `t`, dBm, decided at the first asking and kept. */
@@ -780,6 +801,8 @@ static double air_signal(segment *s, on_air *t, const port *to)
 	if (from == NULL || from->machine[0] == '\0' || to->machine[0] == '\0' ||
 	    hull_places_signal(s->key + 5, from->machine, to->machine, (long long)(now_ns() / 1000000u), &dbm) != 0)
 		dbm = NAN;
+	else
+		dbm = air_power(s, t, from, dbm);
 	if (t->heard_count < MAX_PORTS) {
 		t->heard_by[t->heard_count] = to;
 		t->dbm[t->heard_count++] = dbm;
@@ -857,6 +880,7 @@ static void air_began(segment *s, const port *from, const uint8_t *framed, size_
 	t->sender = from;
 	t->start = now;
 	air_channel(framed + 4, length - 4u, t->channel);
+	t->power = (int8_t)framed[4 + 24];
 	if (length >= 4u + 26u + 8u && framed[4 + 25] >= 8u)
 		for (unsigned b = 0u; b < 8u; b++)
 			t->airtime = t->airtime << 8 | framed[4 + 26 + b];
@@ -881,6 +905,7 @@ static on_air *air_ended(segment *s, const port *from, const uint8_t *framed)
 		t->sender = from;
 		t->start = now;
 		memcpy(t->channel, channel, 7u);
+		t->power = (int8_t)framed[4 + 24];
 	}
 	t->end = now;
 	return t;
@@ -2865,6 +2890,10 @@ static double lora_sensitivity(const uint8_t *f)
 	 * an SX1262's in GFSK too, which sends its bitrate in those units. OOK
 	 * (byte 24's bit 2): the SX1276's -117 dBm at 4.8 kbit/s and -108 at
 	 * 32, on the line through the two. */
+	/* An nRF24L01+'s packet (kind 4) by its rate, byte 18: the datasheet's
+	 * -85 dBm at 1 Mbit/s, -82 at 2 and -94 at 250 kbit/s. */
+	if (f[14] == 4u)
+		return f[18] == 1u ? -82.0 : f[18] == 2u ? -94.0 : -85.0;
 	if (f[14] == 2u) {
 		unsigned divider = (unsigned)f[18] << 8 | f[19];
 		double   bitrate = 32e6 / (divider != 0u ? divider : 1u);
@@ -2880,7 +2909,8 @@ static double lora_sensitivity(const uint8_t *f)
 
 /*
  * A frame to port `to` on a LoRa air, a LoRa packet's
- * (kind 1) or an FSK or OOK one's (kind 2), `t` its packet's time on the air.
+ * (kind 1), an FSK or OOK one's (kind 2) or an nRF24L01+'s (kind 4), `t`
+ * its packet's time on the air.
  * Where the machines are placed (core/places.c) it is heard at what the
  * distance between them leaves of it, the signal marked in the header --
  * byte 22 set, byte 23 the dBm, which the radio reports as the packet's
@@ -3066,7 +3096,7 @@ static void forward_on(segment *s, unsigned from, const uint8_t *framed, size_t 
 	}
 	{
 		unsigned kind = air_kind(s, framed, length);
-		on_air  *t = kind == 1u || kind == 2u ? air_ended(s, s->ports[from], framed) : NULL;
+		on_air  *t = kind == 1u || kind == 2u || kind == 4u ? air_ended(s, s->ports[from], framed) : NULL;
 
 		for (unsigned i = 0u; i < s->port_count; i++)
 			if (i != from)

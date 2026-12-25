@@ -20038,7 +20038,7 @@ index 0000000..94e1b9d
 +
 +type_init(esp_saradc_register_types)
 diff --git a/hw/misc/meson.build b/hw/misc/meson.build
-index dc9ff35..a5eb9f5 100644
+index dc9ff35..74396de 100644
 --- a/hw/misc/meson.build
 +++ b/hw/misc/meson.build
 @@ -138,6 +138,7 @@ system_ss.add(when: 'CONFIG_MSF2', if_true: files('msf2-sysreg.c'))
@@ -20049,7 +20049,7 @@ index dc9ff35..a5eb9f5 100644
    'esp32_dport.c',
    'esp32_rng.c',
    'esp32_rtc_cntl.c',
-@@ -145,17 +146,38 @@ system_ss.add(when: 'CONFIG_XTENSA_ESP32', if_true: files(
+@@ -145,17 +146,39 @@ system_ss.add(when: 'CONFIG_XTENSA_ESP32', if_true: files(
    'esp32_aes.c',
    'esp32_ledc.c',
    'esp32_flash_enc.c',
@@ -20057,6 +20057,7 @@ index dc9ff35..a5eb9f5 100644
 +  'ssi_psram.c',
 +  'sx127x.c',
 +  'sx126x.c',
++  'nrf24.c',
 +  'esp32_ana.c',
 +  'esp32_fe.c',
 +  'esp32_phya.c',
@@ -20090,7 +20091,7 @@ index dc9ff35..a5eb9f5 100644
  ))
  
  system_ss.add(when: 'CONFIG_RISCV_ESP32C5', if_true: files(
-@@ -227,11 +249,15 @@ system_ss.add(when: 'CONFIG_RISCV_ESP32P4', if_true: files(
+@@ -227,11 +250,15 @@ system_ss.add(when: 'CONFIG_RISCV_ESP32P4', if_true: files(
  system_ss.add(when: 'CONFIG_RISCV_ESP32C6', if_true: files(
    'esp32c6_cache.c',
    'esp32c6_i2c_ana_mst.c',
@@ -20106,7 +20107,7 @@ index dc9ff35..a5eb9f5 100644
    'esp32c6_spi_mem.c',
    'esp_sha.c',
    'esp32c3_sha.c',
-@@ -257,13 +283,16 @@ system_ss.add(when: 'CONFIG_RISCV_ESP32H2', if_true: files(
+@@ -257,13 +284,16 @@ system_ss.add(when: 'CONFIG_RISCV_ESP32H2', if_true: files(
  ))
  
  system_ss.add(when: 'CONFIG_XTENSA_ESP32S3', if_true: files(
@@ -20123,7 +20124,7 @@ index dc9ff35..a5eb9f5 100644
    'esp32s3_pms.c',
    'esp_hmac.c',
    'esp32s3_hmac.c'
-@@ -295,6 +324,7 @@ if gcrypt.found()
+@@ -295,6 +325,7 @@ if gcrypt.found()
      'esp32c6_aes.c',
      'esp_rsa.c',
      'esp32c6_rsa.c',
@@ -20131,6 +20132,870 @@ index dc9ff35..a5eb9f5 100644
      'esp_ecc.c',
    ))
    system_ss.add(when: [gcrypt, 'CONFIG_RISCV_ESP32H2'], if_true: files(
+diff --git a/hw/misc/nrf24.c b/hw/misc/nrf24.c
+new file mode 100644
+index 0000000..f484570
+--- /dev/null
++++ b/hw/misc/nrf24.c
+@@ -0,0 +1,858 @@
++/*
++ * Nordic nRF24L01+ 2.4 GHz transceiver, as cheap boards and home
++ * automation wire one to an ESP32's VSPI: its SPI commands and register
++ * file, three-deep TX and RX FIFOs, the CE and IRQ lines, and Enhanced
++ * ShockBurst -- addresses and six pipes, auto-acknowledge with
++ * retransmission (ARD, ARC, MAX_RT), ack payloads, dynamic payload
++ * length, no-ack packets -- at 250 kbit/s, 1 and 2 Mbit/s, RF_CH the
++ * channel at 2400 + RF_CH MHz.
++ *
++ * The air is a character device speaking the length-prefixed frames of
++ * qemu's stream netdev, as sx127x.c's: each packet an Ethernet frame to the
++ * broadcast address of type 0x88b5, of kind 4 on the core's lora-NAME
++ * segment, which hears it by distance, loses it below the receiver's
++ * sensitivity and to packets overlapping it on the same channel and rate,
++ * and marks the rest with the dBm heard (byte 22 set, 23 the dBm). Its
++ * header: 15 and 16 the frequency in MHz, 18 the rate (0 1 Mbit/s, 1 2,
++ * 2 250k), 19 the address width, 20 flags (bit 0 no-ack, 1 an ACK, 2 a
++ * dynamic payload length), 21 the PID and, in bits 4 and 5, the CRC's
++ * bytes, 24 the power the PA sends at in dBm; its payload the address,
++ * least significant byte first as the registers hold it, then the
++ * packet. A start marker (kind 3) goes as a packet begins and the packet
++ * as its air time ends, so that the core can collide packets that
++ * overlap.
++ *
++ * A receiver acknowledges as a real one does: an ACK of its own, kind 4
++ * with bit 1 of byte 20, on the air back to the sender after 130 us, with
++ * the ack payload loaded for the pipe; the sender waits for it ARD and an
++ * allowance for the air between emulators (ACK_SLACK_NS, the emulators'
++ * clocks not being locked together), then sends again, ARC times, and
++ * says MAX_RT. Duplicates -- a packet sent again because its ACK was
++ * lost -- are acknowledged and not kept, by PID and a checksum of the
++ * payload per pipe. RPD is set by a packet heard on the channel above
++ * -64 dBm (unplaced, -60). Not modelled: the carrier test (CONT_WAVE),
++ * the non-plus chip's ACTIVATE (taken and ignored), the air time of the
++ * PLL's settling apart from the 130 us before each packet, the CRC
++ * itself (a receiver keeps a packet only where its CRC length is the
++ * sender's), adjacent channels' interference.
++ */
++
++#include "qemu/osdep.h"
++#include "qemu/log.h"
++#include "qemu/timer.h"
++#include "qemu/module.h"
++#include "qapi/error.h"
++#include "hw/ssi/ssi.h"
++#include "hw/irq.h"
++#include "hw/qdev-properties.h"
++#include "hw/qdev-properties-system.h"
++#include "chardev/char-fe.h"
++#include "qom/object.h"
++
++#define TYPE_NRF24 "nrf24"
++OBJECT_DECLARE_SIMPLE_TYPE(Nrf24State, NRF24)
++
++enum {
++    REG_CONFIG = 0x00,
++    REG_EN_AA = 0x01,
++    REG_EN_RXADDR = 0x02,
++    REG_SETUP_AW = 0x03,
++    REG_SETUP_RETR = 0x04,
++    REG_RF_CH = 0x05,
++    REG_RF_SETUP = 0x06,
++    REG_STATUS = 0x07,
++    REG_OBSERVE_TX = 0x08,
++    REG_RPD = 0x09,
++    REG_RX_ADDR_P0 = 0x0a,
++    REG_RX_ADDR_P1 = 0x0b,
++    REG_RX_ADDR_P5 = 0x0f,
++    REG_TX_ADDR = 0x10,
++    REG_RX_PW_P0 = 0x11,
++    REG_RX_PW_P5 = 0x16,
++    REG_FIFO_STATUS = 0x17,
++    REG_DYNPD = 0x1c,
++    REG_FEATURE = 0x1d,
++};
++
++#define CMD_R_REGISTER     0x00
++#define CMD_W_REGISTER     0x20
++#define CMD_ACTIVATE       0x50
++#define CMD_R_RX_PL_WID    0x60
++#define CMD_R_RX_PAYLOAD   0x61
++#define CMD_W_TX_PAYLOAD   0xa0
++#define CMD_W_ACK_PAYLOAD  0xa8
++#define CMD_W_TX_NOACK     0xb0
++#define CMD_FLUSH_TX       0xe1
++#define CMD_FLUSH_RX       0xe2
++#define CMD_REUSE_TX_PL    0xe3
++#define CMD_NOP            0xff
++
++#define CONFIG_PRIM_RX     0x01
++#define CONFIG_PWR_UP      0x02
++#define CONFIG_CRCO        0x04
++#define CONFIG_EN_CRC      0x08
++
++#define STATUS_RX_DR       0x40
++#define STATUS_TX_DS       0x20
++#define STATUS_MAX_RT      0x10
++
++#define FEATURE_EN_DYN_ACK 0x01
++#define FEATURE_EN_ACK_PAY 0x02
++#define FEATURE_EN_DPL     0x04
++
++#define AIR_TYPE    0x88b5
++#define AIR_HEAD    (14 + 12)
++#define AIR_MAX     (4 + AIR_HEAD + 5 + 32)
++#define IN_MAX      (4 + AIR_HEAD + 256)   /* the longest frame of any radio on the air */
++#define NRF_KIND    4
++#define MARKER_KIND 3
++
++#define FLAG_NO_ACK 0x01
++#define FLAG_ACK    0x02
++#define FLAG_DPL    0x04
++
++#define SETTLE_NS     130000           /* Tstby2a, and the turnaround to an ACK */
++#define ACK_SLACK_NS  50000000         /* the air between emulators, allowed for */
++
++typedef struct Nrf24Packet {
++    uint8_t data[32];
++    uint8_t length;
++    uint8_t pipe;          /* received on; or an ack payload's */
++    bool no_ack;           /* W_TX_PAYLOAD_NOACK's */
++    bool ack_payload;      /* W_ACK_PAYLOAD's, for a PRX's ACK */
++    bool sent;             /* an ack payload sent, kept until a new PID */
++} Nrf24Packet;
++
++typedef enum {
++    NRF_IDLE,
++    NRF_SENDING,           /* a packet on the air until the timer */
++    NRF_WAITING,           /* for its ACK, until the timer */
++    NRF_ACKING,            /* a PRX's ACK on the air until the timer */
++} Nrf24Phase;
++
++struct Nrf24State {
++    SSIPeripheral parent_obj;
++
++    CharBackend air;
++    qemu_irq irq;
++    QEMUTimer *timer;
++    uint8_t reg[0x20];
++    uint8_t address[7][5];  /* RX_ADDR_P0 to P5 (P2 to P5 their first byte), TX_ADDR */
++    Nrf24Packet tx[3];
++    unsigned tx_count;
++    Nrf24Packet rx[3];
++    unsigned rx_count;
++    /* The SPI access under way: its command and how many bytes after it. */
++    uint8_t command;
++    unsigned at;
++    bool selected;
++    Nrf24Packet loading;    /* a payload being written */
++    bool ce;
++    bool reuse;
++    Nrf24Phase phase;
++    uint8_t pid;            /* the packet being sent's */
++    unsigned retries;       /* ARC_CNT */
++    unsigned lost;          /* PLOS_CNT */
++    bool rpd;
++    bool seen[6];           /* a packet kept per pipe, and its PID and checksum */
++    uint8_t seen_pid[6];
++    uint16_t seen_sum[6];
++    uint16_t id;            /* this radio's, in its frames' source */
++    uint8_t in[IN_MAX];     /* a frame from the air, being gathered */
++    uint32_t in_length;
++    uint8_t out[AIR_MAX];
++    uint32_t out_length;
++};
++
++static unsigned nrf24_width(Nrf24State *s)
++{
++    unsigned aw = s->reg[REG_SETUP_AW] & 3;
++
++    return aw == 0 ? 3 : aw + 2;            /* 00 is illegal: taken as 3 bytes */
++}
++
++/* 0 1 Mbit/s, 1 2 Mbit/s, 2 250 kbit/s, by RF_DR_LOW and RF_DR_HIGH. */
++static unsigned nrf24_rate(Nrf24State *s)
++{
++    uint8_t setup = s->reg[REG_RF_SETUP];
++
++    return setup & 0x20 ? 2 : setup & 0x08 ? 1 : 0;
++}
++
++static int8_t nrf24_power(Nrf24State *s)
++{
++    static const int8_t dbm[4] = { -18, -12, -6, 0 };
++
++    return dbm[(s->reg[REG_RF_SETUP] >> 1) & 3];
++}
++
++/* The CRC's bytes: forced on where any pipe auto-acknowledges. */
++static unsigned nrf24_crc(Nrf24State *s)
++{
++    if (!(s->reg[REG_CONFIG] & CONFIG_EN_CRC) && !(s->reg[REG_EN_AA] & 0x3f)) {
++        return 0;
++    }
++    return s->reg[REG_CONFIG] & CONFIG_CRCO ? 2 : 1;
++}
++
++static bool nrf24_dpl(Nrf24State *s, unsigned pipe)
++{
++    return (s->reg[REG_FEATURE] & FEATURE_EN_DPL) && (s->reg[REG_DYNPD] & (1u << pipe));
++}
++
++/* Air time in ns: the settling, then preamble, address, the packet
++ * control field's nine bits, payload and CRC at the rate. */
++static int64_t nrf24_airtime(Nrf24State *s, unsigned length)
++{
++    static const double rate_bps[3] = { 1e6, 2e6, 250e3 };
++    unsigned bits = 8 * (1 + nrf24_width(s) + length + nrf24_crc(s)) + 9;
++
++    return SETTLE_NS + (int64_t)(bits * 1e9 / rate_bps[nrf24_rate(s)]);
++}
++
++static uint8_t nrf24_status(Nrf24State *s)
++{
++    unsigned pipe = s->rx_count > 0 ? s->rx[0].pipe : 7;
++
++    return (s->reg[REG_STATUS] & 0x70) | (pipe << 1) | (s->tx_count == 3 ? 1 : 0);
++}
++
++static uint8_t nrf24_fifo_status(Nrf24State *s)
++{
++    return (s->reuse ? 0x40 : 0) | (s->tx_count == 3 ? 0x20 : 0) | (s->tx_count == 0 ? 0x10 : 0) |
++           (s->rx_count == 3 ? 0x02 : 0) | (s->rx_count == 0 ? 0x01 : 0);
++}
++
++/* IRQ, active low: an interrupt the CONFIG's masks leave. */
++static void nrf24_update_irq(Nrf24State *s)
++{
++    uint8_t unmasked = s->reg[REG_STATUS] & 0x70 & ~(s->reg[REG_CONFIG] & 0x70);
++
++    qemu_set_irq(s->irq, unmasked == 0);
++}
++
++static void nrf24_raise(Nrf24State *s, uint8_t flags)
++{
++    s->reg[REG_STATUS] |= flags;
++    nrf24_update_irq(s);
++}
++
++static void nrf24_pop(Nrf24Packet *fifo, unsigned *count, unsigned at)
++{
++    if (at >= *count) {
++        return;
++    }
++    memmove(&fifo[at], &fifo[at + 1], (*count - at - 1) * sizeof(*fifo));
++    (*count)--;
++}
++
++static void nrf24_reset_registers(Nrf24State *s)
++{
++    static const uint8_t pipe_byte[6] = { 0xe7, 0xc2, 0xc3, 0xc4, 0xc5, 0xc6 };
++
++    memset(s->reg, 0, sizeof(s->reg));
++    s->reg[REG_CONFIG] = CONFIG_EN_CRC;
++    s->reg[REG_EN_AA] = 0x3f;
++    s->reg[REG_EN_RXADDR] = 0x03;
++    s->reg[REG_SETUP_AW] = 0x03;
++    s->reg[REG_SETUP_RETR] = 0x03;
++    s->reg[REG_RF_CH] = 0x02;
++    s->reg[REG_RF_SETUP] = 0x0e;
++    s->reg[REG_STATUS] = 0x0e;
++    for (unsigned p = 0; p < 6; p++) {
++        memset(s->address[p], p < 2 ? pipe_byte[p] : 0, 5);
++        s->address[p][0] = pipe_byte[p];
++    }
++    memset(s->address[6], 0xe7, 5);
++    s->tx_count = s->rx_count = 0;
++    s->reuse = false;
++    s->phase = NRF_IDLE;
++    s->pid = 0;
++    s->retries = s->lost = 0;
++    s->rpd = false;
++    memset(s->seen, 0, sizeof(s->seen));
++    s->out_length = 0;
++    s->at = 0;
++    timer_del(s->timer);
++}
++
++/* The frame of a packet into s->out: `address` of the width, its flags,
++ * PID and payload. */
++static void nrf24_frame(Nrf24State *s, const uint8_t *address, uint8_t flags, uint8_t pid,
++                        const uint8_t *payload, unsigned length)
++{
++    unsigned aw = nrf24_width(s);
++    unsigned mhz = 2400 + (s->reg[REG_RF_CH] & 0x7f);
++    uint8_t *f = s->out + 4;
++
++    stl_be_p(s->out, AIR_HEAD + aw + length);
++    memset(f, 0xff, 6);
++    f[6] = 0x02;
++    f[7] = 0x00;
++    f[8] = 'N';
++    f[9] = 'R';
++    stw_be_p(f + 10, s->id);
++    stw_be_p(f + 12, AIR_TYPE);
++    f[14] = NRF_KIND;
++    f[15] = mhz >> 8;
++    f[16] = mhz & 0xff;
++    f[17] = 0;
++    f[18] = nrf24_rate(s);
++    f[19] = aw;
++    f[20] = flags;
++    f[21] = (pid & 3) | (nrf24_crc(s) << 4);
++    f[22] = 0;
++    f[23] = 0;
++    f[24] = (uint8_t)nrf24_power(s);
++    f[25] = aw + length;
++    memcpy(f + AIR_HEAD, address, aw);
++    if (length > 0) {
++        memcpy(f + AIR_HEAD + aw, payload, length);
++    }
++    s->out_length = 4 + AIR_HEAD + aw + length;
++}
++
++/* The packet in s->out beginning, `airtime` ns long: its start marker,
++ * kind 3, its header as it is and as its payload the airtime in 8 bytes
++ * and the kind it begins in a ninth, for the core's collisions. */
++static void nrf24_marker(Nrf24State *s, int64_t airtime)
++{
++    uint8_t marker[4 + AIR_HEAD + 9];
++    uint8_t *f = marker + 4;
++
++    if (!qemu_chr_fe_backend_connected(&s->air)) {
++        return;
++    }
++    stl_be_p(marker, AIR_HEAD + 9);
++    memcpy(f, s->out + 4, AIR_HEAD);
++    f[14] = MARKER_KIND;
++    f[25] = 9;
++    stq_be_p(f + AIR_HEAD, (uint64_t)airtime);
++    f[AIR_HEAD + 8] = NRF_KIND;
++    qemu_chr_fe_write_all(&s->air, marker, sizeof(marker));
++}
++
++static void nrf24_send_out(Nrf24State *s)
++{
++    if (qemu_chr_fe_backend_connected(&s->air)) {
++        qemu_chr_fe_write_all(&s->air, s->out, s->out_length);
++    }
++}
++
++static bool nrf24_ptx_on(Nrf24State *s)
++{
++    return (s->reg[REG_CONFIG] & CONFIG_PWR_UP) && !(s->reg[REG_CONFIG] & CONFIG_PRIM_RX);
++}
++
++static bool nrf24_prx_on(Nrf24State *s)
++{
++    return (s->reg[REG_CONFIG] & CONFIG_PWR_UP) && (s->reg[REG_CONFIG] & CONFIG_PRIM_RX) && s->ce;
++}
++
++/* The TX FIFO's first packet on the air, again where `again` (a
++ * retransmission, the same PID). */
++static void nrf24_transmit(Nrf24State *s, bool again)
++{
++    Nrf24Packet *p = &s->tx[0];
++    uint8_t flags = (p->no_ack ? FLAG_NO_ACK : 0) | (nrf24_dpl(s, 0) ? FLAG_DPL : 0);
++    int64_t airtime = nrf24_airtime(s, p->length);
++
++    if (!again) {
++        s->pid = (s->pid + 1) & 3;
++        s->retries = 0;
++    }
++    /* A dynamic length where EN_DPL and pipe 0's DYNPD say so, as the
++     * PTX's packet control field carries it; else the PRX's RX_PW. */
++    nrf24_frame(s, s->address[6], flags, s->pid, p->data, p->length);
++    nrf24_marker(s, airtime);
++    s->phase = NRF_SENDING;
++    timer_mod(s->timer, qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) + airtime);
++}
++
++/* A PTX with CE high sends while its FIFO has packets and MAX_RT is not
++ * standing. */
++static void nrf24_try_send(Nrf24State *s)
++{
++    if (s->phase != NRF_IDLE || !nrf24_ptx_on(s) || !s->ce || s->tx_count == 0 ||
++        (s->reg[REG_STATUS] & STATUS_MAX_RT) || s->tx[0].ack_payload) {
++        return;
++    }
++    nrf24_transmit(s, false);
++}
++
++/* A packet acknowledged, or one sent with none wanted: TX_DS, the packet
++ * out of the FIFO unless it is to be used again, and the next. */
++static void nrf24_sent(Nrf24State *s)
++{
++    s->phase = NRF_IDLE;
++    if (!s->reuse) {
++        nrf24_pop(s->tx, &s->tx_count, 0);
++    }
++    nrf24_raise(s, STATUS_TX_DS);
++    nrf24_try_send(s);
++}
++
++static void nrf24_timer(void *opaque)
++{
++    Nrf24State *s = opaque;
++    unsigned arc = s->reg[REG_SETUP_RETR] & 15;
++    int64_t ard = (int64_t)((s->reg[REG_SETUP_RETR] >> 4) + 1) * 250000;
++
++    switch (s->phase) {
++    case NRF_SENDING:
++        nrf24_send_out(s);
++        if ((s->reg[REG_EN_AA] & 1) && s->tx_count > 0 && !s->tx[0].no_ack) {
++            s->phase = NRF_WAITING;
++            timer_mod(s->timer, qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) + ard + ACK_SLACK_NS);
++            return;
++        }
++        nrf24_sent(s);
++        return;
++    case NRF_WAITING:
++        if (s->retries < arc && nrf24_ptx_on(s) && s->tx_count > 0) {
++            s->retries++;
++            nrf24_transmit(s, true);
++            return;
++        }
++        /* Not acknowledged: MAX_RT, the packet kept, nothing sent until it
++         * is cleared. */
++        s->phase = NRF_IDLE;
++        if (s->lost < 15) {
++            s->lost++;
++        }
++        nrf24_raise(s, STATUS_MAX_RT);
++        return;
++    case NRF_ACKING:
++        nrf24_send_out(s);
++        s->phase = NRF_IDLE;
++        return;
++    default:
++        return;
++    }
++}
++
++/* A checksum of a payload, to tell a retransmission from a new packet of
++ * the same PID, as the chip's CRC does. */
++static uint16_t nrf24_sum(const uint8_t *data, unsigned length)
++{
++    uint16_t sum = 0xffff;
++
++    for (unsigned i = 0; i < length; i++) {
++        sum = (uint16_t)((sum << 5) + (sum >> 11) + data[i] + 1);
++    }
++    return sum ^ length;
++}
++
++/* The pipe whose address `address` is, among those enabled, or -1. */
++static int nrf24_pipe(Nrf24State *s, const uint8_t *address, unsigned aw)
++{
++    for (unsigned p = 0; p < 6; p++) {
++        uint8_t full[5];
++
++        if (!(s->reg[REG_EN_RXADDR] & (1u << p))) {
++            continue;
++        }
++        memcpy(full, s->address[p < 2 ? p : 1], 5);
++        if (p >= 2) {
++            full[0] = s->address[p][0];
++        }
++        if (memcmp(full, address, aw) == 0) {
++            return p;
++        }
++    }
++    return -1;
++}
++
++/* A PRX's ACK for a packet on `pipe` of `pid`, its ack payload with it,
++ * on the air after the turnaround. */
++static void nrf24_acknowledge(Nrf24State *s, unsigned pipe, uint8_t pid, const uint8_t *address, bool duplicate)
++{
++    Nrf24Packet *with = NULL;
++
++    if ((s->reg[REG_FEATURE] & (FEATURE_EN_ACK_PAY | FEATURE_EN_DPL)) == (FEATURE_EN_ACK_PAY | FEATURE_EN_DPL)) {
++        for (unsigned i = 0; i < s->tx_count; i++) {
++            if (s->tx[i].ack_payload && s->tx[i].pipe == pipe && s->tx[i].sent == duplicate) {
++                with = &s->tx[i];
++                break;
++            }
++        }
++    }
++    nrf24_frame(s, address, FLAG_ACK | FLAG_DPL, pid, with ? with->data : NULL, with ? with->length : 0);
++    nrf24_marker(s, nrf24_airtime(s, with ? with->length : 0));
++    s->phase = NRF_ACKING;
++    timer_mod(s->timer, qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) + nrf24_airtime(s, with ? with->length : 0));
++    if (with && !with->sent) {
++        with->sent = true;
++        nrf24_raise(s, STATUS_TX_DS);
++    }
++}
++
++/* A frame of kind 4 heard: an ACK, where this radio waits for one; a
++ * packet, where it listens alike. */
++static void nrf24_hear(Nrf24State *s, const uint8_t *f, unsigned frame)
++{
++    unsigned aw = nrf24_width(s);
++    unsigned mhz = 2400 + (s->reg[REG_RF_CH] & 0x7f);
++    unsigned length;
++    const uint8_t *payload;
++    uint8_t pid = f[21] & 3;
++    int dbm = f[22] == 1 ? (int8_t)f[23] : -60;
++    int pipe;
++    bool duplicate;
++    uint16_t sum;
++
++    if (frame < AIR_HEAD || lduw_be_p(f + 12) != AIR_TYPE || f[14] != NRF_KIND ||
++        lduw_be_p(f + 10) == s->id || frame < AIR_HEAD + f[25] || f[25] < f[19] ||
++        f[25] - f[19] > 32 || !(s->reg[REG_CONFIG] & CONFIG_PWR_UP) ||
++        ((f[15] << 8) | f[16]) != mhz) {
++        return;
++    }
++    if (s->reg[REG_CONFIG] & CONFIG_PRIM_RX && s->ce && dbm > -64) {
++        s->rpd = true;
++    }
++    if (f[18] != nrf24_rate(s) || f[19] != aw || (f[21] >> 4) != nrf24_crc(s)) {
++        return;
++    }
++    length = f[25] - aw;
++    payload = f + AIR_HEAD + aw;
++    if (f[20] & FLAG_ACK) {
++        /* An ACK: the PTX's, on pipe 0, of the packet it waits on. */
++        if (s->phase != NRF_WAITING || memcmp(f + AIR_HEAD, s->address[0], aw) != 0 || pid != s->pid) {
++            return;
++        }
++        timer_del(s->timer);
++        if (length > 0) {
++            if (s->rx_count < 3) {
++                Nrf24Packet *p = &s->rx[s->rx_count++];
++
++                memcpy(p->data, payload, length);
++                p->length = length;
++                p->pipe = 0;
++                nrf24_raise(s, STATUS_RX_DR);
++            } else {
++                qemu_log_mask(LOG_GUEST_ERROR, "nrf24: an ack payload of %u bytes lost: the RX FIFO is full\n",
++                              length);
++            }
++        }
++        nrf24_sent(s);
++        return;
++    }
++    if (!nrf24_prx_on(s) || s->phase != NRF_IDLE || (pipe = nrf24_pipe(s, f + AIR_HEAD, aw)) < 0) {
++        return;
++    }
++    if (!!(f[20] & FLAG_DPL) != nrf24_dpl(s, pipe) ||
++        (!(f[20] & FLAG_DPL) && (length != (s->reg[REG_RX_PW_P0 + pipe] & 0x3f) || length == 0))) {
++        return;
++    }
++    sum = nrf24_sum(payload, length);
++    duplicate = s->seen[pipe] && s->seen_pid[pipe] == pid && s->seen_sum[pipe] == sum;
++    if (!duplicate) {
++        if (s->rx_count == 3) {
++            /* The RX FIFO full: the packet lost, and not acknowledged. */
++            qemu_log_mask(LOG_GUEST_ERROR, "nrf24: a packet on pipe %d lost: the RX FIFO is full\n", pipe);
++            return;
++        }
++        s->rx[s->rx_count].length = length;
++        s->rx[s->rx_count].pipe = pipe;
++        memcpy(s->rx[s->rx_count].data, payload, length);
++        s->rx_count++;
++        s->seen[pipe] = true;
++        s->seen_pid[pipe] = pid;
++        s->seen_sum[pipe] = sum;
++        /* The ACK with the last ack payload came through: that one done. */
++        for (unsigned i = 0; i < s->tx_count; i++) {
++            if (s->tx[i].ack_payload && s->tx[i].pipe == pipe && s->tx[i].sent) {
++                nrf24_pop(s->tx, &s->tx_count, i);
++                break;
++            }
++        }
++        nrf24_raise(s, STATUS_RX_DR);
++    }
++    if ((s->reg[REG_EN_AA] & (1u << pipe)) && !(f[20] & FLAG_NO_ACK)) {
++        nrf24_acknowledge(s, pipe, pid, f + AIR_HEAD, duplicate);
++    }
++}
++
++static uint8_t nrf24_read_register(Nrf24State *s, uint8_t address, unsigned index)
++{
++    switch (address) {
++    case REG_STATUS:
++        return nrf24_status(s);
++    case REG_OBSERVE_TX:
++        return (s->lost << 4) | s->retries;
++    case REG_RPD:
++        return s->rpd;
++    case REG_FIFO_STATUS:
++        return nrf24_fifo_status(s);
++    case REG_RX_ADDR_P0:
++    case REG_RX_ADDR_P1:
++        return index < 5 ? s->address[address - REG_RX_ADDR_P0][index] : 0;
++    case REG_TX_ADDR:
++        return index < 5 ? s->address[6][index] : 0;
++    default:
++        if (address >= REG_RX_ADDR_P0 && address <= REG_RX_ADDR_P5) {
++            return s->address[address - REG_RX_ADDR_P0][0];
++        }
++        return address < sizeof(s->reg) ? s->reg[address] : 0;
++    }
++}
++
++static void nrf24_write_register(Nrf24State *s, uint8_t address, unsigned index, uint8_t value)
++{
++    uint8_t before;
++
++    switch (address) {
++    case REG_STATUS:
++        s->reg[REG_STATUS] &= ~(value & 0x70);
++        nrf24_update_irq(s);
++        nrf24_try_send(s);           /* MAX_RT cleared: sending again */
++        return;
++    case REG_OBSERVE_TX:
++    case REG_RPD:
++    case REG_FIFO_STATUS:
++        return;
++    case REG_RX_ADDR_P0:
++    case REG_RX_ADDR_P1:
++        if (index < 5) {
++            s->address[address - REG_RX_ADDR_P0][index] = value;
++        }
++        return;
++    case REG_TX_ADDR:
++        if (index < 5) {
++            s->address[6][index] = value;
++        }
++        return;
++    case REG_CONFIG:
++        if (index > 0) {
++            return;
++        }
++        before = s->reg[REG_CONFIG];
++        s->reg[REG_CONFIG] = value & 0x7f;
++        if ((before & CONFIG_PRIM_RX) && !(value & CONFIG_PRIM_RX)) {
++            s->rpd = false;
++        }
++        if (!(value & CONFIG_PWR_UP) && s->phase != NRF_IDLE) {
++            /* Powered down: whatever was on the air ends. */
++            timer_del(s->timer);
++            s->phase = NRF_IDLE;
++        }
++        nrf24_update_irq(s);
++        nrf24_try_send(s);
++        return;
++    default:
++        if (index > 0) {
++            return;
++        }
++        if (address >= REG_RX_ADDR_P0 && address <= REG_RX_ADDR_P5) {
++            s->address[address - REG_RX_ADDR_P0][0] = value;
++        } else if (address < sizeof(s->reg)) {
++            s->reg[address] = value;
++        }
++        return;
++    }
++}
++
++/* A byte on SPI: the first after CSN falls the command, answered with
++ * STATUS; then its data. */
++static uint32_t nrf24_transfer(SSIPeripheral *dev, uint32_t value)
++{
++    Nrf24State *s = NRF24(dev);
++    uint8_t byte = value;
++    uint8_t command = s->command;
++    unsigned index;
++
++    if (s->at == 0) {
++        uint8_t status = nrf24_status(s);
++
++        s->command = byte;
++        s->at = 1;
++        s->loading.length = 0;
++        switch (byte) {
++        case CMD_FLUSH_TX:
++            s->tx_count = 0;
++            s->reuse = false;
++            break;
++        case CMD_FLUSH_RX:
++            s->rx_count = 0;
++            break;
++        case CMD_REUSE_TX_PL:
++            s->reuse = true;
++            nrf24_try_send(s);
++            break;
++        default:
++            break;
++        }
++        return status;
++    }
++    index = s->at - 1;
++    s->at++;
++    if (command < 0x20) {
++        return nrf24_read_register(s, command & 0x1f, index);
++    }
++    if (command < 0x40) {
++        nrf24_write_register(s, command & 0x1f, index, byte);
++        return 0;
++    }
++    switch (command) {
++    case CMD_R_RX_PL_WID:
++        return s->rx_count > 0 ? s->rx[0].length : 0;
++    case CMD_R_RX_PAYLOAD:
++        return s->rx_count > 0 && index < s->rx[0].length ? s->rx[0].data[index] : 0;
++    case CMD_W_TX_PAYLOAD:
++    case CMD_W_TX_NOACK:
++    case CMD_W_ACK_PAYLOAD ... CMD_W_ACK_PAYLOAD + 5:
++        if (s->loading.length < 32) {
++            s->loading.data[s->loading.length++] = byte;
++        }
++        return 0;
++    default:
++        return 0;
++    }
++}
++
++/* CSN: low begins an access, high ends it -- a payload read out leaves
++ * the RX FIFO, one written enters the TX FIFO. */
++static int nrf24_set_cs(SSIPeripheral *dev, bool high)
++{
++    Nrf24State *s = NRF24(dev);
++    uint8_t command = s->command;
++    Nrf24Packet *p;
++
++    if (!high) {
++        s->at = 0;
++        s->selected = true;
++        return 0;
++    }
++    if (!s->selected) {
++        return 0;
++    }
++    s->selected = false;
++    if (s->at == 0) {
++        return 0;
++    }
++    if (command == CMD_R_RX_PAYLOAD && s->at > 1 && s->rx_count > 0) {
++        nrf24_pop(s->rx, &s->rx_count, 0);
++    } else if ((command == CMD_W_TX_PAYLOAD || command == CMD_W_TX_NOACK ||
++                (command >= CMD_W_ACK_PAYLOAD && command <= CMD_W_ACK_PAYLOAD + 5)) &&
++               s->loading.length > 0) {
++        if (command == CMD_W_TX_NOACK && !(s->reg[REG_FEATURE] & FEATURE_EN_DYN_ACK)) {
++            qemu_log_mask(LOG_GUEST_ERROR, "nrf24: W_TX_PAYLOAD_NOACK without EN_DYN_ACK: ignored\n");
++            return 0;
++        }
++        if (command >= CMD_W_ACK_PAYLOAD && command <= CMD_W_ACK_PAYLOAD + 5 &&
++            !(s->reg[REG_FEATURE] & FEATURE_EN_ACK_PAY)) {
++            qemu_log_mask(LOG_GUEST_ERROR, "nrf24: W_ACK_PAYLOAD without EN_ACK_PAY: ignored\n");
++            return 0;
++        }
++        if (s->tx_count == 3) {
++            qemu_log_mask(LOG_GUEST_ERROR, "nrf24: a payload written to a full TX FIFO: lost\n");
++            return 0;
++        }
++        p = &s->tx[s->tx_count++];
++        *p = s->loading;
++        p->no_ack = command == CMD_W_TX_NOACK;
++        p->ack_payload = command >= CMD_W_ACK_PAYLOAD && command <= CMD_W_ACK_PAYLOAD + 5;
++        p->pipe = command & 7;
++        p->sent = false;
++        if (command == CMD_W_TX_PAYLOAD || command == CMD_W_TX_NOACK) {
++            s->reuse = false;
++        }
++        nrf24_try_send(s);
++    }
++    return 0;
++}
++
++/* CE: high, a PTX sends what its FIFO holds, a PRX listens. */
++static void nrf24_ce(void *opaque, int line, int level)
++{
++    Nrf24State *s = opaque;
++
++    s->ce = level;
++    if (!level && s->reg[REG_CONFIG] & CONFIG_PRIM_RX) {
++        s->rpd = false;
++    }
++    nrf24_try_send(s);
++}
++
++static int nrf24_can_receive(void *opaque)
++{
++    Nrf24State *s = opaque;
++
++    return sizeof(s->in) - s->in_length;
++}
++
++static void nrf24_receive(void *opaque, const uint8_t *buf, int size)
++{
++    Nrf24State *s = opaque;
++
++    memcpy(s->in + s->in_length, buf, size);
++    s->in_length += size;
++    while (s->in_length >= 4) {
++        uint32_t frame = ldl_be_p(s->in);
++
++        if (frame > sizeof(s->in) - 4) {
++            /* No frame of a radio's: the air's framing is lost, start over. */
++            s->in_length = 0;
++            return;
++        }
++        if (s->in_length < 4 + frame) {
++            return;
++        }
++        nrf24_hear(s, s->in + 4, frame);
++        memmove(s->in, s->in + 4 + frame, s->in_length - 4 - frame);
++        s->in_length -= 4 + frame;
++    }
++}
++
++static void nrf24_realize(SSIPeripheral *dev, Error **errp)
++{
++    Nrf24State *s = NRF24(dev);
++
++    s->timer = timer_new_ns(QEMU_CLOCK_VIRTUAL, nrf24_timer, s);
++    s->id = (uint16_t)g_random_int();
++    qdev_init_gpio_out_named(DEVICE(dev), &s->irq, "irq", 1);
++    qdev_init_gpio_in_named(DEVICE(dev), nrf24_ce, "ce", 1);
++    qemu_chr_fe_set_handlers(&s->air, nrf24_can_receive, nrf24_receive, NULL, NULL, s, NULL, true);
++    nrf24_reset_registers(s);
++}
++
++static void nrf24_reset(DeviceState *dev)
++{
++    Nrf24State *s = NRF24(dev);
++
++    nrf24_reset_registers(s);
++    nrf24_update_irq(s);
++}
++
++static Property nrf24_properties[] = {
++    DEFINE_PROP_CHR("chardev", Nrf24State, air),
++    DEFINE_PROP_END_OF_LIST(),
++};
++
++static void nrf24_class_init(ObjectClass *klass, void *data)
++{
++    DeviceClass *dc = DEVICE_CLASS(klass);
++    SSIPeripheralClass *k = SSI_PERIPHERAL_CLASS(klass);
++
++    k->realize = nrf24_realize;
++    k->transfer = nrf24_transfer;
++    k->set_cs = nrf24_set_cs;
++    k->cs_polarity = SSI_CS_LOW;
++    device_class_set_legacy_reset(dc, nrf24_reset);
++    device_class_set_props(dc, nrf24_properties);
++    dc->desc = "Nordic nRF24L01+ 2.4 GHz transceiver";
++}
++
++static const TypeInfo nrf24_info = {
++    .name = TYPE_NRF24,
++    .parent = TYPE_SSI_PERIPHERAL,
++    .instance_size = sizeof(Nrf24State),
++    .class_init = nrf24_class_init,
++};
++
++static void nrf24_register_types(void)
++{
++    type_register_static(&nrf24_info);
++}
++
++type_init(nrf24_register_types)
 diff --git a/hw/misc/stm32l4x5_rcc.c b/hw/misc/stm32l4x5_rcc.c
 index 59d428f..0e32a80 100644
 --- a/hw/misc/stm32l4x5_rcc.c
@@ -25214,7 +26079,7 @@ index 5866207..eef1567 100644
  config XTENSA_ESP32S3
      bool
 diff --git a/hw/xtensa/esp32.c b/hw/xtensa/esp32.c
-index c3cf32e..cdbd67e 100644
+index c3cf32e..6a4d634 100644
 --- a/hw/xtensa/esp32.c
 +++ b/hw/xtensa/esp32.c
 @@ -9,7 +9,10 @@
@@ -25489,16 +26354,18 @@ index c3cf32e..cdbd67e 100644
      qdev_init_gpio_in_named(DEVICE(s), esp32_timg_cpu_reset, ESP32_TIMG_WDT_CPU_RESET_GPIO, 2);
      qdev_init_gpio_in_named(DEVICE(s), esp32_timg_sys_reset, ESP32_TIMG_WDT_SYS_RESET_GPIO, 2);
  }
-@@ -710,6 +872,8 @@ struct Esp32MachineState {
+@@ -710,6 +872,10 @@ struct Esp32MachineState {
  
      Esp32SocState esp32;
      DeviceState *flash_dev;
 +    char *lora;        /* the chardev an SX1276 on VSPI talks to the air by */
 +    char *lora_pins;   /* its NSS, NRESET and DIO0, as GPIO numbers */
++    char *nrf24;       /* the chardev an nRF24L01+ on VSPI talks to the air by */
++    char *nrf24_pins;  /* its CE, CSN and IRQ, as GPIO numbers */
  };
  #define TYPE_ESP32_MACHINE MACHINE_TYPE_NAME("esp32")
  
-@@ -777,6 +941,20 @@ static void esp32_machine_init_openeth(Esp32SocState *ss)
+@@ -777,6 +943,20 @@ static void esp32_machine_init_openeth(Esp32SocState *ss)
      hwaddr desc_base = reg_base + 0x400;
      qemu_irq irq = qdev_get_gpio_in(DEVICE(&ss->intmatrix), ETS_ETH_MAC_INTR_SOURCE);
  
@@ -25519,7 +26386,7 @@ index c3cf32e..cdbd67e 100644
      DeviceState* open_eth_dev = qemu_create_nic_device("open_eth", true, NULL);
      if (!open_eth_dev) {
          return;
-@@ -790,6 +968,23 @@ static void esp32_machine_init_openeth(Esp32SocState *ss)
+@@ -790,6 +970,23 @@ static void esp32_machine_init_openeth(Esp32SocState *ss)
      memory_region_add_subregion(sys_mem, desc_base, sysbus_mmio_get_region(sbd, 1));
  }
  
@@ -25543,7 +26410,7 @@ index c3cf32e..cdbd67e 100644
  static void esp32_machine_init_sd(Esp32SocState *ss)
  {
      DriveInfo *dinfo = drive_get(IF_SD, 0, 0);
-@@ -806,6 +1001,113 @@ static void esp32_machine_init_sd(Esp32SocState *ss)
+@@ -806,6 +1003,173 @@ static void esp32_machine_init_sd(Esp32SocState *ss)
      }
  }
  
@@ -25581,6 +26448,44 @@ index c3cf32e..cdbd67e 100644
 +    qdev_connect_gpio_out_named(radio, "dio0", 0,
 +                                qdev_get_gpio_in_named(DEVICE(&ss->gpio), "in", dio0));
 +    /* NSS high, the radio unselected, until the firmware drives it. */
++    qemu_set_irq(qdev_get_gpio_in_named(radio, SSI_GPIO_CS, 0), 1);
++}
++
++/*
++ * An nRF24L01+ on the VSPI bus, SPI3, as the common modules are wired to an
++ * ESP32 and the RF24 library's ESP32 examples have it: SCK 18, MISO 19,
++ * MOSI 23, CSN on GPIO 5 worked by the firmware as a GPIO, as RF24 does,
++ * CE on GPIO 4, IRQ (active low) read on GPIO 16; nrf24-pins names
++ * others. On chip select 1 of the bus, apart from an SX1276's.
++ */
++static void esp32_machine_init_nrf24(Esp32MachineState *ms, Esp32SocState *ss)
++{
++    unsigned ce = 4, csn = 5, irq = 16;
++    Chardev *air = qemu_chr_find(ms->nrf24);
++    DeviceState *radio;
++    BusState *bus = qdev_get_child_bus(DEVICE(&ss->spi[3]), "spi");
++
++    if (!air) {
++        error_report("nrf24: no chardev %s", ms->nrf24);
++        exit(1);
++    }
++    if (ms->nrf24_pins &&
++        (sscanf(ms->nrf24_pins, "%u:%u:%u", &ce, &csn, &irq) != 3 ||
++         ce > 31 || csn > 31 || irq > 31)) {
++        error_report("nrf24-pins: CE:CSN:IRQ, each a GPIO below 32");
++        exit(1);
++    }
++    radio = qdev_new("nrf24");
++    qdev_prop_set_chr(radio, "chardev", air);
++    qdev_prop_set_uint8(radio, "cs", 1);
++    qdev_realize_and_unref(radio, bus, &error_fatal);
++    qdev_connect_gpio_out_named(DEVICE(&ss->gpio), "out", csn,
++                                qdev_get_gpio_in_named(radio, SSI_GPIO_CS, 0));
++    qdev_connect_gpio_out_named(DEVICE(&ss->gpio), "out", ce,
++                                qdev_get_gpio_in_named(radio, "ce", 0));
++    qdev_connect_gpio_out_named(radio, "irq", 0,
++                                qdev_get_gpio_in_named(DEVICE(&ss->gpio), "in", irq));
++    /* CSN high, the radio unselected, until the firmware drives it. */
 +    qemu_set_irq(qdev_get_gpio_in_named(radio, SSI_GPIO_CS, 0), 1);
 +}
 +
@@ -25643,6 +26548,28 @@ index c3cf32e..cdbd67e 100644
 +    ESP32_MACHINE(obj)->lora = g_strdup(value);
 +}
 +
++static char *esp32_get_nrf24(Object *obj, Error **errp)
++{
++    return g_strdup(ESP32_MACHINE(obj)->nrf24);
++}
++
++static void esp32_set_nrf24(Object *obj, const char *value, Error **errp)
++{
++    g_free(ESP32_MACHINE(obj)->nrf24);
++    ESP32_MACHINE(obj)->nrf24 = g_strdup(value);
++}
++
++static char *esp32_get_nrf24_pins(Object *obj, Error **errp)
++{
++    return g_strdup(ESP32_MACHINE(obj)->nrf24_pins);
++}
++
++static void esp32_set_nrf24_pins(Object *obj, const char *value, Error **errp)
++{
++    g_free(ESP32_MACHINE(obj)->nrf24_pins);
++    ESP32_MACHINE(obj)->nrf24_pins = g_strdup(value);
++}
++
 +static char *esp32_get_lora_pins(Object *obj, Error **errp)
 +{
 +    return g_strdup(ESP32_MACHINE(obj)->lora_pins);
@@ -25657,7 +26584,7 @@ index c3cf32e..cdbd67e 100644
  static void esp32_machine_init(MachineState *machine)
  {
      BlockBackend* blk = NULL;
-@@ -844,6 +1146,12 @@ static void esp32_machine_init(MachineState *machine)
+@@ -844,6 +1208,15 @@ static void esp32_machine_init(MachineState *machine)
      esp32_machine_init_i2c(ss);
  
      esp32_machine_init_openeth(ss);
@@ -25666,11 +26593,14 @@ index c3cf32e..cdbd67e 100644
 +    if (ms->lora) {
 +        esp32_machine_init_lora(ms, ss);
 +    }
++    if (ms->nrf24) {
++        esp32_machine_init_nrf24(ms, ss);
++    }
 +    esp32_machine_init_nand(ss);
  
      esp32_machine_init_sd(ss);
  
-@@ -946,6 +1254,12 @@ static void esp32_machine_class_init(ObjectClass *oc, void *data)
+@@ -946,6 +1319,18 @@ static void esp32_machine_class_init(ObjectClass *oc, void *data)
      mc->default_cpus = 2;
      mc->default_ram_size = 0;
      mc->fixup_ram_size = esp32_fixup_ram_size;
@@ -25680,6 +26610,12 @@ index c3cf32e..cdbd67e 100644
 +    object_class_property_add_str(oc, "lora-pins", esp32_get_lora_pins, esp32_set_lora_pins);
 +    object_class_property_set_description(oc, "lora-pins",
 +        "the radio's NSS:NRESET:DIO0 GPIOs, 18:14:26 as on a Heltec");
++    object_class_property_add_str(oc, "nrf24", esp32_get_nrf24, esp32_set_nrf24);
++    object_class_property_set_description(oc, "nrf24",
++        "a chardev for an nRF24L01+ 2.4 GHz radio on VSPI, its air");
++    object_class_property_add_str(oc, "nrf24-pins", esp32_get_nrf24_pins, esp32_set_nrf24_pins);
++    object_class_property_set_description(oc, "nrf24-pins",
++        "the radio's CE:CSN:IRQ GPIOs, 4:5:16 as RF24's examples wire one");
  }
  
  static const TypeInfo esp32_info = {

@@ -228,6 +228,8 @@ struct hull_machine {
 	char           *smc;            /* (tuning (pc (smc PATH))): the file holding Apple's SMC key */
 	char            osk[65];        /* and the key, read from it as the machine starts */
 	int             lora_fd;        /* the air's port on the core's switch */
+	char           *nrf24;          /* (tuning (pc (nrf24 NAME))): the air its nRF24L01+ is on */
+	int             nrf24_fd;       /* its port on the core's switch, segment lora-NAME */
 	char           *wifi_air;       /* (tuning (pc (wifi (air NAME)))): the WiFi's air, or NULL */
 	int             wifi_air_fd;    /* its port on the core's switch, segment air-NAME */
 	unsigned        segment_count;
@@ -431,6 +433,16 @@ static int has_sx1276(const board *b)
 	return 0;
 }
 
+/* The boards an nRF24L01+ module is wired to as RF24's ESP32 examples
+ * wire one (engine/esp-lora.patch's esp32.c): VSPI, CSN on GPIO 5, CE on
+ * 4, IRQ on 16 -- the plain ESP32 and its DevKitC. The LoRa boards'
+ * VSPI and pins are their SX1276's, an ESP32-CAM's GPIO 4 its flash LED
+ * and its VSPI pins its SD card's. */
+static int takes_nrf24(const board *b)
+{
+	return b != NULL && (strcmp(b->name, "esp32") == 0 || strcmp(b->name, "esp32-devkitc") == 0);
+}
+
 /* The board `name` names, or NULL for a PC's machine type. */
 static const board *board_named(const char *name)
 {
@@ -544,6 +556,7 @@ static void release(hull_machine *m)
 	free(m->firmware);
 	free(m->nic);
 	free(m->lora);
+	free(m->nrf24);
 	free(m->wifi_air);
 	free(m->nand_image);
 	free(m->stop_says);
@@ -557,6 +570,8 @@ static void release(hull_machine *m)
 	free(m->smc);
 	if (m->lora_fd >= 0)
 		close(m->lora_fd);
+	if (m->nrf24_fd >= 0)
+		close(m->nrf24_fd);
 	if (m->usb_fd >= 0)
 		close(m->usb_fd);
 	if (m->usb_peer >= 0)
@@ -1173,6 +1188,11 @@ static int prepare_state(hull_machine *m)
 	    debian_emulator("qemu-system-mips", b->emulator, from, sizeof from) != 0) {
 		snprintf(m->why, sizeof m->why, "%s runs under Debian's qemu-system-mips, which is not installed: "
 		         "`make qemu-mips` in hull's source unpacks it into the cache\n", b->name);
+		return -1;
+	}
+	if (m->nrf24 != NULL && esp_lora_emulator(from, sizeof from) != 0) {
+		snprintf(m->why, sizeof m->why, "an nRF24L01+ needs Espressif's qemu built with hull's "
+		         "radios: the hull-esp-qemu package, or `make esp-qemu-lora install-esp-qemu` in hull's source\n");
 		return -1;
 	}
 	if (m->lora != NULL && esp_lora_emulator(from, sizeof from) != 0) {
@@ -2623,6 +2643,7 @@ static const char *read_plan(hull_machine *m, const hull_sexpr_doc *doc,
 			m->nic          = hull_access_value(doc, &pc, "nic");
 			m->sound        = hull_access_value(doc, &pc, "sound");
 			m->lora         = hull_access_value(doc, &pc, "lora");
+			m->nrf24        = hull_access_value(doc, &pc, "nrf24");
 			{
 				hull_sexpr_form wifi;
 
@@ -2730,6 +2751,12 @@ static const char *read_plan(hull_machine *m, const hull_sexpr_doc *doc,
 		       "lilygo-t3-s3 (an SX1276 each) and heltec-wifi-lora-32-v3 (an SX1262) alone";
 	if (m->lora != NULL && (strlen(m->lora) > 64u || strchr(m->lora, '/') != NULL))
 		return "a LoRa air's name is at most 64 characters and has no /";
+	/* An nRF24L01+, on the boards wired for one, on an air of the
+	 * LoRa radios' kind: segment lora-NAME, its places NAME's. */
+	if (m->nrf24 != NULL && !takes_nrf24(board_named(m->machine_type)))
+		return "an nRF24L01+ is on esp32 and esp32-devkitc alone, on VSPI, CSN on GPIO 5, CE on 4, IRQ on 16";
+	if (m->nrf24 != NULL && (strlen(m->nrf24) > 64u || strchr(m->nrf24, '/') != NULL))
+		return "an nRF24L01+ air's name is at most 64 characters and has no /";
 	/* VirtualBox's PC, in a qemu vm of its own: its media image files it
 	 * opens -- VDI, VMDK, VHD, a raw disk by a descriptor -- by absolute
 	 * path, its COM1 the run's console. A qcow2 it cannot open, qemu's
@@ -2953,6 +2980,7 @@ static void exec_board(const hull_machine *m, const board *b)
 	char  parts[40u + I2C_MAX * 64u];
 	char *argv[96];   /* more than every branch below can add together */
 	int   n = 0;
+	int   machine_at = 0;     /* argv's -machine value, which a radio adds to */
 	int   monitor_fd;
 	int   wifi = m->nic != NULL && strcmp(m->nic, "wifi") == 0;
 	int   emac = m->nic != NULL && strcmp(m->nic, "emac") == 0;
@@ -3032,6 +3060,7 @@ static void exec_board(const hull_machine *m, const board *b)
 	argv[n++] = "-nodefaults";
 	argv[n++] = "-no-user-config";
 	argv[n++] = "-machine";
+	machine_at = n;
 	argv[n++] = (char *)(b->chip != NULL ? b->chip : b->name);
 	if (m->lora != NULL) {
 		int fd = fcntl(m->lora_fd, F_DUPFD, 3);
@@ -3051,6 +3080,21 @@ static void exec_board(const hull_machine *m, const board *b)
 		}
 		argv[n++] = "-chardev";
 		argv[n++] = air;
+	}
+	/* An nRF24L01+ on VSPI (engine/esp-lora.patch's esp32.c), its air the
+	 * chardev nrfair. */
+	if (m->nrf24 != NULL) {
+		static __thread char nrf_dev[48];
+		static __thread char with_nrf[96];
+		int                  fd = fcntl(m->nrf24_fd, F_DUPFD, 3);
+
+		if (fd < 0)
+			return;
+		snprintf(nrf_dev, sizeof nrf_dev, "socket,id=nrfair,fd=%d", fd);
+		snprintf(with_nrf, sizeof with_nrf, "%s,nrf24=nrfair", b->chip != NULL ? b->chip : b->name);
+		argv[machine_at] = with_nrf;
+		argv[n++] = "-chardev";
+		argv[n++] = nrf_dev;
 	}
 	/* The WiFi on an air (section 8.2): its MAC's frames on the core's
 	 * segment air-NAME, by a chardev, as the agent's radios' go, under the
@@ -3221,7 +3265,8 @@ static void exec_board(const hull_machine *m, const board *b)
 				return;
 			argv[n++] = "-L";
 			argv[n++] = rom;
-		} else if (m->lora != NULL || wifi || emac || esp_emulator(b, emulator, sizeof emulator) != 0) {
+		} else if (m->lora != NULL || m->nrf24 != NULL || wifi || emac ||
+		           esp_emulator(b, emulator, sizeof emulator) != 0) {
 			return;
 		}
 		argv[0] = emulator;
@@ -4595,6 +4640,10 @@ static int launch(hull_machine *m)
 		close(m->lora_fd);
 		m->lora_fd = -1;
 	}
+	if (m->nrf24_fd >= 0) {
+		close(m->nrf24_fd);
+		m->nrf24_fd = -1;
+	}
 	/* qemu has the USB host's end now; this one, `usb`'s, is kept. */
 	if (m->usb_peer >= 0) {
 		close(m->usb_peer);
@@ -4912,6 +4961,7 @@ static hull_status create(hull_core *core, hull_buf plan, int box, hull_machine 
 	m->input = -1;
 	m->monitor = -1;
 	m->lora_fd = -1;
+	m->nrf24_fd = -1;
 	m->usb_fd = -1;
 	m->usb_peer = -1;
 	m->wifi_air_fd = -1;
@@ -4971,6 +5021,20 @@ static hull_status pc_start(hull_core *core, hull_machine *m, hull_error *error)
 			return fail(error, HULL_ERR_RUNTIME, "the core has no switch for a LoRa air");
 		snprintf(key, sizeof key, "lora-%s", m->lora);
 		if ((m->lora_fd = host->segment(m->core, key, detail, sizeof detail)) < 0)
+			return fail(error, HULL_ERR_RUNTIME, detail);
+	}
+	/* An nRF24L01+'s air: the LoRa radios' kind of segment, lora-NAME,
+	 * its packets of kind 4 there (core/segment.c), so that the boards'
+	 * places, the time on air and collisions are the LoRa air's. */
+	if (m->nrf24 != NULL) {
+		static char detail[256];
+		char        key[80];
+
+		if (host->struct_size < offsetof(hull_host_ops, segment) + sizeof host->segment ||
+		    host->segment == NULL)
+			return fail(error, HULL_ERR_RUNTIME, "the core has no switch for an nRF24L01+'s air");
+		snprintf(key, sizeof key, "lora-%s", m->nrf24);
+		if ((m->nrf24_fd = host->segment(m->core, key, detail, sizeof detail)) < 0)
 			return fail(error, HULL_ERR_RUNTIME, detail);
 	}
 	/* The scripted USB host's line: a socket pair, qemu's end given it as
@@ -7278,8 +7342,17 @@ static hull_cap_entry entries[] = {
 	  "other in either; its time on air kept, DIO0 read or "
 	  "interrupting; on Espressif's qemu "
 	  "built with hull's patch (make esp-qemu-lora)", NULL },
+	{ "pc.nrf24.path", HULL_SUP_EMULATED,
+	  "a Nordic nRF24L01+ on an ESP32's or ESP32-DevKitC's VSPI, wired as RF24's examples have it -- CSN "
+	  "on GPIO 5, CE on 4, IRQ on 16 -- on the named air, the LoRa radios' kind, by distance: its SPI "
+	  "commands and registers, three-deep FIFOs, Enhanced ShockBurst's addresses and six pipes, "
+	  "auto-acknowledge with retransmission (ARD, ARC, MAX_RT), ack payloads, dynamic payload length and "
+	  "no-ack packets at 250 kbit/s, 1 or 2 Mbit/s on RF_CH; heard above -94, -85 or -82 dBm by its rate at "
+	  "the power its RF_SETUP sends at, RPD above -64; packets overlapping on one channel and rate lost "
+	  "unless 6 dB the stronger; the wait for an ACK ARD and 50 ms for the air between emulators; "
+	  "on Espressif's qemu built with hull's patch (make esp-qemu-lora)", NULL },
 	{ "place", HULL_SUP_EMULATED,
-	  "where the core puts the board on its LoRa air before it runs, each frame weighed by the "
+	  "where the core puts the board on its LoRa or nRF24 air before it runs, each frame weighed by the "
 	  "distance to every other placed radio; hull air NAME place later moves it", NULL },
 	{ "pc.boot_key", HULL_SUP_NATIVE,
 	  "Enter pressed by qemu's monitor once a second for the seconds given, from the start", NULL },

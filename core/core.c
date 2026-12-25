@@ -2188,7 +2188,7 @@ static int place_from_plan(const slot *s, const hull_sexpr_doc *doc, const hull_
 	hull_sexpr_form place;
 	hull_sexpr_form entry;
 	hull_sexpr_form pc;
-	char           *airs[4] = { NULL, NULL, NULL, NULL };
+	char           *airs[5] = { NULL, NULL, NULL, NULL, NULL };
 	char           *x_text;
 	char           *y_text;
 	char           *tx_text;
@@ -2215,18 +2215,20 @@ static int place_from_plan(const slot *s, const hull_sexpr_doc *doc, const hull_
 			tx = strtod(tx_text, NULL);
 		if (hull_access_find(doc, machine, "wifi", &entry))
 			airs[0] = hull_access_value(doc, &entry, "air");
-		if (hull_access_find(doc, machine, "tuning", &entry) && hull_access_find(doc, &entry, "pc", &pc))
+		if (hull_access_find(doc, machine, "tuning", &entry) && hull_access_find(doc, &entry, "pc", &pc)) {
 			airs[1] = hull_access_value(doc, &pc, "lora");
+			airs[4] = hull_access_value(doc, &pc, "nrf24");
+		}
 		if (hull_access_find(doc, machine, "bluetooth", &entry))
 			airs[2] = hull_access_value(doc, &entry, "air");
 		if (hull_access_find(doc, machine, "wpan", &entry))
 			airs[3] = hull_access_value(doc, &entry, "air");
-		if (airs[0] == NULL && airs[1] == NULL && airs[2] == NULL && airs[3] == NULL) {
+		if (airs[0] == NULL && airs[1] == NULL && airs[2] == NULL && airs[3] == NULL && airs[4] == NULL) {
 			/* The planner refuses it; a plan written by hand may not. */
-			fprintf(stderr, "hull core: %s: its place is on no air, (wifi (air NAME)), (bluetooth (air NAME)), (wpan (air NAME)) nor (lora NAME): "
+			fprintf(stderr, "hull core: %s: its place is on no air, (wifi (air NAME)), (bluetooth (air NAME)), (wpan (air NAME)), (lora NAME) nor (nrf24 NAME): "
 			        "nothing placed\n", s->id);
 		}
-		for (unsigned i = 0u; i < 4u && failed == 0; i++) {
+		for (unsigned i = 0u; i < 5u && failed == 0; i++) {
 			int again = 0;
 
 			/* An air named twice -- wifi, bluetooth and wpan on one -- is placed once. */
@@ -2260,6 +2262,7 @@ static int place_from_plan(const slot *s, const hull_sexpr_doc *doc, const hull_
 	free(airs[1]);
 	free(airs[2]);
 	free(airs[3]);
+	free(airs[4]);
 	return failed;
 }
 /* When the GNSS receivers speak again: -1 for none. */
