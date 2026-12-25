@@ -747,6 +747,24 @@ an instruction at a time and reads its whole state.
 | Chosen | hull-gui's Play a Game (Ctrl+G), or a ROM dropped on its window: a library of your game folders by the titles in the games' headers, zips read inside, searched; the machine made in `~/hull/NAME` with the game copied or unzipped beside it, and started |
 | Refused | network, volumes, ports, any other `hull exec` |
 
+## hull-snes — a Super NES, driven by requests
+
+`hull-snes` is the Super NES beside `hull-nes`, around the same Mesen2
+core: not an engine of hull's, a program for one that drives the console
+an instruction at a time -- respec, which holds the rules it reads out of
+cartridges to it.
+
+| | |
+|---|---|
+| Install | the `hull-snes` package from `make deb`, which takes the core from `hull-nes`; or `make install-nes install-snes` |
+| Requests | one s-expression a line on stdin and stdout: `(frames N)`, `(step N)`, `(until PC)`, `(input 0 b start)`, `(cpu)`, `(cpu set (a N))`, `(memory wram ADDR LEN)`, `(poke wram ADDR "HEX")`, `(save)`, `(load "HEX")`, `(log on)` and `(drain)`, `(marks)`, `(picture)`; the list is at the head of `snes/main.c` |
+| Memories | `wram`, `sram`, `rom`, `vram`, `cgram`, `oam`, `aram` (the sound CPU's), and `bus`, the 65816's address space read without side effects |
+| Write log | every write the 65816 and the DMA channels make, each with its instruction's 24-bit PC and the master clock |
+| Marks | for each byte of the ROM, by its offset whatever the mapping: whether it ran, and which instruction last read it, by itself or by a DMA it started |
+| Starts | the same every time: RAM zeroed (`--ram ff`, or `--ram random`) |
+| Played | `hull-snes --window GAME.sfc`, the keyboard pad 1 (arrows, X A, Z B, S X, A Y, Q L, W R, Enter, Right Shift); save RAM in `GAME.srm` beside it |
+| Held to | `make check-snes`: a cartridge of hull's own bytes, written by the test |
+
 ## apple2 — an Apple II, a home computer
 
 `(backend apple2)` runs an Apple II from its disk images:

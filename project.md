@@ -2012,6 +2012,44 @@ The holder asked for NES emulation with full introspection, for the sibling resp
 - **The access log comes from the CPU itself (2026-12-13).** Mesen already tags every bus access with a `MemoryOperationType` -- dummy reads and the read-modify-write's dummy write of the old value included -- which is the marking respec asked for; patch `0002` calls a hook with it after each access, and another as an interrupt is taken. They are globals in `NesCpu.cpp` rather than members, because Mesen's makefile tracks no header dependencies and a layout change would leave objects built against the old one. Rejected: Mesen's own trace logger, which is per instruction, and its debugger callbacks, which run its breakpoint machinery on every access. An access carries the PC of the opcode fetch that began its instruction.
 - **Each vblank's NMI is counted once, by its own frame (2026-12-13).** `nes_frame` stops at the first instruction boundary past line 241 dot 1. When vblank begins in that instruction's last cycle the 6502 takes the NMI one instruction later, so in a 3-cycle `JMP` loop a third of the frames (measured: 3 of 10) would have reported none and the next frame two -- a drift in respec's NMI-counted frames. So an NMI latched at the stop (vblank flag and `$2000` bit 7 set, none taken in the last instruction) is credited to that frame and not counted again when taken, from a monotonic count so a `nes_step` in between cannot double it; the rewind blob carries that one bit after Mesen's state.
 
+#### snes (console), since 2026-12-25 {#snes}
+
+Status:  settled 2026-12-25
+Decides: snes-core
+
+respec proves rules it reads out of cartridges against machines it did not write (hull-nes, hull-genesis, hull-apple2). Most games on its list are Super NES -- Dungeon Master, Might and Magic II and III, Wizardry V, Ultima VII -- and a 65816 binding needs a machine to be held to. `hull-snes` is that machine, out of process as the others are.
+
+- **The core: Mesen2, the one hull-nes links.** `MesenCore.so` already carries the Super NES, so no second core is vendored: `hull-snes` is hull-nes's program shape with the other console selected.
+
+  | File | What |
+  |---|---|
+  | `snes/snes.cpp`, `snes.h` | Mesen's SNES, as `nes/nes.cpp` is its NES: the ROM loaded with no emulation thread, the 65816 stepped by `SnesCpu::Exec` on the caller's thread |
+  | `snes/main.c` | hull-snes's requests; the list is at its head |
+  | `play/request.c` | the stdio requests and replies: parse, hex, text, errors -- hull-nes's, moved here and shared |
+  | `play/window.c` | the played window, views, sound and control sockets, state files -- hull-nes's `play()`, moved here and shared |
+  | `nes/mesen.cpp` | the core's home folder and audio device, shared |
+  | `nes/mesen2/0004-snes-hooks.patch` | the hooks below |
+
+- **The hooks (patch `0004`), globals in `.cpp` files as `0002`'s are, no header changed:** `SnesCpu::Read` and `Write` call one with each access and its `MemoryOperationType` (an opcode fetch `ExecOpCode`, its operands `ExecOperand`); `SnesMemoryManager::ReadDma` and `WriteDma` one with each byte a DMA or HDMA channel moves; `SnesPpu::SendFrame` one with each finished frame. Not hooked: the coprocessors' CPUs (SA-1, Super FX) and the SPC700.
+- **The requests follow hull-genesis's names where respec already sends them** -- `(frames N)`, `(step N)`, `(until PC|(PC ..) MAX)`, `(cpu)`, `(cpu set (REG N) ..)`, `(memory SPACE ADDR LEN)`, `(poke SPACE ADDR "HEX")`, `(log on)` and `(drain)`, `(marks)`, `(save)` and `(load)`, `(screenshot)` -- and hull-nes's `(input PORT BITS)` and `(picture)`. Buttons are the bits the 65816 reads from $4218-$4219 (B $8000 ... R $0010) or their names.
+
+  | Space | What | ADDR |
+  |---|---|---|
+  | `wram` | 128 KiB work RAM, the default | offset, or $7E0000-$7FFFFF |
+  | `sram` | the cartridge's save RAM | offset |
+  | `rom` | the cartridge's ROM | offset, copier header left out |
+  | `vram` `cgram` `oam` | the PPU's | offset |
+  | `aram` | the SPC700's 64 KiB | offset |
+  | `bus` | the 65816's 24-bit space, read only, by Mesen's side-effect-free peek | address |
+
+- **A frame ends where Mesen's PPU ends one,** at the NMI scanline, the pads taken there. The NMI is taken by the instruction after, so after `(frames 5)` from power-on the test program has counted 4 or 5.
+- **Mesen skips drawing frames at unlimited speed:** `_skipRender` holds for any frame under 10 ms after the last drawn one, and the picture was a frame late or never drawn. `SnesConfig::DisableFrameSkipping` is set; every frame is drawn.
+- **Pinned power-on:** Mesen's SNES default for RAM is `Random`; hull-snes fills work, save and sound RAM with zero (`--ram ff`, or `--ram random` for Mesen's own). Two runs from power-on are byte-identical (checked).
+- **The picture** is the lines the PPU shows: 256 x 224 (Mesen's buffer is 239 high, the 7 lines above and 8 below blanked), 512 x 448 in a high-resolution or interlaced mode, 239 or 478 with overscan. RGB555 to RGB888 by `c << 3 | c >> 2`.
+- **The log and the marks** carry the 24-bit PC of the instruction that made each access, taken at its opcode fetch. A DMA runs at the 65816's next cycle after the write to $420B, before the next opcode's fetch is reported, so its bytes are filed under that write; an HDMA's under whatever instruction it interrupts. Marks find a ROM byte's offset by `MemoryMappings::GetAbsoluteAddress`, so every mapping Mesen knows (LoROM, HiROM, ExHiROM, SA-1's) is right without hull knowing it. executed: fetched as opcode or operand; read: the 65816's data read (dummy reads left out); dma: a DMA channel's read.
+- **Packaged:** the `hull-snes` package, `Depends: hull-nes (= version)`, its RUNPATH `$ORIGIN` finding `MesenCore.so` in usr/libexec/hull: the core shipped once. `make install-snes` beside `install-nes`.
+- **Checked by:** `check-snes`. `test/snes_rom.c` writes a 32 KiB LoROM of hull's own bytes -- no game -- whose NMI counts frames, keeps the pad, reads a ROM table byte by LDA long and DMAs 16 bytes of it to VRAM; `test/snes_test.sh` holds hull-snes to it: frames, steps, `until`, the pad by name and number, memory and poke in each space, the log's PCs and DMA entries, the marks' runs, save and load mid-frame, determinism, the picture and screenshot, the window under SDL's dummy video and sound, and the installed layout's `$ORIGIN`.
+
 #### apple2 (computer), since 2026-12-14 {#apple2}
 
 Status:  settled 2026-12-14

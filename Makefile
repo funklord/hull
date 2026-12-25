@@ -488,7 +488,7 @@ TEST_BINS = $(BUILD_DIR)/test/sexpr_test $(BUILD_DIR)/test/framing_test \
 CPPFLAGS += -I. -Isexpr -Iagent -Ispec -Iplan -Iengine -Istore -Ioci -Icli -Icore -I$(GEN_DIR) -I$(SITU_RUNTIME)
 
 .PHONY: esp-qemu-lora check-tsan qemu-emmc install-esp
-.PHONY: all install uninstall deb deb-clean screenshots gui check-gui kernel limine nss root install-root check check-docker check-pc check-android check-cuttlefish check-hw check-broker check-broker-wire check-virtiofs check-images check-legacy check-windows kernel-check kernel-cves check-remote hull-fuzznet install-fuzznet check-fuzznet check-keeper install-esp-qemu esp-patch check-qemu check-screen check-86box check-arm64-host check-riscv64-host check-s390x-host check-ppc64le-host check-root check-air check-ble check-wpan check-quiet check-modem check-systemd check-vfio check-disk check-usb check-usbredir check-vhost vhost-device dosemu2 cross-ppc64le qemu-ppc qemu-mips check-board check-sanitize sanitize-run check-fuzz check-flip check-line check-nes hull-nes mesen-core apple2-core hull-apple2 check-apple2 install-apple2 hull-genesis genesis-core check-genesis install-genesis hull-32x picodrive-core test vectors style style-source style-tool style-docs contract hooks clean help install-nss install-nes install-apparmor FORCE check-gnss
+.PHONY: all install uninstall deb deb-clean screenshots gui check-gui kernel limine nss root install-root check check-docker check-pc check-android check-cuttlefish check-hw check-broker check-broker-wire check-virtiofs check-images check-legacy check-windows kernel-check kernel-cves check-remote hull-fuzznet install-fuzznet check-fuzznet check-keeper install-esp-qemu esp-patch check-qemu check-screen check-86box check-arm64-host check-riscv64-host check-s390x-host check-ppc64le-host check-root check-air check-ble check-wpan check-quiet check-modem check-systemd check-vfio check-disk check-usb check-usbredir check-vhost vhost-device dosemu2 cross-ppc64le qemu-ppc qemu-mips check-board check-sanitize sanitize-run check-fuzz check-flip check-line check-nes hull-nes mesen-core check-snes hull-snes install-snes apple2-core hull-apple2 check-apple2 install-apple2 hull-genesis genesis-core check-genesis install-genesis hull-32x picodrive-core test vectors style style-source style-tool style-docs contract hooks clean help install-nss install-nes install-apparmor FORCE check-gnss
 
 # The software: hull, and the agent its vm and emu engines boot. The NSS
 # module is a helper beside it, which nothing in hull needs to run and
@@ -720,6 +720,8 @@ help:
 	@echo '  check-gui     hull-gui as text, and its requests, against a core of its own'
 	@echo '  check-nes     the NES oracle over the vendored Mesen2 core, and nestest and blargg'"'"'s ROMs (builds it, fetches)'
 	@echo '  hull-nes      the NES oracle as a program, s-expressions on stdio (builds the core)'
+	@echo '  check-snes    the Super NES: hull-snes over the same Mesen2 core, on a ROM the test writes'
+	@echo '  hull-snes     the Super NES as a program, s-expressions on stdio (builds the core)'
 	@echo '  check-apple2  the Apple II: hull-apple2 and (backend apple2) machines over the AppleWin core'
 	@echo '  hull-apple2   the Apple II as a program, s-expressions on stdio (builds the core)'
 	@echo '  check-genesis the Mega Drive: hull-genesis over Genesis Plus GX'
@@ -735,6 +737,7 @@ help:
 	@echo '  deb       Debian packages of hull, hull-gui, hull-nes, hull-apple2, hull-genesis and hull-fuzznet, into DEB_DIR (build/deb)'
 	@echo '  screenshots  the README'"'"'s picture of hull-gui, from this build, into doc/screenshot'
 	@echo '  install-nes  hull-nes and the GPL-3 core it links, under PREFIX (not in install)'
+	@echo '  install-snes hull-snes beside install-nes'"'"'s core, under PREFIX (not in install)'
 	@echo '  install-apple2  hull-apple2 and the GPL-2+ core it links, under PREFIX (no ROMs; not in install)'
 	@echo '  install-genesis hull-genesis and hull-32x, the cores linked in, under PREFIX (not in install)'
 	@echo '  hull-32x      the 32X as a program, by PicoDrive (picodrive, a submodule)'
@@ -841,6 +844,17 @@ $(BUILD_DIR)/nes/mesen.o: nes/mesen.cpp | mesen-core
 	$(MESEN_CXX) --std=c++17 -fPIC $(CPPFLAGS) -ffunction-sections -fdata-sections $(CFLAGS) \
 		$(MESEN_INCLUDES) $(DEPFLAGS) -c -o $@ $<
 
+# snes/: the Super NES over the same core (project.md #snes): snes.cpp,
+# snes.h over Mesen's SNES, and main.c, hull-snes's requests. As nes/,
+# built only by its own targets: it links the GPL-3 core.
+$(BUILD_DIR)/snes/snes.o: snes/snes.cpp VERSION | mesen-core
+	@mkdir -p '$(@D)'
+	$(MESEN_CXX) --std=c++17 -fPIC $(CPPFLAGS) -ffunction-sections -fdata-sections $(CFLAGS) -DHULL_VERSION='"$(VERSION)"' \
+		$(MESEN_INCLUDES) $(DEPFLAGS) -c -o $@ $<
+$(BUILD_DIR)/snes/main.o: snes/main.c
+	@mkdir -p '$(@D)'
+	$(CC) $(CPPFLAGS) $(shell sdl2-config --cflags) $(HOST_CFLAGS) $(WARNINGS) $(DEPFLAGS) -c -o $@ $<
+
 $(BUILD_DIR)/oci/%.o: oci/%.c
 	@mkdir -p '$(@D)'
 	$(CC) $(CPPFLAGS) $(HOST_CFLAGS) $(WARNINGS) $(DEPFLAGS) -c -o $@ $<
@@ -944,10 +958,14 @@ $(QEMU_EMMC_BIN): $(QEMU_EMMC_TAR)
 # wrapper over nes.h (nes/nes.cpp) is built only by check-nes, so this
 # is opt-in. hull's changes to the core, nes/mesen2/NNNN-*.patch, are
 # applied first, in order, each once: running on the caller's thread,
-# the CPU's bus and interrupt hooks, and the built-in palette made public. Mesen's makefile tracks no
+# the CPU's bus and interrupt hooks, the built-in palette made public,
+# and the Super NES's hooks for hull-snes (its 65816's accesses, its DMA's
+# bytes, its PPU's frames). The core is one library for both consoles.
+# Mesen's makefile tracks no
 # header dependencies, so a patch that changes a class's layout in a
 # header needs `make -C mesen2 clean` before the build; the present ones
-# do not (0001 and 0003 declare methods, 0002 adds globals to NesCpu.cpp). A
+# do not (0001 and 0003 declare methods, 0002 and 0004 add globals to
+# .cpp files). A
 # patch is changed by reverting it in mesen2 (git -C mesen2 apply -R)
 # before editing, never in place.
 # GPL-3 (the holder's choice); it stays out of process from respec.
@@ -1202,6 +1220,7 @@ uninstall:
 	*) echo "uninstall: refusing HULL_LIBEXEC '$(HULL_LIBEXEC)', not /.../hull" >&2; exit 1 ;; esac
 	rm -f '$(DESTDIR)$(PREFIX)/bin/hull' '$(DESTDIR)$(PREFIX)/bin/hull-gui' \
 	    '$(DESTDIR)$(PREFIX)/bin/hull-tui' '$(DESTDIR)$(PREFIX)/bin/hull-nes' \
+	    '$(DESTDIR)$(PREFIX)/bin/hull-snes' '$(DESTDIR)$(PREFIX)/share/man/man1/hull-snes.1' \
 	    '$(DESTDIR)$(PREFIX)/bin/hull-apple2' '$(DESTDIR)$(PREFIX)/share/man/man1/hull-apple2.1' \
 	    '$(DESTDIR)$(PREFIX)/bin/hull-genesis' '$(DESTDIR)$(PREFIX)/share/man/man1/hull-genesis.1' \
 	    '$(DESTDIR)$(PREFIX)/bin/hull-32x' '$(DESTDIR)$(PREFIX)/share/man/man1/hull-32x.1' \
@@ -1214,7 +1233,7 @@ uninstall:
 		echo "rm -f $(DESTDIR)$(PREFIX)/share/icons/hicolor/$${n}x$${n}/apps/$(GUI_ID).png"; \
 		rm -f '$(DESTDIR)$(PREFIX)'/share/icons/hicolor/$${n}x$${n}/apps/$(GUI_ID).png; \
 	done
-	@for f in $(INSTALL_FILES) hull-gui hull-nes MesenCore.so hull-apple2 applewin_libretro.so hull-genesis hull-32x hull-fuzznet; do \
+	@for f in $(INSTALL_FILES) hull-gui hull-nes hull-snes MesenCore.so hull-apple2 applewin_libretro.so hull-genesis hull-32x hull-fuzznet; do \
 		echo "rm -f $(DESTDIR)$(HULL_LIBEXEC)/$$f"; rm -f '$(DESTDIR)$(HULL_LIBEXEC)'/$$f; \
 	done
 	@for d in $(INSTALL_DIRS); do \
@@ -1426,6 +1445,16 @@ $(HULL_NES): $(BUILD_DIR)/nes/main.o $(BUILD_DIR)/nes/nes.o $(BUILD_DIR)/nes/mes
 	$(MESEN_CXX) $(HOST_CFLAGS) $(LDFLAGS) -o $@ $^ -Wl,-rpath,'$$ORIGIN' -L'$(MESEN_LIBDIR)' -l:MesenCore.so \
 		$(HULL_NES_RPATH_FLAG) $(shell sdl2-config --libs) -pthread
 
+# hull-snes: the Super NES out of process, for respec (snes/main.c), the
+# same program as hull-nes over the other console of the same core, and
+# linked as it is: the core found beside it ($ORIGIN, install-nes's) or,
+# from the build, in mesen2's tree.
+HULL_SNES = $(BUILD_DIR)/hull-snes
+hull-snes: $(HULL_SNES)
+$(HULL_SNES): $(BUILD_DIR)/snes/main.o $(BUILD_DIR)/snes/snes.o $(BUILD_DIR)/nes/mesen.o $(PLAY_SHARED) | mesen-core
+	$(MESEN_CXX) $(HOST_CFLAGS) $(LDFLAGS) -o $@ $^ -Wl,-rpath,'$$ORIGIN' -L'$(MESEN_LIBDIR)' -l:MesenCore.so \
+		$(HULL_NES_RPATH_FLAG) $(shell sdl2-config --libs) -pthread
+
 # hull-apple2: the Apple II out of process (apple2/main.cpp), a libretro
 # frontend over AppleWin's core and hull's calls into it. Linked to the
 # GPL-2-or-later core, so built by its own target and never by `all`;
@@ -1540,6 +1569,14 @@ install-nes: $(HULL_NES)
 	install -d '$(DESTDIR)$(PREFIX)/bin'
 	ln -sf '$(HULL_LIBEXEC)/hull-nes' '$(DESTDIR)$(PREFIX)/bin/hull-nes'
 	install -D -m 0644 packaging/hull-nes.1 '$(DESTDIR)$(PREFIX)/share/man/man1/hull-nes.1'
+
+# install-snes: hull-snes beside hull-nes in HULL_LIBEXEC, where it finds
+# install-nes's MesenCore.so ($ORIGIN), bin/hull-snes a link to it.
+install-snes: $(HULL_SNES)
+	install -D -m 0755 '$(HULL_SNES)' '$(DESTDIR)$(HULL_LIBEXEC)/hull-snes'
+	install -d '$(DESTDIR)$(PREFIX)/bin'
+	ln -sf '$(HULL_LIBEXEC)/hull-snes' '$(DESTDIR)$(PREFIX)/bin/hull-snes'
+	install -D -m 0644 packaging/hull-snes.1 '$(DESTDIR)$(PREFIX)/share/man/man1/hull-snes.1'
 
 # install-apple2: hull-apple2 and the core it links, applewin_libretro.so,
 # beside hull in HULL_LIBEXEC, bin/hull-apple2 a link to it, as
@@ -1745,6 +1782,15 @@ check-nes: $(BUILD_DIR)/test/nes_test $(BUILD_DIR)/test/nes_conformance_test $(H
 	for rom in official_only instr_misc instr_timing ppu_vbl_nmi; do \
 		$(BUILD_DIR)/test/nes_conformance_test blargg "$(NES_ROMS)/$$rom.nes" || exit 1; \
 	done
+
+# check-snes: hull-snes (project.md #snes) on a cartridge the test
+# writes, test/snes_rom.c's program of bytes, no game needed: its
+# requests, its picture and its window. The core is built if it is not.
+$(BUILD_DIR)/test/snes_rom: test/snes_rom.c
+	@mkdir -p '$(@D)'
+	$(CC) $(HOST_CFLAGS) $(WARNINGS) -o $@ $<
+check-snes: $(HULL_SNES) $(BUILD_DIR)/test/snes_rom
+	BUILD_DIR='$(BUILD_DIR)' sh test/snes_test.sh '$(HULL_SNES)' '$(BUILD_DIR)/test/snes_rom'
 
 # hull-32x: the 32X (sega32x/main.c, project.md #genesis), by PicoDrive
 # (`picodrive`, a submodule, its emu2413 a submodule of its own). Genesis

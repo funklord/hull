@@ -1,0 +1,101 @@
+diff --git a/Core/SNES/SnesCpu.cpp b/Core/SNES/SnesCpu.cpp
+index e8441981..f3fc0478 100644
+--- a/Core/SNES/SnesCpu.cpp
++++ b/Core/SNES/SnesCpu.cpp
+@@ -12,6 +12,13 @@
+ #include "Shared/EventType.h"
+ #include "Shared/MemoryOperationType.h"
+ 
++#ifndef DUMMYCPU
++//hull: when set, called with every bus access the CPU makes, after it,
++//with its type: an opcode fetch ExecOpCode, its operands ExecOperand.
++//A global rather than a member, so no header and no layout change.
++void (*HullSnesAccess)(SnesCpu* cpu, uint32_t addr, uint8_t value, MemoryOperationType type) = nullptr;
++#endif
++
+ #ifndef DUMMYCPU
+ SnesCpu::SnesCpu(SnesConsole *console)
+ {
+@@ -145,7 +152,11 @@ uint8_t SnesCpu::Read(uint32_t addr, MemoryOperationType type)
+ {
+ 	_memoryManager->SetCpuSpeed(_memoryManager->GetCpuSpeed(addr));
+ 	ProcessCpuCycle();
+-	return _memoryManager->Read(addr, type);
++	uint8_t value = _memoryManager->Read(addr, type);
++	if(HullSnesAccess) {
++		HullSnesAccess(this, addr, value, type);
++	}
++	return value;
+ }
+ 
+ void SnesCpu::Write(uint32_t addr, uint8_t value, MemoryOperationType type)
+@@ -153,5 +164,8 @@ void SnesCpu::Write(uint32_t addr, uint8_t value, MemoryOperationType type)
+ 	_memoryManager->SetCpuSpeed(_memoryManager->GetCpuSpeed(addr));
+ 	ProcessCpuCycle();
+ 	_memoryManager->Write(addr, value, type);
++	if(HullSnesAccess) {
++		HullSnesAccess(this, addr, value, type);
++	}
+ }
+ #endif
+diff --git a/Core/SNES/SnesMemoryManager.cpp b/Core/SNES/SnesMemoryManager.cpp
+index 8c7b9433..f07fe4c7 100644
+--- a/Core/SNES/SnesMemoryManager.cpp
++++ b/Core/SNES/SnesMemoryManager.cpp
+@@ -17,6 +17,10 @@
+ #include "Utilities/HexUtilities.h"
+ #include "Shared/MemoryOperationType.h"
+ 
++//hull: when set, called with every byte a DMA or HDMA channel moves,
++//after it: read true for the read of it, false for the write.
++void (*HullSnesDma)(SnesMemoryManager* memory, uint32_t addr, uint8_t value, bool read) = nullptr;
++
+ void SnesMemoryManager::Initialize(SnesConsole *console)
+ {
+ 	_masterClock = 0;
+@@ -324,6 +328,9 @@ uint8_t SnesMemoryManager::ReadDma(uint32_t addr, bool forBusA)
+ 		_cheatManager->ApplyCheat<CpuType::Snes>(addr, value);
+ 	}
+ 	_emu->ProcessMemoryRead<CpuType::Snes>(addr, value, MemoryOperationType::DmaRead);
++	if(HullSnesDma) {
++		HullSnesDma(this, addr, value, true);
++	}
+ 	return value;
+ }
+ 
+@@ -382,6 +389,9 @@ void SnesMemoryManager::WriteDma(uint32_t addr, uint8_t value, bool forBusA)
+ 			LogDebug("[Debug] Write - missing handler: $" + HexUtilities::ToHex(addr) + " = " + HexUtilities::ToHex(value));
+ 		}
+ 		_openBus = value;
++		if(HullSnesDma) {
++			HullSnesDma(this, addr, value, false);
++		}
+ 	}
+ }
+ 
+diff --git a/Core/SNES/SnesPpu.cpp b/Core/SNES/SnesPpu.cpp
+index 3c724521..1fc577f0 100644
+--- a/Core/SNES/SnesPpu.cpp
++++ b/Core/SNES/SnesPpu.cpp
+@@ -21,6 +21,10 @@
+ #include "Utilities/HexUtilities.h"
+ #include "Utilities/Serializer.h"
+ 
++//hull: when set, called with each frame the PPU finishes, as it sends it:
++//its RGB555 pixels, width x height, and whether its overscan lines were drawn.
++void (*HullSnesFrame)(SnesPpu* ppu, uint16_t* buffer, uint32_t width, uint32_t height, bool overscan) = nullptr;
++
+ SnesPpu::SnesPpu(Emulator* emu, SnesConsole* console)
+ {
+ 	_emu = emu;
+@@ -1510,6 +1514,10 @@ void SnesPpu::SendFrame()
+ 		memset(_currentBuffer + width * (height - bottom), 0, width * bottom * sizeof(uint16_t));
+ 	}
+ 
++	if(HullSnesFrame) {
++		HullSnesFrame(this, _currentBuffer, width, height, _overscanFrame);
++	}
++
+ 	_emu->GetNotificationManager()->SendNotification(ConsoleNotificationType::PpuFrameDone);
+ 
+ 	bool isRewinding = _emu->GetRewindManager()->IsRewinding();

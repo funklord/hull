@@ -1,0 +1,107 @@
+.TH HULL-SNES 1 "2026-12-25" "hull" "User Commands"
+.SH NAME
+hull-snes \- a Super NES, played on a window or driven an instruction at a time
+.SH SYNOPSIS
+.B hull-snes
+.RB [ \-\-ram
+.BR zero | ff | random ]
+.I ROM
+.br
+.B hull-snes \-\-window
+.RB [ \-\-frames
+.IR N ]
+.RB [ \-\-screenshot
+.IR PATH ]
+.RB [ \-\-view
+.IR SOCKET ]
+.RB [ \-\-sound
+.IR SOCKET ]
+.RB [ \-\-control
+.IR SOCKET ]
+.RB [ \-\-resume
+.IR STATE ]
+.RB [ \-\-ram
+.BR zero | ff | random ]
+.I ROM
+.br
+.B hull-snes \-\-version
+.SH DESCRIPTION
+.B hull-snes
+is hull's Super NES, around the same Mesen2 core as
+.BR hull-nes (1).
+.I ROM
+is a cartridge's image, .sfc or .smc; a copier's header is skipped, and
+the core finds the cartridge's mapping from its header.
+.PP
+Without
+.BR \-\-window ,
+it reads one request per line on standard input and answers each with
+one s-expression on standard output: run frames, step the 65816 or run it
+to an address, hold a pad's buttons, read and set its registers, read
+and poke its memories, save and load the whole machine, log every write
+with the address of the instruction that made it, mark which bytes of
+the ROM ran and which were read, and take the picture. It begins with
+.B (ready ...)
+and ends at end of input. The requests are listed at the head of
+.I snes/main.c
+in hull's source. Used this way it never loads a save, and with
+.B \-\-ram
+zero or ff a machine starts the same every time.
+.PP
+With
+.BR \-\-window ,
+it plays the game on a window at the console's frame rate, with its
+sound where an audio device opens. The keyboard is pad 1: the arrows, X
+for A, Z for B, S for X, A for Y, Q and W for L and R, Enter for Start,
+Right Shift for Select. A cartridge with save RAM keeps it in
+.I GAME.srm
+beside
+.IR GAME.sfc ,
+read at the start and written as it changes and at the end.
+.SH OPTIONS
+.TP
+.BR \-\-ram " zero|ff|random"
+what the work RAM, the save RAM and the sound CPU's RAM hold at power-on:
+zeroes (the default), $FF, or the core's own random fill.
+.TP
+.BI \-\-frames " N"
+with
+.BR \-\-window ,
+end after
+.I N
+frames.
+.TP
+.BI \-\-screenshot " PATH"
+with
+.BR \-\-window ,
+write the last frame to
+.I PATH
+as a 512 by 448 PPM.
+.TP
+.BI \-\-view " SOCKET"
+with
+.BR \-\-window ,
+serve the game to viewers on a Unix socket: a header line, then 256 by
+224 RGB frames, each after its frame number; each byte a viewer writes
+is half of pad 1's buttons.
+.TP
+.BI \-\-sound " SOCKET"
+with
+.BR \-\-window ,
+serve its sound, 48 kHz stereo 16-bit, as
+.B hull-nes
+does.
+.TP
+.BI \-\-control " SOCKET"
+.TQ
+.BI \-\-resume " STATE"
+with
+.BR \-\-window ,
+as
+.BR hull-nes (1).
+.SH EXIT STATUS
+0 when the game or the requests end normally; 1 when the image is
+refused or a file cannot be written; 2 for a usage error.
+.SH SEE ALSO
+.BR hull (1),
+.BR hull-nes (1)
