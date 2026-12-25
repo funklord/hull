@@ -27,8 +27,8 @@ HULL_TREE = BUILD_DIR='$(DEB_BUILD_DIR)' ARM64_CC= RISCV64_CC= S390X_CC= ARM_CC=
 %:
 	dh $@
 
-# hull-nes and hull-apple2, whose RUNPATH is $ORIGIN alone here: the core
-# each links beside it, and no checkout's path in what is shipped.
+# hull-nes, hull-snes and hull-apple2, whose RUNPATH is $ORIGIN alone
+# here: the core each links beside it (hull-snes's hull-nes's), and no checkout's path in what is shipped.
 # hull-kernel's, the guest kernel, and hull-esp-qemu's emulator, on amd64
 # alone: the kernel's config is x86_64's, and the ROMs' release is pinned
 # for x86_64 (the emulator's tarball fetched beside them is the host's).
@@ -36,7 +36,7 @@ HULL_KERNEL = $(if $(filter amd64,$(DEB_HOST_ARCH)),kernel esp-qemu-lora)
 HULL_ESP    = $(filter amd64,$(DEB_HOST_ARCH))
 
 override_dh_auto_build:
-	$(MAKE) all nss gui hull-nes hull-apple2 hull-genesis hull-32x hull-fuzznet $(HULL_KERNEL) HULL_NES_BUILD_RPATH= \
+	$(MAKE) all nss gui hull-nes hull-snes hull-apple2 hull-genesis hull-32x hull-fuzznet $(HULL_KERNEL) HULL_NES_BUILD_RPATH= \
 	    HULL_APPLE2_BUILD_RPATH= $(HULL_TREE)
 
 override_dh_auto_install:
@@ -46,6 +46,7 @@ override_dh_auto_install:
 	$(MAKE) install-apparmor DESTDIR=$(CURDIR)/debian/tmp HULL_BIN=/usr/libexec/hull/hull \
 	    $(HULL_TREE)
 	$(MAKE) install-nes DESTDIR=$(CURDIR)/debian/tmp PREFIX=/usr HULL_NES_BUILD_RPATH= $(HULL_TREE)
+	$(MAKE) install-snes DESTDIR=$(CURDIR)/debian/tmp PREFIX=/usr HULL_NES_BUILD_RPATH= $(HULL_TREE)
 	$(MAKE) install-apple2 DESTDIR=$(CURDIR)/debian/tmp PREFIX=/usr HULL_APPLE2_BUILD_RPATH= \
 	    $(HULL_TREE)
 	$(MAKE) install-genesis DESTDIR=$(CURDIR)/debian/tmp PREFIX=/usr $(HULL_TREE)
@@ -78,7 +79,13 @@ override_dh_clean:
 # MesenCore.so Mesen's makefile builds with no debug information; it only
 # compacts what dh_strip keeps, so hull-nes's is kept as it is.
 override_dh_dwz:
-	dh_dwz -Nhull-nes -Nhull-kernel
+	dh_dwz -Nhull-nes -Nhull-snes -Nhull-kernel
+
+# hull-snes links the MesenCore.so the hull-nes package carries, beside
+# it in usr/libexec/hull, and depends on that package by name: shown to
+# dpkg-shlibdeps there, which otherwise warns that it cannot find it.
+override_dh_shlibdeps:
+	dh_shlibdeps -l$(CURDIR)/debian/hull-nes/usr/libexec/hull
 
 # hull-kernel's vmlinux-hull and modules are stripped as they are built,
 # and a guest's kernel is no program of this host's: nothing to strip, and

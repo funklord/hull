@@ -53,6 +53,21 @@ Description: NES for hull, played or driven an instruction at a time
  The Mesen2 core it links, MesenCore.so, is built from Mesen2's source
  and is under Mesen2's own terms, the GNU GPL version 3.
 
+Package: hull-snes
+Architecture: amd64
+Depends: hull-nes (= ${binary:Version}), ${shlibs:Depends}, ${misc:Depends}
+Suggests: hull
+Description: Super NES for hull, played or driven an instruction at a time
+ hull-snes runs a Super NES cartridge from its image, around the same
+ Mesen2 core hull-nes links, from the hull-nes package: on a window with
+ its sound, a cartridge's save RAM kept beside the image, or on standard
+ input and output, one request per line, stepping its 65816 by
+ instruction or frame, reading and poking its memories, logging its
+ writes and marking which bytes of the ROM ran and which were read.
+ .
+ The Mesen2 core it links is under Mesen2's own terms, the GNU GPL
+ version 3.
+
 Package: hull-apple2
 Architecture: amd64
 Depends: ${shlibs:Depends}, ${misc:Depends}

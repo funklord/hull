@@ -734,7 +734,7 @@ help:
 	@echo '  hooks     install the commit-msg hook from tool/hooks/'
 	@echo '  install   hull, what it reads beside itself and hull-gui, under PREFIX'
 	@echo '  uninstall what install wrote, by name'
-	@echo '  deb       Debian packages of hull, hull-gui, hull-nes, hull-apple2, hull-genesis and hull-fuzznet, into DEB_DIR (build/deb)'
+	@echo '  deb       Debian packages of hull, hull-gui, hull-nes, hull-snes, hull-apple2, hull-genesis and hull-fuzznet, into DEB_DIR (build/deb)'
 	@echo '  screenshots  the README'"'"'s picture of hull-gui, from this build, into doc/screenshot'
 	@echo '  install-nes  hull-nes and the GPL-3 core it links, under PREFIX (not in install)'
 	@echo '  install-snes hull-snes beside install-nes'"'"'s core, under PREFIX (not in install)'
@@ -1250,7 +1250,7 @@ uninstall:
 # A from-clean package is `make clean deb`.
 DEB_DIR       ?= $(BUILD_DIR)/deb
 DEB_BUILD_DIR ?= build-deb
-DEB_PACKAGES   = hull hull-dbgsym hull-gui hull-gui-dbgsym hull-nes hull-nes-dbgsym \
+DEB_PACKAGES   = hull hull-dbgsym hull-gui hull-gui-dbgsym hull-nes hull-nes-dbgsym hull-snes hull-snes-dbgsym \
                  hull-apple2 hull-apple2-dbgsym hull-genesis hull-genesis-dbgsym hull-kernel \
                  hull-esp-qemu hull-esp-qemu-dbgsym hull-fuzznet hull-fuzznet-dbgsym
 
@@ -1275,6 +1275,7 @@ deb:
 	dpkg-deb -x '$(DEB_DIR)'/hull_$(VERSION)_*.deb "$$check" && \
 	dpkg-deb -x '$(DEB_DIR)'/hull-gui_$(VERSION)_*.deb "$$check" && \
 	dpkg-deb -x '$(DEB_DIR)'/hull-nes_$(VERSION)_*.deb "$$check" && \
+	dpkg-deb -x '$(DEB_DIR)'/hull-snes_$(VERSION)_*.deb "$$check" && \
 	dpkg-deb -x '$(DEB_DIR)'/hull-apple2_$(VERSION)_*.deb "$$check" && \
 	dpkg-deb -x '$(DEB_DIR)'/hull-genesis_$(VERSION)_*.deb "$$check" && \
 	dpkg-deb -x '$(DEB_DIR)'/hull-fuzznet_$(VERSION)_*.deb "$$check" && \
@@ -1282,7 +1283,7 @@ deb:
 	  { dpkg-deb -c '$(DEB_DIR)'/hull-kernel_$(VERSION)_*.deb | grep -q 'usr/libexec/hull/vmlinuz-hull$$' && \
 	    dpkg-deb -c '$(DEB_DIR)'/hull-kernel_$(VERSION)_*.deb | grep -q 'modules-hull/lib/modules/.*/modules.dep$$'; } || \
 	  { echo "deb: hull-kernel lacks vmlinuz-hull or its modules" >&2; exit 1; }; } && \
-	for p in hull hull-gui hull-nes hull-apple2 hull-genesis hull-32x hull-fuzznet; do \
+	for p in hull hull-gui hull-nes hull-snes hull-apple2 hull-genesis hull-32x hull-fuzznet; do \
 		said=$$(QT_QPA_PLATFORM=offscreen timeout 20 "$$check/usr/libexec/hull/$$p" --version | head -n 1); \
 		case $$said in "$$p $(VERSION)"|"$$p $(VERSION) ("*) ;; *) false ;; esac || \
 			{ echo "deb: the packaged $$p says '$$said', VERSION $(VERSION)" >&2; exit 1; }; \
