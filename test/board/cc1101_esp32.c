@@ -3,7 +3,8 @@
  * as the SmartRC CC1101 library wires one, under hull
  * (test/board_test.sh): CSn on GPIO 5, worked as a GPIO, GDO0 on GPIO 2
  * set to "sync word" (IOCFG0 0x06), GDO2 on GPIO 4 set to "packet received
- * with its CRC good" (IOCFG2 0x07), both polled. It resets the chip by
+ * with its CRC good" (IOCFG2 0x07), both polled for a packet heard; a
+ * packet sent is over when MARCSTATE leaves TX. It resets the chip by
  * SRES, says "radio PARTNUM VERSION", sets it as the SX1276 boards' FSK
  * firmware built with CC is (lora_esp32.c): 868 MHz, 9.6 kbit/s 2-FSK, a
  * deviation of 9.5 kHz, the sync word d3 91, a length byte and the CRC,
@@ -167,9 +168,9 @@ static void send(const char *payload)
 	strobe(SFTX);
 	write_burst(FIFO, packet, 1u + n);
 	strobe(STX);
-	while (!gdo0())                             /* the sync word sent */
-		;
-	while (gdo0())                              /* the packet's end */
+	/* The packet's end by MARCSTATE leaving TX, not by GDO0's fall: on a
+	 * loaded host a polling loop can miss the few ms GDO0 is up. */
+	while (read_status(MARCSTATE) == 0x13u)
 		;
 	if (!said_tx) {
 		say("after tx ");
@@ -230,7 +231,10 @@ void start(void)
 	send("ping");
 #endif
 	for (;;) {
-		if (!gdo0()) {
+		/* A packet by GDO0 up (its sync word heard) or GDO2 up (it ended
+		 * with its CRC good, until its first byte is read): GDO2 holds,
+		 * where GDO0's few ms may pass unseen on a loaded host. */
+		if (!gdo0() && !gdo2()) {
 #ifdef FIRST
 			/* Again every two seconds or so until something is heard:
 			 * the other board may not have been listening yet, its
