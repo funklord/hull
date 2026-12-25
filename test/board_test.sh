@@ -1276,6 +1276,20 @@ if [ -n "${LORA_FW:-}" ] && [ -n "${LORA_QEMU:-}" ] && [ -n "${esp:-}" ] && [ -L
 	out=$(cd "$root" && timeout 30 "$hull" run -f "$root/nrfheltec.conf" 2>&1)
 	printf '%s\n' "$out" | grep -q 'nRF24L01+ is on esp32 and esp32-devkitc alone' ||
 		fail "an nRF24L01+ on a Heltec was not refused" "$out"
+	# Nor beside another radio on VSPI: a CC1101's CS is GPIO 5 as its
+	# CSN is, a LoRa board's VSPI its SX1276's.
+	printf '(machine (backend pc) (source "image:./ns.fw") (tuning (pc (machine esp32-devkitc) (nrf24 "shed") (cc1101 "shed"))))\n' \
+		> "$root/nrfcc.conf"
+	cases=$((cases + 1))
+	out=$(cd "$root" && XDG_RUNTIME_DIR=$root/run-lora timeout 30 "$hull" run -f "$root/nrfcc.conf" 2>&1)
+	printf '%s\n' "$out" | grep -q 'an nRF24L01+ and a CC1101 are both on' ||
+		fail "an nRF24L01+ and a CC1101 on one ESP32 were not refused" "$out"
+	printf '(machine (backend pc) (source "image:./ns.fw") (tuning (pc (machine heltec-wifi-lora-32) (nrf24 "shed") (lora "shed"))))\n' \
+		> "$root/nrflora.conf"
+	cases=$((cases + 1))
+	out=$(cd "$root" && XDG_RUNTIME_DIR=$root/run-lora timeout 30 "$hull" run -f "$root/nrflora.conf" 2>&1)
+	printf '%s\n' "$out" | grep -q 'a board has (lora NAME) or (nrf24 NAME), not both' ||
+		fail "an nRF24L01+ beside a LoRa radio was not refused" "$out"
 else
 	printf 'board: no nRF24L01+ tried: no xtensa-esp32-elf-gcc, no make esp-qemu-lora, or no ESP32 fetched\n'
 fi

@@ -2757,6 +2757,15 @@ static const char *read_plan(hull_machine *m, const hull_sexpr_doc *doc,
 		if (m->icount >= 0 && (b == NULL || strcmp(b->emulator, "ucsim_51") == 0))
 			return "(icount N) is the clock of a board on qemu";
 	}
+	/* One radio on VSPI: an nRF24L01+ and a CC1101 are both wired with
+	 * their chip select on GPIO 5, and a LoRa board's VSPI is its
+	 * SX1276's, so neither shares a board with another radio. */
+	if (m->nrf24 != NULL && m->cc1101)
+		return "an nRF24L01+ and a CC1101 are both on an ESP32's VSPI with CS on GPIO 5: "
+		       "a board has (nrf24 NAME) or (cc1101 NAME), not both";
+	if (m->nrf24 != NULL && m->lora != NULL)
+		return "an nRF24L01+ is on VSPI, CS on GPIO 5, where a LoRa board has its radio: "
+		       "a board has (lora NAME) or (nrf24 NAME), not both";
 	/* A LoRa radio, on the boards that carry an SX1276 as a Heltec's is
 	 * wired, and a name for its air. */
 	/* A CC1101, on an ESP32's VSPI as the SmartRC library wires it, on a

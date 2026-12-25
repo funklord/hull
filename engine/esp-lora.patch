@@ -27212,7 +27212,7 @@ index 5866207..eef1567 100644
  config XTENSA_ESP32S3
      bool
 diff --git a/hw/xtensa/esp32.c b/hw/xtensa/esp32.c
-index c3cf32e..99d877d 100644
+index c3cf32e..29e519a 100644
 --- a/hw/xtensa/esp32.c
 +++ b/hw/xtensa/esp32.c
 @@ -9,7 +9,10 @@
@@ -27769,12 +27769,31 @@ index c3cf32e..99d877d 100644
  static void esp32_machine_init(MachineState *machine)
  {
      BlockBackend* blk = NULL;
-@@ -844,6 +1260,15 @@ static void esp32_machine_init(MachineState *machine)
+@@ -844,6 +1260,34 @@ static void esp32_machine_init(MachineState *machine)
      esp32_machine_init_i2c(ss);
  
      esp32_machine_init_openeth(ss);
 +    esp32_machine_init_wifi(ss);
 +
++    /*
++     * A CC1101 and an nRF24L01+ are both wired with their chip select on
++     * GPIO 5: on one line, each would answer what is meant for the other.
++     */
++    if (ms->lora && ms->nrf24 && ms->lora_chip && strcmp(ms->lora_chip, "cc1101") == 0) {
++        unsigned cc_cs = 5, ce = 4, csn = 5;
++
++        if (ms->lora_pins) {
++            sscanf(ms->lora_pins, "%u", &cc_cs);
++        }
++        if (ms->nrf24_pins) {
++            sscanf(ms->nrf24_pins, "%u:%u", &ce, &csn);
++        }
++        if (cc_cs == csn) {
++            error_report("lora-chip=cc1101 and nrf24: both radios' chip select on GPIO %u; "
++                         "lora-pins or nrf24-pins must move one", csn);
++            exit(1);
++        }
++    }
 +    if (ms->lora) {
 +        esp32_machine_init_lora(ms, ss);
 +    }
@@ -27785,7 +27804,7 @@ index c3cf32e..99d877d 100644
  
      esp32_machine_init_sd(ss);
  
-@@ -946,6 +1371,21 @@ static void esp32_machine_class_init(ObjectClass *oc, void *data)
+@@ -946,6 +1390,21 @@ static void esp32_machine_class_init(ObjectClass *oc, void *data)
      mc->default_cpus = 2;
      mc->default_ram_size = 0;
      mc->fixup_ram_size = esp32_fixup_ram_size;
