@@ -1,3 +1,17 @@
+hull (0.90-069) unstable; urgency=medium
+
+  * Radios: an nRF24L01+ (tuning (pc (nrf24 NAME))) and a TI CC1101
+    (tuning (pc (cc1101 NAME))) on an ESP32's VSPI, heard by distance on
+    an air; the CC1101 talks FSK with the SX1276 and SX1262, which now
+    match a frame within the rounding of each chip's registers.
+  * Boards: an STM32F100's I2C1 and I2C2, GPIO and AFIO; an ESP32-S3's USB
+    OTG as a DWC2 core, the L4's unique ID; an L475's encoders, pins, clock
+    output (divided by MCOPRE) and ADC1, and its HSE, (hse N); an ESP32's
+    ADC2, and levels in mV by attenuation (hull exec ID -- adc 2.N 1650mV).
+  * Airs: a machine's places table is sent again until it reaches it.
+
+ -- Nabeel Sowan <nabeel@vibes.se>  Fri, 25 Dec 2026 14:10:59 +0100
+
 hull (0.90-068) unstable; urgency=medium
 
   * Spec: (place (x X) (y Y) [(tx DBM)] [(walk ...)]) puts a machine on its
