@@ -12945,10 +12945,10 @@ index 0000000..37124ac
 +type_init(esp32_ana_register_types)
 diff --git a/hw/misc/esp32_ccmp.c b/hw/misc/esp32_ccmp.c
 new file mode 100644
-index 0000000..8178e78
+index 0000000..c1ee27b
 --- /dev/null
 +++ b/hw/misc/esp32_ccmp.c
-@@ -0,0 +1,289 @@
+@@ -0,0 +1,334 @@
 +/*
 + * CCMP-128 (IEEE 802.11-2016, 12.5.3), for the ESP32s' WiFi: what their MAC
 + * does in hardware with the keys its driver writes into the key table, done
@@ -13104,6 +13104,7 @@ index 0000000..8178e78
 +    uint8_t address[6];
 +    unsigned cipher;
 +    unsigned key_id;
++    bool management;        /* bit 27: it seals and opens management frames too */
 +    uint8_t key[16];
 +} slot;
 +
@@ -13145,6 +13146,7 @@ index 0000000..8178e78
 +    stw_le_p(v->address + 4, w[1] & 0xffff);
 +    v->cipher = (w[1] >> 18) & 7;
 +    v->key_id = w[1] >> 30;
++    v->management = (w[1] >> 27) & 1;
 +    for (int k = 0; k < 4; k++) {
 +        stl_le_p(v->key + 4 * k, w[2 + k]);
 +    }
@@ -13203,13 +13205,55 @@ index 0000000..8178e78
 +    }
 +}
 +
++/* A protected management frame -- a deauthentication, disassociation or
++ * action frame under PMF (802.11w) -- is sealed and opened by whichever the
++ * driver chose, and its key slot says which. Measured with hostapd's SAE
++ * and ieee80211w=2 on the air, the key table written as each joined:
++ *
++ *  - The ESP32's net80211 does it in software (ieee80211_ccmp_encrypt and
++ *    _decrypt): its pair's slot is 0x006c.... as under WPA2, and its SA
++ *    Query requests came to the MAC already sealed by the pair's key --
++ *    sealed again here, mac80211 read a vendor action frame and returned it.
++ *  - The C3's driver leaves it to the MAC: its pair's slot is 0x086c....
++ *    and its group's 0x48cc...., bit 27 set where WPA2's has it clear, and
++ *    its SA Query requests came in the clear, a CCMP header written and
++ *    room for the MIC, as its data frames come.
++ *
++ * So a management frame whose key's slot has bit 27 is sealed and opened
++ * here as a data frame is, and any other passes as the driver left it.
++ * Neither chip's table took the IGTK: a group's BIP, its MMIE, is checked
++ * in software on both, and the MAC passes those frames, unprotected by
++ * the frame's own bit, as they are. */
++static bool management_passed(const char *way, const uint8_t *frame, size_t n, const uint8_t *peer)
++{
++    static bool said[2];
++    bool sending = !strcmp(way, "is sent");
++    int key_id = frame_key_id(frame, n);
++    slot v;
++
++    if (n < 10 || ((frame[0] >> 2) & 3) != 0) {
++        return false;
++    }
++    if (key_id >= 0 && slot_find(peer, key_id, frame[4] & 1, &v) && v.management) {
++        return false;
++    }
++    if (!said[sending]) {
++        said[sending] = true;
++        printf("esp32_wifi: CCMP: a protected management frame (subtype %u) %s as the driver sealed it, "
++               "its CCMP the driver's own\n", frame[0] >> 4, way);
++        fflush(stdout);
++    }
++    return true;
++}
++
 +bool esp32_ccmp_guest_sends(uint8_t *frame, size_t n)
 +{
 +    int key_id = frame_key_id(frame, n);
 +    bool group = n >= 10 && (frame[4] & 1);
 +    slot v;
 +
-+    if (!esp32_ccmp_active() || n < 2 || !(frame[1] & 0x40)) {
++    if (!esp32_ccmp_active() || n < 2 || !(frame[1] & 0x40) ||
++        management_passed("is sent", frame, n, group ? frame + 10 : frame + 4)) {
 +        return true;
 +    }
 +    if (key_id < 0 || !slot_find(group ? frame + 10 : frame + 4, key_id, group, &v)) {
@@ -13225,7 +13269,8 @@ index 0000000..8178e78
 +    bool group = n >= 10 && (frame[4] & 1);
 +    slot v;
 +
-+    if (!esp32_ccmp_active() || n < 2 || !(frame[1] & 0x40)) {
++    if (!esp32_ccmp_active() || n < 2 || !(frame[1] & 0x40) ||
++        management_passed("is given", frame, n, frame + 10)) {
 +        return true;
 +    }
 +    if (key_id < 0 || !slot_find(frame + 10, key_id, group, &v)) {
