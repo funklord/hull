@@ -584,6 +584,10 @@ on_wire() {
 	cp "$4" "$root/wb.fw"
 	printf '(machines\n  (wa (backend pc) (source "image:./wa.fw") (segments "%s") (tuning (pc (machine %s))))\n  (wb (backend pc) (source "image:./wb.fw") (segments "%s") (tuning (pc (machine %s)))))\n' \
 		"wire-$1" "$1" "wire-$1" "$2" > "$root/wire.conf"
+	# Emptied first: the run's own redirection comes when its subshell is
+	# scheduled, and until then the wait read the last pair's two lines,
+	# stopping this pair's machines as they started (2026-12-25).
+	: > "$root/wire.out"
 	(cd "$root" && exec timeout -k 2 60 "$hull" run -f "$root/wire.conf" > "$root/wire.out" 2>&1) &
 	runner=$!
 	tries=0
@@ -2374,6 +2378,7 @@ open(sys.argv[2], "wb").write(d + b"\xff" * (4 * 1024 * 1024 - len(d)))' "$c3" "
 			fail "an ESP32-C3 sleeps deeply, wakes by its timer, and its RTC memory is kept" "$said"
 		printf '(machines\n  (ca (backend pc) (source "image:./c3.fw") (segments "air3") (tuning (pc (machine esp32-c3-devkitm-1) (nic wifi) (icount 3))))\n  (cb (backend pc) (source "image:./c3b.fw") (segments "air3") (tuning (pc (machine esp32-c3-devkitm-1) (nic wifi) (icount 3)))))\n' \
 			> "$root/air3.conf"
+		: > "$root/air3.out"   # the S3's pair's lines out of the wait, as on_wire's
 		(cd "$root" && XDG_RUNTIME_DIR=$root/run-lora HULL_ESP_LORA_QEMU=$LORA_QEMU \
 			exec timeout -k 2 200 "$hull" run -f "$root/air3.conf" > "$root/air3.out" 2>&1) &
 		runner=$!
