@@ -37,6 +37,7 @@
 #define MAX_AIRS    16
 #define MAX_PLACED  64
 #define STEP_MS     200
+#define TELL_WAIT_MS 30000    /* a table not sent is tried this long, then given up */
 #define MAX_LEGS    16
 #define MAX_WALLS   64
 #define NEAR        1e-9      /* metres, and their products, taken as none */
@@ -55,6 +56,8 @@ typedef struct {
 	unsigned  leg_count;
 	double    tx_dbm;
 	char      told[2048];     /* the table it was last sent */
+	int       waiting;        /* a table not sent, tried again each step */
+	long long waiting_since;  /* since when, ms */
 	double    walk[MAX_LEGS + 1][3]; /* a walk from its plan, begun as it runs */
 	unsigned  walk_count;
 	weighing  heard[MAX_PLACED]; /* from each other placed here, by its index */
@@ -320,9 +323,10 @@ static double heard(air *a, placed *r, placed *t, long long now)
 	return dbm;
 }
 
-long hull_places_step(long long now_ms, void (*tell)(const char *air, const char *rx, const char *signals))
+long hull_places_step(long long now_ms, int (*tell)(const char *air, const char *rx, const char *signals, int last))
 {
 	int moving = 0;
+	int waiting = 0;
 
 	for (unsigned i = 0u; i < air_count; i++) {
 		air *a = &airs[i];
@@ -350,12 +354,24 @@ long hull_places_step(long long now_ms, void (*tell)(const char *air, const char
 					                       a->at[t].machine, (int)lround(dbm));
 			}
 			if (strcmp(table, a->at[r].told) != 0) {
-				snprintf(a->at[r].told, sizeof a->at[r].told, "%s", table);
-				tell(a->name, a->at[r].machine, table);
+				placed *p = &a->at[r];
+				int     last = p->waiting && now_ms - p->waiting_since >= TELL_WAIT_MS;
+
+				/* Not sent: untold, and the steps kept going to try it
+				 * again, until the last try. */
+				if (tell(a->name, p->machine, table, last) == 0 || last) {
+					snprintf(p->told, sizeof p->told, "%s", table);
+					p->waiting = 0;
+				} else {
+					if (!p->waiting)
+						p->waiting_since = now_ms;
+					p->waiting = 1;
+					waiting    = 1;
+				}
 			}
 		}
 	}
-	return moving ? STEP_MS : -1;
+	return moving || waiting ? STEP_MS : -1;
 }
 
 int hull_places_signal(const char *name, const char *tx, const char *rx, long long now_ms, double *dbm)

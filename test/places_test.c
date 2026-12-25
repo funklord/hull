@@ -4,7 +4,8 @@
  * ways and made again by its seed, fading that varies, and a machine gone;
  * and a GNSS receiver's NMEA from its place: checksums, degrees at a known
  * origin and offset, speed in knots and course from the leg, and no fix
- * where it is not placed.
+ * where it is not placed; and a table that could not be sent tried again
+ * at each step, and given up after 30 s.
  */
 #include "places.h"
 
@@ -21,15 +22,24 @@ static unsigned failures;
 static char heard[8][2048];
 static char hearer[8][64];
 static unsigned told;
+static char refused[64];     /* a machine whose tables are not sent, as before its port is there */
+static unsigned refusals;
+static int last_seen;        /* a try was the last */
 
-static void tell(const char *air, const char *rx, const char *signals)
+static int tell(const char *air, const char *rx, const char *signals, int last)
 {
 	(void)air;
+	if (strcmp(rx, refused) == 0) {
+		refusals++;
+		last_seen |= last;
+		return -1;
+	}
 	if (told < 8u) {
 		snprintf(hearer[told], sizeof hearer[told], "%s", rx);
 		snprintf(heard[told], sizeof heard[told], "%s", signals);
 	}
 	told++;
+	return 0;
 }
 
 /* What `rx` was last told in the step just taken, or "". */
@@ -311,6 +321,50 @@ int main(void)
 		cases++;
 		if (hull_places_retell_machine("nobody") != 0 || hull_places_retell_machine("ap1") != 1)
 			FAIL("retelling said a machine unplaced was placed, or one placed was not");
+	}
+	/* A table that could not be sent -- its machine's port on the air not
+	 * there yet -- stays untold, and the steps go on to try it again on a
+	 * still air, where nothing else would step them. */
+	{
+		long next;
+
+		snprintf(refused, sizeof refused, "sta");
+		hull_places_retell("a");
+		told = 0u;
+		next = hull_places_step(41000, tell);
+		cases++;
+		if (refusals != 1u || told != 1u || next <= 0)
+			FAIL("a refused table: tried %u times, %u others told, next step in %ld (want 1, 1, > 0)", refusals,
+			     told, next);
+		told = 0u;
+		next = hull_places_step(41200, tell);
+		cases++;
+		if (refusals != 2u || told != 0u || next <= 0)
+			FAIL("a refused table was not tried again at the next step: %u tries, %u told, next %ld", refusals,
+			     told, next);
+		refused[0] = '\0';
+		told = 0u;
+		next = hull_places_step(41400, tell);
+		cases++;
+		if (told != 1u || strcmp(hearer[0], "sta") != 0 || strstr(heard[0], "ap1=") == NULL || next != -1)
+			FAIL("once its port was there the table was not sent (%u told), or steps went on (%ld)", told, next);
+		/* Never sent: tried for 30 s, the last try said so, then given up
+		 * and no more steps wanted for it. */
+		snprintf(refused, sizeof refused, "sta");
+		refusals = 0u;
+		last_seen = 0;
+		hull_places_retell("a");
+		for (long long t = 50000; t <= 80000; t += 200)
+			next = hull_places_step(t, tell);
+		cases++;
+		if (!last_seen || next != -1)
+			FAIL("a table never sent was not given up after 30 s: last try %d, next step %ld", last_seen, next);
+		refusals = 0u;
+		next = hull_places_step(80200, tell);
+		cases++;
+		if (refusals != 0u || next != -1)
+			FAIL("a table given up was tried again (%u) or steps went on (%ld)", refusals, next);
+		refused[0] = '\0';
 	}
 	/* What is refused. */
 	{

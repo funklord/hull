@@ -5255,9 +5255,6 @@ static int send_signals(const char *name, const char *machine, char *signals, ch
 	return 0;
 }
 
-/* A placed machine's table, worked out by places.c: sent as `signal` is,
- * and said in the core's log where it cannot be, a machine of the air
- * having ended. */
 /*
  * A record of an air (`hull air NAME record FILE [lines=N]`, section 8.2):
  * each table the places send, a line each, `MS RX X Y TX=DBM...` -- the
@@ -5573,18 +5570,53 @@ static int air_where(const char *name, const char *machine, char *text, size_t c
 	return 0;
 }
 
-static void tell_places(const char *name, const char *machine, const char *signals)
+/* Whether `machine` has a port on segment `key`. */
+static int has_port(const char *key, const char *machine)
+{
+	hull_segment_counts ports[64];
+	int                 count = hull_segment_counts_of(key, ports, 64u);
+
+	for (int i = 0; i < count && i < 64; i++)
+		if (!ports[i].gone && strcmp(ports[i].machine, machine) == 0)
+			return 1;
+	return 0;
+}
+
+/* A placed machine's table, worked out by places.c: sent as `signal` is,
+ * into the air's record as it is, and said in the core's log where it
+ * cannot be, a machine of the air having ended. 0 where it is done with,
+ * -1 where it should be tried again. */
+static int tell_places(const char *name, const char *machine, const char *signals, int last)
 {
 	char table[4096];
 	char why[256];
+	char lora[90];
 
-	record_line(name, machine, signals);
 	snprintf(table, sizeof table, "%s", signals);
-	/* An air of LoRa radios alone has no WiFi segment to send a table on:
-	 * its frames are weighed as they cross lora-NAME (core/segment.c). */
-	if (send_signals(name, machine, table, why, sizeof why) != 0 &&
-	    strcmp(why, "no machine is on that segment") != 0)
-		fprintf(stderr, "hull core: air %s: %s's table from places not sent: %s\n", name, machine, why);
+	if (send_signals(name, machine, table, why, sizeof why) == 0) {
+		record_line(name, machine, signals);
+		return 0;
+	}
+	/* Its port on air-NAME not there: a machine whose WiFi has not joined
+	 * yet, tried again at the next step (places.c) -- unless it is a LoRa
+	 * board on lora-NAME, which has no WiFi segment to be told on and whose
+	 * frames are weighed as they cross lora-NAME (core/segment.c). */
+	if (strcmp(why, "no machine is on that segment") == 0 || strcmp(why, "that machine is not on the segment") == 0) {
+		snprintf(lora, sizeof lora, "lora-%s", name);
+		if (has_port(lora, machine)) {
+			record_line(name, machine, signals);
+			return 0;
+		}
+		if (!last)
+			return -1;
+		fprintf(stderr, "hull core: air %s: %s's table from places not sent in 30 s, given up until it "
+		        "changes: %s\n", name, machine, why);
+		record_line(name, machine, signals);
+		return -1;
+	}
+	fprintf(stderr, "hull core: air %s: %s's table from places not sent: %s\n", name, machine, why);
+	record_line(name, machine, signals);
+	return 0;
 }
 
 /*

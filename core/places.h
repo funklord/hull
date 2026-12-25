@@ -121,9 +121,12 @@ void hull_places_forget(const char *machine);
 /*
  * Each placed machine's table where its signals changed, at `now_ms`: `tell`
  * with the air, the machine that hears, and `TX=DBM ...` for every other
- * machine placed there. How many milliseconds until it should be called
- * again, or -1 where nothing moves.
+ * machine placed there, which returns 0 where it was sent, or -1 where it
+ * was not and should be tried again: it stays untold, tried at each step,
+ * until 30 s after the first try, when `last` is 1 and the table is taken as
+ * told whatever `tell` returns. How many milliseconds until it should be
+ * called again, or -1 where nothing moves and no table waits.
  */
-long hull_places_step(long long now_ms, void (*tell)(const char *air, const char *rx, const char *signals));
+long hull_places_step(long long now_ms, int (*tell)(const char *air, const char *rx, const char *signals, int last));
 
 #endif
