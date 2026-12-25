@@ -1965,6 +1965,10 @@ int main(int argc, char **argv)
 			printf("nnp=%d\n", prctl(PR_GET_NO_NEW_PRIVS, 0, 0, 0, 0));
 		} else if (strcmp(step, "exit") == 0) {
 			return atoi(arg);
+		} else if (strcmp(step, "freeze_parent") == 0) {
+			/* SIGSTOP to its parent: under (init ...) the agent beside
+			 * the image's init, which then answers nothing again. */
+			printf("froze=%d %s\n", (int)getppid(), kill(getppid(), SIGSTOP) == 0 ? "ok" : strerror(errno));
 		} else if (strcmp(step, "die") == 0) {
 			raise(SIGTERM);
 		} else if (strcmp(step, "ignore") == 0) {

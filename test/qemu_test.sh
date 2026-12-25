@@ -1051,6 +1051,39 @@ done
 xcase 0 '^target=/sbin/init$' "$hull" exec initexec /probe target /proc/1/exe
 timeout 30 "$hull" stop initexec > /dev/null 2>&1
 wait "$initexec"
+# A stop the agent does not answer presses the power button, and hull's
+# kernel powers off on it: the agent beside the init stopped by its
+# workload (the probe's freeze_parent), the stop's second gone and the
+# engine's five more, then system_powerdown, which the guest acts on
+# through its /sbin/poweroff in well under the 20 s before qemu is killed.
+if [ -r "$(dirname "$hull")/vmlinuz-hull" ]; then
+	printf '(machine (source "dir:./initroot") (backend vm) (mutable overlay) (init "/sbin/init") %s)\n' \
+		'(hostname "deaf") (command "/probe" "say" "ready" "sleep" "2" "freeze_parent" "sleep" "300")' \
+		> "$root/deaf.conf"
+	rm -f "$root/deaf.out"
+	pressed=$(grep -c 'its power button is pressed' "$XDG_RUNTIME_DIR/hull/core.log" 2> /dev/null)
+	acted=$(grep -c 'a machine powered off on its power button' "$XDG_RUNTIME_DIR/hull/core.log" 2> /dev/null)
+	(cd / && exec timeout 90 "$hull" run -f "$root/deaf.conf" > "$root/deaf.out" 2>&1) &
+	deaf=$!
+	tries=0
+	until grep -q '^ready$' "$root/deaf.out" 2> /dev/null || [ "$tries" -ge 120 ]; do
+		tries=$((tries + 1))
+		sleep 0.25
+	done
+	sleep 4
+	began=$(date +%s%N)
+	timeout 60 "$hull" stop --timeout 1 deaf > /dev/null 2>&1
+	took=$(( ($(date +%s%N) - began) / 1000000 ))
+	wait "$deaf"
+	cases=$((cases + 1))
+	{ [ "$(grep -c 'its power button is pressed' "$XDG_RUNTIME_DIR/hull/core.log")" -gt "${pressed:-0}" ] &&
+	  [ "$(grep -c 'a machine powered off on its power button' "$XDG_RUNTIME_DIR/hull/core.log")" -gt "${acted:-0}" ] &&
+	  [ "$took" -ge 6000 ] && [ "$took" -lt 26000 ]; } ||
+		fail "a vm whose agent did not answer its stop was not powered off by its power button, in ${took} ms" \
+			"$(cat "$root/deaf.out"; tail -4 "$XDG_RUNTIME_DIR/hull/core.log")"
+else
+	printf 'qemu: the power button on a stop the agent does not answer not tried: no vmlinuz-hull\n'
+fi
 # hull stats --guest: the machine's own view from inside (section 4.10,
 # B.3's (sub (what stats))), against the host's whole cost. The agent reads
 # the guest's /proc: cpu the guest kernel's busy time, memory the used, io 0
