@@ -14,7 +14,9 @@
  * Built with FSK, the same in the chip's FSK packet mode: 9.6 kbit/s, a
  * deviation of 9.6 kHz, a sync word of four bytes, a length byte and a
  * CRC, PayloadReady and PacketSent on DIO0, polled. Built with OOK too,
- * the same keyed on and off (RegOpMode's ModulationType 01).
+ * the same keyed on and off (RegOpMode's ModulationType 01). Built with
+ * FSK and CC, set as a CC1101's firmware is (cc1101_esp32.c): the sync
+ * word d3 91, two bytes, and the CRC IBM's, which is the CC1101's.
  */
 #include <stdint.h>
 
@@ -227,12 +229,19 @@ void start(void)
 	radio_write(0x03, 0x05);
 	radio_write(0x04, 0x00);                   /* 0x9d * 61 Hz, 9.6 kHz */
 	radio_write(0x05, 0x9d);
+#ifdef CC
+	radio_write(0x27, 0x91);                   /* sync on, two bytes: a CC1101's */
+	radio_write(0x28, 0xd3);
+	radio_write(0x29, 0x91);
+	radio_write(0x30, 0x91);                   /* variable length, CRC, IBM's */
+#else
 	radio_write(0x27, 0x93);                   /* sync on, four bytes */
 	radio_write(0x28, 0x2d);
 	radio_write(0x29, 0xd4);
 	radio_write(0x2a, 0x12);
 	radio_write(0x2b, 0x34);
 	radio_write(0x30, 0x90);                   /* variable length, CRC */
+#endif
 	radio_write(0x32, 0x40);
 	radio_write(0x40, 0x00);
 	radio_write(0x01, MODULATION | 0x01u);

@@ -225,6 +225,7 @@ struct hull_machine {
 	unsigned long   seed;                /* (seed N), or one drawn; what its chance runs from */
 	int             seeded;              /* a seed is passed */
 	char           *lora;           /* (tuning (pc (lora NAME))): the air its radio is on */
+	int             cc1101;         /* (tuning (pc (cc1101 NAME))): the radio a CC1101 on VSPI */
 	char           *smc;            /* (tuning (pc (smc PATH))): the file holding Apple's SMC key */
 	char            osk[65];        /* and the key, read from it as the machine starts */
 	int             lora_fd;        /* the air's port on the core's switch */
@@ -2645,6 +2646,18 @@ static const char *read_plan(hull_machine *m, const hull_sexpr_doc *doc,
 			m->lora         = hull_access_value(doc, &pc, "lora");
 			m->nrf24        = hull_access_value(doc, &pc, "nrf24");
 			{
+				char *cc1101 = hull_access_value(doc, &pc, "cc1101");
+
+				if (cc1101 != NULL && m->lora != NULL) {
+					free(cc1101);
+					return "a board has one radio: (lora NAME) or (cc1101 NAME)";
+				}
+				if (cc1101 != NULL) {
+					m->lora   = cc1101;
+					m->cc1101 = 1;
+				}
+			}
+			{
 				hull_sexpr_form wifi;
 
 				if (hull_access_find(doc, &pc, "wifi", &wifi)) {
@@ -2746,7 +2759,13 @@ static const char *read_plan(hull_machine *m, const hull_sexpr_doc *doc,
 	}
 	/* A LoRa radio, on the boards that carry an SX1276 as a Heltec's is
 	 * wired, and a name for its air. */
-	if (m->lora != NULL && !has_sx1276(board_named(m->machine_type)))
+	/* A CC1101, on an ESP32's VSPI as the SmartRC library wires it, on a
+	 * board whose VSPI no SX1276 has. */
+	if (m->cc1101 && (board_named(m->machine_type) == NULL || !is_esp(board_named(m->machine_type)) ||
+	                  strcmp(board_named(m->machine_type)->chip, "esp32") != 0 ||
+	                  has_sx1276(board_named(m->machine_type))))
+		return "a CC1101 is on an ESP32's VSPI: esp32, esp32-devkitc, esp32-cam or m5stack-core";
+	if (m->lora != NULL && !m->cc1101 && !has_sx1276(board_named(m->machine_type)))
 		return "a LoRa radio is on heltec-wifi-lora-32, heltec-wifi-lora-32-v2, ttgo-lora32, "
 		       "lilygo-t3-s3 (an SX1276 each) and heltec-wifi-lora-32-v3 (an SX1262) alone";
 	if (m->lora != NULL && (strlen(m->lora) > 64u || strchr(m->lora, '/') != NULL))
@@ -3069,12 +3088,14 @@ static void exec_board(const hull_machine *m, const board *b)
 			return;
 		snprintf(air, sizeof air, "socket,id=air,fd=%d", fd);
 		/* The chip's machine, its radio on the air: an ESP32's on VSPI, an
-		 * S3's on SPI2 (engine/esp-lora.patch). */
+		 * S3's on SPI2 (engine/esp-lora.patch); a CC1101 on an ESP32's
+		 * VSPI, CS 5, GDO0 2 and GDO2 4 (hw/misc/cc1101.c there). */
 		{
 			static __thread char with_radio[64];
 
 			snprintf(with_radio, sizeof with_radio, "%s,lora=air%s",
 			         b->chip != NULL ? b->chip : b->name,
+			         m->cc1101 ? ",lora-chip=cc1101" :
 			         strcmp(b->name, "heltec-wifi-lora-32-v3") == 0 ? ",lora-chip=sx1262" : "");
 			argv[n - 1] = with_radio;
 		}
@@ -7342,6 +7363,12 @@ static hull_cap_entry entries[] = {
 	  "other in either; its time on air kept, DIO0 read or "
 	  "interrupting; on Espressif's qemu "
 	  "built with hull's patch (make esp-qemu-lora)", NULL },
+	{ "pc.cc1101.path", HULL_SUP_EMULATED,
+	  "a TI CC1101 on an ESP32's VSPI, CS on GPIO 5, GDO0 on 2 and GDO2 on 4 as the SmartRC CC1101 library "
+	  "wires it, on the named LoRa/FSK air: its registers, strobes, status, FIFOs and MARCSTATE, 2-FSK, "
+	  "GFSK or OOK, fixed or variable length, its CRC, address check and appended RSSI and LQI; heard by "
+	  "distance as the SX1276s are and hearing them in FSK at the same frequency, bitrate, deviation and "
+	  "sync word, its CRC the SX1276's IBM one; on Espressif's qemu built with hull's patch", NULL },
 	{ "pc.nrf24.path", HULL_SUP_EMULATED,
 	  "a Nordic nRF24L01+ on an ESP32's or ESP32-DevKitC's VSPI, wired as RF24's examples have it -- CSN "
 	  "on GPIO 5, CE on 4, IRQ on 16 -- on the named air, the LoRa radios' kind, by distance: its SPI "

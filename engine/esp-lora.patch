@@ -9782,6 +9782,1123 @@ index 0000000..920ee20
 +}
 +
 +DEFINE_MACHINE("linkit-smart-7688", linkit_machine_init)
+diff --git a/hw/misc/cc1101.c b/hw/misc/cc1101.c
+new file mode 100644
+index 0000000..718ade0
+--- /dev/null
++++ b/hw/misc/cc1101.c
+@@ -0,0 +1,1111 @@
++/*
++ * Texas Instruments CC1101 sub-GHz transceiver, on an ESP32's VSPI as the
++ * SmartRC CC1101 library wires one: its SPI header byte, burst access and
++ * status byte, its 47 configuration registers, command strobes and status
++ * registers, the 64-byte TX and RX FIFOs, the PATABLE, the GDO0 and GDO2
++ * lines by IOCFG0 and IOCFG2, the main radio control state machine
++ * (MARCSTATE) with MCSM1's TXOFF and RXOFF modes, and the air.
++ *
++ * The air is hull's LoRa/FSK air (sx127x.c): each packet a frame of kind 2,
++ * its frequency, bitrate and deviation in the SX1276's units so that a
++ * CC1101 and an SX1276 or SX1262 set alike hear each other --
++ *
++ *   frequency  26 MHz / 2^16 * (FREQ + CHANNR * (256 + CHANSPC_M) *
++ *              2^CHANSPC_E / 4) + 26 MHz / 2^14 * FREQOFF, as the word
++ *              round(f * 2^19 / 32 MHz)
++ *   bitrate    (256 + DRATE_M) * 2^DRATE_E * 26 MHz / 2^28, as
++ *              round(32 MHz / it)
++ *   deviation  26 MHz / 2^17 * (8 + DEVIATION_M) * 2^DEVIATION_E, as
++ *              round(it / 61.035 Hz)
++ *
++ * and heard where they are within hw/misc/lora_air.h's tolerances (1 kHz,
++ * 2 per cent, an eighth), which the chips' different rounding needs: at
++ * 868 MHz, 9.6 kbit/s and 9.6 kHz a CC1101 sends 0xd8ffff, 3335 and 156
++ * where an SX1276 sends 0xd90000, 3333 and 157. Byte 24 says the packet's
++ * shape: a CRC is the CC1101's own, 0x8005 seeded 0xffff, which is the
++ * SX1276's IBM CRC (bits 0 and 3); a length byte (LENGTH_CONFIG 1), OOK
++ * (MOD_FORMAT 3; 2-FSK and GFSK are both FSK on the air), whitening, FEC
++ * and Manchester coding each a bit. The sync word is SYNC1 and SYNC0, two
++ * bytes, or the two twice in 30/32 mode, none in modes 0 and 4.
++ *
++ * Received packets are kept where the frequency, bitrate, deviation (FSK's),
++ * modulation, sync word, whitening, FEC and Manchester coding are this
++ * radio's; the length byte and address byte as the bytes after the sync
++ * word say them, so a fixed-length receiver takes a variable packet's
++ * length byte as data, as a real one does; a CRC of another kind, or none,
++ * where this one checks a CRC, CRC_OK clear (and the packet flushed under
++ * CRC_AUTOFLUSH). As a packet's sync word is heard GDO "sync word" rises,
++ * and it falls the packet's remaining time on air later, when its bytes
++ * are in the RX FIFO, followed by RSSI and LQI|CRC_OK under APPEND_STATUS.
++ * Where hull's core places the radios (header byte 22 set, 23 the dBm) the
++ * RSSI is what is heard, RSSI = (dBm + 74) * 2 in two's complement as the
++ * datasheet's RSSI_offset of 74 dB has it, else -60 dBm; LQI is 0 at 32 dB
++ * over the SX1276 table's sensitivity for the bitrate (core/segment.c),
++ * four counts worse per dB less, at most 127; FREQEST the sender's offset
++ * in 26 MHz / 2^14 steps.
++ *
++ * Sending, a packet goes on the air whole when its airtime ends --
++ * preamble (MDMCFG1's NUM_PREAMBLE), sync word, length byte, data and CRC
++ * at the bitrate, twice for Manchester and about twice for FEC -- a start
++ * marker (kind 3) having gone as it began, for the core's collisions; STX
++ * with fewer bytes in the TX FIFO than the packet waits, sending preamble,
++ * until they are written. Calibration and settling take no time, and CCA
++ * always finds the channel clear.
++ *
++ * Not modelled: packets longer than the FIFOs (a longer one overflows the
++ * RX FIFO), infinite length and the serial modes, 4-FSK and MSK (sent as
++ * 2-FSK, said so), wake-on-radio's timing (SWOR listens as SRX does),
++ * MCSM2's RX timeout, the analog test and clock outputs (a GDO on a clock
++ * reads 0), GDO1, which is MISO; sleep keeps every register.
++ */
++
++#include "qemu/osdep.h"
++#include <math.h>
++#include "qemu/log.h"
++#include "qemu/timer.h"
++#include "qemu/module.h"
++#include "qapi/error.h"
++#include "hw/ssi/ssi.h"
++#include "hw/irq.h"
++#include "hw/qdev-properties.h"
++#include "hw/qdev-properties-system.h"
++#include "chardev/char-fe.h"
++#include "qom/object.h"
++#include "hw/misc/lora_air.h"
++
++#define TYPE_CC1101 "cc1101"
++OBJECT_DECLARE_SIMPLE_TYPE(Cc1101State, CC1101)
++
++#define AIR_TYPE     0x88b5
++#define AIR_HEAD     (14 + 12)
++#define AIR_MAX      (4 + AIR_HEAD + 256)
++#define FSK_KIND     2
++#define MARKER_KIND  3
++#define FIFO_SIZE    64
++
++/* The configuration registers, 0x00 to 0x2e. */
++enum {
++    IOCFG2 = 0x00, IOCFG1, IOCFG0, FIFOTHR, SYNC1, SYNC0, PKTLEN, PKTCTRL1,
++    PKTCTRL0, ADDR, CHANNR, FSCTRL1, FSCTRL0, FREQ2, FREQ1, FREQ0,
++    MDMCFG4, MDMCFG3, MDMCFG2, MDMCFG1, MDMCFG0, DEVIATN, MCSM2, MCSM1,
++    MCSM0, FOCCFG, BSCFG, AGCCTRL2, AGCCTRL1, AGCCTRL0, WOREVT1, WOREVT0,
++    WORCTRL, FREND1, FREND0, FSCAL3, FSCAL2, FSCAL1, FSCAL0, RCCTRL1,
++    RCCTRL0, FSTEST, PTEST, AGCTEST, TEST2, TEST1, TEST0,
++    CONFIG_COUNT
++};
++
++/* The command strobes, 0x30 to 0x3d without the burst bit. */
++enum {
++    SRES = 0x30, SFSTXON, SXOFF, SCAL, SRX, STX, SIDLE, SAFC_UNUSED, SWOR,
++    SPWD, SFRX, SFTX, SWORRST, SNOP,
++};
++
++/* The status registers, 0x30 to 0x3d with it. */
++enum {
++    PARTNUM = 0x30, VERSION, FREQEST, LQI, RSSI, MARCSTATE, WORTIME1,
++    WORTIME0, PKTSTATUS, VCO_VC_DAC, TXBYTES, RXBYTES, RCCTRL1_STATUS,
++    RCCTRL0_STATUS,
++};
++
++#define PATABLE_ADDRESS 0x3e
++#define FIFO_ADDRESS    0x3f
++
++/* MARCSTATE's values, those this model passes through. */
++enum {
++    MARC_SLEEP = 0x00, MARC_IDLE = 0x01, MARC_XOFF = 0x02, MARC_RX = 0x0d,
++    MARC_RXFIFO_OVERFLOW = 0x11, MARC_FSTXON = 0x12, MARC_TX = 0x13,
++    MARC_TXFIFO_UNDERFLOW = 0x16,
++};
++
++/* The header byte's bits. */
++#define HEADER_READ  0x80
++#define HEADER_BURST 0x40
++
++/* The GDO signals of IOCFGn's GDOn_CFG modelled. */
++enum {
++    GDO_RX_THRESHOLD = 0x00, GDO_RX_THRESHOLD_OR_END = 0x01,
++    GDO_TX_THRESHOLD = 0x02, GDO_TX_FULL = 0x03, GDO_RX_OVERFLOW = 0x04,
++    GDO_TX_UNDERFLOW = 0x05, GDO_SYNC = 0x06, GDO_CRC_OK = 0x07,
++    GDO_PQT = 0x08, GDO_CCA = 0x09, GDO_PLL_LOCK = 0x0a,
++    GDO_CARRIER_SENSE = 0x0e, GDO_CRC_OK_RX = 0x0f, GDO_CHIP_RDYN = 0x29,
++    GDO_HIGH_Z = 0x2e, GDO_ZERO = 0x2f,
++};
++
++struct Cc1101State {
++    SSIPeripheral parent_obj;
++
++    CharBackend air;
++    qemu_irq gdo0, gdo2;
++    QEMUTimer *tx_timer;          /* the sync word sent, then the packet ended */
++    QEMUTimer *rx_timer;          /* a heard packet's end */
++    uint16_t id;                  /* this radio's, in its frames' source */
++
++    uint8_t config[CONFIG_COUNT];
++    uint8_t patable[8];
++    unsigned patable_index;
++    uint8_t marcstate;
++    bool sleep_on_release, xoff_on_release;
++
++    /* The SPI access under way: awaiting a header, or its data. */
++    bool in_access;
++    uint8_t header;
++    uint8_t address;
++
++    uint8_t tx_fifo[FIFO_SIZE];
++    unsigned tx_head, tx_count;
++    bool tx_underflow;
++    uint8_t rx_fifo[FIFO_SIZE];
++    unsigned rx_head, rx_count;
++    bool rx_overflow;
++
++    /* Sending: the frame until its airtime ends, and where it is. */
++    uint8_t out[AIR_MAX];
++    unsigned out_length;
++    bool tx_waiting;              /* STX with too few bytes: preamble until they come */
++    bool tx_synced;               /* its sync word sent: GDO "sync word" up */
++    int64_t tx_end;
++
++    /* Receiving: the packet whose sync word is heard, until it ends. */
++    uint8_t pending[FIFO_SIZE + 2];
++    unsigned pending_length;
++    bool rx_synced;
++    bool pending_crc_ok;
++    uint8_t rssi, lqi, freqest;
++    bool crc_ok;                  /* the last packet's */
++    bool crc_ok_signal;           /* GDO 0x07's: until the RX FIFO's first byte is read */
++    bool heard_any;
++
++    uint8_t in[2 * AIR_MAX];      /* frames from the air, being gathered */
++    unsigned in_length;
++    bool said_clock_output;
++};
++
++static const uint8_t config_reset[CONFIG_COUNT] = {
++    0x29, 0x2e, 0x3f, 0x07, 0xd3, 0x91, 0xff, 0x04,
++    0x45, 0x00, 0x00, 0x0f, 0x00, 0x1e, 0xc4, 0xec,
++    0x8c, 0x22, 0x02, 0x22, 0xf8, 0x47, 0x07, 0x30,
++    0x04, 0x36, 0x6c, 0x03, 0x40, 0x91, 0x87, 0x6b,
++    0xf8, 0x56, 0x10, 0xa9, 0x0a, 0x20, 0x0d, 0x41,
++    0x00, 0x59, 0x7f, 0x3f, 0x88, 0x31, 0x0b,
++};
++
++static void cc1101_update_gdo(Cc1101State *s);
++
++/* The status byte's STATE, bits 6:4, from MARCSTATE. */
++static unsigned cc1101_state(Cc1101State *s)
++{
++    switch (s->marcstate) {
++    case MARC_RX:
++        return 1;
++    case MARC_TX:
++        return 2;
++    case MARC_FSTXON:
++        return 3;
++    case MARC_RXFIFO_OVERFLOW:
++        return 6;
++    case MARC_TXFIFO_UNDERFLOW:
++        return 7;
++    default:
++        return 0;
++    }
++}
++
++/* The status byte: CHIP_RDYn low, the state, and the bytes free in the TX
++ * FIFO for a write or waiting in the RX FIFO for a read, at most 15. */
++static uint8_t cc1101_status(Cc1101State *s, bool read)
++{
++    unsigned bytes = read ? s->rx_count : FIFO_SIZE - s->tx_count;
++
++    return (uint8_t)(cc1101_state(s) << 4 | (bytes > 15 ? 15 : bytes));
++}
++
++/* FIFOTHR's FIFO_THR: the RX FIFO's threshold 4 (n + 1) bytes, the TX
++ * FIFO's 61 - 4 n. */
++static unsigned rx_threshold(Cc1101State *s)
++{
++    return 4 * ((s->config[FIFOTHR] & 0x0f) + 1);
++}
++
++static unsigned tx_threshold(Cc1101State *s)
++{
++    return 61 - 4 * (s->config[FIFOTHR] & 0x0f);
++}
++
++/* A GDO line's level by its IOCFG register, INV applied. */
++static bool cc1101_gdo_level(Cc1101State *s, uint8_t iocfg)
++{
++    unsigned signal = iocfg & 0x3f;
++    bool level;
++
++    switch (signal) {
++    case GDO_RX_THRESHOLD:
++        level = s->rx_count >= rx_threshold(s);
++        break;
++    case GDO_RX_THRESHOLD_OR_END:
++        level = s->rx_count >= rx_threshold(s) || (s->rx_count > 0 && !s->rx_synced && s->heard_any);
++        break;
++    case GDO_TX_THRESHOLD:
++        level = s->tx_count >= tx_threshold(s);
++        break;
++    case GDO_TX_FULL:
++        level = s->tx_count == FIFO_SIZE;
++        break;
++    case GDO_RX_OVERFLOW:
++        level = s->rx_overflow;
++        break;
++    case GDO_TX_UNDERFLOW:
++        level = s->tx_underflow;
++        break;
++    case GDO_SYNC:
++        level = s->tx_synced || s->rx_synced;
++        break;
++    case GDO_CRC_OK:
++        level = s->crc_ok_signal;
++        break;
++    case GDO_PQT:
++    case GDO_CARRIER_SENSE:
++        level = s->rx_synced;
++        break;
++    case GDO_CCA:
++        level = s->marcstate == MARC_RX && !s->rx_synced;
++        break;
++    case GDO_PLL_LOCK:
++        level = s->marcstate == MARC_RX || s->marcstate == MARC_TX || s->marcstate == MARC_FSTXON;
++        break;
++    case GDO_CRC_OK_RX:
++        level = s->crc_ok;
++        break;
++    case GDO_CHIP_RDYN:
++        level = s->marcstate == MARC_SLEEP || s->marcstate == MARC_XOFF;
++        break;
++    case GDO_HIGH_Z:
++    case GDO_ZERO:
++        level = false;
++        break;
++    default:
++        if (signal >= 0x30 && !s->said_clock_output) {
++            s->said_clock_output = true;
++            qemu_log_mask(LOG_UNIMP, "cc1101: a GDO set to clock output 0x%02x reads 0\n", signal);
++        } else if (signal < 0x30 && !s->said_clock_output) {
++            s->said_clock_output = true;
++            qemu_log_mask(LOG_UNIMP, "cc1101: GDO signal 0x%02x not modelled, reads 0\n", signal);
++        }
++        level = false;
++        break;
++    }
++    return level ^ !!(iocfg & 0x40);
++}
++
++static void cc1101_update_gdo(Cc1101State *s)
++{
++    qemu_set_irq(s->gdo0, cc1101_gdo_level(s, s->config[IOCFG0]));
++    qemu_set_irq(s->gdo2, cc1101_gdo_level(s, s->config[IOCFG2]));
++}
++
++/* The carrier frequency in Hz: FREQ and the channel, and FREQOFF. */
++static double cc1101_frequency(Cc1101State *s)
++{
++    uint32_t freq = (uint32_t)s->config[FREQ2] << 16 | s->config[FREQ1] << 8 | s->config[FREQ0];
++    unsigned spacing_e = s->config[MDMCFG1] & 3;
++    double channel = s->config[CHANNR] * (256.0 + s->config[MDMCFG0]) * (1u << spacing_e) / 4.0;
++
++    return 26e6 / 65536.0 * (freq + channel) + 26e6 / 16384.0 * (int8_t)s->config[FSCTRL0];
++}
++
++/* The frequency as the air carries it, the SX1276's 61 Hz word. */
++static uint32_t cc1101_frf(Cc1101State *s)
++{
++    double word = round(cc1101_frequency(s) * 524288.0 / 32e6);
++
++    return word < 0 ? 0 : word > 0xffffff ? 0xffffff : (uint32_t)word;
++}
++
++/* The data rate in bit/s, by MDMCFG4's DRATE_E and MDMCFG3's DRATE_M. */
++static double cc1101_bitrate(Cc1101State *s)
++{
++    unsigned exponent = s->config[MDMCFG4] & 0x0f;
++
++    return (256.0 + s->config[MDMCFG3]) * (1u << exponent) * 26e6 / 268435456.0;
++}
++
++static uint16_t cc1101_divider(Cc1101State *s)
++{
++    double divider = round(32e6 / cc1101_bitrate(s));
++
++    return divider < 1 ? 1 : divider > 0xffff ? 0xffff : (uint16_t)divider;
++}
++
++/* DEVIATN's deviation in the SX1276's 61 Hz steps. */
++static uint16_t cc1101_deviation(Cc1101State *s)
++{
++    unsigned exponent = (s->config[DEVIATN] >> 4) & 7;
++    unsigned mantissa = s->config[DEVIATN] & 7;
++    double hz = 26e6 / 131072.0 * (8 + mantissa) * (1u << exponent);
++    double steps = round(hz * 524288.0 / 32e6);
++
++    return steps > 0x3fff ? 0x3fff : (uint16_t)steps;
++}
++
++static unsigned cc1101_modulation(Cc1101State *s)
++{
++    return (s->config[MDMCFG2] >> 4) & 7;
++}
++
++static bool cc1101_ook(Cc1101State *s)
++{
++    return cc1101_modulation(s) == 3;
++}
++
++/* The sync word as it goes on the air: none, SYNC1 and SYNC0, or the two
++ * twice in 30/32 mode. */
++static unsigned cc1101_sync(Cc1101State *s, uint8_t sync[4])
++{
++    unsigned mode = s->config[MDMCFG2] & 3;
++
++    if (mode == 0) {
++        return 0;
++    }
++    sync[0] = s->config[SYNC1];
++    sync[1] = s->config[SYNC0];
++    if (mode == 3) {
++        sync[2] = s->config[SYNC1];
++        sync[3] = s->config[SYNC0];
++        return 4;
++    }
++    return 2;
++}
++
++static unsigned cc1101_length_config(Cc1101State *s)
++{
++    return s->config[PKTCTRL0] & 3;
++}
++
++static bool cc1101_crc_enabled(Cc1101State *s)
++{
++    return s->config[PKTCTRL0] & 0x04;
++}
++
++/* This radio's packet shape, byte 24's bits. */
++static uint8_t cc1101_flags(Cc1101State *s)
++{
++    uint8_t flags = 0;
++
++    if (cc1101_crc_enabled(s)) {
++        flags |= LORA_AIR_CRC | LORA_AIR_CRC_IBM;
++    }
++    if (cc1101_length_config(s) == 1) {
++        flags |= LORA_AIR_VARIABLE;
++    }
++    if (cc1101_ook(s)) {
++        flags |= LORA_AIR_OOK;
++    }
++    if (s->config[PKTCTRL0] & 0x40) {
++        flags |= LORA_AIR_WHITENED;
++    }
++    if (s->config[MDMCFG1] & 0x80) {
++        flags |= LORA_AIR_FEC;
++    }
++    if (s->config[MDMCFG2] & 0x08) {
++        flags |= LORA_AIR_MANCHESTER;
++    }
++    return flags;
++}
++
++/* The time `bytes` take on the air at this radio's bitrate, ns: twice for
++ * Manchester coding, and twice and a byte for FEC's rate-1/2 code. */
++static int64_t cc1101_bytes_ns(Cc1101State *s, unsigned bytes)
++{
++    double bits = 8.0 * bytes;
++
++    if (s->config[MDMCFG1] & 0x80) {
++        bits = 2.0 * bits + 8.0;
++    }
++    if (s->config[MDMCFG2] & 0x08) {
++        bits *= 2.0;
++    }
++    return (int64_t)(bits / cc1101_bitrate(s) * 1e9);
++}
++
++static unsigned cc1101_preamble_bytes(Cc1101State *s)
++{
++    static const uint8_t bytes[8] = { 2, 3, 4, 6, 8, 12, 16, 24 };
++
++    return bytes[(s->config[MDMCFG1] >> 4) & 7];
++}
++
++/* The TX and RX FIFOs. */
++static uint8_t tx_take(Cc1101State *s)
++{
++    uint8_t byte = s->tx_fifo[s->tx_head];
++
++    s->tx_head = (s->tx_head + 1) % FIFO_SIZE;
++    s->tx_count--;
++    return byte;
++}
++
++static void rx_put(Cc1101State *s, uint8_t byte)
++{
++    if (s->rx_count == FIFO_SIZE) {
++        s->rx_overflow = true;
++        return;
++    }
++    s->rx_fifo[(s->rx_head + s->rx_count++) % FIFO_SIZE] = byte;
++}
++
++static void flush_rx(Cc1101State *s)
++{
++    s->rx_head = s->rx_count = 0;
++    s->rx_overflow = false;
++    s->crc_ok_signal = false;
++}
++
++static void flush_tx(Cc1101State *s)
++{
++    s->tx_head = s->tx_count = 0;
++    s->tx_underflow = false;
++}
++
++static void cc1101_go(Cc1101State *s, uint8_t marcstate);
++
++/* The packet's start on the air, `airtime` ns long: the marker, kind 3,
++ * as the SX1276 model's (sx127x.c), the kind it begins in its payload's
++ * ninth byte. */
++static void cc1101_marker(Cc1101State *s, int64_t airtime)
++{
++    uint8_t marker[4 + AIR_HEAD + 9];
++
++    if (!qemu_chr_fe_backend_connected(&s->air)) {
++        return;
++    }
++    stl_be_p(marker, AIR_HEAD + 9);
++    memcpy(marker + 4, s->out + 4, AIR_HEAD);
++    marker[4 + 14] = MARKER_KIND;
++    marker[4 + 25] = 9;
++    stq_be_p(marker + 4 + AIR_HEAD, (uint64_t)airtime);
++    marker[4 + AIR_HEAD + 8] = FSK_KIND;
++    qemu_chr_fe_write_all(&s->air, marker, sizeof(marker));
++}
++
++/* The bytes the packet in the TX FIFO needs: a length byte and as many
++ * as it says, or PKTLEN; 0 where they are not all there yet. */
++static unsigned cc1101_tx_needs(Cc1101State *s)
++{
++    unsigned need;
++
++    if (s->tx_count == 0) {
++        return 0;
++    }
++    switch (cc1101_length_config(s)) {
++    case 1:
++        need = 1 + s->tx_fifo[s->tx_head];
++        break;
++    case 0:
++        need = s->config[PKTLEN] ? s->config[PKTLEN] : 256;
++        break;
++    default:
++        need = s->tx_count;     /* infinite: what is there */
++        break;
++    }
++    if (need > FIFO_SIZE) {
++        qemu_log_mask(LOG_UNIMP, "cc1101: a packet of %u bytes, longer than the TX FIFO, not sent\n", need);
++        return 0;
++    }
++    return s->tx_count >= need ? need : 0;
++}
++
++/* The packet in the TX FIFO on its way: its frame, its marker, and the
++ * timer for its sync word sent. */
++static void cc1101_tx_start(Cc1101State *s)
++{
++    unsigned need = cc1101_tx_needs(s);
++    uint8_t *f = s->out + 4;
++    uint8_t sync[4];
++    unsigned sync_bytes = cc1101_sync(s, sync);
++    uint32_t frf = cc1101_frf(s);
++    unsigned length, data_at, crc_bytes = cc1101_crc_enabled(s) ? 2 : 0;
++    uint8_t data[FIFO_SIZE];
++    int64_t now = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
++    int64_t to_sync, airtime;
++
++    if (need == 0) {
++        s->tx_waiting = true;
++        return;
++    }
++    s->tx_waiting = false;
++    if (cc1101_length_config(s) >= 2) {
++        qemu_log_mask(LOG_UNIMP, "cc1101: infinite packet length sent as the %u bytes in the TX FIFO\n", need);
++    }
++    if (cc1101_modulation(s) == 4 || cc1101_modulation(s) == 7) {
++        qemu_log_mask(LOG_UNIMP, "cc1101: %s sent as 2-FSK\n", cc1101_modulation(s) == 4 ? "4-FSK" : "MSK");
++    }
++    for (unsigned i = 0; i < need; i++) {
++        data[i] = tx_take(s);
++    }
++    data_at = cc1101_length_config(s) == 1 ? 1 : 0;
++    length = need - data_at;
++    stl_be_p(s->out, AIR_HEAD + 1 + sync_bytes + length);
++    memset(f, 0xff, 6);
++    f[6] = 0x02;
++    f[7] = 'C';
++    f[8] = 'C';
++    f[9] = '1';
++    stw_be_p(f + 10, s->id);
++    stw_be_p(f + 12, AIR_TYPE);
++    f[14] = FSK_KIND;
++    f[15] = frf >> 16;
++    f[16] = frf >> 8;
++    f[17] = frf;
++    stw_be_p(f + 18, cc1101_divider(s));
++    stw_be_p(f + 20, cc1101_ook(s) ? 0 : cc1101_deviation(s));
++    f[22] = f[23] = 0;
++    f[24] = cc1101_flags(s);
++    f[25] = 1 + sync_bytes + length;
++    f[AIR_HEAD] = sync_bytes;
++    memcpy(f + AIR_HEAD + 1, sync, sync_bytes);
++    memcpy(f + AIR_HEAD + 1 + sync_bytes, data + data_at, length);
++    s->out_length = 4 + AIR_HEAD + 1 + sync_bytes + length;
++    to_sync = (int64_t)(8.0 * (cc1101_preamble_bytes(s) + sync_bytes) / cc1101_bitrate(s) * 1e9);
++    airtime = to_sync + cc1101_bytes_ns(s, need + crc_bytes);
++    cc1101_marker(s, airtime);
++    s->tx_end = now + airtime;
++    s->tx_synced = false;
++    timer_mod(s->tx_timer, now + to_sync);
++}
++
++/* The TX timer: the sync word sent, GDO "sync word" up; then the packet's
++ * end, it on the air, and TXOFF_MODE's state. */
++static void cc1101_tx_timer(void *opaque)
++{
++    Cc1101State *s = opaque;
++    static const uint8_t txoff[4] = { MARC_IDLE, MARC_FSTXON, MARC_TX, MARC_RX };
++
++    if (s->marcstate != MARC_TX || s->out_length == 0) {
++        return;
++    }
++    if (!s->tx_synced) {
++        s->tx_synced = true;
++        cc1101_update_gdo(s);
++        timer_mod(s->tx_timer, s->tx_end);
++        return;
++    }
++    if (qemu_chr_fe_backend_connected(&s->air)) {
++        qemu_chr_fe_write_all(&s->air, s->out, s->out_length);
++    }
++    s->out_length = 0;
++    s->tx_synced = false;
++    cc1101_go(s, txoff[s->config[MCSM1] & 3]);
++}
++
++/* The RX timer: the heard packet's end, its bytes into the RX FIFO, the
++ * status appended, and RXOFF_MODE's state. */
++static void cc1101_rx_timer(void *opaque)
++{
++    Cc1101State *s = opaque;
++    static const uint8_t rxoff[4] = { MARC_IDLE, MARC_FSTXON, MARC_TX, MARC_RX };
++    bool append = s->config[PKTCTRL1] & 0x04;
++    unsigned before = s->rx_count;
++
++    if (!s->rx_synced) {
++        return;
++    }
++    s->rx_synced = false;
++    if (s->marcstate != MARC_RX) {
++        cc1101_update_gdo(s);
++        return;
++    }
++    s->crc_ok = s->pending_crc_ok;
++    for (unsigned i = 0; i < s->pending_length; i++) {
++        rx_put(s, s->pending[i]);
++    }
++    if (append) {
++        rx_put(s, s->rssi);
++        rx_put(s, (uint8_t)(s->lqi | (s->crc_ok ? 0x80 : 0)));
++    }
++    if (s->rx_overflow) {
++        qemu_log_mask(LOG_GUEST_ERROR, "cc1101: a packet of %u bytes overflowed the RX FIFO, %u bytes in it\n",
++                      s->pending_length, before);
++        cc1101_go(s, MARC_RXFIFO_OVERFLOW);
++        return;
++    }
++    if (!s->crc_ok && cc1101_crc_enabled(s) && (s->config[PKTCTRL1] & 0x08)) {
++        /* CRC_AUTOFLUSH: the packet thrown away, the FIFO's earlier bytes kept. */
++        s->rx_count = before;
++        qemu_log_mask(LOG_GUEST_ERROR, "cc1101: a packet of %u bytes with a bad CRC flushed\n",
++                      s->pending_length);
++        cc1101_update_gdo(s);
++        return;
++    }
++    s->crc_ok_signal = s->crc_ok;
++    cc1101_go(s, rxoff[(s->config[MCSM1] >> 2) & 3]);
++}
++
++/* To `marcstate`: what leaving the last and entering it does. */
++static void cc1101_go(Cc1101State *s, uint8_t marcstate)
++{
++    uint8_t before = s->marcstate;
++
++    s->marcstate = marcstate;
++    if (before == MARC_TX && marcstate != MARC_TX) {
++        timer_del(s->tx_timer);
++        s->out_length = 0;
++        s->tx_synced = false;
++        s->tx_waiting = false;
++    }
++    if (before == MARC_RX && marcstate != MARC_RX) {
++        timer_del(s->rx_timer);
++        s->rx_synced = false;
++    }
++    if (marcstate == MARC_TX) {
++        cc1101_tx_start(s);
++    }
++    cc1101_update_gdo(s);
++}
++
++/* SRES, and the power-on reset: every register its default, IDLE. */
++static void cc1101_reset_all(Cc1101State *s)
++{
++    timer_del(s->tx_timer);
++    timer_del(s->rx_timer);
++    memcpy(s->config, config_reset, sizeof(s->config));
++    memset(s->patable, 0, sizeof(s->patable));
++    s->patable[0] = 0xc6;
++    s->patable_index = 0;
++    flush_rx(s);
++    flush_tx(s);
++    s->out_length = 0;
++    s->tx_waiting = s->tx_synced = s->rx_synced = false;
++    s->crc_ok = s->crc_ok_signal = s->heard_any = false;
++    s->rssi = 0x80;
++    s->lqi = 0x7f;
++    s->freqest = 0;
++    s->sleep_on_release = s->xoff_on_release = false;
++    s->marcstate = MARC_IDLE;
++    cc1101_update_gdo(s);
++}
++
++static void cc1101_strobe(Cc1101State *s, uint8_t strobe)
++{
++    switch (strobe) {
++    case SRES:
++        cc1101_reset_all(s);
++        break;
++    case SFSTXON:
++        if (s->marcstate == MARC_IDLE) {
++            cc1101_go(s, MARC_FSTXON);
++        }
++        break;
++    case SXOFF:
++        if (s->marcstate == MARC_IDLE) {
++            s->xoff_on_release = true;
++        }
++        break;
++    case SCAL:
++        /* Calibration takes no time: IDLE again at once. */
++        break;
++    case SRX:
++        if (s->marcstate == MARC_IDLE || s->marcstate == MARC_FSTXON || s->marcstate == MARC_TX) {
++            cc1101_go(s, MARC_RX);
++        }
++        break;
++    case SWOR:
++        qemu_log_mask(LOG_UNIMP, "cc1101: SWOR listens continuously, as SRX does\n");
++        if (s->marcstate == MARC_IDLE) {
++            cc1101_go(s, MARC_RX);
++        }
++        break;
++    case STX:
++        /* From RX only where CCA allows, which it always does here. */
++        if (s->marcstate == MARC_IDLE || s->marcstate == MARC_FSTXON || s->marcstate == MARC_RX) {
++            cc1101_go(s, MARC_TX);
++        }
++        break;
++    case SIDLE:
++        cc1101_go(s, MARC_IDLE);
++        break;
++    case SPWD:
++        if (s->marcstate == MARC_IDLE) {
++            s->sleep_on_release = true;
++        }
++        break;
++    case SFRX:
++        if (s->marcstate == MARC_IDLE || s->marcstate == MARC_RXFIFO_OVERFLOW) {
++            flush_rx(s);
++            if (s->marcstate == MARC_RXFIFO_OVERFLOW) {
++                s->marcstate = MARC_IDLE;
++            }
++            cc1101_update_gdo(s);
++        }
++        break;
++    case SFTX:
++        if (s->marcstate == MARC_IDLE || s->marcstate == MARC_TXFIFO_UNDERFLOW) {
++            flush_tx(s);
++            if (s->marcstate == MARC_TXFIFO_UNDERFLOW) {
++                s->marcstate = MARC_IDLE;
++            }
++            cc1101_update_gdo(s);
++        }
++        break;
++    case SWORRST:
++    case SNOP:
++    default:
++        break;
++    }
++}
++
++static uint8_t cc1101_read_status(Cc1101State *s, uint8_t address)
++{
++    switch (address) {
++    case PARTNUM:
++        return 0x00;
++    case VERSION:
++        return 0x14;
++    case FREQEST:
++        return s->freqest;
++    case LQI:
++        return (uint8_t)(s->lqi | (s->crc_ok ? 0x80 : 0));
++    case RSSI:
++        return s->rssi;
++    case MARCSTATE:
++        return s->marcstate;
++    case PKTSTATUS:
++        return (uint8_t)((s->crc_ok ? 0x80 : 0) | (s->rx_synced ? 0x40 | 0x20 | 0x08 : 0) |
++                         (s->marcstate == MARC_RX && !s->rx_synced ? 0x10 : 0) |
++                         (cc1101_gdo_level(s, s->config[IOCFG2]) ? 0x04 : 0) |
++                         (cc1101_gdo_level(s, s->config[IOCFG0]) ? 0x01 : 0));
++    case VCO_VC_DAC:
++        return 0x94;
++    case TXBYTES:
++        return (uint8_t)((s->tx_underflow ? 0x80 : 0) | s->tx_count);
++    case RXBYTES:
++        return (uint8_t)((s->rx_overflow ? 0x80 : 0) | s->rx_count);
++    default:
++        return 0;
++    }
++}
++
++/* A data byte of the access under way: its answer. */
++static uint8_t cc1101_data(Cc1101State *s, uint8_t byte)
++{
++    bool read = s->header & HEADER_READ;
++    bool burst = s->header & HEADER_BURST;
++    uint8_t address = s->address;
++    uint8_t answer;
++
++    if (address == FIFO_ADDRESS) {
++        if (read) {
++            if (s->rx_count == 0) {
++                return 0;
++            }
++            answer = s->rx_fifo[s->rx_head];
++            s->rx_head = (s->rx_head + 1) % FIFO_SIZE;
++            s->rx_count--;
++            s->crc_ok_signal = false;     /* GDO 0x07: down at the first byte read */
++            cc1101_update_gdo(s);
++            return answer;
++        }
++        answer = cc1101_status(s, false);
++        if (s->tx_count == FIFO_SIZE) {
++            s->tx_underflow = true;       /* written past full: TXFIFO_UNDERFLOW, as the chip */
++            qemu_log_mask(LOG_GUEST_ERROR, "cc1101: TX FIFO written past full\n");
++            cc1101_go(s, MARC_TXFIFO_UNDERFLOW);
++            return answer;
++        }
++        s->tx_fifo[(s->tx_head + s->tx_count++) % FIFO_SIZE] = byte;
++        if (s->marcstate == MARC_TX && s->tx_waiting) {
++            cc1101_tx_start(s);
++        }
++        cc1101_update_gdo(s);
++        return answer;
++    }
++    if (address == PATABLE_ADDRESS) {
++        answer = read ? s->patable[s->patable_index] : cc1101_status(s, false);
++        if (!read) {
++            s->patable[s->patable_index] = byte;
++        }
++        s->patable_index = (s->patable_index + 1) & 7;
++        return answer;
++    }
++    if (address >= 0x30) {
++        answer = cc1101_read_status(s, address);
++        if (burst) {
++            s->address++;
++        }
++        return answer;
++    }
++    if (read) {
++        answer = address < CONFIG_COUNT ? s->config[address] : 0;
++    } else {
++        answer = cc1101_status(s, false);
++        if (address < CONFIG_COUNT) {
++            s->config[address] = byte;
++            if (address == IOCFG0 || address == IOCFG2 || address == FIFOTHR) {
++                cc1101_update_gdo(s);
++            }
++        }
++    }
++    if (burst) {
++        s->address = (s->address + 1) & 0x3f;
++    }
++    return answer;
++}
++
++/* A byte on SPI: a header -- R/W, burst, six bits of address -- answered
++ * with the status byte, a strobe done there; then the access's data, one
++ * byte of a single access, or bytes until CSn rises of a burst. */
++static uint32_t cc1101_transfer(SSIPeripheral *dev, uint32_t value)
++{
++    Cc1101State *s = CC1101(dev);
++    uint8_t byte = value;
++    uint8_t answer;
++
++    if (!s->in_access) {
++        uint8_t address = byte & 0x3f;
++
++        s->header = byte;
++        s->address = address;
++        if (address >= 0x30 && address <= 0x3d && !(byte & HEADER_BURST)) {
++            cc1101_strobe(s, address);
++            return cc1101_status(s, byte & HEADER_READ);
++        }
++        s->in_access = true;
++        return cc1101_status(s, byte & HEADER_READ);
++    }
++    answer = cc1101_data(s, byte);
++    if (!(s->header & HEADER_BURST) || (s->address >= 0x30 && s->address <= 0x3d)) {
++        s->in_access = false;
++    }
++    return answer;
++}
++
++/* CSn: falling, a sleeping or XOFF chip woken to IDLE; rising, the access
++ * over, the PATABLE's index back to 0, and SPWD's or SXOFF's state taken. */
++static int cc1101_set_cs(SSIPeripheral *dev, bool high)
++{
++    Cc1101State *s = CC1101(dev);
++
++    s->in_access = false;
++    if (!high) {
++        if (s->marcstate == MARC_SLEEP || s->marcstate == MARC_XOFF) {
++            s->marcstate = MARC_IDLE;
++            cc1101_update_gdo(s);
++        }
++        return 0;
++    }
++    s->patable_index = 0;
++    if (s->sleep_on_release) {
++        s->sleep_on_release = false;
++        flush_rx(s);
++        flush_tx(s);
++        s->marcstate = MARC_SLEEP;
++        cc1101_update_gdo(s);
++    } else if (s->xoff_on_release) {
++        s->xoff_on_release = false;
++        s->marcstate = MARC_XOFF;
++        cc1101_update_gdo(s);
++    }
++    return 0;
++}
++
++/* The bytes after the sync word, as this radio parses them: the length
++ * byte where it has one, the address byte where it checks one. */
++static void cc1101_hear(Cc1101State *s, const uint8_t *f, unsigned frame)
++{
++    uint8_t sync[4];
++    unsigned sync_bytes = cc1101_sync(s, sync);
++    unsigned total = f[25], sent, stream_length = 0, length, need;
++    uint8_t stream[256];
++    uint8_t mine = cc1101_flags(s);
++    uint8_t theirs = f[24];
++    uint8_t shape = LORA_AIR_OOK | LORA_AIR_WHITENED | LORA_AIR_FEC | LORA_AIR_MANCHESTER;
++    unsigned address_check = s->config[PKTCTRL1] & 3;
++    int dbm = -60;
++    double sensitivity, margin, offset;
++    int64_t rest;
++
++    if (frame < AIR_HEAD + 1 || frame < AIR_HEAD + total || total < 1 ||
++        lduw_be_p(f + 12) != AIR_TYPE || f[14] != FSK_KIND || lduw_be_p(f + 10) == s->id) {
++        return;
++    }
++    if (s->marcstate != MARC_RX || s->rx_synced) {
++        return;
++    }
++    if (!lora_air_frequency_alike((uint32_t)f[15] << 16 | f[16] << 8 | f[17], cc1101_frf(s)) ||
++        !lora_air_fsk_alike(lduw_be_p(f + 18), lduw_be_p(f + 20), cc1101_divider(s), cc1101_deviation(s),
++                            cc1101_ook(s)) ||
++        (theirs & shape) != (mine & shape) ||
++        f[AIR_HEAD] != sync_bytes || total < 1 + sync_bytes ||
++        memcmp(f + AIR_HEAD + 1, sync, sync_bytes) != 0) {
++        return;
++    }
++    /* The bytes after the sync word as sent: the sender's length byte, if
++     * it has one, then its data. */
++    sent = total - 1 - sync_bytes;
++    if (theirs & LORA_AIR_VARIABLE) {
++        stream[stream_length++] = (uint8_t)sent;
++    }
++    memcpy(stream + stream_length, f + AIR_HEAD + 1 + sync_bytes, sent);
++    stream_length += sent;
++    switch (cc1101_length_config(s)) {
++    case 1:
++        length = stream_length > 0 ? stream[0] : 0;
++        if (stream_length == 0 || length > s->config[PKTLEN] || 1 + length > stream_length) {
++            qemu_log_mask(LOG_GUEST_ERROR, "cc1101: a packet of length byte %u not taken, PKTLEN %u, %u bytes sent\n",
++                          length, s->config[PKTLEN], stream_length);
++            return;
++        }
++        need = 1 + length;
++        break;
++    case 0:
++        need = s->config[PKTLEN] ? s->config[PKTLEN] : 256;
++        if (need > stream_length) {
++            qemu_log_mask(LOG_GUEST_ERROR, "cc1101: a packet of %u bytes not taken, PKTLEN %u\n",
++                          stream_length, need);
++            return;
++        }
++        break;
++    default:
++        qemu_log_mask(LOG_UNIMP, "cc1101: infinite packet length received as the %u bytes sent\n", stream_length);
++        need = stream_length;
++        break;
++    }
++    if (address_check != 0) {
++        unsigned at = cc1101_length_config(s) == 1 ? 1 : 0;
++        uint8_t address = need > at ? stream[at] : 0;
++
++        if (need <= at || !(address == s->config[ADDR] || (address_check >= 2 && address == 0x00) ||
++                            (address_check == 3 && address == 0xff))) {
++            qemu_log_mask(LOG_GUEST_ERROR, "cc1101: a packet to address 0x%02x not taken, this one's 0x%02x\n",
++                          address, s->config[ADDR]);
++            return;
++        }
++    }
++    if (need > sizeof(s->pending)) {
++        need = sizeof(s->pending);   /* the FIFO overflows at the packet's end */
++    }
++    memcpy(s->pending, stream, need);
++    s->pending_length = need;
++    /* A CRC is good where this radio's and the sender's are the same, the
++     * CC1101's being the SX1276's IBM CRC. */
++    s->pending_crc_ok = !cc1101_crc_enabled(s) ||
++                        (theirs & (LORA_AIR_CRC | LORA_AIR_CRC_IBM | LORA_AIR_CRC_OTHER)) ==
++                        (LORA_AIR_CRC | LORA_AIR_CRC_IBM);
++    if (!s->pending_crc_ok) {
++        qemu_log_mask(LOG_GUEST_ERROR, "cc1101: a packet of %u bytes heard with a bad CRC, its 0x%02x\n",
++                      need, theirs & (LORA_AIR_CRC | LORA_AIR_CRC_IBM | LORA_AIR_CRC_OTHER));
++    }
++    /* What is heard where hull's core placed the radios, else -60 dBm. */
++    if (f[22] == 1) {
++        dbm = (int8_t)f[23];
++    }
++    {
++        int value = (dbm + 74) * 2;
++
++        s->rssi = (uint8_t)(int8_t)(value > 127 ? 127 : value < -128 ? -128 : value);
++    }
++    {
++        unsigned divider = lduw_be_p(f + 18);
++        double bitrate = 32e6 / (divider ? divider : 1);
++
++        sensitivity = (theirs & LORA_AIR_OOK) ?
++                      -117.0 + 9.0 * log10(bitrate / 4800.0) / log10(32000.0 / 4800.0) :
++                      -122.0 + 10.0 * log10(bitrate / 1200.0);
++        margin = dbm - sensitivity;
++        s->lqi = margin >= 32.0 ? 0 : (uint8_t)MIN(127.0, (32.0 - margin) * 4.0);
++        offset = ((double)((uint32_t)f[15] << 16 | f[16] << 8 | f[17]) - (double)cc1101_frf(s)) *
++                 32e6 / 524288.0;
++        s->freqest = (uint8_t)(int8_t)lround(MAX(-128.0, MIN(127.0, offset / (26e6 / 16384.0))));
++        /* The rest of the packet after its sync word, at its bitrate. */
++        rest = (int64_t)(8.0 * (need + (cc1101_crc_enabled(s) ? 2 : 0)) / bitrate * 1e9);
++    }
++    s->heard_any = true;
++    s->rx_synced = true;
++    cc1101_update_gdo(s);
++    timer_mod(s->rx_timer, qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) + rest);
++}
++
++static int cc1101_can_receive(void *opaque)
++{
++    Cc1101State *s = opaque;
++
++    return sizeof(s->in) - s->in_length;
++}
++
++static void cc1101_receive(void *opaque, const uint8_t *buf, int size)
++{
++    Cc1101State *s = opaque;
++
++    memcpy(s->in + s->in_length, buf, size);
++    s->in_length += size;
++    while (s->in_length >= 4) {
++        uint32_t frame = ldl_be_p(s->in);
++
++        if (frame > sizeof(s->in) - 4) {
++            /* No radio's frame: the air's framing lost, start over. */
++            s->in_length = 0;
++            return;
++        }
++        if (s->in_length < 4 + frame) {
++            return;
++        }
++        if (frame >= AIR_HEAD) {
++            cc1101_hear(s, s->in + 4, frame);
++        }
++        memmove(s->in, s->in + 4 + frame, s->in_length - 4 - frame);
++        s->in_length -= 4 + frame;
++    }
++}
++
++static void cc1101_realize(SSIPeripheral *dev, Error **errp)
++{
++    Cc1101State *s = CC1101(dev);
++
++    s->tx_timer = timer_new_ns(QEMU_CLOCK_VIRTUAL, cc1101_tx_timer, s);
++    s->rx_timer = timer_new_ns(QEMU_CLOCK_VIRTUAL, cc1101_rx_timer, s);
++    s->id = (uint16_t)g_random_int();
++    qdev_init_gpio_out_named(DEVICE(dev), &s->gdo0, "gdo0", 1);
++    qdev_init_gpio_out_named(DEVICE(dev), &s->gdo2, "gdo2", 1);
++    qemu_chr_fe_set_handlers(&s->air, cc1101_can_receive, cc1101_receive, NULL, NULL, s, NULL, true);
++    cc1101_reset_all(s);
++}
++
++static void cc1101_reset(DeviceState *dev)
++{
++    Cc1101State *s = CC1101(dev);
++
++    s->in_access = false;
++    s->in_length = 0;
++    cc1101_reset_all(s);
++}
++
++static Property cc1101_properties[] = {
++    DEFINE_PROP_CHR("chardev", Cc1101State, air),
++    DEFINE_PROP_END_OF_LIST(),
++};
++
++static void cc1101_class_init(ObjectClass *klass, void *data)
++{
++    DeviceClass *dc = DEVICE_CLASS(klass);
++    SSIPeripheralClass *k = SSI_PERIPHERAL_CLASS(klass);
++
++    k->realize = cc1101_realize;
++    k->transfer = cc1101_transfer;
++    k->set_cs = cc1101_set_cs;
++    k->cs_polarity = SSI_CS_LOW;
++    device_class_set_legacy_reset(dc, cc1101_reset);
++    device_class_set_props(dc, cc1101_properties);
++    dc->desc = "Texas Instruments CC1101 sub-GHz transceiver";
++}
++
++static const TypeInfo cc1101_info = {
++    .name = TYPE_CC1101,
++    .parent = TYPE_SSI_PERIPHERAL,
++    .instance_size = sizeof(Cc1101State),
++    .class_init = cc1101_class_init,
++};
++
++static void cc1101_register_types(void)
++{
++    type_register_static(&cc1101_info);
++}
++
++type_init(cc1101_register_types)
 diff --git a/hw/misc/dwc2_otg.c b/hw/misc/dwc2_otg.c
 new file mode 100644
 index 0000000..4b8b7b7
@@ -20038,7 +21155,7 @@ index 0000000..94e1b9d
 +
 +type_init(esp_saradc_register_types)
 diff --git a/hw/misc/meson.build b/hw/misc/meson.build
-index dc9ff35..74396de 100644
+index dc9ff35..3023404 100644
 --- a/hw/misc/meson.build
 +++ b/hw/misc/meson.build
 @@ -138,6 +138,7 @@ system_ss.add(when: 'CONFIG_MSF2', if_true: files('msf2-sysreg.c'))
@@ -20049,7 +21166,7 @@ index dc9ff35..74396de 100644
    'esp32_dport.c',
    'esp32_rng.c',
    'esp32_rtc_cntl.c',
-@@ -145,17 +146,39 @@ system_ss.add(when: 'CONFIG_XTENSA_ESP32', if_true: files(
+@@ -145,17 +146,40 @@ system_ss.add(when: 'CONFIG_XTENSA_ESP32', if_true: files(
    'esp32_aes.c',
    'esp32_ledc.c',
    'esp32_flash_enc.c',
@@ -20058,6 +21175,7 @@ index dc9ff35..74396de 100644
 +  'sx127x.c',
 +  'sx126x.c',
 +  'nrf24.c',
++  'cc1101.c',
 +  'esp32_ana.c',
 +  'esp32_fe.c',
 +  'esp32_phya.c',
@@ -20091,7 +21209,7 @@ index dc9ff35..74396de 100644
  ))
  
  system_ss.add(when: 'CONFIG_RISCV_ESP32C5', if_true: files(
-@@ -227,11 +250,15 @@ system_ss.add(when: 'CONFIG_RISCV_ESP32P4', if_true: files(
+@@ -227,11 +251,15 @@ system_ss.add(when: 'CONFIG_RISCV_ESP32P4', if_true: files(
  system_ss.add(when: 'CONFIG_RISCV_ESP32C6', if_true: files(
    'esp32c6_cache.c',
    'esp32c6_i2c_ana_mst.c',
@@ -20107,7 +21225,7 @@ index dc9ff35..74396de 100644
    'esp32c6_spi_mem.c',
    'esp_sha.c',
    'esp32c3_sha.c',
-@@ -257,13 +284,16 @@ system_ss.add(when: 'CONFIG_RISCV_ESP32H2', if_true: files(
+@@ -257,13 +285,16 @@ system_ss.add(when: 'CONFIG_RISCV_ESP32H2', if_true: files(
  ))
  
  system_ss.add(when: 'CONFIG_XTENSA_ESP32S3', if_true: files(
@@ -20124,7 +21242,7 @@ index dc9ff35..74396de 100644
    'esp32s3_pms.c',
    'esp_hmac.c',
    'esp32s3_hmac.c'
-@@ -295,6 +325,7 @@ if gcrypt.found()
+@@ -295,6 +326,7 @@ if gcrypt.found()
      'esp32c6_aes.c',
      'esp_rsa.c',
      'esp32c6_rsa.c',
@@ -21067,10 +22185,10 @@ index 59d428f..0e32a80 100644
                  s->hse_frequency);
 diff --git a/hw/misc/sx126x.c b/hw/misc/sx126x.c
 new file mode 100644
-index 0000000..e55895f
+index 0000000..3ad4a9f
 --- /dev/null
 +++ b/hw/misc/sx126x.c
-@@ -0,0 +1,811 @@
+@@ -0,0 +1,815 @@
 +/*
 + * Semtech SX1261/SX1262 LoRa transceiver, as hull's Heltec WiFi LoRa 32
 + * V3 carries one: its SPI command set in LoRa mode, its data buffer and
@@ -21100,7 +22218,9 @@ index 0000000..e55895f
 + * the SX1276's FSK ones (sx127x.c, kind 2), its bitrate and deviation put
 + * in that chip's units -- 32 MHz over the bitrate, 61 Hz steps -- as the
 + * frequency is, so that the two chips hear each other in FSK as they do in
-+ * LoRa: a frame is heard where frequency, bitrate, deviation, sync word,
++ * LoRa, and a CC1101's (cc1101.c) alike: a frame is heard where frequency,
++ * bitrate and deviation agree within hw/misc/lora_air.h's tolerances, and
++ * sync word,
 + * CRC and whitening agree, and where the CRC on, but of another kind or
 + * absent, with CrcErr. A CRC is CCITT's where it is the SX1276's -- two
 + * bytes inverted, seed 0x1D0F, polynomial 0x1021 -- IBM's where two bytes
@@ -21121,6 +22241,7 @@ index 0000000..e55895f
 +#include "hw/qdev-properties.h"
 +#include "hw/qdev-properties-system.h"
 +#include "chardev/char-fe.h"
++#include "hw/misc/lora_air.h"
 +
 +#define TYPE_SX126X "sx126x"
 +OBJECT_DECLARE_SIMPLE_TYPE(Sx126xState, SX126X)
@@ -21438,7 +22559,8 @@ index 0000000..e55895f
 +}
 +
 +/* A kind-2 frame heard in GFSK receive: kept where the frequency, bitrate,
-+ * deviation, sync word and whitening agree and it is not OOK; with CrcErr
++ * deviation (within lora_air.h's tolerances), sync word and whitening
++ * agree and it is neither OOK, FEC-coded nor Manchester; with CrcErr
 + * where this radio checks a CRC the packet has not, or not of its kind;
 + * its first byte the node's (or broadcast) address where it compares. */
 +static void sx126x_hear_gfsk(Sx126xState *s, const uint8_t *f, unsigned frame)
@@ -21453,9 +22575,9 @@ index 0000000..e55895f
 +
 +    if (frame < AIR_HEAD + 1 || frame < AIR_HEAD + total || total < 1 || s->packet_type != 0 ||
 +        s->mode != MODE_RX ||
-+        f[15] != (uint8_t)(frf >> 16) || f[16] != (uint8_t)(frf >> 8) || f[17] != (uint8_t)frf ||
-+        lduw_be_p(f + 18) != bitrate_1276(s) || lduw_be_p(f + 20) != deviation_1276(s) ||
-+        (f[24] & FSK_FLAG_OOK) || (f[24] & FSK_FLAG_WHITENED) != (mine & FSK_FLAG_WHITENED) ||
++        !lora_air_frequency_alike((uint32_t)f[15] << 16 | f[16] << 8 | f[17], frf) ||
++        !lora_air_fsk_alike(lduw_be_p(f + 18), lduw_be_p(f + 20), bitrate_1276(s), deviation_1276(s), false) ||
++        (f[24] & (FSK_FLAG_OOK | LORA_AIR_FEC | LORA_AIR_MANCHESTER)) || (f[24] & FSK_FLAG_WHITENED) != (mine & FSK_FLAG_WHITENED) ||
 +        f[AIR_HEAD] != sync_bytes || total < 1 + sync_bytes ||
 +        memcmp(f + AIR_HEAD + 1, sync, sync_bytes) != 0) {
 +        return;
@@ -21884,10 +23006,10 @@ index 0000000..e55895f
 +type_init(sx126x_register_types)
 diff --git a/hw/misc/sx127x.c b/hw/misc/sx127x.c
 new file mode 100644
-index 0000000..3cf8128
+index 0000000..1679318
 --- /dev/null
 +++ b/hw/misc/sx127x.c
-@@ -0,0 +1,804 @@
+@@ -0,0 +1,815 @@
 +/*
 + * Semtech SX1276/77/78/79 LoRa transceiver, as hull's ESP32 boards carry
 + * it (a Heltec WiFi LoRa 32, a TTGO LoRa32): its SPI register file and
@@ -21918,10 +23040,14 @@ index 0000000..3cf8128
 + * by a radio in OOK, the deviation not compared. Byte 24 says the packet's
 + * shape: bit 0 a CRC, 1 a length byte, 2 OOK, 3 the CRC IBM's rather than
 + * CCITT's, 4 a CRC of neither (an SX1262's own), 5 whitened; a receiver
-+ * keeps a packet only where its own say the same. The SX1262 (sx126x.c)
++ * keeps a packet only where its own say the same; 6 is the CC1101's FEC,
++ * 7 Manchester coding (RegPacketConfig1's DcFree 01). Frequency, bitrate
++ * and deviation are heard within the tolerances of hw/misc/lora_air.h,
++ * which the chips' rounding needs. The SX1262 (sx126x.c)
 + * sends and hears these frames in GFSK, its settings in this chip's
-+ * register units. Not modelled: continuous mode, a packet longer than the
-+ * FIFO, address filtering, Manchester coding, the whitening itself.
++ * register units, as does the CC1101 (cc1101.c). Not modelled: continuous
++ * mode, a packet longer than the FIFO, address filtering, the whitening
++ * and Manchester coding themselves.
 + */
 +
 +#include "qemu/osdep.h"
@@ -21936,6 +23062,7 @@ index 0000000..3cf8128
 +#include "hw/qdev-properties-system.h"
 +#include "chardev/char-fe.h"
 +#include "qom/object.h"
++#include "hw/misc/lora_air.h"
 +
 +#define TYPE_SX127X "sx127x"
 +OBJECT_DECLARE_SIMPLE_TYPE(Sx127xState, SX127X)
@@ -22033,6 +23160,7 @@ index 0000000..3cf8128
 +#define FSK_FLAG_CRC_IBM   0x08
 +#define FSK_FLAG_CRC_OTHER 0x10
 +#define FSK_FLAG_WHITENED  0x20
++#define FSK_FLAG_MANCHESTER LORA_AIR_MANCHESTER
 +
 +/* OOK: RegOpMode's ModulationType, bits 6:5, 01. */
 +static bool sx127x_ook(Sx127xState *s)
@@ -22048,7 +23176,8 @@ index 0000000..3cf8128
 +
 +    return (crc ? FSK_FLAG_CRC : 0) | (config & 0x80 ? FSK_FLAG_VARIABLE : 0) |
 +           (sx127x_ook(s) ? FSK_FLAG_OOK : 0) | (crc && (config & 1) ? FSK_FLAG_CRC_IBM : 0) |
-+           (((config >> 5) & 3) == 2 ? FSK_FLAG_WHITENED : 0);
++           (((config >> 5) & 3) == 2 ? FSK_FLAG_WHITENED : 0) |
++           (((config >> 5) & 3) == 1 ? FSK_FLAG_MANCHESTER : 0);
 +}
 +
 +static bool sx127x_lora(Sx127xState *s)
@@ -22518,8 +23647,9 @@ index 0000000..3cf8128
 +}
 +
 +/* An FSK or OOK packet heard: kept where this radio listens alike -- the
-+ * modulation, frequency, bitrate, deviation (FSK's), sync word, CRC and
-+ * whitening -- its length byte
++ * modulation, frequency, bitrate, deviation (FSK's), sync word, CRC,
++ * whitening and Manchester coding; the frequency, bitrate and deviation
++ * within what lora_air.h allows for the chips' rounding -- its length byte
 + * first where its packets have one, or of its fixed length. */
 +static void sx127x_fsk_hear(Sx127xState *s, const uint8_t *f, unsigned frame)
 +{
@@ -22530,9 +23660,12 @@ index 0000000..3cf8128
 +
 +    if (frame < AIR_HEAD + 1 || frame < AIR_HEAD + total || total < 1 || sx127x_lora(s) ||
 +        sx127x_mode(s) != MODE_RX_CONT || s->fsk_ready ||
-+        f[15] != s->reg[REG_FRF_MSB] || f[16] != s->reg[REG_FRF_MID] || f[17] != s->reg[REG_FRF_LSB] ||
-+        f[18] != s->reg[0x02] || f[19] != s->reg[0x03] ||
-+        (!sx127x_ook(s) && (f[20] != s->reg[0x04] || f[21] != s->reg[0x05])) ||
++        !lora_air_frequency_alike((uint32_t)f[15] << 16 | f[16] << 8 | f[17],
++                                  (uint32_t)s->reg[REG_FRF_MSB] << 16 | s->reg[REG_FRF_MID] << 8 |
++                                  s->reg[REG_FRF_LSB]) ||
++        !lora_air_fsk_alike(lduw_be_p(f + 18), lduw_be_p(f + 20) & 0x3fff,
++                            s->reg[0x02] << 8 | s->reg[0x03], (s->reg[0x04] << 8 | s->reg[0x05]) & 0x3fff,
++                            sx127x_ook(s)) ||
 +        (f[24] & ~FSK_FLAG_VARIABLE) != (sx127x_fsk_flags(s) & ~FSK_FLAG_VARIABLE) ||
 +        f[AIR_HEAD] != sync || total < 1 + sync ||
 +        memcmp(f + AIR_HEAD + 1, s->fsk + FSK_SYNC_VALUE, sync) != 0) {
@@ -26079,7 +27212,7 @@ index 5866207..eef1567 100644
  config XTENSA_ESP32S3
      bool
 diff --git a/hw/xtensa/esp32.c b/hw/xtensa/esp32.c
-index c3cf32e..6a4d634 100644
+index c3cf32e..99d877d 100644
 --- a/hw/xtensa/esp32.c
 +++ b/hw/xtensa/esp32.c
 @@ -9,7 +9,10 @@
@@ -26354,7 +27487,7 @@ index c3cf32e..6a4d634 100644
      qdev_init_gpio_in_named(DEVICE(s), esp32_timg_cpu_reset, ESP32_TIMG_WDT_CPU_RESET_GPIO, 2);
      qdev_init_gpio_in_named(DEVICE(s), esp32_timg_sys_reset, ESP32_TIMG_WDT_SYS_RESET_GPIO, 2);
  }
-@@ -710,6 +872,10 @@ struct Esp32MachineState {
+@@ -710,6 +872,11 @@ struct Esp32MachineState {
  
      Esp32SocState esp32;
      DeviceState *flash_dev;
@@ -26362,10 +27495,11 @@ index c3cf32e..6a4d634 100644
 +    char *lora_pins;   /* its NSS, NRESET and DIO0, as GPIO numbers */
 +    char *nrf24;       /* the chardev an nRF24L01+ on VSPI talks to the air by */
 +    char *nrf24_pins;  /* its CE, CSN and IRQ, as GPIO numbers */
++    char *lora_chip;   /* sx1276, or cc1101 as the SmartRC library wires one */
  };
  #define TYPE_ESP32_MACHINE MACHINE_TYPE_NAME("esp32")
  
-@@ -777,6 +943,20 @@ static void esp32_machine_init_openeth(Esp32SocState *ss)
+@@ -777,6 +944,20 @@ static void esp32_machine_init_openeth(Esp32SocState *ss)
      hwaddr desc_base = reg_base + 0x400;
      qemu_irq irq = qdev_get_gpio_in(DEVICE(&ss->intmatrix), ETS_ETH_MAC_INTR_SOURCE);
  
@@ -26386,7 +27520,7 @@ index c3cf32e..6a4d634 100644
      DeviceState* open_eth_dev = qemu_create_nic_device("open_eth", true, NULL);
      if (!open_eth_dev) {
          return;
-@@ -790,6 +970,23 @@ static void esp32_machine_init_openeth(Esp32SocState *ss)
+@@ -790,6 +971,23 @@ static void esp32_machine_init_openeth(Esp32SocState *ss)
      memory_region_add_subregion(sys_mem, desc_base, sysbus_mmio_get_region(sbd, 1));
  }
  
@@ -26410,7 +27544,7 @@ index c3cf32e..6a4d634 100644
  static void esp32_machine_init_sd(Esp32SocState *ss)
  {
      DriveInfo *dinfo = drive_get(IF_SD, 0, 0);
-@@ -806,6 +1003,173 @@ static void esp32_machine_init_sd(Esp32SocState *ss)
+@@ -806,6 +1004,224 @@ static void esp32_machine_init_sd(Esp32SocState *ss)
      }
  }
  
@@ -26421,6 +27555,38 @@ index c3cf32e..6a4d634 100644
 + * another, its DIO0 on a third that the firmware reads. Heltec's pins,
 + * 18, 14 and 26, unless lora-pins names others.
 + */
++/*
++ * A CC1101 on VSPI, as the SmartRC CC1101 library's ESP32 wiring has it:
++ * VSPI's SCK 18, MISO 19, MOSI 23, its CSn on GPIO 5, worked by the
++ * firmware as a GPIO, GDO0 on GPIO 2 and GDO2 on GPIO 4, both read by the
++ * firmware; lora-pins CS:GDO0:GDO2 names others. GDO1 is MISO, as on the
++ * chip, and not a line of its own.
++ */
++static void esp32_machine_init_cc1101(Esp32MachineState *ms, Esp32SocState *ss, Chardev *air,
++                                      BusState *bus)
++{
++    unsigned cs = 5, gdo0 = 2, gdo2 = 4;
++    DeviceState *radio;
++
++    if (ms->lora_pins &&
++        (sscanf(ms->lora_pins, "%u:%u:%u", &cs, &gdo0, &gdo2) != 3 ||
++         cs > 31 || gdo0 > 39 || gdo2 > 39)) {
++        error_report("lora-pins: a CC1101's CS:GDO0:GDO2, CS a GPIO below 32, the others below 40");
++        exit(1);
++    }
++    radio = qdev_new("cc1101");
++    qdev_prop_set_chr(radio, "chardev", air);
++    qdev_realize_and_unref(radio, bus, &error_fatal);
++    qdev_connect_gpio_out_named(DEVICE(&ss->gpio), "out", cs,
++                                qdev_get_gpio_in_named(radio, SSI_GPIO_CS, 0));
++    qdev_connect_gpio_out_named(radio, "gdo0", 0,
++                                qdev_get_gpio_in_named(DEVICE(&ss->gpio), "in", gdo0));
++    qdev_connect_gpio_out_named(radio, "gdo2", 0,
++                                qdev_get_gpio_in_named(DEVICE(&ss->gpio), "in", gdo2));
++    /* CSn high, the radio unselected, until the firmware drives it. */
++    qemu_set_irq(qdev_get_gpio_in_named(radio, SSI_GPIO_CS, 0), 1);
++}
++
 +static void esp32_machine_init_lora(Esp32MachineState *ms, Esp32SocState *ss)
 +{
 +    unsigned nss = 18, nreset = 14, dio0 = 26;
@@ -26430,6 +27596,14 @@ index c3cf32e..6a4d634 100644
 +
 +    if (!air) {
 +        error_report("lora: no chardev %s", ms->lora);
++        exit(1);
++    }
++    if (ms->lora_chip && strcmp(ms->lora_chip, "cc1101") == 0) {
++        esp32_machine_init_cc1101(ms, ss, air, bus);
++        return;
++    }
++    if (ms->lora_chip && strcmp(ms->lora_chip, "sx1276") != 0) {
++        error_report("lora-chip: sx1276 or cc1101");
 +        exit(1);
 +    }
 +    if (ms->lora_pins &&
@@ -26570,6 +27744,17 @@ index c3cf32e..6a4d634 100644
 +    ESP32_MACHINE(obj)->nrf24_pins = g_strdup(value);
 +}
 +
++static char *esp32_get_lora_chip(Object *obj, Error **errp)
++{
++    return g_strdup(ESP32_MACHINE(obj)->lora_chip);
++}
++
++static void esp32_set_lora_chip(Object *obj, const char *value, Error **errp)
++{
++    g_free(ESP32_MACHINE(obj)->lora_chip);
++    ESP32_MACHINE(obj)->lora_chip = g_strdup(value);
++}
++
 +static char *esp32_get_lora_pins(Object *obj, Error **errp)
 +{
 +    return g_strdup(ESP32_MACHINE(obj)->lora_pins);
@@ -26584,7 +27769,7 @@ index c3cf32e..6a4d634 100644
  static void esp32_machine_init(MachineState *machine)
  {
      BlockBackend* blk = NULL;
-@@ -844,6 +1208,15 @@ static void esp32_machine_init(MachineState *machine)
+@@ -844,6 +1260,15 @@ static void esp32_machine_init(MachineState *machine)
      esp32_machine_init_i2c(ss);
  
      esp32_machine_init_openeth(ss);
@@ -26600,7 +27785,7 @@ index c3cf32e..6a4d634 100644
  
      esp32_machine_init_sd(ss);
  
-@@ -946,6 +1319,18 @@ static void esp32_machine_class_init(ObjectClass *oc, void *data)
+@@ -946,6 +1371,21 @@ static void esp32_machine_class_init(ObjectClass *oc, void *data)
      mc->default_cpus = 2;
      mc->default_ram_size = 0;
      mc->fixup_ram_size = esp32_fixup_ram_size;
@@ -26609,13 +27794,16 @@ index c3cf32e..6a4d634 100644
 +        "a chardev for an SX1276 LoRa radio on VSPI, its air");
 +    object_class_property_add_str(oc, "lora-pins", esp32_get_lora_pins, esp32_set_lora_pins);
 +    object_class_property_set_description(oc, "lora-pins",
-+        "the radio's NSS:NRESET:DIO0 GPIOs, 18:14:26 as on a Heltec");
++        "the radio's NSS:NRESET:DIO0 GPIOs, 18:14:26 as on a Heltec; a CC1101's CS:GDO0:GDO2, 5:2:4");
 +    object_class_property_add_str(oc, "nrf24", esp32_get_nrf24, esp32_set_nrf24);
 +    object_class_property_set_description(oc, "nrf24",
 +        "a chardev for an nRF24L01+ 2.4 GHz radio on VSPI, its air");
 +    object_class_property_add_str(oc, "nrf24-pins", esp32_get_nrf24_pins, esp32_set_nrf24_pins);
 +    object_class_property_set_description(oc, "nrf24-pins",
 +        "the radio's CE:CSN:IRQ GPIOs, 4:5:16 as RF24's examples wire one");
++    object_class_property_add_str(oc, "lora-chip", esp32_get_lora_chip, esp32_set_lora_chip);
++    object_class_property_set_description(oc, "lora-chip",
++        "sx1276, or cc1101 on VSPI as the SmartRC CC1101 library wires one");
  }
  
  static const TypeInfo esp32_info = {
@@ -30366,6 +31554,73 @@ index 0000000..07397fe
 +    uint32_t *frame;            /* conversions not given to the DMA yet */
 +    uint32_t framed;
 +};
+diff --git a/include/hw/misc/lora_air.h b/include/hw/misc/lora_air.h
+new file mode 100644
+index 0000000..8cca23b
+--- /dev/null
++++ b/include/hw/misc/lora_air.h
+@@ -0,0 +1,61 @@
++/*
++ * hull's LoRa/FSK air, what its radios share (sx127x.c, sx126x.c,
++ * cc1101.c): the kind-2 frame's shape flags, and when two FSK settings are
++ * close enough for one radio to hear another.
++ *
++ * A kind-2 frame carries its sender's frequency, bitrate and deviation in
++ * the SX1276's units -- 61.035 Hz steps of frequency (32 MHz / 2^19), the
++ * bitrate as 32 MHz over it, the deviation in 61.035 Hz steps -- and each
++ * chip quantises its own settings differently: the CC1101's synthesiser
++ * moves in 397 Hz steps, its data rate in steps of 1/256 of an octave,
++ * its deviation in eighths. Exact equality would keep a CC1101 and an
++ * SX1276 set to the same nominal values from ever hearing each other, as
++ * real ones do, so a receiver hears a frame whose frequency is within
++ * 1 kHz (16 steps) of its own, its bitrate within 2 per cent, and, in FSK,
++ * its deviation within an eighth -- each far inside what the receivers'
++ * channel filters and clock recovery take, and wider than any of the
++ * three chips' rounding.
++ */
++#ifndef HW_MISC_LORA_AIR_H
++#define HW_MISC_LORA_AIR_H
++
++/* Byte 24 of a kind-2 frame, the packet's shape. */
++#define LORA_AIR_CRC        0x01   /* a CRC */
++#define LORA_AIR_VARIABLE   0x02   /* a length byte */
++#define LORA_AIR_OOK        0x04   /* keyed on and off, not FSK */
++#define LORA_AIR_CRC_IBM    0x08   /* the CRC IBM's: 0x8005, seed 0xffff */
++#define LORA_AIR_CRC_OTHER  0x10   /* a CRC of neither */
++#define LORA_AIR_WHITENED   0x20
++#define LORA_AIR_FEC        0x40   /* the CC1101's convolutional coding */
++#define LORA_AIR_MANCHESTER 0x80
++
++#define LORA_AIR_FREQUENCY_STEPS 16u
++
++/* Whether a frame's frequency word `heard` is one a receiver at `own`
++ * hears. */
++static inline bool lora_air_frequency_alike(uint32_t heard, uint32_t own)
++{
++    uint32_t apart = heard > own ? heard - own : own - heard;
++
++    return apart <= LORA_AIR_FREQUENCY_STEPS;
++}
++
++/* Whether a frame's bitrate (32 MHz over it) and deviation (61 Hz steps)
++ * are a receiver's: the bitrate within 2 per cent, the deviation within an
++ * eighth, or not compared where `ook`. */
++static inline bool lora_air_fsk_alike(uint16_t divider, uint16_t deviation, uint16_t own_divider,
++                                      uint16_t own_deviation, bool ook)
++{
++    uint32_t apart = divider > own_divider ? divider - own_divider : own_divider - divider;
++
++    if (apart * 50u > own_divider) {
++        return false;
++    }
++    if (ook) {
++        return true;
++    }
++    apart = deviation > own_deviation ? deviation - own_deviation : own_deviation - deviation;
++    return apart * 8u <= own_deviation;
++}
++
++#endif
 diff --git a/include/hw/net/esp32_emac.h b/include/hw/net/esp32_emac.h
 new file mode 100644
 index 0000000..30c3f9a

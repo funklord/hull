@@ -2587,6 +2587,16 @@ int main(void)
 		      counted("lora-field", "r", HULL_SEGMENT_IN).collided == 7u);
 		(void)drain(a);
 		(void)drain(b);
+		/* A CC1101's 9.6 kbit/s is 32 MHz / 3335 where an SX1276's is
+		 * 3333: one channel within the radios' 2 per cent, both lost. */
+		fsk_send(a, 0x00u, 0x0d05u, 1, 'a');
+		fsk_send(b, 0x00u, 3335u, 1, 'b');
+		fsk_send(a, 0x00u, 0x0d05u, 0, 'a');
+		fsk_send(b, 0x00u, 3335u, 0, 'b');
+		check("FSK at an SX1276's and a CC1101's 9.6 kbit/s overlapping: neither heard", drain(r) == 0u &&
+		      counted("lora-field", "r", HULL_SEGMENT_IN).collided == 9u);
+		(void)drain(a);
+		(void)drain(b);
 		hull_places_forget("a");
 		hull_places_forget("b");
 		hull_places_forget("r");

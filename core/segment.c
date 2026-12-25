@@ -720,7 +720,8 @@ static int tamper(way *w, uint64_t now, const uint8_t **frame, uint8_t *work, si
  * on the same channel that overlapped it in time: the same frequency, and
  * for LoRa the same bandwidth and spreading factor (other spreading
  * factors are taken as orthogonal, as are LoRa and FSK), for FSK the same
- * modulation, FSK or OOK, and bitrate -- what a receiver demodulates,
+ * modulation, FSK or OOK, and bitrate, frequency and bitrate within the
+ * radios' tolerances (air_same_channel) -- what a receiver demodulates,
  * as for LoRa; a packet of another bitrate or of OOK on the frequency is
  * not counted against it, though a real one would be some interference;
  * for an nRF24L01+'s (kind 4) the same RF_CH and rate, a neighbouring
@@ -784,6 +785,31 @@ static double air_power(const segment *s, const on_air *t, const port *from, dou
 	    hull_places_spot_of(s->key + 5, from->machine, (long long)(now_ns() / 1000000u), &spot) != 0)
 		return dbm;
 	return dbm - spot.tx_dbm + t->power;
+}
+
+/* Whether two packets' channels are one, as their receivers hear them: the
+ * same for LoRa; for FSK the same modulation, the frequency within 16 of
+ * the SX1276's 61 Hz steps (1 kHz) and the bitrate within 2 per cent, the
+ * tolerances the radio models hear by (hw/misc/lora_air.h in
+ * engine/esp-lora.patch), so that a CC1101's packet and an SX1276's set to
+ * the same nominal values, each rounded by its own chip, collide. */
+static int air_same_channel(const uint8_t a[7], const uint8_t b[7])
+{
+	uint32_t a_frequency, b_frequency, a_divider, b_divider, apart;
+
+	if (a[0] != 2u || b[0] != 2u)
+		return memcmp(a, b, 7u) == 0;
+	if (a[4] != b[4])
+		return 0;
+	a_frequency = (uint32_t)a[1] << 16 | (uint32_t)a[2] << 8 | a[3];
+	b_frequency = (uint32_t)b[1] << 16 | (uint32_t)b[2] << 8 | b[3];
+	apart       = a_frequency > b_frequency ? a_frequency - b_frequency : b_frequency - a_frequency;
+	if (apart > 16u)
+		return 0;
+	a_divider = (uint32_t)a[5] << 8 | a[6];
+	b_divider = (uint32_t)b[5] << 8 | b[6];
+	apart     = a_divider > b_divider ? a_divider - b_divider : b_divider - a_divider;
+	return apart * 50u <= a_divider;
 }
 
 /* What `to` hears of `t`, dBm, decided at the first asking and kept. */
@@ -920,7 +946,7 @@ static int air_collided(segment *s, on_air *t, const port *to, double dbm)
 		on_air *o = &s->on_air[k];
 		double  other;
 
-		if (!o->used || o == t || o->sender == to || memcmp(o->channel, t->channel, 7u) != 0 ||
+		if (!o->used || o == t || o->sender == to || !air_same_channel(o->channel, t->channel) ||
 		    !(o->start < t->end && t->start < (o->end != 0u ? o->end : UINT64_MAX)))
 			continue;
 		other = air_signal(s, o, to);

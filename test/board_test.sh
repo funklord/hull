@@ -1131,6 +1131,81 @@ if [ -n "${LORA_FW:-}" ] && [ -n "${LORA_QEMU:-}" ] && [ -n "${esp:-}" ] && [ -L
 		! grep -q 'pa | got pong' "$root/fchorus.out" && grep -Eq '^pa +in .* collided=2' "$root/fchorus.counts" ||
 		fail "two FSK pongs at once and of equal strength were heard, or not counted collided" \
 			"placed: $placed_early $(cat "$root/place.out" "$root/fchorus.out" "$root/fchorus.counts")"
+	# A TI CC1101 on an ESP32's VSPI, CS 5, GDO0 2, GDO2 4, as the SmartRC
+	# library wires it, `(cc1101 NAME)`: boards on AIR, each "NAME FIRMWARE
+	# BOARD KEY X Y", KEY lora or cc1101, placed as the plan says, until the
+	# first says "got pong" or WAITS half seconds.
+	cc_air() { # AIR WAITS ENTRY...
+		air=$1
+		waits=$2
+		shift 2
+		first=
+		names=
+		printf '(machines\n' > "$root/$air.conf"
+		for entry in "$@"; do
+			set -- $entry
+			[ -n "$first" ] || first=$1
+			names="$names $1"
+			cp "$LORA_FW/$2.flash" "$root/$1.fw"
+			printf '  (%s (backend pc) (source "image:./%s.fw") (place (x %s) (y %s)) (tuning (pc (machine %s) (%s "%s"))))\n' \
+				"$1" "$1" "$5" "$6" "$3" "$4" "$air" >> "$root/$air.conf"
+		done
+		printf ')\n' >> "$root/$air.conf"
+		(cd "$root" && XDG_RUNTIME_DIR=$root/run-lora HULL_ESP_LORA_QEMU=$LORA_QEMU \
+			exec timeout -k 2 60 "$hull" run -f "$root/$air.conf" > "$root/$air.out" 2>&1) &
+		runner=$!
+		tries=0
+		until grep -q "$first | got pong" "$root/$air.out" 2> /dev/null || [ "$tries" -ge "$waits" ]; do
+			tries=$((tries + 1))
+			sleep 0.5
+		done
+		sleep 1   # a far one's chance to hear what it should not
+		XDG_RUNTIME_DIR=$root/run-lora timeout 10 "$hull" segment "lora-$air" > "$root/$air.counts" 2>&1
+		for name in $names; do
+			XDG_RUNTIME_DIR=$root/run-lora timeout 30 "$hull" stop "$name" > /dev/null 2>&1
+		done
+		wait "$runner"
+	}
+	# A CC1101 and an SX1276 in FSK set alike -- 868 MHz, 9.6 kbit/s, 9.5
+	# and 9.6 kHz, the sync word d3 91, a length byte, the IBM CRC -- 300 m
+	# apart hear each other at -94 dBm: the CC1101's RSSI (-94 + 74) * 2,
+	# 0xd8, the SX1276's RegRssiValue 0xbc; the CC1101 in RX after sending
+	# (TXOFF_MODE) and IDLE after hearing (RXOFF_MODE), its CRC good by
+	# GDO2. A CC1101 3 km off, below FSK's -113 dBm at 9.6 kbit/s, hears
+	# nothing, the ping counted lost.
+	cc_air ccfsk 60 "ka cc1101-first esp32-devkitc cc1101 0 0" "kb fsk-cc-second heltec-wifi-lora-32 lora 300 0" \
+		"kc cc1101-second esp32-devkitc cc1101 0 3000"
+	cases=$((cases + 1))
+	grep -q 'ka | radio 00 14' "$root/ccfsk.out" ||
+		fail "an ESP32's firmware did not read its CC1101's PARTNUM and VERSION" "$(cat "$root/ccfsk.out")"
+	cases=$((cases + 1))
+	grep -q 'kb | got ping' "$root/ccfsk.out" && grep -q 'kb | rssi bc' "$root/ccfsk.out" ||
+		fail "an SX1276 in FSK did not hear a CC1101's ping at -94 dBm" "$(cat "$root/ccfsk.out")"
+	cases=$((cases + 1))
+	grep -q 'ka | got pong' "$root/ccfsk.out" && grep -q 'ka | crc good' "$root/ccfsk.out" &&
+		grep -q 'ka | rssi d8' "$root/ccfsk.out" ||
+		fail "a CC1101 did not hear an SX1276's FSK pong at -94 dBm, its CRC good" "$(cat "$root/ccfsk.out")"
+	cases=$((cases + 1))
+	grep -q 'ka | after tx 0d' "$root/ccfsk.out" && grep -q 'ka | after rx 01' "$root/ccfsk.out" ||
+		fail "a CC1101 was not in RX after sending and IDLE after hearing, as MCSM1 says" "$(cat "$root/ccfsk.out")"
+	cases=$((cases + 1))
+	grep -q 'kc | listening' "$root/ccfsk.out" && ! grep -q 'kc | got' "$root/ccfsk.out" &&
+		grep -Eq '^kc +in .* lost=[1-9]' "$root/ccfsk.counts" ||
+		fail "a CC1101 3 km off heard the ping, or it was not counted lost" \
+			"$(cat "$root/ccfsk.out" "$root/ccfsk.counts")"
+	# Two CC1101s 300 m apart, both ways at -94 dBm.
+	cc_air ccpair 60 "ma cc1101-first esp32-devkitc cc1101 0 0" "mb cc1101-second m5stack-core cc1101 300 0"
+	cases=$((cases + 1))
+	grep -q 'mb | got ping' "$root/ccpair.out" && grep -q 'mb | rssi d8' "$root/ccpair.out" &&
+		grep -q 'ma | got pong' "$root/ccpair.out" && grep -q 'ma | rssi d8' "$root/ccpair.out" ||
+		fail "two CC1101s did not hear each other at -94 dBm" "$(cat "$root/ccpair.out")"
+	# And refused as it starts on a board whose VSPI is its SX1276's.
+	printf '(machine (backend pc) (source "image:./ka.fw") (tuning (pc (machine heltec-wifi-lora-32) (cc1101 "x"))))\n' \
+		> "$root/ccwrong.conf"
+	cases=$((cases + 1))
+	out=$(cd "$root" && XDG_RUNTIME_DIR=$root/run-lora timeout 30 "$hull" run -f "$root/ccwrong.conf" 2>&1)
+	printf '%s\n' "$out" | grep -q "a CC1101 is on an ESP32's VSPI" ||
+		fail "a CC1101 on a Heltec was not refused" "$out"
 	printf '(machine (backend pc) (source "image:./la.fw") (tuning (pc (machine heltec-wifi-lora-32) (lora "field"))))\n' \
 		> "$root/noqemu.conf"
 	cases=$((cases + 1))

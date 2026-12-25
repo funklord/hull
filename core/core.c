@@ -2140,7 +2140,7 @@ static void keep_machine(slot *s)
 /*
  * The plan's (place (x X) (y Y) [(tx DBM)] [(walk (to (x X) (y Y) (seconds
  * S))...)]) (section 8.2): `s` put there on every air it is on -- its (wifi
- * (air NAME)), and a board's (tuning (pc (lora NAME))) -- as it is made,
+ * (air NAME)), and a board's (tuning (pc (lora NAME))) or (cc1101 NAME) -- as it is made,
  * before it runs, so that nothing it sends first is heard unplaced; its
  * walk, the legs in order, waits until it runs (hull_places_begin). `hull
  * air NAME place` later moves it as it would any. 0, or -1 with why;
@@ -2217,6 +2217,8 @@ static int place_from_plan(const slot *s, const hull_sexpr_doc *doc, const hull_
 			airs[0] = hull_access_value(doc, &entry, "air");
 		if (hull_access_find(doc, machine, "tuning", &entry) && hull_access_find(doc, &entry, "pc", &pc)) {
 			airs[1] = hull_access_value(doc, &pc, "lora");
+			if (airs[1] == NULL)
+				airs[1] = hull_access_value(doc, &pc, "cc1101");
 			airs[4] = hull_access_value(doc, &pc, "nrf24");
 		}
 		if (hull_access_find(doc, machine, "bluetooth", &entry))
@@ -2225,7 +2227,7 @@ static int place_from_plan(const slot *s, const hull_sexpr_doc *doc, const hull_
 			airs[3] = hull_access_value(doc, &entry, "air");
 		if (airs[0] == NULL && airs[1] == NULL && airs[2] == NULL && airs[3] == NULL && airs[4] == NULL) {
 			/* The planner refuses it; a plan written by hand may not. */
-			fprintf(stderr, "hull core: %s: its place is on no air, (wifi (air NAME)), (bluetooth (air NAME)), (wpan (air NAME)), (lora NAME) nor (nrf24 NAME): "
+			fprintf(stderr, "hull core: %s: its place is on no air, (wifi (air NAME)), (bluetooth (air NAME)), (wpan (air NAME)), (lora NAME), (cc1101 NAME) nor (nrf24 NAME): "
 			        "nothing placed\n", s->id);
 		}
 		for (unsigned i = 0u; i < 5u && failed == 0; i++) {

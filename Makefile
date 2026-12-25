@@ -305,7 +305,7 @@ BOARD_MALTA := $(if $(BOARD_ARM),$(BUILD_DIR)/test/board-fw/echo_malta.elf $(BUI
 # `make esp-qemu-lora`, which fetches its source at the release hull pins.
 BOARD_XTENSA_CC  ?= xtensa-esp32-elf-gcc
 BOARD_XTENSA_BIN  = $(patsubst %-gcc,%,$(BOARD_XTENSA_CC))
-BOARD_LORA := $(if $(shell command -v $(BOARD_XTENSA_CC) 2>/dev/null),$(foreach r,first second once s3 v3,$(BUILD_DIR)/test/board-fw/lora-$(r).flash) $(foreach r,first second once v3-right v3-wrong,$(BUILD_DIR)/test/board-fw/fsk-$(r).flash) $(foreach r,first second,$(BUILD_DIR)/test/board-fw/ook-$(r).flash) $(BUILD_DIR)/test/board-fw/usb-s3.flash $(foreach r,sender listener,$(BUILD_DIR)/test/board-fw/nrf24-$(r).flash))
+BOARD_LORA := $(if $(shell command -v $(BOARD_XTENSA_CC) 2>/dev/null),$(foreach r,first second once s3 v3,$(BUILD_DIR)/test/board-fw/lora-$(r).flash) $(foreach r,first second once v3-right v3-wrong,$(BUILD_DIR)/test/board-fw/fsk-$(r).flash) $(foreach r,first second,$(BUILD_DIR)/test/board-fw/ook-$(r).flash) $(BUILD_DIR)/test/board-fw/usb-s3.flash $(foreach r,sender listener,$(BUILD_DIR)/test/board-fw/nrf24-$(r).flash) $(foreach r,first second,$(BUILD_DIR)/test/board-fw/cc1101-$(r).flash) $(BUILD_DIR)/test/board-fw/fsk-cc-second.flash)
 BOARD_XTENSA_S3_CC = $(subst esp32-elf,esp32s3-elf,$(BOARD_XTENSA_CC))
 BOARD_XTENSA_S3    = $(subst -gcc,,$(BOARD_XTENSA_S3_CC))
 ESP_QEMU_TAG    = esp-develop-9.2.2-20261109
@@ -2474,6 +2474,29 @@ $(BUILD_DIR)/test/board-fw/nrf24-%.flash: test/board/nrf24_esp32.c test/board/es
 		0x$$($(BOARD_XTENSA_BIN)-nm $(@D)/nrf24-$*.elf | awk '$$3 == "start" { print $$1 }') \
 		$(@D)/nrf24-$*.data 0x3ffb0000
 
+# A CC1101 on an ESP32's VSPI, as the SmartRC library wires it, FIRST
+# sending the ping; and an SX1276 in FSK set as it is, answering.
+$(BUILD_DIR)/test/board-fw/cc1101-first.flash $(BUILD_DIR)/test/board-fw/cc1101-second.flash: \
+$(BUILD_DIR)/test/board-fw/cc1101-%.flash: test/board/cc1101_esp32.c test/board/esp32_ram.ld test/board/esp_image.py
+	@mkdir -p '$(@D)'
+	$(BOARD_XTENSA_CC) -Os -Wall -Wextra -ffreestanding -nostdlib -nostartfiles -fno-builtin \
+		$(if $(filter first,$*),-DFIRST) -T test/board/esp32_ram.ld -o $(@D)/cc1101-$*.elf $<
+	$(BOARD_XTENSA_BIN)-objcopy -O binary -j .text $(@D)/cc1101-$*.elf $(@D)/cc1101-$*.text
+	$(BOARD_XTENSA_BIN)-objcopy -O binary -j .data $(@D)/cc1101-$*.elf $(@D)/cc1101-$*.data
+	$(PYTHON) test/board/esp_image.py $(@D)/cc1101-$*.text 0x40080400 0 0x1000 $@ \
+		0x$$($(BOARD_XTENSA_BIN)-nm $(@D)/cc1101-$*.elf | awk '$$3 == "start" { print $$1 }') \
+		$(@D)/cc1101-$*.data 0x3ffb0000
+
+$(BUILD_DIR)/test/board-fw/fsk-cc-second.flash: test/board/lora_esp32.c test/board/esp32_ram.ld test/board/esp_image.py
+	@mkdir -p '$(@D)'
+	$(BOARD_XTENSA_CC) -Os -Wall -Wextra -ffreestanding -nostdlib -nostartfiles -fno-builtin \
+		-DFSK -DCC -T test/board/esp32_ram.ld -o $(@D)/fsk-cc-second.elf $<
+	$(BOARD_XTENSA_BIN)-objcopy -O binary -j .text $(@D)/fsk-cc-second.elf $(@D)/fsk-cc-second.text
+	$(BOARD_XTENSA_BIN)-objcopy -O binary -j .data $(@D)/fsk-cc-second.elf $(@D)/fsk-cc-second.data
+	$(PYTHON) test/board/esp_image.py $(@D)/fsk-cc-second.text 0x40080400 0 0x1000 $@ \
+		0x$$($(BOARD_XTENSA_BIN)-nm $(@D)/fsk-cc-second.elf | awk '$$3 == "start" { print $$1 }') \
+		$(@D)/fsk-cc-second.data 0x3ffb0000
+
 # Espressif's qemu with hull's SX1276 (engine/esp-lora.patch), for a
 # board's (tuning (pc (lora NAME))): its source at the tag hull's fetch
 # pins, the commit checked, patched and built for xtensa, into
@@ -2490,7 +2513,8 @@ $(BUILD_DIR)/test/board-fw/nrf24-%.flash: test/board/nrf24_esp32.c test/board/es
 esp-qemu-lora: $(ESP_QEMU_LORA)
 
 # The files engine/esp-lora.patch adds, reset and removed before it is
-# applied again: its radios, its S3 SPI2, and lcgamboa's WiFi.
+# applied again: its radios (the SX1276, SX1262 and CC1101), its S3 SPI2,
+# and lcgamboa's WiFi.
 ESP_PATCH_NEW = hw/xtensa/esp8266.c \
                 hw/block/w25n.c \
                 hw/i2c/esp_parts.c \
@@ -2526,6 +2550,8 @@ ESP_PATCH_NEW = hw/xtensa/esp8266.c \
                 hw/misc/sx127x.c \
                 hw/misc/sx126x.c \
                 hw/misc/nrf24.c \
+                hw/misc/cc1101.c \
+                include/hw/misc/lora_air.h \
                 hw/misc/esp32_ana.c \
                 hw/misc/esp32_fe.c \
                 hw/misc/esp32_phya.c \

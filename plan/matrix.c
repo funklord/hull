@@ -589,7 +589,8 @@ hull_matrix_status hull_matrix_resolve(const hull_spec *spec, const hull_sexpr_f
 			          hull_spec_find(spec, &wpan, "air", &lora)) ||
 			         (hull_spec_find(spec, machine, "tuning", &tuning) &&
 			          hull_spec_find(spec, &tuning, "pc", &pc) &&
-			          (hull_spec_find(spec, &pc, "lora", &lora) || hull_spec_find(spec, &pc, "nrf24", &lora)));
+			          (hull_spec_find(spec, &pc, "lora", &lora) || hull_spec_find(spec, &pc, "cc1101", &lora) ||
+			           hull_spec_find(spec, &pc, "nrf24", &lora)));
 			/* A walk is the core's legs, 17 at most (core/places.c). */
 			if (hull_spec_find(spec, &entry, "walk", &walk) && hull_sexpr_child(&spec->doc, &walk, &leg))
 				while (hull_sexpr_next(&spec->doc, &leg, &leg))
@@ -601,7 +602,7 @@ hull_matrix_status hull_matrix_resolve(const hull_spec *spec, const hull_sexpr_f
 			else
 				emit(&r, "place", HULL_OUTCOME_REJECTED,
 				     "a place is on an air, and the machine is on none: (wifi (air NAME)), (bluetooth (air "
-				     "NAME)), (wpan (air NAME)) or a board's (tuning (pc (lora NAME))) or (tuning (pc (nrf24 NAME)))",
+				     "NAME)), (wpan (air NAME)) or a board's (tuning (pc (lora NAME))), (cc1101 NAME) or (nrf24 NAME)",
 				     NULL, entry.offset);
 		}
 		/* bluetooth.air, a vm's Bluetooth LE controller on an air. */
