@@ -14213,10 +14213,10 @@ index 0000000..3db0f03
 +#endif
 diff --git a/hw/misc/esp32_wifi.c b/hw/misc/esp32_wifi.c
 new file mode 100644
-index 0000000..1002cfd
+index 0000000..35ce691
 --- /dev/null
 +++ b/hw/misc/esp32_wifi.c
-@@ -0,0 +1,467 @@
+@@ -0,0 +1,499 @@
 +#include "qemu/osdep.h"
 +#include "qemu/log.h"
 +#include "qemu/error-report.h"
@@ -14503,6 +14503,17 @@ index 0000000..1002cfd
 +#endif
 +    
 +    switch (addr) {
++        case A_WIFI_DMA_IN_STATUS:
++            /* Bit 0: go on from the last descriptor filled, whose link the
++             * driver has just made, where the ring had ended there. */
++            if ((value & 1) && s->dma_inlink_ptr == 0 && s->mem[R_WIFI_LAST_RX_DSCR] != 0) {
++                dma_list_item last;
++
++                address_space_read(&address_space_memory, s->mem[R_WIFI_LAST_RX_DSCR], MEMTXATTRS_UNSPECIFIED, &last, 12);
++                s->dma_inlink_ptr = last.next;
++                s->mem[R_WIFI_NEXT_RX_DSCR] = last.next;
++            }
++            break;
 +        case A_WIFI_DMA_INLINK:
 +            s->dma_inlink_address = value;
 +            s->dma_inlink_ptr = value;
@@ -14595,6 +14606,18 @@ index 0000000..1002cfd
 +    length+=sizeof(wifi_pkt_rx_ctrl_t);
 +    // do a DMA transfer from the hardware to esp32 memory
 +    dma_list_item item;
++    /* The ring ended at a descriptor with no link: until the driver links
++     * more and says so, a frame has nowhere to go and is lost, as on the
++     * air. */
++    if (s->dma_inlink_ptr == 0) {
++        static unsigned lost;
++        if (lost++ % 100 == 0) {
++            printf("esp32_wifi: frame dropped - the receive ring is full, the driver behind (%u so far)\n", lost);
++            fflush(stdout);
++        }
++        free(header);
++        return;
++    }
 +    address_space_read(&address_space_memory, s->dma_inlink_ptr, MEMTXATTRS_UNSPECIFIED, &item, 12);
 +    
 +    /* Write only where real hardware would - a descriptor the
@@ -14614,11 +14637,20 @@ index 0000000..1002cfd
 +    }
 +    
 +    address_space_write(&address_space_memory, item.address, MEMTXATTRS_UNSPECIFIED, header, length);
++    /* Handed back as the hardware does: the owner bit cleared, and the
++     * registers saying which descriptor was filled last and which is next.
++     * The ring is not wrapped: one that ends stops until the driver links
++     * more (above). Wrapped, as it was, a guest busy for a while (an SAE
++     * commit computed) had its unread frames overwritten in place, and
++     * the driver, reading a stale last descriptor, never saw the SAE
++     * confirm or association response that landed there. */
 +    item.length=length;
 +    item.eof=1;
++    item.owner=0;
 +    address_space_write(&address_space_memory, s->dma_inlink_ptr, MEMTXATTRS_UNSPECIFIED,&item,4);
++    s->mem[R_WIFI_LAST_RX_DSCR] = s->dma_inlink_ptr;
 +    s->dma_inlink_ptr=item.next;
-+    if(s->dma_inlink_ptr == 0) s->dma_inlink_ptr = s->dma_inlink_address;
++    s->mem[R_WIFI_NEXT_RX_DSCR] = item.next;
 +    set_interrupt(s,0x1000024);
 +    free(header);
 +}
@@ -18431,10 +18463,10 @@ index 14c045c..298b12e 100644
      qdev_init_gpio_in(DEVICE(s), esp32c3_reset_request, ESP32C3_COUNT_RESET);
 diff --git a/hw/misc/esp32c3_wifi.c b/hw/misc/esp32c3_wifi.c
 new file mode 100644
-index 0000000..e1de6cc
+index 0000000..f542318
 --- /dev/null
 +++ b/hw/misc/esp32c3_wifi.c
-@@ -0,0 +1,292 @@
+@@ -0,0 +1,324 @@
 +#include "qemu/osdep.h"
 +#include "qemu/log.h"
 +#include "qemu/error-report.h"
@@ -18550,6 +18582,17 @@ index 0000000..e1de6cc
 +    printf("esp32C3_wifi_write %25s(0x%04lx)= 0x%08lx\n",get_reg_name(addr),(unsigned long) addr, (unsigned long) value);
 +#endif
 +    switch (addr) {
++        case A_C3_WIFI_DMA_IN_STATUS:
++            /* Bit 0: go on from the last descriptor filled, whose link the
++             * driver has just made, where the ring had ended there. */
++            if ((value & 1) && s->dma_inlink_ptr == 0 && s->mem[R_C3_WIFI_LAST_RX_DSCR] != 0) {
++                dma_list_item last;
++
++                address_space_read(&address_space_memory, s->mem[R_C3_WIFI_LAST_RX_DSCR], MEMTXATTRS_UNSPECIFIED, &last, 12);
++                s->dma_inlink_ptr = last.next;
++                s->mem[R_C3_WIFI_NEXT_RX_DSCR] = last.next;
++            }
++            break;
 +        case A_C3_WIFI_DMA_INLINK:
 +            s->dma_inlink_address = value;
 +            s->dma_inlink_ptr = value;
@@ -18626,6 +18669,18 @@ index 0000000..e1de6cc
 +    length+=sizeof(wifi_pkt_rx_ctrl_c3_t);
 +    // do a DMA transfer from the hardware to esp32 memory
 +    dma_list_item item;
++    /* The ring ended at a descriptor with no link: until the driver links
++     * more and says so, a frame has nowhere to go and is lost, as on the
++     * air. */
++    if (s->dma_inlink_ptr == 0) {
++        static unsigned lost;
++        if (lost++ % 100 == 0) {
++            printf("esp32c3_wifi: frame dropped - the receive ring is full, the driver behind (%u so far)\n", lost);
++            fflush(stdout);
++        }
++        free(header);
++        return;
++    }
 +    address_space_read(&address_space_memory, s->dma_inlink_ptr, MEMTXATTRS_UNSPECIFIED, &item, 12);
 +    /* Write only where real hardware would - a descriptor the
 +     * driver has handed over (owner set), with room for the frame. Writing
@@ -18643,11 +18698,20 @@ index 0000000..e1de6cc
 +        return;
 +    }
 +    address_space_write(&address_space_memory, item.address, MEMTXATTRS_UNSPECIFIED, header, length);
++    /* Handed back as the hardware does: the owner bit cleared, and the
++     * registers saying which descriptor was filled last and which is next.
++     * The ring is not wrapped: one that ends stops until the driver links
++     * more (above). Wrapped, as it was, a guest busy for a while (an SAE
++     * commit computed) had its unread frames overwritten in place, and
++     * the driver, reading a stale last descriptor, never saw the SAE
++     * confirm or association response that landed there. */
 +    item.length=length;
 +    item.eof=1;
++    item.owner=0;
 +    address_space_write(&address_space_memory, s->dma_inlink_ptr, MEMTXATTRS_UNSPECIFIED,&item,4);
++    s->mem[R_C3_WIFI_LAST_RX_DSCR] = s->dma_inlink_ptr;
 +    s->dma_inlink_ptr=item.next;
-+    if(s->dma_inlink_ptr == 0) s->dma_inlink_ptr = s->dma_inlink_address;
++    s->mem[R_C3_WIFI_NEXT_RX_DSCR] = item.next;
 +    set_interrupt(s, 0x1004000);
 +    free(header);
 +}
