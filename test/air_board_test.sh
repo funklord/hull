@@ -2,8 +2,10 @@
 # air_board_test.sh -- an emulated ESP32's WiFi on an air (project.md
 # section 8.2, Airs): MicroPython's station, in hull's build of Espressif's
 # qemu, joins an open access point hostapd runs in a vm on mac80211_hwsim,
-# both on one air of the core's, and the access point pings it; a C3's
-# the same, where hull's riscv32 qemu is built; then two
+# both on one air of the core's, and the access point pings it; then a
+# WPA2 one, CCMP between hostapd's mac80211 and the board's modelled MAC,
+# the group's key renewed, the air captured, and another password refused;
+# a C3's the same by WPA2, where hull's riscv32 qemu is built; then two
 # such access points of one network, placed 400 m apart, and the board
 # walked from the first to the second, where it joins anew as the first
 # goes out of range -- what a person carrying it would see. The board runs
@@ -113,14 +115,110 @@ cases=$((cases + 1))
 grep -q '^t=[0-9]* sta=' "$dir/oap.out" && grep -q '^t=[0-9]* pinged$' "$dir/oap.out" ||
 	fail "the access point did not have the ESP32 as its station, or its pings were not answered" "$(cat "$dir/oap.out")"
 
+# ap_wpa NAME AIR CHANNEL SECONDS: the same, network "wpa-air" by WPA2's
+# password "air secret", CCMP for both keys and the group's renewed every 5
+# s; forgetting its neighbours each second, so each ping begins with a
+# broadcast ARP under the group's key of the moment; its pings' data "hull"
+# over and over; and saying each group handshake hostapd finishes.
+ap_wpa() {
+	printf '(machine (source "dir:/") (backend vm) (mutable overlay) (network none) (hostname "%s") (wifi (air "%s") (radios 1)) (command "/bin/sh" "-c" "printf %s > /tmp/h.conf; echo bssid=$(cat /sys/class/net/wlan0/address); ip addr add 192.168.79.1/24 dev wlan0; timeout %s hostapd /tmp/h.conf | sed -nu %s & for i in $(seq 1 %s); do sleep 1; ip neigh flush dev wlan0; echo t=$i $(iw dev wlan0 station dump | sed -n %s); ping -c 1 -W 1 -p 68756c6c 192.168.79.2 > /dev/null 2>&1 && echo t=$i pinged; done"))\n' \
+		"$1" "$2" "'interface=wlan0\\\\ndriver=nl80211\\\\nssid=wpa-air\\\\nhw_mode=g\\\\nchannel=$3\\\\nwpa=2\\\\nwpa_key_mgmt=WPA-PSK\\\\nrsn_pairwise=CCMP\\\\nwpa_passphrase=air secret\\\\nwpa_group_rekey=5\\\\n'" \
+		"$4" "'s/.*\\\\(group key handshake completed\\\\).*/hostapd: \\\\1/p'" \
+		"$4" "'s/^Station \\\\([0-9a-f:]*\\\\).*/sta=\\\\1/p'" > "$dir/$1.conf"
+}
+# pings_late FILE: the pings answered past the first 20 s, by which the
+# group's key has been renewed at least twice.
+pings_late() {
+	sed -n 's/^t=\([0-9]*\) pinged$/\1/p' "$1" | awk '$1 > 20' | wc -l
+}
+
+# WPA2 on the air: the ESP32 joins hostapd's network by its password, its
+# MAC encrypting and decrypting by CCMP with the keys its driver put in the
+# MAC's key table, so mac80211 in the vm reads its frames with its own CCMP
+# and the board reads the access point's. Pinged past two renewals of the
+# group's key, each ping's ARP a broadcast under the newest. What the
+# machines send on the air is captured: the board's data frames are
+# protected, and none holds the pings' pattern.
+air=wpa-$$
+ap_wpa wap "$air" 1 260
+board ewpa "$air"
+(cd / && timeout -k 2 290 "$hull" run -f "$dir/wap.conf" > "$dir/wap.out" 2>&1) &
+wap=$!
+sleep 3
+(cd "$dir" && HULL_ESP_LORA_QEMU=$HULL_ESP_LORA_QEMU exec timeout -k 2 290 "$hull" run -f "$dir/ewpa.conf" \
+	> "$dir/ewpa.out" 2>&1) &
+ewpa=$!
+tries=0
+until "$hull" segment "air-$air" capture all in "$dir/wpa.pcap" frames=20000 > "$dir/capture.out" 2>&1; do
+	tries=$((tries + 1))
+	[ "$tries" -lt 40 ] || break
+	sleep 0.5
+done
+booted ewpa
+said=$(timeout 230 python3 -I "$here/board/mp_air.py" "$hull" ewpa wpa-air 192.168.79.2 80 220 "air secret" 2>&1)
+"$hull" segment "air-$air" capture stop > /dev/null 2>&1
+timeout 30 "$hull" stop ewpa > /dev/null 2>&1
+timeout 30 "$hull" stop wap > /dev/null 2>&1
+wait $ewpa
+wait $wap
+cases=$((cases + 1))
+printf '%s\n' "$said" | grep -q '^t=[0-9]* wifi True 1010 -50$' && grep -q '^t=[0-9]* pinged$' "$dir/wap.out" &&
+	grep -aq 'esp32_wifi: CCMP: ' "$dir/ewpa.out" ||
+	fail "an ESP32 did not join a WPA2 access point on the air by CCMP and answer its pings" "$said
+$(cat "$dir/wap.out")
+$(grep -a 'esp32_wifi' "$dir/ewpa.out" | tail -8)"
+cases=$((cases + 1))
+late=$(pings_late "$dir/wap.out")
+[ "$(grep -c 'hostapd: group key handshake completed' "$dir/wap.out")" -ge 2 ] && [ "$late" -ge 5 ] ||
+	fail "the ESP32 did not keep answering on the air as the group's key was renewed" "$late pings past 20 s
+$(cat "$dir/wap.out")"
+cases=$((cases + 1))
+sniffed=$(python3 -I "$here/air_ccmp_pcap.py" "$dir/wpa.pcap" "$dir/wpa-wlan.pcap" 2>&1)
+printf '%s\n' "$sniffed" | grep -q '^protected [1-9][0-9]* clear-data 0 marker 0$' ||
+	fail "the air's capture of a WPA2 network has data in the clear, or the pings' pattern" "$sniffed
+$(cat "$dir/capture.out")"
+# And Wireshark, another's CCMP, given the password and the handshake it
+# saw, reads the board's answers to the pings, pattern and all.
+if command -v tshark > /dev/null 2>&1; then
+	cases=$((cases + 1))
+	opened=$(timeout 120 tshark -r "$dir/wpa-wlan.pcap" -o wlan.enable_decryption:TRUE \
+		-o 'uat:80211_keys:"wpa-pwd","air secret:wpa-air"' -T fields -e data.data \
+		-Y 'icmp.type == 0 && ip.src == 192.168.79.2' 2> /dev/null | grep -c '68756c6c68756c6c')
+	[ "$opened" -ge 1 ] ||
+		fail "Wireshark did not open the ESP32's CCMP frames by the network's password" "$opened answers read"
+fi
+
+# And by another password: the station's second message fails hostapd's
+# MIC, and it never joins nor answers.
+air=wrong-$$
+ap_wpa wwap "$air" 1 200
+board ewrong "$air"
+(cd / && timeout -k 2 230 "$hull" run -f "$dir/wwap.conf" > "$dir/wwap.out" 2>&1) &
+wwap=$!
+sleep 3
+(cd "$dir" && HULL_ESP_LORA_QEMU=$HULL_ESP_LORA_QEMU exec timeout -k 2 230 "$hull" run -f "$dir/ewrong.conf" \
+	> "$dir/ewrong.out" 2>&1) &
+ewrong=$!
+booted ewrong
+said=$(timeout 180 python3 -I "$here/board/mp_air.py" "$hull" ewrong wpa-air 192.168.79.2 50 170 "not the secret" 2>&1)
+timeout 30 "$hull" stop ewrong > /dev/null 2>&1
+timeout 30 "$hull" stop wwap > /dev/null 2>&1
+wait $ewrong
+wait $wwap
+cases=$((cases + 1))
+printf '%s\n' "$said" | grep -q '^loop end' && ! printf '%s\n' "$said" | grep -q '^t=[0-9]* wifi True' &&
+	! grep -q '^t=[0-9]* pinged$' "$dir/wwap.out" ||
+	fail "an ESP32 joined a WPA2 access point on the air by another password" "$said
+$(cat "$dir/wwap.out")"
+
 # And a C3's, lcgamboa's other MAC, on the same model of the air, where
-# hull's riscv32 qemu is beside the xtensa one: joined and pinged, its RSSI
-# the table's as the ESP32's is.
+# hull's riscv32 qemu is beside the xtensa one: WPA2 joined, its key table
+# the ESP32's, and pinged across, its RSSI the table's as the ESP32's is.
 if [ -x "$(dirname "$HULL_ESP_LORA_QEMU")/qemu-system-riscv32" ] &&
    c3=$(timeout 300 "$hull" esp fetch micropython esp32c3 2> "$dir/fetch3.out") && [ -f "$c3" ]; then
 	ln -s "$c3" "$dir/c3.fw"
 	air=c3-$$
-	ap cap "$air" 1 260
+	ap_wpa cap "$air" 1 260
 	sed 's/(hostname "eb")/(hostname "e3")/; s/mp\.fw/c3.fw/; s/(machine esp32-devkitc)/(machine esp32c3)/; s/(air "[^"]*")/(air "'"$air"'")/' \
 		"$dir/eb.conf" > "$dir/e3.conf"
 	(cd / && timeout -k 2 290 "$hull" run -f "$dir/cap.conf" > "$dir/cap.out" 2>&1) &
@@ -130,15 +228,17 @@ if [ -x "$(dirname "$HULL_ESP_LORA_QEMU")/qemu-system-riscv32" ] &&
 		> "$dir/e3.out" 2>&1) &
 	e3=$!
 	booted e3
-	said3=$(timeout 230 python3 -I "$here/board/mp_air.py" "$hull" e3 open-air 192.168.79.2 40 200 2>&1)
+	said3=$(timeout 230 python3 -I "$here/board/mp_air.py" "$hull" e3 wpa-air 192.168.79.2 60 220 "air secret" 2>&1)
 	timeout 30 "$hull" stop e3 > /dev/null 2>&1
 	timeout 30 "$hull" stop cap > /dev/null 2>&1
 	wait $e3
 	wait $cap
 	cases=$((cases + 1))
-	printf '%s\n' "$said3" | grep -q '^t=[0-9]* wifi True 1010 -50$' && grep -q '^t=[0-9]* pinged$' "$dir/cap.out" ||
-		fail "an ESP32-C3 did not join the open access point on the air and answer its pings" "$said3
-$(cat "$dir/cap.out")"
+	printf '%s\n' "$said3" | grep -q '^t=[0-9]* wifi True 1010 -50$' && grep -q '^t=[0-9]* pinged$' "$dir/cap.out" &&
+		grep -aq 'esp32_wifi: CCMP: ' "$dir/e3.out" ||
+		fail "an ESP32-C3 did not join a WPA2 access point on the air by CCMP and answer its pings" "$said3
+$(cat "$dir/cap.out")
+$(grep -a 'esp32_wifi' "$dir/e3.out" | tail -8)"
 else
 	printf 'air-board: no C3 tried: no qemu-system-riscv32 beside %s, or no MicroPython for it\n' "$HULL_ESP_LORA_QEMU"
 fi

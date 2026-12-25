@@ -142,7 +142,9 @@ them has:
   LoRa and nRF24L01+ boards on an air are placed the same way, and an ESP32's
   or a C3's WiFi joins one, `(tuning (pc (wifi (air "house"))))`: its
   firmware's station among the vms' radios, joining the access points
-  they run, open ones yet. Each frame takes air time by its rate, and a
+  they run, open or WPA2: its MAC's CCMP is modelled with the keys its
+  driver installs, so hostapd, a capture and Wireshark see real 802.11
+  encryption. Each frame takes air time by its rate, and a
   channel carries one at a time, so the stations of one access point
   share what it carries and one on another channel does not; `hull air
   house channels` shows how busy each channel was.

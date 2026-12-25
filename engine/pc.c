@@ -7424,9 +7424,10 @@ static hull_cap_entry entries[] = {
 	  "and the EEPROM begins erased each run", NULL },
 	{ "pc.wifi",        HULL_SUP_EMULATED,
 	  "an access point inside the emulator beside the WiFi of an ESP32, C3, C6, S3 or ESP8266, open or WPA2, on the "
-	  "machine's network, and an ESP32's or C3's WPA3 by SAE (security wpa3 or transition), frames not "
-	  "encrypted; or (air NAME), an ESP32's or C3's station on a hull air with the vms' radios, joining their "
-	  "open access points by its frames, CCMP not yet", NULL },
+	  "machine's network, and an ESP32's or C3's WPA3 by SAE (security wpa3 or transition), an ESP32's and a C3's "
+	  "frames sealed by CCMP with the keys their drivers put in the MAC's key table, the others' not encrypted; "
+	  "or (air NAME), an ESP32's or C3's station on a hull air with the vms' radios, joining their open and WPA2 "
+	  "access points by its frames, CCMP as a chip's, PMF not yet", NULL },
 	{ "pc.lora.path", HULL_SUP_EMULATED,
 	  "an SX1276 LoRa radio on a Heltec WiFi LoRa 32, a TTGO LoRa32 or a LilyGO T3-S3, or an SX1262 "
 	  "on a Heltec V3, on the named air with every other radio on it: heard by the distance where "
