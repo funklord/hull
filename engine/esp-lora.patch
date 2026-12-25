@@ -3227,10 +3227,10 @@ index 0000000..bdf9157
 +}
 diff --git a/hw/arm/stm32l4_io.c b/hw/arm/stm32l4_io.c
 new file mode 100644
-index 0000000..3250bc9
+index 0000000..9ab2de6
 --- /dev/null
 +++ b/hw/arm/stm32l4_io.c
-@@ -0,0 +1,474 @@
+@@ -0,0 +1,479 @@
 +/*
 + * stm32l4_io.c -- see hw/arm/stm32_parts.h. The STM32L4x5's pins as the
 + * timers' encoder inputs (RM0351 31.3.17, 30.3.22 for TIM1), the pins driven
@@ -3398,14 +3398,19 @@ index 0000000..3250bc9
 +}
 +
 +/* The clock output: "HZ SOURCE PA8", HZ 0 where PA8 is not on AF0 or MCOSEL
-+ * picks nothing, SOURCE what MCOSEL picks, PA8 af0 or not-af0. */
++ * picks nothing, SOURCE what MCOSEL picks, PA8 af0 or not-af0. HZ is
++ * MCOSEL's source over MCOPRE: the mux keeps its source's rate on its own
++ * output and gives the factor only to the clocks it feeds, which the pin is
++ * not, so the factor is applied here. */
 +static char *mco_get(Object *obj, Error **errp)
 +{
 +    static const char *const source[8] = { "none", "sysclk", "msi", "hsi16", "hse", "pll", "lsi", "lse" };
 +    const Stm32l4Io *s = l4_io;
++    const RccClockMuxState *mux = &s->rcc->clock_muxes[RCC_CLOCK_MUX_MCO];
 +    const unsigned sel = extract32(s->rcc->cfgr, 24, 3);
 +    const bool af0 = pin_af(&s->gpio[0], 8) == 0;
-+    const uint64_t hz = af0 && sel ? clock_get_hz(s->rcc->clock_muxes[RCC_CLOCK_MUX_MCO].out) : 0;
++    const uint64_t hz = af0 && sel && mux->enabled && mux->divider
++                        ? muldiv64(clock_get_hz(mux->out), mux->multiplier, mux->divider) : 0;
 +
 +    return g_strdup_printf("%" PRIu64 " %s %s", hz, source[sel], af0 ? "af0" : "not-af0");
 +}

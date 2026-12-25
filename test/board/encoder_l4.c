@@ -6,7 +6,8 @@
  *   hse N      whether the HSE came ready: 1 under (hse 8000000), else 0
  *   badpll N   the PLL from HSI16 with its VCO at 480 MHz, past 344: 0
  *   pll N      the PLL at 40 MHz on PLLCLK, from the HSE by 1, 10 and 2, or
- *              from HSI16 by 1, 10 and 4: 1; PA8 its output on AF0, by 1
+ *              from HSI16 by 1, 10 and 4: 1; PA8 its output on AF0, by 1,
+ *              by MCOPRE's 2 from the HSE
  *   ready      TIM1 on PE9 and PE11 in encoder mode 3, 16 bits; TIM3 on PC6
  *              and PC7 in encoder mode 1, TI1 inverted (CC1P), ARR 99
  *   tim1 N     TIM1's count, DIR at bit 16 and UIF at 20, at each change
@@ -140,7 +141,8 @@ int main(void)
 	PLLCFGR = hse ? 3u | 10u << 8 | 1u << 24 : 2u | 10u << 8 | 1u << 24 | 1u << 25;
 	RCC_CR |= 1u << 24;
 	say("pll", ready(1u << 25), 1);
-	RCC_CFGR = (RCC_CFGR & ~(7u << 24 | 7u << 28)) | 5u << 24;      /* MCOSEL PLLCLK, by 1 */
+	/* MCOSEL PLLCLK, by 1, or on the crystal by MCOPRE's 2 */
+	RCC_CFGR = (RCC_CFGR & ~(7u << 24 | 7u << 28)) | 5u << 24 | (hse ? 1u << 28 : 0u);
 	alternate(PORT_A, 8u, 0u);
 	alternate(PORT_E, 9u, 1u);
 	alternate(PORT_E, 11u, 1u);

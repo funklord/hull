@@ -424,7 +424,8 @@ $out"
 # (test/board/encoder_l4.c), turned by `hull exec ID -- pin`, both ways past
 # their wraps; its button PC13 pressed and read; ADC1's IN1 set by `adc`;
 # and the 40 MHz its PLL puts out on PA8, read by `mco`, from HSI16 and,
-# under (hse 8000000), from the crystal, a VCO out of range refused.
+# under (hse 8000000), from the crystal, there over MCOPRE's 2, 20 MHz; a
+# VCO out of range refused.
 encoders() {
 	cp "${FLASH_FW:?}/encoder_l4.elf" "$root/encoder.fw"
 	printf '(machine (source "image:./encoder.fw") (backend pc) (hostname "enc") (tuning (pc (machine b-l475e-iot01a))))\n' > "$root/enc.conf"
@@ -511,8 +512,8 @@ $out"
 	cases=$((cases + 1))
 	out=$(tr -d '\r' < "$root/ench.out")
 	{ printf '%s\n' "$out" | grep -qx 'hse 00000001' && printf '%s\n' "$out" | grep -qx 'pll 00000001' &&
-	  [ "$mco" = 'mco 40000000 Hz pll' ]; } ||
-		fail "an L475's PLL on its 8 MHz HSE at 40 MHz on PA8" "mco -> $mco
+	  [ "$mco" = 'mco 20000000 Hz pll' ]; } ||
+		fail "an L475's PLL on its 8 MHz HSE at 40 MHz, over MCOPRE's 2 on PA8" "mco -> $mco
 $out"
 }
 
