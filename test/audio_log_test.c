@@ -51,6 +51,14 @@ static void pause_ms(long ms)
 }
 
 /* `ms` of a square of `hz` at `amplitude`, written in real time. */
+static double now(void)
+{
+	struct timespec t;
+
+	clock_gettime(CLOCK_MONOTONIC, &t);
+	return (double)t.tv_sec + (double)t.tv_nsec / 1e9;
+}
+
 static void play(FILE *out, unsigned hz, int amplitude, unsigned ms)
 {
 	static unsigned long long n;
@@ -87,6 +95,7 @@ int main(int argc, char **argv)
 	FILE           *out;
 	double          first = -1.0;
 	double          second = -1.0;
+	double          began[2];
 	const char     *line;
 
 	if (argc != 2) {
@@ -106,8 +115,10 @@ int main(int argc, char **argv)
 	fwrite(header, 1u, sizeof header, out);
 	fflush(out);
 	pause_ms(50);
+	began[0] = now();
 	play(out, 1000u, 16384, 500u);
 	pause_ms(150);
+	began[1] = now();
 	play(out, 2000u, 8192, 250u);
 	pause_ms(150);
 	fclose(out);
@@ -119,9 +130,12 @@ int main(int argc, char **argv)
 	check(line != NULL, "the first a tone of 1000 Hz at half scale, -6 dBFS");
 	line = line_with("a tone of 2000 Hz, -12 dBFS");
 	check(line != NULL, "the second a tone of 2000 Hz at a quarter, -12 dBFS");
+	/* Against the gap the writer had, about 0.65 s: on a loaded host its
+	 * sleeps stretch, and a fixed 0.65 failed at load 92 (2026-12-25). */
 	check(lines >= 4 && sscanf(said[0], "%lf speaker: begins", &first) == 1 &&
-	      sscanf(said[3], "%lf speaker: begins", &second) == 1 && second - first > 0.62 && second - first < 0.72,
-	      "the second begins 0.65 s after the first, give or take the 10 ms look");
+	      sscanf(said[3], "%lf speaker: begins", &second) == 1 && (second - first) - (began[1] - began[0]) > -0.05 &&
+	      (second - first) - (began[1] - began[0]) < 0.05,
+	      "the second begins as long after the first as it was written, give or take the 10 ms look");
 	check(line_with("ends, 0.500 s") != NULL && line_with("ends, 0.250 s") != NULL,
 	      "each stream's length its samples'");
 	printf("audio_log: %d cases, %d failed\n", cases, failures);
