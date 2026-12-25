@@ -41,6 +41,23 @@ fail() {
 	printf '%s\n' "$2" | sed 's/^/    /'
 }
 
+# sar_offsets CHIP SAID: what test/board/mp_sar.py said of a C3's, C6's or
+# S3's SARs with an offset for each attenuation, ADC1's 40, 60, 80 and 100
+# steps and ADC2's 30, 50, 70 and 90: ESP-IDF's search at each finds its
+# own, a conversion grounded reads it whatever a pad is at, and the C3's
+# padless ADC2 channel 9 floats, where hull once read it as input 2.9.
+sar_offsets() {
+	cases=$((cases + 2))
+	printf '%s\n' "$2" | grep -qx 'atten is 1234 40 1234 60 1234 80 1234 100' ||
+		fail "an ESP32-$1's ADC1 is calibrated at each attenuation for its own offset" "$2"
+	{ printf '%s\n' "$2" | grep -qx 'ground 1 is 40 60 80 100' && printf '%s\n' "$2" | grep -qx 'open 1 is 2088 2108 2128 2148'; } ||
+		fail "an ESP32-$1's ADC1 reads its offset grounded, and floats open" "$2"
+	[ "$1" = c6 ] && return 0
+	cases=$((cases + 1))
+	{ printf '%s\n' "$2" | grep -qx 'ground 2 is 30 50 70 90' && printf '%s\n' "$2" | grep -qx 'open 2 is 2078 2098 2118 2138'; } ||
+		fail "an ESP32-$1's ADC2 reads its offset grounded, and its padless channel floats open" "$2"
+}
+
 # board NAME MACHINE FIRMWARE [SPEC]: the board run, SPEC's forms added, a line typed into its
 # console, its answer and its boot read back, the machine stopped.
 board() {
@@ -1883,8 +1900,10 @@ open(sys.argv[2], "wb").write(d + b"\xff" * (4 * 1024 * 1024 - len(d)))' "$c6" "
 		timer=$(XDG_RUNTIME_DIR=$root/run-lora timeout 250 python3 -I "$(cd "$(dirname "$0")" && pwd)/board/mp_timer.py" "$hull" c6mp 2>&1)
 		# Asleep and woken, by the timer and by a pin's EXT1.
 		slept=$(XDG_RUNTIME_DIR=$root/run-lora timeout 200 python3 -I "$(cd "$(dirname "$0")" && pwd)/board/mp_sleep.py" "$hull" c6mp ext1 2>&1)
+		sar=$(XDG_RUNTIME_DIR=$root/run-lora timeout 250 python3 -I "$(cd "$(dirname "$0")" && pwd)/board/mp_sar.py" "$hull" c6mp c6 2>&1)
 		XDG_RUNTIME_DIR=$root/run-lora timeout 30 "$hull" stop c6mp > /dev/null 2>&1
 		wait "$runner"
+		sar_offsets c6 "$sar"
 		cases=$((cases + 3))
 		printf '%s\n' "$said" | grep -qx 'pin 1 0 1, interrupts 2' || fail "a C6's pin is pressed, read and interrupts" "$said"
 		cases=$((cases + 3))
@@ -2069,8 +2088,10 @@ open(sys.argv[2], "wb").write(d + b"\xff" * (4 * 1024 * 1024 - len(d)))' "$c6" "
 		said=$(XDG_RUNTIME_DIR=$root/run-lora timeout 100 python3 -I "$(cd "$(dirname "$0")" && pwd)/board/mp_pin.py" "$hull" s3mp "$root/s3mp.out" 2>&1)
 		slept=$(XDG_RUNTIME_DIR=$root/run-lora timeout 300 python3 -I "$(cd "$(dirname "$0")" && pwd)/board/mp_sleep.py" "$hull" s3mp ext1 2>&1)
 		bus=$(XDG_RUNTIME_DIR=$root/run-lora timeout 160 python3 -I "$(cd "$(dirname "$0")" && pwd)/board/mp_bus.py" "$hull" s3mp radio watchdog 2>&1)
+		sar=$(XDG_RUNTIME_DIR=$root/run-lora timeout 250 python3 -I "$(cd "$(dirname "$0")" && pwd)/board/mp_sar.py" "$hull" s3mp s3 2>&1)
 		XDG_RUNTIME_DIR=$root/run-lora timeout 30 "$hull" stop s3mp > /dev/null 2>&1
 		wait "$runner"
+		sar_offsets s3 "$sar"
 		cases=$((cases + 10))
 		printf '%s\n' "$bus" | grep -qx 'clock is 80000000 160000000' || fail "an S3's clock is not what it was set to" "$bus"
 		printf '%s\n' "$slept" | grep -qx 'light is True True' || fail "an ESP32-S3 sleeps lightly as long as asked" "$slept"
@@ -2370,8 +2391,10 @@ open(sys.argv[2], "wb").write(d + b"\xff" * (4 * 1024 * 1024 - len(d)))' "$c3" "
 		done
 		sleep 2
 		said=$(XDG_RUNTIME_DIR=$root/run-lora timeout 150 python3 -I "$(cd "$(dirname "$0")" && pwd)/board/mp_sleep.py" "$hull" c3s timer 2>&1)
+		sar=$(XDG_RUNTIME_DIR=$root/run-lora timeout 250 python3 -I "$(cd "$(dirname "$0")" && pwd)/board/mp_sar.py" "$hull" c3s c3 2>&1)
 		XDG_RUNTIME_DIR=$root/run-lora timeout 30 "$hull" stop c3s > /dev/null 2>&1
 		wait "$runner"
+		sar_offsets c3 "$sar"
 		cases=$((cases + 2))
 		printf '%s\n' "$said" | grep -qx 'light is True True' || fail "an ESP32-C3 sleeps lightly as long as asked" "$said"
 		printf '%s\n' "$said" | grep -qx "deep DSLEEP True is True True b'kept'" ||

@@ -6453,6 +6453,35 @@ static hull_status drive_adc(hull_machine *m, char *const *words, hull_error *er
 	                   strcmp(b->chip, "esp32c6") != 0 && strcmp(b->chip, "esp32s3") != 0))
 		return fail(error, HULL_ERR_UNSUPPORTED, "`adc` is an ESP32's, C3's, C6's or S3's, an ESP8266's, or a "
 		            "B-L475E-IOT01A's");
+	/* `adc offset U STEPS` and `adc noise U STEPS`: SAR U's error (1 or 2;
+	 * a C6 has ADC1 alone) on a C3, C6 or S3, which ESP-IDF's
+	 * self-calibration searches for: an offset one for every attenuation
+	 * or four, "40,52,61,75", at 0, 2.5, 6 and 11 dB; the noise a reading's
+	 * spread either way. The emulator says what it refuses. */
+	if (input != NULL && (strcmp(input, "offset") == 0 || strcmp(input, "noise") == 0)) {
+		const char *steps = words[2];
+		const int   noise = strcmp(input, "noise") == 0;
+
+		if (strcmp(b->chip, "esp32") == 0)
+			return fail(error, HULL_ERR_UNSUPPORTED, "`adc offset` and `adc noise` are a C3's, C6's or S3's, "
+			            "whose firmware calibrates its SARs");
+		if (level == NULL || (strcmp(level, "1") != 0 && strcmp(level, "2") != 0) ||
+		    (strcmp(level, "2") == 0 && strcmp(b->chip, "esp32c6") == 0) || steps == NULL || words[3] != NULL ||
+		    strlen(steps) > 40u || strspn(steps, "0123456789-,") != strlen(steps))
+			return fail(error, HULL_ERR_RUNTIME, "`adc offset U STEPS`: SAR U's offset in steps (1 or 2; a "
+			            "C6's ADC1 alone), one for every attenuation or four, `40,52,61,75`, at 0, 2.5, 6 and "
+			            "11 dB; or `adc noise U STEPS`, a reading's spread either way");
+		snprintf(command, sizeof command, "{\"execute\":\"qom-set\",\"arguments\":{\"path\":"
+		         "\"/machine/saradc\",\"property\":\"sar%s-%s\",\"value\":\"%s\"}}\n", level,
+		         noise ? "noise" : "offset", steps);
+		if ((wrong = qmp(m, command)) != NULL)
+			return fail(error, HULL_ERR_RUNTIME, strstr(wrong, "not found") != NULL ?
+			            "this is in hull's own newer build of Espressif's qemu alone: "
+			            "`make esp-qemu-lora install-esp-qemu` in hull's source" : wrong);
+		snprintf(drive, sizeof drive, "SAR%s's %s set to %s steps", level, noise ? "noise" : "offset", steps);
+		host->log(m->core, 6, drive);
+		return HULL_OK;
+	}
 	/* An ESP32's ADC1 has eight inputs, GPIO36 to 39 and 32 to 35; its
 	 * ADC2 ten, GPIO4, 0, 2, 15, 13, 12, 14, 27, 25 and 26. */
 	if (strcmp(b->chip, "esp32") == 0 &&

@@ -20503,10 +20503,10 @@ index 0000000..5322b34
 +type_init(esp8266_wifi_register_types)
 diff --git a/hw/misc/esp_saradc.c b/hw/misc/esp_saradc.c
 new file mode 100644
-index 0000000..ec5eae3
+index 0000000..1c406c2
 --- /dev/null
 +++ b/hw/misc/esp_saradc.c
-@@ -0,0 +1,752 @@
+@@ -0,0 +1,829 @@
 +/*
 + * The SAR ADC of the ESP32-C3, C6 and S3, as its one-time conversions
 + * go: started, done at once, its value read. ESP-IDF calibrates it as an
@@ -20550,6 +20550,15 @@ index 0000000..ec5eae3
 + * 1030, 1350, 1870 and 3440 mV at 4095 for 0, 2.5, 6 and 11 dB. A level in
 + * steps is the code whatever the attenuation, as before.
 + *
++ * A C3's, C6's or S3's one-time conversion is made at its attenuation
++ * (ONETIME_ATTEN; the S3's SAR_ATTEN1 or 2, channel 0's with no pad), and
++ * where "sar1-offset" or "sar2-offset" is set, one for all four or four,
++ * the SAR is off by that attenuation's: ESP-IDF searches each for its own
++ * initial code, as a chip's differ. Its input tied to the SAR's ground
++ * (block 69h's register 7, ENCAL_GND) reads that offset whatever the pads
++ * are at; ADC1's channel Fh and the C3's ADC2 channel 9, which ESP-IDF
++ * calibrates ADC2 by, have no pad.
++ *
 + * Both chips' thermometers read "temperature", in degrees C, 25 until it is
 + * set: the ESP32's TSENS_OUT its Fahrenheit, as Arduino's core takes
 + * (reading - 32) / 1.8 back, given on DUMP_OUT while POWER_UP and its force
@@ -20583,6 +20592,7 @@ index 0000000..ec5eae3
 +REG32(SARADC_PATTERN1, 0x18)
 +REG32(SARADC_PATTERN2, 0x1c)
 +REG32(SARADC_ONETIME_SAMPLE, 0x20)
++    FIELD(SARADC_ONETIME_SAMPLE, ATTEN, 23, 2)
 +    FIELD(SARADC_ONETIME_SAMPLE, CHANNEL, 25, 4)
 +    FIELD(SARADC_ONETIME_SAMPLE, START, 29, 1)
 +    FIELD(SARADC_ONETIME_SAMPLE, SAR2, 30, 1)
@@ -20628,22 +20638,46 @@ index 0000000..ec5eae3
 +    return level;
 +}
 +
++/* Whether SAR `unit`'s input is tied to its own ground, by block 69h's
++ * register 7 (bit 5, ADC1's ENCAL_GND; bit 7, ADC2's), as ESP-IDF's
++ * adc_ll_calibration_prepare ties it for its self-calibration. */
++static bool esp_saradc_grounded(EspSaradcState *s, unsigned unit)
++{
++    return s->ana_sar && (s->ana_sar[7] & (unit ? BIT(7) : BIT(5)));
++}
++
++/* Whether SAR `unit` has an offset or noise set at any attenuation. */
++static bool esp_saradc_imperfect(EspSaradcState *s, unsigned unit)
++{
++    unsigned atten;
++
++    for (atten = 0; atten < ESP_SARADC_ATTENS; atten++) {
++        if (s->sar_offset[unit][atten] != 0) {
++            return true;
++        }
++    }
++    return s->sar_noise[unit] != 0;
++}
++
 +/* A one-time conversion by SAR `unit` (0 for ADC1) of `channel`, -1 for no
-+ * pad. Where the SAR's offset or noise is set: its input, or its own ground
-+ * where block 69h's register 7 ties it there (bit 5, ADC1's ENCAL_GND; bit
-+ * 7, ADC2's), and nothing connected floats at mid-scale; the reading that
-+ * plus the offset and noise, less the initial code (ADC1's in register 1's
-+ * bits 3:0 and register 0, ADC2's in 4 and 3), as ESP-IDF's
-+ * adc_hal_self_calibration searches for. Else the drive, as before. */
-+static uint32_t esp_saradc_sample(EspSaradcState *s, unsigned unit, int channel, int64_t ns)
++ * pad, at attenuation `atten` (0 to 3: 0, 2.5, 6 and 11 dB). Its own ground
++ * where block 69h's register 7 ties it there, which reads 0 plus the offset
++ * whatever the pads are at. Where the SAR's offset or noise is set: its
++ * input, nothing connected floating at mid-scale; the reading that plus the
++ * offset at the attenuation and the noise, less the initial code (ADC1's in
++ * register 1's bits 3:0 and register 0, ADC2's in 4 and 3), as ESP-IDF's
++ * adc_hal_self_calibration searches for at each attenuation. Else the drive
++ * whatever the code, as before. */
++static uint32_t esp_saradc_sample(EspSaradcState *s, unsigned unit, int channel, unsigned atten, int64_t ns)
 +{
 +    const uint8_t *ana = s->ana_sar;
 +    int32_t input, code;
 +
-+    if (s->sar_offset[unit] == 0 && s->sar_noise[unit] == 0) {
-+        return channel < 0 ? 0 : esp_saradc_convert(&s->input[unit][channel], ns);
++    atten &= ESP_SARADC_ATTENS - 1;
++    if (!esp_saradc_imperfect(s, unit)) {
++        return channel < 0 || esp_saradc_grounded(s, unit) ? 0 : esp_saradc_convert(&s->input[unit][channel], ns);
 +    }
-+    if (ana && (ana[7] & (unit ? BIT(7) : BIT(5)))) {
++    if (esp_saradc_grounded(s, unit)) {
 +        input = 0;
 +    } else if (channel < 0) {
 +        qemu_log_mask(LOG_GUEST_ERROR, "esp saradc: SAR%u converted with no pad and its ground open, "
@@ -20656,7 +20690,7 @@ index 0000000..ec5eae3
 +    if (s->sar_noise[unit]) {
 +        input += g_random_int_range(-(int32_t)s->sar_noise[unit], (int32_t)s->sar_noise[unit] + 1);
 +    }
-+    return MIN(MAX(input + s->sar_offset[unit] - code, 0), 4095);
++    return MIN(MAX(input + s->sar_offset[unit][atten] - code, 0), 4095);
 +}
 +
 +static bool esp_saradc_runs(EspSaradcState *s)
@@ -20797,7 +20831,7 @@ index 0000000..ec5eae3
 +{
 +    EspSaradcState *s = ESP_SARADC(opaque);
 +    uint32_t was = s->regs[addr / 4];
-+    uint32_t channel;
++    uint32_t channel, atten;
 +
 +    switch (addr) {
 +    case A_SARADC_SAR1DATA:
@@ -20821,16 +20855,23 @@ index 0000000..ec5eae3
 +        if (!FIELD_EX32(value, SARADC_ONETIME_SAMPLE, START) || FIELD_EX32(was, SARADC_ONETIME_SAMPLE, START)) {
 +            return;
 +        }
-+        /* Twelve bits, and above them the channel they are of. */
++        /* Twelve bits, and above them the channel they are of, converted
++         * at ONETIME_ATTEN, the one attenuation for every channel. ADC1's
++         * channel Fh has no pad; nor has ADC2's 9 ((1 << 3) | 1, the C3's
++         * ADC2 channel 1, which it has no pad for), which ESP-IDF's
++         * adc_oneshot_ll_disable_channel selects to calibrate ADC2 by; ADC2's
++         * channel 0, GPIO5, is 8, driven as "2.8". */
 +        channel = FIELD_EX32(value, SARADC_ONETIME_SAMPLE, CHANNEL);
++        atten = FIELD_EX32(value, SARADC_ONETIME_SAMPLE, ATTEN);
 +        if (FIELD_EX32(value, SARADC_ONETIME_SAMPLE, SAR1)) {
 +            s->regs[R_SARADC_SAR1DATA] = channel << 13 |
-+                esp_saradc_sample(s, 0, channel == 15 ? -1 : channel, qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL));
++                esp_saradc_sample(s, 0, channel == 15 ? -1 : channel, atten, qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL));
 +            s->regs[R_SARADC_INT_RAW] |= R_SARADC_INT_RAW_ADC1_DONE_MASK;
 +        }
 +        if (FIELD_EX32(value, SARADC_ONETIME_SAMPLE, SAR2)) {
 +            s->regs[R_SARADC_SAR2DATA] = channel << 13 |
-+                esp_saradc_sample(s, 1, channel == 15 ? -1 : channel, qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL));
++                esp_saradc_sample(s, 1, channel == 15 || channel == 9 ? -1 : channel, atten,
++                                  qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL));
 +            s->regs[R_SARADC_INT_RAW] |= R_SARADC_INT_RAW_ADC2_DONE_MASK;
 +        }
 +        return;
@@ -20851,7 +20892,11 @@ index 0000000..ec5eae3
 +    FIELD(SENS_MEAS1_CTRL2, DONE, 16, 1)
 +    FIELD(SENS_MEAS1_CTRL2, START, 17, 1)
 +    FIELD(SENS_MEAS1_CTRL2, PADS, 19, 12)
++/* Two bits for each channel's attenuation, channel 0's lowest; with no pad
++ * selected the converter takes channel 0's, as ESP-IDF's cal_setup notes. */
++REG32(SENS_SAR_ATTEN1, 0x14)
 +REG32(SENS_MEAS2_CTRL2, 0x30)
++REG32(SENS_SAR_ATTEN2, 0x38)
 +/* Its thermometer: a reading asked for is there, at once. */
 +REG32(SENS_TSENS_CTRL, 0x50)
 +    FIELD(SENS_TSENS_CTRL, OUT, 0, 8)
@@ -21075,9 +21120,13 @@ index 0000000..ec5eae3
 +        value = (value & ~result) | (was & result);
 +        pads = FIELD_EX32(value, SENS_MEAS1_CTRL2, PADS);
 +        if (FIELD_EX32(value, SENS_MEAS1_CTRL2, START) && !FIELD_EX32(was, SENS_MEAS1_CTRL2, START)) {
++            const unsigned unit = addr == A_SENS_MEAS2_CTRL2;
++            const int channel = pads ? ctz32(pads) : -1;
++            const uint32_t attens = s->sens_regs[unit ? R_SENS_SAR_ATTEN2 : R_SENS_SAR_ATTEN1];
++
 +            value = FIELD_DP32(value, SENS_MEAS1_CTRL2, DONE, 1);
 +            value = FIELD_DP32(value, SENS_MEAS1_CTRL2, DATA,
-+                               esp_saradc_sample(s, addr == A_SENS_MEAS2_CTRL2, pads ? ctz32(pads) : -1,
++                               esp_saradc_sample(s, unit, channel, attens >> (2 * MAX(channel, 0)) & 3,
 +                                                 qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL)));
 +        }
 +    }
@@ -21166,24 +21215,52 @@ index 0000000..ec5eae3
 +    return g_strdup_printf("%g", ESP_SARADC(obj)->temperature);
 +}
 +
-+/* "sar1-offset", "sar2-offset": steps, -4095 to 4095; "sar1-noise",
-+ * "sar2-noise": a reading's spread either way, 0 to 4095. */
++/* "sar1-offset", "sar2-offset": steps, -4095 to 4095, one for every
++ * attenuation or four, "40,52,61,75", at 0, 2.5, 6 and 11 dB, as a chip's
++ * differ and ESP-IDF calibrates each; "sar1-noise", "sar2-noise": a
++ * reading's spread either way, 0 to 4095. */
 +static void esp_saradc_set_sar(Object *obj, const char *value, unsigned unit, bool noise, Error **errp)
 +{
 +    EspSaradcState *s = ESP_SARADC(obj);
++    long steps[ESP_SARADC_ATTENS];
++    const char *at = value;
 +    char *end = NULL;
-+    const long steps = strtol(value, &end, 0);
++    unsigned n = 0, atten;
++    bool good;
 +
-+    if (end == value || *end != '\0' || steps > 4095 || steps < (noise ? 0 : -4095)) {
-+        error_setg(errp, "sar%u-%s is in steps, %s to 4095", unit + 1, noise ? "noise" : "offset",
-+                   noise ? "0" : "-4095");
++    for (;;) {
++        steps[n] = strtol(at, &end, 0);
++        good = end != at && steps[n] <= 4095 && steps[n] >= (noise ? 0 : -4095);
++        n++;
++        if (!good || *end != ',' || noise || n == ESP_SARADC_ATTENS) {
++            break;
++        }
++        at = end + 1;
++    }
++    if (!good || *end != '\0' || (n != 1 && n != ESP_SARADC_ATTENS)) {
++        error_setg(errp, noise ? "sar%u-noise is in steps, 0 to 4095"
++                               : "sar%u-offset is in steps, -4095 to 4095, one for every attenuation or four "
++                                 "separated by commas, at 0, 2.5, 6 and 11 dB", unit + 1);
 +        return;
 +    }
 +    if (noise) {
-+        s->sar_noise[unit] = steps;
-+    } else {
-+        s->sar_offset[unit] = steps;
++        s->sar_noise[unit] = steps[0];
++        return;
 +    }
++    for (atten = 0; atten < ESP_SARADC_ATTENS; atten++) {
++        s->sar_offset[unit][atten] = steps[n == 1 ? 0 : atten];
++    }
++}
++
++/* An offset as it was set: one number where the four are the same. */
++static char *esp_saradc_offset_text(EspSaradcState *s, unsigned unit)
++{
++    const int32_t *o = s->sar_offset[unit];
++
++    if (o[0] == o[1] && o[0] == o[2] && o[0] == o[3]) {
++        return g_strdup_printf("%ld", (long)o[0]);
++    }
++    return g_strdup_printf("%ld,%ld,%ld,%ld", (long)o[0], (long)o[1], (long)o[2], (long)o[3]);
 +}
 +
 +#define ESP_SARADC_SAR_PROPERTY(name, unit, noise) \
@@ -21194,7 +21271,7 @@ index 0000000..ec5eae3
 +    static char *esp_saradc_get_##name(Object *obj, Error **errp) \
 +    { \
 +        EspSaradcState *s = ESP_SARADC(obj); \
-+        return g_strdup_printf("%ld", noise ? (long)s->sar_noise[unit] : (long)s->sar_offset[unit]); \
++        return noise ? g_strdup_printf("%ld", (long)s->sar_noise[unit]) : esp_saradc_offset_text(s, unit); \
 +    }
 +ESP_SARADC_SAR_PROPERTY(sar1_offset, 0, false)
 +ESP_SARADC_SAR_PROPERTY(sar2_offset, 1, false)
@@ -31624,10 +31701,10 @@ index 0000000..a972d7b
 +};
 diff --git a/include/hw/misc/esp_saradc.h b/include/hw/misc/esp_saradc.h
 new file mode 100644
-index 0000000..81d8be5
+index 0000000..6d7f200
 --- /dev/null
 +++ b/include/hw/misc/esp_saradc.h
-@@ -0,0 +1,66 @@
+@@ -0,0 +1,67 @@
 +#pragma once
 +
 +#include "hw/sysbus.h"
@@ -31640,6 +31717,7 @@ index 0000000..81d8be5
 +
 +#define ESP_SARADC_IO_SIZE  0x400
 +#define ESP_SARADC_CHANNELS 16
++#define ESP_SARADC_ATTENS   4    /* 0, 2.5, 6 and 11 dB */
 +
 +typedef enum EspSaradcWave {
 +    ESP_SARADC_LEVEL,
@@ -31673,10 +31751,10 @@ index 0000000..81d8be5
 +    const uint8_t *tsens_range;
 +    /* The analog block 69h's sixteen registers, the SARs' initial codes
 +     * and their inputs' ground, where the machine has the analog bus; and
-+     * each SAR's offset and noise in steps, 0 and 0 for none: a reading is
-+     * the drive then, whatever the code. */
++     * each SAR's offset at each attenuation and its noise, in steps, all 0
++     * for none: a reading is the drive then, whatever the code. */
 +    const uint8_t *ana_sar;
-+    int32_t sar_offset[2];
++    int32_t sar_offset[2][ESP_SARADC_ATTENS];
 +    uint32_t sar_noise[2];
 +    uint32_t regs[ESP_SARADC_IO_SIZE / 4];
 +    EspSaradcInput input[2][ESP_SARADC_CHANNELS];
