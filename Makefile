@@ -2560,6 +2560,8 @@ ESP_PATCH_NEW = hw/xtensa/esp8266.c \
                 hw/misc/esp32_wlan_packet.c \
                 hw/misc/esp32_wpa.c \
                 hw/misc/esp32_wpa.h \
+                hw/misc/esp32_ccmp.c \
+                hw/misc/esp32_ccmp.h \
                 hw/misc/esp32_sae.c \
                 hw/misc/esp32_sae.h \
                 hw/misc/esp_saradc.c \
