@@ -6349,20 +6349,49 @@ static hull_status live_snapshot(hull_machine *m, const char *verb, const char *
 	return HULL_OK;
 }
 
+/* An ADC's input as `adc` names it: `N`, ADC1's, or `U.N`, unit U's (1 or
+ * 2), into `unit` and `number`. 0 where it is neither. */
+static int adc_input(const char *word, unsigned long *unit, unsigned long *number)
+{
+	char *end = NULL;
+
+	*unit = 1u;
+	*number = word != NULL ? strtoul(word, &end, 10) : 99u;
+	if (word == NULL || end == word)
+		return 0;
+	if (*end == '.') {
+		const char *after = end + 1;
+
+		*unit = *number;
+		*number = strtoul(after, &end, 10);
+		if (end == after || (*unit != 1u && *unit != 2u))
+			return 0;
+	}
+	return *end == '\0' && *number <= 15u;
+}
+
 /* What an ADC's input converts to, as the emulator's "drive" takes it, into
- * `out`: `N LEVEL`, `N sine HZ LOW HIGH` or `N count`. 0 for none of them. */
-static int adc_drive(char *const *words, char *out, size_t cap)
+ * `out`: `N LEVEL`, `N sine HZ LOW HIGH` or `N count`, N as `2.N` for ADC2's
+ * input, and on an ESP32 (`millivolts`) `N MVmV` too, a level in mV that the
+ * emulator converts by the channel's attenuation. 0 for none of them. */
+static int adc_drive(char *const *words, int millivolts, char *out, size_t cap)
 {
 	const char   *what = words[1];
 	char         *end[3] = { NULL, NULL, NULL };
-	unsigned long number = words[0] != NULL ? strtoul(words[0], &end[0], 10) : 99u;
+	unsigned long unit, number;
+	char          name[16];
 	double        hz;
 	unsigned long low, high;
 
-	if (what == NULL || end[0] == words[0] || *end[0] != '\0' || number > 15u)
+	if (what == NULL || !adc_input(words[0], &unit, &number))
 		return 0;
+	/* The emulator's: ADC1's input by its number, ADC2's as 2.N. */
+	if (unit == 2u)
+		snprintf(name, sizeof name, "2.%lu", number);
+	else
+		snprintf(name, sizeof name, "%lu", number);
 	if (strcmp(what, "count") == 0)
-		return words[2] == NULL && snprintf(out, cap, "%lu=count", number) > 0;
+		return words[2] == NULL && snprintf(out, cap, "%s=count", name) > 0;
 	if (strcmp(what, "sine") == 0) {
 		if (words[2] == NULL || words[3] == NULL || words[4] == NULL)
 			return 0;
@@ -6373,11 +6402,13 @@ static int adc_drive(char *const *words, char *out, size_t cap)
 		    end[2] == words[4] || *end[2] != '\0' || !(hz >= 0.0 && hz <= 1e6) || low > high ||
 		    high > 4095u)
 			return 0;
-		return snprintf(out, cap, "%lu=sine %.6f %lu %lu", number, hz, low, high) > 0;
+		return snprintf(out, cap, "%s=sine %.6f %lu %lu", name, hz, low, high) > 0;
 	}
 	low = strtoul(what, &end[0], 10);
+	if (millivolts && end[0] != what && strcmp(end[0], "mV") == 0)
+		return low <= 5000u && words[2] == NULL && snprintf(out, cap, "%s=%lumV", name, low) > 0;
 	return end[0] != what && *end[0] == '\0' && low <= 4095u && words[2] == NULL &&
-	       snprintf(out, cap, "%lu=%lu", number, low) > 0;
+	       snprintf(out, cap, "%s=%lu", name, low) > 0;
 }
 
 static hull_status drive_adc(hull_machine *m, char *const *words, hull_error *error)
@@ -6389,6 +6420,7 @@ static hull_status drive_adc(hull_machine *m, char *const *words, hull_error *er
 	char          drive[100];
 	char         *stop = NULL;
 	unsigned long value = level != NULL ? strtoul(level, &stop, 10) : 9999u;
+	unsigned long unit = 1u, number = 0u;
 	const char   *wrong;
 
 	/* An ESP8266 has the one input, and reads 1023 at its most. */
@@ -6421,12 +6453,15 @@ static hull_status drive_adc(hull_machine *m, char *const *words, hull_error *er
 	                   strcmp(b->chip, "esp32c6") != 0 && strcmp(b->chip, "esp32s3") != 0))
 		return fail(error, HULL_ERR_UNSUPPORTED, "`adc` is an ESP32's, C3's, C6's or S3's, an ESP8266's, or a "
 		            "B-L475E-IOT01A's");
-	/* An ESP32's ADC1 has eight inputs, GPIO36 to 39 and 32 to 35. */
-	if (strcmp(b->chip, "esp32") == 0 && (input == NULL || strtoul(input, NULL, 10) > 7u))
+	/* An ESP32's ADC1 has eight inputs, GPIO36 to 39 and 32 to 35; its
+	 * ADC2 ten, GPIO4, 0, 2, 15, 13, 12, 14, 27, 25 and 26. */
+	if (strcmp(b->chip, "esp32") == 0 &&
+	    (!adc_input(input, &unit, &number) || number > (unit == 2u ? 9u : 7u)))
 		return fail(error, HULL_ERR_RUNTIME, "`adc N ...`: an ESP32's ADC1 input N, 0 to 7 (GPIO36 to 39, "
-		            "32 to 35)");
-	if (!adc_drive(words, drive, sizeof drive))
-		return fail(error, HULL_ERR_RUNTIME, "`adc N LEVEL`, ADC1's input N and what it converts to, 0 to 4095; "
+		            "32 to 35), or `adc 2.N ...` its ADC2's, 0 to 9 (GPIO4, 0, 2, 15, 13, 12, 14, 27, 25, 26)");
+	if (!adc_drive(words, strcmp(b->chip, "esp32") == 0, drive, sizeof drive))
+		return fail(error, HULL_ERR_RUNTIME, "`adc N LEVEL`, ADC1's input N (2.N ADC2's) and what it converts "
+		            "to, 0 to 4095, or on an ESP32 `adc N MVmV`, a level in mV by the channel's attenuation; "
 		            "`adc N sine HZ LOW HIGH`; or `adc N count`, one more at each conversion");
 	snprintf(command, sizeof command, "{\"execute\":\"qom-set\",\"arguments\":{\"path\":"
 	         "\"/machine/saradc\",\"property\":\"drive\",\"value\":\"%s\"}}\n", drive);

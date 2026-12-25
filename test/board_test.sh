@@ -1477,13 +1477,26 @@ open(sys.argv[2], "wb").write(img + b"\xff" * (4 * 1024 * 1024 - len(img)))' "$m
 		adc=$(XDG_RUNTIME_DIR=$root/run-lora timeout 60 python3 -I "$(cd "$(dirname "$0")" && pwd)/board/say.py" "$hull" mp "$root/mp.out" 20 \
 			"import esp32; from machine import ADC, Pin; print('read', ADC(Pin(36)).read(), ADC(Pin(39)).read(), esp32.raw_temperature())" \
 			'^read [0-9]+ [0-9]+ [0-9]+$' 2>&1)
+		# ADC2 through SENS, the WiFi stopped first, which holds it: GPIO13
+		# (2.4) driven in steps, 3000 whatever its attenuation, and GPIO4
+		# (2.0) at 1650 mV, 1884 at 11 dB by ESP-IDF's line fitting at the
+		# nominal 1100 mV reference and the top of 0 dB's range, 4095.
+		pins="$pins $(XDG_RUNTIME_DIR=$root/run-lora timeout 20 "$hull" exec mp -- adc 2.4 3000 2>&1)"
+		pins="$pins $(XDG_RUNTIME_DIR=$root/run-lora timeout 20 "$hull" exec mp -- adc 2.0 1650mV 2>&1)"
+		adc2=$(XDG_RUNTIME_DIR=$root/run-lora timeout 60 python3 -I "$(cd "$(dirname "$0")" && pwd)/board/say.py" "$hull" mp "$root/mp.out" 20 \
+			"import network; network.WLAN(network.STA_IF).active(False); from machine import ADC, Pin; print('adc2', ADC(Pin(13)).read(), ADC(Pin(4), atten=ADC.ATTN_11DB).read(), ADC(Pin(4), atten=ADC.ATTN_0DB).read())" \
+			'^adc2 [0-9]+ [0-9]+ [0-9]+$' 2>&1)
 		XDG_RUNTIME_DIR=$root/run-lora timeout 30 "$hull" stop mp > /dev/null 2>&1
 		wait "$runner"
-		cases=$((cases + 2))
+		cases=$((cases + 3))
 		printf '%s\n' "$said" | grep -q '^wifi True 10\.0\.2\.15' ||
 			fail "an ESP32 running MicroPython did not join the WiFi and get an address" "$said"
 		printf '%s\n' "$adc" | grep -qx 'read 2048 0 77' ||
 			fail "an ESP32's ADC1 and thermometer read what hull drives them with" "$pins $adc"
+		printf '%s\n' "$adc2" | grep -qx 'adc2 3000 1884 4095' ||
+			fail "an ESP32's ADC2 read what hull drives it with, in steps and in mV by its attenuation" \
+				"$pins $adc2
+$(tr -d '\r' < "$root/mp.out" | tail -n 8)"
 		joins_wpa mpw heltec-wifi-lora-32 mp.fw
 		joins_sae mp3 esp32-devkitc mp.fw wpa3
 		joins_sae mpt esp32-devkitc mp.fw transition

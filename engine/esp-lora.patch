@@ -20492,10 +20492,10 @@ index 0000000..5322b34
 +type_init(esp8266_wifi_register_types)
 diff --git a/hw/misc/esp_saradc.c b/hw/misc/esp_saradc.c
 new file mode 100644
-index 0000000..94e1b9d
+index 0000000..ec5eae3
 --- /dev/null
 +++ b/hw/misc/esp_saradc.c
-@@ -0,0 +1,658 @@
+@@ -0,0 +1,752 @@
 +/*
 + * The SAR ADC of the ESP32-C3, C6 and S3, as its one-time conversions
 + * go: started, done at once, its value read. ESP-IDF calibrates it as an
@@ -20520,11 +20520,24 @@ index 0000000..94e1b9d
 + * region of its own here: a start bit and a channel as one bit of a mask in,
 + * the end and the value out, all in one register for each ADC.
 + *
-+ * The ESP32's SENS is the same shape at other offsets, ADC1's alone here: its
-+ * width (SAR1_BIT_WIDTH, and SAMPLE_BIT where that is less) and its output
-+ * inverted unless SAR1_DATA_INV says otherwise, as ESP-IDF always sets it;
-+ * the controller never busy (MEAS_STATUS 0). Its other registers, and
-+ * RTCIO's pads, are kept as written.
++ * The ESP32's SENS is the same shape at other offsets, ADC1 by
++ * SAR_MEAS_START1 and ADC2 by SAR_MEAS_START2: each its width
++ * (SARn_BIT_WIDTH, and its SAMPLE_BIT where that is less) and its output
++ * inverted unless SARn_DATA_INV says otherwise, as ESP-IDF always sets it;
++ * DONE on START's rising edge, the controller never busy (MEAS_STATUS 0).
++ * ADC2 converts for the RTC controller only where SYSCON's SARADC_CTRL gives
++ * it SAR2 (SAR2_MUX 1) and SAR_READ_CTRL2 forces neither the digital
++ * controller nor the power detector, as ESP-IDF's adc_ll_set_controller
++ * sets them; else its DONE never comes, as the chip's does not. Its other
++ * registers, and RTCIO's pads, are kept as written.
++ *
++ * A level given in mV, "2.3=1650mV", is converted on an ESP32 by the
++ * channel's attenuation (SAR_ATTEN1, SAR_ATTEN2): the inverse of ESP-IDF's
++ * line fitting at the nominal 1100 mV reference (adc_cali_line_fitting.c,
++ * its vref scale and offset for each unit and attenuation), so that a
++ * program calibrating with no eFuse reference reads that mV back -- about
++ * 1030, 1350, 1870 and 3440 mV at 4095 for 0, 2.5, 6 and 11 dB. A level in
++ * steps is the code whatever the attenuation, as before.
 + *
 + * Both chips' thermometers read "temperature", in degrees C, 25 until it is
 + * set: the ESP32's TSENS_OUT its Fahrenheit, as Arduino's core takes
@@ -20846,6 +20859,9 @@ index 0000000..94e1b9d
 +    FIELD(E32_READ_CTRL, DATA_INV, 28, 1)
 +REG32(E32_START_FORCE, 0x2c)
 +    FIELD(E32_START_FORCE, SAR1_BIT_WIDTH, 0, 2)
++    FIELD(E32_START_FORCE, SAR2_BIT_WIDTH, 2, 2)
++REG32(E32_SAR_ATTEN1, 0x34)
++REG32(E32_SAR_ATTEN2, 0x38)
 +REG32(E32_SLAVE_ADDR1, 0x3c)
 +    FIELD(E32_SLAVE_ADDR1, MEAS_STATUS, 22, 8)
 +REG32(E32_SLAVE_ADDR3, 0x44)
@@ -20860,6 +20876,18 @@ index 0000000..94e1b9d
 +    FIELD(E32_MEAS_START1, DONE, 16, 1)
 +    FIELD(E32_MEAS_START1, START, 17, 1)
 +    FIELD(E32_MEAS_START1, EN_PAD, 19, 12)
++REG32(E32_READ_CTRL2, 0x90)
++    FIELD(E32_READ_CTRL2, SAMPLE_BIT, 16, 2)
++    FIELD(E32_READ_CTRL2, PWDET_FORCE, 27, 1)
++    FIELD(E32_READ_CTRL2, DIG_FORCE, 28, 1)
++    FIELD(E32_READ_CTRL2, DATA_INV, 29, 1)
++/* ADC2's, SAR_MEAS_START1's fields. */
++REG32(E32_MEAS_START2, 0x94)
++
++/* The ESP32's SYSCON SARADC_CTRL, at its 0x10. */
++REG32(E32_SYSCON_SARADC_CTRL, 0)
++    FIELD(E32_SYSCON_SARADC_CTRL, SAR2_MUX, 2, 1)
++#define E32_SYSCON_SARADC_CTRL_RESET 0x007f8240
 +
 +/* The thermometer's reading of `s->temperature`, in each chip's units. */
 +/* The offset of the S3's and C6's range, by the code ESP-IDF's
@@ -20895,12 +20923,71 @@ index 0000000..94e1b9d
 +    return MIN(MAX(lrint((s->temperature + 20.52 + 27.88 * offset) / 0.4386), 0), 255);
 +}
 +
++/* An ESP32 input's code at 12 bits: a level in mV by the inverse of
++ * ESP-IDF's line fitting at the nominal reference, for the unit and the
++ * channel's attenuation in SAR_ATTENn; else the drive's steps. */
++static uint32_t esp32_sens_code(EspSaradcState *s, unsigned unit, unsigned channel)
++{
++    static const uint32_t scale[2][4] = { { 57431, 76236, 105481, 196602 }, { 57236, 76175, 105678, 197170 } };
++    static const uint32_t offset[2][4] = { { 75, 78, 107, 142 }, { 63, 66, 89, 128 } };
++    EspSaradcInput *input = &s->input[unit][channel];
++    const unsigned atten = s->sens_regs[unit ? R_E32_SAR_ATTEN2 : R_E32_SAR_ATTEN1] >> (2 * channel) & 3;
++    double code;
++
++    if (!input->millivolts) {
++        return esp_saradc_convert(input, qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL));
++    }
++    code = ((double)input->level - offset[unit][atten]) * 4096.0 * 65536.0 / (1100.0 * scale[unit][atten]);
++    return MIN(MAX(lrint(code), 0), 4095);
++}
++
++/* SAR_MEAS_START1 or (`unit` 1) START2 written, `was` before: on START's
++ * rising edge the conversion of EN_PAD's lowest channel, at the unit's
++ * width, inverted unless its DATA_INV, DONE with it; ADC2's only where the
++ * RTC controller has it. DATA and DONE are the converter's alone. */
++static uint32_t esp32_sens_measure(EspSaradcState *s, unsigned unit, uint32_t was, uint32_t value)
++{
++    const uint32_t result = R_E32_MEAS_START1_DATA_MASK | R_E32_MEAS_START1_DONE_MASK;
++    const uint32_t read_ctrl = s->sens_regs[unit ? R_E32_READ_CTRL2 : R_E32_READ_CTRL];
++    const uint32_t width = unit ? FIELD_EX32(s->sens_regs[R_E32_START_FORCE], E32_START_FORCE, SAR2_BIT_WIDTH)
++                                : FIELD_EX32(s->sens_regs[R_E32_START_FORCE], E32_START_FORCE, SAR1_BIT_WIDTH);
++    /* ADC1's eight pads, ADC2's ten. */
++    const uint32_t pads = FIELD_EX32(value, E32_MEAS_START1, EN_PAD) & (unit ? 0x3ff : 0xff);
++    unsigned bits, level;
++
++    value = (value & ~result) | (was & result);
++    if (!FIELD_EX32(value, E32_MEAS_START1, START) || FIELD_EX32(was, E32_MEAS_START1, START)) {
++        return value;
++    }
++    if (unit && (!FIELD_EX32(s->syscon_saradc_ctrl, E32_SYSCON_SARADC_CTRL, SAR2_MUX) ||
++                 FIELD_EX32(read_ctrl, E32_READ_CTRL2, DIG_FORCE) ||
++                 FIELD_EX32(read_ctrl, E32_READ_CTRL2, PWDET_FORCE))) {
++        qemu_log_mask(LOG_GUEST_ERROR, "esp32 sens: ADC2 started while the RTC controller does not have it "
++                      "(SYSCON SARADC_CTRL 0x%08x: SAR2_MUX %u; SAR_READ_CTRL2 0x%08x: DIG_FORCE %u, "
++                      "PWDET_FORCE %u), no conversion and no DONE\n", s->syscon_saradc_ctrl,
++                      FIELD_EX32(s->syscon_saradc_ctrl, E32_SYSCON_SARADC_CTRL, SAR2_MUX), read_ctrl,
++                      FIELD_EX32(read_ctrl, E32_READ_CTRL2, DIG_FORCE),
++                      FIELD_EX32(read_ctrl, E32_READ_CTRL2, PWDET_FORCE));
++        return FIELD_DP32(value, E32_MEAS_START1, DONE, 0);
++    }
++    /* Twelve bits converted, given in 9 to 12. */
++    bits = 9 + MIN(width, FIELD_EX32(read_ctrl, E32_READ_CTRL, SAMPLE_BIT));
++    level = pads ? esp32_sens_code(s, unit, ctz32(pads)) >> (12 - bits) : 0;
++    if (!pads) {
++        qemu_log_mask(LOG_GUEST_ERROR, "esp32 sens: ADC%u started with no channel (SAR%u_EN_PAD 0x%03x), "
++                      "0 given\n", unit + 1, unit + 1, FIELD_EX32(value, E32_MEAS_START1, EN_PAD));
++    }
++    if (!(read_ctrl & (unit ? R_E32_READ_CTRL2_DATA_INV_MASK : R_E32_READ_CTRL_DATA_INV_MASK))) {
++        level = ~level & ((1u << bits) - 1);
++    }
++    value = FIELD_DP32(value, E32_MEAS_START1, DATA, level);
++    return FIELD_DP32(value, E32_MEAS_START1, DONE, 1);
++}
++
 +static void esp32_sens_write(EspSaradcState *s, hwaddr addr, uint32_t value)
 +{
 +    uint32_t was = s->sens_regs[addr / 4];
 +    uint32_t *tsens = &s->sens_regs[R_E32_SLAVE_ADDR3];
-+    uint32_t pads, read_ctrl = s->sens_regs[R_E32_READ_CTRL];
-+    unsigned bits, level;
 +
 +    switch (addr) {
 +    case A_E32_SLAVE_ADDR3:
@@ -20921,26 +21008,8 @@ index 0000000..94e1b9d
 +        }
 +        break;
 +    case A_E32_MEAS_START1:
-+        value = (value & ~(R_E32_MEAS_START1_DATA_MASK | R_E32_MEAS_START1_DONE_MASK)) |
-+                (was & (R_E32_MEAS_START1_DATA_MASK | R_E32_MEAS_START1_DONE_MASK));
-+        if (!FIELD_EX32(value, E32_MEAS_START1, START) || FIELD_EX32(was, E32_MEAS_START1, START)) {
-+            break;
-+        }
-+        /* Twelve bits converted, given in 9 to 12. */
-+        pads = FIELD_EX32(value, E32_MEAS_START1, EN_PAD) & 0xff;
-+        bits = 9 + MIN(FIELD_EX32(s->sens_regs[R_E32_START_FORCE], E32_START_FORCE, SAR1_BIT_WIDTH),
-+                       FIELD_EX32(read_ctrl, E32_READ_CTRL, SAMPLE_BIT));
-+        level = pads ? esp_saradc_convert(&s->input[0][ctz32(pads)], qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL))
-+                         >> (12 - bits) : 0;
-+        if (!pads) {
-+            qemu_log_mask(LOG_GUEST_ERROR, "esp32 sens: ADC1 started with no channel (SAR1_EN_PAD 0x%03x), "
-+                          "0 given\n", FIELD_EX32(value, E32_MEAS_START1, EN_PAD));
-+        }
-+        if (!FIELD_EX32(read_ctrl, E32_READ_CTRL, DATA_INV)) {
-+            level = ~level & ((1u << bits) - 1);
-+        }
-+        value = FIELD_DP32(value, E32_MEAS_START1, DATA, level);
-+        value = FIELD_DP32(value, E32_MEAS_START1, DONE, 1);
++    case A_E32_MEAS_START2:
++        value = esp32_sens_measure(s, addr == A_E32_MEAS_START2, was, value);
 +        break;
 +    }
 +    s->sens_regs[addr / 4] = value;
@@ -21011,6 +21080,23 @@ index 0000000..94e1b9d
 +    .impl = { .min_access_size = 4, .max_access_size = 4 },
 +};
 +
++static uint64_t esp32_syscon_read(void *opaque, hwaddr addr, unsigned int size)
++{
++    return ESP_SARADC(opaque)->syscon_saradc_ctrl;
++}
++
++static void esp32_syscon_write(void *opaque, hwaddr addr, uint64_t value, unsigned int size)
++{
++    ESP_SARADC(opaque)->syscon_saradc_ctrl = value;
++}
++
++static const MemoryRegionOps esp32_syscon_ops = {
++    .read = esp32_syscon_read,
++    .write = esp32_syscon_write,
++    .endianness = DEVICE_LITTLE_ENDIAN,
++    .impl = { .min_access_size = 4, .max_access_size = 4 },
++};
++
 +static void esp_saradc_set_drive(Object *obj, const char *value, Error **errp)
 +{
 +    EspSaradcState *s = ESP_SARADC(obj);
@@ -21029,12 +21115,16 @@ index 0000000..94e1b9d
 +    } else if (good && sscanf(what, "=sine %lf %u %u%c", &input.hz, &level, &high, &end) == 3) {
 +        input.wave = ESP_SARADC_SINE;
 +        good = input.hz >= 0 && input.hz <= 1e6 && level <= high && high <= 4095;
++    } else if (good && s->esp32 && sscanf(what, "=%umV%c", &level, &end) == 1 &&
++               strcmp(what + strlen(what) - 2, "mV") == 0) {
++        input.millivolts = true;
++        good = level <= 5000;
 +    } else {
 +        good = good && sscanf(what, "=%u%c", &level, &end) == 1 && level <= 4095;
 +    }
 +    if (!good) {
 +        error_setg(errp, "drive is CHANNEL=LEVEL, CHANNEL=sine HZ LOW HIGH or CHANNEL=count, CHANNEL as 2.N for "
-+                   "ADC2's, a level 0 to 4095");
++                   "ADC2's, a level 0 to 4095%s", s->esp32 ? ", or on an ESP32 CHANNEL=MVmV, 0 to 5000 mV" : "");
 +        return;
 +    }
 +    input.level = level;
@@ -21106,10 +21196,12 @@ index 0000000..94e1b9d
 +
 +    memset(s->regs, 0, sizeof(s->regs));
 +    memset(s->sens_regs, 0, sizeof(s->sens_regs));
++    s->syscon_saradc_ctrl = E32_SYSCON_SARADC_CTRL_RESET;
 +    if (s->esp32) {
 +        /* 12 bits sampled and given, as the chip starts. */
 +        s->sens_regs[R_E32_READ_CTRL] = 0x00070902;
 +        s->sens_regs[R_E32_START_FORCE] = 0x0000000f;
++        s->sens_regs[R_E32_READ_CTRL2] = 0x00070902;
 +    }
 +    timer_del(s->timer);
 +    s->pattern = 0;
@@ -21124,6 +21216,8 @@ index 0000000..94e1b9d
 +    sysbus_init_mmio(SYS_BUS_DEVICE(obj), &s->iomem);
 +    memory_region_init_io(&s->sens, obj, &esp_sens_ops, s, "esp.sens", sizeof(s->sens_regs));
 +    sysbus_init_mmio(SYS_BUS_DEVICE(obj), &s->sens);
++    memory_region_init_io(&s->syscon, obj, &esp32_syscon_ops, s, "esp32.syscon-saradc-ctrl", 4);
++    sysbus_init_mmio(SYS_BUS_DEVICE(obj), &s->syscon);
 +    s->timer = timer_new_ns(QEMU_CLOCK_VIRTUAL, esp_saradc_due, s);
 +    s->frame = g_new0(uint32_t, ESP_SARADC_FRAME_MAX);
 +    object_property_add_str(obj, "drive", esp_saradc_get_drive, esp_saradc_set_drive);
@@ -27212,7 +27306,7 @@ index 5866207..eef1567 100644
  config XTENSA_ESP32S3
      bool
 diff --git a/hw/xtensa/esp32.c b/hw/xtensa/esp32.c
-index c3cf32e..29e519a 100644
+index c3cf32e..f7ab183 100644
 --- a/hw/xtensa/esp32.c
 +++ b/hw/xtensa/esp32.c
 @@ -9,7 +9,10 @@
@@ -27430,7 +27524,7 @@ index c3cf32e..29e519a 100644
  
      for (int i = 0; i < ESP32_UART_COUNT; ++i) {
          const hwaddr uart_base[] = {DR_REG_UART_BASE, DR_REG_UART1_BASE, DR_REG_UART2_BASE};
-@@ -525,9 +655,34 @@ static void esp32_soc_realize(DeviceState *dev, Error **errp)
+@@ -525,9 +655,46 @@ static void esp32_soc_realize(DeviceState *dev, Error **errp)
      esp32_soc_add_periph_device(sys_mem, &s->rgb, DR_REG_FRAMEBUF_BASE);
      memory_region_add_subregion_overlap(sys_mem, esp32_memmap[ESP32_MEMREGION_FRAMEBUF].base, &s->rgb.vram, 0);
  
@@ -27462,11 +27556,23 @@ index c3cf32e..29e519a 100644
 +        memory_region_add_subregion_overlap(sys_mem, DR_REG_SENS_BASE, sens, 0);
 +        memory_region_init_alias(apb, OBJECT(saradc), "esp32.sens-apb", sens, 0, memory_region_size(sens));
 +        memory_region_add_subregion_overlap(sys_mem, DR_REG_SENS_BASE - DR_REG_DPORT_APB_BASE + APB_REG_BASE, apb, 0);
++        /* And SYSCON's SARADC_CTRL, whose SAR2_MUX gives ADC2 to the RTC
++         * controller, over the rest of SYSCON (APB_CTRL), unmodelled. */
++        {
++            MemoryRegion *syscon = sysbus_mmio_get_region(SYS_BUS_DEVICE(saradc), 2);
++            MemoryRegion *syscon_apb = g_new(MemoryRegion, 1);
++
++            memory_region_add_subregion_overlap(sys_mem, DR_REG_APB_CTRL_BASE + 0x10, syscon, 1);
++            memory_region_init_alias(syscon_apb, OBJECT(saradc), "esp32.syscon-saradc-ctrl-apb", syscon, 0,
++                                     memory_region_size(syscon));
++            memory_region_add_subregion_overlap(sys_mem, DR_REG_APB_CTRL_BASE + 0x10 - DR_REG_DPORT_APB_BASE +
++                                                APB_REG_BASE, syscon_apb, 1);
++        }
 +    }
      esp32_soc_add_unimp_device(sys_mem, "esp32.iomux", DR_REG_IO_MUX_BASE, 0x2000);
      esp32_soc_add_unimp_device(sys_mem, "esp32.hinf", DR_REG_HINF_BASE, 0x1000);
      esp32_soc_add_unimp_device(sys_mem, "esp32.slc", DR_REG_SLC_BASE, 0x1000);
-@@ -654,6 +809,12 @@ static void esp32_soc_init(Object *obj)
+@@ -654,6 +821,12 @@ static void esp32_soc_init(Object *obj)
      object_initialize_child(obj, "rsa", &s->rsa, TYPE_ESP32_RSA);
  
      object_initialize_child(obj, "efuse", &s->efuse, TYPE_ESP32_EFUSE);
@@ -27479,7 +27585,7 @@ index c3cf32e..29e519a 100644
  
      object_initialize_child(obj, "flash_enc", &s->flash_enc, TYPE_ESP32_FLASH_ENCRYPTION);
  
-@@ -665,6 +826,7 @@ static void esp32_soc_init(Object *obj)
+@@ -665,6 +838,7 @@ static void esp32_soc_init(Object *obj)
      qdev_init_gpio_in_named(DEVICE(s), esp32_cpu_reset, ESP32_RTC_CPU_RESET_GPIO, ESP32_CPU_COUNT);
      qdev_init_gpio_in_named(DEVICE(s), esp32_cpu_stall, ESP32_RTC_CPU_STALL_GPIO, ESP32_CPU_COUNT);
      qdev_init_gpio_in_named(DEVICE(s), esp32_clk_update, ESP32_RTC_CLK_UPDATE_GPIO, 1);
@@ -27487,7 +27593,7 @@ index c3cf32e..29e519a 100644
      qdev_init_gpio_in_named(DEVICE(s), esp32_timg_cpu_reset, ESP32_TIMG_WDT_CPU_RESET_GPIO, 2);
      qdev_init_gpio_in_named(DEVICE(s), esp32_timg_sys_reset, ESP32_TIMG_WDT_SYS_RESET_GPIO, 2);
  }
-@@ -710,6 +872,11 @@ struct Esp32MachineState {
+@@ -710,6 +884,11 @@ struct Esp32MachineState {
  
      Esp32SocState esp32;
      DeviceState *flash_dev;
@@ -27499,7 +27605,7 @@ index c3cf32e..29e519a 100644
  };
  #define TYPE_ESP32_MACHINE MACHINE_TYPE_NAME("esp32")
  
-@@ -777,6 +944,20 @@ static void esp32_machine_init_openeth(Esp32SocState *ss)
+@@ -777,6 +956,20 @@ static void esp32_machine_init_openeth(Esp32SocState *ss)
      hwaddr desc_base = reg_base + 0x400;
      qemu_irq irq = qdev_get_gpio_in(DEVICE(&ss->intmatrix), ETS_ETH_MAC_INTR_SOURCE);
  
@@ -27520,7 +27626,7 @@ index c3cf32e..29e519a 100644
      DeviceState* open_eth_dev = qemu_create_nic_device("open_eth", true, NULL);
      if (!open_eth_dev) {
          return;
-@@ -790,6 +971,23 @@ static void esp32_machine_init_openeth(Esp32SocState *ss)
+@@ -790,6 +983,23 @@ static void esp32_machine_init_openeth(Esp32SocState *ss)
      memory_region_add_subregion(sys_mem, desc_base, sysbus_mmio_get_region(sbd, 1));
  }
  
@@ -27544,7 +27650,7 @@ index c3cf32e..29e519a 100644
  static void esp32_machine_init_sd(Esp32SocState *ss)
  {
      DriveInfo *dinfo = drive_get(IF_SD, 0, 0);
-@@ -806,6 +1004,224 @@ static void esp32_machine_init_sd(Esp32SocState *ss)
+@@ -806,6 +1016,224 @@ static void esp32_machine_init_sd(Esp32SocState *ss)
      }
  }
  
@@ -27769,7 +27875,7 @@ index c3cf32e..29e519a 100644
  static void esp32_machine_init(MachineState *machine)
  {
      BlockBackend* blk = NULL;
-@@ -844,6 +1260,34 @@ static void esp32_machine_init(MachineState *machine)
+@@ -844,6 +1272,34 @@ static void esp32_machine_init(MachineState *machine)
      esp32_machine_init_i2c(ss);
  
      esp32_machine_init_openeth(ss);
@@ -27804,7 +27910,7 @@ index c3cf32e..29e519a 100644
  
      esp32_machine_init_sd(ss);
  
-@@ -946,6 +1390,21 @@ static void esp32_machine_class_init(ObjectClass *oc, void *data)
+@@ -946,6 +1402,21 @@ static void esp32_machine_class_init(ObjectClass *oc, void *data)
      mc->default_cpus = 2;
      mc->default_ram_size = 0;
      mc->fixup_ram_size = esp32_fixup_ram_size;
@@ -31506,10 +31612,10 @@ index 0000000..a972d7b
 +};
 diff --git a/include/hw/misc/esp_saradc.h b/include/hw/misc/esp_saradc.h
 new file mode 100644
-index 0000000..07397fe
+index 0000000..81d8be5
 --- /dev/null
 +++ b/include/hw/misc/esp_saradc.h
-@@ -0,0 +1,63 @@
+@@ -0,0 +1,66 @@
 +#pragma once
 +
 +#include "hw/sysbus.h"
@@ -31535,6 +31641,7 @@ index 0000000..07397fe
 +    uint16_t level;             /* a sine's lowest, a counter's next */
 +    uint16_t high;
 +    double hz;
++    bool millivolts;            /* `level` in mV, converted by the ESP32's attenuation */
 +} EspSaradcInput;
 +
 +/* The ESP32-C3's and the ESP32-C6's APB_SARADC, whose registers are alike. */
@@ -31544,6 +31651,8 @@ index 0000000..07397fe
 +    MemoryRegion iomem;
 +    MemoryRegion sens;          /* the S3's, which its firmware converts by */
 +    uint32_t sens_regs[0x200 / 4];
++    MemoryRegion syscon;        /* the ESP32's SYSCON SARADC_CTRL, its SAR2_MUX */
++    uint32_t syscon_saradc_ctrl;
 +    bool esp32;                 /* `sens` is the ESP32's SENS, set by the machine */
 +    double temperature;         /* what the die's thermometer reads, degrees C */
 +    /* A C6's thermometer, TSENS_CTRL: its clock's register (PCR's
