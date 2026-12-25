@@ -15,7 +15,7 @@ index 1b25e73..c57052a 100644
  config STM32F205_SOC
      bool
 diff --git a/hw/arm/b-l475e-iot01a.c b/hw/arm/b-l475e-iot01a.c
-index 5002a40..b7b6873 100644
+index 5002a40..1d13a7a 100644
 --- a/hw/arm/b-l475e-iot01a.c
 +++ b/hw/arm/b-l475e-iot01a.c
 @@ -24,12 +24,15 @@
@@ -76,7 +76,7 @@ index 5002a40..b7b6873 100644
      mc->desc = "B-L475E-IOT01A Discovery Kit (Cortex-M4)";
      mc->init = bl475e_init;
 +    stm32_boot0_property(oc);
-+    dwc2_otg_property(oc);
++    dwc2_otg_property(oc, "OTG_FS");
 +    object_class_property_add(oc, "hse", "uint32", bl475e_get_hse, bl475e_set_hse, NULL, NULL);
 +    object_class_property_set_description(oc, "hse", "the HSE crystal in Hz, 4 to 48 MHz; 0 for none fitted, "
 +                                          "as the board comes");
@@ -10906,10 +10906,10 @@ index 0000000..718ade0
 +type_init(cc1101_register_types)
 diff --git a/hw/misc/dwc2_otg.c b/hw/misc/dwc2_otg.c
 new file mode 100644
-index 0000000..4b8b7b7
+index 0000000..884bd7e
 --- /dev/null
 +++ b/hw/misc/dwc2_otg.c
-@@ -0,0 +1,1473 @@
+@@ -0,0 +1,1479 @@
 +/*
 + * dwc2_otg.c -- a Synopsys DWC2 USB OTG core in device mode, without DMA,
 + * for hull: the STM32L4's OTG_FS (RM0351 chapter 47) and the ESP32-S3's
@@ -11042,6 +11042,9 @@ index 0000000..4b8b7b7
 +    uint32_t *ahb2enr;
 +    unsigned eps, ram_words, tx_fifos;
 +    bool s3;
++    /* what its guest errors name it by, the chip's: "stm32-otg-fs" or
++     * "esp32s3-usb-otg", and the clock enable a gated access names */
++    const char *name, *clock_bit;
 +    /* an S3's: what of its PHY's, clock's and GPIO matrix's qemu does not keep */
 +    MemoryRegion s3_wrap, s3_rtc, s3_clk, s3_rst, s3_sel;
 +    uint32_t wrap, rtc_usb_conf, clk_en0, rst_en0, in_sel[4];
@@ -11099,7 +11102,7 @@ index 0000000..4b8b7b7
 +{
 +    if (!(s->faults_said & BIT_ULL(kind))) {
 +        s->faults_said |= BIT_ULL(kind);
-+        qemu_log_mask(LOG_GUEST_ERROR, "stm32-otg-fs: %s (%u)\n", what, a);
++        qemu_log_mask(LOG_GUEST_ERROR, "%s: %s (%u)\n", s->name, what, a);
 +    }
 +}
 +
@@ -11385,8 +11388,8 @@ index 0000000..4b8b7b7
 +    if (!clocked(s)) {
 +        if (!s->gated_said) {
 +            s->gated_said = true;
-+            qemu_log_mask(LOG_GUEST_ERROR, "stm32-otg-fs: read at 0x%" HWADDR_PRIx " with its clock off "
-+                          "(RCC_AHB2ENR.OTGFSEN): 0\n", off);
++            qemu_log_mask(LOG_GUEST_ERROR, "%s: read at 0x%" HWADDR_PRIx " with its clock off (%s): 0\n",
++                          s->name, off, s->clock_bit);
 +        }
 +        return 0;
 +    }
@@ -11529,8 +11532,8 @@ index 0000000..4b8b7b7
 +    if (!clocked(s)) {
 +        if (!s->gated_said) {
 +            s->gated_said = true;
-+            qemu_log_mask(LOG_GUEST_ERROR, "stm32-otg-fs: write at 0x%" HWADDR_PRIx " with its clock off "
-+                          "(RCC_AHB2ENR.OTGFSEN): lost\n", off);
++            qemu_log_mask(LOG_GUEST_ERROR, "%s: write at 0x%" HWADDR_PRIx " with its clock off (%s): lost\n",
++                          s->name, off, s->clock_bit);
 +        }
 +        return;
 +    }
@@ -12276,6 +12279,8 @@ index 0000000..4b8b7b7
 +    s->ram_words = ram_words;
 +    s->tx_fifos = tx_fifos;
 +    s->s3 = s3;
++    s->name = s3 ? "esp32s3-usb-otg" : "stm32-otg-fs";
++    s->clock_bit = s3 ? "SYSTEM_PERIP_CLK_EN0.USB_CLK_EN, out of PERIP_RST_EN0.USB_RST" : "RCC_AHB2ENR.OTGFSEN";
 +    s->sof = timer_new_ns(QEMU_CLOCK_VIRTUAL, sof_tick, s);
 +    s->op = timer_new_ns(QEMU_CLOCK_VIRTUAL, op_tick, s);
 +    memory_region_init_io(&s->mem, OBJECT(s), &otg_ops, s, "dwc2.otg", 0x40000);
@@ -12284,7 +12289,7 @@ index 0000000..4b8b7b7
 +        Chardev *chr = qemu_chr_find(host_name);
 +
 +        if (!chr) {
-+            error_report("usb-host: no chardev %s", host_name);
++            error_report("usb-host: no chardev %s for the %s", host_name, s->name);
 +            exit(1);
 +        }
 +        qemu_chr_fe_init(&s->host, chr, &error_fatal);
@@ -12376,12 +12381,13 @@ index 0000000..4b8b7b7
 +    host_name = *value ? g_strdup(value) : NULL;
 +}
 +
-+void dwc2_otg_property(ObjectClass *machine)
++void dwc2_otg_property(ObjectClass *machine, const char *core)
 +{
++    g_autofree char *description = g_strdup_printf("the chardev a scripted USB host on the %s's bus reads its "
++                                                   "lines from and answers on", core);
++
 +    object_class_property_add_str(machine, "usb-host", host_get, host_set);
-+    object_class_property_set_description(machine, "usb-host",
-+                                          "the chardev a scripted USB host on the OTG_FS's bus reads its "
-+                                          "lines from and answers on");
++    object_class_property_set_description(machine, "usb-host", description);
 +}
 diff --git a/hw/misc/esp32_ana.c b/hw/misc/esp32_ana.c
 new file mode 100644
@@ -27938,7 +27944,7 @@ index c3cf32e..f7ab183 100644
  
  static const TypeInfo esp32_info = {
 diff --git a/hw/xtensa/esp32s3.c b/hw/xtensa/esp32s3.c
-index 5a60acf..4d722fb 100644
+index 5a60acf..0b71f07 100644
 --- a/hw/xtensa/esp32s3.c
 +++ b/hw/xtensa/esp32s3.c
 @@ -9,6 +9,8 @@
@@ -28332,7 +28338,7 @@ index 5a60acf..4d722fb 100644
      mc->default_cpus = 2;
      mc->default_ram_size = 0;
      mc->fixup_ram_size = esp32s3_fixup_ram_size;
-+    dwc2_otg_property(oc);
++    dwc2_otg_property(oc, "USB OTG");
 +    object_class_property_add_str(oc, "lora", esp32s3_get_lora, esp32s3_set_lora);
 +    object_class_property_set_description(oc, "lora",
 +        "a chardev for a LoRa radio on SPI2, its air");
@@ -30633,10 +30639,10 @@ index 0000000..a708f0d
 +};
 diff --git a/include/hw/misc/dwc2_otg.h b/include/hw/misc/dwc2_otg.h
 new file mode 100644
-index 0000000..92058a7
+index 0000000..b39e8f3
 --- /dev/null
 +++ b/include/hw/misc/dwc2_otg.h
-@@ -0,0 +1,23 @@
+@@ -0,0 +1,24 @@
 +/*
 + * dwc2_otg.h -- a Synopsys DWC2 USB OTG core in device mode, for hull
 + * (hw/misc/dwc2_otg.c): the STM32L4's OTG_FS and the ESP32-S3's USB OTG,
@@ -30658,8 +30664,9 @@ index 0000000..92058a7
 +void esp32s3_otg_create(MemoryRegion *system, qemu_irq irq);
 +
 +/* The machine's property "usb-host": the chardev a scripted host on the
-+ * core's bus reads its lines from and answers on. */
-+void dwc2_otg_property(ObjectClass *machine);
++ * core's bus reads its lines from and answers on, its help naming the core
++ * as the chip does, `core` ("OTG_FS", "USB OTG"). */
++void dwc2_otg_property(ObjectClass *machine, const char *core);
 diff --git a/include/hw/misc/esp32_ana.h b/include/hw/misc/esp32_ana.h
 new file mode 100644
 index 0000000..47d4a6a
