@@ -81,117 +81,9 @@
 #include <SDL.h>
 
 #include "nes.h"
+#include "../play/request.h"
 #include "../play/serve.h"
-
-/* A request: its word and up to two arguments, each a word, a number or
- * a string (the string kept in place, unescaped -- only hex is sent). */
-typedef struct request {
-	char  word[32];
-	int   count;
-	char *arg[2];
-} request;
-
-static int parse(char *line, request *out)
-{
-	char *p = line;
-	int   n = 0;
-
-	memset(out, 0, sizeof *out);
-	while (isspace((unsigned char)*p))
-		p++;
-	if (*p++ != '(')
-		return -1;
-	while (*p && *p != ')') {
-		while (isspace((unsigned char)*p))
-			p++;
-		if (*p == ')' || !*p)
-			break;
-		char *start = p;
-		if (*p == '"') {
-			start = ++p;
-			while (*p && *p != '"')
-				p++;
-			if (*p != '"')
-				return -1;
-		} else {
-			while (*p && !isspace((unsigned char)*p) && *p != ')')
-				p++;
-		}
-		char end = *p;
-		*p = 0;
-		if (n == 0) {
-			if (strlen(start) >= sizeof out->word)
-				return -1;
-			strcpy(out->word, start);
-		} else if (n <= 2) {
-			out->arg[n - 1] = start;
-		} else {
-			return -1;
-		}
-		n++;
-		if (end == '"')
-			p++;
-		else if (end)
-			p++;
-		if (end == ')')
-			break;
-	}
-	out->count = n - 1;
-	return n > 0 ? 0 : -1;
-}
-
-static int number(const char *text, unsigned long long *out)
-{
-	char *end;
-
-	if (!text || !isdigit((unsigned char)*text))
-		return -1;
-	*out = strtoull(text, &end, 10);
-	return *end ? -1 : 0;
-}
-
-static void put_hex(const uint8_t *bytes, size_t length);
-
-static void hex(const char *name, const uint8_t *bytes, size_t length)
-{
-	printf("(%s ", name);
-	put_hex(bytes, length);
-	printf(")\n");
-}
-
-static int unhex(const char *text, uint8_t **out, size_t *length)
-{
-	size_t n = strlen(text);
-
-	if (n % 2)
-		return -1;
-	uint8_t *bytes = malloc(n / 2 + 1);
-	if (!bytes)
-		return -1;
-	for (size_t i = 0; i < n / 2; i++) {
-		int hi = isxdigit((unsigned char)text[2 * i]) ? 0 : -1;
-		int lo = isxdigit((unsigned char)text[2 * i + 1]) ? 0 : -1;
-		if (hi < 0 || lo < 0) {
-			free(bytes);
-			return -1;
-		}
-		char pair[3] = {text[2 * i], text[2 * i + 1], 0};
-		bytes[i] = (uint8_t)strtoul(pair, NULL, 16);
-	}
-	*out = bytes;
-	*length = n / 2;
-	return 0;
-}
-
-/* An error reply: the reason with its quotes and backslashes made safe. */
-static void put_text(const char *text);
-
-static void error(const char *why)
-{
-	printf("(error ");
-	put_text(why);
-	printf(")\n");
-}
+#include "../play/window.h"
 
 /* The reply to an advance: (ok N), or (refused "why" (cycles N)). */
 static void advanced(nes *m, int ran, const char *why)
@@ -201,7 +93,7 @@ static void advanced(nes *m, int ran, const char *why)
 		return;
 	}
 	printf("(refused ");
-	put_text(why);
+	play_put_text(why);
 	printf(" (cycles %llu))\n", (unsigned long long)nes_cycles(m));
 }
 
@@ -230,37 +122,14 @@ static void put_header(nes *m)
 	       h->chr_banks, h->prg_ram_bytes, h->mirroring, h->battery, h->trainer, h->nes2);
 }
 
-static void put_text(const char *text)
-{
-	putchar('"');
-	for (const char *p = text; *p; p++) {
-		if (*p == '"' || *p == '\\')
-			putchar('\\');
-		putchar(isprint((unsigned char)*p) ? *p : '?');
-	}
-	putchar('"');
-}
-
 static void put_pins(const nes_pins *pins)
 {
 	printf("(pins (ram-fill %d) (no-open-bus %d) (refuse-undocumented %d) (refuse-decimal %d)"
 	       " (no-frame-irq %d) (bus-conflicts %d) (note ", pins->ram_fill, pins->no_open_bus,
 	       pins->refuse_undocumented, pins->refuse_decimal, pins->no_frame_irq,
 	       pins->bus_conflicts);
-	put_text(pins->note);
+	play_put_text(pins->note);
 	printf("))");
-}
-
-static void put_hex(const uint8_t *bytes, size_t length)
-{
-	static const char digits[] = "0123456789abcdef";
-
-	putchar('"');
-	for (size_t i = 0; i < length; i++) {
-		putchar(digits[bytes[i] >> 4]);
-		putchar(digits[bytes[i] & 15]);
-	}
-	putchar('"');
 }
 
 static const char *kind_name(uint8_t kind)
@@ -273,41 +142,10 @@ static const char *kind_name(uint8_t kind)
 	}
 }
 
-static uint8_t *read_file(const char *path, size_t *length)
-{
-	FILE *f = fopen(path, "rb");
-	if (!f)
-		return NULL;
-	size_t cap = 1u << 16, n = 0;
-	uint8_t *data = malloc(cap);
-	while (data) {
-		size_t got = fread(data + n, 1, cap - n, f);
-		n += got;
-		if (n < cap)
-			break;
-		if (cap >= (64u << 20)) {      /* no NES image is this large */
-			free(data);
-			data = NULL;
-			break;
-		}
-		uint8_t *grown = realloc(data, cap * 2);
-		if (!grown) {
-			free(data);
-			data = NULL;
-			break;
-		}
-		data = grown;
-		cap *= 2;
-	}
-	fclose(f);
-	*length = n;
-	return data;
-}
-
 static const nes_pins *pins_got;
 
 /* One request answered; returns 1 to stop. */
-static int answer(nes *m, request *r)
+static int answer(nes *m, play_request *r)
 {
 	char why[256] = "";
 	unsigned long long a = 0, b = 0;
@@ -319,8 +157,8 @@ static int answer(nes *m, request *r)
 		int ran = r->word[0] == 's' ? nes_step(m, why, sizeof why) : nes_frame(m, why, sizeof why);
 		advanced(m, ran, why);
 	} else if (!strcmp(r->word, "run-to")) {
-		if (number(r->arg[0], &a) < 0)
-			return error("run-to wants a cycle"), 0;
+		if (play_number(r->arg[0], &a) < 0)
+			return play_error("run-to wants a cycle"), 0;
 		advanced(m, nes_run_to(m, a, why, sizeof why), why);
 	} else if (!strcmp(r->word, "frame-state")) {
 		printf("(frame-state (cycles %llu) (nmi %s) ", (unsigned long long)nes_cycles(m),
@@ -328,18 +166,18 @@ static int answer(nes *m, request *r)
 		put_cpu(m);
 		nes_cpu_ram(m, block);
 		printf(" (ram ");
-		put_hex(block, 2048);
+		play_put_hex(block, 2048);
 		nes_prg_ram(m, block);
 		printf(") (prg-ram ");
-		put_hex(block, 8192);
+		play_put_hex(block, 8192);
 		printf(") ");
 		put_ppu(m);
 		printf(" (mapper ");
-		put_hex(block, nes_mapper_regs(m, block, 64));
+		play_put_hex(block, nes_mapper_regs(m, block, 64));
 		printf("))\n");
 	} else if (!strcmp(r->word, "input")) {
-		if (number(r->arg[0], &a) < 0 || number(r->arg[1], &b) < 0 || a > 1 || b > 255)
-			return error("input wants a port 0-1 and buttons 0-255"), 0;
+		if (play_number(r->arg[0], &a) < 0 || play_number(r->arg[1], &b) < 0 || a > 1 || b > 255)
+			return play_error("input wants a port 0-1 and buttons 0-255"), 0;
 		nes_input(m, (unsigned)a, (uint8_t)b);
 		printf("(ok 0)\n");
 	} else if (!strcmp(r->word, "cpu")) {
@@ -350,36 +188,36 @@ static int answer(nes *m, request *r)
 		putchar('\n');
 	} else if (!strcmp(r->word, "ram")) {
 		nes_cpu_ram(m, block);
-		hex("ram", block, 2048);
+		play_hex_reply("ram", block, 2048);
 	} else if (!strcmp(r->word, "prg-ram")) {
 		nes_prg_ram(m, block);
-		hex("prg-ram", block, 8192);
+		play_hex_reply("prg-ram", block, 8192);
 	} else if (!strcmp(r->word, "palette")) {
 		nes_palette(m, block);
-		hex("palette", block, 32);
+		play_hex_reply("palette", block, 32);
 	} else if (!strcmp(r->word, "oam")) {
 		nes_oam(m, block);
-		hex("oam", block, 256);
+		play_hex_reply("oam", block, 256);
 	} else if (!strcmp(r->word, "chr-ram")) {
-		hex("chr-ram", block, nes_chr_ram(m, block, 8192));
+		play_hex_reply("chr-ram", block, nes_chr_ram(m, block, 8192));
 	} else if (!strcmp(r->word, "framebuffer")) {
 		nes_framebuffer(m, block);
-		hex("framebuffer", block, 256 * 240);
+		play_hex_reply("framebuffer", block, 256 * 240);
 	} else if (!strcmp(r->word, "nametables")) {
 		if (r->arg[0] && !strcmp(r->arg[0], "logical")) {
 			nes_nametables_logical(m, block);
-			hex("nametables", block, 4096);
+			play_hex_reply("nametables", block, 4096);
 		} else if (r->arg[0] && !strcmp(r->arg[0], "physical")) {
 			nes_nametables_physical(m, block);
-			hex("nametables", block, 2048);
+			play_hex_reply("nametables", block, 2048);
 		} else {
-			error("nametables wants logical or physical");
+			play_error("nametables wants logical or physical");
 		}
 	} else if (!strcmp(r->word, "mapper")) {
-		hex("mapper", block, nes_mapper_regs(m, block, 64));
+		play_hex_reply("mapper", block, nes_mapper_regs(m, block, 64));
 	} else if (!strcmp(r->word, "prg-bank")) {
-		if (number(r->arg[0], &a) < 0 || a > 0xffff)
-			return error("prg-bank wants an address 0-65535"), 0;
+		if (play_number(r->arg[0], &a) < 0 || a > 0xffff)
+			return play_error("prg-bank wants an address 0-65535"), 0;
 		unsigned bank = nes_prg_bank(m, (uint16_t)a);
 		if (bank == NES_NO_BANK)
 			printf("(prg-bank none)\n");
@@ -388,7 +226,7 @@ static int answer(nes *m, request *r)
 	} else if (!strcmp(r->word, "log")) {
 		int on = r->arg[0] && !strcmp(r->arg[0], "on");
 		if (!on && !(r->arg[0] && !strcmp(r->arg[0], "off")))
-			return error("log wants on or off"), 0;
+			return play_error("log wants on or off"), 0;
 		nes_log_accesses(m, on);
 		printf("(ok 0)\n");
 	} else if (!strcmp(r->word, "drain")) {
@@ -412,17 +250,17 @@ static int answer(nes *m, request *r)
 		size_t n = nes_state_size(m);
 		uint8_t *blob = malloc(n);
 		if (!blob)
-			return error("out of memory"), 0;
+			return play_error("out of memory"), 0;
 		nes_save(m, blob);
-		hex("state", blob, n);
+		play_hex_reply("state", blob, n);
 		free(blob);
 	} else if (!strcmp(r->word, "load")) {
 		uint8_t *blob;
 		size_t n;
-		if (!r->arg[0] || unhex(r->arg[0], &blob, &n) < 0)
-			return error("load wants a hex string"), 0;
+		if (!r->arg[0] || play_unhex(r->arg[0], &blob, &n) < 0)
+			return play_error("load wants a hex string"), 0;
 		if (nes_load(m, blob, n, why, sizeof why) < 0)
-			error(why);
+			play_error(why);
 		else
 			printf("(ok 0)\n");
 		free(blob);
@@ -438,16 +276,14 @@ static int answer(nes *m, request *r)
 		putchar('\n');
 	} else if (!strcmp(r->word, "version")) {
 		printf("(version ");
-		put_text(nes_version());
+		play_put_text(nes_version());
 		printf(")\n");
 	} else {
-		error("unknown request");
+		play_error("unknown request");
 	}
 	return 0;
 }
 
-/* The game on a window until it is closed or `frames` have run (0: no
- * limit); the last picture written to `screenshot` where given. */
 /*
  * A battery cartridge's save, when played: its save RAM kept in GAME.sav
  * beside GAME.nes, as emulators keep it, so a game saved in one run is
@@ -478,7 +314,7 @@ static void battery_open(nes *m, const char *rom, battery *b)
 	memcpy(b->path + n, ".sav", 5);
 
 	size_t got;
-	uint8_t *saved = read_file(b->path, &got);
+	uint8_t *saved = play_read_file(b->path, &got, (size_t)64 << 20);
 	if (!saved)
 		return;          /* none yet: the cartridge's RAM as it powered on */
 	if (got != b->length || nes_set_save_ram(m, saved, got) != 0) {
@@ -557,240 +393,73 @@ static void viewer_gone(void *context, int i)
 	viewers_held[i] = 0;
 }
 
-/* --- the machine's state in a file: hull snapshot's ----------------------- */
+/* --- played: play/window.h's machine ------------------------------------ */
 
-static nes *controlled;
+static battery *played_battery;
 
-/* Written whole by a rename: 0, or -1 with `why`. */
-static int write_state_file(nes *m, const char *path, char *why, size_t cap)
+static int machine_frame(void *machine, char *why, size_t cap)
 {
-	size_t   n = nes_state_size(m);
-	uint8_t *blob = malloc(n);
-	char     temporary[4400];
-	FILE    *f;
-	int      ok;
-
-	if (blob == NULL || strlen(path) > sizeof temporary - 5) {
-		snprintf(why, cap, blob == NULL ? "out of memory" : "the state's path is too long");
-		free(blob);
-		return -1;
-	}
-	nes_save(m, blob);
-	snprintf(temporary, sizeof temporary, "%s.new", path);
-	f  = fopen(temporary, "wb");
-	ok = f && fwrite(blob, 1, n, f) == n;
-	if (f && fclose(f) != 0)
-		ok = 0;
-	if (ok && rename(temporary, path) != 0)
-		ok = 0;
-	free(blob);
-	if (!ok) {
-		snprintf(why, cap, "%s cannot be written: %s", path, strerror(errno));
-		remove(temporary);
-		return -1;
-	}
-	fprintf(stderr, "hull-nes: the machine's state written to %s, %zu bytes\n", path, n);
-	return 0;
+	return nes_frame(machine, why, cap);
 }
 
-static int read_state_file(nes *m, const char *path, char *why, size_t cap)
+static void machine_picture(void *machine, uint32_t *out)
 {
-	size_t   n;
-	uint8_t *blob = read_file(path, &n);
-	char     refused[256];
-
-	if (!blob) {
-		snprintf(why, cap, "%s cannot be read: %s", path, strerror(errno));
-		return -1;
-	}
-	if (nes_load(m, blob, n, refused, sizeof refused) < 0) {
-		snprintf(why, cap, "%s is not a state of this machine's: %s", path, refused);
-		free(blob);
-		return -1;
-	}
-	free(blob);
-	fprintf(stderr, "hull-nes: the machine's state read from %s, %zu bytes\n", path, n);
-	return 0;
+	nes_picture(machine, out);
 }
 
-static void control_answer(void *context, const char *line, char *reply, size_t cap)
+/* Pad 1: the keyboard's -- the arrows, X for A, Z for B, Enter Start,
+ * Right Shift Select -- held with the viewers'. */
+static void machine_input(void *machine, const uint8_t *keys)
 {
-	char        path[4200];
-	char        why[4400];
-	const char *open = strchr(line, '"'), *close = open ? strchr(open + 1, '"') : NULL;
-	int         save = !strncmp(line, "(save-to ", 9), load = !strncmp(line, "(load-from ", 11);
-
-	(void)context;
-	if ((!save && !load) || !close || (size_t)(close - open - 1) >= sizeof path) {
-		snprintf(reply, cap, "(error \"the requests are (save-to \\\"PATH\\\") and (load-from \\\"PATH\\\")\")");
-		return;
-	}
-	snprintf(path, sizeof path, "%.*s", (int)(close - open - 1), open + 1);
-	if ((save ? write_state_file(controlled, path, why, sizeof why)
-	          : read_state_file(controlled, path, why, sizeof why)) == 0) {
-		snprintf(reply, cap, "(ok)");
-	} else {
-		for (char *q = why; *q; q++)
-			if (*q == '"' || *q == '\\')
-				*q = '\'';
-		snprintf(reply, cap, "(error \"%s\")", why);
-		fprintf(stderr, "hull-nes: %s\n", why);
-	}
+	uint8_t held = (uint8_t)((keys[SDL_SCANCODE_X] ? NES_A : 0) | (keys[SDL_SCANCODE_Z] ? NES_B : 0)
+	                         | (keys[SDL_SCANCODE_RSHIFT] ? NES_SELECT : 0)
+	                         | (keys[SDL_SCANCODE_RETURN] ? NES_START : 0)
+	                         | (keys[SDL_SCANCODE_UP] ? NES_UP : 0)
+	                         | (keys[SDL_SCANCODE_DOWN] ? NES_DOWN : 0)
+	                         | (keys[SDL_SCANCODE_LEFT] ? NES_LEFT : 0)
+	                         | (keys[SDL_SCANCODE_RIGHT] ? NES_RIGHT : 0));
+	nes_input_now(machine, 0, (uint8_t)(held | viewers_pad()));
 }
 
-static int play(nes *m, long frames, const char *screenshot, battery *save, const char *view,
-                const char *sound, const char *control)
+static void machine_audio(void *machine, int on)
 {
-	static play_control controls;
-	uint64_t            played = 0;
-
-	controlled = m;
-	play_control_open(&controls, "hull-nes", control);
-	static uint8_t rgb[FRAME_BYTES];
-	static play_view  views;
-	static play_sound sounds;
-
-	/* A socket that cannot be served costs the views, not the game. */
-	play_sound_open(&sounds, "hull-nes", sound, sound_header);
-	play_view_open(&views, "hull-nes", view, view_header, FRAME_BYTES);
-	views.input = viewer_input;
-	views.gone = viewer_gone;
-	static uint32_t picture[256 * 240];
-	static int16_t  samples[2 * 48000];
-	char why[256];
-
-	if (SDL_Init(SDL_INIT_VIDEO | SDL_INIT_EVENTS) != 0) {
-		fprintf(stderr, "hull-nes: no screen: %s\n", SDL_GetError());
-		return 1;
-	}
-	SDL_Window *window = SDL_CreateWindow("hull-nes", SDL_WINDOWPOS_UNDEFINED,
-	                                      SDL_WINDOWPOS_UNDEFINED, 256 * 3, 240 * 3,
-	                                      SDL_WINDOW_RESIZABLE);
-	SDL_Renderer *renderer = window ? SDL_CreateRenderer(window, -1, 0) : NULL;
-	SDL_Texture *texture = renderer ? SDL_CreateTexture(renderer, SDL_PIXELFORMAT_ARGB8888,
-	                                                    SDL_TEXTUREACCESS_STREAMING, 256, 240)
-	                                : NULL;
-	if (!texture) {
-		fprintf(stderr, "hull-nes: no window: %s\n", SDL_GetError());
-		SDL_Quit();
-		return 1;
-	}
-	SDL_RenderSetLogicalSize(renderer, 256, 240);
-	/* Run unseen, as under a viewer, the window is SDL's dummy: nothing is
-	 * drawn on it, which took half of each frame, and slept as a screen's
-	 * refresh would, with the frame's keys already read. */
-	const int seen = strcmp(SDL_GetCurrentVideoDriver(), "dummy") != 0;
-
-	/* Sound where a device opens, the core's 48 kHz stereo mix queued a
-	 * frame at a time; with none the game plays on silent. */
-	SDL_AudioDeviceID speaker = 0;
-	if (SDL_InitSubSystem(SDL_INIT_AUDIO) == 0) {
-		SDL_AudioSpec want, have;
-		SDL_zero(want);
-		want.freq = 48000;
-		want.format = AUDIO_S16SYS;
-		want.channels = 2;
-		want.samples = 1024;
-		speaker = SDL_OpenAudioDevice(NULL, 0, &want, &have, 0);
-	}
-	if (speaker || sounds.listener >= 0)
-		nes_audio(m, 1);
-	if (speaker) {
-		SDL_PauseAudioDevice(speaker, 0);
-	} else {
-		fprintf(stderr, "hull-nes: no sound: %s\n", SDL_GetError());
-	}
-
-	/* NTSC: 39,375,000 / 655,171 frames a second, about 60.0988. */
-	const double period = 655171.0 / 39375000.0;
-	double frequency = (double)SDL_GetPerformanceFrequency();
-	double next = (double)SDL_GetPerformanceCounter() / frequency;
-	int status = 0;
-	long count = 0;
-	for (int running = 1; running && (frames <= 0 || count < frames); count++) {
-		SDL_Event event;
-		while (SDL_PollEvent(&event))
-			if (event.type == SDL_QUIT)
-				running = 0;
-		const Uint8 *keys = SDL_GetKeyboardState(NULL);
-		uint8_t held = (uint8_t)((keys[SDL_SCANCODE_X] ? NES_A : 0) | (keys[SDL_SCANCODE_Z] ? NES_B : 0)
-		                         | (keys[SDL_SCANCODE_RSHIFT] ? NES_SELECT : 0)
-		                         | (keys[SDL_SCANCODE_RETURN] ? NES_START : 0)
-		                         | (keys[SDL_SCANCODE_UP] ? NES_UP : 0)
-		                         | (keys[SDL_SCANCODE_DOWN] ? NES_DOWN : 0)
-		                         | (keys[SDL_SCANCODE_LEFT] ? NES_LEFT : 0)
-		                         | (keys[SDL_SCANCODE_RIGHT] ? NES_RIGHT : 0));
-		nes_input_now(m, 0, (uint8_t)(held | viewers_pad()));
-		play_control_poll(&controls, control_answer, NULL);
-		if (nes_frame(m, why, sizeof why) < 0) {
-			fprintf(stderr, "hull-nes: the machine stopped: %s\n", why);
-			status = 1;
-			break;
-		}
-		nes_picture(m, picture);
-		played++;      /* the streams' clock: a picture and its sound share it */
-		if (views.listener >= 0) {
-			for (size_t i = 0; i < 256 * 240; i++) {
-				rgb[3 * i]     = (uint8_t)(picture[i] >> 16);
-				rgb[3 * i + 1] = (uint8_t)(picture[i] >> 8);
-				rgb[3 * i + 2] = (uint8_t)picture[i];
-			}
-			play_view_frame(&views, rgb, played);
-		}
-		if (count % 300 == 299)       /* about five seconds */
-			battery_write(m, save);
-		size_t n = 0;
-		if (speaker || sounds.listener >= 0) {
-			n = nes_audio_drain(m, samples, sizeof samples / sizeof samples[0]);
-			play_sound_frame(&sounds, samples, n, played);
-		}
-		if (speaker) {
-			/* Behind by more than a fifth of a second: drop, not lag. */
-			if (SDL_GetQueuedAudioSize(speaker) < 48000u * 4u / 5u)
-				SDL_QueueAudio(speaker, samples, (Uint32)(n * sizeof samples[0]));
-		}
-		if (seen) {
-			SDL_UpdateTexture(texture, NULL, picture, 256 * (int)sizeof picture[0]);
-			SDL_RenderClear(renderer);
-			SDL_RenderCopy(renderer, texture, NULL, NULL);
-			SDL_RenderPresent(renderer);
-		}
-		next += period;
-		double now = (double)SDL_GetPerformanceCounter() / frequency;
-		if (next > now)
-			play_view_wait(&views, next - now);
-		else if (now - next > 0.25)
-			next = now;      /* fallen behind: start the pacing again */
-	}
-	if (battery_write(m, save) != 0)
-		status = 1;
-	play_view_close(&views);
-	play_sound_close(&sounds);
-	play_control_close(&controls);
-	if (screenshot) {
-		FILE *f = fopen(screenshot, "wb");
-		if (!f) {
-			fprintf(stderr, "hull-nes: cannot write %s\n", screenshot);
-			status = 1;
-		} else {
-			fprintf(f, "P6\n256 240\n255\n");
-			for (size_t i = 0; i < 256 * 240; i++) {
-				fputc((int)(picture[i] >> 16 & 0xff), f);
-				fputc((int)(picture[i] >> 8 & 0xff), f);
-				fputc((int)(picture[i] & 0xff), f);
-			}
-			if (fclose(f) != 0)
-				status = 1;
-		}
-	}
-	if (speaker)
-		SDL_CloseAudioDevice(speaker);
-	SDL_DestroyTexture(texture);
-	SDL_DestroyRenderer(renderer);
-	SDL_DestroyWindow(window);
-	SDL_Quit();
-	return status;
+	nes_audio(machine, on);
 }
+
+static size_t machine_audio_drain(void *machine, int16_t *out, size_t cap)
+{
+	return nes_audio_drain(machine, out, cap);
+}
+
+static int machine_battery_write(void *machine)
+{
+	return battery_write(machine, played_battery);
+}
+
+static size_t machine_state_size(void *machine)
+{
+	return nes_state_size(machine);
+}
+
+static void machine_save(void *machine, void *blob)
+{
+	nes_save(machine, blob);
+}
+
+static int machine_load(void *machine, const void *blob, size_t length, char *why, size_t cap)
+{
+	return nes_load(machine, blob, length, why, cap);
+}
+
+/* NTSC: 39,375,000 / 655,171 frames a second, about 60.0988. */
+static play_machine played = {
+	.program = "hull-nes", .period = 655171.0 / 39375000.0, .width = 256, .height = 240, .scale = 3,
+	.view_header = view_header, .view_width = 256, .view_height = 240, .sound_header = sound_header,
+	.frame = machine_frame, .picture = machine_picture, .input = machine_input,
+	.view_input = viewer_input, .view_gone = viewer_gone, .audio = machine_audio,
+	.audio_drain = machine_audio_drain, .battery_write = machine_battery_write,
+	.state_size = machine_state_size, .save = machine_save, .load = machine_load,
+};
 
 static int usage(void)
 {
@@ -868,24 +537,25 @@ int main(int argc, char **argv)
 	if (i != argc - 1)
 		return usage();
 
-	uint8_t *rom = read_file(argv[i], &length);
+	uint8_t *rom = play_read_file(argv[i], &length, (size_t)64 << 20);
 	if (!rom) {
 		snprintf(why, sizeof why, "cannot read %s", argv[i]);
-		error(why);
+		play_error(why);
 		return 1;
 	}
 	nes *m = nes_new(rom, length, &want, &got, why, sizeof why);
 	free(rom);
 	if (!m) {
-		error(why);
+		play_error(why);
 		return 1;
 	}
 	if (window) {
 		static battery save;
+		played.machine = m;
 		battery_open(m, argv[i], &save);
 		/* A state to start from, hull stop --save's: loaded, then gone. */
 		if (resume) {
-			if (read_state_file(m, resume, why, sizeof why) != 0) {
+			if (play_read_state(&played, resume, why, sizeof why) != 0) {
 				fprintf(stderr, "hull-nes: the saved state cannot be resumed: %s; `hull snapshot "
 				        "delete FILE hull-saved` discards it\n", why);
 				nes_free(m);
@@ -897,14 +567,15 @@ int main(int argc, char **argv)
 			else
 				fprintf(stderr, "hull-nes: resumed from %s, which is spent\n", resume);
 		}
-		int status = play(m, frames, screenshot, &save, view, sound, control);
+		played_battery = &save;
+		int status = play_window(&played, frames, screenshot, view, sound, control);
 		free(save.path);
 		nes_free(m);
 		return status;
 	}
 	pins_got = &got;
 	printf("(ready (version ");
-	put_text(nes_version());
+	play_put_text(nes_version());
 	printf(") ");
 	put_header(m);
 	putchar(' ');
@@ -914,10 +585,11 @@ int main(int argc, char **argv)
 
 	char  *line = NULL;
 	size_t cap = 0;
-	request r;
+	play_request r;
 	while (getline(&line, &cap, stdin) > 0) {
-		if (parse(line, &r) < 0)
-			error("not a request");
+		/* hull-nes's requests take two arguments at most, none a list. */
+		if (play_parse(line, &r) < 0 || r.count > 2 || r.list[0] || r.list[1])
+			play_error("not a request");
 		else if (answer(m, &r))
 			break;
 		fflush(stdout);

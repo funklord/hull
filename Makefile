@@ -835,6 +835,11 @@ $(BUILD_DIR)/nes/nes.o: nes/nes.cpp VERSION | mesen-core
 	@mkdir -p '$(@D)'
 	$(MESEN_CXX) --std=c++17 -fPIC $(CPPFLAGS) -ffunction-sections -fdata-sections $(CFLAGS) -DHULL_VERSION='"$(VERSION)"' \
 		$(MESEN_INCLUDES) $(DEPFLAGS) -c -o $@ $<
+# mesen.cpp: the Mesen glue hull-nes and hull-snes share (nes/mesen.h).
+$(BUILD_DIR)/nes/mesen.o: nes/mesen.cpp | mesen-core
+	@mkdir -p '$(@D)'
+	$(MESEN_CXX) --std=c++17 -fPIC $(CPPFLAGS) -ffunction-sections -fdata-sections $(CFLAGS) \
+		$(MESEN_INCLUDES) $(DEPFLAGS) -c -o $@ $<
 
 $(BUILD_DIR)/oci/%.o: oci/%.c
 	@mkdir -p '$(@D)'
@@ -1408,7 +1413,16 @@ $(BUILD_DIR)/nes/main.o: nes/main.c
 $(BUILD_DIR)/play/serve.o: play/serve.c play/serve.h
 	@mkdir -p '$(@D)'
 	$(CC) $(CPPFLAGS) $(HOST_CFLAGS) $(WARNINGS) $(DEPFLAGS) -c -o $@ $<
-$(HULL_NES): $(BUILD_DIR)/nes/main.o $(BUILD_DIR)/nes/nes.o $(BUILD_DIR)/nes/ines.o $(BUILD_DIR)/play/serve.o | mesen-core
+# request.c and window.c: the stdio requests and the played window
+# hull-nes and hull-snes share (play/request.h, play/window.h).
+$(BUILD_DIR)/play/request.o: play/request.c play/request.h
+	@mkdir -p '$(@D)'
+	$(CC) $(CPPFLAGS) $(HOST_CFLAGS) $(WARNINGS) $(DEPFLAGS) -c -o $@ $<
+$(BUILD_DIR)/play/window.o: play/window.c play/window.h play/serve.h
+	@mkdir -p '$(@D)'
+	$(CC) $(CPPFLAGS) $(shell sdl2-config --cflags) $(HOST_CFLAGS) $(WARNINGS) $(DEPFLAGS) -c -o $@ $<
+PLAY_SHARED = $(BUILD_DIR)/play/serve.o $(BUILD_DIR)/play/request.o $(BUILD_DIR)/play/window.o
+$(HULL_NES): $(BUILD_DIR)/nes/main.o $(BUILD_DIR)/nes/nes.o $(BUILD_DIR)/nes/mesen.o $(BUILD_DIR)/nes/ines.o $(PLAY_SHARED) | mesen-core
 	$(MESEN_CXX) $(HOST_CFLAGS) $(LDFLAGS) -o $@ $^ -Wl,-rpath,'$$ORIGIN' -L'$(MESEN_LIBDIR)' -l:MesenCore.so \
 		$(HULL_NES_RPATH_FLAG) $(shell sdl2-config --libs) -pthread
 
@@ -1538,10 +1552,10 @@ install-apple2: $(HULL_APPLE2)
 	ln -sf '$(HULL_LIBEXEC)/hull-apple2' '$(DESTDIR)$(PREFIX)/bin/hull-apple2'
 	install -D -m 0644 packaging/hull-apple2.1 '$(DESTDIR)$(PREFIX)/share/man/man1/hull-apple2.1'
 
-$(BUILD_DIR)/test/nes_conformance_test: $(BUILD_DIR)/test/nes_conformance_test.o $(BUILD_DIR)/nes/nes.o $(BUILD_DIR)/nes/ines.o | mesen-core
+$(BUILD_DIR)/test/nes_conformance_test: $(BUILD_DIR)/test/nes_conformance_test.o $(BUILD_DIR)/nes/nes.o $(BUILD_DIR)/nes/mesen.o $(BUILD_DIR)/nes/ines.o | mesen-core
 	$(MESEN_CXX) $(HOST_CFLAGS) -o $@ $^ $(MESEN_LINK) -pthread
 
-$(BUILD_DIR)/test/nes_test: $(BUILD_DIR)/test/nes_test.o $(BUILD_DIR)/nes/nes.o $(BUILD_DIR)/nes/ines.o $(BUILD_DIR)/play/serve.o | mesen-core
+$(BUILD_DIR)/test/nes_test: $(BUILD_DIR)/test/nes_test.o $(BUILD_DIR)/nes/nes.o $(BUILD_DIR)/nes/mesen.o $(BUILD_DIR)/nes/ines.o $(BUILD_DIR)/play/serve.o | mesen-core
 	$(MESEN_CXX) $(HOST_CFLAGS) -o $@ $^ $(MESEN_LINK) -pthread
 
 $(BUILD_DIR)/test/iso_test: $(TEST_ISO_OBJS) $(BUILD_DIR)/engine/iso.o $(GEN_DIR)/disc.o \

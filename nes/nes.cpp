@@ -35,7 +35,6 @@
 #include "Shared/Audio/SoundMixer.h"
 #include "Shared/MemoryOperationType.h"
 #include "Utilities/VirtualFile.h"
-#include "Utilities/FolderUtilities.h"
 
 #include <cstdio>
 #include <cstring>
@@ -43,8 +42,9 @@
 #include <sstream>
 #include <vector>
 #include <algorithm>
-#include <ftw.h>
 #include <unistd.h>
+
+#include "mesen.h"
 
 extern "C" {
 #include "nes.h"
@@ -79,26 +79,6 @@ struct pads : IInputProvider {
 	}
 };
 
-/* The core's mix, as Mesen hands it to an audio device once a frame:
- * kept for nes_audio_drain, a second at most. */
-struct sound : IAudioDevice {
-	std::vector<int16_t> samples;
-
-	void PlayBuffer(int16_t *buffer, uint32_t count, uint32_t, bool stereo) override
-	{
-		size_t n = stereo ? (size_t)count * 2u : (size_t)count;
-		samples.insert(samples.end(), buffer, buffer + n);
-		if (samples.size() > 2u * 48000u)
-			samples.erase(samples.begin(), samples.end() - 2 * 48000);
-	}
-	void Stop() override {}
-	void Pause() override {}
-	void ProcessEndOfFrame() override {}
-	string GetAvailableDevices() override { return ""; }
-	void SetAudioDevice(string) override {}
-	AudioStatistics GetStatistics() override { return {}; }
-};
-
 /* The logs are bounded: a log left on and never drained stops growing at
  * this many entries rather than taking the machine's memory. */
 enum { LOG_CAP = 1 << 22, APU_CAP = 1 << 20 };
@@ -113,7 +93,7 @@ struct nes {
 	nes_pins    pins;
 	uint64_t    dropped = 0;       /* accesses the full log could not take */
 	pads        input;
-	sound       audio;
+	hull_mesen_sound audio;
 	bool        audio_on = false;
 	bool        logging = false;
 	uint16_t    instruction_pc = 0;
@@ -176,43 +156,6 @@ static void say(char *why, size_t cap, const char *text)
 		snprintf(why, cap, "%s", text);
 }
 
-/*
- * Mesen keeps a home folder (recent games, the debugger's CDL, battery
- * saves) and will not load a ROM without one. A battery save left there
- * by an earlier run would be loaded into PRG RAM and break the pinned
- * power-on state, so the process gets a fresh one of its own, made by
- * mkdtemp and removed at exit -- this directory and nothing else.
- */
-static char home[64];
-
-static int remove_entry(const char *path, const struct stat *, int, struct FTW *)
-{
-	return remove(path);
-}
-
-static void remove_home(void)
-{
-	if (home[0])
-		nftw(home, remove_entry, 16, FTW_DEPTH | FTW_PHYS);
-}
-
-static int make_home(char *why, size_t cap)
-{
-	if (home[0])
-		return 0;
-	const char *base = getenv("TMPDIR");
-	snprintf(home, sizeof home, "%s/hull-nes.XXXXXX",
-	         base && *base && strlen(base) < 40 ? base : "/tmp");
-	if (!mkdtemp(home)) {
-		home[0] = 0;
-		say(why, cap, "cannot make the core's home folder");
-		return -1;
-	}
-	atexit(remove_home);
-	FolderUtilities::SetHomeFolder(home);
-	return 0;
-}
-
 extern "C" void nes_pins_default(nes_pins *out)
 {
 	memset(out, 0, sizeof *out);
@@ -264,7 +207,7 @@ extern "C" nes *nes_new(const uint8_t *rom, size_t length, const nes_pins *want,
 	}
 	if (nes_ines_parse(rom, length, &header, why, cap) < 0)
 		return nullptr;
-	if (make_home(why, cap) < 0)
+	if (hull_mesen_home("hull-nes", why, cap) < 0)
 		return nullptr;
 
 	std::vector<uint8_t> image(rom, rom + length);
@@ -816,9 +759,5 @@ extern "C" void nes_audio(nes *machine, int on)
 
 extern "C" size_t nes_audio_drain(nes *machine, int16_t *out, size_t cap)
 {
-	std::vector<int16_t> &samples = machine->audio.samples;
-	size_t n = std::min(cap, samples.size());
-	std::copy(samples.begin(), samples.begin() + (long)n, out);
-	samples.erase(samples.begin(), samples.begin() + (long)n);
-	return n;
+	return machine->audio.drain(out, cap);
 }
