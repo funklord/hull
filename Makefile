@@ -2164,16 +2164,38 @@ check-fuzz: $(FUZZ_DIR)/json_fuzz $(FUZZ_DIR)/unpack_fuzz $(FUZZ_DIR)/media_fuzz
 check-root: $(HULL) $(AGENT_BIN) $(PROBE) $(ROOT_BIN)
 	BUILD_DIR='$(BUILD_DIR)' sh test/rootvm_test.sh '$(HULL)' '$(ROOT_BIN)' '$(PROBE)'
 
+# test/board/idf_sta, ESP-IDF's station for check-air's WPA3 and OWE cases
+# (SAE by hash-to-element, which MicroPython cannot ask for): built where
+# ESP-IDF 5.2.2 and its tools are in the user's cache (ESP_IDF and
+# ESP_IDF_TOOLS), and skipped by the test, said, where they are not. Its
+# build and sdkconfig in $(BUILD_DIR)/idf-sta, nothing in the source tree.
+ESP_IDF       ?= $(HOME)/.cache/hull/esp-idf-5.2.2
+ESP_IDF_TOOLS ?= $(HOME)/.cache/hull/espressif
+IDF_STA        = $(BUILD_DIR)/test/board-fw/idf-sta.flash
+$(IDF_STA): test/board/idf_sta/CMakeLists.txt test/board/idf_sta/main/CMakeLists.txt \
+            test/board/idf_sta/main/idf_sta.c test/board/idf_sta/sdkconfig.defaults
+	@mkdir -p '$(BUILD_DIR)/idf-sta' '$(@D)'
+	bash -c 'export IDF_TOOLS_PATH="$(ESP_IDF_TOOLS)" IDF_COMPONENT_MANAGER=0 && \
+		. "$(ESP_IDF)/export.sh" > /dev/null && \
+		idf.py -C test/board/idf_sta -B "$(abspath $(BUILD_DIR))/idf-sta" \
+			-DSDKCONFIG="$(abspath $(BUILD_DIR))/idf-sta/sdkconfig" -DIDF_TARGET=esp32 reconfigure > /dev/null && \
+		ninja -C "$(BUILD_DIR)/idf-sta" -j $(ESP_QEMU_JOBS) all && \
+		cd "$(BUILD_DIR)/idf-sta" && esptool.py --chip esp32 merge_bin -o "$(abspath $@)" --fill-flash-size 4MB @flash_args'
+
 # A roam between access points on an air of the core's: three vms, two
 # hostapd and a wpa_supplicant, their signals moved (project.md section 8).
 # Then an ESP32 board's WiFi on an air, where make esp-qemu-lora has built
 # its qemu (HULL_ESP_LORA_QEMU names another): joining a vm's access point
-# and walked to a second. Both run whatever the first's result, and either
-# failing fails the target.
-check-air: $(HULL) $(AGENT_BIN)
+# and walked to a second; then WPA3 (test/air_wpa3_test.sh): SAE with PMF,
+# forged deauthentications, OWE and transition mode. Each runs whatever the
+# others' results, and any failing fails the target.
+check-air: $(HULL) $(AGENT_BIN) $(if $(wildcard $(ESP_IDF)/export.sh),$(IDF_STA))
 	BUILD_DIR='$(BUILD_DIR)' sh test/air_test.sh '$(HULL)'; first=$$?; \
 		HULL_ESP_LORA_QEMU='$(or $(HULL_ESP_LORA_QEMU),$(if $(wildcard $(ESP_QEMU_LORA)),$(abspath $(ESP_QEMU_LORA))))' \
-		BUILD_DIR='$(BUILD_DIR)' sh test/air_board_test.sh '$(HULL)' && [ $$first -eq 0 ]
+		BUILD_DIR='$(BUILD_DIR)' sh test/air_board_test.sh '$(HULL)'; second=$$?; \
+		HULL_ESP_LORA_QEMU='$(or $(HULL_ESP_LORA_QEMU),$(if $(wildcard $(ESP_QEMU_LORA)),$(abspath $(ESP_QEMU_LORA))))' \
+		HULL_IDF_STA='$(if $(wildcard $(ESP_IDF)/export.sh),$(abspath $(IDF_STA)))' \
+		BUILD_DIR='$(BUILD_DIR)' sh test/air_wpa3_test.sh '$(HULL)' && [ $$first -eq 0 ] && [ $$second -eq 0 ]
 
 # A vm's GNSS receiver, NMEA on a serial port from its place on an air
 # (project.md section 8.2).

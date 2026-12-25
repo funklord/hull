@@ -142,12 +142,14 @@ them has:
   LoRa and nRF24L01+ boards on an air are placed the same way, and an ESP32's
   or a C3's WiFi joins one, `(tuning (pc (wifi (air "house"))))`: its
   firmware's station among the vms' radios, joining the access points
-  they run, open or WPA2: its MAC's CCMP is modelled with the keys its
-  driver installs, so hostapd, a capture and Wireshark see real 802.11
-  encryption. Each frame takes air time by its rate, and a
-  channel carries one at a time, taking turns among the stations
-  waiting, so the stations of one access point share what it carries
-  equally and one on another channel does not; `hull air
+  they run, open, WPA2, WPA3 (SAE, hash-to-element, management frames
+  protected), transition or OWE: its MAC's CCMP is modelled with the keys
+  its driver installs, so hostapd, a capture and Wireshark see real 802.11
+  encryption, and a deauthentication forged without the keys is ignored.
+  Each frame takes air time by its rate, and a channel carries one at a
+  time, taking turns among the stations waiting, so the stations of one
+  access point share what it carries equally and one on another channel
+  does not; `hull air
   house channels` shows how busy each channel was.
 - **Bluetooth LE between machines.** `(bluetooth (air "house"))` gives a
   vm an LE controller, `hci0`, on that air: BlueZ's own tools in the
