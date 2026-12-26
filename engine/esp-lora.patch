@@ -7860,7 +7860,7 @@ index fe5fc48..5028246 100644
  
  static const TypeInfo esp32h2_gdma_info = {
 diff --git a/hw/dma/esp_gdma.c b/hw/dma/esp_gdma.c
-index 5b778dd..13da8af 100644
+index 5b778dd..8ac9fab 100644
 --- a/hw/dma/esp_gdma.c
 +++ b/hw/dma/esp_gdma.c
 @@ -148,6 +148,9 @@ static void esp_gdma_reset_fifo(DmaConfigState* s)
@@ -8012,7 +8012,17 @@ index 5b778dd..13da8af 100644
              /* Check if any of the previous two bits has just been enabled */
              if ((value & start_mask) || (value & restart_mask))
              {
-@@ -918,7 +1005,13 @@ uint64_t esp_gdma_read_chan_register(ESPGdmaState* state, uint32_t dir, uint32_t
+@@ -903,6 +990,9 @@ uint64_t esp_gdma_read_chan_register(ESPGdmaState* state, uint32_t dir, uint32_t
+ {
+     ESPGdmaClass *class = ESP_GDMA_GET_CLASS(state);
+     assert(state != NULL && chan < class->m_channel_count && dir < ESP_GDMA_CONF_COUNT);
++    if (state->observed != NULL) {
++        state->observed(state->observed_opaque, dir, chan);
++    }
+     /* In theory, we can simply cast the DmaConfigState structure into a `uint32_t` array, but let's make
+      * it modular and not bound to any hardware representation. */
+     const DmaConfigState* s = &state->ch_conf[dir][chan];
+@@ -918,7 +1008,13 @@ uint64_t esp_gdma_read_chan_register(ESPGdmaState* state, uint32_t dir, uint32_t
          case GDMA_CONF1_REG:            return s->conf1;
          case GDMA_FIFO_ST_REG:          return s->status;
          case GDMA_POP_REG:              return s->push_pop;
@@ -21730,10 +21740,10 @@ index 0000000..5322b34
 +type_init(esp8266_wifi_register_types)
 diff --git a/hw/misc/esp_saradc.c b/hw/misc/esp_saradc.c
 new file mode 100644
-index 0000000..1c406c2
+index 0000000..0c74e2b
 --- /dev/null
 +++ b/hw/misc/esp_saradc.c
-@@ -0,0 +1,829 @@
+@@ -0,0 +1,858 @@
 +/*
 + * The SAR ADC of the ESP32-C3, C6 and S3, as its one-time conversions
 + * go: started, done at once, its value read. ESP-IDF calibrates it as an
@@ -21956,10 +21966,14 @@ index 0000000..1c406c2
 +    const uint32_t entries = FIELD_EX32(s->regs[R_SARADC_CTRL], SARADC_CTRL, PATTERN_LEN) + 1;
 +    uint32_t chan;
 +
++    if (s->settling) {
++        return;
++    }
 +    if (!esp_saradc_runs(s)) {
 +        timer_del(s->timer);
 +        return;
 +    }
++    s->settling = true;
 +    while (esp_saradc_when(s, s->converted + 1) <= now) {
 +        const int64_t at = esp_saradc_when(s, s->converted + 1);
 +        const uint32_t entry = s->regs[s->pattern < 4 ? R_SARADC_PATTERN1 : R_SARADC_PATTERN2] >>
@@ -22002,11 +22016,36 @@ index 0000000..1c406c2
 +    } else {
 +        timer_del(s->timer);
 +    }
++    s->settling = false;
 +}
 +
 +static void esp_saradc_due(void *opaque)
 +{
 +    esp_saradc_settle(opaque);
++}
++
++/* Without -icount the timer is run by the main loop, which a guest polling on
++ * a loaded host, its threads on one core, kept from it: blocks came 10 ms and
++ * more late, and a 40 ms ring ran short in each of ten runs. So whatever
++ * reads its channel, or the time, first has the frames due by now. */
++void esp_saradc_dma_observed(void *opaque, uint32_t dir, uint32_t chan)
++{
++    EspSaradcState *s = ESP_SARADC(opaque);
++    uint32_t ours;
++
++    if (dir == ESP_GDMA_IN_IDX && esp_saradc_runs(s) &&
++        esp_gdma_get_channel_periph(s->gdma, GDMA_ADC, ESP_GDMA_IN_IDX, &ours) && ours == chan) {
++        esp_saradc_settle(s);
++    }
++}
++
++void esp_saradc_time_observed(void *opaque)
++{
++    EspSaradcState *s = ESP_SARADC(opaque);
++
++    if (esp_saradc_runs(s)) {
++        esp_saradc_settle(s);
++    }
 +}
 +
 +/* A register of the controller's written: what was due before it is as it
@@ -28341,7 +28380,7 @@ index a3346cf..6e5f4d3 100644
      s->levels = 0;
      for (int i = 0 ; i < ESP32C3_SYSTEM_CPU_INTR_COUNT; i++) {
 diff --git a/hw/riscv/esp32c6.c b/hw/riscv/esp32c6.c
-index d6b493b..27dcd0c 100644
+index d6b493b..0814f02 100644
 --- a/hw/riscv/esp32c6.c
 +++ b/hw/riscv/esp32c6.c
 @@ -8,6 +8,7 @@
@@ -28502,7 +28541,7 @@ index d6b493b..27dcd0c 100644
      }
  
      /* SPI0 MEM controller (MMU, timing calibration) */
-@@ -427,9 +492,34 @@ static void esp32c6_machine_init(MachineState *machine)
+@@ -427,9 +492,38 @@ static void esp32c6_machine_init(MachineState *machine)
              ms->spi_mem.flash_blk = blk;
          }
          ms->spi_mem.dcache_mr = &ms->cache.cache;
@@ -28532,12 +28571,16 @@ index d6b493b..27dcd0c 100644
 +        ESP_SARADC(saradc)->tsens_range = &ms->i2c_ana_mst.regs[0x69][6];
 +        ESP_SARADC(saradc)->ana_sar = ms->i2c_ana_mst.regs[0x69];
 +        sysbus_realize_and_unref(SYS_BUS_DEVICE(saradc), &error_fatal);
++        ESP_GDMA(&ms->gdma)->observed = esp_saradc_dma_observed;
++        ESP_GDMA(&ms->gdma)->observed_opaque = saradc;
++        ESP_SYSTIMER(&ms->systimer)->observed = esp_saradc_time_observed;
++        ESP_SYSTIMER(&ms->systimer)->observed_opaque = saradc;
 +        memory_region_add_subregion_overlap(sys_mem, 0x6000e000,
 +                                            sysbus_mmio_get_region(SYS_BUS_DEVICE(saradc), 0), 0);
      }
  
      /* I2C Analog Master */
-@@ -453,6 +543,63 @@ static void esp32c6_machine_init(MachineState *machine)
+@@ -453,6 +547,63 @@ static void esp32c6_machine_init(MachineState *machine)
          }
      }
  
@@ -28601,7 +28644,7 @@ index d6b493b..27dcd0c 100644
      /* SHA */
      {
          ms->sha.parent.parent.gdma = ESP_GDMA(&ms->gdma);
-@@ -494,6 +641,8 @@ static void esp32c6_machine_init(MachineState *machine)
+@@ -494,6 +645,8 @@ static void esp32c6_machine_init(MachineState *machine)
      /* MODEM_LPCON (modem clock control) */
      {
          sysbus_realize(SYS_BUS_DEVICE(&ms->modem), &error_fatal);
@@ -28610,7 +28653,7 @@ index d6b493b..27dcd0c 100644
          MemoryRegion *mr = sysbus_mmio_get_region(SYS_BUS_DEVICE(&ms->modem), 0);
          memory_region_add_subregion_overlap(sys_mem, ESP32C6_MODEM_BASE, mr, 0);
      }
-@@ -552,6 +701,9 @@ static void esp32c6_machine_init(MachineState *machine)
+@@ -552,6 +705,9 @@ static void esp32c6_machine_init(MachineState *machine)
      /* Catch-all for the entire peripheral address space (priority -1000).
       * Specific devices mapped above at priority 0 take precedence. */
      create_unimplemented_device("esp32c6.peripherals", ESP32C6_IO_START_ADDR, 0x100000);
@@ -29388,7 +29431,7 @@ index 3746093..62c59ad 100644
  
  static const TypeInfo esp32s3_timg_info = {
 diff --git a/hw/timer/esp_systimer.c b/hw/timer/esp_systimer.c
-index 11b2db5..c1779dd 100644
+index 11b2db5..e586246 100644
 --- a/hw/timer/esp_systimer.c
 +++ b/hw/timer/esp_systimer.c
 @@ -37,12 +37,18 @@
@@ -29412,7 +29455,17 @@ index 11b2db5..c1779dd 100644
      counter->base = now;
  }
  
-@@ -581,6 +587,40 @@ static void esp_systimer_write(void *opaque, hwaddr addr,
+@@ -203,6 +209,9 @@ static uint64_t esp_systimer_read(void *opaque, hwaddr addr, unsigned int size)
+     ESPSysTimerState *s = ESP_SYSTIMER(opaque);
+     uint64_t r = 0;
+ 
++    if (s->observed != NULL && (addr == A_SYSTIMER_UNIT0_VALUE_LO || addr == A_SYSTIMER_UNIT1_VALUE_LO)) {
++        s->observed(s->observed_opaque);
++    }
+     switch (addr) {
+         case A_SYSTIMER_CONF:
+             r = s->conf;
+@@ -581,6 +590,40 @@ static void esp_systimer_write(void *opaque, hwaddr addr,
  }
  
  
@@ -29453,7 +29506,7 @@ index 11b2db5..c1779dd 100644
  static void esp_systimer_cb(void* opaque)
  {
      ESPSysTimerComp* comparator = (ESPSysTimerComp*) opaque;
-@@ -621,6 +661,28 @@ static void esp_systimer_reset_hold(Object *obj, ResetType type)
+@@ -621,6 +664,28 @@ static void esp_systimer_reset_hold(Object *obj, ResetType type)
          comp->irq = irq;
          comp->systimer = s;
      }
@@ -32970,7 +33023,7 @@ index 7960355..99c09d4 100644
 +#define DMA_INT_BY_DIR_END          (0x5c)
 +REG32(DMA_BY_DIR_MISC_CONF, 0x064)
 diff --git a/include/hw/dma/esp_gdma.h b/include/hw/dma/esp_gdma.h
-index 406711d..5421441 100644
+index 406711d..e9890a2 100644
 --- a/include/hw/dma/esp_gdma.h
 +++ b/include/hw/dma/esp_gdma.h
 @@ -107,6 +107,10 @@ typedef struct {
@@ -32984,7 +33037,7 @@ index 406711d..5421441 100644
      /* Interrupt related registers */
      DmaIntState int_state;
  } DmaConfigState;
-@@ -121,6 +125,12 @@ typedef struct ESPGdmaState {
+@@ -121,6 +125,16 @@ typedef struct ESPGdmaState {
      /* Keep a pointer to the SoC DRAM */
      MemoryRegion* soc_mr;
      AddressSpace dma_as;
@@ -32994,10 +33047,14 @@ index 406711d..5421441 100644
 +    bool (*allows)(void *opaque, uint32_t peripheral, uint32_t addr, uint32_t length, bool write);
 +    void *allows_opaque;
 +    uint32_t master;
++    /* Told before a channel's register is read, so that a peripheral feeding
++     * it by virtual time hands over what is due by now first; NULL for none. */
++    void (*observed)(void *opaque, uint32_t dir, uint32_t chan);
++    void *observed_opaque;
  } ESPGdmaState;
  
  
-@@ -165,6 +175,16 @@ bool esp_gdma_get_channel_periph(ESPGdmaState *s, GdmaPeripheral periph, int dir
+@@ -165,6 +179,16 @@ bool esp_gdma_get_channel_periph(ESPGdmaState *s, GdmaPeripheral periph, int dir
  bool esp_gdma_read_channel(ESPGdmaState *s, uint32_t chan, uint8_t* buffer, uint32_t size);
  bool esp_gdma_write_channel(ESPGdmaState *s, uint32_t chan, uint8_t* buffer, uint32_t size);
  
@@ -34115,10 +34172,10 @@ index 0000000..a972d7b
 +};
 diff --git a/include/hw/misc/esp_saradc.h b/include/hw/misc/esp_saradc.h
 new file mode 100644
-index 0000000..6d7f200
+index 0000000..f04eda0
 --- /dev/null
 +++ b/include/hw/misc/esp_saradc.h
-@@ -0,0 +1,67 @@
+@@ -0,0 +1,74 @@
 +#pragma once
 +
 +#include "hw/sysbus.h"
@@ -34185,7 +34242,14 @@ index 0000000..6d7f200
 +    uint32_t pattern;           /* the pattern's entry next converted */
 +    uint32_t *frame;            /* conversions not given to the DMA yet */
 +    uint32_t framed;
++    bool settling;
 +};
++
++/* What is due by now given to the DMA, for the GDMA's and the systimer's
++ * observed: a program polling either sees the blocks its time says are made,
++ * where the timer that makes them runs late. */
++void esp_saradc_dma_observed(void *opaque, uint32_t dir, uint32_t chan);
++void esp_saradc_time_observed(void *opaque);
 diff --git a/include/hw/misc/lora_air.h b/include/hw/misc/lora_air.h
 new file mode 100644
 index 0000000..8cca23b
@@ -34466,7 +34530,7 @@ index dbf554a..fd0480f 100644
  #define ESP32_TIMG_WDT_SYS_RESET_GPIO   "mwdt-sys-reset"
  
 diff --git a/include/hw/timer/esp_systimer.h b/include/hw/timer/esp_systimer.h
-index d8e2955..ed11ab1 100644
+index d8e2955..65da553 100644
 --- a/include/hw/timer/esp_systimer.h
 +++ b/include/hw/timer/esp_systimer.h
 @@ -10,6 +10,7 @@
@@ -34488,7 +34552,7 @@ index d8e2955..ed11ab1 100644
  } ESPSysTimerCounter;
  
  
-@@ -113,8 +118,16 @@ struct ESPSysTimerState {
+@@ -113,8 +118,20 @@ struct ESPSysTimerState {
      uint32_t conf;
      ESPSysTimerCounter counter[ESP_SYSTIMER_COUNTER_COUNT];
      ESPSysTimerComp comparators[ESP_SYSTIMER_COMP_COUNT];
@@ -34496,6 +34560,10 @@ index d8e2955..ed11ab1 100644
 +    /* The next reset is the CPU's alone (a CPU reset of the TRM's), which
 +     * leaves the counters counting; any other clears them. */
 +    bool cpu_reset_only;
++    /* Told before a counter's value is read, as the GDMA's observed; NULL
++     * for none. */
++    void (*observed)(void *opaque);
++    void *observed_opaque;
  };
  
 +/* Light sleep: its counters stand still, as their clock, the crystal, is
