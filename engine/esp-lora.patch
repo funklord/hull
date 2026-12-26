@@ -13477,6 +13477,54 @@ index 0000000..2b8dbd3
 +bool esp32_ccmp_guest_receives(uint8_t *frame, size_t n);
 +
 +#endif
+diff --git a/hw/misc/esp32_dport.c b/hw/misc/esp32_dport.c
+index 1bb2435..088052f 100644
+--- a/hw/misc/esp32_dport.c
++++ b/hw/misc/esp32_dport.c
+@@ -235,6 +235,34 @@ static const MemoryRegionOps esp32_dport_ops = {
+     .endianness = DEVICE_LITTLE_ENDIAN,
+ };
+ 
++/* A page of an encrypted flash decrypted into the cache, or what the last
++ * decryption of the same flash by the same key made. The ROM flushes the
++ * cache at every read of the flash it boots from, 1792 times as an encrypted
++ * MicroPython started, and decrypting 64 kB each time took 1.8 s of the
++ * host's: past the 650 ms the flash-boot watchdog gives a boot without
++ * -icount, so that it never started. */
++static void esp32_cache_decrypt(Esp32CacheRegionState *crs, int page, Esp32FlashEncryptionState *flash_enc,
++                                uint32_t phys_addr, uint32_t *cache_page)
++{
++    struct Esp32CacheMemo *m = &crs->memo[page];
++
++    if (m->raw != NULL && m->phys_addr == phys_addr &&
++        memcmp(m->key, flash_enc->efuse_key, sizeof(m->key)) == 0 &&
++        memcmp(m->raw, cache_page, ESP32_CACHE_PAGE_SIZE) == 0) {
++        memcpy(cache_page, m->plain, ESP32_CACHE_PAGE_SIZE);
++        return;
++    }
++    if (m->raw == NULL) {
++        m->raw = g_malloc(ESP32_CACHE_PAGE_SIZE);
++        m->plain = g_malloc(ESP32_CACHE_PAGE_SIZE);
++    }
++    memcpy(m->raw, cache_page, ESP32_CACHE_PAGE_SIZE);
++    esp32_flash_decrypt_inplace(flash_enc, phys_addr, cache_page, ESP32_CACHE_PAGE_SIZE/4);
++    memcpy(m->plain, cache_page, ESP32_CACHE_PAGE_SIZE);
++    memcpy(m->key, flash_enc->efuse_key, sizeof(m->key));
++    m->phys_addr = phys_addr;
++}
++
+ static void esp32_cache_data_sync(Esp32CacheRegionState* crs)
+ {
+     if (crs->cache->dport->flash_blk == NULL) {
+@@ -261,7 +289,7 @@ static void esp32_cache_data_sync(Esp32CacheRegionState* crs)
+             uint32_t phys_addr = mmu_entry * ESP32_CACHE_PAGE_SIZE;
+             blk_pread(crs->cache->dport->flash_blk, phys_addr, ESP32_CACHE_PAGE_SIZE, cache_page, 0);
+             if (decrypt) {
+-                esp32_flash_decrypt_inplace(flash_enc, phys_addr, cache_page, ESP32_CACHE_PAGE_SIZE/4);
++                esp32_cache_decrypt(crs, i, flash_enc, phys_addr, cache_page);
+             }
+         }
+         crs->mmu_table[i] &= ~ESP32_CACHE_MMU_ENTRY_CHANGED;
 diff --git a/hw/misc/esp32_fe.c b/hw/misc/esp32_fe.c
 new file mode 100644
 index 0000000..181e460
@@ -27716,6 +27764,51 @@ index 0000000..6aab51a
 +}
 +
 +type_init(w5500_types)
+diff --git a/hw/nvram/esp32_efuse.c b/hw/nvram/esp32_efuse.c
+index c540cb9..abb9f7b 100644
+--- a/hw/nvram/esp32_efuse.c
++++ b/hw/nvram/esp32_efuse.c
+@@ -68,7 +68,17 @@ static uint64_t esp32_efuse_read(void *opaque, hwaddr addr, unsigned int size)
+         r = s->conf_reg;
+         break;
+     case A_EFUSE_CMD:
+-        r = s->cmd_reg;
++        /* The first read after a start sees it busy, done or not: the ROM
++         * reads EFUSE_CMD at once after writing it and resets the chip as
++         * glitched where it is 0 already (0x4000fca6), which on the chip it
++         * cannot be. Here the host may stall the CPU's thread between the
++         * two for longer than the operation takes. */
++        if (s->op_cmd != 0 && !s->op_seen) {
++            s->op_seen = true;
++            r = s->op_cmd;
++        } else {
++            r = s->cmd_reg;
++        }
+         break;
+     case A_EFUSE_STATUS:
+         r = 0;
+@@ -215,10 +225,20 @@ static void esp32_efuse_update_irq(Esp32EfuseState *s)
+     qemu_set_irq(s->irq, level);
+ }
+ 
++/* How long an operation takes the chip: a read of the array some
++ * microseconds, a program some milliseconds. It was 100 ms for either, and
++ * the ROM reads three times as it boots, spinning on EFUSE_CMD: 300 ms of the
++ * 650 ms the flash-boot watchdog gives the boot, which a loaded host then
++ * ran out of without -icount, resetting a deep-sleep wake (rst:0x7). */
++#define ESP32_EFUSE_READ_NS     20000
++#define ESP32_EFUSE_PROGRAM_NS  2000000
++
+ static void esp32_efuse_op_timer_start(Esp32EfuseState *s)
+ {
+     uint64_t ns_now = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
+-    uint64_t interval_ns = 100000000; /* 10 ms, make this depend on EFUSE_CLK register */
++    uint64_t interval_ns = s->cmd_reg == EFUSE_PGM ? ESP32_EFUSE_PROGRAM_NS : ESP32_EFUSE_READ_NS;
++    s->op_cmd = s->cmd_reg;
++    s->op_seen = false;
+     timer_mod_anticipate_ns(&s->op_timer, ns_now + interval_ns);
+ }
+ 
 diff --git a/hw/nvram/esp32c3_efuse.c b/hw/nvram/esp32c3_efuse.c
 index 0febd0a..1d503e1 100644
 --- a/hw/nvram/esp32c3_efuse.c
@@ -29177,18 +29270,37 @@ index 4c12114..7c40ec1 100644
  system_ss.add(when: 'CONFIG_BCM2835_SPI', if_true: files('bcm2835_spi.c'))
  system_ss.add(when: 'CONFIG_PNV_SPI', if_true: files('pnv_spi.c'))
 diff --git a/hw/timer/esp32_timg.c b/hw/timer/esp32_timg.c
-index f0f0d64..69d1aba 100644
+index f0f0d64..a9fadeb 100644
 --- a/hw/timer/esp32_timg.c
 +++ b/hw/timer/esp32_timg.c
-@@ -20,6 +20,7 @@
+@@ -20,9 +20,12 @@
  #include "hw/registerfields.h"
  #include "hw/boards.h"
  #include "hw/timer/esp32_timg.h"
 +#include "hw/core/esp_slow_clock.h"
++#include "sysemu/cpu-timers.h"
  
  
  #define TIMG_REGFILE_SIZE 0x100
-@@ -329,7 +330,7 @@ static void esp32_timg_do_calibration(Esp32TimgState* s)
++#define ESP32_TIMG_FLASHBOOT_HOST_SCALE 10
+ 
+ static uint64_t esp32_timg_timer_get_count(Esp32TimgTimerState *s, uint64_t ns_now);
+ static uint64_t esp32_timg_timer_count_to_ns(Esp32TimgTimerState *s, uint64_t count);
+@@ -281,6 +284,13 @@ static void esp32_timg_wdt_reset(Esp32TimgWdtState* ws)
+ {
+     timer_del(&ws->stage_timer);
+ 
++    /* Counting from stage 0 again, from nothing: a reset the watchdog itself
++     * made was in stage 1, and the boot after it got stage 1's 0x07ffffff
++     * with that stage's mode, off, instead of the flash-boot reset. */
++    ws->cur_stage = 0;
++    ws->count_base = 0;
++    ws->ns_base = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
++
+     ws->config0_reg = 0x0004c000;
+     ws->config1_reg = 0x00010000;
+     ws->timeout[0] = 0x018cba80;
+@@ -329,7 +339,7 @@ static void esp32_timg_do_calibration(Esp32TimgState* s)
  {
      uint32_t cal_clk_freq;
      if (s->rtc_cal_clk_sel == ESP32_TIMG_CAL_RTC_MUX) {
@@ -29197,7 +29309,7 @@ index f0f0d64..69d1aba 100644
      } else if (s->rtc_cal_clk_sel == ESP32_TIMG_CAL_32K_XTAL) {
          cal_clk_freq = 32768;
      } else {
-@@ -486,6 +487,30 @@ static void esp32_timg_timer_update_alarm(Esp32TimgTimerState *ts, uint64_t ns_n
+@@ -486,6 +496,30 @@ static void esp32_timg_timer_update_alarm(Esp32TimgTimerState *ts, uint64_t ns_n
      timer_mod_anticipate_ns(&ts->alarm_timer, ns_now + ns_to_alarm);
  }
  
@@ -29228,6 +29340,41 @@ index f0f0d64..69d1aba 100644
  static bool esp32_timg_wdt_protected(Esp32TimgWdtState *ws)
  {
      return ws->protect_reg != ESP32_TIMG_WDT_PROTECT_WORD;
+@@ -556,6 +590,17 @@ static void esp32_timg_wdt_arm(Esp32TimgWdtState *ws, uint64_t ns_now)
+     uint32_t cur_count = esp32_timg_wdt_get_count(ws, ns_now);
+     uint32_t count_to_timeout = stage_timeout - cur_count;
+     uint64_t ns_to_timeout = muldiv64(count_to_timeout, 1000 * ws->prescale, ws->parent->apb_freq_hz / 1000000);
++
++    /* The flash-boot watchdog guards the boot, and without -icount its 650 ms
++     * are the host's: the ROM and a bootloader run for the first time, which
++     * TCG translates as it goes, took 0.3 to 0.6 s of them on a loaded host
++     * for 2 ms of the chip's, and with the watchdog armed at power-on every
++     * other cold boot of MicroPython was reset (rst:0x7) before its
++     * bootloader stopped it. So it is given ten times as long there; a boot
++     * that never stops it is still reset. Under -icount it is the chip's. */
++    if (!ws->en && !icount_enabled()) {
++        ns_to_timeout *= ESP32_TIMG_FLASHBOOT_HOST_SCALE;
++    }
+     TIMG_DEBUG_LOG("%s: TG%d ns=0x%08llx stage %d count=0x%08x count_to_timeout=0x%08x ns_to_timeout=0x%08llx\n",
+                    __func__, ws->parent->id, ns_now, ws->cur_stage, cur_count, count_to_timeout, ns_to_timeout);
+     timer_mod_anticipate_ns(&ws->stage_timer, ns_now + ns_to_timeout);
+@@ -580,10 +625,12 @@ static void esp32_timg_wdt_cb(void *opaque)
+                 qemu_irq_pulse(get_edge_irq(s, TIMG_WDT_INT));
+             }
+         }
+-    } else if (mode == WDT_MODE_CPURESET) {
+-        qemu_irq_pulse(s->wdt_cpu_reset_req);
+-    } else if (mode == WDT_MODE_SYSRESET) {
+-        qemu_irq_pulse(s->wdt_sys_reset_req);
++    } else if (mode == WDT_MODE_CPURESET || mode == WDT_MODE_SYSRESET) {
++        qemu_log_mask(CPU_LOG_RESET, "esp32 timg%d: watchdog stage %d ran out after 0x%08x ticks%s, "
++                      "a %s reset\n", s->id, ws->cur_stage, ws->timeout[ws->cur_stage],
++                      ws->en ? "" : icount_enabled() ? " (the flash-boot watchdog)" :
++                      " (the flash-boot watchdog, ten times as long without -icount)", mode == WDT_MODE_CPURESET ? "CPU" : "system");
++        qemu_irq_pulse(mode == WDT_MODE_CPURESET ? s->wdt_cpu_reset_req : s->wdt_sys_reset_req);
+     }
+ 
+     int next_stage = (ws->cur_stage + 1) % ESP32_TIMG_WDT_STAGE_COUNT;
 diff --git a/hw/timer/esp32s3_timg.c b/hw/timer/esp32s3_timg.c
 index 3746093..62c59ad 100644
 --- a/hw/timer/esp32s3_timg.c
@@ -29520,7 +29667,7 @@ index 5866207..eef1567 100644
  config XTENSA_ESP32S3
      bool
 diff --git a/hw/xtensa/esp32.c b/hw/xtensa/esp32.c
-index c3cf32e..f7ab183 100644
+index c3cf32e..ecb2bd9 100644
 --- a/hw/xtensa/esp32.c
 +++ b/hw/xtensa/esp32.c
 @@ -9,7 +9,10 @@
@@ -29577,7 +29724,22 @@ index c3cf32e..f7ab183 100644
  static void esp32_soc_reset(DeviceState *dev)
  {
      Esp32SocState *s = ESP32_SOC(dev);
-@@ -229,6 +256,15 @@ static void esp32_cpu_stall(void* opaque, int n, int level)
+@@ -175,10 +202,13 @@ static void esp32_soc_reset(DeviceState *dev)
+         for (int i = 0; i < ESP32_FRC_COUNT; ++i) {
+             device_cold_reset(DEVICE(&s->frc_timer[i]));
+         }
++        /* Known before the timer groups' reset, which arms TG0's watchdog by
++         * it: set after, a power-on's boot ran without the flash-boot
++         * watchdog while every later digital reset's had it. */
++        s->timg[0].flash_boot_mode = flash_boot_mode;
+         for (int i = 0; i < ESP32_TIMG_COUNT; ++i) {
+             device_cold_reset(DEVICE(&s->timg[i]));
+         }
+-        s->timg[0].flash_boot_mode = flash_boot_mode;
+         for (int i = 0; i < ESP32_SPI_COUNT; ++i) {
+             device_cold_reset(DEVICE(&s->spi[i]));
+         }
+@@ -229,6 +259,15 @@ static void esp32_cpu_stall(void* opaque, int n, int level)
      }
  }
  
@@ -29593,7 +29755,7 @@ index c3cf32e..f7ab183 100644
  static void esp32_clk_update(void* opaque, int n, int level)
  {
      Esp32SocState *s = ESP32_SOC(opaque);
-@@ -252,6 +288,21 @@ static void esp32_clk_update(void* opaque, int n, int level)
+@@ -252,6 +291,21 @@ static void esp32_clk_update(void* opaque, int n, int level)
      clock_update_hz(s->cpu_clk, cpu_clk_freq);
  }
  
@@ -29615,7 +29777,7 @@ index c3cf32e..f7ab183 100644
  static void esp32_soc_add_periph_device(MemoryRegion *dest, void* dev, hwaddr dport_base_addr)
  {
      MemoryRegion *mr = sysbus_mmio_get_region(SYS_BUS_DEVICE(dev), 0);
-@@ -271,6 +322,38 @@ static void esp32_soc_add_unimp_device(MemoryRegion *dest, const char* name, hwa
+@@ -271,6 +325,38 @@ static void esp32_soc_add_unimp_device(MemoryRegion *dest, const char* name, hwa
      g_free(name_apb);
  }
  
@@ -29654,7 +29816,7 @@ index c3cf32e..f7ab183 100644
  static void esp32_soc_realize(DeviceState *dev, Error **errp)
  {
      Esp32SocState *s = ESP32_SOC(dev);
-@@ -307,6 +390,7 @@ static void esp32_soc_realize(DeviceState *dev, Error **errp)
+@@ -307,6 +393,7 @@ static void esp32_soc_realize(DeviceState *dev, Error **errp)
      memory_region_init_ram(dram, NULL, "esp32.dram",
                             memmap[ESP32_MEMREGION_DRAM].size, &error_fatal);
      memory_region_add_subregion(sys_mem, memmap[ESP32_MEMREGION_DRAM].base, dram);
@@ -29662,7 +29824,7 @@ index c3cf32e..f7ab183 100644
  
      memory_region_init_ram(iram, NULL, "esp32.iram",
                             memmap[ESP32_MEMREGION_IRAM].size, &error_fatal);
-@@ -323,6 +407,9 @@ static void esp32_soc_realize(DeviceState *dev, Error **errp)
+@@ -323,6 +410,9 @@ static void esp32_soc_realize(DeviceState *dev, Error **errp)
      memory_region_init_ram(rtcslow, NULL, "esp32.rtcslow",
                             memmap[ESP32_MEMREGION_RTCSLOW].size, &error_fatal);
      memory_region_add_subregion(sys_mem, memmap[ESP32_MEMREGION_RTCSLOW].base, rtcslow);
@@ -29672,7 +29834,7 @@ index c3cf32e..f7ab183 100644
  
      /* RTC Fast memory is only accessible by the PRO CPU */
  
-@@ -332,6 +419,20 @@ static void esp32_soc_realize(DeviceState *dev, Error **errp)
+@@ -332,6 +422,20 @@ static void esp32_soc_realize(DeviceState *dev, Error **errp)
  
      memory_region_init_alias(rtcfast_d, NULL, "esp32.rtcfast_d", rtcfast_i, 0, memmap[ESP32_MEMREGION_RTCFAST_D].size);
      memory_region_add_subregion(&s->cpu_specific_mem[0], memmap[ESP32_MEMREGION_RTCFAST_D].base, rtcfast_d);
@@ -29693,7 +29855,7 @@ index c3cf32e..f7ab183 100644
  
      for (int i = 0; i < ms->smp.cpus; ++i) {
          qdev_realize(DEVICE(&s->cpu[i]), NULL, &error_fatal);
-@@ -414,6 +515,8 @@ static void esp32_soc_realize(DeviceState *dev, Error **errp)
+@@ -414,6 +518,8 @@ static void esp32_soc_realize(DeviceState *dev, Error **errp)
                                  qdev_get_gpio_in_named(dev, ESP32_RTC_DIG_RESET_GPIO, 0));
      qdev_connect_gpio_out_named(DEVICE(&s->rtc_cntl), ESP32_RTC_CLK_UPDATE_GPIO, 0,
                                  qdev_get_gpio_in_named(dev, ESP32_RTC_CLK_UPDATE_GPIO, 0));
@@ -29702,7 +29864,7 @@ index c3cf32e..f7ab183 100644
      for (int i = 0; i < ms->smp.cpus; ++i) {
          qdev_connect_gpio_out_named(DEVICE(&s->rtc_cntl), ESP32_RTC_CPU_RESET_GPIO, i,
                                      qdev_get_gpio_in_named(dev, ESP32_RTC_CPU_RESET_GPIO, i));
-@@ -421,8 +524,35 @@ static void esp32_soc_realize(DeviceState *dev, Error **errp)
+@@ -421,8 +527,35 @@ static void esp32_soc_realize(DeviceState *dev, Error **errp)
                                      qdev_get_gpio_in_named(dev, ESP32_RTC_CPU_STALL_GPIO, i));
      }
  
@@ -29738,7 +29900,7 @@ index c3cf32e..f7ab183 100644
  
      for (int i = 0; i < ESP32_UART_COUNT; ++i) {
          const hwaddr uart_base[] = {DR_REG_UART_BASE, DR_REG_UART1_BASE, DR_REG_UART2_BASE};
-@@ -525,9 +655,46 @@ static void esp32_soc_realize(DeviceState *dev, Error **errp)
+@@ -525,9 +658,46 @@ static void esp32_soc_realize(DeviceState *dev, Error **errp)
      esp32_soc_add_periph_device(sys_mem, &s->rgb, DR_REG_FRAMEBUF_BASE);
      memory_region_add_subregion_overlap(sys_mem, esp32_memmap[ESP32_MEMREGION_FRAMEBUF].base, &s->rgb.vram, 0);
  
@@ -29786,7 +29948,7 @@ index c3cf32e..f7ab183 100644
      esp32_soc_add_unimp_device(sys_mem, "esp32.iomux", DR_REG_IO_MUX_BASE, 0x2000);
      esp32_soc_add_unimp_device(sys_mem, "esp32.hinf", DR_REG_HINF_BASE, 0x1000);
      esp32_soc_add_unimp_device(sys_mem, "esp32.slc", DR_REG_SLC_BASE, 0x1000);
-@@ -654,6 +821,12 @@ static void esp32_soc_init(Object *obj)
+@@ -654,6 +824,12 @@ static void esp32_soc_init(Object *obj)
      object_initialize_child(obj, "rsa", &s->rsa, TYPE_ESP32_RSA);
  
      object_initialize_child(obj, "efuse", &s->efuse, TYPE_ESP32_EFUSE);
@@ -29799,7 +29961,7 @@ index c3cf32e..f7ab183 100644
  
      object_initialize_child(obj, "flash_enc", &s->flash_enc, TYPE_ESP32_FLASH_ENCRYPTION);
  
-@@ -665,6 +838,7 @@ static void esp32_soc_init(Object *obj)
+@@ -665,6 +841,7 @@ static void esp32_soc_init(Object *obj)
      qdev_init_gpio_in_named(DEVICE(s), esp32_cpu_reset, ESP32_RTC_CPU_RESET_GPIO, ESP32_CPU_COUNT);
      qdev_init_gpio_in_named(DEVICE(s), esp32_cpu_stall, ESP32_RTC_CPU_STALL_GPIO, ESP32_CPU_COUNT);
      qdev_init_gpio_in_named(DEVICE(s), esp32_clk_update, ESP32_RTC_CLK_UPDATE_GPIO, 1);
@@ -29807,7 +29969,7 @@ index c3cf32e..f7ab183 100644
      qdev_init_gpio_in_named(DEVICE(s), esp32_timg_cpu_reset, ESP32_TIMG_WDT_CPU_RESET_GPIO, 2);
      qdev_init_gpio_in_named(DEVICE(s), esp32_timg_sys_reset, ESP32_TIMG_WDT_SYS_RESET_GPIO, 2);
  }
-@@ -710,6 +884,11 @@ struct Esp32MachineState {
+@@ -710,6 +887,11 @@ struct Esp32MachineState {
  
      Esp32SocState esp32;
      DeviceState *flash_dev;
@@ -29819,7 +29981,7 @@ index c3cf32e..f7ab183 100644
  };
  #define TYPE_ESP32_MACHINE MACHINE_TYPE_NAME("esp32")
  
-@@ -777,6 +956,20 @@ static void esp32_machine_init_openeth(Esp32SocState *ss)
+@@ -777,6 +959,20 @@ static void esp32_machine_init_openeth(Esp32SocState *ss)
      hwaddr desc_base = reg_base + 0x400;
      qemu_irq irq = qdev_get_gpio_in(DEVICE(&ss->intmatrix), ETS_ETH_MAC_INTR_SOURCE);
  
@@ -29840,7 +30002,7 @@ index c3cf32e..f7ab183 100644
      DeviceState* open_eth_dev = qemu_create_nic_device("open_eth", true, NULL);
      if (!open_eth_dev) {
          return;
-@@ -790,6 +983,23 @@ static void esp32_machine_init_openeth(Esp32SocState *ss)
+@@ -790,6 +986,23 @@ static void esp32_machine_init_openeth(Esp32SocState *ss)
      memory_region_add_subregion(sys_mem, desc_base, sysbus_mmio_get_region(sbd, 1));
  }
  
@@ -29864,7 +30026,7 @@ index c3cf32e..f7ab183 100644
  static void esp32_machine_init_sd(Esp32SocState *ss)
  {
      DriveInfo *dinfo = drive_get(IF_SD, 0, 0);
-@@ -806,6 +1016,224 @@ static void esp32_machine_init_sd(Esp32SocState *ss)
+@@ -806,6 +1019,224 @@ static void esp32_machine_init_sd(Esp32SocState *ss)
      }
  }
  
@@ -30089,7 +30251,7 @@ index c3cf32e..f7ab183 100644
  static void esp32_machine_init(MachineState *machine)
  {
      BlockBackend* blk = NULL;
-@@ -844,6 +1272,34 @@ static void esp32_machine_init(MachineState *machine)
+@@ -844,6 +1275,34 @@ static void esp32_machine_init(MachineState *machine)
      esp32_machine_init_i2c(ss);
  
      esp32_machine_init_openeth(ss);
@@ -30124,7 +30286,7 @@ index c3cf32e..f7ab183 100644
  
      esp32_machine_init_sd(ss);
  
-@@ -946,6 +1402,21 @@ static void esp32_machine_class_init(ObjectClass *oc, void *data)
+@@ -946,6 +1405,21 @@ static void esp32_machine_class_init(ObjectClass *oc, void *data)
      mc->default_cpus = 2;
      mc->default_ram_size = 0;
      mc->fixup_ram_size = esp32_fixup_ram_size;
@@ -32929,6 +33091,25 @@ index 0000000..47d4a6a
 +} Esp32AnaState;
 +
 +
+diff --git a/include/hw/misc/esp32_dport.h b/include/hw/misc/esp32_dport.h
+index 3dfc0ab..dabbef5 100644
+--- a/include/hw/misc/esp32_dport.h
++++ b/include/hw/misc/esp32_dport.h
+@@ -35,6 +35,14 @@ typedef struct Esp32CacheRegionState {
+     bool illegal_access_trap_en;
+     bool illegal_access_status;
+     uint16_t mmu_table[ESP32_CACHE_PAGES_PER_REGION];
++    /* A page decrypted: the flash it was made of, its key and what it made,
++     * so that a flush finding all three as they were decrypts nothing. */
++    struct Esp32CacheMemo {
++        uint32_t phys_addr;
++        uint32_t key[8];
++        uint8_t *raw;
++        uint8_t *plain;
++    } memo[ESP32_CACHE_PAGES_PER_REGION];
+ } Esp32CacheRegionState;
+ 
+ typedef struct Esp32CacheState {
 diff --git a/include/hw/misc/esp32_fe.h b/include/hw/misc/esp32_fe.h
 new file mode 100644
 index 0000000..d54961f
@@ -34047,6 +34228,20 @@ index 0000000..30c3f9a
 +    uint32_t tx_length;
 +    bool tx_broken;             /* a frame with more in it than one may have */
 +};
+diff --git a/include/hw/nvram/esp32_efuse.h b/include/hw/nvram/esp32_efuse.h
+index 49eb298..dd953a7 100644
+--- a/include/hw/nvram/esp32_efuse.h
++++ b/include/hw/nvram/esp32_efuse.h
+@@ -115,6 +115,9 @@ typedef struct Esp32EfuseState {
+     uint32_t conf_reg;
+     uint32_t status_reg;
+     uint32_t cmd_reg;
++    /* The operation last begun, and whether EFUSE_CMD was read since. */
++    uint32_t op_cmd;
++    bool op_seen;
+     uint32_t int_raw_reg;
+     uint32_t int_st_reg;
+     uint32_t int_ena_reg;
 diff --git a/include/hw/nvram/esp_efuse.h b/include/hw/nvram/esp_efuse.h
 index 6ed0157..d9b837f 100644
 --- a/include/hw/nvram/esp_efuse.h

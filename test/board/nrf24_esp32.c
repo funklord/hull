@@ -191,12 +191,26 @@ static unsigned read_payload(char *got)
 	return width;
 }
 
+/* The ROM leaves timer group 0's flash-boot watchdog running, 650 ms from
+ * the reset, as a chip's does: ESP-IDF's bootloader stops it, and this image
+ * is the bootloader. */
+#define TG0_WDTCONFIG0  REG(0x3ff5f048u)
+#define TG0_WDTPROTECT  REG(0x3ff5f064u)
+
+static void watchdog_off(void)
+{
+	TG0_WDTPROTECT = 0x50d83aa1u;
+	TG0_WDTCONFIG0 = 0u;
+	TG0_WDTPROTECT = 0u;
+}
+
 void start(void);
 
 void start(void)
 {
 	char got[40];
 
+	watchdog_off();
 	/* By hand: an initialiser would call memset, and there is no libc. */
 	got[0] = 'g';
 	got[1] = 'o';
