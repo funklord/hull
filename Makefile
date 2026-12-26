@@ -291,6 +291,7 @@ BOARD_ARM  := $(if $(and $(shell command -v $(BOARD_ARM_CC) 2>/dev/null),$(BOARD
 BOARD_PARTS := $(if $(BOARD_AVR),$(BUILD_DIR)/test/board-fw/parts_avr.elf)
 BOARD_BLANK := $(if $(BOARD_AVR),$(BUILD_DIR)/test/board-fw/blank_avr.elf)
 BOARD_W5500 := $(if $(BOARD_AVR),$(BUILD_DIR)/test/board-fw/net_avr.elf)
+BOARD_ENC   := $(if $(BOARD_AVR),$(BUILD_DIR)/test/board-fw/enc_avr.elf)
 BOARD_FLASH := $(if $(BOARD_ARM),$(addprefix $(BUILD_DIR)/test/board-fw/, flash_f1.elf flash_l4.elf timer_f1.elf timer_l4.elf \
                                     rtc_standby.elf rtc_shutdown.elf usb_l4.elf i2c_f1.elf encoder_l4.elf \
                                     pwr_l4.elf))
@@ -336,7 +337,7 @@ ESP_NET_wire-b = -DIP=0x0a4d0002u -DPEER=0x0a4d0001u -DMAC=0x02u
 BOARD_ESP  += $(if $(ESP_RV_OK),$(foreach w,$(ESP_NETS),$(BUILD_DIR)/test/board-fw/esp32c3-net-$(w).flash))
 ESP_ALL     = $(foreach c,$(ESP_RV_CHIPS) $(ESP_XT_CHIPS),$(call esp_name,$(c))) \
               $(foreach w,$(ESP_NETS),esp32c3-net-$(w))
-BOARD_TEST_FILES = $(addprefix $(BUILD_DIR)/test/board-fw/, echo_avr.elf parts_avr.elf blank_avr.elf net_avr.elf echo_malta.o echo_malta.elf echo_maltael.o echo_maltael.elf echo_stm32.o echo_stm32.elf \
+BOARD_TEST_FILES = $(addprefix $(BUILD_DIR)/test/board-fw/, echo_avr.elf parts_avr.elf blank_avr.elf net_avr.elf enc_avr.elf echo_malta.o echo_malta.elf echo_maltael.o echo_maltael.elf echo_stm32.o echo_stm32.elf \
                    flash_f1.o flash_f1.elf flash_f1.bin flash_l4.o flash_l4.elf flash_l4.bin \
                    timer_f1.o timer_f1.elf timer_f1.bin timer_l4.o timer_l4.elf timer_l4.bin \
                    rtc_standby.o rtc_standby.elf rtc_shutdown.o rtc_shutdown.elf usb_l4.o usb_l4.elf \
@@ -2335,9 +2336,9 @@ check-usb: $(HULL) $(AGENT_BIN) $(PROBE)
 # Microcontroller boards as pc machines: firmware of test/board's, run on
 # qemu's Uno and STM32VLDISCOVERY, SDCC's s51 and Espressif's qemu's
 # ESP32s, no KVM.
-check-board: $(HULL) $(BOARD_AVR) $(BOARD_ARM) $(BOARD_FLASH) $(BOARD_PARTS) $(BOARD_BLANK) $(BOARD_W5500) $(BOARD_8051) $(BOARD_ESP) $(BOARD_LM3S) $(BOARD_LORA) $(BOARD_MALTA)
+check-board: $(HULL) $(BOARD_AVR) $(BOARD_ARM) $(BOARD_FLASH) $(BOARD_PARTS) $(BOARD_BLANK) $(BOARD_W5500) $(BOARD_ENC) $(BOARD_8051) $(BOARD_ESP) $(BOARD_LM3S) $(BOARD_LORA) $(BOARD_MALTA)
 	BUILD_DIR='$(BUILD_DIR)' LM3S_NET='$(if $(BOARD_LM3S),$(BUILD_DIR)/test/board-fw)' \
-		PARTS_AVR='$(BOARD_PARTS)' BLANK_AVR='$(BOARD_BLANK)' W5500_AVR='$(BOARD_W5500)' \
+		PARTS_AVR='$(BOARD_PARTS)' BLANK_AVR='$(BOARD_BLANK)' W5500_AVR='$(BOARD_W5500)' ENC_AVR='$(BOARD_ENC)' \
 		FLASH_FW='$(if $(BOARD_FLASH),$(BUILD_DIR)/test/board-fw)' \
 		LORA_FW='$(if $(BOARD_LORA),$(BUILD_DIR)/test/board-fw)' \
 		LORA_QEMU='$(if $(wildcard $(ESP_QEMU_LORA)),$(abspath $(ESP_QEMU_LORA)))' \
@@ -2355,8 +2356,9 @@ $(BUILD_DIR)/test/board-fw/blank_avr.elf: test/board/blank_avr.S
 	$(BOARD_AVR_CC) -mmcu=atmega328p -nostdlib -o $@ $<
 
 $(BUILD_DIR)/test/board-fw/net_avr.elf: test/board/net_avr.c
+$(BUILD_DIR)/test/board-fw/enc_avr.elf: test/board/enc_avr.c
 $(BUILD_DIR)/test/board-fw/echo_avr.elf: test/board/echo_avr.c
-$(BUILD_DIR)/test/board-fw/net_avr.elf $(BUILD_DIR)/test/board-fw/echo_avr.elf:
+$(BUILD_DIR)/test/board-fw/net_avr.elf $(BUILD_DIR)/test/board-fw/enc_avr.elf $(BUILD_DIR)/test/board-fw/echo_avr.elf:
 	@mkdir -p '$(@D)'
 	$(BOARD_AVR_CC) -mmcu=atmega328p -Os -Wall -Wextra -o $@ $<
 
@@ -2615,6 +2617,7 @@ ESP_PATCH_NEW = hw/xtensa/esp8266.c \
                 hw/avr/atmega_parts.h \
                 hw/mips/mt7628.c \
                 hw/net/w5500.c \
+                hw/net/enc28j60.c \
                 hw/arm/stm32_parts.c \
                 hw/arm/stm32f1_i2c.c \
                 hw/arm/stm32l4_io.c \

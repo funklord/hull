@@ -2596,6 +2596,51 @@ if [ -n "${PARTS_AVR:-}" ] && [ -x "$(dirname "${LORA_QEMU:-/none/none}")/qemu-s
 	  tr '\n' ' ' | grep -q '^version 04 up from the host closed timeout 1... refused $'; } ||
 		fail "an Arduino's W5500" "$said
 $(cat "$root/w5500.out")"
+	# And an ENC28J60 in its place, INT on pin 2: ARP and ping answered by
+	# the firmware's own code, frames put toward it on a segment and its
+	# own captured, the link pulled and put back; its rev. B7 errata seen,
+	# and not in a second run under (errata false). A Mega, whose pin 2 is
+	# no INT0, and errata of a chip without them refused.
+	if [ -n "${ENC_AVR:-}" ]; then
+		here=$(cd "$(dirname "$0")" && pwd)
+		cp "$ENC_AVR" "$root/enc.fw"
+		printf '(machine (source "image:./enc.fw") (backend pc) (network nat) (tuning (pc (machine arduino-mega) (nic enc28j60))))\n' > "$root/encmega.conf"
+		printf '(machine (source "image:./enc.fw") (backend pc) (network nat) (tuning (pc (machine arduino-uno) (errata false))))\n' > "$root/encw5500.conf"
+		cases=$((cases + 2))
+		(cd "$root" && timeout 20 "$hull" run -f encmega.conf 2>&1) | grep -q "is an Uno's or a Duemilanove's" ||
+			fail "an ENC28J60 on a Mega is refused" ""
+		(cd "$root" && timeout 20 "$hull" run -f encw5500.conf 2>&1) | grep -q 'is of a chip whose errata hull has' ||
+			fail "(errata false) of a W5500 is refused" ""
+		for errata in on off; do
+			name=enc$errata
+			printf '(machine (source "image:./enc.fw") (backend pc) (segments "wire%s") (hostname "%s") (tuning (pc (machine arduino-uno) (nic enc28j60)%s)))\n' \
+				"$name" "$name" "$([ "$errata" = off ] && printf ' (errata false)')" > "$root/$name.conf"
+			: > "$root/$name.out"
+			(cd "$root" && XDG_RUNTIME_DIR=$root/run-lora HULL_ESP_LORA_QEMU=$LORA_QEMU \
+				exec timeout -k 2 200 "$hull" run -f "$root/$name.conf" > "$root/$name.out" 2>&1) &
+			runner=$!
+			said=$(cd "$root" && XDG_RUNTIME_DIR=$root/run-lora timeout 180 python3 -I \
+				"$here/board/enc_avr.py" "$hull" "wire$name" "$name" "$root/$name.out" "$name.pcap" 2>&1 |
+				sed 's/^\(rdpt rdpt even [a-z]*\) [0-9a-f]*$/\1/' | tr '\n' ' ')
+			XDG_RUNTIME_DIR=$root/run-lora timeout 30 "$hull" stop "$name" > /dev/null 2>&1
+			wait "$runner"
+			uart=$(tr -d '\r' < "$root/$name.out" | grep -ax 'revision 06\|src clkrdy [01] lost\|after 2 ms kept\|up' | tr '\n' ' ')
+			cases=$((cases + 1))
+			if [ "$errata" = on ]; then
+				[ "$said" = 'arp True ping 3 pktif pktif 1 2 then 0 1 rdpt rdpt even corrupt abort abort giant 1 txerif 1 / stuck 1 / txrst sent 1 sent 0 1 link 0 1 again 1 ' ] &&
+				[ "$uart" = 'revision 06 src clkrdy 1 lost after 2 ms kept up ' ] &&
+				grep -aq 'erratum 14: ERXRDPT written even' "$root/$name.out" ||
+					fail "an Arduino's ENC28J60 and its errata" "$said
+$(cat "$root/$name.out")"
+			else
+				[ "$said" = 'arp True ping 3 pktif pktif 1 2 then 1 1 rdpt rdpt even intact abort abort giant 1 txerif 1 / stuck 0 / txrst sent 1 sent 1 1 link 0 1 again 1 ' ] &&
+				[ "$uart" = 'revision 06 src clkrdy 0 lost after 2 ms kept up ' ] &&
+				! grep -aq 'erratum' "$root/$name.out" ||
+					fail "an Arduino's ENC28J60 under (errata false)" "$said
+$(cat "$root/$name.out")"
+			fi
+		done
+	fi
 else
 	printf 'board: no Arduino parts tried: no avr-gcc, or no qemu-system-avr of make esp-qemu-lora\n'
 fi

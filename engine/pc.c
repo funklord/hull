@@ -285,6 +285,7 @@ struct hull_machine {
 	long            hse;            /* (hse N): a B-L475E-IOT01A's HSE crystal in Hz, or 0 for none */
 	char           *efuse;          /* (efuse FILE): what an Espressif chip has burned, or NULL */
 	int             boot0;          /* (boot0 true): an STM32 starts in its serial loader */
+	int             errata;         /* (errata true|false): 1, 0, or -1 where not said */
 	int             usb_host;       /* (usb host): a scripted host on a board's DWC2 USB OTG */
 	int             usb_fd;         /* its line's end here, `hull exec ID -- usb`'s, or -1 */
 	int             usb_peer;       /* and qemu's end, or -1 */
@@ -762,6 +763,12 @@ static int is_arduino(const board *b)
 	return b != NULL && strcmp(b->emulator, "qemu-system-avr") == 0;
 }
 
+/* An ATmega328P's Arduino, whose pin 2 is INT0, where an ENC28J60's INT goes. */
+static int takes_enc28j60(const board *b)
+{
+	return b != NULL && (strcmp(b->name, "arduino-uno") == 0 || strcmp(b->name, "arduino-duemilanove") == 0);
+}
+
 /* Whether an arm64 PC's variable store, a pflash, is to be cut or damaged,
  * now or, with a (seed N) alone, by `power_cut N` as it runs: hull's build of
  * qemu does it and the host's does not. */
@@ -1214,7 +1221,7 @@ static int prepare_state(hull_machine *m)
 		return -1;
 	}
 	if (is_arduino(b) && (m->network || m->segment_count > 0u) && esp_own_emulator(b, from, sizeof from) != 0) {
-		snprintf(m->why, sizeof m->why, "an Arduino's network, a W5500 on its SPI, needs hull's own build of qemu: "
+		snprintf(m->why, sizeof m->why, "an Arduino's network, a W5500 or ENC28J60 on its SPI, needs hull's own build of qemu: "
 		         "the hull-esp-qemu package, or `make esp-qemu-lora install-esp-qemu` in hull's source\n");
 		return -1;
 	}
@@ -2559,6 +2566,12 @@ static const char *read_plan(hull_machine *m, const hull_sexpr_doc *doc,
 				}
 				m->boot0 = hull_access_true(doc, &pc, "boot0");
 				{
+					char *errata = hull_access_value(doc, &pc, "errata");
+
+					m->errata = errata == NULL ? -1 : strcmp(errata, "true") == 0;
+					free(errata);
+				}
+				{
 					char *usb = hull_access_value(doc, &pc, "usb");
 
 					m->usb_host = usb != NULL && strcmp(usb, "host") == 0;
@@ -2743,6 +2756,8 @@ static const char *read_plan(hull_machine *m, const hull_sexpr_doc *doc,
 			return "(efuse FILE) is what an ESP32, C3, C6 or S3 has burned";
 		if (m->boot0 && !is_stm32_flash(b))
 			return "(boot0 true) is of an STM32VLDISCOVERY or B-L475E-IOT01A, whose serial loader hull has";
+		if (m->errata >= 0 && (m->nic == NULL || strcmp(m->nic, "enc28j60") != 0))
+			return "(errata true|false) is of a chip whose errata hull has: an Arduino's (nic enc28j60)";
 		if (m->hse != 0 && (b == NULL || strcmp(b->name, "b-l475e-iot01a") != 0))
 			return "(hse N) is a crystal on a B-L475E-IOT01A's HSE, which comes with none";
 		if (m->usb_host && (b == NULL || (strcmp(b->name, "b-l475e-iot01a") != 0 &&
@@ -2836,6 +2851,9 @@ static const char *read_plan(hull_machine *m, const hull_sexpr_doc *doc,
 				       "reassembled for it yet";
 		return NULL;
 	}
+	if (board_named(m->machine_type) == NULL && m->nic != NULL &&
+	    (strcmp(m->nic, "w5500") == 0 || strcmp(m->nic, "enc28j60") == 0))
+		return "(nic w5500) and (nic enc28j60) are an Arduino's chips on its SPI, not a PC's cards";
 	/* A board: its firmware, the image: source, and none of a PC's parts. */
 	if (board_named(m->machine_type) != NULL) {
 		if (m->media_count != 1u || m->media[0].path == NULL)
@@ -2856,13 +2874,22 @@ static const char *read_plan(hull_machine *m, const hull_sexpr_doc *doc,
 				return "a LinkIt Smart 7688's switch has five ports: (network nat) and segments, five at most";
 			if (!is_mt7628(board_named(m->machine_type)) && (m->network ? 1u : 0u) + m->segment_count > 1u)
 				return "a board has one Ethernet: (network nat) or one segment, not both";
-			/* An ESP32's WiFi, its own MAC to an access point in qemu,
-			 * in place of its Ethernet, on the same network. */
-			if (m->nic != NULL && (!esp_chip_card(m) || !esp_wifi_chip(board_named(m->machine_type)) ||
+			/* An Arduino's chip on its SPI: the W5500 of the Ethernet
+			 * Shield 2, or on an Uno's pins a module's ENC28J60. An
+			 * ESP32's WiFi, its own MAC to an access point in qemu, in
+			 * place of its Ethernet, on the same network. */
+			if (m->nic != NULL && is_arduino(board_named(m->machine_type))) {
+				if (strcmp(m->nic, "w5500") != 0 && strcmp(m->nic, "enc28j60") != 0)
+					return "an Arduino's Ethernet is a chip on its SPI: (nic w5500), the default, or on an "
+					       "Uno or Duemilanove (nic enc28j60)";
+				if (strcmp(m->nic, "enc28j60") == 0 && !takes_enc28j60(board_named(m->machine_type)))
+					return "(nic enc28j60) is an Uno's or a Duemilanove's, its INT on pin 2, INT0; a Mega's "
+					       "network is its W5500";
+			} else if (m->nic != NULL && (!esp_chip_card(m) || !esp_wifi_chip(board_named(m->machine_type)) ||
 			                       (strcmp(m->nic, "emac") == 0 &&
 			                        strcmp(board_named(m->machine_type)->chip, "esp32") != 0)))
 				return "a board's Ethernet is its chip's: no (nic …) but the (nic wifi) of an ESP32, C3, C6, S3 or ESP8266, "
-				       "and an ESP32's (nic emac), its own MAC with a LAN8720";
+				       "an ESP32's (nic emac), its own MAC with a LAN8720, and an Arduino's (nic w5500) or (nic enc28j60)";
 		} else if (m->network || m->segment_count != 0u || m->port_count != 0u) {
 			return "a board's serial port is its one way in: no network, segments or ports";
 		}
@@ -3017,6 +3044,10 @@ static void exec_board(const hull_machine *m, const board *b)
 	                         strcmp(chip, "esp32c6") == 0 ? "esp32c6_wifi" :
 	                         strcmp(chip, "esp8266") == 0 ? "esp8266_wifi" :
 	                         strcmp(chip, "esp32s3") == 0 ? "esp32s3_wifi" : "esp32_wifi";
+	/* The card qemu is given: the chip's WiFi or MAC where asked, an
+	 * Arduino's chip on its SPI where named, and else the board's own. */
+	const char *card = wifi || emac ? wifi_model :
+	                   b != NULL && is_arduino(b) && m->nic != NULL ? m->nic : b != NULL ? b->nic : NULL;
 
 	/* s51: the UART on descriptors 3 and 4, the machine's stdin and
 	 * stdout; its command console on a pipe whose writing end it holds
@@ -3177,6 +3208,11 @@ static void exec_board(const hull_machine *m, const board *b)
 	if (m->boot0) {
 		argv[n++] = "-machine";
 		argv[n++] = "boot0=on";
+	}
+	/* An ENC28J60 as its data sheet has it, without its silicon's errata. */
+	if (m->errata == 0) {
+		argv[n++] = "-global";
+		argv[n++] = "enc28j60.errata=off";
 	}
 	if (m->hse != 0) {
 		snprintf(crystal, sizeof crystal, "hse=%ld", m->hse);
@@ -3343,8 +3379,7 @@ static void exec_board(const hull_machine *m, const board *b)
 	 * card is, or the segment's wire, by the old -net form, as the card
 	 * is the machine's own and no -device. */
 	if (b->nic != NULL && m->network) {
-		size_t at = (size_t)snprintf(nic, sizeof nic, "user,model=%s",
-		                             wifi || emac ? wifi_model : b->nic);
+		size_t at = (size_t)snprintf(nic, sizeof nic, "user,model=%s", card);
 
 		/* Firmware names itself by its MAC: not the same for each. */
 		if (is_esp8266(b)) {
@@ -3374,7 +3409,7 @@ static void exec_board(const hull_machine *m, const board *b)
 		hull_access_segment_mac(m->address, m->segment[k], 0u, mac);
 		snprintf(netdevs[k], sizeof netdevs[k], "stream,id=s%u,addr.type=fd,addr.str=%d", k, fd);
 		snprintf(nics[k], sizeof nics[k], "nic,model=%s,netdev=s%u,"
-		         "macaddr=%02x:%02x:%02x:%02x:%02x:%02x", wifi || emac ? wifi_model : b->nic, k,
+		         "macaddr=%02x:%02x:%02x:%02x:%02x:%02x", card, k,
 		         mac[0], mac[1], mac[2], mac[3], mac[4], mac[5]);
 		argv[n++] = "-netdev";
 		argv[n++] = netdevs[k];
@@ -4996,6 +5031,7 @@ static hull_status create(hull_core *core, hull_buf plan, int box, hull_machine 
 	m->usb_peer = -1;
 	m->wifi_air_fd = -1;
 	m->icount = -1;
+	m->errata = -1;
 	m->stop_byte = -1;
 	m->serial2 = -1;
 	m->serial2_peer = -1;
@@ -6841,6 +6877,33 @@ static hull_status pc_exec(hull_core *core, hull_machine *m, hull_buf spec, hull
 			free(words[i]);
 		return done == HULL_OK ? said_stream(core, m, said, out, error) : done;
 	}
+	/* `link down|up`: the cable of a board's Ethernet chip pulled out or put
+	 * back, as its PHY sees it -- qemu's set_link on the NIC, "MODEL.0". */
+	if (words[0] != NULL && strcmp(words[0], "link") == 0) {
+		const board *b = board_named(m->machine_type);
+		const int    up = words[1] != NULL && strcmp(words[1], "up") == 0;
+		const char  *card = b == NULL ? NULL : is_arduino(b) && m->nic != NULL ? m->nic : b->nic;
+		char         command[160];
+		const char  *wrong;
+		hull_status  done = HULL_OK;
+
+		if (card == NULL || esp_chip_card(m) || is_esp8266(b) || is_mt7628(b))
+			done = fail(error, HULL_ERR_UNSUPPORTED, "`link` is of a board's Ethernet chip: an Arduino's W5500 or "
+			            "ENC28J60, an ESP32's open_eth, an LM3S6965's, an MPS2's or a Malta's card");
+		else if ((!up && (words[1] == NULL || strcmp(words[1], "down") != 0)) || words[2] != NULL)
+			done = fail(error, HULL_ERR_RUNTIME, "`link down` or `link up`: the board's Ethernet cable out or in");
+		else {
+			host->log(m->core, 6, up ? "a board's Ethernet link put up by `link up`" :
+			          "a board's Ethernet link put down by `link down`");
+			snprintf(command, sizeof command, "{\"execute\":\"set_link\",\"arguments\":{\"name\":\"%s.0\","
+			         "\"up\":%s}}\n", card, up ? "true" : "false");
+			if ((wrong = qmp(m, command)) != NULL)
+				done = fail(error, HULL_ERR_RUNTIME, wrong);
+		}
+		for (unsigned i = 0u; i < count; i++)
+			free(words[i]);
+		return done == HULL_OK ? finished_stream(core, m, out, error) : done;
+	}
 	/* `boot0 on|off`: an STM32's pin put so and the chip reset, which looks
 	 * at it then: the serial loader, or what it wrote. */
 	if (words[0] != NULL && strcmp(words[0], "boot0") == 0) {
@@ -7613,6 +7676,16 @@ static hull_cap_entry entries[] = {
 	{ "pc.nic.emac", HULL_SUP_NATIVE,
 	  "an ESP32's own Ethernet MAC and a LAN8720 on it, as the WT32-ETH01 and the Olimex ESP32-POE have: for "
 	  "firmware made for such a board, where the default card is one only Espressif's qemu has", NULL },
+	{ "pc.nic.w5500", HULL_SUP_EMULATED,
+	  "an Arduino's WIZnet W5500, as on the Ethernet Shield 2, on its SPI and pin 10: its sockets, ARP, "
+	  "UDP, ICMP and TCP inside the chip, by its data sheet; the default card of every Arduino", NULL },
+	{ "pc.nic.enc28j60", HULL_SUP_EMULATED,
+	  "Microchip's ENC28J60 on an Uno's or Duemilanove's SPI, select on pin 10 and INT on pin 2 (INT0): its "
+	  "instructions, banks, 8 KB buffer, receive filters, transmit and receive status vectors, DMA, PHY and "
+	  "link, and its rev. B7 errata 2, 6, 12/13 and 14 unless (errata false); no IP inside, the firmware's own; "
+	  "hull's patched qemu", NULL },
+	{ "pc.errata", HULL_SUP_EMULATED,
+	  "false: an Arduino's ENC28J60 as its data sheet has it, without the errata of its silicon", NULL },
 	{ "pc.nic.wifi", HULL_SUP_NATIVE,
 	  "an ESP32's WiFi, ESP-IDF's own driver against the chip's MAC, joined to an open access "
 	  "point in qemu, PICSimLabWifi, bridged to the board's network; hull's patched qemu",

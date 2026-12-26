@@ -836,7 +836,8 @@ static const char *const pc_vga_values[]     = { "std", "cirrus", "vmware", "vir
                                                  NULL };
 
 static const char *const pc_nic_values[]     = { "ne2k_pci", "ne2k_isa", "pcnet", "rtl8139",
-                                                 "e1000", "e1000e", "virtio", "vmxnet3", "wifi", "emac", NULL };
+                                                 "e1000", "e1000e", "virtio", "vmxnet3", "wifi", "emac",
+                                                 "w5500", "enc28j60", NULL };
 static const char *const pc_cpu_values[]     = { "host", "max", "qemu64", "486", "pentium",
                                                  "pentium3", "core2duo", "skylake", "penryn", NULL };
 
@@ -1007,6 +1008,9 @@ static const key pc_keys[] = {
 	{ .name = "nand",    .type = RECORD, .record = &board_nand },
 	{ .name = "stop",    .type = RECORD, .record = &board_stop },
 	{ .name = "boot0",   .type = BOOLEAN },
+	/* (errata false): a board's chip as its data sheet has it, without the
+	 * errata of its silicon that hull models -- an ENC28J60's. */
+	{ .name = "errata",  .type = BOOLEAN },
 	/* (usb host): a scripted host on a board's USB, `hull exec ID -- usb`. */
 	{ .name = "usb",     .type = CHOICE, .choices = usb_values },
 	{ .name = "slow_clock", .type = COUNT },

@@ -4363,15 +4363,16 @@ index cc41935..1820911 100644
  }
  
 diff --git a/hw/avr/Kconfig b/hw/avr/Kconfig
-index b29937b..4977e8e 100644
+index b29937b..2f6442c 100644
 --- a/hw/avr/Kconfig
 +++ b/hw/avr/Kconfig
-@@ -3,6 +3,8 @@ config AVR_ATMEGA_MCU
+@@ -3,6 +3,9 @@ config AVR_ATMEGA_MCU
      select AVR_TIMER16
      select AVR_USART
      select AVR_POWER
 +    select SSI
 +    select W5500
++    select ENC28J60
  
  config ARDUINO
      bool
@@ -4468,10 +4469,10 @@ index 31c8992..f88a9ee 100644
  static Property atmega_props[] = {
 diff --git a/hw/avr/atmega_parts.c b/hw/avr/atmega_parts.c
 new file mode 100644
-index 0000000..f15bbb8
+index 0000000..9f0738c
 --- /dev/null
 +++ b/hw/avr/atmega_parts.c
-@@ -0,0 +1,875 @@
+@@ -0,0 +1,1016 @@
 +/*
 + * atmega_parts.c -- see hw/avr/atmega_parts.h; after Microchip's DS40002061B
 + * (ATmega328P) and DS40002211A (ATmega2560).
@@ -4516,7 +4517,9 @@ index 0000000..f15bbb8
 +    AtmegaParts *parts;
 +    MemoryRegion mem;
 +    uint8_t ddr, port;
++    uint8_t driven, level;  /* the pins a part drives, and how, where they are inputs */
 +    bool b;             /* port B, which has SPI's select on it */
++    bool d;             /* port D, an Uno's INT0 on its pin 2 */
 +} Port;
 +
 +typedef struct Timer8 {
@@ -4561,6 +4564,12 @@ index 0000000..f15bbb8
 +
 +    Timer8 timer[2];
 +    Port port[PORTS];
++
++    /* INT0, on PD2 of a 168 or 328: EICRA's two bits for it, EIMSK, EIFR. */
++    MemoryRegion int_mem[2];
++    qemu_irq int0_irq;
++    uint8_t eicra, eimsk, eifr;
++    bool int0_low;          /* the pin's level as INT0 last saw it */
 +};
 +
 +static bool bootrst;
@@ -5032,9 +5041,104 @@ index 0000000..f15bbb8
 +static uint64_t port_read(void *opaque, hwaddr at, unsigned size)
 +{
 +    Port *p = opaque;
++    const uint8_t outside = p->driven & ~p->ddr;
 +
-+    /* A pin nothing drives reads its pull-up, or 0, which PORT says too. */
++    /* A pin nothing drives reads its pull-up, or 0, which PORT says too; one
++     * a part drives, as it drives it. */
++    if (at == 0) {
++        return (p->port & ~outside) | (p->level & outside);
++    }
 +    return at == 1 ? p->ddr : p->port;
++}
++
++/* --- INT0 ------------------------------------------------------------------- */
++
++enum { INT0 = 1, INTF0 = 1 };
++
++/* The pin's level now, and what it asks of the core: a flag on the edge
++ * EICRA names, or a request for as long as it is low where EICRA says low. */
++static void int0_look(AtmegaParts *s)
++{
++    const Port *d = NULL;
++    bool low, request;
++
++    for (unsigned i = 0; i < PORTS; i++) {
++        if (s->port[i].d) {
++            d = &s->port[i];
++        }
++    }
++    if (d == NULL || s->config.mega) {
++        return;
++    }
++    low = !(((d->port & ~(d->driven & ~d->ddr)) | (d->level & d->driven & ~d->ddr)) & 4);
++    if (low != s->int0_low) {
++        const unsigned sense = s->eicra & 3;
++
++        if (sense == 1 || (sense == 2 && low) || (sense == 3 && !low)) {
++            s->eifr |= INTF0;
++        }
++        s->int0_low = low;
++    }
++    request = (s->eimsk & INT0) && ((s->eifr & INTF0) || ((s->eicra & 3) == 0 && low));
++    qemu_set_irq(s->int0_irq, request);
++}
++
++/* A part's pin into port D: an ENC28J60's INT on PD2. */
++static void pin_driven(void *opaque, int pin, int level)
++{
++    AtmegaParts *s = opaque;
++
++    for (unsigned i = 0; i < PORTS; i++) {
++        if (s->port[i].d) {
++            s->port[i].driven |= 1 << pin;
++            s->port[i].level = (s->port[i].level & ~(1 << pin)) | (level ? 1 << pin : 0);
++        }
++    }
++    int0_look(s);
++}
++
++/* The core took INT0, whose flag that clears; low, it asks again. */
++static void vectored(void *opaque, int index)
++{
++    AtmegaParts *s = opaque;
++
++    if (index == 0) {
++        s->eifr &= ~INTF0;
++        int0_look(s);
++    }
++}
++
++/* EIFR and EIMSK, side by side; INT1's bits are kept and do nothing. */
++static uint64_t int_read(void *opaque, hwaddr at, unsigned size)
++{
++    AtmegaParts *s = opaque;
++
++    return at == 0 ? s->eifr : s->eimsk;
++}
++
++static void int_write(void *opaque, hwaddr at, uint64_t value, unsigned size)
++{
++    AtmegaParts *s = opaque;
++
++    if (at == 0) {
++        s->eifr &= ~value;      /* a flag is cleared by a 1 */
++    } else {
++        s->eimsk = value & 3;
++    }
++    int0_look(s);
++}
++
++static uint64_t eicra_read(void *opaque, hwaddr at, unsigned size)
++{
++    return ((AtmegaParts *) opaque)->eicra;
++}
++
++static void eicra_write(void *opaque, hwaddr at, uint64_t value, unsigned size)
++{
++    AtmegaParts *s = opaque;
++
++    s->eicra = value & 0x0f;
++    int0_look(s);
 +}
 +
 +/* The Ethernet Shield 2's select, digital pin 10: PB2 on an Uno, PB4 on a
@@ -5060,6 +5164,9 @@ index 0000000..f15bbb8
 +        p->port ^= value;
 +    }
 +    spi_selected(p->parts, p);
++    if (p->d) {
++        int0_look(p->parts);
++    }
 +}
 +
 +/* --- SPI, as the master ------------------------------------------------------------ */
@@ -5153,6 +5260,8 @@ index 0000000..f15bbb8
 +OPS(flags);
 +OPS(port);
 +OPS(spi);
++OPS(int);
++OPS(eicra);
 +
 +/* --- the device ------------------------------------------------------------ */
 +
@@ -5196,6 +5305,8 @@ index 0000000..f15bbb8
 +        s->port[i].ddr = s->port[i].port = 0;
 +        spi_selected(s, &s->port[i]);
 +    }
++    s->eicra = s->eimsk = s->eifr = 0;
++    int0_look(s);
 +}
 +
 +static void parts_reset_exit(Object *obj, ResetType type)
@@ -5248,6 +5359,7 @@ index 0000000..f15bbb8
 +void atmega_parts_create(const AtmegaPartsConfig *config)
 +{
 +    DeviceState *dev = qdev_new(TYPE_ATMEGA_PARTS);
++    DeviceState *enc = NULL;     /* an ENC28J60, whose INT goes to PD2 */
 +    AtmegaParts *s = ATMEGA_PARTS(dev);
 +    DriveInfo *drive = drive_get(IF_MTD, 0, 0);
 +    /* Overflow, A and B of timers 0 and 2. */
@@ -5297,22 +5409,46 @@ index 0000000..f15bbb8
 +    for (unsigned i = 0; i < PORTS && config->ports[i] != 0; i++) {
 +        s->port[i].parts = s;
 +        s->port[i].b = config->ports[i] == 0x23;
++        s->port[i].d = config->ports[i] == 0x29;
 +        map(s, &s->port[i].mem, &port_ops, &s->port[i], "atmega.port", config->ports[i], 3);
 +    }
++    /* INT0 on a 168 or 328, vector 2: EIFR, EIMSK and EICRA. */
++    if (!config->mega) {
++        s->int0_irq = vector(s, 2);
++        map(s, &s->int_mem[0], &int_ops, s, "atmega.eifr", 0x3c, 2);
++        map(s, &s->int_mem[1], &eicra_ops, s, "atmega.eicra", 0x69, 1);
++    }
 +    /* SPI, and an Ethernet Shield 2 on it where a network of its chip's name
-+     * is asked for: -nic user,model=w5500. */
++     * is asked for: -nic user,model=w5500; or Microchip's ENC28J60, as the
++     * modules for an Uno wire it, select on pin 10 and INT on pin 2 (INT0),
++     * for -nic user,model=enc28j60. One or the other: both answer on pin 10. */
 +    s->spi_timer = timer_new_ns(QEMU_CLOCK_VIRTUAL, spi_over, s);
 +    s->spi_irq = vector(s, config->mega ? 25 : 18);
 +    map(s, &s->spi_mem, &spi_ops, s, "atmega.spi", 0x4c, 3);
 +    {
-+        NICInfo *net = qemu_find_nic_info("w5500", false, NULL);
++        NICInfo *wiznet = qemu_find_nic_info("w5500", false, NULL);
++        NICInfo *microchip = qemu_find_nic_info("enc28j60", false, NULL);
++        NICInfo *net = wiznet ? wiznet : microchip;
 +
++        if (wiznet && microchip) {
++            error_report("a W5500 and an ENC28J60 both select on pin 10: one network chip on an Arduino");
++            exit(1);
++        }
++        if (microchip && config->mega) {
++            error_report("an ENC28J60 is an Uno's, its INT on pin 2, INT0: not on a Mega");
++            exit(1);
++        }
 +        if (net) {
-+            DeviceState *chip = qdev_new("w5500");
++            DeviceState *chip = qdev_new(wiznet ? "w5500" : "enc28j60");
 +
 +            s->spi = ssi_create_bus(dev, "spi");
 +            qdev_set_nic_properties(chip, net);
 +            ssi_realize_and_unref(chip, s->spi, &error_fatal);
++            if (microchip) {
++                qdev_init_gpio_in_named(dev, pin_driven, "pd", 8);
++                pin_driven(s, 2, 1);
++                enc = chip;
++            }
 +            s->select = qdev_get_gpio_in_named(chip, SSI_GPIO_CS, 0);
 +            qemu_set_irq(s->select, 1);
 +        }
@@ -5321,8 +5457,14 @@ index 0000000..f15bbb8
 +    avr_parts.opaque = s;
 +    avr_parts.spm = spm;
 +    avr_parts.wdr = watchdog_kick;
++    avr_parts.vectored = vectored;
 +    avr_parts.flash_size = memory_region_size(config->flash);
 +    sysbus_realize_and_unref(SYS_BUS_DEVICE(dev), &error_fatal);
++    /* Only now: a link is set by the canonical path of the pin it goes to,
++     * and this device has none until it is realized. */
++    if (enc) {
++        qdev_connect_gpio_out_named(enc, "int", 0, qdev_get_gpio_in_named(dev, "pd", 2));
++    }
 +}
 +
 +static bool bootrst_get(Object *obj, Error **errp)
@@ -25067,10 +25209,10 @@ index 0000000..1679318
 +
 +type_init(sx127x_register_types)
 diff --git a/hw/net/Kconfig b/hw/net/Kconfig
-index 7fcc0d7..8c32424 100644
+index 7fcc0d7..5162f5a 100644
 --- a/hw/net/Kconfig
 +++ b/hw/net/Kconfig
-@@ -158,3 +158,7 @@ config CAN_CTUCANFD_PCI
+@@ -158,3 +158,11 @@ config CAN_CTUCANFD_PCI
      default y if PCI_DEVICES
      depends on PCI && CAN_CTUCANFD
      select CAN_BUS
@@ -25078,6 +25220,930 @@ index 7fcc0d7..8c32424 100644
 +config W5500
 +    bool
 +    depends on SSI
++
++config ENC28J60
++    bool
++    depends on SSI
+diff --git a/hw/net/enc28j60.c b/hw/net/enc28j60.c
+new file mode 100644
+index 0000000..40ad0ef
+--- /dev/null
++++ b/hw/net/enc28j60.c
+@@ -0,0 +1,914 @@
++/*
++ * enc28j60.c -- Microchip's ENC28J60, an Ethernet MAC and PHY on SPI, for
++ * hull. After its data sheet, DS39662E, and the errata of its revision B7,
++ * DS80349C, which drivers are written against.
++ *
++ * There are: the seven SPI instructions; the four banks; the 8 KB buffer with
++ * its receive region, read pointer, write pointer and their wrap; reception
++ * with the next packet pointer and the receive status vector, EPKTCNT and
++ * PKTDEC, the filters of ERXFCON (unicast, broadcast, multicast, hash table,
++ * pattern match, AND and OR); transmission with the per-packet control byte,
++ * padding and CRC by MACON3 or that byte, MAMXFL, the transmit status vector
++ * after ETXND, TXIF, TXERIF and TXABRT; the DMA's copy and checksum; the PHY
++ * by MIREGADR, MICMD, MIWR and MIRD with MISTAT.BUSY for 10.24 us, its link
++ * (qemu's link of the NIC, `set_link`) in PHSTAT1, PHSTAT2 and PHIR, loopback;
++ * EIE and EIR on the INT pin, low while asserted; the oscillator start-up
++ * timer, CLKRDY clear for 300 us after power-on and power save.
++ *
++ * The errata, where the "errata" property is on, as it is by default and on
++ * silicon:
++ *   2   after SRC the chip is not ready for 1 ms, and CLKRDY reads 1 all the
++ *       same: MAC, MII and PHY registers written then are lost;
++ *   6   PKTIF is cleared by PKTDEC whatever EPKTCNT still holds, and set again
++ *       only by the next packet: EPKTCNT is the truth;
++ *   12  after a transmission is aborted, the transmit logic is stuck: TXRTS
++ *       stays set and nothing is sent until TXRST is set and cleared;
++ *   13  a late collision, which a switched wire cannot have, would do the
++ *       same: the stuck logic of 12 is taken for both;
++ *   14  an even ERXRDPT: the receive logic writes over the byte there, which
++ *       is the low byte of the next packet pointer of the unread packet that
++ *       starts there; done as the pointer is written.
++ * Each is said in the log as a guest error, and once a run as a warning.
++ * Off, the chip is as its data sheet has it.
++ *
++ * There are not: wake-on-LAN, flow control and pause frames (EFLOCON is
++ * kept, nothing sent), collisions and back-off, the LEDs, the built-in
++ * self-test (EBSTCON), the timing of a register read against the SPI clock.
++ *
++ * This code is licensed under the GPL version 2 or later, as QEMU's is.
++ */
++#include "qemu/osdep.h"
++#include "qemu/bswap.h"
++#include "qemu/error-report.h"
++#include "qemu/log.h"
++#include "qemu/module.h"
++#include "qemu/timer.h"
++#include "hw/irq.h"
++#include "hw/qdev-properties.h"
++#include "hw/ssi/ssi.h"
++#include "net/net.h"
++#include "qom/object.h"
++#include <zlib.h>
++
++#define TYPE_ENC28J60 "enc28j60"
++OBJECT_DECLARE_SIMPLE_TYPE(Enc28j60State, ENC28J60)
++
++#define BUFFER 8192u
++#define LAST   (BUFFER - 1)
++
++/* A register by bank << 5 | address; those at 0x1b to 0x1f are in every bank
++ * and kept in bank 0's. */
++enum {
++    EIE = 0x1b, EIR = 0x1c, ESTAT = 0x1d, ECON2 = 0x1e, ECON1 = 0x1f,
++    ERDPT = 0x00, EWRPT = 0x02, ETXST = 0x04, ETXND = 0x06, ERXST = 0x08, ERXND = 0x0a, ERXRDPT = 0x0c,
++    ERXWRPT = 0x0e, EDMAST = 0x10, EDMAND = 0x12, EDMADST = 0x14, EDMACS = 0x16,
++    EHT0 = 0x20, EPMM0 = 0x28, EPMCS = 0x30, EPMO = 0x34, ERXFCON = 0x38, EPKTCNT = 0x39,
++    MACON1 = 0x40, MACON3 = 0x42, MACON4 = 0x43, MABBIPG = 0x44, MAIPG = 0x46, MACLCON1 = 0x48, MACLCON2 = 0x49,
++    MAMXFL = 0x4a, MICMD = 0x52, MIREGADR = 0x54, MIWR = 0x56, MIRD = 0x58,
++    MAADR5 = 0x60, MAADR6 = 0x61, MAADR3 = 0x62, MAADR4 = 0x63, MAADR1 = 0x64, MAADR2 = 0x65, MISTAT = 0x6a,
++    EREVID = 0x72, ECOCON = 0x75, EFLOCON = 0x77, EPAUS = 0x78,
++    REGISTERS = 0x80,
++};
++enum { INTIE = 0x80, PKTIF = 0x40, DMAIF = 0x20, LINKIF = 0x10, TXIF = 0x08, TXERIF = 0x02, RXERIF = 0x01 };
++enum { INT = 0x80, BUFER = 0x40, LATECOL = 0x10, RXBUSY = 0x04, TXABRT = 0x02, CLKRDY = 0x01 };
++enum { TXRST = 0x80, RXRST = 0x40, DMAST = 0x20, CSUMEN = 0x10, TXRTS = 0x08, RXEN = 0x04 };
++enum { AUTOINC = 0x80, PKTDEC = 0x40, PWRSV = 0x20 };
++enum { UCEN = 0x80, ANDOR = 0x40, CRCEN = 0x20, PMEN = 0x10, MPEN = 0x08, HTEN = 0x04, MCEN = 0x02, BCEN = 0x01 };
++enum { MARXEN = 0x01 };
++enum { TXCRCEN = 0x10, HFRMEN = 0x04, FULDPX = 0x01 };
++enum { MIISCAN = 0x02, MIIRD = 0x01 };
++enum { NVALID = 0x04, SCAN = 0x02, BUSY = 0x01 };
++/* The PHY's. */
++enum { PHCON1 = 0x00, PHSTAT1 = 0x01, PHID1 = 0x02, PHID2 = 0x03, PHCON2 = 0x10, PHSTAT2 = 0x11, PHIE = 0x12,
++       PHIR = 0x13, PHLCON = 0x14, PHY_REGISTERS = 0x20 };
++enum { PRST = 0x8000, PLOOPBK = 0x4000, PDPXMD = 0x0100 };
++enum { LLSTAT = 0x0004 };
++enum { LSTAT = 0x0400, DPXSTAT = 0x0200 };
++enum { PLNKIE = 0x0010, PGEIE = 0x0002 };
++enum { PLNKIF = 0x0010, PGIF = 0x0004 };
++
++/* The SPI instructions, by their top three bits. */
++enum { RCR = 0, RBM = 1, WCR = 2, WBM = 3, BFS = 4, BFC = 5, SRC = 7 };
++
++#define START_UP_NS   (300 * SCALE_US)  /* the oscillator start-up timer */
++#define RESET_NS      (1 * SCALE_MS)    /* erratum 2's wait after SRC */
++#define MII_NS        10240             /* MISTAT.BUSY, 10.24 us */
++#define BIT_NS        100               /* 10 Mb/s */
++
++struct Enc28j60State {
++    SSIPeripheral parent;
++    NICState *nic;
++    NICConf conf;
++    qemu_irq interrupt;     /* the INT pin, its level: 0 asserted */
++    bool errata;
++
++    uint8_t buffer[BUFFER];
++    uint8_t regs[REGISTERS];
++    uint16_t phy[PHY_REGISTERS];
++    uint8_t rdpt_low;       /* ERXRDPTL, taken with ERXRDPTH */
++    bool link;              /* the PHY's, as qemu has the NIC's */
++    bool latched_low;       /* PHSTAT1.LLSTAT: the link went down since it was read */
++
++    int64_t ready;          /* when the clock is ready, or INT64_MAX in power save */
++    bool reset_by_src;      /* the last reset was SRC's, whose CLKRDY erratum 2 makes 1 */
++    bool stuck;             /* erratum 12: aborted, waiting for TXRST */
++    bool pktif_lost;        /* erratum 6: PKTDEC cleared PKTIF with packets left */
++    bool told[16];          /* each erratum warned of once */
++    QEMUTimer *mii_timer, *tx_timer;
++    uint16_t mii_write;     /* MIWR, written when BUSY ends; or what MIRD gets */
++    bool mii_writing;
++
++    /* The instruction on SPI. */
++    unsigned phase;
++    uint8_t opcode, argument;
++};
++
++static void erratum(Enc28j60State *c, unsigned number, const char *what)
++{
++    qemu_log_mask(LOG_GUEST_ERROR, "enc28j60: erratum %u: %s\n", number, what);
++    if (number < ARRAY_SIZE(c->told) && !c->told[number]) {
++        c->told[number] = true;
++        warn_report("enc28j60: erratum %u: %s", number, what);
++    }
++}
++
++static uint16_t get16(const Enc28j60State *c, unsigned reg)
++{
++    return (c->regs[reg] | c->regs[reg + 1] << 8) & LAST;
++}
++
++static void put16(Enc28j60State *c, unsigned reg, uint16_t value)
++{
++    c->regs[reg] = value;
++    c->regs[reg + 1] = value >> 8;
++}
++
++static bool ready(const Enc28j60State *c)
++{
++    return qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) >= c->ready;
++}
++
++/* Registers of the MAC and the MII, which RCR reads after a dummy byte, BFS
++ * and BFC do not reach, and a chip whose clock is not ready ignores. */
++static bool mac_mii(unsigned reg)
++{
++    return (reg >= MACON1 && reg < MAADR5) || (reg >= MAADR5 && reg <= MAADR2) || reg == MISTAT;
++}
++
++static void interrupt_look(Enc28j60State *c)
++{
++    const uint8_t pending = c->regs[EIR] & c->regs[EIE] & 0x7b;
++
++    c->regs[ESTAT] = (c->regs[ESTAT] & ~INT) | (pending ? INT : 0);
++    qemu_set_irq(c->interrupt, !((c->regs[EIE] & INTIE) && pending));
++}
++
++static void flag(Enc28j60State *c, uint8_t which)
++{
++    c->regs[EIR] |= which;
++    interrupt_look(c);
++}
++
++/* PKTIF is EPKTCNT's, but where erratum 6 has lost it. */
++static void packets_look(Enc28j60State *c)
++{
++    if (c->regs[EPKTCNT] == 0) {
++        c->pktif_lost = false;
++    }
++    if (c->regs[EPKTCNT] != 0 && !c->pktif_lost) {
++        c->regs[EIR] |= PKTIF;
++    } else {
++        c->regs[EIR] &= ~PKTIF;
++    }
++    interrupt_look(c);
++}
++
++/* --- the PHY ----------------------------------------------------------------- */
++
++static void phy_status(Enc28j60State *c)
++{
++    const bool full = c->phy[PHCON1] & PDPXMD;
++
++    c->phy[PHSTAT1] = 0x1800 | (c->link && !c->latched_low ? LLSTAT : 0);
++    c->phy[PHSTAT2] = (c->link ? LSTAT : 0) | (full ? DPXSTAT : 0);
++}
++
++static void phy_reset(Enc28j60State *c)
++{
++    memset(c->phy, 0, sizeof(c->phy));
++    c->phy[PHID1] = 0x0083;
++    c->phy[PHID2] = 0x1400;
++    c->phy[PHLCON] = 0x3422;
++    c->latched_low = !c->link;
++    phy_status(c);
++}
++
++static void link_flag(Enc28j60State *c)
++{
++    if ((c->phy[PHIR] & PLNKIF) && (c->phy[PHIE] & (PLNKIE | PGEIE)) == (PLNKIE | PGEIE)) {
++        c->phy[PHIR] |= PGIF;
++        flag(c, LINKIF);
++    }
++}
++
++static uint16_t phy_read(Enc28j60State *c, unsigned reg)
++{
++    uint16_t value;
++
++    phy_status(c);
++    value = reg < PHY_REGISTERS ? c->phy[reg] : 0;
++    if (reg == PHSTAT1) {
++        c->latched_low = false;
++    } else if (reg == PHIR) {
++        c->phy[PHIR] &= ~(PLNKIF | PGIF);
++        c->regs[EIR] &= ~LINKIF;
++        interrupt_look(c);
++    }
++    return value;
++}
++
++static void phy_write(Enc28j60State *c, unsigned reg, uint16_t value)
++{
++    switch (reg) {
++    case PHCON1:
++        if (value & PRST) {
++            qemu_log_mask(LOG_UNIMP, "enc28j60: the PHY reset by PHCON1.PRST\n");
++            phy_reset(c);
++            return;
++        }
++        c->phy[reg] = value & 0x4900;
++        break;
++    case PHCON2:
++    case PHLCON:
++        c->phy[reg] = value;
++        break;
++    case PHIE:
++        c->phy[reg] = value & (PLNKIE | PGEIE);
++        link_flag(c);
++        break;
++    default:
++        qemu_log_mask(LOG_GUEST_ERROR, "enc28j60: the PHY's register 0x%02x written, which is read only "
++                      "or none\n", reg);
++        return;
++    }
++    phy_status(c);
++}
++
++static void mii_done(void *opaque)
++{
++    Enc28j60State *c = opaque;
++
++    c->regs[MISTAT] &= ~BUSY;
++    if (c->mii_writing) {
++        phy_write(c, c->regs[MIREGADR] & 0x1f, c->mii_write);
++        c->mii_writing = false;
++    } else if (c->regs[MICMD] & (MIIRD | MIISCAN)) {
++        const uint16_t value = phy_read(c, c->regs[MIREGADR] & 0x1f);
++
++        c->regs[MIRD] = value;
++        c->regs[MIRD + 1] = value >> 8;
++        if (c->regs[MICMD] & MIISCAN) {
++            c->regs[MISTAT] |= SCAN;
++            c->regs[MISTAT] &= ~NVALID;
++        }
++    }
++}
++
++static void mii_start(Enc28j60State *c)
++{
++    c->regs[MISTAT] |= BUSY;
++    timer_mod(c->mii_timer, qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) + MII_NS);
++}
++
++static void enc_link(NetClientState *nc)
++{
++    Enc28j60State *c = qemu_get_nic_opaque(nc);
++    const bool link = !nc->link_down;
++
++    if (link == c->link) {
++        return;
++    }
++    qemu_log_mask(LOG_UNIMP, "enc28j60: the link %s\n", link ? "up" : "down");
++    c->link = link;
++    if (!link) {
++        c->latched_low = true;
++    }
++    phy_status(c);
++    c->phy[PHIR] |= PLNKIF;
++    link_flag(c);
++}
++
++/* --- the buffer -------------------------------------------------------------- */
++
++/* The next address after `at`: in the receive region its end comes round to
++ * its start, as ERDPT's and the receive logic's do. */
++static uint16_t next_in_region(const Enc28j60State *c, uint16_t at)
++{
++    return at == get16(c, ERXND) ? get16(c, ERXST) : (at + 1) & LAST;
++}
++
++static unsigned region_size(const Enc28j60State *c)
++{
++    return ((get16(c, ERXND) - get16(c, ERXST)) & LAST) + 1;
++}
++
++/* What the receive logic may write before it reaches ERXRDPT. */
++static unsigned room(const Enc28j60State *c)
++{
++    const unsigned size = region_size(c);
++    const uint16_t read = get16(c, ERXRDPT), write = get16(c, ERXWRPT);
++    const unsigned behind = (read - get16(c, ERXST)) & LAST, ahead = (write - get16(c, ERXST)) & LAST;
++
++    if (read == write) {
++        return size - 1;
++    }
++    return (behind + size - ahead - 1) % size;
++}
++
++/* --- reception ---------------------------------------------------------------- */
++
++/* The pattern match filter: the IP checksum of the bytes EPMM selects out of
++ * the 64 from EPMO. */
++static bool pattern(const Enc28j60State *c, const uint8_t *frame, size_t length)
++{
++    const unsigned from = get16(c, EPMO);
++    uint32_t sum = 0;
++    unsigned taken = 0;
++
++    if (from + 64 > length) {
++        return false;
++    }
++    for (unsigned i = 0; i < 64; i++) {
++        if (c->regs[EPMM0 + i / 8] & (1 << (i % 8))) {
++            sum += taken++ & 1 ? frame[from + i] : frame[from + i] << 8;
++        }
++    }
++    while (sum >> 16) {
++        sum = (sum & 0xffff) + (sum >> 16);
++    }
++    return (uint16_t) ~sum == (c->regs[EPMCS + 1] << 8 | c->regs[EPMCS]);
++}
++
++static bool accepted(const Enc28j60State *c, const uint8_t *frame, size_t length)
++{
++    static const uint8_t everyone[6] = { 0xff, 0xff, 0xff, 0xff, 0xff, 0xff };
++    const uint8_t filters = c->regs[ERXFCON];
++    const uint8_t own[6] = { c->regs[MAADR1], c->regs[MAADR2], c->regs[MAADR3], c->regs[MAADR4], c->regs[MAADR5],
++                             c->regs[MAADR6] };
++    bool any = false, all = true;
++
++    if (!(filters & (UCEN | PMEN | MPEN | HTEN | MCEN | BCEN))) {
++        return true;        /* promiscuous */
++    }
++#define TRY(bit, test) \
++    if (filters & (bit)) { \
++        const bool yes = (test); \
++        any |= yes; \
++        all &= yes; \
++    }
++    TRY(UCEN, memcmp(frame, own, 6) == 0)
++    TRY(BCEN, memcmp(frame, everyone, 6) == 0)
++    TRY(MCEN, frame[0] & 1)
++    TRY(HTEN, ({ const unsigned at = crc32(0, frame, 6) >> 23 & 0x3f;
++                 c->regs[EHT0 + at / 8] & (1 << (at % 8)); }))
++    TRY(PMEN, pattern(c, frame, length))
++    TRY(MPEN, false)        /* a magic packet: wake-on-LAN, which is not here */
++#undef TRY
++    return filters & ANDOR ? all : any;
++}
++
++static ssize_t enc_receive(NetClientState *nc, const uint8_t *in, size_t length)
++{
++    Enc28j60State *c = qemu_get_nic_opaque(nc);
++    uint8_t frame[1600];
++    size_t whole;
++    uint32_t sum, status;
++    uint16_t at, next;
++    unsigned need;
++
++    if (!ready(c) || !(c->regs[ECON1] & RXEN) || (c->regs[ECON1] & RXRST) || !(c->regs[MACON1] & MARXEN) ||
++        length < 14 || length > sizeof(frame) - 4 || !c->link) {
++        qemu_log_mask(LOG_GUEST_ERROR, "enc28j60: a frame of %zu bytes not taken: %s\n", length,
++                      !ready(c) ? "the clock is not ready" : !(c->regs[ECON1] & RXEN) ? "ECON1.RXEN is clear" :
++                      c->regs[ECON1] & RXRST ? "ECON1.RXRST is set" : !(c->regs[MACON1] & MARXEN) ?
++                      "MACON1.MARXEN is clear" : !c->link ? "the link is down" : "its length");
++        return length;
++    }
++    if (!accepted(c, in, length)) {
++        return length;
++    }
++    /* As it came off the wire: padded to 60, its FCS after. */
++    memset(frame, 0, sizeof(frame));
++    memcpy(frame, in, length);
++    whole = MAX(length, 60);
++    sum = crc32(0, frame, whole);
++    stl_le_p(frame + whole, sum);
++    whole += 4;
++    need = 6 + whole + (whole & 1);
++    if (c->regs[EPKTCNT] == 255 || room(c) < need) {
++        qemu_log_mask(LOG_GUEST_ERROR, "enc28j60: a frame of %zu bytes dropped: %s\n", whole,
++                      c->regs[EPKTCNT] == 255 ? "EPKTCNT is 255" : "the receive buffer is full");
++        flag(c, RXERIF);
++        return length;
++    }
++    at = get16(c, ERXWRPT);
++    next = at;
++    for (unsigned i = 0; i < need; i++) {
++        next = next_in_region(c, next);
++    }
++    status = whole | 1u << 23 | (frame[0] & 1 ? 1u << 24 : 0) |
++             (memcmp(frame, "\xff\xff\xff\xff\xff\xff", 6) == 0 ? 1u << 25 : 0) |
++             (lduw_be_p(frame + 12) == 0x8808 ? 1u << 27 : 0) | (lduw_be_p(frame + 12) == 0x8100 ? 1u << 30 : 0);
++    {
++        uint8_t head[6] = { next, next >> 8, status, status >> 8, status >> 16, status >> 24 };
++
++        for (unsigned i = 0; i < 6; i++, at = next_in_region(c, at)) {
++            c->buffer[at] = head[i];
++        }
++        for (size_t i = 0; i < whole; i++, at = next_in_region(c, at)) {
++            c->buffer[at] = frame[i];
++        }
++    }
++    put16(c, ERXWRPT, next);
++    c->regs[EPKTCNT]++;
++    c->pktif_lost = false;
++    packets_look(c);
++    return length;
++}
++
++/* --- transmission -------------------------------------------------------------- */
++
++static void tx_status(Enc28j60State *c, unsigned count, uint32_t status, bool aborted)
++{
++    uint16_t at = (get16(c, ETXND) + 1) & LAST;
++    const uint8_t vector[7] = { count, count >> 8, status >> 16, status >> 24, count, count >> 8, 0 };
++
++    for (unsigned i = 0; i < 7; i++, at = (at + 1) & LAST) {
++        c->buffer[at] = vector[i];
++    }
++    c->regs[ECON1] &= ~TXRTS;
++    if (aborted) {
++        c->regs[ESTAT] |= TXABRT;
++        if (c->errata) {
++            c->stuck = true;
++            erratum(c, 12, "a transmission aborted leaves the transmit logic stuck until TXRST");
++        }
++        flag(c, TXERIF);
++    } else {
++        flag(c, TXIF);
++    }
++}
++
++/* The frame from ETXST to ETXND, sent as its control byte or MACON3 says,
++ * or refused for its length; told after the time it takes on the wire. */
++static void tx_done(void *opaque)
++{
++    Enc28j60State *c = opaque;
++    const uint16_t first = get16(c, ETXST), last = get16(c, ETXND);
++    const uint8_t control = c->buffer[first];
++    const uint8_t macon3 = c->regs[MACON3];
++    const unsigned limit = c->regs[MAMXFL] | c->regs[MAMXFL + 1] << 8;
++    uint8_t frame[BUFFER + 64];
++    unsigned length = ((last - first) & LAST), pad = 0;
++    bool crc, huge;
++    uint32_t status = 0;
++
++    if (!(c->regs[ECON1] & TXRTS)) {
++        return;
++    }
++    if (!ready(c)) {
++        timer_mod(c->tx_timer, c->ready);
++        return;
++    }
++    for (unsigned i = 0; i < length; i++) {
++        frame[i] = c->buffer[(first + 1 + i) & LAST];
++    }
++    if (control & 1) {
++        crc = control & 2;
++        huge = control & 8;
++        pad = control & 4 ? 60 : 0;
++    } else {
++        const unsigned padcfg = macon3 >> 5;
++
++        crc = macon3 & TXCRCEN;
++        huge = macon3 & HFRMEN;
++        pad = padcfg == 1 ? 60 : padcfg == 3 || padcfg == 7 ? 64 :
++              padcfg == 5 ? (length >= 14 && lduw_be_p(frame + 12) == 0x8100 ? 64 : 60) : 0;
++    }
++    crc |= pad != 0;    /* padding appends the CRC whatever else says */
++    /* Padded with zeros to that size, the CRC after it. */
++    if (pad && length < pad) {
++        memset(frame + length, 0, pad - length);
++        length = pad;
++    }
++    if (crc) {
++        stl_le_p(frame + length, crc32(0, frame, length));
++        length += 4;
++    }
++    status |= length >= 6 && (frame[0] & 1) ? 1u << 24 : 0;
++    status |= length >= 6 && memcmp(frame, "\xff\xff\xff\xff\xff\xff", 6) == 0 ? 1u << 25 : 0;
++    if (length > limit && !huge) {
++        qemu_log_mask(LOG_GUEST_ERROR, "enc28j60: a frame of %u bytes aborted, MAMXFL being %u\n", length, limit);
++        tx_status(c, length, status | 1u << 30, true);
++        return;
++    }
++    status |= 1u << 23;
++    if (length < 4 + 14 || (uint32_t) crc32(0, frame, length - 4) != (uint32_t) ldl_le_p(frame + length - 4)) {
++        qemu_log_mask(LOG_GUEST_ERROR, "enc28j60: a frame of %u bytes sent with a wrong CRC, which no peer "
++                      "takes\n", length);
++        status |= 1u << 20;
++    } else if (c->phy[PHCON1] & PLOOPBK) {
++        enc_receive(qemu_get_queue(c->nic), frame, length - 4);
++    } else if (c->link) {
++        qemu_send_packet(qemu_get_queue(c->nic), frame, length - 4);
++    }
++    tx_status(c, length, status, false);
++}
++
++static void tx_start(Enc28j60State *c)
++{
++    const unsigned length = (get16(c, ETXND) - get16(c, ETXST)) & LAST;
++
++    if (c->stuck) {
++        erratum(c, 12, "TXRTS set while the transmit logic is stuck: nothing is sent until TXRST");
++        return;
++    }
++    /* Its time on the wire: preamble, frame, FCS and the gap after. */
++    timer_mod(c->tx_timer, MAX(qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL), c->ready) +
++                           (int64_t) (8 + MAX(length, 60) + 4 + 12) * 8 * BIT_NS);
++}
++
++/* --- the DMA ------------------------------------------------------------------- */
++
++static void dma(Enc28j60State *c)
++{
++    const uint16_t start = get16(c, EDMAST), end = get16(c, EDMAND);
++    uint16_t at = start;
++
++    if (c->regs[ECON1] & CSUMEN) {
++        uint32_t sum = 0;
++        unsigned i = 0;
++
++        for (;; at = next_in_region(c, at), i++) {
++            sum += i & 1 ? c->buffer[at] : c->buffer[at] << 8;
++            if (at == end) {
++                break;
++            }
++        }
++        while (sum >> 16) {
++            sum = (sum & 0xffff) + (sum >> 16);
++        }
++        c->regs[EDMACS] = ~sum;
++        c->regs[EDMACS + 1] = ~sum >> 8;
++    } else {
++        uint16_t to = get16(c, EDMADST);
++
++        for (;; at = next_in_region(c, at), to = next_in_region(c, to)) {
++            c->buffer[to] = c->buffer[at];
++            if (at == end) {
++                break;
++            }
++        }
++    }
++    c->regs[ECON1] &= ~DMAST;
++    flag(c, DMAIF);
++}
++
++/* --- the registers --------------------------------------------------------------- */
++
++static unsigned address(const Enc28j60State *c, uint8_t argument)
++{
++    return argument >= 0x1b ? argument : (c->regs[ECON1] & 3) << 5 | argument;
++}
++
++static uint8_t reg_read(Enc28j60State *c, unsigned reg)
++{
++    if (mac_mii(reg) && !ready(c)) {
++        qemu_log_mask(LOG_GUEST_ERROR, "enc28j60: register 0x%02x read before the clock is ready\n", reg);
++        return 0;
++    }
++    switch (reg) {
++    case ESTAT: {
++        const bool clock = ready(c) || (c->errata && c->reset_by_src && c->ready != INT64_MAX);
++
++        if (clock && !ready(c)) {
++            erratum(c, 2, "CLKRDY reads 1 after SRC before the chip is ready");
++        }
++        return (c->regs[ESTAT] & ~CLKRDY) | (clock ? CLKRDY : 0);
++    }
++    case MIRD:
++    case MIRD + 1:
++        /* Scanning, MIRD is the register as it is now. */
++        if ((c->regs[MICMD] & MIISCAN) && !(c->regs[MISTAT] & BUSY)) {
++            const uint16_t value = phy_read(c, c->regs[MIREGADR] & 0x1f);
++
++            c->regs[MIRD] = value;
++            c->regs[MIRD + 1] = value >> 8;
++        }
++        return c->regs[reg];
++    case EREVID:
++        return 0x06;
++    default:
++        return c->regs[reg];
++    }
++}
++
++static void econ1_write(Enc28j60State *c, uint8_t value)
++{
++    const uint8_t was = c->regs[ECON1];
++
++    c->regs[ECON1] = value;
++    if (value & TXRST) {
++        if (c->stuck) {
++            qemu_log_mask(LOG_UNIMP, "enc28j60: TXRST frees the transmit logic\n");
++        }
++        c->stuck = false;
++        timer_del(c->tx_timer);
++        c->regs[ECON1] &= ~TXRTS;
++    } else if ((value & TXRTS) && !(was & TXRTS)) {
++        tx_start(c);
++    } else if (!(value & TXRTS) && (was & TXRTS)) {
++        timer_del(c->tx_timer);     /* the transmission aborted by its program */
++    }
++    if (value & RXRST) {
++        c->regs[ECON1] &= ~RXEN;
++        c->regs[EPKTCNT] = 0;
++        packets_look(c);
++    }
++    if ((value & DMAST) && !(was & DMAST)) {
++        dma(c);
++    }
++}
++
++static void reg_write(Enc28j60State *c, unsigned reg, uint8_t value)
++{
++    if (mac_mii(reg) && !ready(c)) {
++        if (c->reset_by_src && c->errata) {
++            erratum(c, 2, "a MAC, MII or PHY register written within 1 ms of SRC is lost");
++        } else {
++            qemu_log_mask(LOG_GUEST_ERROR, "enc28j60: register 0x%02x written before CLKRDY, lost\n", reg);
++        }
++        return;
++    }
++    switch (reg) {
++    case EIR:
++        c->regs[EIR] = (c->regs[EIR] & (PKTIF | LINKIF)) | (value & (DMAIF | TXIF | TXERIF | RXERIF));
++        interrupt_look(c);
++        break;
++    case EIE:
++        c->regs[EIE] = value & ~0x04;
++        interrupt_look(c);
++        break;
++    case ESTAT:
++        c->regs[ESTAT] = (c->regs[ESTAT] & ~(BUFER | LATECOL | TXABRT)) | (value & (BUFER | LATECOL | TXABRT));
++        break;
++    case ECON1:
++        econ1_write(c, value);
++        break;
++    case ECON2:
++        if (value & PKTDEC) {
++            if (c->regs[EPKTCNT] != 0) {
++                c->regs[EPKTCNT]--;
++            }
++            if (c->errata && c->regs[EPKTCNT] != 0) {
++                c->pktif_lost = true;
++                erratum(c, 6, "PKTDEC clears PKTIF with packets still in the buffer");
++            }
++            packets_look(c);
++        }
++        if ((value & PWRSV) && !(c->regs[ECON2] & PWRSV)) {
++            c->ready = INT64_MAX;
++            c->reset_by_src = false;
++        } else if (!(value & PWRSV) && (c->regs[ECON2] & PWRSV)) {
++            c->ready = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) + START_UP_NS;
++        }
++        c->regs[ECON2] = value & ~PKTDEC;
++        break;
++    case ERXST:
++    case ERXST + 1:
++        c->regs[reg] = value;
++        put16(c, ERXWRPT, get16(c, ERXST));     /* as the data sheet has it */
++        break;
++    case ERXRDPT:
++        c->rdpt_low = value;
++        break;
++    case ERXRDPT + 1: {
++        const uint16_t at = (c->rdpt_low | value << 8) & LAST;
++
++        c->regs[ERXRDPT] = c->rdpt_low;
++        c->regs[ERXRDPT + 1] = value;
++        if (c->errata && !(at & 1)) {
++            char what[96];
++
++            snprintf(what, sizeof(what), "ERXRDPT written even, 0x%04x: the byte there is written over", at);
++            erratum(c, 14, what);
++            c->buffer[at] ^= 0xff;
++        }
++        break;
++    }
++    case ERXWRPT:
++    case ERXWRPT + 1:
++    case EPKTCNT:
++    case MISTAT:
++    case EREVID:
++    case MIRD:
++    case MIRD + 1:
++        qemu_log_mask(LOG_GUEST_ERROR, "enc28j60: register 0x%02x is read only\n", reg);
++        break;
++    case MICMD:
++        c->regs[MICMD] = value & (MIISCAN | MIIRD);
++        if (value & (MIISCAN | MIIRD)) {
++            mii_start(c);
++        } else {
++            c->regs[MISTAT] &= ~SCAN;
++        }
++        break;
++    case MIWR + 1:
++        c->regs[reg] = value;
++        c->mii_write = c->regs[MIWR] | value << 8;
++        c->mii_writing = true;
++        mii_start(c);
++        break;
++    default:
++        c->regs[reg] = value;
++        break;
++    }
++}
++
++/* --- reset ---------------------------------------------------------------------- */
++
++static void enc_clear(Enc28j60State *c, bool by_src)
++{
++    timer_del(c->mii_timer);
++    timer_del(c->tx_timer);
++    memset(c->regs, 0, sizeof(c->regs));
++    c->regs[ECON2] = AUTOINC;
++    put16(c, ERDPT, 0x05fa);
++    put16(c, ERXST, 0x05fa);
++    put16(c, ERXND, 0x1fff);
++    put16(c, ERXRDPT, 0x05fa);
++    c->rdpt_low = 0xfa;
++    c->regs[ERXFCON] = UCEN | CRCEN | BCEN;
++    c->regs[MACLCON1] = 0x0f;
++    c->regs[MACLCON2] = 0x37;
++    put16(c, MAMXFL, 0x0600);
++    c->regs[ECOCON] = 0x04;
++    c->regs[EPAUS] = 0x00;
++    c->regs[EPAUS + 1] = 0x10;
++    c->stuck = c->pktif_lost = c->mii_writing = false;
++    c->reset_by_src = by_src;
++    c->ready = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) + (by_src ? RESET_NS : START_UP_NS);
++    phy_reset(c);
++    interrupt_look(c);
++}
++
++/* --- SPI ------------------------------------------------------------------------ */
++
++static uint32_t enc_transfer(SSIPeripheral *dev, uint32_t in)
++{
++    Enc28j60State *c = ENC28J60(dev);
++    uint8_t out = 0;
++
++    if (c->phase == 0) {
++        c->opcode = in >> 5;
++        c->argument = in & 0x1f;
++        c->phase = 1;
++        if (in == 0xff) {
++            qemu_log_mask(LOG_UNIMP, "enc28j60: SRC, the system reset\n");
++            enc_clear(c, true);
++        }
++        return 0;
++    }
++    switch (c->opcode) {
++    case RCR: {
++        const unsigned reg = address(c, c->argument);
++
++        /* A MAC or MII register comes after a dummy byte. */
++        if (!mac_mii(reg) || c->phase >= 2) {
++            out = reg_read(c, reg);
++        }
++        break;
++    }
++    case RBM:
++        if (c->argument != 0x1a) {
++            qemu_log_mask(LOG_GUEST_ERROR, "enc28j60: RBM with 0x%02x, not 0x1a\n", c->argument);
++            break;
++        }
++        out = c->buffer[get16(c, ERDPT)];
++        if (c->regs[ECON2] & AUTOINC) {
++            put16(c, ERDPT, next_in_region(c, get16(c, ERDPT)));
++        }
++        break;
++    case WBM:
++        if (c->argument != 0x1a) {
++            qemu_log_mask(LOG_GUEST_ERROR, "enc28j60: WBM with 0x%02x, not 0x1a\n", c->argument);
++            break;
++        }
++        c->buffer[get16(c, EWRPT)] = in;
++        if (c->regs[ECON2] & AUTOINC) {
++            put16(c, EWRPT, (get16(c, EWRPT) + 1) & LAST);
++        }
++        break;
++    case WCR:
++        if (c->phase == 1) {
++            reg_write(c, address(c, c->argument), in);
++        }
++        break;
++    case BFS:
++    case BFC:
++        if (c->phase == 1) {
++            const unsigned reg = address(c, c->argument);
++
++            if (mac_mii(reg)) {
++                qemu_log_mask(LOG_GUEST_ERROR, "enc28j60: BFS or BFC on 0x%02x, a MAC or MII register, "
++                              "does nothing\n", reg);
++                break;
++            }
++            reg_write(c, reg, c->opcode == BFS ? c->regs[reg] | in : c->regs[reg] & ~in);
++        }
++        break;
++    default:
++        qemu_log_mask(LOG_GUEST_ERROR, "enc28j60: the instruction 0x%02x is none\n", c->opcode << 5 | c->argument);
++        break;
++    }
++    c->phase++;
++    return out;
++}
++
++static int enc_set_cs(SSIPeripheral *dev, bool off)
++{
++    ENC28J60(dev)->phase = 0;
++    return 0;
++}
++
++/* --- the device ------------------------------------------------------------------- */
++
++static NetClientInfo enc_net = {
++    .type = NET_CLIENT_DRIVER_NIC,
++    .size = sizeof(NICState),
++    .receive = enc_receive,
++    .link_status_changed = enc_link,
++};
++
++static void enc_realize(SSIPeripheral *dev, Error **errp)
++{
++    Enc28j60State *c = ENC28J60(dev);
++
++    c->mii_timer = timer_new_ns(QEMU_CLOCK_VIRTUAL, mii_done, c);
++    c->tx_timer = timer_new_ns(QEMU_CLOCK_VIRTUAL, tx_done, c);
++    qemu_macaddr_default_if_unset(&c->conf.macaddr);
++    c->nic = qemu_new_nic(&enc_net, &c->conf, TYPE_ENC28J60, DEVICE(dev)->id, &DEVICE(dev)->mem_reentrancy_guard, c);
++    qemu_format_nic_info_str(qemu_get_queue(c->nic), c->conf.macaddr.a);
++    c->link = !qemu_get_queue(c->nic)->link_down;
++    enc_clear(c, false);
++}
++
++/* INT, the pin a board connects. */
++static void enc_init(Object *obj)
++{
++    qdev_init_gpio_out_named(DEVICE(obj), &ENC28J60(obj)->interrupt, "int", 1);
++}
++
++static void enc_reset(DeviceState *dev)
++{
++    Enc28j60State *c = ENC28J60(dev);
++
++    enc_clear(c, false);
++    c->phase = 0;
++}
++
++static Property enc_properties[] = {
++    DEFINE_NIC_PROPERTIES(Enc28j60State, conf),
++    DEFINE_PROP_BOOL("errata", Enc28j60State, errata, true),
++    DEFINE_PROP_END_OF_LIST(),
++};
++
++static void enc_class_init(ObjectClass *klass, void *data)
++{
++    DeviceClass *dc = DEVICE_CLASS(klass);
++    SSIPeripheralClass *k = SSI_PERIPHERAL_CLASS(klass);
++
++    k->realize = enc_realize;
++    k->transfer = enc_transfer;
++    k->set_cs = enc_set_cs;
++    k->cs_polarity = SSI_CS_LOW;
++    device_class_set_legacy_reset(dc, enc_reset);
++    device_class_set_props(dc, enc_properties);
++    set_bit(DEVICE_CATEGORY_NETWORK, dc->categories);
++    dc->desc = "Microchip ENC28J60";
++}
++
++static const TypeInfo enc_info = {
++    .name = TYPE_ENC28J60,
++    .parent = TYPE_SSI_PERIPHERAL,
++    .instance_size = sizeof(Enc28j60State),
++    .instance_init = enc_init,
++    .class_init = enc_class_init,
++};
++
++static void enc_types(void)
++{
++    type_register_static(&enc_info);
++}
++
++type_init(enc_types)
 diff --git a/hw/net/esp32_emac.c b/hw/net/esp32_emac.c
 new file mode 100644
 index 0000000..7924fdb
@@ -25590,7 +26656,7 @@ index 0000000..7924fdb
 +
 +type_init(emac_register_types)
 diff --git a/hw/net/meson.build b/hw/net/meson.build
-index 00a9e9d..ae2ebf9 100644
+index 00a9e9d..18a8428 100644
 --- a/hw/net/meson.build
 +++ b/hw/net/meson.build
 @@ -21,6 +21,7 @@ system_ss.add(when: 'CONFIG_SMC91C111', if_true: files('smc91c111.c'))
@@ -25601,11 +26667,12 @@ index 00a9e9d..ae2ebf9 100644
  system_ss.add(when: 'CONFIG_XGMAC', if_true: files('xgmac.c'))
  system_ss.add(when: 'CONFIG_MIPSNET', if_true: files('mipsnet.c'))
  system_ss.add(when: 'CONFIG_XILINX_AXI', if_true: files('xilinx_axienet.c'))
-@@ -69,4 +70,6 @@ system_ss.add(when: 'CONFIG_ROCKER', if_true: files(
+@@ -69,4 +70,7 @@ system_ss.add(when: 'CONFIG_ROCKER', if_true: files(
  ), if_false: files('rocker/qmp-norocker.c'))
  system_ss.add(files('rocker/rocker-hmp-cmds.c'))
  
 +system_ss.add(when: 'CONFIG_W5500', if_true: files('w5500.c'))
++system_ss.add(when: 'CONFIG_ENC28J60', if_true: files('enc28j60.c'))
 +
  subdir('can')
 diff --git a/hw/net/w5500.c b/hw/net/w5500.c
@@ -33332,10 +34399,10 @@ index 3132842..23e21bd 100644
  }
  
 diff --git a/target/avr/cpu.h b/target/avr/cpu.h
-index 4725535..87b9510 100644
+index 4725535..fc6ab8a 100644
 --- a/target/avr/cpu.h
 +++ b/target/avr/cpu.h
-@@ -244,4 +244,14 @@ bool avr_cpu_tlb_fill(CPUState *cs, vaddr address, int size,
+@@ -244,4 +244,15 @@ bool avr_cpu_tlb_fill(CPUState *cs, vaddr address, int size,
  
  #include "exec/cpu-all.h"
  
@@ -33345,13 +34412,14 @@ index 4725535..87b9510 100644
 +    void (*spm)(void *opaque, uint32_t pc, uint32_t z, uint16_t word);
 +    void (*wdr)(void *opaque);
 +    uint32_t flash_size;    /* a power of two, which the program counter wraps at; or 0 */
++    void (*vectored)(void *opaque, int index); /* interrupt `index` taken, its flag cleared by that */
 +} AVRParts;
 +
 +extern AVRParts avr_parts;
 +
  #endif /* QEMU_AVR_CPU_H */
 diff --git a/target/avr/helper.c b/target/avr/helper.c
-index 345708a..2167e38 100644
+index 345708a..8f8e524 100644
 --- a/target/avr/helper.c
 +++ b/target/avr/helper.c
 @@ -19,6 +19,7 @@
@@ -33371,7 +34439,17 @@ index 345708a..2167e38 100644
  bool avr_cpu_exec_interrupt(CPUState *cs, int interrupt_request)
  {
      CPUAVRState *env = cpu_env(cs);
-@@ -116,6 +119,11 @@ bool avr_cpu_tlb_fill(CPUState *cs, vaddr address, int size,
+@@ -61,6 +64,9 @@ bool avr_cpu_exec_interrupt(CPUState *cs, int interrupt_request)
+             if (!env->intsrc) {
+                 cs->interrupt_request &= ~CPU_INTERRUPT_HARD;
+             }
++            if (avr_parts.vectored) {
++                avr_parts.vectored(avr_parts.opaque, index);
++            }
+             return true;
+         }
+     }
+@@ -116,6 +122,11 @@ bool avr_cpu_tlb_fill(CPUState *cs, vaddr address, int size,
      if (mmu_idx == MMU_CODE_IDX) {
          /* Access to code in flash. */
          paddr = OFFSET_CODE + address;
@@ -33383,7 +34461,7 @@ index 345708a..2167e38 100644
          prot = PAGE_READ | PAGE_EXEC;
          if (paddr >= OFFSET_DATA) {
              /*
-@@ -199,7 +207,22 @@ void helper_break(CPUAVRState *env)
+@@ -199,7 +210,22 @@ void helper_break(CPUAVRState *env)
  
  void helper_wdr(CPUAVRState *env)
  {
