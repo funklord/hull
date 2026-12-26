@@ -30309,19 +30309,20 @@ index c3cf32e..ecb2bd9 100644
  
  static const TypeInfo esp32_info = {
 diff --git a/hw/xtensa/esp32s3.c b/hw/xtensa/esp32s3.c
-index 5a60acf..0b71f07 100644
+index 5a60acf..a653637 100644
 --- a/hw/xtensa/esp32s3.c
 +++ b/hw/xtensa/esp32s3.c
-@@ -9,6 +9,8 @@
+@@ -9,6 +9,9 @@
   */
  
  #include "qemu/osdep.h"
++#include "hw/qdev-clock.h"
 +#include "hw/misc/dwc2_otg.h"
 +#include "hw/block/flash_fault.h"
  #include "qemu/log.h"
  #include "qemu/error-report.h"
  #include "qemu/units.h"
-@@ -22,6 +24,9 @@
+@@ -22,6 +25,9 @@
  #include "hw/misc/unimp.h"
  #include "hw/irq.h"
  #include "hw/i2c/i2c.h"
@@ -30331,7 +30332,7 @@ index 5a60acf..0b71f07 100644
  #include "hw/qdev-properties.h"
  
  #include "qemu/osdep.h"
-@@ -49,6 +54,7 @@
+@@ -49,6 +55,7 @@
  #include "hw/misc/esp32s3_cache.h"
  #include "hw/char/esp32s3_uart.h"
  #include "hw/misc/esp32s3_rng.h"
@@ -30339,7 +30340,7 @@ index 5a60acf..0b71f07 100644
  
  #include "hw/nvram/esp32s3_efuse.h"
  #include "hw/xtensa/esp32s3_clk.h"
-@@ -61,6 +67,9 @@
+@@ -61,6 +68,9 @@
  #include "hw/timer/esp32s3_timg.h"
  #include "hw/timer/esp32s3_systimer.h"
  #include "hw/gpio/esp32s3_gpio.h"
@@ -30349,7 +30350,11 @@ index 5a60acf..0b71f07 100644
  #include "hw/misc/esp32s3_xts_aes.h"
  #include "hw/misc/esp32s3_pms.h"
  #include "hw/net/can/esp32s3_twai.h"
-@@ -123,6 +132,7 @@ typedef struct Esp32s3SocState {
+@@ -120,9 +130,11 @@ typedef struct Esp32s3SocState {
+ 
+     /*< public >*/
+     XtensaCPU cpu[ESP32S3_CPU_COUNT];
++    Clock *cpu_clk;
      Esp32s3IntMatrixState intmatrix;
      ESP32S3UARTState uart[ESP32S3_UART_COUNT];
      ESP32S3GPIOState gpio;
@@ -30357,7 +30362,7 @@ index 5a60acf..0b71f07 100644
      Esp32s3RngState rng;
      Esp32S3TWAIState twai;
  
-@@ -194,6 +204,19 @@ static void esp32s3_dig_reset(void *opaque, int n, int level)
+@@ -194,6 +206,19 @@ static void esp32s3_dig_reset(void *opaque, int n, int level)
      }
  }
  
@@ -30377,7 +30382,7 @@ index 5a60acf..0b71f07 100644
  /*
   * Hold a core while RTC_CNTL stalls it, or while it waits out a reset by the
   * other core (below). The stall is RTC state: resetting the core does not
-@@ -422,6 +445,9 @@ struct Esp32s3MachineState {
+@@ -422,6 +447,9 @@ struct Esp32s3MachineState {
  
      Esp32s3SocState esp32s3;
      DeviceState *flash_dev;
@@ -30387,7 +30392,7 @@ index 5a60acf..0b71f07 100644
  };
  #define TYPE_ESP32S3_MACHINE MACHINE_TYPE_NAME("esp32s3")
  
-@@ -453,6 +479,24 @@ static void esp32s3_init_openeth(Esp32s3SocState *ms)
+@@ -453,6 +481,24 @@ static void esp32s3_init_openeth(Esp32s3SocState *ms)
  }
  
  
@@ -30412,7 +30417,7 @@ index 5a60acf..0b71f07 100644
  static void esp32s3_soc_realize(DeviceState *dev, Error **errp)
  {
      Esp32s3SocState *s = ESP32S3_SOC(dev);
-@@ -493,6 +537,9 @@ static void esp32s3_soc_realize(DeviceState *dev, Error **errp)
+@@ -493,6 +539,9 @@ static void esp32s3_soc_realize(DeviceState *dev, Error **errp)
      memory_region_init_ram(rtcfast, NULL, "esp32s3.rtcfast",
                             memmap[ESP32S3_MEMREGION_RTCFAST].size, &error_fatal);
      memory_region_add_subregion(sys_mem, memmap[ESP32S3_MEMREGION_RTCFAST].base, rtcfast);
@@ -30422,7 +30427,7 @@ index 5a60acf..0b71f07 100644
  
      for (int i = 0; i < ms->smp.cpus; ++i) {
          qdev_realize(DEVICE(&s->cpu[i]), NULL, &error_fatal);
-@@ -509,6 +556,7 @@ static void esp32s3_soc_realize(DeviceState *dev, Error **errp)
+@@ -509,6 +558,7 @@ static void esp32s3_soc_realize(DeviceState *dev, Error **errp)
  
      qdev_realize(DEVICE(&s->rtc_cntl), &s->rtc_bus, &error_fatal);
      esp32s3_soc_add_periph_device(sys_mem, &s->rtc_cntl, DR_REG_RTCCNTL_BASE);
@@ -30430,7 +30435,20 @@ index 5a60acf..0b71f07 100644
  
      qdev_connect_gpio_out_named(DEVICE(&s->rtc_cntl), ESP32S3_RTC_DIG_RESET_GPIO, 0,
                                  qdev_get_gpio_in_named(dev, ESP32S3_RTC_DIG_RESET_GPIO, 0));
-@@ -661,6 +709,7 @@ static void esp32s3_soc_init(Object *obj)
+@@ -628,6 +678,12 @@ static void esp32s3_soc_init(Object *obj)
+         {
+             s->cpu[i].env.sregs[PRID] = 0xabab;
+         }
++        /* One clock for both cores, which the system registers move. */
++        if (i == 0) {
++            s->cpu_clk = clock_new(obj, "cpu-clk");
++            clock_set_hz(s->cpu_clk, clock_get_hz(s->cpu[0].clock));
++        }
++        qdev_connect_clock_in(DEVICE(&s->cpu[i]), "clk-in", s->cpu_clk);
+ 
+         snprintf(name, sizeof(name), "cpu%d-mem", i);
+         memory_region_init(&s->cpu_specific_mem[i], NULL, name, UINT32_MAX);
+@@ -661,6 +717,7 @@ static void esp32s3_soc_init(Object *obj)
  
      qdev_init_gpio_in_named(DEVICE(s), esp32s3_dig_reset,  ESP32S3_RTC_DIG_RESET_GPIO, 1);
      qdev_init_gpio_in_named(DEVICE(s), esp32s3_cpu_reset,  ESP32S3_RTC_CPU_RESET_GPIO, ESP32S3_CPU_COUNT);
@@ -30438,7 +30456,7 @@ index 5a60acf..0b71f07 100644
      qdev_init_gpio_in_named(DEVICE(s), esp32s3_cpu_stall,  ESP32S3_RTC_CPU_STALL_GPIO, ESP32S3_CPU_COUNT);
      qdev_init_gpio_in_named(DEVICE(s), esp32s3_clk_update, ESP32S3_RTC_CLK_UPDATE_GPIO, 1);
  
-@@ -716,6 +765,95 @@ static void esp32s3_soc_add_unimp_device(MemoryRegion *dest, const char* name, h
+@@ -716,6 +773,95 @@ static void esp32s3_soc_add_unimp_device(MemoryRegion *dest, const char* name, h
      g_free(name_apb);
  }
  
@@ -30534,7 +30552,7 @@ index 5a60acf..0b71f07 100644
  static void esp32s3_machine_init(MachineState *machine)
  {
      DriveInfo *dinfo = drive_get(IF_MTD, 0, 0);
-@@ -756,6 +894,7 @@ static void esp32s3_machine_init(MachineState *machine)
+@@ -756,6 +902,7 @@ static void esp32s3_machine_init(MachineState *machine)
      object_initialize_child(OBJECT(ss), "efuse", &ss->efuse, TYPE_ESP32S3_EFUSE);
      object_initialize_child(OBJECT(ss), "jtag", &ss->jtag, TYPE_ESP32C3_JTAG);
      object_initialize_child(OBJECT(ss), "gpio", &ss->gpio, TYPE_ESP32S3_GPIO);
@@ -30542,7 +30560,15 @@ index 5a60acf..0b71f07 100644
      object_initialize_child(OBJECT(ss), "rng", &ss->rng, TYPE_ESP32S3_RNG);
  
      object_initialize_child(OBJECT(ss), "clock", &ss->clock, TYPE_ESP32S3_CLOCK);
-@@ -856,6 +995,8 @@ static void esp32s3_machine_init(MachineState *machine)
+@@ -833,6 +980,7 @@ static void esp32s3_machine_init(MachineState *machine)
+ 
+     /* System clock realization */
+     {
++        ss->clock.cpu_clk = ss->cpu_clk;
+         sysbus_realize(SYS_BUS_DEVICE(&ss->clock), &error_fatal);
+         MemoryRegion *mr = sysbus_mmio_get_region(SYS_BUS_DEVICE(&ss->clock), 0);
+         memory_region_add_subregion_overlap(sys_mem, DR_REG_SYSTEM_BASE, mr, 0);
+@@ -856,6 +1004,8 @@ static void esp32s3_machine_init(MachineState *machine)
          /* Connect the Watchdog interrupt line to the interrupt matrix */
          qdev_connect_gpio_out_named(DEVICE(&ss->timg[0]), ESP32S3_WDT_IRQ_INTERRUPT, 0,
                                      qdev_get_gpio_in(intmatrix_dev, ETS_TG0_WDT_LEVEL_INTR_SOURCE));
@@ -30551,7 +30577,7 @@ index 5a60acf..0b71f07 100644
      }
      {
          sysbus_realize(SYS_BUS_DEVICE(&ss->timg[1]), &error_fatal);
-@@ -870,6 +1011,8 @@ static void esp32s3_machine_init(MachineState *machine)
+@@ -870,6 +1020,8 @@ static void esp32s3_machine_init(MachineState *machine)
          /* Connect the Watchdog interrupt line to the interrupt matrix */
          qdev_connect_gpio_out_named(DEVICE(&ss->timg[1]), ESP32S3_WDT_IRQ_INTERRUPT, 0,
                                      qdev_get_gpio_in(intmatrix_dev, ETS_TG1_WDT_LEVEL_INTR_SOURCE));
@@ -30560,7 +30586,7 @@ index 5a60acf..0b71f07 100644
      }
  
      /* System timer */
-@@ -884,16 +1027,121 @@ static void esp32s3_machine_init(MachineState *machine)
+@@ -884,16 +1036,121 @@ static void esp32s3_machine_init(MachineState *machine)
      }
  
  
@@ -30684,7 +30710,7 @@ index 5a60acf..0b71f07 100644
  
      }
  
-@@ -1003,6 +1251,14 @@ static void esp32s3_machine_init(MachineState *machine)
+@@ -1003,6 +1260,14 @@ static void esp32s3_machine_init(MachineState *machine)
      esp32s3_soc_add_unimp_device(sys_mem, "esp32s3.iomux", DR_REG_IO_MUX_BASE, 0x2000);
  
      
@@ -30699,7 +30725,7 @@ index 5a60acf..0b71f07 100644
      esp32s3_machine_init_sd(ss);
  
      /* Need MMU initialized prior to ELF loading,
-@@ -1114,6 +1370,16 @@ static void esp32s3_machine_class_init(ObjectClass *oc, void *data)
+@@ -1114,6 +1379,16 @@ static void esp32s3_machine_class_init(ObjectClass *oc, void *data)
      mc->default_cpus = 2;
      mc->default_ram_size = 0;
      mc->fixup_ram_size = esp32s3_fixup_ram_size;
@@ -30717,7 +30743,7 @@ index 5a60acf..0b71f07 100644
  
  static const TypeInfo esp32s3_info = {
 diff --git a/hw/xtensa/esp32s3_clk.c b/hw/xtensa/esp32s3_clk.c
-index 97ddd1e..e2f026b 100644
+index 97ddd1e..e2eaf94 100644
 --- a/hw/xtensa/esp32s3_clk.c
 +++ b/hw/xtensa/esp32s3_clk.c
 @@ -19,6 +19,7 @@
@@ -30728,7 +30754,7 @@ index 97ddd1e..e2f026b 100644
  
  #define CLOCK_DEBUG      0
  #define CLOCK_WARNING    0
-@@ -46,6 +47,13 @@ static uint32_t esp32s3_clock_get_ext_dev_enc_dec_ctrl(ESP32S3ClockState *s)
+@@ -46,6 +47,51 @@ static uint32_t esp32s3_clock_get_ext_dev_enc_dec_ctrl(ESP32S3ClockState *s)
      return s->sys_ext_dev_enc_dec_ctrl;
  }
  
@@ -30739,28 +30765,67 @@ index 97ddd1e..e2f026b 100644
 +                                       FIELD_EX32(s->sysclk, SYSTEM_SYSCLK_CONF, PRE_DIV_CNT)));
 +}
 +
++/* The cores' clock as the registers have it: the crystal's 40 MHz or the
++ * 17.5 MHz RC over PRE_DIV_CNT + 1, or the PLL's 80, 160 or 240 MHz by
++ * CPUPERIOD_SEL, 240 only from the 480 MHz PLL. CCOUNT counted 40 MHz
++ * whatever they said, half an 80 MHz clock's rate and a sixth of 240's. */
++static uint32_t esp32s3_clock_cpu_hz(ESP32S3ClockState *s)
++{
++    const uint32_t select = FIELD_EX32(s->sysclk, SYSTEM_SYSCLK_CONF, SOC_CLK_SEL);
++    const uint32_t divider = FIELD_EX32(s->sysclk, SYSTEM_SYSCLK_CONF, PRE_DIV_CNT) + 1;
++    const uint32_t period = FIELD_EX32(s->cpuperconf, SYSTEM_CPU_PER_CONF, CPUPERIOD_SEL);
++    const bool pll_480 = FIELD_EX32(s->cpuperconf, SYSTEM_CPU_PER_CONF, PLL_FREQ_SEL) == ESP32S3_FREQ_SEL_PLL_480;
++
++    if (select == ESP32S3_CLK_SEL_PLL) {
++        if (period == ESP32S3_PERIOD_SEL_80) {
++            return 80000000;
++        }
++        if (period == ESP32S3_PERIOD_SEL_240 && pll_480) {
++            return 240000000;
++        }
++        if (period != ESP32S3_PERIOD_SEL_160) {
++            qemu_log_mask(LOG_GUEST_ERROR, "esp32s3 clock: CPUPERIOD_SEL %u with the %s MHz PLL is no clock "
++                          "the chip has, taken as 160 MHz\n", period, pll_480 ? "480" : "320");
++        }
++        return 160000000;
++    }
++    return (select == ESP32S3_CLK_SEL_RCFAST ? 17500000 : 40000000) / divider;
++}
++
++static void esp32s3_clock_cpu(ESP32S3ClockState *s)
++{
++    const uint32_t hz = esp32s3_clock_cpu_hz(s);
++
++    if (s->cpu_clk != NULL && clock_get_hz(s->cpu_clk) != hz) {
++        qemu_log_mask(CPU_LOG_RESET, "esp32s3 clock: the cores at %u Hz (SYSCLK_CONF 0x%08x, CPU_PER_CONF 0x%08x)\n",
++                      hz, s->sysclk, s->cpuperconf);
++        clock_update_hz(s->cpu_clk, hz);
++    }
++}
++
  static uint64_t esp32s3_clock_read(void *opaque, hwaddr addr, unsigned int size)
  {
      ESP32S3ClockState *s = ESP32S3_CLOCK(opaque);
-@@ -103,6 +111,17 @@ static void esp32s3_clock_write(void *opaque, hwaddr addr, uint64_t value,
+@@ -103,6 +149,18 @@ static void esp32s3_clock_write(void *opaque, hwaddr addr, uint64_t value,
          case A_SYSTEM_EXTERNAL_DEVICE_ENCRYPT_DECRYPT_CONTROL:
              s->sys_ext_dev_enc_dec_ctrl = value;
              break;
-+        /* Kept, and nothing runs at another speed for it: firmware reads the
-+         * clock it chose back, and waits for it to be so. The crystal's own
-+         * frequency is read only. */
++        /* The cores' clock, which CCOUNT counts, follows both; the instructions
++         * run no faster for it. The crystal's own frequency is read only. */
 +        case A_SYSTEM_CPU_PER_CONF:
 +            s->cpuperconf = value;
++            esp32s3_clock_cpu(s);
 +            break;
 +        case A_SYSTEM_SYSCLK_CONF:
 +            s->sysclk = (value & ~R_SYSTEM_SYSCLK_CONF_CLK_XTAL_FREQ_MASK) |
 +                        (s->sysclk & R_SYSTEM_SYSCLK_CONF_CLK_XTAL_FREQ_MASK);
 +            esp32s3_clock_apb(s);
++            esp32s3_clock_cpu(s);
 +            break;
          case A_SYSTEM_BT_LPCK_DIV_INT:
              s->bt_lpck_div_int = value & 0xFFF;   /* 12-bit divider */
              break;
-@@ -128,9 +147,10 @@ static void esp32s3_clock_reset_hold(Object *obj, ResetType type)
+@@ -128,13 +186,15 @@ static void esp32s3_clock_reset_hold(Object *obj, ResetType type)
      ESP32S3ClockState *s = ESP32S3_CLOCK(obj);
      /* On board reset, set the proper clocks and dividers */
      s->sysclk = ( 1 << R_SYSTEM_SYSCLK_CONF_PRE_DIV_CNT_SHIFT) |
@@ -30772,6 +30837,11 @@ index 97ddd1e..e2f026b 100644
  
      /* Divider for PLL clock and APB  frequency */
      s->cpuperconf = (ESP32S3_PERIOD_SEL_80 << R_SYSTEM_CPU_PER_CONF_CPUPERIOD_SEL_SHIFT) |
+                     (ESP32S3_FREQ_SEL_PLL_480 << R_SYSTEM_CPU_PER_CONF_PLL_FREQ_SEL_SHIFT);
++    esp32s3_clock_cpu(s);
+ 
+     /* Bluetooth low-power clock at its reset values: divider 255, fractional
+      * divider 1/1, source the internal 8 MHz oscillator. */
 diff --git a/hw/xtensa/esp8266.c b/hw/xtensa/esp8266.c
 new file mode 100644
 index 0000000..8d37dbb
@@ -34512,6 +34582,52 @@ index 2493bd6..efba13d 100644
  
      DWCSDMMCState sdmmc;
      DeviceState *eth;
+diff --git a/include/hw/xtensa/esp32s3_clk.h b/include/hw/xtensa/esp32s3_clk.h
+index da9aa3c..556ebb4 100644
+--- a/include/hw/xtensa/esp32s3_clk.h
++++ b/include/hw/xtensa/esp32s3_clk.h
+@@ -12,6 +12,7 @@
+ #include "hw/hw.h"
+ #include "hw/sysbus.h"
+ #include "hw/registerfields.h"
++#include "hw/clock.h"
+ 
+ #define TYPE_ESP32S3_CLOCK "esp32s3.soc.clk"
+ #define ESP32S3_CLOCK(obj) OBJECT_CHECK(ESP32S3ClockState, (obj), TYPE_ESP32S3_CLOCK)
+@@ -29,16 +30,19 @@
+ #define ESP32S3_CLK_SEL_RCFAST  2
+ 
+ /**
+- * Values for SYSTEM_PLL_FREQ_SEL
++ * Values for SYSTEM_PLL_FREQ_SEL: 1 the 480 MHz PLL, as the chip starts and
++ * as ESP-IDF's clk_ll_bbpll_set_freq_mhz sets it for 240 MHz (they were the
++ * other way round, which the cores' clock following them showed).
+  */
+-#define ESP32S3_FREQ_SEL_PLL_480    0
+-#define ESP32S3_FREQ_SEL_PLL_320    1
++#define ESP32S3_FREQ_SEL_PLL_480    1
++#define ESP32S3_FREQ_SEL_PLL_320    0
+ 
+ /**
+  * Values for SYSTEM_CPUPERIOD_SEL
+ */
+ #define ESP32S3_PERIOD_SEL_80       0
+ #define ESP32S3_PERIOD_SEL_160      1
++#define ESP32S3_PERIOD_SEL_240      2
+ 
+ 
+ typedef struct ESP32S3ClockState {
+@@ -64,6 +68,10 @@ typedef struct ESP32S3ClockState {
+     uint32_t app_cpu_addr;
+     
+     uint32_t sys_ext_dev_enc_dec_ctrl;
++
++    /* The cores' clock, which CCOUNT counts: set by the machine before this
++     * is realized, and moved with SOC_CLK_SEL, PRE_DIV_CNT and CPUPERIOD_SEL. */
++    Clock *cpu_clk;
+ } ESP32S3ClockState;
+ 
+ typedef struct ESP32S3ClockClass {
 diff --git a/target/arm/cpu.h b/target/arm/cpu.h
 index d86e641..fd99c74 100644
 --- a/target/arm/cpu.h
