@@ -9262,10 +9262,10 @@ index 98f3cf5..7d55161 100644
          break;
      case 0xd14: /* Configuration Control.  */
 diff --git a/hw/mips/Kconfig b/hw/mips/Kconfig
-index b09c89a..9edb58e 100644
+index b09c89a..17284ab 100644
 --- a/hw/mips/Kconfig
 +++ b/hw/mips/Kconfig
-@@ -20,6 +20,17 @@ config MIPSSIM
+@@ -20,6 +20,18 @@ config MIPSSIM
      select SERIAL_MM
      select MIPSNET
  
@@ -9278,6 +9278,7 @@ index b09c89a..9edb58e 100644
 +    select SSI_M25P80
 +    select UNIMP
 +    select USB_EHCI_SYSBUS
++    select DEVICE_TREE
 +    select USB_OHCI_SYSBUS
 +
  config JAZZ
@@ -9297,10 +9298,10 @@ index fcbee53..b328cf7 100644
  endif
 diff --git a/hw/mips/mt7628.c b/hw/mips/mt7628.c
 new file mode 100644
-index 0000000..920ee20
+index 0000000..956eb5a
 --- /dev/null
 +++ b/hw/mips/mt7628.c
-@@ -0,0 +1,1105 @@
+@@ -0,0 +1,1227 @@
 +/*
 + * mt7628.c -- MediaTek's MT7628AN and MT7688AN, the router's SoC, as the
 + * LinkIt Smart 7688 has it, for hull: a 24KEc of 580 MHz, 128 MB, three UARTs,
@@ -9339,6 +9340,7 @@ index 0000000..920ee20
 +#include "qemu/log.h"
 +#include "qemu/timer.h"
 +#include "qemu/units.h"
++#include <libfdt.h>
 +#include "qapi/error.h"
 +#include "qapi/visitor.h"
 +#include "cpu.h"
@@ -9358,6 +9360,7 @@ index 0000000..920ee20
 +#include "net/net.h"
 +#include "sysemu/block-backend.h"
 +#include "sysemu/blockdev.h"
++#include "sysemu/device_tree.h"
 +#include "sysemu/dma.h"
 +#include "sysemu/reset.h"
 +#include "sysemu/runstate.h"
@@ -10251,6 +10254,8 @@ index 0000000..920ee20
 +typedef struct Start {
 +    MIPSCPU *cpu;
 +    uint64_t at;
++    bool args;                      /* a0 to a3 set, for a Linux */
++    target_ulong a[4];
 +} Start;
 +
 +static void start_reset(void *opaque)
@@ -10261,6 +10266,114 @@ index 0000000..920ee20
 +    if (start->at != 0) {
 +        start->cpu->env.CP0_Status &= ~(1 << CP0St_ERL);
 +        start->cpu->env.active_tc.PC = start->at;
++    }
++    if (start->args) {
++        for (unsigned i = 0; i < 4; i++) {
++            start->cpu->env.active_tc.gpr[4 + i] = start->a[i];
++        }
++    }
++}
++
++/*
++ * What a boot loader tells a Linux, as U-Boot's bootm does on a MIPS: an
++ * initrd (-initrd) at the top of the RAM, page-aligned, where the kernel and
++ * what it unpacks itself into do not reach, and either a device tree (-dtb),
++ * its /chosen given linux,initrd-start and -end and -append's bootargs, passed
++ * by the UHI convention (a0 -2, a1 the tree), or else the command line as
++ * argc and argv (a0, a1), "rd_start=0x8... rd_size=N" before -append's text,
++ * as arch/mips/kernel/setup.c reads them. The arguments, the strings and the
++ * tree are in the 64 KiB at the RAM's end, above the initrd.
++ */
++#define ARGS_SIZE (64 * KiB)
++
++static void linux_args(MachineState *machine, Start *start, uint64_t kernel_high)
++{
++    const char *append = machine->kernel_cmdline ? machine->kernel_cmdline : "";
++    hwaddr args = machine->ram_size - ARGS_SIZE;
++    hwaddr initrd_at = 0;
++    int64_t initrd_size = 0;
++
++    if (machine->initrd_filename) {
++        initrd_size = get_image_size(machine->initrd_filename);
++        if (initrd_size < 0) {
++            error_report("the initrd %s could not be read", machine->initrd_filename);
++            exit(1);
++        }
++        initrd_at = QEMU_ALIGN_DOWN(args - initrd_size, 4 * KiB);
++        if (initrd_size > args || initrd_at < kernel_high) {
++            error_report("the initrd %s, %" PRId64 " bytes, does not fit between the kernel's end at 0x%"
++                         PRIx64 " and the RAM's at 0x%" HWADDR_PRIx, machine->initrd_filename, initrd_size,
++                         kernel_high, args);
++            exit(1);
++        }
++        if (load_image_targphys(machine->initrd_filename, initrd_at, initrd_size) != initrd_size) {
++            error_report("the initrd %s could not be loaded", machine->initrd_filename);
++            exit(1);
++        }
++    }
++    if (machine->dtb) {
++        int size;
++        void *fdt = load_device_tree(machine->dtb, &size);
++
++        if (fdt == NULL) {
++            error_report("the device tree %s could not be read", machine->dtb);
++            exit(1);
++        }
++        if (fdt_path_offset(fdt, "/chosen") < 0) {
++            qemu_fdt_add_subnode(fdt, "/chosen");
++        }
++        if (initrd_size > 0) {
++            qemu_fdt_setprop_cell(fdt, "/chosen", "linux,initrd-start", initrd_at);
++            qemu_fdt_setprop_cell(fdt, "/chosen", "linux,initrd-end", initrd_at + initrd_size);
++        }
++        if (machine->kernel_cmdline && machine->kernel_cmdline[0]) {
++            qemu_fdt_setprop_string(fdt, "/chosen", "bootargs", machine->kernel_cmdline);
++        }
++        fdt_pack(fdt);
++        size = fdt_totalsize(fdt);
++        if (size > ARGS_SIZE) {
++            error_report("the device tree %s, %d bytes, is over the %u it has room for", machine->dtb, size,
++                         (unsigned) ARGS_SIZE);
++            exit(1);
++        }
++        rom_add_blob_fixed("mt7628.dtb", fdt, size, args);
++        g_free(fdt);
++        start->a[0] = (target_ulong) -2;
++        start->a[1] = cpu_mips_phys_to_kseg0(NULL, args);
++        start->a[2] = 0;
++        start->a[3] = 0;
++    } else {
++        /* argv[0] empty, argv[1] the line, argv[2] NULL; envp, NULL alone. */
++        g_autofree char *line = initrd_size > 0
++            ? g_strdup_printf("rd_start=0x%08" PRIx32 " rd_size=%" PRId64 "%s%s",
++                              (uint32_t) cpu_mips_phys_to_kseg0(NULL, initrd_at), initrd_size,
++                              append[0] ? " " : "", append)
++            : g_strdup(append);
++        size_t len = strlen(line) + 1;
++        uint32_t *block;
++
++        if (len > ARGS_SIZE - 32) {
++            error_report("the command line, %zu bytes, is over the %u it has room for", len,
++                         (unsigned) ARGS_SIZE - 32);
++            exit(1);
++        }
++        block = g_malloc0(32 + len);
++        block[0] = cpu_to_le32(cpu_mips_phys_to_kseg0(NULL, args + 16));
++        block[1] = cpu_to_le32(cpu_mips_phys_to_kseg0(NULL, args + 32));
++        block[2] = 0;
++        block[3] = 0;   /* envp */
++        memcpy((char *) block + 32, line, len);
++        rom_add_blob_fixed("mt7628.args", block, 32 + len, args);
++        g_free(block);
++        start->a[0] = 2;
++        start->a[1] = cpu_mips_phys_to_kseg0(NULL, args);
++        start->a[2] = cpu_mips_phys_to_kseg0(NULL, args + 12);
++        start->a[3] = 0;
++    }
++    start->args = true;
++    if (initrd_size > 0) {
++        qemu_log("mt7628: the initrd %s, %" PRId64 " bytes, at 0x%" HWADDR_PRIx ", told by %s\n",
++                 machine->initrd_filename, initrd_size, initrd_at, machine->dtb ? "the device tree" : "rd_start");
 +    }
 +}
 +
@@ -10377,21 +10490,31 @@ index 0000000..920ee20
 +        ssize_t size = load_elf(machine->kernel_filename, NULL, cpu_mips_kseg0_to_phys, NULL, &entry, NULL, &high,
 +                                NULL, 0, EM_MIPS, 1, 0);
 +
-+        if (size < 0) {
++        if (size >= 0) {
++            high = cpu_mips_kseg0_to_phys(NULL, high);
++        } else {
 +            hwaddr load;
 +
 +            size = load_uimage_as(machine->kernel_filename, &load, NULL, NULL, cpu_mips_kseg0_to_phys, NULL, NULL);
 +            entry = load;
++            high = cpu_mips_kseg0_to_phys(NULL, load) + size;
 +        }
 +        if (size < 0) {
 +            size = load_image_targphys(machine->kernel_filename, 0, machine->ram_size);
 +            entry = (int32_t) 0x80000000;
++            high = size;
 +        }
 +        if (size < 0) {
 +            error_report("the kernel %s could not be loaded", machine->kernel_filename);
 +            exit(1);
 +        }
 +        start->at = entry;
++        if (machine->initrd_filename || machine->dtb || (machine->kernel_cmdline && machine->kernel_cmdline[0])) {
++            linux_args(machine, start, high);
++        }
++    } else if (machine->initrd_filename || machine->dtb) {
++        error_report("-initrd and -dtb are a Linux's, given by -kernel");
++        exit(1);
 +    }
 +}
 +

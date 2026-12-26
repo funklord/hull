@@ -984,10 +984,12 @@ static const key pc_keys[] = {
 	{ .name = "tpm",     .type = BOOLEAN },
 	{ .name = "state",   .type = STRING, .value = nonempty },
 	{ .name = "boot_key", .type = COUNT },
-	/* A board's: a Linux on a Malta, its initramfs and its command line,
-	 * and a clock that counts instructions, 2^N ns each. */
+	/* A board's: a Linux on a Malta or a LinkIt Smart 7688, its initramfs,
+	 * its command line and the LinkIt's device tree, and a clock that
+	 * counts instructions, 2^N ns each. */
 	{ .name = "initrd",  .type = STRING, .value = nonempty },
 	{ .name = "append",  .type = STRING, .value = nonempty },
+	{ .name = "dtb",     .type = STRING, .value = nonempty },
 	{ .name = "icount",  .type = COUNT },
 	/* What a board's chance runs from -- which bits a cut leaves, when its
 	 * supply dips -- so that a run is made again exactly. */

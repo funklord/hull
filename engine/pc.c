@@ -208,6 +208,7 @@ struct hull_machine {
 	unsigned        line_count;
 	char           *initrd;         /* (tuning (pc (initrd PATH) (append TEXT))): a Linux on a Malta */
 	char           *append;
+	char           *dtb;            /* (tuning (pc (dtb PATH))): a LinkIt's Linux's device tree */
 	int             icount;         /* (tuning (pc (icount N))): an instruction is 2^N ns; -1 wall time */
 	char           *wifi_ssid;      /* (tuning (pc (wifi (ssid S) (password P)))): the access */
 	char           *wifi_password;  /* point beside an ESP32, open without a password */
@@ -566,6 +567,7 @@ static void release(hull_machine *m)
 	free(m->wifi_ssid);
 	free(m->initrd);
 	free(m->append);
+	free(m->dtb);
 	free(m->wifi_password);
 	free(m->station_password);
 	free(m->wifi_security);
@@ -2527,15 +2529,23 @@ static const char *read_plan(hull_machine *m, const hull_sexpr_doc *doc,
 			}
 			{
 				char *initrd = hull_access_value(doc, &pc, "initrd");
+				char *dtb    = hull_access_value(doc, &pc, "dtb");
 				char *icount = hull_access_value(doc, &pc, "icount");
 
 				m->append = hull_access_value(doc, &pc, "append");
 				if (initrd != NULL && (m->initrd = hull_access_path(doc, initrd)) == NULL) {
 					free(initrd);
+					free(dtb);
 					free(icount);
 					return "the initrd's path cannot be read";
 				}
 				free(initrd);
+				if (dtb != NULL && (m->dtb = hull_access_path(doc, dtb)) == NULL) {
+					free(dtb);
+					free(icount);
+					return "the device tree's path cannot be read";
+				}
+				free(dtb);
 				if (icount != NULL)
 					m->icount = (int)strtol(icount, NULL, 10);
 				free(icount);
@@ -2740,9 +2750,11 @@ static const char *read_plan(hull_machine *m, const hull_sexpr_doc *doc,
 		const board *b = board_named(m->machine_type);
 		int          malta = b != NULL && b->chip != NULL && strcmp(b->chip, "malta") == 0;
 
-		if ((m->initrd != NULL || m->append != NULL) && !malta && m->kernel == NULL)
-			return "(initrd ...) and (append ...) are a Linux's on a malta, its kernel the image: source, or "
-			       "an ELF's on a PC";
+		if ((m->initrd != NULL || m->append != NULL) && !malta && !is_mt7628(b) && m->kernel == NULL)
+			return "(initrd ...) and (append ...) are a Linux's on a malta or a LinkIt Smart 7688, its kernel "
+			       "the image: source, or an ELF's on a PC";
+		if (m->dtb != NULL && !is_mt7628(b))
+			return "(dtb ...) is a Linux's device tree on a LinkIt Smart 7688";
 		if (m->flash_faults[0] != '\0' && (!flash_cuts(b) || is_arduino(b)) && !m->arm64)
 			return "(flash ...) is of an ESP32's, C3's, C6's, S3's or ESP8266's flash, an STM32VLDISCOVERY's or "
 			       "B-L475E-IOT01A's own, or an arm64 PC's variables'";
@@ -3192,6 +3204,24 @@ static void exec_board(const hull_machine *m, const board *b)
 	 * hull's build is here. */
 	if ((is_stm32_flash(b) || is_arduino(b) || is_mt7628(b)) && esp_own_emulator(b, emulator, sizeof emulator) == 0)
 		argv[0] = emulator;
+	/* A Linux on a LinkIt, its image: the kernel: the initrd at the top of
+	 * its RAM, the command line and a device tree, as U-Boot would give them
+	 * (hw/mips/mt7628.c in engine/esp-lora.patch). Its console is UART2,
+	 * the first -serial, as without them. */
+	if (is_mt7628(b)) {
+		if (m->initrd != NULL) {
+			argv[n++] = "-initrd";
+			argv[n++] = m->initrd;
+		}
+		if (m->append != NULL) {
+			argv[n++] = "-append";
+			argv[n++] = m->append;
+		}
+		if (m->dtb != NULL) {
+			argv[n++] = "-dtb";
+			argv[n++] = m->dtb;
+		}
+	}
 	/* An STM32F100's parts on its I2C1 and I2C2. */
 	if (is_stm32f1(b) && m->i2c_count > 0u) {
 		i2c_device(m, parts, sizeof parts);
@@ -3292,7 +3322,8 @@ static void exec_board(const hull_machine *m, const board *b)
 		}
 	}
 	argv[n++] = "-serial";
-	argv[n++] = m->initrd != NULL || m->append != NULL ? "chardev:first" : "stdio";
+	argv[n++] = (m->initrd != NULL || m->append != NULL) && strcmp(b->chip != NULL ? b->chip : "", "malta") == 0
+	            ? "chardev:first" : "stdio";
 	/* The second UART, `hull exec ID -- console 2`: a socket, read and the
 	 * last of it kept until a console joins it. A board with one UART
 	 * leaves qemu's second serial port unused. */
@@ -7481,8 +7512,12 @@ static hull_cap_entry entries[] = {
 	{ "pc.firmware.hal9001", HULL_SUP_NATIVE, HAL9001_NOTE, NULL },
 	{ "pc.tpm", HULL_SUP_EMULATED,
 	  "a TPM 2.0 in software, swtpm's, CRB on q35 and TIS on pc", NULL },
-	{ "pc.initrd.path", HULL_SUP_NATIVE, "a malta's, with a Linux kernel its image: source", NULL },
+	{ "pc.initrd.path", HULL_SUP_NATIVE,
+	  "a malta's or a linkit-smart-7688's, with a Linux kernel its image: source", NULL },
 	{ "pc.append.path", HULL_SUP_NATIVE, "that kernel's command line", NULL },
+	{ "pc.dtb.path",    HULL_SUP_NATIVE,
+	  "a linkit-smart-7688's Linux's device tree, given it by the UHI convention, the initrd and the "
+	  "command line in its /chosen", NULL },
 	{ "audio.log",      HULL_SUP_NATIVE,
 	  "each sound source -- the PC's speaker, an OPL's FM, the card -- a device of its own, logged as it plays: "
 	  "when it begins and ends, a tone's frequency, silence, its level, close to when it happens", NULL },

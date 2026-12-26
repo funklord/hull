@@ -302,6 +302,9 @@ BOARD_LM3S := $(if $(BOARD_ARM),$(foreach b,lm3s mps2,$(foreach w,$(LM3S_NETS),$
 # MIPS's Malta in both byte orders, by the same clang, whose MIPS target
 # Debian's has, on Debian's qemu-system-mips, installed or `make qemu-mips`'s.
 BOARD_MALTA := $(if $(BOARD_ARM),$(BUILD_DIR)/test/board-fw/echo_malta.elf $(BUILD_DIR)/test/board-fw/echo_maltael.elf)
+# What a LinkIt Smart 7688 tells a Linux, its initrd and command line, read
+# by a stand-in for one, by the same clang.
+BOARD_LINKIT := $(if $(BOARD_ARM),$(BUILD_DIR)/test/board-fw/initrd_mt7628.elf)
 # Two Heltec WiFi LoRa 32s talking by radio: firmware by Espressif's GCC
 # where it is installed, on Espressif's qemu built with hull's SX1276 by
 # `make esp-qemu-lora`, which fetches its source at the release hull pins.
@@ -337,7 +340,7 @@ ESP_NET_wire-b = -DIP=0x0a4d0002u -DPEER=0x0a4d0001u -DMAC=0x02u
 BOARD_ESP  += $(if $(ESP_RV_OK),$(foreach w,$(ESP_NETS),$(BUILD_DIR)/test/board-fw/esp32c3-net-$(w).flash))
 ESP_ALL     = $(foreach c,$(ESP_RV_CHIPS) $(ESP_XT_CHIPS),$(call esp_name,$(c))) \
               $(foreach w,$(ESP_NETS),esp32c3-net-$(w))
-BOARD_TEST_FILES = $(addprefix $(BUILD_DIR)/test/board-fw/, echo_avr.elf parts_avr.elf blank_avr.elf net_avr.elf enc_avr.elf echo_malta.o echo_malta.elf echo_maltael.o echo_maltael.elf echo_stm32.o echo_stm32.elf \
+BOARD_TEST_FILES = $(addprefix $(BUILD_DIR)/test/board-fw/, echo_avr.elf parts_avr.elf blank_avr.elf net_avr.elf enc_avr.elf echo_malta.o echo_malta.elf echo_maltael.o echo_maltael.elf initrd_mt7628.o initrd_mt7628.elf echo_stm32.o echo_stm32.elf \
                    flash_f1.o flash_f1.elf flash_f1.bin flash_l4.o flash_l4.elf flash_l4.bin \
                    timer_f1.o timer_f1.elf timer_f1.bin timer_l4.o timer_l4.elf timer_l4.bin \
                    rtc_standby.o rtc_standby.elf rtc_shutdown.o rtc_shutdown.elf usb_l4.o usb_l4.elf \
@@ -2336,13 +2339,14 @@ check-usb: $(HULL) $(AGENT_BIN) $(PROBE)
 # Microcontroller boards as pc machines: firmware of test/board's, run on
 # qemu's Uno and STM32VLDISCOVERY, SDCC's s51 and Espressif's qemu's
 # ESP32s, no KVM.
-check-board: $(HULL) $(BOARD_AVR) $(BOARD_ARM) $(BOARD_FLASH) $(BOARD_PARTS) $(BOARD_BLANK) $(BOARD_W5500) $(BOARD_ENC) $(BOARD_8051) $(BOARD_ESP) $(BOARD_LM3S) $(BOARD_LORA) $(BOARD_MALTA)
+check-board: $(HULL) $(BOARD_AVR) $(BOARD_ARM) $(BOARD_FLASH) $(BOARD_PARTS) $(BOARD_BLANK) $(BOARD_W5500) $(BOARD_ENC) $(BOARD_8051) $(BOARD_ESP) $(BOARD_LM3S) $(BOARD_LORA) $(BOARD_MALTA) $(BOARD_LINKIT)
 	BUILD_DIR='$(BUILD_DIR)' LM3S_NET='$(if $(BOARD_LM3S),$(BUILD_DIR)/test/board-fw)' \
 		PARTS_AVR='$(BOARD_PARTS)' BLANK_AVR='$(BOARD_BLANK)' W5500_AVR='$(BOARD_W5500)' ENC_AVR='$(BOARD_ENC)' \
 		FLASH_FW='$(if $(BOARD_FLASH),$(BUILD_DIR)/test/board-fw)' \
 		LORA_FW='$(if $(BOARD_LORA),$(BUILD_DIR)/test/board-fw)' \
 		LORA_QEMU='$(if $(wildcard $(ESP_QEMU_LORA)),$(abspath $(ESP_QEMU_LORA)))' \
 		MALTA_FW='$(if $(BOARD_MALTA),$(BUILD_DIR)/test/board-fw)' \
+		LINKIT_FW='$(BOARD_LINKIT)' \
 		MALTA_LINUX='$(MALTA_LINUX)' ESP8266_ROM='$(ESP8266_ROM)' \
 		sh test/board_test.sh '$(HULL)' '$(BOARD_AVR)' '$(BOARD_ARM)' \
 		'$(BOARD_8051)' $(strip $(BOARD_ESP))
@@ -2367,6 +2371,12 @@ $(BUILD_DIR)/test/board-fw/echo_maltael.elf: BOARD_MIPS = mipsel
 $(BUILD_DIR)/test/board-fw/echo_malta.elf $(BUILD_DIR)/test/board-fw/echo_maltael.elf: test/board/echo_malta.c test/board/malta.ld
 	@mkdir -p '$(@D)'
 	$(BOARD_ARM_CC) --target=$(BOARD_MIPS)-none-elf -march=mips32r2 -msoft-float -mno-abicalls -fno-pic -G0 \
+		-ffreestanding -Os -Wall -Wextra -c -o $(@:.elf=.o) $<
+	$(BOARD_ARM_LD) -T test/board/malta.ld -o $@ $(@:.elf=.o)
+
+$(BUILD_DIR)/test/board-fw/initrd_mt7628.elf: test/board/initrd_mt7628.c test/board/malta.ld
+	@mkdir -p '$(@D)'
+	$(BOARD_ARM_CC) --target=mipsel-none-elf -march=mips32r2 -msoft-float -mno-abicalls -fno-pic -G0 \
 		-ffreestanding -Os -Wall -Wextra -c -o $(@:.elf=.o) $<
 	$(BOARD_ARM_LD) -T test/board/malta.ld -o $@ $(@:.elf=.o)
 

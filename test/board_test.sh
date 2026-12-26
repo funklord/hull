@@ -2649,6 +2649,54 @@ fi
 # own image for it, its programs MIPS16, from its serial console to a ping
 # through its switch and the bridge it sets up itself.
 if [ -x "$(dirname "${LORA_QEMU:-/none/none}")/qemu-system-mipsel" ]; then
+	# What it tells a Linux, (tuning (pc (initrd PATH) (append TEXT) (dtb
+	# PATH))), read back by a stand-in for one: the initrd at the top of its
+	# RAM, page-aligned, its bytes there whole, named by rd_start and rd_size
+	# before the command line, or by a device tree's /chosen, given it with
+	# the command line as its bootargs.
+	if [ -n "${LINKIT_FW:-}" ]; then
+		mkdir -p "$root/run-linkit" && chmod 700 "$root/run-linkit"
+		cp "$LINKIT_FW" "$root/linkit.fw"
+		head -c 5000 /dev/urandom > "$root/linkit.rd"
+		python3 -I -c '
+import struct, sys
+tree = struct.pack(">I", 1) + b"\0" * 4 + struct.pack(">I", 1) + b"chosen\0\0" + struct.pack(">III", 2, 2, 9)
+head = struct.pack(">10I", 0xd00dfeed, 40 + 16 + len(tree), 56, 40 + 16 + len(tree), 40, 17, 16, 0, 0, len(tree))
+sys.stdout.buffer.write(head + b"\0" * 16 + tree)' > "$root/linkit.dtb"
+		hash=$(python3 -I -c '
+import sys
+h = 2166136261
+for b in open(sys.argv[1], "rb").read():
+	h = (h ^ b) * 16777619 & 0xffffffff
+print("0x%08x" % h)' "$root/linkit.rd")
+		for how in line tree; do
+			tree=
+			[ "$how" = tree ] && tree=' (dtb "./linkit.dtb")'
+			printf '(machine (source "image:./linkit.fw") (backend pc) (hostname "linkit") (tuning (pc (machine linkit-smart-7688) (initrd "./linkit.rd") (append "hull says hi")%s)))\n' "$tree" > "$root/linkit.conf"
+			(cd "$root" && XDG_RUNTIME_DIR=$root/run-linkit HULL_ESP_LORA_QEMU=$LORA_QEMU \
+				exec timeout -k 2 60 "$hull" run -f "$root/linkit.conf" > "$root/linkit-$how.out" 2>&1) &
+			runner=$!
+			tries=0
+			until grep -aq '^line: ' "$root/linkit-$how.out" 2> /dev/null || [ "$tries" -ge 100 ]; do
+				tries=$((tries + 1))
+				sleep 0.3
+			done
+			XDG_RUNTIME_DIR=$root/run-linkit timeout 30 "$hull" stop linkit > /dev/null 2>&1
+			wait "$runner"
+			said=$(tr -d '\r' < "$root/linkit-$how.out" | grep -a '^initrd at \|^line: ')
+			if [ "$how" = line ]; then
+				want="initrd at 0x87fee000, 5000 bytes, fnv1a $hash, by the command line
+line: rd_start=0x87fee000 rd_size=5000 hull says hi"
+			else
+				want="initrd at 0x87fee000, 5000 bytes, fnv1a $hash, by the device tree
+line: hull says hi"
+			fi
+			cases=$((cases + 1))
+			[ "$said" = "$want" ] ||
+				fail "a LinkIt Smart 7688's initrd, told by its $how" "$said
+$(tail -20 "$root/linkit-$how.out")"
+		done
+	fi
 	wrt=${BUILD_DIR:?}/test/board-data/openwrt-24.10.0-linkit-smart-7688-initramfs.bin
 	[ -f "$wrt" ] || { mkdir -p "$(dirname "$wrt")" && curl -fsS -m 200 -o "$wrt.part" \
 		https://downloads.openwrt.org/releases/24.10.0/targets/ramips/mt76x8/openwrt-24.10.0-ramips-mt76x8-mediatek_linkit-smart-7688-initramfs-kernel.bin &&
