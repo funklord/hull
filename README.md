@@ -145,8 +145,9 @@ them has:
   they run, open or WPA2: its MAC's CCMP is modelled with the keys its
   driver installs, so hostapd, a capture and Wireshark see real 802.11
   encryption. Each frame takes air time by its rate, and a
-  channel carries one at a time, so the stations of one access point
-  share what it carries and one on another channel does not; `hull air
+  channel carries one at a time, taking turns among the stations
+  waiting, so the stations of one access point share what it carries
+  equally and one on another channel does not; `hull air
   house channels` shows how busy each channel was.
 - **Bluetooth LE between machines.** `(bluetooth (air "house"))` gives a
   vm an LE controller, `hci0`, on that air: BlueZ's own tools in the

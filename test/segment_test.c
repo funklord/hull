@@ -2487,6 +2487,129 @@ int main(void)
 		close(b);
 		close(c);
 	}
+	/* The turn on a channel goes round the senders waiting, one frame
+	 * each, as DCF gives each station contending an equal chance: a sends
+	 * eight frames of 5 ms on 2412 at once and b eight just after, and from
+	 * b's first heard the two alternate, four each in the next eight, where
+	 * taking them as they came would air all of a's first. A sender alone
+	 * on 2437 has its four back to back, 5 ms apart, waiting on nobody. */
+	{
+		int      a = port_of("air-fair", "a");
+		int      b = port_of("air-fair", "b");
+		int      c = port_of("air-fair", "c");
+		int      r = port_of("air-fair", "r");
+		uint8_t  radio[34 + 4];
+		uint8_t  got[128];
+		uint8_t  order[24];
+		unsigned heard = 0u;
+		unsigned lone = 0u;
+		unsigned from_b = 24u;
+		unsigned of_a = 0u, of_b = 0u;
+		unsigned aired = 0u;
+		uint64_t began;
+		uint64_t last_lone = 0u;
+		size_t   length;
+		hull_air_channel channels[4];
+		int      n;
+
+		memset(radio, 0, sizeof radio);
+		memset(radio, 0xff, 6u);
+		radio[6] = 0x02;
+		radio[12] = 0x88u;
+		radio[13] = 0xb5u;
+		radio[14] = 1u;
+		radio[24] = 0x09;           /* 2412 MHz */
+		radio[25] = 0x6c;
+		radio[28] = 0x13;           /* 5000 us */
+		radio[29] = 0x88;
+		memcpy(radio + 34, "fair", 4u);
+		radio[11] = 0x0a;
+		for (unsigned k = 0u; k < 8u; k++) {
+			radio[33] = (uint8_t)(1u + k);
+			send_raw(a, radio, sizeof radio);
+		}
+		radio[11] = 0x0b;
+		for (unsigned k = 0u; k < 8u; k++) {
+			radio[33] = (uint8_t)(1u + k);
+			send_raw(b, radio, sizeof radio);
+		}
+		began = ms_now();
+		radio[11] = 0x0c;
+		radio[25] = 0x85;           /* 2437 MHz */
+		for (unsigned k = 0u; k < 4u; k++) {
+			radio[33] = (uint8_t)(1u + k);
+			send_raw(c, radio, sizeof radio);
+		}
+		while (heard + lone < 20u && next_raw(r, got, sizeof got, 500) == sizeof radio) {
+			if (got[25] == 0x85) {
+				lone++;
+				last_lone = ms_now() - began;
+			} else if (heard < sizeof order) {
+				order[heard++] = got[11];
+			}
+		}
+		for (unsigned k = 0u; k < heard; k++)
+			if (order[k] == 0x0b) {
+				from_b = k;
+				break;
+			}
+		for (unsigned k = from_b; k < from_b + 8u && k < heard; k++) {
+			of_a += order[k] == 0x0a;
+			of_b += order[k] == 0x0b;
+		}
+		cases++;
+		if (heard != 16u || of_a != 4u || of_b != 4u) {
+			char   detail[160];
+			size_t at = (size_t)snprintf(detail, sizeof detail, "heard %u, from b's first %u of a's and %u of b's: ",
+			                             heard, of_a, of_b);
+
+			for (unsigned k = 0u; k < heard && at < sizeof detail - 2u; k++)
+				detail[at++] = order[k] == 0x0a ? 'a' : 'b';
+			detail[at] = '\0';
+			fail("two senders waiting on one channel", detail);
+		}
+		/* None before its air time; a loaded host may let them go late. */
+		cases++;
+		if (lone != 4u || last_lone < 15u || last_lone > 200u) {
+			char detail[80];
+
+			snprintf(detail, sizeof detail, "heard %u, the last at %llu ms", lone, (unsigned long long)last_lone);
+			fail("a sender alone on its channel", detail);
+		}
+		while ((length = next_raw(a, got, sizeof got, 100)) != 0u)
+			aired += length == 60u && got[14] == 3u && got[19] == 1u;
+		while ((length = next_raw(b, got, sizeof got, 100)) != 0u)
+			aired += length == 60u && got[14] == 3u && got[19] == 1u;
+		cases++;
+		if (aired != 16u) {
+			char detail[40];
+
+			snprintf(detail, sizeof detail, "%u of 16 told", aired);
+			fail("two senders taking turns", detail);
+		}
+		n = hull_segment_air_channels("air-fair", channels, 4u);
+		cases++;
+		/* In the order the switch first met them, which its poll decides. */
+		if (n == 2 && channels[0].freq != 2412u) {
+			channels[2] = channels[0];
+			channels[0] = channels[1];
+			channels[1] = channels[2];
+		}
+		if (n != 2 || channels[0].freq != 2412u || channels[0].frames != 16u || channels[0].busy_us != 80000u ||
+		    channels[0].dropped != 0u || channels[1].frames != 4u || channels[1].waited_us > 15000u + 4u * 5000u) {
+			char detail[160];
+
+			snprintf(detail, sizeof detail, "%d channels, the first %u MHz %llu frames %llu us %llu dropped, "
+			         "the second's waited %llu us", n, channels[0].freq, (unsigned long long)channels[0].frames,
+			         (unsigned long long)channels[0].busy_us, (unsigned long long)channels[0].dropped,
+			         (unsigned long long)channels[1].waited_us);
+			fail("the channels two senders took turns on", detail);
+		}
+		close(a);
+		close(b);
+		close(c);
+		close(r);
+	}
 	/* Collisions on a LoRa air (section 8.2): a and b, 100 m either side
 	 * of r, each heard there at -80 dBm. Two packets overlapping in time
 	 * on one channel are both lost at r, counted `collided` -- a ending

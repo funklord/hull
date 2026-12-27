@@ -67,12 +67,22 @@
 #define AIR_BACKLOG_NS  100000000u   /* a channel's frames waiting, at most */
 #define AIR_LONGEST_US  20000u       /* one frame's air time, at most */
 
+/* A WiFi frame waiting for its channel, or on the air: who sent it,
+ * when it came, its air time, and the frame, its length before it. */
+typedef struct air_wait {
+	struct air_wait *next;
+	struct port     *sender;
+	uint64_t         arrived;
+	uint32_t         us;
+	size_t           length;
+	uint8_t          framed[];
+} air_wait;
+
 /* A frame held back, its length before it, due at `due` ns. */
 typedef struct held {
 	struct held *next;
 	uint64_t     due;
 	size_t       length;
-	int          aired;    /* held for a WiFi air's channel, not an impairment */
 	uint8_t      framed[];
 } held;
 
@@ -120,6 +130,10 @@ typedef struct port {
 	uint8_t  out[4u + MAX_FRAME];
 	size_t   out_length;
 	way      way[2];
+	/* A WiFi air's turns: the channel's turn this port's frame last went
+	 * on the air at, by channel, and its frames waiting on any. */
+	uint64_t air_turn[MAX_CHANNELS];
+	unsigned air_waiting;
 } port;
 
 typedef struct learned {
@@ -209,6 +223,10 @@ typedef struct segment {
 	 * and what it has carried (section 8.2, air time). */
 	hull_air_channel    channels[MAX_CHANNELS];
 	uint64_t            channel_free[MAX_CHANNELS];
+	air_wait           *channel_airing[MAX_CHANNELS];  /* the frame on the air, or NULL */
+	air_wait           *channel_waiting[MAX_CHANNELS]; /* in the order they came */
+	uint64_t            channel_waiting_ns[MAX_CHANNELS];
+	uint64_t            channel_turns[MAX_CHANNELS];
 	unsigned            channel_count;
 	int                 channels_full_said;
 } segment;
@@ -657,7 +675,6 @@ static held *schedule(way *w, const uint8_t *framed, size_t length, uint64_t due
 		return NULL;
 	h->due    = due;
 	h->length = length;
-	h->aired  = 0;
 	memcpy(h->framed, framed, length);
 	while (*into != NULL && (*into)->due <= due)
 		into = &(*into)->next;
@@ -3012,26 +3029,34 @@ static void air_told(segment *s, unsigned at, const uint8_t *f, int aired, uint6
  * A WiFi air's medium (section 8.2, air time), as wmediumd's within one
  * kernel: a radio's frame on `air-NAME` (kind 1) takes its channel, by
  * frequency, for the air time its sender worked out from the rate hwsim
- * sent it at, and after whatever the channel already carries, so the
- * frames of every machine on one channel go one after another and a
- * channel's stations share what it carries; another frequency is another
- * channel. The frame is held until its air time ends, then crosses, and
- * its sender is told. A channel with more than AIR_BACKLOG_NS waiting
- * takes no more: the frame is dropped, counted, and its sender told so.
- * 1 where the frame was taken here, 0 for any other, which crosses as
- * it is.
+ * sent it at, so the frames of every machine on one channel go one after
+ * another and a channel's stations share what it carries; another
+ * frequency is another channel. A frame waits for its channel, goes on
+ * the air when its turn comes, and crosses as its air time ends, when its
+ * sender is told. The turn goes round the senders waiting, one frame each,
+ * as DCF gives each station contending an equal chance at the medium:
+ * taken in the order frames came, a sender whose guest happened to have
+ * more in flight kept the channel, and how the channel was shared
+ * followed the host's timing (2026-12-27). A channel with more than
+ * AIR_BACKLOG_NS waiting takes no more: the frame is dropped, counted, and
+ * its sender told so. 1 where the frame was taken here, 0 for any other,
+ * which crosses as it is.
  */
+static void air_start(segment *s, unsigned c);
+static void forward_on(segment *s, unsigned from, const uint8_t *framed, size_t length);
+
 static int air_medium(segment *s, unsigned from, const uint8_t *framed, size_t length)
 {
 	const uint8_t *f = framed + 4;
+	port          *p = s->ports[from];
 	uint64_t       now;
-	uint64_t       start;
-	uint64_t       takes;
+	uint64_t       backlog;
 	uint32_t       freq;
 	uint32_t       us;
 	unsigned       c;
 	way           *w;
-	held          *h;
+	air_wait      *a;
+	air_wait     **tail;
 
 	if (strncmp(s->key, "air-", 4u) != 0 || length < 4u + AIR_HEAD || f[12] != 0x88u || f[13] != 0xb5u ||
 	    f[14] != AIR_KIND_FRAME)
@@ -3050,36 +3075,128 @@ static int air_medium(segment *s, unsigned from, const uint8_t *framed, size_t l
 			return 0;
 		}
 		memset(&s->channels[c], 0, sizeof s->channels[c]);
-		s->channels[c].freq = freq;
-		s->channel_free[c]  = 0u;
+		s->channels[c].freq        = freq;
+		s->channel_free[c]         = 0u;
+		s->channel_airing[c]       = NULL;
+		s->channel_waiting[c]      = NULL;
+		s->channel_waiting_ns[c]   = 0u;
+		s->channel_turns[c]        = 0u;
 		s->channel_count++;
 	}
-	now   = now_ns();
-	start = s->channel_free[c] > now ? s->channel_free[c] : now;
-	takes = (uint64_t)us * 1000u;
-	w     = &s->ports[from]->way[HULL_SEGMENT_OUT];
-	if (start - now > AIR_BACKLOG_NS) {
+	now     = now_ns();
+	backlog = s->channel_waiting_ns[c];
+	if (s->channel_free[c] > now)
+		backlog += s->channel_free[c] - now;
+	w = &p->way[HULL_SEGMENT_OUT];
+	if (backlog > AIR_BACKLOG_NS ||
+	    p->air_waiting >= (w->impairment.limit != 0u ? w->impairment.limit : QUEUE_FRAMES) ||
+	    (a = malloc(sizeof *a + length)) == NULL) {
 		s->channels[c].dropped++;
 		w->count.overflow++;
 		air_told(s, from, f, 0, now, now);
 		return 1;
 	}
-	if ((h = schedule(w, framed, length, start + takes, w->impairment.limit)) == NULL) {
-		s->channels[c].dropped++;
-		w->count.overflow++;
-		air_told(s, from, f, 0, now, now);
-		return 1;
-	}
-	h->aired = 1;
-	s->channel_free[c] = start + takes;
-	s->channels[c].frames++;
-	s->channels[c].busy_us += us;
-	s->channels[c].waited_us += (start - now) / 1000u;
-	air_told(s, from, f, 1, start + takes, now);
+	a->next    = NULL;
+	a->sender  = p;
+	a->arrived = now;
+	a->us      = us;
+	a->length  = length;
+	memcpy(a->framed, framed, length);
+	for (tail = &s->channel_waiting[c]; *tail != NULL; tail = &(*tail)->next)
+		;
+	*tail = a;
+	p->air_waiting++;
+	s->channel_waiting_ns[c] += (uint64_t)us * 1000u;
+	air_start(s, c);
 	return 1;
 }
 
-static void forward_on(segment *s, unsigned from, const uint8_t *framed, size_t length);
+/* Channel `c`'s next frame on the air, where it carries none and one is
+ * waiting: the first of the sender whose turn on it is longest ago, a
+ * sender new to it first. It begins as the last ended, or as it came where
+ * the channel was idle then. */
+static void air_start(segment *s, unsigned c)
+{
+	air_wait **pick = NULL;
+	air_wait  *a;
+	uint64_t   start;
+
+	if (s->channel_airing[c] != NULL || s->channel_waiting[c] == NULL)
+		return;
+	for (air_wait **at = &s->channel_waiting[c]; *at != NULL; at = &(*at)->next)
+		if (pick == NULL || (*at)->sender->air_turn[c] < (*pick)->sender->air_turn[c])
+			pick = at;
+	a     = *pick;
+	*pick = a->next;
+	a->next = NULL;
+	a->sender->air_waiting--;
+	a->sender->air_turn[c] = ++s->channel_turns[c];
+	s->channel_waiting_ns[c] -= (uint64_t)a->us * 1000u;
+	start = s->channel_free[c] > a->arrived ? s->channel_free[c] : a->arrived;
+	s->channel_airing[c] = a;
+	s->channel_free[c]   = start + (uint64_t)a->us * 1000u;
+	s->channels[c].frames++;
+	s->channels[c].busy_us += a->us;
+	s->channels[c].waited_us += (start - a->arrived) / 1000u;
+}
+
+/* The frames `s`'s channels carried by `now`, each crossing and its sender
+ * told, and the next on each begun; when the next ends, or UINT64_MAX. */
+static uint64_t air_step(segment *s, uint64_t now)
+{
+	uint64_t first = UINT64_MAX;
+
+	for (unsigned c = 0u; c < s->channel_count; c++) {
+		while (s->channel_airing[c] != NULL && s->channel_free[c] <= now) {
+			air_wait *a = s->channel_airing[c];
+			unsigned  i;
+
+			s->channel_airing[c] = NULL;
+			for (i = 0u; i < s->port_count && s->ports[i] != a->sender; i++)
+				;
+			if (i < s->port_count) {
+				way *w = &s->ports[i]->way[HULL_SEGMENT_OUT];
+
+				w->count.passed++;
+				w->count.passed_bytes += a->length - 4u;
+				air_told(s, i, a->framed + 4, 1, now, now);
+				forward_on(s, i, a->framed, a->length);
+			}
+			free(a);
+			air_start(s, c);
+		}
+		if (s->channel_airing[c] != NULL && s->channel_free[c] < first)
+			first = s->channel_free[c];
+	}
+	return first;
+}
+
+/* `p`'s frames gone from `s`'s channels, waiting or on the air; a channel
+ * whose frame on the air was its stays busy until that frame would have
+ * ended. */
+static void air_forget(segment *s, const port *p)
+{
+	for (unsigned c = 0u; c < s->channel_count; c++) {
+		air_wait **at = &s->channel_waiting[c];
+
+		while (*at != NULL) {
+			air_wait *a = *at;
+
+			if (a->sender != p) {
+				at = &a->next;
+				continue;
+			}
+			*at = a->next;
+			s->channel_waiting_ns[c] -= (uint64_t)a->us * 1000u;
+			free(a);
+		}
+		if (s->channel_airing[c] != NULL && s->channel_airing[c]->sender == p) {
+			free(s->channel_airing[c]);
+			s->channel_airing[c] = NULL;
+			air_start(s, c);
+		}
+	}
+}
 
 static void forward(segment *s, unsigned from, const uint8_t *framed, size_t length)
 {
@@ -3149,10 +3266,7 @@ static uint64_t release(segment *s, unsigned i, uint64_t now)
 			if (direction == HULL_SEGMENT_OUT) {
 				w->count.passed++;
 				w->count.passed_bytes += h->length - 4u;
-				if (h->aired)
-					forward_on(s, i, h->framed, h->length);
-				else
-					forward(s, i, h->framed, h->length);
+				forward(s, i, h->framed, h->length);
 			} else {
 				write_port(s, s->ports[i], h->framed, h->length);
 			}
@@ -3235,6 +3349,7 @@ static void remove_port(segment *s, unsigned i)
 				h--;
 			}
 	}
+	air_forget(s, s->ports[i]);
 	free_port(s->ports[i]);
 	s->ports[i] = s->ports[last];
 	s->ports[last] = NULL;
@@ -3375,11 +3490,19 @@ static void *serve(void *arg)
 			segment *s = segments[k];
 			uint64_t due;
 
+			/* The air's frames that ended cross first, so what they put on
+			 * a port's queue is counted in its release; a frame released
+			 * onto an idle channel is begun there, and its end counted by
+			 * the second step. */
+			if (s != NULL)
+				(void)air_step(s, now);
 			for (unsigned i = 0u; s != NULL && i < s->port_count; i++) {
 				due = release(s, i, now);
 				if (due < first)
 					first = due;
 			}
+			if (s != NULL && (due = air_step(s, now)) < first)
+				first = due;
 			if (s != NULL && (due = fire_sources(s, now)) < first)
 				first = due;
 			if (s != NULL && (due = send_unasked(s, now)) < first)
