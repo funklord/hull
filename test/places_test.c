@@ -399,7 +399,7 @@ int main(void)
 			FAIL("across a 10 dB wall the station heard \"%s\" and the AP \"%s\"", table_of("wsta"),
 			     table_of("wap"));
 		/* Its parts: the loss, the wall, no shadow or fading. */
-		n = hull_places_links("w", "wsta", links, 4u);
+		n = hull_places_links("w", "wsta", 50200, links, 4u);
 		cases++;
 		if (n != 1 || strcmp(links[0].tx, "wap") != 0 || links[0].distance_m != 10.0 ||
 		    links[0].loss_db != 70.0 || links[0].walls_db != 10.0 || links[0].shadow_db != 0.0 ||
@@ -481,8 +481,35 @@ int main(void)
 		    hull_places_wall("w", 0.0, 0.0, 1.0, 0.0, -1.0, why, sizeof why) == 0)
 			FAIL("a wall of no length, or of 101 or -1 dB, was taken");
 		cases++;
-		if (hull_places_links("w", "nobody", links, 4u) != -1)
+		if (hull_places_links("w", "nobody", 0, links, 4u) != -1)
 			FAIL("an unplaced machine had links");
+	}
+	/* A link asked between steps is weighed where both stand then, as its
+	 * place is said: the station stepping from (55, 0) to (55, 4) in 2 s
+	 * behind a 20 dB wall at x = 57.5 from the AP at (60, 0), its last
+	 * step at 1.8 s, 3.6 m north (6.2 m off), asked at 2 s, arrived: 6.4
+	 * m, 64.2 dB of loss, -64.2 dBm, both ways, as `hull air NAME where`
+	 * says beside `place sta 55.0 4.0` (air_test.sh, behind the wall). */
+	{
+		const double     legs[] = { 55.0, 4.0, 2.0 };
+		hull_places_link links[4], back[4];
+		int              n, m;
+
+		hull_places_set("s", "sap", 60.0, 0.0, 20.0, why, sizeof why);
+		hull_places_set("s", "ssta", 55.0, 0.0, 20.0, why, sizeof why);
+		hull_places_wall("s", 57.5, 1.0, 57.5, 10.0, 20.0, why, sizeof why);
+		hull_places_move("s", "ssta", legs, 1u, 90000, why, sizeof why);
+		step(91800);
+		n = hull_places_links("s", "ssta", 92000, links, 4u);
+		m = hull_places_links("s", "sap", 92000, back, 4u);
+		cases++;
+		if (n != 1 || m != 1 || fabs(links[0].distance_m - sqrt(41.0)) > 1e-9 ||
+		    fabs(back[0].distance_m - sqrt(41.0)) > 1e-9 || links[0].walls_db != 20.0 ||
+		    fabs(links[0].dbm - (20.0 - 40.0 - 30.0 * log10(sqrt(41.0)) - 20.0)) > 1e-9 ||
+		    fabs(back[0].dbm - links[0].dbm) > 1e-9)
+			FAIL("arrived at (55, 4) a step after the last, the link was %d %d: d=%g and %g walls=%g dbm=%g",
+			     n, m, n > 0 ? links[0].distance_m : 0.0, m > 0 ? back[0].distance_m : 0.0,
+			     n > 0 ? links[0].walls_db : 0.0, n > 0 ? links[0].dbm : 0.0);
 	}
 	/* A walk from the plan: waiting until the machine runs, then begun. */
 	{

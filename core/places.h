@@ -58,9 +58,9 @@ typedef struct {
 /* Into `spot`: 0, or -1 where it is not placed there. */
 int hull_places_spot_of(const char *air, const char *machine, long long now_ms, hull_places_spot *spot);
 
-/* What a receiver heard from one transmitter at the last step that weighed
- * the link, and of what: the path loss, the link's shadowing, the walls its
- * straight path crosses and that step's fading, so that
+/* What a receiver hears from one transmitter, weighed where both stand
+ * when asked, with the last step's fading: the path loss, the link's
+ * shadowing, the walls its straight path crosses and that fading, so that
  * dbm = tx_dbm - loss_db + shadow_db - walls_db + fading_db, before it is
  * rounded and held to -127 to 0 for the table. */
 typedef struct {
@@ -74,10 +74,10 @@ typedef struct {
 	double      dbm;
 } hull_places_link;
 
-/* `rx`'s links on air `air`, up to `cap` into `links`: how many, or -1
- * where it is not placed there. A link no step has weighed yet is left
- * out. */
-int hull_places_links(const char *air, const char *rx, hull_places_link *links, unsigned cap);
+/* `rx`'s links on air `air` at `now_ms`, up to `cap` into `links`: how
+ * many, or -1 where it is not placed there. A link no step has weighed
+ * yet is left out. */
+int hull_places_links(const char *air, const char *rx, long long now_ms, hull_places_link *links, unsigned cap);
 
 /* A wall on air `air`, from (x1, y1) to (x2, y2) in metres, taking `db`
  * off every link whose straight path crosses it. 0, or -1 with why. */

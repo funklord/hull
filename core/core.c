@@ -5365,8 +5365,8 @@ static void record_line(const char *name, const char *machine, const char *signa
 		return;
 	snprintf(line, sizeof line, "%lld %s %.1f %.1f %s\n", now - r->began_ms, machine, x, y, signals);
 	record_write(r, line);
-	/* Each link's parts, as the step just weighed them, unrounded. */
-	n = hull_places_links(name, machine, links, 64u);
+	/* Each link's parts at the place just written, unrounded. */
+	n = hull_places_links(name, machine, now, links, 64u);
 	for (int i = 0; i < n && (r = record_of(name)) != NULL; i++) {
 		snprintf(line, sizeof line, "link %lld %s %s d=%.1f tx=%.0f loss=%.1f shadow=%+.1f walls=%.1f "
 		         "fading=%+.1f dbm=%.1f\n", now - r->began_ms, machine, links[i].tx, links[i].distance_m,
@@ -5520,17 +5520,19 @@ static int air_mark(const char *name, const char *text, char *why, size_t cap)
 
 /*
  * `hull air NAME where MACHINE`: where it stands now and the leg it is on,
- * then each link it is in, either way, as the last step weighed it -- the
- * record's `link` lines without their time -- into `text`.
+ * then each link it is in, either way, weighed from where each stands at
+ * that same moment with the last step's fading -- the record's `link`
+ * lines without their time -- into `text`.
  */
 static int air_where(const char *name, const char *machine, char *text, size_t cap, char *why, size_t why_cap)
 {
 	hull_places_spot spot;
 	hull_places_link links[64];
+	long long        now = monotonic_ms();
 	size_t           at;
 	int              n;
 
-	if (hull_places_spot_of(name, machine, monotonic_ms(), &spot) != 0) {
+	if (hull_places_spot_of(name, machine, now, &spot) != 0) {
 		snprintf(why, why_cap, "%.64s is not placed on air %.64s", machine, name);
 		return -1;
 	}
@@ -5542,7 +5544,7 @@ static int air_where(const char *name, const char *machine, char *text, size_t c
 		at += (size_t)snprintf(text + at, cap - at, " walk=%u", spot.walk_waiting);
 	at += (size_t)snprintf(text + at, cap - at, "\n");
 	/* What it hears, then what each other hears of it. */
-	n = hull_places_links(name, machine, links, 64u);
+	n = hull_places_links(name, machine, now, links, 64u);
 	for (int i = 0; i < n && at + 200u < cap; i++)
 		at += (size_t)snprintf(text + at, cap - at, "link %s %s d=%.1f tx=%.0f loss=%.1f shadow=%+.1f "
 		                       "walls=%.1f fading=%+.1f dbm=%.1f\n", machine, links[i].tx, links[i].distance_m,
@@ -5556,7 +5558,7 @@ static int air_where(const char *name, const char *machine, char *text, size_t c
 			others[count++] = links[i].tx;
 		for (unsigned k = 0u; k < count; k++) {
 			hull_places_link back[64];
-			int              m = hull_places_links(name, others[k], back, 64u);
+			int              m = hull_places_links(name, others[k], now, back, 64u);
 
 			for (int i = 0; i < m && at + 200u < cap; i++)
 				if (strcmp(back[i].tx, machine) == 0)

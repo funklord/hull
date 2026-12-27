@@ -19,9 +19,9 @@
  * where the two segments meet strictly between the path's ends -- a
  * machine standing on the wall's line is on its near side -- with the
  * wall's own ends counted as the wall; a wall along the path, parallel to
- * it, is not crossed. Each link's parts, the last step's, are kept for
- * hull_places_links, which the air's record and `hull air NAME where`
- * read.
+ * it, is not crossed. Each link's fading, the last step's draw, is kept
+ * for hull_places_links, which weighs the rest again where both machines
+ * stand when asked, for the air's record and `hull air NAME where`.
  *
  * A machine moving goes along its legs, each a line at a steady speed, and
  * the tables of everything placed on its air are worked out again every
@@ -294,13 +294,12 @@ static double walls_between(const air *a, double ax, double ay, double bx, doubl
 	return db;
 }
 
-/* What `r` hears from `t` on `a` at `now`: the path loss, the link's
- * shadowing, the walls between them and, where the air fades, a fresh
- * draw; each part kept as `r`'s link from `t`. */
-static double heard(air *a, placed *r, placed *t, long long now)
+/* `r`'s link from `t` on `a` at `now`, with `fading` for its fading: the
+ * distance between where each stands then, the path loss, the link's
+ * shadowing and the walls its straight path crosses. */
+static weighing weigh(const air *a, placed *r, placed *t, long long now, double fading)
 {
-	double rx, ry, tx, ty, d, loss, shadow = 0.0, walls, fading = 0.0, dbm;
-	weighing *l = &r->heard[t - a->at];
+	double rx, ry, tx, ty, d, loss, shadow = 0.0, walls;
 
 	next_leg(r, now);
 	next_leg(t, now);
@@ -314,13 +313,21 @@ static double heard(air *a, placed *r, placed *t, long long now)
 		shadow = a->shadow_db * normal(a->seed ^ pair, a->seed ^ pair ^ 0x5bd1e995ull);
 	}
 	walls = walls_between(a, tx, ty, rx, ry);
+	return (weighing){ d, loss, shadow, walls, fading, t->tx_dbm - loss + shadow - walls + fading, 1 };
+}
+
+/* What `r` hears from `t` on `a` at `now`: weighed, with a fresh draw of
+ * fading where the air fades, and kept as `r`'s link from `t`. */
+static double heard(air *a, placed *r, placed *t, long long now)
+{
+	double fading = 0.0;
+
 	if (a->fading_db > 0.0) {
 		a->state = mix(a->state);
 		fading = a->fading_db * normal(a->state, a->state ^ 0x2545f4914f6cdd1dull);
 	}
-	dbm = t->tx_dbm - loss + shadow - walls + fading;
-	*l = (weighing){ d, loss, shadow, walls, fading, dbm, 1 };
-	return dbm;
+	r->heard[t - a->at] = weigh(a, r, t, now, fading);
+	return r->heard[t - a->at].dbm;
 }
 
 long hull_places_step(long long now_ms, int (*tell)(const char *air, const char *rx, const char *signals, int last))
@@ -485,7 +492,7 @@ int hull_places_spot_of(const char *name, const char *machine, long long now_ms,
 	return 0;
 }
 
-int hull_places_links(const char *name, const char *rx, hull_places_link *links, unsigned cap)
+int hull_places_links(const char *name, const char *rx, long long now_ms, hull_places_link *links, unsigned cap)
 {
 	air    *a = find_air(name, 0);
 	placed *r = find_placed(a, rx);
@@ -494,12 +501,17 @@ int hull_places_links(const char *name, const char *rx, hull_places_link *links,
 	if (r == NULL)
 		return -1;
 	for (unsigned t = 0u; t < a->count && (unsigned)n < cap; t++) {
-		const weighing *l = &r->heard[t];
+		weighing l;
 
-		if (&a->at[t] == r || !l->weighed)
+		if (&a->at[t] == r || !r->heard[t].weighed)
 			continue;
-		links[n++] = (hull_places_link){ a->at[t].machine, l->distance, a->at[t].tx_dbm, l->loss, l->shadow,
-		                                 l->walls, l->fading, l->dbm };
+		/* Where both stand at `now_ms`, not where the last step found
+		 * them up to STEP_MS before (more on a loaded host), so that a
+		 * link agrees with the place said beside it; the fading is the
+		 * step's draw, so that asking draws none. */
+		l = weigh(a, r, &a->at[t], now_ms, r->heard[t].fading);
+		links[n++] = (hull_places_link){ a->at[t].machine, l.distance, a->at[t].tx_dbm, l.loss, l.shadow,
+		                                 l.walls, l.fading, l.dbm };
 	}
 	return n;
 }
