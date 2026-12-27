@@ -114,14 +114,37 @@ settings_dialog::settings_dialog(const QString &file_path, bool pc, const QStrin
 		fields.last().box->removeItem(0);
 		fields.last().box->setToolTip(tr("image:FILE, the firmware it boots: an ELF, a hex file, or "
 		                                 "an ESP32's whole flash image"));
-		/* An ESP's other ways to a network beside open_eth, the
-		 * emulator's own: its radio, and an ESP32's Synopsys MAC. */
-		if (!board_cards(board_name).isEmpty()) {
+		/* A board's other ways to a network beside its own card: an
+		 * ESP's radio and an ESP32's Synopsys MAC beside open_eth, the
+		 * emulator's own; an Uno's ENC28J60 beside an Arduino's W5500.
+		 * Each shown by its name, written by its value; Default, which
+		 * says what it is, writes none, so the board's own default
+		 * holds if it changes. */
+		const QList<board_card> cards = board_cards(board_name);
+
+		if (!cards.isEmpty()) {
+			QStringList values;
+
+			for (const board_card &c : cards)
+				values << c.value;
 			page(QStringLiteral("Network"));
 			add(tr("Network &card:"), { QStringLiteral("tuning"), QStringLiteral("pc"), QStringLiteral("nic") },
-			    board_cards(board_name), false, false);
-			fields.last().box->setToolTip(tr("Default: open_eth, the emulator's own; wifi: an access "
-			                                 "point beside the chip; emac: its own Ethernet MAC"));
+			    values, false, false);
+			QComboBox *box = fields.last().box;
+
+			box->setItemText(0, tr("Default (%1)").arg(board_default_card(board_name)));
+			box->setItemData(0, QStringLiteral(""), Qt::UserRole);
+			for (const board_card &c : cards) {
+				const int at = box->findText(c.value);
+
+				box->setItemText(at, c.label);
+				box->setItemData(at, c.value, Qt::UserRole);
+			}
+			box->setToolTip(board_family(board_name) == QStringLiteral("AVR, an Arduino") ?
+			                tr("The Ethernet chip on its SPI: a W5500, as on the Ethernet Shield 2, or on an "
+			                   "Uno's pins an ENC28J60 module") :
+			                tr("Default: open_eth, the emulator's own; wifi: an access point beside the "
+			                   "chip; emac: its own Ethernet MAC"));
 			page(QStringLiteral("System"));
 		}
 		if (board_family(board_name) == QStringLiteral("ESP32") || board_family(board_name) == QStringLiteral("ESP32-S3")) {
@@ -1053,6 +1076,12 @@ void settings_dialog::accept()
 	for (const field &f : fields) {
 		QString chosen = f.box->currentText().trimmed();
 		QString value;
+
+		/* A choice shown by a name, "WIZnet W5500", is written by the
+		 * value it holds, Default's being none. */
+		if (f.box->currentIndex() >= 0 && f.box->currentText() == f.box->itemText(f.box->currentIndex()) &&
+		    f.box->currentData().isValid())
+			chosen = f.box->currentData().toString();
 
 		/* Untouched words keep their spelling: the line shown is not
 		 * the text the file holds. */

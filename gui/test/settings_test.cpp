@@ -217,9 +217,82 @@ int main(int argc, char **argv)
 		          !read(path).contains(QStringLiteral("esp32-devkitc")),
 		      "another board written in its place", read(path));
 		settings_dialog again(path, true, hull);
-		check(!offered(again).contains(QStringLiteral("Network card")) &&
-		          !offered(again).contains(QStringLiteral("WiFi network")),
+		QComboBox      *card = field(again, QStringLiteral("Network card"));
+
+		check(card != nullptr && card->findText(QStringLiteral("wifi")) < 0 &&
+		          card->findText(QStringLiteral("emac")) < 0 && !offered(again).contains(QStringLiteral("WiFi network")),
 		      "an Arduino is offered no ESP's network card or WiFi", list(offered(again)));
+	}
+
+	/* An Arduino's Ethernet chip: Default, the W5500, written as nothing;
+	 * the W5500 or an Uno's ENC28J60 pinned by name; a Mega no ENC28J60. */
+	{
+		const QString text = QStringLiteral("(machine (backend pc) (source \"image:./fw.conf\") "
+		                                    "(tuning (pc (machine arduino-uno))))\n");
+		const QString path = write(dir, QStringLiteral("uno"), text);
+		QStringList   items;
+
+		{
+			settings_dialog dialog(path, true, hull);
+			QComboBox      *card = field(dialog, QStringLiteral("Network card"));
+
+			for (int i = 0; card != nullptr && i < card->count(); i++)
+				items << card->itemText(i);
+			check(items == QStringList{ QStringLiteral("Default (WIZnet W5500)"), QStringLiteral("WIZnet W5500"),
+			                            QStringLiteral("Microchip ENC28J60") } &&
+			          card->currentIndex() == 0,
+			      "an Uno offered Default, the W5500 and the ENC28J60, Default chosen", items.join(QLatin1Char('|')));
+			dialog.accept();
+			check(read(path) == text, "an untouched OK writes no card", read(path));
+		}
+		{
+			settings_dialog dialog(path, true, hull);
+			QComboBox      *card = field(dialog, QStringLiteral("Network card"));
+
+			if (card != nullptr)
+				card->setCurrentIndex(card->findText(QStringLiteral("Microchip ENC28J60")));
+			dialog.accept();
+			check(read(path).contains(QStringLiteral("(nic enc28j60)")) && dialog.result() == QDialog::Accepted,
+			      "the ENC28J60 written as (nic enc28j60), the planner taking it", read(path));
+		}
+		{
+			settings_dialog dialog(path, true, hull);
+			QComboBox      *card = field(dialog, QStringLiteral("Network card"));
+
+			check(card != nullptr && card->currentText() == QStringLiteral("Microchip ENC28J60"),
+			      "a pinned card shown by its name", card ? card->currentText() : QString());
+			if (card != nullptr)
+				card->setCurrentIndex(card->findText(QStringLiteral("WIZnet W5500")));
+			dialog.accept();
+			check(read(path).contains(QStringLiteral("(nic w5500)")) && dialog.result() == QDialog::Accepted,
+			      "the W5500 pinned as (nic w5500), apart from Default", read(path));
+		}
+		{
+			settings_dialog dialog(path, true, hull);
+			const QString   pinned = read(path);
+
+			dialog.accept();
+			check(read(path) == pinned, "an untouched OK keeps the pinned W5500", read(path));
+		}
+		{
+			settings_dialog dialog(path, true, hull);
+			QComboBox      *card = field(dialog, QStringLiteral("Network card"));
+
+			if (card != nullptr)
+				card->setCurrentIndex(0);
+			dialog.accept();
+			check(!read(path).contains(QStringLiteral("(nic")) && dialog.result() == QDialog::Accepted,
+			      "Default takes the pin out", read(path));
+		}
+		const QString mega = write(dir, QStringLiteral("mega"),
+		                           QStringLiteral("(machine (backend pc) (source \"image:./fw.conf\") "
+		                                          "(tuning (pc (machine arduino-mega))))\n"));
+		settings_dialog on_mega(mega, true, hull);
+		QComboBox      *card = field(on_mega, QStringLiteral("Network card"));
+
+		check(card != nullptr && card->findText(QStringLiteral("WIZnet W5500")) > 0 &&
+		          card->findText(QStringLiteral("Microchip ENC28J60")) < 0,
+		      "a Mega offered the W5500 and no ENC28J60, its INT0 not on pin 2");
 	}
 
 	/* What a chip takes: an H2 no WiFi, parts or card; a C3 its radio

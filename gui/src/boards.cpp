@@ -90,15 +90,54 @@ bool board_has_wifi(const QString &machine)
 	return chips.contains(board_family(machine));
 }
 
-QStringList board_cards(const QString &machine)
+/* The cards beside a board's own, engine/pc.c's read_plan's: a family's
+ * every board, or where `board` is named that board alone. A card the
+ * planner comes to take is a line here. */
+static const struct {
+	const char *family;
+	const char *board;   /* nullptr: the family's every board */
+	const char *value;
+	const char *label;   /* nullptr: shown as its value */
+} cards[] = {
+	{ "ESP32", nullptr, "wifi", nullptr },
+	{ "ESP32", nullptr, "emac", nullptr },
+	{ "ESP32-C3", nullptr, "wifi", nullptr },
+	{ "AVR, an Arduino", nullptr, "w5500", QT_TR_NOOP("WIZnet W5500") },
+	/* Its INT on pin 2, INT0, an ATmega328P's: not a Mega's. */
+	{ "AVR, an Arduino", "arduino-uno", "enc28j60", QT_TR_NOOP("Microchip ENC28J60") },
+	{ "AVR, an Arduino", "arduino-duemilanove", "enc28j60", QT_TR_NOOP("Microchip ENC28J60") },
+};
+
+/* And what each family has with none named. */
+static const struct {
+	const char *family;
+	const char *card;
+} default_cards[] = {
+	{ "ESP32", "open_eth" },
+	{ "ESP32-C3", "open_eth" },
+	{ "AVR, an Arduino", QT_TR_NOOP("WIZnet W5500") },
+};
+
+QList<board_card> board_cards(const QString &machine)
+{
+	const QString     family = board_family(machine);
+	QList<board_card> taken;
+
+	for (const auto &c : cards)
+		if (family == QLatin1String(c.family) && (c.board == nullptr || machine == QLatin1String(c.board)))
+			taken.append({ QString::fromLatin1(c.value),
+			               c.label == nullptr ? QString::fromLatin1(c.value) : QObject::tr(c.label) });
+	return taken;
+}
+
+QString board_default_card(const QString &machine)
 {
 	const QString family = board_family(machine);
 
-	if (family == QStringLiteral("ESP32"))
-		return { QStringLiteral("wifi"), QStringLiteral("emac") };
-	if (family == QStringLiteral("ESP32-C3"))
-		return { QStringLiteral("wifi") };
-	return {};
+	for (const auto &d : default_cards)
+		if (family == QLatin1String(d.family))
+			return QObject::tr(d.card);
+	return QString();
 }
 
 QString board_micropython_chip(const QString &machine)

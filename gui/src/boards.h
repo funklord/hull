@@ -27,9 +27,23 @@ QString board_family(const QString &machine);
  * Settings offers its WiFi network and Parts. */
 bool board_has_wifi(const QString &machine);
 
-/* The network cards `machine` takes beside its default: an ESP32's radio
- * and its own Ethernet MAC, a C3's radio; none for the rest. */
-QStringList board_cards(const QString &machine);
+/* A network card a board takes, (tuning (pc (nic VALUE))), and the words
+ * a list shows it by: "WIZnet W5500" for w5500; the value itself where
+ * the value is the name a user knows it by. */
+struct board_card {
+	QString value;
+	QString label;
+};
+
+/* The network cards `machine` takes beside its default, as engine/pc.c's
+ * planner takes them: an ESP32's radio and its own Ethernet MAC, a C3's
+ * radio, an Arduino's W5500 and an Uno's or a Duemilanove's ENC28J60;
+ * none for the rest. */
+QList<board_card> board_cards(const QString &machine);
+
+/* What `machine` has where no card is named, for Default's line:
+ * "open_eth", "WIZnet W5500"; empty where it takes no other. */
+QString board_default_card(const QString &machine);
 
 /* The chip `hull esp fetch micropython` takes for `machine`'s -- esp32,
  * esp32s3, esp32c3 or esp32c6 -- or empty where MicroPython is not
