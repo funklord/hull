@@ -4,10 +4,11 @@
  * 2C02's own rather than the core's word for it.
  */
 
-#define _POSIX_C_SOURCE 200809L
+#define _GNU_SOURCE /* RUSAGE_THREAD */
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/resource.h>
 #include <time.h>
 
 #include "../nes/nes.h"
@@ -569,14 +570,21 @@ int main(int argc, char **argv)
 	/* Playing: a button pressed now is in the very next frame (the pad
 	 * program's backdrop turns red while A is held), where nes_input's
 	 * waits for the boundary after it. And the core keeps no pace of its
-	 * own: with its limiter sixty frames take a second, whatever runs
-	 * them, so the best of three is far under one. */
+	 * own. Its limiter paces by sleeping inside nes_frame, so that is
+	 * what is counted: the thread's voluntary switches over 180 frames,
+	 * none without it and 43 with it at load 250 (it sleeps only when a
+	 * frame comes early, so never where it would not have paced). Wall
+	 * time cannot tell on a loaded host: at load 250 sixty frames took 2
+	 * to 3 s for 0.43 s on the CPU, with the limiter or without.
+	 * Sixty frames still take under their second of the thread's own
+	 * CPU time, best of three. */
 	{
 		static uint8_t  pad_rom[16 + 16384 + 8192];
 		static uint32_t rgb[256 * 240];
 		size_t          plen = build_nrom(pad_rom, pad_program, sizeof pad_program);
 		nes            *p = nes_new(pad_rom, plen, NULL, NULL, why, sizeof why);
-		double          best = 1e9;
+		double          best = 1e9, best_wall = 1e9;
+		long            slept = 0;
 
 		check(p != NULL, "the pad ROM loads to be played");
 		if (p) {
@@ -593,16 +601,28 @@ int main(int argc, char **argv)
 			nes_picture(p, rgb);
 			check(rgb[0] == before, "and let go now, in the one after");
 			for (int run = 0; run < 3; run++) {
-				struct timespec a, b;
-				clock_gettime(CLOCK_MONOTONIC, &a);
+				struct timespec a, b, wa, wb;
+				struct rusage   ua, ub;
+				getrusage(RUSAGE_THREAD, &ua);
+				clock_gettime(CLOCK_MONOTONIC, &wa);
+				clock_gettime(CLOCK_THREAD_CPUTIME_ID, &a);
 				for (int i = 0; i < 60; i++)
 					nes_frame(p, why, sizeof why);
-				clock_gettime(CLOCK_MONOTONIC, &b);
+				clock_gettime(CLOCK_THREAD_CPUTIME_ID, &b);
+				clock_gettime(CLOCK_MONOTONIC, &wb);
+				getrusage(RUSAGE_THREAD, &ub);
 				const double took = (double)(b.tv_sec - a.tv_sec) + (double)(b.tv_nsec - a.tv_nsec) / 1e9;
+				const double wall = (double)(wb.tv_sec - wa.tv_sec) + (double)(wb.tv_nsec - wa.tv_nsec) / 1e9;
 				if (took < best)
 					best = took;
+				if (wall < best_wall)
+					best_wall = wall;
+				slept += ub.ru_nvcsw - ua.ru_nvcsw;
 			}
-			check(best < 0.8, "sixty frames take less than their second: no pace of the core's own");
+			printf("sixty frames: best %.3f s of CPU, %.3f s of wall time; slept %ld times in 180\n",
+			       best, best_wall, slept);
+			check(slept < 3, "the core does not sleep in a frame: no pace of its own");
+			check(best < 0.8, "sixty frames take less than their second of CPU time");
 			nes_free(p);
 		}
 	}
