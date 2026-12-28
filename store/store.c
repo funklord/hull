@@ -1581,6 +1581,7 @@ static int materialize_locked(hull_store *store, const char *ref, const char *un
 	char            first_kept[4096] = "";
 	uint64_t        capable = 0u;    /* files whose capabilities were left out */
 	char            first_capable[4096] = "";
+	static const struct timespec epoch[2] = { { 0, 0 }, { 0, 0 } };
 
 	*skipped = 0u;
 	if (name_manifest(store, ref, hex, why, cap) != 0 ||
@@ -1752,11 +1753,25 @@ static int materialize_locked(hull_store *store, const char *ref, const char *un
 			if (fd >= 0)
 				close(fd);
 		}
+		/* The stored tree's mtime, epoch 0 (Appendix A.2), and not the
+		 * moment of its checkout: apt asks deb.debian.org for an
+		 * InRelease If-Modified-Since its list's mtime, so an image's
+		 * lists stamped "now" were answered 304 and kept, and a build
+		 * step's apt-get update on a debian:13 a week old failed on
+		 * their expired Valid-Until. A directory's is given last,
+		 * once nothing more is made in it. */
+		if (strcmp(kind, "dir") != 0 &&
+		    utimensat(parent, leaf, epoch, AT_SYMLINK_NOFOLLOW) != 0) {
+			say(why, cap, path, strerror(errno));
+			close(parent);
+			goto done;
+		}
 		close(parent);
 	}
 	/* Deepest first, so a directory's mode never stops its own. */
 	for (size_t i = dir_count; i > 0u; i--)
-		if (fchmodat(root, dirs[i - 1u], dir_modes[i - 1u], 0) != 0) {
+		if (fchmodat(root, dirs[i - 1u], dir_modes[i - 1u], 0) != 0 ||
+		    utimensat(root, dirs[i - 1u], epoch, AT_SYMLINK_NOFOLLOW) != 0) {
 			say(why, cap, dirs[i - 1u], strerror(errno));
 			goto done;
 		}
@@ -1768,7 +1783,7 @@ static int materialize_locked(hull_store *store, const char *ref, const char *un
 	 * mode to read; 0755 is the root every image ships. Made 0700 while it
 	 * fills, so a half-built checkout is not entered.
 	 */
-	if (fchmod(root, 0755) != 0) {
+	if (fchmod(root, 0755) != 0 || futimens(root, epoch) != 0) {
 		say(why, cap, dir, strerror(errno));
 		goto done;
 	}

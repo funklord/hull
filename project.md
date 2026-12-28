@@ -2742,6 +2742,8 @@ An `entry` holds, in canonical order:
 
 Deliberate omissions: **no mtimes** (normalized to epoch 0 on commit — timestamps are the classic reproducibility leak; software that needs real mtimes gets them in the writable layer), **no whiteouts** (no layer stack to punch holes in), **no uid/gid numbers in the common case** (see A.3).
 
+A tree materialized or checked out (a build step's base, a ref run as a dir source) is given those epoch-0 mtimes too, as the composefs view shows them, and not the moment it was made (2026-12-28). Stamped "now", an image's `/var/lib/apt/lists` were sent as `If-Modified-Since: now`, answered 304 and kept, so `apt-get update` in a build step on debian:13 failed on its lists' expired `Valid-Until` once the image was a week old (check-screen's mesa step, measured). A checkout made before then keeps its stamps until gc removes it.
+
 ## A.3 Ownership classes
 
 Raw numeric uids are what make Docker images awkward under rootless and across backends. Manifests therefore store an ownership *class*, resolved at mount/materialize time per backend:

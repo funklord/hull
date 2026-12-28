@@ -200,6 +200,12 @@ cases=$((cases + 1))
 cases=$((cases + 1))
 [ "$(stat -c %a "$root/out")" = 755 ] ||
 	fail "the materialized tree's root is mode $(stat -c %a "$root/out"), not 755" ""
+# Every mtime the stored one, epoch 0 (A.2), and not the checkout's
+# moment: apt sends a list's mtime as If-Modified-Since, so lists stamped
+# "now" were answered 304 and their expired InRelease kept.
+cases=$((cases + 1))
+stamped=$(find "$root/out" -printf '%Ts %p\n' | grep -v '^0 ' | head -3)
+[ -z "$stamped" ] || fail "a materialized path's mtime is not epoch 0" "$stamped"
 # Every path is the user's, group too, where a setgid directory above
 # would give its own: a machine's namespace maps the user's group alone.
 mkdir -p "$root/sgid"
