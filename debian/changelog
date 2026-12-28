@@ -1,3 +1,23 @@
+hull (0.90-070) unstable; urgency=medium
+
+  * hull-snes: the Super NES on Mesen2 beside hull-nes, for respec --
+    frames, input, cpu, memory and poke, save and load, a write log, a
+    picture and marks; a package of its own.
+  * Board WiFi: an ESP32's and a C3's frames sealed by real CCMP from the
+    MAC's key slots; WPA3-SAE with H2E and PMF, OWE and transition mode
+    with a vm's hostapd; the ESP32's receive ring as the hardware's.
+  * Boards: an Uno's ENC28J60 with its rev. B7 errata, (nic enc28j60);
+    the L4's voltage ranges and DWT cycle counter (hull exec ID -- pwr);
+    an ADC offset per attenuation and the C3's ADC2 calibration channel;
+    an ESP32's flash-boot watchdog armed at power-on and quick eFuse
+    reads; the S3's CCOUNT at its clock; a C6's ADC by DMA kept up with
+    the time; a LinkIt's initrd, command line and device tree.
+  * Airs: stations on a channel take turns; a link weighed where both
+    machines stand when asked.
+  * hull-gui: an Arduino's Ethernet chip in Settings.
+
+ -- Nabeel Sowan <nabeel@vibes.se>  Mon, 28 Dec 2026 02:37:14 +0100
+
 hull (0.90-069) unstable; urgency=medium
 
   * Radios: an nRF24L01+ (tuning (pc (nrf24 NAME))) and a TI CC1101
