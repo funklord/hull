@@ -566,7 +566,8 @@ $out"
 # CYCCNT still without TRCENA; and CYCCNT against SysTick, both on the
 # processor's clock, within 1% over 1000000 of SysTick's counts at 4 and
 # at 80 MHz; then AHB at half SYSCLK with the wait states of HCLK's 40 MHz,
-# no breach, and the PLL locked over M 2, `pwr' saying HCLK 40 MHz.
+# no breach, and the PLL locked over M 2, `pwr' saying HCLK 40 MHz; and TIM2
+# at twice PCLK1 with PPRE1 /2 and /4, as many as SysTick's and half.
 voltage() {
 	cp "${FLASH_FW:?}/pwr_l4.elf" "$root/pwr.fw"
 	printf '(machine (source "image:./pwr.fw") (backend pc) (hostname "pwr") (tuning (pc (machine b-l475e-iot01a) (icount 3))))\n' > "$root/pwr.conf"
@@ -589,7 +590,11 @@ voltage() {
 	            'pllm2 00000001' 'done'; do
 		printf '%s\n' "$out" | grep -qx "$line" || { bad="no \`$line'"; break; }
 	done
-	for clock in dwt4 dwt80; do
+	# Each line's count over SysTick's, in thousandths, within 1%: CYCCNT
+	# at the processor's clock, TIM2 at twice PCLK1 (PPRE1 /2 and /4).
+	for clock in dwt4:1000 dwt80:1000 tim2:1000 tim2q:500; do
+		want=${clock#*:}
+		clock=${clock%:*}
 		# shellcheck disable=SC2046 # the line's two counts
 		set -- $(printf '%s\n' "$out" | sed -n "s/^$clock //p")
 		if [ $# -ne 2 ]; then
@@ -598,8 +603,9 @@ voltage() {
 		fi
 		cycles=$((0x$1))
 		ticks=$((0x$2))
-		[ "$ticks" -gt 0 ] && [ $((cycles * 1000 / ticks)) -ge 990 ] && [ $((cycles * 1000 / ticks)) -le 1010 ] ||
-			bad="${bad:-$clock: CYCCNT $cycles over SysTick's $ticks, not within 1%}"
+		[ "$ticks" -gt 0 ] && [ $((cycles * 1000 / ticks)) -ge $((want - want / 100)) ] &&
+		[ $((cycles * 1000 / ticks)) -le $((want + want / 100)) ] ||
+			bad="${bad:-$clock: $cycles counts over SysTick's $ticks, not $want per 1000 within 1%}"
 	done
 	[ -z "$bad" ] || fail "an L475's voltage range and DWT: $bad" "$out"
 	cases=$((cases + 1))

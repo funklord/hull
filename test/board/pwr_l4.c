@@ -24,6 +24,9 @@
  *                states 40 MHz needs: 8, and no `latency` breach
  *   pllm2 N      PLLRDY on HSI16 over M 2, a VCO of 320 MHz: 1, its input
  *                8 MHz and not the 16 before M; SYSCLK on it, 80 MHz
+ *   tim2 C T     TIM2's and SysTick's counts over 1000000 of SysTick's, HCLK
+ *                40 MHz and PPRE1 /2: TIM2 at twice PCLK1's 20 MHz, as many
+ *   tim2q C T    as tim2 at PPRE1 /4: TIM2 at twice 10 MHz, half as many
  *   done
  */
 #include <stdint.h>
@@ -34,6 +37,13 @@
 #define RCC_CFGR   REG(RCC + 0x08u)
 #define HPRE_2     (8u << 4)
 #define PLLCFGR    REG(RCC + 0x0cu)
+#define APB1ENR1   REG(RCC + 0x58u)
+#define PPRE1      (7u << 8)
+#define TIM2_CR1   REG(0x40000000u)
+#define TIM2_EGR   REG(0x40000014u)
+#define TIM2_CNT   REG(0x40000024u)
+#define TIM2_PSC   REG(0x40000028u)
+#define TIM2_ARR   REG(0x4000002cu)
 #define FLASH_ACR  REG(0x40022000u)
 #define PWR_CR1    REG(0x40007000u)
 #define PWR_SR2    REG(0x40007014u)
@@ -103,7 +113,7 @@ static void latency(uint32_t ws)
 
 /* CYCCNT against SysTick, both on the processor clock, over 1000000 of
  * SysTick's counts, said as NAME CYCLES TICKS. */
-static void measure(const char *name)
+static void measure_of(const char *name, volatile uint32_t *counter)
 {
 	uint32_t cycles, ticks, start_tick, start_cycle;
 
@@ -112,10 +122,10 @@ static void measure(const char *name)
 	SYST_CVR = 0u;
 	SYST_CSR = 5u;                                  /* ENABLE, CLKSOURCE the processor's */
 	start_tick = SYST_CVR;
-	start_cycle = DWT_CYCCNT;
+	start_cycle = *counter;
 	do {
 		ticks = (start_tick - SYST_CVR) & 0xffffffu;
-		cycles = DWT_CYCCNT - start_cycle;
+		cycles = *counter - start_cycle;
 	} while (ticks < 1000000u);
 	SYST_CSR = 0u;
 	while (*name != '\0')
@@ -123,6 +133,19 @@ static void measure(const char *name)
 	hex(cycles);
 	hex(ticks);
 	put('\n');
+}
+
+static void measure(const char *name)
+{
+	measure_of(name, &DWT_CYCCNT);
+}
+
+/* TIM2 free running from PSC 0, its count against SysTick's at PPRE1 `ppre`
+ * (CFGR 8:10). */
+static void measure_tim2(const char *name, uint32_t ppre)
+{
+	RCC_CFGR = (RCC_CFGR & ~PPRE1) | ppre << 8;
+	measure_of(name, &TIM2_CNT);
 }
 
 int main(void)
@@ -194,6 +217,16 @@ int main(void)
 	say("pllm2", wait_for(&RCC_CR, 1u << 25, 1u << 25), 1);
 	RCC_CFGR = (RCC_CFGR & ~3u) | 3u;
 	(void)wait_for(&RCC_CFGR, 3u << 2, 3u << 2);
+
+	/* TIM2 on APB1 divided: twice PCLK1, which HCLK by PPRE1 is. */
+	APB1ENR1 |= 1u;
+	TIM2_PSC = 0u;
+	TIM2_ARR = 0xffffffffu;
+	TIM2_EGR = 1u;                                  /* UG: PSC taken */
+	TIM2_CR1 = 1u;
+	measure_tim2("tim2", 4u);                       /* /2 */
+	measure_tim2("tim2q", 5u);                      /* /4 */
+	RCC_CFGR &= ~PPRE1;
 	say("done", 0u, 0);
 	for (;;)
 		;

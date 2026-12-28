@@ -24404,7 +24404,7 @@ index 0000000..f484570
 +
 +type_init(nrf24_register_types)
 diff --git a/hw/misc/stm32l4x5_rcc.c b/hw/misc/stm32l4x5_rcc.c
-index 59d428f..4fbbbda 100644
+index 59d428f..2cd0ebe 100644
 --- a/hw/misc/stm32l4x5_rcc.c
 +++ b/hw/misc/stm32l4x5_rcc.c
 @@ -466,6 +466,15 @@ static void rcc_update_cr_register(Stm32l4x5RccState *s, uint32_t previous_value
@@ -24423,7 +24423,7 @@ index 59d428f..4fbbbda 100644
          s->cr = (s->cr & ~R_CR_HSERDY_MASK) |
                  (val << R_CR_HSERDY_SHIFT);
          if (val) {
-@@ -535,6 +544,26 @@ static void rcc_update_cr_register(Stm32l4x5RccState *s, uint32_t previous_value
+@@ -535,9 +544,48 @@ static void rcc_update_cr_register(Stm32l4x5RccState *s, uint32_t previous_value
              clock_update(s->msi_rc, 0);
          }
      }
@@ -24450,7 +24450,50 @@ index 59d428f..4fbbbda 100644
      rcc_update_irq(s);
  }
  
-@@ -1066,6 +1095,10 @@ static uint64_t stm32l4x5_rcc_read(void *opaque, hwaddr addr,
++/* hull: the timers on each APB, whose clock is the bus's own where its
++ * prescaler is 1 and twice the bus's where it divides (RM0351 6.2). */
++static const RccClockMux apb1_timers[] = {
++    RCC_CLOCK_MUX_TIM2, RCC_CLOCK_MUX_TIM3, RCC_CLOCK_MUX_TIM4,
++    RCC_CLOCK_MUX_TIM5, RCC_CLOCK_MUX_TIM6, RCC_CLOCK_MUX_TIM7,
++};
++static const RccClockMux apb2_timers[] = {
++    RCC_CLOCK_MUX_TIM1, RCC_CLOCK_MUX_TIM8, RCC_CLOCK_MUX_TIM15,
++    RCC_CLOCK_MUX_TIM16, RCC_CLOCK_MUX_TIM17,
++};
++
++static void rcc_set_timer_factor(Stm32l4x5RccState *s, const RccClockMux *timers,
++                                 size_t count, bool divided)
++{
++    for (size_t i = 0; i < count; i++) {
++        clock_mux_set_factor(&s->clock_muxes[timers[i]], divided ? 2 : 1, 1);
++    }
++}
++
+ static void rcc_update_cfgr_register(Stm32l4x5RccState *s)
+ {
+     uint32_t val;
+@@ -582,6 +630,11 @@ static void rcc_update_cfgr_register(Stm32l4x5RccState *s)
+         clock_mux_set_factor(&s->clock_muxes[RCC_CLOCK_MUX_PCLK2],
+                              1, 1 << (val - 0b11));
+     }
++    /*
++     * hull: the timers on APB2 run at PCLK2 where PPRE2 is 1, else at twice
++     * it (RM0351 6.2).
++     */
++    rcc_set_timer_factor(s, apb2_timers, ARRAY_SIZE(apb2_timers), val >= 0b100);
+ 
+     /* PPRE1 */
+     val = FIELD_EX32(s->cfgr, CFGR, PPRE1);
+@@ -592,6 +645,8 @@ static void rcc_update_cfgr_register(Stm32l4x5RccState *s)
+         clock_mux_set_factor(&s->clock_muxes[RCC_CLOCK_MUX_PCLK1],
+                              1, 1 << (val - 0b11));
+     }
++    /* hull: and those on APB1 at PCLK1, or twice it. */
++    rcc_set_timer_factor(s, apb1_timers, ARRAY_SIZE(apb1_timers), val >= 0b100);
+ 
+     /* HPRE */
+     val = FIELD_EX32(s->cfgr, CFGR, HPRE);
+@@ -1066,6 +1121,10 @@ static uint64_t stm32l4x5_rcc_read(void *opaque, hwaddr addr,
      return retvalue;
  }
  
@@ -24461,7 +24504,7 @@ index 59d428f..4fbbbda 100644
  static void stm32l4x5_rcc_write(void *opaque, hwaddr addr,
                                    uint64_t val64, unsigned int size)
  {
-@@ -1213,13 +1246,17 @@ static void stm32l4x5_rcc_write(void *opaque, hwaddr addr,
+@@ -1213,13 +1272,17 @@ static void stm32l4x5_rcc_write(void *opaque, hwaddr addr,
          rcc_update_bdcr(s);
          break;
      case A_CSR:
@@ -24480,7 +24523,7 @@ index 59d428f..4fbbbda 100644
  }
  
  static const MemoryRegionOps stm32l4x5_rcc_ops = {
-@@ -1388,8 +1425,9 @@ static void stm32l4x5_rcc_realize(DeviceState *dev, Error **errp)
+@@ -1388,8 +1451,9 @@ static void stm32l4x5_rcc_realize(DeviceState *dev, Error **errp)
      Stm32l4x5RccState *s = STM32L4X5_RCC(dev);
      size_t i;
  
