@@ -123,8 +123,9 @@ static inline int hull_esp_package_dir(char *out, size_t cap)
 	if ((slash = strrchr(self, '/')) == NULL)
 		return -1;
 	*slash = '\0';
-	snprintf(out, cap, "%.4096s/esp-qemu", self);
-	return 0;
+	/* A directory that does not fit is none: cut short, it names another. */
+	n = snprintf(out, cap, "%s/esp-qemu", self);
+	return n >= 0 && (size_t)n < cap ? 0 : -1;
 }
 
 /* What hull/stamp says of a build of hull's: the hull version that
