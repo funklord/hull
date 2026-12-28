@@ -1586,7 +1586,7 @@ index 0000000..2fd064a
 +mv "$dir/h" hw/arm/stm32_loader.h
 diff --git a/hw/arm/stm32_parts.c b/hw/arm/stm32_parts.c
 new file mode 100644
-index 0000000..c858df6
+index 0000000..b01d5df
 --- /dev/null
 +++ b/hw/arm/stm32_parts.c
 @@ -0,0 +1,1373 @@
@@ -2710,7 +2710,7 @@ index 0000000..c858df6
 +        return;
 +    }
 +    sysclk = clock_get_hz(s->rcc->clock_muxes[RCC_CLOCK_MUX_SYSCLK].out);
-+    hclk = clock_get_hz(s->rcc->clock_muxes[RCC_CLOCK_MUX_HCLK].out);
++    hclk = stm32l4x5_rcc_mux_hz(&s->rcc->clock_muxes[RCC_CLOCK_MUX_HCLK]);
 +    breach(s, BREACH_SYSCLK, range == 2 && sysclk > 26000000,
 +           "SYSCLK %" PRIu64 " Hz above range 2's 26000000 Hz (VOS %u%s)", sysclk, CR1_VOS(cr1), why);
 +    for (unsigned i = 0; i < RCC_NUM_PLL && range == 2 && !pll_over; i++) {
@@ -2777,7 +2777,7 @@ index 0000000..c858df6
 +    g_string_append_printf(out, "%u %u %u %" PRIu64 " %" PRIu64 " %u", CR1_VOS(s->pwr[PWR_CR1 / 4]),
 +                           vos_settling(s), !!(s->pwr[PWR_CR1 / 4] & CR1_LPR),
 +                           (uint64_t)clock_get_hz(s->rcc->clock_muxes[RCC_CLOCK_MUX_SYSCLK].out),
-+                           (uint64_t)clock_get_hz(s->rcc->clock_muxes[RCC_CLOCK_MUX_HCLK].out), s->flash_acr & 7);
++                           stm32l4x5_rcc_mux_hz(&s->rcc->clock_muxes[RCC_CLOCK_MUX_HCLK]), s->flash_acr & 7);
 +    for (unsigned k = 0; k < BREACH_COUNT; k++) {
 +        if (s->breach_count[k]) {
 +            g_string_append_printf(out, "|%s %u %s", breach_name[k], s->breach_count[k], s->breach_text[k]);
@@ -3714,10 +3714,10 @@ index 0000000..bdf9157
 +}
 diff --git a/hw/arm/stm32l4_io.c b/hw/arm/stm32l4_io.c
 new file mode 100644
-index 0000000..9ab2de6
+index 0000000..84af940
 --- /dev/null
 +++ b/hw/arm/stm32l4_io.c
-@@ -0,0 +1,479 @@
+@@ -0,0 +1,478 @@
 +/*
 + * stm32l4_io.c -- see hw/arm/stm32_parts.h. The STM32L4x5's pins as the
 + * timers' encoder inputs (RM0351 31.3.17, 30.3.22 for TIM1), the pins driven
@@ -3896,8 +3896,7 @@ index 0000000..9ab2de6
 +    const RccClockMuxState *mux = &s->rcc->clock_muxes[RCC_CLOCK_MUX_MCO];
 +    const unsigned sel = extract32(s->rcc->cfgr, 24, 3);
 +    const bool af0 = pin_af(&s->gpio[0], 8) == 0;
-+    const uint64_t hz = af0 && sel && mux->enabled && mux->divider
-+                        ? muldiv64(clock_get_hz(mux->out), mux->multiplier, mux->divider) : 0;
++    const uint64_t hz = af0 && sel ? stm32l4x5_rcc_mux_hz(mux) : 0;
 +
 +    return g_strdup_printf("%" PRIu64 " %s %s", hz, source[sel], af0 ? "af0" : "not-af0");
 +}
@@ -23870,7 +23869,7 @@ index 0000000..f484570
 +
 +type_init(nrf24_register_types)
 diff --git a/hw/misc/stm32l4x5_rcc.c b/hw/misc/stm32l4x5_rcc.c
-index 59d428f..7d775a0 100644
+index 59d428f..4fbbbda 100644
 --- a/hw/misc/stm32l4x5_rcc.c
 +++ b/hw/misc/stm32l4x5_rcc.c
 @@ -466,6 +466,15 @@ static void rcc_update_cr_register(Stm32l4x5RccState *s, uint32_t previous_value
@@ -23902,7 +23901,7 @@ index 59d428f..7d775a0 100644
 +     * feeds it.
 +     */
 +    if (FIELD_EX32(s->cr, CR, PLLON) && FIELD_EX32(s->cfgr, CFGR, SWS) != 0b11) {
-+        const uint64_t in = clock_get_hz(s->clock_muxes[RCC_CLOCK_MUX_PLL_INPUT].out);
++        const uint64_t in = stm32l4x5_rcc_mux_hz(&s->clock_muxes[RCC_CLOCK_MUX_PLL_INPUT]);
 +        const uint64_t vco = in * FIELD_EX32(s->pllcfgr, PLLCFGR, PLLN);
 +        const bool locks = in >= 4000000 && in <= 16000000 && vco >= 64000000 && vco <= 344000000;
 +
@@ -34672,15 +34671,38 @@ index 0000000..8cca23b
 +
 +#endif
 diff --git a/include/hw/misc/stm32l4x5_rcc.h b/include/hw/misc/stm32l4x5_rcc.h
-index 0fbfba5..7da4353 100644
+index 0fbfba5..5b7da09 100644
 --- a/include/hw/misc/stm32l4x5_rcc.h
 +++ b/include/hw/misc/stm32l4x5_rcc.h
-@@ -236,4 +236,7 @@ struct Stm32l4x5RccState {
+@@ -19,6 +19,8 @@
+ #define HW_STM32L4X5_RCC_H
+ 
+ #include "hw/sysbus.h"
++#include "hw/clock.h"
++#include "qemu/host-utils.h"
+ #include "qom/object.h"
+ 
+ #define TYPE_STM32L4X5_RCC "stm32l4x5-rcc"
+@@ -236,4 +238,21 @@ struct Stm32l4x5RccState {
      uint64_t sai2_extclk_frequency;
  };
  
 +/* hull: called after each write to the RCC's registers, where set. */
 +extern void (*stm32l4x5_rcc_written)(Stm32l4x5RccState *s);
++
++/*
++ * hull: the rate a mux gives the clocks it feeds, 0 where it is off. A mux
++ * keeps its source's rate on its own output and passes its factor (HPRE,
++ * PPRE1, PPRE2, MCOPRE, PLLM) only to its children, so reading the output
++ * itself misses the prescaler.
++ */
++static inline uint64_t stm32l4x5_rcc_mux_hz(const RccClockMuxState *mux)
++{
++    if (!mux->enabled || !mux->divider) {
++        return 0;
++    }
++    return muldiv64(clock_get_hz(mux->out), mux->multiplier, mux->divider);
++}
 +
  #endif /* HW_STM32L4X5_RCC_H */
 diff --git a/include/hw/net/esp32_emac.h b/include/hw/net/esp32_emac.h

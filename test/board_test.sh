@@ -565,7 +565,8 @@ $out"
 # raised while the regulator still settled -- each a breach `pwr` counts;
 # CYCCNT still without TRCENA; and CYCCNT against SysTick, both on the
 # processor's clock, within 1% over 1000000 of SysTick's counts at 4 and
-# at 80 MHz.
+# at 80 MHz; then AHB at half SYSCLK with the wait states of HCLK's 40 MHz,
+# no breach, and the PLL locked over M 2, `pwr' saying HCLK 40 MHz.
 voltage() {
 	cp "${FLASH_FW:?}/pwr_l4.elf" "$root/pwr.fw"
 	printf '(machine (source "image:./pwr.fw") (backend pc) (hostname "pwr") (tuning (pc (machine b-l475e-iot01a) (icount 3))))\n' > "$root/pwr.conf"
@@ -584,7 +585,8 @@ voltage() {
 	cases=$((cases + 1))
 	bad=
 	for line in 'still 00000000' 'lsr 00000000' 'down 00000001' 'settled 00000000' 'msi16' 'msi48' 'pll160' \
-	            'reglpf 00000001' 'up 00000001' 'pll80 00000003' 'done'; do
+	            'reglpf 00000001' 'up 00000001' 'pll80 00000003' 'hpre2 00000008' \
+	            'pllm2 00000001' 'done'; do
 		printf '%s\n' "$out" | grep -qx "$line" || { bad="no \`$line'"; break; }
 	done
 	for clock in dwt4 dwt80; do
@@ -601,7 +603,7 @@ voltage() {
 	done
 	[ -z "$bad" ] || fail "an L475's voltage range and DWT: $bad" "$out"
 	cases=$((cases + 1))
-	printf '%s\n' "$pwr" | grep -qx 'pwr range 1 vosf 0 lpr 0 sysclk 80000000 hclk 80000000 latency 4' &&
+	printf '%s\n' "$pwr" | grep -qx 'pwr range 1 vosf 0 lpr 0 sysclk 80000000 hclk 40000000 latency 2' &&
 	printf '%s\n' "$pwr" | grep -q "^breach latency 1 FLASH_ACR LATENCY 0 below the 2 wait states HCLK 16000000 Hz needs in range 2\$" &&
 	printf '%s\n' "$pwr" | grep -q "^breach sysclk 2 SYSCLK 48000000 Hz above range 2's 26000000 Hz (VOS 1, VOSF: the regulator still settling)\$" &&
 	printf '%s\n' "$pwr" | grep -q "^breach pll 1 PLL's VCO 160000000 Hz above range 2's 128000000 Hz (VOS 2)\$" &&

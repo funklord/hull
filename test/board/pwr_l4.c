@@ -20,6 +20,10 @@
  *   pll80 N      SYSCLK on the PLL at 80 MHz in range 1 with 4 wait
  *                states, SWS: 3
  *   dwt80 C T    as dwt4, at 80 MHz
+ *   hpre2 N      HPRE at /2, HCLK 40 MHz of SYSCLK's 80, with the 2 wait
+ *                states 40 MHz needs: 8, and no `latency` breach
+ *   pllm2 N      PLLRDY on HSI16 over M 2, a VCO of 320 MHz: 1, its input
+ *                8 MHz and not the 16 before M; SYSCLK on it, 80 MHz
  *   done
  */
 #include <stdint.h>
@@ -28,6 +32,7 @@
 #define RCC        0x40021000u
 #define RCC_CR     REG(RCC + 0x00u)
 #define RCC_CFGR   REG(RCC + 0x08u)
+#define HPRE_2     (8u << 4)
 #define PLLCFGR    REG(RCC + 0x0cu)
 #define FLASH_ACR  REG(0x40022000u)
 #define PWR_CR1    REG(0x40007000u)
@@ -174,6 +179,21 @@ int main(void)
 	(void)wait_for(&RCC_CFGR, 3u << 2, 3u << 2);
 	say("pll80", RCC_CFGR >> 2 & 3u, 1);
 	measure("dwt80");
+
+	/* AHB at half SYSCLK, its wait states lowered to HCLK's 40 MHz; then
+	 * the PLL again over M 2, by 40 and R by 4: 8, 320 and 80 MHz. */
+	RCC_CFGR |= HPRE_2;
+	latency(2u);
+	say("hpre2", RCC_CFGR >> 4 & 15u, 1);
+	RCC_CFGR &= ~3u;                                /* SW: MSI */
+	(void)wait_for(&RCC_CFGR, 3u << 2, 0u);
+	RCC_CR &= ~(1u << 24);
+	(void)wait_for(&RCC_CR, 1u << 25, 0u);
+	PLLCFGR = 2u | 1u << 4 | 40u << 8 | 1u << 24 | 1u << 25;
+	RCC_CR |= 1u << 24;
+	say("pllm2", wait_for(&RCC_CR, 1u << 25, 1u << 25), 1);
+	RCC_CFGR = (RCC_CFGR & ~3u) | 3u;
+	(void)wait_for(&RCC_CFGR, 3u << 2, 3u << 2);
 	say("done", 0u, 0);
 	for (;;)
 		;
