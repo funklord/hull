@@ -16,6 +16,11 @@
  * and nothing past the WFI that began the Standby. With -DSHUTDOWN the same
  * by Shutdown, which leaves SBF 0: its end is told by the backup register,
  *   shutdown N 1234, and after N as Standby's.
+ * With -DCALENDAR only the calendar as power-on left it, not set, which is
+ * qemu's -rtc base:
+ *   date N     RTC_DR, 00304101 for 2030-01-01, a Tuesday
+ *   time N     RTC_TR
+ *   inits N    ISR's INITS, 1 where the year is past 2000
  */
 #include <stdint.h>
 
@@ -100,6 +105,14 @@ int main(void)
 #endif
 
 	USART_CR1 = 1u << 3 | 1u;
+#ifdef CALENDAR
+	APB1ENR1 |= 1u << 28 | 1u << 10;                /* PWR, RTC */
+	say("date", RTC_DR);
+	say("time", RTC_TR);
+	say("inits", RTC_ISR >> 4 & 1u);
+	for (;;)
+		;
+#endif
 	say("boot", PWR_SR1 >> 8 & 1u);
 	APB1ENR1 |= 1u << 28 | 1u << 10;                /* PWR, RTC */
 	PWR_CR1 |= 1u << 8;                              /* DBP: the backup domain written */

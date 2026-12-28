@@ -353,6 +353,29 @@ lowpower() {
 	fi
 }
 
+# calendar: an STM32L475's RTC calendar at power-on follows qemu's -rtc base
+# as qemu's own RTCs do (test/board/rtc_l4.c, -DCALENDAR), by hull's qemu
+# for Arm run directly, as hull's spec names no date for a machine.
+calendar() {
+	"$(dirname "$LORA_QEMU")/qemu-system-aarch64" -M b-l475e-iot01a -kernel "${FLASH_FW:?}/rtc_calendar.elf" \
+		-display none -monitor none -serial "file:$root/rtc-calendar.out" -rtc base=2030-01-01T00:00:00 \
+		> "$root/rtc-calendar.log" 2>&1 &
+	runner=$!
+	tries=0
+	until grep -aq '^inits ' "$root/rtc-calendar.out" 2> /dev/null || [ "$tries" -ge 40 ]; do
+		tries=$((tries + 1))
+		sleep 0.5
+	done
+	kill "$runner" 2> /dev/null
+	wait "$runner"
+	cases=$((cases + 1))
+	said=$(tr -d '\r' < "$root/rtc-calendar.out" 2> /dev/null)
+	{ printf '%s\n' "$said" | grep -qx 'date 00304101' &&
+	  printf '%s\n' "$said" | grep -Eqx 'time 0000000[0-2]' &&
+	  printf '%s\n' "$said" | grep -qx 'inits 00000001'; } ||
+		fail "an L475's calendar starts at -rtc base=2030-01-01" "$said$(cat "$root/rtc-calendar.log")"
+}
+
 # usb_device MACHINE FIRMWARE NAME [LINE]: a DWC2 USB device, an STM32L475's
 # OTG_FS or an ESP32-S3's USB OTG (test/board/usb_dwc2.c), enumerated by
 # the scripted host of (usb host), a line each by `hull exec ID -- usb`:
@@ -2791,6 +2814,7 @@ if [ -n "${FLASH_FW:-}" ] && [ -x "$(dirname "${LORA_QEMU:-/none/none}")/qemu-sy
 	f1_i2c
 	lowpower standby
 	lowpower shutdown
+	calendar
 	usb_device b-l475e-iot01a "$FLASH_FW/usb_l4.elf" usbl4 'uid 1f'
 	encoders
 	voltage

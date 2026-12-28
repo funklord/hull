@@ -1586,10 +1586,10 @@ index 0000000..2fd064a
 +mv "$dir/h" hw/arm/stm32_loader.h
 diff --git a/hw/arm/stm32_parts.c b/hw/arm/stm32_parts.c
 new file mode 100644
-index 0000000..a9dfebc
+index 0000000..c858df6
 --- /dev/null
 +++ b/hw/arm/stm32_parts.c
-@@ -0,0 +1,1353 @@
+@@ -0,0 +1,1373 @@
 +/*
 + * stm32_parts.c -- see hw/arm/stm32_parts.h. From ST's RM0041 (STM32F100),
 + * RM0351 (STM32L4x5) and AN2604's figures for the watchdog.
@@ -1615,6 +1615,8 @@ index 0000000..a9dfebc
 +#include "hw/qdev-clock.h"
 +#include "hw/sysbus.h"
 +#include "sysemu/runstate.h"
++#include "sysemu/rtc.h"
++#include "qemu/error-report.h"
 +#include "exec/cpu-common.h"
 +#include "target/arm/cpu.h"
 +
@@ -2907,15 +2909,33 @@ index 0000000..a9dfebc
 +    s->sram1 = sram1;
 +    s->sram2 = sram2;
 +    s->csr = csr;
-+    /* At power-on: 2000-01-01 00:00:00, the prescalers' 127 and 255 a second
-+     * of the LSE's 32768 Hz. */
++    /* At power-on: the prescalers' 127 and 255 a second of the LSE's 32768
++     * Hz, and the calendar at qemu's own date, as -rtc base gives it (the
++     * host's by default), as its PL031 and mc146818 start -- a backup domain
++     * whose battery kept the time; then counting on the virtual clock, kept
++     * over a reset, a Standby and a Shutdown. INITS where its year is past
++     * 2000, as the chip has it. A date the calendar cannot hold, before
++     * 2000 or past 2099, leaves it at 2000-01-01 00:00:00, its reset value. */
 +    s->prer = 0x007f00ff;
-+    s->dr = 0x2101;
 +    s->wutr = 0xffff;
 +    s->base_seconds = 0;
++    {
++        struct tm tm;
++
++        qemu_get_timedate(&tm, 0);
++        if (tm.tm_year >= 100 && tm.tm_year < 200) {
++            s->base_seconds = days_of(1900 + tm.tm_year, tm.tm_mon + 1, tm.tm_mday) * 86400 +
++                              tm.tm_hour * 3600 + tm.tm_min * 60 + tm.tm_sec;
++        } else {
++            warn_report("stm32l4: -rtc base year %d is outside the RTC's 2000 to "
++                        "2099; its calendar starts at 2000-01-01", 1900 + tm.tm_year);
++        }
++    }
++    rtc_split(s->base_seconds, &s->tr, &s->dr);
++    qemu_log_mask(LOG_UNIMP, "stm32l4: the RTC's calendar starts at DR %06x TR %06x\n", s->dr, s->tr);
 +    s->base_ns = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
 +    s->last_second = UINT64_MAX;
-+    s->isr = ISR_RSF;
++    s->isr = ISR_RSF | (s->dr & 0xff0000 ? ISR_INITS : 0);
 +    s->second = timer_new_ns(QEMU_CLOCK_VIRTUAL, rtc_second, s);
 +    s->wakeup = timer_new_ns(QEMU_CLOCK_VIRTUAL, rtc_wakeup, s);
 +    memory_region_init_io(&s->rtc_mem, OBJECT(s), &rtc_ops, s, "stm32l4.rtc", 0x400);
