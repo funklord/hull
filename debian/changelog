@@ -1,3 +1,20 @@
+hull (0.90-071) unstable; urgency=medium
+
+  * Board WiFi: the S3's and C6's frames sealed by CCMP too; the C3, S3
+    and C6 stations sleep and wake for beacons (TSF and TBTT), so a
+    station in power save gets what its access point held for it; a
+    board's receive kept by the guest's clock -- frames wait while its
+    ring is full, go stale by age, and are lost off channel, counted;
+    (wifi (station_ssid S)) joins a board's hidden access point.
+  * The ESP8266's receive ring kept going through a long download.
+  * An ESP board runs on a qemu of one's own only where it is not older
+    than the package's, and says which it chose.
+  * The L475: its RTC calendar starts at qemu's date; HCLK, the PLL's
+    input and the timers' clocks after their prescalers.
+  * hull-gui: qtkit e6a7931.
+
+ -- Nabeel Sowan <nabeel@vibes.se>  Mon, 28 Dec 2026 17:57:19 +0100
+
 hull (0.90-070) unstable; urgency=medium
 
   * hull-snes: the Super NES on Mesen2 beside hull-nes, for respec --
