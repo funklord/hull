@@ -14600,10 +14600,10 @@ index 0000000..3db0f03
 +#endif
 diff --git a/hw/misc/esp32_wifi.c b/hw/misc/esp32_wifi.c
 new file mode 100644
-index 0000000..35ce691
+index 0000000..ae6b0c4
 --- /dev/null
 +++ b/hw/misc/esp32_wifi.c
-@@ -0,0 +1,499 @@
+@@ -0,0 +1,505 @@
 +#include "qemu/osdep.h"
 +#include "qemu/log.h"
 +#include "qemu/error-report.h"
@@ -14900,12 +14900,14 @@ index 0000000..35ce691
 +                s->dma_inlink_ptr = last.next;
 +                s->mem[R_WIFI_NEXT_RX_DSCR] = last.next;
 +            }
++            Esp32_WLAN_rx_room(s);
 +            break;
 +        case A_WIFI_DMA_INLINK:
 +            s->dma_inlink_address = value;
 +            s->dma_inlink_ptr = value;
 +            s->mem[R_WIFI_NEXT_RX_DSCR] = value; 
 +            s->mem[R_WIFI_LAST_RX_DSCR] = value;
++            Esp32_WLAN_rx_room(s);
 +            break;
 +        case A_WIFI_DMA_INT_CLR:
 +            s->raw_interrupt &= ~value;
@@ -14950,12 +14952,12 @@ index 0000000..35ce691
 +    return 0;
 +}
 +// frame from ap to esp32
-+void Esp32_sendFrame(Esp32WifiState *s, mac80211_frame *frame,int length, int signal_strength) {
++int Esp32_sendFrame(Esp32WifiState *s, mac80211_frame *frame,int length, int signal_strength) {
 +    if (s->receive) {
 +        s->receive(s, frame, length, signal_strength);
-+        return;
++        return 1;
 +    }
-+    if(s->dma_inlink_address==0) return;
++    if(s->dma_inlink_address==0) return 1;
 +    uint8_t *header=malloc(sizeof(wifi_pkt_rx_ctrl_t)+length);
 +    memset(header,0,sizeof(wifi_pkt_rx_ctrl_t)+length);
 +    wifi_pkt_rx_ctrl_t *pkt=(wifi_pkt_rx_ctrl_t *)header;
@@ -14994,16 +14996,14 @@ index 0000000..35ce691
 +    // do a DMA transfer from the hardware to esp32 memory
 +    dma_list_item item;
 +    /* The ring ended at a descriptor with no link: until the driver links
-+     * more and says so, a frame has nowhere to go and is lost, as on the
-+     * air. */
++     * more and says so, the frame waits in the MAC (Esp32_WLAN_inject_timer),
++     * as a chip's waits in its receive FIFO while the driver catches up.
++     * Dropped here at once, as it was, a guest whose CPU a loaded host
++     * slowed lost thousands, the air's frames coming in the host's time
++     * and its driver freeing descriptors in its own. */
 +    if (s->dma_inlink_ptr == 0) {
-+        static unsigned lost;
-+        if (lost++ % 100 == 0) {
-+            printf("esp32_wifi: frame dropped - the receive ring is full, the driver behind (%u so far)\n", lost);
-+            fflush(stdout);
-+        }
 +        free(header);
-+        return;
++        return 0;
 +    }
 +    address_space_read(&address_space_memory, s->dma_inlink_ptr, MEMTXATTRS_UNSPECIFIED, &item, 12);
 +    
@@ -15011,6 +15011,11 @@ index 0000000..35ce691
 +     * driver has handed over (owner set), with room for the frame. Writing
 +     * anywhere else corrupts the guest's heap, which then fails in free(). A
 +     * frame with nowhere to go is dropped, as the hardware drops it. */
++    /* A descriptor the driver has not given back yet: the same, it waits. */
++    if (!item.owner && item.address != 0 && item.size >= length) {
++        free(header);
++        return 0;
++    }
 +    if (!item.owner || item.address == 0 || item.size < length) {
 +        static int shown;
 +        if (shown < 20) {
@@ -15020,7 +15025,7 @@ index 0000000..35ce691
 +            fflush(stdout);
 +        }
 +        free(header);
-+        return;
++        return 1;
 +    }
 +    
 +    address_space_write(&address_space_memory, item.address, MEMTXATTRS_UNSPECIFIED, header, length);
@@ -15040,6 +15045,7 @@ index 0000000..35ce691
 +    s->mem[R_WIFI_NEXT_RX_DSCR] = item.next;
 +    set_interrupt(s,0x1000024);
 +    free(header);
++    return 1;
 +}
 +
 +static const MemoryRegionOps esp32_wifi_ops = {
@@ -15105,10 +15111,10 @@ index 0000000..35ce691
 +type_init(esp32_wifi_register_types)
 diff --git a/hw/misc/esp32_wifi_ap.c b/hw/misc/esp32_wifi_ap.c
 new file mode 100644
-index 0000000..b7ddf02
+index 0000000..9fef08b
 --- /dev/null
 +++ b/hw/misc/esp32_wifi_ap.c
-@@ -0,0 +1,1679 @@
+@@ -0,0 +1,1850 @@
 +/**
 + * QEMU WLAN access point emulation
 + *
@@ -15683,7 +15689,6 @@ index 0000000..b7ddf02
 +#define AIR_MAX_80211   2400        /* the agent's, hwsim's longest */
 +#define AIR_TABLE       64
 +#define AIR_HEARD       64
-+#define AIR_QUEUE       64          /* frames waiting for the guest, at most */
 +#define AIR_TX_TRIM     4           /* the DMA length counts the FCS, garbage: measured */
 +
 +static struct {
@@ -15702,7 +15707,6 @@ index 0000000..b7ddf02
 +        unsigned index;
 +    } heard[AIR_HEARD];
 +    unsigned heard_count;
-+    unsigned dropped;               /* frames the guest had no room for */
 +    uint8_t own[4][6];              /* addresses the guest has sent from */
 +    unsigned own_count;
 +} air;
@@ -15871,13 +15875,6 @@ index 0000000..b7ddf02
 +            return;
 +        }
 +    }
-+    if (s->inject_queue_size >= AIR_QUEUE) {
-+        if (air.dropped++ % 100 == 0) {
-+            printf("esp32_wifi: air: the guest takes no more frames yet, %u lost\n", air.dropped);
-+            fflush(stdout);
-+        }
-+        return;
-+    }
 +    in = calloc(1, sizeof(*in));
 +    if (in == NULL) {
 +        return;
@@ -15886,6 +15883,7 @@ index 0000000..b7ddf02
 +    in->frame_length = length;
 +    in->signal_strength = signal;
 +    in->next_frame = NULL;
++    in->heard_mhz = air_mhz();
 +    Esp32_WLAN_insert_frame(s, in);
 +}
 +
@@ -15920,6 +15918,8 @@ index 0000000..b7ddf02
 +    }
 +}
 +
++static void rx_totals(void);
++
 +/* The air, where one is given: its NIC's address, and what comes from it. */
 +static void air_open(Esp32WifiState *s)
 +{
@@ -15937,6 +15937,7 @@ index 0000000..b7ddf02
 +        air.nic[i] = b[i];
 +    }
 +    qemu_chr_fe_set_handlers(&s->air, air_can_receive, air_receive, NULL, NULL, s, NULL, true);
++    atexit(rx_totals);
 +    printf("esp32_wifi: air: the radio is on hull's air as %s, no access point of its own\n", s->air_nic);
 +    fflush(stdout);
 +}
@@ -15996,23 +15997,194 @@ index 0000000..b7ddf02
 +    timer_mod(s->beacon_timer, qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) + BEACON_TIME);
 +}
 +
++/*
++ * The MAC's receive queue: frames for the guest wait here and go down one at
++ * a time, as the receive ring has room. The air's frames come in the host's
++ * time; a board under (icount N) on a loaded host, or busy without idling,
++ * runs its clock 10 to 17 times slower than the host's (hal9001, 2026-12-28,
++ * load about 120: an ESP32's 5 s took 49 s), and its driver frees
++ * descriptors in that time. Delivered one per INTER_FRAME_TIME of the
++ * guest's clock behind a queue of 64, dropped where the ring was full, the
++ * queue stood full: "no more frames yet" about 30 times a second, probe
++ * responses lost behind stale beacons, scans failing (reason 201). Now, from
++ * an air:
++ *
++ *   - a frame waits while the ring is full, looked at again each RX_RETRY
++ *     and as soon as the driver links more;
++ *   - it goes stale by age, not by the queue's length: one that has waited
++ *     RX_AGE of the guest's clock is dropped as it comes to be delivered,
++ *     a beacon excepted, which instead replaces the one of its BSSID still
++ *     waiting, so a scan sees the newest of each access point;
++ *   - one heard on another channel than the radio is on as it is delivered
++ *     is dropped, unheard, as a radio that has moved would not hear it --
++ *     during a scan they had landed as "the receive ring is full";
++ *   - RX_QUEUE bounds the memory: past it a frame takes its oldest
++ *     beacon's place, or is lost.
++ *
++ * Each drop is counted by its cause, and the totals said as qemu ends.
++ */
++#define RX_QUEUE        512
++#define RX_AGE          100000000   /* ns of the guest's clock: a frame older is stale */
++#define RX_RETRY        1000000     /* ns of the guest's clock: the ring looked at again while full */
++#define RX_AIR_GAP      100000      /* ns between frames handed down from an air */
++
++static struct {
++    uint64_t delivered;             /* frames the guest's ring took */
++    uint64_t coalesced;             /* beacons that replaced their BSSID's waiting one */
++    uint64_t full;                  /* frames dropped with the queue at RX_QUEUE */
++    uint64_t stale;                 /* frames dropped for waiting past RX_AGE */
++    uint64_t channel;               /* frames dropped, heard on a channel the radio had left */
++    uint64_t waits;                 /* times the head waited for the ring */
++    bool waiting;
++    bool said;
++} rx;
++
++/* The totals, exact where the messages along the way are each
++ * hundredth's: said every RX_SAY of the host's while they change, as a
++ * qemu stopped with SIGKILL says nothing at its end, and as qemu ends. */
++#define RX_SAY          10000       /* ms of the host's */
++
++static void rx_say(void)
++{
++    printf("esp32_wifi: receive totals: %llu delivered, %llu beacons folded into a newer, lost %llu stale "
++           "(past %d ms), %llu off channel, %llu with the queue full; %llu waits for the receive ring\n",
++           (unsigned long long)rx.delivered, (unsigned long long)rx.coalesced,
++           (unsigned long long)rx.stale, RX_AGE / 1000000, (unsigned long long)rx.channel,
++           (unsigned long long)rx.full, (unsigned long long)rx.waits);
++    fflush(stdout);
++}
++
++static void rx_totals(void)
++{
++    if (rx.said || rx.delivered + rx.coalesced + rx.full + rx.stale + rx.channel + rx.waits == 0) {
++        return;
++    }
++    rx.said = true;
++    rx_say();
++}
++
++/* Every RX_SAY, where a frame was lost since the last. */
++static void rx_now_and_then(void)
++{
++    static int64_t last;
++    static uint64_t lost;
++    int64_t now = qemu_clock_get_ms(QEMU_CLOCK_REALTIME);
++
++    if (now - last >= RX_SAY && rx.full + rx.stale + rx.channel != lost) {
++        last = now;
++        lost = rx.full + rx.stale + rx.channel;
++        rx_say();
++    }
++}
++
++static bool rx_beacon(const struct mac80211_frame *frame)
++{
++    return frame->frame_control.type == IEEE80211_TYPE_MGT &&
++           frame->frame_control.sub_type == IEEE80211_TYPE_MGT_SUBTYPE_BEACON;
++}
++
++/* Whether `frame` is to go into the queue: 0 where it has been folded into
++ * a waiting beacon or dropped (and freed). */
++static bool rx_admit(Esp32WifiState *s, struct mac80211_frame *frame)
++{
++    if (rx_beacon(frame)) {
++        for (struct mac80211_frame *q = s->inject_queue; q != NULL; q = q->next_frame) {
++            if (rx_beacon(q) && !memcmp(q->bssid_address, frame->bssid_address, 6)) {
++                struct mac80211_frame *next = q->next_frame;
++
++                memcpy(q, frame, sizeof(*q));
++                q->next_frame = next;
++                free(frame);
++                rx.coalesced++;
++                return false;
++            }
++        }
++    }
++    if (s->inject_queue_size < RX_QUEUE) {
++        return true;
++    }
++    if (!rx_beacon(frame)) {
++        for (struct mac80211_frame *q = s->inject_queue, *before = NULL; q != NULL; before = q, q = q->next_frame) {
++            if (rx_beacon(q)) {
++                if (before == NULL) {
++                    s->inject_queue = q->next_frame;
++                } else {
++                    before->next_frame = q->next_frame;
++                }
++                free(q);
++                s->inject_queue_size--;
++                rx.full++;
++                return true;
++            }
++        }
++    }
++    if (rx.full++ % 100 == 0) {
++        printf("esp32_wifi: the guest takes no more frames yet, %d waiting: %llu lost with the queue full\n",
++               s->inject_queue_size, (unsigned long long)rx.full);
++        fflush(stdout);
++    }
++    free(frame);
++    return false;
++}
++
++void Esp32_WLAN_rx_room(Esp32WifiState *s)
++{
++    if (rx.waiting && s->inject_queue != NULL) {
++        timer_mod(s->inject_timer, qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL));
++    }
++}
++
 +static void Esp32_WLAN_inject_timer(void *opaque)
 +{
 +    Esp32WifiState *s = (Esp32WifiState *)opaque;
 +    struct mac80211_frame *frame;
++    int64_t now = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
 +
-+    frame = s->inject_queue;
-+    if (frame) {
-+        // remove from queue
++    /* From an air, what has gone stale or was heard on a channel the radio
++     * has left goes unheard. */
++    while (Esp32_WLAN_on_air(s) && (frame = s->inject_queue) != NULL) {
++        uint64_t *cause = frame->heard_mhz != 0 && frame->heard_mhz != air_mhz() ? &rx.channel :
++                          !rx_beacon(frame) && now - frame->arrived > RX_AGE ? &rx.stale : NULL;
++
++        if (cause == NULL) {
++            break;
++        }
++        if ((*cause)++ % 100 == 0) {
++            printf("esp32_wifi: a frame %s, unheard: %llu so far\n",
++                   cause == &rx.channel ? "of a channel the radio has left" : "stale, the guest far behind the air",
++                   (unsigned long long)*cause);
++            fflush(stdout);
++        }
 +        s->inject_queue_size--;
 +        s->inject_queue = frame->next_frame;
-+        Esp32_sendFrame(s, (void *)frame, frame->frame_length,frame->signal_strength);
++        free(frame);
++        rx.waiting = false;
++    }
++    rx_now_and_then();
++    frame = s->inject_queue;
++    if (frame) {
++        if (!Esp32_sendFrame(s, (void *)frame, frame->frame_length, frame->signal_strength)) {
++            if (!rx.waiting) {
++                rx.waiting = true;
++                if (rx.waits++ % 100 == 0) {
++                    printf("esp32_wifi: the receive ring is full, the driver behind: %d frames wait in the MAC "
++                           "(%llu times so far)\n", s->inject_queue_size, (unsigned long long)rx.waits);
++                    fflush(stdout);
++                }
++            }
++            timer_mod(s->inject_timer, now + RX_RETRY);
++            return;
++        }
++        rx.waiting = false;
++        rx.delivered++;
++        s->inject_queue_size--;
++        s->inject_queue = frame->next_frame;
 +        free(frame);
 +    }
 +    if (s->inject_queue_size > 0) {
-+        // there are more packets... schedule
-+        // the timer for sending them as well
-+        timer_mod(s->inject_timer, qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) + INTER_FRAME_TIME);
++        /* From an air, as fast as the ring takes them; the access points
++         * modelled here keep lcgamboa's pace. */
++        timer_mod(s->inject_timer, now + (Esp32_WLAN_on_air(s) ? RX_AIR_GAP : INTER_FRAME_TIME));
 +    } else {
 +        // we wait until a new packet schedules
 +        // us again
@@ -16213,6 +16385,10 @@ index 0000000..b7ddf02
 +        return;
 +    }
 +    insertCRC(frame);
++    frame->arrived = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
++    if (!rx_admit(s, frame)) {
++        return;
++    }
 +    if(DEBUG) {
 +        ANSI_FG_HCOLOR(GREEN);
 +        printf("---------------\n>IN Send Frame type:%d subtype:%d channel:%d ap_state:%d  time:%ld \n",frame->frame_control.type,frame->frame_control.sub_type,esp32_wifi_channel,s->ap_state,(unsigned long) qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL));
@@ -16449,6 +16625,7 @@ index 0000000..b7ddf02
 +
 +    s->inject_queue = NULL;
 +    s->inject_queue_size = 0;
++    rx.waiting = false;
 +}
 +
 +void Esp32_WLAN_setup_ap(DeviceState *dev,Esp32WifiState *s) {
@@ -16790,10 +16967,10 @@ index 0000000..b7ddf02
 +
 diff --git a/hw/misc/esp32_wlan.h b/hw/misc/esp32_wlan.h
 new file mode 100644
-index 0000000..474c92d
+index 0000000..29431db
 --- /dev/null
 +++ b/hw/misc/esp32_wlan.h
-@@ -0,0 +1,280 @@
+@@ -0,0 +1,284 @@
 +/**
 + * QEMU WLAN device emulation
 + *
@@ -16909,6 +17086,10 @@ index 0000000..474c92d
 +    int signal_strength;
 +    int pos;
 +    struct mac80211_frame *next_frame;
++    /* Where it waits in the MAC (esp32_wifi_ap.c): when it came, by the
++     * guest's clock, and on what channel it was heard, 0 for any. */
++    int64_t arrived;
++    uint32_t heard_mhz;
 +}  QEMU_PACKED mac80211_frame;
 +
 +typedef struct access_point_info {
@@ -18909,10 +19090,10 @@ index 14c045c..298b12e 100644
      qdev_init_gpio_in(DEVICE(s), esp32c3_reset_request, ESP32C3_COUNT_RESET);
 diff --git a/hw/misc/esp32c3_wifi.c b/hw/misc/esp32c3_wifi.c
 new file mode 100644
-index 0000000..f542318
+index 0000000..8be1eab
 --- /dev/null
 +++ b/hw/misc/esp32c3_wifi.c
-@@ -0,0 +1,324 @@
+@@ -0,0 +1,330 @@
 +#include "qemu/osdep.h"
 +#include "qemu/log.h"
 +#include "qemu/error-report.h"
@@ -19038,12 +19219,14 @@ index 0000000..f542318
 +                s->dma_inlink_ptr = last.next;
 +                s->mem[R_C3_WIFI_NEXT_RX_DSCR] = last.next;
 +            }
++            Esp32_WLAN_rx_room(s);
 +            break;
 +        case A_C3_WIFI_DMA_INLINK:
 +            s->dma_inlink_address = value;
 +            s->dma_inlink_ptr = value;
 +            s->mem[R_C3_WIFI_NEXT_RX_DSCR] = value; 
 +            s->mem[R_C3_WIFI_LAST_RX_DSCR] = value;
++            Esp32_WLAN_rx_room(s);
 +            break;
 +        case A_C3_WIFI_DMA_INT_CLR:
 +            s->raw_interrupt &= ~value;
@@ -19080,12 +19263,12 @@ index 0000000..f542318
 +    return 0;
 +}
 +// frame from ap to esp32
-+void Esp32_sendFrame(Esp32WifiState *s, mac80211_frame *frame,int length, int signal_strength) {    
++int Esp32_sendFrame(Esp32WifiState *s, mac80211_frame *frame,int length, int signal_strength) {
 +    if (s->receive) {
 +        s->receive(s, frame, length, signal_strength);
-+        return;
++        return 1;
 +    }
-+    if(s->dma_inlink_address==0) return;
++    if(s->dma_inlink_address==0) return 1;
 +    uint8_t *header=malloc(sizeof(wifi_pkt_rx_ctrl_c3_t)+length);
 +    memset(header,0,sizeof(wifi_pkt_rx_ctrl_c3_t)+length);
 +    wifi_pkt_rx_ctrl_c3_t *pkt=(wifi_pkt_rx_ctrl_c3_t *)header;
@@ -19116,22 +19299,25 @@ index 0000000..f542318
 +    // do a DMA transfer from the hardware to esp32 memory
 +    dma_list_item item;
 +    /* The ring ended at a descriptor with no link: until the driver links
-+     * more and says so, a frame has nowhere to go and is lost, as on the
-+     * air. */
++     * more and says so, the frame waits in the MAC (Esp32_WLAN_inject_timer),
++     * as a chip's waits in its receive FIFO while the driver catches up.
++     * Dropped here at once, as it was, a guest whose CPU a loaded host
++     * slowed lost thousands, the air's frames coming in the host's time
++     * and its driver freeing descriptors in its own. */
 +    if (s->dma_inlink_ptr == 0) {
-+        static unsigned lost;
-+        if (lost++ % 100 == 0) {
-+            printf("esp32c3_wifi: frame dropped - the receive ring is full, the driver behind (%u so far)\n", lost);
-+            fflush(stdout);
-+        }
 +        free(header);
-+        return;
++        return 0;
 +    }
 +    address_space_read(&address_space_memory, s->dma_inlink_ptr, MEMTXATTRS_UNSPECIFIED, &item, 12);
 +    /* Write only where real hardware would - a descriptor the
 +     * driver has handed over (owner set), with room for the frame. Writing
 +     * anywhere else corrupts the guest's heap, which then fails in free(). A
 +     * frame with nowhere to go is dropped, as the hardware drops it. */
++    /* A descriptor the driver has not given back yet: the same, it waits. */
++    if (!item.owner && item.address != 0 && item.size >= length) {
++        free(header);
++        return 0;
++    }
 +    if (!item.owner || item.address == 0 || item.size < length) {
 +        static int shown;
 +        if (shown < 20) {
@@ -19141,7 +19327,7 @@ index 0000000..f542318
 +            fflush(stdout);
 +        }
 +        free(header);
-+        return;
++        return 1;
 +    }
 +    address_space_write(&address_space_memory, item.address, MEMTXATTRS_UNSPECIFIED, header, length);
 +    /* Handed back as the hardware does: the owner bit cleared, and the
@@ -19160,6 +19346,7 @@ index 0000000..f542318
 +    s->mem[R_C3_WIFI_NEXT_RX_DSCR] = item.next;
 +    set_interrupt(s, 0x1004000);
 +    free(header);
++    return 1;
 +}
 +
 +static const MemoryRegionOps esp32C3_wifi_ops = {
@@ -33760,10 +33947,10 @@ index 32c240e..34693fb 100644
  REG32(RTC_CNTL_STORE7, 0xbc)
 diff --git a/include/hw/misc/esp32_wifi.h b/include/hw/misc/esp32_wifi.h
 new file mode 100644
-index 0000000..c3b3d36
+index 0000000..8b9d3e6
 --- /dev/null
 +++ b/include/hw/misc/esp32_wifi.h
-@@ -0,0 +1,184 @@
+@@ -0,0 +1,188 @@
 +#pragma once
 +
 +#include "hw/hw.h"
@@ -33855,7 +34042,11 @@ index 0000000..c3b3d36
 +void Esp32_WLAN_setup_ap(DeviceState *dev,Esp32WifiState *s);
 +void Esp32_WLAN_reset_ap(Esp32WifiState *s);
 +void Esp32_WLAN_class_init(ObjectClass *klass);
-+void Esp32_sendFrame(Esp32WifiState *s, struct mac80211_frame *frame,int length, int signal_strength);
++/* A frame given to the guest: 1 where it is taken (or can never be), 0 where
++ * the receive ring has no room for it yet and it is to wait in the MAC. */
++int Esp32_sendFrame(Esp32WifiState *s, struct mac80211_frame *frame,int length, int signal_strength);
++/* The driver has given the receiver room: what waits goes down now. */
++void Esp32_WLAN_rx_room(Esp32WifiState *s);
 +void Esp32_WLAN_frame_delivered(Esp32WifiState *s);
 +void Esp32_WLAN_put_off(Esp32WifiState *s);
 +bool Esp32_WLAN_on_air(Esp32WifiState *s);
