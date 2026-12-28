@@ -18,6 +18,7 @@ build/
 /debian/hull/
 /debian/hull-gui/
 /debian/hull-nes/
+/debian/hull-snes/
 /debian/hull-apple2/
 /debian/hull-genesis/
 /debian/hull-kernel/
