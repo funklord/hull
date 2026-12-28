@@ -5,7 +5,9 @@
 # both on one air of the core's, and the access point pings it; then a
 # WPA2 one, CCMP between hostapd's mac80211 and the board's modelled MAC,
 # the group's key renewed, the air captured, and another password refused;
-# a C3's the same by WPA2, where hull's riscv32 qemu is built; then two
+# a C3's the same by WPA2, where hull's riscv32 qemu is built; an S3's and a
+# C6's; a C3, an S3 and a C6 in modem sleep, answering pings their access
+# point holds for them, which they take when they wake at a TBTT; then two
 # such access points of one network, placed 400 m apart, and the board
 # walked from the first to the second, where it joins anew as the first
 # goes out of range -- what a person carrying it would see. The board runs
@@ -118,13 +120,17 @@ grep -q '^t=[0-9]* sta=' "$dir/oap.out" && grep -q '^t=[0-9]* pinged$' "$dir/oap
 # ap_wpa NAME AIR CHANNEL SECONDS: the same, network "wpa-air" by WPA2's
 # password "air secret", CCMP for both keys and the group's renewed every 5
 # s; forgetting its neighbours each second, so each ping begins with a
-# broadcast ARP under the group's key of the moment; its pings' data "hull"
-# over and over; and saying each group handshake hostapd finishes.
+# broadcast ARP under the group's key of the moment -- unless a fifth
+# argument, "keep", has it keep them, so each ping is a unicast its access
+# point holds for a station asleep; its pings' data "hull" over and over;
+# and saying each group handshake hostapd finishes.
 ap_wpa() {
-	printf '(machine (source "dir:/") (backend vm) (mutable overlay) (network none) (hostname "%s") (wifi (air "%s") (radios 1)) (command "/bin/sh" "-c" "printf %s > /tmp/h.conf; echo bssid=$(cat /sys/class/net/wlan0/address); ip addr add 192.168.79.1/24 dev wlan0; timeout %s hostapd /tmp/h.conf | sed -nu %s & for i in $(seq 1 %s); do sleep 1; ip neigh flush dev wlan0; echo t=$i $(iw dev wlan0 station dump | sed -n %s); ping -c 1 -W 1 -p 68756c6c 192.168.79.2 > /dev/null 2>&1 && echo t=$i pinged; done"))\n' \
+	flush='ip neigh flush dev wlan0; '
+	[ "${5:-}" = keep ] && flush=
+	printf '(machine (source "dir:/") (backend vm) (mutable overlay) (network none) (hostname "%s") (wifi (air "%s") (radios 1)) (command "/bin/sh" "-c" "printf %s > /tmp/h.conf; echo bssid=$(cat /sys/class/net/wlan0/address); ip addr add 192.168.79.1/24 dev wlan0; timeout %s hostapd /tmp/h.conf | sed -nu %s & for i in $(seq 1 %s); do sleep 1; %secho t=$i $(iw dev wlan0 station dump | sed -n %s); ping -c 1 -W 1 -p 68756c6c 192.168.79.2 > /dev/null 2>&1 && echo t=$i pinged; done"))\n' \
 		"$1" "$2" "'interface=wlan0\\\\ndriver=nl80211\\\\nssid=wpa-air\\\\nhw_mode=g\\\\nchannel=$3\\\\nwpa=2\\\\nwpa_key_mgmt=WPA-PSK\\\\nrsn_pairwise=CCMP\\\\nwpa_passphrase=air secret\\\\nwpa_group_rekey=5\\\\n'" \
 		"$4" "'s/.*\\\\(group key handshake completed\\\\).*/hostapd: \\\\1/p'" \
-		"$4" "'s/^Station \\\\([0-9a-f:]*\\\\).*/sta=\\\\1/p'" > "$dir/$1.conf"
+		"$4" "$flush" "'s/^Station \\\\([0-9a-f:]*\\\\).*/sta=\\\\1/p'" > "$dir/$1.conf"
 }
 # pings_late FILE: the pings answered past the first 20 s, by which the
 # group's key has been renewed at least twice.
@@ -291,6 +297,56 @@ $(cat "$dir/$1-capture.out")"
 }
 wpa_chip es3 esp32s3 esp32-s3-devkitc-1 "$HULL_ESP_LORA_QEMU" 8M
 wpa_chip ec6 esp32c6 esp32-c6-devkitc-1 "$(dirname "$HULL_ESP_LORA_QEMU")/qemu-system-riscv32"
+
+# And in modem sleep, MicroPython's default, as a person's board would sit
+# on a network: the access point keeps its neighbours, so each ping is a
+# unicast it holds for the sleeping station, which the station takes only
+# when it wakes at a TBTT -- by the TSF and power block beside its MAC --
+# reads its AID in a beacon's TIM and asks. Without that block's TBTT a C3
+# answered 7 of 38, an S3 6 of 35 and a C6 8 of 37, woken only by
+# something else. Every second's ping after the first answered, while the
+# access point has the station, is to be answered, but for two.
+# ps_chip NAME CHIP MACHINE EMULATOR [MEMORY]
+ps_chip() {
+	if [ ! -x "$4" ] || ! fw=$(timeout 300 "$hull" esp fetch micropython "$2" 2> "$dir/fetch-$1.out") || [ ! -f "$fw" ]; then
+		printf 'air-board: no %s tried in modem sleep: no %s, or no MicroPython for it\n' "$2" "$4"
+		return
+	fi
+	ln -sf "$fw" "$dir/$1.fw"
+	air=$1-$$
+	ap_wpa "$1ap" "$air" 1 260 keep
+	printf '(machine (backend pc) (hostname "%s") %s(source "image:./%s.fw") (tuning (pc (machine %s) (wifi (air "%s")) (icount 3))))\n' \
+		"$1" "${5:+(memory \"$5\") }" "$1" "$3" "$air" > "$dir/$1.conf"
+	(cd / && timeout -k 2 290 "$hull" run -f "$dir/$1ap.conf" > "$dir/$1ap.out" 2>&1) &
+	chip_ap=$!
+	sleep 3
+	(cd "$dir" && HULL_ESP_LORA_QEMU=$HULL_ESP_LORA_QEMU exec timeout -k 2 290 "$hull" run -f "$dir/$1.conf" \
+		> "$dir/$1.out" 2>&1) &
+	chip_board=$!
+	booted "$1"
+	said=$(timeout 230 python3 -I "$here/board/mp_air.py" "$hull" "$1" wpa-air 192.168.79.2 60 220 "air secret" 2>&1)
+	timeout 30 "$hull" stop "$1" > /dev/null 2>&1
+	timeout 30 "$hull" stop "$1ap" > /dev/null 2>&1
+	wait $chip_board
+	wait $chip_ap
+	# Asked: each second from the first ping answered to the last second the
+	# access point had the station or a ping answered -- which a station it
+	# had dropped a while, as a sleeping one was, does not shorten.
+	asked=$(awk '{ split($1, t, "=") } $2 == "pinged" { if (!first) first = t[2]; last = t[2] }
+		$2 ~ /^sta=/ && first && t[2] > last { last = t[2] } END { print first ? last - first + 1 : 0 }' "$dir/$1ap.out")
+	answered=$(grep -c '^t=[0-9]* pinged$' "$dir/$1ap.out")
+	printf 'air-board: %s in modem sleep answered %s of %s pings\n' "$2" "$answered" "$asked"
+	cases=$((cases + 1))
+	[ "$asked" -ge 20 ] && [ "$answered" -ge $((asked - 2)) ] &&
+		grep -aq 'TSF: the station.s TBTT is on' "$dir/$1.out" ||
+		fail "an $2 in modem sleep did not answer its access point's held pings" "answered $answered of $asked
+$said
+$(cat "$dir/$1ap.out")
+$(grep -a 'esp32_wifi' "$dir/$1.out" | tail -8)"
+}
+ps_chip pc3 esp32c3 esp32c3 "$(dirname "$HULL_ESP_LORA_QEMU")/qemu-system-riscv32"
+ps_chip ps3 esp32s3 esp32-s3-devkitc-1 "$HULL_ESP_LORA_QEMU" 8M
+ps_chip pc6 esp32c6 esp32-c6-devkitc-1 "$(dirname "$HULL_ESP_LORA_QEMU")/qemu-system-riscv32"
 
 # Walked: the access points of one network 400 m apart on channels 1 and
 # 6, the board 5 m from the first. By the air's path loss, 40 dB at a metre
