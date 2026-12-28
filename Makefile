@@ -2094,6 +2094,12 @@ sanitize-run: $(filter-out $(BUILD_DIR)/test/tree_tar,$(TEST_BINS)) $(HULL)
 	ASAN_OPTIONS=detect_leaks=1 $(BUILD_DIR)/test/json_test
 	ASAN_OPTIONS=detect_leaks=1 BUILD_DIR='$(BUILD_DIR)' $(BUILD_DIR)/test/runtime_test
 	ASAN_OPTIONS=detect_leaks=1 $(BUILD_DIR)/test/segment_test
+	ASAN_OPTIONS=detect_leaks=1 $(BUILD_DIR)/test/places_test
+	ASAN_OPTIONS=detect_leaks=1 BUILD_DIR='$(BUILD_DIR)' $(BUILD_DIR)/test/take_test
+	ASAN_OPTIONS=detect_leaks=1 $(BUILD_DIR)/test/nes_ines_test
+	mkdir -p '$(BUILD_DIR)/test/audio'
+	ASAN_OPTIONS=detect_leaks=1 $(BUILD_DIR)/test/audio_log_test '$(BUILD_DIR)/test/audio'
+	rm -rf '$(BUILD_DIR)/test/esp' && ASAN_OPTIONS=detect_leaks=1 $(BUILD_DIR)/test/esp_test '$(BUILD_DIR)/test/esp'
 	ASAN_OPTIONS=detect_leaks=1 BUILD_DIR='$(BUILD_DIR)' $(BUILD_DIR)/test/hostdev_test
 	ASAN_OPTIONS=detect_leaks=1 BUILD_DIR='$(BUILD_DIR)' $(BUILD_DIR)/test/iso_test
 	ASAN_OPTIONS=detect_leaks=0 BUILD_DIR='$(BUILD_DIR)' sh test/store_test.sh '$(HULL)' '$(SITUC)'
