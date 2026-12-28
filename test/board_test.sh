@@ -1426,6 +1426,17 @@ if [ -n "${LORA_QEMU:-}" ] && [ -n "${esp:-}" ] && [ -L "$root/cache/hull/${esp#
 		printf '%s\n' "$wrong" | grep -q "^wifi False 0\.0\.0\.0 ${5:-202}" || fail "a wrong WPA2 password is refused, on $2" "$wrong"
 		printf '%s\n' "$said" | grep -q '^wifi True 10\.0\.2\.15' || fail "WPA2 is joined by its password, on $2" "$said"
 		[ "$seen" -ge 1 ] && [ "$lines" = 0 ] || fail "the WPA2 password is in a file, on no command line" "$seen emulators, $lines lines with it"
+		# Sealed by the keys the driver put in its MAC's table, on every
+		# chip but the ESP8266, whose table was never looked for.
+		case $2 in
+		d1-mini) ;;
+		*)
+			cases=$((cases + 1))
+			grep -aq "CCMP: the MAC's key slot [0-9]* holds a key for .*, cipher 3" "$root/$1.out" &&
+				! grep -aq 'CCMP: .* dropped' "$root/$1.out" ||
+				fail "WPA2's frames are sealed by the MAC's key table, on $2" "$(grep -a 'CCMP' "$root/$1.out" | tail -5)"
+			;;
+		esac
 	}
 	# WPA3, (wifi (ssid S) (password P) (security wpa3|transition)): NAME
 	# BOARD FIRMWARE SECURITY, the access point's SAE on P-256 and its AKM 8

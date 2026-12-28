@@ -2737,13 +2737,13 @@ static const char *read_plan(hull_machine *m, const hull_sexpr_doc *doc,
 				return wrong;
 		}
 	}
-	/* The WiFi on an air: lcgamboa's MAC of an ESP32 or a C3, hull's air
-	 * its one network. */
+	/* The WiFi on an air: lcgamboa's MAC of an ESP32 or a C3, or hull's of
+	 * an S3 or a C6, hull's air its one network. */
 	if (m->wifi_air != NULL) {
 		const board *b = board_named(m->machine_type);
 
-		if (b == NULL || b->chip == NULL || (strcmp(b->chip, "esp32") != 0 && strcmp(b->chip, "esp32c3") != 0))
-			return "(wifi (air NAME)) is the WiFi of an ESP32 or an ESP32-C3 on an air";
+		if (b == NULL || b->chip == NULL || is_esp8266(b) || !esp_wifi_chip(b))
+			return "(wifi (air NAME)) is the WiFi of an ESP32, C3, C6 or S3 on an air";
 		if (strlen(m->wifi_air) > 60u || strchr(m->wifi_air, '/') != NULL)
 			return "a WiFi air's name is at most 60 characters and has no /";
 		if (m->network || m->segment_count != 0u || m->port_count != 0u)
@@ -7581,9 +7581,10 @@ static hull_cap_entry entries[] = {
 	  "and the EEPROM begins erased each run", NULL },
 	{ "pc.wifi",        HULL_SUP_EMULATED,
 	  "an access point inside the emulator beside the WiFi of an ESP32, C3, C6, S3 or ESP8266, open or WPA2, on the "
-	  "machine's network, and an ESP32's or C3's WPA3 by SAE (security wpa3 or transition), an ESP32's and a C3's "
-	  "frames sealed by CCMP with the keys their drivers put in the MAC's key table, the others' not encrypted; "
-	  "or (air NAME), an ESP32's or C3's station on a hull air with the vms' radios, joining their open, WPA2, "
+	  "machine's network, and an ESP32's or C3's WPA3 by SAE (security wpa3 or transition), an ESP32's, C3's, C6's "
+	  "and S3's frames sealed by CCMP with the keys their drivers put in the MAC's key table, the ESP8266's not "
+	  "encrypted; or (air NAME), an ESP32's, C3's, C6's or S3's station on a hull air with the vms' radios, "
+	  "joining their open, WPA2, "
 	  "WPA3 and OWE access points by its frames, CCMP as a chip's, management frames protected", NULL },
 	{ "pc.lora.path", HULL_SUP_EMULATED,
 	  "an SX1276 LoRa radio on a Heltec WiFi LoRa 32, a TTGO LoRa32 or a LilyGO T3-S3, or an SX1262 "

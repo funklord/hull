@@ -243,6 +243,55 @@ else
 	printf 'air-board: no C3 tried: no qemu-system-riscv32 beside %s, or no MicroPython for it\n' "$HULL_ESP_LORA_QEMU"
 fi
 
+# And an S3's and a C6's, hull's own MACs, on the same air by WPA2: each
+# joins, its MAC sealing by the keys its driver put in its table at 0x1400
+# and 0x1800 into the MAC, as the C3's layout has them; pinged across; and
+# the air's capture all protected, with the pings' pattern in none.
+# wpa_chip NAME CHIP MACHINE EMULATOR [MEMORY]
+wpa_chip() {
+	if [ ! -x "$4" ] || ! fw=$(timeout 300 "$hull" esp fetch micropython "$2" 2> "$dir/fetch-$1.out") || [ ! -f "$fw" ]; then
+		printf 'air-board: no %s tried: no %s, or no MicroPython for it\n' "$2" "$4"
+		return
+	fi
+	ln -sf "$fw" "$dir/$1.fw"
+	air=$1-$$
+	ap_wpa "$1ap" "$air" 1 260
+	printf '(machine (backend pc) (hostname "%s") %s(source "image:./%s.fw") (tuning (pc (machine %s) (wifi (air "%s")) (icount 3))))\n' \
+		"$1" "${5:+(memory \"$5\") }" "$1" "$3" "$air" > "$dir/$1.conf"
+	(cd / && timeout -k 2 290 "$hull" run -f "$dir/$1ap.conf" > "$dir/$1ap.out" 2>&1) &
+	chip_ap=$!
+	sleep 3
+	(cd "$dir" && HULL_ESP_LORA_QEMU=$HULL_ESP_LORA_QEMU exec timeout -k 2 290 "$hull" run -f "$dir/$1.conf" \
+		> "$dir/$1.out" 2>&1) &
+	chip_board=$!
+	tries=0
+	until "$hull" segment "air-$air" capture all in "$dir/$1.pcap" frames=20000 > "$dir/$1-capture.out" 2>&1; do
+		tries=$((tries + 1))
+		[ "$tries" -lt 40 ] || break
+		sleep 0.5
+	done
+	booted "$1"
+	said=$(timeout 230 python3 -I "$here/board/mp_air.py" "$hull" "$1" wpa-air 192.168.79.2 60 220 "air secret" 2>&1)
+	"$hull" segment "air-$air" capture stop > /dev/null 2>&1
+	timeout 30 "$hull" stop "$1" > /dev/null 2>&1
+	timeout 30 "$hull" stop "$1ap" > /dev/null 2>&1
+	wait $chip_board
+	wait $chip_ap
+	cases=$((cases + 1))
+	printf '%s\n' "$said" | grep -q '^t=[0-9]* wifi True 1010 -50$' && grep -q '^t=[0-9]* pinged$' "$dir/$1ap.out" &&
+		grep -aq "CCMP: the MAC's key slot [0-9]* holds a key for .*, cipher 3" "$dir/$1.out" ||
+		fail "an $2 did not join a WPA2 access point on the air by CCMP and answer its pings" "$said
+$(cat "$dir/$1ap.out")
+$(grep -a 'esp32_wifi' "$dir/$1.out" | tail -8)"
+	cases=$((cases + 1))
+	sniffed=$(python3 -I "$here/air_ccmp_pcap.py" "$dir/$1.pcap" "$dir/$1-wlan.pcap" 2>&1)
+	printf '%s\n' "$sniffed" | grep -q '^protected [1-9][0-9]* clear-data 0 marker 0$' ||
+		fail "the air's capture of an $2 on a WPA2 network has data in the clear, or the pings' pattern" "$sniffed
+$(cat "$dir/$1-capture.out")"
+}
+wpa_chip es3 esp32s3 esp32-s3-devkitc-1 "$HULL_ESP_LORA_QEMU" 8M
+wpa_chip ec6 esp32c6 esp32-c6-devkitc-1 "$(dirname "$HULL_ESP_LORA_QEMU")/qemu-system-riscv32"
+
 # Walked: the access points of one network 400 m apart on channels 1 and
 # 6, the board 5 m from the first. By the air's path loss, 40 dB at a metre
 # and an exponent of 3, it hears the first at -41 and the second not at

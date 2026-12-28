@@ -139,11 +139,12 @@ them has:
   and walks go in the spec too, `(place (x 5) (y 0) (walk (to (x 55) (y
   0) (seconds 15))))`, the walk beginning as the machine runs, so a test
   times nothing by hand.
-  LoRa and nRF24L01+ boards on an air are placed the same way, and an ESP32's
-  or a C3's WiFi joins one, `(tuning (pc (wifi (air "house"))))`: its
+  LoRa and nRF24L01+ boards on an air are placed the same way, and an ESP32's,
+  C3's, C6's or S3's WiFi joins one, `(tuning (pc (wifi (air "house"))))`: its
   firmware's station among the vms' radios, joining the access points
   they run, open, WPA2, WPA3 (SAE, hash-to-element, management frames
-  protected), transition or OWE: its MAC's CCMP is modelled with the keys
+  protected), transition or OWE (WPA3 and OWE measured on the ESP32 and
+  the C3, WPA2 on all four): its MAC's CCMP is modelled with the keys
   its driver installs, so hostapd, a capture and Wireshark see real 802.11
   encryption, and a deauthentication forged without the keys is ignored.
   Each frame takes air time by its rate, and a channel carries one at a

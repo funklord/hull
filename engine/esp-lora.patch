@@ -20497,10 +20497,10 @@ index 3501197..aaf3d2f 100644
  static uint64_t esp32c6_spi_mem_read(void *opaque, hwaddr addr, unsigned int size)
 diff --git a/hw/misc/esp32c6_wifi.c b/hw/misc/esp32c6_wifi.c
 new file mode 100644
-index 0000000..ad0faab
+index 0000000..2d82fa6
 --- /dev/null
 +++ b/hw/misc/esp32c6_wifi.c
-@@ -0,0 +1,302 @@
+@@ -0,0 +1,305 @@
 +/*
 + * esp32c6_wifi.c -- the ESP32-C6's WiFi MAC, at 0x600a4000: its interrupts,
 + * its ring of receive descriptors and its send queues, joined to the access
@@ -20525,6 +20525,7 @@ index 0000000..ad0faab
 +#include "hw/misc/esp32c6_wifi.h"
 +#include "esp32_wlan_packet.h"
 +#include "esp32_wpa.h"
++#include "esp32_ccmp.h"
 +
 +enum {
 +    ADDRESS0 = 0x05c,           /* interface i's own, 8 bytes apart; bit 16 of the second word: valid */
@@ -20542,6 +20543,7 @@ index 0000000..ad0faab
 +    TXQ_DONE = 0xcb8,
 +    TXQ0 = 0xd6c,               /* queue q is 16 bytes lower each; bits 31 and 30 start it */
 +    MAC_RESET = 0xddc,          /* bit 0: out of reset */
++    KEY_TABLE = 0x1800,         /* the CCMP keys, ten words a slot, the C3's layout (esp32_ccmp.c) */
 +};
 +#define TX_QUEUES       11
 +#define TX_START        0xc0000000u
@@ -20778,6 +20780,7 @@ index 0000000..ad0faab
 +    sysbus_init_mmio(SYS_BUS_DEVICE(dev), &s->iomem);
 +    sysbus_init_irq(SYS_BUS_DEVICE(dev), &s->irq);
 +    esp32_wpa_key_table(ESP32C6_WIFI(dev)->regs, sizeof(ESP32C6_WIFI(dev)->regs));
++    esp32_ccmp_key_table(ESP32C6_WIFI(dev)->regs + KEY_TABLE / 4, (ESP32C6_WIFI_SIZE - KEY_TABLE) / 40);
 +    Esp32_WLAN_setup_ap(dev, s);
 +}
 +
@@ -21408,10 +21411,10 @@ index 76076c7..0910d92 100644
      qdev_init_gpio_out_named(DEVICE(sbd), &s->cpu_stall_req[0], ESP32S3_RTC_CPU_STALL_GPIO, ESP32S3_CPU_COUNT);
 diff --git a/hw/misc/esp32s3_wifi.c b/hw/misc/esp32s3_wifi.c
 new file mode 100644
-index 0000000..22ffc93
+index 0000000..766d1d9
 --- /dev/null
 +++ b/hw/misc/esp32s3_wifi.c
-@@ -0,0 +1,359 @@
+@@ -0,0 +1,362 @@
 +/*
 + * esp32s3_wifi.c -- the ESP32-S3's WiFi: its MAC at 0x60033000, joined to the
 + * access point of esp32_wifi_ap.c as the ESP32's, C3's, C6's and ESP8266's are,
@@ -21435,6 +21438,7 @@ index 0000000..22ffc93
 +#include "hw/misc/esp32s3_wifi.h"
 +#include "esp32_wlan_packet.h"
 +#include "esp32_wpa.h"
++#include "esp32_ccmp.h"
 +
 +/* --- the MAC -------------------------------------------------------------------------- */
 +
@@ -21453,6 +21457,7 @@ index 0000000..22ffc93
 +    TXQ_DONE = 0xcb0,
 +    TXQ0 = 0xd08,               /* queue q is 8 bytes lower each; bits 31 and 30 start it */
 +    MAC_RESET = 0xd14,          /* bit 0: out of reset */
++    KEY_TABLE = 0x1400,         /* the CCMP keys, ten words a slot, the C3's layout (esp32_ccmp.c) */
 +    MAC_TIME = 0x2000,          /* microseconds */
 +};
 +#define TX_QUEUES       11
@@ -21643,6 +21648,7 @@ index 0000000..22ffc93
 +    sysbus_init_mmio(SYS_BUS_DEVICE(dev), &s->iomem);
 +    sysbus_init_irq(SYS_BUS_DEVICE(dev), &s->irq);
 +    esp32_wpa_key_table(ESP32S3_WIFI(dev)->regs, sizeof(ESP32S3_WIFI(dev)->regs));
++    esp32_ccmp_key_table(ESP32S3_WIFI(dev)->regs + KEY_TABLE / 4, (MAC_TIME - KEY_TABLE) / 40);
 +    Esp32_WLAN_setup_ap(dev, s);
 +}
 +
