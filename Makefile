@@ -2677,6 +2677,8 @@ ESP_PATCH_NEW = hw/xtensa/esp8266.c \
                 hw/misc/esp32_ccmp.h \
                 hw/misc/esp32_sae.c \
                 hw/misc/esp32_sae.h \
+                hw/misc/esp32_tsf.c \
+                include/hw/misc/esp32_tsf.h \
                 hw/misc/esp_saradc.c \
                 include/hw/misc/esp_saradc.h \
                 hw/i2c/esp_i2c_v2.c \

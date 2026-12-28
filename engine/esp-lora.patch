@@ -14598,6 +14598,257 @@ index 0000000..3db0f03
 +                      size_t ncontext, uint8_t *out, size_t bits);
 +
 +#endif
+diff --git a/hw/misc/esp32_tsf.c b/hw/misc/esp32_tsf.c
+new file mode 100644
+index 0000000..2d20d1f
+--- /dev/null
++++ b/hw/misc/esp32_tsf.c
+@@ -0,0 +1,245 @@
++/*
++ * esp32_tsf.c -- the TSF and power block beside the C3's and the S3's WiFi
++ * MAC, 0x60035000 on both; hull's.
++ *
++ * Read off libpp's hal_tsf_* and tsf_hal_* (ESP-IDF 5.2.2, the C3's and the
++ * S3's, which name the same addresses): a microsecond count at 0 (hal_now);
++ * four TSFs, the station's TSF 0, set from 0x10 and 0x14 by bit 4 + n of
++ * 0x0c and read at 0x18 and 0x1c after bit n; each's control at 0x28 + 12 n
++ * (bit 26, its TBTT on) and at 0x30 + 12 n its beacon interval in TU (15:0)
++ * and how long before each TBTT it says so, in microseconds (31:16), its
++ * next TBTT the low 26 bits of 0x20, taken by bit 8 + n of 0x0c; four
++ * timers, n's target at 0x60 + 8 n by TSF n's low 32 bits and bit 31 of
++ * 0x5c + 8 n on. Events: a TBTT is bit 4 - n, a timer bit 8 - n, of the raw
++ * events at 0x114, enabled at 0x110, read at 0x118 and cleared by 0x11c;
++ * they come on the MAC's interrupt, whose handler (wDev_ProcessFiq) reads
++ * both and posts the TBTT's to the power manager. The bits of 0x0c do a
++ * thing once and read back clear.
++ *
++ * Without it the block read as 0 (the C3) or as written (the S3) and no TBTT
++ * came, so a station in modem sleep, which wakes for its beacons by the TBTT
++ * event, slept on and never read its access point's TIM: of what the
++ * access point held for it, it took only what a wake for some other reason
++ * found.
++ *
++ * This code is licensed under the GPL version 2 or later, as QEMU's is.
++ */
++
++#include "qemu/osdep.h"
++#include "hw/misc/esp32_tsf.h"
++
++#define TSF_NOW         0x000
++#define TSF_STROBE      0x00c
++#define TSF_LOAD_LOW    0x010
++#define TSF_LOAD_HIGH   0x014
++#define TSF_READ_LOW    0x018
++#define TSF_READ_HIGH   0x01c
++#define TSF_TBTT_START  0x020
++#define TSF_CONTROL(n)  (0x028 + 12 * (n))
++#define TSF_INTERVAL(n) (0x030 + 12 * (n))
++#define TSF_TIMER_ON(n) (0x05c + 8 * (n))
++#define TSF_TIMER_AT(n) (0x060 + 8 * (n))
++#define TSF_INT_ENABLE  0x110
++#define TSF_INT_RAW     0x114
++#define TSF_INT_STATUS  0x118
++#define TSF_INT_CLEAR   0x11c
++#define TSF_TBTT_ON     BIT(26)
++#define TSF_TBTT_BITS   26
++#define TSF_TBTT_EVENT(n)  (BIT(4) >> (n))
++#define TSF_TIMER_EVENT(n) (BIT(8) >> (n))
++
++static int64_t now_us(void)
++{
++    return qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) / 1000;
++}
++
++static uint64_t tsf_of(const Esp32Tsf *t, int n)
++{
++    return (uint64_t)(now_us() + t->offset[n]);
++}
++
++static uint64_t tbtt_interval(const Esp32Tsf *t, int n)
++{
++    return (uint64_t)(t->regs[TSF_INTERVAL(n) / 4] & 0xffff) * 1024;
++}
++
++static uint64_t tbtt_early(const Esp32Tsf *t, int n)
++{
++    return t->regs[TSF_INTERVAL(n) / 4] >> 16;
++}
++
++static bool tbtt_on(const Esp32Tsf *t, int n)
++{
++    return (t->regs[TSF_CONTROL(n) / 4] & TSF_TBTT_ON) && tbtt_interval(t, n) != 0;
++}
++
++static bool timer_on(const Esp32Tsf *t, int n)
++{
++    return t->regs[TSF_TIMER_ON(n) / 4] & BIT(31);
++}
++
++/* The next TBTT past now, less how early it is said: a start given in the
++ * past, as the driver gives the last one, steps on by the interval. */
++static void tbtt_step(Esp32Tsf *t, int n)
++{
++    uint64_t tsf = tsf_of(t, n), interval = tbtt_interval(t, n);
++
++    if (interval == 0) {
++        return;
++    }
++    if (t->tbtt_next[n] + interval <= tsf) {
++        t->tbtt_next[n] += (tsf - t->tbtt_next[n]) / interval * interval;
++    }
++    while (t->tbtt_next[n] <= tsf + tbtt_early(t, n)) {
++        t->tbtt_next[n] += interval;
++    }
++}
++
++/* How long until timer n's target, by the low 32 bits of TSF n it holds. */
++static int64_t timer_due(const Esp32Tsf *t, int n)
++{
++    return (int32_t)(t->regs[TSF_TIMER_AT(n) / 4] - (uint32_t)tsf_of(t, n));
++}
++
++/* The virtual clock's next deadline among the TBTTs and timers that are on. */
++static void schedule(Esp32Tsf *t)
++{
++    int64_t now = now_us(), soonest = INT64_MAX;
++
++    for (int n = 0; n < 4; n++) {
++        if (tbtt_on(t, n)) {
++            soonest = MIN(soonest, (int64_t)(t->tbtt_next[n] - tbtt_early(t, n)) - t->offset[n]);
++        }
++        if (timer_on(t, n)) {
++            soonest = MIN(soonest, now + MAX(timer_due(t, n), 0));
++        }
++    }
++    if (soonest == INT64_MAX) {
++        timer_del(t->timer);
++    } else {
++        timer_mod(t->timer, MAX(soonest, now) * 1000);
++    }
++}
++
++static void tick(void *opaque)
++{
++    Esp32Tsf *t = opaque;
++    int64_t now = now_us();
++
++    for (int n = 0; n < 4; n++) {
++        if (tbtt_on(t, n) && (int64_t)(t->tbtt_next[n] - tbtt_early(t, n)) - t->offset[n] <= now) {
++            t->regs[TSF_INT_RAW / 4] |= TSF_TBTT_EVENT(n);
++            tbtt_step(t, n);
++        }
++        if (timer_on(t, n) && timer_due(t, n) <= 0) {
++            t->regs[TSF_INT_RAW / 4] |= TSF_TIMER_EVENT(n);
++            t->regs[TSF_TIMER_ON(n) / 4] &= ~BIT(31);
++        }
++    }
++    t->changed(t->opaque);
++    schedule(t);
++}
++
++bool esp32_tsf_pending(const Esp32Tsf *t)
++{
++    return (t->regs[TSF_INT_RAW / 4] & t->regs[TSF_INT_ENABLE / 4]) != 0;
++}
++
++uint32_t esp32_tsf_read(Esp32Tsf *t, hwaddr addr)
++{
++    switch (addr) {
++    case TSF_NOW:
++        return (uint32_t)now_us();
++    case TSF_READ_LOW:
++        return (uint32_t)t->latched;
++    case TSF_READ_HIGH:
++        return (uint32_t)(t->latched >> 32);
++    case TSF_INT_STATUS:
++        return t->regs[TSF_INT_RAW / 4] & t->regs[TSF_INT_ENABLE / 4];
++    case TSF_INT_CLEAR:
++        return 0;
++    }
++    return addr < sizeof(t->regs) ? t->regs[addr / 4] : 0;
++}
++
++/* The low 26 bits of a TBTT, as a time by TSF n nearest now. */
++static uint64_t tbtt_near(const Esp32Tsf *t, int n, uint32_t low)
++{
++    uint64_t tsf = tsf_of(t, n), span = 1ull << TSF_TBTT_BITS;
++    uint64_t at = (tsf & ~(span - 1)) | (low & (span - 1));
++
++    if (at > tsf + span / 2) {
++        at -= span;
++    } else if (at + span / 2 < tsf) {
++        at += span;
++    }
++    return at;
++}
++
++void esp32_tsf_write(Esp32Tsf *t, hwaddr addr, uint32_t value)
++{
++    static bool said_tbtt;
++
++    if (addr >= sizeof(t->regs)) {
++        return;
++    }
++    switch (addr) {
++    case TSF_STROBE:
++        for (int n = 0; n < 4; n++) {
++            if (value & BIT(n)) {
++                t->latched = tsf_of(t, n);
++            }
++            if (value & BIT(4 + n)) {
++                uint64_t to = (uint64_t)t->regs[TSF_LOAD_HIGH / 4] << 32 | t->regs[TSF_LOAD_LOW / 4];
++
++                t->offset[n] = (int64_t)to - now_us();
++                tbtt_step(t, n);
++            }
++            if (value & BIT(8 + n)) {
++                t->tbtt_next[n] = tbtt_near(t, n, t->regs[TSF_TBTT_START / 4]);
++                tbtt_step(t, n);
++            }
++        }
++        t->regs[addr / 4] = value & ~0xfffu;
++        break;
++    case TSF_INT_CLEAR:
++        t->regs[TSF_INT_RAW / 4] &= ~value;
++        break;
++    case TSF_INT_RAW:
++    case TSF_INT_STATUS:
++        break;
++    default:
++        t->regs[addr / 4] = value;
++        if (addr == TSF_INTERVAL(0) || addr == TSF_CONTROL(0)) {
++            tbtt_step(t, 0);
++        }
++        break;
++    }
++    if (!said_tbtt && tbtt_on(t, 0)) {
++        said_tbtt = true;
++        printf("esp32_wifi: TSF: the station's TBTT is on, every %" PRIu64 " us, said %" PRIu64 " us before\n",
++               tbtt_interval(t, 0), tbtt_early(t, 0));
++        fflush(stdout);
++    }
++    t->changed(t->opaque);
++    schedule(t);
++}
++
++void esp32_tsf_reset(Esp32Tsf *t)
++{
++    memset(t->regs, 0, sizeof(t->regs));
++    memset(t->offset, 0, sizeof(t->offset));
++    memset(t->tbtt_next, 0, sizeof(t->tbtt_next));
++    t->latched = 0;
++    if (t->timer) {
++        timer_del(t->timer);
++    }
++}
++
++void esp32_tsf_init(Esp32Tsf *t, void (*changed)(void *opaque), void *opaque)
++{
++    t->changed = changed;
++    t->opaque = opaque;
++    t->timer = timer_new_ns(QEMU_CLOCK_VIRTUAL, tick, t);
++    esp32_tsf_reset(t);
++}
 diff --git a/hw/misc/esp32_wifi.c b/hw/misc/esp32_wifi.c
 new file mode 100644
 index 0000000..ae6b0c4
@@ -19090,10 +19341,10 @@ index 14c045c..298b12e 100644
      qdev_init_gpio_in(DEVICE(s), esp32c3_reset_request, ESP32C3_COUNT_RESET);
 diff --git a/hw/misc/esp32c3_wifi.c b/hw/misc/esp32c3_wifi.c
 new file mode 100644
-index 0000000..8be1eab
+index 0000000..449b223
 --- /dev/null
 +++ b/hw/misc/esp32c3_wifi.c
-@@ -0,0 +1,330 @@
+@@ -0,0 +1,362 @@
 +#include "qemu/osdep.h"
 +#include "qemu/log.h"
 +#include "qemu/error-report.h"
@@ -19189,9 +19440,38 @@ index 0000000..8be1eab
 +
 +    return r;
 +}
++/* The MAC's interrupt: its own events, and the TSF block's (esp32_tsf.c),
++ * which its handler reads too. */
++static void update_irq(Esp32WifiState *s)
++{
++    qemu_set_irq(s->irq, s->raw_interrupt != 0 || esp32_tsf_pending(&s->tsf));
++}
++
++static void tsf_changed(void *opaque)
++{
++    update_irq(opaque);
++}
++
++static uint64_t esp32c3_tsf_read(void *opaque, hwaddr addr, unsigned int size)
++{
++    return esp32_tsf_read(&((Esp32WifiState *)opaque)->tsf, addr);
++}
++
++static void esp32c3_tsf_write(void *opaque, hwaddr addr, uint64_t value, unsigned int size)
++{
++    esp32_tsf_write(&((Esp32WifiState *)opaque)->tsf, addr, value);
++}
++
++static const MemoryRegionOps esp32c3_tsf_ops = {
++    .read = esp32c3_tsf_read,
++    .write = esp32c3_tsf_write,
++    .endianness = DEVICE_LITTLE_ENDIAN,
++    .impl = { .min_access_size = 4, .max_access_size = 4 },
++};
++
 +static void set_interrupt(Esp32WifiState *s,int e) {
 +    s->raw_interrupt |= e;
-+    qemu_set_irq(s->irq, 1);
++    update_irq(s);
 +}
 +
 +void Esp32_WLAN_frame_delivered(Esp32WifiState *s){
@@ -19199,7 +19479,7 @@ index 0000000..8be1eab
 +        return;
 +    }
 +    s->raw_interrupt |= 0x80;
-+    qemu_set_irq(s->irq, 1);
++    update_irq(s);
 +}
 +
 +static void esp32C3_wifi_write(void *opaque, hwaddr addr, uint64_t value,
@@ -19230,8 +19510,7 @@ index 0000000..8be1eab
 +            break;
 +        case A_C3_WIFI_DMA_INT_CLR:
 +            s->raw_interrupt &= ~value;
-+            if(s->raw_interrupt == 0)
-+                qemu_set_irq(s->irq, 0);
++            update_irq(s);
 +            break;
 +        case A_C3_WIFI_DMA_OUTLINK:
 +            if (value & 0xc0000000) {                        
@@ -19362,6 +19641,7 @@ index 0000000..8be1eab
 +    s->dma_inlink_address=0;
 +    s->dma_inlink_ptr=0;
 +    memset(s->mem,0,sizeof(s->mem));
++    esp32_tsf_reset(&s->tsf);
 +    Esp32_WLAN_reset_ap(s);
 +}
 +
@@ -19375,6 +19655,9 @@ index 0000000..8be1eab
 +    memory_region_init_io(&s->iomem, OBJECT(dev), &esp32C3_wifi_ops, s,
 +                          TYPE_ESP32_WIFI, 0x1000);
 +    sysbus_init_mmio(sbd, &s->iomem);
++    memory_region_init_io(&s->tsf_mem, OBJECT(dev), &esp32c3_tsf_ops, s, "esp32c3.tsf", 0x1000);
++    sysbus_init_mmio(sbd, &s->tsf_mem);
++    esp32_tsf_init(&s->tsf, tsf_changed, s);
 +    sysbus_init_irq(sbd, &s->irq);
 +    memset(s->mem,0,sizeof(s->mem));
 +    Esp32_WLAN_setup_ap(dev, s);
@@ -21411,10 +21694,10 @@ index 76076c7..0910d92 100644
      qdev_init_gpio_out_named(DEVICE(sbd), &s->cpu_stall_req[0], ESP32S3_RTC_CPU_STALL_GPIO, ESP32S3_CPU_COUNT);
 diff --git a/hw/misc/esp32s3_wifi.c b/hw/misc/esp32s3_wifi.c
 new file mode 100644
-index 0000000..766d1d9
+index 0000000..3ec3e0a
 --- /dev/null
 +++ b/hw/misc/esp32s3_wifi.c
-@@ -0,0 +1,362 @@
+@@ -0,0 +1,376 @@
 +/*
 + * esp32s3_wifi.c -- the ESP32-S3's WiFi: its MAC at 0x60033000, joined to the
 + * access point of esp32_wifi_ap.c as the ESP32's, C3's, C6's and ESP8266's are,
@@ -21458,7 +21741,7 @@ index 0000000..766d1d9
 +    TXQ0 = 0xd08,               /* queue q is 8 bytes lower each; bits 31 and 30 start it */
 +    MAC_RESET = 0xd14,          /* bit 0: out of reset */
 +    KEY_TABLE = 0x1400,         /* the CCMP keys, ten words a slot, the C3's layout (esp32_ccmp.c) */
-+    MAC_TIME = 0x2000,          /* microseconds */
++    MAC_TIME = 0x2000,          /* the TSF and power block, its microseconds first (esp32_tsf.c) */
 +};
 +#define TX_QUEUES       11
 +#define TX_START        0xc0000000u
@@ -21466,10 +21749,17 @@ index 0000000..766d1d9
 +#define INT_SENT        0x80
 +#define RAM             0x3fc00000u
 +
++/* The MAC's interrupt: its own events, and the TSF block's at MAC_TIME
++ * (esp32_tsf.c), which its handler reads too. */
 +static void raise_event(Esp32WifiState *s, uint32_t event)
 +{
 +    s->raw_interrupt |= event;
-+    qemu_set_irq(s->irq, s->raw_interrupt != 0);
++    qemu_set_irq(s->irq, s->raw_interrupt != 0 || esp32_tsf_pending(&s->tsf));
++}
++
++static void tsf_changed(void *opaque)
++{
++    raise_event(opaque, 0);
 +}
 +
 +static bool read_descriptor(uint32_t at, dma_list_item *d)
@@ -21562,6 +21852,9 @@ index 0000000..766d1d9
 +{
 +    Esp32s3WifiState *c = opaque;
 +
++    if (addr >= MAC_TIME && addr < MAC_TIME + ESP32_TSF_SIZE) {
++        return esp32_tsf_read(&ESP32_WIFI(c)->tsf, addr - MAC_TIME);
++    }
 +    switch (addr) {
 +    case RX_NEXT:
 +        return c->next & 0xfffff;
@@ -21576,8 +21869,6 @@ index 0000000..766d1d9
 +        return 0;
 +    case MAC_RESET:
 +        return c->regs[addr / 4] | 1;
-+    case MAC_TIME:
-+        return (uint32_t)qemu_clock_get_us(QEMU_CLOCK_VIRTUAL);
 +    default:
 +        return c->regs[addr / 4];
 +    }
@@ -21589,6 +21880,10 @@ index 0000000..766d1d9
 +    Esp32WifiState *s = ESP32_WIFI(c);
 +    dma_list_item d;
 +
++    if (addr >= MAC_TIME && addr < MAC_TIME + ESP32_TSF_SIZE) {
++        esp32_tsf_write(&s->tsf, addr - MAC_TIME, value);
++        return;
++    }
 +    switch (addr) {
 +    case RX_CONTROL:
 +        c->regs[RX_CONTROL / 4] = value & ~1u;
@@ -21636,6 +21931,7 @@ index 0000000..766d1d9
 +    memset(c->regs, 0, sizeof(c->regs));
 +    c->next = c->last = 0;
 +    ESP32_WIFI(obj)->raw_interrupt = 0;
++    esp32_tsf_reset(&ESP32_WIFI(obj)->tsf);
 +    raise_event(ESP32_WIFI(obj), 0);
 +}
 +
@@ -21647,6 +21943,7 @@ index 0000000..766d1d9
 +    memory_region_init_io(&s->iomem, OBJECT(dev), &mac_ops, dev, TYPE_ESP32S3_WIFI, ESP32S3_MAC_SIZE);
 +    sysbus_init_mmio(SYS_BUS_DEVICE(dev), &s->iomem);
 +    sysbus_init_irq(SYS_BUS_DEVICE(dev), &s->irq);
++    esp32_tsf_init(&s->tsf, tsf_changed, s);
 +    esp32_wpa_key_table(ESP32S3_WIFI(dev)->regs, sizeof(ESP32S3_WIFI(dev)->regs));
 +    esp32_ccmp_key_table(ESP32S3_WIFI(dev)->regs + KEY_TABLE / 4, (MAC_TIME - KEY_TABLE) / 40);
 +    Esp32_WLAN_setup_ap(dev, s);
@@ -23100,7 +23397,7 @@ index 0000000..0c74e2b
 +
 +type_init(esp_saradc_register_types)
 diff --git a/hw/misc/meson.build b/hw/misc/meson.build
-index dc9ff35..3af5fbf 100644
+index dc9ff35..8a90d1d 100644
 --- a/hw/misc/meson.build
 +++ b/hw/misc/meson.build
 @@ -138,6 +138,7 @@ system_ss.add(when: 'CONFIG_MSF2', if_true: files('msf2-sysreg.c'))
@@ -23111,7 +23408,7 @@ index dc9ff35..3af5fbf 100644
    'esp32_dport.c',
    'esp32_rng.c',
    'esp32_rtc_cntl.c',
-@@ -145,17 +146,42 @@ system_ss.add(when: 'CONFIG_XTENSA_ESP32', if_true: files(
+@@ -145,17 +146,44 @@ system_ss.add(when: 'CONFIG_XTENSA_ESP32', if_true: files(
    'esp32_aes.c',
    'esp32_ledc.c',
    'esp32_flash_enc.c',
@@ -23130,6 +23427,7 @@ index dc9ff35..3af5fbf 100644
 +  'esp32_wpa.c',
 +  'esp32_ccmp.c',
 +  'esp32_sae.c',
++  'esp32_tsf.c',
 +  'esp32_wlan_packet.c'
  ))
  
@@ -23149,6 +23447,7 @@ index dc9ff35..3af5fbf 100644
 +  'esp32_wpa.c',
 +  'esp32_ccmp.c',
 +  'esp32_sae.c',
++  'esp32_tsf.c',
 +  'esp32_wlan_packet.c',
 +  'esp32c3_ana.c',
 +  'esp32_phya.c',
@@ -23156,7 +23455,7 @@ index dc9ff35..3af5fbf 100644
  ))
  
  system_ss.add(when: 'CONFIG_RISCV_ESP32C5', if_true: files(
-@@ -227,11 +253,15 @@ system_ss.add(when: 'CONFIG_RISCV_ESP32P4', if_true: files(
+@@ -227,11 +255,15 @@ system_ss.add(when: 'CONFIG_RISCV_ESP32P4', if_true: files(
  system_ss.add(when: 'CONFIG_RISCV_ESP32C6', if_true: files(
    'esp32c6_cache.c',
    'esp32c6_i2c_ana_mst.c',
@@ -23172,7 +23471,7 @@ index dc9ff35..3af5fbf 100644
    'esp32c6_spi_mem.c',
    'esp_sha.c',
    'esp32c3_sha.c',
-@@ -257,13 +287,16 @@ system_ss.add(when: 'CONFIG_RISCV_ESP32H2', if_true: files(
+@@ -257,13 +289,16 @@ system_ss.add(when: 'CONFIG_RISCV_ESP32H2', if_true: files(
  ))
  
  system_ss.add(when: 'CONFIG_XTENSA_ESP32S3', if_true: files(
@@ -23189,7 +23488,7 @@ index dc9ff35..3af5fbf 100644
    'esp32s3_pms.c',
    'esp_hmac.c',
    'esp32s3_hmac.c'
-@@ -295,6 +328,7 @@ if gcrypt.found()
+@@ -295,6 +330,7 @@ if gcrypt.found()
      'esp32c6_aes.c',
      'esp_rsa.c',
      'esp32c6_rsa.c',
@@ -28507,7 +28806,7 @@ index f0ddccb..3741ab7 100644
      select UNIMP
  
 diff --git a/hw/riscv/esp32c3.c b/hw/riscv/esp32c3.c
-index f3a824c..76b09d3 100644
+index f3a824c..de3931e 100644
 --- a/hw/riscv/esp32c3.c
 +++ b/hw/riscv/esp32c3.c
 @@ -8,6 +8,7 @@
@@ -28722,7 +29021,7 @@ index f3a824c..76b09d3 100644
      /* SHA realization */
      {
          ms->sha.parent.gdma = ESP_GDMA(&ms->gdma);
-@@ -659,6 +768,55 @@ static void esp32c3_machine_init(MachineState *machine)
+@@ -659,6 +768,58 @@ static void esp32c3_machine_init(MachineState *machine)
      memory_region_add_subregion_overlap(sys_mem, DR_REG_TWAI_BASE, twai_mr, 0);
      sysbus_connect_irq(SYS_BUS_DEVICE(&ms->twai), 0,
                         qdev_get_gpio_in(DEVICE(&ms->intmatrix), ETS_TWAI_INTR_SOURCE));
@@ -28772,6 +29071,9 @@ index f3a824c..76b09d3 100644
 +        sysbus_realize(SYS_BUS_DEVICE(&ms->wifi), &error_fatal);
 +        memory_region_add_subregion_overlap(sys_mem, DR_REG_WIFI_BASE,
 +                                            sysbus_mmio_get_region(SYS_BUS_DEVICE(&ms->wifi), 0), 0);
++        /* Its TSF and power block, the TBTTs a station in modem sleep wakes by. */
++        memory_region_add_subregion_overlap(sys_mem, DR_REG_WIFI_BASE + 0x2000,
++                                            sysbus_mmio_get_region(SYS_BUS_DEVICE(&ms->wifi), 1), 0);
 +        sysbus_connect_irq(SYS_BUS_DEVICE(&ms->wifi), 0,
 +                           qdev_get_gpio_in(DEVICE(&ms->intmatrix), ETS_WIFI_MAC_INTR_SOURCE));
 +    }
@@ -33951,12 +34253,48 @@ index 32c240e..34693fb 100644
  REG32(RTC_CNTL_STORE5, 0xb4)
  REG32(RTC_CNTL_STORE6, 0xb8)
  REG32(RTC_CNTL_STORE7, 0xbc)
+diff --git a/include/hw/misc/esp32_tsf.h b/include/hw/misc/esp32_tsf.h
+new file mode 100644
+index 0000000..3a89d98
+--- /dev/null
++++ b/include/hw/misc/esp32_tsf.h
+@@ -0,0 +1,30 @@
++/*
++ * esp32_tsf.h -- the TSF and power block beside the C3's and the S3's WiFi
++ * MAC, at 0x60035000 on both (esp32_tsf.c says what it holds).
++ *
++ * This code is licensed under the GPL version 2 or later, as QEMU's is.
++ */
++#pragma once
++
++#include "qemu/timer.h"
++#include "exec/hwaddr.h"
++
++#define ESP32_TSF_SIZE 0x140
++
++typedef struct Esp32Tsf {
++    uint32_t regs[ESP32_TSF_SIZE / 4];
++    int64_t offset[4];              /* each TSF less the virtual clock's microseconds */
++    uint64_t tbtt_next[4];          /* each TSF's next TBTT, by its own count */
++    uint64_t latched;
++    QEMUTimer *timer;
++    void (*changed)(void *opaque);  /* its events, the MAC's interrupt, may have changed */
++    void *opaque;
++} Esp32Tsf;
++
++void esp32_tsf_init(Esp32Tsf *t, void (*changed)(void *opaque), void *opaque);
++void esp32_tsf_reset(Esp32Tsf *t);
++uint32_t esp32_tsf_read(Esp32Tsf *t, hwaddr addr);
++void esp32_tsf_write(Esp32Tsf *t, hwaddr addr, uint32_t value);
++
++/* Whether an enabled event is raised, which holds the MAC's interrupt. */
++bool esp32_tsf_pending(const Esp32Tsf *t);
 diff --git a/include/hw/misc/esp32_wifi.h b/include/hw/misc/esp32_wifi.h
 new file mode 100644
-index 0000000..8b9d3e6
+index 0000000..896a410
 --- /dev/null
 +++ b/include/hw/misc/esp32_wifi.h
-@@ -0,0 +1,188 @@
+@@ -0,0 +1,193 @@
 +#pragma once
 +
 +#include "hw/hw.h"
@@ -33966,6 +34304,7 @@ index 0000000..8b9d3e6
 +#include "sysemu/sysemu.h"
 +#include "net/net.h"
 +#include "chardev/char-fe.h"
++#include "hw/misc/esp32_tsf.h"
 +
 +#define TYPE_ESP32_WIFI "esp32_wifi"
 +#define ESP32_WIFI(obj) OBJECT_CHECK(Esp32WifiState, (obj), TYPE_ESP32_WIFI)
@@ -34038,6 +34377,10 @@ index 0000000..8b9d3e6
 +    CharBackend air;
 +    char *air_nic;
 +
++    /* The TSF and power block beside a C3's or an S3's MAC (esp32_tsf.c),
++     * whose events come on the MAC's interrupt. */
++    MemoryRegion tsf_mem;
++    Esp32Tsf tsf;
 +} Esp32WifiState;
 +
 +#define Esp32_Mode_Station 0
