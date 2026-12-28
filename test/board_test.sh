@@ -1849,6 +1849,21 @@ open(sys.argv[1], "wb").write(d)' "$root/nand.img"
 		cases=$((cases + 1))
 		printf '%s\n' "$said" | grep -qx "got 30000, heard b'hello board'" ||
 			fail "an ESP32's own WPA2 access point is joined and served through" "$said"
+		# The same access point hidden, its beacons naming no network: found
+		# by a probe request for station_ssid and joined by it.
+		printf '(machine (backend pc) (hostname "mpah") (source "image:./mp.fw") (network nat) (ports (port (host 8093) (guest 80))) (tuning (pc (machine esp32-devkitc) (wifi (station_password "board secret") (station_ssid "board")) (icount 3))))\n' \
+			> "$root/mpah.conf"
+		(cd "$root" && XDG_RUNTIME_DIR=$root/run-lora HULL_ESP_LORA_QEMU=$LORA_QEMU \
+			exec timeout -k 2 240 "$hull" run -f "$root/mpah.conf" > "$root/mpah.out" 2>&1) &
+		runner=$!
+		said=$(XDG_RUNTIME_DIR=$root/run-lora timeout 200 python3 -I "$(cd "$(dirname "$0")" && pwd)/board/mp_ap.py" "$hull" mpah "$root/mpah.out" 8093 'board secret' hidden 2>&1)
+		XDG_RUNTIME_DIR=$root/run-lora timeout 30 "$hull" stop mpah > /dev/null 2>&1
+		wait "$runner"
+		cases=$((cases + 1))
+		{ printf '%s\n' "$said" | grep -qx "got 30000, heard b'hello board'" &&
+		  grep -aq 'guest SoftAP board answered its probe' "$root/mpah.out"; } ||
+			fail "an ESP32's own hidden access point is probed for by station_ssid, joined and served through" \
+			     "$said$(grep -a 'esp32_wifi: guest SoftAP' "$root/mpah.out")"
 		# Its own Ethernet MAC and a LAN8720, (nic emac), by Espressif's
 		# driver: the link, an address, and the MAC of the chip's fuses,
 		# which is their first and three.

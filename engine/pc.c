@@ -214,6 +214,7 @@ struct hull_machine {
 	char           *wifi_password;  /* point beside an ESP32, open without a password */
 	long            wifi_rekey;     /* the access point renews its group's key each so many seconds, or 0 */
 	char           *station_password;  /* and what the board's own access point is joined by */
+	char           *station_ssid;   /* and its name, probed for where it is hidden */
 	char           *wifi_security;  /* (wifi (security wpa2|wpa3|transition)), or NULL for wpa2 */
 	int             wifi_given;
 	i2c_part        i2c[I2C_MAX];   /* what a board has on its bus */
@@ -570,6 +571,7 @@ static void release(hull_machine *m)
 	free(m->dtb);
 	free(m->wifi_password);
 	free(m->station_password);
+	free(m->station_ssid);
 	free(m->wifi_security);
 	free(m->smc);
 	if (m->lora_fd >= 0)
@@ -1125,8 +1127,9 @@ static int esp_efuse(hull_machine *m, const board *b)
 }
 
 /* The access point's name and password, a line each, for the emulator to
- * read: on its command line every user of the host could. 0, or -1 with
- * m->why. */
+ * read: on its command line every user of the host could; then what hull's
+ * station joins the board's own by, its password, the security and the name
+ * it probes for where that one is hidden. 0, or -1 with m->why. */
 static int esp_wifi_file(hull_machine *m)
 {
 	int out = open(run_file(m, "wifi.txt"), O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0600);
@@ -1136,10 +1139,11 @@ static int esp_wifi_file(hull_machine *m)
 		snprintf(m->why, sizeof m->why, "the access point's file could not be made in the run directory\n");
 		return -1;
 	}
-	good = dprintf(out, "%s\n%s\n%s\n%s\n", m->wifi_ssid != NULL ? m->wifi_ssid : "",
+	good = dprintf(out, "%s\n%s\n%s\n%s\n%s\n", m->wifi_ssid != NULL ? m->wifi_ssid : "",
 	               m->wifi_password != NULL ? m->wifi_password : "",
 	               m->station_password != NULL ? m->station_password : "",
-	               m->wifi_security != NULL ? m->wifi_security : "wpa2") > 0;
+	               m->wifi_security != NULL ? m->wifi_security : "wpa2",
+	               m->station_ssid != NULL ? m->station_ssid : "") > 0;
 	if (close(out) != 0 || !good) {
 		snprintf(m->why, sizeof m->why, "the access point's file could not be made in the run directory\n");
 		return -1;
@@ -2687,14 +2691,16 @@ static const char *read_plan(hull_machine *m, const hull_sexpr_doc *doc,
 					m->wifi_ssid     = hull_access_value(doc, &wifi, "ssid");
 					m->wifi_password = hull_access_value(doc, &wifi, "password");
 					m->station_password = hull_access_value(doc, &wifi, "station_password");
+					m->station_ssid  = hull_access_value(doc, &wifi, "station_ssid");
 					m->wifi_security = hull_access_value(doc, &wifi, "security");
 					m->wifi_air      = hull_access_value(doc, &wifi, "air");
 					/* On an air the access points are the air's: none of
 					 * qemu's own to name or key. */
 					if (m->wifi_air != NULL && (m->wifi_ssid != NULL || m->wifi_password != NULL ||
-					                            m->station_password != NULL || m->wifi_security != NULL))
-						return "(wifi (air NAME)) joins the access points on the air: no (ssid ...), (password ...) "
-						       "or (security ...) of an access point in qemu beside it";
+					                            m->station_password != NULL || m->station_ssid != NULL ||
+					                            m->wifi_security != NULL))
+						return "(wifi (air NAME)) joins the access points on the air: no (ssid ...), (password ...), "
+						       "(station_password ...), (station_ssid ...) or (security ...) of qemu's beside it";
 					if (m->wifi_security != NULL && strcmp(m->wifi_security, "wpa2") != 0 &&
 					    m->wifi_password == NULL)
 						return "(wifi (security wpa3|transition)) is of a network with a (password ...)";

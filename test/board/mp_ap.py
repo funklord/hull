@@ -1,8 +1,9 @@
 """mp_ap.py -- MicroPython's own access point on an ESP32 or ESP8266 under hull, WPA2
 (test/board_test.sh): made over `hull exec ID -- console`, a server on it at
 the address hull's NAT forwards to, and a client here that is sent 30000
-bytes and says hello. Usage: mp_ap.py HULL ID OUTPUT PORT PASSWORD, OUTPUT
-the run's, which the console's answers are read from. Every wait ends."""
+bytes and says hello. Usage: mp_ap.py HULL ID OUTPUT PORT PASSWORD [hidden],
+OUTPUT the run's, which the console's answers are read from; hidden, the
+access point's name left out of its beacons. Every wait ends."""
 import re
 import socket
 import subprocess
@@ -10,6 +11,7 @@ import sys
 import time
 
 hull, machine, output, port, password = sys.argv[1:6]
+hidden = ", hidden=True" if sys.argv[6:7] == ["hidden"] else ""
 
 
 def whole(found, text):
@@ -35,7 +37,8 @@ console = subprocess.Popen([hull, "exec", machine, "--", "console"], stdin=subpr
 time.sleep(1)
 for line, mark in (
 		("import network, socket; a = network.WLAN(network.AP_IF); print('up', a.active(True))", rb"\nup (True|None)"),
-		(f"print('set', a.config(essid='board', password={password!r}, authmode=network.AUTH_WPA2_PSK))", rb"\nset None"),
+		(f"print('set', a.config(essid='board', password={password!r}, authmode=network.AUTH_WPA2_PSK{hidden}))",
+		 rb"\nset None"),
 		("a.ifconfig(('10.0.2.15', '255.255.255.0', '10.0.2.15', '10.0.2.3')); s = socket.socket(); "
 		 "s.bind(('0.0.0.0', 80)); s.listen(2); print('listens')", rb"\nlistens")):
 	console.stdin.write(line.encode() + b"\r")

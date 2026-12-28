@@ -15106,10 +15106,10 @@ index 0000000..35ce691
 +type_init(esp32_wifi_register_types)
 diff --git a/hw/misc/esp32_wifi_ap.c b/hw/misc/esp32_wifi_ap.c
 new file mode 100644
-index 0000000..79aad3c
+index 0000000..b7ddf02
 --- /dev/null
 +++ b/hw/misc/esp32_wifi_ap.c
-@@ -0,0 +1,1620 @@
+@@ -0,0 +1,1679 @@
 +/**
 + * QEMU WLAN access point emulation
 + *
@@ -15235,6 +15235,21 @@ index 0000000..79aad3c
 +    ESP32_WIFI(obj)->station_password = g_strdup(value);
 +}
 +
++static void esp32_wifi_set_station_ssid(Object *obj, const char *value, Error **errp)
++{
++    if (!value[0] || strlen(value) > 32) {
++        error_setg(errp, "station-ssid is 1 to 32 bytes");
++        return;
++    }
++    g_free(ESP32_WIFI(obj)->station_ssid);
++    ESP32_WIFI(obj)->station_ssid = g_strdup(value);
++}
++
++static char *esp32_wifi_get_station_ssid(Object *obj, Error **errp)
++{
++    return g_strdup(ESP32_WIFI(obj)->station_ssid ? ESP32_WIFI(obj)->station_ssid : "");
++}
++
 +/* Both from a file, the network's name its first line and its password, if it
 + * has one, its second, either empty; and station-password its third: a
 + * command line is everybody's to read. */
@@ -15253,7 +15268,7 @@ index 0000000..79aad3c
 +        error_setg(errp, "wifi-file: %s cannot be read", value);
 +        return;
 +    }
-+    lines = g_strsplit(text, "\n", 5);
++    lines = g_strsplit(text, "\n", 6);
 +    if (lines[0] && lines[0][0]) {
 +        esp32_wifi_set_ssid(obj, lines[0], errp);
 +    }
@@ -15274,6 +15289,11 @@ index 0000000..79aad3c
 +        } else {
 +            error_setg(errp, "wifi-file: security is wpa2, wpa3 or transition, not %s", lines[3]);
 +        }
++    }
++    /* Its fifth, station-ssid: the guest's own access point's name, where it
++     * hides it. */
++    if (!*errp && lines[0] && lines[1] && lines[2] && lines[3] && lines[4] && lines[4][0]) {
++        esp32_wifi_set_station_ssid(obj, lines[4], errp);
 +    }
 +}
 +
@@ -15326,6 +15346,8 @@ index 0000000..79aad3c
 +                                  esp32_wifi_set_password);
 +    object_class_property_add_str(klass, "station-password", esp32_wifi_get_password,
 +                                  esp32_wifi_set_station_password);
++    object_class_property_add_str(klass, "station-ssid", esp32_wifi_get_station_ssid,
++                                  esp32_wifi_set_station_ssid);
 +    object_class_property_add_str(klass, "wifi-file", esp32_wifi_get_file, esp32_wifi_set_file);
 +}
 +
@@ -15359,7 +15381,7 @@ index 0000000..79aad3c
 + * details their setup page was given (AP+STA). Kept apart from ap_state and
 + * mode, which stay the guest station's; frames are told apart by address: to
 + * or from the station's MAC (and the SoftAP's broadcasts) are this link's. */
-+enum { SOFTAP_NONE, SOFTAP_AUTHENTICATING, SOFTAP_ASSOCIATING, SOFTAP_ASSOCIATED };
++enum { SOFTAP_NONE, SOFTAP_PROBING, SOFTAP_AUTHENTICATING, SOFTAP_ASSOCIATING, SOFTAP_ASSOCIATED };
 +static struct {
 +    int state;
 +    uint8_t bssid[6];       /* the guest's SoftAP */
@@ -15373,6 +15395,7 @@ index 0000000..79aad3c
 +    bool secure;            /* it asks for WPA2 */
 +    uint8_t group;          /* in this cipher for the group: 4 CCMP, 2 TKIP, an ESP8266's */
 +    bool barred;            /* and no password was given for it */
++    uint8_t passed[6];      /* a SoftAP not joined, hidden or of another name, last said so */
 +} softap;
 +static const uint8_t softap_station[6] = {0x02, 0x53, 0x36, 0x30, 0x00, 0x02};
 +#define SOFTAP_RETRY_NS 1000000000LL
@@ -15389,7 +15412,9 @@ index 0000000..79aad3c
 +}
 +
 +/* Authentication, then association, each asked for again once a second until
-+ * answered: the guest's SoftAP answers none until it is ready, and no probe. */
++ * answered: the guest's SoftAP answers none until it is ready. A hidden one is
++ * first asked by a probe request naming station-ssid, as a station joining a
++ * hidden network does, and joined once it answers by that name. */
 +static void esp32_softap_try(Esp32WifiState *s)
 +{
 +    int64_t now = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
@@ -15397,7 +15422,11 @@ index 0000000..79aad3c
 +        return;
 +    }
 +    softap.last_try = now;
-+    if (softap.state == SOFTAP_AUTHENTICATING) {
++    if (softap.state == SOFTAP_PROBING) {
++        access_point_info ap = { .ssid = softap.ssid, .channel = esp32_wifi_channel, .sigstrength = -30 };
++        memcpy(ap.mac_address, softap.bssid, 6);
++        esp32_softap_send(s, Esp32_WLAN_create_probe_request(&ap));
++    } else if (softap.state == SOFTAP_AUTHENTICATING) {
 +        esp32_softap_send(s, Esp32_WLAN_create_authentication_request());
 +    } else if (softap.state == SOFTAP_ASSOCIATING) {
 +        access_point_info ap = { .ssid = softap.ssid, .channel = esp32_wifi_channel, .sigstrength = -30 };
@@ -15457,18 +15486,36 @@ index 0000000..79aad3c
 +    if (type == IEEE80211_TYPE_MGT && sub == IEEE80211_TYPE_MGT_SUBTYPE_BEACON) {
 +        char ssid[33] = {0};
 +        memcpy(ssid, frame->data_and_fcs + 14, MIN(frame->data_and_fcs[13], 32));
++        /* Hidden: no name, or as many zeros as it has bytes. */
++        bool hidden = ssid[0] == 0;
++        const char *wanted = s->station_ssid;
++        if ((hidden && !wanted) || (wanted && !hidden && strcmp(ssid, wanted))) {
++            if (memcmp(softap.passed, frame->bssid_address, 6)) {
++                memcpy(softap.passed, frame->bssid_address, 6);
++                if (hidden) {
++                    printf("esp32_wifi: guest SoftAP hidden, and station-ssid names none: not joined\n");
++                } else {
++                    printf("esp32_wifi: guest SoftAP %s not joined: station-ssid names %s\n", ssid, wanted);
++                }
++                fflush(stdout);
++            }
++            return true;
++        }
++        if (hidden) {
++            g_strlcpy(ssid, wanted, sizeof(ssid));
++        }
 +        if (softap.state == SOFTAP_NONE || memcmp(softap.bssid, frame->bssid_address, 6) ||
 +            strcmp(ssid, softap.ssid)) {
 +            memcpy(softap.bssid, frame->bssid_address, 6);
 +            strcpy(softap.ssid, ssid);
-+            softap.state = SOFTAP_AUTHENTICATING;
++            softap.state = hidden ? SOFTAP_PROBING : SOFTAP_AUTHENTICATING;
 +            softap.last_try = 0;
 +            /* Privacy, in the beacon's capabilities. */
 +            softap.secure = (frame->data_and_fcs[10] & 0x10) != 0;
 +            softap.group = esp32_softap_group(frame);
 +            softap.barred = !esp32_wpa_sta_start(s, softap.bssid, softap_station, ssid, softap.secure,
 +                                                 softap.group);
-+            printf("esp32_wifi: guest SoftAP %s up%s\n", ssid,
++            printf("esp32_wifi: guest SoftAP %s up%s%s\n", ssid, hidden ? ", hidden: probing for it" : "",
 +                   softap.barred ? ", and station-password gives no password for it" : "");
 +            fflush(stdout);
 +        }
@@ -15486,6 +15533,18 @@ index 0000000..79aad3c
 +    }
 +    if (type == IEEE80211_TYPE_MGT) {
 +        switch (sub) {
++        case IEEE80211_TYPE_MGT_SUBTYPE_PROBE_RESP:
++            /* A hidden SoftAP answering its name: joined as one seen. */
++            if (softap.state == SOFTAP_PROBING && frame->frame_length - IEEE80211_HEADER_SIZE >= 14 &&
++                frame->data_and_fcs[13] == strlen(softap.ssid) &&
++                !memcmp(frame->data_and_fcs + 14, softap.ssid, frame->data_and_fcs[13])) {
++                printf("esp32_wifi: guest SoftAP %s answered its probe\n", softap.ssid);
++                fflush(stdout);
++                softap.state = SOFTAP_AUTHENTICATING;
++                softap.last_try = 0;
++                esp32_softap_try(s);
++            }
++            break;
 +        case IEEE80211_TYPE_MGT_SUBTYPE_AUTHENTICATION:
 +            if (frame->data_and_fcs[2] == 2 && softap.state == SOFTAP_AUTHENTICATING) {
 +                softap.state = SOFTAP_ASSOCIATING;
@@ -33702,10 +33761,10 @@ index 32c240e..34693fb 100644
  REG32(RTC_CNTL_STORE7, 0xbc)
 diff --git a/include/hw/misc/esp32_wifi.h b/include/hw/misc/esp32_wifi.h
 new file mode 100644
-index 0000000..ae95963
+index 0000000..c3b3d36
 --- /dev/null
 +++ b/include/hw/misc/esp32_wifi.h
-@@ -0,0 +1,181 @@
+@@ -0,0 +1,184 @@
 +#pragma once
 +
 +#include "hw/hw.h"
@@ -33770,8 +33829,11 @@ index 0000000..ae95963
 +    /* An access point of the user's own naming, open without a password. */
 +    char *wifi_ssid;
 +    char *wifi_password;
-+    /* What the host's side joins the guest's own access point by. */
++    /* What the host's side joins the guest's own access point by: its
++     * password, and its name where the access point is hidden, its beacons
++     * naming none, probed for by name. */
 +    char *station_password;
++    char *station_ssid;
 +    /* The access point renews its group's key each so many seconds, 0 for
 +     * never. */
 +    uint32_t wifi_rekey;

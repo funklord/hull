@@ -866,6 +866,8 @@ static const key wifi_keys[] = {
 	{ .name = "password", .type = STRING, .value = wifi_password },
 	/* What hull's side joins the board's own access point by. */
 	{ .name = "station_password", .type = STRING, .value = wifi_password },
+	/* And the name it probes for, where that access point is hidden. */
+	{ .name = "station_ssid", .type = STRING, .value = wifi_name },
 	{ .name = "rekey", .type = COUNT },
 	/* wpa2, the default; wpa3, SAE and protected management frames;
 	 * transition, either, as a network moving to WPA3 offers. */
