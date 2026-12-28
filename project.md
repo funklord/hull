@@ -2211,6 +2211,28 @@ Cost is honesty-first: TCG runs roughly 5–20× slower than native and the matr
 | A vendor's background limits | an app killed or held back where Android's own would not | Doze, standby buckets and a process's end asked of the emulated phone in a test's steps |
 | What nobody has listed | -- | one test on both, and their differences read |
 
+**What keeps an ordinary app from running on hull's phones, the holder's word 2026-12-29: each is a flaw of the emulated phone to mend** ("make a list of things that hinder running perfectly ordinary apps on the emulator, as those are to be considered flaws in the emulator"). An ordinary app is one from the Play Store that a person installs on their own phone. Status by what was measured; "to measure" where nothing has been yet.
+
+| What an app meets | Engines | Status | The way |
+|---|---|---|---|
+| ARM-only native code | emulator: translated per process on x86_64 Google APIs images; Cuttlefish x86_64 (AOSP): none, the app will not install | measured 2026-12-11 (fuzzypickles' arm64 APK ran translated); Cuttlefish to measure | arm64 Cuttlefish exists (2026-12-04) but runs under TCG, slowly; a translator in the AOSP image, or arm64 under KVM on an arm64 host |
+| Google Play services (sign-in, push by FCM, maps, in-app billing, Play's own updates) | Cuttlefish: none (AOSP); emulator: with `google_apis` or `google_apis_playstore` images | measured 2026-12-02 (Cuttlefish has none) | the emulator's Play Store image for any app that needs them; Cuttlefish with GMS is Google's to license, not ours |
+| An app installed from the Play Store | `google_apis_playstore` only | since 2026-12-13, with the user's own account | -- |
+| Microphone input | emulator: the virtio sound card stops half a second into any recording (`pcm_readi failed`, I/O error) | measured 2026-12-10, API 36, emulator 37.3 | a sound card that records whole: the emulator's other cards, or a fix in its virtio sound backend |
+| Rendering | emulator: API 36 falls back to lavapipe (software Vulkan) headless; `-gpu guest` refused | measured 2026-12-01 | the host's GPU by `-gpu host` where a display is given, under dirigent's card lease (hull/41) |
+| Speed | a cold start 6.8 to 8.8 s where the Fold3 took 0.5 | measured 2026-12-11 | KVM throughout; the screen by the host's GPU (above); measure where the time goes |
+| A TCG phone: AVX2 masked loads fault (`vpmaskmovd`), Qt's apps crash | `(accel tcg)` | measured 2026-12-03; qemu's fault, `.git/qemu-maskmov-issue.md` | KVM; the report upstream is the holder's to file |
+| DRM for video (Widevine) | emulator and Cuttlefish | to measure (`dumpsys media.drm`, the level an app is told) | L3, in software, where the images carry it; L1 needs a hardware TEE no machine here models |
+| The camera | emulator: a virtual scene or a host webcam; Cuttlefish: to measure | to measure | an image or a video file as the camera, for a test |
+| Sensors an app asks for (step counter, barometer, proximity, light) | emulator: those it lists; Cuttlefish: to measure | to measure (`dumpsys sensorservice`) | the ones missing, with values a test sets, as `emu sensor set` does |
+| A SIM, a carrier and mobile data | emulator: an emulated modem (`emu gsm`, `emu sms`); Cuttlefish: its RIL | partly measured (SMS and calls by console) | a carrier name, a number and data state a test sets |
+| Battery and charging | emulator: `emu power` | measured | -- |
+| Bluetooth, Wi-Fi, NFC | emulator: netsim's Wi-Fi and Bluetooth; NFC on Cuttlefish | measured on the emulator 2026-12-01 | pairing with hull's other machines over an air (`(bluetooth (air …))` is a vm's today) |
+| Two displays of a foldable | emulator: one display with a hinge | measured 2026-12-10 | -- the handset |
+| Samsung's own apps and services (One UI, Samsung Pay, Knox) | none | closed, signed to the device | the handset |
+| **Hardware attestation**: a Play Integrity *device* or *strong* verdict, a hardware-rooted key chain, StrongBox -- what BankID, Google Pay and some banking and streaming apps gate on | none; both engines' keys are test keys | stated 2026-12-01 | **not a flaw hull can mend honestly**: the verdict is Google's statement that the device is certified, and passing it on an emulator would mean forging that statement. Google's own route for an emulator is Google Play Games for PC's images. An app gating on it is tested on the handset |
+| Apps that refuse an emulator or a rooted device by heuristics (build properties, `ro.kernel.qemu`, goldfish devices) | both | known, not measured per app | the fidelity rows above make a phone more like a phone; making one hide that it is an emulator from an app checking is not built -- that is the app's own decision to enforce |
+
 **A class of its own**, for dos's and pc's reason: a phone shares almost none of the Linux classes' rows. It has no hull agent, so no `hull exec` through vsock, no volumes by virtiofs, no kernel of hull's. What it has instead is a device: adb for a shell, files and ports; a touch screen; sensors; radios; a security chip. `(backend mobile)` names the class; its engines are below.
 
 | Want | How a mobile machine gives it |
