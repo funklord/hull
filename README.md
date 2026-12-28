@@ -1327,7 +1327,9 @@ for a whole shell, and `ps`, `exec`, `logs` and `stop` go with it.
 
 Commands to a host share an ssh connection, kept a minute past the last, and
 take a second where eight are running, so a script may ask as often as it
-likes and start as many at once; `HULL_SSH_CONTROL=` turns that off.
+likes and start as many at once; `HULL_SSH_CONTROL=` turns that off. A
+pool's broker is dialled by a login of its own, so that one out of reach
+is 75 at once.
 
 **Over [fuzznet](https://github.com/funklord/fuzznet)** where there is no
 ssh to the host, or no account to give out: `hull -H fuzznet://nas/srv/app

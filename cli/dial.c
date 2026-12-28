@@ -295,8 +295,11 @@ static const char *fuzznet_program(char *out, size_t cap)
 	return "hull-fuzznet";
 }
 
+/* ssh to `remote` running `command`, its ends a socket's. A dial with
+ * `shared` takes a seat on the host's shared connection; one without logs
+ * in alone, so that what it learns of the link is this dial's own. */
 static int dial_with(const hull_dial_target *remote, const char *command, int batch,
-                     pid_t *ssh_child, int *said)
+                     int shared_connection, pid_t *ssh_child, int *said)
 {
 	int         pair[2];
 	int         words[2] = { -1, -1 };
@@ -337,7 +340,13 @@ static int dial_with(const hull_dial_target *remote, const char *command, int ba
 			        errno == ENOENT ? ": install it" : "");
 			_exit(127);
 		}
-		take_seat(&shared, remote);
+		if (shared_connection) {
+			take_seat(&shared, remote);
+		} else {
+			shared.path[0] = '\0';
+			shared.locks = -1;
+			shared.number = 0;
+		}
 		argv[n++] = "ssh";
 		argv[n++] = "-T";
 		if (shared.path[0] != '\0') {
@@ -455,7 +464,7 @@ int hull_dial_exec(const hull_dial_target *remote, int argc, char **argv)
 
 int hull_dial_store(const hull_dial_target *remote)
 {
-	return dial_with(remote, "store", 0, NULL, NULL);
+	return dial_with(remote, "store", 0, 1, NULL, NULL);
 }
 
 int hull_dial_host(const hull_dial_target *remote)
@@ -471,9 +480,9 @@ static int dial_core_of(const hull_dial_target *remote, int batch, pid_t *ssh_ch
 	if (far == NULL || far[0] == '\0')
 		far = "hull";
 	if (remote->fuzznet)
-		return dial_with(remote, "core", batch, ssh_child, said);
+		return dial_with(remote, "core", batch, 1, ssh_child, said);
 	snprintf(command, sizeof command, "%s dial", far);
-	return dial_with(remote, command, batch, ssh_child, said);
+	return dial_with(remote, command, batch, 1, ssh_child, said);
 }
 
 int hull_dial_host_child(const hull_dial_target *remote, pid_t *ssh_child)
@@ -509,7 +518,12 @@ int hull_dial_broker(const hull_dial_target *remote)
 	}
 	command[at++] = '\'';
 	command[at] = '\0';
-	return dial_with(remote, command, 1, NULL, NULL);
+	/* Not on the host's shared connection: one made before a cut outlives
+	 * the sshd it came by, and over a network gone quiet a session asked
+	 * of it waits for the keepalive, not ConnectTimeout. A broker out of
+	 * reach is 75 at once, and only a login of this dial's can say so
+	 * (section 4.12). */
+	return dial_with(remote, command, 1, 0, NULL, NULL);
 }
 
 /* Every byte of `n` to `fd`: 0, or -1. */

@@ -106,6 +106,7 @@ stop_all() {
 	sshd_down gate
 	sshd_down board
 	[ -n "${broker_pid:-}" ] && kill "$broker_pid" 2> /dev/null
+	[ -n "${cut_control:-}" ] && rm -rf "${cut_control:?}"
 	for u in alice bob; do
 		run_as "$u" timeout 10 "$hull" stop --timeout 1 onboard > /dev/null 2>&1
 		run_as "$u" timeout 10 "$hull" stop --timeout 1 soft > /dev/null 2>&1
@@ -286,6 +287,13 @@ as alice 125 'pool budget has a budget of what machines declare' run -f "$root/p
 # --- the link gone: nothing is freed, and nothing is lost ---------------------
 
 conf cut '(backend chroot) (pool "many") (hostname "soft") (command "/probe" "say" "ready" "sleep" "3")'
+# A connection ssh shares outlives the sshd it came by, and whether a dial
+# shares one turns on how long the runtime directory's path is: under a
+# long build directory it never did, and the case held with broker dials
+# sharing (2026-12-28). So the cut has a shared connection of its own, at a
+# path short anywhere, which a broker's dial must not take.
+cut_control=$(mktemp -d /tmp/hull-cut.XXXXXX)
+export HULL_SSH_CONTROL="$cut_control/c"
 : > "$root/cut.out"
 (run_as alice timeout -k 2 40 "$hull" run -f "$root/project/cut.conf" > "$root/cut.out" 2>&1 < /dev/null) &
 cutrun=$!
@@ -310,6 +318,7 @@ printf '(pools (gone (broker "%s/nobroker")) (many (broker "%s")))\n' "$root" "$
 	> "$root/admin/config/hull/pools.conf"
 as admin 75 '^many +60 +1 +0$' pool ls
 cp "$root/admin/pools.kept" "$root/admin/config/hull/pools.conf"
+unset HULL_SSH_CONTROL
 sshd_up gate "$port" "$root/authorized"
 # Within a settle's interval, the word arrives.
 n=0
