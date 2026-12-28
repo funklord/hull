@@ -21520,10 +21520,10 @@ index 9812ccd..b9f0110 100644
  struct xts_aes_keys_ctx {
 diff --git a/hw/misc/esp8266_wifi.c b/hw/misc/esp8266_wifi.c
 new file mode 100644
-index 0000000..5322b34
+index 0000000..431a6fc
 --- /dev/null
 +++ b/hw/misc/esp8266_wifi.c
-@@ -0,0 +1,337 @@
+@@ -0,0 +1,440 @@
 +/*
 + * esp8266_wifi.c -- the ESP8266's WiFi MAC, at 0x3ff20000: its interrupts, its
 + * ring of receive descriptors and its send queues, joined to the access point
@@ -21545,6 +21545,7 @@ index 0000000..5322b34
 +#include "qemu/module.h"
 +#include "qemu/timer.h"
 +#include "exec/address-spaces.h"
++#include "hw/core/cpu.h"
 +#include "hw/irq.h"
 +#include "hw/misc/esp8266_wifi.h"
 +#include "esp32_wlan_packet.h"
@@ -21679,7 +21680,7 @@ index 0000000..5322b34
 +    return memcmp(bytes, address, 6) == 0;
 +}
 +
-+static void receive(Esp32WifiState *s, mac80211_frame *frame, int length, int signal)
++static void receive_now(Esp32WifiState *s, mac80211_frame *frame, int length, int signal)
 +{
 +    Esp8266WifiState *w = ESP8266_WIFI(s);
 +    g_autofree uint8_t *whole = g_malloc0(RX_HEADER + length);
@@ -21694,14 +21695,27 @@ index 0000000..5322b34
 +    if (!(w->regs[RX_CONTROL / 4] & BIT(31)) || w->next == 0) {
 +        return;
 +    }
-+    /* As many descriptors as it fills: the RTOS SDK's are of half a kilobyte. */
++    /* As many descriptors as it fills: the RTOS SDK's are of half a kilobyte.
++     * Where there are too few, the hardware has written what it could and run
++     * off their end: the frame is lost, and RX_NEXT says 0 until a frame fits
++     * or the driver gives the receiver a start at RX_BASE. The driver's
++     * wDev_Check_And_Move_hwbuf gives one, at its longest run of free
++     * descriptors, only where RX_NEXT is not the descriptor it expects the next
++     * frame in: had RX_NEXT stayed there while that descriptor was one the
++     * driver did not give back, the receiver was never moved and nothing was
++     * received again. */
 +    for (uint32_t at = w->next, room = 0; room < RX_HEADER + length; at = d.next) {
 +        if (at == 0 || !read_descriptor(at, &d) || !d.owner || d.address == 0 || d.size == 0) {
-+            qemu_log_mask(LOG_GUEST_ERROR, "esp8266_wifi: no room at %08x for a frame of %d bytes\n", w->next, length);
++            w->lost++;
++            qemu_log_mask(LOG_GUEST_ERROR, "esp8266_wifi: no room at %08x for a frame of %d bytes, %s at %08x: "
++                          "lost (%u), RX_NEXT 0 until one fits or RX_BASE is written\n", w->next, length,
++                          at == 0 ? "the chain ending" : "a descriptor not the MAC's", at, w->lost);
++            w->stopped = true;
 +            return;
 +        }
 +        room += d.size;
 +    }
++    w->stopped = false;
 +    for (int i = 0; i < 2; i++) {
 +        bool used = w->regs[(ADDRESS_MASK0 + 8 * i) / 4] & BIT(16);
 +
@@ -21730,6 +21744,84 @@ index 0000000..5322b34
 +    update(w);
 +}
 +
++/* While the driver has the receive interrupt masked, a frame waits in the
++ * MAC, up to RX_HELD of them: the RTOS SDK's wDev_ProcessFiq masks it from
++ * before it reads RX_LAST to after it gives the receiver a new start, and
++ * vPortETSIntrLock around a descriptor given back and linked. A chip fills
++ * descriptors meanwhile, but a frame takes it tens of microseconds and the
++ * driver's step a few; here the CPU's thread may stand still for milliseconds
++ * while frames come, and one filled between the driver's reading RX_LAST and
++ * its writing RX_BASE was left behind, never read and never given back.
++ * A driver that has never unmasked it (one that polls) is not waited for. */
++static void hold_or_receive(Esp32WifiState *s, mac80211_frame *frame, int length, int signal)
++{
++    Esp8266WifiState *w = ESP8266_WIFI(s);
++
++    if (!w->unmasked || (w->regs[INT_ENABLE / 4] & INT_RECEIVED)) {
++        receive_now(s, frame, length, signal);
++        return;
++    }
++    if (w->held_count == RX_HELD) {
++        w->lost++;
++        qemu_log_mask(LOG_GUEST_ERROR, "esp8266_wifi: a frame of %d bytes lost (%u): %u wait while the driver "
++                      "has the receive interrupt masked\n", length, w->lost, w->held_count);
++        return;
++    }
++    w->held[w->held_count] = g_new0(mac80211_frame, 1);
++    memcpy(w->held[w->held_count], frame, length);
++    w->held_length[w->held_count] = length;
++    w->held_signal[w->held_count] = signal;
++    w->held_count++;
++}
++
++/* A frame from the air, put down on the CPU's thread between two of its
++ * translated blocks, as a chip's MAC writes one between two instructions,
++ * and its NMI, where it rises, taken before the next. Written from the main
++ * loop it came while the CPU's thread ran on: an RTOS SDK driver locking the
++ * radio's interrupt out found a frame in its ring whose NMI had not come, and
++ * moved the ring from under it (wDev_Check_And_Move_hwbuf), never to read it
++ * or give its descriptors back. */
++typedef struct Esp8266Arrival {
++    Esp32WifiState *s;
++    int length, signal;
++    mac80211_frame frame;
++} Esp8266Arrival;
++
++static void arrive(CPUState *cpu, run_on_cpu_data data)
++{
++    Esp8266Arrival *a = data.host_ptr;
++
++    hold_or_receive(a->s, &a->frame, a->length, a->signal);
++    g_free(a);
++}
++
++static void receive(Esp32WifiState *s, mac80211_frame *frame, int length, int signal)
++{
++    Esp8266Arrival *a;
++
++    if (length < 0 || length > sizeof(*frame)) {
++        qemu_log_mask(LOG_GUEST_ERROR, "esp8266_wifi: a frame of %d bytes, not one, dropped\n", length);
++        return;
++    }
++    a = g_new0(Esp8266Arrival, 1);
++    a->s = s;
++    a->length = length;
++    a->signal = signal;
++    memcpy(&a->frame, frame, length);
++    async_run_on_cpu(first_cpu, arrive, RUN_ON_CPU_HOST_PTR(a));
++}
++
++/* Those that waited, in the order they came, once it is unmasked. */
++static void release_held(Esp8266WifiState *w)
++{
++    for (unsigned i = 0; i < w->held_count; i++) {
++        receive_now(ESP32_WIFI(w), w->held[i], w->held_length[i], w->held_signal[i]);
++        g_free(w->held[i]);
++        w->held[i] = NULL;
++    }
++    w->held_count = 0;
++}
++
 +static uint64_t esp8266_wifi_read(void *opaque, hwaddr addr, unsigned size)
 +{
 +    Esp8266WifiState *w = opaque;
@@ -21740,7 +21832,7 @@ index 0000000..5322b34
 +    case RX_LAST:
 +        return w->last;
 +    case RX_NEXT:
-+        return w->next;
++        return w->stopped ? 0 : w->next;
 +    case RX_ACTIVITY:
 +    case TIME:
 +        return (uint32_t)qemu_clock_get_us(QEMU_CLOCK_VIRTUAL);
@@ -21779,6 +21871,7 @@ index 0000000..5322b34
 +        return;
 +    case RX_BASE:
 +        w->next = value;
++        w->stopped = false;
 +        break;
 +    case INT_CLEAR:
 +        s->raw_interrupt &= ~value;
@@ -21790,6 +21883,10 @@ index 0000000..5322b34
 +    }
 +    w->regs[addr / 4] = value;
 +    if (addr == INT_ENABLE) {
++        if (value & INT_RECEIVED) {
++            w->unmasked = true;
++            release_held(w);
++        }
 +        update(w);
 +    } else if (addr >= ALARM0 && addr < ALARM0 + 0x3c) {
 +        alarm_set(w, addr >= ALARM0 + 0x30);
@@ -21816,7 +21913,13 @@ index 0000000..5322b34
 +    Esp8266WifiState *w = ESP8266_WIFI(obj);
 +
 +    memset(w->regs, 0, sizeof(w->regs));
-+    w->next = w->last = w->sent = w->received = 0;
++    w->next = w->last = w->sent = w->received = w->lost = 0;
++    w->stopped = w->unmasked = false;
++    for (unsigned i = 0; i < w->held_count; i++) {
++        g_free(w->held[i]);
++        w->held[i] = NULL;
++    }
++    w->held_count = 0;
 +    for (int i = 0; i < 2; i++) {
 +        w->zero_us[i] = qemu_clock_get_us(QEMU_CLOCK_VIRTUAL);
 +        timer_del(w->alarm[i]);
@@ -31020,10 +31123,10 @@ index 97ddd1e..e2eaf94 100644
       * divider 1/1, source the internal 8 MHz oscillator. */
 diff --git a/hw/xtensa/esp8266.c b/hw/xtensa/esp8266.c
 new file mode 100644
-index 0000000..8d37dbb
+index 0000000..f64ac66
 --- /dev/null
 +++ b/hw/xtensa/esp8266.c
-@@ -0,0 +1,1640 @@
+@@ -0,0 +1,1679 @@
 +/*
 + * esp8266.c -- the ESP8266: one lx106 CPU, 96 kB of data RAM, 64 kB for code,
 + * its SPI flash seen a megabyte at a time through the cache, two UARTs, the
@@ -32254,15 +32357,23 @@ index 0000000..8d37dbb
 + * register is set, as the RTOS SDK does, the one that is not masked: taken as it
 + * rises, so that its handler clears that bit and sets it again as it leaves.
 + * It does so a few instructions before it returns, by a register another NMI
-+ * would write over: the line rises a moment after the bit is set. */
-+static void wifi_update(Esp8266Soc *s)
++ * would write over: the line rises a moment after the bit is set. Where the
++ * WiFi's own interrupt rises, with the bit already set, the line rises with
++ * it, as a chip's: a moment there was, on a timer the CPU's thread does not
++ * wait for, milliseconds on a busy host, in which the driver went on to lock
++ * the radio's interrupt out and move its receive ring from under a frame
++ * whose NMI had not yet come. */
++static void wifi_update(Esp8266Soc *s, bool at_once)
 +{
 +    bool nmi = s->wifi_wants && (s->dport_regs[0] & BIT(0));
 +
 +    qemu_set_irq(s->lines[LINE_WIFI], s->wifi_wants && !(s->dport_regs[0] & BIT(0)));
 +    if (nmi != s->nmi) {
 +        s->nmi = nmi;
-+        if (nmi) {
++        if (nmi && at_once) {
++            timer_del(s->nmi_rises);
++            qemu_set_irq(s->lines[LINE_NMI], 1);
++        } else if (nmi) {
 +            timer_mod(s->nmi_rises, now_ns() + 1000);
 +        } else {
 +            timer_del(s->nmi_rises);
@@ -32271,9 +32382,22 @@ index 0000000..8d37dbb
 +    }
 +}
 +
++/* On the CPU's thread, between two translated blocks, so that a store
++ * clearing the routing in the block before is seen first. */
++static void nmi_rises_on_cpu(CPUState *cpu, run_on_cpu_data data)
++{
++    Esp8266Soc *s = data.host_ptr;
++
++    if (s->nmi) {
++        qemu_set_irq(s->lines[LINE_NMI], 1);
++    }
++}
++
 +static void nmi_rises(void *opaque)
 +{
-+    qemu_set_irq(ESP8266_SOC(opaque)->lines[LINE_NMI], 1);
++    Esp8266Soc *s = ESP8266_SOC(opaque);
++
++    async_run_on_cpu(CPU(s->cpu), nmi_rises_on_cpu, RUN_ON_CPU_HOST_PTR(s));
 +}
 +
 +static void wifi_irq(void *opaque, int n, int level)
@@ -32281,7 +32405,7 @@ index 0000000..8d37dbb
 +    Esp8266Soc *s = opaque;
 +
 +    s->wifi_wants = level;
-+    wifi_update(s);
++    wifi_update(s, true);
 +}
 +
 +static void dport_write(void *opaque, hwaddr addr, uint64_t value, unsigned size)
@@ -32291,9 +32415,27 @@ index 0000000..8d37dbb
 +    if (addr / 4 >= ARRAY_SIZE(s->dport_regs) || addr == 0x20) {
 +        return;
 +    }
++    if (addr == 0 && (s->dport_regs[0] & BIT(0)) && !(value & BIT(0))) {
++        CPUXtensaState *env = &s->cpu->env;
++        uint32_t nmi = BIT(env->config->extint[LINE_NMI]);
++
++        /* The WiFi's NMI taken back with its routing where it rose and was
++         * not yet taken. A chip takes an NMI at the next instruction, so one
++         * that rose before this store ran before it; here it waits to the end
++         * of the CPU's translated block, after this store, and a handler that
++         * sets bit 0 as it leaves (hal9001's) routed the radio to the NMI
++         * again inside a flash write with the cache off, whose next NMI ran
++         * code in flash (__divsi3, from wDev_Clear_hwrxdescbit) and stopped. */
++        if (qatomic_read(&env->sregs[INTSET]) & nmi) {
++            qemu_log_mask(LOG_GUEST_ERROR, "esp8266: the WiFi's NMI, risen and not yet taken, taken back as DPORT "
++                          "0's bit 0 is cleared\n");
++            qatomic_and(&env->sregs[INTSET], ~nmi);
++            check_interrupts(env);
++        }
++    }
 +    s->dport_regs[addr / 4] = value;
 +    if (addr == 0) {
-+        wifi_update(s);
++        wifi_update(s, false);
 +    } else if (addr == 0x0c) {
 +        flash_shown(s);
 +    } else if (addr == 0x14) {
@@ -32455,7 +32597,7 @@ index 0000000..8d37dbb
 +    uart_update(s);
 +    qemu_set_irq(s->lines[LINE_GPIO], 0);
 +    qemu_set_irq(s->lines[LINE_SPI], 0);
-+    wifi_update(s);
++    wifi_update(s, false);
 +}
 +
 +static void soc_realize(DeviceState *dev, Error **errp)
@@ -34265,10 +34407,10 @@ index 7790d49..6c671df 100644
  /**
 diff --git a/include/hw/misc/esp8266_wifi.h b/include/hw/misc/esp8266_wifi.h
 new file mode 100644
-index 0000000..a972d7b
+index 0000000..cffc571
 --- /dev/null
 +++ b/include/hw/misc/esp8266_wifi.h
-@@ -0,0 +1,24 @@
+@@ -0,0 +1,31 @@
 +/*
 + * esp8266_wifi.h -- the ESP8266's WiFi MAC, on the access point lcgamboa's
 + * model of the ESP32 and C3 has. hull's.
@@ -34281,6 +34423,7 @@ index 0000000..a972d7b
 +OBJECT_DECLARE_SIMPLE_TYPE(Esp8266WifiState, ESP8266_WIFI)
 +
 +#define ESP8266_WIFI_SIZE 0x10000
++#define RX_HELD 8           /* frames the MAC keeps while its receive interrupt is masked */
 +
 +struct Esp8266WifiState {
 +    Esp32WifiState parent_obj;
@@ -34289,6 +34432,12 @@ index 0000000..a972d7b
 +    uint32_t last;      /* and the one the last went to */
 +    uint32_t sent;      /* the queues whose frame is gone and not yet told of */
 +    uint32_t received;  /* when the last frame came */
++    uint32_t lost;      /* frames received with no room for them */
++    bool stopped;       /* the last of them since one fitted, or RX_BASE was written */
++    bool unmasked;      /* the driver has unmasked the receive interrupt */
++    unsigned held_count;
++    struct mac80211_frame *held[RX_HELD];
++    int held_length[RX_HELD], held_signal[RX_HELD];
 +    /* The MAC's two clocks in microseconds, and an alarm on each. */
 +    int64_t zero_us[2];
 +    QEMUTimer *alarm[2];
