@@ -131,7 +131,8 @@ Description: emulator hull runs ESP32, ESP8266 and RISC-V ESP boards on
  wears, loses bits, runs away as its supply dips and is cut in the middle
  of a write -- and the chips' mask ROMs from Espressif's release, and the
  ESP8266's boot ROM. It is installed beside hull, which uses it where the
- user's own cache (hull esp fetch, make install-esp-qemu) has none.
+ user's own cache (hull esp fetch, make install-esp-qemu) has none, or has
+ a build older than this one.
 
 Package: hull-fuzznet
 Architecture: any

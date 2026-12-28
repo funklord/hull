@@ -1,10 +1,14 @@
 #!/bin/sh
-# install-esp-qemu DIR: hull's build of Espressif's qemu, from DIR (`make
-# esp-qemu-lora`), into the user's cache beside the release `hull esp fetch`
-# put there, whose chips' ROMs it runs on.
+# install-esp-qemu DIR [VERSION PATCH-SHA256]: hull's build of Espressif's
+# qemu, from DIR (`make esp-qemu-lora`), into the user's cache beside the
+# release `hull esp fetch` put there, whose chips' ROMs it runs on; stamped
+# with the hull VERSION and patch it was built from, by which hull takes it
+# before the hull-esp-qemu package's only where it is no older.
 set -eu
 
 from=$1
+version=${2:-}
+patch=${3:-}
 cache=${XDG_CACHE_HOME:-$HOME/.cache}/hull
 release=$(find "$cache" -maxdepth 1 -name 'esp-qemu-*' -type d | sort | tail -n 1)
 if [ -z "$release" ] || [ ! -d "$release/qemu" ]; then
@@ -20,3 +24,12 @@ for file in build/qemu-system-xtensa build-riscv/qemu-system-riscv32 build-arm/q
 	mv "$release/hull/bin/$name.new" "$release/hull/bin/$name"
 	echo "$release/hull/bin/$name"
 done
+if [ -n "$version" ]; then
+	printf 'hull %s\npatch %s\n' "$version" "$patch" > "$release/hull/stamp.new"
+	mv "$release/hull/stamp.new" "$release/hull/stamp"
+	echo "$release/hull/stamp: hull $version"
+else
+	# Unstamped, it is taken as older than a stamped package's.
+	rm -f "$release/hull/stamp"
+	echo "install-esp-qemu: no version given: unstamped, the package's is taken before it" >&2
+fi

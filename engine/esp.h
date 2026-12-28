@@ -83,9 +83,8 @@ static inline int hull_esp_dir(char *out, size_t cap)
 }
 
 /* A file of the emulator's, RELATIVE to its directory -- qemu/bin/X, the
- * release's; hull/bin/X, hull's build; qemu/share/qemu, the chips' ROMs --
- * into `out`: the user's cache first, where `hull esp fetch` and `make
- * install-esp-qemu` put them, so that a build of one's own wins; else
+ * release's; qemu/share/qemu, the chips' ROMs -- into `out`: the user's
+ * cache first, where `hull esp fetch` puts them; else
  * beside hull itself, esp-qemu/, where the hull-esp-qemu package puts the
  * same tree. 0, or -1 where neither has it. */
 static inline int hull_esp_file(const char *relative, char *out, size_t cap)
@@ -108,6 +107,173 @@ static inline int hull_esp_file(const char *relative, char *out, size_t cap)
 	*slash = '\0';
 	snprintf(out, cap, "%.4096s/esp-qemu/%s", self, relative);
 	return access(out, F_OK);
+}
+
+/* The tree the hull-esp-qemu package installs beside hull itself,
+ * esp-qemu/, into `out`. 0, or -1. */
+static inline int hull_esp_package_dir(char *out, size_t cap)
+{
+	char    self[4096];
+	ssize_t n = readlink("/proc/self/exe", self, sizeof self - 1u);
+	char   *slash;
+
+	if (n <= 0)
+		return -1;
+	self[n] = '\0';
+	if ((slash = strrchr(self, '/')) == NULL)
+		return -1;
+	*slash = '\0';
+	snprintf(out, cap, "%.4096s/esp-qemu", self);
+	return 0;
+}
+
+/* What hull/stamp says of a build of hull's: the hull version that
+ * installed it, `hull 0.90-070`, and the sha256 of engine/esp-lora.patch it
+ * was built from, `patch HEX`, each on a line; written by `make install-esp`
+ * (the package) and `make install-esp-qemu` (the cache). A build with none
+ * predates them. */
+typedef struct hull_esp_stamp {
+	int  present;
+	char version[32];
+	char patch[72];
+} hull_esp_stamp;
+
+static inline void hull_esp_read_stamp(const char *dir, hull_esp_stamp *stamp)
+{
+	char  path[4200];
+	char  line[128];
+	FILE *in;
+
+	memset(stamp, 0, sizeof *stamp);
+	snprintf(path, sizeof path, "%.4096s/hull/stamp", dir);
+	if ((in = fopen(path, "r")) == NULL)
+		return;
+	while (fgets(line, sizeof line, in) != NULL) {
+		line[strcspn(line, "\r\n")] = '\0';
+		if (strncmp(line, "hull ", 5u) == 0)
+			snprintf(stamp->version, sizeof stamp->version, "%.31s", line + 5);
+		else if (strncmp(line, "patch ", 6u) == 0)
+			snprintf(stamp->patch, sizeof stamp->patch, "%.71s", line + 6);
+	}
+	fclose(in);
+	stamp->present = stamp->version[0] != '\0';
+}
+
+/* Two of hull's versions, 0.90-070, compared number by number: <0, 0, >0. */
+static inline int hull_esp_version_cmp(const char *a, const char *b)
+{
+	while (*a != '\0' || *b != '\0') {
+		char         *end_a;
+		char         *end_b;
+		unsigned long x;
+		unsigned long y;
+
+		while (*a != '\0' && (*a < '0' || *a > '9'))
+			a++;
+		while (*b != '\0' && (*b < '0' || *b > '9'))
+			b++;
+		x = *a != '\0' ? strtoul(a, &end_a, 10) : 0ul;
+		y = *b != '\0' ? strtoul(b, &end_b, 10) : 0ul;
+		if (x != y)
+			return x < y ? -1 : 1;
+		if (*a != '\0')
+			a = end_a;
+		if (*b != '\0')
+			b = end_b;
+	}
+	return 0;
+}
+
+/*
+ * hull's own build of Espressif's qemu, its emulator `name` (qemu-system-
+ * xtensa, -riscv32, ...), into `out`, and why that one into `why`:
+ *
+ *   1. beside the qemu-system-xtensa `named` names (HULL_ESP_LORA_QEMU),
+ *      where it is set -- the one you are working on;
+ *   2. the user's cache, `cache`/hull/bin, where `make install-esp-qemu`
+ *      puts one's own build, so that it wins -- unless it is older than the
+ *      package's: unstamped beside a stamped package, or stamped with an
+ *      older hull and another patch. A cache build left from before the
+ *      package was installed or updated had no WiFi air hal9001's boards
+ *      needed ("Property 'esp32_wifi.air' not found", 2026-12-28);
+ *   3. the hull-esp-qemu package's, `package`/hull/bin, which the installed
+ *      hull was built with.
+ *
+ * 0, or -1 where none is there.
+ */
+static inline int hull_esp_own_pick(const char *named, const char *cache, const char *package,
+                                    const char *name, char *out, size_t cap, char *why, size_t why_cap)
+{
+	char           cached[4200];
+	char           packaged[4200];
+	hull_esp_stamp from_cache;
+	hull_esp_stamp from_package;
+	int            have_cache;
+	int            have_package;
+
+	if (why != NULL && why_cap > 0u)
+		why[0] = '\0';
+	if (named != NULL && named[0] == '/') {
+		const char *slash = strrchr(named, '/');
+
+		snprintf(out, cap, "%.*s/%s", (int)(slash - named), named, name);
+		if (why != NULL)
+			snprintf(why, why_cap, "%.2000s chosen: HULL_ESP_LORA_QEMU names it", out);
+		return access(out, X_OK);
+	}
+	snprintf(cached, sizeof cached, "%.4096s/hull/bin/%.64s", cache != NULL ? cache : "", name);
+	snprintf(packaged, sizeof packaged, "%.4096s/hull/bin/%.64s", package != NULL ? package : "", name);
+	have_cache = cache != NULL && access(cached, X_OK) == 0;
+	have_package = package != NULL && access(packaged, X_OK) == 0;
+	if (have_cache && have_package) {
+		const char *older = NULL;
+
+		hull_esp_read_stamp(cache, &from_cache);
+		hull_esp_read_stamp(package, &from_package);
+		if (from_package.present && !from_cache.present)
+			older = "it has no stamp, so predates the package's";
+		else if (from_package.present && strcmp(from_cache.patch, from_package.patch) != 0 &&
+		         hull_esp_version_cmp(from_cache.version, from_package.version) < 0)
+			older = "it is older";
+		if (older != NULL) {
+			snprintf(out, cap, "%s", packaged);
+			if (why != NULL)
+				snprintf(why, why_cap, "%.1000s chosen, the hull-esp-qemu package's (hull %s): the "
+				         "cache's build, %.1000s (hull %s), refused: %s -- `make esp-qemu-lora "
+				         "install-esp-qemu` builds it again", packaged, from_package.version,
+				         cached, from_cache.present ? from_cache.version : "unknown", older);
+			return 0;
+		}
+		snprintf(out, cap, "%s", cached);
+		if (why != NULL)
+			snprintf(why, why_cap, "%.1000s chosen, the cache's (hull %s), before the package's "
+			         "(hull %s): one's own build wins where it is no older", cached,
+			         from_cache.present ? from_cache.version : "unknown",
+			         from_package.present ? from_package.version : "unknown");
+		return 0;
+	}
+	if (have_cache || have_package) {
+		snprintf(out, cap, "%s", have_cache ? cached : packaged);
+		if (why != NULL)
+			snprintf(why, why_cap, "%.2000s chosen, the %s: the only one here", out,
+			         have_cache ? "cache's (make install-esp-qemu)" : "hull-esp-qemu package's");
+		return 0;
+	}
+	snprintf(out, cap, "%s", packaged);
+	return -1;
+}
+
+/* The same, where hull looks: HULL_ESP_LORA_QEMU, the user's cache and
+ * beside hull. */
+static inline int hull_esp_own(const char *name, char *out, size_t cap, char *why, size_t why_cap)
+{
+	char cache[4096];
+	char package[4096];
+	int  has_cache = hull_esp_dir(cache, sizeof cache) == 0;
+	int  has_package = hull_esp_package_dir(package, sizeof package) == 0;
+
+	return hull_esp_own_pick(getenv("HULL_ESP_LORA_QEMU"), has_cache ? cache : NULL,
+	                         has_package ? package : NULL, name, out, cap, why, why_cap);
 }
 
 /* The ESP8266's boot ROM the package carries, beside hull: esp-qemu/

@@ -688,35 +688,19 @@ static int esp_emulator(const board *b, char *out, size_t cap)
 
 /* The qemu an ESP32 with a LoRa radio runs on: Espressif's, built from its
  * source with hull's engine/esp-lora.patch by `make esp-qemu-lora`: where
- * HULL_ESP_LORA_QEMU names it, or beside the fetched release, in hull/bin,
- * where `make install-esp-qemu` puts it. Its ROMs are the release's. 0, or
- * -1 where it is not there. */
+ * HULL_ESP_LORA_QEMU names it, else the user's cache's where it is no older
+ * than the hull-esp-qemu package's, else the package's (hull_esp_own,
+ * engine/esp.h). Its ROMs are the release's. 0, or -1 where it is not
+ * there. */
 static int esp_lora_emulator(char *out, size_t cap)
 {
-	const char *named = getenv("HULL_ESP_LORA_QEMU");
-	char        dir[4096];
-
-	(void)dir;
-	if (named != NULL && named[0] == '/')
-		snprintf(out, cap, "%s", named);
-	else if (hull_esp_file("hull/bin/qemu-system-xtensa", out, cap) != 0)
-		return -1;
-	return access(out, X_OK);
+	return hull_esp_own("qemu-system-xtensa", out, cap, NULL, 0u);
 }
 
-/* The same build's qemu for another processor, `name`: beside the Xtensa
- * one HULL_ESP_LORA_QEMU names, as make esp-qemu-lora puts it. */
+/* The same build's qemu for another processor, `name`. */
 static int esp_lora_beside(const char *name, char *out, size_t cap)
 {
-	char *slash;
-
-	if (esp_lora_emulator(out, cap) != 0)
-		return -1;
-	if ((slash = strrchr(out, '/')) == NULL ||
-	    (size_t)(slash - out) + 1u + strlen(name) + 1u > cap)
-		return -1;
-	strcpy(slash + 1, name);
-	return access(out, X_OK);
+	return hull_esp_own(name, out, cap, NULL, 0u);
 }
 
 /* An STM32 whose own flash hull's build programs and erases, as ST's
@@ -784,12 +768,17 @@ static int arm_pflash_faults(const hull_machine *m)
 /* hull's build for any of these boards, where it is there: of the release's
  * own source and more of the chips in it, sleep among it, so it is taken
  * before the release's. */
+static const char *esp_own_name(const board *b)
+{
+	return strcmp(b->emulator, "qemu-system-riscv32") == 0 ? "qemu-system-riscv32" :
+	       is_stm32_flash(b) ? "qemu-system-aarch64" :
+	       is_arduino(b) ? "qemu-system-avr" :
+	       is_mt7628(b) ? "qemu-system-mipsel" : "qemu-system-xtensa";
+}
+
 static int esp_own_emulator(const board *b, char *out, size_t cap)
 {
-	return strcmp(b->emulator, "qemu-system-riscv32") == 0 ? esp_lora_beside("qemu-system-riscv32", out, cap) :
-	       is_stm32_flash(b) ? esp_lora_beside("qemu-system-aarch64", out, cap) :
-	       is_arduino(b) ? esp_lora_beside("qemu-system-avr", out, cap) :
-	       is_mt7628(b) ? esp_lora_beside("qemu-system-mipsel", out, cap) : esp_lora_emulator(out, cap);
+	return hull_esp_own(esp_own_name(b), out, cap, NULL, 0u);
 }
 
 /* The RISC-V chips with a WiFi here, whose efuses are laid out alike. */
@@ -1245,6 +1234,18 @@ static int prepare_state(hull_machine *m)
 		snprintf(m->why, sizeof m->why, "an ESP32's WiFi or (nic emac) needs Espressif's qemu built with hull's "
 		         "patch: the hull-esp-qemu package, or `make esp-qemu-lora install-esp-qemu` in hull's source\n");
 		return -1;
+	}
+	/* Which of hull's builds the board runs on, and why, said once as it
+	 * starts: a cache build and the package's are both called qemu. */
+	if (b != NULL && (is_esp(b) || is_stm32_flash(b) || is_arduino(b) || is_mt7628(b))) {
+		char why[2600];
+
+		if (hull_esp_own(esp_own_name(b), from, sizeof from, why, sizeof why) == 0) {
+			host->log(m->core, strstr(why, "refused") != NULL ? 2 : 6, why);
+		} else if (is_esp(b) && esp_emulator(b, from, sizeof from) == 0) {
+			snprintf(why, sizeof why, "%.2400s chosen, Espressif's release: hull's build is not here", from);
+			host->log(m->core, 6, why);
+		}
 	}
 	/* A screen by VNC has its D-Bus display's monitor here too. */
 	/* And the sound captures of an (audio ...) machine. */

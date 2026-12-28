@@ -475,11 +475,12 @@ TEST_TAKE_OBJS    = $(BUILD_DIR)/test/take_test.o
 TEST_INES_OBJS    = $(BUILD_DIR)/test/nes_ines_test.o
 TEST_AUDIO_OBJS   = $(BUILD_DIR)/test/audio_log_test.o
 TEST_RELAY_OBJS   = $(BUILD_DIR)/test/relay_test.o
+TEST_ESP_OBJS     = $(BUILD_DIR)/test/esp_test.o
 TEST_OBJS = $(TEST_SEXPR_OBJS) $(TEST_FRAMING_OBJS) $(TEST_SPEC_OBJS) $(TEST_MATRIX_OBJS) \
             $(TEST_REGISTRY_OBJS) $(TEST_PLAN_OBJS) $(TEST_WIRE_OBJS) $(TEST_SHA256_OBJS) $(TEST_VERITY_OBJS) \
             $(TEST_TREE_OBJS) $(TEST_JSON_OBJS) $(TEST_RUNTIME_OBJS) $(TEST_SEGMENT_OBJS) $(TEST_PLACES_OBJS) \
             $(TEST_HOSTDEV_OBJS) $(TEST_ISO_OBJS) $(TEST_IDMAP_OBJS) $(TEST_TAKE_OBJS) \
-            $(TEST_ACCESS_OBJS) $(TEST_INES_OBJS) $(TEST_AUDIO_OBJS) $(TEST_RELAY_OBJS)
+            $(TEST_ACCESS_OBJS) $(TEST_INES_OBJS) $(TEST_AUDIO_OBJS) $(TEST_RELAY_OBJS) $(TEST_ESP_OBJS)
 TEST_BINS = $(BUILD_DIR)/test/sexpr_test $(BUILD_DIR)/test/framing_test \
             $(BUILD_DIR)/test/spec_test $(BUILD_DIR)/test/matrix_test \
             $(BUILD_DIR)/test/registry_test $(BUILD_DIR)/test/plan_test \
@@ -488,7 +489,7 @@ TEST_BINS = $(BUILD_DIR)/test/sexpr_test $(BUILD_DIR)/test/framing_test \
             $(BUILD_DIR)/test/segment_test $(BUILD_DIR)/test/places_test $(BUILD_DIR)/test/hostdev_test \
             $(BUILD_DIR)/test/iso_test $(BUILD_DIR)/test/idmap_test $(BUILD_DIR)/test/take_test \
             $(BUILD_DIR)/test/access_test $(BUILD_DIR)/test/nes_ines_test \
-            $(BUILD_DIR)/test/audio_log_test $(BUILD_DIR)/test/relay_test
+            $(BUILD_DIR)/test/audio_log_test $(BUILD_DIR)/test/relay_test $(BUILD_DIR)/test/esp_test
 
 CPPFLAGS += -I. -Isexpr -Iagent -Ispec -Iplan -Iengine -Istore -Ioci -Icli -Icore -I$(GEN_DIR) -I$(SITU_RUNTIME)
 
@@ -1391,6 +1392,9 @@ $(BUILD_DIR)/test/idmap_test: $(TEST_IDMAP_OBJS) $(BUILD_DIR)/engine/idmap.o
 $(BUILD_DIR)/test/access_test: $(TEST_ACCESS_OBJS) $(BUILD_DIR)/engine/access.o $(SEXPR_OBJS)
 	$(CC) $(HOST_CFLAGS) -o $@ $^
 
+$(BUILD_DIR)/test/esp_test: $(TEST_ESP_OBJS)
+	$(CC) $(HOST_CFLAGS) -o $@ $^
+
 $(BUILD_DIR)/test/sha256_test: $(TEST_SHA256_OBJS) $(BUILD_DIR)/engine/sha256.o
 	$(CC) $(HOST_CFLAGS) -o $@ $^
 
@@ -1722,6 +1726,7 @@ test: $(TEST_BINS) $(HULL) $(AGENT_BIN) $(PROBE) $(ARM64_PROBE) $(NSS_LIB) $(ROO
 	$(BUILD_DIR)/test/nes_ines_test
 	mkdir -p '$(BUILD_DIR)/test/audio'
 	$(BUILD_DIR)/test/audio_log_test '$(BUILD_DIR)/test/audio'
+	rm -rf '$(BUILD_DIR)/test/esp' && $(BUILD_DIR)/test/esp_test '$(BUILD_DIR)/test/esp'
 	BUILD_DIR='$(BUILD_DIR)' sh test/disk_test.sh '$(HULL)'
 	BUILD_DIR='$(BUILD_DIR)' sh test/cli_test.sh '$(HULL)'
 	BUILD_DIR='$(BUILD_DIR)' sh test/nss_test.sh '$(HULL)' '$(NSS_LIB)'
@@ -2744,9 +2749,12 @@ esp-patch:
 
 # It in the user's cache, beside the release `hull esp fetch` put there, where
 # an installed hull finds it. Copied beside and renamed, as a machine may be
-# running the one there.
+# running the one there. Stamped, hull/stamp, with hull's version and the
+# patch's sha256, as install-esp stamps the package's: hull takes a cache
+# build before the package's only where it is no older (hull_esp_own).
 install-esp-qemu: esp-qemu-lora
-	sh tool/install-esp-qemu '$(BUILD_DIR)/esp-qemu-lora'
+	sh tool/install-esp-qemu '$(BUILD_DIR)/esp-qemu-lora' '$(VERSION)' \
+		"$$(sha256sum engine/esp-lora.patch | cut -d' ' -f1)"
 
 # The hull-esp-qemu package's tree (the holder's word 2026-12-18, dirigent
 # hull/21): hull's build of the emulator, the chips' ROMs from Espressif's
@@ -2789,6 +2797,8 @@ install-esp: $(ESP_QEMU_LORA) $(ESP_RELEASE_DIR)/stamp
 	mkdir -p '$(DESTDIR)$(HULL_LIBEXEC)/esp-qemu/qemu/share'
 	cp -R '$(ESP_RELEASE_DIR)/qemu/share/qemu' '$(DESTDIR)$(HULL_LIBEXEC)/esp-qemu/qemu/share/'
 	install -D -m 0644 '$(ESP_RELEASE_DIR)/esp8266-rom.bin' '$(DESTDIR)$(HULL_LIBEXEC)/esp-qemu/esp8266-rom.bin'
+	printf 'hull %s\npatch %s\n' '$(VERSION)' "$$(sha256sum engine/esp-lora.patch | cut -d' ' -f1)" \
+		> '$(DESTDIR)$(HULL_LIBEXEC)/esp-qemu/hull/stamp'
 
 # The LM3S6965's and the MPS2 AN385's network firmware, as the
 # ESP32-C3's: NAT and a wire. BOARD, then NAT or WIRE-END.
