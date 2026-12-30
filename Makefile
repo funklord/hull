@@ -467,6 +467,7 @@ TEST_JSON_OBJS    = $(BUILD_DIR)/test/json_test.o
 TEST_RUNTIME_OBJS = $(BUILD_DIR)/test/runtime_test.o
 TEST_AIR_OBJS     = $(BUILD_DIR)/test/air_test.o
 TEST_BENCH_OBJS   = $(BUILD_DIR)/test/bench_test.o
+TEST_LAUNCH_OBJS  = $(BUILD_DIR)/test/launch_test.o
 TEST_SEGMENT_OBJS = $(BUILD_DIR)/test/segment_test.o
 TEST_PLACES_OBJS  = $(BUILD_DIR)/test/places_test.o
 TEST_HOSTDEV_OBJS = $(BUILD_DIR)/test/hostdev_test.o
@@ -480,7 +481,7 @@ TEST_RELAY_OBJS   = $(BUILD_DIR)/test/relay_test.o
 TEST_ESP_OBJS     = $(BUILD_DIR)/test/esp_test.o
 TEST_OBJS = $(TEST_SEXPR_OBJS) $(TEST_FRAMING_OBJS) $(TEST_SPEC_OBJS) $(TEST_MATRIX_OBJS) \
             $(TEST_REGISTRY_OBJS) $(TEST_PLAN_OBJS) $(TEST_WIRE_OBJS) $(TEST_SHA256_OBJS) $(TEST_VERITY_OBJS) \
-            $(TEST_TREE_OBJS) $(TEST_JSON_OBJS) $(TEST_RUNTIME_OBJS) $(TEST_AIR_OBJS) $(TEST_BENCH_OBJS) $(TEST_SEGMENT_OBJS) $(TEST_PLACES_OBJS) \
+            $(TEST_TREE_OBJS) $(TEST_JSON_OBJS) $(TEST_RUNTIME_OBJS) $(TEST_AIR_OBJS) $(TEST_BENCH_OBJS) $(TEST_LAUNCH_OBJS) $(TEST_SEGMENT_OBJS) $(TEST_PLACES_OBJS) \
             $(TEST_HOSTDEV_OBJS) $(TEST_ISO_OBJS) $(TEST_IDMAP_OBJS) $(TEST_TAKE_OBJS) \
             $(TEST_ACCESS_OBJS) $(TEST_INES_OBJS) $(TEST_AUDIO_OBJS) $(TEST_RELAY_OBJS) $(TEST_ESP_OBJS)
 TEST_BINS = $(BUILD_DIR)/test/sexpr_test $(BUILD_DIR)/test/framing_test \
@@ -488,7 +489,7 @@ TEST_BINS = $(BUILD_DIR)/test/sexpr_test $(BUILD_DIR)/test/framing_test \
             $(BUILD_DIR)/test/registry_test $(BUILD_DIR)/test/plan_test \
             $(BUILD_DIR)/test/wire_test $(BUILD_DIR)/test/sha256_test $(BUILD_DIR)/test/verity_test \
             $(BUILD_DIR)/test/tree_tar $(BUILD_DIR)/test/json_test $(BUILD_DIR)/test/runtime_test \
-            $(BUILD_DIR)/test/air_test $(BUILD_DIR)/test/bench_test $(BUILD_DIR)/test/segment_test $(BUILD_DIR)/test/places_test $(BUILD_DIR)/test/hostdev_test \
+            $(BUILD_DIR)/test/air_test $(BUILD_DIR)/test/bench_test $(BUILD_DIR)/test/launch_test $(BUILD_DIR)/test/segment_test $(BUILD_DIR)/test/places_test $(BUILD_DIR)/test/hostdev_test \
             $(BUILD_DIR)/test/iso_test $(BUILD_DIR)/test/idmap_test $(BUILD_DIR)/test/take_test \
             $(BUILD_DIR)/test/access_test $(BUILD_DIR)/test/nes_ines_test \
             $(BUILD_DIR)/test/audio_log_test $(BUILD_DIR)/test/relay_test $(BUILD_DIR)/test/esp_test
@@ -1418,6 +1419,14 @@ $(BUILD_DIR)/test/places_test: $(TEST_PLACES_OBJS) $(BUILD_DIR)/core/places.o $(
 $(BUILD_DIR)/test/bench_test: $(TEST_BENCH_OBJS) $(BUILD_DIR)/engine/bench.o
 	$(CC) $(HOST_CFLAGS) -o $@ $^ -pthread
 
+# The engine's file is included in the test, for its own functions, so the
+# program is hull's but for that object and the command line's.
+$(BUILD_DIR)/test/launch_test: $(TEST_LAUNCH_OBJS) \
+                               $(filter-out $(BUILD_DIR)/engine/qemu.o,$(ENGINE_OBJS)) \
+                               $(filter-out $(BUILD_DIR)/cli/hull.o,$(CLI_OBJS)) $(CORE_OBJS) $(STORE_OBJS) \
+                               $(OCI_OBJS) $(PLAN_OBJS) $(SPEC_OBJS) $(SEXPR_OBJS)
+	$(CC) $(HOST_CFLAGS) -pthread -o $@ $^ $(PULL_LIBS)
+
 # The agent's file is included in the test, its table being its own.
 $(BUILD_DIR)/test/air_test: $(TEST_AIR_OBJS)
 	$(CC) $(HOST_CFLAGS) -o $@ $^
@@ -1727,6 +1736,7 @@ test: $(TEST_BINS) $(HULL) $(AGENT_BIN) $(PROBE) $(ARM64_PROBE) $(NSS_LIB) $(ROO
 	BUILD_DIR='$(BUILD_DIR)' $(BUILD_DIR)/test/runtime_test
 	$(BUILD_DIR)/test/air_test
 	BUILD_DIR='$(BUILD_DIR)' $(BUILD_DIR)/test/bench_test
+	BUILD_DIR='$(BUILD_DIR)' $(BUILD_DIR)/test/launch_test
 	$(BUILD_DIR)/test/segment_test
 	$(BUILD_DIR)/test/places_test
 	BUILD_DIR='$(BUILD_DIR)' $(BUILD_DIR)/test/hostdev_test
@@ -2106,6 +2116,7 @@ sanitize-run: $(filter-out $(BUILD_DIR)/test/tree_tar,$(TEST_BINS)) $(HULL)
 	ASAN_OPTIONS=detect_leaks=1 BUILD_DIR='$(BUILD_DIR)' $(BUILD_DIR)/test/runtime_test
 	ASAN_OPTIONS=detect_leaks=1 $(BUILD_DIR)/test/air_test
 	ASAN_OPTIONS=detect_leaks=1 BUILD_DIR='$(BUILD_DIR)' $(BUILD_DIR)/test/bench_test
+	ASAN_OPTIONS=detect_leaks=1 BUILD_DIR='$(BUILD_DIR)' $(BUILD_DIR)/test/launch_test
 	ASAN_OPTIONS=detect_leaks=1 $(BUILD_DIR)/test/segment_test
 	ASAN_OPTIONS=detect_leaks=1 $(BUILD_DIR)/test/places_test
 	ASAN_OPTIONS=detect_leaks=1 BUILD_DIR='$(BUILD_DIR)' $(BUILD_DIR)/test/take_test

@@ -579,6 +579,7 @@ static int start_modem(hull_machine *m)
 	char log[4300];
 	char self[4096];
 	ssize_t n;
+	pid_t parent = getpid();
 
 	if (m->modem_pid > 0)
 		return 0;
@@ -588,7 +589,14 @@ static int start_modem(hull_machine *m)
 		return -1;
 	self[n] = '\0';
 	if ((m->modem_pid = fork()) == 0) {
-		int fd = open(log, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0600);
+		int fd;
+
+		/* Dead with the core, as qemu is, unless kept for the next: its
+		 * socket stays in the directory when a core is killed, and the
+		 * socket's going is all that ends it otherwise. */
+		if (!m->keep && (prctl(PR_SET_PDEATHSIG, SIGKILL) != 0 || getppid() != parent))
+			_exit(126);
+		fd = open(log, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0600);
 
 		if (fd >= 0) {
 			dup2(fd, 2);
@@ -5805,6 +5813,7 @@ static hull_status qemu_create(hull_core *core, hull_buf plan, hull_machine **ou
 	m->pidfd = -1;
 	m->monitor = -1;
 	m->monitor_peer = -1;
+	m->agent_listen = -1;
 	for (unsigned i = 0u; i < MAX_PORTS; i++)
 		m->listeners[i] = -1;
 	for (unsigned i = 0u; i < MAX_SEGMENTS; i++)
@@ -6539,6 +6548,23 @@ static void audio_begins(hull_machine *m)
 		audio_said(m, "the machine could not be let go: qemu's monitor did not answer");
 }
 
+/* What is qemu's to have, let go of here: once it runs, or where it could
+ * not be started. */
+static void close_given(hull_machine *m)
+{
+	if (m->agent_listen >= 0)
+		close(m->agent_listen);
+	m->agent_listen = -1;
+	if (m->monitor_peer >= 0)
+		close(m->monitor_peer);
+	m->monitor_peer = -1;
+	if (m->network >= 0)
+		close(m->network);
+	m->network = -1;
+	close_segments(m);
+	close_lines(m);
+}
+
 static int launch(hull_machine *m, const char *kernel, const char *mbuf, int share_modules,
                   uint32_t cid)
 {
@@ -6551,18 +6577,12 @@ static int launch(hull_machine *m, const char *kernel, const char *mbuf, int sha
 		return -2;
 	}
 	if ((reason = open_segments(m)) != NULL || (reason = open_lines(m)) != NULL) {
-		close(m->network);
-		m->network = -1;
-		close_segments(m);
-		close_lines(m);
+		close_given(m);
 		return -2;
 	}
 	if (cid == 0u && (m->agent_listen = agent_socket(m)) < 0) {
 		snprintf(m->detail, sizeof m->detail, "the agent's serial socket: %s", strerror(errno));
-		close(m->network);
-		m->network = -1;
-		close_segments(m);
-		close_lines(m);
+		close_given(m);
 		return -2;
 	}
 	/* A sleeping or waking machine's monitor, for its wake
@@ -6584,7 +6604,9 @@ static int launch(hull_machine *m, const char *kernel, const char *mbuf, int sha
 	m->local_display = ((m->vnc && m->gpu == 0) || m->local) &&
 	                   hull_display_fits(display_monitor(m));
 	if (m->modem && start_modem(m) != 0) {
-		snprintf(m->detail, sizeof m->detail, "hull modem-device could not be started");
+		snprintf(m->detail, sizeof m->detail, "hull modem-device could not be started: %s", strerror(errno));
+		host->log(m->core, 2, m->detail);
+		close_given(m);
 		return -2;
 	}
 	m->qemu = spawn(m, kernel, mbuf, share_modules, cid);
@@ -6602,18 +6624,7 @@ static int launch(hull_machine *m, const char *kernel, const char *mbuf, int sha
 	if (m->qemu > 0 && m->local_display)
 		hull_display_link(display_monitor(m), m->address_text, m->display_link,
 		                  sizeof m->display_link);
-	if (cid == 0u) {
-		close(m->agent_listen);
-		m->agent_listen = -1;
-	}
-	if (m->monitor_peer >= 0) {
-		close(m->monitor_peer);
-		m->monitor_peer = -1;
-	}
-	close(m->network);
-	m->network = -1;
-	close_segments(m);
-	close_lines(m);
+	close_given(m);
 	if (m->qemu < 0)
 		return -2;
 	if (m->audio_wanted)
@@ -7232,9 +7243,14 @@ static hull_status qemu_adopt(hull_core *core, hull_buf state, hull_machine **ou
 	m->pidfd   = -1;
 	m->monitor = -1;
 	m->monitor_peer = -1;
+	m->agent_listen = -1;
 	m->keep    = 1;
 	for (unsigned i = 0u; i < MAX_PORTS; i++)
 		m->listeners[i] = -1;
+	for (unsigned i = 0u; i < MAX_SEGMENTS; i++)
+		m->segment_fd[i] = -1;
+	for (unsigned i = 0u; i < MAX_LINES; i++)
+		m->line_fd[i] = -1;
 	pthread_mutex_init(&m->lock, NULL);
 	pthread_mutex_init(&m->send_lock, NULL);
 	pthread_cond_init(&m->done_cond, NULL);
