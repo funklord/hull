@@ -4339,6 +4339,22 @@ expect 0 '' "$hull" pool remove p b
 expect 0 '^c +host ' "$hull" pool ls p
 expect 0 '' "$hull" pool remove p c
 expect 0 '^a +host ' "$hull" pool ls p
+# Two changes at once are both made, and a pools.conf that is a link to one
+# kept elsewhere stays a link.
+printf '(pools)\n' > "$root/pools.elsewhere"
+ln -sf "$root/pools.elsewhere" "$pools"
+for n in 1 2 3 4 5 6 7 8 9 10 11 12; do
+	timeout 60 "$hull" pool host many "h$n" local > /dev/null 2>&1 &
+	eval "add_$n=\$!"
+done
+for n in 1 2 3 4 5 6 7 8 9 10 11 12; do
+	eval "wait \"\$add_$n\""
+done
+cases=$((cases + 1))
+[ -L "$pools" ] && [ "$(grep -o '(host "h[0-9]*"' "$root/pools.elsewhere" | wc -l)" = 12 ] ||
+	fail 'twelve hosts added at once are not all in the file' "$(ls -l "$pools"; cat "$root/pools.elsewhere")"
+rm -f "$pools" "$root/pools.elsewhere"
+cp "$root/pools.before" "$pools"
 expect 1 'one word' "$hull" pool host thosts 'a b' local
 expect 1 'ssh://' "$hull" pool host thosts h3 ftp://h3
 expect 1 'pool thosts has no member h9' "$hull" pool remove thosts h9

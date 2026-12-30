@@ -11,10 +11,13 @@
 #define _GNU_SOURCE
 
 #include <errno.h>
+#include <fcntl.h>
+#include <limits.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/file.h>
 #include <sys/stat.h>
 #include <unistd.h>
 
@@ -32,6 +35,7 @@ typedef struct conf {
 	size_t         length;
 	hull_sexpr_doc doc;
 	hull_sexpr_form top;  /* (pools ...) */
+	int            held;  /* its directory, locked while it is changed */
 } conf;
 
 /* A word the file can hold in quotes and a list can be named by: no
@@ -43,18 +47,64 @@ static int is_word(const char *text, size_t most)
 	return n > 0u && n < most && strpbrk(text, " \t\r\n\"\\();,") == NULL;
 }
 
-/* The file read and its (pools ...) found, or "(pools\n)\n" where there is
- * no file yet. 0, or -1 and why. */
+/* The directory of `path` made where it is missing, and locked, so that of two
+ * changes at once the later reads what the earlier wrote. Its descriptor, or
+ * -1 and why. */
+static int hold_directory(const char *path, char *why, size_t cap)
+{
+	char  dir[4200];
+	char *slash;
+	int   fd;
+
+	snprintf(dir, sizeof dir, "%s", path);
+	if ((slash = strrchr(dir, '/')) == NULL)
+		snprintf(dir, sizeof dir, ".");
+	else
+		slash[slash == dir] = '\0';
+	for (char *at = strchr(dir + 1, '/'); ; at = strchr(at + 1, '/')) {
+		if (at != NULL)
+			*at = '\0';
+		if (mkdir(dir, 0755) != 0 && errno != EEXIST)
+			break;
+		if (at == NULL)
+			break;
+		*at = '/';
+	}
+	if ((fd = open(dir, O_RDONLY | O_DIRECTORY | O_CLOEXEC)) < 0 || flock(fd, LOCK_EX) != 0) {
+		snprintf(why, cap, "%s: %s", dir, strerror(errno));
+		if (fd >= 0)
+			close(fd);
+		return -1;
+	}
+	return fd;
+}
+
+static void let_go(conf *c)
+{
+	free(c->text);
+	if (c->held >= 0)
+		close(c->held);
+}
+
+/* The file read, locked, and its (pools ...) found, or "(pools\n)\n" where
+ * there is no file yet. 0, or -1 and why; let_go() after either. */
 static int load(conf *c, char *why, size_t cap)
 {
 	FILE           *file;
 	hull_sexpr_form head;
+	char            real[PATH_MAX];
 
 	memset(c, 0, sizeof *c);
+	c->held = -1;
 	if (hull_pool_path(c->path, sizeof c->path) == NULL) {
 		snprintf(why, cap, "neither XDG_CONFIG_HOME nor HOME says where pools.conf is");
 		return -1;
 	}
+	/* A link to a file kept elsewhere stays one: it is that file's change. */
+	if (realpath(c->path, real) != NULL && strlen(real) < sizeof c->path)
+		memcpy(c->path, real, strlen(real) + 1u);
+	if ((c->held = hold_directory(c->path, why, cap)) < 0)
+		return -1;
 	if ((c->text = malloc(MAX_TEXT + 1u)) == NULL) {
 		snprintf(why, cap, "out of memory");
 		return -1;
@@ -95,8 +145,6 @@ static int save(conf *c, size_t at, size_t remove, const char *insert, const cha
 	size_t           length = c->length - remove + added;
 	char            *text = malloc(length + 1u);
 	char             made[4300];
-	char             dir[4200];
-	char            *slash;
 	FILE            *file;
 	hull_sexpr_doc   doc;
 	hull_sexpr_form  top;
@@ -118,21 +166,6 @@ static int save(conf *c, size_t at, size_t remove, const char *insert, const cha
 	    !hull_sexpr_first(&doc, &top)) {
 		snprintf(why, cap, "the change would leave pools.conf unreadable, so it is not made");
 		goto done;
-	}
-	snprintf(dir, sizeof dir, "%s", c->path);
-	if ((slash = strrchr(dir, '/')) != NULL && slash != dir) {
-		*slash = '\0';
-		for (char *at_slash = strchr(dir + 1, '/'); ; at_slash = strchr(at_slash + 1, '/')) {
-			if (at_slash != NULL)
-				*at_slash = '\0';
-			if (mkdir(dir, 0755) != 0 && errno != EEXIST) {
-				snprintf(why, cap, "%s: %s", dir, strerror(errno));
-				goto done;
-			}
-			if (at_slash == NULL)
-				break;
-			*at_slash = '/';
-		}
 	}
 	snprintf(made, sizeof made, "%s.new-%ld", c->path, (long)getpid());
 	if ((file = fopen(made, "wxe")) == NULL) {
@@ -309,7 +342,7 @@ int hull_pool_edit_host(const char *pool, const char *name, const char *address,
 		status = save(&c, at, 0u, insert, pool, why, cap);
 	}
 done:
-	free(c.text);
+	let_go(&c);
 	return status;
 }
 
@@ -379,6 +412,6 @@ int hull_pool_edit_remove(const char *pool, const char *name, char *why, size_t 
 	}
 	status = save(&c, at, end - at, "", name != NULL ? pool : NULL, why, cap);
 done:
-	free(c.text);
+	let_go(&c);
 	return status;
 }
