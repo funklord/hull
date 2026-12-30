@@ -2227,14 +2227,19 @@ void main_window::edit_settings()
 	if (i < 0 || i >= rows.size() || rows[i].added.file.isEmpty())
 		return;
 	const bool      pc = is_pc(rows[i]);
-	settings_dialog dialog(rows[i].added.file, pc, hull, this);
+	const QString   file = rows[i].added.file;
+	settings_dialog dialog(file, pc, hull, this);
 
 	if (!dialog.usable()) {
 		say(dialog.problem());
 		return;
 	}
 	if (dialog.exec() == QDialog::Accepted) {
-		plan_of(i);
+		/* By its file: the rows may have moved while the window was
+		 * open, an install ended or a file of several split. */
+		for (int k = 0; k < rows.size(); k++)
+			if (rows[k].added.file == file)
+				plan_of(k);
 		refresh();
 	}
 }
