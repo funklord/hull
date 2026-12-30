@@ -789,6 +789,11 @@ static int apply(hull_unpack *u, layer_in *gz, entry *e, uint64_t *skipped, char
 	if (strncmp(base, ".wh.", 4u) == 0) {
 		char *slash = strrchr(path, '/');
 
+		/* `.wh...` would hide `..`, the directory the tree is in. */
+		if (strcmp(base + 4, "") == 0 || strcmp(base + 4, ".") == 0 || strcmp(base + 4, "..") == 0) {
+			say(why, cap, path, "a layer's whiteout of `.`, `..` or nothing, refused");
+			goto done;
+		}
 		if (slash != NULL)
 			*slash = '\0';
 		if (strcmp(base, ".wh..wh..opq") == 0) {

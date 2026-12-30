@@ -1,0 +1,105 @@
+#!/bin/sh
+# store_fault_test.sh -- the store against what goes wrong: layers, tars
+# and a registry's answers from a stranger, made by test/store_faults.py;
+# two hulls in it at once; a gc or a pull ended half way. In
+# $BUILD_DIR/test/faults, which it removes at its start and its end.
+#
+# Its argument is build/hull. Every command runs under `timeout`, a
+# processor-time limit and a limit to a file's size, and it loops only over
+# fixed lists; its registries are killed by pid at its end, however it ends.
+
+set -u
+
+hull=$(cd "$(dirname "$1")" && pwd)/$(basename "$1")
+here=$(cd "$(dirname "$0")" && pwd)
+dir=${BUILD_DIR:?}/test/faults
+case $dir in
+*/test/faults) ;;
+*) echo "store_fault_test: $dir is not a test/faults directory" >&2; exit 2 ;;
+esac
+[ ! -e "$dir" ] || chmod -R u+rwX "${dir:?}"
+rm -rf "${dir:?}"
+mkdir -p "$dir/data"
+root=$(cd "$dir" && pwd)
+XDG_DATA_HOME=$root/data
+store=$root/data/hull/store
+# `hull gc` asks a core too: one of the test's own, reaching no daemon.
+XDG_RUNTIME_DIR=$root/run
+DOCKER_HOST=unix://$root/run/no-docker.sock
+HULL_CORE_IDLE=1
+export XDG_DATA_HOME XDG_RUNTIME_DIR DOCKER_HOST HULL_CORE_IDLE
+mkdir -p "$XDG_RUNTIME_DIR"
+chmod 700 "$XDG_RUNTIME_DIR"
+cases=0
+failures=0
+servers=
+
+stop_servers() {
+	for pid in $servers; do
+		kill "$pid" 2> /dev/null
+		wait "$pid" 2> /dev/null
+	done
+	servers=
+}
+trap stop_servers EXIT
+
+fail() {
+	failures=$((failures + 1))
+	printf 'FAIL: %s\n' "$1"
+	printf '%s\n' "$2" | head -20 | sed 's/^/    /'
+}
+
+# expect STATUS PATTERN COMMAND...: exits STATUS, a line matching PATTERN.
+expect() {
+	want=$1
+	pattern=$2
+	shift 2
+	cases=$((cases + 1))
+	out=$(ulimit -t 60; ulimit -f 2097152; timeout -k 2 300 "$@" 2>&1)
+	got=$?
+	if [ "$got" != "$want" ]; then
+		fail "$* exited $got, wanted $want" "$out"
+	elif ! printf '%s\n' "$out" | grep -Eq -- "$pattern"; then
+		fail "$*: no line matches /$pattern/" "$out"
+	fi
+}
+
+# check WHAT COMMAND...: that it succeeds.
+check() {
+	what=$1
+	shift
+	cases=$((cases + 1))
+	"$@" || fail "$what" ""
+}
+
+# made KIND CASE: test/store_faults.py's, its path said.
+made() {
+	timeout 60 python3 "$here/store_faults.py" "$1" "$2" "$root/$2.$1" &&
+		printf '%s\n' "$root/$2.$1"
+}
+
+# --- layers ------------------------------------------------------------------
+
+# A whiteout named `.` or `..` is no name in its directory: `.wh...` at a
+# tree's root emptied the directory the tree is made in.
+expect 1 "a layer's whiteout of \`\.\`, \`\.\.\` or nothing, refused" \
+	"$hull" load "$(made archive whiteout-up)" fault/up
+expect 1 "a layer's whiteout of \`\.\`, \`\.\.\` or nothing, refused" \
+	"$hull" load "$(made archive whiteout-self)" fault/self
+# --- its own end ---------------------------------------------------------------
+
+stop_servers
+cases=$((cases + 1))
+[ -z "$(ls -A "$store/tmp" 2> /dev/null)" ] ||
+	fail "something was left in the store's tmp/" "$(ls -A "$store/tmp")"
+tries=0
+while [ -S "$XDG_RUNTIME_DIR/hull/core.sock" ] && [ "$tries" -lt 40 ]; do
+	tries=$((tries + 1))
+	sleep 0.25
+done
+chmod -R u+rwX "${dir:?}"
+rm -rf "${dir:?}"
+cases=$((cases + 1))
+[ ! -e "$dir" ] || fail "the test's own directory could not be removed" ""
+printf 'store faults: %d cases, %d failed\n' "$cases" "$failures"
+[ "$failures" = 0 ]

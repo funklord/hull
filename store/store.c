@@ -1845,6 +1845,13 @@ int hull_store_remove_tree(int parent, const char *name)
 	struct dirent *entry;
 	int            result = 0;
 
+	/* Never a directory above, whoever's name this is. */
+	if (strcmp(name, ".") == 0 || strcmp(name, "..") == 0) {
+		if (fd >= 0)
+			close(fd);
+		errno = EINVAL;
+		return -1;
+	}
 	if (fd < 0)
 		return unlinkat(parent, name, 0) == 0 || errno == ENOENT ? 0 : -1;
 	fchmod(fd, 0700);
