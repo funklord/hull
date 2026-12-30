@@ -4064,11 +4064,26 @@ static int strangers(const hull_machine *m)
 	return 1;
 }
 
+/* What chroot_start() has opened, where no init is there to take it: the
+ * core lives on. The input's write end and the segments' are the
+ * machine's, which release() closes. */
+static void close_ends(hull_machine *m, const int *pair, const int *report, const int *mapped,
+                       int dir_fd)
+{
+	const int ends[] = { pair[0], pair[1], report[0], report[1], mapped[0], mapped[1], dir_fd,
+	                     m->input[0] };
+
+	for (unsigned i = 0u; i < sizeof ends / sizeof ends[0]; i++)
+		if (ends[i] >= 0)
+			close(ends[i]);
+	m->input[0] = -1;
+}
+
 static hull_status chroot_start(hull_core *core, hull_machine *m, hull_error *error)
 {
-	int         pair[2];
-	int         report[2];
-	int         mapped[2];
+	int         pair[2] = { -1, -1 };
+	int         report[2] = { -1, -1 };
+	int         mapped[2] = { -1, -1 };
 	int         dir_fd = -1;
 	int         wanted;
 	uid_t       uid = getuid();
@@ -4147,8 +4162,7 @@ static hull_status chroot_start(hull_core *core, hull_machine *m, hull_error *er
 	if (socketpair(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0, pair) != 0 ||
 	    pipe2(report, O_CLOEXEC) != 0 || pipe2(mapped, O_CLOEXEC) != 0 ||
 	    (m->takes_input && pipe2(m->input, O_CLOEXEC) != 0)) {
-		if (dir_fd >= 0)
-			close(dir_fd);
+		close_ends(m, pair, report, mapped, dir_fd);
 		return fail(error, HULL_ERR_RUNTIME, "pipe");
 	}
 	/* clone with no stack is fork into new namespaces: the child is PID 1
@@ -4157,8 +4171,11 @@ static hull_status chroot_start(hull_core *core, hull_machine *m, hull_error *er
 	m->pid = (pid_t)HULL_RAW_CLONE(CLONE_NEWUSER | CLONE_NEWNS | CLONE_NEWUTS | CLONE_NEWPID |
 	                               (m->no_network || m->nat || m->bridge ? CLONE_NEWNET : 0) |
 	                               SIGCHLD);
-	if (m->pid < 0)
-		return fail(error, HULL_ERR_RUNTIME, "clone");
+	if (m->pid < 0) {
+		snprintf(m->detail, sizeof m->detail, "the machine's namespaces: %s", strerror(errno));
+		close_ends(m, pair, report, mapped, dir_fd);
+		return fail(error, HULL_ERR_RUNTIME, m->detail);
+	}
 	if (m->pid == 0) {
 		close(report[0]);
 		close(pair[0]);

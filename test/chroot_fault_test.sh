@@ -83,6 +83,47 @@ took=$(($(date +%s) - began))
 [ "$said" = 'said exited 3 ' ] && [ "$took" -lt 30 ] ||
 	fail "a machine whose workload left something writing: $took s" "$said"
 
+# --- a host that gives no namespace ---------------------------------------------
+
+# In a user namespace that allows one more below it, which the core's own
+# is: a machine's cannot be made, and each one tried left the core seven
+# descriptors fewer, until it could take no connection.
+cat > "$root/refused.sh" <<'SH'
+set -u
+hull=$1; conf=$2
+"$hull" run -f "$conf"
+"$hull" ps > /dev/null
+at() { ls "/proc/$1/fd" | wc -l; }
+core=0
+for each in /proc/[0-9]*; do
+	[ "$(readlink "$each/exe")" = "$hull" ] && [ "$(tr '\0' ' ' < "$each/cmdline" | cut -d ' ' -f 2)" = core ] &&
+		tr '\0' '\n' < "$each/environ" | grep -qx "XDG_RUNTIME_DIR=$XDG_RUNTIME_DIR" && core=${each#/proc/}
+done
+[ "$core" -gt 0 ] || { echo "no core"; exit 2; }
+before=$(at "$core")
+for i in 1 2 3 4 5 6; do "$hull" run -f "$conf" > /dev/null 2>&1; done
+"$hull" ps > /dev/null
+echo "grown $(($(at "$core") - before))"
+kill "$core"
+SH
+if unshare -Ur sh -c 'echo 1 > /proc/sys/user/max_user_namespaces' 2> /dev/null; then
+	mkdir -p "$root/run/refused"
+	chmod 700 "$root/run/refused"
+	printf '(machine (source "dir:%s") (backend chroot) (network none) (stdin true) (command "/probe" "say" "ran"))\n' \
+		"$root/rootfs" > "$root/refused.conf"
+	said=$(cd / && XDG_RUNTIME_DIR=$root/run/refused HULL_CORE_IDLE=30 timeout -k 2 60 unshare -Ur sh -c '
+		echo 1 > /proc/sys/user/max_user_namespaces
+		exec unshare -U --map-user="$1" --map-group="$2" sh "$3" "$4" "$5"' - "$(id -u)" "$(id -g)" \
+		"$root/refused.sh" "$hull" "$root/refused.conf" 2>&1)
+	cases=$((cases + 1))
+	case $said in
+	*namespaces*'grown 0'*) ;;
+	*) fail "a machine the host gives no namespaces" "$said" ;;
+	esac
+else
+	echo "chroot faults: SKIPPED: this host lets no user namespace set its limit" >&2
+fi
+
 # --- its own end ---------------------------------------------------------------
 
 finish
