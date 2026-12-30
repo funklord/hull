@@ -4331,6 +4331,14 @@ cases=$((cases + 1))
 cmp -s "$root/pools.before" "$root/home/.config/hull/pools.conf" ||
 	fail "pool host then pool remove did not leave pools.conf as it was" \
 	     "$(cat "$root/home/.config/hull/pools.conf")"
+# A member below a comment, taken out, leaves what follows it out of the
+# comment, whether on a line of its own or on the member's.
+pools=$root/home/.config/hull/pools.conf
+printf '(pools\n  (p (members\n    (host "a" (address "local")) ; first\n    (host "b" (address "local"))\n    (host "c" (address "local")))))\n' > "$pools"
+expect 0 '' "$hull" pool remove p b
+expect 0 '^c +host ' "$hull" pool ls p
+expect 0 '' "$hull" pool remove p c
+expect 0 '^a +host ' "$hull" pool ls p
 expect 1 'one word' "$hull" pool host thosts 'a b' local
 expect 1 'ssh://' "$hull" pool host thosts h3 ftp://h3
 expect 1 'pool thosts has no member h9' "$hull" pool remove thosts h9

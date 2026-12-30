@@ -320,6 +320,7 @@ int hull_pool_edit_remove(const char *pool, const char *name, char *why, size_t 
 	hull_sexpr_form members;
 	hull_sexpr_form gone;
 	size_t          at;
+	size_t          end;
 	int             status = -1;
 
 	if (!is_word(pool, 64u) || (name != NULL && !is_word(name, 64u))) {
@@ -354,13 +355,29 @@ int hull_pool_edit_remove(const char *pool, const char *name, char *why, size_t 
 			goto done;
 		}
 	}
-	/* The form, and the blanks before it back to its line's start. */
+	/* The form, and the blanks before it back to its line's start; and that
+	 * line's end, where nothing else is on the line. What follows it there
+	 * joins the line above, but not one that may end in a comment, which
+	 * would take it in. */
 	at = gone.offset;
+	end = gone.offset + gone.extent;
 	while (at > 0u && (c.text[at - 1u] == ' ' || c.text[at - 1u] == '\t'))
 		at--;
-	if (at > 0u && c.text[at - 1u] == '\n')
-		at--;
-	status = save(&c, at, gone.offset + gone.extent - at, "", name != NULL ? pool : NULL, why, cap);
+	{
+		size_t blank = end + strspn(c.text + end, " \t\r");
+
+		if ((at == 0u || c.text[at - 1u] == '\n') && c.text[blank] == '\n') {
+			end = blank + 1u;
+		} else if (at > 0u && c.text[at - 1u] == '\n') {
+			size_t above = at - 1u;
+
+			while (above > 0u && c.text[above - 1u] != '\n')
+				above--;
+			if (memchr(c.text + above, ';', at - above) == NULL)
+				at--;
+		}
+	}
+	status = save(&c, at, end - at, "", name != NULL ? pool : NULL, why, cap);
 done:
 	free(c.text);
 	return status;
