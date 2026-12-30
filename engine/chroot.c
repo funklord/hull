@@ -225,6 +225,7 @@ struct hull_machine {
 	int              hosts_own;  /* and it has only the machine's own name added: its to write */
 	char            *resolver;   /* the /etc/resolv.conf naming hull at their .1, or NULL */
 	int              adopted;    /* taken back: the init is not this process's child */
+	hull_machine    *adopted_next;  /* the next of those, under adopted_lock */
 	int              pidfd;      /* the init's, when adopted, else -1 */
 	pid_t            pasta;      /* pasta's daemon, its network and ports, or 0 */
 	char             dir[4096];  /* the machine's directory, for init.sock, or "" */
@@ -3307,18 +3308,20 @@ static void *read_workload(void *arg)
  * removed, init.sock by name, unless a machine taken back uses it.
  */
 static pthread_mutex_t adopted_lock = PTHREAD_MUTEX_INITIALIZER;
-static char            adopted_dirs[16][4096];
+static hull_machine   *adopted_machines;  /* each one's directory is in use */
 
-static void mark_adopted(const char *dir, int on)
+static void mark_adopted(hull_machine *m, int on)
 {
+	hull_machine **at = &adopted_machines;
+
 	pthread_mutex_lock(&adopted_lock);
-	for (unsigned i = 0u; i < 16u; i++) {
-		if (on && adopted_dirs[i][0] == '\0') {
-			snprintf(adopted_dirs[i], sizeof adopted_dirs[i], "%s", dir);
-			break;
-		}
-		if (!on && strcmp(adopted_dirs[i], dir) == 0)
-			adopted_dirs[i][0] = '\0';
+	while (*at != NULL && *at != m)
+		at = &(*at)->adopted_next;
+	if (on && *at == NULL) {
+		m->adopted_next = NULL;
+		*at = m;
+	} else if (!on && *at != NULL) {
+		*at = m->adopted_next;
 	}
 	pthread_mutex_unlock(&adopted_lock);
 }
@@ -3328,8 +3331,8 @@ static int is_adopted(const char *dir)
 	int found = 0;
 
 	pthread_mutex_lock(&adopted_lock);
-	for (unsigned i = 0u; i < 16u && !found; i++)
-		found = strcmp(adopted_dirs[i], dir) == 0;
+	for (const hull_machine *m = adopted_machines; m != NULL && !found; m = m->adopted_next)
+		found = strcmp(m->dir, dir) == 0;
 	pthread_mutex_unlock(&adopted_lock);
 	return found;
 }
@@ -4516,7 +4519,7 @@ static hull_status chroot_destroy(hull_core *core, hull_machine *m, hull_error *
 
 		snprintf(cgroup, sizeof cgroup, "%s", m->cgroup);
 		if (m->dir[0] != '\0') {
-			mark_adopted(m->dir, 0);
+			mark_adopted(m, 0);
 			remove_dir(m->dir);
 			hull_access_left(m->dir, left, sizeof left);
 		}
@@ -4645,9 +4648,9 @@ static hull_status chroot_adopt(hull_core *core, hull_buf state, hull_machine **
 			snprintf(m->cgroup, sizeof m->cgroup, "%s", cgroup);
 	}
 	m->adopted = 1;
-	mark_adopted(m->dir, 1);
+	mark_adopted(m, 1);
 	if (pthread_create(&m->reader, NULL, read_workload, m) != 0) {
-		mark_adopted(m->dir, 0);
+		mark_adopted(m, 0);
 		m->dir[0] = '\0';
 		release(m);
 		return fail(error, HULL_ERR_RUNTIME, "the reader thread could not start");

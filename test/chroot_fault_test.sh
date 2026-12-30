@@ -154,11 +154,58 @@ cases=$((cases + 1))
 [ -z "$(ls -A "$root/outside")" ] ||
 	fail "a kept upper's link was followed out of the machine" "$(find "$root/outside")"
 
+# --- many machines taken back ----------------------------------------------------
+
+# Eighteen kept machines, their core killed: the next takes them back, and
+# at the first machine of its own cleared away the directories of those
+# past the sixteenth, so that the core after it could not reach them.
+running() { # how many of the kept are running
+	"$hull" ps 2> /dev/null | grep -c '^many[0-9]* .*running$'
+}
+end_core() {
+	pid=$(core_pid)
+	is_hull "$pid" && kill -KILL "$pid"
+	for i in 1 2 3 4 5 6 7 8 9 10; do
+		[ -d "/proc/$pid" ] || break
+		sleep 0.2
+	done
+}
+HULL_CORE_IDLE=60
+n=0
+while [ "$n" -lt 18 ]; do
+	n=$((n + 1))
+	printf '(machine (source "dir:%s") (backend chroot) (hostname "many%d") (network none) (on_disconnect keep) (command "/probe" "sleep" "300"))\n' \
+		"$root/rootfs" "$n" > "$root/many$n.conf"
+	(cd / && exec timeout 100 "$hull" run -f "$root/many$n.conf" > /dev/null 2>&1) &
+done
+tries=0
+while [ "$(running)" != 18 ] && [ "$tries" -lt 80 ]; do
+	tries=$((tries + 1))
+	sleep 0.5
+done
+inits=$(grep -aho 'pid [0-9]*' -r "$root/run/hull/machines" | cut -d ' ' -f 2)
+cases=$((cases + 1))
+[ "$(echo "$inits" | wc -l)" = 18 ] || fail "not eighteen inits to end" "$inits"
+cases=$((cases + 1))
+[ "$(running)" = 18 ] || fail "eighteen kept machines did not start" "$("$hull" ps 2>&1)"
+end_core
+cases=$((cases + 1))
+[ "$(running)" = 18 ] || fail "the next core did not take back all eighteen" "$("$hull" ps 2>&1)"
+# One with a directory of its own, as a name for itself in /etc/hosts wants.
+run 0 '^said$' one '(mutable overlay) (command "/probe" "say" "said")'
+end_core
+cases=$((cases + 1))
+[ "$(running)" = 18 ] || fail "the core after that did not take back all eighteen" "$("$hull" ps 2>&1)"
+
 # --- its own end ---------------------------------------------------------------
 
 finish
 trap - EXIT
+wait
 sleep 1
+for pid in $inits; do
+	is_hull "$pid" && fail "a kept machine's init was left running" "$pid"
+done
 rm -rf "${dir:?}"
 cases=$((cases + 1))
 [ ! -e "$dir" ] || fail "the test's own directory could not be removed" ""
