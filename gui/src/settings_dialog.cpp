@@ -1177,6 +1177,19 @@ void settings_dialog::accept()
 			return;
 		}
 	}
+	/* The file is a person's to edit too, and what they wrote while this
+	 * was open would be lost under the text read then. */
+	if (changed != text) {
+		QFile now(file);
+
+		if (!now.open(QIODevice::ReadOnly) || QString::fromUtf8(now.readAll()) != text) {
+			if (!game_made.isEmpty())
+				QFile::remove(game_made);
+			error->setText(tr("%1 has changed since Settings read it, so nothing is written: "
+			                  "open Settings again to change it as it is now").arg(file));
+			return;
+		}
+	}
 	/* A vm's new flash or eMMC images, made sparse at their size: never
 	 * over a file there, which may be one the user keeps. */
 	for (auto at = creates.cbegin(); at != creates.cend(); ++at) {

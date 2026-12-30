@@ -467,6 +467,23 @@ int main(int argc, char **argv)
 		}
 	}
 
+	/* The file changed by an editor while the dialog was open: said, and
+	 * what the editor wrote kept. */
+	{
+		const QString path = write(dir, QStringLiteral("both"),
+		                           QStringLiteral("(machine (source \"dir:./rootfs\") (command \"true\"))\n"));
+		settings_dialog dialog(path, false, hull);
+		const QString   edited = QStringLiteral("(machine (source \"dir:./rootfs\") (command \"false\"))\n");
+		QComboBox      *cpus = field(dialog, QStringLiteral("Processors"));
+
+		write(dir, QStringLiteral("both"), edited);
+		if (cpus != nullptr)
+			cpus->setEditText(QStringLiteral("3"));
+		dialog.accept();
+		check(cpus != nullptr && read(path) == edited, "a change made meanwhile is not written over", read(path));
+		check(dialog.result() != QDialog::Accepted, "and OK says so");
+	}
+
 	/* A NES's game changed: shown by its title, the new one copied into
 	 * the machine's ./game, which it keeps its game in, the command's
 	 * flags kept. */
