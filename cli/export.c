@@ -20,6 +20,7 @@
 
 #include <errno.h>
 #include <fcntl.h>
+#include <limits.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -30,6 +31,7 @@
 #include <zlib.h>
 
 #include "builtin.h"
+#include "disk.h"
 #include "export.h"
 #include "hostnet.h"
 #include "https.h"
@@ -534,6 +536,8 @@ static int export_image(hull_store *store, const char *name, const char *image,
 	char                     uuid[40];
 	uint8_t                  digest[32];
 	unsigned long long       bytes, esp_bytes, root_bytes, total;
+	char                     real[PATH_MAX];
+	char                     part[PATH_MAX + 32];
 	int                      fd;
 	int                      status = -1;
 
@@ -633,10 +637,9 @@ static int export_image(hull_store *store, const char *name, const char *image,
 	 * the table's copy at the end. */
 	esp_bytes = file_size(esp);
 	total = MIB + esp_bytes + root_bytes + MIB;
-	if ((fd = open(image, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0644)) < 0) {
-		snprintf(why, cap, "%s: %s", image, strerror(errno));
+	/* Beside the one it replaces, which a write that fails leaves as it was. */
+	if ((fd = hull_file_beside(image, real, part, sizeof part, why, cap)) < 0)
 		goto done;
-	}
 	if (ftruncate(fd, (off_t)total) != 0 ||
 	    write_gpt(fd, total / SECTOR, MIB / SECTOR, (MIB + esp_bytes) / SECTOR - 1u,
 	              (MIB + esp_bytes) / SECTOR, (MIB + esp_bytes + root_bytes) / SECTOR - 1u,
@@ -644,12 +647,12 @@ static int export_image(hull_store *store, const char *name, const char *image,
 	    place(fd, esp, MIB) != 0 || place(fd, root, MIB + esp_bytes) != 0) {
 		snprintf(why, cap, "%s could not be written: %s", image, strerror(errno));
 		close(fd);
-		unlink(image);
+		unlink(part);
 		goto done;
 	}
 	if (close(fd) != 0) {
 		snprintf(why, cap, "%s: %s", image, strerror(errno));
-		unlink(image);
+		unlink(part);
 		goto done;
 	}
 	/* BIOS boot too, where Limine is built from source: its tool writes
@@ -662,13 +665,18 @@ static int export_image(hull_store *store, const char *name, const char *image,
 
 		if (limine_built(built, sizeof built) == 0 &&
 		    snprintf(tool, sizeof tool, "%s/limine", built) > 0 && access(tool, X_OK) == 0) {
-			const char *const argv[] = { tool, "bios-install", image, "3", NULL };
+			const char *const argv[] = { tool, "bios-install", part, "3", NULL };
 
 			if (run(argv, "Limine's BIOS boot could not be installed", why, cap) != 0) {
-				unlink(image);
+				unlink(part);
 				goto done;
 			}
 		}
+	}
+	if (rename(part, real) != 0) {
+		snprintf(why, cap, "%s: %s", real, strerror(errno));
+		unlink(part);
+		goto done;
 	}
 	status = 0;
 done:
@@ -962,8 +970,11 @@ static int ova_pack(const char *work, const char *ova, const ova_shape *shape, c
 {
 	char        ovf_name[300];
 	char        ovf[4400];
+	char        real[PATH_MAX];
+	char        part[PATH_MAX + 32];
 	const char *argv[16 + HULL_OVA_DISKS];
 	unsigned    n = 0u;
+	int         fd;
 	int         status;
 
 	snprintf(ovf_name, sizeof ovf_name, "%s.ovf", shape->title);
@@ -973,12 +984,17 @@ static int ova_pack(const char *work, const char *ova, const ova_shape *shape, c
 		unlink(ovf);
 		return -1;
 	}
-	unlink(ova);
+	/* Beside the one it replaces, as an image is. */
+	if ((fd = hull_file_beside(ova, real, part, sizeof part, why, cap)) < 0) {
+		unlink(ovf);
+		return -1;
+	}
+	close(fd);
 	for (const char *const *word = (const char *const[]){ "tar", "--format=ustar", "--owner=0",
 	                                 "--group=0", "--numeric-owner", "--mode=a=r,u+w",
 	                                 "--mtime=@946684800", "-cf", NULL }; *word != NULL; word++)
 		argv[n++] = *word;
-	argv[n++] = ova;
+	argv[n++] = part;
 	argv[n++] = "-C";
 	argv[n++] = work;
 	argv[n++] = ovf_name;
@@ -986,8 +1002,12 @@ static int ova_pack(const char *work, const char *ova, const ova_shape *shape, c
 		argv[n++] = shape->names[i];
 	argv[n] = NULL;
 	status = run(argv, "tar could not write the appliance", why, cap);
+	if (status == 0 && rename(part, real) != 0) {
+		snprintf(why, cap, "%s: %s", real, strerror(errno));
+		status = -1;
+	}
 	if (status != 0)
-		unlink(ova);
+		unlink(part);
 	unlink(ovf);
 	return status;
 }

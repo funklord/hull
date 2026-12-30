@@ -141,6 +141,21 @@ printf '(disk (label dos) (partitions (partition (size "8M") (filesystem none) (
 write "$dir/bad.conf" "$dir/keep.img"
 check 'a refused write leaves a file alone' "$(cat "$dir/keep.img")" keep "$out"
 
+# One that fails half way, here on a tree its partition cannot hold, leaves
+# the image that was there, and nothing beside it.
+printf '(disk (label dos) (partitions (partition (size "1M") (source "dir:./big"))))\n' > "$dir/bad.conf"
+write "$dir/bad.conf" "$dir/keep.img"
+check 'a write that fails leaves the last image' "$got $(cat "$dir/keep.img")" '1 keep' "$out"
+got=$(cd "$dir" && for f in keep.img?*; do [ ! -e "$f" ] || echo "$f"; done)
+check 'and no part of the new one' "$got" '' ''
+
+# A link to an image stays a link, the image it leads to being the new one.
+ln -s again.img "$dir/link.img"
+printf 'old\n' > "$dir/again.img"
+write "$dir/dos.conf" "$dir/link.img"
+check 'a link written through' "$got $(readlink "$dir/link.img") $(cmp "$dir/dos.img" "$dir/again.img" && echo same)" \
+	'0 again.img same' "$out"
+
 # It boots: SeaBIOS reads the MBR's code, which chains to the active
 # partition, where SYSLINUX finds its configuration in the tree.
 if command -v qemu-system-x86_64 > /dev/null && command -v syslinux > /dev/null &&

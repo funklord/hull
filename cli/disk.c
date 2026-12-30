@@ -549,9 +549,44 @@ static int in_use(dev_t dev, const char *target, char *why, size_t cap)
 	return 0;
 }
 
+int hull_file_beside(const char *target, char *real, char *part, size_t cap, char *why, size_t why_cap)
+{
+	struct stat is;
+	int         there = stat(target, &is) == 0;
+	int         fd;
+
+	if (there && !S_ISREG(is.st_mode)) {
+		snprintf(why, why_cap, "%s is not a file", target);
+		return -1;
+	}
+	if ((there && realpath(target, real) == NULL) ||
+	    (!there && snprintf(real, PATH_MAX, "%s", target) >= PATH_MAX) ||
+	    (size_t)snprintf(part, cap, "%s.part-%ld", real, (long)getpid()) >= cap) {
+		snprintf(why, why_cap, "%s: %s", target, there ? strerror(errno) : "its path is too long");
+		return -1;
+	}
+	if (there && access(real, W_OK) != 0) {
+		snprintf(why, why_cap, "%s: %s", target, strerror(errno));
+		return -1;
+	}
+	if ((fd = open(part, O_RDWR | O_CREAT | O_TRUNC | O_CLOEXEC, 0644)) < 0) {
+		snprintf(why, why_cap, "%s: %s", part, strerror(errno));
+		return -1;
+	}
+	if (there && fchmod(fd, is.st_mode & 0777u) != 0) {
+		snprintf(why, why_cap, "%s: %s", part, strerror(errno));
+		close(fd);
+		unlink(part);
+		return -1;
+	}
+	return fd;
+}
+
 /* The target open to write: a block device, held to be free and sized;
- * or a file, made anew. Its size into `*bytes`, 0 for a file. */
-static int open_target(const char *target, int *device, uint64_t *bytes, char *why, size_t cap)
+ * or a file, made anew at `part`, beside the one at `real` it is to be. Its
+ * size into `*bytes`, 0 for a file. */
+static int open_target(const char *target, char *real, char *part, size_t part_cap, int *device,
+                       uint64_t *bytes, char *why, size_t cap)
 {
 	struct stat is;
 	int         fd;
@@ -583,11 +618,7 @@ static int open_target(const char *target, int *device, uint64_t *bytes, char *w
 		snprintf(why, cap, "%s is neither a block device nor a file", target);
 		return -1;
 	}
-	if ((fd = open(target, O_RDWR | O_CREAT | O_TRUNC | O_CLOEXEC, 0644)) < 0) {
-		snprintf(why, cap, "%s: %s", target, strerror(errno));
-		return -1;
-	}
-	return fd;
+	return hull_file_beside(target, real, part, part_cap, why, cap);
 }
 
 /* --- the trees ------------------------------------------------------------- */
@@ -1664,6 +1695,8 @@ int hull_disk_write(hull_store *store, const hull_disk *disk, const char *target
 	uint64_t      bytes;
 	int           fd = -1;
 	int           device = 0;
+	char          real[PATH_MAX];
+	char          part[PATH_MAX + 32];
 	int           made = 0;      /* a file the write made, to take away should it fail */
 	int           status = -1;
 
@@ -1741,9 +1774,13 @@ int hull_disk_write(hull_store *store, const hull_disk *disk, const char *target
 			goto done;
 		}
 	}
-	if ((fd = open_target(target, &device, &bytes, why, cap)) < 0)
+	if ((fd = open_target(target, real, part, sizeof part, &device, &bytes, why, cap)) < 0)
 		goto done;
+	/* A file is written beside the one it replaces and takes its name once it
+	 * is whole and checked: a write that fails leaves the last good image. */
 	made = !device;
+	if (made)
+		target = part;
 	if (device && disk->bytes != 0u && disk->bytes > bytes) {
 		snprintf(why, cap, "the disk is described as %" PRIu64 " MiB and %s has %" PRIu64,
 		         disk->bytes / MIB, target, bytes / MIB);
@@ -1838,12 +1875,16 @@ int hull_disk_write(hull_store *store, const hull_disk *disk, const char *target
 		report->first[i] = l.first[i];
 		report->length[i] = l.length[i];
 	}
+	if (made && rename(part, real) != 0) {
+		snprintf(why, cap, "%s: %s", real, strerror(errno));
+		goto done;
+	}
 	status = 0;
 done:
 	if (fd >= 0)
 		close(fd);
 	if (status != 0 && made)
-		unlink(target);
+		unlink(part);
 	clean(&w);
 	return status;
 }

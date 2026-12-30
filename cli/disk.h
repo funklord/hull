@@ -77,6 +77,13 @@ typedef struct hull_disk_report {
 int hull_disk_write(hull_store *store, const hull_disk *disk, const char *target,
                     hull_disk_report *report, char *why, size_t cap);
 
+/* A file open to write beside `target`, for the caller to rename to `real`,
+ * of PATH_MAX, once it is whole or to unlink: `target` where a link led it, so
+ * that the link stays, and the mode of what is there. Its name into `part`.
+ * A descriptor, or -1 with `why`. */
+int hull_file_beside(const char *target, char *real, char *part, size_t cap, char *why,
+                     size_t why_cap);
+
 #ifdef __cplusplus
 }
 #endif
