@@ -16,6 +16,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/file.h>
 #include <sys/socket.h>
 #include <sys/syscall.h>
 #include <sys/wait.h>
@@ -23,6 +24,9 @@
 #include <unistd.h>
 
 #include "hostnet.h"
+
+/* Held while hull0 is made or found whole, by any process of root's. */
+#define BRIDGE_LOCK "/run/hull-bridge.lock"
 
 /* The first of `paths` that is there to run. */
 static const char *tool(const char *const *paths)
@@ -126,31 +130,40 @@ const char *hull_hostnet_bridge(char *why, size_t cap)
 	const char            *ip = hull_hostnet_ip();
 	const char            *nft = hull_hostnet_nft();
 	int                    failed = 0;
+	int                    lock;
 
 	pthread_mutex_lock(&made);
-	if (if_nametoindex(HULL_BRIDGE) == 0) {
+	/* And between processes: hull-root is one for each machine, and two at
+	 * once each found no bridge and one was refused, "File exists". Where
+	 * the file cannot be had, as before it. */
+	lock = open(BRIDGE_LOCK, O_RDWR | O_CREAT | O_NOFOLLOW | O_CLOEXEC, 0600);
+	while (lock >= 0 && flock(lock, LOCK_EX) != 0 && errno == EINTR)
+		;
+	/* Its address and its being up are given each time, not only when it
+	 * is made: one ended between the steps left a bridge, down and with no
+	 * address, that every later machine took for finished. */
+	{
 		const char *add[] = { ip, "link", "add", HULL_BRIDGE, "type", "bridge", NULL };
-		const char *addr[] = { ip, "addr", "add", BRIDGE_GATEWAY "/15", "dev", HULL_BRIDGE, NULL };
+		const char *addr[] = { ip, "addr", "replace", BRIDGE_GATEWAY "/15", "dev", HULL_BRIDGE, NULL };
 		const char *up[] = { ip, "link", "set", HULL_BRIDGE, "up", NULL };
 
-		failed = hull_hostnet_run(add, why, cap) != 0 || hull_hostnet_run(addr, why, cap) != 0 ||
+		failed = (if_nametoindex(HULL_BRIDGE) == 0 && hull_hostnet_run(add, why, cap) != 0) ||
+		         hull_hostnet_run(addr, why, cap) != 0 ||
 		         hull_hostnet_run(up, why, cap) != 0;
 	}
 	if (!failed) {
-		const char *listed[] = { nft, "list", "table", "ip", "hull", NULL };
-		char        quiet[200];
+		const char *listed[] = { nft, "list", "chain", "ip", "hull", "post", NULL };
+		char        rules[4096] = "";
 
-		if (hull_hostnet_run(listed, quiet, sizeof quiet) != 0) {
-			const char *table[] = { nft, "add", "table", "ip", "hull", NULL };
-			const char *chain[] = { nft, "add", "chain", "ip", "hull", "post",
-			                        "{ type nat hook postrouting priority 100 ; }", NULL };
-			const char *rule[] = { nft, "add", "rule", "ip", "hull", "post", "ip", "saddr",
-			                       BRIDGE_NETWORK, "oifname", "!=", HULL_BRIDGE, "masquerade",
-			                       NULL };
+		/* By the rule, not the table, and in one transaction, all of it
+		 * or none: a table without it was taken for finished too. */
+		if (hull_hostnet_run(listed, rules, sizeof rules) != 0 || strstr(rules, "masquerade") == NULL) {
+			const char *whole[] = { nft, "add table ip hull; "
+			                        "add chain ip hull post { type nat hook postrouting priority 100 ; }; "
+			                        "add rule ip hull post ip saddr " BRIDGE_NETWORK
+			                        " oifname != \"" HULL_BRIDGE "\" masquerade", NULL };
 
-			failed = hull_hostnet_run(table, why, cap) != 0 ||
-			         hull_hostnet_run(chain, why, cap) != 0 ||
-			         hull_hostnet_run(rule, why, cap) != 0;
+			failed = hull_hostnet_run(whole, why, cap) != 0;
 		}
 	}
 	if (!failed) {
@@ -163,6 +176,8 @@ const char *hull_hostnet_bridge(char *why, size_t cap)
 		if (fd >= 0)
 			close(fd);
 	}
+	if (lock >= 0)
+		close(lock);
 	pthread_mutex_unlock(&made);
 	return failed ? why : NULL;
 }

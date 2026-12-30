@@ -146,9 +146,13 @@ echo "== unlisted"
 as /bin/hull run --accept "\$token" -f /tmp/b.conf 2>&1
 echo "status=\$?"
 printf 'tester %s network.bridge\n' "\${token#root:}" > /etc/hull/root.conf
+# As a hull-root ended half way left them: hull0 down and with no address,
+# its table with no rule. Finished by the next, and not taken as they are.
+ip link add hull0 type bridge && nft add table ip hull && echo half=made
 echo "== listed"
 as /bin/hull run --accept "\$token" -f /tmp/b.conf 2>&1
 echo "status=\$?"
+echo "== rule=\$(nft list chain ip hull post 2>&1 | grep -c masquerade)"
 echo "== left=\$(ip -br link | sed -n 's/^\(hb[0-9]*\) .*/\1/p' | head -1)"
 # A process of the user's in network and user namespaces of its own, as a
 # machine's init is, for hull-root to be asked about directly.
@@ -382,6 +386,8 @@ listed=$(printf '%s\n' "$out" | sed -n '/^== listed/,/^status=/p')
 printf '%s\n' "$listed" | grep -Eq '^addr=eth0 172\.(30|31)\.[0-9]+\.[0-9]+/15 up$' &&
 	printf '%s\n' "$listed" | grep -qx 'ping=172.31.0.1 ok' &&
 	printf '%s\n' "$listed" | grep -qx 'status=0' &&
+	printf '%s\n' "$out" | grep -qx 'half=made' &&
+	printf '%s\n' "$out" | grep -qx '== rule=1' &&
 	printf '%s\n' "$out" | grep -qx '== left=' ||
 	fail "a listed root machine was not put on hull0, or its veth was left" "$out"
 # hull-root, asked directly: the bytes of another plan than the hash
