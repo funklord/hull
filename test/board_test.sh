@@ -353,6 +353,65 @@ lowpower() {
 	fi
 }
 
+# wakes: an STM32L475's Standby ended by its button, WKUP2 (hal9001's
+# mcu_off()), and its pads through it (test/board/wkup_l4.c): the LED its
+# PWR_PUCR holds stays at 1 where the output beside it is let go, `z`; a pin
+# listened to by nothing, and the wrong edge, wake nothing; the falling edge
+# does; its flag left set ends the next Standby at once; and the third ends
+# at the rising edge, the button held down over the resets between.
+wakes() {
+	cp "${FLASH_FW:?}/wkup_l4.elf" "$root/wkup.fw"
+	printf '(machine (source "image:./wkup.fw") (backend pc) (hostname "wkup") (tuning (pc (machine b-l475e-iot01a) (icount 3))))\n' > "$root/wkup.conf"
+	(cd "$root" && XDG_RUNTIME_DIR=$root/run-lora HULL_ESP_LORA_QEMU=$LORA_QEMU \
+		exec timeout -k 2 200 "$hull" run -f "$root/wkup.conf" > "$root/wkup.out" 2>&1) &
+	runner=$!
+	pin() { XDG_RUNTIME_DIR=$root/run-lora timeout 30 "$hull" exec wkup -- pin "$@" < /dev/null 2>&1; }
+	said_by() { # LINE: until the board has said it, 40 s at most
+		tries=0
+		until tr -d '\r' < "$root/wkup.out" 2> /dev/null | grep -qx "$1" || [ "$tries" -ge 80 ]; do
+			tries=$((tries + 1))
+			sleep 0.5
+		done
+	}
+	# The line leaves the UART before the WFI: the pads tell of the sleep.
+	asleep() {
+		tries=0
+		until [ "$(pin PB13)" = 'PB13=z' ] || [ "$tries" -ge 40 ]; do
+			tries=$((tries + 1))
+			sleep 0.5
+		done
+	}
+	said_by 'sleep 00000000'
+	asleep
+	pads=$(pin PB13; pin PB14; pin PC13)
+	pin PA2 1
+	pin PA2 0
+	pin PC13 1
+	sleep 2
+	idle=$(tr -d '\r' < "$root/wkup.out" | grep -c '^start ')
+	pin PC13 0
+	said_by 'sleep 00000002'
+	asleep
+	sleep 2
+	held=$(tr -d '\r' < "$root/wkup.out" | grep -c '^start ')
+	pin PC13 1
+	said_by 'done 00000003'
+	XDG_RUNTIME_DIR=$root/run-lora timeout 30 "$hull" stop wkup > /dev/null 2>&1
+	wait "$runner"
+	cases=$((cases + 1))
+	[ "$pads" = "PB13=z
+PB14=1
+PC13=1" ] || fail "an L475's pads in Standby are not its held pulls' alone" "$pads"
+	cases=$((cases + 1))
+	[ "$idle $held" = '1 3' ] ||
+		fail "an L475 in Standby was woken by another pin or the wrong edge, or not at once by a flag left set" \
+			"starts before the edge and after: $idle $held; $(cat "$root/wkup.out")"
+	cases=$((cases + 1))
+	said=$(tr -d '\r' < "$root/wkup.out" | grep -E '^(start|sr1|cr3|led|button|done|ran on) ' | sed 's/ 0*\([0-9a-f]\)/ \1/' | tr '\n' ' ')
+	[ "$said" = "start 0 sr1 0 cr3 8000 led 0 button 0 start 1 sr1 102 cr3 8402 led 1 button 0 start 2 sr1 102 cr3 8402 led 1 button 0 start 3 sr1 102 cr3 8402 led 1 button 1 done 3 " ] ||
+		fail "an L475's WKUP2 did not end its Standbys as RM0351 says" "$said"
+}
+
 # calendar: an STM32L475's RTC calendar at power-on follows qemu's -rtc base
 # as qemu's own RTCs do (test/board/rtc_l4.c, -DCALENDAR), by hull's qemu
 # for Arm run directly, as hull's spec names no date for a machine.
@@ -2855,6 +2914,7 @@ if [ -n "${FLASH_FW:-}" ] && [ -x "$(dirname "${LORA_QEMU:-/none/none}")/qemu-sy
 	timers stm32vldiscovery f1 2
 	timers b-l475e-iot01a l4 0
 	f1_i2c
+	wakes
 	lowpower standby
 	lowpower shutdown
 	calendar

@@ -6705,19 +6705,23 @@ static hull_status drive_pin(hull_machine *m, const char *pin, const char *level
 	}
 	/* A B-L475E-IOT01A's pins by port and number, PA0 to PH15, through
 	 * hull's build (hw/arm/stm32l4_io.c); `pin PXN` alone says what its
-	 * IDR reads. */
+	 * IDR reads, and in Standby and Shutdown `z` where nothing holds it,
+	 * neither a pull of the PWR's nor anything outside: the last level
+	 * there would pass for an output still held. */
 	if (b != NULL && strcmp(b->name, "b-l475e-iot01a") == 0) {
 		char         said[160];
 		unsigned     port = pin != NULL && strlen(pin) >= 3u ? (unsigned)(toupper((unsigned char)pin[1]) - 'A') : 99u;
 		unsigned long bit = pin != NULL && strlen(pin) >= 3u ? strtoul(pin + 2, &end, 10) : 99u;
 		const char  *at;
+		const char  *floats;
 		int          good;
 
 		if (pin == NULL || (pin[0] != 'P' && pin[0] != 'p') || port > 7u || end == pin + 2 || *end != '\0' ||
 		    bit > 15u ||
 		    (level != NULL && strcmp(level, "0") != 0 && strcmp(level, "1") != 0 && strcmp(level, "off") != 0))
 			return fail(error, HULL_ERR_RUNTIME, "`pin PXN 0`, `pin PXN 1`, or `pin PXN off` for nothing "
-			            "driving it, and `pin PXN` for what it reads; X a port A to H, N 0 to 15: PC13 "
+			            "driving it, and `pin PXN` for what it reads, z in Standby where nothing "
+			            "holds it; X a port A to H, N 0 to 15: PC13 "
 			            "is the blue button");
 		if (level != NULL) {
 			snprintf(command, sizeof command, "{\"execute\":\"qom-set\",\"arguments\":{\"path\":"
@@ -6745,8 +6749,12 @@ static hull_status drive_pin(hull_machine *m, const char *pin, const char *level
 		if (!good || (at = strstr(said, command)) == NULL)
 			return fail(error, HULL_ERR_RUNTIME, "an STM32L4's pins are read on hull's newer build of qemu "
 			            "alone: `make esp-qemu-lora install-esp-qemu` in hull's source");
-		snprintf(told, cap, "P%c%lu=%u\n", 'A' + port, bit,
-		         (unsigned)(strtoul(at + 2, NULL, 16) >> bit & 1u));
+		if ((floats = strchr(said, '|')) != NULL && (floats = strstr(floats, command)) != NULL &&
+		    (strtoul(floats + 2, NULL, 16) >> bit & 1u) != 0u)
+			snprintf(told, cap, "P%c%lu=z\n", 'A' + port, bit);
+		else
+			snprintf(told, cap, "P%c%lu=%u\n", 'A' + port, bit,
+			         (unsigned)(strtoul(at + 2, NULL, 16) >> bit & 1u));
 		return HULL_OK;
 	}
 	if (!is_esp(b) || (strcmp(b->chip, "esp32") != 0 && strcmp(b->chip, "esp32c3") != 0 &&

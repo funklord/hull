@@ -1586,10 +1586,10 @@ index 0000000..2fd064a
 +mv "$dir/h" hw/arm/stm32_loader.h
 diff --git a/hw/arm/stm32_parts.c b/hw/arm/stm32_parts.c
 new file mode 100644
-index 0000000..b01d5df
+index 0000000..f27898b
 --- /dev/null
 +++ b/hw/arm/stm32_parts.c
-@@ -0,0 +1,1373 @@
+@@ -0,0 +1,1444 @@
 +/*
 + * stm32_parts.c -- see hw/arm/stm32_parts.h. From ST's RM0041 (STM32F100),
 + * RM0351 (STM32L4x5) and AN2604's figures for the watchdog.
@@ -1611,6 +1611,7 @@ index 0000000..b01d5df
 +#include "qapi/error.h"
 +#include "hw/arm/stm32_parts.h"
 +#include "hw/arm/stm32_flash.h"
++#include "hw/gpio/stm32l4x5_gpio.h"
 +#include "hw/misc/stm32l4x5_rcc.h"
 +#include "hw/qdev-clock.h"
 +#include "hw/sysbus.h"
@@ -2242,8 +2243,10 @@ index 0000000..b01d5df
 +enum { ISR_ALRAWF = BIT(0), ISR_WUTWF = BIT(2), ISR_INITS = BIT(4), ISR_RSF = BIT(5), ISR_INITF = BIT(6),
 +       ISR_INIT = BIT(7), ISR_ALRAF = BIT(8), ISR_WUTF = BIT(10) };
 +enum { CR_FMT = BIT(6), CR_ALRAE = BIT(8), CR_WUTE = BIT(10), CR_ALRAIE = BIT(12), CR_WUTIE = BIT(14) };
-+enum { PWR_CR1 = 0x00, PWR_CR3 = 0x08, PWR_SR1 = 0x10, PWR_SR2 = 0x14, PWR_SCR = 0x18 };
-+enum { SR1_SBF = BIT(8), SR1_WUFI = BIT(15), CR3_RRS = BIT(8) };
++enum { PWR_CR1 = 0x00, PWR_CR3 = 0x08, PWR_CR4 = 0x0c, PWR_SR1 = 0x10, PWR_SR2 = 0x14, PWR_SCR = 0x18,
++       PWR_PUCRA = 0x20, PWR_PDCRA = 0x24, PWR_PDCRH = 0x5c };
++enum { SR1_WUF = 0x1f, SR1_SBF = BIT(8), SR1_WUFI = BIT(15) };
++enum { CR3_RRS = BIT(8), CR3_APC = BIT(10), CR3_EIWUL = BIT(15) };
 +enum { CR1_LPR = BIT(14), SR2_REGLPS = BIT(8), SR2_REGLPF = BIT(9), SR2_VOSF = BIT(10) };
 +#define CR1_VOS(cr1) extract32((cr1), 9, 2)
 +
@@ -2291,6 +2294,8 @@ index 0000000..b01d5df
 +    uint32_t pwr[0x100 / 4];
 +    int asleep;                 /* 0 awake, else the LPMS it sleeps in */
 +    bool woken_from_standby, woken_from_shutdown;
++    Stm32l4x5GpioState *gpio;   /* ports A to H, whose pads a Standby lets go of */
++    bool wkup_level[5];         /* the WKUP pins' levels last told */
 +
 +    /* The core's voltage range against the clocks: the RCC's and the
 +     * flash's FLASH_ACR as last written, VOSF until when, and each kind of
@@ -2460,6 +2465,60 @@ index 0000000..b01d5df
 +    }
 +}
 +
++/* The pads as PWR has them: let go of while the core is off, and under
++ * CR3's APC each by its pull in PUCR and PDCR, awake too, over its own. */
++static void pads_set(Stm32L4RtcPwr *s)
++{
++    for (unsigned i = 0; i < NUM_GPIOS; i++) {
++        const bool held = s->pwr[PWR_CR3 / 4] & CR3_APC;
++
++        stm32l4x5_gpio_pads(&s->gpio[i], s->asleep != 0, held ? s->pwr[(PWR_PUCRA + 8 * i) / 4] : 0,
++                            held ? s->pwr[(PWR_PDCRA + 8 * i) / 4] : 0);
++    }
++}
++
++/* Out of Standby or Shutdown, by a reset, the RAM the mode does not keep lost. */
++static void power_on_again(Stm32L4RtcPwr *s, const char *by)
++{
++    bool standby = s->asleep == LPMS_STANDBY;
++
++    qemu_log_mask(LOG_UNIMP, "stm32l4: woken from %s by %s\n", standby ? "Standby" : "Shutdown", by);
++    memset(memory_region_get_ram_ptr(s->sram1), 0, memory_region_size(s->sram1));
++    if (!standby || !(s->pwr[PWR_CR3 / 4] & CR3_RRS)) {
++        memset(memory_region_get_ram_ptr(s->sram2), 0, memory_region_size(s->sram2));
++    }
++    s->woken_from_standby = standby;
++    s->woken_from_shutdown = !standby;
++    s->asleep = 0;
++    qemu_system_reset_request(SHUTDOWN_CAUSE_GUEST_RESET);
++}
++
++/* WKUP1 to WKUP5, PA0, PC13, PE6, PA2 and PC5: the edge CR4's WPn
++ * picks, 0 rising and 1 falling, on a pin CR3's EWUPn listens to, sets SR1's
++ * WUFn, awake or not, and ends a Standby or a Shutdown. In a Stop these
++ * pins wake by their EXTI lines alone, as the chip's do. */
++void stm32l4_pwr_pin(unsigned port, unsigned pin, bool level)
++{
++    static const struct { uint8_t port, pin; } wkup[5] = { { 0, 0 }, { 2, 13 }, { 4, 6 }, { 0, 2 }, { 2, 5 } };
++    Stm32L4RtcPwr *s = l4_rtc_pwr;
++
++    for (unsigned n = 0; s != NULL && n < ARRAY_SIZE(wkup); n++) {
++        if (wkup[n].port != port || wkup[n].pin != pin || s->wkup_level[n] == level) {
++            continue;
++        }
++        s->wkup_level[n] = level;
++        if (extract32(s->pwr[PWR_CR3 / 4], n, 1) && level != extract32(s->pwr[PWR_CR4 / 4], n, 1)) {
++            s->pwr[PWR_SR1 / 4] |= BIT(n);
++            if (s->asleep) {
++                char by[] = "WKUP1";
++
++                by[4] += n;
++                power_on_again(s, by);
++            }
++        }
++    }
++}
++
 +static void rtc_event(Stm32L4RtcPwr *s, uint32_t flag, uint32_t enable, qemu_irq irq)
 +{
 +    s->isr |= flag;
@@ -2469,17 +2528,14 @@ index 0000000..b01d5df
 +    stop_end();
 +    qemu_irq_pulse(irq);
 +    if (s->asleep) {
-+        bool standby = s->asleep == LPMS_STANDBY;
-+
-+        qemu_log_mask(LOG_UNIMP, "stm32l4: woken from %s by the RTC\n", standby ? "Standby" : "Shutdown");
-+        memset(memory_region_get_ram_ptr(s->sram1), 0, memory_region_size(s->sram1));
-+        if (!standby || !(s->pwr[PWR_CR3 / 4] & CR3_RRS)) {
-+            memset(memory_region_get_ram_ptr(s->sram2), 0, memory_region_size(s->sram2));
++        if (!(s->pwr[PWR_CR3 / 4] & CR3_EIWUL)) {
++            qemu_log_mask(LOG_GUEST_ERROR, "stm32l4: the RTC's event wakes nothing, PWR_CR3's EIWUL being clear\n");
++            return;
 +        }
-+        s->woken_from_standby = standby;
-+        s->woken_from_shutdown = !standby;
-+        s->asleep = 0;
-+        qemu_system_reset_request(SHUTDOWN_CAUSE_GUEST_RESET);
++        if (s->asleep == LPMS_STANDBY) {
++            s->pwr[PWR_SR1 / 4] |= SR1_WUFI;
++        }
++        power_on_again(s, "the RTC");
 +    }
 +}
 +
@@ -2803,7 +2859,7 @@ index 0000000..b01d5df
 +    Stm32L4RtcPwr *s = opaque;
 +
 +    if (at == PWR_SCR) {
-+        s->pwr[PWR_SR1 / 4] &= ~(value & 0x1f) & ~((value & SR1_SBF) ? SR1_SBF : 0);
++        s->pwr[PWR_SR1 / 4] &= ~(value & SR1_WUF) & ~((value & SR1_SBF) ? SR1_SBF : 0);
 +        return;
 +    }
 +    if (at == PWR_SR1 || at == PWR_SR2 || at >= sizeof s->pwr) {
@@ -2830,6 +2886,9 @@ index 0000000..b01d5df
 +        return;
 +    }
 +    s->pwr[at / 4] = value;
++    if (at == PWR_CR3 || (at >= PWR_PUCRA && at <= PWR_PDCRH)) {
++        pads_set(s);
++    }
 +}
 +
 +static const MemoryRegionOps pwr_ops = {
@@ -2840,7 +2899,8 @@ index 0000000..b01d5df
 +
 +/* WFI under SCR's SLEEPDEEP: Stop 0, 1 and 2 are a WFI that an interrupt
 + * ends, the RTC's included; Standby and Shutdown power the core off, until
-+ * the RTC wakes the chip by a reset. */
++ * the RTC or a WKUP pin wakes the chip by a reset, at once where a pin's
++ * flag stands already. */
 +static bool l4_deep_sleep(CPUState *cs)
 +{
 +    Stm32L4RtcPwr *s = l4_rtc_pwr;
@@ -2852,6 +2912,10 @@ index 0000000..b01d5df
 +    }
 +    s->asleep = MIN(lpms, 4u);
 +    qemu_log_mask(LOG_UNIMP, "stm32l4: into %s\n", s->asleep == LPMS_STANDBY ? "Standby" : "Shutdown");
++    pads_set(s);
++    if (s->asleep && (s->pwr[PWR_SR1 / 4] & SR1_WUF)) {
++        power_on_again(s, "a WKUP pin's flag, not cleared");
++    }
 +    return true;
 +}
 +
@@ -2860,13 +2924,18 @@ index 0000000..b01d5df
 +    Stm32L4RtcPwr *s = STM32L4_RTC_PWR(obj);
 +
 +    /* The core domain's alone: the RTC and its registers are the backup
-+     * domain's, which a reset keeps. */
-+    memset(s->pwr, 0, sizeof s->pwr);
++     * domain's, which a reset keeps. And the end of a Standby resets only
++     * CR1 and CR2 of PWR's (RM0351 5.4). */
++    if (s->woken_from_standby) {
++        s->pwr[0x04 / 4] = 0;
++    } else {
++        memset(s->pwr, 0, sizeof s->pwr);
++        s->pwr[PWR_CR3 / 4] = CR3_EIWUL; /* the internal wake-up line on */
++    }
 +    s->pwr[PWR_CR1 / 4] = 0x200;        /* VOS range 1 */
 +    s->vos_settled_ns = 0;
 +    s->flash_acr = 0x600;               /* the flash's own reset value */
 +    memset(s->breach_now, 0, sizeof s->breach_now);
-+    s->pwr[PWR_CR3 / 4] = BIT(15);      /* EIWUL: the internal wake-up line on */
 +    s->asleep = 0;
 +    s->wpr_step = 0;
 +    stopped = systick_held = false;
@@ -2878,12 +2947,13 @@ index 0000000..b01d5df
 +    Stm32L4RtcPwr *s = STM32L4_RTC_PWR(obj);
 +
 +    if (s->woken_from_standby) {
-+        s->pwr[PWR_SR1 / 4] |= SR1_SBF | SR1_WUFI;
++        s->pwr[PWR_SR1 / 4] |= SR1_SBF;
 +    }
 +    if (s->woken_from_shutdown && s->csr != NULL) {
 +        *s->csr |= BIT(27);             /* BORRSTF: a shutdown's end is a brown-out reset's */
 +    }
 +    s->woken_from_standby = s->woken_from_shutdown = false;
++    pads_set(s);
 +}
 +
 +static void rtc_pwr_class_init(ObjectClass *klass, void *data)
@@ -2895,7 +2965,7 @@ index 0000000..b01d5df
 +
 +void stm32l4_rtc_pwr_create(Object *soc, MemoryRegion *system, qemu_irq alarm, qemu_irq wakeup,
 +                            MemoryRegion *sram1, MemoryRegion *sram2, Stm32l4x5RccState *rcc,
-+                            SysTickState *systick)
++                            SysTickState *systick, Stm32l4x5GpioState *gpio)
 +{
 +    DeviceState *dev = qdev_new(TYPE_STM32L4_RTC_PWR);
 +    Stm32L4RtcPwr *s = STM32L4_RTC_PWR(dev);
@@ -2909,6 +2979,7 @@ index 0000000..b01d5df
 +    s->sram1 = sram1;
 +    s->sram2 = sram2;
 +    s->csr = csr;
++    s->gpio = gpio;
 +    /* At power-on: the prescalers' 127 and 255 a second of the LSE's 32768
 +     * Hz, and the calendar at qemu's own date, as -rtc base gives it (the
 +     * host's by default), as its PL031 and mc146818 start -- a backup domain
@@ -3714,10 +3785,10 @@ index 0000000..bdf9157
 +}
 diff --git a/hw/arm/stm32l4_io.c b/hw/arm/stm32l4_io.c
 new file mode 100644
-index 0000000..84af940
+index 0000000..2cb61b6
 --- /dev/null
 +++ b/hw/arm/stm32l4_io.c
-@@ -0,0 +1,478 @@
+@@ -0,0 +1,489 @@
 +/*
 + * stm32l4_io.c -- see hw/arm/stm32_parts.h. The STM32L4x5's pins as the
 + * timers' encoder inputs (RM0351 31.3.17, 30.3.22 for TIM1), the pins driven
@@ -3818,6 +3889,7 @@ index 0000000..84af940
 +    Stm32l4Io *s = opaque;
 +    const unsigned port = g - s->gpio;
 +
++    stm32l4_pwr_pin(port, pin, level);
 +    for (unsigned k = 0; k < ARRAY_SIZE(timer_pins); k++) {
 +        if (timer_pins[k].port == port && timer_pins[k].pin == pin && pin_on(s, k)) {
 +            stm32_timer_input(s->timer[timer_pins[k].timer], timer_pins[k].channel, level,
@@ -3866,20 +3938,29 @@ index 0000000..84af940
 +        object_property_set_uint(OBJECT(g), "disconnected-pins", BIT(pin), errp);
 +        return;
 +    }
-+    if (extract32(g->moder, 2 * pin, 2) == 1 && !extract32(g->otyper, pin, 1)) {
++    if (!g->pads_off && extract32(g->moder, 2 * pin, 2) == 1 && !extract32(g->otyper, pin, 1)) {
 +        error_setg(errp, "P%c%u is an output the chip drives push-pull", 'A' + port, pin);
 +        return;
 +    }
 +    qemu_set_irq(qdev_get_gpio_in(DEVICE(g), pin), equals[1] == '1');
 +}
 +
-+/* Each port's IDR: "A=2000 B=0000 ...". */
++/* Each port's IDR: "A=2000 B=0000 ...", and in Standby and Shutdown a bar
++ * and each port's pins that nothing holds, "| A=fffe ...". */
 +static char *pins_get(Object *obj, Error **errp)
 +{
 +    GString *out = g_string_new("");
 +
 +    for (unsigned i = 0; i < NUM_GPIOS; i++) {
 +        g_string_append_printf(out, "%s%c=%04x", i ? " " : "", 'A' + i, l4_io->gpio[i].idr & 0xffff);
++    }
++    for (unsigned i = 0; i < NUM_GPIOS && l4_io->gpio[0].pads_off; i++) {
++        unsigned floats = 0;
++
++        for (unsigned pin = 0; pin < GPIO_NUM_PINS; pin++) {
++            floats |= stm32l4x5_gpio_floats(&l4_io->gpio[i], pin) << pin;
++        }
++        g_string_append_printf(out, "%s%c=%04x", i ? " " : "| ", 'A' + i, floats);
 +    }
 +    return g_string_free(out, false);
 +}
@@ -4182,7 +4263,8 @@ index 0000000..84af940
 +    object_property_set_description(soc, "drive", "PXN=0, =1 or = for nothing driving it: a pin as "
 +                                    "something outside the chip drives it");
 +    object_property_add_str(soc, "pins", pins_get, NULL);
-+    object_property_set_description(soc, "pins", "each port's IDR, A=hex to H=hex");
++    object_property_set_description(soc, "pins", "each port's IDR, A=hex to H=hex; in Standby "
++                                    "and Shutdown a bar and the pins that nothing holds");
 +    object_property_add_str(soc, "mco", mco_get, NULL);
 +    object_property_set_description(soc, "mco", "the clock output: Hz, MCOSEL's source, PA8 af0 or not-af0");
 +    object_property_add_str(soc, "adc", NULL, adc_set);
@@ -4197,7 +4279,7 @@ index 0000000..84af940
 +
 +DEFINE_TYPES(io_info)
 diff --git a/hw/arm/stm32l4x5_soc.c b/hw/arm/stm32l4x5_soc.c
-index 16e3505..9b49820 100644
+index 16e3505..98681ca 100644
 --- a/hw/arm/stm32l4x5_soc.c
 +++ b/hw/arm/stm32l4x5_soc.c
 @@ -28,12 +28,14 @@
@@ -4294,7 +4376,7 @@ index 16e3505..9b49820 100644
 +    /* The RTC's alarm and wake-up on EXTI lines 18 and 20, PWR beside it. */
 +    stm32l4_rtc_pwr_create(OBJECT(dev_soc), system_memory, qdev_get_gpio_in(DEVICE(&s->exti), 18),
 +                           qdev_get_gpio_in(DEVICE(&s->exti), 20), &s->sram1, &s->sram2, &s->rcc,
-+                           &s->armv7m.systick[M_REG_NS]);
++                           &s->armv7m.systick[M_REG_NS], s->gpio);
      create_unimplemented_device("WWDG",      0x40002C00, 0x400);
 -    create_unimplemented_device("IWDG",      0x40003000, 0x400);
      /* RESERVED:    0x40001800, 0x400 */
@@ -8315,10 +8397,65 @@ index 5e25782..7b7c67a 100644
  
  static Property esp32_gpio_properties[] = {
 diff --git a/hw/gpio/stm32l4x5_gpio.c b/hw/gpio/stm32l4x5_gpio.c
-index 30d8d6c..f7d7bb1 100644
+index 30d8d6c..e10140f 100644
 --- a/hw/gpio/stm32l4x5_gpio.c
 +++ b/hw/gpio/stm32l4x5_gpio.c
-@@ -191,6 +191,9 @@ static void update_gpio_idr(Stm32l4x5GpioState *s)
+@@ -48,17 +48,23 @@ static void update_gpio_idr(Stm32l4x5GpioState *s);
+ 
+ static bool is_pull_up(Stm32l4x5GpioState *s, unsigned pin)
+ {
+-    return extract32(s->pupdr, 2 * pin, 2) == 1;
++    if ((s->hold_up | s->hold_down) & (1 << pin)) {
++        return !(s->hold_down & (1 << pin));
++    }
++    return !s->pads_off && extract32(s->pupdr, 2 * pin, 2) == 1;
+ }
+ 
+ static bool is_pull_down(Stm32l4x5GpioState *s, unsigned pin)
+ {
+-    return extract32(s->pupdr, 2 * pin, 2) == 2;
++    if ((s->hold_up | s->hold_down) & (1 << pin)) {
++        return s->hold_down & (1 << pin);
++    }
++    return !s->pads_off && extract32(s->pupdr, 2 * pin, 2) == 2;
+ }
+ 
+ static bool is_output(Stm32l4x5GpioState *s, unsigned pin)
+ {
+-    return extract32(s->moder, 2 * pin, 2) == 1;
++    return !s->pads_off && extract32(s->moder, 2 * pin, 2) == 1;
+ }
+ 
+ static bool is_open_drain(Stm32l4x5GpioState *s, unsigned pin)
+@@ -86,11 +92,25 @@ static void stm32l4x5_gpio_reset_hold(Object *obj, ResetType type)
+     s->afrh = 0x00000000;
+     s->ascr = 0x00000000;
+ 
+-    s->disconnected_pins = 0xFFFF;
+-    s->pins_connected_high = 0x0000;
++    /* What drives a pin from outside is no part of the chip's reset. */
+     update_gpio_idr(s);
+ }
+ 
++void stm32l4x5_gpio_pads(Stm32l4x5GpioState *s, bool off, uint16_t up, uint16_t down)
++{
++    if (s->pads_off != off || s->hold_up != up || s->hold_down != down) {
++        s->pads_off = off;
++        s->hold_up = up;
++        s->hold_down = down;
++        update_gpio_idr(s);
++    }
++}
++
++bool stm32l4x5_gpio_floats(const Stm32l4x5GpioState *s, unsigned pin)
++{
++    return s->pads_off && (s->disconnected_pins & ~(s->hold_up | s->hold_down) & (1 << pin));
++}
++
+ static void stm32l4x5_gpio_set(void *opaque, int line, int level)
+ {
+     Stm32l4x5GpioState *s = opaque;
+@@ -191,6 +211,9 @@ static void update_gpio_idr(Stm32l4x5GpioState *s)
              } else if (new_pin_state < old_pin_state) {
                  qemu_irq_lower(s->pin[i]);
              }
@@ -8328,6 +8465,14 @@ index 30d8d6c..f7d7bb1 100644
          }
      }
  }
+@@ -408,6 +431,7 @@ static void stm32l4x5_gpio_init(Object *obj)
+     qdev_init_gpio_in(DEVICE(obj), stm32l4x5_gpio_set, GPIO_NUM_PINS);
+ 
+     s->clk = qdev_init_clock_in(DEVICE(s), "clk", NULL, s, 0);
++    s->disconnected_pins = 0xFFFF;
+ 
+     object_property_add(obj, "disconnected-pins", "uint16",
+                         disconnected_pins_get, disconnected_pins_set,
 diff --git a/hw/i2c/esp_i2c_v2.c b/hw/i2c/esp_i2c_v2.c
 new file mode 100644
 index 0000000..e76982a
@@ -33566,10 +33711,10 @@ index 0000000..4a26eb3
 +void stm32_flash_create(MemoryRegion *system, uint32_t size, bool l4, qemu_irq irq, qemu_irq nmi);
 diff --git a/include/hw/arm/stm32_parts.h b/include/hw/arm/stm32_parts.h
 new file mode 100644
-index 0000000..355cf46
+index 0000000..20d1035
 --- /dev/null
 +++ b/include/hw/arm/stm32_parts.h
-@@ -0,0 +1,75 @@
+@@ -0,0 +1,79 @@
 +/*
 + * stm32_parts.h -- what qemu's STM32F100 and STM32L4x5 leave out and a
 + * firmware waits for, for hull: the general and basic timers, the independent
@@ -33622,7 +33767,8 @@ index 0000000..355cf46
 + * system reset as the backup domain keeps them; and the low-power modes,
 + * Stop 0 to 2 a WFI that an interrupt ends, the timers and `systick` standing
 + * still meanwhile as their clocks do, Standby and Shutdown the core
-+ * off until the RTC wakes it by a reset, `sram1` lost and `sram2` unless
++ * off until the RTC or an edge on a WKUP pin wakes it by a reset, the pads
++ * of `gpio` let go of but for PWR_PUCR's and PWR_PDCR's pulls under APC, `sram1` lost and `sram2` unless
 + * kept, a shutdown's end a brown-out reset's in `rcc`'s CSR. And the core's
 + * voltage range, PWR_CR1's VOS with SR2's VOSF while the regulator settles,
 + * judged against `rcc`'s clocks and FLASH_ACR's wait states at each write to
@@ -33630,9 +33776,12 @@ index 0000000..355cf46
 + * guest error, logged once a kind, and on `soc` the property "pwr" says the
 + * range and every breach seen. */
 +struct Stm32l4x5RccState;
++struct Stm32l4x5GpioState;
 +void stm32l4_rtc_pwr_create(Object *soc, MemoryRegion *system, qemu_irq alarm, qemu_irq wakeup,
 +                            MemoryRegion *sram1, MemoryRegion *sram2, struct Stm32l4x5RccState *rcc,
-+                            SysTickState *systick);
++                            SysTickState *systick, struct Stm32l4x5GpioState *gpio);
++/* Pin `pin` of port `port` (A = 0) is at `level` now, for PWR's WKUP pins. */
++void stm32l4_pwr_pin(unsigned port, unsigned pin, bool level);
 +
 +/* The L4's (hw/arm/stm32l4_io.c): the pins of `gpio`, ports A to H, as the
 + * inputs of `timer`, TIM1 to TIM5 at 0 to 4, in an encoder mode; on `soc`
@@ -34068,10 +34217,10 @@ index 39d8733..1b23c6f 100644
      SysBusDeviceClass parent_class;
  } Esp32GpioClass;
 diff --git a/include/hw/gpio/stm32l4x5_gpio.h b/include/hw/gpio/stm32l4x5_gpio.h
-index 878bd19..eddfeab 100644
+index 878bd19..153c072 100644
 --- a/include/hw/gpio/stm32l4x5_gpio.h
 +++ b/include/hw/gpio/stm32l4x5_gpio.h
-@@ -66,6 +66,11 @@ struct Stm32l4x5GpioState {
+@@ -66,6 +66,24 @@ struct Stm32l4x5GpioState {
      char *name;
      Clock *clk;
      qemu_irq pin[GPIO_NUM_PINS];
@@ -34080,8 +34229,21 @@ index 878bd19..eddfeab 100644
 +     * timers' inputs, hw/arm/stm32l4_io.c); NULL for nothing. */
 +    void (*watch)(void *opaque, Stm32l4x5GpioState *s, unsigned pin, bool level);
 +    void *watch_opaque;
++
++    /* What the PWR sets (hull's, hw/arm/stm32_parts.c): the pads let go
++     * of in Standby and Shutdown, the port's own output and pulls off
++     * them, and the pulls PWR_PUCR and PWR_PDCR hold them by. */
++    bool pads_off;
++    uint16_t hold_up, hold_down;
  };
  
++/* The pads let go or taken back, and the pulls held on them, down where a
++ * pin has both. */
++void stm32l4x5_gpio_pads(Stm32l4x5GpioState *s, bool off, uint16_t up, uint16_t down);
++/* Whether nothing holds `pin` in a port let go of: neither a held pull nor
++ * anything outside. Its IDR is then only what it last was. */
++bool stm32l4x5_gpio_floats(const Stm32l4x5GpioState *s, unsigned pin);
++
  #endif
 diff --git a/include/hw/i2c/esp_i2c_v2.h b/include/hw/i2c/esp_i2c_v2.h
 new file mode 100644
