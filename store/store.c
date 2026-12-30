@@ -3499,7 +3499,9 @@ int hull_store_composefs_image(hull_store *store, const char *name, int create, 
 	char hex[65];
 	char dir[4200];
 	char temporary[4300];
+	int  held;
 	int  fd;
+	int  result = -1;
 
 	flock(store->lock, LOCK_SH);
 	if (name_manifest(store, name, hex, why, cap) != 0) {
@@ -3517,28 +3519,28 @@ int hull_store_composefs_image(hull_store *store, const char *name, int create, 
 		return 0;
 	if (mkdir(dir, 0755) != 0 && errno != EEXIST)
 		return say(why, cap, dir, strerror(errno));
-	/* Beside it and renamed in, so it is whole or absent; another run
-	 * making it meanwhile makes the same bytes. */
-	snprintf(temporary, sizeof temporary, "%s/.%s.XXXXXX", dir, hex);
-	if ((fd = mkstemp(temporary)) < 0)
-		return say(why, cap, temporary, strerror(errno));
-	why[0] = '\0';
-	if (hull_store_composefs(store, name, fd, why, cap) != 0 || fchmod(fd, 0644) != 0) {
-		int saved = errno;
-
-		close(fd);
-		unlink(temporary);
-		if (why[0] == '\0')
-			say(why, cap, path, strerror(saved));
+	/* Made in tmp/ and renamed in, so it is whole or absent; another run
+	 * making it meanwhile makes the same bytes. The lock is held until it
+	 * is in its place, tmp/ being gc's to empty. */
+	if ((held = hull_store_hold(store, why, cap)) < 0)
+		return -1;
+	snprintf(temporary, sizeof temporary, "%s/tmp/image-XXXXXX", store->root);
+	if ((fd = mkostemp(temporary, O_CLOEXEC)) < 0) {
+		say(why, cap, temporary, strerror(errno));
+		close(held);
 		return -1;
 	}
-	if (close(fd) != 0 || rename(temporary, path) != 0) {
-		int saved = errno;
-
+	why[0] = '\0';
+	if (hull_store_composefs(store, name, fd, why, cap) == 0 && fchmod(fd, 0644) == 0 &&
+	    rename(temporary, path) == 0)
+		result = 0;
+	else if (why[0] == '\0')
+		say(why, cap, path, strerror(errno));
+	close(fd);
+	if (result != 0)
 		unlink(temporary);
-		return say(why, cap, path, strerror(saved));
-	}
-	return 0;
+	close(held);
+	return result;
 }
 
 int hull_store_layer(hull_store *store, const char *name,
@@ -3846,6 +3848,23 @@ static int set_has(const hex_set *set, const char *hex)
 	       bsearch(hex, set->items, set->count, sizeof set->items[0], hex_order) != NULL;
 }
 
+/* The checkout `hex` in the open directory `dir` removed: into tmp/ first
+ * and there taken apart, since one that is there is taken for the whole
+ * tree, and a gc may end half way. 0, or -1. */
+static int take_checkout(hull_store *store, int dir, const char *hex)
+{
+	char path[4400];
+
+	snprintf(path, sizeof path, "%s/tmp/gc-%.64s", store->root, hex);
+	hull_store_remove_tree(AT_FDCWD, path);
+	/* A directory its owner may not write does not change its parent. */
+	if (renameat(dir, hex, AT_FDCWD, path) != 0 &&
+	    (errno != EACCES || fchmodat(dir, hex, 0700, 0) != 0 ||
+	     renameat(dir, hex, AT_FDCWD, path) != 0))
+		return -1;
+	return hull_store_remove_tree(AT_FDCWD, path);
+}
+
 int hull_store_gc(hull_store *store, uint64_t *manifests, uint64_t *objects,
                   uint64_t *checkouts, char *why, size_t cap)
 {
@@ -3933,7 +3952,7 @@ int hull_store_gc(hull_store *store, uint64_t *manifests, uint64_t *objects,
 	if ((dir = opendir(path)) != NULL) {
 		while ((entry = readdir(dir)) != NULL)
 			if (strlen(entry->d_name) == 64u && !set_has(&kept_manifests, entry->d_name) &&
-			    hull_store_remove_tree(dirfd(dir), entry->d_name) == 0)
+			    take_checkout(store, dirfd(dir), entry->d_name) == 0)
 				(*checkouts)++;
 		closedir(dir);
 	}
@@ -3949,6 +3968,11 @@ int hull_store_gc(hull_store *store, uint64_t *manifests, uint64_t *objects,
 		while ((entry = readdir(dir)) != NULL) {
 			char hex[65];
 
+			/* One half made by a hull before 0.90-072, which made it here. */
+			if (entry->d_name[0] == '.' && strlen(entry->d_name) == 72u) {
+				unlinkat(dirfd(dir), entry->d_name, 0);
+				continue;
+			}
 			if (strlen(entry->d_name) < 66u || entry->d_name[64] != '.' ||
 			    strspn(entry->d_name, "0123456789abcdef") != 64u)
 				continue;

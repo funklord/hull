@@ -262,6 +262,38 @@ chmod 755 "$store/refs/locked"
 rm -rf "${root:?}/named-out"
 expect 0 '' "$hull" materialize locked/app "$root/named-out"
 
+# A gc ended half way through a checkout leaves none that is not whole,
+# which the next run would take for the tree; and it takes what a hull
+# ended left of an image it was making.
+if command -v strace > /dev/null 2>&1; then
+	hex=$(printf '%064d' 7)
+	mkdir -p "$store/checkouts/sha256/$hex/d"
+	: > "$store/checkouts/sha256/$hex/d/one"
+	: > "$store/checkouts/sha256/$hex/d/two"
+	: > "$store/checkouts/sha256/$hex/three"
+	expect 0 '' "$hull" gc
+	check "gc took a checkout no ref reaches" [ ! -e "$store/checkouts/sha256/$hex" ]
+	for at in 1 2 3 4 5; do
+		mkdir -p "$store/checkouts/sha256/$hex/d"
+		for f in d/one d/two three; do
+			: > "$store/checkouts/sha256/$hex/$f"
+		done
+		(timeout 120 strace -o "$root/strace" -e trace=unlinkat -e inject=unlinkat:signal=KILL:when=$at \
+			"$hull" gc) > /dev/null 2>&1
+		cases=$((cases + 1))
+		[ ! -e "$store/checkouts/sha256/$hex" ] ||
+			[ "$(find "$store/checkouts/sha256/$hex" -type f | wc -l)" = 3 ] ||
+			fail "a gc killed at its removal $at left part of a checkout" \
+				"$(find "$store/checkouts/sha256/$hex")"
+	done
+else
+	printf 'store faults: a gc ended half way not tried: no strace\n'
+fi
+mkdir -p "$store/mounts"
+: > "$store/mounts/.$(printf '%064d' 7).AbCdEf"
+expect 0 '' "$hull" gc
+check "gc took an image half made" [ -z "$(ls -A "$store/mounts")" ]
+
 # --- its own end ---------------------------------------------------------------
 
 stop_servers
