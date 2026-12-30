@@ -310,7 +310,7 @@ BOARD_LINKIT := $(if $(BOARD_ARM),$(BUILD_DIR)/test/board-fw/initrd_mt7628.elf)
 # `make esp-qemu-lora`, which fetches its source at the release hull pins.
 BOARD_XTENSA_CC  ?= xtensa-esp32-elf-gcc
 BOARD_XTENSA_BIN  = $(patsubst %-gcc,%,$(BOARD_XTENSA_CC))
-BOARD_LORA := $(if $(shell command -v $(BOARD_XTENSA_CC) 2>/dev/null),$(foreach r,first second once s3 v3,$(BUILD_DIR)/test/board-fw/lora-$(r).flash) $(foreach r,first second once v3-right v3-wrong,$(BUILD_DIR)/test/board-fw/fsk-$(r).flash) $(foreach r,first second,$(BUILD_DIR)/test/board-fw/ook-$(r).flash) $(BUILD_DIR)/test/board-fw/usb-s3.flash $(foreach r,sender listener,$(BUILD_DIR)/test/board-fw/nrf24-$(r).flash) $(foreach r,first second,$(BUILD_DIR)/test/board-fw/cc1101-$(r).flash) $(BUILD_DIR)/test/board-fw/fsk-cc-second.flash)
+BOARD_LORA := $(if $(shell command -v $(BOARD_XTENSA_CC) 2>/dev/null),$(foreach r,first second once slow-first slow-once s3 v3,$(BUILD_DIR)/test/board-fw/lora-$(r).flash) $(foreach r,first second once v3-right v3-wrong,$(BUILD_DIR)/test/board-fw/fsk-$(r).flash) $(foreach r,first second,$(BUILD_DIR)/test/board-fw/ook-$(r).flash) $(BUILD_DIR)/test/board-fw/usb-s3.flash $(foreach r,sender listener,$(BUILD_DIR)/test/board-fw/nrf24-$(r).flash) $(foreach r,first second,$(BUILD_DIR)/test/board-fw/cc1101-$(r).flash) $(BUILD_DIR)/test/board-fw/fsk-cc-second.flash)
 BOARD_XTENSA_S3_CC = $(subst esp32-elf,esp32s3-elf,$(BOARD_XTENSA_CC))
 BOARD_XTENSA_S3    = $(subst -gcc,,$(BOARD_XTENSA_S3_CC))
 ESP_QEMU_TAG    = esp-develop-9.2.2-20261109
@@ -2544,13 +2544,16 @@ $(BUILD_DIR)/test/board-fw/fsk-v3-%.flash: test/board/lora_sx1262.c test/board/e
 
 # Built once, the other answers only the first packet it hears, so that two
 # answering one ping at once collide (section 8.2) and do not answer each
-# other.
+# other; and at SF12, a pong 1.8 s on the air and not 72 ms, so that two
+# begun as far apart as a busy host has them still overlap.
 $(BUILD_DIR)/test/board-fw/lora-first.flash $(BUILD_DIR)/test/board-fw/lora-second.flash \
+$(BUILD_DIR)/test/board-fw/lora-slow-first.flash $(BUILD_DIR)/test/board-fw/lora-slow-once.flash \
 $(BUILD_DIR)/test/board-fw/lora-once.flash: \
 $(BUILD_DIR)/test/board-fw/lora-%.flash: test/board/lora_esp32.c test/board/esp32_ram.ld test/board/esp_image.py
 	@mkdir -p '$(@D)'
 	$(BOARD_XTENSA_CC) -Os -Wall -Wextra -ffreestanding -nostdlib -nostartfiles -fno-builtin \
-		$(if $(filter first,$*),-DFIRST,-DIRQ) $(if $(filter once,$*),-DONCE) -T test/board/esp32_ram.ld \
+		$(if $(filter %first,$*),-DFIRST,-DIRQ) $(if $(filter %once,$*),-DONCE) $(if $(filter slow-%,$*),-DSLOW) \
+		-T test/board/esp32_ram.ld \
 		-o $(@D)/lora-$*.elf $<
 	$(BOARD_XTENSA_BIN)-objcopy -O binary -j .text $(@D)/lora-$*.elf $(@D)/lora-$*.text
 	$(BOARD_XTENSA_BIN)-objcopy -O binary -j .data $(@D)/lora-$*.elf $(@D)/lora-$*.data

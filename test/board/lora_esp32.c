@@ -272,7 +272,12 @@ void start(void)
 	radio_write(0x0e, 0x80);
 	radio_write(0x0f, 0x00);
 	radio_write(0x1d, 0x72);                   /* 125 kHz, 4/5, explicit */
+#ifdef SLOW
+	radio_write(0x1e, 0xc4);                   /* SF12, CRC */
+	radio_write(0x26, 0x08);                   /* LowDataRateOptimize, which it needs */
+#else
 	radio_write(0x1e, 0x74);                   /* SF7, CRC */
+#endif
 	radio_write(0x40, 0x00);
 	radio_write(0x01, 0x85);
 #endif
@@ -335,7 +340,7 @@ void start(void)
 		if (answered)
 			continue;
 		answered = 1;
-		send("pong, from one that answers once");   /* 32 bytes, 72 ms on air */
+		send("pong, from one that answers once");   /* 32 bytes, 72 ms on air; SLOW 1.8 s */
 		continue;
 #endif
 #ifdef FSK
