@@ -1088,6 +1088,55 @@ int main(int argc, char **argv)
 		check(QFile::exists(restored), "a restore is not ended half way by closing the window on it");
 	}
 
+	/* A key held as a VNC screen loses the keyboard -- Alt, of the Alt+Tab
+	 * that leaves it -- let go of in the guest, which has no other way to
+	 * know. */
+	{
+		struct sockaddr_in at;
+		socklen_t          length = sizeof at;
+		const int          server = socket(AF_INET, SOCK_STREAM | SOCK_CLOEXEC, 0);
+
+		memset(&at, 0, sizeof at);
+		at.sin_family = AF_INET;
+		at.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+		check(server >= 0 && bind(server, reinterpret_cast<struct sockaddr *>(&at), sizeof at) == 0 &&
+		          listen(server, 1) == 0 &&
+		          getsockname(server, reinterpret_cast<struct sockaddr *>(&at), &length) == 0,
+		      "a port for a VNC server");
+		vnc_view   view(QStringLiteral("127.0.0.1"), ntohs(at.sin_port));
+		QString    why;
+		QByteArray got;
+		const bool opened = view.open(&why);
+		const int  peer = opened ? accept(server, nullptr, nullptr) : -1;
+		/* Its version, no password, the result, a 64x48 screen of no name. */
+		const QByteArray hello = QByteArrayLiteral("RFB 003.008\n\x01\x01") + QByteArray(4, '\0') +
+		                         QByteArrayLiteral("\x00\x40\x00\x30") + QByteArray(20, '\0');
+		QElapsedTimer waited;
+
+		check(peer >= 0 && send(peer, hello.constData(), size_t(hello.size()), MSG_NOSIGNAL) == hello.size(),
+		      "a screen by VNC opens", why);
+		waited.start();
+		while (view.frame_size().isEmpty() && waited.elapsed() < 5000)
+			QApplication::processEvents(QEventLoop::AllEvents, 50);
+		QKeyEvent   alt(QEvent::KeyPress, Qt::Key_Alt, Qt::NoModifier, 64u, 0u, 0u);
+		QFocusEvent left(QEvent::FocusOut, Qt::ActiveWindowFocusReason);
+
+		QApplication::sendEvent(&view, &alt);
+		QApplication::sendEvent(&view, &left);
+		if (peer >= 0) {
+			char    bytes[4096];
+			ssize_t n;
+
+			while ((n = recv(peer, bytes, sizeof bytes, MSG_DONTWAIT)) > 0)
+				got.append(bytes, n);
+			close(peer);
+		}
+		close(server);
+		check(got.contains(QByteArrayLiteral("\x04\x01\x00\x00\x00\x00\xff\xe9")), "Alt pressed is the guest's");
+		check(got.endsWith(QByteArrayLiteral("\x04\x00\x00\x00\x00\x00\xff\xe9")),
+		      "and let go of as the screen loses the keyboard", QString::fromLatin1(got.right(16).toHex()));
+	}
+
 	std::printf("settings_test: %d cases, %d failed\n", cases, failures);
 	return failures == 0 ? 0 : 1;
 }

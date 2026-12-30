@@ -38,6 +38,7 @@ protected:
 	void wheelEvent(QWheelEvent *event) override;
 	void keyPressEvent(QKeyEvent *event) override;
 	void keyReleaseEvent(QKeyEvent *event) override;
+	void focusOutEvent(QFocusEvent *event) override;
 	bool focusNextPrevChild(bool next) override;
 	bool event(QEvent *event) override;
 
@@ -53,6 +54,7 @@ private:
 	QPoint on_screen(QPoint at) const;
 	void   pointer(QPoint at, Qt::MouseButtons buttons, quint8 extra = 0u);
 	void   key(QKeyEvent *event, bool down);
+	void   send_key(quint32 sym, bool down);
 
 	QString          address;
 	quint16          port;

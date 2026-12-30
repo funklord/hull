@@ -674,8 +674,23 @@ void screen_window::key(QKeyEvent *event, bool down)
 	code = event->nativeScanCode() > 8u ? qemu_key(event->nativeScanCode() - 8u) : 0u;
 	if (link == nullptr || code == 0u)
 		return;
+	if (down)
+		keys_down.insert(code);
+	else
+		keys_down.remove(code);
 	g_dbus_proxy_call(link->keyboard, down ? "Press" : "Release", g_variant_new("(u)", code),
 	                  G_DBUS_CALL_FLAGS_NONE, -1, link->cancel, nullptr, nullptr);
+}
+
+/* The keys still down let go of in the guest, as the keyboard goes: their
+ * releases come to whatever has it next, and Alt+Tab away left Alt down. */
+void screen_window::release_keys()
+{
+	for (const unsigned code : std::as_const(keys_down))
+		if (link != nullptr && link->keyboard != nullptr)
+			g_dbus_proxy_call(link->keyboard, "Release", g_variant_new("(u)", code),
+			                  G_DBUS_CALL_FLAGS_NONE, -1, link->cancel, nullptr, nullptr);
+	keys_down.clear();
 }
 
 /* While its keys are the guest's, the manager's shortcuts are not
@@ -831,6 +846,7 @@ void screen_window::capture()
 
 void screen_window::release()
 {
+	release_keys();
 	if (!captured)
 		return;
 	releaseKeyboard();

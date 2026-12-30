@@ -20,6 +20,7 @@
 
 #include <QCursor>
 #include <QImage>
+#include <QSet>
 #include <QWidget>
 
 #include <functional>
@@ -79,6 +80,7 @@ private:
 	QRect shown() const;
 	QSize source_size() const;
 	void  key(QKeyEvent *event, bool down);
+	void  release_keys();
 	void  button(QMouseEvent *event, bool down);
 	void  tell_size();
 
@@ -92,6 +94,7 @@ private:
 	bool         cursor_on = true;
 	dmabuf_view *view = nullptr;     /* a 3D machine's frames, or null */
 	QTimer      *resized = nullptr;  /* the size told once it settles */
+	QSet<unsigned> keys_down;        /* pressed in the guest, by qemu's codes */
 	bool         captured = false;   /* the keyboard, and a relative mouse, grabbed */
 	bool         relative = false;   /* the mouse grabbed too, moved by deltas */
 	bool         swallow_release = false;  /* the capturing click's, not the guest's */

@@ -443,7 +443,6 @@ void vnc_view::key(QKeyEvent *event, bool down)
 	};
 	const quint32 code = event->nativeScanCode();
 	quint32       sym = 0u;
-	QByteArray    b;
 
 	if (at_stage != RUNNING)
 		return;
@@ -465,6 +464,15 @@ void vnc_view::key(QKeyEvent *event, bool down)
 		if (down)
 			pressed_keys.insert(code, sym);
 	}
+	send_key(sym, down);
+}
+
+void vnc_view::send_key(quint32 sym, bool down)
+{
+	QByteArray b;
+
+	if (at_stage != RUNNING)
+		return;
 	b.append((char)4);
 	b.append((char)(down ? 1 : 0));
 	add16(b, 0);
@@ -481,6 +489,19 @@ void vnc_view::keyReleaseEvent(QKeyEvent *event)
 {
 	if (!event->isAutoRepeat())
 		key(event, false);
+}
+
+/* A key still down as the keyboard goes elsewhere is let go of here, its
+ * release coming to whatever has the keyboard then: Alt+Tab away left Alt
+ * down in the machine, and every key after it a menu's. */
+void vnc_view::focusOutEvent(QFocusEvent *event)
+{
+	const QList<quint32> down = pressed_keys.values();
+
+	pressed_keys.clear();
+	for (const quint32 sym : down)
+		send_key(sym, false);
+	raster_base::focusOutEvent(event);
 }
 
 /* Tab is the machine's, not focus's. */
