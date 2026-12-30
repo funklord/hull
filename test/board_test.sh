@@ -2834,14 +2834,14 @@ $(tail -20 "$root/linkit-$how.out")"
 		python3 -I "$(cd "$(dirname "$0")" && pwd)/board/uimage.py" "$wrt" "$root/wrt.fw"
 		printf '(machine (source "image:./wrt.fw") (backend pc) (network nat) (hostname "router") (tuning (pc (machine linkit-smart-7688))))\n' > "$root/router.conf"
 		(cd "$root" && XDG_RUNTIME_DIR=$root/run-lora HULL_ESP_LORA_QEMU=$LORA_QEMU \
-			exec timeout -k 2 600 "$hull" run -f "$root/router.conf" > "$root/router.out" 2>&1) &
+			exec timeout -k 2 2400 "$hull" run -f "$root/router.conf" > "$root/router.out" 2>&1) &
 		runner=$!
 		tries=0
-		until grep -aq 'done loading kernel modules from /etc/modules.d' "$root/router.out" 2> /dev/null || [ "$tries" -ge 400 ]; do
+		until grep -aq 'done loading kernel modules from /etc/modules.d' "$root/router.out" 2> /dev/null || [ "$tries" -ge 1600 ]; do
 			tries=$((tries + 1))
 			sleep 0.5
 		done
-		said=$(XDG_RUNTIME_DIR=$root/run-lora timeout 380 python3 -I "$(cd "$(dirname "$0")" && pwd)/board/say.py" "$hull" router "$root/router.out" 200 \
+		said=$(XDG_RUNTIME_DIR=$root/run-lora timeout 1500 python3 -I "$(cd "$(dirname "$0")" && pwd)/board/say.py" "$hull" router "$root/router.out" 700 \
 			' ' 'BusyBox v[0-9.]+' 'cat /tmp/sysinfo/model' '^MediaTek LinkIt Smart 7688$' \
 			'until ip a show br-lan 2>&1 | grep -q inet; do sleep 1; done; ip a add 10.0.2.15/24 dev br-lan; ping -c 3 10.0.2.2' '^3 packets transmitted.*' 2>&1)
 		# Its pads: the LED on GPIO44, lit by driving it low (its device
@@ -2850,7 +2850,7 @@ $(tail -20 "$root/linkit-$how.out")"
 		# which Linux's gpio-keys sees by the GPIO block's edges, once each.
 		# The button's reboot is taken away first.
 		say() {
-			XDG_RUNTIME_DIR=$root/run-lora timeout 120 python3 -I "$(cd "$(dirname "$0")" && pwd)/board/say.py" "$hull" router "$root/router.out" 30 "$@" 2>&1
+			XDG_RUNTIME_DIR=$root/run-lora timeout 300 python3 -I "$(cd "$(dirname "$0")" && pwd)/board/say.py" "$hull" router "$root/router.out" 120 "$@" 2>&1
 		}
 		pin() {
 			XDG_RUNTIME_DIR=$root/run-lora timeout 20 "$hull" exec router -- pin "$@" 2>&1
@@ -2875,6 +2875,8 @@ $(tail -20 "$root/router.out")"
 		[ "$(printf '%s' "$pads" | tr -s ' \n' '  ')" = 'off 44=1 on 44=0 reset in hi keys 0 reset in lo keys 1 reset in hi keys 2' ] ||
 			fail "a LinkIt Smart 7688's pads: its LED read, its button pressed" "$pads
 $(tail -20 "$root/router.out")"
+		# (Every wait here ends a hang: at load 120 OpenWrt took 436 s to
+		# reach its prompt and stop its network, and 200 were not enough.)
 		# Its switch's port 1 on a segment, an Arduino's W5500 there at
 		# 10.0.2.15, and the router's VLANs as a WAN and a LAN: the Arduino
 		# is answered on VLAN 2, port 1's, and not on VLAN 1, port 0's.
@@ -2882,14 +2884,14 @@ $(tail -20 "$root/router.out")"
 			cp "$W5500_AVR" "$root/w5500.fw"
 			printf '(machines\n  (routed (backend pc) (source "image:./wrt.fw") (network nat) (segments "lan7688") (tuning (pc (machine linkit-smart-7688))))\n  (unoed (backend pc) (source "image:./w5500.fw") (segments "lan7688") (tuning (pc (machine arduino-uno)))))\n' > "$root/routed.conf"
 			(cd "$root" && XDG_RUNTIME_DIR=$root/run-lora HULL_ESP_LORA_QEMU=$LORA_QEMU \
-				exec timeout -k 2 600 "$hull" run -f "$root/routed.conf" > "$root/routed.out" 2>&1) &
+				exec timeout -k 2 2400 "$hull" run -f "$root/routed.conf" > "$root/routed.out" 2>&1) &
 			runner=$!
 			tries=0
-			until grep -aq 'done loading kernel modules from /etc/modules.d' "$root/routed.out" 2> /dev/null || [ "$tries" -ge 400 ]; do
+			until grep -aq 'done loading kernel modules from /etc/modules.d' "$root/routed.out" 2> /dev/null || [ "$tries" -ge 1600 ]; do
 				tries=$((tries + 1))
 				sleep 0.5
 			done
-			said=$(XDG_RUNTIME_DIR=$root/run-lora timeout 380 python3 -I "$(cd "$(dirname "$0")" && pwd)/board/say.py" "$hull" routed "$root/routed.out" 200 \
+			said=$(XDG_RUNTIME_DIR=$root/run-lora timeout 1500 python3 -I "$(cd "$(dirname "$0")" && pwd)/board/say.py" "$hull" routed "$root/routed.out" 700 \
 				' ' 'BusyBox v[0-9.]+' \
 				'until ip a show br-lan 2>&1 | grep -q UP; do sleep 1; done; /etc/init.d/network stop; echo stopped' '[|] stopped$' \
 				'swconfig dev switch0 set enable_vlan 1; swconfig dev switch0 vlan 1 set ports "0 6t"; swconfig dev switch0 vlan 2 set ports "1 6t"; swconfig dev switch0 set apply; ip link set eth0 up; ip link add link eth0 name eth0.1 type vlan id 1; ip link add link eth0 name eth0.2 type vlan id 2; ip link set eth0.1 up; ip a add 10.0.2.2/24 dev eth0.1; ping -c 2 -W 2 10.0.2.15 | grep -o "[0-9]* packets received"' '[|] [0-9]+ packets received$' \
