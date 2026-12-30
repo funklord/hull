@@ -86,6 +86,12 @@ expect 1 "a layer's whiteout of \`\.\`, \`\.\.\` or nothing, refused" \
 	"$hull" load "$(made archive whiteout-up)" fault/up
 expect 1 "a layer's whiteout of \`\.\`, \`\.\.\` or nothing, refused" \
 	"$hull" load "$(made archive whiteout-self)" fault/self
+# A pax record whose length, added to where it starts, comes round to a
+# record already read: a layer and a tar that kept a processor for ever.
+expect 1 "a layer's pax header is not one" "$hull" load "$(made archive pax-backwards)" fault/pax
+expect 1 'a pax header could not be read' \
+	"$hull" commit --tar "$(made tar pax-backwards)" fault/pax
+
 # --- its own end ---------------------------------------------------------------
 
 stop_servers

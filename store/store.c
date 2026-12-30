@@ -729,7 +729,7 @@ static int pax_read(const uint8_t *data, size_t n, pax_said *p)
 
 		while (i < n && data[i] >= '0' && data[i] <= '9')
 			length = length * 10u + (size_t)(data[i++] - '0');
-		if (i >= n || data[i] != ' ' || length == 0u || at + length > n || data[at + length - 1u] != '\n')
+		if (i >= n || data[i] != ' ' || length == 0u || length > n - at || data[at + length - 1u] != '\n')
 			return -1;
 		key = data + i + 1u;
 		end = data + at + length - 1u;

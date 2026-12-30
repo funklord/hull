@@ -485,7 +485,9 @@ static char *field_text(const uint8_t *field, size_t n)
 	return text;
 }
 
-/* A pax header's records, `LENGTH KEY=VALUE\n` each, into `e`. */
+/* A pax header's records, `LENGTH KEY=VALUE\n` each, into `e`. A length is
+ * held to what is left, not added to where it starts, which a length near
+ * 2^64 brings round to a record already read. */
 static int read_pax(const uint8_t *data, size_t n, entry *e)
 {
 	size_t at = 0u;
@@ -500,7 +502,7 @@ static int read_pax(const uint8_t *data, size_t n, entry *e)
 
 		while (at < n && data[at] >= '0' && data[at] <= '9')
 			length = length * 10u + (size_t)(data[at++] - '0');
-		if (at >= n || data[at] != ' ' || length == 0u || start + length > n ||
+		if (at >= n || data[at] != ' ' || length == 0u || length > n - start ||
 		    data[start + length - 1u] != '\n')
 			return -1;
 		key = (const char *)data + at + 1u;
