@@ -155,11 +155,16 @@ static void put_text_atom(canon *c, const char *text)
 typedef struct named {
 	char *name;
 	char *value;
+	size_t order;   /* where the document has it */
 } named;
 
 static int name_order(const void *a, const void *b)
 {
-	return strcmp(((const named *)a)->name, ((const named *)b)->name);
+	const named *x = a;
+	const named *y = b;
+	int          byte = strcmp(x->name, y->name);
+
+	return byte != 0 ? byte : (x->order > y->order) - (x->order < y->order);
 }
 
 /* An array of strings, each an atom, as `(KEY ...)`; nothing for one that
@@ -221,6 +226,7 @@ static int put_names(canon *c, const hull_json *doc, const hull_json_value *obje
 			break;
 		}
 		items = grown;
+		items[count].order = count;
 		items[count++].value = NULL;
 	}
 	if (result == 0 && count > 0u) {
@@ -245,6 +251,7 @@ static int put_env(canon *c, const hull_json *doc, const hull_json_value *object
 	hull_json_value item;
 	named          *items = NULL;
 	size_t          count = 0u;
+	size_t          room = 0u;
 	int             result = 0;
 	char           *text = malloc(1u << 16);
 
@@ -263,18 +270,15 @@ static int put_env(canon *c, const hull_json *doc, const hull_json_value *object
 			if ((equals = strchr(text, '=')) == NULL || equals == text)
 				continue;
 			*equals = '\0';
-			for (size_t i = 0u; i < count; i++)
-				if (strcmp(items[i].name, text) == 0) {
-					free(items[i].name);
-					free(items[i].value);
-					items[i] = items[--count];
+			if (count == room) {
+				room = room != 0u ? 2u * room : 64u;
+				if ((grown = realloc(items, room * sizeof *grown)) == NULL) {
+					result = -1;
 					break;
 				}
-			if ((grown = realloc(items, (count + 1u) * sizeof *grown)) == NULL) {
-				result = -1;
-				break;
+				items = grown;
 			}
-			items = grown;
+			items[count].order = count;
 			items[count].name = strdup(text);
 			items[count].value = strdup(equals + 1);
 			if (items[count].name == NULL || items[count].value == NULL) {
@@ -290,6 +294,9 @@ static int put_env(canon *c, const hull_json *doc, const hull_json_value *object
 		qsort(items, count, sizeof items[0], name_order);
 		put_raw(c, "(3:env");
 		for (size_t i = 0u; i < count; i++) {
+			/* A name given twice has the later value, and is last of its own. */
+			if (i + 1u < count && strcmp(items[i].name, items[i + 1u].name) == 0)
+				continue;
 			put_raw(c, "(");
 			put_text_atom(c, items[i].name);
 			put_text_atom(c, items[i].value);

@@ -214,6 +214,13 @@ expect 1 "an entry has an owner or a mode that is not a number" \
 expect 0 '' "$hull" load "$(made archive pax-size)" fault/pax-size
 expect 0 '' "$hull" load "$(made archive binary-size)" fault/binary-size
 
+# A config of 300000 names, each looked for among all before it; and one
+# given twice, which has the later value.
+expect 0 '' quick 20 "$hull" load "$(made archive many-names)" fault/names
+expect 0 '\(env \(A last\) ' "$hull" manifest show fault/names
+check "a name given twice is there once" \
+	[ "$("$hull" manifest show fault/names | grep -o '(A [a-z]*)' | wc -l)" = 1 ]
+
 # --- its own end ---------------------------------------------------------------
 
 stop_servers
