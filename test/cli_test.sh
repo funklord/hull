@@ -6164,6 +6164,48 @@ cases=$((cases + 1))
 	fail "a run's own files, the cache's path with a comma" "$out $(cat "$stand/args")"
 printf '(machine (backend pc) (source "media:disk") (media (medium (type disk) (source "image:./prog.elf"))) (tuning (pc (machine q35) (tpm true))))\n' > "$stand/tpm.conf"
 limit=60 expect 125 'takes no path with a comma' "$stand/hull-comma" run -f "$stand/tpm.conf"
+
+# `hull exec ID -- usb LINE`: a line that does not fit is refused, saying
+# the limit, not sent without its last words -- `out 1 HEX` without its HEX
+# is an empty packet -- and an answer of `in`'s longest packet, 1023 bytes,
+# comes back whole. The stand-in answers as the emulator's scripted host.
+cat > "$stand/bin/qemu-system-xtensa" <<STAND
+#!/usr/bin/env python3
+import re, socket, sys
+fd = [m for m in (re.search(r"id=usbhost,fd=(\d+)", a) for a in sys.argv) if m][0]
+host = socket.socket(fileno=int(fd.group(1)))
+host.settimeout(60)
+for line in host.makefile("r"):
+	with open("$stand/usb", "a") as heard:
+		heard.write(line)
+	host.sendall(b"data1 " + b"5a" * 1023 + b"\n" if line.startswith("in ") else
+	             b"error no such line\n" if line.startswith("odd") else b"ack\n")
+	if line.startswith("reset"):
+		break
+STAND
+cp "$stand/my,board/flash.bin" "$stand/s3.bin"
+printf '\351' | dd of="$stand/s3.bin" bs=1 conv=notrunc 2> /dev/null
+printf '(machine (backend pc) (hostname "usbs3") (source "image:./s3.bin") (tuning (pc (machine esp32s3) (usb host))))\n' > "$stand/usb.conf"
+timeout 90 "$stand/hull-comma" run -f "$stand/usb.conf" > "$stand/usb.out" 2>&1 &
+usb_run=$!
+tries=0
+until "$stand/hull-comma" ps 2> /dev/null | grep -q '^usbs3 .*running' || [ "$tries" -ge 60 ]; do
+	tries=$((tries + 1))
+	sleep 0.5
+done
+packet=$(printf '%0128d' 0)
+limit=20 expect 0 '^ack$' "$stand/hull-comma" exec usbs3 -- usb out 1 "$packet" data1
+limit=20 expect 125 '510 bytes at most, and this is 612: not sent' \
+	"$stand/hull-comma" exec usbs3 -- usb out 1 "$packet$packet$packet$packet$(printf '%088d' 0)" data1
+limit=20 expect 0 '^data1 (5a){1023}$' "$stand/hull-comma" exec usbs3 -- usb in 1 1023
+limit=20 expect 125 'no such line' "$stand/hull-comma" exec usbs3 -- usb odd
+limit=20 expect 0 '^ack$' "$stand/hull-comma" exec usbs3 -- usb reset
+wait "$usb_run"
+cases=$((cases + 1))
+[ "$(cat "$stand/usb")" = "out 1 $packet data1
+in 1 1023
+odd
+reset" ] || fail "a line too long was sent to a board's USB host" "$(cat "$stand/usb" "$stand/usb.out")"
 rm -rf "${stand:?}"
 
 printf 'cli: %u cases, %u failed\n' "$cases" "$failures"

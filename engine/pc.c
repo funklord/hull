@@ -6599,6 +6599,10 @@ static hull_status drive_adc(hull_machine *m, char *const *words, hull_error *er
 	return HULL_OK;
 }
 
+/* The longest answer of a board's USB host and its end: `data1 HEX` of
+ * `in EP MAX`'s largest packet, 1023 bytes. */
+#define USB_ANSWER (6u + 2u * 1023u + 2u)
+
 /* `usb LINE`: a line to the scripted host on a B-L475E-IOT01A's or an
  * ESP32-S3's USB OTG (hw/misc/dwc2_otg.c in engine/esp-lora.patch), and its
  * one line back:
@@ -6607,9 +6611,12 @@ static hull_status drive_adc(hull_machine *m, char *const *words, hull_error *er
 static hull_status usb_command(hull_machine *m, char *const *words, char *said, size_t cap, hull_error *error)
 {
 	char            line[512];
-	char            answer[512];
-	char            logged[1100];
+	char            logged[sizeof line + USB_ANSWER + 80u];
+	/* The error's text is one of these, read once this has returned. */
+	static __thread char answer[USB_ANSWER];
+	static __thread char refused[200];
 	size_t          at = 0u;
+	size_t          length = 0u;
 	size_t          got = 0u;
 	struct timespec start;
 	int             answered = 0;
@@ -6622,7 +6629,17 @@ static hull_status usb_command(hull_machine *m, char *const *words, char *said, 
 		return fail(error, HULL_ERR_RUNTIME, "`usb reset`, `usb setup HEX`, `usb in EP [MAX]`, `usb out EP [HEX] "
 		            "[data0|data1]`, `usb vbus 0|1`, `usb suspend`, `usb resume`, `usb address N`, `usb wait MS` "
 		            "or `usb status`");
-	for (unsigned i = 0u; words[i] != NULL && at + strlen(words[i]) + 2u < sizeof line; i++)
+	/* A line cut short is another one: `out 1 HEX` without its bytes is an
+	 * empty packet, which the device takes. */
+	for (unsigned i = 0u; words[i] != NULL; i++)
+		length += strlen(words[i]) + 1u;
+	if (length >= sizeof line) {
+		snprintf(refused, sizeof refused, "a line to the board's USB host is %zu bytes at most, and this is "
+		         "%zu: not sent. A packet is 64 bytes at most, 128 hex digits", sizeof line - 2u, length - 1u);
+		host->log(m->core, 1, refused);
+		return fail(error, HULL_ERR_RUNTIME, refused);
+	}
+	for (unsigned i = 0u; words[i] != NULL; i++)
 		at += (size_t)snprintf(line + at, sizeof line - at, "%s%s", i ? " " : "", words[i]);
 	line[at++] = '\n';
 	clock_gettime(CLOCK_MONOTONIC, &start);
@@ -7101,7 +7118,7 @@ static hull_status pc_exec(hull_core *core, hull_machine *m, hull_buf spec, hull
 	/* `usb LINE`: what the scripted host on a board's USB does next, and
 	 * what the device did, a line. */
 	if (words[0] != NULL && strcmp(words[0], "usb") == 0) {
-		char        said[600] = "";
+		char        said[USB_ANSWER + 1u] = "";
 		hull_status done = usb_command(m, words + 1, said, sizeof said, error);
 
 		for (unsigned i = 0u; i < count; i++)
