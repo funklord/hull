@@ -1281,7 +1281,8 @@ char *hull_vmconf_form(const char *path, FILE *notes)
 
 /* `name`'s last component with its extension replaced by `.qcow2`, unique
  * among the first `count` of `taken`, into `out`. */
-static void copy_name(const char *path, char taken[][256], unsigned count, char *out, size_t cap)
+static void copy_name(const char *path, const char *dir, char taken[][256], unsigned count, char *out,
+                      size_t cap)
 {
 	const char *base = strrchr(path, '/') != NULL ? strrchr(path, '/') + 1 : path;
 	char        stem[200];
@@ -1291,11 +1292,18 @@ static void copy_name(const char *path, char taken[][256], unsigned count, char 
 	if ((dot = strrchr(stem, '.')) != NULL && dot != stem)
 		*dot = '\0';
 	snprintf(out, cap, "%s.qcow2", stem);
-	for (unsigned n = 2u, i = 0u; i < count; i++)
-		if (strcmp(taken[i], out) == 0) {
-			snprintf(out, cap, "%s-%u.qcow2", stem, n++);
-			i = (unsigned)-1;
-		}
+	for (unsigned n = 2u;; n++) {
+		char        there[PATH_MAX + 300];
+		struct stat is;
+		int         used = 0;
+
+		for (unsigned i = 0u; i < count && !used; i++)
+			used = strcmp(taken[i], out) == 0;
+		snprintf(there, sizeof there, "%s/%s", dir, out);
+		if (!used && lstat(there, &is) != 0)
+			return;
+		snprintf(out, cap, "%s-%u.qcow2", stem, n);
+	}
 }
 
 int hull_vmconf_import(const char *path, const char *dir, FILE *notes)
@@ -1346,7 +1354,7 @@ int hull_vmconf_import(const char *path, const char *dir, FILE *notes)
 			memcpy(d->path, source, sizeof d->path);
 			continue;
 		}
-		copy_name(source, taken, copies, taken[copies], sizeof taken[copies]);
+		copy_name(source, dir, taken, copies, taken[copies], sizeof taken[copies]);
 		snprintf(target, sizeof target, "%s/%s", dir, taken[copies]);
 		fprintf(stderr, "%s: converting %s to %s\n", path, source, target);
 		{
@@ -1377,6 +1385,7 @@ int hull_vmconf_import(const char *path, const char *dir, FILE *notes)
 	fputs(form, out);
 	if (fclose(out) != 0) {
 		perror(conf);
+		unlink(conf);
 		goto done;
 	}
 	status = 0;

@@ -249,6 +249,25 @@ said=$(sh -c "$line")
 [ "$said" = "owned 7 $owned/app/
 owned 7 $owned/app/file" ] || fail '--chown names what a copied directory became' "$line
 $said"
+# Another hypervisor's machine imported into the folder it is in: its own
+# disk, a qcow2 of the name the copy would have, is left alone. One whose
+# hull.conf cannot be written leaves none, so that it can be tried again.
+if command -v qemu-img > /dev/null; then
+	mkdir -p "$dir/vmx/full"
+	rm -f "${dir:?}/vmx/hull.conf" "${dir:?}/vmx/disk-2.qcow2" "${dir:?}/vmx/full/hull.conf"
+	qemu-img create -q -f qcow2 "$dir/vmx/disk.qcow2" 1M
+	printf '%s\n' 'displayName = "mine"' 'memsize = "64"' 'sata0.present = "TRUE"' 'sata0:0.present = "TRUE"' \
+		'sata0:0.fileName = "disk.qcow2"' > "$dir/vmx/mine.vmx"
+	expect 0 '' "$hull" import --machine "$dir/vmx/mine.vmx" "$dir/vmx"
+	cases=$((cases + 1))
+	[ -f "$dir/vmx/disk.qcow2" ] && grep -q '"image:./disk-2.qcow2"' "$dir/vmx/hull.conf" ||
+		fail "a machine imported where it is lost its disk" "$(ls "$dir/vmx"; cat "$dir/vmx/hull.conf")"
+	: > "$dir/vmx/disc.iso"
+	sed 's/disk\.qcow2/disc.iso/; $a sata0:0.deviceType = "cdrom-image"' "$dir/vmx/mine.vmx" > "$dir/vmx/disc.vmx"
+	cases=$((cases + 1))
+	out=$(sh -c 'trap "" XFSZ; ulimit -f 0; "$1" import --machine "$2" "$3" 2>&1' sh "$hull" "$dir/vmx/disc.vmx" "$dir/vmx/full" | cat)
+	[ ! -e "$dir/vmx/full/hull.conf" ] || fail 'an import that could not be written left a hull.conf' "$out"
+fi
 # hull cuts reads past the NULs a board's serial line has across a reset. A
 # script stands for the emulator, which says the cut and what it booted.
 esp=$(sed -n 's/^#define HULL_ESP_VERSION "\(.*\)"$/\1/p' engine/esp.h)
