@@ -14,6 +14,7 @@
 #include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <limits.h>
 #include <linux/openat2.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -37,6 +38,7 @@ typedef struct dir_mode {
 
 struct hull_unpack {
 	int       root;
+	char     *top;        /* the root's own path, as /proc says it, or NULL */
 	dir_mode *dirs;
 	size_t    dir_count;
 	char    **made;       /* paths this layer made, for an opaque whiteout */
@@ -141,6 +143,21 @@ static int say(char *why, size_t cap, const char *what, const char *detail)
 	return -1;
 }
 
+/* The path an open directory has now, or NULL. */
+static char *path_of(int fd)
+{
+	char    link[64];
+	char    path[PATH_MAX];
+	ssize_t n;
+
+	snprintf(link, sizeof link, "/proc/self/fd/%d", fd);
+	n = readlink(link, path, sizeof path - 1u);
+	if (n <= 0 || path[0] != '/')
+		return NULL;
+	path[n] = '\0';
+	return strdup(path);
+}
+
 hull_unpack *hull_unpack_begin(const char *dir, char *why, size_t cap)
 {
 	hull_unpack *u = calloc(1u, sizeof *u);
@@ -154,19 +171,48 @@ hull_unpack *hull_unpack_begin(const char *dir, char *why, size_t cap)
 		free(u);
 		return NULL;
 	}
+	u->top = path_of(u->root);
 	return u;
 }
 
 /* --- the tree's paths --------------------------------------------------- */
 
+static int open_how_in(const hull_unpack *u, const char *dir, int flags, uint64_t resolve)
+{
+	struct open_how how = { .flags = (uint64_t)(unsigned)(flags | O_DIRECTORY | O_CLOEXEC),
+	                        .resolve = resolve };
+
+	return (int)syscall(SYS_openat2, u->root, dir[0] != '\0' ? dir : ".", &how, sizeof how);
+}
+
 /* `dir`, a path in the tree or "" for its root, opened as a directory the
  * tree's symlinks resolve in. */
 static int open_in(const hull_unpack *u, const char *dir, int flags)
 {
-	struct open_how how = { .flags = (uint64_t)(unsigned)(flags | O_DIRECTORY | O_CLOEXEC),
-	                        .resolve = RESOLVE_IN_ROOT | RESOLVE_NO_MAGICLINKS };
+	return open_how_in(u, dir, flags, RESOLVE_IN_ROOT | RESOLVE_NO_MAGICLINKS);
+}
 
-	return (int)syscall(SYS_openat2, u->root, dir[0] != '\0' ? dir : ".", &how, sizeof how);
+/* The path `leaf` has in the tree in the open directory `dir`: `given`'s
+ * own, but that a layer may name a file through a symlink, lib/x where lib
+ * is usr/lib, and the tree then holds usr/lib/x, which is what an owner and
+ * a mode are kept by. `given` again where /proc cannot say. */
+static char *real_path(const hull_unpack *u, int dir, const char *leaf, const char *given)
+{
+	char  *above = u->top != NULL ? path_of(dir) : NULL;
+	size_t n = u->top != NULL ? strlen(u->top) : 0u;
+	char  *path = NULL;
+
+	if (above != NULL && strncmp(above, u->top, n) == 0 && (above[n] == '\0' || above[n] == '/')) {
+		const char *within = above[n] == '/' ? above + n + 1u : "";
+		size_t      cap = strlen(within) + strlen(leaf) + 2u;
+
+		if ((path = malloc(cap)) != NULL)
+			snprintf(path, cap, "%s%s%s", within, within[0] != '\0' ? "/" : "", leaf);
+	} else {
+		path = strdup(given);
+	}
+	free(above);
+	return path;
 }
 
 /* A tar's name as a path in the tree: `./` and `/` off its front, `/` off
@@ -274,8 +320,13 @@ static int parent(hull_unpack *u, char *path, const char **leaf, char *why, size
 			}
 			if (above >= 0) {
 				if (mkdirat(above, name, 0700) == 0) {
-					set_mode(u, path, 0755);
-					note_made(u, path);
+					char *real = real_path(u, above, name, path);
+
+					if (real != NULL) {
+						set_mode(u, real, 0755);
+						note_made(u, real);
+					}
+					free(real);
 				}
 				close(above);
 			}
@@ -748,19 +799,24 @@ static void opaque(hull_unpack *u, const char *dir)
 	DIR           *list;
 	struct dirent *item;
 
+	/* What this layer made is known by where it is, `dir` maybe a name of
+	 * it through a symlink. */
 	if (fd < 0 || (list = fdopendir(fd)) == NULL) {
 		if (fd >= 0)
 			close(fd);
 		return;
 	}
 	while ((item = readdir(list)) != NULL) {
-		char path[PATH_MAX];
+		char  given[PATH_MAX];
+		char *path;
 
 		if (strcmp(item->d_name, ".") == 0 || strcmp(item->d_name, "..") == 0)
 			continue;
-		snprintf(path, sizeof path, "%s%s%s", dir, dir[0] != '\0' ? "/" : "", item->d_name);
-		if (!made_here(u, path))
+		snprintf(given, sizeof given, "%s%s%s", dir, dir[0] != '\0' ? "/" : "", item->d_name);
+		path = real_path(u, dirfd(list), item->d_name, given);
+		if (path != NULL && !made_here(u, path))
 			hull_store_remove_tree(dirfd(list), item->d_name);
+		free(path);
 	}
 	closedir(list);
 }
@@ -768,6 +824,7 @@ static void opaque(hull_unpack *u, const char *dir)
 static int apply(hull_unpack *u, layer_in *gz, entry *e, uint64_t *skipped, char *why, size_t cap)
 {
 	char       *path = tree_path(e->name);
+	char       *linked_to = NULL;   /* a hardlink's file, by its own path */
 	const char *leaf;
 	const char *base;
 	int         dir = -1;
@@ -811,6 +868,18 @@ static int apply(hull_unpack *u, layer_in *gz, entry *e, uint64_t *skipped, char
 	}
 	if ((dir = parent(u, path, &leaf, why, cap)) < 0)
 		goto done;
+	{
+		char *real = real_path(u, dir, leaf, path);
+
+		if (real == NULL) {
+			say(why, cap, "out of memory", NULL);
+			goto done;
+		}
+		free(path);
+		path = real;
+		leaf = strrchr(path, '/');
+		leaf = leaf != NULL ? leaf + 1 : path;
+	}
 	clear(dir, leaf, e->type == '5');
 	switch (e->type) {
 	case '0': {
@@ -853,6 +922,8 @@ static int apply(hull_unpack *u, layer_in *gz, entry *e, uint64_t *skipped, char
 		int         target_dir = target != NULL ? parent(u, target, &target_leaf, why, cap) : -1;
 		int         linked = target_dir >= 0 && linkat(target_dir, target_leaf, dir, leaf, 0) == 0;
 
+		if (linked)
+			linked_to = real_path(u, target_dir, target_leaf, target);
 		if (target_dir >= 0)
 			close(target_dir);
 		free(target);
@@ -893,14 +964,12 @@ static int apply(hull_unpack *u, layer_in *gz, entry *e, uint64_t *skipped, char
 			/* A hardlink is its target's file, whose capabilities its own
 			 * entry need not repeat. */
 			if (e->type == '1' && capability == NULL) {
-				char       *target = tree_path(e->link);
-				hull_owner *row = target != NULL ? owner_row(u, target) : NULL;
+				hull_owner *row = linked_to != NULL ? owner_row(u, linked_to) : NULL;
 
 				if (row != NULL) {
 					capability = row->capability;
 					length = row->capability_length;
 				}
-				free(target);
 			}
 			if (owner_set(u, path, e->uid, e->gid, capability, length) != 0) {
 				say(why, cap, "out of memory", NULL);
@@ -918,6 +987,7 @@ done:
 	if (dir >= 0)
 		close(dir);
 	free(path);
+	free(linked_to);
 	return result;
 }
 
@@ -993,11 +1063,12 @@ int hull_unpack_end(hull_unpack *u, char *why, size_t cap)
 		return 0;
 	/* Deepest first, so that no directory's mode stops one beneath it. A
 	 * directory a later layer took away, or made something else, is
-	 * passed over. */
+	 * passed over: each by the path it was made at, through no symlink. */
 	if (u->dir_count > 1u)
 		qsort(u->dirs, u->dir_count, sizeof u->dirs[0], depth_order);
 	for (size_t i = 0u; i < u->dir_count; i++) {
-		int fd = open_in(u, u->dirs[i].path, O_RDONLY | O_NOFOLLOW);
+		int fd = open_how_in(u, u->dirs[i].path, O_RDONLY,
+		                     RESOLVE_IN_ROOT | RESOLVE_NO_SYMLINKS);
 
 		if (fd >= 0) {
 			if (fchmod(fd, u->dirs[i].mode) != 0 && result == 0)
@@ -1012,6 +1083,7 @@ int hull_unpack_end(hull_unpack *u, char *why, size_t cap)
 	free(u->made);
 	hull_owners_free(u->owners, u->owner_count);
 	close(u->root);
+	free(u->top);
 	free(u);
 	return result;
 }

@@ -97,6 +97,13 @@ expect 1 'a pax header could not be read' \
 expect 0 '' "$hull" load "$(made archive gnu-times)" fault/times
 expect 0 '\(path "etc/passwd"\)' "$hull" manifest show fault/times
 
+# A later layer's file named through a symlink of an earlier one's, lib to
+# usr/lib: its owner and its directory's mode are the tree's own path's.
+expect 0 '' "$hull" load "$(made archive through-symlink)" fault/through
+expect 0 '\(owner \(gid 0\) \(uid 101\)\) \(path "usr/lib/theirs"\)' "$hull" manifest show fault/through
+expect 0 '\(kind dir\) \(mode 488\) \(owner \(gid 0\) \(uid 101\)\) \(path "usr/lib/sub"\)' \
+	"$hull" manifest show fault/through
+
 # --- its own end ---------------------------------------------------------------
 
 stop_servers
