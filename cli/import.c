@@ -1380,10 +1380,17 @@ static int import_dockerfile(FILE *file)
 
 	/* Static for its size, and `hull up` imports one Dockerfile after another. */
 	memset(&b, 0, sizeof b);
-	while (fgets(line, sizeof line, file) != NULL) {
+	for (;;) {
 		char  *p = line;
 		size_t n;
+		int    over = fgets(line, sizeof line, file) == NULL;
 
+		/* An instruction whose last line ends in a backslash ends with the
+		 * file, as docker has it. */
+		if (over && at == 0u)
+			break;
+		if (over)
+			line[0] = '\0';
 		p[strcspn(p, "\n")] = '\0';
 		while (*p == ' ' || *p == '\t')
 			p++;
@@ -1392,7 +1399,7 @@ static int import_dockerfile(FILE *file)
 		n = strlen(p);
 		while (n > 0u && (p[n - 1u] == ' ' || p[n - 1u] == '\t' || p[n - 1u] == '\r'))
 			p[--n] = '\0';
-		if (n == 0u && at > 0u)      /* and an empty one in it, as docker reads them */
+		if (n == 0u && at > 0u && !over)      /* and an empty one in it, as docker reads them */
 			continue;
 		if (n > 0u && p[n - 1u] == '\\') {   /* a continuation: join the next */
 			p[n - 1u] = ' ';
@@ -1400,7 +1407,7 @@ static int import_dockerfile(FILE *file)
 			continue;
 		}
 		at += (size_t)snprintf(logical + at, sizeof logical - at, "%s", at == 0u ? line : p);
-		at = 0;
+		at = 0u;
 		{
 			char *s = trim(logical);
 			char *sp;

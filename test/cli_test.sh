@@ -231,6 +231,11 @@ expect 2 "an ENV's value longer than hull keeps: LONG" "$hull" import "$dir/valu
 expect 2 'more ENVs than hull keeps: V129' "$hull" import "$dir/values/env.in"
 expect 0 '\(base "v{900}"\)' sh -c 'printf "ARG B\nFROM \$B\n" > "$1" && "$2" import --build-arg "B=$3" "$1"' \
 	arg "$dir/values/env.in" "$hull" "$(printf 'v%.0s' $(seq 900))"
+# An instruction that ends with the file in a backslash is one all the same.
+printf 'FROM debian:13\nRUN echo last \\\n' > "$dir/values/last.in"
+expect 0 '\(run "echo last"\)' "$hull" import "$dir/values/last.in"
+printf 'FROM debian:13\nRUN echo last \\\n\n# said\n' > "$dir/values/last.in"
+expect 0 '\(run "echo last"\)' "$hull" import "$dir/values/last.in"
 # ARG: FROM takes the globals, a stage's own reach its later lines, a RUN
 # has them as its environment and no image keeps them; --build-arg wins
 # over a default, and --target ends the image at that stage.
