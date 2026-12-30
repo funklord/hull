@@ -17,6 +17,12 @@
 
 #include <stddef.h>
 
+/* The tree of the ext image `dir`/root.img into `dir`/writeback, an empty
+ * directory there, by the program `debugfs`. 0 with all of it there, or -1
+ * with why in `why`: a file that did not fit is a file less in the stage,
+ * and would be taken out of the directory, or cut short in it. */
+int hull_writeback_dump(const char *debugfs, const char *dir, char *why, size_t cap);
+
 /* 0, or -1 with why in `why`, `dir` then part written: the crash window
  * the rule documents. */
 int hull_writeback_mirror(const char *stage, const char *dir, char *why, size_t cap);

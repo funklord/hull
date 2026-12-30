@@ -5203,8 +5203,8 @@ static int run_in(const char *dir, const char *const *argv)
  * is replayed first, by e2fsck with nothing else checked; then debugfs,
  * e2fsprogs' as mke2fs is, dumps the tree as the user into writeback/
  * in the machine's directory, and engine/writeback.c mirrors it over the
- * directory. Before the machine's end is said, so a `hull run` that has
- * returned has its directory written. A failure says why on the
+ * directory, a tree dumped whole and no other. Before the machine's end
+ * is said, so a `hull run` that has returned has its directory written. A failure says why on the
  * workload's stderr and makes the end 125; the directory may then be
  * part written, the crash window the rule names.
  */
@@ -5224,7 +5224,6 @@ static void write_back(hull_machine *m)
 		         "is not installed");
 	} else {
 		const char *const replay[] = { e2fsck, "-y", "-E", "journal_only", "root.img", NULL };
-		const char *const dump[] = { debugfs, "-R", "rdump / writeback", "root.img", NULL };
 		int               parent = open(m->dir, O_RDONLY | O_DIRECTORY | O_CLOEXEC);
 
 		if (parent >= 0) {
@@ -5235,9 +5234,9 @@ static void write_back(hull_machine *m)
 		if ((status = run_in(m->dir, replay)) < 0 || status > 1)
 			snprintf(detail, sizeof detail, "e2fsck could not replay the image's journal: "
 			         "exit %d", status);
-		else if (mkdir(stage, 0700) != 0 || run_in(m->dir, dump) != 0)
-			snprintf(detail, sizeof detail, "debugfs could not dump the image's tree");
-		else
+		else if (mkdir(stage, 0700) != 0)
+			snprintf(detail, sizeof detail, "%.500s: %s", stage, strerror(errno));
+		else if (hull_writeback_dump(debugfs, m->dir, detail, sizeof detail) == 0)
 			(void)hull_writeback_mirror(stage, m->root, detail, sizeof detail);
 		if ((parent = open(m->dir, O_RDONLY | O_DIRECTORY | O_CLOEXEC)) >= 0) {
 			hull_writeback_remove(parent, "writeback");

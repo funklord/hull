@@ -491,6 +491,7 @@ TEST_ISO_OBJS     = $(BUILD_DIR)/test/iso_test.o
 TEST_IDMAP_OBJS   = $(BUILD_DIR)/test/idmap_test.o
 TEST_ACCESS_OBJS  = $(BUILD_DIR)/test/access_test.o
 TEST_TAKE_OBJS    = $(BUILD_DIR)/test/take_test.o
+TEST_WRITEBACK_OBJS = $(BUILD_DIR)/test/writeback_test.o
 TEST_INES_OBJS    = $(BUILD_DIR)/test/nes_ines_test.o
 TEST_AUDIO_OBJS   = $(BUILD_DIR)/test/audio_log_test.o
 TEST_RELAY_OBJS   = $(BUILD_DIR)/test/relay_test.o
@@ -502,6 +503,7 @@ TEST_OBJS = $(TEST_SEXPR_OBJS) $(TEST_FRAMING_OBJS) $(TEST_SPEC_OBJS) $(TEST_MAT
             $(TEST_MODEM_OBJS) \
             $(TEST_LINES_OBJS) \
             $(TEST_HOSTDEV_OBJS) $(TEST_ISO_OBJS) $(TEST_IDMAP_OBJS) $(TEST_TAKE_OBJS) \
+            $(TEST_WRITEBACK_OBJS) \
             $(TEST_ACCESS_OBJS) $(TEST_INES_OBJS) $(TEST_AUDIO_OBJS) $(TEST_RELAY_OBJS) $(TEST_ESP_OBJS)
 TEST_BINS = $(BUILD_DIR)/test/sexpr_test $(BUILD_DIR)/test/framing_test \
             $(BUILD_DIR)/test/spec_test $(BUILD_DIR)/test/matrix_test \
@@ -513,6 +515,7 @@ TEST_BINS = $(BUILD_DIR)/test/sexpr_test $(BUILD_DIR)/test/framing_test \
             $(BUILD_DIR)/test/modem_device_test \
             $(BUILD_DIR)/test/lines_test \
             $(BUILD_DIR)/test/iso_test $(BUILD_DIR)/test/idmap_test $(BUILD_DIR)/test/take_test \
+            $(BUILD_DIR)/test/writeback_test \
             $(BUILD_DIR)/test/access_test $(BUILD_DIR)/test/nes_ines_test \
             $(BUILD_DIR)/test/audio_log_test $(BUILD_DIR)/test/relay_test $(BUILD_DIR)/test/esp_test \
             $(BUILD_DIR)/test/hold_test
@@ -1505,6 +1508,9 @@ $(BUILD_DIR)/test/audio_log_test: $(TEST_AUDIO_OBJS) $(BUILD_DIR)/engine/audio_l
 $(BUILD_DIR)/test/hostdev_test: $(TEST_HOSTDEV_OBJS) $(BUILD_DIR)/engine/hostdev.o
 	$(CC) $(HOST_CFLAGS) -o $@ $^ -pthread
 
+$(BUILD_DIR)/test/writeback_test: $(TEST_WRITEBACK_OBJS) $(BUILD_DIR)/engine/writeback.o
+	$(CC) $(HOST_CFLAGS) -o $@ $^
+
 $(BUILD_DIR)/test/take_test: $(TEST_TAKE_OBJS) $(BUILD_DIR)/engine/media.o $(BUILD_DIR)/engine/sha256.o
 	$(CC) $(HOST_CFLAGS) -o $@ $^ -pthread
 
@@ -1811,6 +1817,7 @@ test: $(TEST_BINS) $(HULL) $(AGENT_BIN) $(PROBE) $(ARM64_PROBE) $(NSS_LIB) $(ROO
 	BUILD_DIR='$(BUILD_DIR)' sh test/tree_test.sh '$(BUILD_DIR)/test/tree_tar'
 	BUILD_DIR='$(BUILD_DIR)' sh test/media_test.sh '$(HULL)' '$(PROBE)'
 	BUILD_DIR='$(BUILD_DIR)' $(BUILD_DIR)/test/take_test
+	BUILD_DIR='$(BUILD_DIR)' $(BUILD_DIR)/test/writeback_test
 	$(BUILD_DIR)/test/nes_ines_test
 	mkdir -p '$(BUILD_DIR)/test/audio'
 	$(BUILD_DIR)/test/audio_log_test '$(BUILD_DIR)/test/audio'
@@ -2196,6 +2203,7 @@ sanitize-run: $(filter-out $(BUILD_DIR)/test/tree_tar,$(TEST_BINS)) $(HULL)
 	ASAN_OPTIONS=detect_leaks=1 BUILD_DIR='$(BUILD_DIR)' $(BUILD_DIR)/test/lines_test
 	ASAN_OPTIONS=detect_leaks=1 $(BUILD_DIR)/test/hold_test '$(BUILD_DIR)/test/hold'
 	ASAN_OPTIONS=detect_leaks=1 BUILD_DIR='$(BUILD_DIR)' $(BUILD_DIR)/test/take_test
+	ASAN_OPTIONS=detect_leaks=1 BUILD_DIR='$(BUILD_DIR)' $(BUILD_DIR)/test/writeback_test
 	ASAN_OPTIONS=detect_leaks=1 $(BUILD_DIR)/test/nes_ines_test
 	mkdir -p '$(BUILD_DIR)/test/audio'
 	ASAN_OPTIONS=detect_leaks=1 $(BUILD_DIR)/test/audio_log_test '$(BUILD_DIR)/test/audio'

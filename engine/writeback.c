@@ -19,6 +19,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/stat.h>
+#include <sys/wait.h>
 #include <unistd.h>
 
 int hull_writeback_remove(int parent, const char *name)
@@ -87,7 +88,8 @@ static int copy_file(int from, int to, const char *name, const struct stat *st, 
 		snprintf(why, cap, "%s: %s", name, strerror(errno));
 		return -1;
 	}
-	if ((fd = openat(to, name, O_RDONLY | O_NOFOLLOW | O_CLOEXEC)) >= 0) {
+	/* Not blocking: what is there may be a FIFO, which waits for a writer. */
+	if ((fd = openat(to, name, O_RDONLY | O_NONBLOCK | O_NOFOLLOW | O_CLOEXEC)) >= 0) {
 		int same = fstat(fd, &old) == 0 && S_ISREG(old.st_mode) && old.st_size == st->st_size &&
 		           (old.st_mode & 07777) == (st->st_mode & 07777) &&
 		           same_bytes(in, fd, st->st_size);
@@ -187,6 +189,13 @@ static int mirror(int from, int to, int top, char *why, size_t cap)
 		if (strcmp(entry->d_name, ".") == 0 || strcmp(entry->d_name, "..") == 0 ||
 		    fstatat(from, entry->d_name, &st, AT_SYMLINK_NOFOLLOW) == 0)
 			continue;
+		/* Lacking there is ENOENT and nothing else, a fault being no
+		 * file the guest removed. */
+		if (errno != ENOENT) {
+			snprintf(why, cap, "%s: %s", entry->d_name, strerror(errno));
+			failed = 1;
+			continue;
+		}
 		if (fstatat(to, entry->d_name, &st, AT_SYMLINK_NOFOLLOW) != 0 ||
 		    !(S_ISREG(st.st_mode) || S_ISDIR(st.st_mode) || S_ISLNK(st.st_mode)))
 			continue;
@@ -254,6 +263,64 @@ static int mirror(int from, int to, int top, char *why, size_t cap)
 		}
 	}
 	closedir(list);
+	return failed ? -1 : 0;
+}
+
+/* Whether a line of debugfs's is no failure of the dump: its version, and
+ * an owner it could not give, which a user cannot. */
+static int harmless(const char *line)
+{
+	return line[0] == '\0' || strncmp(line, "debugfs ", 8u) == 0 ||
+	       strstr(line, " while changing ownership of ") != NULL;
+}
+
+int hull_writeback_dump(const char *debugfs, const char *dir, char *why, size_t cap)
+{
+	const char *const argv[] = { debugfs, "-R", "rdump / writeback", "root.img", NULL };
+	/* Its messages in English, which harmless() reads. */
+	char *const environment[] = { "LC_ALL=C", "PATH=/usr/sbin:/usr/bin:/sbin:/bin", NULL };
+	int         said[2];
+	int         status;
+	int         failed = 0;
+	char       *line = NULL;
+	size_t      room = 0u;
+	ssize_t     n;
+	FILE       *from;
+	pid_t       child;
+
+	if (pipe2(said, O_CLOEXEC) != 0 || (from = fdopen(said[0], "r")) == NULL) {
+		snprintf(why, cap, "debugfs: %s", strerror(errno));
+		return -1;
+	}
+	if ((child = fork()) == 0) {
+		int null = open("/dev/null", O_RDWR | O_CLOEXEC);
+
+		if (null < 0 || chdir(dir) != 0 || dup2(null, 0) < 0 || dup2(said[1], 1) < 0 ||
+		    dup2(said[1], 2) < 0)
+			_exit(126);
+		execve(argv[0], (char *const *)argv, environment);
+		_exit(127);
+	}
+	close(said[1]);
+	/* It exits 0 whatever became of a file: a disk full half way through is
+	 * a line of its own alone, and the file's rest is missing. */
+	while (child > 0 && (n = getline(&line, &room, from)) >= 0) {
+		if (n > 0 && line[n - 1] == '\n')
+			line[n - 1] = '\0';
+		if (!harmless(line) && !failed) {
+			snprintf(why, cap, "debugfs could not dump the image's tree whole: %s", line);
+			failed = 1;
+		}
+	}
+	free(line);
+	fclose(from);
+	while (child > 0 && waitpid(child, &status, 0) < 0)
+		if (errno != EINTR)
+			child = -1;
+	if (!failed && (child < 0 || !WIFEXITED(status) || WEXITSTATUS(status) != 0)) {
+		snprintf(why, cap, "debugfs could not dump the image's tree");
+		failed = 1;
+	}
 	return failed ? -1 : 0;
 }
 
