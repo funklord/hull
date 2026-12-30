@@ -37,6 +37,8 @@
 #include "yaml.h"
 
 #define MAX_ENV   128
+#define MAX_WORDS 1024      /* of one instruction */
+#define MAX_VALUE 8192      /* an ENV's or ARG's */
 
 /* Where a translation for the dialect says its notes, and of which file;
  * NULL for `hull import`, whose notes are in what it prints. */
@@ -109,37 +111,135 @@ static char *trim(char *s)
 	return s;
 }
 
-/* A JSON array of strings, `["a","b"]`, Docker's exec form. Returns the
- * count and fills `args` (pointers into `s`, which it rewrites in place),
- * or -1 when `s` is not one. Only the escapes Docker allows, \" and \\. */
+/* The four hex digits of a \u escape at `s`, or -1. */
+static long hex_four(const char *s)
+{
+	long value = 0;
+
+	for (int i = 0; i < 4; i++) {
+		if (!isxdigit((unsigned char)s[i]))
+			return -1;
+		value = value * 16 + (isdigit((unsigned char)s[i]) ? s[i] - '0' :
+		                      tolower((unsigned char)s[i]) - 'a' + 10);
+	}
+	return value;
+}
+
+/* The JSON escape at `*s`, a backslash, decoded to `out` as at most four
+ * bytes, `*s` left past it: their count, or -1 where JSON has no such. A
+ * control byte but a newline and a tab, which no string of a spec's holds,
+ * stays the escape it was written as, 0 returned and `*s` as it was. */
+static int json_escape(const char **s, char *out)
+{
+	static const char names[] = "\"\\/nt";
+	static const char means[] = "\"\\/\n\t";
+	const char       *c = *s + 1;
+	const char       *named = *c != '\0' ? strchr(names, *c) : NULL;
+	unsigned long     point;
+	long              low;
+
+	if (named != NULL) {
+		out[0] = means[named - names];
+		*s += 2;
+		return 1;
+	}
+	if (*c == 'b' || *c == 'f' || *c == 'r')
+		return 0;
+	if (*c != 'u' || hex_four(c + 1) < 0)
+		return -1;
+	point = (unsigned long)hex_four(c + 1);
+	if (point >= 0xd800u && point < 0xdc00u && c[5] == '\\' && c[6] == 'u' &&
+	    (low = hex_four(c + 7)) >= 0xdc00 && low < 0xe000) {
+		point = 0x10000u + ((point - 0xd800u) << 10) + (unsigned long)(low - 0xdc00);
+		*s += 6;
+	} else if (point >= 0xd800u && point < 0xe000u) {
+		point = 0xfffdu;
+	}
+	if ((point < 0x20u && point != '\n' && point != '\t') || point == 0x7fu)
+		return 0;
+	*s += 6;
+	if (point < 0x80u) {
+		out[0] = (char)point;
+		return 1;
+	}
+	if (point < 0x800u) {
+		out[0] = (char)(0xc0u | point >> 6);
+		out[1] = (char)(0x80u | (point & 0x3fu));
+		return 2;
+	}
+	if (point < 0x10000u) {
+		out[0] = (char)(0xe0u | point >> 12);
+		out[1] = (char)(0x80u | (point >> 6 & 0x3fu));
+		out[2] = (char)(0x80u | (point & 0x3fu));
+		return 3;
+	}
+	out[0] = (char)(0xf0u | point >> 18);
+	out[1] = (char)(0x80u | (point >> 12 & 0x3fu));
+	out[2] = (char)(0x80u | (point >> 6 & 0x3fu));
+	out[3] = (char)(0x80u | (point & 0x3fu));
+	return 4;
+}
+
+/* A JSON array of strings, `["a","b"]`, Docker's exec form, and nothing
+ * after it: the count, and `args` pointing into `s`, which it rewrites in
+ * place. -1 where `s` is not one, `s` then as it was: `[ "$A" = 1 ] && x`
+ * is a line for the shell, as Docker takes one that is no JSON. */
 static int exec_form(char *s, char **args, int max)
 {
-	int n = 0;
+	/* Read through first and rewritten only once it is known to be one. */
+	for (int writing = 0;; writing++) {
+		const char *c = trim(s);
+		int         n = 0;
 
-	s = trim(s);
-	if (*s != '[')
-		return -1;
-	s++;
-	for (;;) {
-		char *out;
-
-		while (*s == ' ' || *s == '\t' || *s == ',')
-			s++;
-		if (*s == ']')
-			return n;
-		if (*s != '"' || n == max)
+		if (*c++ != '[')
 			return -1;
-		s++;
-		args[n++] = out = s;
-		while (*s != '"') {
-			if (*s == '\0')
+		for (;;) {
+			char *out;
+
+			c += strspn(c, " \t");
+			if (*c == ']' && n == 0)
+				break;
+			if (*c != '"' || n == max)
 				return -1;
-			if (*s == '\\' && (s[1] == '"' || s[1] == '\\'))
-				s++;
-			*out++ = *s++;
+			c++;
+			out = s + (c - s);
+			if (writing)
+				args[n] = out;
+			n++;
+			while (*c != '"') {
+				char decoded[4];
+				int  length = 1;
+
+				if (*c == '\0')
+					return -1;
+				decoded[0] = *c;
+				if (*c != '\\')
+					c++;
+				else if ((length = json_escape(&c, decoded)) < 0)
+					return -1;
+				if (length == 0) {          /* left as it is written */
+					length = c[1] == 'u' ? 6 : 2;
+					if (writing)
+						memmove(out, c, (size_t)length);
+					c += length;
+				} else if (writing) {
+					memcpy(out, decoded, (size_t)length);
+				}
+				out += length;
+			}
+			c++;
+			if (writing)
+				*out = '\0';
+			c += strspn(c, " \t");
+			if (*c == ']')
+				break;
+			if (*c++ != ',')
+				return -1;
 		}
-		s++;
-		*out = '\0';
+		if (c[1 + strspn(c + 1, " \t")] != '\0')
+			return -1;
+		if (writing)
+			return n;
 	}
 }
 
@@ -501,8 +601,8 @@ static void set_workdir(build *b, const char *dir)
  * form: ["a","b"] gives the words, a shell line gives /bin/sh -c LINE. */
 static void runtime_words(sb *rt, const char *key, char *arg)
 {
-	char *words[64];
-	int   n = exec_form(arg, words, 64);
+	char *words[MAX_WORDS];
+	int   n = exec_form(arg, words, MAX_WORDS);
 
 	sb_str(rt, "\n    (");
 	sb_str(rt, key);
@@ -521,15 +621,15 @@ static void runtime_words(sb *rt, const char *key, char *arg)
  * take a space list or an exec form; EXPOSE's ports gain /tcp where bare. */
 static void runtime_list(sb *rt, const char *key, char *arg, int ports)
 {
-	char *words[64];
-	int   n = exec_form(arg, words, 64);
+	char *words[MAX_WORDS];
+	int   n = exec_form(arg, words, MAX_WORDS);
 	char *save;
 
 	sb_str(rt, "\n    (");
 	sb_str(rt, key);
 	if (n < 0) {
 		n = 0;
-		for (char *w = strtok_r(trim(arg), " \t", &save); w != NULL && n < 64;
+		for (char *w = strtok_r(trim(arg), " \t", &save); w != NULL && n < MAX_WORDS;
 		     w = strtok_r(NULL, " \t", &save))
 			words[n++] = w;
 	}
@@ -678,12 +778,12 @@ static char *run_options(build *b, char *arg)
 static void do_run(build *b, char *arg)
 {
 	char  name[32];
-	char *words[64];
+	char *words[MAX_WORDS];
 	sb    joined = { NULL, 0u, 0u, 0 };
 	int   n;
 
 	arg = run_options(b, arg);
-	n = exec_form(arg, words, 64);
+	n = exec_form(arg, words, MAX_WORDS);
 	snprintf(name, sizeof name, "run-%u", ++b->step_no);
 	/* Words run as they are, and a line in SHELL's shell, each by a line of
 	 * /bin/sh's, which a step's is. */
@@ -850,7 +950,7 @@ static void after_copy(build *b, const char *tool, const char *value, const char
 static void do_copy(build *b, const char *instr, char *arg)
 {
 	char  name[32];
-	char *words[64];
+	char *words[MAX_WORDS];
 	int   n = 0;
 	char *save;
 	char *dst;
@@ -867,7 +967,7 @@ static void do_copy(build *b, const char *instr, char *arg)
 			if (*save != '\0')
 				w[strlen(w)] = ' ';
 			listed = w;
-			if ((n = exec_form(listed, words, 64)) < 0)
+			if ((n = exec_form(listed, words, MAX_WORDS)) < 0)
 				n = 0;
 			break;
 		}
@@ -3016,7 +3116,7 @@ static hull_yaml_node *built_health(hull_yaml *y, const hull_yaml_node *build)
 		char           *p = trim(line);
 		size_t          n = strlen(p);
 		hull_yaml_node *test;
-		char           *words[64];
+		char           *words[MAX_WORDS];
 		int             count;
 
 		if (*p == '#' || (n == 0u && at > 0u))
@@ -3066,7 +3166,7 @@ static hull_yaml_node *built_health(hull_yaml *y, const hull_yaml_node *build)
 			continue;
 		}
 		p = trim(p + 3);
-		count = exec_form(p, words, 64);
+		count = exec_form(p, words, MAX_WORDS);
 		if ((test = hull_yaml_new(y, HULL_YAML_LIST, NULL)) == NULL ||
 		    hull_yaml_add(y, test, NULL,
 		                  hull_yaml_new(y, HULL_YAML_SCALAR, count >= 0 ? "CMD" : "CMD-SHELL")) != 0)

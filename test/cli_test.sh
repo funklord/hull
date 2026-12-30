@@ -202,6 +202,18 @@ gb '\(unpack true\)'
 gb '; not translated: HEALTHCHECK'
 printf 'RUN true\n' > "$dir/nofrom.in"
 expect 2 'has no FROM' "$hull" import "$dir/nofrom.in"
+mkdir -p "$dir/values"
+# The exec form is JSON and nothing but: its escapes read, and a line that
+# opens as one and is none, a test in a shell, left whole for the shell.
+cat > "$dir/values/exec.in" <<'DF'
+FROM debian:13
+RUN [ "$A" = 1 ] || exit 3
+RUN ["a"] && echo hi
+CMD ["printf", "a\nb\/c\u0041\u00e9"]
+DF
+expect 0 '\(run "\[ \\"\$A\\" = 1 \] \|\| exit 3"\)' "$hull" import "$dir/values/exec.in"
+expect 0 '\(run "\[\\"a\\"\] && echo hi"\)' "$hull" import "$dir/values/exec.in"
+expect 0 "\\(cmd \"printf\" \"a\\\\nb/cA$(printf '\303\251')\"\\)" "$hull" import "$dir/values/exec.in"
 # ARG: FROM takes the globals, a stage's own reach its later lines, a RUN
 # has them as its environment and no image keeps them; --build-arg wins
 # over a default, and --target ends the image at that stage.
