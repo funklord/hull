@@ -54,9 +54,11 @@ expect() {
 	pattern=$2
 	shift 2
 	cases=$((cases + 1))
-	out=$(timeout "${limit:-10}" "$@" 2>&1)
+	# Only what bounds a hang: DOS alone took 14 s to start and end on a
+	# host at load 130, and at 10 its cases failed for the host's sake.
+	out=$(timeout "${limit:-60}" "$@" 2>&1)
 	got=$?
-	limit=10
+	limit=60
 	if [ "$got" != "$want" ]; then
 		fail "$* exited $got, wanted $want" "$out"
 	elif ! printf '%s\n' "$out" | grep -Eq -- "$pattern"; then
@@ -69,7 +71,7 @@ refute() {
 	pattern=$1
 	shift
 	cases=$((cases + 1))
-	out=$(timeout 10 "$@" 2>&1)
+	out=$(timeout 60 "$@" 2>&1)
 	if printf '%s\n' "$out" | grep -Eq -- "$pattern"; then
 		fail "$*: a line matches /$pattern/" "$out"
 	fi

@@ -16,7 +16,7 @@ It speaks enough of the distribution spec to be pulled from, and as a real
 registry does: a manifest wants a bearer token, which /token gives for the
 scope asked; a blob is redirected to localhost, another host by name, which
 refuses a request that carries the token; and a layer is sent in chunks,
-the rest by length. It serves for 300 seconds at most.
+the rest by length. It serves for LIFE seconds at most.
 """
 
 import gzip
@@ -32,6 +32,9 @@ import threading
 import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
+# The longest a server lives: past what a suite takes on a host at load 120,
+# where 300 left the last half of pull_test.sh with no registry.
+LIFE = 2400
 TOKEN = "test-token"
 # test/private's token is given only for these credentials; test/basic
 # asks for them itself, by Basic.
@@ -424,7 +427,7 @@ def serve(root, cert, key, address="127.0.0.1", name="port"):
 	with open(os.path.join(root, name + ".new"), "w") as f:
 		f.write("%d\n" % server.server_address[1])
 	os.rename(os.path.join(root, name + ".new"), os.path.join(root, name))
-	threading.Thread(target=lambda: (time.sleep(300), server.shutdown()), daemon=True).start()
+	threading.Thread(target=lambda: (time.sleep(LIFE), server.shutdown()), daemon=True).start()
 	server.serve_forever()
 
 
@@ -493,7 +496,7 @@ def serve_proxy(root):
 	with open(os.path.join(root, "proxy-port.new"), "w") as f:
 		f.write("%d\n" % listener.getsockname()[1])
 	os.rename(os.path.join(root, "proxy-port.new"), os.path.join(root, "proxy-port"))
-	threading.Thread(target=lambda: (time.sleep(300), os._exit(0)), daemon=True).start()
+	threading.Thread(target=lambda: (time.sleep(LIFE), os._exit(0)), daemon=True).start()
 	while True:
 		client, _ = listener.accept()
 		threading.Thread(target=one, args=(client,), daemon=True).start()

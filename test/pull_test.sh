@@ -94,10 +94,13 @@ timeout 60 python3 "$here/registry.py" build "$root/registry" "$probe" "$arch" |
 	{ echo "pull_test: the test's images could not be built" >&2; exit 2; }
 ln -s ../registry/blobs "$root/wrong/blobs"
 ln -s ../registry/repos "$root/wrong/repos"
-(exec timeout -k 2 300 python3 "$here/registry.py" serve "$root/registry" "$root/registry.pem" \
+# Longer than the suite ever takes, as registry.py's own LIFE: situc's verify
+# alone is a minute of processor time, five of a host's at load 120, and at
+# 300 s the registry was gone and 79 cases after it refused.
+(exec timeout -k 2 2400 python3 "$here/registry.py" serve "$root/registry" "$root/registry.pem" \
 	"$root/registry.key" 2> "$root/registry.log") &
 server=$!
-(exec timeout -k 2 300 python3 "$here/registry.py" serve "$root/wrong" "$root/wrong.pem" \
+(exec timeout -k 2 2400 python3 "$here/registry.py" serve "$root/wrong" "$root/wrong.pem" \
 	"$root/wrong.key" 2> "$root/wrong.log") &
 wrong_server=$!
 # Each stopped at the end by its pid, timeout's, which passes the TERM on;
@@ -187,7 +190,7 @@ cases=$((cases + 1))
 tree_hex=$(printf '%s\n' "$pulled" | sed -n 's/^.* sha256:\([0-9a-f]\{64\}\)$/\1/p' | tail -1)
 printf 'manifest pulled %s\n' "$(od -An -v -tx1 "$store/manifests/sha256/$tree_hex" | tr -s ' \n' '  ' | sed 's/^ //; s/ $//' | tr a-f A-F)" \
 	> "$root/pulled.vectors"
-verified=$(timeout 300 "$situc" verify "$here/../manifest/manifest.situ" "$root/pulled.vectors" 2>&1)
+verified=$(timeout 900 "$situc" verify "$here/../manifest/manifest.situ" "$root/pulled.vectors" 2>&1)
 printf '%s\n' "$verified" | grep -q '^situc: 1 vectors conform to' ||
 	fail "the pulled manifest is not the schema's" "$verified"
 # A config that names no workdir: `/`, which the schema requires one of.
@@ -493,7 +496,7 @@ expect 1 'linux/s390x, linux/ppc64le' "$hull" pull "$bad:elsewhere"
 # credentials, which go as Basic, percent-decoded; a 403 is said; a proxy
 # of another kind is refused before anything is dialled.
 mkdir -p "$root/proxy"
-(exec timeout -k 2 300 python3 "$here/registry.py" serve-proxy "$root/proxy" 2> "$root/proxy.err") &
+(exec timeout -k 2 2400 python3 "$here/registry.py" serve-proxy "$root/proxy" 2> "$root/proxy.err") &
 proxy_server=$!
 tries=0
 until [ -s "$root/proxy/proxy-port" ] || [ "$tries" -ge 40 ]; do
@@ -548,13 +551,13 @@ expect 1 'its repository is not one' "$hull" pull "127.0.0.1:$port/Test/Image:1"
 # trust store involved, and a push back. The refusals are the point: the
 # certificate cases above stay refused on the loopback, a peer that speaks
 # TLS being held to it, and these are the two ways round the rule.
-(exec timeout -k 2 300 python3 "$here/registry.py" serve "$root/registry" plain - 127.0.0.1 plainport \
+(exec timeout -k 2 2400 python3 "$here/registry.py" serve "$root/registry" plain - 127.0.0.1 plainport \
 	2> "$root/plain.log") &
 plain_server=$!
 elsewhere=$(hostname -I 2> /dev/null | tr ' ' '\n' | grep -v '^127\.' | grep -F . | head -1)
 far_server=
 if [ -n "$elsewhere" ]; then
-	(exec timeout -k 2 300 python3 "$here/registry.py" serve "$root/registry" plain - "$elsewhere" farport \
+	(exec timeout -k 2 2400 python3 "$here/registry.py" serve "$root/registry" plain - "$elsewhere" farport \
 		2> "$root/far.log") &
 	far_server=$!
 fi
