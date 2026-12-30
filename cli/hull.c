@@ -10176,6 +10176,42 @@ static int disk_write(const char *file, const char *target)
 	return 0;
 }
 
+/* FILE open for a command to write its output to: a file made anew beside
+ * the one it is to be, which stays as it is until this one is whole, or, a
+ * pipe or a device, itself, `part` then empty. -1 with `why`. */
+static int output_open(const char *file, char *real, char *part, size_t cap, char *why, size_t why_cap)
+{
+	struct stat is;
+	int         fd;
+
+	part[0] = '\0';
+	if (stat(file, &is) != 0 || S_ISREG(is.st_mode))
+		return hull_file_beside(file, real, part, cap, why, why_cap);
+	if ((fd = open(file, O_WRONLY | O_CLOEXEC)) < 0)
+		snprintf(why, why_cap, "%s: %s", file, strerror(errno));
+	return fd;
+}
+
+/* The file output_open() gave, `status` 0 where it was written whole, put in
+ * its place, or removed: `status`, or -1 with `why`. */
+static int output_close(int fd, int status, const char *file, const char *real, const char *part, char *why,
+                        size_t why_cap)
+{
+	if (close(fd) != 0 && status == 0) {
+		snprintf(why, why_cap, "%s: %s", file, strerror(errno));
+		status = -1;
+	}
+	if (part[0] == '\0')
+		return status;
+	if (status == 0 && rename(part, real) != 0) {
+		snprintf(why, why_cap, "%s: %s", file, strerror(errno));
+		status = -1;
+	}
+	if (status != 0)
+		unlink(part);
+	return status;
+}
+
 /* `hull pack [--against BASE] SRC FILE` (section 3.13): the tree SRC is,
  * a directory -- committed first, its owners as a commit takes them -- or
  * a stored ref, as one file, its manifest's hash printed; against BASE,
@@ -10188,6 +10224,8 @@ static int pack(const char *source, const char *against, const char *file)
 	char       base[200];
 	char       hex[65];
 	char       why[4400] = "";
+	char       real[PATH_MAX];
+	char       part[PATH_MAX + 32];
 	int        status;
 	int        fd;
 
@@ -10199,17 +10237,14 @@ static int pack(const char *source, const char *against, const char *file)
 		fprintf(stderr, "hull: pack: %s\n", why);
 		return 1;
 	}
-	if ((fd = open(file, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0644)) < 0) {
+	if ((fd = output_open(file, real, part, sizeof part, why, sizeof why)) < 0) {
 		hull_store_close(&store);
-		fprintf(stderr, "hull: pack: %s: %s\n", file, strerror(errno));
+		fprintf(stderr, "hull: pack: %s\n", why);
 		return 1;
 	}
 	status = hull_store_pack(&store, name, against != NULL ? base : NULL, fd, hex, why, sizeof why);
 	hull_store_close(&store);
-	if (close(fd) != 0 && status == 0)
-		snprintf(why, sizeof why, "%s: %s", file, strerror(errno)), status = -1;
-	if (status != 0) {
-		unlink(file);
+	if (output_close(fd, status, file, real, part, why, sizeof why) != 0) {
 		fprintf(stderr, "hull: pack: %s\n", why);
 		return 1;
 	}
@@ -10282,6 +10317,8 @@ static int export_tar(const char *source, const char *file)
 	char       name[200];
 	char       arch[64];
 	char       why[4400] = "";
+	char       real[PATH_MAX];
+	char       part[PATH_MAX + 32];
 	size_t     length = strlen(file);
 	int        to_stdout = strcmp(file, "-") == 0;
 	int        status;
@@ -10313,12 +10350,12 @@ static int export_tar(const char *source, const char *file)
 		fprintf(stderr, "hull: export: %s\n", why);
 		return 1;
 	}
-	out->fd = to_stdout ? 1 : open(file, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0644);
+	out->fd = to_stdout ? 1 : output_open(file, real, part, sizeof part, why, sizeof why);
 	if (out->fd < 0) {
 		hull_store_close(&store);
 		ZSTD_freeCCtx(out->zstd);
 		free(out);
-		fprintf(stderr, "hull: export: %s: %s\n", file, strerror(errno));
+		fprintf(stderr, "hull: export: %s\n", why);
 		return 1;
 	}
 	status = hull_store_layer(&store, name, tar_sink, out, arch, why, sizeof why);
@@ -10327,15 +10364,11 @@ static int export_tar(const char *source, const char *file)
 		status = -1;
 	if (status != 0 && why[0] == '\0')
 		snprintf(why, sizeof why, "%s: %s", file, out->failed ? strerror(errno) : "not written");
-	if (!to_stdout && close(out->fd) != 0 && status == 0) {
-		snprintf(why, sizeof why, "%s: %s", file, strerror(errno));
-		status = -1;
-	}
+	if (!to_stdout)
+		status = output_close(out->fd, status, file, real, part, why, sizeof why);
 	ZSTD_freeCCtx(out->zstd);
 	free(out);
 	if (status != 0) {
-		if (!to_stdout)
-			unlink(file);
 		fprintf(stderr, "hull: export: %s\n", why);
 		return 1;
 	}

@@ -827,6 +827,14 @@ cmp -s "$root/second.list" "$root/fromdelta.list" ||
 	fail "a pack against a base, unpacked after it, is not the tree" \
 		"$(diff "$root/second.list" "$root/fromdelta.list" 2>&1 | head)"
 expect 1 'pack: no/such:1: no such ref' "$hull" pack --against no/such:1 second/tree:1 "$root/none.hull"
+# What a file held stays where its new pack or tar is not made whole: a ref
+# misspelt had it emptied, and then removed.
+printf 'the last release\n' > "$root/release"
+expect 1 'pack: no/such:1: no such ref' "$hull" pack no/such:1 "$root/release"
+expect 1 'export: no/such:1: no such ref' "$hull" export --tar no/such:1 "$root/release"
+cases=$((cases + 1))
+[ "$(cat "$root/release")" = 'the last release' ] && ! ls "$root"/release.part-* > /dev/null 2>&1 ||
+	fail "a pack or a tar that was not made took the file's place" "$(ls -l "$root"/release*)"
 # Within a file (Appendix C): a large file of the base's, a byte of it
 # changed, packed as a recipe against the base's object -- the pack
 # version 2, its object said a recipe, and much smaller than the file --
