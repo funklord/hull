@@ -664,15 +664,19 @@ bool new_machine_dialog::pull(const QString &image)
 	QProgressDialog progress(QStringLiteral("Fetching %1...").arg(image), QStringLiteral("Cancel"),
 	                         0, 0, this);
 	QEventLoop      wait;
+	QByteArray      output;
 
 	progress.setWindowTitle(QStringLiteral("Pull"));
 	progress.setWindowModality(Qt::WindowModal);
 	progress.setMinimumDuration(0);
 	fetch.setProcessChannelMode(QProcess::MergedChannels);
 	fetch.setStandardInputFile(QProcess::nullDevice());
-	connect(&fetch, &QProcess::readyRead, &progress, [&fetch, &progress, image]() {
-		/* Its newest line under the name, as the layers come. */
-		const QStringList said = QString::fromUtf8(fetch.readAll()).trimmed().split(QLatin1Char('\n'));
+	connect(&fetch, &QProcess::readyRead, &progress, [&fetch, &progress, &output, image]() {
+		/* Its newest line under the name, as the layers come; the end
+		 * of it all kept, which says why where it fails. */
+		output = (output + fetch.readAll()).right(4096);
+
+		const QStringList said = QString::fromUtf8(output).trimmed().split(QLatin1Char('\n'));
 
 		if (!said.last().isEmpty())
 			progress.setLabelText(QStringLiteral("Fetching %1...\n%2").arg(image, said.last().left(80)));
@@ -684,9 +688,13 @@ bool new_machine_dialog::pull(const QString &image)
 	if (fetch.state() != QProcess::NotRunning)
 		wait.exec();
 	progress.reset();
-	if (fetch.exitStatus() != QProcess::NormalExit || fetch.exitCode() != 0) {
+	output += fetch.readAll();
+	if (fetch.error() == QProcess::FailedToStart || fetch.exitStatus() != QProcess::NormalExit ||
+	    fetch.exitCode() != 0) {
+		const QString said = QString::fromUtf8(output).trimmed().right(300);
+
 		problem->setText(QStringLiteral("hull pull %1 failed: %2")
-		                     .arg(image, QString::fromUtf8(fetch.readAll()).trimmed().right(300)));
+		                     .arg(image, said.isEmpty() ? fetch.errorString() : said));
 		return false;
 	}
 	return true;

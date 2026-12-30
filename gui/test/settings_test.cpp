@@ -1088,6 +1088,39 @@ int main(int argc, char **argv)
 		check(QFile::exists(restored), "a restore is not ended half way by closing the window on it");
 	}
 
+	/* A pull that fails: why, not only that it did. */
+	{
+		const QString fake = dir + QStringLiteral("/fake-pull");
+		QFile         script(fake);
+
+		script.open(QIODevice::WriteOnly);
+		script.write("#!/bin/sh\n"
+		             "if [ \"$1\" = pull ]; then\n"
+		             "\techo 'hull: pull: nosuch:1: the registry has none of that name'\n"
+		             "\tsleep 0.5; exit 1\n"
+		             "fi\n"
+		             "echo \"f:1:1: web on ns (ns): source.ref.nosuch: rejected: not in the store: hull pull nosuch:1\"\n"
+		             "exit 1\n");
+		script.close();
+		script.setPermissions(QFile::ReadOwner | QFile::WriteOwner | QFile::ExeOwner);
+
+		new_machine_dialog dialog(fake, {}, QStringLiteral("nosuch:1"));
+		QString            said;
+
+		for (QLineEdit *edit : dialog.findChildren<QLineEdit *>())
+			if (edit->text().startsWith(machines_home()))
+				edit->setText(dir + QStringLiteral("/pulled"));
+		QTimer::singleShot(1500, &dialog, [] {
+			if (auto *asked = qobject_cast<QMessageBox *>(QApplication::activeModalWidget()))
+				asked->button(QMessageBox::Yes)->click();
+		});
+		dialog.accept();
+		for (const QLabel *label : dialog.findChildren<QLabel *>())
+			if (label->text().startsWith(QStringLiteral("hull pull nosuch:1 failed")))
+				said = label->text();
+		check(said.contains(QStringLiteral("the registry has none of that name")), "a pull's failure says why", said);
+	}
+
 	/* A key held as a VNC screen loses the keyboard -- Alt, of the Alt+Tab
 	 * that leaves it -- let go of in the guest, which has no other way to
 	 * know. */
