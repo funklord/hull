@@ -4272,13 +4272,45 @@ static void handle_logs(client *c, uint32_t ch, const hull_sexpr_doc *body)
 	add_follower(s, c, ch, s->log.start, follow ? FOLLOW_ON : s->log.end);
 }
 
+/* A run of `c`'s own of the machine a stop names, still in its pool's line,
+ * taken out of it: left there it would start once a slot came, after it was
+ * told to stop. Whether there was one; the stop is refused, the run ended. */
+static int stop_waiting(client *c, uint32_t ch, const hull_sexpr_doc *body)
+{
+	hull_sexpr_form value;
+	char            id[64];
+
+	if (!hull_msg_find(body, "machine", &value) || !hull_msg_string(body, &value, id, sizeof id))
+		return 0;
+	for (unsigned i = 0u; i < MAX_WAITING; i++) {
+		waiting       *w = &waiters[i];
+		hull_sexpr_doc doc;
+		char           waits[64];
+		uint32_t       run;
+
+		if (!w->used || &clients[w->client] != c || client_generation[w->client] != w->generation ||
+		    hull_sexpr_open(&doc, w->body, w->length, HULL_SEXPR_CANONICAL, NULL) != HULL_SEXPR_OK ||
+		    !hull_msg_is(&doc, "run") || !hull_msg_find(&doc, "machine", &value) ||
+		    !hull_msg_string(&doc, &value, waits, sizeof waits) || strcmp(waits, id) != 0)
+			continue;
+		run = w->ch;
+		free(w->body);
+		*w = (waiting){ 0 };
+		fprintf(stderr, "hull core: %s: stopped while it waited for a slot of its pool\n", id);
+		send_error(c, ch, "it waits for a slot of its pool, and waits no more");
+		send_error(c, run, "stopped while waiting for a slot of its pool");
+		return 1;
+	}
+	return 0;
+}
+
 static void handle_stop(client *c, uint32_t ch, const hull_sexpr_doc *body)
 {
 	hull_sexpr_form value;
 	long long       timeout;
-	slot           *s = named(c, ch, body);
+	slot           *s;
 
-	if (s == NULL)
+	if (stop_waiting(c, ch, body) || (s = named(c, ch, body)) == NULL)
 		return;
 	timeout = -1;
 	if (hull_msg_find(body, "timeout_ms", &value) && !hull_msg_long(body, &value, &timeout)) {

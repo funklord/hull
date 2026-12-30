@@ -4318,6 +4318,43 @@ out=$(cd / && timeout 30 "$hull_abs" run -f "$root/pnext.conf" 2>&1)
 	printf '%s\n' "$out" | grep -qx 'ran' ||
 	fail "a run that waits for a slot did not say so, or did not run once it freed" "$out"
 wait "$pholder" 2>/dev/null
+# One told to stop leaves the line where its name's last run is still listed,
+# as pnext's is now; and so does each machine of a file, which had started
+# once the one before it had stopped, and been waited for.
+printf '(machines (pfirst (source "dir:%s") (backend chroot) (pool "tpool") (command "/probe" "say" "ready" "sleep" "20"))\n (pnext (source "dir:%s") (backend chroot) (pool "tpool") (after pfirst) (command "/probe" "say" "ran" "sleep" "20")))\n' \
+	"$root/rootfs" "$root/rootfs" > "$root/pfile.conf"
+for waits in pnext pfile; do
+	rm -f "$root/pholder.out" "$root/pterm.out"
+	pholder=
+	if [ "$waits" = pnext ]; then
+		(cd / && exec timeout -k 2 30 "$hull_abs" run -f "$root/pholder.conf" > "$root/pholder.out" 2>&1) &
+		pholder=$!
+		tries=0
+		until grep -q '^ready$' "$root/pholder.out" 2>/dev/null || [ "$tries" -ge 40 ]; do
+			tries=$((tries + 1))
+			sleep 0.25
+		done
+	fi
+	(cd / && exec timeout -k 2 40 "$hull_abs" run -f "$root/$waits.conf" > "$root/pterm.out" 2>&1) &
+	pterm=$!
+	tries=0
+	until grep -q 'waiting for a slot' "$root/pterm.out" 2>/dev/null || [ "$tries" -ge 300 ]; do
+		tries=$((tries + 1))
+		sleep 0.1
+	done
+	kill -TERM "$pterm"
+	tries=0
+	while kill -0 "$pterm" 2>/dev/null && [ "$tries" -lt 40 ]; do
+		tries=$((tries + 1))
+		sleep 0.1
+	done
+	cases=$((cases + 1))
+	[ "$tries" -lt 40 ] && ! grep -Eq '^(pnext +[|] )?ran$' "$root/pterm.out" ||
+		fail "$waits, told to stop as it waited for a slot, waited on or ran" "$(cat "$root/pterm.out")"
+	[ -z "$pholder" ] || kill -TERM "$pholder" 2>/dev/null
+	wait "$pterm" $pholder 2>/dev/null
+done
+rm -f "$root/pfile.conf"
 expect 125 'pool nosuchpool is not one the user.s pools.conf names' "$hull" run -f "$root/pnowhere.conf"
 # A pool of hosts (section 4.12): a run is placed on one of its hosts
 # before it is planned, "local" this one, by a place the frontend holds
