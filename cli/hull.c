@@ -8382,7 +8382,7 @@ static int ova_import(const char *image, const char *dir)
 		return 1;
 	}
 	{
-		const char *const argv[] = { "tar", "-xf", image, "-C", work, "--no-same-owner", NULL };
+		const char *const argv[] = { "tar", "--force-local", "-xf", image, "-C", work, "--no-same-owner", NULL };
 
 		if (run_child(argv) != 0) {
 			fprintf(stderr, "hull: media import: %s is not an appliance's tar\n", image);
@@ -8509,7 +8509,7 @@ static int vagrant_box_add(const char *name, const char *file)
 		return 1;
 	}
 	{
-		const char *const argv[] = { "tar", "-xf", file, "-C", work, "--no-same-owner", NULL };
+		const char *const argv[] = { "tar", "--force-local", "-xf", file, "-C", work, "--no-same-owner", NULL };
 
 		if (run_child(argv) != 0) {
 			fprintf(stderr, "hull: vagrant: %s is not a box's tar\n", file);

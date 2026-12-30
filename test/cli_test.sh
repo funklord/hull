@@ -6384,6 +6384,10 @@ expect 0 'source "image:\./disk\.img"' "$hull" plan --resolved -f "$root/applian
 # disk that is a link is refused there too, and nothing is made.
 ln -s ../secret.img "$root/appliance/box-disk1.vmdk"
 (cd "$root/appliance" && tar -cf box.ova link.ovf box-disk1.vmdk)
+# A colon in its name is no host's for tar to fetch it from.
+cp "$root/appliance/box.ova" "$root/appliance/a:box.ova"
+expect 1 'its disk, box-disk1\.vmdk, is a link or a device' sh -c 'cd "$1" && exec "$2" media import a:box.ova taken' \
+	sh "$root/appliance" "$hull_abs"
 expect 1 'its disk, box-disk1\.vmdk, is a link or a device' \
 	"$hull" media import "$root/appliance/box.ova" "$root/appliance/taken"
 cases=$((cases + 1))
