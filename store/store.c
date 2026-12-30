@@ -648,14 +648,30 @@ static int set_ref(hull_store *store, const char *ref, const char *hex, char *wh
 
 /* --- committing a tar ------------------------------------------------------ */
 
-/* The octal number in a ustar field of `width`, or 0 where it is none. */
-static unsigned long long tar_octal(const uint8_t *field, size_t width)
+/* `name`, a tar's, made the path a manifest has for it, in place: no
+ * leading slash, which tar takes off, nor a `.` or an empty part; "" for
+ * the root itself. -1 where a part is `..`, which a tree cannot hold. */
+static int tar_name(char *name)
 {
-	unsigned long long value = 0u;
+	const char *from = name;
+	char       *to = name;
 
-	for (size_t i = 0u; i < width && field[i] >= '0' && field[i] <= '7'; i++)
-		value = value * 8u + (unsigned long long)(field[i] - '0');
-	return value;
+	while (*from != '\0') {
+		size_t n = strcspn(from, "/");
+
+		if (n == 2u && from[0] == '.' && from[1] == '.')
+			return -1;
+		if (n != 0u && !(n == 1u && from[0] == '.')) {
+			if (to != name)
+				*to++ = '/';
+			memmove(to, from, n);
+			to += n;
+		}
+		from += n;
+		from += *from == '/';
+	}
+	*to = '\0';
+	return 0;
 }
 
 /* All of `n` bytes from `fd`. 0, or -1. */
@@ -927,6 +943,7 @@ static int read_tar(hull_store *store, walk *w, int fd, const char *const *drop,
 		unsigned long long size;
 		unsigned long long uid;
 		unsigned long long gid;
+		long long          said[4];  /* the header's size, owner, group and mode */
 		char               type = (char)block[156];
 		int                empty = 1;
 		item              *it;
@@ -940,7 +957,15 @@ static int read_tar(hull_store *store, walk *w, int fd, const char *const *drop,
 			continue;
 		}
 		zeroes = 0;
-		size = pax.has_size ? pax.size : tar_octal(block + 124, 12u);
+		said[0] = hull_tar_number(block + 124, 12u);
+		said[1] = hull_tar_number(block + 108, 8u);
+		said[2] = hull_tar_number(block + 116, 8u);
+		said[3] = hull_tar_number(block + 100, 8u);
+		size = pax.has_size ? pax.size : (unsigned long long)said[0];
+		if (size > (unsigned long long)LLONG_MAX - 1024u) {
+			say(w->why, w->why_cap, "the tree's tar", "an entry's size is not a number");
+			goto fail;
+		}
 		if (type == 'x') {
 			uint8_t *records = size <= (16u << 20) ? malloc((size_t)size) : NULL;
 			int      ok = records != NULL && read_all(fd, records, (size_t)size) == 0 &&
@@ -988,6 +1013,11 @@ static int read_tar(hull_store *store, walk *w, int fd, const char *const *drop,
 		 * which POSIX says to extract as a regular file. */
 		if (type == '\0' || type == '7')
 			type = '0';
+		if ((pax.path != NULL && strlen(pax.path) >= sizeof name) ||
+		    (pax.link != NULL && strlen(pax.link) >= sizeof link)) {
+			say(w->why, w->why_cap, "the tree's tar", "a path of it is longer than a path may be");
+			goto fail;
+		}
 		snprintf(name, sizeof name, "%s", pax.path != NULL ? pax.path : "");
 		/* ustar's name, after its prefix where it has one: a path past
 		 * 100 bytes split at a slash, as POSIX writers split it. Only in
@@ -1005,20 +1035,18 @@ static int read_tar(hull_store *store, walk *w, int fd, const char *const *drop,
 		/* A tree tarred as `tar -C DIR -cf X .` names everything from ./,
 		 * and the root itself ./: the root is the manifest's, not an
 		 * entry of it, and the rest are named from it. */
-		while (name[0] == '.' && name[1] == '/')
-			memmove(name, name + 2, strlen(name + 2) + 1u);
-		if (strcmp(name, ".") == 0)
-			name[0] = '\0';
+		if (tar_name(name) != 0) {
+			say(w->why, w->why_cap, name, "an entry of the tar outside its tree");
+			goto fail;
+		}
 		snprintf(link, sizeof link, "%s", pax.link != NULL ? pax.link : "");
 		if (pax.link == NULL) {
 			memcpy(link, block + 157, 100u);
 			link[100] = '\0';
 		}
-		uid = pax.has_uid ? pax.uid : tar_octal(block + 108, 8u);
-		gid = pax.has_gid ? pax.gid : tar_octal(block + 116, 8u);
+		uid = pax.has_uid ? pax.uid : (unsigned long long)said[1];
+		gid = pax.has_gid ? pax.gid : (unsigned long long)said[2];
 		length = strlen(name);
-		while (length > 0u && name[length - 1u] == '/')
-			name[--length] = '\0';
 		/* A sparse file, GNU's old 'S' or pax's GNU.sparse.*: its data
 		 * is a map and the pieces it places, which read as the file's
 		 * bytes would be another file. Refused rather than left out, a
@@ -1044,16 +1072,21 @@ static int read_tar(hull_store *store, walk *w, int fd, const char *const *drop,
 			pax_clear(&pax);
 			continue;
 		}
+		/* An owner misread is root's, and what it may not write it may. */
+		if (uid > UINT32_MAX || gid > UINT32_MAX || said[3] < 0) {
+			say(w->why, w->why_cap, name, "its owner or its mode in the tar is not a number");
+			goto fail;
+		}
 		if ((it = add_item(w)) == NULL || (it->path = strdup(name)) == NULL) {
 			say(w->why, w->why_cap, "out of memory", NULL);
 			goto fail;
 		}
-		it->st.st_mode = (mode_t)(tar_octal(block + 100, 8u) & 07777) |
+		it->st.st_mode = (mode_t)(said[3] & 07777) |
 		                 (type == '5' ? S_IFDIR : type == '2' ? S_IFLNK : type == '6' ? S_IFIFO :
 		                  type == '3' ? S_IFCHR : type == '4' ? S_IFBLK : S_IFREG);
 		if (type == '3' || type == '4')
-			it->st.st_rdev = makedev((unsigned)tar_octal(block + 329, 8u),
-			                         (unsigned)tar_octal(block + 337, 8u));
+			it->st.st_rdev = makedev((unsigned)hull_tar_number(block + 329, 8u),
+			                         (unsigned)hull_tar_number(block + 337, 8u));
 		/* Root inside the machine is the class root, as the user's own file
 		 * is in a directory's commit; any other owner is its ids, the
 		 * user's own uid among them: a machine's uid 1000 is not the
@@ -1074,15 +1107,11 @@ static int read_tar(hull_store *store, walk *w, int fd, const char *const *drop,
 		/* A hard link: the file it names, an entry before it, once the
 		 * whole tar is read (resolve_hardlinks). */
 		if (type == '1') {
-			char  *named = link;
-			size_t n;
-
-			while (named[0] == '.' && named[1] == '/')
-				named += 2;
-			n = strlen(named);
-			while (n > 0u && named[n - 1u] == '/')
-				named[--n] = '\0';
-			if ((it->hardlink = strdup(named)) == NULL) {
+			if (tar_name(link) != 0) {
+				say(w->why, w->why_cap, name, "a hard link to a file outside the tar's tree");
+				goto fail;
+			}
+			if ((it->hardlink = strdup(link)) == NULL) {
 				say(w->why, w->why_cap, "out of memory", NULL);
 				goto fail;
 			}
@@ -1108,6 +1137,61 @@ fail:
 	pax_clear(&pax);
 	w->failed = 1;
 	return -1;
+}
+
+/* The directories above an entry which a tar does not hold, `tar -cf X a/b/f`
+ * having no a/b: made up as extracting makes them, root's and 0755, since a
+ * tree is made and mounted from the entries alone. The items are in their
+ * paths' order, so whatever is beneath one directory is together. An entry
+ * beneath a file or a symlink has no place, and is refused. 0, or -1. */
+static int add_parents(walk *w)
+{
+	size_t given = w->count;
+
+	for (size_t i = 0u; i < given; i++) {
+		char  *path = w->items[i].path;
+		size_t n = strlen(path);
+
+		while (n > 0u) {
+			const char *before = i > 0u ? w->items[i - 1u].path : "";
+			item        key = { 0 };
+			const item *found;
+			item       *made;
+
+			while (n > 0u && path[n - 1u] != '/')
+				n--;
+			if (n == 0u || strncmp(before, path, n) == 0)
+				break;
+			if ((key.path = strndup(path, --n)) == NULL) {
+				say(w->why, w->why_cap, "out of memory", NULL);
+				return -1;
+			}
+			found = bsearch(&key, w->items, given, sizeof w->items[0], path_order);
+			if (found != NULL) {
+				int is_dir = S_ISDIR(found->st.st_mode);
+
+				free(key.path);
+				if (is_dir)
+					break;
+				say(w->why, w->why_cap, path, "it lies beneath what is not a directory");
+				return -1;
+			}
+			fprintf(stderr, "hull: commit: %s: a directory the tar does not hold, made root's "
+			        "and 0755\n", key.path);
+			if ((made = add_item(w)) == NULL) {
+				free(key.path);
+				say(w->why, w->why_cap, "out of memory", NULL);
+				return -1;
+			}
+			path = w->items[i].path;
+			made->path = key.path;
+			made->st.st_mode = S_IFDIR | 0755;
+			made->root = 1;
+		}
+	}
+	if (w->count != given)
+		qsort(w->items, w->count, sizeof w->items[0], path_order);
+	return 0;
 }
 
 /* `w`'s items as a manifest of `arch`, stored and named `ref`, with
@@ -1151,6 +1235,8 @@ static int finish_commit(hull_store *store, walk *wp, const char *arch, const ch
 			        "the tar does%s\n", w.items[first].path,
 			        twice > 1u ? "; and other paths the same" : "");
 	}
+	if (add_parents(&w) != 0)
+		goto done;
 	if (extra != NULL && extra->node_count != 0u) {
 		size_t on_disk = w.count;
 

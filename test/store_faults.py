@@ -77,6 +77,12 @@ def layers_of(case):
 	if case == "whiteout-self":
 		return [member(b"d/", kind=b"5", mode=0o755) + member(b"d/kept", b"kept\n") + END,
 		        member(b"d/.wh..") + END]
+	if case == "no-mode":
+		block = bytearray(header(b"f"))
+		block[100:108] = b"rw-r--r-"
+		block[148:156] = b" " * 8
+		block[148:155] = b"%06o\0" % sum(block)
+		return [bytes(block) + END]
 	if case == "pax-backwards":
 		return [pax(BACKWARDS) + member(b"f", b"f\n") + END]
 	if case == "gnu-times":
@@ -142,6 +148,9 @@ def tree_tar(case, out):
 		"absolute": member(b"/etc/", kind=b"5", mode=0o755) + member(b"/etc/f", b"f\n") +
 		            member(b"/etc/g", kind=b"1", link=b"/etc/f"),
 		"no-parents": member(b"a/b/f", b"f\n"),
+		"beneath": member(b"l", kind=b"2", link=b"d") + member(b"d/", kind=b"5", mode=0o755) +
+		           member(b"l/f", b"f\n"),
+		"no-size": header(b"f", size_field=b"12x") + member(b"g", b"g\n"),
 		"up": member(b"a/../../f", b"f\n"),
 		"long": pax(record(b"path", b"/".join([b"n" * 200] * 25))) + member(b"f", b"f\n"),
 	}[case]

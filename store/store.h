@@ -304,6 +304,12 @@ int hull_unpack_layer(hull_unpack *u, int fd, uint64_t *skipped, char *why, size
 void hull_unpack_owners(hull_unpack *u, hull_owner **owners, size_t *count);
 void hull_owners_free(hull_owner *owners, size_t count);
 
+/* The number in a tar header's field of `n` bytes: octal, after spaces or
+ * before a space or a NUL, or, its first bit set, the 63 bits base 256
+ * holds, as GNU and star write a size or an id too large for its field; an
+ * empty field is 0. -1 where it is neither, or is below 0. */
+long long hull_tar_number(const uint8_t *field, size_t n);
+
 /* The modes of the layers' files and directories the user may not read,
  * /etc/shadow's 0000 say, which are readable on disk for the commit: for
  * hull_commit_extra too, and taken as the owners are. 0, or -1 out of

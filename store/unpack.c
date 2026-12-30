@@ -659,9 +659,7 @@ static unsigned long long padding(unsigned long long n)
 	return (BLOCK - n % BLOCK) % BLOCK;
 }
 
-/* A header's number: octal digits, or GNU's base 256 when its first byte
- * has its top bit. -1 for neither. */
-static long long number(const uint8_t *field, size_t n)
+long long hull_tar_number(const uint8_t *field, size_t n)
 {
 	unsigned long long value = 0u;
 	size_t             i = 0u;
@@ -826,8 +824,8 @@ static int next_entry(layer_in *gz, entry *e, char *why, size_t cap)
 		}
 		for (unsigned i = 0u; i < BLOCK; i++)
 			sum += i >= 148u && i < 156u ? ' ' : block[i];
-		given = number(block + 148, 8u);
-		size = number(block + 124, 12u);
+		given = hull_tar_number(block + 148, 8u);
+		size = hull_tar_number(block + 124, 12u);
 		if (given < 0 || (unsigned long)given != sum || size < 0) {
 			free(long_name);
 			free(long_link);
@@ -863,11 +861,18 @@ static int next_entry(layer_in *gz, entry *e, char *why, size_t cap)
 		}
 		found = 1;
 		e->type = type == '\0' || type == '7' ? '0' : type;
-		e->mode = (mode_t)(number(block + 100, 8u) & 07777);
+		e->mode = (mode_t)(hull_tar_number(block + 100, 8u) & 07777);
 		if (!e->has_uid)
-			e->uid = (unsigned long long)number(block + 108, 8u);
+			e->uid = (unsigned long long)hull_tar_number(block + 108, 8u);
 		if (!e->has_gid)
-			e->gid = (unsigned long long)number(block + 116, 8u);
+			e->gid = (unsigned long long)hull_tar_number(block + 116, 8u);
+		/* Neither misread as something more: -1 is every bit of a mode. */
+		if (hull_tar_number(block + 100, 8u) < 0 || e->uid > UINT32_MAX || e->gid > UINT32_MAX) {
+			free(long_name);
+			free(long_link);
+			return say(why, cap, "a layer: an entry has an owner or a mode that is not a number",
+			           NULL);
+		}
 		if (!e->has_size)
 			e->size = (unsigned long long)size;
 		if (e->name == NULL) {

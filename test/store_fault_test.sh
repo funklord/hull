@@ -174,6 +174,39 @@ check "a layer without an end was read to the end the test gave it" \
 serve redirect
 expect 0 '' "$hull" pull "$registry/fault/redirect:1" fault/redirect
 
+# --- a tar committed -------------------------------------------------------------
+
+# tarred CASE PATTERN: `hull commit --tar` of it, and its manifest has PATTERN.
+tarred() {
+	expect 0 '' "$hull" commit --tar "$(made tar "$1")" "fault/tar-$1"
+	expect 0 "$2" "$hull" manifest show "fault/tar-$1"
+}
+
+# Numbers as GNU and star write those too large for their field, and with
+# spaces before: read as 0, an owner was root and a file empty, and what
+# followed it was read as headers.
+tarred binary-uid '\(uid 3000000\)\) \(path "f"\)'
+tarred binary-size '\(path "g"\)'
+expect 0 '\(path "f"\) \(size 3\)' "$hull" manifest show fault/tar-binary-size
+tarred spaces '\(path "f"\) \(size 3\)'
+# Names a tree has none of: those of `tar -P`, and a tar of one path, whose
+# directories it does not hold.
+tarred absolute '\(path "etc/f"\)'
+expect 0 '\(path "etc/g"\)' "$hull" manifest show fault/tar-absolute
+expect 0 '' "$hull" materialize fault/tar-absolute "$root/absolute"
+tarred no-parents '\(kind dir\) \(mode 493\) \(owner root\) \(path "a/b"\)'
+expect 0 '' "$hull" materialize fault/tar-no-parents "$root/no-parents"
+check "a tree of a tar with no directories in it" [ -f "$root/no-parents/a/b/f" ]
+expect 1 'an entry of the tar outside its tree' "$hull" commit --tar "$(made tar up)" fault/up
+expect 1 'a path of it is longer than a path may be' "$hull" commit --tar "$(made tar long)" fault/long
+expect 1 'l/f: it lies beneath what is not a directory' \
+	"$hull" commit --tar "$(made tar beneath)" fault/beneath
+expect 1 'an entry.s size is not a number' "$hull" commit --tar "$(made tar no-size)" fault/no-size
+
+# A mode that is no number was every bit of one, setuid root's among them.
+expect 1 "an entry has an owner or a mode that is not a number" \
+	"$hull" load "$(made archive no-mode)" fault/no-mode
+
 # --- its own end ---------------------------------------------------------------
 
 stop_servers
