@@ -2738,7 +2738,7 @@ static void project_of(const char *path, char *out, size_t cap)
 
 static char     compose_dir[4096];   /* the file's, for .env and env_file */
 static char     dotenv_name[MAX_DOTENV][64];
-static char     dotenv_value[MAX_DOTENV][512];
+static char    *dotenv_value[MAX_DOTENV];
 static unsigned dotenv_count;
 
 /* A `NAME=value` line of an env file, in place: 1 with `*name` and `*value`
@@ -2769,24 +2769,26 @@ static int env_line(char *line, char **name, char **value)
 /* The .env beside the compose file, as compose reads one. */
 static void read_dotenv(void)
 {
-	char  path[4200];
-	char  line[1024];
-	FILE *file;
+	char   path[4200];
+	char  *line = NULL;
+	size_t cap = 0u;
+	FILE  *file;
 
-	dotenv_count = 0u;
+	while (dotenv_count > 0u)
+		free(dotenv_value[--dotenv_count]);
 	snprintf(path, sizeof path, "%s/.env", compose_dir);
 	if ((file = fopen(path, "r")) == NULL)
 		return;
-	while (fgets(line, sizeof line, file) != NULL && dotenv_count < MAX_DOTENV) {
+	while (dotenv_count < MAX_DOTENV && getline(&line, &cap, file) >= 0) {
 		char *name;
 		char *value;
 
-		if (env_line(line, &name, &value)) {
+		if (env_line(line, &name, &value) && (dotenv_value[dotenv_count] = strdup(value)) != NULL) {
 			snprintf(dotenv_name[dotenv_count], sizeof dotenv_name[0], "%s", name);
-			snprintf(dotenv_value[dotenv_count], sizeof dotenv_value[0], "%s", value);
 			dotenv_count++;
 		}
 	}
+	free(line);
 	fclose(file);
 }
 
@@ -3588,9 +3590,10 @@ static void set_compose_dir(const char *path)
 /* An env_file:, relative to the compose file, into the service's env. */
 static void compose_env_file(svc *s, const char *path)
 {
-	char  full[4600];
-	char  line[1024];
-	FILE *file;
+	char   full[4600];
+	char  *line = NULL;
+	size_t cap = 0u;
+	FILE  *file;
 
 	snprintf(full, sizeof full, "%s%s%s", path[0] == '/' ? "" : compose_dir,
 	         path[0] == '/' ? "" : "/", path);
@@ -3598,16 +3601,18 @@ static void compose_env_file(svc *s, const char *path)
 		svc_note(s, "env_file not read", path);
 		return;
 	}
-	while (fgets(line, sizeof line, file) != NULL) {
+	while (getline(&line, &cap, file) >= 0) {
 		char *name;
 		char *value;
-		char  entry[800];
 
 		if (env_line(line, &name, &value)) {
-			snprintf(entry, sizeof entry, "%s=%s\n", name, value);
-			sb_str(&s->file_env, entry);
+			sb_str(&s->file_env, name);
+			sb_str(&s->file_env, "=");
+			sb_str(&s->file_env, value);
+			sb_str(&s->file_env, "\n");
 		}
 	}
+	free(line);
 	fclose(file);
 }
 

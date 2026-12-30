@@ -466,6 +466,20 @@ cases=$((cases + 1))
 printf '%s\n' "$out" | grep -q "host ip left: it is on the machine's own address: 127.0.0.1" &&
 	printf '%s\n' "$out" | grep -q 'port not translated: 1-200' ||
 	fail "a port's ip or an overlong range was not said" "$out"
+# A value of an env_file and of .env, however long, and the name after it.
+mkdir -p "$dir/values"
+many=$(printf 'k%.0s' $(seq 1500))
+printf 'KEY=%s\nNEXT=1\n' "$many" > "$dir/values/long.env"
+printf 'DOT=%s\n' "$many" > "$dir/values/.env"
+cat > "$dir/values/compose.yaml" <<'COMPOSE'
+services:
+  a:
+    image: alpine:3
+    env_file: long.env
+    environment:
+      OF_DOT: ${DOT}
+COMPOSE
+expect 0 '\(OF_DOT "k{1500}"\) \(KEY "k{1500}"\) \(NEXT "1"\)' "$hull" import "$dir/values/compose.yaml"
 # hull import of a compose file (by its .yml name) to a (machines ...) form.
 # Section 4.8 plans a file's machines at once with no ordering, so
 # depends_on is (after ...); each network is an addressed segment
