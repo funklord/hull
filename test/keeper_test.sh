@@ -110,10 +110,9 @@ check "none is the host's 100 again" "$(weigh '')" '^status 0 weight 100$'
 # after; more than the ceiling refused, and more than 8 CPUs.
 conf kept '(guaranteed (memory "32M"))' 'sleep 3; echo kept'
 conf greedy '(guaranteed (memory "128M"))' 'echo kept'
-check "a ceiling is taken up" "$(weigh 'cpus=2 memory=64M'; cat "$group/cpuset.cpus.exclusive" "$group/memory.min")" \
-	'^status 0 weight 100
-[0-9]+[,-][0-9]+
-67108864$'
+check "a ceiling is taken up" \
+	"$( (weigh 'cpus=2 memory=64M'; cat "$group/cpuset.cpus.exclusive" "$group/memory.min") 2>&1 | tr '\n' ' ')" \
+	'^status 0 weight 100 [0-9]+[,-][0-9]+ 67108864 $'
 check "and said" "$(sh "$dir/init" status)" "keeper $keeper, weight 100, cpus [0-9]+[,-][0-9]+ guaranteed at most, memory 67108864\$"
 check "taking no CPU from anybody" "$(cat /sys/fs/cgroup/cpuset.cpus.effective)" "^0-$(($(nproc --all) - 1))\$"
 check "and is not the user's to raise" "$( (echo 1G > "$group/memory.min") 2>&1; cat "$group/memory.min")" '^67108864$'

@@ -64,8 +64,10 @@ expand() { # CPULIST: one CPU a line, from 0-3,8 and the like
 most_cpus=8
 
 pick_cpus() { # COUNT OWN: COUNT CPUs as a list, whole cores of one node,
-	# the highest first, none of CPU 0's core nor another user's ceiling
-	taken=$(for other in "$groups"-*; do
+	# the highest first, none of CPU 0's core nor any that another cgroup
+	# has for itself, a user's ceiling or not hull's at all: the kernel
+	# refuses a CPU twice given
+	taken=$(for other in "$top"/*; do
 		[ "$other" = "$2" ] || [ ! -r "$other/cpuset.cpus.exclusive" ] ||
 			expand "$(cat "$other/cpuset.cpus.exclusive")"
 	done; expand "$(cat /sys/devices/system/cpu/cpu0/topology/thread_siblings_list)")
