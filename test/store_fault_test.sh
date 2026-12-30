@@ -351,6 +351,16 @@ expect 0 '' "$hull" pull --objects "$registry/fault/cut:1" fault/cut
 rm -rf "${root:?}/cut-out"
 expect 0 '' "$hull" materialize fault/cut "$root/cut-out"
 
+if command -v strace > /dev/null 2>&1; then
+	echo new >> "$root/cut/f"
+	expect 0 '' strace -f -o "$root/strace" -e trace=syncfs,link,rename "$hull" commit "$root/cut" fault/cut
+	check "a ref is set after what it reaches is on the disk" sh -c \
+		'sed -n "/ link(.*manifests/,\$p" "$1" | grep -A1 " syncfs(.*= 0" | grep -q " rename(.*refs/fault/cut"' \
+		sh "$root/strace"
+else
+	printf 'store faults: the order on the disk not looked at: no strace\n'
+fi
+
 # --- its own end ---------------------------------------------------------------
 
 stop_servers

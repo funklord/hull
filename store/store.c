@@ -702,6 +702,10 @@ static int set_ref(hull_store *store, const char *ref, const char *hex, char *wh
 		strcat(target, "../");
 	strcat(target, "manifests/sha256/");
 	strcat(target, hex);
+	/* What it reaches is on the disk before it: a ref a power cut left with
+	 * no objects would be a tree lost with nothing said. */
+	if (syncfs(store->lock) != 0)
+		return say(why, cap, store->root, strerror(errno));
 	/* Made in tmp/, under a name nobody else has while it is there: beside
 	 * the ref any name may be a ref's own, and two hulls that set one ref
 	 * would take each other's away. */
@@ -2077,7 +2081,13 @@ int hull_store_checkout(hull_store *store, const char *name, int create, char *p
 		goto done;
 	}
 	/* Its / is 0755 already, materialize_locked having made the tree root
-	 * a directory anyone may enter. */
+	 * a directory anyone may enter. Its files' bytes are on the disk before
+	 * its name, which is all a later run asks after. */
+	if (syncfs(store->lock) != 0) {
+		say(why, cap, made, strerror(errno));
+		hull_store_remove_tree(AT_FDCWD, made);
+		goto done;
+	}
 	if (rename(made, path) != 0) {
 		int taken = errno == EEXIST || errno == ENOTEMPTY;
 
@@ -3613,7 +3623,7 @@ int hull_store_composefs_image(hull_store *store, const char *name, int create, 
 	}
 	why[0] = '\0';
 	if (hull_store_composefs(store, name, fd, why, cap) == 0 && fchmod(fd, 0644) == 0 &&
-	    rename(temporary, path) == 0)
+	    fdatasync(fd) == 0 && rename(temporary, path) == 0)
 		result = 0;
 	else if (why[0] == '\0')
 		say(why, cap, path, strerror(errno));
