@@ -55,7 +55,7 @@ static unsigned cpu_list(const char *text, unsigned char *set)
  * summed over their columns, whose header names the CPU of each. */
 static unsigned long long interrupts_on(const unsigned char *set)
 {
-	static unsigned column[MAX_CPUS];
+	unsigned        column[MAX_CPUS];
 	unsigned        columns = 0u;
 	unsigned long long sum = 0ull;
 	char            line[65536];
@@ -91,7 +91,9 @@ static unsigned long long interrupts_on(const unsigned char *set)
 
 void hull_bench_seen(const char *cgroup, hull_bench_look *out)
 {
-	static unsigned char set[MAX_CPUS];
+	/* On the stack, as every table here: each machine's thread looks at
+	 * its own CPUs, and two may at once. */
+	unsigned char        set[MAX_CPUS];
 	char                 path[4400];
 	char                 text[256];
 	struct timespec      now;
@@ -148,7 +150,7 @@ void hull_bench_seen(const char *cgroup, hull_bench_look *out)
 				out->idle_held = 0;
 		}
 	for (unsigned irq = 0u; irq < 8192u; irq++) {
-		static unsigned char on[MAX_CPUS];
+		unsigned char        on[MAX_CPUS];
 		char                 list[8192];
 
 		snprintf(path, sizeof path, "/proc/irq/%u/smp_affinity_list", irq);
