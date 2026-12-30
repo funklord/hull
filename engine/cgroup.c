@@ -429,6 +429,7 @@ const char *hull_cgroup_guarantee(const char *cgroup, const char *base, unsigned
 	int          handed[HULL_HOLD_COUNTERS];
 	char         parent[4200];
 	char         text[8192];
+	char         chosen_text[8192];
 	cpu_set_bits ceiling;
 	cpu_set_bits taken;
 	cpu_set_bits chosen;
@@ -533,6 +534,7 @@ const char *hull_cgroup_guarantee(const char *cgroup, const char *base, unsigned
 	}
 	gather(base, &chosen);
 	cpu_format(&chosen, text, sizeof text);
+	snprintf(chosen_text, sizeof chosen_text, "%s", text);
 	if (hull_cgroup_write(cgroup, "cpuset.cpus.exclusive", text) != 0)
 		return "the machine's cpuset.cpus.exclusive could not be written";
 	if (getuid() == 0) {
@@ -584,10 +586,10 @@ const char *hull_cgroup_guarantee(const char *cgroup, const char *base, unsigned
 		if (note != NULL)
 			fprintf(stderr, "hull: (%s (cpus %u)): %s\n", word, cpus, note);
 		/* A benchmark's CPUs held quiet: root's own, as hull-root does. */
-		if (benchmark && (note = hull_hold_on(cgroup)) != NULL)
+		if (benchmark && (note = hull_hold_on(cgroup, chosen_text)) != NULL)
 			fprintf(stderr, "hull: (benchmark (cpus %u)): %s\n", cpus, note);
 		if (benchmark)
-			*counted = hull_hold_count(cgroup, counters, HULL_HOLD_COUNTERS);
+			*counted = hull_hold_count(cgroup, chosen_text, counters, HULL_HOLD_COUNTERS);
 	} else if (why[0] != '\0')
 		fprintf(stderr, "hull: (%s (cpus %u)): %s\n", word, cpus, why);
 	weigh(cgroup, base, parent);

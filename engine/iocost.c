@@ -24,7 +24,8 @@
  * kernel's own QoS lets run to a hundred times while a throttled neighbour
  * asks.
  *
- * The state file holds what hull switched on, a line each:
+ * The state file holds what hull switched on, a line each, written before
+ * it is (held_state.h):
  *   disk MAJ:MIN QOS    io.cost on that disk, which had none of the owner's
  *                       on; QOS what its io.cost.qos said before
  *   weight PREV PATH    PATH's io.weight default, PREV before
@@ -32,6 +33,7 @@
 
 #define _GNU_SOURCE
 
+#include "held_state.h"
 #include "iocost.h"
 
 #include <dirent.h>
@@ -40,11 +42,10 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#include <sys/file.h>
 #include <sys/stat.h>
 #include <unistd.h>
 
-#define ROOT        "/sys/fs/cgroup"
+#define ROOT        HULL_HELD_ROOT "/sys/fs/cgroup"
 #define MAX_RECORDS 64
 #define MAX_DEPTH   16
 
@@ -60,18 +61,6 @@ typedef struct {
 	unsigned long weight[MAX_RECORDS];
 	unsigned paths;
 } state;
-
-static int write_file(const char *path, const char *text)
-{
-	int     fd = open(path, O_WRONLY | O_NOFOLLOW | O_CLOEXEC);
-	ssize_t n;
-
-	if (fd < 0)
-		return -1;
-	n = write(fd, text, strlen(text));
-	close(fd);
-	return n == (ssize_t)strlen(text) ? 0 : -1;
-}
 
 /* All of a small file into `out`, or "". */
 static void read_file(const char *path, char *out, size_t cap)
@@ -128,6 +117,7 @@ static void load(int fd, state *s)
 	}
 }
 
+/* `s` in the state file's place, the lock let go with it. */
 static void save(int fd, const state *s)
 {
 	char   text[24576];
@@ -137,21 +127,7 @@ static void save(int fd, const state *s)
 		at += (size_t)snprintf(text + at, sizeof text - at, "disk %s %s\n", s->disk[i], s->qos[i]);
 	for (unsigned i = 0u; i < s->paths; i++)
 		at += (size_t)snprintf(text + at, sizeof text - at, "weight %lu %s\n", s->weight[i], s->path[i]);
-	if (ftruncate(fd, 0) == 0 && at != 0u)
-		(void)!pwrite(fd, text, at, 0);
-	if (at == 0u)
-		unlink(HULL_IOCOST_STATE);
-}
-
-static int locked_state(void)
-{
-	int fd = open(HULL_IOCOST_STATE, O_RDWR | O_CREAT | O_NOFOLLOW | O_CLOEXEC, 0600);
-
-	if (fd >= 0 && flock(fd, LOCK_EX) != 0) {
-		close(fd);
-		return -1;
-	}
-	return fd;
+	held_replace(HULL_IOCOST_STATE, fd, text, at);
 }
 
 /* io.cost.qos's line for `dev` says it is switched on; what it says
@@ -196,7 +172,7 @@ const char *hull_iocost_on(const char *user)
 		return "no I/O guarantee: the host's cgroups have no io controller";
 	if (access(ROOT "/io.cost.qos", F_OK) != 0)
 		return "no I/O guarantee: this kernel has no io.cost (CONFIG_BLK_CGROUP_IOCOST)";
-	if ((fd = locked_state()) < 0) {
+	if ((fd = held_open(HULL_IOCOST_STATE, 1)) < 0) {
 		snprintf(note, sizeof note, "no I/O guarantee: %s: %s", HULL_IOCOST_STATE, strerror(errno));
 		return note;
 	}
@@ -204,7 +180,7 @@ const char *hull_iocost_on(const char *user)
 	/* Kept once given: a controller cannot be taken back while a cgroup
 	 * below gives it on, and with io.cost off it only counts. */
 	read_file(ROOT "/cgroup.subtree_control", text, sizeof text);
-	if (!has_word(text, "io") && write_file(ROOT "/cgroup.subtree_control", "+io") != 0) {
+	if (!has_word(text, "io") && held_write(ROOT "/cgroup.subtree_control", "+io") != 0) {
 		snprintf(note, sizeof note, "no I/O guarantee: the io controller could not be given below "
 		         "the root cgroup: %s", strerror(errno));
 		close(fd);
@@ -219,11 +195,19 @@ const char *hull_iocost_on(const char *user)
 		snprintf(file, sizeof file, "%s/io.weight", user);
 		read_file(file, text, sizeof text);
 		if (i == s.paths && s.paths < MAX_RECORDS && strncmp(text, "default ", 8u) == 0) {
+			char line[400];
+
 			s.weight[s.paths] = strtoul(text + 8, NULL, 10);
-			snprintf(s.path[s.paths++], sizeof s.path[0], "%s", user);
+			snprintf(line, sizeof line, "weight %lu %s\n", s.weight[s.paths], user);
+			if (held_record(fd, line) >= 0)
+				snprintf(s.path[s.paths++], sizeof s.path[0], "%s", user);
 		}
 		snprintf(text, sizeof text, "default %d", HULL_IOCOST_WEIGHT);
-		if (write_file(file, text) != 0)
+		/* Not recorded, so not raised: nothing would lower it again. */
+		if (i == s.paths)
+			snprintf(note, sizeof note, "the user's cgroup's io.weight could not be recorded in %s, so "
+			         "is as it was", HULL_IOCOST_STATE);
+		else if (held_write(file, text) != 0)
 			snprintf(note, sizeof note, "the user's cgroup's io.weight could not be written: %s",
 			         strerror(errno));
 	}
@@ -231,25 +215,28 @@ const char *hull_iocost_on(const char *user)
 	 * multi-queue under it, which io.cost needs; what is made of them,
 	 * device-mapper and md, is priced on them. Not a removable one. */
 	read_file(ROOT "/io.cost.qos", qos, sizeof qos);
-	if ((list = opendir("/sys/block")) != NULL) {
+	if ((list = opendir(HULL_HELD_ROOT "/sys/block")) != NULL) {
 		while ((entry = readdir(list)) != NULL) {
 			char path[512];
 			char dev[32];
 			char before[200];
+			char line[300];
+			unsigned i;
+			off_t at = -1;
 
 			if (entry->d_name[0] == '.')
 				continue;
-			snprintf(path, sizeof path, "/sys/block/%s/device", entry->d_name);
+			snprintf(path, sizeof path, HULL_HELD_ROOT "/sys/block/%s/device", entry->d_name);
 			if (access(path, F_OK) != 0)
 				continue;
-			snprintf(path, sizeof path, "/sys/block/%s/mq", entry->d_name);
+			snprintf(path, sizeof path, HULL_HELD_ROOT "/sys/block/%s/mq", entry->d_name);
 			if (access(path, F_OK) != 0)
 				continue;
-			snprintf(path, sizeof path, "/sys/block/%s/removable", entry->d_name);
+			snprintf(path, sizeof path, HULL_HELD_ROOT "/sys/block/%s/removable", entry->d_name);
 			read_file(path, text, sizeof text);
 			if (text[0] == '1')
 				continue;
-			snprintf(path, sizeof path, "/sys/block/%s/dev", entry->d_name);
+			snprintf(path, sizeof path, HULL_HELD_ROOT "/sys/block/%s/dev", entry->d_name);
 			read_file(path, dev, sizeof dev);
 			dev[strcspn(dev, "\n")] = '\0';
 			if (dev[0] == '\0')
@@ -260,13 +247,27 @@ const char *hull_iocost_on(const char *user)
 				on++;
 				continue;
 			}
+			/* Recorded already where a caller was ended between the
+			 * two: what it was before that is the first record's. */
+			for (i = 0u; i < s.disks && strcmp(s.disk[i], dev) != 0; i++)
+				;
+			if (i == s.disks) {
+				snprintf(line, sizeof line, "disk %s %s\n", dev, before);
+				if (s.disks == MAX_RECORDS || (at = held_record(fd, line)) < 0) {
+					snprintf(note, sizeof note, "io.cost was not switched on for disk %s (%s), which "
+					         "could not be recorded in %s", entry->d_name, dev, HULL_IOCOST_STATE);
+					continue;
+				}
+			}
 			snprintf(text, sizeof text, "%s enable=1 " HELD, dev);
-			if (write_file(ROOT "/io.cost.qos", text) != 0) {
+			if (held_write(ROOT "/io.cost.qos", text) != 0) {
 				snprintf(note, sizeof note, "io.cost could not be switched on for disk %s (%s): %s",
 				         entry->d_name, dev, strerror(errno));
+				if (at >= 0)
+					held_forget(fd, at);
 				continue;
 			}
-			if (s.disks < MAX_RECORDS) {
+			if (i == s.disks) {
 				snprintf(s.disk[s.disks], sizeof s.disk[0], "%s", dev);
 				snprintf(s.qos[s.disks++], sizeof s.qos[0], "%s", before);
 			}
@@ -274,11 +275,17 @@ const char *hull_iocost_on(const char *user)
 		}
 		closedir(list);
 	}
-	save(fd, &s);
 	close(fd);
 	if (on == 0u && note[0] == '\0')
 		return "no I/O guarantee: the host has no disk io.cost can price";
 	return note[0] != '\0' ? note : NULL;
+}
+
+/* Whether errno says a cgroup is gone, and not that it could not be read:
+ * one that could not is taken for a machine's that stands. */
+static int gone(void)
+{
+	return errno == ENOENT || errno == ENOTDIR || errno == ENODEV;
 }
 
 /* A cpuset partition below `dir`, an open cgroup directory, `depth` down:
@@ -290,8 +297,14 @@ static int partition_below(int dir, unsigned depth)
 	int            found = 0;
 	int            copy;
 
-	if (depth > MAX_DEPTH || (copy = dup(dir)) < 0 || (list = fdopendir(copy)) == NULL)
+	if (depth > MAX_DEPTH)
 		return 0;
+	if ((copy = openat(dir, ".", O_RDONLY | O_DIRECTORY | O_CLOEXEC)) < 0)
+		return !gone();
+	if ((list = fdopendir(copy)) == NULL) {
+		close(copy);
+		return 1;
+	}
 	while (!found && (entry = readdir(list)) != NULL) {
 		char text[64];
 		int  below;
@@ -300,14 +313,19 @@ static int partition_below(int dir, unsigned depth)
 
 		if (entry->d_type != DT_DIR || entry->d_name[0] == '.')
 			continue;
-		if ((below = openat(dir, entry->d_name, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)) < 0)
+		if ((below = openat(dir, entry->d_name, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)) < 0) {
+			found = !gone();
 			continue;
+		}
 		if ((fd = openat(below, "cpuset.cpus.partition", O_RDONLY | O_NOFOLLOW | O_CLOEXEC)) >= 0) {
 			n = read(fd, text, sizeof text - 1u);
+			if (n < 0)
+				found = !gone();
 			close(fd);
 			text[n > 0 ? n : 0] = '\0';
-			found = strncmp(text, "root", 4u) == 0 || strncmp(text, "isolated", 8u) == 0;
-		}
+			found = found || held_partition(text);
+		} else
+			found = !gone();
 		if (!found)
 			found = partition_below(below, depth + 1u);
 		close(below);
@@ -320,21 +338,17 @@ void hull_iocost_off(void)
 {
 	state    s;
 	state    kept;
-	int      fd = open(HULL_IOCOST_STATE, O_RDWR | O_NOFOLLOW | O_CLOEXEC);
+	int      fd = held_open(HULL_IOCOST_STATE, 0);
 	int      any = 0;
 
 	if (fd < 0)
 		return;
-	if (flock(fd, LOCK_EX) != 0) {
-		close(fd);
-		return;
-	}
 	load(fd, &s);
 	kept = s;
 	kept.paths = 0u;
 	for (unsigned i = 0u; i < s.paths; i++) {
 		int dir = open(s.path[i], O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
-		int measuring = dir >= 0 && partition_below(dir, 0u);
+		int measuring = dir >= 0 ? partition_below(dir, 0u) : !gone();
 
 		if (dir >= 0)
 			close(dir);
@@ -350,21 +364,27 @@ void hull_iocost_off(void)
 
 			snprintf(file, sizeof file, "%s/io.weight", s.path[i]);
 			snprintf(text, sizeof text, "default %lu", s.weight[i] != 0ul ? s.weight[i] : 100ul);
-			(void)write_file(file, text);
+			/* Kept where it would not go back, for a later caller. */
+			if (held_write(file, text) != 0 && !gone()) {
+				kept.weight[kept.paths] = s.weight[i];
+				memcpy(kept.path[kept.paths++], s.path[i], sizeof s.path[i]);
+			}
 		}
 	}
 	if (!any) {
 		/* Off, and its QoS as it was: the kernel's, or what the
 		 * owner had set and left off. */
+		kept.disks = 0u;
 		for (unsigned i = 0u; i < s.disks; i++) {
 			char text[300];
 
 			snprintf(text, sizeof text, "%s enable=0 %s", s.disk[i],
 			         strncmp(s.qos[i], "ctrl=user", 9u) == 0 ? s.qos[i] : "ctrl=auto");
-			(void)write_file(ROOT "/io.cost.qos", text);
+			if (held_write(ROOT "/io.cost.qos", text) != 0 && !gone()) {
+				memcpy(kept.disk[kept.disks], s.disk[i], sizeof s.disk[i]);
+				memcpy(kept.qos[kept.disks++], s.qos[i], sizeof s.qos[i]);
+			}
 		}
-		kept.disks = 0u;
 	}
 	save(fd, &kept);
-	close(fd);
 }

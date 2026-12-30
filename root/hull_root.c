@@ -97,9 +97,11 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <signal.h>
 #include <sys/file.h>
 #include <sys/ioctl.h>
 #include <sys/mount.h>
+#include <sys/resource.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/sysmacros.h>
@@ -396,8 +398,6 @@ static int machine_process(long pid, uid_t uid)
 	return 1;
 }
 
-/* `fds`, `count` of them, handed back to the caller over fd 3. 0, or 1
- * said. */
 /* PID's network namespace, open, where PID is a process of `uid`'s in
  * network and user namespaces not this one's, as a rootless machine's init
  * is: what the bridge op may put a NIC into. Else -1. The namespace and not
@@ -423,6 +423,8 @@ static int machine_network(long pid, uid_t uid)
 	return net;
 }
 
+/* `fds`, `count` of them, handed back to the caller over fd 3. 0, or 1
+ * said. */
 static int hand_back(const int *fds, unsigned count, const char *what)
 {
 	char            byte = 0;
@@ -788,6 +790,7 @@ static int cpus(const uint8_t *plan, size_t length, size_t machine, const char *
 	unsigned char asked[MAX_CPUS / 8];
 	char          top[64];
 	char          text[8192];
+	char          checked[8192];  /* the CPUs found within the ceiling */
 	char          wanted[32];
 	size_t        start;
 	size_t        end;
@@ -849,6 +852,7 @@ static int cpus(const uint8_t *plan, size_t length, size_t machine, const char *
 		close(dir);
 		return fail("the cgroup names no CPUs of its own in its cpuset.cpus.exclusive", path);
 	}
+	snprintf(checked, sizeof checked, "%s", text);
 	if (count > most) {
 		close(dir);
 		return fail("the cgroup names more CPUs than the plan's (guaranteed (cpus N))", text);
@@ -879,15 +883,16 @@ static int cpus(const uint8_t *plan, size_t length, size_t machine, const char *
 	if ((at = hull_iocost_on(top)) != NULL)
 		fprintf(stderr, "hull-root: %s\n", at);
 	/* A benchmark's CPUs held quiet, where the listing grants it; the
-	 * partition standing either way. */
-	if (hold == 0 && (at = hull_hold_on(path)) != NULL)
+	 * partition standing either way. The CPUs that were checked, not
+	 * what the cgroup's file, the user's own, says by now. */
+	if (hold == 0 && (at = hull_hold_on(path, checked)) != NULL)
 		fprintf(stderr, "hull-root: %s\n", at);
 	/* And counted, the counters handed to the caller where it gave a
 	 * socket for them: what only root may open where the kernel's
 	 * perf_event_paranoid is above 2, as Debian's is. */
 	if (hold == 0 && fstat(3, &st) == 0 && S_ISSOCK(st.st_mode)) {
 		int      counters[HULL_HOLD_COUNTERS];
-		unsigned n = hull_hold_count(path, counters, HULL_HOLD_COUNTERS);
+		unsigned n = hull_hold_count(path, checked, counters, HULL_HOLD_COUNTERS);
 
 		if (n == 0u)
 			fprintf(stderr, "hull-root: the benchmark's instructions are not counted: no counter "
@@ -899,6 +904,44 @@ static int cpus(const uint8_t *plan, size_t length, size_t machine, const char *
 		fprintf(stderr, "hull-root: the benchmark's CPUs are not held quiet (idle states, interrupts): "
 		        "/etc/hull/root.conf lists no `USER * benchmark.cpus` for this user\n");
 	return 0;
+}
+
+/* What the caller left this process with that could end it, or hold it up,
+ * half way through a change of the host's: the terminal's signals and the
+ * timers', which reach it whoever it is, the limits, and the cgroup, which
+ * is the user's to freeze and kill. The changes are recorded before they
+ * are made all the same (engine/held_state.h). As root. */
+static void alone(void)
+{
+	static const struct {
+		int    which;
+		rlim_t least;
+	} needs[] = {
+		{ RLIMIT_CPU, RLIM_INFINITY },   { RLIMIT_FSIZE, RLIM_INFINITY }, { RLIMIT_AS, RLIM_INFINITY },
+		{ RLIMIT_DATA, RLIM_INFINITY },  { RLIMIT_NOFILE, 1024u },
+	};
+	sigset_t all;
+	int      fd;
+
+	sigfillset(&all);
+	sigprocmask(SIG_SETMASK, &all, NULL);
+	/* Ignored by the caller, a tool's end could not be waited for. */
+	signal(SIGCHLD, SIG_DFL);
+	for (size_t i = 0u; i < sizeof needs / sizeof needs[0]; i++) {
+		struct rlimit limit;
+
+		if (getrlimit(needs[i].which, &limit) != 0 || limit.rlim_cur >= needs[i].least)
+			continue;
+		limit.rlim_cur = needs[i].least;
+		if (limit.rlim_max < needs[i].least)
+			limit.rlim_max = needs[i].least;
+		(void)setrlimit(needs[i].which, &limit);
+	}
+	/* Where the host has no cgroup v2 there, it stays where it is. */
+	if ((fd = open("/sys/fs/cgroup/cgroup.procs", O_WRONLY | O_NOFOLLOW | O_CLOEXEC)) >= 0) {
+		(void)!write(fd, "0", 1u);
+		close(fd);
+	}
 }
 
 int main(int argc, char **argv)
@@ -1080,6 +1123,8 @@ int main(int argc, char **argv)
 	if (setuid_run && (setresgid(0, 0, 0) != 0 || setresuid(0, 0, 0) != 0 || clearenv() != 0 ||
 	                   setenv("PATH", "/usr/sbin:/usr/bin:/sbin:/bin", 1) != 0))
 		return fail("root's own ids and environment cannot be had", strerror(errno));
+	if (setuid_run)
+		alone();
 	if (io_off) {
 		hull_iocost_off();
 		hull_hold_off();

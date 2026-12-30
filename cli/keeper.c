@@ -20,6 +20,9 @@
 #include <time.h>
 #include <unistd.h>
 
+#include "cgroup.h"
+#include "hold.h"
+#include "iocost.h"
 #include "keeper.h"
 
 #define ASK_MOST  (1u << 20)      /* bytes of a command's environment */
@@ -197,6 +200,11 @@ static void sweep_ended(const char *base)
 	}
 	if (dir != NULL)
 		closedir(dir);
+	/* What root holds of the host's for a benchmark or a guaranteed machine
+	 * of theirs goes back now: they are not there to ask, and it stood
+	 * until some later such machine of anybody's ended. */
+	if (access(HULL_HOLD_STATE, F_OK) == 0 || access(HULL_IOCOST_STATE, F_OK) == 0)
+		hull_cgroup_io_off();
 }
 
 static int same_namespace(pid_t pid, const char *kind)

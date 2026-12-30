@@ -18,6 +18,7 @@
 #include <sys/wait.h>
 #include <unistd.h>
 
+#include "hold.h"
 #include "hull_engine.h"
 #include "rootmode.h"
 
@@ -134,7 +135,8 @@ int hull_root_call(const char *const *args, const uint8_t *input, size_t length,
 	if (fds != NULL) {
 		char            byte;
 		struct iovec    v = { &byte, 1u };
-		char            control[CMSG_SPACE(4u * sizeof(int))];
+		/* The most any op hands back, a benchmark's counters. */
+		char            control[CMSG_SPACE(HULL_HOLD_COUNTERS * sizeof(int))];
 		struct msghdr   message = { .msg_iov = &v, .msg_iovlen = 1u,
 		                            .msg_control = control, .msg_controllen = sizeof control };
 		struct cmsghdr *c;
@@ -155,6 +157,11 @@ int hull_root_call(const char *const *args, const uint8_t *input, size_t length,
 					}
 				}
 		close(given[0]);
+		/* Some of them would be taken for all. */
+		if ((message.msg_flags & MSG_CTRUNC) != 0) {
+			snprintf(why, cap, "not all of the descriptors hull-root handed back could be taken");
+			status = -1;
+		}
 	}
 	if (WIFEXITED(status) && WEXITSTATUS(status) == 0)
 		return 0;

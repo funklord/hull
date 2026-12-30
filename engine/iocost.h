@@ -8,10 +8,16 @@
 #ifndef HULL_ENGINE_IOCOST_H
 #define HULL_ENGINE_IOCOST_H
 
+/* In front of every path of the kernel's and of /run here: none, but in a
+ * test, which has a tree of its own (test/hold_test.c). */
+#ifndef HULL_HELD_ROOT
+#define HULL_HELD_ROOT ""
+#endif
+
 /* Where what hull switched on is kept, so that only that is switched off
  * and what the host's owner set stays: root's, in /run, gone at boot as
  * the kernel's settings are. */
-#define HULL_IOCOST_STATE "/run/hull-io"
+#define HULL_IOCOST_STATE HULL_HELD_ROOT "/run/hull-io"
 
 /* The weight a guaranteed machine's cgroups are given, io.weight's most. */
 #define HULL_IOCOST_WEIGHT 10000

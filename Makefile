@@ -501,7 +501,8 @@ TEST_BINS = $(BUILD_DIR)/test/sexpr_test $(BUILD_DIR)/test/framing_test \
             $(BUILD_DIR)/test/lines_test \
             $(BUILD_DIR)/test/iso_test $(BUILD_DIR)/test/idmap_test $(BUILD_DIR)/test/take_test \
             $(BUILD_DIR)/test/access_test $(BUILD_DIR)/test/nes_ines_test \
-            $(BUILD_DIR)/test/audio_log_test $(BUILD_DIR)/test/relay_test $(BUILD_DIR)/test/esp_test
+            $(BUILD_DIR)/test/audio_log_test $(BUILD_DIR)/test/relay_test $(BUILD_DIR)/test/esp_test \
+            $(BUILD_DIR)/test/hold_test
 
 CPPFLAGS += -I. -Isexpr -Iagent -Ispec -Iplan -Iengine -Istore -Ioci -Icli -Icore -I$(GEN_DIR) -I$(SITU_RUNTIME)
 
@@ -1324,7 +1325,7 @@ install-nss: $(NSS_LIB)
 # and hostnet.c, the root core's own way onto a host bridge: the less a
 # setuid program holds, the less there is to trust.
 $(ROOT_BIN): root/hull_root.c engine/sha256.c engine/hostnet.c engine/iocost.c engine/hold.c engine/sha256.h \
-            engine/hostnet.h engine/iocost.h engine/hold.h
+            engine/hostnet.h engine/iocost.h engine/hold.h engine/held_state.h
 	@mkdir -p '$(@D)'
 	$(CC) -Iengine $(HOST_CFLAGS) $(WARNINGS) -pthread -o $@ $(filter %.c,$^)
 
@@ -1421,6 +1422,12 @@ $(BUILD_DIR)/test/json_test: $(TEST_JSON_OBJS) $(BUILD_DIR)/oci/json.o
 
 $(BUILD_DIR)/test/runtime_test: $(TEST_RUNTIME_OBJS) $(BUILD_DIR)/cli/runtime.o
 	$(CC) $(HOST_CFLAGS) -o $@ $^
+
+# What root holds of the host's, compiled again for a tree of the test's own.
+$(BUILD_DIR)/test/hold_test: test/hold_test.c engine/hold.c engine/iocost.c engine/rootmode.c \
+                             engine/hold.h engine/iocost.h engine/held_state.h engine/rootmode.h
+	@mkdir -p '$(@D)'
+	$(CC) $(CPPFLAGS) -DHULL_HELD_ROOT='"."' $(HOST_CFLAGS) $(WARNINGS) -o $@ $(filter %.c,$^)
 
 $(BUILD_DIR)/test/places_test: $(TEST_PLACES_OBJS) $(BUILD_DIR)/core/places.o $(BUILD_DIR)/core/gnss.o
 	$(CC) $(HOST_CFLAGS) -o $@ $^ -lm
@@ -1760,6 +1767,7 @@ test: $(TEST_BINS) $(HULL) $(AGENT_BIN) $(PROBE) $(ARM64_PROBE) $(NSS_LIB) $(ROO
 	$(BUILD_DIR)/test/output_log_test
 	BUILD_DIR='$(BUILD_DIR)' $(BUILD_DIR)/test/modem_device_test
 	BUILD_DIR='$(BUILD_DIR)' $(BUILD_DIR)/test/lines_test
+	$(BUILD_DIR)/test/hold_test '$(BUILD_DIR)/test/hold'
 	BUILD_DIR='$(BUILD_DIR)' $(BUILD_DIR)/test/hostdev_test
 	BUILD_DIR='$(BUILD_DIR)' $(BUILD_DIR)/test/iso_test
 	BUILD_DIR='$(BUILD_DIR)' sh test/tree_test.sh '$(BUILD_DIR)/test/tree_tar'
@@ -2147,6 +2155,7 @@ sanitize-run: $(filter-out $(BUILD_DIR)/test/tree_tar,$(TEST_BINS)) $(HULL)
 	ASAN_OPTIONS=detect_leaks=1 $(BUILD_DIR)/test/output_log_test
 	ASAN_OPTIONS=detect_leaks=1 BUILD_DIR='$(BUILD_DIR)' $(BUILD_DIR)/test/modem_device_test
 	ASAN_OPTIONS=detect_leaks=1 BUILD_DIR='$(BUILD_DIR)' $(BUILD_DIR)/test/lines_test
+	ASAN_OPTIONS=detect_leaks=1 $(BUILD_DIR)/test/hold_test '$(BUILD_DIR)/test/hold'
 	ASAN_OPTIONS=detect_leaks=1 BUILD_DIR='$(BUILD_DIR)' $(BUILD_DIR)/test/take_test
 	ASAN_OPTIONS=detect_leaks=1 $(BUILD_DIR)/test/nes_ines_test
 	mkdir -p '$(BUILD_DIR)/test/audio'

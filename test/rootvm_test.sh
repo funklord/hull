@@ -262,7 +262,7 @@ printf 'tester 100 cpus=2 memory=512M\n' > /etc/hull/users
 sh /etc/init.d/hull start; echo "init=\$?"
 echo "ceiling=\$(cat /sys/fs/cgroup/hull-1000/cpuset.cpus.exclusive) \$(cat /sys/fs/cgroup/hull-1000/memory.min)"
 echo "host=\$(cat /sys/fs/cgroup/cpuset.cpus.effective)"
-printf '(machine (source "dir:/tmp/mroot") (backend chroot) (mutable overlay) (network nat) (guaranteed (cpus 2) (memory "32M")) (command "/probe" "affinity" "sleep" "3" "affinity"))\n' > /tmp/g.conf
+printf '(machine (source "dir:/tmp/mroot") (backend chroot) (mutable overlay) (network nat) (guaranteed (cpus 2) (memory "32M")) (command "/probe" "affinity" "sleep" "8" "affinity"))\n' > /tmp/g.conf
 printf '(machine (source "dir:/tmp/mroot") (backend chroot) (mutable overlay) (network none) (guaranteed (cpus 3)) (command "/probe" "affinity"))\n' > /tmp/g3.conf
 printf '(machine (source "dir:/tmp/mroot") (backend chroot) (mutable overlay) (network none) (guaranteed (memory "1G")) (command "/probe" "affinity"))\n' > /tmp/gm.conf
 chown 1000:1000 /tmp/g.conf /tmp/g3.conf /tmp/gm.conf
@@ -274,7 +274,13 @@ echo "status=\$?"
 printf 'tester * guaranteed.cpus\n' >> /etc/hull/root.conf
 echo "== cores listed"
 as /bin/hull run -f /tmp/g.conf > /tmp/g.out 2>&1 &
-sleep 2
+# Once its command runs, all is given it, its pasta there too: two seconds,
+# what this was, came before that on a busy host.
+tries=0
+until grep -q '^affinity=' /tmp/g.out || [ "\$tries" -ge 200 ]; do
+	tries=\$((tries + 1))
+	sleep 0.2
+done
 echo "during=\$(cat /sys/fs/cgroup/cpuset.cpus.effective) \$(cat /sys/fs/cgroup/hull-1000/core-*/hull-*/memory.min 2> /dev/null)"
 echo "io=\$(grep -c ' enable=1 ' /sys/fs/cgroup/io.cost.qos) \$(head -n 1 /sys/fs/cgroup/hull-1000/io.weight) \$(head -q -n 1 /sys/fs/cgroup/hull-1000/core-*/io.weight /sys/fs/cgroup/hull-1000/core-*/hull-[0-9]*/io.weight 2> /dev/null | tr '\n' ' ')"
 for p in /proc/[0-9]*; do
@@ -300,6 +306,12 @@ echo "== benchmark"
 as /bin/hull run -f /tmp/gb.conf > /tmp/gb.out 2>&1 &
 sleep 2
 echo "holding=\$(grep -c '^irq ' /run/hull-hold 2> /dev/null)"
+# Asked to put back by a caller with too few descriptors to read a cgroup:
+# the hold stands, and its record.
+before_few=\$(held)
+as sh -c 'ulimit -n 5; exec /opt/hull-root io off' 2>&1
+echo "few=\$(grep -c '^irq ' /run/hull-hold 2> /dev/null)"
+[ "\$(held)" = "\$before_few" ] && echo "fewheld=same" || echo "fewheld=changed"
 wait \$!
 echo "status=\$?"
 grep '^hull: benchmark' /tmp/gb.out
@@ -498,6 +510,9 @@ printf '%s\n' "$bench" | grep -Eq '^holding=[1-9]' &&
 	printf '%s\n' "$bench" | grep -qx 'held=back' &&
 	printf '%s\n' "$bench" | grep -qx 'holdafter=\[\]' ||
 	fail "a benchmark's CPUs were not held quiet while it ran, or not put back after" "$bench"
+cases=$((cases + 1))
+printf '%s\n' "$bench" | grep -Eq '^few=[1-9]' && printf '%s\n' "$bench" | grep -qx 'fewheld=same' ||
+	fail "a caller with too few descriptors had a standing benchmark's hold undone" "$bench"
 cases=$((cases + 1))
 printf '%s\n' "$out" | sed -n '/^== cores too many/,/^status=/p' | grep -q 'more than the 2 CPUs' &&
 	printf '%s\n' "$out" | sed -n '/^== cores too many/,/^status=/p' | grep -qx 'status=125' &&

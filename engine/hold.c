@@ -22,8 +22,8 @@
  * recorded by the first that moves it, as it was before either, and put
  * back once neither stands; an idle state is a CPU's, which one has.
  *
- * The state file holds what was changed, a line each, with the cgroup it
- * was changed for:
+ * The state file holds what is changed, a line each, written before the
+ * change (held_state.h), with the cgroup it is changed for:
  *   idle CGROUP CPU STATE    cpuN/cpuidle/stateK/disable set, it was 0
  *   irq CGROUP N LIST        /proc/irq/N/smp_affinity_list, LIST before
  *   perf CGROUP DIR          DIR made in cgroup v1's perf_event hierarchy
@@ -39,6 +39,7 @@
 
 #define _GNU_SOURCE
 
+#include "held_state.h"
 #include "hold.h"
 
 #include <errno.h>
@@ -47,25 +48,13 @@
 #include <stdlib.h>
 #include <string.h>
 #include <linux/perf_event.h>
-#include <sys/file.h>
 #include <sys/syscall.h>
 #include <sys/stat.h>
 #include <unistd.h>
 
 #define MAX_CPUS    4096u
-#define MAX_RECORDS 4096u
 
-static int write_file(const char *path, const char *text)
-{
-	int     fd = open(path, O_WRONLY | O_NOFOLLOW | O_CLOEXEC);
-	ssize_t n;
-
-	if (fd < 0)
-		return -1;
-	n = write(fd, text, strlen(text));
-	close(fd);
-	return n == (ssize_t)strlen(text) ? 0 : -1;
-}
+#define PERF_V1 HULL_HELD_ROOT "/sys/fs/cgroup/perf_event"
 
 /* The first line of a small file into `out`, or "". */
 static void read_line(const char *path, char *out, size_t cap)
@@ -118,19 +107,133 @@ static void cpu_text(const unsigned char *set, char *out, size_t cap)
 			at += (size_t)snprintf(out + at, cap - at, "%s%u", at != 0u ? "," : "", c);
 }
 
-/* The state file, locked, open for appending and reading: its fd, or -1. */
+/* Whether `cgroup` is still a partition, so its hold stands. Only a cgroup
+ * that is gone, or says it is none, does not: one that cannot be read is
+ * taken to stand, its hold kept for a later caller who can. */
+static int standing(const char *cgroup)
+{
+	char    path[4400];
+	char    text[64];
+	ssize_t n;
+	int     fd;
+
+	snprintf(path, sizeof path, "%s/cpuset.cpus.partition", cgroup);
+	if ((fd = open(path, O_RDONLY | O_NOFOLLOW | O_CLOEXEC)) < 0)
+		return errno != ENOENT && errno != ENOTDIR;
+	n = read(fd, text, sizeof text - 1u);
+	if (n < 0) {
+		int gone = errno == ENODEV;
+
+		close(fd);
+		return !gone;
+	}
+	close(fd);
+	text[n] = '\0';
+	return held_partition(text);
+}
+
+/* Whether what a record names may be forgotten once `written` was written
+ * back: done, or the thing itself gone. */
+static int put_back(int written)
+{
+	return written == 0 || errno == ENOENT || errno == ENODEV;
+}
+
+/* What is held in the state file `fd` for cgroups that are gone, put back:
+ * the records of the rest, and of what would not go back, into `keep`,
+ * malloc'd, `kept` long. 0, or -1 with nothing touched. */
+static int restore(int fd, char **keep, size_t *kept)
+{
+	struct stat st;
+	char       *text;
+	char       *line;
+	char       *save = NULL;
+	size_t      had = 0u;
+	int         any = 0;
+
+	*keep = NULL;
+	*kept = 0u;
+	if (fstat(fd, &st) != 0 || st.st_size < 0 || (text = malloc((size_t)st.st_size + 1u)) == NULL)
+		return -1;
+	/* Copied, the lines read being cut up. */
+	if ((*keep = malloc((size_t)st.st_size + 2u)) == NULL)
+		goto failed;
+	while (had < (size_t)st.st_size) {
+		ssize_t n = pread(fd, text + had, (size_t)st.st_size - had, (off_t)had);
+
+		if (n <= 0)
+			goto failed;
+		had += (size_t)n;
+	}
+	text[had] = '\0';
+	/* Interrupts go back once no benchmark stands, any of them. */
+	for (const char *at = text; *at != '\0' && !any; at += strcspn(at, "\n"), at += *at == '\n') {
+		char cgroup[4200];
+
+		if (sscanf(at, "%*s %4199s", cgroup) == 1 && standing(cgroup))
+			any = 1;
+	}
+	for (line = strtok_r(text, "\n", &save); line != NULL; line = strtok_r(NULL, "\n", &save)) {
+		char     cgroup[4200];
+		char     list[8192];
+		char     path[200];
+		unsigned a;
+		unsigned b;
+		int      done = 0;
+
+		if (sscanf(line, "idle %4199s %u %u", cgroup, &a, &b) == 3) {
+			snprintf(path, sizeof path, HULL_HELD_ROOT "/sys/devices/system/cpu/cpu%u/cpuidle/state%u/disable", a, b);
+			done = !standing(cgroup) && put_back(held_write(path, "0"));
+		} else if (sscanf(line, "perf %4199s %8191s", cgroup, list) == 2) {
+			/* Its processes gone with the machine's v2 cgroup: empty. */
+			if (strncmp(list, PERF_V1 "/", strlen(PERF_V1) + 1u) != 0 || strstr(list, "/..") != NULL)
+				done = 1;
+			else
+				done = !standing(cgroup) && put_back(rmdir(list));
+		} else if (sscanf(line, "irq %4199s %u %8191s", cgroup, &a, list) == 3) {
+			snprintf(path, sizeof path, HULL_HELD_ROOT "/proc/irq/%u/smp_affinity_list", a);
+			done = !any && put_back(held_write(path, list));
+		}
+		if (!done) {
+			size_t n = strlen(line);
+
+			memcpy(*keep + *kept, line, n);
+			(*keep)[*kept + n] = '\n';
+			*kept += n + 1u;
+		}
+	}
+	free(text);
+	return 0;
+failed:
+	free(text);
+	free(*keep);
+	*keep = NULL;
+	return -1;
+}
+
+/* The state file, locked, what it holds for cgroups that are gone put back
+ * first: a machine whose core died asked nobody to, and what it left on
+ * these CPUs would be taken for the owner's, then put back under this one.
+ * Its fd, or -1 with errno. */
 static int open_state(void)
 {
-	int fd = open(HULL_HOLD_STATE, O_RDWR | O_CREAT | O_APPEND | O_NOFOLLOW | O_CLOEXEC, 0600);
+	char       *keep = NULL;
+	size_t      kept = 0u;
+	struct stat st;
+	int         fd = held_open(HULL_HOLD_STATE, 1);
 
-	if (fd >= 0 && flock(fd, LOCK_EX) != 0) {
+	/* Here in place, not by a new file: the lock is kept for the changes. */
+	if (fd >= 0 && restore(fd, &keep, &kept) == 0 && fstat(fd, &st) == 0 && (size_t)st.st_size != kept &&
+	    ftruncate(fd, 0) == 0 && kept != 0u && write(fd, keep, kept) != (ssize_t)kept) {
 		close(fd);
-		return -1;
+		fd = -1;
+		errno = ENOSPC;
 	}
+	free(keep);
 	return fd;
 }
 
-const char *hull_hold_on(const char *cgroup)
+const char *hull_hold_on(const char *cgroup, const char *cpus)
 {
 	static unsigned char mine[MAX_CPUS];
 	static char          note[400];
@@ -139,20 +242,17 @@ const char *hull_hold_on(const char *cgroup)
 	unsigned             idle = 0u;
 	unsigned             moved = 0u;
 	unsigned             kept = 0u;
-	FILE                *state;
+	char                 line[8600];
+	off_t                at;
 	int                  fd;
 
 	note[0] = '\0';
 	memset(mine, 0, sizeof mine);
 	if (strchr(cgroup, ' ') != NULL || strchr(cgroup, '\n') != NULL)
 		return "a cgroup's path with a space in it is not held";
-	snprintf(path, sizeof path, "%s/cpuset.cpus.exclusive", cgroup);
-	read_line(path, text, sizeof text);
-	if (cpu_list(text, mine) <= 0)
+	if (cpu_list(cpus, mine) <= 0)
 		return "the machine's cgroup names no CPUs of its own to hold";
-	if ((fd = open_state()) < 0 || (state = fdopen(fd, "a")) == NULL) {
-		if (fd >= 0)
-			close(fd);
+	if ((fd = open_state()) < 0) {
 		snprintf(note, sizeof note, "%s could not be opened, so nothing was held: %s", HULL_HOLD_STATE,
 		         strerror(errno));
 		return note;
@@ -162,18 +262,23 @@ const char *hull_hold_on(const char *cgroup)
 		if (!mine[c])
 			continue;
 		for (unsigned k = 0u; k < 16u; k++) {
-			snprintf(path, sizeof path, "/sys/devices/system/cpu/cpu%u/cpuidle/state%u/latency", c, k);
+			snprintf(path, sizeof path, HULL_HELD_ROOT "/sys/devices/system/cpu/cpu%u/cpuidle/state%u/latency", c, k);
 			read_line(path, text, sizeof text);
 			if (text[0] == '\0')
 				break;
 			if (strtoul(text, NULL, 10) == 0ul)
 				continue;
-			snprintf(path, sizeof path, "/sys/devices/system/cpu/cpu%u/cpuidle/state%u/disable", c, k);
+			snprintf(path, sizeof path, HULL_HELD_ROOT "/sys/devices/system/cpu/cpu%u/cpuidle/state%u/disable", c, k);
 			read_line(path, text, sizeof text);
-			if (strcmp(text, "0") != 0 || write_file(path, "1") != 0)
+			if (strcmp(text, "0") != 0)
 				continue;
-			fprintf(state, "idle %s %u %u\n", cgroup, c, k);
-			fflush(state);
+			snprintf(line, sizeof line, "idle %s %u %u\n", cgroup, c, k);
+			if ((at = held_record(fd, line)) < 0)
+				continue;
+			if (held_write(path, "1") != 0) {
+				held_forget(fd, at);
+				continue;
+			}
 			idle++;
 		}
 	}
@@ -182,7 +287,6 @@ const char *hull_hold_on(const char *cgroup)
 	 * recorded, its first record being what it was before them all. */
 	{
 		static unsigned char recorded[8192];
-		char                 line[8600];
 		FILE                *in = fopen(HULL_HOLD_STATE, "re");
 		unsigned             n;
 
@@ -198,7 +302,7 @@ const char *hull_hold_on(const char *cgroup)
 			int                  touches = 0;
 			int                  left = 0;
 
-			snprintf(path, sizeof path, "/proc/irq/%u/smp_affinity_list", irq);
+			snprintf(path, sizeof path, HULL_HELD_ROOT "/proc/irq/%u/smp_affinity_list", irq);
 			read_line(path, was, sizeof was);
 			if (was[0] == '\0')
 				continue;
@@ -215,26 +319,34 @@ const char *hull_hold_on(const char *cgroup)
 			if (!touches)
 				continue;
 			cpu_text(now, text, sizeof text);
-			if (!left || write_file(path, text) != 0) {
+			if (!left) {
 				kept++;
 				continue;
 			}
+			at = -1;
 			if (!recorded[irq]) {
-				fprintf(state, "irq %s %u %s\n", cgroup, irq, was);
-				fflush(state);
+				snprintf(line, sizeof line, "irq %s %u %s\n", cgroup, irq, was);
+				if ((at = held_record(fd, line)) < 0) {
+					kept++;
+					continue;
+				}
+			}
+			if (held_write(path, text) != 0) {
+				if (at >= 0)
+					held_forget(fd, at);
+				kept++;
+				continue;
 			}
 			moved++;
 		}
 	}
-	fclose(state);
+	close(fd);
 	if (idle == 0u || kept != 0u)
 		snprintf(note, sizeof note, "held %u idle states off its CPUs and moved %u interrupts off them; "
 		         "%u interrupts the kernel would not move, or that had nowhere else to go, stay", idle, moved,
 		         kept);
 	return note[0] != '\0' ? note : NULL;
 }
-
-#define PERF_V1 "/sys/fs/cgroup/perf_event"
 
 /* `cgroup`'s processes moved into a perf_event cgroup of their own in
  * v1's hierarchy, recorded in the state file: that cgroup's path into
@@ -245,7 +357,7 @@ static int perf_v1(const char *cgroup, char *out, size_t cap)
 	char        pid[32];
 	const char *leaf = strrchr(cgroup, '/');
 	FILE       *procs;
-	FILE       *state;
+	char        line[9000];
 	int         fd;
 	int         moved = 0;
 
@@ -253,43 +365,44 @@ static int perf_v1(const char *cgroup, char *out, size_t cap)
 	if (leaf == NULL || access(path, F_OK) != 0)
 		return -1;
 	snprintf(out, cap, "%s/%s", PERF_V1, leaf + 1);
-	if (mkdir(out, 0755) != 0 && errno != EEXIST)
+	if ((fd = open_state()) < 0)
 		return -1;
-	if ((fd = open_state()) >= 0 && (state = fdopen(fd, "a")) != NULL) {
-		fprintf(state, "perf %s %s\n", cgroup, out);
-		fclose(state);
-	} else if (fd >= 0)
+	snprintf(line, sizeof line, "perf %s %s\n", cgroup, out);
+	if (held_record(fd, line) < 0 || (mkdir(out, 0755) != 0 && errno != EEXIST)) {
 		close(fd);
+		return -1;
+	}
+	close(fd);
 	snprintf(path, sizeof path, "%s/cgroup.procs", cgroup);
 	if ((procs = fopen(path, "re")) == NULL)
 		return -1;
 	snprintf(path, sizeof path, "%s/cgroup.procs", out);
 	while (fgets(pid, sizeof pid, procs) != NULL) {
 		pid[strcspn(pid, "\n")] = '\0';
-		if (pid[0] != '\0' && write_file(path, pid) == 0)
+		if (pid[0] != '\0' && held_write(path, pid) == 0)
 			moved++;
 	}
 	fclose(procs);
 	return moved > 0 ? 0 : -1;
 }
 
-unsigned hull_hold_count(const char *cgroup, int *fds, unsigned cap)
+unsigned hull_hold_count(const char *cgroup, const char *cpus, int *fds, unsigned cap)
 {
 	char     counted[4400];
 	int      tried_v1 = 0;
 
 	static unsigned char mine[MAX_CPUS];
-	char                 path[4400];
-	char                 text[8192];
 	unsigned             n = 0u;
+	int                  named;
 	int                  group;
 
 	memset(mine, 0, sizeof mine);
-	snprintf(path, sizeof path, "%s/cpuset.cpus.exclusive", cgroup);
-	read_line(path, text, sizeof text);
+	/* All of its CPUs or none: some of them would read as the whole. */
+	if ((named = cpu_list(cpus, mine)) <= 0 || (unsigned)named > cap / 2u)
+		return 0u;
 	snprintf(counted, sizeof counted, "%s", cgroup);
 again:
-	if (cpu_list(text, mine) <= 0 || (group = open(counted, O_RDONLY | O_DIRECTORY | O_CLOEXEC)) < 0)
+	if ((group = open(counted, O_RDONLY | O_DIRECTORY | O_CLOEXEC)) < 0)
 		return 0u;
 	for (unsigned c = 0u; c < MAX_CPUS && n + 2u <= cap; c++) {
 		static const unsigned long long kinds[2] = { PERF_COUNT_HW_INSTRUCTIONS, PERF_COUNT_HW_CPU_CYCLES };
@@ -333,76 +446,18 @@ again:
 	return n;
 }
 
-/* Whether `cgroup` is still a partition, so its hold stands. */
-static int standing(const char *cgroup)
-{
-	char path[4400];
-	char text[64];
-
-	snprintf(path, sizeof path, "%s/cpuset.cpus.partition", cgroup);
-	read_line(path, text, sizeof text);
-	return strncmp(text, "root", 4u) == 0 || strncmp(text, "isolated", 8u) == 0;
-}
-
 void hull_hold_off(void)
 {
-	char   *line = NULL;
-	size_t  cap = 0u;
-	char   *keep = NULL;
-	size_t  kept = 0u;
-	FILE   *in;
-	int     fd = open_state();
+	char  *keep = NULL;
+	size_t kept = 0u;
+	int    fd = held_open(HULL_HOLD_STATE, 0);
 
-	if (fd < 0 || (in = fdopen(dup(fd), "r")) == NULL) {
-		if (fd >= 0)
-			close(fd);
+	if (fd < 0)
+		return;
+	if (restore(fd, &keep, &kept) != 0) {
+		close(fd);
 		return;
 	}
-	/* Interrupts go back once no benchmark stands, any of them. */
-	int any = 0;
-
-	while (getline(&line, &cap, in) > 0) {
-		char cgroup[4200];
-
-		if (sscanf(line, "%*s %4199s", cgroup) == 1 && standing(cgroup))
-			any = 1;
-	}
-	rewind(in);
-	while (getline(&line, &cap, in) > 0) {
-		char     cgroup[4200];
-		char     list[8192];
-		char     path[200];
-		unsigned a;
-		unsigned b;
-
-		if (sscanf(line, "idle %4199s %u %u", cgroup, &a, &b) == 3 && !standing(cgroup)) {
-			snprintf(path, sizeof path, "/sys/devices/system/cpu/cpu%u/cpuidle/state%u/disable", a, b);
-			(void)write_file(path, "0");
-		} else if (sscanf(line, "perf %4199s %8191s", cgroup, list) == 2 && !standing(cgroup)) {
-			/* Its processes gone with the machine's v2 cgroup: empty. */
-			if (strncmp(list, PERF_V1 "/", strlen(PERF_V1) + 1u) == 0 && strstr(list, "/..") == NULL)
-				(void)rmdir(list);
-		} else if (!any && sscanf(line, "irq %4199s %u %8191s", cgroup, &a, list) == 3) {
-			snprintf(path, sizeof path, "/proc/irq/%u/smp_affinity_list", a);
-			(void)write_file(path, list);
-		} else {
-			/* Its cgroup stands: kept for when it has gone. */
-			size_t n = strlen(line);
-			char  *more = realloc(keep, kept + n + 1u);
-
-			if (more == NULL)
-				continue;
-			keep = more;
-			memcpy(keep + kept, line, n + 1u);
-			kept += n;
-		}
-	}
-	fclose(in);
-	free(line);
-	if (kept == 0u)
-		(void)unlink(HULL_HOLD_STATE);
-	else if (ftruncate(fd, 0) == 0)
-		(void)!write(fd, keep, kept);
+	held_replace(HULL_HOLD_STATE, fd, keep, kept);
 	free(keep);
-	close(fd);
 }
