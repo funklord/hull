@@ -1,12 +1,14 @@
 /*
  * launch_test.c -- what the vm engine hands a machine's programs, without
  * running qemu (engine/qemu.c, included for its own functions): a start
- * that fails before qemu keeps no descriptor of the core's, and the
- * cellular modem's program ends with a core that was killed. It writes in
- * $BUILD_DIR/test/launch and removes what it made; the modem's program is
- * this one, by /proc/self/exe, which listens nowhere and only says it is
- * there.
+ * that fails before qemu keeps no descriptor of the core's, the cellular
+ * modem's program ends with a core that was killed, and the kernel's
+ * command line is whole or refused. It writes in $BUILD_DIR/test/launch
+ * and removes what it made; the modem's program is this one, by
+ * /proc/self/exe, which listens nowhere and only says it is there.
  */
+/* The host's resolvers are this test's to say. */
+#define hull_hostnet_resolvers told_resolvers
 #include "../engine/qemu.c"
 
 static unsigned cases;
@@ -27,6 +29,17 @@ static void on_log(hull_core *core, int level, const char *said)
 	(void)core;
 	(void)level;
 	snprintf(logged, sizeof logged, "%s", said);
+}
+
+/* Twenty nameservers, as a resolv.conf may name. */
+char *told_resolvers(void)
+{
+	static const char line[] = "nameserver 2001:db8:1111:2222:3333:4444:5555:6666\n";
+	char             *out = calloc(20u, sizeof line);
+
+	for (unsigned i = 0u; out != NULL && i < 20u; i++)
+		strcat(out, line);
+	return out;
 }
 
 static const hull_host_ops test_host = { .struct_size = sizeof test_host, .log = on_log };
@@ -151,6 +164,50 @@ static void test_modem_ends(const char *dir, int keep)
 	free(m);
 }
 
+/* The longest a file asks for: every volume a file, four modelled flashes
+ * and the three radios, whose words come last. */
+static void test_command_line(const char *dir)
+{
+	hull_machine *m = machine_in(dir);
+	static char   air[] = "air-x";
+	char          text[1200];
+	const char   *last;
+
+	m->no_network = 0;
+	m->transport = 3;
+	m->sleep = m->resuming = m->iommu = m->kernel_hull = 1;
+	m->emmc_path = air;
+	m->volume_count = MAX_VOLUMES;
+	for (unsigned i = 0u; i < MAX_VOLUMES; i++)
+		m->volume_file[i] = 1;
+	m->flash_modelled = 1;
+	m->flash_count = HULL_QEMU_MAX_FLASH;
+	for (unsigned i = 0u; i < HULL_QEMU_MAX_FLASH; i++) {
+		m->flash_model[i].nand = 1;
+		m->flash_model[i].page = 4096u;
+		m->flash_model[i].block = 262144u;
+		m->flash_model[i].cut = 18446744073709551615ull;
+	}
+	m->air = m->ble = m->wpan = air;
+	m->segment[0] = air;
+	m->segment_count = 1u;
+	m->air_radios = 2u;
+	m->wpan_channel = 26u;
+	check("the longest command line is made", kernel_words(m, 0u) == 0, m->detail);
+	snprintf(text, sizeof text, "%zu bytes: %s", strlen(m->append), m->append);
+	last = strstr(m->append, " hull.wpan=");
+	check("and is whole", last != NULL && strstr(last, ",26 power_button.poweroff_force=10") != NULL &&
+	      strstr(m->append, ",62,63 ") != NULL, text);
+
+	/* On a bridge the host's nameservers are in it, however many. */
+	logged[0] = '\0';
+	m->bridge = m->bridge_own = 1;
+	check("one that does not fit is refused", kernel_words(m, 0u) != 0 &&
+	      strstr(m->detail, "command line is over the") != NULL, m->append);
+	check("and is on the core's log", strstr(logged, "command line is over the") != NULL, logged);
+	free(m);
+}
+
 int main(int argc, char **argv)
 {
 	const char *build = getenv("BUILD_DIR");
@@ -179,6 +236,7 @@ int main(int argc, char **argv)
 	test_modem_not_started(dir);
 	test_modem_ends(dir, 0);
 	test_modem_ends(dir, 1);
+	test_command_line(dir);
 	snprintf(dir, sizeof dir, "%.3000s/test/launch/agent.sock", build);
 	unlink(dir);
 	snprintf(dir, sizeof dir, "%.3000s/test/launch", build);

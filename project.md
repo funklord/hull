@@ -910,7 +910,7 @@ The section as it stood on 2026-12-01 -- the measurements, the faults that shape
 | What | Was, on chroot and vm | Is |
 |---|---|---|
 | `/etc/resolv.conf` where the image has none | vm: none, so no name resolved; chroot's `(network host)` the same | made (§4.11) |
-| A volume that is a file | chroot: `Invalid argument`; vm: an I/O error in the guest | as docker's; on a vm shared in a directory of its own, `hull.files=` telling the agent. VirtualBox refuses it |
+| A volume that is a file | chroot: `Invalid argument`; vm: an I/O error in the guest | as docker's; on a vm shared in a directory of its own, `hull.files=` telling the agent, on a kernel command line of 1022 bytes at most, a longer one (many nameservers in the host's resolv.conf, on a bridge) refused at the start and not cut short, since 2026-12-30 (`launch_test`: 64 such volumes, four modelled flashes and three radios had not fitted its 511). VirtualBox refuses it |
 | `HOME` | unset but under `(user …)` | the user's, root's where none is named |
 | The machine's own name | no address, which a JVM, Erlang and sudo ask for | in `/etc/hosts`, `10.0.2.15` under NAT, else `127.0.1.1`, the file the machine's to write; not in a build step or a tree used in place |
 | umask, chroot | the caller's, so a build's modes were too | 022 |

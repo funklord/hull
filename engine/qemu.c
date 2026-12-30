@@ -301,7 +301,8 @@ struct hull_machine {
 	int              bridge_relay; /* asking hull0's DNS relay, the host's resolvers loopback */
 	hull_device      device[HULL_MAX_DEVICES];  /* (devices ...), found on the host at start */
 	unsigned         device_count;
-	char             append[512];  /* the kernel's command line */
+	char             append[1024]; /* the kernel's command line, half of what a kernel takes: on a microvm
+	                                * qemu adds each device's address to it */
 	char            *segment[MAX_SEGMENTS];     /* Appendix D's, by name */
 	int              segment_fd[MAX_SEGMENTS];  /* their ports, until qemu has them */
 	unsigned         segment_count;
@@ -3801,6 +3802,118 @@ static int volumes_given(const hull_machine *m)
 	return any;
 }
 
+/* The kernel's command line into m->append, its words for the agent among
+ * them, for a qemu whose vsock is `cid`, or none. 0, or -1 with why in
+ * m->detail where it does not fit: cut short it would name volumes, radios
+ * or flashes other than the machine's. */
+static int kernel_words(hull_machine *m, uint32_t cid)
+{
+	/* hull.passt says eth0 is passt's, so the agent gives it passt's
+	 * address: under (network none) eth0 is a segment's (Appendix D). */
+	/* hull.bridge, on a bridge: its address, its prefix and the gateway on
+	 * hull0, with the host's resolvers that are not its loopback in
+	 * hull.dns; "self" on a bridge its owner named, the workload's to
+	 * address. */
+	if (m->bridge && m->bridge_own) {
+		char  *resolvers = hull_hostnet_resolvers();
+		size_t at = (size_t)snprintf(m->append, sizeof m->append,
+		                             "console=hvc0 quiet panic=-1 hull.bridge=%s/%u,%s",
+		                             m->bridge_address, BRIDGE_PREFIX, BRIDGE_GATEWAY);
+		char  *line = resolvers;
+
+		for (int first = 1; line != NULL && *line != '\0' && at < sizeof m->append; first = 0) {
+			char  server[64];
+			char *end = strchr(line, '\n');
+
+			if (sscanf(line, "nameserver %63s", server) == 1)
+				at += (size_t)snprintf(m->append + at, sizeof m->append - at, "%s%s",
+				                       first ? " hull.dns=" : ",", server);
+			line = end != NULL ? end + 1 : NULL;
+		}
+		free(resolvers);
+		if (m->bridge_relay && at < sizeof m->append)
+			snprintf(m->append + at, sizeof m->append - at, " hull.dns=%s", BRIDGE_GATEWAY);
+	} else if (m->bridge) {
+		snprintf(m->append, sizeof m->append, "console=hvc0 quiet panic=-1 hull.bridge=self");
+	} else {
+		snprintf(m->append, sizeof m->append, "%s", m->no_network ?
+		         "console=hvc0 quiet panic=-1" : "console=hvc0 quiet panic=-1 hull.passt=1");
+	}
+	if (m->virtiofsd != NULL) {
+		size_t at = strlen(m->append);
+
+		snprintf(m->append + at, sizeof m->append - at, " hull.share=virtiofs");
+	}
+	/* Which volumes are a file, by their places: "hull.files=0,2". */
+	for (unsigned i = 0u, any = 0u; i < m->volume_count; i++)
+		if (m->volume_file[i])
+			snprintf(m->append + strlen(m->append), sizeof m->append - strlen(m->append), "%s%u",
+			         any++ != 0u ? "," : " hull.files=", i);
+	/* (transport uart): the agent told its port, a UART having no name;
+	 * the first ISA serial port, the console being hvc0. A virtio-serial
+	 * port it finds by name, told only that one is coming. */
+	if (m->transport == 3)
+		snprintf(m->append + strlen(m->append), sizeof m->append - strlen(m->append),
+		         " hull.host=ttyS0");
+	else if (cid == 0u)
+		snprintf(m->append + strlen(m->append), sizeof m->append - strlen(m->append),
+		         " hull.host=port");
+	if (m->sleep)
+		snprintf(m->append + strlen(m->append), sizeof m->append - strlen(m->append),
+		         m->resuming ? " hull.swap=1 hull.resume=1" : " hull.swap=1");
+	if (m->iommu)
+		snprintf(m->append + strlen(m->append), sizeof m->append - strlen(m->append),
+		         " intel_iommu=on");
+	if (m->flash_count != 0u)
+		snprintf(m->append + strlen(m->append), sizeof m->append - strlen(m->append),
+		         " hull.flash=%u", m->flash_count);
+	/* How each is modelled, for the agent to give phram. */
+	for (unsigned i = 0u; m->flash_modelled && i < m->flash_count; i++)
+		snprintf(m->append + strlen(m->append), sizeof m->append - strlen(m->append), "%s%s,%u,%u,%llu",
+		         i == 0u ? " hull.flashes=" : "/", m->flash_model[i].nand ? "nand" : "nor",
+		         m->flash_model[i].page, m->flash_model[i].block, m->flash_model[i].cut);
+	if (m->emmc_path != NULL)
+		snprintf(m->append + strlen(m->append), sizeof m->append - strlen(m->append), " hull.emmc=1");
+	/* The air's NIC, the last segment's, by its MAC, and how many radios. */
+	if (m->air != NULL) {
+		char mac[24];
+
+		segment_mac(m, m->air_at, mac, sizeof mac);
+		snprintf(m->append + strlen(m->append), sizeof m->append - strlen(m->append), " hull.air=%s,%u",
+		         mac, m->air_radios);
+	}
+	/* The Bluetooth controller's NIC, by its MAC. */
+	if (m->ble != NULL) {
+		char mac[24];
+
+		segment_mac(m, m->ble_at, mac, sizeof mac);
+		snprintf(m->append + strlen(m->append), sizeof m->append - strlen(m->append), " hull.ble=%s", mac);
+	}
+	/* The 802.15.4 radio's NIC, by its MAC, and its channel. */
+	if (m->wpan != NULL) {
+		char mac[24];
+
+		segment_mac(m, m->wpan_at, mac, sizeof mac);
+		snprintf(m->append + strlen(m->append), sizeof m->append - strlen(m->append), " hull.wpan=%s,%u", mac,
+		         m->wpan_channel);
+	}
+	/* hull's kernel powers off on its power button -- x86's ACPI one,
+	 * arm64 virt's GPIO key (kernel/button-poweroff.patch) -- and forces
+	 * it 10 s after a press the orderly one has not finished: what a stop
+	 * presses where the agent does not answer it. */
+	if (m->kernel_hull)
+		snprintf(m->append + strlen(m->append), sizeof m->append - strlen(m->append),
+		         " power_button.poweroff_force=10");
+	if (strlen(m->append) + 1u >= sizeof m->append) {
+		snprintf(m->detail, sizeof m->detail, "the kernel's command line is over the %zu bytes hull gives one: "
+		         "%u volumes, %u flashes and the radios are named in it", sizeof m->append - 2u,
+		         m->volume_count, m->flash_count);
+		host->log(m->core, 2, m->detail);
+		return -1;
+	}
+	return 0;
+}
+
 /* Fork qemu for `m`, with `cid` for its vsock device. Its stdout and
  * stderr go to qemu.log. */
 static const char *display_monitor(const hull_machine *m);
@@ -3853,6 +3966,8 @@ static pid_t spawn(hull_machine *m, const char *kernel, const char *modules_dir,
 	unsigned    n = 0u;
 	pid_t       pid;
 
+	if (kernel_words(m, cid) != 0)
+		return -1;
 	snprintf(initrd, sizeof initrd, "%s/initrd", m->dir);
 	snprintf(log, sizeof log, "%s/qemu.log", m->dir);
 	escaped(dir_at, sizeof dir_at, m->dir);
@@ -4053,102 +4168,6 @@ static pid_t spawn(hull_machine *m, const char *kernel, const char *modules_dir,
 	argv[n++] = "-initrd";
 	argv[n++] = initrd;
 	argv[n++] = "-append";
-	/* hull.passt says eth0 is passt's, so the agent gives it passt's
-	 * address: under (network none) eth0 is a segment's (Appendix D). */
-	/* hull.bridge, on a bridge: its address, its prefix and the gateway on
-	 * hull0, with the host's resolvers that are not its loopback in
-	 * hull.dns; "self" on a bridge its owner named, the workload's to
-	 * address. */
-	if (m->bridge && m->bridge_own) {
-		char  *resolvers = hull_hostnet_resolvers();
-		size_t at = (size_t)snprintf(m->append, sizeof m->append,
-		                             "console=hvc0 quiet panic=-1 hull.bridge=%s/%u,%s",
-		                             m->bridge_address, BRIDGE_PREFIX, BRIDGE_GATEWAY);
-		char  *line = resolvers;
-
-		for (int first = 1; line != NULL && *line != '\0' && at < sizeof m->append; first = 0) {
-			char  server[64];
-			char *end = strchr(line, '\n');
-
-			if (sscanf(line, "nameserver %63s", server) == 1)
-				at += (size_t)snprintf(m->append + at, sizeof m->append - at, "%s%s",
-				                       first ? " hull.dns=" : ",", server);
-			line = end != NULL ? end + 1 : NULL;
-		}
-		free(resolvers);
-		if (m->bridge_relay && at < sizeof m->append)
-			snprintf(m->append + at, sizeof m->append - at, " hull.dns=%s", BRIDGE_GATEWAY);
-	} else if (m->bridge) {
-		snprintf(m->append, sizeof m->append, "console=hvc0 quiet panic=-1 hull.bridge=self");
-	} else {
-		snprintf(m->append, sizeof m->append, "%s", m->no_network ?
-		         "console=hvc0 quiet panic=-1" : "console=hvc0 quiet panic=-1 hull.passt=1");
-	}
-	if (m->virtiofsd != NULL) {
-		size_t at = strlen(m->append);
-
-		snprintf(m->append + at, sizeof m->append - at, " hull.share=virtiofs");
-	}
-	/* Which volumes are a file, by their places: "hull.files=0,2". */
-	for (unsigned i = 0u, any = 0u; i < m->volume_count; i++)
-		if (m->volume_file[i])
-			snprintf(m->append + strlen(m->append), sizeof m->append - strlen(m->append), "%s%u",
-			         any++ != 0u ? "," : " hull.files=", i);
-	/* (transport uart): the agent told its port, a UART having no name;
-	 * the first ISA serial port, the console being hvc0. A virtio-serial
-	 * port it finds by name, told only that one is coming. */
-	if (m->transport == 3)
-		snprintf(m->append + strlen(m->append), sizeof m->append - strlen(m->append),
-		         " hull.host=ttyS0");
-	else if (cid == 0u)
-		snprintf(m->append + strlen(m->append), sizeof m->append - strlen(m->append),
-		         " hull.host=port");
-	if (m->sleep)
-		snprintf(m->append + strlen(m->append), sizeof m->append - strlen(m->append),
-		         m->resuming ? " hull.swap=1 hull.resume=1" : " hull.swap=1");
-	if (m->iommu)
-		snprintf(m->append + strlen(m->append), sizeof m->append - strlen(m->append),
-		         " intel_iommu=on");
-	if (m->flash_count != 0u)
-		snprintf(m->append + strlen(m->append), sizeof m->append - strlen(m->append),
-		         " hull.flash=%u", m->flash_count);
-	/* How each is modelled, for the agent to give phram. */
-	for (unsigned i = 0u; m->flash_modelled && i < m->flash_count; i++)
-		snprintf(m->append + strlen(m->append), sizeof m->append - strlen(m->append), "%s%s,%u,%u,%llu",
-		         i == 0u ? " hull.flashes=" : "/", m->flash_model[i].nand ? "nand" : "nor",
-		         m->flash_model[i].page, m->flash_model[i].block, m->flash_model[i].cut);
-	if (m->emmc_path != NULL)
-		snprintf(m->append + strlen(m->append), sizeof m->append - strlen(m->append), " hull.emmc=1");
-	/* The air's NIC, the last segment's, by its MAC, and how many radios. */
-	if (m->air != NULL) {
-		char mac[24];
-
-		segment_mac(m, m->air_at, mac, sizeof mac);
-		snprintf(m->append + strlen(m->append), sizeof m->append - strlen(m->append), " hull.air=%s,%u",
-		         mac, m->air_radios);
-	}
-	/* The Bluetooth controller's NIC, by its MAC. */
-	if (m->ble != NULL) {
-		char mac[24];
-
-		segment_mac(m, m->ble_at, mac, sizeof mac);
-		snprintf(m->append + strlen(m->append), sizeof m->append - strlen(m->append), " hull.ble=%s", mac);
-	}
-	/* The 802.15.4 radio's NIC, by its MAC, and its channel. */
-	if (m->wpan != NULL) {
-		char mac[24];
-
-		segment_mac(m, m->wpan_at, mac, sizeof mac);
-		snprintf(m->append + strlen(m->append), sizeof m->append - strlen(m->append), " hull.wpan=%s,%u", mac,
-		         m->wpan_channel);
-	}
-	/* hull's kernel powers off on its power button -- x86's ACPI one,
-	 * arm64 virt's GPIO key (kernel/button-poweroff.patch) -- and forces
-	 * it 10 s after a press the orderly one has not finished: what a stop
-	 * presses where the agent does not answer it. */
-	if (m->kernel_hull)
-		snprintf(m->append + strlen(m->append), sizeof m->append - strlen(m->append),
-		         " power_button.poweroff_force=10");
 	argv[n++] = m->append;
 	argv[n++] = "-device";
 	argv[n++] = "virtio-serial-pci";
