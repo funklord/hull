@@ -207,6 +207,13 @@ expect 1 'an entry.s size is not a number' "$hull" commit --tar "$(made tar no-s
 expect 1 "an entry has an owner or a mode that is not a number" \
 	"$hull" load "$(made archive no-mode)" fault/no-mode
 
+# --- an image's archive ----------------------------------------------------------
+
+# A layer's size as an archive has one past 8 GiB: by a pax header, or in
+# base 256.
+expect 0 '' "$hull" load "$(made archive pax-size)" fault/pax-size
+expect 0 '' "$hull" load "$(made archive binary-size)" fault/binary-size
+
 # --- its own end ---------------------------------------------------------------
 
 stop_servers

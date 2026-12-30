@@ -589,29 +589,55 @@ typedef struct archive {
 	size_t  count;
 } archive;
 
-/* The octal number of a tar header's field. */
-static uint64_t tar_number(const char *field, size_t n)
+/* The `size` a pax header of `n` bytes at `at` gives the member after it,
+ * as Go's tar writes one past 8 GiB: 1 with it, 0 with none, or -1. */
+static int pax_size(const archive *a, uint64_t at, uint64_t n, uint64_t *size)
 {
-	uint64_t value = 0u;
+	char  *text = n < (1u << 20) ? malloc((size_t)n + 1u) : NULL;
+	size_t i = 0u;
+	int    result = 0;
 
-	for (size_t i = 0u; i < n && field[i] >= '0' && field[i] <= '7'; i++)
-		value = value * 8u + (uint64_t)(field[i] - '0');
-	return value;
+	if (text == NULL || pread(a->fd, text, (size_t)n, (off_t)at) != (ssize_t)n) {
+		free(text);
+		return -1;
+	}
+	text[n] = '\0';
+	while (result == 0 && i < n) {
+		char              *key;
+		char              *end;
+		unsigned long long length = strtoull(text + i, &key, 10);
+
+		if (key == text + i || *key != ' ' || length == 0u || length > n - i ||
+		    text[i + length - 1u] != '\n') {
+			result = -1;
+		} else if (strncmp(key, " size=", 6u) == 0) {
+			errno = 0;
+			*size = strtoull(key + 6, &end, 10);
+			result = errno == 0 && end != key + 6 && *end == '\n' ? 1 : -1;
+		}
+		i += (size_t)length;
+	}
+	free(text);
+	return result;
 }
 
 /* Every regular member of the tar at `fd`, into `a`. The names an image
  * archive holds are short, so ustar's two fields are enough; a longer one
- * is no name a manifest could use. 0, or -1. */
+ * is no name a manifest could use. A size is not: a layer may pass what
+ * the field's octal digits hold. 0, or -1. */
 static int read_members(archive *a, char *why, size_t cap)
 {
 	uint8_t  header[512];
 	uint64_t at = 0u;
+	uint64_t said = 0u;     /* a pax header's size for the next member */
+	int      has_said = 0;
 	size_t   room = 0u;
 
 	for (;;) {
-		char     name[256];
-		uint64_t size;
-		size_t   n;
+		char      name[256];
+		uint64_t  size;
+		long long number;
+		size_t    n;
 
 		ssize_t got = pread(a->fd, header, sizeof header, (off_t)at);
 
@@ -620,7 +646,19 @@ static int read_members(archive *a, char *why, size_t cap)
 		if (got != (ssize_t)sizeof header || memcmp(header + 257, "ustar", 5u) != 0)
 			return say(why, cap, "the archive", "it is not a tar; a compressed one wants "
 			           "uncompressing first");
-		size = tar_number((const char *)header + 124, 12u);
+		number = hull_tar_number(header + 124, 12u);
+		size = (uint64_t)number;
+		if (has_said && header[156] != 'x' && header[156] != 'L' && header[156] != 'K') {
+			size = said;
+			has_said = 0;
+		} else if (number < 0) {
+			return say(why, cap, "the archive", "a member's size in it is not a number");
+		}
+		/* Past any file's end, and no sum of it with `at` comes round. */
+		if (size > (uint64_t)INT64_MAX / 4u || at > (uint64_t)INT64_MAX / 4u)
+			return say(why, cap, "the archive", "a member of it is longer than a file may be");
+		if (header[156] == 'x' && (has_said = pax_size(a, at + 512u, size, &said)) < 0)
+			return say(why, cap, "the archive", "a pax header of it could not be read");
 		name[0] = '\0';
 		if (header[345] != '\0')
 			snprintf(name, sizeof name, "%.155s/", (const char *)header + 345);
