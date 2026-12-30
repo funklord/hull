@@ -2956,6 +2956,9 @@ expect 0 '' "$hull" air walks move pausing $legs 7 9 0
 sleep 0.5
 expect 0 'pausing.* 7(\.0+)? 9(\.0+)?' "$hull" air walks where pausing
 expect 1 '17 at most' "$hull" air walks move pausing $legs 7 9 0 1 1 0
+# A grace is seconds, not what is half read as some: 5m was 5 s, then KILL.
+expect 2 '^hull: stop --timeout is a number of seconds, not 5m$' "$hull" stop --timeout 5m pausing
+expect 2 '^hull: stop --timeout is a number of seconds, not soon$' "$hull" stop --timeout soon pausing
 expect 0 '' "$hull" stop --timeout 5 pausing
 took=$(($(date +%s) - started))
 cases=$((cases + 1))

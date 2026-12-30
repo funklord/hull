@@ -29,6 +29,7 @@
 #include <ctype.h>
 #include <dirent.h>
 #include <errno.h>
+#include <limits.h>
 #include <libgen.h>
 #include <linux/openat2.h>
 #include <poll.h>
@@ -13305,9 +13306,18 @@ int main(int argc, char **argv)
 			else if (strcmp(command, "stop") == 0 && strcmp(argv[i], "--save") == 0)
 				save = 1;
 			else if (strcmp(command, "stop") == 0 && strcmp(argv[i], "--timeout") == 0 &&
-			         i + 1 < argc)
-				timeout = labs(strtol(argv[++i], NULL, 10)) * 1000L;
-			else if (strcmp(command, "kill") == 0 && strcmp(argv[i], "-s") == 0 &&
+			         i + 1 < argc) {
+				char *end = NULL;
+
+				/* Not one it half reads: 5m as 5 s kills a database at its
+				 * checkpoint, and no number at all is no grace. */
+				timeout = strtol(argv[++i], &end, 10);
+				if (end == argv[i] || *end != '\0' || timeout < 0 || timeout > LONG_MAX / 1000L) {
+					fprintf(stderr, "hull: stop --timeout is a number of seconds, not %s\n", argv[i]);
+					return 2;
+				}
+				timeout *= 1000L;
+			} else if (strcmp(command, "kill") == 0 && strcmp(argv[i], "-s") == 0 &&
 			         i + 1 < argc)
 				signal_name = canonical_signal(argv[++i]);
 			else if (argv[i][0] != '-' && id == NULL)
