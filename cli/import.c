@@ -1684,7 +1684,7 @@ typedef struct svc {
 	int  health_given;     /* a healthcheck test said */
 	int  health_off;       /* disable: true, or a test of NONE */
 	int  health_shell;     /* the test is a shell line */
-	char test[16][256];    /* the test's words, CMD's or the line */
+	sb   test;             /* the test's words, CMD's or the line, each quoted */
 	int  test_count;
 	int  in_test;          /* a block list of the test's words follows */
 	char build_context[512];   /* from build:, relative to the file */
@@ -2220,6 +2220,7 @@ static void svc_reset(svc *s)
 	free(s->dns.data);
 	free(s->sysctls.data);
 	free(s->ulimits.data);
+	free(s->test.data);
 	memset(s, 0, sizeof *s);
 	s->dep_indent  = -1;
 	s->args_indent = -1;
@@ -2334,8 +2335,9 @@ static void svc_test_word(svc *s, const char *word)
 			return;
 		}
 	}
-	if (s->test_count < 16)
-		snprintf(s->test[s->test_count++], sizeof s->test[0], "%s", word);
+	sb_str(&s->test, " ");
+	sb_quoted(&s->test, word);
+	s->test_count++;
 }
 
 /* The buffered service, as a (name ...) machine, its closing paren on its
@@ -2579,10 +2581,7 @@ static void svc_flush(svc *s, sb *out)
 		sb_str(out, " (ready (command");
 		if (s->health_shell)
 			sb_str(out, " \"/bin/sh\" \"-c\"");
-		for (int i = 0; i < s->test_count; i++) {
-			sb_str(out, " ");
-			sb_quoted(out, s->test[i]);
-		}
+		sb_add(out, s->test.data, s->test.len);
 		snprintf(text, sizeof text, ") (interval \"%lds\") (timeout \"%lds\"))",
 		         interval < 1000 ? 1 : (interval + 999) / 1000,
 		         total < 1000 ? 1 : (total + 999) / 1000);
@@ -4022,7 +4021,9 @@ static char *compose_text(FILE *file, const char *project)
 						s.health_given = 1;
 						s.health_shell = 1;
 						s.test_count   = 1;
-						snprintf(s.test[0], sizeof s.test[0], "%s", scalar(value_text));
+						s.test.len     = 0u;
+						sb_str(&s.test, " ");
+						sb_quoted(&s.test, scalar(value_text));
 					}
 				} else if (strcmp(trim(content), "disable") == 0) {
 					s.health_off = strcmp(scalar(value_text), "true") == 0;

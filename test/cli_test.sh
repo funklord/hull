@@ -509,6 +509,18 @@ services:
       nproc: 9
 COMPOSE
 expect 0 '\(ulimits "core=1:2" "nofile=20000:40000" "nproc=9"\)' "$hull" import "$dir/values/compose.yaml"
+# A healthcheck's line longer than 255 bytes, whole.
+cat > "$dir/values/compose.yaml" <<COMPOSE
+services:
+  a:
+    image: x
+    healthcheck:
+      test: $many end
+  b:
+    image: x
+    depends_on: {a: {condition: service_healthy}}
+COMPOSE
+expect 0 '\(ready \(command "/bin/sh" "-c" "k{1500} end"\)' "$hull" import "$dir/values/compose.yaml"
 # hull import of a compose file (by its .yml name) to a (machines ...) form.
 # Section 4.8 plans a file's machines at once with no ordering, so
 # depends_on is (after ...); each network is an addressed segment
