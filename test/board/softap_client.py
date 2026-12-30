@@ -1,9 +1,17 @@
-"""softap_client.py QEMU FIRMWARE [ROMS] -- the host side as a client of a guest's
-SoftAP (project.md section 5.0): an ESP32-C6 running MicroPython, its WiFi
-NIC on a UDP socket netdev, makes an open access point; this script is the
-station that joins it, the model's host station, by speaking Ethernet with
-that station's MAC: a DHCP lease from the guest's server, then an ARP and
-a ping of the guest at the address it gave.
+"""softap_client.py [--beside-station] QEMU FIRMWARE [ROMS] -- the host side as a
+client of a guest's SoftAP (project.md section 5.0): an ESP32-C6 running
+MicroPython, its WiFi NIC on a UDP socket netdev, makes an open access point;
+this script is the station that joins it, the model's host station, by
+speaking Ethernet with that station's MAC: a DHCP lease from the guest's
+server, then an ARP and a ping of the guest at the address it gave.
+
+--beside-station: the guest's station first joins the model's own access
+point by WPA2, and its access point is WPA2 too, which the host station
+joins with station-password. Two group keys are then in the MAC's table,
+the station's and the access point's, of the same id, and the DHCP server's
+offer is a broadcast: sealed by the station's, as hull 0.90-071 sealed it,
+no client of the access point ever had an address (hal9001's wifi_ap_config,
+2026-12-29).
 
 qemu is run bare, its serial port on a loopback TCP port for typing (a Unix
 socket's path would be too long under a deep TMPDIR), and killed
@@ -27,6 +35,8 @@ import time
 LIMIT = 240
 STATION = bytes.fromhex("025336300002")   # the model's host station on a SoftAP
 BROADCAST = b"\xff" * 6
+STATION_NETWORK = ("hullnet", "station-secret")   # the model's access point, for --beside-station
+SOFTAP_PASSWORD = "board-secret"
 
 
 def checksum(data):
@@ -110,11 +120,15 @@ class link:
 
 
 def main():
-	qemu, firmware = sys.argv[1], sys.argv[2]
-	roms = sys.argv[3] if len(sys.argv) > 3 else os.path.join(
+	args = sys.argv[1:]
+	beside = args[:1] == ["--beside-station"]
+	if beside:
+		args = args[1:]
+	qemu, firmware = args[0], args[1]
+	roms = args[2] if len(args) > 2 else os.path.join(
 		os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(qemu)))), "qemu", "share", "qemu")
 	signal.signal(signal.SIGALRM, lambda *_: sys.exit("softap_client: no end in %d s" % LIMIT))
-	signal.alarm(LIMIT)
+	signal.alarm(LIMIT + (120 if beside else 0))
 	with tempfile.TemporaryDirectory() as work:
 		flash = os.path.join(work, "flash.bin")
 		with open(firmware, "rb") as source, open(flash, "wb") as copy:
@@ -130,16 +144,19 @@ def main():
 			 "-icount", "shift=3", "-serial", "tcp:127.0.0.1:%d,server=on,wait=off" % serial_port,
 			 "-drive", "file=%s,if=mtd,format=raw" % flash, "-L", roms,
 			 "-nic", "socket,model=esp32c6_wifi,udp=127.0.0.1:%d,localaddr=127.0.0.1:%d" %
-			 (net.ours.getsockname()[1], net.theirs)],
+			 (net.ours.getsockname()[1], net.theirs)] +
+			(["-global", "driver=esp32c6_wifi,property=wifi-ssid,value=" + STATION_NETWORK[0],
+			  "-global", "driver=esp32c6_wifi,property=wifi-password,value=" + STATION_NETWORK[1],
+			  "-global", "driver=esp32c6_wifi,property=station-password,value=" + SOFTAP_PASSWORD] if beside else []),
 			stdin=subprocess.DEVNULL, stdout=log, stderr=subprocess.STDOUT)
 		try:
-			return run(emulator, serial_port, net, log)
+			return run(emulator, serial_port, net, log, beside)
 		finally:
 			emulator.kill()
 			emulator.wait()
 
 
-def run(emulator, serial_port, net, log):
+def run(emulator, serial_port, net, log, beside):
 	console = socket.socket()
 	for _ in range(100):
 		try:
@@ -172,14 +189,47 @@ def run(emulator, serial_port, net, log):
 	if b">>> " not in said:
 		print("softap_client: no MicroPython prompt:", said[-300:])
 		return 1
-	for line in ("import network",
-	             "ap = network.WLAN(network.AP_IF)",
-	             "ap.config(essid='hullap', authmode=0)",
-	             "ap.active(True)",
-	             "print('ap', ap.ifconfig()[0])"):
+	def type_line(line, seconds):
+		nonlocal said
 		said = b""
 		console.sendall(line.encode() + b"\r\n")
-		wait_for(b">>> ", 30)
+		# Its own echo, then the prompt after it: on a busy host the last
+		# line's prompt was still to come, and was taken for this one's.
+		end = time.monotonic() + seconds
+		if wait_for(line.encode(), seconds):
+			said = said[said.index(line.encode()) + len(line):]
+			wait_for(b">>> ", end - time.monotonic())
+
+	if beside:
+		# Joined first, as hal9001's board did, so that its group key is in
+		# the table before the access point's is given again: the model
+		# says when the handshake has given it (the station has no address,
+		# its network's DHCP being this socket's, unanswered).
+		for line in ("import network", "sta = network.WLAN(network.STA_IF)", "sta.active(True)",
+		             "sta.connect(%r, %r)" % STATION_NETWORK):
+			type_line(line, 30)
+		end = time.monotonic() + 120
+		while time.monotonic() < end and emulator.poll() is None:
+			log.seek(0)
+			if b"WPA2: the station has its keys" in log.read():
+				break
+			time.sleep(0.5)
+		else:
+			log.seek(0)
+			print("softap_client: the guest's station did not join %s:" % STATION_NETWORK[0],
+			      [l for l in log.read().decode(errors="replace").splitlines() if "esp32_wifi" in l][-5:])
+			return 1
+	# Active before its config, which MicroPython refuses on a SoftAP not
+	# started; its answer read, so that one not made as asked is said.
+	lines = ["import network", "ap = network.WLAN(network.AP_IF)", "ap.active(True)",
+	         "ap.config(essid='hullap', password=%r, authmode=3)" % SOFTAP_PASSWORD if beside else
+	         "ap.config(essid='hullap', authmode=0)",
+	         "print('ap', ap.config('essid'), ap.ifconfig()[0])"]
+	for line in lines:
+		type_line(line, 30)
+	if b"ap hullap " not in said:
+		print("softap_client: the SoftAP is not hullap:", said[-200:])
+		return 1
 	# The host station joins once the SoftAP beacons; asked until a lease.
 	xid = random.randrange(1 << 32)
 	lease = server = None

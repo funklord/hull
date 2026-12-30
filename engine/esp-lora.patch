@@ -13239,10 +13239,10 @@ index 0000000..37124ac
 +type_init(esp32_ana_register_types)
 diff --git a/hw/misc/esp32_ccmp.c b/hw/misc/esp32_ccmp.c
 new file mode 100644
-index 0000000..c1ee27b
+index 0000000..a0d63cc
 --- /dev/null
 +++ b/hw/misc/esp32_ccmp.c
-@@ -0,0 +1,334 @@
+@@ -0,0 +1,355 @@
 +/*
 + * CCMP-128 (IEEE 802.11-2016, 12.5.3), for the ESP32s' WiFi: what their MAC
 + * does in hardware with the keys its driver writes into the key table, done
@@ -13540,19 +13540,40 @@ index 0000000..c1ee27b
 +    return true;
 +}
 +
++/* What the guest sends to a group goes out as an access point's: its
++ * driver gives that key the broadcast address (the C6's SoftAP, slot 2,
++ * seen 2026-12-28). A station's own group key, in the same slots by its
++ * access point's address and often the same id, only opens what that
++ * access point sends: sealed by it, as the first slot of the id was taken,
++ * a C6 that is a station and an access point at once put its broadcasts --
++ * its DHCP server's offers -- under a key none of its stations had. */
++static const uint8_t broadcast[6] = { 0xff, 0xff, 0xff, 0xff, 0xff, 0xff };
++
 +bool esp32_ccmp_guest_sends(uint8_t *frame, size_t n)
 +{
 +    int key_id = frame_key_id(frame, n);
 +    bool group = n >= 10 && (frame[4] & 1);
++    const uint8_t *peer = group ? broadcast : frame + 4;
 +    slot v;
 +
 +    if (!esp32_ccmp_active() || n < 2 || !(frame[1] & 0x40) ||
-+        management_passed("is sent", frame, n, group ? frame + 10 : frame + 4)) {
++        management_passed("is sent", frame, n, peer)) {
 +        return true;
 +    }
-+    if (key_id < 0 || !slot_find(group ? frame + 10 : frame + 4, key_id, group, &v)) {
++    if (key_id < 0 || !slot_find(peer, key_id, group, &v)) {
 +        dropped("the MAC's key table has no key for it", &no_key, frame, key_id);
 +        return false;
++    }
++    if (group && memcmp(v.address, broadcast, 6)) {
++        static bool said;
++
++        if (!said) {
++            said = true;
++            say_address("esp32_wifi: CCMP: no slot holds a group key by the broadcast address: what the "
++                        "guest sends to a group is sealed by the key for ", v.address);
++            printf(" (slot %u, id %d)\n", v.index, key_id);
++            fflush(stdout);
++        }
 +    }
 +    return esp32_ccmp_seal(v.key, frame, n);
 +}

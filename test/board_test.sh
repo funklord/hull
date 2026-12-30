@@ -2054,6 +2054,15 @@ open(sys.argv[2], "wb").write(d + b"\xff" * (4 * 1024 * 1024 - len(d)))' "$c6" "
 			{ printf '%s\n' "$said" | grep -qx 'lease 192\.168\.4\.[0-9]*' &&
 			  printf '%s\n' "$said" | grep -qx 'ping 192\.168\.4\.1 ok'; } ||
 				fail "the host side did not join a C6's SoftAP, take a lease and ping it" "$said"
+			# And WPA2 beside its station, on a WPA2 network itself: two
+			# group keys of one id in its MAC, its DHCP server's offer a
+			# broadcast sealed by the station's under 0.90-071 (hal9001).
+			cases=$((cases + 1))
+			said=$(timeout -k 5 400 python3 -I "$(cd "$(dirname "$0")" && pwd)/board/softap_client.py" --beside-station \
+				"$(dirname "$LORA_QEMU")/qemu-system-riscv32" "$root/c6mp.fw" 2>&1)
+			{ printf '%s\n' "$said" | grep -qx 'lease 192\.168\.4\.[0-9]*' &&
+			  printf '%s\n' "$said" | grep -qx 'ping 192\.168\.4\.1 ok'; } ||
+				fail "the host side did not take a lease from a C6's WPA2 SoftAP beside its WPA2 station" "$said"
 		else
 			printf 'board: no SoftAP client tried: ESP_QEMU_LORA names no qemu with a riscv32 beside it\n'
 		fi
