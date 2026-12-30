@@ -66,6 +66,7 @@
 #include "segment.h"
 #include "cgroup.h"
 #include "line.h"
+#include "output_log.h"
 #include "runs.h"
 #include "groups.h"
 #include "wire.h"
@@ -94,6 +95,7 @@
 #define OUTPUT_WINDOW    65536u  /* an exec's output a frontend has unasked */
 #define RUN_WINDOW       262144u /* a machine's output its own run has not been sent */
 #define FEED_LOW         65536u  /* a follower is fed while less than this waits */
+#define FLUSH_TURN       262144u /* written to one frontend in a turn of the loop, about */
 #define OUTBOX_LIMIT     (8u << 20)  /* answers a frontend leaves unread, at most */
 #define FOLLOW_ON        UINT64_MAX
 
@@ -124,18 +126,10 @@ typedef struct client {
 typedef struct follower {
 	client   *client;
 	uint32_t  ch;
-	uint64_t  at;
+	hull_log_place place;
 	uint64_t  until;
 	int       holds;  /* the run that started the machine: it holds it back */
 } follower;
-
-/* One record of output: which stream, and its bytes. */
-typedef struct record {
-	uint8_t        fd;
-	uint32_t       length;
-	struct record *next;
-	uint8_t        bytes[];
-} record;
 
 typedef struct slot slot;
 
@@ -228,11 +222,7 @@ struct slot {
 	uint64_t           made;
 	uint64_t           hold_at;
 	int                holding;
-	record            *log;
-	record            *log_tail;
-	size_t             log_size;
-	uint64_t           log_start;   /* the offset of the log's first byte */
-	uint64_t           log_end;     /* and of the byte after its last */
+	hull_output_log    log;
 };
 
 /* A command a frontend runs in a machine, on one of its channels. The
@@ -938,51 +928,16 @@ static slot *find_machine(const char *id)
 	return NULL;
 }
 
-static void drop_log(slot *s)
-{
-	while (s->log != NULL) {
-		record *next = s->log->next;
-
-		free(s->log);
-		s->log = next;
-	}
-	s->log_tail  = NULL;
-	s->log_size  = 0u;
-	s->log_start = s->log_end;
-}
-
-/* Keep the newest LOG_LIMIT bytes, a record at a time. */
+/* The newest LOG_LIMIT bytes of the machine's output, this among them. */
 static void keep_log(slot *s, int fd, const uint8_t *bytes, size_t length)
 {
-	record *r = malloc(sizeof *r + length);
-
-	if (r == NULL)
-		return;
-	r->fd     = (uint8_t)fd;
-	r->length = (uint32_t)length;
-	r->next   = NULL;
-	memcpy(r->bytes, bytes, length);
-	if (s->log_tail != NULL)
-		s->log_tail->next = r;
-	else
-		s->log = r;
-	s->log_tail = r;
-	s->log_size += length;
-	s->log_end  += length;
-	while (s->log_size > LOG_LIMIT && s->log != r) {
-		record *old = s->log;
-
-		s->log = old->next;
-		s->log_size  -= old->length;
-		s->log_start += old->length;
-		free(old);
-	}
+	hull_log_keep(&s->log, fd, bytes, length, LOG_LIMIT);
 }
 
 static void add_follower(slot *s, client *c, uint32_t ch, uint64_t at, uint64_t until)
 {
 	if (s->follower_count < MAX_ATTACHED)
-		s->followers[s->follower_count++] = (follower){ c, ch, at, until, 0 };
+		s->followers[s->follower_count++] = (follower){ c, ch, { .at = at }, until, 0 };
 	else
 		send_error(c, ch, "the machine has as many followers as it can");
 }
@@ -992,38 +947,25 @@ static void add_follower(slot *s, client *c, uint32_t ch, uint64_t at, uint64_t 
  * the follower has heard all it will. */
 static int feed_one(slot *s, follower *f, int *done)
 {
-	uint64_t end = f->until < s->log_end ? f->until : s->log_end;
+	const uint8_t *bytes;
+	uint64_t       lost;
+	size_t         n;
+	int            fd;
 
 	*done = 0;
-	if (f->at < s->log_start) {
-		send_lost(f->client, f->ch, s->log_start - f->at);
-		f->at = s->log_start;
+	if ((lost = hull_log_lost(&s->log, &f->place)) != 0u) {
+		send_lost(f->client, f->ch, lost);
 		return 1;
 	}
-	if (f->at < end) {
-		uint64_t base = s->log_start;
-
-		for (record *r = s->log; r != NULL; base += r->length, r = r->next) {
-			if (f->at < base + r->length) {
-				uint64_t into = f->at - base;
-				uint64_t n    = r->length - into;
-
-				if (n > end - f->at)
-					n = end - f->at;
-				if (n > DATA_CHUNK)
-					n = DATA_CHUNK;
-				send_data(f->client, f->ch, r->fd, r->bytes + into, (size_t)n);
-				f->at += n;
-				if (f->holds) {
-					pthread_mutex_lock(&flow_lock);
-					s->hold_at = f->at;
-					pthread_cond_broadcast(&flow_room);
-					pthread_mutex_unlock(&flow_lock);
-				}
-				return 1;
-			}
+	if ((n = hull_log_next(&s->log, &f->place, f->until, DATA_CHUNK, &fd, &bytes)) != 0u) {
+		send_data(f->client, f->ch, fd, bytes, n);
+		if (f->holds) {
+			pthread_mutex_lock(&flow_lock);
+			s->hold_at = f->place.at;
+			pthread_cond_broadcast(&flow_room);
+			pthread_mutex_unlock(&flow_lock);
 		}
-		f->at = end;  /* not reached: the log holds every offset in it */
+		return 1;
 	}
 	if (f->until != FOLLOW_ON) {
 		send_simple(f->client, "(3:eof", f->ch);
@@ -1069,9 +1011,13 @@ static int feed(client *c)
 }
 
 /* Write what `c` has waiting, as far as its socket takes it, feeding its
- * followers as it empties. */
-static void flush(client *c)
+ * followers as it empties, until `most` bytes or more have gone: what is
+ * left then has the loop's poll come back at once, the others' requests and
+ * the signals having had their turn. */
+static void flush(client *c, size_t most)
 {
+	size_t written = 0u;
+
 	while (c->used && !c->dead) {
 		while (c->out_sent < c->out_length) {
 			ssize_t n = write(c->wire.fd, c->out + c->out_sent, c->out_length - c->out_sent);
@@ -1085,9 +1031,11 @@ static void flush(client *c)
 				return;
 			}
 			c->out_sent += (size_t)n;
+			written     += (size_t)n;
 		}
 		c->out_sent = c->out_length = 0u;
-		if (!feed(c))
+		/* Fed before the turn ends, so that something waits for POLLOUT. */
+		if (!feed(c) || written >= most)
 			return;
 	}
 }
@@ -1327,8 +1275,10 @@ static void exec_event(const event *e)
 
 static long long monotonic_ms(void);
 
-/* Everything queued, to the end, including what handling it queues. */
-static void drain_events(void)
+/* Everything queued now, and `to_the_end` what is queued while that is
+ * handled too, which a machine that writes without a pause can make go on;
+ * what comes after this has the loop's poll woken for it. */
+static void drain_events(int to_the_end)
 {
 	char bytes[64];
 
@@ -1346,6 +1296,10 @@ static void drain_events(void)
 			return;
 		}
 		drain_list(e);
+		if (!to_the_end) {
+			give_credit();
+			return;
+		}
 	}
 }
 
@@ -4073,14 +4027,14 @@ static void handle_run(client *c, uint32_t ch, const hull_sexpr_doc *body)
 	for (unsigned i = 0u; s->used && i < s->follower_count; i++) {
 		follower *f = &s->followers[i];
 
-		if (f->at < s->log_end)
-			send_lost(f->client, f->ch, s->log_end - f->at);
+		if (f->place.at < s->log.end)
+			send_lost(f->client, f->ch, s->log.end - f->place.at);
 		if (f->until != FOLLOW_ON)
 			send_simple(f->client, "(3:eof", f->ch);
 		else
 			send_exited(f->client, f->ch, s);
 	}
-	drop_log(s);
+	hull_log_drop(&s->log);
 	for (unsigned i = 0u; i < s->named_count; i++)
 		free(s->named[i].hosts);
 	generation = s->generation + 1u;
@@ -4301,7 +4255,7 @@ static void handle_attach(client *c, uint32_t ch, const hull_sexpr_doc *body)
 	if (s->exited)
 		send_exited(c, ch, s);
 	else
-		add_follower(s, c, ch, s->log_end, FOLLOW_ON);
+		add_follower(s, c, ch, s->log.end, FOLLOW_ON);
 }
 
 static void handle_logs(client *c, uint32_t ch, const hull_sexpr_doc *body)
@@ -4315,7 +4269,7 @@ static void handle_logs(client *c, uint32_t ch, const hull_sexpr_doc *body)
 	follow = hull_msg_find(body, "follow", &value) && hull_sexpr_is(body, &value, "true");
 	/* What the log holds, read as a follower reads it; to its end now,
 	 * or on to the exit. */
-	add_follower(s, c, ch, s->log_start, follow ? FOLLOW_ON : s->log_end);
+	add_follower(s, c, ch, s->log.start, follow ? FOLLOW_ON : s->log.end);
 }
 
 static void handle_stop(client *c, uint32_t ch, const hull_sexpr_doc *body)
@@ -4339,7 +4293,7 @@ static void handle_stop(client *c, uint32_t ch, const hull_sexpr_doc *body)
 		return;
 	}
 	if (s->stop_count < MAX_STOPS)
-		s->stops[s->stop_count++] = (follower){ c, ch, 0u, 0u, 0 };
+		s->stops[s->stop_count++] = (follower){ .client = c, .ch = ch };
 	stop_for(s, timeout > 600000 ? 600000 : (int)timeout, "stopped");
 }
 
@@ -7069,7 +7023,7 @@ static void disconnect(client *c)
 	memset(c, 0, sizeof *c);
 	/* The closed commands' exits are queued: seen now, before any new
 	 * stream could be given a freed one's pointer. */
-	drain_events();
+	drain_events(1);
 }
 
 /* --- the loop ------------------------------------------------------------ */
@@ -7079,7 +7033,7 @@ static void flush_all(void)
 {
 	for (unsigned i = 0u; i < MAX_CLIENTS; i++)
 		if (clients[i].used)
-			flush(&clients[i]);
+			flush(&clients[i], FLUSH_TURN);
 	for (unsigned i = 0u; i < MAX_CLIENTS; i++)
 		if (clients[i].used && (clients[i].dead || clients[i].closing)) {
 			unheld_back(&clients[i]);
@@ -7575,7 +7529,7 @@ static int core_loop(const char *host_arch, const char *broker_dir)
 		if (busy)
 			idle_since = monotonic_ms();
 		if (fds[1].revents != 0)
-			drain_events();
+			drain_events(0);
 		if (fds[0].revents & POLLIN) {
 			/* Non-blocking, so that a frontend that stops reading
 			 * stalls nothing: what it is sent waits in its queue. */
@@ -7653,7 +7607,7 @@ static int core_loop(const char *host_arch, const char *broker_dir)
 		}
 		if (poll(&fd, 1u, left < 1000 ? (int)left : 1000) <= 0)
 			continue;
-		drain_events();
+		drain_events(1);
 		flush_all();
 	}
 	/* What the machines' ends left to say, given a second a frontend. */
@@ -7666,7 +7620,7 @@ static int core_loop(const char *host_arch, const char *broker_dir)
 		flags = fcntl(clients[i].wire.fd, F_GETFL);
 		fcntl(clients[i].wire.fd, F_SETFL, flags & ~O_NONBLOCK);
 		setsockopt(clients[i].wire.fd, SOL_SOCKET, SO_SNDTIMEO, &patience, sizeof patience);
-		flush(&clients[i]);
+		flush(&clients[i], SIZE_MAX);
 	}
 	unlink(hosts_path);
 	close(lock);

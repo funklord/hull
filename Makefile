@@ -155,7 +155,7 @@ FRAME_GEN    = $(GEN_DIR)/frame.c $(GEN_DIR)/frame.h $(GEN_DIR)/frame_edit.h $(G
 DISC_GEN     = $(GEN_DIR)/disc.c $(GEN_DIR)/disc.h $(GEN_DIR)/disc_edit.h $(GEN_DIR)/disc_build.h
 WIRE_OBJS    = $(BUILD_DIR)/core/wire.o $(GEN_DIR)/frontend.o $(GEN_DIR)/protocol.o \
                $(BUILD_DIR)/agent/framing.o $(GEN_DIR)/message.o
-CORE_OBJS    = $(BUILD_DIR)/core/core.o $(BUILD_DIR)/core/places.o $(BUILD_DIR)/core/gnss.o $(BUILD_DIR)/core/segment.o $(BUILD_DIR)/core/line.o $(BUILD_DIR)/core/runs.o $(BUILD_DIR)/core/groups.o \
+CORE_OBJS    = $(BUILD_DIR)/core/core.o $(BUILD_DIR)/core/places.o $(BUILD_DIR)/core/gnss.o $(BUILD_DIR)/core/segment.o $(BUILD_DIR)/core/line.o $(BUILD_DIR)/core/output_log.o $(BUILD_DIR)/core/runs.o $(BUILD_DIR)/core/groups.o \
                $(GEN_DIR)/frame.o \
                $(GEN_DIR)/frame_derived.o $(WIRE_OBJS)
 # hull-fuzznet, whose rules are under `hosts over fuzznet`.
@@ -470,6 +470,7 @@ TEST_BENCH_OBJS   = $(BUILD_DIR)/test/bench_test.o
 TEST_LAUNCH_OBJS  = $(BUILD_DIR)/test/launch_test.o
 TEST_SEGMENT_OBJS = $(BUILD_DIR)/test/segment_test.o
 TEST_PLACES_OBJS  = $(BUILD_DIR)/test/places_test.o
+TEST_LOG_OBJS     = $(BUILD_DIR)/test/output_log_test.o
 TEST_MODEM_OBJS   = $(BUILD_DIR)/test/modem_device_test.o
 TEST_LINES_OBJS   = $(BUILD_DIR)/test/lines_test.o
 TEST_HOSTDEV_OBJS = $(BUILD_DIR)/test/hostdev_test.o
@@ -484,6 +485,7 @@ TEST_ESP_OBJS     = $(BUILD_DIR)/test/esp_test.o
 TEST_OBJS = $(TEST_SEXPR_OBJS) $(TEST_FRAMING_OBJS) $(TEST_SPEC_OBJS) $(TEST_MATRIX_OBJS) \
             $(TEST_REGISTRY_OBJS) $(TEST_PLAN_OBJS) $(TEST_WIRE_OBJS) $(TEST_SHA256_OBJS) $(TEST_VERITY_OBJS) \
             $(TEST_TREE_OBJS) $(TEST_JSON_OBJS) $(TEST_RUNTIME_OBJS) $(TEST_AIR_OBJS) $(TEST_BENCH_OBJS) $(TEST_LAUNCH_OBJS) $(TEST_SEGMENT_OBJS) $(TEST_PLACES_OBJS) \
+            $(TEST_LOG_OBJS) \
             $(TEST_MODEM_OBJS) \
             $(TEST_LINES_OBJS) \
             $(TEST_HOSTDEV_OBJS) $(TEST_ISO_OBJS) $(TEST_IDMAP_OBJS) $(TEST_TAKE_OBJS) \
@@ -494,6 +496,7 @@ TEST_BINS = $(BUILD_DIR)/test/sexpr_test $(BUILD_DIR)/test/framing_test \
             $(BUILD_DIR)/test/wire_test $(BUILD_DIR)/test/sha256_test $(BUILD_DIR)/test/verity_test \
             $(BUILD_DIR)/test/tree_tar $(BUILD_DIR)/test/json_test $(BUILD_DIR)/test/runtime_test \
             $(BUILD_DIR)/test/air_test $(BUILD_DIR)/test/bench_test $(BUILD_DIR)/test/launch_test $(BUILD_DIR)/test/segment_test $(BUILD_DIR)/test/places_test $(BUILD_DIR)/test/hostdev_test \
+            $(BUILD_DIR)/test/output_log_test \
             $(BUILD_DIR)/test/modem_device_test \
             $(BUILD_DIR)/test/lines_test \
             $(BUILD_DIR)/test/iso_test $(BUILD_DIR)/test/idmap_test $(BUILD_DIR)/test/take_test \
@@ -1443,6 +1446,9 @@ $(BUILD_DIR)/test/lines_test: $(TEST_LINES_OBJS) $(BUILD_DIR)/core/line.o
 $(BUILD_DIR)/test/modem_device_test: $(TEST_MODEM_OBJS) $(BUILD_DIR)/engine/modem.o
 	$(CC) $(HOST_CFLAGS) -o $@ $^
 
+$(BUILD_DIR)/test/output_log_test: $(TEST_LOG_OBJS) $(BUILD_DIR)/core/output_log.o
+	$(CC) $(HOST_CFLAGS) -o $@ $^
+
 $(BUILD_DIR)/test/segment_test: $(TEST_SEGMENT_OBJS) $(BUILD_DIR)/core/segment.o $(BUILD_DIR)/core/places.o $(BUILD_DIR)/core/gnss.o \
                                 $(GEN_DIR)/frame.o $(GEN_DIR)/frame_derived.o \
                                 $(BUILD_DIR)/situ/situ.o
@@ -1751,6 +1757,7 @@ test: $(TEST_BINS) $(HULL) $(AGENT_BIN) $(PROBE) $(ARM64_PROBE) $(NSS_LIB) $(ROO
 	BUILD_DIR='$(BUILD_DIR)' $(BUILD_DIR)/test/launch_test
 	$(BUILD_DIR)/test/segment_test
 	$(BUILD_DIR)/test/places_test
+	$(BUILD_DIR)/test/output_log_test
 	BUILD_DIR='$(BUILD_DIR)' $(BUILD_DIR)/test/modem_device_test
 	BUILD_DIR='$(BUILD_DIR)' $(BUILD_DIR)/test/lines_test
 	BUILD_DIR='$(BUILD_DIR)' $(BUILD_DIR)/test/hostdev_test
@@ -2137,6 +2144,7 @@ sanitize-run: $(filter-out $(BUILD_DIR)/test/tree_tar,$(TEST_BINS)) $(HULL)
 	ASAN_OPTIONS=detect_leaks=1 BUILD_DIR='$(BUILD_DIR)' $(BUILD_DIR)/test/launch_test
 	ASAN_OPTIONS=detect_leaks=1 $(BUILD_DIR)/test/segment_test
 	ASAN_OPTIONS=detect_leaks=1 $(BUILD_DIR)/test/places_test
+	ASAN_OPTIONS=detect_leaks=1 $(BUILD_DIR)/test/output_log_test
 	ASAN_OPTIONS=detect_leaks=1 BUILD_DIR='$(BUILD_DIR)' $(BUILD_DIR)/test/modem_device_test
 	ASAN_OPTIONS=detect_leaks=1 BUILD_DIR='$(BUILD_DIR)' $(BUILD_DIR)/test/lines_test
 	ASAN_OPTIONS=detect_leaks=1 BUILD_DIR='$(BUILD_DIR)' $(BUILD_DIR)/test/take_test
