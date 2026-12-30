@@ -1341,6 +1341,13 @@ static int prepare_state(hull_machine *m)
 		char  ctrl[4500];
 		pid_t child;
 
+		/* swtpm cuts its options at every comma and has no way to write
+		 * one, unlike qemu, so a path with one is said rather than cut. */
+		if (strchr(state_file(m, "tpm"), ',') != NULL || strchr(m->run_state, ',') != NULL) {
+			snprintf(m->why, sizeof m->why, "%.600s: swtpm, the TPM's, takes no path with a comma "
+			         "in it\n", strchr(m->run_state, ',') != NULL ? m->run_state : m->state);
+			return -1;
+		}
 		snprintf(dir, sizeof dir, "dir=%s", state_file(m, "tpm"));
 		snprintf(ctrl, sizeof ctrl, "type=unixio,path=%s", run_file(m, "swtpm.sock"));
 		if ((child = fork()) < 0) {
@@ -3037,15 +3044,26 @@ static char *option(const char *prefix, const char *text)
 	return out;
 }
 
+/* option(), with `tail` after it as it stands: a path between an option's
+ * other parts. */
+static char *option_around(const char *head, const char *path, const char *tail)
+{
+	char *front = option(head, path);
+	char *out = front != NULL ? realloc(front, strlen(front) + strlen(tail) + 1u) : NULL;
+
+	if (out == NULL) {
+		free(front);
+		return NULL;
+	}
+	strcat(out, tail);
+	return out;
+}
+
 /* In the child: a board's emulator, exec'd. Returns to fail. On qemu, its
  * machine, its firmware, its first UART on stdio and the monitor beside it,
  * nothing of a PC's. */
 static void exec_board(const hull_machine *m, const board *b)
 {
-	char  drive[4500];
-	char  nand[4500];
-	char  efuse[4500];
-	char  wifi_file[4500];
 	char  icount[24];
 	char  cut[40];
 	char  slow[40];
@@ -3369,12 +3387,13 @@ static void exec_board(const hull_machine *m, const board *b)
 			argv[n++] = memory;
 		}
 		argv[n++] = "-drive";
-		snprintf(drive, sizeof drive, "file=%.4400s,if=mtd,format=raw", esp_flash_file(m));
-		argv[n++] = drive;
+		if ((argv[n++] = option_around("file=", esp_flash_file(m), ",if=mtd,format=raw")) == NULL)
+			return;
 		if (m->nand) {
-			snprintf(nand, sizeof nand, "file=%.4400s,if=mtd,index=1,format=raw", run_file(m, "nand.bin"));
 			argv[n++] = "-drive";
-			argv[n++] = nand;
+			if ((argv[n++] = option_around("file=", run_file(m, "nand.bin"),
+			                               ",if=mtd,index=1,format=raw")) == NULL)
+				return;
 		}
 		if (esp_own_emulator(b, emulator, sizeof emulator) == 0) {
 			/* Built apart from the chips' ROMs, which are the release's. */
@@ -3399,10 +3418,11 @@ static void exec_board(const hull_machine *m, const board *b)
 		/* Its WiFi's MAC, from the efuse esp_efuse made; an ESP8266's is the
 		 * card's, below. */
 		if ((wifi || emac || m->efuse != NULL) && !is_esp8266(b)) {
-			snprintf(efuse, sizeof efuse, "file=%.4400s,if=none,format=raw,id=efuse",
-			         m->efuse != NULL && m->direct ? m->efuse : run_file(m, "efuse.bin"));
 			argv[n++] = "-drive";
-			argv[n++] = efuse;
+			if ((argv[n++] = option_around("file=", m->efuse != NULL && m->direct ? m->efuse :
+			                               run_file(m, "efuse.bin"),
+			                               ",if=none,format=raw,id=efuse")) == NULL)
+				return;
 			argv[n++] = "-global";
 			argv[n++] = esp_riscv_wifi(b) ?
 			            "driver=nvram.esp32c3.efuse,property=drive,value=efuse" :
@@ -3411,10 +3431,10 @@ static void exec_board(const hull_machine *m, const board *b)
 			            "driver=nvram.esp32.efuse,property=drive,value=efuse";
 		}
 		if (m->wifi_given) {
-			snprintf(wifi_file, sizeof wifi_file, "driver=esp32_wifi,property=wifi-file,value=%.4400s",
-			         run_file(m, "wifi.txt"));
 			argv[n++] = "-global";
-			argv[n++] = wifi_file;
+			if ((argv[n++] = option("driver=esp32_wifi,property=wifi-file,value=",
+			                        run_file(m, "wifi.txt"))) == NULL)
+				return;
 			if (m->wifi_rekey != 0) {
 				snprintf(rekey, sizeof rekey, "driver=esp32_wifi,property=wifi-rekey,value=%ld",
 				         m->wifi_rekey);
@@ -3540,9 +3560,7 @@ static void exec_arm_pc(const hull_machine *m)
 	char        machine[96];
 	char        monitor[48];
 	char        vnc[48];
-	char        display_monitor[4500];
 	static char code[64 + sizeof ARM_CODE];
-	static char vars[4400];
 	char        smp[64];
 	int         monitor_fd;
 	unsigned    n = 0u;
@@ -3595,8 +3613,6 @@ static void exec_arm_pc(const hull_machine *m)
 	argv[n++] = "-mon";
 	argv[n++] = "chardev=monitor,mode=control";
 	snprintf(code, sizeof code, "if=pflash,format=raw,unit=0,readonly=on,file=%s", ARM_CODE);
-	snprintf(vars, sizeof vars, "if=pflash,format=raw,unit=1,file=%s",
-	         option("", state_file(m, m->kernel != NULL ? "pflash1.img" : "OVMF_VARS.fd")));
 	/* A program has the machine bare: no firmware, and the second flash
 	 * its own, erased at first. */
 	if (m->kernel == NULL) {
@@ -3604,7 +3620,9 @@ static void exec_arm_pc(const hull_machine *m)
 		argv[n++] = code;
 	}
 	argv[n++] = "-drive";
-	argv[n++] = vars;
+	if ((argv[n++] = option("if=pflash,format=raw,unit=1,file=",
+	                        state_file(m, m->kernel != NULL ? "pflash1.img" : "OVMF_VARS.fd"))) == NULL)
+		return;
 	n = give_kernel(m, argv, n);
 	argv[n++] = "-m";
 	argv[n++] = m->memory != NULL ? m->memory : "1G";
@@ -3644,10 +3662,10 @@ static void exec_arm_pc(const hull_machine *m)
 			argv[n++] = "-vnc";
 			argv[n++] = vnc;
 		}
-		snprintf(display_monitor, sizeof display_monitor,
-		         "socket,id=display,path=%s,server=on,wait=off", run_file(m, "display.qmp"));
 		argv[n++] = "-chardev";
-		argv[n++] = display_monitor;
+		if ((argv[n++] = option_around("socket,id=display,path=", run_file(m, "display.qmp"),
+		                               ",server=on,wait=off")) == NULL)
+			return;
 		argv[n++] = "-mon";
 		argv[n++] = "chardev=display,mode=control";
 	}
@@ -3732,7 +3750,6 @@ static void exec_pc(const hull_machine *m)
 	char     smp[64];
 	char     vnc[48];
 	char     monitor[48];
-	char     display_monitor[4500];
 	int      monitor_fd;
 	unsigned n = 0u;
 	unsigned ide = 0u;
@@ -3815,11 +3832,9 @@ static void exec_pc(const hull_machine *m)
 	 * the user's (read in launch()); and its keyboard and pointer on an
 	 * xHCI, macOS having no PS/2 driver and, since Big Sur, no UHCI. */
 	if (m->smc != NULL) {
-		static __thread char smc[96];
-
-		snprintf(smc, sizeof smc, "isa-applesmc,osk=%s", m->osk);
 		argv[n++] = "-device";
-		argv[n++] = smc;
+		if ((argv[n++] = option("isa-applesmc,osk=", m->osk)) == NULL)
+			return;
 		argv[n++] = "-smbios";
 		argv[n++] = "type=2";
 		argv[n++] = "-device";
@@ -3880,10 +3895,10 @@ static void exec_pc(const hull_machine *m)
 			argv[n++] = "-vnc";
 			argv[n++] = vnc;
 		}
-		snprintf(display_monitor, sizeof display_monitor,
-		         "socket,id=display,path=%s,server=on,wait=off", run_file(m, "display.qmp"));
 		argv[n++] = "-chardev";
-		argv[n++] = display_monitor;
+		if ((argv[n++] = option_around("socket,id=display,path=", run_file(m, "display.qmp"),
+		                               ",server=on,wait=off")) == NULL)
+			return;
 		argv[n++] = "-mon";
 		argv[n++] = "chardev=display,mode=control";
 	}
@@ -3971,26 +3986,22 @@ static void exec_pc(const hull_machine *m)
 	}
 	if (m->secure) {
 		static char code[64 + sizeof SECURE_CODE];
-		static char vars[4400];
 
 		snprintf(code, sizeof code, "if=pflash,format=raw,unit=0,readonly=on,file=%s", SECURE_CODE);
-		snprintf(vars, sizeof vars, "if=pflash,format=raw,unit=1,file=%s",
-		         option("", state_file(m, "OVMF_VARS.fd")));
 		argv[n++] = "-global";
 		argv[n++] = "driver=cfi.pflash01,property=secure,value=on";
 		argv[n++] = "-drive";
 		argv[n++] = code;
 		argv[n++] = "-drive";
-		argv[n++] = vars;
+		if ((argv[n++] = option("if=pflash,format=raw,unit=1,file=", state_file(m, "OVMF_VARS.fd"))) == NULL)
+			return;
 	}
 	/* A TPM 2.0, swtpm's, its control socket the run directory's: CRB on
 	 * q35, as a PC of Windows 11's era has it, TIS on the older machine. */
 	if (m->tpm) {
-		static char chardev[4400];
-
-		snprintf(chardev, sizeof chardev, "socket,id=chrtpm,path=%s", run_file(m, "swtpm.sock"));
 		argv[n++] = "-chardev";
-		argv[n++] = chardev;
+		if ((argv[n++] = option("socket,id=chrtpm,path=", run_file(m, "swtpm.sock"))) == NULL)
+			return;
 		argv[n++] = "-tpmdev";
 		argv[n++] = "emulator,id=tpm0,chardev=chrtpm";
 		argv[n++] = "-device";

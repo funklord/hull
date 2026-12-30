@@ -3805,6 +3805,7 @@ static pid_t spawn(hull_machine *m, const char *kernel, const char *modules_dir,
 	int         ready[2];         /* the child says its namespace is there */
 	int         decide[2];        /* the parent says how its ids were mapped */
 	char        initrd[4200];
+	char        dir_at[4200];        /* the machine's directory, its commas doubled for qemu */
 	char        console[8600];
 	char        log[4200];
 	char        memory[32];
@@ -3846,8 +3847,8 @@ static pid_t spawn(hull_machine *m, const char *kernel, const char *modules_dir,
 
 	snprintf(initrd, sizeof initrd, "%s/initrd", m->dir);
 	snprintf(log, sizeof log, "%s/qemu.log", m->dir);
-	escaped(path, sizeof path, m->dir);
-	snprintf(console, sizeof console, "file,id=console,path=%s/console.log", path);
+	escaped(dir_at, sizeof dir_at, m->dir);
+	snprintf(console, sizeof console, "file,id=console,path=%s/console.log", dir_at);
 	snprintf(memory, sizeof memory, "%lu", m->memory_mib);
 	snprintf(cpus, sizeof cpus, "%u", m->cpus);
 	/* The agent's channel: vsock, or where it cannot be had a virtio
@@ -3908,7 +3909,7 @@ static pid_t spawn(hull_machine *m, const char *kernel, const char *modules_dir,
 	            m->vnc ? vnc : m->screen ? "sdl" : "none";
 	if (m->local_display) {
 		snprintf(display_chardev, sizeof display_chardev,
-		         "socket,id=display,path=%s,server=on,wait=off", display_monitor(m));
+		         "socket,id=display,path=%s/display.qmp,server=on,wait=off", dir_at);
 		argv[n++] = "-chardev";
 		argv[n++] = display_chardev;
 		argv[n++] = "-mon";
@@ -4191,7 +4192,7 @@ static pid_t spawn(hull_machine *m, const char *kernel, const char *modules_dir,
 		/* A GPIO chip or an I2C bus: its vhost-device daemon's socket. */
 		if (d->kind == HULL_DEVICE_GPIO || d->kind == HULL_DEVICE_I2C) {
 			snprintf(device_chardev[i], sizeof device_chardev[i],
-			         "socket,id=vh%u,path=%s/vhost-%u.sock0", i, m->dir, i);
+			         "socket,id=vh%u,path=%s/vhost-%u.sock0", i, dir_at, i);
 			snprintf(device_device[i], sizeof device_device[i], "%s,chardev=vh%u",
 			         d->kind == HULL_DEVICE_GPIO ? "vhost-user-gpio-pci" : "vhost-user-i2c-pci", i);
 			argv[n++] = "-chardev";
@@ -4213,7 +4214,7 @@ static pid_t spawn(hull_machine *m, const char *kernel, const char *modules_dir,
 			 * connected again until the far side listens. */
 			if (d->remote[0] != '\0') {
 				snprintf(device_chardev[i], sizeof device_chardev[i],
-				         "socket,id=ur%u,path=%s/usbredir-%u.sock,reconnect-ms=250", i, m->dir, i);
+				         "socket,id=ur%u,path=%s/usbredir-%u.sock,reconnect-ms=250", i, dir_at, i);
 				snprintf(device_device[i], sizeof device_device[i],
 				         "usb-redir,chardev=ur%u,bus=usb.0", i);
 				argv[n++] = "-chardev";
@@ -4474,7 +4475,7 @@ static pid_t spawn(hull_machine *m, const char *kernel, const char *modules_dir,
 			usb = 1;
 		}
 		snprintf(modem_chardev, sizeof modem_chardev,
-		         "socket,id=modem,path=%s/modem.sock,reconnect-ms=250", m->dir);
+		         "socket,id=modem,path=%s/modem.sock,reconnect-ms=250", dir_at);
 		argv[n++] = "-chardev";
 		argv[n++] = modem_chardev;
 		argv[n++] = "-device";

@@ -6132,6 +6132,38 @@ printf '(machine (backend pc) (arch arm64) (source "image:./prog.elf") (tuning (
 limit=60 expect 0 '' "$stand/hull" run -f "$stand/arm.conf"
 cases=$((cases + 1))
 grep -q '4b 45 50 54' "$stand/args" || fail "an arm64 program's run did not start from the flash its (state DIR) holds" "$(cat "$stand/args")"
+
+# A path with a comma in it reaches qemu whole, its commas doubled: a
+# board's flash and eFuses written in place, (mutable direct), and what hull
+# makes in a cache whose own path has one. swtpm, which cannot take one,
+# is not asked to.
+for emulator in qemu-system-xtensa qemu-system-x86_64; do
+	printf '#!/bin/sh\nprintf "%%s\\n" "$@" > "%s"\n' "$stand/args" > "$stand/bin/$emulator"
+	chmod +x "$stand/bin/$emulator"
+done
+esp=$(sed -n 's/^#define HULL_ESP_VERSION "\(.*\)"$/\1/p' "$(dirname "$0")/../engine/esp.h")
+mkdir -p "$stand/ca,che/hull/esp-qemu-$esp/qemu/share/qemu" "$stand/run-comma" "$stand/my,board"
+chmod 700 "$stand/run-comma"
+sed -e "s|'$stand/run'|'$stand/run-comma'|; s|'$stand/cache'|'$stand/ca,che'|" \
+	-e "s|exec |HULL_ESP_LORA_QEMU='$stand/bin/qemu-system-xtensa' exec |" "$stand/hull" > "$stand/hull-comma"
+chmod +x "$stand/hull-comma"
+head -c 1048576 /dev/zero | tr '\000' '\377' > "$stand/my,board/flash.bin"
+printf '\351' | dd of="$stand/my,board/flash.bin" bs=1 seek=4096 conv=notrunc 2> /dev/null
+head -c 124 /dev/zero > "$stand/my,board/chip.efuse"
+printf '(machine (backend pc) (mutable direct) (source "image:./my,board/flash.bin") (tuning (pc (machine esp32) (efuse "./my,board/chip.efuse"))))\n' > "$stand/board.conf"
+limit=60 expect 0 '' "$stand/hull-comma" run -f "$stand/board.conf"
+cases=$((cases + 2))
+grep -Fxq "file=$stand/my,,board/flash.bin,if=mtd,format=raw" "$stand/args" ||
+	fail "a board's flash, its path with a comma" "$out $(cat "$stand/args")"
+grep -q '^file=.*/my,,board/chip\.efuse,if=none,format=raw,id=efuse$' "$stand/args" ||
+	fail "a board's eFuses, their path with a comma" "$(cat "$stand/args")"
+printf '(machine (backend pc) (source "image:./my,board/flash.bin") (tuning (pc (machine esp32) (efuse "./my,board/chip.efuse") (wifi (ssid "s") (password "password")))))\n' > "$stand/board.conf"
+limit=60 expect 0 '' "$stand/hull-comma" run -f "$stand/board.conf"
+cases=$((cases + 1))
+[ "$(grep -c "$stand/ca,,che/hull/pc-[A-Za-z0-9]*/\(flash\.bin\|efuse\.bin\|wifi\.txt\)" "$stand/args")" = 3 ] ||
+	fail "a run's own files, the cache's path with a comma" "$out $(cat "$stand/args")"
+printf '(machine (backend pc) (source "media:disk") (media (medium (type disk) (source "image:./prog.elf"))) (tuning (pc (machine q35) (tpm true))))\n' > "$stand/tpm.conf"
+limit=60 expect 125 'takes no path with a comma' "$stand/hull-comma" run -f "$stand/tpm.conf"
 rm -rf "${stand:?}"
 
 printf 'cli: %u cases, %u failed\n' "$cases" "$failures"
