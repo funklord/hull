@@ -5,6 +5,8 @@ that are not what they should be.
 
     store_faults.py archive CASE OUT      docker save's form, by `hull load`
     store_faults.py tar CASE OUT          a tree's tar, by `hull commit --tar`
+    store_faults.py grow FILE GO          FILE made and written to, a little at
+                                          a time, until GO is gone
     store_faults.py serve CASE DIR        a registry on the loopback in plain
                                           HTTP, its port in DIR/port, one
                                           image made as CASE says
@@ -158,6 +160,16 @@ def tree_tar(case, out):
 		f.write(body + END)
 
 
+def grow(out, go):
+	# At most a minute, and 256 MB.
+	with open(out, "wb", buffering=0) as f:
+		f.write(b"\0" * (64 << 20))
+		end = time.monotonic() + 60
+		while os.path.exists(go) and time.monotonic() < end and f.tell() < 256 << 20:
+			f.write(b"line\n" * 64)
+			time.sleep(0.0002)
+
+
 # --- a registry ---------------------------------------------------------------
 
 def serve(case, where):
@@ -242,4 +254,4 @@ def serve(case, where):
 
 
 if __name__ == "__main__":
-	{"archive": archive, "tar": tree_tar, "serve": serve}[sys.argv[1]](*sys.argv[2:])
+	{"archive": archive, "tar": tree_tar, "serve": serve, "grow": grow}[sys.argv[1]](*sys.argv[2:])

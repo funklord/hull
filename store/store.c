@@ -354,9 +354,9 @@ static void add_capability(buf *xattrs, const uint8_t *value, size_t length)
 
 /* The next `limit` bytes of `fd`, or all of it where `limit` is UINT64_MAX,
  * into the objects: hashed while copied to tmp/, then linked in under its
- * name, unless the store has it. */
+ * name, unless the store has it. `size`, where not NULL, is how many. */
 static int store_object_of(hull_store *store, int fd, uint64_t limit, const struct stat *st,
-                           uint8_t digest[32], int *made, char *why, size_t cap)
+                           uint8_t digest[32], uint64_t *size, int *made, char *why, size_t cap)
 {
 	static uint8_t chunk[1 << 16];
 	hull_sha256    h;
@@ -366,6 +366,7 @@ static int store_object_of(hull_store *store, int fd, uint64_t limit, const stru
 	int            out;
 	ssize_t        n = 0;
 	uint64_t       left = limit;
+	uint64_t       copied = 0u;
 
 	snprintf(temp, sizeof temp, "%s/tmp/object.XXXXXX", store->root);
 	out = mkostemp(temp, O_CLOEXEC);
@@ -379,9 +380,12 @@ static int store_object_of(hull_store *store, int fd, uint64_t limit, const stru
 			n = -1;
 			break;
 		}
+		copied += (uint64_t)n;
 		if (limit != UINT64_MAX)
 			left -= (uint64_t)n;
 	}
+	if (size != NULL)
+		*size = copied;
 	/* A limit is the size the tar gave: one that ends short is cut. */
 	if (limit != UINT64_MAX && left != 0u && n >= 0)
 		n = -1;
@@ -405,11 +409,18 @@ static int store_object_of(hull_store *store, int fd, uint64_t limit, const stru
 	return 0;
 }
 
-/* The file's content into the objects, the whole of it. */
-static int store_object(hull_store *store, int fd, const struct stat *st, uint8_t digest[32],
-                        int *made, char *why, size_t cap)
+/* The file's content into the objects, the whole of it, and `st`'s size
+ * made what that is: a log written to meanwhile is longer than its stat
+ * said, and an entry's size is its object's. */
+static int store_object(hull_store *store, int fd, struct stat *st, uint8_t digest[32], int *made,
+                        char *why, size_t cap)
 {
-	return store_object_of(store, fd, UINT64_MAX, st, digest, made, why, cap);
+	uint64_t size;
+
+	if (store_object_of(store, fd, UINT64_MAX, st, digest, &size, made, why, cap) != 0)
+		return -1;
+	st->st_size = (off_t)size;
+	return 0;
 }
 
 static int walk_dir(hull_store *store, walk *w, int dir, const char *prefix, hull_commit *out);
@@ -457,7 +468,7 @@ static void walk_item(hull_store *store, walk *w, int dir, const char *prefix, c
 		int fd = openat(dir, name, O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
 		int made = 0;
 
-		if (fd < 0 || store_object(store, fd, &st, it->digest, &made, w->why, w->why_cap) != 0) {
+		if (fd < 0 || store_object(store, fd, &it->st, it->digest, &made, w->why, w->why_cap) != 0) {
 			if (fd < 0)
 				say(w->why, w->why_cap, path, strerror(errno));
 			if (fd >= 0)
@@ -1159,7 +1170,7 @@ static int read_tar(hull_store *store, walk *w, int fd, const char *const *drop,
 		if (type == '0') {
 			int made = 0;
 
-			if (store_object_of(store, fd, size, &it->st, it->digest, &made, w->why,
+			if (store_object_of(store, fd, size, &it->st, it->digest, NULL, &made, w->why,
 			                    w->why_cap) != 0 ||
 			    skip_bytes(fd, (512u - size % 512u) % 512u) != 0)
 				goto cut;
@@ -2488,7 +2499,7 @@ int hull_store_object_put(hull_store *store, int fd, uint64_t size, int executab
 	uint8_t     got[32];
 	int         made;
 
-	if (store_object_of(store, fd, size, &st, got, &made, why, cap) != 0)
+	if (store_object_of(store, fd, size, &st, got, NULL, &made, why, cap) != 0)
 		return -1;
 	if (memcmp(got, digest, 32u) != 0) {
 		char hex[65];

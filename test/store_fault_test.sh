@@ -301,6 +301,23 @@ expect 0 '' "$hull" tag -d under/a/b
 expect 0 '' "$hull" tag locked/app under
 expect 0 '^under[[:space:]]' "$hull" images
 
+# --- a directory in use ----------------------------------------------------------
+
+# A file written to while it is committed: its size is its object's.
+mkdir -p "$root/busy"
+: > "$root/go"
+timeout 90 python3 "$here/store_faults.py" grow "$root/busy/log" "$root/go" &
+grower=$!
+tries=0
+until [ "$(stat -c %s "$root/busy/log" 2> /dev/null || echo 0)" -gt $((64 << 20)) ] || [ "$tries" -ge 80 ]; do
+	tries=$((tries + 1))
+	sleep 0.25
+done
+expect 0 '' "$hull" commit "$root/busy" fault/busy
+rm "$root/go"
+wait "$grower"
+expect 0 '' "$hull" manifest composefs fault/busy "$root/busy.erofs"
+
 # --- its own end ---------------------------------------------------------------
 
 stop_servers
