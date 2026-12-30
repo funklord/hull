@@ -16,7 +16,10 @@
  * the air could hear it: a broadcast always, a frame to one address where
  * that address is a radio this agent has heard of, here or from the air,
  * at a signal above the floor. A station whose access point has gone out
- * of range so sees its frames go unanswered, as on a real link.
+ * of range so sees its frames go unanswered, as on a real link. A radio is
+ * known by hwsim's address for it and by each it transmits as, the 802.11
+ * header's second: an interface given another MAC, a station scanning by
+ * random ones, a second BSS.
  *
  * Each frame takes air time, worked out here from its length and the rate
  * hwsim sent it at, and the core's segment holds it for that time after
@@ -84,7 +87,9 @@ enum {
 #define ATTR_HEAD ALIGN4(sizeof(struct nlattr))
 
 #define MAX_RADIOS 8u
-#define MAX_HEARD  64u       /* radios of other machines heard of */
+#define MAX_HEARD  256u      /* addresses heard of on the air */
+#define HEARD_PER_NIC 16u    /* of them, one machine's: past it, its own oldest goes */
+#define MAX_OWN    16u       /* addresses this machine's radios have sent by */
 #define MAX_TABLE  64u       /* what the core's table names */
 #define MAX_80211  2400u     /* hwsim's IEEE80211_MAX_DATA_LEN and headers */
 #define MAX_PENDING 256u     /* frames whose status waits on their air time */
@@ -110,14 +115,24 @@ static int           nic_index;
 static unsigned char nic_address[6];
 static radio         radios[MAX_RADIOS];
 static unsigned      radio_count;
-/* A radio of another machine's, by the address its frames say, and where
- * on the air it is. */
+/* An address of another machine's radio, where on the air it was last
+ * heard, and when, in frames heard: the one longest silent gives way. */
 static struct {
 	unsigned char address[6];
 	unsigned char nic[6];
 	unsigned      index;
+	uint64_t      last;
 } heard[MAX_HEARD];
 static unsigned      heard_count;
+static uint64_t      heard_frames;
+static int           heard_full_said;
+/* The addresses this machine's own radios have sent by, hwsim's aside. */
+static struct {
+	unsigned char address[6];
+	uint64_t      last;
+} own[MAX_OWN];
+static unsigned      own_count;
+static uint64_t      own_frames;
 static heard_at      table[MAX_TABLE];
 static unsigned      table_count;
 static uint32_t      sequence = 1u;
@@ -309,6 +324,82 @@ static void deliver(const radio *to, const unsigned char *frame, size_t n, int s
 		say("a frame could not be given to a radio", strerror(errno));
 }
 
+/* An 802.11 frame's transmitter, its second address, or NULL where it has
+ * none -- an ACK, a CTS and a control wrapper have no such field -- or a
+ * group's, which names no radio. */
+static const unsigned char *transmitter(const unsigned char *frame, size_t n)
+{
+	unsigned type;
+	unsigned subtype;
+
+	if (n < 16u)
+		return NULL;
+	type    = frame[0] >> 2 & 3u;
+	subtype = frame[0] >> 4;
+	if ((type == 1u && (subtype == 7u || subtype == 12u || subtype == 13u)) || (frame[10] & 0x01u))
+		return NULL;
+	return frame + 10;
+}
+
+/* `address` heard from radio `index` of the machine whose NIC is `nic`, a
+ * frame just now: kept, or its place on the air brought up to date. A
+ * machine naming more than HEARD_PER_NIC loses its own oldest, so one
+ * sending by ever new addresses pushes nobody else's out; with every place
+ * taken the one longest silent goes, to be learned again as it next sends. */
+static void hear(const unsigned char address[6], const unsigned char nic[6], unsigned index)
+{
+	unsigned oldest = 0u;
+	unsigned its_oldest = 0u;
+	unsigned its = 0u;
+	unsigned k;
+
+	for (k = 0u; k < heard_count && memcmp(heard[k].address, address, 6u) != 0; k++) {
+		if (heard[k].last < heard[oldest].last)
+			oldest = k;
+		if (memcmp(heard[k].nic, nic, 6u) == 0) {
+			if (its == 0u || heard[k].last < heard[its_oldest].last)
+				its_oldest = k;
+			its++;
+		}
+	}
+	if (k == heard_count) {
+		if (its >= HEARD_PER_NIC) {
+			k = its_oldest;
+		} else if (heard_count < MAX_HEARD) {
+			heard_count++;
+		} else {
+			k = oldest;
+			if (!heard_full_said)
+				say("more addresses on the air than are kept", "the longest silent give way, frames "
+				    "to them unacknowledged until they next send");
+			heard_full_said = 1;
+		}
+		memcpy(heard[k].address, address, 6u);
+	}
+	memcpy(heard[k].nic, nic, 6u);
+	heard[k].index = index;
+	heard[k].last  = ++heard_frames;
+}
+
+/* `address` as one this machine's radios send by. */
+static void sent_as(const unsigned char address[6])
+{
+	unsigned oldest = 0u;
+	unsigned k;
+
+	for (k = 0u; k < own_count && memcmp(own[k].address, address, 6u) != 0; k++)
+		if (own[k].last < own[oldest].last)
+			oldest = k;
+	if (k == own_count) {
+		if (own_count < MAX_OWN)
+			own_count++;
+		else
+			k = oldest;
+		memcpy(own[k].address, address, 6u);
+	}
+	own[k].last = ++own_frames;
+}
+
 /* Whether a frame to `to` (its 802.11 first address) is heard by anybody:
  * a group address always, else a radio here, or one heard of on the air
  * that this machine hears above the floor, the link taken as the same
@@ -319,6 +410,9 @@ static int heard_by_one(const unsigned char to[6])
 		return 1;
 	if (ours(to) != NULL)
 		return 1;
+	for (unsigned i = 0u; i < own_count; i++)
+		if (memcmp(own[i].address, to, 6u) == 0)
+			return 1;
 	for (unsigned i = 0u; i < heard_count; i++)
 		if (memcmp(heard[i].address, to, 6u) == 0)
 			return signal_from(heard[i].nic, heard[i].index) >= HULL_AIR_FLOOR;
@@ -601,6 +695,7 @@ static void sent(const unsigned char *bytes, size_t length)
 	unsigned             rate_flags = 0u;
 	int                  idx = -1;
 	unsigned char        out[HULL_AIR_HEAD + MAX_80211];
+	const unsigned char *as;
 	const radio         *sender;
 	uint64_t             now = now_ns();
 
@@ -629,6 +724,8 @@ static void sent(const unsigned char *bytes, size_t length)
 			}
 		}
 	index = (unsigned)(sender - radios);
+	if ((as = transmitter(frame, n_frame)) != NULL && ours(as) == NULL)
+		sent_as(as);
 	if (!(flags & HWSIM_TX_CTL_NO_ACK) && heard_by_one(frame + 4))
 		flags |= HWSIM_TX_STAT_ACK;
 	pending_expire(now);
@@ -729,22 +826,17 @@ void hull_air_from_nic(void)
 				}
 		} else if (bytes[14] == HULL_AIR_FRAME && got > (ssize_t)HULL_AIR_HEAD &&
 		           memcmp(bytes + 6, nic_address, 6u) != 0) {
-			unsigned char address[6];
-			uint32_t      freq = (uint32_t)bytes[22] << 24 | (uint32_t)bytes[23] << 16 |
-			                     (uint32_t)bytes[24] << 8 | bytes[25];
-			int           signal = signal_from(bytes + 6, bytes[15]);
-			unsigned      k;
+			const unsigned char *as = transmitter(bytes + HULL_AIR_HEAD,
+			                                      (size_t)got - HULL_AIR_HEAD);
+			uint32_t             freq = (uint32_t)bytes[22] << 24 | (uint32_t)bytes[23] << 16 |
+			                            (uint32_t)bytes[24] << 8 | bytes[25];
+			int                  signal = signal_from(bytes + 6, bytes[15]);
 
-			/* Who is out there, by the address its frames say. */
-			memcpy(address, bytes + 16, 6u);
-			for (k = 0u; k < heard_count && memcmp(heard[k].address, address, 6u) != 0; k++)
-				;
-			if (k == heard_count && heard_count < MAX_HEARD) {
-				memcpy(heard[k].address, address, 6u);
-				memcpy(heard[k].nic, bytes + 6, 6u);
-				heard[k].index = bytes[15];
-				heard_count++;
-			}
+			/* Who is out there: hwsim's address for the radio, and
+			 * the one it sent this frame by. */
+			hear(bytes + 16, bytes + 6, bytes[15]);
+			if (as != NULL && memcmp(as, bytes + 16, 6u) != 0)
+				hear(as, bytes + 6, bytes[15]);
 			for (unsigned i = 0u; i < radio_count; i++)
 				deliver(&radios[i], bytes + HULL_AIR_HEAD, (size_t)got - HULL_AIR_HEAD, signal, freq);
 		}
