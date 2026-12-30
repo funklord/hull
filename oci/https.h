@@ -23,7 +23,7 @@ extern "C" {
 typedef struct hull_https_response {
 	int       status;
 	long long length;              /* Content-Length, or -1 */
-	char      location[4096];      /* a redirect's, or empty */
+	char      location[8192];      /* a redirect's, or empty: as long as a header line may be */
 	char      authenticate[2048];  /* WWW-Authenticate, or empty */
 	char      content_type[256];
 	char      digest[128];         /* Docker-Content-Digest, or empty */

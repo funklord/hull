@@ -191,7 +191,14 @@ def serve(case, where):
 			if "/manifests/" in self.path:
 				self.answer(200, manifest)
 				return
-			name = self.path.rsplit(":", 1)[-1]
+			if case == "redirect" and "?" not in self.path:
+				# As long as a store's signed URL may be, its last bytes counted.
+				self.answer(307, b"", Location=self.path + "?signed=" + "s" * 6000 + "!")
+				return
+			if case == "redirect" and not self.path.endswith("s!"):
+				self.answer(403, b"{}")
+				return
+			name = self.path.split("?")[0].rsplit(":", 1)[-1]
 			if name not in blobs:
 				self.answer(404, b"{}")
 				return

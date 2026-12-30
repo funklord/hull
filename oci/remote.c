@@ -114,7 +114,7 @@ int hull_remote_take(void *context, const uint8_t *data, size_t n, char *why, si
 	}
 	if (s->fd >= 0) {
 		if ((long long)n > s->limit - s->written)
-			return say(why, cap, "a registry sends more than the size its manifest gives", NULL);
+			return say(why, cap, "a blob", "its length is not the size the manifest gives");
 		while (n > 0u) {
 			ssize_t wrote = write(s->fd, data, n);
 
@@ -414,7 +414,7 @@ int hull_remote_request(hull_remote *s, const char *method, const char *url,
                         const char *const *extra, const hull_https_upload *upload,
                         hull_remote_sink *into, hull_https_response *out, char *why, size_t cap)
 {
-	char here[8192];
+	char here[8600];   /* a Location as long as a header line may be, and a host */
 	char first[300];
 	int  tried_token = 0;
 
@@ -466,7 +466,7 @@ int hull_remote_request(hull_remote *s, const char *method, const char *url,
 			continue;
 		}
 		if (out->status >= 300 && out->status < 400 && out->location[0] != '\0') {
-			char next[8192];
+			char next[8600];
 
 			if (out->location[0] == '/')
 				snprintf(next, sizeof next, "%s://%s%s",

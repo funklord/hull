@@ -284,8 +284,8 @@ static int upload_blob(hull_remote *r, const char *digest, const hull_https_uplo
 	uint8_t                  small[4096];
 	hull_remote_sink         into = { .data = small, .cap = sizeof small, .fd = -1 };
 	hull_https_response      got;
-	char                     url[8192];
-	char                     put[8400];
+	char                     url[8600];
+	char                     put[8800];
 
 	snprintf(url, sizeof url, "https://%s/v2/%s/blobs/%s", r->img.host, r->img.repository, digest);
 	if (hull_remote_request(r, "HEAD", url, NULL, NULL, &into, &got, why, cap) != 0)

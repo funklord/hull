@@ -140,7 +140,7 @@ static int unxz(int in, off_t offset, uint64_t size, int out, char *why, size_t 
  * its sha1. The final status into `status`. 0, or -1 with `why`. */
 static int get_following(const char *url, download *d, int *status, char *why, size_t cap)
 {
-	char at[4400];
+	char at[8600];
 
 	snprintf(at, sizeof at, "%s", url);
 	for (int hops = 0; hops < 5; hops++) {
