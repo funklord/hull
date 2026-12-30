@@ -440,6 +440,19 @@ static void test_records(void)
 	     " (virtualbox (gui false)) (ns (binfmt true)))"));
 	/* A vm's firmware, SeaBIOS or hal9001's; a pc's has OVMF's too. */
 	OK(M("(tuning (vm (firmware hal9001)) (pc (firmware hal9001)))"));
+	/* What a phone hears is a word or a file. */
+	OK(M("(tuning (mobile (microphone silence)))"));
+	OK(M("(tuning (mobile (microphone tone)))"));
+	OK(M("(tuning (mobile (microphone \"./heard.wav\")))"));
+	NO(M("(tuning (mobile (microphone hum)))"), VALUE, "hum", "machine.tuning.mobile.microphone");
+	NO(M("(tuning (mobile (microphone \"\")))"), VALUE, "\"\"", "machine.tuning.mobile.microphone");
+	NO(M("(tuning (mobile (microphone)))"), SHAPE, "(microphone)", "machine.tuning.mobile.microphone");
+	NO(M("(tuning (mobile (microphone \"./a.wav\" tone)))"), SHAPE, "tone",
+	   "machine.tuning.mobile.microphone");
+	NO(M("(tuning (mobile (microphone \"tone\")))"), VALUE, "\"tone\"", "machine.tuning.mobile.microphone");
+	OK(M("(tuning (mobile (microphone \"./tone\")))"));
+	/* A file is this key's alone: another choice still takes no string. */
+	NO(M("(tuning (mobile (gpu \"host\")))"), SHAPE, "\"host\"", "machine.tuning.mobile.gpu");
 	OK(M("(tuning (vm (firmware bios)))"));
 	NO(M("(tuning (vm (firmware uefi)))"), VALUE, "uefi", "machine.tuning.vm.firmware");
 	OK(M("(tuning (mobile (start warm)))"));

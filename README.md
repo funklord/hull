@@ -848,9 +848,22 @@ exit status the run's end.
   a screen of the shape you test for, and `(fold (width 832) (height
   2268))` beside an inner screen of 1768 by 2208 makes it a phone that
   folds like a Galaxy Z Fold: `hull exec ID -- emu fold`, `emu unfold`.
-- `(tuning (mobile (speaker "./heard.wav")))` keeps what it plays, and
-  `(microphone tone)` gives an app that records a steady tone to hear,
-  where it otherwise hears silence.
+- `(tuning (mobile (speaker "./played.wav")))` keeps what it plays. What
+  an app hears is a file of yours:
+
+  | Key | An app that uses it gets |
+  |---|---|
+  | `(microphone "./heard.wav")` | the file, from its beginning at each recording, played round; 16-bit PCM, mono or stereo, 8 to 48 kHz |
+  | `(microphone tone)` | a steady tone |
+  | neither | silence |
+
+  On a host whose processors are all busy a recording has gaps in it: a
+  test that listens closely needs a phone with processors to itself, and
+  waits a minute after its boot. A phone's own file takes no `(guaranteed
+  ...)`; hull run inside a chroot machine that has it, does.
+
+  A microphone's file needs `hull-phone-mic.dex` beside hull, which `make`
+  builds where `javac` and an Android SDK's build-tools and platform are.
 - It comes up awake and past its swipe lock screen, as a test device;
   a phone kept with `(mutable direct)` keeps its own settings.
 
@@ -858,7 +871,10 @@ exit status the run's end.
   stdin, output and status: a touch is `input tap X Y`. `hull exec ID
   -- emu ...` is the emulator's console: `emu sensor set acceleration
   0:9.81:0`, `emu power capacity 42`, `emu geo fix LON LAT`, `emu sms
-  send NUMBER TEXT`, `emu finger touch 1`.
+  send NUMBER TEXT`, `emu finger touch 1`. The other sensors go the same
+  way: `gyroscope`, `magnetic-field`, `pressure`, `light`, `humidity`,
+  `proximity`, `temperature` -- the last reaching an app only where it
+  changes while the app listens.
 - An app goes in through hull alone, no adb needed: `hull exec ID --
   pm install -r -g -S $(stat -c %s app.apk) < app.apk`, which is what
   hull-gui's Machine > Install App does. `hull screenshot ID FILE`

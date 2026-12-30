@@ -90,6 +90,9 @@ struct hull_machine {
 	int             warm;            /* (start warm): from the state it had once booted */
 	int             kept_fd;         /* that state's directory, locked while it is used; or -1 */
 	char            kept[4100];      /* and its path, $XDG_CACHE_HOME/hull/phone-KEY, or "" */
+	char           *heard;           /* (microphone FILE): a WAV file it hears, or NULL */
+	char           *mic_dex;         /* hull-phone-mic.dex beside hull, which plays it there */
+	pid_t           mic;             /* adb running that in the phone, 0 where none is */
 	const char     *gpu;             /* the emulator's -gpu: auto, host, swiftshader_indirect */
 	char           *state;           /* (mutable direct): the device, kept here; NULL a run's own */
 	char           *display;         /* (display window): the run's X display */
@@ -196,6 +199,8 @@ static void release(hull_machine *m)
 	free(m->workdir);
 	free(m->state);
 	free(m->speaker);
+	free(m->heard);
+	free(m->mic_dex);
 	free(m->display);
 	free(m->xauthority);
 	free(m->gl_display);
@@ -505,6 +510,77 @@ static const char *read_device(hull_machine *m, const char *source)
 	return "no adb to reach a phone by: Debian's adb package, or `hull android fetch`";
 }
 
+/* What a phone is to hear, before one is booted for it: a WAV file the
+ * player in the phone reads, agent/phone_mic.java, which refuses the same;
+ * and that player, beside hull where it was built. */
+static const char *read_heard(hull_machine *m)
+{
+	char     self[PATH_MAX];
+	uint8_t  head[12];
+	uint8_t  chunk[24];
+	unsigned channels = 0u;
+	ssize_t  n = readlink("/proc/self/exe", self, sizeof self - 1u);
+	off_t    at = sizeof head;
+	char    *slash;
+	int      fd = open(m->heard, O_RDONLY | O_CLOEXEC);
+	size_t   cap;
+
+	if (fd < 0)
+		return "(microphone FILE): there is no such file, or it cannot be read";
+	if (pread(fd, head, sizeof head, 0) != (ssize_t)sizeof head || memcmp(head, "RIFF", 4u) != 0 ||
+	    memcmp(head + 8, "WAVE", 4u) != 0) {
+		close(fd);
+		return "(microphone FILE) is not a WAV file";
+	}
+	/* Its chunks, up to the samples: each moves on by eight bytes or more,
+	 * so a file's end ends it. */
+	for (;;) {
+		ssize_t  got = pread(fd, chunk, sizeof chunk, at);
+		uint32_t size;
+
+		if (got <= 8) {
+			close(fd);
+			return "(microphone FILE) is a WAV file with no samples";
+		}
+		size = (uint32_t)chunk[4] | (uint32_t)chunk[5] << 8 | (uint32_t)chunk[6] << 16 |
+		       (uint32_t)chunk[7] << 24;
+		if (memcmp(chunk, "data", 4u) == 0)
+			break;
+		if (memcmp(chunk, "fmt ", 4u) == 0 && got == (ssize_t)sizeof chunk) {
+			unsigned format = (unsigned)chunk[8] | (unsigned)chunk[9] << 8;
+			uint32_t rate = (uint32_t)chunk[12] | (uint32_t)chunk[13] << 8 |
+			                (uint32_t)chunk[14] << 16 | (uint32_t)chunk[15] << 24;
+
+			channels = (unsigned)chunk[10] | (unsigned)chunk[11] << 8;
+			/* 0xfffe is the extensible header, PCM in it here. */
+			if ((format != 1u && format != 0xfffeu) || chunk[22] != 16u || chunk[23] != 0u ||
+			    channels == 0u || channels > 2u || rate < 8000u || rate > 48000u) {
+				close(fd);
+				return "(microphone FILE) is not 16-bit PCM, mono or stereo, at 8000 to 48000 Hz: "
+				       "ffmpeg -i FILE -c:a pcm_s16le -ac 1 -ar 48000 heard.wav makes one";
+			}
+		}
+		at += 8 + (off_t)size + (off_t)(size & 1u);
+	}
+	close(fd);
+	if (channels == 0u)
+		return "(microphone FILE) is a WAV file that does not say its format";
+	if (n <= 0 || (size_t)n >= sizeof self - 1u)
+		return "hull's own path cannot be read, beside which hull-phone-mic.dex is";
+	self[n] = '\0';
+	if ((slash = strrchr(self, '/')) == NULL)
+		return "hull's own path cannot be read, beside which hull-phone-mic.dex is";
+	*slash = '\0';
+	cap = strlen(self) + sizeof "/hull-phone-mic.dex";
+	if ((m->mic_dex = malloc(cap)) == NULL)
+		return "out of memory";
+	snprintf(m->mic_dex, cap, "%s/hull-phone-mic.dex", self);
+	if (access(m->mic_dex, R_OK) != 0)
+		return "(microphone FILE) is played in the phone by hull-phone-mic.dex, and there is none "
+		       "beside hull: `make` builds it where javac and an Android SDK's build-tools are";
+	return NULL;
+}
+
 static const char *read_plan(hull_machine *m, const hull_sexpr_doc *doc,
                              const hull_sexpr_form *machine)
 {
@@ -574,6 +650,10 @@ static const char *read_plan(hull_machine *m, const hull_sexpr_doc *doc,
 					m->speaker = hull_access_path(doc, played);
 				free(played);
 				m->tone = heard != NULL && strcmp(heard, "tone") == 0;
+				/* Not one of its two words, it is a file: the plan's form
+				 * keeps no quotes, and the spec refuses either word in them. */
+				if (heard != NULL && !m->tone && strcmp(heard, "silence") != 0)
+					m->heard = hull_access_path(doc, heard);
 				free(heard);
 				if (hull_access_find(doc, &section, "fold", &fold)) {
 					char *w = hull_access_value(doc, &fold, "width");
@@ -607,6 +687,12 @@ static const char *read_plan(hull_machine *m, const hull_sexpr_doc *doc,
 			}
 			free(accel);
 		}
+	}
+	if (m->heard != NULL) {
+		const char *why = read_heard(m);
+
+		if (why != NULL)
+			return why;
 	}
 	/* Android's own boot, plus launch_cvd's 17 GB disk assembly; under TCG
 	 * 13 minutes were measured, so an hour is the ceiling there. */
@@ -1822,6 +1908,110 @@ static void pull_volumes(hull_machine *m)
 	}
 }
 
+#define MIC_DEX  "/data/local/tmp/hull-phone-mic.dex"
+#define MIC_FILE "/data/local/tmp/hull-phone-mic.wav"
+#define MIC_LIMIT 300 /* seconds for Android to take the microphone's policy */
+
+/* (microphone FILE): the file and its player pushed into the phone and
+ * started there, its adb kept as the machine's child for as long as the
+ * phone runs. Not the emulator's sound card: its virtio one loses what the
+ * host is late with, and Android's side of it gives up for good at 100 ms
+ * without a period (measured 2026-12-30: 1.4 s of 5 heard). 0 once an app
+ * would hear it, -1 where none would. */
+static int start_microphone(hull_machine *m)
+{
+	const char *const dex_args[] = { "push", m->mic_dex, MIC_DEX, NULL };
+	const char *const wav_args[] = { "push", m->heard, MIC_FILE, NULL };
+	const char *const rm_args[] = { "shell", "rm", "-f", MIC_DEX, MIC_FILE, NULL };
+	char              env_store[9][4400];
+	char             *envp[12];
+	char              line[5000];
+	char              said[300];
+	size_t            at = 0u;
+	int               out[2];
+	int               ready = 0;
+	pid_t             pid;
+	pid_t             parent = getpid();
+
+	if (adb(m, NULL, 0u, dex_args) != 0 || adb(m, NULL, 0u, wav_args) != 0) {
+		host->log(m->core, 3, "what the phone is to hear could not be copied into it");
+		return -1;
+	}
+	child_env(m, envp, env_store);
+	if (pipe2(out, O_CLOEXEC) != 0)
+		return -1;
+	if ((pid = fork()) == 0) {
+		int         null = open("/dev/null", O_RDWR);
+		char *const argv[] = { "adb", "-s", m->serial, "shell", "-T",
+			"CLASSPATH=" MIC_DEX " exec app_process / phone_mic " MIC_FILE, NULL };
+
+		if (getppid() != parent)
+			_exit(126);
+		dup2(null, 0);
+		dup2(out[1], 1);
+		dup2(null, 2);
+		execve(m->adb_bin, argv, envp);
+		_exit(127);
+	}
+	close(out[1]);
+	if (pid < 0) {
+		close(out[0]);
+		return -1;
+	}
+	for (int waited = 0; waited < MIC_LIMIT && !ready;) {
+		struct pollfd in = { out[0], POLLIN, 0 };
+		int           stopping;
+		ssize_t       got;
+
+		pthread_mutex_lock(&m->lock);
+		stopping = m->stopping;
+		pthread_mutex_unlock(&m->lock);
+		if (stopping || emulator_gone(m))
+			break;
+		if (poll(&in, 1u, 1000) <= 0) {
+			waited++;
+			continue;
+		}
+		if (at + 1u >= sizeof said || (got = read(out[0], said + at, sizeof said - 1u - at)) <= 0)
+			break;
+		at += (size_t)got;
+		said[at] = '\0';
+		ready = strncmp(said, "ready", 5u) == 0;
+	}
+	close(out[0]);
+	said[at] = '\0';
+	said[strcspn(said, "\r\n")] = '\0';
+	/* Both are open where they are needed: nothing is left in a kept phone. */
+	adb(m, NULL, 0u, rm_args);
+	if (!ready) {
+		snprintf(line, sizeof line, "the phone does not hear %s: %s", m->heard,
+		         at > 0u ? said : "its player did not start");
+		host->log(m->core, 3, line);
+		kill(pid, SIGKILL);
+		waitpid(pid, NULL, 0);
+		return -1;
+	}
+	m->mic = pid;
+	snprintf(line, sizeof line, "an app that records in the phone hears %s", m->heard);
+	host->log(m->core, 6, line);
+	return 0;
+}
+
+/* Its player ended with the phone. One that ended before was Android's
+ * doing, and what recorded since heard the sound card: said. */
+static void end_microphone(hull_machine *m)
+{
+	if (m->mic == 0)
+		return;
+	if (waitpid(m->mic, NULL, WNOHANG) == m->mic) {
+		host->log(m->core, 3, "the phone stopped hearing its (microphone FILE) before it ended");
+	} else {
+		kill(m->mic, SIGKILL);
+		waitpid(m->mic, NULL, 0);
+	}
+	m->mic = 0;
+}
+
 /* The phone's network namespace, read once its first process has made
  * it: until then that process is in the core's. */
 static void read_netns(hull_machine *m)
@@ -2741,8 +2931,10 @@ static void *run_machine(void *arg)
 		keep_awake(m);
 	if (booted)
 		(void)wait_for_network(m);
-	if (booted && push_volumes(m) != 0)
+	if (booted && (push_volumes(m) != 0 || (m->heard != NULL && start_microphone(m) != 0))) {
 		booted = 0;
+		told = 1;
+	}
 	if (booted) {
 		if (m->argv[0] != NULL) {
 			code = run_command(m);
@@ -2786,6 +2978,7 @@ static void *run_machine(void *arg)
 	pthread_mutex_lock(&m->lock);
 	m->ending = 1;
 	pthread_mutex_unlock(&m->lock);
+	end_microphone(m);
 	close_ports(m);
 	/* A kept phone's writes on its disk before the emulator goes: its end
 	 * is a kill, and Android's cache would go with it. */
@@ -4205,6 +4398,10 @@ static const hull_cap_entry entries[] = {
 	  "the first run boots a phone and saves it; it and every later one of the same image, "
 	  "emulator and settings begin from there, by the emulator's own snapshot, each run's writes its "
 	  "own", NULL },
+	{ "mobile.microphone.path", HULL_SUP_EMULATED,
+	  "a WAV file, 16-bit and mono or stereo, from its beginning at each recording and played "
+	  "round: given by Android's audio policy to every app that records, in place of the sound "
+	  "card's input, whose route an app sees as a remote submix", NULL },
 	{ "mobile.speaker.path", HULL_SUP_NATIVE,
 	  "a WAV file of what the phone played, 44.1 kHz stereo, silence while it plays nothing left "
 	  "out", NULL },
@@ -4321,6 +4518,9 @@ static const hull_cap_entry cuttlefish_entries[] = {
 	{ "mobile.microphone.silence", HULL_SUP_REJECTED, "not yet: its sound is launch_cvd's", NULL },
 	{ "mobile.microphone.tone", HULL_SUP_REJECTED,
 	  "not yet: the android-emulator engine's phones hear one", NULL },
+	{ "mobile.microphone.path", HULL_SUP_EMULATED,
+	  "as the android-emulator engine's: given by Android's audio policy in place of its sound "
+	  "card's input", NULL },
 	{ "volumes",            HULL_SUP_EMULATED,
 	  "copies, not shares: pushed into the phone once it has booted, a rw volume's guest "
 	  "pulled back over its host when the command ends; nothing deleted in either", NULL },
@@ -4421,6 +4621,7 @@ static const hull_cap_entry device_entries[] = {
 	{ "mobile.speaker.path", HULL_SUP_REJECTED, "the phone plays to the room it is in", NULL },
 	{ "mobile.microphone.silence", HULL_SUP_REJECTED, "the phone hears the room it is in", NULL },
 	{ "mobile.microphone.tone", HULL_SUP_REJECTED, "the phone hears the room it is in", NULL },
+	{ "mobile.microphone.path", HULL_SUP_REJECTED, "the phone hears the room it is in", NULL },
 	{ "memory",             HULL_SUP_REJECTED, "the phone has the memory it has", NULL },
 	{ "cpus",               HULL_SUP_REJECTED, "the phone has the cores it has", NULL },
 	{ "volumes",            HULL_SUP_EMULATED,

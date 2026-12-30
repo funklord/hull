@@ -1057,7 +1057,8 @@ static const key mobile_keys[] = {
 	{ .name = "start",   .type = CHOICE, .choices = phone_start_values },
 	/* A WAV file made of what it plays. */
 	{ .name = "speaker", .type = STRING, .value = nonempty },
-	{ .name = "microphone", .type = CHOICE, .choices = microphone_values },
+	/* What it hears: silence, a tone, or a WAV file. */
+	{ .name = "microphone", .type = CHOICE, .choices = microphone_values, .value = nonempty },
 };
 static const schema mobile = TABLE(mobile_keys);
 
@@ -1710,6 +1711,16 @@ static int chosen(const hull_sexpr_doc *doc, const hull_sexpr_form *form,
 	return 0;
 }
 
+/* Whether a string, as written, is one of `choices`. */
+static int among(const hull_sexpr_doc *doc, const hull_sexpr_form *form, const char *const *choices)
+{
+	for (; *choices != NULL; choices++)
+		if (form->content_length == strlen(*choices) &&
+		    memcmp(doc->data + form->content, *choices, form->content_length) == 0)
+			return 1;
+	return 0;
+}
+
 /* Every value after `head` is of `kind` and passes `r`. */
 static hull_spec_status each_value(walk *w, const hull_sexpr_form *entry,
                                    const hull_sexpr_form *head, const key *k,
@@ -1878,6 +1889,19 @@ static hull_spec_status check_value(walk *w, const hull_sexpr_form *entry,
 	case SYMBOLS:
 		return each_value(w, entry, head, k, HULL_SEXPR_SYMBOL, "takes only symbols");
 	case CHOICE:
+		/* A choice that also takes a file names its rule: (microphone
+		 * tone) or (microphone "./heard.wav"). An engine reads the two
+		 * alike, so a string that is one of the words is neither. */
+		if (k->value != NULL && hull_sexpr_next(w->doc, head, &value) &&
+		    value.kind == HULL_SEXPR_STRING) {
+			status = one_value(w, entry, head, HULL_SEXPR_STRING, &value,
+			                   "takes one symbol or one string");
+			if (status == HULL_SPEC_OK && among(w->doc, &value, k->choices))
+				return fail(w, HULL_SPEC_ERR_VALUE, value.offset,
+				            "is a word of this key's, taken without quotes: a file of that name "
+				            "is \"./NAME\"");
+			return status != HULL_SPEC_OK ? status : apply(w, k->value, &value);
+		}
 		status = one_value(w, entry, head, HULL_SEXPR_SYMBOL, &value, "takes one symbol");
 		if (status == HULL_SPEC_OK && !chosen(w->doc, &value, k->choices))
 			return fail(w, HULL_SPEC_ERR_VALUE, value.offset, "is not one of this key's values");
