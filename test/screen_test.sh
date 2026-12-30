@@ -93,9 +93,9 @@ machine() {
 # The local display: a 2D screen by VNC, whose guest waits for a key on
 # its own virtio keyboard while the clients look.
 printf '(machine (source "gpu/mesa") (backend vm) (mutable overlay) (memory "1G") (hostname "local") (display vnc) (tuning (qemu (sound virtio))) (command "/bin/sh" "-c" "%s"))\n' \
-	'for e in /sys/class/input/event*; do grep -q Keyboard $e/device/name && k=/dev/input/${e##*/}; done; echo cards=$(grep -c virtio-snd /proc/asound/cards 2> /dev/null); echo keyboard=$k; timeout 40 dd if=$k bs=24 count=2 2> /dev/null | od -An -tx1 > /tmp/keys; grep -q \" 1e 00\" /tmp/keys && echo key-a-read; sleep 4; echo mode=$(head -1 /sys/class/drm/card0-Virtual-1/modes)' \
+	'for e in /sys/class/input/event*; do grep -q Keyboard $e/device/name && k=/dev/input/${e##*/}; done; echo cards=$(grep -c virtio-snd /proc/asound/cards 2> /dev/null); echo keyboard=$k; timeout 150 dd if=$k bs=24 count=2 2> /dev/null | od -An -tx1 > /tmp/keys; grep -q \" 1e 00\" /tmp/keys && echo key-a-read; sleep 4; echo mode=$(head -1 /sys/class/drm/card0-Virtual-1/modes)' \
 	> "$root/local.conf"
-(cd "$root" && exec timeout -k 2 120 "$hull" run -f "$root/local.conf" > "$root/local.out" 2>&1) &
+(cd "$root" && exec timeout -k 2 300 "$hull" run -f "$root/local.conf" > "$root/local.out" 2>&1) &
 runner=$!
 tries=0
 until grep -q '^keyboard=' "$root/local.out" 2> /dev/null || [ "$tries" -ge 240 ]; do
@@ -115,7 +115,9 @@ if python3 -c 'import gi; gi.require_version("Gio", "2.0")' 2> /dev/null; then
 else
 	printf 'screen: the GIO client not run: no Python GObject\n'
 fi
-out=$(QT_QPA_PLATFORM=offscreen timeout 30 "$window_test" "$link" 20 2>&1)
+# 90 s for the machine to end, and 150 for its guest to be typed to, both
+# past what a host at load 120 took: 20 and 40 were not.
+out=$(QT_QPA_PLATFORM=offscreen timeout 120 "$window_test" "$link" 90 2>&1)
 cases=$((cases + 1))
 printf '%s\n' "$out" | grep -q '^frame [0-9]*x[0-9]* shared$' ||
 	fail "hull-gui's screen window had no frame of qemu's shared memory" "$out"
