@@ -2613,6 +2613,70 @@ int main(void)
 		close(a);
 		close(b);
 	}
+	/* A scan over more channels than an air keeps: each frame's sender is
+	 * told it aired, as its guest has the frame's status by that. First
+	 * twenty frequencies in turn, each idle as the next comes, then
+	 * twenty more at once, 20 ms each, so that most find every one busy. */
+	{
+		int              a = port_of("air-scan", "a");
+		int              b = port_of("air-scan", "b");
+		uint8_t          radio[34 + 4];
+		uint8_t          got[128];
+		hull_air_channel channels[16];
+		unsigned         told = 0u, crossed = 0u;
+		int              n, last = 0;
+
+		memset(radio, 0, sizeof radio);
+		memset(radio, 0xff, 6u);
+		radio[6] = 0x02;
+		radio[11] = 0x0a;
+		radio[12] = 0x88u;
+		radio[13] = 0xb5u;
+		radio[14] = 1u;
+		radio[24] = 0x14;           /* 5180 MHz and on, 5 apart; 1000 us */
+		radio[28] = 0x03;
+		radio[29] = 0xe8;
+		for (unsigned k = 0u; k < 20u; k++) {
+			put16(radio + 24, 5180u + 5u * k);
+			radio[33] = (uint8_t)(1u + k);
+			send_raw(a, radio, sizeof radio);
+			if (next_raw(a, got, sizeof got, 1000) == 60u && got[14] == 3u && got[18] == 1u + k && got[19] == 1u)
+				told++;
+			if (next_raw(b, got, sizeof got, 1000) == sizeof radio)
+				crossed++;
+		}
+		n = hull_segment_air_channels("air-scan", channels, 16u);
+		for (int k = 0; k < n && k < 16; k++)
+			last |= channels[k].freq == 5180u + 5u * 19u && channels[k].busy_us == 1000u;
+		cases++;
+		if (told != 20u || crossed != 20u || n != 16 || !last) {
+			char detail[160];
+
+			snprintf(detail, sizeof detail, "%u of 20 told, %u crossed, %d channels, the last %s them", told, crossed,
+			         n, last ? "among" : "not among");
+			fail("a scan of twenty channels in turn", detail);
+		}
+		put16(radio + 28, 20000u);
+		for (unsigned k = 0u; k < 20u; k++) {
+			put16(radio + 24, 5500u + 5u * k);
+			radio[33] = (uint8_t)(101u + k);
+			send_raw(a, radio, sizeof radio);
+		}
+		told = crossed = 0u;
+		while (told < 20u && next_raw(a, got, sizeof got, 1000) == 60u)
+			told += got[14] == 3u && got[18] > 100u && got[19] == 1u;
+		while (crossed < 20u && next_raw(b, got, sizeof got, 1000) == sizeof radio)
+			crossed++;
+		cases++;
+		if (told != 20u || crossed != 20u) {
+			char detail[80];
+
+			snprintf(detail, sizeof detail, "%u of 20 told, %u crossed", told, crossed);
+			fail("twenty channels at once", detail);
+		}
+		close(a);
+		close(b);
+	}
 	/* The turn on a channel goes round the senders waiting, one frame
 	 * each, as DCF gives each station contending an equal chance: a sends
 	 * eight frames of 5 ms on 2412 at once and b eight just after, and from

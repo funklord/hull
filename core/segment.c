@@ -232,6 +232,7 @@ typedef struct segment {
 	uint64_t            channel_waiting_ns[MAX_CHANNELS];
 	uint64_t            channel_turns[MAX_CHANNELS];
 	unsigned            channel_count;
+	int                 channel_reused_said;
 	int                 channels_full_said;
 } segment;
 
@@ -3058,6 +3059,19 @@ static void air_told(segment *s, unsigned at, const uint8_t *f, int aired, uint6
 static void air_start(segment *s, unsigned c);
 static void forward_on(segment *s, unsigned from, const uint8_t *framed, size_t length);
 
+/* `s`'s channel longest without a frame on the air or waiting for it, at
+ * `now`, to be another frequency's: MAX_CHANNELS where each has one. */
+static unsigned air_idle(const segment *s, uint64_t now)
+{
+	unsigned idle = MAX_CHANNELS;
+
+	for (unsigned c = 0u; c < s->channel_count; c++)
+		if (s->channel_airing[c] == NULL && s->channel_waiting[c] == NULL && s->channel_free[c] <= now &&
+		    (idle == MAX_CHANNELS || s->channel_free[c] < s->channel_free[idle]))
+			idle = c;
+	return idle;
+}
+
 static int air_medium(segment *s, unsigned from, const uint8_t *framed, size_t length)
 {
 	const uint8_t *f = framed + 4;
@@ -3079,14 +3093,28 @@ static int air_medium(segment *s, unsigned from, const uint8_t *framed, size_t l
 	us   = us == 0u ? 1u : us > AIR_LONGEST_US ? AIR_LONGEST_US : us;
 	for (c = 0u; c < s->channel_count && s->channels[c].freq != freq; c++)
 		;
+	now = now_ns();
 	if (c == s->channel_count) {
-		if (c == MAX_CHANNELS) {
+		if (c == MAX_CHANNELS && (c = air_idle(s, now)) == MAX_CHANNELS) {
+			/* Every one busy: it crosses at once, and its sender is told
+			 * so, whose agent else gives up on it only 150 ms on. */
 			if (!s->channels_full_said)
-				fprintf(stderr, "hull core: segment %s: more than %u channels, so frames on %u MHz "
-				        "take no air time\n", s->key, MAX_CHANNELS, freq);
+				fprintf(stderr, "hull core: segment %s: %u channels, the most, each carry a frame, so one on "
+				        "%u MHz takes no air time\n", s->key, MAX_CHANNELS, freq);
 			s->channels_full_said = 1;
+			air_told(s, from, f, 1, now, now);
 			return 0;
 		}
+		if (c < s->channel_count) {
+			if (!s->channel_reused_said)
+				fprintf(stderr, "hull core: segment %s: frames on %u MHz, past %u channels: the one longest "
+				        "idle, %u MHz, is forgotten for it with its counts, and so on from now\n", s->key, freq,
+				        MAX_CHANNELS, s->channels[c].freq);
+			s->channel_reused_said = 1;
+			for (unsigned i = 0u; i < s->port_count; i++)
+				s->ports[i]->air_turn[c] = 0u;
+		} else
+			s->channel_count++;
 		memset(&s->channels[c], 0, sizeof s->channels[c]);
 		s->channels[c].freq        = freq;
 		s->channel_free[c]         = 0u;
@@ -3094,9 +3122,7 @@ static int air_medium(segment *s, unsigned from, const uint8_t *framed, size_t l
 		s->channel_waiting[c]      = NULL;
 		s->channel_waiting_ns[c]   = 0u;
 		s->channel_turns[c]        = 0u;
-		s->channel_count++;
 	}
-	now     = now_ns();
 	backlog = s->channel_waiting_ns[c];
 	if (s->channel_free[c] > now)
 		backlog += s->channel_free[c] - now;
