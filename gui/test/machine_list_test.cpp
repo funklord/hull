@@ -334,8 +334,8 @@ int main(int argc, char **argv)
 		check(!is_lone_shell({ QStringLiteral("nginx") }), "nginx is not");
 		check(!is_lone_shell({}), "no command is not");
 		check(command_in(QStringLiteral("(machine (source \"x\") (command \"a b\" \"c\\\"d\"))")) ==
-		          QStringList({ QStringLiteral("a b"), QStringLiteral("c\\\"d") }),
-		      "command_in reads each word as written");
+		          QStringList({ QStringLiteral("a b"), QStringLiteral("c\"d") }),
+		      "command_in reads each word as the machine is given it");
 
 		new_machine m;
 		QString     why;

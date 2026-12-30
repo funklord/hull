@@ -434,6 +434,25 @@ int main(int argc, char **argv)
 			check(!labels.contains(QString::fromLatin1(refused)), refused, list(labels));
 	}
 
+	/* A command's words with quotes in them, shown so that a change to
+	 * one leaves the others what they were. */
+	{
+		const QString path = write(dir, QStringLiteral("said"),
+		                           QStringLiteral("(machine (source \"dir:./rootfs\")\n"
+		                                          "  (command \"sh\" \"-c\" \"echo \\\"hi\\\" a\\\\b\" \"\"))\n"));
+		settings_dialog dialog(path, false, hull);
+		QComboBox      *command = field(dialog, QStringLiteral("Command"));
+
+		check(command != nullptr, "a machine's command is offered");
+		if (command != nullptr) {
+			command->setEditText(command->currentText().replace(QStringLiteral("hi"), QStringLiteral("ho")));
+			dialog.accept();
+			check(read(path).contains(
+			          QStringLiteral("(command \"sh\" \"-c\" \"echo \\\"ho\\\" a\\\\b\" \"\")")),
+			      "one word of a command changed, its quotes and an empty word kept", read(path));
+		}
+	}
+
 	/* A NES's game changed: shown by its title, the new one copied into
 	 * the machine's ./game, which it keeps its game in, the command's
 	 * flags kept. */

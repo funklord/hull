@@ -645,16 +645,9 @@ void settings_dialog::add(const QString &label, const QStringList &path, const Q
 	if (quoted && shown.size() >= 2 && shown.startsWith(QLatin1Char('"')) &&
 	    shown.endsWith(QLatin1Char('"')))
 		shown = shown.mid(1, shown.size() - 2);
-	/* Strings as a shell line, a word with a space in quotes, as
-	 * QProcess::splitCommand reads it back. */
-	if (words && !f.was.isEmpty()) {
-		QStringList line;
-
-		for (const QString &word : command_in(QStringLiteral("(machine (command %1))").arg(f.was)))
-			line << (word.contains(QLatin1Char(' ')) || word.isEmpty() ? QLatin1Char('"') + word + QLatin1Char('"')
-			                                                           : word);
-		shown = line.join(QLatin1Char(' '));
-	}
+	/* Strings as one line, which accept() reads back. */
+	if (words && !f.was.isEmpty())
+		shown = command_line(command_in(QStringLiteral("(machine (command %1\n))").arg(f.was)));
 	f.shown = shown;
 	box->addItem(default_choice);
 	box->addItems(choices);
@@ -1090,13 +1083,11 @@ void settings_dialog::accept()
 		if (chosen.isEmpty() || chosen == default_choice)
 			value = QString();
 		else if (f.words) {
-			QStringList quoted;
+			QStringList written;
 
-			for (QString word : QProcess::splitCommand(chosen))
-				quoted << QLatin1Char('"') + word.replace(QLatin1Char('\\'), QStringLiteral("\\\\"))
-				                              .replace(QLatin1Char('"'), QStringLiteral("\\\"")) +
-				              QLatin1Char('"');
-			value = quoted.join(QLatin1Char(' '));
+			for (const QString &word : command_words(chosen))
+				written << string_text(word);
+			value = written.join(QLatin1Char(' '));
 		} else if (f.quoted)
 			value = QLatin1Char('"') + QString(chosen).replace(QLatin1Char('\\'), QStringLiteral("\\\\"))
 			                               .replace(QLatin1Char('"'), QStringLiteral("\\\"")) +
@@ -1278,18 +1269,15 @@ bool settings_dialog::set_game(const QString &path)
 	for (field &f : fields) {
 		if (f.path != QStringList{ QStringLiteral("command") })
 			continue;
-		QStringList words = QProcess::splitCommand(f.box->currentText() == default_choice ? QString()
-		                                                                                    : f.box->currentText());
+		QStringList words = command_words(f.box->currentText() == default_choice ? QString()
+		                                                                        : f.box->currentText());
 		const QString name = info.inner.isEmpty() ? QFileInfo(path).fileName() : info.inner;
 
 		if (words.isEmpty())
 			words << name;
 		else
 			words[0] = name;
-		for (QString &word : words)
-			if (word.contains(QLatin1Char(' ')))
-				word = QLatin1Char('"') + word + QLatin1Char('"');
-		f.box->setEditText(words.join(QLatin1Char(' ')));
+		f.box->setEditText(command_line(words));
 	}
 	error->clear();
 	show_game();

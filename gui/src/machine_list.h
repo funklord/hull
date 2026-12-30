@@ -172,11 +172,27 @@ QStringList planner_refusals(const QString &hull, const QString &text, const QSt
 /*
  * The command `text` would run, as `hull plan --resolved` finds it in a
  * file in `dir` -- an image's own where the file names none -- each word
- * as written; empty where the planner cannot be asked or names none.
+ * as the machine is given it; empty where the planner cannot be asked or
+ * names none.
  */
 QStringList resolved_command(const QString &hull, const QString &text, const QString &dir);
 
-/* The words of `text`'s (command ...), each as written; empty for none. */
+/* A spec's string by what it says, its quotes off and its escapes read;
+ * anything else as it is. And back: a value as the string that says it. */
+QString string_value(const QString &written);
+QString string_text(const QString &value);
+
+/*
+ * A command's words as one line to edit, and the words of such a line: a
+ * word that is empty or has a space is in quotes, and a quote in a word is
+ * three, as QProcess::splitCommand has it -- which drops an empty word, so
+ * the line is read here.
+ */
+QString command_line(const QStringList &words);
+QStringList command_words(const QString &line);
+
+/* The words of `text`'s (command ...), as the machine is given them; empty
+ * for none. */
 QStringList command_in(const QString &text);
 
 /*

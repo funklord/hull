@@ -363,14 +363,87 @@ bool is_reactos_disc(const QString &path)
 	                                                             Qt::CaseInsensitive) == 0;
 }
 
+QString string_value(const QString &written)
+{
+	QString said;
+
+	if (written.size() < 2 || !written.startsWith(QLatin1Char('"')) || !written.endsWith(QLatin1Char('"')))
+		return written;
+	for (int i = 1; i < written.size() - 1; i++) {
+		if (written[i] != QLatin1Char('\\') || i + 2 >= written.size()) {
+			said += written[i];
+			continue;
+		}
+		i++;
+		said += written[i] == QLatin1Char('n')   ? QLatin1Char('\n')
+		        : written[i] == QLatin1Char('t') ? QLatin1Char('\t')
+		                                         : written[i];
+	}
+	return said;
+}
+
+QString string_text(const QString &value)
+{
+	return QLatin1Char('"') + QString(value).replace(QLatin1Char('\\'), QStringLiteral("\\\\"))
+	                                        .replace(QLatin1Char('"'), QStringLiteral("\\\""))
+	                                        .replace(QLatin1Char('\n'), QStringLiteral("\\n"))
+	                                        .replace(QLatin1Char('\t'), QStringLiteral("\\t")) +
+	       QLatin1Char('"');
+}
+
+QString command_line(const QStringList &words)
+{
+	QStringList line;
+
+	for (QString word : words) {
+		bool spaced = word.isEmpty();
+
+		for (const QChar c : word)
+			spaced = spaced || c.isSpace();
+		word.replace(QLatin1Char('"'), QStringLiteral("\"\"\""));
+		line << (spaced ? QLatin1Char('"') + word + QLatin1Char('"') : word);
+	}
+	return line.join(QLatin1Char(' '));
+}
+
+QStringList command_words(const QString &line)
+{
+	QStringList words;
+	QString     word;
+	bool        begun = false;
+	bool        quoted = false;
+
+	for (int i = 0; i < line.size(); i++) {
+		if (line[i] == QLatin1Char('"')) {
+			begun = true;
+			if (QStringView(line).mid(i, 3) == QStringLiteral("\"\"\"")) {
+				word += QLatin1Char('"');
+				i += 2;
+			} else {
+				quoted = !quoted;
+			}
+		} else if (line[i].isSpace() && !quoted) {
+			if (begun)
+				words << word;
+			word.clear();
+			begun = false;
+		} else {
+			word += line[i];
+			begun = true;
+		}
+	}
+	if (begun)
+		words << word;
+	return words;
+}
+
 QStringList command_in(const QString &text)
 {
-	static const QRegularExpression word(QStringLiteral("\"((?:[^\"\\\\]|\\\\.)*)\""));
 	QStringList words;
-	auto        it = word.globalMatch(spec_value(text, { QStringLiteral("command") }));
 
-	while (it.hasNext())
-		words << it.next().captured(1);
+	for (const QString &word : spec_forms(text, { QStringLiteral("command") }, true))
+		if (word.startsWith(QLatin1Char('"')))
+			words << string_value(word);
 	return words;
 }
 
