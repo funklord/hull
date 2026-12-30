@@ -61,7 +61,9 @@
 #define MAX_VOLUMES 16u
 #define MAX_ENV    64u
 #define SERIAL_MAX 160u  /* a paired phone's is its mDNS name */
-#define BOOT_LIMIT 300   /* seconds for Android to say it booted */
+/* Seconds for Android to say it booted: under a minute on an idle host, ten
+ * minutes at a load of 110 (measured 2026-12-31). */
+#define BOOT_LIMIT 1800
 
 static const hull_host_ops *host;
 
@@ -85,6 +87,9 @@ struct hull_machine {
 	unsigned long   fold_height;
 	char           *speaker;         /* a WAV file made of what it plays, or NULL */
 	int             tone;            /* (microphone tone): it hears one, not silence */
+	int             warm;            /* (start warm): from the state it had once booted */
+	int             kept_fd;         /* that state's directory, locked while it is used; or -1 */
+	char            kept[4100];      /* and its path, $XDG_CACHE_HOME/hull/phone-KEY, or "" */
 	const char     *gpu;             /* the emulator's -gpu: auto, host, swiftshader_indirect */
 	char           *state;           /* (mutable direct): the device, kept here; NULL a run's own */
 	char           *display;         /* (display window): the run's X display */
@@ -178,6 +183,8 @@ static void release(hull_machine *m)
 	for (unsigned i = 0u; i < 2u; i++)
 		if (m->port_claims[i] >= 0)
 			close(m->port_claims[i]);
+	if (m->kept_fd >= 0)
+		close(m->kept_fd);
 	for (unsigned i = 0u; i < MAX_ARGS && m->argv[i] != NULL; i++)
 		free(m->argv[i]);
 	for (unsigned i = 0u; i < MAX_ENV && m->envp[i] != NULL; i++)
@@ -558,8 +565,11 @@ static const char *read_plan(hull_machine *m, const hull_sexpr_doc *doc,
 			{
 				char           *played = hull_access_value(doc, &section, "speaker");
 				char           *heard = hull_access_value(doc, &section, "microphone");
+				char           *start = hull_access_value(doc, &section, "start");
 				hull_sexpr_form fold;
 
+				m->warm = start != NULL && strcmp(start, "warm") == 0;
+				free(start);
 				if (played != NULL)
 					m->speaker = hull_access_path(doc, played);
 				free(played);
@@ -601,11 +611,14 @@ static const char *read_plan(hull_machine *m, const hull_sexpr_doc *doc,
 	/* Android's own boot, plus launch_cvd's 17 GB disk assembly; under TCG
 	 * 13 minutes were measured, so an hour is the ceiling there. */
 	if (!m->device)
-		m->boot_limit = m->tcg ? 3600 : 900;
+		m->boot_limit = m->tcg ? 3600 : BOOT_LIMIT;
 	gpu_host = strcmp(m->gpu, "host") == 0;
 	if (m->direct && m->state == NULL && !m->device)
 		return "a phone whose data is kept, (mutable direct), keeps it in a directory: "
 		       "(tuning (mobile (state \"./phone\")))";
+	if (m->warm && m->direct)
+		return "(start warm) begins every run from one saved state, and (mutable direct) keeps "
+		       "each run's own: one or the other";
 	if ((m->width != 0u) != (m->height != 0u))
 		return "a phone's screen is (width W) and (height H) together";
 	if (m->width > 7680u || m->height > 7680u || (m->width != 0u && (m->width < 240u || m->height < 240u)) ||
@@ -1050,6 +1063,49 @@ static void show_screen(const hull_machine *m, int shut, char *size, size_t cap)
 		(void)!write_file(beside, size);
 }
 
+/* The device's config.ini: what it is, as the emulator reads it. */
+static void write_config(const hull_machine *m, char *text, size_t cap)
+{
+	/* A phone's shape: a 1080x2400 screen at 420 dpi where (width ...)
+	 * (height ...) (density ...) give none, its sensors and radios, as
+	 * an emulator's default phone has them; 4 GiB and 4 cores where
+	 * (memory ...) (cpus ...) give none, as a current phone has -- at 2
+	 * and 2, Android 16's low-memory killer reaped cached apps under
+	 * Chrome and its cold start took 2.97 s, against 1.84 s (2026-12-06). */
+	snprintf(text, cap,
+	         "abi.type=%s\nhw.cpu.arch=%s\nimage.sysdir.1=%s\ntag.id=%s\n"
+	         "hw.lcd.width=%lu\nhw.lcd.height=%lu\nhw.lcd.density=%lu\n"
+	         "hw.ramSize=%lu\nhw.cpu.ncore=%lu\nhw.keyboard=yes\nhw.mainKeys=no\n"
+	         "hw.gpu.enabled=yes\nhw.gpu.mode=%s\n"
+	         "disk.dataPartition.size=4G\nPlayStore.enabled=false\n"
+	         "hw.accelerometer=yes\nhw.gyroscope=yes\nhw.sensors.orientation=yes\n"
+	         "hw.sensors.proximity=yes\nhw.sensors.light=yes\nhw.sensors.magnetic_field=yes\n"
+	         "hw.gps=yes\nhw.battery=yes\nhw.camera.back=emulated\nhw.camera.front=emulated\n"
+	         "%s",
+	         m->abi, m->abi, m->image, m->tag,
+	         display_width(m), display_height(m),
+	         m->density != 0u ? m->density : 420u,
+	         m->memory_mib != 0u ? m->memory_mib : 4096u, m->cpus != 0u ? m->cpus : 4u, m->gpu,
+	         m->warm ? "" : "fastboot.forceColdBoot=yes\n");
+	if (m->fold_width != 0u) {
+		size_t at = strlen(text);
+
+		/* One vertical hinge down the middle, flat as it boots; folded,
+		 * its first posture, the display is the outer screen's part. The
+		 * console's `fold` and `unfold` move it. */
+		snprintf(text + at, cap - at,
+		         "hw.sensor.hinge=yes\nhw.sensor.hinge.count=1\nhw.sensor.hinge.type=1\n"
+		         "hw.sensor.hinge.sub_type=1\nhw.sensor.hinge.ranges=0-180\n"
+		         "hw.sensor.hinge.defaults=180\nhw.sensor.hinge.areas=%lu-0-1-%lu\n"
+		         "hw.sensor.posture_list=1,2,3\n"
+		         "hw.sensor.hinge_angles_posture_definitions=0-30, 30-150, 150-180\n"
+		         "hw.sensor.hinge.fold_to_displayRegion.0.1_at_posture=1\n"
+		         "hw.displayRegion.0.1.xOffset=0\nhw.displayRegion.0.1.yOffset=0\n"
+		         "hw.displayRegion.0.1.width=%lu\nhw.displayRegion.0.1.height=%lu\n",
+		         display_width(m) / 2u, display_height(m), m->fold_width, m->fold_height);
+	}
+}
+
 /* The machine's directory under the user's runtime directory: home/,
  * tmp/ and the AVD, avd/hull.ini and avd/hull.avd/config.ini. */
 static const char *make_dir(hull_machine *m)
@@ -1098,43 +1154,7 @@ static const char *make_dir(hull_machine *m)
 	         avd, m->api);
 	if (write_file(path, text) != 0)
 		return "the machine's device cannot be written";
-	/* A phone's shape: a 1080x2400 screen at 420 dpi where (width ...)
-	 * (height ...) (density ...) give none, its sensors and radios, as
-	 * an emulator's default phone has them; 4 GiB and 4 cores where
-	 * (memory ...) (cpus ...) give none, as a current phone has -- at 2
-	 * and 2, Android 16's low-memory killer reaped cached apps under
-	 * Chrome and its cold start took 2.97 s, against 1.84 s (2026-12-06). */
-	snprintf(text, sizeof text,
-	         "abi.type=%s\nhw.cpu.arch=%s\nimage.sysdir.1=%s\ntag.id=%s\n"
-	         "hw.lcd.width=%lu\nhw.lcd.height=%lu\nhw.lcd.density=%lu\n"
-	         "hw.ramSize=%lu\nhw.cpu.ncore=%lu\nhw.keyboard=yes\nhw.mainKeys=no\n"
-	         "hw.gpu.enabled=yes\nhw.gpu.mode=%s\n"
-	         "disk.dataPartition.size=4G\nPlayStore.enabled=false\n"
-	         "hw.accelerometer=yes\nhw.gyroscope=yes\nhw.sensors.orientation=yes\n"
-	         "hw.sensors.proximity=yes\nhw.sensors.light=yes\nhw.sensors.magnetic_field=yes\n"
-	         "hw.gps=yes\nhw.battery=yes\nhw.camera.back=emulated\nhw.camera.front=emulated\n"
-	         "fastboot.forceColdBoot=yes\n",
-	         m->abi, m->abi, m->image, m->tag,
-	         display_width(m), display_height(m),
-	         m->density != 0u ? m->density : 420u,
-	         m->memory_mib != 0u ? m->memory_mib : 4096u, m->cpus != 0u ? m->cpus : 4u, m->gpu);
-	if (m->fold_width != 0u) {
-		size_t at = strlen(text);
-
-		/* One vertical hinge down the middle, flat as it boots; folded,
-		 * its first posture, the display is the outer screen's part. The
-		 * console's `fold` and `unfold` move it. */
-		snprintf(text + at, sizeof text - at,
-		         "hw.sensor.hinge=yes\nhw.sensor.hinge.count=1\nhw.sensor.hinge.type=1\n"
-		         "hw.sensor.hinge.sub_type=1\nhw.sensor.hinge.ranges=0-180\n"
-		         "hw.sensor.hinge.defaults=180\nhw.sensor.hinge.areas=%lu-0-1-%lu\n"
-		         "hw.sensor.posture_list=1,2,3\n"
-		         "hw.sensor.hinge_angles_posture_definitions=0-30, 30-150, 150-180\n"
-		         "hw.sensor.hinge.fold_to_displayRegion.0.1_at_posture=1\n"
-		         "hw.displayRegion.0.1.xOffset=0\nhw.displayRegion.0.1.yOffset=0\n"
-		         "hw.displayRegion.0.1.width=%lu\nhw.displayRegion.0.1.height=%lu\n",
-		         display_width(m) / 2u, display_height(m), m->fold_width, m->fold_height);
-	}
+	write_config(m, text, sizeof text);
 	snprintf(path, sizeof path, "%s/config.ini", avd);
 	if (write_file(path, text) != 0)
 		return "the machine's device cannot be written";
@@ -1228,7 +1248,7 @@ static int free_port(int from, int to, int step, int pair, int *claim)
 
 /* The environment the emulator and adb run in: the machine's own HOME,
  * TMPDIR, AVD home and adb server, the SDK's; DISPLAY for a window. */
-static void child_env(const hull_machine *m, char **envp, char store[8][4400])
+static void child_env(const hull_machine *m, char **envp, char store[9][4400])
 {
 	const char *path = getenv("PATH");
 	unsigned    n = 0u;
@@ -1254,12 +1274,18 @@ static void child_env(const hull_machine *m, char **envp, char store[8][4400])
 	}
 	snprintf(store[0], sizeof store[0], "HOME=%s/home", m->dir);
 	snprintf(store[1], sizeof store[1], "TMPDIR=%s/tmp", m->dir);
-	snprintf(store[2], sizeof store[2], "ANDROID_AVD_HOME=%s/avd", m->dir);
+	snprintf(store[2], sizeof store[2], "ANDROID_AVD_HOME=%s/avd",
+	         m->kept[0] != '\0' ? m->kept : m->dir);
 	snprintf(store[3], sizeof store[3], "ANDROID_SDK_ROOT=%s", m->sdk);
 	snprintf(store[4], sizeof store[4], "ANDROID_ADB_SERVER_PORT=%d", m->server_port);
 	snprintf(store[5], sizeof store[5], "PATH=%s", path != NULL ? path : "/usr/bin:/bin");
 	for (; n < 6u; n++)
 		envp[n] = store[n];
+	/* The emulator's own temporary files, a read-only phone's writes among
+	 * them, which it keeps in /tmp/android-USER whatever TMPDIR says and
+	 * leaves there when it is killed. */
+	snprintf(store[8], sizeof store[8], "ANDROID_TMP=%s/tmp", m->dir);
+	envp[n++] = store[8];
 	if (m->display != NULL || m->gl_display != NULL) {
 		snprintf(store[6], sizeof store[6], "DISPLAY=%s",
 		         m->display != NULL ? m->display : m->gl_display);
@@ -1276,8 +1302,8 @@ static void child_env(const hull_machine *m, char **envp, char store[8][4400])
  * stdout into `out` (NULL: discarded). Its exit status, or -1. */
 static int adb(const hull_machine *m, char *out, size_t cap, const char *const *args)
 {
-	char        env_store[8][4400];
-	char       *envp[10];
+	char        env_store[9][4400];
+	char       *envp[12];
 	char        bin[4200];
 	char        serial[SERIAL_MAX];
 	const char *argv[16];
@@ -1448,8 +1474,8 @@ static int emulator_gone(hull_machine *m)
  * machine's. Its exit status, or -1. */
 static int run_command(hull_machine *m)
 {
-	char        env_store[8][4400];
-	char       *envp[10];
+	char        env_store[9][4400];
+	char       *envp[12];
 	char        bin[4200];
 	char        serial[SERIAL_MAX];
 	char        line[65536];
@@ -1561,8 +1587,8 @@ static void end_emulator(hull_machine *m)
 
 static void end_server(hull_machine *m)
 {
-	char        env_store[8][4400];
-	char       *envp[10];
+	char        env_store[9][4400];
+	char       *envp[12];
 	char        bin[4200];
 	pid_t       pid;
 
@@ -1958,15 +1984,26 @@ static void relay_log_tail(hull_machine *m, const char *name)
 /* Android says it has booted before its Wi-Fi and its modem are up: 150 s
  * before, on a host at load 90 (measured 2026-12-30), and an app started
  * in between finds no network, which a phone in a hand has by the time it
- * is unlocked. So the command waits for a default network. Not where the
- * phone is in airplane mode, a kept one's to be, or was given (network
- * none), nor for a handset, whose network is its owner's; and not for ever:
- * after that it is said, and the command runs. */
-static void wait_for_network(hull_machine *m)
+ * is unlocked. So the command waits for a default network; on an emulated
+ * phone for its Wi-Fi's, where that is on, since mobile data may be first
+ * and the change from one to the other cuts what is under way, and for the
+ * host to answer by it. Not where the phone is in airplane mode, a kept
+ * one's to be, or was given (network none), nor for a handset, whose
+ * network is its owner's; and not for ever: after that it is said, and the
+ * command runs. 1 where it has one or is to have none. */
+static int wait_for_network(hull_machine *m)
 {
-	const char *const asked[] = { "shell",
+	const char *const default_args[] = { "shell",
 		"[ \"$(settings get global airplane_mode_on)\" = 1 ] && echo off || "
-		"dumpsys connectivity | grep -m1 -o 'Active default network: [0-9]*'", NULL };
+		"dumpsys connectivity 2>/dev/null | grep -m1 -o 'Active default network: [0-9]*'", NULL };
+	const char *const joined_args[] = { "shell",
+		"[ \"$(settings get global airplane_mode_on)\" = 1 ] && echo off && exit; "
+		"d=$(dumpsys connectivity); "
+		"n=$(echo \"$d\" | grep -m1 'Active default network: ' | tr -dc 0-9); "
+		"[ -n \"$n\" ] && { [ \"$(settings get global wifi_on)\" = 0 ] || "
+		"echo \"$d\" | grep \"NetworkAgentInfo{network{$n}\" | grep -q 'ni{WIFI'; } && "
+		"ping -c 1 -W 2 10.0.2.2 > /dev/null 2>&1 && echo $n", NULL };
+	const char *const    *asked = m->cuttlefish ? default_args : joined_args;
 	const struct timespec tick = { 1, 0 };
 	struct timespec       started;
 	struct timespec       now;
@@ -1974,7 +2011,7 @@ static void wait_for_network(hull_machine *m)
 	char                  line[200];
 
 	if (m->device || (m->cuttlefish && !m->nat))
-		return;
+		return 1;
 	clock_gettime(CLOCK_MONOTONIC, &started);
 	for (;;) {
 		pthread_mutex_lock(&m->lock);
@@ -1982,11 +2019,11 @@ static void wait_for_network(hull_machine *m)
 		pthread_mutex_unlock(&m->lock);
 
 		if (stopping || emulator_gone(m))
-			return;
+			return 0;
 		if (adb(m, said, sizeof said, asked) == 0) {
 			if (strncmp(said, "off", 3u) == 0) {
 				host->log(m->core, 6, "the phone is in airplane mode: its command does not wait for a network");
-				return;
+				return 1;
 			}
 			/* `none`, which the pattern leaves as the words alone. */
 			if (strpbrk(said, "0123456789") != NULL)
@@ -1994,10 +2031,10 @@ static void wait_for_network(hull_machine *m)
 		}
 		clock_gettime(CLOCK_MONOTONIC, &now);
 		if (now.tv_sec - started.tv_sec > NETWORK_LIMIT) {
-			snprintf(line, sizeof line, "the phone has booted and has no network after %d s: its command runs "
-			         "without one", NETWORK_LIMIT);
+			snprintf(line, sizeof line, "the phone has booted and has no network after %d s: it is not "
+			         "waited for longer", NETWORK_LIMIT);
 			host->log(m->core, 3, line);
-			return;
+			return 0;
 		}
 		nanosleep(&tick, NULL);
 	}
@@ -2005,6 +2042,617 @@ static void wait_for_network(hull_machine *m)
 	snprintf(line, sizeof line, "the phone had a network %ld s after it booted",
 	         (long)(now.tv_sec - started.tv_sec));
 	host->log(m->core, 6, line);
+	return 1;
+}
+
+/* Until Android says it has booted: 1, or 0 where the machine is stopped,
+ * the emulator ends or the time is up first. */
+static int wait_for_boot(hull_machine *m)
+{
+	const char *const boot_args[] = { "shell", "getprop", "sys.boot_completed", NULL };
+	struct timespec   started;
+	struct timespec   now;
+	struct timespec   tick = { 1, 0 };
+	char              said[64];
+
+	clock_gettime(CLOCK_MONOTONIC, &started);
+	for (;;) {
+		pthread_mutex_lock(&m->lock);
+		int stopping = m->stopping;
+		pthread_mutex_unlock(&m->lock);
+
+		if (stopping || emulator_gone(m))
+			break;
+		if (m->cuttlefish) {
+			const char *const connect_args[] = { "connect", m->serial, NULL };
+
+			read_netns(m);
+			adb(m, NULL, 0u, connect_args);
+		}
+		if (adb(m, said, sizeof said, boot_args) == 0 && said[0] == '1')
+			return 1;
+		clock_gettime(CLOCK_MONOTONIC, &now);
+		if (now.tv_sec - started.tv_sec > m->boot_limit)
+			break;
+		nanosleep(&tick, NULL);
+	}
+	return 0;
+}
+
+/* Kept awake, its screensaver and its swipe lock off, and past the lock
+ * screen it is showing. */
+static void keep_awake(hull_machine *m)
+{
+	const char *const awake_args[] = { "shell",
+		"settings put global stay_on_while_plugged_in 7; settings put secure screensaver_enabled 0; "
+		"locksettings set-disabled true; "
+		"input keyevent KEYCODE_WAKEUP; wm dismiss-keyguard", NULL };
+
+	const char *const shown_args[] = { "shell",
+		"dumpsys window policy | grep -A2 KeyguardServiceDelegate | grep -c showing=true", NULL };
+	const char *const dismiss_args[] = { "shell",
+		"input keyevent KEYCODE_WAKEUP; wm dismiss-keyguard", NULL };
+	const struct timespec apart = { 3, 0 };
+	char said[64];
+	int  tries = 0;
+
+	if (adb(m, NULL, 0u, awake_args) != 0)
+		host->log(m->core, 2, "the phone could not be kept awake and unlocked: its screen may lock");
+	/* Held until the window manager no longer shows the keyguard: just
+	 * after boot SystemUI can put it up after the dismissal, and it
+	 * then stays (check-cuttlefish, 1 run of 4, 2026-12-05). Bounded:
+	 * a minute, 3 s apart, said if it outlasts that. */
+	for (;;) {
+		pthread_mutex_lock(&m->lock);
+		int stopping = m->stopping;
+		pthread_mutex_unlock(&m->lock);
+
+		if (stopping || tries++ >= 20 || adb(m, said, sizeof said, shown_args) < 0 ||
+		    said[0] == '\0' || said[0] == '0')
+			break;
+		nanosleep(&apart, NULL);
+		adb(m, NULL, 0u, dismiss_args);
+	}
+	if (tries > 20)
+		host->log(m->core, 2, "the phone's keyguard is still shown a minute after it was dismissed");
+}
+
+/* How the emulator is started: a phone of its own that boots; one that
+ * boots to have its state saved; or one that begins from that state, its
+ * writes its own and the state's files read by as many as like. */
+typedef enum launch_kind { COLD, SAVED, RESTORED } launch_kind;
+
+#define SNAPSHOT "hull"
+
+/* The emulator as a child of the thread that calls, which it does not
+ * outlive: 0, or -1 where there is no process for it. */
+static int launch_emulator(hull_machine *m, launch_kind how)
+{
+	char  log[4300];
+	pid_t parent = getpid();
+	pid_t pid;
+
+	snprintf(log, sizeof log, "%s/emulator.log", m->dir);
+	if ((pid = fork()) < 0)
+		return -1;
+	if (pid == 0) {
+		char        env_store[9][4400];
+		char        played[4400];
+		char       *envp[16];
+		char        bin[4200];
+		char        ports[32];
+		int         null = open("/dev/null", O_RDONLY);
+		int         out = open(log, O_WRONLY | O_CREAT | O_TRUNC, 0600);
+		const char *argv[24];
+		unsigned    n = 0u;
+
+		if (null < 0 || out < 0 || dup2(null, 0) < 0 || dup2(out, 1) < 0 || dup2(out, 2) < 0 ||
+		    setsid() < 0 || prctl(PR_SET_PDEATHSIG, SIGKILL, 0L, 0L, 0L) != 0 ||
+		    getppid() != parent || prctl(PR_SET_NO_NEW_PRIVS, 1L, 0L, 0L, 0L) != 0)
+			_exit(126);
+		close_range(3u, ~0u, 0);
+		snprintf(bin, sizeof bin, "%s/emulator/emulator", m->sdk);
+		snprintf(ports, sizeof ports, "%d,%d", m->console_port, m->console_port + 1);
+		argv[n++] = "emulator";
+		argv[n++] = "-avd";
+		argv[n++] = "hull";
+		argv[n++] = "-ports";
+		argv[n++] = ports;
+		if (how == RESTORED) {
+			argv[n++] = "-read-only";
+			argv[n++] = "-snapshot";
+			argv[n++] = SNAPSHOT;
+			argv[n++] = "-no-snapshot-save";
+		} else if (how == SAVED) {
+			argv[n++] = "-no-snapshot-load";
+			argv[n++] = "-no-snapshot-save";
+		} else
+			argv[n++] = "-no-snapshot";
+		argv[n++] = "-no-boot-anim";
+		/* Its sound: a file of what it plays, or a device that plays to
+		 * nobody; either way one with a microphone, which hears silence.
+		 * Not -no-audio, which leaves none, as no phone is. Or the phone's
+		 * own sound driver makes a tone up, without end: its card
+		 * stops half a second into any sound it is sent (5.4). */
+		if (m->tone) {
+			argv[n++] = "-append-userspace-opt";
+			argv[n++] = "androidboot.audio.tinyalsa.simulate_input=1";
+		}
+		if (m->speaker == NULL) {
+			argv[n++] = "-audio";
+			argv[n++] = "none";
+		}
+		/* Its screen in shared memory, /dev/shm/videmulatorPORT -- a
+		 * header of 24 bytes, the width and height first, then RGBA --
+		 * which hull-gui reads through hull/phone/ADDRESS. */
+		argv[n++] = "-share-vid";
+		argv[n++] = "-gpu";
+		argv[n++] = m->gpu;
+		if (m->display == NULL)
+			argv[n++] = "-no-window";
+		argv[n] = NULL;
+		child_env(m, envp, env_store);
+		if (m->speaker != NULL) {
+			unsigned e = 0u;
+
+			while (envp[e] != NULL)
+				e++;
+			snprintf(played, sizeof played, "QEMU_WAV_PATH=%s", m->speaker);
+			envp[e++] = played;
+			/* Its input, which the driver opens too: none. Left out it is
+			 * qemu_in.wav, wherever the core was started. */
+			envp[e++] = "QEMU_WAV_IN_PATH=/dev/null";
+			/* The driver by its variable: -audio knows the host's alone,
+			 * and took "wav" for PulseAudio's. */
+			envp[e++] = "QEMU_AUDIO_DRV=wav";
+			envp[e] = NULL;
+		}
+		execve(bin, (char *const *)argv, envp);
+		dprintf(2, "the Android emulator, %s: %s\n", bin, strerror(errno));
+		_exit(127);
+	}
+	pthread_mutex_lock(&m->lock);
+	m->pid = pid;
+	m->reaped = 0;
+	pthread_mutex_unlock(&m->lock);
+	return 0;
+}
+
+#define KEPT_DAYS  30  /* a saved phone nobody started from for so long goes */
+#define SETTLE_LIMIT 300 /* seconds for a booted phone to be done with its boot */
+
+/* What a saved state is good for, as text: the format of this, the device,
+ * the emulator and the image by their files' stamps, and the processor,
+ * which the state's own registers know. */
+static void kept_key(const hull_machine *m, char *text, size_t cap)
+{
+	static const char *const files[] = { "system.img", "vendor.img", "ramdisk.img", "kernel-ranchu" };
+	char        path[4900];
+	char        line[2048];
+	struct stat st;
+	size_t      at;
+	FILE       *in;
+
+	snprintf(text, cap, "hull phone 1\n");
+	at = strlen(text);
+	write_config(m, text + at, cap - at);
+	at = strlen(text);
+	snprintf(path, sizeof path, "%s/emulator/emulator", m->sdk);
+	if (stat(path, &st) != 0)
+		memset(&st, 0, sizeof st);
+	at += (size_t)snprintf(text + at, cap - at, "sdk %s\nemulator %lld %lld\nsound %d %d\n", m->sdk,
+	                       (long long)st.st_size, (long long)st.st_mtime, m->tone, m->speaker != NULL);
+	for (unsigned i = 0u; i < sizeof files / sizeof files[0] && at < cap; i++) {
+		snprintf(path, sizeof path, "%s/%s/%s", m->sdk, m->image, files[i]);
+		if (stat(path, &st) != 0)
+			memset(&st, 0, sizeof st);
+		at += (size_t)snprintf(text + at, cap - at, "%s %lld %lld\n", files[i],
+		                       (long long)st.st_size, (long long)st.st_mtime);
+	}
+	if ((in = fopen("/proc/cpuinfo", "re")) == NULL)
+		return;
+	while (fgets(line, sizeof line, in) != NULL && at < cap)
+		if (strncmp(line, "model name", 10u) == 0 || strncmp(line, "flags", 5u) == 0) {
+			at += (size_t)snprintf(text + at, cap - at, "%s", line);
+			if (line[0] == 'f')
+				break;
+		}
+	fclose(in);
+}
+
+/* FNV-1a, 64 bits: a name for the directory, whose `key` has the text. */
+static uint64_t kept_name(const char *text)
+{
+	uint64_t h = 14695981039346656037u;
+
+	for (; *text != '\0'; text++)
+		h = (h ^ (unsigned char)*text) * 1099511628211u;
+	return h;
+}
+
+/* `from` as `to`, its mode 0600: 0 or -1. */
+static int copy_small(const char *from, const char *to)
+{
+	char    data[8192];
+	int     in = open(from, O_RDONLY | O_CLOEXEC);
+	ssize_t n = in >= 0 ? read(in, data, sizeof data) : -1;
+	int     out = n > 0 ? open(to, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0600) : -1;
+	int     ok = out >= 0 && write(out, data, (size_t)n) == n;
+
+	if (in >= 0)
+		close(in);
+	if (out >= 0 && close(out) != 0)
+		ok = 0;
+	return ok ? 0 : -1;
+}
+
+/* Whether the state is whole: its last file, written once all else is. */
+static int kept_ready(const hull_machine *m)
+{
+	char path[4400];
+
+	snprintf(path, sizeof path, "%s/ready", m->kept);
+	return access(path, F_OK) == 0;
+}
+
+/* Saved phones nobody started from for a month, and none is running from:
+ * a changed image or emulator leaves the one it had, 2 GB of it. */
+static void remove_old_kept(const hull_machine *m)
+{
+	char           parent[4000];
+	char           path[4400];
+	DIR           *dir;
+	struct dirent *entry;
+
+	if (cache_dir(parent, sizeof parent) != NULL || (dir = opendir(parent)) == NULL)
+		return;
+	while ((entry = readdir(dir)) != NULL) {
+		struct stat st;
+		int         fd;
+
+		if (strlen(entry->d_name) != 22u || strncmp(entry->d_name, "phone-", 6u) != 0 ||
+		    strspn(entry->d_name + 6, "0123456789abcdef") != 16u)
+			continue;
+		/* One whose making was ended has no such file, and goes by the
+		 * directory's own time. */
+		snprintf(path, sizeof path, "%s/%s/ready", parent, entry->d_name);
+		if (stat(path, &st) != 0) {
+			snprintf(path, sizeof path, "%s/%s", parent, entry->d_name);
+			if (stat(path, &st) != 0)
+				continue;
+		}
+		if (time(NULL) - st.st_mtime < (time_t)KEPT_DAYS * 86400)
+			continue;
+		snprintf(path, sizeof path, "%s/%s", parent, entry->d_name);
+		if (strcmp(path, m->kept) == 0 ||
+		    (fd = open(path, O_RDONLY | O_DIRECTORY | O_CLOEXEC | O_NOFOLLOW)) < 0)
+			continue;
+		if (flock(fd, LOCK_EX | LOCK_NB) == 0) {
+			char line[4500];
+
+			snprintf(line, sizeof line, "%s, a saved phone nothing started from for %d days, is removed",
+			         path, KEPT_DAYS);
+			host->log(m->core, 6, line);
+			nftw(path, remove_one, 16, FTW_DEPTH | FTW_PHYS);
+		}
+		close(fd);
+	}
+	closedir(dir);
+}
+
+static int warm_stopping(hull_machine *m)
+{
+	int stopping;
+
+	pthread_mutex_lock(&m->lock);
+	stopping = m->stopping;
+	pthread_mutex_unlock(&m->lock);
+	return stopping;
+}
+
+/* The part of its processors' time a phone spent idle in five seconds, per
+ * cent; -1 where it does not say. */
+static int phone_idle(const hull_machine *m)
+{
+	const char *const args[] = { "shell",
+		"head -n 1 /proc/stat; sleep 5; head -n 1 /proc/stat", NULL };
+	char               said[1000];
+	unsigned long long total[2] = { 0u, 0u };
+	unsigned long long idle[2] = { 0u, 0u };
+	const char        *at = said;
+
+	if (adb(m, said, sizeof said, args) != 0)
+		return -1;
+	/* cpu USER NICE SYSTEM IDLE IOWAIT IRQ SOFTIRQ ..., twice. */
+	for (unsigned k = 0u; k < 2u; k++) {
+		if ((at = strstr(at, "cpu ")) == NULL)
+			return -1;
+		at += 4;
+		for (unsigned i = 0u; i < 7u; i++) {
+			char              *end;
+			unsigned long long ticks = strtoull(at, &end, 10);
+
+			if (end == at)
+				return -1;
+			at = end;
+			total[k] += ticks;
+			if (i == 3u)
+				idle[k] = ticks;
+		}
+	}
+	return total[1] > total[0] ? (int)((idle[1] - idle[0]) * 100u / (total[1] - total[0])) : -1;
+}
+
+/* Until a phone that has booted is done with what Android does then: every
+ * run begins where this one is saved, and one saved in the middle of that
+ * work would have each do it again. Three quarters idle, twice running. */
+static void settle(hull_machine *m)
+{
+	struct timespec started;
+	struct timespec now;
+	char            line[200];
+	int             quiet = 0;
+
+	clock_gettime(CLOCK_MONOTONIC, &started);
+	now = started;
+	while (quiet < 2 && now.tv_sec - started.tv_sec < SETTLE_LIMIT && !warm_stopping(m) &&
+	       !emulator_gone(m)) {
+		const struct timespec tick = { 1, 0 };
+
+		quiet = phone_idle(m) >= 75 ? quiet + 1 : 0;
+		nanosleep(&tick, NULL);
+		clock_gettime(CLOCK_MONOTONIC, &now);
+	}
+	snprintf(line, sizeof line, "the phone %s %ld s after it had booted",
+	         quiet >= 2 ? "was done with its boot's work" : "is saved still busy with its boot's work,",
+	         (long)(now.tv_sec - started.tv_sec));
+	host->log(m->core, 6, line);
+}
+
+/* The state made: a phone booted, awake, with a network and done with what
+ * Android does after a boot, saved and ended. NULL, or what failed. */
+static const char *make_kept(hull_machine *m, const char *key)
+{
+	static const char *const subdirs[] = { "avd", "avd/hull.avd" };
+	const char *const sync_args[] = { "shell", "sync", NULL };
+	const char *const save_args[] = { "emu", "avd", "snapshot", "save", SNAPSHOT, NULL };
+	char              path[4400];
+	char              from[4400];
+	char              text[8192];
+	char              said[600];
+	struct stat       st;
+	int               fd;
+
+	/* What a run that was ended half way left. */
+	for (unsigned k = 0u; k < 2u; k++) {
+		snprintf(path, sizeof path, "%s/%s", m->kept, k == 0u ? "ready" : "avd");
+		nftw(path, remove_one, 16, FTW_DEPTH | FTW_PHYS);
+	}
+	for (unsigned k = 0u; k < 2u; k++) {
+		snprintf(path, sizeof path, "%s/%s", m->kept, subdirs[k]);
+		if (mkdir(path, 0700) != 0)
+			return "its directory in the cache cannot be made";
+	}
+	snprintf(path, sizeof path, "%s/avd/hull.ini", m->kept);
+	snprintf(text, sizeof text, "avd.ini.encoding=UTF-8\npath=%s/avd/hull.avd\ntarget=android-%s\n",
+	         m->kept, m->api);
+	if (write_file(path, text) != 0)
+		return "its device cannot be written";
+	snprintf(path, sizeof path, "%s/avd/hull.avd/config.ini", m->kept);
+	write_config(m, text, sizeof text);
+	if (write_file(path, text) != 0)
+		return "its device cannot be written";
+	if (launch_emulator(m, SAVED) != 0)
+		return "the emulator could not be started";
+	if (!wait_for_boot(m)) {
+		if (!warm_stopping(m))
+			relay_log_tail(m, "emulator.log");
+		return "it did not boot within half an hour, or ended before it did";
+	}
+	keep_awake(m);
+	/* A busy host's phone may take longer than a command is kept waiting,
+	 * and what is saved without one every run would begin without. */
+	for (int i = 0; !wait_for_network(m); i++)
+		if (i == 3 || warm_stopping(m) || emulator_gone(m))
+			return "it had no network twenty minutes after its boot, or ended";
+	settle(m);
+	if (warm_stopping(m))
+		return "the machine was stopped";
+	adb(m, NULL, 0u, sync_args);
+	if (adb(m, said, sizeof said, save_args) != 0 || strstr(said, "KO") != NULL) {
+		snprintf(text, sizeof text, "the emulator's answer to the save: %.500s", said);
+		host->log(m->core, 3, text);
+		return "the emulator did not save it";
+	}
+	end_emulator(m);
+	snprintf(path, sizeof path, "%s/avd/hull.avd/snapshots/" SNAPSHOT "/ram.bin", m->kept);
+	if (stat(path, &st) != 0 || st.st_size == 0)
+		return "the emulator saved nothing";
+	/* The adb key the phone took at its boot, which an image that asks for
+	 * one, the Play Store's, knows no other than. */
+	for (unsigned k = 0u; k < 2u; k++) {
+		const char *name = k == 0u ? "adbkey" : "adbkey.pub";
+
+		snprintf(from, sizeof from, "%s/home/.android/%s", m->dir, name);
+		snprintf(path, sizeof path, "%s/%s", m->kept, name);
+		if (copy_small(from, path) != 0)
+			return "its adb key cannot be kept";
+	}
+	snprintf(path, sizeof path, "%s/key", m->kept);
+	if (write_file(path, key) != 0 || syncfs(m->kept_fd) != 0)
+		return "it cannot be written whole";
+	snprintf(path, sizeof path, "%s/ready", m->kept);
+	if ((fd = open(path, O_WRONLY | O_CREAT | O_CLOEXEC, 0600)) < 0)
+		return "it cannot be written whole";
+	close(fd);
+	return NULL;
+}
+
+/* (start warm): the emulator begun from the state a phone of this kind was
+ * saved in, which the first to ask makes while others wait for it. The
+ * directory is locked, shared by those that run from it and whole by who
+ * makes or removes it. 0, or -1 with the reason logged. */
+static int start_warm(hull_machine *m)
+{
+	const struct timespec tick = { 1, 0 };
+	char        parent[4000];
+	char        key[16384];
+	char        have[16384];
+	char        path[4400];
+	char        from[4400];
+	char        line[4600];
+	const char *why = cache_dir(parent, sizeof parent);
+	struct stat mine;
+	struct stat named;
+	int         waited = 0;
+
+	if (why != NULL) {
+		host->log(m->core, 3, why);
+		return -1;
+	}
+	kept_key(m, key, sizeof key);
+	snprintf(m->kept, sizeof m->kept, "%s/phone-%016llx", parent, (unsigned long long)kept_name(key));
+	/* Bounded: whoever makes it has half an hour to boot it, and those
+	 * who wait give up at an hour and a half. */
+	for (; waited < 5400 && !warm_stopping(m); waited++) {
+		int ready;
+
+		if (m->kept_fd >= 0)
+			close(m->kept_fd);
+		if ((mkdir(m->kept, 0700) != 0 && errno != EEXIST) ||
+		    (m->kept_fd = open(m->kept, O_RDONLY | O_DIRECTORY | O_CLOEXEC | O_NOFOLLOW)) < 0) {
+			m->kept_fd = -1;
+			host->log(m->core, 3, "the directory a warm phone is saved in cannot be made in the cache");
+			return -1;
+		}
+		ready = kept_ready(m);
+		if (flock(m->kept_fd, (ready ? LOCK_SH : LOCK_EX) | LOCK_NB) == 0 &&
+		    fstat(m->kept_fd, &mine) == 0 && stat(m->kept, &named) == 0 && mine.st_ino == named.st_ino &&
+		    kept_ready(m) == ready) {
+			if (ready)
+				break;
+			host->log(m->core, 6, "no phone like this one is saved yet: one is booted, saved and ended "
+			          "first, which later runs begin from");
+			remove_old_kept(m);
+			if ((why = make_kept(m, key)) != NULL) {
+				end_emulator(m);
+				if (!warm_stopping(m)) {
+					snprintf(line, sizeof line, "a phone to start warm from could not be saved: %s; "
+					         "(start cold) boots one for each run", why);
+					host->log(m->core, 3, line);
+				}
+				return -1;
+			}
+			snprintf(line, sizeof line, "the phone is saved in %s", m->kept);
+			host->log(m->core, 6, line);
+			continue;
+		}
+		if (waited == 0)
+			host->log(m->core, 6, "another machine is saving the phone this one starts from: waiting");
+		nanosleep(&tick, NULL);
+	}
+	if (warm_stopping(m))
+		return -1;
+	if (waited >= 5400) {
+		host->log(m->core, 3, "the phone this one starts from was being saved for an hour and a half: given up");
+		return -1;
+	}
+	snprintf(path, sizeof path, "%s/key", m->kept);
+	{
+		FILE  *in = fopen(path, "re");
+		size_t n = in != NULL ? fread(have, 1u, sizeof have - 1u, in) : 0u;
+
+		have[n] = '\0';
+		if (in != NULL)
+			fclose(in);
+	}
+	if (strcmp(have, key) != 0) {
+		snprintf(line, sizeof line, "%s is not of this phone though its name says so: remove it", m->kept);
+		host->log(m->core, 3, line);
+		return -1;
+	}
+	snprintf(path, sizeof path, "%s/ready", m->kept);
+	utimensat(AT_FDCWD, path, NULL, 0);
+	snprintf(path, sizeof path, "%s/home/.android", m->dir);
+	mkdir(path, 0700);
+	for (unsigned k = 0u; k < 2u; k++) {
+		const char *name = k == 0u ? "adbkey" : "adbkey.pub";
+
+		snprintf(from, sizeof from, "%s/%s", m->kept, name);
+		snprintf(path, sizeof path, "%s/home/.android/%s", m->dir, name);
+		copy_small(from, path);
+	}
+	if (launch_emulator(m, RESTORED) != 0) {
+		host->log(m->core, 3, "the emulator could not be started");
+		return -1;
+	}
+	return 0;
+}
+
+/* The phone's clock is where it was saved: Android puts it right a minute
+ * or so later, in the middle of what is run in it, so it is set first. */
+static void set_clock(hull_machine *m)
+{
+	char              now[32];
+	const char *const args[] = { "shell", "cmd", "alarm", "set-time", now, NULL };
+	struct timespec   at;
+
+	clock_gettime(CLOCK_REALTIME, &at);
+	snprintf(now, sizeof now, "%lld", (long long)at.tv_sec * 1000 + at.tv_nsec / 1000000);
+	if (adb(m, NULL, 0u, args) != 0)
+		host->log(m->core, 2, "the phone's clock could not be set: it is behind by the time since it was saved");
+}
+
+/* The state is given up: the next to ask makes it anew. Those that run from
+ * it have its files open, and hold the lock its maker waits for. */
+static void forget_kept(hull_machine *m, const char *why)
+{
+	char path[4400];
+
+	host->log(m->core, 3, why);
+	snprintf(path, sizeof path, "%s/ready", m->kept);
+	unlink(path);
+}
+
+/* The phone begun from its saved state, up: 1, or 0 with `told` set where
+ * the reason is logged. A state the emulator cannot load ends it, or has it
+ * boot the phone cold and say so in its log alone (both measured, a memory
+ * file cut short and none): the first is made anew at once, the second is a
+ * phone like any other, made ready as one. */
+static int boot_warm(hull_machine *m, int *told)
+{
+	char  path[4400];
+	char  line[600];
+	FILE *in;
+	int   loaded = 0;
+
+	for (int again = 0; ; again = 1) {
+		if (start_warm(m) != 0) {
+			*told = 1;
+			return 0;
+		}
+		if (wait_for_boot(m))
+			break;
+		if (warm_stopping(m) || !emulator_gone(m))
+			return 0;
+		relay_log_tail(m, "emulator.log");
+		forget_kept(m, "the emulator ended as it loaded the saved phone, which goes");
+		if (again)
+			return 0;
+	}
+	snprintf(path, sizeof path, "%s/emulator.log", m->dir);
+	if ((in = fopen(path, "re")) != NULL) {
+		while (!loaded && fgets(line, sizeof line, in) != NULL)
+			loaded = strstr(line, "Successfully loaded snapshot") != NULL;
+		fclose(in);
+	}
+	set_clock(m);
+	if (!loaded) {
+		forget_kept(m, "the emulator did not load the saved phone and booted it cold: the next run saves "
+		            "one anew");
+		keep_awake(m);
+	}
+	return 1;
 }
 
 /* Boot, then the command, then the end: the machine's life on a thread
@@ -2012,16 +2660,12 @@ static void wait_for_network(hull_machine *m)
 static void *run_machine(void *arg)
 {
 	hull_machine     *m = arg;
-	const char *const boot_args[] = { "shell", "getprop", "sys.boot_completed", NULL };
-	struct timespec   started;
-	struct timespec   now;
 	struct timespec   tick = { 1, 0 };
-	char              said[64];
 	char              size[48];
 	int               booted = 0;
+	int               told = 0;   /* why it is not used, said where it failed */
 	int               code = -1;
 
-	clock_gettime(CLOCK_MONOTONIC, &started);
 	/* The frame's link from the start, so that hull-gui shows the boot:
 	 * made once booted, a phone that took a minute and a half to boot
 	 * had been shown as one with no screen for all of it. The frame
@@ -2041,38 +2685,22 @@ static void *run_machine(void *arg)
 				m->screen_link[0] = '\0';
 		}
 	}
-	for (;;) {
+	if (m->warm)
+		booted = boot_warm(m, &told);
+	else
+		booted = wait_for_boot(m);
+	if (booted) {
+		/* Open as it boots, and that screen is not the whole display:
+		 * said before anything runs in it. */
+		if (m->fold_width != 0u) {
+			const char *const size_args[] = { "shell", "wm", "size", size, NULL };
+
+			show_screen(m, 0, size, sizeof size);
+			adb(m, NULL, 0u, size_args);
+		}
 		pthread_mutex_lock(&m->lock);
-		int stopping = m->stopping;
+		m->booted = 1;
 		pthread_mutex_unlock(&m->lock);
-
-		if (stopping || emulator_gone(m))
-			break;
-		if (m->cuttlefish) {
-			const char *const connect_args[] = { "connect", m->serial, NULL };
-
-			read_netns(m);
-			adb(m, NULL, 0u, connect_args);
-		}
-		if (adb(m, said, sizeof said, boot_args) == 0 && said[0] == '1') {
-			/* Open as it boots, and that screen is not the whole
-			 * display: said before anything runs in it. */
-			if (m->fold_width != 0u) {
-				const char *const size_args[] = { "shell", "wm", "size", size, NULL };
-
-				show_screen(m, 0, size, sizeof size);
-				adb(m, NULL, 0u, size_args);
-			}
-			booted = 1;
-			pthread_mutex_lock(&m->lock);
-			m->booted = 1;
-			pthread_mutex_unlock(&m->lock);
-			break;
-		}
-		clock_gettime(CLOCK_MONOTONIC, &now);
-		if (now.tv_sec - started.tv_sec > m->boot_limit)
-			break;
-		nanosleep(&tick, NULL);
 	}
 	/* adb's door (Goal 7): the phone's adb at its address, port 5555, the
 	 * serial ADDRESS:5555 to any adb by `adb connect` -- unless a port of
@@ -2107,43 +2735,12 @@ static void *run_machine(void *arg)
 	 * (a credential the test sets still locks it); woken. A Cuttlefish phone
 	 * otherwise locks after a minute -- shorter than an app's install under
 	 * TCG -- and the app runs behind the lock screen. A kept phone's
-	 * settings are its owner's, so it is left as it is. */
-	if (booted && !m->direct) {
-		const char *const awake_args[] = { "shell",
-			"settings put global stay_on_while_plugged_in 7; settings put secure screensaver_enabled 0; "
-			"locksettings set-disabled true; "
-			"input keyevent KEYCODE_WAKEUP; wm dismiss-keyguard", NULL };
-
-		const char *const shown_args[] = { "shell",
-			"dumpsys window policy | grep -A2 KeyguardServiceDelegate | grep -c showing=true", NULL };
-		const char *const dismiss_args[] = { "shell",
-			"input keyevent KEYCODE_WAKEUP; wm dismiss-keyguard", NULL };
-		const struct timespec apart = { 3, 0 };
-		char said[64];
-		int  tries = 0;
-
-		if (adb(m, NULL, 0u, awake_args) != 0)
-			host->log(m->core, 2, "the phone could not be kept awake and unlocked: its screen may lock");
-		/* Held until the window manager no longer shows the keyguard: just
-		 * after boot SystemUI can put it up after the dismissal, and it
-		 * then stays (check-cuttlefish, 1 run of 4, 2026-12-05). Bounded:
-		 * a minute, 3 s apart, said if it outlasts that. */
-		for (;;) {
-			pthread_mutex_lock(&m->lock);
-			int stopping = m->stopping;
-			pthread_mutex_unlock(&m->lock);
-
-			if (stopping || tries++ >= 20 || adb(m, said, sizeof said, shown_args) < 0 ||
-			    said[0] == '\0' || said[0] == '0')
-				break;
-			nanosleep(&apart, NULL);
-			adb(m, NULL, 0u, dismiss_args);
-		}
-		if (tries > 20)
-			host->log(m->core, 2, "the phone's keyguard is still shown a minute after it was dismissed");
-	}
+	 * settings are its owner's, so it is left as it is; a warm one was saved
+	 * awake. */
+	if (booted && !m->direct && !m->warm)
+		keep_awake(m);
 	if (booted)
-		wait_for_network(m);
+		(void)wait_for_network(m);
 	if (booted && push_volumes(m) != 0)
 		booted = 0;
 	if (booted) {
@@ -2166,6 +2763,8 @@ static void *run_machine(void *arg)
 			}
 			code = 0;
 		}
+	} else if (told) {
+		/* What failed was said where it did. */
 	} else if (!m->stopping && m->device) {
 		host->log(m->core, 3, "the phone did not say it has booted, or went away before it did");
 	} else if (!m->stopping && m->cuttlefish) {
@@ -2180,7 +2779,7 @@ static void *run_machine(void *arg)
 		host->log(m->core, 3, line);
 		relay_log_tail(m, "cuttlefish.log");
 	} else if (!m->stopping) {
-		host->log(m->core, 3, "the Android emulator did not boot within fifteen minutes, or ended "
+		host->log(m->core, 3, "the Android emulator did not boot within half an hour, or ended "
 		          "before it did; its log ends:");
 		relay_log_tail(m, "emulator.log");
 	}
@@ -2259,6 +2858,7 @@ static hull_status create_machine(hull_core *core, hull_buf plan, hull_machine *
 	m->relay_listener = -1;
 	m->vnc_listener = -1;
 	m->port_claims[0] = m->port_claims[1] = -1;
+	m->kept_fd = -1;
 	for (unsigned i = 0u; i < MAX_PORTS; i++)
 		m->listener[i] = -1;
 	pthread_mutex_init(&m->lock, NULL);
@@ -3039,9 +3639,6 @@ static hull_status device_start(hull_core *core, hull_machine *m, hull_error *er
 
 static hull_status android_start(hull_core *core, hull_machine *m, hull_error *error)
 {
-	char  log[4300];
-	pid_t parent = getpid();
-
 	if (m->cuttlefish)
 		return cuttlefish_start(core, m, error);
 	if (m->device)
@@ -3052,80 +3649,15 @@ static hull_status android_start(hull_core *core, hull_machine *m, hull_error *e
 	if (m->console_port < 0 || m->server_port < 0)
 		return fail(error, HULL_ERR_RUNTIME, "no free port for the emulator or its adb");
 	snprintf(m->serial, sizeof m->serial, "emulator-%d", m->console_port);
-	snprintf(log, sizeof log, "%s/emulator.log", m->dir);
-	m->pid = fork();
-	if (m->pid < 0)
+	/* A warm one is started by the machine's thread, which may have to make
+	 * the state it starts from first. */
+	if (!m->warm && launch_emulator(m, COLD) != 0)
 		return fail(error, HULL_ERR_RUNTIME, "the emulator could not be started");
-	if (m->pid == 0) {
-		char        env_store[8][4400];
-		char        played[4400];
-		char       *envp[16];
-		char        bin[4200];
-		char        ports[32];
-		int         null = open("/dev/null", O_RDONLY);
-		int         out = open(log, O_WRONLY | O_CREAT | O_TRUNC, 0600);
-		const char *argv[24];
-		unsigned    n = 0u;
-
-		if (null < 0 || out < 0 || dup2(null, 0) < 0 || dup2(out, 1) < 0 || dup2(out, 2) < 0 ||
-		    setsid() < 0 || prctl(PR_SET_PDEATHSIG, SIGKILL, 0L, 0L, 0L) != 0 ||
-		    getppid() != parent || prctl(PR_SET_NO_NEW_PRIVS, 1L, 0L, 0L, 0L) != 0)
-			_exit(126);
-		close_range(3u, ~0u, 0);
-		snprintf(bin, sizeof bin, "%s/emulator/emulator", m->sdk);
-		snprintf(ports, sizeof ports, "%d,%d", m->console_port, m->console_port + 1);
-		argv[n++] = "emulator";
-		argv[n++] = "-avd";
-		argv[n++] = "hull";
-		argv[n++] = "-ports";
-		argv[n++] = ports;
-		argv[n++] = "-no-snapshot";
-		argv[n++] = "-no-boot-anim";
-		/* Its sound: a file of what it plays, or a device that plays to
-		 * nobody; either way one with a microphone, which hears silence.
-		 * Not -no-audio, which leaves none, as no phone is. Or the phone's
-		 * own sound driver makes a tone up, without end: its card
-		 * stops half a second into any sound it is sent (5.4). */
-		if (m->tone) {
-			argv[n++] = "-append-userspace-opt";
-			argv[n++] = "androidboot.audio.tinyalsa.simulate_input=1";
-		}
-		if (m->speaker == NULL) {
-			argv[n++] = "-audio";
-			argv[n++] = "none";
-		}
-		/* Its screen in shared memory, /dev/shm/videmulatorPORT -- a
-		 * header of 24 bytes, the width and height first, then RGBA --
-		 * which hull-gui reads through hull/phone/ADDRESS. */
-		argv[n++] = "-share-vid";
-		argv[n++] = "-gpu";
-		argv[n++] = m->gpu;
-		if (m->display == NULL)
-			argv[n++] = "-no-window";
-		argv[n] = NULL;
-		child_env(m, envp, env_store);
-		if (m->speaker != NULL) {
-			unsigned e = 0u;
-
-			while (envp[e] != NULL)
-				e++;
-			snprintf(played, sizeof played, "QEMU_WAV_PATH=%s", m->speaker);
-			envp[e++] = played;
-			/* Its input, which the driver opens too: none. Left out it is
-			 * qemu_in.wav, wherever the core was started. */
-			envp[e++] = "QEMU_WAV_IN_PATH=/dev/null";
-			/* The driver by its variable: -audio knows the host's alone,
-			 * and took "wav" for PulseAudio's. */
-			envp[e++] = "QEMU_AUDIO_DRV=wav";
-			envp[e] = NULL;
-		}
-		execve(bin, (char *const *)argv, envp);
-		dprintf(2, "the Android emulator, %s: %s\n", bin, strerror(errno));
-		_exit(127);
-	}
 	if (pthread_create(&m->reader, NULL, run_machine, m) != 0) {
-		kill(m->pid, SIGKILL);
-		waitpid(m->pid, NULL, 0);
+		if (m->pid > 0) {
+			kill(m->pid, SIGKILL);
+			waitpid(m->pid, NULL, 0);
+		}
 		return fail(error, HULL_ERR_INTERNAL, "the machine's thread could not start");
 	}
 	m->reading = 1;
@@ -3354,8 +3886,8 @@ static hull_status android_exec(hull_core *core, hull_machine *m, hull_buf spec,
 	hull_stream    *st;
 	char           *words[MAX_ARGS + 1u] = { NULL };
 	unsigned        count = 0u;
-	char            env_store[8][4400];
-	char           *envp[10];
+	char            env_store[9][4400];
+	char           *envp[12];
 	char            bin[4200];
 	char            serial[SERIAL_MAX];
 	const char     *argv[MAX_ARGS + 12u];
@@ -3668,6 +4200,11 @@ static const hull_cap_entry entries[] = {
 	{ "mobile.microphone.silence", HULL_SUP_NATIVE, "a microphone that hears nothing", NULL },
 	{ "mobile.microphone.tone", HULL_SUP_NATIVE,
 	  "a steady one without end, 200 to 300 Hz, made by the phone's sound driver", NULL },
+	{ "mobile.start.cold", HULL_SUP_NATIVE, "each run boots Android", NULL },
+	{ "mobile.start.warm", HULL_SUP_NATIVE,
+	  "the first run boots a phone and saves it; it and every later one of the same image, "
+	  "emulator and settings begin from there, by the emulator's own snapshot, each run's writes its "
+	  "own", NULL },
 	{ "mobile.speaker.path", HULL_SUP_NATIVE,
 	  "a WAV file of what the phone played, 44.1 kHz stereo, silence while it plays nothing left "
 	  "out", NULL },
@@ -3776,6 +4313,9 @@ static const hull_cap_entry cuttlefish_entries[] = {
 	{ "mobile.density",     HULL_SUP_NATIVE, "launch_cvd's --dpi; its 320 where not given", NULL },
 	{ "mobile.fold",        HULL_SUP_REJECTED, "not yet: the android-emulator engine's phones fold",
 	  NULL },
+	{ "mobile.start.cold", HULL_SUP_NATIVE, "each run boots Android", NULL },
+	{ "mobile.start.warm", HULL_SUP_REJECTED,
+	  "not yet: the android-emulator engine's phones start so", NULL },
 	{ "mobile.speaker.path", HULL_SUP_REJECTED,
 	  "not yet: the android-emulator engine's phones play to a file", NULL },
 	{ "mobile.microphone.silence", HULL_SUP_REJECTED, "not yet: its sound is launch_cvd's", NULL },
@@ -3876,6 +4416,8 @@ static const hull_cap_entry device_entries[] = {
 	{ "mobile.height",      HULL_SUP_REJECTED, "the phone's screen is what it is", NULL },
 	{ "mobile.density",     HULL_SUP_REJECTED, "the phone's screen is what it is", NULL },
 	{ "mobile.fold",        HULL_SUP_REJECTED, "a phone folds in the hand", NULL },
+	{ "mobile.start.cold", HULL_SUP_NATIVE, "the phone is on as it is", NULL },
+	{ "mobile.start.warm", HULL_SUP_REJECTED, "the phone is on as it is: nothing of it is saved", NULL },
 	{ "mobile.speaker.path", HULL_SUP_REJECTED, "the phone plays to the room it is in", NULL },
 	{ "mobile.microphone.silence", HULL_SUP_REJECTED, "the phone hears the room it is in", NULL },
 	{ "mobile.microphone.tone", HULL_SUP_REJECTED, "the phone hears the room it is in", NULL },

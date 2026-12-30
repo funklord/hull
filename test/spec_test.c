@@ -442,6 +442,9 @@ static void test_records(void)
 	OK(M("(tuning (vm (firmware hal9001)) (pc (firmware hal9001)))"));
 	OK(M("(tuning (vm (firmware bios)))"));
 	NO(M("(tuning (vm (firmware uefi)))"), VALUE, "uefi", "machine.tuning.vm.firmware");
+	OK(M("(tuning (mobile (start warm)))"));
+	OK(M("(tuning (mobile (start cold)))"));
+	NO(M("(tuning (mobile (start hot)))"), VALUE, "hot", "machine.tuning.mobile.start");
 	NO(M("(tuning (docker))"), UNKNOWN, "docker", "machine.tuning.docker");
 	NO(M("(tuning (lxc))"), UNKNOWN, "lxc", "machine.tuning.lxc");
 	NO(M("(tuning (qemu (gui true)))"), UNKNOWN, "gui", "machine.tuning.qemu.gui");

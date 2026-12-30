@@ -818,6 +818,19 @@ exit status the run's end.
   device itself into the machine's own directory, so nothing in your
   `~/.android` is touched, and runs an adb server of its own, so it
   never meets yours.
+- `(tuning (mobile (start warm)))` boots Android once, not for every run:
+  the first run saves the phone once it is up, 3 to 4 GB in
+  `~/.cache/hull/phone-*`, and each later one begins there, with its own
+  writes and the right time.
+
+  | On a host at load 60 to 80 | The whole run |
+  |---|---|
+  | `cold`, the default | about 5 minutes |
+  | `warm`, the first | 8 minutes |
+  | `warm`, any later one, two at once too | under 1 minute |
+
+  All of them have one Android ID, the saved phone's. A new image,
+  emulator or setting has one saved anew; an unused one goes after 30 days.
 - Booted fresh each run, its data gone with it -- or, with `(mutable
   direct)` and `(tuning (mobile (state "./phone")))`, kept there
   between runs.

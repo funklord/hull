@@ -652,6 +652,63 @@ printf '(machine (backend mobile) (source "%s") (tuning (mobile (accel tcg))) (c
 says "an emulator phone under TCG is refused, saying why" "$(timeout 60 "$hull" run -f tcg.conf 2>&1)" \
 	'under KVM only'
 
+# (start warm): two at once with none saved, so that one saves the phone and
+# the other waits for it; both begin from it, Android up for longer than they
+# have run, at the host's time, and neither sees the other's file. A saved
+# phone cut short is found out, and the run has a phone that booted.
+warm() { # NAME: a warm run's output in warm-NAME.out, its seconds last
+	sed "s/warm-phone/warm-$1/" "$root/warm.conf" > "$root/warm-$1.conf"
+	sh -c 't0=$(date +%s); timeout 2400 "$1" run -f "$2" 2>&1; echo "exit $? ran $(($(date +%s) - t0))"' \
+		sh "$hull" "warm-$1.conf" > "$root/warm-$1.out"
+}
+printf '%s\n' "(machine (backend mobile) (source \"$source\") (memory \"3G\") (hostname \"warm-phone\") (tuning (mobile (start warm)))" \
+	'  (command "sh" "-c" "echo up $(cut -d. -f1 /proc/uptime) at $(date +%s); ls /data/local/tmp/mark; echo x > /data/local/tmp/mark; ping -c 2 -W 5 10.0.2.2; exit 7"))' \
+	> "$root/warm.conf"
+XDG_CACHE_HOME=$root/cache
+ANDROID_SDK_ROOT=$sdk
+export XDG_CACHE_HOME ANDROID_SDK_ROOT
+# Making one clears away what nobody began from for a month: a whole one, one
+# left half made, and not one of yesterday's.
+mkdir -p cache/hull/phone-00000000000000a1 cache/hull/phone-00000000000000a2 cache/hull/phone-00000000000000a3
+touch cache/hull/phone-00000000000000a3/ready
+touch -d '40 days ago' cache/hull/phone-00000000000000a1/ready
+touch -d '40 days ago' cache/hull/phone-00000000000000a2
+warm one &
+one=$!
+warm two &
+wait "$one" "$!"
+warm three
+for n in one two three; do
+	out=$(cat "$root/warm-$n.out")
+	says "a warm phone's command ran, its status the run's ($n)" "$out" 'exit 7 ran'
+	says "it has the network it was saved with ($n)" "$out" ' 0% packet loss'
+	says "it has nothing of another run's ($n)" "$out" 'mark: No such file'
+done
+cases=$((cases + 1))
+[ "$(ls "$root/cache/hull" | grep -c '^phone-0*a[123]$')" = 1 ] && [ -d cache/hull/phone-00000000000000a3 ] ||
+	fail "a saved phone unused for a month goes, and no other" "$(ls "$root/cache/hull")"
+rm -r cache/hull/phone-00000000000000a3
+cases=$((cases + 1))
+[ "$(find "$root/cache/hull" -maxdepth 1 -name 'phone-*' | wc -l)" = 1 ] ||
+	fail "one phone is saved for three runs" "$(ls "$root/cache/hull")"
+cases=$((cases + 1))
+awk '$1 == "up" { up = $2; at = $4 } $1 == "exit" { exit !(up > $4) }' "$root/warm-three.out" ||
+	fail "a warm phone was up before its run" "$(cat "$root/warm-three.out")"
+says "its clock is the host's" "$(awk -v now="$(stat -c %Y "$root/warm-three.out")" \
+	'$1 == "up" { print now - $4 < 60 && $4 - now < 5 ? "the host'"'"'s" : now - $4 " s behind" }' "$root/warm-three.out")" "the host's"
+truncate -s 1M "$root"/cache/hull/phone-*/avd/hull.avd/snapshots/hull/ram.bin
+warm cut
+out=$(cat "$root/warm-cut.out")
+says "a saved phone cut short is not what the run gets" "$out" 'exit 7 ran'
+cases=$((cases + 1))
+[ -z "$(find "$root/cache/hull" -name ready)" ] || fail "a saved phone cut short is saved anew by the next run" "$out"
+chmod -R u+w "$root/cache"
+rm -rf "$root/cache"
+printf '(machine (backend mobile) (source "%s") (mutable direct) (tuning (mobile (start warm) (state "./kept"))) (command "true"))\n' \
+	"$source" > "$root/warmkept.conf"
+says "a warm phone that keeps its data is refused" "$(timeout 60 "$hull" run -f warmkept.conf 2>&1)" \
+	'one or the other'
+
 # Refusals, each naming what to do.
 printf '(machine (backend mobile) (source "android:999/google_apis/x86_64") (command "true"))\n' \
 	> "$root/missing.conf"
