@@ -155,6 +155,9 @@ int hull_places_set(const char *name, const char *machine, double x, double y, d
 	p->x = p->to_x = x;
 	p->y = p->to_y = y;
 	p->from_ms = p->to_ms = 0;
+	/* Placed, it stays there: what was left of a walk goes, its plan's
+	 * too where it has not run yet. */
+	p->leg_count = p->walk_count = 0u;
 	p->tx_dbm = tx_dbm;
 	return 0;
 }

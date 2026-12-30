@@ -543,6 +543,27 @@ int main(void)
 				FAIL("a walk of 18 legs, or of a machine unplaced, was taken");
 		}
 	}
+	/* Placed in the middle of a walk, or before a plan's walk began: it
+	 * stays where it was put, the legs left gone. */
+	{
+		const double     legs[] = { 10.0, 0.0, 10.0, 100.0, 0.0, 10.0 };
+		hull_places_spot spot;
+
+		hull_places_set("w", "wsta", 0.0, 0.0, 20.0, why, sizeof why);
+		(void)hull_places_move("w", "wsta", legs, 2u, 100000, why, sizeof why);
+		hull_places_set("w", "wsta", 5.0, 5.0, 20.0, why, sizeof why);
+		cases++;
+		if (hull_places_spot_of("w", "wsta", 130000, &spot) != 0 || spot.x != 5.0 || spot.y != 5.0 ||
+		    spot.legs_after != 0u)
+			FAIL("placed at 5 5 mid-walk, it stands at %g %g, %u legs after", spot.x, spot.y, spot.legs_after);
+		(void)hull_places_walk_later("w", "wsta", legs, 2u, why, sizeof why);
+		hull_places_set("w", "wsta", 7.0, 7.0, 20.0, why, sizeof why);
+		cases++;
+		if (hull_places_begin("wsta", 130000) != 0 || hull_places_where("w", "wsta", 150000, &spot.x, &spot.y) != 0 ||
+		    spot.x != 7.0 || spot.y != 7.0)
+			FAIL("placed at 7 7 before its plan's walk, it walked to %g %g", spot.x, spot.y);
+		hull_places_forget("wsta");
+	}
 	printf("places: %u cases, %u failed\n", cases, failures);
 	return failures == 0u ? 0 : 1;
 }
