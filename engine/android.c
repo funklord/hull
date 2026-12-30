@@ -38,6 +38,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <strings.h>
 #include <linux/capability.h>
 #include <sys/syscall.h>
 #include <sys/file.h>
@@ -93,6 +94,7 @@ struct hull_machine {
 	char           *heard;           /* (microphone FILE): a WAV file it hears, or NULL */
 	char           *mic_dex;         /* hull-phone-mic.dex beside hull, which plays it there */
 	pid_t           mic;             /* adb running that in the phone, 0 where none is */
+	char           *camera;          /* (camera FILE): what its cameras see, or NULL */
 	const char     *gpu;             /* the emulator's -gpu: auto, host, swiftshader_indirect */
 	char           *state;           /* (mutable direct): the device, kept here; NULL a run's own */
 	char           *display;         /* (display window): the run's X display */
@@ -201,6 +203,7 @@ static void release(hull_machine *m)
 	free(m->speaker);
 	free(m->heard);
 	free(m->mic_dex);
+	free(m->camera);
 	free(m->display);
 	free(m->xauthority);
 	free(m->gl_display);
@@ -642,6 +645,7 @@ static const char *read_plan(hull_machine *m, const hull_sexpr_doc *doc,
 				char           *played = hull_access_value(doc, &section, "speaker");
 				char           *heard = hull_access_value(doc, &section, "microphone");
 				char           *start = hull_access_value(doc, &section, "start");
+				char           *seen = hull_access_value(doc, &section, "camera");
 				hull_sexpr_form fold;
 
 				m->warm = start != NULL && strcmp(start, "warm") == 0;
@@ -655,6 +659,9 @@ static const char *read_plan(hull_machine *m, const hull_sexpr_doc *doc,
 				if (heard != NULL && !m->tone && strcmp(heard, "silence") != 0)
 					m->heard = hull_access_path(doc, heard);
 				free(heard);
+				if (seen != NULL)
+					m->camera = hull_access_path(doc, seen);
+				free(seen);
 				if (hull_access_find(doc, &section, "fold", &fold)) {
 					char *w = hull_access_value(doc, &fold, "width");
 					char *h = hull_access_value(doc, &fold, "height");
@@ -694,6 +701,8 @@ static const char *read_plan(hull_machine *m, const hull_sexpr_doc *doc,
 		if (why != NULL)
 			return why;
 	}
+	if (m->camera != NULL && access(m->camera, R_OK) != 0)
+		return "(camera FILE): there is no such image or video, or it cannot be read";
 	/* Android's own boot, plus launch_cvd's 17 GB disk assembly; under TCG
 	 * 13 minutes were measured, so an hour is the ceiling there. */
 	if (!m->device)
@@ -1293,6 +1302,22 @@ static void remove_dir(hull_machine *m)
 	if (strncmp(m->dir, mine, strlen(mine)) == 0 && strstr(m->dir, "/..") == NULL)
 		nftw(m->dir, remove_one, 16, FTW_DEPTH | FTW_PHYS);
 	m->dir[0] = '\0';
+}
+
+/* Whether the camera's file is a video, by its name: the emulator plays
+ * one as videofile:, and shows anything else as an image, imagefile:. */
+static int camera_is_video(const char *path)
+{
+	static const char *const video[] = { ".mp4", ".webm", ".mkv", ".mov", ".avi", ".3gp" };
+	size_t                   length = strlen(path);
+
+	for (size_t i = 0u; i < sizeof video / sizeof video[0]; i++) {
+		size_t end = strlen(video[i]);
+
+		if (length > end && strcasecmp(path + length - end, video[i]) == 0)
+			return 1;
+	}
+	return 0;
 }
 
 /* A port nobody listens on, or a pair, claimed for as long as `*claim` is
@@ -2328,12 +2353,13 @@ static int launch_emulator(hull_machine *m, launch_kind how)
 	if (pid == 0) {
 		char        env_store[9][4400];
 		char        played[4400];
+		char        seen[4400];
 		char       *envp[16];
 		char        bin[4200];
 		char        ports[32];
 		int         null = open("/dev/null", O_RDONLY);
 		int         out = open(log, O_WRONLY | O_CREAT | O_TRUNC, 0600);
-		const char *argv[24];
+		const char *argv[32];
 		unsigned    n = 0u;
 
 		if (null < 0 || out < 0 || dup2(null, 0) < 0 || dup2(out, 1) < 0 || dup2(out, 2) < 0 ||
@@ -2371,6 +2397,16 @@ static int launch_emulator(hull_machine *m, launch_kind how)
 		if (m->speaker == NULL) {
 			argv[n++] = "-audio";
 			argv[n++] = "none";
+		}
+		/* What its cameras see, back and front: a file's frames in place
+		 * of the emulator's own animated room. */
+		if (m->camera != NULL) {
+			snprintf(seen, sizeof seen, "%s:%s",
+			         camera_is_video(m->camera) ? "videofile" : "imagefile", m->camera);
+			argv[n++] = "-camera-back";
+			argv[n++] = seen;
+			argv[n++] = "-camera-front";
+			argv[n++] = seen;
 		}
 		/* Its screen in shared memory, /dev/shm/videmulatorPORT -- a
 		 * header of 24 bytes, the width and height first, then RGBA --
@@ -2437,6 +2473,13 @@ static void kept_key(const hull_machine *m, char *text, size_t cap)
 		if (stat(path, &st) != 0)
 			memset(&st, 0, sizeof st);
 		at += (size_t)snprintf(text + at, cap - at, "%s %lld %lld\n", files[i],
+		                       (long long)st.st_size, (long long)st.st_mtime);
+	}
+	/* A saved phone's cameras are as they were when it was saved. */
+	if (m->camera != NULL && at < cap) {
+		if (stat(m->camera, &st) != 0)
+			memset(&st, 0, sizeof st);
+		at += (size_t)snprintf(text + at, cap - at, "camera %s %lld %lld\n", m->camera,
 		                       (long long)st.st_size, (long long)st.st_mtime);
 	}
 	if ((in = fopen("/proc/cpuinfo", "re")) == NULL)
@@ -3842,6 +3885,13 @@ static hull_status android_start(hull_core *core, hull_machine *m, hull_error *e
 	if (m->console_port < 0 || m->server_port < 0)
 		return fail(error, HULL_ERR_RUNTIME, "no free port for the emulator or its adb");
 	snprintf(m->serial, sizeof m->serial, "emulator-%d", m->console_port);
+	if (m->camera != NULL) {
+		char line[4400];
+
+		snprintf(line, sizeof line, "its cameras see %s, as %s", m->camera,
+		         camera_is_video(m->camera) ? "a video, played round" : "an image");
+		host->log(m->core, 6, line);
+	}
 	/* A warm one is started by the machine's thread, which may have to make
 	 * the state it starts from first. */
 	if (!m->warm && launch_emulator(m, COLD) != 0)
@@ -4402,6 +4452,9 @@ static const hull_cap_entry entries[] = {
 	  "a WAV file, 16-bit and mono or stereo, from its beginning at each recording and played "
 	  "round: given by Android's audio policy to every app that records, in place of the sound "
 	  "card's input, whose route an app sees as a remote submix", NULL },
+	{ "mobile.camera.path", HULL_SUP_NATIVE,
+	  "an image, or a video played round, as both cameras' frames: the emulator's imagefile: "
+	  "and videofile:", NULL },
 	{ "mobile.speaker.path", HULL_SUP_NATIVE,
 	  "a WAV file of what the phone played, 44.1 kHz stereo, silence while it plays nothing left "
 	  "out", NULL },
@@ -4521,6 +4574,8 @@ static const hull_cap_entry cuttlefish_entries[] = {
 	{ "mobile.microphone.path", HULL_SUP_EMULATED,
 	  "as the android-emulator engine's: given by Android's audio policy in place of its sound "
 	  "card's input", NULL },
+	{ "mobile.camera.path", HULL_SUP_REJECTED,
+	  "not yet: the android-emulator engine's phones see a file", NULL },
 	{ "volumes",            HULL_SUP_EMULATED,
 	  "copies, not shares: pushed into the phone once it has booted, a rw volume's guest "
 	  "pulled back over its host when the command ends; nothing deleted in either", NULL },
@@ -4622,6 +4677,7 @@ static const hull_cap_entry device_entries[] = {
 	{ "mobile.microphone.silence", HULL_SUP_REJECTED, "the phone hears the room it is in", NULL },
 	{ "mobile.microphone.tone", HULL_SUP_REJECTED, "the phone hears the room it is in", NULL },
 	{ "mobile.microphone.path", HULL_SUP_REJECTED, "the phone hears the room it is in", NULL },
+	{ "mobile.camera.path", HULL_SUP_REJECTED, "the phone sees what is before it", NULL },
 	{ "memory",             HULL_SUP_REJECTED, "the phone has the memory it has", NULL },
 	{ "cpus",               HULL_SUP_REJECTED, "the phone has the cores it has", NULL },
 	{ "volumes",            HULL_SUP_EMULATED,

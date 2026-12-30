@@ -849,13 +849,15 @@ exit status the run's end.
   2268))` beside an inner screen of 1768 by 2208 makes it a phone that
   folds like a Galaxy Z Fold: `hull exec ID -- emu fold`, `emu unfold`.
 - `(tuning (mobile (speaker "./played.wav")))` keeps what it plays. What
-  an app hears is a file of yours:
+  an app hears and sees is a file of yours:
 
   | Key | An app that uses it gets |
   |---|---|
   | `(microphone "./heard.wav")` | the file, from its beginning at each recording, played round; 16-bit PCM, mono or stereo, 8 to 48 kHz |
   | `(microphone tone)` | a steady tone |
-  | neither | silence |
+  | `(camera "./seen.png")` | the picture, by both cameras |
+  | `(camera "./seen.mp4")` | the video, played round, by both; also `.webm`, `.mkv`, `.mov`, `.avi`, `.3gp` |
+  | neither | silence, and the emulator's own animated room |
 
   On a host whose processors are all busy a recording has gaps in it: a
   test that listens closely needs a phone with processors to itself, and

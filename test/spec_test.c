@@ -440,10 +440,10 @@ static void test_records(void)
 	     " (virtualbox (gui false)) (ns (binfmt true)))"));
 	/* A vm's firmware, SeaBIOS or hal9001's; a pc's has OVMF's too. */
 	OK(M("(tuning (vm (firmware hal9001)) (pc (firmware hal9001)))"));
-	/* What a phone hears is a word or a file. */
+	/* What a phone hears is a word or a file; what it sees, a file. */
 	OK(M("(tuning (mobile (microphone silence)))"));
 	OK(M("(tuning (mobile (microphone tone)))"));
-	OK(M("(tuning (mobile (microphone \"./heard.wav\")))"));
+	OK(M("(tuning (mobile (microphone \"./heard.wav\") (camera \"./seen.png\")))"));
 	NO(M("(tuning (mobile (microphone hum)))"), VALUE, "hum", "machine.tuning.mobile.microphone");
 	NO(M("(tuning (mobile (microphone \"\")))"), VALUE, "\"\"", "machine.tuning.mobile.microphone");
 	NO(M("(tuning (mobile (microphone)))"), SHAPE, "(microphone)", "machine.tuning.mobile.microphone");
@@ -451,6 +451,8 @@ static void test_records(void)
 	   "machine.tuning.mobile.microphone");
 	NO(M("(tuning (mobile (microphone \"tone\")))"), VALUE, "\"tone\"", "machine.tuning.mobile.microphone");
 	OK(M("(tuning (mobile (microphone \"./tone\")))"));
+	NO(M("(tuning (mobile (camera front)))"), SHAPE, "front", "machine.tuning.mobile.camera");
+	NO(M("(tuning (mobile (camera \"\")))"), VALUE, "\"\"", "machine.tuning.mobile.camera");
 	/* A file is this key's alone: another choice still takes no string. */
 	NO(M("(tuning (mobile (gpu \"host\")))"), SHAPE, "\"host\"", "machine.tuning.mobile.gpu");
 	OK(M("(tuning (vm (firmware bios)))"));

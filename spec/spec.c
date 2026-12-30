@@ -1059,6 +1059,8 @@ static const key mobile_keys[] = {
 	{ .name = "speaker", .type = STRING, .value = nonempty },
 	/* What it hears: silence, a tone, or a WAV file. */
 	{ .name = "microphone", .type = CHOICE, .choices = microphone_values, .value = nonempty },
+	/* What its cameras see: an image or a video file. */
+	{ .name = "camera", .type = STRING, .value = nonempty },
 };
 static const schema mobile = TABLE(mobile_keys);
 
