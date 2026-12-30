@@ -2931,6 +2931,17 @@ expect 0 '' "$hull" pause pausing
 # The stop's TERM is heard at once, where a machine left stopped would
 # hear only the KILL its timeout ends in, five seconds on.
 started=$(date +%s)
+# A walk of an air's: its legs, as many as it may have, whatever they are
+# long, and one more refused, not a walk that ends short of it.
+legs=
+for leg in 01 02 03 04 05 06 07 08 09 10 11 12 13 14 15 16; do
+	legs="$legs 100.0$leg 200.0$leg 0.00$leg"
+done
+expect 0 '' "$hull" air walks place pausing 0 0
+expect 0 '' "$hull" air walks move pausing $legs 7 9 0
+sleep 0.5
+expect 0 'pausing.* 7(\.0+)? 9(\.0+)?' "$hull" air walks where pausing
+expect 1 '17 at most' "$hull" air walks move pausing $legs 7 9 0 1 1 0
 expect 0 '' "$hull" stop --timeout 5 pausing
 took=$(($(date +%s) - started))
 cases=$((cases + 1))

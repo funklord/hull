@@ -5722,7 +5722,7 @@ static void handle_air(client *c, uint32_t ch, const hull_sexpr_doc *body)
 	char            machine[64] = "";
 	char            signals[HULL_PLACES_TABLE] = "";
 	char            how[16] = "signal";
-	char            numbers[256] = "";
+	char            numbers[1024] = "";
 	char            why[256];
 	double          a = 0.0, b = 0.0, d = 0.0;
 	int             n;
@@ -5862,7 +5862,8 @@ static void handle_air(client *c, uint32_t ch, const hull_sexpr_doc *body)
 				legs[count++] = v;
 				at = end;
 			}
-			failed = count == 0u || count % 3u != 0u
+			at += strspn(at, " ");
+			failed = count == 0u || count % 3u != 0u || *at != '\0'
 			         ? (snprintf(why, sizeof why, "move is X Y SECONDS, a leg each, 17 at most"), -1)
 			         : hull_places_move(name, machine, legs, count / 3u, monotonic_ms(), why, sizeof why);
 		} else {

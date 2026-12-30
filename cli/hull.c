@@ -11744,7 +11744,7 @@ static int air_command(int argc, char **argv)
 
 	if (argc >= 4 && (strcmp(argv[3], "place") == 0 || strcmp(argv[3], "move") == 0 ||
 	                  strcmp(argv[3], "model") == 0 || strcmp(argv[3], "origin") == 0)) {
-		char        numbers[256];
+		char        numbers[1024];
 		const char *how = argv[3];
 		int         model = strcmp(how, "model") == 0 || strcmp(how, "origin") == 0;
 		double      exponent = 3.0, loss = 40.0, tx = 20.0, shadow = 0.0, fading = 0.0;
@@ -11783,8 +11783,13 @@ static int air_command(int argc, char **argv)
 			size_t at = 0u;
 
 			/* Legs, X Y SECONDS each. */
-			for (int i = 5; i < argc && at + strlen(argv[i]) + 2u < sizeof numbers; i++)
+			for (int i = 5; i < argc; i++) {
+				if (at + strlen(argv[i]) + 2u > sizeof numbers) {
+					fprintf(stderr, "hull: air: a move is 17 legs, each X Y SECONDS, at most\n");
+					return 2;
+				}
 				at += (size_t)snprintf(numbers + at, sizeof numbers - at, "%s%s", at != 0u ? " " : "", argv[i]);
+			}
 		} else {
 			usage(stderr);
 			return 2;
