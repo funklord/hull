@@ -11456,7 +11456,18 @@ static int ssh_config(int remove)
 		if (strncmp(old + at, SSH_BEGIN, len) == 0 && len == strlen(SSH_BEGIN)) {
 			char *close_mark = strstr(old + at, SSH_END);
 
-			at = close_mark != NULL ? (size_t)(close_mark - old) + strlen(SSH_END) : old_len;
+			at = close_mark != NULL ? (size_t)(close_mark - old) + strlen(SSH_END) : at + len;
+			/* Its last line taken out by hand: its own two, and no more, as
+			 * what follows is the user's. */
+			for (unsigned own = 0u; close_mark == NULL && own < 2u && at < old_len; own++) {
+				size_t line = strcspn(old + at, "\n");
+
+				if (own == 0u ? strncmp(old + at, "Host *.hull", line) != 0 || line != 11u :
+				    memmem(old + at, line, "ProxyCommand", 12u) == NULL ||
+				    memmem(old + at, line, "proxy-ssh", 9u) == NULL)
+					break;
+				at += line + (at + line < old_len);
+			}
 			continue;
 		}
 		if (!remove && !placed && opens_block(old + at)) {

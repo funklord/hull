@@ -1361,6 +1361,18 @@ expect 0 '^hull: ssh-config: took Host \*\.hull out of ' env HOME="$root/home" "
 cases=$((cases + 1))
 cmp -s "$root/ssh-config.before" "$root/home/.ssh/config" ||
 	fail "ssh-config --remove did not give back the file as it was" "$(cat "$root/home/.ssh/config")"
+# With the block's last line taken out by hand, only the block's own lines go,
+# and a file that is a link, into a dotfiles tree, stays one.
+{
+	printf '# hull ssh-config: begin -- hull keeps these lines; `hull ssh-config --remove` drops them\n'
+	printf 'Host *.hull\n\tProxyCommand "/old/hull" proxy-ssh %%h\n'
+	cat "$root/ssh-config.before"
+} > "$root/dotfile"
+ln -sf "$root/dotfile" "$root/home/.ssh/config"
+expect 0 '^hull: ssh-config: took Host \*\.hull out of ' env HOME="$root/home" "$hull" ssh-config --remove
+cases=$((cases + 1))
+cmp -s "$root/ssh-config.before" "$root/home/.ssh/config" ||
+	fail "ssh-config --remove took more than its block" "$(cat "$root/home/.ssh/config")"
 expect 1 '^hull: ssh-config: HOME is not set$' env -u HOME "$hull" ssh-config
 
 # A chroot machine's own ports, any of them, since 2026-10-31: dialed on
