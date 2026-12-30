@@ -19,6 +19,12 @@
  * One connection, qemu's, which connects again after a drop: the program
  * listens, takes one, serves it to its end, and takes the next. It ends
  * on SIGTERM, or when the socket's directory goes.
+ *
+ * One thread reads both ends, qemu's and passt's, so it never waits for
+ * either to take what it writes: each has a queue, written as its socket
+ * takes it. The network's drops a whole frame where it has no room, as a
+ * network does. qemu's may lose nothing, so where it is nearly full the
+ * guest's next packets wait unread, and qemu with them.
  */
 
 #define _GNU_SOURCE
@@ -87,8 +93,24 @@ static int at_kind;
 
 /* --- the wire -------------------------------------------------------------- */
 
+#define QUEUE_ROOM  (256u * 1024u)
+
+/* Bytes waiting for a socket to take them. */
+typedef struct {
+	unsigned char bytes[QUEUE_ROOM];
+	size_t        have;
+} queue;
+
+/* The room a guest's packet needs, for its answers, before it is taken:
+ * a control answer of 4 KiB and a word that another waits; and that a
+ * transfer's data needs, the tty's 8 KiB at most, which leaves the first. */
+#define PACKET_ROOM (8u * 1024u)
+#define DATA_ROOM   (PACKET_ROOM + 12u * 1024u)
+
 typedef struct {
 	int           fd;
+	queue         out;          /* what waits for qemu to read it */
+	int           broken;       /* qemu went, or an answer had no room: it ends */
 	int           ids64;        /* both sides said 64-bit ids */
 	uint32_t      caps;         /* what both sides said, ours and the guest's */
 	int           connected;    /* the device told of, after the guest's hello */
@@ -158,6 +180,7 @@ static int           passt_fd = -1;
 static pid_t         passt_pid;
 static unsigned char passt_in[70000];
 static size_t        passt_have;
+static queue         to_network;   /* frames waiting for passt to read them */
 static unsigned char gateway_mac[6] = { 0xff, 0xff, 0xff, 0xff, 0xff, 0xff };
 static const unsigned char bearer_mac[6] = { 0x02, 0x00, 0x00, 0x00, 0x40, 0x02 };
 
@@ -188,36 +211,64 @@ static void say(const char *what, const char *detail)
 	fprintf(stderr, "hull modem: %s%s%s\n", what, detail != NULL ? ": " : "", detail != NULL ? detail : "");
 }
 
-static int write_all(int fd, const unsigned char *bytes, size_t length)
+static size_t room(const queue *q)
 {
-	while (length > 0u) {
-		ssize_t done = write(fd, bytes, length);
+	return sizeof q->bytes - q->have;
+}
 
-		if (done < 0 && errno == EINTR)
+/* `length` bytes behind what waits; the caller has seen to the room. */
+static void enqueue(queue *q, const unsigned char *bytes, size_t length)
+{
+	if (length != 0u)
+		memcpy(q->bytes + q->have, bytes, length);
+	q->have += length;
+}
+
+/* As much of `q` as `fd` takes now: 0, or -1 where its other end is gone. */
+static int drain(int fd, queue *q)
+{
+	size_t sent = 0u;
+
+	while (sent < q->have) {
+		ssize_t n = send(fd, q->bytes + sent, q->have - sent, MSG_DONTWAIT | MSG_NOSIGNAL);
+
+		if (n < 0 && errno == EINTR)
 			continue;
-		if (done <= 0)
+		if (n < 0 && errno != EAGAIN && errno != EWOULDBLOCK)
 			return -1;
-		bytes += done;
-		length -= (size_t)done;
+		if (n <= 0)
+			break;
+		sent += (size_t)n;
 	}
+	memmove(q->bytes, q->bytes + sent, q->have - sent);
+	q->have -= sent;
 	return 0;
 }
 
-/* A packet: its header, the type's own header and data after it. */
+/* A packet: its header, the type's own header and data after it. Queued
+ * for qemu; -1 where there is no room, which ends the session, qemu
+ * having no way to go on without an answer it waits for. */
 static int send_packet(session *l, uint32_t type, uint64_t id, const unsigned char *head, size_t head_length,
                        const unsigned char *data, size_t data_length)
 {
 	unsigned char header[16];
 	size_t        size = l->ids64 && type != REDIR_HELLO ? 16u : 12u;
 
+	if (l->broken)
+		return -1;
+	if (size + head_length + data_length > room(&l->out)) {
+		say("no room for an answer to qemu, 256 KiB waiting for it to read: the device is unplugged", NULL);
+		l->broken = 1;
+		return -1;
+	}
 	put32(header, type);
 	put32(header + 4, (uint32_t)(head_length + data_length));
 	put32(header + 8, (uint32_t)id);
 	if (size == 16u)
 		put32(header + 12, (uint32_t)(id >> 32));
-	if (write_all(l->fd, header, size) != 0 || (head_length != 0u && write_all(l->fd, head, head_length) != 0) ||
-	    (data_length != 0u && write_all(l->fd, data, data_length) != 0))
-		return -1;
+	enqueue(&l->out, header, size);
+	enqueue(&l->out, head, head_length);
+	enqueue(&l->out, data, data_length);
 	return 0;
 }
 
@@ -721,7 +772,7 @@ static void flush_tty(session *l)
 {
 	size_t size = l->caps & 1u << CAP_32BITS_BULK_LENGTH ? 10u : 8u;
 
-	while (l->tty_count != 0u && l->tty_have != 0u) {
+	while (l->tty_count != 0u && l->tty_have != 0u && room(&l->out) >= DATA_ROOM) {
 		unsigned char head[10];
 		size_t        n = l->tty_have < l->tty_wanted[0] ? l->tty_have : l->tty_wanted[0];
 
@@ -1569,13 +1620,54 @@ static int start_passt(void)
 	return 0;
 }
 
+/* The guest's frames that went nowhere, counted, and said at once and then
+ * every ten seconds at most: a guest makes them by the thousand. */
+static void lose_frame(const char *why)
+{
+	static unsigned long long lost;
+	static double             said_at;
+	double                    now = now_seconds();
+
+	lost++;
+	if (said_at != 0.0 && now - said_at < 10.0)
+		return;
+	fprintf(stderr, "hull modem: %llu of the guest's frames to the network dropped since last said: %s\n", lost, why);
+	said_at = now;
+	lost = 0u;
+}
+
+/* Whether the network takes a frame of `length` bytes; where not, it is
+ * lost, before anything is spent on it. */
+static int network_takes(size_t length)
+{
+	if (passt_fd < 0)
+		lose_frame("its passt has ended or never began");
+	else if (4u + length > room(&to_network))
+		lose_frame("256 KiB wait for its passt to read them");
+	else
+		return 1;
+	return 0;
+}
+
 static void to_passt(const unsigned char *frame, size_t length)
 {
 	unsigned char size[4] = { (unsigned char)(length >> 24), (unsigned char)(length >> 16),
 	                          (unsigned char)(length >> 8), (unsigned char)length };
 
-	if (passt_fd < 0 || write_all(passt_fd, size, 4u) != 0 || write_all(passt_fd, frame, length) != 0)
-		say("a datagram could not go to the network", strerror(errno));
+	if (!network_takes(length))
+		return;
+	enqueue(&to_network, size, 4u);
+	enqueue(&to_network, frame, length);
+}
+
+/* The bearer's network has ended: nothing more to it or from it. */
+static void lose_passt(const char *why)
+{
+	say("the bearer's network ended: no data until the modem is started again", why);
+	close(passt_fd);
+	passt_fd = -1;
+	passt_have = 0u;
+	to_network.have = 0u;
 }
 
 /* The guest's NTB16 (NCM 1.0, 3.2): its header, then each NDP16 of
@@ -1599,7 +1691,8 @@ static void ntb_out(const session *l, const unsigned char *ntb, size_t length)
 
 				if (at == 0u || n == 0u)
 					break;
-				if (at + n > length || n > sizeof frame - 14u || (ntb[at] >> 4) != 4u)
+				if (at + n > length || n > sizeof frame - 14u || (ntb[at] >> 4) != 4u ||
+				    !network_takes(14u + n))
 					continue;
 				memcpy(frame, gateway_mac, 6u);
 				memcpy(frame + 6, bearer_mac, 6u);
@@ -1616,7 +1709,7 @@ static void ntb_out(const session *l, const unsigned char *ntb, size_t length)
  * datagram an NTB, to the oldest transfer. */
 static void flush_in(session *l)
 {
-	while (at_kind && l->in_count != 0u && l->held_count != 0u) {
+	while (at_kind && l->in_count != 0u && l->held_count != 0u && room(&l->out) >= DATA_ROOM) {
 		unsigned char head[10];
 		size_t        n = l->held_length[0];
 		size_t        size = l->caps & 1u << CAP_32BITS_BULK_LENGTH ? 10u : 8u;
@@ -1634,7 +1727,7 @@ static void flush_in(session *l)
 		memmove(l->held, l->held + 1, --l->held_count * sizeof l->held[0]);
 		memmove(l->held_length, l->held_length + 1, l->held_count * sizeof l->held_length[0]);
 	}
-	while (!at_kind && l->in_count != 0u && l->held_count != 0u) {
+	while (!at_kind && l->in_count != 0u && l->held_count != 0u && room(&l->out) >= DATA_ROOM) {
 		unsigned char ntb[1700];
 		unsigned char head[10];
 		size_t        n = l->held_length[0];
@@ -1717,9 +1810,7 @@ static void read_passt(session *l)
 	size_t  at = 0u;
 
 	if (got <= 0) {
-		say("the bearer's network ended", got < 0 ? strerror(errno) : NULL);
-		close(passt_fd);
-		passt_fd = -1;
+		lose_passt(got < 0 ? strerror(errno) : NULL);
 		return;
 	}
 	passt_have += (size_t)got;
@@ -1740,6 +1831,44 @@ static void read_passt(session *l)
 	passt_have -= at;
 }
 
+/* The packets read from qemu whole, each answered, while there is room for
+ * the answers. 0, or -1 at one the device cannot take. */
+static int take_packets(session *l)
+{
+	size_t at = 0u;
+
+	while (room(&l->out) >= PACKET_ROOM) {
+		/* The hello always has a 32-bit id; after it, as agreed. */
+		size_t   header = l->ids64 ? 16u : 12u;
+		uint32_t type;
+		uint32_t length;
+		uint64_t id;
+
+		if (l->have - at < 12u)
+			break;
+		type = get32(l->in + at);
+		if (type == REDIR_HELLO)
+			header = 12u;
+		if (l->have - at < header)
+			break;
+		length = get32(l->in + at + 4);
+		id = get32(l->in + at + 8);
+		if (header == 16u)
+			id |= (uint64_t)get32(l->in + at + 12) << 32;
+		if (length > sizeof l->in - header) {
+			say("a packet too big for the device", NULL);
+			return -1;
+		}
+		if (l->have - at < header + length)
+			break;
+		packet(l, type, id, l->in + at + header, length);
+		at += header + length;
+	}
+	memmove(l->in, l->in + at, l->have - at);
+	l->have -= at;
+	return 0;
+}
+
 /* A session with qemu, to its end. */
 static void serve(int fd)
 {
@@ -1751,22 +1880,40 @@ static void serve(int fd)
 	l.link_told = -1;
 	l.radio_on = at_kind;               /* an AT module comes up registered, */
 	l.attached = at_kind;               /* and on LTE attached by registering */
-	if (greet(&l) != 0) {
-		say("qemu went before it was greeted", strerror(errno));
-		return;
-	}
+	(void)greet(&l);
 	for (;;) {
-		struct pollfd ready[2] = { { fd, POLLIN, 0 }, { passt_fd, POLLIN, 0 } };
-		ssize_t       got;
-		size_t        at = 0u;
+		struct pollfd ready[2] = { { fd, 0, 0 }, { passt_fd, POLLIN, 0 } };
+		int           timeout = -1;
 
-		int timeout = -1;
-
-		if (l.drop_at != 0.0) {
+		/* What waited for room first, then the guest's next packets. */
+		flush_tty(&l);
+		flush_in(&l);
+		if (take_packets(&l) != 0 || l.broken)
+			return;
+		if (drain(fd, &l.out) != 0) {
+			say("qemu went with answers waiting for it", strerror(errno));
+			return;
+		}
+		if (passt_fd >= 0 && drain(passt_fd, &to_network) != 0)
+			lose_passt(strerror(errno));
+		/* With nothing left for qemu to read, what waited for room goes
+		 * on now; else as qemu reads. */
+		if (l.out.have != 0u)
+			ready[0].events |= POLLOUT;
+		else if (l.tty_count != 0u && l.tty_have != 0u)
+			timeout = 0;
+		else if (l.in_count != 0u && l.held_count != 0u)
+			timeout = 0;
+		if (room(&l.out) >= PACKET_ROOM && l.have < sizeof l.in)
+			ready[0].events |= POLLIN;
+		if (l.drop_at != 0.0 && timeout != 0) {
 			double wait = l.drop_at - now_seconds();
 
 			timeout = wait <= 0.0 ? 0 : (int)(wait * 1000.0) + 1;
 		}
+		ready[1].fd = passt_fd;
+		if (to_network.have != 0u)
+			ready[1].events |= POLLOUT;
 		if (poll(ready, passt_fd >= 0 ? 2u : 1u, timeout) < 0) {
 			if (errno == EINTR)
 				continue;
@@ -1774,45 +1921,16 @@ static void serve(int fd)
 		}
 		if (l.drop_at != 0.0 && now_seconds() >= l.drop_at)
 			network_drop(&l);
-		if (passt_fd >= 0 && ready[1].revents != 0)
+		if (passt_fd >= 0 && (ready[1].revents & (POLLIN | POLLHUP | POLLERR)))
 			read_passt(&l);
-		if (ready[0].revents == 0)
-			continue;
-		got = read(fd, l.in + l.have, sizeof l.in - l.have);
-		if (got < 0 && errno == EINTR)
-			continue;
-		if (got <= 0)
-			return;
-		l.have += (size_t)got;
-		for (;;) {
-			/* The hello always has a 32-bit id; after it, as agreed. */
-			size_t   header = l.ids64 ? 16u : 12u;
-			uint32_t type;
-			uint32_t length;
-			uint64_t id;
+		if (ready[0].revents & (POLLIN | POLLHUP | POLLERR) && l.have < sizeof l.in) {
+			ssize_t got = recv(fd, l.in + l.have, sizeof l.in - l.have, MSG_DONTWAIT);
 
-			if (l.have - at < 12u)
-				break;
-			type = get32(l.in + at);
-			if (type == REDIR_HELLO)
-				header = 12u;
-			if (l.have - at < header)
-				break;
-			length = get32(l.in + at + 4);
-			id = get32(l.in + at + 8);
-			if (header == 16u)
-				id |= (uint64_t)get32(l.in + at + 12) << 32;
-			if (length > sizeof l.in - header) {
-				say("a packet too big for the device", NULL);
+			if (got == 0 || (got < 0 && errno != EINTR && errno != EAGAIN && errno != EWOULDBLOCK))
 				return;
-			}
-			if (l.have - at < header + length)
-				break;
-			packet(&l, type, id, l.in + at + header, length);
-			at += header + length;
+			if (got > 0)
+				l.have += (size_t)got;
 		}
-		memmove(l.in, l.in + at, l.have - at);
-		l.have -= at;
 	}
 }
 
