@@ -82,6 +82,8 @@
  *   pid         its pid
  *   procs       how many processes /proc lists, a kernel's own threads
  *               left out, or -1 without one
+ *   chatter N   leave a grandchild writing to stdout without a pause for N
+ *               seconds, and go on at once
  *   orphan      leave a grandchild to the machine's init, which ends a
  *               second later, and wait two for the init to reap it
  *   exit N      exit with N           die         end by SIGTERM
@@ -1949,6 +1951,22 @@ int main(int argc, char **argv)
 			printf("procs=%d\n", proc != NULL ? count : -1);
 			if (proc != NULL)
 				closedir(proc);
+		} else if (strcmp(step, "chatter") == 0) {
+			fflush(stdout);
+			if (fork() == 0) {
+				static char lines[65536];
+
+				for (size_t at = 0u; at < sizeof lines; at++)
+					lines[at] = at % 64u == 63u ? '\n' : '-';
+				/* A long pipe, so that its reader does not find it empty
+				 * while a loaded host keeps this from running. */
+				fcntl(1, F_SETPIPE_SZ, 1 << 20);
+				alarm((unsigned)atoi(arg));
+				while (write(1, lines, sizeof lines) > 0)
+					;
+				_exit(0);
+			}
+			i++;
 		} else if (strcmp(step, "orphan") == 0) {
 			pid_t child = fork();
 

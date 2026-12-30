@@ -1828,6 +1828,7 @@ test: $(TEST_BINS) $(HULL) $(AGENT_BIN) $(PROBE) $(ARM64_PROBE) $(NSS_LIB) $(ROO
 	BUILD_DIR='$(BUILD_DIR)' sh test/root_test.sh '$(HULL)' '$(ROOT_BIN)'
 	BUILD_DIR='$(BUILD_DIR)' sh test/store_test.sh '$(HULL)' '$(SITUC)'
 	BUILD_DIR='$(BUILD_DIR)' sh test/store_fault_test.sh '$(HULL)'
+	BUILD_DIR='$(BUILD_DIR)' sh test/chroot_fault_test.sh '$(HULL)' '$(PROBE)'
 	BUILD_DIR='$(BUILD_DIR)' sh test/pull_test.sh '$(HULL)' '$(PROBE)' '$(SITUC)'
 	BUILD_DIR='$(BUILD_DIR)' sh test/build_test.sh '$(HULL)' '$(PROBE)' '$(SITUC)'
 	$(PYTHON) tool/test_style_gate.py
@@ -2212,6 +2213,8 @@ sanitize-run: $(filter-out $(BUILD_DIR)/test/tree_tar,$(TEST_BINS)) $(HULL)
 	ASAN_OPTIONS=detect_leaks=1 BUILD_DIR='$(BUILD_DIR)' $(BUILD_DIR)/test/iso_test
 	ASAN_OPTIONS=detect_leaks=0 BUILD_DIR='$(BUILD_DIR)' sh test/store_test.sh '$(HULL)' '$(SITUC)'
 	ASAN_OPTIONS=detect_leaks=0 BUILD_DIR='$(BUILD_DIR)' sh test/store_fault_test.sh '$(HULL)'
+	ASAN_OPTIONS=detect_leaks=0 BUILD_DIR='$(BUILD_DIR)' sh test/chroot_fault_test.sh '$(HULL)' \
+		'$(SANITIZE_PROBE)'
 	ASAN_OPTIONS=detect_leaks=0 BUILD_DIR='$(BUILD_DIR)' sh test/media_test.sh '$(HULL)' \
 		'$(SANITIZE_PROBE)'
 	ASAN_OPTIONS=detect_leaks=0 BUILD_DIR='$(BUILD_DIR)' sh test/pull_test.sh '$(HULL)' \

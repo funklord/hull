@@ -2162,6 +2162,10 @@ static void export_tree(int conn, int *status, pid_t workload)
 	export_fd = -1;
 }
 
+/* What a workload left running may go on writing once it has ended, where
+ * it never pauses: until 2026-12-31 for ever, the end never said. */
+#define ORPHAN_GRACE_MS 1000
+
 static void relay(int conn, int listener, int out, int err, pid_t workload)
 {
 	uint8_t buffer[16384];
@@ -2169,6 +2173,8 @@ static void relay(int conn, int listener, int out, int err, pid_t workload)
 	size_t  heard = 0u;
 	int     status = 0;
 	int     ended = 0;
+	int     left[2] = { 0, 0 };   /* what its pipes held as it ended */
+	struct timespec end = { 0, 0 };
 	sigset_t held;
 	sigset_t waiting;
 
@@ -2190,11 +2196,25 @@ static void relay(int conn, int listener, int out, int err, pid_t workload)
 			if (reaped == workload) {
 				status = s;
 				ended = 1;
+				clock_gettime(CLOCK_MONOTONIC, &end);
+				if (out < 0 || ioctl(out, FIONREAD, &left[0]) != 0)
+					left[0] = 0;
+				if (err < 0 || ioctl(err, FIONREAD, &left[1]) != 0)
+					left[1] = 0;
 			}
 		/* Ended, and its pipes drained or held open only by an orphan,
-		 * which the namespace's end takes: the end is said. */
+		 * which the namespace's end takes: the end is said. An orphan that
+		 * never stops writing is given ORPHAN_GRACE_MS, and what the
+		 * workload itself had written is passed on first. */
 		if (ended) {
-			int idle = poll(fds, 2u, 0) == 0 || (out < 0 && err < 0);
+			struct timespec now;
+			int             idle;
+
+			clock_gettime(CLOCK_MONOTONIC, &now);
+			idle = poll(fds, 2u, 0) == 0 || (out < 0 && err < 0) ||
+			       (left[0] <= 0 && left[1] <= 0 &&
+			        (now.tv_sec - end.tv_sec) * 1000 + (now.tv_nsec - end.tv_nsec) / 1000000 >=
+			        ORPHAN_GRACE_MS);
 
 			if (idle)
 				export_tree(conn, &status, workload);
@@ -2226,8 +2246,10 @@ static void relay(int conn, int listener, int out, int err, pid_t workload)
 			if (n <= 0) {
 				close(*fd);
 				*fd = -1;
+				left[which - 1] = 0;
 				continue;
 			}
+			left[which - 1] -= left[which - 1] > 0 ? (int)n : 0;
 			if (conn >= 0 && send_frame(conn, 'd', which, buffer, (size_t)n, workload) != 0) {
 				close(conn);
 				conn = -1;
