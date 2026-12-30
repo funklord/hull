@@ -458,6 +458,39 @@ static void slow_qemu(void)
 	unplug();
 }
 
+/* What the modem says of a bearer up when the radio, or the attach, goes:
+ * detached and the bearer down, each indicated, and so when asked. */
+static void radio_off(int by_radio)
+{
+	unsigned char off[4] = { 0 }, activate[60] = { 0 }, m[4096];
+	unsigned      down = 0u, detached = 0u;
+	char          detail[80];
+
+	if (plug("mbim", "counts") != 0) {
+		check("an MBIM modem", 0, "did not greet");
+		unplug();
+		return;
+	}
+	mbim_up();
+	(void)mbim(12u, 0, activate, sizeof activate);
+	check("a bearer up", mbim_next(m, sizeof m) >= 84u && get32(m + 48 + 4) == 1u, "not activated");
+	off[0] = by_radio ? 0 : 1;          /* RADIO_STATE's off, PACKET_SERVICE's detach */
+	(void)mbim(by_radio ? 3u : 10u, 1, off, sizeof off);
+	while (mbim_next(m, sizeof m) != 0u) {
+		if (get32(m) != 0x80000007u)
+			continue;                   /* the answer, not an indication */
+		down += get32(m + 36) == 12u && get32(m + 44 + 4) == 3u;
+		detached += get32(m + 36) == 10u && get32(m + 44 + 4) == 4u;
+	}
+	snprintf(detail, sizeof detail, "the bearer's end indicated %u times, the detach %u", down, detached);
+	check(by_radio ? "the radio off" : "detached", down == 1u && detached == 1u, detail);
+	(void)mbim(12u, 0, activate, sizeof activate);
+	check("the bearer then", mbim_next(m, sizeof m) >= 84u && get32(m + 48 + 4) == 3u, "still activated");
+	(void)mbim(10u, 0, NULL, 0u);
+	check("the packet service then", mbim_next(m, sizeof m) >= 76u && get32(m + 48 + 4) == 4u, "still attached");
+	unplug();
+}
+
 /* One transfer block naming one datagram of 1,500 bytes 15,000 times, 22
  * MB of frames for 62 KB of the guest's: what is queued is sent, the rest
  * dropped, and a request after it is answered. */
@@ -527,6 +560,8 @@ int main(int argc, char **argv)
 	long_frame();
 	slow_qemu();
 	greedy_block();
+	radio_off(1);
+	radio_off(0);
 	{
 		static const char *const left[] = { "passt", "frames", "usb.sock" };
 

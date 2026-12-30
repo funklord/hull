@@ -483,6 +483,53 @@ static void respond(session *l, const unsigned char *message, size_t length)
 	l->waiting++;
 }
 
+/* A state told unasked, as a module tells one: MBIM_INDICATE_STATUS_MSG,
+ * transaction 0, with the CID's buffer. */
+static void indicate(session *l, uint32_t cid, const unsigned char *body, size_t length)
+{
+	unsigned char m[4096];
+
+	put32(m, 0x80000007u);
+	put32(m + 4, (uint32_t)(44u + length));
+	put32(m + 8, 0u);
+	put32(m + 12, 1u);                  /* one fragment */
+	put32(m + 16, 0u);
+	memcpy(m + 20, basic_connect, 16u);
+	put32(m + 36, cid);
+	put32(m + 40, (uint32_t)length);
+	memcpy(m + 44, body, length);
+	respond(l, m, 44u + length);
+}
+
+/* PACKET_SERVICE's buffer: attached or not. */
+static void packet_service(const session *l, info *b)
+{
+	info_begin(b, 28u);
+	put32(b->bytes + 4, l->attached ? 2u : 4u);  /* attached, or detached */
+	put32(b->bytes + 8, l->attached ? 0x20u : 0u);
+	put32(b->bytes + 12, 50000000u);             /* 50 Mbit/s up */
+	put32(b->bytes + 20, 150000000u);            /* 150 down */
+}
+
+/* The bearer down though no CONNECT asked for it: CONNECT indicated,
+ * deactivated, by 3GPP's `cause`, 0 where the host's own act did it. */
+static void lose_bearer(session *l, uint32_t cause)
+{
+	info b;
+
+	if (!l->active)
+		return;
+	l->active = 0;
+	l->drop_at = 0.0;
+	l->held_count = 0u;
+	info_begin(&b, 36u);
+	put32(b.bytes + 4, 3u);             /* deactivated */
+	put32(b.bytes + 12, 1u);            /* IPv4 */
+	memcpy(b.bytes + 16, context_internet, 16u);
+	put32(b.bytes + 32, cause);
+	indicate(l, CID_CONNECT, b.bytes, b.length);
+}
+
 static void done(session *l, uint32_t transaction, uint32_t cid, uint32_t status, const info *b)
 {
 	unsigned char m[4096];
@@ -500,17 +547,9 @@ static void done(session *l, uint32_t transaction, uint32_t cid, uint32_t status
 	if (body != 0u)
 		memcpy(m + 48, b->bytes, body);
 	respond(l, m, 48u + body);
-	/* A state a set changed is told as a module tells it, unasked too:
-	 * MBIM_INDICATE_STATUS_MSG, transaction 0, the same CID and buffer. */
-	if (l->changed && status == MBIM_STATUS_SUCCESS) {
-		put32(m, 0x80000007u);
-		put32(m + 4, (uint32_t)(44u + body));
-		put32(m + 8, 0u);
-		put32(m + 40, (uint32_t)body);
-		if (body != 0u)
-			memmove(m + 44, m + 48, body);
-		respond(l, m, 44u + body);
-	}
+	/* A state a set changed is indicated too, with the same buffer. */
+	if (l->changed && status == MBIM_STATUS_SUCCESS)
+		indicate(l, cid, m + 48, body);
 	l->changed = 0;
 }
 
@@ -562,6 +601,14 @@ static void basic(session *l, uint32_t transaction, uint32_t cid, int set, const
 		put32(b.bytes, 1u);             /* the hardware switch on */
 		put32(b.bytes + 4, l->radio_on ? 1u : 0u);
 		done(l, transaction, cid, MBIM_STATUS_SUCCESS, &b);
+		/* No radio, no network: detached, and the bearer with it. */
+		if (!l->radio_on && l->attached) {
+			say("the radio is off: detached, and any bearer down", NULL);
+			lose_bearer(l, 0u);
+			l->attached = 0;
+			packet_service(l, &b);
+			indicate(l, CID_PACKET_SERVICE, b.bytes, b.length);
+		}
 		return;
 	case CID_PIN:
 		info_begin(&b, 12u);
@@ -599,13 +646,11 @@ static void basic(session *l, uint32_t transaction, uint32_t cid, int set, const
 			l->changed = attached != l->attached;
 			l->attached = attached;
 		}
-		info_begin(&b, 28u);
-		put32(b.bytes + 4, l->attached ? 2u : 4u);  /* attached, or detached */
-		put32(b.bytes + 8, l->attached ? 0x20u : 0u);
-		put32(b.bytes + 12, 50000000u);             /* 50 Mbit/s up */
-		put32(b.bytes + 20, 150000000u);            /* 150 down */
+		packet_service(l, &b);
 		done(l, transaction, cid, set && !l->attached && in_length >= 4u && get32(in) == 0u ?
 		     MBIM_STATUS_FAILURE : MBIM_STATUS_SUCCESS, &b);
+		if (!l->attached)
+			lose_bearer(l, 0u);         /* a bearer needs the attach */
 		return;
 	case CID_SIGNAL_STATE:
 		info_begin(&b, 20u);
@@ -1187,9 +1232,9 @@ static void network_drop(session *l)
 	l->drop_at = 0.0;
 	if (!l->active)
 		return;
-	l->active = 0;
 	say("the network took the bearer on APN \"drop\" down", "cause 36, regular deactivation");
 	if (at_kind) {
+		l->active = 0;
 		snprintf(l->cause, sizeof l->cause, "Regular deactivation");
 		tell_link(l);
 		if (l->cgerep) {
@@ -1198,25 +1243,8 @@ static void network_drop(session *l)
 		}
 		return;
 	}
-	{
-		unsigned char m[4096];
-
-		put32(m, 0x80000007u);              /* MBIM_INDICATE_STATUS_MSG */
-		put32(m + 4, 44u + 36u);
-		put32(m + 8, 0u);
-		put32(m + 12, 1u);
-		put32(m + 16, 0u);
-		memcpy(m + 20, basic_connect, 16u);
-		put32(m + 36, CID_CONNECT);
-		put32(m + 40, 36u);
-		memset(m + 44, 0, 36u);
-		put32(m + 44 + 4, 3u);              /* deactivated */
-		put32(m + 44 + 12, 1u);             /* IPv4 */
-		memcpy(m + 44 + 16, context_internet, 16u);
-		put32(m + 44 + 32, 36u);
-		respond(l, m, 44u + 36u);
-		notify(l);
-	}
+	lose_bearer(l, 36u);
+	notify(l);
 }
 
 static void control(session *l, uint64_t id, const unsigned char *head, const unsigned char *data, size_t data_length)
