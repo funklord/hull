@@ -239,7 +239,7 @@ check "the window runs its frames and ends" "$out" '^status 0$'
 check "its screenshot is the screen's size" "$(head -c 15 "$dir/shot.ppm" | tr '\n' ' ')" '^P6 560 384 255 '
 
 SDL_VIDEODRIVER=dummy SDL_AUDIODRIVER=dummy timeout 120 "$abs_apple2" --roms "$abs_roms" --window \
-	--frames 900 --disk1 "$abs_disk" --control "$dir/control.sock" --view "$dir/view.sock" \
+	--frames 3000 --disk1 "$abs_disk" --control "$dir/control.sock" --view "$dir/view.sock" \
 	--sound "$dir/sound.sock" >/dev/null 2>&1 &
 window=$!
 out=$(timeout 60 python3 - "$dir" <<'EOF'
@@ -249,7 +249,6 @@ for _ in range(200):
 	if all(os.path.exists(f"{d}/{n}.sock") for n in ("control", "view", "sound")):
 		break
 	time.sleep(0.05)
-time.sleep(2.5)                      # the disk boots
 
 def ask(s, line):
 	s.sendall(line.encode() + b"\n")
@@ -260,6 +259,18 @@ def ask(s, line):
 
 c = socket.socket(socket.AF_UNIX)
 c.connect(f"{d}/control.sock")
+
+# Asked until it is so, 12 s at most and not a set time: on a busy host the
+# disk took longer to boot than 2.5 s, and a key half a second to show.
+def wait_text(there):
+	end = time.monotonic() + 12
+	while True:
+		text = ask(c, "(text)")
+		if there in text or time.monotonic() > end:
+			return text
+		time.sleep(0.05)
+
+wait_text('"HULL BOOT')
 print(ask(c, '(type "hi")'))
 v = socket.socket(socket.AF_UNIX)
 v.connect(f"{d}/view.sock")
@@ -274,8 +285,7 @@ while len(frame) < 8 + 560 * 384 * 3:
 print("number", int.from_bytes(frame[:8], "little"))
 frame = frame[8:]
 print("frame", len(frame), "lit", sum(1 for i in range(0, len(frame), 3) if frame[i] > 128))
-time.sleep(0.5)
-print(ask(c, "(text)").split('" "')[1])
+print(wait_text('" "hi!').split('" "')[1])
 s = socket.socket(socket.AF_UNIX)
 s.connect(f"{d}/sound.sock")
 line = b""
@@ -296,7 +306,7 @@ check "the sockets are gone when it ends" "$(ls "$dir"/*.sock 2>/dev/null | wc -
 
 # A viewer holds the joystick by a byte from $80, and lets go by leaving.
 SDL_VIDEODRIVER=dummy SDL_AUDIODRIVER=dummy timeout 120 "$abs_apple2" --roms "$abs_roms" --window \
-	--frames 900 --disk1 "$abs_stick" --control "$dir/control.sock" --view "$dir/view.sock" \
+	--frames 3000 --disk1 "$abs_stick" --control "$dir/control.sock" --view "$dir/view.sock" \
 	>/dev/null 2>&1 &
 window=$!
 out=$(timeout 60 python3 - "$dir" <<'EOF'
@@ -306,7 +316,6 @@ for _ in range(200):
 	if all(os.path.exists(f"{d}/{n}.sock") for n in ("control", "view")):
 		break
 	time.sleep(0.05)
-time.sleep(2.5)                      # the disk boots
 
 def ask(line):
 	c = socket.socket(socket.AF_UNIX)
@@ -318,14 +327,23 @@ def ask(line):
 	c.close()
 	return reply.decode().strip()
 
+# The disk's program keeps the button's byte: until it says `value`, 12 s
+# at most, the disk still booting before the first.
+def wait_button(value):
+	end = time.monotonic() + 12
+	while True:
+		said = ask("(memory 768 1)")
+		if said == f'(memory "{value}")' or time.monotonic() > end:
+			return said
+		time.sleep(0.05)
+
+wait_button("00")
 v = socket.socket(socket.AF_UNIX)
 v.connect(f"{d}/view.sock")
 v.sendall(b"\x81")                   # button 0, held
-time.sleep(0.5)
-print("held", ask("(memory 768 1)"))
+print("held", wait_button("80"))
 v.close()
-time.sleep(0.5)
-print("gone", ask("(memory 768 1)"))
+print("gone", wait_button("00"))
 EOF
 )
 kill "$window" 2>/dev/null
