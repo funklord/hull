@@ -167,6 +167,26 @@ void snapshots_dialog::selected_changed()
 	delete_button->setEnabled(any && busy == nullptr);
 }
 
+void snapshots_dialog::done(int result)
+{
+	if (busy == nullptr) {
+		QDialog::done(result);
+		return;
+	}
+	if (!closing)
+		log->appendPlainText(tr("Closes once this has ended: the disks are being written."));
+	closing = true;
+}
+
+/* The command's end, and the window's where it was asked for meanwhile. */
+void snapshots_dialog::ended()
+{
+	busy->deleteLater();
+	busy = nullptr;
+	if (closing)
+		QDialog::done(QDialog::Rejected);
+}
+
 /* One `hull snapshot` command, its output in the log, the list read
  * again at its end. One at a time: each writes every disk. */
 void snapshots_dialog::run(const QStringList &arguments)
@@ -195,16 +215,15 @@ void snapshots_dialog::run(const QStringList &arguments)
 			log->insertPlainText(said);
 		else
 			log->appendPlainText(said);
-		busy->deleteLater();
-		busy = nullptr;
-		reload();
+		ended();
+		if (!closing)
+			reload();
 	});
 	connect(busy, &QProcess::errorOccurred, this, [this](QProcess::ProcessError error) {
 		if (error != QProcess::FailedToStart)
 			return;
 		log->appendPlainText(busy->errorString());
-		busy->deleteLater();
-		busy = nullptr;
+		ended();
 		selected_changed();
 	});
 	busy->start(hull, arguments);

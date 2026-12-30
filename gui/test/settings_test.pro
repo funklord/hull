@@ -19,9 +19,11 @@ QMAKE_LFLAGS += -Wl,--gc-sections
 INCLUDEPATH += $$PWD/../src $$PWD/../../spec $$PWD/../../sexpr
 
 SOURCES += settings_test.cpp ../src/settings_dialog.cpp ../src/runs_dialog.cpp ../src/parts_dialog.cpp ../src/machine_list.cpp ../src/game_browser.cpp \
-           ../src/game_info.cpp ../src/icons.cpp ../src/boards.cpp ../src/power_dialog.cpp
+           ../src/game_info.cpp ../src/icons.cpp ../src/boards.cpp ../src/power_dialog.cpp \
+           ../src/snapshots_dialog.cpp ../src/new_machine_dialog.cpp ../src/vnc_view.cpp ../src/phone_view.cpp
 HEADERS += ../src/settings_dialog.h ../src/runs_dialog.h ../src/parts_dialog.h ../src/machine_list.h ../src/game_browser.h ../src/game_info.h \
-           ../src/icons.h ../src/boards.h ../src/power_dialog.h
+           ../src/icons.h ../src/boards.h ../src/power_dialog.h \
+           ../src/snapshots_dialog.h ../src/new_machine_dialog.h ../src/vnc_view.h ../src/phone_view.h ../src/raster_base.h
 # qtkit, as gui.pro has it: the search keys, the tabs and the icons.
 include($$PWD/../../qtkit/qtkit.pri)
 # The boards are the spec's (boards.h), read from hull's own library.

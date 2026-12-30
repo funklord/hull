@@ -28,8 +28,12 @@ public:
 	snapshots_dialog(const QString &hull_program, const QString &file, const QString &title,
 	                 const QString &running = QString(), bool played = false,
 	                 QWidget *parent = nullptr);
+	/* Held while a command runs, and done as it ends: closed under a
+	 * restore, the window would end it between two disks. */
+	void done(int result) override;
 
 private:
+	void ended();
 	void reload();
 	void run(const QStringList &arguments);
 	void selected_changed();
@@ -44,6 +48,7 @@ private:
 	QPushButton    *restore_button;
 	QPushButton    *delete_button;
 	QProcess       *busy = nullptr;
+	bool            closing = false;  /* asked to close while busy */
 };
 
 #endif

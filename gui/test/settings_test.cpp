@@ -6,9 +6,13 @@
 
 #include "boards.h"
 #include "power_dialog.h"
+#include "machine_list.h"
+#include "new_machine_dialog.h"
 #include "parts_dialog.h"
 #include "runs_dialog.h"
 #include "settings_dialog.h"
+#include "snapshots_dialog.h"
+#include "vnc_view.h"
 
 #include <QApplication>
 #include <QComboBox>
@@ -18,9 +22,11 @@
 #include <QElapsedTimer>
 #include <QFile>
 #include <QInputDialog>
+#include <QKeyEvent>
 #include <QLabel>
 #include <QLineEdit>
 #include <QListWidget>
+#include <QMessageBox>
 #include <QPushButton>
 #include <QRegularExpression>
 #include <QProcess>
@@ -31,7 +37,12 @@
 #include <QTimer>
 #include <QTreeWidget>
 
+#include <arpa/inet.h>
 #include <cstdio>
+#include <cstring>
+#include <netinet/in.h>
+#include <sys/socket.h>
+#include <unistd.h>
 
 static int cases;
 static int failures;
@@ -983,6 +994,42 @@ int main(int argc, char **argv)
 		      "a display's picture drawn a pixel to four",
 		      QStringLiteral("%1x%2").arg(drawn.width()).arg(drawn.height()));
 		check(dialog.findChildren<QDoubleSpinBox *>().isEmpty(), "a display has no measures");
+	}
+
+	/* Snapshots closed while `hull snapshot` is at the machine's disks: a
+	 * restore ended between two of them leaves one disk as it was at the
+	 * snapshot and the other as it is now. */
+	{
+		const QString fake = dir + QStringLiteral("/fake-snapshot");
+		const QString restored = dir + QStringLiteral("/both-restored");
+		QFile         script(fake);
+
+		script.open(QIODevice::WriteOnly);
+		script.write(QStringLiteral("#!/bin/sh\n"
+		                            "[ \"$2\" = ls ] && { printf 'before\\t2026-01-01 10:00\\n'; exit 0; }\n"
+		                            "sleep 1.5\n"
+		                            ": > '%1'\n").arg(restored).toUtf8());
+		script.close();
+		script.setPermissions(QFile::ReadOwner | QFile::WriteOwner | QFile::ExeOwner);
+		{
+			snapshots_dialog dialog(fake, dir + QStringLiteral("/two-disks.conf"), QStringLiteral("two"));
+			QElapsedTimer    waited;
+
+			QTimer::singleShot(200, &dialog, [] {
+				if (auto *asked = qobject_cast<QMessageBox *>(QApplication::activeModalWidget()))
+					asked->button(QMessageBox::Yes)->click();
+			});
+			dialog.show();
+			for (QPushButton *b : dialog.findChildren<QPushButton *>())
+				if (b->text() == QStringLiteral("&Restore"))
+					b->click();
+			QTimer::singleShot(300, &dialog, [&dialog] { dialog.reject(); });
+			waited.start();
+			while (dialog.isVisible() && waited.elapsed() < 15000)
+				QApplication::processEvents(QEventLoop::AllEvents, 50);
+			check(!dialog.isVisible(), "Snapshots closes, once its command has ended");
+		}
+		check(QFile::exists(restored), "a restore is not ended half way by closing the window on it");
 	}
 
 	std::printf("settings_test: %d cases, %d failed\n", cases, failures);
