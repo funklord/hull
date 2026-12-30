@@ -36,28 +36,93 @@ typedef struct dir_mode {
 	mode_t mode;
 } dir_mode;
 
+/* Paths found by their text, each with a number, its place in an array: a
+ * layer may hold a hundred thousand, and one looked for by walking them
+ * all is a walk for each. The text is the caller's, and outlives this. */
+typedef struct path_slot {
+	const char *path;   /* NULL for an empty slot */
+	size_t      at;
+} path_slot;
+
+typedef struct path_index {
+	path_slot *slots;
+	size_t     cap;     /* a power of two, or 0 */
+	size_t     count;
+} path_index;
+
+static path_slot *slot_of(const path_index *x, const char *path, size_t length)
+{
+	uint64_t h = 1469598103934665603ull;
+
+	for (size_t i = 0u; i < length; i++)
+		h = (h ^ (uint8_t)path[i]) * 1099511628211ull;
+	for (size_t i = (size_t)(h ^ h >> 32) & (x->cap - 1u);; i = (i + 1u) & (x->cap - 1u)) {
+		path_slot *s = &x->slots[i];
+
+		if (s->path == NULL || (strncmp(s->path, path, length) == 0 && s->path[length] == '\0'))
+			return s;
+	}
+}
+
+/* The slot of the first `length` bytes of `path`, or NULL. */
+static path_slot *index_find(const path_index *x, const char *path, size_t length)
+{
+	path_slot *s = x->cap != 0u ? slot_of(x, path, length) : NULL;
+
+	return s != NULL && s->path != NULL ? s : NULL;
+}
+
+/* `path`, not there yet, put in as `at`. 0, or -1 out of memory. */
+static int index_put(path_index *x, const char *path, size_t at)
+{
+	if (2u * (x->count + 1u) > x->cap) {
+		path_index grown = { .cap = x->cap != 0u ? 2u * x->cap : 1024u, .count = x->count };
+
+		if ((grown.slots = calloc(grown.cap, sizeof *grown.slots)) == NULL)
+			return -1;
+		for (size_t i = 0u; i < x->cap; i++)
+			if (x->slots[i].path != NULL)
+				*slot_of(&grown, x->slots[i].path, strlen(x->slots[i].path)) = x->slots[i];
+		free(x->slots);
+		*x = grown;
+	}
+	*slot_of(x, path, strlen(path)) = (path_slot){ path, at };
+	x->count++;
+	return 0;
+}
+
+static void index_clear(path_index *x)
+{
+	free(x->slots);
+	*x = (path_index){ 0 };
+}
+
 struct hull_unpack {
 	int       root;
 	char     *top;        /* the root's own path, as /proc says it, or NULL */
 	dir_mode *dirs;
 	size_t    dir_count;
-	char    **made;       /* paths this layer made, for an opaque whiteout */
-	size_t    made_count;
-	hull_owner *owners;   /* each path's owner, where not root's, by the last layer to make it */
-	size_t      owner_count;
+	size_t    dir_cap;
+	path_index dir_index;
+	char    **made;       /* paths this layer made, and each directory above one, */
+	size_t    made_count; /* for an opaque whiteout */
+	size_t    made_cap;
+	path_index made_index;
+	hull_owner *owners;   /* each path's owner, by the last layer to make it; root's */
+	size_t      owner_count;  /* with no capabilities a row given back to root */
 	size_t      owner_cap;
+	path_index  owner_index;
 };
 
 static hull_owner *owner_row(hull_unpack *u, const char *path)
 {
-	for (size_t i = 0u; i < u->owner_count; i++)
-		if (strcmp(u->owners[i].path, path) == 0)
-			return &u->owners[i];
-	return NULL;
+	const path_slot *s = index_find(&u->owner_index, path, strlen(path));
+
+	return s != NULL ? &u->owners[s->at] : NULL;
 }
 
 /* `path`'s owner and capabilities, NULL for none, by the layer that made it
- * last: root's with none leaves no row. A path a whiteout took keeps its
+ * last: root's with none makes no row. A path a whiteout took keeps its
  * row, which no tree's path then matches. 0, or -1 out of memory. */
 static int owner_set(hull_unpack *u, const char *path, unsigned long long uid,
                      unsigned long long gid, const uint8_t *capability, size_t length)
@@ -70,14 +135,8 @@ static int owner_set(hull_unpack *u, const char *path, unsigned long long uid,
 			return -1;
 		memcpy(held, capability, length);
 	}
-	if (uid == 0u && gid == 0u && held == NULL) {
-		if (row != NULL) {
-			free(row->path);
-			free(row->capability);
-			*row = u->owners[--u->owner_count];
-		}
+	if (uid == 0u && gid == 0u && held == NULL && row == NULL)
 		return 0;
-	}
 	if (row == NULL) {
 		if (u->owner_count == u->owner_cap) {
 			size_t      cap = u->owner_cap != 0u ? 2u * u->owner_cap : 64u;
@@ -92,7 +151,9 @@ static int owner_set(hull_unpack *u, const char *path, unsigned long long uid,
 		}
 		row = &u->owners[u->owner_count];
 		memset(row, 0, sizeof *row);
-		if ((row->path = strdup(path)) == NULL) {
+		if ((row->path = strdup(path)) == NULL ||
+		    index_put(&u->owner_index, row->path, u->owner_count) != 0) {
+			free(row->path);
 			free(held);
 			return -1;
 		}
@@ -117,6 +178,16 @@ void hull_unpack_owners(hull_unpack *u, hull_owner **owners, size_t *count)
 	*count = 0u;
 	if (u == NULL)
 		return;
+	index_clear(&u->owner_index);
+	/* Those a later layer gave back to root, taken out. */
+	for (size_t i = 0u, all = u->owner_count; i < all; i++) {
+		if (i == 0u)
+			u->owner_count = 0u;
+		if (u->owners[i].uid == 0u && u->owners[i].gid == 0u && u->owners[i].capability == NULL)
+			free(u->owners[i].path);
+		else
+			u->owners[u->owner_count++] = u->owners[i];
+	}
 	if (u->owner_count > 1u)   /* none, the usual image, is no array at all */
 		qsort(u->owners, u->owner_count, sizeof u->owners[0], owner_order);
 	*owners = u->owners;
@@ -247,40 +318,66 @@ static char *tree_path(const char *name)
 
 static void set_mode(hull_unpack *u, const char *path, mode_t mode)
 {
-	dir_mode *grown;
+	const path_slot *s = index_find(&u->dir_index, path, strlen(path));
 
-	for (size_t i = 0u; i < u->dir_count; i++)
-		if (strcmp(u->dirs[i].path, path) == 0) {
-			u->dirs[i].mode = mode;
-			return;
-		}
-	if ((grown = realloc(u->dirs, (u->dir_count + 1u) * sizeof *grown)) == NULL)
+	if (s != NULL) {
+		u->dirs[s->at].mode = mode;
 		return;
-	u->dirs = grown;
-	if ((u->dirs[u->dir_count].path = strdup(path)) != NULL)
-		u->dirs[u->dir_count++].mode = mode;
+	}
+	if (u->dir_count == u->dir_cap) {
+		size_t    cap = u->dir_cap != 0u ? 2u * u->dir_cap : 64u;
+		dir_mode *grown = realloc(u->dirs, cap * sizeof *grown);
+
+		if (grown == NULL)
+			return;
+		u->dirs = grown;
+		u->dir_cap = cap;
+	}
+	if ((u->dirs[u->dir_count].path = strdup(path)) == NULL)
+		return;
+	if (index_put(&u->dir_index, u->dirs[u->dir_count].path, u->dir_count) != 0) {
+		free(u->dirs[u->dir_count].path);
+		return;
+	}
+	u->dirs[u->dir_count++].mode = mode;
 }
 
+/* `path` made by this layer, and every directory above it holding what it
+ * made, up to one known to already. */
 static void note_made(hull_unpack *u, const char *path)
 {
-	char **grown = realloc(u->made, (u->made_count + 1u) * sizeof *grown);
+	size_t n = strlen(path);
 
-	if (grown == NULL)
-		return;
-	u->made = grown;
-	if ((u->made[u->made_count] = strdup(path)) != NULL)
-		u->made_count++;
+	while (n > 0u && index_find(&u->made_index, path, n) == NULL) {
+		char *one;
+
+		if (u->made_count == u->made_cap) {
+			size_t cap = u->made_cap != 0u ? 2u * u->made_cap : 64u;
+			char **grown = realloc(u->made, cap * sizeof *grown);
+
+			if (grown == NULL)
+				return;
+			u->made = grown;
+			u->made_cap = cap;
+		}
+		if ((one = strndup(path, n)) == NULL)
+			return;
+		if (index_put(&u->made_index, one, 0u) != 0) {
+			free(one);
+			return;
+		}
+		u->made[u->made_count++] = one;
+		while (n > 0u && path[n - 1u] != '/')
+			n--;
+		if (n > 0u)
+			n--;
+	}
 }
 
 /* Whether this layer made `path` or anything beneath it. */
 static int made_here(const hull_unpack *u, const char *path)
 {
-	size_t n = strlen(path);
-
-	for (size_t i = 0u; i < u->made_count; i++)
-		if (strncmp(u->made[i], path, n) == 0 && (u->made[i][n] == '\0' || u->made[i][n] == '/'))
-			return 1;
-	return 0;
+	return index_find(&u->made_index, path, strlen(path)) != NULL;
 }
 
 /* The parent of `path` opened, made, with its own parents, where a layer
@@ -1025,6 +1122,7 @@ int hull_unpack_layer(hull_unpack *u, int fd, uint64_t *skipped, char *why, size
 	for (size_t i = 0u; i < u->made_count; i++)
 		free(u->made[i]);
 	u->made_count = 0u;
+	index_clear(&u->made_index);
 	while ((status = next_entry(&in, &e, why, cap)) == 1)
 		if (apply(u, &in, &e, skipped, why, cap) != 0) {
 			status = -1;
@@ -1081,6 +1179,9 @@ int hull_unpack_end(hull_unpack *u, char *why, size_t cap)
 		free(u->made[i]);
 	free(u->dirs);
 	free(u->made);
+	index_clear(&u->dir_index);
+	index_clear(&u->made_index);
+	index_clear(&u->owner_index);
 	hull_owners_free(u->owners, u->owner_count);
 	close(u->root);
 	free(u->top);

@@ -55,7 +55,7 @@ expect() {
 	pattern=$2
 	shift 2
 	cases=$((cases + 1))
-	out=$(ulimit -t 60; ulimit -f 2097152; timeout -k 2 300 "$@" 2>&1)
+	out=$(ulimit -t 60; ulimit -f 2097152; case $1 in quick) "$@" ;; *) timeout -k 2 300 "$@" ;; esac 2>&1)
 	got=$?
 	if [ "$got" != "$want" ]; then
 		fail "$* exited $got, wanted $want" "$out"
@@ -70,6 +70,18 @@ check() {
 	shift
 	cases=$((cases + 1))
 	"$@" || fail "$what" ""
+}
+
+# quick SECONDS COMMAND...: it, and that it took fewer of a processor's
+# seconds of its own, the kernel's not counted, whatever the host's load.
+quick() {
+	timeout -k 2 280 python3 -c '
+import resource, subprocess, sys
+status = subprocess.run(sys.argv[2:]).returncode
+took = resource.getrusage(resource.RUSAGE_CHILDREN).ru_utime
+if took > float(sys.argv[1]):
+	sys.exit("it took %.1f s of a processor, more than %s" % (took, sys.argv[1]))
+sys.exit(status)' "$@"
 }
 
 # made KIND CASE: test/store_faults.py's, its path said.
@@ -103,6 +115,10 @@ expect 0 '' "$hull" load "$(made archive through-symlink)" fault/through
 expect 0 '\(owner \(gid 0\) \(uid 101\)\) \(path "usr/lib/theirs"\)' "$hull" manifest show fault/through
 expect 0 '\(kind dir\) \(mode 488\) \(owner \(gid 0\) \(uid 101\)\) \(path "usr/lib/sub"\)' \
 	"$hull" manifest show fault/through
+
+# 60000 files of another owner, as a node or a python image has: each
+# looked for among all before it was 43 s of a processor, and is 3.
+expect 0 '' quick 20 "$hull" load "$(made archive many-owned)" fault/owned
 
 # --- its own end ---------------------------------------------------------------
 
