@@ -115,8 +115,7 @@ static int read_until(int fd, long long until_ms, char *line, size_t cap, size_t
 			return 0;
 		if (log != NULL)
 			fwrite(line + *used, 1u, (size_t)got, log);
-		*used += (size_t)got;
-		line[*used] = '\0';
+		*used += hull_cuts_text(line + *used, (size_t)got);
 		for (char *nl; (nl = strchr(line, '\n')) != NULL || *used == cap - 1u;) {
 			size_t taken = nl != NULL ? (size_t)(nl - line) + 1u : *used;
 

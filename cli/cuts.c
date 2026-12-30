@@ -68,6 +68,19 @@ static int number_of(const char *text, long low, long high, long *out)
 	return 1;
 }
 
+/* A serial line idles as NULs across a reset, and one would hide what
+ * follows it from every search of a line. */
+size_t hull_cuts_text(char *text, size_t length)
+{
+	size_t kept = 0u;
+
+	for (size_t i = 0u; i < length; i++)
+		if (text[i] != '\0')
+			text[kept++] = text[i];
+	text[kept] = '\0';
+	return kept;
+}
+
 /* FILE's text with (KEY N) in its first machine's (tuning (pc ...)), in
  * place of one already there, or a (tuning (pc (KEY N))) of its own where
  * it has none; NULL with `why` where FILE has no machine or is no board's.
@@ -224,8 +237,7 @@ static int one_run(const char *self, const char *conf, const boot *boots, unsign
 		}
 		if (log != NULL)
 			fwrite(line + used, 1u, (size_t)got, log);
-		used += (size_t)got;
-		line[used] = '\0';
+		used += hull_cuts_text(line + used, (size_t)got);
 		for (char *nl; (nl = strchr(line, '\n')) != NULL || used == sizeof line - 1u;) {
 			size_t taken = nl != NULL ? (size_t)(nl - line) + 1u : used;
 

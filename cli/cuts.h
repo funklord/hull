@@ -14,6 +14,10 @@
  * nothing, 2 for a usage error, 125 when a run could not be made. */
 int hull_cuts(int argc, char **argv);
 
+/* Output just read, NULs taken out and one put at its end, which there must be
+ * room for past `length`: what is left of it. */
+size_t hull_cuts_text(char *text, size_t length);
+
 /* FILE's bytes, `*length` of them, or NULL with `why`. */
 uint8_t *hull_cuts_read(const char *file, size_t *length, char *why, size_t cap);
 

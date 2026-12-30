@@ -249,6 +249,25 @@ said=$(sh -c "$line")
 [ "$said" = "owned 7 $owned/app/
 owned 7 $owned/app/file" ] || fail '--chown names what a copied directory became' "$line
 $said"
+# hull cuts reads past the NULs a board's serial line has across a reset. A
+# script stands for the emulator, which says the cut and what it booted.
+esp=$(sed -n 's/^#define HULL_ESP_VERSION "\(.*\)"$/\1/p' engine/esp.h)
+mkdir -p "$dir/cuts/run" "$dir/cuts/emulator" "$dir/cuts/cache/hull/esp-qemu-$esp/qemu/share/qemu"
+chmod 700 "$dir/cuts/run"
+cat > "$dir/cuts/emulator/qemu-system-xtensa" <<'EMULATOR'
+#!/bin/sh
+echo 'the power goes in the middle of a flash operation'
+printf '\0\0\nbooted new\n'
+sleep 5
+EMULATOR
+chmod 755 "$dir/cuts/emulator/qemu-system-xtensa"
+head -c 4194304 /dev/zero | tr '\0' '\377' > "$dir/cuts/fw.bin"
+printf '\351' | dd of="$dir/cuts/fw.bin" bs=1 seek=4096 conv=notrunc 2> /dev/null
+echo '(machine (backend pc) (source "image:./fw.bin") (tuning (pc (machine esp32-devkitc))))' > "$dir/cuts/cut.conf"
+expect 0 '^cut 1: new$' env XDG_RUNTIME_DIR="$(cd "$dir/cuts/run" && pwd)" \
+	XDG_CACHE_HOME="$(cd "$dir/cuts" && pwd)/cache" \
+	HULL_ESP_LORA_QEMU="$(cd "$dir/cuts/emulator" && pwd)/qemu-system-xtensa" \
+	timeout 60 "$hull" cuts -f "$dir/cuts/cut.conf" --boots new '^booted' --to 1 --before 20 --after 5
 # ARG: FROM takes the globals, a stage's own reach its later lines, a RUN
 # has them as its environment and no image keeps them; --build-arg wins
 # over a default, and --target ends the image at that stage.
