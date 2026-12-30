@@ -11385,8 +11385,8 @@ static int ssh_config(int remove)
 {
 	const char *home = getenv("HOME");
 	char        dir[4096];
-	char        path[4200];
-	char        fresh[4300];
+	char        path[PATH_MAX];
+	char        fresh[PATH_MAX + 16];
 	char        self[4096];
 	char        block[4500];
 	char       *old = NULL;
@@ -11405,8 +11405,20 @@ static int ssh_config(int remove)
 		return 1;
 	}
 	snprintf(dir, sizeof dir, "%s/.ssh", home);
-	snprintf(path, sizeof path, "%s/config", dir);
-	snprintf(fresh, sizeof fresh, "%s/config.hull-new", dir);
+	/* The file itself where it is a link, as one kept in a dotfiles tree is:
+	 * the link stays, and what it leads to is replaced. */
+	{
+		char *real;
+
+		if (snprintf(path, sizeof path, "%s/config", dir) >= (int)sizeof path) {
+			fprintf(stderr, "hull: ssh-config: HOME is too long\n");
+			return 1;
+		}
+		if ((real = realpath(path, NULL)) != NULL)
+			snprintf(path, sizeof path, "%s", real);
+		free(real);
+	}
+	snprintf(fresh, sizeof fresh, "%s.hull-new", path);
 	n = readlink("/proc/self/exe", self, sizeof self - 1u);
 	if (n <= 0 || (size_t)n >= sizeof self - 1u) {
 		fprintf(stderr, "hull: ssh-config: where this hull is cannot be read\n");

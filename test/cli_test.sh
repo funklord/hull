@@ -1373,6 +1373,8 @@ expect 0 '^hull: ssh-config: took Host \*\.hull out of ' env HOME="$root/home" "
 cases=$((cases + 1))
 cmp -s "$root/ssh-config.before" "$root/home/.ssh/config" ||
 	fail "ssh-config --remove took more than its block" "$(cat "$root/home/.ssh/config")"
+cases=$((cases + 1))
+[ -L "$root/home/.ssh/config" ] || fail "ssh-config made a file of a link" "$(ls -l "$root/home/.ssh")"
 expect 1 '^hull: ssh-config: HOME is not set$' env -u HOME "$hull" ssh-config
 
 # A chroot machine's own ports, any of them, since 2026-10-31: dialed on
