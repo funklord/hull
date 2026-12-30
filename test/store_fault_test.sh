@@ -332,7 +332,7 @@ empty() {
 one=$(sha256sum < "$root/cut/f" | cut -c1-64)
 two=$(sha256sum < "$root/cut/g" | cut -c1-64)
 tree=$(basename "$(readlink "$store/refs/fault/cut")")
-cp "$store/manifests/sha256/$tree" "$root/tree"
+cp -f "$store/manifests/sha256/$tree" "$root/tree"
 empty "$store/objects/sha256/$(printf %.2s "$one")/$one"
 empty "$store/manifests/sha256/$tree"
 expect 1 '' "$hull" materialize fault/cut "$root/cut-out"
@@ -341,9 +341,9 @@ rm -rf "${root:?}/cut-out"
 expect 0 '' "$hull" materialize fault/cut "$root/cut-out"
 check "a tree committed again after a power cut" cmp -s "$root/cut/f" "$root/cut-out/f"
 mkdir -p "$root/objects"
-cp "$root/tree" "$root/objects/manifest"
-cp "$root/cut/f" "$root/objects/one"
-cp "$root/cut/g" "$root/objects/two"
+cp -f "$root/tree" "$root/objects/manifest"
+cp -f "$root/cut/f" "$root/objects/one"
+cp -f "$root/cut/g" "$root/objects/two"
 : > "$root/objects/go"
 serve objects
 empty "$store/objects/sha256/$(printf %.2s "$one")/$one"
@@ -360,6 +360,72 @@ if command -v strace > /dev/null 2>&1; then
 else
 	printf 'store faults: the order on the disk not looked at: no strace\n'
 fi
+
+# --- two hulls in the store ------------------------------------------------------
+
+# there PATH: waits for it, twenty seconds at most.
+there() {
+	tries=0
+	until [ -e "$1" ] || [ "$tries" -ge 80 ]; do
+		tries=$((tries + 1))
+		sleep 0.25
+	done
+}
+
+# A gc while a pull of objects waits for its second, and while an unpack
+# waits for the rest of its pack: what each has put in stays.
+expect 0 '' "$hull" commit "$root/cut" fault/two
+tree=$(basename "$(readlink "$store/refs/fault/two")")
+cp -f "$store/manifests/sha256/$tree" "$root/objects/manifest"
+cp -f "$root/cut/f" "$root/objects/one"
+cp -f "$root/cut/g" "$root/objects/two"
+head -c 3000000 /dev/urandom > "$root/cut/h"
+expect 0 '' "$hull" commit "$root/cut" fault/three
+expect 0 '' "$hull" pack fault/three "$root/three.pack"
+for ref in fault/cut fault/two fault/three; do
+	expect 0 '' "$hull" tag -d "$ref"
+done
+expect 0 '' "$hull" gc
+stop_servers
+rm -f "$root/objects/port" "$root/objects/go" "$root/objects/asked"
+serve objects
+timeout 120 "$hull" pull --objects "$registry/fault/two:1" fault/two > "$root/pulled" 2>&1 &
+puller=$!
+there "$root/objects/asked"
+timeout 120 "$hull" gc > /dev/null 2>&1 &
+collector=$!
+sleep 2
+: > "$root/objects/go"
+wait "$puller"
+check "a pull of objects beside a gc: $(cat "$root/pulled")" [ "$?" = 0 ]
+wait "$collector"
+rm -rf "${root:?}/two-out"
+expect 0 '' "$hull" materialize fault/two "$root/two-out"
+
+one=$(sha256sum < "$root/cut/h" | cut -c1-64)
+small=$(sha256sum < "$root/cut/g" | cut -c1-64)
+expect 0 '' "$hull" tag -d fault/two
+expect 0 '' "$hull" gc
+rm -f "$root/go"
+{
+	head -c 1000000 "$root/three.pack"
+	there "$root/go"
+	tail -c +1000001 "$root/three.pack"
+} | timeout 120 "$hull" unpack - "$root/three-out" > "$root/unpacked" 2>&1 &
+unpacker=$!
+for hex in "$one" "$small" "$(sha256sum < "$root/cut/f" | cut -c1-64)"; do
+	printf '%s\n' "$hex"
+done | sort > "$root/order"
+first=$(head -1 "$root/order")
+[ "$first" = "$one" ] || there "$store/objects/sha256/$(printf %.2s "$first")/$first"
+timeout 120 "$hull" gc > /dev/null 2>&1 &
+collector=$!
+sleep 2
+: > "$root/go"
+wait "$unpacker"
+check "an unpack beside a gc: $(cat "$root/unpacked")" [ "$?" = 0 ]
+wait "$collector"
+check "the tree of a pack unpacked beside a gc" cmp -s "$root/cut/h" "$root/three-out/h"
 
 # --- its own end ---------------------------------------------------------------
 

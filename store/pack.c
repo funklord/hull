@@ -854,6 +854,7 @@ int hull_store_unpack(hull_store *store, int in, const char *ref, char hex[65], 
 	ZSTD_DCtx  *dctx = NULL;
 	FILE       *made = NULL;
 	uint64_t    at = 0u;
+	int         held;
 	int         result = -1;
 
 	if (read_all(in, head, sizeof head) != 0 || memcmp(head, PACK_MAGIC, 8u) != 0)
@@ -867,6 +868,10 @@ int hull_store_unpack(hull_store *store, int in, const char *ref, char hex[65], 
 	frame_length    = get64(head + 24);
 	if (count > MAX_OBJECTS || manifest_length > (256u << 20) || frame_length > (256u << 20))
 		return say(why, cap, "the pack's header is not one hull reads", NULL);
+	/* Until the ref is set, which alone keeps the objects from a gc: those
+	 * this puts in, and a base's already there. */
+	if ((held = hull_store_hold(store, why, cap)) < 0)
+		return -1;
 	if ((objects = calloc(count > 0u ? count : 1u, sizeof *objects)) == NULL ||
 	    (frame = malloc(frame_length > 0u ? frame_length : 1u)) == NULL ||
 	    (manifest = malloc(manifest_length > 0u ? manifest_length : 1u)) == NULL ||
@@ -985,6 +990,7 @@ done:
 	free(manifest);
 	free(frame);
 	free(objects);
+	close(held);
 	return result;
 }
 

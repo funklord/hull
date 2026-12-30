@@ -2568,7 +2568,9 @@ int hull_store_manifest_put(hull_store *store, const uint8_t *data, size_t lengt
 
 	if (ref != NULL && !is_ref(ref))
 		return say(why, cap, "a ref is names of letters, digits and ._-:@, joined by /", NULL);
-	flock(store->lock, LOCK_EX);
+	/* Shared, as a commit's is: a caller may hold it shared already, by
+	 * another descriptor, and would wait for itself. */
+	flock(store->lock, LOCK_SH);
 	result = store_manifest(store, &b, hex, why, cap) == 0 &&
 	         (ref == NULL || set_ref(store, ref, hex, why, cap) == 0) ? 0 : -1;
 	flock(store->lock, LOCK_UN);
@@ -2937,7 +2939,7 @@ int hull_store_compile(hull_store *store, const uint8_t *view, size_t length, co
 	made.length = at;
 	made.cap    = out_cap;
 	made.failed = 0;
-	flock(store->lock, LOCK_EX);
+	flock(store->lock, LOCK_SH);
 	if (store_manifest(store, &made, hex, why, cap) == 0 &&
 	    (ref == NULL || set_ref(store, ref, hex, why, cap) == 0))
 		status = 0;

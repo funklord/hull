@@ -156,7 +156,7 @@ The machine's `upper/` is a plain directory — the overlayfs upper under `bind`
 
 ### 3.4 Garbage collection
 
-`hull gc` computes reachability: refs → manifests → objects; everything unreachable is deleted. Because objects are immutable and mode-0444, GC is safe to run concurrently with pulls (writes land under a tempname and are hard-linked in atomically). No "dangling layer" mystery accumulation.
+`hull gc` computes reachability: refs → manifests → objects; everything unreachable is deleted. Because objects are immutable and mode-0444, a writer needs no lock against another (writes land under a tempname and are hard-linked in atomically). Against a gc it does, an object being unreachable until a ref names its tree: whoever puts a tree in holds the store's lock shared until its ref is set, and gc holds it alone. A ref or a manifest gc cannot read stops it before it deletes anything. No "dangling layer" mystery accumulation.
 
 ### 3.5 OCI interop (the border)
 

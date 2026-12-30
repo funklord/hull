@@ -1245,6 +1245,7 @@ int hull_pull_objects(hull_store *store, const char *image, const char *ref, cha
 	uint8_t            *chunk_buffer = NULL;
 	assembly            building = { .fd = -1 };
 	int                 first = 1;
+	int                 held = -1;
 	int                 result = -1;
 
 	*fetched = 0u;
@@ -1286,8 +1287,11 @@ int hull_pull_objects(hull_store *store, const char *image, const char *ref, cha
 		say(why, cap, s.img.reference, "it is not a tree hull published");
 		goto done;
 	}
-	/* The store's lock, shared, while objects are written under tmp/. */
-	flock(store->lock, LOCK_SH);
+	/* The store's lock, shared, until the ref is set, which alone keeps the
+	 * objects from a gc. By a descriptor of its own: what this calls takes
+	 * and gives back the store's. */
+	if ((held = hull_store_hold(store, why, cap)) < 0)
+		goto done;
 	/* The tree's manifest, which names every object: by its digest. */
 	{
 		char             tmp[4400];
@@ -1450,7 +1454,8 @@ int hull_pull_objects(hull_store *store, const char *image, const char *ref, cha
 	}
 done:
 	assembly_end(&building);
-	flock(store->lock, LOCK_UN);
+	if (held >= 0)
+		close(held);
 	free(chunk_buffer);
 	free(was);
 	free(was_tree);

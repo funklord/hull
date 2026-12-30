@@ -874,6 +874,7 @@ static int pack_ref(const char *file, const char *given, char *ref, size_t cap)
 	char       why[4400] = "";
 	hull_store store;
 	int        fd;
+	int        held;
 	int        status;
 
 	if (given[0] == '/') {
@@ -892,7 +893,9 @@ static int pack_ref(const char *file, const char *given, char *ref, size_t cap)
 		close(fd);
 		return -1;
 	}
-	status = hull_store_unpack(&store, fd, NULL, hex, why, sizeof why);
+	/* Held to the tag, which is the first ref a gc keeps the tree by. */
+	held = hull_store_hold(&store, why, sizeof why);
+	status = held < 0 ? -1 : hull_store_unpack(&store, fd, NULL, hex, why, sizeof why);
 	close(fd);
 	if (status == 0) {
 		char from[80];
@@ -901,6 +904,8 @@ static int pack_ref(const char *file, const char *given, char *ref, size_t cap)
 		snprintf(from, sizeof from, "sha256:%s", hex);
 		status = hull_store_tag(&store, from, ref, hex, why, sizeof why);
 	}
+	if (held >= 0)
+		close(held);
 	hull_store_close(&store);
 	if (status != 0) {
 		fprintf(stderr, "%s: pack:%s: %s\n", file, given, why);
@@ -10672,6 +10677,7 @@ static int unpack(const char *file, const char *dir)
 	char       hex[65];
 	char       why[4400] = "";
 	uint64_t   skipped = 0u;
+	int        held;
 	int        status;
 	int        fd = strcmp(file, "-") == 0 ? 0 : open(file, O_RDONLY | O_CLOEXEC);
 
@@ -10684,7 +10690,9 @@ static int unpack(const char *file, const char *dir)
 			close(fd);
 		return status;
 	}
-	status = hull_store_unpack(&store, fd, NULL, hex, why, sizeof why);
+	/* Held to the tag, which is the first ref a gc keeps the tree by. */
+	held = hull_store_hold(&store, why, sizeof why);
+	status = held < 0 ? -1 : hull_store_unpack(&store, fd, NULL, hex, why, sizeof why);
 	if (fd > 0)
 		close(fd);
 	if (status == 0) {
@@ -10696,6 +10704,8 @@ static int unpack(const char *file, const char *dir)
 	}
 	if (status == 0)
 		status = hull_store_materialize(&store, ref, dir, &skipped, why, sizeof why);
+	if (held >= 0)
+		close(held);
 	hull_store_close(&store);
 	if (status != 0) {
 		fprintf(stderr, "hull: unpack: %s\n", why);
