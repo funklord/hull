@@ -43,12 +43,14 @@ def wait(mark, start, seconds):
 
 
 subprocess.run([hull, "exec", machine, "--", "power_cut", "40"], check=True, timeout=20)
-start = say("exec('for x in range(99):\\n f = open(\"t%d\" % x, \"w\"); f.write(\"hello\" * 200); f.close()')")
-print("cut", wait(rb"^MicroPython v", start, 90))
-time.sleep(1.5)
+first = say("exec('for x in range(99):\\n f = open(\"t%d\" % x, \"w\"); f.write(\"hello\" * 200); f.close()')")
+print("cut", wait(rb"^MicroPython v", first, 90))
+# The prompt after the banner, however long the busy host takes to it: what
+# is typed before it is lost.
+wait(rb"^MicroPython v[^\n]*\n(?:[^\n]*\n)*?>>> ", first, 90)
 start = say("import os; n = [len(open(x).read()) for x in os.listdir() if x[0] == 't']; "
             "print('files', 0 < len(n) < 99, set(n) <= {0, 1000})")
-print(wait(rb"^files \w+ \w+$", start, 30))
+print(wait(rb"^files \w+ \w+$", start, 90))
 if "reset" in sys.argv[4:]:
 	start = say("import machine; machine.mem32[0x600B1034] = 1 << 31")
 	print("reset", wait(rb"^rst:0x3 \(\w+\)", start, 30), wait(rb"^MicroPython v", start, 60))
