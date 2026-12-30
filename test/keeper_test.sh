@@ -72,7 +72,12 @@ check "its memory is held to" "$(run eats)" "killed at the machine's \\(memory"
 
 run slow > "$dir/slow.out" &
 slow=$!
-sleep 1
+tries=0
+until ls -d "$group"/core-*/hull-[0-9]* > /dev/null 2>&1 || [ "$tries" -ge 100 ]; do
+	tries=$((tries + 1))
+	sleep 0.1
+done
+sleep 0.5
 sudo -n sh "$dir/init" restart
 wait $slow
 check "a machine goes on under a keeper started anew" "$(cat "$dir/slow.out")" '^went on$'
@@ -118,9 +123,13 @@ check "taking no CPU from anybody" "$(cat /sys/fs/cgroup/cpuset.cpus.effective)"
 check "and is not the user's to raise" "$( (echo 1G > "$group/memory.min") 2>&1; cat "$group/memory.min")" '^67108864$'
 run kept > "$dir/kept.out" &
 kept=$!
-sleep 1.5
-check "a machine keeps its memory" "$(for at in "$group"/core-*/hull-*; do cat "$at/memory.min" "${at%/*}/memory.min"; done 2> /dev/null)" '^33554432
-33554432$'
+tries=0
+until ls -d "$group"/core-*/hull-[0-9]* > /dev/null 2>&1 || [ "$tries" -ge 100 ]; do
+	tries=$((tries + 1))
+	sleep 0.1
+done
+sleep 0.5
+check "a machine keeps its memory" "$(for at in "$group"/core-*/hull-[0-9]*; do cat "$at/memory.min" "${at%/*}/memory.min"; done 2> /dev/null | tr '\n' ' ')" '^33554432 33554432 $'
 wait $kept
 check "and runs" "$(cat "$dir/kept.out")" '^kept$'
 check "and gives it back" "$( (echo 0; cat "$group"/core-*/memory.min) 2> /dev/null | sort -u)" '^0$'
@@ -128,9 +137,8 @@ check "more than the ceiling is refused" "$(run greedy)" 'would keep 128 MiB tog
 check "and more than 8 CPUs" "$(weigh 'cpus=10')" 'cpus=10 is more than the 8 a user may be guaranteed'
 check "or none of whole cores" "$(weigh '10 cpus=3 memory=1x')" 'memory=1x is not a size'
 check "with a weight before it" "$(cat "$group/cpu.weight")" '^10$'
-check "none is no ceiling again" "$(weigh ''; cat "$group/cpuset.cpus.exclusive" "$group/memory.min")" '^status 0 weight 100
-
-0$'
+check "none is no ceiling again" "$( (weigh ''; cat "$group/cpuset.cpus.exclusive" "$group/memory.min") | tr '\n' ' ')" \
+	'^status 0 weight 100  0 $'
 
 # From inside a machine that sees the socket, the user's own uid: refused,
 # as that core would be outside the machine.
