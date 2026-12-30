@@ -5892,7 +5892,7 @@ next_pass:
 		hull_sexpr_form   entry;
 		hull_sexpr_form   item;
 		char              name[256] = "";
-		char              run_line[8192];
+		static char       run_line[HULL_PLAN_TEXT];
 		char              backend[64] = "";
 		char              owners_path[4600];
 		char              tar_path[4600];
@@ -5915,6 +5915,13 @@ next_pass:
 
 		record_text(&spec, &step, "name", name, sizeof name);
 		has_run = record_text(&spec, &step, "run", run_line, sizeof run_line);
+		/* One not read is no step without one, which would be tagged as if
+		 * it had run. */
+		if (!has_run && hull_spec_find(&spec, &step, "run", &entry)) {
+			snprintf(why, sizeof why, "step %s: its run line is longer than %u bytes", name,
+			         (unsigned)sizeof run_line - 1u);
+			goto done;
+		}
 		record_text(&spec, &step, "backend", backend, sizeof backend);
 		/* Exported where a machine runs: a step of copies alone gives no
 		 * owner, and its tree is the directory as it stands. A step with a
@@ -6033,6 +6040,10 @@ next_pass:
 				}
 			}
 		}
+		/* Until 2026-12-30 a run line of 8192 bytes or more was not run: not
+		 * what was kept of one either. */
+		if (has_run && strlen(run_line) > 8191u)
+			hull_sha256_update(&h, "a long run line\n", 16u);
 		for (unsigned i = 0u; i < input_count; i++) {
 			hull_sha256_update(&h, inputs[i].digest, 32u);
 			if (inputs[i].capable)

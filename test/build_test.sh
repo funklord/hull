@@ -391,6 +391,17 @@ fi
 cases=$((cases + 1))
 [ -z "$(ls -A "$store/tmp")" ] || fail "a build left its scratch in tmp/" "$(ls "$store/tmp")"
 
+# A run line longer than 8191 bytes, as a RUN with a here-document's script
+# is: run, where it was passed over as if the step had none, and the image
+# tagged without it.
+long_word=$(printf 'x%.0s' $(seq 9000))
+printf '(build (base "dir:./base") (steps (step (name "long") (run "probe say %s write /long"))))\n' \
+	"$long_word" > "$root/b/long.conf"
+expect 0 '^x{9000}$' "$hull" build -f "$root/b/long.conf" long/1
+printf '(build (base "dir:./base") (steps (step (name "long") (run "probe say %s exit 3"))))\n' \
+	"$long_word" > "$root/b/long.conf"
+expect 1 'step long exited 3' "$hull" build -f "$root/b/long.conf" long/2
+
 # A multi-stage Dockerfile: hull import keeps every stage, a later one's
 # FROM and COPY --from reach an earlier one's tree, by name and by number,
 # the last is a scratch image holding only what it copied, and all of it
