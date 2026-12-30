@@ -214,6 +214,11 @@ DF
 expect 0 '\(run "\[ \\"\$A\\" = 1 \] \|\| exit 3"\)' "$hull" import "$dir/values/exec.in"
 expect 0 '\(run "\[\\"a\\"\] && echo hi"\)' "$hull" import "$dir/values/exec.in"
 expect 0 "\\(cmd \"printf\" \"a\\\\nb/cA$(printf '\303\251')\"\\)" "$hull" import "$dir/values/exec.in"
+# More words than one instruction was read to: CMD kept as words, and COPY's
+# last still where the rest go.
+many=$(seq -s ' ' 100)
+printf 'FROM debian:13\nCOPY %s /to/\n' "$many" > "$dir/values/many.in"
+expect 0 '\(from "100"\) \(to "/to/"\)' "$hull" import "$dir/values/many.in"
 # ENV and ARG: a long value whole, one past what hull keeps refused rather
 # than cut, and a space in quotes the value's.
 printf 'FROM debian:13\nARG SAID="two words" LAST=1\nENV LONG=%s.end\nRUN true\n' \

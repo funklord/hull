@@ -997,8 +997,7 @@ static void do_copy(build *b, const char *instr, char *arg)
 	char        landed[8192] = "";
 	char       *listed;
 
-	for (char *w = strtok_r(trim(arg), " \t", &save); w != NULL && n < 64;
-	     w = strtok_r(NULL, " \t", &save)) {
+	for (char *w = strtok_r(trim(arg), " \t", &save); w != NULL; w = strtok_r(NULL, " \t", &save)) {
 		/* ["a b", "/c d"], after any options: names with spaces in them. */
 		if (n == 0 && *w == '[') {
 			if (*save != '\0')
@@ -1030,6 +1029,11 @@ static void do_copy(build *b, const char *instr, char *arg)
 		if (w[0] == '-' && w[1] == '-') {
 			note(&b->steps, "copy flag not translated", w);
 			continue;
+		}
+		/* Its last is where the rest go, so none can be left out. */
+		if (n == MAX_WORDS) {
+			too_much(b, "more paths than hull takes in one instruction", instr);
+			return;
 		}
 		words[n++] = w;
 	}
