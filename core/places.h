@@ -2,7 +2,8 @@
  * places.h -- machines at places on an air, and what each hears from the
  * others by the distance between them (project.md section 8.2, Airs: places
  * and movement). The core keeps them; what they give is the same signal
- * tables `hull air NAME signal` sets by hand.
+ * tables `hull air NAME signal` sets by hand. Every call may come from any
+ * thread; its lock is taken after core/segment.c's (places.c, THE ORDER).
  */
 #ifndef HULL_CORE_PLACES_H
 #define HULL_CORE_PLACES_H
@@ -64,7 +65,7 @@ int hull_places_spot_of(const char *air, const char *machine, long long now_ms, 
  * dbm = tx_dbm - loss_db + shadow_db - walls_db + fading_db, before it is
  * rounded and held to -127 to 0 for the table. */
 typedef struct {
-	const char *tx;           /* the transmitter, while nothing on the air changes */
+	const char *tx;           /* the transmitter, until one is placed or forgotten, the core's loop's to do */
 	double      distance_m;
 	double      tx_dbm;
 	double      loss_db;
@@ -125,7 +126,8 @@ void hull_places_forget(const char *machine);
  * was not and should be tried again: it stays untold, tried at each step,
  * until 30 s after the first try, when `last` is 1 and the table is taken as
  * told whatever `tell` returns. How many milliseconds until it should be
- * called again, or -1 where nothing moves and no table waits.
+ * called again, or -1 where nothing moves and no table waits. `tell` is
+ * called with no lock of the airs held.
  */
 long hull_places_step(long long now_ms, int (*tell)(const char *air, const char *rx, const char *signals, int last));
 

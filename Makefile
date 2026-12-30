@@ -2063,7 +2063,8 @@ check-ppc64le-host: $(HULL) $(AGENT_PPC64LE)
 SANITIZE_FLAGS = -O1 -g -fsanitize=address,undefined -fno-omit-frame-pointer \
                  -fno-sanitize-recover=undefined
 # ThreadSanitizer over the suites whose machines start, run and stop on
-# threads of their own at once: the pc suite's (two machines with media
+# threads of their own at once, and the switch's relay beside the core's
+# loop (segment_test): the pc suite's (two machines with media
 # collections together, among them) and the boards' (two ESP32s on a wire,
 # two Heltecs on one air where make esp-qemu-lora has built its qemu). Its
 # report goes to a file, a core's own exit being nobody's to see, and any
@@ -2077,10 +2078,13 @@ TSAN_FLAGS = -O1 -g -fsanitize=thread -fno-omit-frame-pointer
 check-tsan: $(AGENT_BIN) $(PROBE) $(BOARD_AVR) $(BOARD_ARM) $(BOARD_8051) $(BOARD_ESP) $(BOARD_LM3S) \
             $(BOARD_LORA)
 	test -n '$(BUILD_DIR)'
-	$(MAKE) BUILD_DIR='$(BUILD_DIR)/tsan' CFLAGS='$(TSAN_FLAGS)' '$(BUILD_DIR)/tsan/hull'
+	$(MAKE) BUILD_DIR='$(BUILD_DIR)/tsan' CFLAGS='$(TSAN_FLAGS)' '$(BUILD_DIR)/tsan/hull' \
+		'$(BUILD_DIR)/tsan/test/segment_test'
 	ln -sf '$(abspath $(AGENT_BIN))' '$(BUILD_DIR)/tsan/hull-agent'
 	rm -rf '$(BUILD_DIR)/tsan-report'
 	mkdir -p '$(BUILD_DIR)/tsan-report'
+	TSAN_OPTIONS='halt_on_error=0 log_path=$(abspath $(BUILD_DIR))/tsan-report/tsan' \
+		'$(BUILD_DIR)/tsan/test/segment_test'
 	TSAN_OPTIONS='halt_on_error=0 log_path=$(abspath $(BUILD_DIR))/tsan-report/tsan' \
 		BUILD_DIR='$(BUILD_DIR)' sh test/pc_test.sh '$(BUILD_DIR)/tsan/hull' '$(PROBE)'
 	TSAN_OPTIONS='halt_on_error=0 log_path=$(abspath $(BUILD_DIR))/tsan-report/tsan' \

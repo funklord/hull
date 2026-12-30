@@ -26,11 +26,23 @@
  * A machine moving goes along its legs, each a line at a steady speed, and
  * the tables of everything placed on its air are worked out again every
  * STEP_MS while one moves or the air fades, and sent where they changed.
+ *
+ * Two threads come here: the core's loop, which places, moves, steps and
+ * forgets, and the switch's relay, which weighs each packet of a LoRa air
+ * as it crosses (core/segment.c, air_signal) -- and weighing moves a walk
+ * on to its next leg and draws the fading, so even asking changes the air.
+ * `lock` below guards all of it.
+ *
+ * THE ORDER: segment.c's lock first, then this one, as the relay takes
+ * them. So nothing here calls out while holding this one: a step works a
+ * table out under it, copies it, lets go, and only then tells it, since
+ * telling takes segment.c's.
  */
 #include "places.h"
 #include "gnss.h"
 
 #include <math.h>
+#include <pthread.h>
 #include <stdio.h>
 #include <string.h>
 
@@ -81,6 +93,23 @@ typedef struct {
 static air airs[MAX_AIRS];
 static unsigned air_count;
 
+/* Guards the airs; after segment.c's lock, never before it (above). */
+static pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
+
+static pthread_mutex_t *take_lock(void)
+{
+	pthread_mutex_lock(&lock);
+	return &lock;
+}
+
+static void let_go(pthread_mutex_t **held)
+{
+	pthread_mutex_unlock(*held);
+}
+
+/* The lock held to the end of the function, whichever way it returns. */
+#define HOLD_AIRS pthread_mutex_t *held __attribute__((cleanup(let_go), unused)) = take_lock()
+
 static air *find_air(const char *name, int make)
 {
 	for (unsigned i = 0u; i < air_count; i++)
@@ -106,6 +135,7 @@ static placed *find_placed(air *a, const char *machine)
 int hull_places_set(const char *name, const char *machine, double x, double y, double tx_dbm, char *why,
                     unsigned cap)
 {
+	HOLD_AIRS;
 	air    *a = find_air(name, 1);
 	placed *p;
 
@@ -188,8 +218,9 @@ static void where(const placed *p, long long now, double *x, double *y)
 	*y = p->y + (p->to_y - p->y) * part;
 }
 
-int hull_places_move(const char *name, const char *machine, const double *legs, unsigned count, long long now_ms,
-                     char *why, unsigned cap)
+/* hull_places_move, the lock held. */
+static int walk(const char *name, const char *machine, const double *legs, unsigned count, long long now_ms,
+                char *why, unsigned cap)
 {
 	placed *p = find_placed(find_air(name, 0), machine);
 	double  here_x, here_y, x, y, seconds;
@@ -227,9 +258,18 @@ int hull_places_move(const char *name, const char *machine, const double *legs, 
 	return 0;
 }
 
+int hull_places_move(const char *name, const char *machine, const double *legs, unsigned count, long long now_ms,
+                     char *why, unsigned cap)
+{
+	HOLD_AIRS;
+
+	return walk(name, machine, legs, count, now_ms, why, cap);
+}
+
 int hull_places_model(const char *name, double exponent, double loss_db, double shadow_db, double fading_db,
                       unsigned long long seed, char *why, unsigned cap)
 {
+	HOLD_AIRS;
 	air *a = find_air(name, 1);
 
 	if (a == NULL || exponent < 1.0 || exponent > 8.0 || loss_db < 0.0 || loss_db > 120.0 ||
@@ -252,6 +292,8 @@ int hull_places_model(const char *name, double exponent, double loss_db, double 
 
 void hull_places_forget(const char *machine)
 {
+	HOLD_AIRS;
+
 	for (unsigned i = 0u; i < air_count; i++)
 		for (unsigned k = 0u; k < airs[i].count; k++)
 			if (strcmp(airs[i].at[k].machine, machine) == 0) {
@@ -330,59 +372,91 @@ static double heard(air *a, placed *r, placed *t, long long now)
 	return r->heard[t - a->at].dbm;
 }
 
+/* A table worked out and not yet told, copied from under the lock. */
+typedef struct {
+	char air[sizeof airs[0].name];
+	char machine[sizeof airs[0].at[0].machine];
+	char table[sizeof airs[0].at[0].told];
+	int  last;                /* the last try of one that could not be sent */
+} untold;
+
+/* What the `r`th machine of the `i`th air hears at `now_ms`, into `u` where
+ * it is not what it was last told: 1 where it is to be told, 0 where not,
+ * -1 past the air's last machine. `*moving` set where the next step may
+ * find it changed. */
+static int work_out(unsigned i, unsigned r, long long now_ms, untold *u, int *moving)
+{
+	HOLD_AIRS;
+	air   *a = &airs[i];
+	placed *p;
+	size_t at = 0u;
+
+	if (i >= air_count || r >= a->count)
+		return -1;
+	p = &a->at[r];
+	next_leg(p, now_ms);
+	if (p->to_ms > now_ms || p->leg_count != 0u || a->fading_db > 0.0)
+		*moving = 1;
+	u->table[0] = '\0';
+	for (unsigned t = 0u; t < a->count; t++) {
+		double dbm;
+
+		if (t == r)
+			continue;
+		/* The link's own, the same whichever way, and this step's. */
+		dbm = heard(a, p, &a->at[t], now_ms);
+		dbm = dbm < -127.0 ? -127.0 : dbm > 0.0 ? 0.0 : dbm;
+		if (at + 80u < sizeof u->table)
+			at += (size_t)snprintf(u->table + at, sizeof u->table - at, "%s%s=%d", at != 0u ? " " : "",
+			                       a->at[t].machine, (int)lround(dbm));
+	}
+	if (strcmp(u->table, p->told) == 0)
+		return 0;
+	memcpy(u->air, a->name, sizeof u->air);
+	memcpy(u->machine, p->machine, sizeof u->machine);
+	u->last = p->waiting && now_ms - p->waiting_since >= TELL_WAIT_MS;
+	return 1;
+}
+
+/* `u` told, or not `sent`: untold then, and the steps kept going to try it
+ * again, until the last try. 1 where it waits. */
+static int was_told(const untold *u, int sent, long long now_ms)
+{
+	HOLD_AIRS;
+	placed *p = find_placed(find_air(u->air, 0), u->machine);
+
+	if (p == NULL)
+		return 0;
+	if (sent || u->last) {
+		snprintf(p->told, sizeof p->told, "%s", u->table);
+		p->waiting = 0;
+		return 0;
+	}
+	if (!p->waiting)
+		p->waiting_since = now_ms;
+	p->waiting = 1;
+	return 1;
+}
+
 long hull_places_step(long long now_ms, int (*tell)(const char *air, const char *rx, const char *signals, int last))
 {
 	int moving = 0;
 	int waiting = 0;
 
-	for (unsigned i = 0u; i < air_count; i++) {
-		air *a = &airs[i];
+	for (unsigned i = 0u; i < MAX_AIRS; i++) {
+		untold u;
+		int    changed;
 
-		for (unsigned r = 0u; r < a->count; r++) {
-			char   table[sizeof a->at[0].told];
-			size_t at = 0u;
-			double rx, ry;
-
-			next_leg(&a->at[r], now_ms);
-			where(&a->at[r], now_ms, &rx, &ry);
-			if (a->at[r].to_ms > now_ms || a->at[r].leg_count != 0u || a->fading_db > 0.0)
-				moving = 1;
-			table[0] = '\0';
-			for (unsigned t = 0u; t < a->count; t++) {
-				double dbm;
-
-				if (t == r)
-					continue;
-				/* The link's own, the same whichever way, and this step's. */
-				dbm = heard(a, &a->at[r], &a->at[t], now_ms);
-				dbm = dbm < -127.0 ? -127.0 : dbm > 0.0 ? 0.0 : dbm;
-				if (at + 80u < sizeof table)
-					at += (size_t)snprintf(table + at, sizeof table - at, "%s%s=%d", at != 0u ? " " : "",
-					                       a->at[t].machine, (int)lround(dbm));
-			}
-			if (strcmp(table, a->at[r].told) != 0) {
-				placed *p = &a->at[r];
-				int     last = p->waiting && now_ms - p->waiting_since >= TELL_WAIT_MS;
-
-				/* Not sent: untold, and the steps kept going to try it
-				 * again, until the last try. */
-				if (tell(a->name, p->machine, table, last) == 0 || last) {
-					snprintf(p->told, sizeof p->told, "%s", table);
-					p->waiting = 0;
-				} else {
-					if (!p->waiting)
-						p->waiting_since = now_ms;
-					p->waiting = 1;
-					waiting    = 1;
-				}
-			}
-		}
+		for (unsigned r = 0u; (changed = work_out(i, r, now_ms, &u, &moving)) >= 0; r++)
+			if (changed)
+				waiting |= was_told(&u, tell(u.air, u.machine, u.table, u.last) == 0, now_ms);
 	}
 	return moving || waiting ? STEP_MS : -1;
 }
 
 int hull_places_signal(const char *name, const char *tx, const char *rx, long long now_ms, double *dbm)
 {
+	HOLD_AIRS;
 	air    *a = find_air(name, 0);
 	placed *t = find_placed(a, tx);
 	placed *r = find_placed(a, rx);
@@ -395,6 +469,7 @@ int hull_places_signal(const char *name, const char *tx, const char *rx, long lo
 
 int hull_places_where(const char *name, const char *machine, long long now_ms, double *x, double *y)
 {
+	HOLD_AIRS;
 	placed *p = find_placed(find_air(name, 0), machine);
 
 	if (p == NULL)
@@ -406,6 +481,7 @@ int hull_places_where(const char *name, const char *machine, long long now_ms, d
 
 int hull_places_retell_machine(const char *machine)
 {
+	HOLD_AIRS;
 	int any = 0;
 
 	for (unsigned i = 0u; i < air_count; i++) {
@@ -421,6 +497,7 @@ int hull_places_retell_machine(const char *machine)
 
 void hull_places_retell(const char *name)
 {
+	HOLD_AIRS;
 	air *a = find_air(name, 0);
 
 	for (unsigned i = 0u; a != NULL && i < a->count; i++)
@@ -429,6 +506,7 @@ void hull_places_retell(const char *name)
 
 int hull_places_origin(const char *name, double lat, double lon, double alt, char *why, unsigned cap)
 {
+	HOLD_AIRS;
 	air *a = find_air(name, 1);
 
 	if (a == NULL || !(lat >= -89.0 && lat <= 89.0) || !(lon >= -180.0 && lon <= 180.0) ||
@@ -446,6 +524,7 @@ int hull_places_origin(const char *name, double lat, double lon, double alt, cha
 
 int hull_places_gnss(const char *name, const char *machine, long long now_ms, hull_gnss_fix *fix)
 {
+	HOLD_AIRS;
 	air    *a = find_air(name, 0);
 	placed *p = find_placed(a, machine);
 	double  x, y, vx = 0.0, vy = 0.0;
@@ -477,6 +556,7 @@ int hull_places_gnss(const char *name, const char *machine, long long now_ms, hu
 
 int hull_places_spot_of(const char *name, const char *machine, long long now_ms, hull_places_spot *spot)
 {
+	HOLD_AIRS;
 	placed *p = find_placed(find_air(name, 0), machine);
 
 	if (p == NULL)
@@ -494,6 +574,7 @@ int hull_places_spot_of(const char *name, const char *machine, long long now_ms,
 
 int hull_places_links(const char *name, const char *rx, long long now_ms, hull_places_link *links, unsigned cap)
 {
+	HOLD_AIRS;
 	air    *a = find_air(name, 0);
 	placed *r = find_placed(a, rx);
 	int     n = 0;
@@ -519,6 +600,7 @@ int hull_places_links(const char *name, const char *rx, long long now_ms, hull_p
 int hull_places_wall(const char *name, double x1, double y1, double x2, double y2, double db, char *why,
                      unsigned cap)
 {
+	HOLD_AIRS;
 	air *a = find_air(name, 1);
 
 	if (a == NULL) {
@@ -547,6 +629,7 @@ int hull_places_wall(const char *name, double x1, double y1, double x2, double y
 
 void hull_places_walls_clear(const char *name)
 {
+	HOLD_AIRS;
 	air *a = find_air(name, 0);
 
 	if (a == NULL)
@@ -558,6 +641,7 @@ void hull_places_walls_clear(const char *name)
 
 unsigned hull_places_walls(const char *name, double (*walls)[5], unsigned cap)
 {
+	HOLD_AIRS;
 	air *a = find_air(name, 0);
 
 	if (a == NULL)
@@ -569,12 +653,15 @@ unsigned hull_places_walls(const char *name, double (*walls)[5], unsigned cap)
 
 double hull_places_walls_between(const char *name, double ax, double ay, double bx, double by)
 {
+	HOLD_AIRS;
+
 	return walls_between(find_air(name, 0), ax, ay, bx, by);
 }
 
 int hull_places_walk_later(const char *name, const char *machine, const double *legs, unsigned count, char *why,
                            unsigned cap)
 {
+	HOLD_AIRS;
 	placed *p = find_placed(find_air(name, 0), machine);
 
 	if (p == NULL) {
@@ -597,6 +684,7 @@ int hull_places_walk_later(const char *name, const char *machine, const double *
 
 int hull_places_begin(const char *machine, long long now_ms)
 {
+	HOLD_AIRS;
 	int  begun = 0;
 	char why[160];
 
@@ -605,7 +693,7 @@ int hull_places_begin(const char *machine, long long now_ms)
 
 		if (p == NULL || p->walk_count == 0u)
 			continue;
-		if (hull_places_move(airs[i].name, machine, &p->walk[0][0], p->walk_count, now_ms, why, sizeof why) == 0)
+		if (walk(airs[i].name, machine, &p->walk[0][0], p->walk_count, now_ms, why, sizeof why) == 0)
 			begun++;
 		p->walk_count = 0u;
 	}

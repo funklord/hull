@@ -15,6 +15,7 @@
 #include <net/if.h>
 #include <netinet/in.h>
 #include <poll.h>
+#include <pthread.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -312,6 +313,34 @@ static void on_air_send(int fd, unsigned kind, unsigned sf, int marker, char tag
 
 	send_raw(fd, radio, radio_frame(radio, kind, sf, marker, tag));
 	usleep(30000);
+}
+
+/* The core's loop beside the relay: `mover` placed on air "race" walked by
+ * legs of no length and the air stepped, until told to stop. */
+static int race_over;
+
+static int race_tell(const char *air, const char *rx, const char *signals, int last)
+{
+	(void)air;
+	(void)rx;
+	(void)signals;
+	(void)last;
+	return 0;
+}
+
+static void *race_loop(void *arg)
+{
+	const double legs[] = { 10.0, 0.0, 0.0, 20.0, 0.0, 0.0, 10.0, 0.0, 0.0 };
+	char         why[256];
+
+	(void)arg;
+	while (!__atomic_load_n(&race_over, __ATOMIC_RELAXED)) {
+		long long now = (long long)ms_now();
+
+		(void)hull_places_move("race", "mover", legs, 3u, now, why, sizeof why);
+		(void)hull_places_step(now, race_tell);
+	}
+	return NULL;
 }
 
 /* An ARP request from MAC ...:`me`, address 10.55.0.`me`, for 10.55.0.`whom`. */
@@ -2789,6 +2818,40 @@ int main(void)
 		close(a);
 		close(b);
 		close(r);
+	}
+	/* The relay weighs each LoRa packet by the places the core's loop is
+	 * moving. Without places.c's lock both threads ended one leg, the
+	 * count of those left went past zero, and the core died in a memmove
+	 * of 100 GB: five runs of five within a second or so, so two are
+	 * given. ThreadSanitizer (make check-tsan) says it whether or not. */
+	{
+		int       tx = port_of("lora-race", "tx");
+		int       mover = port_of("lora-race", "mover");
+		uint8_t   radio[26u + 8u];
+		size_t    n = radio_frame(radio, 1u, 7u, 0, 'r');
+		uint8_t   got[128];
+		uint64_t  until = ms_now() + 2000u;
+		unsigned  heard = 0u;
+		pthread_t loop;
+		char      why[256] = "";
+
+		if (hull_places_set("race", "tx", 0.0, 0.0, 20.0, why, sizeof why) != 0 ||
+		    hull_places_set("race", "mover", 10.0, 0.0, 20.0, why, sizeof why) != 0)
+			fail("placing the radios", why);
+		if (pthread_create(&loop, NULL, race_loop, NULL) != 0)
+			fail("a thread", strerror(errno));
+		while (ms_now() < until) {
+			send_raw(tx, radio, n);
+			if (next_raw(mover, got, sizeof got, 1000) == n)
+				heard++;
+		}
+		__atomic_store_n(&race_over, 1, __ATOMIC_RELAXED);
+		pthread_join(loop, NULL);
+		check("packets weighed while the core moves their receiver", heard > 0u);
+		hull_places_forget("tx");
+		hull_places_forget("mover");
+		close(tx);
+		close(mover);
 	}
 	printf("segment: %u cases, %u failed\n", cases, failures);
 	return failures != 0;

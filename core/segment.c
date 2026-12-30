@@ -314,6 +314,9 @@ typedef struct conn {
 	size_t   out_length;
 } conn;
 
+/* The switch's, over all below. Taken before places.c's own, which the relay
+ * takes under it to weigh a packet: the loop, telling an air's tables, holds
+ * none of places.c's as it comes here (places.c, THE ORDER). */
 static pthread_mutex_t    lock = PTHREAD_MUTEX_INITIALIZER;
 static segment           *segments[MAX_SEGMENTS];
 static int                wake[2] = { -1, -1 };
