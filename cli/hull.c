@@ -1196,6 +1196,50 @@ static int runs_as_other(const hull_spec *spec, const hull_sexpr_form *machine, 
 	return user[0] != '\0' && strcmp(user, "root") != 0 && strcmp(user, "0") != 0;
 }
 
+/* `path`, empty or not there, made what the tree `name` holds beneath `under`:
+ * whole beside it and renamed into place, since one filled half way, by a full
+ * disk or a kill, has something in it and would be taken for filled at every
+ * run after. Where it cannot be renamed over, a mount or a link, or nothing
+ * can be made beside it, it is filled where it is. 0, or -1 with `why`. */
+static int fill_whole(hull_store *store, const char *name, const char *under, const char *path, char *why,
+                      size_t cap)
+{
+	char        made[4500];
+	uint64_t    skipped = 0u;
+	struct stat is;
+	int         there = lstat(path, &is) == 0;
+	int         failed;
+
+	snprintf(made, sizeof made, "%s.fill-%ld", path, (long)getpid());
+	if ((!there || S_ISDIR(is.st_mode)) && mkdir(made, there ? is.st_mode & 07777u : 0700) == 0) {
+		int status = hull_store_materialize_under(store, name, under, made, &skipped, why, cap);
+
+		/* The user's own group, not one a setgid directory above gave it,
+		 * which the machine's user namespace does not map: a database
+		 * could then not take its directory for its own. */
+		if (status == 0 && (chown(made, (uid_t)-1, getgid()) != 0 ||
+		                    (there && chmod(made, is.st_mode & 07777u) != 0))) {
+			snprintf(why, cap, "%s", strerror(errno));
+			status = -1;
+		}
+		if (status == 0 && rename(made, path) == 0)
+			return 0;
+		failed = errno;
+		hull_store_remove_tree(AT_FDCWD, made);
+		if (status != 0)
+			return -1;
+		fprintf(stderr, "hull: volume %s cannot be renamed over (%s): filled where it is\n", path,
+		        strerror(failed));
+	}
+	if (hull_store_materialize_under(store, name, under, path, &skipped, why, cap) != 0)
+		return -1;
+	if (chown(path, (uid_t)-1, getgid()) != 0) {
+		snprintf(why, cap, "%s", strerror(errno));
+		return -1;
+	}
+	return 0;
+}
+
 /*
  * Each `(volume (host H) (guest G) (fill image))` of a machine on the
  * stored tree `name`, at a run: where H is not there or empty, it is
@@ -1226,7 +1270,6 @@ static int fill_volumes(const char *file, const hull_spec *spec, const hull_sexp
 		char     path[4400];
 		char     under[4096];
 		char     why[4400] = "";
-		uint64_t skipped = 0u;
 		DIR     *dir;
 		int      empty = 1;
 
@@ -1244,6 +1287,8 @@ static int fill_volumes(const char *file, const hull_spec *spec, const hull_sexp
 			snprintf(path, sizeof path, "%.*s%s", slash != NULL ? (int)(slash - file + 1) : 0,
 			         file, host);
 		}
+		while (strlen(path) > 1u && path[strlen(path) - 1u] == '/')
+			path[strlen(path) - 1u] = '\0';
 		snprintf(under, sizeof under, "%s", guest + strspn(guest, "/"));
 		while (under[0] != '\0' && under[strlen(under) - 1u] == '/')
 			under[strlen(under) - 1u] = '\0';
@@ -1279,16 +1324,8 @@ static int fill_volumes(const char *file, const hull_spec *spec, const hull_sexp
 			        "is filled from a path within it\n", file, path);
 			return -1;
 		}
-		if (hull_store_materialize_under(store, name, under, path, &skipped, why,
-		                                 sizeof why) != 0) {
+		if (fill_whole(store, name, under, path, why, sizeof why) != 0) {
 			fprintf(stderr, "%s: volume %s: %s\n", file, path, why);
-			return -1;
-		}
-		/* The user's own group, not one a setgid directory above gave it, which
-		 * the machine's user namespace does not map: a database could then not
-		 * take its directory for its own. */
-		if (chown(path, (uid_t)-1, getgid()) != 0) {
-			fprintf(stderr, "%s: volume %s: %s\n", file, path, strerror(errno));
 			return -1;
 		}
 		if (runs_as_other(spec, machine, store, name))

@@ -4146,11 +4146,21 @@ rm -rf "$root/filltree" "$root/fillvol"
 mkdir -p "$root/filltree/proc" "$root/filltree/dev" "$root/filltree/etc/app/sub"
 cp "$root/rootfs/probe" "$root/filltree/probe"
 printf 'from the image\n' > "$root/filltree/etc/app/conf"
-printf 'deeper\n' > "$root/filltree/etc/app/sub/more"
+{ echo deeper; head -c 200000 /dev/zero; } > "$root/filltree/etc/app/sub/more"
 tar -C "$root/filltree" -cf "$root/filltree.tar" .
 printf '(machine (source "tar:./filltree.tar") (backend chroot) %s %s)\n' \
 	'(volumes (volume (host "./fillvol") (guest "/etc/app") (fill image)))' \
 	'(command "/probe" "read" "/etc/app/conf" "read" "/etc/app/sub/more")' > "$root/fill.conf"
+# One that cannot be filled, here for a file past the limit on its size, is
+# left as it was, not with what had been written taken for the whole.
+timeout 60 "$hull" plan -f "$root/fill.conf" > /dev/null 2>&1
+sed "s|tar:./filltree.tar|tar/$(sha256sum "$root/filltree.tar" | cut -c1-32)|" "$root/fill.conf" > "$root/fillref.conf"
+cases=$((cases + 1))
+out=$(sh -c 'trap "" XFSZ; ulimit -f 100; exec "$1" run -f "$2" 2>&1' sh "$hull" "$root/fillref.conf" | cat)
+[ "$(ls -d "$root"/fillvol* 2> /dev/null)" = '' ] &&
+	printf '%s\n' "$out" | grep -q "volume .*/fillvol: " ||
+	fail 'a volume that could not be filled was left half filled' "$out
+$(ls -lR "$root"/fillvol*)"
 from_root 0 '^read=from the image$' -f "$root/fill.conf"
 cases=$((cases + 1))
 printf '%s\n' "$out" | grep -q '^read=deeper$' && [ -f "$root/fillvol/sub/more" ] &&
@@ -4179,6 +4189,7 @@ if grep -q "^$(id -un):" /etc/subuid 2> /dev/null && command -v newuidmap > /dev
 	unshare --user --map-auto --map-root-user rm -rf "$root/fillvol"
 fi
 rm -rf "$root/filltree" "$root/fillvol" "$root/filltree.tar"
+rm -f "$root/fillref.conf"
 # And a pack: source, the same tree packed by hull pack. On chroot it is
 # served from the pack itself, by FUSE, nothing read into the store
 # (section 3.13); where chroot cannot serve it so -- a read-only root here
