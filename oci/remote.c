@@ -128,8 +128,10 @@ int hull_remote_take(void *context, const uint8_t *data, size_t n, char *why, si
 	return 0;
 }
 
-/* Bearer realm="...",service="...",scope="..." into its parts. */
-static int challenge(const char *text, char *realm, char *service, char *scope, size_t cap)
+/* Bearer realm="...",service="...",scope="..." into its parts, each a
+ * buffer of its own size: one that does not fit its own is refused. */
+static int challenge(const char *text, char *realm, size_t realm_cap, char *service,
+                     size_t service_cap, char *scope, size_t scope_cap)
 {
 	const char *at = text;
 
@@ -141,6 +143,7 @@ static int challenge(const char *text, char *realm, char *service, char *scope, 
 		const char *equals = strchr(at, '=');
 		const char *end;
 		char       *into = NULL;
+		size_t      cap = 0u;
 		size_t      n;
 
 		while (*at == ' ' || *at == ',')
@@ -150,11 +153,11 @@ static int challenge(const char *text, char *realm, char *service, char *scope, 
 		if ((end = strchr(equals + 2, '"')) == NULL)
 			return -1;
 		if (equals - at == 5 && strncasecmp(at, "realm", 5u) == 0)
-			into = realm;
+			into = realm, cap = realm_cap;
 		else if (equals - at == 7 && strncasecmp(at, "service", 7u) == 0)
-			into = service;
+			into = service, cap = service_cap;
 		else if (equals - at == 5 && strncasecmp(at, "scope", 5u) == 0)
-			into = scope;
+			into = scope, cap = scope_cap;
 		n = (size_t)(end - equals - 2);
 		if (into != NULL) {
 			if (n >= cap)
@@ -353,7 +356,7 @@ static int authenticate(hull_remote *s, const char *text, char *why, size_t cap)
 		s->basic_mode = 1;
 		return 0;
 	}
-	if (challenge(text, realm, service, scope, sizeof realm) != 0) {
+	if (challenge(text, realm, sizeof realm, service, sizeof service, scope, sizeof scope) != 0) {
 		free(data);
 		return say(why, cap, s->img.host, "it asks for authentication hull cannot give");
 	}

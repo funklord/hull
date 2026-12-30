@@ -90,6 +90,21 @@ made() {
 		printf '%s\n' "$root/$2.$1"
 }
 
+# serve CASE: a registry of test/store_faults.py's, in $root/CASE, its
+# address in $registry.
+serve() {
+	mkdir -p "$root/$1"
+	(exec timeout -k 2 1200 python3 "$here/store_faults.py" serve "$1" "$root/$1" \
+		2> "$root/$1/log") &
+	servers="$servers $!"
+	tries=0
+	until [ -s "$root/$1/port" ] || [ "$tries" -ge 80 ]; do
+		tries=$((tries + 1))
+		sleep 0.25
+	done
+	registry=127.0.0.1:$(cat "$root/$1/port" 2> /dev/null)
+}
+
 # --- layers ------------------------------------------------------------------
 
 # A whiteout named `.` or `..` is no name in its directory: `.wh...` at a
@@ -136,6 +151,14 @@ mkdir -p "$store/tmp/left/d"
 chmod 0 "$store/tmp/left/d"
 expect 0 '' "$hull" gc
 check "gc took a tree with a directory of mode 0000" [ ! -e "$store/tmp/left" ]
+
+# --- a registry's answers ------------------------------------------------------
+
+# A challenge's service longer than the room it is read into, which was
+# held to the realm's.
+serve challenge
+expect 1 'it asks for authentication hull cannot give' "$hull" pull "$registry/fault/challenge:1" \
+	fault/challenge
 
 # --- its own end ---------------------------------------------------------------
 
