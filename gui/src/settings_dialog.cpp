@@ -642,9 +642,8 @@ void settings_dialog::add(const QString &label, const QStringList &path, const Q
 	field   f{ path, box, spec_value(text, path), quoted, words, QString() };
 	QString shown = f.was;
 
-	if (quoted && shown.size() >= 2 && shown.startsWith(QLatin1Char('"')) &&
-	    shown.endsWith(QLatin1Char('"')))
-		shown = shown.mid(1, shown.size() - 2);
+	if (quoted)
+		shown = string_value(shown);
 	/* Strings as one line, which accept() reads back. */
 	if (words && !f.was.isEmpty())
 		shown = command_line(command_in(QStringLiteral("(machine (command %1\n))").arg(f.was)));
@@ -1076,9 +1075,10 @@ void settings_dialog::accept()
 		    f.box->currentData().isValid())
 			chosen = f.box->currentData().toString();
 
-		/* Untouched words keep their spelling: the line shown is not
-		 * the text the file holds. */
-		if (f.words && chosen == f.shown)
+		/* Untouched, a field keeps its spelling: what is shown is not
+		 * always the text the file holds, a string's escapes read and a
+		 * comment beside a value no part of a new one. */
+		if (f.shown.isEmpty() ? chosen.isEmpty() || chosen == default_choice : chosen == f.shown.trimmed())
 			continue;
 		if (chosen.isEmpty() || chosen == default_choice)
 			value = QString();
@@ -1089,9 +1089,7 @@ void settings_dialog::accept()
 				written << string_text(word);
 			value = written.join(QLatin1Char(' '));
 		} else if (f.quoted)
-			value = QLatin1Char('"') + QString(chosen).replace(QLatin1Char('\\'), QStringLiteral("\\\\"))
-			                               .replace(QLatin1Char('"'), QStringLiteral("\\\"")) +
-			        QLatin1Char('"');
+			value = string_text(chosen);
 		else if (chosen.contains(QRegularExpression(QStringLiteral("[\\s()\";]"))))
 			problem = QStringLiteral("%1 is not one word").arg(chosen);
 		else

@@ -434,6 +434,20 @@ int main(int argc, char **argv)
 			check(!labels.contains(QString::fromLatin1(refused)), refused, list(labels));
 	}
 
+	/* What was not touched keeps its spelling, whatever it is: a string
+	 * with escapes in it, a value with a comment after it. */
+	{
+		const QString text = QStringLiteral("(machine (source \"dir:./rootfs\") (command \"true\")\n"
+		                                    "  (workdir \"/srv/a\\\\b\")\n"
+		                                    "  (cpus 2 ; as the old box had\n  ))\n");
+		const QString path = write(dir, QStringLiteral("spelt"), text);
+		settings_dialog dialog(path, false, hull);
+
+		dialog.accept();
+		check(dialog.result() == QDialog::Accepted, "an untouched OK is taken, a comment in a value");
+		check(read(path) == text, "an untouched OK writes no string again", read(path));
+	}
+
 	/* A command's words with quotes in them, shown so that a change to
 	 * one leaves the others what they were. */
 	{
