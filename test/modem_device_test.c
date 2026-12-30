@@ -270,10 +270,14 @@ static int plug(const char *kind, const char *how)
 {
 	struct sockaddr_un at = { .sun_family = AF_UNIX };
 	unsigned char      hello[68] = "modem_device_test";
+	char               counted[120];
 
 	memset(&g, 0, sizeof g);
 	snprintf(at.sun_path, sizeof at.sun_path, "%s/usb.sock", dir);
 	unlink(at.sun_path);
+	/* What the last passt counted goes too. */
+	snprintf(counted, sizeof counted, "%s/frames", dir);
+	unlink(counted);
 	fflush(stdout);
 	if ((g.pid = fork()) == 0) {
 		prctl(PR_SET_PDEATHSIG, SIGKILL);
@@ -392,6 +396,32 @@ static void deaf_network(void)
 	unplug();
 }
 
+/* An AT guest's frame of 69,000 bytes, past what passt takes from anyone,
+ * ends nothing: the frames before and after it reach the network. */
+static void long_frame(void)
+{
+	static unsigned char frame[69000] = { 2 };
+	unsigned long        frames, longest;
+	char                 detail[80];
+
+	if (plug("at", "counts") != 0) {
+		check("an AT modem", 0, "did not greet");
+		unplug();
+		return;
+	}
+	type_at("AT+CGDCONT=1,\"IP\",\"internet\"\r");
+	type_at("AT+CGACT=1,1\r");
+	(void)bulk_out(0x02u, frame, 1514u);
+	(void)bulk_out(0x02u, frame, sizeof frame);
+	(void)bulk_out(0x02u, frame, 1515u);
+	check("a request after a frame of 69,000 bytes",
+	      bulk_out(0x02u, frame, 60u) != 0u && control(0x80u, 0u, NULL, 0u, 2u), "not answered");
+	had(&frames, &longest, 2u);
+	snprintf(detail, sizeof detail, "the network had %lu frames, of %lu bytes at most", frames, longest);
+	check("a frame too long is dropped alone", frames == 2u && longest == 1514u, detail);
+	unplug();
+}
+
 /* A qemu that reads nothing for a while: each of its requests has its
  * answer once it does, in the order they were made. */
 static void slow_qemu(void)
@@ -494,6 +524,7 @@ int main(int argc, char **argv)
 	setenv("MODEM_TEST_DIR", dir, 1);
 
 	deaf_network();
+	long_frame();
 	slow_qemu();
 	greedy_block();
 	{

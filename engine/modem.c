@@ -93,6 +93,7 @@ static int at_kind;
 
 /* --- the wire -------------------------------------------------------------- */
 
+#define FRAME_MOST  1514u     /* an Ethernet frame, as ECM's descriptor says */
 #define QUEUE_ROOM  (256u * 1024u)
 
 /* Bytes waiting for a socket to take them. */
@@ -765,6 +766,7 @@ static void notify(session *l)
 /* --- AT commands, (modem at) --------------------------------------------------- */
 
 static void to_passt(const unsigned char *frame, size_t length);
+static void lose_frame(const char *why);
 static void flush_in(session *l);
 
 /* What the modem has said, to the guest's tty transfers waiting. */
@@ -1515,8 +1517,13 @@ static void packet(session *l, uint32_t type, uint64_t id, const unsigned char *
 		/* ECM's: a frame, the guest's own, to the network while a
 		 * context is active; MBIM's an NTB. */
 		if (at_kind) {
-			if (l->active && length - size >= 14u)
-				to_passt(body + size, length - size < n ? length - size : n);
+			size_t whole = length - size < n ? length - size : n;
+
+			/* A guest may send a longer one; passt ends at 64 KiB. */
+			if (l->active && whole > FRAME_MOST)
+				lose_frame("longer than the 1514 bytes a frame may be");
+			else if (l->active && whole >= 14u)
+				to_passt(body + size, whole);
 		} else
 			ntb_out(l, body + size, length - size < n ? length - size : n);
 		memcpy(head, body, size);
@@ -1660,7 +1667,10 @@ static void to_passt(const unsigned char *frame, size_t length)
 	enqueue(&to_network, frame, length);
 }
 
-/* The bearer's network has ended: nothing more to it or from it. */
+/* The bearer's network has ended: nothing more to it or from it. Not begun
+ * again: nothing the guest sends ends it, so it has failed on the host, a
+ * new one would know none of its connections, and a machine's own passt
+ * that ends is not begun again either. */
 static void lose_passt(const char *why)
 {
 	say("the bearer's network ended: no data until the modem is started again", why);
