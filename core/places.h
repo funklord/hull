@@ -10,6 +10,16 @@
 
 #include "gnss.h"
 
+/* The machines an air holds, and room for a table of what one hears from
+ * all the others: 63 at most, each a name of 63 characters, `=-127` and a
+ * space, and the end. A buffer a table is copied into is this long. */
+#define HULL_PLACES_MACHINES 64
+#define HULL_PLACES_TABLE    (HULL_PLACES_MACHINES * 70)
+
+/* Room for what `hull air NAME where` answers: a line for the place and
+ * one for each link, both ways. */
+#define HULL_PLACES_WHERE    (HULL_PLACES_MACHINES * 2 * 256)
+
 /* `machine` on air `air` at (x, y) metres, sending at `tx_dbm`, where it
  * stays. 0, or -1 with why. */
 int hull_places_set(const char *air, const char *machine, double x, double y, double tx_dbm, char *why,

@@ -88,6 +88,7 @@
 #include "line.h"
 #include "matrix.h"
 #include "names.h"
+#include "places.h"
 #include "plan.h"
 #include "registry.h"
 #include "runtime.h"
@@ -11605,7 +11606,7 @@ static int air_command(int argc, char **argv)
 {
 	hull_wire wire;
 	hull_msg  m = { 0 };
-	char      signals[4096] = "";
+	char      signals[HULL_PLACES_TABLE] = "";
 	size_t    at = 0u;
 	int       status;
 
@@ -11740,7 +11741,7 @@ static int air_command(int argc, char **argv)
 	if (argc == 5 && strcmp(argv[3], "where") == 0) {
 		hull_sexpr_doc  body;
 		hull_sexpr_form value;
-		static char     text[16384];
+		static char     text[HULL_PLACES_WHERE];
 
 		if ((status = connect_core(&wire, 0)) != 0) {
 			if (status == 1)

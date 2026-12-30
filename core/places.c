@@ -47,7 +47,7 @@
 #include <string.h>
 
 #define MAX_AIRS    16
-#define MAX_PLACED  64
+#define MAX_PLACED  HULL_PLACES_MACHINES
 #define STEP_MS     200
 #define TELL_WAIT_MS 30000    /* a table not sent is tried this long, then given up */
 #define MAX_LEGS    16
@@ -67,7 +67,7 @@ typedef struct {
 	double    legs[MAX_LEGS][3]; /* the legs after this one: x, y, seconds */
 	unsigned  leg_count;
 	double    tx_dbm;
-	char      told[2048];     /* the table it was last sent */
+	char      told[HULL_PLACES_TABLE]; /* the table it was last sent */
 	int       waiting;        /* a table not sent, tried again each step */
 	long long waiting_since;  /* since when, ms */
 	double    walk[MAX_LEGS + 1][3]; /* a walk from its plan, begun as it runs */
@@ -409,9 +409,9 @@ static int work_out(unsigned i, unsigned r, long long now_ms, untold *u, int *mo
 		/* The link's own, the same whichever way, and this step's. */
 		dbm = heard(a, p, &a->at[t], now_ms);
 		dbm = dbm < -127.0 ? -127.0 : dbm > 0.0 ? 0.0 : dbm;
-		if (at + 80u < sizeof u->table)
-			at += (size_t)snprintf(u->table + at, sizeof u->table - at, "%s%s=%d", at != 0u ? " " : "",
-			                       a->at[t].machine, (int)lround(dbm));
+		/* It fits, whatever the names: HULL_PLACES_TABLE. */
+		at += (size_t)snprintf(u->table + at, sizeof u->table - at, "%s%s=%d", at != 0u ? " " : "",
+		                       a->at[t].machine, (int)lround(dbm));
 	}
 	if (strcmp(u->table, p->told) == 0)
 		return 0;

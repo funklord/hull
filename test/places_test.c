@@ -19,7 +19,7 @@ static unsigned failures;
 
 #define FAIL(...) (failures++, printf("FAIL: "), printf(__VA_ARGS__), printf("\n"))
 
-static char heard[8][2048];
+static char heard[8][HULL_PLACES_TABLE];
 static char hearer[8][64];
 static unsigned told;
 static char refused[64];     /* a machine whose tables are not sent, as before its port is there */
@@ -563,6 +563,31 @@ int main(void)
 		    spot.x != 7.0 || spot.y != 7.0)
 			FAIL("placed at 7 7 before its plan's walk, it walked to %g %g", spot.x, spot.y);
 		hull_places_forget("wsta");
+	}
+	/* An air full of machines with names as long as they come: each is told
+	 * of all the others, the last placed too. */
+	{
+		char     name[64];
+		unsigned most = 0u;
+
+		for (unsigned i = 0u; i < HULL_PLACES_MACHINES; i++) {
+			snprintf(name, sizeof name, "station-%02u-%052u", i, i);
+			if (hull_places_set("full", name, 100000.0 + (double)i, 0.0, 20.0, why, sizeof why) != 0)
+				FAIL("machine %u of a full air refused: %s", i, why);
+		}
+		cases++;
+		if (hull_places_set("full", "one-more", 0.0, 0.0, 20.0, why, sizeof why) == 0)
+			FAIL("a machine past the most an air holds was taken");
+		step(200000);
+		for (const char *at = heard[0]; (at = strchr(at, '=')) != NULL; at++)
+			most++;
+		cases++;
+		if (told != HULL_PLACES_MACHINES || most != HULL_PLACES_MACHINES - 1u || strstr(heard[0], name) == NULL)
+			FAIL("%u machines were told, the first of %u others in %zu bytes", told, most, strlen(heard[0]));
+		for (unsigned i = 0u; i < HULL_PLACES_MACHINES; i++) {
+			snprintf(name, sizeof name, "station-%02u-%052u", i, i);
+			hull_places_forget(name);
+		}
 	}
 	printf("places: %u cases, %u failed\n", cases, failures);
 	return failures == 0u ? 0 : 1;

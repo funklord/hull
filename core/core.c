@@ -5353,7 +5353,7 @@ static void record_line(const char *name, const char *machine, const char *signa
 	hull_places_link links[64];
 	double           x = 0.0, y = 0.0;
 	long long        now = monotonic_ms();
-	char             line[4300];
+	char             line[HULL_PLACES_TABLE + 160];   /* its time, name and place before the table */
 	int              n;
 
 	if (r == NULL)
@@ -5545,7 +5545,7 @@ static int air_where(const char *name, const char *machine, char *text, size_t c
 	at += (size_t)snprintf(text + at, cap - at, "\n");
 	/* What it hears, then what each other hears of it. */
 	n = hull_places_links(name, machine, now, links, 64u);
-	for (int i = 0; i < n && at + 200u < cap; i++)
+	for (int i = 0; i < n && at + 256u < cap; i++)
 		at += (size_t)snprintf(text + at, cap - at, "link %s %s d=%.1f tx=%.0f loss=%.1f shadow=%+.1f "
 		                       "walls=%.1f fading=%+.1f dbm=%.1f\n", machine, links[i].tx, links[i].distance_m,
 		                       links[i].tx_dbm, links[i].loss_db, links[i].shadow_db, links[i].walls_db,
@@ -5560,7 +5560,7 @@ static int air_where(const char *name, const char *machine, char *text, size_t c
 			hull_places_link back[64];
 			int              m = hull_places_links(name, others[k], now, back, 64u);
 
-			for (int i = 0; i < m && at + 200u < cap; i++)
+			for (int i = 0; i < m && at + 256u < cap; i++)
 				if (strcmp(back[i].tx, machine) == 0)
 					at += (size_t)snprintf(text + at, cap - at, "link %s %s d=%.1f tx=%.0f loss=%.1f "
 					                       "shadow=%+.1f walls=%.1f fading=%+.1f dbm=%.1f\n", others[k],
@@ -5590,7 +5590,7 @@ static int has_port(const char *key, const char *machine)
  * -1 where it should be tried again. */
 static int tell_places(const char *name, const char *machine, const char *signals, int last)
 {
-	char table[4096];
+	char table[HULL_PLACES_TABLE];
 	char why[256];
 	char lora[90];
 
@@ -5702,7 +5702,7 @@ static void handle_air(client *c, uint32_t ch, const hull_sexpr_doc *body)
 	hull_sexpr_form value;
 	char            name[80];
 	char            machine[64] = "";
-	char            signals[4096] = "";
+	char            signals[HULL_PLACES_TABLE] = "";
 	char            how[16] = "signal";
 	char            numbers[256] = "";
 	char            why[256];
@@ -5734,7 +5734,7 @@ static void handle_air(client *c, uint32_t ch, const hull_sexpr_doc *body)
 		return;
 	}
 	if (strcmp(how, "where") == 0) {
-		static char text[16384];
+		static char text[HULL_PLACES_WHERE];
 		hull_msg    m = { 0 };
 
 		if (air_where(name, machine, text, sizeof text, why, sizeof why) != 0) {
