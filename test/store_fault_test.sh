@@ -318,6 +318,39 @@ rm "$root/go"
 wait "$grower"
 expect 0 '' "$hull" manifest composefs fault/busy "$root/busy.erofs"
 
+# --- what a power cut leaves -----------------------------------------------------
+
+# An object and a manifest there by name without their bytes: the same
+# tree committed again puts them right, and so does a pull of its objects.
+mkdir -p "$root/cut"
+echo whole > "$root/cut/f"
+echo other > "$root/cut/g"
+expect 0 '' "$hull" commit "$root/cut" fault/cut
+empty() {
+	chmod u+w "$1" && : > "$1" && chmod a-w "$1"
+}
+one=$(sha256sum < "$root/cut/f" | cut -c1-64)
+two=$(sha256sum < "$root/cut/g" | cut -c1-64)
+tree=$(basename "$(readlink "$store/refs/fault/cut")")
+cp "$store/manifests/sha256/$tree" "$root/tree"
+empty "$store/objects/sha256/$(printf %.2s "$one")/$one"
+empty "$store/manifests/sha256/$tree"
+expect 1 '' "$hull" materialize fault/cut "$root/cut-out"
+expect 0 'written anew' "$hull" commit "$root/cut" fault/cut
+rm -rf "${root:?}/cut-out"
+expect 0 '' "$hull" materialize fault/cut "$root/cut-out"
+check "a tree committed again after a power cut" cmp -s "$root/cut/f" "$root/cut-out/f"
+mkdir -p "$root/objects"
+cp "$root/tree" "$root/objects/manifest"
+cp "$root/cut/f" "$root/objects/one"
+cp "$root/cut/g" "$root/objects/two"
+: > "$root/objects/go"
+serve objects
+empty "$store/objects/sha256/$(printf %.2s "$one")/$one"
+expect 0 '' "$hull" pull --objects "$registry/fault/cut:1" fault/cut
+rm -rf "${root:?}/cut-out"
+expect 0 '' "$hull" materialize fault/cut "$root/cut-out"
+
 # --- its own end ---------------------------------------------------------------
 
 stop_servers

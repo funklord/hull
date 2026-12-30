@@ -352,6 +352,33 @@ static void add_capability(buf *xattrs, const uint8_t *value, size_t length)
 	*xattrs = out;
 }
 
+/* `temp`, `size` bytes just written, given the name `final`, its digest's,
+ * unless the store has it; gone either way. One there of another size is
+ * no such file but what a power cut left of it, the name on the disk
+ * before the bytes, and is replaced. 0 there already, 1 made, or -1. */
+static int put_in_place(const char *temp, const char *final, uint64_t size)
+{
+	struct stat st;
+	int         made = 0;
+	int         failed;
+
+	if (link(temp, final) == 0) {
+		made = 1;
+	} else if (errno == EEXIST && lstat(final, &st) == 0 && (uint64_t)st.st_size != size) {
+		fprintf(stderr, "hull: store: %s held %llu bytes and not its %llu, written anew\n", final,
+		        (unsigned long long)st.st_size, (unsigned long long)size);
+		if (rename(temp, final) == 0)
+			return 1;
+		made = -1;
+	} else if (errno != EEXIST) {
+		made = -1;
+	}
+	failed = errno;
+	unlink(temp);
+	errno = failed;
+	return made;
+}
+
 /* The next `limit` bytes of `fd`, or all of it where `limit` is UINT64_MAX,
  * into the objects: hashed while copied to tmp/, then linked in under its
  * name, unless the store has it. `size`, where not NULL, is how many. */
@@ -364,6 +391,7 @@ static int store_object_of(hull_store *store, int fd, uint64_t limit, const stru
 	char           final[4300];
 	char           hex[65];
 	int            out;
+	int            failed = 0;
 	ssize_t        n = 0;
 	uint64_t       left = limit;
 	uint64_t       copied = 0u;
@@ -376,6 +404,7 @@ static int store_object_of(hull_store *store, int fd, uint64_t limit, const stru
 	while (left > 0u &&
 	       (n = read(fd, chunk, left < sizeof chunk ? (size_t)left : sizeof chunk)) > 0) {
 		hull_sha256_update(&h, chunk, (size_t)n);
+		errno = ENOSPC;   /* what a write cut short is, and says nothing of */
 		if (write(out, chunk, (size_t)n) != n) {
 			n = -1;
 			break;
@@ -387,26 +416,28 @@ static int store_object_of(hull_store *store, int fd, uint64_t limit, const stru
 	if (size != NULL)
 		*size = copied;
 	/* A limit is the size the tar gave: one that ends short is cut. */
-	if (limit != UINT64_MAX && left != 0u && n >= 0)
+	if (limit != UINT64_MAX && left != 0u && n >= 0) {
 		n = -1;
+		errno = ENODATA;
+	}
+	if (n < 0)
+		failed = errno;
 	hull_sha256_final(&h, digest);
-	if (n < 0 || fchmod(out, (st->st_mode & 0111) != 0 ? 0555 : 0444) != 0 || close(out) != 0) {
+	if (failed == 0 && fchmod(out, (st->st_mode & 0111) != 0 ? 0555 : 0444) != 0)
+		failed = errno;
+	if (close(out) != 0 && failed == 0)
+		failed = errno;
+	if (failed != 0) {
 		unlink(temp);
-		return say(why, cap, "an object could not be written", strerror(errno));
+		return say(why, cap, "an object could not be written",
+		           failed == ENODATA ? "it ends before its size" : strerror(failed));
 	}
 	hex_of(digest, hex);
 	snprintf(final, sizeof final, "%s/objects/sha256/%.2s", store->root, hex);
 	mkdir(final, 0700);
 	snprintf(final, sizeof final, "%s/objects/sha256/%.2s/%s", store->root, hex, hex);
-	*made = 0;
-	if (link(temp, final) == 0)
-		*made = 1;
-	else if (errno != EEXIST) {
-		unlink(temp);
-		return say(why, cap, final, strerror(errno));
-	}
-	unlink(temp);
-	return 0;
+	*made = put_in_place(temp, final, copied);
+	return *made >= 0 ? 0 : say(why, cap, final, strerror(errno));
 }
 
 /* The file's content into the objects, the whole of it, and `st`'s size
@@ -616,12 +647,11 @@ static int store_manifest(hull_store *store, const buf *data, char hex[65], char
 	if ((fd = mkostemp(temp, O_CLOEXEC)) < 0)
 		return say(why, cap, temp, strerror(errno));
 	if (write(fd, data->data, data->length) != (ssize_t)data->length || fchmod(fd, 0444) != 0 ||
-	    close(fd) != 0 || (link(temp, final) != 0 && errno != EEXIST)) {
+	    close(fd) != 0) {
 		unlink(temp);
 		return say(why, cap, final, strerror(errno));
 	}
-	unlink(temp);
-	return 0;
+	return put_in_place(temp, final, data->length) >= 0 ? 0 : say(why, cap, final, strerror(errno));
 }
 
 /* The directory `path` under refs/, and those in it, removed where no ref
@@ -2477,6 +2507,9 @@ int hull_store_manifest_of(hull_store *store, const char *name, char hex[65], ui
 	return *data != NULL ? 0 : -1;
 }
 
+/* sha256 of nothing. */
+#define EMPTY_OBJECT "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+
 int hull_store_object_open(hull_store *store, const uint8_t digest[32], int *executable)
 {
 	char        hex[65];
@@ -2487,8 +2520,15 @@ int hull_store_object_open(hull_store *store, const uint8_t digest[32], int *exe
 	hex_of(digest, hex);
 	snprintf(path, sizeof path, "%s/objects/sha256/%.2s/%s", store->root, hex, hex);
 	fd = open(path, O_RDONLY | O_CLOEXEC);
+	/* One of no bytes under another's name than nothing's is what a power
+	 * cut left, and no object: a pull fetches it. */
+	if (fd >= 0 && (fstat(fd, &st) != 0 || (st.st_size == 0 && strcmp(hex, EMPTY_OBJECT) != 0))) {
+		close(fd);
+		errno = ENOENT;
+		return -1;
+	}
 	if (fd >= 0 && executable != NULL)
-		*executable = fstat(fd, &st) == 0 && (st.st_mode & 0111) != 0;
+		*executable = (st.st_mode & 0111) != 0;
 	return fd;
 }
 
