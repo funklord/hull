@@ -267,15 +267,17 @@ stops() {
 }
 
 # timers MACHINE CHIP CLOCK: an STM32's timers, its clocks, CLOCK what the core
-# runs from, and its watchdog, which starts it again and says so.
+# runs from, and its watchdog, which starts it again and says so. Under
+# (icount 3), the board's own time: on the host's, at load 120, the core
+# stood while the timers ran on, and one read 202 of another's 200.
 timers() {
 	cp "${FLASH_FW:?}/timer_$2.elf" "$root/timer-$2.fw"
-	printf '(machine (source "image:./timer-%s.fw") (backend pc) (hostname "timer%s") (tuning (pc (machine %s))))\n' "$2" "$2" "$1" > "$root/timer-$2.conf"
+	printf '(machine (source "image:./timer-%s.fw") (backend pc) (hostname "timer%s") (tuning (pc (machine %s) (icount 3))))\n' "$2" "$2" "$1" > "$root/timer-$2.conf"
 	(cd "$root" && XDG_RUNTIME_DIR=$root/run-lora HULL_ESP_LORA_QEMU=$LORA_QEMU \
-		exec timeout -k 2 90 "$hull" run -f "$root/timer-$2.conf" > "$root/timer-$2.out" 2>&1) &
+		exec timeout -k 2 240 "$hull" run -f "$root/timer-$2.conf" > "$root/timer-$2.out" 2>&1) &
 	runner=$!
 	tries=0
-	until grep -aq 'cause 00000010' "$root/timer-$2.out" 2> /dev/null || [ "$tries" -ge 100 ]; do
+	until grep -aq 'cause 00000010' "$root/timer-$2.out" 2> /dev/null || [ "$tries" -ge 400 ]; do
 		tries=$((tries + 1))
 		sleep 0.5
 	done
