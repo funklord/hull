@@ -1836,7 +1836,7 @@ static int materialize_locked(hull_store *store, const char *ref, const char *un
 				close(parent);
 				goto bad;
 			}
-			if (copy_object(store, doc.data + value.content, parent, leaf, mode, why, cap) != 0) {
+			if (copy_object(store, doc.data + value.content, parent, leaf, 0600, why, cap) != 0) {
 				close(parent);
 				goto done;
 			}
@@ -1868,16 +1868,8 @@ static int materialize_locked(hull_store *store, const char *ref, const char *un
 		}
 		/* The user's, group too: what is made in a setgid directory takes
 		 * the directory's group, which a machine's user namespace, mapping
-		 * the user's own alone, cannot write under. A chown may clear a
-		 * file's setuid and setgid bits, so its mode is given again;
-		 * directories are given theirs last. */
+		 * the user's own alone, cannot write under. */
 		if (fchownat(parent, leaf, (uid_t)-1, getgid(), AT_SYMLINK_NOFOLLOW) != 0) {
-			say(why, cap, path, strerror(errno));
-			close(parent);
-			goto done;
-		}
-		if ((strcmp(kind, "reg") == 0 || strcmp(kind, "fifo") == 0) &&
-		    fchmodat(parent, leaf, mode, 0) != 0) {
 			say(why, cap, path, strerror(errno));
 			close(parent);
 			goto done;
@@ -1923,6 +1915,15 @@ static int materialize_locked(hull_store *store, const char *ref, const char *un
 			}
 			if (fd >= 0)
 				close(fd);
+		}
+		/* A file's mode, 0600 until here: a chown may clear its setuid and
+		 * setgid bits, and an xattr is not set on one its owner may not
+		 * write. Directories are given theirs last. */
+		if ((strcmp(kind, "reg") == 0 || strcmp(kind, "fifo") == 0) &&
+		    fchmodat(parent, leaf, mode, 0) != 0) {
+			say(why, cap, path, strerror(errno));
+			close(parent);
+			goto done;
 		}
 		/* The stored tree's mtime, epoch 0 (Appendix A.2), and not the
 		 * moment of its checkout: apt asks deb.debian.org for an

@@ -427,6 +427,22 @@ check "an unpack beside a gc: $(cat "$root/unpacked")" [ "$?" = 0 ]
 wait "$collector"
 check "the tree of a pack unpacked beside a gc" cmp -s "$root/cut/h" "$root/three-out/h"
 
+# --- what a tree keeps -----------------------------------------------------------
+
+# An xattr of a file its owner may not write.
+mkdir -p "$root/kept"
+echo x > "$root/kept/f"
+if python3 -c 'import os, sys; os.setxattr(sys.argv[1], "user.note", b"kept")' "$root/kept/f" 2> /dev/null; then
+	chmod 444 "$root/kept/f"
+	expect 0 '' "$hull" commit "$root/kept" fault/kept
+	expect 0 '' "$hull" materialize fault/kept "$root/kept-out"
+	check "a read-only file's xattr was left out" [ "$(python3 -c \
+		'import os, sys; print(os.getxattr(sys.argv[1], "user.note").decode())' "$root/kept-out/f" 2>&1)" = kept ]
+	check "a read-only file's mode" [ "$(stat -c %a "$root/kept-out/f")" = 444 ]
+else
+	printf 'store faults: an xattr not tried: the filesystem takes none\n'
+fi
+
 # --- its own end ---------------------------------------------------------------
 
 stop_servers
