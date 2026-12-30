@@ -1895,24 +1895,38 @@ static int store_sources(const char *file, uint8_t *data, size_t *length, int cr
 		/* A composefs image holds its owners itself. */
 		if (create && !cfs) {
 			{
-				char owners_file[4500];
-				int  list;
+				char     owners_file[4500];
+				char     made[4600];
+				uint64_t owned = 0u;
+				int      list;
+				int      ok;
 
+				/* Written beside and renamed: another run of the same
+				 * image may be starting on the one that is there. */
 				snprintf(owners_file, sizeof owners_file, "%s.owners", path);
-				list = open(owners_file, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0600);
-				if (list >= 0) {
-					uint64_t owned = 0u;
-					int      ok    = hull_store_owners(&store, name, list, &owned, why,
-					                                   sizeof why) == 0;
-
+				snprintf(made, sizeof made, "%s.%ld", owners_file, (long)getpid());
+				list = open(made, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0600);
+				ok = list >= 0 && hull_store_owners(&store, name, list, &owned, why, sizeof why) == 0;
+				if (list < 0)
+					snprintf(why, sizeof why, "%.4200s: %s", made, strerror(errno));
+				else
 					close(list);
-					if (ok && owned > 0u) {
-						add_text(&source, " (owners \"");
-						add_text(&source, owners_file);
-						add_text(&source, "\")");
-					} else {
-						unlink(owners_file);
-					}
+				if (ok && owned > 0u && rename(made, owners_file) != 0) {
+					snprintf(why, sizeof why, "%.4200s: %s", owners_file, strerror(errno));
+					ok = 0;
+				}
+				if (!ok || owned == 0u)
+					unlink(made);
+				if (!ok) {
+					fprintf(stderr, "%s: %s: its files' owners could not be listed: %s\n", file,
+					        name, why);
+					result = -1;
+					break;
+				}
+				if (owned > 0u) {
+					add_text(&source, " (owners \"");
+					add_text(&source, owners_file);
+					add_text(&source, "\")");
 				}
 			}
 		}

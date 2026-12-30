@@ -4188,6 +4188,21 @@ if grep -q "^$(id -un):" /etc/subuid 2> /dev/null && command -v newuidmap > /dev
 	# Whose it is not to remove but as they are given.
 	unshare --user --map-auto --map-root-user rm -rf "$root/fillvol"
 fi
+# A checked out tree's list of owners, which a machine reads as it starts, is
+# not the file another run of the same image then writes.
+tar -C "$root/filltree" --owner=70 --group=70 -cf "$root/filltree.tar" .
+printf '(machine (source "tar:./filltree.tar") (backend chroot) (upper "./ownup") (command "/probe" "say" "owned"))\n' \
+	> "$root/fillown.conf"
+from_root 0 '^owned$' -f "$root/fillown.conf"
+for list in "$XDG_DATA_HOME"/hull/store/checkouts/sha256/*.owners; do
+	grep -q '^70' "$list" && ln -f "$list" "$root/owners.held"
+done
+from_root 0 '^owned$' -f "$root/fillown.conf"
+cases=$((cases + 1))
+[ "$(stat -c %h "$root/owners.held")" = 1 ] ||
+	fail "a run writes over the owners' list another may be reading" "$(ls -li "$XDG_DATA_HOME"/hull/store/checkouts/sha256)"
+rm -f "$root/owners.held" "$root/fillown.conf"
+rm -rf "$root/ownup"
 rm -rf "$root/filltree" "$root/fillvol" "$root/filltree.tar"
 rm -f "$root/fillref.conf"
 # And a pack: source, the same tree packed by hull pack. On chroot it is
