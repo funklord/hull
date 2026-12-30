@@ -461,6 +461,20 @@ int main(int argc, char **argv)
 		          QString(xp).replace(QStringLiteral("\n  (mutable direct))"), QStringLiteral(")")),
 		      "a last form taken out, the paren rejoining its line",
 		      spec_with(xp, { QStringLiteral("mutable") }, QString(), &why));
+		/* Below a comment, the paren kept from joining it: a paren in a
+		 * comment closes nothing, and the file no longer read. */
+		for (const char *above : { "  (memory \"1G\") ; as it had", "  ; its writes", "  (command \"a\\\";b\") ; one" }) {
+			const QString noted = QStringLiteral("(machine\n") + QString::fromLatin1(above) +
+			                      QStringLiteral("\n  (mutable direct))\n");
+			const QString left = spec_with(noted, { QStringLiteral("mutable") }, QString(), &why);
+
+			check(left == QStringLiteral("(machine\n") + QString::fromLatin1(above) + QStringLiteral("\n)\n"),
+			      "a last form taken out from below a comment", left);
+		}
+		check(spec_with(QStringLiteral("(machine\n  (command \"a;b\")\n  (mutable direct))\n"),
+		                { QStringLiteral("mutable") }, QString(), &why) ==
+		          QStringLiteral("(machine\n  (command \"a;b\"))\n"),
+		      "a semicolon in a string is no comment's");
 		check(spec_with(xp, { QStringLiteral("cpus") }, QString(), &why) ==
 		          QString(xp).replace(QStringLiteral(" (cpus 6)"), QString()),
 		      "a form beside another taken out", spec_with(xp, { QStringLiteral("cpus") },

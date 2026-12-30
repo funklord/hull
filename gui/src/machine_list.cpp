@@ -169,6 +169,25 @@ int child_of(const QString &text, int open, const QString &head)
 	return -1;
 }
 
+/* Whether `pos` is in a comment, one begun by a `;` outside a string. */
+bool in_comment(const QString &text, int pos)
+{
+	bool string = false;
+	bool comment = false;
+
+	for (int i = 0; i < pos; i++) {
+		if (comment)
+			comment = text[i] != QLatin1Char('\n');
+		else if (string && text[i] == QLatin1Char('\\'))
+			i++;
+		else if (text[i] == QLatin1Char('"'))
+			string = !string;
+		else
+			comment = !string && text[i] == QLatin1Char(';');
+	}
+	return comment;
+}
+
 /* The (machine ...) form's open, or -1 with `why`. */
 int machine_form(const QString &text, QString *why)
 {
@@ -262,7 +281,8 @@ QString spec_with(const QString &text, const QStringList &path, const QString &v
 			                      QStringLiteral("(%1 %2)").arg(path.last(), value));
 		/* Out with the spaces before it; where it began a line, the line
 		 * too if nothing else is on it, or else the newline before it, so
-		 * a closing paren after it rejoins the line above. */
+		 * a closing paren after it rejoins the line above -- but not a
+		 * comment's, which would take the paren for its own. */
 		int from = parent;
 		int to = end;
 
@@ -276,7 +296,7 @@ QString spec_with(const QString &text, const QStringList &path, const QString &v
 				after++;
 			if (after < text.size() && text[after] == QLatin1Char('\n'))
 				to = after + 1;
-			else
+			else if (!in_comment(text, from - 1))
 				from--;
 		}
 		return result.remove(from, to - from);
