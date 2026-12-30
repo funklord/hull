@@ -212,6 +212,7 @@ struct slot {
 	 * whose machine must reach nothing beyond the segment, DNS included,
 	 * but where a segment's gateway is its way out. */
 	int                forwards;
+	int                table_unsent; /* it has been told its air's table does not reach it */
 	int                exited;
 	int                code;
 	int                signal;
@@ -2274,8 +2275,10 @@ static void forget_machine(slot *s)
 {
 	char path[4300];
 
-	/* Gone from its air's places, the others' tables again without it. */
+	/* Gone from its air's places, the others' tables again without it, and
+	 * its own no longer sent. */
 	hull_places_forget(s->id);
+	hull_segment_forget(s->id);
 	gnss_forget(s->id);
 	places_due = 0;
 	if (s->kept && kept_path(s->id, path, sizeof path, ""))
@@ -5585,17 +5588,22 @@ static int has_port(const char *key, const char *machine)
 }
 
 /* A placed machine's table, worked out by places.c: sent as `signal` is,
- * into the air's record as it is, and said in the core's log where it
- * cannot be, a machine of the air having ended. 0 where it is done with,
- * -1 where it should be tried again. */
+ * into the air's record as it is. One refused is tried again (-1), as what
+ * refused it may go: a machine it names has ended, or the segment holds the
+ * most injectors it can. That is said once, in the core's log and to the
+ * machine's user on its stderr, since its radios hear everyone at -50 dBm,
+ * a room away, until a table comes. 0 where it is done with. */
 static int tell_places(const char *name, const char *machine, const char *signals, int last)
 {
 	char table[HULL_PLACES_TABLE];
 	char why[256];
 	char lora[90];
+	slot *s = find_machine(machine);
 
 	snprintf(table, sizeof table, "%s", signals);
 	if (send_signals(name, machine, table, why, sizeof why) == 0) {
+		if (s != NULL)
+			s->table_unsent = 0;
 		record_line(name, machine, signals);
 		return 0;
 	}
@@ -5616,9 +5624,22 @@ static int tell_places(const char *name, const char *machine, const char *signal
 		record_line(name, machine, signals);
 		return -1;
 	}
-	fprintf(stderr, "hull core: air %s: %s's table from places not sent: %s\n", name, machine, why);
+	if (s != NULL && !s->table_unsent) {
+		char line[500];
+		int  n = snprintf(line, sizeof line, "hull: air %s: the signals by its place do not reach this machine, "
+		                  "whose radios hear every other at -50 dBm meanwhile: %s\n", name, why);
+
+		s->table_unsent = 1;
+		keep_log(s, 2, (const uint8_t *)line, n < (int)sizeof line ? (size_t)n : sizeof line - 1u);
+		fprintf(stderr, "hull core: air %s: %s's table from places not sent, tried again for 30 s: %s\n", name,
+		        machine, why);
+	}
+	if (!last)
+		return -1;
+	fprintf(stderr, "hull core: air %s: %s's table from places not sent in 30 s, given up until it changes: %s\n",
+	        name, machine, why);
 	record_line(name, machine, signals);
-	return 0;
+	return -1;
 }
 
 /*

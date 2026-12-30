@@ -1438,6 +1438,57 @@ int main(void)
 		close(b);
 	}
 	{
+		/* Injectors that last, as an air's tables do, go with their
+		 * machine: a hundred of them one after another, then an air's
+		 * most at once beside sixteen of the user's, and no more. */
+		uint8_t  data[64];
+		size_t   len = frame(data, 0xffu, 9u, 'T');
+		int      keeper = port_of("inj-many", "keeper");
+		int      ports[HULL_PLACES_MACHINES];
+		unsigned refused = 0u;
+		char     name[32];
+		char     why[256] = "";
+		int      again;
+
+		for (unsigned i = 0u; i < 100u; i++) {
+			int guest;
+
+			snprintf(name, sizeof name, "after-%u", i);
+			guest = port_of("inj-many", name);
+			refused += hull_segment_inject("inj-many", name, data + 4, len - 4u, 0, 0u, 1000000000u, 1000u, 0u,
+			                               why, sizeof why) != 0;
+			close(guest);
+			hull_segment_forget(name);
+		}
+		if (refused != 0u)
+			fail("a hundred machines' injectors, one machine after another", why);
+		cases++;
+		again = port_of("inj-many", "after-0");
+		expect("a machine of an ended one's name hears nothing of its injector", again, 0);
+		close(again);
+		for (unsigned i = 0u; i < HULL_PLACES_MACHINES; i++) {
+			snprintf(name, sizeof name, "with-%u", i);
+			ports[i] = port_of("inj-many", name);
+			refused += hull_segment_inject("inj-many", name, data + 4, len - 4u, 0, 0u, 1000000000u, 1000u, 0u,
+			                               why, sizeof why) != 0;
+		}
+		for (unsigned i = 0u; i < 16u; i++)
+			refused += hull_segment_inject("inj-many", "keeper", data + 4, len - 4u, 0, 0u, 2u, 60000u, 0u, why,
+			                               sizeof why) != 0;
+		if (refused != 0u)
+			fail("an air's most machines, each its injector, and sixteen more", why);
+		cases++;
+		check("one past the most refused, and why",
+		      hull_segment_inject("inj-many", "keeper", data + 4, len - 4u, 0, 0u, 1u, 0u, 0u, why,
+		                          sizeof why) != 0 && strstr(why, "too many injectors") != NULL);
+		for (unsigned i = 0u; i < HULL_PLACES_MACHINES; i++) {
+			snprintf(name, sizeof name, "with-%u", i);
+			hull_segment_forget(name);
+			close(ports[i]);
+		}
+		close(keeper);
+	}
+	{
 		/* Addressed joins (Appendix D): each file draws its own machines'
 		 * addresses, so the switch refuses a machine of another id taking
 		 * one already held, or another subnet for the segment. 10.99.0.0/24

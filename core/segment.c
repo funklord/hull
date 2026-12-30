@@ -55,7 +55,9 @@
 #define MAX_PORTS    256u    /* a /24's 253 machines, and room */
 #define MAX_LEARNED  1024u
 #define MAX_RULES    32u
-#define MAX_SOURCES  16u
+/* The frames the switch puts in by itself, sets of them: a WiFi air's tables
+ * of signals, one a machine placed there, and 16 of the user's. */
+#define MAX_SOURCES  (HULL_PLACES_MACHINES + 16u)
 #define MAX_FRAME    (65536u + 64u)
 #define QUEUE_FRAMES 1000u   /* netem's limit, where none is given */
 #define MAX_CHANNELS 16u     /* a WiFi air's frequencies */
@@ -163,7 +165,7 @@ typedef struct rule {
  * bytes, `left` more to send, `every_ms` apart, next due at `next`. */
 typedef struct source {
 	char     machine[64];
-	uint8_t  frame[MAX_FRAME];
+	uint8_t *frame;      /* its own copy; NULL where randomize */
 	size_t   length;
 	int      randomize;
 	unsigned size;
@@ -628,6 +630,12 @@ static void inject_to(segment *s, port *p, const uint8_t *framed, size_t length)
 	p->way[HULL_SEGMENT_IN].count.injected++;
 }
 
+static void drop_source(source *src)
+{
+	free(src->frame);
+	memset(src, 0, sizeof *src);
+}
+
 /* A segment's injectors fired for all that are due by `now`: a frame to
  * the target port, or every port where the target is empty. The first
  * still-pending injector's time, or UINT64_MAX. A spent one is freed. */
@@ -655,7 +663,7 @@ static uint64_t fire_sources(segment *s, uint64_t now)
 				if (src->machine[0] == '\0' || strcmp(s->ports[i]->machine, src->machine) == 0)
 					inject_to(s, s->ports[i], frame, length);
 			if (--src->left == 0u) {
-				src->used = 0;
+				drop_source(src);
 				break;
 			}
 			src->next += (uint64_t)src->every_ms * 1000000u;
@@ -3553,6 +3561,8 @@ static void *serve(void *arg)
 				if (segments[k] != NULL && segments[k]->port_count == 0u) {
 					end_capture(segments[k]);
 					free(segments[k]->on_air);
+					for (unsigned n = 0u; n < MAX_SOURCES; n++)
+						drop_source(&segments[k]->sources[n]);
 					free(segments[k]);
 					segments[k] = NULL;
 				}
@@ -3947,7 +3957,7 @@ int hull_segment_inject(const char *key, const char *machine, const unsigned cha
 		for (unsigned k = 0u; k < MAX_SOURCES; k++)
 			if (s->sources[k].used &&
 			    strcmp(s->sources[k].machine, machine != NULL ? machine : "") == 0)
-				s->sources[k].used = 0;
+				drop_source(&s->sources[k]);
 		pthread_mutex_unlock(&lock);
 		(void)!write(wake[1], "", 1u);
 		return 0;
@@ -3960,7 +3970,11 @@ int hull_segment_inject(const char *key, const char *machine, const unsigned cha
 		say(why, cap, "too many injectors on the segment");
 		return -1;
 	}
-	memset(src, 0, sizeof *src);
+	if (!randomize && (src->frame = malloc(length)) == NULL) {
+		pthread_mutex_unlock(&lock);
+		say(why, cap, "no memory for the frame");
+		return -1;
+	}
 	snprintf(src->machine, sizeof src->machine, "%s", machine != NULL ? machine : "");
 	src->randomize = randomize;
 	src->size      = size;
@@ -3976,6 +3990,24 @@ int hull_segment_inject(const char *key, const char *machine, const unsigned cha
 	pthread_mutex_unlock(&lock);
 	(void)!write(wake[1], "", 1u);
 	return 0;
+}
+
+void hull_segment_forget(const char *machine)
+{
+	pthread_mutex_lock(&lock);
+	for (unsigned i = 0u; i < MAX_SEGMENTS; i++) {
+		unsigned dropped = 0u;
+
+		for (unsigned k = 0u; segments[i] != NULL && k < MAX_SOURCES; k++)
+			if (segments[i]->sources[k].used && strcmp(segments[i]->sources[k].machine, machine) == 0) {
+				drop_source(&segments[i]->sources[k]);
+				dropped++;
+			}
+		if (dropped != 0u)
+			fprintf(stderr, "hull core: segment %s: %s has ended, and the %u injectors toward it with it\n",
+			        segments[i]->key, machine, dropped);
+	}
+	pthread_mutex_unlock(&lock);
 }
 
 int hull_segment_counts_of(const char *key, hull_segment_counts *out, unsigned cap)

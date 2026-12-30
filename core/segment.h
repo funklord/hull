@@ -245,11 +245,18 @@ int hull_segment_tamper(const char *key, const char *machine, int direction,
  * Ethernet frame (destination and source MACs and on), at least 14 bytes.
  * It bypasses the links' impairment and tamper, being the switch's own.
  * 0, or -1 and the reason in `why`: a segment no machine is on, or too
- * many sources. A `count` of 0 removes the machine's injectors.
+ * many sources, 80, of which an air's tables are one a machine. A `count`
+ * of 0 removes the machine's injectors, and so does its end
+ * (hull_segment_forget).
  */
 int hull_segment_inject(const char *key, const char *machine, const unsigned char *frame,
                         size_t length, int randomize, unsigned size, uint64_t count,
                         unsigned every_ms, uint64_t seed, char *why, size_t cap);
+
+/* `machine` has ended: its injectors go, on every segment. Its port going
+ * is not that -- a vm's qemu started again opens another, and hears what
+ * was set for it before. */
+void hull_segment_forget(const char *machine);
 
 /*
  * The frames crossing `direction` of every port `machine` has on `key`, or

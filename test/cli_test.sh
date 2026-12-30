@@ -2713,8 +2713,37 @@ grep -q '^hear=test from 02:00:00:00:00:99$' "$root/injhear.out" ||
 cases=$((cases + 1))
 "$hull" segment "$inj" 2> /dev/null | grep -Eq '^injhear +in .* injected=[1-9]' ||
 	fail "an injected frame was not counted" "$("$hull" segment "$inj" 2>&1)"
+# An injector goes with its machine: one that would last for ever, set for
+# this machine, is not heard by the next of its name on the segment, which
+# another machine has kept.
+conf injkeep "(hostname \"injkeep\") (network none) (segments \"$inj\") (command \"/probe\" \"sleep\" \"50\")"
+(cd / && exec timeout 60 "$whole_hull" run -f "$root/injkeep.conf" > "$root/injkeep.out" 2>&1) &
+injkeep=$!
+tries=0
+until "$hull" segment "$inj" 2> /dev/null | grep -q '^injkeep ' || [ "$tries" -ge 40 ]; do
+	tries=$((tries + 1))
+	sleep 0.25
+done
+"$hull" segment "$inj" inject injhear size=64 count=1000000 every=100 2> "$root/inj.err" ||
+	fail "a lasting injector was refused" "$(cat "$root/inj.err")"
 "$hull" stop --timeout 5 injhear > /dev/null 2>&1
 wait "$injrun" 2>/dev/null
+(cd / && exec timeout 60 "$whole_hull" run -f "$root/injhear.conf" > "$root/injhear.out" 2>&1) &
+injrun=$!
+tries=0
+until "$hull" segment "$inj" 2> /dev/null | grep -Eq '^injhear +in ' || [ "$tries" -ge 40 ]; do
+	tries=$((tries + 1))
+	sleep 0.25
+done
+sleep 1
+out=$("$hull" segment "$inj" 2>&1)
+cases=$((cases + 1))
+printf '%s\n' "$out" | grep -E '^injhear +in ' | grep -Eq ' injected=[1-9]|gone' &&
+	fail "a machine hears the injector of an ended one of its name" "$out"
+"$hull" stop --timeout 5 injhear > /dev/null 2>&1
+wait "$injrun" 2>/dev/null
+"$hull" stop --timeout 5 injkeep > /dev/null 2>&1
+wait "$injkeep" 2>/dev/null
 expect 1 'no machine is on that segment' "$hull" segment "gone-$$" inject all size=64 count=10
 # A machine paused: every process of it stopped where it is, its ticks,
 # a child's, ceasing while it is and going on after; a paused machine is
