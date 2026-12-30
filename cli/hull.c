@@ -5372,16 +5372,21 @@ static size_t env_pairs(const hull_sexpr_doc *doc, const hull_sexpr_form *from, 
 		     more = hull_sexpr_next(&spec->doc, &pair, &pair)) {
 			hull_sexpr_form key;
 			hull_sexpr_form value;
-			char            text[8192];
+			char           *text;
 			size_t          n;
 
 			hull_sexpr_child(&spec->doc, &pair, &key);
 			hull_sexpr_next(&spec->doc, &key, &value);
-			if (hull_sexpr_value(&spec->doc, &value, (uint8_t *)text, sizeof text - 1u, &n) != HULL_SEXPR_OK)
+			if ((text = malloc(value.extent + 1u)) == NULL ||
+			    hull_sexpr_value(&spec->doc, &value, (uint8_t *)text, value.extent, &n) != HULL_SEXPR_OK) {
+				free(text);
 				continue;
+			}
 			text[n] = '\0';
 			mine[mine_count].name = strndup((const char *)spec->doc.data + key.content, key.content_length);
-			mine[mine_count++].value = k == 0u ? env_expanded(text, items, count) : strdup(text);
+			mine[mine_count++].value = k == 0u ? env_expanded(text, items, count) : text;
+			if (k == 0u)
+				free(text);
 		}
 	}
 	for (size_t i = 0u; i < mine_count; i++)
@@ -5450,17 +5455,17 @@ static void spec_words(const hull_spec *spec, const hull_sexpr_form *record, con
 	hull_sexpr_child(&spec->doc, &entry, &item);
 	for (more = hull_sexpr_next(&spec->doc, &item, &item); more && *count < cap;
 	     more = hull_sexpr_next(&spec->doc, &item, &item)) {
-		char   text[8192];
+		char  *text = malloc(item.extent + 1u);   /* as written, no shorter than its value */
 		size_t n;
 
-		if (hull_sexpr_value(&spec->doc, &item, (uint8_t *)text, sizeof text - 1u, &n) !=
-		    HULL_SEXPR_OK)
+		if (text == NULL ||
+		    hull_sexpr_value(&spec->doc, &item, (uint8_t *)text, item.extent, &n) != HULL_SEXPR_OK) {
+			free(text);
 			continue;
+		}
 		text[n] = '\0';
-		items[*count].name = strdup(text);
-		items[*count].value = NULL;
-		if (items[*count].name != NULL)
-			(*count)++;
+		items[*count].name = text;
+		items[(*count)++].value = NULL;
 	}
 }
 

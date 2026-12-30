@@ -402,6 +402,13 @@ printf '(build (base "dir:./base") (steps (step (name "long") (run "probe say %s
 	"$long_word" > "$root/b/long.conf"
 expect 1 'step long exited 3' "$hull" build -f "$root/b/long.conf" long/2
 
+# And an image's command and env, a word of either as long.
+printf '(build (base "dir:./base") (runtime (entrypoint "/bin/probe") (cmd "say" "%s") (env (LONG "%s"))) (steps (step (name "one") (run "probe say hi"))))\n' \
+	"$long_word" "$long_word" > "$root/b/long.conf"
+expect 0 '' "$hull" build -f "$root/b/long.conf" long/3
+expect 0 '\(cmd "?say"? "?x{9000}"?\)' "$hull" manifest show long/3
+expect 0 '\(LONG "?x{9000}"?\)' "$hull" manifest show long/3
+
 # A multi-stage Dockerfile: hull import keeps every stage, a later one's
 # FROM and COPY --from reach an earlier one's tree, by name and by number,
 # the last is a scratch image holding only what it copied, and all of it
