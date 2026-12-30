@@ -2417,7 +2417,7 @@ Over keeping no owners, since a postinst chowning to its package's user fails ot
 - **The hash** (`plan/matrix.c`): sha256 of the resolved machine, engine and class. The plan carries `(root (fields F ...) (hash sha256:HEX))`.
 - **The core** (`core/core.c`) calls the helper before create, exec or dial, and stop; a stop still stops if the log fails.
 - **docker:** `(security (allow CAP ...))` as container root; a record and gate against accident, not a boundary.
-- **`(network bridge)`** by `hull-root bridge`, checking the hash from the plan's bytes, the PID and the bridge, the machine staying rootless; a root-run hull accepts it itself (`root:self`); hull0's DNS relay sockets handed back; a vm's non-persistent tap (2026-11-02) that vanishes with qemu.
+- **`(network bridge)`** by `hull-root bridge`, checking the hash from the plan's bytes, the PID and the bridge, the PID's network namespace held open from the check on, so that a number reused meanwhile is given no NIC, the machine staying rootless; a root-run hull accepts it itself (`root:self`); hull0's DNS relay sockets handed back; a vm's non-persistent tap (2026-11-02) that vanishes with qemu.
 - **`devices.root`** (`engine/rootmode.c`, 2026-11-12): nodes remade as the user's in `/run/hull-root/UID/NAME`; serial and parallel on qemu; not docker. Rejected: an idmapped devtmpfs bind (not offered by the kernel), a handed-in descriptor (useless to path-opening programs).
 - Held by `make check-root`, `test/rootvm_test.sh`, inside a hull vm.
 

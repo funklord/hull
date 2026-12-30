@@ -364,8 +364,7 @@ static int listed(int fd, const char *user, const char *hash, char *const *field
 }
 
 /* Whether PID is a process of `uid`'s, in network and user namespaces
- * not this one's, as a rootless machine's init is: what the bridge op may
- * put a NIC into. */
+ * not this one's. */
 static int machine_process(long pid, uid_t uid)
 {
 	char        path[64];
@@ -399,6 +398,31 @@ static int machine_process(long pid, uid_t uid)
 
 /* `fds`, `count` of them, handed back to the caller over fd 3. 0, or 1
  * said. */
+/* PID's network namespace, open, where PID is a process of `uid`'s in
+ * network and user namespaces not this one's, as a rootless machine's init
+ * is: what the bridge op may put a NIC into. Else -1. The namespace and not
+ * the number is what is used from here on: a process that ends meanwhile
+ * leaves its number to another, whose network this must not reach. Opened
+ * first and compared at the end, so that what is checked between is the
+ * process it was opened of. */
+static int machine_network(long pid, uid_t uid)
+{
+	char        path[64];
+	struct stat held;
+	struct stat now;
+	int         net;
+
+	snprintf(path, sizeof path, "/proc/%ld/ns/net", pid);
+	if ((net = open(path, O_RDONLY | O_CLOEXEC)) < 0)
+		return -1;
+	if (!machine_process(pid, uid) || fstat(net, &held) != 0 || stat(path, &now) != 0 ||
+	    held.st_ino != now.st_ino || held.st_dev != now.st_dev) {
+		close(net);
+		return -1;
+	}
+	return net;
+}
+
 static int hand_back(const int *fds, unsigned count, const char *what)
 {
 	char            byte = 0;
@@ -488,13 +512,13 @@ static int relay_back(void)
 
 /* The bridge op's root part: hull0 made where the plan names no bridge of
  * its own, then a veth whose far end is the machine's eth0, in PID's
- * namespace, and whose near end is on the bridge, as a root core's
+ * namespace, open as `net`, and whose near end is on the bridge, as a root core's
  * chroot engine does it (engine/chroot.c's start_bridge). 0, or 1 said. */
-static int bridge(const uint8_t *plan, size_t length, size_t machine, long pid)
+static int bridge(const uint8_t *plan, size_t length, size_t machine, long pid, int net)
 {
 	char        name[IF_NAMESIZE];
 	char        near[24];
-	char        pid_text[24];
+	char        net_path[48];
 	char        why[512];
 	const char *ip = hull_hostnet_ip();
 	int         own;
@@ -502,10 +526,11 @@ static int bridge(const uint8_t *plan, size_t length, size_t machine, long pid)
 	if (plan_bridge(plan, length, machine, name, sizeof name, &own) != 0)
 		return 1;
 	snprintf(near, sizeof near, "hb%ld", pid);
-	snprintf(pid_text, sizeof pid_text, "%ld", pid);
+	/* This process's own number, ip closing what it is not given. */
+	snprintf(net_path, sizeof net_path, "/proc/%ld/fd/%d", (long)getpid(), net);
 	{
 		const char *pair[] = { ip, "link", "add", near, "type", "veth", "peer", "name", "eth0",
-		                       "netns", pid_text, NULL };
+		                       "netns", net_path, NULL };
 		const char *on[] = { ip, "link", "set", near, "master", name, "up", NULL };
 
 		if (hull_hostnet_run(pair, why, sizeof why) != 0 ||
@@ -903,6 +928,7 @@ int main(int argc, char **argv)
 	size_t          plan_length = 0u;
 	size_t          machine = 0u;
 	long            pid = 0;
+	int             net = -1;     /* the network namespace of PID */
 	char            user[64];
 	char            line[4096];
 	char            when[32];
@@ -980,7 +1006,7 @@ int main(int argc, char **argv)
 			argv[2] = hex;
 		if (strcmp(hex, argv[2]) != 0)
 			return fail("the plan on stdin is not the plan asked for", hex);
-		if (bridging && !machine_process(pid, uid))
+		if (bridging && (net = machine_network(pid, uid)) < 0)
 			return fail("not a machine of this user's, in namespaces of its own", argv[3]);
 	}
 
@@ -1063,5 +1089,5 @@ int main(int argc, char **argv)
 		return devices(plan, plan_length, machine, argv[3], uid, gid);
 	if (partitioned)
 		return cpus(plan, plan_length, machine, argv[3], uid, hold);
-	return bridging ? bridge(plan, plan_length, machine, pid) : tap(plan, plan_length, machine);
+	return bridging ? bridge(plan, plan_length, machine, pid, net) : tap(plan, plan_length, machine);
 }
