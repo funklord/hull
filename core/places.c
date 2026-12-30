@@ -52,6 +52,7 @@
 #define TELL_WAIT_MS 30000    /* a table not sent is tried this long, then given up */
 #define MAX_LEGS    16
 #define MAX_WALLS   64
+#define NO_AIR      "machines are placed on %u airs at most, and each has one"
 #define NEAR        1e-9      /* metres, and their products, taken as none */
 
 typedef struct {
@@ -76,7 +77,9 @@ typedef struct {
 } placed;
 
 typedef struct {
-	char   name[80];
+	char   name[80];          /* "" where the entry is free */
+	int    set_up;            /* its path loss or its origin set by hand */
+	unsigned long long emptied; /* when its last machine went, by `emptyings` */
 	double exponent;
 	double loss_db;
 	double shadow_db;         /* a link's fixed deviation, its standard deviation */
@@ -91,7 +94,7 @@ typedef struct {
 } air;
 
 static air airs[MAX_AIRS];
-static unsigned air_count;
+static unsigned long long emptyings;
 
 /* Guards the airs; after segment.c's lock, never before it (above). */
 static pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
@@ -110,18 +113,55 @@ static void let_go(pthread_mutex_t **held)
 /* The lock held to the end of the function, whichever way it returns. */
 #define HOLD_AIRS pthread_mutex_t *held __attribute__((cleanup(let_go), unused)) = take_lock()
 
+static int is_empty(const air *a)
+{
+	return a->count == 0u;
+}
+
+/* `a`, if nothing is on it and nobody set it up, is an entry again: the
+ * next machine to name it finds what an air never named has. */
+static void drop_unused(air *a)
+{
+	if (a != NULL && is_empty(a) && !a->set_up && a->wall_count == 0u)
+		a->name[0] = '\0';
+}
+
+/* An entry for air `name`, NULL where every air has a machine on it. An
+ * empty one set up by hand -- its walls placed, and the machines yet to
+ * come, or between two runs of a test -- is kept until its room is wanted;
+ * then the one longest empty goes. */
+static air *room_for(const char *name)
+{
+	air *room = NULL;
+
+	for (unsigned i = 0u; i < MAX_AIRS; i++)
+		if (airs[i].name[0] == '\0')
+			return &airs[i];
+	for (unsigned i = 0u; i < MAX_AIRS; i++)
+		if (is_empty(&airs[i]) && (room == NULL || airs[i].emptied < room->emptied))
+			room = &airs[i];
+	if (room != NULL)
+		fprintf(stderr, "hull core: air %s: no machine is on it, and its room is wanted for air %s, %u airs "
+		        "being the most: its path loss, its origin and its %u walls are forgotten\n", room->name, name,
+		        MAX_AIRS, room->wall_count);
+	return room;
+}
+
 static air *find_air(const char *name, int make)
 {
-	for (unsigned i = 0u; i < air_count; i++)
-		if (strcmp(airs[i].name, name) == 0)
+	air *a;
+
+	for (unsigned i = 0u; i < MAX_AIRS; i++)
+		if (name[0] != '\0' && strcmp(airs[i].name, name) == 0)
 			return &airs[i];
-	if (!make || air_count == MAX_AIRS || strlen(name) >= sizeof airs[0].name)
+	if (!make || name[0] == '\0' || strlen(name) >= sizeof airs[0].name || (a = room_for(name)) == NULL)
 		return NULL;
-	memset(&airs[air_count], 0, sizeof airs[air_count]);
-	snprintf(airs[air_count].name, sizeof airs[air_count].name, "%s", name);
-	airs[air_count].exponent = 3.0;
-	airs[air_count].loss_db = 40.0;
-	return &airs[air_count++];
+	memset(a, 0, sizeof *a);
+	snprintf(a->name, sizeof a->name, "%s", name);
+	a->exponent = 3.0;
+	a->loss_db = 40.0;
+	a->emptied = ++emptyings;
+	return a;
 }
 
 static placed *find_placed(air *a, const char *machine)
@@ -140,12 +180,13 @@ int hull_places_set(const char *name, const char *machine, double x, double y, d
 	placed *p;
 
 	if (a == NULL) {
-		snprintf(why, cap, "places on %u airs at most", MAX_AIRS);
+		snprintf(why, cap, NO_AIR, MAX_AIRS);
 		return -1;
 	}
 	if ((p = find_placed(a, machine)) == NULL) {
 		if (a->count == MAX_PLACED || strlen(machine) >= sizeof p->machine) {
 			snprintf(why, cap, "%u machines placed on an air at most", MAX_PLACED);
+			drop_unused(a);
 			return -1;
 		}
 		p = &a->at[a->count++];
@@ -277,11 +318,15 @@ int hull_places_model(const char *name, double exponent, double loss_db, double 
 
 	if (a == NULL || exponent < 1.0 || exponent > 8.0 || loss_db < 0.0 || loss_db > 120.0 ||
 	    shadow_db < 0.0 || shadow_db > 30.0 || fading_db < 0.0 || fading_db > 30.0) {
-		snprintf(why, cap, a == NULL ? "places on 16 airs at most"
-		                             : "a path loss's exponent is 1 to 8, its loss at a metre 0 to 120 dB, its "
-		                               "shadowing and fading 0 to 30 dB");
+		if (a == NULL)
+			snprintf(why, cap, NO_AIR, MAX_AIRS);
+		else
+			snprintf(why, cap, "a path loss's exponent is 1 to 8, its loss at a metre 0 to 120 dB, its "
+			         "shadowing and fading 0 to 30 dB");
+		drop_unused(a);
 		return -1;
 	}
+	a->set_up = 1;
 	a->exponent = exponent;
 	a->loss_db = loss_db;
 	a->shadow_db = shadow_db;
@@ -297,7 +342,7 @@ void hull_places_forget(const char *machine)
 {
 	HOLD_AIRS;
 
-	for (unsigned i = 0u; i < air_count; i++)
+	for (unsigned i = 0u; i < MAX_AIRS; i++)
 		for (unsigned k = 0u; k < airs[i].count; k++)
 			if (strcmp(airs[i].at[k].machine, machine) == 0) {
 				memmove(&airs[i].at[k], &airs[i].at[k + 1], (airs[i].count - k - 1u) * sizeof airs[i].at[0]);
@@ -307,6 +352,10 @@ void hull_places_forget(const char *machine)
 					/* The indices moved: weighed again at the next step. */
 					for (unsigned l = 0u; l < MAX_PLACED; l++)
 						airs[i].at[j].heard[l].weighed = 0;
+				}
+				if (is_empty(&airs[i])) {
+					airs[i].emptied = ++emptyings;
+					drop_unused(&airs[i]);
 				}
 				break;
 			}
@@ -394,7 +443,7 @@ static int work_out(unsigned i, unsigned r, long long now_ms, untold *u, int *mo
 	placed *p;
 	size_t at = 0u;
 
-	if (i >= air_count || r >= a->count)
+	if (r >= a->count)
 		return -1;
 	p = &a->at[r];
 	next_leg(p, now_ms);
@@ -487,7 +536,7 @@ int hull_places_retell_machine(const char *machine)
 	HOLD_AIRS;
 	int any = 0;
 
-	for (unsigned i = 0u; i < air_count; i++) {
+	for (unsigned i = 0u; i < MAX_AIRS; i++) {
 		placed *p = find_placed(&airs[i], machine);
 
 		if (p != NULL) {
@@ -514,11 +563,15 @@ int hull_places_origin(const char *name, double lat, double lon, double alt, cha
 
 	if (a == NULL || !(lat >= -89.0 && lat <= 89.0) || !(lon >= -180.0 && lon <= 180.0) ||
 	    !(alt >= -1000.0 && alt <= 100000.0)) {
-		snprintf(why, cap, a == NULL ? "places on 16 airs at most"
-		                             : "an origin's latitude is -89 to 89, its longitude -180 to 180, its "
-		                               "altitude -1000 to 100000 metres");
+		if (a == NULL)
+			snprintf(why, cap, NO_AIR, MAX_AIRS);
+		else
+			snprintf(why, cap, "an origin's latitude is -89 to 89, its longitude -180 to 180, its "
+			         "altitude -1000 to 100000 metres");
+		drop_unused(a);
 		return -1;
 	}
+	a->set_up = 1;
 	a->origin_lat = lat;
 	a->origin_lon = lon;
 	a->origin_alt = alt;
@@ -607,7 +660,7 @@ int hull_places_wall(const char *name, double x1, double y1, double x2, double y
 	air *a = find_air(name, 1);
 
 	if (a == NULL) {
-		snprintf(why, cap, "places on %u airs at most", MAX_AIRS);
+		snprintf(why, cap, NO_AIR, MAX_AIRS);
 		return -1;
 	}
 	if (a->wall_count == MAX_WALLS) {
@@ -616,6 +669,7 @@ int hull_places_wall(const char *name, double x1, double y1, double x2, double y
 	}
 	if (!(db >= 0.0 && db <= 100.0) || !isfinite(x1) || !isfinite(y1) || !isfinite(x2) || !isfinite(y2) ||
 	    hypot(x2 - x1, y2 - y1) < 0.01) {
+		drop_unused(a);
 		snprintf(why, cap, "a wall is X1 Y1 X2 Y2 in metres, a centimetre long at least, and 0 to 100 dB");
 		return -1;
 	}
@@ -638,6 +692,7 @@ void hull_places_walls_clear(const char *name)
 	if (a == NULL)
 		return;
 	a->wall_count = 0u;
+	drop_unused(a);
 	for (unsigned i = 0u; i < a->count; i++)
 		a->at[i].told[0] = '\0';
 }
@@ -691,7 +746,7 @@ int hull_places_begin(const char *machine, long long now_ms)
 	int  begun = 0;
 	char why[160];
 
-	for (unsigned i = 0u; i < air_count; i++) {
+	for (unsigned i = 0u; i < MAX_AIRS; i++) {
 		placed *p = find_placed(&airs[i], machine);
 
 		if (p == NULL || p->walk_count == 0u)

@@ -589,6 +589,54 @@ int main(void)
 			hull_places_forget(name);
 		}
 	}
+	/* An air is its machines': forty one after another, a machine each,
+	 * then sixteen at once, all an air's entries, and no seventeenth. */
+	{
+		char name[32];
+		char machine[32];
+		int  refused_at = -1;
+
+		for (int i = 0; i < 40 && refused_at < 0; i++) {
+			snprintf(name, sizeof name, "one-%d", i);
+			if (hull_places_set(name, "guest", 0.0, 0.0, 20.0, why, sizeof why) != 0)
+				refused_at = i;
+			hull_places_forget("guest");
+		}
+		cases++;
+		if (refused_at >= 0)
+			FAIL("air %d, the machines of those before gone, was refused: %s", refused_at, why);
+		/* The airs the cases above left machines on go. */
+		{
+			static const char *const left[] = { "ap1", "ap2", "sta", "rx", "sap", "ssta", "wap", "wsta", "vsta" };
+
+			for (unsigned i = 0u; i < sizeof left / sizeof left[0]; i++)
+				hull_places_forget(left[i]);
+		}
+		/* One set up by hand keeps its walls while nobody is on it. */
+		cases++;
+		if (hull_places_wall("walled", 0.0, 0.0, 1.0, 0.0, 10.0, why, sizeof why) != 0 ||
+		    hull_places_set("walled", "guest", 0.0, 0.0, 20.0, why, sizeof why) != 0 ||
+		    (hull_places_forget("guest"), hull_places_walls("walled", NULL, 0u)) != 1u)
+			FAIL("an air's wall went with its last machine");
+		for (int i = 0; i < 16; i++) {
+			snprintf(name, sizeof name, "all-%d", i);
+			snprintf(machine, sizeof machine, "guest-%d", i);
+			cases++;
+			if (hull_places_set(name, machine, 0.0, 0.0, 20.0, why, sizeof why) != 0)
+				FAIL("air %d of 16 at once was refused: %s", i, why);
+		}
+		cases++;
+		if (hull_places_walls("walled", NULL, 0u) != 0u)
+			FAIL("an empty air kept its walls though its room was wanted");
+		cases++;
+		if (hull_places_set("all-16", "guest", 0.0, 0.0, 20.0, why, sizeof why) == 0 ||
+		    strstr(why, "16 airs at most") == NULL)
+			FAIL("a seventeenth air with a machine on each was taken, or refused by: %s", why);
+		for (int i = 0; i < 16; i++) {
+			snprintf(machine, sizeof machine, "guest-%d", i);
+			hull_places_forget(machine);
+		}
+	}
 	printf("places: %u cases, %u failed\n", cases, failures);
 	return failures == 0u ? 0 : 1;
 }
