@@ -235,6 +235,7 @@ typedef struct walk {
 	char   *why;
 	size_t  why_cap;
 	int     user_root;    /* a tar's entries of the user's uid are root's */
+	unsigned depth;       /* a directory's walk: how many are open */
 } walk;
 
 static item *add_item(walk *w)
@@ -259,6 +260,8 @@ static int name_order(const void *a, const void *b)
 	return strcmp(*(char *const *)a, *(char *const *)b);
 }
 
+/* Not inlined: its 70 KB of the stack would be each level's of a walk. */
+__attribute__((noinline))
 static void read_xattrs(int dir, const char *name, buf *out)
 {
 	char    list[65536];
@@ -454,6 +457,8 @@ static int store_object(hull_store *store, int fd, struct stat *st, uint8_t dige
 	return 0;
 }
 
+#define WALK_DEPTH 500u
+
 static int walk_dir(hull_store *store, walk *w, int dir, const char *prefix, hull_commit *out);
 
 static void walk_item(hull_store *store, walk *w, int dir, const char *prefix, const char *name,
@@ -463,7 +468,12 @@ static void walk_item(hull_store *store, walk *w, int dir, const char *prefix, c
 	struct stat st;
 	item       *it;
 
-	snprintf(path, sizeof path, "%s%s%s", prefix, prefix[0] != '\0' ? "/" : "", name);
+	if ((size_t)snprintf(path, sizeof path, "%s%s%s", prefix, prefix[0] != '\0' ? "/" : "",
+	                     name) >= sizeof path) {
+		say(w->why, w->why_cap, prefix, "an entry of it has a path longer than a path may be");
+		w->failed = 1;
+		return;
+	}
 	if (fstatat(dir, name, &st, AT_SYMLINK_NOFOLLOW) != 0) {
 		fprintf(stderr, "hull: commit: %s: %s, left out\n", path, strerror(errno));
 		w->skipped++;
@@ -510,14 +520,23 @@ static void walk_item(hull_store *store, walk *w, int dir, const char *prefix, c
 		close(fd);
 		out->new_objects += (uint64_t)made;
 	} else if (S_ISDIR(st.st_mode)) {
-		int sub = openat(dir, name, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+		int sub;
 
+		/* Each level is a descriptor and some 9 KB of the stack. */
+		if (w->depth == WALK_DEPTH) {
+			say(w->why, w->why_cap, name, "its tree is more than 500 directories deep");
+			w->failed = 1;
+			return;
+		}
+		sub = openat(dir, name, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
 		if (sub < 0) {
 			say(w->why, w->why_cap, path, strerror(errno));
 			w->failed = 1;
 			return;
 		}
+		w->depth++;
 		walk_dir(store, w, sub, path, out);
+		w->depth--;
 	}
 }
 
@@ -532,9 +551,18 @@ static int walk_dir(hull_store *store, walk *w, int dir, const char *prefix, hul
 		w->failed = 1;
 		return -1;
 	}
-	while (!w->failed && (entry = readdir(list)) != NULL)
+	while (!w->failed) {
+		errno = 0;
+		if ((entry = readdir(list)) == NULL) {
+			if (errno != 0) {
+				say(w->why, w->why_cap, prefix, strerror(errno));
+				w->failed = 1;
+			}
+			break;
+		}
 		if (strcmp(entry->d_name, ".") != 0 && strcmp(entry->d_name, "..") != 0)
 			walk_item(store, w, dirfd(list), prefix, entry->d_name, out);
+	}
 	closedir(list);
 	return w->failed ? -1 : 0;
 }
@@ -2010,20 +2038,22 @@ int hull_store_materialize_under(hull_store *store, const char *ref, const char 
 /* --- checkouts ------------------------------------------------------------ */
 
 /* See store.h. */
-int hull_store_remove_tree(int parent, const char *name)
+/* How deep a tree is gone into with a directory open at each level: one
+ * deeper than this is moved to its tree's top and taken apart there, since
+ * a process has some thousand descriptors and a path room for two thousand
+ * directories. */
+#define REMOVE_DEPTH 100u
+
+/* hull_store_remove_tree() of `name`, `depth` directories down from the one
+ * open at `top`, -1 for the tree's own. */
+static int remove_beneath(int parent, const char *name, int top, unsigned depth, int *moved)
 {
 	int            fd = openat(parent, name, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
 	DIR           *dir;
 	struct dirent *entry;
-	int            result = 0;
+	int            result;
+	int            again;
 
-	/* Never a directory above, whoever's name this is. */
-	if (strcmp(name, ".") == 0 || strcmp(name, "..") == 0) {
-		if (fd >= 0)
-			close(fd);
-		errno = EINVAL;
-		return -1;
-	}
 	/* A directory of mode 0000, the user's own, opens once it is theirs to
 	 * read; a symlink is no directory, and fails otherwise. */
 	if (fd < 0 && errno == EACCES && fchmodat(parent, name, 0700, 0) == 0)
@@ -2031,16 +2061,44 @@ int hull_store_remove_tree(int parent, const char *name)
 	if (fd < 0)
 		return unlinkat(parent, name, 0) == 0 || errno == ENOENT ? 0 : -1;
 	fchmod(fd, 0700);
+	if (depth == REMOVE_DEPTH) {
+		static _Atomic unsigned number;
+		char                    aside[40];
+
+		close(fd);
+		do {
+			snprintf(aside, sizeof aside, ".hull-removed-%u", number++);
+			result = renameat(parent, name, top, aside);
+		} while (result != 0 && (errno == EEXIST || errno == ENOTEMPTY || errno == ENOTDIR));
+		*moved |= result == 0;
+		return result;
+	}
 	if ((dir = fdopendir(fd)) == NULL) {
 		close(fd);
 		return -1;
 	}
-	while ((entry = readdir(dir)) != NULL)
-		if (strcmp(entry->d_name, ".") != 0 && strcmp(entry->d_name, "..") != 0 &&
-		    hull_store_remove_tree(dirfd(dir), entry->d_name) != 0)
-			result = -1;
+	do {
+		again = 0;
+		result = 0;
+		rewinddir(dir);
+		while ((entry = readdir(dir)) != NULL)
+			if (strcmp(entry->d_name, ".") != 0 && strcmp(entry->d_name, "..") != 0 &&
+			    remove_beneath(dirfd(dir), entry->d_name, top < 0 ? dirfd(dir) : top,
+			                   depth + 1u, top < 0 ? &again : moved) != 0)
+				result = -1;
+	} while (again);
 	closedir(dir);
 	return unlinkat(parent, name, AT_REMOVEDIR) == 0 ? result : -1;
+}
+
+int hull_store_remove_tree(int parent, const char *name)
+{
+	/* Never a directory above, whoever's name this is. */
+	if (strcmp(name, ".") == 0 || strcmp(name, "..") == 0) {
+		errno = EINVAL;
+		return -1;
+	}
+	return remove_beneath(parent, name, -1, 0u, NULL);
 }
 
 int hull_store_checkout(hull_store *store, const char *name, int create, char *path,

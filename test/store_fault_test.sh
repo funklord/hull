@@ -477,6 +477,21 @@ expect 1 "an entry's path is not one beneath the tree" \
 expect 0 '' "$hull" commit --tar "$(made tar many-dirs)" fault/dirs
 expect 0 '' quick 10 "$hull" manifest composefs fault/dirs "$root/dirs.erofs"
 
+# --- a deep tree -----------------------------------------------------------------
+
+# 1500 directories one in another, which a layer may hold in 5 KB: refused,
+# where the walk ran out of its stack, and taken away again, where the
+# removal ran out of descriptors.
+expect 1 'its tree is more than 500 directories deep' "$hull" load "$(made archive deep)" fault/deep
+check "a deep tree was left in tmp/" [ -z "$(ls -A "$store/tmp")" ]
+# And one of 400, past the 110 at which it ran out, committed and made.
+mkdir -p "$root/deep"
+(cd "$root/deep" && mkdir -p "$(printf 'd/%.0s' $(seq 400))" && echo f > "$(printf 'd/%.0s' $(seq 400))f")
+expect 0 '' "$hull" commit "$root/deep" fault/deep
+expect 0 '' "$hull" materialize fault/deep "$root/deep-out"
+check "a tree 400 deep" cmp -s "$root/deep/$(printf 'd/%.0s' $(seq 400))f" \
+	"$root/deep-out/$(printf 'd/%.0s' $(seq 400))f"
+
 # --- its own end ---------------------------------------------------------------
 
 stop_servers
