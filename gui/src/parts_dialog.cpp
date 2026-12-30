@@ -13,6 +13,7 @@
 #include <QPixmap>
 #include <QProcess>
 #include <QPushButton>
+#include <QSignalBlocker>
 #include <QTimer>
 #include <QTreeWidget>
 #include <QVBoxLayout>
@@ -104,8 +105,9 @@ void parts_dialog::reload_parts()
 }
 
 /* The chosen part: its picture where it shows one, drawn a pixel to four;
- * its measures, each with a box to set it, the boxes left alone while one
- * has the focus, so that what is being typed is not written over. */
+ * its measures, each with a box to set it, a box left alone while it has
+ * the focus and once it is changed, until Set: what was typed is not
+ * written over on the way from the box to its button. */
 void parts_dialog::reload_chosen()
 {
 	QTreeWidgetItem *chosen = parts->currentItem();
@@ -163,7 +165,11 @@ void parts_dialog::reload_chosen()
 			pair->setContentsMargins(0, 0, 0, 0);
 			pair->addWidget(box, 1);
 			pair->addWidget(set);
-			connect(set, &QPushButton::clicked, this, [this, what, box]() { set_measure(what, box->value()); });
+			connect(box, &QDoubleSpinBox::valueChanged, box, [box]() { box->setProperty("changed", true); });
+			connect(set, &QPushButton::clicked, this, [this, what, box]() {
+				if (set_measure(what, box->value()))
+					box->setProperty("changed", false);
+			});
 			measures->addRow(what + QLatin1Char(':'), row);
 		}
 		shown    = name;
@@ -171,8 +177,12 @@ void parts_dialog::reload_chosen()
 	} else {
 		for (int i = 0; i < names.size(); i++)
 			for (QDoubleSpinBox *box : measures_box->findChildren<QDoubleSpinBox *>())
-				if (box->accessibleName() == names[i] && !box->hasFocus())
+				if (box->accessibleName() == names[i] && !box->hasFocus() &&
+				    !box->property("changed").toBool()) {
+					const QSignalBlocker blocked(box);
+
 					box->setValue(values[i].first);
+				}
 	}
 	/* A display, which said its picture in half blocks: its pixels. */
 	if (!shows || !ask({ name, QStringLiteral("picture") }, &out, &error)) {
@@ -197,16 +207,19 @@ void parts_dialog::reload_chosen()
 	picture->setPixmap(QPixmap::fromImage(image.scaled(width * 4, height * 4)));
 }
 
-/* `i2c NAME WHAT VALUE`: the world the sensor measures changed. */
-void parts_dialog::set_measure(const QString &what, double value)
+/* `i2c NAME WHAT VALUE`: the world the sensor measures changed; false,
+ * and said, where it was not. */
+bool parts_dialog::set_measure(const QString &what, double value)
 {
 	QString out;
 	QString error;
 
 	if (parts->currentItem() == nullptr)
-		return;
-	if (!ask({ parts->currentItem()->text(0), what, QString::number(value, 'f', 2) }, &out, &error))
+		return false;
+	if (!ask({ parts->currentItem()->text(0), what, QString::number(value, 'f', 2) }, &out, &error)) {
 		said->setText(error);
-	else
-		said->setText(tr("%1 set to %2").arg(what, QString::number(value, 'f', 2)));
+		return false;
+	}
+	said->setText(tr("%1 set to %2").arg(what, QString::number(value, 'f', 2)));
+	return true;
 }

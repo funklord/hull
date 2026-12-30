@@ -27,7 +27,7 @@ public:
 private:
 	void reload_parts();
 	void reload_chosen();
-	void set_measure(const QString &what, double value);
+	bool set_measure(const QString &what, double value);
 	bool ask(const QStringList &words, QString *out, QString *error);
 
 	QString      hull;

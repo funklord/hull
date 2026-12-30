@@ -1024,6 +1024,12 @@ int main(int argc, char **argv)
 		      temperature != nullptr ? QString::number(temperature->value()) : QStringLiteral("none"));
 		if (temperature != nullptr) {
 			temperature->setValue(30.25);
+			/* Typed, and the measures read again before Set is pressed. */
+			QElapsedTimer waited;
+
+			waited.start();
+			while (waited.elapsed() < 2500)
+				QApplication::processEvents(QEventLoop::AllEvents, 50);
 			for (QPushButton *set : temperature->parentWidget()->findChildren<QPushButton *>())
 				set->click();
 		}
