@@ -110,13 +110,16 @@ printf '%s\n' "(machine (backend mobile) (source \"$source\") (memory \"3G\")" \
 	'  (workdir "/data/local/tmp") (env (GREETING "hello from"))' \
 	'  (volumes (volume (host "./vol") (guest "/data/local/tmp/vol"))' \
 	'           (volume (host "./ro") (guest "/data/local/tmp/ro") (mode ro)))' \
-	'  (command "sh" "-c" "echo $GREETING $(getprop ro.product.model) in $(pwd); cat vol/in.txt; echo written > vol/out.txt; echo nope > ro/out.txt; echo err >&2; exit 7"))' \
+	'  (command "sh" "-c" "echo $GREETING $(getprop ro.product.model) in $(pwd); cat vol/in.txt; echo written > vol/out.txt; echo nope > ro/out.txt; echo err >&2; dumpsys connectivity | grep -m1 Active.default.network; exit 7"))' \
 	> "$root/run.conf"
 out=$(timeout 900 "$hull" run -f run.conf 2> "$root/run.err")
 code=$?
 status "a phone's command ends the run with its status" "$code" 7 "$out $(cat "$root/run.err")"
 says "its stdout is the run's, env and workdir reaching the shell" "$out" \
 	'hello from sdk_gphone64_x86_64 in /data/local/tmp'
+cases=$((cases + 1))
+printf '%s\n' "$out" | grep -q '^Active default network: [0-9]' ||
+	fail "a phone's command ran before the phone had a network" "$out"
 says "its stderr is the run's stderr" "$(cat "$root/run.err")" 'err'
 says "a volume is pushed into the phone" "$out" 'pushed-in'
 says "a rw volume comes back with what the phone wrote" "$(cat "$root/vol/out.txt" 2>&1)" 'written'
@@ -344,6 +347,34 @@ says "the console's battery level is Android's" "$out" 'level: 42'
 timeout 30 "$hull" exec "$id" -- emu sensor set acceleration 0:9.81:0 > /dev/null 2>&1
 out=$(timeout 30 "$hull" exec "$id" -- emu sensor get acceleration 2>&1)
 says "a sensor set by the console reads back" "$out" 'acceleration = 0:9.81:0'
+# Its mobile data: with Wi-Fi off the cellular network is the default one,
+# within a minute or two of booting, and reaches the host, 10.0.2.2. gsm data denied
+# suspends it as Android sees it, and on brings it back.
+mobile() { # STATE WAITS: until the default network is MOBILE and in STATE
+	tries=0
+	until out=$(timeout 60 "$hull" exec "$id" -- dumpsys connectivity 2>&1) &&
+		n=$(printf '%s\n' "$out" | sed -n 's/^Active default network: \([0-9][0-9]*\)$/\1/p' | head -1) &&
+		printf '%s\n' "$out" | grep -q "NetworkAgentInfo{network{$n} .*ni{MOBILE.* $1 " || [ "$tries" -ge "$2" ]; do
+		tries=$((tries + 1))
+		sleep 3
+	done
+	[ "$tries" -lt "$2" ]
+}
+timeout 60 "$hull" exec "$id" -- svc wifi disable > /dev/null 2>&1
+cases=$((cases + 1))
+mobile CONNECTED 100 || fail "with its Wi-Fi off, a phone had no mobile data" \
+	"$(printf '%s\n' "$out" | grep -E 'Active default|NetworkAgentInfo\{' | cut -c1-300)"
+says "a phone's mobile data reaches the host" \
+	"$(timeout 60 "$hull" exec "$id" -- ping -c 1 -W 20 10.0.2.2 2>&1)" '1 received'
+timeout 60 "$hull" exec "$id" -- emu gsm data denied > /dev/null 2>&1
+cases=$((cases + 1))
+mobile SUSPENDED 40 || fail "gsm data denied did not suspend a phone's mobile data" \
+	"$(printf '%s\n' "$out" | grep -E 'Active default|NetworkAgentInfo\{' | cut -c1-300)"
+timeout 60 "$hull" exec "$id" -- emu gsm data on > /dev/null 2>&1
+cases=$((cases + 1))
+mobile CONNECTED 40 || fail "gsm data on did not bring a phone's mobile data back" \
+	"$(printf '%s\n' "$out" | grep -E 'Active default|NetworkAgentInfo\{' | cut -c1-300)"
+timeout 60 "$hull" exec "$id" -- svc wifi enable > /dev/null 2>&1
 # The GPU, auto, headless: software, the host's needing an X display.
 out=$(timeout 30 "$hull" exec "$id" -- sh -c 'dumpsys SurfaceFlinger | grep -m1 "^GLES"' 2>&1)
 says "gpu auto headless renders in software" "$out" 'SwiftShader'

@@ -1953,6 +1953,60 @@ static void relay_log_tail(hull_machine *m, const char *name)
 		host->log(m->core, 3, lines[i % 12u]);
 }
 
+#define NETWORK_LIMIT 300 /* seconds for a booted phone to have a network */
+
+/* Android says it has booted before its Wi-Fi and its modem are up: 150 s
+ * before, on a host at load 90 (measured 2026-12-30), and an app started
+ * in between finds no network, which a phone in a hand has by the time it
+ * is unlocked. So the command waits for a default network. Not where the
+ * phone is in airplane mode, a kept one's to be, or was given (network
+ * none), nor for a handset, whose network is its owner's; and not for ever:
+ * after that it is said, and the command runs. */
+static void wait_for_network(hull_machine *m)
+{
+	const char *const asked[] = { "shell",
+		"[ \"$(settings get global airplane_mode_on)\" = 1 ] && echo off || "
+		"dumpsys connectivity | grep -m1 -o 'Active default network: [0-9]*'", NULL };
+	const struct timespec tick = { 1, 0 };
+	struct timespec       started;
+	struct timespec       now;
+	char                  said[80];
+	char                  line[200];
+
+	if (m->device || (m->cuttlefish && !m->nat))
+		return;
+	clock_gettime(CLOCK_MONOTONIC, &started);
+	for (;;) {
+		pthread_mutex_lock(&m->lock);
+		int stopping = m->stopping;
+		pthread_mutex_unlock(&m->lock);
+
+		if (stopping || emulator_gone(m))
+			return;
+		if (adb(m, said, sizeof said, asked) == 0) {
+			if (strncmp(said, "off", 3u) == 0) {
+				host->log(m->core, 6, "the phone is in airplane mode: its command does not wait for a network");
+				return;
+			}
+			/* `none`, which the pattern leaves as the words alone. */
+			if (strpbrk(said, "0123456789") != NULL)
+				break;
+		}
+		clock_gettime(CLOCK_MONOTONIC, &now);
+		if (now.tv_sec - started.tv_sec > NETWORK_LIMIT) {
+			snprintf(line, sizeof line, "the phone has booted and has no network after %d s: its command runs "
+			         "without one", NETWORK_LIMIT);
+			host->log(m->core, 3, line);
+			return;
+		}
+		nanosleep(&tick, NULL);
+	}
+	clock_gettime(CLOCK_MONOTONIC, &now);
+	snprintf(line, sizeof line, "the phone had a network %ld s after it booted",
+	         (long)(now.tv_sec - started.tv_sec));
+	host->log(m->core, 6, line);
+}
+
 /* Boot, then the command, then the end: the machine's life on a thread
  * of its own. */
 static void *run_machine(void *arg)
@@ -2088,6 +2142,8 @@ static void *run_machine(void *arg)
 		if (tries > 20)
 			host->log(m->core, 2, "the phone's keyguard is still shown a minute after it was dismissed");
 	}
+	if (booted)
+		wait_for_network(m);
 	if (booted && push_volumes(m) != 0)
 		booted = 0;
 	if (booted) {
