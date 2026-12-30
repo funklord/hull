@@ -5102,8 +5102,36 @@ static int unpack_tar(const char *from, const char *laid, char *why, size_t cap)
 	return result;
 }
 
+/* Whether `c` is of the class `*pattern` is at, `[a-z]` or `[^...]`, a
+ * backslash keeping the byte after it plain; `*pattern` past it. 0 too where
+ * the class does not close, which matches nothing. */
+static int ignore_class(const char **pattern, char c)
+{
+	const char *p = *pattern + 1;
+	int         other = *p == '^';
+	int         in = 0;
+
+	p += other;
+	for (int first = 1; *p != '\0' && (first || *p != ']'); first = 0) {
+		unsigned char low;
+		unsigned char high;
+
+		p += *p == '\\' && p[1] != '\0';
+		low = high = (unsigned char)*p++;
+		if (*p == '-' && p[1] != ']' && p[1] != '\0') {
+			p++;
+			p += *p == '\\' && p[1] != '\0';
+			high = (unsigned char)*p++;
+		}
+		in |= (unsigned char)c >= low && (unsigned char)c <= high;
+	}
+	*pattern = p + (*p == ']');
+	return *p == ']' && c != '\0' && c != '/' && in != other;
+}
+
 /* Whether `name` matches `pattern`, Go's filepath.Match as .dockerignore
- * reads it: `*` and `?` within a component, `**` across them. */
+ * reads it: `*`, `?` and `[a-z]` within a component, `**` across them, and a
+ * backslash before one of these for itself. */
 static int ignore_match(const char *pattern, const char *name)
 {
 	for (;;) {
@@ -5128,9 +5156,18 @@ static int ignore_match(const char *pattern, const char *name)
 		}
 		if (*pattern == '\0')
 			return *name == '\0' || *name == '/';  /* a directory's contents go with it */
-		if (*name == '\0' || (*pattern != '?' && *pattern != *name) ||
-		    (*pattern == '?' && *name == '/'))
+		if (*pattern == '[') {
+			if (!ignore_class(&pattern, *name++))
+				return 0;
+			continue;
+		}
+		if (*pattern == '\\' && pattern[1] != '\0') {
+			if (*++pattern != *name)
+				return 0;
+		} else if (*name == '\0' || (*pattern != '?' && *pattern != *name) ||
+		           (*pattern == '?' && *name == '/')) {
 			return 0;
+		}
 		pattern++;
 		name++;
 	}

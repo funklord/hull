@@ -494,6 +494,9 @@ tar -czf "$root/ad/ctx/app.tar.gz" -C "$root/ad/base" app
 : > "$root/ad/ctx/a.log"
 : > "$root/ad/ctx/keep.log"
 : > "$root/ad/ctx/deep/stays"
+for name in m.py m.pyc m.pyo lib.a lib.o '[plain]' p; do
+	: > "$root/ad/ctx/$name"
+done
 cat > "$root/ad/ctx/.dockerignore" <<'IGNORE'
 # what no image wants
 .git
@@ -503,6 +506,9 @@ logs/
 **/secret
 *.tar
 *.tar.gz
+*.py[cod]
+lib.[^a]
+\[plain]
 IGNORE
 cat > "$root/ad/ctx/Dockerfile" <<'DOCKERFILE'
 FROM scratch
@@ -516,7 +522,7 @@ expect 0 '' "$hull" materialize added/1 "$root/ad/tree"
 check 'ADD unpacked a tar at /' grep -q 'in the base' "$root/ad/tree/etc/from-tar"
 check 'and a gzipped one at a path' grep -q 'in the app' "$root/ad/tree/opt/app/app"
 check 'the context came' [ -f "$root/ad/tree/src/deep/stays" ]
-check 'the ignored did not' [ "$(cd "$root/ad/tree/src" && ls -A | LC_ALL=C sort | tr '\n' ' ')" = '.dockerignore Dockerfile deep hull.conf keep.log ' ]
+check 'the ignored did not' [ "$(cd "$root/ad/tree/src" && ls -A | LC_ALL=C sort | tr '\n' ' ')" = '.dockerignore Dockerfile deep hull.conf keep.log lib.a m.py p ' ]
 check 'nor a deep match' [ ! -e "$root/ad/tree/src/deep/er/secret" ]
 cp -a "$root/b/base" "$root/ad/full"
 mkdir "$root/ad/full/held"
