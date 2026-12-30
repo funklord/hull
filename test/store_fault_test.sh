@@ -294,6 +294,13 @@ mkdir -p "$store/mounts"
 expect 0 '' "$hull" gc
 check "gc took an image half made" [ -z "$(ls -A "$store/mounts")" ]
 
+# A ref where others were beneath its name, and one where another still is.
+expect 0 '' "$hull" tag locked/app under/a/b
+expect 1 'under: other refs are beneath it' "$hull" tag locked/app under
+expect 0 '' "$hull" tag -d under/a/b
+expect 0 '' "$hull" tag locked/app under
+expect 0 '^under[[:space:]]' "$hull" images
+
 # --- its own end ---------------------------------------------------------------
 
 stop_servers

@@ -613,6 +613,30 @@ static int store_manifest(hull_store *store, const buf *data, char hex[65], char
 	return 0;
 }
 
+/* The directory `path` under refs/, and those in it, removed where no ref
+ * is beneath: what untagging team/app leaves of team. One with a ref in it
+ * stays, rmdir() taking none that is not empty. */
+static void prune_refs(const char *path)
+{
+	DIR           *dir = opendir(path);
+	struct dirent *entry;
+
+	while (dir != NULL && (entry = readdir(dir)) != NULL) {
+		char        sub[4700];
+		struct stat st;
+
+		if (strcmp(entry->d_name, ".") == 0 || strcmp(entry->d_name, "..") == 0 ||
+		    fstatat(dirfd(dir), entry->d_name, &st, AT_SYMLINK_NOFOLLOW) != 0 ||
+		    !S_ISDIR(st.st_mode) ||
+		    snprintf(sub, sizeof sub, "%s/%s", path, entry->d_name) >= (int)sizeof sub)
+			continue;
+		prune_refs(sub);
+	}
+	if (dir != NULL)
+		closedir(dir);
+	rmdir(path);
+}
+
 /* refs/REF as a symlink to the manifest, replaced whole by a rename. */
 static int set_ref(hull_store *store, const char *ref, const char *hex, char *why, size_t cap)
 {
@@ -650,8 +674,14 @@ static int set_ref(hull_store *store, const char *ref, const char *hex, char *wh
 	if (rename(temp, path) != 0) {
 		int failed = errno;
 
+		if (failed == EISDIR) {
+			prune_refs(path);
+			if (rename(temp, path) == 0)
+				return 0;
+		}
 		unlink(temp);
-		return say(why, cap, path, strerror(failed));
+		return failed == EISDIR ? say(why, cap, ref, "other refs are beneath it, REF/NAME, so it "
+		                              "cannot be one itself") : say(why, cap, path, strerror(failed));
 	}
 	return 0;
 }
