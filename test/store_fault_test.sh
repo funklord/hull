@@ -92,6 +92,11 @@ expect 1 "a layer's pax header is not one" "$hull" load "$(made archive pax-back
 expect 1 'a pax header could not be read' \
 	"$hull" commit --tar "$(made tar pax-backwards)" fault/pax
 
+# GNU tar's incremental archives keep times where POSIX's header has a
+# name's beginning.
+expect 0 '' "$hull" load "$(made archive gnu-times)" fault/times
+expect 0 '\(path "etc/passwd"\)' "$hull" manifest show fault/times
+
 # --- its own end ---------------------------------------------------------------
 
 stop_servers

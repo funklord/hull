@@ -659,8 +659,10 @@ static int next_entry(layer_in *gz, entry *e, char *why, size_t cap)
 				e->name = long_name;
 				long_name = NULL;
 			} else {
+				/* The prefix in POSIX's header alone, "ustar\0": GNU's,
+				 * "ustar  ", keeps an incremental archive's times there. */
 				char *name = field_text(block, 100u);
-				char *prefix = memcmp(block + 257, "ustar", 5u) == 0 ? field_text(block + 345, 155u) :
+				char *prefix = memcmp(block + 257, "ustar", 6u) == 0 ? field_text(block + 345, 155u) :
 				                                                    strdup("");
 
 				if (name != NULL && prefix != NULL &&
