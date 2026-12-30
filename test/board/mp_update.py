@@ -75,7 +75,8 @@ try:
 	              b"import os; print('sizes', [os.stat(n)[6] for n in ('main.py', 'version')])"):
 		said = b""
 		line.sendall(typed + b"\r\n")
-		if not wait(b"\r\n>>> ", 60):
+		# As the prompt above: 60 s were too few at load 145 (2026-12-30).
+		if not wait(b"\r\n>>> ", 180):
 			sys.exit("mp_update: no answer to " + typed.decode()[:40])
 	if b"sizes [" not in said or b", 6003]" not in said:
 		sys.exit("mp_update: the files are not there: " + said.decode(errors="replace")[-200:])
