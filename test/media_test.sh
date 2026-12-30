@@ -50,6 +50,16 @@ media export "$dir/disc" "$dir/again.iso"
 check 'the collection exports' "$got" 0 "$out"
 cmp -s "$dir/disc.iso" "$dir/again.iso"
 check 'the export is the disc, byte for byte' "$?" 0 "$(cmp "$dir/disc.iso" "$dir/again.iso" 2>&1)"
+# A disk in a container is converted beside the collection, by a name that is
+# nobody's: a disk of the user's called DIR.raw was written over and removed.
+if command -v qemu-img > /dev/null 2>&1; then
+	qemu-img convert -f raw -O qcow2 "$dir/disc.iso" "$dir/boxed.qcow2"
+	printf 'mine\n' > "$dir/boxed.raw"
+	media import "$dir/boxed.qcow2" "$dir/boxed"
+	check 'a qcow2 imported' "$got" 0 "$out"
+	[ "$(cat "$dir/boxed.raw" 2>/dev/null)" = mine ] && ! ls "$dir"/boxed.raw-* > /dev/null 2>&1
+	check 'the raw disk beside it left alone' "$?" 0 "$(ls "$dir")"
+fi
 # A disc with no Rock Ridge has no owners; one whose PX entry names an
 # owner lists it for (owners PATH), as an ext disk's are, and the list is
 # no part of the disc it gives back.

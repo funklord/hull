@@ -8434,7 +8434,14 @@ static int media_import(const char *image, const char *dir)
 		pid_t pid;
 		int   child = 1;
 
-		snprintf(raw, sizeof raw, "%s.raw", dir);
+		/* A name of its own: DIR.raw may well be a disk of the user's. */
+		snprintf(raw, sizeof raw, "%s.raw-XXXXXX", dir);
+		if ((child = mkostemp(raw, O_CLOEXEC)) < 0) {
+			fprintf(stderr, "hull: media import: %s: %s\n", raw, strerror(errno));
+			return 1;
+		}
+		close(child);
+		child = 1;
 		if ((pid = fork()) == 0) {
 			execlp("qemu-img", "qemu-img", "convert", "-f", format, "-O", "raw", image, raw,
 			       (char *)NULL);
