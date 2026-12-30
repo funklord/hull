@@ -6091,5 +6091,48 @@ cases=$((cases + 1))
 	fail 'a refused .ova was left in the cache' "$(ls -AR "$root/appliance/cache")"
 rm -rf "${root:?}/appliance" "${root:?}/secret.img"
 
+# --- a pc machine's run directory and its emulator's options -------------------
+
+# With stand-ins for the emulators, which write down what they were given
+# and end: what hull makes for a run and says to qemu, no machine booted. A
+# core of its own, as a core keeps the PATH and cache it was started with.
+stand=$root/stand
+stand_hull=$(cd "$(dirname "$hull")" && pwd)/$(basename "$hull")
+rm -rf "${stand:?}"
+mkdir -p "$stand/bin" "$stand/run" "$stand/cache"
+chmod 700 "$stand/run"
+cat > "$stand/bin/qemu-system-aarch64" <<'STAND'
+#!/bin/sh
+printf '%s\n' "$@" > "${0%/*}/../args"
+run=$(sed -n 's/.*file=\(.*\)\/pflash1\.img$/\1/p' "${0%/*}/../args")
+[ -z "$run" ] || od -An -tx1 -N4 "$run/pflash1.img" >> "${0%/*}/../args"
+STAND
+chmod +x "$stand/bin/qemu-system-aarch64"
+# hull with those emulators and that cache.
+cat > "$stand/hull" <<STAND
+#!/bin/sh
+PATH='$stand/bin':\$PATH XDG_RUNTIME_DIR='$stand/run' XDG_CACHE_HOME='$stand/cache' exec '$stand_hull' "\$@"
+STAND
+chmod +x "$stand/hull"
+
+# An arm64 program's flash, 64 MB, goes with its run; and the one (state
+# DIR) holds is what the run starts from, the DIR's left as it was.
+printf '\177ELF\002\001\001\000\000\000\000\000\000\000\000\000\002\000\267\000\001\000\000\000' > "$stand/prog.elf"
+head -c 104 /dev/zero >> "$stand/prog.elf"
+printf '(machine (backend pc) (arch arm64) (source "image:./prog.elf"))\n' > "$stand/arm.conf"
+limit=60 expect 0 '' "$stand/hull" run -f "$stand/arm.conf"
+cases=$((cases + 1))
+grep -q 'if=pflash.*pflash1\.img$' "$stand/args" || fail "an arm64 program was given no flash of its own" "$(cat "$stand/args")"
+cases=$((cases + 1))
+[ -z "$(find "$stand/cache" -name 'pc-*')" ] ||
+	fail "an arm64 program's run directory was left behind" "$(find "$stand/cache" -name 'pc-*' -exec ls -la {} +)"
+mkdir "$stand/kept"
+printf 'KEPT' > "$stand/kept/pflash1.img"
+printf '(machine (backend pc) (arch arm64) (source "image:./prog.elf") (tuning (pc (state "./kept"))))\n' > "$stand/arm.conf"
+limit=60 expect 0 '' "$stand/hull" run -f "$stand/arm.conf"
+cases=$((cases + 1))
+grep -q '4b 45 50 54' "$stand/args" || fail "an arm64 program's run did not start from the flash its (state DIR) holds" "$(cat "$stand/args")"
+rm -rf "${stand:?}"
+
 printf 'cli: %u cases, %u failed\n' "$cases" "$failures"
 [ "$failures" -eq 0 ]

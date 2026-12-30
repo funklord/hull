@@ -1296,8 +1296,14 @@ static int prepare_state(hull_machine *m)
 		return -1;
 	}
 	/* The run's copy of what (state DIR) holds, where it is not used in
-	 * place: the variables, and swtpm's files. */
+	 * place: the variables or a program's own flash, and swtpm's files. */
 	if (m->state != NULL && !m->direct) {
+		snprintf(from, sizeof from, "%s/pflash1.img", m->state);
+		if (m->arm64 && m->kernel != NULL && access(from, R_OK) == 0 &&
+		    copy_file(from, run_file(m, "pflash1.img")) != 0) {
+			snprintf(m->why, sizeof m->why, "%.600s could not be copied\n", from);
+			return -1;
+		}
 		snprintf(from, sizeof from, "%s/OVMF_VARS.fd", m->state);
 		if (access(from, R_OK) == 0 && copy_file(from, run_file(m, "OVMF_VARS.fd")) != 0) {
 			snprintf(m->why, sizeof m->why, "%.600s could not be copied\n", from);
@@ -1411,6 +1417,7 @@ static void release_state(hull_machine *m)
 		return;
 	unlink(run_file(m, "swtpm.sock"));
 	unlink(run_file(m, "OVMF_VARS.fd"));
+	unlink(run_file(m, "pflash1.img"));
 	unlink(run_file(m, "firmware.ihx"));
 	unlink(run_file(m, "flash.bin"));
 	unlink(run_file(m, "nand.bin"));
@@ -1440,7 +1447,13 @@ static void release_state(hull_machine *m)
 		unlink(path);
 	}
 	rmdir(run_file(m, "tpm"));
-	rmdir(m->run_state);
+	if (rmdir(m->run_state) != 0) {
+		char said[4600];
+
+		snprintf(said, sizeof said, "the machine's run directory, %.4200s, could not be removed: %s",
+		         m->run_state, strerror(errno));
+		host->log(m->core, 2, said);
+	}
 	m->run_state_made = 0;
 }
 
