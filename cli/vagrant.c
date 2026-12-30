@@ -32,7 +32,6 @@
 #define MAX_FOLDERS 16u
 #define MAX_SCRIPTS 8u
 #define MAX_NESTING 8u
-#define LINE_BYTES  4096u
 
 typedef struct port {
 	long host;
@@ -150,8 +149,39 @@ static void strip_comment(char *s)
 	}
 }
 
+/* The escape at `*s`, a backslash within `quote`, as Ruby reads it, `*s` left
+ * past it: how many bytes it is, at `out`, or -1 for one this does not read.
+ * In single quotes only a quote and a backslash are escaped. */
+static int escape_at(const char **s, char quote, char out[2])
+{
+	static const char names[] = "ntrsabefv0";
+	static const char means[] = "\n\t\r \a\b\033\f\v";
+	char              c = (*s)[1];
+	const char       *named;
+
+	out[0] = '\\';
+	if (quote == '\'') {
+		if (c != quote && c != '\\') {
+			(*s)++;
+			return 1;
+		}
+		out[0] = c;
+	} else if (c == '\n') {         /* the line joined to the next */
+		*s += 2;
+		return 0;
+	} else if (c == '\0' || strchr("xuUcCM01234567", c) != NULL) {
+		return -1;
+	} else {
+		named = strchr(names, c);
+		out[0] = named != NULL ? means[named - names] : c;
+	}
+	*s += 2;
+	return 1;
+}
+
 /* The string opening `s`, into `out`, and where it ended: NULL where `s`
- * is no plain string. Interpolation is code, so it is not one. */
+ * is no plain string, or longer than `out`. Interpolation is code, so it is
+ * not one. */
 static const char *string_at(const char *s, char *out, size_t cap)
 {
 	char   quote = *s;
@@ -159,13 +189,22 @@ static const char *string_at(const char *s, char *out, size_t cap)
 
 	if (quote != '"' && quote != '\'')
 		return NULL;
-	for (s++; *s != '\0' && *s != quote; s++) {
+	s++;
+	while (*s != '\0' && *s != quote) {
+		char byte[2] = { *s };
+		int  count = 1;
+
 		if (quote == '"' && s[0] == '#' && s[1] == '{')
 			return NULL;
-		if (*s == '\\' && s[1] != '\0')
+		if (*s != '\\')
 			s++;
-		if (n + 1u < cap)
-			out[n++] = *s;
+		else if ((count = escape_at(&s, quote, byte)) < 0)
+			return NULL;
+		if (count > 0) {
+			if (n + 1u >= cap)
+				return NULL;
+			out[n++] = byte[0];
+		}
 	}
 	if (*s != quote)
 		return NULL;
@@ -227,22 +266,53 @@ static void append(char **to, const char *text)
 	*to = grown;
 }
 
+/* `<<~X`'s lines without the blanks they all start with, in place. */
+static void dedent(char *text)
+{
+	size_t common = (size_t)-1;
+	char  *to = text;
+
+	for (const char *c = text; *c != '\0'; c += strcspn(c, "\n"), c += *c == '\n') {
+		size_t in = strspn(c, " \t");
+
+		if (c[in] != '\n' && c[in] != '\0' && in < common)
+			common = in;
+	}
+	for (const char *c = text; *c != '\0';) {
+		size_t in = strspn(c, " \t");
+		size_t length = strcspn(c, "\n");
+
+		length += c[length] == '\n';
+		in = in < common ? in : common;
+		memmove(to, c + in, length - in);
+		to += length - in;
+		c += length;
+	}
+	*to = '\0';
+}
+
 /* A heredoc's lines, to its terminator, opened by `<<-X`, `<<~X` or `<<X`
- * at `opening`. NULL where `opening` is none or it does not end. */
+ * at `opening`, its escapes read but where X is in single quotes. NULL where
+ * `opening` is none, or it does not end. */
 static char *heredoc(reader *r, const char *opening)
 {
-	char  word[64];
-	char  line[LINE_BYTES];
-	char *text = NULL;
+	char   word[64];
+	char  *line = NULL;
+	size_t cap = 0u;
+	char  *text = NULL;
 	size_t n = 0u;
+	char   quote = '"';
+	int    squiggly;
+	int    ended = 0;
 
 	if (strncmp(opening, "<<", 2u) != 0)
 		return NULL;
 	opening += 2;
+	squiggly = *opening == '~';
 	if (*opening == '-' || *opening == '~')
 		opening++;
 	if (*opening == '"' || *opening == '\'')
-		opening++;
+		quote = *opening++;
 	while ((isalnum((unsigned char)opening[n]) || opening[n] == '_') && n + 1u < sizeof word) {
 		word[n] = opening[n];
 		n++;
@@ -250,24 +320,54 @@ static char *heredoc(reader *r, const char *opening)
 	word[n] = '\0';
 	if (n == 0u)
 		return NULL;
-	while (fgets(line, sizeof line, r->file) != NULL) {
+	while (!ended && getline(&line, &cap, r->file) >= 0) {
+		const char *said = line + strspn(line, " \t");
+
 		r->line++;
-		line[strcspn(line, "\n")] = '\0';
-		if (strcmp(trim(line), word) == 0)
-			return text != NULL ? text : strdup("");
-		append(&text, line);
+		line[strcspn(line, "\r\n")] = '\0';
+		ended = strncmp(said, word, n) == 0 && said[n + strspn(said + n, " \t")] == '\0';
+		if (!ended)
+			append(&text, line);
 	}
-	free(text);
-	return NULL;
+	free(line);
+	if (!ended) {
+		free(text);
+		return NULL;
+	}
+	if (text == NULL)
+		return strdup("");
+	if (squiggly)
+		dedent(text);
+	if (quote == '"') {
+		char *to = text;
+
+		for (const char *c = text; *c != '\0';) {
+			char byte[2] = { *c };
+			int  count = 1;
+
+			if (*c != '\\')
+				c++;
+			else if ((count = escape_at(&c, quote, byte)) < 0) {
+				free(text);
+				return NULL;
+			}
+			if (count > 0)
+				*to++ = byte[0];
+		}
+		*to = '\0';
+	}
+	return text;
 }
 
 /* The script `value` gives: a string, a heredoc, or a $name of the file. */
 static char *script_of(reader *r, const char *value)
 {
-	char text[LINE_BYTES];
+	size_t cap = strlen(value) + 1u;
+	char  *text = malloc(cap);
 
-	if (string_at(value, text, sizeof text) != NULL)
-		return strdup(text);
+	if (text != NULL && string_at(value, text, cap) != NULL)
+		return text;
+	free(text);
 	if (value[0] == '$')
 		for (unsigned i = 0u; i < r->script_count; i++) {
 			size_t n = strlen(r->scripts[i].name);
@@ -749,7 +849,8 @@ static void machine_form(FILE *out, reader *r, machine *m, const char *project, 
 char *hull_vagrant_form(const char *path, FILE *notes)
 {
 	static reader r;
-	char          line[LINE_BYTES];
+	char         *line = NULL;
+	size_t        cap = 0u;
 	char          project[256];
 	char          base_dir[4096];
 	char         *text = NULL;
@@ -767,7 +868,7 @@ char *hull_vagrant_form(const char *path, FILE *notes)
 		perror(path);
 		return NULL;
 	}
-	while (!r.failed && fgets(line, sizeof line, r.file) != NULL) {
+	while (!r.failed && getline(&line, &cap, r.file) >= 0) {
 		char *s;
 
 		r.line++;
@@ -777,6 +878,7 @@ char *hull_vagrant_form(const char *path, FILE *notes)
 		if (*s != '\0')
 			read_line(&r, s);
 	}
+	free(line);
 	fclose(r.file);
 	if (r.failed)
 		return NULL;

@@ -791,6 +791,9 @@ VAGRANTFILE
 		printf "%s\n" "$1" | grep -q "(hostname \"late\")" &&
 		[ "$(printf "%s\n" "$1" | grep -o "(guest \"/vagrant\")" | wc -l)" = 1 ] &&
 		printf "%s\n" "$1" | grep -q "(host \"[^\"]*/data\")"' sh "$said"
+	vagrant_up=$(cd "$root/vg/project" && timeout 60 "$hull" up --backend chroot 2>&1)
+	check 'its scripts run in Vagrant'"'"'s order, as Ruby reads them' [ \
+		"$(printf '%s\n' "$vagrant_up" | sed -n 's/^\(sh 2=\)\{0,1\}say //p' | tr '\n' ' ')" = 'one two three \four ' ]
 else
 	echo 'build: a Vagrantfile not measured: no mke2fs or qemu-img'
 fi
