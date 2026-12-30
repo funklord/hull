@@ -155,6 +155,28 @@ static void flush(line *l, port *p)
 	}
 }
 
+/* The lines nothing is on any more, their sockets and room given back:
+ * the machines gone, and every connection from outside. The relay's to do,
+ * at the end of a round, as it holds lines by their pointers through one;
+ * under the lock, so that none is between being made and its first port. */
+static void release_lines(void)
+{
+	for (unsigned k = 0u; k < MAX_LINES; k++) {
+		line    *l = lines[k];
+		unsigned i = 0u;
+
+		while (l != NULL && i < MAX_LINE_PORTS && l->ports[i].fd < 0)
+			i++;
+		if (l == NULL || i < MAX_LINE_PORTS)
+			continue;
+		say_log(1, "serial line %s: its last port has gone, and it with its socket", l->name);
+		close(l->listener);
+		unlink(l->path);
+		free(l);
+		lines[k] = NULL;
+	}
+}
+
 static void *serve(void *arg)
 {
 	struct pollfd fds[1 + MAX_LINES * (1 + MAX_LINE_PORTS)];
@@ -234,6 +256,7 @@ static void *serve(void *arg)
 				}
 			}
 		}
+		release_lines();
 		pthread_mutex_unlock(&lock);
 	}
 	return NULL;
@@ -303,7 +326,12 @@ static line *find_or_make(const char *name, char *why, size_t cap)
 	close(l->listener);
 	unlink(l->path);
 	free(l);
-	say(why, cap, "too many lines");
+	{
+		char text[100];
+
+		snprintf(text, sizeof text, "the core has %d serial lines in use already, the most", MAX_LINES);
+		say(why, cap, text);
+	}
 	say_log(2, "serial line %s refused: the core has %d lines already", name, MAX_LINES);
 	return NULL;
 }

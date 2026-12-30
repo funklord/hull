@@ -6,7 +6,8 @@
  * share the line as a bus does. Each line is also a Unix socket,
  * $XDG_RUNTIME_DIR/hull/lines/NAME.sock, where anything else -- `hull
  * line NAME`, a terminal program by socat, a host's own serial port by
- * socat -- connects as one more port.
+ * socat -- connects as one more port. A line goes, and its socket, with
+ * the last port on it, a machine's or a connection's.
  */
 
 #ifndef HULL_LINE_H

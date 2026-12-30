@@ -2271,16 +2271,22 @@ static int place_from_plan(const slot *s, const hull_sexpr_doc *doc, const hull_
 /* When the GNSS receivers speak again: -1 for none. */
 static long long gnss_due = -1;
 
-static void forget_machine(slot *s)
+/* What the core keeps for a machine as it is made: gone from its air's
+ * places, the others' tables again without it, its own no longer sent, and
+ * its GNSS receiver silent. */
+static void forget_air(const slot *s)
 {
-	char path[4300];
-
-	/* Gone from its air's places, the others' tables again without it, and
-	 * its own no longer sent. */
 	hull_places_forget(s->id);
 	hull_segment_forget(s->id);
 	gnss_forget(s->id);
 	places_due = 0;
+}
+
+static void forget_machine(slot *s)
+{
+	char path[4300];
+
+	forget_air(s);
 	if (s->kept && kept_path(s->id, path, sizeof path, ""))
 		unlink(path);
 	s->kept = 0;
@@ -4204,6 +4210,7 @@ static void handle_run(client *c, uint32_t ch, const hull_sexpr_doc *body)
 	free(addressed);
 	if (created != HULL_OK) {
 		send_error(c, ch, error.detail != NULL ? error.detail : "create failed");
+		forget_air(s);
 		forget_secrets(s);
 		forget_ssh(s);
 		s->used = 0;
@@ -4215,6 +4222,7 @@ static void handle_run(client *c, uint32_t ch, const hull_sexpr_doc *body)
 		if (place_from_plan(s, &plan_doc, &machine, why, sizeof why) != 0) {
 			send_error(c, ch, why);
 			engine->ops->destroy(&s->core, s->handle, &error);
+			forget_air(s);
 			forget_secrets(s);
 			forget_ssh(s);
 			s->handle = NULL;
@@ -4235,8 +4243,7 @@ static void handle_run(client *c, uint32_t ch, const hull_sexpr_doc *body)
 	if (engine->ops->start(&s->core, s->handle, &error) != HULL_OK) {
 		send_error(c, ch, error.detail != NULL ? error.detail : "start failed");
 		engine->ops->destroy(&s->core, s->handle, &error);
-		hull_places_forget(s->id);
-		places_due = 0;
+		forget_air(s);
 		forget_secrets(s);
 		forget_ssh(s);
 		s->handle         = NULL;
