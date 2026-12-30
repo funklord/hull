@@ -201,6 +201,9 @@ size_t hull_bench_said(const hull_bench_look *before, const hull_bench_look *aft
 		             before->idle_held ? "held off" : "not held off", before->irqs_open, before->mhz_low,
 		             before->mhz_high, before->mhz_most,
 		             before->governor[0] != '\0' ? before->governor : "none", before->load);
+	else if (before->when == 0.0)
+		n = snprintf(out, cap, "hull: benchmark: it started under a core that has gone, so what its CPUs met "
+		             "meanwhile is not known; host load %.2f\n", after->load);
 	else {
 		double seconds = after->when - before->when;
 

@@ -37,7 +37,9 @@ void hull_bench_seen(const char *cgroup, hull_bench_look *out);
 void hull_bench_count(hull_bench_look *out, const int *fds, unsigned count);
 
 /* A line for the run's stderr, ending in a newline: as it starts where
- * `after` is NULL, else what changed between them. Its length. */
+ * `after` is NULL, else what changed between them, or that this is not
+ * known where `before` was never looked at, all zeros, as a kept machine's
+ * is under the core that took it back. Its length. */
 size_t hull_bench_said(const hull_bench_look *before, const hull_bench_look *after, char *out,
                        size_t cap);
 
