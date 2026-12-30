@@ -2,8 +2,9 @@
 # android_test.sh -- the mobile class (project.md section 5.4): an Android
 # phone run by the emulator of the user's own SDK. Not part of `make
 # check`, which needs no SDK: `make check-android` runs it, and says so
-# and passes where there is no SDK or no image to run. Its argument is
-# build/hull. It writes only under $BUILD_DIR/test/android, removed at its
+# and passes where there is no SDK or no image to run. Its arguments are
+# build/hull, hull-gui and test/phone_probe.java's dex, the last two empty
+# where they are not built. It writes only under $BUILD_DIR/test/android, removed at its
 # start and left on failure; every run is under `timeout`, and the core is
 # the test's own, whose idle clock is a second.
 
@@ -12,6 +13,8 @@ set -u
 hull=$(cd "$(dirname "$1")" && pwd)/$(basename "$1")
 gui=
 [ -n "${2:-}" ] && gui=$(cd "$(dirname "$2")" && pwd)/$(basename "$2")
+probe=
+[ -n "${3:-}" ] && probe=$(cd "$(dirname "$3")" && pwd)/$(basename "$3")
 dir=${BUILD_DIR:?}/test/android
 case $dir in
 */test/android) ;;
@@ -560,6 +563,16 @@ says "at its density" "$out" 'Physical density: 420'
 printf '%s\n' "(machine (backend mobile) (source \"$source\") (memory \"3G\") (hostname \"fold\")" \
 	'  (tuning (mobile (width 1768) (height 2208) (density 420) (fold (width 832) (height 2268))' \
 	'    (speaker "./heard.wav") (microphone tone))))' > "$root/fold.conf"
+# Its cameras see a video of a second of red and one of blue, where ffmpeg
+# is there to make one.
+turns=
+if [ -n "$probe" ] && command -v ffmpeg > /dev/null &&
+   timeout 60 ffmpeg -v error -y -f lavfi -i color=c=0xC04020:s=640x480:d=1:r=10 \
+	-f lavfi -i color=c=0x3060C0:s=640x480:d=1:r=10 -filter_complex concat=n=2 -pix_fmt yuv420p \
+	"$root/turns.mp4" < /dev/null 2> "$root/ffmpeg.err"; then
+	turns=1
+	sed -i 's/(microphone tone)/(microphone tone) (camera ".\/turns.mp4")/' "$root/fold.conf"
+fi
 timeout 900 "$hull" run -f fold.conf > "$root/fold.out" 2>&1 &
 folding=$!
 tries=0
@@ -614,6 +627,15 @@ $(cat "$root/fold-gui.log")"
 fi
 says "its microphone's tone asked of its sound driver" \
 	"$(timeout 60 "$hull" exec fold -- getprop ro.boot.audio.tinyalsa.simulate_input 2>&1)" '1'
+# Played round: more turns of colour than the video has, in 20 s of it.
+if [ -n "$turns" ]; then
+	timeout 60 "$hull" exec fold -- sh -c 'cat > /data/local/tmp/probe.dex' < "$probe"
+	out=$(timeout 120 "$hull" exec fold -- su 0 sh -c \
+		'CLASSPATH=/data/local/tmp/probe.dex app_process / phone_probe camera back 20' 2>&1)
+	cases=$((cases + 1))
+	[ "$(printf '%s\n' "$out" | sed -n 's/.* turns \([0-9]*\) .*/\1/p')" -ge 3 ] 2> /dev/null ||
+		fail "a camera sees the video, played round" "$out"
+fi
 says "unfolded, the inner one" "$(posture '3 cur=1768x2208' unfold)" '3 cur=1768x2208'
 says "half open, the inner one" "$(posture '2 cur=1768x2208' posture 2)" '2 cur=1768x2208'
 says "closed by its posture's number, the outer one" "$(posture '1 cur=832x2268' posture 1)" '1 cur=832x2268'
@@ -652,10 +674,84 @@ printf '(machine (backend mobile) (source "%s") (tuning (mobile (accel tcg))) (c
 says "an emulator phone under TCG is refused, saying why" "$(timeout 60 "$hull" run -f tcg.conf 2>&1)" \
 	'under KVM only'
 
+# What an app hears and sees, by the APIs it uses (test/phone_probe.java):
+# a WAV file of a second each of 500, 1000 and 2000 Hz recorded whole and
+# in order, from its beginning, at the pace of a clock; and a picture of one
+# colour as both cameras' frames, its Y, U and V BT.601's within 12. A
+# phone given neither hears nothing and sees the emulator's room, and fails
+# each case (tried 2026-12-30). A twentieth of a second at a time, seven of
+# a tone's twenty may be lost, and one of four recordings has to be whole: a
+# phone just booted is busy, and a loaded host makes any phone late.
+mkdir -p "$root/probe"
+python3 -I -c '
+import math, struct, sys, wave, zlib
+for name, width in ("heard.wav", 2), ("deep.wav", 3):
+    w = wave.open(sys.argv[1] + "/mic-" + name, "wb")
+    w.setnchannels(1); w.setsampwidth(width); w.setframerate(44100)
+    w.writeframes(b"".join(struct.pack("<i", int(12000 * math.sin(2 * math.pi * f * i / 44100)) << 8 * (width - 2))[:width]
+                           for f in (500, 1000, 2000) for i in range(44100)))
+    w.close()
+row = b"\0" + bytes((0x30, 0x60, 0xc0)) * 640
+def chunk(kind, data):
+    return struct.pack(">I", len(data)) + kind + data + struct.pack(">I", zlib.crc32(kind + data))
+open(sys.argv[1] + "/seen.png", "wb").write(b"\x89PNG\r\n\x1a\n" +
+    chunk(b"IHDR", struct.pack(">IIBBBBB", 640, 480, 8, 2, 0, 0, 0)) +
+    chunk(b"IDAT", zlib.compress(row * 480)) + chunk(b"IEND", b""))' "$root"
+if [ -n "$probe" ]; then
+	cp "$probe" "$root/probe/probe.dex"
+	printf '%s\n' "(machine (backend mobile) (source \"$source\") (memory \"3G\")" \
+		'  (volumes (volume (host "./probe") (guest "/data/local/tmp/probe")))' \
+		'  (tuning (mobile (microphone "./mic-heard.wav") (camera "./seen.png")))' \
+		'  (command "su" "0" "sh" "-c" "cd /data/local/tmp/probe; export CLASSPATH=$PWD/probe.dex; for n in 1 2 3 4; do app_process / phone_probe record 4 $PWD/mic$n.pcm; sleep 10; done; app_process / phone_probe camera back 5; app_process / phone_probe camera front 5; chmod 666 mic?.pcm"))' \
+		> "$root/senses.conf"
+	timeout 1200 "$hull" run -f senses.conf > "$root/senses.out" 2>&1
+	out=$(for n in 1 2 3 4; do python3 -I - "$root/probe/mic$n.pcm" "$root/senses.out" "$n" 2>&1 <<'PY'
+import re, struct, sys
+data = open(sys.argv[1], "rb").read()
+v = struct.unpack("<%dh" % (len(data) // 2), data[:len(data) // 2 * 2])
+step, seen = 2400, []
+for k in range(0, len(v) - step + 1, step):
+	s = v[k:k + step]
+	hz = 20 * sum(1 for a, b in zip(s, s[1:]) if a < 0 <= b)
+	seen.append(next((f for f in (500, 1000, 2000) if max(s) > 6000 and abs(hz - f) <= f * 0.08), 0))
+print("heard", " ".join(map(str, seen)))
+# Its three tones in their order: no other before one is done with.
+at, whole = seen.index(500) if 500 in seen else 0, True
+for f in (500, 1000, 2000):
+	rest = seen[at:at + 26]
+	mine = [i for i, x in enumerate(rest) if x == f]
+	whole = whole and len(mine) >= 13
+	at += mine[-1] + 1 if mine else 0
+wall = [None, *re.finditer(r"seconds ([0-9.]+) opened_ms [0-9]+ wall_ms ([0-9]+)",
+                           open(sys.argv[2]).read()), None][int(sys.argv[3])]
+paced = wall and int(wall[2]) < 1500 * float(wall[1])
+print("not whole or not in order" if not whole else "late" if not paced else "heard whole, in order and in time")
+PY
+	done)
+	says "an app that records hears the file, whole, in order and at a clock's pace" "$out" \
+		'heard whole, in order and in time'
+	# From its beginning each time, a recording after the first too: at most
+	# 0.2 s of the later tones, left in the phone from the one before, first.
+	cases=$((cases + 1))
+	printf '%s\n' "$out" | awk '/^heard [0-9]/ && nth++ > 0 { early = 0
+			for (i = 2; i <= NF && $i != 500; i++) early += $i > 500
+			if (i <= NF && early <= 4) good = 1 }
+		END { exit !good }' || fail "each recording begins with the file's beginning" "$out"
+	for camera in back front; do
+		[ "$camera" = back ] && nth=1 || nth=2
+		out=$(sed -n 's/^camera frames \([0-9]*\) .* last y \([0-9]*\) u \([0-9]*\) v \([0-9]*\)$/\1 \2 \3 \4/p' "$root/senses.out" | sed -n "${nth}p")
+		cases=$((cases + 1))
+		printf '%s\n' "$out" | awk 'function near(a, b) { return a - b <= 12 && b - a <= 12 }
+			END { exit !($1 > 0 && near($2, 96) && near($3, 177) && near($4, 100)) }' ||
+			fail "the $camera camera sees the picture: frames, Y, U and V $out, wanted 96 177 100" \
+				"$(tail -20 "$root/senses.out")"
+	done
+fi
 # (start warm): two at once with none saved, so that one saves the phone and
 # the other waits for it; both begin from it, Android up for longer than they
 # have run, at the host's time, and neither sees the other's file. A saved
-# phone cut short is found out, and the run has a phone that booted.
+# phone cut short is found out: the run has a phone all the same, and no
+# later one is given what was cut.
 warm() { # NAME: a warm run's output in warm-NAME.out, its seconds last
 	sed "s/warm-phone/warm-$1/" "$root/warm.conf" > "$root/warm-$1.conf"
 	sh -c 't0=$(date +%s); timeout 2400 "$1" run -f "$2" 2>&1; echo "exit $? ran $(($(date +%s) - t0))"' \
@@ -697,11 +793,14 @@ awk '$1 == "up" { up = $2; at = $4 } $1 == "exit" { exit !(up > $4) }' "$root/wa
 says "its clock is the host's" "$(awk -v now="$(stat -c %Y "$root/warm-three.out")" \
 	'$1 == "up" { print now - $4 < 60 && $4 - now < 5 ? "the host'"'"'s" : now - $4 " s behind" }' "$root/warm-three.out")" "the host's"
 truncate -s 1M "$root"/cache/hull/phone-*/avd/hull.avd/snapshots/hull/ram.bin
+touch "$root/cut"
+sleep 1
 warm cut
 out=$(cat "$root/warm-cut.out")
 says "a saved phone cut short is not what the run gets" "$out" 'exit 7 ran'
 cases=$((cases + 1))
-[ -z "$(find "$root/cache/hull" -name ready)" ] || fail "a saved phone cut short is saved anew by the next run" "$out"
+[ -z "$(find "$root/cache/hull" -name ready ! -newer "$root/cut")" ] ||
+	fail "a saved phone cut short is kept for the next run" "$out"
 chmod -R u+w "$root/cache"
 rm -rf "$root/cache"
 printf '(machine (backend mobile) (source "%s") (mutable direct) (tuning (mobile (start warm) (state "./kept"))) (command "true"))\n' \
@@ -710,6 +809,17 @@ says "a warm phone that keeps its data is refused" "$(timeout 60 "$hull" run -f 
 	'one or the other'
 
 # Refusals, each naming what to do.
+printf '(machine (backend mobile) (source "%s") (tuning (mobile (microphone "./seen.png"))) (command "true"))\n' \
+	"$source" > "$root/notwav.conf"
+says "a microphone's file that is no WAV file is refused" \
+	"$(timeout 60 "$hull" run -f notwav.conf 2>&1)" 'is not a WAV file'
+sed 's/seen.png/mic-deep.wav/' "$root/notwav.conf" > "$root/deep.conf"
+says "one of 24 bits is refused, saying what is taken" "$(timeout 60 "$hull" run -f deep.conf 2>&1)" \
+	'16-bit PCM, mono or stereo'
+printf '(machine (backend mobile) (source "%s") (tuning (mobile (camera "./none.png"))) (command "true"))\n' \
+	"$source" > "$root/unseen.conf"
+says "a camera's file that is not there is refused" "$(timeout 60 "$hull" run -f unseen.conf 2>&1)" \
+	'there is no such image or video'
 printf '(machine (backend mobile) (source "android:999/google_apis/x86_64") (command "true"))\n' \
 	> "$root/missing.conf"
 out=$(timeout 60 "$hull" run -f missing.conf 2>&1)

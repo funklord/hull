@@ -463,6 +463,7 @@ PHONE_PLATFORM := $(if $(PHONE_SDK),$(lastword $(shell ls -v $(PHONE_SDK)/platfo
 PHONE_JAVAC    := $(shell command -v javac 2>/dev/null)
 PHONE_JAVA     := $(and $(PHONE_D8),$(PHONE_PLATFORM),$(PHONE_JAVAC))
 PHONE_MIC      := $(if $(PHONE_JAVA),$(BUILD_DIR)/hull-phone-mic.dex)
+PHONE_PROBE    := $(if $(PHONE_JAVA),$(BUILD_DIR)/test/phone-probe.dex)
 KERNEL_ARM64 := $(if $(shell command -v $(ARM64_CC) 2>/dev/null),$(KERNEL_A64_BIN) $(KERNEL_A64_MOD)/modules.dep)
 
 TEST_SPEC_OBJS    = $(BUILD_DIR)/test/spec_test.o
@@ -1187,6 +1188,9 @@ define phone_dex
 	@rm -f '$@.classes'/*.class && rmdir '$@.classes'
 endef
 $(BUILD_DIR)/hull-phone-mic.dex: agent/phone_mic.java
+	$(phone_dex)
+
+$(BUILD_DIR)/test/phone-probe.dex: test/phone_probe.java
 	$(phone_dex)
 
 # One file, its own: only the _nss_hull_ entry points are visible.
@@ -2026,8 +2030,8 @@ check-pc: $(HULL) $(AGENT_BIN) $(PROBE)
 
 # An Android phone (project.md section 5.4), by the emulator of the user's
 # own SDK; says so and passes where there is none.
-check-android: $(HULL) $(GUI_BIN) $(PHONE_MIC)
-	BUILD_DIR='$(BUILD_DIR)' sh test/android_test.sh '$(HULL)' '$(GUI_BIN)'
+check-android: $(HULL) $(GUI_BIN) $(PHONE_MIC) $(PHONE_PROBE)
+	BUILD_DIR='$(BUILD_DIR)' sh test/android_test.sh '$(HULL)' '$(GUI_BIN)' '$(PHONE_PROBE)'
 
 # A Cuttlefish phone (project.md section 5.4), rootless, its security HALs
 # on secure_env's TPM; says so and passes where there is no Cuttlefish
@@ -3001,7 +3005,7 @@ clean: deb-clean
 	        $(CORE_OBJS) $(CORE_OBJS:.o=.d) $(FRONTEND_GEN) $(PROTOCOL_GEN) $(DISC_GEN) $(FRAME_GEN) \
 	        $(AGENT_BIN) $(BUILD_DIR)/hull-agent-arm64 $(BUILD_DIR)/hull-agent-amd64 \
 	        $(BUILD_DIR)/hull-agent-riscv64 $(BUILD_DIR)/hull-agent-s390x $(BUILD_DIR)/hull-agent-arm $(BUILD_DIR)/hull-agent-ppc64le $(KERNEL_BIN) \
-	        $(BUILD_DIR)/hull-phone-mic.dex \
+	        $(BUILD_DIR)/hull-phone-mic.dex $(BUILD_DIR)/test/phone-probe.dex \
 	        $(LIMINE_FILES) \
 	        $(BUILD_DIR)/agent/agent.o $(BUILD_DIR)/agent/agent.d $(BUILD_DIR)/agent/air.o $(BUILD_DIR)/agent/air.d $(BUILD_DIR)/agent/ble.o $(BUILD_DIR)/agent/ble.d $(BUILD_DIR)/agent/wpan.o $(BUILD_DIR)/agent/wpan.d $(GEN_DIR)/commit.h \
 	        $(CLI_TEST_FILES) $(PROBE) $(BUILD_DIR)/test/arm64/rootfs/probe \

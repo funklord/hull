@@ -88,6 +88,11 @@ printf '(machine (backend mobile) (source "%s") (tuning (mobile (gpu host))) (co
 	> "$root/gpu.conf"
 says "gpu host is refused, saying why" "$(timeout 60 "$hull" plan --explain -f gpu.conf 2>&1)" \
 	'mobile.gpu.host: rejected'
+printf '(machine (backend mobile) (source "%s") (tuning (mobile (microphone "./a.wav") (camera "./a.png"))) (command "true"))\n' \
+	"$source" > "$root/senses.conf"
+out=$(timeout 60 "$hull" plan --explain -f senses.conf 2>&1)
+says "a microphone's file is given as on the emulator" "$out" 'mobile.microphone.path: emulated'
+says "a camera's file is refused, saying whose cameras take one" "$out" 'mobile.camera.path: rejected'
 mkdir -p "$root/empty"
 printf '(machine (backend mobile) (source "cuttlefish:./empty") (command "true"))\n' > "$root/empty.conf"
 says "a directory with no host package is refused at start, saying why" \
