@@ -172,7 +172,7 @@ expect 0 '\(run "apt-get install -y curl"\) \(network true\)' cat "$dir/copy.bui
 expect 0 '\(from "src/"\) \(to "/srv/"\)' cat "$dir/copy.build"
 expect 0 '\(from "one.txt"\) \(to "/srv/"\)' cat "$dir/copy.build"
 expect 0 '\(from "three.txt"\) \(to "/srv/sub/"\)' cat "$dir/copy.build"
-expect 0 '\(run "chown -R .app:app. ./opt/four.txt."\)' cat "$dir/copy.build"
+expect 0 '\(run "for p in ./opt/four.txt.; do .* chown -R .app:app. ' cat "$dir/copy.build"
 expect 0 '\(from "run.sh"\) \(to "/srv/run.sh"\)' cat "$dir/copy.build"
 expect 0 '\(run "chmod -R .755. ./srv/run.sh."\)' cat "$dir/copy.build"
 expect 0 '\(run "chown -R .1000. ./all."\)' cat "$dir/copy.build"
@@ -236,6 +236,19 @@ printf 'FROM debian:13\nRUN echo last \\\n' > "$dir/values/last.in"
 expect 0 '\(run "echo last"\)' "$hull" import "$dir/values/last.in"
 printf 'FROM debian:13\nRUN echo last \\\n\n# said\n' > "$dir/values/last.in"
 expect 0 '\(run "echo last"\)' "$hull" import "$dir/values/last.in"
+# --chown of a directory sent to one: its contents are there, none by its name.
+printf 'FROM debian:13\nCOPY --chown=7 dist file ./app/\n' > "$dir/values/owned.in"
+owned=$dir/values/owned
+mkdir -p "$owned/app"
+echo 1 > "$owned/app/file"
+echo 1 > "$owned/app/of-dist"
+cases=$((cases + 1))
+line=$("$hull" import "$dir/values/owned.in" | sed -n 's/.*(name "chown-2") (run "\(.*\)")).*/\1/p' |
+	sed "s/\\\\\"/\"/g; s|'/app|'$owned/app|g; s/chown -R/echo owned/")
+said=$(sh -c "$line")
+[ "$said" = "owned 7 $owned/app/
+owned 7 $owned/app/file" ] || fail '--chown names what a copied directory became' "$line
+$said"
 # ARG: FROM takes the globals, a stage's own reach its later lines, a RUN
 # has them as its environment and no image keeps them; --build-arg wins
 # over a default, and --target ends the image at that stage.

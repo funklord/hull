@@ -952,36 +952,54 @@ static void copy_target(const build *b, const char *dst, int several, char *to, 
 
 /* What a chown or chmod after a copy names: `from`'s landing, added to `list`,
  * each single-quoted for the shell. A directory's contents land in `to`
- * itself; a file sent to a directory, under its own name. */
-static void landed_at(char *list, size_t cap, const char *from, const char *to)
+ * itself; a file sent to a directory, under its own name, and which of them
+ * `from` is only the build sees: 1 where that is so, else 0. */
+static int landed_at(sb *list, const char *from, const char *to)
 {
-	size_t      at = strlen(list);
 	size_t      length = strlen(from);
 	const char *leaf = strrchr(from, '/');
-	int         contents = strcmp(from, ".") == 0 || (length > 0u && from[length - 1u] == '/');
+	int         into = strcmp(from, ".") != 0 && length > 0u && from[length - 1u] != '/' &&
+	                   to[strlen(to) - 1u] == '/';
+	sb          path = { NULL, 0u, 0u, 0 };
 
-	if (strchr(to, '\'') != NULL || strchr(from, '\'') != NULL)
-		return;
-	if (contents || to[strlen(to) - 1u] != '/')
-		snprintf(list + at, cap - at, " '%.4000s'", to);
-	else
-		snprintf(list + at, cap - at, " '%.4000s%.3000s'", to, leaf != NULL ? leaf + 1 : from);
+	sb_str(&path, to);
+	if (into)
+		sb_str(&path, leaf != NULL ? leaf + 1 : from);
+	sb_str(list, " ");
+	sb_shell(list, path.data != NULL ? path.data : to);
+	list->bad |= path.bad;
+	free(path.data);
+	return into;
 }
 
 /* A step of a line after a copy, as root whatever USER says, as docker's
- * --chown and --chmod are. */
-static void after_copy(build *b, const char *tool, const char *value, const char *list)
+ * --chown and --chmod are. Where a source may have been a directory, one
+ * not found under its own name was, and its place is what it was sent to. */
+static void after_copy(build *b, const char *tool, const char *value, const sb *list, int unsure)
 {
 	char name[32];
-	char line[8400];
+	sb   line = { NULL, 0u, 0u, 0 };
 
 	snprintf(name, sizeof name, "%s-%u", tool, ++b->step_no);
-	snprintf(line, sizeof line, "%s -R '%s'%s", tool, value, list);
+	if (unsure) {
+		sb_str(&line, "for p in");
+		sb_add(&line, list->data, list->len);
+		sb_str(&line, "; do [ -e \"$p\" ] || p=${p%/*}/; ");
+	}
+	sb_str(&line, tool);
+	sb_str(&line, " -R ");
+	sb_shell(&line, value);
+	if (unsure)
+		sb_str(&line, " \"$p\" || exit; done");
+	else
+		sb_add(&line, list->data, list->len);
 	sb_str(&b->steps, "\n    (step (name \"");
 	sb_str(&b->steps, name);
 	sb_str(&b->steps, "\") (run ");
-	sb_quoted(&b->steps, line);
+	sb_quoted(&b->steps, line.data != NULL ? line.data : "");
 	sb_str(&b->steps, "))");
+	b->steps.bad |= line.bad;
+	free(line.data);
 }
 
 static void do_copy(build *b, const char *instr, char *arg)
@@ -994,7 +1012,8 @@ static void do_copy(build *b, const char *instr, char *arg)
 	const char *stage = NULL;
 	const char *chown_to = NULL;
 	const char *chmod_to = NULL;
-	char        landed[8192] = "";
+	sb          landed = { NULL, 0u, 0u, 0 };
+	int         unsure = 0;
 	char       *listed;
 
 	for (char *w = strtok_r(trim(arg), " \t", &save); w != NULL; w = strtok_r(NULL, " \t", &save)) {
@@ -1054,7 +1073,7 @@ static void do_copy(build *b, const char *instr, char *arg)
 		char to[8192];
 
 		copy_target(b, dst, n > 2, to, sizeof to);
-		landed_at(landed, sizeof landed, words[i], to);
+		unsure |= landed_at(&landed, words[i], to);
 		sb_str(&b->steps, " (path (from ");
 		sb_quoted(&b->steps, words[i]);
 		sb_str(&b->steps, ") (to ");
@@ -1082,10 +1101,12 @@ static void do_copy(build *b, const char *instr, char *arg)
 		sb_str(&b->steps, ")");
 	}
 	sb_str(&b->steps, ")");
-	if (chown_to != NULL && landed[0] != '\0')
-		after_copy(b, "chown", chown_to, landed);
-	if (chmod_to != NULL && landed[0] != '\0')
-		after_copy(b, "chmod", chmod_to, landed);
+	if (chown_to != NULL && landed.len > 0u)
+		after_copy(b, "chown", chown_to, &landed, unsure);
+	if (chmod_to != NULL && landed.len > 0u)
+		after_copy(b, "chmod", chmod_to, &landed, unsure);
+	b->steps.bad |= landed.bad;
+	free(landed.data);
 }
 
 static void expand_vars(const build *b, const char *text, char *out, size_t cap);
