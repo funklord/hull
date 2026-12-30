@@ -150,6 +150,7 @@ def tree_tar(case, out):
 		"absolute": member(b"/etc/", kind=b"5", mode=0o755) + member(b"/etc/f", b"f\n") +
 		            member(b"/etc/g", kind=b"1", link=b"/etc/f"),
 		"no-parents": member(b"a/b/f", b"f\n"),
+		"many-dirs": lambda: b"".join(header(b"d%05d/" % i, kind=b"5", mode=0o755) for i in range(60000)),
 		"beneath": member(b"l", kind=b"2", link=b"d") + member(b"d/", kind=b"5", mode=0o755) +
 		           member(b"l/f", b"f\n"),
 		"no-size": header(b"f", size_field=b"12x") + member(b"g", b"g\n"),
@@ -157,7 +158,7 @@ def tree_tar(case, out):
 		"long": pax(record(b"path", b"/".join([b"n" * 200] * 25))) + member(b"f", b"f\n"),
 	}[case]
 	with open(out, "wb") as f:
-		f.write(body + END)
+		f.write((body() if callable(body) else body) + END)
 
 
 def grow(out, go):

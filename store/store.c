@@ -3013,6 +3013,9 @@ typedef struct erofs_node {
 	unsigned       xattr_count;
 	size_t         parent;
 	size_t         children;  /* its subdirectories, for nlink */
+	size_t         first;     /* a directory's first entry, 0 none: the root is nobody's */
+	size_t         next;      /* the next in its directory */
+	size_t         entries;   /* how many a directory has */
 	uint64_t       record;    /* offset of its inode */
 	uint32_t       nid;
 	uint32_t       record_size;
@@ -3068,18 +3071,17 @@ static uint8_t erofs_file_type(uint32_t mode)
 
 /* A directory's listing, ".", ".." and its children, sorted. NULL where
  * memory runs out. */
-static erofs_dirent *erofs_listing(const erofs_node *nodes, size_t count, size_t dir, size_t *n)
+static erofs_dirent *erofs_listing(const erofs_node *nodes, size_t dir, size_t *n)
 {
-	erofs_dirent *list = malloc((count + 2u) * sizeof *list);
+	erofs_dirent *list = malloc((nodes[dir].entries + 2u) * sizeof *list);
 	size_t        k = 0u;
 
 	if (list == NULL)
 		return NULL;
 	list[k++] = (erofs_dirent){ (const uint8_t *)".", 1u, dir };
 	list[k++] = (erofs_dirent){ (const uint8_t *)"..", 2u, nodes[dir].parent };
-	for (size_t i = 1u; i < count; i++)
-		if (nodes[i].parent == dir)
-			list[k++] = (erofs_dirent){ nodes[i].leaf, nodes[i].leaf_len, i };
+	for (size_t i = nodes[dir].first; i != 0u; i = nodes[i].next)
+		list[k++] = (erofs_dirent){ nodes[i].leaf, nodes[i].leaf_len, i };
 	qsort(list, k, sizeof *list, erofs_name_order);
 	*n = k;
 	return list;
@@ -3213,6 +3215,18 @@ int hull_store_composefs(hull_store *store, const char *name, int out, char *why
 		}
 		n->path = doc.data + value.content;
 		n->path_len = value.content_length;
+		{
+			char path[PATH_MAX];
+
+			if (n->path_len < sizeof path) {
+				memcpy(path, n->path, n->path_len);
+				path[n->path_len] = '\0';
+			}
+			if (n->path_len >= sizeof path || !is_relative(path)) {
+				say(why, cap, name, "an entry's path is not one beneath the tree");
+				goto done;
+			}
+		}
 		if (field(&doc, &entry, "kind", &value) && value.content_length < sizeof kind)
 			memcpy(kind, doc.data + value.content, value.content_length);
 		perm = field(&doc, &entry, "mode", &value) ? (uint32_t)(number(&doc, &value) & 07777u) : 0644u;
@@ -3272,7 +3286,7 @@ int hull_store_composefs(hull_store *store, const char *name, int out, char *why
 			hull_sexpr_form pair;
 			int             more_x = hull_sexpr_child(&doc, &xattrs, &pair);
 
-			for (more_x = more_x && hull_sexpr_next(&doc, &pair, &pair); more_x && n->xattr_count < 14u;
+			for (more_x = more_x && hull_sexpr_next(&doc, &pair, &pair); more_x;
 			     more_x = hull_sexpr_next(&doc, &pair, &pair)) {
 				hull_sexpr_form key;
 				hull_sexpr_form val;
@@ -3290,17 +3304,15 @@ int hull_store_composefs(hull_store *store, const char *name, int out, char *why
 					                    doc.data + val.content, val.content_length };
 				else
 					continue;
-				if (x->name_len > 255u || x->value_len > 65535u)
+				/* Fourteen beside overlayfs's two, which a block holds. */
+				if (n->xattr_count == 14u || x->name_len > 255u || x->value_len > 65535u) {
+					fprintf(stderr, "hull: composefs: %.*s: xattr %.*s: more than the image "
+					        "holds, left out\n", (int)n->path_len, (const char *)n->path,
+					        (int)key.content_length, (const char *)k);
 					continue;
+				}
 				n->xattr_count++;
 			}
-		}
-		if (n->redirect[0] != '\0') {
-			n->xattrs[n->xattr_count++] = (erofs_xattr){ EROFS_XATTR_TRUSTED,
-				(const uint8_t *)"overlay.metacopy", 16u, n->metacopy, sizeof n->metacopy };
-			n->xattrs[n->xattr_count++] = (erofs_xattr){ EROFS_XATTR_TRUSTED,
-				(const uint8_t *)"overlay.redirect", 16u, (const uint8_t *)n->redirect,
-				strlen(n->redirect) };
 		}
 		count++;
 	}
@@ -3331,8 +3343,23 @@ int hull_store_composefs(hull_store *store, const char *name, int out, char *why
 			}
 			n->parent = (size_t)(found - nodes);
 		}
+		if (n->leaf_len > NAME_MAX) {
+			say(why, cap, name, "an entry's name is longer than a name may be");
+			goto done;
+		}
 		if ((n->mode & S_IFMT) == S_IFDIR)
 			nodes[n->parent].children++;
+		n->next = nodes[n->parent].first;
+		nodes[n->parent].first = i;
+		nodes[n->parent].entries++;
+		/* overlayfs's own two, in the node itself, where the sort put it. */
+		if (n->redirect[0] != '\0') {
+			n->xattrs[n->xattr_count++] = (erofs_xattr){ EROFS_XATTR_TRUSTED,
+				(const uint8_t *)"overlay.metacopy", 16u, n->metacopy, sizeof n->metacopy };
+			n->xattrs[n->xattr_count++] = (erofs_xattr){ EROFS_XATTR_TRUSTED,
+				(const uint8_t *)"overlay.redirect", 16u, (const uint8_t *)n->redirect,
+				strlen(n->redirect) };
+		}
 	}
 	/* The inodes' places: from block 1, each record its inode, xattrs and
 	 * a regular file's one chunk address, in 32-byte units, never across a
@@ -3374,7 +3401,7 @@ int hull_store_composefs(hull_store *store, const char *name, int out, char *why
 
 		if ((n->mode & S_IFMT) == S_IFDIR) {
 			size_t        k;
-			erofs_dirent *list = erofs_listing(nodes, count, i, &k);
+			erofs_dirent *list = erofs_listing(nodes, i, &k);
 
 			if (list == NULL) {
 				say(why, cap, name, "out of memory");
@@ -3454,7 +3481,7 @@ int hull_store_composefs(hull_store *store, const char *name, int out, char *why
 			memcpy(image + (uint64_t)n->block * EROFS_BLOCK, n->target, n->target_len);
 		if ((n->mode & S_IFMT) == S_IFDIR) {
 			size_t        k;
-			erofs_dirent *list = erofs_listing(nodes, count, i, &k);
+			erofs_dirent *list = erofs_listing(nodes, i, &k);
 			uint8_t      *block = image + (uint64_t)n->block * EROFS_BLOCK;
 			size_t        first = 0u;
 

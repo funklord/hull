@@ -443,6 +443,40 @@ else
 	printf 'store faults: an xattr not tried: the filesystem takes none\n'
 fi
 
+# --- a composefs image -----------------------------------------------------------
+
+# Of a manifest not a hull's own: its entries in another order, which gave
+# each file the next one's bytes; a name longer than a block of the image,
+# at which the listing never ended; and one outside the tree.
+mkdir -p "$root/pair"
+echo first > "$root/pair/a"
+echo second > "$root/pair/b"
+expect 0 '' "$hull" commit "$root/pair" fault/pair
+expect 0 '' "$hull" manifest composefs fault/pair "$root/pair.erofs"
+"$hull" manifest show fault/pair > "$root/pair.view"
+# view NAME SCRIPT: the view made NAME's by the python in SCRIPT, compiled.
+view() {
+	python3 -c "import re, sys
+s = sys.stdin.read()
+a, b = re.findall(r'\(entry .*\(path \"?[ab]\"?\).*\(size \d+\)\)', s)
+$2
+sys.stdout.write(s)" < "$root/pair.view" > "$root/$1.view"
+	cases=$((cases + 1))
+	"$hull" manifest compile "fault/$1" < "$root/$1.view" > /dev/null || fail "$1 not compiled" "$(cat "$root/$1.view")"
+}
+view turned 's = s.replace(a, "@").replace(b, a).replace("@", b)'
+expect 0 '' "$hull" manifest composefs fault/turned "$root/turned.erofs"
+check "an image of entries in another order is another" cmp -s "$root/pair.erofs" "$root/turned.erofs"
+view long 's = re.sub(r"\(path \"?b\"?\)", "(path \"" + "n" * 4090 + "\")", s)'
+expect 1 "an entry's name is longer than a name may be" \
+	"$hull" manifest composefs fault/long "$root/long.erofs"
+view outside 's = re.sub(r"\(path \"?b\"?\)", "(path \"../b\")", s)'
+expect 1 "an entry's path is not one beneath the tree" \
+	"$hull" manifest composefs fault/outside "$root/outside.erofs"
+# 60000 directories, each listed by a walk of them all before.
+expect 0 '' "$hull" commit --tar "$(made tar many-dirs)" fault/dirs
+expect 0 '' quick 10 "$hull" manifest composefs fault/dirs "$root/dirs.erofs"
+
 # --- its own end ---------------------------------------------------------------
 
 stop_servers
