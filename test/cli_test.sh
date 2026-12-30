@@ -214,6 +214,18 @@ DF
 expect 0 '\(run "\[ \\"\$A\\" = 1 \] \|\| exit 3"\)' "$hull" import "$dir/values/exec.in"
 expect 0 '\(run "\[\\"a\\"\] && echo hi"\)' "$hull" import "$dir/values/exec.in"
 expect 0 "\\(cmd \"printf\" \"a\\\\nb/cA$(printf '\303\251')\"\\)" "$hull" import "$dir/values/exec.in"
+# ENV and ARG: a long value whole, one past what hull keeps refused rather
+# than cut, and a space in quotes the value's.
+printf 'FROM debian:13\nARG SAID="two words" LAST=1\nENV LONG=%s.end\nRUN true\n' \
+	"$(printf 'x%.0s' $(seq 3000))" > "$dir/values/env.in"
+expect 0 '\(LONG "x{3000}\.end"\)' "$hull" import "$dir/values/env.in"
+expect 0 '\(SAID "two words"\) \(LAST "1"\)' "$hull" import "$dir/values/env.in"
+printf 'FROM debian:13\nENV LONG=%s\n' "$(printf 'x%.0s' $(seq 9000))" > "$dir/values/env.in"
+expect 2 "an ENV's value longer than hull keeps: LONG" "$hull" import "$dir/values/env.in"
+{ echo 'FROM debian:13'; for n in $(seq 129); do echo "ENV V$n=1"; done; } > "$dir/values/env.in"
+expect 2 'more ENVs than hull keeps: V129' "$hull" import "$dir/values/env.in"
+expect 0 '\(base "v{900}"\)' sh -c 'printf "ARG B\nFROM \$B\n" > "$1" && "$2" import --build-arg "B=$3" "$1"' \
+	arg "$dir/values/env.in" "$hull" "$(printf 'v%.0s' $(seq 900))"
 # ARG: FROM takes the globals, a stage's own reach its later lines, a RUN
 # has them as its environment and no image keeps them; --build-arg wins
 # over a default, and --target ends the image at that stage.

@@ -13,7 +13,7 @@ int hull_import(const char *path);
 
 typedef struct hull_build_arg {
 	char name[128];
-	char value[512];
+	char value[4096];
 } hull_build_arg;
 
 /* hull_import(), `args` given to its ARGs, and with a `target` the image

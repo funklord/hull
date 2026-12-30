@@ -12495,7 +12495,12 @@ static int import_flags(int argc, char **argv)
 		           count < HULL_MAX_BUILD_ARGS) {
 			snprintf(args[count].name, sizeof args[count].name, "%.*s",
 			         (int)(eq - argv[i + 1]), argv[i + 1]);
-			snprintf(args[count].value, sizeof args[count].value, "%s", eq + 1);
+			if ((size_t)snprintf(args[count].value, sizeof args[count].value, "%s", eq + 1) >=
+			    sizeof args[count].value) {
+				fprintf(stderr, "hull: import: --build-arg %s is longer than %zu bytes\n",
+				        args[count].name, sizeof args[count].value - 1u);
+				return 2;
+			}
 			count++;
 		} else {
 			break;

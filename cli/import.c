@@ -249,7 +249,7 @@ static int exec_form(char *s, char **args, int max)
 /* An ARG: its name, and its value, or NULL where it has none. */
 typedef struct build_arg {
 	char name[128];
-	char value[1024];
+	char value[MAX_VALUE];
 	int  given;
 } build_arg;
 
@@ -263,13 +263,14 @@ typedef struct build {
 	char      user[128];    /* the USER in force for a RUN, or "" for root */
 	sb       steps;        /* each (step ...) as it is met */
 	char     env_name[MAX_ENV][256];
-	char     env_value[MAX_ENV][1024];
+	char     env_value[MAX_ENV][MAX_VALUE];
 	unsigned env_count;
 	char     workdir[4096];   /* "" until a WORKDIR, then absolute */
 	sb       shell;           /* SHELL's words, each for a shell, or none */
 	sb       binds;           /* the next RUN's bind mounts, as a step's copies */
 	sb       discards;        /* and where they were, to be gone after it */
 	int      had_from;
+	int      failed;          /* said: what is made is not the Dockerfile's */
 	unsigned step_no;
 	char     stage[MAX_STAGES][128];  /* each stage's name so far, or its number */
 	char     stage_number[MAX_STAGES][16];
@@ -360,6 +361,7 @@ static void expand_args(const build_arg *list, unsigned count, const char *text,
 }
 
 static void note(sb *steps, const char *why, const char *text);
+static void too_much(build *b, const char *what, const char *name);
 
 /* BuildKit's own ARGs, which a Dockerfile declares bare and is given: what
  * it is built on and for, which are this host's. NULL for another name. */
@@ -390,14 +392,33 @@ static const char *platform_arg(const char *name)
 	return strcmp(name, "BUILDVARIANT") == 0 || strcmp(name, "TARGETVARIANT") == 0 ? "" : NULL;
 }
 
+/* The next word of `*at`, which is rewritten, a space in quotes being the
+ * word's, or NULL. */
+static char *next_word(char **at)
+{
+	char *word = *at + strspn(*at, " \t");
+	char *end = word;
+	char  quote = '\0';
+
+	if (*word == '\0')
+		return NULL;
+	for (; *end != '\0' && (quote != '\0' || (*end != ' ' && *end != '\t')); end++) {
+		if (*end == '\\' && quote != '\'' && end[1] != '\0')
+			end++;
+		else if (quote != '\0' ? *end == quote : *end == '"' || *end == '\'')
+			quote = quote != '\0' ? '\0' : *end;
+	}
+	*at = *end != '\0' ? end + 1 : end;
+	*end = '\0';
+	return word;
+}
+
 /* An ARG's `NAME[=value]` words, into `list`: the value the build was
  * given, the one written, or for a stage's bare name the global of that
  * name, as Docker scopes them. */
 static void declare_args(build *b, build_arg *list, unsigned *count, char *text, int global)
 {
-	char *save;
-
-	for (char *w = strtok_r(text, " \t", &save); w != NULL; w = strtok_r(NULL, " \t", &save)) {
+	for (char *w = next_word(&text); w != NULL; w = next_word(&text)) {
 		char            *eq = strchr(w, '=');
 		const char      *from_outside;
 		const build_arg *outer;
@@ -420,7 +441,8 @@ static void declare_args(build *b, build_arg *list, unsigned *count, char *text,
 			from_outside = platform_arg(arg->name);
 		outer = global ? NULL : arg_called(b->global, b->global_count, w, strlen(w));
 		if (from_outside != NULL) {
-			snprintf(arg->value, sizeof arg->value, "%s", from_outside);
+			if ((size_t)snprintf(arg->value, sizeof arg->value, "%s", from_outside) >= sizeof arg->value)
+				too_much(b, "an ARG's value longer than hull keeps", arg->name);
 			arg->given = 1;
 		} else if (eq != NULL) {
 			char  *value = eq + 1;
@@ -431,6 +453,8 @@ static void declare_args(build *b, build_arg *list, unsigned *count, char *text,
 				value++;
 			}
 			expand_args(list, *count, value, arg->value, sizeof arg->value);
+			if (strlen(arg->value) == sizeof arg->value - 1u)
+				too_much(b, "an ARG's value longer than hull keeps", arg->name);
 			arg->given = 1;
 		} else if (outer != NULL && outer->given) {
 			snprintf(arg->value, sizeof arg->value, "%s", outer->value);
@@ -570,15 +594,28 @@ static void step_context(build *b, sb *out)
 	}
 }
 
+/* One cut short, or left out, would be another image: said, and none made. */
+static void too_much(build *b, const char *what, const char *name)
+{
+	fprintf(stderr, "hull: import: %s: %.200s\n", what, name);
+	b->failed = 1;
+}
+
 static void set_env(build *b, const char *name, const char *value)
 {
+	if (strlen(value) >= sizeof b->env_value[0]) {
+		too_much(b, "an ENV's value longer than hull keeps", name);
+		return;
+	}
 	for (unsigned i = 0u; i < b->env_count; i++)
 		if (strcmp(b->env_name[i], name) == 0) {
 			snprintf(b->env_value[i], sizeof b->env_value[i], "%s", value);
 			return;
 		}
-	if (b->env_count == MAX_ENV)
+	if (b->env_count == MAX_ENV) {
+		too_much(b, "more ENVs than hull keeps", name);
 		return;
+	}
 	snprintf(b->env_name[b->env_count], sizeof b->env_name[0], "%s", name);
 	snprintf(b->env_value[b->env_count], sizeof b->env_value[0], "%s", value);
 	b->env_count++;
@@ -1055,7 +1092,7 @@ static void expand_vars(const build *b, const char *text, char *out, size_t cap)
  * end. */
 static int env_word(const build *b, const char **at, char *out, size_t cap)
 {
-	static char part[4096];
+	static char part[MAX_VALUE + 1024];
 	char        quote = '\0';
 	size_t      n = 0u;
 	size_t      written = 0u;
@@ -1098,7 +1135,7 @@ static void do_env(build *b, char *arg)
 {
 	char       *space = strchr(arg, ' ');
 	char       *eq    = strchr(arg, '=');
-	char        word[2048];
+	char        word[MAX_VALUE + 512];    /* a name and more than a value may be */
 	const char *at = arg;
 
 	if (eq != NULL && (space == NULL || eq < space)) {
@@ -1533,7 +1570,9 @@ static int import_dockerfile(FILE *file)
 		return 2;
 	}
 	stage_runtime(&b, &rt, &after);
-	if (b.steps.bad || rt.bad || after.bad || stages.bad) {
+	if (b.failed) {
+		status = 2;
+	} else if (b.steps.bad || rt.bad || after.bad || stages.bad) {
 		fprintf(stderr, "hull: import: out of memory\n");
 		status = 2;
 	} else {
@@ -2217,8 +2256,11 @@ static void svc_build_arg(svc *s, char *text, char separator)
 	}
 	*at = '\0';
 	snprintf(s->build_arg[s->build_arg_count].name, sizeof s->build_arg[0].name, "%s", trim(text));
-	snprintf(s->build_arg[s->build_arg_count].value, sizeof s->build_arg[0].value, "%s",
-	         scalar(at + 1));
+	if ((size_t)snprintf(s->build_arg[s->build_arg_count].value, sizeof s->build_arg[0].value, "%s",
+	                     scalar(at + 1)) >= sizeof s->build_arg[0].value) {
+		svc_note(s, "build arg longer than hull keeps not translated", text);
+		return;
+	}
 	s->build_arg_count++;
 }
 
