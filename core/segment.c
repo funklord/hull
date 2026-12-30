@@ -63,6 +63,7 @@
  * its address, frequency, air time in us and the sender's ticket. */
 #define AIR_HEAD        34u
 #define AIR_KIND_FRAME  1u
+#define AIR_KIND_SIGNAL 2u
 #define AIR_KIND_AIRED  3u
 #define AIR_BACKLOG_NS  100000000u   /* a channel's frames waiting, at most */
 #define AIR_LONGEST_US  20000u       /* one frame's air time, at most */
@@ -134,6 +135,7 @@ typedef struct port {
 	 * on the air at, by channel, and its frames waiting on any. */
 	uint64_t air_turn[MAX_CHANNELS];
 	unsigned air_waiting;
+	int      core_only_said;     /* that it sent what only the core sends, said */
 } port;
 
 typedef struct learned {
@@ -3198,8 +3200,35 @@ static void air_forget(segment *s, const port *p)
 	}
 }
 
+/* Whether a frame on an air is one only the core sends, toward a machine:
+ * what its radios hear (kind 2) or that a frame of its aired (kind 3).
+ * Every agent believes them, so one from a machine's own port would set
+ * what the others hear. On `lora-NAME` those kinds are radios' own. */
+static int air_of_core(const segment *s, const uint8_t *framed, size_t length)
+{
+	const uint8_t *f = framed + 4;
+
+	return strncmp(s->key, "air-", 4u) == 0 && length > 4u + 14u && f[12] == 0x88u && f[13] == 0xb5u &&
+	       (f[14] == AIR_KIND_SIGNAL || f[14] == AIR_KIND_AIRED);
+}
+
+/* A frame a machine sent, its link's impairments past and counted passed. */
 static void forward(segment *s, unsigned from, const uint8_t *framed, size_t length)
 {
+	if (air_of_core(s, framed, length)) {
+		port *p = s->ports[from];
+		way  *w = &p->way[HULL_SEGMENT_OUT];
+
+		w->count.passed--;
+		w->count.passed_bytes -= length - 4u;
+		w->count.lost++;
+		if (!p->core_only_said)
+			fprintf(stderr, "hull core: segment %s: %s sent an air frame of kind %u, which only the core "
+			        "sends: dropped and counted lost, as any more from it are\n", s->key, p->machine,
+			        framed[4 + 14]);
+		p->core_only_said = 1;
+		return;
+	}
 	if (length >= 4u + 14u && air_medium(s, from, framed, length))
 		return;
 	forward_on(s, from, framed, length);

@@ -2487,6 +2487,52 @@ int main(void)
 		close(b);
 		close(c);
 	}
+	/* What an air's radios hear (kind 2) and that a frame aired (kind 3)
+	 * are the core's to say, toward one machine: from a machine's own port
+	 * they reach nobody and are counted lost, where a radio's other kinds
+	 * cross and the core's own arrives. */
+	{
+		int      a = port_of("air-forged", "a");
+		int      b = port_of("air-forged", "b");
+		uint8_t  f[60];
+		uint8_t  got[128];
+		char     why[128];
+		unsigned kinds = 0u;
+		size_t   n;
+
+		memset(f, 0, sizeof f);
+		memset(f, 0xff, 6u);
+		f[6]  = 0x02;
+		f[11] = 0x0a;
+		f[12] = 0x88u;
+		f[13] = 0xb5u;
+		f[21] = 255u;
+		f[22] = 0x81u;              /* -127 dBm */
+		for (uint8_t kind = 2u; kind <= 7u; kind++) {
+			f[14] = kind;
+			send_raw(a, f, sizeof f);
+		}
+		while ((n = next_raw(b, got, sizeof got, 300)) != 0u)
+			if (n == sizeof f && got[12] == 0x88u && got[13] == 0xb5u)
+				kinds |= 1u << got[14];
+		cases++;
+		if ((kinds & 0x0cu) != 0u)
+			fail("the core's kinds from a machine's port", "reached another machine");
+		cases++;
+		if ((kinds & 0xf0u) != 0xf0u)
+			fail("a radio's own kinds", "did not cross");
+		cases++;
+		if (counted("air-forged", "a", HULL_SEGMENT_OUT).lost != 2u ||
+		    counted("air-forged", "a", HULL_SEGMENT_OUT).passed != 4u)
+			fail("the core's kinds from a machine's port", "were not counted lost");
+		f[14] = 2u;
+		cases++;
+		if (hull_segment_inject("air-forged", "b", f, sizeof f, 0, 0u, 1u, 0u, 0u, why, sizeof why) != 0 ||
+		    next_raw(b, got, sizeof got, 1000) != sizeof f || got[14] != 2u)
+			fail("the core's own table", "did not reach its machine");
+		close(a);
+		close(b);
+	}
 	/* The turn on a channel goes round the senders waiting, one frame
 	 * each, as DCF gives each station contending an equal chance: a sends
 	 * eight frames of 5 ms on 2412 at once and b eight just after, and from
