@@ -240,7 +240,11 @@ check_cd "a disc is a Mega CD, its tracks and name the image's" \
 check_cd "the region read from the disc" 'region usa, its BIOS from'
 check_cd "the BIOS ran, PRG-RAM written through the main 68000's window" '^\(memory "cafe"\)$'
 check_cd "the sub 68000's registers, held in reset" '^\(cpu \(d0 0\) .*\(stopped [01]\)\)$'
-check_cd "its 8K backup RAM" '^\(memory "[0-9a-f]{16384}"\)$'
+# Its length counted, not a {16384}: grep built that into a machine of so
+# many states that it took minutes of processor time, over ten at load 120.
+cases=$((cases + 1))
+bram=$(printf '%s\n' "$out" | sed -n 's/^(memory "\([0-9a-f]*\)")$/\1/p' | awk 'length($0) == 16384 { n++ } END { print n + 0 }')
+[ "$bram" = 1 ] || fail "its 8K backup RAM" "$out"
 check_cd "its word RAM" '^\(memory "[0-9a-f]{4}"\)$'
 out=$(cd_talk '(quit)\n' --bios "$dir/mcd/bios" "$dir/mcd/tracks.cue")
 check_cd "a cue sheet's tracks, data and audio" '\(disc \(tracks 2\) \(name "HULL TEST DISC"\)\)'
