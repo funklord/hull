@@ -637,11 +637,21 @@ static int set_ref(hull_store *store, const char *ref, const char *hex, char *wh
 		strcat(target, "../");
 	strcat(target, "manifests/sha256/");
 	strcat(target, hex);
-	snprintf(temp, sizeof temp, "%s.new", path);
-	unlink(temp);
-	if (symlink(target, temp) != 0 || rename(temp, path) != 0) {
+	/* Made in tmp/, under a name nobody else has while it is there: beside
+	 * the ref any name may be a ref's own, and two hulls that set one ref
+	 * would take each other's away. */
+	for (unsigned n = 0u;; n++) {
+		snprintf(temp, sizeof temp, "%s/tmp/ref-%ld-%u", store->root, (long)getpid(), n);
+		if (symlink(target, temp) == 0)
+			break;
+		if (errno != EEXIST)
+			return say(why, cap, temp, strerror(errno));
+	}
+	if (rename(temp, path) != 0) {
+		int failed = errno;
+
 		unlink(temp);
-		return say(why, cap, path, strerror(errno));
+		return say(why, cap, path, strerror(failed));
 	}
 	return 0;
 }
@@ -3742,7 +3752,9 @@ static void find_refs(hull_store *store, const char *prefix, ref_list *list)
 		char        hex[65];
 		char        why[64];
 
-		if (entry->d_name[0] == '.' || strstr(entry->d_name, ".new") != NULL)
+		/* Whatever is_ref() lets a ref be called is one: gc takes what a
+		 * ref left out here reaches. */
+		if (strcmp(entry->d_name, ".") == 0 || strcmp(entry->d_name, "..") == 0)
 			continue;
 		snprintf(ref, sizeof ref, "%s%s%s", prefix, prefix[0] != '\0' ? "/" : "", entry->d_name);
 		snprintf(path, sizeof path, "%s/refs/%.299s", store->root, ref);

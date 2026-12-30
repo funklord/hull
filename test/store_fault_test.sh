@@ -221,6 +221,37 @@ expect 0 '\(env \(A last\) ' "$hull" manifest show fault/names
 check "a name given twice is there once" \
 	[ "$("$hull" manifest show fault/names | grep -o '(A [a-z]*)' | wc -l)" = 1 ]
 
+# --- refs and gc -----------------------------------------------------------------
+
+# A ref may begin with a dot and may hold `.new`: hull images leaves none
+# out, gc keeps what they reach, and setting another takes none away.
+expect 0 '' "$hull" gc
+for ref in .hidden team/.hidden app.new app.newer:1; do
+	mkdir -p "$root/named"
+	printf '%s\n' "$ref" > "$root/named/f"
+	expect 0 '' "$hull" commit "$root/named" "$ref"
+done
+expect 0 '' "$hull" commit "$root/named" app
+expect 0 '^app\.new[[:space:]]' "$hull" images
+expect 0 'removed 0 manifests, 0 objects' "$hull" gc
+for ref in .hidden team/.hidden app.new app.newer:1; do
+	rm -rf "${root:?}/named-out"
+	expect 0 '' "$hull" materialize "$ref" "$root/named-out"
+	check "$ref has its own tree" [ "$(cat "$root/named-out/f" 2> /dev/null)" = "$ref" ]
+done
+
+# One ref set by many hulls at once: each says it did, and one of them did.
+for n in 1 2 3 4 5 6 7 8; do
+	(for m in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20; do
+		timeout 60 "$hull" tag app raced > /dev/null 2>> "$root/raced" || echo "$n.$m" >> "$root/raced"
+	done) &
+	setters="${setters:-} $!"
+done
+for pid in $setters; do
+	wait "$pid"
+done
+check "a ref set by several at once: $(head -3 "$root/raced")" [ ! -s "$root/raced" ]
+
 # --- its own end ---------------------------------------------------------------
 
 stop_servers
