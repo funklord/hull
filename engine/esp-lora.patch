@@ -13297,7 +13297,7 @@ index 0000000..884bd7e
 +}
 diff --git a/hw/misc/esp32_ana.c b/hw/misc/esp32_ana.c
 new file mode 100644
-index 0000000..37124ac
+index 0000000..d6d3ee2
 --- /dev/null
 +++ b/hw/misc/esp32_ana.c
 @@ -0,0 +1,81 @@
@@ -13309,6 +13309,7 @@ index 0000000..37124ac
 +#include "hw/hw.h"
 +#include "hw/sysbus.h"
 +#include "hw/misc/esp32_ana.h"
++#include "esp32_wlan.h"
 +
 +#define DEBUG 0
 +
@@ -13343,8 +13344,7 @@ index 0000000..37124ac
 +        //printf("wifi channel:%x %x\n",(int)value, (int)~value);
 +        int v=value & 0xFF;
 +        if((v % 10) ==4 ){ 
-+            esp32_wifi_channel=(v/10)-1;
-+            //printf("===========> esp32_wifi_channel %i \n", esp32_wifi_channel);
++            esp32_wifi_tuned(v / 2);
 +        }
 +    }
 +    s->mem[addr/4]=value;
@@ -13796,10 +13796,28 @@ index 0000000..2b8dbd3
 +
 +#endif
 diff --git a/hw/misc/esp32_dport.c b/hw/misc/esp32_dport.c
-index 1bb2435..088052f 100644
+index 1bb2435..ab31277 100644
 --- a/hw/misc/esp32_dport.c
 +++ b/hw/misc/esp32_dport.c
-@@ -235,6 +235,34 @@ static const MemoryRegionOps esp32_dport_ops = {
+@@ -23,6 +23,7 @@
+ 
+ #include "hw/misc/esp32_flash_enc.h"
+ #include "hw/nvram/esp32_efuse.h"
++#include "esp32_wlan.h"
+ 
+ 
+ #define ESP32_DPORT_SIZE        (DR_REG_DPORT_APB_BASE - DR_REG_DPORT_BASE)
+@@ -134,6 +135,9 @@ static void esp32_dport_write(void *opaque, hwaddr addr,
+     bool old_state;
+     uint32_t old_val;
+     switch (addr) {
++    case A_DPORT_WIFI_BB_CFG:
++        esp32_wifi_wide(FIELD_EX32(value, DPORT_WIFI_BB_CFG, WIDE));
++        break;
+     case A_DPORT_APPCPU_RESET:
+         old_state = s->appcpu_reset_state;
+         s->appcpu_reset_state = value & 1;
+@@ -235,6 +239,34 @@ static const MemoryRegionOps esp32_dport_ops = {
      .endianness = DEVICE_LITTLE_ENDIAN,
  };
  
@@ -13834,7 +13852,7 @@ index 1bb2435..088052f 100644
  static void esp32_cache_data_sync(Esp32CacheRegionState* crs)
  {
      if (crs->cache->dport->flash_blk == NULL) {
-@@ -261,7 +289,7 @@ static void esp32_cache_data_sync(Esp32CacheRegionState* crs)
+@@ -261,7 +293,7 @@ static void esp32_cache_data_sync(Esp32CacheRegionState* crs)
              uint32_t phys_addr = mmu_entry * ESP32_CACHE_PAGE_SIZE;
              blk_pread(crs->cache->dport->flash_blk, phys_addr, ESP32_CACHE_PAGE_SIZE, cache_page, 0);
              if (decrypt) {
@@ -15032,10 +15050,10 @@ index 0000000..e524b9d
 +}
 diff --git a/hw/misc/esp32_wifi.c b/hw/misc/esp32_wifi.c
 new file mode 100644
-index 0000000..ae6b0c4
+index 0000000..79b776e
 --- /dev/null
 +++ b/hw/misc/esp32_wifi.c
-@@ -0,0 +1,505 @@
+@@ -0,0 +1,506 @@
 +#include "qemu/osdep.h"
 +#include "qemu/log.h"
 +#include "qemu/error-report.h"
@@ -15512,6 +15530,7 @@ index 0000000..ae6b0c4
 +    Esp32WifiState *s = ESP32_WIFI(obj);
 +    if(s)
 +	    s->ap_state=0;
++    esp32_wifi_untuned();
 +}
 +
 +static void esp32_wifi_class_init(ObjectClass *klass, void *data)
@@ -15543,10 +15562,10 @@ index 0000000..ae6b0c4
 +type_init(esp32_wifi_register_types)
 diff --git a/hw/misc/esp32_wifi_ap.c b/hw/misc/esp32_wifi_ap.c
 new file mode 100644
-index 0000000..9fef08b
+index 0000000..bbdcffe
 --- /dev/null
 +++ b/hw/misc/esp32_wifi_ap.c
-@@ -0,0 +1,1850 @@
+@@ -0,0 +1,1903 @@
 +/**
 + * QEMU WLAN access point emulation
 + *
@@ -15596,6 +15615,7 @@ index 0000000..9fef08b
 +#include "esp32_wlan_packet.h"
 +#include "esp32_wpa.h"
 +#include "esp32_ccmp.h"
++#include "trace.h"
 +
 +// 50ms between beacons
 +#define BEACON_TIME 500000000
@@ -16146,6 +16166,58 @@ index 0000000..9fef08b
 +bool Esp32_WLAN_on_air(Esp32WifiState *s)
 +{
 +    return qemu_chr_fe_backend_connected(&s->air);
++}
++
++/* The channel a frame is on is the primary one, in the header the MAC puts
++ * before it as on the air: 40 MHz wide, a network on channel 6 with its
++ * second above is tuned to the middle of the two, where 8 is. Taken for 8,
++ * the guest's own library dropped every probe for its hidden network. */
++static struct {
++    int middle;
++    bool wide;
++    bool below;
++} radio;
++
++static void retuned(void)
++{
++    int primary = radio.middle - (radio.wide ? (radio.below ? -10 : 10) : 0);
++    int channel = primary == 84 ? 14 : primary >= 12 && primary <= 72 ? (primary - 7) / 5 : 0;
++
++    if (channel != esp32_wifi_channel) {
++        trace_esp32_wifi_channel(channel, 2400 + radio.middle, radio.wide ? 40 : 20);
++        esp32_wifi_channel = channel;
++    }
++}
++
++void esp32_wifi_tuned(int middle)
++{
++    radio.middle = middle;
++    retuned();
++}
++
++void esp32_wifi_wide(bool wide)
++{
++    radio.wide = wide;
++    retuned();
++}
++
++void esp32_wifi_below(bool below)
++{
++    radio.below = below;
++    retuned();
++}
++
++void esp32_wifi_offset(uint32_t value)
++{
++    radio.wide = (value & 3) != 0;
++    radio.below = (value & 3) == 1;
++    retuned();
++}
++
++void esp32_wifi_untuned(void)
++{
++    memset(&radio, 0, sizeof(radio));
++    retuned();
 +}
 +
 +static uint32_t air_mhz(void)
@@ -17046,7 +17118,7 @@ index 0000000..9fef08b
 +void Esp32_WLAN_reset_ap(Esp32WifiState *s) {
 +    esp32_softap_drop("reset");
 +    esp32_wpa_stop(s);
-+    esp32_wifi_channel = 0;
++    esp32_wifi_untuned();
 +    s->ap_state = Esp32_WLAN__STATE_NOT_AUTHENTICATED;
 +    s->beacon_ap=0;
 +    s->mode = Esp32_Mode_Station;
@@ -17399,10 +17471,10 @@ index 0000000..9fef08b
 +
 diff --git a/hw/misc/esp32_wlan.h b/hw/misc/esp32_wlan.h
 new file mode 100644
-index 0000000..29431db
+index 0000000..85f0a5d
 --- /dev/null
 +++ b/hw/misc/esp32_wlan.h
-@@ -0,0 +1,284 @@
+@@ -0,0 +1,296 @@
 +/**
 + * QEMU WLAN device emulation
 + *
@@ -17619,6 +17691,18 @@ index 0000000..29431db
 +} QEMU_PACKED wifi_pkt_rx_ctrl_c3_t;
 +
 +extern int esp32_wifi_channel;
++
++/* What the radio is tuned to, as each chip's registers say it: the middle of
++ * what it receives, in MHz above 2400, whether that is 40 MHz wide, and then
++ * whether the second channel is below the primary, or above. esp32_wifi_channel
++ * is the primary these make, 0 for none, whichever is written last. */
++void esp32_wifi_tuned(int middle);
++void esp32_wifi_wide(bool wide);
++void esp32_wifi_below(bool below);
++void esp32_wifi_untuned(void);
++/* A MAC's register 0x400, which has both: its bits 1 and 0 are 0 for 20 MHz,
++ * 1 for a second channel below, and 3, or 2 on a C6, for one above. */
++void esp32_wifi_offset(uint32_t value);
 +
 +typedef uint8_t ip4_t[4];
 +
@@ -18928,10 +19012,10 @@ index 0000000..7c220b2
 +#endif
 diff --git a/hw/misc/esp32c3_ana.c b/hw/misc/esp32c3_ana.c
 new file mode 100644
-index 0000000..4857ce4
+index 0000000..162a310
 --- /dev/null
 +++ b/hw/misc/esp32c3_ana.c
-@@ -0,0 +1,87 @@
+@@ -0,0 +1,84 @@
 +#include "qemu/osdep.h"
 +#include "qemu/log.h"
 +#include "qemu/error-report.h"
@@ -18940,6 +19024,7 @@ index 0000000..4857ce4
 +#include "hw/hw.h"
 +#include "hw/sysbus.h"
 +#include "hw/misc/esp32c3_ana.h"
++#include "esp32_wlan.h"
 +
 +#define DEBUG 0
 +
@@ -18978,11 +19063,7 @@ index 0000000..4857ce4
 +    if(DEBUG) printf("esp32c3_ana_write 0x%04lx= 0x%08lx\n",(unsigned long) addr, (unsigned long) value);
 +
 +    if(addr == 0x150) {
-+        int v= (value & 0x0FF00000) >> 0x14;
-+        esp32_wifi_channel=(v-7)/5;
-+        if(esp32_wifi_channel > 14) esp32_wifi_channel = 14;
-+        //printf("wifi channel:0x%08x   ",(int)value);
-+        //printf("===========> esp32_wifi_channel %i \n", esp32_wifi_channel);
++        esp32_wifi_tuned((value & 0x0FF00000) >> 0x14);
 +    }
 +
 +    s->mem[addr/4]=value;
@@ -19522,10 +19603,10 @@ index 14c045c..298b12e 100644
      qdev_init_gpio_in(DEVICE(s), esp32c3_reset_request, ESP32C3_COUNT_RESET);
 diff --git a/hw/misc/esp32c3_wifi.c b/hw/misc/esp32c3_wifi.c
 new file mode 100644
-index 0000000..a6b153d
+index 0000000..ba337f7
 --- /dev/null
 +++ b/hw/misc/esp32c3_wifi.c
-@@ -0,0 +1,362 @@
+@@ -0,0 +1,365 @@
 +#include "qemu/osdep.h"
 +#include "qemu/log.h"
 +#include "qemu/error-report.h"
@@ -19670,6 +19751,9 @@ index 0000000..a6b153d
 +    printf("esp32C3_wifi_write %25s(0x%04lx)= 0x%08lx\n",get_reg_name(addr),(unsigned long) addr, (unsigned long) value);
 +#endif
 +    switch (addr) {
++        case 0x400:         /* where a 40 MHz network's second channel is */
++            esp32_wifi_offset(value);
++            break;
 +        case A_C3_WIFI_DMA_IN_STATUS:
 +            /* Bit 0: go on from the last descriptor filled, whose link the
 +             * driver has just made, where the ring had ended there. */
@@ -20665,23 +20749,22 @@ index 5e70bcb..6dc6ea7 100644
      s->reset_reason = ESP32C6_CHIP_POWER_ON;
  }
 diff --git a/hw/misc/esp32c6_modem.c b/hw/misc/esp32c6_modem.c
-index 60eac17..815dae0 100644
+index 60eac17..1b960cb 100644
 --- a/hw/misc/esp32c6_modem.c
 +++ b/hw/misc/esp32c6_modem.c
-@@ -10,9 +10,12 @@
+@@ -10,8 +10,11 @@
  
  #include "qemu/osdep.h"
  #include "qemu/module.h"
 +#include "qemu/timer.h"
  #include "hw/sysbus.h"
  #include "hw/misc/esp32c6_modem.h"
- 
-+extern int esp32_wifi_channel;      /* what the WiFi model is tuned to, 0 for nothing */
++#include "esp32_wlan.h"
 +
+ 
  #define CLK_CONF_OFF            0x18
  #define CLK_CONF_FORCE_ON_OFF   0x1c
- #define RST_CONF_OFF            0x24
-@@ -72,6 +75,71 @@ static const MemoryRegionOps esp32c6_modem_ops = {
+@@ -72,6 +75,69 @@ static const MemoryRegionOps esp32c6_modem_ops = {
      .endianness = DEVICE_LITTLE_ENDIAN,
  };
  
@@ -20730,9 +20813,7 @@ index 60eac17..815dae0 100644
 +{
 +    ESP32C6_MODEM(opaque)->radio_regs[addr / 4] = value;
 +    if (addr == RADIO_TUNE) {
-+        int above = (value >> 7) & 0x7f;        /* MHz above 2400 */
-+
-+        esp32_wifi_channel = above == 84 ? 14 : above >= 12 && above <= 72 ? (above - 7) / 5 : 0;
++        esp32_wifi_tuned((value >> 7) & 0x7f);
 +    }
 +}
 +
@@ -20753,7 +20834,7 @@ index 60eac17..815dae0 100644
  static void esp32c6_modem_realize(DeviceState *dev, Error **errp)
  {
      ESP32C6ModemState *s = ESP32C6_MODEM(dev);
-@@ -88,12 +156,15 @@ static void esp32c6_modem_init(Object *obj)
+@@ -88,12 +154,15 @@ static void esp32c6_modem_init(Object *obj)
                            TYPE_ESP32C6_MODEM, ESP32C6_MODEM_IO_SIZE);
  
      sysbus_init_mmio(sbd, &s->iomem);
@@ -20961,10 +21042,10 @@ index 3501197..aaf3d2f 100644
  static uint64_t esp32c6_spi_mem_read(void *opaque, hwaddr addr, unsigned int size)
 diff --git a/hw/misc/esp32c6_wifi.c b/hw/misc/esp32c6_wifi.c
 new file mode 100644
-index 0000000..3dde816
+index 0000000..976ffcc
 --- /dev/null
 +++ b/hw/misc/esp32c6_wifi.c
-@@ -0,0 +1,333 @@
+@@ -0,0 +1,339 @@
 +/*
 + * esp32c6_wifi.c -- the ESP32-C6's WiFi MAC, at 0x600a4000: its interrupts,
 + * its ring of receive descriptors and its send queues, joined to the access
@@ -20997,6 +21078,7 @@ index 0000000..3dde816
 +    RX_BASE = 0x084,
 +    RX_NEXT = 0x088,
 +    RX_LAST = 0x08c,
++    CHANNEL_OFFSET = 0x400,     /* bits 1 and 0: where a 40 MHz network's second channel is */
 +    INT_ENABLE = 0xc40,
 +    INT_RAW = 0xc44,
 +    INT_STATUS = 0xc48,
@@ -21219,6 +21301,10 @@ index 0000000..3dde816
 +    case INT_STATUS:
 +    case TXQ_DONE:
 +        return;
++    case CHANNEL_OFFSET:
++        c->regs[CHANNEL_OFFSET / 4] = value;
++        esp32_wifi_offset(value);
++        return;
 +    case INT_ENABLE:
 +        c->regs[INT_ENABLE / 4] = value;
 +        update_irq(c);
@@ -21257,6 +21343,7 @@ index 0000000..3dde816
 +    c->next = c->last = 0;
 +    ESP32_WIFI(obj)->raw_interrupt = 0;
 +    esp32_tsf_reset(&ESP32_WIFI(obj)->tsf);
++    esp32_wifi_untuned();
 +    update_irq(c);
 +}
 +
@@ -21903,10 +21990,10 @@ index 76076c7..0910d92 100644
      qdev_init_gpio_out_named(DEVICE(sbd), &s->cpu_stall_req[0], ESP32S3_RTC_CPU_STALL_GPIO, ESP32S3_CPU_COUNT);
 diff --git a/hw/misc/esp32s3_wifi.c b/hw/misc/esp32s3_wifi.c
 new file mode 100644
-index 0000000..f5a8c8a
+index 0000000..e005ebf
 --- /dev/null
 +++ b/hw/misc/esp32s3_wifi.c
-@@ -0,0 +1,376 @@
+@@ -0,0 +1,380 @@
 +/*
 + * esp32s3_wifi.c -- the ESP32-S3's WiFi: its MAC at 0x60033000, joined to the
 + * access point of esp32_wifi_ap.c as the ESP32's, C3's, C6's and ESP8266's are,
@@ -21941,6 +22028,7 @@ index 0000000..f5a8c8a
 +    RX_BASE = 0x088,
 +    RX_NEXT = 0x08c,
 +    RX_LAST = 0x090,
++    CHANNEL_OFFSET = 0x400,     /* bits 1 and 0: where a 40 MHz network's second channel is */
 +    INT_STATUS = 0xc3c,
 +    INT_CLEAR = 0xc40,
 +    TXQ_FAILED_CLEAR = 0xca4,
@@ -22110,6 +22198,10 @@ index 0000000..f5a8c8a
 +    case INT_STATUS:
 +    case TXQ_DONE:
 +        return;
++    case CHANNEL_OFFSET:
++        c->regs[CHANNEL_OFFSET / 4] = value;
++        esp32_wifi_offset(value);
++        return;
 +    case INT_CLEAR:
 +        s->raw_interrupt &= ~value;
 +        raise_event(s, 0);
@@ -22141,6 +22233,7 @@ index 0000000..f5a8c8a
 +    c->next = c->last = 0;
 +    ESP32_WIFI(obj)->raw_interrupt = 0;
 +    esp32_tsf_reset(&ESP32_WIFI(obj)->tsf);
++    esp32_wifi_untuned();
 +    raise_event(ESP32_WIFI(obj), 0);
 +}
 +
@@ -22239,9 +22332,7 @@ index 0000000..f5a8c8a
 +        b->ana[value & 0xff][(value >> 8) & 15] = value >> 16;
 +    }
 +    if (b->n == ANALOGUE && addr == ANALOGUE_TUNE) {
-+        int above = (value >> 20) & 0xff;
-+
-+        esp32_wifi_channel = above == 84 ? 14 : above >= 12 && above <= 72 ? (above - 7) / 5 : 0;
++        esp32_wifi_tuned((value >> 20) & 0xff);
 +    }
 +}
 +
@@ -26343,6 +26434,20 @@ index 0000000..1679318
 +}
 +
 +type_init(sx127x_register_types)
+diff --git a/hw/misc/trace-events b/hw/misc/trace-events
+index b9fbcb0..0e63693 100644
+--- a/hw/misc/trace-events
++++ b/hw/misc/trace-events
+@@ -362,6 +362,9 @@ djmemc_write(int reg, uint64_t value, unsigned int size) "reg=0x%x value=0x%"PRI
+ iosb_read(int reg, uint64_t value, unsigned int size) "reg=0x%x value=0x%"PRIx64" size=%u"
+ iosb_write(int reg, uint64_t value, unsigned int size) "reg=0x%x value=0x%"PRIx64" size=%u"
+ 
++# esp32_wifi_ap.c
++esp32_wifi_channel(int channel, int middle, int wide) "on channel %d, tuned to %d MHz, %d MHz wide"
++
+ # aspeed_sli.c
+ aspeed_sli_write(uint64_t offset, unsigned int size, uint32_t data) "To 0x%" PRIx64 " of size %u: 0x%" PRIx32
+ aspeed_sli_read(uint64_t offset, unsigned int size, uint32_t data) "To 0x%" PRIx64 " of size %u: 0x%" PRIx32
 diff --git a/hw/net/Kconfig b/hw/net/Kconfig
 index 7fcc0d7..5162f5a 100644
 --- a/hw/net/Kconfig
@@ -30774,7 +30879,7 @@ index 5866207..eef1567 100644
  config XTENSA_ESP32S3
      bool
 diff --git a/hw/xtensa/esp32.c b/hw/xtensa/esp32.c
-index c3cf32e..ecb2bd9 100644
+index c3cf32e..56280b2 100644
 --- a/hw/xtensa/esp32.c
 +++ b/hw/xtensa/esp32.c
 @@ -9,7 +9,10 @@
@@ -30804,7 +30909,15 @@ index c3cf32e..ecb2bd9 100644
  #include "hw/sd/dwc_sdmmc.h"
  #include "core-esp32/core-isa.h"
  #include "qemu/datadir.h"
-@@ -148,6 +155,26 @@ static void esp32_timg_sys_reset(void* opaque, int n, int level)
+@@ -38,6 +45,7 @@
+ #include "exec/exec-all.h"
+ #include "net/net.h"
+ #include "elf.h"
++#include "../misc/esp32_wlan.h"
+ 
+ #define TYPE_ESP32_SOC "xtensa.esp32"
+ #define ESP32_SOC(obj) OBJECT_CHECK(Esp32SocState, (obj), TYPE_ESP32_SOC)
+@@ -148,6 +156,26 @@ static void esp32_timg_sys_reset(void* opaque, int n, int level)
      }
  }
  
@@ -30831,7 +30944,7 @@ index c3cf32e..ecb2bd9 100644
  static void esp32_soc_reset(DeviceState *dev)
  {
      Esp32SocState *s = ESP32_SOC(dev);
-@@ -175,10 +202,13 @@ static void esp32_soc_reset(DeviceState *dev)
+@@ -175,10 +203,13 @@ static void esp32_soc_reset(DeviceState *dev)
          for (int i = 0; i < ESP32_FRC_COUNT; ++i) {
              device_cold_reset(DEVICE(&s->frc_timer[i]));
          }
@@ -30846,7 +30959,7 @@ index c3cf32e..ecb2bd9 100644
          for (int i = 0; i < ESP32_SPI_COUNT; ++i) {
              device_cold_reset(DEVICE(&s->spi[i]));
          }
-@@ -229,6 +259,15 @@ static void esp32_cpu_stall(void* opaque, int n, int level)
+@@ -229,6 +260,15 @@ static void esp32_cpu_stall(void* opaque, int n, int level)
      }
  }
  
@@ -30862,7 +30975,7 @@ index c3cf32e..ecb2bd9 100644
  static void esp32_clk_update(void* opaque, int n, int level)
  {
      Esp32SocState *s = ESP32_SOC(opaque);
-@@ -252,6 +291,21 @@ static void esp32_clk_update(void* opaque, int n, int level)
+@@ -252,6 +292,21 @@ static void esp32_clk_update(void* opaque, int n, int level)
      clock_update_hz(s->cpu_clk, cpu_clk_freq);
  }
  
@@ -30884,7 +30997,7 @@ index c3cf32e..ecb2bd9 100644
  static void esp32_soc_add_periph_device(MemoryRegion *dest, void* dev, hwaddr dport_base_addr)
  {
      MemoryRegion *mr = sysbus_mmio_get_region(SYS_BUS_DEVICE(dev), 0);
-@@ -271,6 +325,38 @@ static void esp32_soc_add_unimp_device(MemoryRegion *dest, const char* name, hwa
+@@ -271,6 +326,56 @@ static void esp32_soc_add_unimp_device(MemoryRegion *dest, const char* name, hwa
      g_free(name_apb);
  }
  
@@ -30906,24 +31019,42 @@ index c3cf32e..ecb2bd9 100644
 +    .endianness = DEVICE_LITTLE_ENDIAN,
 +};
 +
++/* The receiver's: bit 0 of its register 0xc0c is a second channel below the
++ * primary, where the network is 40 MHz wide, which DPORT's WIFI_BB_CFG says. */
++#define NRX_CHANNEL_BELOW   0xc0c
++
++static void nrx_stub_write(void *opaque, hwaddr addr, uint64_t value, unsigned size)
++{
++    if (addr == NRX_CHANNEL_BELOW) {
++        esp32_wifi_below(value & 1);
++    }
++}
++
++static const MemoryRegionOps nrx_stub_ops = {
++    .read = radio_stub_read,
++    .write = nrx_stub_write,
++    .endianness = DEVICE_LITTLE_ENDIAN,
++};
++
 +static void esp32_soc_add_radio_stub(MemoryRegion *dest, const char *name, hwaddr base,
 +                                     uint32_t value)
 +{
++    const MemoryRegionOps *ops = base == DR_REG_NRX_BASE - 0x0C00 ? &nrx_stub_ops : &radio_stub_ops;
 +    MemoryRegion *mr = g_new(MemoryRegion, 1);
 +
 +    MemoryRegion *apb = g_new(MemoryRegion, 1);
 +
 +    /* At its DPORT address and its APB alias, as the fork's stand-ins are. */
-+    memory_region_init_io(mr, NULL, &radio_stub_ops, (void *)(uintptr_t)value, name, 0x1000);
++    memory_region_init_io(mr, NULL, ops, (void *)(uintptr_t)value, name, 0x1000);
 +    memory_region_add_subregion_overlap(dest, base, mr, -2);
-+    memory_region_init_io(apb, NULL, &radio_stub_ops, (void *)(uintptr_t)value, name, 0x1000);
++    memory_region_init_io(apb, NULL, ops, (void *)(uintptr_t)value, name, 0x1000);
 +    memory_region_add_subregion_overlap(dest, base - DR_REG_DPORT_APB_BASE + APB_REG_BASE, apb, -2);
 +}
 +
  static void esp32_soc_realize(DeviceState *dev, Error **errp)
  {
      Esp32SocState *s = ESP32_SOC(dev);
-@@ -307,6 +393,7 @@ static void esp32_soc_realize(DeviceState *dev, Error **errp)
+@@ -307,6 +412,7 @@ static void esp32_soc_realize(DeviceState *dev, Error **errp)
      memory_region_init_ram(dram, NULL, "esp32.dram",
                             memmap[ESP32_MEMREGION_DRAM].size, &error_fatal);
      memory_region_add_subregion(sys_mem, memmap[ESP32_MEMREGION_DRAM].base, dram);
@@ -30931,7 +31062,7 @@ index c3cf32e..ecb2bd9 100644
  
      memory_region_init_ram(iram, NULL, "esp32.iram",
                             memmap[ESP32_MEMREGION_IRAM].size, &error_fatal);
-@@ -323,6 +410,9 @@ static void esp32_soc_realize(DeviceState *dev, Error **errp)
+@@ -323,6 +429,9 @@ static void esp32_soc_realize(DeviceState *dev, Error **errp)
      memory_region_init_ram(rtcslow, NULL, "esp32.rtcslow",
                             memmap[ESP32_MEMREGION_RTCSLOW].size, &error_fatal);
      memory_region_add_subregion(sys_mem, memmap[ESP32_MEMREGION_RTCSLOW].base, rtcslow);
@@ -30941,7 +31072,7 @@ index c3cf32e..ecb2bd9 100644
  
      /* RTC Fast memory is only accessible by the PRO CPU */
  
-@@ -332,6 +422,20 @@ static void esp32_soc_realize(DeviceState *dev, Error **errp)
+@@ -332,6 +441,20 @@ static void esp32_soc_realize(DeviceState *dev, Error **errp)
  
      memory_region_init_alias(rtcfast_d, NULL, "esp32.rtcfast_d", rtcfast_i, 0, memmap[ESP32_MEMREGION_RTCFAST_D].size);
      memory_region_add_subregion(&s->cpu_specific_mem[0], memmap[ESP32_MEMREGION_RTCFAST_D].base, rtcfast_d);
@@ -30962,7 +31093,7 @@ index c3cf32e..ecb2bd9 100644
  
      for (int i = 0; i < ms->smp.cpus; ++i) {
          qdev_realize(DEVICE(&s->cpu[i]), NULL, &error_fatal);
-@@ -414,6 +518,8 @@ static void esp32_soc_realize(DeviceState *dev, Error **errp)
+@@ -414,6 +537,8 @@ static void esp32_soc_realize(DeviceState *dev, Error **errp)
                                  qdev_get_gpio_in_named(dev, ESP32_RTC_DIG_RESET_GPIO, 0));
      qdev_connect_gpio_out_named(DEVICE(&s->rtc_cntl), ESP32_RTC_CLK_UPDATE_GPIO, 0,
                                  qdev_get_gpio_in_named(dev, ESP32_RTC_CLK_UPDATE_GPIO, 0));
@@ -30971,7 +31102,7 @@ index c3cf32e..ecb2bd9 100644
      for (int i = 0; i < ms->smp.cpus; ++i) {
          qdev_connect_gpio_out_named(DEVICE(&s->rtc_cntl), ESP32_RTC_CPU_RESET_GPIO, i,
                                      qdev_get_gpio_in_named(dev, ESP32_RTC_CPU_RESET_GPIO, i));
-@@ -421,8 +527,35 @@ static void esp32_soc_realize(DeviceState *dev, Error **errp)
+@@ -421,8 +546,35 @@ static void esp32_soc_realize(DeviceState *dev, Error **errp)
                                      qdev_get_gpio_in_named(dev, ESP32_RTC_CPU_STALL_GPIO, i));
      }
  
@@ -31007,7 +31138,7 @@ index c3cf32e..ecb2bd9 100644
  
      for (int i = 0; i < ESP32_UART_COUNT; ++i) {
          const hwaddr uart_base[] = {DR_REG_UART_BASE, DR_REG_UART1_BASE, DR_REG_UART2_BASE};
-@@ -525,9 +658,46 @@ static void esp32_soc_realize(DeviceState *dev, Error **errp)
+@@ -525,9 +677,46 @@ static void esp32_soc_realize(DeviceState *dev, Error **errp)
      esp32_soc_add_periph_device(sys_mem, &s->rgb, DR_REG_FRAMEBUF_BASE);
      memory_region_add_subregion_overlap(sys_mem, esp32_memmap[ESP32_MEMREGION_FRAMEBUF].base, &s->rgb.vram, 0);
  
@@ -31055,7 +31186,7 @@ index c3cf32e..ecb2bd9 100644
      esp32_soc_add_unimp_device(sys_mem, "esp32.iomux", DR_REG_IO_MUX_BASE, 0x2000);
      esp32_soc_add_unimp_device(sys_mem, "esp32.hinf", DR_REG_HINF_BASE, 0x1000);
      esp32_soc_add_unimp_device(sys_mem, "esp32.slc", DR_REG_SLC_BASE, 0x1000);
-@@ -654,6 +824,12 @@ static void esp32_soc_init(Object *obj)
+@@ -654,6 +843,12 @@ static void esp32_soc_init(Object *obj)
      object_initialize_child(obj, "rsa", &s->rsa, TYPE_ESP32_RSA);
  
      object_initialize_child(obj, "efuse", &s->efuse, TYPE_ESP32_EFUSE);
@@ -31068,7 +31199,7 @@ index c3cf32e..ecb2bd9 100644
  
      object_initialize_child(obj, "flash_enc", &s->flash_enc, TYPE_ESP32_FLASH_ENCRYPTION);
  
-@@ -665,6 +841,7 @@ static void esp32_soc_init(Object *obj)
+@@ -665,6 +860,7 @@ static void esp32_soc_init(Object *obj)
      qdev_init_gpio_in_named(DEVICE(s), esp32_cpu_reset, ESP32_RTC_CPU_RESET_GPIO, ESP32_CPU_COUNT);
      qdev_init_gpio_in_named(DEVICE(s), esp32_cpu_stall, ESP32_RTC_CPU_STALL_GPIO, ESP32_CPU_COUNT);
      qdev_init_gpio_in_named(DEVICE(s), esp32_clk_update, ESP32_RTC_CLK_UPDATE_GPIO, 1);
@@ -31076,7 +31207,7 @@ index c3cf32e..ecb2bd9 100644
      qdev_init_gpio_in_named(DEVICE(s), esp32_timg_cpu_reset, ESP32_TIMG_WDT_CPU_RESET_GPIO, 2);
      qdev_init_gpio_in_named(DEVICE(s), esp32_timg_sys_reset, ESP32_TIMG_WDT_SYS_RESET_GPIO, 2);
  }
-@@ -710,6 +887,11 @@ struct Esp32MachineState {
+@@ -710,6 +906,11 @@ struct Esp32MachineState {
  
      Esp32SocState esp32;
      DeviceState *flash_dev;
@@ -31088,7 +31219,7 @@ index c3cf32e..ecb2bd9 100644
  };
  #define TYPE_ESP32_MACHINE MACHINE_TYPE_NAME("esp32")
  
-@@ -777,6 +959,20 @@ static void esp32_machine_init_openeth(Esp32SocState *ss)
+@@ -777,6 +978,20 @@ static void esp32_machine_init_openeth(Esp32SocState *ss)
      hwaddr desc_base = reg_base + 0x400;
      qemu_irq irq = qdev_get_gpio_in(DEVICE(&ss->intmatrix), ETS_ETH_MAC_INTR_SOURCE);
  
@@ -31109,7 +31240,7 @@ index c3cf32e..ecb2bd9 100644
      DeviceState* open_eth_dev = qemu_create_nic_device("open_eth", true, NULL);
      if (!open_eth_dev) {
          return;
-@@ -790,6 +986,23 @@ static void esp32_machine_init_openeth(Esp32SocState *ss)
+@@ -790,6 +1005,23 @@ static void esp32_machine_init_openeth(Esp32SocState *ss)
      memory_region_add_subregion(sys_mem, desc_base, sysbus_mmio_get_region(sbd, 1));
  }
  
@@ -31133,7 +31264,7 @@ index c3cf32e..ecb2bd9 100644
  static void esp32_machine_init_sd(Esp32SocState *ss)
  {
      DriveInfo *dinfo = drive_get(IF_SD, 0, 0);
-@@ -806,6 +1019,224 @@ static void esp32_machine_init_sd(Esp32SocState *ss)
+@@ -806,6 +1038,224 @@ static void esp32_machine_init_sd(Esp32SocState *ss)
      }
  }
  
@@ -31358,7 +31489,7 @@ index c3cf32e..ecb2bd9 100644
  static void esp32_machine_init(MachineState *machine)
  {
      BlockBackend* blk = NULL;
-@@ -844,6 +1275,34 @@ static void esp32_machine_init(MachineState *machine)
+@@ -844,6 +1294,34 @@ static void esp32_machine_init(MachineState *machine)
      esp32_machine_init_i2c(ss);
  
      esp32_machine_init_openeth(ss);
@@ -31393,7 +31524,7 @@ index c3cf32e..ecb2bd9 100644
  
      esp32_machine_init_sd(ss);
  
-@@ -946,6 +1405,21 @@ static void esp32_machine_class_init(ObjectClass *oc, void *data)
+@@ -946,6 +1424,21 @@ static void esp32_machine_class_init(ObjectClass *oc, void *data)
      mc->default_cpus = 2;
      mc->default_ram_size = 0;
      mc->fixup_ram_size = esp32_fixup_ram_size;
@@ -34329,7 +34460,7 @@ index 0000000..47d4a6a
 +
 +
 diff --git a/include/hw/misc/esp32_dport.h b/include/hw/misc/esp32_dport.h
-index 3dfc0ab..dabbef5 100644
+index 3dfc0ab..0b72c1d 100644
 --- a/include/hw/misc/esp32_dport.h
 +++ b/include/hw/misc/esp32_dport.h
 @@ -35,6 +35,14 @@ typedef struct Esp32CacheRegionState {
@@ -34347,6 +34478,15 @@ index 3dfc0ab..dabbef5 100644
  } Esp32CacheRegionState;
  
  typedef struct Esp32CacheState {
+@@ -87,6 +95,8 @@ void esp32_dport_clear_ill_trap_state(Esp32DportState* s);
+ #define ESP32_DPORT_FLASH_DEC_EN_GPIO   "flash-dec-en"
+ 
+ 
++REG32(DPORT_WIFI_BB_CFG, 0x24)
++    FIELD(DPORT_WIFI_BB_CFG, WIDE, 2, 1)    /* 40 MHz, as the PHY library sets it */
+ REG32(DPORT_APPCPU_RESET, 0x2c)
+ REG32(DPORT_APPCPU_CLK, 0x30)
+ REG32(DPORT_APPCPU_RUNSTALL, 0x34)
 diff --git a/include/hw/misc/esp32_fe.h b/include/hw/misc/esp32_fe.h
 new file mode 100644
 index 0000000..d54961f

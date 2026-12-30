@@ -7,7 +7,8 @@
 # the group's key renewed, the air captured, and another password refused;
 # a C3's the same by WPA2, where hull's riscv32 qemu is built; an S3's and a
 # C6's; a C3, an S3 and a C6 in modem sleep, answering pings their access
-# point holds for them, which they take when they wake at a TBTT; then two
+# point holds for them, which they take when they wake at a TBTT; each chip an
+# access point 40 MHz wide, heard on its primary channel and joined; then two
 # such access points of one network, placed 400 m apart, and the board
 # walked from the first to the second, where it joins anew as the first
 # goes out of range -- what a person carrying it would see. The board runs
@@ -347,6 +348,43 @@ $(grep -a 'esp32_wifi' "$dir/$1.out" | tail -8)"
 ps_chip pc3 esp32c3 esp32c3 "$(dirname "$HULL_ESP_LORA_QEMU")/qemu-system-riscv32"
 ps_chip ps3 esp32s3 esp32-s3-devkitc-1 "$HULL_ESP_LORA_QEMU" 8M
 ps_chip pc6 esp32c6 esp32-c6-devkitc-1 "$(dirname "$HULL_ESP_LORA_QEMU")/qemu-system-riscv32"
+
+# wide_ap NAME CHIP MACHINE QEMU [MEMORY]: the chip an access point as its
+# driver makes one, 40 MHz wide: channel 1 its primary, the radio tuned to
+# the middle, 2422 MHz. An ESP32 on the same air, scanning 20 MHz wide, has to
+# hear it on channel 1, join it and be given an address by it.
+wide_ap() {
+	if [ ! -x "$4" ] || ! fw=$(timeout 300 "$hull" esp fetch micropython "$2" 2> "$dir/fetch-$1.out") || [ ! -f "$fw" ]; then
+		printf 'air-board: no %s access point tried: no %s, or no MicroPython for it\n' "$2" "$4"
+		return
+	fi
+	ln -sf "$fw" "$dir/$1.fw"
+	air=$1-$$
+	printf '(machine (backend pc) (hostname "%s") %s(source "image:./%s.fw") (tuning (pc (machine %s) (wifi (air "%s")) (icount 3))))\n' \
+		"$1" "${5:+(memory \"$5\") }" "$1" "$3" "$air" > "$dir/$1.conf"
+	board "$1sta" "$air"
+	(cd "$dir" && HULL_ESP_LORA_QEMU=$HULL_ESP_LORA_QEMU exec timeout -k 2 400 "$hull" run -f "$dir/$1.conf" \
+		> "$dir/$1.out" 2>&1) &
+	chip_ap=$!
+	(cd "$dir" && HULL_ESP_LORA_QEMU=$HULL_ESP_LORA_QEMU exec timeout -k 2 400 "$hull" run -f "$dir/$1sta.conf" \
+		> "$dir/$1sta.out" 2>&1) &
+	chip_board=$!
+	booted "$1"
+	booted "$1sta"
+	said=$(timeout 300 python3 -I "$here/board/mp_air_ap.py" "$hull" "$1" "$1sta" 2>&1)
+	timeout 30 "$hull" stop "$1sta" > /dev/null 2>&1
+	timeout 30 "$hull" stop "$1" > /dev/null 2>&1
+	wait $chip_board
+	wait $chip_ap
+	cases=$((cases + 1))
+	printf '%s\n' "$said" | grep -qx 'scan \[1\]' && printf '%s\n' "$said" | grep -q '^joined True 192\.168\.4\.' ||
+		fail "an $2's access point, 40 MHz wide, was not heard on its primary channel and joined" "$said
+$(grep -a 'esp32_wifi' "$dir/$1.out" | tail -5)"
+}
+wide_ap w32 esp32 esp32-devkitc "$HULL_ESP_LORA_QEMU"
+wide_ap wc3 esp32c3 esp32c3 "$(dirname "$HULL_ESP_LORA_QEMU")/qemu-system-riscv32"
+wide_ap ws3 esp32s3 esp32-s3-devkitc-1 "$HULL_ESP_LORA_QEMU" 8M
+wide_ap wc6 esp32c6 esp32-c6-devkitc-1 "$(dirname "$HULL_ESP_LORA_QEMU")/qemu-system-riscv32"
 
 # Walked: the access points of one network 400 m apart on channels 1 and
 # 6, the board 5 m from the first. By the air's path loss, 40 dB at a metre
