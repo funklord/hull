@@ -2870,10 +2870,11 @@ static void interpolate(const char *line, FILE *out)
 			int set = value != NULL && (!colon || value[0] != '\0');
 
 			if (op == '-' && !set) {
-				char inner[1024];
+				char *inner = strndup(word, (size_t)(close - word));
 
-				snprintf(inner, sizeof inner, "%.*s", (int)(close - word), word);
-				interpolate(inner, out);
+				if (inner != NULL)
+					interpolate(inner, out);
+				free(inner);
 			} else if (op == '+') {
 				if (set)
 					fprintf(out, "%.*s", (int)(close - word), word);
@@ -2893,31 +2894,34 @@ static void interpolate(const char *line, FILE *out)
 	}
 }
 
-/* `file`, read to its end, as the file compose would parse: a new stream
- * the caller closes, or `file` itself if memory ran out. */
-static FILE *interpolated(FILE *file, char **held)
+/* The variables of `node` and all under it put in, its values and not its
+ * names, as compose does it: once the file is read, so that a quote, a `#`
+ * or a `: ` in a password is the value's and no YAML. 0, or -1 where memory
+ * ran out. */
+static int interpolate_tree(hull_yaml *y, hull_yaml_node *node)
 {
-	char   line[LINE_CAP];
-	char  *text = NULL;
-	size_t length = 0u;
-	FILE  *out = open_memstream(&text, &length);
-	FILE  *in;
+	char           *text = NULL;
+	size_t          length = 0u;
+	FILE           *out;
+	hull_yaml_node *made;
 
-	if (out == NULL)
-		return file;
-	read_dotenv();
-	while (fgets(line, sizeof line, file) != NULL) {
-		if (*trim(line) == '#')
-			continue;
-		interpolate(line, out);
-	}
-	fclose(out);
-	if (length == 0u || (in = fmemopen(text, length, "r")) == NULL) {
-		free(text);
-		return tmpfile();
-	}
-	*held = text;   /* the stream's own bytes, the caller's to free after it */
-	return in;
+	if (node->interpolated)     /* an alias's, met before */
+		return 0;
+	node->interpolated = 1;
+	for (size_t i = 0u; i < node->count; i++)
+		if (interpolate_tree(y, node->item[i]) != 0)
+			return -1;
+	if (node->kind != HULL_YAML_SCALAR || strchr(node->text, '$') == NULL)
+		return 0;
+	if ((out = open_memstream(&text, &length)) == NULL)
+		return -1;
+	interpolate(node->text, out);
+	made = fclose(out) == 0 ? hull_yaml_new(y, HULL_YAML_SCALAR, text) : NULL;
+	free(text);
+	if (made == NULL)
+		return -1;
+	node->text = made->text;
+	return 0;
 }
 
 /* Keys of hull's own among a service's, no compose file's. */
@@ -3544,23 +3548,23 @@ static FILE *one_shape(FILE *file, char **held)
 	FILE           *in = NULL;
 	size_t          written = 0u;
 
+	read_dotenv();
+	if (root != NULL && interpolate_tree(yaml, root) != 0) {
+		fprintf(stderr, "%s: out of memory\n", warned_path);
+		root = NULL;
+	}
 	for (unsigned i = 0u; i < over_count && root != NULL; i++) {
 		FILE *next = fopen(over_path[i], "r");
-		FILE *read;
-		char *text = NULL;
 
 		if (next == NULL) {
 			perror(over_path[i]);
 			root = NULL;
 			break;
 		}
-		read = interpolated(next, &text);
-		over[i] = read_yaml(read, over_path[i]);
-		if (read != next)
-			fclose(next);
-		fclose(read);
-		free(text);
-		root = over[i] != NULL ? lay_over(yaml, "", root, hull_yaml_root(over[i]), 0u) : NULL;
+		over[i] = read_yaml(next, over_path[i]);
+		fclose(next);
+		root = over[i] != NULL && interpolate_tree(over[i], hull_yaml_root(over[i])) == 0 ?
+		       lay_over(yaml, "", root, hull_yaml_root(over[i]), 0u) : NULL;
 		if (root == NULL && over[i] != NULL)
 			fprintf(stderr, "%s: out of memory\n", over_path[i]);
 	}
@@ -4056,7 +4060,10 @@ static char *compose_text(FILE *file, const char *project)
 			snprintf(s.workdir, sizeof s.workdir, "%s", scalar(value));
 		else if (strcmp(key, "hostname") == 0 || strcmp(key, "container_name") == 0)
 			snprintf(s.hostname, sizeof s.hostname, "%s", scalar(value));
-		else if (strcmp(key, "restart") == 0) {
+		else if (strcmp(value, "\"\"") == 0 &&
+		         (strcmp(key, "restart") == 0 || strcmp(key, "network_mode") == 0)) {
+			/* `${MODE}` of nothing: as if it were not said. */
+		} else if (strcmp(key, "restart") == 0) {
 			char *r = scalar(value);
 
 			if (strcmp(r, "unless-stopped") == 0) {
@@ -4247,7 +4254,6 @@ char *hull_import_compose(const char *path, FILE *notes)
 {
 	FILE *file = fopen(path, "r");
 	char *text;
-	char *held = NULL;
 	char *shaped = NULL;
 	char  project[256];
 
@@ -4261,17 +4267,14 @@ char *hull_import_compose(const char *path, FILE *notes)
 	unrunnable = 0;
 	set_compose_dir(path);
 	{
-		FILE *read = interpolated(file, &held);
+		FILE *read = file;
 
-		if (read != file)
-			fclose(file);
 		file = one_shape(read, &shaped);
 		fclose(read);
 	}
 	text = file != NULL ? compose_text(file, project) : NULL;
 	if (file != NULL)
 		fclose(file);
-	free(held);
 	free(shaped);
 	warnings = NULL;
 	if (text != NULL && unrunnable) {
@@ -4305,7 +4308,6 @@ int hull_import(const char *path)
 {
 	const char *base = strrchr(path, '/');
 	FILE       *file;
-	char       *held = NULL;
 	char       *shaped = NULL;
 	int         compose;
 	int         status;
@@ -4322,17 +4324,13 @@ int hull_import(const char *path)
 	if (compose) {
 		char project[256];
 
-		FILE *read;
+		FILE *read = file;
 
 		project_of(path, project, sizeof project);
 		set_compose_dir(path);
 		warned_path = path;
-		read = interpolated(file, &held);
-		if (read != file)
-			fclose(file);
 		if ((file = one_shape(read, &shaped)) == NULL) {
 			fclose(read);
-			free(held);
 			return 2;
 		}
 		fclose(read);
@@ -4342,7 +4340,6 @@ int hull_import(const char *path)
 		status = import_dockerfile(file);
 	}
 	fclose(file);
-	free(held);
 	free(shaped);
 	return status;
 }

@@ -14,6 +14,7 @@ typedef struct hull_yaml_node {
 	char                  **key;     /* a map's names, beside its items */
 	struct hull_yaml_node **item;
 	size_t                  count;
+	int                     interpolated;   /* import.c's: its variables are put in */
 } hull_yaml_node;
 
 typedef struct hull_yaml hull_yaml;

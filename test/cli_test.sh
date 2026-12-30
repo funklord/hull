@@ -480,6 +480,22 @@ services:
       OF_DOT: ${DOT}
 COMPOSE
 expect 0 '\(OF_DOT "k{1500}"\) \(KEY "k{1500}"\) \(NEXT "1"\)' "$hull" import "$dir/values/compose.yaml"
+# A variable's value is the value's, whatever YAML would make of it.
+cat > "$dir/values/compose.yaml" <<'COMPOSE'
+services:
+  a:
+    image: alpine:3
+    restart: ${NOTHING:-}
+    environment: &all
+      PLAIN: ${PASSWORD}
+      QUOTED: "${PASSWORD}"
+      DOLLAR: $${PASSWORD}
+  b:
+    image: alpine:3
+    environment: *all
+COMPOSE
+expect 0 '^  \(b .*\(PLAIN "a #b\\"c: d"\) \(QUOTED "a #b\\"c: d"\) \(DOLLAR "\$\{PASSWORD\}"\)' \
+	env PASSWORD='a #b"c: d' "$hull" import "$dir/values/compose.yaml"
 # hull import of a compose file (by its .yml name) to a (machines ...) form.
 # Section 4.8 plans a file's machines at once with no ordering, so
 # depends_on is (after ...); each network is an addressed segment
