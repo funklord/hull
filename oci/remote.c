@@ -107,7 +107,14 @@ int hull_remote_take(void *context, const uint8_t *data, size_t n, char *why, si
 	hull_remote_sink *s = context;
 
 	hull_sha256_update(&s->hash, data, n);
+	if (s->fd >= 0 && s->answer != NULL && s->answer->status / 100 != 2) {
+		s->dropped += (long long)n;
+		return s->dropped <= HULL_REMOTE_DOCUMENT ? 0 :
+		       say(why, cap, "a registry's refusal is larger than 4 MiB", NULL);
+	}
 	if (s->fd >= 0) {
+		if ((long long)n > s->limit - s->written)
+			return say(why, cap, "a registry sends more than the size its manifest gives", NULL);
 		while (n > 0u) {
 			ssize_t wrote = write(s->fd, data, n);
 
@@ -445,6 +452,8 @@ int hull_remote_request(hull_remote *s, const char *method, const char *url,
 		if (into->fd >= 0 && (ftruncate(into->fd, 0) != 0 || lseek(into->fd, 0, SEEK_SET) != 0))
 			return say(why, cap, "a layer could not be written", strerror(errno));
 		into->written = 0;
+		into->dropped = 0;
+		into->answer = out;
 		if (hull_https_request(method, here, headers, upload, out, hull_remote_take, into, why,
 		                       cap) != 0)
 			return -1;
@@ -485,8 +494,11 @@ int hull_remote_fetch(hull_remote *s, const char *url, const char *header, hull_
 	const char         *headers[2] = { header, NULL };
 
 	if (hull_remote_request(s, "GET", url, header != NULL ? headers : NULL, NULL, into, &response,
-	                        why, cap) != 0)
+	                        why, cap) != 0) {
+		into->answer = NULL;
 		return -1;
+	}
+	into->answer = NULL;
 	if (response.status != 200) {
 		char status[64];
 

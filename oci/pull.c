@@ -503,6 +503,7 @@ int hull_pull(hull_store *store, const char *name, const char *ref, const char *
 		put_text_atom(&digests, layer_digest);
 		snprintf(url, sizeof url, "https://%s/v2/%s/blobs/%s", s.img.host, s.img.repository,
 		         layer_digest);
+		to_file.limit = declared;
 		if (hull_remote_fetch(&s, url, NULL, &to_file, why, cap) != 0 ||
 		    hull_remote_verify(&to_file, layer_digest, layer_digest, why, cap) != 0)
 			goto done;
@@ -1246,7 +1247,7 @@ int hull_pull_objects(hull_store *store, const char *image, const char *ref, cha
 	{
 		char             tmp[4400];
 		struct stat      st;
-		hull_remote_sink into = { .fd = -1 };
+		hull_remote_sink into = { .fd = -1, .limit = 256 << 20 };
 
 		snprintf(tmp, sizeof tmp, "%s/tmp", store->root);
 		if ((into.fd = open(tmp, O_TMPFILE | O_RDWR | O_CLOEXEC, 0600)) < 0) {
@@ -1355,8 +1356,14 @@ int hull_pull_objects(hull_store *store, const char *image, const char *ref, cha
 				continue;
 			}
 			{
-				hull_remote_sink blob = { .fd = open(tmp, O_TMPFILE | O_RDWR | O_CLOEXEC, 0600) };
+				hull_remote_sink blob = { .fd = -1 };
 
+				if (!hull_json_member(&doc, &layer, "size", &size_value) ||
+				    hull_json_integer(&doc, &size_value, &blob.limit) != 0 || blob.limit < 0) {
+					say(why, cap, s.img.reference, "an object of it has no size");
+					goto done;
+				}
+				blob.fd = open(tmp, O_TMPFILE | O_RDWR | O_CLOEXEC, 0600);
 				if (blob.fd < 0) {
 					say(why, cap, tmp, strerror(errno));
 					goto done;

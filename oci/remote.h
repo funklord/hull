@@ -29,15 +29,20 @@ typedef struct hull_remote_image {
 	int  by_digest;
 } hull_remote_image;
 
-/* Where a body goes: into memory, at most `cap` of it, or into `fd`; hashed
- * either way. */
+/* Where a body goes: into memory, at most `cap` of it, or into `fd`, at most
+ * `limit`, what the document naming it says it holds; hashed either way.
+ * What `fd` is given is an answer of 200's: any other's is read and
+ * dropped. `answer` is hull_remote_request()'s to set. */
 typedef struct hull_remote_sink {
 	uint8_t    *data;
 	size_t      length;
 	size_t      cap;
 	int         fd;
+	long long   limit;
 	long long   written;
+	long long   dropped;
 	hull_sha256 hash;
+	const hull_https_response *answer;
 } hull_remote_sink;
 
 /* One registry's session: its image, the token it gave, if it has, and

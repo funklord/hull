@@ -160,6 +160,15 @@ serve challenge
 expect 1 'it asks for authentication hull cannot give' "$hull" pull "$registry/fault/challenge:1" \
 	fault/challenge
 
+# A layer that goes on past the size its manifest gives, stopped there and
+# not when the disk is full; a refusal's own body is no part of one.
+serve endless
+expect 1 'a registry sends more than the size its manifest gives' \
+	"$hull" pull "$registry/fault/endless:1" fault/endless
+sleep 1
+check "a layer without an end was read to the end the test gave it" \
+	[ "$(cat "$root/endless/sent" 2> /dev/null || echo 0)" -lt $((64 << 20)) ]
+
 # --- its own end ---------------------------------------------------------------
 
 stop_servers
