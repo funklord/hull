@@ -587,9 +587,9 @@ says "open as it boots, the inner screen" \
 	'cur=1768x2208'
 says "folded, the outer screen" "$(posture '1 cur=832x2268' fold)" '1 cur=832x2268'
 # In hull-gui's Screen tab that screen alone, and a click on it there: at
-# the window's (566, 340), which is (416, 1140) of the outer screen's 832
-# by 2268; Android logs it on the whole display, in whose middle that
-# screen is, 468 further right.
+# the window's (566, 340), which is (416, 1207) of the outer screen's 832
+# by 2268, drawn from the window's y 117 to 536; Android logs it on the
+# whole display, in whose middle that screen is, 468 further right.
 if [ -n "$gui" ] && command -v xvfb-run > /dev/null && command -v xdotool > /dev/null; then
 	cat > "$root/fold-gui.sh" <<'GUI'
 #!/bin/sh
@@ -608,7 +608,7 @@ GUI
 	timeout 150 xvfb-run -a -s '-screen 0 1280x900x24' sh "$root/fold-gui.sh" "$gui" "$hull" "$root" > /dev/null 2>&1
 	out=$(timeout 60 "$hull" exec fold -- sh -c 'dumpsys input' 2>&1 | grep -oE 'pointers=\[[^]]*\]' | tail -1)
 	cases=$((cases + 1))
-	printf '%s\n' "$out" | grep -Eq '\(88[0-9]\.0, 11[34][0-9]\.0\)' ||
+	printf '%s\n' "$out" | grep -Eq '\(88[0-9]\.0, 12[01][0-9]\.0\)' ||
 		fail "a click on the folded phone in the Screen tab" "$out
 $(cat "$root/fold-gui.log")"
 fi
