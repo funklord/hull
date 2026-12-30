@@ -3737,36 +3737,49 @@ typedef struct ref_list {
 	size_t     count;
 } ref_list;
 
-static void find_refs(hull_store *store, const char *prefix, ref_list *list)
+/* Every ref under `prefix` that names a manifest, into `list`. 0, or -1
+ * with `why` where one could not be read: what a gc takes for no ref's is
+ * gone. */
+static int find_refs(hull_store *store, const char *prefix, ref_list *list, char *why, size_t cap)
 {
 	char           path[4500];
 	DIR           *dir;
 	struct dirent *entry;
+	int            result = 0;
 
 	snprintf(path, sizeof path, "%s/refs%s%s", store->root, prefix[0] != '\0' ? "/" : "", prefix);
 	if ((dir = opendir(path)) == NULL)
-		return;
-	while ((entry = readdir(dir)) != NULL) {
+		return errno == ENOENT ? 0 : say(why, cap, path, strerror(errno));
+	while (result == 0) {
 		char        ref[300];
 		struct stat st;
 		char        hex[65];
-		char        why[64];
+		char        ignored[64];
 
+		errno = 0;
+		if ((entry = readdir(dir)) == NULL) {
+			if (errno != 0)
+				result = say(why, cap, path, strerror(errno));
+			break;
+		}
 		/* Whatever is_ref() lets a ref be called is one: gc takes what a
 		 * ref left out here reaches. */
 		if (strcmp(entry->d_name, ".") == 0 || strcmp(entry->d_name, "..") == 0)
 			continue;
 		snprintf(ref, sizeof ref, "%s%s%s", prefix, prefix[0] != '\0' ? "/" : "", entry->d_name);
-		snprintf(path, sizeof path, "%s/refs/%.299s", store->root, ref);
-		if (lstat(path, &st) != 0)
-			continue;
-		if (S_ISDIR(st.st_mode)) {
-			find_refs(store, ref, list);
-		} else if (S_ISLNK(st.st_mode) && ref_manifest(store, ref, hex, why, sizeof why) == 0) {
+		if (fstatat(dirfd(dir), entry->d_name, &st, AT_SYMLINK_NOFOLLOW) != 0) {
+			if (errno != ENOENT)
+				result = say(why, cap, ref, strerror(errno));
+		} else if (S_ISDIR(st.st_mode)) {
+			result = find_refs(store, ref, list, why, cap);
+		} else if (S_ISLNK(st.st_mode) &&
+		           ref_manifest(store, ref, hex, ignored, sizeof ignored) == 0) {
 			found_ref *grown = realloc(list->items, (list->count + 1u) * sizeof *grown);
 
-			if (grown == NULL)
-				continue;
+			if (grown == NULL) {
+				result = say(why, cap, ref, "out of memory");
+				break;
+			}
 			list->items = grown;
 			snprintf(list->items[list->count].ref, sizeof list->items[0].ref, "%s", ref);
 			snprintf(list->items[list->count].manifest, 65, "%s", hex);
@@ -3774,6 +3787,7 @@ static void find_refs(hull_store *store, const char *prefix, ref_list *list)
 		}
 	}
 	closedir(dir);
+	return result;
 }
 
 static int ref_order(const void *a, const void *b)
@@ -3787,9 +3801,10 @@ int hull_store_list(hull_store *store, void (*each)(void *context, const char *r
 {
 	ref_list list = { 0 };
 
-	(void)why;
-	(void)cap;
-	find_refs(store, "", &list);
+	if (find_refs(store, "", &list, why, cap) != 0) {
+		free(list.items);
+		return -1;
+	}
 	if (list.count > 1u)
 		qsort(list.items, list.count, sizeof list.items[0], ref_order);
 	for (size_t i = 0u; i < list.count; i++)
@@ -3845,7 +3860,10 @@ int hull_store_gc(hull_store *store, uint64_t *manifests, uint64_t *objects,
 	*manifests = *objects = *checkouts = 0u;
 	if (flock(store->lock, LOCK_EX) != 0)
 		return say(why, cap, "the store's lock", strerror(errno));
-	find_refs(store, "", &list);
+	/* A ref that cannot be read is no ref that is gone: nothing is taken
+	 * then, since what it reaches would be. */
+	if (find_refs(store, "", &list, why, cap) != 0)
+		goto done;
 	for (size_t i = 0u; i < list.count; i++) {
 		uint8_t        *data;
 		size_t          length;

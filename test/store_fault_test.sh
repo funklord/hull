@@ -252,6 +252,16 @@ for pid in $setters; do
 done
 check "a ref set by several at once: $(head -3 "$root/raced")" [ ! -s "$root/raced" ]
 
+# A directory of refs gc cannot read may hold any: it takes nothing.
+mkdir -p "$root/named"
+echo kept > "$root/named/f"
+expect 0 '' "$hull" commit "$root/named" locked/app
+chmod 0 "$store/refs/locked"
+expect 1 'refs/locked: Permission denied' "$hull" gc
+chmod 755 "$store/refs/locked"
+rm -rf "${root:?}/named-out"
+expect 0 '' "$hull" materialize locked/app "$root/named-out"
+
 # --- its own end ---------------------------------------------------------------
 
 stop_servers

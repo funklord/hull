@@ -10744,7 +10744,8 @@ static int images(void)
 	printf("%-40s %s\n", "REF", "MANIFEST");
 	if ((status = open_store(&store, 0)) != 0)
 		return status == 1 ? 0 : status;
-	status = hull_store_list(&store, print_ref, NULL, why, sizeof why);
+	if ((status = hull_store_list(&store, print_ref, NULL, why, sizeof why)) != 0)
+		fprintf(stderr, "hull: images: %s\n", why);
 	hull_store_close(&store);
 	return status == 0 ? 0 : 2;
 }
