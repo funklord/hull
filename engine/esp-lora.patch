@@ -31547,7 +31547,7 @@ index c3cf32e..56280b2 100644
  
  static const TypeInfo esp32_info = {
 diff --git a/hw/xtensa/esp32s3.c b/hw/xtensa/esp32s3.c
-index 5a60acf..a653637 100644
+index 5a60acf..c42291d 100644
 --- a/hw/xtensa/esp32s3.c
 +++ b/hw/xtensa/esp32s3.c
 @@ -9,6 +9,9 @@
@@ -31600,7 +31600,16 @@ index 5a60acf..a653637 100644
      Esp32s3RngState rng;
      Esp32S3TWAIState twai;
  
-@@ -194,6 +206,19 @@ static void esp32s3_dig_reset(void *opaque, int n, int level)
+@@ -159,6 +171,8 @@ typedef struct Esp32s3SocState {
+     uint32_t requested_reset;
+     /* What RTC_CNTL's stall line last asked for, per core. */
+     bool cpu_stall_level[ESP32S3_CPU_COUNT];
++    /* What SYSTEM's CORE_1_CONTROL_0 does with core 1. */
++    bool core1_held;
+     /* Runs while a core reset by the other core is still held. */
+     QEMUTimer *cpu_reset_hold[ESP32S3_CPU_COUNT];
+ } Esp32s3SocState;
+@@ -194,15 +208,31 @@ static void esp32s3_dig_reset(void *opaque, int n, int level)
      }
  }
  
@@ -31618,9 +31627,84 @@ index 5a60acf..a653637 100644
 +}
 +
  /*
-  * Hold a core while RTC_CNTL stalls it, or while it waits out a reset by the
-  * other core (below). The stall is RTC state: resetting the core does not
-@@ -422,6 +447,9 @@ struct Esp32s3MachineState {
+- * Hold a core while RTC_CNTL stalls it, or while it waits out a reset by the
+- * other core (below). The stall is RTC state: resetting the core does not
+- * release it (xtensa_cpu_reset_hold keeps runstall), as on the ESP32 machine.
++ * Hold a core while RTC_CNTL stalls it, while it waits out a reset by the
++ * other core (below), or, core 1, while SYSTEM has it in reset, stalled or
++ * without its clock, as it is until core 0 starts it. The stall is RTC state:
++ * resetting the core does not release it (xtensa_cpu_reset_hold keeps
++ * runstall), as on the ESP32 machine.
+  */
+ static void esp32s3_update_runstall(Esp32s3SocState *s, int n)
+ {
+     CPUXtensaState *env = &s->cpu[n].env;
+-    bool hold = s->cpu_stall_level[n] || timer_pending(s->cpu_reset_hold[n]);
++    bool hold = s->cpu_stall_level[n] || timer_pending(s->cpu_reset_hold[n]) ||
++                (n == 1 && s->core1_held);
+ 
+     if (hold == env->runstall) {
+         return;
+@@ -249,6 +279,36 @@ static void esp32s3_reset_one_core_work(CPUState *cs, run_on_cpu_data data)
+     esp32s3_reset_one_core(data.host_ptr, cs->cpu_index);
+ }
+ 
++/* The same while the machine runs: now where one thread runs both cores, else
++ * on the core's own thread. */
++static void esp32s3_reset_running_core(Esp32s3SocState *s, int n)
++{
++    CPUState *core = CPU(&s->cpu[n]);
++
++    if (qemu_cpu_is_self(core)) {
++        esp32s3_reset_one_core(s, n);
++    } else {
++        async_run_on_cpu(core, esp32s3_reset_one_core_work, RUN_ON_CPU_HOST_PTR(s));
++    }
++}
++
++/* SYSTEM's CORE_1_CONTROL_0: its reset let go, from the reset vector on, and
++ * whether it is held. */
++static void esp32s3_core1_reset(void *opaque, int n, int level)
++{
++    if (level) {
++        esp32s3_reset_running_core(ESP32S3_SOC(opaque), 1);
++    }
++}
++
++static void esp32s3_core1_hold(void *opaque, int n, int level)
++{
++    Esp32s3SocState *s = ESP32S3_SOC(opaque);
++
++    s->core1_held = level;
++    esp32s3_update_runstall(s, 1);
++}
++
+ static void esp32s3_cpu_reset(void* opaque, int n, int level)
+ {
+     Esp32s3SocState *s = ESP32S3_SOC(opaque);
+@@ -275,12 +335,7 @@ static void esp32s3_cpu_reset(void* opaque, int n, int level)
+             timer_mod(s->cpu_reset_hold[n], qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) +
+                       ESP32S3_CPU_RESET_HOLD_NS);
+             esp32s3_update_runstall(s, n);
+-            if (qemu_cpu_is_self(core)) {
+-                esp32s3_reset_one_core(s, n);
+-            } else {
+-                async_run_on_cpu(core, esp32s3_reset_one_core_work,
+-                                 RUN_ON_CPU_HOST_PTR(s));
+-            }
++            esp32s3_reset_running_core(s, n);
+             return;
+         }
+ 
+@@ -310,6 +365,7 @@ static void esp32s3_soc_reset(DeviceState *dev)
+         for (int i = 0; i < ESP32S3_UART_COUNT; ++i) {
+             device_cold_reset(DEVICE(&s->uart[i]));
+         }
++        esp32s3_clock_reset_core1(&s->clock);
+     }
+     if (s->requested_reset & ESP32S3_SOC_RESET_PROCPU) {
+         esp32s3_reset_one_core(s, 0);
+@@ -422,6 +478,9 @@ struct Esp32s3MachineState {
  
      Esp32s3SocState esp32s3;
      DeviceState *flash_dev;
@@ -31630,7 +31714,7 @@ index 5a60acf..a653637 100644
  };
  #define TYPE_ESP32S3_MACHINE MACHINE_TYPE_NAME("esp32s3")
  
-@@ -453,6 +481,24 @@ static void esp32s3_init_openeth(Esp32s3SocState *ms)
+@@ -453,6 +512,24 @@ static void esp32s3_init_openeth(Esp32s3SocState *ms)
  }
  
  
@@ -31655,7 +31739,7 @@ index 5a60acf..a653637 100644
  static void esp32s3_soc_realize(DeviceState *dev, Error **errp)
  {
      Esp32s3SocState *s = ESP32S3_SOC(dev);
-@@ -493,6 +539,9 @@ static void esp32s3_soc_realize(DeviceState *dev, Error **errp)
+@@ -493,6 +570,9 @@ static void esp32s3_soc_realize(DeviceState *dev, Error **errp)
      memory_region_init_ram(rtcfast, NULL, "esp32s3.rtcfast",
                             memmap[ESP32S3_MEMREGION_RTCFAST].size, &error_fatal);
      memory_region_add_subregion(sys_mem, memmap[ESP32S3_MEMREGION_RTCFAST].base, rtcfast);
@@ -31665,7 +31749,7 @@ index 5a60acf..a653637 100644
  
      for (int i = 0; i < ms->smp.cpus; ++i) {
          qdev_realize(DEVICE(&s->cpu[i]), NULL, &error_fatal);
-@@ -509,6 +558,7 @@ static void esp32s3_soc_realize(DeviceState *dev, Error **errp)
+@@ -509,6 +589,7 @@ static void esp32s3_soc_realize(DeviceState *dev, Error **errp)
  
      qdev_realize(DEVICE(&s->rtc_cntl), &s->rtc_bus, &error_fatal);
      esp32s3_soc_add_periph_device(sys_mem, &s->rtc_cntl, DR_REG_RTCCNTL_BASE);
@@ -31673,7 +31757,7 @@ index 5a60acf..a653637 100644
  
      qdev_connect_gpio_out_named(DEVICE(&s->rtc_cntl), ESP32S3_RTC_DIG_RESET_GPIO, 0,
                                  qdev_get_gpio_in_named(dev, ESP32S3_RTC_DIG_RESET_GPIO, 0));
-@@ -628,6 +678,12 @@ static void esp32s3_soc_init(Object *obj)
+@@ -628,6 +709,12 @@ static void esp32s3_soc_init(Object *obj)
          {
              s->cpu[i].env.sregs[PRID] = 0xabab;
          }
@@ -31686,15 +31770,19 @@ index 5a60acf..a653637 100644
  
          snprintf(name, sizeof(name), "cpu%d-mem", i);
          memory_region_init(&s->cpu_specific_mem[i], NULL, name, UINT32_MAX);
-@@ -661,6 +717,7 @@ static void esp32s3_soc_init(Object *obj)
+@@ -661,8 +748,11 @@ static void esp32s3_soc_init(Object *obj)
  
      qdev_init_gpio_in_named(DEVICE(s), esp32s3_dig_reset,  ESP32S3_RTC_DIG_RESET_GPIO, 1);
      qdev_init_gpio_in_named(DEVICE(s), esp32s3_cpu_reset,  ESP32S3_RTC_CPU_RESET_GPIO, ESP32S3_CPU_COUNT);
 +    qdev_init_gpio_in_named(DEVICE(s), esp32s3_timg_sys_reset, "timg-sys-reset", 2);
      qdev_init_gpio_in_named(DEVICE(s), esp32s3_cpu_stall,  ESP32S3_RTC_CPU_STALL_GPIO, ESP32S3_CPU_COUNT);
      qdev_init_gpio_in_named(DEVICE(s), esp32s3_clk_update, ESP32S3_RTC_CLK_UPDATE_GPIO, 1);
++    qdev_init_gpio_in_named(DEVICE(s), esp32s3_core1_hold, ESP32S3_CLOCK_CORE1_HOLD, 1);
++    qdev_init_gpio_in_named(DEVICE(s), esp32s3_core1_reset, ESP32S3_CLOCK_CORE1_RESET, 1);
  
-@@ -716,6 +773,95 @@ static void esp32s3_soc_add_unimp_device(MemoryRegion *dest, const char* name, h
+     object_initialize_child(obj, "twai", &s->twai, TYPE_ESP32S3_TWAI);
+ 
+@@ -716,6 +806,95 @@ static void esp32s3_soc_add_unimp_device(MemoryRegion *dest, const char* name, h
      g_free(name_apb);
  }
  
@@ -31790,7 +31878,7 @@ index 5a60acf..a653637 100644
  static void esp32s3_machine_init(MachineState *machine)
  {
      DriveInfo *dinfo = drive_get(IF_MTD, 0, 0);
-@@ -756,6 +902,7 @@ static void esp32s3_machine_init(MachineState *machine)
+@@ -756,6 +935,7 @@ static void esp32s3_machine_init(MachineState *machine)
      object_initialize_child(OBJECT(ss), "efuse", &ss->efuse, TYPE_ESP32S3_EFUSE);
      object_initialize_child(OBJECT(ss), "jtag", &ss->jtag, TYPE_ESP32C3_JTAG);
      object_initialize_child(OBJECT(ss), "gpio", &ss->gpio, TYPE_ESP32S3_GPIO);
@@ -31798,15 +31886,20 @@ index 5a60acf..a653637 100644
      object_initialize_child(OBJECT(ss), "rng", &ss->rng, TYPE_ESP32S3_RNG);
  
      object_initialize_child(OBJECT(ss), "clock", &ss->clock, TYPE_ESP32S3_CLOCK);
-@@ -833,6 +980,7 @@ static void esp32s3_machine_init(MachineState *machine)
+@@ -833,7 +1013,12 @@ static void esp32s3_machine_init(MachineState *machine)
  
      /* System clock realization */
      {
 +        ss->clock.cpu_clk = ss->cpu_clk;
          sysbus_realize(SYS_BUS_DEVICE(&ss->clock), &error_fatal);
++        qdev_connect_gpio_out_named(DEVICE(&ss->clock), ESP32S3_CLOCK_CORE1_HOLD, 0,
++                                    qdev_get_gpio_in_named(DEVICE(ss), ESP32S3_CLOCK_CORE1_HOLD, 0));
++        qdev_connect_gpio_out_named(DEVICE(&ss->clock), ESP32S3_CLOCK_CORE1_RESET, 0,
++                                    qdev_get_gpio_in_named(DEVICE(ss), ESP32S3_CLOCK_CORE1_RESET, 0));
          MemoryRegion *mr = sysbus_mmio_get_region(SYS_BUS_DEVICE(&ss->clock), 0);
          memory_region_add_subregion_overlap(sys_mem, DR_REG_SYSTEM_BASE, mr, 0);
-@@ -856,6 +1004,8 @@ static void esp32s3_machine_init(MachineState *machine)
+         /* Connect the IRQ lines to the interrupt matrix */
+@@ -856,6 +1041,8 @@ static void esp32s3_machine_init(MachineState *machine)
          /* Connect the Watchdog interrupt line to the interrupt matrix */
          qdev_connect_gpio_out_named(DEVICE(&ss->timg[0]), ESP32S3_WDT_IRQ_INTERRUPT, 0,
                                      qdev_get_gpio_in(intmatrix_dev, ETS_TG0_WDT_LEVEL_INTR_SOURCE));
@@ -31815,7 +31908,7 @@ index 5a60acf..a653637 100644
      }
      {
          sysbus_realize(SYS_BUS_DEVICE(&ss->timg[1]), &error_fatal);
-@@ -870,6 +1020,8 @@ static void esp32s3_machine_init(MachineState *machine)
+@@ -870,6 +1057,8 @@ static void esp32s3_machine_init(MachineState *machine)
          /* Connect the Watchdog interrupt line to the interrupt matrix */
          qdev_connect_gpio_out_named(DEVICE(&ss->timg[1]), ESP32S3_WDT_IRQ_INTERRUPT, 0,
                                      qdev_get_gpio_in(intmatrix_dev, ETS_TG1_WDT_LEVEL_INTR_SOURCE));
@@ -31824,7 +31917,7 @@ index 5a60acf..a653637 100644
      }
  
      /* System timer */
-@@ -884,16 +1036,121 @@ static void esp32s3_machine_init(MachineState *machine)
+@@ -884,16 +1073,121 @@ static void esp32s3_machine_init(MachineState *machine)
      }
  
  
@@ -31948,7 +32041,7 @@ index 5a60acf..a653637 100644
  
      }
  
-@@ -1003,6 +1260,14 @@ static void esp32s3_machine_init(MachineState *machine)
+@@ -1003,6 +1297,14 @@ static void esp32s3_machine_init(MachineState *machine)
      esp32s3_soc_add_unimp_device(sys_mem, "esp32s3.iomux", DR_REG_IO_MUX_BASE, 0x2000);
  
      
@@ -31963,7 +32056,7 @@ index 5a60acf..a653637 100644
      esp32s3_machine_init_sd(ss);
  
      /* Need MMU initialized prior to ELF loading,
-@@ -1114,6 +1379,16 @@ static void esp32s3_machine_class_init(ObjectClass *oc, void *data)
+@@ -1114,6 +1416,16 @@ static void esp32s3_machine_class_init(ObjectClass *oc, void *data)
      mc->default_cpus = 2;
      mc->default_ram_size = 0;
      mc->fixup_ram_size = esp32s3_fixup_ram_size;
@@ -31981,7 +32074,7 @@ index 5a60acf..a653637 100644
  
  static const TypeInfo esp32s3_info = {
 diff --git a/hw/xtensa/esp32s3_clk.c b/hw/xtensa/esp32s3_clk.c
-index 97ddd1e..e2eaf94 100644
+index 97ddd1e..0a8438c 100644
 --- a/hw/xtensa/esp32s3_clk.c
 +++ b/hw/xtensa/esp32s3_clk.c
 @@ -19,6 +19,7 @@
@@ -31992,7 +32085,7 @@ index 97ddd1e..e2eaf94 100644
  
  #define CLOCK_DEBUG      0
  #define CLOCK_WARNING    0
-@@ -46,6 +47,51 @@ static uint32_t esp32s3_clock_get_ext_dev_enc_dec_ctrl(ESP32S3ClockState *s)
+@@ -46,12 +47,91 @@ static uint32_t esp32s3_clock_get_ext_dev_enc_dec_ctrl(ESP32S3ClockState *s)
      return s->sys_ext_dev_enc_dec_ctrl;
  }
  
@@ -32041,10 +32134,60 @@ index 97ddd1e..e2eaf94 100644
 +    }
 +}
 +
++static void esp32s3_clock_core1(ESP32S3ClockState *s, uint32_t value)
++{
++    const uint32_t before = s->core1_control;
++    bool hold;
++
++    value &= R_SYSTEM_CORE_1_CONTROL_0_REG_CONTROL_CORE_1_RESETING_MASK |
++             R_SYSTEM_CORE_1_CONTROL_0_REG_CONTROL_CORE_1_CLKGATE_EN_MASK |
++             R_SYSTEM_CORE_1_CONTROL_0_REG_CONTROL_CORE_1_RUNSTALL_MASK;
++    hold = FIELD_EX32(value, SYSTEM_CORE_1_CONTROL_0_REG, CONTROL_CORE_1_RESETING) ||
++           !FIELD_EX32(value, SYSTEM_CORE_1_CONTROL_0_REG, CONTROL_CORE_1_CLKGATE_EN) ||
++           FIELD_EX32(value, SYSTEM_CORE_1_CONTROL_0_REG, CONTROL_CORE_1_RUNSTALL);
++    s->core1_control = value;
++    if (value != before) {
++        qemu_log_mask(CPU_LOG_RESET, "esp32s3 clock: core 1 %s (CORE_1_CONTROL_0 0x%x, was 0x%x)\n",
++                      hold ? "held" : "let go", value, before);
++    }
++    /* Out of reset it starts at its vector, whatever it was doing: reset
++     * while it is still held, then let go. */
++    if (FIELD_EX32(before, SYSTEM_CORE_1_CONTROL_0_REG, CONTROL_CORE_1_RESETING) &&
++        !FIELD_EX32(value, SYSTEM_CORE_1_CONTROL_0_REG, CONTROL_CORE_1_RESETING)) {
++        qemu_irq_pulse(s->core1_reset);
++    }
++    qemu_set_irq(s->core1_hold, hold);
++}
++
++void esp32s3_clock_reset_core1(ESP32S3ClockState *s)
++{
++    s->app_cpu_addr = 0;
++    esp32s3_clock_core1(s, R_SYSTEM_CORE_1_CONTROL_0_REG_CONTROL_CORE_1_RESETING_MASK);
++}
++
  static uint64_t esp32s3_clock_read(void *opaque, hwaddr addr, unsigned int size)
  {
      ESP32S3ClockState *s = ESP32S3_CLOCK(opaque);
-@@ -103,6 +149,18 @@ static void esp32s3_clock_write(void *opaque, hwaddr addr, uint64_t value,
+     uint64_t r = 0;
+ 
+     switch(addr) {
++        case A_SYSTEM_CORE_1_CONTROL_0_REG:
++            r = s->core1_control;
++            break;
+         case A_SYSTEM_CORE_1_CONTROL_1_REG:
+                 r = s->app_cpu_addr;
+             break;
+@@ -91,6 +171,9 @@ static void esp32s3_clock_write(void *opaque, hwaddr addr, uint64_t value,
+     ESP32S3ClockState *s = ESP32S3_CLOCK(opaque);
+ 
+     switch(addr) {
++        case A_SYSTEM_CORE_1_CONTROL_0_REG:
++            esp32s3_clock_core1(s, value);
++            break;
+         case A_SYSTEM_CORE_1_CONTROL_1_REG:
+                 s->app_cpu_addr = (uint32_t)value;
+             break;
+@@ -103,6 +186,18 @@ static void esp32s3_clock_write(void *opaque, hwaddr addr, uint64_t value,
          case A_SYSTEM_EXTERNAL_DEVICE_ENCRYPT_DECRYPT_CONTROL:
              s->sys_ext_dev_enc_dec_ctrl = value;
              break;
@@ -32063,7 +32206,7 @@ index 97ddd1e..e2eaf94 100644
          case A_SYSTEM_BT_LPCK_DIV_INT:
              s->bt_lpck_div_int = value & 0xFFF;   /* 12-bit divider */
              break;
-@@ -128,13 +186,15 @@ static void esp32s3_clock_reset_hold(Object *obj, ResetType type)
+@@ -128,13 +223,15 @@ static void esp32s3_clock_reset_hold(Object *obj, ResetType type)
      ESP32S3ClockState *s = ESP32S3_CLOCK(obj);
      /* On board reset, set the proper clocks and dividers */
      s->sysclk = ( 1 << R_SYSTEM_SYSCLK_CONF_PRE_DIV_CNT_SHIFT) |
@@ -32080,6 +32223,15 @@ index 97ddd1e..e2eaf94 100644
  
      /* Bluetooth low-power clock at its reset values: divider 255, fractional
       * divider 1/1, source the internal 8 MHz oscillator. */
+@@ -167,6 +264,8 @@ static void esp32s3_clock_init(Object *obj)
+     for (uint64_t i = 0; i < ESP32S3_SYSTEM_CPU_INTR_COUNT; i++) {
+         sysbus_init_irq(sbd, &s->irqs[i]);
+     }
++    qdev_init_gpio_out_named(DEVICE(obj), &s->core1_hold, ESP32S3_CLOCK_CORE1_HOLD, 1);
++    qdev_init_gpio_out_named(DEVICE(obj), &s->core1_reset, ESP32S3_CLOCK_CORE1_RESET, 1);
+ }
+ 
+ static void esp32s3_clock_class_init(ObjectClass *klass, void *data)
 diff --git a/hw/xtensa/esp8266.c b/hw/xtensa/esp8266.c
 new file mode 100644
 index 0000000..f64ac66
@@ -36000,7 +36152,7 @@ index 2493bd6..efba13d 100644
      DWCSDMMCState sdmmc;
      DeviceState *eth;
 diff --git a/include/hw/xtensa/esp32s3_clk.h b/include/hw/xtensa/esp32s3_clk.h
-index da9aa3c..556ebb4 100644
+index da9aa3c..ad298f7 100644
 --- a/include/hw/xtensa/esp32s3_clk.h
 +++ b/include/hw/xtensa/esp32s3_clk.h
 @@ -12,6 +12,7 @@
@@ -36011,7 +36163,17 @@ index da9aa3c..556ebb4 100644
  
  #define TYPE_ESP32S3_CLOCK "esp32s3.soc.clk"
  #define ESP32S3_CLOCK(obj) OBJECT_CHECK(ESP32S3ClockState, (obj), TYPE_ESP32S3_CLOCK)
-@@ -29,16 +30,19 @@
+@@ -21,6 +22,9 @@
+ 
+ #define ESP32S3_SYSTEM_CPU_INTR_COUNT   4
+ 
++#define ESP32S3_CLOCK_CORE1_HOLD    "core1-hold"
++#define ESP32S3_CLOCK_CORE1_RESET   "core1-reset"
++
+ /**
+  * Value for SYSTEM_SOC_CLK_SEL
+  */
+@@ -29,16 +33,19 @@
  #define ESP32S3_CLK_SEL_RCFAST  2
  
  /**
@@ -36034,8 +36196,18 @@ index da9aa3c..556ebb4 100644
  
  
  typedef struct ESP32S3ClockState {
-@@ -64,6 +68,10 @@ typedef struct ESP32S3ClockState {
+@@ -62,8 +69,20 @@ typedef struct ESP32S3ClockState {
+     uint32_t levels;
+     
      uint32_t app_cpu_addr;
++
++    /* SYSTEM_CORE_1_CONTROL_0: core 1 in reset and its clock off, as the chip
++     * starts (the technical reference manual, 17.3.6), until core 0 says
++     * otherwise. The lines the machine takes it by: held, and reset, pulsed
++     * as the reset is let go. */
++    uint32_t core1_control;
++    qemu_irq core1_hold;
++    qemu_irq core1_reset;
      
      uint32_t sys_ext_dev_enc_dec_ctrl;
 +
@@ -36045,6 +36217,27 @@ index da9aa3c..556ebb4 100644
  } ESP32S3ClockState;
  
  typedef struct ESP32S3ClockClass {
+@@ -72,3 +91,6 @@ typedef struct ESP32S3ClockClass {
+     uint32_t (*get_ext_dev_enc_dec_ctrl)(ESP32S3ClockState *s);
+ } ESP32S3ClockClass;
+ 
++/* Core 1's two registers as a reset of the digital part leaves them, which one
++ * of a core alone does not: the machine knows which it is. */
++void esp32s3_clock_reset_core1(ESP32S3ClockState *s);
+diff --git a/include/hw/xtensa/esp32s3_clk_defs.h b/include/hw/xtensa/esp32s3_clk_defs.h
+index 6c57b35..92a79b1 100644
+--- a/include/hw/xtensa/esp32s3_clk_defs.h
++++ b/include/hw/xtensa/esp32s3_clk_defs.h
+@@ -15,6 +15,9 @@
+ 
+ 
+ REG32(SYSTEM_CORE_1_CONTROL_0_REG, 0x000)
++    FIELD(SYSTEM_CORE_1_CONTROL_0_REG, CONTROL_CORE_1_RESETING, 2, 1)
++    FIELD(SYSTEM_CORE_1_CONTROL_0_REG, CONTROL_CORE_1_CLKGATE_EN, 1, 1)
++    FIELD(SYSTEM_CORE_1_CONTROL_0_REG, CONTROL_CORE_1_RUNSTALL, 0, 1)
+ 
+ REG32(SYSTEM_CORE_1_CONTROL_1_REG, 0x004)
+ 
 diff --git a/target/arm/cpu.h b/target/arm/cpu.h
 index d86e641..fd99c74 100644
 --- a/target/arm/cpu.h

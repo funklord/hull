@@ -437,6 +437,41 @@ calendar() {
 		fail "an L475's calendar starts at -rtc base=2030-01-01" "$said$(cat "$root/rtc-calendar.log")"
 }
 
+# core1_device FIRMWARE: an ESP32-S3's core 1 as SYSTEM's CORE_1_CONTROL_0
+# has it (test/board/core1_s3.c): in reset, without its clock or stalled it
+# does not run, nor under RTC_CNTL's stall; each reset let go starts it once
+# more; and the register reads back.
+core1_device() {
+	cp "$1" "$root/core1s3.fw"
+	printf '(machine (source "image:./core1s3.fw") (backend pc) (hostname "core1s3") (tuning (pc (machine esp32-s3-devkitc-1) (icount 3))))\n' \
+		> "$root/core1s3.conf"
+	(cd "$root" && XDG_RUNTIME_DIR=$root/run-lora HULL_ESP_LORA_QEMU=$LORA_QEMU \
+		exec timeout -k 2 120 "$hull" run -f "$root/core1s3.conf" > "$root/core1s3.out" 2>&1) &
+	runner=$!
+	tries=0
+	until grep -aq '^ready' "$root/core1s3.out" 2> /dev/null || [ "$tries" -ge 200 ]; do
+		tries=$((tries + 1))
+		sleep 0.5
+	done
+	XDG_RUNTIME_DIR=$root/run-lora timeout 30 "$hull" stop core1s3 > /dev/null 2>&1
+	wait "$runner"
+	cases=$((cases + 1))
+	said=$(tr -d '\r' < "$root/core1s3.out" | grep -a ', starts \|^core ')
+	[ "$said" = 'at reset: control 00000004 held, starts 00000000
+clock on: control 00000006 held, starts 00000000
+let go: control 00000002 runs, starts 00000001
+core 0000abab
+stalled: control 00000003 held, starts 00000001
+unstalled: control 00000002 runs, starts 00000001
+RTC stall: control 00000002 held, starts 00000001
+reset under it: control 00000002 held, starts 00000001
+RTC let go: control 00000002 runs, starts 00000002
+in reset: control 00000006 held, starts 00000002
+let go again: control 00000002 runs, starts 00000003' ] ||
+		fail "an ESP32-S3's core 1 is held until core 0 starts it by CORE_1_CONTROL_0" "$said
+$(tail -3 "$root/core1s3.out")"
+}
+
 # usb_device MACHINE FIRMWARE NAME [LINE]: a DWC2 USB device, an STM32L475's
 # OTG_FS or an ESP32-S3's USB OTG (test/board/usb_dwc2.c), enumerated by
 # the scripted host of (usb host), a line each by `hull exec ID -- usb`:
@@ -1382,6 +1417,9 @@ if [ -n "${LORA_FW:-}" ] && [ -n "${LORA_QEMU:-}" ] && [ -n "${esp:-}" ] && [ -L
 		fail "a radio with no qemu built for it was not refused naming the build" "$out"
 	# An S3's USB OTG, the same DWC2 core, by its PHY, matrix and wrap.
 	usb_device esp32-s3-devkitc-1 "$LORA_FW/usb-s3.flash" usbs3 'irq 01'
+	# Its second core, held from the start until the first lets it go by
+	# SYSTEM's CORE_1_CONTROL_0, and starting at its vector each time.
+	core1_device "$LORA_FW/core1-s3.flash"
 else
 	printf 'board: no LoRa tried: no xtensa-esp32-elf-gcc, no make esp-qemu-lora, or no ESP32 fetched\n'
 fi

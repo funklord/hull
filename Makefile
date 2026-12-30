@@ -310,7 +310,7 @@ BOARD_LINKIT := $(if $(BOARD_ARM),$(BUILD_DIR)/test/board-fw/initrd_mt7628.elf)
 # `make esp-qemu-lora`, which fetches its source at the release hull pins.
 BOARD_XTENSA_CC  ?= xtensa-esp32-elf-gcc
 BOARD_XTENSA_BIN  = $(patsubst %-gcc,%,$(BOARD_XTENSA_CC))
-BOARD_LORA := $(if $(shell command -v $(BOARD_XTENSA_CC) 2>/dev/null),$(foreach r,first second once slow-first slow-once s3 v3,$(BUILD_DIR)/test/board-fw/lora-$(r).flash) $(foreach r,first second once v3-right v3-wrong,$(BUILD_DIR)/test/board-fw/fsk-$(r).flash) $(foreach r,first second,$(BUILD_DIR)/test/board-fw/ook-$(r).flash) $(BUILD_DIR)/test/board-fw/usb-s3.flash $(foreach r,sender listener,$(BUILD_DIR)/test/board-fw/nrf24-$(r).flash) $(foreach r,first second,$(BUILD_DIR)/test/board-fw/cc1101-$(r).flash) $(BUILD_DIR)/test/board-fw/fsk-cc-second.flash)
+BOARD_LORA := $(if $(shell command -v $(BOARD_XTENSA_CC) 2>/dev/null),$(foreach r,first second once slow-first slow-once s3 v3,$(BUILD_DIR)/test/board-fw/lora-$(r).flash) $(foreach r,first second once v3-right v3-wrong,$(BUILD_DIR)/test/board-fw/fsk-$(r).flash) $(foreach r,first second,$(BUILD_DIR)/test/board-fw/ook-$(r).flash) $(BUILD_DIR)/test/board-fw/usb-s3.flash $(BUILD_DIR)/test/board-fw/core1-s3.flash $(foreach r,sender listener,$(BUILD_DIR)/test/board-fw/nrf24-$(r).flash) $(foreach r,first second,$(BUILD_DIR)/test/board-fw/cc1101-$(r).flash) $(BUILD_DIR)/test/board-fw/fsk-cc-second.flash)
 BOARD_XTENSA_S3_CC = $(subst esp32-elf,esp32s3-elf,$(BOARD_XTENSA_CC))
 BOARD_XTENSA_S3    = $(subst -gcc,,$(BOARD_XTENSA_S3_CC))
 ESP_QEMU_TAG    = esp-develop-9.2.2-20261109
@@ -353,7 +353,8 @@ BOARD_TEST_FILES = $(addprefix $(BUILD_DIR)/test/board-fw/, echo_avr.elf parts_a
                    $(foreach b,lm3s mps2,$(foreach w,$(LM3S_NETS),$(b)-net-$(w).elf $(b)-net-$(w).o)) \
                    raw_mps2.elf raw_mps2.o \
                    $(foreach r,first second,lora-$(r).flash lora-$(r).elf lora-$(r).text lora-$(r).data) \
-                   usb-s3.flash usb-s3.elf usb-s3.text usb-s3.data)
+                   usb-s3.flash usb-s3.elf usb-s3.text usb-s3.data \
+                   core1-s3.flash core1-s3.elf core1-s3.text core1-s3.data)
 # What check-fuzz writes, but for what it finds, in $(FUZZ_DIR)/found,
 # which is kept: a crash's input is what reproduces it.
 FUZZ_FILES = $(addprefix $(BUILD_DIR)/fuzz/, json_fuzz unpack_fuzz pack_fuzz corpus/json/manifest \
@@ -2577,6 +2578,17 @@ $(BUILD_DIR)/test/board-fw/usb-s3.flash: test/board/usb_dwc2.c test/board/esp32s
 	$(PYTHON) test/board/esp_image.py $(@D)/usb-s3.text 0x40380000 9 0x0 $@ \
 		0x$$($(BOARD_XTENSA_S3)-nm $(@D)/usb-s3.elf | awk '$$3 == "start" { print $$1 }') \
 		$(@D)/usb-s3.data 0x3fcb0000
+
+# An ESP32-S3's second core started and held by the first, as core1-s3's.
+$(BUILD_DIR)/test/board-fw/core1-s3.flash: test/board/core1_s3.c test/board/esp32s3_ram.ld test/board/esp_image.py
+	@mkdir -p '$(@D)'
+	$(BOARD_XTENSA_S3_CC) -Os -Wall -Wextra -ffreestanding -nostdlib -nostartfiles -fno-builtin \
+		-T test/board/esp32s3_ram.ld -o $(@D)/core1-s3.elf $<
+	$(BOARD_XTENSA_S3)-objcopy -O binary -j .text $(@D)/core1-s3.elf $(@D)/core1-s3.text
+	$(BOARD_XTENSA_S3)-objcopy -O binary -j .data $(@D)/core1-s3.elf $(@D)/core1-s3.data
+	$(PYTHON) test/board/esp_image.py $(@D)/core1-s3.text 0x40380000 9 0x0 $@ \
+		0x$$($(BOARD_XTENSA_S3)-nm $(@D)/core1-s3.elf | awk '$$3 == "start" { print $$1 }') \
+		$(@D)/core1-s3.data 0x3fcb0000
 
 # A Heltec WiFi LoRa 32 V3's, an S3 with an SX1262 on SPI2, answering what
 # it hears, by the SX1262's commands.
