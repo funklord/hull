@@ -496,6 +496,19 @@ services:
 COMPOSE
 expect 0 '^  \(b .*\(PLAIN "a #b\\"c: d"\) \(QUOTED "a #b\\"c: d"\) \(DOLLAR "\$\{PASSWORD\}"\)' \
 	env PASSWORD='a #b"c: d' "$hull" import "$dir/values/compose.yaml"
+# A limit's soft and hard in either order, and no other limit's.
+cat > "$dir/values/compose.yaml" <<'COMPOSE'
+services:
+  a:
+    image: alpine:3
+    ulimits:
+      core: {soft: 1, hard: 2}
+      nofile:
+        hard: 40000
+        soft: 20000
+      nproc: 9
+COMPOSE
+expect 0 '\(ulimits "core=1:2" "nofile=20000:40000" "nproc=9"\)' "$hull" import "$dir/values/compose.yaml"
 # hull import of a compose file (by its .yml name) to a (machines ...) form.
 # Section 4.8 plans a file's machines at once with no ordering, so
 # depends_on is (after ...); each network is an addressed segment

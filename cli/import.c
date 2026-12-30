@@ -1707,6 +1707,7 @@ typedef struct svc {
 	sb   ulimits;          /* from ulimits: */
 	char ulimit_name[32];  /* the name a nested soft: or hard: is under */
 	char ulimit_soft[32];
+	char ulimit_hard[32];
 	int  read_only;        /* from read_only: */
 	int  no_new_privs;     /* from security_opt: no-new-privileges */
 	hull_build_arg build_arg[HULL_MAX_BUILD_ARGS];
@@ -2154,6 +2155,21 @@ static void compose_host(svc *s, char *entry)
 	compose_word(&s->hosts, entry);
 }
 
+/* The limit whose `soft:` and `hard:`, in either order, have been read, one
+ * given alone being both. */
+static void nested_limit(svc *s)
+{
+	char line[128];
+
+	if (s->ulimit_soft[0] != '\0' || s->ulimit_hard[0] != '\0') {
+		snprintf(line, sizeof line, "%s=%s:%s", s->ulimit_name,
+		         s->ulimit_soft[0] != '\0' ? s->ulimit_soft : s->ulimit_hard,
+		         s->ulimit_hard[0] != '\0' ? s->ulimit_hard : s->ulimit_soft);
+		compose_word(&s->ulimits, line);
+	}
+	s->ulimit_soft[0] = s->ulimit_hard[0] = '\0';
+}
+
 /* A map's entry of extra_hosts:, sysctls: or ulimits:, `KEY: VALUE`, a limit's
  * `soft:` and `hard:` nested under its name. */
 static void compose_pair(svc *s, const char *field, char *content)
@@ -2177,11 +2193,12 @@ static void compose_pair(svc *s, const char *field, char *content)
 	} else if (strcmp(key, "soft") == 0) {
 		snprintf(s->ulimit_soft, sizeof s->ulimit_soft, "%s", value);
 	} else if (strcmp(key, "hard") == 0) {
-		snprintf(line, sizeof line, "%s=%s:%s", s->ulimit_name, s->ulimit_soft, value);
-		compose_word(&s->ulimits, line);
+		snprintf(s->ulimit_hard, sizeof s->ulimit_hard, "%s", value);
 	} else if (value[0] == '\0') {
+		nested_limit(s);
 		snprintf(s->ulimit_name, sizeof s->ulimit_name, "%s", key);
 	} else {
+		nested_limit(s);
 		snprintf(line, sizeof line, "%s=%s", key, value);
 		compose_word(&s->ulimits, line);
 	}
@@ -2339,6 +2356,7 @@ static void svc_flush(svc *s, sb *out)
 		svc_reset(s);
 		return;
 	}
+	nested_limit(s);
 	/* An env_file's names, but those environment: gave, which win. */
 	if (s->file_env.len > 0u) {
 		char *save;
