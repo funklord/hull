@@ -43,6 +43,7 @@ typedef struct port {
 typedef struct folder {
 	char host[1024];
 	char guest[1024];
+	int  disabled;
 } folder;
 
 typedef struct machine {
@@ -56,7 +57,6 @@ typedef struct machine {
 	unsigned port_count;
 	folder   folders[MAX_FOLDERS];
 	unsigned folder_count;
-	int      no_default_folder;
 	char    *provision;      /* the shell provisioners, in order */
 } machine;
 
@@ -82,7 +82,7 @@ typedef struct reader {
 	unsigned    line;
 	block       stack[MAX_NESTING];
 	unsigned    depth;
-	machine     all;                 /* what config. says, every machine's */
+	machine     all;                 /* what config. says, every machine's, wherever in it */
 	machine     machines[MAX_VAGRANT_MACHINES];
 	unsigned    machine_count;
 	script      scripts[MAX_SCRIPTS];
@@ -294,6 +294,37 @@ static void add_provision(reader *r, machine *m, char *text)
 	free(text);
 }
 
+/* A port of the machine's, in place of one it has for the same of the
+ * guest's, as Vagrant keeps them. 0, or -1 where there is no room. */
+static int add_port(machine *m, port p)
+{
+	unsigned at = 0u;
+
+	while (at < m->port_count && (m->ports[at].guest != p.guest || m->ports[at].udp != p.udp))
+		at++;
+	if (at == MAX_PORTS)
+		return -1;
+	m->ports[at] = p;
+	if (at == m->port_count)
+		m->port_count++;
+	return 0;
+}
+
+/* And a folder, in place of one at the same directory of the guest's. */
+static int add_folder(machine *m, const folder *f)
+{
+	unsigned at = 0u;
+
+	while (at < m->folder_count && strcmp(m->folders[at].guest, f->guest) != 0)
+		at++;
+	if (at == MAX_FOLDERS)
+		return -1;
+	m->folders[at] = *f;
+	if (at == m->folder_count)
+		m->folder_count++;
+	return 0;
+}
+
 /* `network "forwarded_port", guest: 80, host: 8080`. */
 static void read_network(reader *r, machine *m, const char *args)
 {
@@ -327,17 +358,14 @@ static void read_network(reader *r, machine *m, const char *args)
 	}
 	if (proto != NULL && string_at(proto, word, sizeof word) != NULL)
 		p.udp = strcmp(word, "udp") == 0;
-	if (m->port_count == MAX_PORTS) {
+	if (add_port(m, p) != 0)
 		refuse(r, "too many ports", rest);
-		return;
-	}
-	m->ports[m->port_count++] = p;
 }
 
 /* `synced_folder ".", "/vagrant", disabled: true`. */
 static void read_folder(reader *r, machine *m, const char *args)
 {
-	folder      f;
+	folder      f = { 0 };
 	const char *rest = string_at(args, f.host, sizeof f.host);
 	const char *disabled;
 
@@ -347,16 +375,9 @@ static void read_folder(reader *r, machine *m, const char *args)
 		refuse(r, "a synced folder is two strings", args);
 		return;
 	}
-	if ((disabled = argument(rest, "disabled")) != NULL && strncmp(disabled, "true", 4u) == 0) {
-		if (strcmp(f.guest, "/vagrant") == 0)
-			m->no_default_folder = 1;
-		return;
-	}
-	if (m->folder_count == MAX_FOLDERS) {
+	f.disabled = (disabled = argument(rest, "disabled")) != NULL && strncmp(disabled, "true", 4u) == 0;
+	if (add_folder(m, &f) != 0)
 		refuse(r, "too many synced folders", args);
-		return;
-	}
-	m->folders[m->folder_count++] = f;
 }
 
 static void provider_of(machine *m, const char *name)
@@ -459,8 +480,6 @@ static void read_vm(reader *r, block *b, const char *rest, const char *line)
 			return;
 		}
 		defined = &r->machines[r->machine_count++];
-		*defined = r->all;
-		defined->provision = r->all.provision != NULL ? strdup(r->all.provision) : NULL;
 		snprintf(defined->name, sizeof defined->name, "%.120s", text);
 		push(r, BLOCK_MACHINE, variable, defined);
 	} else if (strncmp(rest, "provider ", 9u) == 0) {
@@ -614,6 +633,39 @@ static void project_of(const char *path, char *out, size_t cap)
 			*out = '-';
 }
 
+/* What config. says of every machine, before or after its define, with the
+ * machine's own over it: Vagrant reads a file's blocks from the outside in,
+ * so config.'s provisioners run first and its settings give way. */
+static void lay_under(reader *r, machine *m)
+{
+	machine whole = r->all;
+
+	whole.provision = NULL;
+	if (r->all.provision != NULL)
+		append(&whole.provision, r->all.provision);
+	if (m->provision != NULL)
+		append(&whole.provision, m->provision);
+	free(m->provision);
+	memcpy(whole.name, m->name, sizeof whole.name);
+	if (m->box[0] != '\0')
+		memcpy(whole.box, m->box, sizeof whole.box);
+	if (m->hostname[0] != '\0')
+		memcpy(whole.hostname, m->hostname, sizeof whole.hostname);
+	if (m->backend[0] != '\0')
+		memcpy(whole.backend, m->backend, sizeof whole.backend);
+	if (m->memory != 0)
+		whole.memory = m->memory;
+	if (m->cpus != 0)
+		whole.cpus = m->cpus;
+	for (unsigned i = 0u; i < m->port_count; i++)
+		if (add_port(&whole, m->ports[i]) != 0)
+			refuse(r, "too many ports", m->name);
+	for (unsigned i = 0u; i < m->folder_count; i++)
+		if (add_folder(&whole, &m->folders[i]) != 0)
+			refuse(r, "too many synced folders", m->name);
+	*m = whole;
+}
+
 static void machine_form(FILE *out, reader *r, machine *m, const char *project, const char *base_dir)
 {
 	char  source[512];
@@ -663,22 +715,33 @@ static void machine_form(FILE *out, reader *r, machine *m, const char *project, 
 			        m->ports[i].udp ? " (proto udp)" : "");
 		fprintf(out, ")");
 	}
-	if (m->folder_count != 0u || !m->no_default_folder) {
-		fprintf(out, " (volumes");
-		/* Vagrant shares the project at /vagrant unless told not to. */
-		if (!m->no_default_folder) {
+	{
+		unsigned shared = 0u;
+		int      project_too = 1;
+
+		/* Vagrant shares the project at /vagrant unless told otherwise. */
+		for (unsigned i = 0u; i < m->folder_count; i++) {
+			shared += !m->folders[i].disabled;
+			project_too &= strcmp(m->folders[i].guest, "/vagrant") != 0;
+		}
+		if (shared != 0u || project_too)
+			fprintf(out, " (volumes");
+		if (project_too) {
 			fprintf(out, " (volume (host ");
 			quoted(out, base_dir);
 			fprintf(out, ") (guest \"/vagrant\"))");
 		}
 		for (unsigned i = 0u; i < m->folder_count; i++) {
+			if (m->folders[i].disabled)
+				continue;
 			fprintf(out, " (volume (host ");
 			quoted(out, m->folders[i].host);
 			fprintf(out, ") (guest ");
 			quoted(out, m->folders[i].guest);
 			fprintf(out, "))");
 		}
-		fprintf(out, ")");
+		if (shared != 0u || project_too)
+			fprintf(out, ")");
 	}
 	fprintf(out, ")");
 }
@@ -720,6 +783,8 @@ char *hull_vagrant_form(const char *path, FILE *notes)
 	project_of(path, project, sizeof project);
 	snprintf(base_dir, sizeof base_dir, "%.*s", slash != NULL ? (int)(slash - path) : 1,
 	         slash != NULL ? path : ".");
+	for (unsigned i = 0u; i < r.machine_count; i++)
+		lay_under(&r, &r.machines[i]);
 	/* No define: the one machine is what config. says. */
 	if (r.machine_count == 0u) {
 		r.machines[0] = r.all;

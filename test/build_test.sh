@@ -770,6 +770,27 @@ end
 VAGRANTFILE
 	expect 0 'web on qemu' "$hull" plan -f "$root/vg/Vagrantfile" --backend vm
 	expect 0 'db on qemu' "$hull" plan -f "$root/vg/Vagrantfile" --backend vm
+	# Ruby's strings, and a file read from the outside in: config.'s lines
+	# after a define are its machine's too, its scripts before the machine's.
+	cat > "$root/vg/project/Vagrantfile" <<'VAGRANTFILE'
+Vagrant.configure("2") do |config|
+  config.vm.box = "test/box"
+  config.vm.synced_folder "./data", "/vagrant"
+  config.vm.provision "shell", inline: "say one\nsay two"
+  config.vm.define "web" do |web|
+    web.vm.provision "shell", inline: 'say \four'
+  end
+  config.vm.hostname = "late"
+  config.vm.provision "shell", inline: <<~SCRIPT
+    say three
+  SCRIPT
+end
+VAGRANTFILE
+	said=$("$hull" plan --resolved -f "$root/vg/project/Vagrantfile" --backend vm 2>&1)
+	check 'config. after a define is its machine'"'"'s, and /vagrant shared once' sh -c '
+		printf "%s\n" "$1" | grep -q "(hostname \"late\")" &&
+		[ "$(printf "%s\n" "$1" | grep -o "(guest \"/vagrant\")" | wc -l)" = 1 ] &&
+		printf "%s\n" "$1" | grep -q "(host \"[^\"]*/data\")"' sh "$said"
 else
 	echo 'build: a Vagrantfile not measured: no mke2fs or qemu-img'
 fi
