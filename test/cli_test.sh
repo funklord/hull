@@ -6150,19 +6150,23 @@ chmod +x "$stand/hull"
 # DIR) holds is what the run starts from, the DIR's left as it was.
 printf '\177ELF\002\001\001\000\000\000\000\000\000\000\000\000\002\000\267\000\001\000\000\000' > "$stand/prog.elf"
 head -c 104 /dev/zero >> "$stand/prog.elf"
-printf '(machine (backend pc) (arch arm64) (source "image:./prog.elf"))\n' > "$stand/arm.conf"
-limit=60 expect 0 '' "$stand/hull" run -f "$stand/arm.conf"
-cases=$((cases + 1))
-grep -q 'if=pflash.*pflash1\.img$' "$stand/args" || fail "an arm64 program was given no flash of its own" "$(cat "$stand/args")"
-cases=$((cases + 1))
-[ -z "$(find "$stand/cache" -name 'pc-*')" ] ||
-	fail "an arm64 program's run directory was left behind" "$(find "$stand/cache" -name 'pc-*' -exec ls -la {} +)"
-mkdir "$stand/kept"
-printf 'KEPT' > "$stand/kept/pflash1.img"
-printf '(machine (backend pc) (arch arm64) (source "image:./prog.elf") (tuning (pc (state "./kept"))))\n' > "$stand/arm.conf"
-limit=60 expect 0 '' "$stand/hull" run -f "$stand/arm.conf"
-cases=$((cases + 1))
-grep -q '4b 45 50 54' "$stand/args" || fail "an arm64 program's run did not start from the flash its (state DIR) holds" "$(cat "$stand/args")"
+if [ -r /usr/share/AAVMF/AAVMF_CODE.fd ]; then
+	printf '(machine (backend pc) (arch arm64) (source "image:./prog.elf"))\n' > "$stand/arm.conf"
+	limit=60 expect 0 '' "$stand/hull" run -f "$stand/arm.conf"
+	cases=$((cases + 1))
+	grep -q 'if=pflash.*pflash1\.img$' "$stand/args" || fail "an arm64 program was given no flash of its own" "$(cat "$stand/args")"
+	cases=$((cases + 1))
+	[ -z "$(find "$stand/cache" -name 'pc-*')" ] ||
+		fail "an arm64 program's run directory was left behind" "$(find "$stand/cache" -name 'pc-*' -exec ls -la {} +)"
+	mkdir "$stand/kept"
+	printf 'KEPT' > "$stand/kept/pflash1.img"
+	printf '(machine (backend pc) (arch arm64) (source "image:./prog.elf") (tuning (pc (state "./kept"))))\n' > "$stand/arm.conf"
+	limit=60 expect 0 '' "$stand/hull" run -f "$stand/arm.conf"
+	cases=$((cases + 1))
+	grep -q '4b 45 50 54' "$stand/args" || fail "an arm64 program's run did not start from the flash its (state DIR) holds" "$(cat "$stand/args")"
+else
+	printf 'cli: the flash of an arm64 program not measured: no AAVMF (qemu-efi-aarch64)\n'
+fi
 
 # A path with a comma in it reaches qemu whole, its commas doubled: a
 # board's flash and eFuses written in place, (mutable direct), and what hull
