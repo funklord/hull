@@ -69,6 +69,21 @@ fail() {
 	printf '%s\n' "$2" | head -20 | cut -c 1-300 | sed 's/^/    /'
 }
 
+# run STATUS PATTERN NAME ENTRIES: a chroot machine NAME of the rootfs run
+# to its end, exiting STATUS, a line of its output matching PATTERN.
+run() {
+	cases=$((cases + 1))
+	printf '(machine (source "dir:%s") (backend chroot) (hostname "%s") %s)\n' "$root/rootfs" "$3" "$4" \
+		> "$root/$3.conf"
+out=$(cd / && timeout -k 2 60 "$hull" run -f "$root/$3.conf" 2>&1)
+	got=$?
+	if [ "$got" != "$1" ]; then
+		fail "$3 exited $got, wanted $1" "$out"
+	elif ! printf '%s\n' "$out" | grep -Eq -- "$2"; then
+		fail "$3: no line matches /$2/" "$out"
+	fi
+}
+
 # --- something left running ----------------------------------------------------
 
 # A workload that ends and leaves a child writing without a pause ended
@@ -123,6 +138,21 @@ if unshare -Ur sh -c 'echo 1 > /proc/sys/user/max_user_namespaces' 2> /dev/null;
 else
 	echo "chroot faults: SKIPPED: this host lets no user namespace set its limit" >&2
 fi
+
+# --- a kept upper another run wrote ---------------------------------------------
+
+# What a machine may leave in its (upper ...): a link where the tree has a
+# directory. The next run made what the machine is to have there, a volume's
+# place or its /etc/hosts, through it, in the user's own directory.
+mkdir -p "$root/outside" "$root/upper" "$root/volume"
+chmod g-s "$root/upper" "$root/volume"
+chgrp "$(id -g)" "$root/upper" "$root/volume"
+ln -s "$root/outside" "$root/upper/etc"
+run 125 'volume /etc/deep/place' upper "(mutable overlay) (network none) (upper \"$root/upper\")
+	(volumes (volume (host \"$root/volume\") (guest \"/etc/deep/place\"))) (command \"/probe\" \"say\" \"ran\")"
+cases=$((cases + 1))
+[ -z "$(ls -A "$root/outside")" ] ||
+	fail "a kept upper's link was followed out of the machine" "$(find "$root/outside")"
 
 # --- its own end ---------------------------------------------------------------
 

@@ -1628,14 +1628,17 @@ static int is_file(const char *path)
  * owner, which the namespace could not show anyway. A file is made over
  * a link, as place_named() did; a directory never is, a link at a guest
  * path being followed inside the machine. Where something stands in the
- * way, or cannot be made, it is left to the merged tree as before.
+ * way, or cannot be made, it is left to the merged tree as before. A kept
+ * upper is what the last run made it, a link where the lowers have a
+ * directory perhaps, and these are the host's paths still: so each
+ * directory is entered by its name in the one above, and no link is.
  */
 static void stage_upper(const hull_machine *m, const char *upper, const char *path, int file)
 {
 	char        relative[4200];
-	char        made[4400];
 	struct stat st;
 	size_t      end = 0u;
+	int         dir;
 
 	snprintf(relative, sizeof relative, "%s", path + strspn(path, "/"));
 	if (relative[0] == '\0')
@@ -1668,28 +1671,42 @@ static void stage_upper(const hull_machine *m, const char *upper, const char *pa
 	if (end == 0u)
 		return;
 	/* Each directory the lowers hold, then the rest as make_path() would. */
+	if ((dir = open(upper, O_PATH | O_DIRECTORY | O_CLOEXEC)) < 0)
+		return;
 	for (size_t at = 0u;;) {
-		char *slash = strchr(relative + at, '/');
+		char       *slash = strchr(relative + at, '/');
+		const char *name = relative + at;
+		int         below;
 
 		if (slash != NULL)
 			*slash = '\0';
-		snprintf(made, sizeof made, "%s/%s", upper, relative);
 		if (slash == NULL) {
-			if (file)
-				close(open(made, O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC | O_NOFOLLOW, 0644));
+			int fd = -1;
+
+			if (!file)
+				(void)!mkdirat(dir, name, 0755);
 			else
-				mkdir(made, 0755);
-			return;
+				fd = openat(dir, name, O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC | O_NOFOLLOW,
+				            0644);
+			if (fd >= 0)
+				close(fd);
+			break;
 		}
 		if (lower_entry(m, relative, &st) && S_ISDIR(st.st_mode)) {
-			if (mkdir(made, st.st_mode & 07777) == 0)
-				chmod(made, st.st_mode & 07777);
-		} else if (mkdir(made, 0755) != 0 && errno != EEXIST) {
-			return;
+			if (mkdirat(dir, name, st.st_mode & 07777) == 0)
+				(void)!fchmodat(dir, name, st.st_mode & 07777, 0);
+		} else if (mkdirat(dir, name, 0755) != 0 && errno != EEXIST) {
+			break;
 		}
+		below = openat(dir, name, O_PATH | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+		close(dir);
+		dir = below;
+		if (dir < 0)
+			return;
 		*slash = '/';
 		at = (size_t)(slash - relative) + 1u;
 	}
+	close(dir);
 }
 
 /*
