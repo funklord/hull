@@ -156,6 +156,16 @@ write "$dir/dos.conf" "$dir/link.img"
 check 'a link written through' "$got $(readlink "$dir/link.img") $(cmp "$dir/dos.img" "$dir/again.img" && echo same)" \
 	'0 again.img same' "$out"
 
+# An appliance whose name has a `:` in it is a file here, not a tar's on
+# another host; one that cannot be made leaves the last.
+if command -v qemu-img > /dev/null; then
+	printf '(machine (backend pc) (hostname "app") (source "media:disk") (media (medium (type disk) (source "image:./blob.img"))))\n' > "$dir/app.conf"
+	cp "$dir/dos.img" "$dir/blob.img"
+	out=$(cd "$dir" && timeout 300 "$hull" export --bootable -f app.conf a:b.ova 2>&1)
+	got=$?
+	check 'an .ova with a colon in its name' "$got $(cd "$dir" && tar --force-local -tf a:b.ova | wc -l)" '0 2' "$out"
+fi
+
 # It boots: SeaBIOS reads the MBR's code, which chains to the active
 # partition, where SYSLINUX finds its configuration in the tree.
 if command -v qemu-system-x86_64 > /dev/null && command -v syslinux > /dev/null &&

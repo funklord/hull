@@ -196,7 +196,8 @@ static int limine_fetched(char *out, size_t cap, char *why, size_t why_cap)
 		*slash = '/';
 	}
 	fprintf(stderr, "hull: fetching Limine %s's UEFI loader: %s\n", LIMINE_VERSION, LIMINE_URL);
-	snprintf(part, sizeof part, "%s.part", out);
+	/* Its own name to each process: two at once each fetch a whole one. */
+	snprintf(part, sizeof part, "%s.part-%ld", out, (long)getpid());
 	if ((f.fd = open(part, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0644)) < 0) {
 		snprintf(why, why_cap, "%s: %s", part, strerror(errno));
 		return -1;
@@ -972,7 +973,7 @@ static int ova_pack(const char *work, const char *ova, const ova_shape *shape, c
 	char        ovf[4400];
 	char        real[PATH_MAX];
 	char        part[PATH_MAX + 32];
-	const char *argv[16 + HULL_OVA_DISKS];
+	const char *argv[17 + HULL_OVA_DISKS];
 	unsigned    n = 0u;
 	int         fd;
 	int         status;
@@ -984,13 +985,15 @@ static int ova_pack(const char *work, const char *ova, const ova_shape *shape, c
 		unlink(ovf);
 		return -1;
 	}
-	/* Beside the one it replaces, as an image is. */
+	/* Beside the one it replaces, as an image is. --force-local: tar takes a
+	 * name with a `:` in it for another host's. */
 	if ((fd = hull_file_beside(ova, real, part, sizeof part, why, cap)) < 0) {
 		unlink(ovf);
 		return -1;
 	}
 	close(fd);
-	for (const char *const *word = (const char *const[]){ "tar", "--format=ustar", "--owner=0",
+	for (const char *const *word = (const char *const[]){ "tar", "--force-local",
+	                                 "--format=ustar", "--owner=0",
 	                                 "--group=0", "--numeric-owner", "--mode=a=r,u+w",
 	                                 "--mtime=@946684800", "-cf", NULL }; *word != NULL; word++)
 		argv[n++] = *word;
