@@ -94,7 +94,8 @@ def layers_of(case):
 		return [pax(record(b"path", b"d/" * 1500 + b"f")) + member(b"f", b"deep\n") + END]
 	if case == "unreadable":
 		return [member(b"shadow", b"secret\n", mode=0) + member(b"d/", kind=b"5", mode=0) +
-		        member(b"d/in", b"in\n") + END]
+		        member(b"d/in", b"in\n") + member(b"opened", b"closed\n", mode=0) + END,
+		        member(b"also", kind=b"1", link=b"shadow") + member(b"opened", b"open\n") + END]
 	return [member(b"f", b"f\n") + END]
 
 

@@ -120,6 +120,23 @@ expect 0 '\(kind dir\) \(mode 488\) \(owner \(gid 0\) \(uid 101\)\) \(path "usr/
 # looked for among all before it was 43 s of a processor, and is 3.
 expect 0 '' quick 20 "$hull" load "$(made archive many-owned)" fault/owned
 
+# What its owner may not read -- Fedora's /etc/shadow is 0000 -- pulled
+# with its mode, the directory gone from tmp/, and a checkout of it from
+# where gc takes it.
+expect 0 '' "$hull" load "$(made archive unreadable)" fault/shut
+expect 0 '\(kind reg\) \(mode 0\) .*\(path "shadow"\)' "$hull" manifest show fault/shut
+expect 0 '\(kind reg\) \(mode 0\) .*\(path "also"\)' "$hull" manifest show fault/shut
+expect 0 '\(kind reg\) \(mode 420\) .*\(path "opened"\)' "$hull" manifest show fault/shut
+expect 0 '\(kind dir\) \(mode 0\) .*\(path "d"\)' "$hull" manifest show fault/shut
+expect 0 '\(path "d/in"\)' "$hull" manifest show fault/shut
+expect 0 '' "$hull" materialize fault/shut "$root/shut"
+check "a mode its owner may not read is the tree's" \
+	[ "$(stat -c '%a' "$root/shut/shadow" "$root/shut/d" | tr '\n' ' ')" = "0 0 " ]
+mkdir -p "$store/tmp/left/d"
+chmod 0 "$store/tmp/left/d"
+expect 0 '' "$hull" gc
+check "gc took a tree with a directory of mode 0000" [ ! -e "$store/tmp/left" ]
+
 # --- its own end ---------------------------------------------------------------
 
 stop_servers

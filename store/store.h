@@ -304,6 +304,13 @@ int hull_unpack_layer(hull_unpack *u, int fd, uint64_t *skipped, char *why, size
 void hull_unpack_owners(hull_unpack *u, hull_owner **owners, size_t *count);
 void hull_owners_free(hull_owner *owners, size_t count);
 
+/* The modes of the layers' files and directories the user may not read,
+ * /etc/shadow's 0000 say, which are readable on disk for the commit: for
+ * hull_commit_extra too, and taken as the owners are. 0, or -1 out of
+ * memory. Freed with hull_nodes_free(). */
+int hull_unpack_nodes(const hull_unpack *u, hull_node **nodes, size_t *count);
+void hull_nodes_free(hull_node *nodes, size_t count);
+
 /* The directories given their modes, and `u` freed, whatever came before:
  * 0, or -1 with `why`. */
 int hull_unpack_end(hull_unpack *u, char *why, size_t cap);

@@ -1852,6 +1852,10 @@ int hull_store_remove_tree(int parent, const char *name)
 		errno = EINVAL;
 		return -1;
 	}
+	/* A directory of mode 0000, the user's own, opens once it is theirs to
+	 * read; a symlink is no directory, and fails otherwise. */
+	if (fd < 0 && errno == EACCES && fchmodat(parent, name, 0700, 0) == 0)
+		fd = openat(parent, name, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
 	if (fd < 0)
 		return unlinkat(parent, name, 0) == 0 || errno == ENOENT ? 0 : -1;
 	fchmod(fd, 0700);

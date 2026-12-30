@@ -112,6 +112,10 @@ struct hull_unpack {
 	size_t      owner_count;  /* with no capabilities a row given back to root */
 	size_t      owner_cap;
 	path_index  owner_index;
+	dir_mode   *shut;     /* files whose own mode does not let their owner read them */
+	size_t      shut_count;
+	size_t      shut_cap;
+	path_index  shut_index;
 };
 
 static hull_owner *owner_row(hull_unpack *u, const char *path)
@@ -314,6 +318,70 @@ static char *tree_path(const char *name)
 	}
 	free(path);
 	return NULL;
+}
+
+/* `path`, a file or what came in its place, has `mode` now. One its owner
+ * may not read, /etc/shadow's 0000, is kept so here alone, since the
+ * commit that follows reads it, and it is the user's. 0, or -1 out of
+ * memory. */
+static int note_shut(hull_unpack *u, const char *path, mode_t mode)
+{
+	const path_slot *s = index_find(&u->shut_index, path, strlen(path));
+
+	if (s != NULL) {
+		u->shut[s->at].mode = mode;
+		return 0;
+	}
+	if ((mode & 0400) != 0)
+		return 0;
+	if (u->shut_count == u->shut_cap) {
+		size_t    cap = u->shut_cap != 0u ? 2u * u->shut_cap : 16u;
+		dir_mode *grown = realloc(u->shut, cap * sizeof *grown);
+
+		if (grown == NULL)
+			return -1;
+		u->shut = grown;
+		u->shut_cap = cap;
+	}
+	if ((u->shut[u->shut_count].path = strdup(path)) == NULL)
+		return -1;
+	if (index_put(&u->shut_index, u->shut[u->shut_count].path, u->shut_count) != 0) {
+		free(u->shut[u->shut_count].path);
+		return -1;
+	}
+	u->shut[u->shut_count++].mode = mode;
+	return 0;
+}
+
+int hull_unpack_nodes(const hull_unpack *u, hull_node **nodes, size_t *count)
+{
+	size_t n = 0u;
+
+	*count = 0u;
+	if ((*nodes = calloc(u->shut_count + u->dir_count + 1u, sizeof **nodes)) == NULL)
+		return -1;
+	for (size_t i = 0u; i < u->shut_count + u->dir_count; i++) {
+		const dir_mode *one = i < u->shut_count ? &u->shut[i] : &u->dirs[i - u->shut_count];
+
+		/* One made readable since has its mode on disk. */
+		if (i < u->shut_count ? (one->mode & 0400) != 0 : (one->mode & 0500) == 0500)
+			continue;
+		if (((*nodes)[n].path = strdup(one->path)) == NULL) {
+			hull_nodes_free(*nodes, n);
+			*nodes = NULL;
+			return -1;
+		}
+		(*nodes)[n++].mode = one->mode;
+	}
+	*count = n;
+	return 0;
+}
+
+void hull_nodes_free(hull_node *nodes, size_t count)
+{
+	for (size_t i = 0u; i < count; i++)
+		free(nodes[i].path);
+	free(nodes);
 }
 
 static void set_mode(hull_unpack *u, const char *path, mode_t mode)
@@ -988,7 +1056,7 @@ static int apply(hull_unpack *u, layer_in *gz, entry *e, uint64_t *skipped, char
 			goto done;
 		}
 		copied = copy_out(gz, fd, e->size);
-		if (copied != 0 || fchmod(fd, e->mode) != 0) {
+		if (copied != 0 || fchmod(fd, e->mode | 0400) != 0) {
 			say(why, cap, path, copied == -1 ? "the layer ends inside the file" : strerror(errno));
 			close(fd);
 			goto done;
@@ -1045,6 +1113,18 @@ static int apply(hull_unpack *u, layer_in *gz, entry *e, uint64_t *skipped, char
 		fprintf(stderr, "hull: pull: %s: a tar entry of type %c, left out\n", path, e->type);
 		(*skipped)++;
 		break;
+	}
+	/* Its mode where it is not one the disk has: a directory's is a row of
+	 * its own, and a hardlink's is its file's. */
+	{
+		const path_slot *file = linked_to != NULL ?
+		                        index_find(&u->shut_index, linked_to, strlen(linked_to)) : NULL;
+
+		if (note_shut(u, path, file != NULL ? u->shut[file->at].mode :
+		              e->type == '0' ? e->mode : 0777) != 0) {
+			say(why, cap, "out of memory", NULL);
+			goto done;
+		}
 	}
 	if (e->type != '3' && e->type != '4') {
 		apply_xattrs(dir, leaf, path, e, skipped);
@@ -1161,7 +1241,8 @@ int hull_unpack_end(hull_unpack *u, char *why, size_t cap)
 		return 0;
 	/* Deepest first, so that no directory's mode stops one beneath it. A
 	 * directory a later layer took away, or made something else, is
-	 * passed over: each by the path it was made at, through no symlink. */
+	 * passed over: each by the path it was made at, through no symlink. One
+	 * its owner may not read stays open to them, as note_shut() has it. */
 	if (u->dir_count > 1u)
 		qsort(u->dirs, u->dir_count, sizeof u->dirs[0], depth_order);
 	for (size_t i = 0u; i < u->dir_count; i++) {
@@ -1169,7 +1250,7 @@ int hull_unpack_end(hull_unpack *u, char *why, size_t cap)
 		                     RESOLVE_IN_ROOT | RESOLVE_NO_SYMLINKS);
 
 		if (fd >= 0) {
-			if (fchmod(fd, u->dirs[i].mode) != 0 && result == 0)
+			if (fchmod(fd, u->dirs[i].mode | 0500) != 0 && result == 0)
 				result = say(why, cap, u->dirs[i].path, strerror(errno));
 			close(fd);
 		}
@@ -1177,6 +1258,10 @@ int hull_unpack_end(hull_unpack *u, char *why, size_t cap)
 	}
 	for (size_t i = 0u; i < u->made_count; i++)
 		free(u->made[i]);
+	for (size_t i = 0u; i < u->shut_count; i++)
+		free(u->shut[i].path);
+	free(u->shut);
+	index_clear(&u->shut_index);
 	free(u->dirs);
 	free(u->made);
 	index_clear(&u->dir_index);

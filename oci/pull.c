@@ -354,6 +354,8 @@ int hull_pull(hull_store *store, const char *name, const char *ref, const char *
 	hull_commit_extra extra;
 	hull_owner       *owners = NULL;
 	size_t            owner_count = 0u;
+	hull_node        *nodes = NULL;
+	size_t            node_count = 0u;
 	hull_remote       s = { 0 };
 	uint8_t          *data = malloc(MAX_DOCUMENT);
 	hull_remote_sink  body = { .data = data, .cap = MAX_DOCUMENT, .fd = -1 };
@@ -513,6 +515,10 @@ int hull_pull(hull_store *store, const char *name, const char *ref, const char *
 	}
 	/* The layers' owners, which the tree on disk, all the user's, cannot
 	 * keep, given to the commit over it. */
+	if (hull_unpack_nodes(u, &nodes, &node_count) != 0) {
+		say(why, cap, "out of memory", NULL);
+		goto done;
+	}
 	hull_unpack_owners(u, &owners, &owner_count);
 	{
 		hull_unpack *ended = u;
@@ -542,13 +548,14 @@ int hull_pull(hull_store *store, const char *name, const char *ref, const char *
 		goto done;
 	}
 	extra = (hull_commit_extra){ provenance.data, provenance.length, runtime.data, runtime.length,
-	                             owners, owner_count, NULL, 0u, 0 };
+	                             owners, owner_count, nodes, node_count, 0 };
 	if (hull_store_commit(store, tree, image_arch, ref, &extra, out, why, cap) != 0)
 		goto done;
 	out->skipped += skipped;
 	result = 0;
 done:
 	hull_owners_free(owners, owner_count);
+	hull_nodes_free(nodes, node_count);
 	{
 		char ignored[64];
 
@@ -810,6 +817,8 @@ int hull_load(hull_store *store, const char *path, const char *ref, const char *
 	hull_commit_extra extra;
 	hull_owner       *owners = NULL;
 	size_t            owner_count = 0u;
+	hull_node        *nodes = NULL;
+	size_t            node_count = 0u;
 	archive           a = { .fd = -1 };
 	contents         *c = calloc(1u, sizeof *c);
 	char             *text = malloc(MAX_DOCUMENT);
@@ -904,6 +913,10 @@ int hull_load(hull_store *store, const char *path, const char *ref, const char *
 			put_text_atom(&digests, digest);
 		}
 	}
+	if (hull_unpack_nodes(u, &nodes, &node_count) != 0) {
+		say(why, cap, "out of memory", NULL);
+		goto done;
+	}
 	hull_unpack_owners(u, &owners, &owner_count);
 	{
 		hull_unpack *ended = u;
@@ -930,13 +943,14 @@ int hull_load(hull_store *store, const char *path, const char *ref, const char *
 		goto done;
 	}
 	extra = (hull_commit_extra){ provenance.data, provenance.length, runtime.data, runtime.length,
-	                             owners, owner_count, NULL, 0u, 0 };
+	                             owners, owner_count, nodes, node_count, 0 };
 	if (hull_store_commit(store, tree, image_arch, ref_out, &extra, out, why, cap) != 0)
 		goto done;
 	out->skipped += skipped;
 	result = 0;
 done:
 	hull_owners_free(owners, owner_count);
+	hull_nodes_free(nodes, node_count);
 	{
 		char ignored[64];
 
