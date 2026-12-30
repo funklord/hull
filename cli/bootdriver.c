@@ -29,6 +29,7 @@
 #define _GNU_SOURCE
 #include <errno.h>
 #include <fcntl.h>
+#include <signal.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -73,6 +74,9 @@ static int run_capture(const char *const *argv, const char *input, char *out, si
 		return -1;
 	}
 	if (input != NULL) {
+		/* One that is not there has gone before it is written to: that
+		 * is its exit status's to say, not the end of hull. */
+		void (*was)(int) = signal(SIGPIPE, SIG_IGN);
 		size_t length = strlen(input);
 
 		for (size_t put = 0u; put < length;) {
@@ -82,6 +86,7 @@ static int run_capture(const char *const *argv, const char *input, char *out, si
 				break;
 			put += (size_t)n;
 		}
+		signal(SIGPIPE, was);
 	}
 	close(in_pipe[1]);
 	for (ssize_t n; at + 1u < cap && (n = read(out_pipe[0], out + at, cap - 1u - at)) > 0;)

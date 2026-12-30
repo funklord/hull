@@ -6521,5 +6521,22 @@ odd
 reset" ] || fail "a line too long was sent to a board's USB host" "$(cat "$stand/usb" "$stand/usb.out")"
 rm -rf "${stand:?}"
 
+# The repair of a Windows disk without guestfish says so. Its script was
+# written to a program that had often gone already, which ended hull by
+# SIGPIPE with nothing said: one run in five of these.
+cases=$((cases + 1))
+truncate -s 1M "$dir/blank-disk.img"
+tries=0
+status=1
+while [ "$tries" -lt 100 ] && [ "$status" -eq 1 ]; do
+	tries=$((tries + 1))
+	out=$(PATH=/nonexistent "$hull" media boot-driver "$dir/blank-disk.img" ahci 2>&1)
+	status=$?
+done
+if [ "$status" -ne 1 ] || ! printf '%s\n' "$out" | grep -q 'is libguestfs-tools installed'; then
+	fail 'media boot-driver without guestfish ends by saying so' "exit $status, run $tries: $out"
+fi
+rm -f "$dir/blank-disk.img"
+
 printf 'cli: %u cases, %u failed\n' "$cases" "$failures"
 [ "$failures" -eq 0 ]
