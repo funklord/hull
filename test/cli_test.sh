@@ -122,6 +122,11 @@ expect 0 '^Restart=no$' "$hull" systemd -f "$dir/sdnore.conf"
 printf '%s\n' '(machines (web (source "dir:./w")) (db (source "dir:./d") (restart on-failure)))' > "$dir/sdmulti.conf"
 expect 0 '^ExecStart=/.*/hull run -f /.*/sdmulti\.conf db$' "$hull" systemd -f "$dir/sdmulti.conf" db
 expect 0 '^Restart=on-failure$' "$hull" systemd -f "$dir/sdmulti.conf" db
+# A path with what systemd reads for its own in it, as one word of its line.
+mkdir -p "$dir/my 100% \$HOME"
+cp "$dir/sdunit.conf" "$dir/my 100% \$HOME/sdunit.conf"
+expect 0 '^ExecStart=/.*/hull run -f "/.*/my 100%% \$\$HOME/sdunit\.conf"$' "$hull" systemd -f "$dir/my 100% \$HOME/sdunit.conf"
+expect 0 '^WorkingDirectory=/.*/my 100%% \$HOME$' "$hull" systemd -f "$dir/my 100% \$HOME/sdunit.conf"
 expect 125 'name the machine' "$hull" systemd -f "$dir/sdmulti.conf"
 expect 125 'no such machine' "$hull" systemd -f "$dir/sdmulti.conf" nope
 # hull import: a Dockerfile to a (build ...) form (section 9), best-effort,

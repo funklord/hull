@@ -4417,6 +4417,26 @@ static int run_all(options *o, const hull_registry *registry, hull_spec *spec, u
 	return status;
 }
 
+/* A path in a unit, on stdout: `%` begins a specifier anywhere in one; in a
+ * command line, `word`, blanks, quotes and backslashes are a shell's, more or
+ * less, and in an `argument` of it `$` a variable. */
+static void unit_path(const char *path, int word, int argument)
+{
+	int quoted = word && strpbrk(path, " \t\"'\\;") != NULL;
+
+	if (quoted)
+		putchar('"');
+	for (const char *c = path; *c != '\0'; c++) {
+		if (*c == '%' || (argument && *c == '$'))
+			putchar(*c);
+		else if (quoted && (*c == '"' || *c == '\\'))
+			putchar('\\');
+		putchar(*c);
+	}
+	if (quoted)
+		putchar('"');
+}
+
 /* `hull systemd [NAME]`: a systemd user service unit for a machine, on
  * stdout. It runs `hull run` at boot; `systemctl --user enable` and
  * `loginctl enable-linger` start it, as section 9 says. A plain .service,
@@ -4499,15 +4519,23 @@ static int systemd_unit(options *o, const char *name)
 	if (slash != NULL)
 		slash[slash == dir ? 1 : 0] = '\0';
 
+	if (strpbrk(conf, "\n\r") != NULL || strpbrk(self, "\n\r") != NULL) {
+		fprintf(stderr, "hull: systemd: a path with a newline in it cannot be in a unit\n");
+		return 1;
+	}
 	printf("[Unit]\n");
 	printf("Description=hull machine %s\n", id);
 	printf("After=network.target\n\n");
 	printf("[Service]\n");
-	printf("WorkingDirectory=%s\n", dir);
+	printf("WorkingDirectory=");
+	unit_path(dir, 0, 0);
+	printf("\nExecStart=");
+	unit_path(self, 1, 0);
+	printf(" run -f ");
+	unit_path(conf, 1, 1);
 	if (name != NULL)
-		printf("ExecStart=%s run -f %s %s\n", self, conf, id);
-	else
-		printf("ExecStart=%s run -f %s\n", self, conf);
+		printf(" %s", id);
+	printf("\n");
 	printf("Restart=%s\n", restart);
 	printf("\n[Install]\nWantedBy=default.target\n");
 	return 0;
