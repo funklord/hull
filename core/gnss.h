@@ -26,6 +26,13 @@ typedef struct {
  * 111.694 km at the poles, of longitude 111.320 km times cos(latitude). */
 void hull_gnss_to_degrees(double origin_lat, double origin_lon, double x, double y, double *lat, double *lon);
 
+/* Whether the second `utc_ms` is in is to be said, `*said` the one said
+ * last, 0 for none, and `*wait_ms` until the next begins. The host's UTC
+ * alone decides: woken by another clock, a loop comes up to a millisecond
+ * before the second it waited for, and would say the last one again. A
+ * clock set back a second or less is waited for; further, it is followed. */
+int hull_gnss_second(long long utc_ms, long long *said, long long *wait_ms);
+
 /* $GPRMC, $GPGGA, $GPGSA and $GPGSV for `fix`, each with its checksum and
  * CR LF, into `out`: the length, or 0 where `cap` is too small. */
 size_t hull_gnss_sentences(const hull_gnss_fix *fix, char *out, size_t cap);

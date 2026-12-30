@@ -93,6 +93,32 @@ static char *sentence_of(const char *text, const char *name, char *out, size_t c
 	return out;
 }
 
+/* A loop that sleeps by one clock and stamps by another, `ahead_us` apart,
+ * as core.c's does, over 200 s, woken up to a millisecond late: each second
+ * of the stamping one said once. */
+static void gnss_seconds(long long ahead_us)
+{
+	long long said = 0, last = 0, due_ms = 0, late_us = 0, wait_ms;
+	unsigned  again = 0u, missed = 0u;
+
+	for (long long us = 0; us < 200000000; us += 250) {
+		long long utc_ms = (1767052800000000ll + us + ahead_us) / 1000;
+
+		if (us < due_ms * 1000 + late_us)
+			continue;
+		late_us = (late_us + 370) % 1000;
+		if (hull_gnss_second(utc_ms, &said, &wait_ms)) {
+			again += last != 0 && utc_ms / 1000 == last;
+			missed += last != 0 && utc_ms / 1000 > last + 1;
+			last = utc_ms / 1000;
+		}
+		due_ms = us / 1000 + wait_ms;
+	}
+	cases++;
+	if (again != 0u || missed != 0u)
+		FAIL("clocks %lld us apart: %u seconds were said twice, %u not at all", ahead_us, again, missed);
+}
+
 static void gnss_cases(void)
 {
 	char          text[1024];
@@ -377,6 +403,19 @@ int main(void)
 			FAIL("a move of an unplaced machine, a leg of negative time, or an exponent of 0.5 was taken");
 	}
 	gnss_cases();
+	gnss_seconds(0);
+	gnss_seconds(400);
+	gnss_seconds(999900);
+	{
+		long long said = 1000, wait_ms;
+
+		cases++;
+		if (hull_gnss_second(999900, &said, &wait_ms) || wait_ms != 100)
+			FAIL("a clock set back within the last second said it again");
+		cases++;
+		if (!hull_gnss_second(500000, &said, &wait_ms) || said != 500)
+			FAIL("a clock set back by minutes was not followed");
+	}
 	/* Walls: a 10 m link, -50 dBm in the open (20 - 40 - 30), less each
 	 * wall its straight path crosses. */
 	{

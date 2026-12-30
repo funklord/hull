@@ -5629,13 +5629,16 @@ static int tell_places(const char *name, const char *machine, const char *signal
  */
 static long long gnss_step(void)
 {
-	struct timespec now;
-	long long       utc_ms, wait;
+	static long long said;    /* the second said last */
+	struct timespec  now;
+	long long        utc_ms, wait;
+	int              due;
 
 	clock_gettime(CLOCK_REALTIME, &now);
 	utc_ms = (long long)now.tv_sec * 1000ll + now.tv_nsec / 1000000;
+	due = hull_gnss_second(utc_ms, &said, &wait);
 	pthread_mutex_lock(&gnss_lock);
-	for (unsigned i = 0u; i < gnss_count; i++) {
+	for (unsigned i = 0u; due && i < gnss_count; i++) {
 		hull_gnss_fix fix;
 		char          text[1024];
 		size_t        n;
@@ -5649,7 +5652,8 @@ static long long gnss_step(void)
 			fprintf(stderr, "hull core: %s: its GNSS receiver's line %s is gone; its NMEA is not said\n",
 			        gnss[i].id, gnss[i].line);
 	}
-	wait = gnss_count == 0u ? -1 : 1000ll - utc_ms % 1000ll;
+	if (gnss_count == 0u)
+		wait = -1;
 	pthread_mutex_unlock(&gnss_lock);
 	return wait < 0 ? -1 : monotonic_ms() + wait;
 }

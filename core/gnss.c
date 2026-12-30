@@ -76,6 +76,17 @@ static void angle(double degrees, int width, char positive, char negative, char 
 	         degrees < 0.0 ? negative : positive);
 }
 
+int hull_gnss_second(long long utc_ms, long long *said, long long *wait_ms)
+{
+	long long second = utc_ms / 1000ll;
+
+	*wait_ms = 1000ll - utc_ms % 1000ll;
+	if (second <= *said && second >= *said - 1ll)
+		return 0;
+	*said = second;
+	return 1;
+}
+
 size_t hull_gnss_sentences(const hull_gnss_fix *fix, char *out, size_t cap)
 {
 	char      body[256];
