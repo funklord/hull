@@ -19,12 +19,15 @@
 
 #include "sources_fetch.h"
 
+#include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <ftw.h>
+#include <signal.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/file.h>
 #include <sys/stat.h>
 #include <sys/wait.h>
 #include <unistd.h>
@@ -272,6 +275,39 @@ static int remove_one(const char *path, const struct stat *st, int kind, struct 
 	return kind == FTW_DP || kind == FTW_DNR ? rmdir(path) : unlink(path);
 }
 
+/* What fetches of the set `name` that were killed or interrupted left in
+ * `base`, NAME.part-PID, removed: gigabytes that nothing else finds. One
+ * still going holds its own locked, and its process is there. */
+static void sweep(const char *base, const char *name)
+{
+	DIR   *all = opendir(base);
+	size_t length = strlen(name);
+
+	for (struct dirent *e; all != NULL && (e = readdir(all)) != NULL;) {
+		const char *pid = e->d_name + length + 6u;
+		char        path[4500];
+		long        value;
+		char       *end;
+		int         fd;
+
+		if (strncmp(e->d_name, name, length) != 0 || strncmp(e->d_name + length, ".part-", 6u) != 0)
+			continue;
+		value = strtol(pid, &end, 10);
+		if (end == pid || *end != '\0' || value <= 0 || (kill((pid_t)value, 0) == 0 || errno == EPERM))
+			continue;
+		if ((size_t)snprintf(path, sizeof path, "%s/%s", base, e->d_name) >= sizeof path ||
+		    (fd = open(path, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)) < 0)
+			continue;
+		if (flock(fd, LOCK_EX | LOCK_NB) == 0) {
+			fprintf(stderr, "hull: %s fetch: removing %s, which one that ended half way left\n", name, path);
+			nftw(path, remove_one, 16, FTW_DEPTH | FTW_PHYS);
+		}
+		close(fd);
+	}
+	if (all != NULL)
+		closedir(all);
+}
+
 /* The record of what a set was fetched from: its sha256s, a line each. */
 static void record_of(const source_set *set, char *out, size_t cap)
 {
@@ -325,6 +361,7 @@ static int fetch_set(const char *name, int shown, char *why, size_t cap)
 	source_set  outer;
 	struct stat st;
 	FILE       *in;
+	int         held;
 
 	if (find_set(name, &set, why, cap) != 0)
 		return -1;
@@ -378,11 +415,14 @@ static int fetch_set(const char *name, int shown, char *why, size_t cap)
 	}
 	/* Beside the sets, not within one: what is there half fetched is no
 	 * part of it. */
+	sweep(base, name);
 	snprintf(staging, sizeof staging, "%s/%s.part-%ld", base, name, (long)getpid());
-	if (mkdir(staging, 0700) != 0) {
+	if (mkdir(staging, 0700) != 0 ||
+	    (held = open(staging, O_RDONLY | O_DIRECTORY | O_CLOEXEC)) < 0) {
 		snprintf(why, cap, "%s cannot be made: %s", staging, strerror(errno));
 		return -1;
 	}
+	flock(held, LOCK_EX);    /* until it is done with, for a sweep to see */
 	for (unsigned i = 0u; i < set.count; i++) {
 		const source_file *f = &set.file[i];
 		const char        *leaf = strrchr(f->url, '/') + 1;
@@ -422,11 +462,13 @@ static int fetch_set(const char *name, int shown, char *why, size_t cap)
 		snprintf(why, cap, "%s could not be finished: %s", final, strerror(errno));
 		goto failed;
 	}
+	close(held);
 	if (shown)
 		printf("%s\n", final);
 	return 0;
 failed:
 	/* The staging directory is this run's, named for its pid. */
 	nftw(staging, remove_one, 16, FTW_DEPTH | FTW_PHYS);
+	close(held);
 	return -1;
 }

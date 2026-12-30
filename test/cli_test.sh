@@ -5371,6 +5371,20 @@ expect 1 'android-sdk is there and was not fetched from these sha256s' env XDG_C
 printf '(sources (elsewhere (directory "x")))\n' > "$root/srcconf/hull/sources.conf"
 expect 1 'android-sdk is there and was not fetched from these sha256s' env XDG_CONFIG_HOME="$root/srcconf" \
 	XDG_CACHE_HOME="$root/srccache" "$hull" android fetch
+# What a fetch that was killed left, by a process no longer there, goes at the
+# next, which fails here at once; one whose process is there stays.
+printf '%s\n' '(sources (android (directory "android-other")' \
+	'  (file (url "https://127.0.0.1:1/a.zip") (sha256 "0000000000000000000000000000000000000000000000000000000000000000") (into "."))))' \
+	> "$root/srcconf/hull/sources.conf"
+sh -c : &
+gone=$!
+wait "$gone"
+mkdir -p "$root/srccache/hull/android.part-$gone/sub" "$root/srccache/hull/android.part-$$"
+echo half > "$root/srccache/hull/android.part-$gone/sub/a.zip"
+expect 1 'android fetch: ' env XDG_CONFIG_HOME="$root/srcconf" XDG_CACHE_HOME="$root/srccache" "$hull" android fetch
+cases=$((cases + 1))
+[ "$(cd "$root/srccache/hull" && echo android.part-*)" = "android.part-$$" ] ||
+	fail 'what a killed fetch left was not removed, or a living one'"'"'s was' "$(ls "$root/srccache/hull")"
 # A set within another's directory wants that one first: one nobody names,
 # one that is itself within another, and the android one, there already and
 # not of these sha256s.
