@@ -408,6 +408,10 @@ PC13=1" ] || fail "an L475's pads in Standby are not its held pulls' alone" "$pa
 	[ "$idle $held" = '1 3' ] ||
 		fail "an L475 in Standby was woken by another pin or the wrong edge, or not at once by a flag left set" \
 			"starts before the edge and after: $idle $held; $(cat "$root/wkup.out")"
+	# hal9001's: an edge from a pin already high when EXTICR names its port.
+	cases=$((cases + 1))
+	[ "$(tr -d '\r' < "$root/wkup.out" | grep -c '^edge 00000020$')" = 4 ] ||
+		fail "an L475's EXTI missed the falling edge of a pin high before its port was chosen" "$(cat "$root/wkup.out")"
 	cases=$((cases + 1))
 	said=$(tr -d '\r' < "$root/wkup.out" | grep -E '^(start|sr1|cr3|led|button|done|ran on) ' | sed 's/ 0*\([0-9a-f]\)/ \1/' | tr '\n' ' ')
 	[ "$said" = "start 0 sr1 0 cr3 8000 led 0 button 0 start 1 sr1 102 cr3 8402 led 1 button 0 start 2 sr1 102 cr3 8402 led 1 button 0 start 3 sr1 102 cr3 8402 led 1 button 1 done 3 " ] ||
@@ -2321,6 +2325,8 @@ open(sys.argv[2], "wb").write(d + b"\xff" * (4 * 1024 * 1024 - len(d)))' "$c6" "
 			done
 		} | XDG_RUNTIME_DIR=$root/run-lora timeout 60 "$hull" exec s3mp -- console > /dev/null 2>&1
 		said=$(XDG_RUNTIME_DIR=$root/run-lora timeout 100 python3 -I "$(cd "$(dirname "$0")" && pwd)/board/mp_pin.py" "$hull" s3mp "$root/s3mp.out" 2>&1)
+		# Pin 47, whose registers are the second of each pair.
+		high=$(XDG_RUNTIME_DIR=$root/run-lora timeout 100 python3 -I "$(cd "$(dirname "$0")" && pwd)/board/mp_pin.py" "$hull" s3mp "$root/s3mp.out" 47 2>&1)
 		slept=$(XDG_RUNTIME_DIR=$root/run-lora timeout 300 python3 -I "$(cd "$(dirname "$0")" && pwd)/board/mp_sleep.py" "$hull" s3mp ext1 2>&1)
 		bus=$(XDG_RUNTIME_DIR=$root/run-lora timeout 160 python3 -I "$(cd "$(dirname "$0")" && pwd)/board/mp_bus.py" "$hull" s3mp radio watchdog 2>&1)
 		sar=$(XDG_RUNTIME_DIR=$root/run-lora timeout 250 python3 -I "$(cd "$(dirname "$0")" && pwd)/board/mp_sar.py" "$hull" s3mp s3 2>&1)
@@ -2339,6 +2345,8 @@ open(sys.argv[2], "wb").write(d + b"\xff" * (4 * 1024 * 1024 - len(d)))' "$c6" "
 		tr -d '\r' < "$root/s3mp.out" | grep -aqx 'read 32776 0' ||
 			fail "an S3's ADC did not read what hull drove its input with" "$pins $(tail -5 "$root/s3mp.out")"
 		printf '%s\n' "$said" | grep -qx 'pin 1 0 1, interrupts 2' || fail "an S3's pin is pressed, read and interrupts" "$said"
+		cases=$((cases + 1))
+		printf '%s\n' "$high" | grep -qx 'pin 1 0 1, interrupts 2' || fail "an S3's pin past 31 is pressed, read and interrupts" "$high"
 		printf '%s\n' "$bus" | grep -qxF 'i2c found []' || fail "an S3's I2C controller does not scan an empty bus" "$bus"
 		printf '%s\n' "$bus" | grep -qx 'radio is 1424' || fail "an S3 does not read its SX1262 by DMA" "$bus"
 		printf '%s\n' "$bus" | grep -qx 'address is 0x2414' ||

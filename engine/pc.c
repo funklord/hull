@@ -6776,6 +6776,7 @@ static hull_status drive_pin(hull_machine *m, const char *pin, const char *level
 	char          command[200];
 	char         *end = NULL;
 	unsigned long number = pin != NULL ? strtoul(pin, &end, 10) : 99u;
+	unsigned      last;
 	const char   *wrong;
 
 	/* An MT7628's pads, GPIO0 to GPIO46, the SoC's own; `pin N` alone
@@ -6875,10 +6876,13 @@ static hull_status drive_pin(hull_machine *m, const char *pin, const char *level
 	                   strcmp(b->chip, "esp8266") != 0))
 		return fail(error, HULL_ERR_UNSUPPORTED, "`pin` is an ESP32's, C3's, C6's or S3's, an ESP8266's, "
 		            "a B-L475E-IOT01A's or an MT7628's");
-	if (pin == NULL || level == NULL || end == pin || *end != '\0' || number > 39u ||
+	last = strcmp(b->chip, "esp32s3") == 0 ? 48u : strcmp(b->chip, "esp32") == 0 ? 39u : 31u;
+	if (pin == NULL || level == NULL || end == pin || *end != '\0' || number > last ||
 	    (strcmp(level, "0") != 0 && strcmp(level, "1") != 0 && strcmp(level, "off") != 0))
-		return fail(error, HULL_ERR_RUNTIME, "`pin N 0`, `pin N 1`, or `pin N off` for nothing "
-		            "driving it; N from 0 to 39");
+		return fail(error, HULL_ERR_RUNTIME, last == 48u ?
+		            "`pin N 0`, `pin N 1`, or `pin N off` for nothing driving it; N from 0 to 48" : last == 39u ?
+		            "`pin N 0`, `pin N 1`, or `pin N off` for nothing driving it; N from 0 to 39" :
+		            "`pin N 0`, `pin N 1`, or `pin N off` for nothing driving it; N from 0 to 31");
 	snprintf(command, sizeof command, "{\"execute\":\"qom-set\",\"arguments\":{\"path\":"
 	         "\"%s\",\"property\":\"drive\",\"value\":\"%lu=%s\"}}\n",
 	         strcmp(b->chip, "esp32") == 0 || strcmp(b->chip, "esp32s3") == 0 ? "/machine/soc/gpio" :

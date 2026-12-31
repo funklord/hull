@@ -10,6 +10,8 @@
  *   led N      LED2, PB14, as an input with no pull of its own: 1 while
  *              PWR_PUCR's, under APC, still holds it
  *   button N   PC13's IDR: 0 where it is still held down
+ *   edge N     EXTI's PR1 once PB5, high before SYSCFG_EXTICR2 named its
+ *              port, went low, the falling edge asked for: 20
  * then goes into Standby, saying `sleep N` first:
  *   start 0    PB14 and PB13 outputs driven high, PB14 held up by
  *              PWR_PUCRB and PC13 by PWR_PUCRC, PB13 by nothing; WKUP2
@@ -26,6 +28,11 @@
 #define USART_TDR  REG(0x40013828u)
 #define AHB2ENR    REG(0x4002104cu)
 #define APB1ENR1   REG(0x40021058u)
+#define APB2ENR    REG(0x40021060u)
+#define EXTICR2    REG(0x4001000cu)
+#define EXTI_IMR1  REG(0x40010400u)
+#define EXTI_FTSR1 REG(0x4001040cu)
+#define EXTI_PR1   REG(0x40010414u)
 #define PWR_CR1    REG(0x40007000u)
 #define PWR_CR3    REG(0x40007008u)
 #define PWR_CR4    REG(0x4000700cu)
@@ -36,6 +43,7 @@
 #define GPIOB      0x48000400u
 #define GPIOC      0x48000800u
 #define MODER(g)   REG((g) + 0x00u)
+#define PUPDR(g)   REG((g) + 0x0cu)
 #define IDR(g)     REG((g) + 0x10u)
 #define BSRR(g)    REG((g) + 0x18u)
 #define RTC_BKP0R  REG(0x40002850u)
@@ -86,6 +94,17 @@ int main(void)
 	MODER(GPIOC) &= ~(3u << 26);
 	say("led", IDR(GPIOB) >> 14 & 1u);
 	say("button", IDR(GPIOC) >> 13 & 1u);
+	MODER(GPIOB) &= ~(3u << 10);                     /* PB5: an input, pulled up */
+	PUPDR(GPIOB) = (PUPDR(GPIOB) & ~(3u << 10)) | 1u << 10;
+	APB2ENR |= 1u;                                   /* SYSCFG */
+	EXTICR2 = 1u << 4;                               /* line 5 from port B */
+	EXTI_FTSR1 |= 1u << 5;
+	EXTI_IMR1 |= 1u << 5;
+	EXTI_PR1 = 1u << 5;
+	PUPDR(GPIOB) = (PUPDR(GPIOB) & ~(3u << 10)) | 2u << 10;
+	say("edge", EXTI_PR1);
+	EXTI_IMR1 &= ~(1u << 5);
+	EXTI_PR1 = 1u << 5;
 	switch (start) {
 	case 0u:
 		BSRR(GPIOB) = 1u << 14 | 1u << 13;
