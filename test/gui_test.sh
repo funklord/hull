@@ -272,6 +272,18 @@ mkdir -p "$dir/settings/config"
 keys "$dir" "b'\\x18'" "b'\\r'" -- "$dir/settings.conf"
 has "$(tar tf "$dir/home/gui-export.ova" 2>&1)" '^gui-export\.ovf$' "Export Appliance wrote the .ova"
 has "$(tar tf "$dir/home/gui-export.ova" 2>&1)" '^gui-export-disk1\.vmdk$' "with the machine's disk"
+# Quitting (Ctrl+Q) while one is being written asks first: it would end
+# with the window, half done. The hull here takes its time over an export.
+printf '#!/bin/sh\n[ "$1" != export ] || exec sleep 30\nexec "%s" "$@"\n' "$hull" > "$dir/slow-hull"
+chmod +x "$dir/slow-hull"
+fast=$hull
+hull=$dir/slow-hull
+mv "$dir/home/gui-export.ova" "$dir/home/kept.ova"
+keys "$dir" "b'\\x18'" "b'\\r'" "b'\\x11'" -- "$dir/settings.conf"
+has "$out" 'Not finished: the export to gui-' "quitting during an export asks"
+mv "$dir/home/kept.ova" "$dir/home/gui-export.ova"
+hull=$fast
+rm -f "$dir/slow-hull"
 # Import, VirtualBox's Import Appliance, of that .ova: by the menu bar
 # (F10, Machine, the fourth item down: New, Play a Game, Add, Import),
 # Ctrl+I being Tab on a terminal; the path typed, its folder in ~/hull

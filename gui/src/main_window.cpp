@@ -1888,6 +1888,7 @@ void main_window::ask_import()
 
 	QProcess *import = new QProcess(this);
 
+	import->setProperty("work", QStringLiteral("the import of %1").arg(name));
 	import->setStandardInputFile(QProcess::nullDevice());
 	import->setProcessChannelMode(QProcess::MergedChannels);
 	connect(import, &QProcess::readyRead, this, [this, import]() {
@@ -1979,6 +1980,7 @@ void main_window::export_appliance()
 	if (!machine.name.isEmpty())
 		arguments << machine.name;
 	arguments << ova;
+	exporting->setProperty("work", QStringLiteral("the export to %1").arg(QFileInfo(ova).fileName()));
 	exporting->setStandardInputFile(QProcess::nullDevice());
 	exporting->setProcessChannelMode(QProcess::MergedChannels);
 	connect(exporting, &QProcess::readyRead, this, [this, exporting]() {
@@ -2190,6 +2192,7 @@ void main_window::clone_machine()
 
 	QProcess *copy = new QProcess(this);
 
+	copy->setProperty("work", QStringLiteral("the clone %1").arg(name));
 	copy->setStandardInputFile(QProcess::nullDevice());
 	copy->setProcessChannelMode(QProcess::MergedChannels);
 	connect(copy, &QProcess::finished, this, [this, copy, to, text](int code,
@@ -2541,6 +2544,7 @@ void main_window::save_state()
 	const QString id = rows[i].id;
 	QProcess     *saving = new QProcess(this);
 
+	saving->setProperty("work", QStringLiteral("the saved state of %1").arg(id));
 	saving->setStandardInputFile(QProcess::nullDevice());
 	saving->setProcessChannelMode(QProcess::MergedChannels);
 	connect(saving, &QProcess::finished, this, [this, saving, id](int code, QProcess::ExitStatus how) {
@@ -3379,6 +3383,20 @@ void main_window::closeEvent(QCloseEvent *event)
 	            .arg(running == 1 ? QString() : QStringLiteral("s"))
 	            .arg(running == 1 ? QStringLiteral("is") : QStringLiteral("are"))) !=
 	        QMessageBox::Yes) {
+		event->ignore();
+		return;
+	}
+	/* Those that write something, which ending with the window leaves half
+	 * written. */
+	QStringList writing;
+
+	for (const QProcess *process : findChildren<QProcess *>(Qt::FindDirectChildrenOnly))
+		if (process->state() != QProcess::NotRunning && process->property("work").isValid())
+			writing << process->property("work").toString();
+	if (!writing.isEmpty() &&
+	    QMessageBox::question(this, QStringLiteral("Quit"),
+	                          QStringLiteral("Not finished: %1. It ends with the window, half done. Quit?")
+	                              .arg(writing.join(QStringLiteral(", ")))) != QMessageBox::Yes) {
 		event->ignore();
 		return;
 	}
