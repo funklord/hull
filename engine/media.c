@@ -1182,6 +1182,8 @@ static int ext_directory(walk *w, const ext *e, uint64_t number, const char *rel
 			break;
 		if (entry != 0u && 8u + name_length <= length &&
 		    ext_name(bytes + at + 8, name_length, name, sizeof name) &&
+		    /* A line's path is what follows its spaces. */
+		    (name[0] != ' ' || relative[0] != '\0') &&
 		    (size_t)snprintf(next, sizeof next, "%s%s%s", relative, relative[0] != '\0' ? "/" : "",
 		                     name) < sizeof next &&
 		    ext_inode(w, e, entry, child) == 0) {

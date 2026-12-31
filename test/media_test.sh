@@ -414,6 +414,7 @@ given_back() { # CASE WHAT
 	check "$2 given back" "$?" 0 "$out"
 }
 given_back extents 'an extent tree of one node a level'
+given_back space 'a file whose name begins with a space'
 
 # A dump in several files whose names hold what media.conf says itself.
 python3 -I "$here/raw_disc.py" "$dir/disc.iso" "$dir/odd.bin" "$dir/odd.cue" split
