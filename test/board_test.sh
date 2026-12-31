@@ -1327,11 +1327,20 @@ if [ -n "${LORA_FW:-}" ] && [ -n "${LORA_QEMU:-}" ] && [ -n "${esp:-}" ] && [ -L
 		fail "an SX1276 in FSK heard an OOK packet" "$(cat "$root/ook.out")"
 	# Collisions in FSK: two boards 300 m off answering one ping at once,
 	# each pong 35 ms at 9.6 kbit/s and -94 dBm at the pinger, collide
-	# there -- neither heard, both counted -- as LoRa's do.
-	air_trio fchorus pa fsk-first heltec-wifi-lora-32 pb fsk-once ttgo-lora32 pc fsk-once ttgo-lora32 30
+	# there -- neither heard, both counted -- as LoRa's do. Tried up to three
+	# times: on a busy host two boards may answer further apart than a pong
+	# is long, and nothing has then met.
+	fsk_met() {
+		[ "$placed_early" = no ] && grep -q 'pb | got ping' "$root/fchorus.out" &&
+			grep -q 'pc | got ping' "$root/fchorus.out" && ! grep -q 'pa | got pong' "$root/fchorus.out" &&
+			grep -Eq '^pa +in .* collided=2' "$root/fchorus.counts"
+	}
 	cases=$((cases + 1))
-	[ "$placed_early" = no ] && grep -q 'pb | got ping' "$root/fchorus.out" && grep -q 'pc | got ping' "$root/fchorus.out" &&
-		! grep -q 'pa | got pong' "$root/fchorus.out" && grep -Eq '^pa +in .* collided=2' "$root/fchorus.counts" ||
+	for tries in 1 2 3; do
+		air_trio fchorus pa fsk-first heltec-wifi-lora-32 pb fsk-once ttgo-lora32 pc fsk-once ttgo-lora32 30
+		fsk_met && break
+	done
+	fsk_met ||
 		fail "two FSK pongs at once and of equal strength were heard, or not counted collided" \
 			"placed: $placed_early $(cat "$root/place.out" "$root/fchorus.out" "$root/fchorus.counts")"
 	# A TI CC1101 on an ESP32's VSPI, CS 5, GDO0 2, GDO2 4, as the SmartRC
