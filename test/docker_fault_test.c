@@ -396,6 +396,35 @@ static void layer_past_8_gib(void)
 	close(ends[1]);
 }
 
+/* A workload that wrote and deleted much: 40000 files of a lower layer
+ * deleted one by one, a list past a megabyte. */
+static void many_changes(void)
+{
+	const char     *upper = upper_named("many");
+	struct timespec from;
+	struct timespec to;
+	char            name[64];
+	long            code;
+
+	begin();
+	for (unsigned i = 0u; i < 40000u; i++) {
+		snprintf(name, sizeof name, "/deep/down/file%05u", i);
+		changed(name, 2);
+	}
+	changed("/deep", 0);
+	changed("/deep/down", 0);
+	entry("deep/", '5', 0755u, NULL);
+	entry("deep/down/", '5', 0755u, NULL);
+	clock_gettime(CLOCK_THREAD_CPUTIME_ID, &from);
+	code = keep(upper);
+	clock_gettime(CLOCK_THREAD_CPUTIME_ID, &to);
+	check("a container's long list of changes is taken", code == 0, logged);
+	check("the first deletion", whiteout(upper, "deep/down/file00000"), logged);
+	check("and the last", whiteout(upper, "deep/down/file39999"), logged);
+	snprintf(name, sizeof name, "%ld s", (long)(to.tv_sec - from.tv_sec));
+	check("in time that grows as the list does", to.tv_sec - from.tv_sec < 8, name);
+}
+
 int main(void)
 {
 	const char        *build = getenv("BUILD_DIR");
@@ -424,6 +453,7 @@ int main(void)
 	made_again();
 	size_in_pax();
 	layer_past_8_gib();
+	many_changes();
 	shutdown(listener, SHUT_RDWR);
 	pthread_join(daemon, NULL);
 	close(listener);

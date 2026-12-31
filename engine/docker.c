@@ -71,6 +71,7 @@
 
 #define API           "/v1.41"
 #define MAX_RESPONSE  (1u << 20)
+#define MAX_CHANGES   (256u << 20)   /* a container's list of changes: a line for each path */
 #define MAX_LAYERS    64u   /* the root's trees and its volumes' stacks, as layers */
 #define MAX_STACKS    8u    /* volumes of (layers ...) */
 #define MAX_PREFIX    16u   /* the components of a stack's guest path */
@@ -291,8 +292,9 @@ static long dechunk(char *body, size_t length)
 	}
 }
 
-/* The daemon's answer on `fd`, which it closes, as call() gives it. */
-static int read_answer(int fd, int *status, char **answer)
+/* The daemon's answer on `fd`, `limit` bytes of it at most, which it
+ * closes, as call() gives it. */
+static int read_answer_of(int fd, size_t limit, int *status, char **answer)
 {
 	text  reply = { 0 };
 	char  buffer[4096];
@@ -308,7 +310,7 @@ static int read_answer(int fd, int *status, char **answer)
 		if (n <= 0)
 			break;
 		add(&reply, buffer, (size_t)n);
-		if (reply.length > MAX_RESPONSE)
+		if (reply.length > limit)
 			reply.failed = 1;
 		if (reply.failed)
 			break;
@@ -334,11 +336,17 @@ static int read_answer(int fd, int *status, char **answer)
 	return 0;
 }
 
+static int read_answer(int fd, int *status, char **answer)
+{
+	return read_answer_of(fd, MAX_RESPONSE, status, answer);
+}
+
 /* One request, answered and closed. `status` is the HTTP status, and
  * `answer` the body, which the caller frees. Returns 0, or -1 when the
- * daemon could not be reached or answered with nonsense. */
-static int call(const char *method, const char *path, const char *body, int *status,
-                char **answer)
+ * daemon could not be reached or answered with nonsense, or with more than
+ * `limit` bytes. */
+static int call_of(const char *method, const char *path, const char *body, size_t limit,
+                   int *status, char **answer)
 {
 	int fd = dial();
 
@@ -350,9 +358,14 @@ static int call(const char *method, const char *path, const char *body, int *sta
 		close(fd);
 		return -1;
 	}
-	return read_answer(fd, status, answer);
+	return read_answer_of(fd, limit, status, answer);
 }
 
+static int call(const char *method, const char *path, const char *body, int *status,
+                char **answer)
+{
+	return call_of(method, path, body, MAX_RESPONSE, status, answer);
+}
 
 /* The string value of `"key":` in a flat JSON answer, copied to `out`. */
 static int json_string(const char *json, const char *key, char *out, size_t cap)
@@ -2480,7 +2493,7 @@ static void write_upper(hull_machine *m, long *code)
 		goto said;
 	}
 	snprintf(path, sizeof path, "/containers/%s/changes", m->id);
-	if (call("GET", path, NULL, &status, &answer) != 0 || status != 200) {
+	if (call_of("GET", path, NULL, MAX_CHANGES, &status, &answer) != 0 || status != 200) {
 		snprintf(detail, sizeof detail, "the daemon's list of changes: %s",
 		         status != 0 ? "refused" : "not read, or too long");
 		goto said;
@@ -2541,13 +2554,15 @@ static void write_upper(hull_machine *m, long *code)
 		int         dir;
 		int         target;
 		const char *relative;
-		size_t      under = 0u;
+		int         under = 0;
 
-		for (size_t j = 0u; j < i; j++) {
-			size_t length = strlen(gone[j]);
+		for (char *slash = strchr(gone[i] + 1, '/'); slash != NULL && !under;
+		     slash = strchr(slash + 1, '/')) {
+			char        above[4096];
+			const char *key = above;
 
-			if (strncmp(gone[i], gone[j], length) == 0 && gone[i][length] == '/')
-				under = 1u;
+			snprintf(above, sizeof above, "%.*s", (int)(slash - gone[i]), gone[i]);
+			under = bsearch(&key, gone, gone_count, sizeof *gone, path_order) != NULL;
 		}
 		if (under ||
 		    (target = upper_of(m, gone[i], 0, mounts, mount_count, kept, kept_count,
