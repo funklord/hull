@@ -3,8 +3,8 @@
 one, 40 MHz wide on channel 1, the second a station that scans for it, joins
 it and is given an address by its DHCP server. Usage: mp_air_ap.py HULL AP
 STATION, both up. Prints what the station said: "scan [CHANNEL]", then
-"joined True ADDRESS", and "echoed True" once the access point has answered
-it by UDP, a frame to one station, where DHCP's are to all; then of ESP-NOW,
+"joined True ADDRESS", and "echoed True" for each of eight the access point has
+answered by UDP, a frame to one station, where DHCP's are to all; then of ESP-NOW,
 by the access point's radio and the station's, "now True" each, told of its
 ACK, "heard TEXT" each, and "nobody 1 1 1" for one to a MAC nobody has, sent,
 told of and failed. Every wait ends."""
@@ -77,12 +77,12 @@ ap.wait(rb"\ndefined\n", 20, "exec('def back():\\n try:\\n  s.sendto(*s.recvfrom
         "print('defined')")
 sta.wait(rb"\ndefined\n", 20, "exec('def heard():\\n try:\\n  return s.recv(64) == b\"hull\"\\n except OSError: return False'); "
          "print('defined')")
-for _ in range(5):
+# More than one: the station's driver agrees on a block ack with the first,
+# and what follows is held for order by the access point's.
+for _ in range(8):
 	sta.wait(rb"\nsent\n", 20, "x = s.sendto(b'hull', ('192.168.4.1', 7)); print('sent')")
 	ap.wait(rb"\nback \w+\n", 20, "print('back', back())")
 	sta.wait(rb"\nechoed \w+\n", 20, "print('echoed', heard())")
-	if b"\nechoed True" in sta.said.replace(b"\r", b""):
-		break
 # ESP-NOW, a frame to a MAC with no network: each to the other, told of its
 # ACK, and the access point's to nobody, told there was none.
 macs = []

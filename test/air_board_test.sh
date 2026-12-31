@@ -388,10 +388,12 @@ wide_ap() {
 		fail "an $2's access point, 40 MHz wide, was not heard on its primary channel and joined" "$said
 $(grep -a 'esp32_wifi' "$dir/$1.out" | tail -5)"
 	# What it sends to one station goes by another of the MAC's queues than
-	# its beacons and its DHCP server's broadcasts.
+	# its beacons and its DHCP server's broadcasts. Six of eight, since the
+	# station sleeps between and a loaded host lets 3 s pass at times; an
+	# ESP32's answered the first and then none before the seventh.
 	cases=$((cases + 1))
-	printf '%s\n' "$said" | grep -qx 'echoed True' ||
-		fail "an $2's access point's answer to one station did not come" "$said"
+	[ "$(printf '%s\n' "$said" | grep -cx 'echoed True')" -ge 6 ] ||
+		fail "an $2's access point's answers to one station did not come" "$said"
 	# ESP-NOW each way, told of its ACK, and to a MAC nobody has, told of none.
 	cases=$((cases + 1))
 	[ "$(printf '%s\n' "$said" | grep -cx 'now True')" -eq 2 ] && printf '%s\n' "$said" | grep -qx "heard b'from the point'" &&

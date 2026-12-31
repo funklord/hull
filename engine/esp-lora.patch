@@ -15492,10 +15492,10 @@ index 0000000..ed03cfe
 +};
 diff --git a/hw/misc/esp32_wifi.c b/hw/misc/esp32_wifi.c
 new file mode 100644
-index 0000000..b50096f
+index 0000000..cc52383
 --- /dev/null
 +++ b/hw/misc/esp32_wifi.c
-@@ -0,0 +1,520 @@
+@@ -0,0 +1,526 @@
 +#include "qemu/osdep.h"
 +#include "qemu/log.h"
 +#include "qemu/error-report.h"
@@ -15758,6 +15758,12 @@ index 0000000..b50096f
 +        case A_WIFI_DMA_OUT_STATUS:
 +            r=1;
 +            break;           
++        case A_WIFI_MAYBE_TIMESTAMP:
++            /* The clock a frame received is stamped by, which the driver's
++             * hal_now() reads: at 0, a frame held back for one missing
++             * before it never reached the 300 ms it is held for. */
++            r = qemu_clock_get_us(QEMU_CLOCK_VIRTUAL);
++            break;
 +    }
 +#if DEBUG
 +    printf("esp32_wifi_read  %20s(0x%04lx)= 0x%08x\n",get_reg_name(addr),(unsigned long) addr,r);
