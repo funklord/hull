@@ -8,6 +8,7 @@ import random
 import socket
 import sys
 import threading
+import time
 
 address, udp, tcp = sys.argv[1], int(sys.argv[2]), int(sys.argv[3])
 line = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
@@ -25,11 +26,20 @@ threading.Thread(target=lambda: (peer.sendall(data), peer.shutdown(socket.SHUT_W
 back = b""
 while piece := peer.recv(4096):
 	back += piece
-peer = socket.create_connection((address, tcp), 5)
-peer.settimeout(5)
-peer.sendall(b"again")
-print("tcp", back == data and peer.recv(99) == b"again")
-peer.close()
+# The firmware has one TCP socket: until it has closed it and listens again,
+# a connection is reset, as nothing listens there.
+again = b""
+until = time.monotonic() + 10
+while not again and time.monotonic() < until:
+	try:
+		peer = socket.create_connection((address, tcp), 5)
+		peer.settimeout(5)
+		peer.sendall(b"again")
+		again = peer.recv(99)
+		peer.close()
+	except (ConnectionResetError, ConnectionRefusedError, BrokenPipeError):
+		time.sleep(0.1)
+print("tcp", back == data and again == b"again")
 
 here = socket.socket()
 here.bind(("127.0.0.1", 0))
