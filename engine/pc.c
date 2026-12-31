@@ -1059,8 +1059,10 @@ static uint8_t esp_mac_crc(const uint8_t mac[6])
  * the other way round, the ROM's CRC-8 of it at 80. A C3's are qemu's
  * ESPEfuseBlocks, 336 bytes: BLK0's six words, then BLK1, whose first 48
  * bits are the MAC the same way round, no CRC; and the chip revision v0.3
- * and efuse block version 1.3 qemu sets where it is given no file, which
- * ESP-IDF 5 requires of a C3. A C6's and an S3's are the same with neither.
+ * qemu sets where it is given no file, which ESP-IDF 5 requires of a C3. A
+ * C6's and an S3's are the same without. No efuse block version: from 1.1 it
+ * says that the factory calibrated the ADC and the thermometer, whose zeros
+ * ESP-IDF then takes for measured, each reading some 960 steps short.
  * Given (efuse FILE) they are the file's, with only what a chip leaves its
  * factory with put in where the file has zeros. Under (mutable direct) the
  * file is used itself, so what the firmware burns stays burned; else a copy
@@ -1099,15 +1101,13 @@ static int esp_efuse(hull_machine *m, const board *b)
 		if (efuse[mac_at + i] != 0u)
 			memset(mac, 0, sizeof mac);          /* the file has one: it stays */
 	if (esp_riscv_wifi(b) || strcmp(b->chip, "esp32s3") == 0) {
-		uint32_t revision = 3u << 24 | 3u << 18;   /* BLK_VERSION_MINOR, WAFER_VER_MINOR_LO */
+		uint32_t revision = 3u << 18;   /* WAFER_VER_MINOR_LO */
 
 		for (unsigned i = 0u; i < 6u; i++)
 			efuse[24u + i] |= mac[5u - i];
-		if (strcmp(b->chip, "esp32c3") == 0 && efuse[64] == 0u && memcmp(efuse + 36u, "\0\0\0", 4u) == 0) {
+		if (strcmp(b->chip, "esp32c3") == 0 && efuse[64] == 0u && memcmp(efuse + 36u, "\0\0\0", 4u) == 0)
 			for (unsigned i = 0u; i < 4u; i++)
 				efuse[36u + i] = (uint8_t)(revision >> (8u * i));
-			efuse[64] = 1u;                      /* BLK_VERSION_MAJOR */
-		}
 	} else if ((mac[0] | mac[1] | mac[2] | mac[3] | mac[4] | mac[5]) != 0u) {
 		for (unsigned i = 0u; i < 6u; i++)
 			efuse[4u + i] = mac[5u - i];

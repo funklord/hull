@@ -2657,7 +2657,7 @@ open(sys.argv[2], "wb").write(d + b"\xff" * (4 * 1024 * 1024 - len(d)))' "$c3" "
 		printf '(machine (backend pc) (hostname "c3") (source "image:./c3.fw") (network nat) (tuning (pc (machine esp32-c3-devkitm-1) (nic wifi) (icount 3))))\n' \
 			> "$root/c3.conf"
 		(cd "$root" && XDG_RUNTIME_DIR=$root/run-lora HULL_ESP_LORA_QEMU=$LORA_QEMU \
-			exec timeout -k 2 120 "$hull" run -f "$root/c3.conf" > "$root/c3.out" 2>&1) &
+			exec timeout -k 2 600 "$hull" run -f "$root/c3.conf" > "$root/c3.out" 2>&1) &
 		runner=$!
 		tries=0
 		until grep -aq 'MicroPython v' "$root/c3.out" 2> /dev/null || [ "$tries" -ge 120 ]; do
@@ -2669,6 +2669,9 @@ open(sys.argv[2], "wb").write(d + b"\xff" * (4 * 1024 * 1024 - len(d)))' "$c3" "
 		pins=$(XDG_RUNTIME_DIR=$root/run-lora timeout 100 python3 -I "$(cd "$(dirname "$0")" && pwd)/board/mp_pin.py" "$hull" c3 "$root/c3.out" 2>&1)
 		cases=$((cases + 1))
 		printf '%s\n' "$pins" | grep -qx 'pin 1 0 1, interrupts 2' || fail "a C3's pin is pressed, read and interrupts" "$pins"
+		# With a WiFi, whose analog block lies over the ADC's bus.
+		sar=$(XDG_RUNTIME_DIR=$root/run-lora timeout 250 python3 -I "$(cd "$(dirname "$0")" && pwd)/board/mp_sar.py" "$hull" c3 c3 2>&1)
+		sar_offsets "C3 with a WiFi" "$sar"
 		XDG_RUNTIME_DIR=$root/run-lora timeout 30 "$hull" stop c3 > /dev/null 2>&1
 		wait "$runner"
 		cases=$((cases + 1))

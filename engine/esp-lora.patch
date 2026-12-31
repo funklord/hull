@@ -19689,10 +19689,10 @@ index 0000000..7c220b2
 +#endif
 diff --git a/hw/misc/esp32c3_ana.c b/hw/misc/esp32c3_ana.c
 new file mode 100644
-index 0000000..162a310
+index 0000000..2b0e36f
 --- /dev/null
 +++ b/hw/misc/esp32c3_ana.c
-@@ -0,0 +1,84 @@
+@@ -0,0 +1,94 @@
 +#include "qemu/osdep.h"
 +#include "qemu/log.h"
 +#include "qemu/error-report.h"
@@ -19711,6 +19711,13 @@ index 0000000..162a310
 +{
 +    Esp32C3AnaState *s = ESP32C3_ANA(opaque);
 +    uint32_t r = s->mem[addr/4];
++
++    /* Block 69h's registers as written, the ADC's codes and the thermometer's
++     * range; every other block's read as all ones, as the PHY library waits
++     * for (esp32s3_wifi.c has the same). */
++    if (addr <= 0x04 && s->blocks && (r & 0xff) == 0x69) {
++        return (r & ~(0xffu << 16 | BIT(24) | BIT(25))) | (uint32_t)s->blocks[0x69][(r >> 8) & 15] << 16;
++    }
 +    switch(addr) {    
 +        case 0x00:
 +        case 0x48:
@@ -19739,6 +19746,9 @@ index 0000000..162a310
 +
 +    if(DEBUG) printf("esp32c3_ana_write 0x%04lx= 0x%08lx\n",(unsigned long) addr, (unsigned long) value);
 +
++    if (addr <= 0x04 && s->blocks && (value & BIT(24))) {
++        s->blocks[value & 0xff][(value >> 8) & 15] = value >> 16;
++    }
 +    if(addr == 0x150) {
 +        esp32_wifi_tuned((value & 0x0FF00000) >> 0x14);
 +    }
@@ -33928,7 +33938,7 @@ index f0ddccb..3741ab7 100644
      select UNIMP
  
 diff --git a/hw/riscv/esp32c3.c b/hw/riscv/esp32c3.c
-index f3a824c..b3cc785 100644
+index f3a824c..558eac2 100644
 --- a/hw/riscv/esp32c3.c
 +++ b/hw/riscv/esp32c3.c
 @@ -8,6 +8,7 @@
@@ -34167,7 +34177,7 @@ index f3a824c..b3cc785 100644
      /* SHA realization */
      {
          ms->sha.parent.gdma = ESP_GDMA(&ms->gdma);
-@@ -659,6 +792,65 @@ static void esp32c3_machine_init(MachineState *machine)
+@@ -659,6 +792,66 @@ static void esp32c3_machine_init(MachineState *machine)
      memory_region_add_subregion_overlap(sys_mem, DR_REG_TWAI_BASE, twai_mr, 0);
      sysbus_connect_irq(SYS_BUS_DEVICE(&ms->twai), 0,
                         qdev_get_gpio_in(DEVICE(&ms->intmatrix), ETS_TWAI_INTR_SOURCE));
@@ -34190,6 +34200,7 @@ index f3a824c..b3cc785 100644
 +        ESP_SARADC(saradc)->ana_sar = ESP32C6_I2C_ANA_MST(ana)->regs[0x69];
 +        ESP_SARADC(saradc)->tsens_range = &ESP32C6_I2C_ANA_MST(ana)->regs[0x69][6];
 +        ESP_SARADC(saradc)->tsens_here = true;
++        ms->ana.blocks = ESP32C6_I2C_ANA_MST(ana)->regs;
 +
 +        object_property_add_child(OBJECT(machine), "saradc", OBJECT(saradc));
 +        sysbus_realize_and_unref(SYS_BUS_DEVICE(saradc), &error_fatal);
@@ -40207,10 +40218,10 @@ index 0000000..ca526a1
 +bool esp32_wifi_air_ours(const uint8_t *nic);
 diff --git a/include/hw/misc/esp32c3_ana.h b/include/hw/misc/esp32c3_ana.h
 new file mode 100644
-index 0000000..6d2282b
+index 0000000..f7978b0
 --- /dev/null
 +++ b/include/hw/misc/esp32c3_ana.h
-@@ -0,0 +1,16 @@
+@@ -0,0 +1,17 @@
 +#pragma once
 +
 +#include "hw/hw.h"
@@ -40224,6 +40235,7 @@ index 0000000..6d2282b
 +    SysBusDevice parent_obj;
 +    MemoryRegion iomem;
 +    uint32_t mem[1024];
++    uint8_t (*blocks)[16];      /* hull's: where the bus's blocks are kept, by the board */
 +} Esp32C3AnaState;
 +
 +
