@@ -228,6 +228,10 @@ cat > "$root/b/asuser.conf" <<'EOF'
 (build (base "dir:./base") (steps (step (name "as") (run "probe uid") (user "4321"))))
 EOF
 expect 0 '^uid=4321$' "$hull" build -f "$root/b/asuser.conf" app/asuser
+# One too long to be read is refused, and not left out, which would be root.
+long=$(printf '%0200d' 0 | tr 0 u)
+sed "s/4321/$long/" "$root/b/asuser.conf" > "$root/b/longuser.conf"
+expect 1 'step as: its user is longer than 127 bytes' "$hull" build -f "$root/b/longuser.conf" app/longuser
 cat > "$root/b/stamp.conf" <<'EOF'
 (build (base "dir:./base") (steps (step (name "pure") (run "probe write /pure"))
                                   (step (name "stamped") (run "probe stamp /stamp"))))
@@ -483,6 +487,11 @@ expect 0 '^uid=4321$' "$hull" run -f "$root/ld/user.conf"
 expect 0 '\(stop_signal "SIGQUIT"\)' "$hull" plan --resolved -f "$root/ld/user.conf"
 printf '(machine (backend chroot) (source "loaded/user") (user "4400"))\n' > "$root/ld/mine.conf"
 expect 0 '^uid=4400$' "$hull" run -f "$root/ld/mine.conf"
+# However long: one left out would be root.
+python3 -I "$(dirname "$0")/oci_archive.py" user "$root/ld/longuser.tar" "$probe" "$long"
+expect 0 '^loaded/longuser sha256:' "$hull" load "$root/ld/longuser.tar" loaded/longuser
+sed 's/user"/longuser"/' "$root/ld/user.conf" > "$root/ld/longuser.conf"
+expect 0 "\\(user \"?$long\"?\\)" "$hull" plan --resolved -f "$root/ld/longuser.conf"
 printf 'nothing' > "$root/ld/short"
 expect 1 'not a tar' "$hull" load "$root/ld/short"
 gzip -c "$root/ld/layout.tar" > "$root/ld/layout.tar.gz"

@@ -6,7 +6,7 @@
     oci_archive.py oci OUT FILE      an OCI layout's, under an index of two
                                      platforms, this host's among them
     oci_archive.py user OUT FILE     docker's, FILE a program its config runs
-                                     as `uid`, with USER 4321
+                                     as `uid`, with USER 4321, or the fourth argument
 
 Written here rather than by docker, which `make check` does not need.
 """
@@ -39,7 +39,7 @@ def main():
 	layer = layer.getvalue()
 	runtime = {'Cmd': ['/greeting'], 'Env': ['SAVED=1'], 'WorkingDir': '/'}
 	if form == 'user':
-		runtime.update({'Cmd': ['/greeting', 'uid'], 'User': '4321', 'StopSignal': 'SIGQUIT'})
+		runtime.update({'Cmd': ['/greeting', 'uid'], 'User': sys.argv[4] if len(sys.argv) > 4 else '4321', 'StopSignal': 'SIGQUIT'})
 	config = json.dumps({
 		'architecture': 'amd64', 'os': 'linux',
 		'config': runtime,

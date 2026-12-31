@@ -720,13 +720,13 @@ static int runtime_defaults(const char *file, const char *name, const hull_spec 
 		/* As docker runs it, where the machine says nothing of its own. */
 		if (!hull_sexpr_is(&doc, &user, "root") && !hull_sexpr_is(&doc, &user, "0") &&
 		    !hull_sexpr_is(&doc, &user, "0:0") && !has_user) {
-			char text[160];
-
-			if (user.content_length < sizeof text - 20u) {
-				snprintf(text, sizeof text, " (user \"%.*s\")", (int)user.content_length,
-				         (const char *)doc.data + user.content);
-				add_text(&at_end, text);
+			/* Whatever its length: one left out would run as root. */
+			add_text(&at_end, " (user ");
+			if (add_quoted(&at_end, doc.data + user.content, user.content_length) != 0) {
+				fprintf(stderr, "%s: its image's user is not one a file can name\n", file);
+				return -1;
 			}
+			add_text(&at_end, ")");
 		}
 	}
 	if (into_env.length > 0u &&
@@ -6390,6 +6390,11 @@ next_pass:
 					add_text(&conf, " (user ");
 					add_quoted(&conf, (const uint8_t *)step_user, strlen(step_user));
 					add_text(&conf, ")");
+				} else if (hull_spec_find(&spec, &step, "user", &entry)) {
+					/* Left out, the step would run as root. */
+					snprintf(why, sizeof why, "step %s: its user is longer than %zu bytes", name,
+					         sizeof step_user - 1u);
+					ok = 0;
 				}
 				if (strcmp(build_arch, host_arch()) != 0) {
 					add_text(&conf, " (arch ");
