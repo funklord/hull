@@ -403,6 +403,18 @@ else
 	printf 'media: ext not measured: mke2fs is not installed\n'
 fi
 
+# A dump in several files whose names hold what media.conf says itself.
+python3 -I "$here/raw_disc.py" "$dir/disc.iso" "$dir/odd.bin" "$dir/odd.cue" split
+mv "$dir/odd.bin" "$dir/odd (track 01) (part 1).bin"
+mv "$dir/odd.bin.2" "$dir/odd (sparse true).bin"
+sed -i 's/"odd.bin"/"odd (track 01) (part 1).bin"/; s/"odd.bin.2"/"odd (sparse true).bin"/' "$dir/odd.cue"
+media import "$dir/odd.cue" "$dir/odd"
+check 'a dump whose parts are named (track 01) and (sparse true) imported' "$got" 0 "$out"
+media verify "$dir/odd"
+check 'and verifies' "$got" 0 "$out"
+media export "$dir/odd" "$dir/odd.out"
+check 'and exports' "$got" 0 "$out"
+
 printf 'media: %d cases, %d failed\n' "$cases" "$failures"
 rm -rf "$dir"
 [ "$failures" -eq 0 ]

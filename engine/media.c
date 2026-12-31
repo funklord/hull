@@ -1624,6 +1624,10 @@ static int read_conf(const char *dir, uint64_t *bytes, char sha[65], unsigned *u
 	if (got <= 0)
 		return -1;
 	text[got] = '\0';
+	/* A raw dump's entry comes last, and in it are its files' names, which
+	 * may hold any of the words looked for here. */
+	if ((at = strstr(text, "(raw ")) != NULL)
+		text[at - text] = '\0';
 	if ((at = strstr(text, "(bytes ")) == NULL || sscanf(at, "(bytes %" SCNu64 ")", bytes) != 1)
 		return -1;
 	sha[0] = regions[0] = '\0';
@@ -2391,6 +2395,8 @@ static int read_raw(const char *dir, raw_disc *disc)
 	int         fd;
 	ssize_t     got;
 	const char *at;
+	const char *rest;   /* past the entries read: a name is not looked in */
+	int         used;
 
 	snprintf(path, sizeof path, "%s/media.conf", dir);
 	if ((fd = open(path, O_RDONLY | O_CLOEXEC)) < 0)
@@ -2406,16 +2412,20 @@ static int read_raw(const char *dir, raw_disc *disc)
 	if (sscanf(at, "(raw (bytes %" SCNu64 ") (sha256 \"%64[0-9a-f]\") (sectors %" SCNu64 "))",
 	           &disc->bytes, disc->sha, &disc->data_sectors) != 3)
 		return -1;
-	for (at = strstr(text, "(part "); at != NULL; at = strstr(at + 1, "(part ")) {
+	rest = at + 1;
+	for (at = strstr(rest, "(part "); at != NULL; at = strstr(rest, "(part ")) {
 		raw_part *part = &disc->parts[disc->part_count];
 
+		used = 0;
 		if (disc->part_count == MAX_TRACKS ||
-		    sscanf(at, "(part \"%255[^\"]\" %" SCNu64 ")", part->name, &part->bytes) != 2 ||
+		    sscanf(at, "(part \"%255[^\"]\" %" SCNu64 ")%n", part->name, &part->bytes, &used) != 2 ||
+		    used == 0 ||
 		    !plain_path(part->name) || strchr(part->name, '/') != NULL)
 			return -1;
 		disc->part_count++;
+		rest = at + used;
 	}
-	for (at = strstr(text, "(track "); at != NULL; at = strstr(at + 1, "(track ")) {
+	for (at = strstr(rest, "(track "); at != NULL; at = strstr(at + 1, "(track ")) {
 		raw_track *t = &disc->tracks[disc->count];
 		char       file[64];
 
