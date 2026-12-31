@@ -1522,6 +1522,7 @@ static int describe_disk(walk *w, const char *dir, char *detail, size_t cap)
 	 * billions of entries. */
 	if (read_table(w, first) == 0u)
 		return 0;
+	memset(parts, 0, sizeof parts);   /* the disk described before this one's */
 	count = describe_table(w, parts, &gpt, code);
 	if (count == 0u || count > (gpt ? 16u : 4u))
 		return 0;

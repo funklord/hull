@@ -267,6 +267,41 @@ static int take(const char *image, const char *before, const char *from, const c
 	return status;
 }
 
+/* A disk of 1 MiB, one partition from sector 64: in a GPT and named
+ * SECRET, or in a DOS table, which has no names. */
+static int put_table(const char *path, int gpt)
+{
+	static uint8_t disk[1u << 20];
+	uint8_t       *entry = disk + (gpt ? 1024u : 446u);
+	FILE          *f;
+	int            result;
+
+	memset(disk, 0, sizeof disk);
+	disk[510] = 0x55u;
+	disk[511] = 0xaau;
+	if (gpt) {
+		disk[446 + 4] = 0xeeu;
+		disk[446 + 8] = 1u;
+		memcpy(disk + 512, "EFI PART", 8u);
+		disk[512 + 72] = 2u;    /* its entries' sector, their number and size */
+		disk[512 + 80] = 4u;
+		disk[512 + 84] = 128u;
+		entry[0]  = 1u;
+		entry[32] = 64u;
+		entry[40] = 255u;
+		for (unsigned i = 0u; i < 6u; i++)
+			entry[56u + 2u * i] = (uint8_t)"SECRET"[i];
+	} else {
+		entry[4]  = 0x83u;
+		entry[8]  = 64u;
+		entry[12] = 192u;
+	}
+	if ((f = fopen(path, "we")) == NULL)
+		return -1;
+	result = fwrite(disk, 1u, sizeof disk, f) == sizeof disk ? 0 : -1;
+	return fclose(f) == 0 ? result : -1;
+}
+
 int main(void)
 {
 	const char       *build = getenv("BUILD_DIR");
@@ -362,6 +397,22 @@ int main(void)
 		      conf_has("d", "(sha256 \""), detail);
 		check("and gives the disk", gives("d", second, detail, sizeof detail) == 0, detail);
 	}
+
+	/* Two disks described by one process, as an NBD server's takings are:
+	 * the second's description holds nothing of the first's. */
+	for (int gpt = 1; gpt >= 0; gpt--) {
+		char image[4400];
+
+		snprintf(image, sizeof image, "%s/table%d.img", root, gpt);
+		snprintf(path, sizeof path, "%s/table%d", root, gpt);
+		check("a small partitioned disk imported", put_table(image, gpt) == 0 &&
+		      hull_media_import(image, path, &report, detail, sizeof detail) == 0, detail);
+	}
+	check("a GPT partition's name is in its description",
+	      run("grep -q SECRET '%s/table1/disk.conf'", root) == 0, NULL);
+	check("and in no description of the disk after it",
+	      run("grep -q '(label dos)' '%s/table0/disk.conf' && ! grep -q SECRET '%s/table0/disk.conf'",
+	          root, root) == 0, NULL);
 
 	printf("take: %d cases, %d failed\n", cases, failures);
 	if (failures == 0)
