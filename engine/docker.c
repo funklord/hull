@@ -2081,6 +2081,22 @@ static int tar_data(tar_in *t, unsigned long long n, uint8_t *out, size_t cap)
 	return 0;
 }
 
+/* The directory `name` in `dir` opened, and its owner let in where its mode
+ * keeps them out, as one of mode 0555 does: the mode it is to have the
+ * export gives, and upper_modes sets last. The descriptor, or -1. */
+static int upper_open(int dir, const char *name)
+{
+	int         fd = openat(dir, name, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+	struct stat there;
+
+	if (fd < 0 && errno == EACCES && fstatat(dir, name, &there, AT_SYMLINK_NOFOLLOW) == 0 &&
+	    S_ISDIR(there.st_mode) && fchmodat(dir, name, (there.st_mode & 07777) | 0700, 0) == 0)
+		fd = openat(dir, name, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+	if (fd >= 0 && fstat(fd, &there) == 0 && (there.st_mode & 0700) != 0700)
+		(void)!fchmod(fd, (there.st_mode & 07777) | 0700);
+	return fd;
+}
+
 /* A path of the container's, "/a/b", its parent opened beneath the upper,
  * each directory on the way made where missing and never a link followed,
  * the leaf's name into `leaf`. The parent's descriptor, or -1. */
@@ -2106,9 +2122,9 @@ static int upper_parent(int upper, const char *path, char *leaf, size_t cap)
 			close(dir);
 			return -1;
 		}
-		next = openat(dir, at, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+		next = upper_open(dir, at);
 		if (next < 0 && errno == ENOENT && mkdirat(dir, at, 0755) == 0)
-			next = openat(dir, at, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+			next = upper_open(dir, at);
 		if (next < 0) {
 			/* A whiteout or a file where the container has a directory:
 			 * the container's directory wins, as the upper's would. */
@@ -2116,7 +2132,7 @@ static int upper_parent(int upper, const char *path, char *leaf, size_t cap)
 
 			if (fstatat(dir, at, &there, AT_SYMLINK_NOFOLLOW) == 0 && !S_ISDIR(there.st_mode) &&
 			    unlinkat(dir, at, 0) == 0 && mkdirat(dir, at, 0755) == 0)
-				next = openat(dir, at, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+				next = upper_open(dir, at);
 		}
 		close(dir);
 		if (next < 0)
@@ -2140,7 +2156,7 @@ static void upper_clear(int dir, const char *leaf)
 	if (fstatat(dir, leaf, &there, AT_SYMLINK_NOFOLLOW) != 0)
 		return;
 	if (S_ISDIR(there.st_mode)) {
-		int            inner = openat(dir, leaf, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+		int            inner = upper_open(dir, leaf);
 		DIR           *list = inner >= 0 ? fdopendir(inner) : NULL;
 		struct dirent *found;
 
@@ -2205,10 +2221,65 @@ static int not_written(const char *path, int added, char *const *mounts, size_t 
 	return 1;
 }
 
+/* The modes of the directories an upper was given, set once nothing more is
+ * written in them: a workload's may let nobody write, its owner neither. */
+typedef struct upper_modes {
+	struct {
+		int      upper;
+		unsigned mode;
+		char    *path;
+	}     *dir;
+	size_t count;
+} upper_modes;
+
+static int upper_mode(upper_modes *modes, int upper, const char *path, unsigned mode)
+{
+	if ((modes->count & 255u) == 0u) {
+		void *grown = realloc(modes->dir, (modes->count + 256u) * sizeof *modes->dir);
+
+		if (grown == NULL)
+			return -1;
+		modes->dir = grown;
+	}
+	if ((modes->dir[modes->count].path = strdup(path)) == NULL)
+		return -1;
+	modes->dir[modes->count].upper = upper;
+	modes->dir[modes->count].mode  = mode;
+	modes->count++;
+	return 0;
+}
+
+/* Each set, what is beneath one before it, as the export has them in the
+ * other order: 0, or -1 with errno where one could not be. */
+static int upper_modes_set(upper_modes *modes)
+{
+	int failed = 0;
+
+	while (modes->count > 0u) {
+		char        leaf[256];
+		struct stat there;
+		int         dir;
+
+		modes->count--;
+		dir = upper_parent(modes->dir[modes->count].upper, modes->dir[modes->count].path, leaf,
+		                   sizeof leaf);
+		if (dir < 0 || fstatat(dir, leaf, &there, AT_SYMLINK_NOFOLLOW) != 0 ||
+		    !S_ISDIR(there.st_mode) || fchmodat(dir, leaf, modes->dir[modes->count].mode, 0) != 0)
+			failed = errno != 0 ? errno : EIO;
+		if (dir >= 0)
+			close(dir);
+		free(modes->dir[modes->count].path);
+	}
+	free(modes->dir);
+	modes->dir = NULL;
+	errno = failed;
+	return failed != 0 ? -1 : 0;
+}
+
 /* One entry of the export, `path` the container's, put in the upper as
  * the container has it, the user's. 0; 1 where it is a kind the upper
  * does not take; -1. */
-static int upper_put(int upper, const char *path, char type, unsigned mode,
+static int upper_put(int upper, upper_modes *modes, const char *path, char type, unsigned mode,
                      unsigned long long mtime, const char *link, tar_in *t,
                      unsigned long long size)
 {
@@ -2224,7 +2295,8 @@ static int upper_put(int upper, const char *path, char type, unsigned mode,
 		if (fstatat(dir, leaf, &there, AT_SYMLINK_NOFOLLOW) == 0 && !S_ISDIR(there.st_mode))
 			upper_clear(dir, leaf);
 		if ((mkdirat(dir, leaf, 0700) != 0 && errno != EEXIST) ||
-		    fchmodat(dir, leaf, mode & 07777, 0) != 0)
+		    fchmodat(dir, leaf, (mode & 07777) | 0700, 0) != 0 ||
+		    ((mode & 0700) != 0700 && upper_mode(modes, upper, path, mode & 07777) != 0))
 			result = -1;
 	} else {
 		upper_clear(dir, leaf);
@@ -2330,6 +2402,7 @@ static void write_upper(hull_machine *m, long *code)
 	size_t       gone_count = 0u;
 	unsigned     dropped = 0u;
 	unsigned     untold = 0u;
+	upper_modes  modes = { 0 };
 	int          status = 0;
 	int          fd = -1;
 	size_t       n = 0u;
@@ -2566,7 +2639,7 @@ static void write_upper(hull_machine *m, long *code)
 		if (found_kept != NULL &&
 		    (target = upper_of(m, full, (*found_kept)[strlen(*found_kept) + 1u] == 'A', mounts,
 		                       mount_count, kept, kept_count, &relative)) >= 0) {
-			put = upper_put(target, relative, type == '\0' ? '0' : type,
+			put = upper_put(target, &modes, relative, type == '\0' ? '0' : type,
 			                (unsigned)tar_number(t.block + 100, 8u), tar_number(t.block + 136, 12u),
 			                link, &t, type == '5' ? 0u : size);
 			if (put < 0) {
@@ -2605,6 +2678,8 @@ static void write_upper(hull_machine *m, long *code)
 	}
 
 said:
+	if (upper_modes_set(&modes) != 0 && detail[0] == '\0')
+		snprintf(detail, sizeof detail, "a directory's mode: %s", strerror(errno));
 	if (detail[0] != '\0') {
 		char said[600];
 		int  length = snprintf(said, sizeof said, "hull: upper: %s\n", detail);

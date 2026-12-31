@@ -251,6 +251,54 @@ static void loaded_once(void)
 	check("its connection closed once", closed_twice == 0u, detail);
 }
 
+/* A directory its owner may not write, as Go's module cache makes them,
+ * new with a file in it, and one an earlier container left. */
+static void directories_read_only(void)
+{
+	const char *upper = upper_named("readonly");
+	char        path[2 * PATH_MAX];
+	struct stat there;
+	long        code;
+
+	begin();
+	changed("/mod", 1);
+	changed("/mod/file", 1);
+	changed("/mod/old", 1);
+	changed("/other", 1);
+	entry("mod/", '5', 0555u, NULL);
+	entry("mod/file", '0', 0444u, "module");
+	entry("mod/old", '0', 0444u, "old");
+	entry("other", '0', 0644u, "other");
+	code = keep(upper);
+	check("an upper with a read-only directory is kept", code == 0, logged);
+	check("with the file in it", holds(upper, "mod/file", "module"), logged);
+	check("and what comes after it", holds(upper, "other", "other"), logged);
+	snprintf(path, sizeof path, "%s/mod", upper);
+	check("the directory read-only still", stat(path, &there) == 0 &&
+	      (there.st_mode & 07777u) == 0555u, logged);
+
+	/* The next container, on that upper: a file in it changed, one gone. */
+	begin();
+	changed("/mod", 0);
+	changed("/mod/file", 0);
+	changed("/mod/old", 2);
+	entry("mod/", '5', 0555u, NULL);
+	entry("mod/file", '0', 0444u, "changed");
+	code = keep(upper);
+	check("a second container's writes there are kept", code == 0, logged);
+	check("its file changed", holds(upper, "mod/file", "changed"), logged);
+	check("its other file deleted", whiteout(upper, "mod/old"), logged);
+	check("the directory read-only after it", stat(path, &there) == 0 &&
+	      (there.st_mode & 07777u) == 0555u, logged);
+
+	/* And a third's, which deletes the directory whole. */
+	begin();
+	changed("/mod", 2);
+	code = keep(upper);
+	check("the read-only directory deleted", code == 0 && whiteout(upper, "mod"), logged);
+	chmod(path, 0755);
+}
+
 int main(void)
 {
 	const char        *build = getenv("BUILD_DIR");
@@ -275,6 +323,7 @@ int main(void)
 	hull_engine_docker(&test_host);
 	names_escaped();
 	loaded_once();
+	directories_read_only();
 	shutdown(listener, SHUT_RDWR);
 	pthread_join(daemon, NULL);
 	close(listener);
