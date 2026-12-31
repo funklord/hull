@@ -59,7 +59,7 @@ for tool in /usr/bin/btmgmt /usr/bin/l2test /usr/bin/hcitool /usr/bin/script; do
 done
 
 # The machines' shell: btmgmt under a terminal, its carriage returns gone.
-bt='bt() { timeout 15 script -qc \"btmgmt $*\" /dev/null < /dev/null | tr -d '"'\\\\r'"'; };'
+bt='bt() { timeout 90 script -qc \"btmgmt $*\" /dev/null < /dev/null | tr -d '"'\\\\r'"'; };'
 # The advertiser's data, its complete local name: hull-ble.
 name=090968756c6c2d626c65
 
@@ -71,14 +71,21 @@ machine() { # NAME AIR X SCRIPT
 		"$1" "$2" "$3" "$bt $4" > "$dir/$1.conf"
 }
 
+# A machine stays until the test makes /tmp/end in it: a step on a busy host
+# takes many times what it does on an idle one, so each waits for the one
+# before, and only a hang meets a limit.
+until_told='until [ -e /tmp/end ]; do sleep 0.5; done'
+tell() { # MACHINE WORD
+	timeout 60 "$hull" exec "$1" -- touch "/tmp/$2" > /dev/null 2>&1
+}
 # Not connectable, so the kernel advertises from a random address of its own.
-machine adv "$scan_air" 0 "bt power on; bt add-adv -d $name 1; sleep 50"
-# Finds once where it was put, says so, and finds again 8 s later.
-machine scan "$scan_air" 5 "bt power on; sleep 3; echo first; bt find -l; echo between; sleep 8; echo second; bt find -l; echo done"
+machine adv "$scan_air" 0 "bt power on; bt add-adv -d $name 1; echo advertising; $until_told"
+# Told to, finds where it was put, says so, and told again finds once more.
+machine scan "$scan_air" 5 "bt power on; echo up; until [ -e /tmp/first ]; do sleep 0.5; done; echo first; bt find -l; echo between; until [ -e /tmp/second ]; do sleep 0.5; done; echo second; bt find -l; echo done; $until_told"
 # Connectable, and listening on LE PSM 128; its links each second.
-machine per "$link_air" 0 "bt power on; bt add-adv -c -d $name 1; timeout 55 l2test -r -V le_public -P 0x0080 > /tmp/l2.out 2>&1 & for i in \$(seq 1 55); do sleep 1; echo t=\$i links=\$(hcitool con | grep -c LE); done; tail -3 /tmp/l2.out"
+machine per "$link_air" 0 "bt power on; bt add-adv -c -d $name 1; echo advertising; timeout 900 l2test -r -V le_public -P 0x0080 > /tmp/l2.out 2>&1 & i=0; until [ -e /tmp/end ]; do i=\$((i + 1)); sleep 1; echo t=\$i links=\$(hcitool con | grep -c LE); done; tail -3 /tmp/l2.out"
 # Finds the peripheral, connects and sends 40 bytes each 200 ms.
-machine cen "$link_air" 5 "bt power on; a=\$(bt find -l | awk '/dev_found/ { print \$3; exit }'); echo peer=\$a; timeout 40 l2test -s -V le_public -P 0x0080 -b 40 -D 200 \$a > /tmp/l2.out 2>&1 & for i in \$(seq 1 40); do sleep 1; echo t=\$i links=\$(hcitool con | grep -c LE); done; grep -c 'Send failed' /tmp/l2.out | sed 's/^/failed=/'"
+machine cen "$link_air" 5 "bt power on; echo up; until [ -e /tmp/first ]; do sleep 0.5; done; for i in 1 2 3 4 5; do a=\$(bt find -l | awk '/dev_found/ { print \$3; exit }'); [ -z \$a ] || break; done; echo peer=\$a; timeout 900 l2test -s -V le_public -P 0x0080 -b 40 -D 200 \$a > /tmp/l2.out 2>&1 & i=0; until [ -e /tmp/end ]; do i=\$((i + 1)); sleep 1; echo t=\$i links=\$(hcitool con | grep -c LE); done; grep -c 'Send failed' /tmp/l2.out | sed 's/^/failed=/'"
 
 # `hull air` until the machine is on the air, ten seconds at most.
 place() { # AIR MACHINE X Y
@@ -100,15 +107,31 @@ wait_for() { # FILE PATTERN SECONDS
 }
 
 for m in adv scan per cen; do
-	(cd / && timeout -k 2 80 "$hull" run -f "$dir/$m.conf" > "$dir/$m.out" 2>&1) &
+	(cd / && timeout -k 2 900 "$hull" run -f "$dir/$m.conf" > "$dir/$m.out" 2>&1) &
 	eval "pid_$m=\$!"
 done
 placed=yes
+wait_for "$dir/adv.out" '^advertising' 300 && wait_for "$dir/scan.out" '^up' 300 && tell scan first
+wait_for "$dir/per.out" '^advertising' 300 && wait_for "$dir/cen.out" '^up' 300 && tell cen first
 # The scanner 60 m off once its first find is done.
-wait_for "$dir/scan.out" '^between' 40 && place "$scan_air" scan 60 0 && placed="$placed far"
-# The central 80 m off, walked there in 2 s, once its link has carried 5 s.
-wait_for "$dir/cen.out" '^t=[0-9]* links=1' 40 && sleep 5 &&
+wait_for "$dir/scan.out" '^between' 120 && place "$scan_air" scan 60 0 && placed="$placed far"
+sleep 2
+tell scan second
+# The central 80 m off, walked there in 2 s, once its link has carried 5 s;
+# its supervision timeout, some seconds, ends the link on both sides.
+wait_for "$dir/cen.out" '^t=[0-9]* links=1' 300 && sleep 5 &&
 	"$hull" air "$link_air" move cen 80 0 2 > "$dir/move.out" 2>&1 && placed="$placed walked"
+for m in cen per; do
+	tries=0
+	until sed -n '/^t=[0-9]* links=1$/,$p' "$dir/$m.out" | grep -q '^t=[0-9]* links=0$' || [ "$tries" -ge 120 ]; do
+		tries=$((tries + 1))
+		sleep 0.5
+	done
+done
+wait_for "$dir/scan.out" '^done' 120
+for m in adv scan cen per; do
+	tell $m end
+done
 wait $pid_adv
 wait $pid_scan
 wait $pid_per
