@@ -328,7 +328,7 @@ cases=$((cases + 1))
 # Compose's variables: the environment over .env, the forms it has, $$ a
 # dollar; env_file, environment winning; and a block unread is said.
 mkdir -p "$dir/vars"
-printf 'TAG=9\nexport MODE="fast"\n# a comment\nDEEP=down\n' > "$dir/vars/.env"
+printf 'TAG=1\nTAG=9\nexport MODE="fast"\n# a comment\nDEEP=down\n' > "$dir/vars/.env"
 printf 'FROMFILE=1\nMODE=lost\n' > "$dir/vars/site.env"
 cat > "$dir/vars/compose.yaml" <<'COMPOSE'
 services:
@@ -509,6 +509,12 @@ cases=$((cases + 1))
 printf '%s\n' "$out" | grep -q "host ip left: it is on the machine's own address: 127.0.0.1" &&
 	printf '%s\n' "$out" | grep -q 'port not translated: 1-200' ||
 	fail "a port's ip or an overlong range was not said" "$out"
+# A comment after a value is none of it, and a # within one or in quotes is.
+mkdir -p "$dir/values"
+printf 'A=plain # said\nB="in # it" # said\nC=in#it\nD= # none\nE="one" two\n' > "$dir/values/said.env"
+printf 'services:\n  web:\n    image: a\n    cpus: 2.0\n    env_file: said.env\n' > "$dir/values/said.yaml"
+expect 0 '\(env \(A "plain"\) \(B "in # it"\) \(C "in#it"\) \(D ""\) \(E "\\"one\\" two"\)\)' "$hull" import "$dir/values/said.yaml"
+expect 0 '\(cpus 2\)' "$hull" import "$dir/values/said.yaml"
 # A value of an env_file and of .env, however long, and the name after it.
 mkdir -p "$dir/values"
 many=$(printf 'k%.0s' $(seq 1500))

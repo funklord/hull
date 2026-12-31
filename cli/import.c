@@ -2775,6 +2775,24 @@ static int env_line(char *line, char **name, char **value)
 	*eq = '\0';
 	*name = trim(text);
 	*value = trim(eq + 1);
+	/* A comment after it, which only a space or a closed quote begins. */
+	{
+		char  quote = (*value)[0];
+		char *end   = quote == '"' || quote == '\'' ? strchr(*value + 1, quote) : NULL;
+		char *after = end != NULL ? end + 1 : *value;
+
+		if (end != NULL && after[strspn(after, " \t")] == '#') {
+			*after = '\0';
+		} else if (end == NULL && *after == '#') {
+			*after = '\0';
+		} else if (end == NULL) {
+			for (; *after != '\0'; after++)
+				if ((*after == ' ' || *after == '\t') && after[1 + strspn(after + 1, " \t")] == '#') {
+					*after = '\0';
+					break;
+				}
+		}
+	}
 	n = strlen(*value);
 	if (n >= 2u && ((*value)[0] == '"' || (*value)[0] == '\'') && (*value)[n - 1u] == (*value)[0]) {
 		(*value)[n - 1u] = '\0';
@@ -2816,9 +2834,10 @@ static const char *compose_variable(const char *name)
 
 	if (value != NULL)
 		return value;
-	for (unsigned i = 0u; i < dotenv_count; i++)
-		if (strcmp(dotenv_name[i], name) == 0)
-			return dotenv_value[i];
+	/* Of a name given twice the last, as compose has it. */
+	for (unsigned i = dotenv_count; i > 0u; i--)
+		if (strcmp(dotenv_name[i - 1u], name) == 0)
+			return dotenv_value[i - 1u];
 	return NULL;
 }
 
@@ -3669,12 +3688,15 @@ static void compose_memory(svc *s, const char *text)
 		snprintf(s->memory, sizeof s->memory, "%lu%c", n, unit);
 }
 
-/* A cpus: value, whole, or noted. */
+/* A cpus: value, whole, which "2.0" is too, or noted. */
 static void compose_cpus(svc *s, const char *text)
 {
-	if (text[0] != '\0' && strspn(text, "0123456789") == strlen(text) &&
+	size_t      whole = strspn(text, "0123456789");
+	const char *rest  = text + whole;
+
+	if (whole > 0u && (*rest == '\0' || (*rest == '.' && rest[1 + strspn(rest + 1, "0")] == '\0')) &&
 	    strtol(text, NULL, 10) > 0)
-		snprintf(s->cpus, sizeof s->cpus, "%s", text);
+		snprintf(s->cpus, sizeof s->cpus, "%.*s", (int)whole, text);
 	else
 		svc_note(s, "cpus of a fraction not translated", text);
 }
