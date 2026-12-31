@@ -717,6 +717,9 @@ static int cmdline_value(const char *key, char *out, size_t cap)
  * going on, this boot's agent with it. A boot that finds no image there
  * goes on as a new one, and says so.
  */
+static void arm_keyboard(void);
+static int  sleeps;   /* hull.swap=1: the machine may sleep */
+
 static int swap_device(char *node, size_t node_cap, char *number, size_t number_cap)
 {
 	DIR           *block = opendir("/sys/class/block");
@@ -768,6 +771,8 @@ static void hibernation(void)
 		say("swap", "no disk of serial hull-swap");
 		return;
 	}
+	sleeps = 1;
+	arm_keyboard();
 	/* Naming the resume device restores an image there at once: from
 	 * here on, where one is, this boot is the one that went to sleep. */
 	if ((f = fopen("/sys/power/resume", "w")) != NULL) {
@@ -779,6 +784,82 @@ static void hibernation(void)
 		say("resume", "no image to resume from: a new boot");
 	if (swapon(node, 0) != 0)
 		say("swap", strerror(errno));
+}
+
+/* A machine that may sleep says it is awake twice a second, its host
+ * knowing it asleep to idle by the silence: `(alive)` where that is due,
+ * and the milliseconds until it next is. */
+static int alive(void)
+{
+	static uint64_t next;
+	struct timespec t;
+	uint64_t        now;
+
+	clock_gettime(CLOCK_MONOTONIC, &t);
+	now = (uint64_t)t.tv_sec * 1000u + (uint64_t)t.tv_nsec / 1000000u;
+	if (now >= next) {
+		next = now + 500u;
+		send_simple("(5:alive");
+	}
+	return (int)(next - now);
+}
+
+/* Whether the host is there after all, 3 s at most: Linux's virtio console
+ * calls its host gone as the machine goes to sleep, and until qemu has
+ * said otherwise after it, a read giving the end of the file meanwhile,
+ * though nothing happened to it. */
+static int host_back(void)
+{
+	for (unsigned tries = 0u; tries < 300u; tries++) {
+		struct pollfd   fd = { host.fd, POLLIN, 0 };
+		struct timespec pause = { 0, 10000000L };
+
+		if (poll(&fd, 1u, 0) >= 0 && (fd.revents & (POLLHUP | POLLERR | POLLNVAL)) == 0)
+			return 1;
+		nanosleep(&pause, NULL);
+	}
+	return 0;
+}
+
+/* What the host sent, read without waiting for it: a poll calls the port
+ * readable while the host is called gone, and with the host back before
+ * the read, a read that waits does so for the host's next word -- the
+ * agent silent, and the end of the workload unsaid, until a stop. */
+static hull_wire_status fill_awake(void)
+{
+	int              flags = fcntl(host.fd, F_GETFL);
+	hull_wire_status status;
+
+	fcntl(host.fd, F_SETFL, flags | O_NONBLOCK);
+	status = hull_wire_fill(&host);
+	fcntl(host.fd, F_SETFL, flags);
+	if (status == HULL_WIRE_CLOSED && host_back()) {
+		say("the host was called gone over a sleep, and is not", NULL);
+		return HULL_WIRE_WAIT;
+	}
+	return status;
+}
+
+/* The keyboard's interrupt armed to wake the guest from s2idle, which Linux
+ * does by itself only where that is its default sleep: what the engine
+ * wakes it by, at its clock's alarm and for `hull wake`. */
+static void arm_keyboard(void)
+{
+	DIR           *d = opendir("/sys/bus/serio/devices");
+	struct dirent *e;
+
+	while (d != NULL && (e = readdir(d)) != NULL) {
+		char  path[400];
+		FILE *f;
+
+		snprintf(path, sizeof path, "/sys/bus/serio/devices/%s/power/wakeup", e->d_name);
+		if (e->d_name[0] != '.' && (f = fopen(path, "w")) != NULL) {
+			fputs("enabled\n", f);
+			fclose(f);
+		}
+	}
+	if (d != NULL)
+		closedir(d);
 }
 
 /* Whether the kernel's command line has hull.passt=1. */
@@ -4173,6 +4254,12 @@ int main(int argc, char **argv)
 		} else {
 			timeout = until_kill();
 		}
+		if (sleeps && connected && workload() != NULL) {
+			int due = alive();
+
+			if (timeout < 0 || due < timeout)
+				timeout = due;
+		}
 		/* The 802.15.4 radio's two: wpan0's frames, and the air's. */
 		if (hull_wpan_monitor_fd() >= 0) {
 			owner[n] = NULL;
@@ -4263,7 +4350,7 @@ int main(int argc, char **argv)
 		} else if (connected && fds[0].revents != 0) {
 			hull_sexpr_doc body;
 
-			wire_status = hull_wire_fill(&host);
+			wire_status = sleeps ? fill_awake() : hull_wire_fill(&host);
 			/* Read no further once a message has dropped the host. */
 			while (connected && wire_status == HULL_WIRE_OK &&
 			       (wire_status = hull_wire_next(&host, &body)) == HULL_WIRE_OK)

@@ -1200,6 +1200,14 @@ static int erased_file(const char *path, long size)
 	return 0;
 }
 
+/* A q35 on SeaBIOS, which leaves its chipset as reset as it wakes from S3
+ * (engine/wake.asl): without that table its guest sleeps once, and then can
+ * neither sleep nor power off. OVMF puts the chipset back itself. */
+static int sleeps_once(const hull_machine *m)
+{
+	return m->machine_type != NULL && strcmp(m->machine_type, "q35") == 0 && m->firmware == NULL && !m->secure;
+}
+
 /*
  * The firmware's variables and the TPM's state for this run, the machine's
  * identity as its disk is, (state DIR) holding them across runs: a run
@@ -1291,7 +1299,7 @@ static int prepare_state(hull_machine *m)
 	/* A screen by VNC has its D-Bus display's monitor here too. */
 	/* And the sound captures of an (audio ...) machine. */
 	if (!m->secure && !m->arm64 && !m->tpm && !s51 && !is_esp(b) && !m->vnc && !m->local && !m->box &&
-	    !m->audio_wanted)
+	    !m->audio_wanted && !sleeps_once(m))
 		return 0;
 	if (m->cache[0] == '\0' && make_cache(m) != NULL) {
 		snprintf(m->why, sizeof m->why, "the cache directory for the machine's state cannot be made\n");
@@ -1310,6 +1318,10 @@ static int prepare_state(hull_machine *m)
 	}
 	snprintf(m->run_state, sizeof m->run_state, "%s", template);
 	m->run_state_made = 1;
+	if (sleeps_once(m) && hull_access_wake_table(run_file(m, "wake.aml")) != 0) {
+		snprintf(m->why, sizeof m->why, "the machine's ACPI table could not be written: %s\n", strerror(errno));
+		return -1;
+	}
 	/* s51 reads Intel hex only from a file named .ihx, .hex or .ihex, and
 	 * from any other name loads nothing and says nothing: the firmware is
 	 * linked into the run directory by a name it reads. */
@@ -1470,6 +1482,7 @@ static void release_state(hull_machine *m)
 	unlink(run_file(m, "flash.bin"));
 	unlink(run_file(m, "nand.bin"));
 	unlink(run_file(m, "efuse.bin"));
+	unlink(run_file(m, "wake.aml"));
 	unlink(run_file(m, "wifi.txt"));
 	unlink(run_file(m, "display.qmp"));
 	/* 86Box's, where it ran from the run's directory: its settings, its
@@ -4195,6 +4208,11 @@ static void exec_pc(const hull_machine *m)
 		argv[n++] = "-device";
 		argv[n++] = m->machine_type != NULL && strcmp(m->machine_type, "q35") == 0 ?
 		            "tpm-crb,tpmdev=tpm0" : "tpm-tis,tpmdev=tpm0";
+	}
+	if (sleeps_once(m)) {
+		argv[n++] = "-acpitable";
+		if ((argv[n++] = option("file=", run_file(m, "wake.aml"))) == NULL)
+			return;
 	}
 	/* Its threads named too, "CPU 0/KVM" and the rest: a machine that
 	 * has stopped shows from /proc, as the user and touching nothing,

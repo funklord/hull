@@ -20,6 +20,7 @@
 #include <unistd.h>
 
 #include "access.h"
+#include "wake_aml.h"
 
 #define SECRET_MAX 65536u  /* a secret's value, at most: the frontend's limit */
 
@@ -335,6 +336,17 @@ int hull_access_root(const hull_sexpr_doc *doc, const char *field, char *hash, s
 			return 1;
 		}
 	return 0;
+}
+
+int hull_access_wake_table(const char *path)
+{
+	int fd = open(path, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0600);
+	int good;
+
+	if (fd < 0)
+		return -1;
+	good = write(fd, hull_wake_aml, sizeof hull_wake_aml) == (ssize_t)sizeof hull_wake_aml;
+	return close(fd) == 0 && good ? 0 : -1;
 }
 
 long hull_access_rtc_alarm(int (*cmos)(void *context, unsigned reg), void *context)

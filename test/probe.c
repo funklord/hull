@@ -1899,10 +1899,18 @@ int main(int argc, char **argv)
 			int             ok;
 			long long       asleep;
 
+			/* The last one cleared first: a hibernation's falls while
+			 * the machine is off, and Linux, never told of it, says
+			 * EBUSY to another. */
 			if (f != NULL) {
-				fprintf(f, "+%s\n", argv[i + 2]);
+				fputs("0\n", f);
 				fclose(f);
+				f = fopen("/sys/class/rtc/rtc0/wakealarm", "w");
 			}
+			if (f == NULL || fprintf(f, "+%s\n", argv[i + 2]) < 0 || fflush(f) != 0)
+				printf("alarm=%s\n", strerror(errno));
+			if (f != NULL)
+				fclose(f);
 			clock_gettime(CLOCK_BOOTTIME, &boot[0]);
 			clock_gettime(CLOCK_MONOTONIC, &mono[0]);
 			fd = open("/sys/power/state", O_WRONLY | O_CLOEXEC);

@@ -371,6 +371,9 @@ struct hull_machine {
 	int              halting;      /* a stop asked: the guest's power-off is the end */
 	time_t           alarm;        /* (wake rtc): its clock's alarm, host time; 0 none */
 	time_t           looked;       /* when the reader last asked qemu whether it is off */
+	unsigned         silent;       /* (sleep true): seconds its agent has said nothing; under `lock` */
+	time_t           idle_alarm;   /* its clock's alarm, once it is asleep to idle; 0 none */
+	int              spoken;       /* its agent has said something since qemu last started, or its port opened */
 	pthread_cond_t   power_changed;
 	pthread_mutex_t  monitor_lock; /* one QMP command at a time: the loop's and the reader's */
 	int              code;
@@ -3940,6 +3943,7 @@ static pid_t spawn(hull_machine *m, const char *kernel, const char *modules_dir,
 	char        display_chardev[4300];
 	char        audiodev[48];
 	char        swap[9000];
+	char        wake[9000];
 	char        netdev[64];
 	char        root[9000];
 	char        modules[9000];
@@ -4057,6 +4061,23 @@ static pid_t spawn(hull_machine *m, const char *kernel, const char *modules_dir,
 	            m->s390x ? "s390-ccw-virtio" : m->ppc64le ? "pseries" :
 	            m->micro ? (m->wake_rtc ? MICROVM_RTC_OPTIONS : MICROVM_OPTIONS) :
 	            m->iommu && !m->emu ? "q35,kernel-irqchip=split" : "q35";
+	/* What SeaBIOS leaves undone as a q35 wakes from S3 (engine/wake.asl);
+	 * without it a guest sleeps once, and then can neither sleep nor power
+	 * off. */
+	if (m->sleep) {
+		char image[4300];
+		char path[8700];
+
+		snprintf(image, sizeof image, "%s/wake.aml", m->dir);
+		if (hull_access_wake_table(image) != 0) {
+			host->log(m->core, 4, "the guest will not sleep twice: its ACPI table could not be written");
+		} else {
+			escaped(path, sizeof path, image);
+			snprintf(wake, sizeof wake, "file=%s", path);
+			argv[n++] = "-acpitable";
+			argv[n++] = wake;
+		}
+	}
 	if (m->hal9001) {
 		unsigned uarts = m->line_count + (m->transport == 3 ? 1u : 0u);
 
@@ -4438,7 +4459,8 @@ static pid_t spawn(hull_machine *m, const char *kernel, const char *modules_dir,
 		argv[n++] = agent_chardev;
 		argv[n++] = "-device";
 		argv[n++] = m->transport == 3 ? "isa-serial,chardev=agent" :
-		                                "virtserialport,chardev=agent,name=hull.agent";
+		            m->sleep ? "virtserialport,chardev=agent,name=hull.agent,id=agent" :
+		                       "virtserialport,chardev=agent,name=hull.agent";
 	}
 	if (m->screen) {
 		argv[n++] = "-device";
@@ -5527,6 +5549,9 @@ static void watch_power(hull_machine *m);
 
 static int resume_hibernated(hull_machine *m)
 {
+	char line[4096];
+
+	m->spoken = 0;
 	if (m->wake_lan || m->wake_rtc) {
 		if (!power_wait(m))
 			return 0;
@@ -5534,10 +5559,16 @@ static int resume_hibernated(hull_machine *m)
 		if (!relaunch(m))
 			return 0;
 		watch_power(m);
+		monitor_say(m, "{\"execute\":\"query-status\"}\n", line, sizeof line);
 		host->on_state(m->core, m, "running");
 		return 1;
 	}
-	return relaunch(m);
+	if (!relaunch(m))
+		return 0;
+	watch_power(m);
+	/* Asked now, qemu tells of the agent's port as it opens. */
+	monitor_say(m, "{\"execute\":\"query-status\"}\n", line, sizeof line);
+	return 1;
 }
 
 static int power_cycle(hull_machine *m)
@@ -5621,7 +5652,7 @@ static void watch_power(hull_machine *m)
 {
 	struct timeval second = { 1, 0 };
 
-	if ((m->wake_lan || m->wake_rtc) && m->wire.fd >= 0)
+	if ((m->wake_lan || m->wake_rtc || m->sleep) && m->wire.fd >= 0)
 		setsockopt(m->wire.fd, SOL_SOCKET, SO_RCVTIMEO, &second, sizeof second);
 }
 
@@ -5637,6 +5668,84 @@ static int powered_off(hull_machine *m)
 	m->looked = now;
 	return monitor_say(m, "{\"execute\":\"query-status\"}\n", line, sizeof line) == 1 &&
 	       strstr(line, "\"shutdown\"") != NULL;
+}
+
+/*
+ * Asleep to idle, s2idle (`freeze`): a guest halted by its own kernel, its
+ * processes frozen and its interrupts masked but those armed to wake it.
+ * qemu knows of none of it -- to it the guest runs -- and two things a
+ * laptop does are missing: the clock's alarm raises no ACPI event, which is
+ * what Linux waits for from it, and there is no lid. What is there is a
+ * keyboard, whose interrupt the agent has the guest armed for: a tap of
+ * the left Shift wakes it, and means nothing to one awake. The agent, a
+ * process as any, says `(alive)` twice a second in a machine that may
+ * sleep, so its silence tells a sleep; the vcpus do not, whose guest halts
+ * some five times a second asleep and ten awake.
+ */
+#define IDLE_SECONDS     3u    /* of the agent's silence: asleep */
+#define STARTING_SECONDS 60u   /* the same, of one not heard since its qemu started */
+
+static int tap_shift(hull_machine *m)
+{
+	char line[4096];
+
+	return monitor_say(m, "{\"execute\":\"send-key\",\"arguments\":{\"keys\":"
+	                   "[{\"type\":\"qcode\",\"data\":\"shift\"}]}}\n", line, sizeof line);
+}
+
+/* A machine that may sleep, its agent silent for one second more, or
+ * `heard`: woken as its clock's alarm falls, once it is asleep to idle. */
+static void watch_idle(hull_machine *m, int heard)
+{
+	char     line[4096];
+	time_t   now = time(NULL);
+	unsigned silent;
+
+	if (!m->sleep || m->monitor < 0)
+		return;
+	pthread_mutex_lock(&m->lock);
+	silent = m->silent = heard ? 0u : m->silent + 1u;
+	pthread_mutex_unlock(&m->lock);
+	if (silent < IDLE_SECONDS) {
+		m->idle_alarm = 0;
+		m->spoken |= heard;
+		return;
+	}
+	/* Read again every few seconds: a guest on its way to sleep may be
+	 * writing its alarm as it is read, half of it the last one's. */
+	if (silent % IDLE_SECONDS == 0u) {
+		int said = monitor_say(m, "{\"execute\":\"query-status\"}\n", line, sizeof line);
+		int ram  = said == 1 && strstr(line, "\"suspended\"") != NULL;
+
+		/* Silent too while it starts again from its disk, its firmware
+		 * and kernel then reading the clock's ports themselves: only a
+		 * guest in S3, or one heard since, is asleep for certain, or
+		 * one as long silent as no start takes. */
+		if (said != 1 || (!ram && strstr(line, "\"running\"") == NULL) ||
+		    (!ram && !m->spoken && silent < STARTING_SECONDS))
+			return;
+		/* In S3 qemu knows, and its clock wakes it itself. The silence
+		 * counts from its end, or a guest just waking would be taken
+		 * for one asleep to idle, and the alarm of its last sleep for
+		 * its next one's. */
+		if (ram) {
+			pthread_mutex_lock(&m->lock);
+			m->silent = 0u;
+			pthread_mutex_unlock(&m->lock);
+			return;
+		}
+		m->idle_alarm = rtc_alarm(m);
+		/* Passed while this was being found out: the guest turns an
+		 * alarm off as it hears it, and this one is still on. */
+		if (m->idle_alarm - now > 86400 - 60)
+			m->idle_alarm = now;
+	}
+	/* Again while it sleeps on, as the alarm is read again. */
+	if (m->idle_alarm != 0 && now >= m->idle_alarm) {
+		m->idle_alarm = 0;
+		if (tap_shift(m) == 1)
+			host->log(m->core, 6, "a machine asleep to idle is woken by its clock's alarm");
+	}
 }
 
 static void *read_agent(void *arg)
@@ -5658,6 +5767,7 @@ boot:
 		/* Off with no bye: qemu, held by -no-shutdown, keeps the port
 		 * open. A sleeping machine's guest may have hibernated. */
 		if (status == HULL_WIRE_WAIT) {
+			watch_idle(m, 0);
 			if (!powered_off(m))
 				continue;
 			if (m->sleep && !m->exited && hibernated(m) && resume_hibernated(m))
@@ -5671,6 +5781,7 @@ boot:
 			continue;
 		if (status != HULL_WIRE_OK)
 			break;
+		watch_idle(m, 1);
 		if (hull_msg_find(&body, "ch", &value) && hull_msg_long(&body, &value, &number) &&
 		    number != 0) {
 			int taken = 0;
@@ -5921,7 +6032,7 @@ static void remove_hosted(const char *dir)
 static void remove_files(const char *dir)
 {
 	static const char *const files[] = { "initrd", "console.log", "qemu.log", "passt.log",
-	                                     "root.img", "swap.img", "agent.sock",
+	                                     "root.img", "swap.img", "wake.aml", "agent.sock",
 	                                     "passt.pid" /* written by a core before 2026-10-21 */ };
 	char path[4200];
 
@@ -8646,6 +8757,10 @@ static int monitor_answer(hull_machine *m, char *line, size_t cap)
 				return 1;
 			if (strncmp(line, "{\"error\"", 8u) == 0)
 				return 0;
+			/* The agent's port open: a guest hibernated is back, its
+			 * agent heard or not. */
+			if (strstr(line, "\"VSERPORT_CHANGE\"") != NULL && strstr(line, "\"open\": true") != NULL)
+				m->spoken = 1;
 			have -= (size_t)(end + 1 - line);
 			memmove(line, end + 1, have + 1u);
 		}
@@ -8710,9 +8825,16 @@ static hull_status qemu_wake(hull_core *core, hull_machine *m, hull_error *error
 		            "the machine neither sleeps nor powers off and on: (sleep true) lets its "
 		            "guest suspend, (wake ...) power off and be woken");
 	said = monitor_say(m, "{\"execute\":\"query-status\"}\n", line, sizeof line);
-	if (said == 1 && strstr(line, "\"suspended\"") == NULL)
-		return fail(error, HULL_ERR_RUNTIME, "the machine's guest is not asleep");
-	if (said == 1)
+	if (said == 1 && strstr(line, "\"suspended\"") == NULL) {
+		unsigned silent;
+
+		pthread_mutex_lock(&m->lock);
+		silent = m->silent;
+		pthread_mutex_unlock(&m->lock);
+		if (silent < IDLE_SECONDS)
+			return fail(error, HULL_ERR_RUNTIME, "the machine's guest is not asleep");
+		said = tap_shift(m);
+	} else if (said == 1)
 		said = monitor_say(m, "{\"execute\":\"system_wakeup\"}\n", line, sizeof line);
 	if (said != 1)
 		return fail(error, HULL_ERR_RUNTIME, said == 0 ? "qemu refused the wake" :

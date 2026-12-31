@@ -1579,6 +1579,54 @@ printf '%s\n' "$early" | grep -q 'not asleep' && grep -q '^asleep=' "$root/vlid.
 	fail "hull wake did not wake a sleeping guest, or woke one not asleep" \
 		"$early $(cat "$root/vlid.out")"
 
+# Twice to RAM: the second is a sleep as the first was, and the guest
+# powers off at once after, which on a q35 is hull's ACPI table's doing
+# (engine/wake.asl): without it SeaBIOS leaves the power management ports
+# unmapped, the second returns in a moment, and the end takes the 10 s
+# after which qemu is killed.
+conf vtwice '(backend vm) (mutable overlay) (projection block) (sleep true)' \
+	'(command "/probe" "suspend" "mem" "4" "suspend" "mem" "4" "say" "resumed")'
+cases=$((cases + 1))
+out=$(cd / && timeout 120 "$hull" run -f "$root/vtwice.conf" 2>&1)
+[ "$(printf '%s\n' "$out" | grep -c '^asleep=[2-9]$')" = 2 ] && printf '%s\n' "$out" | grep -q '^resumed$' ||
+	fail "a guest did not suspend to RAM twice" "$out"
+# To idle, `freeze`: woken by its clock's alarm, twice over, and by `hull
+# wake` from one ten minutes on. The kernel's own count of its sleeps says
+# they were sleeps: its clocks do not, a guest's idle being too shallow
+# for Linux to stop them.
+conf vfreeze '(backend vm) (mutable overlay) (projection block) (sleep true)' \
+	'(command "/probe" "suspend" "freeze" "5" "suspend" "freeze" "5" "read" "/sys/power/suspend_stats/success")'
+cases=$((cases + 1))
+began=$(date +%s)
+out=$(cd / && timeout 60 "$hull" run -f "$root/vfreeze.conf" 2>&1)
+took=$(($(date +%s) - began))
+printf '%s\n' "$out" | grep -q '^read=2$' && [ "$took" -ge 10 ] &&
+	grep -q "a machine asleep to idle is woken by its clock's alarm" "$XDG_RUNTIME_DIR/hull/core.log" ||
+	fail "a guest asleep to idle was not woken by its clock" "$took s: $out
+$(tail -3 "$XDG_RUNTIME_DIR/hull/core.log")"
+printf '(machine (hostname "vnap") (source "dir:./rootfs") (backend vm) (mutable overlay) (projection block) (sleep true) (command "/probe" "suspend" "freeze" "600" "say" "woken"))\n' \
+	> "$root/vnap.conf"
+(cd / && exec timeout -k 2 90 "$hull" run -f "$root/vnap.conf" > "$root/vnap.out" 2>&1) &
+vnap=$!
+tries=0
+until timeout 10 "$hull" wake vnap > /dev/null 2>&1 || [ "$tries" -ge 60 ]; do
+	tries=$((tries + 1))
+	sleep 0.5
+done
+wait "$vnap"
+cases=$((cases + 1))
+grep -q '^woken$' "$root/vnap.out" ||
+	fail "hull wake did not wake a guest asleep to idle" "$(cat "$root/vnap.out")"
+
+# Every sleep after a hibernation, at once, its agent given no moment to
+# speak between them: to RAM, and to idle, each woken by its clock.
+conf vsleeps '(backend vm) (mutable overlay) (projection block) (sleep true)' \
+	'(command "/probe" "suspend" "freeze" "3" "suspend" "disk" "3" "suspend" "mem" "3" "suspend" "freeze" "3" "say" "resumed")'
+cases=$((cases + 1))
+out=$(cd / && timeout 120 "$hull" run -f "$root/vsleeps.conf" 2>&1)
+[ "$(printf '%s\n' "$out" | grep -c '^asleep=')" = 4 ] && printf '%s\n' "$out" | grep -q '^resumed$' ||
+	fail "a guest did not sleep each way after the other" "$out"
+
 # (wake lan rtc), for fuzznet's hostup (holder, 2026-12-13): a machine
 # whose guest powers off is held, `off`, not ended, and powered on again
 # -- a fresh boot, its command run again from the spec -- by `hull wake`,
@@ -1686,6 +1734,14 @@ conf vwolpeer "(backend vm) (mutable overlay) (hostname \"vwolpeer\") (segments 
 name=vwolpeer
 boot vwolpeer 90
 has 0 '^magic=sent$'
+# It ends its command and powers off, and is held `off` for a wake.
+off=0
+until { grep -q '^woken$' "$root/vs3wol.out" && timeout 10 "$hull" ps 2>/dev/null | grep -q '^vs3wol .* off'; } ||
+      [ "$off" -ge 60 ]; do
+	off=$((off + 1))
+	sleep 0.5
+done
+timeout 30 "$hull" stop vs3wol > /dev/null 2>&1
 wait "$vs3wol"
 cases=$((cases + 1))
 grep -q '^asleep=' "$root/vs3wol.out" && grep -q '^woken$' "$root/vs3wol.out" &&

@@ -70,6 +70,10 @@ char *hull_access_value(const hull_sexpr_doc *doc, const hull_sexpr_form *record
 const char *hull_access_devices(const hull_sexpr_doc *doc, const hull_sexpr_form *machine,
                                 hull_device out[HULL_MAX_DEVICES], unsigned *count);
 
+/* The ACPI table that keeps a q35 across its guest's S3 (engine/wake.asl),
+ * written to `path` for qemu's -acpitable. 0, or -1 with errno. */
+int hull_access_wake_table(const char *path);
+
 /* Whether `(key true)` is in `record`. */
 int hull_access_true(const hull_sexpr_doc *doc, const hull_sexpr_form *record, const char *key);
 

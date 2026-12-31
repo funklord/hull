@@ -528,7 +528,7 @@ TEST_BINS = $(BUILD_DIR)/test/sexpr_test $(BUILD_DIR)/test/framing_test \
 CPPFLAGS += -I. -Isexpr -Iagent -Ispec -Iplan -Iengine -Istore -Ioci -Icli -Icore -I$(GEN_DIR) -I$(SITU_RUNTIME)
 
 .PHONY: esp-qemu-lora check-tsan qemu-emmc install-esp
-.PHONY: all install uninstall deb deb-clean screenshots gui check-gui kernel limine nss root install-root check check-docker check-pc check-android check-cuttlefish check-hw check-broker check-broker-wire check-virtiofs check-images check-legacy check-windows kernel-check kernel-cves check-remote hull-fuzznet install-fuzznet check-fuzznet check-keeper install-esp-qemu esp-patch check-qemu check-screen check-86box check-arm64-host check-riscv64-host check-s390x-host check-ppc64le-host check-root check-air check-ble check-wpan check-quiet check-modem check-systemd check-vfio check-disk check-usb check-usbredir check-vhost vhost-device dosemu2 cross-ppc64le qemu-ppc qemu-mips check-board check-sanitize sanitize-run check-fuzz check-flip check-line check-nes hull-nes mesen-core check-snes hull-snes install-snes apple2-core hull-apple2 check-apple2 install-apple2 hull-genesis genesis-core check-genesis install-genesis hull-32x picodrive-core test vectors style style-source style-tool style-docs contract hooks clean help install-nss install-nes install-apparmor FORCE check-gnss
+.PHONY: all install uninstall deb deb-clean screenshots gui check-gui kernel limine nss root install-root check check-docker check-pc check-android check-cuttlefish check-hw check-broker check-broker-wire check-virtiofs check-images check-legacy check-windows kernel-check kernel-cves check-remote hull-fuzznet install-fuzznet check-fuzznet check-keeper install-esp-qemu esp-patch wake-aml check-qemu check-screen check-86box check-arm64-host check-riscv64-host check-s390x-host check-ppc64le-host check-root check-air check-ble check-wpan check-quiet check-modem check-systemd check-vfio check-disk check-usb check-usbredir check-vhost vhost-device dosemu2 cross-ppc64le qemu-ppc qemu-mips check-board check-sanitize sanitize-run check-fuzz check-flip check-line check-nes hull-nes mesen-core check-snes hull-snes install-snes apple2-core hull-apple2 check-apple2 install-apple2 hull-genesis genesis-core check-genesis install-genesis hull-32x picodrive-core test vectors style style-source style-tool style-docs contract hooks clean help install-nss install-nes install-apparmor FORCE check-gnss
 
 # The software: hull, and the agent its vm and emu engines boot. The NSS
 # module is a helper beside it, which nothing in hull needs to run and
@@ -2932,6 +2932,17 @@ $(ESP_QEMU_LORA): engine/esp-lora.patch
 		--enable-gcrypt --disable-werror --disable-docs > configure.log
 	ninja -C '$(BUILD_DIR)/esp-qemu-lora/build-mips' -j $(ESP_QEMU_JOBS) qemu-system-mipsel
 	ln -sfn ../build-mips/qemu-system-mipsel '$(BUILD_DIR)/esp-qemu-lora/build/qemu-system-mipsel'
+
+# engine/wake_aml.h made again from engine/wake.asl, with iasl (Debian's
+# acpica-tools): the compiled table is in the tree, so that a build needs no
+# iasl.
+wake-aml:
+	iasl -p '$(BUILD_DIR)/wake' engine/wake.asl
+	sed '/^static/q' engine/wake_aml.h > '$(BUILD_DIR)/wake_aml.h'
+	od -An -v -tx1 '$(BUILD_DIR)/wake.aml' | \
+		sed 's/ \([0-9a-f][0-9a-f]\)/ 0x\1,/g; s/^ /\t/' >> '$(BUILD_DIR)/wake_aml.h'
+	printf '};\n\n#endif\n' >> '$(BUILD_DIR)/wake_aml.h'
+	mv '$(BUILD_DIR)/wake_aml.h' engine/wake_aml.h
 
 # The patch made again from the checkout, after work in it: every file of
 # ESP_PATCH_NEW named to git first, as `esp-qemu-lora` forgets them, and any
