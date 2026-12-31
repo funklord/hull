@@ -514,30 +514,40 @@ static const char *read_device(hull_machine *m, const char *source)
 	return "no adb to reach a phone by: Debian's adb package, or `hull android fetch`";
 }
 
+/* A program hull runs in a phone, NAME beside hull; free() it. NULL where
+ * it was not built or hull's own path cannot be read. */
+static char *phone_program(const char *name)
+{
+	char    self[PATH_MAX];
+	ssize_t n = readlink("/proc/self/exe", self, sizeof self - 1u);
+	char   *slash;
+	char   *path = NULL;
+
+	if (n <= 0 || (size_t)n >= sizeof self - 1u)
+		return NULL;
+	self[n] = '\0';
+	if ((slash = strrchr(self, '/')) == NULL)
+		return NULL;
+	*slash = '\0';
+	if (asprintf(&path, "%s/%s", self, name) < 0)
+		return NULL;
+	if (access(path, R_OK) != 0) {
+		free(path);
+		return NULL;
+	}
+	return path;
+}
+
 /* What a phone is to hear, before one is booted for it: a WAV file the
  * player in the phone reads, agent/phone_mic.java, which refuses the same;
  * and that player, beside hull where it was built. */
 static const char *read_heard(hull_machine *m)
 {
 	const char *why = hull_media_heard(m->heard);
-	char        self[PATH_MAX];
-	ssize_t     n = readlink("/proc/self/exe", self, sizeof self - 1u);
-	char       *slash;
-	size_t      cap;
 
 	if (why != NULL)
 		return why;
-	if (n <= 0 || (size_t)n >= sizeof self - 1u)
-		return "hull's own path cannot be read, beside which hull-phone-mic.dex is";
-	self[n] = '\0';
-	if ((slash = strrchr(self, '/')) == NULL)
-		return "hull's own path cannot be read, beside which hull-phone-mic.dex is";
-	*slash = '\0';
-	cap = strlen(self) + sizeof "/hull-phone-mic.dex";
-	if ((m->mic_dex = malloc(cap)) == NULL)
-		return "out of memory";
-	snprintf(m->mic_dex, cap, "%s/hull-phone-mic.dex", self);
-	if (access(m->mic_dex, R_OK) != 0)
+	if ((m->mic_dex = phone_program("hull-phone-mic.dex")) == NULL)
 		return "(microphone FILE) is played in the phone by hull-phone-mic.dex, and there is none "
 		       "beside hull: `make` builds it where javac and an Android SDK's build-tools are";
 	return NULL;
@@ -4076,7 +4086,56 @@ static void *deliver(void *arg)
  * machine's own command is; `emu ...` to the emulator's console instead,
  * by `adb emu` -- its sensors, battery, GPS, SMS, calls, fingerprint
  * (`emu finger touch 1`), as the emulator's console names them. A touch
- * on the screen is the phone's own `input tap X Y` and `input swipe`. */
+ * on the screen is the phone's own `input tap X Y` and `input swipe`.
+ * `widget [PACKAGE[/CLASS] [WxH]]` lists the apps' widgets, or stands one
+ * on a home screen of hull's own till the next, or till `widget off`
+ * gives the phone its launcher back. */
+#define WIDGET "se.vibes.hull.widget"
+#define WIDGET_LIMIT "90"       /* seconds for the widget's app to draw it */
+
+/* Run on the host, as $1 adb, $2 the phone, $3 hull's home screen for it
+ * (agent/phone_widget.java) and then the phone's shell with what it is to
+ * run. The app comes with each asking, since a kept phone may have one of
+ * another build, whose signature is another. */
+static const char widget_host[] = {
+	"adb=$1 phone=$2 apk=$3; shift 3; "
+	"{ \"$adb\" -s \"$phone\" install -r \"$apk\" > /dev/null 2>&1 || "
+	"{ \"$adb\" -s \"$phone\" uninstall " WIDGET " > /dev/null 2>&1; "
+	"\"$adb\" -s \"$phone\" install \"$apk\" >&2; } || exit 1; }; "
+	"exec \"$adb\" -s \"$phone\" \"$@\""
+};
+
+/* And in the phone, its words before it. The launcher there was is the
+ * home again once hull's is gone, being the only one left, or by name
+ * where there are several. */
+static const char widget_script[] = {
+	"was=/data/local/tmp/hull-widget.home; user=$(am get-current-user); "
+	"if [ $# -eq 0 ]; then "
+	"am broadcast --include-stopped-packages -n '" WIDGET "/.phone_widget$list' | "
+	"sed -n 's/.*data=\"\\(.*\\)\"$/\\1/p' | tr ' ' '\\n'; "
+	/* Unless it stands: with two launchers and none chosen Android asks. */
+	"[ -e $was ] || pm uninstall " WIDGET " > /dev/null; exit; fi; "
+	"off() { pm uninstall " WIDGET " > /dev/null; "
+	"[ -s $was ] && cmd package set-home-activity --user $user \"$(cat $was)\" > /dev/null; "
+	"rm -f $was; input keyevent HOME; }; "
+	"[ \"$1\" = off ] && { off; exit; }; "
+	"stands=; [ -e $was ] && stands=1; "
+	"appwidget grantbind --package " WIDGET " --user $user; "
+	"now=$(cmd package resolve-activity --brief --user $user -a android.intent.action.MAIN "
+	"-c android.intent.category.HOME | tail -n 1); "
+	"case $now in " WIDGET "/*) ;; android/*) : > $was ;; *) echo \"$now\" > $was ;; esac; "
+	"cmd package set-home-activity --user $user '" WIDGET "/.phone_widget$home' > /dev/null; "
+	"ask=$$-$(date +%s); "
+	"am start -n '" WIDGET "/.phone_widget$home' --es widget \"$1\" ${2:+--es size \"$2\"} --es ask $ask "
+	"> /dev/null 2>&1; n=0; said=; "
+	"while [ $n -lt " WIDGET_LIMIT " ]; do "
+	"said=$(logcat -d -v raw -s hull-widget | grep \"^$ask \" | tail -n 1); "
+	"[ -n \"$said\" ] && break; sleep 1; n=$((n + 1)); done; "
+	"case $said in *' ready '*) echo \"${said#* }\"; exit 0 ;; "
+	"'') echo 'failed: the widget'\\''s app drew nothing in " WIDGET_LIMIT " s' >&2 ;; "
+	"*) echo \"${said#* }\" >&2 ;; esac; [ \"$stands\" ] || off; exit 1"
+};
+
 static hull_status android_exec(hull_core *core, hull_machine *m, hull_buf spec,
                                 hull_stream **out, hull_error *error)
 {
@@ -4098,6 +4157,7 @@ static hull_status android_exec(hull_core *core, hull_machine *m, hull_buf spec,
 	int             in[2];
 	int             outp[2];
 	int             errp[2];
+	char           *widget = NULL;   /* hull-phone-widget.apk */
 	int             booted;
 	int             cols = 0;
 	int             rows = 0;
@@ -4127,6 +4187,19 @@ static hull_status android_exec(hull_core *core, hull_machine *m, hull_buf spec,
 			free(words[i]);
 		return count == 0u ? fail(error, HULL_ERR_UNSUPPORTED, "nothing was given to run") :
 		       fail(error, HULL_ERR_BUSY, "the phone has not finished booting");
+	}
+	if (strcmp(words[0], "widget") == 0 && m->device) {
+		for (unsigned i = 0u; i < count; i++)
+			free(words[i]);
+		return fail(error, HULL_ERR_UNSUPPORTED, "a real phone's home screen is its owner's: "
+		            "put the widget there by hand");
+	}
+	if (strcmp(words[0], "widget") == 0 &&
+	    (widget = phone_program("hull-phone-widget.apk")) == NULL) {
+		for (unsigned i = 0u; i < count; i++)
+			free(words[i]);
+		return fail(error, HULL_ERR_UNSUPPORTED, "a widget is shown by hull-phone-widget.apk, and there "
+		            "is none beside hull: `make` builds it where javac and an Android SDK's build-tools are");
 	}
 	snprintf(bin, sizeof bin, "%s", m->adb_bin);
 	snprintf(serial, sizeof serial, "%s", m->serial);
@@ -4172,13 +4245,29 @@ static hull_status android_exec(hull_core *core, hull_machine *m, hull_buf spec,
 		if ((line = malloc(65536u)) == NULL) {
 			for (unsigned i = 0u; i < count; i++)
 				free(words[i]);
+			free(widget);
 			return fail(error, HULL_ERR_INTERNAL, "out of memory");
 		}
 		line[0] = '\0';
-		for (unsigned i = 0u; i < count; i++) {
-			if (i > 0u && at + 1u < 65536u)
+		if (widget != NULL)
+			at += (size_t)snprintf(line, 65536u, "set --");
+		for (unsigned i = widget != NULL ? 1u : 0u; i < count; i++) {
+			if (at > 0u && at + 1u < 65536u)
 				line[at++] = ' ';
 			quote(line, 65536u, &at, words[i]);
+		}
+		if (widget != NULL && at + sizeof widget_script + 2u < 65536u)
+			snprintf(line + at, 65536u - at, "; %s", widget_script);
+		if (widget != NULL) {
+			snprintf(bin, sizeof bin, "/bin/sh");
+			n = 0u;
+			argv[n++] = "sh";
+			argv[n++] = "-c";
+			argv[n++] = widget_host;
+			argv[n++] = "sh";
+			argv[n++] = m->adb_bin;
+			argv[n++] = serial;
+			argv[n++] = widget;
 		}
 		/* With a terminal asked for, `hull exec -t` and the door's
 		 * shell, the phone's own: adb's -t, adb on a terminal here. */
@@ -4192,6 +4281,7 @@ static hull_status android_exec(hull_core *core, hull_machine *m, hull_buf spec,
 		for (unsigned i = 0u; i < count; i++)
 			free(words[i]);
 		free(line);
+		free(widget);
 		return fail(error, HULL_ERR_INTERNAL, "out of memory");
 	}
 	st->machine = m;
@@ -4216,6 +4306,7 @@ static hull_status android_exec(hull_core *core, hull_machine *m, hull_buf spec,
 			for (unsigned i = 0u; i < count; i++)
 				free(words[i]);
 			free(line);
+			free(widget);
 			free(st);
 			return fail(error, HULL_ERR_RUNTIME, "a terminal for the command could not be made");
 		}
@@ -4224,6 +4315,7 @@ static hull_status android_exec(hull_core *core, hull_machine *m, hull_buf spec,
 		for (unsigned i = 0u; i < count; i++)
 			free(words[i]);
 		free(line);
+		free(widget);
 		free(st);
 		return fail(error, HULL_ERR_RUNTIME, "pipes for the command could not be made");
 	}
@@ -4247,6 +4339,7 @@ static hull_status android_exec(hull_core *core, hull_machine *m, hull_buf spec,
 	for (unsigned i = 0u; i < count; i++)
 		free(words[i]);
 	free(line);
+	free(widget);
 	if (slave >= 0) {
 		close(slave);
 		st->to  = in[1];

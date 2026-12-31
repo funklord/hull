@@ -93,14 +93,15 @@ override_dh_shlibdeps:
 override_dh_strip:
 	dh_strip -Nhull-kernel
 
-# What a phone hears a file by, where the build host had an Android SDK to
-# make it with (PHONE_SDK, which `make deb` hands on, dh's HOME being its
-# own): the same file on every architecture.
+# What a phone hears a file by, and what shows it a widget, where the
+# build host had an Android SDK to make them with (PHONE_SDK, which `make
+# deb` hands on, dh's HOME being its own): the same on every architecture.
 override_dh_install:
 	dh_install
-	if [ -f debian/tmp/usr/libexec/hull/hull-phone-mic.dex ]; then \
-		dh_install -phull usr/libexec/hull/hull-phone-mic.dex; \
-	fi
+	for f in hull-phone-mic.dex hull-phone-widget.apk; do \
+		[ ! -f debian/tmp/usr/libexec/hull/$$f ] || \
+			dh_install -phull usr/libexec/hull/$$f || exit 1; \
+	done
 
 # dh_fixperms makes what is under usr/libexec executable; the cores the
 # players load are libraries, not programs.
@@ -108,10 +109,11 @@ override_dh_fixperms:
 	dh_fixperms
 	chmod 0644 debian/hull-nes/usr/libexec/hull/MesenCore.so \
 	    debian/hull-apple2/usr/libexec/hull/applewin_libretro.so
-	# Android's runtime reads it, in a phone.
-	if [ -f debian/hull/usr/libexec/hull/hull-phone-mic.dex ]; then \
-		chmod 0644 debian/hull/usr/libexec/hull/hull-phone-mic.dex; \
-	fi
+	# Android's runtime reads them, in a phone.
+	for f in hull-phone-mic.dex hull-phone-widget.apk; do \
+		[ ! -f debian/hull/usr/libexec/hull/$$f ] || \
+			chmod 0644 debian/hull/usr/libexec/hull/$$f || exit 1; \
+	done
 	# A guest's kernel and its modules are read by qemu and the guest,
 	# never run here.
 	if [ -d debian/hull-kernel/usr/libexec/hull ]; then \

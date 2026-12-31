@@ -463,8 +463,11 @@ PHONE_SDK      ?= $(firstword $(wildcard $(ANDROID_SDK_ROOT) $(ANDROID_HOME) $(H
 PHONE_D8       := $(if $(PHONE_SDK),$(lastword $(shell ls -v $(PHONE_SDK)/build-tools/*/d8 2>/dev/null)))
 PHONE_PLATFORM := $(if $(PHONE_SDK),$(lastword $(shell ls -v $(PHONE_SDK)/platforms/*/android.jar 2>/dev/null)))
 PHONE_JAVAC    := $(shell command -v javac 2>/dev/null)
+PHONE_TOOLS    := $(patsubst %/,%,$(dir $(PHONE_D8)))
+PHONE_KEYTOOL  := $(shell command -v keytool 2>/dev/null)
 PHONE_JAVA     := $(and $(PHONE_D8),$(PHONE_PLATFORM),$(PHONE_JAVAC))
 PHONE_MIC      := $(if $(PHONE_JAVA),$(BUILD_DIR)/hull-phone-mic.dex)
+PHONE_WIDGET   := $(if $(and $(PHONE_JAVA),$(PHONE_KEYTOOL),$(wildcard $(PHONE_TOOLS)/aapt2)),$(BUILD_DIR)/hull-phone-widget.apk)
 PHONE_PROBE    := $(if $(PHONE_JAVA),$(BUILD_DIR)/test/phone-probe.dex)
 KERNEL_ARM64 := $(if $(shell command -v $(ARM64_CC) 2>/dev/null),$(KERNEL_A64_BIN) $(KERNEL_A64_MOD)/modules.dep)
 
@@ -530,7 +533,7 @@ CPPFLAGS += -I. -Isexpr -Iagent -Ispec -Iplan -Iengine -Istore -Ioci -Icli -Icor
 # module is a helper beside it, which nothing in hull needs to run and
 # which is installed apart, as root: `make nss`, or `make install-nss`.
 all: $(SEXPR_OBJS) $(AGENT_OBJS) $(SPEC_OBJS) $(PLAN_OBJS) $(HULL) $(AGENT_BIN) $(AGENT_ARM64) \
-     $(AGENT_AMD64) $(AGENT_RISCV64) $(AGENT_S390X) $(AGENT_ARM) $(AGENT_PPC64LE) $(PHONE_MIC)
+     $(AGENT_AMD64) $(AGENT_RISCV64) $(AGENT_S390X) $(AGENT_ARM) $(AGENT_PPC64LE) $(PHONE_MIC) $(PHONE_WIDGET)
 
 nss: $(NSS_LIB)
 
@@ -1200,6 +1203,23 @@ endef
 $(BUILD_DIR)/hull-phone-mic.dex: agent/phone_mic.java
 	$(phone_dex)
 
+# An app, so with a manifest and a signature: by a key of this build
+# directory's own, since hull takes one signed by another away first.
+$(BUILD_DIR)/hull-phone-widget.apk: agent/phone_widget.java agent/phone_widget.xml
+	@mkdir -p '$(@D)/phone-widget'
+	$(PHONE_JAVAC) -nowarn -Xlint:-options -Xlint:-deprecation -d '$(@D)/phone-widget' -cp '$(PHONE_PLATFORM)' '$<'
+	$(PHONE_D8) --min-api 26 --lib '$(PHONE_PLATFORM)' --output '$(@D)/phone-widget' \
+	        '$(@D)'/phone-widget/se/vibes/hull/widget/*.class
+	$(PHONE_TOOLS)/aapt2 link --manifest agent/phone_widget.xml -I '$(PHONE_PLATFORM)' -o '$(@D)/phone-widget/bare'
+	python3 -c 'import sys, zipfile; zipfile.ZipFile(sys.argv[1], "a").write(sys.argv[2], "classes.dex")' \
+	        '$(@D)/phone-widget/bare' '$(@D)/phone-widget/classes.dex'
+	$(PHONE_TOOLS)/zipalign -f 4 '$(@D)/phone-widget/bare' '$(@D)/phone-widget/whole'
+	[ -f '$(@D)/phone-widget/key' ] || $(PHONE_KEYTOOL) -genkeypair -keystore '$(@D)/phone-widget/key' \
+	        -storepass hullhull -keypass hullhull -alias hull -keyalg RSA -keysize 2048 -validity 36500 \
+	        -dname CN=hull-phone-widget
+	$(PHONE_TOOLS)/apksigner sign --ks '$(@D)/phone-widget/key' --ks-pass pass:hullhull \
+	        --v4-signing-enabled false --out '$@' '$(@D)/phone-widget/whole'
+
 $(BUILD_DIR)/test/phone-probe.dex: test/phone_probe.java
 	$(phone_dex)
 
@@ -1222,14 +1242,14 @@ GUI_ID        = se.vibes.hull-gui
 ICON_SIZES    = 16 22 32 48 64 128
 INSTALL_FILES = hull hull-agent hull-agent-arm64 hull-agent-riscv64 hull-agent-s390x \
                 hull-agent-ppc64le hull-agent-arm vmlinuz-hull vmlinuz-hull-arm64 vmlinux-hull \
-                hull-phone-mic.dex
+                hull-phone-mic.dex hull-phone-widget.apk
 INSTALL_DIRS  = modules-hull modules-hull-arm64 limine
 INSTALL_GUI   = $(if $(shell command -v $(QMAKE) 2>/dev/null),$(GUI_BIN))
 
 install: all $(INSTALL_GUI)
 	@for f in $(INSTALL_FILES) $(if $(INSTALL_GUI),hull-gui); do \
 		[ -e '$(BUILD_DIR)'/$$f ] || continue; \
-		case $$f in vmlinu*|*.dex) mode=0644 ;; *) mode=0755 ;; esac; \
+		case $$f in vmlinu*|*.dex|*.apk) mode=0644 ;; *) mode=0755 ;; esac; \
 		echo "install $(DESTDIR)$(HULL_LIBEXEC)/$$f"; \
 		install -D -m $$mode '$(BUILD_DIR)'/$$f '$(DESTDIR)$(HULL_LIBEXEC)'/$$f || exit 1; \
 	done
@@ -1344,6 +1364,8 @@ deb:
 	  { echo "deb: hull-kernel lacks vmlinuz-hull or its modules" >&2; exit 1; }; } && \
 	{ [ -z '$(PHONE_MIC)' ] || [ -f "$$check/usr/libexec/hull/hull-phone-mic.dex" ] || \
 	  { echo "deb: hull lacks hull-phone-mic.dex, built here" >&2; exit 1; }; } && \
+	{ [ -z '$(PHONE_WIDGET)' ] || [ -f "$$check/usr/libexec/hull/hull-phone-widget.apk" ] || \
+	  { echo "deb: hull lacks hull-phone-widget.apk, built here" >&2; exit 1; }; } && \
 	for p in hull hull-gui hull-nes hull-snes hull-apple2 hull-genesis hull-32x hull-fuzznet; do \
 		said=$$(QT_QPA_PLATFORM=offscreen timeout 20 "$$check/usr/libexec/hull/$$p" --version | head -n 1); \
 		case $$said in "$$p $(VERSION)"|"$$p $(VERSION) ("*) ;; *) false ;; esac || \
@@ -2054,7 +2076,7 @@ check-pc: $(HULL) $(AGENT_BIN) $(PROBE)
 
 # An Android phone (project.md section 5.4), by the emulator of the user's
 # own SDK; says so and passes where there is none.
-check-android: $(HULL) $(GUI_BIN) $(PHONE_MIC) $(PHONE_PROBE)
+check-android: $(HULL) $(GUI_BIN) $(PHONE_MIC) $(PHONE_WIDGET) $(PHONE_PROBE)
 	BUILD_DIR='$(BUILD_DIR)' sh test/android_test.sh '$(HULL)' '$(GUI_BIN)' '$(PHONE_PROBE)'
 
 # A Cuttlefish phone (project.md section 5.4), rootless, its security HALs
@@ -3047,7 +3069,7 @@ clean: deb-clean
 	        $(CORE_OBJS) $(CORE_OBJS:.o=.d) $(FRONTEND_GEN) $(PROTOCOL_GEN) $(DISC_GEN) $(FRAME_GEN) \
 	        $(AGENT_BIN) $(BUILD_DIR)/hull-agent-arm64 $(BUILD_DIR)/hull-agent-amd64 \
 	        $(BUILD_DIR)/hull-agent-riscv64 $(BUILD_DIR)/hull-agent-s390x $(BUILD_DIR)/hull-agent-arm $(BUILD_DIR)/hull-agent-ppc64le $(KERNEL_BIN) \
-	        $(BUILD_DIR)/hull-phone-mic.dex $(BUILD_DIR)/test/phone-probe.dex \
+	        $(BUILD_DIR)/hull-phone-mic.dex $(BUILD_DIR)/hull-phone-widget.apk $(BUILD_DIR)/test/phone-probe.dex \
 	        $(LIMINE_FILES) \
 	        $(BUILD_DIR)/agent/agent.o $(BUILD_DIR)/agent/agent.d $(BUILD_DIR)/agent/air.o $(BUILD_DIR)/agent/air.d $(BUILD_DIR)/agent/ble.o $(BUILD_DIR)/agent/ble.d $(BUILD_DIR)/agent/wpan.o $(BUILD_DIR)/agent/wpan.d $(GEN_DIR)/commit.h \
 	        $(CLI_TEST_FILES) $(PROBE) $(BUILD_DIR)/test/arm64/rootfs/probe \

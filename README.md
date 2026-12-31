@@ -876,7 +876,8 @@ exit status the run's end.
   waits a minute after its boot. A phone's own file takes no `(guaranteed
   ...)`; hull run inside a chroot machine that has it, does.
 
-  A microphone's file needs `hull-phone-mic.dex` beside hull, which `make`
+  A microphone's file needs `hull-phone-mic.dex` beside hull, and a widget
+  (below) `hull-phone-widget.apk`, which `make`
   builds where `javac` and an Android SDK's build-tools and platform are.
 - It comes up awake and past its swipe lock screen, as a test device;
   a phone kept with `(mutable direct)` keeps its own settings.
@@ -889,6 +890,16 @@ exit status the run's end.
   way: `gyroscope`, `magnetic-field`, `pressure`, `light`, `humidity`,
   `proximity`, `temperature` -- the last reaching an app only where it
   changes while the app listens.
+- An app's widget, on the home screen:
+
+  | `hull exec ID -- ...` | |
+  |---|---|
+  | `widget` | every widget there is, as `PACKAGE/CLASS` |
+  | `widget PACKAGE[/CLASS] [WxH]` | stands it there, W by H dp or its own least size, and says `ready NAME X Y WIDTH HEIGHT` in pixels once its app has drawn it, for `input tap` |
+  | `widget off` | takes it away; the phone's launcher is back |
+
+  It stands on a home screen of hull's own, one widget at a time, and its
+  app is told what a launcher would tell it. Not on a real phone.
 - An app goes in through hull alone, no adb needed: `hull exec ID --
   pm install -r -g -S $(stat -c %s app.apk) < app.apk`, which is what
   hull-gui's Machine > Install App does. `hull screenshot ID FILE`

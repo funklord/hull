@@ -343,6 +343,46 @@ out=$(timeout 30 "$hull" exec "$id" -- sh -c \
 says "a phone stays awake while plugged in, with no swipe lock screen" "$out" 'awake=7 unlocked=true saver=0'
 timeout 30 "$hull" exec "$id" -- input tap 540 1200 > /dev/null 2>&1
 status "a touch on the screen, input tap" "$?" 0 ""
+# An app's widget on hull's own home screen: listed, drawn at the size asked,
+# touched, and the phone's launcher the home again after, one refused too.
+if [ -f "$(dirname "$hull")/hull-phone-widget.apk" ]; then
+	home() { timeout 60 "$hull" exec "$id" -- cmd package resolve-activity --brief \
+		-a android.intent.action.MAIN -c android.intent.category.HOME 2>&1 | tail -1; }
+	front() { timeout 60 "$hull" exec "$id" -- dumpsys activity activities 2>&1 |
+		sed -n 's/.*topResumedActivity=//p' | head -1; }
+	# An image of Google's is set up by an app that is the home till then.
+	tries=0
+	until launcher=$(home) && case $launcher in *auncher*) true ;; *) false ;; esac || [ "$tries" -ge 60 ]; do
+		tries=$((tries + 1))
+		sleep 2
+	done
+	clock=$(timeout 120 "$hull" exec "$id" -- widget 2>&1 | grep 'deskclock/.*DigitalAppWidgetProvider$' | head -1)
+	cases=$((cases + 1))
+	[ -n "$clock" ] && [ "$(home)" = "$launcher" ] ||
+		fail "the widgets listed, the phone's launcher left its home" "clock '$clock', home $(home), was $launcher"
+	out=$(timeout 200 "$hull" exec "$id" -- widget "${clock%%/*}" 2>&1)
+	status "a widget not named among several is refused" "$?" 1 "$out"
+	says "naming them" "$out" 'has several, name one: '
+	cases=$((cases + 1))
+	[ "$(home)" = "$launcher" ] || fail "a refused widget leaves the phone its launcher" "$(home)"
+	out=$(timeout 200 "$hull" exec "$id" -- widget "$clock" 250x110 2>&1)
+	density=$(timeout 60 "$hull" exec "$id" -- wm density 2>&1 | sed -n 's/^Physical density: //p')
+	cases=$((cases + 1))
+	printf '%s\n' "$out" | awk -v d="${density:-0}" '/^ready / { w = $5 * 160 / d; h = $6 * 160 / d }
+		END { exit !(w > 249 && w < 251 && h > 109 && h < 111) }' ||
+		fail "a widget stands at the 250x110 dp asked, at $density dpi" "$out"
+	at=$(printf '%s\n' "$out" | awk '/^ready / { print int($3 + $5 / 2), int($4 + $6 / 2) }')
+	timeout 60 "$hull" exec "$id" -- input tap $at > /dev/null 2>&1
+	tries=0
+	until front | grep -q "${clock%%/*}" || [ "$tries" -ge 20 ]; do
+		tries=$((tries + 1))
+		sleep 1
+	done
+	says "a touch on the widget opens its app" "$(front)" "${clock%%/*}"
+	timeout 60 "$hull" exec "$id" -- widget off > /dev/null 2>&1
+	cases=$((cases + 1))
+	[ "$(home)" = "$launcher" ] || fail "widget off gives the phone its launcher back" "$(home), was $launcher"
+fi
 timeout 30 "$hull" exec "$id" -- emu power capacity 42 > /dev/null 2>&1
 sleep 2
 out=$(timeout 30 "$hull" exec "$id" -- dumpsys battery 2>&1)

@@ -1140,19 +1140,23 @@ if [ -n "${LORA_FW:-}" ] && [ -n "${LORA_QEMU:-}" ] && [ -n "${esp:-}" ] && [ -L
 	# environment it was started with, which names the qemu.
 	mkdir -p "$root/run-lora"
 	chmod 700 "$root/run-lora"
-	(cd "$root" && XDG_RUNTIME_DIR=$root/run-lora HULL_ESP_LORA_QEMU=$LORA_QEMU \
-		exec timeout -k 2 60 "$hull" run -f "$root/lora.conf" > "$root/lora.out" 2>&1) &
-	runner=$!
-	tries=0
-	until grep -q 'la | got pong' "$root/lora.out" 2> /dev/null || [ "$tries" -ge 60 ]; do
-		tries=$((tries + 1))
-		sleep 0.5
+	# Again where it was missed: the Heltec pings once, 3 s after its start,
+	# and on a loaded host another board may not have started by then.
+	for try in 1 2 3; do
+		(cd "$root" && XDG_RUNTIME_DIR=$root/run-lora HULL_ESP_LORA_QEMU=$LORA_QEMU \
+			exec timeout -k 2 60 "$hull" run -f "$root/lora.conf" > "$root/lora.out" 2>&1) &
+		runner=$!
+		tries=0
+		until grep -q 'la | got pong' "$root/lora.out" 2> /dev/null || [ "$tries" -ge 60 ]; do
+			tries=$((tries + 1))
+			sleep 0.5
+		done
+		for board in la lb ls lv; do
+			XDG_RUNTIME_DIR=$root/run-lora timeout 30 "$hull" stop "$board" > /dev/null 2>&1
+		done
+		wait "$runner"
+		grep -q 'la | got pong' "$root/lora.out" && break
 	done
-	XDG_RUNTIME_DIR=$root/run-lora timeout 30 "$hull" stop la > /dev/null 2>&1
-	XDG_RUNTIME_DIR=$root/run-lora timeout 30 "$hull" stop lb > /dev/null 2>&1
-	XDG_RUNTIME_DIR=$root/run-lora timeout 30 "$hull" stop ls > /dev/null 2>&1
-	XDG_RUNTIME_DIR=$root/run-lora timeout 30 "$hull" stop lv > /dev/null 2>&1
-	wait "$runner"
 	cases=$((cases + 1))
 	grep -q 'la | radio 12' "$root/lora.out" && grep -q 'lb | radio 12' "$root/lora.out" ||
 		fail "a Heltec's firmware did not read its SX1276" "$(cat "$root/lora.out")"

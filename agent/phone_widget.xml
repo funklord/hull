@@ -1,0 +1,29 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- hull-phone-widget.apk's manifest: phone_widget.java has what it is. -->
+<manifest xmlns:android="http://schemas.android.com/apk/res/android"
+	package="se.vibes.hull.widget"
+	android:versionCode="1"
+	android:versionName="1">
+	<uses-sdk android:minSdkVersion="26" android:targetSdkVersion="35" />
+	<uses-permission android:name="android.permission.QUERY_ALL_PACKAGES" />
+	<application
+		android:label="hull widget"
+		android:hasCode="true"
+		android:allowBackup="false">
+		<activity
+			android:name=".phone_widget$home"
+			android:exported="true"
+			android:launchMode="singleTask"
+			android:stateNotNeeded="true"
+			android:resumeWhilePausing="true"
+			android:configChanges="orientation|screenSize|smallestScreenSize|screenLayout|density|keyboard|keyboardHidden|navigation|uiMode|fontScale|locale|layoutDirection"
+			android:theme="@android:style/Theme.DeviceDefault.Wallpaper.NoTitleBar">
+			<intent-filter>
+				<action android:name="android.intent.action.MAIN" />
+				<category android:name="android.intent.category.HOME" />
+				<category android:name="android.intent.category.DEFAULT" />
+			</intent-filter>
+		</activity>
+		<receiver android:name=".phone_widget$list" android:exported="true" />
+	</application>
+</manifest>
