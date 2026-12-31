@@ -158,7 +158,10 @@ them has:
   (`l2test`, GATT), each hearing the others by `hull air house place
   NAME X Y tx=0` -- 5 m apart a scan reports -61 dBm, past about 46 m
   nothing -- and a link drops by its supervision timeout when one walks
-  out of range.
+  out of range. The same line on an ESP32-C3 or S3 board puts the
+  controller its firmware drives on that air, so a phone's or a gateway's
+  side can be tested against the firmware as built: pairing, GATT, and
+  walking away.
 - **802.15.4 and 6LoWPAN between machines.** `(wpan (air "house")
   (channel 15))` gives a vm `wpan0`, the radio under Thread and Zigbee,
   on that air: `ip link add link wpan0 name lowpan0 type lowpan` in the

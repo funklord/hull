@@ -737,7 +737,7 @@ help:
 	@echo '  check-virtualbox  hull run on VirtualBox, inside a vm, as the user'
 	@echo '  check-root    root mode'"'"'s native grants, hull-root setuid, inside a vm'
 	@echo '  check-air     a roam between access points on an air, three vms, and an ESP32 joining them'
-	@echo '  check-ble     Bluetooth LE on an air: a scan by distance, a link walked out of range'
+	@echo '  check-ble     Bluetooth LE on an air: a scan by distance, a link walked out of range, and two boards'"'"' own'
 	@echo '  check-wpan    802.15.4 on an air: 6LoWPAN pings by distance and channel'
 	@echo '  check-gnss    a vm'"'"'s GNSS receiver following its walk on an air, one vm'
 	@echo '  check-quiet   a guaranteed machine'"'"'s work with the host loaded, measured'
@@ -2347,8 +2347,13 @@ check-modem: $(HULL) $(AGENT_BIN)
 
 # Bluetooth LE between vms on an air, the agent their controller: a scan by
 # distance and a connection that walking away drops (project.md section 8.3).
+# Then an ESP32-C3's and an S3's own, with a vm, where make esp-qemu-lora has
+# built their qemus (HULL_ESP_LORA_QEMU names others). Both run, and either
+# failing fails the target.
 check-ble: $(HULL) $(AGENT_BIN)
-	BUILD_DIR='$(BUILD_DIR)' sh test/ble_test.sh '$(HULL)'
+	BUILD_DIR='$(BUILD_DIR)' sh test/ble_test.sh '$(HULL)'; first=$$?; \
+		HULL_ESP_LORA_QEMU='$(or $(HULL_ESP_LORA_QEMU),$(if $(wildcard $(ESP_QEMU_LORA)),$(abspath $(ESP_QEMU_LORA))))' \
+		BUILD_DIR='$(BUILD_DIR)' sh test/ble_board_test.sh '$(HULL)' && [ $$first -eq 0 ]
 
 # IEEE 802.15.4 between vms on an air, hwsim's wpan0 and the agent its air:
 # 6LoWPAN pings at 10 and 60 m, none at 300 m or on another channel
@@ -2804,6 +2809,8 @@ ESP_PATCH_NEW = hw/xtensa/esp8266.c \
                 hw/core/esp_bod.c \
                 include/hw/block/flash_fault.h \
                 hw/misc/esp32s3_wifi.c \
+                hw/misc/esp32c3_ble.c \
+                include/hw/misc/esp32c3_ble.h \
                 include/hw/misc/esp32s3_wifi.h \
                 include/hw/block/flash_busy.h \
                 include/hw/block/flash_cut.h \

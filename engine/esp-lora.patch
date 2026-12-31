@@ -15574,10 +15574,10 @@ index 0000000..b50096f
 +type_init(esp32_wifi_register_types)
 diff --git a/hw/misc/esp32_wifi_ap.c b/hw/misc/esp32_wifi_ap.c
 new file mode 100644
-index 0000000..7e35ee3
+index 0000000..a9ae3b1
 --- /dev/null
 +++ b/hw/misc/esp32_wifi_ap.c
-@@ -0,0 +1,2034 @@
+@@ -0,0 +1,2090 @@
 +/**
 + * QEMU WLAN access point emulation
 + *
@@ -16356,6 +16356,57 @@ index 0000000..7e35ee3
 +    }
 +}
 +
++/* Bluetooth on the same air, a radio of the chip's beside this one
++ * (esp32c3_ble.c): what listens, and what it asks of the air. */
++static struct {
++    void (*heard)(void *opaque, const uint8_t *f, uint32_t n);
++    void *opaque;
++    Esp32WifiState *s;
++} beside;
++
++void esp32_wifi_air_listen(void (*heard)(void *opaque, const uint8_t *f, uint32_t n), void *opaque)
++{
++    beside.heard = heard;
++    beside.opaque = opaque;
++}
++
++/* A frame of `n` bytes sent, its Ethernet header filled in here. */
++void esp32_wifi_air_put(uint8_t *f, uint32_t n)
++{
++    uint8_t length[4];
++
++    if (beside.s == NULL || !Esp32_WLAN_on_air(beside.s)) {
++        return;
++    }
++    memset(f, 0xff, 6);
++    memcpy(f + 6, air.nic, 6);
++    stw_be_p(f + 12, AIR_TYPE);
++    stl_be_p(length, n);
++    qemu_chr_fe_write_all(&beside.s->air, length, 4);
++    qemu_chr_fe_write_all(&beside.s->air, f, n);
++}
++
++/* What is heard from the machine whose air NIC is `nic`, in dBm. */
++int esp32_wifi_air_signal(const uint8_t *nic)
++{
++    int found = AIR_NEAR;
++
++    for (unsigned i = 0; i < air.table_count; i++) {
++        if (memcmp(air.table[i].nic, nic, 6) == 0) {
++            if (air.table[i].index == 255) {
++                return air.table[i].signal;
++            }
++            found = air.table[i].signal;
++        }
++    }
++    return found;
++}
++
++bool esp32_wifi_air_ours(const uint8_t *nic)
++{
++    return memcmp(nic, air.nic, 6) == 0;
++}
++
 +/* An air frame of `n` bytes, from its Ethernet header on. */
 +static void air_hear(Esp32WifiState *s, const uint8_t *f, uint32_t n)
 +{
@@ -16377,6 +16428,10 @@ index 0000000..7e35ee3
 +            air.table[air.table_count].signal = (int8_t)f[at + 7];
 +            air.table_count++;
 +        }
++        return;
++    }
++    if (f[14] != AIR_FRAME && beside.heard != NULL && memcmp(f + 6, air.nic, 6) != 0) {
++        beside.heard(beside.opaque, f, n);
 +        return;
 +    }
 +    if (f[14] != AIR_FRAME || n < AIR_HEAD + 10 || length > AIR_MAX_80211 || !memcmp(f + 6, air.nic, 6)) {
@@ -16466,6 +16521,7 @@ index 0000000..7e35ee3
 +    for (int i = 0; i < 6; i++) {
 +        air.nic[i] = b[i];
 +    }
++    beside.s = s;
 +    qemu_chr_fe_set_handlers(&s->air, air_can_receive, air_receive, NULL, NULL, s, NULL, true);
 +    atexit(rx_totals);
 +    printf("esp32_wifi: air: the radio is on hull's air as %s, no access point of its own\n", s->air_nic);
@@ -19271,6 +19327,1636 @@ index 0000000..162a310
 +}
 +
 +type_init(esp32c3_ana_register_types)
+diff --git a/hw/misc/esp32c3_ble.c b/hw/misc/esp32c3_ble.c
+new file mode 100644
+index 0000000..dea148c
+--- /dev/null
++++ b/hw/misc/esp32c3_ble.c
+@@ -0,0 +1,1624 @@
++/*
++ * The Bluetooth LE controller of an ESP32-C3 and an ESP32-S3: RivieraWaves'
++ * core at 0x60031000, driven by the link layer in the chip's ROM and
++ * ESP-IDF's libbtdm_app.a.
++ *
++ * Its exchange memory is the guest's own RAM, a page of it at a time where
++ * the base registers say. The link layer fills an entry of the exchange
++ * table there -- when, for how long and which activity's control structure --
++ * and gives the entry's number to 0x100; the core runs it at its time and
++ * tells how it ended.
++ *
++ * This program is free software; you can redistribute it and/or modify
++ * it under the terms of the GNU General Public License version 2 or
++ * (at your option) any later version.
++ */
++
++#include "qemu/osdep.h"
++#include "qemu/log.h"
++#include "qemu/error-report.h"
++#include "qapi/error.h"
++#include "hw/qdev-properties.h"
++#include "hw/qdev-properties-system.h"
++#include "qemu/timer.h"
++#include "hw/irq.h"
++#include "crypto/aes.h"
++#include "exec/address-spaces.h"
++#include "qemu/guest-random.h"
++#include "hw/misc/esp32_wifi.h"
++#include "hw/misc/esp32c3_ble.h"
++#include "trace.h"
++
++/* The most an event is late by the controller's own clock. */
++#define LATE_NS 50000
++
++enum {
++    CNTL = 0x000, VERSION = 0x004, INT_ENABLE = 0x00c, INT_STATUS = 0x010, INT_CLEAR = 0x018,
++    CLOCK = 0x01c, FINE = 0x020, AES_CNTL = 0x0b0, AES_KEY_0 = 0x0b4, AES_AT = 0x0c4,
++    TARGET_10MS = 0x0e4, TARGET_HS = 0x0e8, TARGET_HUS = 0x0ec, TARGET_HUS_FINE = 0x0f0,
++    RUN = 0x100, EM_BASE = 0x204, EM_BASE_MORE = 0x220, EM_VALID = 0x2c4, INT_FIFO = 0x2d8, FIFO_CLEAR = 0x38c,
++};
++enum {
++    INT_CLOCK = 1 << 0, INT_TX = 1 << 1, INT_RX = 1 << 2, INT_WAKE = 1 << 3, INT_END = 1 << 5, INT_SKIP = 1 << 6,
++    INT_CRYPT = 1 << 7, INT_ERROR = 1 << 8, INT_10MS = 1 << 9, INT_HS = 1 << 10, INT_HUS = 1 << 11, INT_SW = 1 << 12,
++};
++#define HALF_SLOT_NS 312500
++#define CLOCK_MASK   0x0fffffff
++
++static void update(Esp32c3BleState *s)
++{
++    qemu_set_irq(s->irq, s->fifo_count != 0 || (s->pending & s->regs[INT_ENABLE / 4]) != 0);
++}
++
++/* An event told: in the status, and in the queue the interrupt handler reads
++ * them from one at a time, with the exchange table entry it is of. */
++static void tell(Esp32c3BleState *s, uint32_t what, unsigned entry)
++{
++    trace_esp32c3_ble_told(what, entry, (s->regs[INT_ENABLE / 4] & what) != 0);
++    if (!(s->regs[INT_ENABLE / 4] & what)) {
++        return;
++    }
++    s->pending |= what;
++    if (s->fifo_count < ESP32C3_BLE_FIFO) {
++        s->fifo[s->fifo_count++] = what | entry << 28;
++    }
++    update(s);
++}
++
++/*
++ * The controller's own clock, which nothing but its link layer reads. It
++ * waits for what is due by it: where the host stood still, the guest's time
++ * jumps past events the link layer would cancel as missed, and its cancelling
++ * of a connection's event races with data queued to it, which no radio of a
++ * chip running at its own pace meets.
++ */
++static int64_t now_ns(Esp32c3BleState *s)
++{
++    int64_t now = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) - s->zero;
++
++    if (s->next >= 0 && now > s->next + LATE_NS) {
++        s->zero += now - (s->next + LATE_NS);
++        now = s->next + LATE_NS;
++    }
++    return now;
++}
++
++static uint32_t half_slots(int64_t ns)
++{
++    return (ns / HALF_SLOT_NS) & CLOCK_MASK;
++}
++
++/* When the clock next reads `hs`, in its own nanoseconds: ahead by half its
++ * range at most, or behind and so already. */
++static int64_t clock_at(Esp32c3BleState *s, uint32_t hs)
++{
++    int64_t now = now_ns(s) / HALF_SLOT_NS;
++    int32_t ahead = (int32_t)(((hs - (uint32_t)now) & CLOCK_MASK) << 4) >> 4;
++
++    return (now + ahead) * HALF_SLOT_NS;
++}
++
++static hwaddr em_address(Esp32c3BleState *s, uint32_t offset, bool *there)
++{
++    /* The page's register is found as the ROM's table has it: the one whose
++     * start, bits 31:18 in words, is the last at or below the offset. */
++    uint32_t best = 0, start = 0;
++
++    *there = false;
++    for (int i = 0; i < 56; i++) {
++        uint32_t reg = s->regs[(i < 48 ? EM_BASE + 4 * i : EM_BASE_MORE + 4 * i) / 4];
++        uint32_t at = (reg >> 18) << 2;
++
++        if ((reg & 0x3ffff) != 0 && at <= offset && (!*there || at >= start)) {
++            best = reg;
++            start = at;
++            *there = true;
++        }
++    }
++    return (0x3fc00000 | ((best << 2) & 0xfffff)) + offset - start;
++}
++
++static uint16_t em_read(Esp32c3BleState *s, uint32_t offset)
++{
++    bool there;
++    hwaddr at = em_address(s, offset, &there);
++    uint8_t b[2] = { 0, 0 };
++
++    if (there) {
++        address_space_read(&address_space_memory, at, MEMTXATTRS_UNSPECIFIED, b, 2);
++    }
++    return lduw_le_p(b);
++}
++
++static void em_write(Esp32c3BleState *s, uint32_t offset, uint16_t value)
++{
++    bool there;
++    hwaddr at = em_address(s, offset, &there);
++    uint8_t b[2];
++
++    stw_le_p(b, value);
++    if (there) {
++        address_space_write(&address_space_memory, at, MEMTXATTRS_UNSPECIFIED, b, 2);
++    }
++}
++
++static void entry_status(Esp32c3BleState *s, unsigned entry, unsigned status)
++{
++    em_write(s, 16 * entry, (em_read(s, 16 * entry) & ~0x38) | status << 3);
++}
++
++static int64_t entry_time(Esp32c3BleState *s, unsigned entry)
++{
++    uint32_t hs = em_read(s, 16 * entry + 2) | (uint32_t)(em_read(s, 16 * entry + 4) & 0xfff) << 16;
++
++    return clock_at(s, hs) + (int64_t)(0x270 - (em_read(s, 16 * entry + 6) & 0x3ff)) * 500;
++}
++
++/* What the entry's duration field says, in ns. */
++static int64_t entry_length(Esp32c3BleState *s, unsigned entry)
++{
++    uint16_t d = em_read(s, 16 * entry + 0xa);
++
++    return d & 0x8000 ? (d & 0x7fff) * (int64_t)HALF_SLOT_NS : d * 1000LL;
++}
++
++static uint32_t entry_cs(Esp32c3BleState *s, unsigned entry)
++{
++    return em_read(s, 16 * entry + 8) * 2;
++}
++
++/* --- packets, to and from the exchange memory ------------------------------ */
++
++/* The formats of a control structure, bits 4:0 of its first halfword. */
++enum {
++    FORMAT_CENTRAL = 2, FORMAT_PERIPHERAL = 3, FORMAT_ADVERTISE = 4, FORMAT_ADVERTISE_LOW = 5, FORMAT_ADVERTISE_EXT = 6,
++    FORMAT_SCAN = 8, FORMAT_SCAN_ACTIVE = 9, FORMAT_SCAN_EXT = 10, FORMAT_SCAN_ACTIVE_EXT = 11,
++    FORMAT_INITIATE = 14, FORMAT_INITIATE_EXT = 15,
++};
++/* A control structure's fields. */
++enum {
++    CS_FORMAT = 0x00, CS_LINK = 0x02, CS_ADDRESS = 0x06, CS_ACCESS = 0x0c, CS_FILTER = 0x14, CS_CHANNEL = 0x16,
++    CS_WINDOW = 0x1a, CS_TX = 0x1c, CS_PEER = 0x2c, CS_PEER_TYPE = 0x32, CS_WIN_OFFSET = 0x44, CS_COUNTER = 0x50,
++};
++#define FILTER_SHIFT      8       /* the accept list: 1 for whom to hear, 2 for whom to be connected by */
++#define FILTER_PEER_ENTRY (1 << 1) /* CS_PEER is a resolving list entry's offset, not an address */
++#define FILTER_OWN_PRIVATE (1 << 2) /* and the address sent under is that entry's own private one */
++#define FILTER_RESOLVE    (1 << 6)
++#define LINK_RANDOM       (1 << 7)
++#define LINK_RX_SEALED    (1 << 8)
++#define LINK_TX_SEALED    (1 << 9)
++#define DONE              0x8000
++#define MIC               4
++#define RX_DESCRIPTORS    0x1000
++#define ACCEPT_LIST       0x0c00
++#define ACCEPT_ENTRIES    12
++/* The resolving list: an entry to each peer whose private addresses are
++ * known by their key, with the identity it has. */
++#define RESOLVE_LIST      0x0c60
++#define RESOLVE_ENTRIES   10
++#define RESOLVE_SIZE      52
++enum {
++    RE_FLAGS = 0x00, RE_PEER_KEY = 0x02, RE_PEER_PRIVATE = 0x12, RE_IDENTITY = 0x18, RE_OWN_KEY = 0x1e,
++    RE_OWN_PRIVATE = 0x2e,
++};
++#define RE_USED           (1 << 15)
++#define RE_DEVICE_MODE    (1 << 11) /* the peer's identity address is heard too */
++#define RE_OWN_VALID      (1 << 7)
++#define RE_OWN_RENEW      (1 << 6)
++#define RE_OWN_KEYED      (1 << 5)
++#define RE_PEER_VALID     (1 << 3)
++#define RE_PEER_RENEW     (1 << 2)
++#define RE_PEER_KEYED     (1 << 1)
++#define RE_IDENTITY_TYPE  (1 << 0)
++/* A packet's preamble and access address at 1 Mbit/s, after which it is
++ * noticed and its time taken. */
++#define SYNC_NS           40000
++
++static void em_get(Esp32c3BleState *s, uint32_t offset, uint8_t *to, unsigned n)
++{
++    for (unsigned i = 0; i < n; i++) {
++        to[i] = em_read(s, (offset + i) & ~1u) >> (8 * ((offset + i) & 1));
++    }
++}
++
++static void em_put(Esp32c3BleState *s, uint32_t offset, const uint8_t *from, unsigned n)
++{
++    bool there;
++    hwaddr at = em_address(s, offset, &there);
++
++    if (there && n != 0) {
++        address_space_write(&address_space_memory, at, MEMTXATTRS_UNSPECIFIED, from, n);
++    }
++}
++
++/* The hash of a private address's upper half under a key of the list's. */
++static void private_hash(Esp32c3BleState *s, uint32_t key_at, const uint8_t *random, uint8_t *hash)
++{
++    uint8_t key_lsb[16], key[16], in[16] = { 0 }, out[16];
++    AES_KEY schedule;
++
++    em_get(s, key_at, key_lsb, 16);
++    for (int i = 0; i < 16; i++) {
++        key[i] = key_lsb[15 - i];
++    }
++    for (int i = 0; i < 3; i++) {
++        in[13 + i] = random[2 - i];
++    }
++    AES_set_encrypt_key(key, 128, &schedule);
++    AES_encrypt(in, out, &schedule);
++    for (int i = 0; i < 3; i++) {
++        hash[i] = out[15 - i];
++    }
++}
++
++/* A private address of an entry's, made anew where its firmware has asked
++ * for one, as it does each time they are to change; false where it has no
++ * key for it, the identity then being used. */
++static bool private_address(Esp32c3BleState *s, uint32_t entry, bool own, uint8_t *address)
++{
++    uint16_t flags = em_read(s, entry), keyed = own ? RE_OWN_KEYED : RE_PEER_KEYED;
++    uint16_t renew = own ? RE_OWN_RENEW : RE_PEER_RENEW, valid = own ? RE_OWN_VALID : RE_PEER_VALID;
++    uint32_t at = entry + (own ? RE_OWN_PRIVATE : RE_PEER_PRIVATE);
++
++    if (!(flags & RE_USED) || !(flags & keyed)) {
++        return false;
++    }
++    if ((flags & renew) || !(flags & valid)) {
++        qemu_guest_getrandom_nofail(address + 3, 3);
++        address[5] = (address[5] & 0x3f) | 0x40;
++        private_hash(s, entry + (own ? RE_OWN_KEY : RE_PEER_KEY), address + 3, address);
++        em_put(s, at, address, 6);
++        em_write(s, entry, (flags & ~renew) | valid);
++    } else {
++        em_get(s, at, address, 6);
++    }
++    return true;
++}
++
++/* The entry an address heard is of, by identity or by the key; 0 where it
++ * is of none. The private address is left in it, where the firmware looks. */
++static uint32_t entry_of(Esp32c3BleState *s, unsigned type, const uint8_t *address)
++{
++    for (unsigned i = 0; i < RESOLVE_ENTRIES; i++) {
++        uint32_t entry = RESOLVE_LIST + RESOLVE_SIZE * i;
++        uint16_t flags = em_read(s, entry);
++        uint8_t is[6];
++
++        if (!(flags & RE_USED)) {
++            continue;
++        }
++        em_get(s, entry + RE_IDENTITY, is, 6);
++        if ((flags & RE_IDENTITY_TYPE) == type && memcmp(is, address, 6) == 0) {
++            if ((flags & RE_PEER_KEYED) && !(flags & RE_DEVICE_MODE)) {
++                return 0;       /* a peer that is to be private and is not */
++            }
++            em_write(s, entry, flags & ~RE_PEER_VALID);
++            return entry;
++        }
++        if (type == 1 && (address[5] & 0xc0) == 0x40 && (flags & RE_PEER_KEYED)) {
++            private_hash(s, entry + RE_PEER_KEY, address + 3, is);
++            if (memcmp(is, address, 3) == 0) {
++                em_put(s, entry + RE_PEER_PRIVATE, address, 6);
++                em_write(s, entry, (flags & ~RE_PEER_RENEW) | RE_PEER_VALID);
++                return entry;
++            }
++        }
++    }
++    return 0;
++}
++
++/* The address an activity is sent under, and its type. */
++static unsigned own_address(Esp32c3BleState *s, uint32_t cs, uint8_t *address)
++{
++    uint16_t filter = em_read(s, cs + CS_FILTER);
++
++    if ((filter & FILTER_OWN_PRIVATE) && (filter & FILTER_PEER_ENTRY) &&
++        private_address(s, em_read(s, cs + CS_PEER), true, address)) {
++        return 1;
++    }
++    em_get(s, cs + CS_ADDRESS, address, 6);
++    return !!(em_read(s, cs + CS_LINK) & LINK_RANDOM);
++}
++
++/* Whether an address and its type are the activity's own: the one it is
++ * given, or a private one it has gone under. */
++static bool is_own(Esp32c3BleState *s, uint32_t cs, unsigned type, const uint8_t *address)
++{
++    uint8_t own[6];
++
++    if (own_address(s, cs, own) == type && memcmp(own, address, 6) == 0) {
++        return true;
++    }
++    for (unsigned i = 0; type == 1 && (address[5] & 0xc0) == 0x40 && i < RESOLVE_ENTRIES; i++) {
++        uint32_t entry = RESOLVE_LIST + RESOLVE_SIZE * i;
++        uint16_t flags = em_read(s, entry);
++
++        if ((flags & RE_USED) && (flags & RE_OWN_KEYED)) {
++            private_hash(s, entry + RE_OWN_KEY, address + 3, own);
++            if (memcmp(own, address, 3) == 0) {
++                return true;
++            }
++        }
++    }
++    return false;
++}
++
++/* A packet that began at `at` given to the firmware, in the next receive
++ * descriptor of its ring; false where it has none free, the packet lost as
++ * the chip loses it. `entry` is the sender's in the resolving list, or 0. */
++static bool receive(Esp32c3BleState *s, uint32_t cs, uint16_t header, const uint8_t *payload, unsigned n, int rssi,
++                    int64_t at, uint32_t entry)
++{
++    unsigned activity = em_read(s, cs + CS_LINK) & 0x1f, channel = em_read(s, cs + CS_CHANNEL) & 0x3f;
++    uint32_t d = s->rx_at;
++    uint16_t next = em_read(s, d);
++    uint16_t buffer = em_read(s, d + 0x12);
++    uint32_t hs = half_slots(at + SYNC_NS);
++
++    if ((next & DONE) || buffer == 0) {
++        qemu_log_mask(LOG_GUEST_ERROR, "esp32c3_ble: a packet lost, the receive descriptors all in use\n");
++        return false;
++    }
++    em_put(s, buffer, payload, n);
++    em_write(s, d + 0x2, 0);
++    em_write(s, d + 0x4, header);
++    em_write(s, d + 0x6, (uint8_t)(int8_t)rssi | channel << 8);
++    em_write(s, d + 0x8, hs);
++    em_write(s, d + 0xa, hs >> 16);
++    em_write(s, d + 0xc, (0x270 - ((at + SYNC_NS) % HALF_SLOT_NS) / 500) | activity << 11);
++    em_write(s, d + 0xe, entry);
++    em_write(s, d + 0x10, 0);
++    em_write(s, d, next | DONE);
++    s->rx_at = next & 0x7fff;
++    return true;
++}
++
++/* The accept list holds identities, which a private address stands for. */
++static bool address_listed(Esp32c3BleState *s, unsigned type, const uint8_t *address, uint32_t entry)
++{
++    uint8_t identity[6];
++
++    if (entry != 0) {
++        type = em_read(s, entry) & RE_IDENTITY_TYPE;
++        em_get(s, entry + RE_IDENTITY, identity, 6);
++        address = identity;
++    }
++    for (unsigned i = 0; i < ACCEPT_ENTRIES; i++) {
++        uint16_t e = em_read(s, ACCEPT_LIST + 8 * i);
++        uint8_t of[6];
++
++        if ((e & 0x8000) && ((e >> 14) & 1) == type) {
++            em_get(s, ACCEPT_LIST + 8 * i + 2, of, 6);
++            if (memcmp(of, address, 6) == 0) {
++                return true;
++            }
++        }
++    }
++    return false;
++}
++
++/* --- the air ---------------------------------------------------------------
++ *
++ * The frames hull's agent sends for its vms' controllers (agent/ble.c), on
++ * the air's NIC the WiFi radio is on: an advert whole, its scan response with
++ * it, and a link's operations. What travels is what the hosts have to say,
++ * so this device is each peer's link layer toward its firmware: it answers
++ * the link layer's own control PDUs itself.
++ */
++enum {
++    AIR_SIGNAL = 2, AIR_ADVERT = 5, AIR_LINK = 6,
++};
++enum {
++    AIR_CONNECT = 1, AIR_ACCEPT, AIR_DATA, AIR_TERMINATE, AIR_KEEPALIVE, AIR_ENCRYPT, AIR_ENCRYPTED, AIR_UPDATE,
++};
++#define AIR_TYPE        0x88b5
++#define AIR_NEAR        (-50)   /* what is heard where the table names nobody */
++#define AIR_FLOOR       (-90)
++#define KEEPALIVE_MS    100
++#define ADVERT_FLOOR_NS (50 * SCALE_MS)     /* the fastest an advert is sent on */
++#define CONNECT_AGAIN_NS (500 * SCALE_MS)
++#define LONGEST_IN      4096                /* PDUs waiting for a firmware that does not take them */
++/* The link layer's control PDUs. */
++enum {
++    LL_CONNECTION_UPDATE_IND = 0x00, LL_CHANNEL_MAP_IND, LL_TERMINATE_IND, LL_ENC_REQ, LL_ENC_RSP, LL_START_ENC_REQ,
++    LL_START_ENC_RSP, LL_UNKNOWN_RSP, LL_FEATURE_REQ, LL_FEATURE_RSP, LL_PAUSE_ENC_REQ, LL_PAUSE_ENC_RSP, LL_VERSION_IND,
++    LL_REJECT_IND, LL_PERIPHERAL_FEATURE_REQ, LL_CONNECTION_PARAM_REQ, LL_CONNECTION_PARAM_RSP, LL_REJECT_EXT_IND,
++    LL_PING_REQ, LL_PING_RSP, LL_LENGTH_REQ, LL_LENGTH_RSP, LL_PHY_REQ,
++};
++
++typedef struct {
++    uint8_t llid;
++    uint8_t n;
++    uint8_t bytes[251];
++} pdu;
++
++/*
++ * The radio's way onto hull's air: a connection of its own, by the property
++ * air, or the WiFi's where it has none, the two radios of a chip then being
++ * one machine's on one air. Each frame has its length before it, 4 bytes, the
++ * most significant first.
++ */
++static struct {
++    CharBackend *chr;                   /* NULL where the WiFi's is used */
++    uint8_t nic[6];
++    uint8_t in[4 + 4096];
++    uint32_t in_length;
++    uint8_t table[64][8];               /* a machine's NIC, its radio or 255 for all, the signal */
++    unsigned table_count;
++} port;
++
++static void air_heard(void *opaque, const uint8_t *f, uint32_t n);
++
++static bool air_ours(const uint8_t *nic)
++{
++    return port.chr != NULL ? memcmp(nic, port.nic, 6) == 0 : esp32_wifi_air_ours(nic);
++}
++
++/* What is heard from the machine whose air NIC is `nic`, in dBm. */
++static int air_signal(const uint8_t *nic)
++{
++    int found = AIR_NEAR;
++
++    if (port.chr == NULL) {
++        return esp32_wifi_air_signal(nic);
++    }
++    for (unsigned i = 0; i < port.table_count; i++) {
++        if (memcmp(port.table[i], nic, 6) == 0) {
++            found = (int8_t)port.table[i][7];
++            if (port.table[i][6] == 255) {
++                break;
++            }
++        }
++    }
++    return found;
++}
++
++/* A frame of `n` bytes sent, its Ethernet header filled in here. */
++static void air_put(uint8_t *f, uint32_t n)
++{
++    uint8_t length[4];
++
++    if (port.chr == NULL) {
++        esp32_wifi_air_put(f, n);
++        return;
++    }
++    memset(f, 0xff, 6);
++    memcpy(f + 6, port.nic, 6);
++    stw_be_p(f + 12, AIR_TYPE);
++    stl_be_p(length, n);
++    qemu_chr_fe_write_all(port.chr, length, 4);
++    qemu_chr_fe_write_all(port.chr, f, n);
++}
++
++static int port_can_receive(void *opaque)
++{
++    return sizeof(port.in) - port.in_length;
++}
++
++static void port_receive(void *opaque, const uint8_t *buf, int size)
++{
++    memcpy(port.in + port.in_length, buf, size);
++    port.in_length += size;
++    while (port.in_length >= 4) {
++        uint32_t n = ldl_be_p(port.in);
++        const uint8_t *f = port.in + 4;
++
++        if (n > sizeof(port.in) - 4) {
++            warn_report("esp32c3_ble: air: a frame of %u bytes, past any radio's: the air's framing is lost", n);
++            port.in_length = 0;
++            return;
++        }
++        if (port.in_length < 4 + n) {
++            return;
++        }
++        if (n >= 15 && lduw_be_p(f + 12) == AIR_TYPE && f[14] == AIR_SIGNAL) {
++            port.table_count = MIN((n - 15) / 8, ARRAY_SIZE(port.table));
++            memcpy(port.table, f + 15, port.table_count * 8);
++        } else if (n >= 16 && lduw_be_p(f + 12) == AIR_TYPE && !air_ours(f + 6)) {
++            air_heard(opaque, f, n);
++        }
++        memmove(port.in, port.in + 4 + n, port.in_length - 4 - n);
++        port.in_length -= 4 + n;
++    }
++}
++
++static void air_link(const uint8_t *nic, unsigned op, const uint8_t *body, unsigned n)
++{
++    uint8_t f[22 + 300] = { [14] = AIR_LINK, [15] = op };
++
++    memcpy(f + 16, nic, 6);
++    if (n != 0) {
++        memcpy(f + 22, body, n);
++    }
++    air_put(f, 22 + n);
++}
++
++static void give(Esp32c3BleLink *l, unsigned llid, const uint8_t *bytes, unsigned n)
++{
++    pdu *p;
++
++    if (g_queue_get_length(l->in) >= LONGEST_IN) {
++        return;
++    }
++    p = g_new(pdu, 1);
++    p->llid = llid;
++    p->n = n;
++    memcpy(p->bytes, bytes, n);
++    g_queue_push_tail(l->in, p);
++}
++
++static void control(Esp32c3BleLink *l, unsigned op, const uint8_t *body, unsigned n)
++{
++    uint8_t b[1 + 32];
++
++    b[0] = op;
++    if (n != 0) {
++        memcpy(b + 1, body, n);
++    }
++    give(l, 3, b, 1 + n);
++}
++
++static Esp32c3BleLink *link_of(Esp32c3BleState *s, const uint8_t *nic)
++{
++    for (int i = 0; i < ESP32C3_BLE_LINKS; i++) {
++        if (s->links[i].used && memcmp(s->links[i].nic, nic, 6) == 0) {
++            return &s->links[i];
++        }
++    }
++    return NULL;
++}
++
++static void link_end(Esp32c3BleLink *l)
++{
++    if (l->used) {
++        trace_esp32c3_ble_link("ended", l->access, l->central);
++    }
++    if (l->in != NULL) {
++        g_queue_free_full(l->in, g_free);
++    }
++    memset(l, 0, sizeof *l);
++}
++
++static Esp32c3BleLink *link_begin(Esp32c3BleState *s, const uint8_t *nic, uint32_t access, bool central)
++{
++    Esp32c3BleLink *l = link_of(s, nic);
++
++    for (int i = 0; l == NULL && i < ESP32C3_BLE_LINKS; i++) {
++        if (!s->links[i].used) {
++            l = &s->links[i];
++        }
++    }
++    if (l == NULL) {
++        return NULL;
++    }
++    link_end(l);
++    l->used = true;
++    trace_esp32c3_ble_link("begun", access, central);
++    memcpy(l->nic, nic, 6);
++    l->access = access;
++    l->central = central;
++    l->in = g_queue_new();
++    l->max_rx = 27;
++    l->run_ns = now_ns(s);
++    l->heard_ms = l->keepalive_ms = qemu_clock_get_ms(QEMU_CLOCK_REALTIME);
++    timer_mod(s->keepalive, l->keepalive_ms + KEEPALIVE_MS);
++    return l;
++}
++
++/* The peer gone, its reason in the PDU the firmware would have had. */
++static void link_close(Esp32c3BleLink *l, uint8_t reason)
++{
++    if (!l->closing) {
++        control(l, LL_TERMINATE_IND, &reason, 1);
++        l->closing = true;
++    }
++}
++
++static void keepalive(void *opaque)
++{
++    Esp32c3BleState *s = opaque;
++    int64_t now = qemu_clock_get_ms(QEMU_CLOCK_REALTIME);
++    bool any = false;
++
++    for (int i = 0; i < ESP32C3_BLE_LINKS; i++) {
++        Esp32c3BleLink *l = &s->links[i];
++
++        if (!l->used) {
++            continue;
++        }
++        if (now_ns(s) - l->run_ns > l->timeout_ns + 2 * NANOSECONDS_PER_SECOND) {
++            /* The firmware has run none of its events: it has given it up. */
++            uint8_t reason = 0x08;
++
++            if (!l->closing) {
++                air_link(l->nic, AIR_TERMINATE, &reason, 1);
++            }
++            link_end(l);
++            continue;
++        }
++        any = true;
++        if (!l->closing) {
++            air_link(l->nic, AIR_KEEPALIVE, NULL, 0);
++        }
++    }
++    if (any) {
++        timer_mod(s->keepalive, now + KEEPALIVE_MS);
++    }
++}
++
++/* Whether the peer still answers: heard of late, above the floor. */
++static bool link_heard(Esp32c3BleLink *l)
++{
++    int64_t limit = MAX(l->timeout_ns / SCALE_MS, 1000);
++
++    return qemu_clock_get_ms(QEMU_CLOCK_REALTIME) - l->heard_ms <= MIN(limit, 2000);
++}
++
++/* The peer's request for encryption, toward a peripheral's firmware. */
++static void encrypt_asked(Esp32c3BleLink *l)
++{
++    uint8_t body[22];
++
++    memcpy(body, l->rand_ediv, 10);
++    qemu_guest_getrandom_nofail(l->skd, 8);
++    memcpy(body + 10, l->skd, 8);
++    qemu_guest_getrandom_nofail(body + 18, 4);
++    l->security = BLE_ASKED;
++    control(l, LL_ENC_REQ, body, 22);
++}
++
++/* The peripheral's last word of a link's encryption, once the firmware has
++ * said its own and the peer that it has the same key. */
++static void encrypted(Esp32c3BleLink *l)
++{
++    if (l->security == BLE_STARTING && l->agreed) {
++        control(l, LL_START_ENC_RSP, NULL, 0);
++        l->security = BLE_ENCRYPTED;
++    }
++}
++
++/* A control PDU of the firmware's, answered as the peer's link layer would. */
++static void control_sent(Esp32c3BleState *s, Esp32c3BleLink *l, const uint8_t *b, unsigned n)
++{
++    /* Encryption, the extended reject and data length. */
++    static const uint8_t features[8] = { 0x25 };
++    /* 5.0, of no company's number, 0xffff. */
++    static const uint8_t version[5] = { 0x09, 0xff, 0xff, 0, 0 };
++    static const uint8_t lengths[8] = { 251, 0, 0x48, 0x08, 251, 0, 0x48, 0x08 };
++    static const uint8_t unsaid = 0x13;     /* the remote user ended it */
++    uint8_t body[26];
++
++    trace_esp32c3_ble_control(b[0], n, l->security);
++    switch (b[0]) {
++    case LL_CONNECTION_UPDATE_IND:
++        if (n >= 12) {
++            l->timeout_ns = lduw_le_p(b + 8) * (10LL * SCALE_MS);
++            air_link(l->nic, AIR_UPDATE, b + 4, 6);
++        }
++        break;
++    case LL_CHANNEL_MAP_IND:
++        break;
++    case LL_TERMINATE_IND:
++        if (!l->closing) {
++            air_link(l->nic, AIR_TERMINATE, n >= 2 ? b + 1 : &unsaid, 1);
++            l->closing = true;
++        }
++        break;
++    case LL_FEATURE_REQ:
++    case LL_PERIPHERAL_FEATURE_REQ:
++        control(l, LL_FEATURE_RSP, features, 8);
++        break;
++    case LL_VERSION_IND:
++        control(l, LL_VERSION_IND, version, 5);
++        break;
++    case LL_LENGTH_REQ:
++        control(l, LL_LENGTH_RSP, lengths, 8);
++        /* fall through */
++    case LL_LENGTH_RSP:
++        if (n >= 9) {
++            l->max_rx = MIN(MAX(lduw_le_p(b + 1), 27), 251);
++        }
++        break;
++    case LL_PING_REQ:
++        control(l, LL_PING_RSP, NULL, 0);
++        break;
++    case LL_ENC_REQ:
++        /* The key itself is seen where the firmware has the session's made
++         * of it (key_seen), once it has this half of the diversifier. */
++        if (n >= 23) {
++            memcpy(l->rand_ediv, b + 1, 10);
++            memcpy(l->skd, b + 11, 8);
++            qemu_guest_getrandom_nofail(l->skd + 8, 8);
++            memcpy(body, l->skd + 8, 8);
++            qemu_guest_getrandom_nofail(body + 8, 4);
++            l->security = BLE_ASKED;
++            l->agreed = false;
++            /* Its firmware makes the key only once it is told to start, so
++             * it is told at once, and waits in the last step for the peer's
++             * word. A refusal then comes later than a controller's would,
++             * and the firmware ends the link over it. */
++            control(l, LL_ENC_RSP, body, 12);
++            control(l, LL_START_ENC_REQ, NULL, 0);
++        }
++        break;
++    case LL_ENC_RSP:
++        if (n >= 13) {
++            memcpy(l->skd + 8, b + 1, 8);
++        }
++        break;
++    case LL_START_ENC_REQ:
++        /* The peripheral's: it has the key, which key_seen compared. */
++        if (l->security == BLE_KEYED) {
++            l->security = BLE_STARTING;
++            control(l, LL_START_ENC_RSP, NULL, 0);
++        } else {
++            body[0] = 0x3d;
++            air_link(l->nic, AIR_ENCRYPTED, body, 1);
++            link_close(l, 0x3d);
++        }
++        break;
++    case LL_START_ENC_RSP:
++        if (l->central) {
++            l->security = BLE_STARTING;
++            encrypted(l);
++        } else {
++            body[0] = 0;
++            air_link(l->nic, AIR_ENCRYPTED, body, 1);
++            l->security = BLE_ENCRYPTED;
++        }
++        break;
++    case LL_PAUSE_ENC_REQ:
++        control(l, LL_PAUSE_ENC_RSP, NULL, 0);
++        l->security = BLE_PAUSING;
++        break;
++    case LL_PAUSE_ENC_RSP:
++        if (!l->central && l->security == BLE_PAUSING) {
++            control(l, LL_PAUSE_ENC_RSP, NULL, 0);
++            encrypt_asked(l);
++        }
++        break;
++    case LL_REJECT_IND:
++    case LL_REJECT_EXT_IND:
++        if (!l->central && l->security == BLE_ASKED) {
++            body[0] = b[n - 1];
++            air_link(l->nic, AIR_ENCRYPTED, body, 1);
++            l->security = BLE_PLAIN;
++        }
++        break;
++    case LL_UNKNOWN_RSP:
++    case LL_FEATURE_RSP:
++    case LL_PING_RSP:
++        break;
++    default:
++        control(l, LL_UNKNOWN_RSP, b, 1);
++        break;
++    }
++}
++
++static void rearm(Esp32c3BleState *s);
++
++/* A session key made of a diversifier of a link's: with the link's key. */
++static void key_seen(Esp32c3BleState *s, const uint8_t *key, const uint8_t *in)
++{
++    for (int i = 0; i < ESP32C3_BLE_LINKS; i++) {
++        Esp32c3BleLink *l = &s->links[i];
++
++        /* A peripheral has its own half from its firmware only afterwards. */
++        if (!l->used || l->security != BLE_ASKED || memcmp(l->skd, in, l->central ? 16 : 8) != 0) {
++            continue;
++        }
++        if (l->central) {
++            uint8_t body[26];
++
++            memcpy(body, l->rand_ediv, 10);
++            memcpy(body + 10, key, 16);
++            air_link(l->nic, AIR_ENCRYPT, body, 26);
++            l->security = BLE_KEYED;
++        } else if (memcmp(l->ltk, key, 16) == 0) {
++            l->security = BLE_KEYED;
++        }
++    }
++}
++
++/* A block enciphered with AES-128: the key in four registers, the block in
++ * the exchange memory and the result after it, all least significant byte
++ * first. */
++static void encrypt_block(Esp32c3BleState *s)
++{
++    uint8_t key[16], in[16], out[16], key_lsb[16], in_lsb[16];
++    AES_KEY schedule;
++
++    for (int i = 0; i < 16; i++) {
++        key_lsb[i] = s->regs[AES_KEY_0 / 4 + i / 4] >> (8 * (i % 4));
++        key[15 - i] = key_lsb[i];
++    }
++    em_get(s, s->regs[AES_AT / 4], in_lsb, 16);
++    key_seen(s, key_lsb, in_lsb);
++    for (int i = 0; i < 16; i++) {
++        in[15 - i] = in_lsb[i];
++    }
++    AES_set_encrypt_key(key, 128, &schedule);
++    AES_encrypt(in, out, &schedule);
++    for (int i = 0; i < 16; i += 2) {
++        em_write(s, s->regs[AES_AT / 4] + 16 + i, out[15 - i] | out[14 - i] << 8);
++    }
++}
++
++/* --- the exchange table's entries ------------------------------------------ */
++
++static void entry_done(Esp32c3BleState *s, unsigned entry)
++{
++    s->running &= ~(1u << entry);
++    entry_status(s, entry, 3);
++    tell(s, INT_END, entry);
++}
++
++/* The descriptor of an activity's next packet, or 0 where the firmware has
++ * given none. */
++static uint32_t to_send(Esp32c3BleState *s, uint32_t cs)
++{
++    uint32_t d = em_read(s, cs + CS_TX) & 0x7fff;
++
++    return d == 0 || (em_read(s, d) & DONE) ? 0 : d;
++}
++
++static void sent(Esp32c3BleState *s, uint32_t cs, uint32_t d)
++{
++    uint16_t next = em_read(s, d);
++
++    em_write(s, d, next | DONE);
++    em_write(s, cs + CS_TX, next & 0x7fff);
++}
++
++static void advertise(Esp32c3BleState *s, unsigned entry, int64_t at)
++{
++    uint32_t cs = entry_cs(s, entry);
++    unsigned link = em_read(s, cs + CS_LINK), activity = link & 0x1f;
++    uint32_t d = em_read(s, cs + CS_TX) & 0x7fff;
++    uint16_t header = em_read(s, d + 2);
++    unsigned type = header & 0xf, own_type;
++    uint16_t choice = em_read(s, cs + CS_FILTER);
++    uint8_t f[94] = { [14] = AIR_ADVERT, [15] = type };
++
++    if (type != 0 && type != 1 && type != 2 && type != 6) {
++        entry_done(s, entry);   /* extended advertising, which the air does not carry */
++        return;
++    }
++    f[16] = own_type = own_address(s, cs, f + 17);
++    if (type == 1 && (choice & FILTER_PEER_ENTRY)) {
++        uint32_t e = em_read(s, cs + CS_PEER);
++
++        /* A peer that has a key is spoken to by a private address. */
++        f[23] = 1;
++        if (!private_address(s, e, false, f + 24)) {
++            f[23] = em_read(s, e) & RE_IDENTITY_TYPE;
++            em_get(s, e + RE_IDENTITY, f + 24, 6);
++        }
++    } else if (type == 1) {
++        f[23] = em_read(s, cs + CS_PEER_TYPE) & 1;
++        em_get(s, cs + CS_PEER, f + 24, 6);
++    } else {
++        f[30] = MIN(MAX(header >> 8, 6) - 6, 31);
++        em_get(s, em_read(s, d + 4), f + 31, f[30]);
++        /* The PDU's numbers but two are the HCI's event types. */
++        f[15] = type == 6 ? 2 : type == 2 ? 3 : type;
++    }
++    if (f[15] == 0 || f[15] == 2) {
++        uint32_t r = em_read(s, d) & 0x7fff;
++
++        f[62] = MIN(MAX(em_read(s, r + 2) >> 8, 6) - 6, 31);
++        em_get(s, em_read(s, r + 4), f + 63, f[62]);
++    }
++    if (at - s->advertised[activity] >= ADVERT_FLOOR_NS || s->advertised[activity] == 0) {
++        s->advertised[activity] = at;
++        air_put(f, sizeof f);
++    }
++    if (s->connect.heard_ns != 0 && (type == 0 || type == 1)) {
++        const uint8_t *b = s->connect.body;
++        uint32_t from = choice & FILTER_RESOLVE ? entry_of(s, b[0] & 1, b + 1) : 0;
++        bool ours = (b[7] & 1) == own_type && memcmp(b + 8, f + 17, 6) == 0;
++
++        if (ours && type == 1 && (choice & FILTER_PEER_ENTRY)) {
++            ours = from != 0 && from == em_read(s, cs + CS_PEER);
++        } else if (ours && type == 1) {
++            ours = (b[0] & 1) == f[23] && memcmp(b + 1, f + 24, 6) == 0;
++        } else if (ours && (choice >> FILTER_SHIFT & 2)) {
++            ours = address_listed(s, b[0] & 1, b + 1, from);
++        }
++        if (now_ns(s) - s->connect.heard_ns > 2 * NANOSECONDS_PER_SECOND) {
++            s->connect.heard_ns = 0;
++        } else if (ours) {
++            uint8_t p[34], answer[7] = { own_type };
++            Esp32c3BleLink *l;
++            uint16_t interval = lduw_le_p(b + 14);
++            uint32_t access;
++
++            s->connect.heard_ns = 0;
++            memcpy(p, b + 1, 6);
++            memcpy(p + 6, b + 8, 6);
++            qemu_guest_getrandom_nofail(p + 12, 7);     /* the access address and the CRC's start */
++            access = ldl_le_p(p + 12);
++            p[19] = 1;                                  /* the first event within 1.25 ms */
++            stw_le_p(p + 20, 0);
++            memcpy(p + 22, b + 14, 6);                  /* interval, latency, timeout */
++            memset(p + 28, 0xff, 4);
++            p[32] = 0x1f;
++            p[33] = 7;
++            l = link_begin(s, s->connect.nic, access, false);
++            if (l != NULL && receive(s, cs, 5 | (b[0] & 1) << 6 | own_type << 7 | 34 << 8, p, 34,
++                                     air_signal(s->connect.nic), at + 500000, from)) {
++                l->interval = interval * 1250000LL;
++                l->timeout_ns = lduw_le_p(b + 18) * (10LL * SCALE_MS);
++                /* The packet of 352 us, then what the specification leaves before the first. */
++                l->anchor = at + 500000 + 352000 + 1250000;
++                memcpy(answer + 1, f + 17, 6);
++                air_link(l->nic, AIR_ACCEPT, answer, 7);
++                tell(s, INT_RX, entry);
++            } else if (l != NULL) {
++                link_end(l);
++            }
++        }
++    }
++    entry_done(s, entry);
++}
++
++/* An advert heard, given to a scan or an initiator whose window it is in. */
++static void advert_heard(Esp32c3BleState *s, const uint8_t *nic, const uint8_t *f)
++{
++    static const uint8_t pdu_type[4] = { 0, 1, 6, 2 };
++    int rssi = air_signal(nic);
++    unsigned type = f[15] & 3, address_type = f[16] & 1;
++    uint8_t p[37];
++    unsigned n;
++
++    if (rssi < AIR_FLOOR) {
++        return;
++    }
++    memcpy(p, f + 17, 6);
++    if (type == 1) {
++        memcpy(p + 6, f + 24, 6);
++        n = 12;
++    } else {
++        n = 6 + MIN(f[30], 31);
++        memcpy(p + 6, f + 31, n - 6);
++    }
++    for (unsigned i = 0; i < ESP32C3_BLE_ENTRIES; i++) {
++        uint32_t cs, format, d, from;
++        uint16_t choice;
++        bool listed;
++
++        if (!(s->running & 1u << i)) {
++            continue;
++        }
++        cs = entry_cs(s, i);
++        format = em_read(s, cs + CS_FORMAT) & 0x1f;
++        choice = em_read(s, cs + CS_FILTER);
++        if (type == 1 && !is_own(s, cs, f[23] & 1, f + 24)) {
++            continue;
++        }
++        from = choice & FILTER_RESOLVE ? entry_of(s, address_type, f + 17) : 0;
++        listed = !(choice >> FILTER_SHIFT & 1) || address_listed(s, address_type, f + 17, from);
++        if (format >= FORMAT_SCAN && format <= FORMAT_SCAN_ACTIVE_EXT) {
++            if (type != 1 && !listed) {
++                continue;
++            }
++            if (!receive(s, cs, pdu_type[type] | address_type << 6 | (type == 1 ? f[23] & 1 : 0) << 7 | n << 8,
++                         p, n, rssi, now_ns(s), from)) {
++                continue;
++            }
++            d = to_send(s, cs);
++            if ((format & 1) && (type == 0 || type == 2) && d != 0) {
++                uint8_t r[37];
++                unsigned m = 6 + MIN(f[62], 31);
++
++                memcpy(r, f + 17, 6);
++                memcpy(r + 6, f + 63, m - 6);
++                receive(s, cs, 4 | address_type << 6 | m << 8, r, m, rssi, now_ns(s) + 700000, from);
++                em_write(s, d, em_read(s, d) | DONE);
++            }
++            tell(s, INT_RX, i);
++        } else if ((format == FORMAT_INITIATE || format == FORMAT_INITIATE_EXT) && type <= 1) {
++            uint8_t peer[6], body[20];
++
++            em_get(s, cs + CS_PEER, peer, 6);
++            if (choice >> FILTER_SHIFT & 1 ? !listed :
++                choice & FILTER_PEER_ENTRY ? from == 0 || from != em_read(s, cs + CS_PEER) :
++                (em_read(s, cs + CS_PEER_TYPE) & 1) != address_type || memcmp(peer, f + 17, 6) != 0) {
++                continue;
++            }
++            d = to_send(s, cs);
++            if (d == 0 || (s->creating.sent_ns != 0 && memcmp(s->creating.nic, nic, 6) == 0 &&
++                           now_ns(s) - s->creating.sent_ns < CONNECT_AGAIN_NS)) {
++                continue;
++            }
++            body[0] = own_address(s, cs, body + 1);
++            body[7] = address_type;
++            memcpy(body + 8, f + 17, 6);
++            em_get(s, em_read(s, d + 4) + 10, body + 14, 6);
++            s->creating.sent_ns = now_ns(s);
++            s->creating.accepted = false;
++            memcpy(s->creating.nic, nic, 6);
++            s->creating.from = from;
++            memcpy(s->creating.advert, f, sizeof s->creating.advert);
++            air_link(nic, AIR_CONNECT, body, 20);
++        }
++    }
++}
++
++/* The advertiser asked has accepted: the firmware's initiator hears its
++ * advert and has sent its CONNECT_IND, in the window it has open. */
++static void created(Esp32c3BleState *s, unsigned entry)
++{
++    uint32_t cs = entry_cs(s, entry), d = to_send(s, cs), data;
++    const uint8_t *f = s->creating.advert;
++    unsigned n = 6 + MIN(f[30], 31);
++    int64_t at = now_ns(s);
++    Esp32c3BleLink *l;
++    uint8_t p[37], ll[22];
++
++    if (d == 0) {
++        return;
++    }
++    memcpy(p, f + 17, 6);
++    if (f[15] == 1) {
++        memcpy(p + 6, f + 24, 6);
++        n = 12;
++    } else {
++        memcpy(p + 6, f + 31, n - 6);
++    }
++    data = em_read(s, d + 4);
++    em_get(s, data, ll, 22);
++    l = link_begin(s, s->creating.nic, ldl_le_p(ll), true);
++    s->creating.sent_ns = 0;
++    if (l == NULL || !receive(s, cs, f[15] | (f[16] & 1) << 6 | (f[15] == 1 ? f[23] & 1 : 0) << 7 | n << 8, p, n,
++                              air_signal(l->nic), at, s->creating.from)) {
++        return;
++    }
++    l->interval = lduw_le_p(ll + 10) * 1250000LL;
++    l->timeout_ns = lduw_le_p(ll + 14) * (10LL * SCALE_MS);
++    em_write(s, cs + CS_WIN_OFFSET, 0);
++    em_write(s, d, em_read(s, d) | DONE);
++    tell(s, INT_RX, entry);
++    entry_done(s, entry);
++}
++
++static Esp32c3BleLink *link_run(Esp32c3BleState *s, uint32_t cs)
++{
++    uint32_t access = em_read(s, cs + CS_ACCESS) | (uint32_t)em_read(s, cs + CS_ACCESS + 2) << 16;
++
++    for (int i = 0; i < ESP32C3_BLE_LINKS; i++) {
++        if (s->links[i].used && s->links[i].access == access) {
++            return &s->links[i];
++        }
++    }
++    return NULL;
++}
++
++/* A packet each way in a connection's event, begun at `at`. The peer's
++ * comes first where the firmware is the peripheral, which takes its time
++ * from it. False where neither has more. */
++static bool exchange(Esp32c3BleState *s, unsigned entry, Esp32c3BleLink *l, int64_t at)
++{
++    uint32_t cs = entry_cs(s, entry), d;
++    unsigned link = em_read(s, cs + CS_LINK);
++    pdu *p = g_queue_peek_head(l->in);
++    unsigned n = p != NULL ? p->n : 0;
++    unsigned shown = n != 0 && (link & LINK_RX_SEALED) ? n + MIC : n;
++    bool more = g_queue_get_length(l->in) > 1, last = l->closing && p == NULL;
++
++    if (l->central) {
++        at += 230000;               /* the central's packet, at its least, and the space after */
++    }
++    if (!last && receive(s, cs, (p != NULL ? p->llid : 1) | more << 4 | shown << 8, p != NULL ? p->bytes : NULL, n,
++                         air_signal(l->nic), at, 0)) {
++        g_free(g_queue_pop_head(l->in));
++        tell(s, INT_RX, entry);
++    }
++    d = to_send(s, cs);
++    if (d != 0 && !last) {
++        uint16_t header = em_read(s, d + 2);
++        unsigned m = header >> 8, llid = header & 3;
++        uint8_t b[3 + 255];
++
++        if (m >= MIC && (link & LINK_TX_SEALED)) {
++            m -= MIC;
++        }
++        em_get(s, em_read(s, d + 4), b + 3, m);
++        if (llid == 3 && m != 0) {
++            control_sent(s, l, b + 3, m);
++        } else if (m != 0 && !l->closing) {
++            b[0] = llid == 2 ? 2 : 1;
++            stw_le_p(b + 1, m);
++            air_link(l->nic, AIR_DATA, b, 3 + m);
++        }
++        sent(s, cs, d);
++        tell(s, INT_TX, entry);
++    }
++    return g_queue_get_length(l->in) != 0 || (d != 0 && !last);
++}
++
++/* Where the peer is heard no longer, its firmware's supervision ends it. */
++static void connection(Esp32c3BleState *s, unsigned entry, int64_t at)
++{
++    uint32_t cs = entry_cs(s, entry);
++    Esp32c3BleLink *l = link_run(s, cs);
++    int64_t now = now_ns(s);
++
++    if (l == NULL || !link_heard(l)) {
++        entry_done(s, entry);
++        return;
++    }
++    if (s->step[entry] == 0) {
++        l->run_ns = now;
++        if (!l->central) {
++            /* The central's packet is where the interval has it. */
++            if (l->next_interval != 0 && at + l->interval / 2 > l->next_anchor) {
++                l->anchor = l->next_anchor;
++                l->interval = l->next_interval;
++                l->next_interval = 0;
++            }
++            if (at > l->anchor && l->interval > 0) {
++                l->anchor += DIV_ROUND_UP(at - l->anchor, l->interval) * l->interval;
++            }
++            at = l->anchor;
++            if (at > s->until[entry] + l->interval) {
++                entry_done(s, entry);
++                return;
++            }
++        }
++        s->until[entry] = MAX(s->until[entry], at + SCALE_MS);
++        s->step[entry] = at;
++        if (at > now) {
++            return;
++        }
++    }
++    if (exchange(s, entry, l, s->step[entry]) && s->step[entry] + 2500000 < s->until[entry]) {
++        s->step[entry] = MAX(s->step[entry], now) + 1250000;
++        return;
++    }
++    entry_done(s, entry);
++}
++
++/* An entry's time has come. */
++static void begin(Esp32c3BleState *s, unsigned entry)
++{
++    uint32_t cs = entry_cs(s, entry), format = em_read(s, cs + CS_FORMAT) & 0x1f;
++    uint16_t window = em_read(s, cs + CS_WINDOW);
++    int64_t at = entry_time(s, entry);
++
++    /* A scan has the radio for as long as nothing else is to run. */
++    for (unsigned i = 0; i < ESP32C3_BLE_ENTRIES; i++) {
++        if ((s->running & 1u << i) && s->step[i] == 0) {
++            entry_done(s, i);
++        }
++    }
++    s->running |= 1u << entry;
++    s->until[entry] = at + entry_length(s, entry);
++    s->step[entry] = 0;
++    entry_status(s, entry, 2);
++    trace_esp32c3_ble_begin(entry, format, entry_length(s, entry) / 1000, (now_ns(s) - at) / 1000);
++    switch (format) {
++    case FORMAT_CENTRAL:
++    case FORMAT_PERIPHERAL:
++        connection(s, entry, at);
++        break;
++    case FORMAT_ADVERTISE:
++    case FORMAT_ADVERTISE_LOW:
++    case FORMAT_ADVERTISE_EXT:
++        advertise(s, entry, at);
++        break;
++    case FORMAT_INITIATE:
++    case FORMAT_INITIATE_EXT:
++        if (s->creating.sent_ns != 0 && s->creating.accepted) {
++            created(s, entry);
++        }
++        /* fall through */
++    case FORMAT_SCAN:
++    case FORMAT_SCAN_ACTIVE:
++    case FORMAT_SCAN_EXT:
++    case FORMAT_SCAN_ACTIVE_EXT:
++        /* The entry's duration is the least of it, its window the whole. */
++        s->until[entry] = MAX(s->until[entry], at + (window & DONE ? (window & 0x7fff) * 625000LL : window * 2000LL));
++        break;
++    default:
++        qemu_log_mask(LOG_UNIMP, "esp32c3_ble: an event of format %u, ended unanswered\n", format);
++        entry_done(s, entry);
++        break;
++    }
++}
++
++/* A frame of the air's, for Bluetooth. */
++static void air_heard(void *opaque, const uint8_t *f, uint32_t n)
++{
++    Esp32c3BleState *s = opaque;
++    const uint8_t *nic = f + 6, *b = f + 22;
++    unsigned op = f[15];
++    Esp32c3BleLink *l;
++    uint8_t body[23];
++
++    if (f[14] == AIR_ADVERT && n >= 94) {
++        advert_heard(s, nic, f);
++        return;
++    }
++    if (f[14] != AIR_LINK || n < 22 || !air_ours(f + 16)) {
++        return;
++    }
++    n -= 22;
++    l = link_of(s, nic);
++    if (op == AIR_CONNECT || op == AIR_ACCEPT) {
++        if (air_signal(nic) < AIR_FLOOR) {
++            return;
++        }
++        if (op == AIR_CONNECT && l != NULL && l->closing && g_queue_is_empty(l->in)) {
++            link_end(l);        /* over, and its firmware has read so */
++            l = NULL;
++        }
++        if (op == AIR_CONNECT && n >= 20 && l == NULL && lduw_le_p(b + 14) >= 6) {
++            memcpy(s->connect.nic, nic, 6);
++            memcpy(s->connect.body, b, 20);
++            s->connect.heard_ns = now_ns(s) + 1;
++        } else if (op == AIR_ACCEPT && s->creating.sent_ns != 0 && memcmp(s->creating.nic, nic, 6) == 0) {
++            s->creating.accepted = true;
++            for (unsigned i = 0; i < ESP32C3_BLE_ENTRIES; i++) {
++                if ((s->running & 1u << i) &&
++                    (em_read(s, entry_cs(s, i) + CS_FORMAT) & 0x1e) == FORMAT_INITIATE) {
++                    created(s, i);
++                    break;
++                }
++            }
++            rearm(s);
++        }
++        return;
++    }
++    if (l == NULL) {
++        body[0] = 0x08;
++        if (op != AIR_TERMINATE && s->creating.sent_ns == 0) {
++            air_link(nic, AIR_TERMINATE, body, 1);
++        }
++        return;
++    }
++    if (air_signal(nic) >= AIR_FLOOR) {
++        l->heard_ms = qemu_clock_get_ms(QEMU_CLOCK_REALTIME);
++    }
++    switch (op) {
++    case AIR_DATA:
++        if (n >= 3 && lduw_le_p(b + 1) <= n - 3) {
++            unsigned length = lduw_le_p(b + 1), llid = (b[0] & 3) == 1 ? 1 : 2;
++
++            for (unsigned at = 0; at < length; at += l->max_rx, llid = 1) {
++                give(l, llid, b + 3 + at, MIN(length - at, l->max_rx));
++            }
++        }
++        break;
++    case AIR_TERMINATE:
++        link_close(l, n >= 1 ? b[0] : 0x13);
++        break;
++    case AIR_ENCRYPT:
++        if (n >= 26 && !l->central) {
++            memcpy(l->rand_ediv, b, 10);
++            memcpy(l->ltk, b + 10, 16);
++            if (l->security == BLE_ENCRYPTED) {
++                l->security = BLE_PAUSING;
++                control(l, LL_PAUSE_ENC_REQ, NULL, 0);
++            } else {
++                encrypt_asked(l);
++            }
++        }
++        break;
++    case AIR_ENCRYPTED:
++        if (n >= 1 && l->central && (l->security == BLE_KEYED || l->security == BLE_STARTING)) {
++            if (b[0] == 0) {
++                l->agreed = true;
++                encrypted(l);
++            } else if (b[0] == 0x3d) {
++                link_close(l, 0x3d);
++            } else {
++                l->security = BLE_PLAIN;
++                control(l, LL_REJECT_IND, b, 1);
++            }
++        }
++        break;
++    case AIR_UPDATE:
++        /* The peripheral's firmware changes over at an instant, six
++         * intervals on, as the specification asks of a central. */
++        if (n >= 6 && !l->central && l->next_interval == 0 && lduw_le_p(b) >= 6) {
++            uint16_t instant = 0;
++
++            for (unsigned i = 0; i < 32; i++) {
++                uint32_t cs = 0x400 + 90 * i;
++
++                if (link_run(s, cs) == l) {
++                    instant = em_read(s, cs + CS_COUNTER) + 6 + lduw_le_p(b + 2);
++                    l->next_anchor = l->anchor + (6 + lduw_le_p(b + 2)) * l->interval;
++                    break;
++                }
++            }
++            l->next_interval = lduw_le_p(b) * 1250000LL;
++            l->timeout_ns = lduw_le_p(b + 4) * (10LL * SCALE_MS);
++            body[0] = 1;
++            stw_le_p(body + 1, 0);
++            memcpy(body + 3, b, 6);
++            stw_le_p(body + 9, instant);
++            control(l, LL_CONNECTION_UPDATE_IND, body, 11);
++        }
++        break;
++    }
++}
++
++static void due(void *opaque)
++{
++    Esp32c3BleState *s = opaque;
++    int64_t now = now_ns(s);
++
++    if ((s->regs[INT_ENABLE / 4] & INT_10MS) && clock_at(s, s->regs[TARGET_10MS / 4] << 5) <= now &&
++        !(s->pending & INT_10MS)) {
++        tell(s, INT_10MS, 0);
++    }
++    if ((s->regs[INT_ENABLE / 4] & INT_HS) && clock_at(s, s->regs[TARGET_HS / 4]) <= now &&
++        !(s->pending & INT_HS)) {
++        tell(s, INT_HS, 0);
++    }
++    if ((s->regs[INT_ENABLE / 4] & INT_HUS) && !(s->pending & INT_HUS) &&
++        clock_at(s, s->regs[TARGET_HUS / 4]) + (0x270 - (int64_t)(s->regs[TARGET_HUS_FINE / 4] & 0x3ff)) * 500 <= now) {
++        tell(s, INT_HUS, 0);
++    }
++    for (unsigned i = 0; i < ESP32C3_BLE_ENTRIES; i++) {
++        if ((s->running & 1u << i) && s->step[i] != 0) {
++            if (s->step[i] <= now) {
++                connection(s, i, s->step[i]);
++            }
++        } else if ((s->running & 1u << i) && s->until[i] <= now) {
++            entry_done(s, i);
++        }
++        if ((s->queued & 1u << i) && entry_time(s, i) <= now) {
++            s->queued &= ~(1u << i);
++            begin(s, i);
++        }
++    }
++    rearm(s);
++}
++
++static void soonest(int64_t *next, int64_t at)
++{
++    if (*next < 0 || at < *next) {
++        *next = at;
++    }
++}
++
++static void rearm(Esp32c3BleState *s)
++{
++    uint32_t on = s->regs[INT_ENABLE / 4] & ~s->pending;
++    int64_t next = -1;
++
++    if (on & INT_10MS) {
++        soonest(&next, clock_at(s, s->regs[TARGET_10MS / 4] << 5));
++    }
++    if (on & INT_HS) {
++        soonest(&next, clock_at(s, s->regs[TARGET_HS / 4]));
++    }
++    if (on & INT_HUS) {
++        soonest(&next, clock_at(s, s->regs[TARGET_HUS / 4]) +
++                       (0x270 - (int64_t)(s->regs[TARGET_HUS_FINE / 4] & 0x3ff)) * 500);
++    }
++    for (unsigned i = 0; i < ESP32C3_BLE_ENTRIES; i++) {
++        if (s->queued & 1u << i) {
++            soonest(&next, entry_time(s, i));
++        }
++        if (s->running & 1u << i) {
++            soonest(&next, s->step[i] != 0 ? s->step[i] : s->until[i]);
++        }
++    }
++    if (next < 0) {
++        s->next = -1;
++        timer_del(s->timer);
++    } else {
++        s->next = MAX(next, now_ns(s) + 1000);
++        timer_mod(s->timer, s->zero + s->next);
++    }
++}
++
++static uint64_t esp32c3_ble_read(void *opaque, hwaddr addr, unsigned size)
++{
++    Esp32c3BleState *s = opaque;
++    uint32_t r = s->regs[addr / 4];
++
++    switch (addr) {
++    case VERSION:
++        r = 0x09001b00;    /* what the link layer checks for */
++        break;
++    case CLOCK:
++        r = s->regs[CLOCK / 4] & CLOCK_MASK;
++        break;
++    case INT_STATUS:
++        r = s->pending;
++        break;
++    case INT_FIFO:
++        r = s->fifo_count == 0 ? 0 :
++            (s->fifo[0] & 0x1fffff) << 10 | MIN(s->fifo_count, 31) << 5 | (s->fifo[0] >> 28) << 1;
++        break;
++    }
++    return r;
++}
++
++static void esp32c3_ble_write(void *opaque, hwaddr addr, uint64_t value, unsigned size)
++{
++    Esp32c3BleState *s = opaque;
++    int64_t now;
++
++    s->regs[addr / 4] = value;
++    trace_esp32c3_ble_write(addr, value);
++    switch (addr) {
++    case CNTL:
++        /* Bit 27 asks for the software's interrupt; the resets, 28 and up,
++         * are done as they are asked for. */
++        s->regs[CNTL / 4] &= 0x00ffffff;
++        if (value & 0xf0000000) {
++            s->queued = s->running = 0;
++            s->rx_at = RX_DESCRIPTORS;
++        }
++        /* Bits 24 to 26 end the scan, the advertising or the initiating
++         * that runs, which its firmware wants no more. */
++        if (value & 7u << 24) {
++            for (unsigned i = 0; i < ESP32C3_BLE_ENTRIES; i++) {
++                if ((s->running & 1u << i) && s->step[i] == 0) {
++                    entry_done(s, i);
++                }
++            }
++            rearm(s);
++        }
++        if (value & 1u << 27) {
++            tell(s, INT_SW, 0);
++        }
++        break;
++    case INT_ENABLE:
++        update(s);
++        rearm(s);
++        break;
++    case INT_CLEAR:
++        s->pending &= ~value;
++        update(s);
++        rearm(s);
++        break;
++    case FIFO_CLEAR: {
++        unsigned kept = 0;
++
++        for (unsigned i = 0; i < s->fifo_count; i++) {
++            s->fifo[i] &= ~(value & 0x1fffff);
++            if (s->fifo[i] & 0x1fffff) {
++                s->fifo[kept++] = s->fifo[i];
++            }
++        }
++        s->fifo_count = kept;
++        update(s);
++        break;
++    }
++    case INT_FIFO:
++        if ((value & 1) && s->fifo_count != 0) {
++            memmove(s->fifo, s->fifo + 1, --s->fifo_count * sizeof s->fifo[0]);
++        }
++        if (value & 1u << 31) {
++            s->fifo_count = 0;
++        }
++        update(s);
++        break;
++    case CLOCK:
++        /* Bit 31 samples the clock into this register and the next. */
++        if (value & 1u << 31) {
++            now = now_ns(s);
++            s->regs[CLOCK / 4] = half_slots(now);
++            s->regs[FINE / 4] = 0x270 - (now % HALF_SLOT_NS) / 500;
++        }
++        break;
++    case TARGET_10MS:
++    case TARGET_HS:
++    case TARGET_HUS:
++    case TARGET_HUS_FINE:
++        rearm(s);
++        break;
++    case AES_CNTL:
++        if (value & 1) {
++            encrypt_block(s);
++            s->regs[AES_CNTL / 4] &= ~1u;
++            tell(s, INT_CRYPT, 0);
++        }
++        break;
++    case RUN:
++        if (value & 1u << 31) {
++            s->regs[RUN / 4] &= ~(1u << 31);
++            entry_status(s, value & 15, 1);
++            s->queued |= 1u << (value & 15);
++            rearm(s);
++        }
++        break;
++    }
++}
++
++static const MemoryRegionOps esp32c3_ble_ops = {
++    .read = esp32c3_ble_read,
++    .write = esp32c3_ble_write,
++    .endianness = DEVICE_LITTLE_ENDIAN,
++    .impl = { .min_access_size = 4, .max_access_size = 4 },
++};
++
++static void esp32c3_ble_reset(Object *obj, ResetType type)
++{
++    Esp32c3BleState *s = ESP32C3_BLE(obj);
++
++    timer_del(s->timer);
++    timer_del(s->keepalive);
++    for (int i = 0; i < ESP32C3_BLE_LINKS; i++) {
++        link_end(&s->links[i]);
++    }
++    memset(&s->connect, 0, sizeof s->connect);
++    memset(&s->creating, 0, sizeof s->creating);
++    memset(s->advertised, 0, sizeof s->advertised);
++    s->rx_at = RX_DESCRIPTORS;
++    memset(s->regs, 0, sizeof s->regs);
++    s->pending = s->queued = s->running = 0;
++    s->fifo_count = 0;
++    s->zero = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
++    s->next = -1;
++}
++
++static void esp32c3_ble_init(Object *obj)
++{
++    Esp32c3BleState *s = ESP32C3_BLE(obj);
++
++    memory_region_init_io(&s->iomem, obj, &esp32c3_ble_ops, s, TYPE_ESP32C3_BLE, 0x400);
++    sysbus_init_mmio(SYS_BUS_DEVICE(obj), &s->iomem);
++    sysbus_init_irq(SYS_BUS_DEVICE(obj), &s->irq);
++    s->timer = timer_new_ns(QEMU_CLOCK_VIRTUAL, due, s);
++    s->keepalive = timer_new_ms(QEMU_CLOCK_REALTIME, keepalive, s);
++    esp32_wifi_air_listen(air_heard, s);
++}
++
++/* The air of its own, where one is given: its NIC's address, and what comes. */
++static void esp32c3_ble_realize(DeviceState *dev, Error **errp)
++{
++    Esp32c3BleState *s = ESP32C3_BLE(dev);
++    unsigned b[6];
++
++    if (!qemu_chr_fe_backend_connected(&s->air)) {
++        return;
++    }
++    if (s->air_nic == NULL || sscanf(s->air_nic, "%2x:%2x:%2x:%2x:%2x:%2x", &b[0], &b[1], &b[2], &b[3], &b[4],
++                                     &b[5]) != 6) {
++        error_setg(errp, "esp32c3_ble: air-nic is the radio's address on the air, aa:bb:cc:dd:ee:ff");
++        return;
++    }
++    for (int i = 0; i < 6; i++) {
++        port.nic[i] = b[i];
++    }
++    port.chr = &s->air;
++    qemu_chr_fe_set_handlers(&s->air, port_can_receive, port_receive, NULL, NULL, s, NULL, true);
++}
++
++static Property esp32c3_ble_properties[] = {
++    DEFINE_PROP_CHR("air", Esp32c3BleState, air),
++    DEFINE_PROP_STRING("air-nic", Esp32c3BleState, air_nic),
++    DEFINE_PROP_END_OF_LIST(),
++};
++
++static void esp32c3_ble_class_init(ObjectClass *klass, void *data)
++{
++    DeviceClass *dc = DEVICE_CLASS(klass);
++
++    dc->realize = esp32c3_ble_realize;
++    device_class_set_props(dc, esp32c3_ble_properties);
++    RESETTABLE_CLASS(klass)->phases.enter = esp32c3_ble_reset;
++}
++
++static const TypeInfo esp32c3_ble_info = {
++    .name = TYPE_ESP32C3_BLE,
++    .parent = TYPE_SYS_BUS_DEVICE,
++    .instance_size = sizeof(Esp32c3BleState),
++    .instance_init = esp32c3_ble_init,
++    .class_init = esp32c3_ble_class_init,
++};
++
++static void esp32c3_ble_types(void)
++{
++    type_register_static(&esp32c3_ble_info);
++}
++
++type_init(esp32c3_ble_types)
 diff --git a/hw/misc/esp32c3_cache.c b/hw/misc/esp32c3_cache.c
 index 1879b5c..e6a9d27 100644
 --- a/hw/misc/esp32c3_cache.c
@@ -23892,7 +25578,7 @@ index 0000000..0c74e2b
 +
 +type_init(esp_saradc_register_types)
 diff --git a/hw/misc/meson.build b/hw/misc/meson.build
-index dc9ff35..8a90d1d 100644
+index dc9ff35..7e6501e 100644
 --- a/hw/misc/meson.build
 +++ b/hw/misc/meson.build
 @@ -138,6 +138,7 @@ system_ss.add(when: 'CONFIG_MSF2', if_true: files('msf2-sysreg.c'))
@@ -23903,7 +25589,7 @@ index dc9ff35..8a90d1d 100644
    'esp32_dport.c',
    'esp32_rng.c',
    'esp32_rtc_cntl.c',
-@@ -145,17 +146,44 @@ system_ss.add(when: 'CONFIG_XTENSA_ESP32', if_true: files(
+@@ -145,17 +146,45 @@ system_ss.add(when: 'CONFIG_XTENSA_ESP32', if_true: files(
    'esp32_aes.c',
    'esp32_ledc.c',
    'esp32_flash_enc.c',
@@ -23937,6 +25623,7 @@ index dc9ff35..8a90d1d 100644
 -  'esp32c3_hmac.c'
 +  'esp32c3_hmac.c',
 +  'esp32c3_wifi.c',
++  'esp32c3_ble.c',
 +  'esp_saradc.c',
 +  'esp32_wifi_ap.c',
 +  'esp32_wpa.c',
@@ -23950,7 +25637,7 @@ index dc9ff35..8a90d1d 100644
  ))
  
  system_ss.add(when: 'CONFIG_RISCV_ESP32C5', if_true: files(
-@@ -227,11 +255,15 @@ system_ss.add(when: 'CONFIG_RISCV_ESP32P4', if_true: files(
+@@ -227,11 +256,15 @@ system_ss.add(when: 'CONFIG_RISCV_ESP32P4', if_true: files(
  system_ss.add(when: 'CONFIG_RISCV_ESP32C6', if_true: files(
    'esp32c6_cache.c',
    'esp32c6_i2c_ana_mst.c',
@@ -23966,7 +25653,7 @@ index dc9ff35..8a90d1d 100644
    'esp32c6_spi_mem.c',
    'esp_sha.c',
    'esp32c3_sha.c',
-@@ -257,13 +289,16 @@ system_ss.add(when: 'CONFIG_RISCV_ESP32H2', if_true: files(
+@@ -257,13 +290,17 @@ system_ss.add(when: 'CONFIG_RISCV_ESP32H2', if_true: files(
  ))
  
  system_ss.add(when: 'CONFIG_XTENSA_ESP32S3', if_true: files(
@@ -23980,10 +25667,11 @@ index dc9ff35..8a90d1d 100644
    'esp32s3_rtc_cntl.c',
    'esp32s3_rng.c',
 +  'esp32s3_wifi.c',
++  'esp32c3_ble.c',
    'esp32s3_pms.c',
    'esp_hmac.c',
    'esp32s3_hmac.c'
-@@ -295,6 +330,7 @@ if gcrypt.found()
+@@ -295,6 +332,7 @@ if gcrypt.found()
      'esp32c6_aes.c',
      'esp_rsa.c',
      'esp32c6_rsa.c',
@@ -26630,15 +28318,22 @@ index 0000000..1679318
 +
 +type_init(sx127x_register_types)
 diff --git a/hw/misc/trace-events b/hw/misc/trace-events
-index b9fbcb0..0e63693 100644
+index b9fbcb0..beb31bf 100644
 --- a/hw/misc/trace-events
 +++ b/hw/misc/trace-events
-@@ -362,6 +362,9 @@ djmemc_write(int reg, uint64_t value, unsigned int size) "reg=0x%x value=0x%"PRI
+@@ -362,6 +362,16 @@ djmemc_write(int reg, uint64_t value, unsigned int size) "reg=0x%x value=0x%"PRI
  iosb_read(int reg, uint64_t value, unsigned int size) "reg=0x%x value=0x%"PRIx64" size=%u"
  iosb_write(int reg, uint64_t value, unsigned int size) "reg=0x%x value=0x%"PRIx64" size=%u"
  
 +# esp32_wifi_ap.c
 +esp32_wifi_channel(int channel, int middle, int wide) "on channel %d, tuned to %d MHz, %d MHz wide"
++
++# esp32c3_ble.c
++esp32c3_ble_write(uint64_t addr, uint32_t value) "0x%03" PRIx64 " = 0x%08x"
++esp32c3_ble_begin(unsigned entry, unsigned format, int64_t length, int64_t late) "entry %u, format %u, for %" PRId64 " us, begun %" PRId64 " us late"
++esp32c3_ble_told(uint32_t what, unsigned entry, int enabled) "interrupt 0x%x of entry %u, enabled %d"
++esp32c3_ble_control(uint8_t opcode, unsigned length, unsigned security) "the firmware's control PDU 0x%02x, %u bytes, the link's encryption at step %u"
++esp32c3_ble_link(const char *what, uint32_t access, int central) "%s: access address 0x%08x, the firmware central %d"
 +
  # aspeed_sli.c
  aspeed_sli_write(uint64_t offset, unsigned int size, uint32_t data) "To 0x%" PRIx64 " of size %u: 0x%" PRIx32
@@ -29358,7 +31053,7 @@ index f0ddccb..3741ab7 100644
      select UNIMP
  
 diff --git a/hw/riscv/esp32c3.c b/hw/riscv/esp32c3.c
-index f3a824c..de3931e 100644
+index f3a824c..59291f2 100644
 --- a/hw/riscv/esp32c3.c
 +++ b/hw/riscv/esp32c3.c
 @@ -8,6 +8,7 @@
@@ -29369,7 +31064,7 @@ index f3a824c..de3931e 100644
  #include "qemu/log.h"
  #include "qemu/error-report.h"
  #include "hw/qdev-properties.h"
-@@ -47,9 +48,18 @@
+@@ -47,9 +48,19 @@
  #include "hw/misc/esp32c3_ds.h"
  #include "hw/misc/esp32c3_xts_aes.h"
  #include "hw/misc/esp32c3_jtag.h"
@@ -29384,17 +31079,19 @@ index f3a824c..de3931e 100644
 +#include "hw/misc/esp_saradc.h"
 +#include "hw/misc/esp32_phya.h"
 +#include "hw/misc/esp32_fe.h"
++#include "hw/misc/esp32c3_ble.h"
 +#include "hw/misc/unimp.h"
  
  #define ESP32C3_IO_WARNING          0
  
-@@ -90,12 +100,23 @@ struct Esp32C3MachineState {
+@@ -90,12 +101,24 @@ struct Esp32C3MachineState {
      ESP32C3UsbJtagState jtag;
      ESPRgbState rgb;
      Esp32C3TWAIState twai;
 +    /* lcgamboa's WiFi (picsimlab-esp32) and the radio blocks its
 +     * driver calibrates against, with the clock register it reads back. */
 +    Esp32WifiState wifi;
++    Esp32c3BleState ble;
 +    Esp32C3AnaState ana;
 +    Esp32PhyaState phya;
 +    Esp32FeState fe;
@@ -29412,7 +31109,7 @@ index f3a824c..de3931e 100644
  
  /* Temporary macro to mark the CPU as in non-debugging mode */
  #define A_ASSIST_DEBUG_CORE_0_DEBUG_MODE_REG    0x098
-@@ -150,6 +171,8 @@ static uint64_t esp32c3_io_read(void *opaque, hwaddr addr, unsigned int size)
+@@ -150,6 +173,8 @@ static uint64_t esp32c3_io_read(void *opaque, hwaddr addr, unsigned int size)
      } else if (addr + ESP32C3_IO_START_ADDR == DR_REG_SYSCON_BASE + A_SYSCON_ORIGIN_REG) {
          /* Return "QEMU" as a 32-bit value */
          return 0x51454d55;
@@ -29421,7 +31118,7 @@ index f3a824c..de3931e 100644
      } else if (addr + ESP32C3_IO_START_ADDR == DR_REG_SYSCON_BASE + A_SYSCON_RND_DATA_REG) {
          /* Return a random 32-bit value */
          static bool init = false;
-@@ -170,6 +193,9 @@ static uint64_t esp32c3_io_read(void *opaque, hwaddr addr, unsigned int size)
+@@ -170,6 +195,9 @@ static uint64_t esp32c3_io_read(void *opaque, hwaddr addr, unsigned int size)
  
  static void esp32c3_io_write(void *opaque, hwaddr addr, uint64_t value, unsigned int size)
  {
@@ -29431,7 +31128,7 @@ index f3a824c..de3931e 100644
  #if ESP32C3_IO_WARNING
          warn_report("[ESP32-C3] Unsupported write $%08lx = %08lx\n", ESP32C3_IO_START_ADDR + addr, value);
  #endif
-@@ -184,6 +210,24 @@ static const MemoryRegionOps esp32c3_io_ops = {
+@@ -184,6 +212,24 @@ static const MemoryRegionOps esp32c3_io_ops = {
  };
  
  
@@ -29456,7 +31153,7 @@ index f3a824c..de3931e 100644
  /**
   * @brief Callback invoked when SoC's ESP32C3_RESET_GPIO_NAME pin is toggled
   */
-@@ -323,6 +367,29 @@ static void esp32c3_load_firmware(MachineState *machine)
+@@ -323,6 +369,29 @@ static void esp32c3_load_firmware(MachineState *machine)
  }
  
  
@@ -29486,7 +31183,7 @@ index f3a824c..de3931e 100644
  static void esp32c3_machine_init(MachineState *machine)
  {
      /* First thing to do is to check if a drive format and a file ahve been passed through the command line.
-@@ -379,6 +446,8 @@ static void esp32c3_machine_init(MachineState *machine)
+@@ -379,6 +448,8 @@ static void esp32c3_machine_init(MachineState *machine)
      MemoryRegion *rtcram = g_new(MemoryRegion, 1);
      memory_region_init_ram(rtcram, NULL, "esp32c3.rtcram", memmap[ESP32C3_MEMREGION_RTCFAST].size, &error_fatal);
      memory_region_add_subregion(sys_mem, memmap[ESP32C3_MEMREGION_RTCFAST].base, rtcram);
@@ -29495,7 +31192,7 @@ index f3a824c..de3931e 100644
  
      esp32c3_load_firmware(machine);
  
-@@ -395,6 +464,7 @@ static void esp32c3_machine_init(MachineState *machine)
+@@ -395,6 +466,7 @@ static void esp32c3_machine_init(MachineState *machine)
  
      /* Initialize the main I/O of the CPU that waits for "reset" requests */
      qdev_init_gpio_in_named(DEVICE(&ms->soc), esp32c3_reset_request, ESP32C3_RESET_GPIO_NAME, 1);
@@ -29503,11 +31200,12 @@ index f3a824c..de3931e 100644
  
      /* Initialize the I/O peripherals */
      for (int i = 0; i < ESP32C3_UART_COUNT; ++i) {
-@@ -427,6 +497,13 @@ static void esp32c3_machine_init(MachineState *machine)
+@@ -427,6 +499,14 @@ static void esp32c3_machine_init(MachineState *machine)
      object_initialize_child(OBJECT(machine), "jtag", &ms->jtag, TYPE_ESP32C3_JTAG);
      object_initialize_child(OBJECT(machine), "rgb", &ms->rgb, TYPE_ESP_RGB);
      object_initialize_child(OBJECT(machine), "twai", &ms->twai, TYPE_ESP32C3_TWAI);
 +    esp32c3_machine = ms;
++    object_initialize_child(OBJECT(machine), "ble", &ms->ble, TYPE_ESP32C3_BLE);
 +    if (qemu_find_nic_info(TYPE_ESP32C3_WIFI, false, NULL) != NULL) {
 +        object_initialize_child(OBJECT(machine), "wifi", &ms->wifi, TYPE_ESP32C3_WIFI);
 +        object_initialize_child(OBJECT(machine), "ana", &ms->ana, TYPE_ESP32C3_ANA);
@@ -29517,7 +31215,7 @@ index f3a824c..de3931e 100644
  
      /* Realize all the I/O peripherals we depend on */
  
-@@ -463,6 +540,7 @@ static void esp32c3_machine_init(MachineState *machine)
+@@ -463,6 +543,7 @@ static void esp32c3_machine_init(MachineState *machine)
          sysbus_realize(SYS_BUS_DEVICE(&ms->rtccntl), &error_fatal);
          MemoryRegion *mr = sysbus_mmio_get_region(SYS_BUS_DEVICE(&ms->rtccntl), 0);
          memory_region_add_subregion_overlap(sys_mem, DR_REG_RTCCNTL_BASE, mr, 0);
@@ -29525,7 +31223,7 @@ index f3a824c..de3931e 100644
          /* Connect CNTL's reset-request GPIO to the SoC's reset GPIO */
          qdev_connect_gpio_out_named(DEVICE(&ms->rtccntl), ESP32C3_RTC_CPU_RESET_GPIO, 0,
                                      qdev_get_gpio_in_named(DEVICE(&ms->soc), ESP32C3_RESET_GPIO_NAME, 0));
-@@ -490,9 +568,21 @@ static void esp32c3_machine_init(MachineState *machine)
+@@ -490,9 +571,21 @@ static void esp32c3_machine_init(MachineState *machine)
  
      /* GPIO realization */
      {
@@ -29547,7 +31245,7 @@ index f3a824c..de3931e 100644
      }
  
      /* (Extmem) Cache realization */
-@@ -586,6 +676,25 @@ static void esp32c3_machine_init(MachineState *machine)
+@@ -586,6 +679,25 @@ static void esp32c3_machine_init(MachineState *machine)
  
      }
  
@@ -29573,7 +31271,7 @@ index f3a824c..de3931e 100644
      /* SHA realization */
      {
          ms->sha.parent.gdma = ESP_GDMA(&ms->gdma);
-@@ -659,6 +768,58 @@ static void esp32c3_machine_init(MachineState *machine)
+@@ -659,6 +771,63 @@ static void esp32c3_machine_init(MachineState *machine)
      memory_region_add_subregion_overlap(sys_mem, DR_REG_TWAI_BASE, twai_mr, 0);
      sysbus_connect_irq(SYS_BUS_DEVICE(&ms->twai), 0,
                         qdev_get_gpio_in(DEVICE(&ms->intmatrix), ETS_TWAI_INTR_SOURCE));
@@ -29629,6 +31327,11 @@ index f3a824c..de3931e 100644
 +        sysbus_connect_irq(SYS_BUS_DEVICE(&ms->wifi), 0,
 +                           qdev_get_gpio_in(DEVICE(&ms->intmatrix), ETS_WIFI_MAC_INTR_SOURCE));
 +    }
++    sysbus_realize(SYS_BUS_DEVICE(&ms->ble), &error_fatal);
++    memory_region_add_subregion_overlap(sys_mem, 0x60031000,
++                                        sysbus_mmio_get_region(SYS_BUS_DEVICE(&ms->ble), 0), 0);
++    sysbus_connect_irq(SYS_BUS_DEVICE(&ms->ble), 0,
++                       qdev_get_gpio_in(DEVICE(&ms->intmatrix), ETS_RWBLE_INTR_SOURCE));
  }
  
  
@@ -31742,7 +33445,7 @@ index c3cf32e..56280b2 100644
  
  static const TypeInfo esp32_info = {
 diff --git a/hw/xtensa/esp32s3.c b/hw/xtensa/esp32s3.c
-index 5a60acf..c42291d 100644
+index 5a60acf..299e62e 100644
 --- a/hw/xtensa/esp32s3.c
 +++ b/hw/xtensa/esp32s3.c
 @@ -9,6 +9,9 @@
@@ -31765,15 +33468,16 @@ index 5a60acf..c42291d 100644
  #include "hw/qdev-properties.h"
  
  #include "qemu/osdep.h"
-@@ -49,6 +55,7 @@
+@@ -49,6 +55,8 @@
  #include "hw/misc/esp32s3_cache.h"
  #include "hw/char/esp32s3_uart.h"
  #include "hw/misc/esp32s3_rng.h"
 +#include "hw/misc/esp32s3_wifi.h"
++#include "hw/misc/esp32c3_ble.h"
  
  #include "hw/nvram/esp32s3_efuse.h"
  #include "hw/xtensa/esp32s3_clk.h"
-@@ -61,6 +68,9 @@
+@@ -61,6 +69,9 @@
  #include "hw/timer/esp32s3_timg.h"
  #include "hw/timer/esp32s3_systimer.h"
  #include "hw/gpio/esp32s3_gpio.h"
@@ -31783,7 +33487,7 @@ index 5a60acf..c42291d 100644
  #include "hw/misc/esp32s3_xts_aes.h"
  #include "hw/misc/esp32s3_pms.h"
  #include "hw/net/can/esp32s3_twai.h"
-@@ -120,9 +130,11 @@ typedef struct Esp32s3SocState {
+@@ -120,9 +131,11 @@ typedef struct Esp32s3SocState {
  
      /*< public >*/
      XtensaCPU cpu[ESP32S3_CPU_COUNT];
@@ -31795,7 +33499,7 @@ index 5a60acf..c42291d 100644
      Esp32s3RngState rng;
      Esp32S3TWAIState twai;
  
-@@ -159,6 +171,8 @@ typedef struct Esp32s3SocState {
+@@ -159,6 +172,8 @@ typedef struct Esp32s3SocState {
      uint32_t requested_reset;
      /* What RTC_CNTL's stall line last asked for, per core. */
      bool cpu_stall_level[ESP32S3_CPU_COUNT];
@@ -31804,7 +33508,7 @@ index 5a60acf..c42291d 100644
      /* Runs while a core reset by the other core is still held. */
      QEMUTimer *cpu_reset_hold[ESP32S3_CPU_COUNT];
  } Esp32s3SocState;
-@@ -194,15 +208,31 @@ static void esp32s3_dig_reset(void *opaque, int n, int level)
+@@ -194,15 +209,31 @@ static void esp32s3_dig_reset(void *opaque, int n, int level)
      }
  }
  
@@ -31840,7 +33544,7 @@ index 5a60acf..c42291d 100644
  
      if (hold == env->runstall) {
          return;
-@@ -249,6 +279,36 @@ static void esp32s3_reset_one_core_work(CPUState *cs, run_on_cpu_data data)
+@@ -249,6 +280,36 @@ static void esp32s3_reset_one_core_work(CPUState *cs, run_on_cpu_data data)
      esp32s3_reset_one_core(data.host_ptr, cs->cpu_index);
  }
  
@@ -31877,7 +33581,7 @@ index 5a60acf..c42291d 100644
  static void esp32s3_cpu_reset(void* opaque, int n, int level)
  {
      Esp32s3SocState *s = ESP32S3_SOC(opaque);
-@@ -275,12 +335,7 @@ static void esp32s3_cpu_reset(void* opaque, int n, int level)
+@@ -275,12 +336,7 @@ static void esp32s3_cpu_reset(void* opaque, int n, int level)
              timer_mod(s->cpu_reset_hold[n], qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) +
                        ESP32S3_CPU_RESET_HOLD_NS);
              esp32s3_update_runstall(s, n);
@@ -31891,7 +33595,7 @@ index 5a60acf..c42291d 100644
              return;
          }
  
-@@ -310,6 +365,7 @@ static void esp32s3_soc_reset(DeviceState *dev)
+@@ -310,6 +366,7 @@ static void esp32s3_soc_reset(DeviceState *dev)
          for (int i = 0; i < ESP32S3_UART_COUNT; ++i) {
              device_cold_reset(DEVICE(&s->uart[i]));
          }
@@ -31899,7 +33603,7 @@ index 5a60acf..c42291d 100644
      }
      if (s->requested_reset & ESP32S3_SOC_RESET_PROCPU) {
          esp32s3_reset_one_core(s, 0);
-@@ -422,6 +478,9 @@ struct Esp32s3MachineState {
+@@ -422,6 +479,9 @@ struct Esp32s3MachineState {
  
      Esp32s3SocState esp32s3;
      DeviceState *flash_dev;
@@ -31909,7 +33613,7 @@ index 5a60acf..c42291d 100644
  };
  #define TYPE_ESP32S3_MACHINE MACHINE_TYPE_NAME("esp32s3")
  
-@@ -453,6 +512,24 @@ static void esp32s3_init_openeth(Esp32s3SocState *ms)
+@@ -453,6 +513,24 @@ static void esp32s3_init_openeth(Esp32s3SocState *ms)
  }
  
  
@@ -31934,7 +33638,7 @@ index 5a60acf..c42291d 100644
  static void esp32s3_soc_realize(DeviceState *dev, Error **errp)
  {
      Esp32s3SocState *s = ESP32S3_SOC(dev);
-@@ -493,6 +570,9 @@ static void esp32s3_soc_realize(DeviceState *dev, Error **errp)
+@@ -493,6 +571,9 @@ static void esp32s3_soc_realize(DeviceState *dev, Error **errp)
      memory_region_init_ram(rtcfast, NULL, "esp32s3.rtcfast",
                             memmap[ESP32S3_MEMREGION_RTCFAST].size, &error_fatal);
      memory_region_add_subregion(sys_mem, memmap[ESP32S3_MEMREGION_RTCFAST].base, rtcfast);
@@ -31944,7 +33648,7 @@ index 5a60acf..c42291d 100644
  
      for (int i = 0; i < ms->smp.cpus; ++i) {
          qdev_realize(DEVICE(&s->cpu[i]), NULL, &error_fatal);
-@@ -509,6 +589,7 @@ static void esp32s3_soc_realize(DeviceState *dev, Error **errp)
+@@ -509,6 +590,7 @@ static void esp32s3_soc_realize(DeviceState *dev, Error **errp)
  
      qdev_realize(DEVICE(&s->rtc_cntl), &s->rtc_bus, &error_fatal);
      esp32s3_soc_add_periph_device(sys_mem, &s->rtc_cntl, DR_REG_RTCCNTL_BASE);
@@ -31952,7 +33656,7 @@ index 5a60acf..c42291d 100644
  
      qdev_connect_gpio_out_named(DEVICE(&s->rtc_cntl), ESP32S3_RTC_DIG_RESET_GPIO, 0,
                                  qdev_get_gpio_in_named(dev, ESP32S3_RTC_DIG_RESET_GPIO, 0));
-@@ -628,6 +709,12 @@ static void esp32s3_soc_init(Object *obj)
+@@ -628,6 +710,12 @@ static void esp32s3_soc_init(Object *obj)
          {
              s->cpu[i].env.sregs[PRID] = 0xabab;
          }
@@ -31965,7 +33669,7 @@ index 5a60acf..c42291d 100644
  
          snprintf(name, sizeof(name), "cpu%d-mem", i);
          memory_region_init(&s->cpu_specific_mem[i], NULL, name, UINT32_MAX);
-@@ -661,8 +748,11 @@ static void esp32s3_soc_init(Object *obj)
+@@ -661,8 +749,11 @@ static void esp32s3_soc_init(Object *obj)
  
      qdev_init_gpio_in_named(DEVICE(s), esp32s3_dig_reset,  ESP32S3_RTC_DIG_RESET_GPIO, 1);
      qdev_init_gpio_in_named(DEVICE(s), esp32s3_cpu_reset,  ESP32S3_RTC_CPU_RESET_GPIO, ESP32S3_CPU_COUNT);
@@ -31977,7 +33681,7 @@ index 5a60acf..c42291d 100644
  
      object_initialize_child(obj, "twai", &s->twai, TYPE_ESP32S3_TWAI);
  
-@@ -716,6 +806,95 @@ static void esp32s3_soc_add_unimp_device(MemoryRegion *dest, const char* name, h
+@@ -716,6 +807,95 @@ static void esp32s3_soc_add_unimp_device(MemoryRegion *dest, const char* name, h
      g_free(name_apb);
  }
  
@@ -32073,7 +33777,7 @@ index 5a60acf..c42291d 100644
  static void esp32s3_machine_init(MachineState *machine)
  {
      DriveInfo *dinfo = drive_get(IF_MTD, 0, 0);
-@@ -756,6 +935,7 @@ static void esp32s3_machine_init(MachineState *machine)
+@@ -756,6 +936,7 @@ static void esp32s3_machine_init(MachineState *machine)
      object_initialize_child(OBJECT(ss), "efuse", &ss->efuse, TYPE_ESP32S3_EFUSE);
      object_initialize_child(OBJECT(ss), "jtag", &ss->jtag, TYPE_ESP32C3_JTAG);
      object_initialize_child(OBJECT(ss), "gpio", &ss->gpio, TYPE_ESP32S3_GPIO);
@@ -32081,7 +33785,7 @@ index 5a60acf..c42291d 100644
      object_initialize_child(OBJECT(ss), "rng", &ss->rng, TYPE_ESP32S3_RNG);
  
      object_initialize_child(OBJECT(ss), "clock", &ss->clock, TYPE_ESP32S3_CLOCK);
-@@ -833,7 +1013,12 @@ static void esp32s3_machine_init(MachineState *machine)
+@@ -833,7 +1014,12 @@ static void esp32s3_machine_init(MachineState *machine)
  
      /* System clock realization */
      {
@@ -32094,7 +33798,7 @@ index 5a60acf..c42291d 100644
          MemoryRegion *mr = sysbus_mmio_get_region(SYS_BUS_DEVICE(&ss->clock), 0);
          memory_region_add_subregion_overlap(sys_mem, DR_REG_SYSTEM_BASE, mr, 0);
          /* Connect the IRQ lines to the interrupt matrix */
-@@ -856,6 +1041,8 @@ static void esp32s3_machine_init(MachineState *machine)
+@@ -856,6 +1042,8 @@ static void esp32s3_machine_init(MachineState *machine)
          /* Connect the Watchdog interrupt line to the interrupt matrix */
          qdev_connect_gpio_out_named(DEVICE(&ss->timg[0]), ESP32S3_WDT_IRQ_INTERRUPT, 0,
                                      qdev_get_gpio_in(intmatrix_dev, ETS_TG0_WDT_LEVEL_INTR_SOURCE));
@@ -32103,7 +33807,7 @@ index 5a60acf..c42291d 100644
      }
      {
          sysbus_realize(SYS_BUS_DEVICE(&ss->timg[1]), &error_fatal);
-@@ -870,6 +1057,8 @@ static void esp32s3_machine_init(MachineState *machine)
+@@ -870,6 +1058,8 @@ static void esp32s3_machine_init(MachineState *machine)
          /* Connect the Watchdog interrupt line to the interrupt matrix */
          qdev_connect_gpio_out_named(DEVICE(&ss->timg[1]), ESP32S3_WDT_IRQ_INTERRUPT, 0,
                                      qdev_get_gpio_in(intmatrix_dev, ETS_TG1_WDT_LEVEL_INTR_SOURCE));
@@ -32112,7 +33816,7 @@ index 5a60acf..c42291d 100644
      }
  
      /* System timer */
-@@ -884,16 +1073,121 @@ static void esp32s3_machine_init(MachineState *machine)
+@@ -884,16 +1074,131 @@ static void esp32s3_machine_init(MachineState *machine)
      }
  
  
@@ -32183,6 +33887,16 @@ index 5a60acf..c42291d 100644
 +            sysbus_connect_irq(SYS_BUS_DEVICE(wifi), 0, qdev_get_gpio_in(intmatrix_dev, ETS_WIFI_MAC_INTR_SOURCE));
 +        }
 +    }
++    /* Its Bluetooth LE, the C3's core at the C3's address. */
++    {
++        DeviceState *ble = qdev_new(TYPE_ESP32C3_BLE);
++
++        object_property_add_child(OBJECT(ms), "ble", OBJECT(ble));
++        sysbus_realize_and_unref(SYS_BUS_DEVICE(ble), &error_fatal);
++        memory_region_add_subregion_overlap(sys_mem, 0x60031000,
++                                            sysbus_mmio_get_region(SYS_BUS_DEVICE(ble), 0), 2);
++        sysbus_connect_irq(SYS_BUS_DEVICE(ble), 0, qdev_get_gpio_in(intmatrix_dev, ETS_RWBLE_INTR_SOURCE));
++    }
 +    /* The ADC, which ESP-IDF calibrates as an application starts, and the
 +     * analog parts' blocks, whose 69h's register 6 is the thermometer's
 +     * range. */
@@ -32236,7 +33950,7 @@ index 5a60acf..c42291d 100644
  
      }
  
-@@ -1003,6 +1297,14 @@ static void esp32s3_machine_init(MachineState *machine)
+@@ -1003,6 +1308,14 @@ static void esp32s3_machine_init(MachineState *machine)
      esp32s3_soc_add_unimp_device(sys_mem, "esp32s3.iomux", DR_REG_IO_MUX_BASE, 0x2000);
  
      
@@ -32251,7 +33965,7 @@ index 5a60acf..c42291d 100644
      esp32s3_machine_init_sd(ss);
  
      /* Need MMU initialized prior to ELF loading,
-@@ -1114,6 +1416,16 @@ static void esp32s3_machine_class_init(ObjectClass *oc, void *data)
+@@ -1114,6 +1427,16 @@ static void esp32s3_machine_class_init(ObjectClass *oc, void *data)
      mc->default_cpus = 2;
      mc->default_ram_size = 0;
      mc->fixup_ram_size = esp32s3_fixup_ram_size;
@@ -35076,10 +36790,10 @@ index 0000000..6ad6614
 +bool esp32_tsf_pending(const Esp32Tsf *t);
 diff --git a/include/hw/misc/esp32_wifi.h b/include/hw/misc/esp32_wifi.h
 new file mode 100644
-index 0000000..8b50214
+index 0000000..ca526a1
 --- /dev/null
 +++ b/include/hw/misc/esp32_wifi.h
-@@ -0,0 +1,207 @@
+@@ -0,0 +1,212 @@
 +#pragma once
 +
 +#include "hw/hw.h"
@@ -35287,6 +37001,11 @@ index 0000000..8b50214
 +
 +REG32(WIFI_TXRX_INIT_288, 0x288); // set in mac_txrx_init and hal_deinit
 +
++/* The air for a radio beside the WiFi's (esp32c3_ble.c). */
++void esp32_wifi_air_listen(void (*heard)(void *opaque, const uint8_t *f, uint32_t n), void *opaque);
++void esp32_wifi_air_put(uint8_t *f, uint32_t n);
++int esp32_wifi_air_signal(const uint8_t *nic);
++bool esp32_wifi_air_ours(const uint8_t *nic);
 diff --git a/include/hw/misc/esp32c3_ana.h b/include/hw/misc/esp32c3_ana.h
 new file mode 100644
 index 0000000..6d2282b
@@ -35309,6 +37028,83 @@ index 0000000..6d2282b
 +} Esp32C3AnaState;
 +
 +
+diff --git a/include/hw/misc/esp32c3_ble.h b/include/hw/misc/esp32c3_ble.h
+new file mode 100644
+index 0000000..411471b
+--- /dev/null
++++ b/include/hw/misc/esp32c3_ble.h
+@@ -0,0 +1,71 @@
++#pragma once
++
++#include "hw/sysbus.h"
++#include "chardev/char-fe.h"
++#include "qom/object.h"
++
++#define TYPE_ESP32C3_BLE "misc.esp32c3_ble"
++OBJECT_DECLARE_SIMPLE_TYPE(Esp32c3BleState, ESP32C3_BLE)
++
++#define ESP32C3_BLE_ENTRIES 16
++#define ESP32C3_BLE_FIFO    32
++#define ESP32C3_BLE_LINKS   12
++
++/* A connection of the firmware's, the device being its peer's link layer. */
++typedef struct Esp32c3BleLink {
++    bool used;
++    uint8_t nic[6];                     /* the peer's, on the air */
++    uint32_t access;                    /* the access address, which tells the link's events */
++    bool central;                       /* the firmware's role */
++    int64_t anchor;                     /* an event's start, and from there one each interval, ns */
++    int64_t interval;
++    int64_t next_anchor, next_interval; /* a connection update's, from its instant on; 0 for none */
++    int64_t run_ns;                     /* the firmware's last event */
++    int64_t heard_ms, keepalive_ms;     /* the peer's frames, by the host's clock */
++    int64_t timeout_ns;
++    GQueue *in;                         /* the PDUs the firmware is to be given */
++    unsigned max_rx;                    /* the longest of data it takes */
++    enum {
++        BLE_PLAIN, BLE_ASKED, BLE_KEYED, BLE_STARTING, BLE_ENCRYPTED, BLE_PAUSING,
++    } security;
++    bool agreed;                        /* the peer has the key as well */
++    uint8_t skd[16];                    /* the session key's diversifier, whose use shows the key */
++    uint8_t rand_ediv[10];
++    uint8_t ltk[16];                    /* the air's, for a peripheral; what the firmware used, for a central */
++    bool closing;                       /* a TERMINATE_IND is queued or told: nothing more */
++} Esp32c3BleLink;
++
++struct Esp32c3BleState {
++    SysBusDevice parent_obj;
++    MemoryRegion iomem;
++    qemu_irq irq;
++    QEMUTimer *timer;
++    QEMUTimer *keepalive;
++    CharBackend air;                    /* an air of hull's of its own, or none: the WiFi's */
++    char *air_nic;
++    uint32_t regs[0x400 / 4];
++    uint32_t pending;
++    uint32_t fifo[ESP32C3_BLE_FIFO];    /* events, each with its entry in 31:28 */
++    unsigned fifo_count;
++    int64_t zero;                       /* the virtual time at which the clock read 0 */
++    int64_t next;                       /* the soonest of what is due by that clock, or -1 */
++    uint32_t queued;                    /* exchange table entries given to run, */
++    uint32_t running;                   /* and those begun, */
++    int64_t until[ESP32C3_BLE_ENTRIES]; /* each to its end */
++    int64_t step[ESP32C3_BLE_ENTRIES];  /* a connection's next exchange within its event */
++    uint32_t rx_at;                     /* the receive descriptor next to fill */
++    int64_t advertised[32];             /* when each activity's advert last went on the air */
++    struct {
++        int64_t heard_ns;               /* 0 for none */
++        uint8_t nic[6];
++        uint8_t body[20];
++    } connect;                          /* a central's CONNECT, for the next advert to answer */
++    struct {
++        int64_t sent_ns;                /* 0 for none */
++        uint8_t nic[6];
++        uint8_t advert[94];
++        uint32_t from;                  /* its entry in the resolving list, or 0 */
++        bool accepted;
++    } creating;                         /* the firmware's own */
++    Esp32c3BleLink links[ESP32C3_BLE_LINKS];
++};
 diff --git a/include/hw/misc/esp32c3_cache.h b/include/hw/misc/esp32c3_cache.h
 index 844053d..8151d39 100644
 --- a/include/hw/misc/esp32c3_cache.h

@@ -235,6 +235,8 @@ struct hull_machine {
 	int             nrf24_fd;       /* its port on the core's switch, segment lora-NAME */
 	char           *wifi_air;       /* (tuning (pc (wifi (air NAME)))): the WiFi's air, or NULL */
 	int             wifi_air_fd;    /* its port on the core's switch, segment air-NAME */
+	char           *ble_air;        /* (bluetooth (air NAME)): a chip's Bluetooth LE on an air, or NULL */
+	int             ble_air_fd;     /* its port, or -1 where the WiFi is on the same air and they share it */
 	unsigned        segment_count;
 	char           *display;        /* the run's X display, or NULL */
 	char           *xauthority;
@@ -562,6 +564,7 @@ static void release(hull_machine *m)
 	free(m->lora);
 	free(m->nrf24);
 	free(m->wifi_air);
+	free(m->ble_air);
 	free(m->nand_image);
 	free(m->stop_says);
 	free(m->kernel);
@@ -584,6 +587,8 @@ static void release(hull_machine *m)
 		close(m->usb_peer);
 	if (m->wifi_air_fd >= 0)
 		close(m->wifi_air_fd);
+	if (m->ble_air_fd >= 0)
+		close(m->ble_air_fd);
 	hull_hostdev_unclaim(m);
 	free(m->box_machine);
 	free(m->box_cpu);
@@ -1203,9 +1208,10 @@ static int prepare_state(hull_machine *m)
 		         "SX1276: the hull-esp-qemu package, or `make esp-qemu-lora install-esp-qemu` in hull's source\n");
 		return -1;
 	}
-	if ((m->i2c_count > 0u || m->boot0 || m->hse != 0 || m->usb_host || m->slow_clock != 0 || m->efuse != NULL || m->power_cut > 0 || m->flash_faults[0] != '\0' || m->supply[0] != '\0') && b != NULL &&
+	if ((m->i2c_count > 0u || m->boot0 || m->hse != 0 || m->usb_host || m->slow_clock != 0 || m->efuse != NULL || m->power_cut > 0 || m->flash_faults[0] != '\0' || m->supply[0] != '\0' ||
+	     m->ble_air != NULL) && b != NULL &&
 	    esp_own_emulator(b, from, sizeof from) != 0) {
-		snprintf(m->why, sizeof m->why, "(i2c ...), (boot0 true), (hse N), (usb host), (slow_clock N), (efuse FILE) and (power_cut N) need hull's own build of Espressif's "
+		snprintf(m->why, sizeof m->why, "(i2c ...), (boot0 true), (hse N), (usb host), (slow_clock N), (efuse FILE), (power_cut N) and a board's (bluetooth ...) need hull's own build of Espressif's "
 		         "qemu: "
 		         "the hull-esp-qemu package, or `make esp-qemu-lora install-esp-qemu` in hull's source\n");
 		return -1;
@@ -2769,6 +2775,26 @@ static const char *read_plan(hull_machine *m, const hull_sexpr_doc *doc,
 		if (m->network || m->segment_count != 0u || m->port_count != 0u)
 			return "(wifi (air NAME)) is the board's network: no (network nat), segments or ports beside it";
 	}
+	/* (bluetooth (air NAME)): a chip's Bluetooth LE on an air, on the WiFi's
+	 * port where they name one air, as the two radios of a vm are. The
+	 * WiFi's blocks are the radio's own, which either calibrates, so the
+	 * chip has its WiFi with or without a network behind it. */
+	if (hull_access_find(doc, machine, "bluetooth", &entry)) {
+		const board *b = board_named(m->machine_type);
+
+		m->ble_air = hull_access_value(doc, &entry, "air");
+		if (m->ble_air == NULL)
+			return "out of memory";
+		if (b == NULL || b->chip == NULL || (strcmp(b->chip, "esp32c3") != 0 && strcmp(b->chip, "esp32s3") != 0))
+			return "(bluetooth (air NAME)) is a vm's, or the Bluetooth LE of an ESP32-C3 or S3: the other chips' is "
+			       "not emulated";
+		if (strlen(m->ble_air) > 60u || strchr(m->ble_air, '/') != NULL)
+			return "an air's name is at most 60 characters and has no /";
+		if (m->nic == NULL && (m->nic = strdup("wifi")) == NULL)
+			return "out of memory";
+		if (strcmp(m->nic, "wifi") != 0)
+			return "(bluetooth (air NAME)) is beside a chip's WiFi, not beside another card";
+	}
 	if (m->wifi_given && !esp_wifi_chip(board_named(m->machine_type)))
 		return "(wifi ...) is the access point beside the WiFi of an ESP32, C3, C6, S3 or ESP8266, and this has none";
 	if ((wrong = read_kernel(m)) != NULL)
@@ -3237,6 +3263,36 @@ static void exec_board(const hull_machine *m, const board *b)
 		argv[n++] = air_mac;
 		argv[n++] = "-nic";
 		argv[n++] = air_nic;
+	}
+	/* Bluetooth on an air of its own, by a port of its own. Where nothing
+	 * else gives the chip its WiFi card, a hub's end does: the radio's
+	 * blocks come with it. */
+	if (m->ble_air != NULL && m->ble_air_fd >= 0) {
+		static __thread char ble_dev[48];
+		static __thread char ble_nic[96];
+		static __thread char ble_mac[96];
+		char                 segment[80];
+		unsigned char        mac[6];
+		int                  fd = fcntl(m->ble_air_fd, F_DUPFD, 3);
+
+		if (fd < 0)
+			return;
+		snprintf(segment, sizeof segment, "air-%s", m->ble_air);
+		hull_access_segment_mac(m->address, segment, m->segment_count, mac);
+		snprintf(ble_dev, sizeof ble_dev, "socket,id=bleair,fd=%d", fd);
+		snprintf(ble_mac, sizeof ble_mac, "driver=misc.esp32c3_ble,property=air-nic,"
+		         "value=%02x:%02x:%02x:%02x:%02x:%02x", mac[0], mac[1], mac[2], mac[3], mac[4], mac[5]);
+		argv[n++] = "-chardev";
+		argv[n++] = ble_dev;
+		argv[n++] = "-global";
+		argv[n++] = "driver=misc.esp32c3_ble,property=air,value=bleair";
+		argv[n++] = "-global";
+		argv[n++] = ble_mac;
+		if (m->wifi_air == NULL && !m->network && m->segment_count == 0u) {
+			snprintf(ble_nic, sizeof ble_nic, "hubport,id=wifi,hubid=0,model=%s", wifi_model);
+			argv[n++] = "-nic";
+			argv[n++] = ble_nic;
+		}
 	}
 	/* Its flash written as well as read, and an Arduino's parts, where
 	 * hull's build is here. */
@@ -4780,6 +4836,10 @@ static int launch(hull_machine *m)
 		close(m->wifi_air_fd);
 		m->wifi_air_fd = -1;
 	}
+	if (m->ble_air_fd >= 0) {
+		close(m->ble_air_fd);
+		m->ble_air_fd = -1;
+	}
 	if (m->local_display)
 		hull_display_link(run_file(m, "display.qmp"), m->address, m->display_link,
 		                  sizeof m->display_link);
@@ -5092,6 +5152,7 @@ static hull_status create(hull_core *core, hull_buf plan, int box, hull_machine 
 	m->usb_fd = -1;
 	m->usb_peer = -1;
 	m->wifi_air_fd = -1;
+	m->ble_air_fd  = -1;
 	m->icount = -1;
 	m->errata = -1;
 	m->stop_byte = -1;
@@ -5190,6 +5251,17 @@ static hull_status pc_start(hull_core *core, hull_machine *m, hull_error *error)
 			return fail(error, HULL_ERR_RUNTIME, "the core has no switch for a WiFi air");
 		snprintf(key, sizeof key, "air-%s", m->wifi_air);
 		if ((m->wifi_air_fd = host->segment(m->core, key, detail, sizeof detail)) < 0)
+			return fail(error, HULL_ERR_RUNTIME, detail);
+	}
+	if (m->ble_air != NULL && (m->wifi_air == NULL || strcmp(m->wifi_air, m->ble_air) != 0)) {
+		static char detail[256];
+		char        key[80];
+
+		if (host->struct_size < offsetof(hull_host_ops, segment) + sizeof host->segment ||
+		    host->segment == NULL)
+			return fail(error, HULL_ERR_RUNTIME, "the core has no switch for a Bluetooth air");
+		snprintf(key, sizeof key, "air-%s", m->ble_air);
+		if ((m->ble_air_fd = host->segment(m->core, key, detail, sizeof detail)) < 0)
 			return fail(error, HULL_ERR_RUNTIME, detail);
 	}
 	if (pthread_create(&m->reader, NULL, run_machine, m) != 0)
@@ -7635,6 +7707,10 @@ static hull_cap_entry entries[] = {
 	  "encrypted; or (air NAME), an ESP32's, C3's, C6's or S3's station on a hull air with the vms' radios, "
 	  "joining their open, WPA2, "
 	  "WPA3 and OWE access points by its frames, CCMP as a chip's, management frames protected", NULL },
+	{ "bluetooth.air",  HULL_SUP_EMULATED,
+	  "an ESP32-C3's or S3's Bluetooth LE controller by its registers, its firmware's link layer driving it, on "
+	  "the named air with the vms' controllers and the other boards': advertising, scanning, connections and "
+	  "encryption, heard by the air's table; on Espressif's qemu built with hull's patch", NULL },
 	{ "pc.lora.path", HULL_SUP_EMULATED,
 	  "an SX1276 LoRa radio on a Heltec WiFi LoRa 32, a TTGO LoRa32 or a LilyGO T3-S3, or an SX1262 "
 	  "on a Heltec V3, on the named air with every other radio on it: heard by the distance where "
@@ -7660,7 +7736,7 @@ static hull_cap_entry entries[] = {
 	  "unless 6 dB the stronger; the wait for an ACK ARD and 50 ms for the air between emulators; "
 	  "on Espressif's qemu built with hull's patch (make esp-qemu-lora)", NULL },
 	{ "place", HULL_SUP_EMULATED,
-	  "where the core puts the board on its LoRa or nRF24 air before it runs, each frame weighed by the "
+	  "where the core puts the board on its airs before it runs, each frame weighed by the "
 	  "distance to every other placed radio; hull air NAME place later moves it", NULL },
 	{ "pc.boot_key", HULL_SUP_NATIVE,
 	  "Enter pressed by qemu's monitor once a second for the seconds given, from the start", NULL },

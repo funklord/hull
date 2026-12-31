@@ -1418,6 +1418,13 @@ if [ -n "${LORA_FW:-}" ] && [ -n "${LORA_QEMU:-}" ] && [ -n "${esp:-}" ] && [ -L
 	out=$(cd "$root" && XDG_RUNTIME_DIR=$root/run-lora timeout 30 "$hull" run -f "$root/ccwrong.conf" 2>&1)
 	printf '%s\n' "$out" | grep -q "a CC1101 is on an ESP32's VSPI" ||
 		fail "a CC1101 on a Heltec was not refused" "$out"
+	# So is Bluetooth on a chip whose controller is not emulated.
+	printf '(machine (backend pc) (source "image:./ka.fw") (bluetooth (air "x")) (tuning (pc (machine esp32-devkitc))))\n' \
+		> "$root/blewrong.conf"
+	cases=$((cases + 1))
+	out=$(cd "$root" && XDG_RUNTIME_DIR=$root/run-lora timeout 30 "$hull" run -f "$root/blewrong.conf" 2>&1)
+	printf '%s\n' "$out" | grep -q "Bluetooth LE of an ESP32-C3 or S3" ||
+		fail "Bluetooth on an ESP32 was not refused" "$out"
 	printf '(machine (backend pc) (source "image:./la.fw") (tuning (pc (machine heltec-wifi-lora-32) (lora "field"))))\n' \
 		> "$root/noqemu.conf"
 	cases=$((cases + 1))

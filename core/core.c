@@ -2175,6 +2175,9 @@ static int place_from_plan(const slot *s, const hull_sexpr_doc *doc, const hull_
 			if (airs[1] == NULL)
 				airs[1] = hull_access_value(doc, &pc, "cc1101");
 			airs[4] = hull_access_value(doc, &pc, "nrf24");
+			/* A board's WiFi is its tuning's. */
+			if (airs[0] == NULL && hull_access_find(doc, &pc, "wifi", &entry))
+				airs[0] = hull_access_value(doc, &entry, "air");
 		}
 		if (hull_access_find(doc, machine, "bluetooth", &entry))
 			airs[2] = hull_access_value(doc, &entry, "air");

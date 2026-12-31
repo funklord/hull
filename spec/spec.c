@@ -667,8 +667,9 @@ static const key place_keys[] = {
 };
 static const schema place = TABLE(place_keys);
 
-/* (bluetooth (air "house")): a vm's Bluetooth LE controller, the agent's
- * behind /dev/vhci, on an air of the core's (section 8.3, Bluetooth). */
+/* (bluetooth (air "house")): a Bluetooth LE controller, a vm's the agent's
+ * behind /dev/vhci, a board's its chip's own, on an air of the core's
+ * (section 8.3, Bluetooth). */
 static const key machine_bluetooth_keys[] = {
 	{ .name = "air", .type = STRING, .required = 1, .value = label },
 };
