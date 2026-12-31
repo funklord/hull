@@ -1510,6 +1510,7 @@ static unsigned describe_table(walk *w, described *out, int *gpt, uint8_t code[4
 static int describe_disk(walk *w, const char *dir, char *detail, size_t cap)
 {
 	static described parts[MAX_PARTITIONS];
+	uint64_t         first[MAX_PARTITIONS];
 	uint8_t          code[440];
 	static const uint8_t no_code[440];
 	char             path[4400];
@@ -1517,6 +1518,10 @@ static int describe_disk(walk *w, const char *dir, char *detail, size_t cap)
 	int              gpt;
 	FILE            *file;
 
+	/* The table's own checks are read_table's: a header it refuses may name
+	 * billions of entries. */
+	if (read_table(w, first) == 0u)
+		return 0;
 	count = describe_table(w, parts, &gpt, code);
 	if (count == 0u || count > (gpt ? 16u : 4u))
 		return 0;

@@ -413,6 +413,9 @@ given_back() { # CASE WHAT
 	cmp -s "$dir/$1.img" "$dir/$1.again"
 	check "$2 given back" "$?" 0 "$out"
 }
+given_back table 'a GPT header of 4 billion entries'
+[ ! -e "$dir/table/disk.conf" ]
+check 'and described as no table' "$?" 0 "$(cat "$dir/table/disk.conf" 2>&1)"
 given_back extents 'an extent tree of one node a level'
 given_back space 'a file whose name begins with a space'
 
