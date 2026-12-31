@@ -4198,8 +4198,9 @@ static const char asleep_script[] = {
 	"dumpsys battery unplug; input keyevent SLEEP; sleep 1; "
 	"[ \"$2\" ] && dumpsys deviceidle force-idle deep; "
 	"said=$(" ASLEEP " asleep $1 2>&1); code=$?; "
-	"held=$(dumpsys power | sed -n \"s/^  PARTIAL_WAKE_LOCK *'\\([^']*\\)'.*/\\1/p\" | sort -u | "
-	"tr '\\n' ' '); "
+	/* A name may be a whole path of calls, as Google's apps give theirs. */
+	"held=$(dumpsys power | sed -n \"s/^  PARTIAL_WAKE_LOCK *'\\([^']*\\)'.*/held awake by \\1/p\" | "
+	"cut -c1-100 | sort -u); "
 	"for d in mac80211_hwsim vmw_vsock_virtio_transport; do d=/sys/bus/virtio/drivers/$d; "
 	"for v in $d/virtio*; do [ -e $v ] && { echo ${v##*/} > $d/unbind; echo ${v##*/} > $d/bind; }; done; done; "
 	"setprop ctl.restart adbd; "
@@ -4207,7 +4208,7 @@ static const char asleep_script[] = {
 	"dumpsys battery reset; input keyevent WAKEUP; wm dismiss-keyguard; "
 	"n=0; while [ \"$radio\" = up ] && [ \"$(cat $w)\" != up ] && [ $n -lt 30 ]; do "
 	"[ $((n % 5)) = 0 ] && cmd wifi start-scan; sleep 1; n=$((n + 1)); done; "
-	"echo \"$code $said${held:+, held awake by $held}\" > " ASLEEP ".new; "
+	"{ echo \"$code $said\"; [ \"$held\" ] && echo \"$held\"; } > " ASLEEP ".new; "
 	"chmod 644 " ASLEEP ".new; mv " ASLEEP ".new " ASLEEP ".said"
 };
 

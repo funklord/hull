@@ -392,7 +392,7 @@ fi
 serve='for g in /sys/fs/cgroup /acct; do echo $$ > $g/cgroup.procs; done 2> /dev/null; setsid nohup toybox nc -s 127.0.0.1 -p 7072 -L echo served > /dev/null 2>&1 < /dev/null &'
 timeout 30 "$hull" exec "$id" -- su 0 sh -c "$serve" > /dev/null 2>&1
 tries=0
-until timeout 30 "$hull" exec "$id" -- ip -br link show wlan0 2> /dev/null | grep -q ' UP ' || [ "$tries" -ge 40 ]; do
+until timeout 30 "$hull" exec "$id" -- ip -br addr show wlan0 2> /dev/null | grep -q ' UP ' || [ "$tries" -ge 40 ]; do
 	tries=$((tries + 1))
 	sleep 2
 done
@@ -403,7 +403,7 @@ slept=$(printf '%s\n' "$out" | sed -n 's/^asleep \([0-9]*\) of [0-9]* s, sleeps:
 cases=$((cases + 1))
 [ "${slept:-0}" -ge 3 ] || fail "a phone's CPU sleeps, some of 60 s" "$out"
 out=$(timeout 30 "$hull" exec "$id" -- sh -c \
-	'echo "$(pidof system_server) $(ip -br link show wlan0 | cut -c1-20 | grep -o UP) $(dumpsys power | grep -o "mWakefulness=[A-Za-z]*") $(ls /data/local/tmp | grep -c asleep)"' 2>&1)
+	'echo "$(pidof system_server) $(ip -br addr show wlan0 | grep -ow UP) $(dumpsys power | grep -o "mWakefulness=[A-Za-z]*") $(ls /data/local/tmp | grep -c asleep)"' 2>&1)
 cases=$((cases + 1))
 [ "$out" = "$before UP mWakefulness=Awake 0" ] || fail "a phone after its sleep is as it was" "$out, was $before UP"
 served() { timeout 10 python3 -I -c 'import socket, sys
@@ -839,9 +839,14 @@ warm() { # NAME: a warm run's output in warm-NAME.out, its seconds last
 printf '%s\n' "(machine (backend mobile) (source \"$source\") (memory \"3G\") (hostname \"warm-phone\") (tuning (mobile (start warm)))" \
 	'  (command "sh" "-c" "echo up $(cut -d. -f1 /proc/uptime) at $(date +%s); ls /data/local/tmp/mark; echo x > /data/local/tmp/mark; ping -c 2 -W 5 10.0.2.2; exit 7"))' \
 	> "$root/warm.conf"
+# By a core of its own: the one so far stays for 30 s after its last machine
+# with the environment it began with, and saved these in the user's cache.
 XDG_CACHE_HOME=$root/cache
 ANDROID_SDK_ROOT=$sdk
-export XDG_CACHE_HOME ANDROID_SDK_ROOT
+runtime=$XDG_RUNTIME_DIR
+XDG_RUNTIME_DIR=$root/run-warm
+export XDG_CACHE_HOME ANDROID_SDK_ROOT XDG_RUNTIME_DIR
+mkdir -m 700 "$XDG_RUNTIME_DIR"
 # Making one clears away what nobody began from for a month: a whole one, one
 # left half made, and not one of yesterday's.
 mkdir -p cache/hull/phone-00000000000000a1 cache/hull/phone-00000000000000a2 cache/hull/phone-00000000000000a3
@@ -882,6 +887,7 @@ cases=$((cases + 1))
 	fail "a saved phone cut short is kept for the next run" "$out"
 chmod -R u+w "$root/cache"
 rm -rf "$root/cache"
+XDG_RUNTIME_DIR=$runtime
 printf '(machine (backend mobile) (source "%s") (mutable direct) (tuning (mobile (start warm) (state "./kept"))) (command "true"))\n' \
 	"$source" > "$root/warmkept.conf"
 says "a warm phone that keeps its data is refused" "$(timeout 60 "$hull" run -f warmkept.conf 2>&1)" \

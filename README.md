@@ -910,9 +910,10 @@ exit status the run's end.
 
   | `hull exec ID -- ...` | |
   |---|---|
-  | `asleep SECONDS` | screen off, on battery, asleep whenever Android lets it; says `asleep 85 of 100 s, sleeps: 3` and the wake locks held, and is 1 if it never slept |
+  | `asleep SECONDS` | screen off, on battery, asleep whenever Android lets it; says `asleep 85 of 100 s, sleeps: 3`, then a line for each wake lock held at its end, and is 1 if it never slept |
   | `asleep SECONDS doze` | the same in deep Doze, in which apps' wake locks do not count |
 
+  A phone just booted is kept awake by its first jobs, for a minute or so.
   Any other `hull exec` in the phone ends with it, and its Wi-Fi joins
   again after it. On the Android emulator, with an image without Play.
 - An app goes in through hull alone, no adb needed: `hull exec ID --

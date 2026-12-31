@@ -48,17 +48,29 @@ static int put(const char *path, const char *text)
 	return wrote < 0 ? -1 : 0;
 }
 
-/* How often the kernel has gone to sleep since it booted. */
-static long sleeps(void)
+/* What the kernel says of its sleeps since it booted, by the name of one of
+ * its files, "" where it says nothing. */
+static void told(const char *name, char *text, int room)
 {
-	char  text[32] = "";
-	FILE *file = fopen("/sys/power/suspend_stats/success", "re");
+	char  path[96];
+	FILE *file;
 
-	if (file != NULL) {
-		if (fgets(text, sizeof text, file) == NULL)
-			text[0] = '\0';
-		fclose(file);
-	}
+	text[0] = '\0';
+	snprintf(path, sizeof path, "/sys/power/suspend_stats/%s", name);
+	if ((file = fopen(path, "re")) == NULL)
+		return;
+	if (fgets(text, room, file) == NULL)
+		text[0] = '\0';
+	fclose(file);
+	text[strcspn(text, "\n")] = '\0';
+}
+
+/* How often it has gone to sleep, "success", or tried and not, "fail". */
+static long times(const char *name)
+{
+	char text[32];
+
+	told(name, text, sizeof text);
 	return strtol(text, NULL, 10);
 }
 
@@ -71,7 +83,8 @@ int hull_asleep(const char *seconds)
 	int                timer;
 	int                waiting;
 	int                got;
-	long               before = sleeps();
+	long               before = times("success");
+	long               failed = times("fail");
 	double             real;
 	double             awake;
 	double             slept;
@@ -106,6 +119,14 @@ int hull_asleep(const char *seconds)
 	close(timer);
 	/* The kernel counts a sleep once everything runs again, this too. */
 	nanosleep(&(struct timespec){ .tv_nsec = 300000000L }, NULL);
-	printf("asleep %.0f of %.0f s, sleeps: %ld\n", slept < 0.5 ? 0.0 : slept, real, sleeps() - before);
+	printf("asleep %.0f of %.0f s, sleeps: %ld\n", slept < 0.5 ? 0.0 : slept, real, times("success") - before);
+	if ((failed = times("fail") - failed) > 0) {
+		char step[64];
+		char device[96];
+
+		told("last_failed_step", step, sizeof step);
+		told("last_failed_dev", device, sizeof device);
+		printf("tries that failed: %ld, the last by %s %s\n", failed, step, device);
+	}
 	return slept < 0.5 ? 1 : 0;
 }
