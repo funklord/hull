@@ -18087,10 +18087,10 @@ index 0000000..cc52383
 +type_init(esp32_wifi_register_types)
 diff --git a/hw/misc/esp32_wifi_ap.c b/hw/misc/esp32_wifi_ap.c
 new file mode 100644
-index 0000000..a9ae3b1
+index 0000000..a153684
 --- /dev/null
 +++ b/hw/misc/esp32_wifi_ap.c
-@@ -0,0 +1,2090 @@
+@@ -0,0 +1,2139 @@
 +/**
 + * QEMU WLAN access point emulation
 + *
@@ -18668,6 +18668,7 @@ index 0000000..a9ae3b1
 +#define AIR_MAX_80211   2400        /* the agent's, hwsim's longest */
 +#define AIR_TABLE       64
 +#define AIR_HEARD       64
++#define AIR_HEARD_PER_NIC 16   /* of them one machine's */
 +#define AIR_TX_TRIM     4           /* the DMA length counts the FCS, garbage: measured */
 +
 +static struct {
@@ -18684,8 +18685,10 @@ index 0000000..a9ae3b1
 +        uint8_t address[6];
 +        uint8_t nic[6];
 +        unsigned index;
++        uint64_t last;      /* the air's frames then, for the longest silent */
 +    } heard[AIR_HEARD];
 +    unsigned heard_count;
++    uint64_t heard_frames;
 +    uint8_t own[4][6];              /* addresses the guest has sent from */
 +    unsigned own_count;
 +} air;
@@ -18920,12 +18923,59 @@ index 0000000..a9ae3b1
 +    return memcmp(nic, air.nic, 6) == 0;
 +}
 +
++/* `address` heard from radio `index` of the machine whose air NIC is `nic`.
++ * One machine keeps AIR_HEARD_PER_NIC of them, its longest silent giving way,
++ * so a phone scanning by ever new addresses pushes nobody else's out. */
++static void air_known(const uint8_t *address, const uint8_t *nic, uint8_t index)
++{
++    unsigned oldest = 0, its_oldest = 0, its = 0, k;
++
++    for (k = 0; k < air.heard_count && memcmp(air.heard[k].address, address, 6); k++) {
++        if (air.heard[k].last < air.heard[oldest].last) {
++            oldest = k;
++        }
++        if (!memcmp(air.heard[k].nic, nic, 6)) {
++            if (its == 0 || air.heard[k].last < air.heard[its_oldest].last) {
++                its_oldest = k;
++            }
++            its++;
++        }
++    }
++    if (k == air.heard_count) {
++        if (its >= AIR_HEARD_PER_NIC) {
++            k = its_oldest;
++        } else if (air.heard_count < AIR_HEARD) {
++            air.heard_count++;
++        } else {
++            k = oldest;
++        }
++        memcpy(air.heard[k].address, address, 6);
++    }
++    memcpy(air.heard[k].nic, nic, 6);
++    air.heard[k].index = index;
++    air.heard[k].last = ++air.heard_frames;
++}
++
++/* An 802.11 frame's transmitter, its second address, or NULL where it has
++ * none -- a control wrapper, a CTS, an ACK -- or a group's. */
++static const uint8_t *air_transmitter(const uint8_t *frame, uint32_t length)
++{
++    unsigned type = frame[0] >> 2 & 3, subtype = frame[0] >> 4;
++
++    if (length < 16 || (type == 1 && (subtype == 7 || subtype == 12 || subtype == 13)) ||
++        (frame[10] & 1)) {
++        return NULL;
++    }
++    return frame + 10;
++}
++
 +/* An air frame of `n` bytes, from its Ethernet header on. */
 +static void air_hear(Esp32WifiState *s, const uint8_t *f, uint32_t n)
 +{
 +    const uint8_t *frame = f + AIR_HEAD;
 +    uint32_t length = n - AIR_HEAD;
 +    struct mac80211_frame *in;
++    const uint8_t *from;
 +    uint32_t mhz;
 +    unsigned k;
 +    int signal;
@@ -18950,14 +19000,13 @@ index 0000000..a9ae3b1
 +    if (f[14] != AIR_FRAME || n < AIR_HEAD + 10 || length > AIR_MAX_80211 || !memcmp(f + 6, air.nic, 6)) {
 +        return;
 +    }
-+    /* Who is out there, by the address its frames say. */
-+    for (k = 0; k < air.heard_count && memcmp(air.heard[k].address, f + 16, 6); k++) {
-+    }
-+    if (k == air.heard_count && k < AIR_HEARD) {
-+        memcpy(air.heard[k].address, f + 16, 6);
-+        memcpy(air.heard[k].nic, f + 6, 6);
-+        air.heard[k].index = f[15];
-+        air.heard_count++;
++    /* Who is out there: the radio, and the address it sends this one by,
++     * which is another where its interface was given one, as a vm's `ip
++     * link set wlan0 address` does, and a station that scans by random. */
++    air_known(f + 16, f + 6, f[15]);
++    from = air_transmitter(frame, length);
++    if (from != NULL && memcmp(from, f + 16, 6)) {
++        air_known(from, f + 6, f[15]);
 +    }
 +    mhz = ldl_be_p(f + 22);
 +    signal = air_signal_from(f + 6, f[15]);

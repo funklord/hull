@@ -379,6 +379,12 @@ wide_ap() {
 	booted "$1sta"
 	said=$(timeout 300 python3 -I "$here/board/mp_air_ap.py" "$hull" "$1" "$1sta" 2>&1)
 	"$hull" segment "air-$air" capture stop > /dev/null 2>&1
+	# A vm whose radio was given an address of its own before use: the access
+	# point's MAC hears it acknowledge, and does not send each frame till
+	# its tries are out, by when mac80211 has given up.
+	printf '(machine (source "dir:/") (backend vm) (mutable overlay) (network none) (hostname "%svm") (wifi (air "%s") (radios 1)) (command "/bin/sh" "-c" "ip link set wlan0 address 02:5b:01:00:00:01; ip link set wlan0 up; for i in 1 2 3; do iw dev wlan0 connect -w wide-air; done | grep -c connected; iw dev wlan0 link"))\n' \
+		"$1" "$air" > "$dir/$1vm.conf"
+	(cd / && timeout -k 2 120 "$hull" run -f "$dir/$1vm.conf" > "$dir/$1vm.out" 2>&1)
 	timeout 30 "$hull" stop "$1sta" > /dev/null 2>&1
 	timeout 30 "$hull" stop "$1" > /dev/null 2>&1
 	wait $chip_board
@@ -399,6 +405,9 @@ $(grep -a 'esp32_wifi' "$dir/$1.out" | tail -5)"
 	[ "$(printf '%s\n' "$said" | grep -cx 'now True')" -eq 2 ] && printf '%s\n' "$said" | grep -qx "heard b'from the point'" &&
 		printf '%s\n' "$said" | grep -qx "heard b'from the station'" && printf '%s\n' "$said" | grep -qx 'nobody 1 1 1' ||
 		fail "ESP-NOW between an $2 and an ESP32 did not arrive, or said wrong whether it had" "$said"
+	cases=$((cases + 1))
+	grep -q '^Connected to ' "$dir/$1vm.out" ||
+		fail "a vm's radio, given another address, did not join an $2's access point" "$(cat "$dir/$1vm.out")"
 	# Its driver sends those in aggregates, once its station agrees to a block
 	# ack: each frame of one on the air by itself, once.
 	cases=$((cases + 1))
