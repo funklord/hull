@@ -4,8 +4,10 @@ one, 40 MHz wide on channel 1, the second a station that scans for it, joins
 it and is given an address by its DHCP server. Usage: mp_air_ap.py HULL AP
 STATION, both up. Prints what the station said: "scan [CHANNEL]", then
 "joined True ADDRESS", and "echoed True" once the access point has answered
-it by UDP, a frame to one station, where DHCP's are to all. Every wait
-ends."""
+it by UDP, a frame to one station, where DHCP's are to all; then of ESP-NOW,
+by the access point's radio and the station's, "now True" each, told of its
+ACK, "heard TEXT" each, and "nobody 1 1 1" for one to a MAC nobody has, sent,
+told of and failed. Every wait ends."""
 import os
 import pty
 import re
@@ -81,6 +83,24 @@ for _ in range(5):
 	sta.wait(rb"\nechoed \w+\n", 20, "print('echoed', heard())")
 	if b"\nechoed True" in sta.said.replace(b"\r", b""):
 		break
+# ESP-NOW, a frame to a MAC with no network: each to the other, told of its
+# ACK, and the access point's to nobody, told there was none.
+macs = []
+for board, interface in ((ap, "a"), (sta, "w")):
+	board.wait(rb"\nmac \w+\n", 20, "import espnow; e = espnow.ESPNow(); e.active(True); "
+	           "print('mac', %s.config('mac').hex())" % interface)
+	found = re.findall(rb"\nmac (\w+)", board.said.replace(b"\r", b""))
+	macs.append(found[-1].decode() if found else "020000000001")
+ap.wait(rb"\npeers\n", 20, "p = bytes.fromhex('%s'); q = bytes.fromhex('0200000000aa'); "
+        "e.add_peer(p, ifidx=network.AP_IF); e.add_peer(q, ifidx=network.AP_IF); print('peers')" % macs[1])
+sta.wait(rb"\npeers\n", 20, "p = bytes.fromhex('%s'); e.add_peer(p); print('peers')" % macs[0])
+ap.wait(rb"\nnow \w+\n", 30, "print('now', e.send(p, b'from the point'))")
+sta.wait(rb"\nheard [^\n]*\n", 30, "print('heard', e.recv(5000)[1])")
+sta.wait(rb"\nnow \w+\n", 30, "print('now', e.send(p, b'from the station'))")
+ap.wait(rb"\nheard [^\n]*\n", 30, "print('heard', e.recv(5000)[1])")
+# Not by send()'s own wait, 100 ms, which 32 tries may outlast.
+ap.wait(rb"\nnobody [^\n]*\n", 40, "import time; b = e.stats(); e.send(q, b'to nobody', False); time.sleep(3); "
+        "print('nobody', *[n - o for n, o in zip(e.stats()[:3], b)])")
 ap.close()
 sta.close()
 sys.stdout.write((ap.said + sta.said).decode(errors="replace").replace("\r", ""))

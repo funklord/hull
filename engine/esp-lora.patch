@@ -15048,10 +15048,10 @@ index 0000000..e524b9d
 +}
 diff --git a/hw/misc/esp32_wifi.c b/hw/misc/esp32_wifi.c
 new file mode 100644
-index 0000000..225085c
+index 0000000..b50096f
 --- /dev/null
 +++ b/hw/misc/esp32_wifi.c
-@@ -0,0 +1,513 @@
+@@ -0,0 +1,520 @@
 +#include "qemu/osdep.h"
 +#include "qemu/log.h"
 +#include "qemu/error-report.h"
@@ -15331,12 +15331,19 @@ index 0000000..225085c
 +};
 +
 +void Esp32_WLAN_frame_delivered(Esp32WifiState *s){
-+    if (s->receive || s->tx_aggregate) {
++    if (s->tx_aggregate) {
 +        return;
 +    }
 +    if (s->tx_waiting & (1u << s->tx_queue)) {
 +        s->tx_waiting &= ~(1u << s->tx_queue);
 +        s->tx_done |= 1u << s->tx_queue;
++    }
++    if (s->sent) {
++        s->sent(s);
++        return;
++    }
++    if (s->receive) {
++        return;
 +    }
 +    s->raw_interrupt |= 0x80;
 +    qemu_set_irq(s->irq, 1);
@@ -15567,10 +15574,10 @@ index 0000000..225085c
 +type_init(esp32_wifi_register_types)
 diff --git a/hw/misc/esp32_wifi_ap.c b/hw/misc/esp32_wifi_ap.c
 new file mode 100644
-index 0000000..bd79c90
+index 0000000..7e35ee3
 --- /dev/null
 +++ b/hw/misc/esp32_wifi_ap.c
-@@ -0,0 +1,2036 @@
+@@ -0,0 +1,2034 @@
 +/**
 + * QEMU WLAN access point emulation
 + *
@@ -16285,14 +16292,12 @@ index 0000000..bd79c90
 +    return us;
 +}
 +
-+/* How the frame being sent fared, told where the driver reads it. An S3's and
-+ * a C6's are told of only as sent: nothing waits there for an ACK's time, and
-+ * a driver told at once that none came sends again at once. */
++/* How the frame being sent fared, told where the driver reads it. */
 +static void set_status(Esp32WifiState *s, uint32_t status)
 +{
 +    if (s->tx_aggregate) {
 +        s->tx_acknowledged = status == ESP32_PHYA_ACK;
-+    } else if (s->tx_regs && !s->receive) {
++    } else if (s->tx_regs) {
 +        s->tx_regs[(s->tx_layout->status - s->tx_layout->stride * s->tx_queue) / 4] = status;
 +    }
 +}
@@ -16823,7 +16828,7 @@ index 0000000..bd79c90
 +        bool heard = send_aggregate(s, q, bytes, length);
 +
 +        set_status(s, heard ? ESP32_PHYA_ACK : ESP32_PHYA_NACK);
-+        if (heard || !waits || s->receive) {
++        if (heard || !waits) {
 +            Esp32_WLAN_frame_delivered(s);
 +        } else {
 +            timer_mod(s->wait_ack_timer, qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) + WAIT_ACK_TIMEOUT);
@@ -19769,11 +19774,12 @@ index 14c045c..298b12e 100644
      qdev_init_gpio_in(DEVICE(s), esp32c3_reset_request, ESP32C3_COUNT_RESET);
 diff --git a/hw/misc/esp32c3_wifi.c b/hw/misc/esp32c3_wifi.c
 new file mode 100644
-index 0000000..c09dfce
+index 0000000..45cc7d9
 --- /dev/null
 +++ b/hw/misc/esp32c3_wifi.c
-@@ -0,0 +1,371 @@
+@@ -0,0 +1,387 @@
 +#include "qemu/osdep.h"
++#include "qemu/guest-random.h"
 +#include "qemu/log.h"
 +#include "qemu/error-report.h"
 +#include "qemu/guest-random.h"
@@ -19885,6 +19891,14 @@ index 0000000..c09dfce
 +
 +static uint64_t esp32c3_tsf_read(void *opaque, hwaddr addr, unsigned int size)
 +{
++    /* The random number register, at the S3's address here too: the driver
++     * reads it until it differs from the last, for each ESP-NOW frame. */
++    if (addr == 0x7c) {
++        uint32_t r;
++
++        qemu_guest_getrandom_nofail(&r, sizeof(r));
++        return r;
++    }
 +    return esp32_tsf_read(&((Esp32WifiState *)opaque)->tsf, addr);
 +}
 +
@@ -19911,12 +19925,19 @@ index 0000000..c09dfce
 +};
 +
 +void Esp32_WLAN_frame_delivered(Esp32WifiState *s){
-+    if (s->receive || s->tx_aggregate) {
++    if (s->tx_aggregate) {
 +        return;
 +    }
 +    if (s->tx_waiting & (1u << s->tx_queue)) {
 +        s->tx_waiting &= ~(1u << s->tx_queue);
 +        s->tx_done |= 1u << s->tx_queue;
++    }
++    if (s->sent) {
++        s->sent(s);
++        return;
++    }
++    if (s->receive) {
++        return;
 +    }
 +    s->raw_interrupt |= 0x80;
 +    update_irq(s);
@@ -21214,10 +21235,10 @@ index 3501197..aaf3d2f 100644
  static uint64_t esp32c6_spi_mem_read(void *opaque, hwaddr addr, unsigned int size)
 diff --git a/hw/misc/esp32c6_wifi.c b/hw/misc/esp32c6_wifi.c
 new file mode 100644
-index 0000000..e8302f0
+index 0000000..b8e4bd0
 --- /dev/null
 +++ b/hw/misc/esp32c6_wifi.c
-@@ -0,0 +1,341 @@
+@@ -0,0 +1,348 @@
 +/*
 + * esp32c6_wifi.c -- the ESP32-C6's WiFi MAC, at 0x600a4000: its interrupts,
 + * its ring of receive descriptors and its send queues, joined to the access
@@ -21367,8 +21388,11 @@ index 0000000..e8302f0
 +        at = d.next;
 +    }
 +    Esp32_WLAN_transmit(ESP32_WIFI(c), q, value, whole->data, whole->len);
-+    c->regs[TXQ_DONE / 4] |= 1u << q;
-+    raise_event(ESP32_WIFI(c), INT_SENT);
++}
++
++static void sent(Esp32WifiState *s)
++{
++    raise_event(s, INT_SENT);
 +}
 +
 +static bool is_own(Esp32c6WifiState *c, int interface, const uint8_t *address)
@@ -21442,6 +21466,8 @@ index 0000000..e8302f0
 +    case TXQ_FAILED_CLEAR:
 +    case TXQ_DONE_CLEAR:
 +        return 0;
++    case TXQ_DONE:
++        return s->tx_done;
 +    case MAC_RESET:
 +        return c->regs[addr / 4] | 1;
 +    default:
@@ -21486,7 +21512,7 @@ index 0000000..e8302f0
 +        update_irq(c);
 +        return;
 +    case TXQ_DONE_CLEAR:
-+        c->regs[TXQ_DONE / 4] &= ~value;
++        s->tx_done &= ~value;
 +        return;
 +    default:
 +        c->regs[addr / 4] = value;
@@ -21514,6 +21540,7 @@ index 0000000..e8302f0
 +    memset(c->regs, 0, sizeof(c->regs));
 +    c->next = c->last = 0;
 +    ESP32_WIFI(obj)->raw_interrupt = 0;
++    ESP32_WIFI(obj)->tx_done = ESP32_WIFI(obj)->tx_waiting = 0;
 +    esp32_tsf_reset(&ESP32_WIFI(obj)->tsf);
 +    esp32_wifi_untuned();
 +    update_irq(c);
@@ -21524,6 +21551,7 @@ index 0000000..e8302f0
 +    Esp32WifiState *s = ESP32_WIFI(dev);
 +
 +    s->receive = receive;
++    s->sent = sent;
 +    s->tx_layout = &tx_layout;
 +    s->tx_regs = ESP32C6_WIFI(dev)->regs;
 +    memory_region_init_io(&s->iomem, OBJECT(dev), &esp32c6_wifi_ops, dev, TYPE_ESP32C6_WIFI, ESP32C6_WIFI_SIZE);
@@ -22164,10 +22192,10 @@ index 76076c7..0910d92 100644
      qdev_init_gpio_out_named(DEVICE(sbd), &s->cpu_stall_req[0], ESP32S3_RTC_CPU_STALL_GPIO, ESP32S3_CPU_COUNT);
 diff --git a/hw/misc/esp32s3_wifi.c b/hw/misc/esp32s3_wifi.c
 new file mode 100644
-index 0000000..e6e022e
+index 0000000..ace2509
 --- /dev/null
 +++ b/hw/misc/esp32s3_wifi.c
-@@ -0,0 +1,366 @@
+@@ -0,0 +1,373 @@
 +/*
 + * esp32s3_wifi.c -- the ESP32-S3's WiFi: its MAC at 0x60033000, joined to the
 + * access point of esp32_wifi_ap.c as the ESP32's, C3's, C6's and ESP8266's are,
@@ -22250,8 +22278,11 @@ index 0000000..e6e022e
 +    g_autoptr(GByteArray) whole = Esp32_WLAN_gather(RAM | (value & 0xfffff));
 +
 +    Esp32_WLAN_transmit(ESP32_WIFI(c), q, value, whole->data, whole->len);
-+    c->regs[TXQ_DONE / 4] |= 1u << q;
-+    raise_event(ESP32_WIFI(c), INT_SENT);
++}
++
++static void sent(Esp32WifiState *s)
++{
++    raise_event(s, INT_SENT);
 +}
 +
 +/* Whether `address` is the one at `where` of interface `i`. */
@@ -22322,6 +22353,8 @@ index 0000000..e6e022e
 +    case TXQ_FAILED_CLEAR:
 +    case TXQ_DONE_CLEAR:
 +        return 0;
++    case TXQ_DONE:
++        return ESP32_WIFI(c)->tx_done;
 +    case MAC_RESET:
 +        return c->regs[addr / 4] | 1;
 +    default:
@@ -22365,7 +22398,7 @@ index 0000000..e6e022e
 +        raise_event(s, 0);
 +        return;
 +    case TXQ_DONE_CLEAR:
-+        c->regs[TXQ_DONE / 4] &= ~value;
++        s->tx_done &= ~value;
 +        return;
 +    }
 +    c->regs[addr / 4] = value;
@@ -22390,6 +22423,7 @@ index 0000000..e6e022e
 +    memset(c->regs, 0, sizeof(c->regs));
 +    c->next = c->last = 0;
 +    ESP32_WIFI(obj)->raw_interrupt = 0;
++    ESP32_WIFI(obj)->tx_done = ESP32_WIFI(obj)->tx_waiting = 0;
 +    esp32_tsf_reset(&ESP32_WIFI(obj)->tsf);
 +    esp32_wifi_untuned();
 +    raise_event(ESP32_WIFI(obj), 0);
@@ -22400,6 +22434,7 @@ index 0000000..e6e022e
 +    Esp32WifiState *s = ESP32_WIFI(dev);
 +
 +    s->receive = receive;
++    s->sent = sent;
 +    s->tx_layout = &tx_layout;
 +    s->tx_regs = ESP32S3_WIFI(dev)->regs;
 +    memory_region_init_io(&s->iomem, OBJECT(dev), &mac_ops, dev, TYPE_ESP32S3_WIFI, ESP32S3_MAC_SIZE);
@@ -34825,10 +34860,10 @@ index 0000000..d54961f
 +
 diff --git a/include/hw/misc/esp32_phya.h b/include/hw/misc/esp32_phya.h
 new file mode 100644
-index 0000000..7d3f219
+index 0000000..054d34b
 --- /dev/null
 +++ b/include/hw/misc/esp32_phya.h
-@@ -0,0 +1,21 @@
+@@ -0,0 +1,24 @@
 +#pragma once
 +
 +#include "hw/hw.h"
@@ -34844,7 +34879,10 @@ index 0000000..7d3f219
 +    uint32_t mem[1024];
 +} Esp32PhyaState;
 +
-+#define ESP32_PHYA_NACK 0x00002300
++/* A queue's outcome, bits 15:12 as libpp.a's lmacProcessTxComplete() takes
++ * them on every chip: 0 sent, 1 an RTS error, 2 no CTS, 4 a transmit error,
++ * 5 no ACK. */
++#define ESP32_PHYA_NACK 0x00005000
 +#define ESP32_PHYA_ACK  0x0
 +
 +/* The block after the MAC's, NULL on a chip with another: its transmit
@@ -35038,10 +35076,10 @@ index 0000000..6ad6614
 +bool esp32_tsf_pending(const Esp32Tsf *t);
 diff --git a/include/hw/misc/esp32_wifi.h b/include/hw/misc/esp32_wifi.h
 new file mode 100644
-index 0000000..1a1fcf2
+index 0000000..8b50214
 --- /dev/null
 +++ b/include/hw/misc/esp32_wifi.h
-@@ -0,0 +1,205 @@
+@@ -0,0 +1,207 @@
 +#pragma once
 +
 +#include "hw/hw.h"
@@ -35076,7 +35114,7 @@ index 0000000..1a1fcf2
 +    unsigned int dma_inlink_address;
 +    unsigned int dma_inlink_ptr;
 +    uint32_t ap_state;
-+    /* The ESP32's and C3's transmit queues, a bit each: done and not cleared
++    /* The transmit queues, a bit each: done and not cleared
 +     * by the driver yet, and sent but waiting for an ACK; and the one whose
 +     * frame is being sent. */
 +    uint32_t tx_done;
@@ -35115,6 +35153,8 @@ index 0000000..1a1fcf2
 +    uint8_t mode;  
 +    /* How a chip with another MAC, an ESP32-C6 or an ESP8266, takes a frame. */
 +    void (*receive)(struct Esp32WifiState *s, struct mac80211_frame *frame, int length, int signal);
++    /* And how an S3 or a C6 is told that a queue's frame is done with. */
++    void (*sent)(struct Esp32WifiState *s);
 +    bool access_points_off;
 +    /* An access point of the user's own naming, open without a password. */
 +    char *wifi_ssid;

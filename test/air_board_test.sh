@@ -392,6 +392,11 @@ $(grep -a 'esp32_wifi' "$dir/$1.out" | tail -5)"
 	cases=$((cases + 1))
 	printf '%s\n' "$said" | grep -qx 'echoed True' ||
 		fail "an $2's access point's answer to one station did not come" "$said"
+	# ESP-NOW each way, told of its ACK, and to a MAC nobody has, told of none.
+	cases=$((cases + 1))
+	[ "$(printf '%s\n' "$said" | grep -cx 'now True')" -eq 2 ] && printf '%s\n' "$said" | grep -qx "heard b'from the point'" &&
+		printf '%s\n' "$said" | grep -qx "heard b'from the station'" && printf '%s\n' "$said" | grep -qx 'nobody 1 1 1' ||
+		fail "ESP-NOW between an $2 and an ESP32 did not arrive, or said wrong whether it had" "$said"
 	# Its driver sends those in aggregates, once its station agrees to a block
 	# ack: each frame of one on the air by itself, once.
 	cases=$((cases + 1))
