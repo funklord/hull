@@ -88,6 +88,7 @@ typedef struct walk {
 	int      owners;          /* the open owners list of the tree being read, or -1 */
 	int      devices;         /* the open devices list of the tree being read, or -1 */
 	int      modes;           /* the open list of modes the tree cannot have, or -1 */
+	uint64_t tree_blocks;     /* an ext filesystem's extent and indirect blocks still to read */
 	const prior *prior;       /* a taking's, whose unchanged files are linked, not copied */
 } walk;
 
@@ -792,6 +793,18 @@ static int ext_read_block(walk *w, const ext *e, uint64_t number, uint8_t *to)
 	return image_read(w, to, (size_t)e->block, e->base + number * e->block);
 }
 
+/* A block of a file's extents or indirect blocks. A filesystem has each of
+ * its once, but one that names the same block from every entry of the one
+ * above it has more than could ever be read: past `tree_blocks`, what is
+ * left is the diff's. */
+static int ext_tree_block(walk *w, const ext *e, uint64_t number, uint8_t *to)
+{
+	if (w->tree_blocks == 0u)
+		return -1;
+	w->tree_blocks--;
+	return ext_read_block(w, e, number, to);
+}
+
 static int ext_add(ext_run *runs, size_t *count, uint64_t logical, uint64_t physical, uint64_t n,
                    const ext *e)
 {
@@ -846,7 +859,7 @@ static int ext_extents(walk *w, const ext *e, const uint8_t *node, size_t bytes,
 
 			if (next == NULL)
 				return -1;
-			status = ext_read_block(w, e, child, next) != 0 ? -1 :
+			status = ext_tree_block(w, e, child, next) != 0 ? -1 :
 			         ext_extents(w, e, next, (size_t)e->block, level - 1u, runs, count);
 			free(next);
 			if (status != 0)
@@ -876,7 +889,7 @@ static int ext_indirect(walk *w, const ext *e, uint64_t number, unsigned levels,
 		free(block);
 		return 0;
 	}
-	if (ext_read_block(w, e, number, block) != 0) {
+	if (ext_tree_block(w, e, number, block) != 0) {
 		free(block);
 		return -1;
 	}
@@ -1233,6 +1246,8 @@ static int read_ext(walk *w, uint64_t base, const char *prefix, int *found, char
 	w->unit = DISK_UNIT;
 	*found = 1;
 	w->dirs = 0u;
+	/* Many times its blocks, for a tree of many links to the same files. */
+	w->tree_blocks = 16u * e.blocks + (1u << 20);
 	if (volume[0] == '\0')
 		for (size_t i = 0u; i < 16u && super[120 + i] != 0u && i + 1u < cap; i++) {
 			char c = (char)super[120 + i];

@@ -403,6 +403,18 @@ else
 	printf 'media: ext not measured: mke2fs is not installed\n'
 fi
 
+# Disks from a stranger (test/media_faults.py): whatever they say, they are
+# taken apart in seconds and given back byte for byte.
+given_back() { # CASE WHAT
+	python3 -I "$here/media_faults.py" "$1" "$dir/$1.img"
+	media import "$dir/$1.img" "$dir/$1"
+	check "$2 imported" "$got" 0 "$out"
+	media export "$dir/$1" "$dir/$1.again"
+	cmp -s "$dir/$1.img" "$dir/$1.again"
+	check "$2 given back" "$?" 0 "$out"
+}
+given_back extents 'an extent tree of one node a level'
+
 # A dump in several files whose names hold what media.conf says itself.
 python3 -I "$here/raw_disc.py" "$dir/disc.iso" "$dir/odd.bin" "$dir/odd.cue" split
 mv "$dir/odd.bin" "$dir/odd (track 01) (part 1).bin"
