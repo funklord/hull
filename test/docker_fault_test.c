@@ -331,6 +331,56 @@ static void made_again(void)
 	      "not opaque");
 }
 
+/* A file past 8 GiB, whose size the daemon's tar gives in a pax record and
+ * as 0 in its header; a short one here, its header the same. */
+static void size_in_pax(void)
+{
+	const char  *upper = upper_named("size");
+	char         path[PATH_MAX + 64];
+	char         detail[512] = "";
+	hull_machine m;
+	struct stat  there;
+	size_t       at;
+	long         code;
+	int          from[2];
+	int          to;
+
+	begin();
+	changed("/big", 1);
+	changed("/after", 1);
+	entry("PaxHeaders.0/big", 'x', 0644u, "13 size=1024\n");
+	at = export.length;
+	{
+		char data[1025];
+
+		memset(data, 0, sizeof data);
+		memset(data, 'x', 1024u);
+		memset(data, 0, 512u);      /* a block of zeroes, as at a tar's end */
+		tar_entry(&export, "big", 0644u, '0', data, 1024u);
+		memcpy(export.data + at + 124u, "00000000000", 11u);
+	}
+	entry("after", '0', 0644u, "after");
+	code = keep(upper);
+	check("an upper of a file with its size in pax is kept", code == 0, logged);
+	snprintf(path, sizeof path, "%s/big", upper);
+	check("the file whole", stat(path, &there) == 0 && there.st_size == 1024, logged);
+	check("and what comes after it", holds(upper, "after", "after"), logged);
+
+	memset(&m, 0, sizeof m);
+	snprintf(path, sizeof path, "%s/size.tar", root);
+	to = open(path, O_RDWR | O_CREAT | O_EXCL | O_CLOEXEC, 0644);
+	if (to < 0 || pipe(from) != 0 ||
+	    write(from[1], export.data, export.length) != (ssize_t)export.length)
+		exit(1);
+	close(from[1]);
+	export_filtered(&m, from[0], to, detail, sizeof detail);
+	check("an export of it is taken", detail[0] == '\0', detail);
+	check("and is as long as the daemon's", fstat(to, &there) == 0 &&
+	      (size_t)there.st_size == export.length, "cut short");
+	close(from[0]);
+	close(to);
+}
+
 int main(void)
 {
 	const char        *build = getenv("BUILD_DIR");
@@ -357,6 +407,7 @@ int main(void)
 	loaded_once();
 	directories_read_only();
 	made_again();
+	size_in_pax();
 	shutdown(listener, SHUT_RDWR);
 	pthread_join(daemon, NULL);
 	close(listener);

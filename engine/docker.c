@@ -2433,6 +2433,7 @@ static void write_upper(hull_machine *m, long *code)
 	int          fd = -1;
 	size_t       n = 0u;
 	tar_in       t;
+	long long    pax_size = -1;   /* of a file past 8 GiB, whose header says 0 */
 	char        *name = malloc(4096u);
 	char        *link = malloc(4096u);
 	uint8_t     *records = malloc(65536u);
@@ -2620,6 +2621,8 @@ static void write_upper(hull_machine *m, long *code)
 					records[r + length - 1u] = '\0';   /* its newline */
 					if (strncmp(field + 1, "path=", 5u) == 0)
 						snprintf(name, 4096u, "%.4095s", field + 6);
+					else if (strncmp(field + 1, "size=", 5u) == 0)
+						pax_size = strtoll(field + 6, NULL, 10);
 					else if (strncmp(field + 1, "linkpath=", 9u) == 0)
 						snprintf(link, 4096u, "%.4095s", field + 10);
 					r += length;
@@ -2631,6 +2634,8 @@ static void write_upper(hull_machine *m, long *code)
 				break;
 			continue;
 		}
+		if (pax_size >= 0)
+			size = (unsigned long long)pax_size;
 		if (name[0] == '\0') {
 			char prefix[156];
 			char own[101];
@@ -2683,6 +2688,7 @@ static void write_upper(hull_machine *m, long *code)
 		}
 		name[0] = '\0';
 		link[0] = '\0';
+		pax_size = -1;
 	}
 	if (dropped != 0u) {
 		char said[200];
@@ -2816,6 +2822,7 @@ static void export_filtered_into(hull_machine *m, int from, int to, char *detail
 	static const char zeroes[512];
 	size_t         held_length = 0u;
 	tar_in         t;
+	long long      pax_size = -1;   /* of a file past 8 GiB, whose header says 0 */
 	int            sbin = 0;
 
 	for (unsigned i = 0u; i < m->tree_count; i++) {
@@ -2875,6 +2882,8 @@ static void export_filtered_into(hull_machine *m, int from, int to, char *detail
 
 					if (field_length == 0u || field == NULL || r + field_length > size)
 						break;
+					if (strncmp(field + 1, "size=", 5u) == 0)
+						pax_size = strtoll(field + 6, NULL, 10);
 					if (strncmp(field + 1, "path=", 5u) == 0)
 						snprintf(name, name_cap, "%.*s",
 						         (int)((char *)records + r + field_length - 1 - (field + 6)),
@@ -2884,6 +2893,8 @@ static void export_filtered_into(hull_machine *m, int from, int to, char *detail
 			}
 			continue;
 		}
+		if (pax_size >= 0)
+			size = (unsigned long long)pax_size;
 		if (name[0] == '\0') {
 			char prefix[156];
 			char own[101];
@@ -2967,6 +2978,7 @@ static void export_filtered_into(hull_machine *m, int from, int to, char *detail
 		}
 		held_length = 0u;
 		name[0] = '\0';
+		pax_size = -1;
 	}
 }
 
