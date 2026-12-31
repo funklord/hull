@@ -1844,6 +1844,21 @@ open(sys.argv[2], "wb").write(img + b"\xff" * (4 * 1024 * 1024 - len(img)))' "$m
 			fail "an ESP32's ADC2 read what hull drives it with, in steps and in mV by its attenuation" \
 				"$pins $adc2
 $(tr -d '\r' < "$root/mp.out" | tail -n 8)"
+		# Its console asked for the moment the machine is there, before its
+		# flash is made: waited for, where it was refused.
+		printf '(machine (backend pc) (hostname "early") (source "image:./mp.fw") (tuning (pc (machine esp32-devkitc) (icount 3))))\n' \
+			> "$root/early.conf"
+		(cd "$root" && XDG_RUNTIME_DIR=$root/run-lora HULL_ESP_LORA_QEMU=$LORA_QEMU exec timeout -k 2 90 "$hull" run -f early.conf > "$root/early.out" 2>&1) &
+		early=$!
+		until XDG_RUNTIME_DIR=$root/run-lora "$hull" ps 2> /dev/null | grep -q '^early ' || ! kill -0 "$early" 2> /dev/null; do
+			sleep 0.02
+		done
+		(sleep 30) | XDG_RUNTIME_DIR=$root/run-lora timeout 32 "$hull" exec early -- console > "$root/early.said" 2>&1
+		cases=$((cases + 1))
+		grep -aq 'MicroPython v' "$root/early.said" ||
+			fail "a board's console asked for as it starts is not given" "$(cat "$root/early.said")"
+		XDG_RUNTIME_DIR=$root/run-lora timeout 30 "$hull" stop early > /dev/null 2>&1
+		wait "$early"
 		joins_wpa mpw heltec-wifi-lora-32 mp.fw
 		joins_sae mp3 esp32-devkitc mp.fw wpa3
 		joins_sae mpt esp32-devkitc mp.fw transition

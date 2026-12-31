@@ -11180,6 +11180,18 @@ static void restore_terminal(void)
 	terminal_raw = 0;
 }
 
+static void make_terminal_raw(void)
+{
+	struct termios raw;
+
+	if (tcgetattr(0, &saved_terminal) != 0)
+		return;
+	raw = saved_terminal;
+	cfmakeraw(&raw);
+	if (tcsetattr(0, TCSAFLUSH, &raw) == 0)
+		terminal_raw = 1;
+}
+
 /* `(4:cols..)(4:rows..)`: this terminal's size, or 80 by 24 where it
  * does not say. */
 static void add_window(hull_msg *m)
@@ -11208,6 +11220,11 @@ static void send_winch(int fd)
 	hull_msg_free(&m);
 }
 
+/* What an engine says of a machine whose console is not there yet, and how
+ * often it is asked again, four times a second: two minutes. */
+#define EARLY       "the machine's media are still being made"
+#define EARLY_LIMIT 480u
+
 /* `hull exec [-t] ID [--] CMD [ARG...]`: the command's output written out,
  * this process's stdin its input, and its status this process's. The
  * signals above are the command's rather than this process's: each is
@@ -11224,6 +11241,8 @@ static int exec_in(const char *id, char **argv, int argc, int tty, unsigned port
 	int              input_open = 1;
 	size_t           credit = 0u;  /* stdin the core will take now */
 	int              started = 0;
+	int              early = 0;        /* refused as too early: ask again */
+	unsigned         asked_again = 0u;
 	int              result = 125;
 	int              status;
 	/* A console on a terminal has no end of its own -- its machine's
@@ -11291,20 +11310,12 @@ static int exec_in(const char *id, char **argv, int argc, int tty, unsigned port
 		hull_wire_close(&wire);
 		return 125;
 	}
-	hull_msg_free(&request);
 	if (leaves)
 		fprintf(stderr, "hull: %s's console; Ctrl-] leaves it\n", id);
-	if (tty) {
-		struct termios raw;
-
-		if (tcgetattr(0, &saved_terminal) == 0) {
-			raw = saved_terminal;
-			cfmakeraw(&raw);
-			if (tcsetattr(0, TCSAFLUSH, &raw) == 0)
-				terminal_raw = 1;
-		}
-	}
+	if (tty)
+		make_terminal_raw();
 	for (;;) {
+		const struct timespec again = { 0, 250000000L };
 		struct pollfd    fds[2] = { { wire.fd, POLLIN, 0 }, { 0, POLLIN, 0 } };
 		hull_sexpr_doc   body;
 		hull_wire_status status;
@@ -11317,6 +11328,10 @@ static int exec_in(const char *id, char **argv, int argc, int tty, unsigned port
 			if (!arrived[i])
 				continue;
 			arrived[i] = 0;
+			if (asked_again > 0u && !started) {
+				result = 128 + forwarded[i].number;
+				goto left;
+			}
 			hull_msg_raw(&m, "(6:signal(2:ch1:1)(6:signal");
 			hull_msg_text(&m, forwarded[i].name);
 			hull_msg_raw(&m, "))");
@@ -11329,10 +11344,15 @@ static int exec_in(const char *id, char **argv, int argc, int tty, unsigned port
 		}
 		/* stdin is read only while the core will take it, so a command
 		 * that does not read holds its frontend back, as a pipe would. */
-		if (ppoll(fds, input_open && credit > 0u ? 2u : 1u, NULL, &waiting) < 0) {
+		if (ppoll(fds, input_open && credit > 0u ? 2u : 1u, early ? &again : NULL, &waiting) < 0) {
 			if (errno == EINTR)
 				continue;
 			break;
+		}
+		if (early && fds[0].revents == 0) {
+			early = 0;
+			if (hull_wire_send(wire.fd, &request) != 0)
+				break;
 		}
 		if (input_open && credit > 0u && fds[1].revents != 0) {
 			uint8_t  chunk[16384];
@@ -11398,6 +11418,15 @@ static int exec_in(const char *id, char **argv, int argc, int tty, unsigned port
 
 				if (hull_msg_find(&body, "reason", &value))
 					hull_msg_string(&body, &value, reason, sizeof reason);
+				/* Asked of a machine started a moment ago: its console
+				 * is a moment away, and is asked for again. The terminal
+				 * is the user's meanwhile, whose Ctrl-C ends the wait. */
+				if (!started && asked_again < EARLY_LIMIT && strcmp(reason, EARLY) == 0) {
+					if (asked_again++ == 0u)
+						restore_terminal();
+					early = 1;
+					continue;
+				}
 				/* Once it has started, what is refused is a resize or a
 				 * signal, and the command runs on. */
 				if (!started) {
@@ -11413,6 +11442,8 @@ static int exec_in(const char *id, char **argv, int argc, int tty, unsigned port
 					        reason);
 			} else if (hull_msg_is(&body, "started")) {
 				started = 1;
+				if (tty && !terminal_raw)
+					make_terminal_raw();
 			}
 		}
 		if (ended || status == HULL_WIRE_BROKEN)
@@ -11429,7 +11460,9 @@ static int exec_in(const char *id, char **argv, int argc, int tty, unsigned port
 			hull_msg_free(&m);
 		}
 	}
+left:
 	restore_terminal();
+	hull_msg_free(&request);
 	hull_wire_close(&wire);
 	return result;
 }
