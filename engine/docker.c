@@ -663,7 +663,14 @@ static int save_header(int fd, const char *name, unsigned long long size)
 	memcpy(block + 100, "0000644", 7u);
 	memcpy(block + 108, "0000000", 7u);
 	memcpy(block + 116, "0000000", 7u);
-	snprintf((char *)block + 124, 12u, "%011llo", size);
+	if (size <= 077777777777ull) {
+		snprintf((char *)block + 124, 12u, "%011llo", size);
+	} else {
+		/* Base-256, for what eleven octal digits cannot hold. */
+		block[124] = 0x80u;
+		for (unsigned i = 0u; i < 8u; i++)
+			block[135u - i] = (uint8_t)(size >> 8u * i);
+	}
 	memcpy(block + 136, "00000000000", 11u);
 	memset(block + 148, ' ', 8u);
 	block[156] = '0';

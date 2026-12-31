@@ -381,6 +381,21 @@ static void size_in_pax(void)
 	close(to);
 }
 
+/* A layer's tar of 9 GiB, in the header of the tar that loads it. */
+static void layer_past_8_gib(void)
+{
+	uint8_t block[512];
+	int     ends[2];
+
+	if (pipe(ends) != 0)
+		exit(1);
+	check("a large layer's header is written", save_header(ends[1], "0/layer.tar", 9ull << 30) == 0 &&
+	      read(ends[0], block, sizeof block) == (ssize_t)sizeof block, strerror(errno));
+	check("with the layer's size", tar_number(block + 124, 12u) == 9ull << 30, "another size");
+	close(ends[0]);
+	close(ends[1]);
+}
+
 int main(void)
 {
 	const char        *build = getenv("BUILD_DIR");
@@ -408,6 +423,7 @@ int main(void)
 	directories_read_only();
 	made_again();
 	size_in_pax();
+	layer_past_8_gib();
 	shutdown(listener, SHUT_RDWR);
 	pthread_join(daemon, NULL);
 	close(listener);
