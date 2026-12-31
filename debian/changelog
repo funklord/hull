@@ -1,3 +1,35 @@
+hull (0.90-072) unstable; urgency=medium
+
+  * Phones: (start warm) starts one from its saved state, in seconds
+    rather than minutes; (camera FILE) and (microphone FILE) are what an
+    app sees and hears; a command runs once the phone has its network.
+  * Boards: a C6 access point's broadcasts sealed by its own group key,
+    so its stations get their addresses again; an L475 leaves Standby by
+    its WKUP pins and lets go of its pads; a 40 MHz access point found on
+    its primary channel; an ESP32's and C3's access point answers its
+    stations, and all four chips' aggregated frames go out one by one and
+    once; ESP-NOW from a C3 no longer hangs it, and an S3 and a C6 are
+    told of a frame nobody acknowledged; an S3's core 1 held until core 0
+    starts it.
+  * Security: a build's COPY --from follows an image's links within the
+    image, no longer to the host's files, as a machine's /etc/hosts is
+    read; a user's name too long is refused rather than run as root; a
+    kept upper's links are not followed out of the machine; hull-root
+    puts back what it changed however it ends.
+  * Stores and images: what a tar, a registry, a layer and a disk image
+    from elsewhere may claim is bounded; a pull, an unpack and a gc are
+    safe against each other and a power cut; files past 8 GiB.
+  * The docker engine refuses sysctls and ulimits it cannot give.
+  * Import and build: COPY's wildcards, --chown and long lines;
+    compose's variables, .env comments and healthchecks as compose reads
+    them; Vagrantfiles read whole; a setting too long is said, not cut.
+  * hull-gui: Settings writes only what was changed, and not over a file
+    changed meanwhile; quitting asks before it ends an import or export.
+  * Segments, airs, serial lines and modems end with their machines.
+  * init: a user's guaranteed CPUs are none another cgroup holds.
+
+ -- Nabeel Sowan <nabeel@vibes.se>  Thu, 31 Dec 2026 02:23:30 +0100
+
 hull (0.90-071) unstable; urgency=medium
 
   * Board WiFi: the S3's and C6's frames sealed by CCMP too; the C3, S3
