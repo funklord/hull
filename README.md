@@ -905,6 +905,16 @@ exit status the run's end.
 
   It stands on a home screen of hull's own, one widget at a time, and its
   app is told what a launcher would tell it. Not on a real phone.
+- Its CPU asleep, as in a pocket, to see what an app's timers and
+  connections do meanwhile:
+
+  | `hull exec ID -- ...` | |
+  |---|---|
+  | `asleep SECONDS` | screen off, on battery, asleep whenever Android lets it; says `asleep 85 of 100 s, sleeps: 3` and the wake locks held, and is 1 if it never slept |
+  | `asleep SECONDS doze` | the same in deep Doze, in which apps' wake locks do not count |
+
+  Any other `hull exec` in the phone ends with it, and its Wi-Fi joins
+  again after it. On the Android emulator, with an image without Play.
 - An app goes in through hull alone, no adb needed: `hull exec ID --
   pm install -r -g -S $(stat -c %s app.apk) < app.apk`, which is what
   hull-gui's Machine > Install App does. `hull screenshot ID FILE`

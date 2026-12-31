@@ -159,9 +159,9 @@ printf '(machine (backend mobile) (source "%s") (ports (port (host 7071) (guest 
 says "a UDP port is refused, saying why" "$(timeout 60 "$hull" run -f udp.conf 2>&1)" 'adb forwards no UDP'
 
 # A phone with no command runs until it is stopped.
-printf '(machine (backend mobile) (source "%s") (memory "3G"))\n' "$source" \
+printf '(machine (backend mobile) (source "%s") (memory "3G") (ports (port (host 7072) (guest 7072))))\n' "$source" \
 	> "$root/keep.conf"
-timeout 900 "$hull" run -f keep.conf > "$root/keep.out" 2>&1 &
+timeout 1500 "$hull" run -f keep.conf > "$root/keep.out" 2>&1 &
 keep=$!
 tries=0
 until timeout 10 "$hull" ps 2>/dev/null | grep -q 'running' || [ "$tries" -ge 60 ]; do
@@ -386,6 +386,33 @@ if [ -f "$(dirname "$hull")/hull-phone-widget.apk" ]; then
 	cases=$((cases + 1))
 	[ "$(home)" = "$launcher" ] || fail "widget off gives the phone its launcher back" "$(home), was $launcher"
 fi
+# Its CPU asleep, in Android's Doze: the time that ran on is more than the
+# time the CPU counted, by what is said; and after it the same system_server
+# awake, its Wi-Fi joined again, a port of hull's into it open again.
+serve='for g in /sys/fs/cgroup /acct; do echo $$ > $g/cgroup.procs; done 2> /dev/null; setsid nohup toybox nc -s 127.0.0.1 -p 7072 -L echo served > /dev/null 2>&1 < /dev/null &'
+timeout 30 "$hull" exec "$id" -- su 0 sh -c "$serve" > /dev/null 2>&1
+tries=0
+until timeout 30 "$hull" exec "$id" -- cat /sys/class/net/wlan0/operstate 2> /dev/null | grep -qx up || [ "$tries" -ge 40 ]; do
+	tries=$((tries + 1))
+	sleep 2
+done
+before=$(timeout 30 "$hull" exec "$id" -- pidof system_server 2>&1)
+out=$(timeout 260 "$hull" exec "$id" -- asleep 60 doze 2>&1)
+status "a phone put to sleep" "$?" 0 "$out"
+slept=$(printf '%s\n' "$out" | sed -n 's/^asleep \([0-9]*\) of [0-9]* s, sleeps: [1-9].*/\1/p')
+cases=$((cases + 1))
+[ "${slept:-0}" -ge 3 ] || fail "a phone's CPU sleeps, some of 60 s" "$out"
+out=$(timeout 30 "$hull" exec "$id" -- sh -c \
+	'echo "$(pidof system_server) $(cat /sys/class/net/wlan0/operstate) $(dumpsys power | grep -o "mWakefulness=[A-Za-z]*") $(ls /data/local/tmp | grep -c asleep)"' 2>&1)
+cases=$((cases + 1))
+[ "$out" = "$before up mWakefulness=Awake 0" ] || fail "a phone after its sleep is as it was" "$out, was $before up"
+served() { timeout 10 python3 -I -c 'import socket, sys
+s = socket.create_connection((sys.argv[1], 7072), timeout=5)
+print(s.recv(100).decode(errors="replace").strip())' "$address" 2>&1; }
+address=$(timeout 10 "$hull" ps 2>/dev/null | awk '/android-emulator/ { print $2; exit }')
+says "a port into the phone is open again after its sleep" "$(served)" 'served'
+out=$(timeout 30 "$hull" exec "$id" -- asleep soon 2>&1)
+says "a sleep of no number of seconds is refused" "$out" 'asleep is `asleep SECONDS`'
 timeout 30 "$hull" exec "$id" -- emu power capacity 42 > /dev/null 2>&1
 sleep 2
 out=$(timeout 30 "$hull" exec "$id" -- dumpsys battery 2>&1)
@@ -508,7 +535,16 @@ print(sum(1 for p in im.getdata() if p > 40))' "$root/phone-tab.png" 2>&1)
 else
 	printf 'android: no hull-gui, xvfb-run, xdotool, import or PIL: the Screen tab not tried\n'
 fi
+# Stopped while its CPU sleeps: what waits for the phone here ends with it,
+# where the core had waited for that, answering nobody.
+timeout 200 "$hull" exec "$id" -- asleep 90 doze > /dev/null 2>&1 &
+sleeper=$!
+sleep 15
 timeout 60 "$hull" stop "$id" > /dev/null 2>&1
+status "a phone stopped in its sleep" "$?" 0 ""
+timeout 10 "$hull" ps > /dev/null 2>&1
+status "the core answers after it" "$?" 0 ""
+wait "$sleeper" 2> /dev/null
 wait "$keep" 2> /dev/null
 cases=$((cases + 1))
 [ "$(leftovers)" = 0 ] || fail "a stopped phone left its directory or emulator" "$(ls "$root/run/hull")"

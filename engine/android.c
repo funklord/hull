@@ -1742,6 +1742,34 @@ done:
 	return NULL;
 }
 
+/* A connection to port `i`'s forward made anew, or -1: adb forgets a
+ * phone's forwards when its link is lost, as it is where the phone's CPU
+ * has slept or its adbd was started again. */
+static int forward_again(hull_machine *m, unsigned i, const struct sockaddr_in *at)
+{
+	char              local[32];
+	char              guest[32];
+	char              line[120];
+	const char *const args[] = { "forward", local, guest, NULL };
+	int               phone;
+
+	if ((int)i == m->door)
+		return -1;
+	snprintf(local, sizeof local, "tcp:%u", m->local[i]);
+	snprintf(guest, sizeof guest, "tcp:%u", m->port_guest[i]);
+	snprintf(line, sizeof line, "port %u: adb had lost its forward into the phone, made again", m->port_host[i]);
+	if (adb(m, NULL, 0u, args) != 0)
+		return -1;
+	host->log(m->core, 2, line);
+	if ((phone = socket(AF_INET, SOCK_STREAM | SOCK_CLOEXEC, 0)) < 0)
+		return -1;
+	if (connect(phone, (const struct sockaddr *)at, sizeof *at) != 0) {
+		close(phone);
+		return -1;
+	}
+	return phone;
+}
+
 /* Each listener's connections, each relayed to its forward into the
  * phone, until the machine is done. */
 static void *accept_all(void *arg)
@@ -1774,8 +1802,11 @@ static void *accept_all(void *arg)
 			if ((client = accept4(m->listener[i], NULL, NULL, SOCK_CLOEXEC)) < 0)
 				continue;
 			phone = socket(AF_INET, SOCK_STREAM | SOCK_CLOEXEC, 0);
-			if (phone < 0 || connect(phone, (struct sockaddr *)&at, sizeof at) != 0 ||
-			    (rl = malloc(sizeof *rl)) == NULL) {
+			if (phone >= 0 && connect(phone, (struct sockaddr *)&at, sizeof at) != 0) {
+				close(phone);
+				phone = forward_again(m, i, &at);
+			}
+			if (phone < 0 || (rl = malloc(sizeof *rl)) == NULL) {
 				close(client);
 				if (phone >= 0)
 					close(phone);
@@ -3960,7 +3991,7 @@ static hull_status android_destroy(hull_core *core, hull_machine *m, hull_error 
 	return HULL_OK;
 }
 
-static int is_adb(pid_t pid);
+static void signal_stream(pid_t pid, int signum);
 
 static hull_status android_signal(hull_core *core, hull_machine *m, hull_stream *stream,
                                   int signum, hull_error *error)
@@ -3968,8 +3999,7 @@ static hull_status android_signal(hull_core *core, hull_machine *m, hull_stream 
 	(void)core;
 	(void)error;
 	if (stream != NULL) {
-		if (is_adb(stream->child))
-			kill(stream->child, signum);
+		signal_stream(stream->child, signum);
 		return HULL_OK;
 	}
 	/* The command's, while one runs; else the phone's own -- the
@@ -4016,22 +4046,29 @@ static hull_status android_pause(hull_core *core, hull_machine *m, int paused, h
 	return gone ? fail(error, HULL_ERR_GONE, "the machine is not running") : HULL_OK;
 }
 
-/* Whether `pid` is still the stream's adb: a pid is a moment, so it is
- * read again right before it is signalled, the thread reaping it on its
- * own time. */
-static int is_adb(pid_t pid)
+/* The stream's processes told: its child, which began a group of its own,
+ * and what that started, a script of hull's own having adbs. A pid is a
+ * moment, so it is seen to be a child of this process still, right before,
+ * the thread reaping it on its own time. */
+static void signal_stream(pid_t pid, int signum)
 {
-	char path[64];
-	char name[32] = "";
-	int  fd;
+	char  path[64];
+	char  line[512] = "";
+	char *after;
+	int   parent = 0;
+	int   fd;
 
-	snprintf(path, sizeof path, "/proc/%ld/comm", (long)pid);
-	if ((fd = open(path, O_RDONLY | O_CLOEXEC)) < 0)
-		return 0;
-	if (read(fd, name, sizeof name - 1u) < 0)
-		name[0] = '\0';
+	snprintf(path, sizeof path, "/proc/%ld/stat", (long)pid);
+	if (pid <= 0 || (fd = open(path, O_RDONLY | O_CLOEXEC)) < 0)
+		return;
+	if (read(fd, line, sizeof line - 1u) < 0)
+		line[0] = '\0';
 	close(fd);
-	return strncmp(name, "adb", 3u) == 0;
+	/* PID (NAME) STATE PARENT, a name being anything. */
+	if ((after = strrchr(line, ')')) == NULL || sscanf(after + 1, " %*c %d", &parent) != 1 ||
+	    parent != (int)getpid())
+		return;
+	kill(-pid, signum);
 }
 
 /* Both pipes handed on as they fill, then the command's status: the
@@ -4136,6 +4173,94 @@ static const char widget_script[] = {
 	"*) echo \"${said#* }\" >&2 ;; esac; [ \"$stands\" ] || off; exit 1"
 };
 
+/* `hull exec ID -- asleep SECONDS [doze]`: the phone laid down, its screen
+ * off and off its charger, and its CPU asleep whenever Android lets it, by
+ * the agent's program in it (agent/asleep.c), which holds the emulator's
+ * wake lock but for that while. Then awake as it was. As root, which
+ * Google's Play images do not give. */
+#define ASLEEP "/data/local/tmp/hull-asleep"
+#define ASLEEP_MARGIN "120"     /* seconds past the sleep for adb to be back */
+
+/* In the phone, as $1 the seconds and $2 doze or nothing. By a program of
+ * its own cgroup, since adbd's are all ended with it: adb's link is the
+ * emulator's vsock, which a sleep of more than some seconds leaves dead at
+ * its other end, so the device is let go and taken up again and adbd
+ * started anew. After the sleep only: the phone's sensors are on it too,
+ * and system_server, waiting for them, is ended by its watchdog. Its Wi-Fi's
+ * radio likewise, whose driver takes up its queues nowhere but where it
+ * begins, so it would hear nothing more; it joins its network again within
+ * some seconds, which are waited for. What held the CPU awake is asked as
+ * the sleep ends, before the screen is on. */
+static const char asleep_script[] = {
+	"for g in /sys/fs/cgroup /acct; do echo $$ > $g/cgroup.procs; done 2> /dev/null; "
+	"w=/sys/class/net/wlan0/operstate; radio=$(cat $w); "
+	"dumpsys battery unplug; input keyevent SLEEP; sleep 1; "
+	"[ \"$2\" ] && dumpsys deviceidle force-idle deep; "
+	"said=$(" ASLEEP " asleep $1 2>&1); code=$?; "
+	"held=$(dumpsys power | sed -n \"s/^  PARTIAL_WAKE_LOCK *'\\([^']*\\)'.*/\\1/p\" | sort -u | "
+	"tr '\\n' ' '); "
+	"for d in mac80211_hwsim vmw_vsock_virtio_transport; do d=/sys/bus/virtio/drivers/$d; "
+	"for v in $d/virtio*; do [ -e $v ] && { echo ${v##*/} > $d/unbind; echo ${v##*/} > $d/bind; }; done; done; "
+	"setprop ctl.restart adbd; "
+	"[ \"$2\" ] && dumpsys deviceidle unforce; "
+	"dumpsys battery reset; input keyevent WAKEUP; wm dismiss-keyguard; "
+	"n=0; while [ \"$radio\" = up ] && [ \"$(cat $w)\" != up ] && [ $n -lt 30 ]; do "
+	"[ $((n % 5)) = 0 ] && cmd wifi start-scan; sleep 1; n=$((n + 1)); done; "
+	"echo \"$code $said${held:+, held awake by $held}\" > " ASLEEP ".new; "
+	"chmod 644 " ASLEEP ".new; mv " ASLEEP ".new " ASLEEP ".said"
+};
+
+/* On the host, as $1 adb, $2 the phone, $3 the agent, $4 the script above,
+ * $5 the seconds and $6 doze or nothing. adb forgets hull's forwards with
+ * the link; accept_all makes them again. */
+static const char asleep_host[] = {
+	"adb=$1 phone=$2 agent=$3 script=$4 seconds=$5 doze=$6; "
+	"on() { \"$adb\" -s \"$phone\" \"$@\" < /dev/null; }; "
+	"[ \"$(on shell su 0 id -u 2> /dev/null)\" = 0 ] || { "
+	"echo 'asleep: a phone is put to sleep as root, which this image gives nobody: Google'\\''s with Play "
+	"do not, those without do' >&2; exit 1; }; "
+	"said=$(on push \"$agent\" " ASLEEP " 2>&1) || { echo \"$said\" >&2; exit 1; }; "
+	"printf '%s\\n' \"$script\" | \"$adb\" -s \"$phone\" shell 'cat > " ASLEEP ".sh' || exit 1; "
+	"on shell \"chmod 755 " ASLEEP "; rm -f " ASLEEP ".said; "
+	"su 0 setsid sh " ASLEEP ".sh $seconds $doze > /dev/null 2>&1 < /dev/null &\" || exit 1; "
+	"sleep \"$seconds\"; n=0; said=; "
+	"while [ $n -lt " ASLEEP_MARGIN " ]; do "
+	"said=$(timeout --foreground 5 \"$adb\" -s \"$phone\" shell cat " ASLEEP ".said < /dev/null 2> /dev/null) && "
+	"[ -n \"$said\" ] && break; said=; sleep 1; n=$((n + 1)); done; "
+	"[ -n \"$said\" ] || { echo 'asleep: the phone did not answer adb within " ASLEEP_MARGIN " s of its "
+	"sleep' >&2; exit 1; }; "
+	"on shell rm -f " ASLEEP " " ASLEEP ".sh " ASLEEP ".said; "
+	"echo \"${said#* }\"; exit \"${said%% *}\""
+};
+
+/* Why `asleep` cannot be, or NULL. */
+static const char *asleep_refused(hull_machine *m, char *const *words, unsigned count)
+{
+	long  seconds = 0;
+	char *end = NULL;
+	int   runs;
+
+	if (m->device)
+		return "a real phone sleeps of itself: lay it down, off its cable";
+	if (m->cuttlefish)
+		return "a Cuttlefish phone's CPU is not put to sleep: use the Android emulator, "
+		       "(backend android-emulator)";
+	if (count >= 2u)
+		seconds = strtol(words[1], &end, 10);
+	if (count < 2u || count > 3u || end == words[1] || *end != '\0' || seconds < 1 || seconds > 86400 ||
+	    (count == 3u && strcmp(words[2], "doze") != 0))
+		return "asleep is `asleep SECONDS`, 1 to 86400, or `asleep SECONDS doze`, for Android's deep Doze";
+	pthread_mutex_lock(&m->lock);
+	runs = m->shell != 0;
+	pthread_mutex_unlock(&m->lock);
+	if (runs)
+		return "the machine's command runs by the adb the sleep starts anew, and would end with it: "
+		       "leave (command) out and run it by `hull exec`";
+	if (m->heard != NULL)
+		return "what (microphone FILE) plays into the phone would end with its sleep: leave it out";
+	return NULL;
+}
+
 static hull_status android_exec(hull_core *core, hull_machine *m, hull_buf spec,
                                 hull_stream **out, hull_error *error)
 {
@@ -4158,6 +4283,7 @@ static hull_status android_exec(hull_core *core, hull_machine *m, hull_buf spec,
 	int             outp[2];
 	int             errp[2];
 	char           *widget = NULL;   /* hull-phone-widget.apk */
+	char           *agent = NULL;    /* hull-agent, for `asleep` */
 	int             booted;
 	int             cols = 0;
 	int             rows = 0;
@@ -4201,6 +4327,17 @@ static hull_status android_exec(hull_core *core, hull_machine *m, hull_buf spec,
 		return fail(error, HULL_ERR_UNSUPPORTED, "a widget is shown by hull-phone-widget.apk, and there "
 		            "is none beside hull: `make` builds it where javac and an Android SDK's build-tools are");
 	}
+	if (strcmp(words[0], "asleep") == 0) {
+		const char *why = asleep_refused(m, words, count);
+
+		if (why == NULL && (agent = phone_program("hull-agent")) == NULL)
+			why = "a phone is put to sleep by hull-agent, and there is none beside hull";
+		if (why != NULL) {
+			for (unsigned i = 0u; i < count; i++)
+				free(words[i]);
+			return fail(error, HULL_ERR_UNSUPPORTED, why);
+		}
+	}
 	snprintf(bin, sizeof bin, "%s", m->adb_bin);
 	snprintf(serial, sizeof serial, "%s", m->serial);
 	argv[n++] = "adb";
@@ -4239,6 +4376,19 @@ static hull_status android_exec(hull_core *core, hull_machine *m, hull_buf spec,
 		}
 		for (unsigned i = 1u; i < count; i++)
 			argv[n++] = words[i];
+	} else if (agent != NULL) {
+		snprintf(bin, sizeof bin, "/bin/sh");
+		n = 0u;
+		argv[n++] = "sh";
+		argv[n++] = "-c";
+		argv[n++] = asleep_host;
+		argv[n++] = "sh";
+		argv[n++] = m->adb_bin;
+		argv[n++] = serial;
+		argv[n++] = agent;
+		argv[n++] = asleep_script;
+		argv[n++] = words[1];
+		argv[n++] = count > 2u ? words[2] : "";
 	} else {
 		size_t at = 0u;
 
@@ -4246,6 +4396,7 @@ static hull_status android_exec(hull_core *core, hull_machine *m, hull_buf spec,
 			for (unsigned i = 0u; i < count; i++)
 				free(words[i]);
 			free(widget);
+			free(agent);
 			return fail(error, HULL_ERR_INTERNAL, "out of memory");
 		}
 		line[0] = '\0';
@@ -4282,6 +4433,7 @@ static hull_status android_exec(hull_core *core, hull_machine *m, hull_buf spec,
 			free(words[i]);
 		free(line);
 		free(widget);
+		free(agent);
 		return fail(error, HULL_ERR_INTERNAL, "out of memory");
 	}
 	st->machine = m;
@@ -4307,6 +4459,7 @@ static hull_status android_exec(hull_core *core, hull_machine *m, hull_buf spec,
 				free(words[i]);
 			free(line);
 			free(widget);
+			free(agent);
 			free(st);
 			return fail(error, HULL_ERR_RUNTIME, "a terminal for the command could not be made");
 		}
@@ -4316,6 +4469,7 @@ static hull_status android_exec(hull_core *core, hull_machine *m, hull_buf spec,
 			free(words[i]);
 		free(line);
 		free(widget);
+		free(agent);
 		free(st);
 		return fail(error, HULL_ERR_RUNTIME, "pipes for the command could not be made");
 	}
@@ -4329,6 +4483,7 @@ static hull_status android_exec(hull_core *core, hull_machine *m, hull_buf spec,
 			dup2(slave, 1);
 			dup2(slave, 2);
 		} else {
+			setpgid(0, 0);
 			dup2(in[0], 0);
 			dup2(outp[1], 1);
 			dup2(errp[1], 2);
@@ -4336,10 +4491,14 @@ static hull_status android_exec(hull_core *core, hull_machine *m, hull_buf spec,
 		execve(bin, (char *const *)argv, envp);
 		_exit(127);
 	}
+	/* Here too, or a close right after would find no group to end. */
+	if (st->child > 0 && slave < 0)
+		setpgid(st->child, st->child);
 	for (unsigned i = 0u; i < count; i++)
 		free(words[i]);
 	free(line);
 	free(widget);
+	free(agent);
 	if (slave >= 0) {
 		close(slave);
 		st->to  = in[1];
@@ -4421,8 +4580,7 @@ static hull_status android_stream_close(hull_core *core, hull_stream *st, hull_e
 		close(st->to);
 		st->to = -1;
 	}
-	if (is_adb(st->child))
-		kill(st->child, SIGTERM);
+	signal_stream(st->child, SIGTERM);
 	pthread_join(st->thread, NULL);
 	free(st);
 	return HULL_OK;

@@ -90,6 +90,7 @@
 #include <linux/vm_sockets.h>
 
 #include "air.h"
+#include "asleep.h"
 #include "ble.h"
 #include "wpan.h"
 #include "ip6.h"
@@ -4079,6 +4080,8 @@ int main(int argc, char **argv)
 	}
 	if (argc == 3 && strcmp(argv[1], "relay") == 0)
 		return relay(argv[2]);
+	if (argc == 3 && strcmp(argv[1], "asleep") == 0)
+		return hull_asleep(argv[2]);
 	if (argc == 4 && strcmp(argv[1], "nic-stdio") == 0)
 		return nic_stdio(argv[2], argv[3]);
 	if (argc == 4 && strcmp(argv[1], "tunnel") == 0)

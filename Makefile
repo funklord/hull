@@ -176,7 +176,7 @@ HULL        = $(BUILD_DIR)/hull
 # The guest agent, PID 1 in a qemu machine: static, since the initramfs
 # the engine writes holds nothing else, and beside hull, where the engine
 # looks for it.
-AGENT_BIN_OBJS = $(BUILD_DIR)/agent/agent.o $(BUILD_DIR)/agent/air.o $(BUILD_DIR)/agent/ble.o $(BUILD_DIR)/agent/wpan.o $(WIRE_OBJS) $(BUILD_DIR)/engine/access.o \
+AGENT_BIN_OBJS = $(BUILD_DIR)/agent/agent.o $(BUILD_DIR)/agent/air.o $(BUILD_DIR)/agent/asleep.o $(BUILD_DIR)/agent/ble.o $(BUILD_DIR)/agent/wpan.o $(WIRE_OBJS) $(BUILD_DIR)/engine/access.o \
                  $(BUILD_DIR)/engine/stack.o $(BUILD_DIR)/engine/ip6.o $(BUILD_DIR)/engine/nic.o \
                  $(BUILD_DIR)/engine/tree.o $(BUILD_DIR)/engine/user.o
 AGENT_BIN      = $(BUILD_DIR)/hull-agent
@@ -3090,7 +3090,7 @@ clean: deb-clean
 	        $(BUILD_DIR)/hull-agent-riscv64 $(BUILD_DIR)/hull-agent-s390x $(BUILD_DIR)/hull-agent-arm $(BUILD_DIR)/hull-agent-ppc64le $(KERNEL_BIN) \
 	        $(BUILD_DIR)/hull-phone-mic.dex $(BUILD_DIR)/hull-phone-widget.apk $(BUILD_DIR)/test/phone-probe.dex \
 	        $(LIMINE_FILES) \
-	        $(BUILD_DIR)/agent/agent.o $(BUILD_DIR)/agent/agent.d $(BUILD_DIR)/agent/air.o $(BUILD_DIR)/agent/air.d $(BUILD_DIR)/agent/ble.o $(BUILD_DIR)/agent/ble.d $(BUILD_DIR)/agent/wpan.o $(BUILD_DIR)/agent/wpan.d $(GEN_DIR)/commit.h \
+	        $(BUILD_DIR)/agent/agent.o $(BUILD_DIR)/agent/agent.d $(BUILD_DIR)/agent/air.o $(BUILD_DIR)/agent/air.d $(BUILD_DIR)/agent/asleep.o $(BUILD_DIR)/agent/asleep.d $(BUILD_DIR)/agent/ble.o $(BUILD_DIR)/agent/ble.d $(BUILD_DIR)/agent/wpan.o $(BUILD_DIR)/agent/wpan.d $(GEN_DIR)/commit.h \
 	        $(CLI_TEST_FILES) $(PROBE) $(BUILD_DIR)/test/arm64/rootfs/probe \
 	        $(BUILD_DIR)/test/riscv64/rootfs/probe $(BUILD_DIR)/test/s390x/rootfs/probe \
 	        $(BUILD_DIR)/test/ppc64le/rootfs/probe \
