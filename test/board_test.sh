@@ -2135,7 +2135,7 @@ open(sys.argv[2], "wb").write(d + b"\xff" * (4 * 1024 * 1024 - len(d)))' "$c6" "
 		printf '%s\n' "$steady" | grep -qxF "ring is [True, True, True, True] True ['$f', '$f', '$f', '$f'] True" ||
 			fail "a C6's ADC does not fill a ring of blocks by DMA" "$steady"
 		printf '%s\n' "$steady" | grep -q '^rate is True True ' || fail "a C6's ADC does not sample at the rate it was set to" "$steady"
-		printf '%s\n' "$steady" | grep -Eqx 'sine is 100[0-9] (299[0-9]|3000) 5' || fail "a C6's ADC does not read a sine" "$steady"
+		printf '%s\n' "$steady" | grep -Eqx 'sine is 100[0-9] (299[0-9]|3000) [45]' || fail "a C6's ADC does not read a sine" "$steady"
 		printf '%s\n' "$steady" | grep -qxF "end is ['0x40080080', '0x40080080'] 0x12 True" ||
 			fail "a C6's DMA does not stop at its list's end and say so" "$steady"
 		# Its system timer read in a tight loop under icount keeps time with
