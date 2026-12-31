@@ -852,7 +852,7 @@ void settings_dialog::add_part()
 {
 	static const QRegularExpression address_form(QStringLiteral("^0x[0-7][0-9a-fA-F]$"));
 	static const QRegularExpression name_form(QStringLiteral("^[a-z][a-z0-9_-]*$"));
-	static const QRegularExpression bus_form(QStringLiteral("^(i2c[01]|gpio[0-9]{1,2}-[0-9]{1,2})$"));
+	static const QRegularExpression bus_form(QStringLiteral("^(i2c[0-3]|gpio[0-9]{1,2}-[0-9]{1,2})$"));
 	QDialog                         ask(this);
 	auto                           *rows = new QFormLayout;
 	auto                           *kind = new QComboBox;
@@ -866,7 +866,7 @@ void settings_dialog::add_part()
 		kind->addItem(QString::fromLatin1(hull_spec_choice("tuning.pc.i2c.type", i)));
 	address->setPlaceholderText(tr("the part's own, or 0x45"));
 	name->setPlaceholderText(tr("to set it by, as outdoor"));
-	bus->setPlaceholderText(tr("i2c0, i2c1, or gpio21-22: data, then clock"));
+	bus->setPlaceholderText(tr("i2c0 to i2c3, or gpio21-22: data, then clock"));
 	rows->addRow(tr("&Kind:"), kind);
 	rows->addRow(tr("&Address:"), address);
 	rows->addRow(tr("&Name:"), name);

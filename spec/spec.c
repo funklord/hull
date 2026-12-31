@@ -882,7 +882,8 @@ static const schema wifi = TABLE(wifi_keys);
 
 /* What is on a board's I2C bus: each part's address where it is not the usual
  * one, and its name where there are two of a kind. */
-static const char *const i2c_values[] = { "sht31", "bme280", "tmp105", "ds1338", "at24c256", "ssd1306", NULL };
+static const char *const i2c_values[] = { "sht31", "bme280", "tmp105", "ds1338", "at24c256", "ssd1306", "as5600", "ldc1614",
+                                           NULL };
 
 static const char *i2c_address(const uint8_t *text, uint32_t length)
 {
@@ -893,7 +894,7 @@ static const char *i2c_address(const uint8_t *text, uint32_t length)
 }
 
 /* The bus a part is on: a controller's, i2c0 (where none is said) or i2c1,
- * an STM32F100's i2c1 or i2c2, as ST numbers them, or gpioSDA-SCL, two pins
+ * an STM32F100's or L475's i2c1 to i2c3, as ST numbers them, or gpioSDA-SCL, two pins
  * the firmware works itself. Which a board has is the engine's to say. */
 static const char *i2c_bus_name(const uint8_t *text, uint32_t length)
 {
@@ -901,20 +902,20 @@ static const char *i2c_bus_name(const uint8_t *text, uint32_t length)
 	unsigned digits[2] = { 0u, 0u };
 	unsigned which = 0u;
 
-	if (length == 4u && memcmp(text, "i2c", 3u) == 0 && text[3] >= '0' && text[3] <= '2')
+	if (length == 4u && memcmp(text, "i2c", 3u) == 0 && text[3] >= '0' && text[3] <= '3')
 		return NULL;
 	if (length < 7u || memcmp(text, "gpio", 4u) != 0)
-		return "must be i2c0, i2c1, i2c2 or gpioSDA-SCL, two of the pins 0 to 31";
+		return "must be i2c0 to i2c3 or gpioSDA-SCL, two of the pins 0 to 31";
 	for (uint32_t i = 4u; i < length; i++) {
 		if (text[i] == '-' && which == 0u && digits[0] > 0u)
 			which = 1u;
 		else if (text[i] >= '0' && text[i] <= '9' && digits[which] < 2u)
 			pins[which] = pins[which] * 10u + (unsigned)(text[i] - '0'), digits[which]++;
 		else
-			return "must be i2c0, i2c1, i2c2 or gpioSDA-SCL, two of the pins 0 to 31";
+			return "must be i2c0 to i2c3 or gpioSDA-SCL, two of the pins 0 to 31";
 	}
 	return which == 1u && digits[1] > 0u && pins[0] < 32u && pins[1] < 32u && pins[0] != pins[1] ? NULL :
-	       "must be i2c0, i2c1, i2c2 or gpioSDA-SCL, two of the pins 0 to 31";
+	       "must be i2c0 to i2c3 or gpioSDA-SCL, two of the pins 0 to 31";
 }
 
 static const key i2c_keys[] = {
@@ -924,6 +925,32 @@ static const key i2c_keys[] = {
 	{ .name = "bus",     .type = STRING, .value = i2c_bus_name },
 };
 static const schema i2c = TABLE(i2c_keys);
+
+/* What is on a board's SPI: its bus as the chip's maker numbers it, and the
+ * pin that selects it. */
+static const char *const spi_values[] = { "as5047p", NULL };
+static const char *const spi_bus_values[] = { "spi1", "spi2", "spi3", NULL };
+
+static const char *port_pin(const uint8_t *text, uint32_t length)
+{
+	unsigned pin = 0u;
+	int      good = length >= 3u && length <= 4u && text[0] == 'P' && text[1] >= 'A' && text[1] <= 'H' &&
+	                !(length == 4u && text[2] == '0');
+
+	for (uint32_t i = 2u; good && i < length; i++) {
+		good = text[i] >= '0' && text[i] <= '9';
+		pin = pin * 10u + (unsigned)(text[i] - '0');
+	}
+	return good && pin < 16u ? NULL : "must be a pin, PA0 to PH15";
+}
+
+static const key spi_keys[] = {
+	{ .name = "type",   .type = CHOICE, .required = 1, .choices = spi_values },
+	{ .name = "bus",    .type = CHOICE, .required = 1, .choices = spi_bus_values },
+	{ .name = "select", .type = SYMBOL, .required = 1, .value = port_pin },
+	{ .name = "name",   .type = SYMBOL, .value = identifier },
+};
+static const schema spi = TABLE(spi_keys);
 
 /* What is wrong with a board's flash from power-on (project.md section
  * 5.0): blocks, its 4K sectors, worn out, and bits lost while it was off. */
@@ -1012,6 +1039,7 @@ static const key pc_keys[] = {
 	{ .name = "microphone", .type = CHOICE, .choices = microphone_values, .value = nonempty },
 	{ .name = "wifi",    .type = RECORD, .record = &wifi },
 	{ .name = "i2c",     .type = ENTRIES, .record = &i2c, .entry = "device" },
+	{ .name = "spi",     .type = ENTRIES, .record = &spi, .entry = "device" },
 	{ .name = "gpu",     .type = CHOICE, .choices = gpu_values },
 	{ .name = "pointer", .type = CHOICE, .choices = pc_pointer_values },
 	{ .name = "smc",     .type = STRING, .value = nonempty },

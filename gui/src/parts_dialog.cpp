@@ -30,6 +30,13 @@ static const measure_range ranges[] = {
 	{ "temperature", -55.0, 130.0 },
 	{ "humidity", 0.0, 100.0 },
 	{ "pressure", 300.0, 1100.0 },
+	{ "angle", 0.0, 360.0 },
+	{ "speed", -10000.0, 10000.0 },
+	{ "magnet", 0.0, 1000.0 },
+	{ "coil0", 0.0, 40e6 },
+	{ "coil1", 0.0, 40e6 },
+	{ "coil2", 0.0, 40e6 },
+	{ "coil3", 0.0, 40e6 },
 };
 
 parts_dialog::parts_dialog(const QString &hull_program, const QString &machine, QWidget *parent)

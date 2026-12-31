@@ -165,7 +165,12 @@ them has:
 - **What a board's pins put out.** `hull exec ID -- pin 5` says an ESP32's,
   C3's, C6's or S3's level there, or its PWM's rate and duty, and `hull exec
   ID -- pulses 4` each infrared frame or string of WS2812 colours its RMT
-  sent, level by level in nanoseconds with its carrier.
+  sent, level by level in nanoseconds with its carrier, as it says of the
+  colours an STM32L475 sends by its SPI, `pulses PB15`.
+- **What a knob, a platter and a coil are at.** `(i2c (device (type as5600)))`,
+  `ldc1614` and, on an STM32L475, `(spi (device (type as5047p) (bus spi1)
+  (select PA2)))` put a control's sensors on the board, and `hull exec ID --
+  spi as5047p speed 33.3` turns the platter.
 - **What a board plays and hears.** `(tuning (pc (speaker "./played.wav")
   (microphone "./heard.wav")))` keeps what an ESP32's, C3's, C6's or S3's
   I2S sends a converter, and gives its microphone a file, or `tone`; `hull

@@ -137,11 +137,14 @@ typedef struct i2c_part {
 	const struct i2c_kind *kind;
 	char                   name[32];
 	char                   address[8];
-	char                   bus[16];   /* i2c0, i2c1 or gpioSDA-SCL */
+	char                   bus[16];   /* i2c0, i2c1 or gpioSDA-SCL; spi1 to spi3 */
+	int                    spi;
 } i2c_part;
 
 /* The kinds: qemu's name for each, its usual address, and what can be set of
- * it, t a temperature, h a humidity, p a pressure, or s, a screen's picture. */
+ * it, t a temperature, h a humidity, p a pressure, a and r a magnet's angle and
+ * how fast it turns, m its strength, 0 to 3 a coil's frequency, or s, a
+ * screen's picture. A part on SPI has a select, a pin, for an address. */
 static const struct i2c_kind {
 	const char *name;
 	const char *device;
@@ -154,6 +157,9 @@ static const struct i2c_kind {
 	{ "ds1338",   "ds1338",       "0x68", "" },
 	{ "at24c256", "at24c-eeprom", "0x50", "" },
 	{ "ssd1306",  "ssd1306",      "0x3c", "s" },
+	{ "as5600",   "as5600",       "0x36", "arm" },
+	{ "ldc1614",  "ldc1614",      "0x2a", "0123" },
+	{ "as5047p",  "as5047p",      NULL,   "arm" },   /* on SPI */
 };
 
 struct hull_machine {
@@ -726,6 +732,13 @@ static int is_stm32f1(const board *b)
 	return b != NULL && strcmp(b->name, "stm32vldiscovery") == 0;
 }
 
+/* The STM32L475's, whose SPI, I2C and DMA hull's build has
+ * (hw/arm/stm32l4_bus.c), and so its (i2c ...), (spi ...) and `pulses`. */
+static int is_stm32l4(const board *b)
+{
+	return b != NULL && strcmp(b->name, "b-l475e-iot01a") == 0;
+}
+
 /* Whether (memory ...) says something of a board: a Malta's RAM, or the
  * PSRAM beside an ESP32 or ESP32-S3, which qemu gives none unasked. */
 static int takes_memory(const board *b)
@@ -1233,7 +1246,7 @@ static int prepare_state(hull_machine *m)
 	if ((m->i2c_count > 0u || m->boot0 || m->hse != 0 || m->usb_host || m->slow_clock != 0 || m->efuse != NULL || m->power_cut > 0 || m->flash_faults[0] != '\0' || m->supply[0] != '\0' ||
 	     m->ble_air != NULL) && b != NULL &&
 	    esp_own_emulator(b, from, sizeof from) != 0) {
-		snprintf(m->why, sizeof m->why, "(i2c ...), (boot0 true), (hse N), (usb host), (slow_clock N), (efuse FILE), (power_cut N) and a board's (bluetooth ...) need hull's own build of Espressif's "
+		snprintf(m->why, sizeof m->why, "(i2c ...), (spi ...), (boot0 true), (hse N), (usb host), (slow_clock N), (efuse FILE), (power_cut N) and a board's (bluetooth ...) need hull's own build of Espressif's "
 		         "qemu: "
 		         "the hull-esp-qemu package, or `make esp-qemu-lora install-esp-qemu` in hull's source\n");
 		return -1;
@@ -2365,8 +2378,9 @@ static const char *read_i2c(hull_machine *m, const hull_sexpr_doc *doc, const hu
 
 	if (!hull_access_find(doc, pc, "i2c", &entry))
 		return NULL;
-	if (!esp_wifi_chip(b) && !is_stm32f1(b))
-		return "(i2c ...) is of a board with an ESP32, C3, C6, S3, ESP8266 or STM32F100 (stm32vldiscovery)";
+	if (!esp_wifi_chip(b) && !is_stm32f1(b) && !is_stm32l4(b))
+		return "(i2c ...) is of a board with an ESP32, C3, C6, S3, ESP8266, STM32F100 (stm32vldiscovery) or "
+		       "STM32L475 (b-l475e-iot01a)";
 	hull_sexpr_child(doc, &entry, &item);
 	while (hull_sexpr_next(doc, &item, &item)) {
 		char       *type = hull_access_value(doc, &item, "type");
@@ -2379,10 +2393,10 @@ static const char *read_i2c(hull_machine *m, const hull_sexpr_doc *doc, const hu
 		if (m->i2c_count == I2C_MAX)
 			wrong = "there are too many parts on the I2C bus: eight at most";
 		for (size_t i = 0u; wrong == NULL && type != NULL && i < sizeof i2c_kinds / sizeof i2c_kinds[0]; i++)
-			if (strcmp(type, i2c_kinds[i].name) == 0)
+			if (i2c_kinds[i].address != NULL && strcmp(type, i2c_kinds[i].name) == 0)
 				part->kind = &i2c_kinds[i];
 		if (wrong == NULL && part->kind == NULL)
-			wrong = "a part's type is sht31, bme280, tmp105, ds1338, at24c256 or ssd1306";
+			wrong = "a part's type is sht31, bme280, tmp105, ds1338, at24c256, ssd1306, as5600 or ldc1614";
 		if (wrong == NULL) {
 			const char *called = name != NULL ? name : part->kind->name;
 
@@ -2390,7 +2404,7 @@ static const char *read_i2c(hull_machine *m, const hull_sexpr_doc *doc, const hu
 				wrong = "a part's name is 31 letters at most";
 			snprintf(part->name, sizeof part->name, "%s", called);
 			snprintf(part->address, sizeof part->address, "%s", address != NULL ? address : part->kind->address);
-			snprintf(part->bus, sizeof part->bus, "%s", bus != NULL ? bus : is_stm32f1(b) ? "i2c1" : "i2c0");
+			snprintf(part->bus, sizeof part->bus, "%s", bus != NULL ? bus : is_stm32f1(b) || is_stm32l4(b) ? "i2c1" : "i2c0");
 			/* What the chip has: an STM32F100 I2C1 and I2C2, named as ST
 			 * numbers them, an ESP8266 a bus on its pins 4 and 5 alone, a
 			 * C3 or C6 one controller, and any of the rest two buses on
@@ -2399,7 +2413,12 @@ static const char *read_i2c(hull_machine *m, const hull_sexpr_doc *doc, const hu
 				if (strcmp(part->bus, "i2c1") != 0 && strcmp(part->bus, "i2c2") != 0)
 					wrong = "an STM32F100's buses are (bus \"i2c1\"), on PB6/PB7 or PB8/PB9 remapped, "
 					        "and (bus \"i2c2\"), on PB10/PB11";
-			} else if (strcmp(part->bus, "i2c2") == 0)
+			} else if (is_stm32l4(b)) {
+				if (strncmp(part->bus, "i2c", 3u) != 0 && strncmp(part->bus, "gpio", 4u) != 0)
+					wrong = "an STM32L475's buses are (bus \"i2c1\"), (bus \"i2c2\") and (bus \"i2c3\")";
+				else if (strchr("123", part->bus[3]) == NULL)
+					wrong = "an STM32L475's buses are (bus \"i2c1\"), (bus \"i2c2\") and (bus \"i2c3\")";
+			} else if (strcmp(part->bus, "i2c2") == 0 || strcmp(part->bus, "i2c3") == 0)
 				wrong = "an ESP's buses are (bus \"i2c0\") and (bus \"i2c1\"), or two pins, (bus \"gpioSDA-SCL\")";
 			else if (strcmp(b->chip, "esp8266") == 0 && strcmp(part->bus, "i2c0") != 0)
 				wrong = "an ESP8266's bus is on its pins 4 and 5, and it has no other: (bus ...) is of the "
@@ -2418,6 +2437,60 @@ static const char *read_i2c(hull_machine *m, const hull_sexpr_doc *doc, const hu
 		}
 		free(type);
 		free(address);
+		free(name);
+		free(bus);
+		if (wrong != NULL)
+			return wrong;
+	}
+	return NULL;
+}
+
+/* (tuning (pc (spi (device ...)))): a part on an STM32L475's SPI, its select a
+ * pin. */
+static const char *read_spi(hull_machine *m, const hull_sexpr_doc *doc, const hull_sexpr_form *pc)
+{
+	hull_sexpr_form entry;
+	hull_sexpr_form item;
+
+	if (!hull_access_find(doc, pc, "spi", &entry))
+		return NULL;
+	if (!is_stm32l4(board_named(m->machine_type)))
+		return "(spi ...) is of a board with an STM32L475 (b-l475e-iot01a)";
+	hull_sexpr_child(doc, &entry, &item);
+	while (hull_sexpr_next(doc, &item, &item)) {
+		char       *type = hull_access_value(doc, &item, "type");
+		char       *pin = hull_access_value(doc, &item, "select");
+		char       *name = hull_access_value(doc, &item, "name");
+		char       *bus = hull_access_value(doc, &item, "bus");
+		i2c_part   *part = &m->i2c[m->i2c_count];
+		const char *wrong = NULL;
+
+		if (m->i2c_count == I2C_MAX)
+			wrong = "there are too many parts on the board's buses: eight at most";
+		for (size_t i = 0u; wrong == NULL && type != NULL && i < sizeof i2c_kinds / sizeof i2c_kinds[0]; i++)
+			if (i2c_kinds[i].address == NULL && strcmp(type, i2c_kinds[i].name) == 0)
+				part->kind = &i2c_kinds[i];
+		if (wrong == NULL && (part->kind == NULL || pin == NULL || bus == NULL))
+			wrong = "a part on SPI is an as5047p, with its (bus ...) and (select PIN)";
+		if (wrong == NULL) {
+			const char *called = name != NULL ? name : part->kind->name;
+
+			if (strlen(called) >= sizeof part->name)
+				wrong = "a part's name is 31 letters at most";
+			snprintf(part->name, sizeof part->name, "%s", called);
+			snprintf(part->address, sizeof part->address, "%s", pin);
+			snprintf(part->bus, sizeof part->bus, "%s", bus);
+			part->spi = 1;
+			for (unsigned i = 0u; i < m->i2c_count; i++) {
+				if (strcmp(m->i2c[i].name, part->name) == 0)
+					wrong = "two parts on the board's buses have one name: (name ...) tells them apart";
+				if (m->i2c[i].spi && strcmp(m->i2c[i].address, part->address) == 0)
+					wrong = "two parts on SPI are selected by one pin";
+			}
+			m->i2c_count++;
+		}
+		free(type);
+		free(pin);
 		free(name);
 		free(bus);
 		if (wrong != NULL)
@@ -2794,7 +2867,8 @@ static const char *read_plan(hull_machine *m, const hull_sexpr_doc *doc,
 				m->tablet = pointer != NULL && strcmp(pointer, "tablet") == 0;
 				free(pointer);
 			}
-			if ((wrong = read_firmware(m, doc, &pc)) != NULL || (wrong = read_i2c(m, doc, &pc)) != NULL)
+			if ((wrong = read_firmware(m, doc, &pc)) != NULL || (wrong = read_i2c(m, doc, &pc)) != NULL ||
+			    (wrong = read_spi(m, doc, &pc)) != NULL)
 				return wrong;
 		}
 	}
@@ -3364,8 +3438,8 @@ static void exec_board(const hull_machine *m, const board *b)
 			argv[n++] = m->dtb;
 		}
 	}
-	/* An STM32F100's parts on its I2C1 and I2C2. */
-	if (is_stm32f1(b) && m->i2c_count > 0u) {
+	/* An STM32F100's or L475's parts on its buses. */
+	if ((is_stm32f1(b) || is_stm32l4(b)) && m->i2c_count > 0u) {
 		i2c_device(m, parts, sizeof parts);
 		argv[n++] = "-device";
 		argv[n++] = parts;
@@ -6413,6 +6487,13 @@ static const struct {
 	{ 't', "temperature", "C",   1000.0, -55.0, 130.0 },
 	{ 'h', "humidity",    "%",   1000.0, 0.0,   100.0 },
 	{ 'p', "pressure",    "hPa", 100.0,  300.0, 1100.0 },
+	{ 'a', "angle",       "deg", 1000.0, 0.0,   360.0 },
+	{ 'r', "speed",       "rpm", 1000.0, -10000.0, 10000.0 },
+	{ 'm', "magnet",      "%",   1000.0, 0.0,   1000.0 },
+	{ '0', "coil0",       "Hz",  1000.0, 0.0,   40e6 },
+	{ '1', "coil1",       "Hz",  1000.0, 0.0,   40e6 },
+	{ '2', "coil2",       "Hz",  1000.0, 0.0,   40e6 },
+	{ '3', "coil3",       "Hz",  1000.0, 0.0,   40e6 },
 };
 
 /* A display's picture, "WIDTH HEIGHT DIGITS" of qemu's part, as lines of half
@@ -6443,25 +6524,34 @@ static void i2c_picture(const char *picture, char *said, size_t cap)
 
 /* `i2c`: the parts, a line each; `i2c NAME`, what one is at, or shows;
  * `i2c NAME WHAT VALUE`, the world a sensor measures changed. */
-static hull_status i2c_command(hull_machine *m, char *const *words, char *said, size_t cap, hull_error *error)
+static hull_status i2c_command(hull_machine *m, int spi, char *const *words, char *said, size_t cap,
+                               hull_error *error)
 {
 	const i2c_part *part = NULL;
 	size_t          at = 0u;
+	unsigned        count = 0u;
 
-	if (m->i2c_count == 0u)
-		return fail(error, HULL_ERR_UNSUPPORTED, "this machine has nothing on an I2C bus: "
+	for (unsigned i = 0u; i < m->i2c_count; i++)
+		count += m->i2c[i].spi == spi;
+	if (count == 0u)
+		return fail(error, HULL_ERR_UNSUPPORTED, spi ? "this machine has nothing on an SPI bus: (tuning (pc "
+		            "(spi (device (type as5047p) (bus spi1) (select PA4))))) puts a part on a board's" :
+		            "this machine has nothing on an I2C bus: "
 		            "(tuning (pc (i2c (device (type sht31))))) puts a part on a board's");
 	if (words[0] == NULL) {
 		for (unsigned i = 0u; i < m->i2c_count && at < cap; i++)
-			at += (size_t)snprintf(said + at, cap - at, "%s %s %s\n", m->i2c[i].name, m->i2c[i].kind->name,
-			                       m->i2c[i].address);
+			if (m->i2c[i].spi == spi)
+				at += (size_t)snprintf(said + at, cap - at, "%s %s %s\n", m->i2c[i].name,
+				                       m->i2c[i].kind->name, m->i2c[i].address);
 		return HULL_OK;
 	}
 	for (unsigned i = 0u; i < m->i2c_count; i++)
-		if (strcmp(m->i2c[i].name, words[0]) == 0)
+		if (m->i2c[i].spi == spi && strcmp(m->i2c[i].name, words[0]) == 0)
 			part = &m->i2c[i];
 	if (part == NULL)
-		return fail(error, HULL_ERR_RUNTIME, "no part of that name is on the board's I2C bus: `i2c` lists them");
+		return fail(error, HULL_ERR_RUNTIME, spi ?
+		            "no part of that name is on the board's SPI bus: `spi` lists them" :
+		            "no part of that name is on the board's I2C bus: `i2c` lists them");
 	/* `i2c NAME picture`: a display's pixels as they are, WIDTH HEIGHT on
 	 * a line and a line of 0s and 1s each row, for a program to draw. */
 	if (words[1] != NULL && strcmp(words[1], "picture") == 0 && words[2] == NULL) {
@@ -6509,16 +6599,21 @@ static hull_status i2c_command(hull_machine *m, char *const *words, char *said, 
 		if (strchr(part->kind->has, measures[i].letter) == NULL || strcmp(words[1], measures[i].name) != 0)
 			continue;
 		if (words[2] == NULL || end == words[2] || *end != '\0' || words[3] != NULL ||
-		    !(value >= measures[i].least && value <= measures[i].most))
-			return fail(error, HULL_ERR_RUNTIME, "`i2c NAME temperature C`, -55 to 130, `humidity PERCENT`, "
-			            "or `pressure HPA`, 300 to 1100");
+		    !(value >= measures[i].least && value <= measures[i].most)) {
+			char why[120];
+
+			snprintf(why, sizeof why, "`%s %s %s VALUE`, in %s, %g to %g", spi ? "spi" : "i2c", part->name,
+			         measures[i].name, measures[i].unit, measures[i].least, measures[i].most);
+			return fail(error, HULL_ERR_RUNTIME, why);
+		}
 		snprintf(command, sizeof command, "{\"execute\":\"qom-set\",\"arguments\":{\"path\":"
-		         "\"/machine/peripheral/parts/%s\",\"property\":\"%s\",\"value\":%ld}}\n", part->name,
-		         measures[i].name, (long)(value * measures[i].times + (value < 0.0 ? -0.5 : 0.5)));
+		         "\"/machine/peripheral/parts/%s\",\"property\":\"%s\",\"value\":%lld}}\n", part->name,
+		         measures[i].name, (long long)(value * measures[i].times + (value < 0.0 ? -0.5 : 0.5)));
 		return (wrong = qmp(m, command)) == NULL ? HULL_OK : fail(error, HULL_ERR_RUNTIME, wrong);
 	}
 	return fail(error, HULL_ERR_RUNTIME, "that part measures no such thing: an sht31 temperature and humidity, "
-	            "a bme280 pressure too, a tmp105 temperature");
+	            "a bme280 pressure too, a tmp105 temperature, an as5600 or as5047p angle, speed and magnet, an "
+	            "ldc1614 coil0 to coil3");
 }
 
 /* `hull snapshot take|restore|delete ID NAME` of a running PC: its disks
@@ -6888,7 +6983,8 @@ static hull_status read_esp_pin(hull_machine *m, const board *b, unsigned long p
 	return HULL_OK;
 }
 
-/* `pulses N` of an ESP32, C3, C6 or S3: the frames its RMT sent out on pin N
+/* `pulses N` of an ESP32, C3, C6 or S3: the frames its RMT sent out on pin N,
+ * or `pulses PB15` of an STM32L475, what an SPI's MOSI sent there,
  * since they were last asked for, a line each: `carrier HZ PERCENT LEVEL`
  * where there is one, the level it is on, then LEVEL:NANOSECONDS after each
  * other, and `loop` where the frame goes round. At most 64 KiB and the frame
@@ -6905,17 +7001,25 @@ static hull_status read_pulses(hull_machine *m, const char *pin, char **told, hu
 	char         *text;
 	size_t        have = 0u, room = 256u * 1024u;
 
-	if (!has_i2s(b))
-		return fail(error, HULL_ERR_UNSUPPORTED, "`pulses` is what the RMT of an ESP32, C3, C6 or S3 sent, "
-		            "and this has none");
-	if (pin == NULL || end == pin || *end != '\0' || number > 48u)
-		return fail(error, HULL_ERR_RUNTIME, "`pulses N`, N the pin");
-	snprintf(command, sizeof command, "{\"execute\":\"qom-set\",\"arguments\":{\"path\":"
-	         "\"%s\",\"property\":\"pulses\",\"value\":\"%lu\"}}\n",
-	         esp_device(b, "rmt", path, sizeof path), number);
+	if (!has_i2s(b) && !is_stm32l4(b))
+		return fail(error, HULL_ERR_UNSUPPORTED, "`pulses` is what the RMT of an ESP32, C3, C6 or S3 sent, or an "
+		            "STM32L475's SPI, and this has neither");
+	if (is_stm32l4(b)) {
+		if (pin == NULL || pin[0] != 'P' || strlen(pin) > 4u || strspn(pin + 1, "ABCDEFGH0123456789") != strlen(pin + 1))
+			return fail(error, HULL_ERR_RUNTIME, "`pulses PIN`, PIN an SPI's MOSI, PB15 say");
+		snprintf(path, sizeof path, "/machine/soc");
+		snprintf(command, sizeof command, "{\"execute\":\"qom-set\",\"arguments\":{\"path\":"
+		         "\"%s\",\"property\":\"pulses\",\"value\":\"%s\"}}\n", path, pin);
+	} else {
+		if (pin == NULL || end == pin || *end != '\0' || number > 48u)
+			return fail(error, HULL_ERR_RUNTIME, "`pulses N`, N the pin");
+		snprintf(command, sizeof command, "{\"execute\":\"qom-set\",\"arguments\":{\"path\":"
+		         "\"%s\",\"property\":\"pulses\",\"value\":\"%lu\"}}\n",
+		         esp_device(b, "rmt", path, sizeof path), number);
+	}
 	if ((wrong = qmp(m, command)) != NULL)
 		return fail(error, HULL_ERR_RUNTIME, strstr(wrong, "PIN") != NULL ? "the chip has no such pin" :
-		            "an ESP32's pulses are kept by hull's newer build of qemu alone: "
+		            "a board's pulses are kept by hull's newer build of qemu alone: "
 		            "`make esp-qemu-lora install-esp-qemu` in hull's source");
 	if ((text = malloc(room)) == NULL)
 		return fail(error, HULL_ERR_INTERNAL, "out of memory");
@@ -6925,7 +7029,7 @@ static hull_status read_pulses(hull_machine *m, const char *pin, char **told, hu
 
 		if (!read_property(m, path, "pulses", said, sizeof said)) {
 			free(text);
-			return fail(error, HULL_ERR_RUNTIME, "qemu did not say what the RMT sent");
+			return fail(error, HULL_ERR_RUNTIME, "qemu did not say what the pin was sent");
 		}
 		if ((n = strlen(said)) == 0u)
 			break;
@@ -6936,6 +7040,20 @@ static hull_status read_pulses(hull_machine *m, const char *pin, char **told, hu
 		have += n;
 	}
 	*told = text;
+	return HULL_OK;
+}
+
+/* `buses`: each SPI and I2C of an STM32L475 that is on, its rate and pins. */
+static hull_status read_buses(hull_machine *m, char *told, size_t cap, hull_error *error)
+{
+	if (!is_stm32l4(board_named(m->machine_type)))
+		return fail(error, HULL_ERR_UNSUPPORTED, "`buses` is an STM32L475's SPI and I2C (b-l475e-iot01a)");
+	if (!read_property(m, "/machine/soc", "buses", told, cap))
+		return fail(error, HULL_ERR_RUNTIME, "an STM32L475's buses are in hull's newer build of qemu alone: "
+		            "`make esp-qemu-lora install-esp-qemu` in hull's source");
+	for (char *c = told; *c != '\0'; c++)
+		if (*c == '|')
+			*c = '\n';
 	return HULL_OK;
 }
 
@@ -7258,10 +7376,10 @@ static hull_status pc_exec(hull_core *core, hull_machine *m, hull_buf spec, hull
 			free(words[i]);
 		return done == HULL_OK ? finished_stream(core, m, out, error) : done;
 	}
-	/* `i2c [NAME [WHAT VALUE]]`: the parts on a board's bus. */
-	if (words[0] != NULL && strcmp(words[0], "i2c") == 0) {
+	/* `i2c [NAME [WHAT VALUE]]`, and `spi`: the parts on a board's bus. */
+	if (words[0] != NULL && (strcmp(words[0], "i2c") == 0 || strcmp(words[0], "spi") == 0)) {
 		char        said[I2C_SAID] = "";
-		hull_status done = i2c_command(m, words + 1, said, sizeof said, error);
+		hull_status done = i2c_command(m, words[0][0] == 's', words + 1, said, sizeof said, error);
 
 		for (unsigned i = 0u; i < count; i++)
 			free(words[i]);
@@ -7449,6 +7567,15 @@ static hull_status pc_exec(hull_core *core, hull_machine *m, hull_buf spec, hull
 	if (words[0] != NULL && strcmp(words[0], "pwr") == 0) {
 		char        told[1400] = "";
 		hull_status done = read_pwr(m, words[1], told, sizeof told, error);
+
+		for (unsigned i = 0u; i < count; i++)
+			free(words[i]);
+		return done == HULL_OK ? said_stream(core, m, told, out, error) : done;
+	}
+	/* `buses`: an STM32L475's SPI and I2C as its firmware set them. */
+	if (words[0] != NULL && strcmp(words[0], "buses") == 0 && words[1] == NULL) {
+		char        told[1400] = "";
+		hull_status done = read_buses(m, told, sizeof told, error);
 
 		for (unsigned i = 0u; i < count; i++)
 			free(words[i]);
@@ -7958,8 +8085,12 @@ static hull_cap_entry entries[] = {
 	  "its delays and watchdogs hold on a loaded host", NULL },
 	{ "pc.i2c",         HULL_SUP_EMULATED,
 	  "sensors, a clock, an EEPROM and a display on the board's first I2C controller, or an ESP8266's pins 4 "
-	  "(data) and 5 (clock), or an STM32F100's I2C1 and I2C2, by their datasheets' registers; their readings are set by `hull exec ID -- i2c`, "
+	  "(data) and 5 (clock), or an STM32F100's I2C1 and I2C2 or an "
+	  "STM32L475's I2C1 to I2C3, by their datasheets' registers; their readings are set by `hull exec ID -- i2c`, "
 	  "and the EEPROM begins erased each run", NULL },
+	{ "pc.spi",         HULL_SUP_EMULATED,
+	  "a magnet's angle sensor on an STM32L475's SPI1 to SPI3, selected by a pin, by its datasheet's frames; its "
+	  "angle and speed are set by `hull exec ID -- spi`", NULL },
 	{ "pc.wifi",        HULL_SUP_EMULATED,
 	  "an access point inside the emulator beside the WiFi of an ESP32, C3, C6, S3 or ESP8266, open or WPA2, on the "
 	  "machine's network, and an ESP32's or C3's WPA3 by SAE (security wpa3 or transition), an ESP32's, C3's, C6's "

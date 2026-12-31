@@ -403,6 +403,64 @@ lowpower() {
 	fi
 }
 
+# l4_bus: an STM32L475's I2C, SPI and DMA with parts on the buses
+# (test/board/bus_l4.c), the rates and pins its firmware set, the lights its
+# SPI3 was sent, and a knob, a platter and a coil moved from outside, the
+# platter turning by itself too.
+l4_bus() {
+	cp "${FLASH_FW:?}/bus_l4.elf" "$root/bus-l4.fw"
+	printf '(machine (source "image:./bus-l4.fw") (backend pc) (hostname "busl4") (tuning (pc (machine b-l475e-iot01a) (i2c (device (type at24c256)) (device (type as5600) (name knob)) (device (type ldc1614)) (device (type tmp105) (bus "i2c2"))) (spi (device (type as5047p) (bus spi1) (select PA2) (name platter))))))\n' > "$root/bus-l4.conf"
+	(cd "$root" && XDG_RUNTIME_DIR=$root/run-lora HULL_ESP_LORA_QEMU=$LORA_QEMU \
+		exec timeout -k 2 200 "$hull" run -f "$root/bus-l4.conf" > "$root/bus-l4.out" 2>&1) &
+	runner=$!
+	asked() { XDG_RUNTIME_DIR=$root/run-lora timeout 30 "$hull" exec busl4 -- "$@" < /dev/null 2>&1; }
+	heard() {
+		tries=0
+		until tr -d '\r' < "$root/bus-l4.out" 2> /dev/null | grep -q "$1" || [ "$tries" -ge 100 ]; do
+			tries=$((tries + 1))
+			sleep 0.5
+		done
+		cases=$((cases + 1))
+		tr -d '\r' < "$root/bus-l4.out" | grep -q "$1" || fail "the L475's buses: no \`$1' $2" "$(tail -30 "$root/bus-l4.out")"
+	}
+	heard '^coil 011dc477$' 'of a coil at 3 MHz'
+	cases=$((cases + 1))
+	said=$(tr -d '\r' < "$root/bus-l4.out")
+	for line in 'idle 00000001' 'eeprom deadbeef' 'nack 00000031' 'event 00000001' 'chip 54493055' 'i2c2 00001500' \
+		'frame 00000180' 'bytes 00000180' 'parity 0000c000' 'errfl 00000004' 'overrun 00000040' 'packed 00000400' \
+		'copy 00000007' 'copied 12345678' 'fault 00000009' 'lights 00000070' 'done 00000000'; do
+		printf '%s\n' "$said" | grep -q "^$line\$" || { fail "the L475's buses: no \`$line'" "$said"; break; }
+	done
+	cases=$((cases + 1))
+	said=$(asked buses)
+	for line in '^spi1 at 1000000 Hz, mode 1, 8 bits, MSB first, SCK on PA5, MISO on PA6, MOSI on PA7;.* 1 lost$' \
+		'^spi3 sends at 2000000 Hz, .*MOSI on PC12; 12 frames, 0 lost$' '^i2c2 at 9[0-9]* Hz, SCL on PB10, SDA on PB11$'; do
+		printf '%s\n' "$said" | grep -q "$line" || { fail "the L475's buses as set: no $line" "$said"; break; }
+	done
+	# Green 80, red 01, blue ff: a 1 is high for two bits of the three.
+	cases=$((cases + 1))
+	said=$(asked pulses PC12 | tr ' ' '\n' | sed -n 's/^1:1000$/1/p; s/^1:500$/0/p' | tr -d '\n')
+	[ "$said" = 100000000000000111111111 ] || fail "the light on the L475's SPI3 was sent other bits" "$said"
+	asked i2c knob angle 90 > /dev/null
+	heard '^knob 00000400$' 'of a knob at 90 degrees'
+	asked spi platter angle 180 > /dev/null
+	heard '^platter 00002000$' 'of a platter at 180 degrees'
+	asked i2c ldc1614 coil0 2500000 > /dev/null
+	heard '^coil 00ee23b8$' 'of a coil at 2.5 MHz'
+	asked i2c ldc1614 coil0 0 > /dev/null
+	heard '^coil 20000000$' 'of a coil that does not swing, a watchdog error'
+	asked spi platter speed 60 > /dev/null
+	heard '^platter 00003' 'of a platter that turns'
+	heard '^platter 00000' 'of a platter that turns'
+	cases=$((cases + 1))
+	said=$(asked spi platter speed 1e9; asked spi knob; asked i2c)
+	for line in 'VALUE., in rpm, -10000 to 10000' 'SPI bus: .spi. lists them' '^knob as5600 0x36$'; do
+		printf '%s\n' "$said" | grep -q "$line" || { fail "the L475's parts asked wrongly: no $line" "$said"; break; }
+	done
+	XDG_RUNTIME_DIR=$root/run-lora timeout 30 "$hull" stop busl4 > /dev/null 2>&1
+	wait "$runner"
+}
+
 # wakes: an STM32L475's Standby ended by its button, WKUP2 (hal9001's
 # mcu_off()), and its pads through it (test/board/wkup_l4.c): the LED its
 # PWR_PUCR holds stays at 1 where the output beside it is let go, `z`; a pin
@@ -2757,6 +2815,10 @@ for parts in 'arduino-uno) (i2c (device (type sht31))|is of a board with an ESP3
 	'd1-mini) (i2c (device (type sht31) (bus "gpio12-14"))|an ESP8266.s bus is on its pins 4 and 5' \
 	'stm32vldiscovery) (i2c (device (type sht31) (bus "i2c0"))|an STM32F100.s buses are' \
 	'esp32) (i2c (device (type sht31) (bus "i2c2"))|an ESP.s buses are' \
+	'b-l475e-iot01a) (i2c (device (type sht31) (bus "i2c0"))|an STM32L475.s buses are' \
+	'b-l475e-iot01a) (spi (device (type as5047p) (bus spi1) (select PA2)) (device (type as5047p) (bus spi2) (select PA2) (name b))|are selected by one pin' \
+	'esp32) (spi (device (type as5047p) (bus spi1) (select PA2))|is of a board with an STM32L475' \
+	'b-l475e-iot01a) (spi (device (type as5047p) (bus spi1) (select PJ2))|must be a pin, PA0 to PH15' \
 	'arduino-uno) (slow_clock 80|is of an ESP32.s, C3.s, C6.s, S3.s or ESP8266.s slow oscillator' \
 	'esp32c3) (slow_clock 20|50 to 200, a percentage' \
 	'esp32c3) (wifi (ssid "n") (rekey 5)|is how many seconds, a day.s at most' \
@@ -3050,6 +3112,7 @@ if [ -n "${FLASH_FW:-}" ] && [ -x "$(dirname "${LORA_QEMU:-/none/none}")/qemu-sy
 	timers stm32vldiscovery f1 2
 	timers b-l475e-iot01a l4 0
 	f1_i2c
+	l4_bus
 	wakes
 	lowpower standby
 	lowpower shutdown

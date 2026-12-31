@@ -1,5 +1,5 @@
 diff --git a/hw/arm/Kconfig b/hw/arm/Kconfig
-index 1b25e73..c57052a 100644
+index 1b25e73..a5a4468 100644
 --- a/hw/arm/Kconfig
 +++ b/hw/arm/Kconfig
 @@ -382,6 +382,11 @@ config STM32F100_SOC
@@ -13,6 +13,19 @@ index 1b25e73..c57052a 100644
 +    select DS1338
  
  config STM32F205_SOC
+     bool
+@@ -417,6 +422,12 @@ config STM32L4X5_SOC
+     select STM32L4X5_RCC
+     select STM32L4X5_GPIO
+     select STM32L4X5_USART
++    select SSI
++    select I2C
++    select BITBANG_I2C
++    select AT24C
++    select TMP105
++    select DS1338
+ 
+ config XLNX_ZYNQMP_ARM
      bool
 diff --git a/hw/arm/armv7m.c b/hw/arm/armv7m.c
 index 7c68525..3c9d2a4 100644
@@ -339,7 +352,7 @@ index 5002a40..1d13a7a 100644
  
      /* SRAM pre-allocated as part of the SoC instantiation */
 diff --git a/hw/arm/meson.build b/hw/arm/meson.build
-index 490234b..7ec058e 100644
+index 490234b..f4115f5 100644
 --- a/hw/arm/meson.build
 +++ b/hw/arm/meson.build
 @@ -28,11 +28,11 @@ arm_ss.add(when: 'CONFIG_ALLWINNER_H3', if_true: files('allwinner-h3.c', 'orange
@@ -352,7 +365,7 @@ index 490234b..7ec058e 100644
  arm_ss.add(when: 'CONFIG_STM32F405_SOC', if_true: files('stm32f405_soc.c'))
  arm_ss.add(when: 'CONFIG_B_L475E_IOT01A', if_true: files('b-l475e-iot01a.c'))
 -arm_ss.add(when: 'CONFIG_STM32L4X5_SOC', if_true: files('stm32l4x5_soc.c'))
-+arm_ss.add(when: 'CONFIG_STM32L4X5_SOC', if_true: files('stm32l4x5_soc.c', 'stm32_flash.c', 'stm32_parts.c', '../misc/dwc2_otg.c', 'stm32l4_io.c'))
++arm_ss.add(when: 'CONFIG_STM32L4X5_SOC', if_true: files('stm32l4x5_soc.c', 'stm32_flash.c', 'stm32_parts.c', '../misc/dwc2_otg.c', 'stm32l4_io.c', 'stm32l4_bus.c'))
  arm_ss.add(when: 'CONFIG_XLNX_ZYNQMP_ARM', if_true: files('xlnx-zynqmp.c', 'xlnx-zcu102.c'))
  arm_ss.add(when: 'CONFIG_XLNX_VERSAL', if_true: files('xlnx-versal.c', 'xlnx-versal-virt.c'))
  arm_ss.add(when: 'CONFIG_FSL_IMX25', if_true: files('fsl-imx25.c', 'imx25_pdk.c'))
@@ -3783,12 +3796,1333 @@ index 0000000..bdf9157
 +        sysbus_realize_and_unref(SYS_BUS_DEVICE(dev), &error_fatal);
 +    }
 +}
+diff --git a/hw/arm/stm32l4_bus.c b/hw/arm/stm32l4_bus.c
+new file mode 100644
+index 0000000..2455a9a
+--- /dev/null
++++ b/hw/arm/stm32l4_bus.c
+@@ -0,0 +1,1315 @@
++/*
++ * stm32l4_bus.c -- see hw/arm/stm32_parts.h. The STM32L4x5's SPI1 to SPI3
++ * (RM0351 section 42) and I2C1 to I2C3 (section 39) as masters, and the two
++ * DMA controllers (section 11) that feed them.
++ *
++ * The SPI: frames of 4 to 16 bits in the two FIFOs of 4 bytes, packed two to
++ * a half word where they fit a byte (42.4.9), RXNE by FRXTH, each frame at its
++ * time by the bus's clock and BR, OVR, MODF, the bus that only sends or only
++ * listens, both interrupts and DMA requests. A part on the bus sees a clock
++ * only from a pad on its function, and is heard only by one. What MOSI sends
++ * is kept as levels and their lengths, for "pulses" on the SoC, as a string
++ * of lights sees it. Not: slave mode, the CRC, NSS as an output, TI frames.
++ *
++ * The I2C: a transfer as CR2 has it, NBYTES with RELOAD and AUTOEND, START
++ * again at TC, a NACK and the STOP that follows it, SCL's rate by TIMINGR,
++ * interrupts and DMA requests. Not: slave mode, 10-bit addresses, SMBus, PEC,
++ * arbitration and bus errors (one master, the lines never misplaced).
++ *
++ * The DMA: each channel's request by CSELR (tables 44 and 45, those of the SPI
++ * and the I2C), its widths, both increments, circular mode, half and whole
++ * flags, a transfer error where nothing answers, priorities, and memory to
++ * memory, which is done at once.
++ *
++ * A block whose clock the RCC has off reads as zeros and keeps nothing.
++ *
++ * This code is licensed under the GPL version 2 or later, as QEMU's is.
++ */
++#include "qemu/osdep.h"
++#include "qemu/bitops.h"
++#include "qemu/log.h"
++#include "qemu/module.h"
++#include "qemu/timer.h"
++#include "qapi/error.h"
++#include "exec/address-spaces.h"
++#include "hw/arm/stm32_parts.h"
++#include "hw/gpio/stm32l4x5_gpio.h"
++#include "hw/i2c/i2c.h"
++#include "hw/misc/stm32l4x5_rcc.h"
++#include "hw/qdev-clock.h"
++#include "hw/qdev-properties.h"
++#include "hw/ssi/ssi.h"
++#include "hw/sysbus.h"
++
++#define TYPE_STM32L4_DMA "stm32l4-dma"
++#define TYPE_STM32L4_SPI "stm32l4-spi"
++#define TYPE_STM32L4_I2C "stm32l4-i2c"
++OBJECT_DECLARE_SIMPLE_TYPE(Stm32l4Dma, STM32L4_DMA)
++OBJECT_DECLARE_SIMPLE_TYPE(Stm32l4Spi, STM32L4_SPI)
++OBJECT_DECLARE_SIMPLE_TYPE(Stm32l4I2c, STM32L4_I2C)
++
++/* What asks for DMA: SPI1 to SPI3's and then I2C1 to I2C3's, receiving and
++ * sending. */
++enum { REQ_SPI = 0, REQ_I2C = 6, REQ_COUNT = 12 };
++
++/* Where each request goes: the controller, the channel and CSELR's code. */
++static const struct { uint8_t request, dma, channel, code; } request_map[] = {
++    { REQ_SPI + 0, 0, 2, 1 }, { REQ_SPI + 0, 1, 3, 4 }, { REQ_SPI + 1, 0, 3, 1 }, { REQ_SPI + 1, 1, 4, 4 },
++    { REQ_SPI + 2, 0, 4, 1 }, { REQ_SPI + 3, 0, 5, 1 }, { REQ_SPI + 4, 1, 1, 3 }, { REQ_SPI + 5, 1, 2, 3 },
++    { REQ_I2C + 0, 0, 7, 3 }, { REQ_I2C + 0, 1, 6, 5 }, { REQ_I2C + 1, 0, 6, 3 }, { REQ_I2C + 1, 1, 7, 5 },
++    { REQ_I2C + 2, 0, 5, 3 }, { REQ_I2C + 3, 0, 4, 3 }, { REQ_I2C + 4, 0, 3, 3 }, { REQ_I2C + 5, 0, 2, 3 },
++};
++
++static struct {
++    Stm32l4x5GpioState *gpio;
++    Stm32l4x5RccState *rcc;
++    Stm32l4Dma *dma[2];
++    Stm32l4Spi *spi[3];
++    Stm32l4I2c *i2c[3];
++    bool request[REQ_COUNT];
++} l4;
++
++static int64_t now_ns(void)
++{
++    return qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
++}
++
++/* A pad: its port, pin and the function that gives it to a block. */
++typedef struct Pad {
++    uint8_t port, pin;
++} Pad;
++#define NO_PAD { 0xff, 0 }
++
++static bool pad_on(Pad pad, unsigned function)
++{
++    const Stm32l4x5GpioState *g;
++
++    if (pad.port == 0xff) {
++        return false;
++    }
++    g = &l4.gpio[pad.port];
++    return extract32(g->moder, 2 * pad.pin, 2) == 2 &&
++           (pad.pin < 8 ? extract32(g->afrl, 4 * pad.pin, 4) : extract32(g->afrh, 4 * (pad.pin - 8), 4)) == function;
++}
++
++/* The first of `pads` on `function`, or -1. */
++static int pad_of(const Pad *pads, unsigned count, unsigned function)
++{
++    for (unsigned i = 0; i < count; i++) {
++        if (pad_on(pads[i], function)) {
++            return i;
++        }
++    }
++    return -1;
++}
++
++/* --- the DMA -------------------------------------------------------------------- */
++
++enum { DMA_ISR = 0x00, DMA_IFCR = 0x04, DMA_CHANNEL = 0x08, DMA_CSELR = 0xa8 };
++enum { CCR_EN = BIT(0), CCR_TCIE = BIT(1), CCR_HTIE = BIT(2), CCR_TEIE = BIT(3), CCR_DIR = BIT(4),
++       CCR_CIRC = BIT(5), CCR_PINC = BIT(6), CCR_MINC = BIT(7), CCR_MEM2MEM = BIT(14) };
++enum { GIF = BIT(0), TCIF = BIT(1), HTIF = BIT(2), TEIF = BIT(3) };
++#define DMA_CHANNELS 7
++
++struct Stm32l4Dma {
++    SysBusDevice parent;
++    MemoryRegion mem;
++    unsigned n;
++    qemu_irq irq[DMA_CHANNELS];
++    QEMUTimer *soon;
++    bool running;
++    uint32_t isr, cselr;
++    struct {
++        uint32_t ccr, cndtr, cpar, cmar;
++        uint32_t reload, at_par, at_mar;    /* CNDTR as written; where it is now */
++    } ch[DMA_CHANNELS];
++};
++
++static void dma_irqs(Stm32l4Dma *s)
++{
++    for (unsigned c = 0; c < DMA_CHANNELS; c++) {
++        qemu_set_irq(s->irq[c], !!(s->isr >> 4 * c & s->ch[c].ccr & (CCR_TCIE | CCR_HTIE | CCR_TEIE)));
++    }
++}
++
++static void dma_flag(Stm32l4Dma *s, unsigned c, unsigned flag)
++{
++    s->isr |= (flag | GIF) << 4 * c;
++}
++
++static bool dma_asked(const Stm32l4Dma *s, unsigned c)
++{
++    if (!(s->ch[c].ccr & CCR_EN) || s->ch[c].cndtr == 0) {
++        return false;
++    }
++    if (s->ch[c].ccr & CCR_MEM2MEM) {
++        return true;
++    }
++    for (unsigned i = 0; i < ARRAY_SIZE(request_map); i++) {
++        if (request_map[i].dma == s->n && request_map[i].channel == c + 1 &&
++            request_map[i].code == extract32(s->cselr, 4 * c, 4) && l4.request[request_map[i].request]) {
++            return true;
++        }
++    }
++    return false;
++}
++
++/* One item of channel `c`. */
++static void dma_move(Stm32l4Dma *s, unsigned c)
++{
++    const uint32_t ccr = s->ch[c].ccr;
++    const unsigned psize = 1u << MIN(extract32(ccr, 8, 2), 2), msize = 1u << MIN(extract32(ccr, 10, 2), 2);
++    const bool out = ccr & CCR_DIR;
++    const hwaddr from = out ? s->ch[c].at_mar : s->ch[c].at_par, to = out ? s->ch[c].at_par : s->ch[c].at_mar;
++    const unsigned read = out ? msize : psize, written = out ? psize : msize;
++    uint8_t item[4] = { 0 };
++
++    /* Both ends aligned to their width, as the AHB port does (11.4.3). */
++    if (address_space_read(&address_space_memory, from & ~(hwaddr)(read - 1), MEMTXATTRS_UNSPECIFIED, item,
++                           read) != MEMTX_OK ||
++        address_space_write(&address_space_memory, to & ~(hwaddr)(written - 1), MEMTXATTRS_UNSPECIFIED, item,
++                            written) != MEMTX_OK) {
++        qemu_log_mask(LOG_GUEST_ERROR, "stm32l4 dma%u: channel %u: nothing answers from 0x%08x to 0x%08x: a "
++                      "transfer error\n", s->n + 1, c + 1, (unsigned) from, (unsigned) to);
++        s->ch[c].ccr &= ~CCR_EN;
++        dma_flag(s, c, TEIF);
++        return;
++    }
++    s->ch[c].at_par += ccr & CCR_PINC ? psize : 0;
++    s->ch[c].at_mar += ccr & CCR_MINC ? msize : 0;
++    s->ch[c].cndtr--;
++    if (s->ch[c].cndtr == s->ch[c].reload / 2 && s->ch[c].reload > 1) {
++        dma_flag(s, c, HTIF);
++    }
++    if (s->ch[c].cndtr == 0) {
++        dma_flag(s, c, TCIF);
++        if ((ccr & CCR_CIRC) && !(ccr & CCR_MEM2MEM)) {
++            s->ch[c].cndtr = s->ch[c].reload;
++            s->ch[c].at_par = s->ch[c].cpar;
++            s->ch[c].at_mar = s->ch[c].cmar;
++        }
++    }
++}
++
++/* While a channel is asked: the one of the highest priority, then of the
++ * lowest number. It ends as the FIFOs fill or empty, or CNDTR runs out. */
++static void dma_run(void *opaque)
++{
++    Stm32l4Dma *s = opaque;
++
++    if (s->running) {
++        return;
++    }
++    s->running = true;
++    for (;;) {
++        int best = -1;
++
++        for (unsigned c = 0; c < DMA_CHANNELS; c++) {
++            if (dma_asked(s, c) &&
++                (best < 0 || extract32(s->ch[c].ccr, 12, 2) > extract32(s->ch[best].ccr, 12, 2))) {
++                best = c;
++            }
++        }
++        if (best < 0) {
++            break;
++        }
++        dma_move(s, best);
++    }
++    s->running = false;
++    dma_irqs(s);
++}
++
++/* A block asks, or no more. From within a register's access the channel runs
++ * after it, as nothing may enter the block meanwhile. */
++static void dma_request(unsigned request, bool on, bool within)
++{
++    const bool was = l4.request[request];
++
++    l4.request[request] = on;
++    if (!on || was) {
++        return;
++    }
++    for (unsigned n = 0; n < 2; n++) {
++        if (within) {
++            timer_mod(l4.dma[n]->soon, now_ns());
++        } else {
++            dma_run(l4.dma[n]);
++        }
++    }
++}
++
++static bool dma_clocked(const Stm32l4Dma *s)
++{
++    if (l4.rcc->ahb1enr >> s->n & 1) {
++        return true;
++    }
++    qemu_log_mask(LOG_GUEST_ERROR, "stm32l4 dma%u: used with its clock off (RCC_AHB1ENR bit %u)\n", s->n + 1, s->n);
++    return false;
++}
++
++static uint64_t dma_read(void *opaque, hwaddr at, unsigned size)
++{
++    Stm32l4Dma *s = opaque;
++    const unsigned c = (at - DMA_CHANNEL) / 20;
++
++    if (!dma_clocked(s)) {
++        return 0;
++    }
++    if (at == DMA_ISR) {
++        return s->isr;
++    }
++    if (at == DMA_CSELR) {
++        return s->cselr;
++    }
++    if (at >= DMA_CHANNEL && c < DMA_CHANNELS) {
++        switch ((at - DMA_CHANNEL) % 20) {
++        case 0x0:
++            return s->ch[c].ccr;
++        case 0x4:
++            return s->ch[c].cndtr;
++        case 0x8:
++            return s->ch[c].cpar;
++        case 0xc:
++            return s->ch[c].cmar;
++        }
++    }
++    return 0;
++}
++
++static void dma_write(void *opaque, hwaddr at, uint64_t value, unsigned size)
++{
++    Stm32l4Dma *s = opaque;
++    const unsigned c = (at - DMA_CHANNEL) / 20;
++
++    if (!dma_clocked(s)) {
++        return;
++    }
++    if (at == DMA_IFCR) {
++        for (unsigned i = 0; i < DMA_CHANNELS; i++) {
++            const unsigned flags = value >> 4 * i & 0xf;
++
++            /* CGIF takes all four; the others leave GIF while one stands. */
++            s->isr &= ~((flags & GIF ? 0xfu : flags) << 4 * i);
++            if (!(s->isr >> 4 * i & 0xe)) {
++                s->isr &= ~(GIF << 4 * i);
++            }
++        }
++    } else if (at == DMA_CSELR) {
++        s->cselr = value & 0x0fffffff;
++    } else if (at >= DMA_CHANNEL && c < DMA_CHANNELS) {
++        const unsigned reg = (at - DMA_CHANNEL) % 20;
++
++        if (reg != 0 && (s->ch[c].ccr & CCR_EN)) {
++            qemu_log_mask(LOG_GUEST_ERROR, "stm32l4 dma%u: channel %u's registers are written while it is on: "
++                          "not taken\n", s->n + 1, c + 1);
++            return;
++        }
++        switch (reg) {
++        case 0x0:
++            if ((value & CCR_EN) && !(s->ch[c].ccr & CCR_EN)) {
++                s->ch[c].reload = s->ch[c].cndtr;
++                s->ch[c].at_par = s->ch[c].cpar;
++                s->ch[c].at_mar = s->ch[c].cmar;
++            }
++            s->ch[c].ccr = value & 0x7fff;
++            break;
++        case 0x4:
++            s->ch[c].cndtr = value & 0xffff;
++            break;
++        case 0x8:
++            s->ch[c].cpar = value;
++            break;
++        case 0xc:
++            s->ch[c].cmar = value;
++            break;
++        }
++    }
++    dma_irqs(s);
++    timer_mod(s->soon, now_ns());
++}
++
++static const MemoryRegionOps dma_ops = {
++    .read = dma_read, .write = dma_write, .endianness = DEVICE_LITTLE_ENDIAN,
++    .impl = { .min_access_size = 4, .max_access_size = 4 },
++    .valid = { .min_access_size = 1, .max_access_size = 4 },
++};
++
++static void dma_reset_hold(Object *obj, ResetType type)
++{
++    Stm32l4Dma *s = STM32L4_DMA(obj);
++
++    timer_del(s->soon);
++    s->isr = s->cselr = 0;
++    memset(s->ch, 0, sizeof(s->ch));
++    dma_irqs(s);
++}
++
++/* --- the SPI -------------------------------------------------------------------- */
++
++enum { SPI_CR1 = 0x00, SPI_CR2 = 0x04, SPI_SR = 0x08, SPI_DR = 0x0c, SPI_CRCPR = 0x10, SPI_RXCRCR = 0x14,
++       SPI_TXCRCR = 0x18 };
++enum { CR1_CPHA = BIT(0), CR1_CPOL = BIT(1), CR1_MSTR = BIT(2), CR1_SPE = BIT(6), CR1_LSBFIRST = BIT(7),
++       CR1_SSI = BIT(8), CR1_SSM = BIT(9), CR1_RXONLY = BIT(10), CR1_CRCEN = BIT(13), CR1_BIDIOE = BIT(14),
++       CR1_BIDIMODE = BIT(15) };
++enum { CR2_RXDMAEN = BIT(0), CR2_TXDMAEN = BIT(1), CR2_SSOE = BIT(2), CR2_ERRIE = BIT(5), CR2_RXNEIE = BIT(6),
++       CR2_TXEIE = BIT(7), CR2_FRXTH = BIT(12) };
++enum { SR_RXNE = BIT(0), SR_TXE = BIT(1), SR_MODF = BIT(5), SR_OVR = BIT(6), SR_BSY = BIT(7) };
++#define SPI_FIFO 4
++#define FRAMES_KEPT 64
++#define PULSES_KEPT 10000
++/* The line at one level for longer than this is between two frames told. */
++#define APART_NS 20000
++
++/* What a pin's MOSI sent, from its first bit until it was still. */
++typedef struct Sent {
++    Pad pin;
++    unsigned left_out;
++    GArray *pulses;     /* of uint32_t, a level in bit 31 and its length in ns */
++} Sent;
++
++typedef struct Fifo {
++    uint8_t byte[SPI_FIFO];
++    unsigned count;
++} Fifo;
++
++struct Stm32l4Spi {
++    SysBusDevice parent;
++    MemoryRegion mem;
++    unsigned n;
++    qemu_irq irq;
++    qemu_irq select[NUM_GPIOS * GPIO_NUM_PINS];     /* each pin's level, for a part's select */
++    Clock *clock;
++    SSIBus *bus;
++    QEMUTimer *timer;
++    uint8_t mode;           /* CPOL and CPHA, for the parts */
++
++    uint32_t cr1, cr2, crcpr;
++    bool ovr, ovr_read, modf, modf_read;
++    Fifo tx, rx;
++    bool busy;              /* a frame on the wire, until `end` */
++    uint16_t shift;
++    int64_t began, end;
++    uint64_t frames, lost;
++    bool said_pads;
++
++    Sent *open;             /* being sent, and the last level ended at `still` */
++    int64_t still;
++    GQueue sent;
++    unsigned dropped;
++};
++
++/* SCK, MISO and MOSI of each, by DS10969's tables 16 and 17. */
++#define SPI_PADS 3
++static const Pad spi_pads[3][3][SPI_PADS] = {
++    { { { 0, 5 }, { 1, 3 }, { 4, 13 } }, { { 0, 6 }, { 1, 4 }, { 4, 14 } }, { { 0, 7 }, { 1, 5 }, { 4, 15 } } },
++    { { { 1, 10 }, { 1, 13 }, { 3, 1 } }, { { 1, 14 }, { 2, 2 }, { 3, 3 } }, { { 1, 15 }, { 2, 3 }, { 3, 4 } } },
++    { { { 1, 3 }, { 2, 10 }, NO_PAD }, { { 1, 4 }, { 2, 11 }, NO_PAD }, { { 1, 5 }, { 2, 12 }, NO_PAD } },
++};
++enum { SCK, MISO, MOSI };
++
++static int spi_pad(const Stm32l4Spi *s, unsigned line)
++{
++    return pad_of(spi_pads[s->n][line], SPI_PADS, s->n == 2 ? 6 : 5);
++}
++
++static unsigned spi_bits(const Stm32l4Spi *s)
++{
++    return MAX(extract32(s->cr2, 8, 4), 7 - 4) + 1;
++}
++
++/* A frame's place in the FIFOs. */
++static unsigned spi_bytes(const Stm32l4Spi *s)
++{
++    return spi_bits(s) > 8 ? 2 : 1;
++}
++
++static uint64_t spi_hz(const Stm32l4Spi *s)
++{
++    return clock_get_hz(s->clock) >> (extract32(s->cr1, 3, 3) + 1);
++}
++
++/* A receiver that clocks without being given anything to send. */
++static bool spi_listens(const Stm32l4Spi *s)
++{
++    return s->cr1 & CR1_BIDIMODE ? !(s->cr1 & CR1_BIDIOE) : !!(s->cr1 & CR1_RXONLY);
++}
++
++static uint32_t spi_status(const Stm32l4Spi *s)
++{
++    static const uint8_t level[SPI_FIFO + 1] = { 0, 1, 2, 3, 3 };
++    uint32_t sr = level[s->rx.count] << 9 | level[s->tx.count] << 11;
++
++    sr |= s->rx.count >= (s->cr2 & CR2_FRXTH ? 1 : 2) ? SR_RXNE : 0;
++    sr |= s->tx.count <= SPI_FIFO / 2 ? SR_TXE : 0;
++    sr |= s->modf ? SR_MODF : 0;
++    sr |= s->ovr ? SR_OVR : 0;
++    sr |= s->busy || ((s->cr1 & CR1_SPE) && s->tx.count > 0) ? SR_BSY : 0;
++    return sr;
++}
++
++static void spi_update(Stm32l4Spi *s, bool within)
++{
++    const uint32_t sr = spi_status(s);
++
++    qemu_set_irq(s->irq, ((s->cr2 & CR2_TXEIE) && (sr & SR_TXE)) || ((s->cr2 & CR2_RXNEIE) && (sr & SR_RXNE)) ||
++                 ((s->cr2 & CR2_ERRIE) && (sr & (SR_OVR | SR_MODF))));
++    dma_request(REQ_SPI + 2 * s->n, (s->cr2 & CR2_RXDMAEN) && (sr & SR_RXNE), within);
++    dma_request(REQ_SPI + 2 * s->n + 1, (s->cr2 & CR2_TXDMAEN) && (sr & SR_TXE) && (s->cr1 & CR1_SPE), within);
++}
++
++static void sent_free(Sent *sent)
++{
++    g_array_free(sent->pulses, true);
++    g_free(sent);
++}
++
++static void sent_pulse(Sent *sent, bool level, int64_t ns)
++{
++    uint32_t *last = sent->pulses->len ? &g_array_index(sent->pulses, uint32_t, sent->pulses->len - 1) : NULL;
++    uint32_t pulse;
++
++    ns = MIN(ns, INT32_MAX);
++    if (last != NULL && *last >> 31 == level && sent->left_out == 0) {
++        *last = (uint32_t) level << 31 | (uint32_t) MIN((int64_t) (*last & INT32_MAX) + ns, INT32_MAX);
++        return;
++    }
++    if (sent->pulses->len >= PULSES_KEPT) {
++        sent->left_out++;
++        return;
++    }
++    pulse = (uint32_t) level << 31 | (uint32_t) ns;
++    g_array_append_val(sent->pulses, pulse);
++}
++
++/* The frame on the wire, as MOSI's pin has it: bits of `value`, the first
++ * one sent highest. */
++static void spi_seen(Stm32l4Spi *s, uint16_t value, unsigned bits)
++{
++    const int pad = spi_pad(s, MOSI);
++    const Pad pin = pad < 0 ? (Pad) NO_PAD : spi_pads[s->n][MOSI][pad];
++    int64_t at = s->began;
++
++    if (s->open != NULL && (s->began - s->still > APART_NS || memcmp(&s->open->pin, &pin, sizeof(pin)) != 0)) {
++        s->open = NULL;
++    }
++    if (pad < 0) {
++        return;
++    }
++    if (s->open == NULL) {
++        if (s->sent.length >= FRAMES_KEPT) {
++            sent_free(g_queue_pop_head(&s->sent));
++            s->dropped++;
++        }
++        s->open = g_new0(Sent, 1);
++        s->open->pin = pin;
++        s->open->pulses = g_array_new(false, false, sizeof(uint32_t));
++        g_queue_push_tail(&s->sent, s->open);
++    } else if (s->began > s->still && s->open->pulses->len > 0) {
++        /* Between two frames the line stays as it was. */
++        sent_pulse(s->open, g_array_index(s->open->pulses, uint32_t, s->open->pulses->len - 1) >> 31,
++                   s->began - s->still);
++    }
++    for (unsigned i = 0; i < bits; i++) {
++        const int64_t next = s->began + (s->end - s->began) * (i + 1) / bits;
++
++        sent_pulse(s->open, value >> (bits - 1 - i) & 1, next - at);
++        at = next;
++    }
++    s->still = s->end;
++}
++
++static uint16_t reversed(uint16_t value, unsigned bits)
++{
++    return revbit16(value) >> (16 - bits);
++}
++
++static void spi_begin(Stm32l4Spi *s, int64_t at)
++{
++    const unsigned bytes = spi_bytes(s), bits = spi_bits(s);
++    const uint64_t hz = spi_hz(s);
++    const bool gives = s->tx.count >= bytes;
++
++    if (s->busy || !(s->cr1 & CR1_SPE) || !(s->cr1 & CR1_MSTR) || hz == 0 || !(gives || spi_listens(s))) {
++        return;
++    }
++    s->shift = (1u << bits) - 1;
++    if (!spi_listens(s)) {
++        s->shift = s->tx.byte[0] | (bytes == 2 ? s->tx.byte[1] << 8 : 0);
++        memmove(s->tx.byte, s->tx.byte + bytes, SPI_FIFO - bytes);
++        s->tx.count -= bytes;
++    }
++    s->busy = true;
++    s->began = at;
++    s->end = at + MAX((int64_t) muldiv64(bits, NANOSECONDS_PER_SECOND, hz), 1);
++}
++
++/* The frame's end: what the part gave for what it was sent. */
++static void spi_shifted(Stm32l4Spi *s)
++{
++    const unsigned bytes = spi_bytes(s), bits = spi_bits(s);
++    const bool lsb = s->cr1 & CR1_LSBFIRST, listens = spi_listens(s);
++    const uint16_t mask = (1u << bits) - 1;
++    uint16_t out = lsb ? reversed(s->shift & mask, bits) : s->shift & mask, in = 0;
++
++    s->busy = false;
++    s->frames++;
++    if (!listens) {
++        spi_seen(s, out, bits);
++    }
++    if (spi_pad(s, MOSI) < 0 || listens) {
++        out = 0;
++    }
++    if (spi_pad(s, SCK) >= 0) {
++        /* The parts take bytes, a 16-bit frame's high one first. */
++        for (unsigned i = bytes; i-- > 0;) {
++            in = in << 8 | (ssi_transfer(s->bus, out >> 8 * i & 0xff) & 0xff);
++        }
++    } else if (!s->said_pads && (s->cr1 & (CR1_BIDIMODE | CR1_BIDIOE)) != (CR1_BIDIMODE | CR1_BIDIOE)) {
++        s->said_pads = true;
++        qemu_log_mask(LOG_GUEST_ERROR, "stm32l4 spi%u: it sends with no pad on its clock (MODER, AFR): no part "
++                      "sees it\n", s->n + 1);
++    }
++    if (spi_pad(s, s->cr1 & CR1_BIDIMODE ? MOSI : MISO) < 0) {
++        in = 0;
++    }
++    if ((s->cr1 & (CR1_BIDIMODE | CR1_BIDIOE)) == (CR1_BIDIMODE | CR1_BIDIOE)) {
++        return;             /* it only sends: nothing is received */
++    }
++    in &= mask;
++    in = lsb ? reversed(in, bits) : in;
++    if (s->rx.count + bytes > SPI_FIFO) {
++        s->ovr = true;
++        s->ovr_read = false;
++        s->lost++;
++        return;
++    }
++    s->rx.byte[s->rx.count++] = in;
++    if (bytes == 2) {
++        s->rx.byte[s->rx.count++] = in >> 8;
++    }
++}
++
++static void spi_tick(void *opaque)
++{
++    Stm32l4Spi *s = opaque;
++
++    /* A host late by some frames makes them up, each at its own time. */
++    while (s->busy && s->end <= now_ns()) {
++        spi_shifted(s);
++        spi_update(s, false);
++        spi_begin(s, s->end);
++        spi_update(s, false);
++    }
++    if (s->busy) {
++        timer_mod(s->timer, s->end);
++    }
++}
++
++static void spi_start(Stm32l4Spi *s)
++{
++    if (!s->busy) {
++        spi_begin(s, now_ns());
++        if (s->busy) {
++            timer_mod(s->timer, s->end);
++        }
++    }
++}
++
++static bool spi_clocked(const Stm32l4Spi *s)
++{
++    if (clock_get_hz(s->clock) != 0) {
++        return true;
++    }
++    qemu_log_mask(LOG_GUEST_ERROR, "stm32l4 spi%u: used with its clock off (RCC_%s)\n", s->n + 1,
++                  s->n == 0 ? "APB2ENR SPI1EN" : s->n == 1 ? "APB1ENR1 SPI2EN" : "APB1ENR1 SPI3EN");
++    return false;
++}
++
++static uint64_t spi_read(void *opaque, hwaddr at, unsigned size)
++{
++    Stm32l4Spi *s = opaque;
++    uint32_t value = 0;
++
++    if (!spi_clocked(s)) {
++        return 0;
++    }
++    switch (at & ~3u) {
++    case SPI_CR1:
++        value = s->cr1;
++        break;
++    case SPI_CR2:
++        value = s->cr2;
++        break;
++    case SPI_SR:
++        value = spi_status(s);
++        s->ovr_read = s->ovr_read && s->ovr;
++        if (s->ovr_read) {
++            s->ovr = s->ovr_read = false;       /* DR read, then SR (42.4.11) */
++        }
++        s->modf_read = s->modf;
++        spi_update(s, true);
++        break;
++    case SPI_DR: {
++        const unsigned take = MIN(MIN(size, 2), s->rx.count);
++
++        for (unsigned i = 0; i < take; i++) {
++            value |= s->rx.byte[i] << 8 * i;
++        }
++        memmove(s->rx.byte, s->rx.byte + take, SPI_FIFO - take);
++        s->rx.count -= take;
++        s->ovr_read = s->ovr;
++        spi_update(s, true);
++        return value;
++    }
++    case SPI_CRCPR:
++        value = s->crcpr;
++        break;
++    }
++    return value >> 8 * (at & 3);
++}
++
++static void spi_control(Stm32l4Spi *s, uint32_t value)
++{
++    if (s->modf_read) {
++        s->modf = s->modf_read = false;         /* SR read, then CR1 written */
++    }
++    if ((value & CR1_CRCEN) && !(s->cr1 & CR1_CRCEN)) {
++        qemu_log_mask(LOG_UNIMP, "stm32l4 spi%u: the CRC\n", s->n + 1);
++    }
++    s->cr1 = value & 0xffff;
++    s->mode = extract32(value, 0, 2);
++    /* A master whose NSS is low is one no more: software's (SSM) is SSI,
++     * and the pin is not looked at, as a board with one master has it high. */
++    if ((s->cr1 & CR1_MSTR) && (s->cr1 & CR1_SSM) && !(s->cr1 & CR1_SSI)) {
++        qemu_log_mask(LOG_GUEST_ERROR, "stm32l4 spi%u: a master with SSM set and SSI clear: a mode fault, MSTR "
++                      "and SPE cleared\n", s->n + 1);
++        s->cr1 &= ~(CR1_MSTR | CR1_SPE);
++        s->modf = true;
++        s->modf_read = false;
++    }
++    if ((s->cr1 & CR1_SPE) && !(s->cr1 & CR1_MSTR) && !s->modf) {
++        qemu_log_mask(LOG_UNIMP, "stm32l4 spi%u: slave mode\n", s->n + 1);
++    }
++}
++
++static void spi_write(void *opaque, hwaddr at, uint64_t value, unsigned size)
++{
++    Stm32l4Spi *s = opaque;
++
++    if (!spi_clocked(s)) {
++        return;
++    }
++    switch (at) {
++    case SPI_CR1:
++        spi_control(s, value);
++        break;
++    case SPI_CR2:
++        s->cr2 = value & 0x7fff;
++        if (extract32(s->cr2, 8, 4) < 3) {
++            s->cr2 |= 0x700;                    /* a size under 4 bits is 8 */
++        }
++        if (s->cr2 & CR2_SSOE) {
++            qemu_log_mask(LOG_UNIMP, "stm32l4 spi%u: NSS as an output (SSOE)\n", s->n + 1);
++        }
++        break;
++    case SPI_DR: {
++        /* A half word is two frames of a byte or less, or one longer. */
++        const unsigned bytes = MAX(MIN(size, 2), spi_bytes(s));
++
++        if (s->tx.count + bytes > SPI_FIFO) {
++            qemu_log_mask(LOG_GUEST_ERROR, "stm32l4 spi%u: DR written with no room for it (TXE): lost\n", s->n + 1);
++            break;
++        }
++        for (unsigned i = 0; i < bytes; i++) {
++            s->tx.byte[s->tx.count++] = value >> 8 * i;
++        }
++        break;
++    }
++    case SPI_CRCPR:
++        s->crcpr = value & 0xffff;
++        break;
++    }
++    spi_start(s);
++    spi_update(s, true);
++}
++
++static const MemoryRegionOps spi_ops = {
++    .read = spi_read, .write = spi_write, .endianness = DEVICE_LITTLE_ENDIAN,
++    .impl = { .min_access_size = 1, .max_access_size = 4 },
++    .valid = { .min_access_size = 1, .max_access_size = 4 },
++};
++
++static void spi_reset_hold(Object *obj, ResetType type)
++{
++    Stm32l4Spi *s = STM32L4_SPI(obj);
++
++    timer_del(s->timer);
++    s->cr1 = 0;
++    s->cr2 = 0x700;
++    s->crcpr = 7;
++    s->mode = 0;
++    s->ovr = s->ovr_read = s->modf = s->modf_read = s->busy = false;
++    s->tx.count = s->rx.count = 0;
++    s->open = NULL;
++    qemu_set_irq(s->irq, 0);
++    l4.request[REQ_SPI + 2 * s->n] = l4.request[REQ_SPI + 2 * s->n + 1] = false;
++}
++
++/* --- the I2C -------------------------------------------------------------------- */
++
++enum { I2C_CR1 = 0x00, I2C_CR2 = 0x04, I2C_OAR1 = 0x08, I2C_OAR2 = 0x0c, I2C_TIMINGR = 0x10, I2C_TIMEOUTR = 0x14,
++       I2C_ISR = 0x18, I2C_ICR = 0x1c, I2C_PECR = 0x20, I2C_RXDR = 0x24, I2C_TXDR = 0x28 };
++enum { I2C_PE = BIT(0), I2C_TXIE = BIT(1), I2C_RXIE = BIT(2), I2C_NACKIE = BIT(4), I2C_STOPIE = BIT(5),
++       I2C_TCIE = BIT(6), I2C_TXDMAEN = BIT(14), I2C_RXDMAEN = BIT(15) };
++enum { I2C_RD_WRN = BIT(10), I2C_ADD10 = BIT(11), I2C_START = BIT(13), I2C_STOP = BIT(14), I2C_NACKBIT = BIT(15),
++       I2C_RELOAD = BIT(24), I2C_AUTOEND = BIT(25) };
++enum { I2C_TXE = BIT(0), I2C_TXIS = BIT(1), I2C_RXNE = BIT(2), I2C_NACKF = BIT(4), I2C_STOPF = BIT(5),
++       I2C_TC = BIT(6), I2C_TCR = BIT(7), I2C_BUSY = BIT(15) };
++#define I2C_CLEARED 0x3f38      /* what ICR clears */
++
++/* What is on the wire. */
++typedef enum { WIRE_NONE, WIRE_ADDRESS, WIRE_SEND, WIRE_RECEIVE, WIRE_STOP } Wire;
++
++struct Stm32l4I2c {
++    SysBusDevice parent;
++    MemoryRegion mem;
++    unsigned n;
++    qemu_irq event, error;
++    Clock *clock;
++    I2CBus *bus;
++    QEMUTimer *timer;
++
++    uint32_t cr1, cr2, oar1, oar2, timingr, timeoutr, isr;
++    uint8_t txdr, rxdr, shift;
++    bool shift_full;        /* a byte received behind an RXDR not read */
++    Wire wire;
++    bool master;            /* between a START and its STOP */
++    bool addressed;         /* a part has acknowledged */
++    unsigned left;          /* of NBYTES: bytes not yet on the wire */
++    bool said_pads;
++};
++
++/* SCL and SDA of each, on function 4. */
++#define I2C_PADS 2
++static const Pad i2c_pads[3][2][I2C_PADS] = {
++    { { { 1, 6 }, { 1, 8 } }, { { 1, 7 }, { 1, 9 } } },
++    { { { 1, 10 }, { 1, 13 } }, { { 1, 11 }, { 1, 14 } } },
++    { { { 2, 0 }, NO_PAD }, { { 2, 1 }, NO_PAD } },
++};
++
++static bool i2c_wired(Stm32l4I2c *s)
++{
++    if (pad_of(i2c_pads[s->n][0], I2C_PADS, 4) >= 0 && pad_of(i2c_pads[s->n][1], I2C_PADS, 4) >= 0) {
++        return true;
++    }
++    if (!s->said_pads) {
++        s->said_pads = true;
++        qemu_log_mask(LOG_GUEST_ERROR, "stm32l4 i2c%u: a transfer with SCL or SDA on no pad (MODER, AFR 4): "
++                      "nobody answers\n", s->n + 1);
++    }
++    return false;
++}
++
++/* One clock of SCL (39.4.9): SCLL and SCLH by the prescaler, and tSYNC1 and
++ * tSYNC2, four clocks of the block, the analog filter twice and what the edges
++ * take on a board's pull-ups: 733 ns at 48 MHz, where ST's table has 750. */
++static int64_t i2c_scl_ns(const Stm32l4I2c *s)
++{
++    const uint64_t hz = clock_get_hz(s->clock);
++    const uint64_t clocks = (uint64_t) (extract32(s->timingr, 28, 4) + 1) *
++                            (extract32(s->timingr, 0, 8) + extract32(s->timingr, 8, 8) + 2);
++
++    return hz == 0 ? 10000 : (int64_t) muldiv64(clocks + 4, NANOSECONDS_PER_SECOND, hz) + 650;
++}
++
++static void i2c_update(Stm32l4I2c *s, bool within)
++{
++    const uint32_t f = s->isr, on = s->cr1;
++
++    qemu_set_irq(s->event, ((on & I2C_TXIE) && (f & I2C_TXIS)) || ((on & I2C_RXIE) && (f & I2C_RXNE)) ||
++                 ((on & I2C_NACKIE) && (f & I2C_NACKF)) || ((on & I2C_STOPIE) && (f & I2C_STOPF)) ||
++                 ((on & I2C_TCIE) && (f & (I2C_TC | I2C_TCR))));
++    dma_request(REQ_I2C + 2 * s->n, (on & I2C_RXDMAEN) && (f & I2C_RXNE), within);
++    dma_request(REQ_I2C + 2 * s->n + 1, (on & I2C_TXDMAEN) && (f & I2C_TXIS), within);
++}
++
++static void i2c_wire(Stm32l4I2c *s, Wire wire, unsigned clocks)
++{
++    s->wire = wire;
++    timer_mod(s->timer, now_ns() + clocks * i2c_scl_ns(s));
++}
++
++/* The NBYTES of CR2 are done: held for more, ended, or held for either. */
++static void i2c_complete(Stm32l4I2c *s)
++{
++    if (s->cr2 & I2C_RELOAD) {
++        s->isr |= I2C_TCR;
++    } else if (s->cr2 & I2C_AUTOEND) {
++        i2c_wire(s, WIRE_STOP, 1);
++    } else {
++        s->isr |= I2C_TC;
++    }
++}
++
++/* With nothing on the wire: what the bus does next, if anything. */
++static void i2c_next(Stm32l4I2c *s)
++{
++    if (s->wire != WIRE_NONE || !(s->cr1 & I2C_PE)) {
++        return;
++    }
++    if (s->cr2 & I2C_START) {
++        if (!s->master || (s->isr & I2C_TC) || !s->addressed) {
++            s->isr = (s->isr & ~(I2C_TC | I2C_TCR)) | I2C_BUSY;
++            s->master = true;
++            i2c_wire(s, WIRE_ADDRESS, 10);
++        }
++        return;
++    }
++    if (!s->master || !s->addressed) {
++        return;
++    }
++    if (s->cr2 & I2C_STOP) {
++        s->isr &= ~(I2C_TC | I2C_TCR);
++        i2c_wire(s, WIRE_STOP, 1);
++        return;
++    }
++    if (s->isr & (I2C_TC | I2C_TCR)) {
++        return;
++    }
++    if (s->left == 0) {
++        i2c_complete(s);
++        return;
++    }
++    if (s->cr2 & I2C_RD_WRN) {
++        if (!s->shift_full) {
++            i2c_wire(s, WIRE_RECEIVE, 9);
++        }
++    } else if (!(s->isr & I2C_TXE)) {
++        s->shift = s->txdr;
++        s->isr |= I2C_TXE;
++        s->left--;
++        s->isr |= s->left > 0 ? I2C_TXIS : 0;
++        i2c_wire(s, WIRE_SEND, 9);
++    } else {
++        s->isr |= I2C_TXIS;
++    }
++}
++
++static void i2c_refused(Stm32l4I2c *s)
++{
++    s->isr = (s->isr & ~I2C_TXIS) | I2C_NACKF;
++    s->left = 0;
++    i2c_wire(s, WIRE_STOP, 1);
++}
++
++static void i2c_let_go(Stm32l4I2c *s)
++{
++    if (s->addressed) {
++        i2c_end_transfer(s->bus);
++        s->addressed = false;
++    }
++}
++
++static void i2c_done(void *opaque)
++{
++    Stm32l4I2c *s = opaque;
++    const Wire wire = s->wire;
++    const bool reads = s->cr2 & I2C_RD_WRN;
++
++    s->wire = WIRE_NONE;
++    switch (wire) {
++    case WIRE_NONE:
++        break;
++    case WIRE_ADDRESS:
++        s->cr2 &= ~I2C_START;
++        s->left = extract32(s->cr2, 16, 8);
++        if (s->cr2 & I2C_ADD10) {
++            qemu_log_mask(LOG_UNIMP, "stm32l4 i2c%u: a 10-bit address\n", s->n + 1);
++        }
++        if (!i2c_wired(s) || i2c_start_transfer(s->bus, extract32(s->cr2, 1, 7), reads) != 0) {
++            i2c_let_go(s);
++            i2c_refused(s);
++            break;
++        }
++        s->addressed = true;
++        break;
++    case WIRE_SEND:
++        if (i2c_send(s->bus, s->shift) != 0) {
++            i2c_refused(s);
++        }
++        break;
++    case WIRE_RECEIVE:
++        s->shift = i2c_recv(s->bus);
++        s->left--;
++        if (s->left == 0 && !(s->cr2 & I2C_RELOAD)) {
++            i2c_nack(s->bus);
++        }
++        if (s->isr & I2C_RXNE) {
++            s->shift_full = true;
++        } else {
++            s->rxdr = s->shift;
++            s->isr |= I2C_RXNE;
++        }
++        break;
++    case WIRE_STOP:
++        i2c_let_go(s);
++        s->cr2 &= ~I2C_STOP;
++        s->isr = (s->isr & ~I2C_BUSY) | I2C_STOPF;
++        s->master = false;
++        break;
++    }
++    i2c_next(s);
++    i2c_update(s, false);
++}
++
++static bool i2c_clocked(const Stm32l4I2c *s)
++{
++    if (l4.rcc->apb1enr1 >> (21 + s->n) & 1) {
++        return true;
++    }
++    qemu_log_mask(LOG_GUEST_ERROR, "stm32l4 i2c%u: used with its clock off (RCC_APB1ENR1 bit %u)\n", s->n + 1,
++                  21 + s->n);
++    return false;
++}
++
++/* PE cleared: the lines let go and the flags as after a reset (39.4.6). */
++static void i2c_off(Stm32l4I2c *s)
++{
++    timer_del(s->timer);
++    i2c_let_go(s);
++    s->wire = WIRE_NONE;
++    s->master = s->shift_full = false;
++    s->left = 0;
++    s->isr = I2C_TXE;
++    s->cr2 &= ~(I2C_START | I2C_STOP | I2C_NACKBIT);
++}
++
++static uint64_t i2c_read(void *opaque, hwaddr at, unsigned size)
++{
++    Stm32l4I2c *s = opaque;
++
++    if (!i2c_clocked(s)) {
++        return 0;
++    }
++    switch (at) {
++    case I2C_CR1:
++        return s->cr1;
++    case I2C_CR2:
++        return s->cr2;
++    case I2C_OAR1:
++        return s->oar1;
++    case I2C_OAR2:
++        return s->oar2;
++    case I2C_TIMINGR:
++        return s->timingr;
++    case I2C_TIMEOUTR:
++        return s->timeoutr;
++    case I2C_ISR:
++        return s->isr;
++    case I2C_RXDR: {
++        const uint8_t byte = s->rxdr;
++
++        if (s->shift_full) {
++            s->rxdr = s->shift;
++            s->shift_full = false;
++        } else {
++            s->isr &= ~I2C_RXNE;
++        }
++        i2c_next(s);
++        i2c_update(s, true);
++        return byte;
++    }
++    case I2C_TXDR:
++        return s->txdr;
++    default:
++        return 0;
++    }
++}
++
++static void i2c_write(void *opaque, hwaddr at, uint64_t value, unsigned size)
++{
++    Stm32l4I2c *s = opaque;
++
++    if (!i2c_clocked(s)) {
++        return;
++    }
++    switch (at) {
++    case I2C_CR1:
++        if ((s->cr1 & I2C_PE) && !(value & I2C_PE)) {
++            i2c_off(s);
++        }
++        s->cr1 = value & 0x00ffdfff;
++        break;
++    case I2C_CR2:
++        /* START and STOP are set, and cleared by the block alone. */
++        s->cr2 = (value & 0x07ffffff) | (s->cr2 & (I2C_START | I2C_STOP));
++        if (!(s->cr1 & I2C_PE)) {
++            s->cr2 &= ~(I2C_START | I2C_STOP);
++        }
++        if ((s->isr & I2C_TCR) && extract32(value, 16, 8) != 0) {
++            s->isr &= ~I2C_TCR;
++            s->left = extract32(value, 16, 8);
++        }
++        break;
++    case I2C_OAR1:
++        s->oar1 = value & 0x87ff;
++        if (value & BIT(15)) {
++            qemu_log_mask(LOG_UNIMP, "stm32l4 i2c%u: slave mode\n", s->n + 1);
++        }
++        break;
++    case I2C_OAR2:
++        s->oar2 = value & 0x87fe;
++        break;
++    case I2C_TIMINGR:
++        if (s->cr1 & I2C_PE) {
++            qemu_log_mask(LOG_GUEST_ERROR, "stm32l4 i2c%u: TIMINGR is written with PE set\n", s->n + 1);
++        }
++        s->timingr = value & 0xf0ffffff;
++        break;
++    case I2C_TIMEOUTR:
++        s->timeoutr = value;
++        break;
++    case I2C_ISR:
++        s->isr |= value & I2C_TXE;              /* which flushes TXDR */
++        break;
++    case I2C_ICR:
++        s->isr &= ~(value & I2C_CLEARED);
++        break;
++    case I2C_TXDR:
++        s->txdr = value;
++        s->isr &= ~(I2C_TXE | I2C_TXIS);
++        break;
++    }
++    i2c_next(s);
++    i2c_update(s, true);
++}
++
++static const MemoryRegionOps i2c_ops = {
++    .read = i2c_read, .write = i2c_write, .endianness = DEVICE_LITTLE_ENDIAN,
++    .impl = { .min_access_size = 4, .max_access_size = 4 },
++    .valid = { .min_access_size = 1, .max_access_size = 4 },
++};
++
++static void i2c_reset_hold(Object *obj, ResetType type)
++{
++    Stm32l4I2c *s = STM32L4_I2C(obj);
++
++    i2c_off(s);
++    s->cr1 = s->cr2 = s->oar1 = s->oar2 = s->timingr = s->timeoutr = 0;
++    qemu_set_irq(s->event, 0);
++    l4.request[REQ_I2C + 2 * s->n] = l4.request[REQ_I2C + 2 * s->n + 1] = false;
++}
++
++/* --- told outside, and made ----------------------------------------------------- */
++
++/* Pin `pin` of port `port` is at `level`: a part's select may be on it. */
++void stm32l4_bus_pin(unsigned port, unsigned pin, bool level)
++{
++    for (unsigned i = 0; i < ARRAY_SIZE(l4.spi); i++) {
++        if (l4.spi[i] != NULL) {
++            qemu_set_irq(l4.spi[i]->select[port * GPIO_NUM_PINS + pin], level);
++        }
++    }
++}
++
++static struct { Pad pin; unsigned read; } asked = { NO_PAD, 0 };
++
++/* "pulses" is written a pin's name, PB15, then read until it gives nothing:
++ * each string of levels an SPI sent there and not yet read, LEVEL:NS after
++ * each other, `+N` for N left out, and a bar at its end. One that may still
++ * go on is not told. */
++static void pulses_set(Object *obj, const char *value, Error **errp)
++{
++    char *end;
++    unsigned long pin = strlen(value) > 2 ? strtoul(value + 2, &end, 10) : 99;
++
++    if (pin >= GPIO_NUM_PINS || *end != '\0' || value[0] != 'P' || value[1] < 'A' || value[1] >= 'A' + NUM_GPIOS) {
++        error_setg(errp, "pulses is of a PIN, PA0 to PH15");
++        return;
++    }
++    asked.pin = (Pad) { value[1] - 'A', pin };
++    asked.read = 0;
++}
++
++static char *pulses_get(Object *obj, Error **errp)
++{
++    GString *text = g_string_new(NULL);
++
++    for (unsigned i = 0; i < ARRAY_SIZE(l4.spi); i++) {
++        Stm32l4Spi *s = l4.spi[i];
++
++        if (s->open != NULL && !s->busy && now_ns() - s->still > APART_NS) {
++            s->open = NULL;
++        }
++        for (GList *at = s->sent.head; at != NULL; at = at->next) {
++            Sent *sent = at->data;
++
++            if (sent == s->open || memcmp(&sent->pin, &asked.pin, sizeof(Pad)) != 0) {
++                continue;
++            }
++            if (s->dropped > 0) {
++                g_string_append_printf(text, "%u lost|", s->dropped);
++                s->dropped = 0;
++                return g_string_free(text, false);
++            }
++            while (asked.read < sent->pulses->len && text->len < 8000) {
++                const uint32_t pulse = g_array_index(sent->pulses, uint32_t, asked.read++);
++
++                g_string_append_printf(text, "%s%u:%u", asked.read > 1 ? " " : "", pulse >> 31,
++                                       (unsigned) (pulse & INT32_MAX));
++            }
++            if (asked.read == sent->pulses->len) {
++                if (sent->left_out) {
++                    g_string_append_printf(text, " +%u", sent->left_out);
++                }
++                g_string_append_c(text, '|');
++                asked.read = 0;
++                g_queue_delete_link(&s->sent, at);
++                sent_free(sent);
++            }
++            return g_string_free(text, false);
++        }
++    }
++    return g_string_free(text, false);
++}
++
++static void append_pad(GString *text, const char *line, const Pad *pads, int pad)
++{
++    if (pad < 0) {
++        g_string_append_printf(text, ", %s on no pin", line);
++    } else {
++        g_string_append_printf(text, ", %s on P%c%u", line, 'A' + pads[pad].port, pads[pad].pin);
++    }
++}
++
++/* "buses": a line for each SPI and I2C that is on, as the firmware set it. */
++static char *buses_get(Object *obj, Error **errp)
++{
++    GString *text = g_string_new(NULL);
++
++    for (unsigned i = 0; i < ARRAY_SIZE(l4.spi); i++) {
++        const Stm32l4Spi *s = l4.spi[i];
++
++        if (!(s->cr1 & CR1_SPE)) {
++            continue;
++        }
++        g_string_append_printf(text, "spi%u %s %" PRIu64 " Hz, mode %u, %u bits, %s first", i + 1,
++                               !(s->cr1 & CR1_MSTR) ? "slave" : spi_listens(s) ? "listens at" :
++                               s->cr1 & CR1_BIDIMODE ? "sends at" : "at", spi_hz(s), s->mode, spi_bits(s),
++                               s->cr1 & CR1_LSBFIRST ? "LSB" : "MSB");
++        append_pad(text, "SCK", spi_pads[i][SCK], spi_pad(s, SCK));
++        append_pad(text, "MISO", spi_pads[i][MISO], spi_pad(s, MISO));
++        append_pad(text, "MOSI", spi_pads[i][MOSI], spi_pad(s, MOSI));
++        g_string_append_printf(text, "; %" PRIu64 " frames, %" PRIu64 " lost|", s->frames, s->lost);
++    }
++    for (unsigned i = 0; i < ARRAY_SIZE(l4.i2c); i++) {
++        const Stm32l4I2c *s = l4.i2c[i];
++
++        if (s->cr1 & I2C_PE) {
++            g_string_append_printf(text, "i2c%u at %" PRId64 " Hz", i + 1,
++                                   (int64_t) (NANOSECONDS_PER_SECOND / i2c_scl_ns(s)));
++            append_pad(text, "SCL", i2c_pads[i][0], pad_of(i2c_pads[i][0], I2C_PADS, 4));
++            append_pad(text, "SDA", i2c_pads[i][1], pad_of(i2c_pads[i][1], I2C_PADS, 4));
++            g_string_append_c(text, '|');
++        }
++    }
++    return g_string_free(text, false);
++}
++
++static void dma_class_init(ObjectClass *klass, void *data)
++{
++    RESETTABLE_CLASS(klass)->phases.hold = dma_reset_hold;
++    DEVICE_CLASS(klass)->user_creatable = false;
++}
++
++static void spi_class_init(ObjectClass *klass, void *data)
++{
++    RESETTABLE_CLASS(klass)->phases.hold = spi_reset_hold;
++    DEVICE_CLASS(klass)->user_creatable = false;
++}
++
++static void i2c_class_init(ObjectClass *klass, void *data)
++{
++    RESETTABLE_CLASS(klass)->phases.hold = i2c_reset_hold;
++    DEVICE_CLASS(klass)->user_creatable = false;
++}
++
++void stm32l4_bus_create(Object *soc, MemoryRegion *system, Stm32l4x5GpioState *gpio, Stm32l4x5RccState *rcc,
++                        DeviceState *nvic)
++{
++    static const uint8_t dma_irq[2][DMA_CHANNELS] = { { 11, 12, 13, 14, 15, 16, 17 }, { 56, 57, 58, 59, 60, 68, 69 } };
++    static const struct { hwaddr base; uint8_t irq; } spi[3] = {
++        { 0x40013000, 35 }, { 0x40003800, 36 }, { 0x40003c00, 51 },
++    };
++    static const struct { hwaddr base; uint8_t event, error; } i2c[3] = {
++        { 0x40005400, 31, 32 }, { 0x40005800, 33, 34 }, { 0x40005c00, 72, 73 },
++    };
++
++    l4.gpio = gpio;
++    l4.rcc = rcc;
++    for (unsigned i = 0; i < 2; i++) {
++        DeviceState *dev = qdev_new(TYPE_STM32L4_DMA);
++        Stm32l4Dma *s = l4.dma[i] = STM32L4_DMA(dev);
++
++        s->n = i;
++        s->soon = timer_new_ns(QEMU_CLOCK_VIRTUAL, dma_run, s);
++        for (unsigned c = 0; c < DMA_CHANNELS; c++) {
++            s->irq[c] = qdev_get_gpio_in(nvic, dma_irq[i][c]);
++        }
++        memory_region_init_io(&s->mem, OBJECT(s), &dma_ops, s, "stm32l4.dma", 0x400);
++        memory_region_add_subregion(system, 0x40020000 + 0x400 * i, &s->mem);
++        object_property_add_child(soc, i ? "dma2" : "dma1", OBJECT(dev));
++        sysbus_realize_and_unref(SYS_BUS_DEVICE(dev), &error_fatal);
++    }
++    for (unsigned i = 0; i < 3; i++) {
++        DeviceState *dev = qdev_new(TYPE_STM32L4_SPI);
++        Stm32l4Spi *s = l4.spi[i] = STM32L4_SPI(dev);
++        g_autofree char *name = g_strdup_printf("spi%u", i + 1), *clock = g_strdup_printf("spi%u-out", i + 1);
++
++        s->n = i;
++        s->irq = qdev_get_gpio_in(nvic, spi[i].irq);
++        s->clock = qdev_init_clock_in(dev, "clock", NULL, NULL, 0);
++        clock_set_source(s->clock, qdev_get_clock_out(DEVICE(rcc), clock));
++        s->timer = timer_new_ns(QEMU_CLOCK_VIRTUAL, spi_tick, s);
++        s->bus = ssi_create_bus(dev, "ssi");
++        g_queue_init(&s->sent);
++        qdev_init_gpio_out_named(dev, s->select, "select", ARRAY_SIZE(s->select));
++        object_property_add_uint8_ptr(OBJECT(dev), "mode", &s->mode, OBJ_PROP_FLAG_READ);
++        memory_region_init_io(&s->mem, OBJECT(s), &spi_ops, s, "stm32l4.spi", 0x400);
++        memory_region_add_subregion(system, spi[i].base, &s->mem);
++        object_property_add_child(soc, name, OBJECT(dev));
++        sysbus_realize_and_unref(SYS_BUS_DEVICE(dev), &error_fatal);
++    }
++    for (unsigned i = 0; i < 3; i++) {
++        DeviceState *dev = qdev_new(TYPE_STM32L4_I2C);
++        Stm32l4I2c *s = l4.i2c[i] = STM32L4_I2C(dev);
++        g_autofree char *name = g_strdup_printf("i2c%u", i + 1), *clock = g_strdup_printf("i2c%u-out", i + 1);
++
++        s->n = i;
++        s->event = qdev_get_gpio_in(nvic, i2c[i].event);
++        s->error = qdev_get_gpio_in(nvic, i2c[i].error);
++        s->clock = qdev_init_clock_in(dev, "clock", NULL, NULL, 0);
++        clock_set_source(s->clock, qdev_get_clock_out(DEVICE(rcc), clock));
++        s->timer = timer_new_ns(QEMU_CLOCK_VIRTUAL, i2c_done, s);
++        s->bus = i2c_init_bus(dev, "i2c");
++        memory_region_init_io(&s->mem, OBJECT(s), &i2c_ops, s, "stm32l4.i2c", 0x400);
++        memory_region_add_subregion(system, i2c[i].base, &s->mem);
++        object_property_add_child(soc, name, OBJECT(dev));
++        sysbus_realize_and_unref(SYS_BUS_DEVICE(dev), &error_fatal);
++    }
++    object_property_add_str(soc, "pulses", pulses_get, pulses_set);
++    object_property_set_description(soc, "pulses", "PB15, then what an SPI's MOSI sent there, LEVEL:NS");
++    object_property_add_str(soc, "buses", buses_get, NULL);
++    object_property_set_description(soc, "buses", "each SPI and I2C that is on, its rate and its pins");
++}
++
++static const TypeInfo bus_info[] = {
++    { .name = TYPE_STM32L4_DMA, .parent = TYPE_SYS_BUS_DEVICE, .instance_size = sizeof(Stm32l4Dma),
++      .class_init = dma_class_init },
++    { .name = TYPE_STM32L4_SPI, .parent = TYPE_SYS_BUS_DEVICE, .instance_size = sizeof(Stm32l4Spi),
++      .class_init = spi_class_init },
++    { .name = TYPE_STM32L4_I2C, .parent = TYPE_SYS_BUS_DEVICE, .instance_size = sizeof(Stm32l4I2c),
++      .class_init = i2c_class_init },
++};
++
++DEFINE_TYPES(bus_info)
 diff --git a/hw/arm/stm32l4_io.c b/hw/arm/stm32l4_io.c
 new file mode 100644
-index 0000000..2cb61b6
+index 0000000..7ad02d4
 --- /dev/null
 +++ b/hw/arm/stm32l4_io.c
-@@ -0,0 +1,489 @@
+@@ -0,0 +1,490 @@
 +/*
 + * stm32l4_io.c -- see hw/arm/stm32_parts.h. The STM32L4x5's pins as the
 + * timers' encoder inputs (RM0351 31.3.17, 30.3.22 for TIM1), the pins driven
@@ -3890,6 +5224,7 @@ index 0000000..2cb61b6
 +    const unsigned port = g - s->gpio;
 +
 +    stm32l4_pwr_pin(port, pin, level);
++    stm32l4_bus_pin(port, pin, level);
 +    for (unsigned k = 0; k < ARRAY_SIZE(timer_pins); k++) {
 +        if (timer_pins[k].port == port && timer_pins[k].pin == pin && pin_on(s, k)) {
 +            stm32_timer_input(s->timer[timer_pins[k].timer], timer_pins[k].channel, level,
@@ -4279,7 +5614,7 @@ index 0000000..2cb61b6
 +
 +DEFINE_TYPES(io_info)
 diff --git a/hw/arm/stm32l4x5_soc.c b/hw/arm/stm32l4x5_soc.c
-index 16e3505..98681ca 100644
+index 16e3505..b8ec7a8 100644
 --- a/hw/arm/stm32l4x5_soc.c
 +++ b/hw/arm/stm32l4x5_soc.c
 @@ -28,12 +28,14 @@
@@ -4338,7 +5673,7 @@ index 16e3505..98681ca 100644
              sysbus_connect_irq(busdev, i,
                                 qdev_get_gpio_in(armv7m, exti_irq[i]));
          }
-@@ -359,16 +356,35 @@ static void stm32l4x5_soc_realize(DeviceState *dev_soc, Error **errp)
+@@ -359,27 +356,41 @@ static void stm32l4x5_soc_realize(DeviceState *dev_soc, Error **errp)
                                                     EXTI_LPUART1_IRQ));
  
      /* APB1 BUS */
@@ -4370,6 +5705,7 @@ index 16e3505..98681ca 100644
 +        stm32l4_io_create(OBJECT(dev_soc), system_memory, s->gpio, made, &s->rcc,
 +                          qdev_get_clock_out(DEVICE(&s->rcc), "adc-out"),
 +                          s->rcc.clock_muxes[RCC_CLOCK_MUX_HCLK].out, qdev_get_gpio_in(armv7m, 18));
++        stm32l4_bus_create(OBJECT(dev_soc), system_memory, s->gpio, &s->rcc, armv7m);
 +    }
      /* RESERVED:    0x40001800, 0x1000 */
 -    create_unimplemented_device("RTC",       0x40002800, 0x400);
@@ -4380,9 +5716,12 @@ index 16e3505..98681ca 100644
      create_unimplemented_device("WWDG",      0x40002C00, 0x400);
 -    create_unimplemented_device("IWDG",      0x40003000, 0x400);
      /* RESERVED:    0x40001800, 0x400 */
-     create_unimplemented_device("SPI2",      0x40003800, 0x400);
-     create_unimplemented_device("SPI3",      0x40003C00, 0x400);
-@@ -379,7 +395,6 @@ static void stm32l4x5_soc_realize(DeviceState *dev_soc, Error **errp)
+-    create_unimplemented_device("SPI2",      0x40003800, 0x400);
+-    create_unimplemented_device("SPI3",      0x40003C00, 0x400);
+     /* RESERVED:    0x40004000, 0x400 */
+-    create_unimplemented_device("I2C1",      0x40005400, 0x400);
+-    create_unimplemented_device("I2C2",      0x40005800, 0x400);
+-    create_unimplemented_device("I2C3",      0x40005C00, 0x400);
      /* RESERVED:    0x40006000, 0x400 */
      create_unimplemented_device("CAN1",      0x40006400, 0x400);
      /* RESERVED:    0x40006800, 0x400 */
@@ -4390,23 +5729,28 @@ index 16e3505..98681ca 100644
      create_unimplemented_device("DAC1",      0x40007400, 0x400);
      create_unimplemented_device("OPAMP",     0x40007800, 0x400);
      create_unimplemented_device("LPTIM1",    0x40007C00, 0x400);
-@@ -396,7 +411,6 @@ static void stm32l4x5_soc_realize(DeviceState *dev_soc, Error **errp)
+@@ -396,8 +407,6 @@ static void stm32l4x5_soc_realize(DeviceState *dev_soc, Error **errp)
      create_unimplemented_device("FIREWALL",  0x40011C00, 0x400);
      /* RESERVED:    0x40012000, 0x800 */
      create_unimplemented_device("SDMMC1",    0x40012800, 0x400);
 -    create_unimplemented_device("TIM1",      0x40012C00, 0x400);
-     create_unimplemented_device("SPI1",      0x40013000, 0x400);
+-    create_unimplemented_device("SPI1",      0x40013000, 0x400);
      create_unimplemented_device("TIM8",      0x40013400, 0x400);
      /* RESERVED:    0x40013C00, 0x400 */
-@@ -415,7 +429,6 @@ static void stm32l4x5_soc_realize(DeviceState *dev_soc, Error **errp)
-     create_unimplemented_device("DMA2",      0x40020400, 0x400);
+     create_unimplemented_device("TIM15",     0x40014000, 0x400);
+@@ -411,11 +420,8 @@ static void stm32l4x5_soc_realize(DeviceState *dev_soc, Error **errp)
+     /* RESERVED:    0x40016400, 0x9C00 */
+ 
+     /* AHB1 BUS */
+-    create_unimplemented_device("DMA1",      0x40020000, 0x400);
+-    create_unimplemented_device("DMA2",      0x40020400, 0x400);
      /* RESERVED:    0x40020800, 0x800 */
      /* RESERVED:    0x40021400, 0xC00 */
 -    create_unimplemented_device("FLASH",     0x40022000, 0x400);
      /* RESERVED:    0x40022400, 0xC00 */
      create_unimplemented_device("CRC",       0x40023000, 0x400);
      /* RESERVED:    0x40023400, 0x400 */
-@@ -425,8 +438,34 @@ static void stm32l4x5_soc_realize(DeviceState *dev_soc, Error **errp)
+@@ -425,8 +431,34 @@ static void stm32l4x5_soc_realize(DeviceState *dev_soc, Error **errp)
  
      /* AHB2 BUS */
      /* RESERVED:    0x48002000, 0x7FDBC00 */
@@ -9158,10 +10502,10 @@ index 0000000..e76982a
 +type_init(esp_i2c_v2_register_types)
 diff --git a/hw/i2c/esp_parts.c b/hw/i2c/esp_parts.c
 new file mode 100644
-index 0000000..f748f38
+index 0000000..71c3166
 --- /dev/null
 +++ b/hw/i2c/esp_parts.c
-@@ -0,0 +1,621 @@
+@@ -0,0 +1,695 @@
 +/*
 + * esp_parts.c -- what a board has on its I2C bus, for hull: two sensors, an
 + * SHT31 and a BME280, as their datasheets have them, and esp-parts, a device
@@ -9170,6 +10514,9 @@ index 0000000..f748f38
 + * -device looks for one, so the parts are named in one string,
 + *
 + *     -device esp-parts,id=parts,parts=NAME=TYPE:ADDRESS[:BUS][,,NAME=...]
++ *
++ * a part on an SPI bus having its select in ADDRESS's place, NAME=as5047p:PA2:spi1
++ * (an STM32L4x5's SPI1 to SPI3), and
 + *
 + * BUS i2c0, the first controller's, where none is said; i2c1, the second's
 + * (an STM32F1's I2C1 and I2C2 are i2c1 and i2c2, as ST numbers them);
@@ -9196,6 +10543,7 @@ index 0000000..f748f38
 +#include "hw/i2c/bitbang_i2c.h"
 +#include "hw/irq.h"
 +#include "hw/qdev-properties.h"
++#include "hw/ssi/ssi.h"
 +#include "sysemu/reset.h"
 +
 +/* --- the world a sensor is in ------------------------------------------------------- */
@@ -9557,6 +10905,8 @@ index 0000000..f748f38
 +    char *parts;
 +    PinBus pins[MAX_PIN_BUSES];
 +    unsigned pin_count;
++    unsigned selects[8];            /* the pins that select a part on SPI */
++    unsigned select_count;
 +};
 +
 +/* A controller's bus: the one whose path names `name`, i2c0 or i2c1; for
@@ -9565,6 +10915,7 @@ index 0000000..f748f38
 +    const char *name;
 +    I2CBus *found;
 +    I2CBus *any;
++    Object *ssi;
 +} BusSearch;
 +
 +static int find_bus(Object *obj, void *opaque)
@@ -9678,8 +11029,9 @@ index 0000000..f748f38
 +    if (strncmp(name, "gpio", 4) == 0) {
 +        return pin_bus(s, name, errp);
 +    }
-+    if (strcmp(name, "i2c0") != 0 && strcmp(name, "i2c1") != 0 && strcmp(name, "i2c2") != 0) {
-+        error_setg(errp, "a part's bus is i2c0, i2c1, i2c2 or gpioSDA-SCL, and this is %s", name);
++    if (strcmp(name, "i2c0") != 0 && strcmp(name, "i2c1") != 0 && strcmp(name, "i2c2") != 0 &&
++        strcmp(name, "i2c3") != 0) {
++        error_setg(errp, "a part's bus is i2c0 to i2c3 or gpioSDA-SCL, and this is %s", name);
 +        return NULL;
 +    }
 +    object_child_foreach_recursive(object_get_root(), find_bus, &search);
@@ -9690,6 +11042,66 @@ index 0000000..f748f38
 +        error_setg(errp, "this machine has no I2C bus %s to put parts on", name);
 +    }
 +    return search.found;
++}
++
++static int find_ssi(Object *obj, void *opaque)
++{
++    BusSearch *search = opaque;
++
++    if (object_dynamic_cast(obj, "SSI")) {
++        g_autofree char *path = object_get_canonical_path(obj);
++
++        if (strstr(path, search->name) != NULL) {
++            search->ssi = obj;
++        }
++    }
++    return 0;
++}
++
++/* A part on an SPI bus, selected by a pin of the chip, PA2, whose level its
++ * controller has out as "select", sixteen to a port. The line is high until the
++ * chip drives it, as a board's pull-up has it. */
++static bool spi_part(EspPartsState *s, char **words, Error **errp)
++{
++    BusSearch search = { .name = words[3] };
++    const char *pin = words[2];
++    unsigned number;
++    DeviceState *made, *controller;
++
++    object_child_foreach_recursive(object_get_root(), find_ssi, &search);
++    if (search.ssi == NULL) {
++        error_setg(errp, "this machine has no SPI bus %s to put parts on", words[3]);
++        return false;
++    }
++    if (pin[0] != 'P' || pin[1] < 'A' || pin[1] > 'H' || qemu_strtoui(pin + 2, NULL, 10, &number) < 0 || number > 15) {
++        error_setg(errp, "a part on SPI is selected by a pin, PA0 to PH15, and this is %s", pin);
++        return false;
++    }
++    if (!object_class_dynamic_cast(object_class_by_name(words[1]), TYPE_SSI_PERIPHERAL)) {
++        error_setg(errp, "no SPI part is called %s", words[1]);
++        return false;
++    }
++    number += 16 * (pin[1] - 'A');
++    controller = BUS(search.ssi)->parent;
++    for (unsigned i = 0; i < s->select_count; i++) {
++        if (s->selects[i] == number) {
++            error_setg(errp, "two parts are selected by %s", pin);
++            return false;
++        }
++    }
++    if (s->select_count == ARRAY_SIZE(s->selects)) {
++        error_setg(errp, "eight parts on SPI at most");
++        return false;
++    }
++    s->selects[s->select_count++] = number;
++    made = qdev_new(words[1]);
++    object_property_add_child(OBJECT(s), words[0], OBJECT(made));
++    if (!ssi_realize_and_unref(made, (SSIBus *) search.ssi, errp)) {
++        return false;
++    }
++    qdev_connect_gpio_out_named(controller, "select", number, qdev_get_gpio_in_named(made, SSI_GPIO_CS, 0));
++    qemu_set_irq(qdev_get_gpio_in_named(made, SSI_GPIO_CS, 0), 1);
++    return true;
 +}
 +
 +/* A TMP105 at the room's 21 degrees after each reset, which qemu's puts at 0,
@@ -9727,6 +11139,12 @@ index 0000000..f748f38
 +        unsigned address;
 +        DeviceState *made;
 +
++        if (g_strv_length(words) == 4 && strncmp(words[3], "spi", 3) == 0) {
++            if (!spi_part(s, words, errp)) {
++                return;
++            }
++            continue;
++        }
 +        if ((g_strv_length(words) != 3 && g_strv_length(words) != 4) ||
 +            qemu_strtoui(words[2], NULL, 0, &address) < 0 || address > 0x7f) {
 +            error_setg(errp, "a part is NAME=TYPE:ADDRESS[:BUS], and this is %s", *part);
@@ -9784,23 +11202,668 @@ index 0000000..f748f38
 +
 +DEFINE_TYPES(esp_parts_types)
 diff --git a/hw/i2c/meson.build b/hw/i2c/meson.build
-index e72dca0..3d8a597 100644
+index e72dca0..b16230c 100644
 --- a/hw/i2c/meson.build
 +++ b/hw/i2c/meson.build
-@@ -15,8 +15,11 @@ i2c_ss.add(when: 'CONFIG_SMBUS_EEPROM', if_true: files('smbus_eeprom.c'))
+@@ -15,8 +15,12 @@ i2c_ss.add(when: 'CONFIG_SMBUS_EEPROM', if_true: files('smbus_eeprom.c'))
  i2c_ss.add(when: 'CONFIG_ARM_SBCON_I2C', if_true: files('arm_sbcon_i2c.c'))
  i2c_ss.add(when: 'CONFIG_OMAP', if_true: files('omap_i2c.c'))
  i2c_ss.add(when: 'CONFIG_PPC4XX', if_true: files('ppc4xx_i2c.c'))
 -i2c_ss.add(when: 'CONFIG_XTENSA_ESP32', if_true: files('esp32_i2c.c'))
 -i2c_ss.add(when: 'CONFIG_XTENSA_ESP32S3', if_true: files('esp32_i2c.c'))
-+i2c_ss.add(when: 'CONFIG_XTENSA_ESP32', if_true: files('esp32_i2c.c', 'esp_parts.c'))
++i2c_ss.add(when: 'CONFIG_XTENSA_ESP32', if_true: files('esp32_i2c.c', 'esp_parts.c', 'motion_parts.c'))
 +i2c_ss.add(when: 'CONFIG_XTENSA_ESP32S3', if_true: files('esp32_i2c.c', 'esp_i2c_v2.c'))
-+i2c_ss.add(when: 'CONFIG_RISCV_ESP32C3', if_true: files('esp_i2c_v2.c', 'esp_parts.c'))
-+i2c_ss.add(when: 'CONFIG_STM32F100_SOC', if_true: files('esp_parts.c'))
++i2c_ss.add(when: 'CONFIG_RISCV_ESP32C3', if_true: files('esp_i2c_v2.c', 'esp_parts.c', 'motion_parts.c'))
++i2c_ss.add(when: 'CONFIG_STM32F100_SOC', if_true: files('esp_parts.c', 'motion_parts.c'))
++i2c_ss.add(when: 'CONFIG_STM32L4X5_SOC', if_true: files('esp_parts.c', 'motion_parts.c'))
 +i2c_ss.add(when: 'CONFIG_RISCV_ESP32C6', if_true: files('esp_i2c_v2.c'))
  i2c_ss.add(when: 'CONFIG_PCA954X', if_true: files('i2c_mux_pca954x.c'))
  i2c_ss.add(when: 'CONFIG_PMBUS', if_true: files('pmbus_device.c'))
  i2c_ss.add(when: 'CONFIG_BCM2835_I2C', if_true: files('bcm2835_i2c.c'))
+diff --git a/hw/i2c/motion_parts.c b/hw/i2c/motion_parts.c
+new file mode 100644
+index 0000000..6ed10a7
+--- /dev/null
++++ b/hw/i2c/motion_parts.c
+@@ -0,0 +1,638 @@
++/*
++ * motion_parts.c -- the sensors of a knob, a platter and a pedal, for hull's
++ * esp-parts (hw/i2c/esp_parts.c), by their datasheets' registers:
++ *
++ *   as5600   ams AS5600 (v1-06), a magnet's angle in 12 bits, on I2C at 0x36:
++ *            the angle by ZPOS, MPOS and MANG, STATUS, AGC, MAGNITUDE. Not
++ *            its OUT pin, its filters' delay, or BURN, which is logged and
++ *            burns nothing.
++ *   as5047p  ams AS5047P (v2-00), 14 bits, on SPI in mode 1 below 10 MHz:
++ *            frames of 16 bits with parity, the answer in the frame after,
++ *            EF and ERRFL, the zero position and the direction. Not ABI, UVW
++ *            and PWM, nor PROG, which burns nothing.
++ *   ldc1614  TI LDC1612/LDC1614 (SNOSCY9A), coils' frequencies in 28 bits, on
++ *            I2C at 0x2a: the scan at its own time by RCOUNT, SETTLECOUNT and
++ *            the dividers, STATUS, a coil that does not swing as a watchdog
++ *            time-out. Not INTB, nor the amplitude's errors.
++ *
++ * The world each is in: `angle` in thousandths of a degree, `speed` in
++ * thousandths of a turn a minute, by which the angle goes on, `magnet` in
++ * thousandths of a per cent of a field that is right; `coil0` to `coil3` in
++ * thousandths of a Hz.
++ *
++ * This code is licensed under the GPL version 2 or later, as QEMU's is.
++ */
++#include "qemu/osdep.h"
++#include <math.h>
++#include "qemu/bitops.h"
++#include "qemu/bswap.h"
++#include "qemu/host-utils.h"
++#include "qemu/log.h"
++#include "qemu/module.h"
++#include "qemu/timer.h"
++#include "qapi/error.h"
++#include "qapi/visitor.h"
++#include "hw/i2c/i2c.h"
++#include "hw/ssi/ssi.h"
++
++#define TYPE_AS5600 "as5600"
++#define TYPE_AS5047P "as5047p"
++#define TYPE_LDC1614 "ldc1614"
++OBJECT_DECLARE_SIMPLE_TYPE(As5600State, AS5600)
++OBJECT_DECLARE_SIMPLE_TYPE(As5047pState, AS5047P)
++OBJECT_DECLARE_SIMPLE_TYPE(Ldc1614State, LDC1614)
++
++#define TURN 360000     /* thousandths of a degree */
++
++/* --- a magnet, and how it turns -------------------------------------------------- */
++
++typedef struct Magnet {
++    int64_t angle;      /* at `since` */
++    int64_t speed;
++    int64_t strength;
++    int64_t since;
++} Magnet;
++
++static int64_t magnet_angle(const Magnet *m)
++{
++    const double turned = (double) (qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) - m->since) * m->speed * 0.006 / 1e6;
++    int64_t angle = (m->angle + (int64_t) floor(fmod(turned, TURN))) % TURN;
++
++    return angle < 0 ? angle + TURN : angle;
++}
++
++/* In steps of `bits` a turn. */
++static unsigned magnet_steps(const Magnet *m, unsigned bits)
++{
++    return ((magnet_angle(m) << bits) + TURN / 2) / TURN & ((1u << bits) - 1);
++}
++
++static void magnet_get(Object *obj, Visitor *v, const char *name, void *opaque, Error **errp)
++{
++    Magnet *m = (Magnet *) ((char *) obj + (uintptr_t) opaque);
++    int64_t value = strcmp(name, "angle") == 0 ? magnet_angle(m) : strcmp(name, "speed") == 0 ? m->speed : m->strength;
++
++    visit_type_int(v, name, &value, errp);
++}
++
++static void magnet_set(Object *obj, Visitor *v, const char *name, void *opaque, Error **errp)
++{
++    Magnet *m = (Magnet *) ((char *) obj + (uintptr_t) opaque);
++    int64_t value;
++
++    if (!visit_type_int(v, name, &value, errp)) {
++        return;
++    }
++    m->angle = magnet_angle(m);
++    m->since = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
++    if (strcmp(name, "angle") == 0) {
++        m->angle = (value % TURN + TURN) % TURN;
++    } else if (strcmp(name, "speed") == 0) {
++        m->speed = value;
++    } else {
++        m->strength = value;
++    }
++}
++
++static void magnet_properties(ObjectClass *class, size_t at)
++{
++    static const char *const names[] = { "angle", "speed", "magnet" };
++
++    for (unsigned i = 0; i < ARRAY_SIZE(names); i++) {
++        object_class_property_add(class, names[i], "int", magnet_get, magnet_set, NULL, (void *) (uintptr_t) at);
++    }
++}
++
++/* --- AS5600 ---------------------------------------------------------------------- */
++
++enum { AS_ZPOS = 0x01, AS_MPOS = 0x03, AS_MANG = 0x05, AS_CONF = 0x07, AS_STATUS = 0x0b, AS_RAW = 0x0c,
++       AS_ANGLE = 0x0e, AS_AGC = 0x1a, AS_MAGNITUDE = 0x1b, AS_BURN = 0xff };
++
++struct As5600State {
++    I2CSlave parent_obj;
++    Magnet magnet;
++    uint8_t regs[9];    /* ZMCO to CONF */
++    uint8_t at;
++    uint16_t latched;   /* the word whose high byte was read last */
++    bool pointed;
++};
++
++static uint16_t as5600_word(const As5600State *s, unsigned at)
++{
++    return lduw_be_p(s->regs + at) & 0x0fff;
++}
++
++/* ANGLE: the raw one from ZPOS on, stretched so that MPOS, or MANG after
++ * ZPOS, is a whole turn's; outside the range, the end that is nearer. */
++static unsigned as5600_scaled(const As5600State *s, unsigned raw)
++{
++    const unsigned zero = as5600_word(s, AS_ZPOS), stop = as5600_word(s, AS_MPOS), span = as5600_word(s, AS_MANG);
++    const unsigned range = span ? span : stop ? (stop - zero) & 0xfff : 0, from = (raw - zero) & 0xfff;
++
++    if (range == 0) {
++        return from;
++    }
++    if (from >= range) {
++        return from - range < (4096 - range) / 2 ? 0xfff : 0;
++    }
++    return from * 4096 / range;
++}
++
++/* The gain a field of that strength needs, 0 to 128 at 3.3 V. */
++static unsigned as5600_gain(const As5600State *s)
++{
++    return s->magnet.strength <= 0 ? 128 : MIN(64 * 100000 / s->magnet.strength, 128);
++}
++
++static uint8_t as5600_byte(As5600State *s, unsigned at)
++{
++    const unsigned raw = s->magnet.strength > 0 ? magnet_steps(&s->magnet, 12) : 0;
++
++    switch (at) {
++    case 0 ... AS_CONF + 1:
++        return s->regs[at];
++    case AS_STATUS:
++        return (s->magnet.strength > 0 ? 0x20 : 0) | (s->magnet.strength < 50000 ? 0x10 : 0) |
++               (s->magnet.strength > 200000 ? 0x08 : 0);
++    case AS_RAW:
++        s->latched = raw;
++        return raw >> 8;
++    case AS_ANGLE:
++        s->latched = as5600_scaled(s, raw);
++        return s->latched >> 8;
++    case AS_MAGNITUDE:
++        s->latched = MIN(MAX(s->magnet.strength, 0) * as5600_gain(s) * 1800 / (64 * 100000), 0xfff);
++        return s->latched >> 8;
++    case AS_RAW + 1:
++    case AS_ANGLE + 1:
++    case AS_MAGNITUDE + 1:
++        return s->latched;
++    case AS_AGC:
++        return as5600_gain(s);
++    default:
++        return 0;
++    }
++}
++
++static int as5600_event(I2CSlave *i2c, enum i2c_event event)
++{
++    if (event == I2C_START_SEND) {
++        AS5600(i2c)->pointed = false;
++    }
++    return 0;
++}
++
++static int as5600_send(I2CSlave *i2c, uint8_t byte)
++{
++    As5600State *s = AS5600(i2c);
++
++    if (!s->pointed) {
++        s->at = byte;
++        s->pointed = true;
++        return 0;
++    }
++    if (s->at >= AS_ZPOS && s->at < sizeof(s->regs)) {
++        s->regs[s->at] = s->at & 1 ? byte & (s->at == AS_CONF ? 0x3f : 0x0f) : byte;
++    } else {
++        qemu_log_mask(s->at == AS_BURN ? LOG_UNIMP : LOG_GUEST_ERROR, "as5600: register 0x%02x is written 0x%02x: %s\n",
++                      s->at, byte, s->at == AS_BURN ? "nothing is burnt" : "it holds nothing written");
++    }
++    s->at++;
++    return 0;
++}
++
++static uint8_t as5600_recv(I2CSlave *i2c)
++{
++    As5600State *s = AS5600(i2c);
++    const uint8_t byte = as5600_byte(s, s->at);
++
++    /* A word's two bytes over and over, for one that polls without the
++     * pointer: past its low byte it goes back to the high one. */
++    if (s->at == AS_RAW + 1 || s->at == AS_ANGLE + 1 || s->at == AS_MAGNITUDE + 1) {
++        s->at--;
++    } else {
++        s->at++;
++    }
++    return byte;
++}
++
++static void as5600_init(Object *obj)
++{
++    AS5600(obj)->magnet.strength = 100000;
++}
++
++static void as5600_class_init(ObjectClass *class, void *data)
++{
++    I2CSlaveClass *k = I2C_SLAVE_CLASS(class);
++
++    k->event = as5600_event;
++    k->send = as5600_send;
++    k->recv = as5600_recv;
++    DEVICE_CLASS(class)->desc = "ams AS5600, a magnet's angle";
++    magnet_properties(class, offsetof(As5600State, magnet));
++}
++
++/* --- AS5047P --------------------------------------------------------------------- */
++
++enum { AP_ERRFL = 0x0001, AP_PROG = 0x0003, AP_ZPOSM = 0x0016, AP_ZPOSL = 0x0017, AP_SETTINGS1 = 0x0018,
++       AP_SETTINGS2 = 0x0019, AP_DIAAGC = 0x3ffc, AP_MAG = 0x3ffd, AP_ANGLEUNC = 0x3ffe, AP_ANGLECOM = 0x3fff };
++enum { FRERR = 1, INVCOMM = 2, PARERR = 4 };
++
++struct As5047pState {
++    SSIPeripheral parent_obj;
++    Magnet magnet;
++    uint16_t held[4];   /* ZPOSM to SETTINGS2 */
++    uint16_t in, out;
++    unsigned bytes;     /* of this frame */
++    int writes;         /* the register the next frame writes, or -1 */
++    uint8_t errors;
++    bool said_mode;
++};
++
++static uint16_t with_parity(uint16_t word)
++{
++    word &= 0x7fff;
++    return word | (ctpop16(word) & 1) << 15;
++}
++
++/* A register's 14 bits, or -1 for none there. */
++static int as5047p_register(As5047pState *s, unsigned at)
++{
++    const int64_t strength = MAX(s->magnet.strength, 0);
++    const unsigned gain = strength == 0 ? 255 : MIN(128 * 100000 / strength, 255);
++
++    switch (at) {
++    case 0x0000:                    /* NOP */
++    case AP_PROG:
++        return 0;
++    case AP_ERRFL: {
++        const unsigned errors = s->errors;
++
++        s->errors = 0;
++        return errors;
++    }
++    case AP_ZPOSM ... AP_SETTINGS2:
++        return s->held[at - AP_ZPOSM];
++    case AP_DIAAGC:
++        return 0x100 | gain | (gain == 255 ? 0x800 : 0) | (gain < 40 ? 0x400 : 0);
++    case AP_MAG:
++        return MIN(strength * gain * 5000 / (128 * 100000), 0x3fff);
++    case AP_ANGLEUNC:
++    case AP_ANGLECOM: {
++        const unsigned zero = (s->held[0] & 0xff) << 6 | (s->held[1] & 0x3f);
++        const unsigned angle = magnet_steps(&s->magnet, 14) - zero;
++
++        return (s->held[2] & 4 ? -angle : angle) & 0x3fff;       /* SETTINGS1.DIR */
++    }
++    default:
++        return -1;
++    }
++}
++
++/* The frame's end: the command in it answered in the next. */
++static void as5047p_command(As5047pState *s)
++{
++    const uint16_t in = s->in;
++    const unsigned at = in & 0x3fff;
++    int answer = 0;
++
++    if (s->bytes != 2) {
++        s->errors |= FRERR;
++        s->writes = -1;
++    } else if (ctpop16(in) & 1) {
++        s->errors |= PARERR;
++        s->writes = -1;
++    } else if (s->writes >= 0) {
++        /* The data of a write: what the register held comes back. */
++        s->held[s->writes] = in & 0xff;
++        answer = s->held[s->writes];
++        s->writes = -1;
++    } else if (in & 0x4000) {
++        answer = as5047p_register(s, at);
++    } else if (at >= AP_ZPOSM && at <= AP_SETTINGS2) {
++        s->writes = at - AP_ZPOSM;
++        answer = s->held[s->writes];
++    } else if (at == AP_PROG) {
++        qemu_log_mask(LOG_UNIMP, "as5047p: PROG is written: nothing is burnt\n");
++    } else if (at != 0) {
++        answer = -1;
++    }
++    if (answer < 0) {
++        s->errors |= INVCOMM;
++        answer = 0;
++    }
++    /* EF while an error stands, which reading ERRFL has just taken. */
++    s->out = with_parity(answer | (s->errors ? 0x4000 : 0));
++}
++
++static int as5047p_set_cs(SSIPeripheral *ss, bool high)
++{
++    As5047pState *s = AS5047P(ss);
++
++    if (high && s->bytes > 0) {
++        as5047p_command(s);
++    }
++    s->bytes = 0;
++    s->in = 0;
++    return 0;
++}
++
++static uint32_t as5047p_transfer(SSIPeripheral *ss, uint32_t value)
++{
++    As5047pState *s = AS5047P(ss);
++    const uint64_t mode = object_property_get_uint(OBJECT(qdev_get_parent_bus(DEVICE(ss))->parent), "mode", NULL);
++    uint8_t byte = s->bytes < 2 ? s->out >> (8 - 8 * s->bytes) : 0;
++
++    /* Read on the clock's other edge, each bit is the one before it. */
++    if (mode != 1) {
++        if (!s->said_mode) {
++            s->said_mode = true;
++            qemu_log_mask(LOG_GUEST_ERROR, "as5047p: read in SPI mode %u, and it speaks mode 1 (CPOL 0, CPHA 1): "
++                          "its bits come one late\n", (unsigned) mode);
++        }
++        byte = (s->bytes == 1 ? s->out >> 8 : 0) << 7 | byte >> 1;
++        value = value >> 1;
++    }
++    s->in = s->in << 8 | (value & 0xff);
++    s->bytes++;
++    return byte;
++}
++
++static void as5047p_realize(SSIPeripheral *ss, Error **errp)
++{
++    AS5047P(ss)->writes = -1;
++}
++
++static void as5047p_init(Object *obj)
++{
++    AS5047P(obj)->magnet.strength = 100000;
++}
++
++static void as5047p_class_init(ObjectClass *class, void *data)
++{
++    SSIPeripheralClass *k = SSI_PERIPHERAL_CLASS(class);
++
++    k->realize = as5047p_realize;
++    k->transfer = as5047p_transfer;
++    k->set_cs = as5047p_set_cs;
++    k->cs_polarity = SSI_CS_LOW;
++    DEVICE_CLASS(class)->desc = "ams AS5047P, a magnet's angle";
++    magnet_properties(class, offsetof(As5047pState, magnet));
++}
++
++/* --- LDC1614 --------------------------------------------------------------------- */
++
++enum { LDC_RCOUNT = 0x08, LDC_OFFSET = 0x0c, LDC_SETTLECOUNT = 0x10, LDC_DIVIDERS = 0x14, LDC_STATUS = 0x18,
++       LDC_ERROR_CONFIG = 0x19, LDC_CONFIG = 0x1a, LDC_MUX = 0x1b, LDC_RESET = 0x1c, LDC_DRIVE = 0x1e,
++       LDC_MANUFACTURER = 0x7e, LDC_DEVICE = 0x7f };
++#define LDC_COILS 4
++#define LDC_SLEEP 0x2000
++#define LDC_INTERNAL 43000000       /* the oscillator's typical rate, and */
++#define LDC_CLKIN 40000000          /* what a module has on CLKIN */
++
++struct Ldc1614State {
++    I2CSlave parent_obj;
++    int64_t coil[LDC_COILS];
++    uint16_t regs[0x20 + 2];
++    uint8_t at;
++    unsigned got;
++    uint8_t high;
++    uint16_t word;
++    bool low;           /* the next byte read is the word's low one */
++    int64_t woken;
++    uint64_t scans;     /* taken note of since then */
++    uint8_t unread, data_errors[LDC_COILS];
++    uint32_t data[LDC_COILS];
++    uint16_t status;
++};
++
++static int64_t ldc_fref(const Ldc1614State *s, unsigned c)
++{
++    return (s->regs[LDC_CONFIG] & 0x0200 ? LDC_CLKIN : LDC_INTERNAL) / MAX(s->regs[LDC_DIVIDERS + c] & 0x3ff, 1);
++}
++
++/* The channels of the scan, and one's own time in it. */
++static void ldc_scan(const Ldc1614State *s, unsigned *first, unsigned *count)
++{
++    const bool scans = s->regs[LDC_MUX] & 0x8000;
++
++    *first = scans ? 0 : s->regs[LDC_CONFIG] >> 14;
++    *count = scans ? MIN((s->regs[LDC_MUX] >> 13 & 3) + 2, LDC_COILS) : 1;
++}
++
++static int64_t ldc_time(const Ldc1614State *s, unsigned c)
++{
++    const int64_t settles = s->regs[LDC_SETTLECOUNT + c] < 2 ? 32 : 16 * s->regs[LDC_SETTLECOUNT + c];
++
++    return (settles + 16 * s->regs[LDC_RCOUNT + c] + 9) * NANOSECONDS_PER_SECOND / ldc_fref(s, c) + 692;
++}
++
++static void ldc_convert(Ldc1614State *s, unsigned c)
++{
++    const unsigned divider = MAX(s->regs[LDC_DIVIDERS + c] >> 12, 1);
++    const double part = s->coil[c] / 1000.0 / divider / ldc_fref(s, c);
++    const int64_t data = (int64_t) (part * (1 << 28)) - ((int64_t) s->regs[LDC_OFFSET + c] << 12);
++    uint8_t errors = 0;
++
++    if (s->coil[c] <= 0) {
++        errors = 2;                                 /* the watchdog: no oscillation */
++        s->data[c] = 0;
++    } else if (data < 0) {
++        errors = 8;
++        s->data[c] = 0;
++    } else if (data > 0x0fffffff || part > 0.25) {
++        errors = data > 0x0fffffff ? 4 : 0;         /* above fREF/4 it does not count right */
++        s->data[c] = MIN(data, 0x0fffffff);
++        if (part > 0.25) {
++            qemu_log_mask(LOG_GUEST_ERROR, "ldc1614: coil %u at %.0f Hz is above a quarter of its reference "
++                          "%" PRId64 " Hz (CLOCK_DIVIDERS)\n", c, s->coil[c] / 1000.0, ldc_fref(s, c));
++        }
++    } else {
++        s->data[c] = data;
++    }
++    s->data_errors[c] = (s->regs[LDC_ERROR_CONFIG] >> 12 & errors) & 0xf;
++    if (errors & (s->regs[LDC_ERROR_CONFIG] >> 4 & 0xe)) {
++        s->status = (s->status & ~0xc000) | c << 14 | errors << 10;
++    }
++    s->unread |= 1 << c;
++}
++
++/* What it has converted by now: the last whole scan and what of the next. */
++static void ldc_catch_up(Ldc1614State *s)
++{
++    unsigned first, count;
++    int64_t whole = 0, since;
++    uint64_t done;
++
++    if (s->regs[LDC_CONFIG] & LDC_SLEEP) {
++        return;
++    }
++    ldc_scan(s, &first, &count);
++    for (unsigned i = 0; i < count; i++) {
++        whole += ldc_time(s, first + i);
++    }
++    since = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) - s->woken;
++    done = since < 0 ? 0 : since / whole;
++    if (done > s->scans) {
++        s->scans = done;
++        for (unsigned i = 0; i < count; i++) {
++            ldc_convert(s, first + i);
++        }
++        s->status |= 0x40;                          /* DRDY */
++    }
++}
++
++static void ldc_reset(Ldc1614State *s)
++{
++    memset(s->regs, 0, sizeof(s->regs));
++    for (unsigned c = 0; c < LDC_COILS; c++) {
++        s->regs[LDC_RCOUNT + c] = 0x0080;
++        s->data[c] = s->data_errors[c] = 0;
++    }
++    s->regs[LDC_CONFIG] = 0x2801;
++    s->regs[LDC_MUX] = 0x020f;
++    s->status = 0;
++    s->unread = 0;
++}
++
++static uint16_t ldc_read(Ldc1614State *s, unsigned at)
++{
++    ldc_catch_up(s);
++    if (at < 2 * LDC_COILS) {
++        const unsigned c = at / 2;
++
++        if (at & 1) {
++            return s->data[c];
++        }
++        s->unread &= ~(1 << c);
++        return s->data_errors[c] << 12 | s->data[c] >> 16;
++    }
++    switch (at) {
++    case LDC_STATUS: {
++        uint16_t status = s->status;
++
++        for (unsigned c = 0; c < LDC_COILS; c++) {
++            status |= (s->unread >> c & 1) << (3 - c);
++        }
++        s->status = 0;
++        return status;
++    }
++    case LDC_MANUFACTURER:
++        return 0x5449;
++    case LDC_DEVICE:
++        return 0x3055;
++    default:
++        return at < ARRAY_SIZE(s->regs) ? s->regs[at] : 0;
++    }
++}
++
++static void ldc_write(Ldc1614State *s, unsigned at, uint16_t value)
++{
++    const bool slept = s->regs[LDC_CONFIG] & LDC_SLEEP;
++
++    if (at == LDC_RESET && (value & 0x8000)) {
++        ldc_reset(s);
++        return;
++    }
++    if (at < LDC_RCOUNT || at == LDC_STATUS || at >= LDC_DRIVE + LDC_COILS) {
++        qemu_log_mask(LOG_GUEST_ERROR, "ldc1614: register 0x%02x is written, and is only read\n", at);
++        return;
++    }
++    if (!slept && at != LDC_CONFIG) {
++        qemu_log_mask(LOG_GUEST_ERROR, "ldc1614: register 0x%02x is written while it converts, and it is to be set "
++                      "asleep\n", at);
++    }
++    s->regs[at] = value;
++    if (at == LDC_CONFIG) {
++        if (value & LDC_SLEEP) {
++            s->status = 0;
++            s->unread = 0;
++            memset(s->data, 0, sizeof(s->data));
++            memset(s->data_errors, 0, sizeof(s->data_errors));
++        } else if (slept) {
++            s->scans = 0;
++            s->woken = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) + 16384 * NANOSECONDS_PER_SECOND / LDC_INTERNAL;
++        }
++    }
++}
++
++static int ldc_event(I2CSlave *i2c, enum i2c_event event)
++{
++    Ldc1614State *s = LDC1614(i2c);
++
++    s->got = 0;
++    s->low = false;
++    return 0;
++}
++
++static int ldc_send(I2CSlave *i2c, uint8_t byte)
++{
++    Ldc1614State *s = LDC1614(i2c);
++
++    if (s->got == 0) {
++        s->at = byte;
++    } else if (s->got == 1) {
++        s->high = byte;
++    } else if (s->got == 2) {
++        ldc_write(s, s->at, s->high << 8 | byte);
++    }
++    s->got = MIN(s->got + 1, 3);
++    return 0;
++}
++
++static uint8_t ldc_recv(I2CSlave *i2c)
++{
++    Ldc1614State *s = LDC1614(i2c);
++
++    if (!s->low) {
++        s->word = ldc_read(s, s->at);
++    }
++    s->low = !s->low;
++    return s->low ? s->word >> 8 : s->word;
++}
++
++static void coil_get(Object *obj, Visitor *v, const char *name, void *opaque, Error **errp)
++{
++    visit_type_int(v, name, &LDC1614(obj)->coil[(uintptr_t) opaque], errp);
++}
++
++static void coil_set(Object *obj, Visitor *v, const char *name, void *opaque, Error **errp)
++{
++    ldc_catch_up(LDC1614(obj));
++    visit_type_int(v, name, &LDC1614(obj)->coil[(uintptr_t) opaque], errp);
++}
++
++static void ldc_init(Object *obj)
++{
++    Ldc1614State *s = LDC1614(obj);
++
++    for (unsigned c = 0; c < LDC_COILS; c++) {
++        s->coil[c] = 3000000000;                    /* 3 MHz, a board's coil's */
++    }
++    ldc_reset(s);
++}
++
++static void ldc_class_init(ObjectClass *class, void *data)
++{
++    static const char *const coils[LDC_COILS] = { "coil0", "coil1", "coil2", "coil3" };
++    I2CSlaveClass *k = I2C_SLAVE_CLASS(class);
++
++    k->event = ldc_event;
++    k->send = ldc_send;
++    k->recv = ldc_recv;
++    DEVICE_CLASS(class)->desc = "TI LDC1614, coils' frequencies";
++    for (uintptr_t c = 0; c < LDC_COILS; c++) {
++        object_class_property_add(class, coils[c], "int", coil_get, coil_set, NULL, (void *) c);
++    }
++}
++
++static const TypeInfo motion_parts_types[] = {
++    { .name = TYPE_AS5600, .parent = TYPE_I2C_SLAVE, .instance_size = sizeof(As5600State),
++      .instance_init = as5600_init, .class_init = as5600_class_init },
++    { .name = TYPE_AS5047P, .parent = TYPE_SSI_PERIPHERAL, .instance_size = sizeof(As5047pState),
++      .instance_init = as5047p_init, .class_init = as5047p_class_init },
++    { .name = TYPE_LDC1614, .parent = TYPE_I2C_SLAVE, .instance_size = sizeof(Ldc1614State),
++      .instance_init = ldc_init, .class_init = ldc_class_init },
++};
++
++DEFINE_TYPES(motion_parts_types)
 diff --git a/hw/intc/armv7m_nvic.c b/hw/intc/armv7m_nvic.c
 index 98f3cf5..7d55161 100644
 --- a/hw/intc/armv7m_nvic.c
@@ -38970,10 +41033,10 @@ index 0000000..4a26eb3
 +void stm32_flash_create(MemoryRegion *system, uint32_t size, bool l4, qemu_irq irq, qemu_irq nmi);
 diff --git a/include/hw/arm/stm32_parts.h b/include/hw/arm/stm32_parts.h
 new file mode 100644
-index 0000000..20d1035
+index 0000000..1a3dc6a
 --- /dev/null
 +++ b/include/hw/arm/stm32_parts.h
-@@ -0,0 +1,79 @@
+@@ -0,0 +1,90 @@
 +/*
 + * stm32_parts.h -- what qemu's STM32F100 and STM32L4x5 leave out and a
 + * firmware waits for, for hull: the general and basic timers, the independent
@@ -39053,6 +41116,17 @@ index 0000000..20d1035
 +void stm32l4_io_create(Object *soc, MemoryRegion *system, struct Stm32l4x5GpioState *gpio,
 +                       DeviceState *const *timer, struct Stm32l4x5RccState *rcc, Clock *adc_clock,
 +                       Clock *hclk, qemu_irq irq);
++
++/* The L4's SPI1 to SPI3, I2C1 to I2C3 and DMA1 and DMA2
++ * (hw/arm/stm32l4_bus.c), children of `soc` as spi1, i2c1 and dma1, where
++ * esp-parts finds their buses: their clocks and enables `rcc`'s, their pads
++ * `gpio`'s, their interrupts `nvic`'s; on `soc` the properties "pulses" (what
++ * a MOSI sent) and "buses" (each that is on, its rate and pins). */
++void stm32l4_bus_create(Object *soc, MemoryRegion *system, struct Stm32l4x5GpioState *gpio,
++                        struct Stm32l4x5RccState *rcc, DeviceState *nvic);
++/* Pin `pin` of port `port` (A = 0) is at `level` now, a part's select maybe. */
++void stm32l4_bus_pin(unsigned port, unsigned pin, bool level);
++
 diff --git a/include/hw/block/flash_busy.h b/include/hw/block/flash_busy.h
 new file mode 100644
 index 0000000..86c9d4c
