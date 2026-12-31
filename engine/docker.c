@@ -2308,6 +2308,11 @@ static int upper_of(const hull_machine *m, const char *full, int added, char *co
  */
 static void write_upper(hull_machine *m, long *code)
 {
+	hull_json       doc;
+	hull_json_value whole;
+	hull_json_value list;
+	hull_json_value item;
+	const char     *bad = NULL;
 	char         path[160];
 	char         request[256];
 	char         head[4096];
@@ -2320,11 +2325,11 @@ static void write_upper(hull_machine *m, long *code)
 	size_t       kept_count = 0u;
 	size_t       gone_count = 0u;
 	unsigned     dropped = 0u;
+	unsigned     untold = 0u;
 	int          status = 0;
 	int          fd = -1;
 	size_t       n = 0u;
 	tar_in       t;
-	const char  *at;
 	char        *name = malloc(4096u);
 	char        *link = malloc(4096u);
 	uint8_t     *records = malloc(65536u);
@@ -2334,19 +2339,17 @@ static void write_upper(hull_machine *m, long *code)
 	for (unsigned i = 0u; docker_mounts[i] != NULL; i++)
 		mounts[mount_count++] = (char *)docker_mounts[i];
 	snprintf(path, sizeof path, "/containers/%s/json", m->id);
-	if (call("GET", path, NULL, &status, &answer) != 0 || status != 200) {
+	if (call("GET", path, NULL, &status, &answer) != 0 || status != 200 ||
+	    hull_json_open(&doc, answer, strlen(answer), &whole, &bad) != 0) {
 		snprintf(detail, sizeof detail, "the container's mounts could not be read");
 		goto said;
 	}
-	for (at = strstr(answer, "\"Destination\":\""); at != NULL && mount_count < 64u;
-	     at = strstr(at, "\"Destination\":\"")) {
-		size_t k = 0u;
-		char   found[4096];
+	for (int first = 1; hull_json_member(&doc, &whole, "Mounts", &list) && mount_count < 64u &&
+	     hull_json_element(&doc, &list, first, &item); first = 0) {
+		char found[4096];
 
-		for (at += 15; *at != '"' && *at != '\0' && k + 1u < sizeof found; at++)
-			found[k++] = *at;
-		found[k] = '\0';
-		if ((mounts[mount_count] = strdup(found)) != NULL)
+		if (hull_json_member_string(&doc, &item, "Destination", found, sizeof found) > 0 &&
+		    (mounts[mount_count] = strdup(found)) != NULL)
 			mount_count++;
 	}
 	free(answer);
@@ -2371,41 +2374,49 @@ static void write_upper(hull_machine *m, long *code)
 		         status != 0 ? "refused" : "not read, or too long");
 		goto said;
 	}
-	for (at = answer != NULL ? strstr(answer, "\"Path\":\"") : NULL; at != NULL;
-	     at = strstr(at, "\"Path\":\"")) {
-		char        found[4096];
-		size_t      k = 0u;
-		long        kind = -1;
-		const char *kind_at;
-		char     ***list;
-		size_t     *count;
+	if (hull_json_open(&doc, answer, strlen(answer), &whole, &bad) != 0) {
+		snprintf(detail, sizeof detail, "the daemon's list of changes is not JSON: %s", bad);
+		goto said;
+	}
+	for (int first = 1; hull_json_element(&doc, &whole, first, &item); first = 0) {
+		char            found[4096];
+		hull_json_value value;
+		long            k = -1;
+		long long       kind = -1;
+		char         ***paths;
+		size_t         *count;
 
-		for (at += 8; *at != '"' && *at != '\0' && k + 1u < sizeof found; at++) {
-			if (*at == '\\' && at[1] != '\0')
-				at++;
-			found[k++] = *at;
+		if (hull_json_member(&doc, &item, "Path", &value)) {
+			k = hull_json_string(&doc, &value, found, sizeof found);
+			/* A byte that is no UTF-8 the daemon writes as \ufffd, and a
+			 * U+FFFD of the name's own as itself: such a name it did not tell. */
+			for (size_t i = value.at; i + 6u <= value.end; i += doc.text[i] == '\\' ? 2u : 1u)
+				if (memcmp(doc.text + i, "\\ufffd", 6u) == 0)
+					k = -1;
 		}
-		found[k] = '\0';
-		kind_at = strstr(at, "\"Kind\":");
-		if (kind_at != NULL)
-			kind = strtol(kind_at + 7, NULL, 10);
-		list  = kind == 2 ? &gone : &kept;
+		if (k < 0) {
+			untold++;
+			continue;
+		}
+		if (hull_json_member(&doc, &item, "Kind", &value))
+			hull_json_integer(&doc, &value, &kind);
+		paths = kind == 2 ? &gone : &kept;
 		count = kind == 2 ? &gone_count : &kept_count;
 		/* An added one carries its kind as a NUL after its path. */
 		if ((*count & 1023u) == 0u) {
-			char **grown = realloc(*list, (*count + 1024u) * sizeof **list);
+			char **grown = realloc(*paths, (*count + 1024u) * sizeof **paths);
 
 			if (grown == NULL) {
 				snprintf(detail, sizeof detail, "out of memory");
 				goto said;
 			}
-			*list = grown;
+			*paths = grown;
 		}
-		if (((*list)[*count] = malloc(k + 2u)) != NULL) {
-			memcpy((*list)[*count], found, k + 1u);
-			(*list)[*count][k + 1u] = kind == 1 ? 'A' : 'C';
+		if (((*paths)[*count] = malloc((size_t)k + 2u)) != NULL) {
+			memcpy((*paths)[*count], found, (size_t)k + 1u);
+			(*paths)[*count][k + 1u] = kind == 1 ? 'A' : 'C';
 		}
-		if ((*list)[*count] == NULL) {
+		if ((*paths)[*count] == NULL) {
 			snprintf(detail, sizeof detail, "out of memory");
 			goto said;
 		}
@@ -2575,6 +2586,15 @@ static void write_upper(hull_machine *m, long *code)
 		int  length = snprintf(said, sizeof said,
 		                       "hull: upper: %u hard links or devices the machine made not kept\n",
 		                       dropped);
+
+		if (length > 0)
+			host->on_data(m->core, NULL, 2, (const uint8_t *)said, (size_t)length);
+	}
+	if (untold != 0u) {
+		char said[200];
+		int  length = snprintf(said, sizeof said, "hull: upper: %u changes not kept: their names "
+		                       "are not UTF-8, which docker does not tell, or past 4095 bytes\n",
+		                       untold);
 
 		if (length > 0)
 			host->on_data(m->core, NULL, 2, (const uint8_t *)said, (size_t)length);
