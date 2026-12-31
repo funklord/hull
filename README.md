@@ -162,6 +162,10 @@ them has:
   controller its firmware drives on that air, so a phone's or a gateway's
   side can be tested against the firmware as built: pairing, GATT, and
   walking away.
+- **What a board's pins put out.** `hull exec ID -- pin 5` says an ESP32's,
+  C3's, C6's or S3's level there, or its PWM's rate and duty, and `hull exec
+  ID -- pulses 4` each infrared frame or string of WS2812 colours its RMT
+  sent, level by level in nanoseconds with its carrier.
 - **802.15.4 and 6LoWPAN between machines.** `(wpan (air "house")
   (channel 15))` gives a vm `wpan0`, the radio under Thread and Zigbee,
   on that air: `ip link add link wpan0 name lowpan0 type lowpan` in the

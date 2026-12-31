@@ -8139,10 +8139,10 @@ index 5b778dd..8ac9fab 100644
          case GDMA_SUC_EOF_DESC_REG:     return s->suc_eof_desc_addr;
          case GDMA_ERR_EOF_DESC_REG:     return s->err_eof_desc_addr;
 diff --git a/hw/gpio/esp32_gpio.c b/hw/gpio/esp32_gpio.c
-index 5e25782..b630eda 100644
+index 5e25782..6bffd81 100644
 --- a/hw/gpio/esp32_gpio.c
 +++ b/hw/gpio/esp32_gpio.c
-@@ -19,26 +19,230 @@
+@@ -19,26 +19,304 @@
  #include "hw/qdev-properties.h"
  #include "hw/gpio/esp32_gpio.h"
  
@@ -8221,6 +8221,8 @@ index 5e25782..b630eda 100644
 +        return s->strap_mode;
 +    } else if (s->pin_off && addr >= s->pin_off && addr < s->pin_off + 4 * s->pins) {
 +        return s->pin_regs[(addr - s->pin_off) / 4];
++    } else if (s->out_sel_off && addr >= s->out_sel_off && addr < s->out_sel_off + 4 * s->pins) {
++        return s->out_sel[(addr - s->out_sel_off) / 4];
 +    } else if ((bank = esp32_gpio_bank(s, addr, s->out_off, BANK_APART)) >= 0) {
          r = s->gpio_out;
 -    } else if (s->enable_off && addr == s->enable_off) {
@@ -8250,7 +8252,8 @@ index 5e25782..b630eda 100644
 +{
 +    uint64_t level = (s->gpio_out & s->gpio_enable) | ~s->gpio_enable;
 +    uint64_t changed = level ^ s->out_seen;
-+
+ 
+-    return r;
 +    s->out_seen = level;
 +    for (int pin = 0; pin < s->pins; pin++) {
 +        if ((changed >> pin) & 1) {
@@ -8258,8 +8261,7 @@ index 5e25782..b630eda 100644
 +        }
 +    }
 +}
- 
--    return r;
++
 +/* A level interrupt's status held while its level is; the line to the
 + * interrupt matrix up while either CPU has a pin of its own set. */
 +static void esp32_gpio_update_irq(Esp32GpioState *s)
@@ -8342,6 +8344,76 @@ index 5e25782..b630eda 100644
 +    return g_string_free(text, false);
 +}
 +
++void esp32_gpio_signals(Esp32GpioState *s, unsigned first, unsigned count,
++                        char *(*said)(void *opaque, unsigned n, bool inverted), void *opaque)
++{
++    for (unsigned i = 0; i < ARRAY_SIZE(s->signals); i++) {
++        if (s->signals[i].count == 0) {
++            s->signals[i].first = first;
++            s->signals[i].count = count;
++            s->signals[i].said = said;
++            s->signals[i].opaque = opaque;
++            return;
++        }
++    }
++    g_assert_not_reached();
++}
++
++/* The signal a pin puts out, or -1 for the GPIO's own or none. Above the
++ * signal are the bits that invert it, that leave the pin's enable to
++ * GPIO_ENABLE, and that invert that. */
++static int esp32_gpio_signal(Esp32GpioState *s, unsigned pin)
++{
++    uint32_t sel = s->out_sel[pin];
++    unsigned signal = sel & ((1u << s->out_sel_bits) - 1);
++    bool by_gpio = (sel >> (s->out_sel_bits + 1)) & 1;
++
++    if (!s->out_sel_off || signal >= 1u << (s->out_sel_bits - 1) ||
++        (by_gpio && !((s->gpio_enable >> pin) & 1))) {
++        return -1;
++    }
++    return signal;
++}
++
++uint64_t esp32_gpio_pins_of(Esp32GpioState *s, unsigned signal, uint64_t *inverted)
++{
++    uint64_t pins = 0;
++
++    *inverted = 0;
++    for (unsigned pin = 0; pin < s->pins; pin++) {
++        if (esp32_gpio_signal(s, pin) == (int)signal) {
++            pins |= 1ull << pin;
++            *inverted |= (uint64_t)((s->out_sel[pin] >> s->out_sel_bits) & 1) << pin;
++        }
++    }
++    return pins;
++}
++
++/* What every pin is at, "0=1 5=pwm:1000.000:50.000": a level, or what the
++ * peripheral whose signal it puts out says. */
++static char *esp32_gpio_get_levels(Object *obj, Error **errp)
++{
++    Esp32GpioState *s = ESP32_GPIO(obj);
++    GString *text = g_string_new(NULL);
++    uint64_t levels = esp32_gpio_levels(s);
++
++    for (unsigned pin = 0; pin < s->pins; pin++) {
++        int signal = esp32_gpio_signal(s, pin);
++        g_autofree char *said = NULL;
++
++        for (unsigned i = 0; signal >= 0 && i < ARRAY_SIZE(s->signals); i++) {
++            unsigned n = (unsigned)signal - s->signals[i].first;
++
++            if ((unsigned)signal >= s->signals[i].first && n < s->signals[i].count) {
++                said = s->signals[i].said(s->signals[i].opaque, n, (s->out_sel[pin] >> s->out_sel_bits) & 1);
++            }
++        }
++        g_string_append_printf(text, "%s%u=%s", pin ? " " : "", pin,
++                               said ? said : (levels >> pin) & 1 ? "1" : "0");
++    }
++    return g_string_free(text, false);
++}
++
 +void esp32_gpio_riscv(Esp32GpioState *s)
 +{
 +    s->out_off = 0x04;
@@ -8359,6 +8431,8 @@ index 5e25782..b630eda 100644
 +    s->pin_off = 0x74;
 +    s->num_gpios = 31;
 +    s->iomux_first = 4;
++    s->out_sel_off = 0x554;
++    s->out_sel_bits = 8;
 +}
 +
 +static void esp32_gpio_in(void *opaque, int pin, int level)
@@ -8381,7 +8455,7 @@ index 5e25782..b630eda 100644
  }
  
  static void esp32_gpio_write(void *opaque, hwaddr addr,
-@@ -46,19 +250,15 @@ static void esp32_gpio_write(void *opaque, hwaddr addr,
+@@ -46,19 +324,17 @@ static void esp32_gpio_write(void *opaque, hwaddr addr,
  {
      Esp32GpioState *s = ESP32_GPIO(opaque);
  
@@ -8399,6 +8473,8 @@ index 5e25782..b630eda 100644
 -        s->gpio_enable &= ~(uint32_t)value;
 +    if (s->pin_off && addr >= s->pin_off && addr < s->pin_off + 4 * s->pins) {
 +        s->pin_regs[(addr - s->pin_off) / 4] = (uint32_t)value;
++    } else if (s->out_sel_off && addr >= s->out_sel_off && addr < s->out_sel_off + 4 * s->pins) {
++        s->out_sel[(addr - s->out_sel_off) / 4] = (uint32_t)value;
 +    } else if (!esp32_gpio_written(s, addr, value, &s->gpio_out, s->out_off, s->out_w1ts_off, s->out_w1tc_off) &&
 +               !esp32_gpio_written(s, addr, value, &s->gpio_enable, s->enable_off, s->enable_w1ts_off,
 +                                   s->enable_w1tc_off)) {
@@ -8409,7 +8485,7 @@ index 5e25782..b630eda 100644
  }
  
  static const MemoryRegionOps gpio_ops = {
-@@ -70,8 +270,8 @@ static const MemoryRegionOps gpio_ops = {
+@@ -70,8 +346,8 @@ static const MemoryRegionOps gpio_ops = {
  static uint64_t esp32_iomux_read(void *opaque, hwaddr addr, unsigned int size)
  {
      Esp32GpioState *s = ESP32_GPIO(opaque);
@@ -8420,7 +8496,7 @@ index 5e25782..b630eda 100644
          return s->iomux_regs[pin];
      }
      return 0;
-@@ -81,13 +281,13 @@ static void esp32_iomux_write(void *opaque, hwaddr addr,
+@@ -81,13 +357,13 @@ static void esp32_iomux_write(void *opaque, hwaddr addr,
                                uint64_t value, unsigned int size)
  {
      Esp32GpioState *s = ESP32_GPIO(opaque);
@@ -8438,7 +8514,19 @@ index 5e25782..b630eda 100644
          }
      }
  }
-@@ -124,6 +324,14 @@ static void esp32_gpio_init(Object *obj)
+@@ -100,6 +376,11 @@ static const MemoryRegionOps iomux_ops = {
+ 
+ static void esp32_gpio_reset_hold(Object *obj, ResetType type)
+ {
++    Esp32GpioState *s = ESP32_GPIO(obj);
++
++    for (int pin = 0; s->out_sel_bits && pin < ESP_GPIO_MAX_PINS; pin++) {
++        s->out_sel[pin] = 1u << (s->out_sel_bits - 1);
++    }
+ }
+ 
+ static void esp32_gpio_realize(DeviceState *dev, Error **errp)
+@@ -124,6 +405,15 @@ static void esp32_gpio_init(Object *obj)
      sysbus_init_mmio(sbd, &s->iomux);
  
      sysbus_init_irq(sbd, &s->irq);
@@ -8449,6 +8537,7 @@ index 5e25782..b630eda 100644
 +    qdev_init_gpio_out_named(DEVICE(obj), &s->in_changed, "in-changed", 1);
 +    object_property_add_str(obj, "drive", esp32_gpio_get_drive, esp32_gpio_set_drive);
 +    object_property_add_str(obj, "driven", esp32_gpio_get_driven, NULL);
++    object_property_add_str(obj, "levels", esp32_gpio_get_levels, NULL);
 +    s->pcpu_int_bit = 15;
  }
  
@@ -22787,7 +22876,7 @@ index 60eac17..1b960cb 100644
  
  static const TypeInfo esp32c6_modem_info = {
 diff --git a/hw/misc/esp32c6_pcr.c b/hw/misc/esp32c6_pcr.c
-index 68d452e..6a34d84 100644
+index 68d452e..c6bca0f 100644
 --- a/hw/misc/esp32c6_pcr.c
 +++ b/hw/misc/esp32c6_pcr.c
 @@ -30,6 +30,7 @@ REG32(PCR_SYSCLK_CONF,   0x110)
@@ -22817,7 +22906,7 @@ index 68d452e..6a34d84 100644
      case A_SYSCON_RND_DATA: {
          static bool init;
          if (!init) {
-@@ -68,27 +62,45 @@ static uint64_t esp32c6_pcr_read(void *opaque, hwaddr addr, unsigned int size)
+@@ -68,27 +62,47 @@ static uint64_t esp32c6_pcr_read(void *opaque, hwaddr addr, unsigned int size)
          return rand();
      }
  
@@ -22846,6 +22935,8 @@ index 68d452e..6a34d84 100644
 +    uint32_t r = 0;
 +
 +    memset(s->regs, 0, sizeof(s->regs));
++    s->regs[0x30 / 4] = 1u << 22 | 1u << 20 | 1u << 12; /* RMT_SCLK_CONF: on, from the 80 MHz, halved */
++    s->regs[0x38 / 4] = 1u << 22;                       /* LEDC_SCLK_CONF: on, from nothing yet */
 +    r = FIELD_DP32(r, PCR_MSPI_CLK_CONF, FAST_HS_DIV_NUM, PCR_MSPI_FAST_HS_DIV_DEFAULT);
 +    r = FIELD_DP32(r, PCR_MSPI_CLK_CONF, FAST_LS_DIV_NUM, PCR_MSPI_FAST_LS_DIV_DEFAULT);
 +    s->regs[A_PCR_MSPI_CLK_CONF / 4] = r;
@@ -22874,7 +22965,7 @@ index 68d452e..6a34d84 100644
  }
  
  static const MemoryRegionOps esp32c6_pcr_ops = {
-@@ -110,6 +122,7 @@ static void esp32c6_pcr_init(Object *obj)
+@@ -110,6 +124,7 @@ static void esp32c6_pcr_init(Object *obj)
  
  static void esp32c6_pcr_class_init(ObjectClass *klass, void *data)
  {
@@ -24770,6 +24861,1088 @@ index 0000000..431a6fc
 +}
 +
 +type_init(esp8266_wifi_register_types)
+diff --git a/hw/misc/esp_ledc.c b/hw/misc/esp_ledc.c
+new file mode 100644
+index 0000000..a2e90f9
+--- /dev/null
++++ b/hw/misc/esp_ledc.c
+@@ -0,0 +1,430 @@
++/*
++ * The LED PWM controller (LEDC) of the ESP32, C3, S3 and C6: four timers, a
++ * group of each speed on the ESP32, and six to sixteen channels that compare
++ * with them. The registers are ESP-IDF v5.3's ledc_reg.h for each chip.
++ *
++ * Nothing is made to toggle: a pin's rate and duty are worked out when they
++ * are asked for, as the counter, a fade under way and an overflow are.
++ *
++ * Not modelled: the count of overflows a channel can interrupt by (OVF_CNT),
++ * a fade's pause and resume on the C6, and the C6's events and tasks. A
++ * change takes effect at once, where the chip waits for the period's end.
++ *
++ * This program is free software; you can redistribute it and/or modify
++ * it under the terms of the GNU General Public License version 2 or
++ * (at your option) any later version.
++ */
++
++#include "qemu/osdep.h"
++#include <math.h>
++#include "qemu/log.h"
++#include "qemu/module.h"
++#include "qemu/timer.h"
++#include "qapi/error.h"
++#include "hw/irq.h"
++#include "hw/sysbus.h"
++#include "hw/misc/esp_ledc.h"
++
++#define CH_CONF0        0x00
++#define CH_HPOINT       0x04
++#define CH_DUTY         0x08
++#define CH_CONF1        0x0c
++#define CH_DUTY_R       0x10
++#define CH_SIZE         0x14
++
++#define CONF0_OUT       (1u << 2)
++#define CONF0_IDLE      (1u << 3)
++#define CONF0_PARA_UP   (1u << 4)
++#define CONF1_START     (1u << 31)
++
++#define GAMMA_AT        0x100   /* the C6's: WR, WR_ADDR, RD_ADDR, RD_DATA, 16 bytes a channel */
++#define GAMMA_CONF_AT   0x180
++
++static const EspLedcChip esp32 = {
++    .channels = 16, .timers = 8, .timer_at = 0x140, .int_at = 0x180, .conf_at = 0x190,
++    .signal = 71, .div_shift = 5, .duty_end = 8, .fast_hz = 8500000,
++};
++static const EspLedcChip esp32c3 = {
++    .channels = 6, .timers = 4, .timer_at = 0xa0, .int_at = 0xc0, .conf_at = 0xd0,
++    .signal = 45, .div_shift = 4, .duty_end = 4, .fast_hz = 17500000,
++};
++static const EspLedcChip esp32s3 = {
++    .channels = 8, .timers = 4, .timer_at = 0xa0, .int_at = 0xc0, .conf_at = 0xd0,
++    .signal = 73, .div_shift = 4, .duty_end = 4, .fast_hz = 17500000,
++};
++static const EspLedcChip esp32c6 = {
++    .channels = 6, .timers = 4, .timer_at = 0xa0, .int_at = 0xc0, .conf_at = 0x1f0,
++    .signal = 0, .div_shift = 5, .duty_end = 4, .fast_hz = 17500000,
++};
++
++/* The first four timers and eight channels of an ESP32 are its high-speed
++ * ones, whose registers are in force as they are written. */
++static bool high_speed_timer(EspLedcState *s, unsigned t)
++{
++    return s->chip->timers == 8 && t < 4;
++}
++
++static bool high_speed(EspLedcState *s, unsigned c)
++{
++    return s->chip->channels == 16 && c < 8;
++}
++
++static unsigned resolution(EspLedcState *s, unsigned t)
++{
++    return s->timers[t].conf & (s->chip->div_shift == 5 ? 0x1f : 0xf);
++}
++
++/* What the timer counts, a second: 0 where it has no clock or stands. */
++static double rate(EspLedcState *s, unsigned t)
++{
++    unsigned shift = s->chip->div_shift;
++    uint32_t conf = s->timers[t].conf;
++    unsigned div = (conf >> shift) & 0x3ffff;
++    bool tick = (conf >> (shift + 20)) & 1;
++    double hz;
++
++    if (s->chip == &esp32) {
++        hz = !tick ? 1e6 : t < 4 || (s->regs[s->chip->conf_at / 4] & 1) ? 80e6 : s->chip->fast_hz;
++    } else {
++        unsigned from = s->sclk != NULL ? (*s->sclk >> 20) & 3 : s->regs[s->chip->conf_at / 4] & 3;
++
++        if (s->sclk != NULL && !(*s->sclk & (1u << 22))) {
++            return 0;
++        }
++        hz = from == 1 ? 80e6 : from == 2 ? s->chip->fast_hz : from == 3 ? 40e6 : 0;
++    }
++    /* PAUSE, RST. */
++    if (div == 0 || resolution(s, t) == 0 || ((conf >> (shift + 18)) & 3)) {
++        return 0;
++    }
++    return hz * 256 / div;
++}
++
++static double counted(EspLedcState *s, unsigned t, int64_t now)
++{
++    return s->timers[t].count + (now - s->timers[t].since) * rate(s, t) / 1e9;
++}
++
++/* A period in ns, 0 where the timer stands. */
++static double period(EspLedcState *s, unsigned t)
++{
++    double hz = rate(s, t);
++
++    return hz > 0 ? (double)(1u << resolution(s, t)) * 1e9 / hz : 0;
++}
++
++static unsigned timer_of(EspLedcState *s, unsigned c)
++{
++    return (s->channels[c].conf0 & 3) + (s->chip->timers == 8 && c >= 8 ? 4 : 0);
++}
++
++/* A channel's duty in 16ths of a count at `now`, and when its fade ends: -1
++ * where it has none, or its timer stands. */
++static int32_t duty_at(EspLedcState *s, unsigned c, int64_t now, int64_t *ends)
++{
++    EspLedcChannel *ch = &s->channels[c];
++    double each = period(s, timer_of(s, c));
++    double at = ch->from;
++    int64_t duty = ch->duty;
++
++    *ends = -1;
++    if (!ch->fading || each <= 0) {
++        return ch->duty;
++    }
++    for (unsigned i = 0; i < ch->ranges; i++) {
++        uint32_t r = ch->range[i];
++        int64_t step = ((r >> 11) & 0x3ff) * ((r & 1) ? 16 : -16);
++        unsigned cycles = MAX((r >> 1) & 0x3ff, 1);
++        unsigned steps = (r >> 21) & 0x3ff;
++        double length = each * cycles;
++
++        if (now >= at && now < at + length * steps) {
++            duty += step * (int64_t)((now - at) / length);
++            steps = 0;
++            now = -1;
++        }
++        if (now >= 0) {
++            duty += step * steps;
++        }
++        at += length * ((r >> 21) & 0x3ff);
++    }
++    *ends = (int64_t)at + 1;
++    return (int32_t)(duty & 0x1ffffff);
++}
++
++/* What has happened by now goes into INT_RAW, and the timer to what happens
++ * next that somebody waits for. */
++static void update(EspLedcState *s)
++{
++    int64_t now = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
++    uint32_t enabled = s->regs[(s->chip->int_at + 8) / 4];
++    int64_t next = INT64_MAX;
++
++    for (unsigned c = 0; c < s->chip->channels; c++) {
++        EspLedcChannel *ch = &s->channels[c];
++        int64_t ends;
++        int32_t duty = duty_at(s, c, now, &ends);
++
++        if (!ch->fading || ends < 0) {
++            continue;
++        }
++        if (now >= ends) {
++            ch->duty = duty;
++            ch->fading = false;
++            s->regs[(c * CH_SIZE + CH_CONF1) / 4] &= ~CONF1_START;
++            s->raw |= 1u << (s->chip->duty_end + c);
++        } else {
++            next = MIN(next, ends);
++        }
++    }
++    for (unsigned t = 0; t < s->chip->timers; t++) {
++        EspLedcTimer *timer = &s->timers[t];
++        double each = period(s, t);
++        double full = each > 0 ? 1u << resolution(s, t) : 0;
++        int64_t wrap;
++
++        if (each <= 0 || (s->raw & (1u << t))) {
++            continue;
++        }
++        /* The first wrap after it was last cleared. */
++        wrap = timer->since + (int64_t)((floor(counted(s, t, timer->overflows_from) / full) + 1) * each -
++                                        timer->count / full * each) + 1;
++        if (now >= wrap) {
++            s->raw |= 1u << t;
++        } else if (enabled & (1u << t)) {
++            next = MIN(next, wrap);
++        }
++    }
++    qemu_set_irq(s->irq, (s->raw & enabled) != 0);
++    if (next != INT64_MAX) {
++        timer_mod(s->timer, next);
++    } else {
++        timer_del(s->timer);
++    }
++}
++
++static void expired(void *opaque)
++{
++    update(opaque);
++}
++
++/* The fade DUTY_START asks for, from the registers. */
++static void start_fade(EspLedcState *s, unsigned c)
++{
++    EspLedcChannel *ch = &s->channels[c];
++    uint32_t conf1 = s->regs[(c * CH_SIZE + CH_CONF1) / 4];
++
++    ch->pending = false;
++    ch->duty = s->regs[(c * CH_SIZE + CH_DUTY) / 4] & (s->chip->div_shift == 5 ? 0x1ffffff : 0x7ffff);
++    ch->from = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
++    ch->fading = true;
++    if (s->chip == &esp32c6) {
++        ch->ranges = MIN(s->regs[(GAMMA_CONF_AT + 4 * c) / 4] & 0x1f, ESP_LEDC_RANGES);
++        memcpy(ch->range, s->gamma[c], sizeof(ch->range));
++    } else {
++        /* Into the C6's order: up or down, cycles, scale, steps. */
++        ch->ranges = 1;
++        ch->range[0] = ((conf1 >> 30) & 1) | ((conf1 >> 10) & 0x3ff) << 1 | (conf1 & 0x3ff) << 11 |
++                       ((conf1 >> 20) & 0x3ff) << 21;
++    }
++}
++
++static uint64_t esp_ledc_read(void *opaque, hwaddr addr, unsigned size)
++{
++    EspLedcState *s = opaque;
++    const EspLedcChip *chip = s->chip;
++    int64_t now = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
++    int64_t ends;
++
++    update(s);
++    if (addr < chip->channels * CH_SIZE && addr % CH_SIZE == CH_DUTY_R) {
++        return duty_at(s, addr / CH_SIZE, now, &ends);
++    }
++    if (addr >= chip->timer_at && addr < chip->timer_at + 8 * chip->timers && (addr & 4)) {
++        unsigned t = (addr - chip->timer_at) / 8;
++        unsigned bits = resolution(s, t);
++
++        return bits ? (uint64_t)counted(s, t, now) & ((1u << bits) - 1) : 0;
++    }
++    if (addr == chip->int_at) {
++        return s->raw;
++    }
++    if (addr == chip->int_at + 4) {
++        return s->raw & s->regs[(chip->int_at + 8) / 4];
++    }
++    if (chip == &esp32c6 && addr >= GAMMA_AT && addr < GAMMA_AT + 16 * chip->channels && (addr & 0xf) == 0xc) {
++        return s->gamma[(addr - GAMMA_AT) / 16][s->regs[(addr - 4) / 4] & 0xf];
++    }
++    return addr / 4 < ARRAY_SIZE(s->regs) ? s->regs[addr / 4] : 0;
++}
++
++static void set_timer(EspLedcState *s, unsigned t, uint32_t conf)
++{
++    EspLedcTimer *timer = &s->timers[t];
++    int64_t now = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
++    double at = counted(s, t, now);
++    unsigned bits;
++
++    timer->conf = conf;
++    timer->since = now;
++    timer->overflows_from = now;
++    bits = resolution(s, t);
++    timer->count = (conf >> (s->chip->div_shift + 19)) & 1 || bits == 0 ? 0 : fmod(at, 1u << bits);
++}
++
++static void esp_ledc_write(void *opaque, hwaddr addr, uint64_t value, unsigned size)
++{
++    EspLedcState *s = opaque;
++    const EspLedcChip *chip = s->chip;
++    uint32_t v = value;
++
++    if (addr / 4 >= ARRAY_SIZE(s->regs)) {
++        return;
++    }
++    update(s);
++    s->regs[addr / 4] = v;
++    if (addr < chip->channels * CH_SIZE) {
++        unsigned c = addr / CH_SIZE;
++        EspLedcChannel *ch = &s->channels[c];
++        bool now = high_speed(s, c);
++
++        switch (addr % CH_SIZE) {
++        case CH_CONF0:
++            if (v & (1u << 15) && chip != &esp32) {
++                qemu_log_mask(LOG_UNIMP, "esp_ledc: channel %u's count of overflows is not modelled\n", c);
++            }
++            s->regs[addr / 4] &= ~CONF0_PARA_UP;
++            if (now || (v & CONF0_PARA_UP)) {
++                ch->conf0 = v & 0xf;
++                ch->hpoint = s->regs[(c * CH_SIZE + CH_HPOINT) / 4];
++            }
++            now = v & CONF0_PARA_UP;
++            break;
++        case CH_HPOINT:
++            if (now) {
++                ch->hpoint = v;
++            }
++            now = false;
++            break;
++        case CH_CONF1:
++            ch->pending = v & CONF1_START;
++            break;
++        default:
++            now = false;
++            break;
++        }
++        if (now && ch->pending) {
++            start_fade(s, c);
++        }
++    } else if (addr >= chip->timer_at && addr < chip->timer_at + 8 * chip->timers && !(addr & 4)) {
++        unsigned t = (addr - chip->timer_at) / 8;
++        uint32_t up = 1u << (chip->div_shift + 21);
++        /* A reset and a pause need no PARA_UP. */
++        uint32_t held = 3u << (chip->div_shift + 18);
++
++        s->regs[addr / 4] &= ~up;
++        set_timer(s, t, high_speed_timer(s, t) || (v & up) ? v & ~up : (s->timers[t].conf & ~held) | (v & held));
++    } else if (addr == chip->int_at + 0xc) {
++        int64_t now = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
++
++        s->raw &= ~v;
++        for (unsigned t = 0; t < chip->timers; t++) {
++            if (v & (1u << t)) {
++                s->timers[t].overflows_from = now;
++            }
++        }
++    } else if (chip == &esp32c6 && addr >= GAMMA_AT && addr < GAMMA_AT + 16 * chip->channels && !(addr & 0xf)) {
++        s->gamma[(addr - GAMMA_AT) / 16][s->regs[addr / 4 + 1] & 0xf] = v & 0x7fffffff;
++    }
++    update(s);
++}
++
++static const MemoryRegionOps esp_ledc_ops = {
++    .read = esp_ledc_read,
++    .write = esp_ledc_write,
++    .endianness = DEVICE_LITTLE_ENDIAN,
++    .impl = { .min_access_size = 4, .max_access_size = 4 },
++};
++
++/* What a pin with channel `n` on it is at: "pwm:HZ:PERCENT", or a level where
++ * the channel or its timer stands. */
++static char *said(void *opaque, unsigned n, bool inverted)
++{
++    EspLedcState *s = opaque;
++    EspLedcChannel *ch = &s->channels[n];
++    unsigned t = timer_of(s, n);
++    double each = period(s, t);
++    int64_t ends;
++    double part;
++
++    if (!(ch->conf0 & CONF0_OUT) || each <= 0) {
++        return g_strdup_printf("%d", !!(ch->conf0 & CONF0_IDLE) ^ inverted);
++    }
++    part = duty_at(s, n, qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL), &ends) / 16.0 / (1u << resolution(s, t));
++    part = MIN(part, 1);
++    return g_strdup_printf("pwm:%.3f:%.3f", 1e9 / each, 100 * (inverted ? 1 - part : part));
++}
++
++static void esp_ledc_reset_hold(Object *obj, ResetType type)
++{
++    EspLedcState *s = ESP_LEDC(obj);
++
++    memset(s->regs, 0, sizeof(s->regs));
++    memset(s->timers, 0, sizeof(s->timers));
++    memset(s->channels, 0, sizeof(s->channels));
++    memset(s->gamma, 0, sizeof(s->gamma));
++    s->raw = 0;
++    /* Each timer is held in reset until it is let go. */
++    for (unsigned t = 0; s->chip != NULL && t < s->chip->timers; t++) {
++        s->timers[t].conf = 1u << (s->chip->div_shift + 19);
++        s->regs[(s->chip->timer_at + 8 * t) / 4] = s->timers[t].conf;
++    }
++    timer_del(s->timer);
++    qemu_irq_lower(s->irq);
++}
++
++static void esp_ledc_init(Object *obj)
++{
++    EspLedcState *s = ESP_LEDC(obj);
++
++    memory_region_init_io(&s->iomem, obj, &esp_ledc_ops, s, TYPE_ESP_LEDC, 0x1000);
++    sysbus_init_mmio(SYS_BUS_DEVICE(obj), &s->iomem);
++    sysbus_init_irq(SYS_BUS_DEVICE(obj), &s->irq);
++    s->timer = timer_new_ns(QEMU_CLOCK_VIRTUAL, expired, s);
++}
++
++DeviceState *esp_ledc_create(Object *owner, const char *chip, Esp32GpioState *gpio,
++                             uint32_t *sclk, qemu_irq irq)
++{
++    DeviceState *dev = qdev_new(TYPE_ESP_LEDC);
++    EspLedcState *s = ESP_LEDC(dev);
++
++    s->chip = strcmp(chip, "esp32") == 0 ? &esp32 : strcmp(chip, "esp32c3") == 0 ? &esp32c3 :
++              strcmp(chip, "esp32s3") == 0 ? &esp32s3 : &esp32c6;
++    s->sclk = sclk;
++    object_property_add_child(owner, "ledc", OBJECT(dev));
++    sysbus_realize_and_unref(SYS_BUS_DEVICE(dev), &error_fatal);
++    sysbus_connect_irq(SYS_BUS_DEVICE(dev), 0, irq);
++    esp32_gpio_signals(gpio, s->chip->signal, s->chip->channels, said, s);
++    return dev;
++}
++
++static void esp_ledc_class_init(ObjectClass *klass, void *data)
++{
++    RESETTABLE_CLASS(klass)->phases.hold = esp_ledc_reset_hold;
++}
++
++static const TypeInfo esp_ledc_info = {
++    .name = TYPE_ESP_LEDC,
++    .parent = TYPE_SYS_BUS_DEVICE,
++    .instance_size = sizeof(EspLedcState),
++    .instance_init = esp_ledc_init,
++    .class_init = esp_ledc_class_init,
++};
++
++static void esp_ledc_register_types(void)
++{
++    type_register_static(&esp_ledc_info);
++}
++
++type_init(esp_ledc_register_types)
+diff --git a/hw/misc/esp_rmt.c b/hw/misc/esp_rmt.c
+new file mode 100644
+index 0000000..e5aba9f
+--- /dev/null
++++ b/hw/misc/esp_rmt.c
+@@ -0,0 +1,640 @@
++/*
++ * The remote control transceiver (RMT) of the ESP32, C3, S3 and C6: its
++ * senders, which play a list of levels and times out of the peripheral's
++ * memory, as an infrared remote or a string of WS2812 lights wants them. The
++ * registers are ESP-IDF v5.3's rmt_reg.h for each chip.
++ *
++ * A frame takes its time on the virtual clock, and what it was is kept with
++ * the pins it went out on, for "pulses" to tell. The pins do not toggle.
++ *
++ * A list longer than the memory goes round in it, the firmware writing each
++ * half as the other is played. A word met again before it is written waits
++ * for it, to 10 ms: on a chip the firmware has the time of a half, which a
++ * busy host does not always give it.
++ *
++ * Not modelled: the receivers, the S3's DMA, and starting channels together
++ * (TX_SIM).
++ *
++ * This program is free software; you can redistribute it and/or modify
++ * it under the terms of the GNU General Public License version 2 or
++ * (at your option) any later version.
++ */
++
++#include "qemu/osdep.h"
++#include "qemu/bitops.h"
++#include "qemu/log.h"
++#include "qemu/module.h"
++#include "qemu/timer.h"
++#include "qapi/error.h"
++#include "hw/irq.h"
++#include "hw/sysbus.h"
++#include "hw/misc/esp_rmt.h"
++
++/* A sender's register: CONF0, or on the ESP32 its CONF1. */
++#define TX_START        (1u << 0)
++#define TX_STOP         (1u << 7)       /* not the ESP32's, nor are the two below */
++#define CONF_UPDATE     (1u << 24)
++#define AFIFO_RST       (1u << 23)
++
++#define ESP32_RX_EN     (1u << 1)
++#define ESP32_REF_APB   (1u << 17)
++
++#define LIMIT_COUNTED   (1u << 19)
++#define LIMIT_RESET     (1u << 20)
++#define LIMIT_STOPS     (1u << 21)
++
++#define FRAMES_KEPT     64
++#define PULSES_KEPT     10000
++#define PATIENCE_NS     10000000
++
++static const EspRmtChip esp32 = {
++    .channels = 8, .senders = 8, .words = 64, .memory_at = 0x800, .conf_at = 0x20, .conf_size = 8,
++    .status_at = 0x60, .int_at = 0xa0, .carrier_at = 0xb0, .limit_at = 0xd0, .sys_at = 0xf0, .signal = 87,
++};
++static const EspRmtChip esp32c3 = {
++    .channels = 4, .senders = 2, .words = 48, .memory_at = 0x400, .conf_at = 0x10, .conf_size = 4,
++    .status_at = 0x28, .int_at = 0x38, .carrier_at = 0x48, .limit_at = 0x58, .sys_at = 0x68, .signal = 51,
++};
++static const EspRmtChip esp32s3 = {
++    .channels = 8, .senders = 4, .words = 48, .memory_at = 0x800, .conf_at = 0x20, .conf_size = 4,
++    .status_at = 0x50, .int_at = 0x70, .carrier_at = 0x80, .limit_at = 0xa0, .sys_at = 0xc0, .signal = 81,
++};
++static const EspRmtChip esp32c6 = {
++    .channels = 4, .senders = 2, .words = 48, .memory_at = 0x400, .conf_at = 0x10, .conf_size = 4,
++    .status_at = 0x28, .int_at = 0x38, .carrier_at = 0x48, .limit_at = 0x58, .sys_at = 0x68, .signal = 71,
++};
++
++static bool is_esp32(EspRmtState *s)
++{
++    return s->chip == &esp32;
++}
++
++static uint32_t int_end(EspRmtState *s, unsigned n)
++{
++    return is_esp32(s) ? 1u << 3 * n : 1u << n;
++}
++
++static uint32_t int_error(EspRmtState *s, unsigned n)
++{
++    return is_esp32(s) ? 1u << (3 * n + 2) : 1u << (4 + n);
++}
++
++static uint32_t int_limit(EspRmtState *s, unsigned n)
++{
++    return is_esp32(s) ? 1u << (24 + n) : 1u << (8 + n);
++}
++
++static uint32_t int_loop(EspRmtState *s, unsigned n)
++{
++    return is_esp32(s) ? 0 : 1u << (12 + n);
++}
++
++static uint32_t conf0(EspRmtState *s, unsigned n)
++{
++    return s->regs[(s->chip->conf_at + n * s->chip->conf_size) / 4];
++}
++
++/* The clock the channels' dividers and the carrier count, Hz, 0 for none. */
++static double source(EspRmtState *s, unsigned n)
++{
++    uint32_t conf;
++    unsigned from, num, a, b;
++
++    if (is_esp32(s)) {
++        return s->regs[(s->chip->conf_at + 8 * n + 4) / 4] & ESP32_REF_APB ? 80e6 : 1e6;
++    }
++    if (s->sclk != NULL) {
++        conf = *s->sclk;
++        a = conf & 0x3f;
++        b = (conf >> 6) & 0x3f;
++        num = (conf >> 12) & 0xff;
++        from = conf & (1u << 22) ? (conf >> 20) & 3 : 0;
++    } else {
++        conf = s->regs[s->chip->sys_at / 4];
++        num = (conf >> 4) & 0xff;
++        a = (conf >> 12) & 0x3f;
++        b = (conf >> 18) & 0x3f;
++        from = conf & (1u << 26) ? (conf >> 24) & 3 : 0;
++    }
++    /* Divided by num + 1 + b/a. */
++    return (from == 1 ? 80e6 : from == 2 ? 17.5e6 : from == 3 ? 40e6 : 0) /
++           (num + 1 + (a != 0 ? (double)b / a : 0));
++}
++
++/* Whether a sender is to start again at its list's end. */
++static bool loops(EspRmtState *s, unsigned n)
++{
++    return is_esp32(s) ? s->regs[(s->chip->conf_at + 8 * n + 4) / 4] & (1u << 6) : conf0(s, n) & (1u << 3);
++}
++
++static void update_irq(EspRmtState *s)
++{
++    qemu_set_irq(s->irq, (s->raw & s->regs[(s->chip->int_at + 8) / 4]) != 0);
++}
++
++static void free_frame(EspRmtFrame *frame)
++{
++    g_array_free(frame->pulses, true);
++    g_free(frame);
++}
++
++/* A frame begun: what it is sent by and where. One no pin puts out is
++ * played as well, and forgotten. */
++static EspRmtFrame *new_frame(EspRmtState *s, unsigned n, double tick)
++{
++    EspRmtFrame *frame = g_new0(EspRmtFrame, 1);
++    uint32_t conf = conf0(s, n);
++    unsigned on = is_esp32(s) ? 28 : 21;
++    uint32_t carrier = s->regs[s->chip->carrier_at / 4 + n];
++    unsigned low = carrier & 0xffff, high = carrier >> 16;
++
++    frame->pins = esp32_gpio_pins_of(s->gpio, s->chip->signal + n, &frame->inverted);
++    frame->tick = tick;
++    frame->open = true;
++    if ((conf >> on) & 1) {
++        low = low ? low : 65536;
++        high = high ? high : 65536;
++        frame->carrier_hz = source(s, n) / (low + high);
++        frame->carrier_part = (double)high / (low + high);
++        frame->carrier_high = (conf >> (on + 1)) & 1;
++    }
++    frame->pulses = g_array_new(false, false, sizeof(uint16_t));
++    g_queue_push_tail(&s->frames, frame);
++    /* The oldest goes, unless it is being read or sent. */
++    for (unsigned i = 0; s->frames.length > FRAMES_KEPT && i < s->frames.length; i++) {
++        EspRmtFrame *old = g_queue_peek_nth(&s->frames, i);
++
++        if (!old->open) {
++            s->lost += old->pins != 0;
++            s->read = 0;
++            free_frame(g_queue_pop_nth(&s->frames, i));
++            break;
++        }
++    }
++    return frame;
++}
++
++static void finish(EspRmtSender *c)
++{
++    EspRmtState *s = c->owner;
++
++    c->sending = false;
++    c->waiting = false;
++    c->looping = false;
++    timer_del(c->timer);
++    if (c->frame != NULL) {
++        c->frame->open = false;
++        if (c->frame->pins == 0) {
++            g_queue_remove(&s->frames, c->frame);
++            free_frame(c->frame);
++        }
++        c->frame = NULL;
++    }
++}
++
++static void wait_until(EspRmtSender *c)
++{
++    timer_mod(c->timer, (int64_t)c->time);
++}
++
++/* The words from here on, read until something is to happen: the threshold,
++ * the end, or a word the firmware has not written again yet. */
++static void play(EspRmtSender *c)
++{
++    EspRmtState *s = c->owner;
++    unsigned n = c - s->sender;
++    unsigned base = n * s->chip->words;
++    uint32_t conf = conf0(s, n);
++    unsigned blocks = MAX(is_esp32(s) ? (conf >> 24) & 0xf : (conf >> 16) & 0xf, 1);
++    unsigned words = MIN(blocks * s->chip->words, s->chip->channels * s->chip->words - base);
++    bool wrap = is_esp32(s) ? s->regs[s->chip->sys_at / 4] & 2 : conf & (1u << 4);
++    bool loop = loops(s, n);
++    uint32_t limits = s->regs[s->chip->limit_at / 4 + n];
++    unsigned limit = limits & 0x1ff;
++
++    c->event = 0;
++    c->ends = false;
++    for (;;) {
++        uint32_t word;
++        bool end = false;
++
++        if (c->at >= words) {
++            if (!wrap && !loop) {
++                /* No end in the memory it has. */
++                c->event = int_error(s, n);
++                c->ends = true;
++                wait_until(c);
++                return;
++            }
++            c->at = 0;
++            end = !wrap;
++        }
++        if (!end) {
++            if (wrap && !loop && !test_bit(base + c->at, s->fresh)) {
++                c->waiting = true;
++                timer_mod(c->timer, MAX((int64_t)c->time, qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL)) + PATIENCE_NS);
++                return;
++            }
++            word = s->memory[base + c->at++];
++            clear_bit(base + c->at - 1, s->fresh);
++            for (unsigned half = 0; half < 2 && !end; half++) {
++                uint16_t pulse = word >> 16 * half;
++
++                if ((pulse & 0x7fff) == 0) {
++                    end = true;
++                    break;
++                }
++                c->time += (pulse & 0x7fff) * c->frame->tick;
++                if (c->frame->pulses->len < PULSES_KEPT) {
++                    if (!c->frame->looped) {
++                        g_array_append_val(c->frame->pulses, pulse);
++                    }
++                } else {
++                    c->frame->left_out++;
++                }
++            }
++        }
++        if (end && loop) {
++            /* Round again, for good or as often as it is told: the time of
++             * each is the first's. */
++            unsigned times = limits & LIMIT_COUNTED ? MAX((limits >> 9) & 0x3ff, 1) : 0;
++            double length = c->time - c->loop_ns;
++
++            c->frame->looped = true;
++            c->looping = true;
++            c->at = 0;
++            if (times != 0 && length > 0) {
++                c->time = c->loop_ns + length * times;
++                c->loop_ns = c->time;
++                c->event = int_loop(s, n);
++                c->ends = limits & LIMIT_STOPS;
++                wait_until(c);
++            }
++            return;
++        }
++        if (end) {
++            c->event = int_end(s, n);
++            c->ends = true;
++            wait_until(c);
++            return;
++        }
++        if (limit != 0 && ++c->since_limit >= limit) {
++            c->since_limit = 0;
++            c->event = int_limit(s, n);
++            wait_until(c);
++            return;
++        }
++    }
++}
++
++static void expired(void *opaque)
++{
++    EspRmtSender *c = opaque;
++    EspRmtState *s = c->owner;
++    unsigned n = c - s->sender;
++
++    if (!c->sending) {
++        return;
++    }
++    if (c->waiting) {
++        /* Nobody writes it: what is there is sent again, as a chip would. */
++        qemu_log_mask(LOG_GUEST_ERROR, "esp_rmt: channel %u met word %u again unwritten\n", n, c->at);
++        c->waiting = false;
++        set_bit(n * s->chip->words + c->at, s->fresh);
++        play(c);
++        return;
++    }
++    if (c->ends && c->event == int_end(s, n) && loops(s, n)) {
++        /* Told to go round since it was started, as MicroPython does. */
++        c->frame->looped = true;
++        c->at = 0;
++        c->loop_ns = c->time;
++        play(c);
++        return;
++    }
++    s->raw |= c->event;
++    if (c->ends) {
++        finish(c);
++    } else {
++        play(c);
++    }
++    update_irq(s);
++}
++
++static void start(EspRmtState *s, unsigned n)
++{
++    EspRmtSender *c = &s->sender[n];
++    unsigned div = conf0(s, n) >> (is_esp32(s) ? 0 : 8) & 0xff;
++    double hz = source(s, n) / (div ? div : 256);
++
++    if (c->sending) {
++        finish(c);
++    }
++    if (hz <= 0) {
++        qemu_log_mask(LOG_GUEST_ERROR, "esp_rmt: channel %u started without a clock\n", n);
++        return;
++    }
++    c->sending = true;
++    c->waiting = false;
++    c->looping = false;
++    c->since_limit = 0;
++    c->time = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
++    c->loop_ns = c->time;
++    c->frame = new_frame(s, n, 1e9 / hz);
++    /* What is there now is this frame's, written for it or left from the
++     * last to be sent again. */
++    bitmap_set(s->fresh, n * s->chip->words, (s->chip->channels - n) * s->chip->words);
++    play(c);
++}
++
++static uint64_t esp_rmt_read(void *opaque, hwaddr addr, unsigned size)
++{
++    EspRmtState *s = opaque;
++    const EspRmtChip *chip = s->chip;
++    unsigned n;
++
++    if (addr >= chip->memory_at) {
++        n = (addr - chip->memory_at) / 4;
++        return n < chip->channels * chip->words ? s->memory[n] : 0;
++    }
++    if (addr >= sizeof(s->regs)) {
++        return 0;
++    }
++    n = addr / 4;
++    if (addr == chip->int_at) {
++        return s->raw;
++    }
++    if (addr == chip->int_at + 4) {
++        return s->raw & s->regs[(chip->int_at + 8) / 4];
++    }
++    if (n < chip->senders) {
++        EspRmtSender *c = &s->sender[n];
++
++        return s->memory[(n * chip->words + c->fifo++) % (chip->channels * chip->words)];
++    }
++    if (addr >= chip->status_at && addr < chip->status_at + 4 * chip->senders) {
++        /* The sender's place in the memory, and nothing else of its state. */
++        n = (addr - chip->status_at) / 4;
++        return (n * chip->words + s->sender[n].at) << (is_esp32(s) ? 12 : 0);
++    }
++    return s->regs[n];
++}
++
++static void write_word(EspRmtState *s, unsigned at, uint32_t value)
++{
++    s->memory[at] = value;
++    set_bit(at, s->fresh);
++    for (unsigned n = 0; n < s->chip->senders; n++) {
++        EspRmtSender *c = &s->sender[n];
++
++        if (c->sending && c->waiting && at == n * s->chip->words + c->at) {
++            c->waiting = false;
++            c->time = MAX(c->time, qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL));
++            play(c);
++        }
++    }
++}
++
++/* A sender's control register: its commands are done and not kept. */
++static uint32_t control(EspRmtState *s, unsigned n, uint32_t v)
++{
++    EspRmtSender *c = &s->sender[n];
++
++    if (is_esp32(s)) {
++        if (v & ESP32_RX_EN) {
++            qemu_log_mask(LOG_UNIMP, "esp_rmt: receiving is not modelled\n");
++        }
++        if (v & (1u << 3)) {
++            c->at = 0;
++        }
++        if (v & (3u << 2 | 1u << 4)) {
++            c->fifo = 0;
++        }
++        return v & ~(TX_START | 1u << 2 | 1u << 3 | 1u << 4);
++    }
++    if (v & (1u << 1)) {
++        c->at = 0;
++    }
++    if (v & (1u << 2)) {
++        c->fifo = 0;
++    }
++    if ((v & TX_STOP) && c->sending) {
++        finish(c);
++    }
++    return v & ~(TX_START | 1u << 1 | 1u << 2 | TX_STOP | AFIFO_RST | CONF_UPDATE);
++}
++
++static void esp_rmt_write(void *opaque, hwaddr addr, uint64_t value, unsigned size)
++{
++    EspRmtState *s = opaque;
++    const EspRmtChip *chip = s->chip;
++    uint32_t v = value;
++    unsigned n;
++
++    if (addr >= chip->memory_at) {
++        n = (addr - chip->memory_at) / 4;
++        if (n < chip->channels * chip->words) {
++            write_word(s, n, v);
++        }
++        return;
++    }
++    if (addr >= sizeof(s->regs)) {
++        return;
++    }
++    n = addr / 4;
++    if (n < chip->senders) {
++        write_word(s, (n * chip->words + s->sender[n].fifo++) % (chip->channels * chip->words), v);
++        return;
++    }
++    if (addr == chip->int_at + 0xc) {
++        s->raw &= ~v;
++        update_irq(s);
++        return;
++    }
++    s->regs[n] = v;
++    if (addr == chip->int_at + 8) {
++        update_irq(s);
++    } else if (addr >= chip->limit_at && addr < chip->limit_at + 4 * chip->senders) {
++        s->regs[n] &= ~LIMIT_RESET;
++    } else if (addr >= chip->conf_at && addr < chip->conf_at + chip->conf_size * chip->senders &&
++               (!is_esp32(s) || (addr & 4))) {
++        unsigned sender = (addr - chip->conf_at) / chip->conf_size;
++
++        s->regs[n] = control(s, sender, v);
++        if (v & TX_START) {
++            start(s, sender);
++        } else if (s->sender[sender].looping && !loops(s, sender)) {
++            /* No longer to go round: what is being played is the last. */
++            finish(&s->sender[sender]);
++            s->raw |= int_end(s, sender);
++            update_irq(s);
++        }
++    }
++}
++
++static const MemoryRegionOps esp_rmt_ops = {
++    .read = esp_rmt_read,
++    .write = esp_rmt_write,
++    .endianness = DEVICE_LITTLE_ENDIAN,
++    .impl = { .min_access_size = 4, .max_access_size = 4 },
++};
++
++/* "pulses" is written the pin's number and then read until it gives nothing:
++ * each frame not read of that pin before, `carrier HZ PERCENT LEVEL` where it
++ * has one, each level and its length in ns, `loop` where it goes round,
++ * `+N` for N left out, and a bar at its end. A frame still being sent is not told,
++ * but for one that goes round for good. */
++static void set_pulses(Object *obj, const char *value, Error **errp)
++{
++    EspRmtState *s = ESP_RMT(obj);
++    char *end;
++    unsigned long pin = strtoul(value, &end, 10);
++
++    if (end == value || *end || pin >= s->gpio->pins) {
++        error_setg(errp, "pulses is of a PIN, 0 to %u", s->gpio->pins - 1);
++        return;
++    }
++    s->asked = pin;
++    s->read = 0;
++}
++
++static char *get_pulses(Object *obj, Error **errp)
++{
++    EspRmtState *s = ESP_RMT(obj);
++    uint64_t pin = 1ull << s->asked;
++    GString *text = g_string_new(NULL);
++
++    if (s->lost != 0) {
++        g_string_append_printf(text, "%u lost|", s->lost);
++        s->lost = 0;
++        return g_string_free(text, false);
++    }
++    for (GList *at = s->frames.head; at != NULL; at = at->next) {
++        EspRmtFrame *frame = at->data;
++        bool inverted = frame->inverted & pin;
++
++        if (!(frame->pins & pin) || (frame->open && !frame->looped)) {
++            continue;
++        }
++        if (s->read == 0 && frame->carrier_hz > 0) {
++            g_string_append_printf(text, "carrier %.1f %.1f %d ", frame->carrier_hz,
++                                   100 * frame->carrier_part, frame->carrier_high ^ inverted);
++        }
++        while (s->read < frame->pulses->len && text->len < 8000) {
++            uint16_t pulse = g_array_index(frame->pulses, uint16_t, s->read++);
++
++            g_string_append_printf(text, "%s%d:%.0f", s->read > 1 ? " " : "", (pulse >> 15) ^ inverted,
++                                   (pulse & 0x7fff) * frame->tick);
++        }
++        if (s->read < frame->pulses->len) {
++            break;
++        }
++        if (frame->looped) {
++            g_string_append(text, " loop");
++        }
++        if (frame->left_out) {
++            g_string_append_printf(text, " +%u", frame->left_out);
++        }
++        g_string_append_c(text, '|');
++        s->read = 0;
++        frame->pins &= ~pin;
++        if (frame->pins == 0 && !frame->open) {
++            g_queue_delete_link(&s->frames, at);
++            free_frame(frame);
++        }
++        break;
++    }
++    return g_string_free(text, false);
++}
++
++/* What a pin of sender `n` is at: "rmt:" and its level between frames. */
++static char *said(void *opaque, unsigned n, bool inverted)
++{
++    EspRmtState *s = opaque;
++    unsigned level = is_esp32(s) ? s->regs[(s->chip->conf_at + 8 * n + 4) / 4] >> 18 : conf0(s, n) >> 5;
++
++    if (n >= s->chip->senders) {
++        return g_strdup("rmt:0");
++    }
++    return s->sender[n].sending ? g_strdup("rmt:sending") : g_strdup_printf("rmt:%u", (level & 1) ^ inverted);
++}
++
++static void esp_rmt_reset_hold(Object *obj, ResetType type)
++{
++    EspRmtState *s = ESP_RMT(obj);
++
++    for (unsigned n = 0; n < ESP_RMT_SENDERS; n++) {
++        if (s->sender[n].sending) {
++            finish(&s->sender[n]);
++        }
++        s->sender[n].at = s->sender[n].fifo = 0;
++    }
++    memset(s->regs, 0, sizeof(s->regs));
++    s->raw = 0;
++    if (s->chip != NULL && is_esp32(s)) {
++        /* The same of its CONF0. */
++        for (unsigned n = 0; n < s->chip->senders; n++) {
++            s->regs[(s->chip->conf_at + 8 * n) / 4] = 3u << 28 | 1u << 24 | 2;
++        }
++    } else if (s->chip != NULL) {
++        /* SCLK_ACTIVE, SCLK_SEL 1 (APB), SCLK_DIV_NUM 1; the sender's
++         * divider 2, a block of memory, and its carrier's enables. */
++        s->regs[s->chip->sys_at / 4] = 1u << 26 | 1u << 24 | 1u << 4;
++        for (unsigned n = 0; n < s->chip->senders; n++) {
++            s->regs[s->chip->conf_at / 4 + n] = 7u << 20 | 1u << 16 | 2u << 8;
++        }
++    }
++    qemu_irq_lower(s->irq);
++}
++
++static void esp_rmt_init(Object *obj)
++{
++    EspRmtState *s = ESP_RMT(obj);
++
++    memory_region_init_io(&s->iomem, obj, &esp_rmt_ops, s, TYPE_ESP_RMT, 0x1000);
++    sysbus_init_mmio(SYS_BUS_DEVICE(obj), &s->iomem);
++    sysbus_init_irq(SYS_BUS_DEVICE(obj), &s->irq);
++    g_queue_init(&s->frames);
++    for (unsigned n = 0; n < ESP_RMT_SENDERS; n++) {
++        s->sender[n].owner = s;
++        s->sender[n].timer = timer_new_ns(QEMU_CLOCK_VIRTUAL, expired, &s->sender[n]);
++    }
++    object_property_add_str(obj, "pulses", get_pulses, set_pulses);
++}
++
++DeviceState *esp_rmt_create(Object *owner, const char *chip, Esp32GpioState *gpio,
++                            uint32_t *sclk, qemu_irq irq)
++{
++    DeviceState *dev = qdev_new(TYPE_ESP_RMT);
++    EspRmtState *s = ESP_RMT(dev);
++
++    s->chip = strcmp(chip, "esp32") == 0 ? &esp32 : strcmp(chip, "esp32c3") == 0 ? &esp32c3 :
++              strcmp(chip, "esp32s3") == 0 ? &esp32s3 : &esp32c6;
++    s->sclk = sclk;
++    s->gpio = gpio;
++    object_property_add_child(owner, "rmt", OBJECT(dev));
++    sysbus_realize_and_unref(SYS_BUS_DEVICE(dev), &error_fatal);
++    sysbus_connect_irq(SYS_BUS_DEVICE(dev), 0, irq);
++    esp32_gpio_signals(gpio, s->chip->signal, s->chip->senders, said, s);
++    return dev;
++}
++
++static void esp_rmt_class_init(ObjectClass *klass, void *data)
++{
++    RESETTABLE_CLASS(klass)->phases.hold = esp_rmt_reset_hold;
++}
++
++static const TypeInfo esp_rmt_info = {
++    .name = TYPE_ESP_RMT,
++    .parent = TYPE_SYS_BUS_DEVICE,
++    .instance_size = sizeof(EspRmtState),
++    .instance_init = esp_rmt_init,
++    .class_init = esp_rmt_class_init,
++};
++
++static void esp_rmt_register_types(void)
++{
++    type_register_static(&esp_rmt_info);
++}
++
++type_init(esp_rmt_register_types)
 diff --git a/hw/misc/esp_saradc.c b/hw/misc/esp_saradc.c
 new file mode 100644
 index 0000000..0c74e2b
@@ -25635,18 +26808,20 @@ index 0000000..0c74e2b
 +
 +type_init(esp_saradc_register_types)
 diff --git a/hw/misc/meson.build b/hw/misc/meson.build
-index dc9ff35..7e6501e 100644
+index dc9ff35..b0b3564 100644
 --- a/hw/misc/meson.build
 +++ b/hw/misc/meson.build
-@@ -138,6 +138,7 @@ system_ss.add(when: 'CONFIG_MSF2', if_true: files('msf2-sysreg.c'))
+@@ -138,6 +138,9 @@ system_ss.add(when: 'CONFIG_MSF2', if_true: files('msf2-sysreg.c'))
  system_ss.add(when: 'CONFIG_NRF51_SOC', if_true: files('nrf51_rng.c'))
  system_ss.add(when: 'CONFIG_XTENSA_ESP32', if_true: files(
    'esp32_crosscore_int.c',
++  'esp_ledc.c',
++  'esp_rmt.c',
 +  'esp_saradc.c',
    'esp32_dport.c',
    'esp32_rng.c',
    'esp32_rtc_cntl.c',
-@@ -145,17 +146,45 @@ system_ss.add(when: 'CONFIG_XTENSA_ESP32', if_true: files(
+@@ -145,17 +148,47 @@ system_ss.add(when: 'CONFIG_XTENSA_ESP32', if_true: files(
    'esp32_aes.c',
    'esp32_ledc.c',
    'esp32_flash_enc.c',
@@ -25681,6 +26856,8 @@ index dc9ff35..7e6501e 100644
 +  'esp32c3_hmac.c',
 +  'esp32c3_wifi.c',
 +  'esp32c3_ble.c',
++  'esp_ledc.c',
++  'esp_rmt.c',
 +  'esp_saradc.c',
 +  'esp32_wifi_ap.c',
 +  'esp32_wpa.c',
@@ -25694,10 +26871,12 @@ index dc9ff35..7e6501e 100644
  ))
  
  system_ss.add(when: 'CONFIG_RISCV_ESP32C5', if_true: files(
-@@ -227,11 +256,15 @@ system_ss.add(when: 'CONFIG_RISCV_ESP32P4', if_true: files(
+@@ -227,11 +260,17 @@ system_ss.add(when: 'CONFIG_RISCV_ESP32P4', if_true: files(
  system_ss.add(when: 'CONFIG_RISCV_ESP32C6', if_true: files(
    'esp32c6_cache.c',
    'esp32c6_i2c_ana_mst.c',
++  'esp_ledc.c',
++  'esp_rmt.c',
 +  'esp_saradc.c',
    'esp32c6_intpri.c',
    'esp32c6_jtag.c',
@@ -25710,12 +26889,14 @@ index dc9ff35..7e6501e 100644
    'esp32c6_spi_mem.c',
    'esp_sha.c',
    'esp32c3_sha.c',
-@@ -257,13 +290,17 @@ system_ss.add(when: 'CONFIG_RISCV_ESP32H2', if_true: files(
+@@ -257,13 +296,19 @@ system_ss.add(when: 'CONFIG_RISCV_ESP32H2', if_true: files(
  ))
  
  system_ss.add(when: 'CONFIG_XTENSA_ESP32S3', if_true: files(
 +  'esp32c6_i2c_ana_mst.c',
    'esp32s3_cache.c',
++  'esp_ledc.c',
++  'esp_rmt.c',
 +  'esp_saradc.c',
    'ssi_psram.c',
    'esp_sha.c',
@@ -25728,7 +26909,7 @@ index dc9ff35..7e6501e 100644
    'esp32s3_pms.c',
    'esp_hmac.c',
    'esp32s3_hmac.c'
-@@ -295,6 +332,7 @@ if gcrypt.found()
+@@ -295,6 +340,7 @@ if gcrypt.found()
      'esp32c6_aes.c',
      'esp_rsa.c',
      'esp32c6_rsa.c',
@@ -31183,7 +32364,7 @@ index f0ddccb..3741ab7 100644
      select UNIMP
  
 diff --git a/hw/riscv/esp32c3.c b/hw/riscv/esp32c3.c
-index f3a824c..59291f2 100644
+index f3a824c..860babc 100644
 --- a/hw/riscv/esp32c3.c
 +++ b/hw/riscv/esp32c3.c
 @@ -8,6 +8,7 @@
@@ -31194,7 +32375,7 @@ index f3a824c..59291f2 100644
  #include "qemu/log.h"
  #include "qemu/error-report.h"
  #include "hw/qdev-properties.h"
-@@ -47,9 +48,19 @@
+@@ -47,9 +48,21 @@
  #include "hw/misc/esp32c3_ds.h"
  #include "hw/misc/esp32c3_xts_aes.h"
  #include "hw/misc/esp32c3_jtag.h"
@@ -31211,10 +32392,12 @@ index f3a824c..59291f2 100644
 +#include "hw/misc/esp32_fe.h"
 +#include "hw/misc/esp32c3_ble.h"
 +#include "hw/misc/unimp.h"
++#include "hw/misc/esp_ledc.h"
++#include "hw/misc/esp_rmt.h"
  
  #define ESP32C3_IO_WARNING          0
  
-@@ -90,12 +101,24 @@ struct Esp32C3MachineState {
+@@ -90,12 +103,24 @@ struct Esp32C3MachineState {
      ESP32C3UsbJtagState jtag;
      ESPRgbState rgb;
      Esp32C3TWAIState twai;
@@ -31239,7 +32422,7 @@ index f3a824c..59291f2 100644
  
  /* Temporary macro to mark the CPU as in non-debugging mode */
  #define A_ASSIST_DEBUG_CORE_0_DEBUG_MODE_REG    0x098
-@@ -150,6 +173,8 @@ static uint64_t esp32c3_io_read(void *opaque, hwaddr addr, unsigned int size)
+@@ -150,6 +175,8 @@ static uint64_t esp32c3_io_read(void *opaque, hwaddr addr, unsigned int size)
      } else if (addr + ESP32C3_IO_START_ADDR == DR_REG_SYSCON_BASE + A_SYSCON_ORIGIN_REG) {
          /* Return "QEMU" as a 32-bit value */
          return 0x51454d55;
@@ -31248,7 +32431,7 @@ index f3a824c..59291f2 100644
      } else if (addr + ESP32C3_IO_START_ADDR == DR_REG_SYSCON_BASE + A_SYSCON_RND_DATA_REG) {
          /* Return a random 32-bit value */
          static bool init = false;
-@@ -170,6 +195,9 @@ static uint64_t esp32c3_io_read(void *opaque, hwaddr addr, unsigned int size)
+@@ -170,6 +197,9 @@ static uint64_t esp32c3_io_read(void *opaque, hwaddr addr, unsigned int size)
  
  static void esp32c3_io_write(void *opaque, hwaddr addr, uint64_t value, unsigned int size)
  {
@@ -31258,7 +32441,7 @@ index f3a824c..59291f2 100644
  #if ESP32C3_IO_WARNING
          warn_report("[ESP32-C3] Unsupported write $%08lx = %08lx\n", ESP32C3_IO_START_ADDR + addr, value);
  #endif
-@@ -184,6 +212,24 @@ static const MemoryRegionOps esp32c3_io_ops = {
+@@ -184,6 +214,24 @@ static const MemoryRegionOps esp32c3_io_ops = {
  };
  
  
@@ -31283,7 +32466,7 @@ index f3a824c..59291f2 100644
  /**
   * @brief Callback invoked when SoC's ESP32C3_RESET_GPIO_NAME pin is toggled
   */
-@@ -323,6 +369,29 @@ static void esp32c3_load_firmware(MachineState *machine)
+@@ -323,6 +371,29 @@ static void esp32c3_load_firmware(MachineState *machine)
  }
  
  
@@ -31313,7 +32496,7 @@ index f3a824c..59291f2 100644
  static void esp32c3_machine_init(MachineState *machine)
  {
      /* First thing to do is to check if a drive format and a file ahve been passed through the command line.
-@@ -379,6 +448,8 @@ static void esp32c3_machine_init(MachineState *machine)
+@@ -379,6 +450,8 @@ static void esp32c3_machine_init(MachineState *machine)
      MemoryRegion *rtcram = g_new(MemoryRegion, 1);
      memory_region_init_ram(rtcram, NULL, "esp32c3.rtcram", memmap[ESP32C3_MEMREGION_RTCFAST].size, &error_fatal);
      memory_region_add_subregion(sys_mem, memmap[ESP32C3_MEMREGION_RTCFAST].base, rtcram);
@@ -31322,7 +32505,7 @@ index f3a824c..59291f2 100644
  
      esp32c3_load_firmware(machine);
  
-@@ -395,6 +466,7 @@ static void esp32c3_machine_init(MachineState *machine)
+@@ -395,6 +468,7 @@ static void esp32c3_machine_init(MachineState *machine)
  
      /* Initialize the main I/O of the CPU that waits for "reset" requests */
      qdev_init_gpio_in_named(DEVICE(&ms->soc), esp32c3_reset_request, ESP32C3_RESET_GPIO_NAME, 1);
@@ -31330,7 +32513,7 @@ index f3a824c..59291f2 100644
  
      /* Initialize the I/O peripherals */
      for (int i = 0; i < ESP32C3_UART_COUNT; ++i) {
-@@ -427,6 +499,14 @@ static void esp32c3_machine_init(MachineState *machine)
+@@ -427,6 +501,14 @@ static void esp32c3_machine_init(MachineState *machine)
      object_initialize_child(OBJECT(machine), "jtag", &ms->jtag, TYPE_ESP32C3_JTAG);
      object_initialize_child(OBJECT(machine), "rgb", &ms->rgb, TYPE_ESP_RGB);
      object_initialize_child(OBJECT(machine), "twai", &ms->twai, TYPE_ESP32C3_TWAI);
@@ -31345,7 +32528,7 @@ index f3a824c..59291f2 100644
  
      /* Realize all the I/O peripherals we depend on */
  
-@@ -463,6 +543,7 @@ static void esp32c3_machine_init(MachineState *machine)
+@@ -463,6 +545,7 @@ static void esp32c3_machine_init(MachineState *machine)
          sysbus_realize(SYS_BUS_DEVICE(&ms->rtccntl), &error_fatal);
          MemoryRegion *mr = sysbus_mmio_get_region(SYS_BUS_DEVICE(&ms->rtccntl), 0);
          memory_region_add_subregion_overlap(sys_mem, DR_REG_RTCCNTL_BASE, mr, 0);
@@ -31353,7 +32536,7 @@ index f3a824c..59291f2 100644
          /* Connect CNTL's reset-request GPIO to the SoC's reset GPIO */
          qdev_connect_gpio_out_named(DEVICE(&ms->rtccntl), ESP32C3_RTC_CPU_RESET_GPIO, 0,
                                      qdev_get_gpio_in_named(DEVICE(&ms->soc), ESP32C3_RESET_GPIO_NAME, 0));
-@@ -490,9 +571,21 @@ static void esp32c3_machine_init(MachineState *machine)
+@@ -490,9 +573,35 @@ static void esp32c3_machine_init(MachineState *machine)
  
      /* GPIO realization */
      {
@@ -31372,10 +32555,24 @@ index f3a824c..59291f2 100644
 +        memory_region_add_subregion_overlap(sys_mem, DR_REG_IO_MUX_BASE,
 +                                            sysbus_mmio_get_region(SYS_BUS_DEVICE(&ms->gpio), 1), 0);
 +        sysbus_connect_irq(SYS_BUS_DEVICE(&ms->gpio), 0, qdev_get_gpio_in(intmatrix_dev, ETS_GPIO_INTR_SOURCE));
++    }
++
++    /* Its PWM, and its remote control's senders. */
++    {
++        Esp32GpioState *gpio = ESP32_GPIO(&ms->gpio);
++        DeviceState *ledc = esp_ledc_create(OBJECT(machine), "esp32c3", gpio, NULL,
++                                            qdev_get_gpio_in(intmatrix_dev, ETS_LEDC_INTR_SOURCE));
++        DeviceState *rmt = esp_rmt_create(OBJECT(machine), "esp32c3", gpio, NULL,
++                                          qdev_get_gpio_in(intmatrix_dev, ETS_RMT_INTR_SOURCE));
++
++        memory_region_add_subregion_overlap(sys_mem, DR_REG_LEDC_BASE,
++                                            sysbus_mmio_get_region(SYS_BUS_DEVICE(ledc), 0), 0);
++        memory_region_add_subregion_overlap(sys_mem, DR_REG_RMT_BASE,
++                                            sysbus_mmio_get_region(SYS_BUS_DEVICE(rmt), 0), 0);
      }
  
      /* (Extmem) Cache realization */
-@@ -586,6 +679,25 @@ static void esp32c3_machine_init(MachineState *machine)
+@@ -586,6 +695,25 @@ static void esp32c3_machine_init(MachineState *machine)
  
      }
  
@@ -31401,7 +32598,7 @@ index f3a824c..59291f2 100644
      /* SHA realization */
      {
          ms->sha.parent.gdma = ESP_GDMA(&ms->gdma);
-@@ -659,6 +771,63 @@ static void esp32c3_machine_init(MachineState *machine)
+@@ -659,6 +787,63 @@ static void esp32c3_machine_init(MachineState *machine)
      memory_region_add_subregion_overlap(sys_mem, DR_REG_TWAI_BASE, twai_mr, 0);
      sysbus_connect_irq(SYS_BUS_DEVICE(&ms->twai), 0,
                         qdev_get_gpio_in(DEVICE(&ms->intmatrix), ETS_TWAI_INTR_SOURCE));
@@ -31564,7 +32761,7 @@ index a3346cf..6e5f4d3 100644
      s->levels = 0;
      for (int i = 0 ; i < ESP32C3_SYSTEM_CPU_INTR_COUNT; i++) {
 diff --git a/hw/riscv/esp32c6.c b/hw/riscv/esp32c6.c
-index d6b493b..6cf867b 100644
+index d6b493b..f46e76b 100644
 --- a/hw/riscv/esp32c6.c
 +++ b/hw/riscv/esp32c6.c
 @@ -8,6 +8,7 @@
@@ -31575,7 +32772,7 @@ index d6b493b..6cf867b 100644
  #include "qemu/log.h"
  #include "qemu/error-report.h"
  #include "hw/qdev-properties.h"
-@@ -35,8 +36,10 @@
+@@ -35,9 +36,13 @@
  #include "hw/misc/esp32c6_lp.h"
  #include "hw/misc/esp32c6_spi_mem.h"
  #include "hw/misc/esp32c6_i2c_ana_mst.h"
@@ -31584,9 +32781,12 @@ index d6b493b..6cf867b 100644
  #include "hw/misc/esp32c6_modem.h"
 +#include "hw/misc/esp32_rng.h"
  #include "hw/misc/unimp.h"
++#include "hw/misc/esp_ledc.h"
++#include "hw/misc/esp_rmt.h"
  #include "hw/char/esp32c6_uart.h"
  #include "hw/gpio/esp32c6_gpio.h"
-@@ -51,8 +54,13 @@
+ #include "hw/nvram/esp32c6_efuse.h"
+@@ -51,8 +56,15 @@
  #include "hw/timer/esp32c6_timg.h"
  #include "hw/timer/esp32c6_systimer.h"
  #include "hw/ssi/esp32c6_spi.h"
@@ -31596,11 +32796,13 @@ index d6b493b..6cf867b 100644
 +#include "hw/misc/esp32c6_apm.h"
 +#include "hw/misc/esp32c6_wifi.h"
  
++#define C6_LEDC_INTR_SOURCE 45  /* ESP-IDF's, as the two after it */
++#define C6_RMT_INTR_SOURCE 49
 +#define C6_GPIO_INTR_SOURCE 30  /* ESP-IDF's ETS_GPIO_INTR_SOURCE */
  #define ESP32C6_RESET_ADDRESS       0x40000000
  #define ESP32C6_RESET_GPIO_NAME     "esp32c6.machine.reset_gpio"
  #define MB (1024*1024)
-@@ -89,6 +97,7 @@ struct Esp32C6MachineState {
+@@ -89,6 +101,7 @@ struct Esp32C6MachineState {
      ESP32C6PcrState pcr;
      ESP32C6LpState lp;
      ESP32C6SpiMemState spi_mem;
@@ -31608,7 +32810,7 @@ index d6b493b..6cf867b 100644
      ESP32C6I2cAnaMstState i2c_ana_mst;
      ESP32C6ModemState modem;
  };
-@@ -120,6 +129,24 @@ static void esp32c6_reset_request(void *opaque, int n, int level)
+@@ -120,6 +133,24 @@ static void esp32c6_reset_request(void *opaque, int n, int level)
      }
  }
  
@@ -31633,7 +32835,7 @@ index d6b493b..6cf867b 100644
  static void esp32c6_init_spi_flash(Esp32C6MachineState *ms, BlockBackend *blk)
  {
      DeviceState *spi_master = DEVICE(&ms->spi1);
-@@ -236,6 +263,28 @@ static void esp32c6_load_firmware(MachineState *machine)
+@@ -236,6 +267,28 @@ static void esp32c6_load_firmware(MachineState *machine)
      }
  }
  
@@ -31662,7 +32864,7 @@ index d6b493b..6cf867b 100644
  static void esp32c6_machine_init(MachineState *machine)
  {
      BlockBackend *blk = NULL;
-@@ -285,6 +334,8 @@ static void esp32c6_machine_init(MachineState *machine)
+@@ -285,6 +338,8 @@ static void esp32c6_machine_init(MachineState *machine)
      memory_region_init_ram(rtcram, NULL, "esp32c6.rtcram",
                            memmap[ESP32C6_MEMREGION_RTCFAST].size, &error_fatal);
      memory_region_add_subregion(sys_mem, memmap[ESP32C6_MEMREGION_RTCFAST].base, rtcram);
@@ -31671,7 +32873,7 @@ index d6b493b..6cf867b 100644
  
      esp32c6_load_firmware(machine);
  
-@@ -295,6 +346,7 @@ static void esp32c6_machine_init(MachineState *machine)
+@@ -295,6 +350,7 @@ static void esp32c6_machine_init(MachineState *machine)
  
      qdev_init_gpio_in_named(DEVICE(&ms->soc), esp32c6_reset_request,
                             ESP32C6_RESET_GPIO_NAME, 1);
@@ -31679,7 +32881,7 @@ index d6b493b..6cf867b 100644
  
      /* Initialize child objects */
      for (int i = 0; i < ESP32C6_UART_COUNT; ++i) {
-@@ -325,6 +377,7 @@ static void esp32c6_machine_init(MachineState *machine)
+@@ -325,6 +381,7 @@ static void esp32c6_machine_init(MachineState *machine)
      object_initialize_child(OBJECT(machine), "pcr", &ms->pcr, TYPE_ESP32C6_PCR);
      object_initialize_child(OBJECT(machine), "lp", &ms->lp, TYPE_ESP32C6_LP);
      object_initialize_child(OBJECT(machine), "spi_mem", &ms->spi_mem, TYPE_ESP32C6_SPI_MEM);
@@ -31687,7 +32889,7 @@ index d6b493b..6cf867b 100644
      object_initialize_child(OBJECT(machine), "i2c_ana_mst", &ms->i2c_ana_mst, TYPE_ESP32C6_I2C_ANA_MST);
      object_initialize_child(OBJECT(machine), "modem_lpcon", &ms->modem, TYPE_ESP32C6_MODEM);
  
-@@ -358,7 +411,7 @@ static void esp32c6_machine_init(MachineState *machine)
+@@ -358,7 +415,7 @@ static void esp32c6_machine_init(MachineState *machine)
  
      /* SPI1 (Flash) */
      {
@@ -31696,7 +32898,7 @@ index d6b493b..6cf867b 100644
          sysbus_realize(SYS_BUS_DEVICE(&ms->spi1), &error_fatal);
          MemoryRegion *mr = sysbus_mmio_get_region(SYS_BUS_DEVICE(&ms->spi1), 0);
          memory_region_add_subregion_overlap(sys_mem, DR_REG_SPI1_BASE, mr, 0);
-@@ -379,9 +432,13 @@ static void esp32c6_machine_init(MachineState *machine)
+@@ -379,9 +436,13 @@ static void esp32c6_machine_init(MachineState *machine)
  
      /* GPIO */
      {
@@ -31710,7 +32912,7 @@ index d6b493b..6cf867b 100644
      }
  
      /* Cache (EXTMEM) */
-@@ -419,6 +476,14 @@ static void esp32c6_machine_init(MachineState *machine)
+@@ -419,6 +480,14 @@ static void esp32c6_machine_init(MachineState *machine)
          qdev_connect_gpio_out_named(DEVICE(&ms->lp), ESP32C6_LP_RESET_GPIO, 0,
                                      qdev_get_gpio_in_named(DEVICE(&ms->soc),
                                          ESP32C6_RESET_GPIO_NAME, 0));
@@ -31725,7 +32927,7 @@ index d6b493b..6cf867b 100644
      }
  
      /* SPI0 MEM controller (MMU, timing calibration) */
-@@ -427,9 +492,38 @@ static void esp32c6_machine_init(MachineState *machine)
+@@ -427,9 +496,52 @@ static void esp32c6_machine_init(MachineState *machine)
              ms->spi_mem.flash_blk = blk;
          }
          ms->spi_mem.dcache_mr = &ms->cache.cache;
@@ -31742,6 +32944,20 @@ index d6b493b..6cf867b 100644
 +        sysbus_realize(SYS_BUS_DEVICE(&ms->xts_aes), &error_fatal);
 +        memory_region_add_subregion_overlap(sys_mem, ESP32C6_SPI_MEM_BASE + 0x300,
 +                                            sysbus_mmio_get_region(SYS_BUS_DEVICE(&ms->xts_aes), 0), 1);
++    }
++
++    /* Its PWM, and its remote control's senders, their clocks the PCR's. */
++    {
++        Esp32GpioState *gpio = ESP32_GPIO(&ms->gpio);
++        DeviceState *ledc = esp_ledc_create(OBJECT(machine), "esp32c6", gpio, &ms->pcr.regs[0x38 / 4],
++                                            qdev_get_gpio_in(intmatrix_dev, C6_LEDC_INTR_SOURCE));
++        DeviceState *rmt = esp_rmt_create(OBJECT(machine), "esp32c6", gpio, &ms->pcr.regs[0x30 / 4],
++                                          qdev_get_gpio_in(intmatrix_dev, C6_RMT_INTR_SOURCE));
++
++        memory_region_add_subregion_overlap(sys_mem, 0x60007000,
++                                            sysbus_mmio_get_region(SYS_BUS_DEVICE(ledc), 0), 0);
++        memory_region_add_subregion_overlap(sys_mem, 0x60006000,
++                                            sysbus_mmio_get_region(SYS_BUS_DEVICE(rmt), 0), 0);
 +    }
 +
 +    /* The ADC, which ESP-IDF calibrates as an application starts. */
@@ -31764,7 +32980,7 @@ index d6b493b..6cf867b 100644
      }
  
      /* I2C Analog Master */
-@@ -453,6 +547,66 @@ static void esp32c6_machine_init(MachineState *machine)
+@@ -453,6 +565,66 @@ static void esp32c6_machine_init(MachineState *machine)
          }
      }
  
@@ -31831,7 +33047,7 @@ index d6b493b..6cf867b 100644
      /* SHA */
      {
          ms->sha.parent.parent.gdma = ESP_GDMA(&ms->gdma);
-@@ -494,6 +648,8 @@ static void esp32c6_machine_init(MachineState *machine)
+@@ -494,6 +666,8 @@ static void esp32c6_machine_init(MachineState *machine)
      /* MODEM_LPCON (modem clock control) */
      {
          sysbus_realize(SYS_BUS_DEVICE(&ms->modem), &error_fatal);
@@ -31840,7 +33056,7 @@ index d6b493b..6cf867b 100644
          MemoryRegion *mr = sysbus_mmio_get_region(SYS_BUS_DEVICE(&ms->modem), 0);
          memory_region_add_subregion_overlap(sys_mem, ESP32C6_MODEM_BASE, mr, 0);
      }
-@@ -552,6 +708,9 @@ static void esp32c6_machine_init(MachineState *machine)
+@@ -552,6 +726,9 @@ static void esp32c6_machine_init(MachineState *machine)
      /* Catch-all for the entire peripheral address space (priority -1000).
       * Specific devices mapped above at priority 0 take precedence. */
      create_unimplemented_device("esp32c6.peripherals", ESP32C6_IO_START_ADDR, 0x100000);
@@ -32907,7 +34123,7 @@ index 5866207..eef1567 100644
  config XTENSA_ESP32S3
      bool
 diff --git a/hw/xtensa/esp32.c b/hw/xtensa/esp32.c
-index c3cf32e..1567d04 100644
+index c3cf32e..53fc63c 100644
 --- a/hw/xtensa/esp32.c
 +++ b/hw/xtensa/esp32.c
 @@ -9,7 +9,10 @@
@@ -32987,7 +34203,16 @@ index c3cf32e..1567d04 100644
          for (int i = 0; i < ESP32_SPI_COUNT; ++i) {
              device_cold_reset(DEVICE(&s->spi[i]));
          }
-@@ -229,6 +260,15 @@ static void esp32_cpu_stall(void* opaque, int n, int level)
+@@ -186,6 +217,8 @@ static void esp32_soc_reset(DeviceState *dev)
+             device_cold_reset(DEVICE(&s->i2c[i]));
+         }
+         device_cold_reset(DEVICE(&s->twai));
++        device_cold_reset(s->ledc);
++        device_cold_reset(s->rmt);
+         device_cold_reset(DEVICE(&s->efuse));
+         if (s->eth) {
+             device_cold_reset(s->eth);
+@@ -229,6 +262,15 @@ static void esp32_cpu_stall(void* opaque, int n, int level)
      }
  }
  
@@ -33003,7 +34228,7 @@ index c3cf32e..1567d04 100644
  static void esp32_clk_update(void* opaque, int n, int level)
  {
      Esp32SocState *s = ESP32_SOC(opaque);
-@@ -252,6 +292,21 @@ static void esp32_clk_update(void* opaque, int n, int level)
+@@ -252,6 +294,21 @@ static void esp32_clk_update(void* opaque, int n, int level)
      clock_update_hz(s->cpu_clk, cpu_clk_freq);
  }
  
@@ -33025,7 +34250,7 @@ index c3cf32e..1567d04 100644
  static void esp32_soc_add_periph_device(MemoryRegion *dest, void* dev, hwaddr dport_base_addr)
  {
      MemoryRegion *mr = sysbus_mmio_get_region(SYS_BUS_DEVICE(dev), 0);
-@@ -271,6 +326,56 @@ static void esp32_soc_add_unimp_device(MemoryRegion *dest, const char* name, hwa
+@@ -271,6 +328,56 @@ static void esp32_soc_add_unimp_device(MemoryRegion *dest, const char* name, hwa
      g_free(name_apb);
  }
  
@@ -33082,7 +34307,7 @@ index c3cf32e..1567d04 100644
  static void esp32_soc_realize(DeviceState *dev, Error **errp)
  {
      Esp32SocState *s = ESP32_SOC(dev);
-@@ -307,6 +412,7 @@ static void esp32_soc_realize(DeviceState *dev, Error **errp)
+@@ -307,6 +414,7 @@ static void esp32_soc_realize(DeviceState *dev, Error **errp)
      memory_region_init_ram(dram, NULL, "esp32.dram",
                             memmap[ESP32_MEMREGION_DRAM].size, &error_fatal);
      memory_region_add_subregion(sys_mem, memmap[ESP32_MEMREGION_DRAM].base, dram);
@@ -33090,7 +34315,7 @@ index c3cf32e..1567d04 100644
  
      memory_region_init_ram(iram, NULL, "esp32.iram",
                             memmap[ESP32_MEMREGION_IRAM].size, &error_fatal);
-@@ -323,6 +429,9 @@ static void esp32_soc_realize(DeviceState *dev, Error **errp)
+@@ -323,6 +431,9 @@ static void esp32_soc_realize(DeviceState *dev, Error **errp)
      memory_region_init_ram(rtcslow, NULL, "esp32.rtcslow",
                             memmap[ESP32_MEMREGION_RTCSLOW].size, &error_fatal);
      memory_region_add_subregion(sys_mem, memmap[ESP32_MEMREGION_RTCSLOW].base, rtcslow);
@@ -33100,7 +34325,7 @@ index c3cf32e..1567d04 100644
  
      /* RTC Fast memory is only accessible by the PRO CPU */
  
-@@ -332,6 +441,20 @@ static void esp32_soc_realize(DeviceState *dev, Error **errp)
+@@ -332,6 +443,20 @@ static void esp32_soc_realize(DeviceState *dev, Error **errp)
  
      memory_region_init_alias(rtcfast_d, NULL, "esp32.rtcfast_d", rtcfast_i, 0, memmap[ESP32_MEMREGION_RTCFAST_D].size);
      memory_region_add_subregion(&s->cpu_specific_mem[0], memmap[ESP32_MEMREGION_RTCFAST_D].base, rtcfast_d);
@@ -33121,7 +34346,17 @@ index c3cf32e..1567d04 100644
  
      for (int i = 0; i < ms->smp.cpus; ++i) {
          qdev_realize(DEVICE(&s->cpu[i]), NULL, &error_fatal);
-@@ -414,6 +537,8 @@ static void esp32_soc_realize(DeviceState *dev, Error **errp)
+@@ -404,9 +529,6 @@ static void esp32_soc_realize(DeviceState *dev, Error **errp)
+     qdev_realize(DEVICE(&s->aes), &s->periph_bus, &error_fatal);
+     esp32_soc_add_periph_device(sys_mem, &s->aes, DR_REG_AES_BASE);
+ 
+-    qdev_realize(DEVICE(&s->ledc), &s->periph_bus, &error_fatal);
+-    esp32_soc_add_periph_device(sys_mem, &s->ledc, DR_REG_LEDC_BASE);
+-
+     qdev_realize(DEVICE(&s->rtc_cntl), &s->rtc_bus, &error_fatal);
+     esp32_soc_add_periph_device(sys_mem, &s->rtc_cntl, DR_REG_RTCCNTL_BASE);
+ 
+@@ -414,6 +536,8 @@ static void esp32_soc_realize(DeviceState *dev, Error **errp)
                                  qdev_get_gpio_in_named(dev, ESP32_RTC_DIG_RESET_GPIO, 0));
      qdev_connect_gpio_out_named(DEVICE(&s->rtc_cntl), ESP32_RTC_CLK_UPDATE_GPIO, 0,
                                  qdev_get_gpio_in_named(dev, ESP32_RTC_CLK_UPDATE_GPIO, 0));
@@ -33130,7 +34365,7 @@ index c3cf32e..1567d04 100644
      for (int i = 0; i < ms->smp.cpus; ++i) {
          qdev_connect_gpio_out_named(DEVICE(&s->rtc_cntl), ESP32_RTC_CPU_RESET_GPIO, i,
                                      qdev_get_gpio_in_named(dev, ESP32_RTC_CPU_RESET_GPIO, i));
-@@ -421,8 +546,37 @@ static void esp32_soc_realize(DeviceState *dev, Error **errp)
+@@ -421,8 +545,39 @@ static void esp32_soc_realize(DeviceState *dev, Error **errp)
                                      qdev_get_gpio_in_named(dev, ESP32_RTC_CPU_STALL_GPIO, i));
      }
  
@@ -33154,6 +34389,8 @@ index c3cf32e..1567d04 100644
 +    s->gpio.pin_off = 0x88;
 +    s->gpio.int_apart = 0x14;
 +    s->gpio.pins = 40;
++    s->gpio.out_sel_off = 0x530;
++    s->gpio.out_sel_bits = 9;
      qdev_realize(DEVICE(&s->gpio), &s->periph_bus, &error_fatal);
      esp32_soc_add_periph_device(sys_mem, &s->gpio, DR_REG_GPIO_BASE);
 +    /* The pins that wake it from sleep, and the one RTCIO register that
@@ -33168,7 +34405,7 @@ index c3cf32e..1567d04 100644
  
      for (int i = 0; i < ESP32_UART_COUNT; ++i) {
          const hwaddr uart_base[] = {DR_REG_UART_BASE, DR_REG_UART1_BASE, DR_REG_UART2_BASE};
-@@ -525,9 +679,46 @@ static void esp32_soc_realize(DeviceState *dev, Error **errp)
+@@ -525,9 +680,46 @@ static void esp32_soc_realize(DeviceState *dev, Error **errp)
      esp32_soc_add_periph_device(sys_mem, &s->rgb, DR_REG_FRAMEBUF_BASE);
      memory_region_add_subregion_overlap(sys_mem, esp32_memmap[ESP32_MEMREGION_FRAMEBUF].base, &s->rgb.vram, 0);
  
@@ -33216,7 +34453,27 @@ index c3cf32e..1567d04 100644
      esp32_soc_add_unimp_device(sys_mem, "esp32.iomux", DR_REG_IO_MUX_BASE, 0x2000);
      esp32_soc_add_unimp_device(sys_mem, "esp32.hinf", DR_REG_HINF_BASE, 0x1000);
      esp32_soc_add_unimp_device(sys_mem, "esp32.slc", DR_REG_SLC_BASE, 0x1000);
-@@ -654,6 +845,12 @@ static void esp32_soc_init(Object *obj)
+@@ -535,7 +727,13 @@ static void esp32_soc_realize(DeviceState *dev, Error **errp)
+     esp32_soc_add_unimp_device(sys_mem, "esp32.apbctrl", DR_REG_APB_CTRL_BASE, 0x1000);
+     esp32_soc_add_unimp_device(sys_mem, "esp32.i2s0", DR_REG_I2S_BASE, 0x1000);
+     esp32_soc_add_unimp_device(sys_mem, "esp32.i2s1", DR_REG_I2S1_BASE, 0x1000);
+-    esp32_soc_add_unimp_device(sys_mem, "esp32.rmt", DR_REG_RMT_BASE, 0x1000);
++    /* Its PWM, and its remote control's senders. */
++    s->ledc = esp_ledc_create(OBJECT(s), "esp32", &s->gpio, NULL,
++                              qdev_get_gpio_in(DEVICE(&s->intmatrix), ETS_LEDC_INTR_SOURCE));
++    esp32_soc_add_periph_device(sys_mem, s->ledc, DR_REG_LEDC_BASE);
++    s->rmt = esp_rmt_create(OBJECT(s), "esp32", &s->gpio, NULL,
++                            qdev_get_gpio_in(DEVICE(&s->intmatrix), ETS_RMT_INTR_SOURCE));
++    esp32_soc_add_periph_device(sys_mem, s->rmt, DR_REG_RMT_BASE);
+     esp32_soc_add_unimp_device(sys_mem, "esp32.pcnt", DR_REG_PCNT_BASE, 0x1000);
+ 
+     /* Emulation of a fake register used to mark that the chip is run via QEMU */
+@@ -649,11 +847,16 @@ static void esp32_soc_init(Object *obj)
+ 
+     object_initialize_child(obj, "aes", &s->aes, TYPE_ESP32_AES);
+ 
+-    object_initialize_child(obj, "ledc", &s->ledc, TYPE_ESP32_LEDC);
+ 
      object_initialize_child(obj, "rsa", &s->rsa, TYPE_ESP32_RSA);
  
      object_initialize_child(obj, "efuse", &s->efuse, TYPE_ESP32_EFUSE);
@@ -33229,7 +34486,7 @@ index c3cf32e..1567d04 100644
  
      object_initialize_child(obj, "flash_enc", &s->flash_enc, TYPE_ESP32_FLASH_ENCRYPTION);
  
-@@ -665,6 +862,7 @@ static void esp32_soc_init(Object *obj)
+@@ -665,6 +868,7 @@ static void esp32_soc_init(Object *obj)
      qdev_init_gpio_in_named(DEVICE(s), esp32_cpu_reset, ESP32_RTC_CPU_RESET_GPIO, ESP32_CPU_COUNT);
      qdev_init_gpio_in_named(DEVICE(s), esp32_cpu_stall, ESP32_RTC_CPU_STALL_GPIO, ESP32_CPU_COUNT);
      qdev_init_gpio_in_named(DEVICE(s), esp32_clk_update, ESP32_RTC_CLK_UPDATE_GPIO, 1);
@@ -33237,7 +34494,7 @@ index c3cf32e..1567d04 100644
      qdev_init_gpio_in_named(DEVICE(s), esp32_timg_cpu_reset, ESP32_TIMG_WDT_CPU_RESET_GPIO, 2);
      qdev_init_gpio_in_named(DEVICE(s), esp32_timg_sys_reset, ESP32_TIMG_WDT_SYS_RESET_GPIO, 2);
  }
-@@ -710,6 +908,11 @@ struct Esp32MachineState {
+@@ -710,6 +914,11 @@ struct Esp32MachineState {
  
      Esp32SocState esp32;
      DeviceState *flash_dev;
@@ -33249,7 +34506,7 @@ index c3cf32e..1567d04 100644
  };
  #define TYPE_ESP32_MACHINE MACHINE_TYPE_NAME("esp32")
  
-@@ -777,6 +980,20 @@ static void esp32_machine_init_openeth(Esp32SocState *ss)
+@@ -777,6 +986,20 @@ static void esp32_machine_init_openeth(Esp32SocState *ss)
      hwaddr desc_base = reg_base + 0x400;
      qemu_irq irq = qdev_get_gpio_in(DEVICE(&ss->intmatrix), ETS_ETH_MAC_INTR_SOURCE);
  
@@ -33270,7 +34527,7 @@ index c3cf32e..1567d04 100644
      DeviceState* open_eth_dev = qemu_create_nic_device("open_eth", true, NULL);
      if (!open_eth_dev) {
          return;
-@@ -790,6 +1007,23 @@ static void esp32_machine_init_openeth(Esp32SocState *ss)
+@@ -790,6 +1013,23 @@ static void esp32_machine_init_openeth(Esp32SocState *ss)
      memory_region_add_subregion(sys_mem, desc_base, sysbus_mmio_get_region(sbd, 1));
  }
  
@@ -33294,7 +34551,7 @@ index c3cf32e..1567d04 100644
  static void esp32_machine_init_sd(Esp32SocState *ss)
  {
      DriveInfo *dinfo = drive_get(IF_SD, 0, 0);
-@@ -806,6 +1040,224 @@ static void esp32_machine_init_sd(Esp32SocState *ss)
+@@ -806,6 +1046,224 @@ static void esp32_machine_init_sd(Esp32SocState *ss)
      }
  }
  
@@ -33519,7 +34776,7 @@ index c3cf32e..1567d04 100644
  static void esp32_machine_init(MachineState *machine)
  {
      BlockBackend* blk = NULL;
-@@ -844,6 +1296,34 @@ static void esp32_machine_init(MachineState *machine)
+@@ -844,6 +1302,34 @@ static void esp32_machine_init(MachineState *machine)
      esp32_machine_init_i2c(ss);
  
      esp32_machine_init_openeth(ss);
@@ -33554,7 +34811,7 @@ index c3cf32e..1567d04 100644
  
      esp32_machine_init_sd(ss);
  
-@@ -946,6 +1426,21 @@ static void esp32_machine_class_init(ObjectClass *oc, void *data)
+@@ -946,6 +1432,21 @@ static void esp32_machine_class_init(ObjectClass *oc, void *data)
      mc->default_cpus = 2;
      mc->default_ram_size = 0;
      mc->fixup_ram_size = esp32_fixup_ram_size;
@@ -33577,7 +34834,7 @@ index c3cf32e..1567d04 100644
  
  static const TypeInfo esp32_info = {
 diff --git a/hw/xtensa/esp32s3.c b/hw/xtensa/esp32s3.c
-index 5a60acf..44dc2ca 100644
+index 5a60acf..00c4ba5 100644
 --- a/hw/xtensa/esp32s3.c
 +++ b/hw/xtensa/esp32s3.c
 @@ -9,6 +9,9 @@
@@ -33590,8 +34847,12 @@ index 5a60acf..44dc2ca 100644
  #include "qemu/log.h"
  #include "qemu/error-report.h"
  #include "qemu/units.h"
-@@ -22,6 +25,9 @@
+@@ -20,8 +23,13 @@
+ #include "hw/sysbus.h"
+ #include "hw/xtensa/xtensa_memory.h"
  #include "hw/misc/unimp.h"
++#include "hw/misc/esp_ledc.h"
++#include "hw/misc/esp_rmt.h"
  #include "hw/irq.h"
  #include "hw/i2c/i2c.h"
 +#include "hw/i2c/esp_i2c_v2.h"
@@ -33600,7 +34861,7 @@ index 5a60acf..44dc2ca 100644
  #include "hw/qdev-properties.h"
  
  #include "qemu/osdep.h"
-@@ -49,6 +55,8 @@
+@@ -49,6 +57,8 @@
  #include "hw/misc/esp32s3_cache.h"
  #include "hw/char/esp32s3_uart.h"
  #include "hw/misc/esp32s3_rng.h"
@@ -33609,7 +34870,7 @@ index 5a60acf..44dc2ca 100644
  
  #include "hw/nvram/esp32s3_efuse.h"
  #include "hw/xtensa/esp32s3_clk.h"
-@@ -61,6 +69,9 @@
+@@ -61,6 +71,9 @@
  #include "hw/timer/esp32s3_timg.h"
  #include "hw/timer/esp32s3_systimer.h"
  #include "hw/gpio/esp32s3_gpio.h"
@@ -33619,7 +34880,7 @@ index 5a60acf..44dc2ca 100644
  #include "hw/misc/esp32s3_xts_aes.h"
  #include "hw/misc/esp32s3_pms.h"
  #include "hw/net/can/esp32s3_twai.h"
-@@ -120,9 +131,11 @@ typedef struct Esp32s3SocState {
+@@ -120,9 +133,11 @@ typedef struct Esp32s3SocState {
  
      /*< public >*/
      XtensaCPU cpu[ESP32S3_CPU_COUNT];
@@ -33631,7 +34892,7 @@ index 5a60acf..44dc2ca 100644
      Esp32s3RngState rng;
      Esp32S3TWAIState twai;
  
-@@ -159,6 +172,8 @@ typedef struct Esp32s3SocState {
+@@ -159,6 +174,8 @@ typedef struct Esp32s3SocState {
      uint32_t requested_reset;
      /* What RTC_CNTL's stall line last asked for, per core. */
      bool cpu_stall_level[ESP32S3_CPU_COUNT];
@@ -33640,7 +34901,7 @@ index 5a60acf..44dc2ca 100644
      /* Runs while a core reset by the other core is still held. */
      QEMUTimer *cpu_reset_hold[ESP32S3_CPU_COUNT];
  } Esp32s3SocState;
-@@ -194,15 +209,31 @@ static void esp32s3_dig_reset(void *opaque, int n, int level)
+@@ -194,15 +211,31 @@ static void esp32s3_dig_reset(void *opaque, int n, int level)
      }
  }
  
@@ -33676,7 +34937,7 @@ index 5a60acf..44dc2ca 100644
  
      if (hold == env->runstall) {
          return;
-@@ -249,6 +280,36 @@ static void esp32s3_reset_one_core_work(CPUState *cs, run_on_cpu_data data)
+@@ -249,6 +282,36 @@ static void esp32s3_reset_one_core_work(CPUState *cs, run_on_cpu_data data)
      esp32s3_reset_one_core(data.host_ptr, cs->cpu_index);
  }
  
@@ -33713,7 +34974,7 @@ index 5a60acf..44dc2ca 100644
  static void esp32s3_cpu_reset(void* opaque, int n, int level)
  {
      Esp32s3SocState *s = ESP32S3_SOC(opaque);
-@@ -275,12 +336,7 @@ static void esp32s3_cpu_reset(void* opaque, int n, int level)
+@@ -275,12 +338,7 @@ static void esp32s3_cpu_reset(void* opaque, int n, int level)
              timer_mod(s->cpu_reset_hold[n], qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) +
                        ESP32S3_CPU_RESET_HOLD_NS);
              esp32s3_update_runstall(s, n);
@@ -33727,7 +34988,7 @@ index 5a60acf..44dc2ca 100644
              return;
          }
  
-@@ -310,6 +366,7 @@ static void esp32s3_soc_reset(DeviceState *dev)
+@@ -310,6 +368,7 @@ static void esp32s3_soc_reset(DeviceState *dev)
          for (int i = 0; i < ESP32S3_UART_COUNT; ++i) {
              device_cold_reset(DEVICE(&s->uart[i]));
          }
@@ -33735,7 +34996,7 @@ index 5a60acf..44dc2ca 100644
      }
      if (s->requested_reset & ESP32S3_SOC_RESET_PROCPU) {
          esp32s3_reset_one_core(s, 0);
-@@ -422,6 +479,9 @@ struct Esp32s3MachineState {
+@@ -422,6 +481,9 @@ struct Esp32s3MachineState {
  
      Esp32s3SocState esp32s3;
      DeviceState *flash_dev;
@@ -33745,7 +35006,7 @@ index 5a60acf..44dc2ca 100644
  };
  #define TYPE_ESP32S3_MACHINE MACHINE_TYPE_NAME("esp32s3")
  
-@@ -453,6 +513,24 @@ static void esp32s3_init_openeth(Esp32s3SocState *ms)
+@@ -453,6 +515,24 @@ static void esp32s3_init_openeth(Esp32s3SocState *ms)
  }
  
  
@@ -33770,7 +35031,7 @@ index 5a60acf..44dc2ca 100644
  static void esp32s3_soc_realize(DeviceState *dev, Error **errp)
  {
      Esp32s3SocState *s = ESP32S3_SOC(dev);
-@@ -493,6 +571,9 @@ static void esp32s3_soc_realize(DeviceState *dev, Error **errp)
+@@ -493,6 +573,9 @@ static void esp32s3_soc_realize(DeviceState *dev, Error **errp)
      memory_region_init_ram(rtcfast, NULL, "esp32s3.rtcfast",
                             memmap[ESP32S3_MEMREGION_RTCFAST].size, &error_fatal);
      memory_region_add_subregion(sys_mem, memmap[ESP32S3_MEMREGION_RTCFAST].base, rtcfast);
@@ -33780,7 +35041,7 @@ index 5a60acf..44dc2ca 100644
  
      for (int i = 0; i < ms->smp.cpus; ++i) {
          qdev_realize(DEVICE(&s->cpu[i]), NULL, &error_fatal);
-@@ -509,6 +590,7 @@ static void esp32s3_soc_realize(DeviceState *dev, Error **errp)
+@@ -509,6 +592,7 @@ static void esp32s3_soc_realize(DeviceState *dev, Error **errp)
  
      qdev_realize(DEVICE(&s->rtc_cntl), &s->rtc_bus, &error_fatal);
      esp32s3_soc_add_periph_device(sys_mem, &s->rtc_cntl, DR_REG_RTCCNTL_BASE);
@@ -33788,7 +35049,7 @@ index 5a60acf..44dc2ca 100644
  
      qdev_connect_gpio_out_named(DEVICE(&s->rtc_cntl), ESP32S3_RTC_DIG_RESET_GPIO, 0,
                                  qdev_get_gpio_in_named(dev, ESP32S3_RTC_DIG_RESET_GPIO, 0));
-@@ -628,6 +710,12 @@ static void esp32s3_soc_init(Object *obj)
+@@ -628,6 +712,12 @@ static void esp32s3_soc_init(Object *obj)
          {
              s->cpu[i].env.sregs[PRID] = 0xabab;
          }
@@ -33801,7 +35062,7 @@ index 5a60acf..44dc2ca 100644
  
          snprintf(name, sizeof(name), "cpu%d-mem", i);
          memory_region_init(&s->cpu_specific_mem[i], NULL, name, UINT32_MAX);
-@@ -661,8 +749,11 @@ static void esp32s3_soc_init(Object *obj)
+@@ -661,8 +751,11 @@ static void esp32s3_soc_init(Object *obj)
  
      qdev_init_gpio_in_named(DEVICE(s), esp32s3_dig_reset,  ESP32S3_RTC_DIG_RESET_GPIO, 1);
      qdev_init_gpio_in_named(DEVICE(s), esp32s3_cpu_reset,  ESP32S3_RTC_CPU_RESET_GPIO, ESP32S3_CPU_COUNT);
@@ -33813,7 +35074,7 @@ index 5a60acf..44dc2ca 100644
  
      object_initialize_child(obj, "twai", &s->twai, TYPE_ESP32S3_TWAI);
  
-@@ -716,6 +807,95 @@ static void esp32s3_soc_add_unimp_device(MemoryRegion *dest, const char* name, h
+@@ -716,6 +809,95 @@ static void esp32s3_soc_add_unimp_device(MemoryRegion *dest, const char* name, h
      g_free(name_apb);
  }
  
@@ -33909,7 +35170,7 @@ index 5a60acf..44dc2ca 100644
  static void esp32s3_machine_init(MachineState *machine)
  {
      DriveInfo *dinfo = drive_get(IF_MTD, 0, 0);
-@@ -756,6 +936,7 @@ static void esp32s3_machine_init(MachineState *machine)
+@@ -756,6 +938,7 @@ static void esp32s3_machine_init(MachineState *machine)
      object_initialize_child(OBJECT(ss), "efuse", &ss->efuse, TYPE_ESP32S3_EFUSE);
      object_initialize_child(OBJECT(ss), "jtag", &ss->jtag, TYPE_ESP32C3_JTAG);
      object_initialize_child(OBJECT(ss), "gpio", &ss->gpio, TYPE_ESP32S3_GPIO);
@@ -33917,7 +35178,7 @@ index 5a60acf..44dc2ca 100644
      object_initialize_child(OBJECT(ss), "rng", &ss->rng, TYPE_ESP32S3_RNG);
  
      object_initialize_child(OBJECT(ss), "clock", &ss->clock, TYPE_ESP32S3_CLOCK);
-@@ -833,7 +1014,12 @@ static void esp32s3_machine_init(MachineState *machine)
+@@ -833,7 +1016,12 @@ static void esp32s3_machine_init(MachineState *machine)
  
      /* System clock realization */
      {
@@ -33930,7 +35191,7 @@ index 5a60acf..44dc2ca 100644
          MemoryRegion *mr = sysbus_mmio_get_region(SYS_BUS_DEVICE(&ss->clock), 0);
          memory_region_add_subregion_overlap(sys_mem, DR_REG_SYSTEM_BASE, mr, 0);
          /* Connect the IRQ lines to the interrupt matrix */
-@@ -856,6 +1042,8 @@ static void esp32s3_machine_init(MachineState *machine)
+@@ -856,6 +1044,8 @@ static void esp32s3_machine_init(MachineState *machine)
          /* Connect the Watchdog interrupt line to the interrupt matrix */
          qdev_connect_gpio_out_named(DEVICE(&ss->timg[0]), ESP32S3_WDT_IRQ_INTERRUPT, 0,
                                      qdev_get_gpio_in(intmatrix_dev, ETS_TG0_WDT_LEVEL_INTR_SOURCE));
@@ -33939,7 +35200,7 @@ index 5a60acf..44dc2ca 100644
      }
      {
          sysbus_realize(SYS_BUS_DEVICE(&ss->timg[1]), &error_fatal);
-@@ -870,6 +1058,8 @@ static void esp32s3_machine_init(MachineState *machine)
+@@ -870,6 +1060,8 @@ static void esp32s3_machine_init(MachineState *machine)
          /* Connect the Watchdog interrupt line to the interrupt matrix */
          qdev_connect_gpio_out_named(DEVICE(&ss->timg[1]), ESP32S3_WDT_IRQ_INTERRUPT, 0,
                                      qdev_get_gpio_in(intmatrix_dev, ETS_TG1_WDT_LEVEL_INTR_SOURCE));
@@ -33948,7 +35209,7 @@ index 5a60acf..44dc2ca 100644
      }
  
      /* System timer */
-@@ -884,16 +1074,133 @@ static void esp32s3_machine_init(MachineState *machine)
+@@ -884,16 +1076,135 @@ static void esp32s3_machine_init(MachineState *machine)
      }
  
  
@@ -33974,6 +35235,8 @@ index 5a60acf..44dc2ca 100644
 +        ss->gpio.parent.int_apart = 0xc;
 +        ss->gpio.parent.pins = ESP_GPIO_MAX_PINS;
 +        ss->gpio.parent.iomux_first = 4;
++        ss->gpio.parent.out_sel_off = 0x554;
++        ss->gpio.parent.out_sel_bits = 9;
 +        ss->gpio.parent.num_gpios = ESP_GPIO_MAX_PINS;
          sysbus_realize(SYS_BUS_DEVICE(&ss->gpio), &error_fatal);
          MemoryRegion *mr = sysbus_mmio_get_region(SYS_BUS_DEVICE(&ss->gpio), 0);
@@ -34084,7 +35347,20 @@ index 5a60acf..44dc2ca 100644
  
      }
  
-@@ -1003,6 +1310,14 @@ static void esp32s3_machine_init(MachineState *machine)
+@@ -999,10 +1310,26 @@ static void esp32s3_machine_init(MachineState *machine)
+         memory_region_add_subregion_overlap(sys_mem, esp32s3_memmap[ESP32S3_MEMREGION_FRAMEBUF].base, &ss->rgb.vram, 0);
+     }
+ 
+-    esp32s3_soc_add_unimp_device(sys_mem, "esp32s3.rmt", DR_REG_RMT_BASE, 0x1000);
++    /* Its PWM, and its remote control's senders. */
++    {
++        DeviceState *intmatrix = DEVICE(&ss->intmatrix);
++
++        esp32s3_soc_add_periph_device(sys_mem, esp_ledc_create(OBJECT(ss), "esp32s3", ESP32_GPIO(&ss->gpio), NULL,
++                                      qdev_get_gpio_in(intmatrix, ETS_LEDC_INTR_SOURCE)), DR_REG_LEDC_BASE);
++        esp32s3_soc_add_periph_device(sys_mem, esp_rmt_create(OBJECT(ss), "esp32s3", ESP32_GPIO(&ss->gpio), NULL,
++                                      qdev_get_gpio_in(intmatrix, ETS_RMT_INTR_SOURCE)), DR_REG_RMT_BASE);
++    }
      esp32s3_soc_add_unimp_device(sys_mem, "esp32s3.iomux", DR_REG_IO_MUX_BASE, 0x2000);
  
      
@@ -34099,7 +35375,7 @@ index 5a60acf..44dc2ca 100644
      esp32s3_machine_init_sd(ss);
  
      /* Need MMU initialized prior to ELF loading,
-@@ -1114,6 +1429,16 @@ static void esp32s3_machine_class_init(ObjectClass *oc, void *data)
+@@ -1114,6 +1441,16 @@ static void esp32s3_machine_class_init(ObjectClass *oc, void *data)
      mc->default_cpus = 2;
      mc->default_ram_size = 0;
      mc->fixup_ram_size = esp32s3_fixup_ram_size;
@@ -36495,7 +37771,7 @@ index 406711d..e9890a2 100644
  /**
   * @brief Function only meant to be used by inherited classes
 diff --git a/include/hw/gpio/esp32_gpio.h b/include/hw/gpio/esp32_gpio.h
-index 39d8733..1361f88 100644
+index 39d8733..285c638 100644
 --- a/include/hw/gpio/esp32_gpio.h
 +++ b/include/hw/gpio/esp32_gpio.h
 @@ -14,7 +14,7 @@ REG32(GPIO_STRAP, 0x0038)
@@ -36521,7 +37797,7 @@ index 39d8733..1361f88 100644
      uint32_t out_off;       /* GPIO_OUT_REG offset */
      uint32_t out_w1ts_off;  /* GPIO_OUT_W1TS_REG offset */
      uint32_t out_w1tc_off;  /* GPIO_OUT_W1TC_REG offset */
-@@ -41,11 +42,44 @@ typedef struct Esp32GpioState {
+@@ -41,11 +42,65 @@ typedef struct Esp32GpioState {
      uint32_t enable_w1tc_off;
      uint32_t in_off;        /* GPIO_IN_REG offset */
  
@@ -36549,6 +37825,19 @@ index 39d8733..1361f88 100644
 +    uint32_t int_apart;     /* from these two to those of the pins above 31 */
 +    uint32_t pcpu_int_bit;  /* a pin's enable for the PRO CPU: 15, or 13 on one with one CPU */
 +
++    /* The matrix: which peripheral's signal each pin puts out, the
++     * register's simple GPIO where it is the pin's own, and who tells what
++     * a signal is doing, in words. */
++    uint32_t out_sel[ESP_GPIO_MAX_PINS];
++    uint32_t out_sel_off;   /* GPIO_FUNC0_OUT_SEL_CFG, or 0 where it is not modelled */
++    uint32_t out_sel_bits;  /* the signal's: 9, or 8 on the C3 and C6; the top one is the simple GPIO */
++    struct Esp32GpioSignals {
++        unsigned first;
++        unsigned count;
++        char *(*said)(void *opaque, unsigned n, bool inverted);
++        void *opaque;
++    } signals[4];
++
      /* IO_MUX state */
      uint32_t iomux_regs[ESP_GPIO_MAX_PINS];
      uint32_t num_gpios;
@@ -36562,6 +37851,14 @@ index 39d8733..1361f88 100644
 +/* Whether a pin enabled to wake light sleep, bit 10 of its register, is at
 + * the level it asks for. */
 +bool esp32_gpio_wakes(Esp32GpioState *s);
++
++/* `count` signals of a peripheral's from `first` on, and what says what the
++ * n-th of them is at, text to be freed, for the "levels" property. */
++void esp32_gpio_signals(Esp32GpioState *s, unsigned first, unsigned count,
++                        char *(*said)(void *opaque, unsigned n, bool inverted), void *opaque);
++
++/* The pins that put out `signal`, and those of them that invert it. */
++uint64_t esp32_gpio_pins_of(Esp32GpioState *s, unsigned signal, uint64_t *inverted);
 +
  typedef struct Esp32GpioClass {
      SysBusDeviceClass parent_class;
@@ -37816,6 +39113,176 @@ index 0000000..cffc571
 +    int64_t zero_us[2];
 +    QEMUTimer *alarm[2];
 +};
+diff --git a/include/hw/misc/esp_ledc.h b/include/hw/misc/esp_ledc.h
+new file mode 100644
+index 0000000..0d8999c
+--- /dev/null
++++ b/include/hw/misc/esp_ledc.h
+@@ -0,0 +1,69 @@
++/*
++ * The LED PWM controller of the ESP32, C3, S3 and C6.
++ *
++ * This program is free software; you can redistribute it and/or modify
++ * it under the terms of the GNU General Public License version 2 or
++ * (at your option) any later version.
++ */
++#pragma once
++
++#include "hw/sysbus.h"
++#include "hw/gpio/esp32_gpio.h"
++
++#define TYPE_ESP_LEDC "misc.esp.ledc"
++OBJECT_DECLARE_SIMPLE_TYPE(EspLedcState, ESP_LEDC)
++
++#define ESP_LEDC_CHANNELS 16    /* the ESP32's, eight of each speed */
++#define ESP_LEDC_TIMERS   8
++#define ESP_LEDC_RANGES   16    /* of a C6 channel's gamma RAM */
++
++typedef struct EspLedcChip {
++    unsigned channels;
++    unsigned timers;            /* 8, the first four the high-speed ones', or 4 */
++    uint32_t timer_at;          /* TIMER0_CONF */
++    uint32_t int_at;            /* INT_RAW, then ST, ENA and CLR */
++    uint32_t conf_at;           /* LEDC_CONF */
++    unsigned signal;            /* channel 0's in the GPIO matrix */
++    unsigned div_shift;         /* of TIMER_CONF: the divider, the rest above it */
++    unsigned duty_end;          /* INT's bit for channel 0's fade */
++    unsigned fast_hz;           /* the internal RC oscillator */
++} EspLedcChip;
++
++typedef struct EspLedcTimer {
++    uint32_t conf;              /* in force */
++    int64_t since;              /* when the counter was `count` */
++    double count;
++    int64_t overflows_from;     /* INT_RAW's overflow last cleared */
++} EspLedcTimer;
++
++typedef struct EspLedcChannel {
++    uint32_t conf0;             /* in force */
++    uint32_t hpoint;
++    bool pending;               /* DUTY_START seen, PARA_UP not yet */
++    bool fading;
++    int32_t duty;               /* 16ths, at `from` */
++    int64_t from;
++    unsigned ranges;
++    uint32_t range[ESP_LEDC_RANGES];    /* as the C6's gamma RAM has them */
++} EspLedcChannel;
++
++struct EspLedcState {
++    SysBusDevice parent_obj;
++    MemoryRegion iomem;
++    qemu_irq irq;
++    QEMUTimer *timer;
++
++    const EspLedcChip *chip;
++    uint32_t *sclk;             /* the C6's PCR_LEDC_SCLK_CONF, or NULL */
++
++    uint32_t regs[0x200 / 4];
++    uint32_t raw;
++    EspLedcTimer timers[ESP_LEDC_TIMERS];
++    EspLedcChannel channels[ESP_LEDC_CHANNELS];
++    uint32_t gamma[ESP_LEDC_CHANNELS][ESP_LEDC_RANGES];
++};
++
++/* The chip's, "esp32", "esp32c3", "esp32s3" or "esp32c6", a child of
++ * `owner`, its outputs told by the pins of `gpio`. */
++DeviceState *esp_ledc_create(Object *owner, const char *chip, Esp32GpioState *gpio,
++                             uint32_t *sclk, qemu_irq irq);
+diff --git a/include/hw/misc/esp_rmt.h b/include/hw/misc/esp_rmt.h
+new file mode 100644
+index 0000000..b283645
+--- /dev/null
++++ b/include/hw/misc/esp_rmt.h
+@@ -0,0 +1,89 @@
++/*
++ * The remote control transceiver (RMT) of the ESP32, C3, S3 and C6, its
++ * transmitters.
++ *
++ * This program is free software; you can redistribute it and/or modify
++ * it under the terms of the GNU General Public License version 2 or
++ * (at your option) any later version.
++ */
++#pragma once
++
++#include "hw/sysbus.h"
++#include "hw/gpio/esp32_gpio.h"
++
++#define TYPE_ESP_RMT "misc.esp.rmt"
++OBJECT_DECLARE_SIMPLE_TYPE(EspRmtState, ESP_RMT)
++
++#define ESP_RMT_SENDERS 8       /* the ESP32's; four on the S3, two on the C3 and C6 */
++#define ESP_RMT_WORDS   512
++
++typedef struct EspRmtChip {
++    unsigned channels;          /* blocks of memory, a sender or a receiver to each */
++    unsigned senders;
++    unsigned words;             /* a block */
++    uint32_t memory_at;
++    uint32_t conf_at;           /* channel 0's CONF0 */
++    unsigned conf_size;         /* 8 on the ESP32, which has a CONF1 to each */
++    uint32_t status_at;
++    uint32_t int_at;            /* INT_RAW, then ST, ENA and CLR */
++    uint32_t carrier_at;
++    uint32_t limit_at;          /* TX_LIM */
++    uint32_t sys_at;            /* SYS_CONF, or the ESP32's APB_CONF */
++    unsigned signal;            /* sender 0's in the GPIO matrix */
++} EspRmtChip;
++
++/* What was sent, from a start to its end. */
++typedef struct EspRmtFrame {
++    uint64_t pins;              /* those it went out on and nobody has read it from */
++    uint64_t inverted;
++    double tick;                /* ns */
++    double carrier_hz;          /* 0 for none */
++    double carrier_part;
++    bool carrier_high;
++    bool open;                  /* being sent */
++    bool looped;
++    unsigned left_out;          /* past what a frame here holds */
++    GArray *pulses;             /* uint16_t as in the memory: level in bit 15, ticks */
++} EspRmtFrame;
++
++typedef struct EspRmtSender {
++    struct EspRmtState *owner;
++    QEMUTimer *timer;
++    unsigned at;                /* the next word, from the channel's first */
++    unsigned since_limit;       /* words since the threshold's interrupt */
++    double time;                /* when what was read has been sent, ns */
++    uint32_t event;             /* INT bits at that time */
++    bool sending;
++    bool ends;                  /* at that time */
++    bool waiting;               /* for a word to be written again */
++    bool looping;
++    unsigned loops;
++    double loop_ns;
++    unsigned fifo;              /* the bus's place by CHnDATA */
++    EspRmtFrame *frame;
++} EspRmtSender;
++
++struct EspRmtState {
++    SysBusDevice parent_obj;
++    MemoryRegion iomem;
++    qemu_irq irq;
++
++    const EspRmtChip *chip;
++    uint32_t *sclk;             /* the C6's PCR_RMT_SCLK_CONF, or NULL */
++    Esp32GpioState *gpio;
++
++    uint32_t regs[0x100 / 4];
++    uint32_t raw;
++    uint32_t memory[ESP_RMT_WORDS];
++    unsigned long fresh[BITS_TO_LONGS(ESP_RMT_WORDS)];
++    EspRmtSender sender[ESP_RMT_SENDERS];
++
++    GQueue frames;              /* EspRmtFrame, the oldest first */
++    unsigned lost;              /* frames pushed out unread */
++    int asked;                  /* the pin "pulses" is read of */
++    unsigned read;              /* how much of the first of its frames has been */
++};
++
++/* As esp_ledc_create(). */
++DeviceState *esp_rmt_create(Object *owner, const char *chip, Esp32GpioState *gpio,
++                            uint32_t *sclk, qemu_irq irq);
 diff --git a/include/hw/misc/esp_saradc.h b/include/hw/misc/esp_saradc.h
 new file mode 100644
 index 0000000..f04eda0
@@ -38302,7 +39769,7 @@ index 2e8de0b..d6fc5ba 100644
  
  
 diff --git a/include/hw/xtensa/esp32.h b/include/hw/xtensa/esp32.h
-index 2493bd6..efba13d 100644
+index 2493bd6..269a59f 100644
 --- a/include/hw/xtensa/esp32.h
 +++ b/include/hw/xtensa/esp32.h
 @@ -1,6 +1,10 @@
@@ -38316,7 +39783,23 @@ index 2493bd6..efba13d 100644
  #include "hw/hw.h"
  #include "target/xtensa/cpu.h"
  #include "hw/misc/esp32_reg.h"
-@@ -52,6 +56,14 @@ typedef struct Esp32SocState {
+@@ -11,7 +15,8 @@
+ #include "hw/misc/esp32_rng.h"
+ #include "hw/misc/esp32_sha.h"
+ #include "hw/misc/esp32_aes.h"
+-#include "hw/misc/esp32_ledc.h"
++#include "hw/misc/esp_ledc.h"
++#include "hw/misc/esp_rmt.h"
+ #include "hw/misc/esp32_rsa.h"
+ #include "hw/timer/esp32_frc_timer.h"
+ #include "hw/timer/esp32_timg.h"
+@@ -48,10 +53,19 @@ typedef struct Esp32SocState {
+     Esp32ShaState sha;
+     Esp32AesState aes;
+     Esp32RsaState rsa;
+-    Esp32LEDCState ledc;
++    DeviceState *ledc;
++    DeviceState *rmt;
      Esp32EfuseState efuse;
      Esp32FlashEncryptionState flash_enc;
      ESPRgbState rgb;

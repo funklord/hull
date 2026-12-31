@@ -41,6 +41,20 @@ fail() {
 	printf '%s\n' "$2" | sed 's/^/    /'
 }
 
+# A chip's PWM and its remote control, by mp_pulses.py: machine, chip, a free
+# pin with another after it, and what to call it.
+sends_pulses() {
+	sent=$(XDG_RUNTIME_DIR=$root/run-lora timeout 150 python3 -I "$(cd "$(dirname "$0")" && pwd)/board/mp_pulses.py" "$hull" "$1" "$root/$1.out" "$2" "$3" 2>&1)
+	cases=$((cases + 4))
+	printf '%s\n' "$sent" | grep -qx "pwm $3=pwm right" || fail "$4's PWM is not at the rate and duty it was set to" "$sent"
+	printf '%s\n' "$sent" | grep -qx 'fade right' || fail "$4's PWM does not fade as long and as far as it was told" "$sent"
+	{ printf '%s\n' "$sent" | grep -Eqx 'remote carrier 38004\.8 33\.0 1 1:9000000 0:4500000 1:560000 0:560000' &&
+		printf '%s\n' "$sent" | grep -Eqx "round carrier 38004\.8 33\.0 1 1:50000 0:150000 loop $(($3 + 1))=rmt sending" &&
+		printf '%s\n' "$sent" | grep -qx "idle $(($3 + 1))=rmt 0"; } ||
+		fail "$4's infrared frame is not what it was given, or does not go round until told" "$sent"
+	printf '%s\n' "$sent" | grep -qx 'lights right' || fail "$4 does not send 150 lights their colours" "$sent"
+}
+
 # sar_offsets CHIP SAID: what test/board/mp_sar.py said of a C3's, C6's or
 # S3's SARs with an offset for each attenuation, ADC1's 40, 60, 80 and 100
 # steps and ADC2's 30, 50, 70 and 90: ESP-IDF's search at each finds its
@@ -2040,7 +2054,7 @@ open(sys.argv[1], "wb").write(d)' "$root/nand.img"
 		printf '(machine (backend pc) (hostname "mps") (source "image:./mp.fw") (tuning (pc (machine esp32-devkitc) (icount 3))))\n' \
 			> "$root/mps.conf"
 		(cd "$root" && XDG_RUNTIME_DIR=$root/run-lora HULL_ESP_LORA_QEMU=$LORA_QEMU \
-			exec timeout -k 2 240 "$hull" run -f "$root/mps.conf" > "$root/mps.out" 2>&1) &
+			exec timeout -k 2 340 "$hull" run -f "$root/mps.conf" > "$root/mps.out" 2>&1) &
 		runner=$!
 		tries=0
 		until grep -aq 'MicroPython v' "$root/mps.out" 2> /dev/null || [ "$tries" -ge 120 ]; do
@@ -2048,6 +2062,7 @@ open(sys.argv[1], "wb").write(d)' "$root/nand.img"
 			sleep 0.5
 		done
 		sleep 2
+		sends_pulses mps esp32 18 "an ESP32"
 		said=$(XDG_RUNTIME_DIR=$root/run-lora timeout 200 python3 -I "$(cd "$(dirname "$0")" && pwd)/board/mp_sleep.py" "$hull" mps 2>&1)
 		pins=$(XDG_RUNTIME_DIR=$root/run-lora timeout 20 "$hull" exec mps -- pin 40 1 2>&1)
 		XDG_RUNTIME_DIR=$root/run-lora timeout 30 "$hull" stop mps > /dev/null 2>&1
@@ -2098,7 +2113,7 @@ open(sys.argv[2], "wb").write(d + b"\xff" * (4 * 1024 * 1024 - len(d)))' "$c6" "
 		printf '(machine (backend pc) (hostname "c6mp") (source "image:./c6mp.fw") (tuning (pc (machine esp32c6) (icount 3))))\n' \
 			> "$root/c6mp.conf"
 		(cd "$root" && XDG_RUNTIME_DIR=$root/run-lora HULL_ESP_LORA_QEMU=$LORA_QEMU \
-			exec timeout -k 2 600 "$hull" run -f "$root/c6mp.conf" > "$root/c6mp.out" 2>&1) &
+			exec timeout -k 2 700 "$hull" run -f "$root/c6mp.conf" > "$root/c6mp.out" 2>&1) &
 		runner=$!
 		tries=0
 		until grep -aq 'MicroPython v' "$root/c6mp.out" 2> /dev/null || [ "$tries" -ge 120 ]; do
@@ -2129,6 +2144,7 @@ open(sys.argv[2], "wb").write(d + b"\xff" * (4 * 1024 * 1024 - len(d)))' "$c6" "
 		steady=$(XDG_RUNTIME_DIR=$root/run-lora timeout 250 python3 -I "$(cd "$(dirname "$0")" && pwd)/board/mp_adc.py" "$hull" c6mp 2>&1)
 		timer=$(XDG_RUNTIME_DIR=$root/run-lora timeout 250 python3 -I "$(cd "$(dirname "$0")" && pwd)/board/mp_timer.py" "$hull" c6mp 2>&1)
 		# Asleep and woken, by the timer and by a pin's EXT1.
+		sends_pulses c6mp esp32c6 18 "an ESP32-C6"
 		slept=$(XDG_RUNTIME_DIR=$root/run-lora timeout 200 python3 -I "$(cd "$(dirname "$0")" && pwd)/board/mp_sleep.py" "$hull" c6mp ext1 2>&1)
 		sar=$(XDG_RUNTIME_DIR=$root/run-lora timeout 250 python3 -I "$(cd "$(dirname "$0")" && pwd)/board/mp_sar.py" "$hull" c6mp c6 2>&1)
 		XDG_RUNTIME_DIR=$root/run-lora timeout 30 "$hull" stop c6mp > /dev/null 2>&1
@@ -2306,7 +2322,7 @@ open(sys.argv[2], "wb").write(d + b"\xff" * (4 * 1024 * 1024 - len(d)))' "$c6" "
 		printf '(machine (backend pc) (hostname "s3mp") (memory "8M") (source "image:./s3mp.fw") (tuning (pc (machine heltec-wifi-lora-32-v3) (lora "s3") (icount 3))))\n' \
 			> "$root/s3mp.conf"
 		(cd "$root" && XDG_RUNTIME_DIR=$root/run-lora HULL_ESP_LORA_QEMU=$LORA_QEMU \
-			exec timeout -k 2 600 "$hull" run -f "$root/s3mp.conf" > "$root/s3mp.out" 2>&1) &
+			exec timeout -k 2 700 "$hull" run -f "$root/s3mp.conf" > "$root/s3mp.out" 2>&1) &
 		runner=$!
 		tries=0
 		until grep -aq 'MicroPython v' "$root/s3mp.out" 2> /dev/null || [ "$tries" -ge 120 ]; do
@@ -2327,6 +2343,7 @@ open(sys.argv[2], "wb").write(d + b"\xff" * (4 * 1024 * 1024 - len(d)))' "$c6" "
 		said=$(XDG_RUNTIME_DIR=$root/run-lora timeout 100 python3 -I "$(cd "$(dirname "$0")" && pwd)/board/mp_pin.py" "$hull" s3mp "$root/s3mp.out" 2>&1)
 		# Pin 47, whose registers are the second of each pair.
 		high=$(XDG_RUNTIME_DIR=$root/run-lora timeout 100 python3 -I "$(cd "$(dirname "$0")" && pwd)/board/mp_pin.py" "$hull" s3mp "$root/s3mp.out" 47 2>&1)
+		sends_pulses s3mp esp32s3 6 "an ESP32-S3"
 		slept=$(XDG_RUNTIME_DIR=$root/run-lora timeout 300 python3 -I "$(cd "$(dirname "$0")" && pwd)/board/mp_sleep.py" "$hull" s3mp ext1 2>&1)
 		bus=$(XDG_RUNTIME_DIR=$root/run-lora timeout 160 python3 -I "$(cd "$(dirname "$0")" && pwd)/board/mp_bus.py" "$hull" s3mp radio watchdog 2>&1)
 		sar=$(XDG_RUNTIME_DIR=$root/run-lora timeout 250 python3 -I "$(cd "$(dirname "$0")" && pwd)/board/mp_sar.py" "$hull" s3mp s3 2>&1)
@@ -2625,7 +2642,7 @@ open(sys.argv[2], "wb").write(d + b"\xff" * (4 * 1024 * 1024 - len(d)))' "$c3" "
 		printf '(machine (backend pc) (hostname "c3s") (source "image:./c3.fw") (tuning (pc (machine esp32c3) (icount 3))))\n' \
 			> "$root/c3s.conf"
 		(cd "$root" && XDG_RUNTIME_DIR=$root/run-lora HULL_ESP_LORA_QEMU=$LORA_QEMU \
-			exec timeout -k 2 200 "$hull" run -f "$root/c3s.conf" > "$root/c3s.out" 2>&1) &
+			exec timeout -k 2 300 "$hull" run -f "$root/c3s.conf" > "$root/c3s.out" 2>&1) &
 		runner=$!
 		tries=0
 		until grep -aq 'MicroPython v' "$root/c3s.out" 2> /dev/null || [ "$tries" -ge 120 ]; do
@@ -2633,6 +2650,7 @@ open(sys.argv[2], "wb").write(d + b"\xff" * (4 * 1024 * 1024 - len(d)))' "$c3" "
 			sleep 0.5
 		done
 		sleep 2
+		sends_pulses c3s esp32c3 6 "an ESP32-C3"
 		said=$(XDG_RUNTIME_DIR=$root/run-lora timeout 150 python3 -I "$(cd "$(dirname "$0")" && pwd)/board/mp_sleep.py" "$hull" c3s timer 2>&1)
 		sar=$(XDG_RUNTIME_DIR=$root/run-lora timeout 250 python3 -I "$(cd "$(dirname "$0")" && pwd)/board/mp_sar.py" "$hull" c3s c3 2>&1)
 		XDG_RUNTIME_DIR=$root/run-lora timeout 30 "$hull" stop c3s > /dev/null 2>&1

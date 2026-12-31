@@ -1,0 +1,89 @@
+"""mp_pulses.py -- the PWM and the remote control of an ESP32, C3, C6 or S3
+under hull, MicroPython its firmware (test/board_test.sh): a PWM's rate and
+duty by `hull exec ID -- pin`, a fade of 50 ms by its registers, and by
+`hull exec ID -- pulses` an infrared frame with its carrier, one that goes
+round, and 150 lights' colours, a list ten times the peripheral's memory.
+Usage: mp_pulses.py HULL ID OUTPUT CHIP PIN, OUTPUT the run's, which the
+console's answers are read from, PIN and the one after it free. Every wait
+ends."""
+import re
+import subprocess
+import sys
+import time
+
+hull, machine, output, chip = sys.argv[1:5]
+pin = int(sys.argv[5])
+LIGHTS = 150
+# LEDC's registers, INT_RAW among them and its bit for channel 0's fade
+ledc, raw, bit = {"esp32": (0x3ff59000, 0x180, 8), "esp32c3": (0x60019000, 0xc0, 4),
+                  "esp32s3": (0x60019000, 0xc0, 4), "esp32c6": (0x60007000, 0xc0, 4)}[chip]
+console = subprocess.Popen([hull, "exec", machine, "--", "console"], stdin=subprocess.PIPE,
+                           stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+asked = 0
+
+
+def do(lines, seconds=20):
+	"""The lines run, and what they gave `r`, told from the echo by a number."""
+	global asked
+	asked += 1
+	for line in [b"\x05"] + [line.encode() + b"\r" for line in lines] + \
+	            [b"print('u%s_%%d' %% %d, r)\r" % (str(pin).encode(), asked), b"\x04"]:
+		console.stdin.write(line)
+		console.stdin.flush()
+		time.sleep(0.3)
+	end = time.monotonic() + seconds
+	while time.monotonic() < end:
+		found = re.search(rb"\nu%d_%d ([^\r\n]*)\r?\n" % (pin, asked), open(output, "rb").read())
+		if found:
+			return found.group(1).decode()
+		time.sleep(0.1)
+	return "nothing"
+
+
+def say(*words):
+	return subprocess.run([hull, "exec", machine, "--", *words], capture_output=True, text=True,
+	                      timeout=60).stdout.strip()
+
+
+def colours(line):
+	"""A frame's bytes: a bit is 1 where its high time is the longer."""
+	highs = [int(word[2:]) for word in line.split() if word.startswith("1:")]
+	return bytes(sum((ns > 600) << 7 - k for k, ns in enumerate(highs[i:i + 8]))
+	             for i in range(0, len(highs) - 7, 8))
+
+
+time.sleep(1)
+do([f"import esp32, neopixel, time", "from machine import Pin, PWM, mem32 as m",
+    f"p = PWM(Pin({pin}), freq=1000, duty_u16=16384)", "r = p.freq()"])
+at = say("pin", str(pin)).split()
+print("pwm", at[0] if at else at, "right" if len(at) == 3 and abs(float(at[1]) - 1000) < 5 and
+      abs(float(at[2]) - 25) < 0.1 else at)
+
+# Ten steps up of 100, five periods each, from nothing.
+start = ["m[b + 260] = 0", "m[b + 256] = 1 | 5 << 1 | 100 << 11 | 10 << 21", "m[b + 384] = 1",
+         "m[b + 12] = -0x80000000"] if chip == "esp32c6" else \
+        ["m[b + 12] = -0x80000000 | 1 << 30 | 10 << 20 | 5 << 10 | 100"]
+said = do([f"b, w = {ledc}, {ledc + raw}", f"m[w + 12] = {1 << bit}", "m[b + 8] = 0", *start,
+           "m[b] = m[b] | 1 << 4; t = time.ticks_ms()", "time.sleep_ms(22)", "h = m[b + 16] >> 4",
+           f"while not m[w] >> {bit} & 1 and time.ticks_diff(time.ticks_ms(), t) < 500: pass", "",
+           "r = h, m[b + 16] >> 4, time.ticks_diff(time.ticks_ms(), t)"])
+half, full, took = [int(n) for n in re.findall(r"\d+", said)] if said.count(",") == 2 else (0, 0, 0)
+print("fade", "right" if 200 <= half <= 800 and full == 1000 and 45 <= took <= 80 else said)
+
+say("pulses", str(pin + 1))
+do([f"q = esp32.RMT(0, pin=Pin({pin + 1}), clock_div=80, tx_carrier=(38000, 33, 1))",
+    "q.write_pulses((9000, 4500, 560, 560), 1)", "r = q.wait_done(timeout=500)"])
+print("remote", say("pulses", str(pin + 1)))
+do(["q.loop(True)", "q.write_pulses((50, 150), 1)", "time.sleep_ms(20); r = 1"])
+print("round", say("pulses", str(pin + 1)), say("pin", str(pin + 1)))
+do(["q.loop(False); r = q.wait_done(timeout=500); q.deinit()"])
+print("idle", say("pin", str(pin + 1)))
+
+do([f"n = neopixel.NeoPixel(Pin({pin + 1}), {LIGHTS})",
+    f"for i in range({LIGHTS}): n[i] = (i * 3 & 255, i, 255 - i)", "", "n.write(); r = 1"])
+frames = say("pulses", str(pin + 1)).split("\n")
+want = bytes(v & 255 for i in range(LIGHTS) for v in (i, i * 3, 255 - i))
+print("lights", "right" if len(frames) == 1 and colours(frames[0]) == want else
+      f"{len(frames)} frames, {len(colours(frames[0]))} bytes: {frames[0][:200]}")
+console.terminate()
+console.wait()

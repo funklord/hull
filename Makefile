@@ -2810,6 +2810,10 @@ ESP_PATCH_NEW = hw/xtensa/esp8266.c \
                 include/hw/block/flash_fault.h \
                 hw/misc/esp32s3_wifi.c \
                 hw/misc/esp32c3_ble.c \
+                hw/misc/esp_ledc.c \
+                hw/misc/esp_rmt.c \
+                include/hw/misc/esp_ledc.h \
+                include/hw/misc/esp_rmt.h \
                 include/hw/misc/esp32c3_ble.h \
                 include/hw/misc/esp32s3_wifi.h \
                 include/hw/block/flash_busy.h \

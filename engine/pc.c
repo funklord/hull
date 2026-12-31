@@ -6290,7 +6290,13 @@ static hull_status said_stream(hull_core *core, hull_machine *m, const char *tex
 		free(st);
 		return fail(error, HULL_ERR_RUNTIME, "a socket for the answer could not be made");
 	}
-	/* Nobody reads yet, and what is said is far less than a socket holds. */
+	/* Nobody reads yet: what is said is less than the socket holds, which
+	 * for an ESP32's pulses it has to be told. */
+	{
+		int room = 512 * 1024;
+
+		(void)setsockopt(ends[1], SOL_SOCKET, SO_SNDBUF, &room, sizeof room);
+	}
 	if (send(ends[1], text, strlen(text), MSG_NOSIGNAL) != (ssize_t)strlen(text)) {
 		close(ends[0]);
 		close(ends[1]);
@@ -6768,7 +6774,114 @@ static hull_status usb_command(hull_machine *m, char *const *words, char *said, 
 	return HULL_OK;
 }
 
-/* `pin N LEVEL`; and an MT7628's `pin N`, what it is at, into `told`. */
+/* The QOM path of a device of an ESP32's, C3's, C6's or S3's, as its machine
+ * has it. */
+static const char *esp_device(const board *b, const char *name, char *path, size_t cap)
+{
+	int whole = strcmp(b->chip, "esp32") == 0 || strcmp(b->chip, "esp32s3") == 0;
+
+	snprintf(path, cap, "/machine/%s%s", whole ? "soc/" : "", name);
+	return path;
+}
+
+/* A string property of a device's, into `said`: 1, or 0 where it has none or
+ * the monitor did not answer. */
+static int read_property(hull_machine *m, const char *path, const char *property, char *said, size_t cap)
+{
+	char command[200];
+	int  good;
+
+	snprintf(command, sizeof command, "{\"execute\":\"qom-get\",\"arguments\":{\"path\":"
+	         "\"%s\",\"property\":\"%s\"}}\n", path, property);
+	said[0] = '\0';
+	pthread_mutex_lock(&m->monitor_lock);
+	good = monitor_say(m, "{\"execute\":\"query-status\"}\n", m->monitor_why, sizeof m->monitor_why) == NULL &&
+	       send(m->monitor, command, strlen(command), MSG_NOSIGNAL) == (ssize_t)strlen(command) &&
+	       monitor_answer_for(m, m->monitor_why, sizeof m->monitor_why, 5000L, said, cap) == 1;
+	pthread_mutex_unlock(&m->monitor_lock);
+	return good;
+}
+
+/* `pin N` of an ESP32, C3, C6 or S3: `N=0` or `N=1`, `N=pwm HZ PERCENT` where
+ * its PWM drives it, or `N=rmt LEVEL`, the level between frames, or `N=rmt
+ * sending`. */
+static hull_status read_esp_pin(hull_machine *m, const board *b, unsigned long pin, char *told, size_t cap,
+                                hull_error *error)
+{
+	char        said[4096];
+	char        path[48];
+	char        name[16];
+	const char *at = said;
+
+	if (!read_property(m, esp_device(b, "gpio", path, sizeof path), "levels", said, sizeof said))
+		return fail(error, HULL_ERR_RUNTIME, "an ESP32's pins are read on hull's newer build of qemu alone: "
+		            "`make esp-qemu-lora install-esp-qemu` in hull's source");
+	snprintf(name, sizeof name, "%lu=", pin);
+	while (strncmp(at, name, strlen(name)) != 0) {
+		if ((at = strchr(at, ' ')) == NULL)
+			return fail(error, HULL_ERR_RUNTIME, "the chip has no such pin");
+		at++;
+	}
+	snprintf(told, cap, "%.*s\n", (int)strcspn(at, " "), at);
+	for (char *c = told; *c != '\0'; c++)
+		if (*c == ':')
+			*c = ' ';
+	return HULL_OK;
+}
+
+/* `pulses N` of an ESP32, C3, C6 or S3: the frames its RMT sent out on pin N
+ * since they were last asked for, a line each: `carrier HZ PERCENT LEVEL`
+ * where there is one, the level it is on, then LEVEL:NANOSECONDS after each
+ * other, and `loop` where the frame goes round. At most 64 KiB and the frame
+ * that passes it, the rest for the next time. */
+static hull_status read_pulses(hull_machine *m, const char *pin, char **told, hull_error *error)
+{
+	const board  *b = board_named(m->machine_type);
+	char          command[200];
+	char          path[48];
+	char          said[9000];
+	char         *end = NULL;
+	unsigned long number = pin != NULL ? strtoul(pin, &end, 10) : 99u;
+	const char   *wrong;
+	char         *text;
+	size_t        have = 0u, room = 256u * 1024u;
+
+	if (!is_esp(b) || (strcmp(b->chip, "esp32") != 0 && strcmp(b->chip, "esp32c3") != 0 &&
+	                   strcmp(b->chip, "esp32c6") != 0 && strcmp(b->chip, "esp32s3") != 0))
+		return fail(error, HULL_ERR_UNSUPPORTED, "`pulses` is what the RMT of an ESP32, C3, C6 or S3 sent, "
+		            "and this has none");
+	if (pin == NULL || end == pin || *end != '\0' || number > 48u)
+		return fail(error, HULL_ERR_RUNTIME, "`pulses N`, N the pin");
+	snprintf(command, sizeof command, "{\"execute\":\"qom-set\",\"arguments\":{\"path\":"
+	         "\"%s\",\"property\":\"pulses\",\"value\":\"%lu\"}}\n",
+	         esp_device(b, "rmt", path, sizeof path), number);
+	if ((wrong = qmp(m, command)) != NULL)
+		return fail(error, HULL_ERR_RUNTIME, strstr(wrong, "PIN") != NULL ? "the chip has no such pin" :
+		            "an ESP32's pulses are kept by hull's newer build of qemu alone: "
+		            "`make esp-qemu-lora install-esp-qemu` in hull's source");
+	if ((text = malloc(room)) == NULL)
+		return fail(error, HULL_ERR_INTERNAL, "out of memory");
+	text[0] = '\0';
+	while (have + sizeof said < room && (have < 65536u || text[have - 1u] != '\n')) {
+		size_t n;
+
+		if (!read_property(m, path, "pulses", said, sizeof said)) {
+			free(text);
+			return fail(error, HULL_ERR_RUNTIME, "qemu did not say what the RMT sent");
+		}
+		if ((n = strlen(said)) == 0u)
+			break;
+		for (char *c = said; *c != '\0'; c++)
+			if (*c == '|')
+				*c = '\n';
+		memcpy(text + have, said, n + 1u);
+		have += n;
+	}
+	*told = text;
+	return HULL_OK;
+}
+
+/* `pin N LEVEL`; and an MT7628's or an ESP32's `pin N`, what it is at, into `told`. */
 static hull_status drive_pin(hull_machine *m, const char *pin, const char *level, char *told, size_t cap,
                              hull_error *error)
 {
@@ -6877,12 +6990,15 @@ static hull_status drive_pin(hull_machine *m, const char *pin, const char *level
 		return fail(error, HULL_ERR_UNSUPPORTED, "`pin` is an ESP32's, C3's, C6's or S3's, an ESP8266's, "
 		            "a B-L475E-IOT01A's or an MT7628's");
 	last = strcmp(b->chip, "esp32s3") == 0 ? 48u : strcmp(b->chip, "esp32") == 0 ? 39u : 31u;
+	if (pin != NULL && level == NULL && end != pin && *end == '\0' && number <= last && !is_esp8266(b))
+		return read_esp_pin(m, b, number, told, cap, error);
 	if (pin == NULL || level == NULL || end == pin || *end != '\0' || number > last ||
 	    (strcmp(level, "0") != 0 && strcmp(level, "1") != 0 && strcmp(level, "off") != 0))
-		return fail(error, HULL_ERR_RUNTIME, last == 48u ?
-		            "`pin N 0`, `pin N 1`, or `pin N off` for nothing driving it; N from 0 to 48" : last == 39u ?
-		            "`pin N 0`, `pin N 1`, or `pin N off` for nothing driving it; N from 0 to 39" :
-		            "`pin N 0`, `pin N 1`, or `pin N off` for nothing driving it; N from 0 to 31");
+		return fail(error, HULL_ERR_RUNTIME, is_esp8266(b) ?
+		            "`pin N 0`, `pin N 1`, or `pin N off` for nothing driving it; N from 0 to 16" : last == 48u ?
+		            "`pin N 0`, `pin N 1`, or `pin N off` for nothing driving it, and `pin N` for what it is at; N from 0 to 48" : last == 39u ?
+		            "`pin N 0`, `pin N 1`, or `pin N off` for nothing driving it, and `pin N` for what it is at; N from 0 to 39" :
+		            "`pin N 0`, `pin N 1`, or `pin N off` for nothing driving it, and `pin N` for what it is at; N from 0 to 31");
 	snprintf(command, sizeof command, "{\"execute\":\"qom-set\",\"arguments\":{\"path\":"
 	         "\"%s\",\"property\":\"drive\",\"value\":\"%lu=%s\"}}\n",
 	         strcmp(b->chip, "esp32") == 0 || strcmp(b->chip, "esp32s3") == 0 ? "/machine/soc/gpio" :
@@ -7219,10 +7335,22 @@ static hull_status pc_exec(hull_core *core, hull_machine *m, hull_buf spec, hull
 			free(words[i]);
 		return done == HULL_OK ? said_stream(core, m, told, out, error) : done;
 	}
+	/* `pulses N`: what an ESP32's remote control sent out on a pin. */
+	if (words[0] != NULL && strcmp(words[0], "pulses") == 0) {
+		char       *told = NULL;
+		hull_status done = read_pulses(m, words[1], &told, error);
+
+		for (unsigned i = 0u; i < count; i++)
+			free(words[i]);
+		if (done == HULL_OK)
+			done = said_stream(core, m, told, out, error);
+		free(told);
+		return done;
+	}
 	/* `pin N 0`, `1` or `off`: an ESP32's pin as a button or a sensor on the
 	 * board would drive it, which is also what wakes it from sleep. */
 	if (words[0] != NULL && strcmp(words[0], "pin") == 0) {
-		char        told[32] = "";
+		char        told[96] = "";
 		hull_status done = drive_pin(m, words[1], words[2], told, sizeof told, error);
 
 		for (unsigned i = 0u; i < count; i++)
