@@ -76,7 +76,9 @@ public class phone_widget {
 	}
 
 	/* A widget that tells when the app has drawn it: until then it shows
-	 * its first layout, or nothing. */
+	 * its first layout, or nothing, or for an app never run, "stopped", a
+	 * mask of Android's own (15 on), on which a touch opens nothing. That
+	 * one comes as the app's do, but of the package "android". */
 	static class told_view extends AppWidgetHostView {
 		/* What Android starts an app with lies over the screen at first
 		 * and takes a touch; past this long, in turns of 50 ms, the word of
@@ -93,8 +95,12 @@ public class phone_widget {
 
 		@Override public void updateAppWidget(RemoteViews views) {
 			super.updateAppWidget(views);
-			if (views != null && ask != null)
+			if (views == null || ask == null)
+				return;
+			if (name.startsWith(views.getPackage() + "/"))
 				post(this::tell);
+			else
+				Log.i(TAG, ask + " waits: a mask of " + views.getPackage() + " over " + name);
 		}
 
 		void tell() {

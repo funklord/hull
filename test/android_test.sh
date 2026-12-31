@@ -365,6 +365,9 @@ if [ -f "$(dirname "$hull")/hull-phone-widget.apk" ]; then
 	says "naming them" "$out" 'has several, name one: '
 	cases=$((cases + 1))
 	[ "$(home)" = "$launcher" ] || fail "a refused widget leaves the phone its launcher" "$(home)"
+	# Stopped, as an app never run is: Android's mask over its widget, which
+	# takes a touch and opens nothing, is not its widget drawn.
+	timeout 60 "$hull" exec "$id" -- am force-stop "${clock%%/*}" > /dev/null 2>&1
 	out=$(timeout 200 "$hull" exec "$id" -- widget "$clock" 250x110 2>&1)
 	density=$(timeout 60 "$hull" exec "$id" -- wm density 2>&1 | sed -n 's/^Physical density: //p')
 	cases=$((cases + 1))
