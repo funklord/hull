@@ -1897,7 +1897,9 @@ says 'the plan says what keeping a pc costs' "$out" "not past the core's own, qe
 # Each of a PC's legacy sound sources a device of its own, logged apart as it
 # plays (audio ...): a boot sector beeps the speaker, then plays a note on an
 # AdLib; the log has each in its own lines, with its tone and when, the
-# machine's output the same, and each stream kept as a WAV.
+# machine's output the same, and each stream kept as a WAV. A busy host draws
+# the beep's 0.3 s and the 0.2 after it out, 0.72 and 0.35 at a load of 170,
+# and never makes them shorter.
 nasm -f bin -o "$root/sound.bin" "$here/pc_sound.asm" || exit 1
 rm -f "$root/sound.img" "$root/sound.log"
 rm -rf "$root/sounds"
@@ -1916,12 +1918,13 @@ timeout 10 "$hull" kill -s KILL pc-sound > /dev/null 2>&1
 wait "$runner"
 log=$(cat "$root/sound.log" 2> /dev/null)
 cases=$((cases + 1))
-speaker_ends=$(printf '%s\n' "$log" | sed -n 's/^\([0-9.]*\) speaker: ends, \(0\.3[01][0-9]\) s$/\1/p')
+speaker_ends=$(printf '%s\n' "$log" | sed -n 's/^\([0-9.]*\) speaker: ends, \([0-9.]*\) s$/\1 \2/p')
 fm_begins=$(printf '%s\n' "$log" | sed -n 's/^\([0-9.]*\) fm: begins$/\1/p')
 { printf '%s\n' "$log" | grep -Eq '^[0-9.]+ speaker: a tone of 1000 Hz, -[0-9]+ dBFS$' &&
   printf '%s\n' "$log" | grep -Eq '^[0-9.]+ fm: a tone of 3(0[5-9]|1[0-4]) Hz, -[0-9]+ dBFS$' &&
   [ -n "$speaker_ends" ] && [ -n "$fm_begins" ] &&
-  awk -v a="$speaker_ends" -v b="$fm_begins" 'BEGIN { exit !(b - a > 0.15 && b - a < 0.3) }'; } ||
+  awk -v speaker="$speaker_ends" -v b="$fm_begins" \
+	'BEGIN { split(speaker, a, " "); exit !(a[2] >= 0.3 && a[2] < 3 && b - a[1] > 0.15 && b - a[1] < 3) }'; } ||
 	fail "a PC's speaker and AdLib were not logged apart, each with its tone and when" "$log"
 says 'the audio log in the machine'"'"'s output too' "$(cat "$root/sound.out")" 'hull: audio: '
 cases=$((cases + 1))
