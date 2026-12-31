@@ -150,9 +150,28 @@ static struct {
 static uint32_t      next_ticket = 1u;
 static int           pending_full_said;
 
+/* A line costs some 5 ms, on a console that is a serial port, and what is
+ * said here may come with each frame: the first, second, fourth, eighth of
+ * a kind is said, `what` being one literal at each place. */
 static void say(const char *what, const char *detail)
 {
-	fprintf(stderr, "hull-agent: air: %s: %s\n", what, detail);
+	static struct {
+		const char *what;
+		uint64_t    times;
+	}        kinds[16];
+	unsigned k = 0u;
+
+	while (k < 15u && kinds[k].what != NULL && kinds[k].what != what)
+		k++;
+	kinds[k].what = what;
+	kinds[k].times++;
+	if ((kinds[k].times & (kinds[k].times - 1u)) != 0u)
+		return;
+	if (kinds[k].times == 1u)
+		fprintf(stderr, "hull-agent: air: %s: %s\n", what, detail);
+	else
+		fprintf(stderr, "hull-agent: air: %s: %s (%llu times by now)\n", what, detail,
+		        (unsigned long long)kinds[k].times);
 }
 
 /* --- generic netlink ---------------------------------------------------- */
@@ -235,6 +254,17 @@ static int answer(message *reply)
 		}
 	}
 	return -EPROTO;
+}
+
+/* Whether what hwsim refused was a frame for a radio that is off, or on
+ * another channel than the frame's: EINVAL to both, and an air carries
+ * every channel's frames to every machine, so it is no news. */
+static int off_channel(const struct nlmsghdr *h, const struct nlmsgerr *e)
+{
+	size_t whole = NL_HEAD + sizeof(struct nlmsgerr) + GENL_HEAD;
+
+	return e->error == -EINVAL && h->nlmsg_len >= whole && e->msg.nlmsg_type == (uint16_t)family &&
+	       ((const struct genlmsghdr *)((const unsigned char *)&e->msg + NL_HEAD))->cmd == HWSIM_CMD_FRAME;
 }
 
 /* Attribute `type` of a message's generic body, its value and length. */
@@ -827,7 +857,7 @@ void hull_air_from_radios(void)
 			if (h->nlmsg_type == NLMSG_ERROR && h->nlmsg_len >= NL_HEAD + sizeof(struct nlmsgerr)) {
 				const struct nlmsgerr *e = (const struct nlmsgerr *)((const unsigned char *)h + NL_HEAD);
 
-				if (e->error != 0)
+				if (e->error != 0 && !off_channel(h, e))
 					say("hwsim refused what it was given", strerror(-e->error));
 			} else if (h->nlmsg_type == (uint16_t)family && h->nlmsg_len >= NL_HEAD + GENL_HEAD &&
 			           g->cmd == HWSIM_CMD_FRAME) {

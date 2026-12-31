@@ -325,7 +325,12 @@ busy() { # the busy_us of 2412 MHz
 	timeout 10 "$hull" air "$air" channels 2> /dev/null | awk '$1 == 2412 { sub(/busy_us=/, "", $3); print $3 }'
 }
 sleep 2
+# Meanwhile the fourth pings its own access point on its quiet channel: what
+# another carries costs it nothing, or a machine's agent is behind by it.
+timeout 30 "$hull" exec s4 -- ping -c 20 -i 0.3 -W 5 192.168.80.1 > "$dir/quiet.out" 2>&1 & p4=$!
 send s1 192.168.79.1 5201 "$dir/alone"
+wait $p4
+quiet=$(sed -n 's|^rtt [^=]*= [0-9.]*/\([0-9]*\)[0-9.]*/.*|\1|p' "$dir/quiet.out")
 # How often its rate control was told a frame had to be sent again.
 again=$(timeout 10 "$hull" exec s1 -- iw dev wlan0 station dump 2>&1 |
 	awk '/tx packets:/ { packets = $3 } /tx retries:/ { retries = $3 } END { print packets + 0, retries + 0 }')
@@ -367,15 +372,22 @@ share=$(( (${after:-0} - ${before:-0}) * 100 / ((ended - began) / 1000 + 1) ))
 measured="joined:$joined; kbit/s: alone $alone $alone4; two $two1 $two2; three $three1 $three2 $three3; apart $apart1 $apart4; 2412 MHz busy $share% while three sent
 $channels
 $ports
+$(for v in alone alone4 two1 two2 three1 three2 three3 apart1 apart4; do
+	[ -s "$dir/$v" ] || { printf '%s said:\n' "$v"; tail -4 "$dir/$v.raw"; }
+done 2>&1)
 $(grep -h 'air: ' "$dir"/ap6.out "$dir"/ap7.out "$dir"/s[1-4].out 2> /dev/null)"
 printf 'air: time: %s\n' "$measured" | head -1
 cases=$((cases + 1))
-[ "$joined" = " s1 s2 s3 s4" ] && [ "$alone" -gt 1500 ] && [ "$alone" -lt 6000 ] ||
+[ "$joined" = " s1 s2 s3 s4" ] && [ "$alone" -gt 1500 ] && [ "$alone" -lt 6000 ] &&
+	[ "$alone4" -gt 1500 ] && [ "$alone4" -lt 6000 ] ||
 	fail "a station alone at 6 Mbit/s did not send between 1.5 and 6 Mbit/s" "$measured
 $(cat "$dir/alone.raw" 2> /dev/null)"
 cases=$((cases + 1))
 [ "${again% *}" -gt 100 ] && [ "${again#* }" -le $((${again% *} / 10)) ] ||
 	fail "a station alone was told its frames, each acknowledged, had to be sent again" "packets and retries: $again"
+cases=$((cases + 1))
+[ "${quiet:-9999}" -lt 250 ] ||
+	fail "a station's pings waited on another channel's traffic" "$(tail -4 "$dir/quiet.out")"
 cases=$((cases + 1))
 for v in $two1 $two2; do
 	[ $((v * 10)) -ge $((alone * 3)) ] && [ $((v * 10)) -le $((alone * 7)) ] || v=bad
