@@ -14,6 +14,7 @@ what it sends is read from the capture. Prints a line of each:
   again 1           a ping answered after all that
 Every wait ends."""
 import os
+import re
 import struct
 import subprocess
 import sys
@@ -36,7 +37,10 @@ def inject(frame, count=1):
 def lines():
 	try:
 		with open(output, "rb") as said:
-			return said.read().decode("ascii", "replace").replace("\r", "").split("\n")
+			text = said.read().decode("ascii", "replace").replace("\r", "")
+			# The emulator's warnings share the file, and fall within a
+			# line of the board's as it is being written.
+			return re.sub(r"qemu-system-avr: warning: [^\n]*\n", "", text).split("\n")
 	except OSError:
 		return []
 
