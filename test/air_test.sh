@@ -326,6 +326,9 @@ busy() { # the busy_us of 2412 MHz
 }
 sleep 2
 send s1 192.168.79.1 5201 "$dir/alone"
+# How often its rate control was told a frame had to be sent again.
+again=$(timeout 10 "$hull" exec s1 -- iw dev wlan0 station dump 2>&1 |
+	awk '/tx packets:/ { packets = $3 } /tx retries:/ { retries = $3 } END { print packets + 0, retries + 0 }')
 send s4 192.168.80.1 5201 "$dir/alone4"
 send s1 192.168.79.1 5201 "$dir/two1" & p1=$!
 send s2 192.168.79.1 5202 "$dir/two2" & p2=$!
@@ -370,6 +373,9 @@ cases=$((cases + 1))
 [ "$joined" = " s1 s2 s3 s4" ] && [ "$alone" -gt 1500 ] && [ "$alone" -lt 6000 ] ||
 	fail "a station alone at 6 Mbit/s did not send between 1.5 and 6 Mbit/s" "$measured
 $(cat "$dir/alone.raw" 2> /dev/null)"
+cases=$((cases + 1))
+[ "${again% *}" -gt 100 ] && [ "${again#* }" -le $((${again% *} / 10)) ] ||
+	fail "a station alone was told its frames, each acknowledged, had to be sent again" "packets and retries: $again"
 cases=$((cases + 1))
 for v in $two1 $two2; do
 	[ $((v * 10)) -ge $((alone * 3)) ] && [ $((v * 10)) -le $((alone * 7)) ] || v=bad

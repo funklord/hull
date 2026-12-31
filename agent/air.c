@@ -655,6 +655,20 @@ static void tell_status(unsigned k, int aired)
 	if (!aired)
 		flags &= ~HWSIM_TX_STAT_ACK;
 	pending[k].used = 0;
+	/* What was acknowledged was so at the first try of the first rate, as
+	 * nothing here is sent twice. The kernel's own list, handed back as it
+	 * came, says that each rate before the last was tried its count of
+	 * times in vain, and its rate control believes it. */
+	if (flags & HWSIM_TX_STAT_ACK)
+		for (size_t r = 0u, first = 1u; r + 2u <= pending[k].info_length; r += 2u) {
+			if (first && (signed char)pending[k].info[r] >= 0 && pending[k].info[r + 1u] != 0u) {
+				pending[k].info[r + 1u] = 1u;
+				first = 0u;
+			} else {
+				pending[k].info[r]      = 0xffu;
+				pending[k].info[r + 1u] = 0u;
+			}
+		}
 	begin(&m, (uint16_t)family, HWSIM_CMD_TX_INFO_FRAME, 0u);
 	if (put(&m, HWSIM_ATTR_ADDR_TRANSMITTER, pending[k].from, 6u) != 0 || put_u32(&m, HWSIM_ATTR_FLAGS, flags) != 0 ||
 	    put_u32(&m, HWSIM_ATTR_SIGNAL, (uint32_t)HULL_AIR_NEAR) != 0 ||
