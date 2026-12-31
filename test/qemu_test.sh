@@ -3455,6 +3455,29 @@ if [ -r "$(dirname "$hull")/vmlinuz-hull" ]; then
 		has 4 '^load=ok$'
 		has 4 '^list= phy0 phy1$'
 		refute_out '^load=[^o]'
+		# And by themselves as they are asked for: the kernel's ciphers for
+		# a program, AF_ALG, by the host's own modprobe and python3.
+		if [ -x /usr/sbin/modprobe ] || [ -x /sbin/modprobe ]; then
+			cat > "$root/alg.py" <<'EOF'
+import hashlib, socket
+s = socket.socket(socket.AF_ALG, socket.SOCK_SEQPACKET)
+s.bind(("hash", "hmac(md5)"))
+s.setsockopt(socket.SOL_ALG, socket.ALG_SET_KEY, b"key")
+s = socket.socket(socket.AF_ALG, socket.SOCK_SEQPACKET)
+s.bind(("skcipher", "cbc(aes)"))
+s = socket.socket(socket.AF_ALG, socket.SOCK_SEQPACKET)
+s.bind(("hash", "sha1"))
+asked, _ = s.accept()
+asked.sendall(b"hull")
+print("alg", asked.recv(20) == hashlib.sha1(b"hull").digest())
+EOF
+			printf '(machine (source "dir:/") (backend vm) (mutable overlay) (network none) %s (command "python3" "-I" "%s"))\n' \
+				'(tuning (vm (kernel hull)))' "$(cd "$root" && pwd)/alg.py" > "$root/khalg.conf"
+			name='hull'"'"'s own kernel gives a program its ciphers, AF_ALG'
+			out=$(cd / && XDG_RUNTIME_DIR=$khrun timeout 60 "$hull" run -f "$root/khalg.conf" 2>&1)
+			got=$?
+			has 0 '^alg True$'
+		fi
 	else
 		printf 'qemu: hull'"'"'s own modules not tried: `make kernel` built none\n'
 	fi
