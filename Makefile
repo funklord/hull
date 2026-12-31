@@ -2261,7 +2261,7 @@ $(FUZZ_DIR)/collection_fuzz: test/fuzz/collection_fuzz.c engine/media.c engine/m
 	$(FUZZ_CC) $(FUZZ_FLAGS) -Iengine -o $@ $(filter %.c,$^)
 
 $(FUZZ_DIR)/pack_fuzz: test/fuzz/pack_fuzz.c store/pack.c $(wildcard store/*.h) \
-                       $(BUILD_DIR)/store/store.o $(BUILD_DIR)/engine/sha256.o \
+                       $(BUILD_DIR)/store/store.o $(BUILD_DIR)/store/unpack.o $(BUILD_DIR)/engine/sha256.o \
                        $(BUILD_DIR)/engine/verity.o $(BUILD_DIR)/engine/tree.o $(SEXPR_OBJS)
 	@mkdir -p '$(@D)'
 	$(FUZZ_CC) $(FUZZ_FLAGS) $(CPPFLAGS) -o $@ $(filter %.c %.o,$^) -lzstd -lz
