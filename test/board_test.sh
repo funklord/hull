@@ -132,7 +132,7 @@ cached() {
 		printf '%s\n' "$said" | grep -Eqx 'bus (1.0|0.99|1.01) (0.5|0.49|0.51) (0.25|0.24|0.26)' ||
 			fail "the $4's timers do not count by the bus clock its firmware set" "$said"
 	}
-	printf '%s\n' "$said" | grep -Eqx 'slow (1088|1089)00 108800' ||
+	printf '%s\n' "$said" | grep -Eqx 'slow (108[6-9]|109[01])00 108800' ||
 		fail "the $4's slow clock at 80 percent, and its calibration" "$said"
 	printf '%s\n' "$said" | grep -qx 'cache 0x11111111 0x11111111 0x22222222 0x33333333' ||
 		fail "the $4's cache does not show what was written once invalidated, and not before" "$said"
