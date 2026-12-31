@@ -166,6 +166,11 @@ them has:
   C3's, C6's or S3's level there, or its PWM's rate and duty, and `hull exec
   ID -- pulses 4` each infrared frame or string of WS2812 colours its RMT
   sent, level by level in nanoseconds with its carrier.
+- **What a board plays and hears.** `(tuning (pc (speaker "./played.wav")
+  (microphone "./heard.wav")))` keeps what an ESP32's, C3's, C6's or S3's
+  I2S sends a converter, and gives its microphone a file, or `tone`; `hull
+  exec ID -- sound` says the rate, the framing, the pins and what ran dry.
+  `hull exec ID -- touch 4 on` puts a finger on an ESP32's or S3's pad.
 - **802.15.4 and 6LoWPAN between machines.** `(wpan (air "house")
   (channel 15))` gives a vm `wpan0`, the radio under Thread and Zigbee,
   on that air: `ip link add link wpan0 name lowpan0 type lowpan` in the

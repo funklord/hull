@@ -232,6 +232,8 @@ struct hull_machine {
 	char            osk[65];        /* and the key, read from it as the machine starts */
 	int             lora_fd;        /* the air's port on the core's switch */
 	char           *nrf24;          /* (tuning (pc (nrf24 NAME))): the air its nRF24L01+ is on */
+	char           *speaker;        /* (speaker FILE): a WAV file of what its I2S sends, or NULL */
+	char           *microphone;     /* "tone", or the WAV file its I2S hears, or NULL for silence */
 	int             nrf24_fd;       /* its port on the core's switch, segment lora-NAME */
 	char           *wifi_air;       /* (tuning (pc (wifi (air NAME)))): the WiFi's air, or NULL */
 	int             wifi_air_fd;    /* its port on the core's switch, segment air-NAME */
@@ -563,6 +565,8 @@ static void release(hull_machine *m)
 	free(m->nic);
 	free(m->lora);
 	free(m->nrf24);
+	free(m->speaker);
+	free(m->microphone);
 	free(m->wifi_air);
 	free(m->ble_air);
 	free(m->nand_image);
@@ -790,6 +794,13 @@ static int esp_own_emulator(const board *b, char *out, size_t cap)
 static int esp_riscv_wifi(const board *b)
 {
 	return strcmp(b->chip, "esp32c3") == 0 || strcmp(b->chip, "esp32c6") == 0;
+}
+
+/* The chips whose I2S, PWM and RMT are modelled. */
+static int has_i2s(const board *b)
+{
+	return b != NULL && b->chip != NULL && (strcmp(b->chip, "esp32") == 0 || strcmp(b->chip, "esp32c3") == 0 ||
+	                                        strcmp(b->chip, "esp32c6") == 0 || strcmp(b->chip, "esp32s3") == 0);
 }
 
 /* Whether the board's chip has WiFi here: the ESP32's and the C3's,
@@ -1198,6 +1209,11 @@ static int prepare_state(hull_machine *m)
 		         "`make qemu-mips` in hull's source unpacks it into the cache\n", b->name);
 		return -1;
 	}
+	if ((m->speaker != NULL || m->microphone != NULL) && esp_own_emulator(b, from, sizeof from) != 0) {
+		snprintf(m->why, sizeof m->why, "an I2S's sound needs Espressif's qemu built with hull's patch: "
+		         "the hull-esp-qemu package, or `make esp-qemu-lora install-esp-qemu` in hull's source\n");
+		return -1;
+	}
 	if (m->nrf24 != NULL && esp_lora_emulator(from, sizeof from) != 0) {
 		snprintf(m->why, sizeof m->why, "an nRF24L01+ needs Espressif's qemu built with hull's "
 		         "radios: the hull-esp-qemu package, or `make esp-qemu-lora install-esp-qemu` in hull's source\n");
@@ -1291,7 +1307,7 @@ static int prepare_state(hull_machine *m)
 			return -1;
 		if (m->wifi_given && esp_wifi_file(m) != 0)
 			return -1;
-		return (esp_chip_card(m) || m->efuse != NULL) && !is_esp8266(b) ? esp_efuse(m, b) : 0;
+		return !is_esp8266(b) ? esp_efuse(m, b) : 0;
 	}
 	if (m->state != NULL && m->direct && mkdir(m->state, 0700) != 0 && errno != EEXIST) {
 		snprintf(m->why, sizeof m->why, "%s: %s\n", m->state, strerror(errno));
@@ -2700,6 +2716,19 @@ static const char *read_plan(hull_machine *m, const hull_sexpr_doc *doc,
 			m->lora         = hull_access_value(doc, &pc, "lora");
 			m->nrf24        = hull_access_value(doc, &pc, "nrf24");
 			{
+				char *played = hull_access_value(doc, &pc, "speaker");
+				char *heard = hull_access_value(doc, &pc, "microphone");
+
+				if (played != NULL)
+					m->speaker = hull_access_path(doc, played);
+				if (heard != NULL && strcmp(heard, "tone") == 0)
+					m->microphone = strdup(heard);
+				else if (heard != NULL && strcmp(heard, "silence") != 0)
+					m->microphone = hull_access_path(doc, heard);
+				free(played);
+				free(heard);
+			}
+			{
 				char *cc1101 = hull_access_value(doc, &pc, "cc1101");
 
 				if (cc1101 != NULL && m->lora != NULL) {
@@ -2859,6 +2888,19 @@ static const char *read_plan(hull_machine *m, const hull_sexpr_doc *doc,
 		       "lilygo-t3-s3 (an SX1276 each) and heltec-wifi-lora-32-v3 (an SX1262) alone";
 	if (m->lora != NULL && (strlen(m->lora) > 64u || strchr(m->lora, '/') != NULL))
 		return "a LoRa air's name is at most 64 characters and has no /";
+	/* A converter and a microphone on an ESP32's I2S, wherever the
+	 * firmware routes it. */
+	if (m->speaker != NULL || m->microphone != NULL) {
+		const board *b = board_named(m->machine_type);
+		const char  *why;
+
+		if (!has_i2s(b))
+			return "(speaker FILE) and (microphone ...) are what an ESP32's, C3's, C6's or S3's I2S "
+			       "sends and hears; a PC's sound is (sound ...)";
+		if (m->microphone != NULL && strcmp(m->microphone, "tone") != 0 &&
+		    (why = hull_media_heard(m->microphone)) != NULL)
+			return why;
+	}
 	/* An nRF24L01+, on the boards wired for one, on an air of the
 	 * LoRa radios' kind: segment lora-NAME, its places NAME's. */
 	if (m->nrf24 != NULL && !takes_nrf24(board_named(m->machine_type)))
@@ -3473,7 +3515,7 @@ static void exec_board(const hull_machine *m, const board *b)
 		}
 		/* Its WiFi's MAC, from the efuse esp_efuse made; an ESP8266's is the
 		 * card's, below. */
-		if ((wifi || emac || m->efuse != NULL) && !is_esp8266(b)) {
+		if (is_esp(b) && !is_esp8266(b)) {
 			argv[n++] = "-drive";
 			if ((argv[n++] = option_around("file=", m->efuse != NULL && m->direct ? m->efuse :
 			                               run_file(m, "efuse.bin"),
@@ -3485,6 +3527,16 @@ static void exec_board(const hull_machine *m, const board *b)
 			            strcmp(b->chip, "esp32s3") == 0 ?
 			            "driver=nvram.esp32s3.efuse,property=drive,value=efuse" :
 			            "driver=nvram.esp32.efuse,property=drive,value=efuse";
+		}
+		if (m->speaker != NULL) {
+			argv[n++] = "-global";
+			if ((argv[n++] = option("driver=misc.esp.i2s,property=speaker,value=", m->speaker)) == NULL)
+				return;
+		}
+		if (m->microphone != NULL) {
+			argv[n++] = "-global";
+			if ((argv[n++] = option("driver=misc.esp.i2s,property=microphone,value=", m->microphone)) == NULL)
+				return;
 		}
 		if (m->wifi_given) {
 			argv[n++] = "-global";
@@ -6803,7 +6855,8 @@ static int read_property(hull_machine *m, const char *path, const char *property
 }
 
 /* `pin N` of an ESP32, C3, C6 or S3: `N=0` or `N=1`, `N=pwm HZ PERCENT` where
- * its PWM drives it, or `N=rmt LEVEL`, the level between frames, or `N=rmt
+ * its PWM drives it, `N=i2s clock HZ`, `select HZ` or `data` where
+ * its I2S does, or `N=rmt LEVEL`, the level between frames, or `N=rmt
  * sending`. */
 static hull_status read_esp_pin(hull_machine *m, const board *b, unsigned long pin, char *told, size_t cap,
                                 hull_error *error)
@@ -6846,8 +6899,7 @@ static hull_status read_pulses(hull_machine *m, const char *pin, char **told, hu
 	char         *text;
 	size_t        have = 0u, room = 256u * 1024u;
 
-	if (!is_esp(b) || (strcmp(b->chip, "esp32") != 0 && strcmp(b->chip, "esp32c3") != 0 &&
-	                   strcmp(b->chip, "esp32c6") != 0 && strcmp(b->chip, "esp32s3") != 0))
+	if (!has_i2s(b))
 		return fail(error, HULL_ERR_UNSUPPORTED, "`pulses` is what the RMT of an ESP32, C3, C6 or S3 sent, "
 		            "and this has none");
 	if (pin == NULL || end == pin || *end != '\0' || number > 48u)
@@ -6878,6 +6930,59 @@ static hull_status read_pulses(hull_machine *m, const char *pin, char **told, hu
 		have += n;
 	}
 	*told = text;
+	return HULL_OK;
+}
+
+/* `touch PIN on|off`: a finger on an ESP32's or S3's touch pad. */
+static hull_status touch_pad(hull_machine *m, char *const *words, hull_error *error)
+{
+	const board  *b = board_named(m->machine_type);
+	char          command[200];
+	char         *stop = NULL;
+	unsigned long pin = words[0] != NULL ? strtoul(words[0], &stop, 10) : 99u;
+	const char   *wrong;
+
+	if (!is_esp(b) || (strcmp(b->chip, "esp32") != 0 && strcmp(b->chip, "esp32s3") != 0))
+		return fail(error, HULL_ERR_UNSUPPORTED, "`touch` is a finger on a touch pad of an ESP32 or S3");
+	if (words[0] == NULL || stop == words[0] || *stop != '\0' || pin > 48u || words[1] == NULL ||
+	    (strcmp(words[1], "on") != 0 && strcmp(words[1], "off") != 0) || words[2] != NULL)
+		return fail(error, HULL_ERR_RUNTIME, "`touch PIN on` or `touch PIN off`, PIN the pad's GPIO");
+	snprintf(command, sizeof command, "{\"execute\":\"qom-set\",\"arguments\":{\"path\":"
+	         "\"/machine/saradc\",\"property\":\"touch\",\"value\":\"%lu=%s\"}}\n", pin, words[1]);
+	if ((wrong = qmp(m, command)) != NULL)
+		return fail(error, HULL_ERR_RUNTIME, strstr(wrong, "a touch pad") == NULL ?
+		            "an ESP32's touch pads are in hull's newer build of qemu alone: "
+		            "`make esp-qemu-lora install-esp-qemu` in hull's source" :
+		            strcmp(b->chip, "esp32") == 0 ? "an ESP32's touch pads are on GPIO 0, 2, 4, 12 to 15, 27, 32 and 33" :
+		                                            "an S3's touch pads are on GPIO 1 to 14");
+	return HULL_OK;
+}
+
+/* `sound`: what each direction of an ESP32's I2S is doing, a line each. */
+static hull_status read_sound(hull_machine *m, char *told, size_t cap, hull_error *error)
+{
+	const board *b = board_named(m->machine_type);
+	size_t       have = 0u;
+
+	if (!has_i2s(b))
+		return fail(error, HULL_ERR_UNSUPPORTED, "`sound` is what the I2S of an ESP32, C3, C6 or S3 sends and "
+		            "hears, and this has none");
+	told[0] = '\0';
+	for (unsigned port = 0u; port < 2u; port++) {
+		char path[48];
+		char name[8];
+
+		snprintf(name, sizeof name, "i2s%u", port);
+		if (port == 1u && esp_riscv_wifi(b))
+			break;                               /* one on a C3 and a C6 */
+		if (!read_property(m, esp_device(b, name, path, sizeof path), "sound", told + have, cap - have))
+			return fail(error, HULL_ERR_RUNTIME, "an ESP32's I2S is modelled by hull's newer build of qemu "
+			            "alone: `make esp-qemu-lora install-esp-qemu` in hull's source");
+		have += strlen(told + have);
+	}
+	for (char *c = told; *c != '\0'; c++)
+		if (*c == '|')
+			*c = '\n';
 	return HULL_OK;
 }
 
@@ -7307,6 +7412,14 @@ static hull_status pc_exec(hull_core *core, hull_machine *m, hull_buf spec, hull
 			free(words[i]);
 		return done == HULL_OK ? finished_stream(core, m, out, error) : done;
 	}
+	/* `touch PIN on`: a finger on a pad. */
+	if (words[0] != NULL && strcmp(words[0], "touch") == 0) {
+		hull_status done = touch_pad(m, words + 1, error);
+
+		for (unsigned i = 0u; i < count; i++)
+			free(words[i]);
+		return done == HULL_OK ? finished_stream(core, m, out, error) : done;
+	}
 	/* `usb LINE`: what the scripted host on a board's USB does next, and
 	 * what the device did, a line. */
 	if (words[0] != NULL && strcmp(words[0], "usb") == 0) {
@@ -7346,6 +7459,15 @@ static hull_status pc_exec(hull_core *core, hull_machine *m, hull_buf spec, hull
 			done = said_stream(core, m, told, out, error);
 		free(told);
 		return done;
+	}
+	/* `sound`: what an ESP32's I2S is doing. */
+	if (words[0] != NULL && strcmp(words[0], "sound") == 0 && words[1] == NULL) {
+		char        told[4096] = "";
+		hull_status done = read_sound(m, told, sizeof told, error);
+
+		for (unsigned i = 0u; i < count; i++)
+			free(words[i]);
+		return done == HULL_OK ? said_stream(core, m, told, out, error) : done;
 	}
 	/* `pin N 0`, `1` or `off`: an ESP32's pin as a button or a sensor on the
 	 * board would drive it, which is also what wakes it from sleep. */
@@ -7858,6 +7980,15 @@ static hull_cap_entry entries[] = {
 	  "GFSK or OOK, fixed or variable length, its CRC, address check and appended RSSI and LQI; heard by "
 	  "distance as the SX1276s are and hearing them in FSK at the same frequency, bitrate, deviation and "
 	  "sync word, its CRC the SX1276's IBM one; on Espressif's qemu built with hull's patch", NULL },
+	{ "pc.speaker.path", HULL_SUP_EMULATED,
+	  "a WAV file of what an ESP32's, C3's, C6's or S3's I2S sends a converter of Philips framing, at the "
+	  "rate its dividers make, from the start to the stop, silence in it too, where the clock, the select "
+	  "and the data reach pins; a stream at another rate, or another port's, goes to FILE-2.wav and so on", NULL },
+	{ "pc.microphone.silence", HULL_SUP_NATIVE, "zeros in every slot", NULL },
+	{ "pc.microphone.tone", HULL_SUP_EMULATED, "440 Hz at half scale in the I2S's left slot", NULL },
+	{ "pc.microphone.path", HULL_SUP_EMULATED,
+	  "a WAV file, 16-bit PCM, mono in the I2S's left slot or stereo in both, at the top of the slot in "
+	  "Philips framing, from its beginning at each start of the receiver and played round", NULL },
 	{ "pc.nrf24.path", HULL_SUP_EMULATED,
 	  "a Nordic nRF24L01+ on an ESP32's or ESP32-DevKitC's VSPI, wired as RF24's examples have it -- CSN "
 	  "on GPIO 5, CE on 4, IRQ on 16 -- on the named air, the LoRa radios' kind, by distance: its SPI "

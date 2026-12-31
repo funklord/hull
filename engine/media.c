@@ -2370,6 +2370,59 @@ static int read_cue(const char *path, raw_disc *disc, char *detail, size_t cap)
 	return 0;
 }
 
+/* A WAV file a microphone is to give, read before anything is started for it:
+ * NULL, or why it will not do. */
+const char *hull_media_heard(const char *path)
+{
+	uint8_t  head[12];
+	uint8_t  chunk[24];
+	unsigned channels = 0u;
+	off_t    at = sizeof head;
+	int      fd = open(path, O_RDONLY | O_CLOEXEC);
+
+	if (fd < 0)
+		return "(microphone FILE): there is no such file, or it cannot be read";
+	if (pread(fd, head, sizeof head, 0) != (ssize_t)sizeof head || memcmp(head, "RIFF", 4u) != 0 ||
+	    memcmp(head + 8, "WAVE", 4u) != 0) {
+		close(fd);
+		return "(microphone FILE) is not a WAV file";
+	}
+	/* Its chunks, up to the samples: each moves on by eight bytes or more,
+	 * so a file's end ends it. */
+	for (;;) {
+		ssize_t  got = pread(fd, chunk, sizeof chunk, at);
+		uint32_t size;
+
+		if (got <= 8) {
+			close(fd);
+			return "(microphone FILE) is a WAV file with no samples";
+		}
+		size = (uint32_t)chunk[4] | (uint32_t)chunk[5] << 8 | (uint32_t)chunk[6] << 16 |
+		       (uint32_t)chunk[7] << 24;
+		if (memcmp(chunk, "data", 4u) == 0)
+			break;
+		if (memcmp(chunk, "fmt ", 4u) == 0 && got == (ssize_t)sizeof chunk) {
+			unsigned format = (unsigned)chunk[8] | (unsigned)chunk[9] << 8;
+			uint32_t rate = (uint32_t)chunk[12] | (uint32_t)chunk[13] << 8 |
+			                (uint32_t)chunk[14] << 16 | (uint32_t)chunk[15] << 24;
+
+			channels = (unsigned)chunk[10] | (unsigned)chunk[11] << 8;
+			/* 0xfffe is the extensible header, PCM in it here. */
+			if ((format != 1u && format != 0xfffeu) || chunk[22] != 16u || chunk[23] != 0u ||
+			    channels == 0u || channels > 2u || rate < 8000u || rate > 48000u) {
+				close(fd);
+				return "(microphone FILE) is not 16-bit PCM, mono or stereo, at 8000 to 48000 Hz: "
+				       "ffmpeg -i FILE -c:a pcm_s16le -ac 1 -ar 48000 heard.wav makes one";
+			}
+		}
+		at += 8 + (off_t)size + (off_t)(size & 1u);
+	}
+	close(fd);
+	if (channels == 0u)
+		return "(microphone FILE) is a WAV file that does not say its format";
+	return NULL;
+}
+
 /* Bytes of the dump to `out`, as a RIFF WAVE of CD audio. */
 static int write_wav(int dump, uint64_t at, uint64_t bytes, const char *path)
 {

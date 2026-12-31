@@ -55,6 +55,37 @@ sends_pulses() {
 	printf '%s\n' "$sent" | grep -qx 'lights right' || fail "$4 does not send 150 lights their colours" "$sent"
 }
 
+# A chip's I2S by mp_sound.py, and what else it tells of itself: machine, chip,
+# three free pins, and what to call it. Its conf names NAME.wav and heard.wav.
+plays_and_hears() {
+	sent=$(XDG_RUNTIME_DIR=$root/run-lora timeout 200 python3 -I "$(cd "$(dirname "$0")" && pwd)/board/mp_sound.py" "$hull" "$1" "$root/$1.out" "$2" "$root/$1.wav" "$3" "$4" "$5" 2>&1)
+	case $2 in
+	esp32c6) rate=48076.923 bits=3076923.077 slot=32 after="sent" ;;
+	*)       rate=16000.000 bits=512000.000 slot=16 after="received" ;;
+	esac
+	cases=$((cases + 5))
+	{ printf '%s\n' "$sent" | grep -qx 'timer right' && printf '%s\n' "$sent" | grep -q '^uart right'; } ||
+		fail "$6's timer and its UART are at the rates they were set to" "$sent"
+	if [ "$2" = esp32 ]; then
+		cases=$((cases + 1))
+		printf '%s\n' "$sent" | grep -qx 'radio clock right' || fail "$6's radio keeps the time its beacons go by" "$sent"
+	fi
+	{ printf '%s\n' "$sent" | grep -Eqx 'number 525400[0-9a-f]{6}' && { [ "$2" = esp32 ] || printf '%s\n' "$sent" | grep -qx 'temperature 25'; }; } ||
+		fail "$6 without a network has a number of its own, and 25 degrees" "$sent"
+	case $2 in
+	esp32 | esp32s3)
+		cases=$((cases + 2))
+		printf '%s\n' "$sent" | grep -qx 'touch right' || fail "$6's touch pad feels a finger by \`touch 4 on\`" "$sent"
+		printf '%s\n' "$sent" | grep -qx "slot ('no card', True)" || fail "$6 finds its empty card slot empty" "$sent" ;;
+	esac
+	printf '%s\n' "$sent" | grep -qx 'played right' || fail "$6's I2S is heard in (speaker FILE) as it was sent" "$sent"
+	printf '%s\n' "$sent" | grep -qx 'heard right' || fail "$6's I2S hears (microphone FILE)" "$sent"
+	{ printf '%s\n' "$sent" | grep -q "^i2s0 sends $rate Hz, 2 slots of $slot bits, 16 of them used, philips, clock on $3, select on $4, data on $5; .*, 0 dry; .*/$1.wav\$" &&
+		printf '%s\n' "$sent" | grep -qx "pins $3=i2s clock $bits $4=i2s select $rate $5=i2s data" &&
+		printf '%s\n' "$sent" | grep -qx "after i2s0 $after $rate Hz"; } ||
+		fail "\`sound\` and \`pin N\` tell what $6's I2S does" "$sent"
+}
+
 # sar_offsets CHIP SAID: what test/board/mp_sar.py said of a C3's, C6's or
 # S3's SARs with an offset for each attenuation, ADC1's 40, 60, 80 and 100
 # steps and ADC2's 30, 50, 70 and 90: ESP-IDF's search at each finds its
@@ -2051,10 +2082,11 @@ open(sys.argv[1], "wb").write(d)' "$root/nand.img"
 			fail "an ESP32's own Ethernet came up and got an address" "$(tail -8 "$root/mpe.out")"
 		# Asleep: light and deep by the timer, the RTC's memory kept, and
 		# deep until a pin is driven, on a board that asked for no radio.
-		printf '(machine (backend pc) (hostname "mps") (source "image:./mp.fw") (tuning (pc (machine esp32-devkitc) (icount 3))))\n' \
+		python3 -I "$(cd "$(dirname "$0")" && pwd)/board/mp_sound.py" heard "$root/heard.wav"
+		printf '(machine (backend pc) (hostname "mps") (source "image:./mp.fw") (tuning (pc (machine esp32-devkitc) (speaker "./mps.wav") (microphone "./heard.wav") (icount 3))))\n' \
 			> "$root/mps.conf"
 		(cd "$root" && XDG_RUNTIME_DIR=$root/run-lora HULL_ESP_LORA_QEMU=$LORA_QEMU \
-			exec timeout -k 2 340 "$hull" run -f "$root/mps.conf" > "$root/mps.out" 2>&1) &
+			exec timeout -k 2 480 "$hull" run -f "$root/mps.conf" > "$root/mps.out" 2>&1) &
 		runner=$!
 		tries=0
 		until grep -aq 'MicroPython v' "$root/mps.out" 2> /dev/null || [ "$tries" -ge 120 ]; do
@@ -2063,6 +2095,7 @@ open(sys.argv[1], "wb").write(d)' "$root/nand.img"
 		done
 		sleep 2
 		sends_pulses mps esp32 18 "an ESP32"
+		plays_and_hears mps esp32 18 19 23 "an ESP32"
 		said=$(XDG_RUNTIME_DIR=$root/run-lora timeout 200 python3 -I "$(cd "$(dirname "$0")" && pwd)/board/mp_sleep.py" "$hull" mps 2>&1)
 		pins=$(XDG_RUNTIME_DIR=$root/run-lora timeout 20 "$hull" exec mps -- pin 40 1 2>&1)
 		XDG_RUNTIME_DIR=$root/run-lora timeout 30 "$hull" stop mps > /dev/null 2>&1
@@ -2110,7 +2143,8 @@ open(sys.argv[1], "wb").write(d)' "$root/nand.img"
 import sys
 d = open(sys.argv[1], "rb").read()
 open(sys.argv[2], "wb").write(d + b"\xff" * (4 * 1024 * 1024 - len(d)))' "$c6" "$root/c6mp.fw"
-		printf '(machine (backend pc) (hostname "c6mp") (source "image:./c6mp.fw") (tuning (pc (machine esp32c6) (icount 3))))\n' \
+		python3 -I "$(cd "$(dirname "$0")" && pwd)/board/mp_sound.py" heard "$root/heard.wav"
+		printf '(machine (backend pc) (hostname "c6mp") (source "image:./c6mp.fw") (tuning (pc (machine esp32c6) (speaker "./c6mp.wav") (microphone "./heard.wav") (icount 3))))\n' \
 			> "$root/c6mp.conf"
 		(cd "$root" && XDG_RUNTIME_DIR=$root/run-lora HULL_ESP_LORA_QEMU=$LORA_QEMU \
 			exec timeout -k 2 700 "$hull" run -f "$root/c6mp.conf" > "$root/c6mp.out" 2>&1) &
@@ -2145,6 +2179,7 @@ open(sys.argv[2], "wb").write(d + b"\xff" * (4 * 1024 * 1024 - len(d)))' "$c6" "
 		timer=$(XDG_RUNTIME_DIR=$root/run-lora timeout 250 python3 -I "$(cd "$(dirname "$0")" && pwd)/board/mp_timer.py" "$hull" c6mp 2>&1)
 		# Asleep and woken, by the timer and by a pin's EXT1.
 		sends_pulses c6mp esp32c6 18 "an ESP32-C6"
+		plays_and_hears c6mp esp32c6 18 19 20 "an ESP32-C6"
 		slept=$(XDG_RUNTIME_DIR=$root/run-lora timeout 200 python3 -I "$(cd "$(dirname "$0")" && pwd)/board/mp_sleep.py" "$hull" c6mp ext1 2>&1)
 		sar=$(XDG_RUNTIME_DIR=$root/run-lora timeout 250 python3 -I "$(cd "$(dirname "$0")" && pwd)/board/mp_sar.py" "$hull" c6mp c6 2>&1)
 		XDG_RUNTIME_DIR=$root/run-lora timeout 30 "$hull" stop c6mp > /dev/null 2>&1
@@ -2319,7 +2354,8 @@ open(sys.argv[2], "wb").write(d + b"\xff" * (4 * 1024 * 1024 - len(d)))' "$c6" "
 		mv "$s3.part" "$s3" 2> /dev/null
 	if [ -f "$s3" ] && printf '3f25a6c4f6fa6d68c8959152c9fa0962c90ef2dab5cccc984e42b5bc5c63fea3  %s\n' "$s3" | sha256sum -c --quiet > /dev/null 2>&1; then
 		cp "$s3" "$root/s3mp.fw"
-		printf '(machine (backend pc) (hostname "s3mp") (memory "8M") (source "image:./s3mp.fw") (tuning (pc (machine heltec-wifi-lora-32-v3) (lora "s3") (icount 3))))\n' \
+		python3 -I "$(cd "$(dirname "$0")" && pwd)/board/mp_sound.py" heard "$root/heard.wav"
+		printf '(machine (backend pc) (hostname "s3mp") (memory "8M") (source "image:./s3mp.fw") (tuning (pc (machine heltec-wifi-lora-32-v3) (speaker "./s3mp.wav") (microphone "./heard.wav") (lora "s3") (icount 3))))\n' \
 			> "$root/s3mp.conf"
 		(cd "$root" && XDG_RUNTIME_DIR=$root/run-lora HULL_ESP_LORA_QEMU=$LORA_QEMU \
 			exec timeout -k 2 700 "$hull" run -f "$root/s3mp.conf" > "$root/s3mp.out" 2>&1) &
@@ -2344,6 +2380,7 @@ open(sys.argv[2], "wb").write(d + b"\xff" * (4 * 1024 * 1024 - len(d)))' "$c6" "
 		# Pin 47, whose registers are the second of each pair.
 		high=$(XDG_RUNTIME_DIR=$root/run-lora timeout 100 python3 -I "$(cd "$(dirname "$0")" && pwd)/board/mp_pin.py" "$hull" s3mp "$root/s3mp.out" 47 2>&1)
 		sends_pulses s3mp esp32s3 6 "an ESP32-S3"
+		plays_and_hears s3mp esp32s3 4 5 6 "an ESP32-S3"
 		slept=$(XDG_RUNTIME_DIR=$root/run-lora timeout 300 python3 -I "$(cd "$(dirname "$0")" && pwd)/board/mp_sleep.py" "$hull" s3mp ext1 2>&1)
 		bus=$(XDG_RUNTIME_DIR=$root/run-lora timeout 160 python3 -I "$(cd "$(dirname "$0")" && pwd)/board/mp_bus.py" "$hull" s3mp radio watchdog 2>&1)
 		sar=$(XDG_RUNTIME_DIR=$root/run-lora timeout 250 python3 -I "$(cd "$(dirname "$0")" && pwd)/board/mp_sar.py" "$hull" s3mp s3 2>&1)
@@ -2639,10 +2676,11 @@ open(sys.argv[2], "wb").write(d + b"\xff" * (4 * 1024 * 1024 - len(d)))' "$c3" "
 		joins_wpa c3w esp32-c3-devkitm-1 c3.fw
 		joins_sae c33 esp32-c3-devkitm-1 c3.fw wpa3
 		# Its sleep, light and deep, by the timer.
-		printf '(machine (backend pc) (hostname "c3s") (source "image:./c3.fw") (tuning (pc (machine esp32c3) (icount 3))))\n' \
+		python3 -I "$(cd "$(dirname "$0")" && pwd)/board/mp_sound.py" heard "$root/heard.wav"
+		printf '(machine (backend pc) (hostname "c3s") (source "image:./c3.fw") (tuning (pc (machine esp32c3) (speaker "./c3s.wav") (microphone "./heard.wav") (icount 3))))\n' \
 			> "$root/c3s.conf"
 		(cd "$root" && XDG_RUNTIME_DIR=$root/run-lora HULL_ESP_LORA_QEMU=$LORA_QEMU \
-			exec timeout -k 2 300 "$hull" run -f "$root/c3s.conf" > "$root/c3s.out" 2>&1) &
+			exec timeout -k 2 480 "$hull" run -f "$root/c3s.conf" > "$root/c3s.out" 2>&1) &
 		runner=$!
 		tries=0
 		until grep -aq 'MicroPython v' "$root/c3s.out" 2> /dev/null || [ "$tries" -ge 120 ]; do
@@ -2651,6 +2689,7 @@ open(sys.argv[2], "wb").write(d + b"\xff" * (4 * 1024 * 1024 - len(d)))' "$c3" "
 		done
 		sleep 2
 		sends_pulses c3s esp32c3 6 "an ESP32-C3"
+		plays_and_hears c3s esp32c3 4 5 6 "an ESP32-C3"
 		said=$(XDG_RUNTIME_DIR=$root/run-lora timeout 150 python3 -I "$(cd "$(dirname "$0")" && pwd)/board/mp_sleep.py" "$hull" c3s timer 2>&1)
 		sar=$(XDG_RUNTIME_DIR=$root/run-lora timeout 250 python3 -I "$(cd "$(dirname "$0")" && pwd)/board/mp_sar.py" "$hull" c3s c3 2>&1)
 		XDG_RUNTIME_DIR=$root/run-lora timeout 30 "$hull" stop c3s > /dev/null 2>&1
@@ -2716,6 +2755,8 @@ for parts in 'arduino-uno) (i2c (device (type sht31))|is of a board with an ESP3
 	'b-l475e-iot01a) (hse 1000000|4000000 to 48000000 Hz' \
 	'pc) (stop (byte 4) (says "x")|is a board.s; a PC.s stop presses its power button' \
 	'arduino-uno) (stop (byte 256) (says "x")|N 0 to 255' \
+	'arduino-uno) (speaker "x.wav"|are what an ESP32.s, C3.s, C6.s or S3.s I2S' \
+	'esp32c3) (microphone "none.fw"|is not a WAV file' \
 	'netduino2) (power_cut 3|is of an ESP32'; do
 	printf '(machine (source "image:none.fw") (backend pc) (tuning (pc (machine %s))))\n' "${parts%%|*}" > "$root/parts.conf"
 	cases=$((cases + 1))

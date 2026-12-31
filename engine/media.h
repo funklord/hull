@@ -142,6 +142,9 @@ int hull_media_map_sparse(const hull_media_map *map);
 int hull_media_map_verify(hull_media_map *map, char *detail, size_t cap);
 void hull_media_map_close(hull_media_map *map);
 
+/* Whether a WAV file will do for a microphone to give: NULL, or why not. */
+const char *hull_media_heard(const char *path);
+
 /* Whether `dir` is a collection this file made: has it a layout.conf. */
 int hull_media_exact(const char *dir);
 

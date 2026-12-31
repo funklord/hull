@@ -1006,6 +1006,10 @@ static const key pc_keys[] = {
 	{ .name = "cc1101",  .type = STRING, .value = nonempty },
 	/* (nrf24 NAME): an nRF24L01+ on an ESP32's VSPI, on the air NAME. */
 	{ .name = "nrf24",   .type = STRING, .value = nonempty },
+	/* A WAV file of what an ESP32's I2S sends a converter, and what a
+	 * microphone on it hears. */
+	{ .name = "speaker", .type = STRING, .value = nonempty },
+	{ .name = "microphone", .type = CHOICE, .choices = microphone_values, .value = nonempty },
 	{ .name = "wifi",    .type = RECORD, .record = &wifi },
 	{ .name = "i2c",     .type = ENTRIES, .record = &i2c, .entry = "device" },
 	{ .name = "gpu",     .type = CHOICE, .choices = gpu_values },

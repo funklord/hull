@@ -54,6 +54,7 @@
 
 #include "access.h"
 #include "builtin.h"
+#include "media.h"
 #include "usage.h"
 #include "tcg.h"
 
@@ -518,56 +519,14 @@ static const char *read_device(hull_machine *m, const char *source)
  * and that player, beside hull where it was built. */
 static const char *read_heard(hull_machine *m)
 {
-	char     self[PATH_MAX];
-	uint8_t  head[12];
-	uint8_t  chunk[24];
-	unsigned channels = 0u;
-	ssize_t  n = readlink("/proc/self/exe", self, sizeof self - 1u);
-	off_t    at = sizeof head;
-	char    *slash;
-	int      fd = open(m->heard, O_RDONLY | O_CLOEXEC);
-	size_t   cap;
+	const char *why = hull_media_heard(m->heard);
+	char        self[PATH_MAX];
+	ssize_t     n = readlink("/proc/self/exe", self, sizeof self - 1u);
+	char       *slash;
+	size_t      cap;
 
-	if (fd < 0)
-		return "(microphone FILE): there is no such file, or it cannot be read";
-	if (pread(fd, head, sizeof head, 0) != (ssize_t)sizeof head || memcmp(head, "RIFF", 4u) != 0 ||
-	    memcmp(head + 8, "WAVE", 4u) != 0) {
-		close(fd);
-		return "(microphone FILE) is not a WAV file";
-	}
-	/* Its chunks, up to the samples: each moves on by eight bytes or more,
-	 * so a file's end ends it. */
-	for (;;) {
-		ssize_t  got = pread(fd, chunk, sizeof chunk, at);
-		uint32_t size;
-
-		if (got <= 8) {
-			close(fd);
-			return "(microphone FILE) is a WAV file with no samples";
-		}
-		size = (uint32_t)chunk[4] | (uint32_t)chunk[5] << 8 | (uint32_t)chunk[6] << 16 |
-		       (uint32_t)chunk[7] << 24;
-		if (memcmp(chunk, "data", 4u) == 0)
-			break;
-		if (memcmp(chunk, "fmt ", 4u) == 0 && got == (ssize_t)sizeof chunk) {
-			unsigned format = (unsigned)chunk[8] | (unsigned)chunk[9] << 8;
-			uint32_t rate = (uint32_t)chunk[12] | (uint32_t)chunk[13] << 8 |
-			                (uint32_t)chunk[14] << 16 | (uint32_t)chunk[15] << 24;
-
-			channels = (unsigned)chunk[10] | (unsigned)chunk[11] << 8;
-			/* 0xfffe is the extensible header, PCM in it here. */
-			if ((format != 1u && format != 0xfffeu) || chunk[22] != 16u || chunk[23] != 0u ||
-			    channels == 0u || channels > 2u || rate < 8000u || rate > 48000u) {
-				close(fd);
-				return "(microphone FILE) is not 16-bit PCM, mono or stereo, at 8000 to 48000 Hz: "
-				       "ffmpeg -i FILE -c:a pcm_s16le -ac 1 -ar 48000 heard.wav makes one";
-			}
-		}
-		at += 8 + (off_t)size + (off_t)(size & 1u);
-	}
-	close(fd);
-	if (channels == 0u)
-		return "(microphone FILE) is a WAV file that does not say its format";
+	if (why != NULL)
+		return why;
 	if (n <= 0 || (size_t)n >= sizeof self - 1u)
 		return "hull's own path cannot be read, beside which hull-phone-mic.dex is";
 	self[n] = '\0';
