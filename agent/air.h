@@ -50,6 +50,15 @@ void hull_air_from_nic(void);
  * three bytes, the radio's index, 00. */
 void hull_air_radio_address(const unsigned char nic[6], unsigned index, unsigned char out[6]);
 
+/* Room at `fd` for HULL_AIR_ROOM of frames not read yet. The kernel's own,
+ * 212,992, is some 90 frames on a virtio NIC, each taking the whole buffer
+ * it came in, and an agent whose machine waits for the host's processor
+ * falls 90 behind in a tenth of a second: a frame lost there had been
+ * acknowledged to its sender, so TCP over a second channel stood still
+ * (2026-12-31). */
+#define HULL_AIR_ROOM (4 * 1024 * 1024)
+void hull_air_room(int fd);
+
 /* The air time of an 802.11 frame of `bytes` at frequency `freq`, sent at
  * hwsim's rate index `idx` with its rate flags, acknowledged or not, in
  * microseconds: the wait for the channel, the frame, and its ACK. */

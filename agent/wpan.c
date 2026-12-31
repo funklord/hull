@@ -514,6 +514,7 @@ int hull_wpan_open(const char *nic, unsigned wanted, char *why, size_t cap)
 		snprintf(why, cap, "a packet socket on %s: %s", name, strerror(errno));
 		return shut();
 	}
+	hull_air_room(nic_fd);
 	netlink_fd = socket(AF_NETLINK, SOCK_RAW | SOCK_CLOEXEC, NETLINK_GENERIC);
 	if (netlink_fd < 0 || bind(netlink_fd, (struct sockaddr *)&local, sizeof local) != 0 ||
 	    (wpan_family = family_of("nl802154")) < 0) {
@@ -583,6 +584,7 @@ int hull_wpan_open(const char *nic, unsigned wanted, char *why, size_t cap)
 		snprintf(why, cap, "a packet socket on %s: %s", MONITOR, strerror(errno));
 		return shut();
 	}
+	hull_air_room(monitor_fd);
 	/* The LQI of what wpan0 hears, set per frame from its signal. */
 	if ((hwsim_family = family_of("MAC802154_HWSIM")) < 0)
 		say("mac802154_hwsim answers no generic netlink", "frames are heard at LQI 255");

@@ -295,12 +295,12 @@ sta_share s3 192.168.79.4 share1
 sta_share s4 192.168.80.2 share2
 pids=""
 for m in ap6 ap7; do
-	(cd / && timeout -k 2 260 "$hull" run -f "$dir/$m.conf" > "$dir/$m.out" 2>&1) &
+	(cd / && timeout -k 2 170 "$hull" run -f "$dir/$m.conf" > "$dir/$m.out" 2>&1) &
 	pids="$pids $!"
 done
 sleep 3
 for m in s1 s2 s3 s4; do
-	(cd / && timeout -k 2 260 "$hull" run -f "$dir/$m.conf" > "$dir/$m.out" 2>&1) &
+	(cd / && timeout -k 2 170 "$hull" run -f "$dir/$m.conf" > "$dir/$m.out" 2>&1) &
 	pids="$pids $!"
 done
 # Each station on its access point, 60 s at most.
@@ -338,15 +338,9 @@ send s3 192.168.79.1 5203 "$dir/three3" & p3=$!
 wait $p1 $p2 $p3
 after=$(busy)
 ended=$(date +%s%N)
-# Thrice at most: a host with no processor to spare slows one of them, and
-# where the two channels were one, no try could give both what they had alone.
-for try in 1 2 3; do
-	send s1 192.168.79.1 5201 "$dir/apart1" & p1=$!
-	send s4 192.168.80.1 5201 "$dir/apart4" & p4=$!
-	wait $p1 $p4
-	[ $(($(kbit apart1) * 10)) -ge $(($(kbit alone) * 7)) ] &&
-		[ $(($(kbit apart4) * 10)) -ge $(($(kbit alone4) * 7)) ] && break
-done
+send s1 192.168.79.1 5201 "$dir/apart1" & p1=$!
+send s4 192.168.80.1 5201 "$dir/apart4" & p4=$!
+wait $p1 $p4
 channels=$(timeout 10 "$hull" air "$air" channels 2>&1)
 # What the switch dropped, a socket full or a channel too full, by port.
 ports=$(timeout 10 "$hull" segment "air-$air" 2>&1 | awk '{ printf "%s %s", $1, $2; for (i = 3; i <= NF; i++) if ($i ~ /^(frames|full|overflow)=/) printf " %s", $i; print "" }')
@@ -394,6 +388,9 @@ cases=$((cases + 1))
 [ "$share" -ge 70 ] && printf '%s\n' "$channels" | grep -q '^2412 frames=' &&
 	printf '%s\n' "$channels" | grep -q '^2462 frames=' ||
 	fail "the air's channels did not show 2412 MHz busy while three sent, and 2462 MHz" "$measured"
+cases=$((cases + 1))
+grep -h 'lost before this machine' "$dir"/*.out > "$dir/lost" 2> /dev/null &&
+	fail "a machine's agent lost frames of the air unread" "$(cat "$dir/lost")"
 
 case $dir in
 */test/air) rm -rf -- "$dir" ;;

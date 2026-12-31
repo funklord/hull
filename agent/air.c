@@ -419,6 +419,38 @@ static int heard_by_one(const unsigned char to[6])
 	return 0;
 }
 
+void hull_air_room(int fd)
+{
+	int room = HULL_AIR_ROOM;
+
+	/* Past net.core.rmem_max, which the agent, being root, may go. */
+	if (setsockopt(fd, SOL_SOCKET, SO_RCVBUFFORCE, &room, sizeof room) != 0)
+		say("the air's socket keeps the kernel's own room", strerror(errno));
+}
+
+/* Frames the kernel dropped at the air's socket, unread: said as the first
+ * are and then by the thousand. Reading the count clears it. */
+static void drops_said(uint64_t now)
+{
+	static uint64_t           asked;
+	static unsigned long long total;
+	struct tpacket_stats      stats = { 0 };
+	socklen_t                 size = sizeof stats;
+	unsigned long long        before = total;
+	char                      detail[64];
+
+	if (now - asked < 1000000000u)
+		return;
+	asked = now;
+	if (getsockopt(nic_fd, SOL_PACKET, PACKET_STATISTICS, &stats, &size) != 0 || stats.tp_drops == 0u)
+		return;
+	total += stats.tp_drops;
+	if (before == 0u || before / 1000u != total / 1000u) {
+		snprintf(detail, sizeof detail, "%llu so far, the agent too slow to read them", total);
+		say("frames on the air are lost before this machine's radios", detail);
+	}
+}
+
 /* An air that could not be opened is none: nothing of it polled. */
 static int shut(void)
 {
@@ -498,12 +530,14 @@ int hull_air_open(const char *nic, unsigned count, char *why, size_t cap)
 		snprintf(why, cap, "a packet socket on %s: %s", name, strerror(errno));
 		return shut();
 	}
+	hull_air_room(nic_fd);
 	radio_fd = socket(AF_NETLINK, SOCK_RAW | SOCK_CLOEXEC, NETLINK_GENERIC);
 	if (radio_fd < 0 || bind(radio_fd, (struct sockaddr *)&local, sizeof local) != 0 ||
 	    (family = family_of("MAC80211_HWSIM")) < 0) {
 		snprintf(why, cap, "mac80211_hwsim answers no generic netlink: is it loaded?");
 		return shut();
 	}
+	hull_air_room(radio_fd);
 	for (unsigned i = 0u; i < count; i++) {
 		unsigned char address[6];
 
@@ -842,4 +876,5 @@ void hull_air_from_nic(void)
 		}
 	}
 	pending_expire(now_ns());
+	drops_said(now_ns());
 }
