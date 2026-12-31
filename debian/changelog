@@ -1,3 +1,45 @@
+hull (0.90-073) unstable; urgency=medium
+
+  * Boards: Bluetooth LE on an ESP32-C3 and an S3, on an air like a
+    phone's or a vm's: adverts, scans, links, GATT, pairing and bonds.
+  * What a board drives is seen: `hull exec ID -- pin N` and `pulses N`
+    tell the level, the PWM's rate and duty and an RMT's pulses, on the
+    ESP32, C3, S3 and C6; an S3's pins past 31, and an L475's edge from
+    a pin already high.
+  * What a board plays and hears: I2S on those four, with
+    (speaker FILE) and (microphone FILE|tone|silence), and `hull exec
+    ID -- sound`; `touch PIN on` on an ESP32's and an S3's pads.
+  * An ESP32 access point runs at a C3's speed, not at a sixth of it, and
+    answers a station past the first datagram.
+  * An STM32L475's SPIs, I2Cs and DMA; an AS5600, an LDC1614 and an
+    AS5047P on them, moved by `hull exec ID -- i2c|spi NAME ...`.
+  * A vm's radios keep up on a busy host: its agent has room for the
+    frames it is behind by, which TCP over a second channel stood on.
+  * A vm's guest may sleep to idle, `freeze`, and is woken by its clock
+    and by `hull wake`; it sleeps to RAM more than once, powers off at
+    once after, and no longer hangs now and then after a wake.
+  * A station's rate control is told a frame was sent once, not eight
+    times.
+  * A C3's ADC is calibrated as the firmware starts, with a WiFi or
+    without.
+  * Phones: `hull exec ID -- widget PACKAGE` stands an app's widget on
+    the home screen, says where it is, and a touch reaches it.
+  * Phones: `hull exec ID -- asleep SECONDS [doze]` lets a phone's CPU
+    sleep, which it never did, and says how long it slept.
+  * A phone stopped or left while a hull exec of a script of hull's own
+    ran in it no longer holds up every other machine's commands.
+  * A vm beside a busy WiFi channel no longer falls seconds
+    behind, and one whose radio was given another address joins a
+    board's access point.
+  * `hull exec ID -- console` waits for a machine just started.
+  * hull's own kernel has AF_ALG, the kernel's ciphers for a program,
+    which iwd needs.
+  * The C6's timers at their clock, a C3's and S3's UART rate, a MAC for
+    a board without a network, the C3's thermometer, the S3's SPI3, and
+    an empty SPI bus read as one.
+
+ -- Nabeel Sowan <nabeel@vibes.se>  Thu, 31 Dec 2026 21:55:13 +0100
+
 hull (0.90-072) unstable; urgency=medium
 
   * Phones: (start warm) starts one from its saved state, in seconds
