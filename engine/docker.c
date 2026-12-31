@@ -1131,22 +1131,30 @@ static const char *add_binds(text *t, const hull_sexpr_doc *doc, const hull_sexp
 
 /* (sysctls ...) and (ulimits ...) as docker's Sysctls and Ulimits; with
  * `ipv6`, IPv6 on, which docker turns off in a container and a segment's
- * IPv6 address wants. */
-static void add_host_settings(text *body, const hull_sexpr_doc *doc, const hull_sexpr_form *machine,
-                              int ipv6)
+ * IPv6 address wants. What cannot be given is refused as chroot refuses it,
+ * not left out: the reason, or NULL. */
+static const char *add_host_settings(text *body, const hull_sexpr_doc *doc,
+                                     const hull_sexpr_form *machine, int ipv6)
 {
+	const char *reason = NULL;
 	char *entries[32];
 	int   count = hull_access_strings(doc, machine, "sysctls", entries, 32u);
 
+	if (count < 0)
+		return "(sysctls ...) has too many entries";
 	if (count > 0 || ipv6) {
 		add_text(body, ",\"Sysctls\":{");
 		if (ipv6)
 			add_text(body, count > 0 ? "\"net.ipv6.conf.all.disable_ipv6\":\"0\"," :
 			                           "\"net.ipv6.conf.all.disable_ipv6\":\"0\"");
 		for (int i = 0; i < count; i++) {
-			char *equals = strchr(entries[i], '=');
+			char       *equals = strchr(entries[i], '=');
+			char        path[256];
+			const char *setting;
 
-			if (equals != NULL) {
+			if (equals == NULL || hull_access_sysctl(entries[i], path, sizeof path, &setting) != 0) {
+				reason = "(sysctls ...) is each NAME=VALUE";
+			} else {
 				*equals = '\0';
 				add_text(body, i != 0 ? "," : "");
 				add_json(body, entries[i]);
@@ -1158,6 +1166,8 @@ static void add_host_settings(text *body, const hull_sexpr_doc *doc, const hull_
 		add_text(body, "}");
 	}
 	count = hull_access_strings(doc, machine, "ulimits", entries, 32u);
+	if (count < 0)
+		return "(ulimits ...) has too many entries";
 	if (count > 0) {
 		add_text(body, ",\"Ulimits\":[");
 		for (int i = 0; i < count; i++) {
@@ -1166,7 +1176,9 @@ static void add_host_settings(text *body, const hull_sexpr_doc *doc, const hull_
 			int                resource;
 			char              *equals = strchr(entries[i], '=');
 
-			if (equals != NULL && hull_access_limit(entries[i], &resource, &soft, &hard) == 0) {
+			if (equals == NULL || hull_access_limit(entries[i], &resource, &soft, &hard) != 0) {
+				reason = "(ulimits ...) is each NAME=SOFT or NAME=SOFT:HARD, soft at most hard";
+			} else {
 				*equals = '\0';
 				add_text(body, i != 0 ? ",{\"Name\":" : "{\"Name\":");
 				add_json(body, entries[i]);
@@ -1176,6 +1188,7 @@ static void add_host_settings(text *body, const hull_sexpr_doc *doc, const hull_
 		}
 		add_text(body, "]");
 	}
+	return reason;
 }
 
 /* `(ports (port ...))` as ExposedPorts into `exposed` and PortBindings
@@ -1594,7 +1607,7 @@ static const char *build(hull_machine *m, const hull_sexpr_doc *doc,
 
 		for (unsigned i = 0u; i < m->segment_count; i++)
 			ipv6 |= m->nic[i].address6[0] != '\0';
-		add_host_settings(&body, doc, machine, ipv6);
+		reason = add_host_settings(&body, doc, machine, ipv6);
 	}
 	if ((value = hull_access_value(doc, machine, "shm_size")) != NULL) {
 		char              *unit;
@@ -1711,7 +1724,7 @@ static const char *build(hull_machine *m, const hull_sexpr_doc *doc,
 		}
 		free(value);
 	}
-	if (hull_access_find(doc, machine, "volumes", &entry))
+	if (reason == NULL && hull_access_find(doc, machine, "volumes", &entry))
 		reason = add_binds(&binds, doc, &entry, m->detail, sizeof m->detail);
 	if (reason == NULL)
 		reason = nested_mounts(doc, machine, m->detail, sizeof m->detail);

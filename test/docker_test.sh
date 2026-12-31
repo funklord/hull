@@ -116,6 +116,11 @@ conf names '(command "sh" "-c" "grep db.internal /etc/hosts; grep -c 9.9.9.9 /et
 expect 0 '^10.0.0.5' names
 expect 0 '^1234$' names
 expect 0 '^2048$' names
+# What the daemon cannot be given is refused, not left out.
+conf manysysctls '(command "true")' "(sysctls$(seq 33 | sed 's/.*/ "net.a&=1"/' | tr '\n' ' '))"
+expect 125 'sysctls ...\) has too many entries' manysysctls
+conf badlimit '(command "true") (ulimits "nofile=4096:2048")'
+expect 125 'ulimits ...\) is each NAME=SOFT' badlimit
 conf shm '(command "df" "-k" "/dev/shm") (shm_size "16M")'
 expect 0 '16384' shm
 conf asroot '(command "true") (user "root")'
