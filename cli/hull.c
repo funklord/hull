@@ -4639,7 +4639,8 @@ static void print_change(void *context, char change, const char *path, const cha
 typedef struct step_input {
 	uint8_t digest[32];
 	char    manifest[65];  /* a directory's, committed, or "" for a file */
-	char    path[4096];    /* on the host, as the file means it */
+	char    path[4096];    /* on the host, as the file means it: its name */
+	char    real[4096];    /* what is read, a stage's links followed in its tree */
 	int     capable;       /* a stage's, with files that have capabilities, */
 	uint8_t capabilities[32]; /* which are these, hashed */
 } step_input;
@@ -4771,11 +4772,43 @@ static int in_tree(int root, const char *path, char *copy, size_t cap, const cha
 /* An input's digest: a directory's manifest, committed with no ref, so
  * that a copy of it has its objects in the store; a file's sha256 over its
  * mode and bytes. */
-static int input_of(hull_store *store, const char *path, step_input *in, char *why, size_t cap)
+static int input_of(hull_store *store, const char *path, const char *stage_root, step_input *in,
+                    char *why, size_t cap)
 {
 	struct stat st;
 
 	snprintf(in->path, sizeof in->path, "%s", path);
+	snprintf(in->real, sizeof in->real, "%s", path);
+	if (stage_root != NULL) {
+		/* Its links are its own: followed on the host, an image could have
+		 * a file of the host's copied into the build. */
+		struct open_how how = { .flags = O_PATH | O_CLOEXEC,
+		                        .resolve = RESOLVE_IN_ROOT | RESOLVE_NO_MAGICLINKS };
+		const char     *under = path + strlen(stage_root);
+		char            link[40];
+		ssize_t         n = -1;
+		int             root = open(stage_root, O_PATH | O_DIRECTORY | O_CLOEXEC);
+		int             fd = -1;
+
+		under += strspn(under, "/");
+		if (root >= 0 &&
+		    (fd = (int)syscall(SYS_openat2, root, *under != '\0' ? under : ".", &how, sizeof how)) >= 0) {
+			snprintf(link, sizeof link, "/proc/self/fd/%d", fd);
+			n = readlink(link, in->real, sizeof in->real - 1u);
+		}
+		if (n < 0) {
+			snprintf(why, cap, "%s: %s", path, strerror(errno));
+			if (root >= 0)
+				close(root);
+			if (fd >= 0)
+				close(fd);
+			return -1;
+		}
+		in->real[n] = '\0';
+		close(fd);
+		close(root);
+		path = in->real;
+	}
 	in->manifest[0] = '\0';
 	in->capable = 0;
 	if (stat(path, &st) != 0) {
@@ -5060,7 +5093,7 @@ static int lay_copy(hull_store *store, const step_input *in, const char *laid, c
 	snprintf(name, sizeof name, "sha256:%s", in->manifest);
 	if (hull_store_materialize(store, name, laid, &skipped, why, cap) != 0)
 		return -1;
-	if (stat(in->path, &st) != 0 || chmod(laid, st.st_mode & 07777) != 0) {
+	if (stat(in->real, &st) != 0 || chmod(laid, st.st_mode & 07777) != 0) {
 		snprintf(why, cap, "%.4000s: %s", laid, strerror(errno));
 		return -1;
 	}
@@ -5938,7 +5971,7 @@ static int build_file(options *o, const hull_registry *registry, const char *ref
 
 		snprintf(absolute, sizeof absolute, "%s%s%s", base[4] == '/' ? "" : o->base,
 		         base[4] == '/' ? "" : "/", base + 4);
-		if (input_of(&store, absolute, &in, why, sizeof why) != 0 || in.manifest[0] == '\0') {
+		if (input_of(&store, absolute, NULL, &in, why, sizeof why) != 0 || in.manifest[0] == '\0') {
 			if (in.manifest[0] == '\0' && why[0] == '\0')
 				snprintf(why, sizeof why, "%.4000s: a dir base is a directory", absolute);
 			goto done;
@@ -5955,7 +5988,7 @@ static int build_file(options *o, const hull_registry *registry, const char *ref
 			goto done;
 		}
 		chmod(empty, 0755);
-		status_of_empty = input_of(&store, empty, &in, why, sizeof why);
+		status_of_empty = input_of(&store, empty, NULL, &in, why, sizeof why);
 		rmdir(empty);
 		if (status_of_empty != 0)
 			goto done;
@@ -6081,7 +6114,7 @@ next_pass:
 				text[n] = '\0';
 				snprintf(absolute, sizeof absolute, "%s%s%s", text[0] == '/' ? "" : o->base,
 				         text[0] == '/' ? "" : "/", text);
-				if (input_of(&store, absolute, &inputs[input_count++], why, sizeof why) != 0)
+				if (input_of(&store, absolute, NULL, &inputs[input_count++], why, sizeof why) != 0)
 					goto done;
 			}
 		}
@@ -6094,6 +6127,8 @@ next_pass:
 				char from[4096];
 				char stage[256];
 				char absolute[8200];
+				char tree[4500];
+				int  staged;
 
 				if (input_count == MAX_STEP_INPUTS ||
 				    !record_text(&spec, &item, "from", from, sizeof from)) {
@@ -6101,9 +6136,8 @@ next_pass:
 					goto done;
 				}
 				/* From a stage's tree, which `from` must not leave. */
-				if (record_text(&spec, &item, "stage", stage, sizeof stage)) {
-					char tree[4500];
-
+				staged = record_text(&spec, &item, "stage", stage, sizeof stage);
+				if (staged) {
 					if (strstr(from, "..") != NULL) {
 						snprintf(why, sizeof why, "step %s: a stage's path holds ..", name);
 						goto done;
@@ -6115,9 +6149,9 @@ next_pass:
 					snprintf(absolute, sizeof absolute, "%s%s%s", from[0] == '/' ? "" : o->base,
 					         from[0] == '/' ? "" : "/", from);
 				}
-				if (input_of(&store, absolute, &inputs[input_count++], why, sizeof why) != 0)
+				if (input_of(&store, absolute, staged ? tree : NULL, &inputs[input_count++], why, sizeof why) != 0)
 					goto done;
-				if (record_text(&spec, &item, "stage", stage, sizeof stage)) {
+				if (staged) {
 					hull_sha256 with;
 					uint8_t     none[32];
 
@@ -6260,7 +6294,7 @@ next_pass:
 					snprintf(laid, sizeof laid, "%s/laid", scratch);
 					record_text(&spec, &item, "to", to, sizeof to);
 					if (record_true(&spec, &item, "unpack")) {
-						ok = unpack_tar(inputs[first].path, laid, why, sizeof why) == 0 &&
+						ok = unpack_tar(inputs[first].real, laid, why, sizeof why) == 0 &&
 						     lay_tree(root, laid, to, owners, &owner_count, why, sizeof why) == 0;
 						hull_store_remove_tree(AT_FDCWD, laid);
 						continue;
@@ -6268,7 +6302,7 @@ next_pass:
 					copied_to(&inputs[first], to, sizeof to);
 					into_directory(root, &inputs[first], to, sizeof to);
 					if (inputs[first].manifest[0] == '\0') {
-						ok = copy_file(root, inputs[first].path, to, why, sizeof why) == 0;
+						ok = copy_file(root, inputs[first].real, to, why, sizeof why) == 0;
 						continue;
 					}
 					ok = lay_copy(&store, &inputs[first], laid, why, sizeof why) == 0;

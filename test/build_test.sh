@@ -540,6 +540,26 @@ check 'and a gzipped one at a path' grep -q 'in the app' "$root/ad/tree/opt/app/
 check 'the context came' [ -f "$root/ad/tree/src/deep/stays" ]
 check 'the ignored did not' [ "$(cd "$root/ad/tree/src" && ls -A | LC_ALL=C sort | tr '\n' ' ')" = '.dockerignore Dockerfile deep hull.conf keep.log lib.a m.py p ' ]
 check 'nor a deep match' [ ! -e "$root/ad/tree/src/deep/er/secret" ]
+
+# What is copied from a stage by a link of its is the stage's file: followed on
+# the host, an image could have had any file of the user's put in the build.
+mkdir -p "$root/ln/l/real"
+echo "the host's" > "$root/ln/host"
+echo "the image's" > "$root/ln/l/real/f"
+ln -s "$root/ln/host" "$root/ln/l/file"
+ln -s "$root/ln" "$root/ln/l/dir"
+ln -s /l/real/f "$root/ln/l/own"
+for name in file dir/host own; do
+	printf 'FROM scratch AS one\nCOPY l /l\nFROM scratch\nCOPY --from=one /l/%s /a/x\n' "$name" > "$root/ln/Dockerfile"
+	"$hull" import "$root/ln/Dockerfile" > "$root/ln/hull.conf"
+	if [ "$name" = own ]; then
+		expect 0 '' "$hull" build -f "$root/ln/hull.conf" links/own
+	else
+		expect 1 "/l/$name: No such file or directory" "$hull" build -f "$root/ln/hull.conf" links/out
+	fi
+done
+expect 0 '' "$hull" materialize links/own "$root/ln/tree"
+check "a stage's absolute link is its own file" grep -q "the image's" "$root/ln/tree/a/x"
 cp -a "$root/b/base" "$root/ad/full"
 mkdir "$root/ad/full/held"
 : > "$root/ad/full/held/already"

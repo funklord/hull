@@ -3323,7 +3323,7 @@ engine** (overrides the class entry). Non-applicable entries warn.
 | `build.runtime` | A.4's keys | the base's | `(cmd …)`, `(entrypoint …)`, `(env (NAME "value") …)`, `(ports "80/tcp" …)`, `(stop_signal …)`, `(user …)`, `(volumes "/data" …)`, `(workdir …)`: the image's, laid over the base's when the last step is done, env merged by name, ports and volumes joined, the rest replaced; an empty `(cmd)` clears the base's, as an ENTRYPOINT does a CMD |
 | `step.name` | string | *required* | |
 | `step.run` | string | — | Shell line, run in the step sandbox |
-| `step.copy` | `(path (from …) (to …) (stage …) (unpack true) (exclude …))` entries | empty | Declared inputs, content-hashed before mount; with `stage`, `from` is a path in that stage's tree; `unpack`, a tar's contents at a new or empty `to`; `exclude`, `.dockerignore`'s patterns left out of a tree (§9). A file copied to a path ending `/` goes into it |
+| `step.copy` | `(path (from …) (to …) (stage …) (unpack true) (exclude …))` entries | empty | Declared inputs, content-hashed before mount; with `stage`, `from` is a path in that stage's tree, its links followed within it (since 2026-12-31: on the host before, where an image's absolute link had the host's file copied); `unpack`, a tar's contents at a new or empty `to`; `exclude`, `.dockerignore`'s patterns left out of a tree (§9). A file copied to a path ending `/` goes into it |
 | `step.inputs` | strings | empty | Extra cache-key inputs (paths, content-hashed) |
 | `step.network` | boolean | `false` | `true` demotes cache to time-bucketed (`refresh`) |
 | `step.refresh` | duration string | `"7d"` | Only with `(network true)` |
