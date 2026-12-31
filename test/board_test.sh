@@ -149,6 +149,9 @@ PY
 	grep -q '^ready' "$root/$name.out" ||
 		fail "the $machine board did not boot its firmware" "$(cat "$root/$name.out")"
 	cases=$((cases + 1))
+	! grep -q 'warning: global' "$root/$name.out" ||
+		fail "the $machine board's emulator is given a setting of a part it has not" "$(grep 'warning: global' "$root/$name.out")"
+	cases=$((cases + 1))
 	printf '%s\n' "$said" | grep -q 'said hello board' ||
 		fail "the $machine board's console did not answer a line typed" "$said
 $(cat "$root/$name.out")"

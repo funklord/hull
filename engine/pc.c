@@ -796,6 +796,12 @@ static int esp_riscv_wifi(const board *b)
 	return strcmp(b->chip, "esp32c3") == 0 || strcmp(b->chip, "esp32c6") == 0;
 }
 
+/* The chips whose eFuses hull lays out itself (esp_efuse). */
+static int has_efuse_file(const board *b)
+{
+	return esp_riscv_wifi(b) || strcmp(b->chip, "esp32") == 0 || strcmp(b->chip, "esp32s3") == 0;
+}
+
 /* The chips whose I2S, PWM and RMT are modelled. */
 static int has_i2s(const board *b)
 {
@@ -1307,7 +1313,7 @@ static int prepare_state(hull_machine *m)
 			return -1;
 		if (m->wifi_given && esp_wifi_file(m) != 0)
 			return -1;
-		return !is_esp8266(b) ? esp_efuse(m, b) : 0;
+		return has_efuse_file(b) ? esp_efuse(m, b) : 0;
 	}
 	if (m->state != NULL && m->direct && mkdir(m->state, 0700) != 0 && errno != EEXIST) {
 		snprintf(m->why, sizeof m->why, "%s: %s\n", m->state, strerror(errno));
@@ -3515,7 +3521,7 @@ static void exec_board(const hull_machine *m, const board *b)
 		}
 		/* Its WiFi's MAC, from the efuse esp_efuse made; an ESP8266's is the
 		 * card's, below. */
-		if (is_esp(b) && !is_esp8266(b)) {
+		if (has_efuse_file(b)) {
 			argv[n++] = "-drive";
 			if ((argv[n++] = option_around("file=", m->efuse != NULL && m->direct ? m->efuse :
 			                               run_file(m, "efuse.bin"),
