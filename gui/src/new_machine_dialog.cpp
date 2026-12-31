@@ -764,15 +764,40 @@ void new_machine_dialog::accept()
 		if (windows && !driver_disc.isEmpty())
 			arguments << QStringLiteral("--drivers") << QFileInfo(driver_disc).absoluteFilePath();
 		arguments << iso << dir;
+		/* It copies a whole disc, which may take minutes: the window goes on
+		 * being drawn, and it can be given up. */
+		QProgressDialog progress(QStringLiteral("Making %1...").arg(dir), QStringLiteral("Cancel"), 0, 0,
+		                         this);
+		QEventLoop      wait;
+
+		progress.setWindowTitle(QStringLiteral("New"));
+		progress.setWindowModality(Qt::WindowModal);
+		progress.setMinimumDuration(0);
 		setup.setProcessChannelMode(QProcess::MergedChannels);
 		setup.setStandardInputFile(QProcess::nullDevice());
+		connect(&setup, &QProcess::finished, &wait, &QEventLoop::quit);
+		connect(&setup, &QProcess::errorOccurred, &wait, &QEventLoop::quit);
+		connect(&progress, &QProgressDialog::canceled, &setup, &QProcess::terminate);
 		setup.start(hull, arguments);
-		if (!setup.waitForFinished(180000) || setup.exitStatus() != QProcess::NormalExit ||
+		if (setup.state() != QProcess::NotRunning)
+			wait.exec();
+		const bool cancelled = progress.wasCanceled();
+
+		progress.reset();
+		if (setup.state() != QProcess::NotRunning) {
+			setup.kill();
+			setup.waitForFinished(2000);
+		}
+		if (setup.error() == QProcess::FailedToStart || setup.exitStatus() != QProcess::NormalExit ||
 		    setup.exitCode() != 0) {
 			const QStringList said =
 			    QString::fromUtf8(setup.readAll()).trimmed().split(QLatin1Char('\n'));
 
-			problem->setText(said.last().isEmpty()
+			/* Half a folder is its own, there being none before, and would
+			 * refuse the next try. */
+			QDir(dir).removeRecursively();
+			problem->setText(cancelled ? QStringLiteral("Cancelled")
+			                 : said.last().isEmpty()
 			                     ? QStringLiteral("hull setup %1 failed").arg(kind)
 			                     : said.last());
 			return;
