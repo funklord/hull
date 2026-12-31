@@ -962,11 +962,23 @@ static int landed_at(sb *list, const char *from, const char *to)
 	                   to[strlen(to) - 1u] == '/';
 	sb          path = { NULL, 0u, 0u, 0 };
 
+	leaf = leaf != NULL ? leaf + 1 : from;
 	sb_str(&path, to);
-	if (into)
-		sb_str(&path, leaf != NULL ? leaf + 1 : from);
+	/* A wildcard's names are for the line's shell to find there again. */
+	if (into && strpbrk(leaf, "*?[") == NULL)
+		sb_str(&path, leaf);
 	sb_str(list, " ");
 	sb_shell(list, path.data != NULL ? path.data : to);
+	if (into && strpbrk(leaf, "*?[") != NULL)
+		for (; *leaf != '\0'; leaf++) {
+			char letter[2] = { *leaf, '\0' };
+
+			if (strchr("*?[]-", *leaf) != NULL || (unsigned char)*leaf >= 0x80u ||
+			    isalnum((unsigned char)*leaf))
+				sb_str(list, letter);
+			else
+				sb_shell(list, letter);
+		}
 	list->bad |= path.bad;
 	free(path.data);
 	return into;

@@ -541,6 +541,35 @@ check 'the context came' [ -f "$root/ad/tree/src/deep/stays" ]
 check 'the ignored did not' [ "$(cd "$root/ad/tree/src" && ls -A | LC_ALL=C sort | tr '\n' ' ')" = '.dockerignore Dockerfile deep hull.conf keep.log lib.a m.py p ' ]
 check 'nor a deep match' [ ! -e "$root/ad/tree/src/deep/er/secret" ]
 
+# A COPY's wildcards are the names there when it is built, the ignored left
+# out and a dot's among them; one that finds nothing is passed over beside
+# another; and into what is said to be a directory.
+mkdir -p "$root/wc/src/a" "$root/wc/src/b"
+for name in package.json package-lock.json .hidden.json secret.json src/a/m.txt src/b/n.txt; do
+	echo "$name" > "$root/wc/$name"
+done
+echo secret.json > "$root/wc/.dockerignore"
+cat > "$root/wc/Dockerfile" <<'DOCKERFILE'
+FROM scratch AS one
+COPY src /tree
+FROM scratch
+COPY package*.json yarn.lock* /app/
+COPY src/*/*.txt /txt/
+COPY *.json /all/
+COPY --from=one /tree/* /both/
+DOCKERFILE
+"$hull" import "$root/wc/Dockerfile" > "$root/wc/hull.conf"
+expect 0 'yarn\.lock\*: nothing of that name to copy' "$hull" build -f "$root/wc/hull.conf" wild/1
+expect 0 '' "$hull" materialize wild/1 "$root/wc/tree"
+check 'a wildcard copied what it matches' [ "$(cd "$root/wc/tree" && find . -type f | LC_ALL=C sort | tr '\n' ' ')" = \
+	'./all/.hidden.json ./all/package-lock.json ./all/package.json ./app/package-lock.json ./app/package.json ./both/m.txt ./both/n.txt ./txt/m.txt ./txt/n.txt ' ]
+printf 'FROM scratch\nCOPY zz* /a/\n' > "$root/wc/none"
+"$hull" import "$root/wc/none" > "$root/wc/none.conf"
+expect 1 'zz\*: No such file or directory' "$hull" build -f "$root/wc/none.conf" wild/2
+printf 'FROM scratch\nCOPY package* /a\n' > "$root/wc/flat"
+"$hull" import "$root/wc/flat" > "$root/wc/flat.conf"
+expect 1 'package\* matches 2 names, and /a is not said to be a directory' "$hull" build -f "$root/wc/flat.conf" wild/2
+
 # What is copied from a stage by a link of its is the stage's file: followed on
 # the host, an image could have had any file of the user's put in the build.
 mkdir -p "$root/ln/l/real"

@@ -748,6 +748,34 @@ static int rewrite_order(const void *a, const void *b)
 	return at < bt ? 1 : at > bt ? -1 : 0;
 }
 
+/* The rewrites made in `data`, a buffer of read_file's, and freed; with
+ * `drop` only freed. */
+static int apply_rewrites(const char *file, uint8_t *data, size_t *length, rewrite *rewrites,
+                          unsigned count, int drop)
+{
+	int result = 0;
+
+	/* Last first, so that each rewrite's offset is still the file's. */
+	qsort(rewrites, count, sizeof rewrites[0], rewrite_order);
+	for (unsigned i = 0u; i < count; i++) {
+		size_t added = strlen(rewrites[i].text);
+		size_t tail  = *length - rewrites[i].at - rewrites[i].cut;
+
+		if (!drop && result == 0 && *length - rewrites[i].cut + added > MAX_FILE) {
+			fprintf(stderr, "%s: larger than %u bytes once its stored sources are named\n",
+			        file, MAX_FILE);
+			result = -1;
+		}
+		if (!drop && result == 0) {
+			memmove(data + rewrites[i].at + added, data + rewrites[i].at + rewrites[i].cut, tail);
+			memcpy(data + rewrites[i].at, rewrites[i].text, added);
+			*length = *length - rewrites[i].cut + added;
+		}
+		free(rewrites[i].text);
+	}
+	return result;
+}
+
 /*
  * A machine whose source is a bare ref the store holds runs that tree, as
  * J.1 says a bare string is an image ref in the store or a registry: its
@@ -1955,24 +1983,8 @@ static int store_sources(const char *file, uint8_t *data, size_t *length, int cr
 	}
 	if (opened == 0)
 		hull_store_close(&store);
-	/* Last first, so that each rewrite's offset is still the file's. */
-	qsort(rewrites, count, sizeof rewrites[0], rewrite_order);
-	for (unsigned i = 0u; i < count; i++) {
-		size_t added = strlen(rewrites[i].text);
-		size_t tail  = *length - rewrites[i].at - rewrites[i].cut;
-
-		if (result == 0 && *length - rewrites[i].cut + added > MAX_FILE) {
-			fprintf(stderr, "%s: larger than %u bytes once its stored sources are named\n",
-			        file, MAX_FILE);
-			result = -1;
-		}
-		if (result == 0) {
-			memmove(data + rewrites[i].at + added, data + rewrites[i].at + rewrites[i].cut, tail);
-			memcpy(data + rewrites[i].at, rewrites[i].text, added);
-			*length = *length - rewrites[i].cut + added;
-		}
-		free(rewrites[i].text);
-	}
+	if (apply_rewrites(file, data, length, rewrites, count, result != 0) != 0)
+		result = -1;
 	if (result == 0)
 		lone_arguments(data, length);
 	return result;
@@ -4645,7 +4657,7 @@ typedef struct step_input {
 	uint8_t capabilities[32]; /* which are these, hashed */
 } step_input;
 
-#define MAX_STEP_INPUTS 64u
+#define MAX_STEP_INPUTS 512u
 
 /* Where a copy of `in` to `to` lands, into `to`: a file to a path ending in
  * a slash goes into it; a tree's contents land at `to`, a slash saying
@@ -5913,6 +5925,234 @@ static int build_stages(options *o, const hull_registry *registry, hull_spec *sp
 	return 0;
 }
 
+/* A copy's source with wildcards, as docker has them: each name in `root` that
+ * `rest` matches, below `done`, into `found`, by name. A stage's links are
+ * followed within its tree. */
+static void wild_names(int root, int within, const char *done, const char *rest, char **found,
+                       unsigned *count, unsigned max)
+{
+	struct open_how  how = { .flags = O_RDONLY | O_DIRECTORY | O_CLOEXEC,
+	                         .resolve = within ? RESOLVE_IN_ROOT : 0u };
+	size_t           part = strcspn(rest, "/");
+	char             pattern[1024];
+	char             path[4096];
+	const char      *after = rest + part + strspn(rest + part, "/");
+	struct dirent  **names = NULL;
+	int              entries;
+	int              dir;
+
+	if (part >= sizeof pattern)
+		return;
+	snprintf(pattern, sizeof pattern, "%.*s", (int)part, rest);
+	if (strpbrk(pattern, "*?[") == NULL) {
+		struct stat st;
+
+		if ((size_t)snprintf(path, sizeof path, "%s%s%s", done, pattern, *after != '\0' ? "/" : "") >=
+		    sizeof path)
+			return;
+		if (*after != '\0')
+			wild_names(root, within, path, after, found, count, max);
+		else if (*count <= max && fstatat(root, path[0] != '\0' ? path : ".", &st, AT_SYMLINK_NOFOLLOW) == 0 &&
+		         (found[*count] = strdup(path)) != NULL)
+			(*count)++;
+		return;
+	}
+	if ((dir = (int)syscall(SYS_openat2, root, done[0] != '\0' ? done : ".", &how, sizeof how)) < 0)
+		return;
+	entries = scandirat(dir, ".", &names, NULL, alphasort);
+	for (int i = 0; i < entries; i++) {
+		const char *name = names[i]->d_name;
+
+		if (strcmp(name, ".") != 0 && strcmp(name, "..") != 0 && ignore_match(pattern, name) &&
+		    (size_t)snprintf(path, sizeof path, "%s%s%s", done, name, *after != '\0' ? "/" : "") <
+		        sizeof path) {
+			if (*after != '\0')
+				wild_names(root, within, path, after, found, count, max);
+			else if (*count <= max && (found[*count] = strdup(path)) != NULL)
+				(*count)++;
+		}
+		free(names[i]);
+	}
+	free(names);
+	close(dir);
+}
+
+/* What a copy's (exclude ...) leaves out of the names its wildcard found; a
+ * directory's own are left out as it is laid. */
+static int wild_ignored(const hull_spec *spec, const hull_sexpr_form *item, int root, const char *name)
+{
+	char           *patterns[512];
+	unsigned        count = 0u;
+	hull_sexpr_form word;
+	hull_sexpr_form list;
+	struct stat     st;
+	int             out;
+
+	if (!hull_spec_find(spec, item, "exclude", &list) || fstatat(root, name, &st, 0) != 0 ||
+	    S_ISDIR(st.st_mode))
+		return 0;
+	hull_sexpr_child(&spec->doc, &list, &word);
+	while (hull_sexpr_next(&spec->doc, &word, &word) && count < 512u) {
+		char   text[1024];
+		size_t got;
+
+		if (hull_sexpr_value(&spec->doc, &word, (uint8_t *)text, sizeof text - 1u, &got) !=
+		    HULL_SEXPR_OK)
+			continue;
+		text[got] = '\0';
+		if ((patterns[count] = strdup(text)) != NULL)
+			count++;
+	}
+	while (name[0] == '.' && name[1] == '/')
+		name += 2;
+	out = ignored(patterns, count, name);
+	for (unsigned i = 0u; i < count; i++)
+		free(patterns[i]);
+	return out;
+}
+
+/* One copy whose source has wildcards, `item`, written once for each name it
+ * matches: how many, or -1 with `why`. */
+static int wild_copy(hull_store *store, const char *base, const hull_spec *spec, const uint8_t *data,
+                     const hull_sexpr_form *item, const char *from, text_buf *into, char *why,
+                     size_t why_cap)
+{
+	static char    *found[MAX_STEP_INPUTS + 1u];
+	unsigned        count = 0u;
+	unsigned        kept = 0u;
+	char            stage[256];
+	char            to[4096] = "";
+	char            tree[4500];
+	const char     *lead = from[0] == '/' ? "/" : "";
+	int             within = record_text(spec, item, "stage", stage, sizeof stage);
+	int             root;
+	hull_sexpr_form entry;
+	hull_sexpr_form value;
+
+	if (within) {
+		if (stage_tree(store, stage, tree, sizeof tree, why, why_cap) != 0)
+			return -1;
+	} else {
+		snprintf(tree, sizeof tree, "%.4400s", from[0] == '/' ? "/" : base);
+	}
+	if ((root = open(tree, O_RDONLY | O_DIRECTORY | O_CLOEXEC)) < 0) {
+		snprintf(why, why_cap, "%.4000s: %s", tree, strerror(errno));
+		return -1;
+	}
+	wild_names(root, within, "", from + strspn(from, "/"), found, &count, MAX_STEP_INPUTS);
+	hull_spec_find(spec, item, "from", &entry);
+	hull_sexpr_child(&spec->doc, &entry, &value);
+	hull_sexpr_next(&spec->doc, &value, &value);
+	record_text(spec, item, "to", to, sizeof to);
+	for (unsigned i = 0u; i < count; i++) {
+		char name[4100];
+
+		snprintf(name, sizeof name, "%s%s", lead, found[i]);
+		if (!wild_ignored(spec, item, root, found[i])) {
+			kept++;
+			add_text(into, " ");
+			add_bytes(into, (const char *)data + item->offset, value.offset - item->offset);
+			if (add_quoted(into, (const uint8_t *)name, strlen(name)) != 0)
+				into->failed = 1;
+			add_bytes(into, (const char *)data + value.offset + value.extent,
+			          item->offset + item->extent - value.offset - value.extent);
+		}
+		free(found[i]);
+	}
+	close(root);
+	if (kept > 1u && to[strlen(to) - 1u] != '/') {
+		snprintf(why, why_cap, "%.2000s matches %u names, and %.2000s is not said to be a "
+		         "directory, by a slash at its end", from, kept, to);
+		return -1;
+	}
+	return (int)kept;
+}
+
+/* The build's copies with wildcards in their sources, `*`, `?` and `[a-z]`,
+ * written out as the files they match now, in `data`: 1 where any was, 0
+ * where none, -1 with `why`. A file of the very name is that file. One that
+ * matches nothing is left out where its step copies something else, as
+ * docker's `COPY package.json yarn.lock* ./` is written for. */
+static int wild_copies(const options *o, hull_store *store, const hull_spec *spec, uint8_t *data,
+                       size_t *length, char *why, size_t why_cap)
+{
+	static rewrite  rewrites[MAX_REWRITES];
+	unsigned        count = 0u;
+	hull_sexpr_form steps;
+	hull_sexpr_form step;
+	hull_sexpr_form entry;
+	hull_sexpr_form item;
+	int             result = 0;
+	int             more;
+
+	more = hull_spec_find(spec, &spec->build, "steps", &steps) &&
+	       hull_sexpr_child(&spec->doc, &steps, &step);
+	for (more = more && hull_sexpr_next(&spec->doc, &step, &step); more && result == 0;
+	     more = hull_sexpr_next(&spec->doc, &step, &step)) {
+		text_buf now = { 0 };
+		int      wild = 0;
+		int      copies = 0;
+		int      go;
+
+		if (!hull_spec_find(spec, &step, "copy", &entry))
+			continue;
+		hull_sexpr_child(&spec->doc, &entry, &item);
+		for (go = hull_sexpr_next(&spec->doc, &item, &item); go && result == 0;
+		     go = hull_sexpr_next(&spec->doc, &item, &item)) {
+			char        from[4096];
+			char        stage[256];
+			char        plain[8200];
+			struct stat st;
+			int         n = 0;
+
+			if (record_text(spec, &item, "from", from, sizeof from) &&
+			    strpbrk(from, "*?[") != NULL) {
+				int staged = record_text(spec, &item, "stage", stage, sizeof stage);
+
+				snprintf(plain, sizeof plain, "%s%s%s", from[0] == '/' ? "" : o->base,
+				         from[0] == '/' ? "" : "/", from);
+				if (staged || lstat(plain, &st) != 0) {
+					if (staged && strstr(from, "..") != NULL) {
+						snprintf(why, why_cap, "%.2000s: a stage's path holds ..", from);
+						n = -1;
+					} else {
+						n = wild_copy(store, o->base, spec, data, &item, from, &now, why, why_cap);
+					}
+					if (n < 0)
+						result = -1;
+					else if (n == 0)
+						fprintf(stderr, "hull: build: %s: nothing of that name to copy\n", from);
+					wild = 1;
+					copies += n > 0 ? n : 0;
+					continue;
+				}
+			}
+			copies++;
+			add_text(&now, " ");
+			add_bytes(&now, (const char *)data + item.offset, item.extent);
+		}
+		/* None at all is said by the copy, which finds no such file. */
+		if (wild && copies > 0 && result == 0) {
+			text_buf whole = { 0 };
+
+			add_text(&whole, "(copy");
+			add_bytes(&whole, now.data, now.length);
+			add_text(&whole, ")");
+			whole.failed |= now.failed;
+			if (add_rewrite(rewrites, &count, entry.offset, entry.extent, &whole) != 0) {
+				snprintf(why, why_cap, "more copies than one build may have");
+				result = -1;
+			}
+		}
+		free(now.data);
+	}
+	if (apply_rewrites(o->file, data, length, rewrites, count, result != 0) != 0 && result == 0) {
+		snprintf(why, why_cap, "too large once its copies are written out");
+		result = -1;
+	}
+	return result != 0 ? -1 : count > 0u;
+}
+
 static int build_file(options *o, const hull_registry *registry, const char *ref, int check)
 {
 	static char     first_pass[MAX_BUILD_STEPS][65];
@@ -5936,6 +6176,7 @@ static int build_file(options *o, const hull_registry *registry, const char *ref
 	int             result = 1;
 	int             more;
 	int             status_of_empty;
+	int             wild;
 
 	data = read_file(o->file, &length);
 	if (data == NULL)
@@ -5963,6 +6204,13 @@ static int build_file(options *o, const hull_registry *registry, const char *ref
 	/* Held from the base to the tag, so that gc, which waits for it,
 	 * cannot take a manifest no ref names yet. */
 	if ((held = hull_store_hold(&store, why, sizeof why)) < 0)
+		goto done;
+	wild = wild_copies(o, &store, &spec, data, &length, why, sizeof why);
+	if (wild > 0 && hull_spec_open(&spec, data, length, &error) != HULL_SPEC_OK) {
+		snprintf(why, sizeof why, "%s: %s, once its copies are written out", error.path, error.reason);
+		wild = -1;
+	}
+	if (wild < 0)
 		goto done;
 	record_text(&spec, &spec.build, "base", base, sizeof base);
 	if (strncmp(base, "dir:", 4u) == 0) {

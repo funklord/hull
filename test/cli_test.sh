@@ -254,6 +254,14 @@ said=$(sh -c "$line")
 [ "$said" = "owned 7 $owned/app/
 owned 7 $owned/app/file" ] || fail '--chown names what a copied directory became' "$line
 $said"
+# And of a wildcard's names: the step's shell finds them where they landed.
+printf 'FROM debian:13\nCOPY --chown=7 f* ./app/\n' > "$dir/values/owned.in"
+cases=$((cases + 1))
+line=$("$hull" import "$dir/values/owned.in" | sed -n 's/.*(name "chown-2") (run "\(.*\)")).*/\1/p' |
+	sed "s/\\\\\"/\"/g; s|'/app|'$owned/app|g; s/chown -R/echo owned/")
+said=$(sh -c "$line")
+[ "$said" = "owned 7 $owned/app/file" ] || fail "--chown names what a wildcard's copy became" "$line
+$said"
 # Another hypervisor's machine imported into the folder it is in: its own
 # disk, a qcow2 of the name the copy would have, is left alone. One whose
 # hull.conf cannot be written leaves none, so that it can be tried again.
