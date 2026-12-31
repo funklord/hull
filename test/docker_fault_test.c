@@ -299,6 +299,38 @@ static void directories_read_only(void)
 	chmod(path, 0755);
 }
 
+/* A directory an earlier container deleted, made again by this one: the
+ * daemon, whose image has no such directory, lists nothing as deleted. */
+static void made_again(void)
+{
+	const char *upper = upper_named("again");
+	char        path[2 * PATH_MAX];
+	char        opaque[2] = "";
+	long        code;
+
+	begin();
+	changed("/data", 2);
+	changed("/new", 1);
+	entry("new/", '5', 0755u, NULL);
+	code = keep(upper);
+	check("a deleted directory is a whiteout", code == 0 && whiteout(upper, "data"), logged);
+	snprintf(path, sizeof path, "%s/new", upper);
+	check("one made where nothing was is not opaque",
+	      getxattr(path, "user.overlay.opaque", opaque, sizeof opaque) < 0, logged);
+
+	begin();
+	changed("/data", 1);
+	changed("/data/mine", 1);
+	entry("data/", '5', 0755u, NULL);
+	entry("data/mine", '0', 0644u, "mine");
+	code = keep(upper);
+	check("made again, it has what is new", code == 0 && holds(upper, "data/mine", "mine"), logged);
+	snprintf(path, sizeof path, "%s/data", upper);
+	check("and hides what the layers below have there",
+	      getxattr(path, "user.overlay.opaque", opaque, sizeof opaque) == 1 && opaque[0] == 'y',
+	      "not opaque");
+}
+
 int main(void)
 {
 	const char        *build = getenv("BUILD_DIR");
@@ -324,6 +356,7 @@ int main(void)
 	names_escaped();
 	loaded_once();
 	directories_read_only();
+	made_again();
 	shutdown(listener, SHUT_RDWR);
 	pthread_join(daemon, NULL);
 	close(listener);

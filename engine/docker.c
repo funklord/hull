@@ -2097,6 +2097,27 @@ static int upper_open(int dir, const char *name)
 	return fd;
 }
 
+/* What is at `name` in `dir`, a whiteout or a file, replaced by a directory
+ * opaque as the kernel marks one of a user's overlay: it hid what the
+ * layers below have there, and no list of the daemon's says they are gone,
+ * its image having had none of them. The descriptor, or -1. */
+static int upper_replace(int dir, const char *name)
+{
+	int fd;
+
+	if (unlinkat(dir, name, 0) != 0 || mkdirat(dir, name, 0755) != 0 ||
+	    (fd = upper_open(dir, name)) < 0)
+		return -1;
+	if (fsetxattr(fd, "user.overlay.opaque", "y", 1u, 0) != 0) {
+		int failed = errno;
+
+		close(fd);
+		errno = failed;
+		return -1;
+	}
+	return fd;
+}
+
 /* A path of the container's, "/a/b", its parent opened beneath the upper,
  * each directory on the way made where missing and never a link followed,
  * the leaf's name into `leaf`. The parent's descriptor, or -1. */
@@ -2130,9 +2151,8 @@ static int upper_parent(int upper, const char *path, char *leaf, size_t cap)
 			 * the container's directory wins, as the upper's would. */
 			struct stat there;
 
-			if (fstatat(dir, at, &there, AT_SYMLINK_NOFOLLOW) == 0 && !S_ISDIR(there.st_mode) &&
-			    unlinkat(dir, at, 0) == 0 && mkdirat(dir, at, 0755) == 0)
-				next = upper_open(dir, at);
+			if (fstatat(dir, at, &there, AT_SYMLINK_NOFOLLOW) == 0 && !S_ISDIR(there.st_mode))
+				next = upper_replace(dir, at);
 		}
 		close(dir);
 		if (next < 0)
@@ -2292,9 +2312,15 @@ static int upper_put(int upper, upper_modes *modes, const char *path, char type,
 	if (type == '5') {
 		struct stat there;
 
-		if (fstatat(dir, leaf, &there, AT_SYMLINK_NOFOLLOW) == 0 && !S_ISDIR(there.st_mode))
-			upper_clear(dir, leaf);
-		if ((mkdirat(dir, leaf, 0700) != 0 && errno != EEXIST) ||
+		if (fstatat(dir, leaf, &there, AT_SYMLINK_NOFOLLOW) == 0 && !S_ISDIR(there.st_mode)) {
+			int made = upper_replace(dir, leaf);
+
+			if (made < 0)
+				result = -1;
+			else
+				close(made);
+		}
+		if (result != 0 || (mkdirat(dir, leaf, 0700) != 0 && errno != EEXIST) ||
 		    fchmodat(dir, leaf, (mode & 07777) | 0700, 0) != 0 ||
 		    ((mode & 0700) != 0700 && upper_mode(modes, upper, path, mode & 07777) != 0))
 			result = -1;
