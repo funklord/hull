@@ -580,6 +580,10 @@ struct oci_entry {
 	preamble u8[2] = "))";
 }
 
+// A manifest is named by the hash of its bytes, so no codec in it may write
+// one value two ways: decided by situ from 1.25 on.
+require deterministic(manifest);
+
 // ---------------------------------------------------------------------------
 //
 // WHAT THIS SCHEMA DOES NOT SAY, and hull checks instead:

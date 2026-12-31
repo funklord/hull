@@ -32,14 +32,14 @@ struct path_entry size=9..263 mutate=Shifting repr=ValueConverted atomic=NonAtom
   path_entry.extended_length             offset=AbsoluteStatic(0x01) size=Fixed(1) align=Aligned(1) repr=MemoryIdentical atomic=AtomicWord
   path_entry.extent                      offset=AbsoluteStatic(0x02) size=Fixed(4) align=Aligned(2) repr=ValueConverted atomic=NonAtomic
   path_entry.parent                      offset=AbsoluteStatic(0x06) size=Fixed(2) align=Aligned(2) repr=ValueConverted atomic=AtomicWord
-  path_entry.id                          offset=AbsoluteStatic(0x08) size=Bounded(1, 255) align=Aligned(8) repr=MemoryIdentical atomic=AtomicWord mutate=Shifting
+  path_entry.id                          offset=AbsoluteStatic(0x08) size=Bounded(1, 255) align=Aligned(8) repr=MemoryIdentical atomic=NonAtomic mutate=Shifting
 
 struct path_entry_big size=9..263 mutate=Shifting repr=ValueConverted atomic=NonAtomic
   path_entry_big.id_length               offset=AbsoluteStatic(0x00) size=Fixed(1) align=Aligned(8) repr=MemoryIdentical atomic=AtomicWord
   path_entry_big.extended_length         offset=AbsoluteStatic(0x01) size=Fixed(1) align=Aligned(1) repr=MemoryIdentical atomic=AtomicWord
   path_entry_big.extent                  offset=AbsoluteStatic(0x02) size=Fixed(4) align=Aligned(2) repr=ValueConverted atomic=NonAtomic
   path_entry_big.parent                  offset=AbsoluteStatic(0x06) size=Fixed(2) align=Aligned(2) repr=ValueConverted atomic=AtomicWord
-  path_entry_big.id                      offset=AbsoluteStatic(0x08) size=Bounded(1, 255) align=Aligned(8) repr=MemoryIdentical atomic=AtomicWord mutate=Shifting
+  path_entry_big.id                      offset=AbsoluteStatic(0x08) size=Bounded(1, 255) align=Aligned(8) repr=MemoryIdentical atomic=NonAtomic mutate=Shifting
 
 struct primary_descriptor size=2048 repr=ValueConverted atomic=NonAtomic
   primary_descriptor.type                offset=AbsoluteStatic(0x00) size=Fixed(1) align=Aligned(8) repr=MemoryIdentical atomic=AtomicWord

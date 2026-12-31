@@ -22,7 +22,7 @@ struct answer size=27.. mutate=Shifting repr=ValueConverted atomic=NonAtomic
   answer.down.packed                     offset=AbsoluteStatic(0x12) size=Fixed(4) align=Aligned(2) repr=ValueConverted atomic=NonAtomic
   answer.down.size                       offset=AbsoluteStatic(0x16) size=Fixed(4) align=Aligned(2) repr=ValueConverted atomic=NonAtomic
   answer.down.how                        offset=AbsoluteStatic(0x1A) size=Fixed(1) align=Aligned(2) repr=MemoryIdentical atomic=AtomicWord
-  answer.down.bytes                      offset=AbsoluteStatic(0x1B) size=Unbounded align=Aligned(1) repr=MemoryIdentical atomic=AtomicWord mutate=Shifting
+  answer.down.bytes                      offset=AbsoluteStatic(0x1B) size=Unbounded align=Aligned(1) repr=MemoryIdentical atomic=NonAtomic mutate=Shifting
 
 struct ask size=45.. mutate=Shifting repr=ValueConverted atomic=NonAtomic
   ask.version                            offset=AbsoluteStatic(0x00) size=Fixed(1) align=Aligned(8) repr=MemoryIdentical atomic=AtomicWord
@@ -37,12 +37,12 @@ struct ask size=45.. mutate=Shifting repr=ValueConverted atomic=NonAtomic
   ask.up.packed                          offset=AbsoluteStatic(0x24) size=Fixed(4) align=Aligned(4) repr=ValueConverted atomic=AtomicWord
   ask.up.size                            offset=AbsoluteStatic(0x28) size=Fixed(4) align=Aligned(8) repr=ValueConverted atomic=AtomicWord
   ask.up.how                             offset=AbsoluteStatic(0x2C) size=Fixed(1) align=Aligned(4) repr=MemoryIdentical atomic=AtomicWord
-  ask.up.bytes                           offset=AbsoluteStatic(0x2D) size=Unbounded align=Aligned(1) repr=MemoryIdentical atomic=AtomicWord mutate=Shifting
+  ask.up.bytes                           offset=AbsoluteStatic(0x2D) size=Unbounded align=Aligned(1) repr=MemoryIdentical atomic=NonAtomic mutate=Shifting
 
-struct part size=17.. mutate=Shifting repr=ValueConverted
+struct part size=17.. mutate=Shifting repr=ValueConverted atomic=NonAtomic
   part.number                            offset=AbsoluteStatic(0x00) size=Fixed(4) align=Aligned(8) repr=ValueConverted atomic=AtomicWord
   part.at                                offset=AbsoluteStatic(0x04) size=Fixed(4) align=Aligned(4) repr=ValueConverted atomic=AtomicWord
   part.packed                            offset=AbsoluteStatic(0x08) size=Fixed(4) align=Aligned(8) repr=ValueConverted atomic=AtomicWord
   part.size                              offset=AbsoluteStatic(0x0C) size=Fixed(4) align=Aligned(4) repr=ValueConverted atomic=AtomicWord
   part.how                               offset=AbsoluteStatic(0x10) size=Fixed(1) align=Aligned(8) repr=MemoryIdentical atomic=AtomicWord
-  part.bytes                             offset=AbsoluteStatic(0x11) size=Unbounded align=Aligned(1) repr=MemoryIdentical atomic=AtomicWord mutate=Shifting
+  part.bytes                             offset=AbsoluteStatic(0x11) size=Unbounded align=Aligned(1) repr=MemoryIdentical atomic=NonAtomic mutate=Shifting

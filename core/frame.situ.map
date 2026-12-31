@@ -56,7 +56,7 @@ struct icmp6_echo size=8.. mutate=Immutable repr=ValueConverted atomic=NonAtomic
   icmp6_echo.checksum                    offset=AbsoluteStatic(0x02) size=Fixed(2) align=Aligned(2) repr=MemoryIdentical atomic=NonAtomic mutate=Immutable
   icmp6_echo.identifier                  offset=AbsoluteStatic(0x04) size=Fixed(2) align=Aligned(4) repr=ValueConverted atomic=AtomicWord auth=Covered(checksum)
   icmp6_echo.sequence                    offset=AbsoluteStatic(0x06) size=Fixed(2) align=Aligned(2) repr=ValueConverted atomic=AtomicWord auth=Covered(checksum)
-  icmp6_echo.data                        offset=AbsoluteStatic(0x08) size=Unbounded align=Aligned(8) repr=MemoryIdentical atomic=AtomicWord mutate=Shifting auth=Covered(checksum)
+  icmp6_echo.data                        offset=AbsoluteStatic(0x08) size=Unbounded align=Aligned(8) repr=MemoryIdentical atomic=NonAtomic mutate=Shifting auth=Covered(checksum)
 
 struct icmp_echo size=8.. mutate=Immutable repr=ValueConverted atomic=NonAtomic auth=Covered(checksum)
   icmp_echo.summed                       offset=AbsoluteStatic(0x00) size=Unbounded align=Aligned(8) repr=MemoryIdentical atomic=NonAtomic mutate=Shifting auth=Covered(checksum)
@@ -65,7 +65,7 @@ struct icmp_echo size=8.. mutate=Immutable repr=ValueConverted atomic=NonAtomic 
   icmp_echo.checksum                     offset=AbsoluteStatic(0x02) size=Fixed(2) align=Aligned(2) repr=MemoryIdentical atomic=NonAtomic mutate=Immutable
   icmp_echo.identifier                   offset=AbsoluteStatic(0x04) size=Fixed(2) align=Aligned(4) repr=ValueConverted atomic=AtomicWord auth=Covered(checksum)
   icmp_echo.sequence                     offset=AbsoluteStatic(0x06) size=Fixed(2) align=Aligned(2) repr=ValueConverted atomic=AtomicWord auth=Covered(checksum)
-  icmp_echo.data                         offset=AbsoluteStatic(0x08) size=Unbounded align=Aligned(8) repr=MemoryIdentical atomic=AtomicWord mutate=Shifting auth=Covered(checksum)
+  icmp_echo.data                         offset=AbsoluteStatic(0x08) size=Unbounded align=Aligned(8) repr=MemoryIdentical atomic=NonAtomic mutate=Shifting auth=Covered(checksum)
 
 struct ipv4_header size=20..60 mutate=Immutable repr=ValueConverted atomic=NonAtomic auth=Covered(header_checksum)
   ipv4_header.header                     offset=AbsoluteStatic(0x00) size=Bounded(20, 60) align=Aligned(8) repr=MemoryIdentical atomic=NonAtomic mutate=Shifting auth=Covered(header_checksum)
@@ -107,7 +107,7 @@ struct neighbor_advertisement size=24.. mutate=Immutable repr=ValueConverted ato
   neighbor_advertisement.override        offset=AbsoluteStatic(0x04:2) size=Fixed(1bit) align=Unaligned repr=ValueConverted atomic=NonAtomic auth=Covered(checksum)
   neighbor_advertisement.<reserved0>     offset=AbsoluteStatic(0x04:3) size=Fixed(29bit) align=Unaligned repr=ValueConverted atomic=NonAtomic auth=Covered(checksum)
   neighbor_advertisement.target          offset=AbsoluteStatic(0x08) size=Fixed(16) align=Aligned(8) repr=MemoryIdentical atomic=NonAtomic auth=Covered(checksum)
-  neighbor_advertisement.options         offset=AbsoluteStatic(0x18) size=Unbounded align=Aligned(8) repr=MemoryIdentical atomic=AtomicWord mutate=Shifting auth=Covered(checksum)
+  neighbor_advertisement.options         offset=AbsoluteStatic(0x18) size=Unbounded align=Aligned(8) repr=MemoryIdentical atomic=NonAtomic mutate=Shifting auth=Covered(checksum)
 
 struct neighbor_solicitation size=24.. mutate=Immutable repr=ValueConverted atomic=NonAtomic auth=Covered(checksum)
   neighbor_solicitation.summed           offset=AbsoluteStatic(0x00) size=Unbounded align=Aligned(8) repr=MemoryIdentical atomic=NonAtomic mutate=Shifting auth=Covered(checksum)
@@ -116,7 +116,7 @@ struct neighbor_solicitation size=24.. mutate=Immutable repr=ValueConverted atom
   neighbor_solicitation.checksum         offset=AbsoluteStatic(0x02) size=Fixed(2) align=Aligned(2) repr=MemoryIdentical atomic=NonAtomic mutate=Immutable
   neighbor_solicitation.unused           offset=AbsoluteStatic(0x04) size=Fixed(4) align=Aligned(4) repr=ValueConverted atomic=AtomicWord auth=Covered(checksum)
   neighbor_solicitation.target           offset=AbsoluteStatic(0x08) size=Fixed(16) align=Aligned(8) repr=MemoryIdentical atomic=NonAtomic auth=Covered(checksum)
-  neighbor_solicitation.options          offset=AbsoluteStatic(0x18) size=Unbounded align=Aligned(8) repr=MemoryIdentical atomic=AtomicWord mutate=Shifting auth=Covered(checksum)
+  neighbor_solicitation.options          offset=AbsoluteStatic(0x18) size=Unbounded align=Aligned(8) repr=MemoryIdentical atomic=NonAtomic mutate=Shifting auth=Covered(checksum)
 
 struct pseudo_header size=12 repr=ValueConverted
   pseudo_header.source_address           offset=AbsoluteStatic(0x00) size=Fixed(4) align=Aligned(8) repr=ValueConverted atomic=AtomicWord
@@ -137,7 +137,7 @@ struct router_advertisement size=16.. mutate=Immutable repr=ValueConverted atomi
   router_advertisement.router_lifetime   offset=AbsoluteStatic(0x06) size=Fixed(2) align=Aligned(2) repr=ValueConverted atomic=AtomicWord auth=Covered(checksum)
   router_advertisement.reachable_time    offset=AbsoluteStatic(0x08) size=Fixed(4) align=Aligned(8) repr=ValueConverted atomic=AtomicWord auth=Covered(checksum)
   router_advertisement.retransmit_timer  offset=AbsoluteStatic(0x0C) size=Fixed(4) align=Aligned(4) repr=ValueConverted atomic=AtomicWord auth=Covered(checksum)
-  router_advertisement.options           offset=AbsoluteStatic(0x10) size=Unbounded align=Aligned(8) repr=MemoryIdentical atomic=AtomicWord mutate=Shifting auth=Covered(checksum)
+  router_advertisement.options           offset=AbsoluteStatic(0x10) size=Unbounded align=Aligned(8) repr=MemoryIdentical atomic=NonAtomic mutate=Shifting auth=Covered(checksum)
 
 struct router_solicitation size=8.. mutate=Immutable repr=ValueConverted atomic=NonAtomic auth=Covered(checksum)
   router_solicitation.summed             offset=AbsoluteStatic(0x00) size=Unbounded align=Aligned(8) repr=MemoryIdentical atomic=NonAtomic mutate=Shifting auth=Covered(checksum)
@@ -145,7 +145,7 @@ struct router_solicitation size=8.. mutate=Immutable repr=ValueConverted atomic=
   router_solicitation.code               offset=AbsoluteStatic(0x01) size=Fixed(1) align=Aligned(1) repr=MemoryIdentical atomic=AtomicWord auth=Covered(checksum)
   router_solicitation.checksum           offset=AbsoluteStatic(0x02) size=Fixed(2) align=Aligned(2) repr=MemoryIdentical atomic=NonAtomic mutate=Immutable
   router_solicitation.unused             offset=AbsoluteStatic(0x04) size=Fixed(4) align=Aligned(4) repr=ValueConverted atomic=AtomicWord auth=Covered(checksum)
-  router_solicitation.options            offset=AbsoluteStatic(0x08) size=Unbounded align=Aligned(8) repr=MemoryIdentical atomic=AtomicWord mutate=Shifting auth=Covered(checksum)
+  router_solicitation.options            offset=AbsoluteStatic(0x08) size=Unbounded align=Aligned(8) repr=MemoryIdentical atomic=NonAtomic mutate=Shifting auth=Covered(checksum)
 
 struct tcp_segment size=20.. mutate=Immutable address=Unstable repr=ValueConverted atomic=NonAtomic auth=Covered(checksum)
   tcp_segment.summed                     offset=AbsoluteStatic(0x00) size=Unbounded align=Aligned(8) repr=MemoryIdentical atomic=NonAtomic mutate=Shifting auth=Covered(checksum)
@@ -167,7 +167,7 @@ struct tcp_segment size=20.. mutate=Immutable address=Unstable repr=ValueConvert
   tcp_segment.checksum                   offset=AbsoluteStatic(0x10) size=Fixed(2) align=Aligned(8) repr=MemoryIdentical atomic=NonAtomic mutate=Immutable
   tcp_segment.urgent_pointer             offset=AbsoluteStatic(0x12) size=Fixed(2) align=Aligned(2) repr=ValueConverted atomic=AtomicWord auth=Covered(checksum)
   tcp_segment.options                    offset=AbsoluteStatic(0x14) size=Bounded(0, 40) align=Aligned(4) repr=MemoryIdentical atomic=AtomicWord mutate=Shifting auth=Covered(checksum)
-  tcp_segment.payload                    offset=Dynamic size=Unbounded align=Unaligned repr=MemoryIdentical atomic=AtomicWord mutate=Shifting address=Unstable auth=Covered(checksum)
+  tcp_segment.payload                    offset=Dynamic size=Unbounded align=Unaligned repr=MemoryIdentical atomic=NonAtomic mutate=Shifting address=Unstable auth=Covered(checksum)
 
 struct udp_datagram size=8..65535 mutate=Immutable repr=ValueConverted atomic=NonAtomic auth=Covered(checksum)
   udp_datagram.summed                    offset=AbsoluteStatic(0x00) size=Bounded(8, 65535) align=Aligned(8) repr=MemoryIdentical atomic=NonAtomic mutate=Shifting auth=Covered(checksum)
