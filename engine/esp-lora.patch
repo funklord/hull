@@ -13936,10 +13936,10 @@ index 0000000..181e460
 +type_init(esp32_fe_register_types)
 diff --git a/hw/misc/esp32_phya.c b/hw/misc/esp32_phya.c
 new file mode 100644
-index 0000000..327e78d
+index 0000000..fabb4a6
 --- /dev/null
 +++ b/hw/misc/esp32_phya.c
-@@ -0,0 +1,76 @@
+@@ -0,0 +1,74 @@
 +#include "qemu/osdep.h"
 +#include "qemu/log.h"
 +#include "qemu/error-report.h"
@@ -13965,11 +13965,9 @@ index 0000000..327e78d
 +    return r;
 +}
 +
-+void Esp32_WLAN_Set_Packet_Status(const uint32_t state){
-+    if(g_mem){
-+      g_mem[0x270/4] = state; //ESP32
-+      g_mem[0x320/4] = state; //ESP32C3
-+    }
++uint32_t *esp32_phya_registers(void)
++{
++    return g_mem;
 +}
 +
 +static void esp32_phya_write(void *opaque, hwaddr addr, uint64_t value,
@@ -15050,10 +15048,10 @@ index 0000000..e524b9d
 +}
 diff --git a/hw/misc/esp32_wifi.c b/hw/misc/esp32_wifi.c
 new file mode 100644
-index 0000000..79b776e
+index 0000000..225085c
 --- /dev/null
 +++ b/hw/misc/esp32_wifi.c
-@@ -0,0 +1,506 @@
+@@ -0,0 +1,513 @@
 +#include "qemu/osdep.h"
 +#include "qemu/log.h"
 +#include "qemu/error-report.h"
@@ -15065,6 +15063,7 @@ index 0000000..79b776e
 +#include "hw/sysbus.h"
 +#include "hw/misc/esp32_wifi.h"
 +#include "exec/address-spaces.h"
++#include "hw/misc/esp32_phya.h"
 +#include "esp32_wlan_packet.h"
 +#include "hw/qdev-properties.h"
 +
@@ -15310,6 +15309,8 @@ index 0000000..79b776e
 +            r=s->raw_interrupt;
 +            break;
 +        case A_WIFI_TXQ_STATE_COMPLETE:
++            r=s->tx_done;
++            break;
 +        case A_WIFI_DMA_OUT_STATUS:
 +            r=1;
 +            break;           
@@ -15324,9 +15325,18 @@ index 0000000..79b776e
 +    qemu_set_irq(s->irq, 1);
 +}
 +
++static const esp32_tx_layout tx_layout = {
++    .status = 0x270, .first = 0x278, .rest = 0x274, .start = 0x284, .stride = 60, .tid_shift = 12,
++    .subframe_header = 4,
++};
++
 +void Esp32_WLAN_frame_delivered(Esp32WifiState *s){
-+    if (s->receive) {
++    if (s->receive || s->tx_aggregate) {
 +        return;
++    }
++    if (s->tx_waiting & (1u << s->tx_queue)) {
++        s->tx_waiting &= ~(1u << s->tx_queue);
++        s->tx_done |= 1u << s->tx_queue;
 +    }
 +    s->raw_interrupt |= 0x80;
 +    qemu_set_irq(s->irq, 1);
@@ -15364,28 +15374,21 @@ index 0000000..79b776e
 +            if(s->raw_interrupt==0)
 +                qemu_set_irq(s->irq, 0);
 +            break;
-+        case A_WIFI_DMA_OUTLINK:
-+            if (value & 0xc0000000) {
-+                // do a DMA transfer to the hardware from esp32 memory
-+                mac80211_frame frame;
-+                dma_list_item item;
-+                unsigned memaddr = (0x3ff00000 | (value & 0xfffff));
-+                address_space_read(&address_space_memory, memaddr,
-+                            MEMTXATTRS_UNSPECIFIED, &item, 12);
-+                address_space_read(&address_space_memory, item.address,
-+                            MEMTXATTRS_UNSPECIFIED, &frame, item.length);
-+                // frame from esp32 to ap
-+                frame.frame_length=item.length;
-+                frame.next_frame=0;
-+                Esp32_WLAN_handle_frame(s, &frame);
-+                /* On an air the frame is done when its ACK has come or
-+                 * would have: Esp32_WLAN_frame_delivered() says so. */
-+                if (!Esp32_WLAN_on_air(s)) {
-+                    set_interrupt(s,0x80);
-+                }
-+            }
++        case A_WIFI_TXQ_CLR_STATE_COMPLETE:         /* which queues' frames are done with */
++            s->tx_done &= ~value;
++            break;
 +    }
 +    s->mem[addr/4]=value;
++    /* Queue q's register is 8 bytes below the one before: an access point's
++     * data to one station goes by another than the first. */
++    if (addr <= A_WIFI_DMA_OUTLINK && addr > A_WIFI_DMA_OUTLINK - 8 * ESP32_TX_QUEUES &&
++        (A_WIFI_DMA_OUTLINK - addr) % 8 == 0 && (value & ESP32_TX_START)) {
++        g_autoptr(GByteArray) whole = Esp32_WLAN_gather(0x3ff00000 | (value & 0xfffff));
++
++        s->tx_layout = &tx_layout;
++        s->tx_regs = esp32_phya_registers();
++        Esp32_WLAN_transmit(s, (A_WIFI_DMA_OUTLINK - addr) / 8, value, whole->data, whole->len);
++    }
 +    /* The station's MAC, as the guest writes it from its efuse: the
 +     * model's s->macaddr was never set, so a frame from the network
 +     * reached the station addressed to 00:00:00:00:00:00, which its own
@@ -15528,8 +15531,10 @@ index 0000000..79b776e
 +static void esp32_wifi_reset_enter(Object *obj, ResetType type)
 +{
 +    Esp32WifiState *s = ESP32_WIFI(obj);
-+    if(s)
++    if(s) {
 +	    s->ap_state=0;
++	    s->tx_done = s->tx_waiting = 0;
++    }
 +    esp32_wifi_untuned();
 +}
 +
@@ -15562,10 +15567,10 @@ index 0000000..79b776e
 +type_init(esp32_wifi_register_types)
 diff --git a/hw/misc/esp32_wifi_ap.c b/hw/misc/esp32_wifi_ap.c
 new file mode 100644
-index 0000000..bbdcffe
+index 0000000..bd79c90
 --- /dev/null
 +++ b/hw/misc/esp32_wifi_ap.c
-@@ -0,0 +1,1903 @@
+@@ -0,0 +1,2036 @@
 +/**
 + * QEMU WLAN access point emulation
 + *
@@ -15608,6 +15613,8 @@ index 0000000..bbdcffe
 +#include "qemu/error-report.h"
 +
 +#include "hw/irq.h"
++#include "qemu/log.h"
++#include "exec/address-spaces.h"
 +#include "hw/misc/esp32_wifi.h"
 +#include "hw/misc/esp32_phya.h"
 +#include "esp32_wlan.h"
@@ -16278,6 +16285,18 @@ index 0000000..bbdcffe
 +    return us;
 +}
 +
++/* How the frame being sent fared, told where the driver reads it. An S3's and
++ * a C6's are told of only as sent: nothing waits there for an ACK's time, and
++ * a driver told at once that none came sends again at once. */
++static void set_status(Esp32WifiState *s, uint32_t status)
++{
++    if (s->tx_aggregate) {
++        s->tx_acknowledged = status == ESP32_PHYA_ACK;
++    } else if (s->tx_regs && !s->receive) {
++        s->tx_regs[(s->tx_layout->status - s->tx_layout->stride * s->tx_queue) / 4] = status;
++    }
++}
++
 +/* A frame the guest sent, `n` bytes of it the 802.11 frame, onto the air;
 + * its status as acknowledged or not, and the guest told it went. */
 +static void air_send(Esp32WifiState *s, struct mac80211_frame *frame, unsigned n)
@@ -16289,7 +16308,7 @@ index 0000000..bbdcffe
 +    if (n < 10 || n > AIR_MAX_80211) {
 +        printf("esp32_wifi: air: a frame of %u bytes is no 802.11 frame, not sent\n", n);
 +        fflush(stdout);
-+        Esp32_WLAN_Set_Packet_Status(ESP32_PHYA_NACK);
++        set_status(s, ESP32_PHYA_NACK);
 +        Esp32_WLAN_frame_delivered(s);
 +        return;
 +    }
@@ -16318,7 +16337,7 @@ index 0000000..bbdcffe
 +    qemu_chr_fe_write_all(&s->air, out, 4 + AIR_HEAD + n);
 +    ack = air_acknowledged(bytes + 4);
 +    if (ack) {
-+        Esp32_WLAN_Set_Packet_Status(ESP32_PHYA_ACK);
++        set_status(s, ESP32_PHYA_ACK);
 +        Esp32_WLAN_frame_delivered(s);
 +        return;
 +    }
@@ -16326,8 +16345,10 @@ index 0000000..bbdcffe
 +     * the action frames above wait: told at once, the guest's driver sent
 +     * it again at once, a station whose access point had gone sending
 +     * 300,000 null frames in a minute and starving its own clock. */
-+    Esp32_WLAN_Set_Packet_Status(ESP32_PHYA_NACK);
-+    timer_mod(s->wait_ack_timer, qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) + WAIT_ACK_TIMEOUT);
++    set_status(s, ESP32_PHYA_NACK);
++    if (!s->tx_aggregate) {
++        timer_mod(s->wait_ack_timer, qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) + WAIT_ACK_TIMEOUT);
++    }
 +}
 +
 +/* An air frame of `n` bytes, from its Ethernet header on. */
@@ -16701,7 +16722,124 @@ index 0000000..bbdcffe
 +{
 +    Esp32WifiState *s = (Esp32WifiState *)opaque;
 +
++    s->tx_done |= s->tx_waiting;
++    s->tx_waiting = 0;
 +    Esp32_WLAN_frame_delivered(s);
++}
++
++GByteArray *Esp32_WLAN_gather(uint32_t at)
++{
++    GByteArray *whole = g_byte_array_new();
++    dma_list_item d;
++
++    /* Bounded: a chain that joins itself ends when it is full. */
++    for (int i = 0; i < 256 && address_space_read(&address_space_memory, at, MEMTXATTRS_UNSPECIFIED, &d,
++                                                  sizeof(d)) == MEMTX_OK; i++) {
++        guint before = whole->len;
++
++        if (before + d.length > ESP32_AGGREGATE_MOST) {
++            qemu_log_mask(LOG_GUEST_ERROR, "esp32_wifi: more than %u bytes to send at once, dropped\n",
++                          ESP32_AGGREGATE_MOST);
++            g_byte_array_set_size(whole, 0);
++            break;
++        }
++        g_byte_array_set_size(whole, before + d.length);
++        address_space_read(&address_space_memory, d.address, MEMTXATTRS_UNSPECIFIED, whole->data + before, d.length);
++        if (d.eof || d.next == 0) {
++            break;
++        }
++        at = d.next;
++    }
++    return whole;
++}
++
++static bool send_one(Esp32WifiState *s, const uint8_t *bytes, size_t length)
++{
++    mac80211_frame frame = { 0 };
++
++    if (length == 0 || length > offsetof(mac80211_frame, frame_length)) {
++        qemu_log_mask(LOG_GUEST_ERROR, "esp32_wifi: a frame of %zu bytes to send, dropped\n", length);
++        return false;
++    }
++    memcpy(&frame, bytes, length);
++    frame.frame_length = length;
++    Esp32_WLAN_handle_frame(s, &frame);
++    return true;
++}
++
++/* An aggregate, each frame sent as one alone, and the block ack its receiver
++ * would answer with put where the driver reads it. True where any was heard. */
++static bool send_aggregate(Esp32WifiState *s, unsigned q, const uint8_t *bytes, size_t length)
++{
++    const esp32_tx_layout *layout = s->tx_layout;
++    const unsigned header = layout->subframe_header;
++    unsigned first = 0, tid = 0, count = 0;
++    uint64_t heard = 0;
++    size_t at = 0;
++
++    s->tx_aggregate = true;
++    while (at + header < length) {
++        unsigned n = lduw_le_p(bytes + at) & 0xfff;
++        const uint8_t *frame = bytes + at + header;
++        unsigned sequence;
++
++        /* QoS data at the least, as only that is aggregated. */
++        if (n < 26 || n > length - at - header) {
++            qemu_log_mask(LOG_GUEST_ERROR, "esp32_wifi: an aggregate's frame of %u bytes with %zu left, dropped\n",
++                          n, length - at - header);
++            break;
++        }
++        sequence = lduw_le_p(frame + 22) >> 4;
++        if (count++ == 0) {
++            first = sequence;
++            tid = frame[(frame[1] & 3) == 3 ? 30 : 24] & 0xf;
++        }
++        s->tx_acknowledged = true;
++        if (send_one(s, frame, n) && s->tx_acknowledged && ((sequence - first) & 0xfff) < 64) {
++            heard |= 1ull << ((sequence - first) & 0xfff);
++        }
++        at += header + n;
++    }
++    s->tx_aggregate = false;
++    if (s->tx_regs) {
++        unsigned lower = layout->stride * q;
++
++        s->tx_regs[(layout->start - lower) / 4] = tid << layout->tid_shift | first << layout->sequence_shift;
++        s->tx_regs[(layout->first - lower) / 4] = heard;
++        s->tx_regs[(layout->rest - lower) / 4] = heard >> 32;
++    }
++    return heard != 0;
++}
++
++void Esp32_WLAN_transmit(Esp32WifiState *s, unsigned q, uint32_t value, const uint8_t *bytes, size_t length)
++{
++    const unsigned header = s->tx_layout->frame_header;
++    bool waits = Esp32_WLAN_on_air(s);
++
++    s->tx_queue = q;
++    s->tx_waiting |= 1u << q;
++    /* Bits 25 and 24: what answers it, 2 a block ack, so it is an aggregate. */
++    if ((value >> 24 & 3) == 2) {
++        bool heard = send_aggregate(s, q, bytes, length);
++
++        set_status(s, heard ? ESP32_PHYA_ACK : ESP32_PHYA_NACK);
++        if (heard || !waits || s->receive) {
++            Esp32_WLAN_frame_delivered(s);
++        } else {
++            timer_mod(s->wait_ack_timer, qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) + WAIT_ACK_TIMEOUT);
++        }
++        return;
++    }
++    /* On an air the frame is done when its ACK has come or would have, which
++     * Esp32_WLAN_frame_delivered() says, or the timer above. */
++    if (length <= header || !send_one(s, bytes + header, length - header) || !waits) {
++        s->tx_waiting |= 1u << q;
++        Esp32_WLAN_frame_delivered(s);
++        /* An action frame is told of again when it is acknowledged. */
++        if (timer_pending(s->wait_ack_timer)) {
++            s->tx_waiting |= 1u << q;
++        }
++    }
 +}
 +
 +static void macprint(const uint8_t *p, const char * name) {
@@ -17065,7 +17203,7 @@ index 0000000..bbdcffe
 +          //check destination
 +          if(memcmp(&buf[0],s->macaddr,6)) return -1;
 +
-+          Esp32_WLAN_Set_Packet_Status(ESP32_PHYA_ACK);
++          set_status(s, ESP32_PHYA_ACK);
 +          timer_mod_anticipate(s->wait_ack_timer, qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL));
 +
 +          Esp32_WLAN_init_ap_frame(s, frame); 
@@ -17194,7 +17332,7 @@ index 0000000..bbdcffe
 +    if ((frame->frame_control.flags & 0x40) && frame->frame_length > AIR_TX_TRIM &&
 +        !esp32_ccmp_guest_sends((uint8_t *)frame, frame->frame_length - AIR_TX_TRIM)) {
 +        if (Esp32_WLAN_on_air(s)) {
-+            Esp32_WLAN_Set_Packet_Status(ESP32_PHYA_NACK);
++            set_status(s, ESP32_PHYA_NACK);
 +            Esp32_WLAN_frame_delivered(s);
 +        }
 +        return;
@@ -17225,7 +17363,7 @@ index 0000000..bbdcffe
 +        }
 +    }
 +
-+    Esp32_WLAN_Set_Packet_Status(ESP32_PHYA_ACK);
++    set_status(s, ESP32_PHYA_ACK);
 +    if (esp32_softap_frame(s, frame)) {
 +        Esp32_WLAN_frame_delivered(s);
 +        return;
@@ -17280,7 +17418,7 @@ index 0000000..bbdcffe
 +                 
 +                //if destination is not broadcast wait for ack 
 +                if(memcmp(&ethernet_frame[0],BROADCAST,6)){ 
-+                   Esp32_WLAN_Set_Packet_Status(ESP32_PHYA_NACK);
++                   set_status(s, ESP32_PHYA_NACK);
 +                   timer_mod(s->wait_ack_timer, qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) + WAIT_ACK_TIMEOUT);
 +                   return;
 +                }
@@ -17471,10 +17609,10 @@ index 0000000..bbdcffe
 +
 diff --git a/hw/misc/esp32_wlan.h b/hw/misc/esp32_wlan.h
 new file mode 100644
-index 0000000..85f0a5d
+index 0000000..2544012
 --- /dev/null
 +++ b/hw/misc/esp32_wlan.h
-@@ -0,0 +1,296 @@
+@@ -0,0 +1,317 @@
 +/**
 + * QEMU WLAN device emulation
 + *
@@ -17595,6 +17733,27 @@ index 0000000..85f0a5d
 +    int64_t arrived;
 +    uint32_t heard_mhz;
 +}  QEMU_PACKED mac80211_frame;
++
++/* A MAC's transmit queues, their registers counting down from the first's,
++ * and what starts one. */
++#define ESP32_TX_QUEUES 11
++#define ESP32_TX_START  0xc0000000u
++
++/* How a queue's frame fared, as libpp.a's hal_mac_get_txq_pmd() and
++ * hal_mac_tx_get_blockack() read it: queue 0's registers, those of queue q
++ * `stride` bytes lower each. An aggregate's block ack is the sequence number
++ * it starts at, its TID, and a bit for each frame from there on. */
++typedef struct esp32_tx_layout {
++    uint16_t status;
++    uint16_t first;             /* the bitmap's first 32 frames */
++    uint16_t rest;
++    uint16_t start;
++    uint8_t stride;
++    uint8_t sequence_shift;     /* in `start` */
++    uint8_t tid_shift;
++    uint8_t subframe_header;    /* before each frame of an aggregate: its length, with its FCS, first */
++    uint8_t frame_header;       /* and before one alone */
++} esp32_tx_layout;
 +
 +typedef struct access_point_info {
 +    const char *ssid;
@@ -18105,10 +18264,10 @@ index 0000000..8297191
 +}
 diff --git a/hw/misc/esp32_wlan_packet.h b/hw/misc/esp32_wlan_packet.h
 new file mode 100644
-index 0000000..61895f2
+index 0000000..be06694
 --- /dev/null
 +++ b/hw/misc/esp32_wlan_packet.h
-@@ -0,0 +1,57 @@
+@@ -0,0 +1,64 @@
 +/**
 + * QEMU WLAN access point emulation
 + *
@@ -18145,6 +18304,13 @@ index 0000000..61895f2
 +#include "esp32_wlan.h"
 +#include "hw/misc/esp32_wifi.h"
 +
++/* What the descriptors of the ESP32, C3 and S3 chained from the address `at`
++ * hold; none where it is more than an aggregate can be. */
++GByteArray *Esp32_WLAN_gather(uint32_t at);
++/* A frame, or an aggregate of them, off queue `q`, started by `value`
++ * written to its register (esp32_wifi_ap.c). */
++void Esp32_WLAN_transmit(Esp32WifiState *s, unsigned q, uint32_t value, const uint8_t *bytes, size_t length);
++#define ESP32_AGGREGATE_MOST 65536
 +void Esp32_WLAN_init_ap_frame(Esp32WifiState *s, struct mac80211_frame *frame);
 +int Esp32_WLAN_dumpFrame(struct mac80211_frame *frame, int frame_len, char *filename);
 +void Esp32_WLAN_insert_frame(Esp32WifiState *s, struct mac80211_frame *frame);
@@ -19603,10 +19769,10 @@ index 14c045c..298b12e 100644
      qdev_init_gpio_in(DEVICE(s), esp32c3_reset_request, ESP32C3_COUNT_RESET);
 diff --git a/hw/misc/esp32c3_wifi.c b/hw/misc/esp32c3_wifi.c
 new file mode 100644
-index 0000000..ba337f7
+index 0000000..c09dfce
 --- /dev/null
 +++ b/hw/misc/esp32c3_wifi.c
-@@ -0,0 +1,365 @@
+@@ -0,0 +1,371 @@
 +#include "qemu/osdep.h"
 +#include "qemu/log.h"
 +#include "qemu/error-report.h"
@@ -19618,6 +19784,7 @@ index 0000000..ba337f7
 +#include "hw/sysbus.h"
 +#include "hw/misc/esp32c3_wifi.h"
 +#include "exec/address-spaces.h"
++#include "hw/misc/esp32_phya.h"
 +#include "esp32_wlan_packet.h"
 +#include "hw/qdev-properties.h"
 +
@@ -19691,6 +19858,8 @@ index 0000000..ba337f7
 +            r=s->raw_interrupt;
 +            break;
 +        case A_C3_WIFI_STATUS:
++            r=s->tx_done;
++            break;
 +        case A_C3_WIFI_DMA_OUT_STATUS:
 +            r=1;
 +            break;           
@@ -19736,9 +19905,18 @@ index 0000000..ba337f7
 +    update_irq(s);
 +}
 +
++static const esp32_tx_layout tx_layout = {
++    .status = 0x320, .first = 0x328, .rest = 0x324, .start = 0x334, .stride = 76, .tid_shift = 12,
++    .subframe_header = 8,
++};
++
 +void Esp32_WLAN_frame_delivered(Esp32WifiState *s){
-+    if (s->receive) {
++    if (s->receive || s->tx_aggregate) {
 +        return;
++    }
++    if (s->tx_waiting & (1u << s->tx_queue)) {
++        s->tx_waiting &= ~(1u << s->tx_queue);
++        s->tx_done |= 1u << s->tx_queue;
 +    }
 +    s->raw_interrupt |= 0x80;
 +    update_irq(s);
@@ -19777,28 +19955,21 @@ index 0000000..ba337f7
 +            s->raw_interrupt &= ~value;
 +            update_irq(s);
 +            break;
-+        case A_C3_WIFI_DMA_OUTLINK:
-+            if (value & 0xc0000000) {                        
-+                // do a DMA transfer to the hardware from esp32 memory
-+                mac80211_frame frame;
-+                dma_list_item item;
-+                unsigned memaddr = (0x3fc00000 | (value & 0xfffff));
-+                address_space_read(&address_space_memory, memaddr,
-+                            MEMTXATTRS_UNSPECIFIED, &item, 12);
-+                address_space_read(&address_space_memory, item.address,
-+                            MEMTXATTRS_UNSPECIFIED, &frame, item.length);
-+                // frame from esp32 to ap
-+                frame.frame_length=item.length;
-+                frame.next_frame=0;
-+                Esp32_WLAN_handle_frame(s, &frame);
-+                /* On an air the frame is done when its ACK has come or
-+                 * would have: Esp32_WLAN_frame_delivered() says so. */
-+                if (!Esp32_WLAN_on_air(s)) {
-+                    set_interrupt(s,0x80);
-+                }
-+            }
++        case A_C3_WIFI_TX_CLR:         /* which queues' frames are done with */
++            s->tx_done &= ~value;
++            break;
 +    }
 +    s->mem[addr/4]=value;
++    /* Queue q's register is 8 bytes below the one before: an access point's
++     * data to one station goes by another than the first. */
++    if (addr <= A_C3_WIFI_DMA_OUTLINK && addr > A_C3_WIFI_DMA_OUTLINK - 8 * ESP32_TX_QUEUES &&
++        (A_C3_WIFI_DMA_OUTLINK - addr) % 8 == 0 && (value & ESP32_TX_START)) {
++        g_autoptr(GByteArray) whole = Esp32_WLAN_gather(0x3fc00000 | (value & 0xfffff));
++
++        s->tx_layout = &tx_layout;
++        s->tx_regs = esp32_phya_registers();
++        Esp32_WLAN_transmit(s, (A_C3_WIFI_DMA_OUTLINK - addr) / 8, value, whole->data, whole->len);
++    }
 +}
 +
 +static int match_mac_address(uint8_t *a1,uint8_t *a2) {
@@ -19906,6 +20077,7 @@ index 0000000..ba337f7
 +    s->dma_inlink_address=0;
 +    s->dma_inlink_ptr=0;
 +    memset(s->mem,0,sizeof(s->mem));
++    s->tx_done = s->tx_waiting = 0;
 +    esp32_tsf_reset(&s->tsf);
 +    Esp32_WLAN_reset_ap(s);
 +}
@@ -21042,10 +21214,10 @@ index 3501197..aaf3d2f 100644
  static uint64_t esp32c6_spi_mem_read(void *opaque, hwaddr addr, unsigned int size)
 diff --git a/hw/misc/esp32c6_wifi.c b/hw/misc/esp32c6_wifi.c
 new file mode 100644
-index 0000000..976ffcc
+index 0000000..e8302f0
 --- /dev/null
 +++ b/hw/misc/esp32c6_wifi.c
-@@ -0,0 +1,339 @@
+@@ -0,0 +1,341 @@
 +/*
 + * esp32c6_wifi.c -- the ESP32-C6's WiFi MAC, at 0x600a4000: its interrupts,
 + * its ring of receive descriptors and its send queues, joined to the access
@@ -21164,39 +21336,39 @@ index 0000000..976ffcc
 +    return true;
 +}
 +
-+/* A frame off the queue `q`, its descriptors a chain, to the access point. */
++static const esp32_tx_layout tx_layout = {
++    .status = 0x14e8, .first = 0x14d8, .rest = 0x14d4, .start = 0x14dc, .stride = 116, .sequence_shift = 4,
++    .tid_shift = 16, .subframe_header = TX_HEADER, .frame_header = TX_HEADER,
++};
++
++/* What queue `q` holds, its descriptors a chain, to the access point. */
 +static void transmit(Esp32c6WifiState *c, unsigned q, uint32_t value)
 +{
-+    Esp32WifiState *s = ESP32_WIFI(c);
-+    mac80211_frame frame = { 0 };
++    g_autoptr(GByteArray) whole = g_byte_array_new();
 +    uint32_t at = RAM | (value & 0xfffff);
-+    uint32_t length = 0;
-+    uint8_t whole[TX_HEADER + offsetof(mac80211_frame, frame_length)];
 +    Descriptor d;
 +
-+    /* Bounded by the frame: a chain that joins itself ends when it is full. */
-+    for (int i = 0; i < 64 && read_descriptor(at, &d); i++) {
++    /* Bounded: a chain that joins itself ends when it is full. */
++    for (int i = 0; i < 256 && read_descriptor(at, &d); i++) {
 +        uint32_t n = DESC_LENGTH(d.word);
++        guint before = whole->len;
 +
-+        if (length + n > sizeof(whole)) {
-+            qemu_log_mask(LOG_GUEST_ERROR, "esp32c6_wifi: a frame of more than %u bytes to send, dropped\n", length);
-+            length = 0;
++        if (before + n > ESP32_AGGREGATE_MOST) {
++            qemu_log_mask(LOG_GUEST_ERROR, "esp32c6_wifi: more than %u bytes to send at once, dropped\n",
++                          ESP32_AGGREGATE_MOST);
++            g_byte_array_set_size(whole, 0);
 +            break;
 +        }
-+        address_space_read(&address_space_memory, d.buffer, MEMTXATTRS_UNSPECIFIED, whole + length, n);
-+        length += n;
++        g_byte_array_set_size(whole, before + n);
++        address_space_read(&address_space_memory, d.buffer, MEMTXATTRS_UNSPECIFIED, whole->data + before, n);
 +        if ((d.word & DESC_END) || d.next == 0) {
 +            break;
 +        }
 +        at = d.next;
 +    }
-+    if (length > TX_HEADER) {
-+        frame.frame_length = length - TX_HEADER;
-+        memcpy(&frame, whole + TX_HEADER, frame.frame_length);
-+        Esp32_WLAN_handle_frame(s, &frame);
-+    }
++    Esp32_WLAN_transmit(ESP32_WIFI(c), q, value, whole->data, whole->len);
 +    c->regs[TXQ_DONE / 4] |= 1u << q;
-+    raise_event(s, INT_SENT);
++    raise_event(ESP32_WIFI(c), INT_SENT);
 +}
 +
 +static bool is_own(Esp32c6WifiState *c, int interface, const uint8_t *address)
@@ -21352,6 +21524,8 @@ index 0000000..976ffcc
 +    Esp32WifiState *s = ESP32_WIFI(dev);
 +
 +    s->receive = receive;
++    s->tx_layout = &tx_layout;
++    s->tx_regs = ESP32C6_WIFI(dev)->regs;
 +    memory_region_init_io(&s->iomem, OBJECT(dev), &esp32c6_wifi_ops, dev, TYPE_ESP32C6_WIFI, ESP32C6_WIFI_SIZE);
 +    sysbus_init_mmio(SYS_BUS_DEVICE(dev), &s->iomem);
 +    memory_region_init_io(&s->tsf_mem, OBJECT(dev), &esp32c6_tsf_ops, dev, "esp32c6.tsf", 0x1000);
@@ -21990,10 +22164,10 @@ index 76076c7..0910d92 100644
      qdev_init_gpio_out_named(DEVICE(sbd), &s->cpu_stall_req[0], ESP32S3_RTC_CPU_STALL_GPIO, ESP32S3_CPU_COUNT);
 diff --git a/hw/misc/esp32s3_wifi.c b/hw/misc/esp32s3_wifi.c
 new file mode 100644
-index 0000000..e005ebf
+index 0000000..e6e022e
 --- /dev/null
 +++ b/hw/misc/esp32s3_wifi.c
-@@ -0,0 +1,380 @@
+@@ -0,0 +1,366 @@
 +/*
 + * esp32s3_wifi.c -- the ESP32-S3's WiFi: its MAC at 0x60033000, joined to the
 + * access point of esp32_wifi_ap.c as the ESP32's, C3's, C6's and ESP8266's are,
@@ -22064,36 +22238,20 @@ index 0000000..e005ebf
 +    return address_space_read(&address_space_memory, at, MEMTXATTRS_UNSPECIFIED, d, sizeof(*d)) == MEMTX_OK;
 +}
 +
-+/* A frame off the queue `q`, its descriptors a chain, to the access point. */
++/* As the C3's block after its MAC, here in the one. */
++static const esp32_tx_layout tx_layout = {
++    .status = 0x1320, .first = 0x1328, .rest = 0x1324, .start = 0x1334, .stride = 76, .tid_shift = 12,
++    .subframe_header = 8,
++};
++
++/* What queue `q` holds, its descriptors a chain, to the access point. */
 +static void transmit(Esp32s3WifiState *c, unsigned q, uint32_t value)
 +{
-+    Esp32WifiState *s = ESP32_WIFI(c);
-+    mac80211_frame frame = { 0 };
-+    uint32_t at = RAM | (value & 0xfffff);
-+    uint32_t length = 0;
-+    dma_list_item d;
++    g_autoptr(GByteArray) whole = Esp32_WLAN_gather(RAM | (value & 0xfffff));
 +
-+    /* Bounded by the frame: a chain that joins itself ends when it is full. */
-+    for (int i = 0; i < 64 && read_descriptor(at, &d); i++) {
-+        if (length + d.length > offsetof(mac80211_frame, frame_length)) {
-+            qemu_log_mask(LOG_GUEST_ERROR, "esp32s3_wifi: a frame of more than %u bytes to send, dropped\n", length);
-+            length = 0;
-+            break;
-+        }
-+        address_space_read(&address_space_memory, d.address, MEMTXATTRS_UNSPECIFIED, (uint8_t *)&frame + length,
-+                           d.length);
-+        length += d.length;
-+        if (d.eof || d.next == 0) {
-+            break;
-+        }
-+        at = d.next;
-+    }
-+    if (length != 0) {
-+        frame.frame_length = length;
-+        Esp32_WLAN_handle_frame(s, &frame);
-+    }
++    Esp32_WLAN_transmit(ESP32_WIFI(c), q, value, whole->data, whole->len);
 +    c->regs[TXQ_DONE / 4] |= 1u << q;
-+    raise_event(s, INT_SENT);
++    raise_event(ESP32_WIFI(c), INT_SENT);
 +}
 +
 +/* Whether `address` is the one at `where` of interface `i`. */
@@ -22242,6 +22400,8 @@ index 0000000..e005ebf
 +    Esp32WifiState *s = ESP32_WIFI(dev);
 +
 +    s->receive = receive;
++    s->tx_layout = &tx_layout;
++    s->tx_regs = ESP32S3_WIFI(dev)->regs;
 +    memory_region_init_io(&s->iomem, OBJECT(dev), &mac_ops, dev, TYPE_ESP32S3_WIFI, ESP32S3_MAC_SIZE);
 +    sysbus_init_mmio(SYS_BUS_DEVICE(dev), &s->iomem);
 +    sysbus_init_irq(SYS_BUS_DEVICE(dev), &s->irq);
@@ -34665,10 +34825,10 @@ index 0000000..d54961f
 +
 diff --git a/include/hw/misc/esp32_phya.h b/include/hw/misc/esp32_phya.h
 new file mode 100644
-index 0000000..e38d5e9
+index 0000000..7d3f219
 --- /dev/null
 +++ b/include/hw/misc/esp32_phya.h
-@@ -0,0 +1,19 @@
+@@ -0,0 +1,21 @@
 +#pragma once
 +
 +#include "hw/hw.h"
@@ -34687,7 +34847,9 @@ index 0000000..e38d5e9
 +#define ESP32_PHYA_NACK 0x00002300
 +#define ESP32_PHYA_ACK  0x0
 +
-+void Esp32_WLAN_Set_Packet_Status(const uint32_t state);
++/* The block after the MAC's, NULL on a chip with another: its transmit
++ * queues' outcomes are in it. */
++uint32_t *esp32_phya_registers(void);
 diff --git a/include/hw/misc/esp32_reg.h b/include/hw/misc/esp32_reg.h
 index 5394732..991d1e2 100644
 --- a/include/hw/misc/esp32_reg.h
@@ -34876,10 +35038,10 @@ index 0000000..6ad6614
 +bool esp32_tsf_pending(const Esp32Tsf *t);
 diff --git a/include/hw/misc/esp32_wifi.h b/include/hw/misc/esp32_wifi.h
 new file mode 100644
-index 0000000..dad3d46
+index 0000000..1a1fcf2
 --- /dev/null
 +++ b/include/hw/misc/esp32_wifi.h
-@@ -0,0 +1,193 @@
+@@ -0,0 +1,205 @@
 +#pragma once
 +
 +#include "hw/hw.h"
@@ -34914,6 +35076,18 @@ index 0000000..dad3d46
 +    unsigned int dma_inlink_address;
 +    unsigned int dma_inlink_ptr;
 +    uint32_t ap_state;
++    /* The ESP32's and C3's transmit queues, a bit each: done and not cleared
++     * by the driver yet, and sent but waiting for an ACK; and the one whose
++     * frame is being sent. */
++    uint32_t tx_done;
++    uint32_t tx_waiting;
++    uint8_t tx_queue;
++    /* Where the driver reads how each queue's frame fared (esp32_wlan.h); an
++     * aggregate is being sent, and whether its latest frame was heard. */
++    const struct esp32_tx_layout *tx_layout;
++    uint32_t *tx_regs;
++    bool tx_aggregate;
++    bool tx_acknowledged;
 +    int inject_queue_size;
 +    struct mac80211_frame *inject_queue;
 +    int inject_timer_running;

@@ -3,7 +3,9 @@
 one, 40 MHz wide on channel 1, the second a station that scans for it, joins
 it and is given an address by its DHCP server. Usage: mp_air_ap.py HULL AP
 STATION, both up. Prints what the station said: "scan [CHANNEL]", then
-"joined True ADDRESS". Every wait ends."""
+"joined True ADDRESS", and "echoed True" once the access point has answered
+it by UDP, a frame to one station, where DHCP's are to all. Every wait
+ends."""
 import os
 import pty
 import re
@@ -62,6 +64,22 @@ sta.wait(rb"\nasked\n", 20, "w.connect('wide-air'); print('asked')")
 for _ in range(10):
 	sta.wait(rb"\njoined [^\n]*\n", 30, "time.sleep(2); print('joined', w.isconnected(), w.ifconfig()[0])")
 	if b"\njoined True" in sta.said:
+		break
+# A task's wait on the socket would hold the access point's prompt, so its
+# answers are made by hand: whatever has come is sent back.
+ap.wait(rb"\nbound\n", 20, "import socket; s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM); "
+        "s.bind(('0.0.0.0', 7)); s.settimeout(3); print('bound')")
+sta.wait(rb"\nready\n", 20, "import socket; s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM); "
+         "s.settimeout(3); print('ready')")
+ap.wait(rb"\ndefined\n", 20, "exec('def back():\\n try:\\n  s.sendto(*s.recvfrom(64)); return True\\n except OSError: return False'); "
+        "print('defined')")
+sta.wait(rb"\ndefined\n", 20, "exec('def heard():\\n try:\\n  return s.recv(64) == b\"hull\"\\n except OSError: return False'); "
+         "print('defined')")
+for _ in range(5):
+	sta.wait(rb"\nsent\n", 20, "x = s.sendto(b'hull', ('192.168.4.1', 7)); print('sent')")
+	ap.wait(rb"\nback \w+\n", 20, "print('back', back())")
+	sta.wait(rb"\nechoed \w+\n", 20, "print('echoed', heard())")
+	if b"\nechoed True" in sta.said.replace(b"\r", b""):
 		break
 ap.close()
 sta.close()

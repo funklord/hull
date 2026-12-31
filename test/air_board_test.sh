@@ -369,9 +369,16 @@ wide_ap() {
 	(cd "$dir" && HULL_ESP_LORA_QEMU=$HULL_ESP_LORA_QEMU exec timeout -k 2 400 "$hull" run -f "$dir/$1sta.conf" \
 		> "$dir/$1sta.out" 2>&1) &
 	chip_board=$!
+	tries=0
+	until "$hull" segment "air-$air" capture all in "$dir/$1.pcap" frames=20000 > "$dir/$1-capture.out" 2>&1; do
+		tries=$((tries + 1))
+		[ "$tries" -lt 40 ] || break
+		sleep 0.5
+	done
 	booted "$1"
 	booted "$1sta"
 	said=$(timeout 300 python3 -I "$here/board/mp_air_ap.py" "$hull" "$1" "$1sta" 2>&1)
+	"$hull" segment "air-$air" capture stop > /dev/null 2>&1
 	timeout 30 "$hull" stop "$1sta" > /dev/null 2>&1
 	timeout 30 "$hull" stop "$1" > /dev/null 2>&1
 	wait $chip_board
@@ -380,6 +387,18 @@ wide_ap() {
 	printf '%s\n' "$said" | grep -qx 'scan \[1\]' && printf '%s\n' "$said" | grep -q '^joined True 192\.168\.4\.' ||
 		fail "an $2's access point, 40 MHz wide, was not heard on its primary channel and joined" "$said
 $(grep -a 'esp32_wifi' "$dir/$1.out" | tail -5)"
+	# What it sends to one station goes by another of the MAC's queues than
+	# its beacons and its DHCP server's broadcasts.
+	cases=$((cases + 1))
+	printf '%s\n' "$said" | grep -qx 'echoed True' ||
+		fail "an $2's access point's answer to one station did not come" "$said"
+	# Its driver sends those in aggregates, once its station agrees to a block
+	# ack: each frame of one on the air by itself, once.
+	cases=$((cases + 1))
+	sniffed=$(python3 -I "$here/air_frames_pcap.py" "$dir/$1.pcap" 2>&1)
+	printf '%s\n' "$sniffed" | grep -q '^data [1-9][0-9]* again 0 odd 0$' ||
+		fail "what an $2's access point and its station sent was not sent once, a frame at a time" "$sniffed
+$(cat "$dir/$1-capture.out")"
 }
 wide_ap w32 esp32 esp32-devkitc "$HULL_ESP_LORA_QEMU"
 wide_ap wc3 esp32c3 esp32c3 "$(dirname "$HULL_ESP_LORA_QEMU")/qemu-system-riscv32"
