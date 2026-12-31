@@ -392,7 +392,7 @@ fi
 serve='for g in /sys/fs/cgroup /acct; do echo $$ > $g/cgroup.procs; done 2> /dev/null; setsid nohup toybox nc -s 127.0.0.1 -p 7072 -L echo served > /dev/null 2>&1 < /dev/null &'
 timeout 30 "$hull" exec "$id" -- su 0 sh -c "$serve" > /dev/null 2>&1
 tries=0
-until timeout 30 "$hull" exec "$id" -- cat /sys/class/net/wlan0/operstate 2> /dev/null | grep -qx up || [ "$tries" -ge 40 ]; do
+until timeout 30 "$hull" exec "$id" -- ip -br link show wlan0 2> /dev/null | grep -q ' UP ' || [ "$tries" -ge 40 ]; do
 	tries=$((tries + 1))
 	sleep 2
 done
@@ -403,9 +403,9 @@ slept=$(printf '%s\n' "$out" | sed -n 's/^asleep \([0-9]*\) of [0-9]* s, sleeps:
 cases=$((cases + 1))
 [ "${slept:-0}" -ge 3 ] || fail "a phone's CPU sleeps, some of 60 s" "$out"
 out=$(timeout 30 "$hull" exec "$id" -- sh -c \
-	'echo "$(pidof system_server) $(cat /sys/class/net/wlan0/operstate) $(dumpsys power | grep -o "mWakefulness=[A-Za-z]*") $(ls /data/local/tmp | grep -c asleep)"' 2>&1)
+	'echo "$(pidof system_server) $(ip -br link show wlan0 | cut -c1-20 | grep -o UP) $(dumpsys power | grep -o "mWakefulness=[A-Za-z]*") $(ls /data/local/tmp | grep -c asleep)"' 2>&1)
 cases=$((cases + 1))
-[ "$out" = "$before up mWakefulness=Awake 0" ] || fail "a phone after its sleep is as it was" "$out, was $before up"
+[ "$out" = "$before UP mWakefulness=Awake 0" ] || fail "a phone after its sleep is as it was" "$out, was $before UP"
 served() { timeout 10 python3 -I -c 'import socket, sys
 s = socket.create_connection((sys.argv[1], 7072), timeout=5)
 print(s.recv(100).decode(errors="replace").strip())' "$address" 2>&1; }

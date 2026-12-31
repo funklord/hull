@@ -4166,8 +4166,9 @@ static const char widget_script[] = {
 	"am start -n '" WIDGET "/.phone_widget$home' --es widget \"$1\" ${2:+--es size \"$2\"} --es ask $ask "
 	"> /dev/null 2>&1; n=0; said=; "
 	"while [ $n -lt " WIDGET_LIMIT " ]; do "
+	/* What it waits for is no answer yet, and the reason where none comes. */
 	"said=$(logcat -d -v raw -s hull-widget | grep \"^$ask \" | tail -n 1); "
-	"[ -n \"$said\" ] && break; sleep 1; n=$((n + 1)); done; "
+	"case $said in ''|*' waits: '*) ;; *) break ;; esac; sleep 1; n=$((n + 1)); done; "
 	"case $said in *' ready '*) echo \"${said#* }\"; exit 0 ;; "
 	"'') echo 'failed: the widget'\\''s app drew nothing in " WIDGET_LIMIT " s' >&2 ;; "
 	"*) echo \"${said#* }\" >&2 ;; esac; [ \"$stands\" ] || off; exit 1"
