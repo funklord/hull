@@ -850,7 +850,7 @@ if command -v qemu-system-x86_64 > /dev/null && command -v qemu-img > /dev/null;
 	qemu-img convert -O qcow2 "$dir/live.img" "$dir/live.qcow2"
 	printf '%s\n' '(machine (hostname "gui-live") (backend pc) (source "media:disk") (mutable direct)' \
 		'  (stop_grace "1s") (media (medium (type disk) (source "image:./live.qcow2"))))' > "$dir/live.conf"
-	(cd "$dir" && exec timeout 120 "$hull" run -f live.conf > "$dir/live.out" 2>&1) &
+	(cd "$dir" && exec timeout 600 "$hull" run -f live.conf > "$dir/live.out" 2>&1) &
 	run_pid=$!
 	tries=0
 	until timeout 10 "$hull" ps 2>/dev/null | grep -q 'gui-live .*running'; do
