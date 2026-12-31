@@ -852,9 +852,14 @@ static const char *import_layers(const layer_in *trees, unsigned count,
 			goto failed;
 		}
 	}
-	if (read_answer(fd, &status, &answer) != 0) {
-		snprintf(detail, detail_cap, "the load got no answer");
-		goto failed;
+	{
+		int asked = fd;
+
+		fd = -1;   /* read_answer closes it */
+		if (read_answer(asked, &status, &answer) != 0) {
+			snprintf(detail, detail_cap, "the load got no answer");
+			goto failed;
+		}
 	}
 	if (status != 200 || json_string(answer, "error", detail, detail_cap)) {
 		if (status != 200)
@@ -865,7 +870,6 @@ static const char *import_layers(const layer_in *trees, unsigned count,
 	free(config.data);
 	free(manifest.data);
 	free(head.data);
-	close(fd);
 	snprintf(path, sizeof path, "sha256:%s", hex);
 	retire_imports(tree, path);
 	return NULL;
@@ -3286,11 +3290,15 @@ static const char *direct_image(const char *root, const text *body, char *image,
 	     "Host: docker\r\nConnection: close\r\nContent-Type: application/x-tar\r\n"
 	     "Content-Length: %zu\r\n\r\n", tree, where, body->length);
 	if (fd < 0 || head.failed || send_all(fd, head.data, head.length) != 0 ||
-	    send_all(fd, body->data, body->length) != 0 || read_answer(fd, &status, &answer) != 0) {
+	    send_all(fd, body->data, body->length) != 0) {
 		free(head.data);
 		if (fd >= 0)
 			close(fd);
-		free(answer);
+		snprintf(detail, detail_cap, "the image of the directory's frame could not be sent");
+		return detail;
+	}
+	if (read_answer(fd, &status, &answer) != 0) {   /* which closes it */
+		free(head.data);
 		snprintf(detail, detail_cap, "the image of the directory's frame could not be imported");
 		return detail;
 	}
@@ -3755,8 +3763,11 @@ static int put_archive(hull_machine *m, const char *path, const text *tar)
 	     "Connection: close\r\nContent-Type: application/x-tar\r\nContent-Length: %zu\r\n\r\n",
 	     m->id, path, tar->length);
 	add(&request, tar->data, tar->length);
-	if (request.failed || send_all(fd, request.data, request.length) != 0 ||
-	    read_answer(fd, &status, &answer) != 0 || status != 200) {
+	if (request.failed || send_all(fd, request.data, request.length) != 0) {
+		close(fd);
+		fd = -1;
+	}
+	if (fd < 0 || read_answer(fd, &status, &answer) != 0 || status != 200) {
 		daemon_says(m->detail, sizeof m->detail, "(ssh true): the material", status, answer);
 		free(request.data);
 		free(answer);
@@ -4031,8 +4042,12 @@ static hull_status docker_start(hull_core *core, hull_machine *m, hull_error *er
 	         m->takes_input ? "&stdin=1" : "");
 	if (m->attach < 0 ||
 	    send_request(m->attach, "POST", path, NULL,
-	                 "Connection: Upgrade\r\nUpgrade: tcp\r\n") != 0)
+	                 "Connection: Upgrade\r\nUpgrade: tcp\r\n") != 0) {
+		if (m->attach >= 0)
+			close(m->attach);
+		m->attach = -1;
 		return fail(error, HULL_ERR_RUNTIME, "the attach request failed");
+	}
 	/* The answer's head, a byte at a time, so that nothing of the stream
 	 * after it is read here. */
 	while (n + 1u < sizeof head && read(m->attach, head + n, 1u) == 1) {

@@ -230,6 +230,27 @@ static void names_escaped(void)
 	check("and a deleted one's whiteout has its name", whiteout(upper, "c<d>"), logged);
 }
 
+/* A dir source of two layers loaded into the daemon, whose answer closes
+ * the connection it came by. */
+static void loaded_once(void)
+{
+	layer_in    trees[2];
+	char        one[PATH_MAX + 64];
+	char        image[256];
+	char        detail[512] = "";
+	const char *reason;
+
+	memset(trees, 0, sizeof trees);
+	snprintf(one, sizeof one, "%s", upper_named("one"));
+	trees[0].tree = one;
+	trees[1].tree = upper_named("two");
+	closed_twice  = 0u;
+	reason = import_layers(trees, 2u, NULL, 0u, image, sizeof image, detail, sizeof detail);
+	check("a source of two layers is loaded", reason == NULL, detail);
+	snprintf(detail, sizeof detail, "%u closes of a closed descriptor", closed_twice);
+	check("its connection closed once", closed_twice == 0u, detail);
+}
+
 int main(void)
 {
 	const char        *build = getenv("BUILD_DIR");
@@ -253,6 +274,7 @@ int main(void)
 	}
 	hull_engine_docker(&test_host);
 	names_escaped();
+	loaded_once();
 	shutdown(listener, SHUT_RDWR);
 	pthread_join(daemon, NULL);
 	close(listener);
