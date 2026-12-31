@@ -118,7 +118,13 @@ done
 before=$(at "$core")
 for i in 1 2 3 4 5 6; do "$hull" run -f "$conf" > /dev/null 2>&1; done
 "$hull" ps > /dev/null
-echo "grown $(($(at "$core") - before))"
+# The last connection's end may take the core a moment.
+for i in 1 2 3 4 5 6 7 8 9 10; do
+	grown=$(($(at "$core") - before))
+	[ "$grown" -le 0 ] && grown=0 && break
+	sleep 0.5
+done
+echo "grown $grown"
 kill "$core"
 SH
 if unshare -Ur sh -c 'echo 1 > /proc/sys/user/max_user_namespaces' 2> /dev/null; then
@@ -196,6 +202,34 @@ run 0 '^said$' one '(mutable overlay) (command "/probe" "say" "said")'
 end_core
 cases=$((cases + 1))
 [ "$(running)" = 18 ] || fail "the core after that did not take back all eighteen" "$("$hull" ps 2>&1)"
+
+# --- a tree's /etc/hosts that is not a file of the tree ------------------------
+
+# The core reads it, to write the machine's own from: a link in a tree from
+# a stranger named a file of the host's, and the machine was given it, and a
+# fifo held the core for good.
+echo '192.0.2.7 the-hosts-own-secret' > "$root/outside-hosts"
+hosts='(mutable overlay) (hostname "named") (hosts "other:192.0.2.9") (network none)'
+machine_hosts() {
+	cases=$((cases + 1))
+	printf '(machine (source "dir:%s") (backend chroot) %s (command "/probe" "read" "/etc/hosts"))\n' \
+		"$root/rootfs" "$hosts" > "$root/hosts.conf"
+	out=$(cd / && timeout -k 2 30 "$hull" run -f "$root/hosts.conf" 2>&1)
+	case $out in
+	*"$2"*) ;;
+	*) fail "$1" "$out" ;;
+	esac
+}
+ln -s "$root/outside-hosts" "$root/rootfs/etc/hosts"
+machine_hosts "a tree whose /etc/hosts is a link out of it" 'read=127.0.0.1'
+rm "$root/rootfs/etc/hosts"
+echo '192.0.2.8 of-the-tree' > "$root/rootfs/etc/hosts.real"
+ln -s /etc/hosts.real "$root/rootfs/etc/hosts"
+machine_hosts "a tree whose /etc/hosts is a link within it" 'read=192.0.2.8 of-the-tree'
+rm "$root/rootfs/etc/hosts" "$root/rootfs/etc/hosts.real"
+mkfifo "$root/rootfs/etc/hosts"
+machine_hosts "a tree whose /etc/hosts is a fifo, which none can go over" 'which is not a file'
+rm "$root/rootfs/etc/hosts"
 
 # --- its own end ---------------------------------------------------------------
 

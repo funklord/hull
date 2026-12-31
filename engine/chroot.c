@@ -43,6 +43,7 @@
 #include <arpa/inet.h>
 #include <linux/magic.h>
 #include <linux/netlink.h>
+#include <linux/openat2.h>
 #include <linux/if_tun.h>
 #include <net/if.h>
 #include <net/route.h>
@@ -363,6 +364,32 @@ static unsigned long long bytes_of(const char *size)
 
 static const char *foreign_arch(hull_machine *m, const char *arch);
 
+/* The file at `path` in the tree at `root` as the machine would read it, a
+ * link followed within the tree and never out of it to the host's own,
+ * into `out`, which is left as it is where there is no such file, a fifo
+ * or a device included. */
+static void read_in_tree(const char *root, const char *path, char *out, size_t cap)
+{
+	struct open_how how = { .flags = O_RDONLY | O_NONBLOCK | O_NOCTTY | O_CLOEXEC,
+	                        .resolve = RESOLVE_IN_ROOT | RESOLVE_NO_MAGICLINKS };
+	struct stat     st;
+	int             tree = open(root, O_PATH | O_DIRECTORY | O_CLOEXEC);
+	int             fd = tree >= 0 ? (int)syscall(SYS_openat2, tree, path, &how, sizeof how) : -1;
+	size_t          n = 0u;
+	ssize_t         got;
+
+	if (fd >= 0 && fstat(fd, &st) == 0 && S_ISREG(st.st_mode)) {
+		while (n + 1u < cap && ((got = read(fd, out + n, cap - n - 1u)) > 0 ||
+		                        (got < 0 && errno == EINTR)))
+			n += got > 0 ? (size_t)got : 0u;
+		out[n] = '\0';
+	}
+	if (fd >= 0)
+		close(fd);
+	if (tree >= 0)
+		close(tree);
+}
+
 /* (hosts ...), (dns ...), (sysctls ...) and (ulimits ...), read and checked. */
 static const char *read_names(hull_machine *m, const hull_sexpr_doc *doc,
                               const hull_sexpr_form *machine)
@@ -382,19 +409,13 @@ static const char *read_names(hull_machine *m, const hull_sexpr_doc *doc,
 	if (m->hosts != NULL) {
 		snprintf(base, sizeof base, "%s", m->hosts);
 	} else {
-		FILE *file;
-
 		if (m->composefs != NULL) {
 			/* A stored tree's own, read from the store. */
 			if (hull_storefs_read(m->cfs_store, m->cfs_pack ? NULL : m->cfs_hex, "etc/hosts", base,
 			                      sizeof base) < 0)
 				snprintf(base, sizeof base, "127.0.0.1\tlocalhost\n");
 		} else {
-			snprintf(path, sizeof path, "%s/etc/hosts", m->root);
-			if ((file = fopen(path, "r")) != NULL) {
-				base[fread(base, 1u, sizeof base - 1u, file)] = '\0';
-				fclose(file);
-			}
+			read_in_tree(m->root, "etc/hosts", base, sizeof base);
 		}
 	}
 	/* Its own name, as docker writes it: at eth0's address under NAT, else
