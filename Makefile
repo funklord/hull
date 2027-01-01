@@ -114,7 +114,7 @@ PLAN_OBJS = $(BUILD_DIR)/plan/matrix.o $(BUILD_DIR)/plan/registry.o \
 # lives; `hull --version` prints it.
 ENGINE_OBJS = $(BUILD_DIR)/engine/docker.o $(BUILD_DIR)/engine/qemu.o \
               $(BUILD_DIR)/engine/chroot.o $(BUILD_DIR)/engine/cgroup.o $(BUILD_DIR)/engine/bench.o $(BUILD_DIR)/engine/hold.o $(BUILD_DIR)/engine/iocost.o $(BUILD_DIR)/engine/modem.o $(BUILD_DIR)/engine/dos.o \
-              $(BUILD_DIR)/engine/dosbox.o $(BUILD_DIR)/engine/console.o $(BUILD_DIR)/engine/apple2.o $(BUILD_DIR)/engine/dosemu.o $(BUILD_DIR)/engine/phone_radio.o $(BUILD_DIR)/agent/ble.o $(BUILD_DIR)/engine/android.o $(BUILD_DIR)/engine/pc.o $(BUILD_DIR)/engine/nbd.o \
+              $(BUILD_DIR)/engine/dosbox.o $(BUILD_DIR)/engine/console.o $(BUILD_DIR)/engine/apple2.o $(BUILD_DIR)/engine/dosemu.o $(BUILD_DIR)/engine/phone_radio.o $(BUILD_DIR)/agent/ble.o $(BUILD_DIR)/agent/air.o $(BUILD_DIR)/engine/android.o $(BUILD_DIR)/engine/pc.o $(BUILD_DIR)/engine/nbd.o \
               $(BUILD_DIR)/engine/hw.o \
               $(BUILD_DIR)/engine/iso.o \
               $(BUILD_DIR)/engine/media.o \
@@ -2348,15 +2348,18 @@ $(IDF_STA): test/board/idf_sta/CMakeLists.txt test/board/idf_sta/main/CMakeLists
 # Then an ESP32 board's WiFi on an air, where make esp-qemu-lora has built
 # its qemu (HULL_ESP_LORA_QEMU names another): joining a vm's access point
 # and walked to a second; then WPA3 (test/air_wpa3_test.sh): SAE with PMF,
-# forged deauthentications, OWE and transition mode. Each runs whatever the
-# others' results, and any failing fails the target.
+# forged deauthentications, OWE and transition mode. Then an emulated
+# phone's Wi-Fi (test/air_phone_test.sh), where there is an Android SDK. Each
+# runs whatever the others' results, and any failing fails the target.
 check-air: $(HULL) $(AGENT_BIN) $(if $(wildcard $(ESP_IDF)/export.sh),$(IDF_STA))
 	BUILD_DIR='$(BUILD_DIR)' sh test/air_test.sh '$(HULL)'; first=$$?; \
 		HULL_ESP_LORA_QEMU='$(or $(HULL_ESP_LORA_QEMU),$(if $(wildcard $(ESP_QEMU_LORA)),$(abspath $(ESP_QEMU_LORA))))' \
 		BUILD_DIR='$(BUILD_DIR)' sh test/air_board_test.sh '$(HULL)'; second=$$?; \
 		HULL_ESP_LORA_QEMU='$(or $(HULL_ESP_LORA_QEMU),$(if $(wildcard $(ESP_QEMU_LORA)),$(abspath $(ESP_QEMU_LORA))))' \
 		HULL_IDF_STA='$(if $(wildcard $(ESP_IDF)/export.sh),$(abspath $(IDF_STA)))' \
-		BUILD_DIR='$(BUILD_DIR)' sh test/air_wpa3_test.sh '$(HULL)' && [ $$first -eq 0 ] && [ $$second -eq 0 ]
+		BUILD_DIR='$(BUILD_DIR)' sh test/air_wpa3_test.sh '$(HULL)'; third=$$?; \
+		BUILD_DIR='$(BUILD_DIR)' sh test/air_phone_test.sh '$(HULL)' && \
+		[ $$first -eq 0 ] && [ $$second -eq 0 ] && [ $$third -eq 0 ]
 
 # A vm's GNSS receiver, NMEA on a serial port from its place on an air
 # (project.md section 8.2).

@@ -139,6 +139,12 @@ them has:
   and walks go in the spec too, `(place (x 5) (y 0) (walk (to (x 55) (y
   0) (seconds 15))))`, the walk beginning as the machine runs, so a test
   times nothing by hand.
+  An emulated phone joins one too, `(wifi (air "house") (radios 1))`: its
+  own Wi-Fi settings list the access points the vms run, as strong as its
+  place makes them, so an app can be tried as the signal goes and returns,
+  its screen off or on. An access point that is the phone's way to the
+  internet is to keep each connection's window small: `project.md`, *A way
+  out behind an access point*, has the line.
   LoRa and nRF24L01+ boards on an air are placed the same way, and an ESP32's,
   C3's, C6's or S3's WiFi joins one, `(tuning (pc (wifi (air "house"))))`: its
   firmware's station among the vms' radios, joining the access points

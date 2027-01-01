@@ -638,8 +638,9 @@ static const key benchmark_keys[] = {
 };
 static const schema benchmark = TABLE(benchmark_keys);
 
-/* (wifi (air "house") (radios 2)): a vm's WiFi radios, hwsim's, on an air
- * of the core's that every machine naming it shares (section 8, Airs). */
+/* (wifi (air "house") (radios 2)): a vm's WiFi radios, hwsim's, or an
+ * emulated phone's one, on an air of the core's that every machine naming
+ * it shares (section 8, Airs). */
 static const key machine_wifi_keys[] = {
 	{ .name = "air",    .type = STRING, .required = 1, .value = label },
 	{ .name = "radios", .type = COUNT },

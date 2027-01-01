@@ -38,6 +38,13 @@
  */
 int hull_air_open(const char *nic, unsigned radios, char *why, size_t cap);
 
+/*
+ * The same for an emulated phone's radios, on the host: `host` a socket of
+ * whole messages that carries hwsim's both ways, `nic` one of Ethernet
+ * frames, the machine's port on the air, whose address is `mac`.
+ */
+void hull_air_open_at(int host, int nic, const unsigned char mac[6]);
+
 /* The two descriptors to poll for reading, -1 where the air is not open. */
 int hull_air_radio_fd(void);
 int hull_air_nic_fd(void);

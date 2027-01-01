@@ -99,7 +99,8 @@ struct hull_machine {
 	char           *heard;           /* (microphone FILE): a WAV file it hears, or NULL */
 	char           *mic_dex;         /* hull-phone-mic.dex beside hull, which plays it there */
 	char           *ble_air;         /* (bluetooth (air NAME)): its Bluetooth's air, or NULL */
-	pid_t           radio;           /* its controller, engine/phone_radio.c; 0 where none is */
+	char           *wifi_air;        /* (wifi (air NAME)): its Wi-Fi's, or NULL */
+	pid_t           radio;           /* what both are behind, engine/phone_radio.c; 0 where none is */
 	pid_t           mic;             /* adb running that in the phone, 0 where none is */
 	char           *camera;          /* (camera FILE): what its cameras see, or NULL */
 	const char     *gpu;             /* the emulator's -gpu: auto, host, swiftshader_indirect */
@@ -212,6 +213,7 @@ static void release(hull_machine *m)
 	free(m->mic_dex);
 	free(m->camera);
 	free(m->ble_air);
+	free(m->wifi_air);
 	free(m->display);
 	free(m->xauthority);
 	free(m->gl_display);
@@ -798,18 +800,33 @@ static const char *read_plan(hull_machine *m, const hull_sexpr_doc *doc,
 			strcpy(m->address, address);
 		free(address);
 	}
-	/* (bluetooth (air NAME)): hull's controller in place of netsimd's, on
-	 * the air with the boards' and the vms'. */
-	if (hull_access_find(doc, machine, "bluetooth", &entry)) {
-		if ((m->ble_air = hull_access_value(doc, &entry, "air")) == NULL)
+	/* (bluetooth (air NAME)) and (wifi (air NAME)): hull's controller and
+	 * medium in place of netsimd's, on the airs of the boards and the vms. */
+	if (hull_access_find(doc, machine, "bluetooth", &entry) &&
+	    (m->ble_air = hull_access_value(doc, &entry, "air")) == NULL)
+		return "out of memory";
+	if (hull_access_find(doc, machine, "wifi", &entry)) {
+		char *radios = hull_access_value(doc, &entry, "radios");
+
+		if ((m->wifi_air = hull_access_value(doc, &entry, "air")) == NULL) {
+			free(radios);
 			return "out of memory";
-		if (strlen(m->ble_air) > 60u || strchr(m->ble_air, '/') != NULL)
+		}
+		if (radios != NULL && strcmp(radios, "1") != 0) {
+			free(radios);
+			return "a phone has one Wi-Fi radio: (radios 1), or nothing said";
+		}
+		free(radios);
+	}
+	if (m->ble_air != NULL || m->wifi_air != NULL) {
+		if ((m->ble_air != NULL && (strlen(m->ble_air) > 60u || strchr(m->ble_air, '/') != NULL)) ||
+		    (m->wifi_air != NULL && (strlen(m->wifi_air) > 60u || strchr(m->wifi_air, '/') != NULL)))
 			return "an air's name is at most 60 characters and has no /";
 		if (m->address[0] == '\0')
-			return "the plan gives the phone no address, which its Bluetooth's is made from";
+			return "the plan gives the phone no address, which its radios' are made from";
 		if (m->warm)
-			return "(start warm) begins a phone whose Bluetooth is up already, with a controller that is not this "
-			       "run's: (bluetooth (air NAME)) wants it cold";
+			return "(start warm) begins a phone whose radios are up already, on a medium that is not this "
+			       "run's: (bluetooth (air NAME)) and (wifi (air NAME)) want it cold";
 	}
 	if (hull_access_find(doc, machine, "ports", &entry)) {
 		if (m->address[0] == '\0')
@@ -1659,37 +1676,51 @@ static int run_command(hull_machine *m)
 }
 
 /* The emulator ended by the console's kill, else TERM, else KILL. */
-/* The phone's Bluetooth controller (engine/phone_radio.c), its log
+/* A port on the core's segment of the air `name`, its descriptor in `*fd`
+ * and the phone's address there in `text`. NULL, or why not. */
+static const char *air_port(hull_machine *m, const char *name, int *fd, char text[18], char *why, size_t cap)
+{
+	char          segment[80];
+	unsigned char mac[6];
+
+	snprintf(segment, sizeof segment, "air-%s", name);
+	hull_access_segment_mac(m->address, segment, 0u, mac);
+	snprintf(text, 18u, "%02x:%02x:%02x:%02x:%02x:%02x", mac[0], mac[1], mac[2], mac[3], mac[4], mac[5]);
+	return (*fd = host->segment(m->core, segment, why, (unsigned)cap)) < 0 ? why : NULL;
+}
+
+/* What the phone's radios are behind (engine/phone_radio.c), its log
  * radio.log in the machine's directory: this program again, given a socket
  * there that the emulator will call, and a port on the core's segment
- * air-NAME. NULL, or why not. */
+ * air-NAME for each air, one where both are on one. NULL, or why not. */
 static const char *start_radio(hull_machine *m)
 {
 	static char        why[256];
 	struct sockaddr_un at = { .sun_family = AF_UNIX };
-	char               segment[80];
 	char               log[4300];
-	char               mac_text[18];
-	unsigned char      mac[6];
+	char               ble_mac[18] = "00:00:00:00:00:00";
+	char               wifi_mac[18] = "00:00:00:00:00:00";
 	pid_t              parent = getpid();
 	int                listening;
-	int                air;
+	int                ble = -1;
+	int                wifi = -1;
+	int                one = m->ble_air != NULL && m->wifi_air != NULL && strcmp(m->ble_air, m->wifi_air) == 0;
 
 	if (snprintf(at.sun_path, sizeof at.sun_path, "%s/" RADIO_SOCKET, m->dir) >= (int)sizeof at.sun_path)
-		return "the machine's directory is too long a path for its Bluetooth's socket: a shorter XDG_RUNTIME_DIR";
+		return "the machine's directory is too long a path for its radios' socket: a shorter XDG_RUNTIME_DIR";
 	if (host->struct_size < offsetof(hull_host_ops, segment) + sizeof host->segment || host->segment == NULL)
-		return "the core has no switch for a Bluetooth air";
-	snprintf(segment, sizeof segment, "air-%s", m->ble_air);
-	hull_access_segment_mac(m->address, segment, 0u, mac);
-	snprintf(mac_text, sizeof mac_text, "%02x:%02x:%02x:%02x:%02x:%02x", mac[0], mac[1], mac[2], mac[3], mac[4], mac[5]);
+		return "the core has no switch for an air";
 	if ((listening = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0)) < 0 ||
 	    bind(listening, (struct sockaddr *)&at, sizeof at) != 0 || listen(listening, 2) != 0) {
-		snprintf(why, sizeof why, "a socket for the phone's Bluetooth: %s", strerror(errno));
+		snprintf(why, sizeof why, "a socket for the phone's radios: %s", strerror(errno));
 		if (listening >= 0)
 			close(listening);
 		return why;
 	}
-	if ((air = host->segment(m->core, segment, why, sizeof why)) < 0) {
+	if ((m->ble_air != NULL && air_port(m, m->ble_air, &ble, ble_mac, why, sizeof why) != NULL) ||
+	    (m->wifi_air != NULL && !one && air_port(m, m->wifi_air, &wifi, wifi_mac, why, sizeof why) != NULL)) {
+		if (ble >= 0)
+			close(ble);
 		close(listening);
 		return why;
 	}
@@ -1698,23 +1729,31 @@ static const char *start_radio(hull_machine *m)
 		int null = open("/dev/null", O_RDWR);
 		int out = open(log, O_WRONLY | O_CREAT | O_TRUNC | O_APPEND, 0600);
 
-		/* Clear of 3 and 4 first, either of which may be either. */
-		listening = fcntl(listening, F_DUPFD, 5);
-		air = fcntl(air, F_DUPFD, 5);
-		if (null < 0 || out < 0 || listening < 0 || air < 0 || dup2(null, 0) < 0 || dup2(null, 1) < 0 ||
-		    dup2(out, 2) < 0 || dup2(listening, 3) < 0 || dup2(air, 4) < 0 || setsid() < 0 ||
+		/* Clear of 3 to 5 first, any of which may be any. */
+		listening = fcntl(listening, F_DUPFD, 6);
+		if (ble >= 0)
+			ble = fcntl(ble, F_DUPFD, 6);
+		if (wifi >= 0)
+			wifi = fcntl(wifi, F_DUPFD, 6);
+		if (null < 0 || out < 0 || listening < 0 || dup2(null, 0) < 0 || dup2(null, 1) < 0 ||
+		    dup2(out, 2) < 0 || dup2(listening, 3) < 0 || dup2(ble >= 0 ? ble : null, 4) < 0 ||
+		    dup2(wifi >= 0 ? wifi : null, 5) < 0 || setsid() < 0 ||
 		    prctl(PR_SET_PDEATHSIG, SIGKILL, 0L, 0L, 0L) != 0 || getppid() != parent ||
 		    prctl(PR_SET_NO_NEW_PRIVS, 1L, 0L, 0L, 0L) != 0)
 			_exit(126);
-		close_range(5u, ~0u, 0);
-		execl("/proc/self/exe", "hull", "--hull-phone-radio", "3", "4", mac_text, (char *)NULL);
+		close_range(6u, ~0u, 0);
+		execl("/proc/self/exe", "hull", "--hull-phone-radio", "3", ble >= 0 ? "4" : "-1", ble_mac,
+		      one ? "4" : wifi >= 0 ? "5" : "-1", one ? ble_mac : wifi_mac, (char *)NULL);
 		_exit(127);
 	}
 	close(listening);
-	close(air);
+	if (ble >= 0)
+		close(ble);
+	if (wifi >= 0)
+		close(wifi);
 	if (m->radio < 0) {
 		m->radio = 0;
-		return "the phone's Bluetooth could not be started";
+		return "what the phone's radios are behind could not be started";
 	}
 	return NULL;
 }
@@ -2291,7 +2330,8 @@ static void relay_log_tail(hull_machine *m, const char *name)
  * is unlocked. So the command waits for a default network; on an emulated
  * phone for its Wi-Fi's, where that is on, since mobile data may be first
  * and the change from one to the other cuts what is under way, and for the
- * host to answer by it. Not where the phone is in airplane mode, a kept
+ * host to answer by it. One whose Wi-Fi is on an air has mobile data until
+ * it is told of an access point there, so that is waited for. Not where the phone is in airplane mode, a kept
  * one's to be, or was given (network none), nor for a handset, whose
  * network is its owner's; and not for ever: after that it is said, and the
  * command runs. 1 where it has one or is to have none. */
@@ -2307,7 +2347,7 @@ static int wait_for_network(hull_machine *m)
 		"[ -n \"$n\" ] && { [ \"$(settings get global wifi_on)\" = 0 ] || "
 		"echo \"$d\" | grep \"NetworkAgentInfo{network{$n}\" | grep -q 'ni{WIFI'; } && "
 		"ping -c 1 -W 2 10.0.2.2 > /dev/null 2>&1 && echo $n", NULL };
-	const char *const    *asked = m->cuttlefish ? default_args : joined_args;
+	const char *const    *asked = m->cuttlefish || m->wifi_air != NULL ? default_args : joined_args;
 	const struct timespec tick = { 1, 0 };
 	struct timespec       started;
 	struct timespec       now;
@@ -2421,6 +2461,28 @@ static void keep_awake(hull_machine *m)
 		host->log(m->core, 2, "the phone's keyguard is still shown a minute after it was dismissed");
 }
 
+/* A phone's Wi-Fi chip goes on looking for the networks it knows with the
+ * screen off; hwsim's radio cannot, and Android tries it five times and
+ * never looks again, so a phone walked out of range in a pocket stays off
+ * its network when it is back (2027-01-01, API 36). Android can look by
+ * itself instead, its CPU woken for it, with a flag and a resource of its
+ * own, both off: on for a phone whose Wi-Fi is on an air, where there is a
+ * range to leave. Once the phone has its mobile data: the SIM's being read
+ * has the Wi-Fi service forget the value it was told and read its resource
+ * again, from a copy an overlay does not reach. */
+static void look_with_screen_off(hull_machine *m)
+{
+	const char *const args[] = { "shell",
+		"su 0 device_config put wifi software_pno_enabled true && "
+		"su 0 cmd wifi force-overlay-config-value bool config_wifiSwPnoEnabled enabled true && "
+		"dumpsys wifi | grep 'Name: config_wifiSwPnoEnabled,'", NULL };
+	char said[200];
+
+	if (adb(m, said, sizeof said, args) != 0 || strstr(said, "true") == NULL)
+		host->log(m->core, 2, "the phone's Wi-Fi looks for its networks only while its screen is on: "
+		          "this image does not let it otherwise");
+}
+
 /* How the emulator is started: a phone of its own that boots; one that
  * boots to have its state saved; or one that begins from that state, its
  * writes its own and the state's files read by as many as like. */
@@ -2488,15 +2550,16 @@ static int launch_emulator(hull_machine *m, launch_kind how)
 			argv[n++] = "-audio";
 			argv[n++] = "none";
 		}
-		/* Its Bluetooth by hull's controller, and its Wi-Fi by the
-		 * emulator's own network, as before netsimd had it: an endpoint
-		 * takes every radio, and this one has Bluetooth alone. */
-		if (m->ble_air != NULL) {
+		/* An endpoint takes every radio. Its Bluetooth is hull's
+		 * controller's then, on an air or none; its Wi-Fi hull's too
+		 * where it is on one, and else the emulator's own network, as
+		 * before netsimd had it. */
+		if (m->radio > 0) {
 			snprintf(endpoint, sizeof endpoint, "unix:%s/" RADIO_SOCKET, m->dir);
 			argv[n++] = "-feature";
 			argv[n++] = "-NetsimWebUi";
 			argv[n++] = "-feature";
-			argv[n++] = "-WiFiPacketStream";
+			argv[n++] = m->wifi_air != NULL ? "WiFiPacketStream" : "-WiFiPacketStream";
 			argv[n++] = "-packet-streamer-endpoint";
 			argv[n++] = endpoint;
 		}
@@ -3076,6 +3139,8 @@ static void *run_machine(void *arg)
 		keep_awake(m);
 	if (booted)
 		(void)wait_for_network(m);
+	if (booted && m->wifi_air != NULL)
+		look_with_screen_off(m);
 	if (booted && (push_volumes(m) != 0 || (m->heard != NULL && start_microphone(m) != 0))) {
 		booted = 0;
 		told = 1;
@@ -3995,7 +4060,7 @@ static hull_status android_start(hull_core *core, hull_machine *m, hull_error *e
 		         camera_is_video(m->camera) ? "a video, played round" : "an image");
 		host->log(m->core, 6, line);
 	}
-	if (m->ble_air != NULL) {
+	if (m->ble_air != NULL || m->wifi_air != NULL) {
 		const char *why = start_radio(m);
 
 		if (why != NULL)
@@ -4890,8 +4955,13 @@ static const hull_cap_entry entries[] = {
 	  "the phone's Bluetooth LE by hull's controller in place of the emulator's netsimd, on the named air with "
 	  "the vms' and the boards': advertising, scanning, connections and pairing, heard by the air's table; "
 	  "classic Bluetooth hears nobody", NULL },
+	{ "wifi.air",           HULL_SUP_EMULATED,
+	  "the phone's Wi-Fi on the named air with the vms' and the boards' in place of the emulator's own access "
+	  "point, each frame heard at the signal the air's table gives; its mobile data is its way out until it joins one",
+	  NULL },
+	{ "wifi.radios",        HULL_SUP_NATIVE, "1, as a phone has", NULL },
 	{ "place",              HULL_SUP_NATIVE,
-	  "where the phone begins on its Bluetooth's air, and how it walks", NULL },
+	  "where the phone begins on its radios' airs, and how it walks", NULL },
 	{ "display.window",     HULL_SUP_NATIVE,
 	  "the emulator's own window on the run's X display, its touch the mouse's", NULL },
 	{ "security.no_new_privs", HULL_SUP_NATIVE, "set on the emulator", NULL },

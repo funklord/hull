@@ -1,6 +1,6 @@
 /*
- * phone_radio.c -- an emulated phone's Bluetooth on an air of the core's:
- * the controller behind Google's emulator.
+ * phone_radio.c -- an emulated phone's Bluetooth and Wi-Fi on airs of the
+ * core's: the controller and the medium behind Google's emulator.
  *
  * The emulator gives its radios to a "packet streamer", netsimd where it is
  * asked for nothing else: a gRPC service, one call both ways for each chip,
@@ -12,16 +12,21 @@
  *
  * Bluetooth's packets are HCI's, a type and its bytes, given to ble.c, the
  * controller vms have, whose other side is the machine's port on the core's
- * segment air-NAME. Ultra-wideband comes here with it, and is answered
- * nothing. Wi-Fi does not: the emulator keeps it (WiFiPacketStream off).
+ * segment air-NAME. Wi-Fi's are mac80211_hwsim's messages, the phone's
+ * kernel having such radios, given to air.c, the medium vms' radios have.
+ * Either may be on no air: Android wants a controller all the same, and is
+ * given one that hears nobody; Wi-Fi then does not come here, the emulator
+ * keeping it (WiFiPacketStream off). Ultra-wideband comes, and is answered
+ * nothing.
  *
  * A process of its own, since ble.c is one controller and no more; it ends
- * with the core's thread that started it, or with its air.
+ * with the core's thread that started it, or with an air.
  */
 
 #define _GNU_SOURCE
 
 #include "builtin.h"
+#include "../agent/air.h"
 #include "../agent/ble.h"
 
 #include <errno.h>
@@ -35,14 +40,14 @@
 #include <unistd.h>
 
 #define MAX_CALLS   8u
-#define MESSAGE_CAP 4096u       /* an HCI packet is 1028 at most; a phone's words of itself, some 200 */
+#define MESSAGE_CAP 4096u       /* an HCI packet is 1028 at most, hwsim's message of a frame some 2500 */
 #define QUEUE_CAP   (256u * 1024u)
 #define FRAME_CAP   (16384u + 9u)
-#define AIR_FRAME   2048u
+#define AIR_FRAME   2600u       /* an 802.11 frame, 2400 at most, and the air's head */
 
 enum { DATA = 0, HEADERS = 1, RST_STREAM = 3, SETTINGS = 4, PING = 6, GOAWAY = 7, WINDOW_UPDATE = 8, CONTINUATION = 9 };
 enum { END_STREAM = 1, ACK = 1, END_HEADERS = 4, PADDED = 8 };
-enum { CHIP_UNKNOWN = 0, CHIP_BLUETOOTH = 1 };  /* the service's own numbers; 2 is Wi-Fi, 3 UWB */
+enum { CHIP_UNKNOWN = 0, CHIP_BLUETOOTH = 1, CHIP_WIFI = 2 };  /* the service's own numbers; 3 is UWB */
 
 typedef struct {
 	uint32_t      id;              /* its stream, 0 where the place is free */
@@ -61,8 +66,8 @@ static size_t         out_held;
 static call           calls[MAX_CALLS];
 static int64_t        window;             /* the connection's */
 static int64_t        first_window;       /* a new stream's, by the client's settings */
-static int            to_controller = -1; /* ble.c's host side, and its NIC's */
-static int            to_radio = -1;
+static int            to_controller = -1; /* ble.c's host side */
+static int            to_medium = -1;     /* air.c's radios' side */
 
 static void say(const char *what, const char *detail)
 {
@@ -155,35 +160,44 @@ static call *call_of(uint32_t stream)
 	return NULL;
 }
 
-/* A packet of the controller's toward the phone: PacketResponse's
- * hci_packet (2), an HCIPacket of packet_type (1) and packet (2), in gRPC's
- * envelope of a flag and a length. */
-static void to_phone(const unsigned char *packet, size_t n)
+/* The head of field `number`, `n` bytes, n under 16384. */
+static size_t bytes_head(unsigned char *m, unsigned number, size_t n)
 {
-	unsigned char m[5 + 16 + 1100];
-	size_t        inner;
+	size_t at = 0u;
+
+	m[at++] = (unsigned char)(number << 3 | 2u);
+	if (n >= 128u)
+		m[at++] = (unsigned char)(n & 0x7fu) | 0x80u;
+	m[at++] = (unsigned char)(n < 128u ? n : n >> 7);
+	return at;
+}
+
+/* A packet toward the phone's chip, in gRPC's envelope of a flag and a
+ * length: PacketResponse's hci_packet (2), an HCIPacket of packet_type (1)
+ * and packet (2), the controller's first byte being its type; or its packet
+ * (3), hwsim's message as it is. */
+static void to_phone(unsigned chip, const unsigned char *packet, size_t n)
+{
+	unsigned char m[5 + 16 + MESSAGE_CAP];
 	size_t        at = 5u;
 	call         *c = NULL;
 
 	for (unsigned i = 0u; i < MAX_CALLS; i++)
-		if (calls[i].id != 0u && calls[i].chip == CHIP_BLUETOOTH)
+		if (calls[i].id != 0u && calls[i].chip == chip)
 			c = &calls[i];
-	if (c == NULL || n < 1u || n > 1100u)
+	if (c == NULL || n < 1u || n > MESSAGE_CAP)
 		return;
-	trace("to the phone", packet, n);
-	n--;
-	inner = 2u + 1u + (n < 128u ? 1u : 2u) + n;
-	m[at++] = 2u << 3 | 2u;
-	if (inner >= 128u)
-		m[at++] = (unsigned char)(inner & 0x7fu) | 0x80u;
-	m[at++] = (unsigned char)(inner < 128u ? inner : inner >> 7);
-	m[at++] = 1u << 3;
-	m[at++] = packet[0];
-	m[at++] = 2u << 3 | 2u;
-	if (n >= 128u)
-		m[at++] = (unsigned char)(n & 0x7fu) | 0x80u;
-	m[at++] = (unsigned char)(n < 128u ? n : n >> 7);
-	memcpy(m + at, packet + 1, n);
+	trace(chip == CHIP_WIFI ? "to the phone's Wi-Fi" : "to the phone", packet, n);
+	if (chip == CHIP_BLUETOOTH) {
+		n--;
+		at += bytes_head(m + at, 2u, 2u + (n < 128u ? 2u : 3u) + n);
+		m[at++] = 1u << 3;
+		m[at++] = *packet++;
+		at += bytes_head(m + at, 2u, n);
+	} else {
+		at += bytes_head(m + at, 3u, n);
+	}
+	memcpy(m + at, packet, n);
 	at += n;
 	m[0] = 0u;
 	put32(m + 1, (uint32_t)(at - 5u));
@@ -262,7 +276,12 @@ static void message_heard(call *c, const unsigned char *p, size_t n)
 	while ((number = field(p, n, &at, &value, &bytes)) != 0u) {
 		if (number == 1u && bytes != NULL) {
 			c->chip = chip_kind(bytes, (size_t)value);
-			say("a radio of the phone's", c->chip == CHIP_BLUETOOTH ? "Bluetooth" : "one not on the air");
+			say("a radio of the phone's", c->chip == CHIP_BLUETOOTH ? "Bluetooth" :
+			                              c->chip == CHIP_WIFI ? "Wi-Fi" : "one answered nothing");
+		} else if (number == 3u && bytes != NULL && c->chip == CHIP_WIFI) {
+			trace("from the phone's Wi-Fi", bytes, (size_t)value);
+			if (to_medium >= 0 && send(to_medium, bytes, (size_t)value, MSG_NOSIGNAL) < 0)
+				say("a frame could not be given to the air", strerror(errno));
 		} else if (number == 2u && bytes != NULL && c->chip == CHIP_BLUETOOTH) {
 			unsigned char        packet[1 + MESSAGE_CAP];
 			const unsigned char *hci = bytes;
@@ -431,105 +450,153 @@ static void from_client(void)
 	memmove(in, in + at, in_held);
 }
 
-/* --- the air's port: frames under their length, as the core's switch has them */
+/* --- the ports on the airs: frames under their length, as the core's switch has them */
 
-static unsigned char air_in[4 + AIR_FRAME];
-static size_t        air_held;
+typedef struct {
+	int           fd;              /* the core's end of it, -1 where there is none */
+	int           bluetooth;       /* ble.c's NIC's other end, and air.c's: -1 where it is not on this air */
+	int           wifi;
+	unsigned char held[4 + AIR_FRAME];
+	size_t        held_length;
+} port;
 
-/* 0, or -1 where the switch is gone. */
-static int from_air(int air)
+static int port_send(int fd, const unsigned char *p, size_t n)
+{
+	while (n != 0u) {
+		ssize_t put = send(fd, p, n, MSG_NOSIGNAL);
+
+		if (put < 0 && errno == EINTR)
+			continue;
+		if (put <= 0)
+			return -1;
+		p += put;
+		n -= (size_t)put;
+	}
+	return 0;
+}
+
+/* 1 where a frame came and was given on, 0 where none is waiting, or -1
+ * where the switch is gone. */
+static int from_air(port *p)
 {
 	ssize_t got;
 
 	for (;;) {
 		size_t want = 4u;
 
-		if (air_held >= 4u) {
-			want += get32(air_in);
-			if (want > sizeof air_in)
+		if (p->held_length >= 4u) {
+			want += get32(p->held);
+			if (want > sizeof p->held)
 				return -1;
 		}
-		if (air_held == want && want > 4u) {
-			(void)send(to_radio, air_in + 4, want - 4u, MSG_DONTWAIT | MSG_NOSIGNAL);
-			air_held = 0u;
-			continue;
+		if (p->held_length == want && want > 4u) {
+			if (p->bluetooth >= 0)
+				(void)send(p->bluetooth, p->held + 4, want - 4u, MSG_DONTWAIT | MSG_NOSIGNAL);
+			if (p->wifi >= 0)
+				(void)send(p->wifi, p->held + 4, want - 4u, MSG_DONTWAIT | MSG_NOSIGNAL);
+			p->held_length = 0u;
+			return 1;
 		}
-		got = recv(air, air_in + air_held, want - air_held, MSG_DONTWAIT);
+		got = recv(p->fd, p->held + p->held_length, want - p->held_length, MSG_DONTWAIT);
 		if (got < 0 && errno == EINTR)
 			continue;
 		if (got < 0 && errno == EAGAIN)
 			return 0;
 		if (got <= 0)
 			return -1;
-		air_held += (size_t)got;
+		p->held_length += (size_t)got;
 	}
 }
 
-static int onto_air(int air)
+/* What a radio sent, onto its air; where it is on none, nowhere. */
+static int onto_air(const port *p, int radio)
 {
 	unsigned char frame[4 + AIR_FRAME];
 	ssize_t       got;
 
-	while ((got = recv(to_radio, frame + 4, AIR_FRAME, MSG_DONTWAIT)) > 0) {
-		size_t size = 4u + (size_t)got;
-		size_t at = 0u;
-
+	while (radio >= 0 && (got = recv(radio, frame + 4, AIR_FRAME, MSG_DONTWAIT)) > 0) {
 		put32(frame, (uint32_t)got);
-		while (at < size) {
-			ssize_t put = send(air, frame + at, size - at, MSG_NOSIGNAL);
-
-			if (put < 0 && errno == EINTR)
-				continue;
-			if (put <= 0)
-				return -1;
-			at += (size_t)put;
-		}
+		if (p != NULL && port_send(p->fd, frame, 4u + (size_t)got) != 0)
+			return -1;
 	}
 	return 0;
 }
 
-/* `hull --hull-phone-radio LISTENING AIR MAC`, its descriptors inherited. */
+static int address_of(const char *text, unsigned char mac[6])
+{
+	unsigned bytes[6];
+
+	if (sscanf(text, "%2x:%2x:%2x:%2x:%2x:%2x", &bytes[0], &bytes[1], &bytes[2], &bytes[3], &bytes[4], &bytes[5]) != 6)
+		return -1;
+	for (unsigned i = 0u; i < 6u; i++)
+		mac[i] = (unsigned char)bytes[i];
+	return 0;
+}
+
+/* `hull --hull-phone-radio LISTENING BLUETOOTH MAC WIFI MAC`, descriptors
+ * inherited, each of the two a port on its air and the address there; -1
+ * and any address where it is on none, and the same descriptor twice where
+ * both are on one. */
 int hull_phone_radio(char **argv)
 {
 	int           listening;
-	int           air;
 	int           host[2];
-	int           nic[2];
-	unsigned      bytes[6];
-	unsigned char mac[6];
+	int           ble[2];
+	int           radios[2] = { -1, -1 };
+	int           wifi[2] = { -1, -1 };
+	port          ports[2] = { { .fd = -1, .bluetooth = -1, .wifi = -1 }, { .fd = -1, .bluetooth = -1, .wifi = -1 } };
+	port         *wifi_port = NULL;
+	unsigned char ble_mac[6];
+	unsigned char wifi_mac[6];
 
-	if (argv[0] == NULL || argv[1] == NULL || argv[2] == NULL ||
-	    sscanf(argv[2], "%2x:%2x:%2x:%2x:%2x:%2x", &bytes[0], &bytes[1], &bytes[2], &bytes[3], &bytes[4],
-	           &bytes[5]) != 6) {
-		dprintf(2, "hull --hull-phone-radio is started by hull, for a phone on an air\n");
-		return 2;
-	}
-	for (unsigned i = 0u; i < 6u; i++)
-		mac[i] = (unsigned char)bytes[i];
+	for (unsigned i = 0u; i < 5u; i++)
+		if (argv[i] == NULL || (i % 2u == 0u && i != 0u && address_of(argv[i], i == 2u ? ble_mac : wifi_mac) != 0)) {
+			dprintf(2, "hull --hull-phone-radio is started by hull, for a phone on an air\n");
+			return 2;
+		}
 	listening = (int)strtol(argv[0], NULL, 10);
-	air = (int)strtol(argv[1], NULL, 10);
+	ports[0].fd = (int)strtol(argv[1], NULL, 10);
+	ports[1].fd = (int)strtol(argv[3], NULL, 10);
+	if (ports[1].fd >= 0) {
+		wifi_port = ports[1].fd == ports[0].fd ? &ports[0] : &ports[1];
+		if (wifi_port == &ports[0])
+			ports[1].fd = -1;
+	}
 	if (socketpair(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0, host) != 0 ||
-	    socketpair(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0, nic) != 0) {
+	    socketpair(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0, ble) != 0 ||
+	    (wifi_port != NULL && (socketpair(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0, radios) != 0 ||
+	                           socketpair(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0, wifi) != 0))) {
 		say("no controller", strerror(errno));
 		return 1;
 	}
 	to_controller = host[0];
-	to_radio = nic[0];
-	hull_ble_open_at(host[1], nic[1], mac);
+	to_medium = radios[0];
+	if (ports[0].fd >= 0)
+		ports[0].bluetooth = ble[0];
+	if (wifi_port != NULL) {
+		wifi_port->wifi = wifi[0];
+		hull_air_open_at(radios[1], wifi[1], wifi_mac);
+	}
+	hull_ble_open_at(host[1], ble[1], ble_mac);
 	hang_up("");
 	for (;;) {
-		struct pollfd wait[6] = {
+		struct pollfd wait[11] = {
 			{ listening, POLLIN, 0 },
 			{ client, (short)(POLLIN | (out_held != 0u ? POLLOUT : 0)), 0 },
-			{ air, POLLIN, 0 },
+			{ ports[0].fd, POLLIN, 0 },
+			{ ports[1].fd, POLLIN, 0 },
 			{ host[0], POLLIN, 0 },
+			{ ble[0], POLLIN, 0 },
 			{ hull_ble_host_fd(), POLLIN, 0 },
 			{ hull_ble_nic_fd(), POLLIN, 0 },
+			{ radios[0], POLLIN, 0 },
+			{ wifi[0], POLLIN, 0 },
+			{ wifi[1], POLLIN, 0 },
 		};
-		unsigned char packet[1100];
+		unsigned char packet[MESSAGE_CAP];
 		ssize_t       got;
 
-		if (poll(wait, 6, hull_ble_tick()) < 0 && errno != EINTR)
+		if (poll(wait, 11, hull_ble_tick()) < 0 && errno != EINTR)
 			return 1;
 		if (wait[0].revents & POLLIN) {
 			int taken = accept4(listening, NULL, NULL, SOCK_CLOEXEC | SOCK_NONBLOCK);
@@ -540,16 +607,30 @@ int hull_phone_radio(char **argv)
 			}
 		} else if (client >= 0 && wait[1].revents & (POLLIN | POLLHUP | POLLERR))
 			from_client();
-		if ((wait[2].revents & (POLLIN | POLLHUP | POLLERR)) && from_air(air) != 0) {
-			say("the air ended", "the core's switch let it go");
-			return 0;
+		for (unsigned i = 0u; i < 2u; i++) {
+			int more = wait[2u + i].revents & (POLLIN | POLLHUP | POLLERR) ? 1 : 0;
+
+			/* A few at a time, each given on before the next can fill
+			 * the sockets between: what those drop is lost. */
+			for (unsigned frames = 0u; more > 0 && frames < 32u; frames++)
+				more = from_air(&ports[i]);
+			if (more < 0) {
+				say("the air ended", "the core's switch let it go");
+				return 0;
+			}
 		}
 		hull_ble_from_host();
 		hull_ble_from_nic();
-		if (onto_air(air) != 0)
+		if (wifi_port != NULL) {
+			hull_air_from_radios();
+			hull_air_from_nic();
+		}
+		if (onto_air(ports[0].fd >= 0 ? &ports[0] : NULL, ble[0]) != 0 || onto_air(wifi_port, wifi[0]) != 0)
 			return 0;
 		while ((got = recv(host[0], packet, sizeof packet, MSG_DONTWAIT)) > 0)
-			to_phone(packet, (size_t)got);
+			to_phone(CHIP_BLUETOOTH, packet, (size_t)got);
+		while (radios[0] >= 0 && (got = recv(radios[0], packet, sizeof packet, MSG_DONTWAIT)) > 0)
+			to_phone(CHIP_WIFI, packet, (size_t)got);
 		flush();
 	}
 }

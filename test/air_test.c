@@ -134,6 +134,65 @@ int main(void)
 	}
 	check("a flood of addresses from one machine leaves another's", heard_by_one(peer));
 
+	/* A radio asking a peer for a block ack session is told that the frame
+	 * was acknowledged, and then, by the peer, declined; the request goes on
+	 * no air. Any other frame does. */
+	{
+		static const unsigned char request[9] = { 3u, 0u, 7u, 0x02, 0x10, 0u, 0u, 0x10, 0u };
+		static const unsigned char info[8] = { 0u, 1u, 0xffu, 0u, 0xffu, 0u, 0xffu, 0u };
+		unsigned char f[33] = { 0xd0 };
+		unsigned char got[1024];
+		unsigned char own_radio[6];
+		unsigned char cookie[8] = { 1u };
+		const unsigned char *answer_frame;
+		message       m;
+		size_t        n = 0u;
+		ssize_t       length;
+		int           kernel[2];
+
+		if (socketpair(AF_UNIX, SOCK_DGRAM | SOCK_CLOEXEC | SOCK_NONBLOCK, 0, kernel) != 0)
+			return 1;
+		radio_fd = kernel[0];
+		phone    = 1;                           /* hwsim's messages over a plain socket */
+		hull_air_radio_address(nic_address, 0u, own_radio);
+		memcpy(radios[0].address, own_radio, 6u);
+		radio_count = 1u;
+		memcpy(f + 4, peer, 6u);
+		memcpy(f + 10, own_radio, 6u);
+		memcpy(f + 16, peer, 6u);
+		memcpy(f + 24, request, sizeof request);
+		for (unsigned other = 0u; other < 2u; other++) {
+			f[25] = (unsigned char)(other * 2u);    /* a DELBA is another action */
+			begin(&m, 28u, HWSIM_CMD_FRAME, 0u);
+			(void)put(&m, HWSIM_ATTR_ADDR_TRANSMITTER, own_radio, 6u);
+			(void)put(&m, HWSIM_ATTR_FRAME, f, sizeof f);
+			(void)put_u32(&m, HWSIM_ATTR_FLAGS, 0u);
+			(void)put(&m, HWSIM_ATTR_TX_INFO, info, sizeof info);
+			(void)put(&m, HWSIM_ATTR_COOKIE, cookie, sizeof cookie);
+			((struct nlmsghdr *)m.bytes)->nlmsg_len = (uint32_t)m.length;
+			if (write(kernel[1], m.bytes, m.length) != (ssize_t)m.length)
+				check("a frame given by the kernel", 0);
+			while (read(other_end, got, sizeof got) > 0)
+				continue;
+			hull_air_from_radios();
+			length = read(other_end, got, sizeof got);
+			check(other ? "another action frame goes on the air" : "a block ack's request goes on no air",
+			      other ? length == (ssize_t)(HULL_AIR_HEAD + sizeof f) : length < 0);
+			if (other)
+				break;
+			length = read(kernel[1], got, sizeof got);
+			check("its status is told first", length > 0 && got[NL_HEAD] == HWSIM_CMD_TX_INFO_FRAME);
+			length = read(kernel[1], got, sizeof got);
+			answer_frame = length > 0 ? attribute(got, (size_t)length, HWSIM_ATTR_FRAME, &n) : NULL;
+			check("and then the peer declines", answer_frame != NULL && n == 33u &&
+			      memcmp(answer_frame + 4, own_radio, 6u) == 0 && memcmp(answer_frame + 10, peer, 6u) == 0 &&
+			      answer_frame[25] == 1u && answer_frame[26] == 7u && answer_frame[27] == 37u &&
+			      memcmp(answer_frame + 29, request + 3, 4u) == 0);
+		}
+		close(kernel[0]);
+		close(kernel[1]);
+	}
+
 	/* Frames with no second address teach none. */
 	check("an ACK names no transmitter", transmitter(ack, sizeof ack) == NULL);
 	check("a frame cut before it names none", transmitter(ack, 10u) == NULL);

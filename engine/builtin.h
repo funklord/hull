@@ -61,7 +61,7 @@ const char *hull_qemu_boot_files(const char *dir, const char *boot, char *kernel
  * (engine/android.c): BIN run, signals passed on, its status returned. */
 int hull_cuttlefish_waiter(char **argv);
 
-/* `hull --hull-phone-radio`: an emulated phone's Bluetooth on an air, by
+/* `hull --hull-phone-radio`: an emulated phone's Bluetooth and Wi-Fi on airs, by
  * engine/phone_radio.c; started by the android engine alone. */
 int hull_phone_radio(char **argv);
 

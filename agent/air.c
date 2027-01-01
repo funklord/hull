@@ -26,6 +26,12 @@
  * what its channel already carries (core/segment.c, air_medium): its status
  * is told hwsim only when the core says it has gone, so a radio sends no
  * faster than its channel carries, shared with every radio on it.
+ *
+ * An emulated phone's Android has hwsim radios too, whose medium is outside
+ * it: the emulator carries the same messages, so engine/phone_radio.c runs
+ * this on the host for it, a socket in place of each of generic netlink and
+ * the NIC (hull_air_open_at). Its radios are not made here: each is met as
+ * it first sends.
  */
 
 #define _GNU_SOURCE
@@ -112,6 +118,7 @@ static int           radio_fd = -1;  /* generic netlink, hwsim's family */
 static int           nic_fd = -1;    /* a packet socket on the air NIC */
 static int           family;
 static int           nic_index;
+static int           phone;          /* the radios are an emulated phone's, by a socket */
 static unsigned char nic_address[6];
 static radio         radios[MAX_RADIOS];
 static unsigned      radio_count;
@@ -222,6 +229,8 @@ static int send_message(message *m)
 	struct sockaddr_nl kernel = { .nl_family = AF_NETLINK };
 
 	((struct nlmsghdr *)m->bytes)->nlmsg_len = (uint32_t)m->length;
+	if (phone)
+		return send(radio_fd, m->bytes, m->length, MSG_DONTWAIT | MSG_NOSIGNAL) == (ssize_t)m->length ? 0 : -1;
 	return sendto(radio_fd, m->bytes, m->length, 0, (struct sockaddr *)&kernel, sizeof kernel) ==
 	       (ssize_t)m->length ? 0 : -1;
 }
@@ -447,9 +456,7 @@ static int signal_of(const unsigned char address[6])
 }
 
 /* Whether a frame to `to` (its 802.11 first address) is heard by anybody:
- * a group address always, else a radio here, or one heard of on the air
- * that this machine hears above the floor, the link taken as the same
- * both ways. */
+ * a group address always. */
 static int heard_by_one(const unsigned char to[6])
 {
 	return (to[0] & 0x01u) || signal_of(to) >= HULL_AIR_FLOOR;
@@ -599,6 +606,14 @@ int hull_air_open(const char *nic, unsigned count, char *why, size_t cap)
 	}
 	(void)fcntl(radio_fd, F_SETFL, fcntl(radio_fd, F_GETFL) | O_NONBLOCK);
 	return 0;
+}
+
+void hull_air_open_at(int host, int nic, const unsigned char mac[6])
+{
+	memcpy(nic_address, mac, 6u);
+	radio_fd = host;
+	nic_fd = nic;
+	phone = 1;
 }
 
 int hull_air_radio_fd(void)
@@ -826,8 +841,17 @@ static void sent(const unsigned char *bytes, size_t length)
 	    n_frame > MAX_80211 ||
 	    (flags_at = attribute(bytes, length, HWSIM_ATTR_FLAGS, &n_flags)) == NULL || n_flags != 4u ||
 	    (info = attribute(bytes, length, HWSIM_ATTR_TX_INFO, &n_info)) == NULL || n_info > MAX_INFO ||
-	    (cookie = attribute(bytes, length, HWSIM_ATTR_COOKIE, &n_cookie)) == NULL || n_cookie != 8u ||
-	    (sender = ours(from)) == NULL)
+	    (cookie = attribute(bytes, length, HWSIM_ATTR_COOKIE, &n_cookie)) == NULL || n_cookie != 8u)
+		return;
+	if (phone && ours(from) == NULL && radio_count < MAX_RADIOS) {
+		char address[18];
+
+		memcpy(radios[radio_count++].address, from, 6u);
+		snprintf(address, sizeof address, "%02x:%02x:%02x:%02x:%02x:%02x", from[0], from[1], from[2], from[3],
+		         from[4], from[5]);
+		say("a radio of the phone's", address);
+	}
+	if ((sender = ours(from)) == NULL)
 		return;
 	memcpy(&flags, flags_at, 4u);
 	if ((freq_at = attribute(bytes, length, HWSIM_ATTR_FREQ, &n_freq)) != NULL && n_freq == 4u)
@@ -908,8 +932,10 @@ void hull_air_from_radios(void)
 
 				if (e->error != 0 && !off_channel(h, e))
 					say("hwsim refused what it was given", strerror(-e->error));
-			} else if (h->nlmsg_type == (uint16_t)family && h->nlmsg_len >= NL_HEAD + GENL_HEAD &&
+			} else if ((phone || h->nlmsg_type == (uint16_t)family) && h->nlmsg_len >= NL_HEAD + GENL_HEAD &&
 			           g->cmd == HWSIM_CMD_FRAME) {
+				/* A phone's kernel gives its family a number of its own. */
+				family = h->nlmsg_type;
 				sent((const unsigned char *)h, h->nlmsg_len);
 			}
 		}
@@ -936,6 +962,7 @@ void hull_air_from_nic(void)
 	socklen_t          size = sizeof from;
 	ssize_t            got;
 
+	memset(&from, 0, sizeof from);
 	while ((got = recvfrom(nic_fd, bytes, sizeof bytes, MSG_DONTWAIT, (struct sockaddr *)&from, &size)) > 0) {
 		size = sizeof from;
 		if (from.sll_pkttype == PACKET_OUTGOING || got < 15)
