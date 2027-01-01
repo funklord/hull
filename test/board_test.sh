@@ -939,14 +939,14 @@ raw() {
 	cp "$2" "$root/$1.fw"
 	printf '(machine (source "image:%s.fw") (backend pc) (hostname "%s") (tuning (pc (machine mps2-an385))))\n' \
 		"$1" "$1" > "$root/$1.conf"
-	(cd "$root" && exec timeout -k 2 90 "$hull" run -f "$root/$1.conf" > "$root/$1.out" 2>&1) &
+	(cd "$root" && exec timeout -k 2 420 "$hull" run -f "$root/$1.conf" > "$root/$1.out" 2>&1) &
 	runner=$!
 	tries=0
 	until grep -q '^ready' "$root/$1.out" 2> /dev/null || [ "$tries" -ge 60 ]; do
 		tries=$((tries + 1))
 		sleep 0.5
 	done
-	said=$(timeout 60 python3 -I - "$hull" "$1" <<'PY'
+	said=$(timeout 400 python3 -I - "$hull" "$1" <<'PY'
 import os, subprocess, sys, time
 hull, name = sys.argv[1], sys.argv[2]
 
@@ -970,6 +970,14 @@ def drain(p, want, secs):
 		got += chunk
 	return got
 
+def told(name, got, want):
+	"""`name` clean, or altered and what came instead."""
+	if got == want:
+		print(name, "clean")
+		return
+	at = next((i for i, (a, b) in enumerate(zip(got, want)) if a != b), min(len(got), len(want)))
+	print(name, "altered: %d of %d bytes, as sent up to %d" % (len(got), len(want), at))
+
 every = bytes(range(256)) * 4
 first = console()
 time.sleep(0.5)
@@ -977,18 +985,27 @@ for at in range(0, len(every), 16):
 	first.stdin.write(every[at:at + 16])
 	first.stdin.flush()
 	time.sleep(0.01)
-print("first clean" if drain(first, len(every), 10) == every else "first altered")
+told("first", drain(first, len(every), 20), every)
 burst = os.urandom(8192)
 first.stdin.write(burst)
 first.stdin.flush()
-print("burst clean" if drain(first, len(burst), 20) == burst else "burst altered")
+# This UART holds one byte, so qemu turns its loop for each: some 8000 a
+# second come as a rule, 30 on a loaded host at its worst, all of them
+# right (2027-01-01). So for as long as more comes, not for so long.
+got = b""
+while len(got) < len(burst):
+	more = drain(first, min(256, len(burst) - len(got)), 20)
+	if not more:
+		break
+	got += more
+told("burst", got, burst)
 first.kill()
 first.wait()
 second = console("2")
 print("held" if drain(second, 18, 5) == b"uart1 says hello\r\n" else "not held")
 second.stdin.write(bytes(range(256)))
 second.stdin.flush()
-print("second clean" if drain(second, 256, 10) == bytes(range(256)) else "second altered")
+told("second", drain(second, 256, 20), bytes(range(256)))
 second.kill()
 second.wait()
 third = subprocess.run([hull, "exec", name, "--", "console", "3"], capture_output=True,
