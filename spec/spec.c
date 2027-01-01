@@ -832,7 +832,7 @@ static const char *const pc_machine_values[] = {
 	"ttgo-lora32", "m5stack-core", "esp32s3", "esp32-s3-devkitc-1",
 	"heltec-wifi-lora-32-v3", "xiao-esp32s3", "lilygo-t-display-s3", "lilygo-t3-s3", "esp32c3",
 	"esp32-c3-devkitm-1", "xiao-esp32c3", "esp32c5", "esp32c6", "esp32-c6-devkitc-1",
-	"xiao-esp32c6", "esp32c61", "esp32h2", "esp32-h2-devkitm-1", "esp32p4",
+	"xiao-esp32c6", "waveshare-esp32c6-lcd-1-3", "esp32c61", "esp32h2", "esp32-h2-devkitm-1", "esp32p4",
 	"esp8266", "esp-01", "nodemcu-v2", "d1-mini",
 	"esp32-p4-function-ev-board", NULL
 };
@@ -928,37 +928,15 @@ static const key i2c_keys[] = {
 };
 static const schema i2c = TABLE(i2c_keys);
 
-/* What is on a board's SPI: its bus as the chip's maker numbers it, and the
- * pin that selects it. */
-static const char *const spi_values[] = { "as5047p", NULL };
+/* What is on a board's SPI: its bus as the chip's maker numbers it, the pin
+ * that selects it, by the chip's number or its port, and a display's own: the
+ * pins it is wired to, its glass, and how far the board is turned clockwise
+ * by who looks at it. */
+static const char *const spi_values[] = { "as5047p", "st7789", "ili9341", NULL };
 static const char *const spi_bus_values[] = { "spi1", "spi2", "spi3", NULL };
+static const char *const spi_turn_values[] = { "0", "90", "180", "270", NULL };
 
-static const char *port_pin(const uint8_t *text, uint32_t length)
-{
-	unsigned pin = 0u;
-	int      good = length >= 3u && length <= 4u && text[0] == 'P' && text[1] >= 'A' && text[1] <= 'H' &&
-	                !(length == 4u && text[2] == '0');
-
-	for (uint32_t i = 2u; good && i < length; i++) {
-		good = text[i] >= '0' && text[i] <= '9';
-		pin = pin * 10u + (unsigned)(text[i] - '0');
-	}
-	return good && pin < 16u ? NULL : "must be a pin, PA0 to PH15";
-}
-
-static const key spi_keys[] = {
-	{ .name = "type",   .type = CHOICE, .required = 1, .choices = spi_values },
-	{ .name = "bus",    .type = CHOICE, .required = 1, .choices = spi_bus_values },
-	{ .name = "select", .type = SYMBOL, .required = 1, .value = port_pin },
-	{ .name = "name",   .type = SYMBOL, .value = identifier },
-};
-static const schema spi = TABLE(spi_keys);
-
-/* Thermometers on a board's 1-Wire lines: the pin each is on, by the chip's
- * number or its port, and the part's number where it is to have one given. */
-static const char *const onewire_values[] = { "ds18b20", "ds1822", "ds18s20", NULL };
-
-static const char *onewire_pin(const uint8_t *text, uint32_t length)
+static const char *board_pin(const uint8_t *text, uint32_t length)
 {
 	const int port = length >= 2u && text[0] == 'P' && text[1] >= 'A' && text[1] <= 'L';
 	uint32_t  digits = length - (port ? 2u : 0u);
@@ -968,6 +946,25 @@ static const char *onewire_pin(const uint8_t *text, uint32_t length)
 		good = text[i] >= '0' && text[i] <= '9';
 	return good ? NULL : "must be a pin: a number, or a port's as PB12";
 }
+
+static const key spi_keys[] = {
+	{ .name = "type",     .type = CHOICE, .required = 1, .choices = spi_values },
+	{ .name = "bus",      .type = CHOICE, .required = 1, .choices = spi_bus_values },
+	{ .name = "select",   .type = SYMBOL, .required = 1, .value = board_pin },
+	{ .name = "name",     .type = SYMBOL, .value = identifier },
+	{ .name = "dc",       .type = SYMBOL, .value = board_pin },
+	{ .name = "reset",    .type = SYMBOL, .value = board_pin },
+	{ .name = "light",    .type = SYMBOL, .value = board_pin },
+	{ .name = "width",    .type = COUNT },
+	{ .name = "height",   .type = COUNT },
+	{ .name = "turn",     .type = CHOICE, .choices = spi_turn_values },
+	{ .name = "inverted", .type = BOOLEAN },
+};
+static const schema spi = TABLE(spi_keys);
+
+/* Thermometers on a board's 1-Wire lines: the pin each is on, by the chip's
+ * number or its port, and the part's number where it is to have one given. */
+static const char *const onewire_values[] = { "ds18b20", "ds1822", "ds18s20", NULL };
 
 static const char *onewire_address(const uint8_t *text, uint32_t length)
 {
@@ -980,7 +977,7 @@ static const char *onewire_address(const uint8_t *text, uint32_t length)
 
 static const key onewire_keys[] = {
 	{ .name = "type",    .type = CHOICE, .required = 1, .choices = onewire_values },
-	{ .name = "pin",     .type = SYMBOL, .required = 1, .value = onewire_pin },
+	{ .name = "pin",     .type = SYMBOL, .required = 1, .value = board_pin },
 	{ .name = "address", .type = STRING, .value = onewire_address },
 	{ .name = "name",    .type = SYMBOL, .value = identifier },
 };

@@ -14,6 +14,7 @@
 #include <QProcess>
 #include <QPushButton>
 #include <QSignalBlocker>
+#include <QTemporaryDir>
 #include <QTimer>
 #include <QTreeWidget>
 #include <QVBoxLayout>
@@ -206,6 +207,23 @@ void parts_dialog::reload_chosen()
 
 					box->setValue(values[i].first);
 				}
+	}
+	/* A colour display on SPI, seen as the board is held: a PNG of hull's. */
+	if (chosen->text(1) == QLatin1String("st7789") || chosen->text(1) == QLatin1String("ili9341")) {
+		QTemporaryDir place;
+		QProcess      take;
+		const QString file = place.filePath(QStringLiteral("screen.png"));
+
+		said->setText(out.trimmed().replace(QLatin1Char('\n'), QLatin1String(", ")));
+		take.setStandardInputFile(QProcess::nullDevice());
+		take.start(hull, { QStringLiteral("screenshot"), id, file });
+		if (take.waitForFinished(10000) && take.exitStatus() == QProcess::NormalExit && take.exitCode() == 0) {
+			picture->setPixmap(QPixmap(file));
+		} else {
+			picture->clear();
+			said->setText(QString::fromUtf8(take.readAllStandardError()).trimmed());
+		}
+		return;
 	}
 	/* A display, which said its picture in half blocks: its pixels. */
 	if (!shows || !ask(bus, { name, QStringLiteral("picture") }, &out, &error)) {

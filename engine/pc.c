@@ -141,6 +141,22 @@ typedef struct i2c_part {
 	int                    spi;
 } i2c_part;
 
+/* A colour display on an ESP's SPI: qemu's spi-panel, of engine/esp-lora.patch. */
+typedef struct panel {
+	char kind[12];          /* st7789 or ili9341, or empty for none */
+	char name[32];
+	char select[4];
+	char dc[4];
+	char reset[4];          /* empty where it is wired to none */
+	char light[4];
+	int  spi;               /* 2 or 3 */
+	long width;
+	long height;
+	int  turn;
+	int  own;               /* the board's, which one the file gives takes the place of */
+	int  inverted;          /* its glass shows a colour right when the chip inverts it */
+} panel;
+
 /* A thermometer on a 1-Wire line of a board's. */
 #define ONEWIRE_MAX 16u
 typedef struct onewire_part {
@@ -236,6 +252,7 @@ struct hull_machine {
 	unsigned        i2c_count;
 	onewire_part    onewire[ONEWIRE_MAX];   /* and on its 1-Wire lines */
 	unsigned        onewire_count;
+	panel           panel;          /* (tuning (pc (spi (device (type st7789) ...)))), or the board's own */
 	long            power_cut;      /* (power_cut N): the flash operation the power goes in, or 0 */
 	char            flash_faults[1100];  /* (flash ...) and (nand ...), as the machine's flash-faults, or "" */
 	int             nand;           /* (nand ...): a W25N01GV on an ESP32's SPI2 */
@@ -352,6 +369,8 @@ typedef struct board {
 	{ name, "qemu-system-xtensa", ESP_LOAD, chip, flash, 0u, "open_eth" }
 #define ESP_RV(name, chip, flash, boot) \
 	{ name, "qemu-system-riscv32", ESP_LOAD, chip, flash, boot, "open_eth" }
+/* Waveshare's ESP32-C6-LCD-1.3: an ST7789 with a glass of 240 by 240. */
+#define WAVESHARE_LCD "waveshare-esp32c6-lcd-1-3"
 
 /* The chip before them, on hull's build of the same qemu alone; its WiFi is
  * its one way to a network. */
@@ -383,8 +402,8 @@ static const board boards[] = {
 	 * parts share, at the 11.0592 MHz crystal a UART's rates divide. */
 	{ "at89c51ed2",           "ucsim_51",        "-g", NULL, 0u, 0u, NULL },
 	/* Espressif's chips, by their own names, and boards built on them,
-	 * each with the flash it ships with. qemu has none of a board's other
-	 * parts: a Heltec's OLED and LoRa radio are not there. */
+	 * each with the flash it ships with. Of a board's other parts there are a
+	 * Heltec's LoRa radio and a Waveshare's display. */
 	ESP32("esp32", "esp32", 0u),
 	ESP32("esp32-devkitc", "esp32", 4u),
 	ESP32("esp32-cam", "esp32", 4u),
@@ -405,6 +424,7 @@ static const board boards[] = {
 	ESP_RV("esp32c6", "esp32c6", 0u, 0u),
 	ESP_RV("esp32-c6-devkitc-1", "esp32c6", 8u, 0u),
 	ESP_RV("xiao-esp32c6", "esp32c6", 4u, 0u),
+	ESP_RV(WAVESHARE_LCD, "esp32c6", 4u, 0u),
 	ESP_RV("esp32c61", "esp32c61", 0u, 0u),
 	ESP_RV("esp32h2", "esp32h2", 0u, 0u),
 	ESP_RV("esp32-h2-devkitm-1", "esp32h2", 4u, 0u),
@@ -1298,6 +1318,11 @@ static int prepare_state(hull_machine *m)
 	}
 	if (m->onewire_count > 0u && esp_own_emulator(b, from, sizeof from) != 0) {
 		snprintf(m->why, sizeof m->why, "(onewire ...) needs hull's own build of qemu: "
+		         "the hull-esp-qemu package, or `make esp-qemu-lora install-esp-qemu` in hull's source\n");
+		return -1;
+	}
+	if (m->panel.kind[0] != '\0' && esp_own_emulator(b, from, sizeof from) != 0) {
+		snprintf(m->why, sizeof m->why, "a board's colour display needs hull's own build of qemu: "
 		         "the hull-esp-qemu package, or `make esp-qemu-lora install-esp-qemu` in hull's source\n");
 		return -1;
 	}
@@ -2585,15 +2610,80 @@ static const char *read_onewire(hull_machine *m, const hull_sexpr_doc *doc, cons
 
 /* (tuning (pc (spi (device ...)))): a part on an STM32L475's SPI, its select a
  * pin. */
+static void panel_device(const panel *p, char *out, size_t cap)
+{
+	snprintf(out, cap, "spi-panel,id=panel,kind=%s,spi=%d,select=%s,dc=%s%s%s%s%s,width=%ld,height=%ld,turn=%d,"
+	         "inverted=%s", p->kind, p->spi, p->select, p->dc, p->reset[0] != '\0' ? ",reset=" : "", p->reset,
+	         p->light[0] != '\0' ? ",light=" : "", p->light, p->width, p->height, p->turn, p->inverted ? "on" : "off");
+}
+
+static int has_panels(const board *b)
+{
+	return b != NULL && b->chip != NULL && (strcmp(b->chip, "esp32") == 0 || strcmp(b->chip, "esp32c3") == 0 ||
+	                                        strcmp(b->chip, "esp32c6") == 0 || strcmp(b->chip, "esp32s3") == 0);
+}
+
+/* A display's entry, `type` on `bus` selected by `select`, into `m`'s. */
+static const char *read_panel(hull_machine *m, const hull_sexpr_doc *doc, const hull_sexpr_form *item,
+                              const char *type, const char *bus, const char *select, const char *name)
+{
+	static const char *const keys[] = { "dc", "reset", "light", "width", "height", "turn", "inverted" };
+	const board             *b = board_named(m->machine_type);
+	panel                   *p = &m->panel;
+	char                    *value[sizeof keys / sizeof keys[0]];
+	const char              *wrong = NULL;
+
+	for (size_t i = 0u; i < sizeof keys / sizeof keys[0]; i++)
+		value[i] = hull_access_value(doc, item, keys[i]);
+	if (!has_panels(b))
+		wrong = "a colour display, an st7789 or ili9341, is on the SPI of a board with an ESP32, C3, C6 or S3";
+	else if (p->kind[0] != '\0' && !p->own)
+		wrong = "a board has one colour display at most";
+	else if (bus == NULL || select == NULL || value[0] == NULL)
+		wrong = "a colour display is wired to a (bus ...), a (select PIN) and a (dc PIN)";
+	else if (strcmp(bus, "spi2") != 0 && (strcmp(bus, "spi3") != 0 || b->chip[5] == 'c'))
+		wrong = "a display is on spi2, or on an ESP32's or ESP32-S3's spi3: spi1 is the flash's";
+	for (size_t i = 0u; wrong == NULL && i < 3u; i++)
+		if (value[i] != NULL && value[i][0] == 'P')
+			wrong = "an ESP's pins are numbers";
+	if (wrong == NULL && select[0] == 'P')
+		wrong = "an ESP's pins are numbers";
+	if (wrong == NULL) {
+		p->width = value[3] != NULL ? strtol(value[3], NULL, 10) : 240;
+		p->height = value[4] != NULL ? strtol(value[4], NULL, 10) : 320;
+		p->turn = value[5] != NULL ? atoi(value[5]) : 0;
+		/* An ST7789's glass is an IPS one all but always. */
+		p->inverted = value[6] != NULL ? strcmp(value[6], "true") == 0 : strcmp(type, "st7789") == 0;
+		p->spi = bus[3] - '0';
+		p->own = 0;
+		if (p->width > 240 || p->height > 320)
+			wrong = "such a display's glass is 240 wide and 320 high at most, as its chip holds it: "
+			        "(turn 90) is one seen on its side";
+		if (snprintf(p->name, sizeof p->name, "%s", name != NULL ? name : type) >= (int)sizeof p->name)
+			wrong = "a part's name is 31 letters at most";
+		snprintf(p->kind, sizeof p->kind, "%s", type);
+		snprintf(p->select, sizeof p->select, "%s", select);
+		snprintf(p->dc, sizeof p->dc, "%s", value[0]);
+		snprintf(p->reset, sizeof p->reset, "%s", value[1] != NULL ? value[1] : "");
+		snprintf(p->light, sizeof p->light, "%s", value[2] != NULL ? value[2] : "");
+	}
+	for (size_t i = 0u; i < sizeof keys / sizeof keys[0]; i++)
+		free(value[i]);
+	return wrong;
+}
+
 static const char *read_spi(hull_machine *m, const hull_sexpr_doc *doc, const hull_sexpr_form *pc)
 {
 	hull_sexpr_form entry;
 	hull_sexpr_form item;
 
+	if (m->machine_type != NULL && strcmp(m->machine_type, WAVESHARE_LCD) == 0)
+		m->panel = (panel){ .kind = "st7789", .name = "lcd", .select = "14", .dc = "15", .reset = "21", .light = "22",
+		                    .spi = 2, .width = 240, .height = 240, .own = 1, .inverted = 1 };
 	if (!hull_access_find(doc, pc, "spi", &entry))
 		return NULL;
-	if (!is_stm32l4(board_named(m->machine_type)))
-		return "(spi ...) is of a board with an STM32L475 (b-l475e-iot01a)";
+	if (!is_stm32l4(board_named(m->machine_type)) && !has_panels(board_named(m->machine_type)))
+		return "(spi ...) is of a board with an STM32L475 (b-l475e-iot01a), or an ESP32, C3, C6 or S3, for a display";
 	hull_sexpr_child(doc, &entry, &item);
 	while (hull_sexpr_next(doc, &item, &item)) {
 		char       *type = hull_access_value(doc, &item, "type");
@@ -2603,7 +2693,21 @@ static const char *read_spi(hull_machine *m, const hull_sexpr_doc *doc, const hu
 		i2c_part   *part = &m->i2c[m->i2c_count];
 		const char *wrong = NULL;
 
-		if (m->i2c_count == I2C_MAX)
+		if (type != NULL && strcmp(type, "as5047p") != 0) {
+			wrong = read_panel(m, doc, &item, type, bus, pin, name);
+			free(type);
+			free(pin);
+			free(name);
+			free(bus);
+			if (wrong != NULL)
+				return wrong;
+			continue;
+		}
+		if (!is_stm32l4(board_named(m->machine_type)))
+			wrong = "an as5047p is on the SPI of a board with an STM32L475 (b-l475e-iot01a)";
+		else if (pin != NULL && pin[0] != 'P')
+			wrong = "an STM32's pins are PA0 to PH15";
+		else if (m->i2c_count == I2C_MAX)
 			wrong = "there are too many parts on the board's buses: eight at most";
 		for (size_t i = 0u; wrong == NULL && type != NULL && i < sizeof i2c_kinds / sizeof i2c_kinds[0]; i++)
 			if (i2c_kinds[i].address == NULL && strcmp(type, i2c_kinds[i].name) == 0)
@@ -3392,6 +3496,7 @@ static void exec_board(const hull_machine *m, const board *b)
 	char  boot_rom[4400];
 	char  parts[40u + I2C_MAX * 64u];
 	char  wires[40u + ONEWIRE_MAX * 64u];
+	char  screen[200];
 	char *argv[96];   /* more than every branch below can add together */
 	int   n = 0;
 	int   machine_at = 0;     /* argv's -machine value, which a radio adds to */
@@ -3637,6 +3742,11 @@ static void exec_board(const hull_machine *m, const board *b)
 		onewire_device(m, wires, sizeof wires);
 		argv[n++] = "-device";
 		argv[n++] = wires;
+	}
+	if (m->panel.kind[0] != '\0') {
+		panel_device(&m->panel, screen, sizeof screen);
+		argv[n++] = "-device";
+		argv[n++] = screen;
 	}
 	/* An STM32F100's or L475's parts on its buses. */
 	if ((is_stm32f1(b) || is_stm32l4(b)) && m->i2c_count > 0u) {
@@ -6246,6 +6356,14 @@ static hull_status screenshot(hull_machine *m, const char *path, hull_error *err
 		escaped[at++] = *c;
 	}
 	escaped[at] = '\0';
+	if (m->panel.kind[0] != '\0') {
+		snprintf(command, sizeof command, "{\"execute\":\"qom-set\",\"arguments\":{\"path\":"
+		         "\"/machine/peripheral/panel\",\"property\":\"picture\",\"value\":\"%s\"}}\n", escaped);
+		return ask_monitor(m, command, error);
+	}
+	if (board_named(m->machine_type) != NULL)
+		return fail(error, HULL_ERR_UNSUPPORTED, "this board has no colour display: (tuning (pc (spi (device (type "
+		            "st7789) ...)))) gives an ESP32, C3, C6 or S3 one; `i2c NAME` shows an SSD1306's");
 	snprintf(command, sizeof command, "{\"execute\":\"screendump\",\"arguments\":"
 	         "{\"filename\":\"%s\",\"format\":\"png\"}}\n", escaped);
 	return ask_monitor(m, command, error);
@@ -6800,6 +6918,25 @@ static hull_status onewire_command(hull_machine *m, char *const *words, char *sa
 	return (wrong = qmp(m, command)) == NULL ? HULL_OK : fail(error, HULL_ERR_RUNTIME, wrong);
 }
 
+static int read_property(hull_machine *m, const char *path, const char *property, char *said, size_t cap);
+
+/* `spi NAME` of the colour display: its glass as it is seen, whether its chip
+ * shows anything, and its backlight. What it shows is `hull screenshot`'s. */
+static hull_status panel_command(hull_machine *m, char *said, size_t cap, hull_error *error)
+{
+	char        value[64];
+	char        state[16];
+	unsigned    width;
+	unsigned    height;
+	unsigned    light;
+
+	if (!read_property(m, "/machine/peripheral/panel", "shows", value, sizeof value) ||
+	    sscanf(value, "%u %u %15s %u", &width, &height, state, &light) != 4)
+		return fail(error, HULL_ERR_RUNTIME, "the display could not be read");
+	snprintf(said, cap, "glass %u %u\ndisplay %s\nbacklight %u %%\n", width, height, state, light);
+	return HULL_OK;
+}
+
 /* `i2c`: the parts, a line each; `i2c NAME`, what one is at, or shows;
  * `i2c NAME WHAT VALUE`, the world a sensor measures changed. */
 static hull_status i2c_command(hull_machine *m, int spi, char *const *words, char *said, size_t cap,
@@ -6811,6 +6948,16 @@ static hull_status i2c_command(hull_machine *m, int spi, char *const *words, cha
 
 	for (unsigned i = 0u; i < m->i2c_count; i++)
 		count += m->i2c[i].spi == spi;
+	if (spi && m->panel.kind[0] != '\0') {
+		if (words[0] == NULL) {
+			snprintf(said, cap, "%s %s %s\n", m->panel.name, m->panel.kind, m->panel.select);
+			return HULL_OK;
+		}
+		if (strcmp(words[0], m->panel.name) == 0 && words[1] == NULL)
+			return panel_command(m, said, cap, error);
+		return fail(error, HULL_ERR_RUNTIME, "`spi` and `spi NAME` say how a board's display is; `hull screenshot ID "
+		            "FILE` writes what it shows");
+	}
 	if (count == 0u)
 		return fail(error, HULL_ERR_UNSUPPORTED, spi ? "this machine has nothing on an SPI bus: (tuning (pc "
 		            "(spi (device (type as5047p) (bus spi1) (select PA4))))) puts a part on a board's" :
@@ -8537,8 +8684,9 @@ static hull_cap_entry entries[] = {
 	  "STM32L475's I2C1 to I2C3, by their datasheets' registers; their readings are set by `hull exec ID -- i2c`, "
 	  "and the EEPROM begins erased each run", NULL },
 	{ "pc.spi",         HULL_SUP_EMULATED,
-	  "a magnet's angle sensor on an STM32L475's SPI1 to SPI3, selected by a pin, by its datasheet's frames; its "
-	  "angle and speed are set by `hull exec ID -- spi`", NULL },
+	  "a magnet's angle sensor on an STM32L475's SPI1 to SPI3, by its datasheet's frames, its angle and speed set by "
+	  "`hull exec ID -- spi`; and a colour display on an ESP32's, C3's, C6's or S3's, an ST7789 or ILI9341, written by "
+	  "its commands and seen by `hull screenshot`: it is not read, and has no partial or idle mode", NULL },
 	{ "pc.onewire",     HULL_SUP_EMULATED,
 	  "thermometers, DS18B20, DS1822 and DS18S20, on any pin of an ESP32, C3, C6, S3, ESP8266, STM32L475 or Arduino, "
 	  "the line pulled up, by their datasheets' slots and commands, each with a supply of its own; `hull exec ID -- "
@@ -8660,6 +8808,7 @@ static hull_cap_entry entries[] = {
 	{ "pc.machine.esp32c6", HULL_SUP_NATIVE, ESP_NOTE, NULL },
 	{ "pc.machine.esp32-c6-devkitc-1", HULL_SUP_NATIVE, ESP_NOTE, NULL },
 	{ "pc.machine.xiao-esp32c6", HULL_SUP_NATIVE, ESP_NOTE, NULL },
+	{ "pc.machine." WAVESHARE_LCD, HULL_SUP_NATIVE, ESP_NOTE, NULL },
 	{ "pc.machine.esp32c61", HULL_SUP_NATIVE, ESP_NOTE, NULL },
 	{ "pc.machine.esp32h2", HULL_SUP_NATIVE, ESP_NOTE, NULL },
 	{ "pc.machine.esp32-h2-devkitm-1", HULL_SUP_NATIVE, ESP_NOTE, NULL },

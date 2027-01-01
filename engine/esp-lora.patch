@@ -9356,19 +9356,507 @@ index 9fd0b5a..5219b1c 100644
    'null-machine.c',
    'numa.c',
 diff --git a/hw/display/meson.build b/hw/display/meson.build
-index 36a9ace..23fae23 100644
+index 36a9ace..3ce975f 100644
 --- a/hw/display/meson.build
 +++ b/hw/display/meson.build
-@@ -13,6 +13,9 @@ system_ss.add(when: 'CONFIG_JAZZ_LED', if_true: files('jazz_led.c'))
+@@ -13,6 +13,12 @@ system_ss.add(when: 'CONFIG_JAZZ_LED', if_true: files('jazz_led.c'))
  system_ss.add(when: 'CONFIG_PL110', if_true: files('pl110.c'))
  system_ss.add(when: 'CONFIG_SII9022', if_true: files('sii9022.c'))
  system_ss.add(when: 'CONFIG_SSD0303', if_true: files('ssd0303.c'))
 +system_ss.add(when: 'CONFIG_XTENSA_ESP32', if_true: files('ssd1306.c'))
 +system_ss.add(when: 'CONFIG_RISCV_ESP32C3', if_true: files('ssd1306.c'))
 +system_ss.add(when: 'CONFIG_STM32F100_SOC', if_true: files('ssd1306.c'))
++system_ss.add(when: 'CONFIG_XTENSA_ESP32', if_true: [files('spi_panel.c'), zlib])
++system_ss.add(when: 'CONFIG_XTENSA_ESP32S3', if_true: [files('spi_panel.c'), zlib])
++system_ss.add(when: 'CONFIG_RISCV_ESP32C3', if_true: [files('spi_panel.c'), zlib])
  system_ss.add(when: 'CONFIG_SSD0323', if_true: files('ssd0323.c'))
  system_ss.add(when: 'CONFIG_XEN_BUS', if_true: files('xenfb.c'))
  
+diff --git a/hw/display/spi_panel.c b/hw/display/spi_panel.c
+new file mode 100644
+index 0000000..c3e2bb8
+--- /dev/null
++++ b/hw/display/spi_panel.c
+@@ -0,0 +1,479 @@
++/*
++ * spi_panel.c -- a colour panel on an ESP's SPI, an ST7789 or an ILI9341 by
++ * their datasheets: 240 by 320 pixels of memory written through a window, the
++ * memory's two directions and its turning by MADCTL, 12, 16 and 18 bits a
++ * pixel, inversion, scrolling, sleep, and D/C, RESX and the backlight on pins
++ * of the chip's.
++ *
++ * `-device spi-panel,id=lcd,kind=st7789,spi=2,select=14,dc=15,reset=21,light=22,
++ * width=240,height=240`: `spi` the controller, the pins the GPIO's numbers.
++ * The glass is the part of the memory that is seen, `column` and `row` its
++ * first, or as the makers have them: a 240 by 240 one at the memory's first
++ * row, one of any other size in its middle. `turn` is how far the board is
++ * turned clockwise by who looks at it. `inverted` is a glass that shows a
++ * colour right when the chip inverts it, as the IPS ones of an ST7789's are.
++ *
++ * Its property `picture`, written, is a file the picture goes to as a PNG, as
++ * it is seen: black asleep, off, or with no backlight. `shows` is its width
++ * and height, `on`, `off` or `asleep`, and the backlight in per cent.
++ *
++ * Not modelled: reading it, the partial and idle modes, TE, and what the
++ * voltages and the gamma curves do to a colour.
++ */
++
++#include "qemu/osdep.h"
++#include <zlib.h>
++#include "qemu/log.h"
++#include "qemu/module.h"
++#include "qemu/timer.h"
++#include "qapi/error.h"
++#include "hw/boards.h"
++#include "hw/gpio/esp32_gpio.h"
++#include "hw/irq.h"
++#include "hw/qdev-properties.h"
++#include "hw/ssi/ssi.h"
++#include "qom/object.h"
++
++#define COLUMNS 240u
++#define ROWS    320u
++#define NO_PIN  0xffu
++
++#define TYPE_SPI_PANEL "spi-panel"
++OBJECT_DECLARE_SIMPLE_TYPE(SpiPanel, SPI_PANEL)
++#define TYPE_SPI_PANEL_CHIP "spi-panel-chip"
++OBJECT_DECLARE_SIMPLE_TYPE(SpiPanelChip, SPI_PANEL_CHIP)
++
++enum {
++    SWRESET = 0x01, SLPIN = 0x10, SLPOUT = 0x11, NORON = 0x13, INVOFF = 0x20, INVON = 0x21, DISPOFF = 0x28,
++    DISPON = 0x29, CASET = 0x2a, RASET = 0x2b, RAMWR = 0x2c, VSCRDEF = 0x33, MADCTL = 0x36, VSCSAD = 0x37,
++    COLMOD = 0x3a, RAMWRC = 0x3c,
++};
++enum { MY = 0x80, MX = 0x40, MV = 0x20, BGR = 0x08 };
++
++/* What is on the bus, of the SpiPanel that -device makes. */
++struct SpiPanelChip {
++    SSIPeripheral parent_obj;
++    SpiPanel *panel;
++};
++
++struct SpiPanel {
++    DeviceState parent_obj;
++    char *kind;
++    uint8_t spi, select, dc, reset, light;
++    uint32_t width, height, column, row, turn;
++    bool inverted;
++    bool bgr_glass, mirrored_glass;     /* an ILI9341's: blue first, and its first column on the right */
++    Esp32GpioState *gpio;
++
++    uint8_t command, args[6];
++    unsigned got;                       /* bytes since the command */
++    uint8_t madctl, colmod;
++    bool awake, on, inverting, held;    /* held: RESX is low */
++    int64_t woken;
++    unsigned first[2], last[2], at[2];  /* the window and where in it, by CASET and by RASET */
++    unsigned fixed, scrolled, start;    /* VSCRDEF's first two, and VSCSAD */
++    uint32_t ram[ROWS][COLUMNS];
++};
++
++static void panel_reset(SpiPanel *s, bool hard)
++{
++    s->command = 0;
++    s->got = 0;
++    s->awake = s->on = s->inverting = false;
++    s->first[0] = s->first[1] = s->at[0] = s->at[1] = 0;
++    s->last[0] = COLUMNS - 1;
++    s->last[1] = ROWS - 1;
++    s->fixed = s->start = 0;
++    s->scrolled = ROWS;
++    if (hard) {
++        s->madctl = 0;
++        s->colmod = 6;
++    }
++}
++
++/* A pixel where the window is at, and the window on by one. */
++static void panel_pixel(SpiPanel *s, uint8_t red, uint8_t green, uint8_t blue)
++{
++    unsigned column = s->madctl & MV ? s->at[1] : s->at[0];
++    unsigned row = s->madctl & MV ? s->at[0] : s->at[1];
++
++    if (column < COLUMNS && row < ROWS) {
++        column = s->madctl & MX ? COLUMNS - 1 - column : column;
++        row = s->madctl & MY ? ROWS - 1 - row : row;
++        s->ram[row][column] = !(s->madctl & BGR) == !s->bgr_glass ? red << 16 | green << 8 | blue :
++                                                                    blue << 16 | green << 8 | red;
++    }
++    if (++s->at[0] > s->last[0]) {
++        s->at[0] = s->first[0];
++        if (++s->at[1] > s->last[1]) {
++            s->at[1] = s->first[1];
++        }
++    }
++}
++
++/* Bits of a colour as eight of them, its highest again below its lowest. */
++static uint8_t whole(unsigned value, unsigned bits)
++{
++    value <<= 8 - bits;
++    return value | value >> bits | value >> 2 * bits;
++}
++
++static void panel_memory(SpiPanel *s, uint8_t byte)
++{
++    uint8_t *a = s->args;
++
++    a[s->got++] = byte;
++    switch (s->colmod & 7) {
++    case 3:
++        if (s->got == 2) {
++            panel_pixel(s, whole(a[0] >> 4, 4), whole(a[0] & 15, 4), whole(a[1] >> 4, 4));
++        } else if (s->got == 3) {
++            panel_pixel(s, whole(a[1] & 15, 4), whole(a[2] >> 4, 4), whole(a[2] & 15, 4));
++            s->got = 0;
++        }
++        break;
++    case 5:
++        if (s->got == 2) {
++            unsigned v = a[0] << 8 | a[1];
++
++            panel_pixel(s, whole(v >> 11, 5), whole(v >> 5 & 63, 6), whole(v & 31, 5));
++            s->got = 0;
++        }
++        break;
++    default:
++        if (s->got == 3) {
++            panel_pixel(s, whole(a[0] >> 2, 6), whole(a[1] >> 2, 6), whole(a[2] >> 2, 6));
++            s->got = 0;
++        }
++        break;
++    }
++}
++
++static void panel_command(SpiPanel *s, uint8_t command)
++{
++    const int64_t now = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
++
++    if (s->woken && now - s->woken < 5 * SCALE_MS) {
++        qemu_log_mask(LOG_GUEST_ERROR, "%s: command 0x%02x %" PRId64 " us after it was woken or reset, which takes "
++                      "5 ms\n", s->kind, command, (now - s->woken) / SCALE_US);
++    }
++    s->woken = 0;
++    s->command = command;
++    s->got = 0;
++    switch (command) {
++    case SWRESET:
++        panel_reset(s, false);
++        s->woken = now;
++        break;
++    case SLPIN:
++        s->awake = false;
++        s->woken = now;
++        break;
++    case SLPOUT:
++        s->awake = true;
++        s->woken = now;
++        break;
++    case NORON:
++        s->scrolled = ROWS;
++        s->fixed = s->start = 0;
++        break;
++    case INVOFF:
++    case INVON:
++        s->inverting = command == INVON;
++        break;
++    case DISPOFF:
++    case DISPON:
++        s->on = command == DISPON;
++        break;
++    case RAMWR:
++        s->at[0] = s->first[0];
++        s->at[1] = s->first[1];
++        break;
++    }
++}
++
++static void panel_data(SpiPanel *s, uint8_t byte)
++{
++    if (s->command == RAMWR || s->command == RAMWRC) {
++        panel_memory(s, byte);
++        return;
++    }
++    if (s->got == sizeof s->args) {
++        return;                         /* the glass's voltages and curves */
++    }
++    s->args[s->got++] = byte;
++    switch (s->command) {
++    case CASET:
++    case RASET:
++        if (s->got == 4) {
++            const unsigned way = s->command == RASET;
++
++            s->first[way] = s->at[way] = s->args[0] << 8 | s->args[1];
++            s->last[way] = s->args[2] << 8 | s->args[3];
++            if (s->last[way] < s->first[way]) {
++                qemu_log_mask(LOG_GUEST_ERROR, "%s: a window from %u to %u\n", s->kind, s->first[way], s->last[way]);
++                s->last[way] = s->first[way];
++            }
++        }
++        break;
++    case MADCTL:
++        s->madctl = byte;
++        break;
++    case COLMOD:
++        s->colmod = byte;
++        break;
++    case VSCRDEF:
++        if (s->got == 6) {
++            s->fixed = s->args[0] << 8 | s->args[1];
++            s->scrolled = s->args[2] << 8 | s->args[3];
++            if (s->fixed + s->scrolled + (s->args[4] << 8 | s->args[5]) != ROWS) {
++                qemu_log_mask(LOG_GUEST_ERROR, "%s: scrolling areas that are not %u rows together\n", s->kind, ROWS);
++                s->fixed = 0;
++                s->scrolled = ROWS;
++            }
++        }
++        break;
++    case VSCSAD:
++        if (s->got == 2) {
++            s->start = s->args[0] << 8 | s->args[1];
++        }
++        break;
++    }
++}
++
++/* A byte on the bus. The select pin is the firmware's own, or a pin it gave
++ * the controller for its CS, which is then low for every byte there is. */
++static uint32_t panel_transfer(SSIPeripheral *dev, uint32_t value)
++{
++    SpiPanel *s = SPI_PANEL_CHIP(dev)->panel;
++
++    if (esp32_gpio_by_firmware(s->gpio, s->select) && esp32_gpio_level(s->gpio, s->select)) {
++        return 0;
++    }
++    if (s->held) {
++        qemu_log_mask(LOG_GUEST_ERROR, "%s: a byte while it is held in reset\n", s->kind);
++    } else if (esp32_gpio_level(s->gpio, s->dc)) {
++        panel_data(s, value);
++    } else {
++        panel_command(s, value);
++    }
++    return 0;
++}
++
++static void panel_resx(void *opaque, int n, int level)
++{
++    SpiPanel *s = opaque;
++
++    if (!level != s->held) {
++        s->held = !level;
++        panel_reset(s, true);
++        s->woken = level ? qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) : 0;
++    }
++}
++
++static unsigned panel_light(SpiPanel *s)
++{
++    return s->light == NO_PIN ? 100 : esp32_gpio_duty(s->gpio, s->light);
++}
++
++/* The pixel the glass has at `x`, `y` of it, as the makers hold it. */
++static uint32_t panel_glass(SpiPanel *s, unsigned x, unsigned y)
++{
++    unsigned row = s->row + y;
++    unsigned column = s->column + (s->mirrored_glass ? s->width - 1 - x : x);
++
++    if (row >= s->fixed && row < s->fixed + s->scrolled) {
++        row = s->fixed + (row - s->fixed + (s->start >= s->fixed ? s->start - s->fixed : 0)) % s->scrolled;
++    }
++    return s->inverting == s->inverted ? s->ram[row][column] : s->ram[row][column] ^ 0xffffff;
++}
++
++static void png_chunk(FILE *f, const char *name, const uint8_t *data, size_t length)
++{
++    uint8_t word[4];
++    uint32_t sum = crc32(crc32(0, (const uint8_t *)name, 4), data, length);
++
++    stl_be_p(word, length);
++    fwrite(word, 1, 4, f);
++    fwrite(name, 1, 4, f);
++    fwrite(data, 1, length, f);
++    stl_be_p(word, sum);
++    fwrite(word, 1, 4, f);
++}
++
++static void panel_save(Object *obj, const char *path, Error **errp)
++{
++    SpiPanel *s = SPI_PANEL(obj);
++    const bool across = s->turn % 180 != 0, lit = s->awake && s->on && panel_light(s) > 0;
++    const unsigned width = across ? s->height : s->width, height = across ? s->width : s->height;
++    const size_t line = 1 + 3 * (size_t)width;
++    g_autofree uint8_t *rows = g_malloc0(line * height);
++    uLongf size = compressBound(line * height);
++    g_autofree uint8_t *packed = g_malloc(size);
++    uint8_t head[13] = { [8] = 8, [9] = 2 };        /* eight bits each of red, green and blue */
++    FILE *f;
++
++    for (unsigned y = 0; lit && y < height; y++) {
++        for (unsigned x = 0; x < width; x++) {
++            const uint32_t v = s->turn == 0 ? panel_glass(s, x, y) :
++                               s->turn == 90 ? panel_glass(s, y, s->height - 1 - x) :
++                               s->turn == 180 ? panel_glass(s, s->width - 1 - x, s->height - 1 - y) :
++                                                panel_glass(s, s->width - 1 - y, x);
++
++            stl_be_p(head, v << 8);
++            memcpy(rows + y * line + 1 + 3 * x, head, 3);
++        }
++    }
++    stl_be_p(head, width);
++    stl_be_p(head + 4, height);
++    f = fopen(path, "wb");
++    if (!f) {
++        error_setg_errno(errp, errno, "%s", path);
++        return;
++    }
++    compress2(packed, &size, rows, line * height, 1);
++    fwrite("\x89PNG\r\n\x1a\n", 1, 8, f);
++    png_chunk(f, "IHDR", head, sizeof head);
++    png_chunk(f, "IDAT", packed, size);
++    png_chunk(f, "IEND", head, 0);
++    if (ferror(f) | fclose(f)) {
++        error_setg(errp, "%s could not be written whole", path);
++    }
++}
++
++static char *panel_shows(Object *obj, Error **errp)
++{
++    SpiPanel *s = SPI_PANEL(obj);
++    const bool across = s->turn % 180 != 0;
++
++    return g_strdup_printf("%u %u %s %u", across ? s->height : s->width, across ? s->width : s->height,
++                           !s->awake ? "asleep" : s->on ? "on" : "off", panel_light(s));
++}
++
++/* The chip's pins, and the controller `spi` names: spi2 or spi3, gpspi2 or
++ * gpspi3 on an S3. */
++struct panel_wanted {
++    char name[2][10];
++    DeviceState *controller;
++    Esp32GpioState *gpio;
++};
++
++static int panel_find(Object *child, void *opaque)
++{
++    struct panel_wanted *wanted = opaque;
++    const char *name = object_get_canonical_path_component(child);
++
++    if (object_dynamic_cast(child, TYPE_ESP32_GPIO)) {
++        wanted->gpio = ESP32_GPIO(child);
++    } else if (name && (strcmp(name, wanted->name[0]) == 0 || strcmp(name, wanted->name[1]) == 0) &&
++               object_dynamic_cast(child, TYPE_DEVICE) && qdev_get_child_bus(DEVICE(child), "spi")) {
++        wanted->controller = DEVICE(child);
++    }
++    return 0;
++}
++
++static void panel_realize(DeviceState *dev, Error **errp)
++{
++    SpiPanel *s = SPI_PANEL(dev);
++    struct panel_wanted wanted = { 0 };
++    DeviceState *chip;
++
++    snprintf(wanted.name[0], sizeof wanted.name[0], "spi%u", s->spi);
++    snprintf(wanted.name[1], sizeof wanted.name[1], "gpspi%u", s->spi);
++    object_child_foreach_recursive(qdev_get_machine(), panel_find, &wanted);
++    if (!wanted.controller || !wanted.gpio) {
++        error_setg(errp, "spi-panel: this machine has no spi%u of an ESP's", s->spi);
++        return;
++    }
++    s->gpio = wanted.gpio;
++    if (!s->kind || (strcmp(s->kind, "st7789") != 0 && strcmp(s->kind, "ili9341") != 0)) {
++        error_setg(errp, "spi-panel: kind is st7789 or ili9341");
++        return;
++    }
++    s->bgr_glass = s->mirrored_glass = strcmp(s->kind, "ili9341") == 0;
++    if (s->select >= s->gpio->pins || s->dc >= s->gpio->pins ||
++        (s->reset != NO_PIN && s->reset >= s->gpio->pins) || (s->light != NO_PIN && s->light >= s->gpio->pins)) {
++        error_setg(errp, "spi-panel: select, dc, reset and light are pins, 0 to %u", s->gpio->pins - 1);
++        return;
++    }
++    if (s->column == UINT32_MAX) {
++        s->column = (COLUMNS - MIN(s->width, COLUMNS)) / 2;
++    }
++    if (s->row == UINT32_MAX) {
++        s->row = s->width == 240 && s->height == 240 ? 0 : (ROWS - MIN(s->height, ROWS)) / 2;
++    }
++    if (s->width == 0 || s->height == 0 || s->column > COLUMNS || s->row > ROWS ||
++        s->width > COLUMNS - s->column || s->height > ROWS - s->row || s->turn % 90 != 0 || s->turn > 270) {
++        error_setg(errp, "spi-panel: a glass is of 240 by 320 at most, turned 0, 90, 180 or 270");
++        return;
++    }
++    panel_reset(s, true);
++    chip = qdev_new(TYPE_SPI_PANEL_CHIP);
++    SPI_PANEL_CHIP(chip)->panel = s;
++    object_property_add_child(OBJECT(s), "chip", OBJECT(chip));
++    if (!qdev_realize_and_unref(chip, qdev_get_child_bus(wanted.controller, "spi"), errp)) {
++        return;
++    }
++    if (s->reset != NO_PIN) {
++        qdev_connect_gpio_out_named(DEVICE(s->gpio), "out", s->reset, qemu_allocate_irq(panel_resx, s, 0));
++    }
++}
++
++static Property panel_properties[] = {
++    DEFINE_PROP_STRING("kind", SpiPanel, kind),
++    DEFINE_PROP_UINT8("spi", SpiPanel, spi, 2),
++    DEFINE_PROP_UINT8("select", SpiPanel, select, NO_PIN),
++    DEFINE_PROP_UINT8("dc", SpiPanel, dc, NO_PIN),
++    DEFINE_PROP_UINT8("reset", SpiPanel, reset, NO_PIN),
++    DEFINE_PROP_UINT8("light", SpiPanel, light, NO_PIN),
++    DEFINE_PROP_UINT32("width", SpiPanel, width, COLUMNS),
++    DEFINE_PROP_UINT32("height", SpiPanel, height, ROWS),
++    DEFINE_PROP_UINT32("column", SpiPanel, column, UINT32_MAX),
++    DEFINE_PROP_UINT32("row", SpiPanel, row, UINT32_MAX),
++    DEFINE_PROP_UINT32("turn", SpiPanel, turn, 0),
++    DEFINE_PROP_BOOL("inverted", SpiPanel, inverted, false),
++    DEFINE_PROP_END_OF_LIST(),
++};
++
++static void panel_class_init(ObjectClass *klass, void *data)
++{
++    DeviceClass *dc = DEVICE_CLASS(klass);
++
++    dc->realize = panel_realize;
++    dc->desc = "An ST7789 or ILI9341 colour panel on an ESP's SPI";
++    dc->user_creatable = true;
++    device_class_set_props(dc, panel_properties);
++    object_class_property_add_str(klass, "picture", NULL, panel_save);
++    object_class_property_add_str(klass, "shows", panel_shows, NULL);
++}
++
++static void panel_chip_realize(SSIPeripheral *dev, Error **errp)
++{
++}
++
++static void panel_chip_class_init(ObjectClass *klass, void *data)
++{
++    SSIPeripheralClass *k = SSI_PERIPHERAL_CLASS(klass);
++
++    k->realize = panel_chip_realize;
++    k->transfer = panel_transfer;
++    k->cs_polarity = SSI_CS_NONE;       /* it looks at its pin itself */
++    DEVICE_CLASS(klass)->user_creatable = false;
++}
++
++static const TypeInfo panel_types[] = {
++    {
++        .name = TYPE_SPI_PANEL,
++        .parent = TYPE_DEVICE,
++        .instance_size = sizeof(SpiPanel),
++        .class_init = panel_class_init,
++    },
++    {
++        .name = TYPE_SPI_PANEL_CHIP,
++        .parent = TYPE_SSI_PERIPHERAL,
++        .instance_size = sizeof(SpiPanelChip),
++        .class_init = panel_chip_class_init,
++    },
++};
++
++DEFINE_TYPES(panel_types)
 diff --git a/hw/display/ssd1306.c b/hw/display/ssd1306.c
 new file mode 100644
 index 0000000..812496c
@@ -9955,7 +10443,7 @@ index 5b778dd..f2abe79 100644
          case GDMA_SUC_EOF_DESC_REG:     return s->suc_eof_desc_addr;
          case GDMA_ERR_EOF_DESC_REG:     return s->err_eof_desc_addr;
 diff --git a/hw/gpio/esp32_gpio.c b/hw/gpio/esp32_gpio.c
-index 5e25782..d659337 100644
+index 5e25782..f0593f8 100644
 --- a/hw/gpio/esp32_gpio.c
 +++ b/hw/gpio/esp32_gpio.c
 @@ -11,6 +11,8 @@
@@ -9967,7 +10455,7 @@ index 5e25782..d659337 100644
  #include "qapi/error.h"
  #include "hw/hw.h"
  #include "hw/sysbus.h"
-@@ -19,26 +21,398 @@
+@@ -19,26 +21,421 @@
  #include "hw/qdev-properties.h"
  #include "hw/gpio/esp32_gpio.h"
  
@@ -10074,10 +10562,11 @@ index 5e25782..d659337 100644
 +        r = esp32_gpio_levels(s);
 +    } else {
 +        return 0;
-+    }
+     }
 +    return (uint32_t)(r >> 32 * bank);
 +}
-+
+ 
+-    return r;
 +/* A pin's output level, where it is an output, to its "out" line; a pin
 + * that is no output is left high, as its pull-up would leave it. */
 +static void esp32_gpio_update_out(Esp32GpioState *s)
@@ -10237,8 +10726,23 @@ index 5e25782..d659337 100644
 +            pins |= 1ull << pin;
 +            *inverted |= (uint64_t)((s->out_sel[pin] >> s->out_sel_bits) & 1) << pin;
 +        }
-     }
++    }
 +    return pins;
++}
++
++/* What the peripheral whose signal a pin puts out says of it, or NULL. */
++static char *esp32_gpio_said(Esp32GpioState *s, unsigned pin)
++{
++    int signal = esp32_gpio_signal(s, pin);
++
++    for (unsigned i = 0; signal >= 0 && i < ARRAY_SIZE(s->signals); i++) {
++        unsigned n = (unsigned)signal - s->signals[i].first;
++
++        if ((unsigned)signal >= s->signals[i].first && n < s->signals[i].count) {
++            return s->signals[i].said(s->signals[i].opaque, n, (s->out_sel[pin] >> s->out_sel_bits) & 1);
++        }
++    }
++    return NULL;
 +}
 +
 +/* What every pin is at, "0=1 5=pwm:1000.000:50.000": a level, or what the
@@ -10248,23 +10752,30 @@ index 5e25782..d659337 100644
 +    Esp32GpioState *s = ESP32_GPIO(obj);
 +    GString *text = g_string_new(NULL);
 +    uint64_t levels = esp32_gpio_levels(s);
- 
--    return r;
++
 +    for (unsigned pin = 0; pin < s->pins; pin++) {
-+        int signal = esp32_gpio_signal(s, pin);
-+        g_autofree char *said = NULL;
++        g_autofree char *said = esp32_gpio_said(s, pin);
 +
-+        for (unsigned i = 0; signal >= 0 && i < ARRAY_SIZE(s->signals); i++) {
-+            unsigned n = (unsigned)signal - s->signals[i].first;
-+
-+            if ((unsigned)signal >= s->signals[i].first && n < s->signals[i].count) {
-+                said = s->signals[i].said(s->signals[i].opaque, n, (s->out_sel[pin] >> s->out_sel_bits) & 1);
-+            }
-+        }
 +        g_string_append_printf(text, "%s%u=%s", pin ? " " : "", pin,
 +                               said ? said : (levels >> pin) & 1 ? "1" : "0");
 +    }
 +    return g_string_free(text, false);
++}
++
++bool esp32_gpio_by_firmware(Esp32GpioState *s, unsigned pin)
++{
++    return ((s->gpio_enable >> pin) & 1) && esp32_gpio_signal(s, pin) < 0;
++}
++
++unsigned esp32_gpio_duty(Esp32GpioState *s, unsigned pin)
++{
++    g_autofree char *said = esp32_gpio_said(s, pin);
++    double hertz, duty;
++
++    if (said && sscanf(said, "pwm:%lf:%lf", &hertz, &duty) == 2) {
++        return duty > 0 && duty < 1 ? 1 : (unsigned)(duty + 0.5);
++    }
++    return (said ? said[0] == '1' : esp32_gpio_level(s, pin)) ? 100 : 0;
 +}
 +
 +void esp32_gpio_riscv(Esp32GpioState *s)
@@ -10374,7 +10885,7 @@ index 5e25782..d659337 100644
  }
  
  static void esp32_gpio_write(void *opaque, hwaddr addr,
-@@ -46,19 +420,19 @@ static void esp32_gpio_write(void *opaque, hwaddr addr,
+@@ -46,19 +443,19 @@ static void esp32_gpio_write(void *opaque, hwaddr addr,
  {
      Esp32GpioState *s = ESP32_GPIO(opaque);
  
@@ -10406,7 +10917,7 @@ index 5e25782..d659337 100644
  }
  
  static const MemoryRegionOps gpio_ops = {
-@@ -67,11 +441,87 @@ static const MemoryRegionOps gpio_ops = {
+@@ -67,11 +464,87 @@ static const MemoryRegionOps gpio_ops = {
      .endianness = DEVICE_LITTLE_ENDIAN,
  };
  
@@ -10496,7 +11007,7 @@ index 5e25782..d659337 100644
          return s->iomux_regs[pin];
      }
      return 0;
-@@ -81,13 +531,16 @@ static void esp32_iomux_write(void *opaque, hwaddr addr,
+@@ -81,13 +554,16 @@ static void esp32_iomux_write(void *opaque, hwaddr addr,
                                uint64_t value, unsigned int size)
  {
      Esp32GpioState *s = ESP32_GPIO(opaque);
@@ -10517,7 +11028,7 @@ index 5e25782..d659337 100644
          }
      }
  }
-@@ -100,6 +553,25 @@ static const MemoryRegionOps iomux_ops = {
+@@ -100,6 +576,25 @@ static const MemoryRegionOps iomux_ops = {
  
  static void esp32_gpio_reset_hold(Object *obj, ResetType type)
  {
@@ -10543,7 +11054,7 @@ index 5e25782..d659337 100644
  }
  
  static void esp32_gpio_realize(DeviceState *dev, Error **errp)
-@@ -123,7 +595,22 @@ static void esp32_gpio_init(Object *obj)
+@@ -123,7 +618,22 @@ static void esp32_gpio_init(Object *obj)
                            TYPE_ESP32_GPIO ".iomux", 0x200);
      sysbus_init_mmio(sbd, &s->iomux);
  
@@ -46663,7 +47174,7 @@ index 406711d..b50d71a 100644
  /**
   * @brief Function only meant to be used by inherited classes
 diff --git a/include/hw/gpio/esp32_gpio.h b/include/hw/gpio/esp32_gpio.h
-index 39d8733..3a2b491 100644
+index 39d8733..8fd3a30 100644
 --- a/include/hw/gpio/esp32_gpio.h
 +++ b/include/hw/gpio/esp32_gpio.h
 @@ -14,7 +14,8 @@ REG32(GPIO_STRAP, 0x0038)
@@ -46696,7 +47207,7 @@ index 39d8733..3a2b491 100644
      uint32_t out_off;       /* GPIO_OUT_REG offset */
      uint32_t out_w1ts_off;  /* GPIO_OUT_W1TS_REG offset */
      uint32_t out_w1tc_off;  /* GPIO_OUT_W1TC_REG offset */
-@@ -41,11 +44,94 @@ typedef struct Esp32GpioState {
+@@ -41,11 +44,101 @@ typedef struct Esp32GpioState {
      uint32_t enable_w1tc_off;
      uint32_t in_off;        /* GPIO_IN_REG offset */
  
@@ -46779,6 +47290,13 @@ index 39d8733..3a2b491 100644
 +
 +/* The level `pin` reads as. */
 +int esp32_gpio_level(Esp32GpioState *s, unsigned pin);
++
++/* Whether `pin` is an output the firmware itself sets, and no peripheral's. */
++bool esp32_gpio_by_firmware(Esp32GpioState *s, unsigned pin);
++
++/* How much of the time `pin` is high, in per cent: 0 or 100, or its PWM's
++ * duty, which is no less than 1 where it is high at all. */
++unsigned esp32_gpio_duty(Esp32GpioState *s, unsigned pin);
 +
 +/* The pins that put out `signal`, and those of them that invert it. */
 +uint64_t esp32_gpio_pins_of(Esp32GpioState *s, unsigned signal, uint64_t *inverted);

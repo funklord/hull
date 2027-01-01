@@ -1032,6 +1032,7 @@ int main(int argc, char **argv)
 		script.open(QIODevice::WriteOnly);
 		script.write(QStringLiteral(
 		                 "#!/bin/sh\n"
+		                 "[ \"$1 $2\" = 'screenshot b1' ] && { cp '%2' \"$3\"; exit; }\n"
 		                 "[ \"$1 $2 $3\" = 'exec b1 --' ] || exit 2\n"
 		                 "if [ \"$4\" = onewire ]; then\n"
 		                 "case \"$5 $6\" in\n"
@@ -1041,7 +1042,11 @@ int main(int argc, char **argv)
 		                 "esac\n"
 		                 "exit 0\n"
 		                 "fi\n"
-		                 "[ \"$4\" = i2c ] || { echo 'no such bus' >&2; exit 1; }\n"
+		                 "[ \"$4\" = i2c ] || [ \"$4\" = spi ] || { echo 'no such bus' >&2; exit 1; }\n"
+		                 "if [ \"$4\" = spi ]; then\n"
+		                 "[ -n \"$5\" ] && printf 'glass 240 240\\ndisplay on\\n' || echo 'lcd st7789 14'\n"
+		                 "exit 0\n"
+		                 "fi\n"
 		                 "shift 4\n"
 		                 "case \"$*\" in\n"
 		                 "'') printf 'outdoor sht31 0x45\\noled ssd1306 0x3c\\n' ;;\n"
@@ -1051,10 +1056,14 @@ int main(int argc, char **argv)
 		                 "'oled picture') printf '2 2\\n10\\n01\\n' ;;\n"
 		                 "*) echo 'no such thing' >&2; exit 1 ;;\n"
 		                 "esac\n")
-		                 .arg(asked)
+		                 .arg(asked, dir + QStringLiteral("/parts-screen.png"))
 		                 .toUtf8());
 		script.close();
 		script.setPermissions(QFile::ReadOwner | QFile::WriteOwner | QFile::ExeOwner);
+		QImage screen(3, 2, QImage::Format_RGB32);
+
+		screen.fill(qRgb(255, 0, 0));
+		screen.save(dir + QStringLiteral("/parts-screen.png"));
 		parts_dialog  dialog(fake, QStringLiteral("b1"));
 		auto         *tree = dialog.findChild<QTreeWidget *>();
 		QLabel       *picture = nullptr;
@@ -1063,7 +1072,7 @@ int main(int argc, char **argv)
 			if (l->accessibleName() == QStringLiteral("Picture"))
 				picture = l;
 		QApplication::processEvents();
-		check(tree->topLevelItemCount() == 3 && tree->topLevelItem(0)->text(0) == QStringLiteral("outdoor") &&
+		check(tree->topLevelItemCount() == 4 && tree->topLevelItem(0)->text(0) == QStringLiteral("outdoor") &&
 		          tree->topLevelItem(1)->text(1) == QStringLiteral("ssd1306"),
 		      "the board's parts listed", QString::number(tree->topLevelItemCount()));
 		QDoubleSpinBox *temperature = nullptr;
@@ -1104,7 +1113,13 @@ int main(int argc, char **argv)
 		      QStringLiteral("%1x%2").arg(drawn.width()).arg(drawn.height()));
 		check(dialog.findChildren<QDoubleSpinBox *>().isEmpty(), "a display has no measures");
 		/* One of the same name on a 1-Wire line, set by its own command. */
-		QTreeWidgetItem *wired = tree->topLevelItem(2);
+		tree->setCurrentItem(tree->topLevelItem(2));
+		const QImage seen = picture != nullptr ? picture->pixmap().toImage() : QImage();
+
+		check(seen.width() == 3 && seen.height() == 2 && seen.pixel(1, 1) == qRgb(255, 0, 0),
+		      "a colour display's picture, `hull screenshot`'s",
+		      QStringLiteral("%1x%2").arg(seen.width()).arg(seen.height()));
+		QTreeWidgetItem *wired = tree->topLevelItem(3);
 
 		tree->setCurrentItem(wired);
 		for (QDoubleSpinBox *box : dialog.findChildren<QDoubleSpinBox *>()) {

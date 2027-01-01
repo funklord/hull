@@ -181,6 +181,12 @@ them has:
   `ldc1614` and, on an STM32L475, `(spi (device (type as5047p) (bus spi1)
   (select PA2)))` put a control's sensors on the board, and `hull exec ID --
   spi as5047p speed 33.3` turns the platter.
+- **What a board draws.** An ST7789 or ILI9341 colour display on an ESP32's,
+  C3's, C6's or S3's SPI, `(spi (device (type st7789) (bus spi2) (select 14)
+  (dc 15) (reset 21) (light 22) (width 240) (height 240)))`, or the one a
+  `waveshare-esp32c6-lcd-1-3` comes with: `hull screenshot ID now.png` writes
+  what is seen on it, dark without its backlight, and hull-gui's Board Parts
+  shows it as it changes.
 - **Thermometers on a wire.** `(onewire (device (type ds18b20) (pin 4)))`
   puts a DS18B20 on a pin of an ESP32's, C3's, C6's, S3's, ESP8266's,
   STM32L475's or Arduino's, several on one line if wanted; `hull exec ID --
