@@ -173,7 +173,7 @@ wait_for "$dir/ap.out" 'AP-ENABLED' 180 || up="$up, but not the access point"
 wait_for "$dir/p.out" '^up' 600 || up="$up, but not the phone"
 late=$(grep 'has no network' "$dir/run/hull/core.log")
 cases=$((cases + 1))
-on=$(in_phone 120 'cmd wifi set-wifi-enabled enabled; cmd bluetooth_manager wait-for-state:STATE_ON')
+on=$(in_phone 120 'logcat -G 64M; cmd wifi set-wifi-enabled enabled; cmd bluetooth_manager wait-for-state:STATE_ON')
 [ "$up" = yes ] && [ -z "$late" ] && printf '%s\n' "$on" | grep -q 'STATE_ON: Success' ||
 	fail "the phone's radios and the access point did not start, its command waiting for no network" "up: $up
 $late
@@ -263,20 +263,23 @@ $(radio)"
 	pid_ap2=$!
 	wait_for "$dir/ap2.out" 'AP-ENABLED' 180
 	second=$(timeout 30 "$hull" exec ap2 -- cat /sys/class/net/wlan0/address 2>&1)
-	in_phone 30 'input keyevent KEYCODE_WAKEUP; logcat -G 64M; logcat -c' > /dev/null
+	in_phone 30 'input keyevent KEYCODE_WAKEUP' > /dev/null
 	"$hull" air "$air" move p 45 5 120 > "$dir/place.out" 2>&1
 	went=$(in_phone 260 "i=0; until cmd wifi status | grep -F '$second' || [ \$i -ge 48 ]; do sleep 5; i=\$((i + 1)); done; cmd wifi status | grep -E '^Wifi is|^WifiInfo'; logcat -d | grep -F -e CMD_START_ROAM -e CTRL-EVENT-DISCONNECTED")
 	cases=$((cases + 1))
 	printf '%s\n' "$went" | grep -q "CMD_START_ROAM.*$second" && printf '%s\n' "$went" | grep -q "^WifiInfo.*$second" ||
 		fail "the phone walked to a second access point of its network did not go over to it" "second: $second
 $went
+$(in_phone 60 'logcat -d | grep -F -e NetworkMonitor -e VALIDATED -e "data stall" -e NO_INTERNET' | cut -c1-260 | tail -n 60)
 $(in_phone 60 'logcat -d -s WifiConnectivityManager WifiNetworkSelector WifiClientModeImpl' | cut -c1-200 | tail -n 60)
 $(cat "$dir/place.out")
 $(radio)"
 	timeout 30 "$hull" exec ap2 -- touch /tmp/end > /dev/null 2>&1
 	wait "$pid_ap2"
 
-	if [ -x /usr/sbin/wpa_supplicant ] && busybox udhcpc --help > /dev/null 2>&1; then
+	if [ ! -f "$(dirname "$hull")/hull-phone-hotspot.dex" ]; then
+		printf 'air-phone: the hotspot not tried: no hull-phone-hotspot.dex beside hull, which wants javac and an Android SDK\n'
+	elif [ -x /usr/sbin/wpa_supplicant ] && busybox udhcpc --help > /dev/null 2>&1; then
 		spot=$(timeout 90 "$hull" exec p -- hotspot 'hull spot' password123 2>&1)
 		through=$(cd / && timeout -k 2 300 "$hull" run -f "$dir/st.conf" 2>&1)
 		spot="$spot

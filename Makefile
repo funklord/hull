@@ -2356,7 +2356,7 @@ $(IDF_STA): test/board/idf_sta/CMakeLists.txt test/board/idf_sta/main/CMakeLists
 # forged deauthentications, OWE and transition mode. Then an emulated
 # phone's Wi-Fi (test/air_phone_test.sh), where there is an Android SDK. Each
 # runs whatever the others' results, and any failing fails the target.
-check-air: $(HULL) $(AGENT_BIN) $(if $(wildcard $(ESP_IDF)/export.sh),$(IDF_STA))
+check-air: $(HULL) $(AGENT_BIN) $(PHONE_HOTSPOT) $(if $(wildcard $(ESP_IDF)/export.sh),$(IDF_STA))
 	BUILD_DIR='$(BUILD_DIR)' sh test/air_test.sh '$(HULL)'; first=$$?; \
 		HULL_ESP_LORA_QEMU='$(or $(HULL_ESP_LORA_QEMU),$(if $(wildcard $(ESP_QEMU_LORA)),$(abspath $(ESP_QEMU_LORA))))' \
 		BUILD_DIR='$(BUILD_DIR)' sh test/air_board_test.sh '$(HULL)'; second=$$?; \
