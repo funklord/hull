@@ -174,7 +174,9 @@ them has:
   C3's, C6's or S3's level there, or its PWM's rate and duty, and `hull exec
   ID -- pulses 4` each infrared frame or string of WS2812 colours its RMT
   sent, level by level in nanoseconds with its carrier, as it says of the
-  colours an STM32L475 sends by its SPI, `pulses PB15`.
+  colours an STM32L475 sends by its SPI, `pulses PB15`. And `hull exec ID2 --
+  pulses 5 send "$(hull exec ID -- pulses 4)"` points the one's remote
+  control at the other, as an infrared receiver there would hear it.
 - **What a knob, a platter and a coil are at.** `(i2c (device (type as5600)))`,
   `ldc1614` and, on an STM32L475, `(spi (device (type as5047p) (bus spi1)
   (select PA2)))` put a control's sensors on the board, and `hull exec ID --

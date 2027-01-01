@@ -2,7 +2,9 @@
 under hull, MicroPython its firmware (test/board_test.sh): a PWM's rate and
 duty by `hull exec ID -- pin`, a fade of 50 ms by its registers, and by
 `hull exec ID -- pulses` an infrared frame with its carrier, one that goes
-round, and 150 lights' colours, a list ten times the peripheral's memory.
+round, and 150 lights' colours, a list ten times the peripheral's memory; and
+the pins' pulls, and a frame put on a pin by `pulses N send`, as the RMT and as
+the pin's interrupt hear it.
 Usage: mp_pulses.py HULL ID OUTPUT CHIP PIN, OUTPUT the run's, which the
 console's answers are read from, PIN and the one after it free. Every wait
 ends."""
@@ -85,5 +87,41 @@ frames = say("pulses", str(pin + 1)).split("\n")
 want = bytes(v & 255 for i in range(LIGHTS) for v in (i, i * 3, 255 - i))
 print("lights", "right" if len(frames) == 1 and colours(frames[0]) == want else
       f"{len(frames)} frames, {len(colours(frames[0]))} bytes: {frames[0][:200]}")
+
+# A pin nothing drives rests where it is pulled: an ESP32's 4 by its RTC.
+pulled = 4 if chip == "esp32" else pin + 1
+said = do([f"r = [Pin(n, Pin.IN, pull).value() for n in ({pulled}, {pin + 1}) for pull in (Pin.PULL_UP, Pin.PULL_DOWN)]"])
+print("pulls", "right" if said == "[1, 0, 1, 0]" else said)
+
+# Levels put on the pin by `pulses N send`, heard by a receiver of the RMT's by
+# its registers, in microseconds: where it is, its registers' CONF0, the words
+# its channel writes, its interrupt's register and bit, and its signal's.
+rmt, conf, words, raw, bit, signal = {
+	"esp32": (0x3ff56000, 0x58, 0xf00, 0xa0, 22, 0x3ff44130 + 4 * 90),
+	"esp32c3": (0x60016000, 0x18, 0x580, 0x38, 2, 0x60004154 + 4 * 51),
+	"esp32s3": (0x60016000, 0x30, 0xb00, 0x70, 16, 0x60004154 + 4 * 81),
+	"esp32c6": (0x60006000, 0x18, 0x580, 0x38, 2, 0x60091154 + 4 * 71)}[chip]
+clock = {"esp32": "1", "esp32c3": f"m[{rmt + 0x68}] = 1 | 5 << 24", "esp32s3": f"m[{rmt + 0xc0}] = 1 | 5 << 24",
+         "esp32c6": "m[0x60096030] = 5 << 20"}[chip]
+block = 23 if chip in ("esp32c3", "esp32c6") else 24
+# Its memory its own and from the start, then listening, what is under 200
+# cycles of 80 MHz no pulse.
+on = (1 << 17 | 1 << 5 | 1 << 2, 1 << 17 | 1 << 5 | 1 << 1 | 1 << 7 | 200 << 8) if chip == "esp32" else \
+     (1 << 3 | 1 << 1, 1 << 15 | 1 << 3 | 1 | 1 << 4 | 200 << 5)
+do([f"q = Pin({pin + 1}, Pin.IN, Pin.PULL_UP)", clock, f"m[{signal}] = {(1 << 6 if chip == 'esp32c3' else 1 << 7) | pin + 1}",
+    f"m[{rmt + conf}] = 80 | 5000 << 8 | 1 << {block}", f"m[{rmt + conf + 4}] = {on[0]}", f"m[{rmt + raw + 12}] = {1 << bit}",
+    f"m[{rmt + conf + 4}] = {on[1]}; r = 1"])
+said = say("pulses", str(pin + 1), "send", "carrier 38000.0 33.0 1 1:2000000 0:1000000 1:560000 0:1000 1:300000\n")
+said += do([f"t = time.ticks_ms()", f"while not m[{rmt + raw}] >> {bit} & 1 and time.ticks_diff(time.ticks_ms(), t) < 2000: pass",
+            "", f"r = [(m[{rmt + words} + 4 * (i // 2)] >> 16 * (i % 2)) & 0xffff for i in range(4)], m[{rmt + raw}] >> {bit} & 1"])
+heard = [int(n) for n in re.findall(r"\d+", said)]
+print("heard", "right" if len(heard) == 5 and heard[4] == 1 and heard[3] == 0x8000 and
+      all(abs(h - w) <= 1 for h, w in zip(heard, (2000, 0x8000 | 1000, 861))) else said)
+
+# And by a firmware that times the edges itself, by the pin's interrupt.
+do([f"m[{rmt + conf + 4}] = {on[0]}", "e = []", "q.irq(lambda _: e.append(time.ticks_us()), Pin.IRQ_FALLING | Pin.IRQ_RISING); r = 1"])
+said = say("pulses", str(pin + 1), "send", "0:20000000 1:30000000 0:10000000")
+said += do(["time.sleep_ms(200); q.irq(None); r = [time.ticks_diff(a, e[0]) // 1000 for a in e]"])
+print("edges", "right" if re.fullmatch(r"\[0, (19|2\d), (49|5\d), (59|6\d)\]", said) else said)
 console.terminate()
 console.wait()

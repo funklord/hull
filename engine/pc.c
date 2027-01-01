@@ -1149,6 +1149,10 @@ static int esp_efuse(hull_machine *m, const board *b)
 			efuse[4u + i] = mac[5u - i];
 		efuse[10] = esp_mac_crc(mac);
 	}
+	/* CK8M_FREQ, 80 for 8.0 MHz: the ROM measures the crystal by it, and
+	 * takes one of 26 MHz where it is not burnt. */
+	if (size == 124u && efuse[16] == 0u)
+		efuse[16] = 80u;
 	out = m->efuse != NULL && m->direct ? open(m->efuse, O_WRONLY | O_CLOEXEC)
 	                                    : open(run_file(m, "efuse.bin"), O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0600);
 	if (out < 0 && m->efuse != NULL && m->direct) {
@@ -7096,7 +7100,8 @@ static hull_status read_esp_pin(hull_machine *m, const board *b, unsigned long p
 	return HULL_OK;
 }
 
-/* `pulses N` of an ESP32, C3, C6 or S3: the frames its RMT sent out on pin N,
+/* `pulses N send` is send_pulses() below.
+ * `pulses N` of an ESP32, C3, C6 or S3: the frames its RMT sent out on pin N,
  * or `pulses PB15` of an STM32L475, what an SPI's MOSI sent there,
  * since they were last asked for, a line each: `carrier HZ PERCENT LEVEL`
  * where there is one, the level it is on, then LEVEL:NANOSECONDS after each
@@ -7125,7 +7130,7 @@ static hull_status read_pulses(hull_machine *m, const char *pin, char **told, hu
 		         "\"%s\",\"property\":\"pulses\",\"value\":\"%s\"}}\n", path, pin);
 	} else {
 		if (pin == NULL || end == pin || *end != '\0' || number > 48u)
-			return fail(error, HULL_ERR_RUNTIME, "`pulses N`, N the pin");
+			return fail(error, HULL_ERR_RUNTIME, "`pulses N`, N the pin, and `pulses N send FRAME` to put one on it");
 		snprintf(command, sizeof command, "{\"execute\":\"qom-set\",\"arguments\":{\"path\":"
 		         "\"%s\",\"property\":\"pulses\",\"value\":\"%lu\"}}\n",
 		         esp_device(b, "rmt", path, sizeof path), number);
@@ -7154,6 +7159,105 @@ static hull_status read_pulses(hull_machine *m, const char *pin, char **told, hu
 	}
 	*told = text;
 	return HULL_OK;
+}
+
+/* `pulses N send FRAME`: levels put on pin N from outside, as `pulses` tells
+ * another board's, a line a frame, 100 ms of rest after each: for the RMT's
+ * receiver, or a firmware that times the pin's edges itself. A frame with a
+ * carrier comes as an infrared receiver gives it, low while there is light. */
+static hull_status send_pulses(hull_machine *m, const char *pin, char *const *words, hull_error *error)
+{
+	const board  *b = board_named(m->machine_type);
+	char         *end = NULL;
+	unsigned long number = pin != NULL ? strtoul(pin, &end, 10) : 99u;
+	char          path[48];
+	char         *text, *command;
+	size_t        room = 1u, have, frames = 0u;
+	hull_status   done = HULL_OK;
+
+	if (!has_i2s(b))
+		return fail(error, HULL_ERR_UNSUPPORTED, "`pulses N send` is of a pin of an ESP32, C3, C6 or S3");
+	if (pin == NULL || end == pin || *end != '\0' || number > 48u)
+		return fail(error, HULL_ERR_RUNTIME, "`pulses N send LEVEL:NANOSECONDS ...`, N the pin");
+	for (unsigned i = 0u; words[i] != NULL; i++)
+		room += strlen(words[i]) + 1u;
+	text = malloc(room);
+	command = malloc(room + 400u);
+	if (text == NULL || command == NULL) {
+		free(text);
+		free(command);
+		return fail(error, HULL_ERR_INTERNAL, "out of memory");
+	}
+	text[0] = '\0';
+	have = 0u;
+	for (unsigned i = 0u; words[i] != NULL; i++) {
+		size_t n = strlen(words[i]);
+
+		memcpy(text + have, words[i], n);
+		have += n;
+		text[have++] = ' ';
+	}
+	text[have] = '\0';
+	for (char *line = text, *next; done == HULL_OK && line != NULL; line = next) {
+		char       *rest = NULL;
+		const char *wrong;
+		int         light = -1;         /* the level its carrier is on */
+		int         first = -1;
+		unsigned    count = 0u;
+		size_t      at;
+
+		if ((next = strchr(line, '\n')) != NULL)
+			*next++ = '\0';
+		at = (size_t)snprintf(command, room + 400u, "{\"execute\":\"qom-set\",\"arguments\":{\"path\":"
+		                      "\"%s\",\"property\":\"play\",\"value\":\"%lu", esp_device(b, "gpio", path, sizeof path), number);
+		for (char *word = strtok_r(line, " \t\r", &rest); word != NULL; word = strtok_r(NULL, " \t\r", &rest)) {
+			char         *over = NULL;
+			unsigned long ns;
+			int           level;
+
+			if (strcmp(word, "loop") == 0 && count > 0u)
+				continue;       /* once round of it */
+			if (strcmp(word, "carrier") == 0 && count == 0u) {
+				const char *hertz = strtok_r(NULL, " ", &rest), *part = strtok_r(NULL, " ", &rest);
+				const char *on = strtok_r(NULL, " ", &rest);
+
+				if (hertz == NULL || part == NULL || on == NULL || (on[0] != '0' && on[0] != '1') || on[1] != '\0') {
+					done = fail(error, HULL_ERR_RUNTIME, "`carrier HZ PERCENT LEVEL`, as `pulses` tells it");
+					break;
+				}
+				light = on[0] - '0';
+				continue;
+			}
+			ns = (word[0] == '0' || word[0] == '1') && word[1] == ':' ? strtoul(word + 2, &over, 10) : 0ul;
+			if (ns == 0ul || ns > 0x7ffffffful || *over != '\0') {
+				done = fail(error, HULL_ERR_RUNTIME, "a frame is LEVEL:NANOSECONDS after each other, as `1:9000000 "
+				            "0:4500000`, each 1 to 2147483647, a line a frame");
+				break;
+			}
+			level = word[0] - '0';
+			if (light >= 0)
+				level = level != light;
+			if (first < 0) {
+				first = level;
+				at += (size_t)snprintf(command + at, room + 400u - at, " %d:10000", !first);
+			}
+			at += (size_t)snprintf(command + at, room + 400u - at, " %d:%lu", level, ns);
+			count++;
+		}
+		if (done != HULL_OK || count == 0u)
+			continue;
+		snprintf(command + at, room + 400u - at, " %d:100000000\"}}\n", !first);
+		if ((wrong = qmp(m, command)) != NULL)
+			done = strstr(wrong, "play") != NULL ? fail(error, HULL_ERR_RUNTIME, wrong) :
+			       fail(error, HULL_ERR_RUNTIME, "a pin is played to by hull's newer build of qemu alone: "
+			            "`make esp-qemu-lora install-esp-qemu` in hull's source");
+		frames++;
+	}
+	free(text);
+	free(command);
+	if (done == HULL_OK && frames == 0u)
+		return fail(error, HULL_ERR_RUNTIME, "`pulses N send LEVEL:NANOSECONDS ...`: no frame in that");
+	return done;
 }
 
 /* `buses`: each SPI and I2C of an STM32L475 that is on, its rate and pins. */
@@ -7752,15 +7856,18 @@ static hull_status pc_exec(hull_core *core, hull_machine *m, hull_buf spec, hull
 			free(words[i]);
 		return done == HULL_OK ? said_stream(core, m, told, out, error) : done;
 	}
-	/* `pulses N`: what an ESP32's remote control sent out on a pin. */
+	/* `pulses N`: what an ESP32's remote control sent out on a pin, and
+	 * `pulses N send FRAME`, what one hears. */
 	if (words[0] != NULL && strcmp(words[0], "pulses") == 0) {
 		char       *told = NULL;
-		hull_status done = read_pulses(m, words[1], &told, error);
+		hull_status done = words[1] != NULL && words[2] != NULL && strcmp(words[2], "send") == 0
+		                       ? send_pulses(m, words[1], words + 3, error)
+		                       : read_pulses(m, words[1], &told, error);
 
 		for (unsigned i = 0u; i < count; i++)
 			free(words[i]);
 		if (done == HULL_OK)
-			done = said_stream(core, m, told, out, error);
+			done = said_stream(core, m, told != NULL ? told : "", out, error);
 		free(told);
 		return done;
 	}

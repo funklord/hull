@@ -45,7 +45,7 @@ fail() {
 # pin with another after it, and what to call it.
 sends_pulses() {
 	sent=$(XDG_RUNTIME_DIR=$root/run-lora timeout 150 python3 -I "$(cd "$(dirname "$0")" && pwd)/board/mp_pulses.py" "$hull" "$1" "$root/$1.out" "$2" "$3" 2>&1)
-	cases=$((cases + 4))
+	cases=$((cases + 7))
 	printf '%s\n' "$sent" | grep -qx "pwm $3=pwm right" || fail "$4's PWM is not at the rate and duty it was set to" "$sent"
 	printf '%s\n' "$sent" | grep -qx 'fade right' || fail "$4's PWM does not fade as long and as far as it was told" "$sent"
 	{ printf '%s\n' "$sent" | grep -Eqx 'remote carrier 38004\.8 33\.0 1 1:9000000 0:4500000 1:560000 0:560000' &&
@@ -53,6 +53,9 @@ sends_pulses() {
 		printf '%s\n' "$sent" | grep -qx "idle $(($3 + 1))=rmt 0"; } ||
 		fail "$4's infrared frame is not what it was given, or does not go round until told" "$sent"
 	printf '%s\n' "$sent" | grep -qx 'lights right' || fail "$4 does not send 150 lights their colours" "$sent"
+	printf '%s\n' "$sent" | grep -qx 'pulls right' || fail "$4's pins do not rest where they are pulled" "$sent"
+	printf '%s\n' "$sent" | grep -qx 'heard right' || fail "$4's RMT does not hear what its pin is sent" "$sent"
+	printf '%s\n' "$sent" | grep -qx 'edges right' || fail "$4's pin does not interrupt at each edge it is sent" "$sent"
 }
 
 # A chip's I2S by mp_sound.py, and what else it tells of itself: machine, chip,
