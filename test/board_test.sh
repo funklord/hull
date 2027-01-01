@@ -3070,12 +3070,15 @@ $(tail -20 "$root/linkit-$how.out")"
 		done
 		said=$(XDG_RUNTIME_DIR=$root/run-lora timeout 1500 python3 -I "$(cd "$(dirname "$0")" && pwd)/board/say.py" "$hull" router "$root/router.out" 700 \
 			' ' 'BusyBox v[0-9.]+' 'cat /tmp/sysinfo/model' '^MediaTek LinkIt Smart 7688$' \
-			'until ip a show br-lan 2>&1 | grep -q inet; do sleep 1; done; ip a add 10.0.2.15/24 dev br-lan; ping -c 3 10.0.2.2' '^3 packets transmitted.*' 2>&1)
-		# Its pads: the LED on GPIO44, lit by driving it low (its device
-		# tree's GPIO_ACTIVE_LOW), put out as Linux sets it and read by `pin
-		# 44`; the reset button on GPIO38 pressed by `pin 38 0` and let go,
-		# which Linux's gpio-keys sees by the GPIO block's edges, once each.
-		# The button's reboot is taken away first.
+			'until ip a show br-lan 2>&1 | grep -q inet; do sleep 1; done; ip a add 10.0.2.15/24 dev br-lan; ping -c 3 10.0.2.2' '^3 packets transmitted.*' \
+			'until grep -q "\[none\]" /sys/class/leds/orange:wifi/trigger && ! ps w | grep -q "[/]etc/rc.d/S"; do sleep 1; done; echo sta""rted' '^started$' 2>&1)
+		# Its pads, once OpenWrt's own start-up has ended, which blinks that
+		# LED and puts it out at the last, seconds after the bridge is up:
+		# the LED on GPIO44, lit by driving it low (its device tree's
+		# GPIO_ACTIVE_LOW), put out as Linux sets it and read by `pin 44`;
+		# the reset button on GPIO38 pressed by `pin 38 0` and let go, which
+		# Linux's gpio-keys sees by the GPIO block's edges, once each. The
+		# button's reboot is taken away first.
 		say() {
 			XDG_RUNTIME_DIR=$root/run-lora timeout 300 python3 -I "$(cd "$(dirname "$0")" && pwd)/board/say.py" "$hull" router "$root/router.out" 120 "$@" 2>&1
 		}
