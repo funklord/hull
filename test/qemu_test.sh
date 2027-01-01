@@ -521,10 +521,14 @@ while [ "$n" -lt 60 ] && ! grep -q '^ready' "$root/stopq.out" 2> /dev/null; do
 	sleep 1
 	n=$((n + 1))
 done
-"$hull" stop stopq > /dev/null 2>&1
+said=$("$hull" stop stopq 2>&1)
+said="hull stop exit $? after $n s of waiting: $said"
 wait "$pid"
+said="$said
+hull run exit $?"
 cases=$((cases + 1))
-grep -q '^signal=3$' "$root/stopq.out" || fail 'a vm stopped by (stop_signal ...)' "$(tail -3 "$root/stopq.out")"
+grep -q '^signal=3$' "$root/stopq.out" || fail 'a vm stopped by (stop_signal ...)' "$(tail -3 "$root/stopq.out")
+$said"
 
 conf suid '(backend vm) (command "/suid" "uid" "euid" "owner" "/suid")'
 name=suid
@@ -884,8 +888,9 @@ export XDG_RUNTIME_DIR="$2/vbrrun" HULL_CORE_IDLE=1
 ip=/usr/sbin/ip
 [ -x "$ip" ] || ip=/sbin/ip
 mount --bind "$2/relay-resolv.conf" /etc/resolv.conf
-timeout 260 python3 "$2/fakedns.py" 250 &
+# lo first: see the same lines of test/cli_test.sh.
 "$ip" link set lo up
+timeout 260 python3 "$2/fakedns.py" 250 &
 "$ip" addr add 10.200.0.1/32 dev lo
 timeout 200 python3 -c "
 import socket
@@ -3527,18 +3532,18 @@ EOF
 		micro_run 'a vm on hull'"'"'s own kernel is a microvm' "$root/micro.conf"
 		has 6 '^list= *$'
 		# The default, (kernel bundled), is hull's own where it is built:
-		# a microvm, not Debian's kernel; (profile full) keeps the host's.
+		# a microvm, not the host's; (profile full) keeps the host's.
 		printf '(machine (source "dir:./rootfs") (backend vm) (mutable overlay) %s)\n' \
 			'(command "/probe" "list" "/sys/bus/pci/devices" "read" "/proc/version" "exit" "6")' \
 			> "$root/default.conf"
 		micro_run 'a vm with no kernel named boots hull'"'"'s own' "$root/default.conf"
 		has 6 '^list= *$'
-		refute_out '^read=.*debian-kernel@'
+		has 6 '^read=Linux version .*(hull@hull)'
 		printf '(machine (source "dir:./rootfs") (backend vm) (mutable overlay) %s %s)\n' \
 			'(tuning (vm (profile full)))' \
 			'(command "/probe" "read" "/proc/version" "exit" "6")' > "$root/defaultfull.conf"
 		micro_run '(profile full) with no kernel named boots the host'"'"'s' "$root/defaultfull.conf"
-		has 6 '^read=Linux version .*debian-kernel@'
+		has 6 "^read=Linux version $release "
 		micro_conf "$root/full.conf" vm '(profile full)' ''
 		micro_run '(profile full) on hull'"'"'s own kernel is q35' "$root/full.conf"
 		has 6 '^list= 0000:'
