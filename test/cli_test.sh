@@ -3863,7 +3863,10 @@ natrun=$!
 cases=$((cases + 1))
 answer=$(timeout 30 python3 -c '
 import socket, sys, time
-deadline = time.time() + 25
+began = time.time()
+deadline = began + 25
+def met(what):
+    print("%.1f s: %s" % (time.time() - began, what), file=sys.stderr)
 while time.time() < deadline:
     try:
         s = socket.create_connection((sys.argv[1], int(sys.argv[2])), 2)
@@ -3878,12 +3881,14 @@ while time.time() < deadline:
         if got:
             print(got.decode().strip())
             break
-    except OSError:
+        met("closed with nothing said")
+    except OSError as e:
+        met(repr(e))
         time.sleep(0.2)
-' "$nat_at" "$nat_port")
+' "$nat_at" "$nat_port" 2> "$root/natports.met")
 wait "$natrun"
 [ "$answer" = "hello from the machine" ] && grep -q '^served=hello$' "$root/natports.out" ||
-	fail "a chroot machine's port under NAT was not reached at its address" "$answer $(cat "$root/natports.out")"
+	fail "a chroot machine's port under NAT was not reached at its address" "$answer $(tail -n 5 "$root/natports.met") $(cat "$root/natports.out")"
 # Its port free once the run has returned, as the run's end is the
 # machine's: pasta ended with it, where left to see the namespace go it
 # held the port a second longer, and a run of the same machine straight
