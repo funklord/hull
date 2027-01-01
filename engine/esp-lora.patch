@@ -21934,10 +21934,10 @@ index 0000000..2b0e36f
 +type_init(esp32c3_ana_register_types)
 diff --git a/hw/misc/esp32c3_ble.c b/hw/misc/esp32c3_ble.c
 new file mode 100644
-index 0000000..dea148c
+index 0000000..20f3562
 --- /dev/null
 +++ b/hw/misc/esp32c3_ble.c
-@@ -0,0 +1,1624 @@
+@@ -0,0 +1,1646 @@
 +/*
 + * The Bluetooth LE controller of an ESP32-C3 and an ESP32-S3: RivieraWaves'
 + * core at 0x60031000, driven by the link layer in the chip's ROM and
@@ -22473,18 +22473,36 @@ index 0000000..dea148c
 +    air_put(f, 22 + n);
 +}
 +
++/* Whether a central's encryption is being agreed on, or changed. On the air
++ * the peripheral sends no data from the request on, and the firmware ends
++ * the link, 0x3d, where some comes after LL_ENC_RSP; here it is answered
++ * before the peer has heard of it, so the peer's data waits at this end. */
++static bool securing(const Esp32c3BleLink *l)
++{
++    return l->central && l->security != BLE_PLAIN && l->security != BLE_ENCRYPTED;
++}
++
 +static void give(Esp32c3BleLink *l, unsigned llid, const uint8_t *bytes, unsigned n)
 +{
++    GQueue *to = llid != 3 && securing(l) ? l->held : l->in;
 +    pdu *p;
 +
-+    if (g_queue_get_length(l->in) >= LONGEST_IN) {
++    if (g_queue_get_length(to) >= LONGEST_IN) {
 +        return;
 +    }
 +    p = g_new(pdu, 1);
 +    p->llid = llid;
 +    p->n = n;
 +    memcpy(p->bytes, bytes, n);
-+    g_queue_push_tail(l->in, p);
++    g_queue_push_tail(to, p);
++}
++
++/* Agreed on or refused: what waited, in order. */
++static void secured(Esp32c3BleLink *l)
++{
++    while (!g_queue_is_empty(l->held)) {
++        g_queue_push_tail(l->in, g_queue_pop_head(l->held));
++    }
 +}
 +
 +static void control(Esp32c3BleLink *l, unsigned op, const uint8_t *body, unsigned n)
@@ -22515,6 +22533,7 @@ index 0000000..dea148c
 +    }
 +    if (l->in != NULL) {
 +        g_queue_free_full(l->in, g_free);
++        g_queue_free_full(l->held, g_free);
 +    }
 +    memset(l, 0, sizeof *l);
 +}
@@ -22538,6 +22557,7 @@ index 0000000..dea148c
 +    l->access = access;
 +    l->central = central;
 +    l->in = g_queue_new();
++    l->held = g_queue_new();
 +    l->max_rx = 27;
 +    l->run_ns = now_ns(s);
 +    l->heard_ms = l->keepalive_ms = qemu_clock_get_ms(QEMU_CLOCK_REALTIME);
@@ -22614,6 +22634,7 @@ index 0000000..dea148c
 +    if (l->security == BLE_STARTING && l->agreed) {
 +        control(l, LL_START_ENC_RSP, NULL, 0);
 +        l->security = BLE_ENCRYPTED;
++        secured(l);
 +    }
 +}
 +
@@ -23255,6 +23276,7 @@ index 0000000..dea148c
 +            } else {
 +                l->security = BLE_PLAIN;
 +                control(l, LL_REJECT_IND, b, 1);
++                secured(l);
 +            }
 +        }
 +        break;
@@ -42423,10 +42445,10 @@ index 0000000..f7978b0
 +
 diff --git a/include/hw/misc/esp32c3_ble.h b/include/hw/misc/esp32c3_ble.h
 new file mode 100644
-index 0000000..411471b
+index 0000000..9a5a602
 --- /dev/null
 +++ b/include/hw/misc/esp32c3_ble.h
-@@ -0,0 +1,71 @@
+@@ -0,0 +1,72 @@
 +#pragma once
 +
 +#include "hw/sysbus.h"
@@ -42453,6 +42475,7 @@ index 0000000..411471b
 +    int64_t heard_ms, keepalive_ms;     /* the peer's frames, by the host's clock */
 +    int64_t timeout_ns;
 +    GQueue *in;                         /* the PDUs the firmware is to be given */
++    GQueue *held;                       /* and the peer's data that waits for a central's encryption */
 +    unsigned max_rx;                    /* the longest of data it takes */
 +    enum {
 +        BLE_PLAIN, BLE_ASKED, BLE_KEYED, BLE_STARTING, BLE_ENCRYPTED, BLE_PAUSING,

@@ -12,7 +12,8 @@
 #   and the vm put 80 m off, both sides lose the link;
 #
 #   the C3 finds the S3, 10 m off at -70 dBm, connects, pairs, reads its
-#   characteristic and disconnects.
+#   characteristic and disconnects; and encrypts a link on which the S3
+#   notifies twenty times a second all the while.
 #
 # Run by `make check-ble`, after ble_test.sh. It needs KVM, btmgmt, gatttool,
 # hcitool, script and python3 on the host, whose / the vm runs on; the qemu
@@ -228,6 +229,26 @@ cases=$((cases + 1))
 [ "$(printf '%s\n' "$again" | grep -Ec 'irq 28 \[[0-9]+, 1, 0, 1, 16\]')" -eq 2 ] &&
 	[ "$(printf '%s\n' "$again" | grep -c "irq 15 .*hello from the S3")" -eq 2 ] ||
 	fail "the C3 did not come back to the S3 it had bonded with" "$again
+$(tail -n 20 "$dir/s3.out")"
+
+# The S3 notifying as the C3 begins encryption: its firmware ends the link,
+# 0x3d, over data that comes in the midst of that.
+busy=$(say s3 60 "b.gap_advertise(100000); print('once', 'more')" '^once more'
+	link=$(say c3 60 "b.gap_connect(0, bytes.fromhex('$s3'.replace(':', '')), 30000)" 'irq [78] .*')
+	n=$(printf '%s\n' "$link" | sed -n 's/.*irq 7 \[\([0-9]*\),.*/\1/p')
+	n=${n:-0}
+	printf '%s\n' "$link"
+	m=$(grep -a 'irq 1 \[' "$dir/s3.out" | tail -n 1 | sed 's/.*irq 1 \[\([0-9]*\),.*/\1/')
+	say s3 60 "import machine; T = machine.Timer(0); T.init(period=50, callback=lambda t: b.gatts_notify(${m:-0}, r, b'tick')); print('tick', 'ing')" '^tick ing'
+	say c3 60 "" 'irq 18 .*' "b.gap_pair($n)" 'irq (28|8) .*' "print('aft', 'er')" '^aft er' "" 'aft er
+(.*
+)*.*irq 18 .*' "b.gattc_read($n, 16)" 'irq 15 .*'
+	say s3 60 "T.deinit(); print('sti', 'll')" '^sti ll'
+	say c3 60 "b.gap_disconnect($n)" 'irq 8 .*')
+cases=$((cases + 1))
+printf '%s\n' "$busy" | grep -Eq 'irq 28 \[[0-9]+, 1, 0, 1, 16\]' &&
+	printf '%s\n' "$busy" | sed '1,/irq 28/d' | grep -q 'irq 18 ' ||
+	fail "the C3 did not encrypt a link on which the S3 went on notifying" "$busy
 $(tail -n 20 "$dir/s3.out")"
 
 timeout 30 "$hull" exec v -- touch /tmp/end > /dev/null 2>&1
