@@ -8,6 +8,7 @@ both writes. Every wait ends."""
 import re
 import subprocess
 import sys
+import threading
 import time
 
 hull, output = sys.argv[1:3]
@@ -30,10 +31,29 @@ def run(*words, given=None):
 	return (done.stdout + done.stderr).strip()
 
 
-def bus(*frames, wait="1"):
-	"""What is heard once the frames are sent, in the order of their ids."""
-	said = run("can", "parts", "--wait", wait, given="".join(f + "\n" for f in frames))
-	return " ".join(sorted(line.split()[-1] for line in said.splitlines()))
+heard = []
+listener = subprocess.Popen([hull, "can", "parts"], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                            stderr=subprocess.STDOUT, text=True, bufsize=1)
+threading.Thread(target=lambda: heard.extend(iter(listener.stdout.readline, "")), daemon=True).start()
+
+
+def bus(wanted, *frames, seconds=30):
+	"""What is heard once the frames are sent, in the order of their ids, when
+	it is as wanted or at last: a loaded host's boards are slow to answer."""
+	since = len(heard)
+	for frame in frames:
+		listener.stdin.write(frame + "\n")
+	listener.stdin.flush()
+	end = time.monotonic() + seconds
+	while True:
+		met = " ".join(sorted(line.split()[-1] for line in heard[since:]))
+		if (wanted and re.fullmatch(wanted, met)) or time.monotonic() > end:
+			return met
+		time.sleep(0.2)
+
+
+def answered(what, wanted, *frames):
+	check(what, bus(wanted, *frames), wanted)
 
 
 def lines(name):
@@ -75,17 +95,17 @@ def count(what, name, wanted):
 
 
 count("half the crystal, half the rate", "cv", "active 250000 bit/s, .*")
-check("a standard frame, both answering", bus("120#DEADBEEF"), "121#DEADBEEF 122#DEADBEEF")
-check("an extended one", bus("15A3C7E0#0102030405060708"), "15A3C7E1#0102030405060708 15A3C7E2#0102030405060708")
-check("one with no data", bus("130#"), "131# 132#")
-check("a request", bus("140#R4"), "141#R4 142#R4")
-check("an extended request", bus("1ABCDEF0#R8"), "1ABCDEF1#R8 1ABCDEF2#R8")
+answered("a standard frame, both answering", "121#DEADBEEF 122#DEADBEEF", "120#DEADBEEF")
+answered("an extended one", "15A3C7E1#0102030405060708 15A3C7E2#0102030405060708", "15A3C7E0#0102030405060708")
+answered("one with no data", "131# 132#", "130#")
+answered("a request", "141#R4 142#R4", "140#R4")
+answered("an extended request", "1ABCDEF1#R8 1ABCDEF2#R8", "1ABCDEF0#R8")
 
 # Neither reading for half a second: two buffers and three are what they have.
-bus("7E0#01", "201#01", "202#02", "203#03", "204#04", "205#05", wait="2")
+bus("", "7E0#01", "201#01", "202#02", "203#03", "204#04", "205#05", seconds=2)
 check("the MCP2515 holds two frames", says("cu", "deaf .*"), "deaf 2 over 80")
 check("the bxCAN three", says("cl", "deaf .*"), "deaf 3 over 1B")
-check("both hear on after it", bus("150#AA"), "151#AA 152#AA")
+answered("both hear on after it", "151#AA 152#AA", "150#AA")
 
 
 consoles = {name: subprocess.Popen([hull, "exec", name, "--", "console"], stdin=subprocess.PIPE,
@@ -120,8 +140,8 @@ for name, chip, flags in (("cu", "MCP2515", "flags 3[0-9A-F]"), ("cl", "bxCAN", 
 	count("and hull says so", name, ".*, shorted")
 	run("exec", name, "--", "can", "short", "off")
 	check("let go, it comes back", says(name, "flags 00", since), "flags 00")
-	check("and answers", bus("190#DD", wait="2"), "191#DD 192#DD( 30[12]#55)?")
-for console in consoles.values():
-	console.terminate()
-	console.wait()
+	answered("and answers", "191#DD 192#DD( 30[12]#55)?", "190#DD")
+for process in (*consoles.values(), listener):
+	process.terminate()
+	process.wait()
 print(f"can {right} right of {asked}")

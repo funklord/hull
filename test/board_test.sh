@@ -1245,12 +1245,31 @@ if [ -n "${LORA_FW:-}" ] && [ -n "${LORA_QEMU:-}" ] && [ -n "${esp:-}" ] && [ -L
 	# environment it was started with, which names the qemu.
 	mkdir -p "$root/run-lora"
 	chmod 700 "$root/run-lora"
-	# Again where it was missed: the Heltec pings once, 3 s after its start,
-	# and on a loaded host another board may not have started by then.
+	# starts_air NAME SECONDS: the machines of NAME.conf, a line each, what
+	# they say in NAME.out. The first pings once, three seconds after its
+	# start, so it is started when the others say they listen: on a loaded
+	# host one may still be in its boot ROM by then.
+	starts_air() {
+		sed 2d "$root/$1.conf" > "$root/$1-rest.conf"
+		{ echo '(machines'; sed -n 2p "$root/$1.conf"; echo ')'; } > "$root/$1-first.conf"
+		: > "$root/$1.out"
+		runner=
+		for part in rest first; do
+			(cd "$root" && XDG_RUNTIME_DIR=$root/run-lora HULL_ESP_LORA_QEMU=$LORA_QEMU \
+				exec timeout -k 2 $(($2 + 60)) "$hull" run -f "$root/$1-$part.conf" >> "$root/$1.out" 2>&1) &
+			runner="$runner $!"
+			[ "$part" = rest ] || break
+			tries=0
+			until [ "$(grep -ac '| listening' "$root/$1.out")" -ge "$(grep -c '(backend pc)' "$root/$1-rest.conf")" ] ||
+			      [ "$tries" -ge 120 ]; do
+				tries=$((tries + 1))
+				sleep 0.5
+			done
+		done
+	}
+	# Again where it was missed: the air may lose a packet.
 	for try in 1 2 3; do
-		(cd "$root" && XDG_RUNTIME_DIR=$root/run-lora HULL_ESP_LORA_QEMU=$LORA_QEMU \
-			exec timeout -k 2 60 "$hull" run -f "$root/lora.conf" > "$root/lora.out" 2>&1) &
-		runner=$!
+		starts_air "lora" 60
 		tries=0
 		until grep -q 'la | got pong' "$root/lora.out" 2> /dev/null || [ "$tries" -ge 60 ]; do
 			tries=$((tries + 1))
@@ -1259,7 +1278,7 @@ if [ -n "${LORA_FW:-}" ] && [ -n "${LORA_QEMU:-}" ] && [ -n "${esp:-}" ] && [ -L
 		for board in la lb ls lv; do
 			XDG_RUNTIME_DIR=$root/run-lora timeout 30 "$hull" stop "$board" > /dev/null 2>&1
 		done
-		wait "$runner"
+		wait $runner
 		grep -q 'la | got pong' "$root/lora.out" && break
 	done
 	cases=$((cases + 1))
@@ -1292,9 +1311,7 @@ if [ -n "${LORA_FW:-}" ] && [ -n "${LORA_QEMU:-}" ] && [ -n "${esp:-}" ] && [ -L
 	ranged() { # DISTANCE V3_DISTANCE WAITS
 		printf '(machines\n  (lc (backend pc) (source "image:./la.fw") (tuning (pc (machine heltec-wifi-lora-32) (lora "range"))))\n  (ld (backend pc) (source "image:./lb.fw") (tuning (pc (machine ttgo-lora32) (lora "range"))))\n  (le (backend pc) (source "image:./lv.fw") (tuning (pc (machine heltec-wifi-lora-32-v3) (lora "range")))))\n' \
 			> "$root/range.conf"
-		(cd "$root" && XDG_RUNTIME_DIR=$root/run-lora HULL_ESP_LORA_QEMU=$LORA_QEMU \
-			exec timeout -k 2 60 "$hull" run -f "$root/range.conf" > "$root/range.out" 2>&1) &
-		runner=$!
+		starts_air "range" 60
 		tries=0
 		until { XDG_RUNTIME_DIR=$root/run-lora "$hull" air range place lc 0 0 &&
 		        XDG_RUNTIME_DIR=$root/run-lora "$hull" air range place ld "$1" 0 &&
@@ -1314,7 +1331,7 @@ if [ -n "${LORA_FW:-}" ] && [ -n "${LORA_QEMU:-}" ] && [ -n "${esp:-}" ] && [ -L
 		XDG_RUNTIME_DIR=$root/run-lora timeout 30 "$hull" stop lc > /dev/null 2>&1
 		XDG_RUNTIME_DIR=$root/run-lora timeout 30 "$hull" stop ld > /dev/null 2>&1
 		XDG_RUNTIME_DIR=$root/run-lora timeout 30 "$hull" stop le > /dev/null 2>&1
-		wait "$runner"
+		wait $runner
 	}
 	ranged 100 1000 60
 	cases=$((cases + 1))
@@ -1340,9 +1357,7 @@ if [ -n "${LORA_FW:-}" ] && [ -n "${LORA_QEMU:-}" ] && [ -n "${esp:-}" ] && [ -L
 		cp "$LORA_FW/fsk-second.flash" "$root/fb.fw"
 		printf '(machines\n  (fa (backend pc) (source "image:./fa.fw") (tuning (pc (machine heltec-wifi-lora-32) (lora "fsk"))))\n  (fb (backend pc) (source "image:./fb.fw") (tuning (pc (machine ttgo-lora32) (lora "fsk")))))\n' \
 			> "$root/fsk.conf"
-		(cd "$root" && XDG_RUNTIME_DIR=$root/run-lora HULL_ESP_LORA_QEMU=$LORA_QEMU \
-			exec timeout -k 2 60 "$hull" run -f "$root/fsk.conf" > "$root/fsk.out" 2>&1) &
-		runner=$!
+		starts_air "fsk" 60
 		tries=0
 		until { XDG_RUNTIME_DIR=$root/run-lora "$hull" air fsk place fa 0 0 &&
 		        XDG_RUNTIME_DIR=$root/run-lora "$hull" air fsk place fb "$1" 0; } > "$root/place.out" 2>&1 ||
@@ -1360,7 +1375,7 @@ if [ -n "${LORA_FW:-}" ] && [ -n "${LORA_QEMU:-}" ] && [ -n "${esp:-}" ] && [ -L
 		XDG_RUNTIME_DIR=$root/run-lora timeout 10 "$hull" segment lora-fsk > "$root/fsk.counts" 2>&1
 		XDG_RUNTIME_DIR=$root/run-lora timeout 30 "$hull" stop fa > /dev/null 2>&1
 		XDG_RUNTIME_DIR=$root/run-lora timeout 30 "$hull" stop fb > /dev/null 2>&1
-		wait "$runner"
+		wait $runner
 	}
 	fsk_pair 300 60
 	cases=$((cases + 1))
@@ -1385,9 +1400,7 @@ if [ -n "${LORA_FW:-}" ] && [ -n "${LORA_QEMU:-}" ] && [ -n "${esp:-}" ] && [ -L
 		cp "$LORA_FW/lora-slow-first.flash" "$root/lf.fw"
 		printf '(machines\n  (ca (backend pc) (source "image:./lf.fw") (tuning (pc (machine heltec-wifi-lora-32) (lora "chorus"))))\n  (cb (backend pc) (source "image:./lo.fw") (tuning (pc (machine heltec-wifi-lora-32) (lora "chorus"))))\n  (cc (backend pc) (source "image:./lo.fw") (tuning (pc (machine ttgo-lora32) (lora "chorus")))))\n' \
 			> "$root/chorus.conf"
-		(cd "$root" && XDG_RUNTIME_DIR=$root/run-lora HULL_ESP_LORA_QEMU=$LORA_QEMU \
-			exec timeout -k 2 150 "$hull" run -f "$root/chorus.conf" > "$root/chorus.out" 2>&1) &
-		runner=$!
+		starts_air "chorus" 150
 		tries=0
 		until { XDG_RUNTIME_DIR=$root/run-lora "$hull" air chorus place ca 0 0 &&
 		        XDG_RUNTIME_DIR=$root/run-lora "$hull" air chorus place cb 100 0 &&
@@ -1409,7 +1422,7 @@ if [ -n "${LORA_FW:-}" ] && [ -n "${LORA_QEMU:-}" ] && [ -n "${esp:-}" ] && [ -L
 		XDG_RUNTIME_DIR=$root/run-lora timeout 30 "$hull" stop ca > /dev/null 2>&1
 		XDG_RUNTIME_DIR=$root/run-lora timeout 30 "$hull" stop cb > /dev/null 2>&1
 		XDG_RUNTIME_DIR=$root/run-lora timeout 30 "$hull" stop cc > /dev/null 2>&1
-		wait "$runner"
+		wait $runner
 	}
 	chorus 100 160
 	cases=$((cases + 1))
@@ -1433,9 +1446,7 @@ if [ -n "${LORA_FW:-}" ] && [ -n "${LORA_QEMU:-}" ] && [ -n "${esp:-}" ] && [ -L
 		cp "$LORA_FW/$9.flash" "$root/${8}.fw"
 		printf '(machines\n  (%s (backend pc) (source "image:./%s.fw") (tuning (pc (machine %s) (lora "%s"))))\n  (%s (backend pc) (source "image:./%s.fw") (tuning (pc (machine %s) (lora "%s"))))\n  (%s (backend pc) (source "image:./%s.fw") (tuning (pc (machine %s) (lora "%s")))))\n' \
 			"$2" "$2" "$4" "$1" "$5" "$5" "$7" "$1" "$8" "$8" "${10}" "$1" > "$root/$1.conf"
-		(cd "$root" && XDG_RUNTIME_DIR=$root/run-lora HULL_ESP_LORA_QEMU=$LORA_QEMU \
-			exec timeout -k 2 60 "$hull" run -f "$root/$1.conf" > "$root/$1.out" 2>&1) &
-		runner=$!
+		starts_air "$1" 60
 		tries=0
 		until { XDG_RUNTIME_DIR=$root/run-lora "$hull" air "$1" place "$2" 0 0 &&
 		        XDG_RUNTIME_DIR=$root/run-lora "$hull" air "$1" place "$5" 300 0 &&
@@ -1456,7 +1467,7 @@ if [ -n "${LORA_FW:-}" ] && [ -n "${LORA_QEMU:-}" ] && [ -n "${esp:-}" ] && [ -L
 		XDG_RUNTIME_DIR=$root/run-lora timeout 30 "$hull" stop "$2" > /dev/null 2>&1
 		XDG_RUNTIME_DIR=$root/run-lora timeout 30 "$hull" stop "$5" > /dev/null 2>&1
 		XDG_RUNTIME_DIR=$root/run-lora timeout 30 "$hull" stop "$8" > /dev/null 2>&1
-		wait "$runner"
+		wait $runner
 	}
 	# A Heltec V3's SX1262 in GFSK at the SX1276's FSK settings -- 9.6
 	# kbit/s, 9.6 kHz, sync word 2d d4 12 34, a length byte, CCITT's CRC --
@@ -1521,9 +1532,7 @@ if [ -n "${LORA_FW:-}" ] && [ -n "${LORA_QEMU:-}" ] && [ -n "${esp:-}" ] && [ -L
 				"$1" "$1" "$5" "$6" "$3" "$4" "$air" >> "$root/$air.conf"
 		done
 		printf ')\n' >> "$root/$air.conf"
-		(cd "$root" && XDG_RUNTIME_DIR=$root/run-lora HULL_ESP_LORA_QEMU=$LORA_QEMU \
-			exec timeout -k 2 60 "$hull" run -f "$root/$air.conf" > "$root/$air.out" 2>&1) &
-		runner=$!
+		starts_air "$air" 60
 		tries=0
 		until grep -q "$first | got pong" "$root/$air.out" 2> /dev/null || [ "$tries" -ge "$waits" ]; do
 			tries=$((tries + 1))
@@ -1534,7 +1543,7 @@ if [ -n "${LORA_FW:-}" ] && [ -n "${LORA_QEMU:-}" ] && [ -n "${esp:-}" ] && [ -L
 		for name in $names; do
 			XDG_RUNTIME_DIR=$root/run-lora timeout 30 "$hull" stop "$name" > /dev/null 2>&1
 		done
-		wait "$runner"
+		wait $runner
 	}
 	# A CC1101 and an SX1276 in FSK set alike -- 868 MHz, 9.6 kbit/s, 9.5
 	# and 9.6 kHz, the sync word d3 91, a length byte, the IBM CRC -- 300 m
@@ -1617,7 +1626,7 @@ if [ -n "${LORA_FW:-}" ] && [ -n "${LORA_QEMU:-}" ] && [ -n "${esp:-}" ] && [ -L
 		sleep 0.5
 	done
 	XDG_RUNTIME_DIR=$root/run-lora timeout 30 "$hull" stop late > /dev/null 2>&1
-	wait "$runner"
+	wait $runner
 	cases=$((cases + 1))
 	tr -d '\r' < "$root/late.out" | grep -q '^goodbye' && tr -d '\r' < "$root/late.out" | grep -q '^done' &&
 		[ "$(grep -c 'guest SoftAP late up' "$root/late.out")" -eq 2 ] ||
@@ -1627,7 +1636,8 @@ fi
 # nRF24L01+s on ESP32s' VSPI (CSN 5, CE 4, IRQ 16), on one air by their
 # places (section 8.2): a sender 5 m from a listener, -61 dBm at 0 dBm
 # and 1 Mbit/s, its five packets of growing length (dynamic payloads)
-# acknowledged -- TX_DS, each ACK with the listener's ack payload -- and
+# acknowledged -- TX_DS, each ACK with the listener's ack payload, of
+# which the air may lose one and the packet be sent again -- and
 # RPD set above -64; a second sender 300 m off, -114 against the -85 a
 # receiver hears at 1 Mbit/s, retransmitting 15 times and saying MAX_RT,
 # its packets counted lost at the listener. Each sends one packet by
@@ -1660,7 +1670,7 @@ if [ -n "${LORA_FW:-}" ] && [ -n "${LORA_QEMU:-}" ] && [ -n "${esp:-}" ] && [ -L
 		fail "an ESP32's firmware did not write and read its nRF24L01+" "$(cat "$root/nrf24.out")"
 	cases=$((cases + 1))
 	[ "$(grep -c 'na | sent [1-5] arc' "$root/nrf24.out")" -eq 5 ] && grep -q 'na | ack ack0' "$root/nrf24.out" &&
-		grep -q 'na | ack ack4' "$root/nrf24.out" ||
+		[ "$(grep -c 'na | ack ack[0-4]' "$root/nrf24.out")" -ge 4 ] ||
 		fail "5 m off, the sender's packets were not all acknowledged with ack payloads" "$(cat "$root/nrf24.out")"
 	cases=$((cases + 1))
 	grep -q 'nb | got ping 1 pipe 1 width 6 rpd 1' "$root/nrf24.out" &&
@@ -2982,7 +2992,7 @@ fi
 if [ -n "${CAN_AVR:-}" ] && [ -n "${FLASH_FW:-}" ] && [ -x "$(dirname "${LORA_QEMU:-/none/none}")/qemu-system-avr" ]; then
 	cp "$CAN_AVR" "$root/cu.fw"
 	cp "$FLASH_FW/can_l4.elf" "$root/cl.fw"
-	printf '(machines\n  (cu (backend pc) (source "image:./cu.fw") (tuning (pc (machine arduino-uno) (can "parts") (icount 4))))\n  (cv (backend pc) (source "image:./cu.fw") (tuning (pc (machine arduino-uno) (can "slow") (can_crystal 8000000) (icount 4))))\n  (cl (backend pc) (source "image:./cl.fw") (tuning (pc (machine b-l475e-iot01a) (can "parts") (icount 3)))))\n' \
+	printf '(machines\n  (cu (backend pc) (source "image:./cu.fw") (tuning (pc (machine arduino-uno) (can "parts") (icount 6))))\n  (cv (backend pc) (source "image:./cu.fw") (tuning (pc (machine arduino-uno) (can "slow") (can_crystal 8000000) (icount 6))))\n  (cl (backend pc) (source "image:./cl.fw") (tuning (pc (machine b-l475e-iot01a) (can "parts") (icount 6)))))\n' \
 		> "$root/canparts.conf"
 	: > "$root/canparts.out"
 	(cd "$root" && XDG_RUNTIME_DIR=$root/run-lora HULL_ESP_LORA_QEMU=$LORA_QEMU \

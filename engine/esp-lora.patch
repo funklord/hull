@@ -70,6 +70,87 @@ index 30bf850..7fdc04c 100644
              }
              seqlock_write_unlock(&timers_state.vm_clock_seqlock,
                                   &timers_state.vm_clock_lock);
+diff --git a/accel/tcg/internal-target.h b/accel/tcg/internal-target.h
+index fe10972..4024262 100644
+--- a/accel/tcg/internal-target.h
++++ b/accel/tcg/internal-target.h
+@@ -67,6 +67,12 @@ void tb_invalidate_phys_range_fast(ram_addr_t ram_addr,
+                                    unsigned size,
+                                    uintptr_t retaddr);
+ G_NORETURN void cpu_io_recompile(CPUState *cpu, uintptr_t retaddr);
++bool tb_insn_does_io(vaddr pc);
++#else
++static inline bool tb_insn_does_io(vaddr pc)
++{
++    return false;
++}
+ #endif /* CONFIG_SOFTMMU */
+ 
+ bool tb_invalidate_phys_page_unwind(tb_page_addr_t addr, uintptr_t pc);
+diff --git a/accel/tcg/translate-all.c b/accel/tcg/translate-all.c
+index fdf6d8a..d3ba781 100644
+--- a/accel/tcg/translate-all.c
++++ b/accel/tcg/translate-all.c
+@@ -593,6 +593,21 @@ void tb_check_watchpoint(CPUState *cpu, uintptr_t retaddr)
+ }
+ 
+ #ifndef CONFIG_USER_ONLY
++/*
++ * The instructions found to do device I/O from the middle of a TB, by their
++ * addresses' low bits: translator_loop() ends a TB at one of them, so that a
++ * loop polling a register leaves its TB by an exception once and not each time
++ * round. One forgotten, another being kept in its place, is found again; one
++ * that no longer does I/O makes its TB a shorter one and no more. Only with
++ * icount, whose CPUs take turns in one thread.
++ */
++static vaddr io_insns[4096];
++
++bool tb_insn_does_io(vaddr pc)
++{
++    return io_insns[(pc >> 1) % ARRAY_SIZE(io_insns)] == pc + 1;
++}
++
+ /*
+  * In deterministic execution mode, instructions doing device I/Os
+  * must be at the end of the TB.
+@@ -623,6 +638,14 @@ void cpu_io_recompile(CPUState *cpu, uintptr_t retaddr)
+         cc->tcg_ops->io_recompile_replay_branch(cpu, tb)) {
+         cpu->neg.icount_decr.u16.low++;
+         n = 2;
++    } else {
++        vaddr pc = cpu->cc->get_pc(cpu);
++
++        /* Translated anew with its end here. A delay slot is an end already. */
++        if (!tb_insn_does_io(pc)) {
++            io_insns[(pc >> 1) % ARRAY_SIZE(io_insns)] = pc + 1;
++            tb_phys_invalidate(tb, -1);
++        }
+     }
+ 
+     /*
+diff --git a/accel/tcg/translator.c b/accel/tcg/translator.c
+index cbad00a..fa4a633 100644
+--- a/accel/tcg/translator.c
++++ b/accel/tcg/translator.c
+@@ -148,6 +148,8 @@ void translator_loop(CPUState *cpu, TranslationBlock *tb, int *max_insns,
+     db->plugin_enabled = plugin_enabled;
+ 
+     while (true) {
++        const vaddr insn_pc = db->pc_next;
++
+         *max_insns = ++db->num_insns;
+         ops->insn_start(db, cpu);
+         db->insn_start = tcg_last_op();
+@@ -188,7 +190,8 @@ void translator_loop(CPUState *cpu, TranslationBlock *tb, int *max_insns,
+ 
+         /* Stop translation if the output buffer is full,
+            or we have executed all of the allowed instructions.  */
+-        if (tcg_op_buf_full() || db->num_insns >= db->max_insns) {
++        if (tcg_op_buf_full() || db->num_insns >= db->max_insns ||
++            ((cflags & CF_USE_ICOUNT) && tb_insn_does_io(insn_pc))) {
+             db->is_jmp = DISAS_TOO_MANY;
+             break;
+         }
 diff --git a/hw/arm/Kconfig b/hw/arm/Kconfig
 index 1b25e73..b76492b 100644
 --- a/hw/arm/Kconfig
@@ -1672,7 +1753,7 @@ index 0000000..2fd064a
 +mv "$dir/h" hw/arm/stm32_loader.h
 diff --git a/hw/arm/stm32_parts.c b/hw/arm/stm32_parts.c
 new file mode 100644
-index 0000000..f27898b
+index 0000000..7177e34
 --- /dev/null
 +++ b/hw/arm/stm32_parts.c
 @@ -0,0 +1,1444 @@
@@ -1848,7 +1929,7 @@ index 0000000..f27898b
 +        if (!timer_pending(s->timer) || timer_expire_time_ns(s->timer) != when) {
 +            timer_mod(s->timer, when);
 +        }
-+    } else {
++    } else if (timer_pending(s->timer)) {
 +        timer_del(s->timer);
 +    }
 +}
