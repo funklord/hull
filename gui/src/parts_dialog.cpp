@@ -208,8 +208,9 @@ void parts_dialog::reload_chosen()
 					box->setValue(values[i].first);
 				}
 	}
-	/* A colour display on SPI, seen as the board is held: a PNG of hull's. */
-	if (chosen->text(1) == QLatin1String("st7789") || chosen->text(1) == QLatin1String("ili9341")) {
+	/* A display on SPI, seen as the board is held: a PNG of hull's. */
+	if (chosen->text(1) == QLatin1String("st7789") || chosen->text(1) == QLatin1String("ili9341") ||
+	    chosen->text(1) == QLatin1String("ssd1680")) {
 		QTemporaryDir place;
 		QProcess      take;
 		const QString file = place.filePath(QStringLiteral("screen.png"));

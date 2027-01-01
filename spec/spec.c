@@ -932,7 +932,7 @@ static const schema i2c = TABLE(i2c_keys);
  * that selects it, by the chip's number or its port, and a display's own: the
  * pins it is wired to, its glass, and how far the board is turned clockwise
  * by who looks at it. */
-static const char *const spi_values[] = { "as5047p", "st7789", "ili9341", NULL };
+static const char *const spi_values[] = { "as5047p", "st7789", "ili9341", "ssd1680", NULL };
 static const char *const spi_bus_values[] = { "spi1", "spi2", "spi3", NULL };
 static const char *const spi_turn_values[] = { "0", "90", "180", "270", NULL };
 
@@ -955,6 +955,7 @@ static const key spi_keys[] = {
 	{ .name = "dc",       .type = SYMBOL, .value = board_pin },
 	{ .name = "reset",    .type = SYMBOL, .value = board_pin },
 	{ .name = "light",    .type = SYMBOL, .value = board_pin },
+	{ .name = "busy",     .type = SYMBOL, .value = board_pin },
 	{ .name = "clock",    .type = SYMBOL, .value = board_pin },
 	{ .name = "data",     .type = SYMBOL, .value = board_pin },
 	{ .name = "width",    .type = COUNT },

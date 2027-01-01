@@ -1875,6 +1875,42 @@ elsewhere glass 240 240 display on backlight 100 % unheard: the bus is on other 
 back glass 240 240 display off backlight 100 %
 SEEN
 	}
+	# inks NAME MACHINE IMAGE DISPLAY SPI SCK MOSI CS DC RESET BUSY: MicroPython
+	# on the board's e-paper, as `draws` on a colour display.
+	inks() {
+		name=$1
+		machine=$2
+		printf '(machine (backend pc) (hostname "%s") %s (source "image:./%s") (tuning (pc (machine %s) (icount 3) %s)))\n' \
+			"$name" "$([ "$machine" = esp32s3 ] && echo '(memory "8M")')" "$3" "$machine" "$4" > "$root/$name.conf"
+		shift 4
+		(cd "$root" && XDG_RUNTIME_DIR=$root/run-lora HULL_ESP_LORA_QEMU=$LORA_QEMU \
+			exec timeout -k 2 280 "$hull" run -f "$root/$name.conf" > "$root/$name.out" 2>&1) &
+		runner=$!
+		tries=0
+		until grep -aq 'MicroPython v' "$root/$name.out" 2> /dev/null || [ "$tries" -ge 120 ]; do
+			tries=$((tries + 1))
+			sleep 0.5
+		done
+		sleep 2
+		said=$(XDG_RUNTIME_DIR=$root/run-lora timeout 200 python3 -I "$(cd "$(dirname "$0")" && pwd)/board/mp_epaper.py" "$hull" "$name" "$root/$name.out" "$root/$name.png" "$@" 2>&1)
+		XDG_RUNTIME_DIR=$root/run-lora timeout 30 "$hull" stop "$name" > /dev/null 2>&1
+		wait "$runner"
+		while read -r what wanted; do
+			cases=$((cases + 1))
+			printf '%s\n' "$said" | grep -qxF "$what $wanted" ||
+				fail "an e-paper on $machine: $what is not \`$wanted'" "$said"
+		done <<'SEEN'
+new glass 122 250 display idle refreshes 0 full, 0 partial 122x250 808080 808080
+full True 0 glass 122 250 display idle refreshes 1 full, 0 partial 122x250 ffffff 000000 000000 ffffff ffffff
+partial True glass 122 250 display idle refreshes 1 full, 1 partial 122x250 000000 000000 000000 ffffff
+ghost 1 122x250 ffffff 000000
+cleared 1 122x250 ffffff ffffff
+lost 1 122x250 ffffff 000000 ffffff
+asleep 1 glass 122 250 display asleep refreshes 4 full, 2 partial 122x250 000000 ffffff
+woken 0 122x250 000000 000000 ffffff
+broken 0 glass 122 250 display idle refreshes 5 full, 3 partial 122x250 808080 808080
+SEEN
+	}
 	# reads_onewire NAME MACHINE IMAGE PIN [RUN [DATA]]: three thermometers
 	# on one line, found and read by MicroPython's own driver.
 	reads_onewire() {
@@ -2330,6 +2366,8 @@ open(sys.argv[1], "wb").write(d)' "$root/nand.img"
 		reads_onewire mpo esp32-devkitc mp.fw 21
 		draws mpl esp32 mp.fw '(spi (device (type ili9341) (bus spi3) (clock 18) (data 23) (select 5) (dc 16) (reset 22) (light 4) (name lcd) (width 240) (height 240)))' \
 			ili9341 0 2 18 23 5 16 22 4 21
+		inks mpe esp32 mp.fw '(spi (device (type ssd1680) (bus spi3) (clock 18) (data 23) (select 5) (dc 16) (reset 22) (busy 4) (name paper)))' \
+			2 18 23 5 16 22 4
 		# Asleep: light and deep by the timer, the RTC's memory kept, and
 		# deep until a pin is driven, on a board that asked for no radio.
 		python3 -I "$(cd "$(dirname "$0")" && pwd)/board/mp_sound.py" heard "$root/heard.wav"
@@ -2509,6 +2547,8 @@ open(sys.argv[2], "wb").write(d + b"\xff" * (4 * 1024 * 1024 - len(d)))' "$c6" "
 		reads_i2c c6i esp32-c6-devkitc-1 c6mp.fw 6 7
 		reads_onewire c6o esp32-c6-devkitc-1 c6mp.fw 11
 		draws c6l waveshare-esp32c6-lcd-1-3 c6mp.fw '' st7789 0 1 7 6 14 15 21 22 4
+		inks c6e esp32c6 c6mp.fw '(spi (device (type ssd1680) (bus spi2) (clock 7) (data 6) (select 14) (dc 15) (reset 21) (busy 22) (name paper)))' \
+			1 7 6 14 15 21 22
 		reads_buses c6s esp32-c6-devkitc-1 c6mp.fw 2 3
 		# A C6's supply dipping, `supply dip`: ESP-IDF's bootloader turns its
 		# brown-out detector on (LP_ANA_BOD_MODE0_CNTL), so the dip resets it
@@ -2622,6 +2662,8 @@ open(sys.argv[2], "wb").write(d + b"\xff" * (4 * 1024 * 1024 - len(d)))' "$c6" "
 		reads_onewire s3o heltec-wifi-lora-32-v3 s3mp.fw 7
 		draws s3l esp32s3 s3mp.fw '(spi (device (type st7789) (bus spi3) (clock 12) (data 11) (select 10) (dc 9) (reset 14) (light 21) (turn 90) (name lcd) (width 240) (height 240)))' \
 			st7789 90 2 12 11 10 9 14 21 13
+		inks s3e esp32s3 s3mp.fw '(spi (device (type ssd1680) (bus spi3) (clock 12) (data 11) (select 10) (dc 9) (reset 14) (busy 21) (name paper)))' \
+			2 12 11 10 9 14 21
 		python3 -I "$(cd "$(dirname "$0")" && pwd)/board/mp_sound.py" heard "$root/heard.wav"
 		printf '(machine (backend pc) (hostname "s3mp") (memory "8M") (source "image:./s3mp.fw") (tuning (pc (machine heltec-wifi-lora-32-v3) (speaker "./s3mp.wav") (microphone "./heard.wav") (lora "s3") (icount 3))))\n' \
 			> "$root/s3mp.conf"
@@ -2955,6 +2997,8 @@ open(sys.argv[2], "wb").write(d + b"\xff" * (4 * 1024 * 1024 - len(d)))' "$c3" "
 		reads_onewire c3o esp32-c3-devkitm-1 c3.fw 7
 		draws c3l esp32c3 c3.fw '(spi (device (type st7789) (bus spi2) (clock 4) (data 6) (select 7) (dc 5) (reset 8) (light 3) (name lcd) (width 240) (height 240)))' \
 			st7789 0 1 4 6 7 5 8 3 10
+		inks c3e esp32c3 c3.fw '(spi (device (type ssd1680) (bus spi2) (clock 4) (data 6) (select 7) (dc 5) (reset 8) (busy 3) (name paper)))' \
+			1 4 6 7 5 8 3
 		# Its sleep, light and deep, by the timer.
 		python3 -I "$(cd "$(dirname "$0")" && pwd)/board/mp_sound.py" heard "$root/heard.wav"
 		printf '(machine (backend pc) (hostname "c3s") (source "image:./c3.fw") (tuning (pc (machine esp32c3) (speaker "./c3s.wav") (microphone "./heard.wav") (icount 3))))\n' \
@@ -3038,7 +3082,10 @@ for parts in 'arduino-uno) (i2c (device (type sht31))|is of a board with an ESP3
 	'esp32) (spi (device (type st7789) (bus spi3) (select 5))|is wired to a (bus ...), a (select PIN) and a (dc PIN)' \
 	'esp32c6) (spi (device (type st7789) (bus spi3) (select 5) (dc 4))|spi1 is the flash.s' \
 	'esp32) (spi (device (type st7789) (bus spi3) (select 5) (dc 4) (width 320) (height 240))|is 240 wide and 320 high at most' \
-	'esp32) (spi (device (type st7789) (bus spi3) (select 5) (dc 4)) (device (type ili9341) (bus spi2) (select 6) (dc 4))|one colour display at most' \
+	'esp32) (spi (device (type st7789) (bus spi3) (select 5) (dc 4)) (device (type ili9341) (bus spi2) (select 6) (dc 4))|one display on its SPI at most' \
+	'esp32) (spi (device (type st7789) (bus spi3) (select 5) (dc 4) (busy 6))|(busy PIN) is an e-paper.s' \
+	'esp32) (spi (device (type ssd1680) (bus spi3) (select 5) (dc 4) (light 6))|an e-paper has no (light ...)' \
+	'esp32) (spi (device (type ssd1680) (bus spi3) (select 5) (dc 4) (width 250) (height 122))|glass is 176 wide and 296 high' \
 	'arduino-uno) (slow_clock 80|is of an ESP32.s, C3.s, C6.s, S3.s or ESP8266.s slow oscillator' \
 	'esp32c3) (slow_clock 20|50 to 200, a percentage' \
 	'esp32c3) (wifi (ssid "n") (rekey 5)|is how many seconds, a day.s at most' \

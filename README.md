@@ -187,7 +187,9 @@ them has:
   240)))`, or the one a
   `waveshare-esp32c6-lcd-1-3` comes with: `hull screenshot ID now.png` writes
   what is seen on it, dark without its backlight, and hull-gui's Board Parts
-  shows it as it changes.
+  shows it as it changes. An e-paper on an SSD1680 is `(type ssd1680)` with
+  its `(busy PIN)`, refreshed whole or in part as slowly as one is, ghosts
+  included.
 - **Thermometers on a wire.** `(onewire (device (type ds18b20) (pin 4)))`
   puts a DS18B20 on a pin of an ESP32's, C3's, C6's, S3's, ESP8266's,
   STM32L475's or Arduino's, several on one line if wanted; `hull exec ID --

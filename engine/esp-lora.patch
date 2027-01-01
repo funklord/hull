@@ -9355,8 +9355,466 @@ index 9fd0b5a..5219b1c 100644
    'nmi.c',
    'null-machine.c',
    'numa.c',
+diff --git a/hw/display/epaper.c b/hw/display/epaper.c
+new file mode 100644
+index 0000000..123aeaf
+--- /dev/null
++++ b/hw/display/epaper.c
+@@ -0,0 +1,413 @@
++/*
++ * epaper.c -- an SSD1680, the controller of most small black and white
++ * e-papers, by its datasheet (Solomon Systech, rev 0.14): its two memories of
++ * 176 by 296 written through a window in any of the eight orders, the stages
++ * of an update by 0x22 and 0x20, BUSY for as long as each takes, and deep
++ * sleep, out of which a reset alone wakes it.
++ *
++ * What a refresh does to a pixel is its waveform's, chosen by the pixel's bit
++ * in both memories. The makers' own ones are in the chip: display mode 1
++ * drives every pixel to what 0x24's memory says, and mode 2 those alone that
++ * differ from 0x26's, so that a firmware which does not keep the picture
++ * showing in that one sees here the ghosts it would see there. Of a waveform
++ * written by 0x32 the last voltage of each table is what the pixel is left at.
++ * The glass keeps its picture through reset, sleep and a refresh broken off,
++ * whose pixels are then neither black nor white.
++ *
++ * Its memories hold noise from power-on. The times are those of a 2.13 inch
++ * panel at 25 degrees, which the datasheet leaves to the glass.
++ *
++ * Not modelled: red ink, reading it, the gate's scan orders and start, its
++ * border, its voltages, and the checks by 0x14, 0x15, 0x28 and 0x34.
++ */
++
++#include "qemu/osdep.h"
++#include "qemu/log.h"
++#include "qemu/timer.h"
++#include "epaper.h"
++
++#define ROW_BYTES  (EPAPER_COLUMNS / 8)
++#define RESET_MS   1
++#define ANALOG_MS  40
++#define LOAD_MS    5
++#define MODE_1_MS  2000
++#define MODE_2_MS  300
++#define PATTERN_MS 2
++#define FRAME_MS   20
++#define LUT_BYTES  153
++
++enum {
++    DRIVER_OUTPUT = 0x01, GATE_START = 0x0f, DEEP_SLEEP = 0x10, DATA_ENTRY = 0x11, SW_RESET = 0x12, SENSOR = 0x18,
++    ACTIVATE = 0x20, UPDATE_1 = 0x21, UPDATE_2 = 0x22, WRITE_BW = 0x24, WRITE_RED = 0x26, WRITE_LUT = 0x32,
++    X_RANGE = 0x44, Y_RANGE = 0x45, PATTERN_RED = 0x46, PATTERN_BW = 0x47, X_AT = 0x4e, Y_AT = 0x4f, NOP = 0x7f,
++};
++/* The stages 0x22 turns on. */
++enum {
++    CLOCK_ON = 0x80, ANALOG_ON = 0x40, TEMPERATURE = 0x20, LOAD_LUT = 0x10, MODE_2 = 0x08, DISPLAY = 0x04,
++    ANALOG_OFF = 0x02, CLOCK_OFF = 0x01,
++};
++enum { LEFT, BLACK, WHITE, RED };       /* what a table leaves a pixel at, as VSS, VSH1, VSL and VSH2 are written */
++
++struct Epaper {
++    qemu_irq busy;
++    QEMUTimer *done;
++    bool held, asleep, working, drawing, clocked, analog;
++    uint8_t command, args[4];
++    unsigned got;
++    uint8_t entry, update, sensor, options;
++    unsigned lines;                     /* gates in use */
++    unsigned first[2], last[2], at[2];  /* the window and where in it: bytes across, rows down */
++    uint8_t lut[LUT_BYTES];
++    bool loaded, custom;                /* a waveform is there; and by 0x32 */
++    uint8_t table[4];                   /* what it does, by red's bit and the other's */
++    unsigned lasts;                     /* in ms */
++    unsigned full, partial;
++    uint8_t ram[2][EPAPER_ROWS][ROW_BYTES];
++    uint8_t glass[EPAPER_ROWS][EPAPER_COLUMNS];
++};
++
++static void complain(const char *what)
++{
++    qemu_log_mask(LOG_GUEST_ERROR, "ssd1680: %s\n", what);
++}
++
++static void work(Epaper *e, unsigned ms)
++{
++    e->working = true;
++    qemu_set_irq(e->busy, 1);
++    timer_mod(e->done, qemu_clock_get_ms(QEMU_CLOCK_VIRTUAL) + ms);
++}
++
++static void noise(Epaper *e)
++{
++    uint8_t *byte = (uint8_t *)e->ram;
++    uint32_t v = 0x1680;
++
++    for (size_t i = 0; i < sizeof e->ram; i++) {
++        v = v * 1103515245u + 12345u;
++        byte[i] = v >> 16;
++    }
++}
++
++static void defaults(Epaper *e)
++{
++    e->command = NOP;
++    e->got = 0;
++    e->entry = 3;
++    e->update = 0xff;
++    e->sensor = 0x48;
++    e->options = 0;
++    e->lines = EPAPER_ROWS;
++    e->first[0] = e->first[1] = e->at[0] = e->at[1] = 0;
++    e->last[0] = ROW_BYTES - 1;
++    e->last[1] = EPAPER_ROWS - 1;
++    e->loaded = e->custom = e->clocked = e->analog = false;
++}
++
++/* What the glass is to be at a pixel, or LEFT where nothing drives it. */
++static unsigned drives(const Epaper *e, unsigned x, unsigned y)
++{
++    unsigned bit[2];
++
++    for (unsigned which = 0; which < 2; which++) {
++        const unsigned option = e->options >> 4 * which & 15;
++
++        bit[which] = option & 4 ? 0 : e->ram[which][y][x / 8] >> (7 - x % 8) & 1;
++        bit[which] ^= option >> 3;
++    }
++    return y < e->lines ? e->table[bit[1] << 1 | bit[0]] : LEFT;
++}
++
++/* The refresh is over, or was broken off in the middle. */
++static void drawn(Epaper *e, bool whole)
++{
++    for (unsigned y = 0; y < EPAPER_ROWS; y++) {
++        for (unsigned x = 0; x < EPAPER_COLUMNS; x++) {
++            const unsigned to = drives(e, x, y);
++
++            if (to != LEFT) {
++                e->glass[y][x] = !whole ? 128 : to == WHITE ? 255 : 0;
++            }
++        }
++    }
++    e->drawing = false;
++}
++
++static void finished(void *opaque)
++{
++    Epaper *e = opaque;
++
++    if (e->drawing) {
++        drawn(e, true);
++    }
++    e->working = false;
++    qemu_set_irq(e->busy, 0);
++}
++
++/* What 0x32's waveform does by each of its tables: twelve groups of four
++ * phases, a table's voltages two bits each, and then how many frames each
++ * phase is, how often its half of the group and the group are gone through. */
++static void read_lut(Epaper *e)
++{
++    unsigned frames = 0;
++
++    for (unsigned which = 0; which < 4; which++) {
++        e->table[which] = LEFT;
++    }
++    for (unsigned group = 0; group < 12; group++) {
++        const uint8_t *time = e->lut + 60 + 7 * group;
++        const unsigned phase[4] = { time[0], time[1], time[3], time[4] };
++
++        frames += (time[6] + 1) * ((phase[0] + phase[1]) * (time[2] + 1) + (phase[2] + phase[3]) * (time[5] + 1));
++        for (unsigned which = 0; which < 4; which++) {
++            for (unsigned i = 0; i < 4; i++) {
++                const unsigned volts = e->lut[12 * which + group] >> (6 - 2 * i) & 3;
++
++                if (phase[i] > 0 && volts != 0) {
++                    e->table[which] = volts == RED ? BLACK : volts;
++                }
++            }
++        }
++    }
++    e->lasts = MIN(frames * FRAME_MS, 60000);
++    e->loaded = e->custom = true;
++}
++
++static void activate(Epaper *e)
++{
++    static const uint8_t own[2][4] = { { BLACK, WHITE, BLACK, WHITE }, { LEFT, WHITE, BLACK, LEFT } };
++    const bool second = e->update & MODE_2;
++    unsigned ms = 0;
++
++    e->clocked |= (e->update & CLOCK_ON) != 0;
++    if (!e->clocked) {
++        complain("an update with its clock off, by 0x22's bit 7, does nothing");
++        return;
++    }
++    if (e->update & ANALOG_ON && !e->analog) {
++        e->analog = true;
++        ms += ANALOG_MS;
++    }
++    if (e->update & TEMPERATURE) {
++        ms += LOAD_MS;
++        if (e->sensor != 0x80) {
++            complain("the temperature read from a sensor outside, which the panel has none of: 0x18 chooses its own");
++        }
++    }
++    if (e->update & LOAD_LUT) {
++        ms += LOAD_MS;
++        memcpy(e->table, own[second], sizeof e->table);
++        e->lasts = second ? MODE_2_MS : MODE_1_MS;
++        e->loaded = true;
++        e->custom = false;
++    }
++    if (e->update & DISPLAY) {
++        if (!e->analog) {
++            complain("a refresh with its voltages off, by 0x22's bit 6, draws nothing");
++        } else if (!e->loaded) {
++            complain("a refresh with no waveform loaded draws nothing");
++        } else {
++            ms += e->lasts;
++            e->drawing = true;
++            if (e->table[0] == LEFT || e->table[3] == LEFT) {
++                e->partial++;
++            } else {
++                e->full++;
++            }
++        }
++    }
++    if (e->update & ANALOG_OFF) {
++        e->analog = false;
++        ms += LOAD_MS;
++    }
++    if (e->update & CLOCK_OFF) {
++        e->clocked = false;
++    }
++    work(e, MAX(ms, 1));
++}
++
++/* A count on from `at`, or back, in its window; true where it began anew. */
++static bool step(Epaper *e, unsigned way, bool up)
++{
++    if (e->at[way] == e->last[way]) {
++        e->at[way] = e->first[way];
++        return true;
++    }
++    e->at[way] = (e->at[way] + (up ? 1 : -1)) & 511;
++    return false;
++}
++
++static void store(Epaper *e, unsigned which, uint8_t byte)
++{
++    const unsigned inner = e->entry & 4 ? 1 : 0;
++
++    if (e->at[0] < ROW_BYTES && e->at[1] < EPAPER_ROWS) {
++        e->ram[which][e->at[1]][e->at[0]] = byte;
++    } else if (e->got == 1) {
++        complain("a picture written outside its memory");
++    }
++    if (step(e, inner, e->entry >> inner & 1)) {
++        step(e, !inner, e->entry >> !inner & 1);
++    }
++}
++
++/* 0x46 and 0x47: a memory filled with steps of `how`'s sizes. */
++static void pattern(Epaper *e, unsigned which, uint8_t how)
++{
++    static const unsigned high[] = { 8, 16, 32, 64, 128, 256, 296, 296 };
++    static const unsigned wide[] = { 8, 16, 32, 64, 128, 176, 176, 176 };
++
++    for (unsigned y = 0; y < EPAPER_ROWS; y++) {
++        for (unsigned x = 0; x < ROW_BYTES; x++) {
++            const unsigned other = (y / high[how >> 4 & 7] + 8 * x / wide[how & 7]) & 1;
++
++            e->ram[which][y][x] = (how >> 7) ^ other ? 0xff : 0;
++        }
++    }
++    work(e, PATTERN_MS);
++}
++
++void epaper_command(Epaper *e, uint8_t command)
++{
++    if (e->held || e->asleep) {
++        complain(e->held ? "a command while it is held in reset" : "a command in deep sleep, which only a reset ends");
++        return;
++    }
++    e->command = command;
++    e->got = 0;
++    if (e->working) {
++        qemu_log_mask(LOG_GUEST_ERROR, "ssd1680: command 0x%02x while BUSY is high is lost\n", command);
++        e->command = NOP;
++    } else if (command == SW_RESET) {
++        defaults(e);
++        work(e, RESET_MS);
++    } else if (command == ACTIVATE) {
++        activate(e);
++    }
++}
++
++void epaper_data(Epaper *e, uint8_t byte)
++{
++    uint8_t *a = e->args;
++
++    if (e->held || e->asleep) {
++        return;
++    }
++    e->got++;
++    switch (e->command) {
++    case WRITE_BW:
++    case WRITE_RED:
++        store(e, e->command == WRITE_RED, byte);
++        return;
++    case WRITE_LUT:
++        if (e->got <= LUT_BYTES) {
++            e->lut[e->got - 1] = byte;
++        }
++        if (e->got == LUT_BYTES) {
++            read_lut(e);
++        }
++        return;
++    }
++    if (e->got > sizeof e->args) {
++        return;
++    }
++    a[e->got - 1] = byte;
++    switch (e->command << 4 | e->got) {
++    case DRIVER_OUTPUT << 4 | 2:
++        e->lines = MIN((a[0] | (a[1] & 1) << 8) + 1, EPAPER_ROWS);
++        break;
++    case DRIVER_OUTPUT << 4 | 3:
++        if (byte & 7) {
++            qemu_log_mask(LOG_UNIMP, "ssd1680: its gates scanned in order %u are not modelled\n", byte & 7);
++        }
++        break;
++    case GATE_START << 4 | 2:
++        if (a[0] | (a[1] & 1)) {
++            qemu_log_mask(LOG_UNIMP, "ssd1680: a first gate other than its first is not modelled\n");
++        }
++        break;
++    case DEEP_SLEEP << 4 | 1:
++        if (byte & 1) {
++            e->asleep = true;
++            qemu_set_irq(e->busy, 1);
++            if (byte & 2) {
++                noise(e);               /* mode 2 does not keep it */
++            }
++        }
++        break;
++    case DATA_ENTRY << 4 | 1:
++        e->entry = byte & 7;
++        break;
++    case SENSOR << 4 | 1:
++        e->sensor = byte;
++        break;
++    case UPDATE_1 << 4 | 1:
++        e->options = byte;
++        break;
++    case UPDATE_2 << 4 | 1:
++        e->update = byte;
++        break;
++    case X_RANGE << 4 | 2:
++        e->first[0] = a[0] & 63;
++        e->last[0] = a[1] & 63;
++        break;
++    case Y_RANGE << 4 | 4:
++        e->first[1] = a[0] | (a[1] & 1) << 8;
++        e->last[1] = a[2] | (a[3] & 1) << 8;
++        break;
++    case X_AT << 4 | 1:
++        e->at[0] = byte & 63;
++        break;
++    case Y_AT << 4 | 2:
++        e->at[1] = a[0] | (a[1] & 1) << 8;
++        break;
++    case PATTERN_RED << 4 | 1:
++    case PATTERN_BW << 4 | 1:
++        pattern(e, e->command == PATTERN_RED, byte);
++        break;
++    }
++}
++
++void epaper_hold(Epaper *e, bool held)
++{
++    if (held == e->held) {
++        return;
++    }
++    e->held = held;
++    timer_del(e->done);
++    if (held) {
++        if (e->drawing) {
++            complain("held in reset in the middle of a refresh");
++            drawn(e, false);
++        }
++        e->asleep = e->working = false;
++        qemu_set_irq(e->busy, 0);
++        defaults(e);
++    } else {
++        work(e, RESET_MS);
++    }
++}
++
++uint8_t epaper_pixel(const Epaper *e, unsigned x, unsigned y)
++{
++    return e->glass[y][x];
++}
++
++const char *epaper_state(const Epaper *e, unsigned *full, unsigned *partial)
++{
++    *full = e->full;
++    *partial = e->partial;
++    return e->asleep ? "asleep" : e->working ? "busy" : "idle";
++}
++
++Epaper *epaper_new(qemu_irq busy)
++{
++    Epaper *e = g_new0(Epaper, 1);
++
++    e->busy = busy;
++    e->done = timer_new_ms(QEMU_CLOCK_VIRTUAL, finished, e);
++    memset(e->glass, 128, sizeof e->glass);
++    noise(e);
++    defaults(e);
++    return e;
++}
+diff --git a/hw/display/epaper.h b/hw/display/epaper.h
+new file mode 100644
+index 0000000..8a3837c
+--- /dev/null
++++ b/hw/display/epaper.h
+@@ -0,0 +1,33 @@
++/*
++ * epaper.h -- an e-paper's controller, which spi_panel.c has on an ESP's SPI.
++ */
++
++#ifndef HW_DISPLAY_EPAPER_H
++#define HW_DISPLAY_EPAPER_H
++
++#include "hw/irq.h"
++
++#define EPAPER_COLUMNS 176u
++#define EPAPER_ROWS    296u
++
++typedef struct Epaper Epaper;
++
++/* An SSD1680 whose BUSY is `busy`, NULL where it is wired to none. */
++Epaper *epaper_new(qemu_irq busy);
++
++/* RES# held low, or let go. */
++void epaper_hold(Epaper *e, bool held);
++
++/* A byte with D/C low, and one with it high. */
++void epaper_command(Epaper *e, uint8_t command);
++void epaper_data(Epaper *e, uint8_t byte);
++
++/* The glass at `x`, `y`: 0 black, 255 white, 128 where nothing has driven it
++ * yet or a refresh was broken off. */
++uint8_t epaper_pixel(const Epaper *e, unsigned x, unsigned y);
++
++/* `idle`, `busy` or `asleep`, and how many refreshes have been whole ones and
++ * how many of what had changed. */
++const char *epaper_state(const Epaper *e, unsigned *full, unsigned *partial);
++
++#endif
 diff --git a/hw/display/meson.build b/hw/display/meson.build
-index 36a9ace..3ce975f 100644
+index 36a9ace..ce9ba6b 100644
 --- a/hw/display/meson.build
 +++ b/hw/display/meson.build
 @@ -13,6 +13,12 @@ system_ss.add(when: 'CONFIG_JAZZ_LED', if_true: files('jazz_led.c'))
@@ -9366,18 +9824,18 @@ index 36a9ace..3ce975f 100644
 +system_ss.add(when: 'CONFIG_XTENSA_ESP32', if_true: files('ssd1306.c'))
 +system_ss.add(when: 'CONFIG_RISCV_ESP32C3', if_true: files('ssd1306.c'))
 +system_ss.add(when: 'CONFIG_STM32F100_SOC', if_true: files('ssd1306.c'))
-+system_ss.add(when: 'CONFIG_XTENSA_ESP32', if_true: [files('spi_panel.c'), zlib])
-+system_ss.add(when: 'CONFIG_XTENSA_ESP32S3', if_true: [files('spi_panel.c'), zlib])
-+system_ss.add(when: 'CONFIG_RISCV_ESP32C3', if_true: [files('spi_panel.c'), zlib])
++system_ss.add(when: 'CONFIG_XTENSA_ESP32', if_true: [files('spi_panel.c', 'epaper.c'), zlib])
++system_ss.add(when: 'CONFIG_XTENSA_ESP32S3', if_true: [files('spi_panel.c', 'epaper.c'), zlib])
++system_ss.add(when: 'CONFIG_RISCV_ESP32C3', if_true: [files('spi_panel.c', 'epaper.c'), zlib])
  system_ss.add(when: 'CONFIG_SSD0323', if_true: files('ssd0323.c'))
  system_ss.add(when: 'CONFIG_XEN_BUS', if_true: files('xenfb.c'))
  
 diff --git a/hw/display/spi_panel.c b/hw/display/spi_panel.c
 new file mode 100644
-index 0000000..b7e0127
+index 0000000..01c2cf9
 --- /dev/null
 +++ b/hw/display/spi_panel.c
-@@ -0,0 +1,529 @@
+@@ -0,0 +1,562 @@
 +/*
 + * spi_panel.c -- a colour panel on an ESP's SPI, an ST7789 or an ILI9341 by
 + * their datasheets: 240 by 320 pixels of memory written through a window, the
@@ -9400,6 +9858,10 @@ index 0000000..b7e0127
 + * and height, `on`, `off` or `asleep`, the backlight in per cent, and `unheard`
 + * where the last bytes for it went out on other pins than its own.
 + *
++ * `kind=ssd1680` is an e-paper's controller instead, epaper.c, of 176 by 296
++ * pixels and with a pin `busy` of its own to the chip; `shows` then says
++ * `idle`, `busy` or `asleep`, and its full refreshes and its partial ones.
++ *
 + * Not modelled: reading it, the partial and idle modes, TE, and what the
 + * voltages and the gamma curves do to a colour.
 + */
@@ -9416,6 +9878,7 @@ index 0000000..b7e0127
 +#include "hw/qdev-properties.h"
 +#include "hw/ssi/ssi.h"
 +#include "qom/object.h"
++#include "epaper.h"
 +
 +#define COLUMNS 240u
 +#define ROWS    320u
@@ -9458,13 +9921,14 @@ index 0000000..b7e0127
 +struct SpiPanel {
 +    DeviceState parent_obj;
 +    char *kind;
-+    uint8_t spi, select, dc, reset, light, clock, data;
++    uint8_t spi, select, dc, reset, light, busy, clock, data;
 +    uint32_t width, height, column, row, turn;
 +    bool inverted;
 +    bool bgr_glass, mirrored_glass;     /* an ILI9341's: blue first, and its first column on the right */
 +    Esp32GpioState *gpio;
 +    const struct panel_bus *bus;
 +    bool unheard;
++    Epaper *paper;                      /* or NULL, for the colour panels */
 +
 +    uint8_t command, args[6];
 +    unsigned got;                       /* bytes since the command */
@@ -9666,7 +10130,13 @@ index 0000000..b7e0127
 +    if (s->unheard) {
 +        return 0;
 +    }
-+    if (s->held) {
++    if (s->paper) {
++        if (esp32_gpio_level(s->gpio, s->dc)) {
++            epaper_data(s->paper, value);
++        } else {
++            epaper_command(s->paper, value);
++        }
++    } else if (s->held) {
 +        qemu_log_mask(LOG_GUEST_ERROR, "%s: a byte while it is held in reset\n", s->kind);
 +    } else if (esp32_gpio_level(s->gpio, s->dc)) {
 +        panel_data(s, value);
@@ -9680,7 +10150,9 @@ index 0000000..b7e0127
 +{
 +    SpiPanel *s = opaque;
 +
-+    if (!level != s->held) {
++    if (s->paper) {
++        epaper_hold(s->paper, !level);
++    } else if (!level != s->held) {
 +        s->held = !level;
 +        panel_reset(s, true);
 +        s->woken = level ? qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) : 0;
@@ -9695,6 +10167,10 @@ index 0000000..b7e0127
 +/* The pixel the glass has at `x`, `y` of it, as the makers hold it. */
 +static uint32_t panel_glass(SpiPanel *s, unsigned x, unsigned y)
 +{
++    if (s->paper) {
++        return epaper_pixel(s->paper, s->column + x, s->row + y) * 0x010101u;
++    }
++
 +    unsigned row = s->row + y;
 +    unsigned column = s->column + (s->mirrored_glass ? s->width - 1 - x : x);
 +
@@ -9720,7 +10196,7 @@ index 0000000..b7e0127
 +static void panel_save(Object *obj, const char *path, Error **errp)
 +{
 +    SpiPanel *s = SPI_PANEL(obj);
-+    const bool across = s->turn % 180 != 0, lit = s->awake && s->on && panel_light(s) > 0;
++    const bool across = s->turn % 180 != 0, lit = s->paper || (s->awake && s->on && panel_light(s) > 0);
 +    const unsigned width = across ? s->height : s->width, height = across ? s->width : s->height;
 +    const size_t line = 1 + 3 * (size_t)width;
 +    g_autofree uint8_t *rows = g_malloc0(line * height);
@@ -9762,6 +10238,13 @@ index 0000000..b7e0127
 +    SpiPanel *s = SPI_PANEL(obj);
 +    const bool across = s->turn % 180 != 0;
 +
++    if (s->paper) {
++        unsigned full, partial;
++        const char *state = epaper_state(s->paper, &full, &partial);
++
++        return g_strdup_printf("%u %u %s %u %u%s", across ? s->height : s->width, across ? s->width : s->height, state,
++                               full, partial, s->unheard ? " unheard" : "");
++    }
 +    return g_strdup_printf("%u %u %s %u%s", across ? s->height : s->width, across ? s->width : s->height,
 +                           !s->awake ? "asleep" : s->on ? "on" : "off", panel_light(s),
 +                           s->unheard ? " unheard" : "");
@@ -9792,6 +10275,8 @@ index 0000000..b7e0127
 +static void panel_realize(DeviceState *dev, Error **errp)
 +{
 +    SpiPanel *s = SPI_PANEL(dev);
++    const bool paper = s->kind && strcmp(s->kind, "ssd1680") == 0;
++    const unsigned columns = paper ? EPAPER_COLUMNS : COLUMNS, rows = paper ? EPAPER_ROWS : ROWS;
 +    struct panel_wanted wanted = { 0 };
 +    DeviceState *chip;
 +
@@ -9813,27 +10298,32 @@ index 0000000..b7e0127
 +        error_setg(errp, "spi-panel: the pins of this machine's spi%u are not known", s->spi);
 +        return;
 +    }
-+    if (!s->kind || (strcmp(s->kind, "st7789") != 0 && strcmp(s->kind, "ili9341") != 0)) {
-+        error_setg(errp, "spi-panel: kind is st7789 or ili9341");
++    if (!s->kind || (strcmp(s->kind, "st7789") != 0 && strcmp(s->kind, "ili9341") != 0 && !paper)) {
++        error_setg(errp, "spi-panel: kind is st7789, ili9341 or ssd1680");
 +        return;
 +    }
 +    s->bgr_glass = s->mirrored_glass = strcmp(s->kind, "ili9341") == 0;
 +    if (s->select >= s->gpio->pins || s->dc >= s->gpio->pins ||
 +        (s->reset != NO_PIN && s->reset >= s->gpio->pins) || (s->light != NO_PIN && s->light >= s->gpio->pins) ||
++        (s->busy != NO_PIN && s->busy >= s->gpio->pins) ||
 +        (s->clock != NO_PIN && s->clock >= s->gpio->pins) || (s->data != NO_PIN && s->data >= s->gpio->pins)) {
-+        error_setg(errp, "spi-panel: select, dc, reset, light, clock and data are pins, 0 to %u", s->gpio->pins - 1);
++        error_setg(errp, "spi-panel: select, dc, reset, light, busy, clock and data are pins, 0 to %u",
++                   s->gpio->pins - 1);
 +        return;
 +    }
 +    if (s->column == UINT32_MAX) {
-+        s->column = (COLUMNS - MIN(s->width, COLUMNS)) / 2;
++        s->column = paper ? 0 : (columns - MIN(s->width, columns)) / 2;
 +    }
 +    if (s->row == UINT32_MAX) {
-+        s->row = s->width == 240 && s->height == 240 ? 0 : (ROWS - MIN(s->height, ROWS)) / 2;
++        s->row = paper || (s->width == 240 && s->height == 240) ? 0 : (rows - MIN(s->height, rows)) / 2;
 +    }
-+    if (s->width == 0 || s->height == 0 || s->column > COLUMNS || s->row > ROWS ||
-+        s->width > COLUMNS - s->column || s->height > ROWS - s->row || s->turn % 90 != 0 || s->turn > 270) {
-+        error_setg(errp, "spi-panel: a glass is of 240 by 320 at most, turned 0, 90, 180 or 270");
++    if (s->width == 0 || s->height == 0 || s->column > columns || s->row > rows ||
++        s->width > columns - s->column || s->height > rows - s->row || s->turn % 90 != 0 || s->turn > 270) {
++        error_setg(errp, "spi-panel: a glass is of %u by %u at most, turned 0, 90, 180 or 270", columns, rows);
 +        return;
++    }
++    if (paper) {
++        s->paper = epaper_new(s->busy == NO_PIN ? NULL : qdev_get_gpio_in_named(DEVICE(s->gpio), "in", s->busy));
 +    }
 +    panel_reset(s, true);
 +    chip = qdev_new(TYPE_SPI_PANEL_CHIP);
@@ -9854,6 +10344,7 @@ index 0000000..b7e0127
 +    DEFINE_PROP_UINT8("dc", SpiPanel, dc, NO_PIN),
 +    DEFINE_PROP_UINT8("reset", SpiPanel, reset, NO_PIN),
 +    DEFINE_PROP_UINT8("light", SpiPanel, light, NO_PIN),
++    DEFINE_PROP_UINT8("busy", SpiPanel, busy, NO_PIN),
 +    DEFINE_PROP_UINT8("clock", SpiPanel, clock, NO_PIN),
 +    DEFINE_PROP_UINT8("data", SpiPanel, data, NO_PIN),
 +    DEFINE_PROP_UINT32("width", SpiPanel, width, COLUMNS),
@@ -9870,7 +10361,7 @@ index 0000000..b7e0127
 +    DeviceClass *dc = DEVICE_CLASS(klass);
 +
 +    dc->realize = panel_realize;
-+    dc->desc = "An ST7789 or ILI9341 colour panel on an ESP's SPI";
++    dc->desc = "An ST7789 or ILI9341 colour panel, or an SSD1680 e-paper, on an ESP's SPI";
 +    dc->user_creatable = true;
 +    device_class_set_props(dc, panel_properties);
 +    object_class_property_add_str(klass, "picture", NULL, panel_save);

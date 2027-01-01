@@ -2851,7 +2851,7 @@ ESP_PATCH_NEW = hw/xtensa/esp8266.c \
                 hw/block/w25n.c \
                 hw/sensor/onewire.c include/hw/sensor/onewire.h \
                 hw/i2c/esp_parts.c hw/i2c/motion_parts.c hw/arm/stm32l4_bus.c \
-                hw/display/ssd1306.c hw/display/spi_panel.c \
+                hw/display/ssd1306.c hw/display/spi_panel.c hw/display/epaper.c hw/display/epaper.h \
                 hw/avr/atmega_parts.c \
                 hw/avr/atmega_parts.h \
                 hw/mips/mt7628.c \

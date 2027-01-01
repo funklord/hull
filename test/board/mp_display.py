@@ -77,7 +77,8 @@ def state():
 	                               timeout=30).stdout.split())
 
 
-ask("from machine import Pin,SPI,PWM;import time;print('=',1)")
+# Again until it is heard: on a busy host the console is joined late.
+any(ask("from machine import Pin,SPI,PWM;import time;print('=',1)", 10) == "1" for _ in range(6))
 ask("s=SPI(%s,baudrate=20000000,sck=Pin(%s),mosi=Pin(%s));c=Pin(%s,Pin.OUT,value=1);d=Pin(%s,Pin.OUT);print('=',1)"
     % (spi, sck, mosi, cs, dc))
 ask("r=Pin(%s,Pin.OUT,value=0);time.sleep_ms(1);r.value(1);time.sleep_ms(120);print('=',1)" % reset)

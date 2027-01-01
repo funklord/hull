@@ -141,14 +141,15 @@ typedef struct i2c_part {
 	int                    spi;
 } i2c_part;
 
-/* A colour display on an ESP's SPI: qemu's spi-panel, of engine/esp-lora.patch. */
+/* A colour display or an e-paper on an ESP's SPI: qemu's spi-panel, of engine/esp-lora.patch. */
 typedef struct panel {
-	char kind[12];          /* st7789 or ili9341, or empty for none */
+	char kind[12];          /* st7789, ili9341 or ssd1680, or empty for none */
 	char name[32];
 	char select[4];
 	char dc[4];
 	char reset[4];          /* empty where it is wired to none */
 	char light[4];
+	char busy[4];           /* an e-paper's alone */
 	char clock[4];          /* the bus's own two, empty where the file does not say */
 	char data[4];
 	int  spi;               /* 2 or 3 */
@@ -2614,9 +2615,9 @@ static const char *read_onewire(hull_machine *m, const hull_sexpr_doc *doc, cons
  * pin. */
 static void panel_device(const panel *p, char *out, size_t cap)
 {
-	snprintf(out, cap, "spi-panel,id=panel,kind=%s,spi=%d,select=%s,dc=%s%s%s%s%s%s%s%s%s,width=%ld,height=%ld,turn=%d,"
+	snprintf(out, cap, "spi-panel,id=panel,kind=%s,spi=%d,select=%s,dc=%s%s%s%s%s%s%s%s%s%s%s,width=%ld,height=%ld,turn=%d,"
 	         "inverted=%s", p->kind, p->spi, p->select, p->dc, p->reset[0] != '\0' ? ",reset=" : "", p->reset,
-	         p->light[0] != '\0' ? ",light=" : "", p->light,
+	         p->light[0] != '\0' ? ",light=" : "", p->light, p->busy[0] != '\0' ? ",busy=" : "", p->busy,
 	         p->clock[0] != '\0' ? ",clock=" : "", p->clock, p->data[0] != '\0' ? ",data=" : "", p->data,
 	         p->width, p->height, p->turn, p->inverted ? "on" : "off");
 }
@@ -2631,8 +2632,9 @@ static int has_panels(const board *b)
 static const char *read_panel(hull_machine *m, const hull_sexpr_doc *doc, const hull_sexpr_form *item,
                               const char *type, const char *bus, const char *select, const char *name)
 {
-	static const char *const keys[] = { "dc", "reset", "light", "clock", "data", "width", "height", "turn",
-	                                     "inverted" };
+	static const char *const keys[] = { "dc", "reset", "light", "busy", "clock", "data", "width", "height",
+	                                     "turn", "inverted" };
+	const int                paper = strcmp(type, "ssd1680") == 0;
 	const board             *b = board_named(m->machine_type);
 	panel                   *p = &m->panel;
 	char                    *value[sizeof keys / sizeof keys[0]];
@@ -2641,27 +2643,34 @@ static const char *read_panel(hull_machine *m, const hull_sexpr_doc *doc, const 
 	for (size_t i = 0u; i < sizeof keys / sizeof keys[0]; i++)
 		value[i] = hull_access_value(doc, item, keys[i]);
 	if (!has_panels(b))
-		wrong = "a colour display, an st7789 or ili9341, is on the SPI of a board with an ESP32, C3, C6 or S3";
+		wrong = "a display, an st7789, ili9341 or ssd1680, is on the SPI of a board with an ESP32, C3, C6 or S3";
 	else if (p->kind[0] != '\0' && !p->own)
-		wrong = "a board has one colour display at most";
+		wrong = "a board has one display on its SPI at most";
 	else if (bus == NULL || select == NULL || value[0] == NULL)
-		wrong = "a colour display is wired to a (bus ...), a (select PIN) and a (dc PIN)";
+		wrong = "a display is wired to a (bus ...), a (select PIN) and a (dc PIN)";
 	else if (strcmp(bus, "spi2") != 0 && (strcmp(bus, "spi3") != 0 || b->chip[5] == 'c'))
 		wrong = "a display is on spi2, or on an ESP32's or ESP32-S3's spi3: spi1 is the flash's";
-	for (size_t i = 0u; wrong == NULL && i < 5u; i++)
+	else if (paper && (value[2] != NULL || value[9] != NULL))
+		wrong = "an e-paper has no (light ...) and is not (inverted ...)";
+	else if (!paper && value[3] != NULL)
+		wrong = "(busy PIN) is an e-paper's, an ssd1680's";
+	for (size_t i = 0u; wrong == NULL && i < 6u; i++)
 		if (value[i] != NULL && value[i][0] == 'P')
 			wrong = "an ESP's pins are numbers";
 	if (wrong == NULL && select[0] == 'P')
 		wrong = "an ESP's pins are numbers";
 	if (wrong == NULL) {
-		p->width = value[5] != NULL ? strtol(value[5], NULL, 10) : 240;
-		p->height = value[6] != NULL ? strtol(value[6], NULL, 10) : 320;
-		p->turn = value[7] != NULL ? atoi(value[7]) : 0;
+		p->width = value[6] != NULL ? strtol(value[6], NULL, 10) : paper ? 122 : 240;
+		p->height = value[7] != NULL ? strtol(value[7], NULL, 10) : paper ? 250 : 320;
+		p->turn = value[8] != NULL ? atoi(value[8]) : 0;
 		/* An ST7789's glass is an IPS one all but always. */
-		p->inverted = value[8] != NULL ? strcmp(value[8], "true") == 0 : strcmp(type, "st7789") == 0;
+		p->inverted = value[9] != NULL ? strcmp(value[9], "true") == 0 : strcmp(type, "st7789") == 0;
 		p->spi = bus[3] - '0';
 		p->own = 0;
-		if (p->width > 240 || p->height > 320)
+		if (paper && (p->width > 176 || p->height > 296))
+			wrong = "an SSD1680's glass is 176 wide and 296 high at most, as its chip holds it: "
+			        "(turn 90) is one seen on its side";
+		else if (p->width > 240 || p->height > 320)
 			wrong = "such a display's glass is 240 wide and 320 high at most, as its chip holds it: "
 			        "(turn 90) is one seen on its side";
 		if (snprintf(p->name, sizeof p->name, "%s", name != NULL ? name : type) >= (int)sizeof p->name)
@@ -2671,8 +2680,9 @@ static const char *read_panel(hull_machine *m, const hull_sexpr_doc *doc, const 
 		snprintf(p->dc, sizeof p->dc, "%s", value[0]);
 		snprintf(p->reset, sizeof p->reset, "%s", value[1] != NULL ? value[1] : "");
 		snprintf(p->light, sizeof p->light, "%s", value[2] != NULL ? value[2] : "");
-		snprintf(p->clock, sizeof p->clock, "%s", value[3] != NULL ? value[3] : "");
-		snprintf(p->data, sizeof p->data, "%s", value[4] != NULL ? value[4] : "");
+		snprintf(p->busy, sizeof p->busy, "%s", value[3] != NULL ? value[3] : "");
+		snprintf(p->clock, sizeof p->clock, "%s", value[4] != NULL ? value[4] : "");
+		snprintf(p->data, sizeof p->data, "%s", value[5] != NULL ? value[5] : "");
 	}
 	for (size_t i = 0u; i < sizeof keys / sizeof keys[0]; i++)
 		free(value[i]);
@@ -3504,7 +3514,7 @@ static void exec_board(const hull_machine *m, const board *b)
 	char  boot_rom[4400];
 	char  parts[40u + I2C_MAX * 64u];
 	char  wires[40u + ONEWIRE_MAX * 64u];
-	char  screen[240];
+	char  screen[260];
 	char *argv[96];   /* more than every branch below can add together */
 	int   n = 0;
 	int   machine_at = 0;     /* argv's -machine value, which a radio adds to */
@@ -6370,7 +6380,7 @@ static hull_status screenshot(hull_machine *m, const char *path, hull_error *err
 		return ask_monitor(m, command, error);
 	}
 	if (board_named(m->machine_type) != NULL)
-		return fail(error, HULL_ERR_UNSUPPORTED, "this board has no colour display: (tuning (pc (spi (device (type "
+		return fail(error, HULL_ERR_UNSUPPORTED, "this board has no display on its SPI: (tuning (pc (spi (device (type "
 		            "st7789) ...)))) gives an ESP32, C3, C6 or S3 one; `i2c NAME` shows an SSD1306's");
 	snprintf(command, sizeof command, "{\"execute\":\"screendump\",\"arguments\":"
 	         "{\"filename\":\"%s\",\"format\":\"png\"}}\n", escaped);
@@ -6928,8 +6938,8 @@ static hull_status onewire_command(hull_machine *m, char *const *words, char *sa
 
 static int read_property(hull_machine *m, const char *path, const char *property, char *said, size_t cap);
 
-/* `spi NAME` of the colour display: its glass as it is seen, whether its chip
- * shows anything, and its backlight. What it shows is `hull screenshot`'s. */
+/* `spi NAME` of the display: its glass as it is seen, whether its chip shows
+ * anything, and its backlight, or how often an e-paper's was refreshed. What it shows is `hull screenshot`'s. */
 static hull_status panel_command(hull_machine *m, char *said, size_t cap, hull_error *error)
 {
 	char        value[64];
@@ -6937,12 +6947,19 @@ static hull_status panel_command(hull_machine *m, char *said, size_t cap, hull_e
 	unsigned    width;
 	unsigned    height;
 	unsigned    light;
+	unsigned    partial;
+	const char *unheard;
 
 	if (!read_property(m, "/machine/peripheral/panel", "shows", value, sizeof value) ||
 	    sscanf(value, "%u %u %15s %u", &width, &height, state, &light) != 4)
 		return fail(error, HULL_ERR_RUNTIME, "the display could not be read");
-	snprintf(said, cap, "glass %u %u\ndisplay %s\nbacklight %u %%\n%s", width, height, state, light,
-	         strstr(value, " unheard") != NULL ? "unheard: the bus is on other pins than its clock and data\n" : "");
+	unheard = strstr(value, " unheard") != NULL ? "unheard: the bus is on other pins than its clock and data\n" : "";
+	if (strcmp(m->panel.kind, "ssd1680") == 0 &&
+	    sscanf(value, "%*u %*u %*s %u %u", &light, &partial) == 2)
+		snprintf(said, cap, "glass %u %u\ndisplay %s\nrefreshes %u full, %u partial\n%s", width, height, state,
+		         light, partial, unheard);
+	else
+		snprintf(said, cap, "glass %u %u\ndisplay %s\nbacklight %u %%\n%s", width, height, state, light, unheard);
 	return HULL_OK;
 }
 
@@ -8695,7 +8712,8 @@ static hull_cap_entry entries[] = {
 	{ "pc.spi",         HULL_SUP_EMULATED,
 	  "a magnet's angle sensor on an STM32L475's SPI1 to SPI3, by its datasheet's frames, its angle and speed set by "
 	  "`hull exec ID -- spi`; and a colour display on an ESP32's, C3's, C6's or S3's, an ST7789 or ILI9341, written by "
-	  "its commands and seen by `hull screenshot`: it is not read, and has no partial or idle mode", NULL },
+	  "its commands and seen by `hull screenshot`: it is not read, and has no partial or idle mode; or an SSD1680 "
+	  "e-paper in black and white, its two memories and its refreshes by them, as long as BUSY says", NULL },
 	{ "pc.onewire",     HULL_SUP_EMULATED,
 	  "thermometers, DS18B20, DS1822 and DS18S20, on any pin of an ESP32, C3, C6, S3, ESP8266, STM32L475 or Arduino, "
 	  "the line pulled up, by their datasheets' slots and commands, each with a supply of its own; `hull exec ID -- "
