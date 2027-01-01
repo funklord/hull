@@ -182,8 +182,9 @@ them has:
   (select PA2)))` put a control's sensors on the board, and `hull exec ID --
   spi as5047p speed 33.3` turns the platter.
 - **What a board draws.** An ST7789 or ILI9341 colour display on an ESP32's,
-  C3's, C6's or S3's SPI, `(spi (device (type st7789) (bus spi2) (select 14)
-  (dc 15) (reset 21) (light 22) (width 240) (height 240)))`, or the one a
+  C3's, C6's or S3's SPI, `(spi (device (type st7789) (bus spi2) (clock 7)
+  (data 6) (select 14) (dc 15) (reset 21) (light 22) (width 240) (height
+  240)))`, or the one a
   `waveshare-esp32c6-lcd-1-3` comes with: `hull screenshot ID now.png` writes
   what is seen on it, dark without its backlight, and hull-gui's Board Parts
   shows it as it changes.

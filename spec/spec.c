@@ -955,6 +955,8 @@ static const key spi_keys[] = {
 	{ .name = "dc",       .type = SYMBOL, .value = board_pin },
 	{ .name = "reset",    .type = SYMBOL, .value = board_pin },
 	{ .name = "light",    .type = SYMBOL, .value = board_pin },
+	{ .name = "clock",    .type = SYMBOL, .value = board_pin },
+	{ .name = "data",     .type = SYMBOL, .value = board_pin },
 	{ .name = "width",    .type = COUNT },
 	{ .name = "height",   .type = COUNT },
 	{ .name = "turn",     .type = CHOICE, .choices = spi_turn_values },

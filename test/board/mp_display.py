@@ -1,8 +1,9 @@
 """mp_display.py -- MicroPython drives the colour display on its board's SPI, an
 ST7789 or ILI9341 with a glass of 240 by 240, under hull (test/board_test.sh).
 Usage: mp_display.py HULL ID OUTPUT PICTURE KIND TURN SPI SCK MOSI CS DC RESET
-LIGHT: OUTPUT the run's, which the console's answers are read from, PICTURE a
-file `hull screenshot` is to write, TURN 0 or 90, as the board is turned. A block in each of 16, 18 and 12 bits a pixel, and one
+LIGHT SPARE: OUTPUT the run's, which the console's answers are read from, PICTURE a
+file `hull screenshot` is to write, TURN 0 or 90, as the board is turned,
+SPARE a pin nothing is on. A block in each of 16, 18 and 12 bits a pixel, and one
 drawn turned a quarter, looked at where they are to be seen; the display before
 it is on, inverted, scrolled and asleep. One line for each. Bounded: every wait
 ends."""
@@ -14,7 +15,7 @@ import time
 import zlib
 
 hull, machine, output, picture = sys.argv[1:5]
-kind, turn, spi, sck, mosi, cs, dc, reset, light = sys.argv[5:14]
+kind, turn, spi, sck, mosi, cs, dc, reset, light, spare = sys.argv[5:15]
 # What each is written for a picture upright, and for one a quarter round, and
 # the command its glass shows colours right after.
 upright, across, right, wrong = (0x48, 0x28, 0x20, 0x21) if kind == "ili9341" else (0, 0x60, 0x21, 0x20)
@@ -104,4 +105,8 @@ ask("time.sleep_ms(120);w(0x11);p.deinit();Pin(%s,Pin.OUT,value=0);print('=',1)"
 print("dark", state(), look((0, 0)))
 ask("Pin(%s,Pin.OUT,value=1);print('=',1)" % light)
 print("kept", state(), look((0, 0)))
+ask("s.init(mosi=Pin(%s));w(0x28);print('=',1)" % spare)
+print("elsewhere", state())
+ask("s.init(mosi=Pin(%s));w(0x28);print('=',1)" % mosi)
+print("back", state())
 console.kill()

@@ -1835,7 +1835,7 @@ bme280 31.3 987.5
 display 32 ' ██               ▀██     ▀██' {'▄'}" ] || fail "the sensors, EEPROM and display on the I2C bus of $2" "$said"
 	}
 	# draws NAME MACHINE IMAGE DISPLAY KIND TURN SPI SCK MOSI CS DC RESET
-	# LIGHT: MicroPython draws on the board's colour display, DISPLAY its
+	# LIGHT SPARE: MicroPython draws on the board's colour display, DISPLAY its
 	# (spi ...) or nothing for the board's own, and `hull screenshot` is
 	# looked at where each block is to be.
 	draws() {
@@ -1871,6 +1871,8 @@ scrolled 240x240 0000ff 0000ff 000000 ff0000
 asleep glass 240 240 display asleep backlight 25 % 240x240 000000
 dark glass 240 240 display on backlight 0 % 240x240 000000
 kept glass 240 240 display on backlight 100 % 240x240 ff0000
+elsewhere glass 240 240 display on backlight 100 % unheard: the bus is on other pins than its clock and data
+back glass 240 240 display off backlight 100 %
 SEEN
 	}
 	# reads_onewire NAME MACHINE IMAGE PIN [RUN [DATA]]: three thermometers
@@ -2326,8 +2328,8 @@ open(sys.argv[1], "wb").write(d)' "$root/nand.img"
 		tr -d '\r' < "$root/mpe.out" | grep -Eaqx 'lan True 10\.0\.2\.15 (3|-253)' ||
 			fail "an ESP32's own Ethernet came up and got an address" "$(tail -8 "$root/mpe.out")"
 		reads_onewire mpo esp32-devkitc mp.fw 21
-		draws mpl esp32 mp.fw '(spi (device (type ili9341) (bus spi3) (select 5) (dc 16) (reset 23) (light 4) (name lcd) (width 240) (height 240)))' \
-			ili9341 0 2 18 19 5 16 23 4
+		draws mpl esp32 mp.fw '(spi (device (type ili9341) (bus spi3) (clock 18) (data 23) (select 5) (dc 16) (reset 22) (light 4) (name lcd) (width 240) (height 240)))' \
+			ili9341 0 2 18 23 5 16 22 4 21
 		# Asleep: light and deep by the timer, the RTC's memory kept, and
 		# deep until a pin is driven, on a board that asked for no radio.
 		python3 -I "$(cd "$(dirname "$0")" && pwd)/board/mp_sound.py" heard "$root/heard.wav"
@@ -2506,7 +2508,7 @@ open(sys.argv[2], "wb").write(d + b"\xff" * (4 * 1024 * 1024 - len(d)))' "$c6" "
 		joins_wpa c6w esp32-c6-devkitc-1 c6mp.fw
 		reads_i2c c6i esp32-c6-devkitc-1 c6mp.fw 6 7
 		reads_onewire c6o esp32-c6-devkitc-1 c6mp.fw 11
-		draws c6l waveshare-esp32c6-lcd-1-3 c6mp.fw '' st7789 0 1 7 6 14 15 21 22
+		draws c6l waveshare-esp32c6-lcd-1-3 c6mp.fw '' st7789 0 1 7 6 14 15 21 22 4
 		reads_buses c6s esp32-c6-devkitc-1 c6mp.fw 2 3
 		# A C6's supply dipping, `supply dip`: ESP-IDF's bootloader turns its
 		# brown-out detector on (LP_ANA_BOD_MODE0_CNTL), so the dip resets it
@@ -2618,8 +2620,8 @@ open(sys.argv[2], "wb").write(d + b"\xff" * (4 * 1024 * 1024 - len(d)))' "$c6" "
 	if [ -f "$s3" ] && printf '3f25a6c4f6fa6d68c8959152c9fa0962c90ef2dab5cccc984e42b5bc5c63fea3  %s\n' "$s3" | sha256sum -c --quiet > /dev/null 2>&1; then
 		cp "$s3" "$root/s3mp.fw"
 		reads_onewire s3o heltec-wifi-lora-32-v3 s3mp.fw 7
-		draws s3l esp32s3 s3mp.fw '(spi (device (type st7789) (bus spi3) (select 10) (dc 9) (reset 14) (light 21) (turn 90) (name lcd) (width 240) (height 240)))' \
-			st7789 90 2 12 11 10 9 14 21
+		draws s3l esp32s3 s3mp.fw '(spi (device (type st7789) (bus spi3) (clock 12) (data 11) (select 10) (dc 9) (reset 14) (light 21) (turn 90) (name lcd) (width 240) (height 240)))' \
+			st7789 90 2 12 11 10 9 14 21 13
 		python3 -I "$(cd "$(dirname "$0")" && pwd)/board/mp_sound.py" heard "$root/heard.wav"
 		printf '(machine (backend pc) (hostname "s3mp") (memory "8M") (source "image:./s3mp.fw") (tuning (pc (machine heltec-wifi-lora-32-v3) (speaker "./s3mp.wav") (microphone "./heard.wav") (lora "s3") (icount 3))))\n' \
 			> "$root/s3mp.conf"
@@ -2951,8 +2953,8 @@ open(sys.argv[2], "wb").write(d + b"\xff" * (4 * 1024 * 1024 - len(d)))' "$c3" "
 		joins_wpa c3w esp32-c3-devkitm-1 c3.fw
 		joins_sae c33 esp32-c3-devkitm-1 c3.fw wpa3
 		reads_onewire c3o esp32-c3-devkitm-1 c3.fw 7
-		draws c3l esp32c3 c3.fw '(spi (device (type st7789) (bus spi2) (select 7) (dc 5) (reset 8) (light 3) (name lcd) (width 240) (height 240)))' \
-			st7789 0 1 4 6 7 5 8 3
+		draws c3l esp32c3 c3.fw '(spi (device (type st7789) (bus spi2) (clock 4) (data 6) (select 7) (dc 5) (reset 8) (light 3) (name lcd) (width 240) (height 240)))' \
+			st7789 0 1 4 6 7 5 8 3 10
 		# Its sleep, light and deep, by the timer.
 		python3 -I "$(cd "$(dirname "$0")" && pwd)/board/mp_sound.py" heard "$root/heard.wav"
 		printf '(machine (backend pc) (hostname "c3s") (source "image:./c3.fw") (tuning (pc (machine esp32c3) (speaker "./c3s.wav") (microphone "./heard.wav") (icount 3))))\n' \

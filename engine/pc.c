@@ -149,6 +149,8 @@ typedef struct panel {
 	char dc[4];
 	char reset[4];          /* empty where it is wired to none */
 	char light[4];
+	char clock[4];          /* the bus's own two, empty where the file does not say */
+	char data[4];
 	int  spi;               /* 2 or 3 */
 	long width;
 	long height;
@@ -2612,9 +2614,11 @@ static const char *read_onewire(hull_machine *m, const hull_sexpr_doc *doc, cons
  * pin. */
 static void panel_device(const panel *p, char *out, size_t cap)
 {
-	snprintf(out, cap, "spi-panel,id=panel,kind=%s,spi=%d,select=%s,dc=%s%s%s%s%s,width=%ld,height=%ld,turn=%d,"
+	snprintf(out, cap, "spi-panel,id=panel,kind=%s,spi=%d,select=%s,dc=%s%s%s%s%s%s%s%s%s,width=%ld,height=%ld,turn=%d,"
 	         "inverted=%s", p->kind, p->spi, p->select, p->dc, p->reset[0] != '\0' ? ",reset=" : "", p->reset,
-	         p->light[0] != '\0' ? ",light=" : "", p->light, p->width, p->height, p->turn, p->inverted ? "on" : "off");
+	         p->light[0] != '\0' ? ",light=" : "", p->light,
+	         p->clock[0] != '\0' ? ",clock=" : "", p->clock, p->data[0] != '\0' ? ",data=" : "", p->data,
+	         p->width, p->height, p->turn, p->inverted ? "on" : "off");
 }
 
 static int has_panels(const board *b)
@@ -2627,7 +2631,8 @@ static int has_panels(const board *b)
 static const char *read_panel(hull_machine *m, const hull_sexpr_doc *doc, const hull_sexpr_form *item,
                               const char *type, const char *bus, const char *select, const char *name)
 {
-	static const char *const keys[] = { "dc", "reset", "light", "width", "height", "turn", "inverted" };
+	static const char *const keys[] = { "dc", "reset", "light", "clock", "data", "width", "height", "turn",
+	                                     "inverted" };
 	const board             *b = board_named(m->machine_type);
 	panel                   *p = &m->panel;
 	char                    *value[sizeof keys / sizeof keys[0]];
@@ -2643,17 +2648,17 @@ static const char *read_panel(hull_machine *m, const hull_sexpr_doc *doc, const 
 		wrong = "a colour display is wired to a (bus ...), a (select PIN) and a (dc PIN)";
 	else if (strcmp(bus, "spi2") != 0 && (strcmp(bus, "spi3") != 0 || b->chip[5] == 'c'))
 		wrong = "a display is on spi2, or on an ESP32's or ESP32-S3's spi3: spi1 is the flash's";
-	for (size_t i = 0u; wrong == NULL && i < 3u; i++)
+	for (size_t i = 0u; wrong == NULL && i < 5u; i++)
 		if (value[i] != NULL && value[i][0] == 'P')
 			wrong = "an ESP's pins are numbers";
 	if (wrong == NULL && select[0] == 'P')
 		wrong = "an ESP's pins are numbers";
 	if (wrong == NULL) {
-		p->width = value[3] != NULL ? strtol(value[3], NULL, 10) : 240;
-		p->height = value[4] != NULL ? strtol(value[4], NULL, 10) : 320;
-		p->turn = value[5] != NULL ? atoi(value[5]) : 0;
+		p->width = value[5] != NULL ? strtol(value[5], NULL, 10) : 240;
+		p->height = value[6] != NULL ? strtol(value[6], NULL, 10) : 320;
+		p->turn = value[7] != NULL ? atoi(value[7]) : 0;
 		/* An ST7789's glass is an IPS one all but always. */
-		p->inverted = value[6] != NULL ? strcmp(value[6], "true") == 0 : strcmp(type, "st7789") == 0;
+		p->inverted = value[8] != NULL ? strcmp(value[8], "true") == 0 : strcmp(type, "st7789") == 0;
 		p->spi = bus[3] - '0';
 		p->own = 0;
 		if (p->width > 240 || p->height > 320)
@@ -2666,6 +2671,8 @@ static const char *read_panel(hull_machine *m, const hull_sexpr_doc *doc, const 
 		snprintf(p->dc, sizeof p->dc, "%s", value[0]);
 		snprintf(p->reset, sizeof p->reset, "%s", value[1] != NULL ? value[1] : "");
 		snprintf(p->light, sizeof p->light, "%s", value[2] != NULL ? value[2] : "");
+		snprintf(p->clock, sizeof p->clock, "%s", value[3] != NULL ? value[3] : "");
+		snprintf(p->data, sizeof p->data, "%s", value[4] != NULL ? value[4] : "");
 	}
 	for (size_t i = 0u; i < sizeof keys / sizeof keys[0]; i++)
 		free(value[i]);
@@ -2679,6 +2686,7 @@ static const char *read_spi(hull_machine *m, const hull_sexpr_doc *doc, const hu
 
 	if (m->machine_type != NULL && strcmp(m->machine_type, WAVESHARE_LCD) == 0)
 		m->panel = (panel){ .kind = "st7789", .name = "lcd", .select = "14", .dc = "15", .reset = "21", .light = "22",
+		                    .clock = "7", .data = "6",
 		                    .spi = 2, .width = 240, .height = 240, .own = 1, .inverted = 1 };
 	if (!hull_access_find(doc, pc, "spi", &entry))
 		return NULL;
@@ -3496,7 +3504,7 @@ static void exec_board(const hull_machine *m, const board *b)
 	char  boot_rom[4400];
 	char  parts[40u + I2C_MAX * 64u];
 	char  wires[40u + ONEWIRE_MAX * 64u];
-	char  screen[200];
+	char  screen[240];
 	char *argv[96];   /* more than every branch below can add together */
 	int   n = 0;
 	int   machine_at = 0;     /* argv's -machine value, which a radio adds to */
@@ -6933,7 +6941,8 @@ static hull_status panel_command(hull_machine *m, char *said, size_t cap, hull_e
 	if (!read_property(m, "/machine/peripheral/panel", "shows", value, sizeof value) ||
 	    sscanf(value, "%u %u %15s %u", &width, &height, state, &light) != 4)
 		return fail(error, HULL_ERR_RUNTIME, "the display could not be read");
-	snprintf(said, cap, "glass %u %u\ndisplay %s\nbacklight %u %%\n", width, height, state, light);
+	snprintf(said, cap, "glass %u %u\ndisplay %s\nbacklight %u %%\n%s", width, height, state, light,
+	         strstr(value, " unheard") != NULL ? "unheard: the bus is on other pins than its clock and data\n" : "");
 	return HULL_OK;
 }
 

@@ -9374,10 +9374,10 @@ index 36a9ace..3ce975f 100644
  
 diff --git a/hw/display/spi_panel.c b/hw/display/spi_panel.c
 new file mode 100644
-index 0000000..c3e2bb8
+index 0000000..b7e0127
 --- /dev/null
 +++ b/hw/display/spi_panel.c
-@@ -0,0 +1,479 @@
+@@ -0,0 +1,529 @@
 +/*
 + * spi_panel.c -- a colour panel on an ESP's SPI, an ST7789 or an ILI9341 by
 + * their datasheets: 240 by 320 pixels of memory written through a window, the
@@ -9386,7 +9386,9 @@ index 0000000..c3e2bb8
 + * of the chip's.
 + *
 + * `-device spi-panel,id=lcd,kind=st7789,spi=2,select=14,dc=15,reset=21,light=22,
-+ * width=240,height=240`: `spi` the controller, the pins the GPIO's numbers.
++ * clock=7,data=6,width=240,height=240`: `spi` the controller, the pins the
++ * GPIO's numbers. With `clock` and `data` it hears the bus only where the
++ * firmware has put the controller's clock and data on those, as on a board.
 + * The glass is the part of the memory that is seen, `column` and `row` its
 + * first, or as the makers have them: a 240 by 240 one at the memory's first
 + * row, one of any other size in its middle. `turn` is how far the board is
@@ -9395,7 +9397,8 @@ index 0000000..c3e2bb8
 + *
 + * Its property `picture`, written, is a file the picture goes to as a PNG, as
 + * it is seen: black asleep, off, or with no backlight. `shows` is its width
-+ * and height, `on`, `off` or `asleep`, and the backlight in per cent.
++ * and height, `on`, `off` or `asleep`, the backlight in per cent, and `unheard`
++ * where the last bytes for it went out on other pins than its own.
 + *
 + * Not modelled: reading it, the partial and idle modes, TE, and what the
 + * voltages and the gamma curves do to a colour.
@@ -9428,6 +9431,22 @@ index 0000000..c3e2bb8
 +    DISPON = 0x29, CASET = 0x2a, RASET = 0x2b, RAMWR = 0x2c, VSCRDEF = 0x33, MADCTL = 0x36, VSCSAD = 0x37,
 +    COLMOD = 0x3a, RAMWRC = 0x3c,
 +};
++/* The signals a controller's clock and data are to the GPIO matrix, and the
++ * pins they come out on without it, by which function of the IO_MUX. */
++static const struct panel_bus {
++    const char *soc;
++    uint8_t spi;
++    uint8_t clock, data;
++    uint8_t clock_pin, data_pin, function;
++} panel_buses[] = {
++    { "esp32", 2, 8, 10, 14, 13, 1 },
++    { "esp32", 3, 63, 65, 18, 23, 1 },
++    { "esp32c3", 2, 63, 65, 6, 7, 2 },
++    { "esp32c6", 2, 63, 65, 6, 7, 2 },
++    { "esp32s3", 2, 101, 103, 12, 11, 4 },
++    { "esp32s3", 3, 66, 68, NO_PIN, NO_PIN, 0 },
++};
++
 +enum { MY = 0x80, MX = 0x40, MV = 0x20, BGR = 0x08 };
 +
 +/* What is on the bus, of the SpiPanel that -device makes. */
@@ -9439,11 +9458,13 @@ index 0000000..c3e2bb8
 +struct SpiPanel {
 +    DeviceState parent_obj;
 +    char *kind;
-+    uint8_t spi, select, dc, reset, light;
++    uint8_t spi, select, dc, reset, light, clock, data;
 +    uint32_t width, height, column, row, turn;
 +    bool inverted;
 +    bool bgr_glass, mirrored_glass;     /* an ILI9341's: blue first, and its first column on the right */
 +    Esp32GpioState *gpio;
++    const struct panel_bus *bus;
++    bool unheard;
 +
 +    uint8_t command, args[6];
 +    unsigned got;                       /* bytes since the command */
@@ -9621,6 +9642,17 @@ index 0000000..c3e2bb8
 +    }
 +}
 +
++/* Whether the bus is on the panel's own two wires. */
++static bool panel_hears(SpiPanel *s)
++{
++    const struct panel_bus *b = s->bus;
++
++    return (s->clock == NO_PIN ||
++            esp32_gpio_carries(s->gpio, s->clock, b->clock, s->clock == b->clock_pin ? b->function : 0)) &&
++           (s->data == NO_PIN ||
++            esp32_gpio_carries(s->gpio, s->data, b->data, s->data == b->data_pin ? b->function : 0));
++}
++
 +/* A byte on the bus. The select pin is the firmware's own, or a pin it gave
 + * the controller for its CS, which is then low for every byte there is. */
 +static uint32_t panel_transfer(SSIPeripheral *dev, uint32_t value)
@@ -9628,6 +9660,10 @@ index 0000000..c3e2bb8
 +    SpiPanel *s = SPI_PANEL_CHIP(dev)->panel;
 +
 +    if (esp32_gpio_by_firmware(s->gpio, s->select) && esp32_gpio_level(s->gpio, s->select)) {
++        return 0;
++    }
++    s->unheard = !panel_hears(s);
++    if (s->unheard) {
 +        return 0;
 +    }
 +    if (s->held) {
@@ -9726,8 +9762,9 @@ index 0000000..c3e2bb8
 +    SpiPanel *s = SPI_PANEL(obj);
 +    const bool across = s->turn % 180 != 0;
 +
-+    return g_strdup_printf("%u %u %s %u", across ? s->height : s->width, across ? s->width : s->height,
-+                           !s->awake ? "asleep" : s->on ? "on" : "off", panel_light(s));
++    return g_strdup_printf("%u %u %s %u%s", across ? s->height : s->width, across ? s->width : s->height,
++                           !s->awake ? "asleep" : s->on ? "on" : "off", panel_light(s),
++                           s->unheard ? " unheard" : "");
 +}
 +
 +/* The chip's pins, and the controller `spi` names: spi2 or spi3, gpspi2 or
@@ -9766,14 +9803,25 @@ index 0000000..c3e2bb8
 +        return;
 +    }
 +    s->gpio = wanted.gpio;
++    for (size_t i = 0; i < ARRAY_SIZE(panel_buses); i++) {
++        if (panel_buses[i].spi == s->spi &&
++            strcmp(panel_buses[i].soc, MACHINE_GET_CLASS(qdev_get_machine())->name) == 0) {
++            s->bus = &panel_buses[i];
++        }
++    }
++    if (!s->bus) {
++        error_setg(errp, "spi-panel: the pins of this machine's spi%u are not known", s->spi);
++        return;
++    }
 +    if (!s->kind || (strcmp(s->kind, "st7789") != 0 && strcmp(s->kind, "ili9341") != 0)) {
 +        error_setg(errp, "spi-panel: kind is st7789 or ili9341");
 +        return;
 +    }
 +    s->bgr_glass = s->mirrored_glass = strcmp(s->kind, "ili9341") == 0;
 +    if (s->select >= s->gpio->pins || s->dc >= s->gpio->pins ||
-+        (s->reset != NO_PIN && s->reset >= s->gpio->pins) || (s->light != NO_PIN && s->light >= s->gpio->pins)) {
-+        error_setg(errp, "spi-panel: select, dc, reset and light are pins, 0 to %u", s->gpio->pins - 1);
++        (s->reset != NO_PIN && s->reset >= s->gpio->pins) || (s->light != NO_PIN && s->light >= s->gpio->pins) ||
++        (s->clock != NO_PIN && s->clock >= s->gpio->pins) || (s->data != NO_PIN && s->data >= s->gpio->pins)) {
++        error_setg(errp, "spi-panel: select, dc, reset, light, clock and data are pins, 0 to %u", s->gpio->pins - 1);
 +        return;
 +    }
 +    if (s->column == UINT32_MAX) {
@@ -9806,6 +9854,8 @@ index 0000000..c3e2bb8
 +    DEFINE_PROP_UINT8("dc", SpiPanel, dc, NO_PIN),
 +    DEFINE_PROP_UINT8("reset", SpiPanel, reset, NO_PIN),
 +    DEFINE_PROP_UINT8("light", SpiPanel, light, NO_PIN),
++    DEFINE_PROP_UINT8("clock", SpiPanel, clock, NO_PIN),
++    DEFINE_PROP_UINT8("data", SpiPanel, data, NO_PIN),
 +    DEFINE_PROP_UINT32("width", SpiPanel, width, COLUMNS),
 +    DEFINE_PROP_UINT32("height", SpiPanel, height, ROWS),
 +    DEFINE_PROP_UINT32("column", SpiPanel, column, UINT32_MAX),
@@ -10443,7 +10493,7 @@ index 5b778dd..f2abe79 100644
          case GDMA_SUC_EOF_DESC_REG:     return s->suc_eof_desc_addr;
          case GDMA_ERR_EOF_DESC_REG:     return s->err_eof_desc_addr;
 diff --git a/hw/gpio/esp32_gpio.c b/hw/gpio/esp32_gpio.c
-index 5e25782..f0593f8 100644
+index 5e25782..3bd2b2d 100644
 --- a/hw/gpio/esp32_gpio.c
 +++ b/hw/gpio/esp32_gpio.c
 @@ -11,6 +11,8 @@
@@ -10455,7 +10505,7 @@ index 5e25782..f0593f8 100644
  #include "qapi/error.h"
  #include "hw/hw.h"
  #include "hw/sysbus.h"
-@@ -19,26 +21,421 @@
+@@ -19,26 +21,430 @@
  #include "hw/qdev-properties.h"
  #include "hw/gpio/esp32_gpio.h"
  
@@ -10562,11 +10612,10 @@ index 5e25782..f0593f8 100644
 +        r = esp32_gpio_levels(s);
 +    } else {
 +        return 0;
-     }
++    }
 +    return (uint32_t)(r >> 32 * bank);
 +}
- 
--    return r;
++
 +/* A pin's output level, where it is an output, to its "out" line; a pin
 + * that is no output is left high, as its pull-up would leave it. */
 +static void esp32_gpio_update_out(Esp32GpioState *s)
@@ -10582,7 +10631,7 @@ index 5e25782..f0593f8 100644
 +    }
 +    if (onewire_any && changed) {
 +        onewire_pulled(0, s->pins, ~level);
-+    }
+     }
 +}
 +
 +/* A level interrupt's status held while its level is; the line to the
@@ -10595,7 +10644,8 @@ index 5e25782..f0593f8 100644
 +    for (int pin = 0; pin < s->pins; pin++) {
 +        unsigned type = (s->pin_regs[pin] >> 7) & 7;
 +        int level = (s->in_level >> pin) & 1;
-+
+ 
+-    return r;
 +        if (((s->in_driven >> pin) & 1) && ((type == 4 && !level) || (type == 5 && level))) {
 +            s->status |= 1ull << pin;
 +        }
@@ -10767,6 +10817,15 @@ index 5e25782..f0593f8 100644
 +    return ((s->gpio_enable >> pin) & 1) && esp32_gpio_signal(s, pin) < 0;
 +}
 +
++bool esp32_gpio_carries(Esp32GpioState *s, unsigned pin, unsigned signal, unsigned function)
++{
++    const unsigned chosen = (s->iomux_regs[pin] >> 12) & 7;
++
++    /* The matrix is the IO_MUX's function 2 on an ESP32, 1 on the others. */
++    return chosen == (s->iomux_order ? 2 : 1) ? esp32_gpio_signal(s, pin) == (int)signal :
++                                                function != 0 && chosen == function;
++}
++
 +unsigned esp32_gpio_duty(Esp32GpioState *s, unsigned pin)
 +{
 +    g_autofree char *said = esp32_gpio_said(s, pin);
@@ -10885,7 +10944,7 @@ index 5e25782..f0593f8 100644
  }
  
  static void esp32_gpio_write(void *opaque, hwaddr addr,
-@@ -46,19 +443,19 @@ static void esp32_gpio_write(void *opaque, hwaddr addr,
+@@ -46,19 +452,19 @@ static void esp32_gpio_write(void *opaque, hwaddr addr,
  {
      Esp32GpioState *s = ESP32_GPIO(opaque);
  
@@ -10917,7 +10976,7 @@ index 5e25782..f0593f8 100644
  }
  
  static const MemoryRegionOps gpio_ops = {
-@@ -67,11 +464,87 @@ static const MemoryRegionOps gpio_ops = {
+@@ -67,11 +473,87 @@ static const MemoryRegionOps gpio_ops = {
      .endianness = DEVICE_LITTLE_ENDIAN,
  };
  
@@ -11007,7 +11066,7 @@ index 5e25782..f0593f8 100644
          return s->iomux_regs[pin];
      }
      return 0;
-@@ -81,13 +554,16 @@ static void esp32_iomux_write(void *opaque, hwaddr addr,
+@@ -81,13 +563,16 @@ static void esp32_iomux_write(void *opaque, hwaddr addr,
                                uint64_t value, unsigned int size)
  {
      Esp32GpioState *s = ESP32_GPIO(opaque);
@@ -11028,7 +11087,7 @@ index 5e25782..f0593f8 100644
          }
      }
  }
-@@ -100,6 +576,25 @@ static const MemoryRegionOps iomux_ops = {
+@@ -100,6 +585,25 @@ static const MemoryRegionOps iomux_ops = {
  
  static void esp32_gpio_reset_hold(Object *obj, ResetType type)
  {
@@ -11054,7 +11113,7 @@ index 5e25782..f0593f8 100644
  }
  
  static void esp32_gpio_realize(DeviceState *dev, Error **errp)
-@@ -123,7 +618,22 @@ static void esp32_gpio_init(Object *obj)
+@@ -123,7 +627,22 @@ static void esp32_gpio_init(Object *obj)
                            TYPE_ESP32_GPIO ".iomux", 0x200);
      sysbus_init_mmio(sbd, &s->iomux);
  
@@ -47193,7 +47252,7 @@ index 406711d..b50d71a 100644
  /**
   * @brief Function only meant to be used by inherited classes
 diff --git a/include/hw/gpio/esp32_gpio.h b/include/hw/gpio/esp32_gpio.h
-index 39d8733..8fd3a30 100644
+index 39d8733..6c9b3aa 100644
 --- a/include/hw/gpio/esp32_gpio.h
 +++ b/include/hw/gpio/esp32_gpio.h
 @@ -14,7 +14,8 @@ REG32(GPIO_STRAP, 0x0038)
@@ -47226,7 +47285,7 @@ index 39d8733..8fd3a30 100644
      uint32_t out_off;       /* GPIO_OUT_REG offset */
      uint32_t out_w1ts_off;  /* GPIO_OUT_W1TS_REG offset */
      uint32_t out_w1tc_off;  /* GPIO_OUT_W1TC_REG offset */
-@@ -41,11 +44,101 @@ typedef struct Esp32GpioState {
+@@ -41,11 +44,105 @@ typedef struct Esp32GpioState {
      uint32_t enable_w1tc_off;
      uint32_t in_off;        /* GPIO_IN_REG offset */
  
@@ -47312,6 +47371,10 @@ index 39d8733..8fd3a30 100644
 +
 +/* Whether `pin` is an output the firmware itself sets, and no peripheral's. */
 +bool esp32_gpio_by_firmware(Esp32GpioState *s, unsigned pin);
++
++/* Whether `pin` puts out `signal`, by the matrix, or by its own function
++ * `function` in the IO_MUX, 0 where it has none for it. */
++bool esp32_gpio_carries(Esp32GpioState *s, unsigned pin, unsigned signal, unsigned function);
 +
 +/* How much of the time `pin` is high, in per cent: 0 or 100, or its PWM's
 + * duty, which is no less than 1 where it is high at all. */
