@@ -94,7 +94,7 @@ enum {
 #define MAX_80211  2400u     /* hwsim's IEEE80211_MAX_DATA_LEN and headers */
 #define MAX_PENDING 256u     /* frames whose status waits on their air time */
 #define MAX_INFO    32u      /* hwsim's tx info: four rates of two bytes */
-#define PENDING_NS  150000000ull   /* a frame the core never told of, then told as aired */
+#define PENDING_NS  300000000ull   /* a frame the core never told of, then told as aired */
 
 typedef struct {
 	unsigned char address[6];   /* its own, which hwsim names it by given one */
@@ -709,9 +709,10 @@ static void tell_status(unsigned k, int aired)
 
 /* Frames the core has not told of in PENDING_NS, told as if they had
  * aired: the core's notice lost where the sender's port was too full to
- * take it, the frame itself most likely gone. Long past the most a
- * channel holds (100 ms), and short enough that a station's TCP is not
- * held up for long by a lost notice. */
+ * take it, the frame itself most likely gone. Past what a frame waits
+ * behind 100 ms of its sender's own, in turn with two stations more, and
+ * short enough that a station's TCP is not held up for long by a lost
+ * notice. */
 static void pending_expire(uint64_t now)
 {
 	static unsigned long long late_total;

@@ -134,9 +134,11 @@ typedef struct port {
 	size_t   out_length;
 	way      way[2];
 	/* A WiFi air's turns: the channel's turn this port's frame last went
-	 * on the air at, by channel, and its frames waiting on any. */
+	 * on the air at, by channel; its frames waiting on any; and the air
+	 * time of those, by channel. */
 	uint64_t air_turn[MAX_CHANNELS];
 	unsigned air_waiting;
+	uint64_t air_waiting_ns[MAX_CHANNELS];
 	int      core_only_said;     /* that it sent what only the core sends, said */
 } port;
 
@@ -3052,12 +3054,28 @@ static void air_told(segment *s, unsigned at, const uint8_t *f, int aired, uint6
  * taken in the order frames came, a sender whose guest happened to have
  * more in flight kept the channel, and how the channel was shared
  * followed the host's timing (2026-12-27). A channel with more than
- * AIR_BACKLOG_NS waiting takes no more: the frame is dropped, counted, and
- * its sender told so. 1 where the frame was taken here, 0 for any other,
+ * AIR_BACKLOG_NS waiting takes no more from a sender with its share of
+ * that waiting, as much as is each one's that has any: the frame is
+ * dropped, counted, and its sender told so. 1 where the frame was taken here, 0 for any other,
  * which crosses as it is.
  */
 static void air_start(segment *s, unsigned c);
 static void forward_on(segment *s, unsigned from, const uint8_t *framed, size_t length);
+
+/* Whether `p` has its share of what channel `c` lets wait, among the
+ * senders with frames waiting on it. Each station's queue is its own: with
+ * the channel's alone counted, an access point sending all it could filled
+ * it, and the acknowledgements of the phone it sent to were dropped for
+ * want of room, 47 of 100 pings with them (2027-01-01). */
+static int air_has_share(const segment *s, const port *p, unsigned c)
+{
+	unsigned senders = p->air_waiting_ns[c] == 0u ? 1u : 0u;
+
+	for (unsigned i = 0u; i < s->port_count; i++)
+		if (s->ports[i]->air_waiting_ns[c] != 0u)
+			senders++;
+	return senders == 1u || p->air_waiting_ns[c] * senders >= AIR_BACKLOG_NS;
+}
 
 /* `s`'s channel longest without a frame on the air or waiting for it, at
  * `now`, to be another frequency's: MAX_CHANNELS where each has one. */
@@ -3097,7 +3115,7 @@ static int air_medium(segment *s, unsigned from, const uint8_t *framed, size_t l
 	if (c == s->channel_count) {
 		if (c == MAX_CHANNELS && (c = air_idle(s, now)) == MAX_CHANNELS) {
 			/* Every one busy: it crosses at once, and its sender is told
-			 * so, whose agent else gives up on it only 150 ms on. */
+			 * so, whose agent else gives up on it only 300 ms on. */
 			if (!s->channels_full_said)
 				fprintf(stderr, "hull core: segment %s: %u channels, the most, each carry a frame, so one on "
 				        "%u MHz takes no air time\n", s->key, MAX_CHANNELS, freq);
@@ -3127,7 +3145,7 @@ static int air_medium(segment *s, unsigned from, const uint8_t *framed, size_t l
 	if (s->channel_free[c] > now)
 		backlog += s->channel_free[c] - now;
 	w = &p->way[HULL_SEGMENT_OUT];
-	if (backlog > AIR_BACKLOG_NS ||
+	if ((backlog > AIR_BACKLOG_NS && air_has_share(s, p, c)) ||
 	    p->air_waiting >= (w->impairment.limit != 0u ? w->impairment.limit : QUEUE_FRAMES) ||
 	    (a = malloc(sizeof *a + length)) == NULL) {
 		s->channels[c].dropped++;
@@ -3146,6 +3164,7 @@ static int air_medium(segment *s, unsigned from, const uint8_t *framed, size_t l
 	*tail = a;
 	p->air_waiting++;
 	s->channel_waiting_ns[c] += (uint64_t)us * 1000u;
+	p->air_waiting_ns[c] += (uint64_t)us * 1000u;
 	air_start(s, c);
 	return 1;
 }
@@ -3171,6 +3190,7 @@ static void air_start(segment *s, unsigned c)
 	a->sender->air_waiting--;
 	a->sender->air_turn[c] = ++s->channel_turns[c];
 	s->channel_waiting_ns[c] -= (uint64_t)a->us * 1000u;
+	a->sender->air_waiting_ns[c] -= (uint64_t)a->us * 1000u;
 	start = s->channel_free[c] > a->arrived ? s->channel_free[c] : a->arrived;
 	s->channel_airing[c] = a;
 	s->channel_free[c]   = start + (uint64_t)a->us * 1000u;

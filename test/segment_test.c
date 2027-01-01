@@ -2560,6 +2560,28 @@ int main(void)
 				                       (unsigned long long)channels[k].dropped);
 			fail("an air's channels", detail);
 		}
+		/* One sender with its 100 ms waiting does not keep another's only
+		 * frame out: each station's queue is its own, and the frame goes
+		 * in its turn, second. */
+		while (next_raw(c, got, sizeof got, 50) != 0u)
+			;
+		radio[24] = 0x09;           /* 2472 MHz */
+		radio[25] = 0xa8;
+		for (unsigned k = 0u; k < 8u; k++) {
+			radio[33] = (uint8_t)(20u + k);
+			send_raw(a, radio, sizeof radio);
+		}
+		usleep(5000);
+		radio[33] = 40u;
+		send_raw(c, radio, sizeof radio);
+		heard = 0u;
+		while ((length = next_raw(c, got, sizeof got, 400)) != 0u)
+			if (length == 60u && got[14] == 3u && got[18] == 40u)
+				heard = 1u + got[19];
+		cases++;
+		if (heard != 2u)
+			fail("a station beside one that fills the channel", heard == 0u ? "was told nothing of its frame" :
+			     "had its only frame dropped");
 		cases++;
 		if (hull_segment_air_channels("air-none", channels, 4u) != -1)
 			fail("an air nobody is on", "had channels");
