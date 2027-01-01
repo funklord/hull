@@ -61,6 +61,7 @@
 #define MAX_ACCEPT     16u    /* the accept list */
 #define KEEPALIVE_MS   100
 #define SUPERVISION_FLOOR_MS 1000  /* a guest's scheduling, not the air's */
+#define PROCEDURE_MS   40000       /* a link layer waits no longer for the peer's answer */
 #define ADVERT_FLOOR_MS 100        /* the fastest an advert is repeated */
 #define LE_MTU         251u
 #define LE_PACKETS     8u
@@ -96,6 +97,8 @@ typedef struct {
 	int           encrypted;
 	int           asked;            /* a peripheral's LTK Request outstanding */
 	unsigned char ltk[16];          /* the central's key, at the peripheral */
+	long long     securing_ms;      /* since when encryption is being agreed on, or 0 */
+	int           update_held;      /* an update asked for meanwhile, its parameters above */
 } ble_link;
 
 static int           host_fd = -1;  /* /dev/vhci */
@@ -106,6 +109,17 @@ static unsigned char random_address[6];
 static heard_at      table[MAX_TABLE];
 static unsigned      table_count;
 static ble_link        links[MAX_LINKS];
+
+/* The host's data for a link whose encryption is being agreed on. A link
+ * layer sends nothing else until that is done, and a peer's firmware ends a
+ * link on which something else comes; the host sends no more than it was
+ * told there are buffers for, which these are. In order of arrival. */
+static struct {
+	unsigned      handle;
+	unsigned      length;
+	unsigned char body[3 + LE_MTU];
+} held[LE_PACKETS];
+static unsigned      held_count;
 static unsigned      next_handle = 1u;
 
 static struct {
@@ -263,6 +277,7 @@ static void disconnected(ble_link *l, unsigned reason)
 	unsigned char p[4] = { 0u };
 	char          a[18];
 	char          why[64];
+	unsigned      kept = 0u;
 
 	put16(p + 1, l->handle);
 	p[3] = (unsigned char)reason;
@@ -270,6 +285,11 @@ static void disconnected(ble_link *l, unsigned reason)
 	snprintf(why, sizeof why, "%s, reason 0x%02x", written(l->peer, a), reason);
 	say("a link ended", why);
 	l->used = 0;
+	/* What it held is lost with it, as the host counts it. */
+	for (unsigned i = 0u; i < held_count; i++)
+		if (held[i].handle != l->handle)
+			held[kept++] = held[i];
+	held_count = kept;
 }
 
 static void connection_complete(unsigned st, const ble_link *l, unsigned peer_type, const unsigned char peer[6],
@@ -553,6 +573,49 @@ static void accept_heard(const unsigned char *from, const unsigned char *b, size
 	say("connected, as the central, to", written(l->peer, a));
 }
 
+/* One of the host's packets sent, or lost with its link: its buffer back. */
+static void packet_done(unsigned handle)
+{
+	unsigned char e[5];
+
+	e[0] = 1u;
+	put16(e + 1, handle);
+	put16(e + 3, 1u);
+	event(0x13, e, sizeof e);  /* Number Of Completed Packets */
+}
+
+static void update_link(ble_link *l)
+{
+	unsigned char body[6];
+	unsigned char e[10] = { 0x03, 0x00 };
+
+	l->update_held = 0;
+	put16(body, l->interval);
+	put16(body + 2, l->latency);
+	put16(body + 4, l->timeout);
+	link_send(l->peer_nic, LINK_UPDATE, body, sizeof body);
+	put16(e + 2, l->handle);
+	memcpy(e + 4, body, 6u);
+	meta(e, sizeof e);
+}
+
+/* Encryption agreed on or refused: what waited for that goes, in order. */
+static void secured(ble_link *l)
+{
+	unsigned kept = 0u;
+
+	l->securing_ms = 0;
+	for (unsigned i = 0u; i < held_count; i++)
+		if (held[i].handle == l->handle) {
+			link_send(l->peer_nic, LINK_DATA, held[i].body, held[i].length);
+			packet_done(l->handle);
+		} else
+			held[kept++] = held[i];
+	held_count = kept;
+	if (l->update_held)
+		update_link(l);
+}
+
 static void encryption_change(ble_link *l, unsigned st, unsigned on)
 {
 	unsigned char p[4];
@@ -620,6 +683,7 @@ static void link_heard(const unsigned char *from, const unsigned char *f, size_t
 
 			memcpy(l->ltk, b + 10, 16u);
 			l->asked = 1;
+			l->securing_ms = now_ms();
 			put16(p + 1, l->handle);
 			memcpy(p + 3, b, 10u);  /* Rand and EDIV */
 			meta(p, sizeof p);
@@ -629,8 +693,10 @@ static void link_heard(const unsigned char *from, const unsigned char *f, size_t
 		if (m >= 1u && l->central) {
 			if (b[0] == 0x3du)
 				disconnected(l, 0x3d);
-			else
+			else {
 				encryption_change(l, b[0], b[0] == 0u);
+				secured(l);
+			}
 		}
 		break;
 	case LINK_UPDATE:
@@ -764,6 +830,7 @@ static void command(const unsigned char *p, size_t n)
 		for (unsigned i = 0u; i < MAX_LINKS; i++)
 			links[i].used = 0;
 		accept_count = 0u;
+		held_count = 0u;
 		complete_status(opcode, 0u);
 		break;
 	case 0x0c01:  /* Set Event Mask */
@@ -946,19 +1013,13 @@ static void command(const unsigned char *p, size_t n)
 
 		status(opcode, l == NULL ? 0x02 : 0x00);
 		if (l != NULL) {
-			unsigned char body[6];
-			unsigned char e[10] = { 0x03, 0x00 };
-
 			l->interval = get16(a + 4);
 			l->latency = get16(a + 6);
 			l->timeout = get16(a + 8);
-			put16(body, l->interval);
-			put16(body + 2, l->latency);
-			put16(body + 4, l->timeout);
-			link_send(l->peer_nic, LINK_UPDATE, body, sizeof body);
-			put16(e + 2, l->handle);
-			memcpy(e + 4, body, 6u);
-			meta(e, sizeof e);
+			if (l->securing_ms != 0)
+				l->update_held = 1;
+			else
+				update_link(l);
 		}
 		break;
 	}
@@ -984,8 +1045,10 @@ static void command(const unsigned char *p, size_t n)
 		ble_link *l = length >= 28u ? link_by_handle(get16(a)) : NULL;
 
 		status(opcode, l == NULL ? 0x02 : !l->central ? 0x0c : 0x00);
-		if (l != NULL && l->central)
+		if (l != NULL && l->central) {
+			l->securing_ms = now_ms();
 			link_send(l->peer_nic, LINK_ENCRYPT, a + 2, 26u);
+		}
 		break;
 	}
 	case 0x201a:  /* LE Long Term Key Request Reply */
@@ -1003,6 +1066,7 @@ static void command(const unsigned char *p, size_t n)
 			answer = 0x06;  /* PIN or Key Missing */
 			link_send(l->peer_nic, LINK_ENCRYPTED, &answer, 1u);
 			say("encryption refused", "the host has no key");
+			secured(l);
 		} else if (length < 18u || memcmp(a + 2, l->ltk, 16u) != 0) {
 			answer = 0x3d;  /* MIC failure: the keys differ */
 			link_send(l->peer_nic, LINK_ENCRYPTED, &answer, 1u);
@@ -1011,6 +1075,7 @@ static void command(const unsigned char *p, size_t n)
 		} else {
 			link_send(l->peer_nic, LINK_ENCRYPTED, &answer, 1u);
 			encryption_change(l, 0u, 1u);
+			secured(l);
 		}
 		break;
 	}
@@ -1049,13 +1114,12 @@ static void command(const unsigned char *p, size_t n)
 }
 
 /* ACL data from the host: onto the air toward its link's peer, and the
- * buffer given back at once. */
+ * buffer given back at once, or once the link's encryption is settled. */
 static void data(const unsigned char *p, size_t n)
 {
 	unsigned      handle;
 	unsigned      length;
 	ble_link         *l;
-	unsigned char e[5];
 
 	if (n < 4u)
 		return;
@@ -1069,12 +1133,16 @@ static void data(const unsigned char *p, size_t n)
 		body[0] = (unsigned char)((get16(p) >> 12) & 0x3u);
 		put16(body + 1, length);
 		memcpy(body + 3, p + 4, length);
+		if (l->securing_ms != 0 && held_count < LE_PACKETS) {
+			held[held_count].handle = handle;
+			held[held_count].length = 3u + length;
+			memcpy(held[held_count].body, body, 3u + length);
+			held_count++;
+			return;
+		}
 		link_send(l->peer_nic, LINK_DATA, body, 3u + length);
 	}
-	e[0] = 1u;
-	put16(e + 1, handle);
-	put16(e + 3, 1u);
-	event(0x13, e, sizeof e);  /* Number Of Completed Packets */
+	packet_done(handle);
 }
 
 void hull_ble_from_host(void)
@@ -1118,6 +1186,14 @@ int hull_ble_tick(void)
 			continue;
 		if (now - l->heard_ms > supervision_ms(l)) {
 			disconnected(l, 0x08);
+			continue;
+		}
+		if (l->securing_ms != 0 && now - l->securing_ms > PROCEDURE_MS) {
+			unsigned char reason = 0x22;
+
+			/* LL Response Timeout: the peer's host never said. */
+			link_send(l->peer_nic, LINK_TERMINATE, &reason, 1u);
+			disconnected(l, 0x22);
 			continue;
 		}
 		if (now >= l->keepalive_ms) {
