@@ -394,6 +394,57 @@ int main(int argc, char **argv)
 		      "a thermometer added to another pin", written);
 	}
 
+	/* A display added to an ESP's SPI, its light left out as an e-paper has
+	 * none, and no second one beside it. */
+	{
+		const QString path = write(dir, QStringLiteral("sign"),
+		                           QStringLiteral("(machine (backend pc) (source \"image:./fw.conf\")\n"
+		                                          "  (tuning (pc (machine esp32c6))))\n"));
+		settings_dialog dialog(path, true, hull);
+		QListWidget    *shown = nullptr;
+		unsigned        asked_times = 0u;
+		QTimer          answer;
+
+		for (QListWidget *l : dialog.findChildren<QListWidget *>())
+			if (l->accessibleName() == QStringLiteral("Display on its SPI"))
+				shown = l;
+		QObject::connect(&answer, &QTimer::timeout, &dialog, [&asked_times] {
+			static const struct {
+				const char *name;
+				const char *value;
+			} given[] = { { "clock", "7" }, { "data", "6" }, { "select", "14" }, { "dc", "15" }, { "reset", "21" },
+				      { "light", "3" }, { "busy", "22" }, { "width", "128" }, { "height", "296" } };
+
+			for (QWidget *w : QApplication::topLevelWidgets()) {
+				auto *asked = qobject_cast<QDialog *>(w);
+
+				if (asked == nullptr || !asked->isVisible() || asked->windowTitle() != QStringLiteral("Add Display"))
+					continue;
+				asked_times++;
+				asked->findChildren<QComboBox *>()[0]->setCurrentText(QStringLiteral("ssd1680"));
+				for (const auto &g : given)
+					if (auto *edit = asked->findChild<QLineEdit *>(QString::fromLatin1(g.name)))
+						edit->setText(QString::fromLatin1(g.value));
+				asked->accept();
+			}
+		});
+		answer.start(100);
+		for (int i = 0; i < 2; i++)
+			for (QPushButton *b : dialog.findChildren<QPushButton *>())
+				if (b->text() == QStringLiteral("Add &Display..."))
+					b->click();
+		answer.stop();
+		check(shown != nullptr && shown->count() == 1 && asked_times == 1u &&
+		          shown->item(0)->text() == QStringLiteral("ssd1680 on spi2"),
+		      "a display listed by its bus, and one of them",
+		      shown == nullptr || shown->count() == 0 ? QString() : shown->item(0)->text());
+		dialog.accept();
+		check(read(path).contains(QStringLiteral("(device (type ssd1680) (bus spi2) (clock 7) (data 6) (select 14) "
+		                                         "(dc 15) (reset 21) (busy 22) (width 128) (height 296))")) &&
+		          dialog.result() == QDialog::Accepted,
+		      "a display added to its SPI, the planner taking it", read(path));
+	}
+
 	/* A board's parts: listed from the file, one added by Add Part, one
 	 * removed, the rest of (tuning (pc ...)) kept. */
 	{

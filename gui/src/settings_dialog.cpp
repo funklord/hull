@@ -184,6 +184,18 @@ settings_dialog::settings_dialog(const QString &file_path, bool pc, const QStrin
 			connect(add_part_button, &QPushButton::clicked, this, &settings_dialog::add_part);
 			page(QStringLiteral("System"));
 		}
+		/* The display on its SPI, which Board Parts shows. */
+		if (!board_display_buses(board_name).isEmpty()) {
+			auto *add_display_button = new QPushButton(tr("Add &Display..."));
+
+			page(QStringLiteral("Parts"));
+			displays = record_list(tr("Display on its SPI:"),
+			                       { QStringLiteral("tuning"), QStringLiteral("pc"), QStringLiteral("spi") },
+			                       board_part_line, { add_display_button });
+			connect(add_display_button, &QPushButton::clicked, this,
+			        [this, board_name] { add_display(board_display_buses(board_name)); });
+			page(QStringLiteral("System"));
+		}
 		/* And on its pins, where hull models a pin's own line. */
 		if (board_has_onewire(board_name)) {
 			auto *add_thermometer_button = new QPushButton(tr("Add &Thermometer..."));
@@ -913,6 +925,108 @@ void settings_dialog::add_part()
 		shown += tr(" on %1").arg(on);
 	}
 	add_record(parts, record + QLatin1Char(')'), shown);
+}
+
+/* A display on an ESP's SPI: its chip, the bus and the pins it is wired to,
+ * and its glass. What is left empty is not written, and hull says what it then
+ * takes; a light is a colour display's alone, and BUSY an e-paper's. */
+void settings_dialog::add_display(const QStringList &buses)
+{
+	static const QRegularExpression pin_form(QStringLiteral("^([0-9]|[1-4][0-9])$"));
+	static const QRegularExpression size_form(QStringLiteral("^[1-9][0-9]{0,2}$"));
+	static const struct {
+		const char *key;
+		const char *label;
+		bool        needed;
+	} wires[] = {
+		{ "clock",  QT_TR_NOOP("&Clock pin:"),  true },
+		{ "data",   QT_TR_NOOP("&Data pin:"),   true },
+		{ "select", QT_TR_NOOP("&Select pin:"), true },
+		{ "dc",     QT_TR_NOOP("D/C &pin:"),    true },
+		{ "reset",  QT_TR_NOOP("&Reset pin:"),  false },
+		{ "light",  QT_TR_NOOP("&Light pin:"),  false },
+		{ "busy",   QT_TR_NOOP("&Busy pin:"),   false },
+	};
+	const QString                   paper = QStringLiteral("ssd1680");
+	QDialog                         ask(this);
+	auto                           *rows = new QFormLayout;
+	auto                           *kind = new QComboBox;
+	auto                           *bus = new QComboBox;
+	auto                           *width = new QLineEdit;
+	auto                           *height = new QLineEdit;
+	auto                           *turn = new QComboBox;
+	QLineEdit                      *pins[sizeof wires / sizeof wires[0]];
+	auto *buttons = new QDialogButtonBox(QDialogButtonBox::Ok | QDialogButtonBox::Cancel);
+
+	if (displays->count() > 0) {
+		error->setText(tr("A board has one display on its SPI: remove the one it has first"));
+		return;
+	}
+	ask.setWindowTitle(tr("Add Display"));
+	for (unsigned i = 0u; hull_spec_choice("tuning.pc.spi.type", i) != nullptr; i++)
+		if (strcmp(hull_spec_choice("tuning.pc.spi.type", i), "as5047p") != 0)
+			kind->addItem(QString::fromLatin1(hull_spec_choice("tuning.pc.spi.type", i)));
+	bus->addItems(buses);
+	for (unsigned i = 0u; hull_spec_choice("tuning.pc.spi.turn", i) != nullptr; i++)
+		turn->addItem(QString::fromLatin1(hull_spec_choice("tuning.pc.spi.turn", i)));
+	rows->addRow(tr("&Kind:"), kind);
+	rows->addRow(tr("B&us:"), bus);
+	for (size_t i = 0; i < sizeof wires / sizeof wires[0]; i++) {
+		pins[i] = new QLineEdit;
+		pins[i]->setObjectName(QString::fromLatin1(wires[i].key));
+		pins[i]->setPlaceholderText(wires[i].needed ? QString() : tr("none"));
+		rows->addRow(tr(wires[i].label), pins[i]);
+	}
+	width->setObjectName(QStringLiteral("width"));
+	height->setObjectName(QStringLiteral("height"));
+	rows->addRow(tr("&Width:"), width);
+	rows->addRow(tr("&Height:"), height);
+	rows->addRow(tr("&Turned clockwise, degrees:"), turn);
+	rows->addRow(buttons);
+	ask.setLayout(rows);
+
+	const auto fit = [&] {
+		const bool is_paper = kind->currentText() == paper;
+
+		width->setPlaceholderText(is_paper ? QStringLiteral("122") : QStringLiteral("240"));
+		height->setPlaceholderText(is_paper ? QStringLiteral("250") : QStringLiteral("320"));
+		for (size_t i = 0; i < sizeof wires / sizeof wires[0]; i++)
+			if (strcmp(wires[i].key, "light") == 0 || strcmp(wires[i].key, "busy") == 0)
+				pins[i]->setEnabled((strcmp(wires[i].key, "busy") == 0) == is_paper);
+	};
+
+	fit();
+	connect(kind, &QComboBox::currentTextChanged, &ask, fit);
+	connect(buttons, &QDialogButtonBox::accepted, &ask, &QDialog::accept);
+	connect(buttons, &QDialogButtonBox::rejected, &ask, &QDialog::reject);
+	if (ask.exec() != QDialog::Accepted)
+		return;
+	QString record = QStringLiteral("(device (type %1) (bus %2)").arg(kind->currentText(), bus->currentText());
+
+	for (size_t i = 0; i < sizeof wires / sizeof wires[0]; i++) {
+		const QString pin = pins[i]->isEnabled() ? pins[i]->text().trimmed() : QString();
+
+		if (pin.isEmpty() ? wires[i].needed : !pin_form.match(pin).hasMatch()) {
+			error->setText(tr("A display's pins are numbers, and its clock, data, select and D/C are on one each"));
+			return;
+		}
+		if (!pin.isEmpty())
+			record += QStringLiteral(" (%1 %2)").arg(QString::fromLatin1(wires[i].key), pin);
+	}
+	for (const QLineEdit *side : { width, height }) {
+		const QString value = side->text().trimmed();
+
+		if (!value.isEmpty() && !size_form.match(value).hasMatch()) {
+			error->setText(tr("A display's width and height are in pixels"));
+			return;
+		}
+		if (!value.isEmpty())
+			record += QStringLiteral(" (%1 %2)").arg(side->objectName(), value);
+	}
+	if (turn->currentText() != QStringLiteral("0"))
+		record += QStringLiteral(" (turn %1)").arg(turn->currentText());
+	record += QLatin1Char(')');
+	add_record(displays, record, board_part_line(record));
 }
 
 /* A thermometer on a pin: its kind, the pin as the board's is written -- a

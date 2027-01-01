@@ -31,6 +31,11 @@ bool board_has_wifi(const QString &machine);
  * ...))). */
 bool board_has_onewire(const QString &machine);
 
+/* The SPI buses of `machine`'s a display can be on, (tuning (pc (spi
+ * (device (type st7789) ...)))): spi2, and an ESP32's and S3's spi3; none
+ * for a board that takes none. */
+QStringList board_display_buses(const QString &machine);
+
 /* A network card a board takes, (tuning (pc (nic VALUE))), and the words
  * a list shows it by: "WIZnet W5500" for w5500; the value itself where
  * the value is the name a user knows it by. */

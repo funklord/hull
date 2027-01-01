@@ -96,6 +96,17 @@ bool board_has_onewire(const QString &machine)
 	       machine == QStringLiteral("b-l475e-iot01a");
 }
 
+QStringList board_display_buses(const QString &machine)
+{
+	const QString family = board_family(machine);
+
+	if (family == QStringLiteral("ESP32") || family == QStringLiteral("ESP32-S3"))
+		return { QStringLiteral("spi2"), QStringLiteral("spi3") };
+	if (family == QStringLiteral("ESP32-C3") || family == QStringLiteral("ESP32-C6"))
+		return { QStringLiteral("spi2") };
+	return QStringList();
+}
+
 /* The cards beside a board's own, engine/pc.c's read_plan's: a family's
  * every board, or where `board` is named that board alone. A card the
  * planner comes to take is a line here. */
