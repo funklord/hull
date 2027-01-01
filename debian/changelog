@@ -1,3 +1,26 @@
+hull (0.90-074) unstable; urgency=medium
+
+  * Phones: an emulated phone joins an air with its own radios.
+    (bluetooth (air NAME)) among vms', boards' and other phones'
+    Bluetooth LE; (wifi (air NAME) (radios 1)) at the access points vms
+    run, as strong as its place makes them, lost as it is walked off and
+    found again, its screen on or off.
+  * Phones: `hull exec ID -- emu gsm data denied|roaming` and `emu
+    network speed|delay` are in force, where Android was only told.
+  * WiFi: 802.11n between vms no longer stays at its lowest rate: 24
+    Mbit/s where it was 0.9.
+  * WiFi: a station beside one that fills the channel keeps its own
+    queue; an access point sending all it could had the answers of those
+    it sent to dropped.
+  * Boards: a frame an ESP32 or an ESP8266 sends takes its air time, and
+    each transmit queue ends its own: an ESP32's WPA3 access point went
+    silent in about one run of five.
+  * Bluetooth: what a host sends while encryption is agreed on is held
+    until it is, not sent in clear or lost.
+  * fuzznet: a host far behind catches up in rounds.
+
+ -- Nabeel Sowan <nabeel@vibes.se>  Fri, 01 Jan 2027 07:09:20 +0100
+
 hull (0.90-073) unstable; urgency=medium
 
   * Boards: Bluetooth LE on an ESP32-C3 and an S3, on an air like a
