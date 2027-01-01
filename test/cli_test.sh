@@ -1944,7 +1944,8 @@ figure() { # NAME STATS: one figure of hull stats, the cpu in microseconds
 	printf '%s\n' "$2" | awk -v name="$1" '$1 == name { gsub(/\./, "", $2); print $2 + 0 }'
 }
 rm -f "$root/statsd.out"
-(cd / && exec timeout -k 2 20 "$hull_abs" run -f "$root/statsd.conf" > "$root/statsd.out" 2>&1) &
+# Ended by the kill below: 20 s ran out under it at a load of 110.
+(cd / && exec timeout -k 2 120 "$hull_abs" run -f "$root/statsd.conf" > "$root/statsd.out" 2>&1) &
 statsd=$!
 await_ready "$root/statsd.out"
 cases=$((cases + 1))
@@ -5084,8 +5085,11 @@ export XDG_RUNTIME_DIR="$2/brrun" HULL_CORE_IDLE=1
 ip=$(command -v ip || echo /usr/sbin/ip)
 [ -x "$ip" ] || ip=/sbin/ip
 mount --bind "$2/relay-resolv.conf" /etc/resolv.conf
-timeout 100 python3 "$2/fakedns.py" 90 &
+# Before the resolver: a bind to 127.0.0.53 while lo is down is taken but
+# its address not kept, so it answered from 127.0.0.1 and the relay, which
+# had asked 127.0.0.53, never saw it: 1 run of 24 on a busy host.
 "$ip" link set lo up
+timeout 100 python3 "$2/fakedns.py" 90 &
 # Beyond the bridge, reached only by the route out through the gateway
 # that the machine is given: an address of this namespace, a listener.
 "$ip" addr add 10.200.0.1/32 dev lo

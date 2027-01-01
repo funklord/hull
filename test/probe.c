@@ -482,7 +482,7 @@ static void resolve(const char *server, const char *name)
 	uint8_t            query[300] = { 0x68, 0x75, 0x01, 0x00, 0, 1, 0, 0, 0, 0, 0, 0 };
 	uint8_t            answer[1500];
 	size_t             n = 12u;
-	ssize_t            got;
+	ssize_t            got = -1;
 
 	/* The name as labels, then type A, class IN. */
 	for (const char *label = name; *label != '\0' && n < sizeof query - 70u;) {
@@ -504,15 +504,19 @@ static void resolve(const char *server, const char *name)
 	to.sin_family = AF_INET;
 	to.sin_port   = htons(53);
 	inet_pton(AF_INET, server, &to.sin_addr);
-	if (sendto(fd, query, n, 0, (struct sockaddr *)&to, sizeof to) != (ssize_t)n) {
-		printf("resolve=%s\n", strerror(errno));
-		close(fd);
-		return;
-	}
 	p.fd     = fd;
 	p.events = POLLIN;
-	if (poll(&p, 1u, 5000) != 1 || (got = recv(fd, answer, sizeof answer, 0)) < 12 ||
-	    answer[0] != 0x68 || answer[1] != 0x75)
+	/* Asked again, as a resolver does: a datagram may be lost. */
+	for (int tries = 0; tries < 3 && got < 0; tries++) {
+		if (sendto(fd, query, n, 0, (struct sockaddr *)&to, sizeof to) != (ssize_t)n) {
+			printf("resolve=%s\n", strerror(errno));
+			close(fd);
+			return;
+		}
+		if (poll(&p, 1u, 3000) == 1)
+			got = recv(fd, answer, sizeof answer, 0);
+	}
+	if (got < 12 || answer[0] != 0x68 || answer[1] != 0x75)
 		printf("resolve=no answer\n");
 	else
 		printf("resolve=rcode %d answers %d\n", answer[3] & 0x0f, answer[6] << 8 | answer[7]);
