@@ -1350,6 +1350,8 @@ expect 0 '^cwd=/srv$' "$hull" exec execd -- /probe cwd
 # lines, so that ssh itself, asked with -G, gives *.hull this hull's
 # ProxyCommand over a Host * of the user's and nothing else changes; once
 # however often it runs, the file's mode kept, and taken out to the byte.
+# The last run's is a link, which a case below makes it.
+rm -f "$root/home/.ssh/config"
 mkdir -p "$root/home/.ssh"
 printf 'ServerAliveInterval 30\n\nHost *\n\tProxyCommand /bin/false\n\nmatch host x\n\tPort 2\n' \
 	> "$root/home/.ssh/config"
