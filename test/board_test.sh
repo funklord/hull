@@ -861,8 +861,11 @@ stm32() {
 	  printf '%s\n' "$said" | grep -qx 'written 00005678' && printf '%s\n' "$said" | grep -qx "again 00005678 $wrong" &&
 	  printf '%s\n' "$said" | grep -qx 'zero 00000000' && [ "$(printf '%s\n' "$said" | grep -c '^boot ')" -eq 4 ] &&
 	  printf '%s\n' "$said" | grep -qx 'done'; } || fail "the $1's own flash is not erased, programmed and kept over resets" "$said"
+	# The emulator's own line comes by another pipe, and may be in the
+	# middle of the board's.
 	{ grep -aq 'the power goes in the middle' "$root/$2cut.out" &&
-	  tr -d '\r' < "$root/$2cut.out" | grep -aEq '^torn 0000[0-9a-f]{4}$'; } ||
+	  tr -d '\r' < "$root/$2cut.out" | sed -z 's/qemu-system-[a-z0-9]*: warning: the power[^\n]*\n//' |
+	  grep -aEq '^torn 0000[0-9a-f]{4}$'; } ||
 		fail "the $1's flash is not torn by a power cut" "$(cat "$root/$2cut.out")"
 	# The L4's ECC: the torn double word's read is an NMI, which says where.
 	if [ "$2" = l4 ]; then
