@@ -430,23 +430,29 @@ static void sent_as(const unsigned char address[6])
 	own[k].last = ++own_frames;
 }
 
+/* What a radio sending by `address` is heard at here: this machine's own a
+ * room apart, one heard of on the air as the core's table says, the link
+ * taken as the same both ways, and one never heard of below the floor. */
+static int signal_of(const unsigned char address[6])
+{
+	if (ours(address) != NULL)
+		return HULL_AIR_NEAR;
+	for (unsigned i = 0u; i < own_count; i++)
+		if (memcmp(own[i].address, address, 6u) == 0)
+			return HULL_AIR_NEAR;
+	for (unsigned i = 0u; i < heard_count; i++)
+		if (memcmp(heard[i].address, address, 6u) == 0)
+			return signal_from(heard[i].nic, heard[i].index);
+	return HULL_AIR_FLOOR - 1;
+}
+
 /* Whether a frame to `to` (its 802.11 first address) is heard by anybody:
  * a group address always, else a radio here, or one heard of on the air
  * that this machine hears above the floor, the link taken as the same
  * both ways. */
 static int heard_by_one(const unsigned char to[6])
 {
-	if (to[0] & 0x01u)
-		return 1;
-	if (ours(to) != NULL)
-		return 1;
-	for (unsigned i = 0u; i < own_count; i++)
-		if (memcmp(own[i].address, to, 6u) == 0)
-			return 1;
-	for (unsigned i = 0u; i < heard_count; i++)
-		if (memcmp(heard[i].address, to, 6u) == 0)
-			return signal_from(heard[i].nic, heard[i].index) >= HULL_AIR_FLOOR;
-	return 0;
+	return (to[0] & 0x01u) || signal_of(to) >= HULL_AIR_FLOOR;
 }
 
 void hull_air_room(int fd)
@@ -753,6 +759,43 @@ static unsigned pending_slot(void)
 	return oldest;
 }
 
+/*
+ * Whether a frame asks its receiver for a block ack session (ADDBA), as
+ * 802.11n senders do before they aggregate. hwsim sends no aggregate: each
+ * frame of the session comes here alone, and its status cannot say that it
+ * was one of several. mac80211's rate control counts no frame of a session
+ * without that, so a sender stayed at whatever rate it had as the session
+ * began, 1 Mbit/s most often: 0.9 Mbit/s over a perfect link that carries
+ * 19 without a session (2027-01-01). Where management frames are protected
+ * it is encrypted, and goes on the air as it came: nobody here could answer
+ * it, and one left unanswered stops its sender's queue for a second.
+ */
+static int asks_block_ack(const unsigned char *frame, size_t n)
+{
+	return n >= 33u && frame[0] == 0xd0u && !(frame[1] & 0x40u) && !(frame[4] & 0x01u) &&
+	       frame[24] == 3u && frame[25] == 0u;
+}
+
+/* And the answer a receiver that has none to give sends: declined. */
+static void decline_block_ack(const radio *to, const unsigned char *frame, int signal, uint32_t freq)
+{
+	static unsigned number;
+	unsigned char   f[33] = { 0xd0 };
+
+	memcpy(f + 4, frame + 10, 6u);
+	memcpy(f + 10, frame + 4, 6u);
+	memcpy(f + 16, frame + 16, 6u);
+	number = (number + 1u) & 0xfffu;
+	f[22] = (unsigned char)(number << 4 & 0xffu);
+	f[23] = (unsigned char)(number >> 4);
+	f[24] = 3u;
+	f[25] = 1u;
+	f[26] = frame[26];                      /* its dialog */
+	f[27] = 37u;                            /* request declined */
+	memcpy(f + 29, frame + 27, 4u);         /* its parameters and timeout */
+	deliver(to, f, sizeof f, signal, freq);
+}
+
 /* One frame a radio of this machine's sent: given to the others here,
  * and onto the air with its air time, its status kept until the core
  * says it has aired. */
@@ -817,6 +860,11 @@ static void sent(const unsigned char *bytes, size_t length)
 	memcpy(pending[k].cookie, cookie, 8u);
 	memcpy(pending[k].info, info, n_info);
 	pending[k].info_length = n_info;
+	if ((flags & HWSIM_TX_STAT_ACK) && asks_block_ack(frame, n_frame)) {
+		tell_status(k, 1);
+		decline_block_ack(sender, frame, signal_of(frame + 4), freq);
+		return;
+	}
 	us = hull_air_time_us(n_frame, freq, idx, rate_flags, !(frame[4] & 0x01u) && !(flags & HWSIM_TX_CTL_NO_ACK));
 	/* The machine's own radios hear one another a room apart. */
 	for (unsigned i = 0u; i < radio_count; i++)
