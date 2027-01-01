@@ -240,6 +240,7 @@ struct hull_machine {
 	char           *nrf24;          /* (tuning (pc (nrf24 NAME))): the air its nRF24L01+ is on */
 	char           *can[2];         /* (can NAME), (can2 NAME): the CAN buses its controllers are on */
 	int             can_fd[2];      /* their ports in the core, or -1 */
+	long            can_crystal;    /* (can_crystal HZ), an MCP2515's; 0 none given */
 	char           *speaker;        /* (speaker FILE): a WAV file of what its I2S sends, or NULL */
 	char           *microphone;     /* "tone", or the WAV file its I2S hears, or NULL for silence */
 	int             nrf24_fd;       /* its port on the core's switch, segment lora-NAME */
@@ -784,6 +785,15 @@ static int is_arduino(const board *b)
 static int takes_enc28j60(const board *b)
 {
 	return b != NULL && (strcmp(b->name, "arduino-uno") == 0 || strcmp(b->name, "arduino-duemilanove") == 0);
+}
+
+static int has_i2s(const board *b);
+
+/* The boards with a CAN controller here: an ESP's own, an STM32L475's, and an
+ * MCP2515 wired to an Uno as an ENC28J60 is. */
+static int has_can(const board *b)
+{
+	return has_i2s(b) || is_stm32l4(b) || takes_enc28j60(b);
 }
 
 /* Whether an arm64 PC's variable store, a pflash, is to be cut or damaged,
@@ -2757,6 +2767,12 @@ static const char *read_plan(hull_machine *m, const hull_sexpr_doc *doc,
 						return "(slow_clock N) is 50 to 200, a percentage of the oscillator's nominal rate";
 				}
 				{
+					char *crystal = hull_access_value(doc, &pc, "can_crystal");
+
+					m->can_crystal = crystal != NULL ? strtol(crystal, NULL, 10) : 0;
+					free(crystal);
+				}
+				{
 					char *crystal = hull_access_value(doc, &pc, "hse");
 
 					m->hse = crystal != NULL ? strtol(crystal, NULL, 10) : 0;
@@ -3009,10 +3025,18 @@ static const char *read_plan(hull_machine *m, const hull_sexpr_doc *doc,
 			return why;
 	}
 	/* A CAN controller's bus: the chips', wherever the firmware routes its
-	 * two pins; the transceiver is not modelled. */
-	if ((m->can[0] != NULL || m->can[1] != NULL) && !has_i2s(board_named(m->machine_type)))
-		return "(can NAME) is the CAN controller of an ESP32, C3, C6 or S3";
-	if (m->can[1] != NULL && strcmp(board_named(m->machine_type)->chip, "esp32c6") != 0)
+	 * two pins, or an MCP2515's; the transceiver is not modelled. */
+	if ((m->can[0] != NULL || m->can[1] != NULL) && !has_can(board_named(m->machine_type)))
+		return "(can NAME) is the CAN controller of an ESP32, C3, C6, S3 or B-L475E-IOT01A, or an MCP2515 "
+		       "on an Uno's or a Duemilanove's SPI";
+	if (m->can_crystal != 0 && (m->can[0] == NULL || !is_arduino(board_named(m->machine_type))))
+		return "(can_crystal HZ) is of an MCP2515, an Arduino's (can NAME)";
+	if (m->can_crystal != 0 && (m->can_crystal < 1000000L || m->can_crystal > 40000000L))
+		return "(can_crystal HZ) is 1000000 to 40000000";
+	if (m->can[0] != NULL && m->nic != NULL && is_arduino(board_named(m->machine_type)))
+		return "(can NAME) and (nic ...) are both on an Arduino's SPI with their select on pin 10: one of them";
+	if (m->can[1] != NULL && strcmp(board_named(m->machine_type)->name, "esp32c6") != 0 &&
+	    (board_named(m->machine_type)->chip == NULL || strcmp(board_named(m->machine_type)->chip, "esp32c6") != 0))
 		return "(can2 NAME) is the second CAN controller, which the ESP32-C6 alone has";
 	/* An nRF24L01+, on the boards wired for one, on an air of the
 	 * LoRa radios' kind: segment lora-NAME, its places NAME's. */
@@ -3453,6 +3477,40 @@ static void exec_board(const hull_machine *m, const board *b)
 	 * hull's build is here. */
 	if ((is_stm32_flash(b) || is_arduino(b) || is_mt7628(b)) && esp_own_emulator(b, emulator, sizeof emulator) == 0)
 		argv[0] = emulator;
+	/* Its CAN controllers' buses, each a can-bus here joined to the core's:
+	 * the chip's own, or an MCP2515 on an Arduino's SPI, select on pin 10 and
+	 * INT on 2, with the 16 MHz crystal the shields have or the one given. */
+	for (unsigned i = 0u; i < 2u; i++) {
+		static __thread char bus[2][32], wire[2][48], where[2][64], port[2][64], crystal[48];
+		int                  fd;
+
+		if (m->can[i] == NULL)
+			continue;
+		if ((fd = fcntl(m->can_fd[i], F_DUPFD, 3)) < 0)
+			return;
+		snprintf(bus[i], sizeof bus[i], "can-bus,id=can%u", i);
+		snprintf(wire[i], sizeof wire[i], "socket,id=canwire%u,fd=%d", i, fd);
+		snprintf(port[i], sizeof port[i], "can-core-port,canbus=can%u,chardev=canwire%u", i, i);
+		if (is_arduino(b)) {
+			snprintf(where[i], sizeof where[i], "mcp2515=can%u", i);
+			snprintf(crystal, sizeof crystal, "mcp2515.oscillator=%ld",
+			         m->can_crystal != 0 ? m->can_crystal : 16000000L);
+			argv[n++] = "-global";
+			argv[n++] = crystal;
+		} else {
+			snprintf(where[i], sizeof where[i], "driver=%s%s%s,property=canbus,value=can%u",
+			         is_stm32l4(b) ? "stm32-bxcan" : b->chip, is_stm32l4(b) ? "" : ".twai",
+			         i == 1u ? "1" : "", i);
+		}
+		argv[n++] = is_arduino(b) ? "-machine" : "-global";
+		argv[n++] = where[i];
+		argv[n++] = "-object";
+		argv[n++] = bus[i];
+		argv[n++] = "-chardev";
+		argv[n++] = wire[i];
+		argv[n++] = "-device";
+		argv[n++] = port[i];
+	}
 	/* A Linux on a LinkIt, its image: the kernel: the initrd at the top of
 	 * its RAM, the command line and a device tree, as U-Boot would give them
 	 * (hw/mips/mt7628.c in engine/esp-lora.patch). Its console is UART2,
@@ -3640,28 +3698,6 @@ static void exec_board(const hull_machine *m, const board *b)
 			            strcmp(b->chip, "esp32s3") == 0 ?
 			            "driver=nvram.esp32s3.efuse,property=drive,value=efuse" :
 			            "driver=nvram.esp32.efuse,property=drive,value=efuse";
-		}
-		for (unsigned i = 0u; i < 2u; i++) {
-			static __thread char bus[2][32], wire[2][48], global[2][64], port[2][64];
-			int                  fd;
-
-			if (m->can[i] == NULL)
-				continue;
-			if ((fd = fcntl(m->can_fd[i], F_DUPFD, 3)) < 0)
-				return;
-			snprintf(bus[i], sizeof bus[i], "can-bus,id=can%u", i);
-			snprintf(wire[i], sizeof wire[i], "socket,id=canwire%u,fd=%d", i, fd);
-			snprintf(global[i], sizeof global[i], "driver=%s.twai%s,property=canbus,value=can%u", b->chip,
-			         i == 1u ? "1" : "", i);
-			snprintf(port[i], sizeof port[i], "can-core-port,canbus=can%u,chardev=canwire%u", i, i);
-			argv[n++] = "-object";
-			argv[n++] = bus[i];
-			argv[n++] = "-chardev";
-			argv[n++] = wire[i];
-			argv[n++] = "-global";
-			argv[n++] = global[i];
-			argv[n++] = "-device";
-			argv[n++] = port[i];
 		}
 		if (m->speaker != NULL) {
 			argv[n++] = "-global";
@@ -7147,10 +7183,15 @@ static hull_status can_wire(hull_machine *m, char **words, char *said, size_t ca
 	unsigned long count;
 	const char   *wrong;
 
-	if (!has_i2s(b) || (strcmp(words[0], "can2") == 0 && strcmp(b->chip, "esp32c6") != 0))
-		return fail(error, HULL_ERR_UNSUPPORTED, "`can` is the CAN controller of an ESP32, C3, C6 or S3, and "
-		            "`can2` the C6's second");
-	esp_device(b, strcmp(words[0], "can2") == 0 ? "twai1" : "twai", path, sizeof path);
+	if (!has_can(b) || (strcmp(words[0], "can2") == 0 && (b->chip == NULL || strcmp(b->chip, "esp32c6") != 0)))
+		return fail(error, HULL_ERR_UNSUPPORTED, "`can` is the CAN controller of an ESP32, C3, C6, S3 or "
+		            "B-L475E-IOT01A, or an Arduino's MCP2515, and `can2` a C6's second");
+	if (is_arduino(b) && m->can[0] == NULL)
+		return fail(error, HULL_ERR_UNSUPPORTED, "the board has no MCP2515: (tuning (pc (can NAME))) gives it one");
+	if (has_i2s(b))
+		esp_device(b, strcmp(words[0], "can2") == 0 ? "twai1" : "twai", path, sizeof path);
+	else
+		snprintf(path, sizeof path, is_arduino(b) ? "/machine/can" : "/machine/soc/can1");
 	if (words[1] == NULL) {
 		if (!read_property(m, path, "state", said, cap - 1u))
 			return fail(error, HULL_ERR_RUNTIME, "the board's emulator does not say its CAN controller's state: "
@@ -8257,12 +8298,14 @@ static hull_cap_entry entries[] = {
 	  "a WAV file, 16-bit PCM, mono in the I2S's left slot or stereo in both, at the top of the slot in "
 	  "Philips framing, from its beginning at each start of the receiver and played round", NULL },
 	{ "pc.can.path", HULL_SUP_EMULATED,
-	  "the CAN controller of an ESP32, C3, C6 or S3 on the named bus of the core's, with every other on it and "
+	  "the CAN controller of an ESP32, C3, C6, S3 or STM32L475, or an MCP2515 on an Arduino Uno's SPI, select on "
+	  "pin 10, INT on 2, its crystal (can_crystal HZ) or 16 MHz, on the named bus of the core's, with every other on it and "
 	  "`hull can NAME`: each frame takes its bits' time by the controller's own timing and wants an "
 	  "acknowledgement, the error counts, error passive and bus-off as the controller has them, and errors "
 	  "and a short circuit made by `hull exec ID -- can`; no arbitration between machines, whose frames go in "
 	  "the order they end, and no transceiver; on Espressif's qemu built "
 	  "with hull's patch (make esp-qemu-lora)", NULL },
+	{ "pc.can_crystal", HULL_SUP_EMULATED, "the crystal of an Arduino's MCP2515, which its bit rate is made of", NULL },
 	{ "pc.can2.path", HULL_SUP_EMULATED, "the ESP32-C6's second CAN controller, as can", NULL },
 	{ "pc.nrf24.path", HULL_SUP_EMULATED,
 	  "a Nordic nRF24L01+ on an ESP32's or ESP32-DevKitC's VSPI, wired as RF24's examples have it -- CSN "

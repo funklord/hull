@@ -71,7 +71,7 @@ index 30bf850..7fdc04c 100644
              seqlock_write_unlock(&timers_state.vm_clock_seqlock,
                                   &timers_state.vm_clock_lock);
 diff --git a/hw/arm/Kconfig b/hw/arm/Kconfig
-index 1b25e73..a5a4468 100644
+index 1b25e73..b76492b 100644
 --- a/hw/arm/Kconfig
 +++ b/hw/arm/Kconfig
 @@ -382,6 +382,11 @@ config STM32F100_SOC
@@ -86,10 +86,11 @@ index 1b25e73..a5a4468 100644
  
  config STM32F205_SOC
      bool
-@@ -417,6 +422,12 @@ config STM32L4X5_SOC
+@@ -417,6 +422,13 @@ config STM32L4X5_SOC
      select STM32L4X5_RCC
      select STM32L4X5_GPIO
      select STM32L4X5_USART
++    select STM32_BXCAN
 +    select SSI
 +    select I2C
 +    select BITBANG_I2C
@@ -5686,10 +5687,10 @@ index 0000000..7ad02d4
 +
 +DEFINE_TYPES(io_info)
 diff --git a/hw/arm/stm32l4x5_soc.c b/hw/arm/stm32l4x5_soc.c
-index 16e3505..b8ec7a8 100644
+index 16e3505..a4b1317 100644
 --- a/hw/arm/stm32l4x5_soc.c
 +++ b/hw/arm/stm32l4x5_soc.c
-@@ -28,12 +28,14 @@
+@@ -28,12 +28,15 @@
  #include "sysemu/sysemu.h"
  #include "hw/or-irq.h"
  #include "hw/arm/stm32l4x5_soc.h"
@@ -5700,12 +5701,13 @@ index 16e3505..b8ec7a8 100644
  #include "hw/gpio/stm32l4x5_gpio.h"
  #include "hw/qdev-clock.h"
  #include "hw/misc/unimp.h"
++#include "hw/net/stm32_bxcan.h"
  
 -#define FLASH_BASE_ADDRESS 0x08000000
  #define SRAM1_BASE_ADDRESS 0x20000000
  #define SRAM1_SIZE (96 * KiB)
  #define SRAM2_BASE_ADDRESS 0x10000000
-@@ -173,17 +175,6 @@ static void stm32l4x5_soc_realize(DeviceState *dev_soc, Error **errp)
+@@ -173,17 +176,6 @@ static void stm32l4x5_soc_realize(DeviceState *dev_soc, Error **errp)
      SysBusDevice *busdev;
      uint32_t pin_index;
  
@@ -5723,7 +5725,7 @@ index 16e3505..b8ec7a8 100644
      if (!memory_region_init_ram(&s->sram1, OBJECT(dev_soc), "SRAM1", SRAM1_SIZE,
                                  errp)) {
          return;
-@@ -212,6 +203,10 @@ static void stm32l4x5_soc_realize(DeviceState *dev_soc, Error **errp)
+@@ -212,6 +204,10 @@ static void stm32l4x5_soc_realize(DeviceState *dev_soc, Error **errp)
          return;
      }
  
@@ -5734,7 +5736,7 @@ index 16e3505..b8ec7a8 100644
      /* GPIOs */
      for (unsigned i = 0; i < NUM_GPIOS; i++) {
          g_autofree char *name = g_strdup_printf("%c", 'A' + i);
-@@ -293,7 +288,9 @@ static void stm32l4x5_soc_realize(DeviceState *dev_soc, Error **errp)
+@@ -293,7 +289,9 @@ static void stm32l4x5_soc_realize(DeviceState *dev_soc, Error **errp)
  
      /* IRQs that don't require fan-in */
      for (unsigned i = 0; i < NUM_EXTI_IRQ; i++) {
@@ -5745,7 +5747,7 @@ index 16e3505..b8ec7a8 100644
              sysbus_connect_irq(busdev, i,
                                 qdev_get_gpio_in(armv7m, exti_irq[i]));
          }
-@@ -359,27 +356,41 @@ static void stm32l4x5_soc_realize(DeviceState *dev_soc, Error **errp)
+@@ -359,27 +357,52 @@ static void stm32l4x5_soc_realize(DeviceState *dev_soc, Error **errp)
                                                     EXTI_LPUART1_IRQ));
  
      /* APB1 BUS */
@@ -5795,13 +5797,25 @@ index 16e3505..b8ec7a8 100644
 -    create_unimplemented_device("I2C2",      0x40005800, 0x400);
 -    create_unimplemented_device("I2C3",      0x40005C00, 0x400);
      /* RESERVED:    0x40006000, 0x400 */
-     create_unimplemented_device("CAN1",      0x40006400, 0x400);
+-    create_unimplemented_device("CAN1",      0x40006400, 0x400);
++    {
++        static const uint8_t irq[4] = { 19, 20, 21, 22 };
++        DeviceState *can = qdev_new(TYPE_STM32_BXCAN);
++
++        qdev_connect_clock_in(can, "pclk", qdev_get_clock_out(DEVICE(&s->rcc), "can1-out"));
++        object_property_add_child(OBJECT(dev_soc), "can1", OBJECT(can));
++        sysbus_realize_and_unref(SYS_BUS_DEVICE(can), &error_fatal);
++        sysbus_mmio_map(SYS_BUS_DEVICE(can), 0, 0x40006400);
++        for (unsigned k = 0; k < ARRAY_SIZE(irq); k++) {
++            sysbus_connect_irq(SYS_BUS_DEVICE(can), k, qdev_get_gpio_in(armv7m, irq[k]));
++        }
++    }
      /* RESERVED:    0x40006800, 0x400 */
 -    create_unimplemented_device("PWR",       0x40007000, 0x400);
      create_unimplemented_device("DAC1",      0x40007400, 0x400);
      create_unimplemented_device("OPAMP",     0x40007800, 0x400);
      create_unimplemented_device("LPTIM1",    0x40007C00, 0x400);
-@@ -396,8 +407,6 @@ static void stm32l4x5_soc_realize(DeviceState *dev_soc, Error **errp)
+@@ -396,8 +419,6 @@ static void stm32l4x5_soc_realize(DeviceState *dev_soc, Error **errp)
      create_unimplemented_device("FIREWALL",  0x40011C00, 0x400);
      /* RESERVED:    0x40012000, 0x800 */
      create_unimplemented_device("SDMMC1",    0x40012800, 0x400);
@@ -5810,7 +5824,7 @@ index 16e3505..b8ec7a8 100644
      create_unimplemented_device("TIM8",      0x40013400, 0x400);
      /* RESERVED:    0x40013C00, 0x400 */
      create_unimplemented_device("TIM15",     0x40014000, 0x400);
-@@ -411,11 +420,8 @@ static void stm32l4x5_soc_realize(DeviceState *dev_soc, Error **errp)
+@@ -411,11 +432,8 @@ static void stm32l4x5_soc_realize(DeviceState *dev_soc, Error **errp)
      /* RESERVED:    0x40016400, 0x9C00 */
  
      /* AHB1 BUS */
@@ -5822,7 +5836,7 @@ index 16e3505..b8ec7a8 100644
      /* RESERVED:    0x40022400, 0xC00 */
      create_unimplemented_device("CRC",       0x40023000, 0x400);
      /* RESERVED:    0x40023400, 0x400 */
-@@ -425,8 +431,34 @@ static void stm32l4x5_soc_realize(DeviceState *dev_soc, Error **errp)
+@@ -425,8 +443,34 @@ static void stm32l4x5_soc_realize(DeviceState *dev_soc, Error **errp)
  
      /* AHB2 BUS */
      /* RESERVED:    0x48002000, 0x7FDBC00 */
@@ -5880,16 +5894,17 @@ index cc41935..1820911 100644
  }
  
 diff --git a/hw/avr/Kconfig b/hw/avr/Kconfig
-index b29937b..2f6442c 100644
+index b29937b..a24b268 100644
 --- a/hw/avr/Kconfig
 +++ b/hw/avr/Kconfig
-@@ -3,6 +3,9 @@ config AVR_ATMEGA_MCU
+@@ -3,6 +3,10 @@ config AVR_ATMEGA_MCU
      select AVR_TIMER16
      select AVR_USART
      select AVR_POWER
 +    select SSI
 +    select W5500
 +    select ENC28J60
++    select MCP2515
  
  config ARDUINO
      bool
@@ -5986,10 +6001,10 @@ index 31c8992..f88a9ee 100644
  static Property atmega_props[] = {
 diff --git a/hw/avr/atmega_parts.c b/hw/avr/atmega_parts.c
 new file mode 100644
-index 0000000..9f0738c
+index 0000000..6212690
 --- /dev/null
 +++ b/hw/avr/atmega_parts.c
-@@ -0,0 +1,1016 @@
+@@ -0,0 +1,1048 @@
 +/*
 + * atmega_parts.c -- see hw/avr/atmega_parts.h; after Microchip's DS40002061B
 + * (ATmega328P) and DS40002211A (ATmega2560).
@@ -6090,6 +6105,7 @@ index 0000000..9f0738c
 +};
 +
 +static bool bootrst;
++static char *mcp2515;        /* the can-bus an MCP2515 on SPI is on, or NULL */
 +static uint32_t boot_section;
 +
 +/* --- the EEPROM ----------------------------------------------------------- */
@@ -6876,7 +6892,7 @@ index 0000000..9f0738c
 +void atmega_parts_create(const AtmegaPartsConfig *config)
 +{
 +    DeviceState *dev = qdev_new(TYPE_ATMEGA_PARTS);
-+    DeviceState *enc = NULL;     /* an ENC28J60, whose INT goes to PD2 */
++    DeviceState *enc = NULL;     /* an ENC28J60 or MCP2515, whose INT goes to PD2 */
 +    AtmegaParts *s = ATMEGA_PARTS(dev);
 +    DriveInfo *drive = drive_get(IF_MTD, 0, 0);
 +    /* Overflow, A and B of timers 0 and 2. */
@@ -6938,7 +6954,8 @@ index 0000000..9f0738c
 +    /* SPI, and an Ethernet Shield 2 on it where a network of its chip's name
 +     * is asked for: -nic user,model=w5500; or Microchip's ENC28J60, as the
 +     * modules for an Uno wire it, select on pin 10 and INT on pin 2 (INT0),
-+     * for -nic user,model=enc28j60. One or the other: both answer on pin 10. */
++     * for -nic user,model=enc28j60; or an MCP2515 wired the same, for
++     * -machine mcp2515=CAN-BUS. One of them: all answer on pin 10. */
 +    s->spi_timer = timer_new_ns(QEMU_CLOCK_VIRTUAL, spi_over, s);
 +    s->spi_irq = vector(s, config->mega ? 25 : 18);
 +    map(s, &s->spi_mem, &spi_ops, s, "atmega.spi", 0x4c, 3);
@@ -6951,8 +6968,12 @@ index 0000000..9f0738c
 +            error_report("a W5500 and an ENC28J60 both select on pin 10: one network chip on an Arduino");
 +            exit(1);
 +        }
-+        if (microchip && config->mega) {
-+            error_report("an ENC28J60 is an Uno's, its INT on pin 2, INT0: not on a Mega");
++        if (mcp2515 && net) {
++            error_report("an MCP2515 and a network chip both select on pin 10: one of them on an Arduino");
++            exit(1);
++        }
++        if ((microchip || mcp2515) && config->mega) {
++            error_report("an ENC28J60 or MCP2515 is an Uno's, its INT on pin 2, INT0: not on a Mega");
 +            exit(1);
 +        }
 +        if (net) {
@@ -6969,6 +6990,19 @@ index 0000000..9f0738c
 +            s->select = qdev_get_gpio_in_named(chip, SSI_GPIO_CS, 0);
 +            qemu_set_irq(s->select, 1);
 +        }
++    }
++    if (mcp2515) {
++        DeviceState *chip = qdev_new("mcp2515");
++
++        object_property_set_str(OBJECT(chip), "canbus", mcp2515, &error_fatal);
++        object_property_add_child(qdev_get_machine(), "can", OBJECT(chip));
++        s->spi = ssi_create_bus(dev, "spi");
++        ssi_realize_and_unref(chip, s->spi, &error_fatal);
++        qdev_init_gpio_in_named(dev, pin_driven, "pd", 8);
++        pin_driven(s, 2, 1);
++        enc = chip;
++        s->select = qdev_get_gpio_in_named(chip, SSI_GPIO_CS, 0);
++        qemu_set_irq(s->select, 1);
 +    }
 +    flash_fault_power_on(parts_power_on, s);
 +    avr_parts.opaque = s;
@@ -6994,6 +7028,17 @@ index 0000000..9f0738c
 +    bootrst = value;
 +}
 +
++static char *mcp2515_get(Object *obj, Error **errp)
++{
++    return g_strdup(mcp2515);
++}
++
++static void mcp2515_set(Object *obj, const char *value, Error **errp)
++{
++    g_free(mcp2515);
++    mcp2515 = g_strdup(value);
++}
++
 +static void section_visit(Object *obj, Visitor *v, const char *name, void *opaque, Error **errp)
 +{
 +    visit_type_uint32(v, name, &boot_section, errp);
@@ -7003,6 +7048,8 @@ index 0000000..9f0738c
 +{
 +    object_class_property_add_bool(machine, "bootrst", bootrst_get, bootrst_set);
 +    object_class_property_set_description(machine, "bootrst", "the BOOTRST fuse: a reset starts in the boot section");
++    object_class_property_add_str(machine, "mcp2515", mcp2515_get, mcp2515_set);
++    object_class_property_set_description(machine, "mcp2515", "the can-bus an MCP2515 on the SPI is on");
 +    object_class_property_add(machine, "boot-section", "uint32", section_visit, section_visit, NULL, NULL);
 +    object_class_property_set_description(machine, "boot-section", "the boot section's bytes, by the BOOTSZ fuses");
 +}
@@ -31667,10 +31714,18 @@ index 0000000..f484570
 +
 +type_init(nrf24_register_types)
 diff --git a/hw/misc/stm32l4x5_rcc.c b/hw/misc/stm32l4x5_rcc.c
-index 59d428f..2cd0ebe 100644
+index 59d428f..3e55f66 100644
 --- a/hw/misc/stm32l4x5_rcc.c
 +++ b/hw/misc/stm32l4x5_rcc.c
-@@ -466,6 +466,15 @@ static void rcc_update_cr_register(Stm32l4x5RccState *s, uint32_t previous_value
+@@ -22,6 +22,7 @@
+ #include "qapi/error.h"
+ #include "migration/vmstate.h"
+ #include "hw/misc/stm32l4x5_rcc.h"
++#include "hw/net/stm32_bxcan.h"
+ #include "hw/misc/stm32l4x5_rcc_internals.h"
+ #include "hw/clock.h"
+ #include "hw/irq.h"
+@@ -466,6 +467,15 @@ static void rcc_update_cr_register(Stm32l4x5RccState *s, uint32_t previous_value
      val = FIELD_EX32(s->cr, CR, HSEON);
      if (FIELD_EX32(s->cfgr, CFGR, SWS) != 0b10 &&
          current_pll_src != RCC_CLOCK_MUX_SRC_HSE) {
@@ -31686,7 +31741,7 @@ index 59d428f..2cd0ebe 100644
          s->cr = (s->cr & ~R_CR_HSERDY_MASK) |
                  (val << R_CR_HSERDY_SHIFT);
          if (val) {
-@@ -535,9 +544,48 @@ static void rcc_update_cr_register(Stm32l4x5RccState *s, uint32_t previous_value
+@@ -535,9 +545,48 @@ static void rcc_update_cr_register(Stm32l4x5RccState *s, uint32_t previous_value
              clock_update(s->msi_rc, 0);
          }
      }
@@ -31735,7 +31790,7 @@ index 59d428f..2cd0ebe 100644
  static void rcc_update_cfgr_register(Stm32l4x5RccState *s)
  {
      uint32_t val;
-@@ -582,6 +630,11 @@ static void rcc_update_cfgr_register(Stm32l4x5RccState *s)
+@@ -582,6 +631,11 @@ static void rcc_update_cfgr_register(Stm32l4x5RccState *s)
          clock_mux_set_factor(&s->clock_muxes[RCC_CLOCK_MUX_PCLK2],
                               1, 1 << (val - 0b11));
      }
@@ -31747,7 +31802,7 @@ index 59d428f..2cd0ebe 100644
  
      /* PPRE1 */
      val = FIELD_EX32(s->cfgr, CFGR, PPRE1);
-@@ -592,6 +645,8 @@ static void rcc_update_cfgr_register(Stm32l4x5RccState *s)
+@@ -592,6 +646,8 @@ static void rcc_update_cfgr_register(Stm32l4x5RccState *s)
          clock_mux_set_factor(&s->clock_muxes[RCC_CLOCK_MUX_PCLK1],
                               1, 1 << (val - 0b11));
      }
@@ -31756,7 +31811,7 @@ index 59d428f..2cd0ebe 100644
  
      /* HPRE */
      val = FIELD_EX32(s->cfgr, CFGR, HPRE);
-@@ -1066,6 +1121,10 @@ static uint64_t stm32l4x5_rcc_read(void *opaque, hwaddr addr,
+@@ -1066,6 +1122,10 @@ static uint64_t stm32l4x5_rcc_read(void *opaque, hwaddr addr,
      return retvalue;
  }
  
@@ -31767,7 +31822,17 @@ index 59d428f..2cd0ebe 100644
  static void stm32l4x5_rcc_write(void *opaque, hwaddr addr,
                                    uint64_t val64, unsigned int size)
  {
-@@ -1213,13 +1272,17 @@ static void stm32l4x5_rcc_write(void *opaque, hwaddr addr,
+@@ -1135,6 +1195,9 @@ static void stm32l4x5_rcc_write(void *opaque, hwaddr addr,
+                 "%s: Side-effects not implemented for AHB3RSTR\n", __func__);
+         break;
+     case A_APB1RSTR1:
++        if (value & ~s->apb1rstr1 & BIT(25)) {
++            stm32_bxcan_peripheral_reset();
++        }
+         s->apb1rstr1 = value;
+         qemu_log_mask(LOG_UNIMP,
+                 "%s: Side-effects not implemented for APB1RSTR1\n", __func__);
+@@ -1213,13 +1276,17 @@ static void stm32l4x5_rcc_write(void *opaque, hwaddr addr,
          rcc_update_bdcr(s);
          break;
      case A_CSR:
@@ -31786,7 +31851,7 @@ index 59d428f..2cd0ebe 100644
  }
  
  static const MemoryRegionOps stm32l4x5_rcc_ops = {
-@@ -1388,8 +1451,9 @@ static void stm32l4x5_rcc_realize(DeviceState *dev, Error **errp)
+@@ -1388,8 +1455,9 @@ static void stm32l4x5_rcc_realize(DeviceState *dev, Error **errp)
      Stm32l4x5RccState *s = STM32L4X5_RCC(dev);
      size_t i;
  
@@ -33535,10 +33600,30 @@ index b9fbcb0..beb31bf 100644
  aspeed_sli_write(uint64_t offset, unsigned int size, uint32_t data) "To 0x%" PRIx64 " of size %u: 0x%" PRIx32
  aspeed_sli_read(uint64_t offset, unsigned int size, uint32_t data) "To 0x%" PRIx64 " of size %u: 0x%" PRIx32
 diff --git a/hw/net/Kconfig b/hw/net/Kconfig
-index 7fcc0d7..5162f5a 100644
+index 7fcc0d7..2e1aca0 100644
 --- a/hw/net/Kconfig
 +++ b/hw/net/Kconfig
-@@ -158,3 +158,11 @@ config CAN_CTUCANFD_PCI
+@@ -137,6 +137,19 @@ config ROCKER
+ config CAN_BUS
+     bool
+ 
++config CAN_NODE
++    bool
++    select CAN_BUS
++
++config MCP2515
++    bool
++    depends on SSI
++    select CAN_NODE
++
++config STM32_BXCAN
++    bool
++    select CAN_NODE
++
+ config CAN_SJA1000
+     bool
+     default y if PCI_DEVICES
+@@ -158,3 +171,11 @@ config CAN_CTUCANFD_PCI
      default y if PCI_DEVICES
      depends on PCI && CAN_CTUCANFD
      select CAN_BUS
@@ -33552,10 +33637,10 @@ index 7fcc0d7..5162f5a 100644
 +    depends on SSI
 diff --git a/hw/net/can/can_core_port.c b/hw/net/can/can_core_port.c
 new file mode 100644
-index 0000000..b23fb94
+index 0000000..493123e
 --- /dev/null
 +++ b/hw/net/can/can_core_port.c
-@@ -0,0 +1,191 @@
+@@ -0,0 +1,242 @@
 +/*
 + * A can-bus joined to one in hull's core by a character device
 + * (core/line.c in hull): each frame is a record of 16 bytes, Linux's
@@ -33566,6 +33651,11 @@ index 0000000..b23fb94
 + * passive) and in bytes 4 to 7 the bit rate, or, with byte 2 set, only that a
 + * frame was spoilt on the wire.
 + *
++ * Frames from the far side come no closer together than their bits at this
++ * side's rate, in the guest's time: they may have been sent faster, by a
++ * program or an emulator whose clock runs ahead, and a controller holds two
++ * or three.
++ *
 + * This program is free software; you can redistribute it and/or modify
 + * it under the terms of the GNU General Public License version 2 or
 + * (at your option) any later version.
@@ -33574,6 +33664,7 @@ index 0000000..b23fb94
 +#include "qapi/error.h"
 +#include "qemu/log.h"
 +#include "qemu/module.h"
++#include "qemu/timer.h"
 +#include "chardev/char-fe.h"
 +#include "hw/qdev-properties.h"
 +#include "hw/qdev-properties-system.h"
@@ -33583,6 +33674,7 @@ index 0000000..b23fb94
 +OBJECT_DECLARE_SIMPLE_TYPE(CanCorePort, CAN_CORE_PORT)
 +
 +#define RECORD 16
++#define WAITING 64
 +
 +struct CanCorePort {
 +    DeviceState parent_obj;
@@ -33595,6 +33687,10 @@ index 0000000..b23fb94
 +    bool spoilt;            /* by one of them at another rate */
 +    uint8_t said[8];        /* of this side */
 +    bool told;
++    qemu_can_frame waiting[WAITING];    /* of the far side's, the oldest at first */
++    unsigned first, count;
++    int64_t quiet_at;       /* when the last one let through has ended */
++    QEMUTimer *next;
 +};
 +
 +static void can_core_port_say(CanCorePort *s, const qemu_can_frame *frame, uint32_t id, const uint8_t *data)
@@ -33673,7 +33769,45 @@ index 0000000..b23fb94
 +
 +static int can_core_port_room(void *opaque)
 +{
-+    return RECORD - CAN_CORE_PORT(opaque)->have;
++    CanCorePort *s = CAN_CORE_PORT(opaque);
++
++    return s->count < WAITING ? RECORD - s->have : 0;
++}
++
++/* The bits of a frame and the three after it, or of an error frame. */
++static uint32_t can_core_port_bits(const qemu_can_frame *frame)
++{
++    if (frame->can_id & QEMU_CAN_ERR_FLAG) {
++        return 20u;
++    }
++    return (frame->can_id & QEMU_CAN_EFF_FLAG ? 67u : 47u) +
++           (frame->can_id & QEMU_CAN_RTR_FLAG ? 0u : 8u * frame->can_dlc);
++}
++
++static void can_core_port_pass(void *opaque)
++{
++    CanCorePort *s = CAN_CORE_PORT(opaque);
++    bool full = s->count == WAITING;
++
++    while (s->count > 0) {
++        int64_t now = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
++        qemu_can_frame *frame = &s->waiting[s->first];
++        CanBusClientState *peer = can_bus_client_other(&s->client);
++
++        if (now < s->quiet_at) {
++            timer_mod(s->next, s->quiet_at);
++            break;
++        }
++        if (peer != NULL && peer->rate > 0) {
++            s->quiet_at = now + muldiv64(can_core_port_bits(frame), NANOSECONDS_PER_SECOND, peer->rate);
++        }
++        s->first = (s->first + 1) % WAITING;
++        s->count--;
++        can_bus_client_send(&s->client, frame, 1);
++    }
++    if (full && s->count < WAITING) {
++        qemu_chr_fe_accept_input(&s->chardev);
++    }
 +}
 +
 +static void can_core_port_heard(void *opaque, const uint8_t *bytes, int size)
@@ -33695,7 +33829,8 @@ index 0000000..b23fb94
 +    }
 +    frame.can_dlc = MIN(s->record[4], 8);
 +    memcpy(frame.data, s->record + 8, 8);
-+    can_bus_client_send(&s->client, &frame, 1);
++    s->waiting[(s->first + s->count++) % WAITING] = frame;
++    can_core_port_pass(s);
 +}
 +
 +static void can_core_port_realize(DeviceState *dev, Error **errp)
@@ -33707,6 +33842,7 @@ index 0000000..b23fb94
 +        return;
 +    }
 +    s->client.info = &can_core_port_info;
++    s->next = timer_new_ns(QEMU_CLOCK_VIRTUAL, can_core_port_pass, s);
 +    can_bus_insert_client(s->canbus, &s->client);
 +    qemu_chr_fe_set_handlers(&s->chardev, can_core_port_room, can_core_port_heard, NULL, NULL, s, NULL, true);
 +    can_core_port_changed(&s->client);
@@ -33747,6 +33883,362 @@ index 0000000..b23fb94
 +}
 +
 +type_init(can_core_port_register)
+diff --git a/hw/net/can/can_node.c b/hw/net/can/can_node.c
+new file mode 100644
+index 0000000..1529340
+--- /dev/null
++++ b/hw/net/can/can_node.c
+@@ -0,0 +1,267 @@
++/*
++ * What any CAN controller does on its bus: an attempt at a frame takes its
++ * bits' time and wants an acknowledgement, and the error counts follow ISO
++ * 11898-1 -- 8 for each attempt that failed, 1 for each error heard, 1 less
++ * for each frame that went through, error passive from 128, off the bus past
++ * 255 and back after 128 times 11 quiet bits. A frame's stuffed bits are not
++ * counted, and nobody loses an arbitration: each emulator's frames go in the
++ * order they end.
++ *
++ * This program is free software; you can redistribute it and/or modify
++ * it under the terms of the GNU General Public License version 2 or
++ * (at your option) any later version.
++ */
++#include "qemu/osdep.h"
++#include "qapi/error.h"
++#include "qapi/visitor.h"
++#include "hw/qdev-properties.h"
++#include "qemu/log.h"
++#include "can_node.h"
++
++static int64_t can_node_bits(CanNode *node, uint32_t bits)
++{
++    return muldiv64(bits, NANOSECONDS_PER_SECOND, MAX(node->rate, 1u));
++}
++
++static bool can_node_passive(const CanNode *node)
++{
++    return node->tec >= CAN_NODE_PASSIVE || node->rec >= CAN_NODE_PASSIVE;
++}
++
++static void can_node_changed(CanNode *node)
++{
++    node->client.rate = node->rate;
++    node->client.passive = can_node_passive(node);
++    can_bus_client_changed(&node->client);
++}
++
++static void can_node_count(CanNode *node, uint32_t tec, uint32_t rec)
++{
++    if (tec == node->tec && rec == node->rec) {
++        return;
++    }
++    node->tec = MIN(tec, 255u);
++    node->rec = MIN(rec, 255u);
++    if (can_node_passive(node) != node->client.passive) {
++        can_node_changed(node);
++    }
++    node->ops->counted(node);
++}
++
++static void can_node_again(CanNode *node)
++{
++    uint32_t bits = (node->frame.can_id & QEMU_CAN_EFF_FLAG ? 67u : 47u) +
++                    (node->frame.can_id & QEMU_CAN_RTR_FLAG ? 0u : 8u * MIN(node->frame.can_dlc, 8));
++
++    timer_mod(node->attempt, qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) + can_node_bits(node, bits));
++}
++
++static void can_node_go_off(CanNode *node)
++{
++    qemu_log_mask(CPU_LOG_INT, "can: off the bus\n");
++    node->sending = false;
++    node->bus_off = true;
++    node->tec = 255u;
++    can_node_changed(node);
++    node->ops->counted(node);
++}
++
++static void can_node_attempted(void *opaque)
++{
++    CanNode *node = opaque;
++    CanNodeError error = CAN_NODE_OK;
++    uint32_t tec = node->tec + 8u;
++
++    if (!node->loopback) {
++        if (node->shorted) {
++            error = CAN_NODE_BIT;
++        } else if (node->errors > 0 || can_bus_client_spoilt(&node->client)) {
++            static const qemu_can_frame spoilt = { .can_id = QEMU_CAN_ERR_FLAG, .can_dlc = 8 };
++
++            error = CAN_NODE_BIT;
++            node->errors -= node->errors > 0;
++            if (!can_node_passive(node) && node->client.bus != NULL) {
++                can_bus_client_send(&node->client, &spoilt, 1);
++            }
++        } else if (!can_bus_client_acknowledged(&node->client)) {
++            error = CAN_NODE_UNACKNOWLEDGED;
++            if (node->tec >= CAN_NODE_PASSIVE) {
++                tec = node->tec;    /* error passive and unheard, it may be alone: no count */
++            }
++        }
++    }
++    if (error == CAN_NODE_OK) {
++        qemu_can_frame frame = node->frame;
++
++        node->sending = false;
++        if (node->loopback) {
++            node->ops->received(node, &frame);
++        } else {
++            can_bus_client_send(&node->client, &frame, 1);
++            can_node_count(node, node->tec - (node->tec > 0), node->rec);
++        }
++        node->ops->attempted(node, error, true);
++        return;
++    }
++    if (tec > 255u) {
++        can_node_go_off(node);
++        node->ops->attempted(node, error, node->once);
++        return;
++    }
++    can_node_count(node, tec, node->rec);
++    node->sending = !node->once;
++    if (node->sending) {
++        can_node_again(node);
++    }
++    node->ops->attempted(node, error, node->once);
++}
++
++static void can_node_quiet(void *opaque)
++{
++    CanNode *node = opaque;
++
++    qemu_log_mask(CPU_LOG_INT, "can: back on the bus\n");
++    node->bus_off = false;
++    node->tec = node->rec = 0;
++    can_node_changed(node);
++    node->ops->counted(node);
++}
++
++void can_node_recover(CanNode *node, bool yes)
++{
++    if (!yes) {
++        timer_del(node->quiet);
++    } else if (node->bus_off && !timer_pending(node->quiet)) {
++        timer_mod(node->quiet, qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) + can_node_bits(node, 128u * 11u));
++    }
++}
++
++void can_node_send(CanNode *node, const qemu_can_frame *frame)
++{
++    node->frame = *frame;
++    node->sending = true;
++    can_node_again(node);
++}
++
++void can_node_give_up(CanNode *node)
++{
++    node->sending = false;
++    timer_del(node->attempt);
++}
++
++void can_node_set(CanNode *node)
++{
++    if (node->sending && (!node->on || node->listen)) {
++        can_node_give_up(node);
++    }
++    can_node_changed(node);
++}
++
++void can_node_reset(CanNode *node)
++{
++    timer_del(node->attempt);
++    timer_del(node->quiet);
++    node->sending = node->on = node->listen = node->loopback = node->once = node->bus_off = false;
++    node->tec = node->rec = 0;
++    can_node_changed(node);
++}
++
++static bool can_node_can_receive(CanBusClientState *client)
++{
++    CanNode *node = container_of(client, CanNode, client);
++
++    return node->on && !node->loopback && !node->bus_off && !node->shorted;
++}
++
++static bool can_node_acknowledges(CanBusClientState *client)
++{
++    return !container_of(client, CanNode, client)->listen;
++}
++
++static void can_node_hear_error(CanNode *node)
++{
++    if (!node->listen) {
++        can_node_count(node, node->tec, node->rec + 1u);
++    }
++    node->ops->heard_error(node);
++}
++
++static ssize_t can_node_receive(CanBusClientState *client, const qemu_can_frame *frames, size_t count)
++{
++    CanNode *node = container_of(client, CanNode, client);
++
++    for (size_t i = 0; i < count; i++) {
++        if (frames[i].flags & QEMU_CAN_FRMF_TYPE_FD) {
++            continue;
++        }
++        if (frames[i].can_id & QEMU_CAN_ERR_FLAG) {     /* somebody's frame, spoilt */
++            can_node_hear_error(node);
++            continue;
++        }
++        /* Spoilt so many times, and sent again each time by whoever does. */
++        for (; node->errors > 0; node->errors--) {
++            can_node_hear_error(node);
++        }
++        node->ops->received(node, &frames[i]);
++        if (!node->listen && node->rec > 0) {
++            can_node_count(node, node->tec, node->rec >= CAN_NODE_PASSIVE ? 127u : node->rec - 1u);
++        }
++    }
++    return count;
++}
++
++static CanBusClientInfo can_node_client_info = {
++    .can_receive  = can_node_can_receive,
++    .receive      = can_node_receive,
++    .acknowledges = can_node_acknowledges,
++};
++
++static void can_node_get_short(Object *obj, Visitor *v, const char *name, void *opaque, Error **errp)
++{
++    CanNode *node = opaque;
++
++    visit_type_bool(v, name, &node->shorted, errp);
++}
++
++static void can_node_set_short(Object *obj, Visitor *v, const char *name, void *opaque, Error **errp)
++{
++    CanNode *node = opaque;
++
++    if (visit_type_bool(v, name, &node->shorted, errp)) {
++        can_node_changed(node);
++    }
++}
++
++/* For whoever looks on: what the controller is doing, and its counts. */
++static void can_node_get_state(Object *obj, Visitor *v, const char *name, void *opaque, Error **errp)
++{
++    CanNode *node = opaque;
++    g_autofree char *state =
++        g_strdup_printf("%s%s %u bit/s, sending errors %u, receiving errors %u, %u to spoil%s",
++                        node->bus_off ? "bus-off" : !node->on ? "off" : node->loopback ? "loopback" :
++                        can_node_passive(node) ? "passive" : "active", node->listen ? " listening" : "",
++                        node->rate, node->tec, node->rec, node->errors, node->shorted ? ", shorted" : "");
++
++    visit_type_str(v, name, &state, errp);
++}
++
++void can_node_init(CanNode *node, Object *owner, const CanNodeOps *ops)
++{
++    node->owner = owner;
++    node->ops = ops;
++    node->client.info = &can_node_client_info;
++    node->attempt = timer_new_ns(QEMU_CLOCK_VIRTUAL, can_node_attempted, node);
++    node->quiet = timer_new_ns(QEMU_CLOCK_VIRTUAL, can_node_quiet, node);
++    object_property_add_link(owner, "canbus", TYPE_CAN_BUS, (Object **)&node->canbus,
++                             qdev_prop_allow_set_link_before_realize, 0);
++    object_property_add_uint16_ptr(owner, "errors", &node->errors, OBJ_PROP_FLAG_READWRITE);
++    object_property_add(owner, "short", "bool", can_node_get_short, can_node_set_short, NULL, node);
++    object_property_add(owner, "state", "str", can_node_get_state, NULL, NULL, node);
++}
++
++void can_node_join(CanNode *node)
++{
++    if (node->canbus != NULL) {
++        can_bus_insert_client(node->canbus, &node->client);
++    }
++}
+diff --git a/hw/net/can/can_node.h b/hw/net/can/can_node.h
+new file mode 100644
+index 0000000..47f2956
+--- /dev/null
++++ b/hw/net/can/can_node.h
+@@ -0,0 +1,77 @@
++/*
++ * What any CAN controller does on its bus, for those that have it from here
++ * (can_node.c): the MCP2515 and the STM32's bxCAN.
++ *
++ * This program is free software; you can redistribute it and/or modify
++ * it under the terms of the GNU General Public License version 2 or
++ * (at your option) any later version.
++ */
++#ifndef HW_NET_CAN_CAN_NODE_H
++#define HW_NET_CAN_CAN_NODE_H
++
++#include "net/can_emu.h"
++#include "qemu/timer.h"
++#include "qom/object.h"
++
++#define CAN_NODE_PASSIVE 128u
++
++/* What an error was, in the numbers of the bxCAN's LEC. */
++typedef enum CanNodeError {
++    CAN_NODE_OK = 0,
++    CAN_NODE_STUFF = 1,
++    CAN_NODE_UNACKNOWLEDGED = 3,
++    CAN_NODE_BIT = 5,
++} CanNodeError;
++
++typedef struct CanNode CanNode;
++
++typedef struct CanNodeOps {
++    /* A frame from the bus, or its own in loopback. */
++    void (*received)(CanNode *node, const qemu_can_frame *frame);
++    /* The end of an attempt at the frame given to can_node_send(). Sent, or
++     * not and `over`, it is done with; else it is being tried again. */
++    void (*attempted)(CanNode *node, CanNodeError error, bool over);
++    /* An error heard, somebody's frame spoilt. */
++    void (*heard_error)(CanNode *node);
++    /* tec, rec or bus_off are not what they were. */
++    void (*counted)(CanNode *node);
++} CanNodeOps;
++
++struct CanNode {
++    Object *owner;
++    const CanNodeOps *ops;
++    CanBusState *canbus;
++    CanBusClientState client;
++    QEMUTimer *attempt;     /* the end of the frame, or of the error, on the wire */
++    QEMUTimer *quiet;       /* the end of bus-off */
++    qemu_can_frame frame;
++    bool sending;
++
++    /* As its controller is set, can_node_set() told after a change. */
++    bool on;                /* its bus heard at all */
++    bool listen;            /* and nothing said, not even an acknowledgement */
++    bool loopback;          /* its frames to itself, unacknowledged */
++    bool once;              /* one attempt at a frame */
++    uint32_t rate;          /* bit/s */
++
++    uint32_t tec, rec;
++    bool bus_off;
++
++    /* What a test does to its wire, as an ESP's (esp_twai.c). */
++    uint16_t errors;
++    bool shorted;
++};
++
++/* In the owner's instance_init: its properties canbus, errors, short, state. */
++void can_node_init(CanNode *node, Object *owner, const CanNodeOps *ops);
++/* In its realize. */
++void can_node_join(CanNode *node);
++void can_node_reset(CanNode *node);
++void can_node_set(CanNode *node);
++void can_node_send(CanNode *node, const qemu_can_frame *frame);
++/* No more attempts: said after one failed, as a frame on the wire goes on. */
++void can_node_give_up(CanNode *node);
++/* Out of bus-off after 128 times 11 quiet bits from now, or not. */
++void can_node_recover(CanNode *node, bool yes);
++
++#endif
 diff --git a/hw/net/can/esp32_twai.c b/hw/net/can/esp32_twai.c
 deleted file mode 100644
 index f613c8f..0000000
@@ -35141,11 +35633,624 @@ index 0000000..9083176
 +void esp_twai_peripheral_reset(unsigned n);
 +
 +#endif
+diff --git a/hw/net/can/mcp2515.c b/hw/net/can/mcp2515.c
+new file mode 100644
+index 0000000..bec3705
+--- /dev/null
++++ b/hw/net/can/mcp2515.c
+@@ -0,0 +1,607 @@
++/*
++ * Microchip's MCP2515, a CAN controller on SPI, from its data sheet
++ * DS20001801J: its instructions, its registers and when each may be written,
++ * three transmit buffers by their priority, two receive buffers with their
++ * masks, filters and rollover, its modes, its interrupts on the one pin, and
++ * its counts of errors. On its bus it is a can_node.c.
++ *
++ * Not here: the pins TXnRTS, RXnBF, CLKOUT and SOF, and the oscillator's
++ * start: it is ready at once, where the chip wants 128 clocks.
++ *
++ * This program is free software; you can redistribute it and/or modify
++ * it under the terms of the GNU General Public License version 2 or
++ * (at your option) any later version.
++ */
++#include "qemu/osdep.h"
++#include "qemu/log.h"
++#include "qemu/module.h"
++#include "hw/irq.h"
++#include "hw/qdev-properties.h"
++#include "hw/ssi/ssi.h"
++#include "migration/vmstate.h"
++#include "can_node.h"
++
++#define TYPE_MCP2515 "mcp2515"
++OBJECT_DECLARE_SIMPLE_TYPE(Mcp2515State, MCP2515)
++
++#define BFPCTRL   0x0c
++#define TXRTSCTRL 0x0d
++#define CANSTAT   0x0e          /* and CANCTRL after it, at the end of every row */
++#define CANCTRL   0x0f
++#define TEC       0x1c
++#define REC       0x1d
++#define RXM(n)    (0x20 + 4 * (n))
++#define CNF3      0x28
++#define CNF2      0x29
++#define CNF1      0x2a
++#define CANINTE   0x2b
++#define CANINTF   0x2c
++#define EFLG      0x2d
++#define TXB(n)    (0x30 + 0x10 * (n))
++#define RXB(n)    (0x60 + 0x10 * (n))
++
++#define MODE_NORMAL   0u        /* REQOP and OPMOD, above 5 bits */
++#define MODE_SLEEP    1u
++#define MODE_LOOPBACK 2u
++#define MODE_LISTEN   3u
++#define MODE_CONFIG   4u
++#define CANCTRL_ABAT  BIT(4)
++#define CANCTRL_OSM   BIT(3)
++
++#define INT_RX(n)  BIT(n)
++#define INT_TX(n)  BIT(2 + (n))
++#define INT_ERROR  BIT(5)
++#define INT_WAKE   BIT(6)
++#define INT_MESSAGE BIT(7)
++
++#define EFLG_LOST(n) BIT(6 + (n))
++
++#define TXB_ABORTED 0x40
++#define TXB_LOST    0x20
++#define TXB_ERROR   0x10
++#define TXB_REQUEST 0x08
++
++#define SIDL_EXTENDED 0x08
++#define SIDL_REMOTE   0x10
++#define DLC_REMOTE    0x40
++
++struct Mcp2515State {
++    SSIPeripheral parent_obj;
++    CanNode node;
++    qemu_irq irq;
++    uint32_t oscillator;        /* Hz, the module's crystal */
++
++    uint8_t reg[0x80];
++    unsigned mode;
++    int sending;                /* the buffer on the wire, or -1 */
++
++    uint8_t instruction, address, mask;
++    unsigned byte;              /* of this instruction, 0 the instruction itself */
++    uint8_t read_buffers;       /* their flags fall as the chip select rises */
++};
++
++static void mcp2515_update_irq(Mcp2515State *s)
++{
++    qemu_set_irq(s->irq, (s->reg[CANINTF] & s->reg[CANINTE]) == 0);     /* active low */
++}
++
++static void mcp2515_raise(Mcp2515State *s, uint8_t which)
++{
++    s->reg[CANINTF] |= which;
++    mcp2515_update_irq(s);
++}
++
++/* CANSTAT: the mode, and the first of the interrupts enabled and pending. */
++static uint8_t mcp2515_status(Mcp2515State *s)
++{
++    static const uint8_t order[7] = { INT_ERROR, INT_WAKE, INT_TX(0), INT_TX(1), INT_TX(2), INT_RX(0), INT_RX(1) };
++    uint8_t pending = s->reg[CANINTF] & s->reg[CANINTE];
++    unsigned code = 0;
++
++    for (unsigned i = 0; i < ARRAY_SIZE(order) && code == 0; i++) {
++        code = pending & order[i] ? i + 1u : 0u;
++    }
++    return s->mode << 5 | code << 1;
++}
++
++/* The next of the buffers asked for, where none is on the wire: by TXP, and
++ * among equals the higher. */
++static void mcp2515_send(Mcp2515State *s)
++{
++    qemu_can_frame frame = { 0 };
++    const uint8_t *b;
++    int best = -1;
++
++    if (s->sending >= 0 || s->node.bus_off || (s->mode != MODE_NORMAL && s->mode != MODE_LOOPBACK) ||
++        (s->reg[CANCTRL] & CANCTRL_ABAT)) {
++        return;
++    }
++    for (int n = 0; n < 3; n++) {
++        if ((s->reg[TXB(n)] & TXB_REQUEST) &&
++            (best < 0 || (s->reg[TXB(n)] & 3u) >= (s->reg[TXB(best)] & 3u))) {
++            best = n;
++        }
++    }
++    if (best < 0) {
++        return;
++    }
++    b = &s->reg[TXB(best) + 1];
++    frame.can_id = (uint32_t)b[0] << 3 | b[1] >> 5;
++    if (b[1] & SIDL_EXTENDED) {
++        frame.can_id = frame.can_id << 18 | (b[1] & 3u) << 16 | (uint32_t)b[2] << 8 | b[3];
++        frame.can_id |= QEMU_CAN_EFF_FLAG;
++    }
++    frame.can_dlc = MIN(b[4] & 0xfu, 8u);
++    if (b[4] & DLC_REMOTE) {
++        frame.can_id |= QEMU_CAN_RTR_FLAG;
++    } else {
++        memcpy(frame.data, b + 5, frame.can_dlc);
++    }
++    s->sending = best;
++    can_node_send(&s->node, &frame);
++}
++
++/* The mode asked for, once nothing is on the wire. */
++static void mcp2515_follow_mode(Mcp2515State *s)
++{
++    unsigned want = s->reg[CANCTRL] >> 5;
++    unsigned cnf1 = s->reg[CNF1], cnf2 = s->reg[CNF2], cnf3 = s->reg[CNF3];
++    unsigned ps1 = (cnf2 >> 3 & 7u) + 1u;
++    unsigned ps2 = cnf2 & 0x80 ? (cnf3 & 7u) + 1u : MAX(ps1, 2u);
++
++    s->node.once = s->reg[CANCTRL] & CANCTRL_OSM;
++    if (want > MODE_CONFIG) {
++        qemu_log_mask(LOG_GUEST_ERROR, "mcp2515: CANCTRL asks for mode %u, which is none\n", want);
++        return;
++    }
++    if (want == s->mode || s->sending >= 0) {
++        return;
++    }
++    s->mode = want;
++    if (want == MODE_CONFIG) {
++        can_node_reset(&s->node);
++        s->reg[EFLG] &= EFLG_LOST(0) | EFLG_LOST(1);
++        s->node.once = s->reg[CANCTRL] & CANCTRL_OSM;
++    }
++    s->node.on = want != MODE_CONFIG;
++    s->node.listen = want == MODE_LISTEN || want == MODE_SLEEP;
++    s->node.loopback = want == MODE_LOOPBACK;
++    s->node.rate = s->oscillator / (2u * ((cnf1 & 0x3fu) + 1u) * (1u + (cnf2 & 7u) + 1u + ps1 + ps2));
++    can_node_set(&s->node);
++    mcp2515_send(s);
++}
++
++static void mcp2515_counted(CanNode *node)
++{
++    Mcp2515State *s = MCP2515(node->owner);
++    uint8_t now = (node->bus_off ? 0x20 : 0) | (node->tec >= 128u ? 0x10 : 0) | (node->rec >= 128u ? 0x08 : 0) |
++                  (node->tec >= 96u ? 0x04 : 0) | (node->rec >= 96u ? 0x02 : 0) |
++                  (node->tec >= 96u || node->rec >= 96u ? 0x01 : 0);
++
++    if ((s->reg[EFLG] & 0x3f) != now) {
++        s->reg[EFLG] = (s->reg[EFLG] & 0xc0) | now;
++        mcp2515_raise(s, INT_ERROR);
++    }
++    if (node->bus_off) {        /* and back by itself */
++        can_node_recover(node, true);
++    } else {
++        mcp2515_send(s);
++    }
++}
++
++static void mcp2515_attempted(CanNode *node, CanNodeError error, bool over)
++{
++    Mcp2515State *s = MCP2515(node->owner);
++    uint8_t *control = &s->reg[TXB(s->sending)];
++    bool aborted = s->reg[CANCTRL] & CANCTRL_ABAT;
++
++    if (error != CAN_NODE_OK) {
++        *control |= TXB_ERROR;
++        mcp2515_raise(s, INT_MESSAGE);
++        if (over || aborted) {
++            *control |= TXB_ABORTED;
++        }
++        /* On the wire it went on, and is not tried again. */
++        if (!over && !node->bus_off && !aborted && (*control & TXB_REQUEST) && s->reg[CANCTRL] >> 5 == s->mode) {
++            return;
++        }
++        can_node_give_up(node);
++        if (over || aborted) {
++            *control &= ~TXB_REQUEST;
++        }
++        s->sending = -1;
++    } else {
++        *control &= ~TXB_REQUEST;
++        mcp2515_raise(s, INT_TX(s->sending));
++        s->sending = -1;
++    }
++    mcp2515_follow_mode(s);
++    mcp2515_send(s);
++}
++
++static void mcp2515_heard_error(CanNode *node)
++{
++    Mcp2515State *s = MCP2515(node->owner);
++
++    if (s->mode != MODE_SLEEP) {
++        mcp2515_raise(s, INT_MESSAGE);
++    }
++}
++
++/* Whether filter f and mask m let a frame in, `id` its four registers. An
++ * 11-bit frame's mask of the lower bits is of its first two data bytes. */
++static bool mcp2515_lets_in(Mcp2515State *s, unsigned f, unsigned m, const uint8_t *id, const qemu_can_frame *frame)
++{
++    const uint8_t *filter = &s->reg[f * 4 + (f > 2 ? 4 : 0)], *mask = &s->reg[RXM(m)];
++    bool extended = frame->can_id & QEMU_CAN_EFF_FLAG;
++    uint8_t low[2] = { id[2], id[3] };
++
++    if (!(filter[1] & SIDL_EXTENDED) != !extended) {
++        return false;
++    }
++    if (!extended) {
++        bool data = !(frame->can_id & QEMU_CAN_RTR_FLAG);
++
++        low[0] = data && frame->can_dlc > 0 ? frame->data[0] : filter[2];
++        low[1] = data && frame->can_dlc > 1 ? frame->data[1] : filter[3];
++    }
++    return ((id[0] ^ filter[0]) & mask[0]) == 0 &&
++           ((id[1] ^ filter[1]) & mask[1] & (extended ? 0xe3 : 0xe0)) == 0 &&
++           ((low[0] ^ filter[2]) & mask[2]) == 0 && ((low[1] ^ filter[3]) & mask[3]) == 0;
++}
++
++static void mcp2515_received(CanNode *node, const qemu_can_frame *frame)
++{
++    Mcp2515State *s = MCP2515(node->owner);
++    bool remote = frame->can_id & QEMU_CAN_RTR_FLAG;
++    uint8_t id[5];
++    uint32_t v;
++    int hit = -1;
++    unsigned n, into;
++
++    if (s->mode == MODE_SLEEP) {        /* the frame that wakes it is not kept */
++        if (s->reg[CANINTE] & INT_WAKE) {
++            s->mode = MODE_LISTEN;
++            s->reg[CANCTRL] = (s->reg[CANCTRL] & 0x1f) | MODE_LISTEN << 5;
++            mcp2515_raise(s, INT_WAKE);
++        }
++        return;
++    }
++    if (frame->can_id & QEMU_CAN_EFF_FLAG) {
++        v = frame->can_id & QEMU_CAN_EFF_MASK;
++        id[0] = v >> 21;
++        id[1] = (v >> 13 & 0xe0) | SIDL_EXTENDED | (v >> 16 & 3);
++        id[2] = v >> 8;
++        id[3] = v;
++        id[4] = frame->can_dlc | (remote ? DLC_REMOTE : 0);
++    } else {
++        v = frame->can_id & QEMU_CAN_SFF_MASK;
++        id[0] = v >> 3;
++        id[1] = v << 5 | (remote ? SIDL_REMOTE : 0);
++        id[2] = id[3] = 0;
++        id[4] = frame->can_dlc;
++    }
++    for (n = 0; n < 2 && hit < 0; n++) {
++        if ((s->reg[RXB(n)] >> 5 & 3u) == 3u) {         /* anything */
++            hit = n == 0 ? 0 : 2;
++        }
++        for (unsigned f = n == 0 ? 0 : 2; f < (n == 0 ? 2u : 6u) && hit < 0; f++) {
++            if (mcp2515_lets_in(s, f, n, id, frame)) {
++                hit = f;
++            }
++        }
++    }
++    if (hit < 0) {
++        return;
++    }
++    into = hit >= 2;
++    if (into == 0 && (s->reg[CANINTF] & INT_RX(0)) && (s->reg[RXB(0)] & 0x04)) {
++        into = 1;       /* rolled over */
++    }
++    if (s->reg[CANINTF] & INT_RX(into)) {
++        s->reg[EFLG] |= EFLG_LOST(into);
++        mcp2515_raise(s, INT_ERROR);
++        return;
++    }
++    if (into == 0) {
++        s->reg[RXB(0)] = (s->reg[RXB(0)] & 0x66) | (remote ? 0x08 : 0) | hit;
++    } else {
++        s->reg[RXB(1)] = (s->reg[RXB(1)] & 0x60) | (remote ? 0x08 : 0) | hit;
++    }
++    memcpy(&s->reg[RXB(into) + 1], id, 5);
++    if (!remote) {
++        memcpy(&s->reg[RXB(into) + 6], frame->data, frame->can_dlc);
++    }
++    mcp2515_raise(s, INT_RX(into));
++}
++
++static const CanNodeOps mcp2515_node_ops = {
++    .received = mcp2515_received,
++    .attempted = mcp2515_attempted,
++    .heard_error = mcp2515_heard_error,
++    .counted = mcp2515_counted,
++};
++
++/* The registers the mode guards: those that set it up, and the filters. */
++static bool mcp2515_set_up(uint8_t at)
++{
++    return at < BFPCTRL || at == TXRTSCTRL || (at >= 0x10 && at < TEC) || (at >= RXM(0) && at <= CNF1);
++}
++
++static uint8_t mcp2515_read(Mcp2515State *s, uint8_t at)
++{
++    at &= 0x7f;
++    switch (at) {
++    case TEC:
++        return s->node.tec;
++    case REC:
++        return s->node.rec;
++    }
++    if ((at & 0xf) == CANSTAT) {
++        return mcp2515_status(s);
++    }
++    if ((at & 0xf) == CANCTRL) {
++        return s->reg[CANCTRL];
++    }
++    if (mcp2515_set_up(at) && at != TXRTSCTRL && at < CNF3 && s->mode != MODE_CONFIG) {
++        return 0;
++    }
++    if (at == RXB(0)) {         /* BUKT again in bit 1 */
++        return (s->reg[at] & ~2) | (s->reg[at] & 4) >> 1;
++    }
++    return s->reg[at];
++}
++
++/* A buffer's request, set or cleared. */
++static void mcp2515_ask(Mcp2515State *s, unsigned n, bool yes)
++{
++    uint8_t *control = &s->reg[TXB(n)];
++
++    if (yes && !(*control & TXB_REQUEST)) {
++        *control = (*control & 3) | TXB_REQUEST;
++        mcp2515_send(s);
++    } else if (!yes) {
++        *control &= ~TXB_REQUEST;       /* on the wire, it goes on to its end */
++    }
++}
++
++static void mcp2515_write(Mcp2515State *s, uint8_t at, uint8_t value, uint8_t mask)
++{
++    at &= 0x7f;
++    if ((at & 0xf) == CANCTRL) {
++        s->reg[CANCTRL] = (s->reg[CANCTRL] & ~mask) | (value & mask);
++        if (s->reg[CANCTRL] & CANCTRL_ABAT) {
++            for (int n = 0; n < 3; n++) {
++                if (n != s->sending && (s->reg[TXB(n)] & TXB_REQUEST)) {
++                    s->reg[TXB(n)] = (s->reg[TXB(n)] & ~TXB_REQUEST) | TXB_ABORTED;
++                }
++            }
++        }
++        mcp2515_follow_mode(s);
++        mcp2515_send(s);
++        return;
++    }
++    if ((at & 0xf) == CANSTAT || at == TEC || at == REC || (at > RXB(0) && at < RXB(1)) || at > RXB(1)) {
++        return;
++    }
++    if (mcp2515_set_up(at) && s->mode != MODE_CONFIG) {
++        qemu_log_mask(LOG_GUEST_ERROR, "mcp2515: register 0x%02x written out of configuration mode\n", at);
++        return;
++    }
++    switch (at) {
++    case CANINTF:
++        s->reg[at] = (s->reg[at] & ~mask) | (value & mask);
++        mcp2515_update_irq(s);
++        return;
++    case CANINTE:
++        s->reg[at] = (s->reg[at] & ~mask) | (value & mask);
++        mcp2515_update_irq(s);
++        return;
++    case EFLG:
++        s->reg[at] = (s->reg[at] & ~(mask & 0xc0)) | (value & mask & 0xc0);
++        return;
++    case RXB(0):
++        mask &= 0x64;
++        break;
++    case RXB(1):
++        mask &= 0x60;
++        break;
++    case TXB(0):
++    case TXB(1):
++    case TXB(2):
++        s->reg[at] = (s->reg[at] & ~(mask & 3)) | (value & mask & 3);
++        if (mask & TXB_REQUEST) {
++            mcp2515_ask(s, (at - TXB(0)) >> 4, value & TXB_REQUEST);
++        }
++        return;
++    default:
++        if (at > TXB(0) && at < RXB(0) && (s->reg[at & 0xf0] & TXB_REQUEST)) {
++            qemu_log_mask(LOG_GUEST_ERROR, "mcp2515: 0x%02x written while its buffer waits to be sent\n", at);
++        }
++        break;
++    }
++    s->reg[at] = (s->reg[at] & ~mask) | (value & mask);
++}
++
++/* The registers BIT MODIFY reaches by bits; the rest it writes whole. */
++static bool mcp2515_by_bits(uint8_t at)
++{
++    at &= 0x7f;
++    return at == BFPCTRL || at == TXRTSCTRL || (at & 0xf) == CANCTRL || (at >= CNF3 && at <= EFLG) ||
++           at == TXB(0) || at == TXB(1) || at == TXB(2) || at == RXB(0) || at == RXB(1);
++}
++
++static void mcp2515_reset(DeviceState *dev)
++{
++    Mcp2515State *s = MCP2515(dev);
++
++    memset(s->reg, 0, sizeof(s->reg));
++    s->reg[CANCTRL] = 0x87;
++    s->mode = MODE_CONFIG;
++    s->sending = -1;
++    can_node_reset(&s->node);
++    mcp2515_update_irq(s);
++}
++
++static uint8_t mcp2515_read_status(Mcp2515State *s)
++{
++    uint8_t flags = s->reg[CANINTF], said = flags & 3u;
++
++    for (unsigned n = 0; n < 3; n++) {
++        said |= (s->reg[TXB(n)] & TXB_REQUEST ? BIT(2 + 2 * n) : 0) | (flags & INT_TX(n) ? BIT(3 + 2 * n) : 0);
++    }
++    return said;
++}
++
++static uint8_t mcp2515_rx_status(Mcp2515State *s)
++{
++    unsigned n = s->reg[CANINTF] & INT_RX(0) ? 0 : 1;
++    const uint8_t *b = &s->reg[RXB(n)];
++    uint8_t said = (s->reg[CANINTF] & 3u) << 6;
++
++    if (said != 0) {
++        bool extended = b[2] & SIDL_EXTENDED;
++
++        said |= (extended ? 0x10 : 0) | ((extended ? b[5] & DLC_REMOTE : b[2] & SIDL_REMOTE) ? 0x08 : 0);
++        said |= n == 0 ? b[0] & 1 : (b[0] & 7) < 2 ? 6 + (b[0] & 7) : b[0] & 7;
++    }
++    return said;
++}
++
++static uint32_t mcp2515_transfer(SSIPeripheral *dev, uint32_t in)
++{
++    Mcp2515State *s = MCP2515(dev);
++    uint8_t value = in, out = 0;
++    unsigned byte = s->byte++;
++
++    if (byte == 0) {
++        s->instruction = value;
++        s->address = 0;
++        if (value == 0xc0) {
++            mcp2515_reset(DEVICE(s));
++            s->instruction = value;
++        } else if ((value & 0xf9) == 0x90) {    /* READ RX BUFFER */
++            s->address = RXB(value >> 2 & 1) + (value & 2 ? 6 : 1);
++            s->read_buffers |= INT_RX(value >> 2 & 1);
++        } else if ((value & 0xf8) == 0x40 && (value & 7) < 6) {  /* LOAD TX BUFFER */
++            s->address = TXB(value >> 1 & 3) + (value & 1 ? 6 : 1);
++        } else if ((value & 0xf8) == 0x80) {    /* RTS, done as the chip select rises */
++        } else if (value != 0x03 && value != 0x02 && value != 0x05 && value != 0xa0 && value != 0xb0) {
++            qemu_log_mask(LOG_GUEST_ERROR, "mcp2515: 0x%02x is no instruction\n", value);
++        }
++        return 0;
++    }
++    switch (s->instruction) {
++    case 0x03:
++        if (byte == 1) {
++            s->address = value;
++        } else {
++            out = mcp2515_read(s, s->address++);
++        }
++        break;
++    case 0x02:
++        if (byte == 1) {
++            s->address = value;
++        } else {
++            mcp2515_write(s, s->address++, value, 0xff);
++        }
++        break;
++    case 0x05:
++        if (byte == 1) {
++            s->address = value;
++        } else if (byte == 2) {
++            s->mask = mcp2515_by_bits(s->address) ? value : 0xff;
++        } else if (byte == 3) {
++            mcp2515_write(s, s->address, value, s->mask);
++        }
++        break;
++    case 0xa0:
++        out = mcp2515_read_status(s);
++        break;
++    case 0xb0:
++        out = mcp2515_rx_status(s);
++        break;
++    default:
++        if ((s->instruction & 0xf9) == 0x90) {
++            out = mcp2515_read(s, s->address++);
++        } else if ((s->instruction & 0xf8) == 0x40 && (s->instruction & 7) < 6) {
++            mcp2515_write(s, s->address++, value, 0xff);
++        }
++        break;
++    }
++    return out;
++}
++
++static int mcp2515_cs(SSIPeripheral *dev, bool high)
++{
++    Mcp2515State *s = MCP2515(dev);
++
++    if (high) {
++        uint8_t instruction = s->byte > 0 ? s->instruction : 0;
++
++        s->byte = 0;
++        if (s->read_buffers != 0) {
++            s->reg[CANINTF] &= ~s->read_buffers;
++            s->read_buffers = 0;
++            mcp2515_update_irq(s);
++        }
++        if ((instruction & 0xf8) == 0x80) {
++            for (unsigned n = 0; n < 3; n++) {
++                if (instruction & BIT(n)) {
++                    mcp2515_ask(s, n, true);
++                }
++            }
++        }
++    }
++    return 0;
++}
++
++static void mcp2515_realize(SSIPeripheral *dev, Error **errp)
++{
++    can_node_join(&MCP2515(dev)->node);
++}
++
++static void mcp2515_init(Object *obj)
++{
++    can_node_init(&MCP2515(obj)->node, obj, &mcp2515_node_ops);
++    qdev_init_gpio_out_named(DEVICE(obj), &MCP2515(obj)->irq, "int", 1);
++}
++
++static Property mcp2515_properties[] = {
++    DEFINE_PROP_UINT32("oscillator", Mcp2515State, oscillator, 16000000),
++    DEFINE_PROP_END_OF_LIST(),
++};
++
++static const VMStateDescription vmstate_mcp2515 = {
++    .name = TYPE_MCP2515,
++    .unmigratable = 1,
++};
++
++static void mcp2515_class_init(ObjectClass *klass, void *data)
++{
++    SSIPeripheralClass *k = SSI_PERIPHERAL_CLASS(klass);
++    DeviceClass *dc = DEVICE_CLASS(klass);
++
++    k->realize = mcp2515_realize;
++    k->transfer = mcp2515_transfer;
++    k->set_cs = mcp2515_cs;
++    k->cs_polarity = SSI_CS_LOW;
++    dc->vmsd = &vmstate_mcp2515;
++    device_class_set_legacy_reset(dc, mcp2515_reset);
++    device_class_set_props(dc, mcp2515_properties);
++}
++
++static const TypeInfo mcp2515_type = {
++    .name = TYPE_MCP2515,
++    .parent = TYPE_SSI_PERIPHERAL,
++    .instance_size = sizeof(Mcp2515State),
++    .instance_init = mcp2515_init,
++    .class_init = mcp2515_class_init,
++};
++
++static void mcp2515_register(void)
++{
++    type_register_static(&mcp2515_type);
++}
++
++type_init(mcp2515_register)
 diff --git a/hw/net/can/meson.build b/hw/net/can/meson.build
-index 9f5011b..0cd7acf 100644
+index 9f5011b..3d395eb 100644
 --- a/hw/net/can/meson.build
 +++ b/hw/net/can/meson.build
-@@ -6,6 +6,8 @@ system_ss.add(when: 'CONFIG_CAN_CTUCANFD', if_true: files('ctucan_core.c'))
+@@ -6,6 +6,11 @@ system_ss.add(when: 'CONFIG_CAN_CTUCANFD', if_true: files('ctucan_core.c'))
  system_ss.add(when: 'CONFIG_CAN_CTUCANFD_PCI', if_true: files('ctucan_pci.c'))
  system_ss.add(when: 'CONFIG_XLNX_ZYNQMP', if_true: files('xlnx-zynqmp-can.c'))
  system_ss.add(when: 'CONFIG_XLNX_VERSAL', if_true: files('xlnx-versal-canfd.c'))
@@ -35158,6 +36263,684 @@ index 9f5011b..0cd7acf 100644
 +system_ss.add(when: 'CONFIG_RISCV_ESP32C3', if_true: files('esp_twai.c'))
 +system_ss.add(when: 'CONFIG_RISCV_ESP32C6', if_true: files('esp_twai.c'))
 +system_ss.add(when: 'CONFIG_CAN_BUS', if_true: files('can_core_port.c'))
++system_ss.add(when: 'CONFIG_CAN_NODE', if_true: files('can_node.c'))
++system_ss.add(when: 'CONFIG_MCP2515', if_true: files('mcp2515.c'))
++system_ss.add(when: 'CONFIG_STM32_BXCAN', if_true: files('stm32_bxcan.c'))
+diff --git a/hw/net/can/stm32_bxcan.c b/hw/net/can/stm32_bxcan.c
+new file mode 100644
+index 0000000..97a7535
+--- /dev/null
++++ b/hw/net/can/stm32_bxcan.c
+@@ -0,0 +1,669 @@
++/*
++ * The STM32's CAN controller, bxCAN, from RM0351 (revision 11) section 46, as
++ * an STM32L475 has it, alone with fourteen filter banks: three transmit
++ * mailboxes by identifier or by request, two receive FIFOs of three, the
++ * filters in their four shapes with the match index, its modes of sleep and
++ * initialisation, loopback and silence, the four interrupts, and the error
++ * counts and bus-off of can_node.c.
++ *
++ * Not here: time triggered communication, whose stamps read as zeros.
++ *
++ * This program is free software; you can redistribute it and/or modify
++ * it under the terms of the GNU General Public License version 2 or
++ * (at your option) any later version.
++ */
++#include "qemu/osdep.h"
++#include "qapi/error.h"
++#include "qemu/log.h"
++#include "qemu/module.h"
++#include "hw/irq.h"
++#include "hw/qdev-clock.h"
++#include "hw/sysbus.h"
++#include "hw/net/stm32_bxcan.h"
++#include "migration/vmstate.h"
++#include "can_node.h"
++
++OBJECT_DECLARE_SIMPLE_TYPE(Stm32BxcanState, STM32_BXCAN)
++
++#define BANKS 14
++
++#define MCR   0x000
++#define MSR   0x004
++#define TSR   0x008
++#define RFR0  0x00c
++#define RFR1  0x010
++#define IER   0x014
++#define ESR   0x018
++#define BTR   0x01c
++#define TX    0x180             /* four words each of three mailboxes */
++#define RX    0x1b0             /* and of two FIFOs' output */
++#define FMR   0x200
++#define FM1R  0x204
++#define FS1R  0x20c
++#define FFA1R 0x214
++#define FA1R  0x21c
++#define BANK  0x240
++
++#define MCR_INRQ  BIT(0)
++#define MCR_SLEEP BIT(1)
++#define MCR_TXFP  BIT(2)
++#define MCR_RFLM  BIT(3)
++#define MCR_NART  BIT(4)
++#define MCR_AWUM  BIT(5)
++#define MCR_ABOM  BIT(6)
++#define MCR_RESET BIT(15)
++
++#define MSR_INAK  BIT(0)
++#define MSR_SLAK  BIT(1)
++#define MSR_ERRI  BIT(2)
++#define MSR_WKUI  BIT(3)
++#define MSR_SLAKI BIT(4)
++
++#define TSR_RQCP(n) BIT(8 * (n))
++#define TSR_TXOK(n) BIT(1 + 8 * (n))
++#define TSR_TERR(n) BIT(3 + 8 * (n))
++#define TSR_ABRQ(n) BIT(7 + 8 * (n))
++#define TSR_TME(n)  BIT(26 + (n))
++
++#define RFR_FULL BIT(3)
++#define RFR_FOVR BIT(4)
++#define RFR_RFOM BIT(5)
++
++#define IER_TMEIE BIT(0)
++#define IER_FMPIE BIT(1)        /* and FFIE, FOVIE after it; FIFO 1's 3 on */
++#define IER_EWGIE BIT(8)
++#define IER_EPVIE BIT(9)
++#define IER_BOFIE BIT(10)
++#define IER_LECIE BIT(11)
++#define IER_ERRIE BIT(15)
++#define IER_WKUIE BIT(16)
++#define IER_SLKIE BIT(17)
++
++#define ESR_EWGF BIT(0)
++#define ESR_EPVF BIT(1)
++#define ESR_BOFF BIT(2)
++#define ESR_LEC  (7u << 4)
++
++#define TIR_TXRQ BIT(0)
++#define TIR_RTR  BIT(1)
++#define TIR_IDE  BIT(2)
++
++typedef struct BxcanMailbox {
++    uint32_t id, length, low, high;
++} BxcanMailbox;
++
++struct Stm32BxcanState {
++    SysBusDevice parent_obj;
++    MemoryRegion mem;
++    qemu_irq irq[4];            /* TX, RX0, RX1, SCE */
++    Clock *pclk;
++    CanNode node;
++
++    uint32_t mcr, msr, tsr, ier, esr, btr;
++    uint32_t rfr[2];
++    BxcanMailbox tx[3];
++    uint32_t asked[3], asked_last;      /* the order of the requests */
++    int sending;                        /* the mailbox on the wire, or -1 */
++    BxcanMailbox fifo[2][3];
++    uint32_t fmr, fm1r, fs1r, ffa1r, fa1r;
++    uint32_t bank[BANKS][2];
++    bool left_init;                     /* INRQ set and cleared since bus-off */
++};
++
++static void bxcan_update_irq(Stm32BxcanState *s)
++{
++    bool tx = (s->ier & IER_TMEIE) && (s->tsr & (TSR_RQCP(0) | TSR_RQCP(1) | TSR_RQCP(2)));
++
++    qemu_set_irq(s->irq[0], tx);
++    for (unsigned n = 0; n < 2; n++) {
++        uint32_t enabled = s->ier >> (3 * n);
++
++        qemu_set_irq(s->irq[1 + n], ((enabled & IER_FMPIE) && (s->rfr[n] & 3u)) ||
++                                    ((enabled & IER_FMPIE << 1) && (s->rfr[n] & RFR_FULL)) ||
++                                    ((enabled & IER_FMPIE << 2) && (s->rfr[n] & RFR_FOVR)));
++    }
++    qemu_set_irq(s->irq[3], ((s->ier & IER_ERRIE) && (s->msr & MSR_ERRI)) ||
++                            ((s->ier & IER_WKUIE) && (s->msr & MSR_WKUI)) ||
++                            ((s->ier & IER_SLKIE) && (s->msr & MSR_SLAKI)));
++}
++
++/* ESR as the node has it, and ERRI for what is newly set and enabled. */
++static void bxcan_errors(Stm32BxcanState *s, int lec)
++{
++    uint32_t was = s->esr;
++
++    s->esr = (was & ESR_LEC) | s->node.rec << 24 | s->node.tec << 16 |
++             (s->node.tec >= 96u || s->node.rec >= 96u ? ESR_EWGF : 0) |
++             (s->node.tec >= 128u || s->node.rec >= 128u ? ESR_EPVF : 0) | (s->node.bus_off ? ESR_BOFF : 0);
++    if (lec >= 0) {
++        s->esr = (s->esr & ~ESR_LEC) | (uint32_t)lec << 4;
++    }
++    if (((s->ier & IER_EWGIE) && (s->esr & ~was & ESR_EWGF)) ||
++        ((s->ier & IER_EPVIE) && (s->esr & ~was & ESR_EPVF)) ||
++        ((s->ier & IER_BOFIE) && (s->esr & ~was & ESR_BOFF)) ||
++        ((s->ier & IER_LECIE) && lec > 0)) {
++        s->msr |= MSR_ERRI;
++    }
++    bxcan_update_irq(s);
++}
++
++/* Mailbox a before b: by identifier, as the bus would have it -- its bits in
++ * their order on the wire, an 11-bit frame before a 29-bit one that begins
++ * as it does and a frame before the request for it -- or by request. */
++static bool bxcan_before(Stm32BxcanState *s, unsigned a, unsigned b)
++{
++    uint64_t key[2];
++    unsigned of[2] = { a, b };
++
++    if (s->mcr & MCR_TXFP) {
++        return (int32_t)(s->asked[a] - s->asked[b]) < 0;
++    }
++    for (unsigned i = 0; i < 2; i++) {
++        uint32_t id = s->tx[of[i]].id;
++        uint64_t rtr = id & TIR_RTR ? 1 : 0;
++
++        key[i] = (uint64_t)(id >> 21) << 21 |
++                 (id & TIR_IDE ? 3u << 19 | (uint64_t)(id >> 3 & 0x3ffffu) << 1 | rtr : rtr << 20);
++    }
++    return key[0] != key[1] ? key[0] < key[1] : a < b;
++}
++
++static void bxcan_send(Stm32BxcanState *s)
++{
++    qemu_can_frame frame = { 0 };
++    BxcanMailbox *m;
++    int best = -1;
++
++    if (s->sending >= 0 || !s->node.on || s->node.bus_off || (s->node.listen && !s->node.loopback)) {
++        return;
++    }
++    for (unsigned n = 0; n < 3; n++) {
++        if ((s->tx[n].id & TIR_TXRQ) && (best < 0 || bxcan_before(s, n, best))) {
++            best = n;
++        }
++    }
++    if (best < 0) {
++        return;
++    }
++    m = &s->tx[best];
++    frame.can_id = m->id & TIR_IDE ? m->id >> 3 | QEMU_CAN_EFF_FLAG : m->id >> 21;
++    frame.can_dlc = MIN(m->length & 0xfu, 8u);
++    if (m->id & TIR_RTR) {
++        frame.can_id |= QEMU_CAN_RTR_FLAG;
++    } else {
++        uint8_t data[8];
++
++        stl_le_p(data, m->low);
++        stl_le_p(data + 4, m->high);
++        memcpy(frame.data, data, frame.can_dlc);
++    }
++    s->sending = best;
++    can_node_send(&s->node, &frame);
++}
++
++/* A mailbox done with: sent, failed or given up. */
++static void bxcan_empty(Stm32BxcanState *s, unsigned n, uint32_t how)
++{
++    s->tx[n].id &= ~TIR_TXRQ;
++    s->tsr = (s->tsr & ~(0xffu << 8 * n)) | TSR_RQCP(n) | how | TSR_TME(n);
++    bxcan_update_irq(s);
++}
++
++static uint32_t bxcan_divider(Stm32BxcanState *s)
++{
++    return ((s->btr & 0x3ffu) + 1u) * (3u + (s->btr >> 16 & 0xfu) + (s->btr >> 20 & 7u));
++}
++
++/* The mode asked for, once nothing is on the wire. */
++static void bxcan_follow_mode(Stm32BxcanState *s)
++{
++    uint32_t was = s->msr & (MSR_INAK | MSR_SLAK);
++
++    if (s->sending >= 0) {
++        return;
++    }
++    s->msr &= ~(MSR_INAK | MSR_SLAK);
++    s->msr |= s->mcr & MCR_SLEEP ? MSR_SLAK : s->mcr & MCR_INRQ ? MSR_INAK : 0;
++    if ((s->msr & MSR_SLAK) && !(was & MSR_SLAK) && (s->ier & IER_SLKIE)) {
++        s->msr |= MSR_SLAKI;
++    } else if (!(s->msr & MSR_SLAK)) {
++        s->msr &= ~MSR_SLAKI;
++    }
++    /* Asleep it hears the start of a frame, and keeps none. */
++    s->node.on = !(s->msr & MSR_INAK);
++    s->node.listen = (s->btr & BIT(31)) || (s->msr & MSR_SLAK);
++    s->node.loopback = (s->btr & BIT(30)) && s->node.on && !(s->msr & MSR_SLAK);
++    s->node.once = s->mcr & MCR_NART;
++    s->node.rate = clock_get_hz(s->pclk) / bxcan_divider(s);
++    can_node_set(&s->node);
++    if (s->node.bus_off) {
++        /* It counts quiet bits only out of initialisation. */
++        if (s->msr & MSR_INAK) {
++            s->left_init = true;
++            can_node_recover(&s->node, false);
++        } else if ((s->mcr & MCR_ABOM) || s->left_init) {
++            can_node_recover(&s->node, true);
++        }
++    }
++    bxcan_update_irq(s);
++    bxcan_send(s);
++}
++
++static void bxcan_counted(CanNode *node)
++{
++    Stm32BxcanState *s = STM32_BXCAN(node->owner);
++
++    bxcan_errors(s, -1);
++    if (node->bus_off) {
++        s->left_init = false;
++        if (s->mcr & MCR_ABOM) {
++            can_node_recover(node, true);
++        }
++    } else {
++        bxcan_send(s);
++    }
++}
++
++static void bxcan_attempted(CanNode *node, CanNodeError error, bool over)
++{
++    Stm32BxcanState *s = STM32_BXCAN(node->owner);
++    unsigned n = s->sending;
++
++    bxcan_errors(s, error);
++    if (error == CAN_NODE_OK) {
++        s->sending = -1;
++        bxcan_empty(s, n, TSR_TXOK(n));
++    } else if (over || (s->tsr & TSR_ABRQ(n))) {
++        can_node_give_up(node);
++        s->sending = -1;
++        bxcan_empty(s, n, TSR_TERR(n));
++    } else if (node->bus_off || (s->mcr & (MCR_INRQ | MCR_SLEEP))) {
++        can_node_give_up(node);         /* it waits in its mailbox */
++        s->sending = -1;
++    } else {
++        s->tsr |= TSR_TERR(n);
++        return;
++    }
++    bxcan_follow_mode(s);
++}
++
++static void bxcan_heard_error(CanNode *node)
++{
++    Stm32BxcanState *s = STM32_BXCAN(node->owner);
++
++    if (!(s->msr & MSR_SLAK)) {
++        bxcan_errors(s, CAN_NODE_STUFF);
++    }
++}
++
++/* One of the filters of a bank, or -1: `i` among those of its shape. */
++static bool bxcan_matches(const uint32_t *bank, bool list, bool wide, unsigned i, uint32_t id)
++{
++    if (wide) {
++        return list ? (bank[i] & ~1u) == id : ((bank[0] ^ id) & bank[1] & ~1u) == 0;
++    } else {
++        /* STID, RTR, IDE and the top three bits of EXID. */
++        uint32_t short_id = (id >> 16 & 0xffe0u) | (id & TIR_RTR ? BIT(4) : 0) | (id & TIR_IDE ? BIT(3) : 0) |
++                            (id >> 18 & 7u);
++
++        if (list) {
++            return (bank[i / 2] >> (i & 1 ? 16 : 0) & 0xffffu) == short_id;
++        }
++        return ((bank[i] ^ short_id) & bank[i] >> 16 & 0xffffu) == 0;
++    }
++}
++
++/* The FIFO a frame goes to and the number of the filter that let it in: a
++ * wide filter before a narrow one, a list before a mask, then the lower
++ * number. Banks not active count in the numbers, each FIFO's its own. */
++static int bxcan_filter(Stm32BxcanState *s, uint32_t id, uint32_t *index)
++{
++    int best = -1, fifo = -1;
++    unsigned next[2] = { 0, 0 };
++
++    for (unsigned b = 0; b < BANKS; b++) {
++        bool list = s->fm1r & BIT(b), wide = s->fs1r & BIT(b);
++        unsigned to = s->ffa1r >> b & 1u, filters = (list ? 2u : 1u) * (wide ? 1u : 2u);
++        int rank = wide * 2 + list;
++
++        for (unsigned i = 0; i < filters && (s->fa1r & BIT(b)) && rank > best; i++) {
++            if (bxcan_matches(s->bank[b], list, wide, i, id)) {
++                best = rank;
++                fifo = to;
++                *index = next[to] + i;
++            }
++        }
++        next[to] += filters;
++    }
++    return fifo;
++}
++
++static void bxcan_received(CanNode *node, const qemu_can_frame *frame)
++{
++    Stm32BxcanState *s = STM32_BXCAN(node->owner);
++    BxcanMailbox m = { 0 };
++    uint32_t index = 0;
++    uint8_t data[8] = { 0 };
++    unsigned waiting;
++    int n;
++
++    if (s->msr & MSR_SLAK) {
++        if (s->ier & IER_WKUIE) {
++            s->msr |= MSR_WKUI;
++        }
++        if (s->mcr & MCR_AWUM) {
++            s->mcr &= ~MCR_SLEEP;
++            bxcan_follow_mode(s);
++        }
++        bxcan_update_irq(s);
++        return;
++    }
++    if ((s->esr & ESR_LEC) != 0) {
++        bxcan_errors(s, CAN_NODE_OK);
++    }
++    if (s->fmr & 1u) {          /* FINIT: nothing is received */
++        return;
++    }
++    m.id = frame->can_id & QEMU_CAN_EFF_FLAG ? (frame->can_id & QEMU_CAN_EFF_MASK) << 3 | TIR_IDE :
++           (frame->can_id & QEMU_CAN_SFF_MASK) << 21;
++    if (frame->can_id & QEMU_CAN_RTR_FLAG) {
++        m.id |= TIR_RTR;
++    } else {
++        memcpy(data, frame->data, MIN(frame->can_dlc, 8));
++    }
++    m.low = ldl_le_p(data);
++    m.high = ldl_le_p(data + 4);
++    if ((n = bxcan_filter(s, m.id, &index)) < 0) {
++        return;
++    }
++    m.length = frame->can_dlc | index << 8;
++    waiting = s->rfr[n] & 3u;
++    if (waiting == 3) {
++        s->rfr[n] |= RFR_FOVR;
++        if (!(s->mcr & MCR_RFLM)) {
++            s->fifo[n][2] = m;
++        }
++    } else {
++        s->fifo[n][waiting] = m;
++        s->rfr[n]++;
++        if (waiting == 2) {
++            s->rfr[n] |= RFR_FULL;
++        }
++    }
++    bxcan_update_irq(s);
++}
++
++static const CanNodeOps bxcan_node_ops = {
++    .received = bxcan_received,
++    .attempted = bxcan_attempted,
++    .heard_error = bxcan_heard_error,
++    .counted = bxcan_counted,
++};
++
++static void bxcan_reset(DeviceState *dev)
++{
++    Stm32BxcanState *s = STM32_BXCAN(dev);
++
++    s->mcr = 0x10002;
++    s->msr = 0xc02;
++    s->tsr = 0x1c000000;
++    s->ier = s->esr = 0;
++    s->btr = 0x01230000;
++    s->rfr[0] = s->rfr[1] = 0;
++    memset(s->tx, 0, sizeof(s->tx));
++    memset(s->fifo, 0, sizeof(s->fifo));
++    s->fmr = 0x2a1c0e01;
++    s->fm1r = s->fs1r = s->ffa1r = s->fa1r = 0;
++    s->sending = -1;
++    s->left_init = false;
++    can_node_reset(&s->node);
++    bxcan_update_irq(s);
++}
++
++static Stm32BxcanState *controller;
++
++void stm32_bxcan_peripheral_reset(void)
++{
++    if (controller != NULL) {
++        device_cold_reset(DEVICE(controller));
++    }
++}
++
++static bool bxcan_clocked(Stm32BxcanState *s)
++{
++    if (clock_get_hz(s->pclk) > 0) {
++        return true;
++    }
++    qemu_log_mask(LOG_GUEST_ERROR, "stm32 bxcan: used with its clock off\n");
++    return false;
++}
++
++static uint64_t bxcan_read(void *opaque, hwaddr at, unsigned size)
++{
++    Stm32BxcanState *s = opaque;
++    unsigned n;
++
++    if (!bxcan_clocked(s)) {
++        return 0;
++    }
++    if (at >= TX && at < TX + 0x30) {
++        return (&s->tx[(at - TX) >> 4].id)[at >> 2 & 3];
++    }
++    if (at >= RX && at < RX + 0x20) {
++        return (&s->fifo[(at - RX) >> 4][0].id)[at >> 2 & 3];
++    }
++    if (at >= BANK && at < BANK + 8 * BANKS) {
++        return s->bank[(at - BANK) >> 3][at >> 2 & 1];
++    }
++    switch (at) {
++    case MCR:
++        return s->mcr;
++    case MSR:
++        return s->msr | (s->sending >= 0 ? BIT(8) : 0);
++    case TSR:
++        for (n = 0; n < 2 && !(s->tsr & TSR_TME(n)); n++) {
++        }
++        return s->tsr | n << 24;        /* CODE: the next that is free */
++    case RFR0:
++    case RFR1:
++        return s->rfr[at == RFR1];
++    case IER:
++        return s->ier;
++    case ESR:
++        return s->esr;
++    case BTR:
++        return s->btr;
++    case FMR:
++        return s->fmr;
++    case FM1R:
++        return s->fm1r;
++    case FS1R:
++        return s->fs1r;
++    case FFA1R:
++        return s->ffa1r;
++    case FA1R:
++        return s->fa1r;
++    default:
++        qemu_log_mask(LOG_GUEST_ERROR, "stm32 bxcan: no register at 0x%03x\n", (unsigned)at);
++        return 0;
++    }
++}
++
++static void bxcan_write_status(Stm32BxcanState *s, uint32_t value)
++{
++    for (unsigned n = 0; n < 3; n++) {
++        if (value & TSR_RQCP(n)) {      /* and TXOK, ALST and TERR with it */
++            s->tsr &= ~(0xfu << 8 * n);
++        }
++        if ((value & TSR_ABRQ(n)) && (s->tx[n].id & TIR_TXRQ)) {
++            if (s->sending == (int)n) {
++                s->tsr |= TSR_ABRQ(n);
++            } else {
++                bxcan_empty(s, n, 0);
++            }
++        }
++    }
++    bxcan_update_irq(s);
++}
++
++static void bxcan_write(void *opaque, hwaddr at, uint64_t value, unsigned size)
++{
++    Stm32BxcanState *s = opaque;
++    bool idle = s->fmr & 1u;
++
++    if (!bxcan_clocked(s)) {
++        return;
++    }
++    if (at >= TX && at < TX + 0x30) {
++        unsigned n = (at - TX) >> 4;
++
++        if (s->tx[n].id & TIR_TXRQ) {
++            qemu_log_mask(LOG_GUEST_ERROR, "stm32 bxcan: mailbox %u written while it waits to be sent\n", n);
++            return;
++        }
++        (&s->tx[n].id)[at >> 2 & 3] = value;
++        if (at == TX + 0x10 * n && (value & TIR_TXRQ)) {
++            s->tsr &= ~(0xfu << 8 * n | TSR_TME(n));
++            s->asked[n] = ++s->asked_last;
++            bxcan_update_irq(s);
++            bxcan_send(s);
++        }
++        return;
++    }
++    if (at >= BANK && at < BANK + 8 * BANKS) {
++        unsigned b = (at - BANK) >> 3;
++
++        if (!idle && (s->fa1r & BIT(b))) {
++            qemu_log_mask(LOG_GUEST_ERROR, "stm32 bxcan: filter bank %u written while it is active\n", b);
++            return;
++        }
++        s->bank[b][at >> 2 & 1] = value;
++        return;
++    }
++    switch (at) {
++    case MCR:
++        if (value & MCR_RESET) {
++            bxcan_reset(DEVICE(s));
++            return;
++        }
++        s->mcr = value & 0x100ffu;
++        bxcan_follow_mode(s);
++        return;
++    case MSR:
++        s->msr &= ~(value & (MSR_ERRI | MSR_WKUI | MSR_SLAKI));
++        bxcan_update_irq(s);
++        return;
++    case TSR:
++        bxcan_write_status(s, value);
++        return;
++    case RFR0:
++    case RFR1: {
++        unsigned n = at == RFR1;
++
++        s->rfr[n] &= ~(value & (RFR_FULL | RFR_FOVR));
++        if ((value & RFR_RFOM) && (s->rfr[n] & 3u)) {
++            s->rfr[n] = (s->rfr[n] & ~RFR_FULL) - 1u;
++            s->fifo[n][0] = s->fifo[n][1];
++            s->fifo[n][1] = s->fifo[n][2];
++        }
++        bxcan_update_irq(s);
++        return;
++    }
++    case IER:
++        s->ier = value & 0x38f7fu;
++        bxcan_update_irq(s);
++        return;
++    case ESR:
++        s->esr = (s->esr & ~ESR_LEC) | (value & ESR_LEC);
++        return;
++    case BTR:
++        if (s->msr & MSR_INAK) {
++            s->btr = value & 0xc37f03ffu;
++            return;
++        }
++        break;
++    case FMR:
++        s->fmr = (s->fmr & ~1u) | (value & 1u);
++        return;
++    case FM1R:
++        if (idle) {
++            s->fm1r = value & 0x3fffu;
++            return;
++        }
++        break;
++    case FS1R:
++        if (idle) {
++            s->fs1r = value & 0x3fffu;
++            return;
++        }
++        break;
++    case FFA1R:
++        if (idle) {
++            s->ffa1r = value & 0x3fffu;
++            return;
++        }
++        break;
++    case FA1R:
++        s->fa1r = value & 0x3fffu;
++        return;
++    default:
++        qemu_log_mask(LOG_GUEST_ERROR, "stm32 bxcan: no register at 0x%03x to write\n", (unsigned)at);
++        return;
++    }
++    qemu_log_mask(LOG_GUEST_ERROR, "stm32 bxcan: register 0x%03x written outside initialisation\n", (unsigned)at);
++}
++
++static const MemoryRegionOps bxcan_ops = {
++    .read = bxcan_read,
++    .write = bxcan_write,
++    .endianness = DEVICE_LITTLE_ENDIAN,
++    .impl = { .min_access_size = 4, .max_access_size = 4 },
++};
++
++static void bxcan_init(Object *obj)
++{
++    Stm32BxcanState *s = STM32_BXCAN(obj);
++
++    can_node_init(&s->node, obj, &bxcan_node_ops);
++    memory_region_init_io(&s->mem, obj, &bxcan_ops, s, TYPE_STM32_BXCAN, 0x400);
++    sysbus_init_mmio(SYS_BUS_DEVICE(obj), &s->mem);
++    for (unsigned i = 0; i < ARRAY_SIZE(s->irq); i++) {
++        sysbus_init_irq(SYS_BUS_DEVICE(obj), &s->irq[i]);
++    }
++    s->pclk = qdev_init_clock_in(DEVICE(obj), "pclk", NULL, NULL, 0);
++}
++
++static void bxcan_realize(DeviceState *dev, Error **errp)
++{
++    controller = STM32_BXCAN(dev);
++    can_node_join(&controller->node);
++}
++
++static const VMStateDescription vmstate_bxcan = {
++    .name = TYPE_STM32_BXCAN,
++    .unmigratable = 1,
++};
++
++static void bxcan_class_init(ObjectClass *klass, void *data)
++{
++    DeviceClass *dc = DEVICE_CLASS(klass);
++
++    dc->realize = bxcan_realize;
++    dc->vmsd = &vmstate_bxcan;
++    device_class_set_legacy_reset(dc, bxcan_reset);
++}
++
++static const TypeInfo bxcan_type = {
++    .name = TYPE_STM32_BXCAN,
++    .parent = TYPE_SYS_BUS_DEVICE,
++    .instance_size = sizeof(Stm32BxcanState),
++    .instance_init = bxcan_init,
++    .class_init = bxcan_class_init,
++};
++
++static void bxcan_register(void)
++{
++    type_register_static(&bxcan_type);
++}
++
++type_init(bxcan_register)
 diff --git a/hw/net/enc28j60.c b/hw/net/enc28j60.c
 new file mode 100644
 index 0000000..40ad0ef
@@ -45360,6 +47143,31 @@ index 0000000..30c3f9a
 +    uint32_t tx_length;
 +    bool tx_broken;             /* a frame with more in it than one may have */
 +};
+diff --git a/include/hw/net/stm32_bxcan.h b/include/hw/net/stm32_bxcan.h
+new file mode 100644
+index 0000000..7c39c50
+--- /dev/null
++++ b/include/hw/net/stm32_bxcan.h
+@@ -0,0 +1,19 @@
++/*
++ * The STM32's CAN controller, bxCAN (hw/net/can/stm32_bxcan.c).
++ *
++ * This program is free software; you can redistribute it and/or modify
++ * it under the terms of the GNU General Public License version 2 or
++ * (at your option) any later version.
++ */
++#ifndef HW_NET_STM32_BXCAN_H
++#define HW_NET_STM32_BXCAN_H
++
++/* A sysbus device: one region, and the interrupts TX, RX0, RX1 and SCE. Its
++ * clock input "pclk" is the bus's it is on, which its bits are counted in:
++ * stopped, its registers read as zeros and take nothing. */
++#define TYPE_STM32_BXCAN "stm32-bxcan"
++
++/* RCC's reset of it. */
++void stm32_bxcan_peripheral_reset(void);
++
++#endif
 diff --git a/include/hw/nvram/esp32_efuse.h b/include/hw/nvram/esp32_efuse.h
 index 49eb298..dd953a7 100644
 --- a/include/hw/nvram/esp32_efuse.h

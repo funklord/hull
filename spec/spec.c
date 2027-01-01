@@ -1039,6 +1039,7 @@ static const key pc_keys[] = {
 	 * C6's second (section 8, CAN). */
 	{ .name = "can",     .type = STRING, .value = nonempty },
 	{ .name = "can2",    .type = STRING, .value = nonempty },
+	{ .name = "can_crystal", .type = COUNT },
 	/* A WAV file of what an ESP32's I2S sends a converter, and what a
 	 * microphone on it hears. */
 	{ .name = "speaker", .type = STRING, .value = nonempty },

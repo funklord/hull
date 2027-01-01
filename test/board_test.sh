@@ -2931,7 +2931,9 @@ for parts in 'arduino-uno) (i2c (device (type sht31))|is of a board with an ESP3
 	'arduino-uno) (speaker "x.wav"|are what an ESP32.s, C3.s, C6.s or S3.s I2S' \
 	'esp32c3) (microphone "none.fw"|is not a WAV file' \
 	'netduino2) (power_cut 3|is of an ESP32' \
-	'arduino-uno) (can "body"|is the CAN controller of an ESP32' \
+	'arduino-mega) (can "body"|is the CAN controller of an ESP32' \
+	'arduino-uno) (can_crystal 8000000|is of an MCP2515' \
+	'arduino-uno) (can "body") (can_crystal 8|is 1000000 to 40000000' \
 	'esp32) (can2 "body"|second CAN controller, which the ESP32-C6 alone has'; do
 	printf '(machine (source "image:none.fw") (backend pc) (tuning (pc (machine %s))))\n' "${parts%%|*}" > "$root/parts.conf"
 	cases=$((cases + 1))
@@ -2971,6 +2973,33 @@ if [ -f "$root/mp.fw" ] && [ -f "$root/c3.fw" ] && [ -f "$root/c6mp.fw" ]; then
 	fi
 else
 	printf 'board: no CAN tried: MicroPython for the ESP32, C3 and C6 not all fetched\n'
+fi
+
+# And between an Arduino's MCP2515 and an STM32L475's own controller.
+if [ -n "${CAN_AVR:-}" ] && [ -n "${FLASH_FW:-}" ] && [ -x "$(dirname "${LORA_QEMU:-/none/none}")/qemu-system-avr" ]; then
+	cp "$CAN_AVR" "$root/cu.fw"
+	cp "$FLASH_FW/can_l4.elf" "$root/cl.fw"
+	printf '(machines\n  (cu (backend pc) (source "image:./cu.fw") (tuning (pc (machine arduino-uno) (can "parts") (icount 4))))\n  (cv (backend pc) (source "image:./cu.fw") (tuning (pc (machine arduino-uno) (can "slow") (can_crystal 8000000) (icount 4))))\n  (cl (backend pc) (source "image:./cl.fw") (tuning (pc (machine b-l475e-iot01a) (can "parts") (icount 3)))))\n' \
+		> "$root/canparts.conf"
+	: > "$root/canparts.out"
+	(cd "$root" && XDG_RUNTIME_DIR=$root/run-lora HULL_ESP_LORA_QEMU=$LORA_QEMU \
+		exec timeout -k 2 900 "$hull" run -f "$root/canparts.conf" > "$root/canparts.out" 2>&1) &
+	runner=$!
+	said=$(XDG_RUNTIME_DIR=$root/run-lora timeout 800 python3 -I "$(cd "$(dirname "$0")" && pwd)/board/can_parts.py" "$hull" "$root/canparts.out" 2>&1)
+	for name in cu cv cl; do
+		XDG_RUNTIME_DIR=$root/run-lora timeout 30 "$hull" stop "$name" > /dev/null 2>&1
+	done
+	wait "$runner"
+	total=$(printf '%s\n' "$said" | sed -n 's/^can [0-9]* right of \([0-9]*\)$/\1/p')
+	cases=$((cases + ${total:-1}))
+	if [ -z "$total" ]; then
+		fail "CAN between an MCP2515 and an L475 did not come to its end" "$said $(tail -c 800 "$root/canparts.out")"
+	else
+		printf '%s\n' "$said" | grep ' was wanted$' > "$root/can.wrong"
+		while IFS= read -r line; do
+			fail "CAN: ${line%%: *}" "${line#*: }"
+		done < "$root/can.wrong"
+	fi
 fi
 
 # An Arduino's EEPROM, timer 0, pins, SPM and watchdog, by hull's build of
