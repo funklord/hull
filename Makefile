@@ -197,8 +197,8 @@ AGENT_SOURCES  = $(patsubst $(BUILD_DIR)/%.o,%.c,$(patsubst $(BUILD_DIR)/situ/si
 # build and a download.
 # The newest of its longterm series, the one `make kernel-check` asks
 # kernel.org for.
-KERNEL_VERSION = 6.12.121
-KERNEL_SHA256  = 7b2d2012e6ec4014dd5c4762100e110bc48ee03852ca687afde8a21e85d62608
+KERNEL_VERSION = 6.12.124
+KERNEL_SHA256  = 9340ed5ac6412fe91d735c62b09b202cd74bc6e430b5eabbfd3fd931fc707174
 KERNEL_TAR     = $(BUILD_DIR)/kernel/linux-$(KERNEL_VERSION).tar.xz
 KERNEL_SRC     = $(BUILD_DIR)/kernel/linux-$(KERNEL_VERSION)
 KERNEL_BIN     = $(BUILD_DIR)/vmlinuz-hull
