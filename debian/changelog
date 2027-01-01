@@ -1,3 +1,20 @@
+hull (0.90-075) unstable; urgency=medium
+
+  * Phones: an emulated phone is the hotspot others join, `hull exec ID
+    -- hotspot NAME [PASSWORD]` and `hotspot off`: vms, boards and other
+    phones on its air, its address server and its way out behind it.
+  * Phones: (network none) starts an emulated phone with no network, its
+    Wi-Fi left up where that is on an air.
+  * Boards: an ESP32-C3, S3 or C6 that encrypts a Bluetooth LE
+    connection as its central keeps what the peer sends meanwhile. Pairs
+    of boards failed to bond and lost the connection.
+  * Bridged machines: hull0 keeps one MAC address. It was the lowest of
+    the machines', and when that one ended the others had no gateway for
+    some seconds.
+  * hull's vm kernel is 6.12.124.
+
+ -- Nabeel Sowan <nabeel@vibes.se>  Fri, 01 Jan 2027 11:57:26 +0100
+
 hull (0.90-074) unstable; urgency=medium
 
   * Phones: an emulated phone joins an air with its own radios.
