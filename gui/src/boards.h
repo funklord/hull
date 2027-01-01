@@ -27,6 +27,10 @@ QString board_family(const QString &machine);
  * Settings offers its WiFi network and Parts. */
 bool board_has_wifi(const QString &machine);
 
+/* Whether a thermometer can be on a pin of `machine`'s, (tuning (pc (onewire
+ * ...))). */
+bool board_has_onewire(const QString &machine);
+
 /* A network card a board takes, (tuning (pc (nic VALUE))), and the words
  * a list shows it by: "WIZnet W5500" for w5500; the value itself where
  * the value is the name a user knows it by. */
@@ -50,9 +54,9 @@ QString board_default_card(const QString &machine);
  * fetched for it. */
 QString board_micropython_chip(const QString &machine);
 
-/* A (device ...) record of (tuning (pc (i2c ...))), a part on a board's
- * bus, as a line: "outdoor: sht31 at 0x45 on i2c1"; empty where it is
- * not one. */
+/* A (device ...) record of (tuning (pc (i2c ...))), or of its `spi` or
+ * `onewire`, a part on a board's bus, as a line: "outdoor: sht31 at 0x45 on
+ * i2c1", "ds18b20 on pin 4"; empty where it is not one. */
 QString board_part_line(const QString &record);
 
 #endif

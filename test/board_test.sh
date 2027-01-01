@@ -1813,6 +1813,30 @@ sht31 -12.5 87.5
 bme280 31.3 987.5
 display 32 ' ██               ▀██     ▀██' {'▄'}" ] || fail "the sensors, EEPROM and display on the I2C bus of $2" "$said"
 	}
+	# reads_onewire NAME MACHINE IMAGE PIN [RUN [DATA]]: three thermometers
+	# on one line, found and read by MicroPython's own driver.
+	reads_onewire() {
+		run=$root/${5:-run-lora}
+		printf '(machine (backend pc) (hostname "%s") (source "image:./%s") (tuning (pc (machine %s) (icount 3) (onewire (device (type ds18b20) (pin %s)) (device (type ds18s20) (pin %s) (name boiler)) (device (type ds1822) (pin %s) (address "22-0123456789ab"))))))\n' \
+			"$1" "$3" "$2" "$4" "$4" "$4" > "$root/$1.conf"
+		(cd "$root" && XDG_RUNTIME_DIR=$run XDG_DATA_HOME=${6:-$root/data} HULL_ESP_LORA_QEMU=$LORA_QEMU \
+			exec timeout -k 2 280 "$hull" run -f "$root/$1.conf" > "$root/$1.out" 2>&1) &
+		runner=$!
+		tries=0
+		until grep -aq 'MicroPython v' "$root/$1.out" 2> /dev/null || [ "$tries" -ge 120 ]; do
+			tries=$((tries + 1))
+			sleep 0.5
+		done
+		sleep 2
+		said=$(XDG_RUNTIME_DIR=$run timeout 190 python3 -I "$(cd "$(dirname "$0")" && pwd)/board/mp_onewire.py" "$hull" "$1" "$root/$1.out" "$4" 2>&1)
+		XDG_RUNTIME_DIR=$run timeout 30 "$hull" stop "$1" > /dev/null 2>&1
+		wait "$runner"
+		for what in listed found before measured coarse unplugged plugged; do
+			cases=$((cases + 1))
+			printf '%s\n' "$said" | grep -qx "$what right" ||
+				fail "thermometers on a 1-Wire line of $2: $what" "$said"
+		done
+	}
 	# reads_buses NAME MACHINE IMAGE SDA SCL [SECOND]: an SHT31 on a bus on two
 	# pins, which MicroPython's SoftI2C works, read as hull has set it; with
 	# SECOND, "SDA,SCL" of the second controller, a BME280 found there.
@@ -2241,6 +2265,7 @@ open(sys.argv[1], "wb").write(d)' "$root/nand.img"
 		cases=$((cases + 1))
 		tr -d '\r' < "$root/mpe.out" | grep -Eaqx 'lan True 10\.0\.2\.15 (3|-253)' ||
 			fail "an ESP32's own Ethernet came up and got an address" "$(tail -8 "$root/mpe.out")"
+		reads_onewire mpo esp32-devkitc mp.fw 21
 		# Asleep: light and deep by the timer, the RTC's memory kept, and
 		# deep until a pin is driven, on a board that asked for no radio.
 		python3 -I "$(cd "$(dirname "$0")" && pwd)/board/mp_sound.py" heard "$root/heard.wav"
@@ -2418,6 +2443,7 @@ open(sys.argv[2], "wb").write(d + b"\xff" * (4 * 1024 * 1024 - len(d)))' "$c6" "
 		encrypted c6x esp32c6 c6mp.fw c6
 		joins_wpa c6w esp32-c6-devkitc-1 c6mp.fw
 		reads_i2c c6i esp32-c6-devkitc-1 c6mp.fw 6 7
+		reads_onewire c6o esp32-c6-devkitc-1 c6mp.fw 11
 		reads_buses c6s esp32-c6-devkitc-1 c6mp.fw 2 3
 		# A C6's supply dipping, `supply dip`: ESP-IDF's bootloader turns its
 		# brown-out detector on (LP_ANA_BOD_MODE0_CNTL), so the dip resets it
@@ -2528,6 +2554,7 @@ open(sys.argv[2], "wb").write(d + b"\xff" * (4 * 1024 * 1024 - len(d)))' "$c6" "
 		mv "$s3.part" "$s3" 2> /dev/null
 	if [ -f "$s3" ] && printf '3f25a6c4f6fa6d68c8959152c9fa0962c90ef2dab5cccc984e42b5bc5c63fea3  %s\n' "$s3" | sha256sum -c --quiet > /dev/null 2>&1; then
 		cp "$s3" "$root/s3mp.fw"
+		reads_onewire s3o heltec-wifi-lora-32-v3 s3mp.fw 7
 		python3 -I "$(cd "$(dirname "$0")" && pwd)/board/mp_sound.py" heard "$root/heard.wav"
 		printf '(machine (backend pc) (hostname "s3mp") (memory "8M") (source "image:./s3mp.fw") (tuning (pc (machine heltec-wifi-lora-32-v3) (speaker "./s3mp.wav") (microphone "./heard.wav") (lora "s3") (icount 3))))\n' \
 			> "$root/s3mp.conf"
@@ -2719,6 +2746,7 @@ open(sys.argv[2], "wb").write(d + b"\xff" * (4 * 1024 * 1024 - len(d)))' "$c6" "
 			# and its own access point.
 			joins_wpa e8w d1-mini e8.fw run-rom 1 "$root/romdata"
 			reads_i2c e8i d1-mini e8.fw 5 4 run-rom "$root/romdata"
+			reads_onewire e8o d1-mini e8.fw 4 run-rom "$root/romdata"
 			cuts_power e8p d1-mini e8.fw run-rom "$root/romdata"
 			e8() {
 				(cd "$root" && XDG_RUNTIME_DIR=$root/run-rom XDG_DATA_HOME=$root/romdata HULL_ESP_LORA_QEMU=$LORA_QEMU \
@@ -2857,6 +2885,7 @@ open(sys.argv[2], "wb").write(d + b"\xff" * (4 * 1024 * 1024 - len(d)))' "$c3" "
 		encrypted c3x esp32c3 c3.fw c3
 		joins_wpa c3w esp32-c3-devkitm-1 c3.fw
 		joins_sae c33 esp32-c3-devkitm-1 c3.fw wpa3
+		reads_onewire c3o esp32-c3-devkitm-1 c3.fw 7
 		# Its sleep, light and deep, by the timer.
 		python3 -I "$(cd "$(dirname "$0")" && pwd)/board/mp_sound.py" heard "$root/heard.wav"
 		printf '(machine (backend pc) (hostname "c3s") (source "image:./c3.fw") (tuning (pc (machine esp32c3) (speaker "./c3s.wav") (microphone "./heard.wav") (icount 3))))\n' \
@@ -2947,7 +2976,12 @@ for parts in 'arduino-uno) (i2c (device (type sht31))|is of a board with an ESP3
 	'arduino-mega) (can "body"|is the CAN controller of an ESP32' \
 	'arduino-uno) (can_crystal 8000000|is of an MCP2515' \
 	'arduino-uno) (can "body") (can_crystal 8|is 1000000 to 40000000' \
-	'esp32) (can2 "body"|second CAN controller, which the ESP32-C6 alone has'; do
+	'esp32) (can2 "body"|second CAN controller, which the ESP32-C6 alone has' \
+	'stm32vldiscovery) (onewire (device (type ds18b20) (pin 4))|onewire ...) is of a board' \
+	'esp32c3) (onewire (device (type ds18b20) (pin PB4))|an ESP.s pins are by their numbers' \
+	'b-l475e-iot01a) (onewire (device (type ds18b20) (pin 4))|pins are by their ports' \
+	'esp32) (onewire (device (type ds18b20) (pin 4) (address "22-0123456789ab"))|number begins with its family' \
+	'esp32) (onewire (device (type ds18b20) (pin 4)) (device (type ds1822) (pin 5) (name ds18b20))|two parts on the 1-Wire lines have one name'; do
 	printf '(machine (source "image:none.fw") (backend pc) (tuning (pc (machine %s))))\n' "${parts%%|*}" > "$root/parts.conf"
 	cases=$((cases + 1))
 	out=$(cd "$root" && timeout 30 "$hull" run -f "$root/parts.conf" 2>&1)
@@ -3013,6 +3047,48 @@ if [ -n "${CAN_AVR:-}" ] && [ -n "${FLASH_FW:-}" ] && [ -x "$(dirname "${LORA_QE
 			fail "CAN: ${line%%: *}" "${line#*: }"
 		done < "$root/can.wrong"
 	fi
+fi
+
+# A thermometer on a pin of an Arduino's and of an STM32L475's, read by the
+# data sheet: its number, how long it converts, and what it is at, as made and
+# as set from here; and nobody, unplugged.
+if [ -n "${ONEWIRE_AVR:-}" ] && [ -n "${FLASH_FW:-}" ] && [ -x "$(dirname "${LORA_QEMU:-/none/none}")/qemu-system-avr" ]; then
+	mkdir -p "$root/run-lora" && chmod 700 "$root/run-lora"
+	cp "$ONEWIRE_AVR" "$root/wu.fw"
+	cp "$FLASH_FW/onewire_l4.elf" "$root/wl.fw"
+	printf '(machines\n  (wu (backend pc) (source "image:./wu.fw") (tuning (pc (machine arduino-uno) (icount 6) (onewire (device (type ds18b20) (pin 15))))))\n  (wl (backend pc) (source "image:./wl.fw") (tuning (pc (machine b-l475e-iot01a) (icount 6) (onewire (device (type ds18b20) (pin PB2) (address "28-0123456789ab")))))))\n' \
+		> "$root/onewire.conf"
+	: > "$root/onewire.out"
+	(cd "$root" && XDG_RUNTIME_DIR=$root/run-lora HULL_ESP_LORA_QEMU=$LORA_QEMU \
+		exec timeout -k 2 200 "$hull" run -f "$root/onewire.conf" > "$root/onewire.out" 2>&1) &
+	runner=$!
+	# told NAME TEXT COUNT: the board has said TEXT so many times.
+	told() {
+		tries=0
+		until [ "$(grep -ac "^$1 | $2" "$root/onewire.out")" -ge "$3" ]; do
+			tries=$((tries + 1))
+			[ "$tries" -lt 120 ] || return 1
+			sleep 0.25
+		done
+	}
+	for name in wu wl; do
+		told "$name" raw 1
+		XDG_RUNTIME_DIR=$root/run-lora timeout 10 "$hull" exec "$name" -- onewire ds18b20 temperature -10.125 > /dev/null 2>&1
+		{ printf 'x'; told "$name" raw 2; } | XDG_RUNTIME_DIR=$root/run-lora timeout 40 "$hull" exec "$name" -- console > /dev/null 2>&1
+		XDG_RUNTIME_DIR=$root/run-lora timeout 10 "$hull" exec "$name" -- onewire ds18b20 off > /dev/null 2>&1
+		{ printf 'x'; told "$name" nobody 1; } | XDG_RUNTIME_DIR=$root/run-lora timeout 40 "$hull" exec "$name" -- console > /dev/null 2>&1
+		XDG_RUNTIME_DIR=$root/run-lora timeout 30 "$hull" stop "$name" > /dev/null 2>&1
+	done
+	wait "$runner"
+	for board in "wu 2801004C4C55485D an Arduino" "wl 28AB89674523015A an STM32L475"; do
+		name=${board%% *}
+		number=${board#* }
+		number=${number%% *}
+		said=$(tr -d '\r' < "$root/onewire.out" | sed -n "s/^$name | \(rom\|took\|raw\|nobody\)/\1/p" | sed 's/^took 7[45][0-9]$/took 750/' | tr '\n' ' ')
+		cases=$((cases + 1))
+		[ "$said" = "rom $number took 750 raw 0150 rom $number took 750 raw FF5E nobody " ] ||
+			fail "a DS18B20 on a pin of ${board#* * }'s" "$said $(tail -c 800 "$root/onewire.out")"
+	done
 fi
 
 # An Arduino's EEPROM, timer 0, pins, SPM and watchdog, by hull's build of

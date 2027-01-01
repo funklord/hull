@@ -395,9 +395,9 @@ void main_window::build_actions()
 	                                          "granted: hull exec ID -- pm install -r -g -S SIZE < FILE"));
 	connect(install_action, &QAction::triggered, this, &main_window::install_app);
 	parts_action = new QAction(tr("Board Parts..."), this);
-	parts_action->setToolTip(tr("The parts on a running board's I2C bus: a display as it shows, a "
-	                            "sensor's measures set to the world it should see, as hull exec ID "
-	                            "-- i2c does"));
+	parts_action->setToolTip(tr("The parts on a running board's I2C and SPI buses and 1-Wire lines: a "
+	                            "display as it shows, a sensor's measures set to the world it should "
+	                            "see, as hull exec ID -- i2c, spi and onewire do"));
 	cuts_action = new QAction(tr("Power C&uts..."), this);
 	cuts_action->setToolTip(tr("A board's file run once for each operation on its flash, the power cut in "
 	                           "it, and what each run booted: hull cuts -f FILE --boots NAME PATTERN"));
@@ -1555,14 +1555,15 @@ void main_window::show_details()
 			line("Serial lines", lines.join(QStringLiteral(", ")));
 		}
 	}
-	/* A board's parts on its I2C bus, as Settings lists them. */
+	/* A board's parts on its buses and its pins, as Settings lists them. */
 	{
 		QStringList parts;
 
-		for (const QString &record :
-		     spec_forms(spec, { QStringLiteral("tuning"), QStringLiteral("pc"), QStringLiteral("i2c") }))
-			if (!board_part_line(record).isEmpty())
-				parts << board_part_line(record);
+		for (const char *bus : { "i2c", "spi", "onewire" })
+			for (const QString &record :
+			     spec_forms(spec, { QStringLiteral("tuning"), QStringLiteral("pc"), QString::fromLatin1(bus) }))
+				if (!board_part_line(record).isEmpty())
+					parts << board_part_line(record);
 		if (!parts.isEmpty()) {
 			section("Parts");
 			for (const QString &part : parts)

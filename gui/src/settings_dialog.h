@@ -85,6 +85,7 @@ private:
 	/* A part on a board's I2C bus, (device (type T) ...), its kind one
 	 * of the spec's. */
 	void add_part();
+	void add_thermometer();
 	void add_line();
 	void add_segment();
 	/* The game a console plays, read from its source folder and its
@@ -113,6 +114,7 @@ private:
 	QListWidget   *lines = nullptr;    /* its serial lines, (lines ...) */
 	QListWidget   *segments = nullptr; /* the networks it is on, (segments ...) */
 	QListWidget   *parts = nullptr;    /* a board's I2C parts, (tuning (pc (i2c ...))) */
+	QListWidget   *thermometers = nullptr;     /* and those on its pins, (tuning (pc (onewire ...))) */
 	QLabel      *error;
 	QLabel      *game_shown = nullptr;   /* a console's game: its title and console */
 	QString      game_backend;           /* a console's backend, its games' */

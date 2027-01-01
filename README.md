@@ -181,6 +181,10 @@ them has:
   `ldc1614` and, on an STM32L475, `(spi (device (type as5047p) (bus spi1)
   (select PA2)))` put a control's sensors on the board, and `hull exec ID --
   spi as5047p speed 33.3` turns the platter.
+- **Thermometers on a wire.** `(onewire (device (type ds18b20) (pin 4)))`
+  puts a DS18B20 on a pin of an ESP32's, C3's, C6's, S3's, ESP8266's,
+  STM32L475's or Arduino's, several on one line if wanted; `hull exec ID --
+  onewire ds18b20 temperature -10.5` warms or cools it, and `off` unplugs it.
 - **What a board plays and hears.** `(tuning (pc (speaker "./played.wav")
   (microphone "./heard.wav")))` keeps what an ESP32's, C3's, C6's or S3's
   I2S sends a converter, and gives its microphone a file, or `tone`; `hull

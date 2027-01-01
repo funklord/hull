@@ -6082,10 +6082,10 @@ index 31c8992..f88a9ee 100644
  static Property atmega_props[] = {
 diff --git a/hw/avr/atmega_parts.c b/hw/avr/atmega_parts.c
 new file mode 100644
-index 0000000..6212690
+index 0000000..494c23e
 --- /dev/null
 +++ b/hw/avr/atmega_parts.c
-@@ -0,0 +1,1048 @@
+@@ -0,0 +1,1085 @@
 +/*
 + * atmega_parts.c -- see hw/avr/atmega_parts.h; after Microchip's DS40002061B
 + * (ATmega328P) and DS40002211A (ATmega2560).
@@ -6116,6 +6116,7 @@ index 0000000..6212690
 +#include "sysemu/block-backend.h"
 +#include "sysemu/blockdev.h"
 +#include "sysemu/runstate.h"
++#include "hw/sensor/onewire.h"
 +
 +#define TYPE_ATMEGA_PARTS "atmega-parts"
 +OBJECT_DECLARE_SIMPLE_TYPE(AtmegaParts, ATMEGA_PARTS)
@@ -6129,6 +6130,7 @@ index 0000000..6212690
 +typedef struct Port {
 +    AtmegaParts *parts;
 +    MemoryRegion mem;
++    uint8_t letter;     /* 0 for A */
 +    uint8_t ddr, port;
 +    uint8_t driven, level;  /* the pins a part drives, and how, where they are inputs */
 +    bool b;             /* port B, which has SPI's select on it */
@@ -6655,7 +6657,12 @@ index 0000000..6212690
 +static uint64_t port_read(void *opaque, hwaddr at, unsigned size)
 +{
 +    Port *p = opaque;
-+    const uint8_t outside = p->driven & ~p->ddr;
++    uint8_t outside;
++
++    if (onewire_any) {
++        onewire_look();
++    }
++    outside = p->driven & ~p->ddr;
 +
 +    /* A pin nothing drives reads its pull-up, or 0, which PORT says too; one
 +     * a part drives, as it drives it. */
@@ -6695,6 +6702,22 @@ index 0000000..6212690
 +    }
 +    request = (s->eimsk & INT0) && ((s->eifr & INTF0) || ((s->eicra & 3) == 0 && low));
 +    qemu_set_irq(s->int0_irq, request);
++}
++
++/* A line on any pin, eight to a port from A on. */
++static void any_pin_driven(void *opaque, int pin, int level)
++{
++    AtmegaParts *s = opaque;
++
++    for (unsigned i = 0; i < PORTS; i++) {
++        Port *p = &s->port[i];
++
++        if (p->parts && p->letter == pin / 8) {
++            p->driven |= 1 << pin % 8;
++            p->level = deposit32(p->level, pin % 8, 1, level != 0);
++        }
++    }
++    int0_look(s);
 +}
 +
 +/* A part's pin into port D: an ENC28J60's INT on PD2. */
@@ -6780,6 +6803,9 @@ index 0000000..6212690
 +    spi_selected(p->parts, p);
 +    if (p->d) {
 +        int0_look(p->parts);
++    }
++    if (onewire_any) {
++        onewire_pulled(8 * p->letter, 8, p->ddr & ~p->port);
 +    }
 +}
 +
@@ -6970,6 +6996,8 @@ index 0000000..6212690
 +    memory_region_add_subregion_overlap(get_system_memory(), OFFSET_DATA + at, mr, 1);
 +}
 +
++static bool is_mega(Object *obj, Error **errp);
++
 +void atmega_parts_create(const AtmegaPartsConfig *config)
 +{
 +    DeviceState *dev = qdev_new(TYPE_ATMEGA_PARTS);
@@ -7022,10 +7050,14 @@ index 0000000..6212690
 +    }
 +    for (unsigned i = 0; i < PORTS && config->ports[i] != 0; i++) {
 +        s->port[i].parts = s;
++        s->port[i].letter = config->ports[i] < 0x100 ? (config->ports[i] - 0x20) / 3 :
++                            config->ports[i] == 0x100 ? 7 : 8 + (config->ports[i] - 0x100) / 3;
 +        s->port[i].b = config->ports[i] == 0x23;
 +        s->port[i].d = config->ports[i] == 0x29;
 +        map(s, &s->port[i].mem, &port_ops, &s->port[i], "atmega.port", config->ports[i], 3);
 +    }
++    qdev_init_gpio_in_named(dev, any_pin_driven, "pin", 8 * PORTS);
++    object_property_add_bool(OBJECT(dev), "mega", is_mega, NULL);
 +    /* INT0 on a 168 or 328, vector 2: EIFR, EIMSK and EICRA. */
 +    if (!config->mega) {
 +        s->int0_irq = vector(s, 2);
@@ -7097,6 +7129,11 @@ index 0000000..6212690
 +    if (enc) {
 +        qdev_connect_gpio_out_named(enc, "int", 0, qdev_get_gpio_in_named(dev, "pd", 2));
 +    }
++}
++
++static bool is_mega(Object *obj, Error **errp)
++{
++    return ATMEGA_PARTS(obj)->config.mega;
 +}
 +
 +static bool bootrst_get(Object *obj, Error **errp)
@@ -9918,18 +9955,19 @@ index 5b778dd..f2abe79 100644
          case GDMA_SUC_EOF_DESC_REG:     return s->suc_eof_desc_addr;
          case GDMA_ERR_EOF_DESC_REG:     return s->err_eof_desc_addr;
 diff --git a/hw/gpio/esp32_gpio.c b/hw/gpio/esp32_gpio.c
-index 5e25782..8bafcb1 100644
+index 5e25782..d659337 100644
 --- a/hw/gpio/esp32_gpio.c
 +++ b/hw/gpio/esp32_gpio.c
-@@ -11,6 +11,7 @@
+@@ -11,6 +11,8 @@
  #include "qemu/osdep.h"
  #include "qemu/log.h"
  #include "qemu/error-report.h"
 +#include "qemu/timer.h"
++#include "hw/sensor/onewire.h"
  #include "qapi/error.h"
  #include "hw/hw.h"
  #include "hw/sysbus.h"
-@@ -19,26 +20,392 @@
+@@ -19,26 +21,398 @@
  #include "hw/qdev-properties.h"
  #include "hw/gpio/esp32_gpio.h"
  
@@ -10030,6 +10068,9 @@ index 5e25782..8bafcb1 100644
 +    } else if ((bank = esp32_gpio_bank(s, addr, s->pcpu_int_off, s->int_apart)) >= 0) {
 +        r = s->status & esp32_gpio_enabled(s, 1u << s->pcpu_int_bit);
 +    } else if ((bank = esp32_gpio_bank(s, addr, s->in_off, 4)) >= 0) {
++        if (onewire_any) {
++            onewire_look();
++        }
 +        r = esp32_gpio_levels(s);
 +    } else {
 +        return 0;
@@ -10049,6 +10090,9 @@ index 5e25782..8bafcb1 100644
 +        if ((changed >> pin) & 1) {
 +            qemu_set_irq(s->out[pin], (level >> pin) & 1);
 +        }
++    }
++    if (onewire_any && changed) {
++        onewire_pulled(0, s->pins, ~level);
 +    }
 +}
 +
@@ -10204,12 +10248,12 @@ index 5e25782..8bafcb1 100644
 +    Esp32GpioState *s = ESP32_GPIO(obj);
 +    GString *text = g_string_new(NULL);
 +    uint64_t levels = esp32_gpio_levels(s);
-+
+ 
+-    return r;
 +    for (unsigned pin = 0; pin < s->pins; pin++) {
 +        int signal = esp32_gpio_signal(s, pin);
 +        g_autofree char *said = NULL;
- 
--    return r;
++
 +        for (unsigned i = 0; signal >= 0 && i < ARRAY_SIZE(s->signals); i++) {
 +            unsigned n = (unsigned)signal - s->signals[i].first;
 +
@@ -10330,7 +10374,7 @@ index 5e25782..8bafcb1 100644
  }
  
  static void esp32_gpio_write(void *opaque, hwaddr addr,
-@@ -46,19 +413,19 @@ static void esp32_gpio_write(void *opaque, hwaddr addr,
+@@ -46,19 +420,19 @@ static void esp32_gpio_write(void *opaque, hwaddr addr,
  {
      Esp32GpioState *s = ESP32_GPIO(opaque);
  
@@ -10362,7 +10406,7 @@ index 5e25782..8bafcb1 100644
  }
  
  static const MemoryRegionOps gpio_ops = {
-@@ -67,11 +434,87 @@ static const MemoryRegionOps gpio_ops = {
+@@ -67,11 +441,87 @@ static const MemoryRegionOps gpio_ops = {
      .endianness = DEVICE_LITTLE_ENDIAN,
  };
  
@@ -10452,7 +10496,7 @@ index 5e25782..8bafcb1 100644
          return s->iomux_regs[pin];
      }
      return 0;
-@@ -81,13 +524,16 @@ static void esp32_iomux_write(void *opaque, hwaddr addr,
+@@ -81,13 +531,16 @@ static void esp32_iomux_write(void *opaque, hwaddr addr,
                                uint64_t value, unsigned int size)
  {
      Esp32GpioState *s = ESP32_GPIO(opaque);
@@ -10473,7 +10517,7 @@ index 5e25782..8bafcb1 100644
          }
      }
  }
-@@ -100,6 +546,25 @@ static const MemoryRegionOps iomux_ops = {
+@@ -100,6 +553,25 @@ static const MemoryRegionOps iomux_ops = {
  
  static void esp32_gpio_reset_hold(Object *obj, ResetType type)
  {
@@ -10499,7 +10543,7 @@ index 5e25782..8bafcb1 100644
  }
  
  static void esp32_gpio_realize(DeviceState *dev, Error **errp)
-@@ -123,7 +588,22 @@ static void esp32_gpio_init(Object *obj)
+@@ -123,7 +595,22 @@ static void esp32_gpio_init(Object *obj)
                            TYPE_ESP32_GPIO ".iomux", 0x200);
      sysbus_init_mmio(sbd, &s->iomux);
  
@@ -10523,10 +10567,18 @@ index 5e25782..8bafcb1 100644
  
  static Property esp32_gpio_properties[] = {
 diff --git a/hw/gpio/stm32l4x5_gpio.c b/hw/gpio/stm32l4x5_gpio.c
-index 30d8d6c..e10140f 100644
+index 30d8d6c..e7e519f 100644
 --- a/hw/gpio/stm32l4x5_gpio.c
 +++ b/hw/gpio/stm32l4x5_gpio.c
-@@ -48,17 +48,23 @@ static void update_gpio_idr(Stm32l4x5GpioState *s);
+@@ -18,6 +18,7 @@
+ 
+ #include "qemu/osdep.h"
+ #include "qemu/log.h"
++#include "hw/sensor/onewire.h"
+ #include "hw/gpio/stm32l4x5_gpio.h"
+ #include "hw/irq.h"
+ #include "hw/clock.h"
+@@ -48,17 +49,23 @@ static void update_gpio_idr(Stm32l4x5GpioState *s);
  
  static bool is_pull_up(Stm32l4x5GpioState *s, unsigned pin)
  {
@@ -10553,7 +10605,7 @@ index 30d8d6c..e10140f 100644
  }
  
  static bool is_open_drain(Stm32l4x5GpioState *s, unsigned pin)
-@@ -86,11 +92,25 @@ static void stm32l4x5_gpio_reset_hold(Object *obj, ResetType type)
+@@ -86,11 +93,32 @@ static void stm32l4x5_gpio_reset_hold(Object *obj, ResetType type)
      s->afrh = 0x00000000;
      s->ascr = 0x00000000;
  
@@ -10578,10 +10630,36 @@ index 30d8d6c..e10140f 100644
 +    return s->pads_off && (s->disconnected_pins & ~(s->hold_up | s->hold_down) & (1 << pin));
 +}
 +
++/* Whether a 1-Wire line is on the pin: what it is at from outside is kept
++ * whatever the pin is, for when the firmware lets it go. */
++static bool wired(Stm32l4x5GpioState *s, unsigned pin)
++{
++    return onewire_any && s->name && onewire_on(16 * (s->name[0] - 'A') + pin);
++}
++
  static void stm32l4x5_gpio_set(void *opaque, int line, int level)
  {
      Stm32l4x5GpioState *s = opaque;
-@@ -191,6 +211,9 @@ static void update_gpio_idr(Stm32l4x5GpioState *s)
+@@ -99,7 +127,7 @@ static void stm32l4x5_gpio_set(void *opaque, int line, int level)
+      * except if level is 0 and the output is open-drain.
+      * This way there will be no short-circuit prone situations.
+      */
+-    if (is_output(s, line) && !(is_open_drain(s, line) && (level == 0))) {
++    if (!wired(s, line) && is_output(s, line) && !(is_open_drain(s, line) && (level == 0))) {
+         qemu_log_mask(LOG_GUEST_ERROR, "Line %d can't be driven externally\n",
+                       line);
+         return;
+@@ -137,6 +165,9 @@ static void update_gpio_idr(Stm32l4x5GpioState *s)
+                 /* open-drain ODR 1 with pin connected low */
+                 new_idr_mask |= (1 << i);
+                 new_idr &= ~(1 << i);
++            /* open-drain ODR 1 with pin connected high */
++            } else if (!(s->disconnected_pins & (1 << i))) {
++                new_idr_mask |= (1 << i);
+             /* open-drain ODR 1 with unactive pin */
+             } else if (is_pull_up(s, i)) {
+                 new_idr_mask |= (1 << i);
+@@ -191,8 +222,19 @@ static void update_gpio_idr(Stm32l4x5GpioState *s)
              } else if (new_pin_state < old_pin_state) {
                  qemu_irq_lower(s->pin[i]);
              }
@@ -10590,8 +10668,37 @@ index 30d8d6c..e10140f 100644
 +            }
          }
      }
++    if (onewire_any && s->name) {
++        uint32_t low = 0;
++
++        for (int i = 0; i < GPIO_NUM_PINS; i++) {
++            low |= is_output(s, i) && !(s->odr & (1 << i)) ? 1 << i : 0;
++        }
++        onewire_pulled(16 * (s->name[0] - 'A'), GPIO_NUM_PINS, low);
++    }
  }
-@@ -408,6 +431,7 @@ static void stm32l4x5_gpio_init(Object *obj)
+ 
+ /*
+@@ -205,7 +247,7 @@ static uint32_t get_gpio_pinmask_to_disconnect(Stm32l4x5GpioState *s)
+     uint32_t pins_to_disconnect = 0;
+     for (int i = 0; i < GPIO_NUM_PINS; i++) {
+         /* for each connected pin in output mode */
+-        if (!(s->disconnected_pins & (1 << i)) && is_output(s, i)) {
++        if (!(s->disconnected_pins & (1 << i)) && is_output(s, i) && !wired(s, i)) {
+             /* if either push-pull or high level */
+             if (is_push_pull(s, i) || s->pins_connected_high & (1 << i)) {
+                 pins_to_disconnect |= (1 << i);
+@@ -357,6 +399,9 @@ static uint64_t stm32l4x5_gpio_read(void *opaque, hwaddr addr,
+     case GPIO_PUPDR:
+         return s->pupdr;
+     case GPIO_IDR:
++        if (onewire_any) {
++            onewire_look();
++        }
+         return s->idr;
+     case GPIO_ODR:
+         return s->odr;
+@@ -408,6 +453,7 @@ static void stm32l4x5_gpio_init(Object *obj)
      qdev_init_gpio_in(DEVICE(obj), stm32l4x5_gpio_set, GPIO_NUM_PINS);
  
      s->clk = qdev_init_clock_in(DEVICE(s), "clk", NULL, s, 0);
@@ -41040,6 +41147,698 @@ index 7869ee5..0566fa3 100644
  }
  
  static void esp32p4_machine_class_init(ObjectClass *oc, void *data)
+diff --git a/hw/sensor/meson.build b/hw/sensor/meson.build
+index 420fdc3..d7a73b9 100644
+--- a/hw/sensor/meson.build
++++ b/hw/sensor/meson.build
+@@ -2,6 +2,11 @@ system_ss.add(when: 'CONFIG_TMP105', if_true: files('tmp105.c'))
+ system_ss.add(when: 'CONFIG_TMP421', if_true: files('tmp421.c'))
+ system_ss.add(when: 'CONFIG_DPS310', if_true: files('dps310.c'))
+ system_ss.add(when: 'CONFIG_EMC141X', if_true: files('emc141x.c'))
++system_ss.add(when: 'CONFIG_XTENSA_ESP32', if_true: files('onewire.c'))
++system_ss.add(when: 'CONFIG_XTENSA_ESP32S3', if_true: files('onewire.c'))
++system_ss.add(when: 'CONFIG_RISCV_ESP32C3', if_true: files('onewire.c'))
++system_ss.add(when: 'CONFIG_STM32L4X5_SOC', if_true: files('onewire.c'))
++system_ss.add(when: 'CONFIG_AVR_ATMEGA_MCU', if_true: files('onewire.c'))
+ system_ss.add(when: 'CONFIG_ADM1266', if_true: files('adm1266.c'))
+ system_ss.add(when: 'CONFIG_ADM1272', if_true: files('adm1272.c'))
+ system_ss.add(when: 'CONFIG_MAX34451', if_true: files('max34451.c'))
+diff --git a/hw/sensor/onewire.c b/hw/sensor/onewire.c
+new file mode 100644
+index 0000000..97e3209
+--- /dev/null
++++ b/hw/sensor/onewire.c
+@@ -0,0 +1,670 @@
++/*
++ * onewire.c -- thermometers on a 1-Wire line of a board's, for hull: Maxim's
++ * DS18B20, DS1822 and DS18S20, as their datasheets have them, on a pin of an
++ * ESP's, an STM32L4x5's or an ATmega's, pulled up as the line has to be.
++ *
++ *     -device onewire-parts,id=onewire,parts=NAME=TYPE:PIN:SERIAL[,,NAME=...]
++ *
++ * PIN is 4 or PB12, SERIAL the 48 bits of a part's number in hexadecimal. Each
++ * is a child of the device by its NAME, its `temperature` in thousandths of a
++ * degree, its `plugged` whether it is on the line, and its `rom` the whole
++ * number, as Linux writes one: 28-0123456789ab.
++ *
++ * The firmware makes each slot itself, and a part answers within microseconds:
++ * what a part does is dated by when it was due and not by when a timer's turn
++ * came, and a pin about to be read has it all done first. So a busy host does
++ * not make a part late, though it may the firmware: (icount N) mends that.
++ *
++ *   - 400 us low is a reset, and under 470 one the log tells of: a master owes
++ *     480, which parts are seldom so strict about. 30 us after it each part pulls the line for 120.
++ *   - A slot begins as the line falls. A part that reads takes what the line is
++ *     30 us on, one that sends a 0 holds it for 30.
++ *   - Measured is the temperature as the conversion ends, 94 to 750 ms after it
++ *     was asked for, until when the line reads 0. Before the first it is 85.
++ *
++ * Not modelled: supply from the line itself (a part here always has its own),
++ * overdrive, which these do not have, and the EEPROM's wear.
++ *
++ * This code is licensed under the GPL version 2 or later, as QEMU's is.
++ */
++
++#include "qemu/osdep.h"
++#include <math.h>
++#include "qemu/cutils.h"
++#include "qemu/log.h"
++#include "qemu/module.h"
++#include "qemu/timer.h"
++#include "qapi/error.h"
++#include "qapi/visitor.h"
++#include "hw/gpio/esp32_gpio.h"
++#include "hw/irq.h"
++#include "hw/qdev-properties.h"
++#include "hw/sensor/onewire.h"
++
++#define US 1000
++#define RESET_NS    (400 * US)
++#define RESET_LEAST (470 * US)  /* and what the master owes, 480, near enough */
++#define PRESENT_NS  (30 * US)   /* from the line's rise to the part's pulse */
++#define PULSE_NS    (120 * US)
++#define SAMPLE_NS   (30 * US)   /* into a slot */
++#define HOLD_NS     (30 * US)
++#define LINES_MOST  8
++#define PARTS_MOST  8
++
++#define TYPE_ONEWIRE_PART "onewire-part"
++OBJECT_DECLARE_SIMPLE_TYPE(OneWirePart, ONEWIRE_PART)
++#define TYPE_ONEWIRE_PARTS "onewire-parts"
++OBJECT_DECLARE_SIMPLE_TYPE(OneWireParts, ONEWIRE_PARTS)
++
++/* What a part takes the next slot for. */
++typedef enum Want {
++    NOTHING,            /* a reset alone */
++    ROM_COMMAND,
++    ROM_MATCH,          /* 64 bits, as its own or it is out */
++    ROM_SEARCH,         /* by threes: its bit, the bit's opposite, the master's choice */
++    COMMAND,
++    SCRATCH,            /* written */
++    ANSWER,             /* `out`'s bits, then 1s */
++    BUSY,               /* 0 until `busy_until` */
++} Want;
++
++typedef struct Line Line;
++
++struct OneWirePart {
++    Object parent_obj;
++    Line *line;
++    uint8_t family;
++    uint8_t rom[8];
++    int64_t temperature;        /* the world's, in thousandths */
++    bool plugged;
++
++    uint8_t scratch[9], kept[3]; /* kept: TH, TL and the configuration in EEPROM */
++    bool converting, alarm;
++    int64_t busy_until;
++
++    Want want;
++    unsigned bit;               /* of what is wanted */
++    uint8_t in;
++    uint8_t out[9];
++    unsigned out_bits;
++
++    bool holds;                 /* pulls the line */
++    enum { NO_PULSE, PULSE_DUE, PULSE_ON } presence;
++    int64_t due;                /* when `holds` is to change, or INT64_MAX */
++    int64_t fell;
++};
++
++struct Line {
++    unsigned pin;
++    bool chip_low, high;
++    qemu_irq to_pin;
++    OneWirePart *part[PARTS_MOST];
++    unsigned parts;
++};
++
++struct OneWireParts {
++    DeviceState parent_obj;
++    char *parts;
++};
++
++bool onewire_any;
++static Line lines[LINES_MOST];
++static unsigned line_count;
++static QEMUTimer *timer;
++static bool settling;
++
++static int64_t now_ns(void)
++{
++    return qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
++}
++
++/* --- the thermometer --------------------------------------------------------- */
++
++static uint8_t crc8(const uint8_t *bytes, unsigned length)
++{
++    uint8_t crc = 0;
++
++    for (unsigned i = 0; i < 8 * length; i++) {
++        bool bit = ((bytes[i / 8] >> (i % 8)) ^ crc) & 1;
++
++        crc = crc >> 1 ^ (bit ? 0x8c : 0);
++    }
++    return crc;
++}
++
++static bool is_s20(const OneWirePart *p)
++{
++    return p->family == 0x10;
++}
++
++static void power_on(OneWirePart *p)
++{
++    static const uint8_t b20[8] = { 0x50, 0x05, 0, 0, 0, 0xff, 0x0c, 0x10 };
++    static const uint8_t s20[8] = { 0xaa, 0x00, 0, 0, 0xff, 0xff, 0x0c, 0x10 };
++
++    memcpy(p->scratch, is_s20(p) ? s20 : b20, 8);
++    memcpy(p->scratch + 2, p->kept, is_s20(p) ? 2 : 3);
++    p->want = NOTHING;
++    p->converting = p->alarm = p->holds = false;
++    p->presence = NO_PULSE;
++    p->due = INT64_MAX;
++    p->busy_until = 0;
++}
++
++/* The conversion over by `at`, if it is. */
++static void convert_look(OneWirePart *p, int64_t at)
++{
++    int raw, whole;
++
++    if (!p->converting || at < p->busy_until) {
++        return;
++    }
++    p->converting = false;
++    raw = (int)floor(p->temperature * 16 / 1000.0 + 0.5);
++    if (is_s20(p)) {
++        /* Half degrees, and what the counter had left, by which
++         * T = WHOLE - 0.25 + (16 - REMAIN) / 16. */
++        whole = (raw + 4) >> 4;
++        p->scratch[6] = 12 + 16 * whole - raw;
++        raw = 2 * whole + (raw - 16 * whole >= 4);
++        whole = raw >> 1;
++    } else {
++        raw &= ~((1 << (3 - ((p->scratch[4] >> 5) & 3))) - 1);
++        p->scratch[6] = 0x10 - (raw & 0xf);
++        whole = raw >> 4;
++    }
++    stw_le_p(p->scratch, raw);
++    p->alarm = whole >= (int8_t)p->scratch[2] || whole <= (int8_t)p->scratch[3];
++}
++
++static void answer(OneWirePart *p, const uint8_t *bytes, unsigned length)
++{
++    if (length > 0) {
++        memcpy(p->out, bytes, length);
++    }
++    p->out_bits = 8 * length;
++    p->want = ANSWER;
++}
++
++static void rom_command(OneWirePart *p, uint8_t command)
++{
++    switch (command) {
++    case 0x33:
++        answer(p, p->rom, 8);
++        break;
++    case 0x55:
++        p->want = ROM_MATCH;
++        break;
++    case 0xcc:
++        p->want = COMMAND;
++        break;
++    case 0xec:
++        p->want = p->alarm ? ROM_SEARCH : NOTHING;
++        break;
++    case 0xf0:
++        p->want = ROM_SEARCH;
++        break;
++    default:
++        qemu_log_mask(LOG_GUEST_ERROR, "onewire: %02x is no command for a part's number\n", command);
++        p->want = NOTHING;
++    }
++}
++
++static void function_command(OneWirePart *p, uint8_t command, int64_t at)
++{
++    switch (command) {
++    case 0x44:
++        p->converting = true;
++        p->busy_until = at + (is_s20(p) ? 750000LL * US : (750000LL * US) >> (3 - ((p->scratch[4] >> 5) & 3)));
++        p->want = BUSY;
++        break;
++    case 0x4e:
++        p->want = SCRATCH;
++        break;
++    case 0xbe:
++        p->scratch[8] = crc8(p->scratch, 8);
++        answer(p, p->scratch, 9);
++        break;
++    case 0x48:
++        memcpy(p->kept, p->scratch + 2, 3);
++        if (!p->converting) {
++            p->busy_until = at + 10000LL * US;
++        }
++        p->want = BUSY;
++        break;
++    case 0xb8:
++        memcpy(p->scratch + 2, p->kept, is_s20(p) ? 2 : 3);
++        answer(p, NULL, 0);
++        break;
++    case 0xb4:                  /* its supply: 1, its own */
++        answer(p, NULL, 0);
++        break;
++    default:
++        qemu_log_mask(LOG_GUEST_ERROR, "onewire: %02x is no command of a thermometer\n", command);
++        p->want = NOTHING;
++    }
++}
++
++/* --- a part and its line ------------------------------------------------------ */
++
++/* What a part puts on the line in a slot begun now. */
++static bool sends(OneWirePart *p, int64_t at)
++{
++    switch (p->want) {
++    case ROM_SEARCH:
++        if (p->bit % 3 == 2) {
++            return true;
++        }
++        return ((p->rom[p->bit / 24] >> (p->bit / 3 % 8)) & 1) ^ (p->bit % 3);
++    case ANSWER:
++        return p->bit >= p->out_bits || ((p->out[p->bit / 8] >> (p->bit % 8)) & 1);
++    case BUSY:
++        return at >= p->busy_until;
++    default:
++        return true;
++    }
++}
++
++/* A slot is over, `bit` what the master had in it. */
++static void slot(OneWirePart *p, bool bit, int64_t at)
++{
++    Want was = p->want;
++    unsigned n = p->bit++;
++
++    switch (p->want) {
++    case ROM_COMMAND:
++    case COMMAND:
++    case SCRATCH:
++        p->in = p->in >> 1 | bit << 7;
++        if (p->bit % 8 != 0) {
++            return;
++        }
++        if (was == ROM_COMMAND) {
++            rom_command(p, p->in);
++        } else if (was == COMMAND) {
++            function_command(p, p->in, at);
++        } else {
++            p->scratch[2 + n / 8] = n / 8 == 2 ? (p->in & 0x60) | 0x1f : p->in;
++            if (n / 8 == (is_s20(p) ? 1 : 2)) {
++                p->want = NOTHING;
++            }
++            return;
++        }
++        p->bit = 0;
++        return;
++    case ROM_MATCH:
++        if (bit != ((p->rom[n / 8] >> (n % 8)) & 1)) {
++            p->want = NOTHING;
++        } else if (n == 63) {
++            p->want = COMMAND;
++            p->bit = 0;
++        }
++        return;
++    case ROM_SEARCH:
++        if (n % 3 == 2 && bit != ((p->rom[n / 24] >> (n / 3 % 8)) & 1)) {
++            p->want = NOTHING;
++        } else if (n == 191) {
++            p->want = COMMAND;
++            p->bit = 0;
++        }
++        return;
++    case ANSWER:
++        /* A number told, a command may follow. */
++        if (p->out_bits == 64 && p->bit == 64) {
++            p->want = COMMAND;
++            p->bit = 0;
++        }
++        return;
++    default:
++        return;
++    }
++}
++
++static void part_edge(OneWirePart *p, bool high, int64_t at)
++{
++    int64_t low = at - p->fell;
++
++    convert_look(p, at);
++    if (!high) {
++        p->fell = at;
++        if (p->presence == NO_PULSE && !sends(p, at)) {
++            p->holds = true;
++            p->due = at + HOLD_NS;
++        }
++        return;
++    }
++    if (low >= RESET_NS) {
++        if (low < RESET_LEAST) {
++            qemu_log_mask(LOG_GUEST_ERROR, "onewire: a reset of %d us, where 480 are due\n", (int)(low / US));
++        }
++        p->want = ROM_COMMAND;
++        p->bit = 0;
++        p->presence = PULSE_DUE;
++        p->due = at + PRESENT_NS;
++    } else if (p->presence != NO_PULSE) {
++        if (p->presence == PULSE_ON) {
++            p->presence = NO_PULSE;     /* its own, or another's as long */
++        }
++    } else if (p->want != NOTHING) {
++        slot(p, low < SAMPLE_NS, at);
++    }
++}
++
++/* A part's moment: the presence pulse begun or over, or a 0 held long enough. */
++static void part_due(OneWirePart *p, int64_t at)
++{
++    p->due = INT64_MAX;
++    if (p->presence == PULSE_DUE) {
++        p->presence = PULSE_ON;
++        p->holds = true;
++        p->due = at + PULSE_NS;
++    } else {
++        p->holds = false;
++    }
++}
++
++/* The line as its chip and parts have it at `at`, told to each of them. */
++static void line_is(Line *l, int64_t at)
++{
++    for (;;) {
++        bool high = !l->chip_low;
++
++        for (unsigned i = 0; i < l->parts; i++) {
++            high = high && !l->part[i]->holds;
++        }
++        if (high == l->high) {
++            return;
++        }
++        l->high = high;
++        for (unsigned i = 0; i < l->parts; i++) {
++            if (l->part[i]->plugged) {
++                part_edge(l->part[i], high, at);
++            }
++        }
++        qemu_set_irq(l->to_pin, high);
++    }
++}
++
++/* All that was due by `now` done, each at its time, and the timer set for what
++ * is next. */
++static void settle(int64_t now)
++{
++    int64_t next;
++
++    if (settling) {
++        return;         /* asked by the pin it is telling */
++    }
++    settling = true;
++    for (;;) {
++        Line *l = NULL;
++        OneWirePart *p = NULL;
++
++        next = INT64_MAX;
++        for (unsigned i = 0; i < line_count; i++) {
++            for (unsigned j = 0; j < lines[i].parts; j++) {
++                if (lines[i].part[j]->due < next) {
++                    l = &lines[i];
++                    p = l->part[j];
++                    next = p->due;
++                }
++            }
++        }
++        if (next > now) {
++            break;
++        }
++        part_due(p, next);
++        line_is(l, next);
++    }
++    settling = false;
++    if (next == INT64_MAX) {
++        timer_del(timer);
++    } else {
++        timer_mod(timer, next);
++    }
++}
++
++static void timer_due(void *opaque)
++{
++    settle(now_ns());
++}
++
++void onewire_look(void)
++{
++    settle(now_ns());
++}
++
++void onewire_pulled(unsigned first, unsigned count, uint64_t low)
++{
++    int64_t now = now_ns();
++
++    for (unsigned i = 0; i < line_count; i++) {
++        Line *l = &lines[i];
++        bool is;
++
++        if (l->pin < first || l->pin >= first + count) {
++            continue;
++        }
++        is = (low >> (l->pin - first)) & 1;
++        if (is != l->chip_low) {
++            settle(now);
++            l->chip_low = is;
++            line_is(l, now);
++            settle(now);
++        }
++    }
++}
++
++bool onewire_on(unsigned pin)
++{
++    for (unsigned i = 0; i < line_count; i++) {
++        if (lines[i].pin == pin) {
++            return true;
++        }
++    }
++    return false;
++}
++
++/* --- as QEMU has them --------------------------------------------------------- */
++
++static void part_get_temperature(Object *obj, Visitor *v, const char *name, void *opaque, Error **errp)
++{
++    visit_type_int(v, name, &ONEWIRE_PART(obj)->temperature, errp);
++}
++
++static void part_set_temperature(Object *obj, Visitor *v, const char *name, void *opaque, Error **errp)
++{
++    OneWirePart *p = ONEWIRE_PART(obj);
++    int64_t value;
++
++    if (!visit_type_int(v, name, &value, errp)) {
++        return;
++    }
++    if (value < -55000 || value > 125000) {
++        error_setg(errp, "a thermometer of this kind measures -55000 to 125000");
++        return;
++    }
++    convert_look(p, now_ns());
++    p->temperature = value;
++}
++
++static bool part_get_plugged(Object *obj, Error **errp)
++{
++    return ONEWIRE_PART(obj)->plugged;
++}
++
++static void part_set_plugged(Object *obj, bool value, Error **errp)
++{
++    OneWirePart *p = ONEWIRE_PART(obj);
++
++    if (value == p->plugged) {
++        return;
++    }
++    p->plugged = value;
++    power_on(p);
++    if (p->line) {
++        line_is(p->line, now_ns());
++    }
++}
++
++static char *part_get_rom(Object *obj, Error **errp)
++{
++    const uint8_t *rom = ONEWIRE_PART(obj)->rom;
++
++    return g_strdup_printf("%02x-%02x%02x%02x%02x%02x%02x", rom[0], rom[6], rom[5], rom[4], rom[3], rom[2], rom[1]);
++}
++
++static void part_init(Object *obj)
++{
++    OneWirePart *p = ONEWIRE_PART(obj);
++
++    p->temperature = 21000;
++    p->plugged = true;
++    p->due = INT64_MAX;
++}
++
++static void part_class_init(ObjectClass *class, void *data)
++{
++    object_class_property_add(class, "temperature", "int", part_get_temperature, part_set_temperature, NULL, NULL);
++    object_class_property_add_bool(class, "plugged", part_get_plugged, part_set_plugged);
++    object_class_property_add_str(class, "rom", part_get_rom, NULL);
++}
++
++typedef struct PinSearch {
++    char port;          /* 0 for an ESP's pin */
++    unsigned number;
++    unsigned pin;
++    qemu_irq found;
++} PinSearch;
++
++static int find_pin(Object *obj, void *opaque)
++{
++    PinSearch *search = opaque;
++
++    if (search->found != NULL) {
++        return 1;
++    }
++    if (search->port == 0 && (object_dynamic_cast(obj, TYPE_ESP32_GPIO) || object_dynamic_cast(obj, "esp8266.soc"))) {
++        const bool old = object_dynamic_cast(obj, "esp8266.soc") != NULL;
++        const unsigned pins = old ? 16 : ESP32_GPIO(obj)->pins;
++
++        if (search->number < pins) {
++            search->pin = search->number;
++            search->found = qdev_get_gpio_in_named(DEVICE(obj), old ? "pin" : "in", search->number);
++        }
++    } else if (search->port != 0 && object_dynamic_cast(obj, "stm32l4x5-gpio")) {
++        g_autofree char *name = object_property_get_str(obj, "name", NULL);
++
++        if (name && name[0] == search->port && search->number < 16) {
++            search->pin = 16 * (search->port - 'A') + search->number;
++            search->found = qdev_get_gpio_in(DEVICE(obj), search->number);
++        }
++    } else if (search->port != 0 && object_dynamic_cast(obj, "atmega-parts") && search->number < 8 &&
++               strchr(object_property_get_bool(obj, "mega", NULL) ? "ABCDEFGHJKL" : "BCD", search->port)) {
++        search->pin = 8 * (search->port - 'A') + search->number;
++        search->found = qdev_get_gpio_in_named(DEVICE(obj), "pin", search->pin);
++    }
++    return search->found != NULL;
++}
++
++static Line *line_on(const char *pin, Error **errp)
++{
++    PinSearch search = { .port = pin[0] == 'P' ? pin[1] : 0 };
++    Line *l;
++
++    if (qemu_strtoui(pin[0] == 'P' && pin[1] ? pin + 2 : pin, NULL, 10, &search.number) == 0) {
++        object_child_foreach_recursive(object_get_root(), find_pin, &search);
++    }
++    if (search.found == NULL) {
++        error_setg(errp, "this machine has no pin %s to put a 1-Wire line on", pin);
++        return NULL;
++    }
++    for (unsigned i = 0; i < line_count; i++) {
++        if (lines[i].pin == search.pin) {
++            return &lines[i];
++        }
++    }
++    if (line_count == LINES_MOST) {
++        error_setg(errp, "%d 1-Wire lines at most", LINES_MOST);
++        return NULL;
++    }
++    l = &lines[line_count++];
++    l->pin = search.pin;
++    l->to_pin = search.found;
++    l->high = true;
++    return l;
++}
++
++static void parts_realize(DeviceState *dev, Error **errp)
++{
++    static const struct { const char *name; uint8_t family; } kinds[] = {
++        {"ds18b20", 0x28}, {"ds1822", 0x22}, {"ds18s20", 0x10},
++    };
++    OneWireParts *s = ONEWIRE_PARTS(dev);
++    g_auto(GStrv) parts = g_strsplit(s->parts ? s->parts : "", ",", -1);
++
++    timer = timer_new_ns(QEMU_CLOCK_VIRTUAL, timer_due, NULL);
++    for (char **part = parts; *part; part++) {
++        g_auto(GStrv) words = g_strsplit_set(*part, "=:", -1);
++        uint64_t serial;
++        uint8_t family = 0;
++        OneWirePart *p;
++        Line *l;
++
++        for (unsigned i = 0; g_strv_length(words) == 4 && i < ARRAY_SIZE(kinds); i++) {
++            family = strcmp(words[1], kinds[i].name) == 0 ? kinds[i].family : family;
++        }
++        if (family == 0 || qemu_strtou64(words[3], NULL, 16, &serial) < 0 || serial >> 48) {
++            error_setg(errp, "a part is NAME=TYPE:PIN:SERIAL, TYPE ds18b20, ds1822 or ds18s20, and this is %s", *part);
++            return;
++        }
++        if ((l = line_on(words[2], errp)) == NULL) {
++            return;
++        }
++        if (l->parts == PARTS_MOST) {
++            error_setg(errp, "%d parts on a 1-Wire line at most", PARTS_MOST);
++            return;
++        }
++        p = ONEWIRE_PART(object_new(TYPE_ONEWIRE_PART));
++        p->family = p->rom[0] = family;
++        for (unsigned i = 0; i < 6; i++) {
++            p->rom[1 + i] = serial >> (8 * i);
++        }
++        p->rom[7] = crc8(p->rom, 7);
++        p->kept[0] = 0x4b;
++        p->kept[1] = 0x46;
++        p->kept[2] = 0x7f;
++        power_on(p);
++        p->line = l;
++        l->part[l->parts++] = p;
++        object_property_add_child(OBJECT(dev), words[0], OBJECT(p));
++        object_unref(OBJECT(p));
++    }
++    onewire_any = line_count > 0;
++    for (unsigned i = 0; i < line_count; i++) {
++        qemu_set_irq(lines[i].to_pin, 1);
++    }
++}
++
++static const Property parts_properties[] = {
++    DEFINE_PROP_STRING("parts", OneWireParts, parts),
++    DEFINE_PROP_END_OF_LIST(),
++};
++
++static void parts_class_init(ObjectClass *class, void *data)
++{
++    DeviceClass *dc = DEVICE_CLASS(class);
++
++    dc->realize = parts_realize;
++    dc->desc = "thermometers on a board's 1-Wire lines";
++    dc->hotpluggable = false;
++    device_class_set_props(dc, parts_properties);
++}
++
++static const TypeInfo onewire_types[] = {
++    { .name = TYPE_ONEWIRE_PART, .parent = TYPE_OBJECT, .instance_size = sizeof(OneWirePart),
++      .instance_init = part_init, .class_init = part_class_init },
++    { .name = TYPE_ONEWIRE_PARTS, .parent = TYPE_DEVICE, .instance_size = sizeof(OneWireParts),
++      .class_init = parts_class_init },
++};
++
++DEFINE_TYPES(onewire_types)
 diff --git a/hw/ssi/esp32_spi.c b/hw/ssi/esp32_spi.c
 index 65ca666..2138ce9 100644
 --- a/hw/ssi/esp32_spi.c
@@ -43543,10 +44342,10 @@ index 97ddd1e..7cca9b2 100644
  static void esp32s3_clock_class_init(ObjectClass *klass, void *data)
 diff --git a/hw/xtensa/esp8266.c b/hw/xtensa/esp8266.c
 new file mode 100644
-index 0000000..f64ac66
+index 0000000..cbebcb4
 --- /dev/null
 +++ b/hw/xtensa/esp8266.c
-@@ -0,0 +1,1679 @@
+@@ -0,0 +1,1699 @@
 +/*
 + * esp8266.c -- the ESP8266: one lx106 CPU, 96 kB of data RAM, 64 kB for code,
 + * its SPI flash seen a megabyte at a time through the cache, two UARTs, the
@@ -43570,6 +44369,7 @@ index 0000000..f64ac66
 + */
 +
 +#include "qemu/osdep.h"
++#include "hw/sensor/onewire.h"
 +#include "hw/core/esp_slow_clock.h"
 +#include "qapi/error.h"
 +#include "qemu/error-report.h"
@@ -44406,6 +45206,20 @@ index 0000000..f64ac66
 +    }
 +    wire_changed(s);
 +    pins_changed(s, was);
++    if (onewire_any) {
++        onewire_pulled(0, 16, s->enable & ~s->out);
++    }
++}
++
++/* A line on a pin, at a level from outside. */
++static void pin_line(void *opaque, int pin, int level)
++{
++    Esp8266Soc *s = opaque;
++    uint32_t was = pins_read(s);
++
++    s->driven |= 1u << pin;
++    s->level = deposit32(s->level, pin, 1, level != 0);
++    pins_changed(s, was);
 +}
 +
 +static uint32_t pins_register(Esp8266Soc *s, unsigned addr)
@@ -44413,7 +45227,11 @@ index 0000000..f64ac66
 +    switch (addr) {
 +    case 0x00: return s->out;
 +    case 0x0c: return s->enable;
-+    case 0x18: return pins_read(s) | s->strap << 16;
++    case 0x18:
++        if (onewire_any) {
++            onewire_look();
++        }
++        return pins_read(s) | s->strap << 16;
 +    case 0x1c: return s->status;
 +    case 0x28 ... 0x64: return s->pins[(addr - 0x28) / 4];
 +    /* The RTC's clock measured against the crystal's, as libphy's
@@ -45123,6 +45941,7 @@ index 0000000..f64ac66
 +    s->clock = clock_new(obj, "cpu-clk");
 +    clock_set_hz(s->clock, 52000000);
 +    s->bus = ssi_create_bus(DEVICE(obj), "spi");
++    qdev_init_gpio_in_named(DEVICE(obj), pin_line, "pin", 16);
 +    qdev_init_gpio_out_named(DEVICE(obj), &s->select, SSI_GPIO_CS, 1);
 +    for (int i = 0; i < 2; i++) {
 +        s->uart[i].soc = s;
@@ -47868,6 +48687,35 @@ index f5b94b4..379e09f 100644
  } ESP32C6ClockState;
  
  typedef struct ESP32C6ClockClass {
+diff --git a/include/hw/sensor/onewire.h b/include/hw/sensor/onewire.h
+new file mode 100644
+index 0000000..96522a6
+--- /dev/null
++++ b/include/hw/sensor/onewire.h
+@@ -0,0 +1,23 @@
++/*
++ * onewire.h -- what a chip's GPIO tells the 1-Wire lines on its pins
++ * (hw/sensor/onewire.c). Pins count on from port to port: an ESP's by their
++ * numbers, an STM32's 16 to a port, an ATmega's 8, PA0 being 0.
++ *
++ * This code is licensed under the GPL version 2 or later, as QEMU's is.
++ */
++#ifndef HW_SENSOR_ONEWIRE_H
++#define HW_SENSOR_ONEWIRE_H
++
++/* Whether there are any; nothing else here need be called where not. */
++extern bool onewire_any;
++
++/* `count` pins from `first` on, those the chip pulls low now set in `low`. */
++void onewire_pulled(unsigned first, unsigned count, uint64_t low);
++
++/* A pin's level is about to be read: what the lines did until now is done. */
++void onewire_look(void);
++
++/* Whether a line is on the pin, which then is driven from outside always. */
++bool onewire_on(unsigned pin);
++
++#endif
 diff --git a/include/hw/ssi/esp32_spi.h b/include/hw/ssi/esp32_spi.h
 index ead97f8..611aaec 100644
 --- a/include/hw/ssi/esp32_spi.h

@@ -141,6 +141,15 @@ typedef struct i2c_part {
 	int                    spi;
 } i2c_part;
 
+/* A thermometer on a 1-Wire line of a board's. */
+#define ONEWIRE_MAX 16u
+typedef struct onewire_part {
+	char name[32];
+	char type[8];
+	char pin[8];            /* as hw/sensor/onewire.c has them: 4, PB12 */
+	char address[16];       /* 28-0123456789ab */
+} onewire_part;
+
 /* The kinds: qemu's name for each, its usual address, and what can be set of
  * it, t a temperature, h a humidity, p a pressure, a and r a magnet's angle and
  * how fast it turns, m its strength, 0 to 3 a coil's frequency, or s, a
@@ -225,6 +234,8 @@ struct hull_machine {
 	int             wifi_given;
 	i2c_part        i2c[I2C_MAX];   /* what a board has on its bus */
 	unsigned        i2c_count;
+	onewire_part    onewire[ONEWIRE_MAX];   /* and on its 1-Wire lines */
+	unsigned        onewire_count;
 	long            power_cut;      /* (power_cut N): the flash operation the power goes in, or 0 */
 	char            flash_faults[1100];  /* (flash ...) and (nand ...), as the machine's flash-faults, or "" */
 	int             nand;           /* (nand ...): a W25N01GV on an ESP32's SPI2 */
@@ -1282,6 +1293,11 @@ static int prepare_state(hull_machine *m)
 	    esp_own_emulator(b, from, sizeof from) != 0) {
 		snprintf(m->why, sizeof m->why, "(i2c ...), (spi ...), (boot0 true), (hse N), (usb host), (slow_clock N), (efuse FILE), (power_cut N) and a board's (bluetooth ...) need hull's own build of Espressif's "
 		         "qemu: "
+		         "the hull-esp-qemu package, or `make esp-qemu-lora install-esp-qemu` in hull's source\n");
+		return -1;
+	}
+	if (m->onewire_count > 0u && esp_own_emulator(b, from, sizeof from) != 0) {
+		snprintf(m->why, sizeof m->why, "(onewire ...) needs hull's own build of qemu: "
 		         "the hull-esp-qemu package, or `make esp-qemu-lora install-esp-qemu` in hull's source\n");
 		return -1;
 	}
@@ -2484,6 +2500,89 @@ static const char *read_i2c(hull_machine *m, const hull_sexpr_doc *doc, const hu
 	return NULL;
 }
 
+/* The thermometers as onewire-parts takes them (hw/sensor/onewire.c). */
+static void onewire_device(const hull_machine *m, char *parts, size_t cap)
+{
+	size_t at = (size_t)snprintf(parts, cap, "onewire-parts,id=onewire,parts=");
+
+	for (unsigned i = 0u; i < m->onewire_count && at < cap; i++)
+		at += (size_t)snprintf(parts + at, cap - at, "%s%s=%s:%s:%s", i > 0u ? ",," : "", m->onewire[i].name,
+		                       m->onewire[i].type, m->onewire[i].pin, m->onewire[i].address + 3);
+}
+
+/* (tuning (pc (onewire (device ...)))): thermometers, each on a pin of the
+ * chip's with the line's pull-up, and a number of its own where the file gives
+ * none. An Uno's pins are by the board's numbers too. */
+static const char *read_onewire(hull_machine *m, const hull_sexpr_doc *doc, const hull_sexpr_form *pc)
+{
+	const board     *b = board_named(m->machine_type);
+	hull_sexpr_form  entry;
+	hull_sexpr_form  item;
+
+	if (!hull_access_find(doc, pc, "onewire", &entry))
+		return NULL;
+	if (!esp_wifi_chip(b) && !is_stm32l4(b) && !is_arduino(b))
+		return "(onewire ...) is of a board with an ESP32, C3, C6, S3 or ESP8266, an STM32L475 (b-l475e-iot01a) or "
+		       "an Arduino";
+	hull_sexpr_child(doc, &entry, &item);
+	while (hull_sexpr_next(doc, &item, &item)) {
+		char         *type = hull_access_value(doc, &item, "type");
+		char         *pin = hull_access_value(doc, &item, "pin");
+		char         *address = hull_access_value(doc, &item, "address");
+		char         *name = hull_access_value(doc, &item, "name");
+		onewire_part *part = &m->onewire[m->onewire_count];
+		const char   *called = name != NULL ? name : type;
+		const char   *family = type == NULL ? "" : strcmp(type, "ds18b20") == 0 ? "28" : strcmp(type, "ds1822") == 0 ? "22" : "10";
+		const char   *wrong = NULL;
+
+		if (m->onewire_count == ONEWIRE_MAX)
+			wrong = "there are too many parts on the 1-Wire lines: sixteen at most";
+		else if (type == NULL || pin == NULL)
+			wrong = "out of memory";
+		else if (strlen(called) >= sizeof part->name)
+			wrong = "a part's name is 31 letters at most";
+		else if (address != NULL && strncmp(address, family, 2u) != 0)
+			wrong = "a part's number begins with its family, 28 for a ds18b20, 22 for a ds1822 and 10 for a ds18s20";
+		if (wrong == NULL) {
+			const int           number = pin[0] != 'P';
+			const unsigned long n = strtoul(pin + (number ? 0 : 2), NULL, 10);
+
+			snprintf(part->name, sizeof part->name, "%s", called);
+			snprintf(part->type, sizeof part->type, "%s", type);
+			snprintf(part->pin, sizeof part->pin, "%s", pin);
+			if (address != NULL)
+				snprintf(part->address, sizeof part->address, "%s", address);
+			else
+				snprintf(part->address, sizeof part->address, "%s-48554c4c%04x", family, m->onewire_count + 1u);
+			if (is_arduino(b) && number && strncmp(b->name, "arduino-mega", 12u) != 0) {
+				/* D0 to D7, D8 to D13, A0 to A5 as 14 to 19. */
+				if (n > 19u)
+					wrong = "an Arduino's pins are 0 to 19, 14 to 19 its A0 to A5, or a port's as PD2";
+				snprintf(part->pin, sizeof part->pin, "P%c%lu", n < 8u ? 'D' : n < 14u ? 'B' : 'C',
+				         (n < 8u ? n : n < 14u ? n - 8u : n - 14u) % 8u);
+			} else if (!number && esp_wifi_chip(b)) {
+				wrong = "an ESP's pins are by their numbers: (pin 4)";
+			} else if (number && !esp_wifi_chip(b)) {
+				wrong = "this board's pins are by their ports: (pin PB4)";
+			}
+			for (unsigned i = 0u; i < m->onewire_count; i++) {
+				if (strcmp(m->onewire[i].name, part->name) == 0)
+					wrong = "two parts on the 1-Wire lines have one name: (name ...) tells them apart";
+				if (strcmp(m->onewire[i].address, part->address) == 0)
+					wrong = "two parts on the 1-Wire lines have one number, which no two are made with";
+			}
+			m->onewire_count++;
+		}
+		free(type);
+		free(pin);
+		free(address);
+		free(name);
+		if (wrong != NULL)
+			return wrong;
+	}
+	return NULL;
+}
+
 /* (tuning (pc (spi (device ...)))): a part on an STM32L475's SPI, its select a
  * pin. */
 static const char *read_spi(hull_machine *m, const hull_sexpr_doc *doc, const hull_sexpr_form *pc)
@@ -2915,7 +3014,7 @@ static const char *read_plan(hull_machine *m, const hull_sexpr_doc *doc,
 				free(pointer);
 			}
 			if ((wrong = read_firmware(m, doc, &pc)) != NULL || (wrong = read_i2c(m, doc, &pc)) != NULL ||
-			    (wrong = read_spi(m, doc, &pc)) != NULL)
+			    (wrong = read_spi(m, doc, &pc)) != NULL || (wrong = read_onewire(m, doc, &pc)) != NULL)
 				return wrong;
 		}
 	}
@@ -3292,6 +3391,7 @@ static void exec_board(const hull_machine *m, const board *b)
 	char  serial2[48];
 	char  boot_rom[4400];
 	char  parts[40u + I2C_MAX * 64u];
+	char  wires[40u + ONEWIRE_MAX * 64u];
 	char *argv[96];   /* more than every branch below can add together */
 	int   n = 0;
 	int   machine_at = 0;     /* argv's -machine value, which a radio adds to */
@@ -3532,6 +3632,11 @@ static void exec_board(const hull_machine *m, const board *b)
 			argv[n++] = "-dtb";
 			argv[n++] = m->dtb;
 		}
+	}
+	if (m->onewire_count > 0u) {
+		onewire_device(m, wires, sizeof wires);
+		argv[n++] = "-device";
+		argv[n++] = wires;
 	}
 	/* An STM32F100's or L475's parts on its buses. */
 	if ((is_stm32f1(b) || is_stm32l4(b)) && m->i2c_count > 0u) {
@@ -6572,12 +6677,13 @@ static hull_status finished_stream(hull_core *core, hull_machine *m, hull_stream
 	return said_stream(core, m, "", out, error);
 }
 
-/* A part's property, read by QMP as text into `said`. 1 where it was. */
-static int i2c_read(hull_machine *m, const i2c_part *part, const char *property, char *said, size_t cap)
+/* A part's property, read by QMP as text into `said`, the part `name` of the
+ * device `of`. 1 where it was. */
+static int part_read(hull_machine *m, const char *of, const char *name, const char *property, char *said, size_t cap)
 {
 	char command[256];
 	int  size = snprintf(command, sizeof command, "{\"execute\":\"qom-get\",\"arguments\":{\"path\":"
-	                     "\"/machine/peripheral/parts/%s\",\"property\":\"%s\"}}\n", part->name, property);
+	                     "\"/machine/peripheral/%s/%s\",\"property\":\"%s\"}}\n", of, name, property);
 	int  good;
 
 	/* The monitor's capabilities negotiated first, where nothing has yet:
@@ -6589,6 +6695,11 @@ static int i2c_read(hull_machine *m, const i2c_part *part, const char *property,
 	       monitor_answer_for(m, m->monitor_why, sizeof m->monitor_why, 5000L, said, cap) == 1;
 	pthread_mutex_unlock(&m->monitor_lock);
 	return good;
+}
+
+static int i2c_read(hull_machine *m, const i2c_part *part, const char *property, char *said, size_t cap)
+{
+	return part_read(m, "parts", part->name, property, said, cap);
 }
 
 /* What a sensor measures, in the unit a person gives it and the one qemu's
@@ -6637,6 +6748,56 @@ static void i2c_picture(const char *picture, char *said, size_t cap)
 		if (at < cap)
 			at += (size_t)snprintf(said + at, cap - at, "\n");
 	}
+}
+
+/* `onewire`: the thermometers, a line each; `onewire NAME`, what one is at;
+ * `onewire NAME temperature C`, `on` or `off`, its line's wire pulled. */
+static hull_status onewire_command(hull_machine *m, char *const *words, char *said, size_t cap, hull_error *error)
+{
+	const onewire_part *part = NULL;
+	char                command[256];
+	char                value[32];
+	size_t              at = 0u;
+	const char         *wrong;
+
+	if (m->onewire_count == 0u)
+		return fail(error, HULL_ERR_UNSUPPORTED, "this machine has nothing on a 1-Wire line: "
+		            "(tuning (pc (onewire (device (type ds18b20) (pin 4))))) puts a thermometer on a board's");
+	if (words[0] == NULL) {
+		for (unsigned i = 0u; i < m->onewire_count && at < cap; i++)
+			at += (size_t)snprintf(said + at, cap - at, "%s %s %s %s\n", m->onewire[i].name, m->onewire[i].type,
+			                       m->onewire[i].pin, m->onewire[i].address);
+		return HULL_OK;
+	}
+	for (unsigned i = 0u; i < m->onewire_count; i++)
+		if (strcmp(m->onewire[i].name, words[0]) == 0)
+			part = &m->onewire[i];
+	if (part == NULL)
+		return fail(error, HULL_ERR_RUNTIME, "no part of that name is on the board's 1-Wire lines: `onewire` lists them");
+	if (words[1] == NULL) {
+		if (!part_read(m, "onewire", part->name, "temperature", value, sizeof value))
+			return fail(error, HULL_ERR_RUNTIME, "the thermometer could not be read");
+		snprintf(said, cap, "temperature %.4f C\n", strtod(value, NULL) / 1000.0);
+		return HULL_OK;
+	}
+	if (strcmp(words[1], "temperature") == 0 && words[2] != NULL && words[3] == NULL) {
+		char        *end = NULL;
+		const double degrees = strtod(words[2], &end);
+
+		if (end == words[2] || *end != '\0' || !(degrees >= -55.0 && degrees <= 125.0))
+			return fail(error, HULL_ERR_RUNTIME, "`onewire NAME temperature C`, -55 to 125");
+		snprintf(command, sizeof command, "{\"execute\":\"qom-set\",\"arguments\":{\"path\":"
+		         "\"/machine/peripheral/onewire/%s\",\"property\":\"temperature\",\"value\":%ld}}\n", part->name,
+		         (long)(degrees * 1000.0 + (degrees < 0.0 ? -0.5 : 0.5)));
+	} else if ((strcmp(words[1], "on") == 0 || strcmp(words[1], "off") == 0) && words[2] == NULL) {
+		snprintf(command, sizeof command, "{\"execute\":\"qom-set\",\"arguments\":{\"path\":"
+		         "\"/machine/peripheral/onewire/%s\",\"property\":\"plugged\",\"value\":%s}}\n", part->name,
+		         words[1][1] == 'n' ? "true" : "false");
+	} else {
+		return fail(error, HULL_ERR_RUNTIME, "`onewire`, `onewire NAME`, `onewire NAME temperature C`, and `onewire NAME off` "
+		            "or `on`, the part unplugged and put back");
+	}
+	return (wrong = qmp(m, command)) == NULL ? HULL_OK : fail(error, HULL_ERR_RUNTIME, wrong);
 }
 
 /* `i2c`: the parts, a line each; `i2c NAME`, what one is at, or shows;
@@ -7650,6 +7811,15 @@ static hull_status pc_exec(hull_core *core, hull_machine *m, hull_buf spec, hull
 			free(words[i]);
 		return done == HULL_OK ? said_stream(core, m, said, out, error) : done;
 	}
+	/* `onewire [NAME [temperature C|on|off]]`: a board's thermometers. */
+	if (words[0] != NULL && strcmp(words[0], "onewire") == 0) {
+		char        said[2048] = "";
+		hull_status done = onewire_command(m, words + 1, said, sizeof said, error);
+
+		for (unsigned i = 0u; i < count; i++)
+			free(words[i]);
+		return done == HULL_OK ? said_stream(core, m, said, out, error) : done;
+	}
 	/* `link down|up`: the cable of a board's Ethernet chip pulled out or put
 	 * back, as its PHY sees it -- qemu's set_link on the NIC, "MODEL.0". */
 	if (words[0] != NULL && strcmp(words[0], "link") == 0) {
@@ -8369,6 +8539,10 @@ static hull_cap_entry entries[] = {
 	{ "pc.spi",         HULL_SUP_EMULATED,
 	  "a magnet's angle sensor on an STM32L475's SPI1 to SPI3, selected by a pin, by its datasheet's frames; its "
 	  "angle and speed are set by `hull exec ID -- spi`", NULL },
+	{ "pc.onewire",     HULL_SUP_EMULATED,
+	  "thermometers, DS18B20, DS1822 and DS18S20, on any pin of an ESP32, C3, C6, S3, ESP8266, STM32L475 or Arduino, "
+	  "the line pulled up, by their datasheets' slots and commands, each with a supply of its own; `hull exec ID -- "
+	  "onewire` sets their temperatures and unplugs them", NULL },
 	{ "pc.wifi",        HULL_SUP_EMULATED,
 	  "an access point inside the emulator beside the WiFi of an ESP32, C3, C6, S3 or ESP8266, open or WPA2, on the "
 	  "machine's network, and an ESP32's or C3's WPA3 by SAE (security wpa3 or transition), an ESP32's, C3's, C6's "

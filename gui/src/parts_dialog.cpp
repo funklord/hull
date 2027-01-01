@@ -44,7 +44,7 @@ parts_dialog::parts_dialog(const QString &hull_program, const QString &machine, 
 {
 	setWindowTitle(tr("Parts of %1").arg(machine));
 	parts = new QTreeWidget;
-	parts->setHeaderLabels({ tr("Part"), tr("Kind"), tr("Address") });
+	parts->setHeaderLabels({ tr("Part"), tr("Kind"), tr("On"), tr("Address") });
 	parts->setRootIsDecorated(false);
 	connect(parts, &QTreeWidget::currentItemChanged, this, &parts_dialog::reload_chosen);
 	picture = new QLabel;
@@ -58,7 +58,7 @@ parts_dialog::parts_dialog(const QString &hull_program, const QString &machine, 
 	connect(close, &QDialogButtonBox::rejected, this, &QDialog::reject);
 
 	QVBoxLayout *layout = new QVBoxLayout(this);
-	layout->addWidget(new QLabel(tr("On the board's I2C bus:")));
+	layout->addWidget(new QLabel(tr("On the board's I2C and SPI buses and 1-Wire lines:")));
 	layout->addWidget(parts, 1);
 	layout->addWidget(picture);
 	layout->addWidget(measures_box);
@@ -71,39 +71,54 @@ parts_dialog::parts_dialog(const QString &hull_program, const QString &machine, 
 	reload_parts();
 }
 
-/* `hull exec ID -- i2c WORDS...`: its output, or what it said was wrong. */
-bool parts_dialog::ask(const QStringList &words, QString *out, QString *error)
+/* `hull exec ID -- BUS WORDS...`: its output, or what it said was wrong. */
+bool parts_dialog::ask(const QString &bus, const QStringList &words, QString *out, QString *error)
 {
 	QProcess exec;
 
 	exec.setStandardInputFile(QProcess::nullDevice());
-	exec.start(hull, QStringList{ QStringLiteral("exec"), id, QStringLiteral("--"), QStringLiteral("i2c") } + words);
+	exec.start(hull, QStringList{ QStringLiteral("exec"), id, QStringLiteral("--"), bus } + words);
 	if (!exec.waitForFinished(10000) || exec.exitStatus() != QProcess::NormalExit || exec.exitCode() != 0) {
 		*error = QString::fromUtf8(exec.readAllStandardError()).trimmed();
 		if (error->isEmpty())
-			*error = tr("hull exec %1 -- i2c did not answer").arg(id);
+			*error = tr("hull exec %1 -- %2 did not answer").arg(id, bus);
 		return false;
 	}
 	*out = QString::fromUtf8(exec.readAllStandardOutput());
 	return true;
 }
 
-/* The parts, a line each, NAME KIND ADDRESS. */
+/* The parts, a line each: NAME KIND ADDRESS, and a 1-Wire line's NAME KIND
+ * PIN NUMBER. A board without a bus's parts refuses its command, which is
+ * told where it has none at all. */
 void parts_dialog::reload_parts()
 {
 	QString out;
 	QString error;
 
 	parts->clear();
-	if (!ask({}, &out, &error)) {
-		said->setText(error);
-		return;
-	}
-	for (const QString &line : out.split(QLatin1Char('\n'), Qt::SkipEmptyParts)) {
-		const QStringList cells = line.split(QLatin1Char(' '), Qt::SkipEmptyParts);
+	for (const char *word : { "i2c", "spi", "onewire" }) {
+		const QString bus = QString::fromLatin1(word);
 
-		if (cells.size() == 3)
-			parts->addTopLevelItem(new QTreeWidgetItem(cells));
+		if (!ask(bus, {}, &out, &error)) {
+			if (said->text().isEmpty())
+				said->setText(error);
+			continue;
+		}
+		for (const QString &line : out.split(QLatin1Char('\n'), Qt::SkipEmptyParts)) {
+			const QStringList cells = line.split(QLatin1Char(' '), Qt::SkipEmptyParts);
+			const bool        on_pin = cells.size() == 4;
+
+			if (cells.size() != 3 && !on_pin)
+				continue;
+			auto *part = new QTreeWidgetItem({ cells[0], cells[1],
+			                                   on_pin           ? tr("pin %1").arg(cells[2]) :
+			                                   bus == QLatin1String("i2c") ? tr("I2C") : tr("SPI"),
+			                                   cells.last() });
+
+			part->setData(0, Qt::UserRole, bus);
+			parts->addTopLevelItem(part);
+		}
 	}
 	for (int c = 0; c < parts->columnCount(); c++)
 		parts->resizeColumnToContents(c);
@@ -126,8 +141,9 @@ void parts_dialog::reload_chosen()
 		return;
 	}
 	const QString name = chosen->text(0);
+	const QString bus = chosen->data(0, Qt::UserRole).toString();
 
-	if (!ask({ name }, &out, &error)) {
+	if (!ask(bus, { name }, &out, &error)) {
 		said->setText(error);
 		return;
 	}
@@ -152,7 +168,7 @@ void parts_dialog::reload_chosen()
 			}
 		shows |= !known;
 	}
-	if (name != shown || names != measured) {
+	if (bus + QLatin1Char(' ') + name != shown || names != measured) {
 		while (measures->rowCount() > 0)
 			measures->removeRow(0);
 		for (int i = 0; i < names.size(); i++) {
@@ -179,7 +195,7 @@ void parts_dialog::reload_chosen()
 			});
 			measures->addRow(what + QLatin1Char(':'), row);
 		}
-		shown    = name;
+		shown    = bus + QLatin1Char(' ') + name;
 		measured = names;
 	} else {
 		for (int i = 0; i < names.size(); i++)
@@ -192,7 +208,7 @@ void parts_dialog::reload_chosen()
 				}
 	}
 	/* A display, which said its picture in half blocks: its pixels. */
-	if (!shows || !ask({ name, QStringLiteral("picture") }, &out, &error)) {
+	if (!shows || !ask(bus, { name, QStringLiteral("picture") }, &out, &error)) {
 		picture->clear();
 		return;
 	}
@@ -214,7 +230,7 @@ void parts_dialog::reload_chosen()
 	picture->setPixmap(QPixmap::fromImage(image.scaled(width * 4, height * 4)));
 }
 
-/* `i2c NAME WHAT VALUE`: the world the sensor measures changed; false,
+/* `BUS NAME WHAT VALUE`: the world the sensor measures changed; false,
  * and said, where it was not. */
 bool parts_dialog::set_measure(const QString &what, double value)
 {
@@ -223,7 +239,8 @@ bool parts_dialog::set_measure(const QString &what, double value)
 
 	if (parts->currentItem() == nullptr)
 		return false;
-	if (!ask({ parts->currentItem()->text(0), what, QString::number(value, 'f', 2) }, &out, &error)) {
+	if (!ask(parts->currentItem()->data(0, Qt::UserRole).toString(),
+	         { parts->currentItem()->text(0), what, QString::number(value, 'f', 2) }, &out, &error)) {
 		said->setText(error);
 		return false;
 	}

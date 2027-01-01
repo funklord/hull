@@ -954,6 +954,38 @@ static const key spi_keys[] = {
 };
 static const schema spi = TABLE(spi_keys);
 
+/* Thermometers on a board's 1-Wire lines: the pin each is on, by the chip's
+ * number or its port, and the part's number where it is to have one given. */
+static const char *const onewire_values[] = { "ds18b20", "ds1822", "ds18s20", NULL };
+
+static const char *onewire_pin(const uint8_t *text, uint32_t length)
+{
+	const int port = length >= 2u && text[0] == 'P' && text[1] >= 'A' && text[1] <= 'L';
+	uint32_t  digits = length - (port ? 2u : 0u);
+	int       good = digits == 1u || (digits == 2u && text[length - 2u] != '0');
+
+	for (uint32_t i = length - digits; good && i < length; i++)
+		good = text[i] >= '0' && text[i] <= '9';
+	return good ? NULL : "must be a pin: a number, or a port's as PB12";
+}
+
+static const char *onewire_address(const uint8_t *text, uint32_t length)
+{
+	int good = length == 15u && text[2] == '-';
+
+	for (uint32_t i = 0u; good && i < length; i++)
+		good = i == 2u || (text[i] >= '0' && text[i] <= '9') || (text[i] >= 'a' && text[i] <= 'f');
+	return good ? NULL : "must be a part's number as Linux writes it, \"28-0123456789ab\"";
+}
+
+static const key onewire_keys[] = {
+	{ .name = "type",    .type = CHOICE, .required = 1, .choices = onewire_values },
+	{ .name = "pin",     .type = SYMBOL, .required = 1, .value = onewire_pin },
+	{ .name = "address", .type = STRING, .value = onewire_address },
+	{ .name = "name",    .type = SYMBOL, .value = identifier },
+};
+static const schema onewire = TABLE(onewire_keys);
+
 /* What is wrong with a board's flash from power-on (project.md section
  * 5.0): blocks, its 4K sectors, worn out, and bits lost while it was off. */
 /* A flash that goes on programming by itself as its supply sags, when the
@@ -1047,6 +1079,7 @@ static const key pc_keys[] = {
 	{ .name = "wifi",    .type = RECORD, .record = &wifi },
 	{ .name = "i2c",     .type = ENTRIES, .record = &i2c, .entry = "device" },
 	{ .name = "spi",     .type = ENTRIES, .record = &spi, .entry = "device" },
+	{ .name = "onewire", .type = ENTRIES, .record = &onewire, .entry = "device" },
 	{ .name = "gpu",     .type = CHOICE, .choices = gpu_values },
 	{ .name = "pointer", .type = CHOICE, .choices = pc_pointer_values },
 	{ .name = "smc",     .type = STRING, .value = nonempty },

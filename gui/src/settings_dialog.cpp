@@ -184,6 +184,17 @@ settings_dialog::settings_dialog(const QString &file_path, bool pc, const QStrin
 			connect(add_part_button, &QPushButton::clicked, this, &settings_dialog::add_part);
 			page(QStringLiteral("System"));
 		}
+		/* And on its pins, where hull models a pin's own line. */
+		if (board_has_onewire(board_name)) {
+			auto *add_thermometer_button = new QPushButton(tr("Add &Thermometer..."));
+
+			page(QStringLiteral("Parts"));
+			thermometers = record_list(tr("Thermometers on its pins:"),
+			                           { QStringLiteral("tuning"), QStringLiteral("pc"), QStringLiteral("onewire") },
+			                           board_part_line, { add_thermometer_button });
+			connect(add_thermometer_button, &QPushButton::clicked, this, &settings_dialog::add_thermometer);
+			page(QStringLiteral("System"));
+		}
 	}
 	if (!played && !board) {
 		add(QStringLiteral("&Memory:"), { QStringLiteral("memory") },
@@ -902,6 +913,57 @@ void settings_dialog::add_part()
 		shown += tr(" on %1").arg(on);
 	}
 	add_record(parts, record + QLatin1Char(')'), shown);
+}
+
+/* A thermometer on a pin: its kind, the pin as the board's is written -- a
+ * number, or PB4 -- its number where it is to have one, and its name. */
+void settings_dialog::add_thermometer()
+{
+	static const QRegularExpression pin_form(QStringLiteral("^([0-9]{1,2}|P[A-L][0-9]{1,2})$"));
+	static const QRegularExpression number_form(QStringLiteral("^[0-9a-f]{2}-[0-9a-f]{12}$"));
+	static const QRegularExpression name_form(QStringLiteral("^[a-z][a-z0-9_-]*$"));
+	QDialog                         ask(this);
+	auto                           *rows = new QFormLayout;
+	auto                           *kind = new QComboBox;
+	auto                           *pin = new QLineEdit;
+	auto                           *number = new QLineEdit;
+	auto                           *name = new QLineEdit;
+	auto *buttons = new QDialogButtonBox(QDialogButtonBox::Ok | QDialogButtonBox::Cancel);
+
+	ask.setWindowTitle(tr("Add Thermometer"));
+	for (unsigned i = 0u; hull_spec_choice("tuning.pc.onewire.type", i) != nullptr; i++)
+		kind->addItem(QString::fromLatin1(hull_spec_choice("tuning.pc.onewire.type", i)));
+	pin->setPlaceholderText(tr("4, or a port's as PB4"));
+	number->setPlaceholderText(tr("one made up, or 28-0123456789ab"));
+	name->setPlaceholderText(tr("to set it by, as outdoor"));
+	rows->addRow(tr("&Kind:"), kind);
+	rows->addRow(tr("&Pin:"), pin);
+	rows->addRow(tr("N&umber:"), number);
+	rows->addRow(tr("&Name:"), name);
+	rows->addRow(buttons);
+	ask.setLayout(rows);
+	connect(buttons, &QDialogButtonBox::accepted, &ask, &QDialog::accept);
+	connect(buttons, &QDialogButtonBox::rejected, &ask, &QDialog::reject);
+	if (ask.exec() != QDialog::Accepted)
+		return;
+	const QString on = pin->text().trimmed();
+	const QString own = number->text().trimmed().toLower();
+	const QString called = name->text().trimmed();
+
+	if (!pin_form.match(on).hasMatch() || (!own.isEmpty() && !number_form.match(own).hasMatch()) ||
+	    (!called.isEmpty() && !name_form.match(called).hasMatch())) {
+		error->setText(tr("A thermometer's pin is a number or as PB4, its own number as 28-0123456789ab, its "
+		                  "name a word"));
+		return;
+	}
+	QString record = QStringLiteral("(device (type %1) (pin %2)").arg(kind->currentText(), on);
+
+	if (!own.isEmpty())
+		record += QStringLiteral(" (address \"%1\")").arg(own);
+	if (!called.isEmpty())
+		record += QStringLiteral(" (name %1)").arg(called);
+	record += QLatin1Char(')');
+	add_record(thermometers, record, board_part_line(record));
 }
 
 /* A folder of the host's at a path in the machine, as VirtualBox's Shared

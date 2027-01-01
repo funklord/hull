@@ -350,6 +350,50 @@ int main(int argc, char **argv)
 		      "its network and password written as (wifi ...), the planner taking them", read(path));
 	}
 
+	/* A thermometer added to an Arduino's pin beside one the file has. */
+	{
+		const QString path = write(dir, QStringLiteral("uno-warm"),
+		                           QStringLiteral("(machine (backend pc) (source \"image:./fw.conf\")\n"
+		                                          "  (tuning (pc (machine arduino-uno)\n"
+		                                          "    (onewire (device (type ds18b20) (pin 4))))))\n"));
+		settings_dialog dialog(path, true, hull);
+		QListWidget    *pins = nullptr;
+
+		for (QListWidget *l : dialog.findChildren<QListWidget *>())
+			if (l->accessibleName() == QStringLiteral("Thermometers on its pins"))
+				pins = l;
+		check(pins != nullptr && pins->count() == 1 && pins->item(0)->text() == QStringLiteral("ds18b20 on pin 4"),
+		      "a board's thermometer listed by its pin",
+		      pins == nullptr || pins->count() == 0 ? QString() : pins->item(0)->text());
+		QTimer::singleShot(100, &dialog, [] {
+			for (QWidget *w : QApplication::topLevelWidgets()) {
+				auto *asked = qobject_cast<QDialog *>(w);
+
+				if (asked == nullptr || !asked->isVisible() ||
+				    asked->windowTitle() != QStringLiteral("Add Thermometer"))
+					continue;
+				const QList<QLineEdit *> edits = asked->findChildren<QLineEdit *>();
+
+				if (edits.size() == 3) {
+					edits[0]->setText(QStringLiteral("15"));
+					edits[1]->setText(QStringLiteral("28-0123456789AB"));
+					edits[2]->setText(QStringLiteral("outdoor"));
+				}
+				asked->accept();
+			}
+		});
+		for (QPushButton *b : dialog.findChildren<QPushButton *>())
+			if (b->text() == QStringLiteral("Add &Thermometer..."))
+				b->click();
+		dialog.accept();
+		const QString written = read(path);
+
+		check(written.contains(QStringLiteral("(device (type ds18b20) (pin 4))")) &&
+		          written.contains(QStringLiteral(
+		              "(device (type ds18b20) (pin 15) (address \"28-0123456789ab\") (name outdoor))")),
+		      "a thermometer added to another pin", written);
+	}
+
 	/* A board's parts: listed from the file, one added by Add Part, one
 	 * removed, the rest of (tuning (pc ...)) kept. */
 	{
@@ -988,7 +1032,16 @@ int main(int argc, char **argv)
 		script.open(QIODevice::WriteOnly);
 		script.write(QStringLiteral(
 		                 "#!/bin/sh\n"
-		                 "[ \"$1 $2 $3 $4\" = 'exec b1 -- i2c' ] || exit 2\n"
+		                 "[ \"$1 $2 $3\" = 'exec b1 --' ] || exit 2\n"
+		                 "if [ \"$4\" = onewire ]; then\n"
+		                 "case \"$5 $6\" in\n"
+		                 "' ') echo 'outdoor ds18b20 PB4 28-0123456789ab' ;;\n"
+		                 "'outdoor ') echo 'temperature -3.5000 C' ;;\n"
+		                 "'outdoor temperature') echo \"$*\" >> '%1' ;;\n"
+		                 "esac\n"
+		                 "exit 0\n"
+		                 "fi\n"
+		                 "[ \"$4\" = i2c ] || { echo 'no such bus' >&2; exit 1; }\n"
 		                 "shift 4\n"
 		                 "case \"$*\" in\n"
 		                 "'') printf 'outdoor sht31 0x45\\noled ssd1306 0x3c\\n' ;;\n"
@@ -1010,7 +1063,7 @@ int main(int argc, char **argv)
 			if (l->accessibleName() == QStringLiteral("Picture"))
 				picture = l;
 		QApplication::processEvents();
-		check(tree->topLevelItemCount() == 2 && tree->topLevelItem(0)->text(0) == QStringLiteral("outdoor") &&
+		check(tree->topLevelItemCount() == 3 && tree->topLevelItem(0)->text(0) == QStringLiteral("outdoor") &&
 		          tree->topLevelItem(1)->text(1) == QStringLiteral("ssd1306"),
 		      "the board's parts listed", QString::number(tree->topLevelItemCount()));
 		QDoubleSpinBox *temperature = nullptr;
@@ -1050,6 +1103,22 @@ int main(int argc, char **argv)
 		      "a display's picture drawn a pixel to four",
 		      QStringLiteral("%1x%2").arg(drawn.width()).arg(drawn.height()));
 		check(dialog.findChildren<QDoubleSpinBox *>().isEmpty(), "a display has no measures");
+		/* One of the same name on a 1-Wire line, set by its own command. */
+		QTreeWidgetItem *wired = tree->topLevelItem(2);
+
+		tree->setCurrentItem(wired);
+		for (QDoubleSpinBox *box : dialog.findChildren<QDoubleSpinBox *>()) {
+			check(box->value() == -3.5, "a thermometer's measure shown", QString::number(box->value()));
+			box->setValue(-10.25);
+			for (QPushButton *set : box->parentWidget()->findChildren<QPushButton *>())
+				set->click();
+		}
+		record.seek(0);
+		const QString both = QString::fromUtf8(record.readAll()).trimmed();
+
+		check(wired != nullptr && wired->text(2) == QStringLiteral("pin PB4") &&
+		          both.endsWith(QStringLiteral("exec b1 -- onewire outdoor temperature -10.25")),
+		      "a thermometer on a pin is set by `onewire`", both);
 	}
 
 	/* Snapshots closed while `hull snapshot` is at the machine's disks: a

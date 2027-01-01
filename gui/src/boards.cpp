@@ -90,6 +90,12 @@ bool board_has_wifi(const QString &machine)
 	return chips.contains(board_family(machine));
 }
 
+bool board_has_onewire(const QString &machine)
+{
+	return board_has_wifi(machine) || machine.startsWith(QStringLiteral("arduino-")) ||
+	       machine == QStringLiteral("b-l475e-iot01a");
+}
+
 /* The cards beside a board's own, engine/pc.c's read_plan's: a family's
  * every board, or where `board` is named that board alone. A card the
  * planner comes to take is a line here. */
@@ -170,5 +176,7 @@ QString board_part_line(const QString &record)
 		line += QObject::tr(" at %1").arg(v("address"));
 	if (!v("bus").isEmpty())
 		line += QObject::tr(" on %1").arg(v("bus"));
+	if (!v("pin").isEmpty())
+		line += QObject::tr(" on pin %1").arg(v("pin"));
 	return line;
 }

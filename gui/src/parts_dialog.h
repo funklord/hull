@@ -1,9 +1,10 @@
 /*
- * parts_dialog.h -- the parts on a running board's I2C bus (project.md
- * section 5.0): each part listed, a display's picture as it is now, and a
- * sensor's measures, each set to what the world it measures should be, as
- * `hull exec ID -- i2c NAME WHAT VALUE` sets it. Read through `hull exec
- * ID -- i2c`, `i2c NAME` and `i2c NAME picture`, once a second while open.
+ * parts_dialog.h -- the parts on a running board's I2C and SPI buses and its
+ * 1-Wire lines (project.md section 5.0): each part listed, a display's
+ * picture as it is now, and a sensor's measures, each set to what the world
+ * it measures should be, as `hull exec ID -- i2c NAME WHAT VALUE` sets it, or
+ * `spi` or `onewire`. Read through `hull exec ID -- i2c`, `i2c NAME` and `i2c
+ * NAME picture`, once a second while open.
  */
 
 #ifndef HULL_GUI_PARTS_DIALOG_H
@@ -28,7 +29,7 @@ private:
 	void reload_parts();
 	void reload_chosen();
 	bool set_measure(const QString &what, double value);
-	bool ask(const QStringList &words, QString *out, QString *error);
+	bool ask(const QString &bus, const QStringList &words, QString *out, QString *error);
 
 	QString      hull;
 	QString      id;
