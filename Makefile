@@ -127,7 +127,7 @@ ENGINE_OBJS = $(BUILD_DIR)/engine/docker.o $(BUILD_DIR)/engine/qemu.o \
               $(BUILD_DIR)/engine/storefs.o $(BUILD_DIR)/engine/writeback.o \
               $(BUILD_DIR)/engine/display.o $(BUILD_DIR)/engine/audio_log.o
 CLI_OBJS    = $(BUILD_DIR)/cli/hull.o $(BUILD_DIR)/cli/runtime.o $(BUILD_DIR)/cli/doctor.o \
-              $(BUILD_DIR)/cli/import.o $(BUILD_DIR)/cli/yaml.o $(BUILD_DIR)/cli/export.o $(BUILD_DIR)/cli/disk.o $(BUILD_DIR)/cli/cuts.o $(BUILD_DIR)/cli/fleet.o $(BUILD_DIR)/cli/kernel_fetch.o $(BUILD_DIR)/cli/vbox_fetch.o $(BUILD_DIR)/cli/esp_fetch.o $(BUILD_DIR)/cli/pool_edit.o $(BUILD_DIR)/cli/86box_fetch.o $(BUILD_DIR)/cli/setup.o $(BUILD_DIR)/cli/vbox_host.o $(BUILD_DIR)/cli/vagrant.o $(BUILD_DIR)/cli/vmconf.o $(BUILD_DIR)/cli/dial.o $(BUILD_DIR)/cli/store_dial.o $(BUILD_DIR)/cli/keeper.o \
+              $(BUILD_DIR)/cli/import.o $(BUILD_DIR)/cli/yaml.o $(BUILD_DIR)/cli/export.o $(BUILD_DIR)/cli/disk.o $(BUILD_DIR)/cli/cuts.o $(BUILD_DIR)/cli/fleet.o $(BUILD_DIR)/cli/can.o $(BUILD_DIR)/cli/kernel_fetch.o $(BUILD_DIR)/cli/vbox_fetch.o $(BUILD_DIR)/cli/esp_fetch.o $(BUILD_DIR)/cli/pool_edit.o $(BUILD_DIR)/cli/86box_fetch.o $(BUILD_DIR)/cli/setup.o $(BUILD_DIR)/cli/vbox_host.o $(BUILD_DIR)/cli/vagrant.o $(BUILD_DIR)/cli/vmconf.o $(BUILD_DIR)/cli/dial.o $(BUILD_DIR)/cli/store_dial.o $(BUILD_DIR)/cli/keeper.o \
               $(BUILD_DIR)/cli/sshd_fetch.o $(BUILD_DIR)/cli/sources_fetch.o \
               $(BUILD_DIR)/cli/bootdriver.o
 # Section 3's optional store, which only the commands that name it use.
@@ -2878,6 +2878,9 @@ ESP_PATCH_NEW = hw/xtensa/esp8266.c \
                 hw/misc/sx127x.c \
                 hw/misc/sx126x.c \
                 hw/misc/nrf24.c \
+                hw/net/can/esp_twai.c \
+                hw/net/can/esp_twai.h \
+                hw/net/can/can_core_port.c \
                 hw/misc/cc1101.c \
                 include/hw/misc/lora_air.h \
                 hw/misc/esp32_ana.c \

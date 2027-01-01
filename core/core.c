@@ -541,6 +541,14 @@ static int on_line(hull_core *core, const char *name, char *why, size_t cap)
 	return hull_line_port(name, why, cap);
 }
 
+/* A port on a CAN bus, made in the core where it is not yet. */
+static int on_can(hull_core *core, const char *name, char *why, size_t cap)
+{
+	(void)core;
+	hull_line_logger(on_line_log);
+	return hull_can_port(name, why, cap);
+}
+
 /*
  * GNSS receivers (section 8.2): each machine's that asked for one, on the
  * serial line gnss-ID, which its engine joins as a port; the core says
@@ -618,6 +626,7 @@ static const hull_host_ops host_ops = {
 	.segment     = on_segment,
 	.line        = on_line,
 	.gnss        = on_gnss,
+	.can         = on_can,
 };
 
 /* --- answering ----------------------------------------------------------- */

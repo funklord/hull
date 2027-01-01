@@ -238,6 +238,8 @@ struct hull_machine {
 	char            osk[65];        /* and the key, read from it as the machine starts */
 	int             lora_fd;        /* the air's port on the core's switch */
 	char           *nrf24;          /* (tuning (pc (nrf24 NAME))): the air its nRF24L01+ is on */
+	char           *can[2];         /* (can NAME), (can2 NAME): the CAN buses its controllers are on */
+	int             can_fd[2];      /* their ports in the core, or -1 */
 	char           *speaker;        /* (speaker FILE): a WAV file of what its I2S sends, or NULL */
 	char           *microphone;     /* "tone", or the WAV file its I2S hears, or NULL for silence */
 	int             nrf24_fd;       /* its port on the core's switch, segment lora-NAME */
@@ -572,6 +574,11 @@ static void release(hull_machine *m)
 	free(m->lora);
 	free(m->nrf24);
 	free(m->speaker);
+	for (unsigned i = 0u; i < 2u; i++) {
+		free(m->can[i]);
+		if (m->can_fd[i] >= 0)
+			close(m->can_fd[i]);
+	}
 	free(m->microphone);
 	free(m->wifi_air);
 	free(m->ble_air);
@@ -1238,6 +1245,11 @@ static int prepare_state(hull_machine *m)
 	}
 	if ((m->speaker != NULL || m->microphone != NULL) && esp_own_emulator(b, from, sizeof from) != 0) {
 		snprintf(m->why, sizeof m->why, "an I2S's sound needs Espressif's qemu built with hull's patch: "
+		         "the hull-esp-qemu package, or `make esp-qemu-lora install-esp-qemu` in hull's source\n");
+		return -1;
+	}
+	if ((m->can[0] != NULL || m->can[1] != NULL) && esp_own_emulator(b, from, sizeof from) != 0) {
+		snprintf(m->why, sizeof m->why, "a board's (can NAME) needs Espressif's qemu built with hull's patch: "
 		         "the hull-esp-qemu package, or `make esp-qemu-lora install-esp-qemu` in hull's source\n");
 		return -1;
 	}
@@ -2807,6 +2819,8 @@ static const char *read_plan(hull_machine *m, const hull_sexpr_doc *doc,
 			m->sound        = hull_access_value(doc, &pc, "sound");
 			m->lora         = hull_access_value(doc, &pc, "lora");
 			m->nrf24        = hull_access_value(doc, &pc, "nrf24");
+			m->can[0]       = hull_access_value(doc, &pc, "can");
+			m->can[1]       = hull_access_value(doc, &pc, "can2");
 			{
 				char *played = hull_access_value(doc, &pc, "speaker");
 				char *heard = hull_access_value(doc, &pc, "microphone");
@@ -2994,6 +3008,12 @@ static const char *read_plan(hull_machine *m, const hull_sexpr_doc *doc,
 		    (why = hull_media_heard(m->microphone)) != NULL)
 			return why;
 	}
+	/* A CAN controller's bus: the chips', wherever the firmware routes its
+	 * two pins; the transceiver is not modelled. */
+	if ((m->can[0] != NULL || m->can[1] != NULL) && !has_i2s(board_named(m->machine_type)))
+		return "(can NAME) is the CAN controller of an ESP32, C3, C6 or S3";
+	if (m->can[1] != NULL && strcmp(board_named(m->machine_type)->chip, "esp32c6") != 0)
+		return "(can2 NAME) is the second CAN controller, which the ESP32-C6 alone has";
 	/* An nRF24L01+, on the boards wired for one, on an air of the
 	 * LoRa radios' kind: segment lora-NAME, its places NAME's. */
 	if (m->nrf24 != NULL && !takes_nrf24(board_named(m->machine_type)))
@@ -3620,6 +3640,28 @@ static void exec_board(const hull_machine *m, const board *b)
 			            strcmp(b->chip, "esp32s3") == 0 ?
 			            "driver=nvram.esp32s3.efuse,property=drive,value=efuse" :
 			            "driver=nvram.esp32.efuse,property=drive,value=efuse";
+		}
+		for (unsigned i = 0u; i < 2u; i++) {
+			static __thread char bus[2][32], wire[2][48], global[2][64], port[2][64];
+			int                  fd;
+
+			if (m->can[i] == NULL)
+				continue;
+			if ((fd = fcntl(m->can_fd[i], F_DUPFD, 3)) < 0)
+				return;
+			snprintf(bus[i], sizeof bus[i], "can-bus,id=can%u", i);
+			snprintf(wire[i], sizeof wire[i], "socket,id=canwire%u,fd=%d", i, fd);
+			snprintf(global[i], sizeof global[i], "driver=%s.twai%s,property=canbus,value=can%u", b->chip,
+			         i == 1u ? "1" : "", i);
+			snprintf(port[i], sizeof port[i], "can-core-port,canbus=can%u,chardev=canwire%u", i, i);
+			argv[n++] = "-object";
+			argv[n++] = bus[i];
+			argv[n++] = "-chardev";
+			argv[n++] = wire[i];
+			argv[n++] = "-global";
+			argv[n++] = global[i];
+			argv[n++] = "-device";
+			argv[n++] = port[i];
 		}
 		if (m->speaker != NULL) {
 			argv[n++] = "-global";
@@ -4977,6 +5019,11 @@ static int launch(hull_machine *m)
 		close(m->nrf24_fd);
 		m->nrf24_fd = -1;
 	}
+	for (unsigned i = 0u; i < 2u; i++) {
+		if (m->can_fd[i] >= 0)
+			close(m->can_fd[i]);
+		m->can_fd[i] = -1;
+	}
 	/* qemu has the USB host's end now; this one, `usb`'s, is kept. */
 	if (m->usb_peer >= 0) {
 		close(m->usb_peer);
@@ -5299,6 +5346,7 @@ static hull_status create(hull_core *core, hull_buf plan, int box, hull_machine 
 	m->monitor = -1;
 	m->lora_fd = -1;
 	m->nrf24_fd = -1;
+	m->can_fd[0] = m->can_fd[1] = -1;
 	m->usb_fd = -1;
 	m->usb_peer = -1;
 	m->wifi_air_fd = -1;
@@ -5360,6 +5408,17 @@ static hull_status pc_start(hull_core *core, hull_machine *m, hull_error *error)
 			return fail(error, HULL_ERR_RUNTIME, "the core has no switch for a LoRa air");
 		snprintf(key, sizeof key, "lora-%s", m->lora);
 		if ((m->lora_fd = host->segment(m->core, key, detail, sizeof detail)) < 0)
+			return fail(error, HULL_ERR_RUNTIME, detail);
+	}
+	/* A port on each CAN bus, from the core's relay. */
+	for (unsigned i = 0u; i < 2u; i++) {
+		static char detail[256];
+
+		if (m->can[i] == NULL)
+			continue;
+		if (host->struct_size < offsetof(hull_host_ops, can) + sizeof host->can || host->can == NULL)
+			return fail(error, HULL_ERR_RUNTIME, "the core has no CAN buses");
+		if ((m->can_fd[i] = host->can(m->core, m->can[i], detail, sizeof detail)) < 0)
 			return fail(error, HULL_ERR_RUNTIME, detail);
 	}
 	/* An nRF24L01+'s air: the LoRa radios' kind of segment, lora-NAME,
@@ -7075,6 +7134,49 @@ static hull_status read_buses(hull_machine *m, char *told, size_t cap, hull_erro
 	return HULL_OK;
 }
 
+/* `can`: a CAN controller's state and error counts; `can errors N`, the next
+ * N frames it sends or hears spoilt on its wire; `can short on|off`, its two
+ * wires held together. `can2` is the C6's second. */
+static hull_status can_wire(hull_machine *m, char **words, char *said, size_t cap, hull_error *error)
+{
+	const board  *b = board_named(m->machine_type);
+	char          command[200];
+	char          value[16];
+	char          path[48];
+	char         *end = NULL;
+	unsigned long count;
+	const char   *wrong;
+
+	if (!has_i2s(b) || (strcmp(words[0], "can2") == 0 && strcmp(b->chip, "esp32c6") != 0))
+		return fail(error, HULL_ERR_UNSUPPORTED, "`can` is the CAN controller of an ESP32, C3, C6 or S3, and "
+		            "`can2` the C6's second");
+	esp_device(b, strcmp(words[0], "can2") == 0 ? "twai1" : "twai", path, sizeof path);
+	if (words[1] == NULL) {
+		if (!read_property(m, path, "state", said, cap - 1u))
+			return fail(error, HULL_ERR_RUNTIME, "the board's emulator does not say its CAN controller's state: "
+			            "hull's newer build of qemu does, `make esp-qemu-lora install-esp-qemu` in hull's source");
+		strcat(said, "\n");
+		return HULL_OK;
+	}
+	said[0] = '\0';
+	if (strcmp(words[1], "errors") == 0 && words[2] != NULL && words[3] == NULL) {
+		count = strtoul(words[2], &end, 10);
+		if (end == words[2] || *end != '\0' || words[2][0] == '-' || count > 65535u)
+			return fail(error, HULL_ERR_RUNTIME, "`can errors N`, N frames from 0 to 65535");
+		snprintf(value, sizeof value, "%lu", count);
+	} else if (strcmp(words[1], "short") == 0 && words[2] != NULL && words[3] == NULL &&
+	           (strcmp(words[2], "on") == 0 || strcmp(words[2], "off") == 0)) {
+		snprintf(value, sizeof value, "%s", strcmp(words[2], "on") == 0 ? "true" : "false");
+	} else {
+		return fail(error, HULL_ERR_RUNTIME, "`can`, `can errors N` or `can short on|off`");
+	}
+	snprintf(command, sizeof command, "{\"execute\":\"qom-set\",\"arguments\":{\"path\":\"%s\",\"property\":\"%s\","
+	         "\"value\":%s}}\n", path, words[1], value);
+	if ((wrong = qmp(m, command)) != NULL)
+		return fail(error, HULL_ERR_RUNTIME, wrong);
+	return HULL_OK;
+}
+
 /* `touch PIN on|off`: a finger on an ESP32's or S3's touch pad. */
 static hull_status touch_pad(hull_machine *m, char *const *words, hull_error *error)
 {
@@ -7553,6 +7655,16 @@ static hull_status pc_exec(hull_core *core, hull_machine *m, hull_buf spec, hull
 		for (unsigned i = 0u; i < count; i++)
 			free(words[i]);
 		return done == HULL_OK ? finished_stream(core, m, out, error) : done;
+	}
+	/* `can errors 5`: what its CAN bus's wire does to a board. */
+	if (words[0] != NULL && (strcmp(words[0], "can") == 0 || strcmp(words[0], "can2") == 0)) {
+		char        said[200] = "";
+		hull_status done = can_wire(m, words, said, sizeof said, error);
+
+		for (unsigned i = 0u; i < count; i++)
+			free(words[i]);
+		return done != HULL_OK ? done : said[0] != '\0' ? said_stream(core, m, said, out, error) :
+		       finished_stream(core, m, out, error);
 	}
 	/* `touch PIN on`: a finger on a pad. */
 	if (words[0] != NULL && strcmp(words[0], "touch") == 0) {
@@ -8144,6 +8256,14 @@ static hull_cap_entry entries[] = {
 	{ "pc.microphone.path", HULL_SUP_EMULATED,
 	  "a WAV file, 16-bit PCM, mono in the I2S's left slot or stereo in both, at the top of the slot in "
 	  "Philips framing, from its beginning at each start of the receiver and played round", NULL },
+	{ "pc.can.path", HULL_SUP_EMULATED,
+	  "the CAN controller of an ESP32, C3, C6 or S3 on the named bus of the core's, with every other on it and "
+	  "`hull can NAME`: each frame takes its bits' time by the controller's own timing and wants an "
+	  "acknowledgement, the error counts, error passive and bus-off as the controller has them, and errors "
+	  "and a short circuit made by `hull exec ID -- can`; no arbitration between machines, whose frames go in "
+	  "the order they end, and no transceiver; on Espressif's qemu built "
+	  "with hull's patch (make esp-qemu-lora)", NULL },
+	{ "pc.can2.path", HULL_SUP_EMULATED, "the ESP32-C6's second CAN controller, as can", NULL },
 	{ "pc.nrf24.path", HULL_SUP_EMULATED,
 	  "a Nordic nRF24L01+ on an ESP32's or ESP32-DevKitC's VSPI, wired as RF24's examples have it -- CSN "
 	  "on GPIO 5, CE on 4, IRQ on 16 -- on the named air, the LoRa radios' kind, by distance: its SPI "

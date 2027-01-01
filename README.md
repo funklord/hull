@@ -215,6 +215,13 @@ them has:
   anything else joins by the line's socket: `hull line NAME` at a
   terminal or in a pipe, a pty through socat for a terminal program,
   or a real serial port of the host the same way.
+- **CAN buses for boards.** `(can "body")` puts the CAN controller of an
+  ESP32, C3, C6 or S3 on a bus of hull's, where a frame wants somebody
+  to acknowledge it, a board at the wrong bit rate spoils the others'
+  frames, and `hull exec ID -- can errors 3` or `can short on` is what
+  happens to its wire. `hull can body` logs and sends frames as
+  can-utils does, and `--join can0` brings in Linux's CAN, a real
+  adapter too.
 - **A kernel of its own when the test needs one.** A vm boots hull's
   own small kernel, with the modules network tests load --
   `mac80211_hwsim` radios, `pppoe`, nftables -- or the host's kernel

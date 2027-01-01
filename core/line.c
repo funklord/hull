@@ -2,16 +2,20 @@
  * line.c -- the core's serial lines (line.h): one thread relays every
  * line's bytes, each port's to every other port, a port's own buffer
  * bounding what waits for it. A port too slow to take what waits loses
- * what comes after, counted, as a UART overruns; the others go on.
+ * what comes after, counted, as a UART overruns; the others go on. A CAN
+ * bus (`can`) is a line whose ports are given whole frames or none.
  */
 
 #define _GNU_SOURCE
 
 #include <errno.h>
 #include <fcntl.h>
+#include <linux/can.h>
+#include <linux/can/error.h>
 #include <poll.h>
 #include <pthread.h>
 #include <stdarg.h>
+#include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -31,11 +35,16 @@ typedef struct port {
 	unsigned char out[PORT_BUFFER];
 	size_t        waiting;
 	unsigned long dropped;
+	int           acknowledges;    /* a CAN bus's: others' frames */
+	int           active;          /* and spoils those at another rate */
+	uint32_t      rate;            /* its bit/s, 0 any */
+	int           told;            /* of the others, its own frames: -1 not yet */
 } port;
 
 typedef struct line {
 	char name[64];
 	char path[108];
+	int  can;              /* a CAN bus */
 	int  listener;
 	port ports[MAX_LINE_PORTS];
 } line;
@@ -83,35 +92,54 @@ static int valid(const char *name)
 	return 1;
 }
 
-int hull_line_path(const char *name, char *out, size_t cap)
+static const char *kind_of(int can)
+{
+	return can ? "CAN bus" : "serial line";
+}
+
+static int path_of(int can, const char *name, char *out, size_t cap)
 {
 	const char *runtime = getenv("XDG_RUNTIME_DIR");
 
 	if (!valid(name) || runtime == NULL || runtime[0] != '/')
 		return -1;
-	return (size_t)snprintf(out, cap, "%s/hull/lines/%s.sock", runtime, name) < cap ? 0 : -1;
+	return (size_t)snprintf(out, cap, "%s/hull/%s/%s.sock", runtime, can ? "can" : "lines", name) < cap ? 0 : -1;
+}
+
+int hull_line_path(const char *name, char *out, size_t cap)
+{
+	return path_of(0, name, out, cap);
+}
+
+int hull_can_path(const char *name, char *out, size_t cap)
+{
+	return path_of(1, name, out, cap);
 }
 
 static void close_port(line *l, port *p)
 {
 	if (p->dropped > 0u)
-		say_log(2, "serial line %s: a port closed having lost %lu bytes it took too slowly",
-		        l->name, p->dropped);
+		say_log(2, "%s %s: a port closed having lost %lu bytes it took too slowly",
+		        kind_of(l->can), l->name, p->dropped);
 	else
-		say_log(0, "serial line %s: a port closed", l->name);
+		say_log(0, "%s %s: a port closed", kind_of(l->can), l->name);
 	close(p->fd);
 	p->fd = -1;
 	p->waiting = 0u;
 	p->dropped = 0u;
 }
 
-static int add_port(line *l, int fd)
+static int add_port(line *l, int fd, int acknowledges)
 {
 	for (unsigned i = 0u; i < MAX_LINE_PORTS; i++) {
 		if (l->ports[i].fd < 0) {
 			l->ports[i].fd = fd;
 			l->ports[i].waiting = 0u;
 			l->ports[i].dropped = 0u;
+			l->ports[i].acknowledges = acknowledges;
+			l->ports[i].active = 0;
+			l->ports[i].rate = 0u;
+			l->ports[i].told = -1;
 			fcntl(fd, F_SETFL, O_NONBLOCK);
 			return 0;
 		}
@@ -119,22 +147,33 @@ static int add_port(line *l, int fd)
 	return -1;
 }
 
+/* Whether two ports of a CAN bus understand each other: a hundredth apart
+ * is what a bit's timing bears. A serial line's always do. */
+static int same_rate(const port *a, const port *b)
+{
+	uint32_t apart = a->rate > b->rate ? a->rate - b->rate : b->rate - a->rate;
+
+	return a->rate == 0u || b->rate == 0u || apart <= a->rate / 100u;
+}
+
 /* What port `from` sent, given to every other port of its line. */
-static void spread(line *l, unsigned from, const unsigned char *bytes, size_t n)
+static void spread(line *l, unsigned from, int to_all, const unsigned char *bytes, size_t n)
 {
 	for (unsigned i = 0u; i < MAX_LINE_PORTS; i++) {
 		port  *p = &l->ports[i];
 		size_t room;
 
-		if (i == from || p->fd < 0)
+		if (i == from || p->fd < 0 || (!to_all && !same_rate(&l->ports[from], p)))
 			continue;
 		room = sizeof p->out - p->waiting;
 		if (room < n) {
 			if (p->dropped == 0u)
-				say_log(2, "serial line %s: a port takes too slowly, %zu bytes waiting for it; "
+				say_log(2, "%s %s: a port takes too slowly, %zu bytes waiting for it; "
 				        "what more comes is lost until it catches up", l->name, p->waiting);
 			p->dropped += n - room;
 		}
+		if (room < n && l->can)
+			continue;      /* a frame is not cut */
 		memcpy(p->out + p->waiting, bytes, n < room ? n : room);
 		p->waiting += n < room ? n : room;
 	}
@@ -143,7 +182,7 @@ static void spread(line *l, unsigned from, const unsigned char *bytes, size_t n)
 static void flush(line *l, port *p)
 {
 	while (p->waiting > 0u) {
-		ssize_t n = send(p->fd, p->out, p->waiting, MSG_NOSIGNAL | MSG_DONTWAIT);
+		ssize_t n = send(p->fd, p->out, l->can ? sizeof(struct can_frame) : p->waiting, MSG_NOSIGNAL | MSG_DONTWAIT);
 
 		if (n <= 0) {
 			if (n < 0 && errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR)
@@ -152,6 +191,63 @@ static void flush(line *l, port *p)
 		}
 		memmove(p->out, p->out + n, p->waiting - (size_t)n);
 		p->waiting -= (size_t)n;
+	}
+}
+
+/* A record from a CAN bus's port: a frame, or whether it acknowledges. */
+static void hear_record(line *l, unsigned from, const unsigned char *bytes, size_t n)
+{
+	struct can_frame frame;
+
+	if (n != sizeof frame) {
+		say_log(2, "CAN bus %s: a record of %zu bytes is not a frame, and goes nowhere", l->name, n);
+		return;
+	}
+	memcpy(&frame, bytes, sizeof frame);
+	if (frame.can_id & CAN_ERR_FLAG) {
+		port *p = &l->ports[from];
+
+		if (frame.data[2] != 0u) {     /* a frame was spoilt, for all to count */
+			spread(l, from, 1, bytes, n);
+			return;
+		}
+		p->acknowledges = frame.data[0] != 0u;
+		p->active = frame.data[1] != 0u;
+		memcpy(&p->rate, frame.data + 4, sizeof p->rate);
+		say_log(0, "CAN bus %s: port %u acknowledges %s, at %u bit/s, %s", l->name, from,
+		        p->acknowledges ? "frames" : "nothing", p->rate, p->active ? "error active" : "not error active");
+	} else if (frame.can_dlc <= CAN_MAX_DLEN) {
+		spread(l, from, 0, bytes, n);
+	}
+}
+
+/* Each port of a CAN bus told whether anybody else there acknowledges its
+ * frames, and whether one at another rate spoils them, where that is not what
+ * it was told last. */
+static void tell_acknowledged(line *l)
+{
+	for (unsigned i = 0u; i < MAX_LINE_PORTS; i++) {
+		struct can_frame frame = { .can_id = CAN_ERR_FLAG, .can_dlc = CAN_ERR_DLC };
+		port            *p = &l->ports[i];
+
+		if (p->fd < 0)
+			continue;
+		for (unsigned k = 0u; k < MAX_LINE_PORTS; k++)
+			if (k != i && l->ports[k].fd >= 0 && l->ports[k].acknowledges) {
+				if (same_rate(p, &l->ports[k]))
+					frame.data[0] = 1u;
+				else if (l->ports[k].active)
+					frame.data[1] = 1u;
+			}
+		if (p->told == (frame.data[0] | frame.data[1] << 1) || sizeof p->out - p->waiting < sizeof frame)
+			continue;
+		p->told = frame.data[0] | frame.data[1] << 1;
+		if (frame.data[1])
+			say_log(1, "CAN bus %s: port %u, at %u bit/s, has its frames spoilt by another at another rate",
+			        l->name, i, p->rate);
+		memcpy(p->out + p->waiting, &frame, sizeof frame);
+		p->waiting += sizeof frame;
+		flush(l, p);
 	}
 }
 
@@ -169,7 +265,7 @@ static void release_lines(void)
 			i++;
 		if (l == NULL || i < MAX_LINE_PORTS)
 			continue;
-		say_log(1, "serial line %s: its last port has gone, and it with its socket", l->name);
+		say_log(1, "%s %s: its last port has gone, and it with its socket", kind_of(l->can), l->name);
 		close(l->listener);
 		unlink(l->path);
 		free(l);
@@ -227,12 +323,12 @@ static void *serve(void *arg)
 			if (which[j] < 0) {
 				int fd = accept4(l->listener, NULL, NULL, SOCK_CLOEXEC);
 
-				if (fd >= 0 && add_port(l, fd) != 0) {
-					say_log(2, "serial line %s: a connection to its socket refused: its %d ports "
-					        "are all taken", l->name, MAX_LINE_PORTS);
+				if (fd >= 0 && add_port(l, fd, 1) != 0) {
+					say_log(2, "%s %s: a connection to its socket refused: its %d ports "
+					        "are all taken", kind_of(l->can), l->name, MAX_LINE_PORTS);
 					close(fd);
 				} else if (fd >= 0) {
-					say_log(1, "serial line %s: a connection joined it by its socket", l->name);
+					say_log(1, "%s %s: a connection joined it by its socket", kind_of(l->can), l->name);
 				}
 				continue;
 			}
@@ -247,7 +343,10 @@ static void *serve(void *arg)
 				ssize_t       n = recv(p->fd, buffer, sizeof buffer, MSG_DONTWAIT);
 
 				if (n > 0) {
-					spread(l, (unsigned)which[j], buffer, (size_t)n);
+					if (l->can)
+						hear_record(l, (unsigned)which[j], buffer, (size_t)n);
+					else
+						spread(l, (unsigned)which[j], 1, buffer, (size_t)n);
 					for (unsigned i = 0u; i < MAX_LINE_PORTS; i++)
 						if (l->ports[i].fd >= 0 && l->ports[i].waiting > 0u)
 							flush(l, &l->ports[i]);
@@ -256,6 +355,9 @@ static void *serve(void *arg)
 				}
 			}
 		}
+		for (unsigned k = 0u; k < MAX_LINES; k++)
+			if (lines[k] != NULL && lines[k]->can)
+				tell_acknowledged(lines[k]);
 		release_lines();
 		pthread_mutex_unlock(&lock);
 	}
@@ -263,7 +365,7 @@ static void *serve(void *arg)
 }
 
 /* The line `name`, made with its socket where it is not yet. Under the lock. */
-static line *find_or_make(const char *name, char *why, size_t cap)
+static line *find_or_make(int can, const char *name, char *why, size_t cap)
 {
 	struct sockaddr_un at;
 	line              *l;
@@ -271,17 +373,18 @@ static line *find_or_make(const char *name, char *why, size_t cap)
 	char              *slash;
 
 	for (unsigned k = 0u; k < MAX_LINES; k++)
-		if (lines[k] != NULL && strcmp(lines[k]->name, name) == 0)
+		if (lines[k] != NULL && lines[k]->can == can && strcmp(lines[k]->name, name) == 0)
 			return lines[k];
 	if ((l = calloc(1u, sizeof *l)) == NULL) {
 		say(why, cap, "out of memory");
 		return NULL;
 	}
 	snprintf(l->name, sizeof l->name, "%s", name);
+	l->can = can;
 	for (unsigned i = 0u; i < MAX_LINE_PORTS; i++)
 		l->ports[i].fd = -1;
 	l->listener = -1;
-	if (hull_line_path(name, l->path, sizeof l->path) != 0) {
+	if (path_of(can, name, l->path, sizeof l->path) != 0) {
 		free(l);
 		say(why, cap, "a line's name is letters, digits, - and _, at most 40, and XDG_RUNTIME_DIR "
 		              "must be set");
@@ -304,13 +407,13 @@ static line *find_or_make(const char *name, char *why, size_t cap)
 	memset(&at, 0, sizeof at);
 	at.sun_family = AF_UNIX;
 	memcpy(at.sun_path, l->path, strlen(l->path) + 1u);
-	if ((l->listener = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC | SOCK_NONBLOCK, 0)) < 0 ||
+	if ((l->listener = socket(AF_UNIX, (can ? SOCK_SEQPACKET : SOCK_STREAM) | SOCK_CLOEXEC | SOCK_NONBLOCK, 0)) < 0 ||
 	    bind(l->listener, (struct sockaddr *)&at, sizeof at) != 0 || listen(l->listener, 8) != 0) {
 		char text[300];
 
 		snprintf(text, sizeof text, "the line's socket %s cannot be made: %s", l->path, strerror(errno));
 		say(why, cap, text);
-		say_log(3, "serial line %s: %s", name, text);
+		say_log(3, "%s %s: %s", kind_of(can), name, text);
 		if (l->listener >= 0)
 			close(l->listener);
 		free(l);
@@ -319,7 +422,7 @@ static line *find_or_make(const char *name, char *why, size_t cap)
 	for (unsigned k = 0u; k < MAX_LINES; k++) {
 		if (lines[k] == NULL) {
 			lines[k] = l;
-			say_log(1, "serial line %s made, its socket %s", name, l->path);
+			say_log(1, "%s %s made, its socket %s", kind_of(can), name, l->path);
 			return l;
 		}
 	}
@@ -332,11 +435,11 @@ static line *find_or_make(const char *name, char *why, size_t cap)
 		snprintf(text, sizeof text, "the core has %d serial lines in use already, the most", MAX_LINES);
 		say(why, cap, text);
 	}
-	say_log(2, "serial line %s refused: the core has %d lines already", name, MAX_LINES);
+	say_log(2, "%s %s refused: the core has %d lines already", kind_of(can), name, MAX_LINES);
 	return NULL;
 }
 
-int hull_line_port(const char *name, char *why, size_t cap)
+static int port_on(int can, const char *name, char *why, size_t cap)
 {
 	int   pair[2];
 	line *l;
@@ -345,7 +448,7 @@ int hull_line_port(const char *name, char *why, size_t cap)
 		say(why, cap, "a line's name is letters, digits, - and _, at most 40");
 		return -1;
 	}
-	if (socketpair(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0, pair) != 0) {
+	if (socketpair(AF_UNIX, (can ? SOCK_SEQPACKET : SOCK_STREAM) | SOCK_CLOEXEC, 0, pair) != 0) {
 		say(why, cap, strerror(errno));
 		return -1;
 	}
@@ -363,7 +466,7 @@ int hull_line_port(const char *name, char *why, size_t cap)
 		pthread_detach(thread);
 		running = 1;
 	}
-	if ((l = find_or_make(name, why, cap)) == NULL || add_port(l, pair[0]) != 0) {
+	if ((l = find_or_make(can, name, why, cap)) == NULL || add_port(l, pair[0], 0) != 0) {
 		pthread_mutex_unlock(&lock);
 		if (l != NULL)
 			say(why, cap, "the line has sixteen ports, all taken");
@@ -378,20 +481,30 @@ int hull_line_port(const char *name, char *why, size_t cap)
 	return pair[1];
 }
 
+int hull_line_port(const char *name, char *why, size_t cap)
+{
+	return port_on(0, name, why, cap);
+}
+
+int hull_can_port(const char *name, char *why, size_t cap)
+{
+	return port_on(1, name, why, cap);
+}
+
 int hull_line_say(const char *name, const void *bytes, size_t n)
 {
 	line *l = NULL;
 
 	pthread_mutex_lock(&lock);
 	for (unsigned k = 0u; k < MAX_LINES && l == NULL; k++)
-		if (lines[k] != NULL && strcmp(lines[k]->name, name) == 0)
+		if (lines[k] != NULL && !lines[k]->can && strcmp(lines[k]->name, name) == 0)
 			l = lines[k];
 	if (l == NULL) {
 		pthread_mutex_unlock(&lock);
 		return -1;
 	}
 	/* From no port of its own, so to every one. */
-	spread(l, MAX_LINE_PORTS, bytes, n);
+	spread(l, MAX_LINE_PORTS, 1, bytes, n);
 	pthread_mutex_unlock(&lock);
 	if (write(wake[1], "", 1) < 0 && errno != EAGAIN) {
 		/* the relay sends it at its next round anyway */

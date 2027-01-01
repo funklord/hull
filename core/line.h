@@ -8,6 +8,20 @@
  * line NAME`, a terminal program by socat, a host's own serial port by
  * socat -- connects as one more port. A line goes, and its socket, with
  * the last port on it, a machine's or a connection's.
+ *
+ * A CAN bus is the same with frames for bytes: each a record of 16 bytes,
+ * Linux's struct can_frame in the host's own order, on a socket that keeps
+ * records apart (SOCK_SEQPACKET), $XDG_RUNTIME_DIR/hull/can/NAME.sock. A
+ * record with the error flag in its id is not a frame. From a port its data
+ * says, in byte 0 whether anybody there acknowledges the frames of others, in
+ * byte 1 whether they spoil those at another bit rate (not yet error
+ * passive), in bytes 4 to 7 their bit rate, 0 any. To a port: in byte 0
+ * whether anybody else acknowledges its frames, without which a CAN
+ * controller cannot send, in byte 1 whether one at another rate spoils them.
+ * Byte 2 set, either way, is only that a frame was spoilt, for the others'
+ * error counts. Frames go to ports at their sender's rate alone. A machine's
+ * port acknowledges nothing until it says so; a connection to the socket
+ * does until it says not.
  */
 
 #ifndef HULL_LINE_H
@@ -25,6 +39,9 @@ extern "C" {
  * fd, or -1 with the reason in `why`. */
 int hull_line_port(const char *name, char *why, size_t cap);
 
+/* A port on the CAN bus `name`, as hull_line_port()'s on a line. */
+int hull_can_port(const char *name, char *why, size_t cap);
+
 /* `n` bytes given to every port of the line `name`, as from one more port
  * that hears nothing: how the core's GNSS receivers speak (section 8.2).
  * 0, or -1 where there is no such line yet. */
@@ -37,6 +54,9 @@ void hull_line_logger(void (*log)(int level, const char *text));
 /* The path of the line's socket, for `name`, into `out`: 0, or -1 where
  * the name is not a line's or XDG_RUNTIME_DIR is unset. */
 int hull_line_path(const char *name, char *out, size_t cap);
+
+/* The same of a CAN bus's. */
+int hull_can_path(const char *name, char *out, size_t cap);
 
 #ifdef __cplusplus
 }

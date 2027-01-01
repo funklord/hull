@@ -172,6 +172,14 @@ typedef struct hull_host_ops {
 	 * port's bytes as a line's are, which the engine closes when the
 	 * machine is done. The fd, or -1 with the reason in `why`. */
 	int  (*gnss)     (hull_core*, const char *air, char *why, size_t cap);
+
+	/* Appended (rule 4): read it only where struct_size reaches it.
+	 * A port on the CAN bus `name` (project.md section 8, CAN), for one
+	 * controller: the machine's end of a socket that keeps records apart,
+	 * each a struct can_frame, which the engine closes when the machine is
+	 * done; core/line.h has the records. The fd, or -1 with the reason in
+	 * `why`. */
+	int  (*can)      (hull_core*, const char *name, char *why, size_t cap);
 } hull_host_ops;
 
 /* ---- Engine operations ---------------------------------------------------

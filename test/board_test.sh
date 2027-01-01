@@ -2930,12 +2930,48 @@ for parts in 'arduino-uno) (i2c (device (type sht31))|is of a board with an ESP3
 	'arduino-uno) (stop (byte 256) (says "x")|N 0 to 255' \
 	'arduino-uno) (speaker "x.wav"|are what an ESP32.s, C3.s, C6.s or S3.s I2S' \
 	'esp32c3) (microphone "none.fw"|is not a WAV file' \
-	'netduino2) (power_cut 3|is of an ESP32'; do
+	'netduino2) (power_cut 3|is of an ESP32' \
+	'arduino-uno) (can "body"|is the CAN controller of an ESP32' \
+	'esp32) (can2 "body"|second CAN controller, which the ESP32-C6 alone has'; do
 	printf '(machine (source "image:none.fw") (backend pc) (tuning (pc (machine %s))))\n' "${parts%%|*}" > "$root/parts.conf"
 	cases=$((cases + 1))
 	out=$(cd "$root" && timeout 30 "$hull" run -f "$root/parts.conf" 2>&1)
 	printf '%s\n' "$out" | grep -q "${parts#*|}" || fail "refused: ${parts#*|}" "$out"
 done
+
+# CAN between three chips, `hull can` and Linux, where MicroPython's three
+# images were fetched above: an ESP32's, a C3's and both of a C6's controllers.
+if [ -f "$root/mp.fw" ] && [ -f "$root/c3.fw" ] && [ -f "$root/c6mp.fw" ]; then
+	printf '(machines\n  (ca (backend pc) (source "image:./mp.fw") (tuning (pc (machine esp32-devkitc) (can "body") (icount 3))))\n  (cc (backend pc) (source "image:./c3.fw") (tuning (pc (machine esp32-c3-devkitm-1) (can "body") (icount 3))))\n  (cx (backend pc) (source "image:./c6mp.fw") (tuning (pc (machine esp32c6) (can "body") (can2 "trunk") (icount 3)))))\n' \
+		> "$root/can.conf"
+	(cd "$root" && XDG_RUNTIME_DIR=$root/run-lora HULL_ESP_LORA_QEMU=$LORA_QEMU \
+		exec timeout -k 2 900 "$hull" run -f "$root/can.conf" > "$root/can.out" 2>&1) &
+	runner=$!
+	tries=0
+	until [ "$(grep -ac 'MicroPython v' "$root/can.out" 2> /dev/null)" -ge 3 ] || [ "$tries" -ge 240 ]; do
+		tries=$((tries + 1))
+		sleep 0.5
+	done
+	sleep 2
+	said=$(XDG_RUNTIME_DIR=$root/run-lora timeout 800 python3 -I "$(cd "$(dirname "$0")" && pwd)/board/mp_can.py" "$hull" 2>&1)
+	for name in ca cc cx; do
+		XDG_RUNTIME_DIR=$root/run-lora timeout 30 "$hull" stop "$name" > /dev/null 2>&1
+	done
+	wait "$runner"
+	total=$(printf '%s\n' "$said" | sed -n 's/^can [0-9]* right of \([0-9]*\)$/\1/p')
+	cases=$((cases + ${total:-1}))
+	printf '%s\n' "$said" | grep '^no virtual CAN'
+	if [ -z "$total" ]; then
+		fail "CAN between an ESP32, a C3 and a C6 did not come to its end" "$said $(tail -c 800 "$root/can.out")"
+	else
+		printf '%s\n' "$said" | grep ' was wanted$' > "$root/can.wrong"
+		while IFS= read -r line; do
+			fail "CAN: ${line%%: *}" "${line#*: }"
+		done < "$root/can.wrong"
+	fi
+else
+	printf 'board: no CAN tried: MicroPython for the ESP32, C3 and C6 not all fetched\n'
+fi
 
 # An Arduino's EEPROM, timer 0, pins, SPM and watchdog, by hull's build of
 # qemu for the AVR, and the power cut in its second EEPROM write.

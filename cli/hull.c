@@ -62,6 +62,7 @@
 #include "doctor.h"
 #include "groups.h"
 #include "cuts.h"
+#include "can.h"
 #include "fleet.h"
 #include "disk.h"
 #include "export.h"
@@ -228,6 +229,7 @@ static void usage(FILE *out)
 	      "                  [--first SEED] [--after SECONDS] [--logs DIR]\n"
 	      "       hull key ID KEY... | hull type ID TEXT | hull screenshot ID FILE\n"
 	      "       hull line NAME [--wait SECONDS]\n"
+	      "       hull can NAME [--listen | --wait SECONDS | --join INTERFACE]\n"
 	      "       hull board ls POOL | hull board fix NAME\n"
 	      "       hull vagrant box add NAME FILE\n"
 	      "       hull setup windows [--index N] [--user NAME] [--virtualbox] [--screen] [--drivers VIRTIO-WIN.iso]\n"
@@ -13603,6 +13605,8 @@ int main(int argc, char **argv)
 	if (strcmp(command, "line") == 0 && (argc == 3 || (argc == 5 && strcmp(argv[3], "--wait") == 0)) &&
 	    argv[2][0] != '-')
 		return line_attach(argv[2], argc == 5 ? strtod(argv[4], NULL) : 1.0);
+	if (strcmp(command, "can") == 0 && argc >= 3 && argv[2][0] != '-')
+		return hull_can(argc, argv);
 	if (strcmp(command, "screenshot") == 0 && argc == 4 && argv[2][0] != '-')
 		return screenshot_of(argv[2], argv[3]);
 	if (strcmp(command, "cuts") == 0)

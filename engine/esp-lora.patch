@@ -16328,28 +16328,34 @@ index 0000000..2b8dbd3
 +
 +#endif
 diff --git a/hw/misc/esp32_dport.c b/hw/misc/esp32_dport.c
-index 1bb2435..ab31277 100644
+index 1bb2435..b518500 100644
 --- a/hw/misc/esp32_dport.c
 +++ b/hw/misc/esp32_dport.c
-@@ -23,6 +23,7 @@
+@@ -23,6 +23,8 @@
  
  #include "hw/misc/esp32_flash_enc.h"
  #include "hw/nvram/esp32_efuse.h"
 +#include "esp32_wlan.h"
++#include "hw/net/can/esp_twai.h"
  
  
  #define ESP32_DPORT_SIZE        (DR_REG_DPORT_APB_BASE - DR_REG_DPORT_BASE)
-@@ -134,6 +135,9 @@ static void esp32_dport_write(void *opaque, hwaddr addr,
+@@ -134,6 +136,14 @@ static void esp32_dport_write(void *opaque, hwaddr addr,
      bool old_state;
      uint32_t old_val;
      switch (addr) {
 +    case A_DPORT_WIFI_BB_CFG:
 +        esp32_wifi_wide(FIELD_EX32(value, DPORT_WIFI_BB_CFG, WIDE));
 +        break;
++    case 0x0c4:     /* PERIP_RST_EN */
++        if (value & BIT(19)) {
++            esp_twai_peripheral_reset(0);
++        }
++        break;
      case A_DPORT_APPCPU_RESET:
          old_state = s->appcpu_reset_state;
          s->appcpu_reset_state = value & 1;
-@@ -235,6 +239,34 @@ static const MemoryRegionOps esp32_dport_ops = {
+@@ -235,6 +245,34 @@ static const MemoryRegionOps esp32_dport_ops = {
      .endianness = DEVICE_LITTLE_ENDIAN,
  };
  
@@ -16384,7 +16390,7 @@ index 1bb2435..ab31277 100644
  static void esp32_cache_data_sync(Esp32CacheRegionState* crs)
  {
      if (crs->cache->dport->flash_blk == NULL) {
-@@ -261,7 +293,7 @@ static void esp32_cache_data_sync(Esp32CacheRegionState* crs)
+@@ -261,7 +299,7 @@ static void esp32_cache_data_sync(Esp32CacheRegionState* crs)
              uint32_t phys_addr = mmu_entry * ESP32_CACHE_PAGE_SIZE;
              blk_pread(crs->cache->dport->flash_blk, phys_addr, ESP32_CACHE_PAGE_SIZE, cache_page, 0);
              if (decrypt) {
@@ -25472,18 +25478,21 @@ index 60eac17..1b960cb 100644
  
  static const TypeInfo esp32c6_modem_info = {
 diff --git a/hw/misc/esp32c6_pcr.c b/hw/misc/esp32c6_pcr.c
-index 68d452e..d23e5f0 100644
+index 68d452e..b0d6d7e 100644
 --- a/hw/misc/esp32c6_pcr.c
 +++ b/hw/misc/esp32c6_pcr.c
-@@ -13,6 +13,7 @@
+@@ -13,8 +13,10 @@
  #include "hw/sysbus.h"
  #include "hw/registerfields.h"
  #include "hw/misc/esp32c6_pcr.h"
 +#include "hw/core/esp_slow_clock.h"
  #include <stdlib.h>
  #include <time.h>
++#include "hw/net/can/esp_twai.h"
  
-@@ -30,8 +31,14 @@ REG32(PCR_SYSCLK_CONF,   0x110)
+ /* ======================================================================
+  * ESP32-C6 PCR / SYSCON register layout.
+@@ -30,8 +32,17 @@ REG32(PCR_SYSCLK_CONF,   0x110)
      FIELD(PCR_SYSCLK_CONF, HS_DIV_NUM,    8,  8)
      FIELD(PCR_SYSCLK_CONF, SOC_CLK_SEL,   16, 2)
      FIELD(PCR_SYSCLK_CONF, CLK_XTAL_FREQ, 24, 7)
@@ -25495,10 +25504,13 @@ index 68d452e..d23e5f0 100644
 +#define PCR_TIMER_CLK_FIRST 0x40
 +#define PCR_TIMER_CLK_LAST  0x50
 +
++#define PCR_TWAI0_CONF      0x5c
++#define PCR_TWAI1_CONF      0x64
++
  /* SOC_CLK_SEL values (matching IDF's SOC_CPU_CLK_SRC_*) */
  #define PCR_SYSCLK_SEL_PLL  1
  
-@@ -49,16 +56,9 @@ REG32(SYSCON_ORIGIN,     0x3F8) /* QEMU magic identifier "QEMU" */
+@@ -49,16 +60,9 @@ REG32(SYSCON_ORIGIN,     0x3F8) /* QEMU magic identifier "QEMU" */
  
  static uint64_t esp32c6_pcr_read(void *opaque, hwaddr addr, unsigned int size)
  {
@@ -25517,7 +25529,7 @@ index 68d452e..d23e5f0 100644
      case A_SYSCON_RND_DATA: {
          static bool init;
          if (!init) {
-@@ -68,27 +68,58 @@ static uint64_t esp32c6_pcr_read(void *opaque, hwaddr addr, unsigned int size)
+@@ -68,27 +72,61 @@ static uint64_t esp32c6_pcr_read(void *opaque, hwaddr addr, unsigned int size)
          return rand();
      }
  
@@ -25583,11 +25595,14 @@ index 68d452e..d23e5f0 100644
 +        if (was != value && addr >= PCR_TIMER_CLK_FIRST && addr <= PCR_TIMER_CLK_LAST) {
 +            esp_timer_clock_changed();
 +        }
++        if ((addr == PCR_TWAI0_CONF || addr == PCR_TWAI1_CONF) && (value & ~was & BIT(1))) {
++            esp_twai_peripheral_reset(addr == PCR_TWAI1_CONF);
++        }
 +    }
  }
  
  static const MemoryRegionOps esp32c6_pcr_ops = {
-@@ -110,6 +141,7 @@ static void esp32c6_pcr_init(Object *obj)
+@@ -110,6 +148,7 @@ static void esp32c6_pcr_init(Object *obj)
  
  static void esp32c6_pcr_class_init(ObjectClass *klass, void *data)
  {
@@ -33535,6 +33550,1614 @@ index 7fcc0d7..5162f5a 100644
 +config ENC28J60
 +    bool
 +    depends on SSI
+diff --git a/hw/net/can/can_core_port.c b/hw/net/can/can_core_port.c
+new file mode 100644
+index 0000000..b23fb94
+--- /dev/null
++++ b/hw/net/can/can_core_port.c
+@@ -0,0 +1,191 @@
++/*
++ * A can-bus joined to one in hull's core by a character device
++ * (core/line.c in hull): each frame is a record of 16 bytes, Linux's
++ * struct can_frame. One with the error flag in its id is no frame: its data
++ * says, of the side it comes from, in byte 0 whether anybody would
++ * acknowledge a frame, in byte 1 whether a frame would be spoilt (from here:
++ * whether a frame at another rate would, by a controller not yet error
++ * passive) and in bytes 4 to 7 the bit rate, or, with byte 2 set, only that a
++ * frame was spoilt on the wire.
++ *
++ * This program is free software; you can redistribute it and/or modify
++ * it under the terms of the GNU General Public License version 2 or
++ * (at your option) any later version.
++ */
++#include "qemu/osdep.h"
++#include "qapi/error.h"
++#include "qemu/log.h"
++#include "qemu/module.h"
++#include "chardev/char-fe.h"
++#include "hw/qdev-properties.h"
++#include "hw/qdev-properties-system.h"
++#include "net/can_emu.h"
++
++#define TYPE_CAN_CORE_PORT "can-core-port"
++OBJECT_DECLARE_SIMPLE_TYPE(CanCorePort, CAN_CORE_PORT)
++
++#define RECORD 16
++
++struct CanCorePort {
++    DeviceState parent_obj;
++    CharBackend chardev;
++    CanBusState *canbus;
++    CanBusClientState client;
++    uint8_t record[RECORD];
++    unsigned have;
++    bool acknowledged;      /* by one of the far side's */
++    bool spoilt;            /* by one of them at another rate */
++    uint8_t said[8];        /* of this side */
++    bool told;
++};
++
++static void can_core_port_say(CanCorePort *s, const qemu_can_frame *frame, uint32_t id, const uint8_t *data)
++{
++    uint8_t record[RECORD] = { 0 };
++
++    memcpy(record, &id, sizeof(id));
++    if (frame != NULL) {
++        record[4] = MIN(frame->can_dlc, 8);
++        memcpy(record + 8, frame->data, 8);
++    } else {
++        record[4] = 8;
++        memcpy(record + 8, data, 8);
++    }
++    if (qemu_chr_fe_write_all(&s->chardev, record, RECORD) != RECORD) {
++        qemu_log_mask(LOG_GUEST_ERROR, "can: the core took no record of the bus\n");
++    }
++}
++
++/* Whether this side acknowledges, said where it is not what was said last. */
++static void can_core_port_changed(CanBusClientState *client)
++{
++    CanCorePort *s = container_of(client, CanCorePort, client);
++    uint8_t now[8] = { can_bus_client_acknowledged(client) };
++    CanBusClientState *peer = can_bus_client_other(client);
++
++    if (peer != NULL) {
++        now[1] = now[0] && !peer->passive;
++        stl_he_p(now + 4, peer->rate);
++    }
++    if (!s->told || memcmp(s->said, now, sizeof(now)) != 0) {
++        s->told = true;
++        memcpy(s->said, now, sizeof(now));
++        can_core_port_say(s, NULL, QEMU_CAN_ERR_FLAG, now);
++    }
++}
++
++static bool can_core_port_can_receive(CanBusClientState *client)
++{
++    return true;
++}
++
++static bool can_core_port_acknowledges(CanBusClientState *client)
++{
++    return container_of(client, CanCorePort, client)->acknowledged;
++}
++
++static bool can_core_port_spoils(CanBusClientState *client)
++{
++    return container_of(client, CanCorePort, client)->spoilt;
++}
++
++static ssize_t can_core_port_receive(CanBusClientState *client, const qemu_can_frame *frames, size_t count)
++{
++    CanCorePort *s = container_of(client, CanCorePort, client);
++
++    for (size_t i = 0; i < count; i++) {
++        static const uint8_t spoilt[8] = { [2] = 1 };
++
++        if (frames[i].can_id & QEMU_CAN_ERR_FLAG) {
++            can_core_port_say(s, NULL, QEMU_CAN_ERR_FLAG, spoilt);
++        } else if (!(frames[i].flags & QEMU_CAN_FRMF_TYPE_FD)) {
++            can_core_port_say(s, &frames[i], frames[i].can_id, NULL);
++        }
++    }
++    return count;
++}
++
++static CanBusClientInfo can_core_port_info = {
++    .can_receive  = can_core_port_can_receive,
++    .receive      = can_core_port_receive,
++    .acknowledges = can_core_port_acknowledges,
++    .spoils       = can_core_port_spoils,
++    .changed      = can_core_port_changed,
++};
++
++static int can_core_port_room(void *opaque)
++{
++    return RECORD - CAN_CORE_PORT(opaque)->have;
++}
++
++static void can_core_port_heard(void *opaque, const uint8_t *bytes, int size)
++{
++    CanCorePort *s = CAN_CORE_PORT(opaque);
++    qemu_can_frame frame = { 0 };
++
++    memcpy(s->record + s->have, bytes, size);
++    s->have += size;
++    if (s->have < RECORD) {
++        return;
++    }
++    s->have = 0;
++    memcpy(&frame.can_id, s->record, sizeof(frame.can_id));
++    if ((frame.can_id & QEMU_CAN_ERR_FLAG) && s->record[10] == 0) {
++        s->acknowledged = s->record[8] != 0;
++        s->spoilt = s->record[9] != 0;
++        return;
++    }
++    frame.can_dlc = MIN(s->record[4], 8);
++    memcpy(frame.data, s->record + 8, 8);
++    can_bus_client_send(&s->client, &frame, 1);
++}
++
++static void can_core_port_realize(DeviceState *dev, Error **errp)
++{
++    CanCorePort *s = CAN_CORE_PORT(dev);
++
++    if (s->canbus == NULL || !qemu_chr_fe_backend_connected(&s->chardev)) {
++        error_setg(errp, TYPE_CAN_CORE_PORT ": wants canbus and chardev");
++        return;
++    }
++    s->client.info = &can_core_port_info;
++    can_bus_insert_client(s->canbus, &s->client);
++    qemu_chr_fe_set_handlers(&s->chardev, can_core_port_room, can_core_port_heard, NULL, NULL, s, NULL, true);
++    can_core_port_changed(&s->client);
++}
++
++static void can_core_port_init(Object *obj)
++{
++    object_property_add_link(obj, "canbus", TYPE_CAN_BUS, (Object **)&CAN_CORE_PORT(obj)->canbus,
++                             qdev_prop_allow_set_link_before_realize, 0);
++}
++
++static Property can_core_port_properties[] = {
++    DEFINE_PROP_CHR("chardev", CanCorePort, chardev),
++    DEFINE_PROP_END_OF_LIST(),
++};
++
++static void can_core_port_class_init(ObjectClass *klass, void *data)
++{
++    DeviceClass *dc = DEVICE_CLASS(klass);
++
++    dc->realize = can_core_port_realize;
++    dc->hotpluggable = false;
++    set_bit(DEVICE_CATEGORY_NETWORK, dc->categories);
++    device_class_set_props(dc, can_core_port_properties);
++}
++
++static const TypeInfo can_core_port_type = {
++    .name = TYPE_CAN_CORE_PORT,
++    .parent = TYPE_DEVICE,
++    .instance_size = sizeof(CanCorePort),
++    .instance_init = can_core_port_init,
++    .class_init = can_core_port_class_init,
++};
++
++static void can_core_port_register(void)
++{
++    type_register_static(&can_core_port_type);
++}
++
++type_init(can_core_port_register)
+diff --git a/hw/net/can/esp32_twai.c b/hw/net/can/esp32_twai.c
+deleted file mode 100644
+index f613c8f..0000000
+--- a/hw/net/can/esp32_twai.c
++++ /dev/null
+@@ -1,180 +0,0 @@
+-/*
+- * ESP32 TWAI (Two-Wire Automotive Interface) emulation
+- *
+- * Copyright (c) 2025 Espressif Systems (Shanghai) Co. Ltd.
+- *
+- * The ESP32 TWAI peripheral is a CAN 2.0B controller based on SJA1000.
+- * It supports standard frame format (11-bit ID) and extended frame format
+- * (29-bit ID) with programmable bit rate up to 1 Mbps.
+- *
+- * This program is free software; you can redistribute it and/or modify
+- * it under the terms of the GNU General Public License version 2 or
+- * (at your option) any later version.
+- */
+-
+-#include "qemu/osdep.h"
+-#include "qemu/log.h"
+-#include "qemu/module.h"
+-#include "qapi/error.h"
+-#include "qemu/error-report.h"
+-#include "hw/net/can/esp32_twai.h"
+-#include "hw/net/can/can_sja1000.h"
+-#include "qom/object.h"
+-#include "hw/qdev-properties.h"
+-#include "migration/vmstate.h"
+-#include "net/can_emu.h"
+-
+-/* Device properties */
+-static Property esp32_twai_properties[] = {
+-    DEFINE_PROP_END_OF_LIST(),
+-};
+-
+-/* Migration state description */
+-static const VMStateDescription vmstate_esp32_twai = {
+-    .name = TYPE_ESP32_TWAI,
+-    .version_id = 1,
+-    .minimum_version_id = 1,
+-    .fields = (VMStateField[]) {
+-        VMSTATE_STRUCT(sja_state, Esp32TWAIState, 0, vmstate_can_sja, CanSJA1000State),
+-        VMSTATE_END_OF_LIST()
+-    }
+-};
+-
+-/* Reset handler */
+-static void esp32_twai_reset(Object *obj, ResetType type)
+-{
+-    Esp32TWAIState *s = ESP32_TWAI(obj);
+-
+-    /* Reset underlying SJA1000 hardware to its default state */
+-    can_sja_hardware_reset(&s->sja_state);
+-}
+-
+-/* Interrupt handler for SJA1000 events */
+-static void esp32_twai_irq_handler(void *opaque, int irq_num, int level)
+-{
+-    Esp32TWAIState *d = opaque;
+-
+-    qemu_set_irq(d->irq, level);
+-}
+-
+-/* Memory-mapped I/O read handler for the TWAI peripheral.
+- * Maps ESP32 TWAI register accesses to the underlying SJA1000 controller.
+- */
+-static uint64_t esp32_twai_read(void *opaque, hwaddr addr, unsigned int size)
+-{
+-    Esp32TWAIState *s = ESP32_TWAI(opaque);
+-    /* 
+-    * ESP32 TWAI registers are 32-bit aligned, but SJA1000 expects byte offsets.
+-    * Shift addr right by 2 to convert from word address to SJA1000 register index.
+-    */
+-    const uint64_t sja_addr = addr >> 2;
+-    uint8_t value;
+-    if ((s->sja_state.clock & 0x80) && sja_addr == SJA_RMC) {
+-        /* PeliCAN Mode */
+-        value = s->sja_state.rxmsg_cnt;
+-    } else {
+-        value = can_sja_mem_read(&s->sja_state, sja_addr, 1) & 0xFF;
+-    }
+-
+-    return value;
+-}
+-
+-/* Memory-mapped I/O write handler for the TWAI peripheral.
+- * Maps ESP32 TWAI register accesses to the underlying SJA1000 controller.
+- */
+-static void esp32_twai_write(void *opaque, hwaddr addr, uint64_t value,
+-                            unsigned int size)
+-{
+-    Esp32TWAIState *s = ESP32_TWAI(opaque);
+-    /* 
+-    * ESP32 TWAI registers are 32-bit aligned, but SJA1000 expects byte offsets.
+-    * Shift addr right by 2 to convert from word address to SJA1000 register index.
+-    */
+-    const uint64_t sja_addr = addr >> 2;
+-
+-    if (sja_addr == SJA_CDR) {
+-        value |= 0x80;
+-    }
+-
+-    can_sja_mem_write(&s->sja_state, sja_addr, value, size);
+-}
+-
+-static void esp32_twai_init(Object * obj)
+-{
+-    Esp32TWAIState *s = ESP32_TWAI(obj);
+-    SysBusDevice *sbd = SYS_BUS_DEVICE(obj);
+-    Esp32TWAIClass *twai_class = ESP32_TWAI_GET_CLASS(obj);
+-
+-    /* Set up MMIO operations */
+-    s->twai_ops = (MemoryRegionOps) {
+-        .read = twai_class->twai_read,
+-        .write = twai_class->twai_write,
+-        .endianness = DEVICE_LITTLE_ENDIAN,
+-    };
+-
+-    /* Initialize MMIO region */
+-    memory_region_init_io(&s->iomem, obj, &s->twai_ops, s,
+-                         TYPE_ESP32_TWAI, ESP32_TWAI_MEM_SIZE);
+-    sysbus_init_mmio(sbd, &s->iomem);
+-    sysbus_init_irq(sbd, &s->irq);
+-
+-    /* Add CAN bus link property */
+-    object_property_add_link(obj, "canbus", TYPE_CAN_BUS,
+-                           (Object **)&s->canbus,
+-                           qdev_prop_allow_set_link_before_realize,
+-                           0);    
+-}
+-
+-/* Device realization */
+-static void esp32_twai_realize(DeviceState *dev, Error **errp)
+-{
+-    Esp32TWAIState *s = ESP32_TWAI(dev);
+-
+-    /* Set up interrupt handling */
+-    s->irq_handler = qemu_allocate_irq(esp32_twai_irq_handler, s, 0);
+-    
+-    /* Initialize SJA1000 controller */
+-    can_sja_init(&s->sja_state, s->irq_handler);
+-
+-    /* Connect to CAN bus */
+-    if (s->canbus) {
+-        if (can_sja_connect_to_bus(&s->sja_state, s->canbus) < 0) {
+-            error_setg(errp, "Failed to connect TWAI to CAN bus");
+-            return;
+-        }
+-    }
+-}
+-
+-/* Class initialization */
+-static void esp32_twai_class_init(ObjectClass *klass, void *data)
+-{
+-    DeviceClass *dc = DEVICE_CLASS(klass);
+-    ResettableClass *rc = RESETTABLE_CLASS(klass);
+-    Esp32TWAIClass *twai_class = ESP32_TWAI_CLASS(klass);
+-    
+-    /* Set up virtual methods */
+-    twai_class->twai_read = esp32_twai_read;
+-    twai_class->twai_write = esp32_twai_write;
+-    
+-    /* Set up device class methods */
+-    rc->phases.hold = esp32_twai_reset;
+-    dc->realize = esp32_twai_realize;
+-    dc->vmsd = &vmstate_esp32_twai;
+-    device_class_set_props(dc, esp32_twai_properties);
+-}
+-
+-static const TypeInfo esp32_twai_type_info = {
+-    .name = TYPE_ESP32_TWAI,
+-    .parent = TYPE_SYS_BUS_DEVICE,
+-    .instance_size = sizeof(Esp32TWAIState),
+-    .instance_init = esp32_twai_init,
+-    .class_size = sizeof(Esp32TWAIClass),
+-    .class_init = esp32_twai_class_init,
+-};
+-
+-static void esp32_twai_register_types(void)
+-{
+-    type_register_static(&esp32_twai_type_info);
+-}
+-
+-type_init(esp32_twai_register_types)
+\ No newline at end of file
+diff --git a/hw/net/can/esp32_twai.h b/hw/net/can/esp32_twai.h
+deleted file mode 100644
+index 0077601..0000000
+--- a/hw/net/can/esp32_twai.h
++++ /dev/null
+@@ -1,45 +0,0 @@
+-/*
+- * ESP32 TWAI (Two-Wire Automotive Interface) emulation
+- *
+- * Copyright (c) 2025 Espressif Systems (Shanghai) Co. Ltd.
+- *
+- * This program is free software; you can redistribute it and/or modify
+- * it under the terms of the GNU General Public License version 2 or
+- * (at your option) any later version.
+- */
+-
+-#ifndef ESP32_TWAI_H
+-#define ESP32_TWAI_H
+-
+-#include "hw/sysbus.h"
+-#include "net/can_emu.h"
+-#include "hw/irq.h"
+-#include "hw/net/can/can_sja1000.h"
+-
+-#define TYPE_ESP32_TWAI "esp32.twai"
+-#define ESP32_TWAI(obj) OBJECT_CHECK(Esp32TWAIState, (obj), TYPE_ESP32_TWAI)
+-#define ESP32_TWAI_CLASS(klass) OBJECT_CLASS_CHECK(Esp32TWAIClass, klass, TYPE_ESP32_TWAI)
+-#define ESP32_TWAI_GET_CLASS(obj) OBJECT_GET_CLASS(Esp32TWAIClass, obj, TYPE_ESP32_TWAI)
+-
+-/* ESP32 uses 32-bit aligned addresses, so multiply SJA1000 memory size by 4 */
+-#define ESP32_TWAI_MEM_SIZE (CAN_SJA_MEM_SIZE << 2)
+-
+-typedef struct Esp32TWAIState {
+-    SysBusDevice parent_obj;
+-    MemoryRegion iomem;
+-    MemoryRegionOps twai_ops;     /* TWAI MMIO operations */
+-    CanSJA1000State sja_state;    /* Underlying SJA1000 controller state */
+-    qemu_irq irq;                 /* System bus IRQ */
+-    qemu_irq irq_handler;         /* Interrupt proxy handler */
+-    CanBusState *canbus;         /* CAN bus interface */
+-} Esp32TWAIState;
+-
+-typedef struct Esp32TWAIClass {
+-    SysBusDeviceClass parent_class;
+-    
+-    /* Virtual methods for MMIO operations */
+-    void (*twai_write)(void *opaque, hwaddr addr, uint64_t value, unsigned int size);
+-    uint64_t (*twai_read)(void *opaque, hwaddr addr, unsigned int size);
+-} Esp32TWAIClass;
+-
+-#endif /* ESP32_TWAI_H */
+\ No newline at end of file
+diff --git a/hw/net/can/esp32c3_twai.c b/hw/net/can/esp32c3_twai.c
+deleted file mode 100644
+index 9dfc40c..0000000
+--- a/hw/net/can/esp32c3_twai.c
++++ /dev/null
+@@ -1,96 +0,0 @@
+-/*
+- * ESP32-C3 TWAI (Two-Wire Automotive Interface) emulation
+- *
+- * Copyright (c) 2025 Espressif Systems (Shanghai) Co. Ltd.
+- *
+- * The ESP32-C3 TWAI peripheral is identical to ESP32 TWAI controller.
+- * It supports standard frame format (11-bit ID) and extended frame format
+- * (29-bit ID) with programmable bit rate up to 1 Mbps.
+- *
+- * This program is free software; you can redistribute it and/or modify
+- * it under the terms of the GNU General Public License version 2 or
+- * (at your option) any later version.
+- */
+-
+-#include "qemu/osdep.h"
+-#include "qemu/log.h"
+-#include "qemu/module.h"
+-#include "qapi/error.h"
+-#include "qemu/error-report.h"
+-#include "hw/net/can/esp32c3_twai.h"
+-
+-static uint64_t esp32c3_twai_read(void *opaque, hwaddr addr, unsigned int size)
+-{
+-    Esp32C3TWAIClass *class = ESP32C3_TWAI_GET_CLASS(opaque);
+-
+-    return class->parent_twai_read(opaque, addr, size);
+-}
+-
+-static void esp32c3_twai_write(void *opaque, hwaddr addr, uint64_t value,
+-                               unsigned int size)
+-{
+-    Esp32C3TWAIClass *class = ESP32C3_TWAI_GET_CLASS(opaque);
+-    class->parent_twai_write(opaque, addr, value, size);
+-}
+-
+-static void esp32c3_twai_realize(DeviceState *dev, Error **errp)
+-{
+-    Esp32C3TWAIClass *esp32c3_class = ESP32C3_TWAI_GET_CLASS(dev);
+-    Esp32TWAIState *s = ESP32_TWAI(dev);
+-
+-    esp32c3_class->parent_realize(dev, errp);
+-
+-    /* ESP32-C3 hardware defaults to PeliCAN mode and doesn't support BasicCAN */
+-    s->sja_state.clock |= 0x80;
+-}
+-
+-static void esp32c3_twai_reset(Object *obj, ResetType type)
+-{
+-    Esp32C3TWAIState *s = ESP32C3_TWAI(obj);
+-    Esp32C3TWAIClass *esp32c3_class = ESP32C3_TWAI_GET_CLASS(obj);
+-    
+-    esp32c3_class->parent_reset(obj, type);
+-    
+-    /* ESP32-C3 hardware is always in PeliCAN mode */
+-    s->parent.sja_state.clock |= 0x80;
+-}
+-
+-static void esp32c3_twai_init(Object *obj)
+-{
+-    /* Parent class init is called automatically by QOM */
+-}
+-
+-static void esp32c3_twai_class_init(ObjectClass *klass, void *data)
+-{
+-    DeviceClass *dc = DEVICE_CLASS(klass);
+-    ResettableClass *rc = RESETTABLE_CLASS(klass);
+-    Esp32C3TWAIClass *esp32c3_class = ESP32C3_TWAI_CLASS(klass);
+-    Esp32TWAIClass *esp32_class = ESP32_TWAI_CLASS(klass);
+-
+-    device_class_set_parent_realize(dc, esp32c3_twai_realize, &esp32c3_class->parent_realize);
+-
+-    esp32c3_class->parent_reset = rc->phases.hold;
+-    rc->phases.hold = esp32c3_twai_reset;
+-
+-    esp32c3_class->parent_twai_write = esp32_class->twai_write;
+-    esp32c3_class->parent_twai_read = esp32_class->twai_read;
+-    
+-    esp32_class->twai_write = esp32c3_twai_write;
+-    esp32_class->twai_read = esp32c3_twai_read;
+-}
+-
+-static const TypeInfo esp32c3_twai_type_info = {
+-    .name = TYPE_ESP32C3_TWAI,
+-    .parent = TYPE_ESP32_TWAI,
+-    .instance_size = sizeof(Esp32C3TWAIState),
+-    .instance_init = esp32c3_twai_init,
+-    .class_size = sizeof(Esp32C3TWAIClass),
+-    .class_init = esp32c3_twai_class_init,
+-};
+-
+-static void esp32c3_twai_register_types(void)
+-{
+-    type_register_static(&esp32c3_twai_type_info);
+-}
+-
+-type_init(esp32c3_twai_register_types)
+\ No newline at end of file
+diff --git a/hw/net/can/esp32c3_twai.h b/hw/net/can/esp32c3_twai.h
+deleted file mode 100644
+index ea6fa3a..0000000
+--- a/hw/net/can/esp32c3_twai.h
++++ /dev/null
+@@ -1,34 +0,0 @@
+-/*
+- * ESP32-C3 TWAI (Two-Wire Automotive Interface) emulation
+- *
+- * Copyright (c) 2025 Espressif Systems (Shanghai) Co. Ltd.
+- *
+- * This program is free software; you can redistribute it and/or modify
+- * it under the terms of the GNU General Public License version 2 or
+- * (at your option) any later version.
+- */
+-#ifndef ESP32C3_TWAI_H
+-#define ESP32C3_TWAI_H
+-
+-#include "hw/net/can/esp32_twai.h"
+-
+-#define TYPE_ESP32C3_TWAI "esp32c3.twai"
+-#define ESP32C3_TWAI(obj) OBJECT_CHECK(Esp32C3TWAIState, (obj), TYPE_ESP32C3_TWAI)
+-#define ESP32C3_TWAI_CLASS(klass) OBJECT_CLASS_CHECK(Esp32C3TWAIClass, klass, TYPE_ESP32C3_TWAI)
+-#define ESP32C3_TWAI_GET_CLASS(obj) OBJECT_GET_CLASS(Esp32C3TWAIClass, obj, TYPE_ESP32C3_TWAI)
+-
+-typedef struct Esp32C3TWAIState {
+-    Esp32TWAIState parent;
+-} Esp32C3TWAIState;
+-
+-typedef struct Esp32C3TWAIClass {
+-    Esp32TWAIClass parent_class;
+-
+-    /* Parent class method pointers for inheritance */
+-    DeviceRealize parent_realize;
+-    void (*parent_reset)(Object *obj, ResetType type);
+-    void (*parent_twai_write)(void *opaque, hwaddr addr, uint64_t value, unsigned int size);
+-    uint64_t (*parent_twai_read)(void *opaque, hwaddr addr, unsigned int size);
+-} Esp32C3TWAIClass;
+-
+-#endif
+\ No newline at end of file
+diff --git a/hw/net/can/esp32s3_twai.c b/hw/net/can/esp32s3_twai.c
+deleted file mode 100644
+index a31c6a6..0000000
+--- a/hw/net/can/esp32s3_twai.c
++++ /dev/null
+@@ -1,97 +0,0 @@
+-/*
+- * ESP32-S3 TWAI (Two-Wire Automotive Interface) emulation
+- *
+- * Copyright (c) 2025 Espressif Systems (Shanghai) Co. Ltd.
+- *
+- * The ESP32-S3 TWAI peripheral is identical to ESP32 TWAI controller.
+- * It supports standard frame format (11-bit ID) and extended frame format
+- * (29-bit ID) with programmable bit rate up to 1 Mbps.
+- *
+- * This program is free software; you can redistribute it and/or modify
+- * it under the terms of the GNU General Public License version 2 or
+- * (at your option) any later version.
+- */
+-
+-#include "qemu/osdep.h"
+-#include "qemu/log.h"
+-#include "qemu/module.h"
+-#include "qapi/error.h"
+-#include "qemu/error-report.h"
+-#include "hw/net/can/esp32s3_twai.h"
+-
+-static uint64_t esp32s3_twai_read(void *opaque, hwaddr addr, unsigned int size)
+-{
+-    Esp32S3TWAIClass *class = ESP32S3_TWAI_GET_CLASS(opaque);
+-
+-    return class->parent_twai_read(opaque, addr, size);
+-}
+-
+-static void esp32s3_twai_write(void *opaque, hwaddr addr, uint64_t value,
+-                               unsigned int size)
+-{
+-    Esp32S3TWAIClass *class = ESP32S3_TWAI_GET_CLASS(opaque);
+-    class->parent_twai_write(opaque, addr, value, size);
+-}
+-
+-/* Implementation of ESP32-S3 TWAI device */
+-static void esp32s3_twai_realize(DeviceState *dev, Error **errp)
+-{
+-    Esp32S3TWAIClass *esp32s3_class = ESP32S3_TWAI_GET_CLASS(dev);
+-    Esp32TWAIState *s = ESP32_TWAI(dev);
+-
+-    esp32s3_class->parent_realize(dev, errp);
+-
+-    /* ESP32-S3 hardware defaults to PeliCAN mode and doesn't support BasicCAN */
+-    s->sja_state.clock |= 0x80;
+-}
+-
+-static void esp32s3_twai_reset(Object *obj, ResetType type)
+-{
+-    Esp32S3TWAIState *s = ESP32S3_TWAI(obj);
+-    Esp32S3TWAIClass *esp32s3_class = ESP32S3_TWAI_GET_CLASS(obj);
+-    
+-    esp32s3_class->parent_reset(obj, type);
+-    
+-    /* ESP32-S3 hardware is always in PeliCAN mode */
+-    s->parent.sja_state.clock |= 0x80;
+-}
+-
+-static void esp32s3_twai_init(Object *obj)
+-{
+-    /* Parent class init is called automatically by QOM */
+-}
+-
+-static void esp32s3_twai_class_init(ObjectClass *klass, void *data)
+-{
+-    DeviceClass *dc = DEVICE_CLASS(klass);
+-    ResettableClass *rc = RESETTABLE_CLASS(klass);
+-    Esp32S3TWAIClass *esp32s3_class = ESP32S3_TWAI_CLASS(klass);
+-    Esp32TWAIClass *esp32_class = ESP32_TWAI_CLASS(klass);
+-
+-    device_class_set_parent_realize(dc, esp32s3_twai_realize, &esp32s3_class->parent_realize);
+-
+-    esp32s3_class->parent_reset = rc->phases.hold;
+-    rc->phases.hold = esp32s3_twai_reset;
+-
+-    esp32s3_class->parent_twai_write = esp32_class->twai_write;
+-    esp32s3_class->parent_twai_read = esp32_class->twai_read;
+-    
+-    esp32_class->twai_write = esp32s3_twai_write;
+-    esp32_class->twai_read = esp32s3_twai_read;
+-}
+-
+-static const TypeInfo esp32s3_twai_type_info = {
+-    .name = TYPE_ESP32S3_TWAI,
+-    .parent = TYPE_ESP32_TWAI,
+-    .instance_size = sizeof(Esp32S3TWAIState),
+-    .instance_init = esp32s3_twai_init,
+-    .class_size = sizeof(Esp32S3TWAIClass),
+-    .class_init = esp32s3_twai_class_init,
+-};
+-
+-static void esp32s3_twai_register_types(void)
+-{
+-    type_register_static(&esp32s3_twai_type_info);
+-}
+-
+-type_init(esp32s3_twai_register_types) 
+\ No newline at end of file
+diff --git a/hw/net/can/esp32s3_twai.h b/hw/net/can/esp32s3_twai.h
+deleted file mode 100644
+index 9b01077..0000000
+--- a/hw/net/can/esp32s3_twai.h
++++ /dev/null
+@@ -1,37 +0,0 @@
+-/*
+- * ESP32-S3 TWAI (Two-Wire Automotive Interface) emulation
+- *
+- * Copyright (c) 2025 Espressif Systems (Shanghai) Co. Ltd.
+- *
+- * This program is free software; you can redistribute it and/or modify
+- * it under the terms of the GNU General Public License version 2 or
+- * (at your option) any later version.
+- */
+-#ifndef ESP32S3_TWAI_H
+-#define ESP32S3_TWAI_H
+-
+-#include "hw/net/can/esp32_twai.h"
+-
+-/* Device type name */
+-#define TYPE_ESP32S3_TWAI "esp32s3.twai"
+-#define ESP32S3_TWAI(obj) OBJECT_CHECK(Esp32S3TWAIState, (obj), TYPE_ESP32S3_TWAI)
+-#define ESP32S3_TWAI_CLASS(klass) OBJECT_CLASS_CHECK(Esp32S3TWAIClass, klass, TYPE_ESP32S3_TWAI)
+-#define ESP32S3_TWAI_GET_CLASS(obj) OBJECT_GET_CLASS(Esp32S3TWAIClass, obj, TYPE_ESP32S3_TWAI)
+-
+-/* ESP32-S3 TWAI device state */
+-typedef struct Esp32S3TWAIState {
+-    Esp32TWAIState parent;
+-} Esp32S3TWAIState;
+-
+-/* ESP32-S3 TWAI device class */
+-typedef struct Esp32S3TWAIClass {
+-    Esp32TWAIClass parent_class;
+-
+-    /* Parent class method pointers for inheritance */
+-    DeviceRealize parent_realize;
+-    void (*parent_reset)(Object *obj, ResetType type);
+-    void (*parent_twai_write)(void *opaque, hwaddr addr, uint64_t value, unsigned int size);
+-    uint64_t (*parent_twai_read)(void *opaque, hwaddr addr, unsigned int size);
+-} Esp32S3TWAIClass;
+-
+-#endif 
+\ No newline at end of file
+diff --git a/hw/net/can/esp_twai.c b/hw/net/can/esp_twai.c
+new file mode 100644
+index 0000000..81d1e16
+--- /dev/null
++++ b/hw/net/can/esp_twai.c
+@@ -0,0 +1,778 @@
++/*
++ * The TWAI controllers of the ESP32, C3, S3 and C6: CAN 2.0B, an SJA1000's
++ * PeliCAN registers a word apart.
++ *
++ * A frame takes its time on the wire, by the bit timing set and without the
++ * stuffed bits, and is acknowledged where anybody on the bus would: no bus,
++ * or nobody else on it, and it is sent again and again, the controller error
++ * passive, as on a board whose wires go nowhere. Errors are a test's to make
++ * ("errors", the next so many attempts spoilt; "short", the wires held
++ * together), and the two counters, the warning, error passive, bus-off and
++ * the 128 times 11 quiet bits back from it follow from them.
++ *
++ * The receive FIFO is 64 bytes: a frame that does not fit is counted and not
++ * kept, which the ESP32 says by the overrun status and the others by the
++ * status of the frame itself as well.
++ *
++ * Not modelled: lost arbitration, as frames meet nobody else's on the wire;
++ * another node at another bit rate; sleep, the clock output and the C6's
++ * standby pin and idle interrupt, whose registers are kept.
++ *
++ * This program is free software; you can redistribute it and/or modify
++ * it under the terms of the GNU General Public License version 2 or
++ * (at your option) any later version.
++ */
++#include "qemu/osdep.h"
++#include "qemu/log.h"
++#include "qemu/module.h"
++#include "qapi/error.h"
++#include "hw/irq.h"
++#include "hw/qdev-properties.h"
++#include "migration/vmstate.h"
++#include "esp_twai.h"
++
++/* The registers, by their number. */
++enum {
++    MODE, COMMAND, STATUS, INTERRUPT, ENABLE, TIMING0 = 6, TIMING1, LOST = 11, ERROR_CODE,
++    WARNING_LIMIT, RX_ERRORS, TX_ERRORS, BUFFER, FRAMES = 29, DIVIDER = 31, MORE
++};
++
++#define MODE_RESET       BIT(0)
++#define MODE_LISTEN      BIT(1)
++#define MODE_SELF_TEST   BIT(2)
++#define MODE_SINGLE      BIT(3)     /* one filter, not two */
++
++#define COMMAND_SEND     BIT(0)
++#define COMMAND_ABORT    BIT(1)
++#define COMMAND_RELEASE  BIT(2)
++#define COMMAND_OVERRUN  BIT(3)
++#define COMMAND_SELF     BIT(4)
++
++#define STATUS_RECEIVED  BIT(0)
++#define STATUS_OVERRUN   BIT(1)
++#define STATUS_FREE      BIT(2)
++#define STATUS_COMPLETE  BIT(3)
++#define STATUS_SENDING   BIT(5)
++#define STATUS_WARNING   BIT(6)
++#define STATUS_BUS_OFF   BIT(7)
++#define STATUS_MISSED    BIT(8)
++
++#define INT_RECEIVED     BIT(0)
++#define INT_SENT         BIT(1)
++#define INT_WARNING      BIT(2)     /* the warning or the bus-off status changed */
++#define INT_OVERRUN      BIT(3)
++#define INT_PASSIVE      BIT(5)
++#define INT_BUS_ERROR    BIT(7)
++
++/* ERROR_CODE: what kind, seen by the receiver, and where. */
++#define ERROR_BIT        (0u << 6)
++#define ERROR_STUFF      (2u << 6)
++#define ERROR_OTHER      (3u << 6)
++#define ERROR_RECEIVING  BIT(5)
++#define AT_START         0x03u
++#define AT_CHECK         0x08u      /* the CRC */
++#define AT_DATA          0x0au
++#define AT_ACKNOWLEDGE   0x19u
++
++#define PASSIVE          128u
++#define QUIET_TIMES      128u       /* of 11 bits each */
++#define ERROR_BITS       17u        /* its flag, its delimiter and the pause */
++
++static EspTwaiState *controllers[2];
++
++static uint32_t esp_twai_status(EspTwaiState *s)
++{
++    uint32_t status = 0;
++
++    if (s->count > 0) {
++        status |= STATUS_RECEIVED;
++        if (s->fifo[s->first].missed && !ESP_TWAI_GET_CLASS(s)->first_model) {
++            status |= STATUS_MISSED;
++        }
++    }
++    status |= s->overrun ? STATUS_OVERRUN : 0;
++    status |= s->sending ? STATUS_SENDING : STATUS_FREE;
++    status |= s->complete ? STATUS_COMPLETE : 0;
++    status |= s->bus_off ? STATUS_BUS_OFF : 0;
++    status |= s->tec >= s->warning_limit || s->rec >= s->warning_limit ? STATUS_WARNING : 0;
++    return status;
++}
++
++static void esp_twai_update_irq(EspTwaiState *s)
++{
++    uint32_t pending = s->interrupts | (s->count > 0 ? INT_RECEIVED : 0);
++
++    qemu_set_irq(s->irq, (pending & s->enabled) != 0);
++}
++
++/* An interrupt is kept where it is enabled as its event comes. */
++static void esp_twai_raise(EspTwaiState *s, uint32_t which)
++{
++    s->interrupts |= which & s->enabled;
++    esp_twai_update_irq(s);
++}
++
++/* The clocks of one bit, of its class's `clock` a second. */
++static uint32_t esp_twai_bit(EspTwaiState *s)
++{
++    EspTwaiClass *class = ESP_TWAI_GET_CLASS(s);
++    uint32_t divide = 2u * ((s->timing0 & class->prescaler_mask) + 1u);
++    uint32_t quanta = 3u + (s->timing1 & 0xfu) + ((s->timing1 >> 4) & 7u);
++
++    if (class->first_model && (s->enabled & BIT(4))) {
++        divide *= 2u;       /* its later revisions' second prescaler */
++    }
++    return divide * quanta;
++}
++
++static int64_t esp_twai_bits(EspTwaiState *s, uint32_t bits)
++{
++    return muldiv64((uint64_t)bits * esp_twai_bit(s), NANOSECONDS_PER_SECOND, ESP_TWAI_GET_CLASS(s)->clock);
++}
++
++/* What the others on the bus go by, where it may have changed. */
++static void esp_twai_changed(EspTwaiState *s)
++{
++    s->client.rate = ESP_TWAI_GET_CLASS(s)->clock / esp_twai_bit(s);
++    s->client.passive = s->tec >= PASSIVE || s->rec >= PASSIVE;
++    can_bus_client_changed(&s->client);
++}
++
++/* The counters set, and what crossing a limit says. */
++static void esp_twai_count(EspTwaiState *s, uint32_t tec, uint32_t rec)
++{
++    uint32_t was = esp_twai_status(s) & (STATUS_WARNING | STATUS_BUS_OFF);
++    bool passive = s->tec >= PASSIVE || s->rec >= PASSIVE;
++
++    s->tec = MIN(tec, 255u);
++    s->rec = MIN(rec, 255u);
++    if ((esp_twai_status(s) & (STATUS_WARNING | STATUS_BUS_OFF)) != was) {
++        esp_twai_raise(s, INT_WARNING);
++    }
++    if ((s->tec >= PASSIVE || s->rec >= PASSIVE) != passive) {
++        esp_twai_raise(s, INT_PASSIVE);
++        esp_twai_changed(s);
++    }
++}
++
++/* From the start of a frame through the pause after it. */
++static uint32_t esp_twai_frame_bits(EspTwaiState *s)
++{
++    uint32_t data = s->tx[0] & BIT(6) ? 0u : MIN(s->tx[0] & 0xfu, 8u);
++
++    return (s->tx[0] & BIT(7) ? 67u : 47u) + 8u * data;
++}
++
++static void esp_twai_attempt(EspTwaiState *s)
++{
++    uint32_t bits = esp_twai_frame_bits(s);
++
++    if (s->shorted) {
++        bits = 1u + ERROR_BITS;
++    } else if (s->errors > 0) {
++        bits = bits / 2u + ERROR_BITS;
++    }
++    timer_mod(s->attempt, qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) + esp_twai_bits(s, bits));
++}
++
++static void esp_twai_stop_sending(EspTwaiState *s, bool complete)
++{
++    timer_del(s->attempt);
++    s->sending = false;
++    s->complete = complete;
++}
++
++/* Off the bus: in reset mode until its driver lets it go, and then until the
++ * bus has been quiet for long enough. */
++static void esp_twai_go_off(EspTwaiState *s)
++{
++    qemu_log_mask(CPU_LOG_INT, "esp twai: off the bus\n");
++    esp_twai_stop_sending(s, false);
++    timer_del(s->quiet);
++    s->mode |= MODE_RESET;
++    s->bus_off = true;
++    s->tec = 127u;
++    s->rec = 0u;
++    s->quiet_from = 127u;
++    esp_twai_changed(s);
++    esp_twai_raise(s, INT_WARNING);
++}
++
++static void esp_twai_error(EspTwaiState *s, uint32_t code)
++{
++    if (!s->error_held) {   /* the first is kept until it is read */
++        s->error_code = code;
++        s->error_held = true;
++    }
++    esp_twai_raise(s, INT_BUS_ERROR);
++}
++
++static bool esp_twai_wanted(EspTwaiState *s, const uint8_t *frame, uint32_t length)
++{
++    const uint8_t *code = s->code, *mask = s->mask;
++    const uint8_t *id = frame + 1;
++    bool extended = frame[0] & BIT(7);
++#define DIFFERS(n, value, bits) (((value) ^ code[n]) & (uint8_t)~mask[n] & (bits))
++
++    if (s->mode & MODE_SINGLE) {
++        if (extended) {
++            return !DIFFERS(0, id[0], 0xff) && !DIFFERS(1, id[1], 0xff) &&
++                   !DIFFERS(2, id[2], 0xff) && !DIFFERS(3, id[3], 0xfc);
++        }
++        /* After an 11 bit name the data's first two, as far as there are. */
++        return !DIFFERS(0, id[0], 0xff) && !DIFFERS(1, id[1], 0xf0) &&
++               (length < 4u || !DIFFERS(2, id[2], 0xff)) && (length < 5u || !DIFFERS(3, id[3], 0xff));
++    }
++    if (extended) {
++        return (!DIFFERS(0, id[0], 0xff) && !DIFFERS(1, id[1], 0xff)) ||
++               (!DIFFERS(2, id[0], 0xff) && !DIFFERS(3, id[1], 0xff));
++    }
++    if (!DIFFERS(0, id[0], 0xff) && !DIFFERS(1, id[1], 0xf0) &&
++        (length < 4u || (!DIFFERS(1, id[2] >> 4, 0x0f) && !DIFFERS(3, id[2], 0x0f)))) {
++        return true;
++    }
++    return !DIFFERS(2, id[0], 0xff) && !DIFFERS(3, id[1], 0xf0);
++#undef DIFFERS
++}
++
++/* A frame as the buffer holds it, kept where the filters want it. */
++static void esp_twai_keep(EspTwaiState *s, const uint8_t *frame, uint32_t length)
++{
++    EspTwaiFrame *to;
++
++    if (!esp_twai_wanted(s, frame, length) || s->count == ESP_TWAI_FIFO_FRAMES) {
++        return;
++    }
++    to = &s->fifo[(s->first + s->count++) % ESP_TWAI_FIFO_FRAMES];
++    memset(to, 0, sizeof(*to));
++    if (s->bytes + length > ESP_TWAI_FIFO_BYTES) {
++        to->missed = true;
++        if (!s->overrun) {
++            s->overrun = true;
++            esp_twai_raise(s, INT_OVERRUN);
++        }
++        qemu_log_mask(LOG_GUEST_ERROR, "esp twai: a frame lost, %u bytes of %u held\n", s->bytes, ESP_TWAI_FIFO_BYTES);
++    } else {
++        memcpy(to->bytes, frame, length);
++        to->length = length;
++        s->bytes += length;
++    }
++    esp_twai_update_irq(s);
++}
++
++static void esp_twai_pack(const qemu_can_frame *from, uint8_t *frame, uint32_t *length)
++{
++    bool remote = from->can_id & QEMU_CAN_RTR_FLAG;
++    uint32_t data = MIN(from->can_dlc, 8u), at;
++
++    memset(frame, 0, 13);
++    frame[0] = data | (remote ? BIT(6) : 0);
++    if (from->can_id & QEMU_CAN_EFF_FLAG) {
++        frame[0] |= BIT(7);
++        stl_be_p(frame + 1, (from->can_id & QEMU_CAN_EFF_MASK) << 3 | (remote ? BIT(2) : 0));
++        at = 5u;
++    } else {
++        stw_be_p(frame + 1, (from->can_id & QEMU_CAN_SFF_MASK) << 5 | (remote ? BIT(4) : 0));
++        at = 3u;
++    }
++    /* A request names a length and has nothing of it. */
++    if (!remote) {
++        memcpy(frame + at, from->data, data);
++        at += data;
++    }
++    *length = at;
++}
++
++static void esp_twai_unpack(const uint8_t *frame, qemu_can_frame *to)
++{
++    uint32_t at = 3u;
++
++    memset(to, 0, sizeof(*to));
++    to->can_dlc = MIN(frame[0] & 0xfu, 8u);
++    if (frame[0] & BIT(7)) {
++        to->can_id = (uint32_t)ldl_be_p(frame + 1) >> 3 | QEMU_CAN_EFF_FLAG;
++        at = 5u;
++    } else {
++        to->can_id = lduw_be_p(frame + 1) >> 5;
++    }
++    if (frame[0] & BIT(6)) {
++        to->can_id |= QEMU_CAN_RTR_FLAG;
++    } else {
++        memcpy(to->data, frame + at, to->can_dlc);
++    }
++}
++
++static bool esp_twai_can_receive(CanBusClientState *client)
++{
++    EspTwaiState *s = container_of(client, EspTwaiState, client);
++
++    return !(s->mode & MODE_RESET) && !s->bus_off && !s->shorted;
++}
++
++static bool esp_twai_acknowledges(CanBusClientState *client)
++{
++    EspTwaiState *s = container_of(client, EspTwaiState, client);
++
++    return !(s->mode & MODE_LISTEN);
++}
++
++static ssize_t esp_twai_receive(CanBusClientState *client, const qemu_can_frame *frames, size_t count)
++{
++    EspTwaiState *s = container_of(client, EspTwaiState, client);
++    bool counts = !(s->mode & MODE_LISTEN);
++
++    for (size_t i = 0; i < count; i++) {
++        uint8_t frame[13];
++        uint32_t length;
++
++        if (frames[i].flags & QEMU_CAN_FRMF_TYPE_FD) {
++            continue;
++        }
++        if (frames[i].can_id & QEMU_CAN_ERR_FLAG) {     /* somebody's frame, spoilt */
++            esp_twai_error(s, ERROR_STUFF | ERROR_RECEIVING | AT_DATA);
++            if (counts) {
++                esp_twai_count(s, s->tec, s->rec + 1u);
++            }
++            continue;
++        }
++        /* Spoilt so many times, and sent again each time by whoever does. */
++        for (; s->errors > 0; s->errors--) {
++            esp_twai_error(s, ERROR_STUFF | ERROR_RECEIVING | AT_DATA);
++            if (counts) {
++                esp_twai_count(s, s->tec, s->rec + 1u);
++            }
++        }
++        esp_twai_pack(&frames[i], frame, &length);
++        esp_twai_keep(s, frame, length);
++        if (counts && s->rec > 0) {
++            esp_twai_count(s, s->tec, s->rec >= PASSIVE ? 127u : s->rec - 1u);
++        }
++    }
++    return count;
++}
++
++static CanBusClientInfo esp_twai_client_info = {
++    .can_receive  = esp_twai_can_receive,
++    .receive      = esp_twai_receive,
++    .acknowledges = esp_twai_acknowledges,
++};
++
++/* The end of an attempt at sending. */
++static void esp_twai_attempted(void *opaque)
++{
++    EspTwaiState *s = ESP_TWAI(opaque);
++    uint32_t tec = s->tec + 8u;
++
++    if (s->shorted) {
++        esp_twai_error(s, ERROR_BIT | AT_START);
++    } else if (s->errors > 0 || can_bus_client_spoilt(&s->client)) {
++        static const qemu_can_frame spoilt = { .can_id = QEMU_CAN_ERR_FLAG, .can_dlc = 8 };
++
++        s->errors -= s->errors > 0;
++        if (s->tec < PASSIVE && s->rec < PASSIVE && s->client.bus != NULL) {
++            can_bus_client_send(&s->client, &spoilt, 1);
++        }
++        esp_twai_error(s, ERROR_BIT | ((s->tx[0] & 0xfu) && !(s->tx[0] & BIT(6)) ? AT_DATA : AT_CHECK));
++    } else if (!(s->mode & MODE_SELF_TEST) && !can_bus_client_acknowledged(&s->client)) {
++        esp_twai_error(s, ERROR_OTHER | AT_ACKNOWLEDGE);
++        if (s->tec >= PASSIVE) {
++            tec = s->tec;   /* error passive and unheard, it may be alone: no count */
++        }
++    } else {
++        qemu_can_frame frame;
++
++        esp_twai_unpack(s->tx, &frame);
++        if (s->client.bus != NULL) {
++            can_bus_client_send(&s->client, &frame, 1);
++        }
++        if (s->tec > 0) {
++            esp_twai_count(s, s->tec - 1u, s->rec);
++        }
++        esp_twai_stop_sending(s, true);
++        esp_twai_raise(s, INT_SENT);
++        if (s->to_self) {
++            uint8_t bytes[13];
++            uint32_t length;
++
++            esp_twai_pack(&frame, bytes, &length);
++            esp_twai_keep(s, bytes, length);
++        }
++        return;
++    }
++    if (tec > 255u) {
++        esp_twai_go_off(s);
++        return;
++    }
++    esp_twai_count(s, tec, s->rec);
++    if (s->once) {
++        esp_twai_stop_sending(s, false);
++        esp_twai_raise(s, INT_SENT);
++    } else {
++        esp_twai_attempt(s);
++    }
++}
++
++/* Bus-off, out of reset mode: TEC goes down by one at each 11 quiet bits. */
++static void esp_twai_quiet(void *opaque)
++{
++    EspTwaiState *s = ESP_TWAI(opaque);
++    int64_t now = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
++    uint32_t times = MIN((now - s->quiet_since) / MAX(esp_twai_bits(s, 11u), 1), QUIET_TIMES);
++    uint32_t next;
++
++    if (times > s->quiet_from) {
++        uint32_t was = esp_twai_status(s) & (STATUS_WARNING | STATUS_BUS_OFF);
++
++        qemu_log_mask(CPU_LOG_INT, "esp twai: back on the bus\n");
++        s->bus_off = false;
++        s->tec = s->rec = 0u;
++        esp_twai_changed(s);
++        if ((esp_twai_status(s) & (STATUS_WARNING | STATUS_BUS_OFF)) != was) {
++            esp_twai_raise(s, INT_WARNING);
++        }
++        return;
++    }
++    if (s->quiet_from - times != s->tec) {
++        esp_twai_count(s, s->quiet_from - times, 0u);
++    }
++    next = s->tec >= s->warning_limit && s->warning_limit > 0 ?
++           s->quiet_from - s->warning_limit + 1u : s->quiet_from + 1u;
++    timer_mod(s->quiet, s->quiet_since + esp_twai_bits(s, 11u * next));
++}
++
++static uint32_t esp_twai_tec(EspTwaiState *s)
++{
++    if (s->bus_off && timer_pending(s->quiet)) {
++        int64_t now = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
++        uint32_t times = MIN((now - s->quiet_since) / MAX(esp_twai_bits(s, 11u), 1), s->quiet_from);
++
++        return s->quiet_from - times;
++    }
++    return s->tec;
++}
++
++static void esp_twai_empty(EspTwaiState *s)
++{
++    s->first = s->count = s->bytes = 0;
++    s->overrun = false;
++}
++
++static void esp_twai_set_mode(EspTwaiState *s, uint32_t value)
++{
++    bool was_reset = s->mode & MODE_RESET;
++
++    value &= 0xfu;
++    if (!was_reset) {       /* the rest is written in reset mode */
++        value = (s->mode & ~MODE_RESET) | (value & MODE_RESET);
++    }
++    if (!was_reset && (value & MODE_RESET)) {
++        s->tec = esp_twai_tec(s);
++        s->quiet_from = s->tec;
++        timer_del(s->quiet);
++        if (s->sending) {
++            esp_twai_stop_sending(s, false);
++        }
++        esp_twai_empty(s);
++    }
++    s->mode = value;
++    if (was_reset && !(value & MODE_RESET) && s->bus_off) {
++        s->quiet_since = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
++        esp_twai_quiet(s);
++    }
++    esp_twai_changed(s);
++    esp_twai_update_irq(s);
++}
++
++static void esp_twai_command(EspTwaiState *s, uint32_t value)
++{
++    if ((value & (COMMAND_SEND | COMMAND_SELF)) && !s->sending &&
++        !(s->mode & (MODE_RESET | MODE_LISTEN)) && !s->bus_off) {
++        s->sending = true;
++        s->complete = false;
++        s->once = value & COMMAND_ABORT;
++        s->to_self = value & COMMAND_SELF;
++        esp_twai_attempt(s);
++    } else if ((value & COMMAND_ABORT) && s->sending) {
++        s->once = true;     /* it is on the wire: no more after this one */
++    }
++    if ((value & COMMAND_RELEASE) && s->count > 0) {
++        s->bytes -= s->fifo[s->first].length;
++        s->first = (s->first + 1u) % ESP_TWAI_FIFO_FRAMES;
++        s->count--;
++    }
++    if (value & COMMAND_OVERRUN) {
++        s->overrun = false;
++    }
++    esp_twai_update_irq(s);
++}
++
++static uint64_t esp_twai_read(void *opaque, hwaddr addr, unsigned size)
++{
++    EspTwaiState *s = ESP_TWAI(opaque);
++    uint32_t n = addr / 4, value;
++
++    switch (n) {
++    case MODE:
++        return s->mode;
++    case STATUS:
++        return esp_twai_status(s);
++    case INTERRUPT:
++        value = s->interrupts | (s->count > 0 ? INT_RECEIVED & s->enabled : 0);
++        s->interrupts = 0;
++        esp_twai_update_irq(s);
++        return value;
++    case ENABLE:
++        return s->enabled;
++    case TIMING0:
++        return s->timing0;
++    case TIMING1:
++        return s->timing1;
++    case LOST:
++        return s->lost_at;
++    case ERROR_CODE:
++        s->error_held = false;
++        return s->error_code;
++    case WARNING_LIMIT:
++        return s->warning_limit;
++    case RX_ERRORS:
++        return s->rec;
++    case TX_ERRORS:
++        return esp_twai_tec(s);
++    case BUFFER ... BUFFER + 12:
++        n -= BUFFER;
++        if (s->mode & MODE_RESET) {
++            return n < 4u ? s->code[n] : n < 8u ? s->mask[n - 4u] : 0;
++        }
++        return s->count > 0 ? s->fifo[s->first].bytes[n] : 0;
++    case FRAMES:
++        return s->count;
++    case DIVIDER:
++        return s->divider;
++    case MORE ... MORE + 4:
++        return s->more[n - MORE];
++    default:
++        return 0;
++    }
++}
++
++static void esp_twai_write(void *opaque, hwaddr addr, uint64_t value, unsigned size)
++{
++    EspTwaiState *s = ESP_TWAI(opaque);
++    EspTwaiClass *class = ESP_TWAI_GET_CLASS(s);
++    bool reset = s->mode & MODE_RESET;
++    uint32_t n = addr / 4;
++
++    switch (n) {
++    case MODE:
++        esp_twai_set_mode(s, value);
++        return;
++    case COMMAND:
++        esp_twai_command(s, value);
++        return;
++    case ENABLE:
++        s->enabled = value & class->enable_mask;
++        esp_twai_update_irq(s);
++        return;
++    case BUFFER ... BUFFER + 12:
++        n -= BUFFER;
++        if (!reset) {
++            if (!s->sending) {
++                s->tx[n] = value;
++            }
++        } else if (n < 4u) {
++            s->code[n] = value;
++        } else if (n < 8u) {
++            s->mask[n - 4u] = value;
++        }
++        return;
++    case DIVIDER:
++        s->divider = value & 0x1ffu;
++        return;
++    case MORE ... MORE + 4:
++        s->more[n - MORE] = value;
++        return;
++    case TIMING0:
++    case TIMING1:
++    case WARNING_LIMIT:
++    case RX_ERRORS:
++    case TX_ERRORS:
++        if (!reset) {
++            qemu_log_mask(LOG_GUEST_ERROR, "esp twai: register 0x%x written out of reset mode: not taken\n",
++                          (unsigned)addr);
++            return;
++        }
++        break;
++    default:
++        return;
++    }
++    value &= n == TIMING0 ? 0xffffu : 0xffu;
++    if (n == TIMING0) {
++        s->timing0 = value;
++    } else if (n == TIMING1) {
++        s->timing1 = value;
++    } else if (n == WARNING_LIMIT) {
++        s->warning_limit = value;
++    } else if (n == RX_ERRORS) {
++        esp_twai_count(s, s->tec, value);
++    } else if (value == 255u) {
++        esp_twai_go_off(s);
++    } else {
++        /* Bus-off is left at once by a count written, but not in listen only
++         * mode, where the counters stand. */
++        if (s->bus_off && !(s->mode & MODE_LISTEN)) {
++            s->bus_off = false;
++        }
++        esp_twai_count(s, value, s->rec);
++        s->quiet_from = value;
++    }
++}
++
++static const MemoryRegionOps esp_twai_ops = {
++    .read = esp_twai_read,
++    .write = esp_twai_write,
++    .endianness = DEVICE_LITTLE_ENDIAN,
++    .impl = { .min_access_size = 4, .max_access_size = 4 },
++};
++
++static void esp_twai_reset_hold(Object *obj, ResetType type)
++{
++    EspTwaiState *s = ESP_TWAI(obj);
++
++    timer_del(s->attempt);
++    timer_del(s->quiet);
++    s->mode = MODE_RESET;
++    s->interrupts = s->enabled = s->timing0 = s->timing1 = s->divider = 0;
++    s->warning_limit = 96u;
++    s->tec = s->rec = s->error_code = s->lost_at = 0;
++    memset(s->more, 0, sizeof(s->more));
++    memset(s->code, 0, sizeof(s->code));
++    memset(s->mask, 0, sizeof(s->mask));
++    memset(s->tx, 0, sizeof(s->tx));
++    s->sending = s->once = s->to_self = false;
++    s->bus_off = s->error_held = false;
++    s->complete = true;
++    esp_twai_empty(s);
++    esp_twai_changed(s);
++    qemu_irq_lower(s->irq);
++}
++
++void esp_twai_peripheral_reset(unsigned n)
++{
++    if (n < ARRAY_SIZE(controllers) && controllers[n] != NULL) {
++        device_cold_reset(DEVICE(controllers[n]));
++    }
++}
++
++static void esp_twai_init(Object *obj)
++{
++    EspTwaiState *s = ESP_TWAI(obj);
++
++    memory_region_init_io(&s->iomem, obj, &esp_twai_ops, s, TYPE_ESP_TWAI, ESP_TWAI_REGS);
++    sysbus_init_mmio(SYS_BUS_DEVICE(obj), &s->iomem);
++    sysbus_init_irq(SYS_BUS_DEVICE(obj), &s->irq);
++    s->attempt = timer_new_ns(QEMU_CLOCK_VIRTUAL, esp_twai_attempted, s);
++    s->quiet = timer_new_ns(QEMU_CLOCK_VIRTUAL, esp_twai_quiet, s);
++    object_property_add_link(obj, "canbus", TYPE_CAN_BUS, (Object **)&s->canbus,
++                             qdev_prop_allow_set_link_before_realize, 0);
++    object_property_add_uint16_ptr(obj, "errors", &s->errors, OBJ_PROP_FLAG_READWRITE);
++}
++
++static bool esp_twai_get_short(Object *obj, Error **errp)
++{
++    return ESP_TWAI(obj)->shorted;
++}
++
++/* For whoever looks on: what the controller is doing, and its counts. */
++static char *esp_twai_get_state(Object *obj, Error **errp)
++{
++    EspTwaiState *s = ESP_TWAI(obj);
++
++    return g_strdup_printf("%s%s %u bit/s, sending errors %u, receiving errors %u, %u frames waiting, "
++                           "%u to spoil%s",
++                           s->bus_off ? "bus-off" : s->mode & MODE_RESET ? "reset" :
++                           s->tec >= PASSIVE || s->rec >= PASSIVE ? "passive" : "active",
++                           s->mode & MODE_LISTEN ? " listening" : "",
++                           ESP_TWAI_GET_CLASS(s)->clock / esp_twai_bit(s), esp_twai_tec(s), s->rec, s->count,
++                           s->errors, s->shorted ? ", shorted" : "");
++}
++
++static void esp_twai_set_short(Object *obj, bool value, Error **errp)
++{
++    ESP_TWAI(obj)->shorted = value;
++    esp_twai_changed(ESP_TWAI(obj));
++}
++
++static void esp_twai_realize(DeviceState *dev, Error **errp)
++{
++    EspTwaiState *s = ESP_TWAI(dev);
++
++    s->client.info = &esp_twai_client_info;
++    if (s->canbus != NULL && can_bus_insert_client(s->canbus, &s->client) < 0) {
++        error_setg(errp, "the TWAI controller could not join its can-bus");
++        return;
++    }
++    controllers[object_dynamic_cast(OBJECT(dev), TYPE_ESP32C6_TWAI1) != NULL] = s;
++}
++
++static const VMStateDescription vmstate_esp_twai = {
++    .name = TYPE_ESP_TWAI,
++    .unmigratable = 1,
++};
++
++static void esp_twai_class_init(ObjectClass *klass, void *data)
++{
++    DeviceClass *dc = DEVICE_CLASS(klass);
++
++    dc->realize = esp_twai_realize;
++    dc->vmsd = &vmstate_esp_twai;
++    RESETTABLE_CLASS(klass)->phases.hold = esp_twai_reset_hold;
++    object_class_property_add_bool(klass, "short", esp_twai_get_short, esp_twai_set_short);
++    object_class_property_add_str(klass, "state", esp_twai_get_state, NULL);
++}
++
++static void esp32_twai_class_init(ObjectClass *klass, void *data)
++{
++    EspTwaiClass *class = ESP_TWAI_CLASS(klass);
++
++    class->clock = 80000000;
++    class->prescaler_mask = 0x3f;
++    class->enable_mask = 0xff;
++    class->first_model = true;
++}
++
++static void esp32c3_twai_class_init(ObjectClass *klass, void *data)
++{
++    EspTwaiClass *class = ESP_TWAI_CLASS(klass);
++
++    class->clock = 80000000;
++    class->prescaler_mask = 0x1fff;
++    class->enable_mask = 0xef;
++}
++
++static void esp32c6_twai_class_init(ObjectClass *klass, void *data)
++{
++    EspTwaiClass *class = ESP_TWAI_CLASS(klass);
++
++    class->clock = 40000000;    /* the crystal */
++    class->prescaler_mask = 0x3fff;
++    class->enable_mask = 0x1ef;
++}
++
++static const TypeInfo esp_twai_types[] = {
++    {
++        .name = TYPE_ESP_TWAI,
++        .parent = TYPE_SYS_BUS_DEVICE,
++        .instance_size = sizeof(EspTwaiState),
++        .instance_init = esp_twai_init,
++        .class_size = sizeof(EspTwaiClass),
++        .class_init = esp_twai_class_init,
++        .abstract = true,
++    },
++    { .name = TYPE_ESP32_TWAI,    .parent = TYPE_ESP_TWAI,     .class_init = esp32_twai_class_init },
++    { .name = TYPE_ESP32C3_TWAI,  .parent = TYPE_ESP_TWAI,     .class_init = esp32c3_twai_class_init },
++    { .name = TYPE_ESP32S3_TWAI,  .parent = TYPE_ESP_TWAI,     .class_init = esp32c3_twai_class_init },
++    { .name = TYPE_ESP32C6_TWAI,  .parent = TYPE_ESP_TWAI,     .class_init = esp32c6_twai_class_init },
++    { .name = TYPE_ESP32C6_TWAI1, .parent = TYPE_ESP_TWAI,     .class_init = esp32c6_twai_class_init },
++};
++
++DEFINE_TYPES(esp_twai_types)
+diff --git a/hw/net/can/esp_twai.h b/hw/net/can/esp_twai.h
+new file mode 100644
+index 0000000..9083176
+--- /dev/null
++++ b/hw/net/can/esp_twai.h
+@@ -0,0 +1,73 @@
++/*
++ * The TWAI (CAN) controllers of the ESP32, C3, S3 and C6 (esp_twai.c).
++ *
++ * This program is free software; you can redistribute it and/or modify
++ * it under the terms of the GNU General Public License version 2 or
++ * (at your option) any later version.
++ */
++#ifndef HW_NET_CAN_ESP_TWAI_H
++#define HW_NET_CAN_ESP_TWAI_H
++
++#include "hw/sysbus.h"
++#include "net/can_emu.h"
++#include "qemu/timer.h"
++
++#define TYPE_ESP_TWAI     "esp-twai"
++#define TYPE_ESP32_TWAI   "esp32.twai"
++#define TYPE_ESP32C3_TWAI "esp32c3.twai"
++#define TYPE_ESP32S3_TWAI "esp32s3.twai"
++#define TYPE_ESP32C6_TWAI "esp32c6.twai"
++/* Its second, of a name of its own, so that each is given its bus by -global. */
++#define TYPE_ESP32C6_TWAI1 "esp32c6.twai1"
++OBJECT_DECLARE_TYPE(EspTwaiState, EspTwaiClass, ESP_TWAI)
++
++#define ESP_TWAI_FIFO_BYTES  64
++#define ESP_TWAI_FIFO_FRAMES 64
++#define ESP_TWAI_REGS        0xa0
++
++typedef struct EspTwaiFrame {
++    uint8_t bytes[13];
++    uint8_t length;
++    bool missed;            /* did not fit: counted, and nothing of it kept */
++} EspTwaiFrame;
++
++struct EspTwaiState {
++    SysBusDevice parent_obj;
++    MemoryRegion iomem;
++    qemu_irq irq;
++    CanBusState *canbus;
++    CanBusClientState client;
++    QEMUTimer *attempt;     /* the end of the frame, or of the error, on the wire */
++    QEMUTimer *quiet;       /* what bus-off waits for next */
++
++    uint32_t mode, interrupts, enabled, timing0, timing1, divider;
++    uint32_t warning_limit, tec, rec, error_code, lost_at;
++    uint32_t more[5];       /* the C6's standby and idle registers, kept */
++    uint8_t code[4], mask[4], tx[13];
++    bool overrun, complete, bus_off, error_held;
++    bool sending, once, to_self;
++
++    EspTwaiFrame fifo[ESP_TWAI_FIFO_FRAMES];
++    uint32_t first, count, bytes;
++
++    int64_t quiet_since;
++    uint32_t quiet_from;    /* TEC as the count of quiet bits began */
++
++    /* What a test does to its wire: the next so many attempts, sent or
++     * heard, spoilt; and its two wires held together. */
++    uint16_t errors;
++    bool shorted;
++};
++
++struct EspTwaiClass {
++    SysBusDeviceClass parent_class;
++    uint32_t clock;             /* Hz, what its prescaler divides */
++    uint32_t prescaler_mask;
++    uint32_t enable_mask;
++    bool first_model;           /* the ESP32's */
++};
++
++/* The chip's reset of the peripheral, the n-th of its controllers. */
++void esp_twai_peripheral_reset(unsigned n);
++
++#endif
+diff --git a/hw/net/can/meson.build b/hw/net/can/meson.build
+index 9f5011b..0cd7acf 100644
+--- a/hw/net/can/meson.build
++++ b/hw/net/can/meson.build
+@@ -6,6 +6,8 @@ system_ss.add(when: 'CONFIG_CAN_CTUCANFD', if_true: files('ctucan_core.c'))
+ system_ss.add(when: 'CONFIG_CAN_CTUCANFD_PCI', if_true: files('ctucan_pci.c'))
+ system_ss.add(when: 'CONFIG_XLNX_ZYNQMP', if_true: files('xlnx-zynqmp-can.c'))
+ system_ss.add(when: 'CONFIG_XLNX_VERSAL', if_true: files('xlnx-versal-canfd.c'))
+-system_ss.add(when: 'CONFIG_XTENSA_ESP32', if_true: files('esp32_twai.c'))
+-system_ss.add(when: 'CONFIG_RISCV_ESP32C3', if_true: files('esp32_twai.c', 'esp32c3_twai.c'))
+-system_ss.add(when: 'CONFIG_XTENSA_ESP32S3', if_true: files('esp32_twai.c', 'esp32s3_twai.c'))
+\ No newline at end of file
++system_ss.add(when: 'CONFIG_XTENSA_ESP32', if_true: files('esp_twai.c'))
++system_ss.add(when: 'CONFIG_XTENSA_ESP32S3', if_true: files('esp_twai.c'))
++system_ss.add(when: 'CONFIG_RISCV_ESP32C3', if_true: files('esp_twai.c'))
++system_ss.add(when: 'CONFIG_RISCV_ESP32C6', if_true: files('esp_twai.c'))
++system_ss.add(when: 'CONFIG_CAN_BUS', if_true: files('can_core_port.c'))
 diff --git a/hw/net/enc28j60.c b/hw/net/enc28j60.c
 new file mode 100644
 index 0000000..40ad0ef
@@ -36234,7 +37857,7 @@ index f0ddccb..3741ab7 100644
      select UNIMP
  
 diff --git a/hw/riscv/esp32c3.c b/hw/riscv/esp32c3.c
-index f3a824c..558eac2 100644
+index f3a824c..508e5e6 100644
 --- a/hw/riscv/esp32c3.c
 +++ b/hw/riscv/esp32c3.c
 @@ -8,6 +8,7 @@
@@ -36253,7 +37876,8 @@ index f3a824c..558eac2 100644
 +#include "hw/ssi/esp32s3_gpspi.h"
  #include "hw/dma/esp32c3_gdma.h"
  #include "hw/display/esp_rgb.h"
- #include "hw/net/can/esp32c3_twai.h"
+-#include "hw/net/can/esp32c3_twai.h"
++#include "hw/net/can/esp_twai.h"
 +#include "hw/misc/esp32c3_wifi.h"
 +#include "hw/misc/esp32c3_ana.h"
 +#include "hw/misc/esp32c6_i2c_ana_mst.h"
@@ -36268,10 +37892,12 @@ index f3a824c..558eac2 100644
  
  #define ESP32C3_IO_WARNING          0
  
-@@ -90,12 +104,24 @@ struct Esp32C3MachineState {
+@@ -89,13 +103,25 @@ struct Esp32C3MachineState {
+     ESP32C3RtcCntlState rtccntl;
      ESP32C3UsbJtagState jtag;
      ESPRgbState rgb;
-     Esp32C3TWAIState twai;
+-    Esp32C3TWAIState twai;
++    EspTwaiState twai;
 +    /* lcgamboa's WiFi (picsimlab-esp32) and the radio blocks its
 +     * driver calibrates against, with the clock register it reads back. */
 +    Esp32WifiState wifi;
@@ -36541,10 +38167,10 @@ index f3a824c..558eac2 100644
  
  
 diff --git a/hw/riscv/esp32c3_clk.c b/hw/riscv/esp32c3_clk.c
-index a3346cf..e2df1c7 100644
+index a3346cf..d9b0a8f 100644
 --- a/hw/riscv/esp32c3_clk.c
 +++ b/hw/riscv/esp32c3_clk.c
-@@ -13,12 +13,15 @@
+@@ -13,12 +13,16 @@
  #include "qemu/timer.h"
  #include "qapi/error.h"
  #include "qemu/error-report.h"
@@ -36557,10 +38183,11 @@ index a3346cf..e2df1c7 100644
  #include "hw/riscv/esp32c3_clk.h"
  #include "hw/riscv/esp32c3_clk_defs.h"
 +#include "hw/core/esp_slow_clock.h"
++#include "hw/net/can/esp_twai.h"
  
  
  #define CLOCK_DEBUG      0
-@@ -47,6 +50,18 @@ static uint32_t esp32c3_clock_get_ext_dev_enc_dec_ctrl(ESP32C3ClockState *s)
+@@ -47,6 +51,18 @@ static uint32_t esp32c3_clock_get_ext_dev_enc_dec_ctrl(ESP32C3ClockState *s)
      return s->sys_ext_dev_enc_dec_ctrl;
  }
  
@@ -36579,7 +38206,7 @@ index a3346cf..e2df1c7 100644
  static uint64_t esp32c3_clock_read(void *opaque, hwaddr addr, unsigned int size)
  {
      ESP32C3ClockState *s = ESP32C3_CLOCK(opaque);
-@@ -59,6 +74,12 @@ static uint64_t esp32c3_clock_read(void *opaque, hwaddr addr, unsigned int size)
+@@ -59,6 +75,12 @@ static uint64_t esp32c3_clock_read(void *opaque, hwaddr addr, unsigned int size)
          case A_SYSTEM_SYSCLK_CONF:
              r = s->sysclk;
              break;
@@ -36592,7 +38219,7 @@ index a3346cf..e2df1c7 100644
          case A_SYSTEM_BT_LPCK_DIV_INT:
              r = s->bt_lpck_div_int;
              break;
-@@ -95,6 +116,29 @@ static void esp32c3_clock_write(void *opaque, hwaddr addr, uint64_t value,
+@@ -95,6 +117,34 @@ static void esp32c3_clock_write(void *opaque, hwaddr addr, uint64_t value,
          case A_SYSTEM_CPU_INTR_FROM_CPU_3:
              esp32c3_write_cpu_intr(s, (addr - A_SYSTEM_CPU_INTR_FROM_CPU_0) / sizeof(uint32_t), value);
              break;
@@ -36604,6 +38231,11 @@ index a3346cf..e2df1c7 100644
 +        case A_SYSTEM_SYSCLK_CONF:
 +            s->sysclk = (s->sysclk & ~0xfffu) | (value & 0xfff);
 +            esp32c3_clock_apb(s);
++            break;
++        case A_SYSTEM_PERIP_RST_EN0:
++            if (value & BIT(19)) {
++                esp_twai_peripheral_reset(0);
++            }
 +            break;
 +        case A_SYSTEM_RTC_FASTMEM_CONFIG:
 +            s->rtc_mem_conf = value & ~BIT(31);
@@ -36622,7 +38254,7 @@ index a3346cf..e2df1c7 100644
          case A_SYSTEM_EXTERNAL_DEVICE_ENCRYPT_DECRYPT_CONTROL:
              s->sys_ext_dev_enc_dec_ctrl = value;
              break;
-@@ -123,9 +167,10 @@ static void esp32c3_clock_reset_hold(Object *obj, ResetType type)
+@@ -123,9 +173,10 @@ static void esp32c3_clock_reset_hold(Object *obj, ResetType type)
      ESP32C3ClockState *s = ESP32C3_CLOCK(obj);
      /* On board reset, set the proper clocks and dividers */
      s->sysclk = ( 1 << R_SYSTEM_SYSCLK_CONF_PRE_DIV_CNT_SHIFT) |
@@ -36634,7 +38266,7 @@ index a3346cf..e2df1c7 100644
  
      /* Divider for PLL clock and APB  frequency */
      s->cpuperconf = (ESP32C3_PERIOD_SEL_80 << R_SYSTEM_CPU_PER_CONF_CPUPERIOD_SEL_SHIFT) |
-@@ -136,6 +181,8 @@ static void esp32c3_clock_reset_hold(Object *obj, ResetType type)
+@@ -136,6 +187,8 @@ static void esp32c3_clock_reset_hold(Object *obj, ResetType type)
      s->bt_lpck_div_int = 0xFF;
      s->bt_lpck_div_frac = 0x02001001;
  
@@ -36644,7 +38276,7 @@ index a3346cf..e2df1c7 100644
      s->levels = 0;
      for (int i = 0 ; i < ESP32C3_SYSTEM_CPU_INTR_COUNT; i++) {
 diff --git a/hw/riscv/esp32c6.c b/hw/riscv/esp32c6.c
-index d6b493b..b43623d 100644
+index d6b493b..22838d5 100644
 --- a/hw/riscv/esp32c6.c
 +++ b/hw/riscv/esp32c6.c
 @@ -8,6 +8,7 @@
@@ -36655,7 +38287,7 @@ index d6b493b..b43623d 100644
  #include "qemu/log.h"
  #include "qemu/error-report.h"
  #include "hw/qdev-properties.h"
-@@ -35,9 +36,14 @@
+@@ -35,9 +36,15 @@
  #include "hw/misc/esp32c6_lp.h"
  #include "hw/misc/esp32c6_spi_mem.h"
  #include "hw/misc/esp32c6_i2c_ana_mst.h"
@@ -36667,27 +38299,30 @@ index d6b493b..b43623d 100644
 +#include "hw/misc/esp_ledc.h"
 +#include "hw/misc/esp_rmt.h"
 +#include "hw/misc/esp_i2s.h"
++#include "hw/net/can/esp_twai.h"
  #include "hw/char/esp32c6_uart.h"
  #include "hw/gpio/esp32c6_gpio.h"
  #include "hw/nvram/esp32c6_efuse.h"
-@@ -51,8 +57,16 @@
+@@ -51,8 +58,17 @@
  #include "hw/timer/esp32c6_timg.h"
  #include "hw/timer/esp32c6_systimer.h"
  #include "hw/ssi/esp32c6_spi.h"
 +#include "hw/i2c/esp_i2c_v2.h"
 +#include "hw/ssi/esp32s3_gpspi.h"
  #include "hw/dma/esp32c6_gdma.h"
+-
 +#include "hw/misc/esp32c6_apm.h"
 +#include "hw/misc/esp32c6_wifi.h"
- 
++
 +#define C6_LEDC_INTR_SOURCE 45  /* ESP-IDF's, as the three after it */
 +#define C6_RMT_INTR_SOURCE 49
 +#define C6_I2S1_INTR_SOURCE 41
++#define C6_TWAI0_INTR_SOURCE 46
 +#define C6_GPIO_INTR_SOURCE 30  /* ESP-IDF's ETS_GPIO_INTR_SOURCE */
  #define ESP32C6_RESET_ADDRESS       0x40000000
  #define ESP32C6_RESET_GPIO_NAME     "esp32c6.machine.reset_gpio"
  #define MB (1024*1024)
-@@ -89,6 +103,7 @@ struct Esp32C6MachineState {
+@@ -89,6 +105,7 @@ struct Esp32C6MachineState {
      ESP32C6PcrState pcr;
      ESP32C6LpState lp;
      ESP32C6SpiMemState spi_mem;
@@ -36695,7 +38330,7 @@ index d6b493b..b43623d 100644
      ESP32C6I2cAnaMstState i2c_ana_mst;
      ESP32C6ModemState modem;
  };
-@@ -120,6 +135,24 @@ static void esp32c6_reset_request(void *opaque, int n, int level)
+@@ -120,6 +137,24 @@ static void esp32c6_reset_request(void *opaque, int n, int level)
      }
  }
  
@@ -36720,7 +38355,7 @@ index d6b493b..b43623d 100644
  static void esp32c6_init_spi_flash(Esp32C6MachineState *ms, BlockBackend *blk)
  {
      DeviceState *spi_master = DEVICE(&ms->spi1);
-@@ -236,6 +269,28 @@ static void esp32c6_load_firmware(MachineState *machine)
+@@ -236,6 +271,28 @@ static void esp32c6_load_firmware(MachineState *machine)
      }
  }
  
@@ -36749,7 +38384,7 @@ index d6b493b..b43623d 100644
  static void esp32c6_machine_init(MachineState *machine)
  {
      BlockBackend *blk = NULL;
-@@ -285,6 +340,8 @@ static void esp32c6_machine_init(MachineState *machine)
+@@ -285,6 +342,8 @@ static void esp32c6_machine_init(MachineState *machine)
      memory_region_init_ram(rtcram, NULL, "esp32c6.rtcram",
                            memmap[ESP32C6_MEMREGION_RTCFAST].size, &error_fatal);
      memory_region_add_subregion(sys_mem, memmap[ESP32C6_MEMREGION_RTCFAST].base, rtcram);
@@ -36758,7 +38393,7 @@ index d6b493b..b43623d 100644
  
      esp32c6_load_firmware(machine);
  
-@@ -295,6 +352,7 @@ static void esp32c6_machine_init(MachineState *machine)
+@@ -295,6 +354,7 @@ static void esp32c6_machine_init(MachineState *machine)
  
      qdev_init_gpio_in_named(DEVICE(&ms->soc), esp32c6_reset_request,
                             ESP32C6_RESET_GPIO_NAME, 1);
@@ -36766,7 +38401,7 @@ index d6b493b..b43623d 100644
  
      /* Initialize child objects */
      for (int i = 0; i < ESP32C6_UART_COUNT; ++i) {
-@@ -325,6 +383,7 @@ static void esp32c6_machine_init(MachineState *machine)
+@@ -325,6 +385,7 @@ static void esp32c6_machine_init(MachineState *machine)
      object_initialize_child(OBJECT(machine), "pcr", &ms->pcr, TYPE_ESP32C6_PCR);
      object_initialize_child(OBJECT(machine), "lp", &ms->lp, TYPE_ESP32C6_LP);
      object_initialize_child(OBJECT(machine), "spi_mem", &ms->spi_mem, TYPE_ESP32C6_SPI_MEM);
@@ -36774,7 +38409,7 @@ index d6b493b..b43623d 100644
      object_initialize_child(OBJECT(machine), "i2c_ana_mst", &ms->i2c_ana_mst, TYPE_ESP32C6_I2C_ANA_MST);
      object_initialize_child(OBJECT(machine), "modem_lpcon", &ms->modem, TYPE_ESP32C6_MODEM);
  
-@@ -358,7 +417,7 @@ static void esp32c6_machine_init(MachineState *machine)
+@@ -358,7 +419,7 @@ static void esp32c6_machine_init(MachineState *machine)
  
      /* SPI1 (Flash) */
      {
@@ -36783,7 +38418,7 @@ index d6b493b..b43623d 100644
          sysbus_realize(SYS_BUS_DEVICE(&ms->spi1), &error_fatal);
          MemoryRegion *mr = sysbus_mmio_get_region(SYS_BUS_DEVICE(&ms->spi1), 0);
          memory_region_add_subregion_overlap(sys_mem, DR_REG_SPI1_BASE, mr, 0);
-@@ -379,9 +438,13 @@ static void esp32c6_machine_init(MachineState *machine)
+@@ -379,9 +440,13 @@ static void esp32c6_machine_init(MachineState *machine)
  
      /* GPIO */
      {
@@ -36797,7 +38432,7 @@ index d6b493b..b43623d 100644
      }
  
      /* Cache (EXTMEM) */
-@@ -419,6 +482,14 @@ static void esp32c6_machine_init(MachineState *machine)
+@@ -419,6 +484,14 @@ static void esp32c6_machine_init(MachineState *machine)
          qdev_connect_gpio_out_named(DEVICE(&ms->lp), ESP32C6_LP_RESET_GPIO, 0,
                                      qdev_get_gpio_in_named(DEVICE(&ms->soc),
                                          ESP32C6_RESET_GPIO_NAME, 0));
@@ -36812,7 +38447,7 @@ index d6b493b..b43623d 100644
      }
  
      /* SPI0 MEM controller (MMU, timing calibration) */
-@@ -427,9 +498,56 @@ static void esp32c6_machine_init(MachineState *machine)
+@@ -427,9 +500,66 @@ static void esp32c6_machine_init(MachineState *machine)
              ms->spi_mem.flash_blk = blk;
          }
          ms->spi_mem.dcache_mr = &ms->cache.cache;
@@ -36862,6 +38497,16 @@ index d6b493b..b43623d 100644
 +        memory_region_add_subregion_overlap(sys_mem, 0x6000c000, sysbus_mmio_get_region(SYS_BUS_DEVICE(
 +            esp_i2s_create(OBJECT(machine), "esp32c6", 0, ESP32_GPIO(&ms->gpio), ESP_GDMA(&ms->gdma),
 +                           &ms->pcr.regs[0x70 / 4], qdev_get_gpio_in(intmatrix_dev, C6_I2S1_INTR_SOURCE))), 0), 0);
++        /* Its two CAN controllers, by their chapter 0x6000b000 and two pages on. */
++        for (int i = 0; i < 2; i++) {
++            Object *twai = object_new(i == 0 ? TYPE_ESP32C6_TWAI : TYPE_ESP32C6_TWAI1);
++
++            object_property_add_child(OBJECT(machine), i == 0 ? "twai" : "twai1", twai);
++            sysbus_realize_and_unref(SYS_BUS_DEVICE(twai), &error_fatal);
++            memory_region_add_subregion_overlap(sys_mem, 0x6000b000 + i * 0x2000,
++                                                sysbus_mmio_get_region(SYS_BUS_DEVICE(twai), 0), 0);
++            sysbus_connect_irq(SYS_BUS_DEVICE(twai), 0, qdev_get_gpio_in(intmatrix_dev, C6_TWAI0_INTR_SOURCE + i));
++        }
 +        ESP_SYSTIMER(&ms->systimer)->observed = esp_saradc_time_observed;
 +        ESP_SYSTIMER(&ms->systimer)->observed_opaque = saradc;
 +        memory_region_add_subregion_overlap(sys_mem, 0x6000e000,
@@ -36869,7 +38514,7 @@ index d6b493b..b43623d 100644
      }
  
      /* I2C Analog Master */
-@@ -453,6 +571,66 @@ static void esp32c6_machine_init(MachineState *machine)
+@@ -453,6 +583,66 @@ static void esp32c6_machine_init(MachineState *machine)
          }
      }
  
@@ -36936,7 +38581,7 @@ index d6b493b..b43623d 100644
      /* SHA */
      {
          ms->sha.parent.parent.gdma = ESP_GDMA(&ms->gdma);
-@@ -494,6 +672,8 @@ static void esp32c6_machine_init(MachineState *machine)
+@@ -494,6 +684,8 @@ static void esp32c6_machine_init(MachineState *machine)
      /* MODEM_LPCON (modem clock control) */
      {
          sysbus_realize(SYS_BUS_DEVICE(&ms->modem), &error_fatal);
@@ -36945,7 +38590,7 @@ index d6b493b..b43623d 100644
          MemoryRegion *mr = sysbus_mmio_get_region(SYS_BUS_DEVICE(&ms->modem), 0);
          memory_region_add_subregion_overlap(sys_mem, ESP32C6_MODEM_BASE, mr, 0);
      }
-@@ -519,6 +699,8 @@ static void esp32c6_machine_init(MachineState *machine)
+@@ -519,6 +711,8 @@ static void esp32c6_machine_init(MachineState *machine)
  
      /* Timer Groups */
      for (int tg = 0; tg < 2; tg++) {
@@ -36954,7 +38599,7 @@ index d6b493b..b43623d 100644
          sysbus_realize(SYS_BUS_DEVICE(&ms->timg[tg]), &error_fatal);
          MemoryRegion *mr = sysbus_mmio_get_region(SYS_BUS_DEVICE(&ms->timg[tg]), 0);
          const hwaddr timg_base[] = { DR_REG_TIMERGROUP0_BASE, DR_REG_TIMERGROUP1_BASE };
-@@ -552,6 +734,9 @@ static void esp32c6_machine_init(MachineState *machine)
+@@ -552,6 +746,9 @@ static void esp32c6_machine_init(MachineState *machine)
      /* Catch-all for the entire peripheral address space (priority -1000).
       * Specific devices mapped above at priority 0 take precedence. */
      create_unimplemented_device("esp32c6.peripherals", ESP32C6_IO_START_ADDR, 0x100000);
@@ -38768,7 +40413,7 @@ index c3cf32e..58678fb 100644
  
  static const TypeInfo esp32_info = {
 diff --git a/hw/xtensa/esp32s3.c b/hw/xtensa/esp32s3.c
-index 5a60acf..3fcc1ed 100644
+index 5a60acf..7bebef7 100644
 --- a/hw/xtensa/esp32s3.c
 +++ b/hw/xtensa/esp32s3.c
 @@ -9,6 +9,9 @@
@@ -38805,7 +40450,7 @@ index 5a60acf..3fcc1ed 100644
  
  #include "hw/nvram/esp32s3_efuse.h"
  #include "hw/xtensa/esp32s3_clk.h"
-@@ -61,6 +72,9 @@
+@@ -61,9 +72,12 @@
  #include "hw/timer/esp32s3_timg.h"
  #include "hw/timer/esp32s3_systimer.h"
  #include "hw/gpio/esp32s3_gpio.h"
@@ -38814,8 +40459,12 @@ index 5a60acf..3fcc1ed 100644
 +#include "hw/qdev-properties-system.h"
  #include "hw/misc/esp32s3_xts_aes.h"
  #include "hw/misc/esp32s3_pms.h"
- #include "hw/net/can/esp32s3_twai.h"
-@@ -120,9 +134,12 @@ typedef struct Esp32s3SocState {
+-#include "hw/net/can/esp32s3_twai.h"
++#include "hw/net/can/esp_twai.h"
+ 
+ #include "cpu_esp32s3.h"
+ 
+@@ -120,11 +134,14 @@ typedef struct Esp32s3SocState {
  
      /*< public >*/
      XtensaCPU cpu[ESP32S3_CPU_COUNT];
@@ -38826,7 +40475,10 @@ index 5a60acf..3fcc1ed 100644
 +    Esp32s3GpspiState gpspi2;   /* hull's: SPI2, the general-purpose bus */
 +    Esp32s3GpspiState gpspi3;   /* and SPI3, the other */
      Esp32s3RngState rng;
-     Esp32S3TWAIState twai;
+-    Esp32S3TWAIState twai;
++    EspTwaiState twai;
+ 
+     Esp32s3RtcCntlState rtc_cntl;
  
 @@ -159,6 +176,8 @@ typedef struct Esp32s3SocState {
      uint32_t requested_reset;
@@ -39346,18 +40998,19 @@ index 5a60acf..3fcc1ed 100644
  
  static const TypeInfo esp32s3_info = {
 diff --git a/hw/xtensa/esp32s3_clk.c b/hw/xtensa/esp32s3_clk.c
-index 97ddd1e..0a8438c 100644
+index 97ddd1e..7cca9b2 100644
 --- a/hw/xtensa/esp32s3_clk.c
 +++ b/hw/xtensa/esp32s3_clk.c
-@@ -19,6 +19,7 @@
+@@ -19,6 +19,8 @@
  #include "hw/qdev-properties.h"
  #include "hw/xtensa/esp32s3_clk.h"
  #include "hw/xtensa/esp32s3_clk_defs.h"
 +#include "hw/core/esp_slow_clock.h"
++#include "hw/net/can/esp_twai.h"
  
  #define CLOCK_DEBUG      0
  #define CLOCK_WARNING    0
-@@ -46,12 +47,91 @@ static uint32_t esp32s3_clock_get_ext_dev_enc_dec_ctrl(ESP32S3ClockState *s)
+@@ -46,12 +48,91 @@ static uint32_t esp32s3_clock_get_ext_dev_enc_dec_ctrl(ESP32S3ClockState *s)
      return s->sys_ext_dev_enc_dec_ctrl;
  }
  
@@ -39449,7 +41102,7 @@ index 97ddd1e..0a8438c 100644
          case A_SYSTEM_CORE_1_CONTROL_1_REG:
                  r = s->app_cpu_addr;
              break;
-@@ -91,6 +171,9 @@ static void esp32s3_clock_write(void *opaque, hwaddr addr, uint64_t value,
+@@ -91,6 +172,9 @@ static void esp32s3_clock_write(void *opaque, hwaddr addr, uint64_t value,
      ESP32S3ClockState *s = ESP32S3_CLOCK(opaque);
  
      switch(addr) {
@@ -39459,7 +41112,15 @@ index 97ddd1e..0a8438c 100644
          case A_SYSTEM_CORE_1_CONTROL_1_REG:
                  s->app_cpu_addr = (uint32_t)value;
              break;
-@@ -103,6 +186,18 @@ static void esp32s3_clock_write(void *opaque, hwaddr addr, uint64_t value,
+@@ -100,9 +184,26 @@ static void esp32s3_clock_write(void *opaque, hwaddr addr, uint64_t value,
+         case A_SYSTEM_CPU_INTR_FROM_CPU_3:
+             esp32s3_write_cpu_intr(s, (addr - A_SYSTEM_CPU_INTR_FROM_CPU_0) / sizeof(uint32_t), value);
+             break;
++        case A_SYSTEM_PERIP_RST_EN0:
++            if (value & BIT(19)) {
++                esp_twai_peripheral_reset(0);
++            }
++            break;
          case A_SYSTEM_EXTERNAL_DEVICE_ENCRYPT_DECRYPT_CONTROL:
              s->sys_ext_dev_enc_dec_ctrl = value;
              break;
@@ -39478,7 +41139,7 @@ index 97ddd1e..0a8438c 100644
          case A_SYSTEM_BT_LPCK_DIV_INT:
              s->bt_lpck_div_int = value & 0xFFF;   /* 12-bit divider */
              break;
-@@ -128,13 +223,15 @@ static void esp32s3_clock_reset_hold(Object *obj, ResetType type)
+@@ -128,13 +229,15 @@ static void esp32s3_clock_reset_hold(Object *obj, ResetType type)
      ESP32S3ClockState *s = ESP32S3_CLOCK(obj);
      /* On board reset, set the proper clocks and dividers */
      s->sysclk = ( 1 << R_SYSTEM_SYSCLK_CONF_PRE_DIV_CNT_SHIFT) |
@@ -39495,7 +41156,7 @@ index 97ddd1e..0a8438c 100644
  
      /* Bluetooth low-power clock at its reset values: divider 255, fractional
       * divider 1/1, source the internal 8 MHz oscillator. */
-@@ -167,6 +264,8 @@ static void esp32s3_clock_init(Object *obj)
+@@ -167,6 +270,8 @@ static void esp32s3_clock_init(Object *obj)
      for (uint64_t i = 0; i < ESP32S3_SYSTEM_CPU_INTR_COUNT; i++) {
          sysbus_init_irq(sbd, &s->irqs[i]);
      }
@@ -43972,7 +45633,7 @@ index 2e8de0b..1713414 100644
  
  
 diff --git a/include/hw/xtensa/esp32.h b/include/hw/xtensa/esp32.h
-index 2493bd6..4631397 100644
+index 2493bd6..6205d07 100644
 --- a/include/hw/xtensa/esp32.h
 +++ b/include/hw/xtensa/esp32.h
 @@ -1,6 +1,10 @@
@@ -43998,6 +45659,24 @@ index 2493bd6..4631397 100644
  #include "hw/misc/esp32_rsa.h"
  #include "hw/timer/esp32_frc_timer.h"
  #include "hw/timer/esp32_timg.h"
+@@ -21,7 +28,7 @@
+ #include "hw/nvram/esp32_efuse.h"
+ #include "hw/xtensa/esp32_intc.h"
+ #include "hw/misc/esp32_flash_enc.h"
+-#include "hw/net/can/esp32_twai.h"
++#include "hw/net/can/esp_twai.h"
+ #include "hw/sd/dwc_sdmmc.h"
+ #include "hw/display/esp_rgb.h"
+ 
+@@ -36,7 +43,7 @@ typedef struct Esp32SocState {
+     Esp32DportState dport;
+     Esp32IntMatrixState intmatrix;
+     Esp32CrosscoreInt crosscore_int;
+-    Esp32TWAIState twai;
++    EspTwaiState twai;
+     ESP32UARTState uart[ESP32_UART_COUNT];
+     Esp32GpioState gpio;
+     Esp32RngState rng;
 @@ -48,10 +55,21 @@ typedef struct Esp32SocState {
      Esp32ShaState sha;
      Esp32AesState aes;
@@ -44108,6 +45787,143 @@ index 6c57b35..92a79b1 100644
  
  REG32(SYSTEM_CORE_1_CONTROL_1_REG, 0x004)
  
+diff --git a/include/net/can_emu.h b/include/net/can_emu.h
+index 6f9b206..76ce853 100644
+--- a/include/net/can_emu.h
++++ b/include/net/can_emu.h
+@@ -91,9 +91,17 @@ typedef struct CanBusClientInfo {
+     bool (*can_receive)(CanBusClientState *);
+     ssize_t (*receive)(CanBusClientState *,
+         const struct qemu_can_frame *frames, size_t frames_cnt);
++    /* Whether one that can receive answers a frame on the wire; NULL: yes. */
++    bool (*acknowledges)(CanBusClientState *);
++    /* Whether a frame is spoilt by it, or by one it stands for; NULL: no. */
++    bool (*spoils)(CanBusClientState *);
++    /* Another on the bus may answer so now where it did not, or the reverse. */
++    void (*changed)(CanBusClientState *);
+ } CanBusClientInfo;
+ 
+ struct CanBusClientState {
++    uint32_t rate;          /* bit/s, 0 any: one at another hears nothing of it */
++    bool passive;           /* error passive: it spoils nobody's frame */
+     CanBusClientInfo *info;
+     CanBusState *bus;
+     int link_down;
+@@ -118,6 +126,18 @@ ssize_t can_bus_client_send(CanBusClientState *,
+                             const struct qemu_can_frame *frames,
+                             size_t frames_cnt);
+ 
++/* Whether anybody else on the bus would acknowledge a frame sent now. */
++bool can_bus_client_acknowledged(CanBusClientState *client);
++
++/* Whether one at another bit rate would spoil it, not being error passive. */
++bool can_bus_client_spoilt(CanBusClientState *client);
++
++/* The first other on the bus, or NULL. */
++CanBusClientState *can_bus_client_other(CanBusClientState *client);
++
++/* Said by a client whose own can_receive or acknowledges may have changed. */
++void can_bus_client_changed(CanBusClientState *client);
++
+ int can_bus_client_set_filters(CanBusClientState *,
+                                const struct qemu_can_filter *filters,
+                                size_t filters_cnt);
+diff --git a/net/can/can_core.c b/net/can/can_core.c
+index 0115d78..29d25a7 100644
+--- a/net/can/can_core.c
++++ b/net/can/can_core.c
+@@ -101,6 +101,15 @@ int can_bus_remove_client(CanBusClientState *client)
+     return 1;
+ }
+ 
++/* Whether two understand each other: a hundredth apart is what a bit's
++ * timing bears. */
++static bool can_bus_same_rate(const CanBusClientState *a, const CanBusClientState *b)
++{
++    uint32_t apart = a->rate > b->rate ? a->rate - b->rate : b->rate - a->rate;
++
++    return a->rate == 0 || b->rate == 0 || apart <= a->rate / 100;
++}
++
+ ssize_t can_bus_client_send(CanBusClientState *client,
+              const struct qemu_can_frame *frames, size_t frames_cnt)
+ {
+@@ -117,6 +126,9 @@ ssize_t can_bus_client_send(CanBusClientState *client,
+                 /* No loopback support for now */
+                 continue;
+             }
++            if (!can_bus_same_rate(client, peer) && !(frames->can_id & QEMU_CAN_ERR_FLAG)) {
++                continue;
++            }
+             if (peer->info->receive(peer, frames, frames_cnt) > 0) {
+                 ret = 1;
+             }
+@@ -126,6 +138,65 @@ ssize_t can_bus_client_send(CanBusClientState *client,
+     return ret;
+ }
+ 
++bool can_bus_client_acknowledged(CanBusClientState *client)
++{
++    CanBusClientState *peer;
++
++    if (client->bus == NULL) {
++        return false;
++    }
++    QTAILQ_FOREACH(peer, &client->bus->clients, next) {
++        if (peer != client && peer->info->can_receive(peer) && can_bus_same_rate(client, peer) &&
++            (peer->info->acknowledges == NULL || peer->info->acknowledges(peer))) {
++            return true;
++        }
++    }
++    return false;
++}
++
++bool can_bus_client_spoilt(CanBusClientState *client)
++{
++    CanBusClientState *peer;
++
++    if (client->bus == NULL) {
++        return false;
++    }
++    QTAILQ_FOREACH(peer, &client->bus->clients, next) {
++        if (peer == client || !peer->info->can_receive(peer)) {
++            continue;
++        }
++        if (peer->info->spoils != NULL && peer->info->spoils(peer)) {
++            return true;
++        }
++        if (!can_bus_same_rate(client, peer) && !peer->passive &&
++            (peer->info->acknowledges == NULL || peer->info->acknowledges(peer))) {
++            return true;
++        }
++    }
++    return false;
++}
++
++CanBusClientState *can_bus_client_other(CanBusClientState *client)
++{
++    CanBusClientState *first = client->bus == NULL ? NULL : QTAILQ_FIRST(&client->bus->clients);
++
++    return first == client ? QTAILQ_NEXT(first, next) : first;
++}
++
++void can_bus_client_changed(CanBusClientState *client)
++{
++    CanBusClientState *peer;
++
++    if (client->bus == NULL) {
++        return;
++    }
++    QTAILQ_FOREACH(peer, &client->bus->clients, next) {
++        if (peer != client && peer->info->changed != NULL) {
++            peer->info->changed(peer);
++        }
++    }
++}
++
+ int can_bus_filter_match(struct qemu_can_filter *filter, qemu_canid_t can_id)
+ {
+     int m;
 diff --git a/target/arm/cpu.h b/target/arm/cpu.h
 index d86e641..fd99c74 100644
 --- a/target/arm/cpu.h
