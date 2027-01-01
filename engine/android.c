@@ -158,6 +158,7 @@ struct hull_machine {
 	int             tcg;             /* qemu's TCG, not KVM: no /dev/kvm, or (accel tcg) */
 	int             movbe;           /* KVM, MOVBE emulated by KVM on #UD: the host lacks it */
 	int             nat;             /* (network nat): passt behind its ethernet */
+	int             cut_off;         /* (network none) on the emulator: its networks switched off */
 	pid_t           passt;
 	int             relay_listener;  /* adb's way in: loopback here, to dir/adb.sock */
 	int             relay_port;
@@ -817,6 +818,12 @@ static const char *read_plan(hull_machine *m, const hull_sexpr_doc *doc,
 			return "a phone has one Wi-Fi radio: (radios 1), or nothing said";
 		}
 		free(radios);
+	}
+	if (!m->device && !m->cuttlefish) {
+		char *network = hull_access_value(doc, machine, "network");
+
+		m->cut_off = network != NULL && strcmp(network, "none") == 0;
+		free(network);
 	}
 	if (m->ble_air != NULL || m->wifi_air != NULL) {
 		if ((m->ble_air != NULL && (strlen(m->ble_air) > 60u || strchr(m->ble_air, '/') != NULL)) ||
@@ -2331,10 +2338,10 @@ static void relay_log_tail(hull_machine *m, const char *name)
  * phone for its Wi-Fi's, where that is on, since mobile data may be first
  * and the change from one to the other cuts what is under way, and for the
  * host to answer by it. One whose Wi-Fi is on an air has mobile data until
- * it is told of an access point there, so that is waited for. Not where the phone is in airplane mode, a kept
- * one's to be, or was given (network none), nor for a handset, whose
- * network is its owner's; and not for ever: after that it is said, and the
- * command runs. 1 where it has one or is to have none. */
+ * it is told of an access point there, so that is waited for. Not where
+ * the phone is in airplane mode, a kept one's to be, nor for a handset,
+ * whose network is its owner's; and not for ever: after that it is said,
+ * and the command runs. 1 where it has one or is to have none. */
 static int wait_for_network(hull_machine *m)
 {
 	const char *const default_args[] = { "shell",
@@ -2459,6 +2466,56 @@ static void keep_awake(hull_machine *m)
 	}
 	if (tries > 20)
 		host->log(m->core, 2, "the phone's keyguard is still shown a minute after it was dismissed");
+}
+
+#define WAS_ON "hull_network_was_on" /* of Android's global settings: a kept phone's, until it is given back */
+#define NO_NETWORK \
+	"[ \"$(su 0 id -u 2> /dev/null)\" = 0 ] && for i in $shut; do for t in iptables ip6tables; do " \
+	"su 0 $t -w -t mangle -I PREROUTING -i $i -j DROP && su 0 $t -w -t mangle -I OUTPUT -o $i -j DROP || exit; " \
+	"done; done; " \
+	"i=0; while [ $i -lt 30 ] && dumpsys connectivity | grep 'NetworkAgentInfo{' | grep -q \"$gone\"; do " \
+	"sleep 1; i=$((i + 1)); done"
+
+/* (network none) on the emulator, which has no such thing: mobile data
+ * off, and Wi-Fi too unless it is on an air, where whom it reaches is the
+ * spec's to say. As root, nothing crosses them either, whoever switches
+ * them on again -- Android's own tables left alone, and the console's, in
+ * which `emu gsm data home` takes its own rule away. What was on is written
+ * first in the phone's settings, which a kept one has at its next run.
+ * Android lets go of them some seconds on, which is waited for. 0,
+ * or -1 where the phone was not told, which is then not the one asked
+ * for. */
+static int no_network(hull_machine *m)
+{
+	const char *const args[] = { "shell",
+		m->wifi_air != NULL ?
+		"settings put global " WAS_ON " d$(settings get global mobile_data); "
+		"svc data disable || exit; shut=eth0; gone='ni{MOBILE'; " NO_NETWORK :
+		"settings put global " WAS_ON " d$(settings get global mobile_data)w$(settings get global wifi_on); "
+		"svc data disable && svc wifi disable || exit; shut=\"eth0 wlan0\"; gone='ni{[MW]'; " NO_NETWORK, NULL };
+
+	if (adb(m, NULL, 0u, args) != 0) {
+		host->log(m->core, 3, "the phone's networks could not be shut off for (network none)");
+		return -1;
+	}
+	host->log(m->core, 6, m->wifi_air != NULL ? "the phone's mobile data is off, for (network none)" :
+	                                            "the phone's Wi-Fi and mobile data are off, for (network none)");
+	return 0;
+}
+
+/* A kept phone whose last run was (network none): what that switched off on
+ * again, as its owner left it. This run may switch it off anew. */
+static void give_network_back(hull_machine *m)
+{
+	static const char *const args[] = { "shell",
+		"was=$(settings get global " WAS_ON "); [ \"$was\" != null ] || exit 0; "
+		"case $was in *d1*) svc data enable || exit ;; esac; "
+		"case $was in *w[12]*) svc wifi enable || exit ;; esac; "
+		"settings delete global " WAS_ON, NULL };
+
+	if (adb(m, NULL, 0u, args) != 0)
+		host->log(m->core, 2, "the phone's networks, off since its last run's (network none), could not be "
+		          "switched on again: svc data enable, and svc wifi enable, in the phone do it");
 }
 
 /* A phone's Wi-Fi chip goes on looking for the networks it knows with the
@@ -3137,8 +3194,15 @@ static void *run_machine(void *arg)
 	 * awake. */
 	if (booted && !m->direct && !m->warm)
 		keep_awake(m);
-	if (booted)
+	if (booted && m->direct && !m->device && !m->cuttlefish)
+		give_network_back(m);
+	/* One on an air is waited for first: see look_with_screen_off. */
+	if (booted && (!m->cut_off || m->wifi_air != NULL))
 		(void)wait_for_network(m);
+	if (booted && m->cut_off && no_network(m) != 0) {
+		booted = 0;
+		told = 1;
+	}
 	if (booted && m->wifi_air != NULL)
 		look_with_screen_off(m);
 	if (booted && (push_volumes(m) != 0 || (m->heard != NULL && start_microphone(m) != 0))) {
@@ -4951,6 +5015,9 @@ static const hull_cap_entry entries[] = {
 	  "booted; UDP refused", NULL },
 	{ "network.nat",        HULL_SUP_NATIVE,
 	  "the emulator's own user network: the phone reaches out, the host is 10.0.2.2", NULL },
+	{ "network.none",       HULL_SUP_EMULATED,
+	  "its mobile data off, and its Wi-Fi unless that is on an air, once it has booted, which it does with a "
+	  "network; as root nothing crosses them, in an image that has one", NULL },
 	{ "bluetooth.air",      HULL_SUP_EMULATED,
 	  "the phone's Bluetooth LE by hull's controller in place of the emulator's netsimd, on the named air with "
 	  "the vms' and the boards': advertising, scanning, connections and pairing, heard by the air's table; "

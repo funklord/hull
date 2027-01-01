@@ -936,6 +936,9 @@ exit status the run's end.
 
   On the Android emulator, with an image without Play, but for the last,
   which is any phone's.
+
+  `(network none)` in its spec gives a phone no network from its command's
+  start; with `(wifi (air "house"))` beside it, that Wi-Fi and no mobile data.
 - An app goes in through hull alone, no adb needed: `hull exec ID --
   pm install -r -g -S $(stat -c %s app.apk) < app.apk`, which is what
   hull-gui's Machine > Install App does. `hull screenshot ID FILE`

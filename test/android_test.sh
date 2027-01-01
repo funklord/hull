@@ -637,14 +637,24 @@ cases=$((cases + 1))
 [ "$(leftovers)" = 0 ] || fail "a phone powered off left its directory or emulator" "$(ls "$root/run/hull")"
 
 # A phone whose data is kept: (mutable direct) with a state directory;
-# a first run writes a file in the phone, a second reads it back.
+# a first run writes a file in the phone, a second reads it back. The first
+# is one of (network none): no network as it starts, and nothing crosses
+# when its command switches them on; the second has them as they were.
 printf '%s\n' "(machine (backend mobile) (source \"$source\") (memory \"3G\") (mutable direct)" \
 	'  (tuning (mobile (state "./phone")))' \
-	'  (command "sh" "-c" "cat /data/local/tmp/kept.txt 2>/dev/null; echo kept-$$ > /data/local/tmp/kept.txt"))' \
+	'  (command "sh" "-c" "cat /data/local/tmp/kept.txt 2>/dev/null; echo kept-$$ > /data/local/tmp/kept.txt; net() { dumpsys connectivity 2> /dev/null | grep -m1 -o Active.default.network:.[0-9a-z]*; ping -c 2 -W 5 10.0.2.2 2>&1 | grep received; }; net; if [ -e /data/local/tmp/again ]; then cmd wifi status | head -1; echo mobile data $(settings get global mobile_data); else touch /data/local/tmp/again; svc data enable; i=0; while net | grep -q none && [ $i -lt 30 ]; do sleep 2; i=$((i + 1)); done; echo switched on; net; fi"))' \
 	> "$root/kept.conf"
-timeout 900 "$hull" run -f kept.conf > "$root/kept1.out" 2>&1
+sed 's/(mutable direct)/(mutable direct) (network none)/' "$root/kept.conf" > "$root/kept-none.conf"
+timeout 900 "$hull" run -f kept-none.conf > "$root/kept1.out" 2>&1
+out=$(cat "$root/kept1.out")
+says "a phone of (network none) starts with none" "$out" 'network: none'
+says "one switched on in it carries nothing" \
+	"$(sed -n '/^switched on/,$p' "$root/kept1.out" | tr '\n' ' ')" ' 0 received'
 out=$(timeout 900 "$hull" run -f kept.conf 2>&1)
 says "a kept phone's data outlives the run" "$out" 'kept-'
+says "its network is back" "$out" ' 2 received'
+says "its Wi-Fi is on again" "$out" 'Wifi is enabled'
+says "and its mobile data" "$out" 'mobile data 1'
 cases=$((cases + 1))
 [ -f "$root/phone/config.ini" ] || fail "the kept device is not in its state directory" "$(ls "$root/phone" 2>&1)"
 printf '(machine (backend mobile) (source "%s") (mutable direct) (command "true"))\n' "$source" \
