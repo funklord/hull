@@ -16,13 +16,18 @@
 #   and a line says so;
 #
 #   and walked slowly to a second access point of the same network it goes
-#   over to it by itself.
+#   over to it by itself;
+#
+#   and with its hotspot switched on it is the access point: a vm joins by
+#   the password, is given an address, and reaches the host the phone's
+#   mobile data leads to, 10.0.2.2, through it.
 #
 # Its Bluetooth is on the same air, so that one process carries both.
 #
 # Run by `make check-air` with hull. It needs KVM, an Android SDK with an
 # x86_64 Google APIs image, and hostapd, dnsmasq, iw and python3 on the host,
-# whose / the access point's vm has. Without one of these it says so and
+# whose / the access point's vm has; the hotspot wpa_supplicant and busybox
+# too, and is left out without them. Without one of these it says so and
 # passes. Every run is under `timeout` and every wait counted. Its core is
 # its own, its runtime directory under $BUILD_DIR, removed at the end with
 # what the machines printed.
@@ -118,6 +123,21 @@ printf '(machine (source "dir:/") (backend vm) (mutable overlay) (network nat) (
 	"$air" "$(base64 -w0 "$dir/ap.sh")" "$(base64 -w0 "$dir/give.py")" > "$dir/ap.conf"
 printf '(machine (backend mobile) (hostname "p") (source "android:%s/google_apis/x86_64") (memory "3G") (wifi (air "%s") (radios 1)) (bluetooth (air "%s")) (place (x 5) (y 0) (tx 0)) (command "sh" "-c" "echo up; while [ ! -e /data/local/tmp/end ]; do sleep 1; done"))\n' \
 	"$api" "$air" "$air" > "$dir/p.conf"
+cat > "$dir/st.sh" <<'ST'
+printf 'network={\n ssid="hull spot"\n psk="password123"\n}\n' > /tmp/w.conf
+printf '#!/bin/sh\n[ "$1" = bound ] && ip addr add $ip/$mask dev wlan0 && ip route add default via $router && echo "router $router"\n' > /tmp/u.sh
+chmod 755 /tmp/u.sh
+ip link set wlan0 up
+/usr/sbin/wpa_supplicant -B -i wlan0 -c /tmp/w.conf -f /tmp/w.log
+i=0; until grep -q CTRL-EVENT-CONNECTED /tmp/w.log || [ $i -ge 60 ]; do sleep 1; i=$((i + 1)); done
+busybox udhcpc -i wlan0 -s /tmp/u.sh -n -q -t 10
+i=0; until ping -c 1 -W 2 10.0.2.2 > /dev/null || [ $i -ge 20 ]; do sleep 1; i=$((i + 1)); done
+echo "out $(ping -c 5 -W 5 10.0.2.2 | grep received)"
+/usr/sbin/iw dev wlan0 link
+tail -n 5 /tmp/w.log
+ST
+printf '(machine (source "dir:/") (backend vm) (mutable overlay) (network none) (hostname "st") (wifi (air "%s") (radios 1)) (place (x 45) (y 10) (tx 0)) (command "/bin/sh" "-c" "echo %s | base64 -d > /tmp/st.sh; exec sh /tmp/st.sh"))\n' \
+	"$air" "$(base64 -w0 "$dir/st.sh")" > "$dir/st.conf"
 sed 's/(hostname "ap")/(hostname "ap2")/; s/(place (x 0)/(place (x 45)/' "$dir/ap.conf" > "$dir/ap2.conf"
 
 in_phone() { # SECONDS SHELL
@@ -250,10 +270,27 @@ $(radio)"
 	printf '%s\n' "$went" | grep -q "CMD_START_ROAM.*$second" && printf '%s\n' "$went" | grep -q "^WifiInfo.*$second" ||
 		fail "the phone walked to a second access point of its network did not go over to it" "second: $second
 $went
+$(in_phone 60 'logcat -d -s WifiConnectivityManager WifiNetworkSelector WifiClientModeImpl' | cut -c1-200 | tail -n 60)
 $(cat "$dir/place.out")
 $(radio)"
 	timeout 30 "$hull" exec ap2 -- touch /tmp/end > /dev/null 2>&1
 	wait "$pid_ap2"
+
+	if [ -x /usr/sbin/wpa_supplicant ] && busybox udhcpc --help > /dev/null 2>&1; then
+		spot=$(timeout 90 "$hull" exec p -- hotspot 'hull spot' password123 2>&1)
+		through=$(cd / && timeout -k 2 300 "$hull" run -f "$dir/st.conf" 2>&1)
+		spot="$spot
+$(timeout 90 "$hull" exec p -- hotspot off 2>&1)"
+		cases=$((cases + 1))
+		printf '%s\n' "$spot" | grep -q '^on: [0-9.]* on wlan0' && printf '%s\n' "$spot" | grep -qx off &&
+			printf '%s\n' "$through" | grep -q "^router $(printf '%s\n' "$spot" | sed -n 's/^on: \([0-9.]*\) .*/\1/p')" &&
+			printf '%s\n' "$through" | grep -q '^out .* 5 received' ||
+			fail "a vm did not join the phone's hotspot and get out through it" "$spot
+$through
+$(radio)"
+	else
+		printf "air-phone: no wpa_supplicant or busybox: the phone's hotspot not tried\\n"
+	fi
 fi
 
 timeout 30 "$hull" exec p -- touch /data/local/tmp/end > /dev/null 2>&1

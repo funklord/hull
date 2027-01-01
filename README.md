@@ -889,9 +889,9 @@ exit status the run's end.
   waits a minute after its boot. A phone's own file takes no `(guaranteed
   ...)`; hull run inside a chroot machine that has it, does.
 
-  A microphone's file needs `hull-phone-mic.dex` beside hull, and a widget
-  (below) `hull-phone-widget.apk`, which `make`
-  builds where `javac` and an Android SDK's build-tools and platform are.
+  A microphone's file needs `hull-phone-mic.dex` beside hull, a hotspot
+  (below) `hull-phone-hotspot.dex` and a widget `hull-phone-widget.apk`,
+  which `make` builds where `javac` and an Android SDK's build-tools and platform are.
 - It comes up awake and past its swipe lock screen, as a test device;
   a phone kept with `(mutable direct)` keeps its own settings.
 
@@ -939,6 +939,16 @@ exit status the run's end.
 
   `(network none)` in its spec gives a phone no network from its command's
   start; with `(wifi (air "house"))` beside it, that Wi-Fi and no mobile data.
+- Its hotspot, as the switch in its Settings has it:
+
+  | `hull exec ID -- ...` | |
+  |---|---|
+  | `hotspot NAME PASSWORD` | on, WPA2 at 2.4 GHz; says `on: ADDRESS on wlan0` once it is |
+  | `hotspot NAME` | the same, open to all |
+  | `hotspot off` | off, the phone's own Wi-Fi a station again |
+
+  A vm or a board on the phone's air joins it, is given an address, and goes
+  out by the phone's mobile data. On the Android emulator.
 - An app goes in through hull alone, no adb needed: `hull exec ID --
   pm install -r -g -S $(stat -c %s app.apk) < app.apk`, which is what
   hull-gui's Machine > Install App does. `hull screenshot ID FILE`

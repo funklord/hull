@@ -4415,6 +4415,34 @@ static const char widget_script[] = {
 	"*) echo \"${said#* }\" >&2 ;; esac; [ \"$stands\" ] || off; exit 1"
 };
 
+/* `hull exec ID -- hotspot NAME [PASSWORD]` and `hotspot off`: the switch of
+ * that name in the phone's Settings, by agent/phone_hotspot.java, pushed
+ * with each asking. On the host, as $1 adb, $2 the phone, $3 the program and
+ * then adb's shell with what it is to run. */
+#define HOTSPOT "/data/local/tmp/hull-phone-hotspot.dex"
+static const char hotspot_host[] = {
+	"adb=$1 phone=$2 dex=$3; shift 3; "
+	"said=$(\"$adb\" -s \"$phone\" push \"$dex\" " HOTSPOT " 2>&1) || { echo \"$said\" >&2; exit 1; }; "
+	"exec \"$adb\" -s \"$phone\" \"$@\""
+};
+
+/* Why `hotspot` cannot be, or NULL. */
+static const char *hotspot_refused(const hull_machine *m, char *const *words, unsigned count)
+{
+	size_t name = count > 1u ? strlen(words[1]) : 0u;
+	size_t password = count > 2u ? strlen(words[2]) : 8u;
+
+	if (m->device)
+		return "a real phone's hotspot is its owner's: switch it on by hand";
+	if (m->cuttlefish)
+		return "a Cuttlefish phone's Wi-Fi is on no air of hull's, where nobody could join its hotspot: use "
+		       "the Android emulator, (backend android-emulator)";
+	if (count < 2u || count > 3u || name < 1u || name > 32u || password < 8u || password > 63u)
+		return "hotspot is `hotspot NAME PASSWORD`, WPA2 with 8 to 63 characters, `hotspot NAME`, open to all, "
+		       "or `hotspot off`; a name has at most 32 bytes";
+	return NULL;
+}
+
 /* `hull exec ID -- asleep SECONDS [doze]`: the phone laid down, its screen
  * off and off its charger, and its CPU asleep whenever Android lets it, by
  * the agent's program in it (agent/asleep.c), which holds the emulator's
@@ -4587,6 +4615,7 @@ static hull_status android_exec(hull_core *core, hull_machine *m, hull_buf spec,
 	int             errp[2];
 	char           *widget = NULL;   /* hull-phone-widget.apk */
 	char           *agent = NULL;    /* hull-agent, for `asleep` */
+	char           *hotspot = NULL;  /* hull-phone-hotspot.dex */
 	int             booted;
 	int             cols = 0;
 	int             rows = 0;
@@ -4629,6 +4658,18 @@ static hull_status android_exec(hull_core *core, hull_machine *m, hull_buf spec,
 			free(words[i]);
 		return fail(error, HULL_ERR_UNSUPPORTED, "a widget is shown by hull-phone-widget.apk, and there "
 		            "is none beside hull: `make` builds it where javac and an Android SDK's build-tools are");
+	}
+	if (strcmp(words[0], "hotspot") == 0) {
+		const char *why = hotspot_refused(m, words, count);
+
+		if (why == NULL && (hotspot = phone_program("hull-phone-hotspot.dex")) == NULL)
+			why = "a phone's hotspot is switched by hull-phone-hotspot.dex, and there is none beside hull: "
+			      "`make` builds it where javac and an Android SDK's build-tools are";
+		if (why != NULL) {
+			for (unsigned i = 0u; i < count; i++)
+				free(words[i]);
+			return fail(error, HULL_ERR_UNSUPPORTED, why);
+		}
 	}
 	if (strcmp(words[0], "asleep") == 0) {
 		const char *why = asleep_refused(m, words, count);
@@ -4685,6 +4726,7 @@ static hull_status android_exec(hull_core *core, hull_machine *m, hull_buf spec,
 					free(words[i]);
 				free(widget);
 				free(agent);
+				free(hotspot);
 				return fail(error, HULL_ERR_INTERNAL, "out of memory");
 			}
 			snprintf(line, sizeof data_script + 64u, "set -- %s %s; %s", carried ? "carried" : "barred",
@@ -4736,28 +4778,32 @@ static hull_status android_exec(hull_core *core, hull_machine *m, hull_buf spec,
 				free(words[i]);
 			free(widget);
 			free(agent);
+			free(hotspot);
 			return fail(error, HULL_ERR_INTERNAL, "out of memory");
 		}
 		line[0] = '\0';
 		if (widget != NULL)
 			at += (size_t)snprintf(line, 65536u, "set --");
-		for (unsigned i = widget != NULL ? 1u : 0u; i < count; i++) {
+		if (hotspot != NULL)
+			at += (size_t)snprintf(line, 65536u, "CLASSPATH=" HOTSPOT " exec app_process / phone_hotspot%s",
+			                       count == 2u && strcmp(words[1], "off") == 0 ? "" : " on");
+		for (unsigned i = widget != NULL || hotspot != NULL ? 1u : 0u; i < count; i++) {
 			if (at > 0u && at + 1u < 65536u)
 				line[at++] = ' ';
 			quote(line, 65536u, &at, words[i]);
 		}
 		if (widget != NULL && at + sizeof widget_script + 2u < 65536u)
 			snprintf(line + at, 65536u - at, "; %s", widget_script);
-		if (widget != NULL) {
+		if (widget != NULL || hotspot != NULL) {
 			snprintf(bin, sizeof bin, "/bin/sh");
 			n = 0u;
 			argv[n++] = "sh";
 			argv[n++] = "-c";
-			argv[n++] = widget_host;
+			argv[n++] = widget != NULL ? widget_host : hotspot_host;
 			argv[n++] = "sh";
 			argv[n++] = m->adb_bin;
 			argv[n++] = serial;
-			argv[n++] = widget;
+			argv[n++] = widget != NULL ? widget : hotspot;
 		}
 		/* With a terminal asked for, `hull exec -t` and the door's
 		 * shell, the phone's own: adb's -t, adb on a terminal here. */
@@ -4773,6 +4819,7 @@ static hull_status android_exec(hull_core *core, hull_machine *m, hull_buf spec,
 		free(line);
 		free(widget);
 		free(agent);
+		free(hotspot);
 		return fail(error, HULL_ERR_INTERNAL, "out of memory");
 	}
 	st->machine = m;
@@ -4799,6 +4846,7 @@ static hull_status android_exec(hull_core *core, hull_machine *m, hull_buf spec,
 			free(line);
 			free(widget);
 			free(agent);
+			free(hotspot);
 			free(st);
 			return fail(error, HULL_ERR_RUNTIME, "a terminal for the command could not be made");
 		}
@@ -4809,6 +4857,7 @@ static hull_status android_exec(hull_core *core, hull_machine *m, hull_buf spec,
 		free(line);
 		free(widget);
 		free(agent);
+		free(hotspot);
 		free(st);
 		return fail(error, HULL_ERR_RUNTIME, "pipes for the command could not be made");
 	}
@@ -4838,6 +4887,7 @@ static hull_status android_exec(hull_core *core, hull_machine *m, hull_buf spec,
 	free(line);
 	free(widget);
 	free(agent);
+	free(hotspot);
 	if (slave >= 0) {
 		close(slave);
 		st->to  = in[1];

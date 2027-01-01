@@ -98,7 +98,7 @@ override_dh_strip:
 # deb` hands on, dh's HOME being its own): the same on every architecture.
 override_dh_install:
 	dh_install
-	for f in hull-phone-mic.dex hull-phone-widget.apk; do \
+	for f in hull-phone-mic.dex hull-phone-hotspot.dex hull-phone-widget.apk; do \
 		[ ! -f debian/tmp/usr/libexec/hull/$$f ] || \
 			dh_install -phull usr/libexec/hull/$$f || exit 1; \
 	done
@@ -110,7 +110,7 @@ override_dh_fixperms:
 	chmod 0644 debian/hull-nes/usr/libexec/hull/MesenCore.so \
 	    debian/hull-apple2/usr/libexec/hull/applewin_libretro.so
 	# Android's runtime reads them, in a phone.
-	for f in hull-phone-mic.dex hull-phone-widget.apk; do \
+	for f in hull-phone-mic.dex hull-phone-hotspot.dex hull-phone-widget.apk; do \
 		[ ! -f debian/hull/usr/libexec/hull/$$f ] || \
 			chmod 0644 debian/hull/usr/libexec/hull/$$f || exit 1; \
 	done
