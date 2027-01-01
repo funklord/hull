@@ -2077,7 +2077,7 @@ check-pc: $(HULL) $(AGENT_BIN) $(PROBE)
 
 # An Android phone (project.md section 5.4), by the emulator of the user's
 # own SDK; says so and passes where there is none.
-check-android: $(HULL) $(GUI_BIN) $(PHONE_MIC) $(PHONE_WIDGET) $(PHONE_PROBE)
+check-android: $(HULL) $(AGENT_BIN) $(GUI_BIN) $(PHONE_MIC) $(PHONE_WIDGET) $(PHONE_PROBE)
 	BUILD_DIR='$(BUILD_DIR)' sh test/android_test.sh '$(HULL)' '$(GUI_BIN)' '$(PHONE_PROBE)'
 
 # A Cuttlefish phone (project.md section 5.4), rootless, its security HALs

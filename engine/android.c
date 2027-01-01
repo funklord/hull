@@ -4324,6 +4324,66 @@ static const char asleep_script[] = {
 	"chmod 644 " ASLEEP ".new; mv " ASLEEP ".new " ASLEEP ".said"
 };
 
+/* `emu gsm data WORD` tells Android what its carrier says of mobile data,
+ * and no more: the packets cross still, and roaming is not told an app,
+ * Android taking a network of the SIM's own name for home. So in the phone,
+ * as root, after the console's word: where data is barred nothing crosses
+ * eth0, the modem's interface, and where it roams the carrier's own
+ * configuration names the network one to be roamed on. $1 barred or not,
+ * $2 roaming or not. */
+static const char data_script[] = {
+	"[ \"$(su 0 id -u 2> /dev/null)\" = 0 ] || { echo \"hull: this image gives no root: Android is told, "
+	"and no more: what is sent still crosses, and roaming is not said\" >&2; exit 0; }; "
+	"su 0 sh -c 'for t in iptables ip6tables; do "
+	"while $t -w -t raw -D PREROUTING -i eth0 -j DROP; do :; done; "
+	"while $t -w -t raw -D OUTPUT -o eth0 -j DROP; do :; done; "
+	"[ \"$1\" = barred ] || continue; "
+	"$t -w -t raw -I PREROUTING -i eth0 -j DROP; $t -w -t raw -I OUTPUT -o eth0 -j DROP; "
+	"done > /dev/null 2>&1; "
+	"key=gsm_roaming_networks_string_array; "
+	"net=$(getprop gsm.operator.numeric); net=${net%%,*}; "
+	"[ \"$net\" ] || net=$(getprop gsm.sim.operator.numeric); net=${net%%,*}; "
+	"now=$(cmd phone cc get-value $key); "
+	"if [ \"$2\" = roaming ]; then cmd phone cc set-value $key \"$net\" > /dev/null; "
+	"else case $now in *\"$net\"*) cmd phone cc set-value $key > /dev/null ;; esac; fi' "
+	"sh \"$1\" \"$2\""
+};
+
+/* `emu network speed` and `emu network delay` say OK and keep the numbers,
+ * which `emu network status` gives, and the packets go as before. So they are
+ * put in force in the phone, as root, on its mobile data and its Wi-Fi: what
+ * it sends delayed and at that rate by netem on each, and what it receives
+ * through one interface of its own, at the other. $1 and $2 the bits a second
+ * down and up, $3 and $4 the least and most milliseconds, 0 each for none. */
+static const char slow_script[] = {
+	"[ \"$(su 0 id -u 2> /dev/null)\" = 0 ] || { echo \"hull: this image gives no root, which the network's "
+	"speed and delay are put in force by: they are only noted\" >&2; exit 0; }; "
+	"su 0 sh -c 'down=$1 up=$2 least=$3 most=$4; "
+	"for i in eth0 wlan0; do tc filter del dev $i ingress prio 9; tc qdisc del dev $i root; done 2> /dev/null; "
+	"ip link del hull-down 2> /dev/null; "
+	"[ $((down + up + most)) -gt 0 ] || exit 0; "
+	"[ $up -gt 0 ] || up=10000000000; "
+	"set -e; "
+	"if [ $down -gt 0 ]; then ip link add hull-down type ifb; ip link set hull-down up; "
+	"tc qdisc add dev hull-down root netem rate ${down}bit limit 200; fi; "
+	"for i in eth0 wlan0; do "
+	"tc qdisc add dev $i root netem limit 200 delay $(((least + most) / 2))ms $(((most - least) / 2))ms rate ${up}bit; "
+	"[ $down -gt 0 ] || continue; "
+	"tc qdisc add dev $i clsact 2> /dev/null || true; "
+	"tc filter add dev $i ingress prio 9 protocol all matchall action mirred egress redirect dev hull-down; "
+	"done' sh \"$1\" \"$2\" \"$3\" \"$4\""
+};
+
+/* On the host, as $1 adb, $2 the phone, $3 the script above, and the
+ * console's words: its own numbers, whatever they were said as. */
+static const char slow_host[] = {
+	"adb=$1 phone=$2 then=$3; shift 3; \"$adb\" -s \"$phone\" emu \"$@\" || exit; "
+	"is=$(\"$adb\" -s \"$phone\" emu network status | tr -d \"\\r\" | "
+	"sed -n \"s/.*\\(speed\\|latency\\): *\\([0-9][0-9]*\\) .*/\\2/p\" | tr \"\\n\" \" \"); "
+	"set -- $is; [ $# -eq 4 ] || { echo \"hull: the console did not say the network's speed and delay\" >&2; exit 1; }; "
+	"exec \"$adb\" -s \"$phone\" shell \"set -- $1 $2 $3 $4; $then\""
+};
+
 /* On the host, as $1 adb, $2 the phone, $3 the agent, $4 the script above,
  * $5 the seconds and $6 doze or nothing. adb forgets hull's forwards with
  * the link; accept_all makes them again. */
@@ -4467,6 +4527,11 @@ static hull_status android_exec(hull_core *core, hull_machine *m, hull_buf spec,
 		int shut = count > 1u && (strcmp(words[1], "fold") == 0 ||
 		                          (count > 2u && strcmp(words[1], "posture") == 0 &&
 		                           strcmp(words[2], "1") == 0));
+		int data = count == 4u && strcmp(words[1], "gsm") == 0 && strcmp(words[2], "data") == 0;
+		int carried = data && (strcmp(words[3], "home") == 0 || strcmp(words[3], "on") == 0 ||
+		                       strcmp(words[3], "roaming") == 0);
+		int barred = data && (strcmp(words[3], "denied") == 0 || strcmp(words[3], "off") == 0 ||
+		                      strcmp(words[3], "unregistered") == 0 || strcmp(words[3], "searching") == 0);
 		int moves = count > 1u && (strcmp(words[1], "fold") == 0 || strcmp(words[1], "unfold") == 0 ||
 		                           strcmp(words[1], "posture") == 0);
 
@@ -4485,6 +4550,37 @@ static hull_status android_exec(hull_core *core, hull_machine *m, hull_buf spec,
 			argv[n++] = m->adb_bin;
 			argv[n++] = serial;
 			argv[n++] = size;
+		} else if (carried || barred) {
+			if ((line = malloc(sizeof data_script + 64u)) == NULL) {
+				for (unsigned i = 0u; i < count; i++)
+					free(words[i]);
+				free(widget);
+				free(agent);
+				return fail(error, HULL_ERR_INTERNAL, "out of memory");
+			}
+			snprintf(line, sizeof data_script + 64u, "set -- %s %s; %s", carried ? "carried" : "barred",
+			         strcmp(words[3], "roaming") == 0 ? "roaming" : "home", data_script);
+			snprintf(bin, sizeof bin, "/bin/sh");
+			n = 0u;
+			argv[n++] = "sh";
+			argv[n++] = "-c";
+			argv[n++] = "adb=$1 phone=$2 then=$3; shift 3; \"$adb\" -s \"$phone\" emu \"$@\" && "
+			            "exec \"$adb\" -s \"$phone\" shell \"$then\"";
+			argv[n++] = "sh";
+			argv[n++] = m->adb_bin;
+			argv[n++] = serial;
+			argv[n++] = line;
+		} else if (count == 4u && strcmp(words[1], "network") == 0 &&
+		           (strcmp(words[2], "speed") == 0 || strcmp(words[2], "delay") == 0)) {
+			snprintf(bin, sizeof bin, "/bin/sh");
+			n = 0u;
+			argv[n++] = "sh";
+			argv[n++] = "-c";
+			argv[n++] = slow_host;
+			argv[n++] = "sh";
+			argv[n++] = m->adb_bin;
+			argv[n++] = serial;
+			argv[n++] = slow_script;
 		} else {
 			argv[n++] = "emu";
 		}

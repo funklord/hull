@@ -918,6 +918,18 @@ exit status the run's end.
   A phone just booted is kept awake by its first jobs, for a minute or so.
   Any other `hull exec` in the phone ends with it, and its Wi-Fi joins
   again after it. On the Android emulator, with an image without Play.
+- A network that is slow, gone or foreign, to see what an app makes of it:
+
+  | `hull exec ID -- ...` | |
+  |---|---|
+  | `emu network speed 50:400` | 50 kbit/s up and 400 down, or `gprs`, `edge`, `umts`, `lte`; `full` ends it |
+  | `emu network delay 300` | 300 ms more, there and back; `none` ends it |
+  | `emu gsm data denied` | mobile data suspended, and nothing crosses it; `home` ends it |
+  | `emu gsm data roaming` | mobile data told to apps as roaming; `home` ends it |
+  | `svc wifi disable` | mobile data in place of Wi-Fi; `enable` ends it |
+
+  On the Android emulator, with an image without Play, but for the last,
+  which is any phone's.
 - An app goes in through hull alone, no adb needed: `hull exec ID --
   pm install -r -g -S $(stat -c %s app.apk) < app.apk`, which is what
   hull-gui's Machine > Install App does. `hull screenshot ID FILE`

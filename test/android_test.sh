@@ -422,7 +422,8 @@ out=$(timeout 30 "$hull" exec "$id" -- emu sensor get acceleration 2>&1)
 says "a sensor set by the console reads back" "$out" 'acceleration = 0:9.81:0'
 # Its mobile data: with Wi-Fi off the cellular network is the default one,
 # within a minute or two of booting, and reaches the host, 10.0.2.2. gsm data denied
-# suspends it as Android sees it, and on brings it back.
+# suspends it as Android sees it and stops its packets, roaming is told as
+# roaming, and on brings it back as it was.
 mobile() { # STATE WAITS: until the default network is MOBILE and in STATE
 	tries=0
 	until out=$(timeout 60 "$hull" exec "$id" -- dumpsys connectivity 2>&1) &&
@@ -443,10 +444,35 @@ timeout 60 "$hull" exec "$id" -- emu gsm data denied > /dev/null 2>&1
 cases=$((cases + 1))
 mobile SUSPENDED 40 || fail "gsm data denied did not suspend a phone's mobile data" \
 	"$(printf '%s\n' "$out" | grep -E 'Active default|NetworkAgentInfo\{' | cut -c1-300)"
+says "a phone's suspended mobile data carries nothing" \
+	"$(timeout 60 "$hull" exec "$id" -- ping -c 3 -W 5 10.0.2.2 2>&1)" ' 0 received'
+timeout 60 "$hull" exec "$id" -- emu gsm data roaming > /dev/null 2>&1
+cases=$((cases + 1))
+mobile 'CONNECTED ROAMING' 40 || fail "gsm data roaming is not told as roaming" \
+	"$(printf '%s\n' "$out" | grep -E 'Active default|NetworkAgentInfo\{' | cut -c1-300)"
+says "a phone's mobile data crosses as it roams" \
+	"$(timeout 60 "$hull" exec "$id" -- ping -c 1 -W 20 10.0.2.2 2>&1)" '1 received'
 timeout 60 "$hull" exec "$id" -- emu gsm data on > /dev/null 2>&1
 cases=$((cases + 1))
-mobile CONNECTED 40 || fail "gsm data on did not bring a phone's mobile data back" \
+mobile 'CONNECTED extra.*&NOT_ROAMING&.*' 40 ||
+	fail "gsm data on did not bring a phone's mobile data back, at home" \
 	"$(printf '%s\n' "$out" | grep -E 'Active default|NetworkAgentInfo\{' | cut -c1-300)"
+# And as slow as the console is told: 300 ms more there and back; 1428 bytes
+# at 50 kbit/s each way, 228 ms up and as many down; and neither again.
+quickest() { # PING'S WORDS: the least of its times, in ms
+	timeout 90 "$hull" exec "$id" -- ping -c 5 -W 20 "$@" 10.0.2.2 2>&1 | sed -n 's/^rtt [^=]* = \([0-9]*\)[.].*/\1/p'
+}
+timeout 60 "$hull" exec "$id" -- emu network delay 300 > /dev/null 2>&1
+late=$(quickest)
+timeout 60 "$hull" exec "$id" -- emu network delay none > /dev/null 2>&1
+timeout 60 "$hull" exec "$id" -- emu network speed 50:50 > /dev/null 2>&1
+slow=$(quickest -s 1400)
+timeout 60 "$hull" exec "$id" -- emu network speed full > /dev/null 2>&1
+quick=$(quickest -s 1400)
+cases=$((cases + 1))
+[ "${late:-0}" -ge 300 ] && [ "${slow:-0}" -ge 400 ] && [ "${quick:-999}" -lt 200 ] ||
+	fail "a phone's network is not as slow as the console was told" \
+	"a ping of 300 ms more: ${late:-none}; of 1400 bytes at 50 kbit/s: ${slow:-none}; of neither: ${quick:-none}"
 timeout 60 "$hull" exec "$id" -- svc wifi enable > /dev/null 2>&1
 # The GPU, auto, headless: software, the host's needing an X display.
 out=$(timeout 30 "$hull" exec "$id" -- sh -c 'dumpsys SurfaceFlinger | grep -m1 "^GLES"' 2>&1)
