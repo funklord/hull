@@ -74,7 +74,13 @@ try:
 	              b"f = open('main.py', 'w'); f.write(" + repr(main).encode() + b"); f.close()",
 	              b"import os; print('sizes', [os.stat(n)[6] for n in ('main.py', 'version')])"):
 		said = b""
-		line.sendall(typed + b"\r\n")
+		# A piece at a time, each once the last is echoed: MicroPython holds
+		# 260 characters it has not read, and drops the rest, as on a board.
+		for at in range(0, len(typed), 64):
+			line.sendall(typed[at:at + 64])
+			if not wait(typed[:at + 64], 180):
+				sys.exit("mp_update: not echoed: " + typed[at:at + 40].decode())
+		line.sendall(b"\r\n")
 		# As the prompt above: 60 s were too few at load 145 (2026-12-30).
 		if not wait(b"\r\n>>> ", 180):
 			sys.exit("mp_update: no answer to " + typed.decode()[:40])

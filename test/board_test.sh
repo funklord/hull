@@ -2951,9 +2951,11 @@ $(cat "$root/w5500.out")"
 			name=enc$errata
 			printf '(machine (source "image:./enc.fw") (backend pc) (segments "wire%s") (hostname "%s") (tuning (pc (machine arduino-uno) (nic enc28j60)%s)))\n' \
 				"$name" "$name" "$([ "$errata" = off ] && printf ' (errata false)')" > "$root/$name.conf"
+			# The emulator's warnings apart: one in the middle of a line of
+			# the firmware's was taken for what the firmware said.
 			: > "$root/$name.out"
 			(cd "$root" && XDG_RUNTIME_DIR=$root/run-lora HULL_ESP_LORA_QEMU=$LORA_QEMU \
-				exec timeout -k 2 200 "$hull" run -f "$root/$name.conf" > "$root/$name.out" 2>&1) &
+				exec timeout -k 2 200 "$hull" run -f "$root/$name.conf" > "$root/$name.out" 2> "$root/$name.err") &
 			runner=$!
 			said=$(cd "$root" && XDG_RUNTIME_DIR=$root/run-lora timeout 180 python3 -I \
 				"$here/board/enc_avr.py" "$hull" "wire$name" "$name" "$root/$name.out" "$name.pcap" 2>&1 |
@@ -2965,15 +2967,15 @@ $(cat "$root/w5500.out")"
 			if [ "$errata" = on ]; then
 				[ "$said" = 'arp True ping 3 pktif pktif 1 2 then 0 1 rdpt rdpt even corrupt abort abort giant 1 txerif 1 / stuck 1 / txrst sent 1 sent 0 1 link 0 1 again 1 ' ] &&
 				[ "$uart" = 'revision 06 src clkrdy 1 lost after 2 ms kept up ' ] &&
-				grep -aq 'erratum 14: ERXRDPT written even' "$root/$name.out" ||
+				grep -aq 'erratum 14: ERXRDPT written even' "$root/$name.err" ||
 					fail "an Arduino's ENC28J60 and its errata" "$said
-$(cat "$root/$name.out")"
+$(cat "$root/$name.out" "$root/$name.err")"
 			else
 				[ "$said" = 'arp True ping 3 pktif pktif 1 2 then 1 1 rdpt rdpt even intact abort abort giant 1 txerif 1 / stuck 0 / txrst sent 1 sent 1 1 link 0 1 again 1 ' ] &&
 				[ "$uart" = 'revision 06 src clkrdy 0 lost after 2 ms kept up ' ] &&
-				! grep -aq 'erratum' "$root/$name.out" ||
+				! grep -aq 'erratum' "$root/$name.out" "$root/$name.err" ||
 					fail "an Arduino's ENC28J60 under (errata false)" "$said
-$(cat "$root/$name.out")"
+$(cat "$root/$name.out" "$root/$name.err")"
 			fi
 		done
 	fi
