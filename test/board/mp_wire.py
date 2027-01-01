@@ -3,7 +3,9 @@ MicroPython on each, over `hull exec -t ID -- console` as mp_wifi.py does,
 its station joined to its own qemu's open access point, which is bridged
 onto the segment, an address given by hand (a segment has no DHCP), and
 then a datagram from the first to the second, which prints it. Prints what
-both REPLs said, the second's last. Usage: mp_wire.py HULL ID1 ID2.
+both REPLs said, the second's last. The first ends with a datagram that
+fills a packet. Usage: mp_wire.py HULL ID1 ID2 [SSID PASSWORD], the network
+joined instead of the open one.
 Bounded: every wait ends, and both consoles are closed at the end."""
 import os
 import pty
@@ -13,6 +15,7 @@ import sys
 import time
 
 hull = sys.argv[1]
+ssid, password = sys.argv[4:6] or ("PICSimLabWifi", "")
 
 
 class console:
@@ -47,7 +50,7 @@ class console:
 		# The address before the join: the station is connected only once
 		# it has one, and a segment has no DHCP to give it.
 		self.line("w.ifconfig(('%s', '255.255.255.0', '10.77.0.254', '10.77.0.254'))" % address, 1)
-		self.line("w.connect('PICSimLabWifi', '')", 1)
+		self.line("w.connect(%r, %r)" % (ssid, password), 1)
 		for _ in range(30):
 			self.line("print('joined', w.isconnected())", 1)
 			if b"joined True" in self.said:
@@ -74,6 +77,7 @@ for _ in range(10):
 	second.line("print('heard', s.recvfrom(64)[0])", 3)
 	if b"heard b'over the air'" in second.said:
 		break
+first.line("t.sendto(b'x' * 1472, ('10.77.0.2', 5005))", 2)
 sys.stdout.write(first.close())
 sys.stdout.write("\n---\n")
 sys.stdout.write(second.close())

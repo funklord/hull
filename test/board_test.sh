@@ -930,6 +930,30 @@ if [ -n "${3:-}" ] && command -v qemu-system-arm > /dev/null; then
 else
 	printf 'board: the STM32VLDISCOVERY not tried: no clang and lld or qemu-system-arm\n'
 fi
+# whole PCAP: what frames a capture of a segment holds that are not as long
+# as their packet says, none shorter than Ethernet's least, then the longest.
+# 22 bytes more went out with each frame of an ESP's WiFi, 30 under WPA2,
+# until 2027-01-01.
+whole() {
+	python3 -I - "$1" <<'PY'
+import struct, sys
+data = open(sys.argv[1], "rb").read()
+at, most = 24, 0
+while at + 16 <= len(data):
+	size = struct.unpack("<I", data[at + 8:at + 12])[0]
+	frame = data[at + 16:at + 16 + size]
+	at += 16 + size
+	kind = frame[12:14]
+	if kind not in (b"\x08\x00", b"\x08\x06"):
+		continue
+	says = max(60, 14 + (struct.unpack(">H", frame[16:18])[0] if kind == b"\x08\x00" else 28))
+	most = max(most, size)
+	if size != says:
+		print("a frame of %d bytes, its packet's %d" % (size, says))
+print("longest", most)
+PY
+}
+
 # raw NAME FIRMWARE: an MPS2 AN385 echoing every byte on both UARTs
 # (test/board/raw_mps2.c), its consoles held by a program on pipes, no
 # terminal, as fuzznet's bridge holds one: every value 0x00 to 0xff both
@@ -1570,6 +1594,33 @@ if [ -n "${LORA_FW:-}" ] && [ -n "${LORA_QEMU:-}" ] && [ -n "${esp:-}" ] && [ -L
 else
 	printf 'board: no LoRa tried: no xtensa-esp32-elf-gcc, no make esp-qemu-lora, or no ESP32 fetched\n'
 fi
+# A guest's access point that says goodbye to hull's station three seconds
+# after its last beacon, as a driver making it anew does: the emulator, which
+# has given it up by then, goes on, and joins it at its next beacon. It made
+# a key of a network with no name, and ended there (hal9001, 2027-01-01).
+if [ -n "${LORA_FW:-}" ] && [ -n "${LORA_QEMU:-}" ] && [ -n "${esp:-}" ] && [ -L "$root/cache/hull/${esp##*/}" ] &&
+   [ -f "$LORA_FW/ap-late.flash" ]; then
+	cp "$LORA_FW/ap-late.flash" "$root/late.fw"
+	printf '(machine (source "image:./late.fw") (backend pc) (hostname "late") (network nat) (tuning (pc (machine esp32-devkitc) (wifi (station_password "board secret")))))\n' \
+		> "$root/late.conf"
+	mkdir -p "$root/run-lora"
+	chmod 700 "$root/run-lora"
+	(cd "$root" && XDG_RUNTIME_DIR=$root/run-lora HULL_ESP_LORA_QEMU=$LORA_QEMU \
+		exec timeout -k 2 90 "$hull" run -f "$root/late.conf" > "$root/late.out" 2>&1) &
+	runner=$!
+	tries=0
+	until grep -q '^done' "$root/late.out" 2> /dev/null || ! kill -0 "$runner" 2> /dev/null || [ "$tries" -ge 120 ]; do
+		tries=$((tries + 1))
+		sleep 0.5
+	done
+	XDG_RUNTIME_DIR=$root/run-lora timeout 30 "$hull" stop late > /dev/null 2>&1
+	wait "$runner"
+	cases=$((cases + 1))
+	tr -d '\r' < "$root/late.out" | grep -q '^goodbye' && tr -d '\r' < "$root/late.out" | grep -q '^done' &&
+		[ "$(grep -c 'guest SoftAP late up' "$root/late.out")" -eq 2 ] ||
+		fail "an access point's goodbye after its last beacon ended the emulator, or it was not joined again" \
+			"$(tail -n 20 "$root/late.out")"
+fi
 # nRF24L01+s on ESP32s' VSPI (CSN 5, CE 4, IRQ 16), on one air by their
 # places (section 8.2): a sender 5 m from a listener, -61 dBm at 0 dBm
 # and 1 Mbit/s, its five packets of growing length (dynamic payloads)
@@ -2193,6 +2244,10 @@ open(sys.argv[1], "wb").write(d)' "$root/nand.img"
 		sleep 2
 		sends_pulses mps esp32 18 "an ESP32"
 		plays_and_hears mps esp32 18 19 23 "an ESP32"
+		said=$(XDG_RUNTIME_DIR=$root/run-lora timeout 200 python3 -I "$(cd "$(dirname "$0")" && pwd)/board/mp_ticks.py" "$hull" mps "$root/mps.out" 2>&1)
+		cases=$((cases + 1))
+		printf '%s\n' "$said" | grep -qx 'ticks right' ||
+			fail "an ESP32 asleep under (icount N) has each of its timer's ticks from a host that is late" "$said"
 		said=$(XDG_RUNTIME_DIR=$root/run-lora timeout 200 python3 -I "$(cd "$(dirname "$0")" && pwd)/board/mp_sleep.py" "$hull" mps 2>&1)
 		pins=$(XDG_RUNTIME_DIR=$root/run-lora timeout 20 "$hull" exec mps -- pin 40 1 2>&1)
 		XDG_RUNTIME_DIR=$root/run-lora timeout 30 "$hull" stop mps > /dev/null 2>&1
@@ -2219,6 +2274,11 @@ open(sys.argv[1], "wb").write(d)' "$root/nand.img"
 			sleep 0.5
 		done
 		sleep 2
+		# A jumbo frame first, as a vm of a larger MTU sends: not an access
+		# point's to carry, and the emulators of both ended by it once.
+		XDG_RUNTIME_DIR=$root/run-lora timeout 10 "$hull" segment air inject all \
+			frame="ffffffffffff0200000000990800$(printf '45%.0s' $(seq 3000))" > /dev/null 2>&1
+		XDG_RUNTIME_DIR=$root/run-lora timeout 10 "$hull" segment air capture all in "$root/air.pcap" frames=20000 > /dev/null 2>&1
 		said=$(XDG_RUNTIME_DIR=$root/run-lora timeout 170 python3 -I "$(cd "$(dirname "$0")" && pwd)/board/mp_wire.py" "$hull" mpa mpb 2>&1)
 		XDG_RUNTIME_DIR=$root/run-lora timeout 30 "$hull" stop mpa > /dev/null 2>&1
 		XDG_RUNTIME_DIR=$root/run-lora timeout 30 "$hull" stop mpb > /dev/null 2>&1
@@ -2226,6 +2286,10 @@ open(sys.argv[1], "wb").write(d)' "$root/nand.img"
 		cases=$((cases + 1))
 		printf '%s\n' "$said" | grep -q "^heard b'over the air'" ||
 			fail "two ESP32s on one segment by WiFi did not hear each other" "$said"
+		cases=$((cases + 1))
+		lengths=$(whole "$root/air.pcap" 2>&1)
+		[ "$lengths" = 'longest 1514' ] ||
+			fail "two ESP32s' frames on a segment were not as long as their packets, a full one 1514" "$lengths"
 	else
 		printf 'board: no WiFi tried: MicroPython for the ESP32 not fetched\n'
 	fi
@@ -2655,16 +2719,21 @@ open(sys.argv[2], "wb").write(d + b"\xff" * (4 * 1024 * 1024 - len(d)))' "$c6" "
 				sleep 2
 			}
 			cp "$e8" "$root/e8b.fw"
-			printf '(machines\n  (ea (backend pc) (source "image:./e8.fw") (segments "air8") (tuning (pc (machine nodemcu-v2) (icount 3))))\n  (eb (backend pc) (source "image:./e8b.fw") (segments "air8") (tuning (pc (machine d1-mini) (icount 3)))))\n' \
+			printf '(machines\n  (ea (backend pc) (source "image:./e8.fw") (segments "air8") (tuning (pc (machine nodemcu-v2) (wifi (ssid "home net") (password "board secret")) (icount 3))))\n  (eb (backend pc) (source "image:./e8b.fw") (segments "air8") (tuning (pc (machine d1-mini) (wifi (ssid "home net") (password "board secret")) (icount 3)))))\n' \
 				> "$root/air8.conf"
 			e8 air8 2
-			said=$(XDG_RUNTIME_DIR=$root/run-rom timeout 170 python3 -I "$(cd "$(dirname "$0")" && pwd)/board/mp_wire.py" "$hull" ea eb 2>&1)
+			XDG_RUNTIME_DIR=$root/run-rom timeout 10 "$hull" segment air8 capture all in "$root/air8.pcap" frames=20000 > /dev/null 2>&1
+			said=$(XDG_RUNTIME_DIR=$root/run-rom timeout 170 python3 -I "$(cd "$(dirname "$0")" && pwd)/board/mp_wire.py" "$hull" ea eb 'home net' 'board secret' 2>&1)
 			XDG_RUNTIME_DIR=$root/run-rom timeout 30 "$hull" stop ea > /dev/null 2>&1
 			XDG_RUNTIME_DIR=$root/run-rom timeout 30 "$hull" stop eb > /dev/null 2>&1
 			wait "$runner"
 			cases=$((cases + 2))
 			printf '%s\n' "$said" | grep -q "^heard b'over the air'" ||
 				fail "two ESP8266s on one segment by WiFi did not hear each other" "$said"
+			cases=$((cases + 1))
+			lengths=$(whole "$root/air8.pcap" 2>&1)
+			[ "$lengths" = 'longest 1514' ] ||
+				fail "two ESP8266s on a WPA2 network' frames on a segment were not as long as their packets, a full one 1514" "$lengths"
 			printf '(machine (backend pc) (hostname "e8ap") (source "image:./e8.fw") (network nat) (ports (port (host 8097) (guest 80))) (tuning (pc (machine esp8266) (wifi (station_password "board secret")) (icount 3))))\n' \
 				> "$root/e8ap.conf"
 			e8 e8ap 1

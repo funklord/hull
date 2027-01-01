@@ -77,8 +77,12 @@ print("uart right" if said and abs(int(said.group(1)) - 115200) < 600 else "uart
 if chip == "esp32":
 	# The radio's own clock, the access point's, which its beacons are reckoned by.
 	said = do(["from machine import mem32 as m", "def beacon():", "    m[0x3ff75010] = 2", "    return m[0x3ff75054]", "",
-	           "a = beacon(); time.sleep_ms(50); r = beacon() - a"])
-	print("radio clock right" if said.isdigit() and 50000 <= int(said) < 60000 else "radio clock " + said)
+	           "t = time.ticks_us(); a = beacon(); time.sleep_ms(50); b = beacon()",
+	           "r = b - a, time.ticks_diff(time.ticks_us(), t)"])
+	# By the board's own clock, not by 50 ms: a loaded host may wake it late.
+	went = re.fullmatch(r"\((\d+), (\d+)\)", said)
+	print("radio clock right" if went and int(went.group(1)) >= 50000 and
+	      0 <= int(went.group(2)) - int(went.group(1)) < 2000 else "radio clock " + said)
 print("number", do(["r = machine.unique_id().hex()"]))
 if chip != "esp32":
 	print("temperature", do(["r = esp32.mcu_temperature()"]))

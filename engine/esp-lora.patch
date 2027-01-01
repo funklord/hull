@@ -1,3 +1,75 @@
+diff --git a/accel/tcg/icount-common.c b/accel/tcg/icount-common.c
+index 30bf850..7fdc04c 100644
+--- a/accel/tcg/icount-common.c
++++ b/accel/tcg/icount-common.c
+@@ -227,10 +227,24 @@ int64_t icount_round(int64_t count)
+     return (count + (1 << shift) - 1) >> shift;
+ }
+ 
++/*
++ * Real time the vCPUs slept that QEMU_CLOCK_VIRTUAL has not been given yet,
++ * under vm_clock_lock. With a fixed shift the clock goes no further in one step
++ * than its next timer, however late the host is to wake us: a guest asleep
++ * would find several deadlines past at once, a DMA ring gone round unfed, a
++ * watchdog run out, though its CPU had been given no time between them. The
++ * lateness is kept, and given as the next sleeps begin, each to its own timer,
++ * so nothing is lost of it. Past LAG_MAX, as after a stop of the whole
++ * process, the clock goes at once, as it always did.
++ */
++static int64_t icount_lag;
++#define LAG_MAX (10 * NANOSECONDS_PER_SECOND)
++
+ static void icount_warp_rt(void)
+ {
+     unsigned seq;
+     int64_t warp_start;
++    int64_t deadline = -1;
+ 
+     /*
+      * The icount_warp_timer is rescheduled soon after vm_clock_warp_start
+@@ -245,8 +259,20 @@ static void icount_warp_rt(void)
+         return;
+     }
+ 
++    /* Read before the lock: it reads the clock, which waits for writers. */
++    if (icount_enabled() == ICOUNT_PRECISE && replay_mode == REPLAY_MODE_NONE) {
++        deadline = qemu_clock_deadline_ns_all(QEMU_CLOCK_VIRTUAL,
++                                              ~QEMU_TIMER_ATTR_EXTERNAL);
++    }
++
+     seqlock_write_lock(&timers_state.vm_clock_seqlock,
+                        &timers_state.vm_clock_lock);
++    if (timers_state.vm_clock_warp_start == -1) {
++        /* Another thread's, meanwhile. */
++        seqlock_write_unlock(&timers_state.vm_clock_seqlock,
++                             &timers_state.vm_clock_lock);
++        return;
++    }
+     if (runstate_is_running()) {
+         int64_t clock = REPLAY_CLOCK_LOCKED(REPLAY_CLOCK_VIRTUAL_RT,
+                                             cpu_get_clock_locked());
+@@ -266,6 +292,10 @@ static void icount_warp_rt(void)
+                 delta = 0;
+             }
+             warp_delta = MIN(warp_delta, delta);
++        } else if (deadline >= 0 && warp_delta > deadline &&
++                   warp_delta - deadline <= LAG_MAX) {
++            icount_lag = warp_delta - deadline;
++            warp_delta = deadline;
+         }
+         qatomic_set_i64(&timers_state.qemu_icount_bias,
+                         timers_state.qemu_icount_bias + warp_delta);
+@@ -377,7 +407,9 @@ void icount_start_warp_timer(void)
+                                &timers_state.vm_clock_lock);
+             if (timers_state.vm_clock_warp_start == -1
+                 || timers_state.vm_clock_warp_start > clock) {
+-                timers_state.vm_clock_warp_start = clock;
++                timers_state.vm_clock_warp_start = clock - icount_lag;
++                deadline -= icount_lag;
++                icount_lag = 0;
+             }
+             seqlock_write_unlock(&timers_state.vm_clock_seqlock,
+                                  &timers_state.vm_clock_lock);
 diff --git a/hw/arm/Kconfig b/hw/arm/Kconfig
 index 1b25e73..a5a4468 100644
 --- a/hw/arm/Kconfig
@@ -11921,10 +11993,10 @@ index fcbee53..b328cf7 100644
  endif
 diff --git a/hw/mips/mt7628.c b/hw/mips/mt7628.c
 new file mode 100644
-index 0000000..956eb5a
+index 0000000..dc00d84
 --- /dev/null
 +++ b/hw/mips/mt7628.c
-@@ -0,0 +1,1227 @@
+@@ -0,0 +1,1228 @@
 +/*
 + * mt7628.c -- MediaTek's MT7628AN and MT7688AN, the router's SoC, as the
 + * LinkIt Smart 7688 has it, for hull: a 24KEc of 580 MHz, 128 MB, three UARTs,
@@ -12522,7 +12594,8 @@ index 0000000..956eb5a
 +    uint8_t bare[2048], with[2048];
 +    size_t bare_length, with_length;
 +
-+    if (length < 14 || length > sizeof(bare) - 4) {
++    /* A jumbo frame is not the switch's to carry: 1518 and a VLAN's tag. */
++    if (length < 14 || length > 1522) {
 +        return;
 +    }
 +    if (tagged) {
@@ -18087,10 +18160,10 @@ index 0000000..cc52383
 +type_init(esp32_wifi_register_types)
 diff --git a/hw/misc/esp32_wifi_ap.c b/hw/misc/esp32_wifi_ap.c
 new file mode 100644
-index 0000000..b37b671
+index 0000000..93145b3
 --- /dev/null
 +++ b/hw/misc/esp32_wifi_ap.c
-@@ -0,0 +1,2172 @@
+@@ -0,0 +1,2212 @@
 +/**
 + * QEMU WLAN access point emulation
 + *
@@ -18463,13 +18536,46 @@ index 0000000..b37b671
 +    }
 +}
 +
++#define AIR_TX_TRIM     4           /* the DMA length counts the FCS, garbage: measured */
++
++/* A data frame's packet as Ethernet carries it, its addresses set by the
++ * caller, and the length of the whole, 0 where it holds none. The DMA's length
++ * counts the FCS; the eight before the packet are its LLC and SNAP. Padded to
++ * the least an Ethernet carries, as an access point's own port pads. */
++static size_t esp32_to_ethernet(const struct mac80211_frame *frame, uint8_t ethernet[1518])
++{
++    size_t size;
++
++    if (frame->frame_length < IEEE80211_HEADER_SIZE + 8 + AIR_TX_TRIM) {
++        return 0;
++    }
++    size = MIN(frame->frame_length - IEEE80211_HEADER_SIZE - 8 - AIR_TX_TRIM, 1518 - 14);
++    ethernet[12] = frame->data_and_fcs[6];
++    ethernet[13] = frame->data_and_fcs[7];
++    memcpy(ethernet + 14, frame->data_and_fcs + 8, size);
++    if (size < 46) {
++        memset(ethernet + 14 + size, 0, 46 - size);
++        size = 46;
++    }
++    return 14 + size;
++}
++
++/* The name in a beacon or a probe response, of 32 bytes at the most. */
++static void esp32_name_of(const struct mac80211_frame *frame, char ssid[33])
++{
++    size_t n = MIN(frame->data_and_fcs[13], 32);
++
++    memcpy(ssid, frame->data_and_fcs + 14, n);
++    ssid[n] = 0;
++}
++
 +/* A frame the guest sent: true when it is this link's, and dealt with here. */
 +static bool esp32_softap_frame(Esp32WifiState *s, struct mac80211_frame *frame)
 +{
 +    int type = frame->frame_control.type, sub = frame->frame_control.sub_type;
 +    if (type == IEEE80211_TYPE_MGT && sub == IEEE80211_TYPE_MGT_SUBTYPE_BEACON) {
-+        char ssid[33] = {0};
-+        memcpy(ssid, frame->data_and_fcs + 14, MIN(frame->data_and_fcs[13], 32));
++        char ssid[33];
++        esp32_name_of(frame, ssid);
 +        /* Hidden: no name, or as many zeros as it has bytes. */
 +        bool hidden = ssid[0] == 0;
 +        const char *wanted = s->station_ssid;
@@ -18548,6 +18654,12 @@ index 0000000..b37b671
 +            break;
 +        case IEEE80211_TYPE_MGT_SUBTYPE_DEAUTHENTICATION:
 +        case IEEE80211_TYPE_MGT_SUBTYPE_DISASSOCIATION:
++            /* One given up already, its name with it: its next beacon is what
++             * it is joined by. A driver making its access point anew says
++             * goodbye of the last one after the beacons stopped (hal9001). */
++            if (softap.state == SOFTAP_NONE) {
++                break;
++            }
 +            softap.state = SOFTAP_AUTHENTICATING;
 +            softap.last_try = 0;
 +            esp32_wpa_sta_start(s, softap.bssid, softap_station, softap.ssid, softap.secure,
@@ -18568,24 +18680,21 @@ index 0000000..b37b671
 +            }
 +            return true;
 +        }
-+        unsigned long size = frame->frame_length - IEEE80211_HEADER_SIZE - 4 - 8 + 22;
-+        if (size > sizeof(ethernet_frame) - 14) {
-+            size = sizeof(ethernet_frame) - 14;
++        size_t size = esp32_to_ethernet(frame, ethernet_frame);
++        if (size == 0) {
++            return true;
 +        }
 +        memcpy(&ethernet_frame[0], frame->destination_address, 6);
 +        memcpy(&ethernet_frame[6], frame->bssid_address, 6);
-+        ethernet_frame[12] = frame->data_and_fcs[6];
-+        ethernet_frame[13] = frame->data_and_fcs[7];
-+        memcpy(&ethernet_frame[14], &frame->data_and_fcs[8], size);
 +        if (to_station && softap.peer_set && !softap.native) {
 +            memcpy(&ethernet_frame[0], softap.peer, 6);
 +            /* An ARP's target hardware address too. */
-+            if (ethernet_frame[12] == 0x08 && ethernet_frame[13] == 0x06 && size >= 28 &&
++            if (ethernet_frame[12] == 0x08 && ethernet_frame[13] == 0x06 &&
 +                !memcmp(&ethernet_frame[32], softap_station, 6)) {
 +                memcpy(&ethernet_frame[32], softap.peer, 6);
 +            }
 +        }
-+        qemu_send_packet(qemu_get_queue(s->nic), ethernet_frame, size + 14);
++        qemu_send_packet(qemu_get_queue(s->nic), ethernet_frame, size);
 +    }
 +    return true;
 +}
@@ -18669,7 +18778,6 @@ index 0000000..b37b671
 +#define AIR_TABLE       64
 +#define AIR_HEARD       64
 +#define AIR_HEARD_PER_NIC 16   /* of them one machine's */
-+#define AIR_TX_TRIM     4           /* the DMA length counts the FCS, garbage: measured */
 +
 +static struct {
 +    uint8_t nic[6];                 /* this radio's address on the air */
@@ -19735,6 +19843,14 @@ index 0000000..b37b671
 +    if (!s) {
 +        return -1;
 +    }
++    /* What an access point's Ethernet port takes, a VLAN's tag included: a
++     * longer one, a jumbo MTU's, is lost there. hull's segments carry 64 KiB,
++     * and the frame it is made into here holds 2316. */
++    if (size < 14 || size > 1518) {
++        qemu_log_mask(LOG_GUEST_ERROR, "esp32_wifi: a frame of %zu bytes from the network not taken: 14 to 1518\n",
++                      size);
++        return size;
++    }
 +    if (esp32_softap_receive(s, buf, size)) {
 +        return size;
 +    }
@@ -19965,7 +20081,7 @@ index 0000000..b37b671
 +{
 +    struct mac80211_frame *reply = NULL;
 +    static access_point_info dummy_ap={0};
-+    static char ssid[64];
++    static char ssid[33];
 +    unsigned long ethernet_frame_size;
 +    unsigned char ethernet_frame[1518];
 +
@@ -20019,6 +20135,12 @@ index 0000000..b37b671
 +    }
 +
 +    set_status(s, ESP32_PHYA_ACK);
++    /* Management and data have a header of 24 and the FCS: below is subtracted
++     * from a length that holds them. */
++    if (frame->frame_length < IEEE80211_HEADER_SIZE + AIR_TX_TRIM) {
++        done_with(s);
++        return;
++    }
 +    if (esp32_softap_frame(s, frame)) {
 +        done_with(s);
 +        return;
@@ -20027,7 +20149,7 @@ index 0000000..b37b671
 +        switch(frame->frame_control.sub_type) {
 +            case IEEE80211_TYPE_MGT_SUBTYPE_BEACON:
 +                if(s->ap_state==Esp32_WLAN__STATE_NOT_AUTHENTICATED || s->ap_state==Esp32_WLAN__STATE_AUTHENTICATED) {
-+                    strncpy(ssid,(char *)frame->data_and_fcs+14,frame->data_and_fcs[13]);
++                    esp32_name_of(frame, ssid);
 +                    if(DEBUG) printf("beacon from %s\n",ssid);
 +                    dummy_ap.ssid=ssid;
 +                    dummy_ap.channel = esp32_wifi_channel;
@@ -20081,7 +20203,7 @@ index 0000000..b37b671
 +                break;
 +            case IEEE80211_TYPE_MGT_SUBTYPE_PROBE_RESP:
 +                ap_info=&dummy_ap;
-+                strncpy(ssid,(char *)frame->data_and_fcs+14,frame->data_and_fcs[13]);
++                esp32_name_of(frame, ssid);
 +                if(DEBUG) printf("probe resp from %s\n",ssid);
 +                dummy_ap.ssid=ssid;
 +                s->ap_state=Esp32_WLAN__STATE_STA_NOT_AUTHENTICATED;
@@ -20117,7 +20239,7 @@ index 0000000..b37b671
 +                 * confirm is sequence 2 too, and a station's, not this,
 +                 * and taking it here built an association request from
 +                 * dummy_ap, whose name is unset -- qemu died of it. */
-+                if (lduw_le_p(frame->data_and_fcs) == 0 && frame->data_and_fcs[2] == 2) { // response
++                if (lduw_le_p(frame->data_and_fcs) == 0 && frame->data_and_fcs[2] == 2 && dummy_ap.ssid) { // response
 +                    send_single_frame(s,frame,Esp32_WLAN_create_association_request(&dummy_ap));
 +                }
 +                break;
@@ -20217,9 +20339,11 @@ index 0000000..b37b671
 +            * If we ever want the access point to offer
 +            * some services, it can be added here!!
 +            */
-+            // ethernet header type
-+            ethernet_frame[12] = frame->data_and_fcs[6];
-+            ethernet_frame[13] = frame->data_and_fcs[7];
++            ethernet_frame_size = esp32_to_ethernet(frame, ethernet_frame);
++            if (ethernet_frame_size == 0) {
++                done_with(s);
++                return;
++            }
 +
 +            if(s->ap_state == Esp32_WLAN__STATE_ASSOCIATED) {
 +                /* Bridge, do not NAT: a to-DS frame carries addr1 = BSSID,
@@ -20243,17 +20367,6 @@ index 0000000..b37b671
 +                memcpy(&ethernet_frame[0], frame->destination_address, 6);
 +            }
 +
-+            // add packet content
-+            ethernet_frame_size = frame->frame_length - IEEE80211_HEADER_SIZE - 4 - 8;
-+
-+            // for some reason, the packet is 22 bytes too small (??)
-+            ethernet_frame_size += 22;
-+            if (ethernet_frame_size > sizeof(ethernet_frame) - 14) {
-+                ethernet_frame_size = sizeof(ethernet_frame) - 14;
-+            }
-+            memcpy(&ethernet_frame[14], &frame->data_and_fcs[8], ethernet_frame_size);
-+            // add size of ethernet header
-+            ethernet_frame_size += 14;
 +            /*
 +            * Send 802.3 frame
 +            */
@@ -20990,10 +21103,10 @@ index 0000000..be06694
 +#endif // esp32_wlan_packet_h
 diff --git a/hw/misc/esp32_wpa.c b/hw/misc/esp32_wpa.c
 new file mode 100644
-index 0000000..408ba31
+index 0000000..e253096
 --- /dev/null
 +++ b/hw/misc/esp32_wpa.c
-@@ -0,0 +1,766 @@
+@@ -0,0 +1,768 @@
 +/*
 + * WPA2-Personal as an access point does it: the RSN element, the four-way
 + * handshake (IEEE 802.11-2016, 12.7.6) with CCMP for both keys, and the packet
@@ -21262,7 +21375,7 @@ index 0000000..408ba31
 +static void unprotect(mac80211_frame *frame)
 +{
 +    memmove(frame->data_and_fcs, frame->data_and_fcs + 8, sizeof(frame->data_and_fcs) - 8);
-+    frame->frame_length -= 8;
++    frame->frame_length -= 16;
 +    frame->frame_control.flags &= ~0x40;
 +}
 +
@@ -21440,7 +21553,8 @@ index 0000000..408ba31
 +
 +const char *esp32_wpa_password(Esp32WifiState *s, const access_point_info *ap)
 +{
-+    return s->wifi_password && s->wifi_password[0] && ap && s->wifi_ssid && ap->ssid == s->wifi_ssid ?
++    return s->wifi_password && s->wifi_password[0] && ap && s->wifi_ssid && s->wifi_ssid[0] &&
++           ap->ssid == s->wifi_ssid ?
 +           s->wifi_password : NULL;
 +}
 +
@@ -21624,7 +21738,8 @@ index 0000000..408ba31
 +    if (!secure) {
 +        return true;
 +    }
-+    if (!s->station_password || !s->station_password[0]) {
++    /* No key is made of no name: the derivation refuses an empty salt. */
++    if (!s->station_password || !s->station_password[0] || !ssid[0]) {
 +        return false;
 +    }
 +    sta.secure = true;
@@ -34873,7 +34988,7 @@ index 00a9e9d..18a8428 100644
  subdir('can')
 diff --git a/hw/net/w5500.c b/hw/net/w5500.c
 new file mode 100644
-index 0000000..6aab51a
+index 0000000..7ffd96e
 --- /dev/null
 +++ b/hw/net/w5500.c
 @@ -0,0 +1,1035 @@
@@ -35512,7 +35627,7 @@ index 0000000..6aab51a
 +    const bool own = length >= 14 && memcmp(in, c->common + SHAR, 6) == 0;
 +    size_t header, whole;
 +
-+    if (length < 14 || !(c->common[PHYCFGR] & 0x80)) {
++    if (length < 14 || length > 1518 || !(c->common[PHYCFGR] & 0x80)) {
 +        return length;
 +    }
 +    if (raw->regs[SN_SR] == MACRAW) {

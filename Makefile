@@ -312,7 +312,7 @@ BOARD_LINKIT := $(if $(BOARD_ARM),$(BUILD_DIR)/test/board-fw/initrd_mt7628.elf)
 # `make esp-qemu-lora`, which fetches its source at the release hull pins.
 BOARD_XTENSA_CC  ?= xtensa-esp32-elf-gcc
 BOARD_XTENSA_BIN  = $(patsubst %-gcc,%,$(BOARD_XTENSA_CC))
-BOARD_LORA := $(if $(shell command -v $(BOARD_XTENSA_CC) 2>/dev/null),$(foreach r,first second once slow-first slow-once s3 v3,$(BUILD_DIR)/test/board-fw/lora-$(r).flash) $(foreach r,first second once v3-right v3-wrong,$(BUILD_DIR)/test/board-fw/fsk-$(r).flash) $(foreach r,first second,$(BUILD_DIR)/test/board-fw/ook-$(r).flash) $(BUILD_DIR)/test/board-fw/usb-s3.flash $(BUILD_DIR)/test/board-fw/core1-s3.flash $(foreach r,sender listener,$(BUILD_DIR)/test/board-fw/nrf24-$(r).flash) $(foreach r,first second,$(BUILD_DIR)/test/board-fw/cc1101-$(r).flash) $(BUILD_DIR)/test/board-fw/fsk-cc-second.flash)
+BOARD_LORA := $(if $(shell command -v $(BOARD_XTENSA_CC) 2>/dev/null),$(foreach r,first second once slow-first slow-once s3 v3,$(BUILD_DIR)/test/board-fw/lora-$(r).flash) $(foreach r,first second once v3-right v3-wrong,$(BUILD_DIR)/test/board-fw/fsk-$(r).flash) $(foreach r,first second,$(BUILD_DIR)/test/board-fw/ook-$(r).flash) $(BUILD_DIR)/test/board-fw/usb-s3.flash $(BUILD_DIR)/test/board-fw/core1-s3.flash $(BUILD_DIR)/test/board-fw/ap-late.flash $(foreach r,sender listener,$(BUILD_DIR)/test/board-fw/nrf24-$(r).flash) $(foreach r,first second,$(BUILD_DIR)/test/board-fw/cc1101-$(r).flash) $(BUILD_DIR)/test/board-fw/fsk-cc-second.flash)
 BOARD_XTENSA_S3_CC = $(subst esp32-elf,esp32s3-elf,$(BOARD_XTENSA_CC))
 BOARD_XTENSA_S3    = $(subst -gcc,,$(BOARD_XTENSA_S3_CC))
 ESP_QEMU_TAG    = esp-develop-9.2.2-20261109
@@ -2767,6 +2767,17 @@ $(BUILD_DIR)/test/board-fw/ook-%.flash: test/board/lora_esp32.c test/board/esp32
 	$(PYTHON) test/board/esp_image.py $(@D)/ook-$*.text 0x40080400 0 0x1000 $@ \
 		0x$$($(BOARD_XTENSA_BIN)-nm $(@D)/ook-$*.elf | awk '$$3 == "start" { print $$1 }') \
 		$(@D)/ook-$*.data 0x3ffb0000
+
+# An ESP32's access point that says goodbye after it has gone.
+$(BUILD_DIR)/test/board-fw/ap-late.flash: test/board/ap_esp32.c test/board/esp32_ram.ld test/board/esp_image.py
+	@mkdir -p '$(@D)'
+	$(BOARD_XTENSA_CC) -Os -Wall -Wextra -ffreestanding -nostdlib -nostartfiles -fno-builtin \
+		-T test/board/esp32_ram.ld -o $(@D)/ap-late.elf $<
+	$(BOARD_XTENSA_BIN)-objcopy -O binary -j .text $(@D)/ap-late.elf $(@D)/ap-late.text
+	$(BOARD_XTENSA_BIN)-objcopy -O binary -j .data $(@D)/ap-late.elf $(@D)/ap-late.data
+	$(PYTHON) test/board/esp_image.py $(@D)/ap-late.text 0x40080400 0 0x1000 $@ \
+		0x$$($(BOARD_XTENSA_BIN)-nm $(@D)/ap-late.elf | awk '$$3 == "start" { print $$1 }') \
+		$(@D)/ap-late.data 0x3ffb0000
 
 # An ESP32's nRF24L01+ on VSPI, CSN 5, CE 4, IRQ 16: the sender's five
 # packets to "hull1" and one unacknowledged, and the listener's pipe 1
