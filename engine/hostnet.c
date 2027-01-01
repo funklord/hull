@@ -27,6 +27,8 @@
 
 /* Held while hull0 is made or found whole, by any process of root's. */
 #define BRIDGE_LOCK "/run/hull-bridge.lock"
+/* Locally administered, and "hull". */
+#define BRIDGE_MAC  "02:68:75:6c:6c:00"
 
 /* The first of `paths` that is there to run. */
 static const char *tool(const char *const *paths)
@@ -141,14 +143,18 @@ const char *hull_hostnet_bridge(char *why, size_t cap)
 		;
 	/* Its address and its being up are given each time, not only when it
 	 * is made: one ended between the steps left a bridge, down and with no
-	 * address, that every later machine took for finished. */
+	 * address, that every later machine took for finished. Its MAC too: a
+	 * bridge given none has the lowest of its ports', so a machine that
+	 * left could take the gateway's with it, and the rest sent to the old
+	 * one for more than 8 seconds, all of it lost. */
 	{
 		const char *add[] = { ip, "link", "add", HULL_BRIDGE, "type", "bridge", NULL };
+		const char *mac[] = { ip, "link", "set", HULL_BRIDGE, "address", BRIDGE_MAC, NULL };
 		const char *addr[] = { ip, "addr", "replace", BRIDGE_GATEWAY "/15", "dev", HULL_BRIDGE, NULL };
 		const char *up[] = { ip, "link", "set", HULL_BRIDGE, "up", NULL };
 
 		failed = (if_nametoindex(HULL_BRIDGE) == 0 && hull_hostnet_run(add, why, cap) != 0) ||
-		         hull_hostnet_run(addr, why, cap) != 0 ||
+		         hull_hostnet_run(mac, why, cap) != 0 || hull_hostnet_run(addr, why, cap) != 0 ||
 		         hull_hostnet_run(up, why, cap) != 0;
 	}
 	if (!failed) {

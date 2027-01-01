@@ -5101,7 +5101,7 @@ c.close()
 " &
 cd /
 echo "== pair"; timeout 40 "$1" run -f "$2/bridge2.conf" 2>&1
-echo "== bridge"; "$ip" -br addr show hull0
+echo "== bridge"; "$ip" -br addr show hull0; "$ip" -br link show hull0
 echo "== nft"; /usr/sbin/nft list table ip hull 2>&1 | grep masquerade
 echo "== forward=$(cat /proc/sys/net/ipv4/ip_forward)"
 "$ip" link add brtest type bridge && "$ip" link set brtest up
@@ -5173,6 +5173,7 @@ printf '%s\n' "$bridge_out" | grep -q "^bweb *| addr=eth0 $(printf '%s' "$bweb_a
 	printf '%s\n' "$bridge_out" | grep -q '^bweb *| dns=anything\.example 192\.0\.2\.7$' &&
 	printf '%s\n' "$bridge_out" | grep -q '^bweb *| dnstcp=anything\.example 192\.0\.2\.7$' &&
 	printf '%s\n' "$bridge_out" | grep -Eq '^hull0 +UP +172\.31\.0\.1/15' &&
+	printf '%s\n' "$bridge_out" | grep -Eq '^hull0 .* 02:68:75:6c:6c:00 ' &&
 	printf '%s\n' "$bridge_out" | grep -q 'ip saddr 172\.30\.0\.0/15 oifname != "hull0" masquerade' &&
 	printf '%s\n' "$bridge_out" | grep -q '^== forward=1$' ||
 	fail "machines on hull's own bridge, as root, were not addressed, reached, NATed and named" "$bridge_out"
