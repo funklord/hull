@@ -11,9 +11,12 @@
 #   the vm is the way out to the host's network, as a router at home, and
 #   the phone's default network; walked 120 m off, the phone goes over to
 #   mobile data, and walked back it joins again by itself, its screen off
-#   all the while, as in a pocket. Where the host is
-#   on no internet Android has no use for such a network by itself: then it
-#   is told to join again, and a line says so.
+#   all the while, as in a pocket. Where the host is on no internet Android
+#   has no use for such a network by itself: then it is told to join again,
+#   and a line says so;
+#
+#   and walked slowly to a second access point of the same network it goes
+#   over to it by itself.
 #
 # Its Bluetooth is on the same air, so that one process carries both.
 #
@@ -115,6 +118,7 @@ printf '(machine (source "dir:/") (backend vm) (mutable overlay) (network nat) (
 	"$air" "$(base64 -w0 "$dir/ap.sh")" "$(base64 -w0 "$dir/give.py")" > "$dir/ap.conf"
 printf '(machine (backend mobile) (hostname "p") (source "android:%s/google_apis/x86_64") (memory "3G") (wifi (air "%s") (radios 1)) (bluetooth (air "%s")) (place (x 5) (y 0) (tx 0)) (command "sh" "-c" "echo up; while [ ! -e /data/local/tmp/end ]; do sleep 1; done"))\n' \
 	"$api" "$air" "$air" > "$dir/p.conf"
+sed 's/(hostname "ap")/(hostname "ap2")/; s/(place (x 0)/(place (x 45)/' "$dir/ap.conf" > "$dir/ap2.conf"
 
 in_phone() { # SECONDS SHELL
 	timeout "$1" "$hull" exec p -- sh -c "$2" 2>&1 | tr -d '\r'
@@ -231,6 +235,25 @@ back: $now"
 $again
 $(cat "$dir/place.out")
 $(radio)"
+
+	# A second access point of the same network, walked to slowly: Android
+	# looks around as the first grows faint, and goes over by itself, which
+	# it says in its log, and is not without one on the way.
+	(cd / && timeout -k 2 900 "$hull" run -f "$dir/ap2.conf" > "$dir/ap2.out" 2>&1) &
+	pid_ap2=$!
+	wait_for "$dir/ap2.out" 'AP-ENABLED' 180
+	second=$(timeout 30 "$hull" exec ap2 -- cat /sys/class/net/wlan0/address 2>&1)
+	in_phone 30 'input keyevent KEYCODE_WAKEUP; logcat -G 64M; logcat -c' > /dev/null
+	"$hull" air "$air" move p 45 5 120 > "$dir/place.out" 2>&1
+	went=$(in_phone 260 "i=0; until cmd wifi status | grep -F '$second' || [ \$i -ge 48 ]; do sleep 5; i=\$((i + 1)); done; cmd wifi status | grep -E '^Wifi is|^WifiInfo'; logcat -d | grep -F -e CMD_START_ROAM -e CTRL-EVENT-DISCONNECTED")
+	cases=$((cases + 1))
+	printf '%s\n' "$went" | grep -q "CMD_START_ROAM.*$second" && printf '%s\n' "$went" | grep -q "^WifiInfo.*$second" ||
+		fail "the phone walked to a second access point of its network did not go over to it" "second: $second
+$went
+$(cat "$dir/place.out")
+$(radio)"
+	timeout 30 "$hull" exec ap2 -- touch /tmp/end > /dev/null 2>&1
+	wait "$pid_ap2"
 fi
 
 timeout 30 "$hull" exec p -- touch /data/local/tmp/end > /dev/null 2>&1
@@ -238,6 +261,7 @@ timeout 30 "$hull" exec ap -- touch /tmp/end > /dev/null 2>&1
 if [ "$failures" -ne 0 ]; then
 	timeout 60 "$hull" stop p > /dev/null 2>&1
 	timeout 60 "$hull" stop ap > /dev/null 2>&1
+	timeout 60 "$hull" stop ap2 > /dev/null 2>&1
 fi
 wait "$pid_p"
 status=$?
