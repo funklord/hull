@@ -1737,6 +1737,24 @@ if [ -n "${LORA_QEMU:-}" ] && [ -n "${esp:-}" ] && [ -L "$root/cache/hull/${esp#
 		seen=$(ps -eo args= | grep -c 'wifi-file,value=[^ ]*[w]ifi.txt') lines=$(ps -eo args= | grep -c '[c]orrect, "horse')
 		wrong=$(XDG_RUNTIME_DIR=$run timeout 400 python3 -I "$(cd "$(dirname "$0")" && pwd)/board/mp_wifi.py" "$hull" "$1" 'home net' 'battery staple' 2>&1)
 		said=$(XDG_RUNTIME_DIR=$run timeout 400 python3 -I "$(cd "$(dirname "$0")" && pwd)/board/mp_wifi.py" "$hull" "$1" 'home net' 'correct, "horse' 2>&1)
+		# A C6's access filters, shut as the chip starts with them and
+		# ESP-IDF opens them: its radio then reaches no memory, and hears
+		# nothing, its refusal in the filter's own registers.
+		case $2 in
+		esp32-c6*)
+			{
+				printf "import machine;m=machine.mem32;m[0x600990c4]=2;print('shut',w.scan(),hex(m[0x600990e0]));m[0x600990c4]=0;print('open',len(w.scan()))\r"
+				tries=0
+				until grep -aq '^open ' "$root/$1.out" || [ "$tries" -ge 100 ]; do
+					tries=$((tries + 1))
+					sleep 0.5
+				done
+			} | XDG_RUNTIME_DIR=$run timeout 60 "$hull" exec "$1" -- console > /dev/null 2>&1
+			cases=$((cases + 1))
+			[ "$(tr -d '\r' < "$root/$1.out" | sed -n 's/^\(shut\|open\) /\1 /p' | tr '\n' ' ')" = "shut [] 0x130001 open 4 " ] ||
+				fail "a C6's radio is refused its memory while HP_APM's filter is on" "$(tail -5 "$root/$1.out")"
+			;;
+		esac
 		XDG_RUNTIME_DIR=$run timeout 30 "$hull" stop "$1" > /dev/null 2>&1
 		wait "$runner"
 		cases=$((cases + 3))
