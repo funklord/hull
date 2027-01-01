@@ -1,3 +1,44 @@
+hull (0.90-076) unstable; urgency=medium
+
+  * Boards: an ESP's emulator no longer ends where its access point is
+    made again during a station's handshake, on a frame longer than
+    Ethernet's, or on a malformed one.
+  * Boards: a frame an ESP sends over Wi-Fi is as long as its packet. It
+    came 22 to 30 bytes long, its tail the radio's.
+  * Boards: one asleep under (icount N) is given its timers one at a time
+    by a host that is late. It had them in a lump, and lost interrupts
+    and sound at a high load.
+  * Boards: (can NAME) joins an ESP32's, C3's, S3's or C6's CAN controller
+    to a bus other machines share, and an STM32L475's, and puts an
+    MCP2515 on an Arduino Uno. Frames want somebody to acknowledge them,
+    and errors, their counters and bus-off are as on a wire. `hull can NAME` prints what passes and sends; `hull exec ID --
+    can` tells a controller's state, spoils frames and shorts the wires.
+  * Boards: an ESP's RMT receives, and `hull exec ID -- pulses N send`
+    puts levels on a pin, so that one board's infrared remote control is
+    pointed at another.
+  * Boards: an ESP32 knows its 40 MHz crystal, where it was told 26, its
+    RMT, PWM and CAN run by its APB clock as it is at the time, and a pin
+    nothing drives rests where it is pulled.
+  * Boards: (onewire (device (type ds18b20) (pin 4))) puts thermometers on
+    a pin of an ESP's, an STM32L475's or an Arduino's, and `hull exec ID
+    -- onewire` warms them, cools them and unplugs them. hull-gui's Board
+    Parts has them too, and the parts of an SPI bus.
+  * Boards: an ST7789 or ILI9341 colour display on the SPI of an ESP32,
+    C3, C6 or S3, (spi (device (type st7789) ...)), which `hull screenshot`
+    and hull-gui's Board Parts show. waveshare-esp32c6-lcd-1-3 is the board
+    that has one.
+  * Boards: an SSD1680 e-paper there too, (type ssd1680), as slow to
+    refresh as one is, with its BUSY pin and its ghosts. hull-gui's
+    Settings adds either.
+  * Boards: an ESP with a Wi-Fi address other than its own joins the
+    emulated access point.
+  * Boards: an ESP32-C6's radio reaches no memory until its firmware opens
+    the chip's access filters, as on the chip.
+  * Boards: under (icount N) one that waits by polling costs the host a
+    fifth to two fifths less.
+
+ -- Nabeel Sowan <nabeel@vibes.se>  Fri, 01 Jan 2027 23:27:26 +0100
+
 hull (0.90-075) unstable; urgency=medium
 
   * Phones: an emulated phone is the hotspot others join, `hull exec ID
