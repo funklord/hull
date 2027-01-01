@@ -18087,10 +18087,10 @@ index 0000000..cc52383
 +type_init(esp32_wifi_register_types)
 diff --git a/hw/misc/esp32_wifi_ap.c b/hw/misc/esp32_wifi_ap.c
 new file mode 100644
-index 0000000..a153684
+index 0000000..b37b671
 --- /dev/null
 +++ b/hw/misc/esp32_wifi_ap.c
-@@ -0,0 +1,2139 @@
+@@ -0,0 +1,2172 @@
 +/**
 + * QEMU WLAN access point emulation
 + *
@@ -18818,6 +18818,32 @@ index 0000000..a153684
 +    }
 +}
 +
++/* The frame being sent is done with: once it has been on the air, where the
++ * driver has just started it, and at once where its wait ends here. */
++static void done_with(Esp32WifiState *s)
++{
++    if (s->tx_starting) {
++        s->tx_over = true;
++    } else {
++        Esp32_WLAN_frame_delivered(s);
++    }
++}
++
++/* A queue's frame has been on the air, or its ACK has not come. */
++static void queue_end(void *opaque)
++{
++    struct Esp32WifiQueue *queue = opaque;
++    Esp32WifiState *s = queue->s;
++    uint8_t sending = s->tx_queue;
++    unsigned q = queue - s->tx_queues;
++
++    if (s->tx_waiting & 1u << q) {      /* else the MAC was reset meanwhile */
++        s->tx_queue = q;
++        Esp32_WLAN_frame_delivered(s);
++        s->tx_queue = sending;
++    }
++}
++
 +/* A frame the guest sent, `n` bytes of it the 802.11 frame, onto the air;
 + * its status as acknowledged or not, and the guest told it went. */
 +static void air_send(Esp32WifiState *s, struct mac80211_frame *frame, unsigned n)
@@ -18830,7 +18856,7 @@ index 0000000..a153684
 +        printf("esp32_wifi: air: a frame of %u bytes is no 802.11 frame, not sent\n", n);
 +        fflush(stdout);
 +        set_status(s, ESP32_PHYA_NACK);
-+        Esp32_WLAN_frame_delivered(s);
++        done_with(s);
 +        return;
 +    }
 +    stl_be_p(out, AIR_HEAD + n);
@@ -18859,7 +18885,7 @@ index 0000000..a153684
 +    ack = air_acknowledged(bytes + 4);
 +    if (ack) {
 +        set_status(s, ESP32_PHYA_ACK);
-+        Esp32_WLAN_frame_delivered(s);
++        done_with(s);
 +        return;
 +    }
 +    /* Unanswered, it is done when the ACK would have come and did not, as
@@ -18867,9 +18893,6 @@ index 0000000..a153684
 +     * it again at once, a station whose access point had gone sending
 +     * 300,000 null frames in a minute and starving its own clock. */
 +    set_status(s, ESP32_PHYA_NACK);
-+    if (!s->tx_aggregate) {
-+        timer_mod(s->wait_ack_timer, qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) + WAIT_ACK_TIMEOUT);
-+    }
 +}
 +
 +/* Bluetooth on the same air, a radio of the chip's beside this one
@@ -19345,9 +19368,8 @@ index 0000000..a153684
 +{
 +    Esp32WifiState *s = (Esp32WifiState *)opaque;
 +
-+    s->tx_done |= s->tx_waiting;
-+    s->tx_waiting = 0;
-+    Esp32_WLAN_frame_delivered(s);
++    s->tx_waiting |= 1u << s->ack_queue;
++    queue_end(&s->tx_queues[s->ack_queue]);
 +}
 +
 +GByteArray *Esp32_WLAN_gather(uint32_t at)
@@ -19386,6 +19408,7 @@ index 0000000..a153684
 +    }
 +    memcpy(&frame, bytes, length);
 +    frame.frame_length = length;
++    s->tx_air_us += length < 10 ? 0 : air_time_us(bytes, length);
 +    Esp32_WLAN_handle_frame(s, &frame);
 +    return true;
 +}
@@ -19437,32 +19460,30 @@ index 0000000..a153684
 +void Esp32_WLAN_transmit(Esp32WifiState *s, unsigned q, uint32_t value, const uint8_t *bytes, size_t length)
 +{
 +    const unsigned header = s->tx_layout->frame_header;
-+    bool waits = Esp32_WLAN_on_air(s);
++    int64_t now = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
++    bool over;
 +
 +    s->tx_queue = q;
 +    s->tx_waiting |= 1u << q;
++    s->tx_air_us = 0;
++    s->tx_over = false;
++    s->tx_starting = true;
 +    /* Bits 25 and 24: what answers it, 2 a block ack, so it is an aggregate. */
 +    if ((value >> 24 & 3) == 2) {
-+        bool heard = send_aggregate(s, q, bytes, length);
-+
-+        set_status(s, heard ? ESP32_PHYA_ACK : ESP32_PHYA_NACK);
-+        if (heard || !waits) {
-+            Esp32_WLAN_frame_delivered(s);
-+        } else {
-+            timer_mod(s->wait_ack_timer, qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) + WAIT_ACK_TIMEOUT);
-+        }
-+        return;
++        over = send_aggregate(s, q, bytes, length);
++        set_status(s, over ? ESP32_PHYA_ACK : ESP32_PHYA_NACK);
++    } else {
++        over = length <= header || !send_one(s, bytes + header, length - header) || s->tx_over;
 +    }
-+    /* On an air the frame is done when its ACK has come or would have, which
-+     * Esp32_WLAN_frame_delivered() says, or the timer above. */
-+    if (length <= header || !send_one(s, bytes + header, length - header) || !waits) {
-+        s->tx_waiting |= 1u << q;
-+        Esp32_WLAN_frame_delivered(s);
-+        /* An action frame is told of again when it is acknowledged. */
-+        if (timer_pending(s->wait_ack_timer)) {
-+            s->tx_waiting |= 1u << q;
-+        }
-+    }
++    s->tx_starting = false;
++    /* The driver finds a frame done no sooner than a chip's is: its task
++     * clears the last one's bit some time after the interrupt, and a frame
++     * begun and done before that had its own cleared with it, so the driver
++     * waited for it for ever (hal9001, an access point's beacons stopping
++     * for good). One that nothing on an air answers is done when its ACK
++     * would have come. */
++    s->tx_free_ns = MAX(s->tx_free_ns, now) + s->tx_air_us * SCALE_US;
++    timer_mod(s->tx_queues[q].end, over || !Esp32_WLAN_on_air(s) ? s->tx_free_ns : s->tx_free_ns + WAIT_ACK_TIMEOUT);
 +}
 +
 +static void macprint(const uint8_t *p, const char * name) {
@@ -19826,7 +19847,13 @@ index 0000000..a153684
 +          //check destination
 +          if(memcmp(&buf[0],s->macaddr,6)) return -1;
 +
-+          set_status(s, ESP32_PHYA_ACK);
++          {
++              uint8_t sending = s->tx_queue;
++
++              s->tx_queue = s->ack_queue;
++              set_status(s, ESP32_PHYA_ACK);
++              s->tx_queue = sending;
++          }
 +          timer_mod_anticipate(s->wait_ack_timer, qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL));
 +
 +          Esp32_WLAN_init_ap_frame(s, frame); 
@@ -19905,6 +19932,11 @@ index 0000000..a153684
 +    s->inject_timer = timer_new_ns(QEMU_CLOCK_VIRTUAL, Esp32_WLAN_inject_timer, s);
 +
 +    s->wait_ack_timer = timer_new_ns(QEMU_CLOCK_VIRTUAL, Esp32_WLAN_Wait_ACk_timer, s);
++    QEMU_BUILD_BUG_ON(ARRAY_SIZE(s->tx_queues) != ESP32_TX_QUEUES);
++    for (unsigned q = 0; q < ESP32_TX_QUEUES; q++) {
++        s->tx_queues[q].s = s;
++        s->tx_queues[q].end = timer_new_ns(QEMU_CLOCK_VIRTUAL, queue_end, &s->tx_queues[q]);
++    }
 +
 +    s->nic = qemu_new_nic(&net_info, &s->conf, object_get_typename(OBJECT(s)), dev->id, &dev->mem_reentrancy_guard, s);
 +    qemu_format_nic_info_str(qemu_get_queue(s->nic), s->macaddr);
@@ -19956,7 +19988,7 @@ index 0000000..a153684
 +        !esp32_ccmp_guest_sends((uint8_t *)frame, frame->frame_length - AIR_TX_TRIM)) {
 +        if (Esp32_WLAN_on_air(s)) {
 +            set_status(s, ESP32_PHYA_NACK);
-+            Esp32_WLAN_frame_delivered(s);
++            done_with(s);
 +        }
 +        return;
 +    }
@@ -19988,7 +20020,7 @@ index 0000000..a153684
 +
 +    set_status(s, ESP32_PHYA_ACK);
 +    if (esp32_softap_frame(s, frame)) {
-+        Esp32_WLAN_frame_delivered(s);
++        done_with(s);
 +        return;
 +    }
 +    if(frame->frame_control.type == IEEE80211_TYPE_MGT) {        
@@ -20042,6 +20074,7 @@ index 0000000..a153684
 +                //if destination is not broadcast wait for ack 
 +                if(memcmp(&ethernet_frame[0],BROADCAST,6)){ 
 +                   set_status(s, ESP32_PHYA_NACK);
++                   s->ack_queue = s->tx_queue;
 +                   timer_mod(s->wait_ack_timer, qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) + WAIT_ACK_TIMEOUT);
 +                   return;
 +                }
@@ -20153,7 +20186,7 @@ index 0000000..a153684
 +        /* As a real access point does to a station that sends it data while
 +         * not joined to it: it may have missed the first deauthentication. */
 +        esp32_wifi_send_deauth(s);
-+        Esp32_WLAN_frame_delivered(s);
++        done_with(s);
 +        return;
 +    }
 +    if ((frame->frame_control.type == IEEE80211_TYPE_DATA) &&
@@ -20227,7 +20260,7 @@ index 0000000..a153684
 +            qemu_send_packet(qemu_get_queue(s->nic), ethernet_frame, ethernet_frame_size);
 +        }
 +    }
-+    Esp32_WLAN_frame_delivered(s);
++    done_with(s);
 +}
 +
 diff --git a/hw/misc/esp32_wlan.h b/hw/misc/esp32_wlan.h
@@ -26869,10 +26902,10 @@ index 9812ccd..b9f0110 100644
  struct xts_aes_keys_ctx {
 diff --git a/hw/misc/esp8266_wifi.c b/hw/misc/esp8266_wifi.c
 new file mode 100644
-index 0000000..431a6fc
+index 0000000..abfea1e
 --- /dev/null
 +++ b/hw/misc/esp8266_wifi.c
-@@ -0,0 +1,440 @@
+@@ -0,0 +1,454 @@
 +/*
 + * esp8266_wifi.c -- the ESP8266's WiFi MAC, at 0x3ff20000: its interrupts, its
 + * ring of receive descriptors and its send queues, joined to the access point
@@ -26940,9 +26973,10 @@ index 0000000..431a6fc
 +    Esp32WifiState *s = ESP32_WIFI(w);
 +
 +    /* One is told of at a time, in TX_STATUS. */
-+    if (w->sent) {
++    if (w->sent && !w->told) {
 +        uint32_t q = ctz32(w->sent);
 +
++        w->told = 1u << q;
 +        /* The RTOS SDK's driver reads the queue at bit 8, the other SDK's at 12. */
 +        w->regs[TX_STATUS / 4] = q << 8 | q << 12;
 +        s->raw_interrupt |= INT_STARTED | INT_SENT;
@@ -26989,22 +27023,35 @@ index 0000000..431a6fc
 +    return address_space_read(&address_space_memory, at, MEMTXATTRS_UNSPECIFIED, d, sizeof(*d)) == MEMTX_OK;
 +}
 +
++/* A queue's frame has been on the air (Esp32_WLAN_transmit()). */
++static void sent(Esp32WifiState *s)
++{
++    Esp8266WifiState *w = ESP8266_WIFI(s);
++
++    if (w->sending & 1u << s->tx_queue) {
++        w->sending &= ~(1u << s->tx_queue);
++        w->sent |= 1u << s->tx_queue;
++        update(w);
++    }
++}
++
 +static void transmit(Esp8266WifiState *w, unsigned q, uint32_t value)
 +{
++    static const esp32_tx_layout no_layout;     /* it is told of no ACK */
 +    Esp32WifiState *s = ESP32_WIFI(w);
-+    mac80211_frame frame = { 0 };
++    uint8_t frame[offsetof(mac80211_frame, frame_length)];
 +    uint32_t at = 0x3ffc0000 | (value & 0x3ffff);
 +    uint32_t length = 0;
 +    dma_list_item d;
 +
 +    /* Bounded by the frame: a chain that joins itself ends when it is full. */
 +    for (int i = 0; i < 64 && read_descriptor(at, &d); i++) {
-+        if (length + d.length > offsetof(mac80211_frame, frame_length)) {
++        if (length + d.length > sizeof(frame)) {
 +            qemu_log_mask(LOG_GUEST_ERROR, "esp8266_wifi: a frame of more than %u bytes to send, dropped\n", length);
 +            length = 0;
 +            break;
 +        }
-+        address_space_read(&address_space_memory, d.address, MEMTXATTRS_UNSPECIFIED, (uint8_t *)&frame + length,
++        address_space_read(&address_space_memory, d.address, MEMTXATTRS_UNSPECIFIED, frame + length,
 +                           d.length);
 +        length += d.length;
 +        if (d.eof || d.next == 0) {
@@ -27012,12 +27059,9 @@ index 0000000..431a6fc
 +        }
 +        at = d.next;
 +    }
-+    if (length != 0) {
-+        frame.frame_length = length;
-+        Esp32_WLAN_handle_frame(s, &frame);
-+    }
-+    w->sent |= 1u << q;
-+    update(w);
++    w->sending |= 1u << q;
++    s->tx_layout = &no_layout;
++    Esp32_WLAN_transmit(s, q, 0, frame, length);
 +}
 +
 +static bool same(const Esp8266WifiState *w, unsigned at, const uint8_t *address)
@@ -27225,7 +27269,8 @@ index 0000000..431a6fc
 +    case INT_CLEAR:
 +        s->raw_interrupt &= ~value;
 +        if (value & INT_SENT) {
-+            w->sent &= w->sent - 1;
++            w->sent &= ~w->told;
++            w->told = 0;
 +        }
 +        update(w);
 +        return;
@@ -27262,7 +27307,7 @@ index 0000000..431a6fc
 +    Esp8266WifiState *w = ESP8266_WIFI(obj);
 +
 +    memset(w->regs, 0, sizeof(w->regs));
-+    w->next = w->last = w->sent = w->received = w->lost = 0;
++    w->next = w->last = w->sending = w->sent = w->told = w->received = w->lost = 0;
 +    w->stopped = w->unmasked = false;
 +    for (unsigned i = 0; i < w->held_count; i++) {
 +        g_free(w->held[i]);
@@ -27274,6 +27319,7 @@ index 0000000..431a6fc
 +        timer_del(w->alarm[i]);
 +    }
 +    ESP32_WIFI(obj)->raw_interrupt = 0;
++    ESP32_WIFI(obj)->tx_done = ESP32_WIFI(obj)->tx_waiting = 0;
 +    update(w);
 +}
 +
@@ -27282,6 +27328,7 @@ index 0000000..431a6fc
 +    Esp32WifiState *s = ESP32_WIFI(dev);
 +
 +    s->receive = receive;
++    s->sent = sent;
 +    ESP8266_WIFI(dev)->alarm[0] = timer_new_us(QEMU_CLOCK_VIRTUAL, alarm0_rang, dev);
 +    ESP8266_WIFI(dev)->alarm[1] = timer_new_us(QEMU_CLOCK_VIRTUAL, alarm1_rang, dev);
 +    memory_region_init_io(&s->iomem, OBJECT(dev), &esp8266_wifi_ops, dev, TYPE_ESP8266_WIFI, ESP8266_WIFI_SIZE);
@@ -42123,10 +42170,10 @@ index 0000000..9c92c20
 +bool esp32_tsf_pending(const Esp32Tsf *t);
 diff --git a/include/hw/misc/esp32_wifi.h b/include/hw/misc/esp32_wifi.h
 new file mode 100644
-index 0000000..ca526a1
+index 0000000..a5ccfd9
 --- /dev/null
 +++ b/include/hw/misc/esp32_wifi.h
-@@ -0,0 +1,212 @@
+@@ -0,0 +1,224 @@
 +#pragma once
 +
 +#include "hw/hw.h"
@@ -42167,6 +42214,18 @@ index 0000000..ca526a1
 +    uint32_t tx_done;
 +    uint32_t tx_waiting;
 +    uint8_t tx_queue;
++    /* A frame is on the air for its time, after what this radio has there
++     * already: each queue's end is a timer of its own. While one is being
++     * started, whether it is done with but for that, and how long it takes. */
++    struct Esp32WifiQueue {
++        struct Esp32WifiState *s;
++        QEMUTimer *end;
++    } tx_queues[11];
++    bool tx_starting;
++    bool tx_over;
++    uint32_t tx_air_us;
++    int64_t tx_free_ns;
++    uint8_t ack_queue;              /* whose action frame wait_ack_timer is for */
 +    /* Where the driver reads how each queue's frame fared (esp32_wlan.h); an
 +     * aggregate is being sent, and whether its latest frame was heard. */
 +    const struct esp32_tx_layout *tx_layout;
@@ -42957,10 +43016,10 @@ index 7790d49..6c671df 100644
  /**
 diff --git a/include/hw/misc/esp8266_wifi.h b/include/hw/misc/esp8266_wifi.h
 new file mode 100644
-index 0000000..cffc571
+index 0000000..d043f1a
 --- /dev/null
 +++ b/include/hw/misc/esp8266_wifi.h
-@@ -0,0 +1,31 @@
+@@ -0,0 +1,33 @@
 +/*
 + * esp8266_wifi.h -- the ESP8266's WiFi MAC, on the access point lcgamboa's
 + * model of the ESP32 and C3 has. hull's.
@@ -42980,7 +43039,9 @@ index 0000000..cffc571
 +    uint32_t regs[ESP8266_WIFI_SIZE / 4];
 +    uint32_t next;      /* the descriptor the next frame received goes to, or 0 */
 +    uint32_t last;      /* and the one the last went to */
-+    uint32_t sent;      /* the queues whose frame is gone and not yet told of */
++    uint32_t sending;   /* the queues whose frame is on the air */
++    uint32_t sent;      /* those whose frame is gone and not yet told of */
++    uint32_t told;      /* and the one of them TX_STATUS names, until INT_SENT is cleared */
 +    uint32_t received;  /* when the last frame came */
 +    uint32_t lost;      /* frames received with no room for them */
 +    bool stopped;       /* the last of them since one fitted, or RX_BASE was written */
