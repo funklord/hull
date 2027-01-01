@@ -1740,6 +1740,9 @@ if [ -n "${LORA_QEMU:-}" ] && [ -n "${esp:-}" ] && [ -L "$root/cache/hull/${esp#
 		seen=$(ps -eo args= | grep -c 'wifi-file,value=[^ ]*[w]ifi.txt') lines=$(ps -eo args= | grep -c '[c]orrect, "horse')
 		wrong=$(XDG_RUNTIME_DIR=$run timeout 400 python3 -I "$(cd "$(dirname "$0")" && pwd)/board/mp_wifi.py" "$hull" "$1" 'home net' 'battery staple' 2>&1)
 		said=$(XDG_RUNTIME_DIR=$run timeout 400 python3 -I "$(cd "$(dirname "$0")" && pwd)/board/mp_wifi.py" "$hull" "$1" 'home net' 'correct, "horse' 2>&1)
+		# By an address that is not eFuse's, as a station that has one for
+		# each network joins, with a lease of its own.
+		other=$(XDG_RUNTIME_DIR=$run timeout 400 python3 -I "$(cd "$(dirname "$0")" && pwd)/board/mp_wifi.py" "$hull" "$1" 'home net' 'correct, "horse' 020000123456 2>&1)
 		# A C6's access filters, shut as the chip starts with them and
 		# ESP-IDF opens them: its radio then reaches no memory, and hears
 		# nothing, its refusal in the filter's own registers.
@@ -1760,7 +1763,9 @@ if [ -n "${LORA_QEMU:-}" ] && [ -n "${esp:-}" ] && [ -L "$root/cache/hull/${esp#
 		esac
 		XDG_RUNTIME_DIR=$run timeout 30 "$hull" stop "$1" > /dev/null 2>&1
 		wait "$runner"
-		cases=$((cases + 3))
+		cases=$((cases + 4))
+		printf '%s\n' "$other" | grep -q '^address 020000123456' && printf '%s\n' "$other" | grep -q '^wifi True 10\.0\.2\.16' ||
+			fail "WPA2 is joined by an address the station was given, on $2" "$other"
 		printf '%s\n' "$wrong" | grep -q "^wifi False 0\.0\.0\.0 ${5:-202}" || fail "a wrong WPA2 password is refused, on $2" "$wrong"
 		printf '%s\n' "$said" | grep -q '^wifi True 10\.0\.2\.15' || fail "WPA2 is joined by its password, on $2" "$said"
 		[ "$seen" -ge 1 ] && [ "$lines" = 0 ] || fail "the WPA2 password is in a file, on no command line" "$seen emulators, $lines lines with it"

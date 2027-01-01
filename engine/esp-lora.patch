@@ -19648,10 +19648,10 @@ index 0000000..cc52383
 +type_init(esp32_wifi_register_types)
 diff --git a/hw/misc/esp32_wifi_ap.c b/hw/misc/esp32_wifi_ap.c
 new file mode 100644
-index 0000000..93145b3
+index 0000000..d53367b
 --- /dev/null
 +++ b/hw/misc/esp32_wifi_ap.c
-@@ -0,0 +1,2212 @@
+@@ -0,0 +1,2222 @@
 +/**
 + * QEMU WLAN access point emulation
 + *
@@ -21633,6 +21633,16 @@ index 0000000..93145b3
 +        done_with(s);
 +        return;
 +    }
++    /* A station authenticates and associates by the address it has by then,
++     * which its driver may have changed from eFuse's: what it is answered with,
++     * and its keys, are that one's. */
++    if (frame->frame_control.type == IEEE80211_TYPE_MGT &&
++        (frame->frame_control.sub_type == IEEE80211_TYPE_MGT_SUBTYPE_AUTHENTICATION ||
++         frame->frame_control.sub_type == IEEE80211_TYPE_MGT_SUBTYPE_ASSOCIATION_REQ ||
++         frame->frame_control.sub_type == IEEE80211_TYPE_MGT_SUBTYPE_REASSOCIATION_REQ) &&
++        memcmp(frame->source_address, frame->bssid_address, 6) != 0) {
++        memcpy(s->macaddr, frame->source_address, 6);
++    }
 +    if(frame->frame_control.type == IEEE80211_TYPE_MGT) {        
 +        switch(frame->frame_control.sub_type) {
 +            case IEEE80211_TYPE_MGT_SUBTYPE_BEACON:
@@ -21866,10 +21876,10 @@ index 0000000..93145b3
 +
 diff --git a/hw/misc/esp32_wlan.h b/hw/misc/esp32_wlan.h
 new file mode 100644
-index 0000000..2544012
+index 0000000..ba9b7b0
 --- /dev/null
 +++ b/hw/misc/esp32_wlan.h
-@@ -0,0 +1,317 @@
+@@ -0,0 +1,318 @@
 +/**
 + * QEMU WLAN device emulation
 + *
@@ -21936,6 +21946,7 @@ index 0000000..2544012
 +#define IEEE80211_TYPE_MGT_SUBTYPE_DEAUTHENTICATION 0x0c
 +#define IEEE80211_TYPE_MGT_SUBTYPE_ASSOCIATION_REQ  0x00
 +#define IEEE80211_TYPE_MGT_SUBTYPE_ASSOCIATION_RESP 0x01
++#define IEEE80211_TYPE_MGT_SUBTYPE_REASSOCIATION_REQ 0x02
 +#define IEEE80211_TYPE_MGT_SUBTYPE_DISASSOCIATION   0x0a
 +
 +#define IEEE80211_TYPE_CTL_SUBTYPE_ACK          0x0d

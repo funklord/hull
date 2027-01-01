@@ -4,7 +4,8 @@ its serial port would, the station started, PICSimLabWifi -- the open
 access point hull's patched qemu models -- joined, and its address asked.
 Prints what the REPL said. Usage: mp_wifi.py HULL ID. Bounded: every wait
 ends, and the console is closed at the end. With NAME PASSWORD after ID,
-that network, and the station's status where it did not join."""
+that network, and the station's status where it did not join; with ADDRESS,
+twelve hex digits, after those, the station has that one."""
 import os
 import pty
 import select
@@ -52,6 +53,8 @@ type_line("import network", 30)
 type_line("w = network.WLAN(network.STA_IF); w.active(True)", 120)
 # One trying yet, with a password refused before, takes no other.
 type_line("w.disconnect()", 30)
+if len(sys.argv) > 5:
+	type_line("w.config(mac=bytes.fromhex(%r)); print('address', w.config('mac').hex())" % sys.argv[5], 30)
 type_line("w.connect(%r, %r)" % (name, password), 30)
 asked = time.monotonic() + 120
 while time.monotonic() < asked:
