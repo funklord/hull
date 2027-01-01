@@ -67,6 +67,10 @@
  * minutes at a load of 110 (measured 2026-12-31). */
 #define BOOT_LIMIT 1800
 
+/* Where the emulator finds the phone's Bluetooth, in the machine's own
+ * directory: its name short, a socket's path being 107 bytes at most. */
+#define RADIO_SOCKET "radio"
+
 static const hull_host_ops *host;
 
 struct hull_machine {
@@ -94,6 +98,8 @@ struct hull_machine {
 	char            kept[4100];      /* and its path, $XDG_CACHE_HOME/hull/phone-KEY, or "" */
 	char           *heard;           /* (microphone FILE): a WAV file it hears, or NULL */
 	char           *mic_dex;         /* hull-phone-mic.dex beside hull, which plays it there */
+	char           *ble_air;         /* (bluetooth (air NAME)): its Bluetooth's air, or NULL */
+	pid_t           radio;           /* its controller, engine/phone_radio.c; 0 where none is */
 	pid_t           mic;             /* adb running that in the phone, 0 where none is */
 	char           *camera;          /* (camera FILE): what its cameras see, or NULL */
 	const char     *gpu;             /* the emulator's -gpu: auto, host, swiftshader_indirect */
@@ -205,6 +211,7 @@ static void release(hull_machine *m)
 	free(m->heard);
 	free(m->mic_dex);
 	free(m->camera);
+	free(m->ble_air);
 	free(m->display);
 	free(m->xauthority);
 	free(m->gl_display);
@@ -790,6 +797,19 @@ static const char *read_plan(hull_machine *m, const hull_sexpr_doc *doc,
 		    strchr(address, '/') == NULL)
 			strcpy(m->address, address);
 		free(address);
+	}
+	/* (bluetooth (air NAME)): hull's controller in place of netsimd's, on
+	 * the air with the boards' and the vms'. */
+	if (hull_access_find(doc, machine, "bluetooth", &entry)) {
+		if ((m->ble_air = hull_access_value(doc, &entry, "air")) == NULL)
+			return "out of memory";
+		if (strlen(m->ble_air) > 60u || strchr(m->ble_air, '/') != NULL)
+			return "an air's name is at most 60 characters and has no /";
+		if (m->address[0] == '\0')
+			return "the plan gives the phone no address, which its Bluetooth's is made from";
+		if (m->warm)
+			return "(start warm) begins a phone whose Bluetooth is up already, with a controller that is not this "
+			       "run's: (bluetooth (air NAME)) wants it cold";
 	}
 	if (hull_access_find(doc, machine, "ports", &entry)) {
 		if (m->address[0] == '\0')
@@ -1639,6 +1659,75 @@ static int run_command(hull_machine *m)
 }
 
 /* The emulator ended by the console's kill, else TERM, else KILL. */
+/* The phone's Bluetooth controller (engine/phone_radio.c), its log
+ * radio.log in the machine's directory: this program again, given a socket
+ * there that the emulator will call, and a port on the core's segment
+ * air-NAME. NULL, or why not. */
+static const char *start_radio(hull_machine *m)
+{
+	static char        why[256];
+	struct sockaddr_un at = { .sun_family = AF_UNIX };
+	char               segment[80];
+	char               log[4300];
+	char               mac_text[18];
+	unsigned char      mac[6];
+	pid_t              parent = getpid();
+	int                listening;
+	int                air;
+
+	if (snprintf(at.sun_path, sizeof at.sun_path, "%s/" RADIO_SOCKET, m->dir) >= (int)sizeof at.sun_path)
+		return "the machine's directory is too long a path for its Bluetooth's socket: a shorter XDG_RUNTIME_DIR";
+	if (host->struct_size < offsetof(hull_host_ops, segment) + sizeof host->segment || host->segment == NULL)
+		return "the core has no switch for a Bluetooth air";
+	snprintf(segment, sizeof segment, "air-%s", m->ble_air);
+	hull_access_segment_mac(m->address, segment, 0u, mac);
+	snprintf(mac_text, sizeof mac_text, "%02x:%02x:%02x:%02x:%02x:%02x", mac[0], mac[1], mac[2], mac[3], mac[4], mac[5]);
+	if ((listening = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0)) < 0 ||
+	    bind(listening, (struct sockaddr *)&at, sizeof at) != 0 || listen(listening, 2) != 0) {
+		snprintf(why, sizeof why, "a socket for the phone's Bluetooth: %s", strerror(errno));
+		if (listening >= 0)
+			close(listening);
+		return why;
+	}
+	if ((air = host->segment(m->core, segment, why, sizeof why)) < 0) {
+		close(listening);
+		return why;
+	}
+	snprintf(log, sizeof log, "%s/radio.log", m->dir);
+	if ((m->radio = fork()) == 0) {
+		int null = open("/dev/null", O_RDWR);
+		int out = open(log, O_WRONLY | O_CREAT | O_TRUNC | O_APPEND, 0600);
+
+		/* Clear of 3 and 4 first, either of which may be either. */
+		listening = fcntl(listening, F_DUPFD, 5);
+		air = fcntl(air, F_DUPFD, 5);
+		if (null < 0 || out < 0 || listening < 0 || air < 0 || dup2(null, 0) < 0 || dup2(null, 1) < 0 ||
+		    dup2(out, 2) < 0 || dup2(listening, 3) < 0 || dup2(air, 4) < 0 || setsid() < 0 ||
+		    prctl(PR_SET_PDEATHSIG, SIGKILL, 0L, 0L, 0L) != 0 || getppid() != parent ||
+		    prctl(PR_SET_NO_NEW_PRIVS, 1L, 0L, 0L, 0L) != 0)
+			_exit(126);
+		close_range(5u, ~0u, 0);
+		execl("/proc/self/exe", "hull", "--hull-phone-radio", "3", "4", mac_text, (char *)NULL);
+		_exit(127);
+	}
+	close(listening);
+	close(air);
+	if (m->radio < 0) {
+		m->radio = 0;
+		return "the phone's Bluetooth could not be started";
+	}
+	return NULL;
+}
+
+static void end_radio(hull_machine *m)
+{
+	if (m->radio <= 0)
+		return;
+	kill(m->radio, SIGKILL);
+	waitpid(m->radio, NULL, 0);
+	m->radio = 0;
+}
+
 static void end_emulator(hull_machine *m)
 {
 	const char *const kill_args[] = { "emu", "kill", NULL };
@@ -2354,12 +2443,13 @@ static int launch_emulator(hull_machine *m, launch_kind how)
 		char        env_store[9][4400];
 		char        played[4400];
 		char        seen[4400];
+		char        endpoint[4400];
 		char       *envp[16];
 		char        bin[4200];
 		char        ports[32];
 		int         null = open("/dev/null", O_RDONLY);
 		int         out = open(log, O_WRONLY | O_CREAT | O_TRUNC, 0600);
-		const char *argv[32];
+		const char *argv[40];
 		unsigned    n = 0u;
 
 		if (null < 0 || out < 0 || dup2(null, 0) < 0 || dup2(out, 1) < 0 || dup2(out, 2) < 0 ||
@@ -2397,6 +2487,18 @@ static int launch_emulator(hull_machine *m, launch_kind how)
 		if (m->speaker == NULL) {
 			argv[n++] = "-audio";
 			argv[n++] = "none";
+		}
+		/* Its Bluetooth by hull's controller, and its Wi-Fi by the
+		 * emulator's own network, as before netsimd had it: an endpoint
+		 * takes every radio, and this one has Bluetooth alone. */
+		if (m->ble_air != NULL) {
+			snprintf(endpoint, sizeof endpoint, "unix:%s/" RADIO_SOCKET, m->dir);
+			argv[n++] = "-feature";
+			argv[n++] = "-NetsimWebUi";
+			argv[n++] = "-feature";
+			argv[n++] = "-WiFiPacketStream";
+			argv[n++] = "-packet-streamer-endpoint";
+			argv[n++] = endpoint;
 		}
 		/* What its cameras see, back and front: a file's frames in place
 		 * of the emulator's own animated room. */
@@ -3044,6 +3146,7 @@ static void *run_machine(void *arg)
 		end_cuttlefish(m);
 	else
 		end_emulator(m);
+	end_radio(m);
 	if (!m->device)
 		end_server(m);
 	/* Its frame by its own name, which a killed emulator leaves, and the
@@ -3892,10 +3995,18 @@ static hull_status android_start(hull_core *core, hull_machine *m, hull_error *e
 		         camera_is_video(m->camera) ? "a video, played round" : "an image");
 		host->log(m->core, 6, line);
 	}
+	if (m->ble_air != NULL) {
+		const char *why = start_radio(m);
+
+		if (why != NULL)
+			return fail(error, HULL_ERR_RUNTIME, why);
+	}
 	/* A warm one is started by the machine's thread, which may have to make
 	 * the state it starts from first. */
-	if (!m->warm && launch_emulator(m, COLD) != 0)
+	if (!m->warm && launch_emulator(m, COLD) != 0) {
+		end_radio(m);
 		return fail(error, HULL_ERR_RUNTIME, "the emulator could not be started");
+	}
 	if (pthread_create(&m->reader, NULL, run_machine, m) != 0) {
 		if (m->pid > 0) {
 			kill(m->pid, SIGKILL);
@@ -3977,6 +4088,7 @@ static hull_status android_destroy(hull_core *core, hull_machine *m, hull_error 
 		pthread_join(m->relay_thread, NULL);
 		m->relaying = 0;
 	}
+	end_radio(m);
 	if (m->relay_listener >= 0)
 		close(m->relay_listener);
 	if (m->vnc_listener >= 0)
@@ -4678,6 +4790,12 @@ static const hull_cap_entry entries[] = {
 	  "booted; UDP refused", NULL },
 	{ "network.nat",        HULL_SUP_NATIVE,
 	  "the emulator's own user network: the phone reaches out, the host is 10.0.2.2", NULL },
+	{ "bluetooth.air",      HULL_SUP_EMULATED,
+	  "the phone's Bluetooth LE by hull's controller in place of the emulator's netsimd, on the named air with "
+	  "the vms' and the boards': advertising, scanning, connections and pairing, heard by the air's table; "
+	  "classic Bluetooth hears nobody", NULL },
+	{ "place",              HULL_SUP_NATIVE,
+	  "where the phone begins on its Bluetooth's air, and how it walks", NULL },
 	{ "display.window",     HULL_SUP_NATIVE,
 	  "the emulator's own window on the run's X display, its touch the mouse's", NULL },
 	{ "security.no_new_privs", HULL_SUP_NATIVE, "set on the emulator", NULL },

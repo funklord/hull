@@ -13049,6 +13049,9 @@ int main(int argc, char **argv)
 	/* Internal: launch_cvd's parent, run as `cvd` by the cuttlefish engine. */
 	if (argc >= 3 && strcmp(argv[1], "--hull-cuttlefish-waiter") == 0)
 		return hull_cuttlefish_waiter(argv + 2);
+	/* And an emulated phone's Bluetooth controller, by the android one. */
+	if (argc >= 2 && strcmp(argv[1], "--hull-phone-radio") == 0)
+		return hull_phone_radio(argv + 2);
 	memset(&o, 0, sizeof o);
 	o.wait = -1;
 	/* A service account's job, as a CI server runs one, has no login and

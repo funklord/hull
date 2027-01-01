@@ -114,7 +114,7 @@ PLAN_OBJS = $(BUILD_DIR)/plan/matrix.o $(BUILD_DIR)/plan/registry.o \
 # lives; `hull --version` prints it.
 ENGINE_OBJS = $(BUILD_DIR)/engine/docker.o $(BUILD_DIR)/engine/qemu.o \
               $(BUILD_DIR)/engine/chroot.o $(BUILD_DIR)/engine/cgroup.o $(BUILD_DIR)/engine/bench.o $(BUILD_DIR)/engine/hold.o $(BUILD_DIR)/engine/iocost.o $(BUILD_DIR)/engine/modem.o $(BUILD_DIR)/engine/dos.o \
-              $(BUILD_DIR)/engine/dosbox.o $(BUILD_DIR)/engine/console.o $(BUILD_DIR)/engine/apple2.o $(BUILD_DIR)/engine/dosemu.o $(BUILD_DIR)/engine/android.o $(BUILD_DIR)/engine/pc.o $(BUILD_DIR)/engine/nbd.o \
+              $(BUILD_DIR)/engine/dosbox.o $(BUILD_DIR)/engine/console.o $(BUILD_DIR)/engine/apple2.o $(BUILD_DIR)/engine/dosemu.o $(BUILD_DIR)/engine/phone_radio.o $(BUILD_DIR)/agent/ble.o $(BUILD_DIR)/engine/android.o $(BUILD_DIR)/engine/pc.o $(BUILD_DIR)/engine/nbd.o \
               $(BUILD_DIR)/engine/hw.o \
               $(BUILD_DIR)/engine/iso.o \
               $(BUILD_DIR)/engine/media.o \
@@ -2371,12 +2371,16 @@ check-modem: $(HULL) $(AGENT_BIN)
 # Bluetooth LE between vms on an air, the agent their controller: a scan by
 # distance and a connection that walking away drops (project.md section 8.3).
 # Then an ESP32-C3's and an S3's own, with a vm, where make esp-qemu-lora has
-# built their qemus (HULL_ESP_LORA_QEMU names others). Both run, and either
-# failing fails the target.
-check-ble: $(HULL) $(AGENT_BIN)
+# built their qemus (HULL_ESP_LORA_QEMU names others), and an emulated phone
+# with the C3, where there is an Android SDK. All run, and any failing fails
+# the target.
+check-ble: $(HULL) $(AGENT_BIN) $(PHONE_PROBE)
 	BUILD_DIR='$(BUILD_DIR)' sh test/ble_test.sh '$(HULL)'; first=$$?; \
-		HULL_ESP_LORA_QEMU='$(or $(HULL_ESP_LORA_QEMU),$(if $(wildcard $(ESP_QEMU_LORA)),$(abspath $(ESP_QEMU_LORA))))' \
-		BUILD_DIR='$(BUILD_DIR)' sh test/ble_board_test.sh '$(HULL)' && [ $$first -eq 0 ]
+		HULL_ESP_LORA_QEMU='$(or $(HULL_ESP_LORA_QEMU),$(if $(wildcard $(ESP_QEMU_LORA)),$(abspath $(ESP_QEMU_LORA))))'; \
+		export HULL_ESP_LORA_QEMU; \
+		BUILD_DIR='$(BUILD_DIR)' sh test/ble_board_test.sh '$(HULL)'; second=$$?; \
+		BUILD_DIR='$(BUILD_DIR)' sh test/ble_phone_test.sh '$(HULL)' '$(PHONE_PROBE)' && \
+		[ $$first -eq 0 ] && [ $$second -eq 0 ]
 
 # IEEE 802.15.4 between vms on an air, hwsim's wpan0 and the agent its air:
 # 6LoWPAN pings at 10 and 60 m, none at 300 m or on another channel

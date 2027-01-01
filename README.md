@@ -161,7 +161,9 @@ them has:
   out of range. The same line on an ESP32-C3 or S3 board puts the
   controller its firmware drives on that air, so a phone's or a gateway's
   side can be tested against the firmware as built: pairing, GATT, and
-  walking away.
+  walking away. And on an emulated Android phone it puts the phone's own
+  Bluetooth there, so an app and the board it is for find each other,
+  pair and talk with neither on a desk.
 - **What a board's pins put out.** `hull exec ID -- pin 5` says an ESP32's,
   C3's, C6's or S3's level there, or its PWM's rate and duty, and `hull exec
   ID -- pulses 4` each infrared frame or string of WS2812 colours its RMT

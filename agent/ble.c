@@ -103,6 +103,7 @@ typedef struct {
 
 static int           host_fd = -1;  /* /dev/vhci */
 static int           nic_fd = -1;
+static int           phone;         /* the host is an emulated phone's Android, not a kernel */
 static unsigned char nic_address[6];
 static unsigned char public_address[6];   /* wire order, least significant first */
 static unsigned char random_address[6];
@@ -768,6 +769,7 @@ void hull_ble_from_nic(void)
 	socklen_t          size = sizeof from;
 	ssize_t            got;
 
+	memset(&from, 0, sizeof from);
 	while ((got = recvfrom(nic_fd, bytes, sizeof bytes, MSG_DONTWAIT, (struct sockaddr *)&from, &size)) > 0) {
 		size = sizeof from;
 		if (from.sll_pkttype == PACKET_OUTGOING || got < 15 || memcmp(bytes + 6, nic_address, 6u) == 0)
@@ -805,6 +807,226 @@ static void supported_commands(unsigned char c[64])
 	                * States */
 }
 
+/* --- a phone's classic half ------------------------------------------------ */
+
+/*
+ * An emulated phone's kernel, and then its Android, bring their controller
+ * up with classic Bluetooth's commands as well, and give up where one they
+ * hold for given is unknown. So an emulated
+ * phone's controller (hull_ble_open_at) is of both kinds, its classic
+ * half a radio that works and hears nobody, no air of hull's carrying any:
+ * an inquiry ends with none found, a device called does not answer.
+ */
+static struct {
+	long long     inquiry_ends_ms;   /* 0 where none runs */
+	long long     page_ends_ms;
+	unsigned char paged[6];
+	int           for_its_name;      /* a Remote Name Request, not a connection */
+	int           simple_pairing;    /* the host's word, read back as its features */
+	int           le_host;
+	int           secure;
+	unsigned char name[248];
+	unsigned char class[3];          /* of device, as written */
+} classic;
+
+static void classic_commands(unsigned char c[64])
+{
+	c[0]  |= 0x13;  /* Inquiry and its Cancel, Create Connection */
+	c[2]  |= 0x08;  /* Remote Name Request */
+	c[5]  |= 0x10;  /* Write Default Link Policy Settings */
+	c[6]  |= 0x01;  /* Set Event Filter */
+	c[7]  |= 0x3f;  /* Delete Stored Link Key, the local name, the connection accept and page timeouts */
+	c[8]  |= 0x3f;  /* the page timeout and scan enable, their activity */
+	c[9]  |= 0x0f;  /* inquiry scan activity, the class of device */
+	c[11] |= 0x80;  /* Write Current IAC LAP */
+	c[12] |= 0x73;  /* the inquiry's scan type and mode, the page's scan type */
+	c[14] |= 0x40;  /* Read Local Extended Features */
+	c[17] |= 0x76;  /* the extended inquiry response, Simple Pairing's mode, its tx power */
+	c[24] |= 0x60;  /* LE Host Support */
+	c[32] |= 0x0c;  /* Secure Connections Host Support */
+}
+
+static void classic_features(unsigned page, unsigned char f[8])
+{
+	static const unsigned char supported[8] = {
+		0xff, 0xff, 0x8f, 0xfe,  /* the packets, roles, clock and scans every phone's has */
+		0xdb, 0xff,              /* AFH, LE beside classic */
+		0x5b, 0x87,              /* the extended inquiry response, both at once, Simple Pairing, more pages */
+	};
+
+	memset(f, 0, 8u);
+	if (page == 0u)
+		memcpy(f, supported, 8u);
+	else if (page == 1u)
+		f[0] = (unsigned char)((classic.simple_pairing ? 1 : 0) | (classic.le_host ? 2 : 0) | (classic.secure ? 8 : 0));
+	else if (page == 2u)
+		f[1] = 0x01;  /* Secure Connections */
+}
+
+/* A command of the classic half's answered: 1, or 0 where it is none. */
+static int classic_command(unsigned opcode, const unsigned char *a, unsigned length)
+{
+	unsigned char r[1 + 248] = { 0u };
+	char          text[64];
+
+	switch (opcode) {
+	case 0x0401:  /* Inquiry: for its length, in 1.28 s */
+		status(opcode, length < 5u ? 0x12 : 0x00);
+		if (length >= 5u)
+			classic.inquiry_ends_ms = now_ms() + a[3] * 1280;
+		return 1;
+	case 0x0402:  /* Inquiry Cancel */
+		complete_status(opcode, classic.inquiry_ends_ms == 0 ? 0x0c : 0x00);
+		classic.inquiry_ends_ms = 0;
+		return 1;
+	case 0x0405:  /* Create Connection */
+	case 0x0419:  /* Remote Name Request */
+		if (length < 6u || classic.page_ends_ms != 0) {
+			status(opcode, length < 6u ? 0x12 : 0x0c);
+			return 1;
+		}
+		memcpy(classic.paged, a, 6u);
+		classic.for_its_name = opcode == 0x0419;
+		classic.page_ends_ms = now_ms() + 5120;
+		status(opcode, 0u);
+		say("calling a classic device", written(classic.paged, text));
+		return 1;
+	case 0x0408:  /* Create Connection Cancel */
+	case 0x041a:  /* Remote Name Request Cancel */
+		r[0] = classic.page_ends_ms == 0 ? 0x02 : 0x00;
+		if (length >= 6u)
+			memcpy(r + 1, a, 6u);
+		complete(opcode, r, 7u);
+		if (classic.page_ends_ms != 0)
+			classic.page_ends_ms = now_ms();
+		return 1;
+	case 0x0c12:  /* Delete Stored Link Key: none */
+		complete(opcode, r, 3u);
+		return 1;
+	case 0x0c13:  /* Write Local Name */
+		memset(classic.name, 0, sizeof classic.name);
+		memcpy(classic.name, a, length < sizeof classic.name ? length : sizeof classic.name);
+		complete_status(opcode, 0u);
+		return 1;
+	case 0x0c14:  /* Read Local Name */
+		memcpy(r + 1, classic.name, 248u);
+		complete(opcode, r, 249u);
+		return 1;
+	case 0x0c23:  /* Read Class Of Device */
+		memcpy(r + 1, classic.class, 3u);
+		complete(opcode, r, 4u);
+		return 1;
+	case 0x0c24:  /* Write Class Of Device */
+		if (length >= 3u)
+			memcpy(classic.class, a, 3u);
+		complete_status(opcode, 0u);
+		return 1;
+	case 0x0c58:  /* Read Inquiry Response Transmit Power Level: 0 dBm */
+		complete(opcode, r, 2u);
+		return 1;
+	case 0x0c25:  /* Read Voice Setting: CVSD, 16 bits, as by default */
+		put16(r + 1, 0x0060u);
+		complete(opcode, r, 3u);
+		return 1;
+	case 0x0c38:  /* Read Number Of Supported IAC */
+		r[1] = 1u;
+		complete(opcode, r, 2u);
+		return 1;
+	case 0x0c39:  /* Read Current IAC LAP: the general one */
+		r[1] = 1u;
+		r[2] = 0x33;
+		r[3] = 0x8b;
+		r[4] = 0x9e;
+		complete(opcode, r, 5u);
+		return 1;
+	case 0x0c0d:  /* Read Stored Link Key: room for none */
+		complete(opcode, r, 5u);
+		return 1;
+	case 0x080e:  /* Read Default Link Policy Settings */
+		complete(opcode, r, 3u);
+		return 1;
+	case 0x0c1b:  /* Read Page Scan Activity: the defaults */
+		put16(r + 1, 0x0800u);
+		put16(r + 3, 0x0012u);
+		complete(opcode, r, 5u);
+		return 1;
+	case 0x0c46:  /* Read Page Scan Type: the standard */
+		complete(opcode, r, 2u);
+		return 1;
+	case 0x0c56:  /* Write Simple Pairing Mode */
+		classic.simple_pairing = length >= 1u && a[0] != 0u;
+		complete_status(opcode, 0u);
+		return 1;
+	case 0x0c6d:  /* Write LE Host Support */
+		classic.le_host = length >= 1u && a[0] != 0u;
+		complete_status(opcode, 0u);
+		return 1;
+	case 0x0c7a:  /* Write Secure Connections Host Support */
+		classic.secure = length >= 1u && a[0] != 0u;
+		complete_status(opcode, 0u);
+		return 1;
+	case 0x1004: { /* Read Local Extended Features */
+		unsigned page = length >= 1u ? a[0] : 0u;
+
+		r[1] = (unsigned char)page;
+		r[2] = 2u;
+		classic_features(page, r + 3);
+		complete(opcode, r, 11u);
+		return 1;
+	}
+	case 0x080f:  /* Write Default Link Policy Settings */
+	case 0x0c05:  /* Set Event Filter */
+	case 0x0c16:  /* Write Connection Accept Timeout */
+	case 0x0c18:  /* Write Page Timeout */
+	case 0x0c1a:  /* Write Scan Enable: who would hear it */
+	case 0x0c1c:  /* Write Page Scan Activity */
+	case 0x0c1e:  /* Write Inquiry Scan Activity */
+	case 0x0c26:  /* Write Voice Setting */
+	case 0x0c3a:  /* Write Current IAC LAP */
+	case 0x0c43:  /* Write Inquiry Scan Type */
+	case 0x0c45:  /* Write Inquiry Mode */
+	case 0x0c47:  /* Write Page Scan Type */
+	case 0x0c52:  /* Write Extended Inquiry Response */
+	case 0x0c63:  /* Set Event Mask Page 2 */
+		complete_status(opcode, 0u);
+		return 1;
+	default:
+		return 0;
+	}
+}
+
+/* What of the classic half's is over by now, and the milliseconds to the
+ * next, -1 for none. */
+static long long classic_tick(long long now)
+{
+	long long next = -1;
+
+	if (classic.inquiry_ends_ms != 0 && now >= classic.inquiry_ends_ms) {
+		unsigned char none = 0u;
+
+		classic.inquiry_ends_ms = 0;
+		event(0x01, &none, 1u);  /* Inquiry Complete */
+	}
+	if (classic.page_ends_ms != 0 && now >= classic.page_ends_ms) {
+		unsigned char e[255] = { 0x04 };  /* Page Timeout */
+
+		classic.page_ends_ms = 0;
+		if (classic.for_its_name) {
+			memcpy(e + 1, classic.paged, 6u);
+			event(0x07, e, sizeof e);  /* Remote Name Request Complete */
+		} else {
+			memcpy(e + 3, classic.paged, 6u);
+			e[9] = 0x01;
+			event(0x03, e, 11u);  /* Connection Complete */
+		}
+	}
+	if (classic.inquiry_ends_ms != 0)
+		next = classic.inquiry_ends_ms - now;
+	if (classic.page_ends_ms != 0 && (next < 0 || classic.page_ends_ms - now < next))
+		next = classic.page_ends_ms - now;
+	return next;
+}
+
 static void command(const unsigned char *p, size_t n)
 {
 	unsigned             opcode;
@@ -831,6 +1053,7 @@ static void command(const unsigned char *p, size_t n)
 			links[i].used = 0;
 		accept_count = 0u;
 		held_count = 0u;
+		memset(&classic, 0, sizeof classic);
 		complete_status(opcode, 0u);
 		break;
 	case 0x0c01:  /* Set Event Mask */
@@ -847,15 +1070,19 @@ static void command(const unsigned char *p, size_t n)
 		break;
 	case 0x1002:  /* Read Local Supported Commands */
 		supported_commands(r + 1);
+		if (phone)
+			classic_commands(r + 1);
 		complete(opcode, r, 65u);
 		break;
 	case 0x1003:  /* Read Local Supported Features: LE, no BR/EDR */
 		r[5] = 0x60;
+		if (phone)
+			classic_features(0u, r + 1);
 		complete(opcode, r, 9u);
 		break;
 	case 0x1005:  /* Read Buffer Size */
-		put16(r + 1, LE_MTU);
-		r[3] = 0u;
+		put16(r + 1, phone ? 1021u : LE_MTU);
+		r[3] = phone ? 64u : 0u;
 		put16(r + 4, LE_PACKETS);
 		complete(opcode, r, 8u);
 		break;
@@ -1106,6 +1333,8 @@ static void command(const unsigned char *p, size_t n)
 		break;
 	}
 	default:
+		if (phone && classic_command(opcode, a, length))
+			break;
 		snprintf(text, sizeof text, "opcode 0x%04x, %u bytes", opcode, length);
 		say("a command not known, answered so", text);
 		complete_status(opcode, 0x01);
@@ -1203,6 +1432,12 @@ int hull_ble_tick(void)
 		if (next < 0 || l->keepalive_ms - now < next)
 			next = l->keepalive_ms - now;
 	}
+	if (phone) {
+		long long after = classic_tick(now);
+
+		if (after >= 0 && (next < 0 || after < next))
+			next = after;
+	}
 	return next < 0 ? -1 : (int)(next < 1 ? 1 : next);
 }
 
@@ -1226,6 +1461,21 @@ static int shut(void)
 		close(nic_fd);
 	host_fd = nic_fd = -1;
 	return -1;
+}
+
+void hull_ble_open_at(int host, int nic, const unsigned char mac[6])
+{
+	unsigned char shown[6];
+
+	memcpy(nic_address, mac, 6u);
+	hull_ble_address(nic_address, shown);
+	for (int i = 0; i < 6; i++)
+		public_address[i] = shown[5 - i];
+	host_fd = host;
+	nic_fd = nic;
+	phone = 1;
+	(void)fcntl(host_fd, F_SETFL, fcntl(host_fd, F_GETFL) | O_NONBLOCK);
+	srand((unsigned)now_ms() ^ (unsigned)nic_address[5] << 8);
 }
 
 int hull_ble_open(const char *nic, char *why, size_t cap)

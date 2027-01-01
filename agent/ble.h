@@ -22,6 +22,14 @@
  */
 int hull_ble_open(const char *nic, char *why, size_t cap);
 
+/*
+ * A controller for a host that is not this kernel: an emulated phone's
+ * (engine/phone_radio.c), whose packets come one to a read of `host`, and
+ * whose air's frames one to a read of `nic`, both sockets that keep
+ * messages whole. Its public address is from `mac`.
+ */
+void hull_ble_open_at(int host, int nic, const unsigned char mac[6]);
+
 /* The two descriptors to poll for reading, -1 where none is open. */
 int hull_ble_host_fd(void);
 int hull_ble_nic_fd(void);
