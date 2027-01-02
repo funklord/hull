@@ -36,6 +36,10 @@ hull (0.90-076) unstable; urgency=medium
     the chip's access filters, as on the chip.
   * Boards: under (icount N) one that waits by polling costs the host a
     fifth to two fifths less.
+  * Phones: one of Android 10 is seen to be on its network. Its first run
+    with (start warm) never came up, and the command of any other waited
+    five minutes. Its mobile data is barred and slowed, and it hears
+    (microphone FILE). One of Android 13 to 15 has its hotspot.
   * A vm's server that ends once it has answered is heard whole: of an
     answer past 64 kB its client got a part, and at times nothing of a
     short one. A chroot machine's under NAT too, where on a busy host its

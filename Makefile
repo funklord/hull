@@ -1200,7 +1200,7 @@ define phone_dex
 	@mkdir -p '$(@D)' '$@.classes'
 	@rm -f '$@.classes'/*.class '$@.classes/classes.dex'
 	$(PHONE_JAVAC) -nowarn -Xlint:-options -Xlint:-deprecation -d '$@.classes' -cp '$(PHONE_PLATFORM)' '$<'
-	$(PHONE_D8) --min-api 31 --lib '$(PHONE_PLATFORM)' --output '$@.classes' '$@.classes'/*.class
+	$(PHONE_D8) --min-api 29 --lib '$(PHONE_PLATFORM)' --output '$@.classes' '$@.classes'/*.class
 	mv '$@.classes/classes.dex' '$@'
 	@rm -f '$@.classes'/*.class && rmdir '$@.classes'
 endef

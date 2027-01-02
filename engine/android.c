@@ -122,6 +122,7 @@ struct hull_machine {
 	int             stopping;
 	int             paused;
 	int             booted;          /* Android said sys.boot_completed */
+	int             saving;          /* a phone is booted to start warm from, not for this run's use */
 	int             direct;          /* (mutable direct): its data kept in `state` */
 	char            address[64];     /* the machine's, section 8.1 */
 	char            screen_link[4300]; /* hull/phone/ADDRESS, linked to the frame, or "" */
@@ -2102,8 +2103,11 @@ static int start_microphone(hull_machine *m)
 		return -1;
 	if ((pid = fork()) == 0) {
 		int         null = open("/dev/null", O_RDWR);
+		/* Android 10 gives the shell no say in where sound goes
+		 * (MODIFY_AUDIO_ROUTING), which root has. */
 		char *const argv[] = { "adb", "-s", m->serial, "shell", "-T",
-			"CLASSPATH=" MIC_DEX " exec app_process / phone_mic " MIC_FILE, NULL };
+			"CLASSPATH=" MIC_DEX " exec $([ $(getprop ro.build.version.sdk) -lt 30 ] && echo su 0) "
+			"app_process / phone_mic " MIC_FILE, NULL };
 
 		if (getppid() != parent)
 			_exit(126);
@@ -2331,6 +2335,11 @@ static void relay_log_tail(hull_machine *m, const char *name)
 
 #define NETWORK_LIMIT 300 /* seconds for a booted phone to have a network */
 
+/* What kind a network is in its line of `dumpsys connectivity`, before the
+ * kind's word, for grep: `ni{WIFI CONNECTED ...` since Android 11, and
+ * `ni{[type: WIFI[], ...` before it, its `network{N}` after and not first. */
+#define NETWORK_KIND "ni{\\(\\[type: \\)*"
+
 /* Android says it has booted before its Wi-Fi and its modem are up: 150 s
  * before, on a host at load 90 (measured 2026-12-30), and an app started
  * in between finds no network, which a phone in a hand has by the time it
@@ -2352,7 +2361,7 @@ static int wait_for_network(hull_machine *m)
 		"d=$(dumpsys connectivity); "
 		"n=$(echo \"$d\" | grep -m1 'Active default network: ' | tr -dc 0-9); "
 		"[ -n \"$n\" ] && { [ \"$(settings get global wifi_on)\" = 0 ] || "
-		"echo \"$d\" | grep \"NetworkAgentInfo{network{$n}\" | grep -q 'ni{WIFI'; } && "
+		"echo \"$d\" | grep 'NetworkAgentInfo{' | grep \"network{$n}\" | grep -q '" NETWORK_KIND "WIFI'; } && "
 		"ping -c 1 -W 2 10.0.2.2 > /dev/null 2>&1 && echo $n", NULL };
 	const char *const    *asked = m->cuttlefish || m->wifi_air != NULL ? default_args : joined_args;
 	const struct timespec tick = { 1, 0 };
@@ -2468,7 +2477,12 @@ static void keep_awake(hull_machine *m)
 		host->log(m->core, 2, "the phone's keyguard is still shown a minute after it was dismissed");
 }
 
+/* The modem's interface, `$modem` after: eth0 since Android 11, radio0
+ * before it. */
+#define MODEM "modem=eth0; ip link show radio0 > /dev/null 2>&1 && modem=radio0; "
+
 #define WAS_ON "hull_network_was_on" /* of Android's global settings: a kept phone's, until it is given back */
+#define NOT_SAID "[ \"$(settings get global " WAS_ON ")\" != null ] || " /* by a try before this one */
 #define NO_NETWORK \
 	"[ \"$(su 0 id -u 2> /dev/null)\" = 0 ] && for i in $shut; do for t in iptables ip6tables; do " \
 	"su 0 $t -w -t mangle -I PREROUTING -i $i -j DROP && su 0 $t -w -t mangle -I OUTPUT -o $i -j DROP || exit; " \
@@ -2482,21 +2496,32 @@ static void keep_awake(hull_machine *m)
  * them on again -- Android's own tables left alone, and the console's, in
  * which `emu gsm data home` takes its own rule away. What was on is written
  * first in the phone's settings, which a kept one has at its next run.
- * Android lets go of them some seconds on, which is waited for. 0,
- * or -1 where the phone was not told, which is then not the one asked
- * for. */
+ * Android lets go of them some seconds on, which is waited for. A phone just
+ * up has refused it once (API 36, a host at load 65, 2027-01-02), so it is
+ * asked three times. 0, or -1 where the phone was not told, which is then
+ * not the one asked for. */
 static int no_network(hull_machine *m)
 {
 	const char *const args[] = { "shell",
 		m->wifi_air != NULL ?
-		"settings put global " WAS_ON " d$(settings get global mobile_data); "
-		"svc data disable || exit; shut=eth0; gone='ni{MOBILE'; " NO_NETWORK :
-		"settings put global " WAS_ON " d$(settings get global mobile_data)w$(settings get global wifi_on); "
-		"svc data disable && svc wifi disable || exit; shut=\"eth0 wlan0\"; gone='ni{[MW]'; " NO_NETWORK, NULL };
+		"exec 2>&1; " NOT_SAID "settings put global " WAS_ON " d$(settings get global mobile_data); "
+		"svc data disable || exit; " MODEM "shut=$modem; gone='" NETWORK_KIND "MOBILE'; " NO_NETWORK :
+		"exec 2>&1; " NOT_SAID "settings put global " WAS_ON " d$(settings get global mobile_data)w$(settings get global wifi_on); "
+		"svc data disable && svc wifi disable || exit; " MODEM "shut=\"$modem wlan0\"; gone='" NETWORK_KIND "[MW]'; " NO_NETWORK, NULL };
 
-	if (adb(m, NULL, 0u, args) != 0) {
-		host->log(m->core, 3, "the phone's networks could not be shut off for (network none)");
-		return -1;
+	const struct timespec apart = { 5, 0 };
+	char said[300];
+	char line[500];
+	int  status;
+
+	for (int tries = 1; (status = adb(m, said, sizeof said, args)) != 0; tries++) {
+		said[strcspn(said, "\r\n")] = '\0';
+		snprintf(line, sizeof line, "the phone's networks could not be shut off for (network none), try %d of 3: "
+		         "%s (status %d)", tries, said[0] != '\0' ? said : "it said nothing", status);
+		host->log(m->core, tries < 3 ? 2 : 3, line);
+		if (tries == 3)
+			return -1;
+		nanosleep(&apart, NULL);
 	}
 	host->log(m->core, 6, m->wifi_air != NULL ? "the phone's mobile data is off, for (network none)" :
 	                                            "the phone's Wi-Fi and mobile data are off, for (network none)");
@@ -2805,6 +2830,13 @@ static int warm_stopping(hull_machine *m)
 	return stopping;
 }
 
+static void set_saving(hull_machine *m, int saving)
+{
+	pthread_mutex_lock(&m->lock);
+	m->saving = saving;
+	pthread_mutex_unlock(&m->lock);
+}
+
 /* The part of its processors' time a phone spent idle in five seconds, per
  * cent; -1 where it does not say. */
 static int phone_idle(const hull_machine *m)
@@ -2989,7 +3021,10 @@ static int start_warm(hull_machine *m)
 			host->log(m->core, 6, "no phone like this one is saved yet: one is booted, saved and ended "
 			          "first, which later runs begin from");
 			remove_old_kept(m);
-			if ((why = make_kept(m, key)) != NULL) {
+			set_saving(m, 1);
+			why = make_kept(m, key);
+			set_saving(m, 0);
+			if (why != NULL) {
 				end_emulator(m);
 				if (!warm_stopping(m)) {
 					snprintf(line, sizeof line, "a phone to start warm from could not be saved: %s; "
@@ -4431,12 +4466,16 @@ static const char *hotspot_refused(const hull_machine *m, char *const *words, un
 {
 	size_t name = count > 1u ? strlen(words[1]) : 0u;
 	size_t password = count > 2u ? strlen(words[2]) : 8u;
+	long   api = strtol(m->api, NULL, 10); /* 0 for one without a number yet */
 
 	if (m->device)
 		return "a real phone's hotspot is its owner's: switch it on by hand";
 	if (m->cuttlefish)
 		return "a Cuttlefish phone's Wi-Fi is on no air of hull's, where nobody could join its hotspot: use "
 		       "the Android emulator, (backend android-emulator)";
+	if (api > 0 && api < 31)
+		return "an Android before 12 has no switch for its hotspot that hull can reach: use an image of "
+		       "android:31 or later";
 	if (count < 2u || count > 3u || name < 1u || name > 32u || password < 8u || password > 63u)
 		return "hotspot is `hotspot NAME PASSWORD`, WPA2 with 8 to 63 characters, `hotspot NAME`, open to all, "
 		       "or `hotspot off`; a name has at most 32 bytes";
@@ -4485,17 +4524,17 @@ static const char asleep_script[] = {
  * and no more: the packets cross still, and roaming is not told an app,
  * Android taking a network of the SIM's own name for home. So in the phone,
  * as root, after the console's word: where data is barred nothing crosses
- * eth0, the modem's interface, and where it roams the carrier's own
+ * the modem's interface, and where it roams the carrier's own
  * configuration names the network one to be roamed on. $1 barred or not,
  * $2 roaming or not. */
 static const char data_script[] = {
 	"[ \"$(su 0 id -u 2> /dev/null)\" = 0 ] || { echo \"hull: this image gives no root: Android is told, "
 	"and no more: what is sent still crosses, and roaming is not said\" >&2; exit 0; }; "
-	"su 0 sh -c 'for t in iptables ip6tables; do "
-	"while $t -w -t raw -D PREROUTING -i eth0 -j DROP; do :; done; "
-	"while $t -w -t raw -D OUTPUT -o eth0 -j DROP; do :; done; "
+	"su 0 sh -c '" MODEM "for t in iptables ip6tables; do "
+	"while $t -w -t raw -D PREROUTING -i $modem -j DROP; do :; done; "
+	"while $t -w -t raw -D OUTPUT -o $modem -j DROP; do :; done; "
 	"[ \"$1\" = barred ] || continue; "
-	"$t -w -t raw -I PREROUTING -i eth0 -j DROP; $t -w -t raw -I OUTPUT -o eth0 -j DROP; "
+	"$t -w -t raw -I PREROUTING -i $modem -j DROP; $t -w -t raw -I OUTPUT -o $modem -j DROP; "
 	"done > /dev/null 2>&1; "
 	"key=gsm_roaming_networks_string_array; "
 	"net=$(getprop gsm.operator.numeric); net=${net%%,*}; "
@@ -4515,15 +4554,19 @@ static const char data_script[] = {
 static const char slow_script[] = {
 	"[ \"$(su 0 id -u 2> /dev/null)\" = 0 ] || { echo \"hull: this image gives no root, which the network's "
 	"speed and delay are put in force by: they are only noted\" >&2; exit 0; }; "
-	"su 0 sh -c 'down=$1 up=$2 least=$3 most=$4; "
-	"for i in eth0 wlan0; do tc filter del dev $i ingress prio 9; tc qdisc del dev $i root; done 2> /dev/null; "
+	"su 0 sh -c 'down=$1 up=$2 least=$3 most=$4; " MODEM
+	"for i in $modem wlan0; do tc filter del dev $i ingress prio 9; tc qdisc del dev $i root; done 2> /dev/null; "
 	"ip link del hull-down 2> /dev/null; "
 	"[ $((down + up + most)) -gt 0 ] || exit 0; "
 	"[ $up -gt 0 ] || up=10000000000; "
 	"set -e; "
-	"if [ $down -gt 0 ]; then ip link add hull-down type ifb; ip link set hull-down up; "
+	/* An Android 10's kernel has no such interface. */
+	"if [ $down -gt 0 ] && ! ip link add hull-down type ifb 2> /dev/null; then down=0; "
+	"echo \"hull: the kernel of this phone has nothing to slow what it receives by: what it sends alone is slowed\" "
+	">&2; fi; "
+	"if [ $down -gt 0 ]; then ip link set hull-down up; "
 	"tc qdisc add dev hull-down root netem rate ${down}bit limit 200; fi; "
-	"for i in eth0 wlan0; do "
+	"for i in $modem wlan0; do "
 	"tc qdisc add dev $i root netem limit 200 delay $(((least + most) / 2))ms $(((most - least) / 2))ms rate ${up}bit; "
 	"[ $down -gt 0 ] || continue; "
 	"tc qdisc add dev $i clsact 2> /dev/null || true; "
@@ -4617,6 +4660,7 @@ static hull_status android_exec(hull_core *core, hull_machine *m, hull_buf spec,
 	char           *agent = NULL;    /* hull-agent, for `asleep` */
 	char           *hotspot = NULL;  /* hull-phone-hotspot.dex */
 	int             booted;
+	int             saving;
 	int             cols = 0;
 	int             rows = 0;
 	int             master = -1;
@@ -4639,12 +4683,14 @@ static hull_status android_exec(hull_core *core, hull_machine *m, hull_buf spec,
 	}
 	pthread_mutex_lock(&m->lock);
 	booted = m->booted && !m->done;
+	saving = m->saving;
 	pthread_mutex_unlock(&m->lock);
 	if (count == 0u || !booted) {
 		for (unsigned i = 0u; i < count; i++)
 			free(words[i]);
 		return count == 0u ? fail(error, HULL_ERR_UNSUPPORTED, "nothing was given to run") :
-		       fail(error, HULL_ERR_BUSY, "the phone has not finished booting");
+		       fail(error, HULL_ERR_BUSY, saving ? "the phone that runs like this one start warm from is "
+		                                           "booted and saved first" : "the phone has not finished booting");
 	}
 	if (strcmp(words[0], "widget") == 0 && m->device) {
 		for (unsigned i = 0u; i < count; i++)
@@ -4784,8 +4830,13 @@ static hull_status android_exec(hull_core *core, hull_machine *m, hull_buf spec,
 		line[0] = '\0';
 		if (widget != NULL)
 			at += (size_t)snprintf(line, 65536u, "set --");
+		/* Android 13 to 15 refuse it to the shell, whose package holds
+		 * the permission all the same, and not to root. */
 		if (hotspot != NULL)
-			at += (size_t)snprintf(line, 65536u, "CLASSPATH=" HOTSPOT " exec app_process / phone_hotspot%s",
+			at += (size_t)snprintf(line, 65536u, "CLASSPATH=" HOTSPOT " exec "
+			                       "$([ $(getprop ro.build.version.sdk) -lt 36 ] && "
+			                       "[ \"$(su 0 id -u 2> /dev/null)\" = 0 ] && echo su 0) "
+			                       "app_process / phone_hotspot%s",
 			                       count == 2u && strcmp(words[1], "off") == 0 ? "" : " on");
 		for (unsigned i = widget != NULL || hotspot != NULL ? 1u : 0u; i < count; i++) {
 			if (at > 0u && at + 1u < 65536u)

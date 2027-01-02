@@ -28,6 +28,7 @@ import android.media.AudioRecordingConfiguration;
 import android.media.AudioTrack;
 import android.os.Handler;
 import android.os.HandlerThread;
+import android.os.Build;
 import android.os.Looper;
 import android.os.Process;
 import java.io.IOException;
@@ -165,7 +166,14 @@ public class phone_mic {
 		Class<?> policy_class = Class.forName("android.media.audiopolicy.AudioPolicy$Builder");
 
 		Object rule = rule_class.getConstructor().newInstance();
-		rule_class.getMethod("setTargetMixRole", int.class).invoke(rule, MIX_ROLE_INJECTOR);
+		/* Android 10 has no such method, and takes the role from the rules:
+		 * a capture preset is a recorder's. */
+		try {
+			rule_class.getMethod("setTargetMixRole", int.class).invoke(rule, MIX_ROLE_INJECTOR);
+		} catch (NoSuchMethodException e) {
+			if (Build.VERSION.SDK_INT >= 30)
+				throw e;
+		}
 		for (int preset : PRESETS) {
 			AudioAttributes.Builder a = new AudioAttributes.Builder();
 			method(a.getClass(), "setInternalCapturePreset").invoke(a, preset);
@@ -173,11 +181,16 @@ public class phone_mic {
 			          .invoke(rule, a.build(), RULE_MATCH_ATTRIBUTE_CAPTURE_PRESET);
 		}
 		Object rules = build(rule);
+		/* To Android 10 the mix's format is the track's that plays into it,
+		 * to a later one the recorder's. */
+		boolean played = Build.VERSION.SDK_INT < 30;
+		int mono = played ? AudioFormat.CHANNEL_OUT_MONO : AudioFormat.CHANNEL_IN_MONO;
+		int stereo = played ? AudioFormat.CHANNEL_OUT_STEREO : AudioFormat.CHANNEL_IN_STEREO;
 		Object mix = mix_class.getConstructor(rules.getClass()).newInstance(rules);
 		mix_class.getMethod("setFormat", AudioFormat.class).invoke(mix, new AudioFormat.Builder()
 		        .setEncoding(AudioFormat.ENCODING_PCM_16BIT)
 		        .setSampleRate(heard.rate)
-		        .setChannelMask(heard.channels == 2 ? AudioFormat.CHANNEL_IN_STEREO : AudioFormat.CHANNEL_IN_MONO)
+		        .setChannelMask(heard.channels == 2 ? stereo : mono)
 		        .build());
 		mix_class.getMethod("setRouteFlags", int.class).invoke(mix, ROUTE_FLAG_LOOP_BACK);
 		Object mixed = build(mix);

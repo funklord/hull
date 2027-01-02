@@ -921,6 +921,33 @@ says "a saved phone cut short is not what the run gets" "$out" 'exit 7 ran'
 cases=$((cases + 1))
 [ -z "$(find "$root/cache/hull" -name ready ! -newer "$root/cut")" ] ||
 	fail "a saved phone cut short is kept for the next run" "$out"
+# And of an Android before 11, where one is fetched: it writes what networks
+# it has another way, and was waited for until the run gave up.
+for old in "$sdk" "$HOME/.cache/hull/android-sdk"; do
+	set -- "$old"/system-images/android-2[0-9]/google_apis/x86_64
+	[ -x "$old/emulator/emulator" ] && [ -d "$1" ] || continue
+	old_source=android:$(basename "$(dirname "$(dirname "$1")")" | sed 's/^android-//')/google_apis/x86_64
+	ANDROID_SDK_ROOT=$old
+	XDG_RUNTIME_DIR=$root/run-old
+	mkdir -m 700 "$XDG_RUNTIME_DIR"
+	sed -i "s,$source,$old_source," "$root/warm.conf"
+	warm old
+	out=$(cat "$root/warm-old.out")
+	says "a warm phone of $old_source has a network" "$out" ' 0% packet loss'
+	says "and is not waited for in vain" "$out" 'exit 7 ran'
+	cases=$((cases + 1))
+	! printf '%s\n' "$out" | grep -q 'has no network after' || fail "its network is not seen" "$out"
+	if [ -n "$probe" ]; then
+		rm -f "$root"/probe/mic?.pcm
+		sed -e "s,$source,$old_source," -e 's/ (camera "[^"]*")//' -e 's/ 2 3 4; do/; do/' \
+			-e 's/; app_process . phone_probe camera [a-z]* 5//g' "$root/senses.conf" > "$root/old-heard.conf"
+		timeout 1200 "$hull" run -f old-heard.conf > "$root/old-heard.out" 2>&1
+		says "an app in a phone of $old_source hears the file" \
+			"$(sed -n 's/^record .* peak 1[1-4][0-9][0-9][0-9] .*/it is loud/p' "$root/old-heard.out"; cat "$root/old-heard.out")" 'it is loud'
+	fi
+	break
+done
+ANDROID_SDK_ROOT=$sdk
 chmod -R u+w "$root/cache"
 rm -rf "$root/cache"
 XDG_RUNTIME_DIR=$runtime
