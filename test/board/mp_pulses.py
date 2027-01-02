@@ -123,5 +123,22 @@ do([f"m[{rmt + conf + 4}] = {on[0]}", "e = []", "q.irq(lambda _: e.append(time.t
 said = say("pulses", str(pin + 1), "send", "0:20000000 1:30000000 0:10000000")
 said += do(["time.sleep_ms(200); q.irq(None); r = [time.ticks_diff(a, e[0]) // 1000 for a in e]"])
 print("edges", "right" if re.fullmatch(r"\[0, (19|2\d), (49|5\d), (59|6\d)\]", said) else said)
+
+# And a clock that goes on until it is stopped, its high time by the program.
+do([f"import machine; c = Pin({pin + 1}, Pin.IN); r = 1"])
+said = say("pulses", str(pin + 1), "clock", "50", "25")
+said += do([f"r = sorted(machine.time_pulse_us(c, 1, 100000) for _ in range(5))[2]"])
+stopped = say("pulses", str(pin + 1), "clock", "off") + do(["time.sleep_ms(50); r = machine.time_pulse_us(c, 1, 100000)"])
+print("clock", "right" if re.fullmatch(r"\d+", said) and 4700 <= int(said) <= 5500 and stopped in ("-1", "-2") else
+      (said, stopped))
+
+# An ESP32's converter to a voltage, and its cosine, by SENS's registers.
+if chip == "esp32":
+	before = say("dac")
+	do(["d = machine.DAC(Pin(25)); r = d.write(200)"])
+	level = say("dac"), say("dac", "25")
+	do(["m[0x3ff48898] = 1 << 16 | 8; m[0x3ff4889c] = 1 << 24 | 1 << 16 | 0xf0; r = 1"])
+	print("dac", "right" if (before, *level, say("dac", "25")) ==
+	      ("25=off 26=off", "25=200 26=off", "25=200", "25=cosine 976.6/2-16") else (before, *level, say("dac")))
 console.terminate()
 console.wait()

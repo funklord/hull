@@ -176,7 +176,16 @@ them has:
   sent, level by level in nanoseconds with its carrier, as it says of the
   colours an STM32L475 sends by its SPI, `pulses PB15`. And `hull exec ID2 --
   pulses 5 send "$(hull exec ID -- pulses 4)"` points the one's remote
-  control at the other, as an infrared receiver there would hear it.
+  control at the other, as an infrared receiver there would hear it. An
+  ESP32's, an STM32F100's and an STM32L475's converters to a voltage are
+  read by `dac`.
+- **What comes in on them.** On an ESP32, an Arduino, a Blue Pill or an
+  STM32L475, `hull exec ID -- pin 9 0` presses a button (an Arduino's pins by
+  the numbers on the board, an STM32's as `PA0`), `adc A0 1100mV` sets an
+  analog input, and `pulses 8 clock 1000 25` puts 1 kHz there, a quarter of
+  it high, until `clock off`: a fan's tachometer or a flow meter for the
+  firmware to measure. `i2c 0x42 w04 r2` is a master on the I2C bus, where
+  the board is the device at 0x42.
 - **What a knob, a platter and a coil are at.** `(i2c (device (type as5600)))`,
   `ldc1614` and, on an STM32L475, `(spi (device (type as5047p) (bus spi1)
   (select PA2)))` put a control's sensors on the board, and `hull exec ID --

@@ -56,6 +56,12 @@ sends_pulses() {
 	printf '%s\n' "$sent" | grep -qx 'pulls right' || fail "$4's pins do not rest where they are pulled" "$sent"
 	printf '%s\n' "$sent" | grep -qx 'heard right' || fail "$4's RMT does not hear what its pin is sent" "$sent"
 	printf '%s\n' "$sent" | grep -qx 'edges right' || fail "$4's pin does not interrupt at each edge it is sent" "$sent"
+	cases=$((cases + 1))
+	printf '%s\n' "$sent" | grep -qx 'clock right' || fail "$4's pin does not get a clock, or not until it is stopped" "$sent"
+	if [ "$2" = esp32 ]; then
+		cases=$((cases + 1))
+		printf '%s\n' "$sent" | grep -qx 'dac right' || fail "$4's DAC is not read at the level it was given" "$sent"
+	fi
 }
 
 # A chip's I2S by mp_sound.py, and what else it tells of itself: machine, chip,
@@ -427,6 +433,141 @@ $* -> $(XDG_RUNTIME_DIR=$root/run-lora timeout 30 "$hull" exec pill -- "$@" < /d
 		printf '%s\n' "$said" | grep -q "^$line" || { fail "a Blue Pill's \`pin', \`adc' and \`can': no \`$line'" "$said"; break; }
 	done
 	printf '%s\n' "$heard" | grep -q '121#DEADBEEF' || fail "a Blue Pill's answer on its CAN bus" "$heard"
+}
+
+# stm32_io MACHINE CHIP PIN: an STM32's timers capturing and counting what is
+# played to its pins, TIM3's on PIN, its I2C1 as the device 0x42 of a master
+# here, and its DAC, whose level that master sets (test/board/io_stm32.c).
+stm32_io() {
+	cp "${FLASH_FW:?}/io_$2.elf" "$root/io-$2.fw"
+	printf '(machine (source "image:./io-%s.fw") (backend pc) (hostname "io%s") (tuning (pc (machine %s) (icount 5))))\n' "$2" "$2" "$1" > "$root/io-$2.conf"
+	(cd "$root" && XDG_RUNTIME_DIR=$root/run-lora HULL_ESP_LORA_QEMU=$LORA_QEMU \
+		exec timeout -k 2 200 "$hull" run -f "$root/io-$2.conf" > "$root/io-$2.out" 2>&1) &
+	runner=$!
+	io_host=io$2 io_out=$root/io-$2.out said= lacks=
+	io_asks() {
+		said="$said
+$* -> $(XDG_RUNTIME_DIR=$root/run-lora timeout 30 "$hull" exec "$io_host" -- "$@" < /dev/null 2>&1)"
+	}
+	io_tells() {
+		tries=0
+		until tr -d '\r' < "$io_out" | grep -aqx "$1"; do
+			tries=$((tries + 1))
+			if [ "$tries" -ge 120 ]; then
+				lacks="$lacks no \`$1';"
+				return 1
+			fi
+			sleep 0.25
+		done
+	}
+	io_tells 'off 00000000' && io_tells 'held 00000000' && io_tells 'ready 00000000'
+	io_asks dac
+	io_asks pulses "$3" clock 1000 25
+	io_tells 'period 000003e8'
+	io_tells 'high 000000fa'
+	io_asks pulses "$3" clock 20000 40
+	io_tells 'period 00000032'
+	io_tells 'high 00000014'
+	io_asks pulses "$3" clock off
+	io_asks i2c 0x42 w03 r4
+	io_asks i2c 0x42 w0501aa
+	io_asks i2c 0x42 w04 r4
+	io_asks pulses PA0 send 0:50000 1:50000 0:50000 1:50000 0:50000 1:50000 0:50000
+	sleep 0.5
+	io_asks i2c 0x42 w0e0123
+	io_tells 'asked 00000002'
+	io_tells 'counted 00000003'
+	io_asks dac PA4
+	io_asks i2c 0x43 r1
+	io_asks dac PA6
+	XDG_RUNTIME_DIR=$root/run-lora timeout 30 "$hull" stop "$io_host" > /dev/null 2>&1
+	wait "$runner"
+	cases=$((cases + 2))
+	[ -z "$lacks" ] || fail "the $1's captures, its I2C as a device and its DAC:$lacks" "$(cat "$io_out")"
+	for line in 'dac -> PA4=2048 PA5=1024' "pulses $3 clock 1000 25 -> " 'i2c 0x42 w03 r4 -> a3a4a5a6' \
+		'i2c 0x42 w0501aa -> ' 'i2c 0x42 w04 r4 -> a401aaa7' 'dac PA4 -> PA4=291' \
+		'i2c 0x43 r1 -> hull: no device answers at that address' 'dac PA6 -> hull: `dac'; do
+		case $said in
+		*"
+$line"*) ;;
+		*)
+			fail "what the $1's pins, I2C and DAC are told and say: no \`$line'" "$said"
+			break
+			;;
+		esac
+	done
+}
+
+# uno_io ELF: an Uno's I2C as a master and as a device, its converter, and
+# its pins played to from here (test/board/io_avr.c): a memory written and
+# read back, an input's level in mV, a pin change and INT1 that wake it, T0
+# counting a clock, and ICP1's period and width of one.
+uno_io() {
+	cp "$1" "$root/uno-io.fw"
+	printf '(machine (source "image:./uno-io.fw") (backend pc) (hostname "unoio") (tuning (pc (machine arduino-uno) (icount 6) (i2c (device (type at24c256)) (device (type sht31))))))\n' > "$root/uno-io.conf"
+	(cd "$root" && XDG_RUNTIME_DIR=$root/run-lora HULL_ESP_LORA_QEMU=$LORA_QEMU \
+		exec timeout -k 2 200 "$hull" run -f "$root/uno-io.conf" > "$root/uno-io.out" 2>&1) &
+	runner=$!
+	# asks WORDS: the command's answer, kept in $said.
+	asks() {
+		said="$said
+$* -> $(XDG_RUNTIME_DIR=$root/run-lora timeout 30 "$hull" exec unoio -- "$@" < /dev/null 2>&1)"
+	}
+	# tells PATTERN: a whole line of the firmware's, within half a minute.
+	tells() {
+		tries=0
+		until tr -d '\r' < "$root/uno-io.out" | grep -Eaqx "$1"; do
+			tries=$((tries + 1))
+			if [ "$tries" -ge 120 ]; then
+				lacks="$lacks no \`$1';"
+				return 1
+			fi
+			sleep 0.25
+		done
+	}
+	said= lacks=
+	tells 'memory 18 cafe' && tells 'nobody 20' && tells 'bandgap 225' && tells ready
+	asks pin 9
+	asks pin 9 0
+	tells 'pb1 1'
+	asks pin PB1
+	asks pin 9 off
+	asks adc A0 2500mV
+	asks pulses 4 send 0:50000 1:50000 0:50000 1:50000 0:50000 1:50000 0:50000
+	sleep 0.5
+	asks pin 3 0
+	tells 'int1 1 counted 3 a0 512'
+	asks pulses 8 clock 1000 25
+	tells 'period 1000 high 250'
+	asks pulses 8 clock 200
+	tells 'period 5000 high 2500'
+	asks pulses 8 clock off
+	asks i2c 0x42 w03 r4
+	asks i2c 0x42 w0501aa
+	asks i2c 0x42 w04 r4
+	tells 'asked 2'
+	asks i2c 0x43 r1
+	asks i2c sht31
+	asks pin 20
+	asks pin 13 1
+	asks adc A6 1
+	XDG_RUNTIME_DIR=$root/run-lora timeout 30 "$hull" stop unoio > /dev/null 2>&1
+	wait "$runner"
+	cases=$((cases + 2))
+	[ -z "$lacks" ] || fail "an Uno's I2C, converter, interrupts and capture:$lacks" "$(cat "$root/uno-io.out")"
+	for line in 'pin 9 -> PB1=1' 'pin 9 0 -> ' 'pin PB1 -> PB1=0' 'pin 9 off -> ' 'adc A0 2500mV -> ' \
+		'pin 3 0 -> ' 'i2c 0x42 w03 r4 -> a3a4a5a6' 'i2c 0x42 w0501aa -> ' 'i2c 0x42 w04 r4 -> a401aaa7' \
+		'i2c 0x43 r1 -> hull: no device answers at that address' 'i2c sht31 -> temperature 21.00 C' \
+		'pin 20 -> hull: `pin PIN 0' 'pin 13 1 -> ' 'adc A6 1 -> hull: `adc A0 LEVEL'; do
+		case $said in
+		*"
+$line"*) ;;
+		*)
+			fail "what an Uno's pins, converter and I2C are told and say: no \`$line'" "$said"
+			break
+			;;
+		esac
+	done
 }
 
 # strict_card: an SD card on a Blue Pill's SPI1, spoken to as a careful driver
@@ -3231,7 +3372,8 @@ cases=$((cases + 1))
 out=$(cd "$root" && timeout 30 "$hull" run -f "$root/net.conf" 2>&1)
 printf '%s\n' "$out" | grep -q "serial port is its one way in" ||
 	fail "a board with a network was not refused" "$out"
-for parts in 'arduino-uno) (i2c (device (type sht31))|is of a board with an ESP32' \
+for parts in 'mps2-an385) (i2c (device (type sht31))|is of a board with an ESP32' \
+	'arduino-uno) (i2c (device (type sht31) (bus "i2c1"))|an Arduino has one I2C bus' \
 	'esp32c6) (i2c (device (type sht31)) (device (type sht31) (name two))|two parts on one I2C bus have one address' \
 	'esp32c6) (i2c (device (type sht31)) (device (type sht31) (address "0x45"))|two parts on the I2C bus have one name' \
 	'esp32c6) (i2c (device (type sht31) (bus "i2c1"))|a C3 or C6 has one I2C controller' \
@@ -3348,6 +3490,11 @@ if [ -n "${CAN_AVR:-}" ] && [ -n "${FLASH_FW:-}" ] && [ -x "$(dirname "${LORA_QE
 			fail "CAN: ${line%%: *}" "${line#*: }"
 		done < "$root/can.wrong"
 	fi
+fi
+
+if [ -n "${IO_AVR:-}" ] && [ -x "$(dirname "${LORA_QEMU:-/none/none}")/qemu-system-avr" ]; then
+	mkdir -p "$root/run-lora" && chmod 700 "$root/run-lora"
+	uno_io "$IO_AVR"
 fi
 
 # A thermometer on a pin of an Arduino's and of an STM32L475's, read by the
@@ -3694,6 +3841,8 @@ if [ -n "${FLASH_FW:-}" ] && [ -x "$(dirname "${LORA_QEMU:-/none/none}")/qemu-sy
 	timers stm32vldiscovery f1 2
 	timers b-l475e-iot01a l4 0
 	f1_i2c
+	stm32_io stm32vldiscovery f1 PA6
+	stm32_io b-l475e-iot01a l4 PB4
 	blue_pill
 	strict_card
 	l4_bus

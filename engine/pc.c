@@ -2557,6 +2557,69 @@ static int supply_of(const hull_sexpr_doc *doc, const hull_sexpr_form *pc, char 
 	return fine;
 }
 
+/* A pin of an Arduino's by the board's number, 0 to 19 or A0 to A5 on an Uno,
+ * 0 to 69 or A0 to A15 on a Mega, as the chip has it, "PB5". */
+static int arduino_pin(const board *b, const char *word, char out[4])
+{
+	/* A letter and a digit a pin, in the numbers' order, as the boards'
+	 * schematics have them. */
+	static const char uno[] = "D0D1D2D3D4D5D6D7B0B1B2B3B4B5C0C1C2C3C4C5";
+	static const char mega[] = "E0E1E4E5G5E3H3H4H5H6B4B5B6B7J1J0H1H0D3D2D1D0A0A1A2A3A4A5A6A7C7C6C5C4C3C2C1C0D7G2G1G0"
+	                           "L7L6L5L4L3L2L1L0B3B2B1B0F0F1F2F3F4F5F6F7K0K1K2K3K4K5K6K7";
+	const int         large = strncmp(b->name, "arduino-mega", 12u) == 0;
+	const char       *pins = large ? mega : uno;
+	const int         analog = word[0] == 'A' || word[0] == 'a';
+	char             *end = NULL;
+	unsigned long     n;
+
+	if (!isdigit((unsigned char)word[analog ? 1 : 0]))
+		return 0;
+	n = strtoul(word + analog, &end, 10);
+	if (*end != '\0' || n > 99u || (analog && n > (large ? 15u : 5u)))
+		return 0;
+	n += !analog ? 0u : large ? 54u : 14u;
+	if (2u * n >= strlen(pins))
+		return 0;
+	snprintf(out, 4u, "P%c%c", pins[2u * n], pins[2u * n + 1u]);
+	return 1;
+}
+
+/* The pin a command names, as the emulator has it: a number on an ESP, PXN on
+ * an STM32 or an Arduino, and an Arduino's own numbers as well. NULL, or what
+ * the name should have been. */
+static const char *board_pin(const board *b, const char *word, char out[8])
+{
+	char         *end = NULL;
+	unsigned long n;
+	const size_t  length = word != NULL ? strlen(word) : 0u;
+	const int     port = length >= 3u && length <= 4u && toupper((unsigned char)word[0]) == 'P' &&
+	                     isalpha((unsigned char)word[1]) && isdigit((unsigned char)word[2]);
+
+	if (is_arduino(b) && length > 0u && !port && arduino_pin(b, word, out))
+		return NULL;
+	if (is_arduino(b) || is_stm32_flash(b)) {
+		n = port ? strtoul(word + 2, &end, 10) : 99u;
+		if (!port || *end != '\0' || n > (is_arduino(b) ? 7u : 15u) ||
+		    (is_stm32_flash(b) && toupper((unsigned char)word[1]) > (is_stm32f1(b) ? 'E' : 'H')))
+			return is_arduino(b) ? "the board's number, 13 or A0, or a port's, PB5" : is_stm32f1(b) ?
+			       "PXN, X a port A to E, N 0 to 15" : "PXN, X a port A to H, N 0 to 15";
+		snprintf(out, 8u, "P%c%lu", toupper((unsigned char)word[1]), n);
+		return NULL;
+	}
+	n = length > 0u && isdigit((unsigned char)word[0]) ? strtoul(word, &end, 10) : 99u;
+	if (end == NULL || *end != '\0' || n > 48u)
+		return "N, the chip's number for it";
+	snprintf(out, 8u, "%lu", n);
+	return NULL;
+}
+
+/* The object in the emulator that the chip's pins, ADC and I2C are asked
+ * through, where it is one. */
+static const char *chip_path(const board *b)
+{
+	return is_arduino(b) ? "/machine/mcu" : "/machine/soc";
+}
+
 /* Whether a power cut within a flash operation can be had of the board. */
 static int flash_cuts(const board *b)
 {
@@ -2583,9 +2646,9 @@ static const char *read_i2c(hull_machine *m, const hull_sexpr_doc *doc, const hu
 
 	if (!hull_access_find(doc, pc, "i2c", &entry))
 		return NULL;
-	if (!esp_wifi_chip(b) && !is_stm32f1(b) && !is_stm32l4(b))
+	if (!esp_wifi_chip(b) && !is_stm32f1(b) && !is_stm32l4(b) && !is_arduino(b))
 		return "(i2c ...) is of a board with an ESP32, C3, C6, S3, ESP8266, STM32F1 (stm32vldiscovery, "
-		       "bluepill) or STM32L475 (b-l475e-iot01a)";
+		       "bluepill) or STM32L475 (b-l475e-iot01a), or an Arduino";
 	hull_sexpr_child(doc, &entry, &item);
 	while (hull_sexpr_next(doc, &item, &item)) {
 		char       *type = hull_access_value(doc, &item, "type");
@@ -2612,7 +2675,7 @@ static const char *read_i2c(hull_machine *m, const hull_sexpr_doc *doc, const hu
 			snprintf(part->bus, sizeof part->bus, "%s", bus != NULL ? bus : is_stm32f1(b) || is_stm32l4(b) ? "i2c1" : "i2c0");
 			/* What the chip has: an STM32F1 I2C1 and I2C2, named as ST
 			 * numbers them, an ESP8266 a bus on its pins 4 and 5 alone, a
-			 * C3 or C6 one controller, and any of the rest two buses on
+			 * C3 or C6 one controller, an Arduino its TWI, and any of the rest two buses on
 			 * pins besides. */
 			if (is_stm32f1(b)) {
 				if (strcmp(part->bus, "i2c1") != 0 && strcmp(part->bus, "i2c2") != 0)
@@ -2623,6 +2686,9 @@ static const char *read_i2c(hull_machine *m, const hull_sexpr_doc *doc, const hu
 					wrong = "an STM32L475's buses are (bus \"i2c1\"), (bus \"i2c2\") and (bus \"i2c3\")";
 				else if (strchr("123", part->bus[3]) == NULL)
 					wrong = "an STM32L475's buses are (bus \"i2c1\"), (bus \"i2c2\") and (bus \"i2c3\")";
+			} else if (is_arduino(b)) {
+				if (strcmp(part->bus, "i2c0") != 0)
+					wrong = "an Arduino has one I2C bus, on its SDA and SCL, an Uno's A4 and A5";
 			} else if (strcmp(part->bus, "i2c2") == 0 || strcmp(part->bus, "i2c3") == 0)
 				wrong = "an ESP's buses are (bus \"i2c0\") and (bus \"i2c1\"), or two pins, (bus \"gpioSDA-SCL\")";
 			else if (strcmp(b->chip, "esp8266") == 0 && strcmp(part->bus, "i2c0") != 0)
@@ -2695,7 +2761,6 @@ static const char *read_onewire(hull_machine *m, const hull_sexpr_doc *doc, cons
 			wrong = "a part's number begins with its family, 28 for a ds18b20, 22 for a ds1822 and 10 for a ds18s20";
 		if (wrong == NULL) {
 			const int           number = pin[0] != 'P';
-			const unsigned long n = strtoul(pin + (number ? 0 : 2), NULL, 10);
 
 			snprintf(part->name, sizeof part->name, "%s", called);
 			snprintf(part->type, sizeof part->type, "%s", type);
@@ -2704,12 +2769,10 @@ static const char *read_onewire(hull_machine *m, const hull_sexpr_doc *doc, cons
 				snprintf(part->address, sizeof part->address, "%s", address);
 			else
 				snprintf(part->address, sizeof part->address, "%s-48554c4c%04x", family, m->onewire_count + 1u);
-			if (is_arduino(b) && number && strncmp(b->name, "arduino-mega", 12u) != 0) {
-				/* D0 to D7, D8 to D13, A0 to A5 as 14 to 19. */
-				if (n > 19u)
-					wrong = "an Arduino's pins are 0 to 19, 14 to 19 its A0 to A5, or a port's as PD2";
-				snprintf(part->pin, sizeof part->pin, "P%c%lu", n < 8u ? 'D' : n < 14u ? 'B' : 'C',
-				         (n < 8u ? n : n < 14u ? n - 8u : n - 14u) % 8u);
+			if (is_arduino(b) && number) {
+				if (!arduino_pin(b, pin, part->pin))
+					wrong = "an Arduino's pins are by the board's numbers, 14 to 19 an Uno's A0 to A5, or a "
+					        "port's as PD2";
 			} else if (!number && esp_wifi_chip(b)) {
 				wrong = "an ESP's pins are by their numbers: (pin 4)";
 			} else if (number && !esp_wifi_chip(b)) {
@@ -4002,8 +4065,8 @@ static void exec_board(const hull_machine *m, const board *b)
 		argv[n++] = "-device";
 		argv[n++] = socket_card;
 	}
-	/* An STM32F1's or L475's parts on its buses. */
-	if ((is_stm32f1(b) || is_stm32l4(b)) && m->i2c_count > 0u) {
+	/* An STM32F1's, an L475's or an Arduino's parts on its buses. */
+	if ((is_stm32f1(b) || is_stm32l4(b) || is_arduino(b)) && m->i2c_count > 0u) {
 		i2c_device(m, parts, sizeof parts);
 		argv[n++] = "-device";
 		argv[n++] = parts;
@@ -7241,6 +7304,77 @@ static hull_status card_command(hull_machine *m, char *const *words, char *said,
 	return HULL_OK;
 }
 
+/* `i2c [BUS] 0xADDRESS w05010203 r4`: a transfer by a master outside the
+ * chip, where the firmware answers as a device (hw/i2c/outside_master.c):
+ * bytes written, in hex, or a count to read, a start again between the two.
+ * The bytes read into `said`, in hex. */
+static hull_status i2c_ask(hull_machine *m, char *const *words, char *said, size_t cap, hull_error *error)
+{
+	const board    *b = board_named(m->machine_type);
+	const int       named = strncmp(words[0], "0x", 2u) != 0;
+	const char     *bus = named ? words[0] : is_arduino(b) ? "i2c0" : "i2c1";
+	char *const    *asks = words + named + 1;
+	char           *end = NULL;
+	unsigned long   address = strtoul(words[named], &end, 16);
+	struct timespec pause = { .tv_sec = 0, .tv_nsec = 2000000 };
+	char            command[1400];
+	const char     *wrong;
+	size_t          at;
+	int             well = *end == '\0' && address <= 0x7fu && asks[0] != NULL;
+
+	if (!is_arduino(b) && !is_stm32_flash(b))
+		return fail(error, HULL_ERR_UNSUPPORTED, "`i2c 0xADDRESS ...` asks a firmware that answers as a device on an I2C "
+		            "bus: an Arduino's or an STM32's");
+	for (unsigned i = 0u; well && asks[i] != NULL; i++) {
+		const size_t digits = strlen(asks[i] + 1);
+
+		well = (asks[i][0] == 'w' && digits > 0u && digits % 2u == 0u && digits <= 512u &&
+		        strspn(asks[i] + 1, "0123456789abcdefABCDEF") == digits) ||
+		       (asks[i][0] == 'r' && digits > 0u && digits <= 3u && strspn(asks[i] + 1, "0123456789") == digits &&
+		        strtoul(asks[i] + 1, NULL, 10) >= 1u && strtoul(asks[i] + 1, NULL, 10) <= 256u);
+	}
+	if (!well || strlen(bus) != 4u || strncmp(bus, "i2c", 3u) != 0)
+		return fail(error, HULL_ERR_RUNTIME, "`i2c [BUS] 0xADDRESS w0501 r4`: the address the firmware answers at, 7 bits, "
+		            "then bytes to write in hex, or how many to read, 256 at most, a start again between");
+	at = (size_t)snprintf(command, sizeof command, "{\"execute\":\"qom-set\",\"arguments\":{\"path\":\"%s\","
+	                      "\"property\":\"i2c-master\",\"value\":\"%s %02lx", chip_path(b), bus, address);
+	for (unsigned i = 0u; asks[i] != NULL && at < sizeof command; i++)
+		at += (size_t)snprintf(command + at, sizeof command - at, " %s", asks[i]);
+	if (at + 8u >= sizeof command)
+		return fail(error, HULL_ERR_RUNTIME, "that is too much for one transfer");
+	snprintf(command + at, sizeof command - at, "\"}}\n");
+	if ((wrong = qmp(m, command)) != NULL)
+		return fail(error, HULL_ERR_RUNTIME, strstr(wrong, "not found") != NULL ?
+		            "a firmware is asked over I2C on hull's newer build of qemu alone: "
+		            "`make esp-qemu-lora install-esp-qemu` in hull's source" : wrong);
+	/* 100 kHz, in the guest's time: half a minute is one that stands still. */
+	for (unsigned tries = 0u; tries < 2000u; tries++) {
+		if (!read_property(m, chip_path(b), "i2c-master", said, cap))
+			return fail(error, HULL_ERR_RUNTIME, "qemu did not say how the transfer went");
+		if (strncmp(said, "ok", 2u) == 0) {
+			const size_t length = strlen(said + 2 + (said[2] == ' '));
+
+			memmove(said, said + 2 + (said[2] == ' '), length + 1u);
+			if (length > 0u)
+				snprintf(said + length, cap - length, "\n");
+			return HULL_OK;
+		}
+		if (strcmp(said, "busy") != 0)
+			break;
+		nanosleep(&pause, NULL);
+		pause.tv_nsec = 15000000;
+	}
+	if (strcmp(said, "nack address") == 0)
+		return fail(error, HULL_ERR_RUNTIME, "no device answers at that address: the firmware did not acknowledge it");
+	if (strcmp(said, "held") == 0)
+		return fail(error, HULL_ERR_RUNTIME, "the firmware held the clock low for a second");
+	if (sscanf(said, "nack %lu", &address) == 1) {
+		snprintf(m->monitor_why, sizeof m->monitor_why, "the firmware did not acknowledge byte %lu", address);
+		return fail(error, HULL_ERR_RUNTIME, m->monitor_why);
+	}
+	return fail(error, HULL_ERR_RUNTIME, "the transfer did not end: does the board run?");
+}
+
 /* `i2c`: the parts, a line each; `i2c NAME`, what one is at, or shows;
  * `i2c NAME WHAT VALUE`, the world a sensor measures changed. */
 static hull_status i2c_command(hull_machine *m, int spi, char *const *words, char *said, size_t cap,
@@ -7272,6 +7406,9 @@ static hull_status i2c_command(hull_machine *m, int spi, char *const *words, cha
 		return fail(error, HULL_ERR_RUNTIME, "`spi` and `spi NAME` say how a board's display is; `hull screenshot ID "
 		            "FILE` writes what it shows");
 	}
+	if (!spi && words[0] != NULL && (strncmp(words[0], "0x", 2u) == 0 ||
+	                                 (words[1] != NULL && strncmp(words[1], "0x", 2u) == 0)))
+		return i2c_ask(m, words, said, cap, error);
 	if (count == 0u)
 		return fail(error, HULL_ERR_UNSUPPORTED, spi ? "this machine has nothing on an SPI bus: (tuning (pc "
 		            "(spi (device (type as5047p) (bus spi1) (select PA4))))) puts a part on a board's" :
@@ -7479,6 +7616,40 @@ static int adc_drive(char *const *words, int millivolts, char *out, size_t cap)
 	       snprintf(out, cap, "%s=%lu", name, low) > 0;
 }
 
+/* `dac` and `dac PIN`: what the DACs put on their pins, `PA4=2048 PA5=off`, of
+ * 4095 on an STM32F100 and an STM32L475 (hw/arm/stm32_dac.c) and, on GPIO25
+ * and 26, of 255 on an ESP32, whose SENS may have its cosine there. */
+static hull_status read_dac(hull_machine *m, char *const *words, char *said, size_t cap, hull_error *error)
+{
+	const board *b = board_named(m->machine_type);
+	const int    esp = b != NULL && b->chip != NULL && strcmp(b->chip, "esp32") == 0;
+	const char  *pin = words[0];
+	char         levels[160];
+	char         name[8] = "";
+	char        *at, *end;
+
+	if (!esp && (!is_stm32_flash(b) || is_stm32f103(b)))
+		return fail(error, HULL_ERR_UNSUPPORTED, "`dac` is an ESP32's, whose pins 25 and 26 have one, or a "
+		            "STM32VLDISCOVERY's or B-L475E-IOT01A's, with PA4 and PA5 (a Blue Pill's chip has none)");
+	if ((pin != NULL && (board_pin(b, pin, name) != NULL || words[1] != NULL ||
+	                     (strcmp(name, esp ? "25" : "PA4") != 0 && strcmp(name, esp ? "26" : "PA5") != 0))))
+		return fail(error, HULL_ERR_RUNTIME, esp ? "`dac`, or `dac 25` or `dac 26`: what an ESP32's DACs put on "
+		            "their pins, of 255" : "`dac`, or `dac PA4` or `dac PA5`: what an STM32's DAC puts on its pins, "
+		            "of 4095");
+	if (!read_property(m, esp ? "/machine/soc/gpio" : "/machine/soc", "dac", levels, sizeof levels))
+		return fail(error, HULL_ERR_RUNTIME, "a board's DAC is read on hull's newer build of qemu alone: "
+		            "`make esp-qemu-lora install-esp-qemu` in hull's source");
+	at = levels;
+	if (pin != NULL) {
+		if ((at = strstr(levels, name)) == NULL)
+			return fail(error, HULL_ERR_RUNTIME, "the chip has no such DAC");
+		if ((end = strstr(at, strcmp(name, esp ? "25" : "PA4") == 0 ? esp ? " 26=" : " PA5=" : "\n")) != NULL)
+			*end = '\0';
+	}
+	snprintf(said, cap, "%s\n", at);
+	return HULL_OK;
+}
+
 static hull_status drive_adc(hull_machine *m, char *const *words, hull_error *error)
 {
 	const char   *input = words[0];
@@ -7521,10 +7692,40 @@ static hull_status drive_adc(hull_machine *m, char *const *words, hull_error *er
 			            "`make esp-qemu-lora install-esp-qemu` in hull's source" : wrong);
 		return HULL_OK;
 	}
+	/* An Arduino's, by the board's names, of its 5 V: a level as it converts
+	 * to against the supply, whatever reference the firmware picks. AIN0
+	 * and AIN1, an Uno's 6 and 7, are the comparator's (hw/avr/atmega_io.c). */
+	if (is_arduino(b)) {
+		const int     large = strncmp(b->name, "arduino-mega", 12u) == 0;
+		const int     compares = input != NULL && strncasecmp(input, "AIN", 3u) == 0;
+		char         *end = NULL;
+		const char   *digits = input == NULL ? "" : compares ? input + 3 :
+		                       toupper((unsigned char)input[0]) == 'A' ? input + 1 : input;
+		unsigned long channel = isdigit((unsigned char)digits[0]) ? strtoul(digits, &end, 10) : 99u;
+		const int     volts = level != NULL && stop != level && strcmp(stop, "mV") == 0;
+
+		if (volts)
+			value = value > 5000u ? 9999u : (value * 1023u + 2500u) / 5000u;
+		if (end == NULL || *end != '\0' || channel > (compares ? 1u : large ? 15u : 5u) || level == NULL ||
+		    stop == level || (*stop != '\0' && !volts) || value > 1023u || words[2] != NULL)
+			return fail(error, HULL_ERR_RUNTIME, large ?
+			            "`adc A0 LEVEL`: an input, A0 to A15, or the comparator's AIN0 and AIN1, and its level of "
+			            "the 5 V, 0 to 1023, or in mV, `adc A0 1100mV`" :
+			            "`adc A0 LEVEL`: an input, A0 to A5, or the comparator's AIN0 and AIN1, and its level of "
+			            "the 5 V, 0 to 1023, or in mV, `adc A0 1100mV`");
+		snprintf(command, sizeof command, "{\"execute\":\"qom-set\",\"arguments\":{\"path\":"
+		         "\"/machine/mcu\",\"property\":\"adc\",\"value\":\"%s%lu=%lu\"}}\n", compares ? "ain" : "", channel,
+		         value);
+		if ((wrong = qmp(m, command)) != NULL)
+			return fail(error, HULL_ERR_RUNTIME, strstr(wrong, "not found") != NULL ?
+			            "an Arduino's ADC is in hull's newer build of qemu alone: "
+			            "`make esp-qemu-lora install-esp-qemu` in hull's source" : wrong);
+		return HULL_OK;
+	}
 	if (!is_esp(b) || (strcmp(b->chip, "esp32") != 0 && strcmp(b->chip, "esp32c3") != 0 &&
 	                   strcmp(b->chip, "esp32c6") != 0 && strcmp(b->chip, "esp32s3") != 0))
-		return fail(error, HULL_ERR_UNSUPPORTED, "`adc` is an ESP32's, C3's, C6's or S3's, an ESP8266's, or a "
-		            "STM32VLDISCOVERY's, Blue Pill's or B-L475E-IOT01A's");
+		return fail(error, HULL_ERR_UNSUPPORTED, "`adc` is an ESP32's, C3's, C6's or S3's, an ESP8266's, an "
+		            "Arduino's, or a STM32VLDISCOVERY's, Blue Pill's or B-L475E-IOT01A's");
 	/* `adc offset U STEPS` and `adc noise U STEPS`: SAR U's error (1 or 2;
 	 * a C6 has ADC1 alone) on a C3, C6 or S3, which ESP-IDF's
 	 * self-calibration searches for: an offset one for every attenuation
@@ -7787,24 +7988,61 @@ static hull_status read_pulses(hull_machine *m, const char *pin, char **told, hu
 	return HULL_OK;
 }
 
+#define NO_PLAY "a pin is played to by hull's newer build of qemu alone: `make esp-qemu-lora install-esp-qemu` in hull's source"
+
+/* `pulses PIN clock HZ [PERCENT]`: a square wave on a pin until `pulses PIN
+ * clock off`, the part of it high 50 % where it is not said. */
+static hull_status play_clock(hull_machine *m, const char *path, const char *pin, char *const *words, hull_error *error)
+{
+	char         *end = NULL, *over = NULL;
+	const char   *wrong;
+	const int     off = words[0] != NULL && strcmp(words[0], "off") == 0 && words[1] == NULL;
+	const double  hz = words[0] != NULL && !off ? strtod(words[0], &end) : 1.0;
+	const double  percent = words[0] != NULL && words[1] != NULL ? strtod(words[1], &over) : 50.0;
+	char          command[300];
+	char          round[64] = "";
+	double        high, low;
+
+	if (words[0] == NULL || (!off && (end == words[0] || *end != '\0')) || (over != NULL && *over != '\0') ||
+	    !(hz >= 0.5 && hz <= 1e6) || !(percent >= 0.1 && percent <= 99.9) || (words[1] != NULL && words[2] != NULL))
+		return fail(error, HULL_ERR_RUNTIME, "`pulses PIN clock HZ [PERCENT]`, 0.5 Hz to 1 MHz and 0.1 to 99.9 % of it "
+		            "high, or `pulses PIN clock off`");
+	high = 1e9 / hz * percent / 100.0;
+	low = 1e9 / hz - high;
+	if (!off)
+		snprintf(round, sizeof round, " 1:%.0f 0:%.0f loop", high < 1.0 ? 1.0 : high, low < 1.0 ? 1.0 : low);
+	snprintf(command, sizeof command, "{\"execute\":\"qom-set\",\"arguments\":{\"path\":\"%s\",\"property\":\"play\","
+	         "\"value\":\"%s%s\"}}\n", path, pin, round);
+	wrong = qmp(m, command);
+	return wrong == NULL ? HULL_OK : fail(error, HULL_ERR_RUNTIME, strstr(wrong, "not found") != NULL ? NO_PLAY : wrong);
+}
+
 /* `pulses N send FRAME`: levels put on pin N from outside, as `pulses` tells
  * another board's, a line a frame, 100 ms of rest after each: for the RMT's
  * receiver, or a firmware that times the pin's edges itself. A frame with a
  * carrier comes as an infrared receiver gives it, low while there is light. */
-static hull_status send_pulses(hull_machine *m, const char *pin, char *const *words, hull_error *error)
+static hull_status send_pulses(hull_machine *m, const char *pin, int clocked, char *const *words, hull_error *error)
 {
 	const board  *b = board_named(m->machine_type);
-	char         *end = NULL;
-	unsigned long number = pin != NULL ? strtoul(pin, &end, 10) : 99u;
+	const char   *how;
+	const char   *on;
+	char          name[8] = "";
 	char          path[48];
 	char         *text, *command;
 	size_t        room = 1u, have, frames = 0u;
 	hull_status   done = HULL_OK;
 
-	if (!has_i2s(b))
-		return fail(error, HULL_ERR_UNSUPPORTED, "`pulses N send` is of a pin of an ESP32, C3, C6 or S3");
-	if (pin == NULL || end == pin || *end != '\0' || number > 48u)
-		return fail(error, HULL_ERR_RUNTIME, "`pulses N send LEVEL:NANOSECONDS ...`, N the pin");
+	if (!has_i2s(b) && !is_arduino(b) && !is_stm32_flash(b))
+		return fail(error, HULL_ERR_UNSUPPORTED, "`pulses PIN send` is of a pin of an ESP32, C3, C6 or S3, an "
+		            "STM32 or an Arduino");
+	if ((how = board_pin(b, pin, name)) != NULL) {
+		snprintf(m->monitor_why, sizeof m->monitor_why, "`pulses PIN send LEVEL:NANOSECONDS ...` and `pulses PIN "
+		         "clock HZ`: PIN is %s", how);
+		return fail(error, HULL_ERR_RUNTIME, m->monitor_why);
+	}
+	on = has_i2s(b) ? esp_device(b, "gpio", path, sizeof path) : chip_path(b);
+	if (clocked)
+		return play_clock(m, on, name, words, error);
 	for (unsigned i = 0u; words[i] != NULL; i++)
 		room += strlen(words[i]) + 1u;
 	text = malloc(room);
@@ -7835,7 +8073,7 @@ static hull_status send_pulses(hull_machine *m, const char *pin, char *const *wo
 		if ((next = strchr(line, '\n')) != NULL)
 			*next++ = '\0';
 		at = (size_t)snprintf(command, room + 400u, "{\"execute\":\"qom-set\",\"arguments\":{\"path\":"
-		                      "\"%s\",\"property\":\"play\",\"value\":\"%lu", esp_device(b, "gpio", path, sizeof path), number);
+		                      "\"%s\",\"property\":\"play\",\"value\":\"%s", on, name);
 		for (char *word = strtok_r(line, " \t\r", &rest); word != NULL; word = strtok_r(NULL, " \t\r", &rest)) {
 			char         *over = NULL;
 			unsigned long ns;
@@ -7874,9 +8112,7 @@ static hull_status send_pulses(hull_machine *m, const char *pin, char *const *wo
 			continue;
 		snprintf(command + at, room + 400u - at, " %d:100000000\"}}\n", !first);
 		if ((wrong = qmp(m, command)) != NULL)
-			done = strstr(wrong, "play") != NULL ? fail(error, HULL_ERR_RUNTIME, wrong) :
-			       fail(error, HULL_ERR_RUNTIME, "a pin is played to by hull's newer build of qemu alone: "
-			            "`make esp-qemu-lora install-esp-qemu` in hull's source");
+			done = fail(error, HULL_ERR_RUNTIME, strstr(wrong, "not found") != NULL ? NO_PLAY : wrong);
 		frames++;
 	}
 	free(text);
@@ -8050,61 +8286,52 @@ static hull_status drive_pin(hull_machine *m, const char *pin, const char *level
 		         (unsigned)(strtoull(said, NULL, 10) >> number & 1u));
 		return HULL_OK;
 	}
-	/* An STM32's pins by port and number, a B-L475E-IOT01A's PA0 to PH15
-	 * (hw/arm/stm32l4_io.c) and an F1's to PE15 (hw/arm/stm32f1_i2c.c); `pin PXN` alone says what its
-	 * IDR reads, and in Standby and Shutdown `z` where nothing holds it,
+	/* An STM32's and an Arduino's pins by port and number, a B-L475E-IOT01A's
+	 * PA0 to PH15 (hw/arm/stm32l4_io.c), an F1's to PE15 (stm32f1_i2c.c) and
+	 * an ATmega's (hw/avr/atmega_parts.c); `pin PXN` alone says what it
+	 * reads, and in Standby and Shutdown `z` where nothing holds it,
 	 * neither a pull of the PWR's nor anything outside: the last level
 	 * there would pass for an output still held. */
-	if (is_stm32_flash(b)) {
-		char         said[160];
-		unsigned     port = pin != NULL && strlen(pin) >= 3u ? (unsigned)(toupper((unsigned char)pin[1]) - 'A') : 99u;
-		unsigned long bit = pin != NULL && strlen(pin) >= 3u ? strtoul(pin + 2, &end, 10) : 99u;
-		const char  *at;
-		const char  *floats;
-		int          good;
+	if (is_stm32_flash(b) || is_arduino(b)) {
+		char        said[160];
+		char        name[8] = "";
+		const char *at;
+		const char *floats;
+		const char *how = board_pin(b, pin, name);
+		unsigned    bit = (unsigned)strtoul(name[0] != '\0' ? name + 2 : "0", NULL, 10);
 
-		if (pin == NULL || (pin[0] != 'P' && pin[0] != 'p') || port > (is_stm32f1(b) ? 4u : 7u) ||
-		    end == pin + 2 || *end != '\0' ||
-		    bit > 15u ||
-		    (level != NULL && strcmp(level, "0") != 0 && strcmp(level, "1") != 0 && strcmp(level, "off") != 0))
-			return fail(error, HULL_ERR_RUNTIME, is_stm32f1(b) ?
-			            "`pin PXN 0`, `pin PXN 1`, or `pin PXN off` for nothing driving it, and `pin PXN` for "
-			            "what it reads; X a port A to E, N 0 to 15" :
-			            "`pin PXN 0`, `pin PXN 1`, or `pin PXN off` for nothing "
-			            "driving it, and `pin PXN` for what it reads, z in Standby where nothing "
-			            "holds it; X a port A to H, N 0 to 15: PC13 "
-			            "is the blue button");
+		if (how != NULL ||
+		    (level != NULL && strcmp(level, "0") != 0 && strcmp(level, "1") != 0 && strcmp(level, "off") != 0)) {
+			snprintf(m->monitor_why, sizeof m->monitor_why, "`pin PIN 0`, `pin PIN 1`, or `pin PIN off` for "
+			         "nothing driving it, and `pin PIN` for what it reads%s; PIN is %s%s",
+			         is_stm32l4(b) ? ", z in Standby where nothing holds it" : "",
+			         how != NULL ? how : board_pin(b, "", name), is_stm32l4(b) ? ": PC13 is the blue button" : "");
+			return fail(error, HULL_ERR_RUNTIME, m->monitor_why);
+		}
 		if (level != NULL) {
 			snprintf(command, sizeof command, "{\"execute\":\"qom-set\",\"arguments\":{\"path\":"
-			         "\"/machine/soc\",\"property\":\"drive\",\"value\":\"P%c%lu=%s\"}}\n", 'A' + port,
-			         bit, strcmp(level, "off") == 0 ? "" : level);
+			         "\"%s\",\"property\":\"drive\",\"value\":\"%s=%s\"}}\n", chip_path(b), name,
+			         strcmp(level, "off") == 0 ? "" : level);
 			if ((wrong = qmp(m, command)) != NULL)
-				return fail(error, HULL_ERR_RUNTIME, strstr(wrong, "drive") != NULL &&
-				            strstr(wrong, "PXN") == NULL && strstr(wrong, "push-pull") == NULL ?
-				            "an STM32's pins are driven on hull's newer build of qemu alone: "
+				return fail(error, HULL_ERR_RUNTIME, strstr(wrong, "not found") != NULL ?
+				            "a board's pins are driven on hull's newer build of qemu alone: "
 				            "`make esp-qemu-lora install-esp-qemu` in hull's source" : wrong);
-			snprintf(said, sizeof said, "a %s's P%c%lu %s by `pin`", b->name, 'A' + port, bit,
+			snprintf(said, sizeof said, "a %s's %s %s by `pin`", b->name, name,
 			         strcmp(level, "off") == 0 ? "let go" : strcmp(level, "1") == 0 ? "driven high" : "driven low");
 			host->log(m->core, 6, said);
 			return HULL_OK;
 		}
-		snprintf(command, sizeof command, "{\"execute\":\"qom-get\",\"arguments\":{\"path\":"
-		         "\"/machine/soc\",\"property\":\"pins\"}}\n");
-		pthread_mutex_lock(&m->monitor_lock);
-		good = monitor_say(m, "{\"execute\":\"query-status\"}\n", m->monitor_why,
-		                   sizeof m->monitor_why) == NULL &&
-		       send(m->monitor, command, strlen(command), MSG_NOSIGNAL) == (ssize_t)strlen(command) &&
-		       monitor_answer_for(m, m->monitor_why, sizeof m->monitor_why, 5000L, said, sizeof said) == 1;
-		pthread_mutex_unlock(&m->monitor_lock);
-		snprintf(command, sizeof command, "%c=", 'A' + port);
-		if (!good || (at = strstr(said, command)) == NULL)
-			return fail(error, HULL_ERR_RUNTIME, "an STM32's pins are read on hull's newer build of qemu "
+		if (!read_property(m, chip_path(b), "pins", said, sizeof said))
+			return fail(error, HULL_ERR_RUNTIME, "a board's pins are read on hull's newer build of qemu "
 			            "alone: `make esp-qemu-lora install-esp-qemu` in hull's source");
+		snprintf(command, sizeof command, "%c=", name[1]);
+		if ((at = strstr(said, command)) == NULL)
+			return fail(error, HULL_ERR_RUNTIME, "the chip has no such port");
 		if ((floats = strchr(said, '|')) != NULL && (floats = strstr(floats, command)) != NULL &&
 		    (strtoul(floats + 2, NULL, 16) >> bit & 1u) != 0u)
-			snprintf(told, cap, "P%c%lu=z\n", 'A' + port, bit);
+			snprintf(told, cap, "%s=z\n", name);
 		else
-			snprintf(told, cap, "P%c%lu=%u\n", 'A' + port, bit,
+			snprintf(told, cap, "%s=%u\n", name,
 			         (unsigned)(strtoul(at + 2, NULL, 16) >> bit & 1u));
 		return HULL_OK;
 	}
@@ -8112,7 +8339,7 @@ static hull_status drive_pin(hull_machine *m, const char *pin, const char *level
 	                   strcmp(b->chip, "esp32c6") != 0 && strcmp(b->chip, "esp32s3") != 0 &&
 	                   strcmp(b->chip, "esp8266") != 0))
 		return fail(error, HULL_ERR_UNSUPPORTED, "`pin` is an ESP32's, C3's, C6's or S3's, an ESP8266's, "
-		            "an STM32's or an MT7628's");
+		            "an STM32's, an Arduino's or an MT7628's");
 	last = strcmp(b->chip, "esp32s3") == 0 ? 48u : strcmp(b->chip, "esp32") == 0 ? 39u : 31u;
 	if (pin != NULL && level == NULL && end != pin && *end == '\0' && number <= last && !is_esp8266(b))
 		return read_esp_pin(m, b, number, told, cap, error);
@@ -8440,6 +8667,15 @@ static hull_status pc_exec(hull_core *core, hull_machine *m, hull_buf spec, hull
 			free(words[i]);
 		return done == HULL_OK ? finished_stream(core, m, out, error) : done;
 	}
+	/* `dac`: what the DACs put on their pins. */
+	if (words[0] != NULL && strcmp(words[0], "dac") == 0) {
+		char        said[200] = "";
+		hull_status done = read_dac(m, words + 1, said, sizeof said, error);
+
+		for (unsigned i = 0u; i < count; i++)
+			free(words[i]);
+		return done == HULL_OK ? said_stream(core, m, said, out, error) : done;
+	}
 	/* `can errors 5`: what its CAN bus's wire does to a board. */
 	if (words[0] != NULL && (strcmp(words[0], "can") == 0 || strcmp(words[0], "can2") == 0)) {
 		char        said[200] = "";
@@ -8496,11 +8732,12 @@ static hull_status pc_exec(hull_core *core, hull_machine *m, hull_buf spec, hull
 		return done == HULL_OK ? said_stream(core, m, told, out, error) : done;
 	}
 	/* `pulses N`: what an ESP32's remote control sent out on a pin, and
-	 * `pulses N send FRAME`, what one hears. */
+	 * `pulses N send FRAME`, what one hears, or `pulses N clock HZ`. */
 	if (words[0] != NULL && strcmp(words[0], "pulses") == 0) {
 		char       *told = NULL;
-		hull_status done = words[1] != NULL && words[2] != NULL && strcmp(words[2], "send") == 0
-		                       ? send_pulses(m, words[1], words + 3, error)
+		const int   clocked = words[1] != NULL && words[2] != NULL && strcmp(words[2], "clock") == 0;
+		hull_status done = clocked || (words[1] != NULL && words[2] != NULL && strcmp(words[2], "send") == 0)
+		                       ? send_pulses(m, words[1], clocked, words + 3, error)
 		                       : read_pulses(m, words[1], &told, error);
 
 		for (unsigned i = 0u; i < count; i++)
@@ -9003,7 +9240,7 @@ static hull_cap_entry entries[] = {
 	{ "pc.i2c",         HULL_SUP_EMULATED,
 	  "sensors, a clock, an EEPROM and a display on the board's first I2C controller, or an ESP8266's pins 4 "
 	  "(data) and 5 (clock), or an STM32F1's I2C1 and I2C2 or an "
-	  "STM32L475's I2C1 to I2C3, by their datasheets' registers; their readings are set by `hull exec ID -- i2c`, "
+	  "STM32L475's I2C1 to I2C3, or an Arduino's SDA and SCL, by their datasheets' registers; their readings are set by `hull exec ID -- i2c`, "
 	  "and the EEPROM begins erased each run", NULL },
 	{ "pc.spi",         HULL_SUP_EMULATED,
 	  "a magnet's angle sensor on an STM32L475's SPI1 to SPI3, by its datasheet's frames, its angle and speed set by "
