@@ -429,6 +429,65 @@ $* -> $(XDG_RUNTIME_DIR=$root/run-lora timeout 30 "$hull" exec pill -- "$@" < /d
 	printf '%s\n' "$heard" | grep -q '121#DEADBEEF' || fail "a Blue Pill's answer on its CAN bus" "$heard"
 }
 
+# strict_card: an SD card on a Blue Pill's SPI1, spoken to as a careful driver
+# never does (test/board/card.c): a 4 GB one of zeros with a bad block, and one
+# of 64 MB that is a file here, the power going half way through a block.
+strict_card() {
+	cp "${FLASH_FW:?}/card.elf" "$root/card.fw"
+	truncate -s 64M "$root/cut.img"
+	printf '(machine (source "image:./card.fw") (backend pc) (hostname "carded") (tuning (pc (machine bluepill) (icount 3) (spi (device (type sd_card) (bus spi1) (select PA4) (size "4G") (bad 7))))))\n' > "$root/carded.conf"
+	printf '(machine (source "image:./card.fw") (backend pc) (mutable direct) (hostname "carded") (tuning (pc (machine bluepill) (icount 3) (spi (device (type sd_card) (name slot) (bus spi1) (select PA4) (image "./cut.img") (bad 7) (power_cut 4))))))\n' > "$root/cardcut.conf"
+	for run in carded cardcut; do
+		(cd "$root" && XDG_RUNTIME_DIR=$root/run-lora HULL_ESP_LORA_QEMU=$LORA_QEMU \
+			exec timeout -k 2 200 "$hull" run -f "$root/$run.conf" > "$root/$run.out" 2>&1) &
+		runner=$!
+		tries=0
+		until grep -aq '^done' "$root/$run.out" 2> /dev/null || [ "$tries" -ge 240 ]; do
+			tries=$((tries + 1))
+			sleep 0.5
+		done
+		card=sd_card
+		[ "$run" = carded ] || card=slot
+		said=$(XDG_RUNTIME_DIR=$root/run-lora timeout 30 "$hull" exec carded -- spi "$card" < /dev/null 2>&1)
+		XDG_RUNTIME_DIR=$root/run-lora timeout 30 "$hull" stop carded > /dev/null 2>&1
+		wait "$runner"
+		cases=$((cases + 1))
+		heard=$(tr -d '\r' < "$root/$run.out" | grep -a '^[a-z0-9]* [0-9a-f]\{8\}$')
+		if [ "$run" = carded ]; then
+			[ "$heard" = 'boot 00000000
+modf 00200000
+over 00000043
+early 000000ff
+crc 0000ff01
+idle 00000005
+hcs 00000001
+v2 000001aa
+ocr c0ff8000
+size 00800000
+check 00000008
+torn 00000002
+write 00000b05
+many 00000003
+back 00000003
+bad 0400100d
+past 00000040
+clear 00000000
+done 00000000' ] && printf '%s\n' "$said" | grep -qx 'card sdhc 8388608' &&
+				printf '%s\n' "$said" | grep -qx 'blocks [0-9]* read, 4 written, 3 refused' ||
+				fail "an SD card of 4 GB on a Blue Pill's SPI1" "$heard
+$said"
+		else
+			[ "$(printf '%s\n' "$heard" | grep '^torn\|^size\|^done\|^hcs' | tr '\n' ' ')" = \
+				'hcs 00000000 size 00020000 torn 00000002 hcs 00000000 size 00020000 torn 00000101 done 00000000 ' ] &&
+				printf '%s\n' "$said" | grep -qx 'card sdsc 131072' &&
+				[ "$(od -An -tx1 -j51200 -N4 "$root/cut.img")" = ' 40 41 42 43' ] ||
+				fail "the power going in the middle of an SD card's block, and its image here" "$heard
+$said"
+		fi
+	done
+	rm -f "$root/cut.img"
+}
+
 # lowpower MODE: an STM32L475's RTC and low-power modes (test/board/rtc_l4.c),
 # MODE standby or shutdown: the calendar set, alarm A ending a Stop 2, then
 # the wake-up timer ending MODE by a reset, the backup register and the time
@@ -1898,6 +1957,35 @@ sht31 -12.5 87.5
 bme280 31.3 987.5
 display 32 ' ██               ▀██     ▀██' {'▄'}" ] || fail "the sensors, EEPROM and display on the I2C bus of $2" "$said"
 	}
+	# mounts NAME MACHINE IMAGE BUS SELECT ARGUMENTS: MicroPython's
+	# machine.SDCard, ESP-IDF's sdspi beneath it, of ARGUMENTS, on an SD card.
+	mounts() {
+		name=$1
+		machine=$2
+		printf '(machine (backend pc) (hostname "%s") %s (source "image:./%s") (tuning (pc (machine %s) (icount 3) (spi (device (type sd_card) (name card) (bus %s) (select %s) (size "4G"))))))\n' \
+			"$name" "$(case $machine in esp32s3*) echo '(memory "8M")' ;; esac)" "$3" "$machine" "$4" "$5" > "$root/$name.conf"
+		(cd "$root" && XDG_RUNTIME_DIR=$root/run-lora HULL_ESP_LORA_QEMU=$LORA_QEMU \
+			exec timeout -k 2 280 "$hull" run -f "$root/$name.conf" > "$root/$name.out" 2>&1) &
+		runner=$!
+		tries=0
+		until grep -aq 'MicroPython v' "$root/$name.out" 2> /dev/null || [ "$tries" -ge 120 ]; do
+			tries=$((tries + 1))
+			sleep 0.5
+		done
+		sleep 2
+		said=$(XDG_RUNTIME_DIR=$root/run-lora timeout 200 python3 -I "$(cd "$(dirname "$0")" && pwd)/board/mp_card.py" "$hull" "$name" "$root/$name.out" card "$6" 2>&1)
+		XDG_RUNTIME_DIR=$root/run-lora timeout 30 "$hull" stop "$name" > /dev/null 2>&1
+		wait "$runner"
+		cases=$((cases + 1))
+		[ "$(printf '%s\n' "$said" | sed 's/[0-9]* read, [0-9]* written/N read, N written/')" = \
+			"before ['card sdhc 8388608', 'state waiting', 'blocks N read, N written, 0 refused']
+info (4294967296, 512)
+fat []
+file 30000 True 32768
+after ['card sdhc 8388608', 'state ready', 'blocks N read, N written, 0 refused']
+out ['state absent'] False
+in ['hull.txt']" ] || fail "an SD card on the SPI of $machine, a FAT made on it, taken out and put back" "$said"
+	}
 	# draws NAME MACHINE IMAGE DISPLAY KIND TURN SPI SCK MOSI CS DC RESET
 	# LIGHT SPARE: MicroPython draws on the board's colour display, DISPLAY its
 	# (spi ...) or nothing for the board's own, and `hull screenshot` is
@@ -2428,6 +2516,7 @@ open(sys.argv[1], "wb").write(d)' "$root/nand.img"
 		tr -d '\r' < "$root/mpe.out" | grep -Eaqx 'lan True 10\.0\.2\.15 (3|-253)' ||
 			fail "an ESP32's own Ethernet came up and got an address" "$(tail -8 "$root/mpe.out")"
 		reads_onewire mpo esp32-devkitc mp.fw 21
+		mounts mpc esp32-devkitc mp.fw spi3 5 'slot=2, sck=18, miso=19, mosi=23, cs=5'
 		draws mpl esp32 mp.fw '(spi (device (type ili9341) (bus spi3) (clock 18) (data 23) (select 5) (dc 16) (reset 22) (light 4) (name lcd) (width 240) (height 240)))' \
 			ili9341 0 2 18 23 5 16 22 4 21
 		inks mpe esp32 mp.fw '(spi (device (type ssd1680) (bus spi3) (clock 18) (data 23) (select 5) (dc 16) (reset 22) (busy 4) (name paper)))' \
@@ -2610,6 +2699,7 @@ open(sys.argv[2], "wb").write(d + b"\xff" * (4 * 1024 * 1024 - len(d)))' "$c6" "
 		joins_wpa c6w esp32-c6-devkitc-1 c6mp.fw
 		reads_i2c c6i esp32-c6-devkitc-1 c6mp.fw 6 7
 		reads_onewire c6o esp32-c6-devkitc-1 c6mp.fw 11
+		mounts c6sd esp32-c6-devkitc-1 c6mp.fw spi2 7 'slot=2, sck=4, miso=5, mosi=6, cs=7'
 		draws c6l waveshare-esp32c6-lcd-1-3 c6mp.fw '' st7789 0 1 7 6 14 15 21 22 4
 		inks c6e esp32c6 c6mp.fw '(spi (device (type ssd1680) (bus spi2) (clock 7) (data 6) (select 14) (dc 15) (reset 21) (busy 22) (name paper)))' \
 			1 7 6 14 15 21 22
@@ -2724,6 +2814,7 @@ open(sys.argv[2], "wb").write(d + b"\xff" * (4 * 1024 * 1024 - len(d)))' "$c6" "
 	if [ -f "$s3" ] && printf '3f25a6c4f6fa6d68c8959152c9fa0962c90ef2dab5cccc984e42b5bc5c63fea3  %s\n' "$s3" | sha256sum -c --quiet > /dev/null 2>&1; then
 		cp "$s3" "$root/s3mp.fw"
 		reads_onewire s3o heltec-wifi-lora-32-v3 s3mp.fw 7
+		mounts s3sd esp32-s3-devkitc-1 s3mp.fw spi3 10 'slot=2, sck=12, miso=13, mosi=11, cs=10'
 		draws s3l esp32s3 s3mp.fw '(spi (device (type st7789) (bus spi3) (clock 12) (data 11) (select 10) (dc 9) (reset 14) (light 21) (turn 90) (name lcd) (width 240) (height 240)))' \
 			st7789 90 2 12 11 10 9 14 21 13
 		inks s3e esp32s3 s3mp.fw '(spi (device (type ssd1680) (bus spi3) (clock 12) (data 11) (select 10) (dc 9) (reset 14) (busy 21) (name paper)))' \
@@ -3059,6 +3150,7 @@ open(sys.argv[2], "wb").write(d + b"\xff" * (4 * 1024 * 1024 - len(d)))' "$c3" "
 		joins_wpa c3w esp32-c3-devkitm-1 c3.fw
 		joins_sae c33 esp32-c3-devkitm-1 c3.fw wpa3
 		reads_onewire c3o esp32-c3-devkitm-1 c3.fw 7
+		mounts c3sd esp32c3 c3.fw spi2 7 'slot=2, sck=4, miso=5, mosi=6, cs=7'
 		draws c3l esp32c3 c3.fw '(spi (device (type st7789) (bus spi2) (clock 4) (data 6) (select 7) (dc 5) (reset 8) (light 3) (name lcd) (width 240) (height 240)))' \
 			st7789 0 1 4 6 7 5 8 3 10
 		inks c3e esp32c3 c3.fw '(spi (device (type ssd1680) (bus spi2) (clock 4) (data 6) (select 7) (dc 5) (reset 8) (busy 3) (name paper)))' \
@@ -3151,6 +3243,12 @@ for parts in 'arduino-uno) (i2c (device (type sht31))|is of a board with an ESP3
 	'esp32) (spi (device (type st7789) (bus spi3) (select 5) (dc 4) (busy 6))|(busy PIN) is an e-paper.s' \
 	'esp32) (spi (device (type ssd1680) (bus spi3) (select 5) (dc 4) (light 6))|an e-paper has no (light ...)' \
 	'esp32) (spi (device (type ssd1680) (bus spi3) (select 5) (dc 4) (width 250) (height 122))|glass is 176 wide and 296 high' \
+	'esp8266) (spi (device (type sd_card) (bus spi2) (select 5) (size "64M"))|an STM32F1.s and an Arduino.s for an SD card' \
+	'esp32c6) (spi (device (type sd_card) (bus spi3) (select 5) (size "64M"))|or a C3.s or C6.s spi2' \
+	'esp32) (spi (device (type sd_card) (bus spi3) (select 5))|has an (image FILE), a (size "64M") of zeros' \
+	'arduino-uno) (spi (device (type sd_card) (bus spi0) (select 10) (size "64M"))|is a port.s pin: PB2, an Arduino Uno.s 10' \
+	'arduino-uno) (can "b") (spi (device (type sd_card) (bus spi0) (select PB2) (size "64M"))|its shield.s card is by pin 4' \
+	'esp32) (spi (device (type sd_card) (bus spi3) (select 5) (size "64M")) (device (type st7789) (bus spi3) (select 5) (dc 4))|selected by one pin' \
 	'arduino-uno) (slow_clock 80|is of an ESP32.s, C3.s, C6.s, S3.s or ESP8266.s slow oscillator' \
 	'esp32c3) (slow_clock 20|50 to 200, a percentage' \
 	'esp32c3) (wifi (ssid "n") (rekey 5)|is how many seconds, a day.s at most' \
@@ -3361,6 +3459,26 @@ if [ -n "${PARTS_AVR:-}" ] && [ -x "$(dirname "${LORA_QEMU:-/none/none}")/qemu-s
 	  tr '\n' ' ' | grep -q '^version 04 up from the host closed timeout 1\(799\|80[01]\) refused $'; } ||
 		fail "an Arduino's W5500" "$said
 $(cat "$root/w5500.out")"
+	# The same shield's other half, an SD card selected by pin 4, beside it.
+	if [ -n "${CARD_AVR:-}" ]; then
+		cp "$CARD_AVR" "$root/shield.fw"
+		printf 'a card in the shield\n' > "$root/shield.img"
+		printf '(machine (source "image:./shield.fw") (backend pc) (network nat) (hostname "shield") (tuning (pc (machine arduino-uno) (icount 4) (spi (device (type sd_card) (bus spi0) (select PD4) (image "./shield.img"))))))\n' > "$root/shield.conf"
+		(cd "$root" && XDG_RUNTIME_DIR=$root/run-lora HULL_ESP_LORA_QEMU=$LORA_QEMU \
+			exec timeout -k 2 120 "$hull" run -f "$root/shield.conf" > "$root/shield.out" 2>&1) &
+		runner=$!
+		tries=0
+		until [ "$(grep -ac '^chip' "$root/shield.out" 2> /dev/null)" -ge 2 ] || [ "$tries" -ge 60 ]; do
+			tries=$((tries + 1))
+			sleep 0.5
+		done
+		XDG_RUNTIME_DIR=$root/run-lora timeout 30 "$hull" stop shield > /dev/null 2>&1
+		wait "$runner"
+		cases=$((cases + 1))
+		[ "$(tr -d '\r' < "$root/shield.out" | grep -a '^chip\|^card\|^block' | tr '\n' ' ')" = \
+			'chip 04 card 01 00 block a card in the shield chip 04 ' ] ||
+			fail "an Arduino's Ethernet shield and the SD card in it" "$(cat "$root/shield.out")"
+	fi
 	# And an ENC28J60 in its place, INT on pin 2: ARP and ping answered by
 	# the firmware's own code, frames put toward it on a segment and its
 	# own captured, the link pulled and put back; its rev. B7 errata seen,
@@ -3563,6 +3681,7 @@ if [ -n "${FLASH_FW:-}" ] && [ -x "$(dirname "${LORA_QEMU:-/none/none}")/qemu-sy
 	timers b-l475e-iot01a l4 0
 	f1_i2c
 	blue_pill
+	strict_card
 	l4_bus
 	wakes
 	lowpower standby

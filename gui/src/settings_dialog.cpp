@@ -184,16 +184,25 @@ settings_dialog::settings_dialog(const QString &file_path, bool pc, const QStrin
 			connect(add_part_button, &QPushButton::clicked, this, &settings_dialog::add_part);
 			page(QStringLiteral("System"));
 		}
-		/* The display on its SPI, which Board Parts shows. */
-		if (!board_display_buses(board_name).isEmpty()) {
-			auto *add_display_button = new QPushButton(tr("Add &Display..."));
+		/* The display and the SD card on its SPI, which Board Parts shows. */
+		if (!board_card_buses(board_name).isEmpty()) {
+			auto *add_card_button = new QPushButton(tr("Add SD &Card..."));
+			QList<QPushButton *> adds;
 
+			if (!board_display_buses(board_name).isEmpty()) {
+				auto *add_display_button = new QPushButton(tr("Add &Display..."));
+
+				connect(add_display_button, &QPushButton::clicked, this,
+				        [this, board_name] { add_display(board_display_buses(board_name)); });
+				adds << add_display_button;
+			}
+			connect(add_card_button, &QPushButton::clicked, this,
+			        [this, board_name] { add_card(board_card_buses(board_name)); });
+			adds << add_card_button;
 			page(QStringLiteral("Parts"));
-			displays = record_list(tr("Display on its SPI:"),
-			                       { QStringLiteral("tuning"), QStringLiteral("pc"), QStringLiteral("spi") },
-			                       board_part_line, { add_display_button });
-			connect(add_display_button, &QPushButton::clicked, this,
-			        [this, board_name] { add_display(board_display_buses(board_name)); });
+			on_spi = record_list(tr("On its SPI:"),
+			                     { QStringLiteral("tuning"), QStringLiteral("pc"), QStringLiteral("spi") },
+			                     board_part_line, adds);
 			page(QStringLiteral("System"));
 		}
 		/* And on its pins, where hull models a pin's own line. */
@@ -958,13 +967,14 @@ void settings_dialog::add_display(const QStringList &buses)
 	QLineEdit                      *pins[sizeof wires / sizeof wires[0]];
 	auto *buttons = new QDialogButtonBox(QDialogButtonBox::Ok | QDialogButtonBox::Cancel);
 
-	if (displays->count() > 0) {
+	if (on_spi_of([](const QString &type) { return type != QLatin1String("sd_card") && type != QLatin1String("as5047p"); })) {
 		error->setText(tr("A board has one display on its SPI: remove the one it has first"));
 		return;
 	}
 	ask.setWindowTitle(tr("Add Display"));
 	for (unsigned i = 0u; hull_spec_choice("tuning.pc.spi.type", i) != nullptr; i++)
-		if (strcmp(hull_spec_choice("tuning.pc.spi.type", i), "as5047p") != 0)
+		if (strcmp(hull_spec_choice("tuning.pc.spi.type", i), "as5047p") != 0 &&
+		    strcmp(hull_spec_choice("tuning.pc.spi.type", i), "sd_card") != 0)
 			kind->addItem(QString::fromLatin1(hull_spec_choice("tuning.pc.spi.type", i)));
 	bus->addItems(buses);
 	for (unsigned i = 0u; hull_spec_choice("tuning.pc.spi.turn", i) != nullptr; i++)
@@ -1026,7 +1036,85 @@ void settings_dialog::add_display(const QStringList &buses)
 	if (turn->currentText() != QStringLiteral("0"))
 		record += QStringLiteral(" (turn %1)").arg(turn->currentText());
 	record += QLatin1Char(')');
-	add_record(displays, record, board_part_line(record));
+	add_record(on_spi, record, board_part_line(record));
+}
+
+/* Whether a part of a kind that `is` says is on the board's SPI already. */
+bool settings_dialog::on_spi_of(const std::function<bool(const QString &)> &is) const
+{
+	for (int i = 0; i < on_spi->count(); i++)
+		if (is(spec_value(QStringLiteral("(machine %1)").arg(on_spi->item(i)->data(Qt::UserRole).toString()),
+		                  { QStringLiteral("device"), QStringLiteral("type") })))
+			return true;
+	return false;
+}
+
+/* An SD card on a board's SPI: the bus, the pin that selects it, and what is on
+ * it -- an image, a size of zeros, or an image on a card of that size. */
+void settings_dialog::add_card(const QStringList &buses)
+{
+	static const QRegularExpression pin_form(QStringLiteral("^([0-9]{1,2}|P[A-L][0-9]{1,2})$"));
+	static const QRegularExpression size_form(QStringLiteral("^[1-9][0-9]*[MG]$"));
+	QDialog                         ask(this);
+	auto                           *rows = new QFormLayout;
+	auto                           *bus = new QComboBox;
+	auto                           *select = new QLineEdit;
+	auto                           *image = new QLineEdit;
+	auto                           *browse = new QPushButton(tr("&Browse..."));
+	auto                           *picked = new QHBoxLayout;
+	auto                           *size = new QLineEdit;
+	auto *buttons = new QDialogButtonBox(QDialogButtonBox::Ok | QDialogButtonBox::Cancel);
+
+	if (on_spi_of([](const QString &type) { return type == QLatin1String("sd_card"); })) {
+		error->setText(tr("A board has one SD card on its SPI: remove the one it has first"));
+		return;
+	}
+	ask.setWindowTitle(tr("Add SD Card"));
+	bus->addItems(buses);
+	select->setObjectName(QStringLiteral("select"));
+	select->setPlaceholderText(tr("5, or a port's as PA4"));
+	image->setObjectName(QStringLiteral("image"));
+	image->setPlaceholderText(tr("none: a card of zeros"));
+	size->setObjectName(QStringLiteral("size"));
+	size->setPlaceholderText(tr("the image's, or 64M, 4G"));
+	picked->addWidget(image, 1);
+	picked->addWidget(browse);
+	rows->addRow(tr("B&us:"), bus);
+	rows->addRow(tr("&Select pin:"), select);
+	rows->addRow(tr("&Image:"), picked);
+	rows->addRow(tr("Si&ze:"), size);
+	rows->addRow(buttons);
+	ask.setLayout(rows);
+	connect(browse, &QPushButton::clicked, &ask, [this, &ask, image] {
+		const QString chosen = QFileDialog::getOpenFileName(&ask, tr("The Card's Image"),
+		                                                    QFileInfo(file).absolutePath(),
+		                                                    tr("Card images (*.img *.raw *.bin);;All files (*)"));
+
+		if (!chosen.isEmpty())
+			image->setText(folder_path(chosen));
+	});
+	connect(buttons, &QDialogButtonBox::accepted, &ask, &QDialog::accept);
+	connect(buttons, &QDialogButtonBox::rejected, &ask, &QDialog::reject);
+	if (ask.exec() != QDialog::Accepted)
+		return;
+	const QString pin = select->text().trimmed();
+	const QString from = image->text().trimmed();
+	const QString big = size->text().trimmed().toUpper();
+
+	if (!pin_form.match(pin).hasMatch() || (!big.isEmpty() && !size_form.match(big).hasMatch()) ||
+	    (from.isEmpty() && big.isEmpty()) || from.contains(QLatin1Char('"'))) {
+		error->setText(tr("An SD card's select pin is a number or as PA4, and it has an image, or a size as 64M "
+		                  "or 4G"));
+		return;
+	}
+	QString record = QStringLiteral("(device (type sd_card) (bus %1) (select %2)").arg(bus->currentText(), pin);
+
+	if (!from.isEmpty())
+		record += QStringLiteral(" (image \"%1\")").arg(from);
+	if (!big.isEmpty())
+		record += QStringLiteral(" (size \"%1\")").arg(big);
+	record += QLatin1Char(')');
+	add_record(on_spi, record, board_part_line(record));
 }
 
 /* A thermometer on a pin: its kind, the pin as the board's is written -- a

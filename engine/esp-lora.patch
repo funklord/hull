@@ -152,17 +152,19 @@ index cbad00a..fa4a633 100644
              break;
          }
 diff --git a/hw/arm/Kconfig b/hw/arm/Kconfig
-index 1b25e73..e6054bd 100644
+index 1b25e73..66c8466 100644
 --- a/hw/arm/Kconfig
 +++ b/hw/arm/Kconfig
-@@ -379,9 +379,15 @@ config RASPI
+@@ -379,9 +379,16 @@ config RASPI
  
  config STM32F100_SOC
      bool
++    select SPI_CARD
 +    select STM32_BXCAN
      select ARM_V7M
      select STM32F2XX_USART
-     select STM32F2XX_SPI
+-    select STM32F2XX_SPI
++    select SSI
 +    select I2C
 +    select BITBANG_I2C
 +    select AT24C
@@ -171,7 +173,15 @@ index 1b25e73..e6054bd 100644
  
  config STM32F205_SOC
      bool
-@@ -417,6 +423,13 @@ config STM32L4X5_SOC
+@@ -410,6 +417,7 @@ config B_L475E_IOT01A
+ 
+ config STM32L4X5_SOC
+     bool
++    select SPI_CARD
+     select ARM_V7M
+     select OR_IRQ
+     select STM32L4X5_EXTI
+@@ -417,6 +425,13 @@ config STM32L4X5_SOC
      select STM32L4X5_RCC
      select STM32L4X5_GPIO
      select STM32L4X5_USART
@@ -510,7 +520,7 @@ index 5002a40..1d13a7a 100644
  
      /* SRAM pre-allocated as part of the SoC instantiation */
 diff --git a/hw/arm/meson.build b/hw/arm/meson.build
-index 490234b..ae1ef95 100644
+index 490234b..3e5bcd4 100644
 --- a/hw/arm/meson.build
 +++ b/hw/arm/meson.build
 @@ -28,11 +28,11 @@ arm_ss.add(when: 'CONFIG_ALLWINNER_H3', if_true: files('allwinner-h3.c', 'orange
@@ -518,7 +528,7 @@ index 490234b..ae1ef95 100644
  arm_ss.add(when: 'CONFIG_RASPI', if_true: files('bcm2836.c', 'raspi.c'))
  arm_ss.add(when: ['CONFIG_RASPI', 'TARGET_AARCH64'], if_true: files('bcm2838.c', 'raspi4b.c'))
 -arm_ss.add(when: 'CONFIG_STM32F100_SOC', if_true: files('stm32f100_soc.c'))
-+arm_ss.add(when: 'CONFIG_STM32F100_SOC', if_true: files('stm32f100_soc.c', 'stm32_flash.c', 'stm32_parts.c', 'stm32f1_i2c.c', 'stm32f1_adc.c'))
++arm_ss.add(when: 'CONFIG_STM32F100_SOC', if_true: files('stm32f100_soc.c', 'stm32_flash.c', 'stm32_parts.c', 'stm32f1_i2c.c', 'stm32f1_adc.c', 'stm32f1_spi.c'))
  arm_ss.add(when: 'CONFIG_STM32F205_SOC', if_true: files('stm32f205_soc.c'))
  arm_ss.add(when: 'CONFIG_STM32F405_SOC', if_true: files('stm32f405_soc.c'))
  arm_ss.add(when: 'CONFIG_B_L475E_IOT01A', if_true: files('b-l475e-iot01a.c'))
@@ -1848,10 +1858,10 @@ index 0000000..50065f7
 +mv "$dir/h" hw/arm/stm32_loader.h
 diff --git a/hw/arm/stm32_parts.c b/hw/arm/stm32_parts.c
 new file mode 100644
-index 0000000..e765e7b
+index 0000000..d443e33
 --- /dev/null
 +++ b/hw/arm/stm32_parts.c
-@@ -0,0 +1,1486 @@
+@@ -0,0 +1,1490 @@
 +/*
 + * stm32_parts.c -- see hw/arm/stm32_parts.h. From ST's RM0041 (STM32F100),
 + * RM0351 (STM32L4x5) and AN2604's figures for the watchdog.
@@ -2355,13 +2365,13 @@ index 0000000..e765e7b
 +
 +enum { RCC_CR = 0x00, RCC_CFGR = 0x04, RCC_CIR = 0x08, RCC_APB1RSTR = 0x10, RCC_AHBENR = 0x14, RCC_APB2ENR = 0x18,
 +       RCC_APB1ENR = 0x1c, RCC_BDCR = 0x20, RCC_CSR = 0x24, RCC_CFGR2 = 0x2c };
-+enum { APB2_ADC1 = 9, APB2_TIM1 = 11, APB1_CAN = 25 };
++enum { APB2_ADC1 = 9, APB2_TIM1 = 11, APB2_SPI1 = 12, APB1_SPI2 = 14, APB1_CAN = 25 };
 +
 +struct Stm32F1Rcc {
 +    SysBusDevice parent;
 +    MemoryRegion mem;
 +    Clock *core;
-+    Clock *timer[32], *timer1, *adc, *can;
++    Clock *timer[32], *timer1, *adc, *can, *spi[2];
 +    unsigned hse;
 +    bool f103;
 +    unsigned over;          /* the limits that the rates stand past now, a bit each */
@@ -2427,6 +2437,8 @@ index 0000000..e765e7b
 +    rcc_rate(s->timer1, apb2 & BIT(APB2_TIM1) ? bus2 == hz ? bus2 : bus2 * 2 : 0, tell);
 +    rcc_rate(s->adc, apb2 & BIT(APB2_ADC1) ? adc : 0, tell);
 +    rcc_rate(s->can, apb1 & BIT(APB1_CAN) ? bus : 0, tell);
++    rcc_rate(s->spi[0], apb2 & BIT(APB2_SPI1) ? bus2 : 0, tell);
++    rcc_rate(s->spi[1], apb1 & BIT(APB1_SPI2) ? bus : 0, tell);
 +}
 +
 +static uint64_t rcc_read(void *opaque, hwaddr at, unsigned size)
@@ -2522,6 +2534,8 @@ index 0000000..e765e7b
 +    out->timer1 = s->timer1 = qdev_init_clock_out(dev, "tim1");
 +    out->adc = s->adc = qdev_init_clock_out(dev, "adc");
 +    out->can = s->can = qdev_init_clock_out(dev, "can");
++    out->spi[0] = s->spi[0] = qdev_init_clock_out(dev, "spi1");
++    out->spi[1] = s->spi[1] = qdev_init_clock_out(dev, "spi2");
 +    for (unsigned i = 0; i < 32; i++) {
 +        if (timers & BIT(i)) {
 +            g_autofree char *name = g_strdup_printf("timer%u", i);
@@ -3339,10 +3353,10 @@ index 0000000..e765e7b
 +
 +DEFINE_TYPES(parts_info)
 diff --git a/hw/arm/stm32f100_soc.c b/hw/arm/stm32f100_soc.c
-index 808b783..e29fe3f 100644
+index 808b783..b9436d3 100644
 --- a/hw/arm/stm32f100_soc.c
 +++ b/hw/arm/stm32f100_soc.c
-@@ -24,14 +24,18 @@
+@@ -24,24 +24,26 @@
   */
  
  #include "qemu/osdep.h"
@@ -3361,7 +3375,28 @@ index 808b783..e29fe3f 100644
  #include "sysemu/sysemu.h"
  
  /* stm32f100_soc implementation is derived from stm32f205_soc */
-@@ -66,6 +70,7 @@ static void stm32f100_soc_initfn(Object *obj)
+ 
+ static const uint32_t usart_addr[STM_NUM_USARTS] = { 0x40013800, 0x40004400,
+     0x40004800 };
+-static const uint32_t spi_addr[STM_NUM_SPIS] = { 0x40013000, 0x40003800 };
+ 
+ static const int usart_irq[STM_NUM_USARTS] = {37, 38, 39};
+-static const int spi_irq[STM_NUM_SPIS] = {35, 36};
+ 
+ static void stm32f100_soc_initfn(Object *obj)
+ {
+@@ -55,10 +57,6 @@ static void stm32f100_soc_initfn(Object *obj)
+                                 TYPE_STM32F2XX_USART);
+     }
+ 
+-    for (i = 0; i < STM_NUM_SPIS; i++) {
+-        object_initialize_child(obj, "spi[*]", &s->spi[i], TYPE_STM32F2XX_SPI);
+-    }
+-
+     s->sysclk = qdev_init_clock_in(DEVICE(s), "sysclk", NULL, NULL, 0);
+     s->refclk = qdev_init_clock_in(DEVICE(s), "refclk", NULL, NULL, 0);
+ }
+@@ -66,6 +64,7 @@ static void stm32f100_soc_initfn(Object *obj)
  static void stm32f100_soc_realize(DeviceState *dev_soc, Error **errp)
  {
      STM32F100State *s = STM32F100_SOC(dev_soc);
@@ -3369,7 +3404,7 @@ index 808b783..e29fe3f 100644
      DeviceState *dev, *armv7m;
      SysBusDevice *busdev;
      int i;
-@@ -96,19 +101,8 @@ static void stm32f100_soc_realize(DeviceState *dev_soc, Error **errp)
+@@ -96,19 +95,8 @@ static void stm32f100_soc_realize(DeviceState *dev_soc, Error **errp)
      clock_set_mul_div(s->refclk, 8, 1);
      clock_set_source(s->refclk, s->sysclk);
  
@@ -3390,7 +3425,7 @@ index 808b783..e29fe3f 100644
                             &error_fatal);
      memory_region_add_subregion(system_memory, SRAM_BASE_ADDRESS, &s->sram);
  
-@@ -126,6 +120,10 @@ static void stm32f100_soc_realize(DeviceState *dev_soc, Error **errp)
+@@ -126,6 +114,10 @@ static void stm32f100_soc_realize(DeviceState *dev_soc, Error **errp)
          return;
      }
  
@@ -3401,15 +3436,15 @@ index 808b783..e29fe3f 100644
      /* Attach UART (uses USART registers) and USART controllers */
      for (i = 0; i < STM_NUM_USARTS; i++) {
          dev = DEVICE(&(s->usart[i]));
-@@ -149,57 +147,107 @@ static void stm32f100_soc_realize(DeviceState *dev_soc, Error **errp)
-         sysbus_connect_irq(busdev, 0, qdev_get_gpio_in(armv7m, spi_irq[i]));
+@@ -138,68 +130,111 @@ static void stm32f100_soc_realize(DeviceState *dev_soc, Error **errp)
+         sysbus_connect_irq(busdev, 0, qdev_get_gpio_in(armv7m, usart_irq[i]));
      }
  
--    create_unimplemented_device("timer[2]",  0x40000000, 0x400);
--    create_unimplemented_device("timer[3]",  0x40000400, 0x400);
--    create_unimplemented_device("timer[4]",  0x40000800, 0x400);
--    create_unimplemented_device("timer[6]",  0x40001000, 0x400);
--    create_unimplemented_device("timer[7]",  0x40001400, 0x400);
+-    /* SPI 1 and 2 */
+-    for (i = 0; i < STM_NUM_SPIS; i++) {
+-        dev = DEVICE(&(s->spi[i]));
+-        if (!sysbus_realize(SYS_BUS_DEVICE(&s->spi[i]), errp)) {
+-            return;
 +    /* Its clocks, the timers on APB1 by the bits that enable them, the
 +     * watchdog; a crystal of 8 MHz, as the Discovery has. */
 +    {
@@ -3433,6 +3468,10 @@ index 808b783..e29fe3f 100644
 +        stm32_timer_cc_irq(timer1, qdev_get_gpio_in(armv7m, 27));
 +        stm32_iwdg_create(system_memory, 40000, clocks.csr, BIT(29));
 +        stm32f1_adc_create(OBJECT(dev_soc), system_memory, clocks.adc, qdev_get_gpio_in(armv7m, 18));
++        stm32f1_spi_create(OBJECT(dev_soc), system_memory, 0, 0x40013000, clocks.spi[0],
++                           qdev_get_gpio_in(armv7m, 35));
++        stm32f1_spi_create(OBJECT(dev_soc), system_memory, 1, 0x40003800, clocks.spi[1],
++                           qdev_get_gpio_in(armv7m, 36));
 +        if (chip->f103) {
 +            dev = qdev_new(TYPE_STM32_BXCAN);
 +            object_property_add_child(OBJECT(dev_soc), "can1", OBJECT(dev));
@@ -3445,9 +3484,17 @@ index 808b783..e29fe3f 100644
 +            for (i = 0; i < 4; i++) {
 +                sysbus_connect_irq(busdev, i, qdev_get_gpio_in(armv7m, 19 + i));
 +            }
-+        }
-+    }
-+
+         }
+-        busdev = SYS_BUS_DEVICE(dev);
+-        sysbus_mmio_map(busdev, 0, spi_addr[i]);
+-        sysbus_connect_irq(busdev, 0, qdev_get_gpio_in(armv7m, spi_irq[i]));
+     }
+ 
+-    create_unimplemented_device("timer[2]",  0x40000000, 0x400);
+-    create_unimplemented_device("timer[3]",  0x40000400, 0x400);
+-    create_unimplemented_device("timer[4]",  0x40000800, 0x400);
+-    create_unimplemented_device("timer[6]",  0x40001000, 0x400);
+-    create_unimplemented_device("timer[7]",  0x40001400, 0x400);
 +    /* I2C1 and I2C2 as masters, the GPIO's ports, the AFIO and the EXTI. */
 +    stm32f1_io_create(OBJECT(dev_soc), system_memory, armv7m);
 +
@@ -3535,10 +3582,10 @@ index 808b783..e29fe3f 100644
  type_init(stm32f100_soc_types)
 diff --git a/hw/arm/stm32f1_adc.c b/hw/arm/stm32f1_adc.c
 new file mode 100644
-index 0000000..9d13d19
+index 0000000..d744db8
 --- /dev/null
 +++ b/hw/arm/stm32f1_adc.c
-@@ -0,0 +1,277 @@
+@@ -0,0 +1,282 @@
 +/*
 + * stm32f1_adc.c -- the STM32F1's ADC1, for hull (see hw/arm/stm32_parts.h).
 + * From RM0008 rev 21 section 11; RM0041's block is the same.
@@ -3713,6 +3760,11 @@ index 0000000..9d13d19
 +    if (at >= sizeof(s->regs) || !adc_clocked(s)) {
 +        return 0;
 +    }
++    /* Done when its time is past, not when the emulator comes to the timer. */
++    if (timer_pending(s->timer) && timer_expired(s->timer, qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL))) {
++        timer_del(s->timer);
++        adc_done(s);
++    }
 +    if (at == ADC_DR) {
 +        REG(s, ADC_SR) &= ~SR_EOC;
 +        adc_irq(s);
@@ -3818,10 +3870,10 @@ index 0000000..9d13d19
 +DEFINE_TYPES(adc_info)
 diff --git a/hw/arm/stm32f1_i2c.c b/hw/arm/stm32f1_i2c.c
 new file mode 100644
-index 0000000..6a4e2e6
+index 0000000..c56161c
 --- /dev/null
 +++ b/hw/arm/stm32f1_i2c.c
-@@ -0,0 +1,796 @@
+@@ -0,0 +1,836 @@
 +/*
 + * stm32f1_i2c.c -- the STM32F1's I2C1 and I2C2 as masters, its GPIO ports A
 + * to E, its AFIO and its EXTI, for hull (see hw/arm/stm32_parts.h). From
@@ -4089,6 +4141,12 @@ index 0000000..6a4e2e6
 +    Stm32F1I2c *s = opaque;
 +    uint64_t value = 0;
 +
++    /* Firmware that polls has its flag when its time is past, not when the
++     * emulator's own thread comes to the timer: ms later on a busy host. */
++    if (timer_pending(s->timer) && timer_expired(s->timer, qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL))) {
++        timer_del(s->timer);
++        i2c_done(s);
++    }
 +    switch (at) {
 +    case CR1:
 +        value = s->cr1;
@@ -4275,6 +4333,7 @@ index 0000000..6a4e2e6
 +    MemoryRegion exti_mem;
 +    uint32_t exti[6];
 +    qemu_irq exti_irq[7];   /* lines 0 to 4, 5 to 9 and 10 to 15 */
++    qemu_irq select[16 * GPIO_PORTS];       /* each pin's level, for a part's select */
 +};
 +
 +enum { EXTI_IMR = 0, EXTI_EMR, EXTI_RTSR, EXTI_FTSR, EXTI_SWIER, EXTI_PR };
@@ -4325,6 +4384,15 @@ index 0000000..6a4e2e6
 +    qemu_set_irq(s->exti_irq[6], extract32(on, 10, 6) != 0);
 +}
 +
++/* The level a part sees on a pin that selects it: high, pulled up, unless the
++ * chip drives it low. */
++static bool pin_level(const Stm32F1Port *p, unsigned pin)
++{
++    const unsigned config = extract32(p->cr[pin / 8], (pin % 8) * 4, 4);
++
++    return !((config & 3) != 0 && !(config & 8) && !(p->odr & BIT(pin)));
++}
++
 +/* A pin may read another level than it did: the edges that gives the EXTI. */
 +static void pins_changed(Stm32F1Gpio *s)
 +{
@@ -4332,6 +4400,9 @@ index 0000000..6a4e2e6
 +        const uint16_t now = port_idr(&s->port[i]), edges = now ^ s->port[i].seen;
 +
 +        s->port[i].seen = now;
++        for (unsigned pin = 0; pin < 16; pin++) {
++            qemu_set_irq(s->select[16 * i + pin], pin_level(&s->port[i], pin));
++        }
 +        for (unsigned pin = 0; edges && pin < 16; pin++) {
 +            if (edges & BIT(pin) && extract32(s->afio[2 + pin / 4], 4 * (pin % 4), 4) == i &&
 +                s->exti[now & BIT(pin) ? EXTI_RTSR : EXTI_FTSR] & BIT(pin)) {
@@ -4531,6 +4602,25 @@ index 0000000..6a4e2e6
 +    .impl = { .min_access_size = 4, .max_access_size = 4 },
 +};
 +
++bool stm32f1_io_sends(unsigned port, unsigned pin)
++{
++    const unsigned config = extract32(f1_gpio->port[port].cr[pin / 8], (pin % 8) * 4, 4);
++
++    return (config & 3) != 0 && (config & 8);
++}
++
++bool stm32f1_io_hears(unsigned port, unsigned pin)
++{
++    const unsigned config = extract32(f1_gpio->port[port].cr[pin / 8], (pin % 8) * 4, 4);
++
++    return config != 0 && ((config & 3) == 0 || (config & 8));
++}
++
++bool stm32f1_io_spi1_remapped(void)
++{
++    return f1_gpio->afio[1] & BIT(0);
++}
++
 +static void gpio_reset_hold(Object *obj, ResetType type)
 +{
 +    Stm32F1Gpio *s = STM32F1_GPIO(obj);
@@ -4546,6 +4636,7 @@ index 0000000..6a4e2e6
 +        p->locked = false;
 +        p->seen = port_idr(p);
 +    }
++    pins_changed(s);
 +    exti_update(s);
 +}
 +
@@ -4592,6 +4683,7 @@ index 0000000..6a4e2e6
 +        Stm32F1Gpio *s = STM32F1_GPIO(dev);
 +
 +        object_property_add_child(parent, "gpio", OBJECT(dev));
++        qdev_init_gpio_out_named(dev, s->select, "select", ARRAY_SIZE(s->select));
 +        memory_region_init_io(&s->afio_mem, OBJECT(s), &afio_ops, s, "afio", 0x400);
 +        memory_region_add_subregion(system, 0x40010000, &s->afio_mem);
 +        for (unsigned i = 0; i < GPIO_PORTS; i++) {
@@ -4618,12 +4710,352 @@ index 0000000..6a4e2e6
 +        sysbus_realize_and_unref(SYS_BUS_DEVICE(dev), &error_fatal);
 +    }
 +}
+diff --git a/hw/arm/stm32f1_spi.c b/hw/arm/stm32f1_spi.c
+new file mode 100644
+index 0000000..893cdb0
+--- /dev/null
++++ b/hw/arm/stm32f1_spi.c
+@@ -0,0 +1,334 @@
++/*
++ * stm32f1_spi.c -- the STM32F1's SPI1 and SPI2 as masters, for hull (see
++ * hw/arm/stm32_parts.h). From RM0008 rev 21 section 25 (RM0041's block is the
++ * same).
++ *
++ * A frame of 8 or 16 bits, either end first, takes its bits of the clock that
++ * BR divides PCLK to. DR is a buffer each way: one written while a frame goes
++ * out waits, TXE down, and goes as that ends; one received stays until DR is
++ * read, and the next to end before then is lost, OVR, cleared by a read of DR
++ * and then of SR. BSY while either is under way. RXONLY, and BIDIMODE
++ * receiving, clock for as long as SPE is set. A master whose NSS is low --
++ * SSM set and SSI not -- is none any more: MODF, its MSTR and SPE cleared. Its
++ * interrupt by TXEIE, RXNEIE and ERRIE. The parts see a byte at a time, a
++ * 16-bit frame's first half first.
++ *
++ * No part hears what is clocked with no pin on SCK, and none is heard, or
++ * hears, with none on MISO or MOSI: CRL's or CRH's alternate function output
++ * for the first and last, an input for MISO. SPI1's are PA5 to PA7, or PB3 to
++ * PB5 by AFIO_MAPR's SPI1_REMAP; SPI2's PB13 to PB15.
++ *
++ * A host that holds the emulator up is no overrun: a frame that would be lost
++ * waits until the firmware has been seen to leave RXNE for 50 us -- but where
++ * the machine's time is that of its instructions (-icount), when it is lost at
++ * its time.
++ *
++ * Not modelled: the slave mode, NSS as a pin, the CRC (CRCEN), I2S, and the
++ * DMA's requests.
++ *
++ * This code is licensed under the GPL version 2 or later, as QEMU's is.
++ */
++#include "qemu/osdep.h"
++#include "qemu/bitops.h"
++#include "qemu/host-utils.h"
++#include "qemu/log.h"
++#include "qemu/timer.h"
++#include "qapi/error.h"
++#include "hw/arm/stm32_parts.h"
++#include "hw/irq.h"
++#include "hw/qdev-clock.h"
++#include "hw/ssi/ssi.h"
++#include "hw/sysbus.h"
++#include "sysemu/cpu-timers.h"
++
++#define TYPE_STM32F1_SPI "stm32f1-spi"
++OBJECT_DECLARE_SIMPLE_TYPE(Stm32F1Spi, STM32F1_SPI)
++
++enum { CR1 = 0x00, CR2 = 0x04, SR = 0x08, DR = 0x0c, CRCPR = 0x10, I2SCFGR = 0x1c, I2SPR = 0x20 };
++enum { CR1_MSTR = BIT(2), CR1_SPE = BIT(6), CR1_LSBFIRST = BIT(7), CR1_SSI = BIT(8), CR1_SSM = BIT(9),
++       CR1_RXONLY = BIT(10), CR1_DFF = BIT(11), CR1_CRCEN = BIT(13), CR1_BIDIOE = BIT(14), CR1_BIDIMODE = BIT(15) };
++enum { CR2_RXDMAEN = BIT(0), CR2_TXDMAEN = BIT(1), CR2_ERRIE = BIT(5), CR2_RXNEIE = BIT(6), CR2_TXEIE = BIT(7) };
++enum { SR_RXNE = BIT(0), SR_TXE = BIT(1), SR_MODF = BIT(5), SR_OVR = BIT(6), SR_BSY = BIT(7) };
++
++#define LEFT_NS (50 * SCALE_US)
++
++struct Stm32F1Spi {
++    SysBusDevice parent;
++    MemoryRegion mem;
++    unsigned n;
++    Clock *clock;
++    SSIBus *bus;
++    QEMUTimer *timer;
++    qemu_irq irq;
++
++    uint32_t cr1, cr2, crcpr;
++    bool busy, waits, has;      /* a frame on the wire; one in DR to go, and one that came */
++    uint16_t shift, out, in;
++    int64_t end;                /* the frame's */
++    int64_t noticed;            /* when the firmware could first have seen RXNE, or 0 */
++    bool ovr, ovr_read, modf, modf_read;
++    bool said_pins;
++};
++
++static int64_t now_ns(void)
++{
++    return qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
++}
++
++/* A receiver that clocks without being given anything to send. */
++static bool listens(const Stm32F1Spi *s)
++{
++    return s->cr1 & CR1_BIDIMODE ? !(s->cr1 & CR1_BIDIOE) : !!(s->cr1 & CR1_RXONLY);
++}
++
++static uint32_t status(const Stm32F1Spi *s)
++{
++    return (s->has ? SR_RXNE : 0) | (s->waits ? 0 : SR_TXE) | (s->modf ? SR_MODF : 0) | (s->ovr ? SR_OVR : 0) |
++           (s->busy || (s->waits && (s->cr1 & CR1_SPE)) ? SR_BSY : 0);
++}
++
++static uint16_t reversed(const Stm32F1Spi *s, uint16_t frame)
++{
++    return !(s->cr1 & CR1_LSBFIRST) ? frame : s->cr1 & CR1_DFF ? revbit16(frame) : revbit8(frame);
++}
++
++static void begin(Stm32F1Spi *s, int64_t at)
++{
++    const uint64_t hz = clock_get_hz(s->clock) >> (extract32(s->cr1, 3, 3) + 1);
++    const unsigned bits = s->cr1 & CR1_DFF ? 16 : 8;
++
++    if (s->busy || (s->cr1 & (CR1_SPE | CR1_MSTR)) != (CR1_SPE | CR1_MSTR) || hz == 0 || !(s->waits || listens(s))) {
++        return;
++    }
++    s->shift = listens(s) ? 0xffff : s->out;
++    s->waits = s->waits && listens(s);
++    s->busy = true;
++    s->end = at + MAX((int64_t) muldiv64(bits, NANOSECONDS_PER_SECOND, hz), 1);
++}
++
++/* The frame's end: what the part gave for what it was sent. */
++static void shifted(Stm32F1Spi *s)
++{
++    static const uint8_t pins[3][2] = { { 0, 5 }, { 1, 3 }, { 1, 13 } };
++    const uint8_t *first = pins[s->n ? 2 : stm32f1_io_spi1_remapped() ? 1 : 0];
++    const unsigned miso = s->cr1 & CR1_BIDIMODE ? 2 : 1;
++    uint16_t out = reversed(s, s->shift), in = 0;
++
++    s->busy = false;
++    if (stm32f1_io_sends(first[0], first[1])) {
++        if (!stm32f1_io_sends(first[0], first[1] + 2)) {
++            out = 0xffff;
++        }
++        for (unsigned i = s->cr1 & CR1_DFF ? 2 : 1; i-- > 0;) {
++            in = in << 8 | (QTAILQ_EMPTY(&BUS(s->bus)->children) ? 0xff : ssi_transfer(s->bus, out >> 8 * i & 0xff) & 0xff);
++        }
++    } else if (!s->said_pins) {
++        s->said_pins = true;
++        qemu_log_mask(LOG_GUEST_ERROR, "stm32f1 spi%u: it sends with no pin on its clock, P%c%u not an alternate "
++                      "function's output (CRL, CRH): no part sees it\n", s->n + 1, 'A' + first[0], first[1]);
++    }
++    if (miso == 1 && !stm32f1_io_hears(first[0], first[1] + 1)) {
++        in = 0;
++    }
++    if ((s->cr1 & (CR1_BIDIMODE | CR1_BIDIOE)) == (CR1_BIDIMODE | CR1_BIDIOE)) {
++        return;             /* it only sends: nothing is received */
++    }
++    if (s->has) {
++        s->ovr = true;
++        s->ovr_read = false;
++        return;
++    }
++    s->in = reversed(s, in);
++    s->has = true;
++    s->noticed = 0;
++}
++
++/* As far as the machine's time has come. */
++static void step(Stm32F1Spi *s)
++{
++    const int64_t now = now_ns();
++    int64_t next = 0;
++
++    /* A receiver the host held up does not make up for what it would have had. */
++    if (s->busy && listens(s) && now - s->end > SCALE_MS) {
++        s->end = now;
++    }
++    while (s->busy && s->end <= now) {
++        if (s->has && !s->ovr && !icount_enabled() && (s->noticed == 0 || now - s->noticed < LEFT_NS)) {
++            s->noticed = s->noticed ? s->noticed : now;
++            next = s->noticed + LEFT_NS;
++            break;
++        }
++        shifted(s);
++        begin(s, s->end);
++    }
++    qemu_set_irq(s->irq, ((s->cr2 & CR2_TXEIE) && !s->waits) || ((s->cr2 & CR2_RXNEIE) && s->has) ||
++                 ((s->cr2 & CR2_ERRIE) && (s->ovr || s->modf)));
++    /* A program that waits asks; an interrupt has to come by itself. */
++    if (s->busy && (s->cr2 & (CR2_TXEIE | CR2_RXNEIE | CR2_ERRIE))) {
++        timer_mod(s->timer, next ? next : s->end);
++    }
++}
++
++static void spi_over(void *opaque)
++{
++    step(opaque);
++}
++
++static bool clocked(const Stm32F1Spi *s)
++{
++    if (clock_get_hz(s->clock) != 0) {
++        return true;
++    }
++    qemu_log_mask(LOG_GUEST_ERROR, "stm32f1 spi%u: used with its clock off (RCC_%s)\n", s->n + 1,
++                  s->n == 0 ? "APB2ENR SPI1EN" : "APB1ENR SPI2EN");
++    return false;
++}
++
++static uint64_t spi_read(void *opaque, hwaddr at, unsigned size)
++{
++    Stm32F1Spi *s = opaque;
++    uint32_t value = 0;
++
++    if (!clocked(s)) {
++        return 0;
++    }
++    step(s);
++    switch (at & ~3u) {
++    case CR1:
++        return s->cr1;
++    case CR2:
++        return s->cr2;
++    case SR:
++        value = status(s);
++        s->modf_read = s->modf;
++        if (s->ovr_read) {          /* DR was read before it: it is over */
++            s->ovr = s->ovr_read = false;
++        }
++        break;
++    case DR:
++        value = s->in;
++        s->has = false;
++        s->noticed = 0;
++        s->ovr_read = s->ovr;
++        break;
++    case CRCPR:
++        return s->crcpr;
++    case I2SPR:
++        return 2;
++    default:
++        return 0;
++    }
++    step(s);
++    return value;
++}
++
++static void spi_write(void *opaque, hwaddr at, uint64_t value, unsigned size)
++{
++    Stm32F1Spi *s = opaque;
++
++    if (!clocked(s)) {
++        return;
++    }
++    step(s);
++    switch (at & ~3u) {
++    case CR1:
++        if (value & CR1_CRCEN) {
++            qemu_log_mask(LOG_UNIMP, "stm32f1 spi%u: its CRC (CRCEN)\n", s->n + 1);
++        }
++        if ((value ^ s->cr1) & CR1_DFF && s->cr1 & CR1_SPE) {
++            qemu_log_mask(LOG_GUEST_ERROR, "stm32f1 spi%u: DFF changed with SPE set\n", s->n + 1);
++        }
++        s->cr1 = value & 0xffff;
++        if (s->modf_read) {
++            s->modf = s->modf_read = false;
++        }
++        if ((s->cr1 & (CR1_MSTR | CR1_SSM | CR1_SSI)) == (CR1_MSTR | CR1_SSM)) {
++            qemu_log_mask(LOG_GUEST_ERROR, "stm32f1 spi%u: a master with SSM set and SSI clear takes its NSS for low: "
++                          "MODF, and MSTR and SPE are cleared\n", s->n + 1);
++            s->modf = true;
++            s->modf_read = false;
++            s->cr1 &= ~(CR1_MSTR | CR1_SPE);
++        }
++        if ((s->cr1 & (CR1_SPE | CR1_MSTR)) == CR1_SPE) {
++            qemu_log_mask(LOG_UNIMP, "stm32f1 spi%u: the slave mode\n", s->n + 1);
++        }
++        break;
++    case CR2:
++        if (value & (CR2_RXDMAEN | CR2_TXDMAEN)) {
++            qemu_log_mask(LOG_UNIMP, "stm32f1 spi%u: requests to the DMA\n", s->n + 1);
++        }
++        s->cr2 = value & 0xe7;
++        break;
++    case DR:
++        if (s->waits) {
++            qemu_log_mask(LOG_GUEST_ERROR, "stm32f1 spi%u: DR written with TXE down: the frame there is lost\n",
++                          s->n + 1);
++        }
++        s->out = value;
++        s->waits = true;
++        break;
++    case CRCPR:
++        s->crcpr = value & 0xffff;
++        break;
++    case I2SCFGR:
++        if (value & BIT(11)) {
++            qemu_log_mask(LOG_UNIMP, "stm32f1 spi%u: I2S\n", s->n + 1);
++        }
++        break;
++    default:
++        break;
++    }
++    begin(s, now_ns());
++    step(s);
++}
++
++static const MemoryRegionOps spi_ops = {
++    .read = spi_read, .write = spi_write, .endianness = DEVICE_LITTLE_ENDIAN,
++    .impl = { .min_access_size = 1, .max_access_size = 4 },
++    .valid = { .min_access_size = 1, .max_access_size = 4 },
++};
++
++static void spi_reset_hold(Object *obj, ResetType type)
++{
++    Stm32F1Spi *s = STM32F1_SPI(obj);
++
++    timer_del(s->timer);
++    s->cr1 = s->cr2 = 0;
++    s->crcpr = 7;
++    s->busy = s->waits = s->has = s->ovr = s->ovr_read = s->modf = s->modf_read = s->said_pins = false;
++    s->in = s->out = 0;
++    s->noticed = 0;
++    qemu_set_irq(s->irq, 0);
++}
++
++static void spi_class_init(ObjectClass *klass, void *data)
++{
++    RESETTABLE_CLASS(klass)->phases.hold = spi_reset_hold;
++    DEVICE_CLASS(klass)->user_creatable = false;
++}
++
++static const TypeInfo spi_types[] = {
++    { .name = TYPE_STM32F1_SPI, .parent = TYPE_SYS_BUS_DEVICE, .instance_size = sizeof(Stm32F1Spi),
++      .class_init = spi_class_init },
++};
++
++DEFINE_TYPES(spi_types)
++
++void stm32f1_spi_create(Object *parent, MemoryRegion *system, unsigned n, hwaddr base, Clock *clock, qemu_irq irq)
++{
++    DeviceState *dev = qdev_new(TYPE_STM32F1_SPI);
++    Stm32F1Spi *s = STM32F1_SPI(dev);
++    g_autofree char *name = g_strdup_printf("spi%u", n + 1);
++
++    object_property_add_child(parent, name, OBJECT(dev));
++    s->n = n;
++    s->irq = irq;
++    s->clock = qdev_init_clock_in(dev, "pclk", NULL, NULL, 0);
++    clock_set_source(s->clock, clock);
++    s->bus = ssi_create_bus(dev, "ssi");
++    s->timer = timer_new_ns(QEMU_CLOCK_VIRTUAL, spi_over, s);
++    memory_region_init_io(&s->mem, OBJECT(s), &spi_ops, s, name, 0x400);
++    memory_region_add_subregion(system, base, &s->mem);
++    sysbus_realize_and_unref(SYS_BUS_DEVICE(dev), &error_fatal);
++}
 diff --git a/hw/arm/stm32l4_bus.c b/hw/arm/stm32l4_bus.c
 new file mode 100644
-index 0000000..2455a9a
+index 0000000..ee03851
 --- /dev/null
 +++ b/hw/arm/stm32l4_bus.c
-@@ -0,0 +1,1315 @@
+@@ -0,0 +1,1337 @@
 +/*
 + * stm32l4_bus.c -- see hw/arm/stm32_parts.h. The STM32L4x5's SPI1 to SPI3
 + * (RM0351 section 42) and I2C1 to I2C3 (section 39) as masters, and the two
@@ -5215,17 +5647,23 @@ index 0000000..2455a9a
 +    }
 +}
 +
++/* The frames whose time is past, `within` a register's access or not: a host
++ * late by some makes them up, each at its own time. */
++static void spi_catch_up(Stm32l4Spi *s, bool within)
++{
++    while (s->busy && s->end <= now_ns()) {
++        spi_shifted(s);
++        spi_update(s, within);
++        spi_begin(s, s->end);
++        spi_update(s, within);
++    }
++}
++
 +static void spi_tick(void *opaque)
 +{
 +    Stm32l4Spi *s = opaque;
 +
-+    /* A host late by some frames makes them up, each at its own time. */
-+    while (s->busy && s->end <= now_ns()) {
-+        spi_shifted(s);
-+        spi_update(s, false);
-+        spi_begin(s, s->end);
-+        spi_update(s, false);
-+    }
++    spi_catch_up(s, false);
 +    if (s->busy) {
 +        timer_mod(s->timer, s->end);
 +    }
@@ -5258,6 +5696,12 @@ index 0000000..2455a9a
 +
 +    if (!spi_clocked(s)) {
 +        return 0;
++    }
++    /* Firmware that polls has its frame when its time is past, not when the
++     * emulator's own thread comes to the timer: 4 ms a byte on a busy host. */
++    spi_catch_up(s, true);
++    if (s->busy) {
++        timer_mod(s->timer, s->end);
 +    }
 +    switch (at & ~3u) {
 +    case SPI_CR1:
@@ -5536,9 +5980,9 @@ index 0000000..2455a9a
 +    }
 +}
 +
-+static void i2c_done(void *opaque)
++/* What was on the wire is done, seen `within` a register's access or not. */
++static void i2c_over(Stm32l4I2c *s, bool within)
 +{
-+    Stm32l4I2c *s = opaque;
 +    const Wire wire = s->wire;
 +    const bool reads = s->cr2 & I2C_RD_WRN;
 +
@@ -5585,7 +6029,12 @@ index 0000000..2455a9a
 +        break;
 +    }
 +    i2c_next(s);
-+    i2c_update(s, false);
++    i2c_update(s, within);
++}
++
++static void i2c_done(void *opaque)
++{
++    i2c_over(opaque, false);
 +}
 +
 +static bool i2c_clocked(const Stm32l4I2c *s)
@@ -5616,6 +6065,11 @@ index 0000000..2455a9a
 +
 +    if (!i2c_clocked(s)) {
 +        return 0;
++    }
++    /* As an SPI's: when its time is past, not when the timer is come to. */
++    if (timer_pending(s->timer) && timer_expired(s->timer, now_ns())) {
++        timer_del(s->timer);
++        i2c_over(s, true);
 +    }
 +    switch (at) {
 +    case I2C_CR1:
@@ -6692,10 +7146,10 @@ index cc41935..6ca311d 100644
 +
 +DEFINE_MACHINE("bluepill", bluepill_machine_init)
 diff --git a/hw/avr/Kconfig b/hw/avr/Kconfig
-index b29937b..a24b268 100644
+index b29937b..4146aea 100644
 --- a/hw/avr/Kconfig
 +++ b/hw/avr/Kconfig
-@@ -3,6 +3,10 @@ config AVR_ATMEGA_MCU
+@@ -3,10 +3,15 @@ config AVR_ATMEGA_MCU
      select AVR_TIMER16
      select AVR_USART
      select AVR_POWER
@@ -6706,6 +7160,11 @@ index b29937b..a24b268 100644
  
  config ARDUINO
      bool
+     default y
+     depends on AVR
++    select SPI_CARD
+     select AVR_ATMEGA_MCU
+     select UNIMP
 diff --git a/hw/avr/arduino.c b/hw/avr/arduino.c
 index 48ef478..5f4d1db 100644
 --- a/hw/avr/arduino.c
@@ -6799,10 +7258,10 @@ index 31c8992..f88a9ee 100644
  static Property atmega_props[] = {
 diff --git a/hw/avr/atmega_parts.c b/hw/avr/atmega_parts.c
 new file mode 100644
-index 0000000..494c23e
+index 0000000..e9b9927
 --- /dev/null
 +++ b/hw/avr/atmega_parts.c
-@@ -0,0 +1,1085 @@
+@@ -0,0 +1,1089 @@
 +/*
 + * atmega_parts.c -- see hw/avr/atmega_parts.h; after Microchip's DS40002061B
 + * (ATmega328P) and DS40002211A (ATmega2560).
@@ -6889,6 +7348,7 @@ index 0000000..494c23e
 +    MemoryRegion spi_mem;
 +    SSIBus *spi;
 +    qemu_irq select, spi_irq;
++    qemu_irq pin_out[8 * PORTS];    /* "select": each pin's level, for a card's */
 +    QEMUTimer *spi_timer;
 +    int64_t spi_ready;      /* when the byte on its way is over */
 +    uint8_t spcr, spsr, spi_in, spi_next;
@@ -7501,8 +7961,11 @@ index 0000000..494c23e
 +{
 +    const uint8_t pin = s->config.mega ? 1 << 4 : 1 << 2;
 +
-+    if (p->b && s->spi) {
++    if (p->b) {
 +        qemu_set_irq(s->select, !(p->ddr & pin) || (p->port & pin));
++    }
++    for (unsigned i = 0; i < 8; i++) {
++        qemu_set_irq(s->pin_out[8 * p->letter + i], !(p->ddr & 1 << i) || (p->port & 1 << i));
 +    }
 +}
 +
@@ -7589,7 +8052,7 @@ index 0000000..494c23e
 +            s->spi_seen = false;
 +        }
 +        if ((s->spcr & (SPE | MSTR)) == (SPE | MSTR)) {
-+            s->spi_next = s->spi ? ssi_transfer(s->spi, value) : 0xff;
++            s->spi_next = QTAILQ_EMPTY(&BUS(s->spi)->children) ? 0xff : ssi_transfer(s->spi, value);
 +            s->spi_ready = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) +
 +                           muldiv64(8 * divide[s->spcr & 3] >> (s->spsr & SPI2X), NANOSECONDS_PER_SECOND, s->config.xtal_hz);
 +            /* A program that waits asks; an interrupt has to come by itself. */
@@ -7786,6 +8249,8 @@ index 0000000..494c23e
 +     * modules for an Uno wire it, select on pin 10 and INT on pin 2 (INT0),
 +     * for -nic user,model=enc28j60; or an MCP2515 wired the same, for
 +     * -machine mcp2515=CAN-BUS. One of them: all answer on pin 10. */
++    s->spi = ssi_create_bus(dev, "spi");
++    qdev_init_gpio_out_named(dev, s->pin_out, "select", ARRAY_SIZE(s->pin_out));
 +    s->spi_timer = timer_new_ns(QEMU_CLOCK_VIRTUAL, spi_over, s);
 +    s->spi_irq = vector(s, config->mega ? 25 : 18);
 +    map(s, &s->spi_mem, &spi_ops, s, "atmega.spi", 0x4c, 3);
@@ -7809,7 +8274,6 @@ index 0000000..494c23e
 +        if (net) {
 +            DeviceState *chip = qdev_new(wiznet ? "w5500" : "enc28j60");
 +
-+            s->spi = ssi_create_bus(dev, "spi");
 +            qdev_set_nic_properties(chip, net);
 +            ssi_realize_and_unref(chip, s->spi, &error_fatal);
 +            if (microchip) {
@@ -7826,7 +8290,6 @@ index 0000000..494c23e
 +
 +        object_property_set_str(OBJECT(chip), "canbus", mcp2515, &error_fatal);
 +        object_property_add_child(qdev_get_machine(), "can", OBJECT(chip));
-+        s->spi = ssi_create_bus(dev, "spi");
 +        ssi_realize_and_unref(chip, s->spi, &error_fatal);
 +        qdev_init_gpio_in_named(dev, pin_driven, "pd", 8);
 +        pin_driven(s, 2, 1);
@@ -42096,13 +42559,14 @@ index 7ee3fd6..e5ca41b 100644
                            TYPE_ESP_EFUSE, ESP_EFUSE_IO_RANGE_SIZE);
      sysbus_init_mmio(sbd, &s->iomem);
 diff --git a/hw/riscv/Kconfig b/hw/riscv/Kconfig
-index f0ddccb..3741ab7 100644
+index f0ddccb..075e19e 100644
 --- a/hw/riscv/Kconfig
 +++ b/hw/riscv/Kconfig
-@@ -116,14 +116,23 @@ config RISCV_ESP32C3
+@@ -116,14 +116,25 @@ config RISCV_ESP32C3
      bool
      default y
      depends on RISCV32
++    select SPI_CARD
 +    select I2C
 +    select SSI
 +    select TMP105
@@ -42117,6 +42581,7 @@ index f0ddccb..3741ab7 100644
      bool
      default y
      depends on RISCV32
++    select SPI_CARD
 +    select I2C
 +    select SSI
 +    select TMP105
@@ -42955,6 +43420,986 @@ index 7869ee5..0566fa3 100644
  }
  
  static void esp32p4_machine_class_init(ObjectClass *oc, void *data)
+diff --git a/hw/sd/Kconfig b/hw/sd/Kconfig
+index 684e6bd..a50f948 100644
+--- a/hw/sd/Kconfig
++++ b/hw/sd/Kconfig
+@@ -10,6 +10,10 @@ config SSI_SD
+ config SD
+     bool
+ 
++config SPI_CARD
++    bool
++    depends on SSI
++
+ config SDHCI
+     bool
+     select SD
+diff --git a/hw/sd/meson.build b/hw/sd/meson.build
+index 1c0d124..cb6d7d8 100644
+--- a/hw/sd/meson.build
++++ b/hw/sd/meson.build
+@@ -3,6 +3,7 @@ system_ss.add(when: 'CONFIG_SD', if_true: files('sd.c', 'core.c'))
+ system_ss.add(when: 'CONFIG_SDHCI', if_true: files('sdhci.c'))
+ system_ss.add(when: 'CONFIG_SDHCI_PCI', if_true: files('sdhci-pci.c'))
+ system_ss.add(when: 'CONFIG_SSI_SD', if_true: files('ssi-sd.c'))
++system_ss.add(when: 'CONFIG_SPI_CARD', if_true: files('spi_card.c'))
+ 
+ system_ss.add(when: 'CONFIG_OMAP', if_true: files('omap_mmc.c'))
+ system_ss.add(when: 'CONFIG_RASPI', if_true: files('bcm2835_sdhost.c'))
+diff --git a/hw/sd/spi_card.c b/hw/sd/spi_card.c
+new file mode 100644
+index 0000000..6e54c7d
+--- /dev/null
++++ b/hw/sd/spi_card.c
+@@ -0,0 +1,947 @@
++/*
++ * spi_card.c -- an SD card on a microcontroller's SPI, for hull: an SDSC, SDHC
++ * or SDXC card by the size of its image, in SPI mode as the SD Physical Layer
++ * Simplified Specification 9.00 has it, chapter 7 and 5.
++ *
++ * `-drive if=none,id=card,format=raw,file=F -device spi-card,drive=card,
++ * spi=2,select=5`: `spi` the controller's number, as the chip's maker counts
++ * them, and `select` the pin its DAT3 is on -- a number on an ESP, PA4 on an
++ * STM32, PB2 on an AVR, whose one SPI is 0. The image is its blocks, a whole
++ * number of 512 KiB: to 2 GiB an SDSC, addressed by the byte, to 32 GiB an
++ * SDHC, above it an SDXC, both addressed by the block.
++ *
++ * It is a card as strict as the specification: it is in SD mode until a CMD0
++ * whose CRC7 is right comes with its select low, after the 74 clocks it must
++ * have had with its select high; it takes CMD0's and CMD8's CRC seriously and
++ * everybody's from CMD59 on, a block's CRC16 with them; an SDHC stays busy for
++ * a host that never sent CMD8, or ACMD41 without HCS; and what it is told that
++ * it cannot do it refuses by the bits of R1 and R2. Each such refusal is
++ * logged as a guest error, with why. Initializing takes it 10 ms, a block's
++ * reading 100 us, its programming 300 us and an erase 2 ms, of the machine's
++ * time: it says busy, or nothing, as long.
++ *
++ * It keeps its power through a reset of the board, as a card in a socket does:
++ * one left in the middle of a block is in the middle of it still.
++ *
++ * What goes wrong with it: `bad=7/100` are blocks that cannot be read or
++ * programmed; `cut=N` is the block whose programming the power goes in, the
++ * half of it new, the machine started again or ended as its flash-cut does.
++ * `present`, written as it runs, pulls it out of its socket and puts it back.
++ * `shows` is its kind and blocks, `absent`, `waiting` (in SD mode), `idle` or
++ * `ready`, and the blocks read, written and refused.
++ *
++ * Not modelled: its SD mode, the lock by a password (CMD42), its write
++ * protection, by the groups, by the CSD (CMD27) or by its tab, the clock's rate
++ * (400 kHz at most before it is ready), and the current it takes.
++ *
++ * This code is licensed under the GPL version 2 or later, as QEMU's is.
++ */
++
++#include "qemu/osdep.h"
++#include "qemu/cutils.h"
++#include "qemu/error-report.h"
++#include "qemu/log.h"
++#include "qemu/module.h"
++#include "qemu/timer.h"
++#include "qemu/units.h"
++#include "qapi/error.h"
++#include "hw/block/flash_cut.h"
++#include "hw/block/flash_fault.h"
++#include "hw/boards.h"
++#include "hw/irq.h"
++#include "hw/qdev-properties.h"
++#include "hw/qdev-properties-system.h"
++#include "hw/ssi/ssi.h"
++#include "qom/object.h"
++#include "sysemu/block-backend.h"
++
++#define TYPE_SPI_CARD "spi-card"
++OBJECT_DECLARE_SIMPLE_TYPE(SpiCard, SPI_CARD)
++#define TYPE_SPI_CARD_CHIP "spi-card-chip"
++OBJECT_DECLARE_SIMPLE_TYPE(SpiCardChip, SPI_CARD_CHIP)
++
++#define BLOCK       512u
++#define UNIT        (512 * KiB)
++#define INIT_NS     (10 * SCALE_MS)
++#define READ_NS     (100 * SCALE_US)
++#define PROGRAM_NS  (300 * SCALE_US)
++#define ERASE_NS    (2 * SCALE_MS)
++
++enum {
++    R1_IDLE = 0x01, R1_ILLEGAL = 0x04, R1_CRC = 0x08, R1_ERASE_SEQUENCE = 0x10, R1_ADDRESS = 0x20,
++    R1_PARAMETER = 0x40,
++};
++enum { R2_ERROR = 0x04, R2_ECC = 0x10, R2_ERASE_PARAMETER = 0x40, R2_RANGE = 0x80 };
++enum { TOKEN_BLOCK = 0xfe, TOKEN_MANY = 0xfc, TOKEN_STOP = 0xfd };
++enum { ERROR_ECC = 0x04, ERROR_RANGE = 0x08 };          /* a data error token's */
++enum { TAKEN = 0x05, BAD_CRC = 0x0b, NOT_WRITTEN = 0x0d };
++
++typedef enum Giving { GIVES_NOTHING, GIVES_ONE, GIVES_MANY } Giving;
++typedef enum Taking { TAKES_NOTHING, TAKES_ONE, TAKES_MANY } Taking;
++
++/* What is on the bus, of the SpiCard that -device makes. */
++struct SpiCardChip {
++    SSIPeripheral parent_obj;
++    SpiCard *card;
++};
++
++struct SpiCard {
++    DeviceState parent_obj;
++    BlockBackend *blk;
++    uint32_t spi;
++    char *select_pin, *bad_blocks;
++    uint32_t cut;
++    GHashTable *bad;
++    SSIBus *bus;
++    uint64_t blocks;
++    bool high_capacity;
++    bool present;
++    bool selected;
++
++    /* From its power on. */
++    unsigned woken;             /* bytes clocked with its select high, to 10 */
++    bool spi_mode, idle, checks, app, asked_8;
++    int64_t ready_at;           /* when it has initialized, or 0 */
++    int64_t busy_until;
++    uint32_t length;            /* CMD16's */
++    uint8_t r2;                 /* R2's second byte, until CMD13 reads it */
++    bool erase_from_set, erase_to_set;
++    uint64_t erase_from, erase_to;
++    uint32_t well_written;
++
++    uint8_t frame[6];
++    unsigned framed;
++    uint8_t out[8];             /* a response, the card's next bytes */
++    unsigned out_at, out_count;
++
++    Giving giving;
++    uint8_t data[1 + BLOCK + 2];
++    unsigned data_at, data_count;
++    int64_t data_ready;
++    Taking taking;
++    bool in_block;              /* after the token that begins one */
++    uint8_t got[BLOCK + 2];
++    unsigned got_count;
++    uint64_t at;                /* the block, or an SDSC's byte, given or taken next */
++    bool said_stray;
++
++    uint64_t read, written, refused;
++};
++
++static int64_t now_ns(void)
++{
++    return qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
++}
++
++static uint8_t crc7(const uint8_t *bytes, size_t count)
++{
++    uint8_t crc = 0;
++
++    for (size_t i = 0; i < count; i++) {
++        crc ^= bytes[i];
++        for (unsigned bit = 0; bit < 8; bit++) {
++            crc = crc & 0x80 ? crc << 1 ^ 0x12 : crc << 1;
++        }
++    }
++    return crc | 1;             /* as it is sent, with the end bit */
++}
++
++static uint16_t crc16(const uint8_t *bytes, size_t count)
++{
++    uint16_t crc = 0;
++
++    for (size_t i = 0; i < count; i++) {
++        crc ^= bytes[i] << 8;
++        for (unsigned bit = 0; bit < 8; bit++) {
++            crc = crc & 0x8000 ? crc << 1 ^ 0x1021 : crc << 1;
++        }
++    }
++    return crc;
++}
++
++static void G_GNUC_PRINTF(1, 2) wrong(const char *format, ...)
++{
++    va_list words;
++    g_autofree char *said = NULL;
++
++    va_start(words, format);
++    said = g_strdup_vprintf(format, words);
++    va_end(words);
++    qemu_log_mask(LOG_GUEST_ERROR, "sd card: %s\n", said);
++}
++
++static void card_power_on(SpiCard *s)
++{
++    s->woken = 0;
++    s->spi_mode = s->checks = s->app = s->asked_8 = false;
++    s->idle = true;
++    s->ready_at = s->busy_until = 0;
++    s->length = BLOCK;
++    s->r2 = 0;
++    s->erase_from_set = s->erase_to_set = false;
++    s->well_written = 0;
++    s->framed = s->out_at = s->out_count = 0;
++    s->giving = GIVES_NOTHING;
++    s->taking = TAKES_NOTHING;
++    s->in_block = false;
++    s->said_stray = false;
++}
++
++/* The board's power off and on, and the card's with it. */
++static void power_returns(void *opaque)
++{
++    card_power_on(opaque);
++}
++
++static bool is_bad(const SpiCard *s, uint64_t block)
++{
++    return s->bad && g_hash_table_contains(s->bad, &block);
++}
++
++/* --- what it gives --------------------------------------------------------------- */
++
++static void answer(SpiCard *s, uint8_t r1)
++{
++    s->out_at = 0;
++    s->out_count = 0;
++    s->out[s->out_count++] = 0xff;              /* NCR, one byte of its one to eight */
++    s->out[s->out_count++] = r1;
++}
++
++static void gives(SpiCard *s, Giving giving, unsigned count)
++{
++    stw_be_p(s->data + 1 + count, crc16(s->data + 1, count));
++    s->data[0] = TOKEN_BLOCK;
++    s->giving = giving;
++    s->data_at = 0;
++    s->data_count = 1 + count + 2;
++    s->data_ready = now_ns() + READ_NS;
++}
++
++/* The block at `s->at`, or why it cannot be had. */
++static void gives_block(SpiCard *s, Giving giving)
++{
++    const uint64_t size = s->blocks * BLOCK;
++    const uint64_t byte = s->high_capacity ? s->at * BLOCK : s->at;
++
++    if (byte >= size) {
++        s->data[0] = ERROR_RANGE;
++        s->r2 |= R2_RANGE;
++    } else if (is_bad(s, byte / BLOCK) || blk_pread(s->blk, byte, s->length, s->data + 1, 0) < 0) {
++        s->data[0] = ERROR_ECC;
++        s->r2 |= R2_ECC;
++    } else {
++        gives(s, giving, s->length);
++        s->at += s->high_capacity ? 1 : s->length;
++        s->read++;
++        return;
++    }
++    s->refused++;
++    s->giving = giving;
++    s->data_at = 0;
++    s->data_count = 1;
++    s->data_ready = now_ns() + READ_NS;
++}
++
++static uint8_t give_next(SpiCard *s)
++{
++    uint8_t byte;
++
++    if (now_ns() < s->data_ready) {
++        return 0xff;
++    }
++    byte = s->data[s->data_at++];
++    if (s->data_at == s->data_count) {
++        /* After an error's token a card gives no more, until it is stopped. */
++        if (s->giving == GIVES_MANY && s->data_count > 1) {
++            gives_block(s, GIVES_MANY);
++        } else if (s->giving == GIVES_MANY) {
++            s->data_at = 0;
++            s->data_ready = INT64_MAX;
++        } else {
++            s->giving = GIVES_NOTHING;
++        }
++    }
++    return byte;
++}
++
++/* --- its registers ---------------------------------------------------------------- */
++
++static void gives_csd(SpiCard *s)
++{
++    uint8_t *d = s->data + 1;
++
++    memset(d, 0, 16);
++    d[3] = 0x32;                                /* 25 MHz */
++    d[4] = 0x53;                                /* the classes 0, 2, 4, 5, 8 and 10 */
++    d[10] = 0x7f;                               /* erased by the block */
++    d[11] = 0x80;
++    d[12] = 0x0a;
++    d[13] = 0x40;
++    if (s->high_capacity) {
++        const uint32_t size = s->blocks * BLOCK / UNIT - 1;
++
++        d[0] = 0x40;
++        d[1] = 0x0e;
++        d[5] = 0x59;
++        d[7] = size >> 16;
++        d[8] = size >> 8;
++        d[9] = size;
++    } else {
++        /* (C_SIZE + 1) << (C_SIZE_MULT + 2) blocks of 1 << READ_BL_LEN, that
++         * 9, and 10 for the 2 GiB that 9 cannot say. */
++        const unsigned shift = s->blocks * BLOCK > 1 * GiB ? 10 : 9;
++        uint64_t units = s->blocks * BLOCK >> shift >> 2;
++        unsigned multiplier = 0;
++        uint32_t size;
++
++        while (units > 4096) {
++            units >>= 1;
++            multiplier++;
++        }
++        size = units - 1;
++        d[1] = 0x26;
++        d[5] = 0x50 | shift;
++        d[6] = 0x80 | size >> 10;               /* a part of a block may be read */
++        d[7] = size >> 2;
++        d[8] = (size & 3) << 6 | 0x2d;
++        d[9] = 0xb4 | multiplier >> 1;
++        d[10] |= (multiplier & 1) << 7;
++        d[12] = 0x08 | shift >> 2;
++        d[13] = (shift & 3) << 6;
++    }
++    d[15] = crc7(d, 15);
++    gives(s, GIVES_ONE, 16);
++}
++
++static void gives_cid(SpiCard *s)
++{
++    uint8_t *d = s->data + 1;
++
++    memset(d, 0, 16);
++    memcpy(d, "\0hullCARD", 8);                 /* MID 0, OID "hu", PNM "llCAR" */
++    d[8] = 0x10;
++    stl_be_p(d + 9, 1);
++    d[13] = 0x01;                               /* January 2027 */
++    d[14] = 0xb1;
++    d[15] = crc7(d, 15);
++    gives(s, GIVES_ONE, 16);
++}
++
++static void gives_scr(SpiCard *s)
++{
++    uint8_t *d = s->data + 1;
++
++    memset(d, 0, 8);
++    d[0] = 0x02;                                /* version 2.00 or 3.0X */
++    d[1] = s->high_capacity ? s->blocks * BLOCK > 32 * GiB ? 0x45 : 0x35 : 0x25;
++    d[2] = 0x80;                                /* 3.0X, and erased a block is 0s */
++    gives(s, GIVES_ONE, 8);
++}
++
++/* CMD6: the access mode, default or high speed, is all there is to choose. */
++static void gives_functions(SpiCard *s, uint32_t argument)
++{
++    const unsigned mode = argument & 15;
++    uint8_t *d = s->data + 1;
++
++    memset(d, 0, 64);
++    d[1] = 100;
++    for (unsigned group = 0; group < 6; group++) {
++        d[2 + 2 * group] = 0x80;
++        d[3 + 2 * group] = group == 5 ? 0x03 : 0x01;
++    }
++    d[16] = mode <= 1 ? mode : mode == 15 ? 0 : 15;
++    gives(s, GIVES_ONE, 64);
++}
++
++/* --- what it takes ---------------------------------------------------------------- */
++
++static bool card_programs(SpiCard *s, uint64_t block, const uint8_t *bytes)
++{
++    if (s->cut && s->written + 1 == s->cut) {
++        /* Half of it is new as the supply goes. */
++        if (blk_pwrite(s->blk, block * BLOCK, BLOCK / 2, bytes, 0) < 0) {
++            error_report("sd card: block %" PRIu64 " could not be written to its image", block);
++        }
++        s->written++;
++        blk_flush(s->blk);
++        flash_cut_power();
++        return true;
++    }
++    if (blk_pwrite(s->blk, block * BLOCK, BLOCK, bytes, 0) < 0) {
++        error_report("sd card: block %" PRIu64 " could not be written to its image", block);
++        return false;
++    }
++    s->written++;
++    return true;
++}
++
++static void block_taken(SpiCard *s)
++{
++    const uint64_t block = s->high_capacity ? s->at : s->at / BLOCK;
++    uint8_t said = TAKEN;
++
++    s->in_block = false;
++    if (s->checks && lduw_be_p(s->got + BLOCK) != crc16(s->got, BLOCK)) {
++        wrong("a block's CRC16 is wrong, and CMD59 turned them on: it is not written");
++        said = BAD_CRC;
++    } else if (block >= s->blocks) {
++        wrong("a write goes on past its last block, %" PRIu64, s->blocks - 1);
++        s->r2 |= R2_RANGE;
++        said = NOT_WRITTEN;
++    } else if (is_bad(s, block) || !card_programs(s, block, s->got)) {
++        s->r2 |= R2_ERROR;
++        said = NOT_WRITTEN;
++    } else {
++        s->well_written++;
++        s->at += s->high_capacity ? 1 : BLOCK;
++        s->busy_until = now_ns() + PROGRAM_NS;
++    }
++    s->refused += said != TAKEN;
++    s->out_at = 0;
++    s->out_count = 1;
++    s->out[0] = 0xe0 | said;
++    if (s->taking == TAKES_ONE) {
++        s->taking = TAKES_NOTHING;
++    }
++}
++
++/* Whether the block at CMD17's, 18's, 24's or 25's argument may be had, in R1. */
++static uint8_t addressed(SpiCard *s, uint32_t argument, bool writing)
++{
++    if (argument >= (s->high_capacity ? s->blocks : s->blocks * BLOCK)) {
++        wrong("address %u is past its end, %" PRIu64 " blocks, addressed by the %s", argument, s->blocks,
++              s->high_capacity ? "block" : "byte");
++        s->r2 |= R2_RANGE;
++        return R1_PARAMETER;
++    }
++    if (!s->high_capacity && argument % BLOCK + (writing ? BLOCK : s->length) > BLOCK) {
++        wrong("address %u is not at a block's start, and an SDSC card is addressed by the byte", argument);
++        return R1_ADDRESS;
++    }
++    if (writing && s->length != BLOCK) {
++        wrong("it writes blocks of 512, and CMD16 set %u", s->length);
++        return R1_PARAMETER;
++    }
++    s->at = argument;
++    return 0;
++}
++
++static uint8_t erases(SpiCard *s)
++{
++    const uint64_t unit = s->high_capacity ? 1 : BLOCK;
++    const uint64_t from = s->erase_from / unit, to = s->erase_to / unit;
++
++    if (!s->erase_from_set || !s->erase_to_set) {
++        wrong("CMD38 without CMD32 and CMD33 before it");
++        return R1_ERASE_SEQUENCE;
++    }
++    s->erase_from_set = s->erase_to_set = false;
++    if (from > to || to >= s->blocks) {
++        wrong("an erase from block %" PRIu64 " to %" PRIu64 " of %" PRIu64, from, to, s->blocks);
++        s->r2 |= R2_ERASE_PARAMETER;
++        return R1_PARAMETER;
++    }
++    if (blk_pwrite_zeroes(s->blk, from * BLOCK, (to - from + 1) * BLOCK, 0) < 0) {
++        s->r2 |= R2_ERROR;
++    }
++    s->busy_until = now_ns() + ERASE_NS;
++    return 0;
++}
++
++/* ACMD41, or CMD1: R1 says whether it has initialized. */
++static void initializes(SpiCard *s, bool host_has_high_capacity)
++{
++    if (!s->idle) {
++        return;
++    }
++    if (s->high_capacity && !(host_has_high_capacity && s->asked_8)) {
++        wrong("it is an SDHC or SDXC card and stays busy: %s", s->asked_8 ? "ACMD41 had no HCS, bit 30" :
++              "no CMD8 came before ACMD41");
++        return;
++    }
++    if (s->ready_at == 0) {
++        s->ready_at = now_ns() + INIT_NS;
++    } else if (now_ns() >= s->ready_at) {
++        s->idle = false;
++    }
++}
++
++static void application_command(SpiCard *s, unsigned command, uint32_t argument)
++{
++    switch (command) {
++    case 13:
++        memset(s->data + 1, 0, 64);
++        answer(s, 0);
++        s->out[s->out_count++] = s->r2;
++        s->r2 = 0;
++        gives(s, GIVES_ONE, 64);
++        break;
++    case 22:
++        answer(s, 0);
++        stl_be_p(s->data + 1, s->well_written);
++        gives(s, GIVES_ONE, 4);
++        break;
++    case 41:
++        initializes(s, argument & 1u << 30);
++        answer(s, s->idle ? R1_IDLE : 0);
++        break;
++    case 51:
++        answer(s, 0);
++        gives_scr(s);
++        break;
++    default:            /* 23 and 42: nothing that can be seen */
++        answer(s, 0);
++        break;
++    }
++}
++
++static void command(SpiCard *s)
++{
++    const unsigned command = s->frame[0] & 63;
++    const uint32_t argument = ldl_be_p(s->frame + 1);
++    const uint8_t idle = s->idle ? R1_IDLE : 0;
++    const bool app = s->app;
++    uint8_t refusal;
++
++    s->app = false;
++    if (crc7(s->frame, 5) != (s->frame[5] | 1)) {
++        if (!s->spi_mode) {
++            wrong("a CMD%u whose CRC7 is wrong, 0x%02x and not 0x%02x: a card in SD mode hears none such", command,
++                  s->frame[5], crc7(s->frame, 5));
++            return;
++        }
++        if (s->checks || command == 0 || command == 8) {
++            wrong("CMD%u's CRC7 is wrong, 0x%02x and not 0x%02x", command, s->frame[5], crc7(s->frame, 5));
++            answer(s, idle | R1_CRC);
++            return;
++        }
++    }
++    if (command == 0) {
++        if (!s->spi_mode && s->woken < 10) {
++            wrong("CMD0 after %u clocks with its select high since its power came: it wants 74", s->woken * 8);
++            return;
++        }
++        s->spi_mode = s->idle = true;
++        s->checks = s->asked_8 = false;
++        s->ready_at = s->busy_until = 0;
++        s->length = BLOCK;
++        s->r2 = 0;
++        s->giving = GIVES_NOTHING;
++        s->taking = TAKES_NOTHING;
++        s->erase_from_set = s->erase_to_set = false;
++        answer(s, R1_IDLE);
++        return;
++    }
++    if (!s->spi_mode) {
++        return;
++    }
++    if (app && (command == 41 || (!s->idle && (command == 13 || command == 22 || command == 23 || command == 42 ||
++                                               command == 51)))) {
++        application_command(s, command, argument);
++        return;
++    }
++    if (s->idle && command != 1 && command != 8 && command != 55 && command != 58 && command != 59) {
++        wrong("CMD%u while it initializes: until ACMD41 answers 0 it takes CMD0, 1, 8, 55, 58 and 59", command);
++        answer(s, R1_IDLE | R1_ILLEGAL);
++        return;
++    }
++    if (command != 12 && s->giving == GIVES_MANY) {
++        wrong("CMD%u in the middle of a CMD18, which CMD12 ends", command);
++        answer(s, R1_ILLEGAL);
++        return;
++    }
++    switch (command) {
++    case 1:
++        initializes(s, argument & 1u << 30);
++        answer(s, s->idle ? R1_IDLE : 0);
++        break;
++    case 6:
++        answer(s, 0);
++        gives_functions(s, argument);
++        break;
++    case 8:
++        s->asked_8 = true;
++        answer(s, idle);
++        s->out[s->out_count++] = 0;
++        s->out[s->out_count++] = 0;
++        s->out[s->out_count++] = (argument >> 8 & 15) == 1;     /* 2.7 to 3.6 V, or none it knows */
++        s->out[s->out_count++] = argument;
++        break;
++    case 9:
++        answer(s, 0);
++        gives_csd(s);
++        break;
++    case 10:
++        answer(s, 0);
++        gives_cid(s);
++        break;
++    case 12:
++        if (s->giving != GIVES_MANY && s->taking != TAKES_MANY) {
++            wrong("CMD12 with nothing to stop");
++            answer(s, R1_ILLEGAL);
++            break;
++        }
++        s->giving = GIVES_NOTHING;
++        s->taking = TAKES_NOTHING;
++        answer(s, 0);
++        /* A byte of whatever it was at, before NCR, that is no response. */
++        memmove(s->out + 1, s->out, s->out_count);
++        s->out[0] = 0x7f;
++        s->out_count++;
++        s->busy_until = MAX(s->busy_until, now_ns() + 10 * SCALE_US);
++        break;
++    case 13:
++        answer(s, 0);
++        s->out[s->out_count++] = s->r2;
++        s->r2 = 0;
++        break;
++    case 16:
++        if (argument == 0 || argument > BLOCK) {
++            wrong("CMD16 asks for blocks of %u, and 512 is the most", argument);
++            answer(s, R1_PARAMETER);
++            break;
++        }
++        s->length = s->high_capacity ? BLOCK : argument;
++        answer(s, 0);
++        break;
++    case 17:
++    case 18:
++        refusal = addressed(s, argument, false);
++        answer(s, refusal);
++        if (!refusal) {
++            gives_block(s, command == 17 ? GIVES_ONE : GIVES_MANY);
++        }
++        break;
++    case 24:
++    case 25:
++        refusal = addressed(s, argument, true);
++        answer(s, refusal);
++        if (!refusal) {
++            s->taking = command == 24 ? TAKES_ONE : TAKES_MANY;
++            s->in_block = false;
++            s->well_written = 0;
++        }
++        break;
++    case 32:
++        s->erase_from = argument;
++        s->erase_from_set = true;
++        s->erase_to_set = false;
++        answer(s, 0);
++        break;
++    case 33:
++        s->erase_to = argument;
++        s->erase_to_set = true;
++        answer(s, 0);
++        break;
++    case 38:
++        answer(s, erases(s));
++        break;
++    case 55:
++        s->app = true;
++        answer(s, idle);
++        break;
++    case 58:
++        answer(s, idle);
++        s->out[s->out_count++] = s->idle ? 0 : s->high_capacity ? 0xc0 : 0x80;
++        s->out[s->out_count++] = 0xff;
++        s->out[s->out_count++] = 0x80;
++        s->out[s->out_count++] = 0;
++        break;
++    case 59:
++        s->checks = argument & 1;
++        answer(s, idle);
++        break;
++    default:
++        wrong("CMD%u (0x%08x) is none it has on SPI", command, argument);
++        answer(s, idle | R1_ILLEGAL);
++        break;
++    }
++}
++
++static void card_hears(SpiCard *s, uint8_t byte)
++{
++    if (s->in_block) {
++        s->got[s->got_count++] = byte;
++        if (s->got_count == sizeof s->got) {
++            block_taken(s);
++        }
++        return;
++    }
++    if (s->framed == 0) {
++        if (byte == 0xff) {
++            return;
++        }
++        if (s->taking != TAKES_NOTHING && byte >> 6 == 3 && now_ns() >= s->busy_until) {
++            if (byte == (s->taking == TAKES_MANY ? TOKEN_MANY : TOKEN_BLOCK)) {
++                s->in_block = true;
++                s->got_count = 0;
++                return;
++            }
++            if (byte == TOKEN_STOP && s->taking == TAKES_MANY) {
++                s->taking = TAKES_NOTHING;
++                s->out_at = 0;
++                s->out_count = 1;
++                s->out[0] = 0xff;
++                s->busy_until = now_ns() + PROGRAM_NS;
++                return;
++            }
++            wrong("0x%02x where a write's token is due: 0x%02x begins a block of this one", byte,
++                  s->taking == TAKES_MANY ? TOKEN_MANY : TOKEN_BLOCK);
++            return;
++        }
++        if (byte >> 6 != 1) {
++            if (!s->said_stray && s->spi_mode) {
++                wrong("0x%02x between commands: a host sends 0xff while it waits or reads (said once)", byte);
++                s->said_stray = true;
++            }
++            return;
++        }
++    }
++    s->frame[s->framed++] = byte;
++    if (s->framed == sizeof s->frame) {
++        s->framed = 0;
++        if (now_ns() < s->busy_until && (s->frame[0] & 63) != 0) {
++            wrong("CMD%u while it is busy, its data line low: it hears CMD0 alone", s->frame[0] & 63);
++            return;
++        }
++        command(s);
++    }
++}
++
++static uint8_t card_says(SpiCard *s)
++{
++    if (s->out_at < s->out_count) {
++        return s->out[s->out_at++];
++    }
++    if (now_ns() < s->busy_until) {
++        return 0;
++    }
++    return s->giving != GIVES_NOTHING ? give_next(s) : 0xff;
++}
++
++static uint32_t card_transfer(SSIPeripheral *dev, uint32_t value)
++{
++    SpiCard *s = SPI_CARD_CHIP(dev)->card;
++    uint8_t said;
++
++    if (!s->present || !s->selected) {
++        if (s->present && s->woken < 10) {
++            s->woken++;
++        }
++        /* It lets go of the line, which its pull-up has, if no other part. */
++        return QTAILQ_FIRST(&BUS(s->bus)->children) == QTAILQ_LAST(&BUS(s->bus)->children) ? 0xff : 0;
++    }
++    said = card_says(s);
++    card_hears(s, value);
++    return said;
++}
++
++static void card_selected(void *opaque, int n, int level)
++{
++    SpiCard *s = opaque;
++
++    if (!level != s->selected) {
++        s->selected = !level;
++        s->framed = 0;          /* a command begun is over */
++    }
++}
++
++/* --- where it is ------------------------------------------------------------------ */
++
++/* The bus of controller `spi`, and who puts the level of each pin out: an
++ * ESP's GPIO as "out", the others' as "select". */
++struct card_wanted {
++    char name[2][10];
++    SSIBus *bus;
++    DeviceState *pins;
++    const char *line;
++};
++
++static int card_find(Object *child, void *opaque)
++{
++    struct card_wanted *wanted = opaque;
++    const char *name = object_get_canonical_path_component(child);
++
++    if (!object_dynamic_cast(child, TYPE_DEVICE)) {
++        return 0;
++    }
++    if (object_dynamic_cast(child, "esp32.gpio")) {
++        wanted->pins = DEVICE(child);
++        wanted->line = "out";
++    } else if (!wanted->pins && object_property_find(child, "select[0]")) {
++        wanted->pins = DEVICE(child);
++        wanted->line = "select";
++    }
++    if ((name && (strcmp(name, wanted->name[0]) == 0 || strcmp(name, wanted->name[1]) == 0)) ||
++        (strcmp(wanted->name[0], "spi0") == 0 && strcmp(object_get_typename(child), "atmega-parts") == 0)) {
++        BusState *bus = qdev_get_child_bus(DEVICE(child), "spi");
++
++        bus = bus ? bus : qdev_get_child_bus(DEVICE(child), "ssi");
++        if (bus) {
++            wanted->bus = (SSIBus *) bus;
++        }
++    }
++    return 0;
++}
++
++static bool card_damage(SpiCard *s, Error **errp)
++{
++    g_auto(GStrv) words = g_strsplit(s->bad_blocks ? s->bad_blocks : "", "/", -1);
++
++    for (char **word = words; *word; word++) {
++        uint64_t block;
++
++        if (qemu_strtou64(*word, NULL, 10, &block) < 0 || block >= s->blocks) {
++            error_setg(errp, "spi-card: bad is a list of blocks, 7/100, of its %" PRIu64 ", and not %s", s->blocks,
++                       *word);
++            return false;
++        }
++        if (!s->bad) {
++            s->bad = g_hash_table_new_full(g_int64_hash, g_int64_equal, g_free, NULL);
++        }
++        g_hash_table_add(s->bad, g_memdup2(&block, sizeof block));
++    }
++    return true;
++}
++
++static void card_realize(DeviceState *dev, Error **errp)
++{
++    SpiCard *s = SPI_CARD(dev);
++    const char *pin = s->select_pin;
++    struct card_wanted wanted = { 0 };
++    unsigned number = 0, width = 0;
++    g_autofree char *line = NULL;
++    DeviceState *chip;
++    BusChild *kid;
++    unsigned parts = 0;
++    int64_t size;
++
++    snprintf(wanted.name[0], sizeof wanted.name[0], "spi%u", s->spi);
++    snprintf(wanted.name[1], sizeof wanted.name[1], "gpspi%u", s->spi);
++    object_child_foreach_recursive(qdev_get_machine(), card_find, &wanted);
++    if (!wanted.bus || !wanted.pins) {
++        error_setg(errp, "spi-card: this machine has no spi%u to put a card on", s->spi);
++        return;
++    }
++    if (pin && pin[0] == 'P' && pin[1] >= 'A' && pin[1] <= 'L' && strcmp(wanted.line, "select") == 0) {
++        width = strcmp(object_get_typename(OBJECT(wanted.pins)), "atmega-parts") == 0 ? 8 : 16;
++    }
++    if (!pin || (strcmp(wanted.line, "select") == 0) != (width != 0) ||
++        qemu_strtoui(pin + (width ? 2 : 0), NULL, 10, &number) < 0 || (width && number >= width)) {
++        error_setg(errp, "spi-card: select is a pin, 5 on an ESP, PA4 on an STM32 and PB2 on an AVR, and not %s",
++                   pin ? pin : "none");
++        return;
++    }
++    number += width ? (pin[1] - 'A') * width : 0;
++    line = g_strdup_printf("%s[%u]", wanted.line, number);
++    if (!object_property_find(OBJECT(wanted.pins), line)) {
++        error_setg(errp, "spi-card: this machine has no pin %s", pin);
++        return;
++    }
++    if (!s->blk || (size = blk_getlength(s->blk)) <= 0 || size % UNIT != 0 || size > 2 * TiB) {
++        error_setg(errp, "spi-card: its drive is an image of a whole number of 512 KiB, to 2 TiB");
++        return;
++    }
++    if (blk_set_perm(s->blk, BLK_PERM_CONSISTENT_READ | BLK_PERM_WRITE, BLK_PERM_ALL, errp) < 0) {
++        return;
++    }
++    s->blocks = size / BLOCK;
++    s->high_capacity = size > 2 * GiB;
++    if (!card_damage(s, errp)) {
++        return;
++    }
++    s->bus = wanted.bus;
++    s->present = true;
++    card_power_on(s);
++    flash_fault_power_on(power_returns, s);
++    QTAILQ_FOREACH(kid, &BUS(wanted.bus)->children, sibling) {
++        parts++;
++    }
++    chip = qdev_new(TYPE_SPI_CARD_CHIP);
++    SPI_CARD_CHIP(chip)->card = s;
++    qdev_prop_set_uint8(chip, "cs", 128 + parts);       /* a number no other has: its select is the line's */
++    object_property_add_child(OBJECT(s), "chip", OBJECT(chip));
++    if (!qdev_realize_and_unref(chip, BUS(wanted.bus), errp)) {
++        return;
++    }
++    qdev_connect_gpio_out_named(wanted.pins, wanted.line, number, qemu_allocate_irq(card_selected, s, 0));
++}
++
++static bool present_get(Object *obj, Error **errp)
++{
++    return SPI_CARD(obj)->present;
++}
++
++static void present_set(Object *obj, bool present, Error **errp)
++{
++    SpiCard *s = SPI_CARD(obj);
++
++    if (present && !s->present) {
++        card_power_on(s);
++    }
++    s->present = present;
++}
++
++static char *card_shows(Object *obj, Error **errp)
++{
++    SpiCard *s = SPI_CARD(obj);
++
++    return g_strdup_printf("%s %" PRIu64 " %s %" PRIu64 " %" PRIu64 " %" PRIu64,
++                           !s->high_capacity ? "sdsc" : s->blocks * BLOCK > 32 * GiB ? "sdxc" : "sdhc", s->blocks,
++                           !s->present ? "absent" : !s->spi_mode ? "waiting" : s->idle ? "idle" : "ready",
++                           s->read, s->written, s->refused);
++}
++
++static Property card_properties[] = {
++    DEFINE_PROP_DRIVE("drive", SpiCard, blk),
++    DEFINE_PROP_UINT32("spi", SpiCard, spi, 1),
++    DEFINE_PROP_STRING("select", SpiCard, select_pin),
++    DEFINE_PROP_STRING("bad", SpiCard, bad_blocks),
++    DEFINE_PROP_UINT32("cut", SpiCard, cut, 0),
++    DEFINE_PROP_END_OF_LIST(),
++};
++
++static void card_class_init(ObjectClass *klass, void *data)
++{
++    DeviceClass *dc = DEVICE_CLASS(klass);
++
++    dc->realize = card_realize;
++    dc->desc = "An SD card on a microcontroller's SPI";
++    dc->user_creatable = true;
++    device_class_set_props(dc, card_properties);
++    object_class_property_add_bool(klass, "present", present_get, present_set);
++    object_class_property_add_str(klass, "shows", card_shows, NULL);
++}
++
++static void card_chip_realize(SSIPeripheral *dev, Error **errp)
++{
++}
++
++static void card_chip_class_init(ObjectClass *klass, void *data)
++{
++    SSIPeripheralClass *k = SSI_PERIPHERAL_CLASS(klass);
++
++    k->realize = card_chip_realize;
++    k->transfer_raw = card_transfer;            /* it counts the clocks it is not selected at, too */
++    k->cs_polarity = SSI_CS_NONE;
++    DEVICE_CLASS(klass)->user_creatable = false;
++}
++
++static const TypeInfo card_types[] = {
++    {
++        .name = TYPE_SPI_CARD,
++        .parent = TYPE_DEVICE,
++        .instance_size = sizeof(SpiCard),
++        .class_init = card_class_init,
++    },
++    {
++        .name = TYPE_SPI_CARD_CHIP,
++        .parent = TYPE_SSI_PERIPHERAL,
++        .instance_size = sizeof(SpiCardChip),
++        .class_init = card_chip_class_init,
++    },
++};
++
++DEFINE_TYPES(card_types)
 diff --git a/hw/sensor/meson.build b/hw/sensor/meson.build
 index 420fdc3..d7a73b9 100644
 --- a/hw/sensor/meson.build
@@ -44632,10 +46077,18 @@ index f36eaab..efda25e 100644
  
  static Property esp_timg_properties[] = {
 diff --git a/hw/xtensa/Kconfig b/hw/xtensa/Kconfig
-index 5866207..eef1567 100644
+index 5866207..71d01cb 100644
 --- a/hw/xtensa/Kconfig
 +++ b/hw/xtensa/Kconfig
-@@ -32,6 +32,9 @@ config XTENSA_ESP32
+@@ -24,6 +24,7 @@ config XTENSA_ESP32
+     bool
+     default y
+     depends on XTENSA
++    select SPI_CARD
+     select SSI
+     select SSI_M25P80
+     select UNIMP
+@@ -32,11 +33,15 @@ config XTENSA_ESP32
      select TMP105
      select LED
      select ESP_RGB
@@ -44645,6 +46098,12 @@ index 5866207..eef1567 100644
  
  config XTENSA_ESP32S3
      bool
+     default y
+     depends on XTENSA
++    select SPI_CARD
+     select SSI
+     select SSI_M25P80
+     select UNIMP
 diff --git a/hw/xtensa/esp32.c b/hw/xtensa/esp32.c
 index c3cf32e..5196952 100644
 --- a/hw/xtensa/esp32.c
@@ -47933,10 +49392,10 @@ index 0000000..b53823d
 +void stm32_flash_create(MemoryRegion *system, uint32_t size, Stm32FlashChip chip, qemu_irq irq, qemu_irq nmi);
 diff --git a/include/hw/arm/stm32_parts.h b/include/hw/arm/stm32_parts.h
 new file mode 100644
-index 0000000..852d873
+index 0000000..78d9354
 --- /dev/null
 +++ b/include/hw/arm/stm32_parts.h
-@@ -0,0 +1,100 @@
+@@ -0,0 +1,110 @@
 +/*
 + * stm32_parts.h -- what qemu's STM32F100 and STM32L4x5 leave out and a
 + * firmware waits for, for hull: the general and basic timers, the independent
@@ -47975,7 +49434,7 @@ index 0000000..852d873
 + * timers, on APB1ENR's bits, and of TIM1, the ADC and the CAN are made. */
 +typedef struct STM32F1Clocks {
 +    Clock *timer[32];       /* by the bit of APB1ENR that is its enable, or NULL */
-+    Clock *timer1, *adc, *can;
++    Clock *timer1, *adc, *can, *spi[2];
 +    uint32_t *csr;
 +} STM32F1Clocks;
 +
@@ -47988,6 +49447,16 @@ index 0000000..852d873
 + * `parent` the properties "drive" (PC13=0, =1, or = for nothing driving it)
 + * and "pins" (each port's IDR), as the L4's. */
 +void stm32f1_io_create(Object *parent, MemoryRegion *system, DeviceState *nvic);
++
++/* Whether a pin of the F1's, port A = 0, is an alternate function's output, or
++ * can be read by one, and whether SPI1 is on PB3 to PB5. */
++bool stm32f1_io_sends(unsigned port, unsigned pin);
++bool stm32f1_io_hears(unsigned port, unsigned pin);
++bool stm32f1_io_spi1_remapped(void);
++
++/* The F1's SPI`n` + 1 at `base`, a child of `parent` named so
++ * (hw/arm/stm32f1_spi.c). */
++void stm32f1_spi_create(Object *parent, MemoryRegion *system, unsigned n, hwaddr base, Clock *clock, qemu_irq irq);
 +
 +/* The F1's ADC1 at 0x40012400, on `clock` and with the interrupt `irq`; on
 + * `soc` the property "adc" (N=LEVEL, what input N converts to). */
@@ -48038,10 +49507,16 @@ index 0000000..852d873
 +void stm32l4_bus_pin(unsigned port, unsigned pin, bool level);
 +
 diff --git a/include/hw/arm/stm32f100_soc.h b/include/hw/arm/stm32f100_soc.h
-index a74d7b3..ce3b8c9 100644
+index a74d7b3..7cf3b4a 100644
 --- a/include/hw/arm/stm32f100_soc.h
 +++ b/include/hw/arm/stm32f100_soc.h
-@@ -32,15 +32,16 @@
+@@ -26,21 +26,20 @@
+ #define HW_ARM_STM32F100_SOC_H
+ 
+ #include "hw/char/stm32f2xx_usart.h"
+-#include "hw/ssi/stm32f2xx_spi.h"
+ #include "hw/arm/armv7m.h"
+ #include "qom/object.h"
  #include "hw/clock.h"
  
  #define TYPE_STM32F100_SOC "stm32f100-soc"
@@ -48052,7 +49527,7 @@ index a74d7b3..ce3b8c9 100644
 +#define TYPE_STM32F103_SOC "stm32f103-soc"
  
  #define STM_NUM_USARTS 3
- #define STM_NUM_SPIS 2
+-#define STM_NUM_SPIS 2
  
  #define FLASH_BASE_ADDRESS 0x08000000
 -#define FLASH_SIZE (128 * 1024)
@@ -48061,7 +49536,15 @@ index a74d7b3..ce3b8c9 100644
  
  struct STM32F100State {
      SysBusDevice parent_obj;
-@@ -58,4 +59,11 @@ struct STM32F100State {
+@@ -48,7 +47,6 @@ struct STM32F100State {
+     ARMv7MState armv7m;
+ 
+     STM32F2XXUsartState usart[STM_NUM_USARTS];
+-    STM32F2XXSPIState spi[STM_NUM_SPIS];
+ 
+     MemoryRegion sram;
+     MemoryRegion flash;
+@@ -58,4 +56,11 @@ struct STM32F100State {
      Clock *refclk;
  };
  

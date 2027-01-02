@@ -87,6 +87,8 @@ private:
 	void add_part();
 	void add_thermometer();
 	void add_display(const QStringList &buses);
+	void add_card(const QStringList &buses);
+	bool on_spi_of(const std::function<bool(const QString &)> &is) const;
 	void add_line();
 	void add_segment();
 	/* The game a console plays, read from its source folder and its
@@ -115,7 +117,7 @@ private:
 	QListWidget   *lines = nullptr;    /* its serial lines, (lines ...) */
 	QListWidget   *segments = nullptr; /* the networks it is on, (segments ...) */
 	QListWidget   *parts = nullptr;    /* a board's I2C parts, (tuning (pc (i2c ...))) */
-	QListWidget   *displays = nullptr;         /* and on its SPI, (tuning (pc (spi ...))) */
+	QListWidget   *on_spi = nullptr;         /* and on its SPI, (tuning (pc (spi ...))) */
 	QListWidget   *thermometers = nullptr;     /* and those on its pins, (tuning (pc (onewire ...))) */
 	QLabel      *error;
 	QLabel      *game_shown = nullptr;   /* a console's game: its title and console */

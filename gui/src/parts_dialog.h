@@ -16,6 +16,7 @@
 class QDoubleSpinBox;
 class QFormLayout;
 class QLabel;
+class QPushButton;
 class QTimer;
 class QTreeWidget;
 
@@ -38,6 +39,7 @@ private:
 	QFormLayout *measures;
 	QWidget     *measures_box;
 	QLabel      *said;
+	QPushButton *plug;   /* a card taken out of its socket, and put in */
 	QTimer      *poll;
 	QString      shown;  /* the part the measures were laid out for */
 	QStringList  measured;  /* their names, in order */

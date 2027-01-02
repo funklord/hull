@@ -931,9 +931,11 @@ static const schema i2c = TABLE(i2c_keys);
 /* What is on a board's SPI: its bus as the chip's maker numbers it, the pin
  * that selects it, by the chip's number or its port, and a display's own: the
  * pins it is wired to, its glass, and how far the board is turned clockwise
- * by who looks at it. */
-static const char *const spi_values[] = { "as5047p", "st7789", "ili9341", "ssd1680", NULL };
-static const char *const spi_bus_values[] = { "spi1", "spi2", "spi3", NULL };
+ * by who looks at it. An SD card's: what it holds, the blocks of 512 bytes
+ * that cannot be read or written, and the one whose writing the power goes
+ * in. */
+static const char *const spi_values[] = { "as5047p", "st7789", "ili9341", "ssd1680", "sd_card", NULL };
+static const char *const spi_bus_values[] = { "spi0", "spi1", "spi2", "spi3", NULL };
 static const char *const spi_turn_values[] = { "0", "90", "180", "270", NULL };
 
 static const char *board_pin(const uint8_t *text, uint32_t length)
@@ -945,6 +947,11 @@ static const char *board_pin(const uint8_t *text, uint32_t length)
 	for (uint32_t i = length - digits; good && i < length; i++)
 		good = text[i] >= '0' && text[i] <= '9';
 	return good ? NULL : "must be a pin: a number, or a port's as PB12";
+}
+
+static const char *card_block(const uint8_t *text, uint32_t length)
+{
+	return block_number(text, length) != NULL ? "must be the number of a block of 512 bytes, from 0" : NULL;
 }
 
 static const key spi_keys[] = {
@@ -962,6 +969,10 @@ static const key spi_keys[] = {
 	{ .name = "height",   .type = COUNT },
 	{ .name = "turn",     .type = CHOICE, .choices = spi_turn_values },
 	{ .name = "inverted", .type = BOOLEAN },
+	{ .name = "image",    .type = STRING, .value = nonempty },
+	{ .name = "size",     .type = STRING, .value = size },
+	{ .name = "bad",      .type = SYMBOLS, .nonempty = 1, .value = card_block },
+	{ .name = "power_cut", .type = COUNT },
 };
 static const schema spi = TABLE(spi_keys);
 

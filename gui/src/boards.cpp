@@ -108,6 +108,19 @@ QStringList board_display_buses(const QString &machine)
 	return QStringList();
 }
 
+QStringList board_card_buses(const QString &machine)
+{
+	const QStringList stm32 = { QStringLiteral("spi1"), QStringLiteral("spi2"), QStringLiteral("spi3") };
+
+	if (machine.startsWith(QStringLiteral("arduino-")))
+		return { QStringLiteral("spi0") };
+	if (machine == QStringLiteral("bluepill") || machine == QStringLiteral("stm32vldiscovery"))
+		return stm32.mid(0, 2);
+	if (machine == QStringLiteral("b-l475e-iot01a"))
+		return stm32;
+	return board_display_buses(machine);
+}
+
 /* The cards beside a board's own, engine/pc.c's read_plan's: a family's
  * every board, or where `board` is named that board alone. A card the
  * planner comes to take is a line here. */

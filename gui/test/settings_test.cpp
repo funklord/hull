@@ -403,12 +403,13 @@ int main(int argc, char **argv)
 		settings_dialog dialog(path, true, hull);
 		QListWidget    *shown = nullptr;
 		unsigned        asked_times = 0u;
+		unsigned        carded_times = 0u;
 		QTimer          answer;
 
 		for (QListWidget *l : dialog.findChildren<QListWidget *>())
-			if (l->accessibleName() == QStringLiteral("Display on its SPI"))
+			if (l->accessibleName() == QStringLiteral("On its SPI"))
 				shown = l;
-		QObject::connect(&answer, &QTimer::timeout, &dialog, [&asked_times] {
+		QObject::connect(&answer, &QTimer::timeout, &dialog, [&asked_times, &carded_times] {
 			static const struct {
 				const char *name;
 				const char *value;
@@ -418,6 +419,13 @@ int main(int argc, char **argv)
 			for (QWidget *w : QApplication::topLevelWidgets()) {
 				auto *asked = qobject_cast<QDialog *>(w);
 
+				if (asked != nullptr && asked->isVisible() && asked->windowTitle() == QStringLiteral("Add SD Card")) {
+					carded_times++;
+					asked->findChild<QLineEdit *>(QStringLiteral("select"))->setText(QStringLiteral("5"));
+					asked->findChild<QLineEdit *>(QStringLiteral("size"))->setText(QStringLiteral("4g"));
+					asked->accept();
+					continue;
+				}
 				if (asked == nullptr || !asked->isVisible() || asked->windowTitle() != QStringLiteral("Add Display"))
 					continue;
 				asked_times++;
@@ -431,16 +439,18 @@ int main(int argc, char **argv)
 		answer.start(100);
 		for (int i = 0; i < 2; i++)
 			for (QPushButton *b : dialog.findChildren<QPushButton *>())
-				if (b->text() == QStringLiteral("Add &Display..."))
+				if (b->text() == QStringLiteral("Add &Display...") ||
+				    (i == 0 && b->text() == QStringLiteral("Add SD &Card...")))
 					b->click();
 		answer.stop();
-		check(shown != nullptr && shown->count() == 1 && asked_times == 1u &&
+		check(shown != nullptr && shown->count() == 2 && carded_times == 1u && asked_times == 1u &&
 		          shown->item(0)->text() == QStringLiteral("ssd1680 on spi2"),
 		      "a display listed by its bus, and one of them",
 		      shown == nullptr || shown->count() == 0 ? QString() : shown->item(0)->text());
 		dialog.accept();
 		check(read(path).contains(QStringLiteral("(device (type ssd1680) (bus spi2) (clock 7) (data 6) (select 14) "
 		                                         "(dc 15) (reset 21) (busy 22) (width 128) (height 296))")) &&
+		          read(path).contains(QStringLiteral("(device (type sd_card) (bus spi2) (select 5) (size \"4G\"))")) &&
 		          dialog.result() == QDialog::Accepted,
 		      "a display added to its SPI, the planner taking it", read(path));
 	}
@@ -1095,7 +1105,13 @@ int main(int argc, char **argv)
 		                 "fi\n"
 		                 "[ \"$4\" = i2c ] || [ \"$4\" = spi ] || { echo 'no such bus' >&2; exit 1; }\n"
 		                 "if [ \"$4\" = spi ]; then\n"
-		                 "[ -n \"$5\" ] && printf 'glass 240 240\\ndisplay on\\n' || echo 'lcd st7789 14'\n"
+		                 "case \"$5 $6\" in\n"
+		                 "' ') printf 'lcd st7789 14\\nslot sd_card PA4\\n' ;;\n"
+		                 "'slot ') printf 'card sdhc 8388608\\n'; cat '%1.slot' 2> /dev/null || echo 'state ready' ;;\n"
+		                 "'slot out') echo 'state absent' > '%1.slot' ;;\n"
+		                 "'slot in') rm -f '%1.slot' ;;\n"
+		                 "*) printf 'glass 240 240\\ndisplay on\\n' ;;\n"
+		                 "esac\n"
 		                 "exit 0\n"
 		                 "fi\n"
 		                 "shift 4\n"
@@ -1123,7 +1139,7 @@ int main(int argc, char **argv)
 			if (l->accessibleName() == QStringLiteral("Picture"))
 				picture = l;
 		QApplication::processEvents();
-		check(tree->topLevelItemCount() == 4 && tree->topLevelItem(0)->text(0) == QStringLiteral("outdoor") &&
+		check(tree->topLevelItemCount() == 5 && tree->topLevelItem(0)->text(0) == QStringLiteral("outdoor") &&
 		          tree->topLevelItem(1)->text(1) == QStringLiteral("ssd1306"),
 		      "the board's parts listed", QString::number(tree->topLevelItemCount()));
 		QDoubleSpinBox *temperature = nullptr;
@@ -1170,7 +1186,21 @@ int main(int argc, char **argv)
 		check(seen.width() == 3 && seen.height() == 2 && seen.pixel(1, 1) == qRgb(255, 0, 0),
 		      "a colour display's picture, `hull screenshot`'s",
 		      QStringLiteral("%1x%2").arg(seen.width()).arg(seen.height()));
-		QTreeWidgetItem *wired = tree->topLevelItem(3);
+		/* An SD card taken out of its socket, and put back. */
+		tree->setCurrentItem(tree->topLevelItem(3));
+		for (const char *does : { "Take &Out", "Put &In" }) {
+			QPushButton *plug = nullptr;
+
+			for (QPushButton *b : dialog.findChildren<QPushButton *>())
+				if (b->text() == QLatin1String(does))
+					plug = b;
+			check(plug != nullptr, "a card's socket has its button", QString::fromLatin1(does));
+			if (plug != nullptr)
+				plug->click();
+			check(QFile::exists(asked + QStringLiteral(".slot")) == (does[0] == 'T'), "a card is taken out and put in",
+			      QString::fromLatin1(does));
+		}
+		QTreeWidgetItem *wired = tree->topLevelItem(4);
 
 		tree->setCurrentItem(wired);
 		for (QDoubleSpinBox *box : dialog.findChildren<QDoubleSpinBox *>()) {

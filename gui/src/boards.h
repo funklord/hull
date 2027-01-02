@@ -36,6 +36,10 @@ bool board_has_onewire(const QString &machine);
  * for a board that takes none. */
 QStringList board_display_buses(const QString &machine);
 
+/* And those an SD card can be on, (type sd_card): an Arduino's spi0, and an
+ * STM32F1's, STM32L475's and ESP's. */
+QStringList board_card_buses(const QString &machine);
+
 /* A network card a board takes, (tuning (pc (nic VALUE))), and the words
  * a list shows it by: "WIZnet W5500" for w5500; the value itself where
  * the value is the name a user knows it by. */

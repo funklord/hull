@@ -160,6 +160,19 @@ typedef struct panel {
 	int  inverted;          /* its glass shows a colour right when the chip inverts it */
 } panel;
 
+/* An SD card on a board's SPI: qemu's spi-card, of engine/esp-lora.patch. */
+typedef struct sd_card {
+	char     name[32];      /* empty for none */
+	char     select[8];     /* 5, PA4 */
+	int      spi;           /* 0 on an Arduino, 1 to 3 */
+	char    *image;         /* (image ...), or NULL for one of zeros */
+	uint64_t size;          /* (size ...) in bytes, or 0 */
+	char     bad[200];      /* the blocks that fail, 7/100, or empty */
+	long     cut;           /* the written block the power goes in, or 0 */
+	int      copied;        /* the run's is a file of its own, card.img */
+} sd_card;
+#define CARD_UNIT ((uint64_t)512 * 1024)        /* what its size is counted in */
+
 /* A thermometer on a 1-Wire line of a board's. */
 #define ONEWIRE_MAX 16u
 typedef struct onewire_part {
@@ -255,6 +268,7 @@ struct hull_machine {
 	unsigned        i2c_count;
 	onewire_part    onewire[ONEWIRE_MAX];   /* and on its 1-Wire lines */
 	unsigned        onewire_count;
+	sd_card         card;           /* (spi (device (type sd_card) ...)) */
 	panel           panel;          /* (tuning (pc (spi (device (type st7789) ...)))), or the board's own */
 	long            power_cut;      /* (power_cut N): the flash operation the power goes in, or 0 */
 	char            flash_faults[1100];  /* (flash ...) and (nand ...), as the machine's flash-faults, or "" */
@@ -620,6 +634,7 @@ static void release(hull_machine *m)
 	free(m->wifi_air);
 	free(m->ble_air);
 	free(m->nand_image);
+	free(m->card.image);
 	free(m->stop_says);
 	free(m->kernel);
 	free(m->wifi_ssid);
@@ -1115,6 +1130,81 @@ static int esp_nand(hull_machine *m)
 	return 0;
 }
 
+/*
+ * The run's SD card. An image of a whole number of 512 KiB is used as it is,
+ * (mutable direct) written and else beneath an overlay of the run's; one that
+ * is not, or has a larger (size ...), is copied into the run directory, only
+ * where it holds something, with zeros after it, as is one of zeros alone.
+ * 0, or -1 with m->why.
+ */
+static int make_card(hull_machine *m)
+{
+	sd_card    *c = &m->card;
+	struct stat st = { 0 };
+	uint64_t    size = c->size;
+	int         in = -1;
+	int         out;
+	int         good = 1;
+
+	if (c->image != NULL && ((in = open(c->image, O_RDONLY | O_CLOEXEC)) < 0 || fstat(in, &st) != 0 ||
+	                         !S_ISREG(st.st_mode))) {
+		snprintf(m->why, sizeof m->why, "the SD card's image %s cannot be read: %s\n", c->image,
+		         in < 0 ? strerror(errno) : "it is no file");
+		if (in >= 0)
+			close(in);
+		return -1;
+	}
+	if (size != 0u && (uint64_t)st.st_size > size) {
+		snprintf(m->why, sizeof m->why, "the SD card's image %s, %lld bytes, is larger than its (size ...)\n",
+		         c->image, (long long)st.st_size);
+		close(in);
+		return -1;
+	}
+	size = (size > (uint64_t)st.st_size ? size : (uint64_t)st.st_size) + CARD_UNIT - 1u;
+	size -= size % CARD_UNIT;
+	c->copied = c->image == NULL || size != (uint64_t)st.st_size;
+	if (size == 0u || size > (uint64_t)2 << 40 || (c->copied && m->direct)) {
+		snprintf(m->why, sizeof m->why, size == 0u ? "the SD card's image %s is empty: (size \"64M\") beside it says how "
+		         "large the card is\n" : m->direct && c->copied ? "(mutable direct) writes the SD card's own image, %s, "
+		         "which is to be a whole number of 512 KiB, the card's (size ...) if it has one\n" :
+		         "the SD card of %s would be larger than 2 TiB\n", c->image != NULL ? c->image : "(image FILE)");
+		if (in >= 0)
+			close(in);
+		return -1;
+	}
+	if (!c->copied) {
+		close(in);
+		return 0;
+	}
+	if ((out = open(run_file(m, "card.img"), O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0600)) < 0)
+		good = 0;
+	for (off_t at = 0, end; good && in >= 0 && (at = lseek(in, at, SEEK_DATA)) >= 0; at = end) {
+		static __thread uint8_t buffer[65536];
+
+		if ((end = lseek(in, at, SEEK_HOLE)) < 0)
+			good = 0;
+		while (good && at < end) {
+			const ssize_t got = pread(in, buffer, end - at < (off_t)sizeof buffer ? (size_t)(end - at) :
+			                          sizeof buffer, at);
+
+			if (got <= 0 || pwrite(out, buffer, (size_t)got, at) != got)
+				good = 0;
+			at += got;
+		}
+	}
+	if (good && ftruncate(out, (off_t)size) != 0)
+		good = 0;
+	if (out >= 0 && close(out) != 0)
+		good = 0;
+	if (in >= 0)
+		close(in);
+	if (!good) {
+		snprintf(m->why, sizeof m->why, "the SD card could not be made in the run directory: %s\n", strerror(errno));
+		return -1;
+	}
+	return 0;
+}
+
 /* The ESP32 ROM's CRC-8 of a MAC, which ESP-IDF checks the efuse's
  * against: Dallas's, reflected, 0x8c. */
 static uint8_t esp_mac_crc(const uint8_t mac[6])
@@ -1335,6 +1425,11 @@ static int prepare_state(hull_machine *m)
 		         "the hull-esp-qemu package, or `make esp-qemu-lora install-esp-qemu` in hull's source\n");
 		return -1;
 	}
+	if (m->card.name[0] != '\0' && esp_own_emulator(b, from, sizeof from) != 0) {
+		snprintf(m->why, sizeof m->why, "an SD card on a board's SPI needs hull's own build of qemu: "
+		         "the hull-esp-qemu package, or `make esp-qemu-lora install-esp-qemu` in hull's source\n");
+		return -1;
+	}
 	if (m->panel.kind[0] != '\0' && esp_own_emulator(b, from, sizeof from) != 0) {
 		snprintf(m->why, sizeof m->why, "a board's colour display needs hull's own build of qemu: "
 		         "the hull-esp-qemu package, or `make esp-qemu-lora install-esp-qemu` in hull's source\n");
@@ -1385,7 +1480,7 @@ static int prepare_state(hull_machine *m)
 	/* A screen by VNC has its D-Bus display's monitor here too. */
 	/* And the sound captures of an (audio ...) machine. */
 	if (!m->secure && !m->arm64 && !m->tpm && !s51 && !is_esp(b) && !m->vnc && !m->local && !m->box &&
-	    !m->audio_wanted && !sleeps_once(m))
+	    !m->audio_wanted && !sleeps_once(m) && m->card.name[0] == '\0')
 		return 0;
 	if (m->cache[0] == '\0' && make_cache(m) != NULL) {
 		snprintf(m->why, sizeof m->why, "the cache directory for the machine's state cannot be made\n");
@@ -1419,6 +1514,8 @@ static int prepare_state(hull_machine *m)
 		}
 		return 0;
 	}
+	if (m->card.name[0] != '\0' && make_card(m) != 0)
+		return -1;
 	if (is_esp(b)) {
 		if (esp_flash(m, b) != 0 || (m->nand && esp_nand(m) != 0))
 			return -1;
@@ -1569,6 +1666,7 @@ static void release_state(hull_machine *m)
 	unlink(run_file(m, "firmware.ihx"));
 	unlink(run_file(m, "flash.bin"));
 	unlink(run_file(m, "nand.bin"));
+	unlink(run_file(m, "card.img"));
 	unlink(run_file(m, "efuse.bin"));
 	unlink(run_file(m, "wake.aml"));
 	unlink(run_file(m, "wifi.txt"));
@@ -2646,6 +2744,82 @@ static int has_panels(const board *b)
 	                                        strcmp(b->chip, "esp32c6") == 0 || strcmp(b->chip, "esp32s3") == 0);
 }
 
+/* Whether a board's SPI can have an SD card, on `bus`, spi0 to spi3. */
+static int has_card_on(const board *b, int bus)
+{
+	if (is_arduino(b))
+		return bus == 0;
+	if (is_stm32f1(b))
+		return bus == 1 || bus == 2;
+	if (is_stm32l4(b))
+		return bus >= 1;
+	return has_panels(b) && (bus == 2 || (bus == 3 && b->chip[5] != 'c'));
+}
+
+/* An SD card's entry, on `bus` and selected by `select`, into `m`'s. */
+static const char *read_card(hull_machine *m, const hull_sexpr_doc *doc, const hull_sexpr_form *item,
+                             const char *bus, const char *select, const char *name)
+{
+	const board    *b = board_named(m->machine_type);
+	sd_card        *c = &m->card;
+	char           *image = hull_access_value(doc, item, "image");
+	char           *size = hull_access_value(doc, item, "size");
+	char           *cut = hull_access_value(doc, item, "power_cut");
+	hull_sexpr_form bad;
+	hull_sexpr_form block;
+	const char     *wrong = NULL;
+
+	if (c->name[0] != '\0')
+		wrong = "a board has one SD card on its SPI at most";
+	else if (bus == NULL || select == NULL)
+		wrong = "an SD card is on a (bus ...), selected by a (select PIN)";
+	else if (!has_card_on(b, bus[3] - '0'))
+		wrong = "an SD card is on an Arduino's spi0, an STM32F1's spi1 or spi2, an STM32L475's spi1 to spi3, an "
+		        "ESP32's or S3's spi2 or spi3, or a C3's or C6's spi2";
+	else if ((select[0] == 'P') != (b->chip == NULL))
+		wrong = b->chip == NULL ? "an SD card's (select ...) is a port's pin: PB2, an Arduino Uno's 10, or PA4" :
+		                          "an ESP's pins are numbers";
+	else if (strlen(select) >= sizeof c->select)
+		wrong = "such a board has no such pin";
+	else if (image == NULL && size == NULL)
+		wrong = "an SD card has an (image FILE), a (size \"64M\") of zeros, or both";
+	else if (is_arduino(b) && (m->nic != NULL || m->can[0] != NULL) &&
+	         strcmp(select, strstr(b->name, "mega") != NULL ? "PB4" : "PB2") == 0)
+		wrong = "an Arduino's Ethernet or CAN chip is selected by pin 10: its shield's card is by pin 4, PD4 on an "
+		        "Uno and PG5 on a Mega";
+	if (wrong == NULL) {
+		c->spi = bus[3] - '0';
+		c->size = size != NULL ? (uint64_t)hull_size_mib(size) << 20 : 0u;
+		c->cut = cut != NULL ? strtol(cut, NULL, 10) : 0;
+		snprintf(c->select, sizeof c->select, "%s", select);
+		if (image != NULL && (c->image = hull_access_path(doc, image)) == NULL)
+			wrong = "the SD card's image's path cannot be read";
+		if (snprintf(c->name, sizeof c->name, "%s", name != NULL ? name : "sd_card") >= (int)sizeof c->name)
+			wrong = "a part's name is 31 letters at most";
+	}
+	if (wrong == NULL && hull_access_find(doc, item, "bad", &bad) && hull_sexpr_child(doc, &bad, &block)) {
+		size_t at = 0u;
+
+		while (hull_sexpr_next(doc, &block, &block)) {
+			char   value[16];
+			size_t n = 0u;
+
+			if (hull_sexpr_value(doc, &block, (uint8_t *)value, sizeof value - 1u, &n) != HULL_SEXPR_OK)
+				break;
+			value[n] = '\0';
+			at += (size_t)snprintf(c->bad + at, sizeof c->bad - at, "%s%s", at > 0u ? "/" : "", value);
+			if (at >= sizeof c->bad) {
+				wrong = "an SD card's (bad ...) lists more blocks than can be told";
+				break;
+			}
+		}
+	}
+	free(image);
+	free(size);
+	free(cut);
+	return wrong;
+}
+
 /* A display's entry, `type` on `bus` selected by `select`, into `m`'s. */
 static const char *read_panel(hull_machine *m, const hull_sexpr_doc *doc, const hull_sexpr_form *item,
                               const char *type, const char *bus, const char *select, const char *name)
@@ -2718,8 +2892,10 @@ static const char *read_spi(hull_machine *m, const hull_sexpr_doc *doc, const hu
 		                    .spi = 2, .width = 240, .height = 240, .own = 1, .inverted = 1 };
 	if (!hull_access_find(doc, pc, "spi", &entry))
 		return NULL;
-	if (!is_stm32l4(board_named(m->machine_type)) && !has_panels(board_named(m->machine_type)))
-		return "(spi ...) is of a board with an STM32L475 (b-l475e-iot01a), or an ESP32, C3, C6 or S3, for a display";
+	if (!is_stm32l4(board_named(m->machine_type)) && !has_panels(board_named(m->machine_type)) &&
+	    !is_stm32f1(board_named(m->machine_type)) && !is_arduino(board_named(m->machine_type)))
+		return "(spi ...) is of a board with an STM32L475 (b-l475e-iot01a), or an ESP32, C3, C6 or S3, for a display; "
+		       "and of those, an STM32F1's and an Arduino's for an SD card";
 	hull_sexpr_child(doc, &entry, &item);
 	while (hull_sexpr_next(doc, &item, &item)) {
 		char       *type = hull_access_value(doc, &item, "type");
@@ -2730,7 +2906,8 @@ static const char *read_spi(hull_machine *m, const hull_sexpr_doc *doc, const hu
 		const char *wrong = NULL;
 
 		if (type != NULL && strcmp(type, "as5047p") != 0) {
-			wrong = read_panel(m, doc, &item, type, bus, pin, name);
+			wrong = strcmp(type, "sd_card") == 0 ? read_card(m, doc, &item, bus, pin, name) :
+			                                       read_panel(m, doc, &item, type, bus, pin, name);
 			free(type);
 			free(pin);
 			free(name);
@@ -2773,6 +2950,15 @@ static const char *read_spi(hull_machine *m, const hull_sexpr_doc *doc, const hu
 		free(bus);
 		if (wrong != NULL)
 			return wrong;
+	}
+	for (unsigned i = 0u; m->card.name[0] != '\0' && i <= m->i2c_count; i++) {
+		const char *called = i < m->i2c_count ? m->i2c[i].name : m->panel.name;
+		const char *pin = i < m->i2c_count ? (m->i2c[i].spi ? m->i2c[i].address : "") : m->panel.select;
+
+		if (strcmp(called, m->card.name) == 0)
+			return "two parts on the board's buses have one name: (name ...) tells them apart";
+		if (strcmp(pin, m->card.select) == 0)
+			return "two parts on SPI are selected by one pin";
 	}
 	return NULL;
 }
@@ -3533,6 +3719,7 @@ static void exec_board(const hull_machine *m, const board *b)
 	char  parts[40u + I2C_MAX * 64u];
 	char  wires[40u + ONEWIRE_MAX * 64u];
 	char  screen[260];
+	char  socket_card[300];
 	char *argv[96];   /* more than every branch below can add together */
 	int   n = 0;
 	int   machine_at = 0;     /* argv's -machine value, which a radio adds to */
@@ -3784,7 +3971,20 @@ static void exec_board(const hull_machine *m, const board *b)
 		argv[n++] = "-device";
 		argv[n++] = screen;
 	}
-	/* An STM32F100's or L475's parts on its buses. */
+	if (m->card.name[0] != '\0') {
+		const sd_card *c = &m->card;
+
+		argv[n++] = "-drive";
+		if ((argv[n++] = option_around("file=", c->copied ? run_file(m, "card.img") : c->image,
+		                               c->copied || m->direct ? ",if=none,id=card,format=raw" :
+		                                                        ",if=none,id=card,format=raw,snapshot=on")) == NULL)
+			return;
+		snprintf(socket_card, sizeof socket_card, "spi-card,id=card,drive=card,spi=%d,select=%s,cut=%ld%s%s", c->spi, c->select,
+		         c->cut, c->bad[0] != '\0' ? ",bad=" : "", c->bad);
+		argv[n++] = "-device";
+		argv[n++] = socket_card;
+	}
+	/* An STM32F1's or L475's parts on its buses. */
 	if ((is_stm32f1(b) || is_stm32l4(b)) && m->i2c_count > 0u) {
 		i2c_device(m, parts, sizeof parts);
 		argv[n++] = "-device";
@@ -6981,6 +7181,39 @@ static hull_status panel_command(hull_machine *m, char *said, size_t cap, hull_e
 	return HULL_OK;
 }
 
+/* `spi NAME` of the SD card: its kind and size, how far its host has brought
+ * it, and the blocks read, written and refused; `out` and `in`, pulled from
+ * its socket and put back. */
+static hull_status card_command(hull_machine *m, char *const *words, char *said, size_t cap, hull_error *error)
+{
+	char               value[120];
+	char               kind[8];
+	char               state[12];
+	unsigned long long blocks;
+	unsigned long long told[3];
+
+	if (words[1] != NULL) {
+		char command[160];
+
+		if ((strcmp(words[1], "out") != 0 && strcmp(words[1], "in") != 0) || words[2] != NULL)
+			return fail(error, HULL_ERR_RUNTIME, "`spi NAME out` pulls an SD card from its socket, and `spi NAME in` "
+			            "puts it back");
+		snprintf(command, sizeof command, "{\"execute\":\"qom-set\",\"arguments\":{\"path\":"
+		         "\"/machine/peripheral/card\",\"property\":\"present\",\"value\":%s}}\n",
+		         strcmp(words[1], "in") == 0 ? "true" : "false");
+		if (qmp(m, command) != NULL)
+			return fail(error, HULL_ERR_RUNTIME, "the SD card could not be told");
+		said[0] = '\0';
+		return HULL_OK;
+	}
+	if (!read_property(m, "/machine/peripheral/card", "shows", value, sizeof value) ||
+	    sscanf(value, "%7s %llu %11s %llu %llu %llu", kind, &blocks, state, &told[0], &told[1], &told[2]) != 6)
+		return fail(error, HULL_ERR_RUNTIME, "the SD card could not be read");
+	snprintf(said, cap, "card %s %llu\nstate %s\nblocks %llu read, %llu written, %llu refused\n", kind, blocks, state,
+	         told[0], told[1], told[2]);
+	return HULL_OK;
+}
+
 /* `i2c`: the parts, a line each; `i2c NAME`, what one is at, or shows;
  * `i2c NAME WHAT VALUE`, the world a sensor measures changed. */
 static hull_status i2c_command(hull_machine *m, int spi, char *const *words, char *said, size_t cap,
@@ -6992,6 +7225,16 @@ static hull_status i2c_command(hull_machine *m, int spi, char *const *words, cha
 
 	for (unsigned i = 0u; i < m->i2c_count; i++)
 		count += m->i2c[i].spi == spi;
+	if (spi && m->card.name[0] != '\0') {
+		if (words[0] != NULL && strcmp(words[0], m->card.name) == 0)
+			return card_command(m, words, said, cap, error);
+		if (words[0] == NULL) {
+			at = (size_t)snprintf(said, cap, "%s sd_card %s\n", m->card.name, m->card.select);
+			if (count == 0u && m->panel.kind[0] == '\0')
+				return HULL_OK;
+		} else if (count == 0u && m->panel.kind[0] == '\0')
+			return fail(error, HULL_ERR_RUNTIME, "no part of that name is on the board's SPI bus: `spi` lists them");
+	}
 	if (spi && m->panel.kind[0] != '\0') {
 		if (words[0] == NULL) {
 			snprintf(said + at, cap - at, "%s %s %s\n", m->panel.name, m->panel.kind, m->panel.select);
@@ -8739,7 +8982,9 @@ static hull_cap_entry entries[] = {
 	  "a magnet's angle sensor on an STM32L475's SPI1 to SPI3, by its datasheet's frames, its angle and speed set by "
 	  "`hull exec ID -- spi`; and a colour display on an ESP32's, C3's, C6's or S3's, an ST7789 or ILI9341, written by "
 	  "its commands and seen by `hull screenshot`: it is not read, and has no partial or idle mode; or an SSD1680 "
-	  "e-paper in black and white, its two memories and its refreshes by them, as long as BUSY says", NULL },
+	  "e-paper in black and white, its two memories and its refreshes by them, as long as BUSY says; and an SD card on an "
+	  "Arduino's, STM32's or ESP's, of an image or of zeros, in SPI mode by its specification, its CRCs checked and "
+	  "its busy times kept; not its SD mode, its password or its write protection", NULL },
 	{ "pc.onewire",     HULL_SUP_EMULATED,
 	  "thermometers, DS18B20, DS1822 and DS18S20, on any pin of an ESP32, C3, C6, S3, ESP8266, STM32L475 or Arduino, "
 	  "the line pulled up, by their datasheets' slots and commands, each with a supply of its own; `hull exec ID -- "

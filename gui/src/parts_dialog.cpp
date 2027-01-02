@@ -55,6 +55,18 @@ parts_dialog::parts_dialog(const QString &hull_program, const QString &machine, 
 	measures = new QFormLayout(measures_box);
 	said = new QLabel;
 	said->setWordWrap(true);
+	plug = new QPushButton;
+	plug->setVisible(false);
+	connect(plug, &QPushButton::clicked, this, [this]() {
+		QString out;
+		QString error;
+
+		if (parts->currentItem() != nullptr &&
+		    !ask(QStringLiteral("spi"), { parts->currentItem()->text(0), plug->property("does").toString() }, &out, &error))
+			said->setText(error);
+		else
+			reload_chosen();
+	});
 	QDialogButtonBox *close = new QDialogButtonBox(QDialogButtonBox::Close);
 	connect(close, &QDialogButtonBox::rejected, this, &QDialog::reject);
 
@@ -64,6 +76,7 @@ parts_dialog::parts_dialog(const QString &hull_program, const QString &machine, 
 	layout->addWidget(picture);
 	layout->addWidget(measures_box);
 	layout->addWidget(said);
+	layout->addWidget(plug, 0, Qt::AlignLeft);
 	layout->addWidget(close);
 
 	poll = new QTimer(this);
@@ -137,6 +150,7 @@ void parts_dialog::reload_chosen()
 	QString          out;
 	QString          error;
 
+	plug->setVisible(chosen != nullptr && chosen->text(1) == QLatin1String("sd_card"));
 	if (chosen == nullptr) {
 		picture->clear();
 		return;
@@ -207,6 +221,16 @@ void parts_dialog::reload_chosen()
 
 					box->setValue(values[i].first);
 				}
+	}
+	/* An SD card: what it is, what it has done, and its socket. */
+	if (chosen->text(1) == QLatin1String("sd_card")) {
+		const bool absent = out.contains(QLatin1String("state absent"));
+
+		picture->clear();
+		said->setText(out.trimmed().replace(QLatin1Char('\n'), QLatin1String(", ")));
+		plug->setText(absent ? tr("Put &In") : tr("Take &Out"));
+		plug->setProperty("does", absent ? QStringLiteral("in") : QStringLiteral("out"));
+		return;
 	}
 	/* A display on SPI, seen as the board is held: a PNG of hull's. */
 	if (chosen->text(1) == QLatin1String("st7789") || chosen->text(1) == QLatin1String("ili9341") ||
