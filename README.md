@@ -1641,7 +1641,7 @@ you none, apt wants `-o APT::Sandbox::User=root`.
 
 # Building
 
-A C11 compiler, Python 3, situ's `situc` 1.01 or later (the `situc`
+A C11 compiler, Python 3, situ's `situc` 1.26 or later (the `situc`
 package), and the development files of what `hull pull` and the fetches
 link: `libssl-dev`, `zlib1g-dev`, `libzstd-dev` and `liblzma-dev` on
 Debian. `make test` also runs the `zstd` program. The build stops, saying

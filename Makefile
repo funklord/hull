@@ -32,7 +32,7 @@ BUILD_DIR ?= build
 # is missing or older (the holder, 2026-12-12).
 SITUC        ?= situc
 SITU_RUNTIME ?= /usr/share/situc/runtime/c
-SITU_MIN      = 1.01
+SITU_MIN      = 1.26
 
 # What generated code depends on: the whole compiler, not only the script
 # that starts it. Moving to a situ whose code generator changed and whose
