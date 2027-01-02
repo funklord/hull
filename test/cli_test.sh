@@ -2281,10 +2281,11 @@ cases=$((cases + 1))
 printf '%s\n' "$out" | grep -q '^first *| dns=later 10\.84\.0\.[0-9]*$' ||
 	fail "hull at .1 did not name a sibling not yet on the segment" "$out"
 # DNS over TCP at .1, through the machine's own kernel, on a link that
-# loses three frames in ten each way: .1 sends again what the asker shows
-# it lacks, so each answer still comes, the sibling's and NXDOMAIN.
+# loses two frames in ten each way: .1 sends again what the asker shows
+# it lacks, so each answer still comes, the sibling's and NXDOMAIN. Of
+# three in ten one answer in a hundred took longer than the asker's 15 s.
 printf '(machines (tcpasker %s) (tcpsib %s))\n' \
-	"(source \"dir:./rootfs\") (backend chroot) (mutable overlay) (network none) (segments (tcpdns-$$ (subnet \"10.86.0.0/24\"))) (impair (tcpdns-$$ (out (loss 0.3)) (in (loss 0.3)))) (command \"/probe\" \"dnstcp\" \"tcpsib\" \"dnstcp\" \"tcpsib.hull\" \"dnstcp\" \"nobody\")" \
+	"(source \"dir:./rootfs\") (backend chroot) (mutable overlay) (network none) (segments (tcpdns-$$ (subnet \"10.86.0.0/24\"))) (impair (tcpdns-$$ (out (loss 0.2)) (in (loss 0.2)))) (command \"/probe\" \"dnstcp\" \"tcpsib\" \"dnstcp\" \"tcpsib.hull\" \"dnstcp\" \"nobody\")" \
 	"(source \"dir:./rootfs\") (backend chroot) (mutable overlay) (network none) (segments (tcpdns-$$ (subnet \"10.86.0.0/24\"))) (command \"/probe\" \"sleep\" \"1\")" \
 	> "$root/dnstcp.conf"
 limit=90
