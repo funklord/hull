@@ -455,6 +455,35 @@ int main(int argc, char **argv)
 		      "a display added to its SPI, the planner taking it", read(path));
 	}
 
+	/* On an ESP32-CAM's own pins for a card, which ask for no select. */
+	{
+		const QString path = write(dir, QStringLiteral("camera"),
+		                           QStringLiteral("(machine (backend pc) (source \"image:./fw.conf\")\n"
+		                                          "  (tuning (pc (machine esp32-cam))))\n"));
+		settings_dialog dialog(path, true, hull);
+		bool            asks = true;
+
+		QTimer::singleShot(100, &dialog, [&asks] {
+			for (QWidget *w : QApplication::topLevelWidgets()) {
+				auto *asked = qobject_cast<QDialog *>(w);
+
+				if (asked == nullptr || !asked->isVisible() || asked->windowTitle() != QStringLiteral("Add SD Card"))
+					continue;
+				asked->findChildren<QComboBox *>()[0]->setCurrentText(QStringLiteral("sdmmc"));
+				asks = asked->findChild<QLineEdit *>(QStringLiteral("select"))->isEnabled();
+				asked->findChild<QLineEdit *>(QStringLiteral("size"))->setText(QStringLiteral("64M"));
+				asked->accept();
+			}
+		});
+		for (QPushButton *b : dialog.findChildren<QPushButton *>())
+			if (b->text() == QStringLiteral("Add SD &Card..."))
+				b->click();
+		dialog.accept();
+		check(!asks && read(path).contains(QStringLiteral("(device (type sd_card) (bus sdmmc) (size \"64M\"))")) &&
+		          dialog.result() == QDialog::Accepted,
+		      "a card on an ESP32-CAM's own pins, with no select", read(path));
+	}
+
 	/* A board's parts: listed from the file, one added by Add Part, one
 	 * removed, the rest of (tuning (pc ...)) kept. */
 	{

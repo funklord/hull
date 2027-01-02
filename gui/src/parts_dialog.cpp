@@ -228,6 +228,7 @@ void parts_dialog::reload_chosen()
 
 		picture->clear();
 		said->setText(out.trimmed().replace(QLatin1Char('\n'), QLatin1String(", ")));
+		plug->setVisible(out.contains(QLatin1String("state ")));
 		plug->setText(absent ? tr("Put &In") : tr("Take &Out"));
 		plug->setProperty("does", absent ? QStringLiteral("in") : QStringLiteral("out"));
 		return;

@@ -1,8 +1,8 @@
 """mp_card.py -- MicroPython and an SD card on its SPI, under hull
 (test/board_test.sh). Usage: mp_card.py HULL ID OUTPUT CARD ARGUMENTS, CARD the
 card's name to hull and ARGUMENTS those of machine.SDCard, ESP-IDF's sdspi
-beneath it: a FAT made on the card, a file written and read back from it, the
-card pulled out and put back in. Prints a line each. Bounded: every wait ends."""
+or sdmmc beneath it: a FAT made on the card, a file written and read back from it, the
+card pulled out and put back in where it is on an SPI. Prints a line each. Bounded: every wait ends."""
 import re
 import subprocess
 import sys
@@ -15,7 +15,9 @@ time.sleep(1)
 
 
 def heard():
-	return open(output, "rb").read().replace(b"\r", b"")
+	"""What the board printed, without the emulator's own lines, which may begin
+	in the middle of one of the board's."""
+	return re.sub(rb"qemu-system-\w+: info: .*\n", b"", open(output, "rb").read().replace(b"\r", b""))
 
 
 def ask(text, seconds=60):
@@ -43,6 +45,8 @@ print("fat", ask("os.VfsFat.mkfs(c); os.mount(c, '/c'); print('=', os.listdir('/
 print("file", ask("f = open('/c/hull.txt', 'w'); n = f.write('a card of hull\\n' * 2000); f.close(); "
                   "g = open('/c/hull.txt').read(); print('=', n, g == 'a card of hull\\n' * 2000, os.statvfs('/c')[0])"))
 print("after", told())
+if not any(line.startswith("state") for line in told()):
+	sys.exit()
 told("out")
 print("out", told()[1:2], ask("os.umount('/c'); b = bytearray(512); print('=', c.readblocks(0, b))"))
 told("in")

@@ -933,9 +933,9 @@ static const schema i2c = TABLE(i2c_keys);
  * pins it is wired to, its glass, and how far the board is turned clockwise
  * by who looks at it. An SD card's: what it holds, the blocks of 512 bytes
  * that cannot be read or written, and the one whose writing the power goes
- * in. */
+ * in; its bus an ESP32's or S3's own for cards, too, sdmmc, which is no SPI. */
 static const char *const spi_values[] = { "as5047p", "st7789", "ili9341", "ssd1680", "sd_card", NULL };
-static const char *const spi_bus_values[] = { "spi0", "spi1", "spi2", "spi3", NULL };
+static const char *const spi_bus_values[] = { "spi0", "spi1", "spi2", "spi3", "sdmmc", NULL };
 static const char *const spi_turn_values[] = { "0", "90", "180", "270", NULL };
 
 static const char *board_pin(const uint8_t *text, uint32_t length)
@@ -957,7 +957,7 @@ static const char *card_block(const uint8_t *text, uint32_t length)
 static const key spi_keys[] = {
 	{ .name = "type",     .type = CHOICE, .required = 1, .choices = spi_values },
 	{ .name = "bus",      .type = CHOICE, .required = 1, .choices = spi_bus_values },
-	{ .name = "select",   .type = SYMBOL, .required = 1, .value = board_pin },
+	{ .name = "select",   .type = SYMBOL, .value = board_pin },
 	{ .name = "name",     .type = SYMBOL, .value = identifier },
 	{ .name = "dc",       .type = SYMBOL, .value = board_pin },
 	{ .name = "reset",    .type = SYMBOL, .value = board_pin },

@@ -118,7 +118,11 @@ QStringList board_card_buses(const QString &machine)
 		return stm32.mid(0, 2);
 	if (machine == QStringLiteral("b-l475e-iot01a"))
 		return stm32;
-	return board_display_buses(machine);
+	QStringList buses = board_display_buses(machine);
+
+	if (buses.size() > 1)
+		buses << QStringLiteral("sdmmc");
+	return buses;
 }
 
 /* The cards beside a board's own, engine/pc.c's read_plan's: a family's

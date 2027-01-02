@@ -1958,12 +1958,13 @@ bme280 31.3 987.5
 display 32 ' ██               ▀██     ▀██' {'▄'}" ] || fail "the sensors, EEPROM and display on the I2C bus of $2" "$said"
 	}
 	# mounts NAME MACHINE IMAGE BUS SELECT ARGUMENTS: MicroPython's
-	# machine.SDCard, ESP-IDF's sdspi beneath it, of ARGUMENTS, on an SD card.
+	# machine.SDCard, ESP-IDF's sdspi or sdmmc beneath it, of ARGUMENTS, on an
+	# SD card, SELECT empty on sdmmc.
 	mounts() {
 		name=$1
 		machine=$2
-		printf '(machine (backend pc) (hostname "%s") %s (source "image:./%s") (tuning (pc (machine %s) (icount 3) (spi (device (type sd_card) (name card) (bus %s) (select %s) (size "4G"))))))\n' \
-			"$name" "$(case $machine in esp32s3*) echo '(memory "8M")' ;; esac)" "$3" "$machine" "$4" "$5" > "$root/$name.conf"
+		printf '(machine (backend pc) (hostname "%s") %s (source "image:./%s") (tuning (pc (machine %s) (icount 3) (spi (device (type sd_card) (name card) (bus %s) %s (size "4G"))))))\n' \
+			"$name" "$(case $machine in esp32s3*) echo '(memory "8M")' ;; esac)" "$3" "$machine" "$4" "${5:+(select $5)}" > "$root/$name.conf"
 		(cd "$root" && XDG_RUNTIME_DIR=$root/run-lora HULL_ESP_LORA_QEMU=$LORA_QEMU \
 			exec timeout -k 2 280 "$hull" run -f "$root/$name.conf" > "$root/$name.out" 2>&1) &
 		runner=$!
@@ -1977,6 +1978,14 @@ display 32 ' ██               ▀██     ▀██' {'▄'}" ] || fail "t
 		XDG_RUNTIME_DIR=$root/run-lora timeout 30 "$hull" stop "$name" > /dev/null 2>&1
 		wait "$runner"
 		cases=$((cases + 1))
+		if [ "$4" = sdmmc ]; then
+			[ "$said" = "before ['card sdhc 8388608']
+info (4294967296, 512)
+fat []
+file 30000 True 32768
+after ['card sdhc 8388608']" ] || fail "an SD card on the SDMMC pins of $machine, and a FAT made on it" "$said"
+			return
+		fi
 		[ "$(printf '%s\n' "$said" | sed 's/[0-9]* read, [0-9]* written/N read, N written/')" = \
 			"before ['card sdhc 8388608', 'state waiting', 'blocks N read, N written, 0 refused']
 info (4294967296, 512)
@@ -2517,6 +2526,7 @@ open(sys.argv[1], "wb").write(d)' "$root/nand.img"
 			fail "an ESP32's own Ethernet came up and got an address" "$(tail -8 "$root/mpe.out")"
 		reads_onewire mpo esp32-devkitc mp.fw 21
 		mounts mpc esp32-devkitc mp.fw spi3 5 'slot=2, sck=18, miso=19, mosi=23, cs=5'
+		mounts mpm esp32-cam mp.fw sdmmc '' 'slot=1, width=4'
 		draws mpl esp32 mp.fw '(spi (device (type ili9341) (bus spi3) (clock 18) (data 23) (select 5) (dc 16) (reset 22) (light 4) (name lcd) (width 240) (height 240)))' \
 			ili9341 0 2 18 23 5 16 22 4 21
 		inks mpe esp32 mp.fw '(spi (device (type ssd1680) (bus spi3) (clock 18) (data 23) (select 5) (dc 16) (reset 22) (busy 4) (name paper)))' \
@@ -2815,6 +2825,7 @@ open(sys.argv[2], "wb").write(d + b"\xff" * (4 * 1024 * 1024 - len(d)))' "$c6" "
 		cp "$s3" "$root/s3mp.fw"
 		reads_onewire s3o heltec-wifi-lora-32-v3 s3mp.fw 7
 		mounts s3sd esp32-s3-devkitc-1 s3mp.fw spi3 10 'slot=2, sck=12, miso=13, mosi=11, cs=10'
+		mounts s3mm esp32-s3-devkitc-1 s3mp.fw sdmmc '' 'slot=1, width=4, sck=39, cmd=38, data=(40, 41, 42, 2)'
 		draws s3l esp32s3 s3mp.fw '(spi (device (type st7789) (bus spi3) (clock 12) (data 11) (select 10) (dc 9) (reset 14) (light 21) (turn 90) (name lcd) (width 240) (height 240)))' \
 			st7789 90 2 12 11 10 9 14 21 13
 		inks s3e esp32s3 s3mp.fw '(spi (device (type ssd1680) (bus spi3) (clock 12) (data 11) (select 10) (dc 9) (reset 14) (busy 21) (name paper)))' \
@@ -3249,6 +3260,9 @@ for parts in 'arduino-uno) (i2c (device (type sht31))|is of a board with an ESP3
 	'arduino-uno) (spi (device (type sd_card) (bus spi0) (select 10) (size "64M"))|is a port.s pin: PB2, an Arduino Uno.s 10' \
 	'arduino-uno) (can "b") (spi (device (type sd_card) (bus spi0) (select PB2) (size "64M"))|its shield.s card is by pin 4' \
 	'esp32) (spi (device (type sd_card) (bus spi3) (select 5) (size "64M")) (device (type st7789) (bus spi3) (select 5) (dc 4))|selected by one pin' \
+	'esp32c3) (spi (device (type sd_card) (bus sdmmc) (size "64M"))|is an ESP32.s or S3.s own controller for cards' \
+	'esp32) (spi (device (type sd_card) (bus spi2) (size "64M"))|an SD card is on a (bus ...), selected by a (select PIN)' \
+	'esp32) (spi (device (type sd_card) (bus sdmmc) (bad 7) (size "64M"))|has no (bad ...) blocks' \
 	'arduino-uno) (slow_clock 80|is of an ESP32.s, C3.s, C6.s, S3.s or ESP8266.s slow oscillator' \
 	'esp32c3) (slow_clock 20|50 to 200, a percentage' \
 	'esp32c3) (wifi (ssid "n") (rekey 5)|is how many seconds, a day.s at most' \

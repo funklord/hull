@@ -23,7 +23,9 @@ time.sleep(1)
 
 
 def heard():
-	return open(output, "rb").read().replace(b"\r", b"")
+	"""What the board printed, without the emulator's own lines, which may begin
+	in the middle of one of the board's."""
+	return re.sub(rb"qemu-system-\w+: info: .*\n", b"", open(output, "rb").read().replace(b"\r", b""))
 
 
 def ask(text, seconds=40):

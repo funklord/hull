@@ -196,7 +196,8 @@ them has:
   `(size "4G")` of zeros. Firmware that gets a CRC or an address wrong is
   refused as a card refuses it; `(bad 7)` is a block that fails, `(power_cut
   12)` cuts the power half way through the twelfth one written, and `hull
-  exec ID -- spi sd_card out` pulls the card.
+  exec ID -- spi sd_card out` pulls the card. `(bus sdmmc)` is an ESP32's or
+  S3's own pins for one, an ESP32-CAM's, where it has no faults.
 - **Thermometers on a wire.** `(onewire (device (type ds18b20) (pin 4)))`
   puts a DS18B20 on a pin of an ESP32's, C3's, C6's, S3's, ESP8266's,
   STM32L475's or Arduino's, several on one line if wanted; `hull exec ID --

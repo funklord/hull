@@ -164,13 +164,14 @@ typedef struct panel {
 typedef struct sd_card {
 	char     name[32];      /* empty for none */
 	char     select[8];     /* 5, PA4 */
-	int      spi;           /* 0 on an Arduino, 1 to 3 */
+	int      spi;           /* 0 on an Arduino, 1 to 3, or SDMMC */
 	char    *image;         /* (image ...), or NULL for one of zeros */
 	uint64_t size;          /* (size ...) in bytes, or 0 */
 	char     bad[200];      /* the blocks that fail, 7/100, or empty */
 	long     cut;           /* the written block the power goes in, or 0 */
 	int      copied;        /* the run's is a file of its own, card.img */
 } sd_card;
+#define SDMMC (-1)                             /* an ESP32's or S3's pins for a card, no SPI */
 #define CARD_UNIT ((uint64_t)512 * 1024)        /* what its size is counted in */
 
 /* A thermometer on a 1-Wire line of a board's. */
@@ -1134,7 +1135,8 @@ static int esp_nand(hull_machine *m)
  * The run's SD card. An image of a whole number of 512 KiB is used as it is,
  * (mutable direct) written and else beneath an overlay of the run's; one that
  * is not, or has a larger (size ...), is copied into the run directory, only
- * where it holds something, with zeros after it, as is one of zeros alone.
+ * where it holds something, with zeros after it, as is one of zeros alone. On
+ * the SDMMC's pins it is qemu's own card, whose size is a power of two.
  * 0, or -1 with m->why.
  */
 static int make_card(hull_machine *m)
@@ -1162,11 +1164,15 @@ static int make_card(hull_machine *m)
 	}
 	size = (size > (uint64_t)st.st_size ? size : (uint64_t)st.st_size) + CARD_UNIT - 1u;
 	size -= size % CARD_UNIT;
+	while (c->spi == SDMMC && (size & (size - 1u)) != 0u)
+		size += size & (0u - size);
 	c->copied = c->image == NULL || size != (uint64_t)st.st_size;
+	c->size = size;
 	if (size == 0u || size > (uint64_t)2 << 40 || (c->copied && m->direct)) {
 		snprintf(m->why, sizeof m->why, size == 0u ? "the SD card's image %s is empty: (size \"64M\") beside it says how "
 		         "large the card is\n" : m->direct && c->copied ? "(mutable direct) writes the SD card's own image, %s, "
-		         "which is to be a whole number of 512 KiB, the card's (size ...) if it has one\n" :
+		         "which is to be a whole number of 512 KiB, a power of two on sdmmc, and the card's (size ...) if it has "
+		         "one\n" :
 		         "the SD card of %s would be larger than 2 TiB\n", c->image != NULL ? c->image : "(image FILE)");
 		if (in >= 0)
 			close(in);
@@ -1425,7 +1431,7 @@ static int prepare_state(hull_machine *m)
 		         "the hull-esp-qemu package, or `make esp-qemu-lora install-esp-qemu` in hull's source\n");
 		return -1;
 	}
-	if (m->card.name[0] != '\0' && esp_own_emulator(b, from, sizeof from) != 0) {
+	if (m->card.name[0] != '\0' && m->card.spi != SDMMC && esp_own_emulator(b, from, sizeof from) != 0) {
 		snprintf(m->why, sizeof m->why, "an SD card on a board's SPI needs hull's own build of qemu: "
 		         "the hull-esp-qemu package, or `make esp-qemu-lora install-esp-qemu` in hull's source\n");
 		return -1;
@@ -2767,31 +2773,37 @@ static const char *read_card(hull_machine *m, const hull_sexpr_doc *doc, const h
 	char           *cut = hull_access_value(doc, item, "power_cut");
 	hull_sexpr_form bad;
 	hull_sexpr_form block;
+	const int       mmc = bus != NULL && strcmp(bus, "sdmmc") == 0;
 	const char     *wrong = NULL;
 
 	if (c->name[0] != '\0')
-		wrong = "a board has one SD card on its SPI at most";
-	else if (bus == NULL || select == NULL)
+		wrong = "a board has one SD card at most";
+	else if (mmc && (!has_panels(b) || b->chip[5] == 'c'))
+		wrong = "(bus sdmmc) is an ESP32's or S3's own controller for cards";
+	else if (mmc && (select != NULL || cut != NULL || hull_access_find(doc, item, "bad", &bad)))
+		wrong = "a card on sdmmc is on the controller's own pins, with no (select ...), and has no (bad ...) blocks or "
+		        "(power_cut N) there: on an SPI it has";
+	else if (!mmc && (bus == NULL || select == NULL))
 		wrong = "an SD card is on a (bus ...), selected by a (select PIN)";
-	else if (!has_card_on(b, bus[3] - '0'))
+	else if (!mmc && !has_card_on(b, bus[3] - '0'))
 		wrong = "an SD card is on an Arduino's spi0, an STM32F1's spi1 or spi2, an STM32L475's spi1 to spi3, an "
-		        "ESP32's or S3's spi2 or spi3, or a C3's or C6's spi2";
-	else if ((select[0] == 'P') != (b->chip == NULL))
+		        "ESP32's or S3's spi2, spi3 or sdmmc, or a C3's or C6's spi2";
+	else if (!mmc && (select[0] == 'P') != (b->chip == NULL))
 		wrong = b->chip == NULL ? "an SD card's (select ...) is a port's pin: PB2, an Arduino Uno's 10, or PA4" :
 		                          "an ESP's pins are numbers";
-	else if (strlen(select) >= sizeof c->select)
+	else if (!mmc && strlen(select) >= sizeof c->select)
 		wrong = "such a board has no such pin";
 	else if (image == NULL && size == NULL)
 		wrong = "an SD card has an (image FILE), a (size \"64M\") of zeros, or both";
 	else if (is_arduino(b) && (m->nic != NULL || m->can[0] != NULL) &&
-	         strcmp(select, strstr(b->name, "mega") != NULL ? "PB4" : "PB2") == 0)
+	         strcmp(mmc ? "" : select, strstr(b->name, "mega") != NULL ? "PB4" : "PB2") == 0)
 		wrong = "an Arduino's Ethernet or CAN chip is selected by pin 10: its shield's card is by pin 4, PD4 on an "
 		        "Uno and PG5 on a Mega";
 	if (wrong == NULL) {
-		c->spi = bus[3] - '0';
+		c->spi = mmc ? SDMMC : bus[3] - '0';
 		c->size = size != NULL ? (uint64_t)hull_size_mib(size) << 20 : 0u;
 		c->cut = cut != NULL ? strtol(cut, NULL, 10) : 0;
-		snprintf(c->select, sizeof c->select, "%s", select);
+		snprintf(c->select, sizeof c->select, "%s", mmc ? "sdmmc" : select);
 		if (image != NULL && (c->image = hull_access_path(doc, image)) == NULL)
 			wrong = "the SD card's image's path cannot be read";
 		if (snprintf(c->name, sizeof c->name, "%s", name != NULL ? name : "sd_card") >= (int)sizeof c->name)
@@ -3975,10 +3987,16 @@ static void exec_board(const hull_machine *m, const board *b)
 		const sd_card *c = &m->card;
 
 		argv[n++] = "-drive";
-		if ((argv[n++] = option_around("file=", c->copied ? run_file(m, "card.img") : c->image,
+		if ((argv[n++] = option_around("file=", c->copied ? run_file(m, "card.img") : c->image, c->spi == SDMMC ?
+		                               (c->copied || m->direct ? ",if=sd,index=0,format=raw" :
+		                                                         ",if=sd,index=0,format=raw,snapshot=on") :
 		                               c->copied || m->direct ? ",if=none,id=card,format=raw" :
 		                                                        ",if=none,id=card,format=raw,snapshot=on")) == NULL)
 			return;
+	}
+	if (m->card.name[0] != '\0' && m->card.spi != SDMMC) {
+		const sd_card *c = &m->card;
+
 		snprintf(socket_card, sizeof socket_card, "spi-card,id=card,drive=card,spi=%d,select=%s,cut=%ld%s%s", c->spi, c->select,
 		         c->cut, c->bad[0] != '\0' ? ",bad=" : "", c->bad);
 		argv[n++] = "-device";
@@ -7192,6 +7210,15 @@ static hull_status card_command(hull_machine *m, char *const *words, char *said,
 	unsigned long long blocks;
 	unsigned long long told[3];
 
+	/* qemu's card on the SDMMC's pins tells nothing of itself. */
+	if (m->card.spi == SDMMC) {
+		if (words[1] != NULL)
+			return fail(error, HULL_ERR_UNSUPPORTED, "an SD card on sdmmc stays in its socket: one on an SPI is pulled by "
+			            "`spi NAME out`");
+		snprintf(said, cap, "card %s %llu\n", m->card.size <= (uint64_t)2 << 30 ? "sdsc" : "sdhc",
+		         (unsigned long long)(m->card.size / 512u));
+		return HULL_OK;
+	}
 	if (words[1] != NULL) {
 		char command[160];
 
@@ -8984,7 +9011,8 @@ static hull_cap_entry entries[] = {
 	  "its commands and seen by `hull screenshot`: it is not read, and has no partial or idle mode; or an SSD1680 "
 	  "e-paper in black and white, its two memories and its refreshes by them, as long as BUSY says; and an SD card on an "
 	  "Arduino's, STM32's or ESP's, of an image or of zeros, in SPI mode by its specification, its CRCs checked and "
-	  "its busy times kept; not its SD mode, its password or its write protection", NULL },
+	  "its busy times kept; not its password or its write protection; and on an ESP32's or S3's SDMMC pins qemu's own, of a "
+	  "size that is a power of two, with no faults", NULL },
 	{ "pc.onewire",     HULL_SUP_EMULATED,
 	  "thermometers, DS18B20, DS1822 and DS18S20, on any pin of an ESP32, C3, C6, S3, ESP8266, STM32L475 or Arduino, "
 	  "the line pulled up, by their datasheets' slots and commands, each with a supply of its own; `hull exec ID -- "

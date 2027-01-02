@@ -1085,6 +1085,10 @@ void settings_dialog::add_card(const QStringList &buses)
 	rows->addRow(tr("Si&ze:"), size);
 	rows->addRow(buttons);
 	ask.setLayout(rows);
+	const auto selected = [bus, select] { select->setEnabled(bus->currentText() != QLatin1String("sdmmc")); };
+
+	selected();
+	connect(bus, &QComboBox::currentTextChanged, &ask, selected);
 	connect(browse, &QPushButton::clicked, &ask, [this, &ask, image] {
 		const QString chosen = QFileDialog::getOpenFileName(&ask, tr("The Card's Image"),
 		                                                    QFileInfo(file).absolutePath(),
@@ -1097,18 +1101,20 @@ void settings_dialog::add_card(const QStringList &buses)
 	connect(buttons, &QDialogButtonBox::rejected, &ask, &QDialog::reject);
 	if (ask.exec() != QDialog::Accepted)
 		return;
-	const QString pin = select->text().trimmed();
+	const QString pin = select->isEnabled() ? select->text().trimmed() : QString();
 	const QString from = image->text().trimmed();
 	const QString big = size->text().trimmed().toUpper();
 
-	if (!pin_form.match(pin).hasMatch() || (!big.isEmpty() && !size_form.match(big).hasMatch()) ||
+	if ((select->isEnabled() && !pin_form.match(pin).hasMatch()) || (!big.isEmpty() && !size_form.match(big).hasMatch()) ||
 	    (from.isEmpty() && big.isEmpty()) || from.contains(QLatin1Char('"'))) {
 		error->setText(tr("An SD card's select pin is a number or as PA4, and it has an image, or a size as 64M "
 		                  "or 4G"));
 		return;
 	}
-	QString record = QStringLiteral("(device (type sd_card) (bus %1) (select %2)").arg(bus->currentText(), pin);
+	QString record = QStringLiteral("(device (type sd_card) (bus %1)").arg(bus->currentText());
 
+	if (!pin.isEmpty())
+		record += QStringLiteral(" (select %1)").arg(pin);
 	if (!from.isEmpty())
 		record += QStringLiteral(" (image \"%1\")").arg(from);
 	if (!big.isEmpty())

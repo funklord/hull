@@ -37,7 +37,8 @@ bool board_has_onewire(const QString &machine);
 QStringList board_display_buses(const QString &machine);
 
 /* And those an SD card can be on, (type sd_card): an Arduino's spi0, and an
- * STM32F1's, STM32L475's and ESP's. */
+ * STM32F1's, STM32L475's and ESP's, and an ESP32's and S3's sdmmc, whose pins
+ * are its own. */
 QStringList board_card_buses(const QString &machine);
 
 /* A network card a board takes, (tuning (pc (nic VALUE))), and the words
