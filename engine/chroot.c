@@ -2201,6 +2201,59 @@ static void export_tree(int conn, int *status, pid_t workload)
 	export_fd = -1;
 }
 
+/* Whether this network holds what nobody has taken yet: bytes a socket was
+ * sent and has not read, or sent and has not heard of. */
+static int net_holds(void)
+{
+	static const char *const tables[] = { "/proc/net/tcp", "/proc/net/tcp6", "/proc/net/udp", "/proc/net/udp6" };
+	char line[512];
+	int  holds = 0;
+
+	for (unsigned i = 0u; i < sizeof tables / sizeof tables[0] && !holds; i++) {
+		FILE *in = fopen(tables[i], "re");
+
+		while (in != NULL && !holds && fgets(line, sizeof line, in) != NULL) {
+			unsigned state;
+			unsigned sent;
+			unsigned unread;
+
+			/* Not a listener's (0A), which counts its callers there, nor
+			 * one still calling (02). */
+			holds = sscanf(line, " %*[0-9]: %*s %*s %x %x:%x", &state, &sent, &unread) == 3 &&
+			        state != 0x0au && state != 0x02u && (sent != 0u || unread != 0u);
+		}
+		if (in != NULL)
+			fclose(in);
+	}
+	return holds;
+}
+
+/* The network goes with this process, and pasta once it sees that, which it
+ * looks for each second: what the workload said last and pasta had not read
+ * was lost where that came first, a client hearing nothing of a server that
+ * had answered and ended (a busy host, 2027-01-02). So it is waited for, and
+ * not for ever: a client may never read. */
+#define LAST_WORD_MS 3000
+
+static int pasta_net;     /* the machine's network is its own, pasta passing it on */
+
+static void await_last_word(void)
+{
+	const struct timespec tick = { 0, 2000000L };
+	struct timespec       began;
+	struct timespec       now;
+
+	if (!pasta_net)
+		return;
+	clock_gettime(CLOCK_MONOTONIC, &began);
+	now = began;
+	while (net_holds() &&
+	       (now.tv_sec - began.tv_sec) * 1000 + (now.tv_nsec - began.tv_nsec) / 1000000 < LAST_WORD_MS) {
+		nanosleep(&tick, NULL);
+		clock_gettime(CLOCK_MONOTONIC, &now);
+	}
+}
+
 /* What a workload left running may go on writing once it has ended, where
  * it never pauses: until 2026-12-31 for ever, the end never said. */
 #define ORPHAN_GRACE_MS 1000
@@ -2255,8 +2308,10 @@ static void relay(int conn, int listener, int out, int err, pid_t workload)
 			        (now.tv_sec - end.tv_sec) * 1000 + (now.tv_nsec - end.tv_nsec) / 1000000 >=
 			        ORPHAN_GRACE_MS);
 
-			if (idle)
+			if (idle) {
+				await_last_word();
 				export_tree(conn, &status, workload);
+			}
 			if (idle && conn >= 0 &&
 			    send_frame(conn, 'x', 0, &status, sizeof status, workload) == 0)
 				finish();
@@ -3225,6 +3280,7 @@ static void run_init(const hull_machine *m, uid_t uid, gid_t gid, int conn, int 
 	close(report);
 	close(out[1]);
 	close(err[1]);
+	pasta_net = m->nat || (m->bridge && m->port_count > 0u);
 	relay(conn, listener, out[0], err[0], workload);
 }
 

@@ -3889,6 +3889,43 @@ while time.time() < deadline:
 wait "$natrun"
 [ "$answer" = "hello from the machine" ] && grep -q '^served=hello$' "$root/natports.out" ||
 	fail "a chroot machine's port under NAT was not reached at its address" "$answer $(tail -n 5 "$root/natports.met") $(cat "$root/natports.out")"
+# And its answer comes where pasta is slow to pass it on: by strace, pasta
+# looks round each 1.2 s, and finds the machine gone in the same look as its
+# last words. The core starts pasta, so one of this case's own, with its PATH.
+if command -v strace > /dev/null && command -v pasta > /dev/null &&
+   strace -o /dev/null -e trace=epoll_wait -e inject=epoll_wait:delay_enter=1 true 2> /dev/null; then
+	mkdir -p "$root/slowrun" "$root/slowbin"
+	chmod 700 "$root/slowrun"
+	printf '#!/bin/sh\nexec strace -D -f -o /dev/null -e trace=epoll_wait,epoll_pwait -e inject=epoll_wait,epoll_pwait:delay_enter=1200000 %s "$@"\n' \
+		"$(command -v pasta)" > "$root/slowbin/pasta"
+	chmod 755 "$root/slowbin/pasta"
+	(cd / && PATH=$root/slowbin:$PATH XDG_RUNTIME_DIR=$root/slowrun HULL_CORE_IDLE=1 \
+		exec timeout -k 2 60 "$hull_abs" run -f "$root/natports.conf" > "$root/slowports.out" 2>&1) &
+	natrun=$!
+	cases=$((cases + 1))
+	answer=$(timeout 40 python3 -c '
+import socket, sys, time
+deadline = time.time() + 30
+while time.time() < deadline:
+    try:
+        s = socket.create_connection((sys.argv[1], int(sys.argv[2])), 2)
+        s.sendall(b"hello\n")
+        s.settimeout(max(1.0, deadline - time.time()))
+        got = s.recv(200)
+        print(got.decode().strip() if got else "closed with nothing said")
+        break
+    except ConnectionRefusedError:
+        time.sleep(0.2)
+    except OSError as e:
+        print(repr(e))
+        break
+' "$nat_at" "$nat_port")
+	wait "$natrun"
+	[ "$answer" = "hello from the machine" ] ||
+		fail "the last answer of a machine under NAT was lost with it" "$answer; $(cat "$root/slowports.out")"
+else
+	printf 'cli: a slow pasta not tried: no strace, or no pasta\n'
+fi
 # Its port free once the run has returned, as the run's end is the
 # machine's: pasta ended with it, where left to see the namespace go it
 # held the port a second longer, and a run of the same machine straight
