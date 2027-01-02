@@ -36,6 +36,8 @@ hull (0.90-076) unstable; urgency=medium
     the chip's access filters, as on the chip.
   * Boards: under (icount N) one that waits by polling costs the host a
     fifth to two fifths less.
+  * What goes wrong with a machine after its start is said on the run's
+    stderr, where it was in core.log alone.
 
  -- Nabeel Sowan <nabeel@vibes.se>  Fri, 01 Jan 2027 23:27:26 +0100
 

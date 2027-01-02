@@ -5897,7 +5897,7 @@ for dosengine in dosbox dosemu; do
 	# ends 125 with the drive named, where the command used to run
 	# without it.
 	dosconf dosfilevol '(volumes (volume (host "./dosfile") (guest "/g"))) (command "HELLO")'
-	from_root 125 "^$dosengine did not mount drive G:" -f "$root/dosfilevol.conf"
+	from_root 125 "^hull: $dosengine did not mount drive G:" -f "$root/dosfilevol.conf"
 	# (mutable overlay): C: a copy, which the command writes and the
 	# user's tree does not see.
 	dosconf doscopy '(mutable overlay) (command "COPY" "HELLO.COM" "NEW.COM")'

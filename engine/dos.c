@@ -550,12 +550,9 @@ int hull_dos_said(const hull_machine *m)
 			code = atoi(said + 1);
 		} else if (said[0] == 'M' && said[1] >= 'A' && said[1] <= 'Z') {
 			char message[160];
-			int  n = snprintf(message, sizeof message, "%s did not mount drive %c:, so the "
-			                  "command was not run\n", m->engine->name, said[1]);
 
-			/* On the machine's stderr, where the run sees it, and in the log. */
-			hull_dos_host->on_data(m->core, NULL, 2, (const uint8_t *)message, (size_t)n);
-			message[n - 1] = '\0';
+			snprintf(message, sizeof message, "%s did not mount drive %c:, so the command was not run",
+			         m->engine->name, said[1]);
 			hull_dos_host->log(m->core, 3, message);
 			code = 125;
 		}

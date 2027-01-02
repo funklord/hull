@@ -138,7 +138,9 @@ typedef struct hull_capabilities {
  * events, non-NULL for per-exec/log channels. on_data for a stream may
  * wait while its frontend is behind, which is how a command's output is
  * held back: so the engine calls it holding nothing that stream_eof or
- * stream_close need, and the core lets it go before stream_close. */
+ * stream_close need, and the core lets it go before stream_close. What is
+ * logged as an error, level 3, goes to the machine's stderr too, as
+ * `hull: MSG`, unless the machine was told to stop. */
 typedef struct hull_host_ops {
 	size_t struct_size;
 	void (*on_data)  (hull_core*, hull_stream*, int fd /*1|2*/,

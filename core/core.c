@@ -298,7 +298,7 @@ static exec_entry *exec_of(hull_stream *stream);
 /* --- events from engine threads ------------------------------------------ */
 
 typedef enum event_kind {
-	EVENT_DATA, EVENT_EXIT, EVENT_STATE, EVENT_GC, EVENT_GC_DONE, EVENT_MAGIC
+	EVENT_DATA, EVENT_SAID, EVENT_EXIT, EVENT_STATE, EVENT_GC, EVENT_GC_DONE, EVENT_MAGIC
 } event_kind;
 
 typedef struct event {
@@ -460,11 +460,24 @@ static void magic_seen(const unsigned char mac[6])
 	}
 }
 
+/* An engine's word on a machine. What went wrong is told to whoever runs it
+ * too, on the machine's stderr: in this log alone, a phone that never came up
+ * was a run that exited 137 and said nothing (few-biz, 2027-01-02). */
 static void on_log(hull_core *core, int level, const char *message)
 {
-	(void)core;
+	static const char who[] = "hull: ";
+	size_t            length = strlen(message);
+	event            *e;
+
 	if (level >= 2)
 		fprintf(stderr, "hull core: %s\n", message);
+	if (level != 3 || core == NULL || core->slot == NULL ||
+	    (e = new_event(EVENT_SAID, core, sizeof who - 1u + length + 1u)) == NULL)
+		return;
+	memcpy(e->bytes, who, sizeof who - 1u);
+	memcpy(e->bytes + sizeof who - 1u, message, length);
+	e->bytes[e->length - 1u] = '\n';
+	enqueue(e);
 }
 
 /* The serial lines' log, the engines'. */
@@ -943,6 +956,18 @@ static void keep_log(slot *s, int fd, const uint8_t *bytes, size_t length)
 	hull_log_keep(&s->log, fd, bytes, length, LOG_LIMIT);
 }
 
+/* The core's own line, in the machine's stderr where its run reads it. Counted
+ * as the machine's: a run that had read more than its machine was known to
+ * have written stood as far behind as a number can, and the machine waited
+ * for it for ever at its next word, unless it was being stopped. */
+static void say_in_log(slot *s, const char *line, size_t length)
+{
+	pthread_mutex_lock(&flow_lock);
+	s->made += length;
+	pthread_mutex_unlock(&flow_lock);
+	keep_log(s, 2, (const uint8_t *)line, length);
+}
+
 static void add_follower(slot *s, client *c, uint32_t ch, uint64_t at, uint64_t until)
 {
 	if (s->follower_count < MAX_ATTACHED)
@@ -1245,7 +1270,7 @@ static void machine_exited(slot *s, int code, int signal)
 			int  n = snprintf(line, sizeof line, "hull: %s\n", error.detail != NULL ? error.detail :
 			                  "the engine could not remove all of the machine");
 
-			keep_log(s, 2, (const uint8_t *)line, n < (int)sizeof line ? (size_t)n : sizeof line - 1u);
+			say_in_log(s, line, n < (int)sizeof line ? (size_t)n : sizeof line - 1u);
 			if (s->code == 0 && s->signal == 0)
 				s->code = 125;
 			s->stopped_by = "left behind";
@@ -1354,6 +1379,12 @@ static void drain_list(event *e)
 		switch (e->kind) {
 		case EVENT_DATA:
 			keep_log(s, e->fd, e->bytes, e->length);  /* its followers read it there */
+			break;
+		case EVENT_SAID:
+			/* One told to stop ends as it was told, whatever its
+			 * engine has to say of that. */
+			if (!s->exited && s->stopped_by == NULL)
+				say_in_log(s, (const char *)e->bytes, e->length);
 			break;
 		case EVENT_EXIT:
 			machine_exited(s, e->code, e->signal);
@@ -5635,7 +5666,7 @@ static int tell_places(const char *name, const char *machine, const char *signal
 		                  "whose radios hear every other at -50 dBm meanwhile: %s\n", name, why);
 
 		s->table_unsent = 1;
-		keep_log(s, 2, (const uint8_t *)line, n < (int)sizeof line ? (size_t)n : sizeof line - 1u);
+		say_in_log(s, line, n < (int)sizeof line ? (size_t)n : sizeof line - 1u);
 		fprintf(stderr, "hull core: air %s: %s's table from places not sent, tried again for 30 s: %s\n", name,
 		        machine, why);
 	}
@@ -6529,7 +6560,7 @@ static void end_lease(lease *l, const char *why)
 				int  n = snprintf(line, sizeof line, "hull: lease %s ended: %s\n", l->id, why);
 
 				if (n > 0)
-					keep_log(s, 2, (const uint8_t *)line, (size_t)n);  /* its followers read it there */
+					say_in_log(s, line, (size_t)n);  /* its followers read it there */
 				s->lease_ended = 1;
 				stop_for(s, s->stop_ms, "lease ended");
 			}
@@ -6573,7 +6604,7 @@ static void end_leases_due(void)
 			static const char line[] = "hull: its broker's lease ended: its time ran out\n";
 
 			s->broker_end = 0;
-			keep_log(s, 2, (const uint8_t *)line, sizeof line - 1u);
+			say_in_log(s, line, sizeof line - 1u);
 			s->lease_ended = 1;
 			stop_for(s, s->stop_ms, "lease ended");
 		}
@@ -6581,7 +6612,7 @@ static void end_leases_due(void)
 			static const char line[] = "hull: its time limit is up, (time_limit ...): stopped\n";
 
 			s->ends_at = 0;
-			keep_log(s, 2, (const uint8_t *)line, sizeof line - 1u);
+			say_in_log(s, line, sizeof line - 1u);
 			s->timed_out = 1;
 			stop_for(s, s->stop_ms, "time limit");
 		}
