@@ -122,6 +122,7 @@
 #define CID_TRIES    4
 #define MAX_STREAMS  64u
 #define WINDOW       65536u  /* what the agent gives, and is given, each way */
+#define LAST_WORD_S  2       /* for a client to read what an ended machine said */
 #define NETWORK_FD   3       /* passt's socket, in qemu */
 #define SEGMENT_FD   4       /* the first segment's port, in qemu */
 #define MAX_SEGMENTS 8u
@@ -413,6 +414,7 @@ struct hull_stream {
 	size_t          credit;       /* stdin the agent will take */
 	int             ending;       /* stream_eof() */
 	int             input_closed; /* the agent said the command's input closed */
+	int             handed;       /* a port's: all its output is with the client's socket */
 	int             forwarded;    /* a port's connection, whose output goes */
 	int             sink;         /* to this socket rather than to on_data */
 	int             broken;       /* the socket would not take it */
@@ -5868,17 +5870,36 @@ boot:
 	shutdown(m->wire.fd, SHUT_RDWR);
 	pthread_mutex_unlock(&m->send_lock);
 	/* The agent has gone: every exec it had not reported ended with the
-	 * machine, as a SIGKILL, and every connection ends. Its socket is
-	 * shut, so that a deliver() blocked on a client that does not read
-	 * ends too; it is closed only once its stream is dropped. */
+	 * machine, as a SIGKILL, and every connection ends, once what the
+	 * machine said on it has gone to its client: a server's answer came
+	 * here just before its end, and a socket shut at once lost it. Not
+	 * for ever: after LAST_WORD_S the socket is shut, so that a deliver()
+	 * blocked on a client that does not read ends too; it is closed only
+	 * once its stream is dropped. */
 	pthread_mutex_lock(&m->lock);
 	for (unsigned i = 0u; i < MAX_STREAMS; i++) {
 		if (m->streams[i] != NULL) {
 			m->streams[i]->lost = 1;
-			if (m->streams[i]->forwarded)
-				shutdown(m->streams[i]->sink, SHUT_RDWR);
 			pthread_cond_broadcast(&m->streams[i]->changed);
 		}
+	}
+	{
+		struct timespec deadline;
+		unsigned        left;
+
+		clock_gettime(CLOCK_REALTIME, &deadline);
+		deadline.tv_sec += LAST_WORD_S;
+		do {
+			left = 0u;
+			for (unsigned i = 0u; i < MAX_STREAMS; i++)
+				left += m->streams[i] != NULL && m->streams[i]->forwarded &&
+				        !m->streams[i]->handed;
+		} while (left > 0u && pthread_cond_timedwait(&m->quiet, &m->lock, &deadline) == 0);
+		for (unsigned i = 0u; left > 0u && i < MAX_STREAMS; i++)
+			if (m->streams[i] != NULL && m->streams[i]->forwarded && !m->streams[i]->handed)
+				shutdown(m->streams[i]->sink, SHUT_RDWR);
+		if (left > 0u)
+			host->log(m->core, 2, "a client of the machine's ports did not read what it said last");
 	}
 	pthread_mutex_unlock(&m->lock);
 	if (power_cycle(m)) {
@@ -7707,6 +7728,10 @@ static void *deliver(void *arg)
 	}
 	if (st->forwarded) {
 		shutdown(st->sink, SHUT_RDWR);
+		pthread_mutex_lock(&m->lock);
+		st->handed = 1;
+		pthread_cond_broadcast(&m->quiet);
+		pthread_mutex_unlock(&m->lock);
 		return NULL;
 	}
 	if (st->exited && st->signal != 0)
@@ -7781,6 +7806,7 @@ static void drop_stream(hull_machine *m, hull_stream *st)
 	for (unsigned i = 0u; i < MAX_STREAMS; i++)
 		if (m->streams[i] == st)
 			m->streams[i] = NULL;
+	pthread_cond_broadcast(&m->quiet);
 	pthread_mutex_unlock(&m->lock);
 }
 

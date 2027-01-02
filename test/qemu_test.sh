@@ -2080,6 +2080,39 @@ socket.create_connection((sys.argv[2], int(sys.argv[1])), timeout=5)' "$greet" "
 fi
 timeout 30 "$hull" stop qkeep > /dev/null 2>&1
 wait "$keeper"
+# A server that ends as soon as it has answered: what it said is its
+# client's, although the client reads it late and the machine is gone.
+at=$(address_of qlast)
+conf last "(backend vm) (hostname \"qlast\") (ports (port (host $greet) (guest 80)))" \
+	'(command "/probe" "pour" "80" "1000000")'
+(cd / && exec timeout 60 "$hull" run -f "$root/last.conf" > "$root/last.out" 2>&1) &
+runner=$!
+out=$(timeout 50 python3 -c '
+import socket, sys, time
+deadline = time.time() + 40
+while time.time() < deadline:
+    got = 0
+    try:
+        s = socket.create_connection((sys.argv[1], int(sys.argv[2])), 2)
+        s.settimeout(20)
+        got = len(s.recv(1))
+        time.sleep(1)
+        while got:
+            piece = s.recv(65536)
+            if not piece:
+                break
+            got += len(piece)
+    except OSError:
+        pass
+    if got:
+        print("the last word: %d bytes" % got)
+        break
+    time.sleep(0.2)
+' "$at" "$greet")
+wait "$runner"
+got=$?
+name=last
+has 0 '^the last word: 1000000 bytes$'
 # A port taken on another address leaves the machine its own; taken on
 # the machine's address, it refuses the start.
 hold_port() { # ADDRESS PORT

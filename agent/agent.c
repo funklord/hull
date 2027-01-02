@@ -3333,9 +3333,13 @@ static int accept_host(int *listener, short revents)
  * turn is the same case by the loop, though not reproduced: the agent
  * reaps faster than a workload can see an exec's zombie and exit. A
  * connection whose end is waiting is read out too; one still open, or an
- * exec still running, ends with the machine. */
-static void settle_ended(void)
+ * exec still running, ends with the machine. Whether a connection holds
+ * more than its credit lets through: the host gives more as its client
+ * reads. */
+static int settle_ended(void)
 {
+	int holds = 0;
+
 	for (unsigned i = 0u; i < MAX_CHANNELS; i++) {
 		channel *c = &channels[i];
 
@@ -3344,12 +3348,40 @@ static void settle_ended(void)
 		if (c->socket) {
 			while (c->out >= 0 && drain(c, &c->out, 1))
 				;
-			if (c->out < 0)
+			if (c->out < 0) {
 				settle(c);
+			} else {
+				int unread = 0;
+
+				holds |= ioctl(c->out, FIONREAD, &unread) == 0 && unread > 0;
+			}
 		} else if (c->reaped) {
 			wind_up(c);
 		}
 	}
+	return holds;
+}
+
+/* A server that ends once it has answered leaves its answer in its
+ * connections, of which only WINDOW bytes may be on their way at a time:
+ * the rest is waited for, this long at most, as a client may never read.
+ * Until 2027-01-02 it went with the machine, which ended first. */
+#define LAST_WORD_MS 3000
+
+static struct timespec last_word;   /* when the wait ends; 0 while there is none */
+
+/* Milliseconds of that wait left, -1 where nothing is waited for. */
+static int until_last_word(void)
+{
+	struct timespec now;
+	long long       left;
+
+	if (last_word.tv_sec == 0)
+		return -1;
+	clock_gettime(CLOCK_MONOTONIC, &now);
+	left = (long long)(last_word.tv_sec - now.tv_sec) * 1000 +
+	       (last_word.tv_nsec - now.tv_nsec) / 1000000L;
+	return left > 0 ? (int)left : 0;
 }
 
 /* The workload has ended and said all it will: tell the host, end what is
@@ -3362,7 +3394,14 @@ static void finish(void)
 		awaiting = 1;
 		return;
 	}
-	settle_ended();
+	/* Waited for in the loop, which comes here again each turn. */
+	if (settle_ended() && connected && until_last_word() != 0) {
+		if (last_word.tv_sec == 0) {
+			clock_gettime(CLOCK_MONOTONIC, &last_word);
+			last_word.tv_sec += LAST_WORD_MS / 1000;
+		}
+		return;
+	}
 	send_status(0u, workload()->status);
 	/* What the image's init started is its own to end, as it shuts down. */
 	if (!handed)
@@ -4256,6 +4295,12 @@ int main(int argc, char **argv)
 				timeout = due;
 		} else {
 			timeout = until_kill();
+		}
+		if (last_word.tv_sec != 0) {
+			int due = until_last_word();
+
+			if (timeout < 0 || due < timeout)
+				timeout = due;
 		}
 		if (sleeps && connected && workload() != NULL) {
 			int due = alive();

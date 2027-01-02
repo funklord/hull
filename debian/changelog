@@ -36,6 +36,10 @@ hull (0.90-076) unstable; urgency=medium
     the chip's access filters, as on the chip.
   * Boards: under (icount N) one that waits by polling costs the host a
     fifth to two fifths less.
+  * A vm's server that ends once it has answered is heard whole: of an
+    answer past 64 kB its client got a part, and at times nothing of a
+    short one. A chroot machine's under NAT too, where on a busy host its
+    last words could go with it.
   * What goes wrong with a machine after its start is said on the run's
     stderr, where it was in core.log alone.
 
