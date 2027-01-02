@@ -152,10 +152,14 @@ index cbad00a..fa4a633 100644
              break;
          }
 diff --git a/hw/arm/Kconfig b/hw/arm/Kconfig
-index 1b25e73..b76492b 100644
+index 1b25e73..e6054bd 100644
 --- a/hw/arm/Kconfig
 +++ b/hw/arm/Kconfig
-@@ -382,6 +382,11 @@ config STM32F100_SOC
+@@ -379,9 +379,15 @@ config RASPI
+ 
+ config STM32F100_SOC
+     bool
++    select STM32_BXCAN
      select ARM_V7M
      select STM32F2XX_USART
      select STM32F2XX_SPI
@@ -167,7 +171,7 @@ index 1b25e73..b76492b 100644
  
  config STM32F205_SOC
      bool
-@@ -417,6 +422,13 @@ config STM32L4X5_SOC
+@@ -417,6 +423,13 @@ config STM32L4X5_SOC
      select STM32L4X5_RCC
      select STM32L4X5_GPIO
      select STM32L4X5_USART
@@ -506,7 +510,7 @@ index 5002a40..1d13a7a 100644
  
      /* SRAM pre-allocated as part of the SoC instantiation */
 diff --git a/hw/arm/meson.build b/hw/arm/meson.build
-index 490234b..f4115f5 100644
+index 490234b..ae1ef95 100644
 --- a/hw/arm/meson.build
 +++ b/hw/arm/meson.build
 @@ -28,11 +28,11 @@ arm_ss.add(when: 'CONFIG_ALLWINNER_H3', if_true: files('allwinner-h3.c', 'orange
@@ -514,7 +518,7 @@ index 490234b..f4115f5 100644
  arm_ss.add(when: 'CONFIG_RASPI', if_true: files('bcm2836.c', 'raspi.c'))
  arm_ss.add(when: ['CONFIG_RASPI', 'TARGET_AARCH64'], if_true: files('bcm2838.c', 'raspi4b.c'))
 -arm_ss.add(when: 'CONFIG_STM32F100_SOC', if_true: files('stm32f100_soc.c'))
-+arm_ss.add(when: 'CONFIG_STM32F100_SOC', if_true: files('stm32f100_soc.c', 'stm32_flash.c', 'stm32_parts.c', 'stm32f1_i2c.c'))
++arm_ss.add(when: 'CONFIG_STM32F100_SOC', if_true: files('stm32f100_soc.c', 'stm32_flash.c', 'stm32_parts.c', 'stm32f1_i2c.c', 'stm32f1_adc.c'))
  arm_ss.add(when: 'CONFIG_STM32F205_SOC', if_true: files('stm32f205_soc.c'))
  arm_ss.add(when: 'CONFIG_STM32F405_SOC', if_true: files('stm32f405_soc.c'))
  arm_ss.add(when: 'CONFIG_B_L475E_IOT01A', if_true: files('b-l475e-iot01a.c'))
@@ -525,10 +529,10 @@ index 490234b..f4115f5 100644
  arm_ss.add(when: 'CONFIG_FSL_IMX25', if_true: files('fsl-imx25.c', 'imx25_pdk.c'))
 diff --git a/hw/arm/stm32_flash.c b/hw/arm/stm32_flash.c
 new file mode 100644
-index 0000000..353d6fe
+index 0000000..a45df49
 --- /dev/null
 +++ b/hw/arm/stm32_flash.c
-@@ -0,0 +1,709 @@
+@@ -0,0 +1,727 @@
 +/*
 + * stm32_flash.c -- see hw/arm/stm32_flash.h. After ST's PM0063 (the F100's)
 + * and RM0351 (the L475's).
@@ -1173,8 +1177,9 @@ index 0000000..353d6fe
 +                                          "the BOOT0 pin at a reset: on, the chip's serial boot loader starts");
 +}
 +
-+void stm32_flash_create(MemoryRegion *system, uint32_t size, bool l4, qemu_irq irq, qemu_irq nmi)
++void stm32_flash_create(MemoryRegion *system, uint32_t size, Stm32FlashChip chip, qemu_irq irq, qemu_irq nmi)
 +{
++    const bool l4 = chip == STM32_FLASH_L4;
 +    DeviceState *dev = qdev_new(TYPE_STM32_FLASH);
 +    Stm32Flash *s = STM32_FLASH(dev);
 +    DriveInfo *drive = drive_get(IF_MTD, 0, 0);
@@ -1224,8 +1229,25 @@ index 0000000..353d6fe
 +    memory_region_add_subregion_overlap(system, 0, &s->at_zero, -1);
 +    memory_region_add_subregion(system, 0x40022000, &s->iomem);
 +    memory_region_init_rom(&s->loader, OBJECT(s), "stm32.loader", l4 ? 28 * KiB : 2 * KiB, &error_fatal);
-+    memcpy(memory_region_get_ram_ptr(&s->loader), l4 ? stm32_loader_l4 : stm32_loader_f1,
-+           l4 ? sizeof(stm32_loader_l4) : sizeof(stm32_loader_f1));
++    if (l4) {
++        memcpy(memory_region_get_ram_ptr(&s->loader), stm32_loader_l4, sizeof(stm32_loader_l4));
++    } else {
++        uint8_t *rom = memory_region_get_ram_ptr(&s->loader);
++        /* The unique identity is a made one, the same on each. */
++        static const uint8_t identity[12] = { 0x68, 0x75, 0x6c, 0x6c, 0x2d, 0x66, 0x31, 0x2d, 0x30, 0x30, 0x30, 0x31 };
++
++        memset(rom, 0xff, 2 * KiB);
++        if (chip == STM32_FLASH_F103) {
++            QEMU_BUILD_BUG_ON(sizeof(stm32_loader_f103) > 0x7e0);
++            memcpy(rom, stm32_loader_f103, sizeof(stm32_loader_f103));
++        } else {
++            QEMU_BUILD_BUG_ON(sizeof(stm32_loader_f1) > 0x7e0);
++            memcpy(rom, stm32_loader_f1, sizeof(stm32_loader_f1));
++        }
++        /* RM0008 30.1 and 30.2: the flash's size in KiB, and the identity. */
++        stw_le_p(rom + 0x7e0, size / KiB);
++        memcpy(rom + 0x7e8, identity, sizeof(identity));
++    }
 +    memory_region_add_subregion(system, l4 ? 0x1fff0000 : 0x1ffff000, &s->loader);
 +    memory_region_init_alias(&s->loader_at_zero, OBJECT(s), "stm32.loader.boot", &s->loader, 0,
 +                             memory_region_size(&s->loader));
@@ -1240,10 +1262,10 @@ index 0000000..353d6fe
 +}
 diff --git a/hw/arm/stm32_loader.h b/hw/arm/stm32_loader.h
 new file mode 100644
-index 0000000..a120a7f
+index 0000000..5203251
 --- /dev/null
 +++ b/hw/arm/stm32_loader.h
-@@ -0,0 +1,137 @@
+@@ -0,0 +1,204 @@
 +/* Made by hw/arm/stm32_loader_rom.sh of stm32_loader_rom.c, which says what it is. */
 +static const uint8_t stm32_loader_f1[] = {
 +    0x00, 0x02, 0x00, 0x20, 0x09, 0xf0, 0xff, 0x1f, 0x80, 0xb5, 0x6f, 0x46, 0xc2, 0xb0, 0xc1, 0x48,
@@ -1298,6 +1320,73 @@ index 0000000..a120a7f
 +    0x00, 0xf0, 0x58, 0xf8, 0x18, 0x10, 0x02, 0x40, 0x00, 0x38, 0x01, 0x40, 0x00, 0x00, 0x02, 0x08,
 +    0x10, 0x20, 0x02, 0x40, 0xec, 0xf3, 0xff, 0x1f, 0xff, 0xff, 0xfd, 0xf7, 0x00, 0x02, 0x00, 0x20,
 +    0x49, 0xf3, 0xff, 0x1f, 0x03, 0x48, 0x01, 0x68, 0x89, 0x06, 0xfc, 0xd5, 0x40, 0x68, 0xc0, 0xb2,
++    0x70, 0x47, 0x00, 0xbf, 0x00, 0x38, 0x01, 0x40, 0x02, 0x49, 0x0a, 0x68, 0x12, 0x06, 0xfc, 0xd5,
++    0x48, 0x60, 0x70, 0x47, 0x00, 0x38, 0x01, 0x40, 0xf0, 0xb5, 0x03, 0xaf, 0x4d, 0xf8, 0x04, 0xbd,
++    0x14, 0x46, 0x0d, 0x46, 0x06, 0x46, 0xff, 0xf7, 0xe5, 0xff, 0x25, 0xb1, 0x06, 0xf8, 0x01, 0x0b,
++    0x44, 0x40, 0x01, 0x3d, 0xf7, 0xe7, 0x20, 0x1a, 0xb0, 0xfa, 0x80, 0xf0, 0x40, 0x09, 0x5d, 0xf8,
++    0x04, 0xbb, 0xf0, 0xbd, 0xd0, 0xb5, 0x02, 0xaf, 0x06, 0x4c, 0xe0, 0x68, 0x00, 0x06, 0x03, 0xd5,
++    0x05, 0x48, 0x20, 0x60, 0x05, 0x48, 0x20, 0x60, 0x00, 0xf0, 0x1c, 0xf8, 0x14, 0x20, 0xa0, 0x60,
++    0xd0, 0xbd, 0x00, 0xbf, 0x04, 0x20, 0x02, 0x40, 0x23, 0x01, 0x67, 0x45, 0xab, 0x89, 0xef, 0xcd,
++    0x03, 0x48, 0x04, 0x21, 0x01, 0x60, 0x01, 0x68, 0x41, 0xf0, 0x40, 0x01, 0x01, 0x60, 0x09, 0xe0,
++    0x10, 0x20, 0x02, 0x40, 0x01, 0x48, 0x02, 0x49, 0x01, 0x60, 0xfe, 0xe7, 0x0c, 0xed, 0x00, 0xe0,
++    0x04, 0x00, 0xfa, 0x05, 0x03, 0x48, 0x01, 0x68, 0xc9, 0x07, 0xfc, 0xd1, 0x00, 0x68, 0x00, 0xf0,
++    0x14, 0x00, 0x70, 0x47, 0x0c, 0x20, 0x02, 0x40, 0x79, 0x20, 0xad, 0xe7, 0x00, 0x01, 0x02, 0x11,
++    0x21, 0x31, 0x43, 0x73, 0x92,
++};
++static const uint8_t stm32_loader_f103[] = {
++    0x00, 0x02, 0x00, 0x20, 0x09, 0xf0, 0xff, 0x1f, 0x80, 0xb5, 0x6f, 0x46, 0xc2, 0xb0, 0xc4, 0x48,
++    0x44, 0xf2, 0x04, 0x02, 0x01, 0x68, 0x11, 0x43, 0x01, 0x60, 0xc2, 0x49, 0x42, 0xf2, 0x0c, 0x00,
++    0xc8, 0x60, 0x00, 0xf0, 0x8f, 0xf9, 0x7f, 0x28, 0xfb, 0xd1, 0x00, 0xf0, 0xe5, 0xf9, 0xdf, 0xf8,
++    0x08, 0x93, 0xdf, 0xf8, 0x0c, 0x83, 0x0d, 0xf1, 0x04, 0x0a, 0x0d, 0xf1, 0x08, 0x0b, 0x00, 0xf0,
++    0x81, 0xf9, 0x7f, 0x28, 0x00, 0xf0, 0x58, 0x81, 0x06, 0x46, 0x00, 0xf0, 0x7b, 0xf9, 0x70, 0x40,
++    0xff, 0x28, 0x40, 0xf0, 0x51, 0x81, 0x00, 0x20, 0x09, 0x28, 0x06, 0xd0, 0x19, 0xf8, 0x00, 0x10,
++    0x01, 0x30, 0x8e, 0x42, 0xf8, 0xd1, 0x79, 0x20, 0x00, 0xe0, 0x1f, 0x20, 0x00, 0xf0, 0x74, 0xf9,
++    0xf0, 0xb2, 0x00, 0x28, 0x00, 0xf0, 0x8d, 0x80, 0x01, 0x28, 0x00, 0xf0, 0x82, 0x80, 0x02, 0x28,
++    0x79, 0xd0, 0x11, 0x28, 0x0c, 0xd0, 0x21, 0x28, 0x0a, 0xd0, 0x31, 0x28, 0x08, 0xd0, 0x43, 0x28,
++    0x00, 0xf0, 0x8e, 0x80, 0x73, 0x28, 0x00, 0xf0, 0x3a, 0x81, 0x92, 0x28, 0xcf, 0xd1, 0x32, 0xe1,
++    0x50, 0x46, 0x04, 0x21, 0x00, 0x22, 0x00, 0xf0, 0x5f, 0xf9, 0x00, 0x28, 0x00, 0xf0, 0x24, 0x81,
++    0x9d, 0xf8, 0x04, 0x40, 0x08, 0x2c, 0xc0, 0xf0, 0x1f, 0x81, 0x9d, 0xf8, 0x05, 0x00, 0x9d, 0xf8,
++    0x07, 0x50, 0x9d, 0xf8, 0x06, 0xa0, 0x4f, 0xea, 0x00, 0x4b, 0x4b, 0xea, 0x04, 0x60, 0x28, 0x44,
++    0x40, 0xea, 0x0a, 0x28, 0x99, 0x48, 0x40, 0x44, 0x10, 0xf1, 0x01, 0x1f, 0x02, 0xd3, 0x92, 0x48,
++    0x40, 0x45, 0x0d, 0xd1, 0x20, 0x2c, 0xc0, 0xf0, 0xd4, 0x80, 0x92, 0x48, 0x6f, 0xf4, 0xa0, 0x41,
++    0x40, 0x44, 0x88, 0x42, 0xc0, 0xf0, 0xcd, 0x80, 0x8c, 0x48, 0x40, 0x45, 0x00, 0xf0, 0xc9, 0x80,
++    0x00, 0xf0, 0x7a, 0xf9, 0x21, 0x2e, 0x0f, 0xd1, 0xd8, 0xf8, 0x00, 0x00, 0xd8, 0xf8, 0x04, 0x10,
++    0x84, 0x4b, 0x1a, 0x68, 0x52, 0x06, 0xfc, 0xd5, 0x00, 0x22, 0xda, 0x60, 0x84, 0x4a, 0x80, 0x23,
++    0x13, 0x60, 0x80, 0xf3, 0x08, 0x88, 0x08, 0x47, 0x4f, 0xea, 0x0a, 0x20, 0x4f, 0xea, 0x04, 0x6a,
++    0x00, 0x90, 0x00, 0xf0, 0x07, 0xf9, 0x04, 0x46, 0x11, 0x2e, 0x75, 0xd1, 0x00, 0xf0, 0x02, 0xf9,
++    0x60, 0x40, 0xdf, 0xf8, 0xfc, 0x81, 0xff, 0x28, 0x40, 0xf0, 0xa5, 0x80, 0x00, 0xf0, 0x54, 0xf9,
++    0x00, 0x99, 0x0a, 0xeb, 0x0b, 0x00, 0x01, 0x34, 0x0d, 0xf1, 0x04, 0x0a, 0x0d, 0xf1, 0x08, 0x0b,
++    0x08, 0x44, 0x05, 0x44, 0x00, 0x2c, 0x3f, 0xf4, 0x6a, 0xaf, 0x15, 0xf8, 0x01, 0x0b, 0x00, 0xf0,
++    0xf3, 0xf8, 0x01, 0x3c, 0xf6, 0xe7, 0x01, 0x20, 0xc0, 0x47, 0x04, 0x20, 0xc0, 0x47, 0x10, 0x20,
++    0x04, 0xe0, 0x22, 0x20, 0xc0, 0x47, 0x00, 0x20, 0xc0, 0x47, 0x00, 0x20, 0xc0, 0x47, 0x79, 0x20,
++    0xb3, 0xe0, 0x09, 0x20, 0x00, 0xf0, 0xe0, 0xf8, 0x22, 0x20, 0x00, 0xf0, 0xdd, 0xf8, 0x00, 0x24,
++    0x09, 0x2c, 0xf4, 0xd0, 0x19, 0xf8, 0x04, 0x00, 0x00, 0xf0, 0xd6, 0xf8, 0x01, 0x34, 0xf7, 0xe7,
++    0x00, 0xf0, 0xc8, 0xf8, 0xff, 0x28, 0x0a, 0xd1, 0x00, 0xf0, 0xc4, 0xf8, 0x00, 0x28, 0x40, 0xf0,
++    0x9b, 0x80, 0x00, 0xf0, 0xe7, 0xf8, 0x00, 0xf0, 0xfb, 0xf8, 0x06, 0x46, 0x26, 0xe0, 0x44, 0x1c,
++    0x02, 0x46, 0x58, 0x46, 0x21, 0x46, 0x00, 0xf0, 0xc7, 0xf8, 0x00, 0x28, 0x00, 0xf0, 0x8c, 0x80,
++    0x00, 0xf0, 0xd8, 0xf8, 0x00, 0x26, 0x5d, 0x46, 0xac, 0xb1, 0x28, 0x78, 0x3f, 0x28, 0x0d, 0xd8,
++    0x80, 0x02, 0x4f, 0x49, 0x02, 0x22, 0x00, 0xf1, 0x00, 0x60, 0x0a, 0x60, 0x48, 0x60, 0x08, 0x68,
++    0x40, 0xf0, 0x40, 0x00, 0x08, 0x60, 0x00, 0xf0, 0xed, 0xf8, 0x00, 0xe0, 0x01, 0x20, 0x06, 0x43,
++    0x01, 0x3c, 0x01, 0x35, 0xe8, 0xe7, 0x46, 0x48, 0x00, 0x21, 0x01, 0x60, 0x00, 0x2e, 0x4f, 0xf0,
++    0x1f, 0x00, 0x08, 0xbf, 0x79, 0x20, 0x68, 0xe0, 0x66, 0x1c, 0x02, 0xa8, 0x22, 0x46, 0x31, 0x46,
++    0x00, 0xf0, 0x9a, 0xf8, 0x68, 0xb3, 0x08, 0xf1, 0x78, 0x40, 0xb0, 0xf5, 0x80, 0x3f, 0x30, 0xd8,
++    0x39, 0x48, 0xa0, 0xeb, 0x08, 0x00, 0xa0, 0x42, 0x2b, 0xd9, 0x00, 0xf0, 0xa3, 0xf8, 0x38, 0x48,
++    0x01, 0x21, 0xdf, 0xf8, 0xec, 0x80, 0x01, 0x60, 0x0a, 0xeb, 0x0b, 0x00, 0x0d, 0xf1, 0x04, 0x0a,
++    0x0d, 0xf1, 0x08, 0x0b, 0x00, 0x99, 0x08, 0x44, 0x46, 0x19, 0x00, 0x20, 0x00, 0x25, 0xa5, 0x42,
++    0x22, 0xd8, 0x08, 0xbb, 0xa5, 0x42, 0x3a, 0xbf, 0x0b, 0xeb, 0x05, 0x00, 0x40, 0x78, 0xff, 0x20,
++    0x1b, 0xf8, 0x05, 0x10, 0x41, 0xea, 0x00, 0x20, 0x70, 0x53, 0x02, 0x35, 0x00, 0xf0, 0xaa, 0xf8,
++    0xed, 0xe7, 0xdf, 0xf8, 0xac, 0x80, 0x1f, 0x20, 0x0d, 0xf1, 0x04, 0x0a, 0x0d, 0xf1, 0x08, 0x0b,
++    0x2b, 0xe0, 0x22, 0x48, 0x0d, 0xf1, 0x04, 0x0a, 0xa0, 0xf5, 0x9c, 0x40, 0x80, 0x45, 0x08, 0xd2,
++    0xdf, 0xf8, 0x8c, 0x80, 0x1f, 0x20, 0xf1, 0xe7, 0x1d, 0x49, 0x00, 0x22, 0x0a, 0x60, 0x00, 0x28,
++    0xad, 0xe7, 0x1c, 0x48, 0x6f, 0xf4, 0x9c, 0x41, 0x0d, 0xf1, 0x08, 0x0b, 0x40, 0x44, 0x88, 0x42,
++    0x10, 0xd3, 0x16, 0x48, 0xa0, 0xeb, 0x08, 0x00, 0xa0, 0x42, 0x4f, 0xf0, 0x00, 0x00, 0x98, 0xbf,
++    0x01, 0x20, 0x07, 0xd9, 0x59, 0x46, 0x5e, 0xb1, 0x11, 0xf8, 0x01, 0x2b, 0x01, 0x3e, 0x08, 0xf8,
++    0x01, 0x2b, 0xf8, 0xe7, 0xdf, 0xf8, 0x48, 0x80, 0x1f, 0x20, 0x00, 0xf0, 0x2d, 0xf8, 0x9e, 0xe6,
++    0xdf, 0xf8, 0x3c, 0x80, 0xdb, 0xe7, 0x00, 0xf0, 0x45, 0xf8, 0x00, 0xf0, 0x59, 0xf8, 0x00, 0xf0,
++    0x73, 0xf8, 0x04, 0x49, 0x08, 0x68, 0x40, 0x06, 0xfc, 0xd5, 0x00, 0xf0, 0x5b, 0xf8, 0x00, 0xbf,
++    0x18, 0x10, 0x02, 0x40, 0x00, 0x38, 0x01, 0x40, 0x00, 0x00, 0x01, 0x08, 0x00, 0x50, 0x00, 0x20,
++    0x10, 0x20, 0x02, 0x40, 0xff, 0xaf, 0xff, 0xdf, 0xfc, 0xf3, 0xff, 0x1f, 0xff, 0xff, 0xfe, 0xf7,
++    0x59, 0xf3, 0xff, 0x1f, 0x03, 0x48, 0x01, 0x68, 0x89, 0x06, 0xfc, 0xd5, 0x40, 0x68, 0xc0, 0xb2,
 +    0x70, 0x47, 0x00, 0xbf, 0x00, 0x38, 0x01, 0x40, 0x02, 0x49, 0x0a, 0x68, 0x12, 0x06, 0xfc, 0xd5,
 +    0x48, 0x60, 0x70, 0x47, 0x00, 0x38, 0x01, 0x40, 0xf0, 0xb5, 0x03, 0xaf, 0x4d, 0xf8, 0x04, 0xbd,
 +    0x14, 0x46, 0x0d, 0x46, 0x06, 0x46, 0xff, 0xf7, 0xe5, 0xff, 0x25, 0xb1, 0x06, 0xf8, 0x01, 0x0b,
@@ -1383,10 +1472,10 @@ index 0000000..a120a7f
 +};
 diff --git a/hw/arm/stm32_loader_rom.c b/hw/arm/stm32_loader_rom.c
 new file mode 100644
-index 0000000..95f9b52
+index 0000000..ff1f833
 --- /dev/null
 +++ b/hw/arm/stm32_loader_rom.c
-@@ -0,0 +1,335 @@
+@@ -0,0 +1,341 @@
 +/*
 + * stm32_loader_rom.c -- a boot loader for the system memory of an STM32F1 or
 + * L4, for hull: ST's application note AN3155 spoken on USART1, written from
@@ -1442,10 +1531,16 @@ index 0000000..95f9b52
 +#define BSY  1u
 +#define ERRORS 0x14u
 +#define LOCK (1u << 7)
-+#define SIZE 0x20000u
 +#define PAGE 1024u
++#ifdef F103
++#define SIZE 0x10000u
++#define RAM  0x5000u
++#define ID   0x0410u
++#else
++#define SIZE 0x20000u
 +#define RAM  0x2000u
 +#define ID   0x0420u
++#endif
 +#define VERSION 0x22u
 +#define ERASE 0x43u
 +#endif
@@ -1724,7 +1819,7 @@ index 0000000..95f9b52
 +__attribute__((section(".vectors"), used)) void *const vectors[2] = { (void *)(SRAM + 0x200u), (void *)start };
 diff --git a/hw/arm/stm32_loader_rom.sh b/hw/arm/stm32_loader_rom.sh
 new file mode 100644
-index 0000000..2fd064a
+index 0000000..50065f7
 --- /dev/null
 +++ b/hw/arm/stm32_loader_rom.sh
 @@ -0,0 +1,23 @@
@@ -1737,7 +1832,7 @@ index 0000000..2fd064a
 +lld=$(command -v ld.lld || command -v ld.lld-19)
 +{
 +	printf '/* Made by hw/arm/stm32_loader_rom.sh of stm32_loader_rom.c, which says what it is. */\n'
-+	for chip in 'f1 cortex-m3 0x1ffff000 -DF1' 'l4 cortex-m4 0x1fff0000 -DL4'; do
++	for chip in 'f1 cortex-m3 0x1ffff000 -DF1' 'f103 cortex-m3 0x1ffff000 -DF103' 'l4 cortex-m4 0x1fff0000 -DL4'; do
 +		set -- $chip
 +		clang --target=thumbv7m-none-eabi -mcpu="$2" -mthumb -mfloat-abi=soft -ffreestanding -fno-jump-tables -nostdlib -Oz \
 +			-Wall -Wextra "$4" -c -o "$dir/$1.o" hw/arm/stm32_loader_rom.c
@@ -1753,10 +1848,10 @@ index 0000000..2fd064a
 +mv "$dir/h" hw/arm/stm32_loader.h
 diff --git a/hw/arm/stm32_parts.c b/hw/arm/stm32_parts.c
 new file mode 100644
-index 0000000..7177e34
+index 0000000..e765e7b
 --- /dev/null
 +++ b/hw/arm/stm32_parts.c
-@@ -0,0 +1,1444 @@
+@@ -0,0 +1,1486 @@
 +/*
 + * stm32_parts.c -- see hw/arm/stm32_parts.h. From ST's RM0041 (STM32F100),
 + * RM0351 (STM32L4x5) and AN2604's figures for the watchdog.
@@ -1777,6 +1872,7 @@ index 0000000..7177e34
 +#include "qemu/timer.h"
 +#include "qapi/error.h"
 +#include "hw/arm/stm32_parts.h"
++#include "hw/net/stm32_bxcan.h"
 +#include "hw/arm/stm32_flash.h"
 +#include "hw/gpio/stm32l4x5_gpio.h"
 +#include "hw/misc/stm32l4x5_rcc.h"
@@ -2252,20 +2348,23 @@ index 0000000..7177e34
 +    sysbus_realize_and_unref(SYS_BUS_DEVICE(dev), &error_fatal);
 +}
 +
-+/* --- the F100's RCC ------------------------------------------------------------ */
++/* --- the F1's RCC -------------------------------------------------------------- */
 +
 +#define TYPE_STM32F1_RCC "stm32-parts-f1-rcc"
 +OBJECT_DECLARE_SIMPLE_TYPE(Stm32F1Rcc, STM32F1_RCC)
 +
-+enum { RCC_CR = 0x00, RCC_CFGR = 0x04, RCC_CIR = 0x08, RCC_AHBENR = 0x14, RCC_APB1ENR = 0x1c, RCC_BDCR = 0x20,
-+       RCC_CSR = 0x24, RCC_CFGR2 = 0x2c };
++enum { RCC_CR = 0x00, RCC_CFGR = 0x04, RCC_CIR = 0x08, RCC_APB1RSTR = 0x10, RCC_AHBENR = 0x14, RCC_APB2ENR = 0x18,
++       RCC_APB1ENR = 0x1c, RCC_BDCR = 0x20, RCC_CSR = 0x24, RCC_CFGR2 = 0x2c };
++enum { APB2_ADC1 = 9, APB2_TIM1 = 11, APB1_CAN = 25 };
 +
 +struct Stm32F1Rcc {
 +    SysBusDevice parent;
 +    MemoryRegion mem;
 +    Clock *core;
-+    Clock *timer[32];
++    Clock *timer[32], *timer1, *adc, *can;
 +    unsigned hse;
++    bool f103;
++    unsigned over;          /* the limits that the rates stand past now, a bit each */
 +    uint32_t regs[0x30 / 4];
 +};
 +
@@ -2274,34 +2373,60 @@ index 0000000..7177e34
 +    return code < first ? hz : hz / by[code - first];
 +}
 +
-+/* The rates that the registers say now, to the core and the timers. */
++static void rcc_rate(Clock *clock, unsigned hz, bool tell)
++{
++    clock_set_hz(clock, hz);
++    if (tell) {
++        clock_propagate(clock);
++    }
++}
++
++/* A rate past what the datasheet allows, which a board may or may not run at:
++ * said once as it is passed, and again after it was kept. */
++static void rcc_limit(Stm32F1Rcc *s, unsigned bit, const char *what, unsigned hz, unsigned most)
++{
++    if (hz <= most) {
++        s->over &= ~BIT(bit);
++    } else if (!(s->over & BIT(bit))) {
++        s->over |= BIT(bit);
++        qemu_log_mask(LOG_GUEST_ERROR, "stm32f1 rcc: %s at %u Hz, of %u at most\n", what, hz, most);
++    }
++}
++
++/* The rates that the registers say now, to the core and the peripherals. */
 +static void rcc_rates(Stm32F1Rcc *s, bool tell)
 +{
 +    static const uint16_t ahb[8] = { 2, 4, 8, 16, 64, 128, 256, 512 }, apb[4] = { 2, 4, 8, 16 };
 +    const uint32_t cfgr = s->regs[RCC_CFGR / 4];
-+    unsigned hz = 8000000, bus;
++    const uint32_t apb1 = s->regs[RCC_APB1ENR / 4], apb2 = s->regs[RCC_APB2ENR / 4];
++    unsigned hz = 8000000, bus, bus2, adc;
 +
 +    if ((cfgr & 3) == 1) {
 +        hz = s->hse;
 +    } else if ((cfgr & 3) == 2) {
-+        const unsigned from = cfgr & BIT(16) ? s->hse / ((s->regs[RCC_CFGR2 / 4] & 0xf) + 1) : 4000000;
++        /* The F100 divides HSE by CFGR2's PREDIV1, whose first bit is CFGR's
++         * 17; the F103 has that bit alone, PLLXTPRE. */
++        const unsigned by = s->f103 ? (cfgr & BIT(17) ? 2 : 1) : (s->regs[RCC_CFGR2 / 4] & 0xf) + 1;
++        const unsigned from = cfgr & BIT(16) ? s->hse / by : 4000000;
 +
 +        hz = from * MIN(extract32(cfgr, 18, 4) + 2, 16u);
 +    }
++    rcc_limit(s, 0, "SYSCLK", hz, s->f103 ? 72000000 : 24000000);
 +    hz = rcc_divided(hz, extract32(cfgr, 4, 4), 8, ahb);
 +    bus = rcc_divided(hz, extract32(cfgr, 8, 3), 4, apb);
-+    clock_set_hz(s->core, hz);
-+    if (tell) {
-+        clock_propagate(s->core);
-+    }
++    bus2 = rcc_divided(hz, extract32(cfgr, 11, 3), 4, apb);
++    adc = bus2 / (2 * (extract32(cfgr, 14, 2) + 1));
++    rcc_limit(s, 1, "PCLK1", bus, s->f103 ? 36000000 : 24000000);
++    rcc_limit(s, 2, "the ADC's clock", apb2 & BIT(APB2_ADC1) ? adc : 0, s->f103 ? 14000000 : 12000000);
++    rcc_rate(s->core, hz, tell);
 +    for (unsigned i = 0; i < 32; i++) {
 +        if (s->timer[i]) {
-+            clock_set_hz(s->timer[i], s->regs[RCC_APB1ENR / 4] & BIT(i) ? bus == hz ? bus : bus * 2 : 0);
-+            if (tell) {
-+                clock_propagate(s->timer[i]);
-+            }
++            rcc_rate(s->timer[i], apb1 & BIT(i) ? bus == hz ? bus : bus * 2 : 0, tell);
 +        }
 +    }
++    rcc_rate(s->timer1, apb2 & BIT(APB2_TIM1) ? bus2 == hz ? bus2 : bus2 * 2 : 0, tell);
++    rcc_rate(s->adc, apb2 & BIT(APB2_ADC1) ? adc : 0, tell);
++    rcc_rate(s->can, apb1 & BIT(APB1_CAN) ? bus : 0, tell);
 +}
 +
 +static uint64_t rcc_read(void *opaque, hwaddr at, unsigned size)
@@ -2336,6 +2461,12 @@ index 0000000..7177e34
 +            s->regs[at / 4] = (value & ~0xfu) | now << 2 | now;
 +        }
 +        break;
++    case RCC_APB1RSTR:
++        if (s->f103 && value & ~s->regs[at / 4] & BIT(APB1_CAN)) {
++            stm32_bxcan_peripheral_reset();
++        }
++        s->regs[at / 4] = value;
++        break;
 +    case RCC_BDCR:
 +        s->regs[at / 4] = (value & ~2u) | (value & 1 ? 2 : 0);
 +        break;
@@ -2363,6 +2494,7 @@ index 0000000..7177e34
 +    s->regs[RCC_CR / 4] = 0x83;
 +    s->regs[RCC_AHBENR / 4] = 0x14;
 +    s->regs[RCC_CSR / 4] = 0x0c000000;
++    s->over = 0;
 +    rcc_rates(s, false);
 +}
 +
@@ -2378,13 +2510,18 @@ index 0000000..7177e34
 +    DEVICE_CLASS(klass)->user_creatable = false;
 +}
 +
-+void stm32f1_rcc_create(MemoryRegion *system, Clock *core, unsigned hse, uint32_t timers, STM32F1Clocks *out)
++void stm32f1_rcc_create(MemoryRegion *system, Clock *core, unsigned hse, bool f103, uint32_t timers,
++                        STM32F1Clocks *out)
 +{
 +    DeviceState *dev = qdev_new(TYPE_STM32F1_RCC);
 +    Stm32F1Rcc *s = STM32F1_RCC(dev);
 +
 +    s->core = core;
 +    s->hse = hse;
++    s->f103 = f103;
++    out->timer1 = s->timer1 = qdev_init_clock_out(dev, "tim1");
++    out->adc = s->adc = qdev_init_clock_out(dev, "adc");
++    out->can = s->can = qdev_init_clock_out(dev, "can");
 +    for (unsigned i = 0; i < 32; i++) {
 +        if (timers & BIT(i)) {
 +            g_autofree char *name = g_strdup_printf("timer%u", i);
@@ -3202,10 +3339,16 @@ index 0000000..7177e34
 +
 +DEFINE_TYPES(parts_info)
 diff --git a/hw/arm/stm32f100_soc.c b/hw/arm/stm32f100_soc.c
-index 808b783..8b16eb8 100644
+index 808b783..e29fe3f 100644
 --- a/hw/arm/stm32f100_soc.c
 +++ b/hw/arm/stm32f100_soc.c
-@@ -29,6 +29,8 @@
+@@ -24,14 +24,18 @@
+  */
+ 
+ #include "qemu/osdep.h"
++#include "qemu/units.h"
+ #include "qapi/error.h"
+ #include "qemu/module.h"
  #include "hw/arm/boot.h"
  #include "exec/address-spaces.h"
  #include "hw/arm/stm32f100_soc.h"
@@ -3214,7 +3357,19 @@ index 808b783..8b16eb8 100644
  #include "hw/qdev-properties.h"
  #include "hw/qdev-clock.h"
  #include "hw/misc/unimp.h"
-@@ -96,17 +98,6 @@ static void stm32f100_soc_realize(DeviceState *dev_soc, Error **errp)
++#include "hw/net/stm32_bxcan.h"
+ #include "sysemu/sysemu.h"
+ 
+ /* stm32f100_soc implementation is derived from stm32f205_soc */
+@@ -66,6 +70,7 @@ static void stm32f100_soc_initfn(Object *obj)
+ static void stm32f100_soc_realize(DeviceState *dev_soc, Error **errp)
+ {
+     STM32F100State *s = STM32F100_SOC(dev_soc);
++    const STM32F100Class *chip = STM32F100_SOC_GET_CLASS(dev_soc);
+     DeviceState *dev, *armv7m;
+     SysBusDevice *busdev;
+     int i;
+@@ -96,19 +101,8 @@ static void stm32f100_soc_realize(DeviceState *dev_soc, Error **errp)
      clock_set_mul_div(s->refclk, 8, 1);
      clock_set_source(s->refclk, s->sysclk);
  
@@ -3230,19 +3385,23 @@ index 808b783..8b16eb8 100644
 -    memory_region_add_subregion(system_memory, 0, &s->flash_alias);
 -
      /* Init SRAM region */
-     memory_region_init_ram(&s->sram, NULL, "STM32F100.sram", SRAM_SIZE,
+-    memory_region_init_ram(&s->sram, NULL, "STM32F100.sram", SRAM_SIZE,
++    memory_region_init_ram(&s->sram, NULL, "STM32F100.sram", chip->sram_size,
                             &error_fatal);
-@@ -126,6 +117,9 @@ static void stm32f100_soc_realize(DeviceState *dev_soc, Error **errp)
+     memory_region_add_subregion(system_memory, SRAM_BASE_ADDRESS, &s->sram);
+ 
+@@ -126,6 +120,10 @@ static void stm32f100_soc_realize(DeviceState *dev_soc, Error **errp)
          return;
      }
  
 +    /* The flash at 0x08000000, and at 0, which it boots from. */
-+    stm32_flash_create(system_memory, FLASH_SIZE, false, qdev_get_gpio_in(armv7m, 4), NULL);
++    stm32_flash_create(system_memory, chip->flash_size, chip->f103 ? STM32_FLASH_F103 : STM32_FLASH_F100,
++                       qdev_get_gpio_in(armv7m, 4), NULL);
 +
      /* Attach UART (uses USART registers) and USART controllers */
      for (i = 0; i < STM_NUM_USARTS; i++) {
          dev = DEVICE(&(s->usart[i]));
-@@ -149,35 +143,39 @@ static void stm32f100_soc_realize(DeviceState *dev_soc, Error **errp)
+@@ -149,57 +147,107 @@ static void stm32f100_soc_realize(DeviceState *dev_soc, Error **errp)
          sysbus_connect_irq(busdev, 0, qdev_get_gpio_in(armv7m, spi_irq[i]));
      }
  
@@ -3258,17 +3417,38 @@ index 808b783..8b16eb8 100644
 +            { 0x40000000, 0, 28 }, { 0x40000400, 1, 29 }, { 0x40000800, 2, 30 },
 +            { 0x40001000, 4, 54 }, { 0x40001400, 5, 55 },
 +        };
++        const uint32_t has = chip->f103 ? 0x07 : 0x37;
 +        STM32F1Clocks clocks;
++        DeviceState *timer1;
 +
-+        stm32f1_rcc_create(system_memory, s->sysclk->source, 8000000, 0x37, &clocks);
++        stm32f1_rcc_create(system_memory, s->sysclk->source, 8000000, chip->f103, has, &clocks);
 +        for (i = 0; i < ARRAY_SIZE(timers); i++) {
++            if (!(has & BIT(timers[i].bit))) {
++                continue;
++            }
 +            stm32_timer_create(system_memory, timers[i].base, 16, clocks.timer[timers[i].bit],
 +                               qdev_get_gpio_in(armv7m, timers[i].irq));
 +        }
++        timer1 = stm32_timer_create(system_memory, 0x40012C00, 16, clocks.timer1, qdev_get_gpio_in(armv7m, 25));
++        stm32_timer_cc_irq(timer1, qdev_get_gpio_in(armv7m, 27));
 +        stm32_iwdg_create(system_memory, 40000, clocks.csr, BIT(29));
++        stm32f1_adc_create(OBJECT(dev_soc), system_memory, clocks.adc, qdev_get_gpio_in(armv7m, 18));
++        if (chip->f103) {
++            dev = qdev_new(TYPE_STM32_BXCAN);
++            object_property_add_child(OBJECT(dev_soc), "can1", OBJECT(dev));
++            qdev_connect_clock_in(dev, "pclk", clocks.can);
++            if (!sysbus_realize_and_unref(SYS_BUS_DEVICE(dev), errp)) {
++                return;
++            }
++            busdev = SYS_BUS_DEVICE(dev);
++            sysbus_mmio_map(busdev, 0, 0x40006400);
++            for (i = 0; i < 4; i++) {
++                sysbus_connect_irq(busdev, i, qdev_get_gpio_in(armv7m, 19 + i));
++            }
++        }
 +    }
 +
-+    /* I2C1 and I2C2 as masters, the GPIO's ports and the AFIO. */
++    /* I2C1 and I2C2 as masters, the GPIO's ports, the AFIO and the EXTI. */
 +    stm32f1_io_create(OBJECT(dev_soc), system_memory, armv7m);
 +
      create_unimplemented_device("RTC",       0x40002800, 0x400);
@@ -3278,36 +3458,375 @@ index 808b783..8b16eb8 100644
 -    create_unimplemented_device("I2C2",      0x40005800, 0x400);
      create_unimplemented_device("BKP",       0x40006C00, 0x400);
      create_unimplemented_device("PWR",       0x40007000, 0x400);
-     create_unimplemented_device("DAC",       0x40007400, 0x400);
-     create_unimplemented_device("CEC",       0x40007800, 0x400);
+-    create_unimplemented_device("DAC",       0x40007400, 0x400);
+-    create_unimplemented_device("CEC",       0x40007800, 0x400);
 -    create_unimplemented_device("AFIO",      0x40010000, 0x400);
-     create_unimplemented_device("EXTI",      0x40010400, 0x400);
+-    create_unimplemented_device("EXTI",      0x40010400, 0x400);
 -    create_unimplemented_device("GPIOA",     0x40010800, 0x400);
 -    create_unimplemented_device("GPIOB",     0x40010C00, 0x400);
 -    create_unimplemented_device("GPIOC",     0x40011000, 0x400);
 -    create_unimplemented_device("GPIOD",     0x40011400, 0x400);
 -    create_unimplemented_device("GPIOE",     0x40011800, 0x400);
-     create_unimplemented_device("ADC1",      0x40012400, 0x400);
-     create_unimplemented_device("timer[1]",  0x40012C00, 0x400);
-     create_unimplemented_device("timer[15]", 0x40014000, 0x400);
-     create_unimplemented_device("timer[16]", 0x40014400, 0x400);
-     create_unimplemented_device("timer[17]", 0x40014800, 0x400);
+-    create_unimplemented_device("ADC1",      0x40012400, 0x400);
+-    create_unimplemented_device("timer[1]",  0x40012C00, 0x400);
+-    create_unimplemented_device("timer[15]", 0x40014000, 0x400);
+-    create_unimplemented_device("timer[16]", 0x40014400, 0x400);
+-    create_unimplemented_device("timer[17]", 0x40014800, 0x400);
++    if (chip->f103) {
++        create_unimplemented_device("USB",       0x40005C00, 0x800);
++        create_unimplemented_device("ADC2",      0x40012800, 0x400);
++    } else {
++        create_unimplemented_device("DAC",       0x40007400, 0x400);
++        create_unimplemented_device("CEC",       0x40007800, 0x400);
++        create_unimplemented_device("timer[15]", 0x40014000, 0x400);
++        create_unimplemented_device("timer[16]", 0x40014400, 0x400);
++        create_unimplemented_device("timer[17]", 0x40014800, 0x400);
++    }
      create_unimplemented_device("DMA",       0x40020000, 0x400);
 -    create_unimplemented_device("RCC",       0x40021000, 0x400);
 -    create_unimplemented_device("Flash Int", 0x40022000, 0x400);
      create_unimplemented_device("CRC",       0x40023000, 0x400);
  }
  
+ static void stm32f100_soc_class_init(ObjectClass *klass, void *data)
+ {
+     DeviceClass *dc = DEVICE_CLASS(klass);
++    STM32F100Class *chip = STM32F100_SOC_CLASS(klass);
++
++    chip->flash_size = 128 * KiB;
++    chip->sram_size = 8 * KiB;
+ 
+     dc->realize = stm32f100_soc_realize;
+     /* No vmstate or reset required: device has no internal state */
+ }
+ 
++/* An STM32F103C8: 64K and 20K, a CAN and a USB controller sharing their RAM,
++ * and no basic timers, DAC or CEC (the F103x8's datasheet, table 2). */
++static void stm32f103_soc_class_init(ObjectClass *klass, void *data)
++{
++    STM32F100Class *chip = STM32F100_SOC_CLASS(klass);
++
++    chip->flash_size = 64 * KiB;
++    chip->sram_size = 20 * KiB;
++    chip->f103 = true;
++}
++
++static const TypeInfo stm32f103_soc_info = {
++    .name          = TYPE_STM32F103_SOC,
++    .parent        = TYPE_STM32F100_SOC,
++    .class_init    = stm32f103_soc_class_init,
++};
++
+ static const TypeInfo stm32f100_soc_info = {
+     .name          = TYPE_STM32F100_SOC,
+     .parent        = TYPE_SYS_BUS_DEVICE,
+     .instance_size = sizeof(STM32F100State),
+     .instance_init = stm32f100_soc_initfn,
++    .class_size    = sizeof(STM32F100Class),
+     .class_init    = stm32f100_soc_class_init,
+ };
+ 
+ static void stm32f100_soc_types(void)
+ {
+     type_register_static(&stm32f100_soc_info);
++    type_register_static(&stm32f103_soc_info);
+ }
+ 
+ type_init(stm32f100_soc_types)
+diff --git a/hw/arm/stm32f1_adc.c b/hw/arm/stm32f1_adc.c
+new file mode 100644
+index 0000000..9d13d19
+--- /dev/null
++++ b/hw/arm/stm32f1_adc.c
+@@ -0,0 +1,277 @@
++/*
++ * stm32f1_adc.c -- the STM32F1's ADC1, for hull (see hw/arm/stm32_parts.h).
++ * From RM0008 rev 21 section 11; RM0041's block is the same.
++ *
++ * Of it: regular conversions, one, a sequence (SCAN) and without end (CONT),
++ * begun by SWSTART or by ADON written again alone, each of its channel's
++ * sampling time and 12.5 cycles of the ADC's clock; the calibration, 83
++ * cycles; EOC and its interrupt; left alignment; and the thermometer and
++ * VREFINT on inputs 16 and 17, converted to nothing without TSVREFE. What an
++ * input converts to is set from outside, 0 to 4095.
++ *
++ * Not: injected conversions, the watchdog, DMA, the timers' triggers,
++ * discontinuous mode, and ADC2; each is logged as it is asked for.
++ *
++ * This code is licensed under the GPL version 2 or later, as QEMU's is.
++ */
++#include "qemu/osdep.h"
++#include "qemu/bitops.h"
++#include "qemu/log.h"
++#include "qemu/timer.h"
++#include "qapi/error.h"
++#include "hw/arm/stm32_parts.h"
++#include "hw/qdev-clock.h"
++#include "hw/qdev-core.h"
++#include "hw/sysbus.h"
++
++#define TYPE_STM32F1_ADC "stm32f1-adc"
++OBJECT_DECLARE_SIMPLE_TYPE(Stm32F1Adc, STM32F1_ADC)
++
++#define ADC_INPUTS 18
++enum { ADC_SR = 0x00, ADC_CR1 = 0x04, ADC_CR2 = 0x08, ADC_SMPR1 = 0x0c, ADC_SMPR2 = 0x10, ADC_SQR1 = 0x2c,
++       ADC_SQR2 = 0x30, ADC_SQR3 = 0x34, ADC_DR = 0x4c };
++enum { SR_EOC = BIT(1), SR_STRT = BIT(4) };
++enum { CR1_EOCIE = BIT(5), CR1_SCAN = BIT(8), CR1_ASKS = BIT(6) | BIT(7) | 0xfcu << 8 | 3u << 22 };
++enum { CR2_ADON = BIT(0), CR2_CONT = BIT(1), CR2_CAL = BIT(2), CR2_RSTCAL = BIT(3), CR2_DMA = BIT(8),
++       CR2_ALIGN = BIT(11), CR2_EXTTRIG = BIT(20), CR2_JSWSTART = BIT(21), CR2_SWSTART = BIT(22),
++       CR2_TSVREFE = BIT(23) };
++
++struct Stm32F1Adc {
++    SysBusDevice parent;
++    MemoryRegion mem;
++    Clock *clock;
++    qemu_irq irq;
++    QEMUTimer *timer;       /* the conversion under way, or the calibration */
++    uint32_t regs[0x50 / 4];
++    unsigned next;          /* which of the sequence is being converted */
++    uint16_t level[ADC_INPUTS]; /* what each input converts to, set from outside */
++};
++
++static Stm32F1Adc *f1_adc;      /* the chip's, for the property on its SoC */
++
++#define REG(s, at) ((s)->regs[(at) / 4])
++
++static void adc_irq(Stm32F1Adc *s)
++{
++    qemu_set_irq(s->irq, REG(s, ADC_SR) & SR_EOC && REG(s, ADC_CR1) & CR1_EOCIE);
++}
++
++static unsigned adc_channel(const Stm32F1Adc *s)
++{
++    return extract32(REG(s, s->next < 6 ? ADC_SQR3 : s->next < 12 ? ADC_SQR2 : ADC_SQR1), 5 * (s->next % 6), 5);
++}
++
++/* The timer to end after `halves` half cycles of the ADC's clock. */
++static void adc_after(Stm32F1Adc *s, unsigned halves)
++{
++    timer_mod(s->timer, qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) +
++              muldiv64(halves, NANOSECONDS_PER_SECOND, 2 * clock_get_hz(s->clock)));
++}
++
++static void adc_begin(Stm32F1Adc *s)
++{
++    static const uint16_t sampling[8] = { 3, 15, 27, 57, 83, 111, 143, 479 };
++    const unsigned channel = adc_channel(s);
++    const unsigned code = channel < 10 ? extract32(REG(s, ADC_SMPR2), 3 * channel, 3) :
++                          channel < ADC_INPUTS ? extract32(REG(s, ADC_SMPR1), 3 * (channel - 10), 3) : 0;
++
++    adc_after(s, sampling[code] + 25);
++}
++
++static void adc_done(void *opaque)
++{
++    Stm32F1Adc *s = opaque;
++    const unsigned channel = adc_channel(s);
++    const unsigned last = REG(s, ADC_CR1) & CR1_SCAN ? extract32(REG(s, ADC_SQR1), 20, 4) : 0;
++    unsigned level = 0;
++
++    if (REG(s, ADC_CR2) & CR2_CAL) {
++        REG(s, ADC_CR2) &= ~CR2_CAL;
++        return;
++    }
++    if (channel >= ADC_INPUTS) {
++        qemu_log_mask(LOG_GUEST_ERROR, "stm32f1 adc: input %u in the sequence, of 0 to 17: read as 0\n", channel);
++    } else if (channel >= 16 && !(REG(s, ADC_CR2) & CR2_TSVREFE)) {
++        qemu_log_mask(LOG_GUEST_ERROR, "stm32f1 adc: input %u, the thermometer or VREFINT, with CR2's TSVREFE "
++                      "clear: read as 0\n", channel);
++    } else {
++        level = s->level[channel];
++    }
++    REG(s, ADC_DR) = REG(s, ADC_CR2) & CR2_ALIGN ? level << 4 : level;
++    if (s->next < last) {
++        s->next++;
++        adc_begin(s);
++        return;
++    }
++    s->next = 0;
++    REG(s, ADC_SR) |= SR_EOC;
++    adc_irq(s);
++    if (REG(s, ADC_CR2) & CR2_CONT) {
++        adc_begin(s);
++    }
++}
++
++static void adc_cr2(Stm32F1Adc *s, uint32_t value)
++{
++    const uint32_t was = REG(s, ADC_CR2), kept = value & 0x009ef903;
++
++    REG(s, ADC_CR2) = kept | (was & CR2_CAL);
++    if (!(value & CR2_ADON)) {
++        if (value & (CR2_CAL | CR2_SWSTART)) {
++            qemu_log_mask(LOG_GUEST_ERROR, "stm32f1 adc: CAL or SWSTART with ADON clear: nothing done\n");
++        }
++        REG(s, ADC_CR2) &= ~CR2_CAL;
++        timer_del(s->timer);
++        return;
++    }
++    if (value & (CR2_DMA | CR2_JSWSTART)) {
++        qemu_log_mask(LOG_UNIMP, "stm32f1 adc: DMA or injected conversions (CR2 0x%08x)\n", value);
++    }
++    if (value & CR2_CAL && !(was & CR2_CAL)) {
++        if (!(was & CR2_ADON)) {
++            qemu_log_mask(LOG_GUEST_ERROR, "stm32f1 adc: CAL as ADON is set, not two of its cycles later: "
++                          "nothing done\n");
++            return;
++        }
++        REG(s, ADC_CR2) |= CR2_CAL;
++        adc_after(s, 2 * 83);
++        return;
++    }
++    if (value & CR2_SWSTART) {
++        if (!(value & CR2_EXTTRIG) || extract32(value, 17, 3) != 7) {
++            qemu_log_mask(LOG_GUEST_ERROR, "stm32f1 adc: SWSTART without EXTTRIG and EXTSEL 7 (CR2 0x%08x): "
++                          "nothing converted\n", value);
++            return;
++        }
++    } else if (!(was & CR2_ADON) || (was & 0x009ef903) != kept || value & CR2_RSTCAL) {
++        if (value & CR2_EXTTRIG && extract32(value, 17, 3) != 7) {
++            qemu_log_mask(LOG_UNIMP, "stm32f1 adc: a timer's or line's trigger (EXTSEL %u): never comes\n",
++                          extract32(value, 17, 3));
++        }
++        return;
++    }
++    /* SWSTART, or ADON written again with nothing else other than it was. */
++    REG(s, ADC_SR) |= SR_STRT;
++    s->next = 0;
++    adc_begin(s);
++}
++
++static bool adc_clocked(Stm32F1Adc *s)
++{
++    if (clock_get_hz(s->clock) > 0) {
++        return true;
++    }
++    qemu_log_mask(LOG_GUEST_ERROR, "stm32f1 adc: used with its clock off (RCC_APB2ENR's ADC1EN)\n");
++    return false;
++}
++
++static uint64_t adc_read(void *opaque, hwaddr at, unsigned size)
++{
++    Stm32F1Adc *s = opaque;
++
++    if (at >= sizeof(s->regs) || !adc_clocked(s)) {
++        return 0;
++    }
++    if (at == ADC_DR) {
++        REG(s, ADC_SR) &= ~SR_EOC;
++        adc_irq(s);
++    }
++    return REG(s, at);
++}
++
++static void adc_write(void *opaque, hwaddr at, uint64_t value, unsigned size)
++{
++    Stm32F1Adc *s = opaque;
++
++    if (at >= sizeof(s->regs) || !adc_clocked(s)) {
++        return;
++    }
++    switch (at) {
++    case ADC_SR:
++        REG(s, at) &= value;
++        break;
++    case ADC_CR1:
++        if (value & CR1_ASKS) {
++            qemu_log_mask(LOG_UNIMP, "stm32f1 adc: the watchdog, injected or discontinuous conversions "
++                          "(CR1 0x%08x)\n", (unsigned) value);
++        }
++        REG(s, at) = value & 0x00cfffff;
++        break;
++    case ADC_CR2:
++        adc_cr2(s, value);
++        break;
++    case ADC_DR:
++        break;
++    default:
++        REG(s, at) = value;
++        break;
++    }
++    adc_irq(s);
++}
++
++static const MemoryRegionOps adc_ops = {
++    .read = adc_read, .write = adc_write, .endianness = DEVICE_LITTLE_ENDIAN,
++    .impl = { .min_access_size = 4, .max_access_size = 4 },
++};
++
++/* "N=LEVEL": what input N, 0 to 17, converts to at 12 bits. */
++static void adc_set(Object *obj, const char *value, Error **errp)
++{
++    unsigned long input, level = 4096;
++    char *end;
++
++    input = strtoul(value, &end, 10);
++    if (end != value && *end == '=' && g_ascii_isdigit(end[1])) {
++        level = strtoul(end + 1, &end, 10);
++    }
++    if (input >= ADC_INPUTS || level > 4095 || *end != '\0') {
++        error_setg(errp, "adc is N=LEVEL, N an input 0 to 17, LEVEL 0 to 4095");
++        return;
++    }
++    f1_adc->level[input] = level;
++}
++
++static void adc_reset_hold(Object *obj, ResetType type)
++{
++    Stm32F1Adc *s = STM32F1_ADC(obj);
++
++    timer_del(s->timer);
++    memset(s->regs, 0, sizeof(s->regs));
++    s->next = 0;
++    adc_irq(s);
++}
++
++static void adc_class_init(ObjectClass *klass, void *data)
++{
++    RESETTABLE_CLASS(klass)->phases.hold = adc_reset_hold;
++    DEVICE_CLASS(klass)->user_creatable = false;
++}
++
++void stm32f1_adc_create(Object *soc, MemoryRegion *system, Clock *clock, qemu_irq irq)
++{
++    DeviceState *dev = qdev_new(TYPE_STM32F1_ADC);
++    Stm32F1Adc *s = STM32F1_ADC(dev);
++
++    s->irq = irq;
++    s->clock = qdev_init_clock_in(dev, "adc", NULL, NULL, 0);
++    clock_set_source(s->clock, clock);
++    s->timer = timer_new_ns(QEMU_CLOCK_VIRTUAL, adc_done, s);
++    /* On a supply of 3.3 V: the thermometer at 21 degrees, 1.43 V at 25 and
++     * 4.3 mV less for each above, and VREFINT's 1.20 V (the F103x8's
++     * datasheet, 5.3.20 and 5.3.4). */
++    s->level[16] = 1796;
++    s->level[17] = 1489;
++    f1_adc = s;
++    object_property_add_str(soc, "adc", NULL, adc_set);
++    object_property_set_description(soc, "adc", "N=LEVEL: what ADC1's input N converts to, 0 to 4095");
++    memory_region_init_io(&s->mem, OBJECT(s), &adc_ops, s, "stm32f1.adc", 0x400);
++    memory_region_add_subregion(system, 0x40012400, &s->mem);
++    sysbus_realize_and_unref(SYS_BUS_DEVICE(dev), &error_fatal);
++}
++
++static const TypeInfo adc_info[] = {
++    { .name = TYPE_STM32F1_ADC, .parent = TYPE_SYS_BUS_DEVICE, .instance_size = sizeof(Stm32F1Adc),
++      .class_init = adc_class_init },
++};
++
++DEFINE_TYPES(adc_info)
 diff --git a/hw/arm/stm32f1_i2c.c b/hw/arm/stm32f1_i2c.c
 new file mode 100644
-index 0000000..bdf9157
+index 0000000..6a4e2e6
 --- /dev/null
 +++ b/hw/arm/stm32f1_i2c.c
-@@ -0,0 +1,646 @@
+@@ -0,0 +1,796 @@
 +/*
 + * stm32f1_i2c.c -- the STM32F1's I2C1 and I2C2 as masters, its GPIO ports A
-+ * to E and its AFIO, for hull (see hw/arm/stm32_parts.h). From RM0008 rev 21
-+ * section 26 (RM0041's block is the same) and sections 9.2 and 9.4.
++ * to E, its AFIO and its EXTI, for hull (see hw/arm/stm32_parts.h). From
++ * RM0008 rev 21 section 26 (RM0041's block is the same), sections 9.2 and 9.4
++ * and section 10.3.
 + *
 + * Of the I2C: master mode as 26.3.3 has it (figures 273 to 277). START, with
 + * PE set and the bus free, gives SB, MSL and BUSY; in master mode it is a
@@ -3338,6 +3857,13 @@ index 0000000..bdf9157
 + * which is what a driver freeing a stuck bus by hand reads back. What the
 + * controller does on those lines is not seen on them. Of the AFIO: EVCR,
 + * MAPR, EXTICR1 to 4 and MAPR2 kept, MAPR's SWJ_CFG written and read as 0.
++ * Something outside may drive a pin that the chip does not drive push-pull,
++ * through the property "drive".
++ *
++ * Of the EXTI: lines 0 to 15, each the pin of that number on the port that
++ * EXTICR names, its edges by RTSR and FTSR, SWIER, and PR, which an edge sets
++ * whatever IMR says. Not the lines of the PVD, the RTC and the USB, nor EMR's
++ * events, which are kept and wake nothing.
 + *
 + * This code is licensed under the GPL version 2 or later, as QEMU's is.
 + */
@@ -3737,6 +4263,8 @@ index 0000000..bdf9157
 +    unsigned lock_step;     /* how far the LCKR key sequence has come */
 +    bool locked;
 +    unsigned lock_reads;    /* reads of LCKR since it locked */
++    uint16_t driven, driven_high;   /* the pins something outside drives, which a reset leaves */
++    uint16_t seen;          /* IDR as the EXTI last saw it */
 +} Stm32F1Port;
 +
 +struct Stm32F1Gpio {
@@ -3744,7 +4272,15 @@ index 0000000..bdf9157
 +    MemoryRegion afio_mem;
 +    uint32_t afio[8];
 +    Stm32F1Port port[GPIO_PORTS];
++    MemoryRegion exti_mem;
++    uint32_t exti[6];
++    qemu_irq exti_irq[7];   /* lines 0 to 4, 5 to 9 and 10 to 15 */
 +};
++
++enum { EXTI_IMR = 0, EXTI_EMR, EXTI_RTSR, EXTI_FTSR, EXTI_SWIER, EXTI_PR };
++#define EXTI_LINES 0x7ffffu
++
++static Stm32F1Gpio *f1_gpio;    /* the chip's, for the properties on its SoC */
 +
 +/* Whether a pin is one of a bus's lines, pulled up on the board. */
 +static bool bus_line(const Stm32F1Port *p, unsigned pin)
@@ -3762,19 +4298,133 @@ index 0000000..bdf9157
 +    for (unsigned pin = 0; pin < 16; pin++) {
 +        const unsigned config = extract32(p->cr[pin / 8], (pin % 8) * 4, 4), mode = config & 3, cnf = config >> 2;
 +        const bool odr = p->odr & BIT(pin), line = bus_line(p, pin);
++        const bool driven = p->driven & BIT(pin), high = p->driven_high & BIT(pin);
 +        bool level;
 +
 +        if (mode == 0) {
 +            /* An input: analog reads 0, floating its line's pull-up, a pull ODR's. */
-+            level = cnf == 0 ? false : line ? true : cnf == 2 && odr;
++            level = cnf == 0 ? false : driven ? high : line ? true : cnf == 2 && odr;
 +        } else if (cnf < 2) {
-+            level = odr;    /* general purpose, push-pull or open drain */
++            level = odr && !(cnf == 1 && driven && !high);  /* general purpose, push-pull or open drain */
 +        } else {
-+            level = line;   /* the alternate function's: a bus line idle */
++            level = driven ? high : line;   /* the alternate function's: a bus line idle */
 +        }
 +        idr |= level ? BIT(pin) : 0;
 +    }
 +    return idr;
++}
++
++static void exti_update(Stm32F1Gpio *s)
++{
++    const uint32_t on = s->exti[EXTI_PR] & s->exti[EXTI_IMR];
++
++    for (unsigned i = 0; i < 5; i++) {
++        qemu_set_irq(s->exti_irq[i], extract32(on, i, 1));
++    }
++    qemu_set_irq(s->exti_irq[5], extract32(on, 5, 5) != 0);
++    qemu_set_irq(s->exti_irq[6], extract32(on, 10, 6) != 0);
++}
++
++/* A pin may read another level than it did: the edges that gives the EXTI. */
++static void pins_changed(Stm32F1Gpio *s)
++{
++    for (unsigned i = 0; i < GPIO_PORTS; i++) {
++        const uint16_t now = port_idr(&s->port[i]), edges = now ^ s->port[i].seen;
++
++        s->port[i].seen = now;
++        for (unsigned pin = 0; edges && pin < 16; pin++) {
++            if (edges & BIT(pin) && extract32(s->afio[2 + pin / 4], 4 * (pin % 4), 4) == i &&
++                s->exti[now & BIT(pin) ? EXTI_RTSR : EXTI_FTSR] & BIT(pin)) {
++                s->exti[EXTI_PR] |= BIT(pin);
++            }
++        }
++    }
++    exti_update(s);
++}
++
++static uint64_t exti_read(void *opaque, hwaddr at, unsigned size)
++{
++    Stm32F1Gpio *s = opaque;
++
++    return at < sizeof(s->exti) ? s->exti[at / 4] : 0;
++}
++
++static void exti_write(void *opaque, hwaddr at, uint64_t value, unsigned size)
++{
++    Stm32F1Gpio *s = opaque;
++
++    if (at >= sizeof(s->exti)) {
++        return;
++    }
++    value &= EXTI_LINES;
++    switch (at / 4) {
++    case EXTI_SWIER:
++        s->exti[EXTI_PR] |= value & ~s->exti[EXTI_SWIER];
++        s->exti[EXTI_SWIER] |= value;
++        break;
++    case EXTI_PR:
++        s->exti[EXTI_PR] &= ~value;
++        s->exti[EXTI_SWIER] &= ~value;
++        break;
++    default:
++        if (value & ~0xffffu) {
++            qemu_log_mask(LOG_UNIMP, "stm32f1 exti: lines 0x%05x, of the PVD, the RTC or the USB: nothing raises them\n",
++                          (unsigned) value & ~0xffffu);
++        }
++        if (at / 4 == EXTI_EMR && value) {
++            qemu_log_mask(LOG_UNIMP, "stm32f1 exti: events (EMR 0x%05x): they wake nothing\n", (unsigned) value);
++        }
++        s->exti[at / 4] = value;
++        break;
++    }
++    exti_update(s);
++}
++
++static const MemoryRegionOps exti_ops = {
++    .read = exti_read, .write = exti_write, .endianness = DEVICE_LITTLE_ENDIAN,
++    .impl = { .min_access_size = 4, .max_access_size = 4 },
++};
++
++/* "PC13=1", "=0", or "=" for nothing driving it, as a button or another
++ * chip would; refused for a pin the chip drives push-pull. */
++static void drive_set(Object *obj, const char *value, Error **errp)
++{
++    Stm32F1Gpio *s = f1_gpio;
++    const unsigned port = strlen(value) > 2 ? toupper((unsigned char) value[1]) - 'A' : GPIO_PORTS;
++    unsigned long pin = 16;
++    char *end = NULL;
++    Stm32F1Port *p;
++
++    if (port < GPIO_PORTS && toupper((unsigned char) value[0]) == 'P' && g_ascii_isdigit(value[2])) {
++        pin = strtoul(value + 2, &end, 10);
++    }
++    if (pin > 15 || *end != '=' || (strcmp(end + 1, "0") != 0 && strcmp(end + 1, "1") != 0 && end[1] != '\0')) {
++        error_setg(errp, "drive is PXN=0, PXN=1 or PXN= for nothing driving it, X a port A to E, N 0 to 15");
++        return;
++    }
++    p = &s->port[port];
++    if (end[1] != '\0') {
++        const unsigned config = extract32(p->cr[pin / 8], (pin % 8) * 4, 4);
++
++        if ((config & 3) != 0 && !(config & 4)) {
++            error_setg(errp, "P%c%lu is an output the chip drives push-pull", 'A' + port, pin);
++            return;
++        }
++    }
++    p->driven = deposit32(p->driven, pin, 1, end[1] != '\0');
++    p->driven_high = deposit32(p->driven_high, pin, 1, end[1] == '1');
++    pins_changed(s);
++}
++
++/* Each port's IDR: "A=2000 B=0000 ...". */
++static char *pins_get(Object *obj, Error **errp)
++{
++    GString *out = g_string_new("");
++
++    for (unsigned i = 0; i < GPIO_PORTS; i++) {
++        g_string_append_printf(out, "%s%c=%04x", i ? " " : "", 'A' + i, port_idr(&f1_gpio->port[i]));
++    }
++    return g_string_free(out, false);
 +}
 +
 +static uint64_t port_read(void *opaque, hwaddr at, unsigned size)
@@ -3844,6 +4494,7 @@ index 0000000..bdf9157
 +    default:
 +        break;
 +    }
++    pins_changed(p->gpio);
 +}
 +
 +static const MemoryRegionOps port_ops = {
@@ -3872,6 +4523,7 @@ index 0000000..bdf9157
 +        qemu_log_mask(LOG_UNIMP, "stm32f1 afio: I2C1 on %s\n", value & MAPR_I2C1_REMAP ? "PB8/PB9" : "PB6/PB7");
 +    }
 +    s->afio[at / 4] = at == 4 ? value & ~MAPR_SWJ_CFG : value;
++    pins_changed(s);
 +}
 +
 +static const MemoryRegionOps afio_ops = {
@@ -3884,6 +4536,7 @@ index 0000000..bdf9157
 +    Stm32F1Gpio *s = STM32F1_GPIO(obj);
 +
 +    memset(s->afio, 0, sizeof(s->afio));
++    memset(s->exti, 0, sizeof(s->exti));
 +    for (unsigned i = 0; i < GPIO_PORTS; i++) {
 +        Stm32F1Port *p = &s->port[i];
 +
@@ -3891,7 +4544,9 @@ index 0000000..bdf9157
 +        p->odr = p->lckr = 0;
 +        p->lock_step = p->lock_reads = 0;
 +        p->locked = false;
++        p->seen = port_idr(p);
 +    }
++    exti_update(s);
 +}
 +
 +static void gpio_class_init(ObjectClass *klass, void *data)
@@ -3947,6 +4602,19 @@ index 0000000..bdf9157
 +            memory_region_init_io(&s->port[i].mem, OBJECT(s), &port_ops, &s->port[i], name, 0x400);
 +            memory_region_add_subregion(system, 0x40010800 + 0x400 * i, &s->port[i].mem);
 +        }
++        memory_region_init_io(&s->exti_mem, OBJECT(s), &exti_ops, s, "exti", 0x400);
++        memory_region_add_subregion(system, 0x40010400, &s->exti_mem);
++        for (unsigned i = 0; i < ARRAY_SIZE(s->exti_irq); i++) {
++            static const uint8_t numbers[ARRAY_SIZE(s->exti_irq)] = { 6, 7, 8, 9, 10, 23, 40 };
++
++            s->exti_irq[i] = qdev_get_gpio_in(nvic, numbers[i]);
++        }
++        f1_gpio = s;
++        object_property_add_str(parent, "drive", NULL, drive_set);
++        object_property_set_description(parent, "drive", "PXN=0, =1 or = for nothing driving it: a pin as "
++                                        "something outside the chip drives it");
++        object_property_add_str(parent, "pins", pins_get, NULL);
++        object_property_set_description(parent, "pins", "each port's IDR, A=hex to E=hex");
 +        sysbus_realize_and_unref(SYS_BUS_DEVICE(dev), &error_fatal);
 +    }
 +}
@@ -5768,7 +6436,7 @@ index 0000000..7ad02d4
 +
 +DEFINE_TYPES(io_info)
 diff --git a/hw/arm/stm32l4x5_soc.c b/hw/arm/stm32l4x5_soc.c
-index 16e3505..a4b1317 100644
+index 16e3505..ef5897e 100644
 --- a/hw/arm/stm32l4x5_soc.c
 +++ b/hw/arm/stm32l4x5_soc.c
 @@ -28,12 +28,15 @@
@@ -5811,7 +6479,7 @@ index 16e3505..a4b1317 100644
      }
  
 +    /* The flash at 0x08000000, and at 0, which it boots from. */
-+    stm32_flash_create(system_memory, sc->flash_size, true, qdev_get_gpio_in(armv7m, 4),
++    stm32_flash_create(system_memory, sc->flash_size, STM32_FLASH_L4, qdev_get_gpio_in(armv7m, 4),
 +                       qdev_get_gpio_in_named(armv7m, "NMI", 0));
 +
      /* GPIOs */
@@ -5955,7 +6623,7 @@ index 16e3505..a4b1317 100644
      create_unimplemented_device("RNG",       0x50060800, 0x400);
  
 diff --git a/hw/arm/stm32vldiscovery.c b/hw/arm/stm32vldiscovery.c
-index cc41935..1820911 100644
+index cc41935..6ca311d 100644
 --- a/hw/arm/stm32vldiscovery.c
 +++ b/hw/arm/stm32vldiscovery.c
 @@ -30,6 +30,7 @@
@@ -5966,7 +6634,46 @@ index cc41935..1820911 100644
  #include "hw/arm/boot.h"
  
  /* stm32vldiscovery implementation is derived from netduinoplus2 */
-@@ -65,6 +66,7 @@ static void stm32vldiscovery_machine_init(MachineClass *mc)
+@@ -37,7 +38,7 @@
+ /* Main SYSCLK frequency in Hz (24MHz) */
+ #define SYSCLK_FRQ 24000000ULL
+ 
+-static void stm32vldiscovery_init(MachineState *machine)
++static void stm32f1_init(MachineState *machine, const char *soc)
+ {
+     DeviceState *dev;
+     Clock *sysclk;
+@@ -46,14 +47,27 @@ static void stm32vldiscovery_init(MachineState *machine)
+     sysclk = clock_new(OBJECT(machine), "SYSCLK");
+     clock_set_hz(sysclk, SYSCLK_FRQ);
+ 
+-    dev = qdev_new(TYPE_STM32F100_SOC);
++    dev = qdev_new(soc);
+     object_property_add_child(OBJECT(machine), "soc", OBJECT(dev));
+     qdev_connect_clock_in(dev, "sysclk", sysclk);
+     sysbus_realize_and_unref(SYS_BUS_DEVICE(dev), &error_fatal);
+ 
+     armv7m_load_kernel(ARM_CPU(first_cpu),
+                        machine->kernel_filename,
+-                       0, FLASH_SIZE);
++                       0, STM32F100_SOC_GET_CLASS(dev)->flash_size);
++}
++
++static void stm32vldiscovery_init(MachineState *machine)
++{
++    stm32f1_init(machine, TYPE_STM32F100_SOC);
++}
++
++/* The Blue Pill, a board of an STM32F103C8, its 8 MHz crystal and its LED on
++ * PC13, which no single maker's name goes with; the RCC sets its clock from
++ * the first reset. */
++static void bluepill_init(MachineState *machine)
++{
++    stm32f1_init(machine, TYPE_STM32F103_SOC);
+ }
+ 
+ static void stm32vldiscovery_machine_init(MachineClass *mc)
+@@ -65,7 +79,17 @@ static void stm32vldiscovery_machine_init(MachineClass *mc)
  
      mc->desc = "ST STM32VLDISCOVERY (Cortex-M3)";
      mc->init = stm32vldiscovery_init;
@@ -5974,6 +6681,16 @@ index cc41935..1820911 100644
      mc->valid_cpu_types = valid_cpu_types;
  }
  
+ DEFINE_MACHINE("stm32vldiscovery", stm32vldiscovery_machine_init)
++
++static void bluepill_machine_init(MachineClass *mc)
++{
++    stm32vldiscovery_machine_init(mc);
++    mc->desc = "Blue Pill, an STM32F103C8 (Cortex-M3)";
++    mc->init = bluepill_init;
++}
++
++DEFINE_MACHINE("bluepill", bluepill_machine_init)
 diff --git a/hw/avr/Kconfig b/hw/avr/Kconfig
 index b29937b..a24b268 100644
 --- a/hw/avr/Kconfig
@@ -47183,10 +47900,10 @@ index 5c057ab..af71447 100644
      /* MemoryRegion the board provides to us (with its devices, RAM, etc) */
 diff --git a/include/hw/arm/stm32_flash.h b/include/hw/arm/stm32_flash.h
 new file mode 100644
-index 0000000..4a26eb3
+index 0000000..b53823d
 --- /dev/null
 +++ b/include/hw/arm/stm32_flash.h
-@@ -0,0 +1,24 @@
+@@ -0,0 +1,27 @@
 +/*
 + * stm32_flash.h -- the internal flash of an STM32F1 or L4 and the controller
 + * that programs and erases it, for hull.
@@ -47206,22 +47923,26 @@ index 0000000..4a26eb3
 + * judged against HCLK and the core's voltage range (hw/arm/stm32_parts.c). */
 +extern void (*stm32_flash_l4_acr_written)(uint32_t acr);
 +
++typedef enum { STM32_FLASH_F100, STM32_FLASH_F103, STM32_FLASH_L4 } Stm32FlashChip;
++
 +/* `size` bytes at 0x08000000 and at 0, their controller at 0x40022000, its
-+ * interrupt `irq`; an L4's where `l4`, else an F1's of 1K pages. Its bytes are
++ * interrupt `irq`; an L4's, or an F1's of 1K pages, each with its chip's boot
++ * loader, and an F1's with its size and identity at 0x1ffff7e0. Its bytes are
 + * the image's of `-drive if=mtd` where there is one, and else what -kernel
 + * loads, once: a reset leaves what the firmware wrote. */
-+void stm32_flash_create(MemoryRegion *system, uint32_t size, bool l4, qemu_irq irq, qemu_irq nmi);
++void stm32_flash_create(MemoryRegion *system, uint32_t size, Stm32FlashChip chip, qemu_irq irq, qemu_irq nmi);
 diff --git a/include/hw/arm/stm32_parts.h b/include/hw/arm/stm32_parts.h
 new file mode 100644
-index 0000000..1a3dc6a
+index 0000000..852d873
 --- /dev/null
 +++ b/include/hw/arm/stm32_parts.h
-@@ -0,0 +1,90 @@
+@@ -0,0 +1,100 @@
 +/*
 + * stm32_parts.h -- what qemu's STM32F100 and STM32L4x5 leave out and a
 + * firmware waits for, for hull: the general and basic timers, the independent
-+ * watchdog, and the F100's clocks (hw/arm/stm32_parts.c); the F100's I2C,
-+ * GPIO and AFIO (hw/arm/stm32f1_i2c.c); and the L4's pins as the timers'
++ * watchdog, and the F1's clocks (hw/arm/stm32_parts.c); the F1's I2C, GPIO,
++ * AFIO and EXTI (hw/arm/stm32f1_i2c.c) and its ADC1 (hw/arm/stm32f1_adc.c);
++ * and the L4's pins as the timers'
 + * inputs, driven and read from outside, its clock output and its ADC1
 + * (hw/arm/stm32l4_io.c).
 + *
@@ -47249,19 +47970,28 @@ index 0000000..1a3dc6a
 + * `flag` in the register `csr`, once whatever else is reset. */
 +void stm32_iwdg_create(MemoryRegion *system, unsigned hz, uint32_t *csr, uint32_t flag);
 +
-+/* The F100's RCC at 0x40021000: `core` takes the rate the firmware sets, from
-+ * an oscillator of `hse`, and the timers' clocks are made, on APB1ENR's bits. */
++/* The F100's RCC at 0x40021000, or with `f103` the F103's: `core` takes the
++ * rate the firmware sets, from an oscillator of `hse`, and the clocks of the
++ * timers, on APB1ENR's bits, and of TIM1, the ADC and the CAN are made. */
 +typedef struct STM32F1Clocks {
 +    Clock *timer[32];       /* by the bit of APB1ENR that is its enable, or NULL */
++    Clock *timer1, *adc, *can;
 +    uint32_t *csr;
 +} STM32F1Clocks;
 +
-+void stm32f1_rcc_create(MemoryRegion *system, Clock *core, unsigned hse, uint32_t timers, STM32F1Clocks *out);
++void stm32f1_rcc_create(MemoryRegion *system, Clock *core, unsigned hse, bool f103, uint32_t timers,
++                        STM32F1Clocks *out);
 +
 +/* The F100's I2C1 and I2C2, children of `parent` named so, whose buses
 + * esp-parts finds by those names, their interrupts 31 to 34 of `nvic`; the
-+ * GPIO's ports A to E and the AFIO. */
++ * GPIO's ports A to E, the AFIO, and the EXTI's lines 0 to 15; and on
++ * `parent` the properties "drive" (PC13=0, =1, or = for nothing driving it)
++ * and "pins" (each port's IDR), as the L4's. */
 +void stm32f1_io_create(Object *parent, MemoryRegion *system, DeviceState *nvic);
++
++/* The F1's ADC1 at 0x40012400, on `clock` and with the interrupt `irq`; on
++ * `soc` the property "adc" (N=LEVEL, what input N converts to). */
++void stm32f1_adc_create(Object *soc, MemoryRegion *system, Clock *clock, qemu_irq irq);
 +
 +/* The L4's RTC at 0x40002800 and PWR at 0x40007000 (RM0351 sections 38 and
 + * 5): the calendar on the LSE, alarm A and the wake-up timer, `alarm` and
@@ -47307,6 +48037,42 @@ index 0000000..1a3dc6a
 +/* Pin `pin` of port `port` (A = 0) is at `level` now, a part's select maybe. */
 +void stm32l4_bus_pin(unsigned port, unsigned pin, bool level);
 +
+diff --git a/include/hw/arm/stm32f100_soc.h b/include/hw/arm/stm32f100_soc.h
+index a74d7b3..ce3b8c9 100644
+--- a/include/hw/arm/stm32f100_soc.h
++++ b/include/hw/arm/stm32f100_soc.h
+@@ -32,15 +32,16 @@
+ #include "hw/clock.h"
+ 
+ #define TYPE_STM32F100_SOC "stm32f100-soc"
+-OBJECT_DECLARE_SIMPLE_TYPE(STM32F100State, STM32F100_SOC)
++OBJECT_DECLARE_TYPE(STM32F100State, STM32F100Class, STM32F100_SOC)
++
++/* The medium-density STM32F103, of the same family: hull's. */
++#define TYPE_STM32F103_SOC "stm32f103-soc"
+ 
+ #define STM_NUM_USARTS 3
+ #define STM_NUM_SPIS 2
+ 
+ #define FLASH_BASE_ADDRESS 0x08000000
+-#define FLASH_SIZE (128 * 1024)
+ #define SRAM_BASE_ADDRESS 0x20000000
+-#define SRAM_SIZE (8 * 1024)
+ 
+ struct STM32F100State {
+     SysBusDevice parent_obj;
+@@ -58,4 +59,11 @@ struct STM32F100State {
+     Clock *refclk;
+ };
+ 
++struct STM32F100Class {
++    SysBusDeviceClass parent_class;
++
++    uint32_t flash_size, sram_size;
++    bool f103;
++};
++
+ #endif
 diff --git a/include/hw/block/flash_busy.h b/include/hw/block/flash_busy.h
 new file mode 100644
 index 0000000..86c9d4c

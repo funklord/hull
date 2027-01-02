@@ -374,6 +374,61 @@ f1_i2c() {
 	done
 }
 
+# blue_pill: what a Blue Pill's STM32F103C8 has past the F100
+# (test/board/bluepill.c): its size, its clocks at 72 MHz, TIM1, the ADC and
+# its inputs set from here, PA0's edges by the EXTI, and its CAN controller,
+# which answers `hull can' with the identifier one higher.
+blue_pill() {
+	cp "${FLASH_FW:?}/bluepill.elf" "$root/pill.fw"
+	printf '(machine (source "image:./pill.fw") (backend pc) (hostname "pill") (tuning (pc (machine bluepill) (can "pill") (icount 3))))\n' > "$root/pill.conf"
+	(cd "$root" && XDG_RUNTIME_DIR=$root/run-lora HULL_ESP_LORA_QEMU=$LORA_QEMU \
+		exec timeout -k 2 200 "$hull" run -f "$root/pill.conf" > "$root/pill.out" 2>&1) &
+	runner=$!
+	# pilled WORDS: the command's answer, kept in $said.
+	pilled() {
+		said="$said
+$* -> $(XDG_RUNTIME_DIR=$root/run-lora timeout 30 "$hull" exec pill -- "$@" < /dev/null 2>&1)"
+	}
+	# told LINE COUNT: the firmware says LINE, so many times by now.
+	told() {
+		tries=0
+		until [ "$(tr -d '\r' < "$root/pill.out" | grep -acx "$1")" -ge "${2:-1}" ]; do
+			tries=$((tries + 1))
+			if [ "$tries" -ge 120 ]; then
+				lacks="$lacks no \`$1' ${2:-1} times;"
+				return 1
+			fi
+			sleep 0.25
+		done
+	}
+	said= lacks=
+	for line in 'size 00000040' 'ram 5aa55aa5' 'sws 00000002' 'slow 000000c8' 'ticks 00000032' 'cal 00000004' \
+		'heat 00000704' 'ref 000005d1' 'scan 00000000' 'ready 00000000' 'adc 00000000'; do
+		told "$line" || break
+	done
+	pilled pin PA0
+	pilled pin PA0 0
+	told 'pin 00000000'
+	pilled pin PA0
+	pilled pin PA0 off
+	told 'pin 00000001'
+	pilled pin PC13 2
+	pilled adc 1 1234
+	told 'adc 000004d2'
+	pilled adc 18 1
+	pilled can
+	heard=$({ printf '120#DEADBEEF\n'; sleep 3; } | XDG_RUNTIME_DIR=$root/run-lora timeout 30 "$hull" can pill 2>&1)
+	XDG_RUNTIME_DIR=$root/run-lora timeout 30 "$hull" stop pill > /dev/null 2>&1
+	wait "$runner"
+	cases=$((cases + 3))
+	[ -z "$lacks" ] || fail "a Blue Pill's clocks, TIM1, ADC and EXTI:$lacks" "$(cat "$root/pill.out")"
+	for line in 'pin PA0 -> PA0=1' 'pin PA0 0 -> ' 'pin PA0 -> PA0=0' 'pin PA0 off -> ' 'adc 1 1234 -> ' \
+		'pin PC13 2 -> .*X a port A to E' 'adc 18 1 -> .*0 to 17' 'can -> active 500000 bit/s'; do
+		printf '%s\n' "$said" | grep -q "^$line" || { fail "a Blue Pill's \`pin', \`adc' and \`can': no \`$line'" "$said"; break; }
+	done
+	printf '%s\n' "$heard" | grep -q '121#DEADBEEF' || fail "a Blue Pill's answer on its CAN bus" "$heard"
+}
+
 # lowpower MODE: an STM32L475's RTC and low-power modes (test/board/rtc_l4.c),
 # MODE standby or shutdown: the calendar set, alarm A ending a Stop 2, then
 # the wake-up timer ending MODE by a reset, the backup register and the time
@@ -833,7 +888,7 @@ voltage() {
 stm32() {
 	fw=$FLASH_FW/flash_$2
 	cp "$fw.elf" "$root/$2.fw"
-	wrong=$([ "$2" = f1 ] && echo 00000004 || echo 00000008)
+	wrong=$([ "$2" = l4 ] && echo 00000008 || echo 00000004)
 	printf '(machine (source "image:%s.fw") (backend pc) (hostname "%s") (tuning (pc (machine %s))))\n' "$2" "$2" "$1" > "$root/$2.conf"
 	printf '(machine (source "image:%s.fw") (backend pc) (hostname "%scut") (tuning (pc (machine %s) (seed 3) (power_cut 6))))\n' "$2" "$2" "$1" > "$root/$2cut.conf"
 	printf '(machine (source "image:%s.fw") (backend pc) (hostname "%sld") (tuning (pc (machine %s) (boot0 true))))\n' "$2" "$2" "$1" > "$root/$2ld.conf"
@@ -873,7 +928,11 @@ stm32() {
 		tr -d '\r' < "$root/$2cut.out" | grep -aEq '^ecc 800[0-9a-f]{5}$' ||
 			fail "the $1's torn double word was read with no ECC error" "$(cat "$root/$2cut.out")"
 	fi
-	id=$([ "$2" = f1 ] && echo 0420 || echo 0415)
+	case $2 in
+	f1)   id=0420 ;;
+	f103) id=0410 ;;
+	l4)   id=0415 ;;
+	esac
 	{ printf '%s\n' "$loaded" | grep -q "^id $id" && printf '%s\n' "$loaded" | grep -qx 'erase ack' &&
 	  printf '%s\n' "$loaded" | grep -qx "write ('ack', 'ack', 'ack')" && printf '%s\n' "$loaded" | grep -qx 'read True' &&
 	  printf '%s\n' "$loaded" | grep -qx 'over ack ack nack' && printf '%s\n' "$loaded" | grep -qx 'spoilt ack ack nack' &&
@@ -3074,7 +3133,8 @@ for parts in 'arduino-uno) (i2c (device (type sht31))|is of a board with an ESP3
 	'esp32c6) (i2c (device (type sht31)) (device (type sht31) (address "0x45"))|two parts on the I2C bus have one name' \
 	'esp32c6) (i2c (device (type sht31) (bus "i2c1"))|a C3 or C6 has one I2C controller' \
 	'd1-mini) (i2c (device (type sht31) (bus "gpio12-14"))|an ESP8266.s bus is on its pins 4 and 5' \
-	'stm32vldiscovery) (i2c (device (type sht31) (bus "i2c0"))|an STM32F100.s buses are' \
+	'stm32vldiscovery) (i2c (device (type sht31) (bus "i2c0"))|an STM32F1.s buses are' \
+	'stm32vldiscovery) (can "x"|is the CAN controller of an ESP32, C3, C6, S3, Blue Pill' \
 	'esp32) (i2c (device (type sht31) (bus "i2c2"))|an ESP.s buses are' \
 	'b-l475e-iot01a) (i2c (device (type sht31) (bus "i2c0"))|an STM32L475.s buses are' \
 	'b-l475e-iot01a) (spi (device (type as5047p) (bus spi1) (select PA2)) (device (type as5047p) (bus spi2) (select PA2) (name b))|are selected by one pin' \
@@ -3094,7 +3154,7 @@ for parts in 'arduino-uno) (i2c (device (type sht31))|is of a board with an ESP3
 	'arduino-uno) (slow_clock 80|is of an ESP32.s, C3.s, C6.s, S3.s or ESP8266.s slow oscillator' \
 	'esp32c3) (slow_clock 20|50 to 200, a percentage' \
 	'esp32c3) (wifi (ssid "n") (rekey 5)|is how many seconds, a day.s at most' \
-	'arduino-uno) (boot0 true|is of an STM32VLDISCOVERY or B-L475E-IOT01A' \
+	'arduino-uno) (boot0 true|is of an STM32VLDISCOVERY, Blue Pill or B-L475E-IOT01A' \
 	'stm32vldiscovery) (hse 8000000|is a crystal on a B-L475E-IOT01A.s HSE' \
 	'b-l475e-iot01a) (hse 1000000|4000000 to 48000000 Hz' \
 	'pc) (stop (byte 4) (says "x")|is a board.s; a PC.s stop presses its power button' \
@@ -3497,10 +3557,12 @@ fi
 if [ -n "${FLASH_FW:-}" ] && [ -x "$(dirname "${LORA_QEMU:-/none/none}")/qemu-system-aarch64" ]; then
 	mkdir -p "$root/run-lora" && chmod 700 "$root/run-lora"
 	stm32 stm32vldiscovery f1
+	stm32 bluepill f103
 	stm32 b-l475e-iot01a l4
 	timers stm32vldiscovery f1 2
 	timers b-l475e-iot01a l4 0
 	f1_i2c
+	blue_pill
 	l4_bus
 	wakes
 	lowpower standby

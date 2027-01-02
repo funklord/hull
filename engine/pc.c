@@ -388,6 +388,8 @@ static const board boards[] = {
 	{ "arduino-mega",         "qemu-system-avr", "-bios", NULL, 0u, 0u, "w5500" },
 	{ "arduino-mega-2560-v3", "qemu-system-avr", "-bios", NULL, 0u, 0u, "w5500" },
 	{ "stm32vldiscovery",     "qemu-system-arm", "-kernel", NULL, 0u, 0u, NULL },
+	/* An STM32F103C8's, in hull's own build alone. */
+	{ "bluepill",             "qemu-system-arm", "-kernel", NULL, 0u, 0u, NULL },
 	{ "netduino2",            "qemu-system-arm", "-kernel", NULL, 0u, 0u, NULL },
 	{ "netduinoplus2",        "qemu-system-arm", "-kernel", NULL, 0u, 0u, NULL },
 	{ "olimex-stm32-h405",    "qemu-system-arm", "-kernel", NULL, 0u, 0u, NULL },
@@ -764,14 +766,23 @@ static int esp_lora_beside(const char *name, char *out, size_t cap)
  * controller does (hw/arm/stm32_flash.c); any other qemu's is read-only. */
 static int is_stm32_flash(const board *b)
 {
-	return b != NULL && (strcmp(b->name, "stm32vldiscovery") == 0 || strcmp(b->name, "b-l475e-iot01a") == 0);
+	return b != NULL && (strcmp(b->name, "stm32vldiscovery") == 0 || strcmp(b->name, "bluepill") == 0 ||
+	                     strcmp(b->name, "b-l475e-iot01a") == 0);
 }
 
-/* The STM32F100's board, whose I2C1, I2C2, GPIO and AFIO hull's build has
- * (hw/arm/stm32f1_i2c.c), and so its (i2c ...). */
+/* The Blue Pill, an STM32F103C8, which has a CAN controller and which no
+ * qemu but hull's has. */
+static int is_stm32f103(const board *b)
+{
+	return b != NULL && strcmp(b->name, "bluepill") == 0;
+}
+
+/* An STM32F1's board, whose I2C1, I2C2, GPIO, AFIO, EXTI and ADC1 hull's
+ * build has (hw/arm/stm32f1_i2c.c, stm32f1_adc.c), and so its (i2c ...),
+ * `pin` and `adc`. */
 static int is_stm32f1(const board *b)
 {
-	return b != NULL && strcmp(b->name, "stm32vldiscovery") == 0;
+	return is_stm32f103(b) || (b != NULL && strcmp(b->name, "stm32vldiscovery") == 0);
 }
 
 /* The STM32L475's, whose SPI, I2C and DMA hull's build has
@@ -823,11 +834,11 @@ static int takes_enc28j60(const board *b)
 
 static int has_i2s(const board *b);
 
-/* The boards with a CAN controller here: an ESP's own, an STM32L475's, and an
- * MCP2515 wired to an Uno as an ENC28J60 is. */
+/* The boards with a CAN controller here: an ESP's own, an STM32F103's or
+ * L475's, and an MCP2515 wired to an Uno as an ENC28J60 is. */
 static int has_can(const board *b)
 {
-	return has_i2s(b) || is_stm32l4(b) || takes_enc28j60(b);
+	return has_i2s(b) || is_stm32l4(b) || is_stm32f103(b) || takes_enc28j60(b);
 }
 
 /* Whether an arm64 PC's variable store, a pflash, is to be cut or damaged,
@@ -1344,6 +1355,11 @@ static int prepare_state(hull_machine *m)
 		         "the hull-esp-qemu package, or `make esp-qemu-lora install-esp-qemu` in hull's source\n");
 		return -1;
 	}
+	if (is_stm32f103(b) && esp_own_emulator(b, from, sizeof from) != 0) {
+		snprintf(m->why, sizeof m->why, "a Blue Pill, an STM32F103C8, is in hull's own build of qemu alone: "
+		         "the hull-esp-qemu package, or `make esp-qemu-lora install-esp-qemu` in hull's source\n");
+		return -1;
+	}
 	if (is_esp8266(b) && esp_lora_emulator(from, sizeof from) != 0) {
 		snprintf(m->why, sizeof m->why, "an ESP8266 is in hull's own build of Espressif's qemu alone: "
 		         "the hull-esp-qemu package, or `make esp-qemu-lora install-esp-qemu` in hull's source\n");
@@ -1410,6 +1426,8 @@ static int prepare_state(hull_machine *m)
 			return -1;
 		return has_efuse_file(b) ? esp_efuse(m, b) : 0;
 	}
+	if (b != NULL && !m->audio_wanted)
+		return 0;
 	if (m->state != NULL && m->direct && mkdir(m->state, 0700) != 0 && errno != EEXIST) {
 		snprintf(m->why, sizeof m->why, "%s: %s\n", m->state, strerror(errno));
 		return -1;
@@ -2462,8 +2480,8 @@ static const char *read_i2c(hull_machine *m, const hull_sexpr_doc *doc, const hu
 	if (!hull_access_find(doc, pc, "i2c", &entry))
 		return NULL;
 	if (!esp_wifi_chip(b) && !is_stm32f1(b) && !is_stm32l4(b))
-		return "(i2c ...) is of a board with an ESP32, C3, C6, S3, ESP8266, STM32F100 (stm32vldiscovery) or "
-		       "STM32L475 (b-l475e-iot01a)";
+		return "(i2c ...) is of a board with an ESP32, C3, C6, S3, ESP8266, STM32F1 (stm32vldiscovery, "
+		       "bluepill) or STM32L475 (b-l475e-iot01a)";
 	hull_sexpr_child(doc, &entry, &item);
 	while (hull_sexpr_next(doc, &item, &item)) {
 		char       *type = hull_access_value(doc, &item, "type");
@@ -2488,13 +2506,13 @@ static const char *read_i2c(hull_machine *m, const hull_sexpr_doc *doc, const hu
 			snprintf(part->name, sizeof part->name, "%s", called);
 			snprintf(part->address, sizeof part->address, "%s", address != NULL ? address : part->kind->address);
 			snprintf(part->bus, sizeof part->bus, "%s", bus != NULL ? bus : is_stm32f1(b) || is_stm32l4(b) ? "i2c1" : "i2c0");
-			/* What the chip has: an STM32F100 I2C1 and I2C2, named as ST
+			/* What the chip has: an STM32F1 I2C1 and I2C2, named as ST
 			 * numbers them, an ESP8266 a bus on its pins 4 and 5 alone, a
 			 * C3 or C6 one controller, and any of the rest two buses on
 			 * pins besides. */
 			if (is_stm32f1(b)) {
 				if (strcmp(part->bus, "i2c1") != 0 && strcmp(part->bus, "i2c2") != 0)
-					wrong = "an STM32F100's buses are (bus \"i2c1\"), on PB6/PB7 or PB8/PB9 remapped, "
+					wrong = "an STM32F1's buses are (bus \"i2c1\"), on PB6/PB7 or PB8/PB9 remapped, "
 					        "and (bus \"i2c2\"), on PB10/PB11";
 			} else if (is_stm32l4(b)) {
 				if (strncmp(part->bus, "i2c", 3u) != 0 && strncmp(part->bus, "gpio", 4u) != 0)
@@ -3186,8 +3204,8 @@ static const char *read_plan(hull_machine *m, const hull_sexpr_doc *doc,
 		if (m->dtb != NULL && !is_mt7628(b))
 			return "(dtb ...) is a Linux's device tree on a LinkIt Smart 7688";
 		if (m->flash_faults[0] != '\0' && (!flash_cuts(b) || is_arduino(b)) && !m->arm64)
-			return "(flash ...) is of an ESP32's, C3's, C6's, S3's or ESP8266's flash, an STM32VLDISCOVERY's or "
-			       "B-L475E-IOT01A's own, or an arm64 PC's variables'";
+			return "(flash ...) is of an ESP32's, C3's, C6's, S3's or ESP8266's flash, an STM32VLDISCOVERY's, "
+			       "Blue Pill's or B-L475E-IOT01A's own, or an arm64 PC's variables'";
 		if (m->nand && (b == NULL || b->chip == NULL || strcmp(b->chip, "esp32") != 0))
 			return "(nand ...) is a W25N01GV on an ESP32's SPI2, and this board is no ESP32";
 		if (m->supply[0] != '\0' && !esp_wifi_chip(b))
@@ -3197,7 +3215,7 @@ static const char *read_plan(hull_machine *m, const hull_sexpr_doc *doc,
 		if (m->efuse != NULL && (!esp_wifi_chip(b) || is_esp8266(b)))
 			return "(efuse FILE) is what an ESP32, C3, C6 or S3 has burned";
 		if (m->boot0 && !is_stm32_flash(b))
-			return "(boot0 true) is of an STM32VLDISCOVERY or B-L475E-IOT01A, whose serial loader hull has";
+			return "(boot0 true) is of an STM32VLDISCOVERY, Blue Pill or B-L475E-IOT01A, whose serial loader hull has";
 		if (m->errata >= 0 && (m->nic == NULL || strcmp(m->nic, "enc28j60") != 0))
 			return "(errata true|false) is of a chip whose errata hull has: an Arduino's (nic enc28j60)";
 		if (m->hse != 0 && (b == NULL || strcmp(b->name, "b-l475e-iot01a") != 0))
@@ -3210,7 +3228,7 @@ static const char *read_plan(hull_machine *m, const hull_sexpr_doc *doc,
 			return "(stop ...) is a board's; a PC's stop presses its power button";
 		if (m->power_cut > 0 && !flash_cuts(b) && !m->arm64)
 			return "(power_cut N) is of an ESP32's, C3's, C6's, S3's or ESP8266's flash, an STM32VLDISCOVERY's, "
-			       "B-L475E-IOT01A's or Arduino's own, an arm64 PC's variables', and a NAND's in (media ...)";
+			       "Blue Pill's, B-L475E-IOT01A's or Arduino's own, an arm64 PC's variables', and a NAND's in (media ...)";
 		if (m->icount >= 0 && (b == NULL || strcmp(b->emulator, "ucsim_51") == 0))
 			return "(icount N) is the clock of a board on qemu";
 	}
@@ -3252,7 +3270,7 @@ static const char *read_plan(hull_machine *m, const hull_sexpr_doc *doc,
 	/* A CAN controller's bus: the chips', wherever the firmware routes its
 	 * two pins, or an MCP2515's; the transceiver is not modelled. */
 	if ((m->can[0] != NULL || m->can[1] != NULL) && !has_can(board_named(m->machine_type)))
-		return "(can NAME) is the CAN controller of an ESP32, C3, C6, S3 or B-L475E-IOT01A, or an MCP2515 "
+		return "(can NAME) is the CAN controller of an ESP32, C3, C6, S3, Blue Pill or B-L475E-IOT01A, or an MCP2515 "
 		       "on an Uno's or a Duemilanove's SPI";
 	if (m->can_crystal != 0 && (m->can[0] == NULL || !is_arduino(board_named(m->machine_type))))
 		return "(can_crystal HZ) is of an MCP2515, an Arduino's (can NAME)";
@@ -3726,7 +3744,7 @@ static void exec_board(const hull_machine *m, const board *b)
 			argv[n++] = crystal;
 		} else {
 			snprintf(where[i], sizeof where[i], "driver=%s%s%s,property=canbus,value=can%u",
-			         is_stm32l4(b) ? "stm32-bxcan" : b->chip, is_stm32l4(b) ? "" : ".twai",
+			         is_stm32_flash(b) ? "stm32-bxcan" : b->chip, is_stm32_flash(b) ? "" : ".twai",
 			         i == 1u ? "1" : "", i);
 		}
 		argv[n++] = is_arduino(b) ? "-machine" : "-global";
@@ -6976,7 +6994,7 @@ static hull_status i2c_command(hull_machine *m, int spi, char *const *words, cha
 		count += m->i2c[i].spi == spi;
 	if (spi && m->panel.kind[0] != '\0') {
 		if (words[0] == NULL) {
-			snprintf(said, cap, "%s %s %s\n", m->panel.name, m->panel.kind, m->panel.select);
+			snprintf(said + at, cap - at, "%s %s %s\n", m->panel.name, m->panel.kind, m->panel.select);
 			return HULL_OK;
 		}
 		if (strcmp(words[0], m->panel.name) == 0 && words[1] == NULL)
@@ -7213,26 +7231,30 @@ static hull_status drive_adc(hull_machine *m, char *const *words, hull_error *er
 		         "\"/machine/soc\",\"property\":\"adc\",\"value\":\"%lu\"}}\n", value);
 		return (wrong = qmp(m, command)) == NULL ? HULL_OK : fail(error, HULL_ERR_RUNTIME, wrong);
 	}
-	/* A B-L475E-IOT01A's ADC1, inputs 0 to 18 (hw/arm/stm32l4_io.c). */
-	if (b != NULL && strcmp(b->name, "b-l475e-iot01a") == 0) {
+	/* An STM32's ADC1: a B-L475E-IOT01A's inputs 0 to 18
+	 * (hw/arm/stm32l4_io.c), an F1's 0 to 17 (stm32f1_adc.c). */
+	if (is_stm32_flash(b)) {
 		unsigned long channel = input != NULL ? strtoul(input, &stop, 10) : 99u;
 
-		if (input == NULL || stop == input || *stop != '\0' || channel > 18u || level == NULL ||
+		if (input == NULL || stop == input || *stop != '\0' || channel > (is_stm32f1(b) ? 17u : 18u) || level == NULL ||
 		    (value = strtoul(level, &stop, 10)) > 4095u || stop == level || *stop != '\0' || words[2] != NULL)
-			return fail(error, HULL_ERR_RUNTIME, "`adc N LEVEL`: an STM32L4's ADC1 input N, 0 to 18 (IN1 "
+			return fail(error, HULL_ERR_RUNTIME, is_stm32f1(b) ?
+			            "`adc N LEVEL`: an STM32F1's ADC1 input N, 0 to 17 (0 is PA0, 16 the thermometer, 17 "
+			            "VREFINT), and what it converts to at 12 bits, 0 to 4095" :
+			            "`adc N LEVEL`: an STM32L4's ADC1 input N, 0 to 18 (IN1 "
 			            "is PC0), and what it converts to at 12 bits, 0 to 4095");
 		snprintf(command, sizeof command, "{\"execute\":\"qom-set\",\"arguments\":{\"path\":"
 		         "\"/machine/soc\",\"property\":\"adc\",\"value\":\"%lu=%lu\"}}\n", channel, value);
 		if ((wrong = qmp(m, command)) != NULL)
 			return fail(error, HULL_ERR_RUNTIME, strstr(wrong, "adc") != NULL && strstr(wrong, "N=LEVEL") == NULL ?
-			            "an STM32L4's ADC is in hull's newer build of qemu alone: "
+			            "an STM32's ADC is in hull's newer build of qemu alone: "
 			            "`make esp-qemu-lora install-esp-qemu` in hull's source" : wrong);
 		return HULL_OK;
 	}
 	if (!is_esp(b) || (strcmp(b->chip, "esp32") != 0 && strcmp(b->chip, "esp32c3") != 0 &&
 	                   strcmp(b->chip, "esp32c6") != 0 && strcmp(b->chip, "esp32s3") != 0))
 		return fail(error, HULL_ERR_UNSUPPORTED, "`adc` is an ESP32's, C3's, C6's or S3's, an ESP8266's, or a "
-		            "B-L475E-IOT01A's");
+		            "STM32VLDISCOVERY's, Blue Pill's or B-L475E-IOT01A's");
 	/* `adc offset U STEPS` and `adc noise U STEPS`: SAR U's error (1 or 2;
 	 * a C6 has ADC1 alone) on a C3, C6 or S3, which ESP-IDF's
 	 * self-calibration searches for: an offset one for every attenuation
@@ -7622,8 +7644,8 @@ static hull_status can_wire(hull_machine *m, char **words, char *said, size_t ca
 	const char   *wrong;
 
 	if (!has_can(b) || (strcmp(words[0], "can2") == 0 && (b->chip == NULL || strcmp(b->chip, "esp32c6") != 0)))
-		return fail(error, HULL_ERR_UNSUPPORTED, "`can` is the CAN controller of an ESP32, C3, C6, S3 or "
-		            "B-L475E-IOT01A, or an Arduino's MCP2515, and `can2` a C6's second");
+		return fail(error, HULL_ERR_UNSUPPORTED, "`can` is the CAN controller of an ESP32, C3, C6, S3, "
+		            "Blue Pill or B-L475E-IOT01A, or an Arduino's MCP2515, and `can2` a C6's second");
 	if (is_arduino(b) && m->can[0] == NULL)
 		return fail(error, HULL_ERR_UNSUPPORTED, "the board has no MCP2515: (tuning (pc (can NAME))) gives it one");
 	if (has_i2s(b))
@@ -7758,12 +7780,12 @@ static hull_status drive_pin(hull_machine *m, const char *pin, const char *level
 		         (unsigned)(strtoull(said, NULL, 10) >> number & 1u));
 		return HULL_OK;
 	}
-	/* A B-L475E-IOT01A's pins by port and number, PA0 to PH15, through
-	 * hull's build (hw/arm/stm32l4_io.c); `pin PXN` alone says what its
+	/* An STM32's pins by port and number, a B-L475E-IOT01A's PA0 to PH15
+	 * (hw/arm/stm32l4_io.c) and an F1's to PE15 (hw/arm/stm32f1_i2c.c); `pin PXN` alone says what its
 	 * IDR reads, and in Standby and Shutdown `z` where nothing holds it,
 	 * neither a pull of the PWR's nor anything outside: the last level
 	 * there would pass for an output still held. */
-	if (b != NULL && strcmp(b->name, "b-l475e-iot01a") == 0) {
+	if (is_stm32_flash(b)) {
 		char         said[160];
 		unsigned     port = pin != NULL && strlen(pin) >= 3u ? (unsigned)(toupper((unsigned char)pin[1]) - 'A') : 99u;
 		unsigned long bit = pin != NULL && strlen(pin) >= 3u ? strtoul(pin + 2, &end, 10) : 99u;
@@ -7771,10 +7793,14 @@ static hull_status drive_pin(hull_machine *m, const char *pin, const char *level
 		const char  *floats;
 		int          good;
 
-		if (pin == NULL || (pin[0] != 'P' && pin[0] != 'p') || port > 7u || end == pin + 2 || *end != '\0' ||
+		if (pin == NULL || (pin[0] != 'P' && pin[0] != 'p') || port > (is_stm32f1(b) ? 4u : 7u) ||
+		    end == pin + 2 || *end != '\0' ||
 		    bit > 15u ||
 		    (level != NULL && strcmp(level, "0") != 0 && strcmp(level, "1") != 0 && strcmp(level, "off") != 0))
-			return fail(error, HULL_ERR_RUNTIME, "`pin PXN 0`, `pin PXN 1`, or `pin PXN off` for nothing "
+			return fail(error, HULL_ERR_RUNTIME, is_stm32f1(b) ?
+			            "`pin PXN 0`, `pin PXN 1`, or `pin PXN off` for nothing driving it, and `pin PXN` for "
+			            "what it reads; X a port A to E, N 0 to 15" :
+			            "`pin PXN 0`, `pin PXN 1`, or `pin PXN off` for nothing "
 			            "driving it, and `pin PXN` for what it reads, z in Standby where nothing "
 			            "holds it; X a port A to H, N 0 to 15: PC13 "
 			            "is the blue button");
@@ -7785,9 +7811,9 @@ static hull_status drive_pin(hull_machine *m, const char *pin, const char *level
 			if ((wrong = qmp(m, command)) != NULL)
 				return fail(error, HULL_ERR_RUNTIME, strstr(wrong, "drive") != NULL &&
 				            strstr(wrong, "PXN") == NULL && strstr(wrong, "push-pull") == NULL ?
-				            "an STM32L4's pins are driven on hull's newer build of qemu alone: "
+				            "an STM32's pins are driven on hull's newer build of qemu alone: "
 				            "`make esp-qemu-lora install-esp-qemu` in hull's source" : wrong);
-			snprintf(said, sizeof said, "a B-L475E-IOT01A's P%c%lu %s by `pin`", 'A' + port, bit,
+			snprintf(said, sizeof said, "a %s's P%c%lu %s by `pin`", b->name, 'A' + port, bit,
 			         strcmp(level, "off") == 0 ? "let go" : strcmp(level, "1") == 0 ? "driven high" : "driven low");
 			host->log(m->core, 6, said);
 			return HULL_OK;
@@ -7802,7 +7828,7 @@ static hull_status drive_pin(hull_machine *m, const char *pin, const char *level
 		pthread_mutex_unlock(&m->monitor_lock);
 		snprintf(command, sizeof command, "%c=", 'A' + port);
 		if (!good || (at = strstr(said, command)) == NULL)
-			return fail(error, HULL_ERR_RUNTIME, "an STM32L4's pins are read on hull's newer build of qemu "
+			return fail(error, HULL_ERR_RUNTIME, "an STM32's pins are read on hull's newer build of qemu "
 			            "alone: `make esp-qemu-lora install-esp-qemu` in hull's source");
 		if ((floats = strchr(said, '|')) != NULL && (floats = strstr(floats, command)) != NULL &&
 		    (strtoul(floats + 2, NULL, 16) >> bit & 1u) != 0u)
@@ -7816,7 +7842,7 @@ static hull_status drive_pin(hull_machine *m, const char *pin, const char *level
 	                   strcmp(b->chip, "esp32c6") != 0 && strcmp(b->chip, "esp32s3") != 0 &&
 	                   strcmp(b->chip, "esp8266") != 0))
 		return fail(error, HULL_ERR_UNSUPPORTED, "`pin` is an ESP32's, C3's, C6's or S3's, an ESP8266's, "
-		            "a B-L475E-IOT01A's or an MT7628's");
+		            "an STM32's or an MT7628's");
 	last = strcmp(b->chip, "esp32s3") == 0 ? 48u : strcmp(b->chip, "esp32") == 0 ? 39u : 31u;
 	if (pin != NULL && level == NULL && end != pin && *end == '\0' && number <= last && !is_esp8266(b))
 		return read_esp_pin(m, b, number, told, cap, error);
@@ -8028,7 +8054,7 @@ static hull_status pc_exec(hull_core *core, hull_machine *m, hull_buf spec, hull
 		hull_status  done = HULL_OK;
 
 		if (!is_stm32_flash(board_named(m->machine_type)))
-			done = fail(error, HULL_ERR_UNSUPPORTED, "`boot0` is of an STM32VLDISCOVERY or B-L475E-IOT01A");
+			done = fail(error, HULL_ERR_UNSUPPORTED, "`boot0` is of an STM32VLDISCOVERY, Blue Pill or B-L475E-IOT01A");
 		else if ((!on && (words[1] == NULL || strcmp(words[1], "off") != 0)) || words[2] != NULL)
 			done = fail(error, HULL_ERR_RUNTIME, "`boot0 on` or `boot0 off`: where the chip starts, reset now");
 		else if ((wrong = qmp(m, on ? "{\"execute\":\"qom-set\",\"arguments\":{\"path\":\"/machine\","
@@ -8054,7 +8080,7 @@ static hull_status pc_exec(hull_core *core, hull_machine *m, hull_buf spec, hull
 		         "\"/machine\",\"property\":\"flash-cut\",\"value\":%ld}}\n", number);
 		if (!flash_cuts(board_named(m->machine_type)) && !arm_pflash_faults(m))
 			done = fail(error, HULL_ERR_UNSUPPORTED, "`power_cut N` is of the flash of an ESP32, C3, C6, S3 or "
-			            "ESP8266, an STM32VLDISCOVERY, B-L475E-IOT01A or Arduino, or an arm64 PC given (tuning (pc (seed N)))");
+			            "ESP8266, an STM32VLDISCOVERY, Blue Pill, B-L475E-IOT01A or Arduino, or an arm64 PC given (tuning (pc (seed N)))");
 		else if (words[1] == NULL || end == words[1] || *end != '\0' || number < 1 || number > 1000000000L ||
 		         words[2] != NULL)
 			done = fail(error, HULL_ERR_RUNTIME, "`power_cut N`: the power goes in the Nth program or erase of "
@@ -8706,7 +8732,7 @@ static hull_cap_entry entries[] = {
 	  "its delays and watchdogs hold on a loaded host", NULL },
 	{ "pc.i2c",         HULL_SUP_EMULATED,
 	  "sensors, a clock, an EEPROM and a display on the board's first I2C controller, or an ESP8266's pins 4 "
-	  "(data) and 5 (clock), or an STM32F100's I2C1 and I2C2 or an "
+	  "(data) and 5 (clock), or an STM32F1's I2C1 and I2C2 or an "
 	  "STM32L475's I2C1 to I2C3, by their datasheets' registers; their readings are set by `hull exec ID -- i2c`, "
 	  "and the EEPROM begins erased each run", NULL },
 	{ "pc.spi",         HULL_SUP_EMULATED,
@@ -8754,7 +8780,7 @@ static hull_cap_entry entries[] = {
 	  "a WAV file, 16-bit PCM, mono in the I2S's left slot or stereo in both, at the top of the slot in "
 	  "Philips framing, from its beginning at each start of the receiver and played round", NULL },
 	{ "pc.can.path", HULL_SUP_EMULATED,
-	  "the CAN controller of an ESP32, C3, C6, S3 or STM32L475, or an MCP2515 on an Arduino Uno's SPI, select on "
+	  "the CAN controller of an ESP32, C3, C6, S3, STM32F103 or STM32L475, or an MCP2515 on an Arduino Uno's SPI, select on "
 	  "pin 10, INT on 2, its crystal (can_crystal HZ) or 16 MHz, on the named bus of the core's, with every other on it and "
 	  "`hull can NAME`: each frame takes its bits' time by the controller's own timing and wants an "
 	  "acknowledgement, the error counts, error passive and bus-off as the controller has them, and errors "
@@ -8795,6 +8821,7 @@ static hull_cap_entry entries[] = {
 	{ "pc.machine.arduino-mega", HULL_SUP_NATIVE, BOARD_NOTE, NULL },
 	{ "pc.machine.arduino-mega-2560-v3", HULL_SUP_NATIVE, BOARD_NOTE, NULL },
 	{ "pc.machine.stm32vldiscovery", HULL_SUP_NATIVE, BOARD_NOTE, NULL },
+	{ "pc.machine.bluepill", HULL_SUP_NATIVE, BOARD_NOTE, NULL },
 	{ "pc.machine.netduino2", HULL_SUP_NATIVE, BOARD_NOTE, NULL },
 	{ "pc.machine.netduinoplus2", HULL_SUP_NATIVE, BOARD_NOTE, NULL },
 	{ "pc.machine.olimex-stm32-h405", HULL_SUP_NATIVE, BOARD_NOTE, NULL },

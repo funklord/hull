@@ -1,6 +1,6 @@
 /*
- * flash_stm32.c -- the internal flash of an STM32F100 (STM32VLDISCOVERY) and,
- * with -DL4, of an STM32L475 (B-L475E-IOT01A) worked by its registers, under
+ * flash_stm32.c -- the internal flash of an STM32F100 (STM32VLDISCOVERY),
+ * with -DF103 of an STM32F103C8 (Blue Pill), and with -DL4 of an STM32L475 (B-L475E-IOT01A) worked by its registers, under
  * a pc machine of hull's (test/board_test.sh). On USART1, a line each:
  *   boot N          how many marks the last page holds, one a start
  *   locked WORD     what a program with the controller locked left
@@ -40,7 +40,11 @@
 #define AR     REG(FPEC + 0x14u)
 #define BSY    (1u << 0)
 #define ERRORS 0x14u
+#ifdef F103
+#define SIZE   0x10000u
+#else
 #define SIZE   0x20000u
+#endif
 #define PAGE   1024u
 #define UNIT   2u
 #endif

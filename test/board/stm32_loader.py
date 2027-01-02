@@ -1,5 +1,5 @@
 """stm32_loader.py -- an STM32's serial boot loader asked by AN3155, under hull
-(test/board_test.sh). Usage: stm32_loader.py HULL ID FIRMWARE f1|l4. Asks what it is, erases and
+(test/board_test.sh). Usage: stm32_loader.py HULL ID FIRMWARE f1|f103|l4. Asks what it is, erases and
 writes FIRMWARE at 0x08000000, reads it back, is refused a write over it and
 one with a wrong checksum, and starts it; a line each, and then what the
 firmware, flash_stm32.c, says until its line `zero`, or 20 s. Every wait ends."""
@@ -14,7 +14,7 @@ console = subprocess.Popen([sys.argv[1], "exec", sys.argv[2], "--", "console"], 
                            stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
 to, of = console.stdin.fileno(), console.stdout.fileno()
 image = open(sys.argv[3], "rb").read()
-f1 = sys.argv[4] == "f1"
+f1 = sys.argv[4] != "l4"
 image += b"\xff" * (-len(image) % 8)
 heard = b""
 
@@ -87,7 +87,7 @@ for i in range(0, len(image), 256):
 	back += get(n)
 print("read", back == image)
 print("over", *write(0x08000000, b"\x55" * 8))
-print("spoilt", *write(0x08010000, b"\x55" * 8, 1))
+print("spoilt", *write(0x0800f000, b"\x55" * 8, 1))
 print("outside", command(0x11), at(0x30000000))
 print("go", command(0x21), at(0x08000000), flush=True)
 end = time.monotonic() + 20
