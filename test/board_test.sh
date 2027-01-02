@@ -62,6 +62,78 @@ sends_pulses() {
 		cases=$((cases + 1))
 		printf '%s\n' "$sent" | grep -qx 'dac right' || fail "$4's DAC is not read at the level it was given" "$sent"
 	fi
+	answers_i2c "$1" "$2" registers "$4"
+}
+
+# An ESP as a device on another's I2C bus, by mp_target.py: machine, chip, whose
+# driver (registers, or ESP-IDF's in MicroPython's I2CTarget), what to call it.
+answers_i2c() {
+	sent=$(XDG_RUNTIME_DIR=$root/run-lora timeout 150 python3 -I "$(cd "$(dirname "$0")" && pwd)/board/mp_target.py" "$hull" "$1" "$root/$1.out" "$2" 2>&1)
+	cases=$((cases + 3))
+	{ printf '%s\n' "$sent" | grep -qx "by $3 target ready" && printf '%s\n' "$sent" | grep -Eqx 'read  ?636465'; } ||
+		fail "$4 is not read by a master, by $3" "$sent"
+	printf '%s\n' "$sent" | grep -qx "memory b'aU\\\\xaadefgh'" || fail "$4 does not take what a master writes, by $3" "$sent"
+	printf '%s\n' "$sent" | grep -q '^elsewhere hull: no device answers' || fail "$4 answers at an address not its own" "$sent"
+	[ "$2" = esp32 ] && return 0
+	cases=$((cases + 1))
+	printf '%s\n' "$sent" | grep -qx 'again 666768' || fail "$4 does not hold the clock until it has what a start again reads" "$sent"
+}
+
+# of_today MACHINE CHIP IMAGE SHA256 PAD: MicroPython 1.30, ESP-IDF 5.5.6, on a
+# board with no network. hull failed it in four ways: a C6's reads of the flash
+# came a byte late, 28 address bits and half the mode byte in the dummy cycles,
+# so that it found its filesystem corrupt; an ESP32 and a C3 read their clock
+# gates back as off, over which a UART would not tell its rate; and with no
+# network they had no radio, so that turning WiFi on hung a C3 and threw an
+# ESP32, where a C6 and an S3 found nobody.
+of_today() {
+	now=${BUILD_DIR:?}/test/board-data/$3-20261231-v1.30.0.bin
+	name=now$2
+	[ -f "$now" ] || curl -fsS -m 200 -o "$now.part" \
+		"https://micropython.org/resources/firmware/$3-20261231-v1.30.0.bin" &&
+		mv "$now.part" "$now" 2> /dev/null
+	if ! printf '%s  %s\n' "$4" "$now" | sha256sum -c --quiet > /dev/null 2>&1; then
+		printf 'board: no MicroPython 1.30 tried on an %s: not fetched\n' "$2"
+		return 0
+	fi
+	python3 -I -c '
+import sys
+d = b"\xff" * int(sys.argv[3]) + open(sys.argv[1], "rb").read()
+open(sys.argv[2], "wb").write(d + b"\xff" * (4 * 1024 * 1024 - len(d)))' "$now" "$root/$name.fw" "$5"
+	printf '(machine (backend pc) (hostname "%s") (source "image:./%s.fw") (tuning (pc (machine %s) (icount 3))))\n' \
+		"$name" "$name" "$1" > "$root/$name.conf"
+	(cd "$root" && XDG_RUNTIME_DIR=$root/run-lora HULL_ESP_LORA_QEMU=$LORA_QEMU \
+		exec timeout -k 2 400 "$hull" run -f "$root/$name.conf" > "$root/$name.out" 2>&1) &
+	runner=$!
+	tries=0
+	until grep -aq 'MicroPython v\|corrupted' "$root/$name.out" 2> /dev/null || [ "$tries" -ge 120 ]; do
+		tries=$((tries + 1))
+		sleep 0.5
+	done
+	cases=$((cases + 1))
+	if grep -aq 'MicroPython v' "$root/$name.out"; then
+		sleep 1
+		cases=$((cases + 2))
+		today=$(XDG_RUNTIME_DIR=$root/run-lora timeout 60 python3 -I "$(cd "$(dirname "$0")" && pwd)/board/say.py" "$hull" "$name" "$root/$name.out" 40 \
+			"from machine import UART; print('uart', UART(1, 9600, tx=4, rx=5))" '^uart UART\(1, baudrate=96' 2>&1)
+		case $today in uart*) ;; *) false ;; esac || fail "a UART of an $2 does not tell its rate to MicroPython 1.30" "$(tail -n 8 "$root/$name.out")"
+		today=$(XDG_RUNTIME_DIR=$root/run-lora timeout 120 python3 -I "$(cd "$(dirname "$0")" && pwd)/board/say.py" "$hull" "$name" "$root/$name.out" 90 \
+			"import network; w = network.WLAN(network.STA_IF); w.active(True); print('scan', w.scan())" '^scan \[\]' 2>&1)
+		[ "$today" = 'scan []' ] || fail "an $2 with no network does not turn its WiFi on and find nobody" "$(tail -n 8 "$root/$name.out")"
+		[ "$2" = esp32 ] || answers_i2c "$name" "$2" ESP-IDF "an $2 of MicroPython 1.30"
+		if [ "$2" != esp32c3 ]; then
+			today=$(XDG_RUNTIME_DIR=$root/run-lora timeout 200 python3 -I "$(cd "$(dirname "$0")" && pwd)/board/mp_count.py" "$hull" "$name" "$root/$name.out" 2>&1)
+			cases=$((cases + 1))
+			[ "$today" = 'encoder 0 12 8
+signal 7 4 4
+limit (5, [2, 16, 2, 16])
+pwm right' ] || fail "an $2's pulse counter does not count as it should" "$today"
+		fi
+	else
+		fail "MicroPython 1.30 does not start on an $2" "$(tail -n 5 "$root/$name.out")"
+	fi
+	XDG_RUNTIME_DIR=$root/run-lora timeout 30 "$hull" stop "$name" > /dev/null 2>&1
+	wait "$runner"
 }
 
 # A chip's I2S by mp_sound.py, and what else it tells of itself: machine, chip,
@@ -840,14 +912,15 @@ let go again: control 00000002 runs, starts 00000003' ] ||
 $(tail -3 "$root/core1s3.out")"
 }
 
-# usb_device MACHINE FIRMWARE NAME [LINE]: a DWC2 USB device, an STM32L475's
-# OTG_FS or an ESP32-S3's USB OTG (test/board/usb_dwc2.c), enumerated by
+# usb_device MACHINE FIRMWARE NAME LINE...: a USB device, a DWC2 core's, an
+# STM32L475's OTG_FS or an ESP32-S3's USB OTG (test/board/usb_dwc2.c), or an
+# STM32F103's (test/board/usb_f1.c), enumerated by
 # the scripted host of (usb host), a line each by `hull exec ID -- usb`:
 # its device descriptor, SET_ADDRESS from the status stage on, the
 # configuration, a bulk packet said back in capitals with its data toggles,
 # a STALL, a wrong address unanswered, VBUS lost and found, a reset, suspend
 # with the PHY clock stopped by the firmware, resume and a request after it;
-# and LINE, one more its firmware must say.
+# and each LINE, more its firmware must say.
 usb_device() {
 	cp "$2" "$root/$3.fw"
 	printf '(machine (source "image:./%s.fw") (backend pc) (hostname "%s") (tuning (pc (machine %s) (icount 3) (usb host))))\n' \
@@ -920,8 +993,10 @@ LINES
 		fail "the $1's USB device was not enumerated by its scripted host" "$said
 $out"
 	cases=$((cases + 1))
-	for line in ready reset 'address 05' 'configured 01' 'echo 05' 'session 00' 'session 01' suspend resume ${4:+"$4"}; do
-		printf '%s\n' "$out" | grep -q "^$line\$" || { fail "the $1's USB device: no \`$line' from its firmware" "$out"; break; }
+	board=$1
+	shift 3
+	for line in ready reset 'address 05' 'configured 01' 'echo 05' suspend resume "$@"; do
+		printf '%s\n' "$out" | grep -q "^$line\$" || { fail "the $board's USB device: no \`$line' from its firmware" "$out"; break; }
 	done
 }
 
@@ -1848,12 +1923,12 @@ if [ -n "${LORA_FW:-}" ] && [ -n "${LORA_QEMU:-}" ] && [ -n "${esp:-}" ] && [ -L
 	printf '%s\n' "$out" | grep -q "a CC1101 is on an ESP32's VSPI" ||
 		fail "a CC1101 on a Heltec was not refused" "$out"
 	# So is Bluetooth on a chip whose controller is not emulated.
-	printf '(machine (backend pc) (source "image:./ka.fw") (bluetooth (air "x")) (tuning (pc (machine esp32-devkitc))))\n' \
+	printf '(machine (backend pc) (source "image:./ka.fw") (bluetooth (air "x")) (tuning (pc (machine esp32c6))))\n' \
 		> "$root/blewrong.conf"
 	cases=$((cases + 1))
 	out=$(cd "$root" && XDG_RUNTIME_DIR=$root/run-lora timeout 30 "$hull" run -f "$root/blewrong.conf" 2>&1)
-	printf '%s\n' "$out" | grep -q "Bluetooth LE of an ESP32-C3 or S3" ||
-		fail "Bluetooth on an ESP32 was not refused" "$out"
+	printf '%s\n' "$out" | grep -q "Bluetooth LE of an ESP32, C3 or S3" ||
+		fail "Bluetooth on a C6 was not refused" "$out"
 	printf '(machine (backend pc) (source "image:./la.fw") (tuning (pc (machine heltec-wifi-lora-32) (lora "field"))))\n' \
 		> "$root/noqemu.conf"
 	cases=$((cases + 1))
@@ -1861,7 +1936,7 @@ if [ -n "${LORA_FW:-}" ] && [ -n "${LORA_QEMU:-}" ] && [ -n "${esp:-}" ] && [ -L
 	printf '%s\n' "$out" | grep -q 'make esp-qemu-lora' ||
 		fail "a radio with no qemu built for it was not refused naming the build" "$out"
 	# An S3's USB OTG, the same DWC2 core, by its PHY, matrix and wrap.
-	usb_device esp32-s3-devkitc-1 "$LORA_FW/usb-s3.flash" usbs3 'irq 01'
+	usb_device esp32-s3-devkitc-1 "$LORA_FW/usb-s3.flash" usbs3 'session 00' 'session 01' 'irq 01'
 	# Its second core, held from the start until the first lets it go by
 	# SYSTEM's CORE_1_CONTROL_0, and starting at its vector each time.
 	core1_device "$LORA_FW/core1-s3.flash"
@@ -2789,6 +2864,14 @@ open(sys.argv[2], "wb").write(d + b"\xff" * (4 * 1024 * 1024 - len(d)))' "$c6" "
 		sar=$(XDG_RUNTIME_DIR=$root/run-lora timeout 250 python3 -I "$(cd "$(dirname "$0")" && pwd)/board/mp_sar.py" "$hull" c6mp c6 2>&1)
 		XDG_RUNTIME_DIR=$root/run-lora timeout 30 "$hull" stop c6mp > /dev/null 2>&1
 		wait "$runner"
+		of_today esp32-devkitc esp32 ESP32_GENERIC \
+			2dbfed98d7895a896ff414814df8383fc8fc1754fa455f45d4d8f333cb161000 4096
+		of_today esp32-c3-devkitm-1 esp32c3 ESP32_GENERIC_C3 \
+			2970f02578c50e232845329b60ceb1b8266eed88f7a7a798d9ec1c30de9674f8 0
+		of_today esp32-c6-devkitc-1 esp32c6 ESP32_GENERIC_C6 \
+			f6aff3321bc1cbb8d34f12a588e8b14370063896476b6ca14f2a93ca6eb58d8c 0
+		of_today esp32-s3-devkitc-1 esp32s3 ESP32_GENERIC_S3 \
+			b3a9bae9e8332f247f21723e3a485beac378523121b508f35d778f7a48ee4ad6 0
 		sar_offsets c6 "$sar"
 		cases=$((cases + 3))
 		printf '%s\n' "$said" | grep -qx 'pin 1 0 1, interrupts 2' || fail "a C6's pin is pressed, read and interrupts" "$said"
@@ -3850,7 +3933,8 @@ if [ -n "${FLASH_FW:-}" ] && [ -x "$(dirname "${LORA_QEMU:-/none/none}")/qemu-sy
 	lowpower standby
 	lowpower shutdown
 	calendar
-	usb_device b-l475e-iot01a "$FLASH_FW/usb_l4.elf" usbl4 'uid 1f'
+	usb_device b-l475e-iot01a "$FLASH_FW/usb_l4.elf" usbl4 'session 00' 'session 01' 'uid 1f'
+	usb_device bluepill "$FLASH_FW/usb_f1.elf" usbf1
 	encoders
 	voltage
 else

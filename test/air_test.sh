@@ -196,13 +196,14 @@ printf '%s\n' "$walk" | grep -E '^t=(49|5[0-9]|6[0-2]) ' | grep -q "bssid=$bssid
 # -41 and -72, then steps between, then 5 m from the second at -72 and -41,
 # the times rising -- so a test can say where a roam happened. Lines of
 # other kinds begin with a word, so the tables are the lines beginning
-# with a digit, as before.
+# with a digit, as before. A table is told where it changes, so the last step
+# that changed one may be just short of the end.
 cases=$((cases + 1))
 rec=$(cat "$dir/walk.rec" 2> /dev/null)
 between=$(printf '%s\n' "$rec" | awk '$2 == "sta2" && $3 > 6 && $3 < 54' | wc -l)
 printf '%s\n' "$rec" | head -1 | grep -q '^# hull air .*: MS RX X Y TX=DBM' &&
 	printf '%s\n' "$rec" | grep -Eq '^[0-9]+ sta2 5\.0 0\.0 (ap4=-41 ap5=-72|ap5=-72 ap4=-41)$' &&
-	printf '%s\n' "$rec" | grep -Eq '^[0-9]+ sta2 55\.0 0\.0 (ap4=-72 ap5=-41|ap5=-41 ap4=-72)$' &&
+	printf '%s\n' "$rec" | grep -Eq '^[0-9]+ sta2 (54\.[5-9]|55\.0) 0\.0 (ap4=-72 ap5=-41|ap5=-41 ap4=-72)$' &&
 	[ "$between" -ge 20 ] &&
 	printf '%s\n' "$rec" | awk '/^[0-9]/ { if ($1 < last) bad = 1; last = $1 } END { exit bad }' ||
 	fail "the air's record did not show the walk, each step with its time and place" \

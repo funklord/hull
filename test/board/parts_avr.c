@@ -118,11 +118,11 @@ int main(void)
 		TCCR0A = 1 << WGM01;               /* to OCR0A, by 64: 1 ms */
 		OCR0A = 249u;
 		TIMSK0 = 1 << OCIE0A;
-		TCCR1B = 1 << CS12;                /* by 256: 100 ms are 6250 */
+		TCCR1B = 1 << CS12;                /* by 256: 100 ms are 6250, */
 		TCNT1 = 0u;
 		TCCR0B = 1 << CS01 | 1 << CS00;
 		sei();
-		while (TCNT1 < 6250u)
+		while (TCNT1 < 6300u)              /* and the hundredth is no tie at 6300 */
 			;
 		cli();
 		say("timer");

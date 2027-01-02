@@ -301,7 +301,7 @@ BOARD_IO    := $(if $(BOARD_AVR),$(BUILD_DIR)/test/board-fw/io_avr.elf)
 BOARD_FLASH := $(if $(BOARD_ARM),$(addprefix $(BUILD_DIR)/test/board-fw/, flash_f1.elf flash_l4.elf timer_f1.elf timer_l4.elf \
                                     rtc_standby.elf rtc_shutdown.elf rtc_calendar.elf usb_l4.elf i2c_f1.elf \
                                     encoder_l4.elf pwr_l4.elf wkup_l4.elf bus_l4.elf can_l4.elf onewire_l4.elf \
-                                    flash_f103.elf bluepill.elf card.elf io_f1.elf io_l4.elf))
+                                    flash_f103.elf bluepill.elf card.elf io_f1.elf io_l4.elf usb_f1.elf))
 BOARD_8051 := $(if $(shell command -v $(SDCC) 2>/dev/null),$(BUILD_DIR)/test/board-fw/echo_8051.ihx)
 LM3S_NETS   = nat wire-a wire-b
 BOARD_LM3S := $(if $(BOARD_ARM),$(foreach b,lm3s mps2,$(foreach w,$(LM3S_NETS),$(BUILD_DIR)/test/board-fw/$(b)-net-$(w).elf)) \
@@ -352,7 +352,7 @@ BOARD_TEST_FILES = $(addprefix $(BUILD_DIR)/test/board-fw/, echo_avr.elf parts_a
                    flash_f103.o flash_f103.elf flash_f103.bin bluepill.o bluepill.elf card.o card.elf io_f1.o io_f1.elf io_l4.o io_l4.elf \
                    timer_f1.o timer_f1.elf timer_f1.bin timer_l4.o timer_l4.elf timer_l4.bin \
                    rtc_standby.o rtc_standby.elf rtc_shutdown.o rtc_shutdown.elf rtc_calendar.o rtc_calendar.elf \
-                   usb_l4.o usb_l4.elf \
+                   usb_l4.o usb_l4.elf usb_f1.o usb_f1.elf \
                    i2c_f1.o i2c_f1.elf \
                    encoder_l4.o encoder_l4.elf pwr_l4.o pwr_l4.elf wkup_l4.o wkup_l4.elf \
                    bus_l4.o bus_l4.elf can_l4.o can_l4.elf onewire_l4.o onewire_l4.elf \
@@ -2384,15 +2384,16 @@ check-modem: $(HULL) $(AGENT_BIN)
 
 # Bluetooth LE between vms on an air, the agent their controller: a scan by
 # distance and a connection that walking away drops (project.md section 8.3).
-# Then an ESP32-C3's and an S3's own, with a vm, where make esp-qemu-lora has
-# built their qemus (HULL_ESP_LORA_QEMU names others), and an emulated phone
-# with the C3, where there is an Android SDK. All run, and any failing fails
-# the target.
+# Then an ESP32-C3's and an S3's own, with a vm, and an ESP32's in the C3's
+# place, where make esp-qemu-lora has built their qemus (HULL_ESP_LORA_QEMU
+# names others), and an emulated phone with the C3, where there is an Android
+# SDK. All run, and any failing fails the target.
 check-ble: $(HULL) $(AGENT_BIN) $(PHONE_PROBE)
 	BUILD_DIR='$(BUILD_DIR)' sh test/ble_test.sh '$(HULL)'; first=$$?; \
 		HULL_ESP_LORA_QEMU='$(or $(HULL_ESP_LORA_QEMU),$(if $(wildcard $(ESP_QEMU_LORA)),$(abspath $(ESP_QEMU_LORA))))'; \
 		export HULL_ESP_LORA_QEMU; \
 		BUILD_DIR='$(BUILD_DIR)' sh test/ble_board_test.sh '$(HULL)'; second=$$?; \
+		BUILD_DIR='$(BUILD_DIR)' sh test/ble_board_test.sh '$(HULL)' esp32 esp32s3 || second=1; \
 		BUILD_DIR='$(BUILD_DIR)' sh test/ble_phone_test.sh '$(HULL)' '$(PHONE_PROBE)' && \
 		[ $$first -eq 0 ] && [ $$second -eq 0 ]
 
@@ -2626,6 +2627,13 @@ $(BUILD_DIR)/test/board-fw/rtc_calendar.elf: test/board/rtc_l4.c test/board/stm3
 $(BUILD_DIR)/test/board-fw/usb_l4.elf: test/board/usb_dwc2.c test/board/stm32f100.ld
 	@mkdir -p '$(@D)'
 	$(BOARD_ARM_CC) --target=thumbv7m-none-eabi -mcpu=cortex-m4 -mfloat-abi=soft -mthumb \
+		-ffreestanding -nostdlib -Os -Wall -Wextra -c -o $(@:.elf=.o) $(filter %.c,$^)
+	$(BOARD_ARM_LD) -T test/board/stm32f100.ld --entry=reset -o $@ $(@:.elf=.o)
+
+# The same on a Blue Pill's USB, a controller of another kind.
+$(BUILD_DIR)/test/board-fw/usb_f1.elf: test/board/usb_f1.c test/board/stm32f100.ld
+	@mkdir -p '$(@D)'
+	$(BOARD_ARM_CC) --target=thumbv7m-none-eabi -mcpu=cortex-m3 -mthumb \
 		-ffreestanding -nostdlib -Os -Wall -Wextra -c -o $(@:.elf=.o) $(filter %.c,$^)
 	$(BOARD_ARM_LD) -T test/board/stm32f100.ld --entry=reset -o $@ $(@:.elf=.o)
 
@@ -2909,6 +2917,8 @@ ESP_PATCH_NEW = hw/xtensa/esp8266.c \
                 include/hw/block/flash_fault.h \
                 hw/misc/esp32s3_wifi.c \
                 hw/misc/esp32c3_ble.c \
+                hw/misc/esp_pcnt.c \
+                hw/misc/stm32_usbfs.c hw/misc/usb_script_host.c \
                 hw/misc/esp_ledc.c \
                 hw/misc/esp_rmt.c \
                 hw/misc/esp_i2s.c \
@@ -2916,6 +2926,8 @@ ESP_PATCH_NEW = hw/xtensa/esp8266.c \
                 include/hw/misc/esp_rmt.h \
                 include/hw/misc/esp_i2s.h \
                 include/hw/misc/esp32c3_ble.h \
+                include/hw/misc/esp_pcnt.h \
+                include/hw/misc/stm32_usbfs.h include/hw/misc/usb_script_host.h \
                 include/hw/misc/esp32s3_wifi.h \
                 include/hw/block/flash_busy.h \
                 include/hw/block/flash_cut.h \

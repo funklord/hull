@@ -347,7 +347,7 @@ struct hull_machine {
 	char           *efuse;          /* (efuse FILE): what an Espressif chip has burned, or NULL */
 	int             boot0;          /* (boot0 true): an STM32 starts in its serial loader */
 	int             errata;         /* (errata true|false): 1, 0, or -1 where not said */
-	int             usb_host;       /* (usb host): a scripted host on a board's DWC2 USB OTG */
+	int             usb_host;       /* (usb host): a scripted host on a board's USB device */
 	int             usb_fd;         /* its line's end here, `hull exec ID -- usb`'s, or -1 */
 	int             usb_peer;       /* and qemu's end, or -1 */
 	pthread_mutex_t usb_lock;       /* one line and its answer at a time */
@@ -3441,8 +3441,9 @@ static const char *read_plan(hull_machine *m, const hull_sexpr_doc *doc,
 		m->ble_air = hull_access_value(doc, &entry, "air");
 		if (m->ble_air == NULL)
 			return "out of memory";
-		if (b == NULL || b->chip == NULL || (strcmp(b->chip, "esp32c3") != 0 && strcmp(b->chip, "esp32s3") != 0))
-			return "(bluetooth (air NAME)) is a vm's, or the Bluetooth LE of an ESP32-C3 or S3: the other chips' is "
+		if (b == NULL || b->chip == NULL ||
+		    (strcmp(b->chip, "esp32") != 0 && strcmp(b->chip, "esp32c3") != 0 && strcmp(b->chip, "esp32s3") != 0))
+			return "(bluetooth (air NAME)) is a vm's, or the Bluetooth LE of an ESP32, C3 or S3: the other chips' is "
 			       "not emulated";
 		if (strlen(m->ble_air) > 60u || strchr(m->ble_air, '/') != NULL)
 			return "an air's name is at most 60 characters and has no /";
@@ -3482,9 +3483,10 @@ static const char *read_plan(hull_machine *m, const hull_sexpr_doc *doc,
 		if (m->hse != 0 && (b == NULL || strcmp(b->name, "b-l475e-iot01a") != 0))
 			return "(hse N) is a crystal on a B-L475E-IOT01A's HSE, which comes with none";
 		if (m->usb_host && (b == NULL || (strcmp(b->name, "b-l475e-iot01a") != 0 &&
+		                                  strcmp(b->name, "bluepill") != 0 &&
 		                                  (b->chip == NULL || strcmp(b->chip, "esp32s3") != 0))))
-			return "(usb host) is a host on the USB OTG of a B-L475E-IOT01A or an ESP32-S3 board, the DWC2 "
-			       "cores whose USB hull has";
+			return "(usb host) is a host on the USB of a B-L475E-IOT01A, a Blue Pill or an ESP32-S3 board, "
+			       "the device controllers hull has";
 		if (m->stop_byte >= 0 && b == NULL)
 			return "(stop ...) is a board's; a PC's stop presses its power button";
 		if (m->power_cut > 0 && !flash_cuts(b) && !m->arm64)
@@ -4092,8 +4094,8 @@ static void exec_board(const hull_machine *m, const board *b)
 		argv[n++] = "-machine";
 		argv[n++] = crystal;
 	}
-	/* The scripted USB host: lines on a socket qemu inherits, read by the
-	 * DWC2 core of hull's build (hw/misc/dwc2_otg.c in engine/esp-lora.patch). */
+	/* The scripted USB host: lines on a socket qemu inherits, read by hull's
+	 * build (hw/misc/usb_script_host.c in engine/esp-lora.patch). */
 	if (m->usb_host) {
 		static __thread char usb_dev[48];
 		int                  fd = fcntl(m->usb_peer, F_DUPFD, 3);
@@ -7312,7 +7314,9 @@ static hull_status i2c_ask(hull_machine *m, char *const *words, char *said, size
 {
 	const board    *b = board_named(m->machine_type);
 	const int       named = strncmp(words[0], "0x", 2u) != 0;
-	const char     *bus = named ? words[0] : is_arduino(b) ? "i2c0" : "i2c1";
+	const int       esp = esp_wifi_chip(b) && !is_esp8266(b);
+	const char     *bus = named ? words[0] : is_arduino(b) || esp ? "i2c0" : "i2c1";
+	const char     *path = esp ? "/machine" : chip_path(b);
 	char *const    *asks = words + named + 1;
 	char           *end = NULL;
 	unsigned long   address = strtoul(words[named], &end, 16);
@@ -7322,9 +7326,9 @@ static hull_status i2c_ask(hull_machine *m, char *const *words, char *said, size
 	size_t          at;
 	int             well = *end == '\0' && address <= 0x7fu && asks[0] != NULL;
 
-	if (!is_arduino(b) && !is_stm32_flash(b))
+	if (!is_arduino(b) && !is_stm32_flash(b) && !esp)
 		return fail(error, HULL_ERR_UNSUPPORTED, "`i2c 0xADDRESS ...` asks a firmware that answers as a device on an I2C "
-		            "bus: an Arduino's or an STM32's");
+		            "bus: an Arduino's, an STM32's, or an ESP32's, C3's, C6's or S3's");
 	for (unsigned i = 0u; well && asks[i] != NULL; i++) {
 		const size_t digits = strlen(asks[i] + 1);
 
@@ -7337,7 +7341,7 @@ static hull_status i2c_ask(hull_machine *m, char *const *words, char *said, size
 		return fail(error, HULL_ERR_RUNTIME, "`i2c [BUS] 0xADDRESS w0501 r4`: the address the firmware answers at, 7 bits, "
 		            "then bytes to write in hex, or how many to read, 256 at most, a start again between");
 	at = (size_t)snprintf(command, sizeof command, "{\"execute\":\"qom-set\",\"arguments\":{\"path\":\"%s\","
-	                      "\"property\":\"i2c-master\",\"value\":\"%s %02lx", chip_path(b), bus, address);
+	                      "\"property\":\"i2c-master\",\"value\":\"%s %02lx", path, bus, address);
 	for (unsigned i = 0u; asks[i] != NULL && at < sizeof command; i++)
 		at += (size_t)snprintf(command + at, sizeof command - at, " %s", asks[i]);
 	if (at + 8u >= sizeof command)
@@ -7349,7 +7353,7 @@ static hull_status i2c_ask(hull_machine *m, char *const *words, char *said, size
 		            "`make esp-qemu-lora install-esp-qemu` in hull's source" : wrong);
 	/* 100 kHz, in the guest's time: half a minute is one that stands still. */
 	for (unsigned tries = 0u; tries < 2000u; tries++) {
-		if (!read_property(m, chip_path(b), "i2c-master", said, cap))
+		if (!read_property(m, path, "i2c-master", said, cap))
 			return fail(error, HULL_ERR_RUNTIME, "qemu did not say how the transfer went");
 		if (strncmp(said, "ok", 2u) == 0) {
 			const size_t length = strlen(said + 2 + (said[2] == ' '));
@@ -7799,7 +7803,7 @@ static hull_status usb_command(hull_machine *m, char *const *words, char *said, 
 
 	if (!m->usb_host)
 		return fail(error, HULL_ERR_UNSUPPORTED, "this machine has no USB host: (tuning (pc (usb host))) "
-		            "puts one on a B-L475E-IOT01A's or an ESP32-S3's USB OTG");
+		            "puts one on a B-L475E-IOT01A's, a Blue Pill's or an ESP32-S3's USB");
 	if (words[0] == NULL)
 		return fail(error, HULL_ERR_RUNTIME, "`usb reset`, `usb setup HEX`, `usb in EP [MAX]`, `usb out EP [HEX] "
 		            "[data0|data1]`, `usb vbus 0|1`, `usb suspend`, `usb resume`, `usb address N`, `usb wait MS` "
@@ -9214,7 +9218,7 @@ static hull_cap_entry entries[] = {
 	  "flash encryption as its ROM and its cache go by them; the file itself burned under (mutable direct), else a "
 	  "copy; a MAC of zeros is given the machine's", NULL },
 	{ "pc.usb.host",    HULL_SUP_EMULATED,
-	  "the USB OTG of a B-L475E-IOT01A or an ESP32-S3, a DWC2 core in device mode, after RM0351 47 and hal9001's "
+	  "the USB of a Blue Pill, after RM0008 23, or the USB OTG of a B-L475E-IOT01A or an ESP32-S3, a DWC2 core in device mode, after RM0351 47 and hal9001's "
 	  "model of it, the S3's PHY, wrap and matrix as ESP-IDF works them, with a host "
 	  "on its bus driven a line at a time by `hull exec ID -- usb`: reset, SETUP, IN and OUT tokens, VBUS, "
 	  "suspend and resume, each answered with what the device did; SOFs each 1 ms; not a host's own USB "
@@ -9262,7 +9266,7 @@ static hull_cap_entry entries[] = {
 	  "joining their open, WPA2, "
 	  "WPA3 and OWE access points by its frames, CCMP as a chip's, management frames protected", NULL },
 	{ "bluetooth.air",  HULL_SUP_EMULATED,
-	  "an ESP32-C3's or S3's Bluetooth LE controller by its registers, its firmware's link layer driving it, on "
+	  "an ESP32's, C3's or S3's Bluetooth LE controller by its registers, its firmware's link layer driving it, on "
 	  "the named air with the vms' controllers and the other boards': advertising, scanning, connections and "
 	  "encryption, heard by the air's table; on Espressif's qemu built with hull's patch", NULL },
 	{ "pc.lora.path", HULL_SUP_EMULATED,
